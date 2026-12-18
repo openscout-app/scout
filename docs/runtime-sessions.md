@@ -635,9 +635,9 @@ Future CLI, MCP, and skill updates should converge on these names:
 
 | Concept | CLI | MCP / API |
 | --- | --- | --- |
-| Start a session | `scout session start ...` | `sessions_start` |
+| Start a session | `scout session start ...` | `session_start` |
 | Attach a session | `scout session attach ...` | `session_attach` |
-| Inspect runtime state | `scout session inspect ...` | `sessions_inspect` |
+| Inspect runtime state | `scout session inspect ...` | `session_inspect` |
 | Message receipt | `scout ask --fyi ...` | `ask` with `fyi: true` |
 | Ask receipt | `scout ask ...` | `ask` |
 

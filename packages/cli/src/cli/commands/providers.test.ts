@@ -571,4 +571,38 @@ describe("providers command", () => {
     expect(rendered).not.toContain("0 windows");
     expect(rendered).toContain("--refresh cannot poll");
   });
+
+  test("parses and executes --on <machine> and --all-hosts flags for providers usage", async () => {
+    expect(parseProvidersCommandOptions(["usage", "--on", "peer-box"])).toMatchObject({
+      command: "usage",
+      onHost: "peer-box",
+    });
+    expect(parseProvidersCommandOptions(["usage", "--all-hosts"])).toMatchObject({
+      command: "usage",
+      allHosts: true,
+    });
+    expect(() => parseProvidersCommandOptions(["usage", "--on", "peer-box", "--all-hosts"])).toThrow("not both");
+    expect(() => parseProvidersCommandOptions(["watch", "--on", "peer-box", "--list"])).toThrow("local-only");
+
+    const stdout: string[] = [];
+    const context = createScoutCommandContext({
+      cwd: "/tmp/openscout-test",
+      env: {},
+      outputMode: "json",
+      stdout: (line) => stdout.push(line),
+      stderr: () => undefined,
+      isTty: false,
+    });
+    await runProvidersCommand(context, ["usage", "--all-hosts"], {
+      readAllHostsUsage: async () => ({
+        schema: "scout.fleet-provider-usage/v1",
+        generatedAt: NOW,
+        hosts: [],
+      }),
+    });
+    expect(JSON.parse(stdout.join("\n"))).toMatchObject({
+      schema: "scout.fleet-provider-usage/v1",
+      hosts: [],
+    });
+  });
 });

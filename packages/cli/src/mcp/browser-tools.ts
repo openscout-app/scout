@@ -37,7 +37,7 @@ export function registerBrowserTools(
   server.registerTool(
     "scua_browser_status",
     {
-      description: "Check Scout's real non-headless browser adapters (Chrome/Safari companion, managed Chrome over CDP, Safari, external engines) and active lease. Managed Chrome works directly over CDP even when Scout Computer is offline (pass direct=true or screen='live' on scua_browser_open). Prefer Scout browser tools over headless browsing.",
+      description: "Check Scout's real non-headless browser adapters (normal Chrome's Scout profile, Chrome/Safari companion, managed Chrome over CDP, Safari, external engines) and active lease. A Scout profile without the Scout Browser Companion extension reports what is missing. Managed Chrome works directly over CDP even when Scout Computer is offline (pass direct=true or screen='live' on scua_browser_open). Prefer Scout browser tools over headless browsing.",
       inputSchema: {},
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
     },
@@ -69,7 +69,7 @@ export function registerBrowserTools(
   server.registerTool(
     "scua_browser_open",
     {
-      description: "Open a URL in a real non-headless browser through Scout. Normal Chrome supports two explicit modes without hijacking com.google.Chrome: (1) Scout-scoped profile (mode='regular', default profile='Scout' via --profile-directory=Scout, paired with Scout Browser Companion or chrome://inspect/#remote-debugging) and (2) personal Chrome profile (mode='regular' + profile + allowPersonalProfile=true or a personal-profile lease). Managed Chrome on distinct Chromium bundles defaults to Virtual Agent Space (pass direct=true or screen='live' for direct CDP).",
+      description: "Open a URL in a real non-headless browser through Scout. Normal Google Chrome has two modes and is never relaunched with a separate user data folder: (1) the Scout profile (default; mode='regular', profile 'Scout', a peer of the operator's own profiles), driven by the Scout Browser Companion extension installed in that profile only, and (2) the operator's own profile on purpose (mode='regular' + profile + allowPersonalProfile=true or a personal-profile lease), only where the operator set the extension up as a personal profile. Without the extension, open still works and the receipt says what is missing (`scout browser setup --dry-run` checks). Managed Chrome on an optional separate Chromium-family browser defaults to Virtual Agent Space (pass direct=true or screen='live' for direct CDP).",
       inputSchema: {
         url: z.string().url(),
         direct: z.boolean().optional(),

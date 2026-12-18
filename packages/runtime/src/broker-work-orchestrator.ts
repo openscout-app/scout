@@ -16,6 +16,8 @@ import {
   type ScoutRouteTarget,
   type WorkCancelResponse,
   type WorkItemRecord,
+  type WorkPauseResponse,
+  type WorkWorkerChangeResponse,
   type WorkPlanMode,
   type WorkPlanResolvedWorker,
   type WorkPlanRunState,
@@ -55,6 +57,12 @@ interface PersistedWorkPlanParams {
   failed: boolean;
   cancelReason: string | null;
   rootTerminalSynced?: "done" | "cancelled" | null;
+  /** Why the operator paused the run. Cleared on resume. */
+  pausedReason?: string | null;
+  /** Flights stopped by a hand-off or removal; their late callbacks are ignored. */
+  retiredFlightIds?: string[];
+  /** Member commands already applied, keyed by requestId, so a retry does not repeat them. */
+  memberCommands?: Record<string, { kind: "add" | "remove" | "reassign"; fingerprint: string; index: number }>;
 }
 
 export interface WorkOrchestratorCrewResolution {
@@ -100,18 +108,33 @@ export interface BrokerWorkOrchestratorDeps {
   now?: () => number;
 }
 
-export type DaemonFlightSessionInterruptDisposition = "not_needed" | "interrupt" | "unavailable";
+export type DaemonFlightSessionInterruptDisposition = "not_needed" | "interrupt" | "unavailable" | "remote";
 
 export interface DaemonWorkFlightCancellerDeps {
   getFlight: (flightId: string) => FlightRecord | undefined;
   getCurrentFlightForInvocation: (invocationId: string) => FlightRecord | undefined;
   getInvocation: (invocationId: string) => InvocationRequest | undefined;
   persistFlight: (flight: FlightRecord, guard: () => boolean) => Promise<unknown>;
-  interruptFlightSession: (invocation: InvocationRequest, flight: FlightRecord) => Promise<boolean>;
+  interruptFlightSession: (
+    invocation: InvocationRequest,
+    flight: FlightRecord,
+    options?: { force?: boolean },
+  ) => Promise<boolean>;
+  /**
+   * Forwards cancellation of a remote-owned flight to its home peer broker.
+   * Returns true only when the remote peer confirms the flight is cancelled/terminal.
+   */
+  cancelRemoteFlight?: (
+    invocation: InvocationRequest,
+    flight: FlightRecord,
+    reason: string,
+    options?: { force?: boolean },
+  ) => Promise<boolean>;
   /**
    * Classifies whether a flight's underlying session needs interruption:
    * - `"not_needed"`: queued/waking, no session ID, or confirmed non-interruptible transport
-   * - `"interrupt"`: live interruptible session is reachable now
+   * - `"interrupt"`: live local interruptible session is reachable now
+   * - `"remote"`: flight is owned by a remote peer broker and must be cancelled there
    * - `"unavailable"`: running flight has a session ID whose endpoint is currently unreachable (keep pending)
    */
   classifySessionInterrupt?: (
@@ -134,18 +157,35 @@ function isTerminalFlightStateName(state: string): boolean {
  */
 export function createDaemonWorkFlightCanceller(
   deps: DaemonWorkFlightCancellerDeps,
-): (flightId: string, reason: string) => Promise<boolean> {
+): (flightId: string, reason: string, options?: { force?: boolean }) => Promise<boolean> {
   const now = deps.now ?? (() => Date.now());
 
-  return async (flightId: string, reason: string): Promise<boolean> => {
-    const flight = deps.getFlight(flightId);
-    if (!flight) return false;
+  return async (flightId: string, reason: string, options?: { force?: boolean }): Promise<boolean> => {
+    const rawFlight = deps.getFlight(flightId);
+    if (!rawFlight) return false;
+    const currentForInvocation = deps.getCurrentFlightForInvocation(rawFlight.invocationId);
+    const flight = currentForInvocation ?? rawFlight;
     if (flight.state === "completed" || flight.state === "failed") return false;
 
     const invocation = deps.getInvocation(flight.invocationId);
     const classify = (inv: InvocationRequest | undefined, flt: FlightRecord): DaemonFlightSessionInterruptDisposition => {
       if (!inv) return "unavailable";
       return deps.classifySessionInterrupt ? deps.classifySessionInterrupt(inv, flt) : "interrupt";
+    };
+
+    const runInterrupt = async (
+      disposition: DaemonFlightSessionInterruptDisposition,
+      inv: InvocationRequest,
+      flt: FlightRecord,
+    ): Promise<boolean> => {
+      if (disposition === "remote") {
+        if (!deps.cancelRemoteFlight) return false;
+        return await deps.cancelRemoteFlight(inv, flt, reason, options);
+      }
+      if (disposition === "interrupt") {
+        return await deps.interruptFlightSession(inv, flt, options);
+      }
+      return disposition === "not_needed";
     };
 
     // Retry path: journal already marked cancelled, but session interruption never confirmed.
@@ -161,8 +201,8 @@ export function createDaemonWorkFlightCanceller(
       if (disposition === "unavailable") {
         return false;
       }
-      if (disposition === "interrupt") {
-        const interrupted = await deps.interruptFlightSession(invocation, flight);
+      if (disposition === "interrupt" || disposition === "remote") {
+        const interrupted = await runInterrupt(disposition, invocation, flight);
         if (!interrupted) {
           return false;
         }
@@ -212,7 +252,7 @@ export function createDaemonWorkFlightCanceller(
       return false;
     }
 
-    const interrupted = await deps.interruptFlightSession(invocation, flight);
+    const interrupted = await runInterrupt(disposition, invocation, flight);
     if (!interrupted) {
       return false;
     }
@@ -350,15 +390,18 @@ function buildDeliveryTargetAndExecution(
     };
   }
 
-  if (worker.profile && !worker.host) {
+  if (worker.profile) {
     return {
       target: {
         kind: "runtime_profile",
         profile: worker.profile,
         projectPath: worker.projectPath,
+        ...(worker.host ? { host: worker.host } : {}),
         ...(worker.reasoningEffort ? { reasoningEffort: worker.reasoningEffort } : {}),
       },
       execution: {
+        ...(worker.harness ? { harness: worker.harness as never } : {}),
+        ...(worker.model ? { model: worker.model } : {}),
         ...(worker.reasoningEffort ? { reasoningEffort: worker.reasoningEffort } : {}),
         session: "new",
       },
@@ -496,10 +539,17 @@ function shortItemLabel(item: string): string {
   return singleLine.length <= 42 ? singleLine : `${singleLine.slice(0, 39)}...`;
 }
 
-function buildBakeoffWorkerPrompt(brief: string, worker: WorkPlanResolvedWorker, totalWorkers: number): string {
+function buildBakeoffWorkerPrompt(
+  brief: string,
+  worker: WorkPlanResolvedWorker,
+  totalWorkers: number,
+  options: { remoteWorktree?: boolean } = {},
+): string {
   const isolationLine = worker.worktreePath && worker.branchName
     ? `You are running in an isolated git worktree at ${worker.worktreePath} on branch ${worker.branchName}. Commit or leave clean changes in your worktree and report verification results.`
-    : "Work independently without assuming what other contenders are doing. Return your implementation plan, edits, and verification results.";
+    : options.remoteWorktree
+      ? `You are running in an isolated git worktree on host ${worker.host}. Commit or leave clean changes in your worktree and report verification results.`
+      : "Work independently without assuming what other contenders are doing. Return your implementation plan, edits, and verification results.";
   return [
     brief.trim(),
     "",
@@ -1143,6 +1193,7 @@ export class BrokerWorkOrchestrator {
       synthesizer,
       ...(params.mode === "pool" ? { concurrency: params.concurrency ?? null } : {}),
       ...(params.mode === "bakeoff" ? { worktrees: Boolean(params.useWorktrees) } : {}),
+      ...(run.state === "paused" ? { pausedReason: params.pausedReason ?? null } : {}),
       createdAt: run.createdAt,
       updatedAt: run.updatedAt,
     };
@@ -1196,9 +1247,14 @@ export class BrokerWorkOrchestrator {
     worker: WorkPlanResolvedWorker,
     body: string,
     title: string,
+    options: { askWorkspace?: "new_worktree" } = {},
   ): Promise<WorkPlanResolvedWorker> {
     const { target, execution } = buildDeliveryTargetAndExecution(worker);
-    const reqId = `workplan-${runId}-${worker.stageRole}-${worker.index}`;
+    const attempt = worker.attempt ?? 0;
+    const reqId = `workplan-${runId}-${worker.stageRole}-${worker.index}${attempt > 0 ? `-handoff-${attempt}` : ""}`;
+    if (worker.handoffNote?.trim()) {
+      body = `${body}\n\n${worker.handoffNote.trim()}`;
+    }
     const childTitle =
       worker.stageRole === "synthesizer"
         ? (mode === "bakeoff" ? `Judge: ${worker.label}` : `Synthesize: ${worker.label}`)
@@ -1233,6 +1289,7 @@ export class BrokerWorkOrchestrator {
           workPlanStageRole: worker.stageRole,
           workPlanWorkerIndex: worker.index,
           workPlanStageIndex: worker.stageIndex,
+          ...(options.askWorkspace ? { askWorkspace: options.askWorkspace } : {}),
           // Clients name the swarm from this, not from a stage's prompt.
           ...(title.trim() ? { workPlanTitle: title.trim() } : {}),
         },
@@ -1351,7 +1408,8 @@ export class BrokerWorkOrchestrator {
             if (this.isCancelRequested(runId) || this.deps.runs.getRun(runId)?.state !== "active") return worker;
 
             let targetWorker = worker;
-            if (mode === "bakeoff" && afterUpsertParams.useWorktrees && this.deps.prepareWorkerWorktree) {
+            const remoteWorktree = mode === "bakeoff" && Boolean(afterUpsertParams.useWorktrees) && Boolean(targetWorker.host);
+            if (mode === "bakeoff" && afterUpsertParams.useWorktrees && !targetWorker.host && this.deps.prepareWorkerWorktree) {
               try {
                 const prepared = await this.deps.prepareWorkerWorktree({
                   runId,
@@ -1410,7 +1468,7 @@ export class BrokerWorkOrchestrator {
             if (this.isCancelRequested(runId) || this.deps.runs.getRun(runId)?.state !== "active") return targetWorker;
             dispatchedIndices.add(idx);
             const prompt = mode === "bakeoff"
-              ? buildBakeoffWorkerPrompt(brief, targetWorker, currentWorkers.length)
+              ? buildBakeoffWorkerPrompt(brief, targetWorker, currentWorkers.length, { remoteWorktree })
               : buildPanelWorkerPrompt(brief, targetWorker, currentWorkers.length);
             return this.dispatchWorker(
               runId,
@@ -1420,6 +1478,7 @@ export class BrokerWorkOrchestrator {
               targetWorker,
               prompt,
               title,
+              ...(remoteWorktree ? [{ askWorkspace: "new_worktree" as const }] : []),
             );
           }),
         );
@@ -1803,12 +1862,11 @@ export class BrokerWorkOrchestrator {
         throw makeHttpError(400, "Bake-off mode requires at least 2 contenders (e.g. --mode bakeoff --workers codex,claude).", "bakeoff_requires_multiple_workers");
       }
       if (mode === "bakeoff" && useWorktrees) {
-        const incompatible = workers.find((w) => Boolean(w.agentTarget || w.host));
+        const incompatible = workers.find((w) => Boolean(w.agentTarget));
         if (incompatible) {
-          const kindLabel = incompatible.agentTarget ? "named agent target" : "remote host target";
           throw makeHttpError(
             400,
-            `Bake-off worktree isolation cannot bind ${kindLabel} "${incompatible.raw}" to a local worktree checkout. Use a local runtime/profile/crew role (e.g. codex, claude, opus) or pass --no-worktrees.`,
+            `Bake-off worktree isolation cannot bind named agent target "${incompatible.raw}" to a local worktree checkout. Use a runtime/profile/crew role (e.g. codex, claude, opus, codex@host) or pass --no-worktrees.`,
             "bakeoff_worktrees_incompatible_target",
           );
         }
@@ -1819,10 +1877,12 @@ export class BrokerWorkOrchestrator {
 
       if (spec.dryRun) {
         const previewWorkers = mode === "bakeoff" && useWorktrees
-          ? workers.map((w, idx) => ({
-            ...w,
-            branchName: previewBakeoffBranchName(runId, idx, w.label),
-          }))
+          ? workers.map((w, idx) => (w.host
+            ? w
+            : {
+              ...w,
+              branchName: previewBakeoffBranchName(runId, idx, w.label),
+            }))
           : workers;
         const topology = deriveRunTopology(workId, mode, previewWorkers, synthesizer);
         return {
@@ -2244,6 +2304,383 @@ export class BrokerWorkOrchestrator {
     } finally {
       this.unmarkCancelRequested(runId);
     }
+  }
+
+  /**
+   * Operator commands on a running swarm. Each one takes the per-run lock,
+   * changes the persisted plan, then lets reconcileRun start whatever the
+   * new plan needs. Only the run's requester or the operator may use them.
+   */
+  private commandRun(id: string, actorId: string | undefined): { runId: string; run: WorkRunRecord; params: PersistedWorkPlanParams } {
+    const hit = this.findRunByIdOrWorkId(id);
+    if (!hit) {
+      throw makeHttpError(404, `No work run found for "${id}".`, "work_run_not_found");
+    }
+    const actor = actorId?.trim();
+    if (actor && actor !== hit.params.requesterId && actor !== this.deps.operatorActorId) {
+      throw makeHttpError(403, "Only the requester or the operator can change this run.", "work_run_forbidden");
+    }
+    return { runId: hit.run.id, run: hit.run, params: hit.params };
+  }
+
+  private assertChangeable(run: WorkRunRecord, verb: string): void {
+    if (run.state !== "active" && run.state !== "paused") {
+      throw makeHttpError(409, `This run is ${run.state}; it cannot ${verb}.`, "work_run_terminal");
+    }
+  }
+
+  private replayedMemberCommand(
+    params: PersistedWorkPlanParams,
+    requestId: string | null,
+    kind: "add" | "remove" | "reassign",
+    fingerprint: string,
+  ): number | null {
+    if (!requestId) return null;
+    const prior = params.memberCommands?.[requestId];
+    if (!prior) return null;
+    if (prior.kind !== kind || prior.fingerprint !== fingerprint) {
+      throw makeHttpError(409, `requestId "${requestId}" was already used with a different command.`, "request_id_conflict");
+    }
+    return prior.index;
+  }
+
+  private rememberMemberCommand(
+    params: PersistedWorkPlanParams,
+    requestId: string | null,
+    kind: "add" | "remove" | "reassign",
+    fingerprint: string,
+    index: number,
+  ): PersistedWorkPlanParams["memberCommands"] {
+    if (!requestId) return params.memberCommands;
+    return { ...(params.memberCommands ?? {}), [requestId]: { kind, fingerprint, index } };
+  }
+
+  /** Stop one member's live flight. Returns false when the flight is still running after the attempt. */
+  private async stopMemberFlight(worker: WorkPlanResolvedWorker, reason: string): Promise<{ stopped: boolean; flightId: string | null }> {
+    if (!worker.flightId || isTerminalWorkerState(worker.state)) return { stopped: true, flightId: null };
+    if (!this.deps.cancelFlight) return { stopped: true, flightId: null };
+    let cancelled = false;
+    try {
+      cancelled = await this.deps.cancelFlight(worker.flightId, reason);
+    } catch {
+      return { stopped: false, flightId: null };
+    }
+    if (cancelled) return { stopped: true, flightId: worker.flightId };
+    const live = this.deps.getFlight?.(worker.flightId);
+    if (!live) return { stopped: true, flightId: null };
+    const liveTerminal = isTerminalWorkerState(normalizeWorkTopologyPhase(live.state) as WorkPlanWorkerState);
+    return { stopped: liveTerminal, flightId: null };
+  }
+
+  /** Hold new dispatch. Turns already running finish and are recorded; nothing new starts until resume. */
+  async pause(id: string, options: { reason?: string; actorId?: string } = {}): Promise<WorkPauseResponse> {
+    const { runId } = this.commandRun(id, options.actorId);
+    const reason = options.reason?.trim() || "Paused by operator.";
+    return this.withRunLock(runId, async () => {
+      const fresh = this.deps.runs.getRun(runId);
+      if (!fresh || !isPersistedWorkPlanParams(fresh.params)) {
+        throw makeHttpError(404, `No work run found for "${id}".`, "work_run_not_found");
+      }
+      if (fresh.state === "paused") {
+        return { run: this.toSummary(fresh, fresh.params), unchanged: true };
+      }
+      this.assertChangeable(fresh, "be paused");
+      this.deps.runs.updateRunParams(runId, { ...fresh.params, pausedReason: reason } as unknown as Record<string, unknown>);
+      const saved = this.deps.runs.setRunState(runId, "paused");
+      return { run: this.toSummary(saved, saved.params as unknown as PersistedWorkPlanParams), unchanged: false };
+    });
+  }
+
+  /** Resume a paused run and start whatever it held: pool slots, the next relay stage, or synthesis. */
+  async resume(id: string, options: { actorId?: string } = {}): Promise<WorkPauseResponse> {
+    const { runId } = this.commandRun(id, options.actorId);
+    const changed = await this.withRunLock(runId, async () => {
+      const fresh = this.deps.runs.getRun(runId);
+      if (!fresh || !isPersistedWorkPlanParams(fresh.params)) {
+        throw makeHttpError(404, `No work run found for "${id}".`, "work_run_not_found");
+      }
+      if (fresh.state === "active") return false;
+      this.assertChangeable(fresh, "be resumed");
+      this.deps.runs.updateRunParams(runId, { ...fresh.params, pausedReason: null } as unknown as Record<string, unknown>);
+      this.deps.runs.resumeRun(runId);
+      return true;
+    });
+    const summary = await this.reconcileRun(runId);
+    if (!summary) throw makeHttpError(404, `No work run found for "${id}".`, "work_run_not_found");
+    return { run: summary, unchanged: !changed };
+  }
+
+  /**
+   * Add a member to a panel, bake-off or pool run. A relay runs its stages in
+   * order, so it refuses new members. Synthesis that has not started waits for
+   * the new member.
+   */
+  async addWorker(
+    id: string,
+    input: { worker?: string; item?: string; requestId?: string; actorId?: string },
+  ): Promise<WorkWorkerChangeResponse> {
+    const { runId, params: initialParams } = this.commandRun(id, input.actorId);
+    const mode = initialParams.mode;
+    if (mode === "relay" || mode === "sweep") {
+      throw makeHttpError(409, `A ${mode} run cannot take new members.`, "work_mode_fixed_members");
+    }
+    const token = input.worker?.trim() || "";
+    const item = input.item?.trim() || "";
+    if (mode === "pool" && !item) {
+      throw makeHttpError(400, "A pool member needs an item.", "pool_requires_items");
+    }
+    if (mode !== "pool" && !token) {
+      throw makeHttpError(400, "worker is required.", "missing_worker");
+    }
+    const requestId = input.requestId?.trim() || null;
+    const fingerprint = JSON.stringify({ token, item });
+    const replayed = this.replayedMemberCommand(initialParams, requestId, "add", fingerprint);
+    if (replayed !== null) {
+      const summary = await this.reconcileRun(runId);
+      return { run: summary!, index: replayed, cancelledFlightIds: [], replayed: true };
+    }
+
+    // Resolve outside the lock: crew roles can take a moment to resolve.
+    let resolved: WorkPlanResolvedWorker;
+    if (token) {
+      resolved = await this.resolveSingleWorker(token, {
+        index: 0,
+        stageRole: "worker",
+        stageIndex: 0,
+        projectPath: initialParams.projectPath,
+      });
+    } else {
+      const template = initialParams.workers[initialParams.workers.length - 1];
+      if (!template) throw makeHttpError(400, "worker is required.", "missing_worker");
+      resolved = { ...template };
+    }
+
+    const index = await this.withRunLock(runId, async () => {
+      const fresh = this.deps.runs.getRun(runId);
+      if (!fresh || !isPersistedWorkPlanParams(fresh.params)) {
+        throw makeHttpError(404, `No work run found for "${id}".`, "work_run_not_found");
+      }
+      this.assertChangeable(fresh, "take new members");
+      const params = fresh.params;
+      const again = this.replayedMemberCommand(params, requestId, "add", fingerprint);
+      if (again !== null) return again;
+      if (params.synthesizer && params.synthesisDispatched && !this.needsWorkerDispatch(params.synthesizer)) {
+        throw makeHttpError(409, "Synthesis already started; this run cannot take new members.", "work_synthesis_started");
+      }
+      const nextIndex = params.workers.length;
+      const baseLabel = token ? resolved.label : resolved.label.replace(/ #\d+: .*$/, "");
+      const member: WorkPlanResolvedWorker = {
+        ...resolved,
+        index: nextIndex,
+        label: mode === "pool" ? `${baseLabel} #${nextIndex + 1}: ${shortItemLabel(item)}` : resolved.label,
+        stageRole: mode === "pool" ? "item" : "worker",
+        stageIndex: 0,
+        item: mode === "pool" ? item : null,
+        projectPath: mode === "bakeoff" ? params.projectPath : resolved.projectPath,
+        worktreePath: null,
+        branchName: null,
+        workId: null,
+        invocationId: null,
+        flightId: null,
+        state: "planned",
+        summary: null,
+        output: null,
+        error: null,
+        startedAt: null,
+        completedAt: null,
+        addedAt: this.now(),
+        attempt: 0,
+        reassignedFrom: null,
+        handoffNote: null,
+      };
+      const workers = [...params.workers, member];
+      const synthesizer = params.synthesizer ? { ...params.synthesizer, index: workers.length } : null;
+      this.deps.runs.updateRunParams(runId, {
+        ...params,
+        workers,
+        synthesizer,
+        memberCommands: this.rememberMemberCommand(params, requestId, "add", fingerprint, nextIndex),
+      } as unknown as Record<string, unknown>);
+      return nextIndex;
+    });
+
+    const summary = await this.reconcileRun(runId);
+    return { run: summary!, index, cancelledFlightIds: [], replayed: false };
+  }
+
+  /** Remove one member: stop its turn and skip it. A relay refuses; reassign the stage or end the run instead. */
+  async removeWorker(
+    id: string,
+    index: number,
+    input: { reason?: string; requestId?: string; actorId?: string } = {},
+  ): Promise<WorkWorkerChangeResponse> {
+    const { runId, params: initialParams } = this.commandRun(id, input.actorId);
+    if (initialParams.mode === "relay" || initialParams.mode === "sweep") {
+      throw makeHttpError(409, `A ${initialParams.mode} run cannot drop a member; reassign it or end the run.`, "work_mode_fixed_members");
+    }
+    const reason = input.reason?.trim() || "Removed by operator.";
+    const requestId = input.requestId?.trim() || null;
+    const fingerprint = JSON.stringify({ index });
+    if (this.replayedMemberCommand(initialParams, requestId, "remove", fingerprint) !== null) {
+      const summary = await this.reconcileRun(runId);
+      return { run: summary!, index, cancelledFlightIds: [], replayed: true };
+    }
+
+    const cancelledFlightIds = await this.withRunLock(runId, async () => {
+      const fresh = this.deps.runs.getRun(runId);
+      if (!fresh || !isPersistedWorkPlanParams(fresh.params)) {
+        throw makeHttpError(404, `No work run found for "${id}".`, "work_run_not_found");
+      }
+      this.assertChangeable(fresh, "drop members");
+      const params = fresh.params;
+      const worker = params.workers[index];
+      if (!worker || !Number.isSafeInteger(index)) {
+        throw makeHttpError(404, `No member ${index} in this run.`, "work_member_not_found");
+      }
+      if (isTerminalWorkerState(worker.state)) {
+        throw makeHttpError(409, `This member is already ${worker.state}.`, "work_member_terminal");
+      }
+      const stop = await this.stopMemberFlight(worker, reason);
+      if (!stop.stopped) {
+        throw makeHttpError(409, "The member's turn did not stop. Try again.", "work_member_still_running");
+      }
+      const latest = this.deps.runs.getRun(runId);
+      const latestParams = latest && isPersistedWorkPlanParams(latest.params) ? latest.params : params;
+      const workers = [...latestParams.workers];
+      workers[index] = { ...workers[index]!, state: "cancelled", error: reason, completedAt: this.now() };
+      const retired = worker.flightId
+        ? Array.from(new Set([...(latestParams.retiredFlightIds ?? []), worker.flightId]))
+        : latestParams.retiredFlightIds;
+      this.deps.runs.updateRunParams(runId, {
+        ...latestParams,
+        workers,
+        retiredFlightIds: retired,
+        memberCommands: this.rememberMemberCommand(latestParams, requestId, "remove", fingerprint, index),
+      } as unknown as Record<string, unknown>);
+      return stop.flightId ? [stop.flightId] : [];
+    });
+
+    const summary = await this.reconcileRun(runId);
+    return { run: summary!, index, cancelledFlightIds, replayed: false };
+  }
+
+  /**
+   * Hand one member's task to a new target. A running turn is stopped first;
+   * the new target gets the same task plus the prior member's summary and a
+   * link to its flight. Index `workers.length` names the synthesizer.
+   */
+  async reassignWorker(
+    id: string,
+    index: number,
+    input: { worker: string; note?: string; requestId?: string; actorId?: string },
+  ): Promise<WorkWorkerChangeResponse> {
+    const { runId, params: initialParams } = this.commandRun(id, input.actorId);
+    if (initialParams.mode === "sweep") {
+      throw makeHttpError(409, "A sweep run cannot hand off members.", "work_mode_fixed_members");
+    }
+    const token = typeof input.worker === "string" ? input.worker.trim() : "";
+    if (!token) throw makeHttpError(400, "worker is required.", "missing_worker");
+    const note = input.note?.trim() || "";
+    const requestId = input.requestId?.trim() || null;
+    const fingerprint = JSON.stringify({ index, token, note });
+    if (this.replayedMemberCommand(initialParams, requestId, "reassign", fingerprint) !== null) {
+      const summary = await this.reconcileRun(runId);
+      return { run: summary!, index, cancelledFlightIds: [], replayed: true };
+    }
+
+    const isSynth = index === initialParams.workers.length && initialParams.synthesizer !== null;
+    const current = isSynth ? initialParams.synthesizer : initialParams.workers[index];
+    if (!current || !Number.isSafeInteger(index)) {
+      throw makeHttpError(404, `No member ${index} in this run.`, "work_member_not_found");
+    }
+    const resolved = await this.resolveSingleWorker(token, {
+      index,
+      stageRole: current.stageRole === "item" || current.stageRole === "page" ? "worker" : current.stageRole,
+      stageIndex: current.stageIndex,
+      projectPath: initialParams.projectPath,
+    });
+
+    const cancelledFlightIds = await this.withRunLock(runId, async () => {
+      const fresh = this.deps.runs.getRun(runId);
+      if (!fresh || !isPersistedWorkPlanParams(fresh.params)) {
+        throw makeHttpError(404, `No work run found for "${id}".`, "work_run_not_found");
+      }
+      this.assertChangeable(fresh, "hand off members");
+      const params = fresh.params;
+      const prior = isSynth ? params.synthesizer : params.workers[index];
+      if (!prior) throw makeHttpError(404, `No member ${index} in this run.`, "work_member_not_found");
+      if (prior.state === "completed") {
+        throw makeHttpError(409, "This member already finished.", "work_member_terminal");
+      }
+      if (params.mode === "relay" && prior.state === "cancelled") {
+        throw makeHttpError(409, "This relay already stopped at this stage.", "work_member_terminal");
+      }
+
+      const reason = `Handed off to ${resolved.label}.`;
+      const stop = await this.stopMemberFlight(prior, reason);
+      if (!stop.stopped) {
+        throw makeHttpError(409, "The member's turn did not stop. Try again.", "work_member_still_running");
+      }
+      const live = prior.flightId ? this.deps.getFlight?.(prior.flightId) : undefined;
+      const priorSummary = (live?.summary ?? prior.summary ?? "").trim();
+      const priorLink = prior.workId ? this.followUrl(prior.workId) : null;
+      const lines = [`Handed off from ${prior.label}.`];
+      if (note) lines.push(`Operator note: ${note}`);
+      lines.push(priorSummary ? `Their progress so far: ${priorSummary}` : "They had not reported progress yet.");
+      if (priorLink) lines.push(`Their turn: ${priorLink}`);
+      else if (prior.flightId) lines.push(`Their flight: ${prior.flightId}`);
+
+      const next: WorkPlanResolvedWorker = {
+        ...resolved,
+        index: prior.index,
+        label: prior.stageRole === "item" ? `${resolved.label} #${prior.index + 1}: ${shortItemLabel(prior.item ?? "")}` : resolved.label,
+        stageRole: prior.stageRole,
+        stageIndex: prior.stageIndex,
+        item: prior.item ?? null,
+        // A bake-off contender keeps its checkout, so the new target picks up its work.
+        projectPath: prior.worktreePath ?? resolved.projectPath,
+        worktreePath: prior.worktreePath ?? null,
+        branchName: prior.branchName ?? null,
+        workId: null,
+        invocationId: null,
+        flightId: null,
+        state: "planned",
+        summary: null,
+        output: null,
+        error: null,
+        startedAt: null,
+        completedAt: null,
+        addedAt: prior.addedAt ?? null,
+        attempt: (prior.attempt ?? 0) + 1,
+        reassignedFrom: {
+          label: prior.label,
+          agentTarget: prior.agentTarget ?? null,
+          flightId: prior.flightId ?? null,
+          workId: prior.workId ?? null,
+          state: isTerminalWorkerState(prior.state) ? prior.state : "cancelled",
+          at: this.now(),
+        },
+        handoffNote: lines.join("\n"),
+      };
+
+      const latest = this.deps.runs.getRun(runId);
+      const latestParams = latest && isPersistedWorkPlanParams(latest.params) ? latest.params : params;
+      const retired = prior.flightId
+        ? Array.from(new Set([...(latestParams.retiredFlightIds ?? []), prior.flightId]))
+        : latestParams.retiredFlightIds;
+      const workers = isSynth ? latestParams.workers : latestParams.workers.map((w, i) => (i === index ? next : w));
+      this.deps.runs.updateRunParams(runId, {
+        ...latestParams,
+        workers,
+        synthesizer: isSynth ? next : latestParams.synthesizer,
+        retiredFlightIds: retired,
+        memberCommands: this.rememberMemberCommand(latestParams, requestId, "reassign", fingerprint, index),
+      } as unknown as Record<string, unknown>);
+      return stop.flightId ? [stop.flightId] : [];
+    });
+
+    const summary = await this.reconcileRun(runId);
+    return { run: summary!, index, cancelledFlightIds, replayed: false };
   }
 
   private deriveTerminalSummary(params: PersistedWorkPlanParams, state: "done" | "cancelled"): string {
@@ -2729,7 +3166,9 @@ export class BrokerWorkOrchestrator {
       const initialRun = this.deps.runs.getRun(runId);
       if (!initialRun || !isPersistedWorkPlanParams(initialRun.params)) return;
       if (this.isCancelRequested(runId)) return;
-      if (initialRun.state !== "active") {
+      // A flight stopped by a hand-off or removal no longer speaks for its member.
+      if (initialRun.params.retiredFlightIds?.includes(flight.id)) return;
+      if (initialRun.state !== "active" && initialRun.state !== "paused") {
         // Repair a stale root work item if an earlier terminal root write failed.
         await this.reconcileTerminalRootWorkItemLocked(initialRun, initialRun.params);
         return;
@@ -2748,9 +3187,11 @@ export class BrokerWorkOrchestrator {
       // cancellation and completion always agree on a single serialized terminal transition.
       const run = this.deps.runs.getRun(runId);
       if (!run || !isPersistedWorkPlanParams(run.params)) return;
-      if (run.state !== "active" || this.isCancelRequested(runId)) return;
+      if ((run.state !== "active" && run.state !== "paused") || this.isCancelRequested(runId)) return;
 
       const params = run.params;
+      // While paused, record what finished but start nothing; resume advances the run.
+      const held = run.state === "paused";
 
       const applyTerminal = (worker: WorkPlanResolvedWorker): WorkPlanResolvedWorker => ({
         ...worker,
@@ -2767,6 +3208,10 @@ export class BrokerWorkOrchestrator {
         if (stageRole === "synthesizer" && params.synthesizer) {
           if (isTerminalWorkerState(params.synthesizer.state)) return;
           const nextSynth = applyTerminal(params.synthesizer);
+          if (held) {
+            this.deps.runs.updateRunParams(runId, { ...params, synthesizer: nextSynth } as unknown as Record<string, unknown>);
+            return;
+          }
           const failed = nextSynth.state !== "completed";
           const nextParams: PersistedWorkPlanParams = {
             ...params,
@@ -2793,6 +3238,7 @@ export class BrokerWorkOrchestrator {
         // If this worker is already terminal, recover a stranded synthesis handoff or pool slot if needed,
         // otherwise treat the replay as a strict no-op.
         if (isTerminalWorkerState(params.workers[idx]!.state)) {
+          if (held) return;
           if (this.hasPendingPanelSynthesis(params)) {
             await this.advanceCompletedPanel(run, params, completedAt);
           } else if (params.mode === "pool" && this.findPendingPoolDispatchIndices(runId, params).length > 0) {
@@ -2809,6 +3255,10 @@ export class BrokerWorkOrchestrator {
         const nextWorkers = [...params.workers];
         nextWorkers[idx] = applyTerminal(nextWorkers[idx]!);
         const nextParams: PersistedWorkPlanParams = { ...params, workers: nextWorkers };
+        if (held) {
+          this.deps.runs.updateRunParams(runId, nextParams as unknown as Record<string, unknown>);
+          return;
+        }
 
         const allTerminal = nextWorkers.every((w) => isTerminalWorkerState(w.state));
         if (!allTerminal) {
@@ -2832,6 +3282,7 @@ export class BrokerWorkOrchestrator {
         // If this stage is already terminal, recover any stranded next-stage handoff
         // (queued without a flightId after a crash); otherwise treat the replay as a no-op.
         if (isTerminalWorkerState(params.workers[idx]!.state)) {
+          if (held) return;
           const pendingIdx = this.findPendingRelayStageIndex(params);
           if (pendingIdx > 0) {
             await this.dispatchPendingRelayStage(run, params, pendingIdx);
@@ -2841,6 +3292,10 @@ export class BrokerWorkOrchestrator {
 
         const nextWorkers = [...params.workers];
         nextWorkers[idx] = applyTerminal(nextWorkers[idx]!);
+        if (held) {
+          this.deps.runs.updateRunParams(runId, { ...params, workers: nextWorkers } as unknown as Record<string, unknown>);
+          return;
+        }
 
         if (nextWorkers[idx]!.state !== "completed") {
           const cancelled = nextWorkers[idx]!.state === "cancelled";

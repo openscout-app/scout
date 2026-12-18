@@ -144,3 +144,39 @@ test("only a confirmed orphan is unloaded and unknown launchd jobs are held", as
   expect(existsSync(orphan)).toBe(false);
   expect(existsSync(unknown)).toBe(true);
 });
+
+test("quarantine-identity-file requires --yes --force and moves (never deletes) legacy identity into backup", async () => {
+  const { deps, run } = fixture();
+  const home = deps.home;
+  const canonicalDir = join(home, ".openscout", "identity");
+  const legacyDir = join(home, "Library", "Application Support", "OpenScout");
+  mkdirSync(canonicalDir, { recursive: true });
+  mkdirSync(legacyDir, { recursive: true });
+  const canonicalPath = join(canonicalDir, "node-identity.json");
+  const legacyPath = join(legacyDir, "node-identity.json");
+  writeFileSync(canonicalPath, '{"version":1,"publicKey":"canonical"}\n');
+  writeFileSync(legacyPath, '{"version":1,"publicKey":"legacy"}\n');
+
+  deps.nodeIdentity = () => ({
+    home: { directory: canonicalDir, canonical: true, legacyDirectories: [legacyDir] },
+    path: canonicalPath,
+    pendingAdoption: false,
+    keyId: "key-1",
+    fingerprint: "osc1:aaaa-bbbb",
+    origin: null,
+    conflictingLegacyFiles: [legacyPath],
+    duplicateLegacyFiles: [],
+  });
+
+  const host = await inspectHostInventory(deps);
+  const preview = planHostRepair(host, { yes: true });
+  expect(preview.proposals.some((p) => p.kind === "quarantine-identity-file")).toBe(true);
+  expect(preview.steps.some((s) => s.kind === "quarantine-identity-file")).toBe(false);
+
+  const confirmed = planHostRepair(host, { yes: true, force: true });
+  const outcomes = await executeHostRepair(confirmed, deps, run);
+  expect(outcomes.find((o) => o.kind === "quarantine-identity-file")?.status).toBe("applied");
+  expect(existsSync(legacyPath)).toBe(false);
+  expect(existsSync(canonicalPath)).toBe(true);
+  expect(existsSync(join(home, ".openscout", "backup", "identity-quarantine"))).toBe(true);
+});

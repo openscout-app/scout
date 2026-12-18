@@ -463,13 +463,32 @@ export async function handleSpineNodeRequest(
 
   const request = new Request(url.toString(), { method, headers, body, signal: abortController.signal });
   const response = await handler(request);
+  await pipeWebResponseToNode(response, res, {
+    drainTimeoutMs,
+    onShed: deps.onStreamShed,
+    abort: () => abortController.abort(),
+  });
+  return true;
+}
+
+/**
+ * Writes a fetch `Response` (headers, then body) to a Node response with
+ * bounded backpressure: a consumer that does not drain within
+ * `drainTimeoutMs` is shed and its connection destroyed.
+ */
+export async function pipeWebResponseToNode(
+  response: Response,
+  res: RuntimeHttpResponseLike,
+  options: { drainTimeoutMs?: number; onShed?: (reason: string) => void; abort?: () => void } = {},
+): Promise<void> {
+  const drainTimeoutMs = options.drainTimeoutMs ?? DEFAULT_NODE_DRAIN_TIMEOUT_MS;
   const outHeaders: Record<string, string> = {};
   response.headers.forEach((value, key) => { outHeaders[key] = value; });
   res.writeHead(response.status, outHeaders);
 
   if (!response.body) {
     res.end();
-    return true;
+    return;
   }
 
   const reader = response.body.getReader();
@@ -487,8 +506,8 @@ export async function handleSpineNodeRequest(
         const outcome = await waitForNodeDrain(res, drainTimeoutMs);
         if (outcome === "timeout") {
           shed = true;
-          deps.onStreamShed?.("node_writable_backpressure");
-          abortController.abort();
+          options.onShed?.("node_writable_backpressure");
+          options.abort?.();
           await reader.cancel();
           res.destroy?.();
           break;
@@ -504,5 +523,4 @@ export async function handleSpineNodeRequest(
       res.end();
     }
   }
-  return true;
 }

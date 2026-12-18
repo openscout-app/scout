@@ -277,6 +277,18 @@ export class WorkRunStore {
     })();
   }
 
+  /** Sets a paused run active again and clears its failure count. */
+  resumeRun(runId: string): WorkRunRecord {
+    return this.database.transaction(() => {
+      const existing = this.getRun(runId);
+      if (!existing) throw new Error(`Work run not found: ${runId}`);
+      this.database.query(
+        "UPDATE work_runs SET state = 'active', failure_count = 0, updated_at = ?1 WHERE id = ?2",
+      ).run(this.now(), runId);
+      return this.getRun(runId)!;
+    })();
+  }
+
   /** Merges a JSON patch into `work_runs.params_json` inside a transaction. */
   updateRunParams(runId: string, patch: Record<string, unknown>): WorkRunRecord {
     return this.database.transaction(() => {

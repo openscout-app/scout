@@ -1,3 +1,12 @@
+import type { SteerOptions, SteerReceipt } from "./broker-steer.js";
+import {
+  intakeTerminalSession,
+  parseTerminalSessionIntakeInput,
+  terminalSessionUpsertedEvent,
+  type TerminalSessionRegistryStore,
+} from "./terminal-session-intake.js";
+import { readAgentThreadingSettings, setAgentThreadingSettings, UnknownAgentThreadingTargetError, type AgentThreadingSettingsDeps } from "./broker-agent-threading-settings.js";
+import { findConversationBindings, listConversationThreads } from "./broker-conversation-threads.js";
 import { brokerPrincipalAccess, PrincipalAccessError } from "./broker-principal-access.js";
 import { projectConnectionsSnapshot } from "./connections-projection.js";
 import { guestGrantStatus } from "./guest-access.js";
@@ -38,9 +47,17 @@ import { DEFINED_OPERATIONS, dispatchOperationHttp } from "./operations/index.js
 import type { RoomConveneService } from "./room-convene-service.js";
 import { readHerdrWorkspaces, type HerdrWorkspacesReadDeps } from "./broker-herdr-workspaces-read.js";
 import { focusHostAgentTerminal, readHostAgentTerminals, type HostAgentTerminalsDeps } from "./broker-host-agent-terminals.js";
-import { handleHostAgentComputerRoute, type HostAgentComputer } from "./broker-host-agent-computer.js";
+import {
+  handleHostAgentComputerRoute,
+  handleHostComputerRpc,
+  handleMeshComputerRpc,
+  type HostAgentComputer,
+  type HostComputerRpcProxyContext,
+} from "./broker-host-agent-computer.js";
 import { createRepoDiffReadHandler, type RepoDiffRead } from "./broker-repo-diff-read.js";
-import { readProviderQuotas } from "./broker-provider-quota-read.js";
+import { readProviderQuotas, summarizeLocalHarnessReadiness } from "./broker-provider-quota-read.js";
+import { redactSecretsDeep } from "@openscout/agent-sessions/secret-redaction";
+import { resolveMeshHost, type MeshProjectSessionStartInput } from "./broker-session-wake.js";
 import { ASSISTANT_CLAIM_HEADER } from "./broker-assistant-claims.js";
 import { extractTraceContextFromHeaders, withTraceSpan } from "./trace-context.js";
 import { handleAttachmentRoute, executeHostAttachmentRead, ATTACHMENT_READ_PATH, type AttachmentHttpDeps } from "./broker-attachments-http.js";
@@ -64,11 +81,14 @@ import { BrokerBusyError } from "./broker-storage-pressure.js";
 import { brokerAttributionFor, brokerAttributionFromMetadata, brokerAttributionParentForRef, brokerAttributionRequiresOperator, brokerPersonActorIds, SenderUnverifiedError } from "./broker-attribution.js";
 import { createHash } from "node:crypto";
 import { BrokerRequestReceipts, ProvenRequestFailure } from "./broker-request-receipts.js";
+import { ExecuteOperationError, ExecuteRegistry, parseExecuteRequest } from "./execute-operations.js";
+import { createProfileExecuteOperations } from "./execute-profile-operations.js";
 import { hasRetiredEndpointRegistration } from "./broker-endpoint-selection.js";
 import { handleBrokerAccessRoute, type BrokerAccessHttpDeps } from "./broker-access-http-routes.js";
 import { handleBrokerMcpEvents } from "./broker-mcp-event-routes.js";
 import type { BrokerMcpEvents } from "./broker-mcp-events.js";
 import { handleBrokerMeshApprovalsRoute, type MeshApprovalsHttpDeps } from "./mesh-approvals.js";
+import { handleBrokerMeshPeerLinkRoute, type MeshPeerLinkHttpDeps } from "./mesh-peer-link.js";
 import type { IntegrationSlackEvents } from "./integration-slack-events.js";
 import type { IntegrationSlackDeliveryService } from "./integration-slack-delivery.js";
 import { BrokerIntegrationSetupService, IntegrationSetupError } from "./broker-integration-setup.js";
@@ -89,6 +109,7 @@ import type {
   AgentEndpoint,
   CollaborationRecord,
   ControlCommand,
+  ConversationBinding,
   ConversationDefinition,
   ConversationReadCursor,
   DeliveryIntent,
@@ -362,7 +383,7 @@ export type BrokerHttpRouterDeps = {
   workLifecycles?: BrokerWorkLifecycleService;
   /** Design sweeps: pinned runs, calibration gates, evidence, and atomic outbox handoffs. */
   workSweeps?: BrokerWorkSweepService;
-  /** Unified multi-agent work orchestrator (`/v1/work/start`, `/v1/work/runs*`, `/v1/work/:id/cancel`). */
+  /** Unified multi-agent work orchestrator (`/v1/work/start`, `/v1/work/runs*`, `/v1/work/:id/{cancel,pause,resume,workers*}`). */
   workOrchestrator?: BrokerWorkOrchestrator;
   /** Boards: a lifecycle's columns and its cards with their content. */
   boards?: BrokerBoardService;
@@ -403,6 +424,8 @@ export type BrokerHttpRouterDeps = {
   hostAgentTerminals?: HostAgentTerminalsDeps;
   /** Computer use through the Scout Computer agent (/v1/host-agent/computer/*). */
   hostAgentComputer?: HostAgentComputer;
+  /** Host resolution and peer forwarding for POST /v1/hosts/computer/rpc. */
+  hostComputerProxy?: Pick<HostComputerRpcProxyContext, "resolveHost" | "forwardPeerRpc">;
   host: string;
   port: number;
   nodeId: string;
@@ -412,13 +435,112 @@ export type BrokerHttpRouterDeps = {
   runtime: BrokerHttpRuntime;
   attributionSnapshot?: () => RuntimeSnapshot;
   requestReceipts?: BrokerRequestReceipts;
+  /** Actions reachable through `execute`. Defaults to Scout's built-in operations. */
+  executeRegistry?: ExecuteRegistry;
   readFlight?: (id: string) => Promise<FlightRecord | undefined>;
+  cancelFlight?: (
+    id: string,
+    options: { reason?: string; force?: boolean; invocationId?: string; allowRemoteForward: boolean },
+  ) => Promise<
+    | {
+        ok: true;
+        cancelled?: boolean;
+        flightId: string;
+        state: "cancelled" | "completed" | "failed";
+        interrupted?: boolean;
+        method?: string | null;
+        transport?: string | null;
+        detail?: string;
+        remoteForwarded?: boolean;
+      }
+    | { ok: false; flightId: string; code: "not_found" | "remote_unreachable" | "unconfirmed"; detail: string }
+  >;
+  steerFlight?: (
+    id: string,
+    options: SteerOptions,
+  ) => Promise<
+    | SteerReceipt & {
+        ok: true;
+        steered: true;
+        flightId: string;
+        method: string | null;
+        transport: string | null;
+        detail?: string;
+        remoteForwarded?: boolean;
+      }
+    | {
+        ok: false;
+        steered: false;
+        flightId: string;
+        code: "not_found" | "flight_terminal" | "remote_unreachable" | "steer_unsupported" | "no_active_turn" | "steer_failed" | "ui_policy_denied" | "no_live_surface" | "invalid_prompt";
+        method: string | null;
+        transport: string | null;
+        reason?: string;
+        detail: string;
+      }
+  >;
+  interruptSession?: (
+    id: string,
+    options: { force?: boolean; reason?: string; host?: string; allowRemoteForward: boolean },
+  ) => Promise<
+    | {
+        ok: true;
+        interrupted: boolean;
+        sessionId: string;
+        nodeId: string;
+        method: string | null;
+        transport: string | null;
+        cancelledFlightId?: string;
+        reason?: string;
+        detail?: string;
+        remoteForwarded?: boolean;
+      }
+    | {
+        ok: false;
+        interrupted: false;
+        sessionId: string;
+        nodeId?: string;
+        code: "not_found" | "remote_unreachable" | "ui_policy_denied" | "no_live_surface" | "no_active_turn" | "unconfirmed";
+        method: string | null;
+        transport: string | null;
+        reason?: string;
+        detail: string;
+      }
+  >;
+  steerSession?: (
+    id: string,
+    options: SteerOptions & { host?: string },
+  ) => Promise<
+    | SteerReceipt & {
+        ok: true;
+        steered: true;
+        sessionId: string;
+        nodeId: string;
+        method: string | null;
+        transport: string | null;
+        detail?: string;
+        remoteForwarded?: boolean;
+      }
+    | {
+        ok: false;
+        steered: false;
+        sessionId: string;
+        nodeId?: string;
+        code: "not_found" | "remote_unreachable" | "steer_unsupported" | "no_active_turn" | "steer_failed" | "ui_policy_denied" | "no_live_surface" | "invalid_prompt";
+        method: string | null;
+        transport: string | null;
+        reason?: string;
+        detail: string;
+      }
+  >;
   readMessage?: (id: string) => Promise<MessageRecord | undefined>;
   readHistoricalInvocationSnapshot?: (id: string) => Promise<{ invocation: InvocationRequest | null; flight: FlightRecord | null; deliveries: DeliveryIntent[] }>;
   deliveryReceiptsOwnedByService?: boolean;
   mcpEvents?: BrokerMcpEvents;
   /** Cross-machine approvals: share this machine's with chosen peers, watch theirs. */
   meshApprovals?: MeshApprovalsHttpDeps;
+  /** Fleet replication: serve this node's shared Spine changes, report peer links and the mirror. */
+  meshPeerLinks?: MeshPeerLinkHttpDeps;
   permissionService?: BrokerPermissionService;
   /** Where the permission rules and their record live; defaults to the operator's own files. */
   permissionFiles?: { policyPath: string; auditPath: string; credentialsPath?: string };
@@ -453,6 +575,10 @@ export type BrokerHttpRouterDeps = {
   getTailDiscovery: (options?: boolean | TailDiscoveryOptions) => DiscoverySnapshot | Promise<DiscoverySnapshot>;
   /** Absent in hosts that do not tail transcripts; the route then answers 404. */
   readTailSessionUsage?: (sessionRefs: readonly string[]) => Promise<TailSessionUsageReply>;
+  /** Proxy `GET /v1/tail/recent?nodeId=<remoteNodeId>` to a trusted remote peer's `/v1/mesh/tail/recent`. */
+  harnessLogin?: ReturnType<typeof import("./broker-harness-login.js").createHarnessLoginManager>;
+  proxyHarnessLogin?: (nodeId: string, path: string, body?: Record<string, unknown>) => Promise<{ status: number; body: unknown }>;
+  proxyRemoteTailRecent?: (remoteNodeId: string, url: URL) => Promise<{ status: number; body: unknown }>;
   nudgeHarnessTopologyScan: () => unknown | Promise<unknown>;
   deliveryHttpService: BrokerDeliveryHttpService;
   durableActionHttpService: BrokerDurableActionHttpService;
@@ -486,13 +612,7 @@ export type BrokerHttpRouterDeps = {
    * in a project that exists on this machine, and returns the registered
    * endpoint so the peer can adopt it. Local start only — never fans out.
    */
-  startMeshProjectSession?: (input: {
-    projectPath: string;
-    harness?: string;
-    model?: string;
-    reasoningEffort?: string;
-    placement?: string;
-    requesterId?: string;
+  startMeshProjectSession?: (input: MeshProjectSessionStartInput & {
     /** Verified at ingress; never read from the request body. */
     peerKeyId?: string;
   }) => Promise<
@@ -520,6 +640,18 @@ export type BrokerHttpRouterDeps = {
   respondToChatQuestion?: (channelId: string, questionId: string, actorId: string, isOperator: boolean, change: unknown) => Promise<import("@openscout/protocol").CollaborationRecord>;
   correctChatMessage?: (channelId: string, messageId: string, actorId: string, canModerate: boolean, change: unknown) => Promise<MessageRecord>;
   updateConversationPins?: (conversationId: string, actorId: string, change: unknown) => Promise<ConversationDefinition | null>;
+  agentThreadingSettings?: AgentThreadingSettingsDeps;
+  setConversationThreading?: (conversationId: string, value: unknown, options?: { dryRun?: boolean; localNodeId?: string }) => Promise<{ conversation: ConversationDefinition; previous: string | null; next: string | null; changed: boolean } | null>;
+  /** Archive or reopen a thread; archiving an agent thread stops its fork session. */
+  setThreadArchived?: (conversationId: string, archived: boolean, options?: { dryRun?: boolean; localNodeId?: string }) => Promise<{
+    conversation: ConversationDefinition;
+    previousArchivedAt: number | null;
+    archivedAt: number | null;
+    changed: boolean;
+    stoppedSessions: string[];
+    /** The thread's unfinished flights that archiving cancelled. */
+    cancelledFlights?: string[];
+  } | null>;
   updateChatPreferences?: (conversationId: string, actorId: string, change: unknown) => Promise<unknown>;
   /** Canonical field mutation; reads current conversation inside the writer. */
   setConversationTitle: (conversationId: string, named: string) => Promise<ConversationDefinition | null>;
@@ -553,6 +685,11 @@ export type BrokerHttpRouterDeps = {
   openRolesDb?: () => ControlPlaneSqliteDatabase | null;
   /** Live fan-out for an event whose record is elsewhere (SSE clients and the in-memory bus); never persisted. */
   publishEphemeralEvent?: (event: ControlEvent) => void;
+  /**
+   * The terminal session registry in the control-plane store. When absent,
+   * the terminal-session routes return 503.
+   */
+  terminalSessions?: () => TerminalSessionRegistryStore | null;
   /** The unended flight holding a role pass lock, for the slot read. */
   runningRolePass?: (assignmentId: string) => { flightId: string } | null;
   /** Page open: return the running pass, or start one when the slot is behind. */
@@ -577,9 +714,14 @@ export type BrokerHttpRouterDeps = {
      */
     peers: {
       listTrustedPeers: () => TrustedPeerRecord[];
+      /** Keys on hold: kept for the operator to restore or revoke. Absent on older stores. */
+      listHeldTrustedPeers?: () => TrustedPeerRecord[];
       trustedPeer: (keyId: string) => TrustedPeerRecord | undefined;
-      upsertTrustedPeer: (peer: TrustedPeerRecord) => void;
+      /** With `supersede` (an enrollment), puts the node's other keys on hold and returns their key IDs. */
+      upsertTrustedPeer: (peer: TrustedPeerRecord, options?: { supersede?: boolean }) => string[] | void;
       revokeTrustedPeer: (keyId: string, at: number) => boolean;
+      /** Takes a key off hold; false when it is not on hold. */
+      restoreTrustedPeer?: (keyId: string) => boolean;
     } | null;
   };
   /**
@@ -750,6 +892,7 @@ export function createBrokerHttpRouter(
     getHarnessTopologySnapshot,
     getTailDiscovery,
     readTailSessionUsage,
+    proxyRemoteTailRecent,
     nudgeHarnessTopologyScan,
     deliveryHttpService,
     durableActionHttpService,
@@ -774,6 +917,9 @@ export function createBrokerHttpRouter(
     updateChatPreferences,
     setConversationTitle,
     updateConversationPins,
+    setConversationThreading,
+    setThreadArchived,
+    agentThreadingSettings,
     correctChatMessage,
     respondToChatQuestion,
     acknowledgeDeliveriesForReadCursor,
@@ -795,6 +941,7 @@ export function createBrokerHttpRouter(
   } = deps;
 
   const requestReceipts = deps.requestReceipts ?? new BrokerRequestReceipts();
+  const executeRegistry = deps.executeRegistry ?? new ExecuteRegistry(createProfileExecuteOperations());
   const readRepoDiff = createRepoDiffReadHandler(deps.readRepoDiff);
   const readSessionMaterials = createSessionMaterialsRead({ nodeId, readCache: deps.readObservedSessionCache,
     readEndpoints: runtime.peek ? () => runtime.peek!().endpoints : undefined });
@@ -1511,9 +1658,42 @@ export function createBrokerHttpRouter(
     const result = await focusHostAgentTerminal(deps.hostAgentTerminals ?? {}, input);
     json(response, result.status, result.body); return;
   }
-  if (await handleHostAgentComputerRoute(request, response, url, deps.hostAgentComputer, {
+  if (url.pathname.startsWith("/v1/host-agent/computer/") && await handleHostAgentComputerRoute(request, response, url, deps.hostAgentComputer, {
     operatorHub: deps.operatorHub,
     verifiedAgentId: access.claims?.agentId,
+  })) return;
+  if (url.pathname === "/v1/mesh/computer/rpc" && await handleMeshComputerRpc(request, response, url, deps.hostAgentComputer, {
+    operatorHub: deps.operatorHub,
+    peerNode: (keyId) => {
+      const fromAttachments = deps.attachments?.peerNode?.(keyId);
+      if (fromAttachments) return fromAttachments;
+      const peer = meshTrust?.peers?.trustedPeer(keyId);
+      return peer && !peer.revokedAt && (!peer.expiresAt || peer.expiresAt > Date.now()) ? peer.nodeId : undefined;
+    },
+  })) return;
+  if (url.pathname === "/v1/hosts/computer/rpc" && await handleHostComputerRpc(request, response, url, deps.hostAgentComputer, {
+    operatorHub: deps.operatorHub,
+    verifiedAgentId: access.claims?.agentId,
+    resolveHost: deps.hostComputerProxy?.resolveHost ?? (
+      typeof runtime.snapshot === "function"
+        ? (hostName) => {
+            const snapshot = runtime.snapshot();
+            const trustedNodeIds = new Set(
+              (meshTrust?.peers?.listTrustedPeers() ?? [])
+                .filter((peer) => !peer.revokedAt && (!peer.expiresAt || peer.expiresAt > Date.now()))
+                .flatMap((peer) => peer.nodeId ? [peer.nodeId] : []),
+            );
+            return resolveMeshHost({
+              host: hostName,
+              localNode: snapshot.nodes[nodeId],
+              nodes: Object.values(snapshot.nodes).filter((node) => !meshId || node.meshId === meshId),
+              trustedNodeIds,
+              isReachable: (node) => Boolean(node.brokerUrl),
+            });
+          }
+        : undefined
+    ),
+    forwardPeerRpc: deps.hostComputerProxy?.forwardPeerRpc,
   })) return;
   if (url.pathname === "/v1/assistant-claims" || url.pathname.startsWith("/v1/assistant-claims/")) {
     if (request.transportContext?.transport === "remote" || request.transportContext?.guest || request.headers.origin || request.headers["x-openscout-forwarded-node-id"]) { json(response, 403, { error: "local_only" }); return; }
@@ -1946,6 +2126,9 @@ export function createBrokerHttpRouter(
   if (url.pathname.startsWith("/v1/mesh/approvals/") || url.pathname.startsWith("/v1/approvals/remote")) {
     if (await handleBrokerMeshApprovalsRoute(request, response, url, method, deps.meshApprovals ?? {})) return;
   }
+  if (url.pathname === "/v1/mesh/changes/stream" || url.pathname.startsWith("/v1/mesh/peer-")) {
+    if (await handleBrokerMeshPeerLinkRoute(request, response, url, method, deps.meshPeerLinks ?? {})) return;
+  }
   if (method === "GET" && url.pathname === "/v1/mesh/diagnostics") {
     const context = request.transportContext;
     if (!context || context.transport === "remote" || context.guest || context.scoped) {
@@ -1998,15 +2181,22 @@ export function createBrokerHttpRouter(
   }
   if (method === "POST" && (url.pathname === "/v1/diagnostics/reports/collect"
     || url.pathname === "/v1/diagnostics/reports/upload"
+    || url.pathname === "/v1/mesh/bridge/inventory"
     || url.pathname === "/v1/mesh/bridge/feedback/collect"
     || url.pathname === "/v1/mesh/bridge/feedback/upload")) {
     const context = request.transportContext;
-    if (!context || context.transport === "remote" || context.guest || context.scoped) {
+    if (!context || context.transport === "remote" || context.guest || context.scoped
+      || (url.pathname.endsWith("/inventory") && (!["loopback", "unix-socket"].includes(context.transport)
+        || context.peer || request.headers.origin !== undefined || request.headers["x-openscout-forwarded-node-id"] !== undefined))) {
       json(response, 403, { error: "local_bridge_required" }); return;
     }
     if (!deps.meshFeedback) { json(response, 503, { error: "feedback_unavailable" }); return; }
     try {
       const body = await readRequestBody<unknown>(request, { maxBytes: 16 * 1024 }).catch(() => null);
+      if (url.pathname.endsWith("/inventory")) {
+        json(response, 200, await deps.meshFeedback.inventory(body));
+        return;
+      }
       const bridge = url.pathname.startsWith("/v1/mesh/bridge/");
       const result = url.pathname.endsWith("/collect")
         ? await deps.meshFeedback.collect(body, bridge) : await deps.meshFeedback.upload(body, bridge);
@@ -2578,6 +2768,9 @@ export function createBrokerHttpRouter(
   const conversationQuestionMatch = method === "POST" ? url.pathname.match(/^\/v1\/conversations\/([^/]+)\/questions\/([^/]+)\/respond$/) : null;
   const conversationCorrectionsMatch = method === "POST" ? url.pathname.match(/^\/v1\/conversations\/([^/]+)\/corrections$/) : null;
   const conversationPinsMatch = method === "POST" ? url.pathname.match(/^\/v1\/conversations\/([^/]+)\/pins$/) : null;
+  const agentThreadingMatch = method === "GET" || method === "POST" ? url.pathname.match(/^\/v1\/agents\/([^/]+)\/threading$/) : null;
+  const conversationThreadingMatch = method === "POST" ? url.pathname.match(/^\/v1\/conversations\/([^/]+)\/threading$/) : null;
+  const conversationArchiveMatch = method === "POST" ? url.pathname.match(/^\/v1\/conversations\/([^/]+)\/archive$/) : null;
   const conversationTitleMatch = method === "POST"
     ? url.pathname.match(/^\/v1\/conversations\/([^/]+)\/title$/)
     : null;
@@ -2953,13 +3146,48 @@ export function createBrokerHttpRouter(
     // Scout 0.7.2: say per peer whether its ML-DSA-65 key is on file, and
     // which peers were refused for being classical-only, with the upgrade.
     const postQuantum = postQuantumStatusWithPairing();
+    const withPostQuantum = (peer: TrustedPeerRecord) => ({
+      ...peer,
+      postQuantum: Boolean(trustedPeerPqSigningKey(peer.metadata)),
+    });
     json(response, 200, {
-      peers: meshTrust.peers.listTrustedPeers().map((peer) => ({
-        ...peer,
-        postQuantum: Boolean(trustedPeerPqSigningKey(peer.metadata)),
-      })),
+      peers: meshTrust.peers.listTrustedPeers().map(withPostQuantum),
+      // Keys on hold are listed apart, so older clients reading `peers` never
+      // take one for a key in use.
+      held: (meshTrust.peers.listHeldTrustedPeers?.() ?? []).map(withPostQuantum),
       postQuantum,
     });
+    return;
+  }
+
+  if (method === "POST" && url.pathname === "/v1/trust/restore") {
+    if (!meshTrust) {
+      notFound(response);
+      return;
+    }
+    if (denyRemoteMutation()) return;
+    if (!meshTrust.peers?.restoreTrustedPeer) {
+      trustPersistenceUnavailable(response);
+      return;
+    }
+    try {
+      const body = await readRequestBody<{ keyId: string }>(request);
+      const keyId = normalizeTrustKeyId(body.keyId);
+      if (!keyId) {
+        badRequest(response, "keyId must be the full 64-char lowercase SHA-256 hex key ID");
+        return;
+      }
+      if (!meshTrust.peers.restoreTrustedPeer(keyId)) {
+        json(response, 404, {
+          error: "not_on_hold",
+          detail: "no trusted peer key on hold with that key ID",
+        });
+        return;
+      }
+      json(response, 200, { keyId, state: "restored" });
+    } catch (error) {
+      badRequest(response, error);
+    }
     return;
   }
 
@@ -2991,7 +3219,7 @@ export function createBrokerHttpRouter(
       if (!revoked) {
         json(response, 404, {
           error: "unknown_peer",
-          detail: "no active trusted peer with that key ID",
+          detail: "no active or held trusted peer with that key ID",
         });
         return;
       }
@@ -3081,8 +3309,9 @@ export function createBrokerHttpRouter(
           ...(tlsPin ? { tlsSpkiFingerprint: tlsPin } : {}),
           ...(pqKey ? { metadata: { [TRUSTED_PEER_PQ_KEY_METADATA]: pqKey } } : {}),
         };
-        meshTrust.peers.upsertTrustedPeer(peer);
-        json(response, 200, { peer });
+        // An enrollment: a node trusted again under a new key puts its old one on hold.
+        const superseded = meshTrust.peers.upsertTrustedPeer(peer, { supersede: true }) ?? [];
+        json(response, 200, { peer, ...(superseded.length > 0 ? { superseded } : {}) });
         return;
       }
       const existing = meshTrust.peers.trustedPeer(keyId);
@@ -3148,6 +3377,59 @@ export function createBrokerHttpRouter(
       conversations,
       ...(includeReadCursors ? { readCursors: { ...(peek?.readCursors ?? {}) } } : {}),
     });
+    return;
+  }
+
+  if (method === "GET" && url.pathname === "/v1/bindings") {
+    if (denyRemoteMutation()) return;
+    try {
+      const param = (name: string) => url.searchParams.get(name)?.trim() || undefined;
+      const bindings = (runtime.snapshot() as { bindings?: Record<string, ConversationBinding> }).bindings ?? {};
+      json(response, 200, {
+        bindings: findConversationBindings(bindings, {
+          conversationId: param("conversationId"),
+          platform: param("platform"),
+          externalChannelId: param("externalChannelId"),
+          externalThreadId: url.searchParams.has("externalThreadId") ? url.searchParams.get("externalThreadId")!.trim() : undefined,
+          installationId: param("installationId"),
+        }),
+      });
+    } catch (error) {
+      json(response, error instanceof TypeError ? 400 : 503,
+        { error: "bindings_unavailable", detail: error instanceof Error ? error.message : String(error) });
+    }
+    return;
+  }
+
+  const conversationThreadsMatch = method === "GET" ? url.pathname.match(/^\/v1\/conversations\/([^/]+)\/threads$/) : null;
+  if (conversationThreadsMatch) {
+    if (denyRemoteMutation()) return;
+    try {
+      const id = decodeURIComponent(conversationThreadsMatch[1]!);
+      if (!id || id.length > 1024) throw new TypeError("invalid conversation id");
+      const peek = runtime.peek?.();
+      const full = runtime.snapshot();
+      const snapshot = {
+        conversations: peek?.conversations ?? full.conversations,
+        invocations: full.invocations,
+        flights: peek?.flights ?? (full as { flights?: Record<string, FlightRecord> }).flights,
+      };
+      if (!Object.hasOwn(snapshot.conversations, id)) {
+        json(response, 404, { error: "conversation_not_found" });
+        return;
+      }
+      const limitParam = url.searchParams.get("limit")?.trim();
+      const limit = limitParam ? Number(limitParam) : undefined;
+      if (limit !== undefined && !Number.isFinite(limit)) throw new TypeError("invalid limit");
+      json(response, 200, listConversationThreads(snapshot, id, {
+        cursor: url.searchParams.get("cursor")?.trim() || undefined,
+        limit,
+        includeArchived: parseBooleanQueryParam(url.searchParams.get("includeArchived")),
+      }));
+    } catch (error) {
+      json(response, error instanceof TypeError || error instanceof URIError ? 400 : 503,
+        { error: "conversation_threads_unavailable", detail: error instanceof Error ? error.message : String(error) });
+    }
     return;
   }
 
@@ -3346,8 +3628,36 @@ export function createBrokerHttpRouter(
 
   if (method === "GET" && url.pathname === "/v1/tail/recent") {
     try { parseTailRecentFilters(url); } catch { json(response, 400, { error: "invalid_tail_filters" }); return; }
+    const requestedNodeId = url.searchParams.get("nodeId")?.trim();
+    if (requestedNodeId && requestedNodeId !== nodeId) {
+      if (!proxyRemoteTailRecent) {
+        json(response, 503, { error: "remote_tail_unavailable" });
+        return;
+      }
+      const proxied = await proxyRemoteTailRecent(requestedNodeId, url);
+      json(response, proxied.status, proxied.body);
+      return;
+    }
     const result = await brokerRepoTailService.readTailRecentPayloadWithTiming(url);
     jsonWithHeaders(response, 200, result.payload, {
+      "Server-Timing": serverTimingHeader(result.timings),
+    });
+    return;
+  }
+
+  if (method === "GET" && url.pathname === "/v1/mesh/tail/recent") {
+    let filters: ReturnType<typeof parseTailRecentFilters>;
+    try { filters = parseTailRecentFilters(url); } catch { json(response, 400, { error: "invalid_tail_filters" }); return; }
+    if (!filters.sessionId?.trim() && !filters.query?.trim()) {
+      json(response, 400, { error: "session_or_query_required", detail: "GET /v1/mesh/tail/recent requires sessionId or query" });
+      return;
+    }
+    const sanitized = new URL(url.toString());
+    const parsedLimit = Number.parseInt(sanitized.searchParams.get("limit") ?? "40", 10);
+    const boundedLimit = Number.isFinite(parsedLimit) && parsedLimit > 0 ? Math.min(parsedLimit, 100) : 40;
+    sanitized.searchParams.set("limit", String(boundedLimit));
+    const result = await brokerRepoTailService.readTailRecentPayloadWithTiming(sanitized);
+    jsonWithHeaders(response, 200, redactSecretsDeep(result.payload), {
       "Server-Timing": serverTimingHeader(result.timings),
     });
     return;
@@ -3531,6 +3841,46 @@ export function createBrokerHttpRouter(
     return;
   }
 
+  if (agentThreadingMatch) {
+    try {
+      if (!agentThreadingSettings) throw new Error("Agent threading is unavailable; update the runtime.");
+      const agentId = decodeURIComponent(agentThreadingMatch[1]!);
+      if (method === "GET") {
+        json(response, 200, await readAgentThreadingSettings(agentId, agentThreadingSettings));
+      } else {
+        const body = await readRequestBody<{ threading?: unknown; scope?: unknown; dryRun?: unknown }>(request);
+        if (!("threading" in body)) throw new Error("threading is required: \"fork\", \"off\" or null");
+        json(response, 200, { ok: true, ...await setAgentThreadingSettings(agentId, { threading: body.threading, scope: body.scope, dryRun: body.dryRun === true }, agentThreadingSettings) });
+      }
+    } catch (error) {
+      if (error instanceof UnknownAgentThreadingTargetError) json(response, 404, { error: error.message });
+      else badRequest(response, error);
+    }
+    return;
+  }
+
+  if (conversationArchiveMatch) {
+    try {
+      if (!setThreadArchived) throw new Error("Thread archiving is unavailable; update the runtime.");
+      const body = await readRequestBody<{ archived?: unknown; dryRun?: unknown }>(request);
+      if (body.archived !== undefined && typeof body.archived !== "boolean") throw new Error("archived must be true or false");
+      const result = await setThreadArchived(decodeURIComponent(conversationArchiveMatch[1]!), body.archived !== false, { dryRun: body.dryRun === true, localNodeId: nodeId });
+      json(response, result ? 200 : 404, result ? { ok: true, dryRun: body.dryRun === true, ...result } : { error: "unknown conversation" });
+    } catch (error) { badRequest(response, error); }
+    return;
+  }
+
+  if (conversationThreadingMatch) {
+    try {
+      if (!setConversationThreading) throw new Error("Conversation threading is unavailable; update the runtime.");
+      const body = await readRequestBody<{ threading?: unknown; dryRun?: unknown }>(request);
+      if (!("threading" in body)) throw new Error("threading is required: \"fork\", \"off\" or null");
+      const result = await setConversationThreading(decodeURIComponent(conversationThreadingMatch[1]!), body.threading, { dryRun: body.dryRun === true, localNodeId: nodeId });
+      json(response, result ? 200 : 404, result ? { ok: true, dryRun: body.dryRun === true, ...result } : { error: "unknown conversation" });
+    } catch (error) { badRequest(response, error); }
+    return;
+  }
+
   if (conversationTitleMatch) {
     try {
       const conversationId = decodeURIComponent(conversationTitleMatch[1] ?? "");
@@ -3704,6 +4054,72 @@ export function createBrokerHttpRouter(
         } else {
           badRequest(response, error);
         }
+      }
+      return;
+    }
+
+    // Operator commands on a running swarm: pause, resume, and member changes.
+    const runCommandMatch = /^\/v1\/work\/([^/]+)\/(pause|resume|workers)$/.exec(url.pathname)
+      ?? /^\/v1\/work\/([^/]+)\/workers\/(\d+)\/(cancel|reassign)$/.exec(url.pathname);
+    if (method === "POST" && runCommandMatch) {
+      const sendCommandError = (error: unknown) => {
+        if (senderUnverified(response, error)) return;
+        const status = (error as { status?: number } | null)?.status;
+        if (typeof status === "number" && status >= 400 && status < 600) {
+          const code = (error as { code?: string } | null)?.code;
+          json(response, status, {
+            error: error instanceof Error ? error.message : String(error),
+            ...(code ? { code } : {}),
+          });
+        } else {
+          badRequest(response, error);
+        }
+      };
+      try {
+        const id = decodeURIComponent(runCommandMatch[1]!);
+        const body = await readRequestBody<Record<string, unknown>>(request, { maxBytes: 64 * 1024 });
+        if (typeof body !== "object" || body === null || Array.isArray(body)) {
+          json(response, 400, { error: "Command body must be a JSON object." });
+          return;
+        }
+        for (const key of ["reason", "worker", "item", "note", "requestId", "requesterId"] as const) {
+          if (body[key] !== undefined && typeof body[key] !== "string") {
+            json(response, 400, { error: `${key} must be a string.` });
+            return;
+          }
+        }
+        const text = (key: string) => (typeof body[key] === "string" ? (body[key] as string) : undefined);
+        const attribution = brokerAttributionFor({ claimedActorId: text("requesterId"), context: request.transportContext,
+          personActorIds: brokerPersonActorIds(currentAttributionSnapshot()) });
+        const actorId = attribution.actorId;
+        const verb = runCommandMatch.length === 4 ? runCommandMatch[3]! : runCommandMatch[2]!;
+        const index = runCommandMatch.length === 4 ? Number(runCommandMatch[2]) : -1;
+        let result: unknown;
+        if (verb === "pause") {
+          result = await orchestrator.pause(id, { reason: text("reason"), actorId });
+        } else if (verb === "resume") {
+          result = await orchestrator.resume(id, { actorId });
+        } else if (verb === "workers") {
+          result = await orchestrator.addWorker(id, {
+            worker: text("worker"), item: text("item"), requestId: text("requestId"), actorId,
+          });
+        } else if (verb === "cancel") {
+          result = await orchestrator.removeWorker(id, index, {
+            reason: text("reason"), requestId: text("requestId"), actorId,
+          });
+        } else {
+          const worker = text("worker");
+          if (!worker?.trim()) {
+            json(response, 400, { error: "worker is required.", code: "missing_worker" });
+            return;
+          }
+          result = await orchestrator.reassignWorker(id, index, {
+            worker, note: text("note"), requestId: text("requestId"), actorId,
+          });
+        }
+        json(response, 200, result);
+      } catch (error) {
+        sendCommandError(error);
       }
       return;
     }
@@ -4129,6 +4545,59 @@ export function createBrokerHttpRouter(
     return;
   }
 
+  if (method === "GET" && url.pathname === "/v1/terminal-sessions") {
+    if (terminalSessionRouteRefused(request)) {
+      json(response, 403, { error: "local_only" });
+      return;
+    }
+    try {
+      const store = deps.terminalSessions?.() ?? null;
+      if (!store) {
+        json(response, 503, { error: "terminal_sessions_unavailable", detail: "control-plane store not open" });
+        return;
+      }
+      const limitParam = Number.parseInt(url.searchParams.get("limit") ?? "", 10);
+      const harness = url.searchParams.get("harness")?.trim();
+      const sourceSessionId = url.searchParams.get("sourceSessionId")?.trim();
+      const backend = url.searchParams.get("backend")?.trim();
+      const sessions = store.listTerminalSessions({
+        ...(harness ? { harness } : {}),
+        ...(sourceSessionId ? { sourceSessionId } : {}),
+        ...(backend ? { backend } : {}),
+        limit: Number.isFinite(limitParam) && limitParam > 0 ? Math.min(limitParam, 500) : 100,
+      });
+      json(response, 200, { ok: true, count: sessions.length, sessions });
+    } catch (error) {
+      badRequest(response, error);
+    }
+    return;
+  }
+
+  if (method === "POST" && url.pathname === "/v1/terminal-sessions/intake") {
+    if (terminalSessionRouteRefused(request)) {
+      json(response, 403, { error: "local_only" });
+      return;
+    }
+    try {
+      const store = deps.terminalSessions?.() ?? null;
+      if (!store) {
+        json(response, 503, { error: "terminal_sessions_unavailable", detail: "control-plane store not open" });
+        return;
+      }
+      const body = await readRequestBody<Record<string, unknown>>(request, { maxBytes: 64 * 1024 });
+      const input = parseTerminalSessionIntakeInput(body);
+      const source = typeof body.source === "string" && body.source.trim() ? body.source.trim() : "scout-runtime";
+      const record = intakeTerminalSession(store, input, { source });
+      // The runtime wrote the row, so the change is the node's. Session hooks
+      // call this unsigned; the event names a row, not a speaker.
+      deps.publishEphemeralEvent?.(terminalSessionUpsertedEvent(record, deps.nodeId));
+      json(response, 200, { ok: true, session: record });
+    } catch (error) {
+      badRequest(response, error);
+    }
+    return;
+  }
+
   if (method === "GET" && url.pathname === "/v1/roles/slots") {
     try {
       const db = deps.openRolesDb?.() ?? null;
@@ -4519,6 +4988,69 @@ export function createBrokerHttpRouter(
     json(response, result.status, result.body); return;
   }
 
+  const mayUseControlRoute = (peer: boolean) => {
+    const ctx = request.transportContext;
+    if (!ctx || ctx.guest || ctx.scoped || request.headers.origin !== undefined) return false;
+    return peer ? ctx.peer?.tier === "control"
+      : ["unix-socket", "loopback"].includes(ctx.transport) && !ctx.peer && !forwardedNodeId;
+  };
+  async function handleLogin(action: "start" | "status" | "callback" | "cancel", id = "") {
+    const mesh = url.pathname.startsWith("/v1/mesh/");
+    if (!mayUseControlRoute(mesh) || access.restricted()) {
+      json(response, 403, { error: "forbidden" }); return;
+    }
+    response.setHeader?.("Cache-Control", "no-store");
+    try {
+      if (action !== "start" && !/^[a-f0-9-]{36}$/.test(id)) throw new TypeError();
+      const body = method === "POST" ? await readRequestBody<Record<string, unknown>>(request, { maxBytes: 8192 }) : {};
+      if (!body || typeof body !== "object" || Array.isArray(body)) throw new TypeError();
+      // Do not proxy arbitrary fields or credential payloads across the mesh.
+      const allowed = action === "start" ? ["host", "harness", "console", "claudeai", "sso", "email", "force"]
+        : action === "callback" ? ["host", "code", "state"] : ["host"];
+      if (Object.keys(body).some(key => !allowed.includes(key))) throw new TypeError();
+      if (body.force !== undefined && typeof body.force !== "boolean") throw new TypeError();
+      if (action === "start" && body.harness !== "claude" && body.harness !== "codex") throw new TypeError();
+      if (action === "callback" && (typeof body.code !== "string" || typeof body.state !== "string")) throw new TypeError();
+      const host = method === "GET" ? url.searchParams.get("host") ?? undefined : body.host;
+      if (host !== undefined) {
+        if (mesh || typeof host !== "string" || !host.trim()) throw new TypeError();
+        const target = deps.hostComputerProxy?.resolveHost?.(host);
+        if (target?.kind !== "local") {
+          if (target?.kind !== "peer" || !deps.proxyHarnessLogin) {
+            json(response, 403, { error: target?.kind ?? "unknown_host" }); return;
+          }
+          delete body.host;
+          const result = await deps.proxyHarnessLogin(target.node.id, "/v1/mesh" + url.pathname.slice(3), method === "POST" ? body : undefined);
+          json(response, result.status, result.body); return;
+        }
+      }
+      const login = deps.harnessLogin;
+      if (!login) { json(response, 503, { error: "login_unavailable" }); return; }
+      const result = action === "start" ? await login.start(body)
+        : action === "status" ? login.status(id)
+        : action === "cancel" ? login.cancel(id) : await login.deliverCallback(id, body);
+      json(response, 200, result);
+    } catch (error) {
+      if (error instanceof TypeError || error instanceof SyntaxError) json(response, 400, { error: "invalid_login_request" });
+      else if (error instanceof Error && "code" in error && error.code === "already_signed_in") json(response, 409, { error: "already_signed_in" });
+      else json(response, 409, { error: "login_conflict" });
+    }
+  }
+  if (method === "POST" && url.pathname === "/v1/harnesses/login/start") return handleLogin("start");
+  const localStatusLogin = method === "GET" ? url.pathname.match(/^\/v1\/harnesses\/login\/([^/]+)$/) : null;
+  if (localStatusLogin) return handleLogin("status", localStatusLogin[1]);
+  const localCallbackLogin = method === "POST" ? url.pathname.match(/^\/v1\/harnesses\/login\/([^/]+)\/callback$/) : null;
+  if (localCallbackLogin) return handleLogin("callback", localCallbackLogin[1]);
+  const localCancelLogin = method === "POST" ? url.pathname.match(/^\/v1\/harnesses\/login\/([^/]+)\/cancel$/) : null;
+  if (localCancelLogin) return handleLogin("cancel", localCancelLogin[1]);
+  if (method === "POST" && url.pathname === "/v1/mesh/harnesses/login/start") return handleLogin("start");
+  const controlStatusLogin = method === "GET" ? url.pathname.match(/^\/v1\/mesh\/harnesses\/login\/([^/]+)$/) : null;
+  if (controlStatusLogin) return handleLogin("status", controlStatusLogin[1]);
+  const controlCallbackLogin = method === "POST" ? url.pathname.match(/^\/v1\/mesh\/harnesses\/login\/([^/]+)\/callback$/) : null;
+  if (controlCallbackLogin) return handleLogin("callback", controlCallbackLogin[1]);
+  const controlCancelLogin = method === "POST" ? url.pathname.match(/^\/v1\/mesh\/harnesses\/login\/([^/]+)\/cancel$/) : null;
+  if (controlCancelLogin) return handleLogin("cancel", controlCancelLogin[1]);
+
   // Pure public adapter observation; never refreshes private provider dashboards.
   if (method === "GET" && url.pathname === "/v1/provider-quotas") {
     if (request.transportContext?.transport === "remote" || request.transportContext?.guest) {
@@ -4530,6 +5062,22 @@ export function createBrokerHttpRouter(
     return;
   }
 
+  if (method === "GET" && url.pathname === "/v1/mesh/provider-quotas") {
+    if (!runtime.peek) { json(response, 503, { error: "provider_quotas_unavailable" }); return; }
+    try {
+      const endpoints = runtime.peek().endpoints;
+      const quotas = readProviderQuotas(endpoints, nodeId, url);
+      json(response, 200, {
+        ...quotas,
+        nodeId,
+        harnesses: summarizeLocalHarnessReadiness(endpoints, nodeId),
+      });
+    } catch (error) {
+      json(response, error instanceof TypeError ? 400 : 503, { error: error instanceof TypeError ? "invalid_quota_query" : "provider_quotas_unavailable" });
+    }
+    return;
+  }
+
   if (method === "GET" && url.pathname === "/v1/observed-sessions/materials") {
     if (request.transportContext?.transport === "remote" || request.transportContext?.guest) { json(response, 403, { error: "forbidden" }); return; }
     const result = await readSessionMaterials(url); json(response, result.status, result.body); return;
@@ -4538,6 +5086,52 @@ export function createBrokerHttpRouter(
   if (method === "GET" && url.pathname === "/v1/observed-sessions/brief") {
     if (request.transportContext?.transport === "remote" || request.transportContext?.guest) { json(response, 403, { error: "forbidden" }); return; }
     const result = await readSessionBrief(url); json(response, result.status, result.body); return;
+  }
+
+  // `execute`: Scout's one generic action verb. `GET` lists the operations;
+  // `POST { op, args?, dryRun?, requestId?, requesterId? }` runs one. Local
+  // callers only, like the brief: no remote, guest, scoped, peer or browser.
+  const executeCallerRefused = (): boolean => {
+    const tc = request.transportContext;
+    return !tc
+      || tc.transport === "remote"
+      || Boolean(tc.guest)
+      || Boolean(tc.scoped)
+      || Boolean(tc.peer)
+      || request.headers["x-openscout-forwarded-node-id"] !== undefined
+      || request.headers["forwarded"] !== undefined
+      || request.headers["x-forwarded-for"] !== undefined
+      || request.headers["origin"] !== undefined;
+  };
+  if (method === "GET" && url.pathname === "/v1/execute") {
+    if (executeCallerRefused()) { json(response, 403, { error: "forbidden" }); return; }
+    json(response, 200, executeRegistry.catalog());
+    return;
+  }
+  if (method === "POST" && url.pathname === "/v1/execute") {
+    if (executeCallerRefused()) { json(response, 403, { error: "forbidden" }); return; }
+    try {
+      const body = await readRequestBody<Record<string, unknown>>(request, { maxBytes: 64 * 1024 });
+      const { requesterId, ...rest } = (body && typeof body === "object" && !Array.isArray(body) ? body : {}) as Record<string, unknown>;
+      if (requesterId !== undefined && typeof requesterId !== "string") {
+        throw new ExecuteOperationError("invalid_request", "requesterId must be a string", { field: "requesterId" });
+      }
+      const executeRequest = parseExecuteRequest(rest);
+      const actorId = attributedActorId(requesterId as string | undefined);
+      const context = { actorId, operator: brokerAttributionRequiresOperator(request.transportContext) };
+      const run = () => executeRegistry.run(executeRequest, context);
+      // A requestId makes a write safe to retry: the same key and content return
+      // the first outcome instead of running again. Dry runs never reserve a key.
+      const result = executeRequest.requestId && !executeRequest.dryRun
+        ? await requestReceipts.run(actorId, executeRequest.requestId, `execute:${executeRequest.op.trim()}`, { op: executeRequest.op.trim(), args: executeRequest.args ?? {} }, run)
+        : await run();
+      json(response, 200, result);
+    } catch (error) {
+      if (error instanceof ExecuteOperationError) { json(response, error.status, error.toJSON()); return; }
+      if (error instanceof SenderUnverifiedError) { json(response, 403, { ok: false, error: "sender_unverified", message: error.message }); return; }
+      badRequest(response, error);
+    }
+    return;
   }
 
   if (method === "GET" && url.pathname === "/v1/brief") {
@@ -4627,6 +5221,259 @@ export function createBrokerHttpRouter(
     } catch (error) {
       json(response, error instanceof TypeError || error instanceof URIError ? 400 : 503,
         { error: "flight_read_unavailable", detail: error instanceof Error ? error.message : String(error) });
+    }
+    return;
+  }
+
+  const flightCancelMatch = method === "POST" ? url.pathname.match(/^\/v1\/flights\/([^/]+)\/cancel$/) : null;
+  const meshFlightCancelMatch = method === "POST" ? url.pathname.match(/^\/v1\/mesh\/flights\/([^/]+)\/cancel$/) : null;
+  const activeFlightCancelMatch = flightCancelMatch ?? meshFlightCancelMatch;
+  if (activeFlightCancelMatch) {
+    try {
+      const id = decodeURIComponent(activeFlightCancelMatch[1]!);
+      if (!id || id.length > 1024) throw new TypeError("invalid flight id");
+      if (!deps.cancelFlight) {
+        json(response, 503, { ok: false, flightId: id, code: "unconfirmed", detail: "Flight cancellation is unavailable on this runtime." });
+        return;
+      }
+      const rawBody = await readRequestBody<unknown>(request, { maxBytes: 16 * 1024 }).catch(() => ({}));
+      const body: Record<string, unknown> = rawBody && typeof rawBody === "object" && !Array.isArray(rawBody)
+        ? (rawBody as Record<string, unknown>)
+        : {};
+      const reason = typeof body.reason === "string" && body.reason.trim().length > 0 ? body.reason.trim() : undefined;
+      const force = body.force === true ? true : undefined;
+      const invocationId = typeof body.invocationId === "string" && body.invocationId.trim().length > 0
+        ? body.invocationId.trim()
+        : undefined;
+      const result = await deps.cancelFlight(id, {
+        ...(reason ? { reason } : {}),
+        ...(force ? { force } : {}),
+        ...(invocationId ? { invocationId } : {}),
+        allowRemoteForward: Boolean(flightCancelMatch),
+      });
+      const status = result.ok ? 200 : result.code === "not_found" ? 404 : result.code === "remote_unreachable" ? 502 : 409;
+      json(response, status, result);
+    } catch (error) {
+      json(response, error instanceof TypeError || error instanceof URIError ? 400 : 500, {
+        ok: false,
+        flightId: activeFlightCancelMatch[1] ?? "",
+        code: "unconfirmed",
+        detail: error instanceof Error ? error.message : String(error),
+      });
+    }
+    return;
+  }
+
+  const steerAttribution = (mesh: boolean): SteerOptions["attribution"] | undefined => {
+    if (!mayUseControlRoute(mesh) || access.restricted()) return;
+    const context = request.transportContext;
+    if (mesh) {
+      if (!context?.peer?.keyId) return;
+      return brokerAttributionFor({ context, unverifiedPeer: true });
+    }
+    if (!brokerAttributionRequiresOperator(context)) return;
+    return { actorId: operatorActorId, rootActorId: operatorActorId, source: "local-admin" };
+  };
+  const flightSteerMatch = method === "POST" ? url.pathname.match(/^\/v1\/flights\/([^/]+)\/steer$/) : null;
+  const meshFlightSteerMatch = method === "POST" ? url.pathname.match(/^\/v1\/mesh\/flights\/([^/]+)\/steer$/) : null;
+  const activeFlightSteerMatch = flightSteerMatch ?? meshFlightSteerMatch;
+  if (activeFlightSteerMatch) {
+    try {
+      const attribution = steerAttribution(Boolean(meshFlightSteerMatch));
+      if (!attribution) {
+        json(response, 403, { ok: false, steered: false, code: "forbidden" });
+        return;
+      }
+      const id = decodeURIComponent(activeFlightSteerMatch[1]!);
+      if (!id || id.length > 1024) throw new TypeError("invalid flight id");
+      if (!deps.steerFlight) {
+        json(response, 503, {
+          ok: false,
+          steered: false,
+          flightId: id,
+          code: "steer_unsupported",
+          method: null,
+          transport: null,
+          detail: "Flight steering is unavailable on this runtime.",
+        });
+        return;
+      }
+      const rawBody = await readRequestBody<unknown>(request, { maxBytes: 64 * 1024 }).catch(() => ({}));
+      const body: Record<string, unknown> = rawBody && typeof rawBody === "object" && !Array.isArray(rawBody)
+        ? (rawBody as Record<string, unknown>)
+        : {};
+      const prompt = typeof body.prompt === "string" ? body.prompt.trim() : "";
+      if (!prompt) {
+        json(response, 400, {
+          ok: false,
+          steered: false,
+          flightId: id,
+          code: "invalid_prompt",
+          method: null,
+          transport: null,
+          reason: "invalid_prompt",
+          detail: "A non-empty prompt is required to steer a flight.",
+        });
+        return;
+      }
+      const result = await deps.steerFlight(id, {
+        prompt, attribution,
+        ...(typeof body.requestId === "string" && body.requestId.trim() ? { requestId: body.requestId.trim() } : {}),
+        allowRemoteForward: Boolean(flightSteerMatch),
+      });
+      const status = result.ok
+        ? 200
+        : result.code === "not_found"
+          ? 404
+          : result.code === "remote_unreachable"
+            ? 502
+            : result.code === "invalid_prompt"
+              ? 400
+              : result.code === "ui_policy_denied"
+                ? 403
+                : 409;
+      json(response, status, result);
+    } catch (error) {
+      json(response, error instanceof TypeError || error instanceof URIError ? 400 : 500, {
+        ok: false,
+        steered: false,
+        flightId: activeFlightSteerMatch[1] ?? "",
+        code: "steer_failed",
+        method: null,
+        transport: null,
+        detail: error instanceof Error ? error.message : String(error),
+      });
+    }
+    return;
+  }
+
+  const sessionInterruptMatch = method === "POST" ? url.pathname.match(/^\/v1\/sessions\/([^/]+)\/interrupt$/) : null;
+  const meshSessionInterruptMatch = method === "POST" ? url.pathname.match(/^\/v1\/mesh\/sessions\/([^/]+)\/interrupt$/) : null;
+  const activeSessionInterruptMatch = sessionInterruptMatch ?? meshSessionInterruptMatch;
+  if (activeSessionInterruptMatch) {
+    try {
+      const id = decodeURIComponent(activeSessionInterruptMatch[1]!);
+      if (!id || id.length > 1024) throw new TypeError("invalid session id");
+      if (!deps.interruptSession) {
+        json(response, 503, {
+          ok: false,
+          interrupted: false,
+          sessionId: id,
+          code: "unconfirmed",
+          method: null,
+          transport: null,
+          detail: "Session interruption is unavailable on this runtime.",
+        });
+        return;
+      }
+      const rawBody = await readRequestBody<unknown>(request, { maxBytes: 16 * 1024 }).catch(() => ({}));
+      const body: Record<string, unknown> = rawBody && typeof rawBody === "object" && !Array.isArray(rawBody)
+        ? (rawBody as Record<string, unknown>)
+        : {};
+      const reason = typeof body.reason === "string" && body.reason.trim().length > 0 ? body.reason.trim() : undefined;
+      const force = body.force === true ? true : undefined;
+      const host = typeof body.host === "string" && body.host.trim().length > 0 ? body.host.trim() : undefined;
+      const result = await deps.interruptSession(id, {
+        ...(force ? { force } : {}),
+        ...(reason ? { reason } : {}),
+        ...(host ? { host } : {}),
+        allowRemoteForward: Boolean(sessionInterruptMatch),
+      });
+      const status = result.ok
+        ? 200
+        : result.code === "not_found"
+          ? 404
+          : result.code === "remote_unreachable"
+            ? 502
+            : result.code === "ui_policy_denied"
+              ? 403
+              : 409;
+      json(response, status, result);
+    } catch (error) {
+      json(response, error instanceof TypeError || error instanceof URIError ? 400 : 500, {
+        ok: false,
+        interrupted: false,
+        sessionId: activeSessionInterruptMatch[1] ?? "",
+        code: "unconfirmed",
+        method: null,
+        transport: null,
+        detail: error instanceof Error ? error.message : String(error),
+      });
+    }
+    return;
+  }
+
+  const sessionSteerMatch = method === "POST" ? url.pathname.match(/^\/v1\/sessions\/([^/]+)\/steer$/) : null;
+  const meshSessionSteerMatch = method === "POST" ? url.pathname.match(/^\/v1\/mesh\/sessions\/([^/]+)\/steer$/) : null;
+  const activeSessionSteerMatch = sessionSteerMatch ?? meshSessionSteerMatch;
+  if (activeSessionSteerMatch) {
+    try {
+      const attribution = steerAttribution(Boolean(meshSessionSteerMatch));
+      if (!attribution) {
+        json(response, 403, { ok: false, steered: false, code: "forbidden" });
+        return;
+      }
+      const id = decodeURIComponent(activeSessionSteerMatch[1]!);
+      if (!id || id.length > 1024) throw new TypeError("invalid session id");
+      if (!deps.steerSession) {
+        json(response, 503, {
+          ok: false,
+          steered: false,
+          sessionId: id,
+          code: "steer_unsupported",
+          method: null,
+          transport: null,
+          detail: "Session steering is unavailable on this runtime.",
+        });
+        return;
+      }
+      const rawBody = await readRequestBody<unknown>(request, { maxBytes: 64 * 1024 }).catch(() => ({}));
+      const body: Record<string, unknown> = rawBody && typeof rawBody === "object" && !Array.isArray(rawBody)
+        ? (rawBody as Record<string, unknown>)
+        : {};
+      const prompt = typeof body.prompt === "string" ? body.prompt.trim() : "";
+      if (!prompt) {
+        json(response, 400, {
+          ok: false,
+          steered: false,
+          sessionId: id,
+          code: "invalid_prompt",
+          method: null,
+          transport: null,
+          reason: "invalid_prompt",
+          detail: "A non-empty prompt is required to steer a session.",
+        });
+        return;
+      }
+      const host = typeof body.host === "string" && body.host.trim().length > 0 ? body.host.trim() : undefined;
+      const result = await deps.steerSession(id, {
+        prompt, attribution,
+        ...(typeof body.requestId === "string" && body.requestId.trim() ? { requestId: body.requestId.trim() } : {}),
+        ...(host ? { host } : {}),
+        allowRemoteForward: Boolean(sessionSteerMatch),
+      });
+      const status = result.ok
+        ? 200
+        : result.code === "not_found"
+          ? 404
+          : result.code === "remote_unreachable"
+            ? 502
+            : result.code === "invalid_prompt"
+              ? 400
+              : result.code === "ui_policy_denied"
+                ? 403
+                : 409;
+      json(response, status, result);
+    } catch (error) {
+      json(response, error instanceof TypeError || error instanceof URIError ? 400 : 500, {
+        ok: false,
+        steered: false,
+        sessionId: activeSessionSteerMatch[1] ?? "",
+        code: "steer_failed",
+        method: null,
+        transport: null,
+        detail: error instanceof Error ? error.message : String(error),
+      });
     }
     return;
   }
@@ -4840,15 +5687,8 @@ export function createBrokerHttpRouter(
 
   if (method === "POST" && url.pathname === "/v1/mesh/sessions/start") {
     try {
-      const input = await readRequestBody<{
-        projectPath?: string;
-        harness?: string;
-        model?: string;
-        reasoningEffort?: string;
-        placement?: string;
-        requesterId?: string;
-      }>(request);
-      const projectPath = input?.projectPath?.trim();
+      const input = await readRequestBody<Partial<MeshProjectSessionStartInput>>(request);
+      const projectPath = typeof input?.projectPath === "string" ? input.projectPath.trim() : "";
       if (!projectPath) {
         json(response, 400, { error: "projectPath is required" });
         return;
@@ -4861,14 +5701,40 @@ export function createBrokerHttpRouter(
         });
         return;
       }
-      const optional = (value: string | undefined) => value?.trim() || undefined;
+      const optional = (value: unknown) => typeof value === "string" && value.trim() ? value.trim() : undefined;
+      const rawHint = input?.projectHint && typeof input.projectHint === "object" && !Array.isArray(input.projectHint)
+        ? input.projectHint
+        : undefined;
+      const projectHint = rawHint
+        ? {
+            ...(optional(rawHint.gitRemote) ? { gitRemote: optional(rawHint.gitRemote) } : {}),
+            ...(optional(rawHint.name) ? { name: optional(rawHint.name) } : {}),
+            ...(optional(rawHint.relativePath) ? { relativePath: optional(rawHint.relativePath) } : {}),
+          }
+        : undefined;
+      const hasProjectHint = Boolean(projectHint && Object.keys(projectHint).length > 0);
+      const workspace = input?.workspace === "new_worktree" || input?.workspace === "same"
+        ? input.workspace
+        : undefined;
+      const executionMode = input?.executionMode === "work" || input?.executionMode === "workload"
+        ? input.executionMode
+        : undefined;
+      const sandbox = input?.sandbox && typeof input.sandbox === "object" && !Array.isArray(input.sandbox)
+        ? input.sandbox
+        : undefined;
       // Domain misses ride a 200 {ok:false} body, as with mesh session wake.
       json(response, 200, await startMeshProjectSession({
         projectPath,
+        ...(hasProjectHint ? { projectHint } : {}),
         ...(optional(input?.harness) ? { harness: optional(input?.harness) } : {}),
+        ...(optional(input?.profile) ? { profile: optional(input?.profile) } : {}),
         ...(optional(input?.model) ? { model: optional(input?.model) } : {}),
         ...(optional(input?.reasoningEffort) ? { reasoningEffort: optional(input?.reasoningEffort) } : {}),
         ...(optional(input?.placement) ? { placement: optional(input?.placement) } : {}),
+        ...(workspace ? { workspace } : {}),
+        ...(sandbox ? { sandbox } : {}),
+        ...(executionMode ? { executionMode } : {}),
+        ...(optional(input?.workload) ? { workload: optional(input?.workload) } : {}),
         ...(optional(input?.requesterId) ? { requesterId: optional(input?.requesterId) } : {}),
         ...(request.transportContext?.peer ? { peerKeyId: request.transportContext.peer.keyId } : {}),
       }));
@@ -5441,14 +6307,8 @@ export function createBrokerHttpRouter(
   const listLocalSkills = method === "GET" && url.pathname === "/v1/skills";
   const listPeerSkills = method === "GET" && url.pathname === "/v1/mesh/skills";
   const runSkill = method === "POST" && url.pathname === "/v1/skills/run";
-  const mayReadSkills = (peer: boolean) => {
-    const ctx = request.transportContext;
-    if (!ctx || ctx.guest || ctx.scoped || request.headers.origin !== undefined) return false;
-    return peer ? ctx.peer?.tier === "control"
-      : ["unix-socket", "loopback"].includes(ctx.transport) && !ctx.peer && !forwardedNodeId;
-  };
   if (listLocalSkills || listPeerSkills || runSkill) {
-    if (!mayReadSkills(listPeerSkills)) {
+    if (!mayUseControlRoute(listPeerSkills)) {
       json(response, 403, { error: "forbidden" }); return;
     }
     if (!runSkill) {
@@ -5474,7 +6334,7 @@ export function createBrokerHttpRouter(
         ? brokerDeliverRequestSchema.parse(skillAsk(skillInput))
         : await readValidatedRequestBody(request, brokerDeliverRequestSchema);
       // Naming a skill on /v1/deliver must not widen access to the host's catalog.
-      if (payload.task?.skill && !mayReadSkills(false)) { json(response, 403, { error: "forbidden" }); return; }
+      if (payload.task?.skill && !mayUseControlRoute(false)) { json(response, 403, { error: "forbidden" }); return; }
       const snapshot = currentAttributionSnapshot();
       const parentFlight = payload.relation?.parentFlightId ? snapshot.flights?.[payload.relation.parentFlightId] : undefined;
       const parent = brokerAttributionFromMetadata(parentFlight ? snapshot.invocations?.[parentFlight.invocationId]?.metadata : undefined)
@@ -5867,4 +6727,16 @@ export function createBrokerHttpRouter(
       }
     });
   };
+}
+
+// Registry rows carry attach and resume commands that clients run. Only this
+// machine's own processes read or write them: never a peer, a guest, a scoped
+// grant, or a browser page (which always sends Origin).
+function terminalSessionRouteRefused(request: RuntimeHttpRequestLike): boolean {
+  const context = request.transportContext;
+  return context?.transport === "remote"
+    || Boolean(context?.guest)
+    || Boolean(context?.scoped)
+    || Boolean(request.headers.origin)
+    || Boolean(request.headers["x-openscout-forwarded-node-id"]);
 }

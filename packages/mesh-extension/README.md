@@ -56,12 +56,17 @@ principal pinning, feedback provenance, modern events and mailbox parsing.
 
 ## Build and install the mesh artifact
 
-Run `bun run --cwd packages/mesh-extension build`. This creates
-`packages/mesh-extension/dist/mesh`, with one executable and `extension.json`.
-Install that directory with `scout extensions install mesh <directory>` after
-installing a Scout version with extension installation support. Use `update`
-for later builds. No install step runs automatically. The built-in `mesh` verb
-is still registered and still takes precedence. This change does not flip it.
+Released `@openscout/scout` packages bundle this artifact. `scout setup`
+installs or updates it to match the CLI, and the runtime does the same before
+it starts an enabled bridge. `scout setup --dry-run` previews that step. See
+[bundled mesh extension](../../docs/cli-extensions.md#bundled-mesh-extension).
+
+For a checkout build, run `bun run --cwd packages/mesh-extension build`. This
+creates `packages/mesh-extension/dist/mesh`, with one executable and
+`extension.json`. Install that directory with
+`scout extensions install mesh <directory>`, and use `update` for later builds.
+The built-in `mesh` verb is still registered and still takes precedence. This
+change does not flip it.
 
 The executable can run outside this checkout with Bun on PATH. It uses no
 source-relative files, node_modules, desktop modules, broker stores, native
@@ -115,8 +120,10 @@ stranded report is collected again according to the runtime report contract.
 
 `bridge status`, `configure <owner-only-json-file>`, `enable`, `disable` and
 `request-restart` call the runtime management routes. They never spawn a bridge
-or write runtime configuration directly. The original built-in OAuth connect
-and legacy LaunchAgent migration commands remain available in the core CLI;
-they are not portable extension commands. Provision a relay credential through
-the runtime configuration API or an explicit bridge file for now. Supervisor
-selection is a separate change, and the final built-in-verb flip remains later.
+or write runtime configuration directly. To connect a host to your account, run
+the core CLI's `scout mesh bridge connect` (macOS): you sign in, approve the
+host, and the bridge credential goes to the Keychain. The legacy LaunchAgent
+migration commands also stay in the core CLI; neither is a portable extension
+command. On other platforms, provision a relay credential through the runtime
+configuration API or an owner-only bridge file. The final built-in-verb flip
+remains later.

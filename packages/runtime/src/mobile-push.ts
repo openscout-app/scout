@@ -931,3 +931,484 @@ export async function broadcastApnsAlertToActiveMobileDevices(
     failures,
   };
 }
+
+// ---------------------------------------------------------------------------
+// Live Activity pushes
+//
+// The phone's Live Activity (`ScoutWorkAttributes`) shows how many agents are
+// working, how many are asking, and one headline. While the app is suspended
+// it can't read that itself, so the host pushes the summary to the activity's
+// ActivityKit push token. Content-state is plain JSON by Apple's design: the
+// widget renders it directly and no extension can decrypt it first.
+// ---------------------------------------------------------------------------
+
+/** "update" tokens address one running activity; "start" tokens can start one. */
+export type LiveActivityTokenKind = "update" | "start";
+
+export type LiveActivityPushToken = {
+  id: string;
+  deviceId: string;
+  kind: LiveActivityTokenKind;
+  activityId: string | null;
+  appBundleId: string;
+  apnsEnvironment: MobilePushEnvironment;
+  pushToken: string;
+  updatedAt: number;
+};
+
+export type SyncLiveActivityPushTokenInput = {
+  deviceId: string;
+  kind: LiveActivityTokenKind;
+  appBundleId: string;
+  apnsEnvironment: MobilePushEnvironment;
+  /** Null or empty removes the device's token of this kind. */
+  pushToken?: string | null;
+  activityId?: string | null;
+};
+
+/**
+ * The same summary the phone derives for `ScoutWorkAttributes.ContentState`.
+ * Times are epoch milliseconds here; `liveActivityContentState` converts them
+ * to the phone's encoding.
+ */
+export type ScoutWorkActivityState = {
+  working: number;
+  asking: number;
+  headline: string;
+  detail: string;
+  harness: string | null;
+  since: number | null;
+  readAt: number;
+};
+
+export type LiveActivityPushOptions = {
+  /** 10 for something the operator should see now (a new ask); 5 otherwise. */
+  priority?: 5 | 10;
+  /** Shown when a start token starts a new activity. Required by APNs for "start". */
+  startAlert?: { title: string; body: string };
+  now?: number;
+};
+
+export type LiveActivityPushEvent = "start" | "update" | "end";
+
+const LIVE_ACTIVITY_SCHEMA = `
+CREATE TABLE IF NOT EXISTS live_activity_push_tokens (
+  id TEXT PRIMARY KEY,
+  device_id TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  activity_id TEXT,
+  app_bundle_id TEXT NOT NULL,
+  apns_environment TEXT NOT NULL,
+  push_token TEXT NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_live_activity_push_tokens_device_kind
+  ON live_activity_push_tokens (device_id, kind, app_bundle_id, apns_environment);
+`;
+
+/** Seconds between the Unix epoch and Foundation's reference date (2001-01-01). */
+const FOUNDATION_REFERENCE_DATE_OFFSET_SECONDS = 978_307_200;
+/** Matches the phone's own stale window for the activity. */
+const LIVE_ACTIVITY_STALE_AFTER_MS = 15 * 60 * 1000;
+/** A start token is spent until the phone registers the new activity's token. */
+const LIVE_ACTIVITY_START_RETRY_MS = 10 * 60 * 1000;
+const LIVE_ACTIVITY_ATTRIBUTES_TYPE = "ScoutWorkAttributes";
+
+const liveActivityStartSentAt = new Map<string, number>();
+
+function liveActivityDb(): Database {
+  const database = writeDb();
+  database.exec(LIVE_ACTIVITY_SCHEMA);
+  return database;
+}
+
+type LiveActivityPushTokenRow = {
+  id: string;
+  device_id: string;
+  kind: LiveActivityTokenKind;
+  activity_id: string | null;
+  app_bundle_id: string;
+  apns_environment: MobilePushEnvironment;
+  push_token: string;
+  updated_at: number;
+};
+
+function rowToLiveActivityToken(row: LiveActivityPushTokenRow): LiveActivityPushToken {
+  return {
+    id: row.id,
+    deviceId: row.device_id,
+    kind: row.kind,
+    activityId: row.activity_id,
+    appBundleId: row.app_bundle_id,
+    apnsEnvironment: row.apns_environment,
+    pushToken: row.push_token,
+    updatedAt: row.updated_at,
+  };
+}
+
+export function syncLiveActivityPushToken(
+  input: SyncLiveActivityPushTokenInput,
+): { ok: true; registered: boolean; removed: boolean } {
+  const database = liveActivityDb();
+  const deviceId = input.deviceId.trim();
+  const appBundleId = input.appBundleId.trim();
+  if (!deviceId || !appBundleId) {
+    throw new Error("deviceId and appBundleId are required");
+  }
+  if (input.kind !== "update" && input.kind !== "start") {
+    throw new Error(`unknown Live Activity token kind: ${String(input.kind)}`);
+  }
+  const pushToken = input.pushToken?.trim() ? normalizeToken(input.pushToken) : null;
+  if (!pushToken) {
+    database.query(
+      `DELETE FROM live_activity_push_tokens
+       WHERE device_id = ?1 AND kind = ?2 AND app_bundle_id = ?3 AND apns_environment = ?4`,
+    ).run(deviceId, input.kind, appBundleId, input.apnsEnvironment);
+    return { ok: true, registered: false, removed: true };
+  }
+  if (input.kind === "update") {
+    // The phone now has a running activity; a start push would make a second.
+    liveActivityStartSentAt.delete(deviceId);
+  }
+  const id = `la-${deviceId}-${input.kind}-${appBundleId}-${input.apnsEnvironment}`
+    .replace(/[^a-zA-Z0-9._-]+/g, "-");
+  database.query(
+    `INSERT INTO live_activity_push_tokens (
+       id, device_id, kind, activity_id, app_bundle_id, apns_environment, push_token, updated_at
+     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+     ON CONFLICT(device_id, kind, app_bundle_id, apns_environment)
+     DO UPDATE SET
+       activity_id = excluded.activity_id,
+       push_token = excluded.push_token,
+       updated_at = excluded.updated_at`,
+  ).run(
+    id,
+    deviceId,
+    input.kind,
+    input.activityId?.trim() || null,
+    appBundleId,
+    input.apnsEnvironment,
+    pushToken,
+    Date.now(),
+  );
+  return { ok: true, registered: true, removed: false };
+}
+
+export function listLiveActivityPushTokens(): LiveActivityPushToken[] {
+  const rows = liveActivityDb().query(
+    `SELECT * FROM live_activity_push_tokens ORDER BY updated_at DESC, id ASC`,
+  ).all() as LiveActivityPushTokenRow[];
+  return rows.map(rowToLiveActivityToken);
+}
+
+function deleteLiveActivityPushToken(id: string): void {
+  liveActivityDb().query(`DELETE FROM live_activity_push_tokens WHERE id = ?1`).run(id);
+}
+
+function foundationDateSeconds(epochMs: number): number {
+  return epochMs / 1000 - FOUNDATION_REFERENCE_DATE_OFFSET_SECONDS;
+}
+
+/**
+ * `ScoutWorkAttributes.ContentState` as the phone's default JSONDecoder reads
+ * it: the Codable keys, with dates as seconds since 2001-01-01.
+ */
+export function liveActivityContentState(state: ScoutWorkActivityState): Record<string, unknown> {
+  return {
+    working: Math.max(0, Math.trunc(state.working)),
+    asking: Math.max(0, Math.trunc(state.asking)),
+    headline: state.headline,
+    detail: state.detail,
+    ...(state.harness ? { harness: state.harness } : {}),
+    ...(state.since !== null ? { since: foundationDateSeconds(state.since) } : {}),
+    readAt: foundationDateSeconds(state.readAt),
+  };
+}
+
+/** True when the two would render the same; `readAt` alone is not a change. */
+export function sameLiveActivityContent(
+  a: ScoutWorkActivityState | null,
+  b: ScoutWorkActivityState | null,
+): boolean {
+  if (a === null || b === null) return a === b;
+  return a.working === b.working
+    && a.asking === b.asking
+    && a.headline === b.headline
+    && a.detail === b.detail
+    && (a.harness ?? null) === (b.harness ?? null)
+    && (a.since ?? null) === (b.since ?? null);
+}
+
+export function liveActivityApnsPayload(input: {
+  event: LiveActivityPushEvent;
+  state: ScoutWorkActivityState | null;
+  now: number;
+  alert?: { title: string; body: string } | null;
+}): Record<string, unknown> {
+  const nowSeconds = Math.floor(input.now / 1000);
+  const aps: Record<string, unknown> = {
+    timestamp: nowSeconds,
+    event: input.event,
+  };
+  if (input.state) {
+    aps["content-state"] = liveActivityContentState(input.state);
+  }
+  if (input.event === "end") {
+    aps["dismissal-date"] = nowSeconds;
+  } else {
+    aps["stale-date"] = Math.floor((input.now + LIVE_ACTIVITY_STALE_AFTER_MS) / 1000);
+  }
+  if (input.event === "start") {
+    aps["attributes-type"] = LIVE_ACTIVITY_ATTRIBUTES_TYPE;
+    aps.attributes = {};
+  }
+  if (input.alert) {
+    aps.alert = { title: input.alert.title, body: input.alert.body };
+  }
+  return { aps };
+}
+
+type LiveActivityTarget = {
+  token: LiveActivityPushToken;
+  event: LiveActivityPushEvent;
+};
+
+// One target per device: its running activity if it has one, otherwise a
+// start, and only while there is something to show.
+function liveActivityTargets(
+  tokens: LiveActivityPushToken[],
+  state: ScoutWorkActivityState | null,
+  now: number,
+): LiveActivityTarget[] {
+  const byDevice = new Map<string, { update?: LiveActivityPushToken; start?: LiveActivityPushToken }>();
+  for (const token of tokens) {
+    const entry = byDevice.get(token.deviceId) ?? {};
+    entry[token.kind] ??= token;
+    byDevice.set(token.deviceId, entry);
+  }
+  const targets: LiveActivityTarget[] = [];
+  for (const [deviceId, entry] of byDevice) {
+    if (entry.update) {
+      targets.push({ token: entry.update, event: state ? "update" : "end" });
+      continue;
+    }
+    if (!entry.start || !state) continue;
+    const lastStart = liveActivityStartSentAt.get(deviceId);
+    if (lastStart !== undefined && now - lastStart < LIVE_ACTIVITY_START_RETRY_MS) continue;
+    targets.push({ token: entry.start, event: "start" });
+  }
+  return targets;
+}
+
+function defaultStartAlert(state: ScoutWorkActivityState): { title: string; body: string } {
+  if (state.asking > 0) {
+    return { title: "Scout", body: state.asking === 1 ? "An agent is asking for input." : `${state.asking} agents are asking for input.` };
+  }
+  return { title: "Scout", body: state.working === 1 ? "An agent is working." : `${state.working} agents are working.` };
+}
+
+/**
+ * Sends `state` to every registered Live Activity on the paired phones:
+ * an update to a running activity, an end when `state` is null, or a start
+ * where the phone has only a push-to-start token. Goes through the Push Relay
+ * when one is configured, otherwise straight to APNs.
+ */
+export async function sendLiveActivityPush(
+  state: ScoutWorkActivityState | null,
+  options: LiveActivityPushOptions = {},
+): Promise<MobilePushBroadcastResult> {
+  const now = options.now ?? Date.now();
+  const targets = liveActivityTargets(listLiveActivityPushTokens(), state, now);
+  const relay = resolvePushRelayConfig();
+  let deliveredCount = 0;
+  let skippedCount = 0;
+  let configMissing = false;
+  let rateLimited: Pick<MobilePushBroadcastResult, "retryAfterSeconds" | "rateLimitWindow"> | null = null;
+  const failures: MobilePushBroadcastResult["failures"] = [];
+
+  for (const target of targets) {
+    const priority = target.event === "start" ? 10 : options.priority ?? 5;
+    const alert = target.event === "start" && state
+      ? options.startAlert ?? defaultStartAlert(state)
+      : null;
+    const payload = liveActivityApnsPayload({ event: target.event, state, now, alert });
+    try {
+      const outcome = relay
+        ? await postLiveActivityViaRelay(relay, target, payload, priority)
+        : await postLiveActivityDirect(target.token, payload, priority);
+      if (outcome.rateLimited) {
+        rateLimited = { retryAfterSeconds: outcome.retryAfterSeconds ?? null, rateLimitWindow: outcome.window ?? null };
+      }
+      if (outcome.delivered) {
+        deliveredCount += 1;
+        if (target.event === "start") liveActivityStartSentAt.set(target.token.deviceId, now);
+        if (target.event === "end") deleteLiveActivityPushToken(target.token.id);
+        continue;
+      }
+      if (outcome.skipped) {
+        skippedCount += 1;
+        if (outcome.reason === "missing_credentials") configMissing = true;
+        continue;
+      }
+      if (outcome.reason === "BadDeviceToken" || outcome.reason === "Unregistered" || outcome.status === 410) {
+        deleteLiveActivityPushToken(target.token.id);
+      }
+      failures.push({
+        deviceId: target.token.deviceId,
+        tokenSuffix: tokenSuffix(target.token.pushToken),
+        status: outcome.status,
+        reason: outcome.reason,
+      });
+      if (outcome.rateLimited) break;
+    } catch (error) {
+      failures.push({
+        deviceId: target.token.deviceId,
+        tokenSuffix: tokenSuffix(target.token.pushToken),
+        status: null,
+        reason: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
+
+  return {
+    attemptedCount: targets.length,
+    deliveredCount,
+    skippedCount,
+    failedCount: failures.length,
+    configMissing,
+    ...(rateLimited ? { rateLimited: true, ...rateLimited } : {}),
+    failures,
+  };
+}
+
+type LiveActivitySendOutcome = ApnsSendOutcome & {
+  rateLimited?: boolean;
+  retryAfterSeconds?: number | null;
+  window?: string | null;
+};
+
+async function postLiveActivityViaRelay(
+  config: PushRelayConfig,
+  target: LiveActivityTarget,
+  payload: Record<string, unknown>,
+  priority: 5 | 10,
+): Promise<LiveActivitySendOutcome> {
+  const aps = payload.aps as Record<string, unknown>;
+  const response = await fetchPushRelay("POST", "/v1/push/live-activity", {
+    meshId: config.meshId ?? undefined,
+    deviceId: target.token.deviceId,
+    activityToken: target.token.pushToken,
+    event: target.event,
+    priority,
+    timestamp: aps.timestamp,
+    ...(aps["content-state"] ? { contentState: aps["content-state"] } : {}),
+    ...(aps["stale-date"] !== undefined ? { staleDate: aps["stale-date"] } : {}),
+    ...(aps["dismissal-date"] !== undefined ? { dismissalDate: aps["dismissal-date"] } : {}),
+    ...(aps.alert ? { alert: aps.alert } : {}),
+  });
+  if (response.status === 429) {
+    const retryAfter = response.headers.get("retry-after");
+    return {
+      delivered: false,
+      skipped: false,
+      status: 429,
+      apnsId: null,
+      reason: await response.text().catch(() => "") || "HTTP 429",
+      rateLimited: true,
+      retryAfterSeconds: retryAfter ? Number.parseInt(retryAfter, 10) || null : null,
+      window: response.headers.get("x-ratelimit-window"),
+    };
+  }
+  const body = await response.json().catch(() => ({})) as {
+    delivered?: boolean;
+    status?: number | null;
+    reason?: string | null;
+    apnsId?: string | null;
+    error?: string;
+  };
+  if (!response.ok) {
+    return {
+      delivered: false,
+      skipped: false,
+      status: response.status,
+      apnsId: null,
+      reason: body.error ?? `HTTP ${response.status}`,
+    };
+  }
+  return {
+    delivered: body.delivered === true,
+    skipped: false,
+    status: body.status ?? null,
+    apnsId: body.apnsId ?? null,
+    reason: body.reason ?? null,
+  };
+}
+
+async function postLiveActivityDirect(
+  token: LiveActivityPushToken,
+  payload: Record<string, unknown>,
+  priority: 5 | 10,
+): Promise<LiveActivitySendOutcome> {
+  let credentials: ApnsCredentials | null;
+  try {
+    credentials = loadApnsCredentials();
+  } catch {
+    credentials = null;
+  }
+  if (!credentials) {
+    return { delivered: false, skipped: true, status: null, apnsId: null, reason: "missing_credentials" };
+  }
+  const authority = token.apnsEnvironment === "production"
+    ? "https://api.push.apple.com"
+    : "https://api.sandbox.push.apple.com";
+  const body = JSON.stringify(payload);
+  const jwt = apnsJwt(credentials);
+
+  return new Promise<LiveActivitySendOutcome>((resolve, reject) => {
+    const client = connectHttp2(authority);
+    client.once("error", reject);
+    const request = client.request({
+      ":method": "POST",
+      ":path": `/3/device/${token.pushToken}`,
+      authorization: `bearer ${jwt}`,
+      "apns-topic": `${token.appBundleId}.push-type.liveactivity`,
+      "apns-push-type": "liveactivity",
+      "apns-priority": String(priority),
+      "content-type": "application/json",
+      "content-length": Buffer.byteLength(body).toString(),
+    });
+    let status: number | null = null;
+    let apnsId: string | null = null;
+    const chunks: string[] = [];
+    request.setEncoding("utf8");
+    request.on("response", (headers) => {
+      const responseStatus = headers[":status"];
+      status = typeof responseStatus === "number" ? responseStatus : Number(responseStatus ?? 0);
+      apnsId = typeof headers["apns-id"] === "string" ? headers["apns-id"] : null;
+    });
+    request.on("data", (chunk: string) => chunks.push(chunk));
+    request.on("end", () => {
+      client.close();
+      const raw = chunks.join("").trim();
+      let reason: string | null = null;
+      if (raw) {
+        try {
+          reason = (JSON.parse(raw) as { reason?: string }).reason?.trim() || null;
+        } catch {
+          reason = raw;
+        }
+      }
+      resolve({ delivered: status === 200, skipped: false, status, apnsId, reason: status === 200 ? null : reason });
+    });
+    request.on("error", (error) => {
+      client.close();
+      reject(error);
+    });
+    request.end(body);
+  });
+}
+
+/** Test hook: forget which phones were already sent a start push. */
+export function resetLiveActivityStartsForTests(): void {
+  liveActivityStartSentAt.clear();
+}

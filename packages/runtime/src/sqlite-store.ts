@@ -79,6 +79,7 @@ import type {
   ThreadMessageSummary,
   ThreadSnapshot,
   MachineRecord,
+  TrustedPeerHold,
   TrustedPeerRecord,
 } from "@openscout/protocol";
 
@@ -893,7 +894,35 @@ function machineFromRow(row: MachineRow): MachineRecord {
   };
 }
 
+/**
+ * A trusted key's hold lives in its metadata under this name. Older builds
+ * ignore it, so the column set and schema version stay as they are.
+ */
+const TRUSTED_PEER_HOLD_METADATA = "trustHold";
+
+/** SQL condition: the trusted_peers row is not on hold. */
+const TRUSTED_PEER_NOT_HELD = `(CASE WHEN json_valid(metadata_json) THEN json_extract(metadata_json, '$.${TRUSTED_PEER_HOLD_METADATA}') END) IS NULL`;
+
+function trustedPeerHoldFrom(value: unknown): TrustedPeerHold | undefined {
+  if (!value || typeof value !== "object") return undefined;
+  const hold = value as Record<string, unknown>;
+  if (typeof hold.at !== "number" || typeof hold.inUseKeyId !== "string") return undefined;
+  return {
+    at: hold.at,
+    inUseKeyId: hold.inUseKeyId,
+    reason: hold.reason === "re-enrolled" ? "re-enrolled" : "presented-other-key",
+  };
+}
+
+function withoutTrustedPeerHold(metadata: Record<string, unknown> | undefined): Record<string, unknown> | undefined {
+  if (!metadata || !(TRUSTED_PEER_HOLD_METADATA in metadata)) return metadata;
+  const { [TRUSTED_PEER_HOLD_METADATA]: _hold, ...rest } = metadata;
+  return Object.keys(rest).length > 0 ? rest : undefined;
+}
+
 function trustedPeerFromRow(row: TrustedPeerRow): TrustedPeerRecord {
+  const metadata = parseJson<Record<string, unknown> | undefined>(row.metadata_json, undefined);
+  const hold = trustedPeerHoldFrom(metadata?.[TRUSTED_PEER_HOLD_METADATA]);
   return {
     keyId: row.key_id,
     publicKey: row.public_key,
@@ -906,8 +935,9 @@ function trustedPeerFromRow(row: TrustedPeerRow): TrustedPeerRecord {
     expiresAt: row.expires_at ?? undefined,
     revokedAt: row.revoked_at ?? undefined,
     lastSeenAt: row.last_seen_at ?? undefined,
-    metadata: parseJson<Record<string, unknown> | undefined>(row.metadata_json, undefined),
+    metadata: withoutTrustedPeerHold(metadata),
     tlsSpkiFingerprint: row.tls_spki_fingerprint ?? undefined,
+    ...(hold ? { hold } : {}),
   };
 }
 
@@ -2837,49 +2867,68 @@ export class SQLiteControlPlaneStore {
     return this.machine(id);
   }
 
-  upsertTrustedPeer(peer: TrustedPeerRecord): void {
+  /**
+   * Store a trusted peer. Writing a key takes it off hold. With `supersede`
+   * (an enrollment), the node's other active keys are put on hold in the same
+   * transaction: a node trusted again under a new key no longer uses its old
+   * one. Returns the key IDs put on hold.
+   */
+  upsertTrustedPeer(peer: TrustedPeerRecord, options: { supersede?: boolean } = {}): string[] {
     for (const [table, column] of [["guest_grants", "key_id"], ["mesh_access_devices", "key_id"], ["mesh_access_principals", "principal_id"]]) {
       if (this.db.query("SELECT name FROM sqlite_master WHERE type='table' AND name=?1").get(table)
         && this.db.query(`SELECT ${column} FROM ${table} WHERE ${column}=?1 LIMIT 1`).get(peer.keyId)) {
         throw new Error("key_in_use: guest/scoped device/principal keys cannot become legacy mesh peers");
       }
     }
-    this.db.query(
-      `INSERT INTO trusted_peers (
-        key_id, public_key, fingerprint, node_id, label, tier, granted_via,
-        granted_at, expires_at, revoked_at, last_seen_at, metadata_json,
-        tls_spki_fingerprint
-      ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
-      ON CONFLICT(key_id) DO UPDATE SET
-        public_key = excluded.public_key,
-        fingerprint = excluded.fingerprint,
-        node_id = excluded.node_id,
-        label = excluded.label,
-        tier = excluded.tier,
-        granted_via = excluded.granted_via,
-        granted_at = excluded.granted_at,
-        expires_at = excluded.expires_at,
-        revoked_at = excluded.revoked_at,
-        last_seen_at = excluded.last_seen_at,
-        metadata_json = excluded.metadata_json,
-        -- §11.2 pin lifecycle: a tls-absent card/record NEVER clears or
-        -- overwrites an existing pin — not on refresh, not on re-enrollment.
-        tls_spki_fingerprint = COALESCE(excluded.tls_spki_fingerprint, trusted_peers.tls_spki_fingerprint)`,
-    ).run(
-      peer.keyId,
-      peer.publicKey,
-      peer.fingerprint,
-      peer.nodeId ?? null,
-      peer.label,
-      peer.tier,
-      peer.grantedVia,
-      peer.grantedAt,
-      peer.expiresAt ?? null,
-      peer.revokedAt ?? null,
-      peer.lastSeenAt ?? null,
-      stringify(peer.metadata),
-      peer.tlsSpkiFingerprint ?? null,
-    );
+    const write = (this.db as SQLiteTransactionalDatabase).transaction((): string[] => {
+      this.db.query(
+        `INSERT INTO trusted_peers (
+          key_id, public_key, fingerprint, node_id, label, tier, granted_via,
+          granted_at, expires_at, revoked_at, last_seen_at, metadata_json,
+          tls_spki_fingerprint
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+        ON CONFLICT(key_id) DO UPDATE SET
+          public_key = excluded.public_key,
+          fingerprint = excluded.fingerprint,
+          node_id = excluded.node_id,
+          label = excluded.label,
+          tier = excluded.tier,
+          granted_via = excluded.granted_via,
+          granted_at = excluded.granted_at,
+          expires_at = excluded.expires_at,
+          revoked_at = excluded.revoked_at,
+          last_seen_at = excluded.last_seen_at,
+          metadata_json = excluded.metadata_json,
+          -- §11.2 pin lifecycle: a tls-absent card/record NEVER clears or
+          -- overwrites an existing pin — not on refresh, not on re-enrollment.
+          tls_spki_fingerprint = COALESCE(excluded.tls_spki_fingerprint, trusted_peers.tls_spki_fingerprint)`,
+      ).run(
+        peer.keyId,
+        peer.publicKey,
+        peer.fingerprint,
+        peer.nodeId ?? null,
+        peer.label,
+        peer.tier,
+        peer.grantedVia,
+        peer.grantedAt,
+        peer.expiresAt ?? null,
+        peer.revokedAt ?? null,
+        peer.lastSeenAt ?? null,
+        stringify(withoutTrustedPeerHold(peer.metadata)),
+        peer.tlsSpkiFingerprint ?? null,
+      );
+      if (!options.supersede || !peer.nodeId || peer.revokedAt !== undefined) return [];
+      const others = queryAll<{ key_id: string }, [string, string]>(
+        this.db,
+        `SELECT key_id FROM trusted_peers
+        WHERE node_id = ?1 AND key_id != ?2 AND revoked_at IS NULL AND ${TRUSTED_PEER_NOT_HELD}`,
+        peer.nodeId,
+        peer.keyId,
+      ).map((row) => row.key_id);
+      const at = currentTimestampMs();
+      return others.filter((keyId) => this.holdTrustedPeer(keyId, { at, inUseKeyId: peer.keyId, reason: "re-enrolled" }));
+    });
+    return write();
   }
 
   /**
@@ -2952,6 +3001,7 @@ export class SQLiteControlPlaneStore {
       WHERE key_id = ?1
         AND revoked_at IS NULL
         AND (expires_at IS NULL OR expires_at > ?2)
+        AND ${TRUSTED_PEER_NOT_HELD}
       LIMIT 1`,
       keyId,
       currentTimestampMs(),
@@ -2959,6 +3009,7 @@ export class SQLiteControlPlaneStore {
     return row ? trustedPeerFromRow(row) : undefined;
   }
 
+  /** Active trusted peers: not revoked, not expired, not on hold. */
   listTrustedPeers(): TrustedPeerRecord[] {
     const rows = queryAll<TrustedPeerRow, [number]>(
       this.readDb,
@@ -2966,10 +3017,64 @@ export class SQLiteControlPlaneStore {
       FROM trusted_peers
       WHERE revoked_at IS NULL
         AND (expires_at IS NULL OR expires_at > ?1)
+        AND ${TRUSTED_PEER_NOT_HELD}
       ORDER BY label ASC`,
       currentTimestampMs(),
     );
     return rows.map(trustedPeerFromRow);
+  }
+
+  /** Trusted keys on hold, still restorable: not revoked, not expired. */
+  listHeldTrustedPeers(): TrustedPeerRecord[] {
+    const rows = queryAll<TrustedPeerRow, [number]>(
+      this.readDb,
+      `SELECT *
+      FROM trusted_peers
+      WHERE revoked_at IS NULL
+        AND (expires_at IS NULL OR expires_at > ?1)
+        AND NOT ${TRUSTED_PEER_NOT_HELD}
+      ORDER BY label ASC`,
+      currentTimestampMs(),
+    );
+    return rows.map(trustedPeerFromRow);
+  }
+
+  /**
+   * Put an active trusted key on hold. True only when this call put it on
+   * hold, so the caller tells the operator once.
+   */
+  holdTrustedPeer(keyId: string, hold: TrustedPeerHold): boolean {
+    const row = queryGet<{ metadata_json: string | null }, [string]>(
+      this.db,
+      `SELECT metadata_json FROM trusted_peers
+      WHERE key_id = ?1 AND revoked_at IS NULL AND ${TRUSTED_PEER_NOT_HELD}
+      LIMIT 1`,
+      keyId,
+    );
+    if (!row) return false;
+    const metadata = parseJson<Record<string, unknown> | undefined>(row.metadata_json, undefined) ?? {};
+    const result = this.db.query(
+      `UPDATE trusted_peers SET metadata_json = ?2
+      WHERE key_id = ?1 AND revoked_at IS NULL AND ${TRUSTED_PEER_NOT_HELD}`,
+    ).run(keyId, stringify({ ...metadata, [TRUSTED_PEER_HOLD_METADATA]: hold })) as { changes?: number };
+    return (result.changes ?? 0) > 0;
+  }
+
+  /** Take a held key off hold, so it is trusted again. False when it is not on hold. */
+  restoreTrustedPeer(keyId: string): boolean {
+    const row = queryGet<{ metadata_json: string | null }, [string]>(
+      this.db,
+      `SELECT metadata_json FROM trusted_peers
+      WHERE key_id = ?1 AND revoked_at IS NULL AND NOT ${TRUSTED_PEER_NOT_HELD}
+      LIMIT 1`,
+      keyId,
+    );
+    if (!row) return false;
+    const metadata = parseJson<Record<string, unknown> | undefined>(row.metadata_json, undefined);
+    const result = this.db.query(
+      "UPDATE trusted_peers SET metadata_json = ?2 WHERE key_id = ?1 AND revoked_at IS NULL",
+    ).run(keyId, stringify(withoutTrustedPeerHold(metadata))) as { changes?: number };
+    return (result.changes ?? 0) > 0;
   }
 
   revokeTrustedPeer(keyId: string, at: number): boolean {

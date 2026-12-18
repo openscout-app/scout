@@ -37,6 +37,7 @@ export {
   RoomConveneRecordSchema,
   RoomMessageItemSchema,
   normalizeRoomParticipant,
+  roomOperatorUrl,
   type RoomVenue,
   type RoomOnMissing,
   type RoomParticipantStatus,

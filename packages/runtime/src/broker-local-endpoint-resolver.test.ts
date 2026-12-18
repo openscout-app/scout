@@ -862,6 +862,15 @@ describe("BrokerLocalEndpointResolver", () => {
       expect(harness.persistedEndpoints).toEqual([]);
     });
 
+    test("is refused with the app named when it runs in the Claude desktop app Scout Computer can't drive", async () => {
+      const harness = createResolver({ probe: async () => ({ live: false, code: "not_live", held: true, claudeDesktop: true }) });
+      await harness.runtime.upsertEndpoint(offlineSessionEndpoint());
+
+      await expect(harness.resolver.resolveLocalEndpointForInvocation(ask))
+        .rejects.toThrow("is open in the Claude desktop app, but Scout Computer isn't running or can't drive the app");
+      expect(harness.ensuredSessionEndpoints).toEqual([]);
+    });
+
     test("is refused when the place it is open cannot be checked or verified", async () => {
       for (const probe of [
         async () => { throw new Error("ps failed"); },

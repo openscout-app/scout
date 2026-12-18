@@ -35,6 +35,8 @@ export type ScoutTaskAsk = {
   /** Successor launch overrides, transported separately from the predecessor route. */
   successor?: { host?: string; projectPath?: string };
   cancel?: boolean;
+  /** Mid-turn steer for an active flight referenced by `ref`. */
+  steer?: boolean;
   fyi?: boolean;
   operator?: boolean;
   notify?: boolean;
@@ -104,7 +106,9 @@ export function validateTaskAsk(task: ScoutTaskAsk, route: {
   if (task.successor && !task.continue) throw new Error("successor launch overrides require --continue");
   if (task.successor?.host && !task.successor.projectPath?.trim()) throw new Error("successor --on requires --project <path on that host>");
   if (task.cancel && !task.ref) throw new Error("--cancel requires --ref");
-  if (task.fyi && (task.ref || task.continue || task.cancel || route.capability)) throw new Error("--fyi cannot use --ref, --continue, --cancel or capability routing");
+  if (task.steer && !task.ref) throw new Error("--steer requires --ref");
+  if (task.steer && task.cancel) throw new Error("--steer cannot be combined with --cancel");
+  if (task.fyi && (task.ref || task.continue || task.cancel || task.steer || route.capability)) throw new Error("--fyi cannot use --ref, --continue, --cancel or capability routing");
   if (route.execution && (task.ref || task.fyi)) throw new Error("execution flags cannot be combined with --ref or --fyi");
   if (task.continue && route.relation) throw new Error("--continue cannot be combined with --continue-for or --join-to");
   if (task.options?.length && (!task.operator || task.fyi)) throw new Error("--option requires an operator task expecting an answer");
@@ -119,13 +123,13 @@ export function validateTaskAsk(task: ScoutTaskAsk, route: {
   if (task.permission && !task.operator) throw new Error("--permission requires --operator: only the operator can grant a permission request");
   if (task.skill !== undefined) {
     if (!isSkillFolderName(task.skill)) throw new Error("--skill takes a registered skill folder name");
-    if (task.operator || task.fyi || task.ref || task.continue || task.cancel || route.channel) throw new Error("--skill requires a new agent ask");
+    if (task.operator || task.fyi || task.ref || task.continue || task.cancel || task.steer || route.channel) throw new Error("--skill requires a new agent ask");
   }
   if (task.because !== undefined && !task.because.trim()) throw new Error("--because cannot be empty");
   if (route.channel && !task.fyi) throw new Error("--channel requires --fyi until task ownership for channels is defined");
   if (task.window !== undefined && (!task.defaultAction || !task.operator || task.fyi || !Number.isFinite(task.window) || task.window <= 0)) throw new Error("--window requires --default-action and a positive number of seconds");
   if (task.callback !== undefined && (typeof task.callback?.code !== "string" || !task.callback.code.trim() || task.callback.code.length > SCOUT_TASK_CALLBACK_MAX_CODE_LENGTH)) throw new Error(`--callback takes a JavaScript module file of up to ${SCOUT_TASK_CALLBACK_MAX_CODE_LENGTH} characters`);
-  if (task.callback !== undefined && (task.fyi || task.ref || task.cancel || task.operator || route.channel)) throw new Error("--callback belongs to a new task an agent carries out; it cannot be combined with --fyi, --ref, --cancel, --operator or --channel");
+  if (task.callback !== undefined && (task.fyi || task.ref || task.cancel || task.steer || task.operator || route.channel)) throw new Error("--callback belongs to a new task an agent carries out; it cannot be combined with --fyi, --ref, --cancel, --operator or --channel");
   if (task.decision !== undefined) validateTaskDecision(task, route.decisionImages);
   if (task.subject !== undefined) {
     if (!task.operator) throw new Error("--subject requires --operator: it names what the operator is asked about");

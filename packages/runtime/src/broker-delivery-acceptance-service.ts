@@ -1,8 +1,13 @@
+import { readAgentThreadPin } from "@openscout/protocol";
+import { commitAgentThread, planAgentThreadDelivery, type AgentThreadDeliveryDeps, type PendingAgentThread } from "./broker-agent-threads.js";
 import { createHash } from "node:crypto";
 import { existsSync, realpathSync, statSync } from "node:fs";
 import { basename } from "node:path";
 import { skillBrief } from "./skills.js";
 import { manualReviewDeliveryGuard } from "./manual-review-dispatch.js";
+
+/** Set on a delivery rerun after its agent thread's fork failed: plan no thread, and say why. */
+const skipAgentThreadPlanning = Symbol("skipAgentThreadPlanning");
 import { workRetryFreshCardlessCompletion } from "./broker-work-retry.js";
 import { sessionSenderMetadata } from "./broker-session-sender-profile.js";
 import { isOperatorDeliveryTarget } from "./broker-conversation-helpers.js";
@@ -39,6 +44,8 @@ import {
   type ScoutOwnedRuntimeCatalog,
   type ScoutReturnAddress,
   TASK_READY_NOTIFY_KEY,
+  threadArchivedAt,
+  THREAD_ARCHIVED_AT_METADATA_KEY,
 } from "@openscout/protocol";
 
 import {
@@ -131,6 +138,8 @@ export type BrokerDeliveryAcceptanceServiceOptions = SessionInputDeliveryOptions
    * catalog — that is what the bundled copy is for.
    */
   readRuntimeCatalog?: () => Promise<{ catalog: ScoutOwnedRuntimeCatalog }>;
+  /** Agent threads (`threading: fork`); absent means threading is never applied. */
+  agentThreads?: AgentThreadDeliveryDeps;
   createId: (prefix: string) => string;
   syncRegisteredLocalAgentsIfChanged: (reason: string) => Promise<void>;
   metadataStringValue: (metadata: Record<string, unknown> | undefined, key: string) => string | null;
@@ -181,6 +190,8 @@ export type BrokerDeliveryAcceptanceServiceOptions = SessionInputDeliveryOptions
     projectPath: string;
     /** Mesh machine named by `--on`; the session starts there or nowhere. */
     host?: string;
+    /** Runtime profile id (`opus`, `fable`, `kimi`, `grok`, ...) when routed by profile. */
+    profile?: string;
     execution?: InvocationRequest["execution"];
     projectAgent?: ScoutDeliverRequest["projectAgent"];
     /** `new_worktree` gives the new session a fresh git worktree as its cwd. */
@@ -306,6 +317,8 @@ export class BrokerDeliveryAcceptanceService {
       !input.channel.trim()
       || input.conversation.kind === "direct"
       || input.targetAgentId === input.requesterId
+      // An agent thread reports back to its DM with its own receipts.
+      || readAgentThreadPin(input.conversation.metadata)
     ) {
       return null;
     }
@@ -457,6 +470,21 @@ export class BrokerDeliveryAcceptanceService {
     payload: ScoutDeliverRequest,
     options: { signal?: AbortSignal } = {},
   ): Promise<ScoutDeliverResponse> {
+    // A message into an agent thread holds that thread's lock from planning
+    // through routing, so an archive lands wholly before or after it.
+    const threads = this.options.agentThreads;
+    const channel = payload.channel?.trim();
+    const threadId = threads?.withThreadLock && channel && threads.conversations()[channel]?.kind === "thread"
+      ? channel
+      : undefined;
+    if (!threadId) return this.acceptCommandUnlocked(payload, options);
+    return threads!.withThreadLock!(threadId, () => this.acceptCommandUnlocked(payload, options));
+  }
+
+  private async acceptCommandUnlocked(
+    payload: ScoutDeliverRequest,
+    options: { signal?: AbortSignal } = {},
+  ): Promise<ScoutDeliverResponse> {
     const reviewGuard = (payload as ScoutDeliverRequest & { [manualReviewDeliveryGuard]?: () => void })[manualReviewDeliveryGuard];
     const allowFreshCardlessCompletion = (payload as ScoutDeliverRequest & { [workRetryFreshCardlessCompletion]?: boolean })[workRetryFreshCardlessCompletion] === true;
     try { reviewGuard?.(); }
@@ -517,6 +545,27 @@ export class BrokerDeliveryAcceptanceService {
           : task.defaultAction ? { kind: "consult", blocking: false, replyExpectation: "optional", defaultAction: task.defaultAction, notificationPolicy: policy }
           : { kind: "need", blocking: true, replyExpectation: "required", question: payload.body,
             options: task.options, blockedReason: task.because, requestKind: task.permission ? "permission" : undefined, notificationPolicy: policy } } : {}) };
+    }
+    // An agent thread is planned here and written only once routing has
+    // accepted its fork (see `commitAgentThread` below).
+    let pendingAgentThread: PendingAgentThread | undefined;
+    let unthreadedPayload: ScoutDeliverRequest | undefined;
+    let agentThreadSkipped: string | undefined;
+    // A message in an archived thread reopens it, once routing has accepted it.
+    let archivedThreadToReopen: ConversationDefinition | undefined;
+    const skipThreading = (payload as ScoutDeliverRequest & { [skipAgentThreadPlanning]?: string })[skipAgentThreadPlanning];
+    if (skipThreading) {
+      agentThreadSkipped = skipThreading;
+    } else if (this.options.agentThreads) {
+      const plan = await planAgentThreadDelivery(payload, requesterId, this.options.agentThreads);
+      if (plan.kind === "opening") unthreadedPayload = payload;
+      if (plan.kind !== "unchanged") payload = plan.payload;
+      if (plan.kind === "not_forked") {
+        this.options.warn?.(`[openscout-runtime] agent thread not opened: ${plan.reason}`);
+        agentThreadSkipped = plan.reason;
+      }
+      if (plan.kind === "opening") pendingAgentThread = plan.pending;
+      if (plan.kind === "continued" && threadArchivedAt(plan.thread) !== undefined) archivedThreadToReopen = plan.thread;
     }
     const initialSnapshot = this.options.runtimeSnapshot();
     let completionEndpointId: string | undefined;
@@ -1143,18 +1192,16 @@ export class BrokerDeliveryAcceptanceService {
     );
     const isFreshSandboxProjectAsk =
       isSandboxAsk
+      && !projectHost
       && Boolean(projectPath)
       && validRuntimeProfileRoute
       && payload.intent === "consult"
       && !payload.targetAgentId?.trim()
       && !requestedTargetSessionId;
-    if (isFreshSandboxProjectAsk && projectHost) {
-      throw new Error("--on <host> cannot be combined with fresh local sandbox project asks yet.");
-    }
     const shouldCreateCardlessProjectSession =
       Boolean(projectPath)
       && validRuntimeProfileRoute
-      && !isSandboxAsk
+      && (!isSandboxAsk || Boolean(projectHost))
       && payload.intent === "consult"
       && !payload.targetAgentId?.trim()
       && !requestedTargetSessionId
@@ -1238,6 +1285,7 @@ export class BrokerDeliveryAcceptanceService {
             // Explicitly name this node to prevent the project resolver from
             // falling back to a mesh peer if the local directory disappears.
             ...(reviewGuard || deferFreshCardlessCompletion || (skillSelector && !projectHost) ? { host: this.options.nodeId } : projectHost ? { host: projectHost } : {}),
+            ...(payload.target?.kind === "runtime_profile" ? { profile: payload.target.profile } : {}),
             execution,
             projectAgent: payload.projectAgent,
             ...(askWorkspaceFromPayload(payload) === "new_worktree" ? { workspace: "new_worktree" as const } : {}),
@@ -1256,6 +1304,21 @@ export class BrokerDeliveryAcceptanceService {
           });
     }
     throwIfAborted(options.signal);
+
+    if (pendingAgentThread && unthreadedPayload && resolved.kind !== "resolved" && resolved.kind !== "resolved_session") {
+      // A new thread whose fork could not be made goes to the agent's main
+      // session, as if threading were off, and says so in the DM. Nothing of
+      // the thread has been written yet.
+      const detail = "detail" in resolved && typeof resolved.detail === "string" ? resolved.detail : resolved.kind;
+      const reason = `could not fork ${pendingAgentThread.agentId}'s session for a new thread (${detail}); sent to its main session instead`;
+      this.options.warn?.(`[openscout-runtime] agent thread not opened: ${reason}`);
+      const fallback: ScoutDeliverRequest = {
+        ...unthreadedPayload,
+        messageMetadata: { ...unthreadedPayload.messageMetadata, agentThreadSkipped: reason },
+      };
+      Object.defineProperty(fallback, skipAgentThreadPlanning, { value: reason });
+      return this.acceptCommand(fallback, options);
+    }
 
     if (resolved.kind !== "resolved" && resolved.kind !== "resolved_session") {
       const { record } = await this.options.recordScoutDispatch(
@@ -1379,6 +1442,19 @@ export class BrokerDeliveryAcceptanceService {
       };
     }
 
+    if (pendingAgentThread && this.options.agentThreads) {
+      payload = (await commitAgentThread(pendingAgentThread, payload, requesterId, this.options.agentThreads)).payload;
+    }
+    if (archivedThreadToReopen && this.options.agentThreads) {
+      if (this.options.agentThreads.reopenThread) {
+        // From the latest stored record, so nothing written since planning is lost.
+        await this.options.agentThreads.reopenThread(archivedThreadToReopen.id);
+      } else {
+        const metadata = { ...archivedThreadToReopen.metadata };
+        delete metadata[THREAD_ARCHIVED_AT_METADATA_KEY];
+        await this.options.agentThreads.upsertConversation({ ...archivedThreadToReopen, metadata });
+      }
+    }
     await this.options.ensureBrokerActorForDelivery(requesterId);
     const conversation = await this.options.ensureBrokerDeliveryConversation({
       requesterId,
@@ -1480,12 +1556,16 @@ export class BrokerDeliveryAcceptanceService {
         replyToSessionId,
         collaborationRecordId,
       });
-    } };
+    }
+    if (agentThreadSkipped) await this.postAgentThreadSkippedNote(agentThreadSkipped, conversation, message, target.actorId);
+    };
 
     const shouldDispatchTargetTurn =
       payload.intent === "consult"
       || (payload.intent === "tell"
-        && conversation.kind === "direct"
+        // An agent thread stands in for its DM, so a tell there wakes the fork.
+        && (conversation.kind === "direct"
+          || (conversation.kind === "thread" && readAgentThreadPin(conversation.metadata) !== undefined))
         && payload.ensureAwake !== false);
 
     if (!shouldDispatchTargetTurn) {
@@ -1503,6 +1583,9 @@ export class BrokerDeliveryAcceptanceService {
         targetLabel,
         aliasResolution,
         conversationId: conversation.id,
+        ...(conversation.kind === "thread" && conversation.parentConversationId
+          ? { parentConversationId: conversation.parentConversationId }
+          : {}),
         messageId,
         executionResolution,
       });
@@ -1634,6 +1717,9 @@ export class BrokerDeliveryAcceptanceService {
         targetSessionId: receiptSessionId,
         targetSessionAddress: runtimeSessionAddressForSessionId(this.options.runtimeSnapshot(), receiptSessionId) ?? undefined,
         targetLabel, sessionAlias, conversationId: conversation.id, messageId, aliasResolution, executionResolution,
+        ...(conversation.kind === "thread" && conversation.parentConversationId
+          ? { parentConversationId: conversation.parentConversationId }
+          : {}),
       },
     };
     if (payload.requestId) message.metadata = { ...message.metadata, scoutAcceptance: acceptance };
@@ -1648,6 +1734,37 @@ export class BrokerDeliveryAcceptanceService {
     });
     void postAttentionPointer();
     return acceptedDeliveryResponse(message, acceptance, flight);
+  }
+
+  /**
+   * The quiet line a DM gets when threading is on but a message went to the
+   * agent's main session, so the operator sees why no thread opened. It wakes
+   * no one; a failure to post it does not fail the delivery.
+   */
+  private async postAgentThreadSkippedNote(
+    reason: string,
+    conversation: ConversationDefinition,
+    message: MessageRecord,
+    agentId: string,
+  ): Promise<void> {
+    try {
+      await this.options.postConversationMessage({
+        id: `msg-agent-thread-skipped-${message.id}`,
+        conversationId: conversation.id,
+        actorId: agentId,
+        originNodeId: this.options.nodeId,
+        class: "status",
+        body: `No thread opened: ${reason}.`,
+        replyToMessageId: message.id,
+        audience: { notify: [], delivery: "none" },
+        visibility: "private",
+        policy: "durable",
+        createdAt: Date.now(),
+        metadata: { agentThreadSkipped: { reason, messageId: message.id } },
+      });
+    } catch (error) {
+      this.options.warn?.(`[openscout-runtime] could not post the agent thread note for ${message.id}:`, error);
+    }
   }
 
   private async postMessage(message: MessageRecord, payload: ScoutDeliverRequest): Promise<unknown> {

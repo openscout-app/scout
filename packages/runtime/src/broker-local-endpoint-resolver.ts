@@ -585,6 +585,12 @@ ForInvocation` settles that debt for the transports that can be asked directly
         throw new Error(`${probe.code}: could not verify which pane holds ${session.harness} session ${session.sessionId}; nothing was started`);
       }
       // Codex guards its own thread: the revive below parks on the lock.
+      if (probe.held && probe.claudeDesktop) {
+        throw new Error(
+          `session_live_unbound: Claude session ${session.sessionId} is open in the Claude desktop app, but Scout Computer `
+            + "isn't running or can't drive the app; start Scout Computer and retry. Nothing was started",
+        );
+      }
       if (probe.held && harnessFailsClosedOnUnboundHeldSession(session.harness)) {
         throw new Error(
           `session_live_unbound: Claude session ${session.sessionId} is running, but not in Herdr, Orca, tmux, a terminal `

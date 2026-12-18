@@ -14,6 +14,8 @@ export * from "./mesh.js";
 export * from "./machines.js";
 export * from "./connections.js";
 export * from "./conversations.js";
+export * from "./agent-threading.js";
+export * from "./conversation-threads.js";
 export * from "./conversation-projection.js";
 export * from "./channel-identity.js";
 export * from "./channel-invites.js";
@@ -89,6 +91,7 @@ export * from "./agent-notifications.js";
 export * from "./session-task.js";
 
 export * from "./mcp-core-tools.js";
+export * from "./mcp-bridge-inventory.js";
 export * from "./mcp-local-tools.js";
 export * from "./mcp-tool-naming.js";
 

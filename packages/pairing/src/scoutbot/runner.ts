@@ -75,6 +75,8 @@ export interface StartScoutbotRunnerOptions {
   currentDirectory: string;
   log?: ScoutbotRunnerLog;
   threadMap?: ScoutbotThreadMapStore;
+  /** Reads the runtime's context at bootstrap; tests stub the runtime here. */
+  loadBrokerContext?: typeof loadScoutBrokerContext;
 }
 
 export type PostScoutbotOperatorMessageInput = {
@@ -130,7 +132,10 @@ export async function startScoutbotRunner(
   const claimant = startAssistantAnswerer({ mode: "web",
     request: (path, init) => fetch(new URL(path, baseUrl), init), warn: message => log.warn(message),
   }, async signal => {
-    const boot = await ensureScoutbotBootstrapped({ baseUrl, currentDirectory: options.currentDirectory, threadMap, log });
+    const boot = await ensureScoutbotBootstrapped({
+      baseUrl, currentDirectory: options.currentDirectory, threadMap, log,
+      loadContext: options.loadBrokerContext ?? loadScoutBrokerContext,
+    });
     if (!boot || signal.aborted) return;
     await runEventLoop({ baseUrl, threadMap, signal, log });
   });
@@ -143,9 +148,10 @@ export async function startScoutbotRunner(
       if (current.handle === handle) current.handle = null;
     },
     async getThreads() {
-      const ctx = await loadScoutBrokerContext(baseUrl);
+      const ctx = await (options.loadBrokerContext ?? loadScoutBrokerContext)(baseUrl);
       if (!ctx) throw new Error("broker unreachable");
-      await threadMap.ensureDefaultThread({ snapshot: ctx.snapshot, transport: "codex_app_server", transportSessionId: null });
+      // Listing must not forget the session the last reply recorded.
+      await threadMap.ensureDefaultThread({ snapshot: ctx.snapshot, transport: "codex_app_server" });
       return threadMap.list();
     },
     async createThread(input) {
@@ -267,26 +273,29 @@ async function ensureScoutbotBootstrapped(input: {
   currentDirectory: string;
   threadMap: ScoutbotThreadMapStore;
   log: ScoutbotRunnerLog;
+  loadContext: typeof loadScoutBrokerContext;
 }): Promise<boolean> {
-  const ctx = await loadScoutBrokerContext(input.baseUrl);
+  const ctx = await input.loadContext(input.baseUrl);
   if (!ctx) {
     input.log.warn(`broker unreachable at ${input.baseUrl}; runner is inert`);
     return false;
   }
 
   await ensureScoutbotRegistered(input.baseUrl, ctx.snapshot, ctx.node.id, input.currentDirectory, input.log);
-  const refreshed = await loadScoutBrokerContext(input.baseUrl);
+  const refreshed = await input.loadContext(input.baseUrl);
   const snapshot = refreshed?.snapshot ?? ctx.snapshot;
   const nodeId = refreshed?.node.id ?? ctx.node.id;
   const endpoint = findScoutbotEndpoint(snapshot, nodeId) ?? buildScoutbotEndpoint(nodeId, input.currentDirectory);
-  const warmedEndpoint = await ensureScoutbotEndpointSession(input.baseUrl, endpoint, input.log);
-  const transportSessionId = scoutbotEndpointTransportSessionId(warmedEndpoint);
+  // Booting starts no model process. The runtime launches Scoutbot when a turn
+  // reaches it, and the first reply records the provider session on the thread.
+  // An endpoint without a session leaves the thread's recorded one alone.
+  const transportSessionId = scoutbotEndpointTransportSessionId(endpoint) ?? undefined;
   const thread = await input.threadMap.ensureDefaultThread({
     snapshot,
     transportSessionId,
     transport: endpoint.transport ?? "codex_app_server",
   });
-  const latest = await loadScoutBrokerContext(input.baseUrl);
+  const latest = await input.loadContext(input.baseUrl);
   const conversation = buildScoutbotThreadConversation(thread, latest?.snapshot ?? snapshot, latest?.node.id ?? nodeId);
   if (conversation) {
     await postScoutbotThreadConversation(input.baseUrl, latest?.snapshot ?? snapshot, conversation);
@@ -494,28 +503,6 @@ function scoutbotEndpointTransportSessionId(endpoint: ScoutBrokerEndpointRecord)
     ?? metadataString(endpoint.metadata, "externalSessionId")
     ?? endpoint.sessionId?.trim()
     ?? null;
-}
-
-async function ensureScoutbotEndpointSession(
-  baseUrl: string,
-  endpoint: ScoutBrokerEndpointRecord,
-  log: ScoutbotRunnerLog,
-): Promise<ScoutBrokerEndpointRecord> {
-  try {
-    const result = await postJson<{
-      ok: true;
-      endpoint?: ScoutBrokerEndpointRecord;
-    }>(
-      baseUrl,
-      "/v1/local-sessions/ensure",
-      { agentId: endpoint.agentId, endpointId: endpoint.id },
-      { timeoutMs: 2_000 },
-    );
-    return result.endpoint ?? endpoint;
-  } catch (error) {
-    log.warn(`session warmup skipped: ${describeError(error)}`);
-    return endpoint;
-  }
 }
 
 async function postOperatorThreadMessage(input: {

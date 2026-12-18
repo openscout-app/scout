@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import type { NodeDefinition, TrustedPeerRecord } from "@openscout/protocol";
-import { CONTROL_PROBE_PATH, diagnoseLocalTrust, diagnoseRefusal } from "./access.ts";
+import { CONTROL_PROBE_PATH, diagnoseRefusal } from "./access.ts";
 import { PeerTlsPinError } from "@openscout/runtime/mesh-peer-client";
 import { readMeshPeerJson } from "./recent.ts";
 import { loadScoutMeshOverview, renderScoutMeshOverviewLines } from "./overview.ts";
@@ -46,11 +46,11 @@ describe("mesh access", () => {
     expect((await row({})).machine).toMatchObject({ reach: "answering", ask: { status: "ready" } });
   });
 
-  test("two trusted keys for one machine block asks though it answers reads", async () => {
+  test("two trusted keys for one machine are the runtime's to settle, not a blocked ask", async () => {
     const { machine, text, calls } = await row({ peers: [key("a"), key("b")] });
-    expect(machine).toMatchObject({ reach: "answering", ask: { status: "blocked", fixOn: "this machine" } });
-    expect(text).toContain("can't ask (this machine trusts 2 keys for");
-    expect(calls).not.toContain(CONTROL_PROBE_PATH);
+    expect(machine).toMatchObject({ reach: "answering", ask: { status: "ready" } });
+    expect(text).not.toContain("can't ask");
+    expect(calls).toContain(CONTROL_PROBE_PATH);
   });
 
   test("one key granted twice with the same pin is not a conflict", async () => {
@@ -96,15 +96,6 @@ describe("mesh access", () => {
     }
     expect(next("https://peer:43110/$(id)")).toBe("scout mesh enroll https://peer:43110");
     expect(next("http://[fd00::1]:43110")).toBe("scout mesh enroll 'http://[fd00::1]:43110'");
-  });
-
-  test("two machines behind one address are both named, and neither is called the old one", () => {
-    const other = { ...peer, id: "other" };
-    const peers = [{ ...key("a"), label: "alpha" }, { ...key("b"), nodeId: other.id, label: "beta" }] as TrustedPeerRecord[];
-    const fix = diagnoseLocalTrust(peer, [peer, other], peers)!;
-    expect(fix.cause).toContain("alpha aaaaaaaa, beta bbbbbbbb");
-    expect(fix.cause).toContain("2 machines");
-    expect(fix).toMatchObject({ next: "scout mesh peers", then: "scout mesh card" });
   });
 
   test("a pin mismatch blocks asks", async () => {

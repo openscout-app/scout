@@ -977,6 +977,41 @@ describe("scoutAskHandler", () => {
     });
   });
 
+  test("Radar UUIDs reach the existing session for both FYIs and ordinary asks", async () => {
+    useIsolatedOpenScoutHome();
+    const deliveries: unknown[] = [];
+    globalThis.fetch = (async (input, init) => {
+      const request = new Request(input, init);
+      if (new URL(request.url).pathname === "/v1/node") return jsonResponse({ id: "node-1", capabilities: ["ask-reply/1"] });
+      expect(new URL(request.url).pathname).toBe("/v1/deliver");
+      deliveries.push(await request.json());
+      return jsonResponse({ kind: "delivery", accepted: true, conversation: { id: "dm.test" }, message: { id: "msg-fyi" } });
+    }) as typeof fetch;
+    for (const id of ["019251b8-10cf-7abc-a123-000000000001", "12345678-1234-4abc-8123-000000000002"]) {
+      const receipt = await scoutAskHandler({
+        senderId: "operator", senderContext: { agentId: "operator" }, requestId: "notice-" + id,
+        to: id, body: "Maintenance complete.", task: { version: 1, fyi: true },
+      });
+      expect(receipt.ok).toBe(true);
+      expect(deliveries.at(-1)).toMatchObject({
+        target: { kind: "session_id", sessionId: id }, targetSessionId: id, targetLabel: `session:${id}`,
+        task: { fyi: true }, messageMetadata: { targetSessionId: id },
+      });
+      expect(deliveries.at(-1)).not.toHaveProperty("execution");
+    }
+    const id = "019251b8-10cf-7abc-a123-000000000001";
+    const ask = await scoutAskHandler({
+      senderId: "operator", senderContext: { agentId: "operator" }, requestId: "ordinary-ask",
+      to: id, harness: "codex", body: "Continue.", task: { version: 1 },
+    });
+    expect(ask.ok).toBe(true);
+    expect(deliveries).toHaveLength(3);
+    expect(deliveries.at(-1)).toMatchObject({
+      target: { kind: "session_id", sessionId: id }, targetSessionId: id,
+      execution: { session: "existing", targetSessionId: id, harness: "codex" },
+    });
+  });
+
   test("a copied task ref gets one route prefix and a running-turn refusal stays actionable", async () => {
     useIsolatedOpenScoutHome();
     const detail = "Follow-up not sent. Send a separate ask with --to session:claude:test.";
@@ -4897,9 +4932,11 @@ describe("explicit completion client fences", () => {
       const result = await scoutAskHandler({ senderId: "operator", body: "Review", completion, ...target });
       expect(result.error?.code).toBe("invalid_request");
     }
-    const missingId = await scoutAskHandler({ senderId: "operator", to: "id:agent-1", body: "Review",
-      relation: { kind: "joined", parentFlightId: "parent" } });
-    expect(missingId.error?.message).toContain("stable requestId");
+    for (const to of ["id:agent-1", "019251b8-10cf-7abc-a123-000000000001"]) {
+      const missingId = await scoutAskHandler({ senderId: "operator", to, body: "Review",
+        relation: { kind: "joined", parentFlightId: "parent" } });
+      expect(missingId.error?.message).toContain("stable requestId");
+    }
     expect(requests).toBe(0);
   });
 
@@ -4998,15 +5035,62 @@ describe("explicit completion client fences", () => {
   });
 });
 
-describe("queued flight cancellation", () => {
+describe("flight cancellation", () => {
+  test("cancels running and remote flights via POST /v1/flights/:id/cancel without hitting A2A -32004", async () => {
+    const paths: string[] = [];
+    globalThis.fetch = (async (input, init) => {
+      const url = new URL(input instanceof Request ? input.url : String(input));
+      paths.push(`${init?.method ?? "GET"} ${url.pathname}`);
+      if (url.pathname === "/v1/flights/remote-flight/cancel") {
+        return Response.json({
+          ok: true,
+          flightId: "remote-flight",
+          state: "cancelled",
+          interrupted: true,
+          remoteForwarded: true,
+        });
+      }
+      if (url.pathname === "/v1/flights/unreachable-flight/cancel") {
+        return Response.json(
+          { ok: false, flightId: "unreachable-flight", code: "remote_unreachable", detail: "Peer host unreachable" },
+          { status: 502 },
+        );
+      }
+      return Response.json({ error: "unexpected" }, { status: 500 });
+    }) as typeof fetch;
+
+    expect(await cancelScoutFlight("http://broker.test", "remote-flight")).toEqual({
+      ok: true,
+      flightId: "remote-flight",
+      state: "cancelled",
+      interrupted: true,
+      remoteForwarded: true,
+    });
+    expect(await cancelScoutFlight("http://broker.test", "unreachable-flight")).toEqual({
+      ok: false,
+      flightId: "unreachable-flight",
+      code: "remote_unreachable",
+      detail: "Peer host unreachable",
+    });
+    expect(paths).toEqual([
+      "POST /v1/flights/remote-flight/cancel",
+      "POST /v1/flights/unreachable-flight/cancel",
+    ]);
+  });
+
   test.each([
     [{ result: { status: { state: "TASK_STATE_CANCELED" } } }, { ok: true, state: "cancelled" }],
     [{ result: { status: { state: "TASK_STATE_COMPLETED" } } }, { ok: true, state: "completed" }],
     [{ error: { code: -32004 } }, { ok: false, code: "already_started" }],
     [{ error: { code: -32001 } }, { ok: false, code: "not_found" }],
     [{ result: {} }, { ok: false, code: "unconfirmed" }],
-  ])("maps broker lifecycle evidence without local writes: %j", async (response, expected) => {
-    globalThis.fetch = (async (_input, init) => {
+  ])("falls back to A2A CancelTask on older brokers without /v1/flights/:id/cancel: %j", async (response, expected) => {
+    globalThis.fetch = (async (input, init) => {
+      const url = new URL(input instanceof Request ? input.url : String(input));
+      if (url.pathname === "/v1/flights/queued-flight/cancel") {
+        return Response.json({ error: "not_found" }, { status: 404 });
+      }
+      expect(url.pathname).toBe("/a2a");
       expect(JSON.parse(String(init?.body))).toMatchObject({ method: "CancelTask", params: { id: "queued-flight" } });
       return Response.json(response);
     }) as typeof fetch;

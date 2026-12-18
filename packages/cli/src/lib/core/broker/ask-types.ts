@@ -89,6 +89,15 @@ export type ScoutAskNextCall = {
   reason: string;
 };
 
+// Radar exposes native UUIDs. Only bare v4/v7 IDs are shorthand here, so
+// @<label>, agent:<label> and id:<agent> remain explicit agent selectors.
+const NATIVE_SESSION_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[47][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+export function nativeSessionUuid(to: string | undefined): string | undefined {
+  const value = to?.trim();
+  return value && NATIVE_SESSION_UUID.test(value) ? value : undefined;
+}
+
 export const ASK_ERROR_CODES = [
   "broker_unreachable", "invalid_request", "preflight_failed", "target_unroutable",
   "task_followup_not_sent", "task_followup_unauthorized",

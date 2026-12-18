@@ -140,6 +140,17 @@ export type RoleSlotWrittenEvent = ControlEventBase<"role.slot.written", {
   version: number;
 }>;
 
+/**
+ * A terminal session registry row changed. The row is the record: a reader that
+ * misses this event reads the registry again and loses nothing.
+ */
+export type TerminalSessionUpsertedEvent = ControlEventBase<"terminal_session.upserted", {
+  id: string;
+  harness: string;
+  sourceSessionId: string;
+  updatedAt: number;
+}>;
+
 export type MobileSignalKind =
   | "permission.asked"
   | "permission.resolved"
@@ -173,6 +184,7 @@ export type MobileSignalEvent = ControlEventBase<"mobile.signal", {
 export type ControlEvent =
   | MeshBridgeLifecycleEvent
   | RoleSlotWrittenEvent
+  | TerminalSessionUpsertedEvent
   | MobileSignalEvent
   | VercelBoardHandoffEvent
   | NodeUpsertedEvent
@@ -208,6 +220,7 @@ export const EPHEMERAL_CONTROL_EVENT_KINDS: ReadonlySet<ControlEvent["kind"]> = 
   "presence.updated",
   "vercel_board.handoff",
   "role.slot.written",
+  "terminal_session.upserted",
   "mobile.signal",
 ]);
 

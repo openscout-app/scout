@@ -90,6 +90,23 @@ export class BrowserRouter {
   }
 
   /** Active lease if still valid, else null. */
+  /**
+   * True when the Scout Browser Companion extension is connected in the kind of
+   * normal Chrome profile this request is for: the Scout profile by default, or a
+   * personal profile it was set up in (the personal grant is still checked).
+   */
+  private async companionDrivesRegularProfile(request: BrowserActionRequest): Promise<boolean> {
+    const companion = this.adapters.get("scout-companion");
+    if (!companion) return false;
+    const reading = await companion.health();
+    if (!reading.available) return false;
+    const wantsScout = request.profileScope === "scout-scoped"
+      || (request.profileScope !== "personal"
+        && (request.profile === undefined || isDedicatedScoutDirectoryName(request.profile)));
+    const scope = wantsScout ? "scout-scoped" : "personal";
+    return Boolean(reading.profiles?.some((p) => p.mode === "regular" && p.profileScope === scope));
+  }
+
   currentLease(): BrowserLease | null {
     if (this.lease && this.lease.expiresAt <= this.now()) {
       this.lease = null;
@@ -378,7 +395,9 @@ export class BrowserRouter {
     let modePreferredAdapter: BrowserAdapterId | null = null;
     if (!request.adapter) {
       if (request.mode === "regular") {
-        modePreferredAdapter = "scout-native";
+        // Normal Chrome: the Scout Browser Companion extension drives the profile it is
+        // set up in; without it, scout-native can still open pages there.
+        modePreferredAdapter = (await this.companionDrivesRegularProfile(request)) ? "scout-companion" : "scout-native";
       } else if (request.mode === "companion") {
         modePreferredAdapter = "scout-companion";
       } else if (request.mode === "managed") {
@@ -402,6 +421,8 @@ export class BrowserRouter {
     if (!chosenId) {
       const readings = await this.health();
       chosenId = pickBrowserAdapter(readings, null, this.order)?.id ?? null;
+      // Nothing ready: scout-native can still open pages in the Scout profile and say what is missing.
+      if (!chosenId && this.adapters.has("scout-native")) chosenId = "scout-native";
     }
     const adapter = chosenId ? this.adapters.get(chosenId) : undefined;
     if (!adapter) {

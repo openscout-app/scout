@@ -2,6 +2,7 @@ import { completionReply, hasExplicitCompletion } from "@openscout/protocol";
 import { iterateMessageRecords, iterateMessageRecordsAsync, readMessageRecord } from "./broker-message-records.js";
 import {
   buildScoutReturnAddress,
+  directChannelNaturalKey,
   preferredConversationWithNaturalKey,
   type AgentDefinition,
   type AgentEndpoint,
@@ -377,4 +378,11 @@ export function completedFlightFromBrokerReply(
       ...(replySource ? { replySource } : {}),
     },
   };
+}
+
+/** The direct conversation between these actors, if one exists. Never writes. */
+export function findDirectConversation(snapshot: RuntimeSnapshot, requesterId: string, targetAgentId: string): ConversationDefinition | undefined {
+  const participantIds = [...new Set([requesterId, targetAgentId])].sort();
+  const existing = findConversationByIdentity(snapshot, directChannelNaturalKey(participantIds));
+  return existing?.kind === "direct" ? existing : undefined;
 }

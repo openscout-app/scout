@@ -7,7 +7,9 @@ order: 3
 Scout extensions add CLI verbs without changing the runtime. Install a trusted,
 prebuilt local artifact, then run `scout <verb>`. Built-in verbs take precedence.
 An extension cannot replace a built-in command. In particular, installing `mesh`
-does not switch the built-in `scout mesh` command to the extension.
+does not switch the built-in `scout mesh` command to the extension. The CLI
+bundles the `mesh` extension, which carries the host bridge, and `scout setup`
+keeps it current; see [CLI extension installation](./cli-extensions.md#bundled-mesh-extension).
 
 ## Install, update and remove
 

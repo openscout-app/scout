@@ -461,7 +461,7 @@ test("cross-lane acceptance: Distribution, MCP Client, Events & Hub, strict A2A 
   await Promise.all([leanServer.connect(leanServerTx), leanClient.connect(leanClientTx)]);
   cleanup.push(async () => { await leanClient.close(); await leanServer.close(); });
   const leanTools = (await leanClient.listTools()).tools.map((t) => t.name);
-  expect(leanTools).toHaveLength(5);
+  expect(leanTools).toHaveLength(6);
   expect(leanTools).not.toContain("checkpoint_review");
 
   // Verify `apps` profile exposes live-wired `checkpoint_review` backed by BrokerShowStore.

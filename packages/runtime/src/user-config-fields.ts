@@ -21,7 +21,10 @@ import {
   type ProvisionalAgentNamesMode,
   type RuntimePresetConfig,
   type TailThinkingMode,
+  type TerminalThemeId,
   type WorktreeRetireMode,
+  type RexHandoffMode,
+  TERMINAL_THEME_IDS,
 } from "./user-config.js";
 
 export type UserConfigFieldKind = "string" | "number" | "enum" | "string-list";
@@ -66,6 +69,7 @@ const COMMS_TONES = ["direct", "warm", "formal"] as const;
 const AGENT_NAME_MODES = ["replace", "extend"] as const;
 const TAIL_THINKING_MODES = ["hide", "tag"] as const;
 const WORKTREE_RETIRE_MODES = ["on", "off"] as const;
+const REX_HANDOFF_MODES = ["on", "off"] as const;
 
 function parseStringValue(args: string[]): string | undefined {
   const value = args.join(" ").trim();
@@ -475,6 +479,38 @@ export const USER_CONFIG_FIELDS: readonly UserConfigFieldDefinition[] = [
     clear: (config) => clearConfigValue(config, "runtimePresets"),
   },
   {
+    id: "terminal-theme",
+    key: "terminalTheme",
+    label: "Terminal theme",
+    kind: "enum",
+    enumValues: TERMINAL_THEME_IDS,
+    summary: "Colors for terminals in the Scout apps (auto follows light or dark mode)",
+    showInSummary: true,
+    parse: (args) => parseEnumValue(args, TERMINAL_THEME_IDS),
+    resolveGet: (config) => formatStoredEnum(config.terminalTheme),
+    formatSummary: (config) => formatStoredEnum(config.terminalTheme) || "auto (default)",
+    apply: (config, value) => {
+      if (value === undefined) clearConfigValue(config, "terminalTheme");
+      else setConfigValue(config, "terminalTheme", value as TerminalThemeId);
+    },
+  },
+  {
+    id: "rex-handoff",
+    key: "rexHandoff",
+    label: "Offer Rex on paired devices",
+    kind: "enum",
+    enumValues: REX_HANDOFF_MODES,
+    summary: "Open in Rex on paired phones and iPads for this host's Rex server (on | off)",
+    showInSummary: true,
+    parse: (args) => parseEnumValue(args, REX_HANDOFF_MODES),
+    resolveGet: (config) => formatStoredEnum(config.rexHandoff),
+    formatSummary: (config) => formatStoredEnum(config.rexHandoff) || "off (default)",
+    apply: (config, value) => {
+      if (value === undefined) clearConfigValue(config, "rexHandoff");
+      else setConfigValue(config, "rexHandoff", value as RexHandoffMode);
+    },
+  },
+  {
     id: "worktree-retire",
     key: "worktreeRetire",
     label: "Retire idle agent worktrees",
@@ -683,6 +719,7 @@ export function formatUserConfigUsageLines(): string[] {
   const ids = listUserConfigFieldIds();
   return [
     "usage: scout config [show]",
+    "       scout config show --effective [--json] [--project <dir>]",
     "       scout config list",
     "       scout config get <id>",
     "       scout config set <id> [value]",

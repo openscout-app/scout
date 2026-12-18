@@ -1,12 +1,13 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
 
-import type { ActorIdentity, AgentEndpoint, NodeDefinition } from "@openscout/protocol";
+import type { ActorIdentity, AgentEndpoint, InvocationExecutionPreference, NodeDefinition } from "@openscout/protocol";
 import { scoutNodeMatchesSessionHost, scoutSessionHostForNode } from "@openscout/protocol";
 
 import type { ExactSessionWakeInput } from "./broker-delivery-routing.js";
+import type { MeshProjectHint } from "./mesh-project-resolution.js";
 import {
   buildCardlessSessionActor,
   buildCardlessSessionEndpoint,
@@ -14,6 +15,7 @@ import {
   type CardlessSessionRegistry,
 } from "./broker-cardless-session.js";
 import { compareLocalEndpointPreference, endpointCandidateState } from "./broker-endpoint-selection.js";
+import { isCardlessSessionSpawnTransport } from "./harness-adapter/runtime-descriptors.js";
 import { findLiveClaudeSession } from "./claude-session-records.js";
 import { sessionObservationMetadata, type LocalEndpointSessionObservation } from "./session-observation.js";
 import { locateHarnessSession } from "./session-locator.js";
@@ -59,7 +61,7 @@ export type LocalSessionWakeDeps = {
    * live Claude session there gets an endpoint and the ask is delivered in
    * place; without it, every live Claude session is refused as before.
    */
-  probeInPlace?: (input: { sessionId: string; harness: string; requireExactHarness: true }) => Promise<{ live: boolean }>;
+  probeInPlace?: (input: { sessionId: string; harness: string; requireExactHarness: true }) => Promise<{ live: boolean; claudeDesktop?: true }>;
   /**
    * Whether a Codex thread is held open by another writer (its CLI, desktop
    * app, or another app-server). Only consulted when the caller opts into
@@ -101,6 +103,28 @@ async function lockFileHolders(path: string): Promise<string[]> {
   }
 }
 
+/**
+ * The native session id of an agent thread's fork: a UUID derived from the
+ * parent session and the thread key. Two messages that open the same thread
+ * at once compute the same fork, so they register one session, not two.
+ */
+export function threadForkSessionId(sourceSessionId: string, forkKey: string): string {
+  const hex = createHash("sha256").update(`agent-thread-fork:${sourceSessionId}:${forkKey}`).digest("hex");
+  const variant = ((parseInt(hex[16]!, 16) & 0x3) | 0x8).toString(16);
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-5${hex.slice(13, 16)}-${variant}${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
+}
+
+function keyedForkEndpoint(endpoints: AgentEndpoint[], sourceSessionId: string, forkKey: string): AgentEndpoint | undefined {
+  return endpoints
+    .filter((endpoint) =>
+      endpoint.harness === "claude"
+      && endpoint.metadata?.flatDispatch === true
+      && endpoint.metadata?.forkedFromSessionId === sourceSessionId
+      && endpoint.metadata?.forkKey === forkKey
+      && typeof endpoint.metadata?.nativeSessionId === "string")
+    .sort((left, right) => Number(right.metadata?.startedAt ?? 0) - Number(left.metadata?.startedAt ?? 0))[0];
+}
+
 /** Stable scout session marker for a native id so re-asks hit the same endpoint. */
 export function flatDispatchSessionId(harness: string, nativeSessionId: string): string {
   return `flat-${harness}-${nativeSessionId}`;
@@ -110,6 +134,17 @@ export async function wakeLocalHarnessSession(
   deps: LocalSessionWakeDeps,
   input: ExactSessionWakeInput,
 ): Promise<LocalSessionWakeResult> {
+  // A thread whose fork already exists continues it; the parent transcript
+  // is needed only to create the fork.
+  const threadKey = input.forkKey?.trim();
+  if (threadKey) {
+    const local = Object.values(deps.snapshotEndpoints()).filter((endpoint) => endpoint.nodeId === deps.nodeId);
+    const existing = keyedForkEndpoint(local, input.nativeSessionId, threadKey);
+    const cwd = existing?.cwd?.trim() || existing?.projectRoot?.trim();
+    if (existing && cwd) {
+      return forkLiveClaudeSession(deps, { sourceSessionId: input.nativeSessionId, cwd, endpoints: local, forkKey: threadKey });
+    }
+  }
   const locate = deps.locate ?? locateHarnessSession;
   const located = locate({
     nativeSessionId: input.nativeSessionId,
@@ -161,6 +196,19 @@ export async function wakeLocalHarnessSession(
 
   const scoutSessionId = flatDispatchSessionId(session.harness, session.nativeSessionId);
   const endpoints = Object.values(deps.snapshotEndpoints()).filter((endpoint) => endpoint.nodeId === deps.nodeId);
+  // An agent thread always forks, live source or not, and keeps one fork per key.
+  const forkKey = input.forkKey?.trim();
+  if (forkKey) {
+    if (session.harness !== "claude") {
+      return {
+        ok: false,
+        reason: "session_fork_unsupported",
+        detail: `${session.harness} session ${session.nativeSessionId} cannot be forked from Scout yet; agent threads need Claude`,
+        remediation: "set threading to off for this agent or conversation",
+      };
+    }
+    return forkLiveClaudeSession(deps, { sourceSessionId: session.nativeSessionId, cwd, endpoints, forkKey });
+  }
   // A tmux endpoint's cached alias is not proof of which Claude process owns
   // its pane. Correlate first so an exact continuation cannot create a second
   // worker merely because the original endpoint lacks its provider id.
@@ -221,10 +269,18 @@ export async function wakeLocalHarnessSession(
         // Open where Scout can type: register the session and let delivery
         // put the ask there. Delivery checks again before it types, and never
         // resumes a copy beside a session that is still running.
-        const reachable = deps.probeInPlace
-          ? (await deps.probeInPlace({ sessionId: session.nativeSessionId, harness: "claude", requireExactHarness: true })).live
-          : false;
-        if (!reachable) {
+        const probe = deps.probeInPlace
+          ? await deps.probeInPlace({ sessionId: session.nativeSessionId, harness: "claude", requireExactHarness: true })
+          : null;
+        if (probe && !probe.live && probe.claudeDesktop) {
+          return {
+            ok: false,
+            reason: "session_live_unbound",
+            detail: `session ${session.nativeSessionId} is open in the Claude desktop app, but Scout Computer isn't running or can't drive the app`,
+            remediation: "start Scout Computer so Scout can type into the app, or send the message from the Claude app",
+          };
+        }
+        if (!probe?.live) {
           return {
             ok: false,
             reason: "session_live_unbound",
@@ -295,6 +351,31 @@ function isTerminalEndpointState(state: AgentEndpoint["state"] | undefined): boo
   return state === "offline" || state === "failed" || state === "stopped";
 }
 
+const SESSION_ALIAS_KEYS = ["nativeSessionId", "externalSessionId", "threadId"] as const;
+
+/**
+ * How an agent thread's fork launches: the way its parent session runs, when
+ * the parent's endpoint says, so a thread needs nothing the parent did not
+ * (a stream-json agent's thread forks never stop at a folder-trust prompt).
+ * With no parent endpoint, the default applies, with the fork's folder so an
+ * untrusted folder falls back to a transport that needs no trust prompt.
+ */
+function threadForkSpawnOptions(input: { sourceSessionId: string; cwd: string; endpoints: AgentEndpoint[] }): {
+  claudeTransport?: string;
+  cwd: string;
+} {
+  const parent = input.endpoints
+    .filter((endpoint) =>
+      endpoint.harness === "claude"
+      && endpoint.metadata?.forkedFromSessionId === undefined
+      && SESSION_ALIAS_KEYS.some((key) => endpoint.metadata?.[key] === input.sourceSessionId))
+    .sort((left, right) => Number(right.metadata?.lastActiveAt ?? 0) - Number(left.metadata?.lastActiveAt ?? 0))[0];
+  const transport = parent?.transport;
+  return transport && isCardlessSessionSpawnTransport(transport)
+    ? { claudeTransport: transport, cwd: input.cwd }
+    : { cwd: input.cwd };
+}
+
 /**
  * Continue a Claude session that is live in the operator's terminal as a
  * Scout-owned fork: `claude --resume <source> --fork-session --session-id <fork>`
@@ -304,17 +385,26 @@ function isTerminalEndpointState(state: AgentEndpoint["state"] | undefined): boo
  */
 async function forkLiveClaudeSession(
   deps: LocalSessionWakeDeps,
-  input: { sourceSessionId: string; cwd: string; endpoints: AgentEndpoint[] },
+  input: { sourceSessionId: string; cwd: string; endpoints: AgentEndpoint[]; forkKey?: string },
 ): Promise<LocalSessionWakeResult> {
-  const priorForks = input.endpoints
-    .filter((endpoint) =>
-      endpoint.harness === "claude"
-      && endpoint.metadata?.flatDispatch === true
-      && endpoint.metadata?.forkedFromSessionId === input.sourceSessionId
-      && typeof endpoint.metadata?.nativeSessionId === "string")
-    .sort((left, right) => Number(right.metadata?.startedAt ?? 0) - Number(left.metadata?.startedAt ?? 0));
-  const prior = priorForks[0];
-  const forkSessionId = prior ? String(prior.metadata!.nativeSessionId) : (deps.createForkSessionId ?? randomUUID)();
+  // Without a key there is one fork per live source; with a key, one per key,
+  // under an id derived from the key. Keyed (thread) forks are never reused
+  // for an unkeyed ask, nor the reverse.
+  const prior = input.forkKey
+    ? keyedForkEndpoint(input.endpoints, input.sourceSessionId, input.forkKey)
+    : input.endpoints
+      .filter((endpoint) =>
+        endpoint.harness === "claude"
+        && endpoint.metadata?.flatDispatch === true
+        && endpoint.metadata?.forkedFromSessionId === input.sourceSessionId
+        && endpoint.metadata?.forkKey === undefined
+        && typeof endpoint.metadata?.nativeSessionId === "string")
+      .sort((left, right) => Number(right.metadata?.startedAt ?? 0) - Number(left.metadata?.startedAt ?? 0))[0];
+  const forkSessionId = prior
+    ? String(prior.metadata!.nativeSessionId)
+    : input.forkKey
+      ? threadForkSessionId(input.sourceSessionId, input.forkKey)
+      : (deps.createForkSessionId ?? randomUUID)();
   const forkedSession = { sourceSessionId: input.sourceSessionId, sessionId: forkSessionId };
   if (prior && !isTerminalEndpointState(prior.state)) {
     return { ok: true, endpoint: prior, forkedSession, ...(deps.actorFor?.(prior.agentId) ? { actor: deps.actorFor(prior.agentId) } : {}) };
@@ -322,7 +412,14 @@ async function forkLiveClaudeSession(
 
   let spawn: ReturnType<typeof resolveCardlessSessionSpawnTarget>;
   try {
-    spawn = resolveCardlessSessionSpawnTarget("claude");
+    // A stopped thread fork relaunches the way it ran before, so its worker
+    // finds its own continuation state; a new fork launches like its parent.
+    const priorTransport = input.forkKey && prior?.transport && isCardlessSessionSpawnTransport(prior.transport)
+      ? prior.transport
+      : undefined;
+    spawn = resolveCardlessSessionSpawnTarget("claude", !input.forkKey ? {}
+      : priorTransport ? { claudeTransport: priorTransport, cwd: input.cwd }
+      : threadForkSpawnOptions(input));
   } catch (error) {
     return { ok: false, reason: "session_not_resumable", detail: error instanceof Error ? error.message : String(error) };
   }
@@ -345,12 +442,16 @@ async function forkLiveClaudeSession(
     const built = buildCardlessSessionEndpoint(cardlessInput);
     const endpoint: AgentEndpoint = {
       ...built,
-      metadata: { ...built.metadata, forkedFromSessionId: input.sourceSessionId },
+      metadata: {
+        ...built.metadata,
+        forkedFromSessionId: input.sourceSessionId,
+        ...(input.forkKey ? { forkKey: input.forkKey } : {}),
+      },
     };
     await deps.registry.upsertActor(actor);
     await deps.registry.upsertEndpoint(endpoint);
     deps.log?.(
-      `[openscout-runtime] flat-dispatch fork claude:${input.sourceSessionId} -> ${forkSessionId} (source is live) cwd=${input.cwd}`,
+      `[openscout-runtime] flat-dispatch fork claude:${input.sourceSessionId} -> ${forkSessionId} (${input.forkKey ? `thread ${input.forkKey}` : "source is live"}) cwd=${input.cwd}`,
     );
     return { ok: true, endpoint, actor, forkedSession };
   } catch (error) {
@@ -433,10 +534,16 @@ export const MESH_SESSION_START_PATH = "/v1/mesh/sessions/start";
 
 export type MeshProjectSessionStartInput = {
   projectPath: string;
+  projectHint?: MeshProjectHint;
   harness?: string;
+  profile?: string;
   model?: string;
   reasoningEffort?: string;
   placement?: string;
+  workspace?: "same" | "new_worktree";
+  sandbox?: InvocationExecutionPreference["sandbox"];
+  executionMode?: "work" | "workload";
+  workload?: string;
   requesterId?: string;
 };
 

@@ -39,6 +39,43 @@ function stubAdapter(id: BrowserAdapter["id"], available: boolean, mode: Browser
 }
 
 describe("scout browser CLI", () => {
+  test("setup reports each step, says what to do next, and fails only when not a dry run", async () => {
+    const router = new BrowserRouter([]);
+    const seen: Array<{ dryRun: boolean; profile?: string }> = [];
+    const notPaired = (dryRun: boolean) => ({
+      ok: false,
+      dryRun,
+      profileDirectory: "Scout",
+      steps: [
+        { id: "chrome" as const, status: "ok" as const, detail: "Google Chrome" },
+        { id: "profile" as const, status: "ok" as const, detail: "Chrome profile 'Scout' (Scout)" },
+        { id: "bridge" as const, status: "ok" as const, detail: "Bridge answering on 127.0.0.1:4321." },
+        { id: "extension" as const, status: "missing" as const, detail: "not connected", next: "load the extension in the Scout profile" },
+      ],
+      next: "load the extension in the Scout profile",
+    });
+    const run = async (options: { dryRun: boolean; profile?: string }) => { seen.push(options); return notPaired(options.dryRun); };
+
+    const dry = makeContext("plain");
+    const previousExitCode = process.exitCode;
+    try {
+      await runBrowserCommand(dry.context, ["setup", "--dry-run"], router, run);
+      expect(process.exitCode ?? 0).toBe(previousExitCode ?? 0);
+      const text = dry.lines.join("\n");
+      expect(text).toContain("Dry run: Chrome profile 'Scout' is not set up yet");
+      expect(text).toContain("Companion bridge");
+      expect(text).toContain("Next: load the extension in the Scout profile");
+
+      const real = makeContext("json");
+      await runBrowserCommand(real.context, ["setup", "--profile", "Scout-work", "--json"], router, run);
+      expect(process.exitCode).toBe(1);
+      expect(JSON.parse(real.lines[0]!)).toMatchObject({ ok: false, dryRun: false });
+      expect(seen).toEqual([{ dryRun: true, profile: undefined }, { dryRun: false, profile: "Scout-work" }]);
+    } finally {
+      process.exitCode = previousExitCode ?? 0;
+    }
+  });
+
   test("prints adapter health for status", async () => {
     const router = new BrowserRouter([
       stubAdapter("scout-companion", true, "companion"),

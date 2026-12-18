@@ -11,12 +11,15 @@ import { copyFile, readFile, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join, resolve as resolvePath } from "node:path";
 import {
+  createComputerRuntimeRequest,
+  HOSTS_COMPUTER_RPC_ROUTE,
   readComputerRuntimeCapabilitiesDetailed,
   requestComputerRuntime,
   type ComputerRuntimeAnswer,
   type ComputerRuntimeCapabilities,
   type ComputerRuntimeCapabilitiesResult,
   type ComputerRuntimeRequest,
+  type ComputerRuntimeRequestOptions,
 } from "./runtime-route.js";
 import type {
   ComputerActKind,
@@ -26,14 +29,23 @@ import type {
   ComputerStatus,
 } from "@openscout/protocol";
 
-export type { ComputerRuntimeAnswer, ComputerRuntimeCapabilities, ComputerRuntimeCapabilitiesResult, ComputerRuntimeRequest } from "./runtime-route.js";
+export { createComputerRuntimeRequest, HOSTS_COMPUTER_RPC_ROUTE };
+export type {
+  ComputerRuntimeAnswer,
+  ComputerRuntimeCapabilities,
+  ComputerRuntimeCapabilitiesResult,
+  ComputerRuntimeRequest,
+  ComputerRuntimeRequestOptions,
+} from "./runtime-route.js";
 
 const DEFAULT_AGENT_PORT = 4319;
 /** Protocol version that ScoutComputerAgent requires alongside `authToken`. */
 const AGENT_AUTH_PROTOCOL_VERSION = "2";
 
 export type ScoutComputerOptions = {
-  /** One request to the runtime's /v1/host-agent/computer routes. Defaults to the runtime on this machine. */
+  /** Mesh host name or node id. When set, calls route transparently through local POST /v1/hosts/computer/rpc. */
+  host?: string;
+  /** One request to the runtime's /v1/host-agent/computer routes. Defaults to the runtime on this machine (or /v1/hosts/computer/rpc when `host` is set). */
   runtimeRequestImpl?: ComputerRuntimeRequest;
   /**
    * The one token-only read `status` makes of the agent: `permissions.snapshot`.
@@ -437,8 +449,13 @@ export function createScoutComputerClient(options: ScoutComputerOptions = {}): S
   // The runtime holds the agent connection and each lease's secret. A call
   // that reads or acts on an app goes through the runtime under a lease, or it
   // is refused. There is no second way to reach an app from here.
-  const runtimeRequest: ComputerRuntimeRequest = options.runtimeRequestImpl ?? requestComputerRuntime;
-  const agentCall: ComputerAgentCall = options.agentCallImpl ?? callComputerAgent;
+  const remoteHost = options.host?.trim() || undefined;
+  const runtimeRequest: ComputerRuntimeRequest = options.runtimeRequestImpl
+    ?? (remoteHost ? createComputerRuntimeRequest({ host: remoteHost }) : requestComputerRuntime);
+  const agentCall: ComputerAgentCall = options.agentCallImpl
+    ?? (remoteHost
+      ? async () => ({ ok: false, error: `Direct local agent WebSocket is skipped for remote host ${remoteHost}.` })
+      : callComputerAgent);
   const RUNTIME_CAPABILITY_TTL_MS = 5_000;
   let runtimeCapability: { at: number; result: Extract<ComputerRuntimeCapabilitiesResult, { ok: true }> } | undefined;
   let inFlightCapabilityProbe: Promise<ComputerRuntimeCapabilitiesResult> | null = null;
@@ -1033,7 +1050,7 @@ export function createScoutComputerClient(options: ScoutComputerOptions = {}): S
           ...(capabilities.agentBuild.pid ? { pid: capabilities.agentBuild.pid } : {}),
           ...(capabilities.agentBuild.version ? { version: capabilities.agentBuild.version } : {}),
         };
-        if (reportedBundle && runningMtimeMs) {
+        if (reportedBundle && runningMtimeMs && (!remoteHost || options.statMtimeMs)) {
           const execName = reportedBundle.endsWith("ScoutComputerAgent.app") ? "ScoutComputerAgent" : "ScoutComputer";
           const installedMtimeMs = await statMtimeMs(join(reportedBundle, "Contents", "MacOS", execName));
           if (installedMtimeMs !== null) {
@@ -1409,7 +1426,7 @@ export function createScoutComputerClient(options: ScoutComputerOptions = {}): S
         const written = typeof data.outputPath === "string" ? data.outputPath : typeof data.path === "string" ? data.path : undefined;
         if (written) receipt.outputPath = written;
         const wanted = opts.out?.trim();
-        if (wanted && written && resolvePath(wanted) !== written) {
+        if (!remoteHost && wanted && written && resolvePath(wanted) !== written) {
           try {
             await copyFile(written, resolvePath(wanted));
             receipt.outputPath = resolvePath(wanted);
@@ -1455,7 +1472,7 @@ export function createScoutComputerClient(options: ScoutComputerOptions = {}): S
           receipt.data = { ...(receipt.data as Record<string, unknown>), recordingPath: written };
         }
         const wanted = opts.out?.trim();
-        if (wanted && written && resolvePath(wanted) !== written) {
+        if (!remoteHost && wanted && written && resolvePath(wanted) !== written) {
           try {
             await copyFile(written, resolvePath(wanted));
             receipt.outputPath = resolvePath(wanted);
@@ -1532,7 +1549,7 @@ export function createScoutComputerClient(options: ScoutComputerOptions = {}): S
         ...(opts.windowId !== undefined ? { windowId: opts.windowId } : {}),
       });
       const wanted = opts.outputPath?.trim();
-      if (receipt.ok && wanted && receipt.outputPath && receipt.outputPath !== wanted) {
+      if (!remoteHost && receipt.ok && wanted && receipt.outputPath && receipt.outputPath !== wanted) {
         try {
           await copyFile(receipt.outputPath, wanted);
           receipt.outputPath = wanted;

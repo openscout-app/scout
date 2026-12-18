@@ -220,13 +220,13 @@ describe("innermostProcessHost", () => {
 });
 
 describe("resolveInPlaceOrder", () => {
-  test("defaults to herdr, orca, rex, tmux, t3, channel, terminal", () => {
-    expect(resolveInPlaceOrder({})).toEqual(["herdr", "orca", "rex", "tmux", "t3", "channel", "terminal"]);
+  test("defaults to protocol hosts before terminal and desktop input", () => {
+    expect(resolveInPlaceOrder({})).toEqual(["t3", "channel", "herdr", "orca", "rex", "tmux", "terminal"]);
   });
 
   test("a partial override moves named hosts first and keeps the rest", () => {
-    expect(resolveInPlaceOrder({ OPENSCOUT_IN_PLACE_ORDER: "orca, bogus" })).toEqual(["orca", "herdr", "rex", "tmux", "t3", "channel", "terminal"]);
-    expect(resolveInPlaceOrder({ OPENSCOUT_IN_PLACE_ORDER: "lattices,tmux" })).toEqual(["terminal", "tmux", "herdr", "orca", "rex", "t3", "channel"]);
+    expect(resolveInPlaceOrder({ OPENSCOUT_IN_PLACE_ORDER: "orca, bogus" })).toEqual(["orca", "t3", "channel", "herdr", "rex", "tmux", "terminal"]);
+    expect(resolveInPlaceOrder({ OPENSCOUT_IN_PLACE_ORDER: "lattices,tmux" })).toEqual(["terminal", "tmux", "t3", "channel", "herdr", "orca", "rex"]);
   });
 });
 
@@ -789,4 +789,61 @@ test("parseCodexLockCandidates keeps Codex CLI and desktop app processes while s
     [50600, "/Applications/Codex.app/Contents/MacOS/Codex"],
     [50601, "/Applications/ChatGPT.app/Contents/MacOS/ChatGPT"],
   ]);
+});
+
+describe("a Claude session the desktop app runs", () => {
+  const DESKTOP = "local_d81eb783-f192-4152-9e67-6ec1dcd3eb70";
+  const desktopRecord = (overrides: Partial<ClaudeSessionRecord> = {}) =>
+    claudeRecord({ entrypoint: "claude-desktop", hostSessionId: DESKTOP, ...overrides });
+  const DESKTOP_METHODS = `${AGENT_METHODS},drive.begin,drive.status,drive.release,windows.list,input.text,input.key`;
+
+  test("is typed into through the app, by the app's own session id, never resumed", async () => {
+    const typed: unknown[] = [];
+    const result = await deliverInPlace({ sessionId: SESSION, harness: "claude", body: "look", requireExactHarness: true }, noHosts({
+      findClaudeRecord: async () => desktopRecord({ status: "idle" }),
+      ttyForPid: async () => "ttys009",
+      typeIntoClaudeApp: async (input) => { typed.push(input); },
+    }));
+    expect(result).toEqual({ ok: true, via: "scout-computer", location: "the Claude desktop app" });
+    expect(typed).toEqual([{ desktopSessionId: DESKTOP, transcriptPath: null, body: "look" }]);
+  });
+
+  test("refuses a busy or blocked session, and a host whose Scout Computer can't drive the app", async () => {
+    const never = async () => { throw new Error("must not type"); };
+    expect(await deliverInPlace({ sessionId: SESSION, harness: "claude", body: "x" }, noHosts({
+      findClaudeRecord: async () => desktopRecord({ status: "busy" }), typeIntoClaudeApp: never,
+    }))).toMatchObject({ ok: false, code: "busy", location: "the Claude desktop app" });
+    expect(await deliverInPlace({ sessionId: SESSION, harness: "claude", body: "x" }, noHosts({
+      findClaudeRecord: async () => desktopRecord({ status: "waiting" }), typeIntoClaudeApp: never,
+    }))).toMatchObject({ ok: false, code: "session_blocked" });
+    expect(await deliverInPlace({ sessionId: SESSION, harness: "claude", body: "x" }, noHosts({
+      findClaudeRecord: async () => desktopRecord({ status: "idle" }),
+    }))).toMatchObject({ ok: false, code: "in_place_failed", nothingSent: true, detail: expect.stringContaining("Scout Computer isn't running") });
+  });
+
+  test("reports a refusal from the app route without claiming delivery", async () => {
+    const { ClaudeDesktopDeliveryError } = await import("./claude-desktop.js");
+    expect(await deliverInPlace({ sessionId: SESSION, harness: "claude", body: "x" }, noHosts({
+      findClaudeRecord: async () => desktopRecord({ status: "idle" }),
+      typeIntoClaudeApp: async () => { throw new ClaudeDesktopDeliveryError("The Claude app isn't showing \"t\"; nothing was sent.", true); },
+    }))).toEqual({ ok: false, code: "in_place_failed", via: "scout-computer", location: "the Claude desktop app",
+      detail: "The Claude app isn't showing \"t\"; nothing was sent.", nothingSent: true });
+  });
+
+  test("probes live when Scout Computer can drive the app, and says where it is when it can't", async () => {
+    const record = async () => desktopRecord({ status: "idle" });
+    expect(await probeInPlace({ sessionId: SESSION, harness: "claude", requireExactHarness: true }, noHosts({
+      findClaudeRecord: record, computerAgentCall: computerAgent(undefined, DESKTOP_METHODS),
+    }))).toEqual({ live: true, via: "scout-computer", location: "the Claude desktop app", activity: "idle" });
+    expect(await probeInPlace({ sessionId: SESSION, harness: "claude", requireExactHarness: true }, noHosts({
+      findClaudeRecord: record,
+    }))).toEqual({ live: false, code: "not_live", held: true, claudeDesktop: true });
+  });
+
+  test("a terminal session is not taken for a desktop one", async () => {
+    expect(await probeInPlace({ sessionId: SESSION, harness: "claude" }, noHosts({
+      findClaudeRecord: async () => claudeRecord({ entrypoint: "cli", hostSessionId: DESKTOP }),
+      computerAgentCall: computerAgent(undefined, DESKTOP_METHODS),
+    }))).toEqual({ live: false, code: "not_live", held: true });
+  });
 });

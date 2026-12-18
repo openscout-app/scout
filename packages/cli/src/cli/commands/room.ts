@@ -3,6 +3,7 @@ import {
   ROOMS_CONVENE_STATUS_OPERATION,
   ROOMS_READ_OPERATION,
   ROOMS_SAY_OPERATION,
+  roomOperatorUrl,
   type RoomConveneRecord,
   type RoomsConveneOutput,
   type RoomsConveneStatusOutput,
@@ -47,12 +48,13 @@ export const ROOM_HELP = [
 ].join("\n");
 
 function formatConveneRecord(record: RoomConveneRecord, joinUrl?: string | null): string {
+  const operatorUrl = roomOperatorUrl(record);
   const lines: string[] = [
     `Room "${record.title}" (${record.id}) — ${record.state} [${record.venue}]`,
     `Channel:      ${record.channelId}`,
-    ...(record.roomUrl ? [`Room URL:     ${record.roomUrl}`] : []),
+    ...(operatorUrl ? [`Open in Scout: ${operatorUrl}`] : []),
     ...(record.routeOrigin ? [`Route:        ${record.routeOrigin} (${record.routeSource})`] : []),
-    ...(joinUrl ? [`Join URL:     ${joinUrl}`] : []),
+    ...(joinUrl ? [`Guest invite: ${joinUrl}`] : []),
     ...(record.board
       ? [`Board:        ${[record.board.team, record.board.board, record.board.channel].filter(Boolean).join(" / ")}`]
       : []),

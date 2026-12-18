@@ -63,6 +63,7 @@ export type ScoutCommandName =
   | "worktrees"
   | "init"
   | "instance"
+  | "service"
   | "inbox"
   | "install"
   | "integration"
@@ -93,6 +94,7 @@ export type ScoutCommandName =
   | "where"
   | "locate"
   | "query"
+  | "execute"
   | "search"
   | "scope"
   | "send"
@@ -218,6 +220,8 @@ export async function loadScoutCommandHandler(name: ScoutCommandName): Promise<S
       return (await import("./storage.ts")).runStorageCommand;
     case "instance":
       return (await import("./instance.ts")).runInstanceCommand;
+    case "service":
+      return (await import("./service.ts")).runServiceCommand;
     case "flight":
       return (await import("./flight.ts")).runFlightCommand;
     case "work":
@@ -276,6 +280,8 @@ export async function loadScoutCommandHandler(name: ScoutCommandName): Promise<S
       return (await import("./locate.ts")).runLocateCommand;
     case "query":
       return (await import("./query.ts")).runQueryCommand;
+    case "execute":
+      return (await import("./execute.ts")).runExecuteCommand;
     case "search":
       return (await import("./search.ts")).runSearchCommand;
     case "scope":

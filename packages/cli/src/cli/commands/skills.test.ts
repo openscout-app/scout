@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { mkdir, mkdtemp, readdir, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { link, mkdir, mkdtemp, readdir, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -162,5 +162,33 @@ test("setup installs one shared entry point and never registers or exposes indiv
     await writeFile(entry, installed + "\nMy instructions.\n");
     await expect(runSkillsCommand(ctx, ["setup"])).rejects.toThrow("Compare it");
     expect(await readFile(entry, "utf8")).toEndWith("My instructions.\n");
+  } finally { await rm(home, { recursive: true, force: true }); }
+});
+
+test("skills setup refreshes just the unchanged catalog entry and protects other copies", async () => {
+  const home = await mkdtemp(join(tmpdir(), "scout-entry-upgrade-"));
+  const ctx = createScoutCommandContext({ env: { HOME: home }, stdout: () => {} });
+  const entry = join(home, ".agents", "skills", "scout-skills", "SKILL.md");
+  try {
+    await runSkillsCommand(ctx, ["setup"]);
+    const current = await readFile(entry, "utf8");
+    expect(current).toContain("scout feedback --note-only");
+    const legacy = current.split("\n## Report Scout issues\n")[0]!;
+    await writeFile(entry, legacy);
+    const linked = join(home, "custom.md");
+    await link(entry, linked);
+    await expect(runSkillsCommand(ctx, ["setup"])).rejects.toThrow("Compare it");
+    expect(await readFile(linked, "utf8")).toBe(legacy);
+    await rm(linked);
+    const edited = legacy + "\nMy local instructions.\n";
+    await writeFile(entry, edited);
+    await expect(runSkillsCommand(ctx, ["setup"])).rejects.toThrow("Compare it");
+    expect(await readFile(entry, "utf8")).toBe(edited);
+    await writeFile(entry, legacy);
+    await runSkillsCommand(ctx, ["setup"]);
+    await runSkillsCommand(ctx, ["setup"]);
+    for (const folder of [".agents", ".claude", ".codex", ".cursor"]) {
+      expect(await readFile(join(home, folder, "skills", "scout-skills", "SKILL.md"), "utf8")).toBe(current);
+    }
   } finally { await rm(home, { recursive: true, force: true }); }
 });

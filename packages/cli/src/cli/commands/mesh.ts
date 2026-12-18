@@ -21,6 +21,7 @@ import {
   runMeshEnrollCommand,
   runMeshGrantCommand,
   runMeshPeersCommand,
+  runMeshRestoreCommand,
   runMeshRevokeCommand,
   runMeshTrustCommand,
 } from "./mesh-trust.ts";
@@ -64,7 +65,8 @@ Direct guest access:
 Legacy machine trust (docs/proposals/mesh-trust-cone.md):
   scout mesh peers        List trusted peers
   scout mesh grant        Adjust a peer's tier
-  scout mesh revoke       Revoke a trusted peer
+  scout mesh revoke       Revoke a trusted peer or a key on hold
+  scout mesh restore      Put a key on hold back in use
   scout mesh card         Print this node's signed node card (--json)
   scout mesh enroll       SAS enrollment, or ssh://… for SSH bootstrap (§3c)
   scout mesh trust        install-grant (machine-local SSH half)
@@ -252,6 +254,10 @@ export async function runMeshCommand(context: ScoutCommandContext, args: string[
 
     case "revoke":
       await runMeshRevokeCommand(context, rest);
+      return;
+
+    case "restore":
+      await runMeshRestoreCommand(context, rest);
       return;
 
     case "card":

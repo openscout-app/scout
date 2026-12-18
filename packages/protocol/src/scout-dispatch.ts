@@ -40,6 +40,11 @@ export type ScoutRouteTarget =
       profile: string;
       projectPath: string;
       reasoningEffort?: string;
+      /**
+       * Optional mesh machine to start the runtime profile session on
+       * (`scout ask --on <host> --profile opus --project <path>`).
+       */
+      host?: string;
       value?: string;
     }
   | { kind: "route_alias"; alias: string; scope?: RouteAliasScope; bindingId?: ScoutId; value?: string }
@@ -55,6 +60,12 @@ export type ScoutRouteTarget =
        * rather than refusing. The receipt's targetSessionId names the fork.
        */
       forkIfLive?: boolean;
+      /**
+       * Always fork the session, one fork per key, and continue that fork on
+       * later deliveries with the same key. Agent threads use the thread's
+       * conversation id. Claude only.
+       */
+      forkKey?: string;
       /**
        * Host part of a `sess.<token>@<host>` address: the broker authority that
        * owns the session. Scopes resolution to that host; it never widens it.
