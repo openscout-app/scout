@@ -163,3 +163,21 @@ describe("LocalBoardStoreTransport", () => {
     expect(Number(next.cursor)).toBeGreaterThan(Number(initial.cursor));
   });
 });
+
+test("following the first page cursor returns the remaining task", async () => {
+  const transport = new LocalBoardStoreTransport({ database: createDb(), principal: "local:operator" });
+  await transport.ensureChannel("lab");
+  for (let i = 1; i <= 3; i++) {
+    await transport.createTask({ channel: "lab", text: "task " + i, id: "case-" + i });
+  }
+  const first = await transport.tasks({ channel: "lab", limit: 2 });
+  expect(first.tasks).toHaveLength(2);
+  const second = await transport.tasks({ channel: "lab", limit: 2, after: first.cursor! });
+  expect(second.tasks).toHaveLength(1);
+
+  // A filtered page skips the tasks it read and did not return, but none that match.
+  await transport.claim(first.tasks[0]!.id, 60);
+  const ready = await transport.tasks({ channel: "lab", state: "ready", limit: 1 });
+  const rest = await transport.tasks({ channel: "lab", state: "ready", limit: 1, after: ready.cursor! });
+  expect([...ready.tasks, ...rest.tasks].map((task) => task.text)).toEqual(["task 2", "task 3"]);
+});

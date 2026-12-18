@@ -486,13 +486,14 @@ export class LocalBoardStoreTransport implements BoardStoreTransport {
       )
       .all(channel, afterSeq);
     const nowMs = this.now();
-    const fresh = rows
+    const matching = rows
       .map((row) => this.expireStaleClaimIfNeeded(row, nowMs))
-      .map(toWireMessage)
-      .filter((msg) => !query.state || msg.task?.state === query.state)
-      .slice(0, limit);
-    const lastRow = rows[rows.length - 1];
-    return { tasks: fresh, cursor: lastRow ? String(lastRow.seq) : query.after ?? null };
+      .map((row) => ({ seq: row.seq, task: toWireMessage(row) }))
+      .filter(({ task }) => !query.state || task.task?.state === query.state);
+    const page = matching.slice(0, limit);
+    // A cut page resumes after its last task. A complete one skips every row it read.
+    const last = matching.length > limit ? page[page.length - 1] : rows[rows.length - 1];
+    return { tasks: page.map(({ task }) => task), cursor: last ? String(last.seq) : query.after ?? null };
   }
 
   async createTask(input: { channel: string; text: string; labels?: Record<string, string>; id: string; needs?: string[]; noSync?: boolean }): Promise<VercelBoardWireMessage> {
