@@ -240,6 +240,7 @@ const expectedRouteInventory = [
   "POST /v1/aliases/resolve",
   "POST /v1/announce",
   "POST /v1/approvals/remote/decide",
+  "POST /v1/asks/fallback-runs",
   "POST /v1/attachments/read",
   "POST /v1/bindings",
   "POST /v1/board/claim",

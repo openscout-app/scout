@@ -1,10 +1,10 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
-import { normalizeScoutRuntimeModel } from "@openscout/protocol";
+import { normalizeScoutRuntimeModel, type ScoutFallbackRunReport } from "@openscout/protocol";
 import { ScoutBrokerHttpError } from "@openscout/runtime/client";
 
 import {
@@ -20,9 +20,11 @@ import { askRuntimeWithRetry } from "../lib/core/broker/ask-runtime-retry.ts";
 import type { ScoutAskCommand } from "../lib/core/broker/ask-types.ts";
 import {
   buildDirectHarnessCommand,
+  executeDirectHarnessFallback,
   resolveDirectFallbackTarget,
   resolveDirectHarnessFallbackPlan,
   type DirectHarnessCommandSpec,
+  type DirectHarnessRunOutput,
 } from "../lib/core/broker/direct-fallback.ts";
 import { ScoutFlightWaitError } from "../lib/core/broker/service.ts";
 import { MAX_MCP_PROMPT_FILE_BYTES, readMcpPromptFile, resolveMcpPromptBody } from "../cli/input-file.ts";
@@ -400,12 +402,46 @@ describe("Part 4 & Part 5: Direct local harness fallback and explicit error orig
       expect(typeof structured.receiptPath).toBe("string");
 
       const persisted = JSON.parse(readFileSync(structured.receiptPath as string, "utf8")) as Record<string, unknown>;
-      expect(persisted.mode).toBe("direct_fallback");
-      expect(persisted.harness).toBe("codex");
-      expect(persisted.ok).toBe(true);
+      expect(persisted).toMatchObject({
+        schemaVersion: 2,
+        mode: "direct_fallback",
+        run: { requesterId: "operator.main", body: longBrief, harness: "codex", ok: true, output: "Direct fallback review: all checks pass." },
+      });
+      expect(persisted.running).toBeUndefined();
+      expect(statSync(structured.receiptPath as string).mode & 0o777).toBe(0o600);
     } finally {
       await close();
     }
+  });
+
+  test("a fallback run is reported with its request, session and error, even when the harness never starts", async () => {
+    const dir = makeTempDir();
+    const plan = { harness: "codex" as const, requestedModel: "astra", model: "gpt-6-astra", projectPath: dir, fallbackReason: "ECONNRESET" };
+    const sessionId = "01a00000-0000-7000-8000-000000000001";
+    const reported: ScoutFallbackRunReport[] = [];
+    const record = { invocationId: "inv-1", flightId: "flt-1", messageId: "msg-1", conversationId: "cnv-1", targetAgentId: "run-1", state: "failed" as const, recorded: true };
+    const execute = (runner: () => Promise<DirectHarnessRunOutput>, reachable: boolean) => executeDirectHarnessFallback({
+      plan, prompt: "Review the patch.", requestId: "req-1", requesterId: "reviewer", env: { OPENSCOUT_CONTROL_HOME: dir }, logStderr: () => {}, runner,
+      report: async (run) => { reported.push(run); if (!reachable) throw new Error("runtime is away"); return record; },
+    });
+    const receiptAt = (path?: string) => JSON.parse(readFileSync(path!, "utf8"));
+
+    const refused = await execute(async () => ({
+      stdout: "", exitCode: 1,
+      stderr: `session id: ${sessionId}\n--------\nuser\nReview the patch.\nERROR: {"type":"error","status":400,"error":{"message":"The 'astra' model is not supported."}}\n`,
+    }), true);
+    expect(refused).toMatchObject({ ok: false, exitCode: 1, nativeSessionId: sessionId, recorded: record });
+    expect(reported[0]).toMatchObject({
+      requestId: "req-1", requesterId: "reviewer", body: "Review the patch.", projectPath: dir, requestedModel: "astra", model: "gpt-6-astra",
+      nativeSessionId: sessionId, ok: false, exitCode: 1, error: "The 'astra' model is not supported.", fallbackReason: "ECONNRESET",
+    });
+    expect(receiptAt(refused.receiptPath).imported).toMatchObject({ invocationId: "inv-1" });
+
+    const missing = await execute(async () => { throw new Error("spawn codex ENOENT"); }, false);
+    expect(missing).toMatchObject({ ok: false, exitCode: null, stderr: "spawn codex ENOENT" });
+    expect(missing.recorded).toBeUndefined();
+    expect(receiptAt(missing.receiptPath)).toMatchObject({ run: { ok: false, error: "spawn codex ENOENT" } });
+    expect(receiptAt(missing.receiptPath).imported).toBeUndefined();
   });
 
   test("CLI scout ask falls back transparently on HTTP 503 and respects --no-direct-fallback", async () => {

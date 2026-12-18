@@ -701,6 +701,7 @@ function senderClaimField(path: string, body: Record<string, unknown>): string |
     case "/v1/manual-review/occurrences": return "requestedById";
     case "/v1/flights":
     case "/v1/invocations":
+    case "/v1/asks/fallback-runs":
     case "/v1/deliver":
     case "/v1/execute":
     case "/v1/skills/run": return "requesterId";

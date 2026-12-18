@@ -40,6 +40,7 @@ export * from "./messages.js";
 export * from "./message-reactions.js";
 export * from "./read-receipts.js";
 export * from "./invocations.js";
+export * from "./fallback-runs.js";
 export * from "./agent-runs.js";
 export * from "./budget.js";
 export * from "./agent-broker-feed.js";

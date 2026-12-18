@@ -84,6 +84,8 @@ import {
   type MessageAttachment,
   type MessageRecord,
   type ScoutDeliverResponse,
+  type ScoutFallbackRunRecord,
+  type ScoutFallbackRunReport,
   type ScoutCompletionRequest,
   type ScoutCompletionRelation,
   type ScoutCompletionReply,
@@ -1143,6 +1145,11 @@ async function brokerPostJson<T>(
     signal: options.signal,
     socketPath: resolveBrokerSocketPathForBaseUrl(baseUrl),
   });
+}
+
+/** Records a finished direct fallback run; the runtime returns the same record for a repeat. */
+export async function reportFallbackRun(baseUrl: string, run: ScoutFallbackRunReport): Promise<ScoutFallbackRunRecord> {
+  return brokerPostJson<ScoutFallbackRunRecord>(baseUrl, scoutBrokerPaths.v1.fallbackRuns, run, { signal: AbortSignal.timeout(5_000) });
 }
 
 function isScoutDeliverResponse(value: unknown): value is ScoutDeliverResponse {

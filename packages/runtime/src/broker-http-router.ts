@@ -53,6 +53,7 @@ import { resolveVercelBoardActors } from "./vercel-board/attribution.js";
 import type { ObserverSupervisor } from "./observers/supervisor.js";
 import { DEFINED_OPERATIONS, dispatchOperationHttp } from "./operations/index.js";
 import type { RoomConveneService } from "./room-convene-service.js";
+import { FALLBACK_RUN_BODY_LIMIT_BYTES, type BrokerFallbackRunService } from "./broker-fallback-run-service.js";
 import { readHerdrWorkspaces, type HerdrWorkspacesReadDeps } from "./broker-herdr-workspaces-read.js";
 import { focusHostAgentTerminal, readHostAgentTerminals, type HostAgentTerminalsDeps } from "./broker-host-agent-terminals.js";
 import {
@@ -158,6 +159,7 @@ import { isValidA2AApprovalDecision, type A2AApprovalDecideRequest, type A2AAppr
 import {
   brokerDeliverRequestSchema,
   brokerInvocationRequestSchemaFor,
+  scoutFallbackRunReportSchema,
 } from "./broker-command-boundary-schemas.js";
 import {
   parseInboxReasons,
@@ -668,6 +670,8 @@ export type BrokerHttpRouterDeps = {
   deliveryAcceptanceService: BrokerDeliveryAcceptanceService;
   rendezvousService: BrokerRendezvousService;
   externalSessionService?: BrokerExternalSessionService;
+  /** Records runs a caller made while this runtime did not answer. */
+  fallbackRunService?: BrokerFallbackRunService;
   /** The Vercel Board adapter; it answers on each host that connected. */
   vercelBoardService?: BrokerVercelBoardService;
   /** Provider-neutral Board data store service (local SQLite, Scout Cloud, or Vercel Board). */
@@ -6659,6 +6663,22 @@ export function createBrokerHttpRouter(
       if (lookup instanceof SkillLookupError) {
         json(response, lookup.status, { error: lookup.code, detail: lookup.message });
       } else badRequest(response, error);
+    }
+    return;
+  }
+
+  // The caller already ran this ask itself; record the result and start nothing.
+  if (method === "POST" && url.pathname === "/v1/asks/fallback-runs") {
+    if (!mayUseControlRoute(false)) { json(response, 403, { error: "forbidden" }); return; }
+    if (!deps.fallbackRunService) { notFound(response); return; }
+    try {
+      const report = await readValidatedRequestBody(request, scoutFallbackRunReportSchema, { maxBytes: FALLBACK_RUN_BODY_LIMIT_BYTES });
+      const attribution = brokerAttributionFor({ claimedActorId: report.requesterId, context: request.transportContext,
+        personActorIds: brokerPersonActorIds(currentAttributionSnapshot()) });
+      const record = await deps.fallbackRunService.record(report, attribution);
+      json(response, record.recorded ? 201 : 200, record);
+    } catch (error) {
+      badRequest(response, error);
     }
     return;
   }

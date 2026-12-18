@@ -37,9 +37,10 @@ import {
   executeDirectHarnessFallback,
   resolveDirectHarnessFallbackPlan,
   type DirectHarnessRunner,
+  type FallbackRunReporter,
 } from "../lib/core/broker/direct-fallback.ts";
 import { askRuntimeWithRetry, type AskRuntimeRetryOptions } from "../lib/core/broker/ask-runtime-retry.ts";
-import { requireScoutDirectory, replyToScoutTask } from "../lib/core/broker/service.ts";
+import { reportFallbackRun, requireScoutDirectory, replyToScoutTask } from "../lib/core/broker/service.ts";
 import { skillClient, skillAskReceipt } from "../lib/core/broker/skill-client.ts";
 import { registerFlightCancelTool } from "./flight-cancel.ts";
 import { registerVercelBoardDispatcherTool, registerVercelBoardPlanTool } from "./vercel-board-plan.ts";
@@ -852,6 +853,7 @@ type ScoutMcpDependencies = {
   ) => Promise<CrewRoleAskResolution>;
   directFallbackRunner?: DirectHarnessRunner;
   runtimeRetry?: AskRuntimeRetryOptions;
+  reportFallbackRun?: FallbackRunReporter;
   progressHeartbeatMs?: number;
   loadCrewSummary?: (options: {
     currentDirectory: string;
@@ -1735,6 +1737,7 @@ const askReceiptSchema = z.object({
   model: z.string().optional(),
   projectPath: z.string().optional(),
   receiptPath: z.string().optional(),
+  nativeSessionId: z.string().optional(),
   next: z
     .object({
       tool: z.enum(["agent_resolve", "agent_search", "agent_start"]),
@@ -6878,23 +6881,34 @@ export function createScoutMcpServer(options: {
             plan: fallbackPlan,
             prompt: body,
             requestId: effectiveRequestId,
+            requesterId: resolvedSenderId,
             env,
             runner: deps.directFallbackRunner,
+            // An ask that never went to the real runtime must not be recorded there.
+            report: deps.reportFallbackRun ?? (deps.scoutAskHandler === defaultScoutAskHandler
+              ? (run) => reportFallbackRun(deps.resolveBrokerUrl(), run) : undefined),
           });
           structuredContent = {
             ok: fallback.ok,
             state: fallback.ok ? "completed" : "failed",
-            ids: {},
+            ids: fallback.recorded ? {
+              targetAgentId: fallback.recorded.targetAgentId,
+              invocationId: fallback.recorded.invocationId,
+              flightId: fallback.recorded.flightId,
+              conversationId: fallback.recorded.conversationId,
+              messageId: fallback.recorded.messageId,
+            } : {},
             delivery: "inline",
             mode: fallback.mode,
             fallbackReason: fallback.fallbackReason,
             reply: fallback.reply,
             stdout: fallback.stdout,
             stderr: fallback.stderr,
-            exitCode: fallback.exitCode,
+            ...(fallback.exitCode !== null ? { exitCode: fallback.exitCode } : {}),
             harness: fallback.harness,
             ...(fallback.model ? { model: fallback.model } : {}),
             projectPath: fallback.projectPath,
+            ...(fallback.nativeSessionId ? { nativeSessionId: fallback.nativeSessionId } : {}),
             ...(fallback.receiptPath ? { receiptPath: fallback.receiptPath } : {}),
             ...(!fallback.ok
               ? {
@@ -6902,7 +6916,7 @@ export function createScoutMcpServer(options: {
                   retryable: false,
                   error: {
                     code: "flight_failed" as const,
-                    message: fallback.error ?? formatTargetHarnessError(fallback.stderr.trim() || `exited with code ${fallback.exitCode}`, fallback.harness),
+                    message: fallback.error ?? formatTargetHarnessError(fallback.stderr, fallback.harness),
                     errorOrigin: "target_harness" as const,
                     retryable: false,
                   },

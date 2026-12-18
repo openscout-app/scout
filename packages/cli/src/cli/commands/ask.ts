@@ -20,6 +20,7 @@ import {
   executeDirectHarnessFallback,
   resolveDirectHarnessFallbackPlan,
   type DirectHarnessRunner,
+  type FallbackRunReporter,
 } from "../../lib/core/broker/direct-fallback.ts";
 import { scoutAskHandler, type ScoutAskHandler } from "../../lib/core/broker/ask.ts";
 import {
@@ -48,6 +49,7 @@ import {
   type ScoutAskResult,
   type ScoutFlightRecord,
   waitForScoutFlight,
+  reportFallbackRun,
 } from "../../lib/core/broker/service.ts";
 
 const HELP_FLAGS = new Set(["--help", "-h"]);
@@ -395,6 +397,7 @@ export async function runAskWithOptions(
     loadFlight?: typeof loadScoutFlight;
     directFallbackRunner?: DirectHarnessRunner;
     runtimeRetry?: AskRuntimeRetryOptions;
+    reportFallbackRun?: FallbackRunReporter;
   } = {},
 ): Promise<void> {
   const options = await resolveCrewRoleForAskOptions(
@@ -576,13 +579,17 @@ export async function runAskWithOptions(
         plan: fallbackPlan,
         prompt: body,
         requestId,
+        requesterId: senderId,
         env: context.env,
         logStderr: context.stderr,
         runner: deps.directFallbackRunner,
+        // An ask that never went to the real runtime must not be recorded there.
+        report: deps.reportFallbackRun ?? (deps.askHandler ? undefined
+          : (run) => reportFallbackRun(deps.brokerUrl ?? resolveScoutBrokerUrl(), run)),
       });
       context.output.writeValue(
         { requestId, senderId, ...fallback },
-        (value) => value.reply || value.stderr.trim() || `Direct ${value.harness} fallback exited with code ${value.exitCode}.`,
+        (value) => value.reply || value.error || value.stderr.trim() || `Direct ${value.harness} fallback exited with code ${value.exitCode}.`,
       );
       if (!fallback.ok) {
         process.exitCode = 1;
