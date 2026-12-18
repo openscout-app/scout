@@ -115,6 +115,7 @@ export type { ObservedSessionIdentity, ObservedSessionLink, SessionReadAvailabil
 
 export type { ObservedSessionMaterialFile, ObservedSessionMaterials } from "./session-materials.js";
 export * from "./session-brief.js";
+export * from "./normalized-session.js";
 export * from "./session-names.js";
 
 export * from "./host-attention.js";
