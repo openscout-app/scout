@@ -125,6 +125,7 @@ export * from "./flight-outcome.js";
 export * from "./task-ready.js";
 
 export * from "./shows.js";
+export * from "./lineage.js";
 export * from "./posts.js";
 export * from "./desk.js";
 export * from "./feed-work.js";

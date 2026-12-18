@@ -1,5 +1,5 @@
 import { transportPrincipal } from "./transport-principal.js";
-import type { AgentEndpoint, MetadataMap, ScoutAttribution } from "@openscout/protocol";
+import type { AgentEndpoint, MetadataMap, ScoutAttribution, ScoutAttributionVia } from "@openscout/protocol";
 import type { RuntimeSnapshot } from "./scout-dispatcher.js";
 import type { RuntimeRequestTransportContext } from "./portable-types.js";
 
@@ -23,12 +23,27 @@ export class SenderUnverifiedError extends Error {
   }
 }
 
+function normalizeAttributionVia(raw: unknown): ScoutAttributionVia | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const v = raw as Record<string, unknown>;
+  const out: ScoutAttributionVia = {};
+  if (typeof v.shareId === "string" && v.shareId.trim()) out.shareId = v.shareId.trim();
+  if (typeof v.shareRevision === "number" && Number.isInteger(v.shareRevision) && v.shareRevision > 0) {
+    out.shareRevision = v.shareRevision;
+  }
+  if (typeof v.grantId === "string" && v.grantId.trim()) out.grantId = v.grantId.trim();
+  if (typeof v.grantIssuerId === "string" && v.grantIssuerId.trim()) out.grantIssuerId = v.grantIssuerId.trim();
+  if (typeof v.deviceId === "string" && v.deviceId.trim()) out.deviceId = v.deviceId.trim();
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
 export function brokerAttributionFor(input: {
   claimedActorId?: string;
   context?: RuntimeRequestTransportContext;
   personActorIds?: ReadonlySet<string>;
   parent?: ScoutAttribution;
   unverifiedPeer?: boolean;
+  via?: ScoutAttributionVia;
 }): ScoutAttribution {
   const claimed = input.claimedActorId?.trim() || undefined;
   if (claimed === UNAUTHENTICATED_LOCAL_ACTOR_ID) throw new SenderUnverifiedError(claimed);
@@ -56,6 +71,7 @@ export function brokerAttributionFor(input: {
     actorId = claimed;
   }
   const rootPeerKeyId = input.parent?.rootPeerKeyId ?? peerKeyId;
+  const via = normalizeAttributionVia(input.via) ?? normalizeAttributionVia(input.parent?.via);
   return {
     actorId,
     rootActorId: input.parent?.rootActorId ?? actorId,
@@ -63,6 +79,7 @@ export function brokerAttributionFor(input: {
     ...(claimed && claimed !== actorId ? { claimedActorId: claimed } : {}),
     ...(peerKeyId ? { peerKeyId } : {}),
     ...(rootPeerKeyId ? { rootPeerKeyId } : {}),
+    ...(via ? { via } : {}),
   };
 }
 
@@ -71,6 +88,7 @@ export function brokerAttributionFromMetadata(metadata: MetadataMap | undefined)
   if (!value || typeof value.actorId !== "string" || !value.actorId.trim()
     || typeof value.rootActorId !== "string" || !value.rootActorId.trim()
     || !["local-admin", "scoped", "system", "unverified", "turn"].includes(value.source ?? "")) return undefined;
+  const via = normalizeAttributionVia(value.via);
   return {
     actorId: value.actorId,
     rootActorId: value.rootActorId,
@@ -78,6 +96,7 @@ export function brokerAttributionFromMetadata(metadata: MetadataMap | undefined)
     ...(typeof value.claimedActorId === "string" && value.claimedActorId.trim() ? { claimedActorId: value.claimedActorId } : {}),
     ...(typeof value.peerKeyId === "string" && value.peerKeyId.trim() ? { peerKeyId: value.peerKeyId } : {}),
     ...(typeof value.rootPeerKeyId === "string" && value.rootPeerKeyId.trim() ? { rootPeerKeyId: value.rootPeerKeyId } : {}),
+    ...(via ? { via } : {}),
   };
 }
 
