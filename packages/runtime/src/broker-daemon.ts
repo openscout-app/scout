@@ -12,6 +12,7 @@ import { darwinSleepClocks, LiveTurnWindow, createTurnCredentialIssuer, installT
 import { brokerAttributionRequiresOperator, brokerPersonActorIds, withMeshPeerKeyIds } from "./broker-attribution.js";
 import { BrokerWorkRetryService } from "./broker-work-retry.js";
 import { BrokerVercelBoardService } from "./vercel-board/service.js";
+import { BoardStoreProviderService } from "./board-store/index.js";
 import { vercelBoardAgentRoute } from "./vercel-board/agent-route.js";
 import { createVercelBoardRoomBridge, selectActiveVercelBoardLocalAgents } from "./vercel-board/room-bridge.js";
 import { createBoardObserverAdapter, createObserverConfigReader, ObserverSupervisor } from "./observers/index.js";
@@ -2869,6 +2870,15 @@ const vercelBoardService = routeAliasDatabase ? new BrokerVercelBoardService({
     });
   },
   warn: (message, error) => console.warn(`[openscout-runtime] ${message}`, error ?? ""),
+}) : undefined;
+
+const boardStoreProvider = routeAliasDatabase ? new BoardStoreProviderService({
+  nodeId,
+  operatorPrincipal: operatorActorId,
+  database: routeAliasDatabase,
+  stateDirectory: join(controlHome, "board-store"),
+  remoteBoards: vercelBoardService,
+  localAgents: () => selectActiveVercelBoardLocalAgents(runtime.peek(), nodeId),
 }) : undefined;
 
 const observerSupervisor = new ObserverSupervisor({
@@ -6763,6 +6773,7 @@ const routeRequest = createBrokerHttpRouter({
   rendezvousService,
   externalSessionService,
   vercelBoardService,
+  boardStoreProvider,
   observerSupervisor,
   roomConveneService,
   routeAliasService,

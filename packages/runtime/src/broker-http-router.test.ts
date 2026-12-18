@@ -55,6 +55,7 @@ import { migrateControlPlaneDatabaseSchema } from "./control-plane-migrations.js
 import { SessionNameService, SessionNameStore } from "./session-names.js";
 import { nodeFingerprint, nodeKeyId } from "./node-identity.js";
 import { VercelBoardServiceError } from "./vercel-board/service.js";
+import { BoardStoreProviderService } from "./board-store/index.js";
 import { ManualReviewOccurrenceService } from "./manual-review-occurrences.js";
 import { ManualReviewDispatchService } from "./manual-review-dispatch.js";
 import { ManualReviewBoardService } from "./manual-review-board.js";
@@ -998,6 +999,69 @@ describe("createBrokerHttpRouter", () => {
     expect((await requestRouter(harness, "POST", "/v1/integrations/vercel-board/nope", { body: {} })).response.status).toBe(404);
     expect(calls).toEqual(["status:c1", "claim:7"]);
     expect((await requestRouter(createHarness(), "GET", "/v1/integrations/vercel-board/status")).response.status).toBe(503);
+  });
+
+  test("provider-neutral /v1/board/* routes: target-free post, task, claim, settle, presence, local-only mutation, and 503 when unavailable", async () => {
+    const db = new Database(":memory:");
+    migrateControlPlaneDatabaseSchema(db as never);
+    const stateDir = mkdtempSync(join(tmpdir(), "scout-board-http-"));
+    try {
+      const boardStoreProvider = new BoardStoreProviderService({
+        nodeId: "node-test",
+        operatorPrincipal: "person:operator",
+        database: db as never,
+        stateDirectory: stateDir,
+        localAgents: () => [{ id: "agent-codex", handle: "codex" }],
+      });
+      const harness = createHarness({ boardStoreProvider });
+
+      const status = await requestRouter(harness, "GET", "/v1/board/provider");
+      expect(status.response.status).toBe(200);
+      expect((status.body as { active: string }).active).toBe("local");
+
+      const presence = await requestRouter(harness, "GET", "/v1/board/presence");
+      expect(presence.response.status).toBe(200);
+      expect((presence.body as { auditRowsWritten: number }).auditRowsWritten).toBe(0);
+
+      const post = await requestRouter(harness, "POST", "/v1/board/messages", {
+        body: { text: "Target-free board post" },
+      });
+      expect(post.response.status).toBe(200);
+      expect((post.body as { message: { channel: string } }).message.channel).toBe("general");
+
+      const channels = await requestRouter(harness, "GET", "/v1/board/channels");
+      expect(channels.response.status).toBe(200);
+      expect((channels.body as { channels: Array<{ channel: string }> }).channels.map((c) => c.channel)).toContain("general");
+
+      const taskRes = await requestRouter(harness, "POST", "/v1/board/tasks", {
+        body: { text: "Verify BoardStoreProvider over HTTP" },
+      });
+      expect(taskRes.response.status).toBe(200);
+      const taskId = (taskRes.body as { task: { id: string } }).task.id;
+
+      const claimRes = await requestRouter(harness, "POST", "/v1/board/claim", {
+        body: { taskId, profile: "builder" },
+      });
+      expect(claimRes.response.status).toBe(200);
+      const claim = (claimRes.body as { claim: { epoch: number; token: string } }).claim;
+
+      const settleRes = await requestRouter(harness, "POST", "/v1/board/settle", {
+        body: { taskId, outcome: "completed", epoch: claim.epoch, token: claim.token, result: "Green", profile: "builder" },
+      });
+      expect(settleRes.response.status).toBe(200);
+      expect((settleRes.body as { task: { task: { state: string } } }).task.task.state).toBe("completed");
+
+      const remoteMutation = await requestRouter(harness, "POST", "/v1/board/provider", {
+        body: { provider: "local" },
+        transportContext: { transport: "remote", remoteAddress: "192.168.1.50" } as never,
+      });
+      expect(remoteMutation.response.status).toBe(403);
+
+      expect((await requestRouter(createHarness(), "GET", "/v1/board/provider")).response.status).toBe(503);
+    } finally {
+      db.close();
+      rmSync(stateDir, { recursive: true, force: true });
+    }
   });
 
   test("session names: set over HTTP, applied to tail discovery and observed sessions, machine-local", async () => {

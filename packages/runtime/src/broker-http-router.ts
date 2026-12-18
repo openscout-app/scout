@@ -39,6 +39,7 @@ import { RoleSlotError } from "./role-slots-store.js";
 import { RolePassError } from "./role-pass-scheduler.js";
 import { roleSlotBoardCards } from "./broker-roles-http.js";
 import { BrokerVercelBoardService, VercelBoardServiceError, VercelBoardConnectionError } from "./vercel-board/service.js";
+import { BoardStoreProviderError, BoardStoreProviderService } from "./board-store/index.js";
 import { buildActorIdentityCatalog } from "./actor-identity-catalog.js";
 import { resolveVercelBoardActors } from "./vercel-board/attribution.js";
 import type { ObserverSupervisor } from "./observers/supervisor.js";
@@ -660,6 +661,8 @@ export type BrokerHttpRouterDeps = {
   externalSessionService?: BrokerExternalSessionService;
   /** The Vercel Board adapter; it answers on each host that connected. */
   vercelBoardService?: BrokerVercelBoardService;
+  /** Provider-neutral Board data store service (local SQLite, Scout Cloud, or Vercel Board). */
+  boardStoreProvider?: BoardStoreProviderService;
   observerSupervisor?: ObserverSupervisor;
   /** Durable room convene orchestrator exposed through defineOperation. */
   roomConveneService?: RoomConveneService;
@@ -2354,6 +2357,60 @@ export function createBrokerHttpRouter(
   if (method === "POST" && url.pathname === "/v1/observers/reconcile") {
     if (!deps.observerSupervisor) { json(response, 503, { error: "observers_unavailable" }); return; }
     json(response, 200, await deps.observerSupervisor.reconcileNow());
+    return;
+  }
+
+  if (url.pathname.startsWith("/v1/board/")) {
+    if (!deps.boardStoreProvider) { json(response, 503, { error: "board_store_unavailable" }); return; }
+    const store = deps.boardStoreProvider;
+    const number = (name: string) => { const raw = url.searchParams.get(name); return raw === null || !/^\d+$/.test(raw) ? undefined : Number(raw); };
+    try {
+      if (method === "GET" && url.pathname === "/v1/board/provider") {
+        json(response, 200, await store.status());
+        return;
+      }
+      if (method === "GET" && url.pathname === "/v1/board/presence") {
+        json(response, 200, await store.presence());
+        return;
+      }
+      if (method === "GET" && url.pathname === "/v1/board/channels") {
+        json(response, 200, await store.channels());
+        return;
+      }
+      if (method === "GET" && url.pathname === "/v1/board/messages") {
+        json(response, 200, await store.messages({
+          channel: url.searchParams.get("channel") ?? undefined,
+          after: url.searchParams.get("after") ?? undefined,
+          limit: number("limit"),
+        }));
+        return;
+      }
+      if (method === "GET" && url.pathname === "/v1/board/tasks") {
+        json(response, 200, await store.tasks({
+          channel: url.searchParams.get("channel") ?? undefined,
+          state: url.searchParams.get("state") ?? undefined,
+          after: url.searchParams.get("after") ?? undefined,
+          limit: number("limit"),
+        }));
+        return;
+      }
+      if (method !== "POST") { notFound(response); return; }
+      if (denyRemoteMutation()) return;
+      if (forwardedNodeId) { json(response, 403, { error: "board_store_local_only" }); return; }
+      const input = await readRequestBody<Record<string, any>>(request, { maxBytes: 256 * 1024 });
+      if (method === "POST" && url.pathname === "/v1/board/provider") { json(response, 200, await store.setProvider(input as any)); return; }
+      if (method === "POST" && url.pathname === "/v1/board/messages") { json(response, 200, await store.postMessage(input as any)); return; }
+      if (method === "POST" && url.pathname === "/v1/board/tasks") { json(response, 200, await store.createTask(input as any)); return; }
+      if (method === "POST" && url.pathname === "/v1/board/claim") { json(response, 200, await store.claimTask(input as any)); return; }
+      if (method === "POST" && url.pathname === "/v1/board/settle") { json(response, 200, await store.settleTask(input as any)); return; }
+      notFound(response);
+    } catch (error) {
+      if (error instanceof BoardStoreProviderError) {
+        json(response, error.status, { error: error.code, message: error.message, ...(error.fix ? { fix: error.fix } : {}) });
+        return;
+      }
+      json(response, 500, { error: "board_store_request_failed", message: error instanceof Error ? error.message.slice(0, 300) : "failed" });
+    }
     return;
   }
 
