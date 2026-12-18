@@ -3939,7 +3939,7 @@ export const SCOUT_MCP_INSTRUCTIONS = [
   "- Work on another machine: `ask` with `on` (e.g. build-host), `projectPath` (folder on that machine), and `runtime` or `harness`. Do not ssh in to launch agents.",
   "- Long waits (>90s): run `scout wait <flightId> --timeout 1800` in the background for zero-polling reactive wakeup (or use `wait` / `flight_get` for short waits and progress keepalives). Reach the operator with `ask` (operator=true). Answer an assigned task with `reply` by task ref (the harness final turn is already an answer).",
   "- Past sessions & live work: use `session_radar`, `session_peek`, and `scout search` instead of grepping raw `~/.claude` or `~/.codex` logs.",
-  "- Web pages (real browsers first, never headless Playwright/Puppeteer): `scua_browser_open` (`mode: \"managed\"` for screenshots/resize/clean profiles, or Companion/Safari) then `scua_browser_snapshot` / `scua_browser_click` / `scua_browser_fill` / `scua_browser_screenshot`. No `scua_drive_begin` needed.",
+  "- Web pages (real browsers first, never headless Playwright/Puppeteer): `scua_browser_open` (`mode: \"regular\"` drives the Scout profile in normal Chrome; set up once with `scout browser setup`) then `scua_browser_snapshot` / `scua_browser_click` / `scua_browser_fill` / `scua_browser_screenshot`. No `scua_drive_begin` needed.",
   "- Native macOS apps on the off-screen Agent Screen: `scua_drive_begin` (`targets: [\"agent-screen\", \"<bundleId>\"]`, `tiers: [\"read\", \"act\"]`) then `scua_layer_open` / `scua_layer_snapshot` / `scua_act` / `scua_drive_release`. Scout Computer starts automatically on demand; errors return `retryable` and `next`.",
   "- Window layout: `scua_wm_*` (`scua_wm_windows`, `scua_wm_place`, `scua_wm_stage`, `scua_wm_distribute`, `scua_wm_undo`) needs no lease.",
   "- Visual progress, before/after captures, or diagrams: publish with `show`.",
@@ -4061,7 +4061,7 @@ export function buildScoutMcpInstructions(
       ? ` then ${browserFollow.map((t) => `\`${t}\``).join(" / ")}`
       : "";
     lines.push(
-      `- Web pages (real browsers first, never headless Playwright/Puppeteer): \`scua_browser_open\` (\`mode: "managed"\` for screenshots/resize/clean profiles, or Companion/Safari)${followSuffix}.${hasDrive ? " No `scua_drive_begin` needed." : ""}`,
+      `- Web pages (real browsers first, never headless Playwright/Puppeteer): \`scua_browser_open\` (\`mode: "regular"\` drives the Scout profile in normal Chrome; set up once with \`scout browser setup\`)${followSuffix}.${hasDrive ? " No `scua_drive_begin` needed." : ""}`,
     );
   }
   if (hasDrive) {

@@ -1,5 +1,18 @@
 export { BrowserRouter, type BrowserAdapter } from "./adapter.js";
-export { createScoutCompanionAdapter, type CompanionAdapterOptions } from "./scout-companion.js";
+export {
+  COMPANION_NOT_SET_UP_MESSAGE,
+  createScoutCompanionAdapter,
+  readCompanionBridgeState,
+  type CompanionAdapterOptions,
+  type CompanionBridgeState,
+  type CompanionProfileRole,
+  type ScoutCompanionAdapter,
+} from "./scout-companion.js";
+export {
+  scoutCompanionInstallSteps,
+  setupScoutChromeProfile,
+  type ScoutProfileSetupReport,
+} from "./scout-profile-setup.js";
 export {
   createScoutDesktopAdapter,
   defaultScoutDesktopRelayInfoPath,
@@ -23,6 +36,7 @@ export {
   readRegularChromeProfiles,
   resolveChromeBinary,
   resolveManagedChromeBinary,
+  scoutProfileNotPairedMessage,
   validateChromeProfileDirectory,
   validateManagedProfileName,
   wsUrlMatchesEndpoint,
@@ -30,6 +44,8 @@ export {
   type EnsuredScoutChromeProfile,
   type MacOsAppBundleIdentity,
   type ManagedChromeBinaryResolution,
+  type ScoutNativeBrowserAdapter,
+  type ScoutProfileSetupStep,
   type ScoutNativeBrowserOptions,
 } from "./scout-native.js";
 export { createScoutSafariAdapter, type ScoutSafariAdapterOptions } from "./scout-safari.js";
