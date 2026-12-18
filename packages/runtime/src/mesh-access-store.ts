@@ -367,9 +367,15 @@ export class MeshAccessStore {
    */
   grantRefusal(networkId: string, grantRef: string, subjectId: string, now = Date.now()): "grant_unknown" | "grant_revoked" | "grant_subject_mismatch" | "grant_not_valid" | null {
     try {
-      const grant = this.grants(networkId).find((g) => accessRevocationTarget(g.issuerId, g.id) === grantRef);
+      // Issuer keys contain no colon, but the grant ID itself may contain one.
+      const separator = grantRef.indexOf(":");
+      if (separator <= 0) return "grant_unknown";
+      const key = grantKey(networkId, grantRef.slice(0, separator), grantRef.slice(separator + 1));
+      const grant = this.load<AccessGrant>("mesh_access_grants", "id", key);
+      if (!grant || grant.networkId !== networkId || accessRevocationTarget(grant.issuerId, grant.id) !== grantRef)
+        return "grant_unknown";
       const policy = this.policy(networkId);
-      if (!grant || !policy) return "grant_unknown";
+      if (!policy) return "grant_unknown";
       if (grant.revoked || policy.revokedGrantIds.includes(grantRef) || this.denied(networkId, "grant", grantRef)
         || [grant.issuerId, grant.subjectId].some((id) => policy.revokedPrincipalIds.includes(id) || this.denied(networkId, "principal", id)))
         return "grant_revoked";

@@ -186,8 +186,12 @@ test("a missing explicit connection cannot select a different board", async () =
       transportFor: (id) => id === "different" ? other : undefined,
     },
   });
-  await expect(service.setProvider({ provider: "cloud", connectionId: "missing" }))
-    .rejects.toMatchObject({ status: 400, code: "board_provider_not_configured" });
+  for (const connectionId of ["missing", ""]) {
+    await expect(service.setProvider({ provider: "cloud", connectionId }))
+      .rejects.toMatchObject({ status: 400, code: "board_provider_not_configured" });
+  }
+  expect((await service.status()).active).toBe("local");
+  expect((await service.setProvider({ provider: "cloud" })).connectionId).toBe("different");
 });
 
 test("a configured board that disappears blocks writes instead of moving them to another board", async () => {

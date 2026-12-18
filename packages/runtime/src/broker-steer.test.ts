@@ -216,11 +216,13 @@ test("enabling durable reservations preserves an existing steer receipt", async 
   expect((await after(input, act)).ok).toBe(true);
   expect(calls).toBe(1);
 
+  const retry = (options: object) => after({ ...input, options: { ...input.options, ...options } }, act);
+  expect(await retry({ turnGeneration: 3 })).toMatchObject({ ok: false, reason: "request_id_conflict" });
+
   // Messages from older releases carry neither the target nor the turn generation.
   const [id, message] = [...messages][0]!;
   const { target: _target, targetId: _targetId, turnGeneration: _turnGeneration, ...metadata } = message.metadata!;
   messages.set(id, { ...message, metadata });
-  const retry = (options: object) => after({ ...input, options: { ...input.options, ...options } }, act);
   expect(await retry({ turnGeneration: 3 })).toMatchObject({ ok: true, messageId: id, method: "protocol:codex_turn_steer" });
   expect(await retry({ prompt: "Something else" })).toMatchObject({ ok: false, reason: "request_id_conflict" });
   expect(calls).toBe(1);

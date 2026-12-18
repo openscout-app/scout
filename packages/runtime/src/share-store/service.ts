@@ -407,7 +407,6 @@ export class ShareCustodyService {
     capability: ShareCapability;
     target: ShareTargetResource;
     resolvedSandboxEnforced?: boolean;
-    now?: number;
   }): ShareEvaluationDecision {
     const share = this.getShare(input.shareId);
     const generation = this.currentAuthGeneration();
@@ -417,7 +416,8 @@ export class ShareCustodyService {
     if (this.isGrantLocallyDenied(share.networkId, share.accessGrantRef)) {
       return { allowed: false, reason: "grant_locally_denied", authGeneration: generation };
     }
-    const now = input.now ?? this.now();
+    // The host clock governs both the Share and its grant, even for replayed requests.
+    const now = this.now();
     const decision = evaluateShareAccess({
       share,
       principalId: input.principalId,
@@ -427,7 +427,9 @@ export class ShareCustodyService {
       now,
     });
     if (!decision.allowed) return decision;
-    const refusal = this.options.meshAccessStore?.grantRefusal(share.networkId, share.accessGrantRef, share.subjectPrincipalId, now);
+    const { meshAccessStore } = this.options;
+    if (!meshAccessStore) return { allowed: false, reason: "grant_unknown", authGeneration: generation };
+    const refusal = meshAccessStore.grantRefusal(share.networkId, share.accessGrantRef, share.subjectPrincipalId, now);
     return refusal ? { allowed: false, reason: refusal, authGeneration: generation } : decision;
   }
 }

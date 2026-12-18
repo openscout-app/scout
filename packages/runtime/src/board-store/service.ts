@@ -125,7 +125,7 @@ export class BoardStoreProviderService {
   ): VercelBoardConnectionStatus | undefined {
     const wantedTransport = kind === "vercel" ? "vercel_api" : "protocol";
     const matching = connections.filter((c) => c.transport === wantedTransport);
-    if (preferredConnectionId) return matching.find((c) => c.id === preferredConnectionId);
+    if (preferredConnectionId !== undefined) return matching.find((c) => c.id === preferredConnectionId);
     return matching.find((c) => c.state === "following") ?? matching[0];
   }
 
