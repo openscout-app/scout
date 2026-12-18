@@ -15,6 +15,12 @@ import { BrokerWorkRetryService } from "./broker-work-retry.js";
 import { BrokerVercelBoardService } from "./vercel-board/service.js";
 import { BoardStoreProviderService } from "./board-store/index.js";
 import { ShareCustodyService } from "./share-store/index.js";
+import {
+  aggregateFleetProviderQuotas,
+  EphemeralPresenceBus,
+  SessionFollowupQueueService,
+} from "./presence-fleet/index.js";
+import type { MeshProviderQuotasPayload } from "./broker-provider-quota-read.js";
 import { vercelBoardAgentRoute } from "./vercel-board/agent-route.js";
 import { createVercelBoardRoomBridge, selectActiveVercelBoardLocalAgents } from "./vercel-board/room-bridge.js";
 import { createBoardObserverAdapter, createObserverConfigReader, ObserverSupervisor } from "./observers/index.js";
@@ -2889,6 +2895,45 @@ const shareCustodyService = routeAliasDatabase ? new ShareCustodyService({
   meshAccessStore: meshAccessStore ?? undefined,
   isProtectedIngressEnforced: scopedAccessAvailable,
 }) : undefined;
+
+const followupQueueService = routeAliasDatabase ? new SessionFollowupQueueService({
+  hostNodeId: nodeId,
+  database: routeAliasDatabase,
+  currentAuthGeneration: () => shareCustodyService?.currentAuthGeneration() ?? 1,
+}) : undefined;
+
+const presenceBus = new EphemeralPresenceBus({
+  currentAuthGeneration: () => shareCustodyService?.currentAuthGeneration() ?? 1,
+});
+meshAccessStore?.onGenerationChange?.((generation) => {
+  presenceBus.onAuthGenerationChange(generation);
+});
+
+const readFleetProviderQuotas = async (url: URL) => {
+  const snapshot = runtime.peek();
+  return aggregateFleetProviderQuotas({
+    localNodeId: nodeId,
+    localNodeName: nodeName,
+    endpoints: snapshot.endpoints,
+    peers: Object.values(snapshot.nodes ?? {}),
+    url,
+    fetchPeerQuotas: async (peer, querySuffix, timeoutMs) => {
+      const response = await daemonMeshPeerFetch(
+        peer.brokerUrl!,
+        `/v1/mesh/provider-quotas${querySuffix}`,
+        {
+          method: "GET",
+          signal: AbortSignal.timeout(timeoutMs),
+          responseTimeoutMs: timeoutMs,
+        },
+      );
+      if (!response.ok) {
+        throw new Error(`HTTP ${response.status}`);
+      }
+      return (await response.json()) as MeshProviderQuotasPayload;
+    },
+  });
+};
 
 const observerSupervisor = new ObserverSupervisor({
   readConfig: createObserverConfigReader(),
@@ -6798,6 +6843,9 @@ const routeRequest = createBrokerHttpRouter({
   boardStoreProvider,
   shareCustodyService,
   lineageService,
+  followupQueueService,
+  presenceBus,
+  readFleetProviderQuotas,
   observerSupervisor,
   roomConveneService,
   routeAliasService,

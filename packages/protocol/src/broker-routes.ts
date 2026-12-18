@@ -110,6 +110,9 @@ export const scoutBrokerPaths = {
     shares: "/v1/shares",
     sharesRevoke: "/v1/shares/revoke",
     sharesEvaluate: "/v1/shares/evaluate",
+    fleetProviderQuotas: "/v1/fleet/provider-quotas",
+    presenceState: "/v1/presence/state",
+    presenceSubmitTogether: "/v1/presence/submit-together",
   },
 } as const;
 
