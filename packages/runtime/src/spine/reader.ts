@@ -391,6 +391,9 @@ export function buildIndexedListQuery(
       if (keys.length === 1 && f.status !== undefined) {
         return descTupleQuery("delivery", "id, updated_at, data_json", "updated_at", ["status"], [String(f.status)], before, fetchLimit);
       }
+      if (keys.length === 1 && f.targetId !== undefined) {
+        return descTupleQuery("delivery", "id, updated_at, data_json", "updated_at", ["target_id"], [String(f.targetId)], before, fetchLimit);
+      }
       if (keys.length === 2 && f.targetId !== undefined && f.status !== undefined) {
         return descTupleQuery("delivery", "id, updated_at, data_json", "updated_at", ["target_id", "status"], [String(f.targetId), String(f.status)], before, fetchLimit);
       }
@@ -686,6 +689,83 @@ export class SpineReaderPool {
       const nextCursor = hasMore && lastRow ? encodeCursor(built.cursorTuple(lastRow)) : null;
       return { head, collection, items, nextCursor, hasMore, bytes: 0 };
     });
+  }
+
+  /**
+   * Indexed `created_at DESC, id DESC` message page read for exact top-N
+   * `listMessages()` queries with early termination even under out-of-order ingestion.
+   */
+  listMessagesByCreatedAt(options: {
+    conversationId?: string;
+    actorId?: string;
+    since?: number;
+    beforeCreatedAt?: number;
+    beforeId?: string;
+    limit: number;
+  }): { items: Array<{ createdAt: number; id: string; record: SpineRecordObject }>; hasMore: boolean } {
+    const col = options.conversationId !== undefined ? "conversation_id" : "actor_id";
+    const val = options.conversationId !== undefined ? options.conversationId : options.actorId;
+    if (val === undefined) {
+      throw new SpineError(400, "unindexed_filter", "listMessagesByCreatedAt requires conversationId or actorId.");
+    }
+    const limit = clampLimit(options.limit);
+    const clauses: string[] = [`${col} = ?1`];
+    const params: (string | number)[] = [val];
+    if (options.beforeCreatedAt !== undefined && options.beforeId !== undefined) {
+      params.push(options.beforeCreatedAt, options.beforeId);
+      clauses.push(`(created_at, id) < (?${params.length - 1}, ?${params.length})`);
+    } else {
+      clauses.push(`created_at <= ${MAX_SAFE_SQLITE_INT}`);
+    }
+    if (options.since !== undefined && Number.isFinite(options.since)) {
+      params.push(options.since);
+      clauses.push(`created_at >= ?${params.length}`);
+    }
+    params.push(limit + 1);
+    const sql = `SELECT id, created_at, data_json FROM message WHERE ${clauses.join(" AND ")} ORDER BY created_at DESC, id DESC LIMIT ?${params.length}`;
+    return this.withReadTx((db) => {
+      const rows = db.query<{ id: string; created_at: number; data_json: string }>(sql).all(...params);
+      const hasMore = rows.length > limit;
+      const slice = hasMore ? rows.slice(0, limit) : rows;
+      return {
+        hasMore,
+        items: slice.map((row) => ({
+          id: row.id,
+          createdAt: row.created_at,
+          record: parseDataJson(row),
+        })),
+      };
+    });
+  }
+
+  /**
+   * Batch primary-key lookup of `(last_message_at, message_count)` for a set of
+   * conversation ids so `listMessages({ participantId })` can sort and prune
+   * conversations strictly older than the global top-N cutoff.
+   */
+  getConversationMessageStats(
+    conversationIds: Iterable<string>,
+  ): Map<string, { lastMessageAt: number; messageCount: number }> {
+    const ids = [...new Set(conversationIds)].filter(Boolean);
+    const out = new Map<string, { lastMessageAt: number; messageCount: number }>();
+    if (ids.length === 0) return out;
+    const CHUNK = 400;
+    this.withReadTx((db) => {
+      for (let i = 0; i < ids.length; i += CHUNK) {
+        const batch = ids.slice(i, i + CHUNK);
+        const placeholders = batch.map((_, idx) => `?${idx + 1}`).join(", ");
+        const rows = db.query<{ id: string; last_message_at: number; message_count: number }>(
+          `SELECT id, last_message_at, message_count FROM conversation WHERE id IN (${placeholders})`,
+        ).all(...batch);
+        for (const row of rows) {
+          out.set(row.id, {
+            lastMessageAt: Number.isFinite(row.last_message_at) ? row.last_message_at : 0,
+            messageCount: Number.isFinite(row.message_count) ? row.message_count : 0,
+          });
+        }
+      }
+    });
+    return out;
   }
 
   // Internal recovery queues use partial indexes. Keep predicates identical to schema.ts.

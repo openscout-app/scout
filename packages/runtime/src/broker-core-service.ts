@@ -805,12 +805,13 @@ async function readAgentBrokerFeed(
   const endpoints = Object.values(snapshot.endpoints)
     .filter((endpoint) => endpoint.agentId === agentId)
     .map(endpointStatus);
-  const deliveries: DeliveryIntent[] = [];
+  const visibleDeliveries: DeliveryIntent[] = [];
   for (const delivery of deps.journal.listDeliveries({ limit: sourceLimit })) {
-    if (await deliveryMatchesAgent(delivery, snapshot, agentId, cachedReadMessage)) deliveries.push(delivery);
+    if (!visibleDeliveryStatus(delivery.status, includeAcknowledged)) continue;
+    if (await deliveryMatchesAgent(delivery, snapshot, agentId, cachedReadMessage)) {
+      visibleDeliveries.push(delivery);
+    }
   }
-  const visibleDeliveries = deliveries
-    .filter((delivery) => visibleDeliveryStatus(delivery.status, includeAcknowledged));
   const items: AgentBrokerFeedItem[] = [];
 
   for (const flight of Object.values(snapshot.flights)) {
@@ -881,7 +882,7 @@ async function readAgentBrokerFeed(
       && !terminalFlightState(flight.state)
     )
     .map((flight) => flight.id);
-  const pendingDeliveryIds = deliveries
+  const pendingDeliveryIds = visibleDeliveries
     .filter((delivery) => delivery.targetId === agentId && pendingDeliveryStatus(delivery.status))
     .map((delivery) => delivery.id);
   const lastError = sortedItems.find((item) => item.severity === "error")?.summary

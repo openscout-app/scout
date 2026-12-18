@@ -46,6 +46,7 @@ export * from "./broker-process-manager.js";
 export * from "./broker-api.js";
 export * from "./broker-flight-wait.js";
 export * from "./broker-brief-read.js";
+export * from "./broker-agent-search.js";
 export * from "./broker-core-service.js";
 export * from "./broker-runtime-catalog-service.js";
 export * from "./broker-rendezvous-service.js";

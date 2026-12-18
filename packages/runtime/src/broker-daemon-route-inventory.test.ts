@@ -46,6 +46,7 @@ const expectedRouteInventory = [
   "GET /v1/activity",
   "GET /v1/agent-cards",
   "GET /v1/agents/:id/threading",
+  "GET /v1/agents/search",
   "GET /v1/aliases",
   "GET /v1/aliases/:id/history",
   "GET /v1/approvals/remote",

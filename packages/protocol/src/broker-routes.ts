@@ -35,6 +35,7 @@ export const scoutBrokerPaths = {
     commands: "/v1/commands",
     actors: "/v1/actors",
     agents: "/v1/agents",
+    agentsSearch: "/v1/agents/search",
     endpoints: "/v1/endpoints",
     conversations: "/v1/conversations",
     invocations: "/v1/invocations",
