@@ -14,6 +14,7 @@ import {
   steerCodexAppServerAgent,
 } from "./codex-app-server.js";
 import { callComputerAgent, type ComputerAgentCall } from "./computer-use/index.js";
+import { SUPPORTED_LOCAL_AGENT_HARNESS_IDS } from "./harness-adapter/catalog-descriptors.js";
 import type { AcpAdapterType } from "./harness-adapter/runtime-descriptors.js";
 import { deliverInPlace, probeInPlace } from "./in-place/deliver.js";
 import { inPlaceSessionForEndpoint } from "./in-place/invoke.js";
@@ -96,12 +97,30 @@ export class ActiveTurnTracker {
   }
 
   private matches(entry: ActiveTurnEntry, filter: ActiveTurnFilter): boolean {
-    if (filter.flightId && entry.flightId === filter.flightId) return true;
-    if (filter.invocationId && entry.invocationId === filter.invocationId) return true;
+    if (filter.flightId !== undefined || filter.invocationId !== undefined) {
+      return (filter.flightId === undefined || entry.flightId === filter.flightId)
+        && (filter.invocationId === undefined || entry.invocationId === filter.invocationId)
+        && (!filter.endpointId || !entry.endpointId || entry.endpointId === filter.endpointId)
+        && (!filter.sessionId || !entry.sessionId || entry.sessionId === filter.sessionId);
+    }
     if (filter.endpointId && entry.endpointId === filter.endpointId) return true;
     if (filter.sessionId && entry.sessionId === filter.sessionId) return true;
-    if (filter.agentId && entry.agentId === filter.agentId && !filter.flightId && !filter.invocationId && !filter.endpointId && !filter.sessionId) {
+    if (filter.agentId && entry.agentId === filter.agentId && !filter.endpointId && !filter.sessionId) {
       return true;
+    }
+    return false;
+  }
+
+  // Protocol, terminal and UI actions target a whole surface, not one controller.
+  hasConflict(endpoint: AgentEndpoint, options: SteerEndpointTurnOptions): boolean {
+    const { flightId, invocationId } = options;
+    if (flightId === undefined && invocationId === undefined) return false;
+    const surface = { endpointId: endpoint.id, sessionId: endpoint.sessionId };
+    for (const entry of this.entries) {
+      const relevant = this.matches(entry, surface)
+        || (flightId !== undefined && entry.flightId === flightId)
+        || (invocationId !== undefined && entry.invocationId === invocationId);
+      if (relevant && !this.matches(entry, { ...surface, flightId, invocationId })) return true;
     }
     return false;
   }
@@ -164,6 +183,8 @@ export type BrokerTurnActuatorDeps = {
   interruptPiRpc?: typeof interruptPiRpcAgent;
   sendTmuxCtrlC?: (sessionTarget: string) => Promise<boolean>;
   sendTmuxSteer?: (sessionTarget: string, prompt: string) => Promise<void>;
+  /** Return a stable identity for a verified live agent child, or null to deny. */
+  verifyProcess?: (pid: number, endpoint: AgentEndpoint) => Promise<string | null>;
   signalProcess?: (pid: number, signal: NodeJS.Signals | 0) => void;
   sleep?: (ms: number) => Promise<void>;
   forceWaitMs?: number;
@@ -220,7 +241,7 @@ const INTERRUPTIBLE_TRANSPORTS = new Set([
 export function isSafeTargetPid(pid: unknown): pid is number {
   return typeof pid === "number"
     && Number.isInteger(pid)
-    && pid > 1
+    && pid > 1 && pid <= 0x7fffffff
     && pid !== process.pid;
 }
 
@@ -317,6 +338,29 @@ async function defaultSendTmuxCtrlC(sessionTarget: string): Promise<boolean> {
   } catch {
     return false;
   }
+}
+
+async function verifyAgentChild(pid: number, endpoint: AgentEndpoint): Promise<string | null> {
+  const uid = process.getuid?.();
+  if (uid === undefined || !SUPPORTED_LOCAL_AGENT_HARNESS_IDS.includes(endpoint.harness)) return null;
+  const { stdout, exitCode } = await execSystemFile(
+    "/bin/ps", ["-p", String(pid), "-o", "ppid=,uid=,stat=,lstart=,comm="],
+    { timeoutMs: 1_000, env: { ...process.env, LC_ALL: "C" } },
+  );
+  if (exitCode !== 0) return null;
+  const [parent, owner, state, ...fields] = stdout.trim().split(/\s+/);
+  if (Number(parent) !== process.pid || Number(owner) !== uid || !state || /^[ZX]/.test(state)) return null;
+  // Include the five lstart fields to detect PID reuse between signals.
+  const command = fields.slice(5).join(" ");
+  if (command.split("/").pop() !== endpoint.harness) return null;
+  return fields.join(" ");
+}
+
+function turnConflict(transport: string | null): TurnActuationResult {
+  return {
+    ok: false, acted: false, method: null, transport, reason: "no_active_turn",
+    detail: "The requested turn does not uniquely own this endpoint. Refresh the active turn before retrying.",
+  };
 }
 
 function defaultSignalProcess(pid: number, signal: NodeJS.Signals | 0): void {
@@ -448,8 +492,14 @@ export async function interruptEndpointTurn(
     agentId: endpoint.agentId,
   };
 
+  const conflict = tracker?.hasConflict(endpoint, options);
   const tracked = tracker ? tracker.abortMatching(filter, options.reason) : { aborted: false, pids: [] };
+  const conflictResult = (): TurnActuationResult => tracked.aborted
+    ? { ok: true, acted: true, method: "abort_controller", transport }
+    : turnConflict(transport);
+  if (conflict) return conflictResult();
   const record = await resolveRegistryRecord(endpoint, deps.readRegistry ?? readLocalAgentRegistry);
+  if (tracker?.hasConflict(endpoint, options)) return conflictResult();
 
   const isCodexAlive = deps.isCodexAlive ?? isCodexAppServerAgentAlive;
   const interruptCodex = deps.interruptCodex ?? interruptCodexAppServerAgent;
@@ -458,6 +508,7 @@ export async function interruptEndpointTurn(
   const interruptAcp = deps.interruptAcp ?? interruptAcpAgentSession;
   const interruptPi = deps.interruptPiRpc ?? interruptPiRpcAgent;
   const sendTmuxCtrlC = deps.sendTmuxCtrlC ?? defaultSendTmuxCtrlC;
+  const verifyProcess = deps.verifyProcess ?? verifyAgentChild;
   const signalProcess = deps.signalProcess ?? defaultSignalProcess;
   const sleep = deps.sleep ?? defaultSleep;
   const forceWaitMs = deps.forceWaitMs ?? 250;
@@ -471,6 +522,7 @@ export async function interruptEndpointTurn(
       buildCodexEndpointSessionOptions(endpoint),
     ];
     for (const candidate of candidates) {
+      if (tracker?.hasConflict(endpoint, options)) return conflictResult();
       try {
         if (!isCodexAlive(candidate)) continue;
         await interruptCodex(candidate);
@@ -491,6 +543,7 @@ export async function interruptEndpointTurn(
       buildClaudeEndpointSessionOptions(endpoint),
     ];
     for (const candidate of candidates) {
+      if (tracker?.hasConflict(endpoint, options)) return conflictResult();
       try {
         if (!isClaudeAlive(candidate)) continue;
         await interruptClaude(candidate);
@@ -508,6 +561,7 @@ export async function interruptEndpointTurn(
   } else if (isAcpTransport(transport)) {
     const { poolKeys, adapterType, sessionId } = acpPoolKeysForEndpoint(endpoint, record);
     for (const poolKey of poolKeys) {
+      if (tracker?.hasConflict(endpoint, options)) return conflictResult();
       try {
         const acted = await interruptAcp({ poolKey, adapterType, sessionId });
         if (acted) {
@@ -570,17 +624,13 @@ export async function interruptEndpointTurn(
   for (const pid of pidSet) {
     if (!isSafeTargetPid(pid)) continue;
     try {
+      const identity = await verifyProcess(pid, endpoint);
+      if (!identity || tracker?.hasConflict(endpoint, options)) continue;
       signalProcess(pid, "SIGINT");
       if (options.force) {
         if (forceWaitMs > 0) await sleep(forceWaitMs);
-        let stillAlive = false;
-        try {
-          signalProcess(pid, 0);
-          stillAlive = true;
-        } catch {
-          stillAlive = false;
-        }
-        if (stillAlive) {
+        const current = await verifyProcess(pid, endpoint).catch(() => null);
+        if (current === identity && !tracker?.hasConflict(endpoint, options)) {
           signalProcess(pid, "SIGTERM");
           return {
             ok: true,
@@ -606,7 +656,8 @@ export async function interruptEndpointTurn(
   // ── Rung 3: In-place UI fallback ────────────────────────────────────────
   const inPlaceTarget = inPlaceSessionForEndpoint(endpoint);
   if (isInPlaceEndpoint(endpoint)) {
-    if (deps.isUiFallbackAllowed && !deps.isUiFallbackAllowed()) {
+    if (tracker?.hasConflict(endpoint, options)) return conflictResult();
+    if (deps.isUiFallbackAllowed?.() !== true) {
       if (tracked.aborted) {
         return {
           ok: true,
@@ -679,7 +730,7 @@ export async function interruptEndpointTurn(
 export async function steerEndpointTurn(
   endpoint: AgentEndpoint,
   prompt: string,
-  _options: SteerEndpointTurnOptions = {},
+  options: SteerEndpointTurnOptions = {},
   deps: BrokerTurnActuatorDeps = {},
 ): Promise<TurnActuationResult> {
   const transport = endpoint.transport ?? null;
@@ -695,7 +746,9 @@ export async function steerEndpointTurn(
     };
   }
 
+  if (deps.tracker?.hasConflict(endpoint, options)) return turnConflict(transport);
   const record = await resolveRegistryRecord(endpoint, deps.readRegistry ?? readLocalAgentRegistry);
+  if (deps.tracker?.hasConflict(endpoint, options)) return turnConflict(transport);
   const isCodexAlive = deps.isCodexAlive ?? isCodexAppServerAgentAlive;
   const steerCodex = deps.steerCodex ?? steerCodexAppServerAgent;
   const isClaudeAlive = deps.isClaudeAlive ?? isClaudeStreamJsonAgentAlive;
@@ -710,6 +763,7 @@ export async function steerEndpointTurn(
     ];
     let lastError: string | undefined;
     for (const candidate of candidates) {
+      if (deps.tracker?.hasConflict(endpoint, options)) return turnConflict(transport);
       if (!isCodexAlive(candidate)) continue;
       try {
         await steerCodex({ ...candidate, prompt: text });
@@ -764,6 +818,7 @@ export async function steerEndpointTurn(
     const { poolKeys, adapterType, sessionId } = acpPoolKeysForEndpoint(endpoint, record);
     let lastFailure: { reason?: string; detail?: string } | null = null;
     for (const poolKey of poolKeys) {
+      if (deps.tracker?.hasConflict(endpoint, options)) return turnConflict(transport);
       const outcome = await steerAcp({ poolKey, adapterType, sessionId, prompt: text });
       if (outcome.ok) {
         return {
@@ -835,7 +890,8 @@ export async function steerEndpointTurn(
   // ── Rung 3: In-place UI fallback ────────────────────────────────────────
   const inPlaceTarget = inPlaceSessionForEndpoint(endpoint);
   if (isInPlaceEndpoint(endpoint)) {
-    if (deps.isUiFallbackAllowed && !deps.isUiFallbackAllowed()) {
+    if (deps.tracker?.hasConflict(endpoint, options)) return turnConflict(transport);
+    if (deps.isUiFallbackAllowed?.() !== true) {
       return {
         ok: false,
         acted: false,

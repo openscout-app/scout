@@ -1197,14 +1197,14 @@ test("POST /v1/mesh/computer/rpc enforces control-tier peer auth, allowlist, com
     },
   });
 
-  const router = createBrokerHttpRouter({
+  const makeRouter = (service: typeof computer) => createBrokerHttpRouter({
     brokerService: {},
     host: "127.0.0.1",
     port: 1,
     nodeId: "node-local",
     meshId: "mesh-test",
     runtime: {},
-    hostAgentComputer: computer,
+    hostAgentComputer: service,
     attachments: {
       nodeId: "node-local",
       peerNode: (keyId: string) => (keyId === "key-peer-1" ? "node-peer-1" : keyId === "key-peer-blocked" ? "node-peer-blocked" : undefined),
@@ -1212,9 +1212,11 @@ test("POST /v1/mesh/computer/rpc enforces control-tier peer auth, allowlist, com
     webControl: new Proxy({}, { get() { throw new Error("no private web"); } }),
   } as unknown as BrokerHttpRouterDeps);
 
+  const router = makeRouter(computer);
   async function sendRpc(
     body: unknown,
     extra: { headers?: Record<string, string>; transportContext?: unknown } = {},
+    handle = router,
   ) {
     const request = new EventEmitter() as EventEmitter & Record<string, unknown>;
     Object.assign(request, {
@@ -1228,7 +1230,7 @@ test("POST /v1/mesh/computer/rpc enforces control-tier peer auth, allowlist, com
         : { transport: "remote", peer: { keyId: "key-peer-1", tier: "control" } },
     });
     const reply = new Reply();
-    const done = router(request as never, reply as never);
+    const done = handle(request as never, reply as never);
     queueMicrotask(() => {
       request.emit("data", Buffer.from(JSON.stringify(body)));
       request.emit("end");
@@ -1272,6 +1274,16 @@ test("POST /v1/mesh/computer/rpc enforces control-tier peer auth, allowlist, com
     expect(res, badRoute).toMatchObject({ status: 403, body: { error: "route_not_allowed" } });
   }
   expect(calls).toEqual([]);
+
+  for (const policy of [undefined, () => { throw new Error("policy unavailable"); }]) {
+    const unavailable = createHostAgentComputer({
+      policy,
+      call: async (method) => { calls.push({ method, params: {} }); return null; },
+    });
+    const denied = await sendRpc({ route: "GET /capabilities" }, {}, makeRouter(unavailable));
+    expect(denied).toMatchObject({ status: 403, body: { error: "policy_denied" } });
+    expect(calls).toEqual([]);
+  }
 
   // 3. Default policy allows agent_screen for verified control-tier peer and ignores spoofed body.agent.
   const caps = await sendRpc({ route: "GET /capabilities" });

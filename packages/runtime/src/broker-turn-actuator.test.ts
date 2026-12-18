@@ -76,6 +76,40 @@ describe("broker turn actuator", () => {
     expect(tracker.hasActive({ flightId: "flt-1" })).toBe(false);
   });
 
+  test("specific turns never widen to a shared session, endpoint, or a conflicting identifier", async () => {
+    const tracker = new ActiveTurnTracker();
+    const endpoint = makeEndpoint({ transport: "tmux" });
+    const surface = { endpointId: endpoint.id, sessionId: endpoint.sessionId };
+    const first = new AbortController();
+    const second = new AbortController();
+    const ids = { flightId: "f1", invocationId: "i1" };
+    tracker.register({ ...surface, ...ids, controller: first, pid: 424242 });
+    const actions: string[] = [];
+    const deps: BrokerTurnActuatorDeps = {
+      tracker,
+      readRegistry: async () => ({}),
+      sendTmuxCtrlC: async () => { actions.push("interrupt"); return true; },
+      sendTmuxSteer: async (_, prompt) => { actions.push(prompt); },
+    };
+    for (const options of [{ flightId: "other" }, { invocationId: "other" }, { ...ids, invocationId: "other" }]) {
+      expect(tracker.hasActive({ ...surface, ...options })).toBe(false);
+      expect(tracker.pidsMatching({ ...surface, ...options })).toEqual([]);
+      expect(await interruptEndpointTurn(endpoint, options, deps)).toMatchObject({ acted: false, reason: "no_active_turn" });
+      expect(await steerEndpointTurn(endpoint, "stale", options, deps)).toMatchObject({ acted: false, reason: "no_active_turn" });
+    }
+    expect(first.signal.aborted).toBe(false);
+    expect((await steerEndpointTurn(endpoint, "exact", ids, deps)).acted).toBe(true);
+    tracker.register({ ...surface, flightId: "f2", invocationId: "i2", controller: second, pid: 424243 });
+    expect(tracker.pidsMatching({ ...surface, invocationId: "i2" })).toEqual([424243]);
+    expect((await steerEndpointTurn(endpoint, "ambiguous", ids, deps)).acted).toBe(false);
+    expect((await interruptEndpointTurn(endpoint, { flightId: "f1" }, deps)).method).toBe("abort_controller");
+    expect(first.signal.aborted).toBe(true);
+    expect(second.signal.aborted).toBe(false);
+    expect(actions).toEqual(["exact"]);
+    expect(tracker.abortMatching({ sessionId: endpoint.sessionId }).aborted).toBe(true);
+    expect(second.signal.aborted).toBe(true);
+  });
+
   test("Rung 1: codex_app_server interrupts and steers card-backed and cardless endpoints", async () => {
     const interrupted: Array<{ agentName: string; sessionId: string; runtimeDirectory: string }> = [];
     const steered: Array<{ agentName: string; sessionId: string; prompt: string }> = [];
@@ -329,8 +363,8 @@ describe("broker turn actuator", () => {
     const baseDeps: BrokerTurnActuatorDeps = {
       readRegistry: async () => ({}),
       isCodexAlive: () => false,
-      sleep: async () => {},
-      forceWaitMs: 0,
+      verifyProcess: async () => "verified-child",
+      sleep: async (ms) => { expect(ms).toBe(250); },
       signalProcess: (pid, signal) => {
         signals.push({ pid, signal });
       },
@@ -355,7 +389,6 @@ describe("broker turn actuator", () => {
     });
     expect(signals).toEqual([
       { pid: 424242, signal: "SIGINT" },
-      { pid: 424242, signal: 0 },
       { pid: 424242, signal: "SIGTERM" },
     ]);
 
@@ -371,6 +404,28 @@ describe("broker turn actuator", () => {
     expect(signals).toEqual([]);
   });
 
+  test("PID fallback skips unverified targets and never escalates after exit or PID reuse", async () => {
+    const endpoint = makeEndpoint({ metadata: { processId: "424242" } });
+    for (const identities of [[null], ["child", null], ["child", "replacement"], ["child", "error"], ["error"]]) {
+      const expected = identities[0] === "child" ? ["SIGINT"] : [];
+      const signals: Array<NodeJS.Signals | 0> = [];
+      const result = await interruptEndpointTurn(endpoint, { force: true }, {
+        readRegistry: async () => ({}),
+        isCodexAlive: () => false,
+        verifyProcess: async () => {
+          const identity = identities.shift();
+          if (identity === "error") throw new Error("probe failed");
+          return identity ?? null;
+        },
+        sleep: async () => {},
+        signalProcess: (_, signal) => { signals.push(signal); },
+      });
+      expect(identities).toEqual([]);
+      expect(signals).toEqual(expected);
+      expect(result.method).toBe(expected.length ? "process:sigint" : null);
+    }
+  });
+
   test("Rung 3: in-place UI fallback respects computerPolicy and reports ui:escape / ui:steer", async () => {
     const inPlaceEndpoint = makeEndpoint({
       id: "ep-in-place",
@@ -379,17 +434,21 @@ describe("broker turn actuator", () => {
       metadata: { flatDispatch: true, nativeSessionId: "claude-native-99" },
     });
 
-    const denied = await interruptEndpointTurn(inPlaceEndpoint, {}, {
-      readRegistry: async () => ({}),
-      isClaudeAlive: () => false,
-      isUiFallbackAllowed: () => false,
-    });
-    expect(denied).toMatchObject({
-      ok: false,
-      acted: false,
-      method: null,
-      reason: "ui_policy_denied",
-    });
+    for (const isUiFallbackAllowed of [undefined, () => false]) {
+      let calls = 0;
+      const ui = async () => { calls++; return { ok: true }; };
+      const deps = {
+        readRegistry: async () => ({}),
+        isClaudeAlive: () => false,
+        isUiFallbackAllowed,
+        interruptInPlaceSession: ui,
+        steerInPlaceSession: ui,
+      };
+      const denied = { ok: false, acted: false, method: null, reason: "ui_policy_denied" };
+      expect(await interruptEndpointTurn(inPlaceEndpoint, {}, deps)).toMatchObject(denied);
+      expect(await steerEndpointTurn(inPlaceEndpoint, "stop", {}, deps)).toMatchObject(denied);
+      expect(calls).toBe(0);
+    }
 
     const escaped = await interruptEndpointTurn(inPlaceEndpoint, {}, {
       readRegistry: async () => ({}),

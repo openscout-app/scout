@@ -1,4 +1,4 @@
-import type { ControlEvent } from "@openscout/protocol";
+import { cloneDefaultComputerPolicy, type ControlEvent } from "@openscout/protocol";
 import { SQLiteControlPlaneStore } from "./sqlite-store.js";
 import { normalizeBrokerJournalEntries, type BrokerDurableStoreLike, type BrokerJournalEntry } from "./broker-mutations.js";
 import { OperatorHubStore } from "./operator-hub.js";
@@ -4416,6 +4416,7 @@ describe("mesh orchestration parity routes", () => {
 
   test("POST /v1/hosts/computer/rpc proxies to a trusted peer's POST /v1/mesh/computer/rpc with policy and allowlist enforcement", async () => {
     const remoteComputer = createHostAgentComputer({
+      policy: cloneDefaultComputerPolicy,
       call: async (method) => method === "ping"
         ? { ok: true, result: { methods: "drive.begin,drive.status,drive.release,windows.order,pointer.click" } }
         : { ok: true, result: { windows: JSON.stringify([{ windowId: 42, bundleId: "com.apple.Safari" }]) } },
