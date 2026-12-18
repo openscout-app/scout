@@ -10,6 +10,7 @@ import type { SessionReply } from "./reply.js";
 
 const SESSION = "0199aaaa-bbbb-7ccc-8ddd-eeeeffff0000";
 const PLACE = { via: "herdr", location: "Herdr work · w1:p2" } as const;
+const TERMINAL_RECEIPT = { ...PLACE, surface: "terminal", method: "herdr", ladderAttempted: ["terminal"] };
 const live = (activity: "idle" | "busy" | "blocked" | "composing" | "unknown"): InPlaceProbe => ({ live: true, ...PLACE, activity });
 const typedOk: InPlaceDelivery = { ok: true, ...PLACE };
 
@@ -60,7 +61,7 @@ function harness(script: {
       // As the real delivery does: once every check passed, before the first keystroke.
       if (result.ok || (result.code === "in_place_failed" && result.nothingSent !== true)) {
         try {
-          await beforeKeystroke?.(PLACE);
+          await beforeKeystroke?.(result);
         } catch (error) {
           return { ok: false, code: "in_place_failed", ...PLACE, nothingSent: true, detail: String(error) };
         }
@@ -151,7 +152,7 @@ describe("inPlaceSessionForEndpoint", () => {
 describe("invokeSessionInPlace", () => {
   test("an idle session takes the ask at once and its transcript answer is the reply", async () => {
     const session = harness({ probes: [live("idle")], replies: [{ state: "pending", accepted: true }, { state: "answered", text: "It passes." }] });
-    expect(await session.run()).toEqual({ output: "It passes.", delivery: { ...PLACE, heldMs: 0, replySource: "transcript" } });
+    expect(await session.run()).toEqual({ output: "It passes.", delivery: { ...TERMINAL_RECEIPT, heldMs: 0, replySource: "transcript" } });
     expect(session.typed).toEqual(["the ask\n\nScout task inv-1"]);
     expect(session.progress).toEqual(["Delivered to app:0199aaaa in Herdr work · w1:p2. Waiting for its reply."]);
   });
@@ -163,7 +164,7 @@ describe("invokeSessionInPlace", () => {
       deliveries: [{ ok: true, ...CHANNEL }],
       explicit: [null, "Built clean."],
     });
-    expect(await session.run()).toEqual({ output: "Built clean.", delivery: { ...CHANNEL, heldMs: 0, replySource: "scout_reply" } });
+    expect(await session.run()).toEqual({ output: "Built clean.", delivery: { ...CHANNEL, surface: "protocol", method: "claude-channel", ladderAttempted: ["protocol"], heldMs: 0, replySource: "scout_reply" } });
     expect(session.typed).toEqual(["the ask, reply with scout reply. Scout task inv-1"]);
     expect(session.readFrom).toEqual([]);
   });
@@ -395,6 +396,19 @@ describe("invokeSessionInPlace", () => {
     expect(session.typed).toEqual(["the ask, reply with scout reply. Scout task inv-1"]);
   });
 
+  test("a desktop composer retains line breaks and reports GUI delivery", async () => {
+    const desktop = { via: "scout-computer", location: "the Claude desktop app" } as const;
+    const session = harness({
+      probes: [{ live: true, ...desktop, activity: "idle" }],
+      deliveries: [{ ok: true, ...desktop }],
+      replies: [{ state: "answered", text: "done" }],
+    });
+    expect((await session.run())?.delivery).toMatchObject({
+      surface: "gui", method: "scout-computer", ladderAttempted: ["gui"],
+    });
+    expect(session.typed).toEqual(["the ask\n\nScout task inv-1"]);
+  });
+
   test("a plain terminal gets the ask on one line", async () => {
     const tty = { via: "scout-computer", location: "terminal ttys004" } as const;
     const session = harness({
@@ -408,7 +422,7 @@ describe("invokeSessionInPlace", () => {
 
   test("a message that expects no reply returns as soon as it is typed", async () => {
     const session = harness({ probes: [live("idle")], input: { wake: true } });
-    expect(await session.run()).toEqual({ output: "", delivery: { ...PLACE, heldMs: 0, replySource: "none" } });
+    expect(await session.run()).toEqual({ output: "", delivery: { ...TERMINAL_RECEIPT, heldMs: 0, replySource: "none" } });
     expect(session.typed).toHaveLength(1);
   });
 
@@ -526,7 +540,7 @@ describe("a delivery picked up after the runtime restarted", () => {
       probes: [live("busy"), live("idle")],
       replies: [{ state: "answered", text: "Done." }],
     });
-    expect(await session.run()).toEqual({ output: "Done.", delivery: { ...PLACE, heldMs: 62_000, replySource: "transcript" } });
+    expect(await session.run()).toEqual({ output: "Done.", delivery: { ...TERMINAL_RECEIPT, heldMs: 62_000, replySource: "transcript" } });
     expect(session.typed).toHaveLength(1);
     expect(session.events).toEqual(["typing", "keystroke", "typed"]);
     // The hold is reported again: the restart replaced the task's summary.
@@ -553,7 +567,7 @@ describe("a delivery picked up after the runtime restarted", () => {
       probes: [live("idle")],
       replies: [{ state: "pending", accepted: true }, { state: "answered", text: "It passes." }],
     });
-    expect(await session.run()).toEqual({ output: "It passes.", delivery: { ...PLACE, heldMs: 4_000, replySource: "transcript" } });
+    expect(await session.run()).toEqual({ output: "It passes.", delivery: { ...TERMINAL_RECEIPT, heldMs: 4_000, replySource: "transcript" } });
     expect(session.typed).toEqual([]);
     expect(session.probeCount()).toBe(0);
     expect(session.readFrom).toEqual([777]);
@@ -637,7 +651,7 @@ describe("a delivery picked up after the runtime restarted", () => {
 
   test("a message that expects no reply is done once typed, and is refused when the keystroke was interrupted", async () => {
     const done = harness({ checkpoint: typedAt("typed"), clock: 61_000, probes: [live("idle")], input: { wake: true } });
-    expect(await done.run()).toEqual({ output: "", delivery: { ...PLACE, heldMs: 4_000, replySource: "none" } });
+    expect(await done.run()).toEqual({ output: "", delivery: { ...TERMINAL_RECEIPT, heldMs: 4_000, replySource: "none" } });
     expect(done.typed).toEqual([]);
 
     const interrupted = harness({ checkpoint: typedAt("typing"), clock: 61_000, probes: [live("idle")], input: { wake: true } });

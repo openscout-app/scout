@@ -13,10 +13,12 @@ export function parseLogin([harness, ...args]: string[]) {
   let host: string | undefined;
   let email: string | undefined;
   let mode: string | undefined;
+  let force = false;
   let noOpen = false;
   while (args.length) {
     const flag = args.shift()!;
     if (flag === "--no-open") noOpen = true;
+    else if (flag === "--force") force = true;
     else if (flag === "--json") continue;
     else if (flag === "--on" || (flag === "--email" && harness === "claude")) {
       const value = args.shift()?.trim();
@@ -27,7 +29,7 @@ export function parseLogin([harness, ...args]: string[]) {
       mode = flag.slice(2);
     } else throw new ScoutCliError("Invalid or conflicting provider login options");
   }
-  return { command: "login" as const, harness, host, email, mode, noOpen };
+  return { command: "login" as const, harness, host, email, mode, noOpen, force };
 }
 
 type Login = { id: string; status: string; verificationUrl?: string; userCode?: string };
@@ -95,7 +97,7 @@ export async function runLogin(context: ScoutCommandContext, options: ReturnType
   process.once("SIGINT", interrupt);
   process.once("SIGTERM", interrupt);
   try {
-    let login = await call("start", { host, harness, email, ...(mode ? { [mode]: true } : {}) });
+    let login = await call("start", { host, harness, email, ...(options.force ? { force: true } : {}), ...(mode ? { [mode]: true } : {}) });
     const id = login.id;
     if (!/^[a-f0-9-]{36}$/.test(id)) throw new ScoutCliError("Invalid login response");
     active = id;
@@ -123,6 +125,11 @@ export async function runLogin(context: ScoutCommandContext, options: ReturnType
     active = undefined;
     if (login.status !== "completed") throw new ScoutCliError(harness + " login " + login.status);
     context.output.writeValue({ harness, host, id, status: login.status }, () => harness + " login completed");
+  } catch (error) {
+    if (error instanceof Error && "code" in error && error.code === "already_signed_in") {
+      throw new ScoutCliError("already_signed_in: use --force only to replace the existing login");
+    }
+    throw error;
   } finally {
     listener?.close();
     process.removeListener("SIGINT", interrupt);

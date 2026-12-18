@@ -19,7 +19,8 @@ Usage:
   scout computer policy [show|check|allow|deny|remove|reset] [--json]
   scout computer doctor [--strict] [--json]
   scout computer drive status [--on <host>] [--json]
-  scout computer drive begin --task <text> --targets <id,id,...> [--tiers read|act|read,act] [--screen agent|live]
+  scout computer drive wait --lease-id <id> [--drive-token <token>] [--timeout <seconds>] [--on <host>] [--json]
+  scout computer drive begin [--wait [--timeout <seconds>]] --task <text> --targets <id,id,...> [--tiers read|act|read,act] [--screen agent|live]
                              [--agent <name>] [--mode background|attention]
                              [--join-screen <id> --join-role watch|act] [--on <host>] [--json]
   scout computer drive note <line> --lease-id <id> [--drive-token <token>] [--on <host>] [--json]
@@ -112,7 +113,7 @@ const REMOVED_FLAGS: Readonly<Record<string, string>> = {
   input: "--input is not taken: ocr reads an app's window. Name the app with --bundle-id or --pid.",
 };
 
-const BOOLEAN_FLAGS = new Set(["launch", "full", "no-pip", "pip"]);
+const BOOLEAN_FLAGS = new Set(["wait", "launch", "full", "no-pip", "pip"]);
 
 function parseArgs(args: string[]) {
   const positional: string[] = [];
@@ -262,7 +263,17 @@ async function runComputerCommandWith(
       return;
     }
     let receipt;
-    if (action === "begin") {
+    const timeoutMs = flags.timeout === undefined ? undefined : Number(strFlag(flags, "timeout")) * 1000;
+    if (timeoutMs !== undefined && (!Number.isFinite(timeoutMs) || timeoutMs <= 0)) {
+      throw new ScoutCliError("--timeout must be positive seconds");
+    }
+    const wait = client.driveWait?.bind(client);
+    if ((action === "wait" || flags.wait) && !wait) throw new ScoutCliError("This runtime does not support drive wait");
+    if (action === "wait") {
+      const leaseId = strFlag(flags, "lease-id");
+      if (!leaseId) throw new ScoutCliError("scout computer drive wait requires --lease-id <id>");
+      receipt = await wait!({ leaseId, driveToken: driveToken(flags), timeoutMs });
+    } else if (action === "begin") {
       const task = strFlag(flags, "task") ?? positional.join(" ");
       if (!task) throw new ScoutCliError("scout computer drive begin requires --task <text>");
       const mode = strFlag(flags, "mode");
@@ -286,6 +297,12 @@ async function runComputerCommandWith(
         agent: strFlag(flags, "agent"),
         mode: mode === "attention" ? "attention" : "background",
       });
+      const data = receipt.data as Record<string, unknown> | undefined;
+      if (flags.wait && receipt.ok && receipt.leaseId && data?.consent !== "active") {
+        const token = data?.driveToken;
+        const waited = await wait!({ leaseId: receipt.leaseId, driveToken: typeof token === "string" ? token : undefined, timeoutMs });
+        receipt = { ...receipt, ...waited, action: receipt.action, data: { ...data, ...waited.data as Record<string, unknown> } };
+      }
     } else if (action === "release") {
       const leaseId = strFlag(flags, "lease-id") ?? positional[0];
       if (!leaseId) throw new ScoutCliError("scout computer drive release requires --lease-id <id>");
@@ -300,7 +317,7 @@ async function runComputerCommandWith(
       if (!line) throw new ScoutCliError("scout computer drive note requires a status line");
       receipt = await client.driveNote({ line, leaseId: strFlag(flags, "lease-id"), ...(driveToken(flags) ? { driveToken: driveToken(flags) } : {}) });
     } else {
-      throw new ScoutCliError(`unknown drive subcommand: ${action} (try: status|begin|note|release)`);
+      throw new ScoutCliError(`unknown drive subcommand: ${action} (try: status|begin|wait|note|release)`);
     }
     if (context.output.mode === "json") {
       context.output.writeValue(receipt, () => "");
@@ -320,6 +337,10 @@ async function runComputerCommandWith(
         `${receipt.action}: ok${receipt.leaseId ? ` · ${receipt.leaseId}` : ""}${trimmed ? " · trimmed to 200 characters" : ""}${begun}`,
       );
     } else {
+      const token = (receipt.data as { driveToken?: unknown } | undefined)?.driveToken;
+      if (action === "begin" && typeof token === "string") {
+        context.output.writeText(`lease: ${receipt.leaseId}\ndrive token: ${token}`);
+      }
       throw new ScoutCliError(receipt.error ?? `computer drive ${action} failed`);
     }
     return;

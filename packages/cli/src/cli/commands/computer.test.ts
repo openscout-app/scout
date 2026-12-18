@@ -298,6 +298,21 @@ describe("scout computer CLI", () => {
     expect(help.lines[0]).not.toMatch(/broker/i);
   });
 
+  test("wait and begin --wait poll the selected lease and retain the issued token", async () => {
+    const { client, calls } = stubClient();
+    client.driveBegin = async () => ({ source: "scout-computer", ok: true, action: "drive_begin", leaseId: "l", at: 1, data: { consent: "pending", driveToken: "example" } });
+    client.driveWait = async args => {
+      calls.push({ method: "driveWait", args });
+      return { source: "scout-computer", ok: true, action: "drive_wait", leaseId: "l", at: 2, data: { consent: "active" } };
+    };
+    const json = makeContext("json");
+    for (const args of [["begin", "--task", "t", "--targets", "app", "--wait"], ["wait", "--lease-id", "l", "--drive-token", "example"]]) {
+      await runComputerCommand(json.context, ["drive", ...args, "--timeout", "2"], client);
+      expect(calls.pop()?.args).toEqual({ leaseId: "l", driveToken: "example", timeoutMs: 2000 });
+    }
+    expect(JSON.parse(json.lines[0]).data).toMatchObject({ consent: "active", driveToken: "example" });
+  });
+
   test("drive begin prints the drive token once, and later commands pass it from --drive-token or SCOUT_DRIVE_TOKEN", async () => {
     const { client, calls } = stubClient();
     const token = "tok-BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB";

@@ -159,6 +159,23 @@ export function composerKeystrokes(body: string): Array<{ text: string } | { lin
   return steps;
 }
 
+// composer.focus is an exact-match oracle, not a composer read. Only try
+// complete renderings; never search for a substring or remove arbitrary punctuation.
+function composerRenderings(body: string): string[] {
+  const lines = body.replace(/\r\n?/gu, "\n").replace(/\t/gu, "  ");
+  const plain = lines.replace(/\*\*([^*\n]+)\*\*/gu, "$1").replace(/`([^`\n]+)`/gu, "$1");
+  const variants = new Set([body]);
+  for (const text of [lines, plain]) {
+    for (const marker of ["$&", "• ", ""]) {
+      const rendered = text.replace(/^[ \t]*[-*+][ \t]+(?=\S)/gmu, marker);
+      variants.add(rendered);
+      variants.add(rendered.split("\n").map(line => line.trim()).filter(Boolean).join("\n"));
+      variants.add(rendered.trim().replace(/\s+/gu, " "));
+    }
+  }
+  return [...variants].filter(text => text.trim());
+}
+
 async function openClaudeLink(url: string): Promise<void> {
   // `-g` leaves the app where it is; `-u` keeps `open` a plain URL open.
   await execSystemFile("open", ["-g", "-u", url], { timeoutMs: 5_000 });
@@ -203,6 +220,7 @@ export async function deliverToClaudeDesktop(
   let lease: { leaseId: string; leaseSecret: string } | null = null;
   let outcome: "done" | "failed" | "cancelled" = "cancelled";
   let sent = false;
+  let verified: string | undefined;
   try {
     const begun = await connection.call("drive.begin", {
       task: `Send a Scout message to the Claude session "${title}"`,
@@ -264,12 +282,21 @@ export async function deliverToClaudeDesktop(
     await sleep(300);
 
     // 3. Exactly one element holds exactly the words: no draft beside them, no key lost.
-    const anchored = await (deps.computerAgentCall ?? callComputerAgent)(
-      "composer.focus", { bundleId: CLAUDE_APP_BUNDLE_ID, text: body }, { timeoutMs: 15_000 },
-    );
-    if (!anchored.ok && anchored.error !== FOCUS_UNREADABLE) {
+    let failure: string | undefined;
+    for (const text of composerRenderings(body)) {
+      const anchored = await (deps.computerAgentCall ?? callComputerAgent)(
+        "composer.focus", { bundleId: CLAUDE_APP_BUNDLE_ID, text }, { timeoutMs: 15_000 },
+      );
+      if (anchored.ok || anchored.error === FOCUS_UNREADABLE) {
+        verified = text;
+        break;
+      }
+      failure = anchored.error;
+      if (failure !== "No text element holds that text.") break;
+    }
+    if (!verified) {
       throw new ClaudeDesktopDeliveryError(
-        `The Claude composer doesn't hold exactly the message (${anchored.error ?? "no reason given"}). It may have held unsent text, or a key was lost. The words may be in the composer; nothing was sent.`,
+        `The Claude composer doesn't hold exactly the message (${failure ?? "no reason given"}). It may have held unsent text, or a key was lost. The words may be in the composer; nothing was sent.`,
         true,
       );
     }
@@ -295,6 +322,7 @@ export async function deliverToClaudeDesktop(
     transcriptPath,
     afterByteOffset: offset,
     expectedBody: body,
+    alternateBody: verified,
     adapterType: "claude-code",
     timeoutMs: deps.transcriptConfirmMs ?? TRANSCRIPT_CONFIRM_MS,
   });

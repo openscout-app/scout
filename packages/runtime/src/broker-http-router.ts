@@ -5001,9 +5001,10 @@ export function createBrokerHttpRouter(
       const body = method === "POST" ? await readRequestBody<Record<string, unknown>>(request, { maxBytes: 8192 }) : {};
       if (!body || typeof body !== "object" || Array.isArray(body)) throw new TypeError();
       // Do not proxy arbitrary fields or credential payloads across the mesh.
-      const allowed = action === "start" ? ["host", "harness", "console", "claudeai", "sso", "email"]
+      const allowed = action === "start" ? ["host", "harness", "console", "claudeai", "sso", "email", "force"]
         : action === "callback" ? ["host", "code", "state"] : ["host"];
       if (Object.keys(body).some(key => !allowed.includes(key))) throw new TypeError();
+      if (body.force !== undefined && typeof body.force !== "boolean") throw new TypeError();
       if (action === "start" && body.harness !== "claude" && body.harness !== "codex") throw new TypeError();
       if (action === "callback" && (typeof body.code !== "string" || typeof body.state !== "string")) throw new TypeError();
       const host = method === "GET" ? url.searchParams.get("host") ?? undefined : body.host;
@@ -5021,12 +5022,13 @@ export function createBrokerHttpRouter(
       }
       const login = deps.harnessLogin;
       if (!login) { json(response, 503, { error: "login_unavailable" }); return; }
-      const result = action === "start" ? login.start(body)
+      const result = action === "start" ? await login.start(body)
         : action === "status" ? login.status(id)
         : action === "cancel" ? login.cancel(id) : await login.deliverCallback(id, body);
       json(response, 200, result);
     } catch (error) {
       if (error instanceof TypeError || error instanceof SyntaxError) json(response, 400, { error: "invalid_login_request" });
+      else if (error instanceof Error && "code" in error && error.code === "already_signed_in") json(response, 409, { error: "already_signed_in" });
       else json(response, 409, { error: "login_conflict" });
     }
   }

@@ -15,18 +15,30 @@ test("login scopes options and validates callback destination and state", () => 
   expect(parseCallback(target + "/other?code=a&state=s", target, "s")).toBeNull();
 });
 
+test("an existing login reports the override without cancelling anything", async () => {
+  const calls: string[] = [];
+  await expect(runProvidersCommand(createScoutCommandContext({ isTty: false }), ["login", "codex"], {
+    loginRequest: async (path, body) => {
+      calls.push(path);
+      expect(body).not.toHaveProperty("force");
+      throw Object.assign(new Error("conflict"), { code: "already_signed_in" });
+    },
+  })).rejects.toThrow("already_signed_in: use --force");
+  expect(calls).toEqual(["start"]);
+});
+
 test("remote device login prints a challenge and polls the same host", async () => {
   const id = crypto.randomUUID();
   const calls: unknown[] = [], output: string[] = [], prompts: string[] = [];
   const context = createScoutCommandContext({ isTty: false, stdout: s => output.push(s), stderr: s => prompts.push(s), outputMode: "json" });
-  await runProvidersCommand(context, ["login", "codex", "--on", "worker"], {
+  await runProvidersCommand(context, ["login", "codex", "--on", "worker", "--force"], {
     loginRequest: async (path, body) => {
       calls.push([path, body]);
       return path === "start" ? { id, status: "awaiting_user", verificationUrl: "https://auth.openai.com/codex/device", userCode: "ABCD-EFGH" }
         : { id, status: "completed" };
     },
   });
-  expect(calls).toEqual([["start", { harness: "codex", host: "worker", email: undefined }], [id + "?host=worker", undefined]]);
+  expect(calls).toEqual([["start", { harness: "codex", host: "worker", email: undefined, force: true }], [id + "?host=worker", undefined]]);
   expect(prompts[0]).toContain("ABCD-EFGH");
   expect(JSON.parse(output[0])).toMatchObject({ status: "completed" });
 });
