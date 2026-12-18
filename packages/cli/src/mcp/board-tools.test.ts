@@ -322,7 +322,7 @@ test("lean+tasks compositions expose board_read, the board HTML resource, and ap
   await Promise.all([leanServer.connect(a), leanClient.connect(b)]);
   try {
     const leanNames = (await leanClient.listTools()).tools.map(tool => tool.name).sort();
-    expect(leanNames).toEqual(["ask", "query", "reply", "show", "wait"]);
+    expect(leanNames).toEqual(["ask", "execute", "query", "reply", "show", "wait"]);
   } finally {
     await leanClient.close();
     await leanServer.close();
@@ -340,7 +340,7 @@ test("Codex keeps lean handoffs while the directory exposes only the local revie
     await withClient(server, async client => {
       const names = (await client.listTools()).tools.map(t => t.name).sort();
       const daily = describeLocalMcpProfile("codex", {}).tools;
-      const optional = ["query", "ask", "reply", "wait"];
+      const optional = ["query", "ask", "reply", "wait", "execute"];
       for (const name of optional) expect(names.includes(name)).toBe(!directory);
       expect(names).toEqual(directory ? daily.filter(name => !optional.includes(name)) : daily);
       expect((await client.listResources()).resources.map(r => r.uri).sort()).toEqual([

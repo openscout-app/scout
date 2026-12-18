@@ -402,10 +402,14 @@ function parseNaturalLanguageAskTarget(
 }
 
 function parseRuntimeProfileFlag(value: string): string {
-  const profile = normalizeReservedRuntimeProfileId(value);
+  const reserved = normalizeReservedRuntimeProfileId(value);
+  if (reserved) return reserved;
+  // A user profile (added with `scout execute profiles.add`). The runtime owns the
+  // list and answers `unknown runtime profile` for a name it does not know.
+  const profile = normalizeAgentSelectorSegment(value);
   if (!profile) {
     throw new ScoutCliError(
-      `unknown runtime profile: ${value}; expected ${SCOUT_RESERVED_RUNTIME_PROFILE_IDS.join(", ")}`,
+      `invalid runtime profile: ${value}; expected ${SCOUT_RESERVED_RUNTIME_PROFILE_IDS.join(", ")} or a user profile name`,
     );
   }
   return profile;

@@ -957,19 +957,10 @@
           "minLength": 1
         },
         "profile": {
-          "description": "Runtime preset base.",
+          "description": "Launch profile: antigravity, carbon, neon, fable, kimi, grok, opus, oc, opencode, or a user profile added with execute profiles.add.",
           "type": "string",
-          "enum": [
-            "antigravity",
-            "carbon",
-            "neon",
-            "fable",
-            "kimi",
-            "grok",
-            "opus",
-            "oc",
-            "opencode"
-          ]
+          "minLength": 1,
+          "maxLength": 64
         },
         "harness": {
           "type": "string",

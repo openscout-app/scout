@@ -29,6 +29,8 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BrokerRequestReceipts, canonicalRequest } from "./broker-request-receipts.js";
+import { ExecuteRegistry } from "./execute-operations.js";
+import { createProfileExecuteOperations } from "./execute-profile-operations.js";
 import { BrokerIntegrationSetupService } from "./broker-integration-setup.js";
 import { ChatQuestionError } from "./chat-question-transition.js";
 import { clearOperatorTitle, markOperatorTitled } from "./conversation-title.js";
@@ -4153,6 +4155,70 @@ describe("conversation threading route", () => {
     const harness = createHarness({ setConversationThreading: async () => null });
     expect((await requestRouter(harness, "POST", "/v1/conversations/dm-1/threading", { body: {} })).response.status).toBe(400);
     expect((await requestRouter(harness, "POST", "/v1/conversations/dm-1/threading", { body: { threading: null } })).response.status).toBe(404);
+  });
+});
+
+describe("execute route", () => {
+  test("lists, runs, dry-runs and replays operations for local callers only", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "scout-exec-route-"));
+    try {
+      let config: Record<string, unknown> = {};
+      let saves = 0;
+      const harness = createHarness({
+        requestReceipts: new BrokerRequestReceipts(join(directory, "receipts")),
+        executeRegistry: new ExecuteRegistry(createProfileExecuteOperations({
+          load: () => structuredClone(config),
+          save: (next) => { config = structuredClone(next) as Record<string, unknown>; saves++; },
+        })),
+      });
+      const local = { transport: "unix-socket" } as const;
+
+      const catalog = await requestRouter(harness, "GET", "/v1/execute", { transportContext: local });
+      expect(catalog.response.status).toBe(200);
+      expect((catalog.body as { operations: Array<{ op: string }> }).operations.map((entry) => entry.op)).toEqual(["profiles.add", "profiles.remove"]);
+
+      for (const transportContext of [
+        { transport: "remote" } as const,
+        { transport: "loopback", guest: true } as const,
+        { transport: "loopback", scoped: true } as const,
+        { transport: "remote", peer: { keyId: "k", tier: "control" } } as const,
+      ]) {
+        expect((await requestRouter(harness, "GET", "/v1/execute", { transportContext })).response.status).toBe(403);
+        expect((await requestRouter(harness, "POST", "/v1/execute", { transportContext, body: { op: "profiles.add", args: { id: "x-bot", runtime: "codex" } } })).response.status).toBe(403);
+      }
+      expect((await requestRouter(harness, "POST", "/v1/execute", { transportContext: local, headers: { origin: "https://example.test" }, body: { op: "profiles.add", args: { id: "x-bot", runtime: "codex" } } })).response.status).toBe(403);
+      expect(saves).toBe(0);
+
+      // Writes need a named caller, as every other attributed route does.
+      const anonymous = await requestRouter(harness, "POST", "/v1/execute", { transportContext: local, body: { op: "profiles.add", args: { id: "x-bot", runtime: "codex" } } });
+      expect(anonymous.response.status).toBe(403);
+      expect(anonymous.body).toMatchObject({ ok: false, error: "sender_unverified" });
+
+      const dry = await requestRouter(harness, "POST", "/v1/execute", { transportContext: local, body: { op: "profiles.add", args: { id: "review-bot", runtime: "claude/opus" }, dryRun: true, requestId: "k1", requesterId: "worker.main" } });
+      expect(dry.body).toMatchObject({ ok: true, dryRun: true, preview: { action: "add", id: "review-bot" } });
+      expect(saves).toBe(0);
+
+      const add = { op: "profiles.add", args: { id: "review-bot", runtime: "claude/opus" }, requestId: "k1", requesterId: "worker.main" };
+      const first = await requestRouter(harness, "POST", "/v1/execute", { transportContext: local, body: add });
+      expect(first.response.status).toBe(200);
+      expect(first.body).toMatchObject({ ok: true, dryRun: false, result: { action: "add", after: { id: "review-bot", runtime: "claude/opus" } } });
+      // The same key and content replay the first outcome instead of answering "already exists".
+      const replay = await requestRouter(harness, "POST", "/v1/execute", { transportContext: local, body: add });
+      expect(replay.body).toEqual(first.body);
+      expect(saves).toBe(1);
+      expect(config).toEqual({ runtimePresets: [{ id: "review-bot", runtime: "claude/opus" }] });
+
+      const conflict = await requestRouter(harness, "POST", "/v1/execute", { transportContext: local, body: { op: "profiles.add", args: { id: "review-bot", runtime: "codex" }, requesterId: "worker.main" } });
+      expect(conflict.response.status).toBe(409);
+      expect(conflict.body).toMatchObject({ ok: false, error: "conflict", field: "id" });
+
+      const unknown = await requestRouter(harness, "POST", "/v1/execute", { transportContext: local, body: { op: "profiles.ad", requesterId: "worker.main" } });
+      expect(unknown.response.status).toBe(404);
+      expect(unknown.body).toMatchObject({ ok: false, error: "unknown_operation" });
+      expect((await requestRouter(harness, "POST", "/v1/execute", { transportContext: local, body: { op: "profiles.add", extra: true, requesterId: "worker.main" } })).response.status).toBe(400);
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
   });
 });
 
