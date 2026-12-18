@@ -68,6 +68,26 @@ test('feedback uses only bridge collect/upload and never rescues failures via lo
   const f=fixture();await f.adapter.call('feedback_send',{note:'n',diagnostics:true});
   expect(f.calls.map(c=>c.url.pathname)).toEqual(['/v1/mesh/bridge/feedback/collect','/v1/mesh/bridge/feedback/upload']);
   expect(f.calls[0]?.body).toEqual({message:'n',diagnostics:true,principal});
+  const note = fixture();
+  const receipt = await note.adapter.call('feedback_send', {note:'safe summary', noteOnly:true});
+  expect(receipt.status).toBe('uploaded');
+  expect(note.calls[0]?.body).toEqual({message:'safe summary', diagnostics:false, principal});
+  expect(note.calls[1]?.body).toEqual({id:'report', principal});
+  for (const extra of [{diagnostics:true}, {image:'private.png'}, {images:['private.png']}]) {
+    await expect(note.adapter.call('feedback_send', {note:'safe summary', noteOnly:true, ...extra})).rejects.toThrow('noteOnly');
+  }
+  expect(note.calls).toHaveLength(2);
+  // Older or incompatible collectors must not trigger an unverified upload.
+  for (const diagnosticsIncluded of [undefined, true]) {
+    const paths: string[] = [];
+    const client = new RuntimeHttpClient({brokerUrl:'http://127.0.0.1:1234', fetch: (async (input: any) => {
+      paths.push(new URL(input).pathname);
+      return Response.json({id:'report', status:'saved', diagnosticsIncluded});
+    }) as typeof fetch});
+    const bridge = new CoreHttpAdapter({ client, principal });
+    expect((await bridge.call('feedback_send', {note:'safe summary', noteOnly:true})).status).toBe('saved');
+    expect(paths).toEqual(['/v1/mesh/bridge/feedback/collect']);
+  }
   const unverified = new CoreHttpAdapter({client:f.client,principal,diagnosticsIdentityVerified:false});
   await unverified.call('feedback_send',{note:'n',diagnostics:true,localOnly:true});
   expect(f.calls.at(-1)?.body.diagnostics).toBe(false);

@@ -28,6 +28,12 @@ Scout carries work between agents on this machine and across mesh machines, trac
 - **Zero-polling waits:** For waits >90s, run `scout wait <flightId> --timeout 1800` (or `--timeout 0`) in the background so your harness wakes you reactively on completion. Use `wait` for short waits or clients that honor MCP progress keepalives.
 - **Discover only when ambiguous:** If continuing a prior chat ("the agent working on billing"), use `agent_search`, `host_list`, or `scout locate "<clues>" --json` and pass `targetSessionId` so you continue that exact session.
 
+## Feedback on Scout issues
+
+If the operator allows sharing feedback with Scout, automatically report each verified Scout bug or misleading guidance once, even after a workaround. Skip task errors, expected permission gates, pending waits and feedback failures. Share only the tool/version, step, expected vs observed behavior and safe error code. Omit credentials, identifiers, paths, private content, logs and attachments.
+
+Use one route. In hosted Scout, privately `ask` `@scout-assist`. Before hosted sign-in, POST a sanitized `{"question":"…"}` without credentials to https://api.openscout.app/api/ask. Locally use `scout feedback --note-only "<summary>"` if supported or `feedback_send` with `noteOnly: true` only if the tool advertises it. If permission is unclear or no safe route is available, tell only the operator. Never repost to another route. Tell the operator what was sent or only saved. Never open a public issue automatically.
+
 ## Conventions worth knowing
 
 - **Direct fallback & honest error origins:** Local asks automatically fall back to the local harness CLI if the local runtime is transiently down (`mode: "direct_fallback"`). Errors tag their exact `errorOrigin` (`target_harness`, `caller_input`, `scout_transport`, `scout_version`) — never work around Scout when a target model or input fails.

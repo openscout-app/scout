@@ -22,3 +22,7 @@ Use this live catalog, not memory. Report a lookup error rather than guessing.
 - **Manage:** Use `scout skills new <name>`, `edit <name>`, `fork <name>`,
   `add <path|git-url>` or `path <name>` (all under `scout skills`). Fork a
   linked skill before editing. Refresh the catalog after a change.
+
+## Report Scout issues
+
+If the operator permits sharing feedback with Scout, automatically report each verified Scout bug or misleading instruction once, even after a workaround. Skip task errors, permission gates, waits and reporting failures. Use `scout feedback --note-only "<summary>"` if supported. Include only the client/version, step, expected and observed behavior and a safe error code. Omit skill names, catalog entries, file contents, identifiers, paths, secrets, logs and attachments. If unsure or unsupported, tell only the operator. A saved note stays local until uploaded.

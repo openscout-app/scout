@@ -107,3 +107,7 @@ editorial preferences. It never receives this user's inventory, credentials,
 credits or usage. Persist Scout configuration through supported commands/APIs;
 a private receipt can be saved if requested. A successful native login, merged
 source change, installed integration and running session are different results.
+
+## Feedback on Scout issues
+
+This workflow does not authorize sharing. If the operator separately permits sharing feedback with Scout, automatically report each verified Scout bug once, including one you worked around. Skip task errors, permission prompts, pending waits and reporting failures. Use `scout feedback --note-only "<summary>"` if supported or `feedback_send` with `noteOnly: true` if its schema allows it. Share only the tool/version, step, expected vs observed behavior and safe error code. Exclude inventory, account details, balances, credentials, identifiers, private content, logs and attachments. If unsupported or uncertain, tell only the operator.
