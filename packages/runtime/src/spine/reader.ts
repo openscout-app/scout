@@ -739,6 +739,18 @@ export class SpineReaderPool {
   }
 
   /**
+   * Covering-index lookup of conversation ids for an actor (`idx_member_actor_conv`)
+   * without paginating or JSON-parsing every member row.
+   */
+  listMemberConversationIds(actorId: string): string[] {
+    return this.withReadTx((db) =>
+      db.query<{ conversation_id: string }>(
+        "SELECT conversation_id FROM member WHERE actor_id = ?1",
+      ).all(actorId).map((row) => row.conversation_id),
+    );
+  }
+
+  /**
    * Batch primary-key lookup of `(last_message_at, message_count)` for a set of
    * conversation ids so `listMessages({ participantId })` can sort and prune
    * conversations strictly older than the global top-N cutoff.

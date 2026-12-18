@@ -6406,7 +6406,8 @@ export function createScoutMcpServer(options: {
   async function machineForQuery(query: string): Promise<ScoutMeshMachine | undefined> {
     const host = query.replace(/^@/, "").trim();
     if (!host || /\s/.test(host)) return undefined;
-    const load = deps.loadMeshOverview ?? ((machine?: string) => loadScoutMeshOverview(machine ? { machine } : {}));
+    const load = deps.loadMeshOverview
+      ?? ((machine?: string) => loadScoutMeshOverview(machine ? { machine, requireUnique: true, skipStale: true } : {}));
     try {
       const overview = await load(host);
       return overview.machines.length === 1 ? overview.machines[0] : undefined;
