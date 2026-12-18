@@ -56,6 +56,7 @@ import {
   ActiveTurnTracker,
   interruptEndpointTurn,
   isInterruptibleLocalEndpoint,
+  resolveRemoteFlightExecutionNodeId,
   steerEndpointTurn,
   type TurnActuationResult,
 } from "./broker-turn-actuator.js";
@@ -5484,20 +5485,42 @@ const workSweeps = routeAliasDatabase
   : undefined;
 
 function remoteFlightHomeNodeId(
-  invocation: InvocationRequest,
+  invocation: InvocationRequest | undefined,
   flight: FlightRecord,
 ): string | null {
   const snapshot = runtime.snapshot();
-  const taskHome = typeof invocation.metadata?.taskHomeNodeId === "string"
-    ? invocation.metadata.taskHomeNodeId.trim()
-    : "";
-  const home =
-    taskHome
-    || invocation.targetNodeId
-    || flightSessionTrace(flight).at(-1)?.nodeId
-    || snapshot.agents[invocation.targetAgentId]?.authorityNodeId
-    || null;
-  return home && home !== nodeId ? home : null;
+  return resolveRemoteFlightExecutionNodeId({
+    localNodeId: nodeId,
+    flight,
+    invocation,
+    traceNodeId: flightSessionTrace(flight).at(-1)?.nodeId,
+    agents: snapshot.agents,
+    endpoints: snapshot.endpoints,
+  });
+}
+
+function resolveCurrentFlightForActuation(
+  id: string,
+  invocationId?: string,
+): FlightRecord | undefined {
+  const direct = journal.getFlight(id) ?? runtime.flight(id);
+  const byInvocation = !direct
+    ? (journal.getCurrentFlightForInvocation(invocationId ?? id)
+      ?? runtime.flightForInvocation(invocationId ?? id))
+    : undefined;
+  const initial = direct ?? byInvocation;
+  if (!initial) return undefined;
+  let flight: FlightRecord = journal.getCurrentFlightForInvocation(initial.invocationId) ?? initial;
+  const seen = new Set<string>([flight.id]);
+  while (typeof flight.metadata?.supersededByFlightId === "string") {
+    const nextId: string = flight.metadata.supersededByFlightId.trim();
+    if (!nextId || seen.has(nextId)) break;
+    seen.add(nextId);
+    const next: FlightRecord | undefined = journal.getFlight(nextId) ?? runtime.flight(nextId);
+    if (!next) break;
+    flight = next;
+  }
+  return flight;
 }
 
 function classifyFlightSessionInterrupt(
@@ -5552,6 +5575,7 @@ async function forwardRemoteFlightCancel(
           ...(options.force ? { force: true } : {}),
         }),
         signal: AbortSignal.timeout(15_000),
+        responseTimeoutMs: 15_000,
       },
     );
     if (response.ok) {
@@ -5590,6 +5614,7 @@ async function forwardRemoteFlightCancel(
           task: { version: 1, ref: invocation.id, cancel: true },
         }),
         signal: AbortSignal.timeout(15_000),
+        responseTimeoutMs: 15_000,
       });
       return fallback.ok;
     }
@@ -5626,14 +5651,7 @@ async function cancelBrokerFlight(
     }
   | { ok: false; flightId: string; code: "not_found" | "remote_unreachable" | "unconfirmed"; detail: string }
 > {
-  const direct = journal.getFlight(id) ?? runtime.flight(id);
-  const byInvocation = !direct
-    ? (journal.getCurrentFlightForInvocation(options.invocationId ?? id)
-      ?? runtime.flightForInvocation(options.invocationId ?? id))
-    : undefined;
-  const resolved = direct ?? byInvocation;
-  const currentForInv = resolved ? journal.getCurrentFlightForInvocation(resolved.invocationId) : undefined;
-  const flight = currentForInv ?? resolved;
+  const flight = resolveCurrentFlightForActuation(id, options.invocationId);
   if (!flight) {
     return {
       ok: false,
@@ -5660,7 +5678,7 @@ async function cancelBrokerFlight(
   }
 
   const invocation = knownInvocations.get(flight.invocationId) ?? journal.getInvocation(flight.invocationId);
-  const remoteHome = invocation ? remoteFlightHomeNodeId(invocation, flight) : null;
+  const remoteHome = remoteFlightHomeNodeId(invocation, flight);
   if (remoteHome && !options.allowRemoteForward) {
     return {
       ok: false,
@@ -5758,13 +5776,7 @@ async function steerBrokerFlight(
       detail: "A non-empty steer prompt is required.",
     };
   }
-  const direct = journal.getFlight(id) ?? runtime.flight(id);
-  const byInvocation = !direct
-    ? (journal.getCurrentFlightForInvocation(id) ?? runtime.flightForInvocation(id))
-    : undefined;
-  const resolved = direct ?? byInvocation;
-  const currentForInv = resolved ? journal.getCurrentFlightForInvocation(resolved.invocationId) : undefined;
-  const flight = currentForInv ?? resolved;
+  const flight = resolveCurrentFlightForActuation(id);
   if (!flight) {
     return {
       ok: false,
@@ -5790,7 +5802,7 @@ async function steerBrokerFlight(
   }
 
   const invocation = knownInvocations.get(flight.invocationId) ?? journal.getInvocation(flight.invocationId);
-  const remoteHome = invocation ? remoteFlightHomeNodeId(invocation, flight) : null;
+  const remoteHome = remoteFlightHomeNodeId(invocation, flight);
   if (remoteHome) {
     if (!options.allowRemoteForward) {
       return {
