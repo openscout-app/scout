@@ -231,7 +231,15 @@ export function createComputerBrowserSupervision(
       if (at >= held.maxExpiresAt) {
         await releaseLocalEntry(held, "done", "max_ttl_reached");
       } else if (at - held.lastActivityAt >= idleMs) {
-        await releaseLocalEntry(held, "done", "idle_timeout");
+        // A paused screen is in the operator's hands, so the agent's silence means nothing.
+        const status = held.screenId
+          ? await getClient().layerStatus({ leaseId: held.leaseId, screenId: held.screenId }).catch(() => null)
+          : null;
+        if (status?.active && status.handoff?.paused === "true") {
+          held.lastActivityAt = at;
+        } else {
+          await releaseLocalEntry(held, "done", "idle_timeout");
+        }
       }
     }
   }

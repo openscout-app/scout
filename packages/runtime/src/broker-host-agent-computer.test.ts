@@ -1155,6 +1155,71 @@ test("runtime browser supervision leases reuse one lease per (driverId, profile)
   expect(failing.computer.heldLeaseIds()).toEqual([]);
 });
 
+test("an idle browser lease stays open while the operator has the screen, and never past its maximum", async () => {
+  let clock = 1_000_000;
+  let screen: HeldAgentReply = { ok: true, result: { status: "open", paused: "true" } };
+  const h = harness({
+    browserLease: { idleMs: 60_000, maxMs: 600_000, maxConcurrent: 2, now: () => clock },
+    answers: {
+      "drive.touch": () => ({ ok: true, result: { status: "driving" } }),
+      "screen.open": () => ({ ok: true, result: { status: "open", screenId: "screen-1" } }),
+      "screen.status": () => screen,
+    },
+  });
+  const acquire = () => h.send("POST", "/browser-lease/acquire", { driverId: "scout-cli", note: "Browsing docs" });
+  const active = async () => (await h.send("GET", "/browser-lease/status")).body.activeCount;
+  const released = () => h.agentCalls().filter((c) => c.method === "drive.release").map((c) => c.params.summary);
+
+  await acquire();
+  for (let turn = 0; turn < 3; turn += 1) {
+    clock += 61_000;
+    expect(await active()).toBe(1);
+  }
+  // Handing back leaves the agent a whole idle window to resume.
+  screen = { ok: true, result: { status: "open", paused: "false" } };
+  clock += 59_000;
+  expect(await active()).toBe(1);
+  clock += 1_000;
+  expect(await active()).toBe(0);
+  expect(released()).toEqual(["idle_timeout"]);
+
+  // A host that cannot answer is treated as idle, as before.
+  await acquire();
+  screen = { ok: false, error: "[lease_unknown] No drive lease exists; it may have ended." };
+  clock += 61_000;
+  expect(await active()).toBe(0);
+
+  // The maximum holds even with the operator in control.
+  screen = { ok: true, result: { status: "open", paused: "true" } };
+  await acquire();
+  clock += 600_000;
+  expect(await active()).toBe(0);
+  expect(released()).toEqual(["idle_timeout", "idle_timeout", "max_ttl_reached"]);
+});
+
+test("the idle timer itself asks before it closes a screen the operator has", async () => {
+  let paused = "true";
+  const h = harness({
+    browserLease: { idleMs: 20, maxMs: 60_000, maxConcurrent: 2 },
+    answers: {
+      "screen.open": () => ({ ok: true, result: { status: "open", screenId: "screen-1" } }),
+      "screen.status": () => ({ ok: true, result: { status: "open", paused } }),
+    },
+  });
+  const count = (method: string) => h.agentCalls().filter((c) => c.method === method).length;
+  const until = async (ready: () => boolean) => {
+    const deadline = Date.now() + 2_000;
+    while (!ready() && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 5));
+  };
+  await h.send("POST", "/browser-lease/acquire", { driverId: "scout-cli", note: "Browsing docs" });
+  await until(() => count("screen.status") >= 2);
+  expect(count("screen.status")).toBeGreaterThanOrEqual(2);
+  expect(count("drive.release")).toBe(0);
+  paused = "false";
+  await until(() => count("drive.release") === 1);
+  expect(h.agentCalls().at(-1)).toMatchObject({ method: "drive.release", params: { summary: "idle_timeout" } });
+});
+
 test("mesh computer RPC allowlist exposes the 41 remoteable routes and excludes all /allowances routes", () => {
   expect(MESH_COMPUTER_RPC_ALLOWED_ROUTES.size).toBe(41);
   for (const forbidden of [

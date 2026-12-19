@@ -359,6 +359,29 @@ describe("Browser Use virtual agent space & supervision", () => {
     expect(notes.length).toBeGreaterThanOrEqual(2);
   });
 
+  test("keeps an idle fallback lease while the operator has the screen", async () => {
+    let clock = 1_000_000;
+    let paused = "true";
+    const { client, calls } = makeFakeComputerClient();
+    const supervision = createComputerBrowserSupervision({
+      client: { ...client, layerStatus: async () => ({ active: true, handoff: { paused } }) },
+      idleMs: 60_000,
+      now: () => clock,
+    });
+    const open = (driverId: string) =>
+      supervision.prepare({ action: "open", url: "http://127.0.0.1:43122", driverId, screen: "agent" }, "scout-native");
+    const released = () => calls.filter((c) => c.method === "driveRelease").length;
+
+    await open("first");
+    clock += 61_000;
+    await open("second");
+    expect(released()).toBe(0);
+    paused = "false";
+    clock += 61_000;
+    await open("second");
+    expect(released()).toBe(2);
+  });
+
   test("rolls back fallback driveBegin when layerOpen fails instead of leaking a lease", async () => {
     const { client, calls } = makeFakeComputerClient();
     client.layerOpen = async (args) => {
