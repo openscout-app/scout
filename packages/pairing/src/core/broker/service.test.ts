@@ -154,13 +154,21 @@ const SPINE_READ_PATHS = new Set([
   "/v1/flight",
 ]);
 
+function isSpineReadPath(pathname: string): boolean {
+  return SPINE_READ_PATHS.has(pathname)
+    || pathname.startsWith("/v1/actor/")
+    || pathname.startsWith("/v1/conversation/")
+    || pathname.startsWith("/v1/message/")
+    || pathname.startsWith("/v1/invocation/");
+}
+
 function withSpineFixtureFetch(
   legacyHandler: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>,
 ): typeof fetch {
   return (async (input: RequestInfo | URL, init?: RequestInit) => {
     const request = input instanceof Request ? input : new Request(input, init);
     const url = new URL(request.url);
-    if (request.method === "GET" && SPINE_READ_PATHS.has(url.pathname)) {
+    if (request.method === "GET" && isSpineReadPath(url.pathname)) {
       const origin = url.origin;
       const [nodeRes, snapRes] = await Promise.all([
         legacyHandler(new Request(`${origin}/v1/node`), init),
@@ -2964,6 +2972,150 @@ describe("broker-owned live session replies", () => {
     const broker = brokerWithCapability();
     await expect(askScoutQuestion({ ...broker.input, clientMessageId: undefined })).rejects.toThrow("request_id_required");
     expect(broker.posts).toHaveLength(0);
+  });
+
+  test("session replies across claude, codex and antigravity bypass full Spine collection scans", async () => {
+    const home = useIsolatedOpenScoutHome();
+    const seenPaths: string[] = [];
+    const posts: ScoutDeliverRequest[] = [];
+    globalThis.fetch = (async (input, init) => {
+      const request = input instanceof Request ? input : new Request(input, init);
+      const url = new URL(request.url);
+      seenPaths.push(url.pathname);
+      if (url.pathname === "/v1/head") return jsonResponse({ nodeId: "node-1", seq: 1, storeEpoch: "test:1" });
+      if (url.pathname === "/v1/actor/operator") {
+        return jsonResponse({ record: { id: "operator", kind: "person", displayName: "Operator" } });
+      }
+      if (url.pathname === "/v1/node") {
+        return jsonResponse({ id: "node-1", capabilities: ["session-input-receipts/1"] });
+      }
+      if (url.pathname === "/v1/deliver") {
+        const command = await request.json() as ScoutDeliverRequest;
+        posts.push(command);
+        const target = command.target;
+        const harness = target?.kind === "session_id" ? target.harness : "claude";
+        const sessionId = target?.kind === "session_id" ? target.sessionId : "native-session";
+        return jsonResponse({
+          kind: "delivery",
+          accepted: true,
+          routeKind: "dm",
+          conversation: { id: `dm-${harness}` },
+          message: { id: `msg-${harness}` },
+          targetSessionId: sessionId,
+          flight: { id: `flt-${harness}`, invocationId: `inv-${harness}`, state: "queued" },
+        });
+      }
+      throw new Error(`unexpected full-spine scan during session reply: ${url.pathname}`);
+    }) as typeof fetch;
+
+    for (const harness of ["claude", "codex", "antigravity"] as const) {
+      const result = await askScoutQuestion({
+        senderId: "operator",
+        target: { kind: "session_id", sessionId: `sess-${harness}`, harness, forkIfLive: harness === "codex" },
+        body: `steer ${harness}`,
+        currentDirectory: home,
+        clientMessageId: `key-${harness}`,
+        sessionDelivery: "in_place_or_resume",
+        source: "scout-mobile",
+      });
+      expect(result).toMatchObject({
+        usedBroker: true,
+        conversationId: `dm-${harness}`,
+        targetSessionId: `sess-${harness}`,
+      });
+    }
+    expect(posts).toHaveLength(3);
+    expect(seenPaths).not.toContain("/v1/actor");
+    expect(seenPaths).not.toContain("/v1/message");
+    expect(seenPaths).not.toContain("/v1/invocation");
+    expect(seenPaths).not.toContain("/v1/flight");
+    expect(seenPaths).not.toContain("/v1/conversation");
+    expect(seenPaths).not.toContain("/v1/member");
+  });
+
+  test("watchScoutMessages with allConversations connects without full Spine scans and resolves invocations by point-get", async () => {
+    useIsolatedOpenScoutHome();
+    const seenPaths: string[] = [];
+    const lifecycles: Array<Record<string, unknown>> = [];
+    const controller = new AbortController();
+    globalThis.fetch = (async (input, init) => {
+      const request = input instanceof Request ? input : new Request(input, init);
+      const url = new URL(request.url);
+      seenPaths.push(url.pathname);
+      if (url.pathname === "/v1/head") return jsonResponse({ nodeId: "node-1", seq: 1, storeEpoch: "test:1" });
+      if (url.pathname === "/v1/invocation/inv-1") {
+        return jsonResponse({ record: { id: "inv-1", conversationId: "chn-1", messageId: "msg-1", targetAgentId: "agent-1" } });
+      }
+      if (url.pathname === "/v1/message/msg-1") {
+        return jsonResponse({ record: { id: "msg-1", conversationId: "chn-1", metadata: { clientMessageId: "client-1" } } });
+      }
+      if (url.pathname === "/v1/events/stream") {
+        const payload = `event: flight.updated\ndata: ${JSON.stringify({
+          kind: "flight.updated",
+          payload: { flight: { id: "flt-1", invocationId: "inv-1", targetAgentId: "agent-1", state: "running" } },
+        })}\n\n`;
+        return new Response(new ReadableStream({
+          start(streamController) {
+            streamController.enqueue(new TextEncoder().encode(payload));
+            streamController.close();
+          },
+        }), { status: 200, headers: { "content-type": "text/event-stream" } });
+      }
+      throw new Error(`unexpected full-spine scan during watchScoutMessages: ${url.pathname}`);
+    }) as typeof fetch;
+
+    await watchScoutMessages({
+      allConversations: true,
+      signal: controller.signal,
+      onMessage: () => {},
+      onLifecycle: (event) => lifecycles.push(event as unknown as Record<string, unknown>),
+    });
+    expect(lifecycles).toEqual([{
+      conversationId: "chn-1",
+      messageId: "msg-1",
+      clientMessageId: "client-1",
+      invocationId: "inv-1",
+      flightId: "flt-1",
+      targetAgentId: "agent-1",
+      state: "working",
+      summary: null,
+      error: null,
+    }]);
+    expect(seenPaths).not.toContain("/v1/actor");
+    expect(seenPaths).not.toContain("/v1/message");
+    expect(seenPaths).not.toContain("/v1/invocation");
+    expect(seenPaths).not.toContain("/v1/flight");
+  });
+
+  test("loadScoutBrokerContext stops descending invocation and flight pagination at the rolling 24h cutoff", async () => {
+    useIsolatedOpenScoutHome();
+    const now = Date.now();
+    const stale = now - 48 * 60 * 60 * 1_000;
+    const requestedCursors: string[] = [];
+    globalThis.fetch = (async (input, init) => {
+      const url = new URL(new Request(input, init).url);
+      if (url.pathname === "/v1/invocation" || url.pathname === "/v1/flight") {
+        const cursor = url.searchParams.get("before") ?? "first";
+        requestedCursors.push(`${url.pathname}:${cursor}`);
+        if (cursor === "first") {
+          return jsonResponse({
+            items: [
+              { id: "recent-1", createdAt: now - 1_000, updatedAt: now - 1_000 },
+              { id: "old-1", createdAt: stale, updatedAt: stale },
+            ],
+            hasMore: true,
+            nextCursor: "older-page",
+          });
+        }
+        throw new Error(`should have stopped before ${url.pathname}:${cursor}`);
+      }
+      return respondSpineSnapshot(url, {}) ?? jsonResponse({}, 404);
+    }) as typeof fetch;
+
+    const context = await loadScoutBrokerContext(undefined, { force: true });
+    expect(context?.snapshot.invocations["recent-1"]?.id).toBe("recent-1");
+    expect(context?.snapshot.flights["recent-1"]?.id).toBe("recent-1");
+    expect(requestedCursors).toEqual(["/v1/invocation:first", "/v1/flight:first"]);
   });
 });
 

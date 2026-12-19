@@ -181,6 +181,60 @@ describe("mobile.askSession", () => {
     expect(calls).toHaveLength(0);
   });
 
+  test("normalizes harness aliases for claude, codex, and antigravity phone steers", async () => {
+    const cases: Array<[string, "claude" | "codex" | "antigravity"]> = [
+      ["Claude", "claude"],
+      ["claude-code", "claude"],
+      ["claude_stream_json", "claude"],
+      ["Codex", "codex"],
+      ["codex-cli", "codex"],
+      ["codex_app_server", "codex"],
+      ["Antigravity", "antigravity"],
+      ["agy", "antigravity"],
+      ["antigravity-acp", "antigravity"],
+      ["google-antigravity", "antigravity"],
+    ];
+    for (const [rawHarness, expectedHarness] of cases) {
+      const { ask, calls } = fakeAsk({
+        usedBroker: true,
+        conversationId: "dm.1",
+        targetSessionId: SOURCE,
+        flight: { id: "flt-1", invocationId: "inv-1", requesterId: "art", targetAgentId: `flat-${expectedHarness}-${SOURCE}`, state: "queued" },
+      });
+      const result = await askMobileHarnessSession(
+        { sessionId: SOURCE, harness: rawHarness, body: "steer", clientMessageId: `key-${rawHarness}` },
+        { ask, senderId: "art" },
+      );
+      expect(result).toMatchObject({ ok: true, mode: "resumed", sessionId: SOURCE });
+      expect(calls[0]?.target).toMatchObject({
+        kind: "session_id",
+        sessionId: SOURCE,
+        harness: expectedHarness,
+        forkIfLive: expectedHarness === "codex",
+      });
+    }
+  });
+
+  test("maps live busy, activity_unknown, and sandbox refusals to clear mobile messages", async () => {
+    for (const [code, snippet] of [
+      ["busy", "busy right now"],
+      ["activity_unknown", "idle right now"],
+      ["sandbox_session_input_denied", "sandbox policy"],
+    ] as const) {
+      const { ask } = fakeAsk({
+        usedBroker: true,
+        unresolvedTarget: SOURCE,
+        targetDiagnostic: { agentId: SOURCE, state: "unknown", registrationKind: null, projectRoot: null, sessionWakeReason: code },
+      });
+      const result = await askMobileHarnessSession(
+        { sessionId: SOURCE, harness: "codex", body: "hi", clientMessageId: `k-${code}` },
+        { ask, senderId: "art" },
+      );
+      expect(result).toMatchObject({ ok: false, code });
+      if (!result.ok) expect(result.message).toContain(snippet);
+    }
+  });
+
   test("unknown submission is never reported as nothing sent or retried under another key", async () => {
     let calls = 0;
     const ask = (async () => { calls++; throw new Error("request_outcome_unknown: keep original request"); }) as typeof import("../broker/service.ts").askScoutQuestion;

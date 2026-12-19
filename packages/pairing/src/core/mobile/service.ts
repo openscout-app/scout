@@ -44,6 +44,7 @@ import {
 } from "../../service-budgets.ts";
 import {
   loadScoutBrokerContext,
+  readScoutBrokerConversation,
   loadScoutBrokerFocusedContext,
   readScoutBrokerHome,
   readScoutBrokerRuntimeCatalog,
@@ -1924,9 +1925,9 @@ export async function sendScoutMobileComms(
   currentDirectory?: string,
   deviceId?: string,
 ): Promise<ScoutMobileSendResult> {
-  const broker = await loadScoutBrokerContext();
-  if (!broker) throw new Error("Relay is not reachable.");
-  const conv = broker.snapshot.conversations?.[input.conversationId];
+  const lookup = await readScoutBrokerConversation(input.conversationId);
+  if (!lookup.reachable) throw new Error("Relay is not reachable.");
+  const conv = lookup.conversation;
   if (!conv) {
     throw new Error(`Unknown conversation: ${input.conversationId}`);
   }
