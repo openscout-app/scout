@@ -353,13 +353,17 @@ describe("createScoutMcpServer", () => {
   });
 
   test("identifies rewritten channels on successful empty reads", async () => {
-    const { client } = await connectTestServer({ loadMessages: async () => [] });
+    const reads: unknown[] = [];
+    const { client } = await connectTestServer({
+      loadMessages: async input => { reads.push(input); return []; },
+    });
     const channel = "work/example-build";
     const result = await client.callTool({ name: "messages_channel", arguments: { channel } });
     const snapshot = await client.callTool({
       name: "scout_rooms_snapshot",
-      arguments: { view: "channel", channel },
+      arguments: { view: "channel", channel, limit: 120, since: 500 },
     });
+    expect(reads[1]).toMatchObject({ channel, limit: 120, since: 500 });
     const expected = {
       channel,
       readAs: "work-example-build",
@@ -4195,6 +4199,11 @@ describe("MCP crew role resolution and whoami summary", () => {
     });
     expect(remotePeekResult.isError).not.toBe(true);
     expect(briefCalls[1]).toEqual({ on: "remote-box", ref: "sess-1" });
+
+    const refresh = { on: "remote-box", ref: "node-1/codex/sess-1" };
+    const refreshed = await client.callTool({ name: "scout_session_peek", arguments: refresh });
+    expect(briefCalls[2]).toEqual(refresh);
+    expect(refreshed.structuredContent).toEqual(remotePeekResult.structuredContent);
 
     const allHostsResult = await client.callTool({
       name: "session_radar",

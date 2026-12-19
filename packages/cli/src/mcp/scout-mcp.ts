@@ -1,6 +1,7 @@
 import { registerOperatorHubTools } from "./operator-hub.ts";
 import { boardInstructions, registerBoardApp } from "./apps/board-app.ts";
 import { installScoutMcpToolAliases } from "./tool-aliases.ts";
+import { installScoutMcpAppResultMeta, resolveScoutBuildChannel } from "./app-result-meta.ts";
 import {
   buildScoutQueryDescription,
   deriveScoutQueryGrantsFromToolFilter,
@@ -310,8 +311,9 @@ import {
   type ScoutQueryOperation,
   type ToolUseCodeModeDeps,
 } from "./code-mode.ts";
+import { renderObservedSessionFleetRadar } from "../cli/commands/radar.ts";
+import { renderSessionRadarText } from "./radar-text.ts";
 import { registerExecuteTool } from "./execute-tool.ts";
-import { renderObservedSessionFleetRadar, renderObservedSessionRadar } from "../cli/commands/radar.ts";
 import { renderObservedSessionBrief } from "../cli/commands/peek.ts";
 import { parseRadarSinceSeconds, resolveRadarProjectFilter } from "../cli/options.ts";
 
@@ -4530,6 +4532,7 @@ export function createScoutMcpServer(options: {
       invocationId: flight.invocationId,
       workId: runtimeMeta.workId,
       title: metadataStringValue(flight.metadata, "title"),
+      targetDisplayName: metadataStringValue(flight.metadata, "targetDisplayName"),
       requesterId: flight.requesterId ?? null,
       targetAgentId: flight.targetAgentId,
       sessionId: runtimeMeta.sessionId,
@@ -4926,6 +4929,8 @@ export function createScoutMcpServer(options: {
         workId: rootWorkId,
         flightId: primarySummary?.id ?? tailFlightId,
         title,
+        targetDisplayName: primarySummary?.targetDisplayName ?? null,
+        harness: primarySummary?.harness ?? null,
         state: workState,
         phase: workPhase,
         terminal: workPhase === "completed" || workPhase === "failed" || workPhase === "cancelled",
@@ -5087,7 +5092,7 @@ export function createScoutMcpServer(options: {
       });
       return brief as unknown as Record<string, unknown>;
     },
-    readRooms: async ({ view, channel, roomId, limit }) => {
+    readRooms: async ({ view, channel, roomId, limit, since }) => {
       const brokerUrl = deps.resolveBrokerUrl();
       const cap = limit ?? 30;
       const resolvedCurrentDirectory = resolveToolCurrentDirectory(undefined, options.defaultCurrentDirectory);
@@ -5105,6 +5110,7 @@ export function createScoutMcpServer(options: {
         try {
           const messages = await deps.loadMessages({
             channel: target.channel,
+            since,
             limit: cap,
             baseUrl: brokerUrl,
           });
@@ -5220,6 +5226,19 @@ export function createScoutMcpServer(options: {
       const read = deps.readDecisions ?? readBrokerDecisions;
       const result = await read({ ...(all ? { all } : {}) }).catch(() => ({ decisions: [] }));
       return result as unknown as Record<string, unknown>;
+    },
+    readAttention: async () => {
+      const [radar, decisions] = await Promise.all([
+        (deps.readSessionRadar ?? ((input) => readObservedSessionRadar({ env }, input)))({ activeOnly: true, limit: 100 }).catch(() => null),
+        (deps.readDecisions ?? readBrokerDecisions)({}).catch(() => null),
+      ]);
+      const states = radar?.sessions.map((row) => row.activity.state) ?? null;
+      const open = decisions && "decisions" in decisions ? decisions.decisions.length : null;
+      return {
+        needsYou: states ? states.filter((state) => state === "waiting_for_approval").length : null,
+        working: states ? states.filter((state) => state === "working").length : null,
+        decisions: open,
+      };
     },
     readBoard: input => readBoardForTool(boardReadDeps, input),
     readCheckpointReview: async ({ showId }) => {
@@ -8782,7 +8801,7 @@ export function createScoutMcpServer(options: {
         ...(limit !== undefined ? { limit } : {}),
       });
       return {
-        content: createPlainTextContent(renderObservedSessionRadar(radar)),
+        content: createPlainTextContent(renderSessionRadarText(radar)),
         structuredContent: radar,
       };
     },
@@ -10213,6 +10232,12 @@ export function createScoutMcpServer(options: {
     },
   );
 
+  // Before the alias wrapper, so it sees the canonical tool name.
+  installScoutMcpAppResultMeta(server, {
+    channel: () => resolveScoutBuildChannel(env),
+    // Codex opens Scout pages only through scout_work_open, so its cards get no web links.
+    webOrigin: () => (codex ? null : resolveScoutWebOrigin(env)),
+  });
   installScoutMcpToolAliases(server, { includes: toolFilter });
 
   return server;

@@ -240,6 +240,9 @@ describe("Scout MCP Apps (previews, task lifecycle, persistent panel)", () => {
       defaultCurrentDirectory: tempDir,
       env: { OPENSCOUT_MCP_PROFILE: "default,chat,operator,apps" },
       dependencies: {
+        resolveSenderId: async () => "operator",
+        readSessionRadar: async () => { throw new Error("unavailable"); },
+        readDecisions: async () => ({ decisions: [] }),
         getFlight: async (_brokerUrl, flightId) => ({
           id: flightId,
           invocationId: "inv-test-1",
@@ -248,7 +251,10 @@ describe("Scout MCP Apps (previews, task lifecycle, persistent panel)", () => {
           state: "running",
           summary: `Editing ${sampleFile}`,
           startedAt: 1700000000000,
-          metadata: { sessionId: "sess-1", harness: "claude", workId: "work-abc123", title: "Tracker polish" },
+          metadata: {
+            sessionId: "sess-1", harness: "codex", dispatchAck: { harness: "claude" },
+            workId: "work-abc123", title: "Tracker polish", targetDisplayName: "Reviewer",
+          },
         }) as any,
         getInvocationContext: async (_brokerUrl, invocationId) =>
           invocationId === "inv-test-1" ? { prompt: "  Polish the tracker card.\nKeep it quiet.  ", targetNodeId: "node-local" } : null,
@@ -295,55 +301,69 @@ describe("Scout MCP Apps (previews, task lifecycle, persistent panel)", () => {
         expect(csp.frameDomains).toContain("http://localhost:43120");
       }
 
-      const tailDoc = await client.readResource({ uri: SCOUT_FLIGHT_TAIL_APP_URI });
-      const tailHtml = String((tailDoc.contents[0] as any)?.text ?? "");
-      expect(tailHtml).toContain("Open in Scout");
-      expect(tailHtml).toContain("work-tabs");
-      expect(tailHtml).toContain('data-slot="tabs"');
-      expect(tailHtml).toContain('data-slot="swarm"');
-      expect(tailHtml).toContain('data-slot="artifacts"');
-      expect(tailHtml).toContain('data-slot="tail"');
-      expect(tailHtml).toContain("scout_work_snapshot");
-      expect(tailHtml).toContain("data-head-state");
-      expect(tailHtml).toContain("btn-refresh-busy");
-      expect(tailHtml).toContain("[hidden]");
-      expect(tailHtml).toContain('data-slot="prompt"');
-      expect(tailHtml).toContain("prompt-toggle");
-      expect(tailHtml).toContain("scout_work_open");
-      expect(tailHtml).toContain("data-copy");
-      expect(tailHtml).not.toContain("<iframe");
+      const page = async (uri: string) => String(((await client.readResource({ uri })).contents[0] as any)?.text ?? "");
 
-      const artifactsDoc = await client.readResource({ uri: SCOUT_ARTIFACTS_APP_URI });
-      const artifactsHtml = String((artifactsDoc.contents[0] as any)?.text ?? "");
-      expect(artifactsHtml).toContain("btn-refresh-busy");
+      // Every page is a card on one frame: it follows the host theme and reads the build label.
+      for (const uri of [
+        SCOUT_ARTIFACTS_APP_URI,
+        SCOUT_BOARD_APP_URI,
+        SCOUT_DECISION_APP_URI,
+        SCOUT_FLIGHT_TAIL_APP_URI,
+        SCOUT_RADAR_APP_URI,
+        SCOUT_ROOMS_APP_URI,
+        SCOUT_SHOW_PREVIEW_APP_URI,
+        SCOUT_VIEWPORT_APP_URI,
+      ]) {
+        const html = await page(uri);
+        expect(html).toContain('<div id="app"></div>');
+        expect(html).toContain("openscout/build");
+        expect(html).toContain("prefers-color-scheme");
+        expect(html).not.toContain("<iframe");
+      }
+
+      const tailHtml = await page(SCOUT_FLIGHT_TAIL_APP_URI);
+      expect(tailHtml).toContain("<title>Scout Work</title>");
+      expect(tailHtml).toContain("scout_flight_tail");
+      expect(tailHtml).toContain("scout_flight_cancel");
+      expect(tailHtml).toContain("scout_work_open");
+      expect(tailHtml).toContain("Open work");
+
+      const artifactsHtml = await page(SCOUT_ARTIFACTS_APP_URI);
+      expect(artifactsHtml).toContain("<title>Scout Overview</title>");
+      expect(artifactsHtml).toContain("Needs you");
       expect(artifactsHtml).not.toContain("Syncing…");
 
-      const showDoc = await client.readResource({ uri: SCOUT_SHOW_PREVIEW_APP_URI });
-      const showHtml = String((showDoc.contents[0] as any)?.text ?? "");
-      expect(showHtml).toContain("Scout Show Preview");
-      expect(showHtml).toContain("compare-slider");
-      expect(showHtml).toContain("arc-canvas");
+      const showHtml = await page(SCOUT_SHOW_PREVIEW_APP_URI);
+      expect(showHtml).toContain("<title>Scout Preview</title>");
+      expect(showHtml).toContain("Looks good");
+      expect(showHtml).toContain("data-feedback");
+      expect(showHtml).toContain("Send to chat");
 
-      const radarDoc = await client.readResource({ uri: SCOUT_RADAR_APP_URI });
-      const radarHtml = String((radarDoc.contents[0] as any)?.text ?? "");
-      expect(radarHtml).toContain("Scout Radar");
-      expect(radarHtml).toContain(".brief .tail-kind .tone-run { color: var(--s-ink-1); }");
+      const radarHtml = await page(SCOUT_RADAR_APP_URI);
+      expect(radarHtml).toContain("<title>Scout Radar</title>");
+      expect(radarHtml).toContain("scout_session_peek");
+      expect(radarHtml).toContain("Nothing needs you.");
 
-      const roomsDoc = await client.readResource({ uri: SCOUT_ROOMS_APP_URI });
-      expect(String((roomsDoc.contents[0] as any)?.text ?? "")).toContain("Scout Rooms");
+      const roomsHtml = await page(SCOUT_ROOMS_APP_URI);
+      expect(roomsHtml).toContain("<title>Scout Messages</title>");
+      // Replies go through the chat; the card has no composer.
+      expect(roomsHtml).toContain("scout_rooms_snapshot");
+      expect(roomsHtml).not.toContain("scout_rooms_reply");
 
-      const viewportDoc = await client.readResource({ uri: SCOUT_VIEWPORT_APP_URI });
-      const viewportHtml = String((viewportDoc.contents[0] as any)?.text ?? "");
-      expect(viewportHtml).toContain("Scout Computer");
-      expect(viewportHtml).toContain("viewport-pin");
+      const viewportHtml = await page(SCOUT_VIEWPORT_APP_URI);
+      expect(viewportHtml).toContain("<title>Scout Computer</title>");
+      expect(viewportHtml).not.toContain("scout_viewport_control");
 
-      const decisionDoc = await client.readResource({ uri: SCOUT_DECISION_APP_URI });
-      expect(String((decisionDoc.contents[0] as any)?.text ?? "")).toContain("Operator Decisions");
+      const decisionHtml = await page(SCOUT_DECISION_APP_URI);
+      expect(decisionHtml).toContain("<title>Scout Decision</title>");
+      expect(decisionHtml).toContain("Help me decide on Scout decision");
+      // decision_read is read-only, so the card never records an answer.
+      expect(decisionHtml).not.toContain("Answer Scout decision");
 
-      const boardDoc = await client.readResource({ uri: SCOUT_BOARD_APP_URI });
-      const boardHtml = String((boardDoc.contents[0] as any)?.text ?? "");
-      expect(boardHtml).toContain("Scout Board");
+      const boardHtml = await page(SCOUT_BOARD_APP_URI);
+      expect(boardHtml).toContain("<title>Scout Board</title>");
       expect(boardHtml).toContain("scout_board_snapshot");
+      expect(boardHtml).toContain("Claim board task");
 
       const tools = await client.listTools();
       const byName = new Map(tools.tools.map((t) => [t.name, t]));
@@ -404,12 +424,11 @@ describe("Scout MCP Apps (previews, task lifecycle, persistent panel)", () => {
       expect(tailSc.flightId).toBe("flt-123");
       expect(tailSc.phase).toBe("running");
       expect(tailSc.host).toBe("air-local");
-      expect(tailSc.harness).toBe("claude");
       expect(tailSc.events.some((e: any) => e.summary === "edit_file scene1.html")).toBe(true);
       expect(tailSc.topology?.kind).toBe("solo");
       expect(tailSc.topology?.isSwarm).toBe(false);
       expect(tailSc.files).toEqual([sampleFile]);
-      expect(tailSc.title).toBe("Tracker polish");
+      expect(tailSc).toMatchObject({ title: "Tracker polish", targetDisplayName: "Reviewer", harness: "claude" });
       expect(tailSc.prompt).toBe("Polish the tracker card.\nKeep it quiet.");
       expect(tailSc.hostIsLocal).toBe(true);
       expect(tailSc.hostName).toBe("air-local-openscout");
@@ -421,7 +440,7 @@ describe("Scout MCP Apps (previews, task lifecycle, persistent panel)", () => {
         arguments: { flightId: "flt-123", workId: "work-abc123", limit: 10 },
       });
       const workSc = (workRes as any).structuredContent;
-      expect(workSc.title).toBe("Tracker polish");
+      expect(workSc).toMatchObject({ title: "Tracker polish", targetDisplayName: "Reviewer", harness: "claude" });
       expect(workSc.workId).toBe("work-abc123");
       expect(workSc.topology?.kind).toBe("solo");
       expect(workSc.topology?.isSwarm).toBe(false);
@@ -444,6 +463,7 @@ describe("Scout MCP Apps (previews, task lifecycle, persistent panel)", () => {
         arguments: {},
       });
       const artSc = (artRes as any).structuredContent;
+      expect(artSc.attention).toEqual({ needsYou: null, working: null, decisions: 0 });
       expect(Array.isArray(artSc.shows)).toBe(true);
       expect(Array.isArray(artSc.flights)).toBe(true);
     } finally {
@@ -701,7 +721,7 @@ describe("Scout MCP Apps (previews, task lifecycle, persistent panel)", () => {
       expect(secondPromise).toBe(firstPromise);
       const html = await firstPromise;
       expect(html.startsWith("<!doctype html>")).toBe(true);
-      expect(html.length).toBeGreaterThan(50_000);
+      expect(html.length).toBeGreaterThan(20_000);
     }
     await expect(readScoutMcpAppHtml("../package.json" as never)).rejects.toThrow(/Unknown Scout MCP App HTML asset/u);
     await expect(readScoutMcpAppHtml("missing.html" as never)).rejects.toThrow(/Unknown Scout MCP App HTML asset/u);
@@ -737,7 +757,7 @@ describe("Scout MCP Apps (previews, task lifecycle, persistent panel)", () => {
       expect(p2).toBe(p1);
       const recovered = await p1;
       expect(recovered.startsWith("<!doctype html>")).toBe(true);
-      expect(recovered.length).toBeGreaterThan(50_000);
+      expect(recovered.length).toBeGreaterThan(20_000);
 
       // Unusual nested installation path containing `/dist/node/` in an ancestor directory
       // MUST still resolve sibling `./mcp-apps/` for `.../dist/node/pkg/dist/main.mjs`.
@@ -771,6 +791,23 @@ describe("Scout MCP Apps (previews, task lifecycle, persistent panel)", () => {
     } finally {
       rmSync(pkgRoot, { recursive: true, force: true });
     }
+  });
+
+  test("the pages stay small and readable for MCP Apps directory review", async () => {
+    // Claude's directory review allows 2,048 KB per page and 2 MB for all
+    // pages, and rejects scrambled code. Plugin review holds files over
+    // 256 KiB and minified code. The pages are small cards that share one
+    // frame, so each stays under 48 KiB and all of them under 320 KiB.
+    let total = 0;
+    for (const fileName of SCOUT_MCP_APP_HTML_FILES) {
+      const html = await readScoutMcpAppHtml(fileName);
+      const bytes = Buffer.byteLength(html, "utf8");
+      total += bytes;
+      expect({ fileName, overBudget: bytes > 48 * 1024 }).toEqual({ fileName, overBudget: false });
+      const longestLine = Math.max(...html.split("\n").map((line) => line.length));
+      expect({ fileName, longLine: longestLine > 2_500 }).toEqual({ fileName, longLine: false });
+    }
+    expect(total).toBeLessThan(320 * 1024);
   });
 
   test("scout_flight_tail forwards remote targetNodeId to readTailEvents when hostIsLocal is false", async () => {

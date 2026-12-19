@@ -243,6 +243,13 @@ export const SCOUT_APP_ONLY_TOOL_META: Record<string, unknown> = {
   ui: { visibility: ["app"] },
 };
 
+/** Counts the Overview card leads with. Null means that source did not answer. */
+export type ScoutMcpAppAttention = {
+  needsYou: number | null;
+  working: number | null;
+  decisions: number | null;
+};
+
 export type ScoutLifecyclePhase =
   | "queued"
   | "waking"
@@ -258,6 +265,7 @@ export interface ScoutMcpAppFlightSummary {
   workId?: string | null;
   requesterId?: string | null;
   targetAgentId?: string | null;
+  targetDisplayName?: string | null;
   sessionId?: string | null;
   harness?: string | null;
   project?: string | null;
@@ -303,6 +311,8 @@ export interface ScoutMcpAppWorkArtifact {
 }
 
 export interface ScoutMcpAppWorkSnapshot {
+  targetDisplayName?: string | null;
+  harness?: string | null;
   workId: string | null;
   flightId: string | null;
   title: string | null;
@@ -388,11 +398,13 @@ export interface ScoutMcpAppsDependencies {
   cancelFlight?: (flightId: string) => Promise<ScoutMcpAppCancelResult>;
   readRadar?: (input: { mode?: "local" | "fleet" | "hosts"; on?: string; limit?: number }) => Promise<Record<string, unknown>>;
   peekSession?: (input: { ref: string; on?: string }) => Promise<Record<string, unknown>>;
-  readRooms?: (input: { view?: "inbox" | "channel" | "feed" | "room" | "chat"; channel?: string; roomId?: string; limit?: number }) => Promise<Record<string, unknown>>;
+  readRooms?: (input: { view?: "inbox" | "channel" | "feed" | "room" | "chat"; channel?: string; roomId?: string; limit?: number; since?: number }) => Promise<Record<string, unknown>>;
   replyRoom?: (input: { channel?: string; roomId?: string; body: string; replyTo?: string }) => Promise<Record<string, unknown>>;
   readViewport?: (input: { path?: string; includeWindows?: boolean }) => Promise<Record<string, unknown>>;
   controlViewport?: (input: { action: "pip" | "release" | "undo_wm"; leaseId?: string; screenId?: string; summary?: string }) => Promise<Record<string, unknown>>;
   readDecisions?: (input: { all?: boolean }) => Promise<Record<string, unknown>>;
+  /** What needs the operator now, for the Overview card. A field is null when its source did not answer. */
+  readAttention?: () => Promise<ScoutMcpAppAttention>;
   /** One Scout board, as `board_read` returns it. */
   readBoard?: (input: z.infer<typeof boardReadInputSchema>) => Promise<Record<string, unknown>>;
   /** Optional read-only loader for validated checkpoint reviews (`checkpoint_review`). */
@@ -1150,6 +1162,7 @@ export function registerScoutMcpApps(
       const structuredContent = {
         flightId: flight?.id ?? trimmed,
         title: flight?.title ?? null,
+        targetDisplayName: flight?.targetDisplayName ?? null,
         invocationId: flight?.invocationId ?? null,
         workId: flight?.workId ?? null,
         requesterId: flight?.requesterId ?? null,
@@ -1264,8 +1277,10 @@ export function registerScoutMcpApps(
         workId: flight?.workId ?? workId ?? null,
         flightId: flight?.id ?? flightId ?? null,
         title: flight?.title ?? null,
+        targetDisplayName: flight?.targetDisplayName ?? null,
         state: flight?.state ?? "unknown",
         phase: lifecycle.phase,
+        harness: lifecycle.harness,
         terminal: lifecycle.terminal,
         prompt: truncatePrompt(flight?.prompt),
         summary: flight?.summary ?? null,
@@ -1455,17 +1470,21 @@ export function registerScoutMcpApps(
         view: z.enum(["inbox", "channel", "feed", "room", "chat"]).optional(),
         channel: z.string().trim().min(1).max(200).optional(),
         roomId: z.string().trim().min(1).max(200).optional(),
-        limit: z.number().int().min(1).max(100).optional(),
+        limit: z.number().int().min(1).max(200).optional(),
+        since: z.number().optional(),
       }),
       annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false, openWorldHint: false },
       _meta: SCOUT_APP_ONLY_TOOL_META,
     },
-    async ({ view, channel, roomId, limit }) => {
+    async ({ view, channel, roomId, limit, since }) => {
       if (!deps.readRooms) {
         const sc = { ok: false, view: view ?? "inbox", messages: [], items: [], detail: "Rooms snapshot unavailable." };
         return { content: [{ type: "text" as const, text: sc.detail }], structuredContent: sc };
       }
-      const sc = await deps.readRooms({ view: view ?? "inbox", channel, roomId, limit: limit ?? 30 });
+      const sc = await deps.readRooms({
+        view: view ?? "inbox", channel, roomId, since,
+        limit: view === "channel" ? limit ?? 30 : Math.min(limit ?? 30, 100),
+      });
       return {
         content: [{ type: "text" as const, text: `Scout rooms snapshot (${view ?? "inbox"})` }],
         structuredContent: sc,
@@ -1610,7 +1629,7 @@ export function registerScoutMcpApps(
     {
       title: "Scout",
       description:
-        "Open the persistent Scout Control Plane panel (Radar, Flights, Rooms, Decisions, Artifacts, Desktop) with live previews and inline actions.",
+        "Show a Scout overview: sessions that need the operator, sessions working, open decisions, recent previews and recent asks, with links into Scout.",
       inputSchema: z.object({
         limit: z.number().int().min(1).max(50).optional(),
       }),
@@ -1624,9 +1643,12 @@ export function registerScoutMcpApps(
     },
     async ({ limit }) => {
       const capped = limit ?? 25;
-      const [shows, rawFlights] = await Promise.all([
+      const [shows, rawFlights, attention] = await Promise.all([
         deps.listShows(capped).catch(() => [] as ScoutMcpAppShowSummary[]),
         deps.listRecentFlights(capped).catch(() => [] as ScoutMcpAppFlightSummary[]),
+        deps.readAttention
+          ? deps.readAttention().catch((): ScoutMcpAppAttention => ({ needsYou: null, working: null, decisions: null }))
+          : Promise.resolve(null),
       ]);
       const flights = rawFlights.map((f) => {
         const lc = deriveFlightLifecycle(f);
@@ -1665,14 +1687,24 @@ export function registerScoutMcpApps(
       const structuredContent = {
         generatedAt: Date.now(),
         counts: { shows: shows.length, flights: flights.length, activeFlights: activeCount },
+        attention,
         shows,
         flights,
       };
+      const count = (value: number | null | undefined, one: string, many = `${one}s`) =>
+        typeof value === "number" ? `${value} ${value === 1 ? one : many}` : null;
+      const lead = attention
+        ? [
+          typeof attention.needsYou === "number" ? `${attention.needsYou} need${attention.needsYou === 1 ? "s" : ""} you` : null,
+          count(attention.working, "session working", "sessions working"),
+          count(attention.decisions, "open decision"),
+        ].filter(Boolean).join(", ")
+        : "";
       return {
         content: [
           {
             type: "text" as const,
-            text: `Scout panel: ${shows.length} artifacts, ${flights.length} recent flights (${activeCount} active).`,
+            text: `Scout: ${lead ? `${lead}; ` : ""}${count(shows.length, "preview")}, ${count(flights.length, "recent ask")} (${activeCount} active).`,
           },
         ],
         structuredContent,

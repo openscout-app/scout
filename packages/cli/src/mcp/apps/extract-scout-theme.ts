@@ -21,13 +21,12 @@ import { fileURLToPath } from "node:url";
 const dir = dirname(fileURLToPath(import.meta.url));
 const OUT = resolve(dir, "scout-theme.json");
 const SOURCE_FILE = "packages/web/client/styles/appearance.css";
-const PALETTE = "scout";
+const PALETTE = "graphite";
 const MODES = ["dark", "light"] as const;
 type Mode = (typeof MODES)[number];
 
 /** App variable → role name in the snapshot. */
 const PALETTE_ROLES: Record<string, string> = {
-  "--scout-frame-ground": "frame",
   "--background": "canvas",
   "--card": "card",
   "--popover": "raised",
