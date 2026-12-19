@@ -29,6 +29,14 @@ interface FollowupRow {
   cancel_reason: string | null;
 }
 
+export interface DispatchFollowupResult {
+  dispatched: boolean;
+  item: QueuedSessionFollowup | null;
+  reason?: "empty" | "session_busy" | "delivery_failed";
+  detail?: string;
+  receipt?: unknown;
+}
+
 export interface SessionFollowupQueueOptions {
   hostNodeId: string;
   database: ControlPlaneSqliteDatabase;
@@ -229,5 +237,107 @@ export class SessionFollowupQueueService {
       )
       .run(this.now(), reason, shareId) as { changes?: number } | null;
     return Number(result?.changes ?? 0);
+  }
+
+  /** Cancels a single queued follow-up item for a session. Returns null if not found or already settled. */
+  cancel(sessionId: string, itemId: string, reason = "operator_cancelled"): QueuedSessionFollowup | null {
+    const trimmedSession = sessionId.trim();
+    const trimmedId = itemId.trim();
+    if (!trimmedSession || !trimmedId) return null;
+    const existing = this.db
+      .query<FollowupRow>(
+        `SELECT * FROM session_followup_queue WHERE id = ? AND session_id = ? AND state = 'queued'`,
+      )
+      .get(trimmedId, trimmedSession);
+    if (!existing) return null;
+    const ts = this.now();
+    this.db
+      .query(
+        `UPDATE session_followup_queue
+         SET state = 'cancelled', cancelled_at = ?, cancel_reason = ?
+         WHERE id = ? AND session_id = ? AND state = 'queued'`,
+      )
+      .run(ts, reason, trimmedId, trimmedSession);
+    const updated = this.db
+      .query<FollowupRow>(`SELECT * FROM session_followup_queue WHERE id = ?`)
+      .get(trimmedId);
+    return updated ? this.mapRow(updated, 0) : null;
+  }
+
+  /** Restores a dispatched item back to queued state if delivery failed transiently. */
+  requeue(itemId: string): QueuedSessionFollowup | null {
+    const trimmedId = itemId.trim();
+    if (!trimmedId) return null;
+    const existing = this.db
+      .query<FollowupRow>(`SELECT * FROM session_followup_queue WHERE id = ? AND state = 'dispatched'`)
+      .get(trimmedId);
+    if (!existing) return null;
+    this.db
+      .query(
+        `UPDATE session_followup_queue
+         SET state = 'queued', dispatched_at = NULL
+         WHERE id = ? AND state = 'dispatched'`,
+      )
+      .run(trimmedId);
+    const updated = this.db
+      .query<FollowupRow>(`SELECT * FROM session_followup_queue WHERE id = ?`)
+      .get(trimmedId);
+    return updated ? this.mapRow(updated, this.positionOf(updated.session_id, updated.id)) : null;
+  }
+
+  /** Fast indexed check for whether a session has any queued follow-ups waiting. */
+  hasQueued(sessionId: string): boolean {
+    const trimmed = sessionId.trim();
+    if (!trimmed) return false;
+    const row = this.db
+      .query<{ id: string }>(
+        `SELECT id FROM session_followup_queue WHERE session_id = ? AND state = 'queued' LIMIT 1`,
+      )
+      .get(trimmed);
+    return Boolean(row);
+  }
+
+  /**
+   * Atomically pops the next valid FIFO follow-up and delivers it through the
+   * caller's dispatcher. If delivery fails or throws, the item is restored to
+   * `queued` so no prompt is silently dropped.
+   */
+  async dispatchNext(
+    sessionId: string,
+    options: {
+      isAllowed?: (item: QueuedSessionFollowup) => boolean;
+      deliver: (item: QueuedSessionFollowup) => Promise<{ ok: boolean; detail?: string; receipt?: unknown }>;
+    },
+  ): Promise<DispatchFollowupResult> {
+    const item = this.dequeueNextValid(sessionId, options.isAllowed);
+    if (!item) {
+      return { dispatched: false, item: null, reason: "empty" };
+    }
+    try {
+      const outcome = await options.deliver(item);
+      if (outcome.ok) {
+        return {
+          dispatched: true,
+          item,
+          ...(outcome.detail ? { detail: outcome.detail } : {}),
+          ...(outcome.receipt !== undefined ? { receipt: outcome.receipt } : {}),
+        };
+      }
+      const restored = this.requeue(item.id) ?? item;
+      return {
+        dispatched: false,
+        item: restored,
+        reason: "delivery_failed",
+        detail: outcome.detail ?? "Follow-up delivery did not succeed.",
+      };
+    } catch (error) {
+      const restored = this.requeue(item.id) ?? item;
+      return {
+        dispatched: false,
+        item: restored,
+        reason: "delivery_failed",
+        detail: error instanceof Error ? error.message : String(error),
+      };
+    }
   }
 }

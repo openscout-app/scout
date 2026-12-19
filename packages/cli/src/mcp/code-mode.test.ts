@@ -1475,7 +1475,10 @@ describe("providers and query MCP tools", () => {
     const prevSocketPath = process.env.OPENSCOUT_BROKER_SOCKET_PATH;
     const prevSupportDir = process.env.OPENSCOUT_SUPPORT_DIRECTORY;
     const prevControlHome = process.env.OPENSCOUT_CONTROL_HOME;
+    const prevHome = process.env.HOME;
     const isolatedDir = makeTempDir();
+    // The search also scans the home directory for projects; keep it off this host's.
+    process.env.HOME = isolatedDir;
     process.env.OPENSCOUT_BROKER_URL = brokerA.url.toString().replace(/\/$/, "");
     process.env.OPENSCOUT_BROKER_SOCKET_PATH = "/nonexistent/scout-test-a.sock";
     process.env.OPENSCOUT_SUPPORT_DIRECTORY = join(isolatedDir, "support");
@@ -1504,6 +1507,8 @@ describe("providers and query MCP tools", () => {
       else process.env.OPENSCOUT_SUPPORT_DIRECTORY = prevSupportDir;
       if (prevControlHome === undefined) delete process.env.OPENSCOUT_CONTROL_HOME;
       else process.env.OPENSCOUT_CONTROL_HOME = prevControlHome;
+      if (prevHome === undefined) delete process.env.HOME;
+      else process.env.HOME = prevHome;
       brokerA.stop(true);
       brokerB.stop(true);
     }

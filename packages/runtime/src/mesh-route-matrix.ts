@@ -37,6 +37,7 @@ export const TRPC_UPGRADE_ROUTE = "GET /trpc";
  */
 const MESH_ROUTE_MATRIX: Record<string, MeshRouteTier> = {
   "GET /v1/access/readiness": "local",
+  "DELETE /v1/sessions/:id/queue-followup/:id": "local",
   "GET /v1/board/channels": "local",
   "GET /v1/board/messages": "local",
   "GET /v1/board/presence": "local",
@@ -55,6 +56,7 @@ const MESH_ROUTE_MATRIX: Record<string, MeshRouteTier> = {
   "POST /v1/presence/state": "local",
   "POST /v1/presence/submit-together": "local",
   "POST /v1/sessions/:id/queue-followup": "local",
+  "POST /v1/sessions/:id/queue-followup/drain": "local",
   "POST /v1/shares": "local",
   "POST /v1/shares/evaluate": "local",
   "POST /v1/shares/revoke": "local",
