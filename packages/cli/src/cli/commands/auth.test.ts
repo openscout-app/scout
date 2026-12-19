@@ -20,7 +20,7 @@ import {
 import { resolveInstalledWebFullClient } from "@openscout/runtime/client";
 
 import { createScoutCommandContext } from "../context.ts";
-import { describeSignInExpiry, fileHostCredentialStore, parseOwnerHandle, runAuthCommand, sanitizeLoginLabel } from "./auth.ts";
+import { describeSignInExpiry, fileHostCredentialStore, parseAppCode, parseOwnerEmail, runAuthCommand, sanitizeLoginLabel } from "./auth.ts";
 import { runWebCommand, type ScoutWebCommandDeps } from "./web.ts";
 
 const HOST = "https://openscout.app";
@@ -447,40 +447,61 @@ describe("scout auth login for apps", () => {
     expect(savedKey()).toBeNull();
   });
 
-  test("--owner sends the profile handle and says the app was asked when the host names it back", async () => {
-    const run = harness({ grant: { status: 200, body: { ...GRANT, owner: "arach" } } });
-    await runAuthCommand(run.context, ["login", "--owner", "https://oscout.net/Arach"], run.deps);
-    expect(run.requests[0]!.body).toEqual({ label: "Scout CLI on mini", owner: "arach" });
-    expect(run.prompts.join("\n")).toContain("Asked arach to approve in the Scout app.");
+  test("--owner sends the email and says where the request went when the host names it back", async () => {
+    const run = harness({ grant: { status: 200, body: { ...GRANT, owner: "you@example.com" } } });
+    await runAuthCommand(run.context, ["login", "--owner", " You@Example.com "], run.deps);
+    expect(run.requests[0]!.body).toEqual({ label: "Scout CLI on mini", owner: "you@example.com" });
+    expect(run.prompts.join("\n")).toContain("Sent to the Scout app signed in as you@example.com, if there is one.");
+    expect(run.prompts.join("\n")).not.toContain("git's user.email");
     expect(savedKey()).not.toBeNull();
   });
 
-  test("--owner says nothing about the app when the host did not take it", async () => {
-    const run = harness();
-    await runAuthCommand(run.context, ["login", "--owner", "@arach"], run.deps);
-    expect(run.requests[0]!.body).toEqual({ label: "Scout CLI on mini", owner: "arach" });
-    expect(run.prompts.join("\n")).not.toContain("Scout app");
+  test("plain login and --no-owner never route using a configured git email", async () => {
+    const config = { GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "user.email", GIT_CONFIG_VALUE_0: "dev@example.com" };
+    const previous = Object.fromEntries(Object.keys(config).map(key => [key, process.env[key]]));
+    try {
+      Object.assign(process.env, config);
+      for (const flags of [[], ["--no-owner"]]) {
+        const run = harness();
+        await runAuthCommand(run.context, ["login", ...flags], run.deps);
+        expect(run.requests[0]!.body).toEqual({ label: "Scout CLI on mini" });
+        expect(run.prompts.join("\n")).not.toContain("dev@example.com");
+      }
+    } finally {
+      for (const [key, value] of Object.entries(previous)) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+    }
   });
 
-  test("--owner accepts a profile handle or link and refuses anything else before any request", async () => {
-    expect(parseOwnerHandle("arach")).toBe("arach");
-    expect(parseOwnerHandle(" @Arach ")).toBe("arach");
-    expect(parseOwnerHandle("oscout.net/arach/")).toBe("arach");
-    for (const bad of ["", "-arach", "a b", "http://oscout.net/arach", "https://evil.example/arach", "https://oscout.net/arach?x=1", "oscout.net/a/b"]) {
-      expect(() => parseOwnerHandle(bad)).toThrow("--owner must be a Scout profile");
+  test("--code sends the app code and asks for one tap", async () => {
+    const run = harness({ grant: { status: 200, body: { ...GRANT, routed: true } } });
+    await runAuthCommand(run.context, ["login", "--code", "bcdfghjk"], run.deps);
+    expect(run.requests[0]!.body).toEqual({ label: "Scout CLI on mini", invite: "BCDF-GHJK" });
+    expect(run.prompts.join("\n")).toContain("Tap Approve there.");
+  });
+
+  test("a used or expired app code stops with a plain reason", async () => {
+    const run = harness({ grant: { status: 400, body: { error: "invalid_invite" } } });
+    await expect(runAuthCommand(run.context, ["login", "--code", "BCDF-GHJK"], run.deps)).rejects.toThrow("used or expired");
+    expect(savedKey()).toBeNull();
+  });
+
+  test("--owner and --code refuse bad values, mixes, and a pasted key before any request", async () => {
+    expect(parseOwnerEmail("A@B.co")).toBe("a@b.co");
+    for (const bad of ["", "arach", "@arach", "oscout.net/arach", "a b@c.d", "a@b"]) {
+      expect(() => parseOwnerEmail(bad)).toThrow("--owner must be the email");
     }
+    expect(parseAppCode("bcdf ghjk")).toBe("BCDF-GHJK");
+    expect(() => parseAppCode("BCDF")).toThrow("--code must be");
     const run = harness();
-    await expect(runAuthCommand(run.context, ["login", "--owner", "no such/thing"], run.deps)).rejects.toThrow("--owner must be");
+    await expect(runAuthCommand(run.context, ["login", "--owner", "arach"], run.deps)).rejects.toThrow("--owner must be");
+    await expect(runAuthCommand(run.context, ["login", "--owner", "a@b.co", "--code", "BCDFGHJK"], run.deps)).rejects.toThrow("Choose one of");
     expect(run.requests).toHaveLength(0);
     const pasted = harness();
-    await expect(runAuthCommand(pasted.context, ["login", "--key", "osdist_pasted", "--owner", "arach"], pasted.deps)).rejects.toThrow("--owner asks for approval");
+    await expect(runAuthCommand(pasted.context, ["login", "--key", "osdist_pasted", "--owner", "a@b.co"], pasted.deps)).rejects.toThrow("a pasted --key needs none");
     expect(pasted.requests).toHaveLength(0);
-  });
-
-  test("an owner the host does not know stops with a plain reason", async () => {
-    const run = harness({ grant: { status: 400, body: { error: "unknown_owner" } } });
-    await expect(runAuthCommand(run.context, ["login", "--owner", "nobody"], run.deps)).rejects.toThrow('No Scout profile takes sign-in requests as "nobody"');
-    expect(savedKey()).toBeNull();
   });
 
   test("--no-browser drops the web install hint", async () => {
