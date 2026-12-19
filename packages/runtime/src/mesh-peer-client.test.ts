@@ -176,14 +176,14 @@ function startPeerServer(input: {
   return { baseUrl: `http://127.0.0.1:${server.port}`, requests };
 }
 
-/** Same shape as `startPeerServer`, but behind a real TLS listener. */
+/** A real TLS listener that can be stopped independently for fallback tests. */
 function startTlsPeerServer(input: {
   tlsIdentity: NodeTlsIdentity;
   /** static card, or a provider when the test rotates it mid-run */
   card?: SignedNodeCard | unknown | (() => unknown);
   cardStatus?: number;
   onCardRequest?: () => void;
-}): { baseUrl: string; requests: CapturedRequest[] } {
+}): { baseUrl: string; requests: CapturedRequest[]; stop: () => Promise<void> } {
   const requests: CapturedRequest[] = [];
   const server = Bun.serve({
     hostname: "127.0.0.1",
@@ -214,7 +214,14 @@ function startTlsPeerServer(input: {
     },
   });
   servers.add(server);
-  return { baseUrl: `https://127.0.0.1:${server.port}`, requests };
+  return {
+    baseUrl: `https://127.0.0.1:${server.port}`,
+    requests,
+    async stop() {
+      await server.stop(true);
+      servers.delete(server);
+    },
+  };
 }
 
 function makeClient(local: NodeIdentity, deps: Partial<MeshPeerClientDeps> = {}) {
@@ -946,8 +953,9 @@ describe("authenticated mesh route fallback", () => {
     const tls = await freshTlsIdentity();
     const card = peerCard(remote, undefined, { spkiFingerprint: tls.spkiFingerprint });
     const dead = startTlsPeerServer({ tlsIdentity: tls, card });
-    await stopPeerServers();
     const live = startTlsPeerServer({ tlsIdentity: tls, card });
+    expect(dead.baseUrl).not.toBe(live.baseUrl);
+    await dead.stop();
     const node: NodeDefinition = { id: "peer-node", meshId: "mesh", name: "Peer", advertiseScope: "mesh", registeredAt: 1, brokerUrl: dead.baseUrl, meshEntrypoints: [{ kind: "http", url: live.baseUrl }] };
     const grant: TrustedPeerRecord = { keyId: card.keyId, publicKey: card.publicKey, fingerprint: card.fingerprint, nodeId: node.id, label: "Peer", tier: "control", grantedVia: "sas", grantedAt: 1, tlsSpkiFingerprint: tls.spkiFingerprint };
     const trustedPeers = (url: string) => trustedMeshPeersForBrokerUrl(url, [node], [grant]);
@@ -973,7 +981,6 @@ describe("authenticated mesh route fallback", () => {
     const tls = await freshTlsIdentity();
     const card = peerCard(remote, undefined, { spkiFingerprint: tls.spkiFingerprint });
     const first = startTlsPeerServer({ tlsIdentity: tls, card });
-    const firstServer = [...servers][0]!;
     const fallback = startTlsPeerServer({ tlsIdentity: tls, card });
     const node: NodeDefinition = { id: "peer-node", meshId: "mesh", name: "Peer", advertiseScope: "mesh", registeredAt: 1, brokerUrl: first.baseUrl, meshEntrypoints: [{ kind: "http", url: fallback.baseUrl }] };
     const grant: TrustedPeerRecord = { keyId: card.keyId, publicKey: card.publicKey, fingerprint: card.fingerprint, nodeId: node.id, label: "Peer", tier: "control", grantedVia: "sas", grantedAt: 1, tlsSpkiFingerprint: tls.spkiFingerprint };
@@ -983,8 +990,7 @@ describe("authenticated mesh route fallback", () => {
     try {
       await forwardMeshMessage(node, {} as MeshMessageBundle, { peerFetch: client, timeoutMs: 500 });
       expect(first.requests).toHaveLength(1);
-      await firstServer.stop(true);
-      servers.delete(firstServer);
+      await first.stop();
       await forwardMeshMessage(node, {} as MeshMessageBundle, { peerFetch: client, timeoutMs: 500 });
       expect(first.requests).toHaveLength(1);
       expect(fallback.requests).toHaveLength(1);
