@@ -8,6 +8,7 @@
  */
 import type { CallToolResult } from "./host-bridge.ts";
 import { Card, age, empty, esc, group, header, plural, resultText, rows, runtimeUnavailable, skeleton, type Row, type Tone } from "./card.ts";
+import { cleanInlineStatus, isConciseInlineMode, pickConciseStatus } from "./flight-tail-inline.ts";
 import { harnessKey, harnessName } from "./ui-kit.ts";
 import { workContext } from "./work-context.ts";
 import { workLink } from "./work-link.ts";
@@ -42,12 +43,20 @@ let work: Work | null = null;
 let failure: { text: string; down: boolean } | null = null;
 let notice: string | null = null;
 let cancelling = false;
+let expanded = false;
 let timer: ReturnType<typeof setTimeout> | null = null;
 let quiet = 0;
 let errors = 0;
 let followStarted = 0;
 
 const card = new Card("Work", draw);
+card.onSelect = (key) => {
+  if (key === "toggle") {
+    expanded = !expanded;
+    card.selected = null;
+    card.render();
+  }
+};
 
 function str(value: unknown): string | null {
   return typeof value === "string" && value.trim() ? value.trim() : null;
@@ -125,35 +134,73 @@ function who(w: Work): string | null {
   return [label, key ? harnessName(key) : w.harness, w.host].filter(Boolean).join(" · ") || null;
 }
 
+function toggleDetails(): void {
+  expanded = !expanded;
+  card.selected = null;
+  card.render();
+}
+
+function shortId(id: string | null): string | null {
+  if (!id) return null;
+  const parts = id.split("-");
+  return parts.length >= 2 ? parts[parts.length - 1] ?? id : id.slice(-6);
+}
+
 function draw(): string {
   if (failure) {
     if (failure.down) return card.noRuntime("Following an ask");
     return header("Work") + empty("Scout could not read this ask.", failure.text) + card.footer(null, [openWork()]);
   }
-  if (!work) return header("Work", null, "sending…") + skeleton(2);
+  if (!work) return header("Work", null, "sending…") + skeleton(1);
   const w = work;
   const terminal = TERMINAL.includes(w.phase);
+  const by = who(w);
+  const elapsed = w.startedAt ? age(w.startedAt) : "";
+  const fresh = terminal ? (w.completedAt ? `${w.phase} ${age(w.completedAt)} ago` : w.phase) : elapsed ? `${w.phase} · ${elapsed}` : w.phase;
+  const cancelAction = w.canCancel && !terminal && w.flightId && card.can("tools")
+    ? { id: "cancel", label: cancelling ? "Cancelling…" : "Cancel", disabled: cancelling, run: cancel }
+    : null;
+
+  if (isConciseInlineMode(expanded, card.displayMode)) {
+    const concise = pickConciseStatus(w);
+    const meta = [
+      concise.summary,
+      w.members > 1 ? plural(w.members, "worker") : null,
+      w.events.length > 0 ? plural(w.events.length, "step") : null,
+    ].filter((part): part is string => Boolean(part));
+    const row: Row = {
+      key: "toggle",
+      tone: concise.tone,
+      title: w.title ?? by ?? "Ask",
+      meta,
+      detail: concise.detail,
+      age: age(concise.latestTs ?? (terminal ? w.completedAt : w.startedAt)),
+    };
+    const footerNote = notice ?? (w.flightId ? `id ${shortId(w.flightId)}` : null);
+    return header("Work", by ?? shortId(w.flightId), fresh)
+      + rows([row])
+      + card.footer(footerNote, [
+        cancelAction ?? { id: "details", label: "Details", run: toggleDetails },
+        openWork(),
+      ]);
+  }
+
   const recent = w.events.slice(-3).reverse().map((e): Row => ({
     tone: eventTone(e),
-    title: str(e.summary) ?? str(e.kind) ?? "Event",
+    title: cleanInlineStatus(str(e.summary), w.phase) ?? str(e.kind) ?? "Event",
     meta: [str(e.source)],
     age: age(e.ts),
   }));
   let body = `<div class="c-title">${esc(w.title ?? "Ask")}</div>`;
-  const by = who(w);
   if (by) body += `<div class="c-ctx" title="${esc(w.target ?? "")}">${esc(by)}${w.members > 1 ? ` · ${esc(plural(w.members, "worker"))}` : ""}</div>`;
   body += steps(w);
   if (w.phase === "waiting" && w.waitingOn) body += `<div class="c-ask">${esc(w.waitingOn)}</div>`;
   if (terminal && (w.error || w.answer)) body += `<div class="c-code">${esc((w.phase === "failed" ? w.error ?? w.answer : w.answer ?? w.error) ?? "")}</div>`;
   if (recent.length) body += group("Latest") + rows(recent);
-  const elapsed = w.startedAt ? age(w.startedAt) : "";
-  const fresh = terminal ? (w.completedAt ? `${w.phase} ${age(w.completedAt)} ago` : w.phase) : elapsed ? `${w.phase} · ${elapsed}` : w.phase;
   return header("Work", w.flightId, fresh)
     + body
     + card.footer(notice, [
-      w.canCancel && !terminal && w.flightId && card.can("tools")
-        ? { id: "cancel", label: cancelling ? "Cancelling…" : "Cancel", disabled: cancelling, run: cancel }
-        : null,
+      cancelAction ?? (card.displayMode !== "fullscreen" ? { id: "compact", label: "Compact", run: toggleDetails } : null),
       openWork(),
     ]);
 }

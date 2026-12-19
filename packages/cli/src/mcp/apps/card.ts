@@ -14,6 +14,7 @@ import {
   applyHostStyleVariables,
   type CallToolParams,
   type CallToolResult,
+  type DisplayMode,
   type HostContext,
   type ToolInput,
 } from "./host-bridge.ts";
@@ -167,6 +168,8 @@ export class Card {
   build: BuildInfo | null = null;
   /** Scout web origin from the last result; links are hidden without it. */
   web: string | null = null;
+  /** Current host display mode (`inline` by default; `fullscreen` when expanded by host). */
+  displayMode: DisplayMode = "inline";
   private readonly root: HTMLElement;
   private readonly actions = new Map<string, Action>();
   private linkFallback: string | null = null;
@@ -211,6 +214,10 @@ export class Card {
       applyDocumentTheme(context.theme);
     }
     if (context.styles?.variables) applyHostStyleVariables(context.styles.variables);
+    if (context.displayMode && context.displayMode !== this.displayMode) {
+      this.displayMode = context.displayMode;
+      this.render();
+    }
   }
 
   render(): void {
