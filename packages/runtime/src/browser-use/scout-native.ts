@@ -3170,12 +3170,8 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
 
           const profileMatch = resolved.match;
           const profileScope = profileMatch.profileScope === "personal" ? "personal" : "scout-scoped";
-          // Mode 2 personal authorization is strictly bound to canonical directory identity;
-          // Mode 1 scout-scoped NEVER inherits an unrelated or unbound personal lease for browser-wide regular CDP.
-          const personalAuthorized =
-            profileScope === "personal"
-              ? isPersonalProfilePermitted(request, lease, profileMatch)
-              : request.allowPersonalProfile === true;
+          // Personal permission never identifies the Scout profile on a browser-wide endpoint.
+          const personalAuthorized = profileScope === "personal" && isPersonalProfilePermitted(request, lease, profileMatch);
 
           if (profileScope === "personal" && !personalAuthorized) {
             return {
@@ -3295,8 +3291,8 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
                 url: request.url,
                 controlAvailable: false,
                 error:
-                  "Refusing unpermissioned CDP access on regular Chrome's browser-wide remote debugging endpoint because it cannot isolate the Scout-scoped profile from personal Chrome profiles. "
-                  + "Use the Scout Browser Companion extension in that profile (scout-companion; `scout browser setup` checks it), Scout's built-in browser (scout-desktop), or pass allowPersonalProfile: true if personal-profile access is explicitly intended.",
+                  "Browser-wide remote debugging cannot isolate the Scout profile from personal Chrome profiles. "
+                  + "Use the Scout Browser Companion extension in the dedicated Scout profile and omit profile.",
                 data: {
                   code: "regular_cdp_profile_isolation_unverified",
                   profile: profileMatch.name,

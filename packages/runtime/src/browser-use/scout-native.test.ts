@@ -1153,6 +1153,15 @@ describe("two-mode normal-Chrome profile architecture & macOS com.google.Chrome 
       expect(unisolatedTabs.ok).toBe(false);
       expect((unisolatedTabs.data as { code?: string }).code).toBe("regular_cdp_profile_isolation_unverified");
 
+      // A personal grant cannot bind a browser-wide endpoint to the Scout directory.
+      for (const profile of [undefined, "Scout", "Scout-Staging"]) {
+        const target = { driverId: "agent-1", mode: "regular", profile, allowPersonalProfile: true } as const;
+        expect(await adapter.execute({ ...target, action: "open", url: "https://example.com" }))
+          .toMatchObject({ ok: true, controlAvailable: false, data: { profileDirectory: profile ?? "Scout" } });
+        const tabs = await adapter.execute({ ...target, action: "tabs" });
+        expect(tabs).toMatchObject({ ok: false, controlAvailable: false, data: { code: "regular_cdp_profile_isolation_unverified" } });
+      }
+
       // Explicitly permitted regular CDP allows tabs/snapshot, refuses unmatched tabId (no silent fallback), and refuses Browser.close
       const tabsReceipt = await adapter.execute({
         action: "tabs",
