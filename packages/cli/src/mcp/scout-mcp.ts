@@ -165,6 +165,7 @@ import {
   askScoutQuestion,
   askScoutSessionById,
   attachScoutManagedLocalSession,
+  describeScoutChannelRead,
   listScoutAgents,
   loadScoutFlight,
   loadScoutInvocationLifecycle,
@@ -1295,12 +1296,17 @@ const messagesInboxResultSchema = z.object({
   messages: z.array(brokerMessageSchema),
 });
 
+const channelReadFailure = "Channel history is unavailable. Try again.";
+
 const messagesChannelResultSchema = z.object({
   currentDirectory: z.string(),
   brokerUrl: z.string(),
   channel: z.string(),
   limit: z.number(),
   since: z.number().nullable(),
+  readAs: z.string().optional(),
+  nameRewritten: z.boolean().optional(),
+  conversationId: z.string().optional(),
   messages: z.array(brokerMessageSchema),
 });
 
@@ -5078,13 +5084,18 @@ export function createScoutMcpServer(options: {
         return { view: "room", roomId, senderId: resolvedSenderId, ...roomData };
       }
       if (view === "channel") {
-        const resolvedChannel = channel?.trim() || "shared";
-        const messages = await deps.loadMessages({
-          channel: resolvedChannel,
-          limit: cap,
-          baseUrl: brokerUrl,
-        }).catch(() => []);
-        return { view: "channel", channel: resolvedChannel, senderId: resolvedSenderId, messages };
+        const target = describeScoutChannelRead(channel);
+        const base = { view: "channel", ...target, senderId: resolvedSenderId };
+        try {
+          const messages = await deps.loadMessages({
+            channel: target.channel,
+            limit: cap,
+            baseUrl: brokerUrl,
+          });
+          return { ...base, ok: true, messages };
+        } catch {
+          return { ...base, ok: false, messages: [], detail: channelReadFailure };
+        }
       }
       if (view === "feed") {
         const feed = await deps.readBrokerFeed({
@@ -5825,18 +5836,23 @@ export function createScoutMcpServer(options: {
         options.defaultCurrentDirectory,
       );
       const brokerUrl = deps.resolveBrokerUrl();
-      const resolvedChannel = channel?.trim() || "shared";
+      const target = describeScoutChannelRead(channel);
       const resolvedLimit = limit ?? 20;
-      const messages = await deps.loadMessages({
-        channel: resolvedChannel,
-        since,
-        limit: resolvedLimit,
-        baseUrl: brokerUrl,
-      });
+      let messages: ScoutBrokerMessageRecord[];
+      try {
+        messages = await deps.loadMessages({
+          channel: target.channel,
+          since,
+          limit: resolvedLimit,
+          baseUrl: brokerUrl,
+        });
+      } catch {
+        throw new Error(channelReadFailure);
+      }
       const structuredContent = {
         currentDirectory: resolvedCurrentDirectory,
         brokerUrl,
-        channel: resolvedChannel,
+        ...target,
         limit: resolvedLimit,
         since: since ?? null,
         messages,
