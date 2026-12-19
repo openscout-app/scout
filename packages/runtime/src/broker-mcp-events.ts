@@ -24,6 +24,17 @@ export const mcpEventPrincipalSchema = z.discriminatedUnion("kind", [
   }).strict(),
 ]);
 
+// Local MCP derives the agent from the same session as tools. Never extend
+// the gateway schema: a remote grant must not assert a local process.
+export const localEventPrincipalSchema = z.object({
+  kind: z.literal("local_process"), transport: z.literal("loopback"),
+  agentId: z.string().min(1).max(512), sessionId: z.string().min(1).max(512),
+}).strict();
+export type LocalEventPrincipal = z.infer<typeof localEventPrincipalSchema>;
+type Reader = McpEventPrincipal | LocalEventPrincipal;
+const readerSchema = z.union([localEventPrincipalSchema, mcpEventPrincipalSchema]);
+const pollLeaseMs = 5 * 60_000;
+
 const definitions = [
   { name: "flight.completed", description: "Scout-requested work completed. Only flights requested by or assigned to the connected Scout identity are delivered.", field: "flight_id", required: false,
     fields: ["flight_id", "invocation_id", "requester_id", "agent_id", "summary"] },
@@ -38,6 +49,16 @@ export const MCP_EVENT_DEFINITIONS = definitions.map((def) => ({
   inputSchema: { type: "object", properties: { [def.field]: { type: "string", minLength: 1 } }, required: def.required ? [def.field] : [], additionalProperties: false },
   payloadSchema: { type: "object", properties: Object.fromEntries(def.fields.map((field) => [field, { type: "string" }])), required: [...def.fields], additionalProperties: false },
 }));
+
+function validateFilter(params: { name: string; arguments: Record<string, unknown> }) {
+  const def = definitions.find((d) => d.name === params.name);
+  if (!def) throw new McpEventError(-32023, "Unknown event", { kind: "event" });
+  const field = params.arguments[def.field];
+  if (Object.keys(params.arguments).some((k) => k !== def.field) ||
+    (field !== undefined && (typeof field !== "string" || !field.trim() || field.length > 512)) || (def.required && !field)) {
+    throw new McpEventError(-32602, "Invalid event filter");
+  }
+}
 
 function canonical(value: unknown): string {
   if (value && typeof value === "object" && !Array.isArray(value)) {
@@ -69,7 +90,7 @@ export class BrokerMcpEvents {
   private readonly pending = new Map<string, Promise<unknown>>();
   private readonly verifications = new Map<string, { until: number; at: Promise<number> }>();
   constructor(private readonly db: ControlPlaneSqliteTransactionalDatabase, private readonly resources: BrokerMcpEventResources,
-    private readonly options: { now?: () => number; post?: WebhookPost; permits?: (p: McpEventPrincipal, target: PrincipalAccessTarget) => boolean } = {}) {
+    private readonly options: { now?: () => number; post?: WebhookPost; permits?: (p: Reader, target: PrincipalAccessTarget) => boolean } = {}) {
     db.exec(`CREATE TABLE IF NOT EXISTS mcp_event_subscriptions (
       id TEXT PRIMARY KEY, principal TEXT NOT NULL, name TEXT NOT NULL, args TEXT NOT NULL, url TEXT NOT NULL,
       secret TEXT NOT NULL, previous_secret TEXT, rotate_until INTEGER NOT NULL DEFAULT 0,
@@ -80,6 +101,7 @@ export class BrokerMcpEvents {
       CREATE INDEX IF NOT EXISTS mcp_event_outbox_due ON mcp_event_outbox(next_at, lease_until);
       CREATE TABLE IF NOT EXISTS mcp_event_source_states (id TEXT PRIMARY KEY, state TEXT NOT NULL);
       CREATE INDEX IF NOT EXISTS mcp_event_jobs ON mcp_event_outbox(subscription_id);
+      CREATE TABLE IF NOT EXISTS mcp_local_overflow (id TEXT PRIMARY KEY, token TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS mcp_subject_cursors (id TEXT PRIMARY KEY, last_seq INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS mcp_subject_clock (id INTEGER PRIMARY KEY, seq INTEGER NOT NULL);
       INSERT OR IGNORE INTO mcp_subject_clock VALUES (1, 0);
@@ -129,14 +151,27 @@ export class BrokerMcpEvents {
     return check.at;
   }
   private now() { return this.options.now?.() ?? Date.now(); }
-  permits(p: McpEventPrincipal, action: PrincipalAccessTarget["action"], url?: string, args?: Record<string, unknown>) {
+  permits(p: Reader, action: PrincipalAccessTarget["action"], url?: string, args?: Record<string, unknown>) {
     const id = args?.channel_id ?? args?.work_id ?? args?.flight_id ?? args?.session_id ?? args?.resource;
     return this.options.permits?.(p, { action, domain: url ? new URL(url).hostname : undefined,
       resourceId: typeof id === "string" ? id : undefined }) !== false;
   }
   list() { return { events: MCP_EVENT_DEFINITIONS, subjects: { delivery: ["poll", "session", "webhook"], wildcards: ["*", ">"] } }; }
-  private identity(principal: McpEventPrincipal, input: unknown, subscribe: boolean) {
-    const p = mcpEventPrincipalSchema.parse(principal);
+  localList() {
+    return { events: MCP_EVENT_DEFINITIONS.map(event => ({ ...event, delivery: ["poll"] })) };
+  }
+  private identity(principal: Reader, input: unknown, subscribe: boolean) {
+    const p = readerSchema.parse(principal);
+    if (p.kind === "local_process") {
+      const params = z.object({
+        name: z.string(), arguments: z.record(z.string(), z.unknown()).default({}),
+        delivery: z.object({ mode: z.literal("poll") }).strict(),
+        cursor: z.null().optional(), _meta: z.unknown().optional(),
+      }).strict().parse(input);
+      validateFilter(params);
+      // Separate readers even for two subscriptions with identical filters.
+      return { p, params: { ...params, delivery: { secret: "" }, ttlMs: pollLeaseMs }, url: "", id: "sub_" + randomUUID() };
+    }
     if (input && typeof input === "object" && "subject" in input) {
       const parsed = z.object({
         subject: z.string().refine(v => validSubject(v, true)), once: z.boolean().default(false),
@@ -166,24 +201,19 @@ export class BrokerMcpEvents {
       _meta: z.record(z.string(), z.unknown()).optional(),
     }).strict();
     const params = schema.parse(input);
-    const def = definitions.find((d) => d.name === params.name);
-    if (!def) throw new McpEventError(-32023, "Unknown event", { kind: "event" });
+    validateFilter(params);
     if (subscribe && !params.delivery.mode) throw new McpEventError(-32602, "A delivery mode is required");
     if (params.delivery.mode && params.delivery.mode !== "webhook") {
       throw new McpEventError(-32026, "This event supports webhook delivery", { feature: "deliveryMode", value: params.delivery.mode });
-    }
-    const field = params.arguments[def.field];
-    if (Object.keys(params.arguments).some((k) => k !== def.field) ||
-      (field !== undefined && (typeof field !== "string" || !field.trim() || field.length > 512)) || (def.required && !field)) {
-      throw new McpEventError(-32602, "Invalid event filter");
     }
     if (subscribe) validateWebhookSecret(params.delivery.secret);
     const url = parseWebhookUrl(params.delivery.url).href;
     const id = `sub_${hash([p, params.name, params.arguments, url])}`;
     return { p, params, url, id };
   }
-  private authorized(p: McpEventPrincipal, name: string, args: Record<string, unknown>, flight?: FlightRecord): boolean {
+  private authorized(p: Reader, name: string, args: Record<string, unknown>, flight?: FlightRecord): boolean {
     if (name.startsWith("@")) {
+      if (p.kind === "local_process") return false;
       if (args.mode === "session" && (!this.resources.wake || !this.canWake(p, String(args.target)))) return false;
       const kind = name.slice(1).split(".")[0];
       return !args.resource || kind === "*" || this.canRead(p, kind, String(args.resource));
@@ -201,16 +231,32 @@ export class BrokerMcpEvents {
     return [record.ownerId, record.createdById, record.requestedById].includes(p.agentId) ||
       Boolean(record.conversationId && this.resources.channel(record.conversationId)?.participantIds.includes(p.agentId));
   }
-  async subscribe(principal: McpEventPrincipal, input: unknown) {
-    const { p, params, url, id } = this.identity(principal, input, true);
-    const task = (this.pending.get(id) ?? Promise.resolve()).catch(() => {}).then(async () => {
-      if (!this.permits(p, "write", url, params.arguments) || !this.permits(p, "read", url, params.arguments) || !this.authorized(p, params.name, params.arguments)) throw new McpEventError(-32024, "Event resource is not accessible");
+  async subscribe(principal: Reader, input: unknown) {
+    return this.openSubscription(principal, input, false);
+  }
+  private async openSubscription(principal: Reader, input: unknown, implicit: boolean) {
+    const { p, params, url, id: freshId } = this.identity(principal, input, true);
+    // Serialize concurrent first polls by identity and filter, but never reuse
+    // an expired reader's cursor or coalesce explicit subscriptions.
+    const key = implicit ? "poll_" + hash([p, params.name, params.arguments]) : freshId;
+    const id = implicit ? key + "_" + freshId : freshId;
+    const task = (this.pending.get(key) ?? Promise.resolve()).catch(() => {}).then(async () => {
+      const active = implicit ? this.db.query<{ id: string; last_seq: number; expires_at: number }>(
+        `SELECT s.id, c.last_seq, s.expires_at FROM mcp_event_subscriptions s
+         JOIN mcp_subject_cursors c ON c.id = s.id WHERE s.id GLOB ? AND s.expires_at > ?`
+      ).get(key + "_*", this.now()) : null;
+      if (!this.permits(p, "write", url, params.arguments) || !this.permits(p, "read", url, params.arguments) || !this.authorized(p, params.name, params.arguments)) {
+        if (active) this.remove(active.id);
+        throw new McpEventError(-32024, "Event resource is not accessible");
+      }
+      if (active) return { id: active.id, refreshBefore: new Date(active.expires_at).toISOString(),
+        cursor: active.id + ":" + active.last_seq, truncated: false };
       const secret = params.delivery.secret!;
       const old = this.db.query<Sub>("SELECT * FROM mcp_event_subscriptions WHERE id = ?").get(id);
       const now = this.now();
       const activeCount = this.db.query<{ count: number }>("SELECT COUNT(*) AS count FROM mcp_event_subscriptions WHERE principal = ? AND expires_at > ?").get(canonical(p), now)?.count ?? 0;
       if ((!old || old.expires_at <= now) && activeCount >= 100) throw new McpEventError(-32025, "Subscription limit reached", { limit: "subscriptions", max: 100 });
-      const verifiedAt = url ? await this.verifyDestination(p, url, id, secret) : now;
+      const verifiedAt = url && p.kind !== "local_process" ? await this.verifyDestination(p, url, id, secret) : now;
       if (!this.permits(p, "write", url, params.arguments) || !this.permits(p, "read", url, params.arguments) || !this.authorized(p, params.name, params.arguments)) throw new McpEventError(-32024, "Event resource is not accessible");
       const at = this.now();
       const expires = at + Math.min(params.ttlMs ?? 86_400_000, 7 * 86_400_000);
@@ -224,25 +270,28 @@ export class BrokerMcpEvents {
           .run(id, canonical(p), params.name, canonical(params.arguments), url, secret,
             old && old.expires_at > at && old.secret !== secret ? old.secret : old && old.rotate_until > at ? old.previous_secret : null,
             old && old.expires_at > at && old.secret !== secret ? at + 60_000 : old?.rotate_until ?? 0, expires, verifiedAt, old && old.expires_at > at ? old.created_at : at);
-        if (params.name.startsWith("@") && (!old || old.expires_at <= at))
+        if (p.kind === "local_process")
+          this.db.query("INSERT INTO mcp_subject_cursors VALUES (?, 0)").run(id);
+        else if (params.name.startsWith("@") && (!old || old.expires_at <= at))
           this.db.query("INSERT OR REPLACE INTO mcp_subject_cursors SELECT ?, seq FROM mcp_subject_clock").run(id);
         if (params.name === "work.waiting") {
           const work = this.resources.work(String(params.arguments.work_id));
           if (work?.kind === "work_item") this.db.query("INSERT INTO mcp_event_source_states VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET state=excluded.state").run(`work:${work.id}`, work.state);
         }
       })();
-      return { id, refreshBefore: new Date(expires).toISOString(), cursor: null, truncated: false };
+      return { id, refreshBefore: new Date(expires).toISOString(), cursor: p.kind === "local_process" ? id + ":0" : null, truncated: false };
     });
-    this.pending.set(id, task);
-    try { return await task; } finally { if (this.pending.get(id) === task) this.pending.delete(id); }
+    this.pending.set(key, task);
+    try { return await task; } finally { if (this.pending.get(key) === task) this.pending.delete(key); }
   }
-  async unsubscribe(principal: McpEventPrincipal, input: unknown) {
+  async unsubscribe(principal: Reader, input: unknown) {
     if (input && typeof input === "object" && "subscriptionId" in input) {
       const row = this.owned(principal, input.subscriptionId);
       if (!this.permits(principal, "write", row.url, JSON.parse(row.args))) throw new McpEventError(-32024, "Principal policy denied");
       this.remove(row.id);
       return {};
     }
+    if (principal.kind === "local_process") throw new McpEventError(-32602, "Expected subscriptionId");
     const { id, p, url, params } = this.identity(principal, input, false);
     const task = (this.pending.get(id) ?? Promise.resolve()).catch(() => {}).then(() => {
       if (!this.permits(p, "write", url, params.arguments)) throw new McpEventError(-32024, "Principal policy denied");
@@ -255,6 +304,7 @@ export class BrokerMcpEvents {
     try { return await task; } finally { if (this.pending.get(id) === task) this.pending.delete(id); }
   }
   private remove(id: string) {
+    this.db.query("DELETE FROM mcp_local_overflow WHERE id = ?").run(id);
     this.db.query("DELETE FROM mcp_subject_cursors WHERE id = ?").run(id);
     this.signal(id);
     this.db.query("DELETE FROM mcp_event_subscriptions WHERE id = ?").run(id);
@@ -321,9 +371,9 @@ export class BrokerMcpEvents {
     }
     if (key && seq) this.db.query("INSERT OR IGNORE INTO mcp_event_seen VALUES (?, ?)").run(seen, this.now() + 8 * 86_400_000);
   }
-  private owned(p: McpEventPrincipal, id: unknown) {
+  private owned(p: Reader, id: unknown) {
     const row = this.db.query<Sub>("SELECT * FROM mcp_event_subscriptions WHERE id = ? AND principal = ? AND expires_at > ?")
-      .get(z.string().parse(id), canonical(mcpEventPrincipalSchema.parse(p)), this.now());
+      .get(z.string().parse(id), canonical(readerSchema.parse(p)), this.now());
     if (!row) throw new McpEventError(-32023, "Unknown subscription");
     return row;
   }
@@ -343,6 +393,65 @@ export class BrokerMcpEvents {
   }
   private readonly listeners = new Map<string, () => void>();
   private signal(id: string) { this.listeners.get(id)?.(); }
+  // Claude subscribes by polling with a null cursor. A cursor acknowledges
+  // only the previous page: retrying a lost response repeats its event IDs.
+  async localPoll(p: LocalEventPrincipal, input: unknown) {
+    const params = z.object({
+      name: z.string(), arguments: z.record(z.string(), z.unknown()).default({}),
+      cursor: z.string().nullable().optional(), maxEvents: z.number().int().positive().default(100),
+      maxAgeMs: z.number().int().nonnegative().optional(), _meta: z.unknown().optional(),
+    }).strict().parse(input);
+    const { name, arguments: args } = params;
+    const page = { nextPollMs: 3000, hasMore: false, truncated: false };
+    const start = params.cursor ?? (await this.openSubscription(p, { name, arguments: args, delivery: { mode: "poll" } }, true)).cursor!;
+    const [id, position, ack, extra] = start.split(":");
+    const after = Number(position);
+    if (!id || !Number.isSafeInteger(after) || after < 0 || position !== String(after) ||
+        extra !== undefined || (ack !== undefined && !z.string().uuid().safeParse(ack).success))
+      throw new McpEventError(-32602, "Invalid poll cursor");
+    const sub = this.owned(p, id);
+    if (sub.name !== name || sub.args !== canonical(args)) throw new McpEventError(-32602, "Poll cursor does not match event filter");
+    if (!this.permits(p, "read", undefined, args) || !this.authorized(p, name, args)) {
+      this.remove(id);
+      throw new McpEventError(-32024, "Event access revoked");
+    }
+    const last = this.db.query<{ last_seq: number }>("SELECT last_seq FROM mcp_subject_cursors WHERE id = ?").get(id)!.last_seq;
+    if (after < last || (after > last && !this.db.query("SELECT id FROM mcp_event_outbox WHERE id = ?").get(id + ":" + after)))
+      throw new McpEventError(-32602, "Unknown poll position");
+    const limit = Math.min(params.maxEvents, 100);
+    const now = this.now();
+    const rows = this.db.query<{ body: string }>(`SELECT body FROM mcp_event_outbox WHERE subscription_id = ?
+      AND json_extract(body, '$.seq') > ? ORDER BY rowid LIMIT ?`).all(id, after, limit + 1);
+    // An in-flight page may predate the loss. Only an echoed token from a
+    // page that actually reported this overflow acknowledges it.
+    const loss = this.db.query<{ token: string }>("SELECT token FROM mcp_local_overflow WHERE id = ?").get(id)?.token;
+    const report = loss !== undefined && loss !== ack;
+    if (report) page.truncated = true;
+    let cursor = id + ":" + after;
+    const events = [];
+    for (const row of rows.slice(0, limit)) {
+      const { seq, ...event } = JSON.parse(row.body);
+      cursor = id + ":" + seq;
+      if (params.maxAgeMs !== undefined && Date.parse(event.timestamp) < now - params.maxAgeMs) {
+        page.truncated = true;
+        continue;
+      }
+      if (name === "flight.completed") {
+        const flight = this.resources.flight(event.data.flight_id);
+        if (!flight || !this.authorized(p, name, args, flight) || !this.permits(p, "read", undefined, event.data)) continue;
+      }
+      events.push(event);
+    }
+    this.db.transaction(() => {
+      this.db.query("UPDATE mcp_event_subscriptions SET expires_at = ? WHERE id = ?").run(now + pollLeaseMs, id);
+      if (ack) this.db.query("DELETE FROM mcp_local_overflow WHERE id = ? AND token = ?").run(id, ack);
+      if (after > last) {
+        this.db.query("UPDATE mcp_subject_cursors SET last_seq = ? WHERE id = ?").run(after, id);
+        this.db.query("DELETE FROM mcp_event_outbox WHERE subscription_id = ? AND json_extract(body, '$.seq') <= ?").run(id, after);
+      }
+    })();
+    return { ...page, events, cursor: report ? cursor + ":" + loss : cursor, hasMore: rows.length > limit };
+  }
   poll(p: McpEventPrincipal, id: string) {
     const sub = this.owned(p, id);
     if (JSON.parse(sub.args).mode !== "poll" || !this.permits(p, "read")) throw new McpEventError(-32024, "Poll not permitted");
@@ -446,10 +555,11 @@ export class BrokerMcpEvents {
       if (!subscriptions.length) continue;
       const eventId = `evt_${hash([name, id])}`;
       if (this.db.query("SELECT id FROM mcp_event_seen WHERE id = ?").get(eventId)) continue;
-      const body = JSON.stringify({ eventId, name, timestamp: new Date(at).toISOString(), data, cursor: null });
+      const occurrence = { eventId, name, timestamp: new Date(at).toISOString(), data };
+      const body = JSON.stringify({ ...occurrence, cursor: null });
       let consumed = false;
       for (const sub of subscriptions) {
-        const p = JSON.parse(sub.principal) as McpEventPrincipal;
+        const p = JSON.parse(sub.principal) as Reader;
         const args = JSON.parse(sub.args);
         if (Object.entries(args).some(([k, value]) => data[k] !== value) || !this.authorized(p, name, args, flight)) continue;
         // No replay: subscriptions see records accepted after their creation. Queued deliveries survive restarts.
@@ -458,9 +568,16 @@ export class BrokerMcpEvents {
         // Overflow drops only this subscription's delivery. Mark the source seen
         // even if every matching queue is full so a later capture cannot replay it.
         consumed = true;
-        if (count >= 1000) continue;
-        this.db.query("INSERT OR IGNORE INTO mcp_event_outbox (id, subscription_id, body, next_at) VALUES (?, ?, ?, ?)")
-          .run(`${sub.id}:${eventId}`, sub.id, body, this.now());
+        if (count >= 1000) {
+          if (p.kind === "local_process")
+            this.db.query("INSERT OR REPLACE INTO mcp_local_overflow VALUES (?, ?)").run(sub.id, randomUUID());
+          continue;
+        }
+        const insert = this.db.query("INSERT OR IGNORE INTO mcp_event_outbox (id, subscription_id, body, next_at) VALUES (?, ?, ?, ?)");
+        if (p.kind === "local_process") {
+          const { seq } = this.db.query<{ seq: number }>("UPDATE mcp_subject_clock SET seq = seq + 1 RETURNING seq").get()!;
+          insert.run(sub.id + ":" + seq, sub.id, JSON.stringify({ ...occurrence, seq }), this.now());
+        } else insert.run(`${sub.id}:${eventId}`, sub.id, body, this.now());
       }
       if (consumed) this.db.query("INSERT OR IGNORE INTO mcp_event_seen VALUES (?, ?)").run(eventId, this.now() + 8 * 86_400_000);
     }
