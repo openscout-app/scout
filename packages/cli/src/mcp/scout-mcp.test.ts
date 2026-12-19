@@ -3701,16 +3701,28 @@ test("show MCP is discoverable and sends local path, caption and resolved caller
 });
 
 test("show MCP keeps removal and restoration distinct from publishing", async () => {
-  const originalFetch = globalThis.fetch;
   const requests: unknown[] = [];
   const id = "16c752aa-0060-42f5-911b-b5ca75b63bb5";
+  const dir = mkdtempSync(join(tmpdir(), "mcp-show-"));
+  tempPaths.add(dir);
+  const socket = join(dir, "show.sock");
+  const keys = ["OPENSCOUT_BROKER_PORT", "OPENSCOUT_BROKER_SOCKET_PATH", "OPENSCOUT_BROKER_SOCKET_ONLY"];
+  const saved = new Map(keys.map(key => [key, process.env[key]]));
+  let refusal: Response | undefined;
+  const runtime = Bun.serve({
+    unix: socket,
+    async fetch(request) {
+      const body = await request.json() as { removed: boolean; dryRun: boolean };
+      requests.push([request.method, new URL(request.url).pathname, body]);
+      return refusal ?? Response.json({ id, ...body, count: 1, changed: true });
+    },
+  });
   try {
-    globalThis.fetch = (async (input, init) => {
-      const body = JSON.parse(String(init?.body));
-      requests.push([new URL(String(input)).pathname, body]);
-      return Response.json({ id, ...body, count: 1, changed: true });
-    }) as typeof fetch;
-    const { client } = await connectTestServer({});
+    // Visibility writes are local. Exercise the socket without allowing an HTTP fallback.
+    process.env.OPENSCOUT_BROKER_PORT = "1";
+    process.env.OPENSCOUT_BROKER_SOCKET_PATH = socket;
+    process.env.OPENSCOUT_BROKER_SOCKET_ONLY = "1";
+    const { client } = await connectTestServer({ resolveBrokerUrl: () => "http://127.0.0.1:1" });
     const tool = (await client.listTools()).tools.find(t => t.name === "show");
     expect(tool?.inputSchema.properties).toMatchObject({ remove: expect.anything(), restore: expect.anything(), dryRun: expect.anything() });
     for (const args of [{ remove: id, dryRun: true }, { remove: id }, { restore: id, dryRun: true }, { restore: id }]) {
@@ -3724,15 +3736,22 @@ test("show MCP keeps removal and restoration distinct from publishing", async ()
       expect((await client.callTool({ name: "show", arguments: args })).isError).toBe(true);
     }
     expect(requests).toEqual([[true, true], [true, false], [false, true], [false, false]].map(([removed, dryRun]) =>
-      [`/v1/shows/${id}/visibility`, { removed, dryRun }]));
+      ["POST", `/v1/shows/${id}/visibility`, { removed, dryRun }]));
     for (const response of [
       Response.json({ error: "not_found" }, { status: 404 }),
       Response.json({ id, removed: true, count: 1, changed: true, dryRun: true }),
     ]) {
-      globalThis.fetch = (async () => response) as unknown as typeof fetch;
+      refusal = response;
       expect((await client.callTool({ name: "show", arguments: { remove: id } })).isError).toBe(true);
     }
-  } finally { globalThis.fetch = originalFetch; }
+    expect(requests).toHaveLength(6);
+  } finally {
+    for (const [key, previous] of saved) {
+      if (previous === undefined) delete process.env[key];
+      else process.env[key] = previous;
+    }
+    await runtime.stop(true);
+  }
 });
 
 test("show MCP does not expose visibility to a remote principal or the read-only Codex Canvas", async () => {
