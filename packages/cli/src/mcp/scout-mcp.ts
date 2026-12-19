@@ -847,7 +847,10 @@ type ScoutMcpDependencies = {
     requesterId: string,
     baseUrl: string,
   ) => Promise<ScoutLabelCancelTarget[] | null>;
-  loadMeshOverview?: (machine?: string) => Promise<ScoutMeshOverview>;
+  loadMeshOverview?: (
+    machine?: string,
+    options?: { requireUnique?: boolean; skipStale?: boolean },
+  ) => Promise<ScoutMeshOverview>;
   readDecisions?: typeof readBrokerDecisions;
   resolveCrewRole?: (
     role: string,
@@ -3997,13 +4000,20 @@ function defaultScoutMcpDependencies(
     loadMeshOverview: (() => {
       const overviewCache = new Map<string, TtlCacheEntry<ScoutMeshOverview>>();
       const inventoryCache = new Map<string, TtlCacheEntry<Awaited<ReturnType<typeof loadScoutMachineInventory>>>>();
-      return async (machine?: string) => {
-        const key = machine?.trim().toLowerCase() || "__all__";
+      return async (machine?: string, loadOptions?: { requireUnique?: boolean; skipStale?: boolean }) => {
+        const suffix = `${loadOptions?.requireUnique ? ":u" : ""}${loadOptions?.skipStale ? ":s" : ""}`;
+        const key = `${machine?.trim().toLowerCase() || "__all__"}${suffix}`;
+        let inv: Awaited<ReturnType<typeof loadScoutMachineInventory>> | undefined;
         if (machine) {
-          const inv = await cachedWithTtl(inventoryCache, "inv", 10_000, () => loadScoutMachineInventory());
+          inv = await cachedWithTtl(inventoryCache, "inv", 10_000, () => loadScoutMachineInventory());
           const nodes = Object.values({ ...inv.knownNodes, [inv.localNode.id]: inv.localNode });
-          const matches = resolveScoutMachines(nodes, machine);
-          if (matches.length === 0) {
+          let matches: ReturnType<typeof resolveScoutMachines>;
+          try {
+            matches = resolveScoutMachines(nodes, machine);
+          } catch {
+            return { machines: [], howTo: "" };
+          }
+          if (matches.length === 0 || (loadOptions?.requireUnique && matches.length !== 1)) {
             return { machines: [], howTo: "" };
           }
         }
@@ -4011,7 +4021,10 @@ function defaultScoutMcpDependencies(
           overviewCache,
           key,
           5_000,
-          () => loadScoutMeshOverview(machine ? { machine } : {}),
+          () => loadScoutMeshOverview(
+            machine ? { machine, ...loadOptions } : {},
+            inv ? { inventory: inv } : {},
+          ),
         );
       };
     })(),
@@ -6407,9 +6420,10 @@ export function createScoutMcpServer(options: {
     const host = query.replace(/^@/, "").trim();
     if (!host || /\s/.test(host)) return undefined;
     const load = deps.loadMeshOverview
-      ?? ((machine?: string) => loadScoutMeshOverview(machine ? { machine, requireUnique: true, skipStale: true } : {}));
+      ?? ((machine?: string, opts?: { requireUnique?: boolean; skipStale?: boolean }) =>
+        loadScoutMeshOverview(machine ? { machine, ...opts } : {}));
     try {
-      const overview = await load(host);
+      const overview = await load(host, { requireUnique: true, skipStale: true });
       return overview.machines.length === 1 ? overview.machines[0] : undefined;
     } catch {
       // Not a machine name, or the broker could not list machines: the agent
