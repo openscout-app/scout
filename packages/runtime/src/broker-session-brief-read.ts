@@ -2,7 +2,7 @@ import { constants } from "node:fs";
 import { open, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, isAbsolute, relative, resolve, sep } from "node:path";
-import { redactSecrets } from "@openscout/agent-sessions";
+import { codexTaskCompleteError } from "@openscout/agent-sessions";
 import { classifyClaudeCodePrompt } from "@openscout/agent-sessions/adapters/claude-code/prompt-markup";
 import { classifyCodexPrompt } from "@openscout/agent-sessions/adapters/codex/prompt-markup";
 import {
@@ -31,6 +31,8 @@ import {
   type ObservedSessionReadDeps,
 } from "./broker-observed-sessions-read.js";
 import { execSystemFile } from "./system-probes/exec.js";
+import { redactSessionText } from "./session-text-redaction.js";
+import { detectEndOfTurnAsk, formatEndOfTurnAsk, type EndOfTurnAsk } from "./session-turn-ask.js";
 import { getCachedTailDiscovery } from "./tail/index.js";
 import { CodexSource } from "./tail/codex-source.js";
 import type { DiscoveredTranscript } from "./tail/types.js";
@@ -63,7 +65,7 @@ export type SessionBriefReadDeps = ObservedSessionReadDeps & {
   readWorkspaceFootprint?: (cwd: string | null) => Promise<ObservedSessionWorkspaceFootprint>;
 };
 
-class SessionBriefError extends Error {
+export class SessionBriefError extends Error {
   constructor(
     public code: string,
     public status = 503,
@@ -95,7 +97,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
 
-function foldHomePrefix(text: string): string {
+export function foldHomePrefix(text: string): string {
   const home = homedir();
   if (!home || home === sep) return text;
   const prefix = home.endsWith(sep) ? home : `${home}${sep}`;
@@ -103,9 +105,9 @@ function foldHomePrefix(text: string): string {
 }
 
 /** Redact registered secrets BEFORE clipping so a token straddling the boundary never leaks. */
-function redactAndClip(text: string | null | undefined, maxChars: number): string | null {
+export function redactAndClip(text: string | null | undefined, maxChars: number): string | null {
   if (typeof text !== "string") return null;
-  const scrubbed = redactSecrets(foldHomePrefix(text)).replace(/\s+/gu, " ").trim();
+  const scrubbed = foldHomePrefix(redactSessionText(text)).replace(/\s+/gu, " ").trim();
   if (!scrubbed) return null;
   if (scrubbed.length <= maxChars) return scrubbed;
   return maxChars <= 1 ? scrubbed.slice(0, maxChars) : `${scrubbed.slice(0, maxChars - 1)}…`;
@@ -236,15 +238,18 @@ export async function readWorkspaceFootprint(cwd: string | null): Promise<Observ
   };
 }
 
-type BoundedTranscriptWindow = {
+export type BoundedTranscriptWindow = {
   headText: string;
   tailText: string;
+  /** Aligned source bytes for normalized links, from the same snapshot as the brief. */
+  tailBytes: Buffer;
+  tailOffset: number;
   transcriptBytes: number;
   headTailTruncated: boolean;
   mtimeMs: number;
 };
 
-async function readExactRange(
+export async function readExactRange(
   fd: Awaited<ReturnType<typeof open>>,
   position: number,
   length: number,
@@ -264,7 +269,7 @@ async function readExactRange(
  * Bounded head+tail transcript read with `O_RDONLY | O_NONBLOCK | O_NOFOLLOW`.
  * Never follows symlinks and never fails with 413 on huge active transcripts.
  */
-async function readBoundedTranscriptWindow(path: string): Promise<BoundedTranscriptWindow> {
+export async function readBoundedTranscriptWindow(path: string): Promise<BoundedTranscriptWindow> {
   const noFollow = typeof constants.O_NOFOLLOW === "number" ? constants.O_NOFOLLOW : 0;
   let fd: Awaited<ReturnType<typeof open>>;
   try {
@@ -280,7 +285,8 @@ async function readBoundedTranscriptWindow(path: string): Promise<BoundedTranscr
     }
     const decoder = new TextDecoder("utf-8", { fatal: false });
     let headText: string;
-    let tailText: string;
+    let tailBytes: Buffer;
+    let tailOffset = 0;
     let transcriptBytes: number;
     let headTailTruncated: boolean;
 
@@ -288,7 +294,7 @@ async function readBoundedTranscriptWindow(path: string): Promise<BoundedTranscr
       const fullBuffer = await readExactRange(fd, 0, before.size);
       const decoded = decoder.decode(fullBuffer);
       headText = decoded;
-      tailText = decoded;
+      tailBytes = fullBuffer;
       transcriptBytes = fullBuffer.byteLength;
       headTailTruncated = false;
     } else {
@@ -302,7 +308,8 @@ async function readBoundedTranscriptWindow(path: string): Promise<BoundedTranscr
       const tailAligned = firstTailNewline >= 0 ? tailRaw.subarray(firstTailNewline + 1) : Buffer.alloc(0);
 
       headText = decoder.decode(headAligned);
-      tailText = decoder.decode(tailAligned);
+      tailBytes = tailAligned;
+      tailOffset = tailStart + tailRaw.length - tailAligned.length;
       transcriptBytes = headRaw.byteLength + tailRaw.byteLength;
       headTailTruncated = true;
     }
@@ -314,7 +321,9 @@ async function readBoundedTranscriptWindow(path: string): Promise<BoundedTranscr
 
     return {
       headText,
-      tailText,
+      tailText: headTailTruncated ? decoder.decode(tailBytes) : headText,
+      tailBytes,
+      tailOffset,
       transcriptBytes,
       headTailTruncated,
       mtimeMs: after.mtimeMs,
@@ -505,7 +514,7 @@ function firstStringField(record: Record<string, unknown>, keys: readonly string
   return null;
 }
 
-function classifyToolAction(
+export function classifyToolAction(
   rawToolName: string,
   rawInput: unknown,
   cwd: string | null,
@@ -645,7 +654,7 @@ function extractQuestionPrompt(rawInput: unknown): string {
   const first = questions.find(isRecord);
   const q = (first && firstStringField(first, ["question", "header", "prompt"]))
     ?? firstStringField(parsed, ["question", "prompt", "message", "description"]);
-  return q ?? "Question awaiting answer";
+  return q ? redactSessionText(q) : "Question awaiting answer";
 }
 
 function extractHeaderExitCode(rawResultContent: unknown): number | null {
@@ -720,7 +729,14 @@ function recordTouchMapAdd(
   });
 }
 
-type ProjectedTranscript = {
+/** One brief blocker line with the kind of thing that blocks. */
+export type ProjectedBriefBlocker = {
+  kind: "approval" | "question" | "choice" | "stated_blocker" | "failure" | "error";
+  text: string;
+  options?: string[];
+};
+
+export type ProjectedTranscript = {
   cwd: string | null;
   goal: string | null;
   latestIntent: string | null;
@@ -728,6 +744,10 @@ type ProjectedTranscript = {
   touchedFiles: ObservedSessionMaterialFile[];
   activity: ObservedSessionActivity;
   blockers: string[];
+  /** `blockers` with their kinds, in the same order. */
+  blockerDetails: ProjectedBriefBlocker[];
+  /** What the final reply of a finished turn left for the operator, if anything. */
+  endOfTurnAsk: EndOfTurnAsk | null;
 };
 
 function verifyObservedIdentity(
@@ -909,7 +929,7 @@ function extractHeadGoalAndTouches(
   return redactAndClip(goal, OBSERVED_SESSION_BRIEF_LIMITS.goalChars);
 }
 
-function projectTranscriptBrief(input: {
+export function projectTranscriptBrief(input: {
   identity: ObservedSessionIdentity;
   transcript: DiscoveredTranscript;
   window: BoundedTranscriptWindow;
@@ -941,6 +961,8 @@ function projectTranscriptBrief(input: {
   const openQuestions = new Map<string, TrackedQuestion>();
   const streamTextByIndex = new Map<number, string>();
   let latestIntentRaw: string | null = null;
+  // The newest agent reply not followed by a tool call or operator message.
+  let finalReplyRaw: string | null = null;
   let latestRecordAt: number | null = null;
   let turnOpen = false;
   let lastStepFailed = false;
@@ -948,6 +970,7 @@ function projectTranscriptBrief(input: {
   let actionSeq = 0;
 
   const pushAction = (id: string, name: string, rawInput: unknown, at: number | null): void => {
+    finalReplyRaw = null;
     const lower = name.trim().toLowerCase();
     if (QUESTION_TOOLS.has(lower)) {
       openQuestions.set(id, {
@@ -1006,6 +1029,7 @@ function projectTranscriptBrief(input: {
     openActions.clear();
     openQuestions.clear();
     streamTextByIndex.clear();
+    finalReplyRaw = null;
     turnOpen = true;
     lastStepFailed = false;
     lastFatalErrorText = null;
@@ -1044,15 +1068,18 @@ function projectTranscriptBrief(input: {
         const content = message?.content ?? record.content;
         if (typeof content === "string" && content.trim()) {
           latestIntentRaw = content.trim();
+          finalReplyRaw = latestIntentRaw;
           lastStepFailed = false;
           lastFatalErrorText = null;
         } else if (Array.isArray(content)) {
           const textParts: string[] = [];
+          let sawToolUse = false;
           for (const part of content) {
             if (!isRecord(part)) continue;
             if (part.type === "text" && typeof part.text === "string" && part.text.trim()) {
               textParts.push(part.text.trim());
             } else if (part.type === "tool_use") {
+              sawToolUse = true;
               const id = firstStringField(part, ["id", "tool_use_id"]) ?? `act:${++actionSeq}`;
               const name = firstStringField(part, ["name", "tool_name"]) ?? "tool";
               pushAction(id, name, part.input, ts);
@@ -1060,6 +1087,7 @@ function projectTranscriptBrief(input: {
           }
           if (textParts.length > 0) {
             latestIntentRaw = textParts.join("\n").trim();
+            finalReplyRaw = sawToolUse ? null : latestIntentRaw;
             lastStepFailed = false;
             lastFatalErrorText = null;
           }
@@ -1133,6 +1161,7 @@ function projectTranscriptBrief(input: {
           const cleaned = stripCodexHostDirectives(payload.message);
           if (cleaned) {
             latestIntentRaw = cleaned;
+            finalReplyRaw = cleaned;
             lastStepFailed = false;
             lastFatalErrorText = null;
           }
@@ -1170,8 +1199,8 @@ function projectTranscriptBrief(input: {
           turnOpen = false;
           openQuestions.clear();
           if (evType === "task_complete") {
-            lastStepFailed = false;
-            lastFatalErrorText = null;
+            lastFatalErrorText = codexTaskCompleteError(payload);
+            lastStepFailed = lastFatalErrorText !== null;
           }
         } else if (evType === "error") {
           turnOpen = false;
@@ -1188,6 +1217,7 @@ function projectTranscriptBrief(input: {
             const cleaned = rawText ? stripCodexHostDirectives(rawText) : "";
             if (cleaned) {
               latestIntentRaw = cleaned;
+              finalReplyRaw = cleaned;
               lastStepFailed = false;
               lastFatalErrorText = null;
             }
@@ -1246,6 +1276,7 @@ function projectTranscriptBrief(input: {
           }
           if (textParts.length > 0) {
             latestIntentRaw = textParts.join("\n").trim();
+            finalReplyRaw = sawToolCall ? null : latestIntentRaw;
             lastStepFailed = false;
             lastFatalErrorText = null;
           }
@@ -1272,6 +1303,7 @@ function projectTranscriptBrief(input: {
       } else if (record.type === "PLANNER_RESPONSE") {
         if (typeof record.content === "string" && record.content.trim()) {
           latestIntentRaw = record.content.trim();
+          finalReplyRaw = latestIntentRaw;
           lastStepFailed = false;
           lastFatalErrorText = null;
         }
@@ -1305,11 +1337,20 @@ function projectTranscriptBrief(input: {
     : null;
 
   const blockers: string[] = [];
-  const pushBlocker = (raw: string | null | undefined): void => {
+  const blockerDetails: ProjectedBriefBlocker[] = [];
+  const pushBlocker = (
+    raw: string | null | undefined,
+    kind: ProjectedBriefBlocker["kind"],
+    options?: readonly string[],
+  ): void => {
     if (blockers.length >= OBSERVED_SESSION_BRIEF_LIMITS.blockers) return;
     const formatted = redactAndClip(raw, OBSERVED_SESSION_BRIEF_LIMITS.blockerChars);
     if (formatted && !blockers.includes(formatted)) {
       blockers.push(formatted);
+      const redactedOptions = options
+        ?.map((option) => redactAndClip(option, 120))
+        .filter((option): option is string => Boolean(option));
+      blockerDetails.push({ kind, text: formatted, ...(redactedOptions?.length ? { options: redactedOptions } : {}) });
     }
   };
 
@@ -1318,21 +1359,21 @@ function projectTranscriptBrief(input: {
   const externalAsk = transcript.attention?.kind === "ask" || transcript.status === "waiting";
 
   for (const q of pendingQuestions) {
-    pushBlocker(`Awaiting answer (${q.tool}): ${q.question}`);
+    pushBlocker(`Awaiting answer (${q.tool}): ${q.question}`, "question");
   }
   for (const act of pendingApprovalActions) {
     const detail = act.target && act.approvalDescription && act.approvalDescription !== act.target
       ? `${act.target} — ${act.approvalDescription}`
       : (act.target ?? act.approvalDescription);
-    pushBlocker(`Awaiting approval for ${act.tool}${detail ? `: ${detail}` : ""}`);
+    pushBlocker(`Awaiting approval for ${act.tool}${detail ? `: ${detail}` : ""}`, "approval");
   }
   if (externalAsk && pendingQuestions.length === 0 && pendingApprovalActions.length === 0) {
     const pending = transcript.attention?.pending;
     if (pending) {
       const detail = pending.subject ?? pending.detail;
-      pushBlocker(`Awaiting approval for ${pending.tool}${detail ? `: ${detail}` : ""}`);
+      pushBlocker(`Awaiting approval for ${pending.tool}${detail ? `: ${detail}` : ""}`, "approval");
     } else {
-      pushBlocker(transcript.waitingFor ?? transcript.attention?.reason ?? "Waiting for operator approval");
+      pushBlocker(transcript.waitingFor ?? transcript.attention?.reason ?? "Waiting for operator approval", "approval");
     }
   }
 
@@ -1359,18 +1400,31 @@ function projectTranscriptBrief(input: {
   } else if (lastFatalErrorText !== null || lastStepFailed) {
     state = "errored";
     if (lastFatalErrorText) {
-      pushBlocker(lastFatalErrorText);
+      pushBlocker(lastFatalErrorText, "error");
     }
     const lastFailedAction = [...actions].reverse().find((act) => act.status === "failed");
     if (lastFailedAction) {
       const exitSuffix = lastFailedAction.exitCode != null ? ` (exit ${lastFailedAction.exitCode})` : "";
       const targetSuffix = lastFailedAction.target ? `: ${lastFailedAction.target}` : "";
-      pushBlocker(`Failed ${lastFailedAction.tool}${exitSuffix}${targetSuffix}`);
+      pushBlocker(`Failed ${lastFailedAction.tool}${exitSuffix}${targetSuffix}`, "failure");
     }
   } else if (turnOpen && lastActivityAt !== null && (nowMs - lastActivityAt) < SESSION_BRIEF_ACTIVE_WINDOW_MS) {
     state = "working";
   } else {
     state = "idle";
+  }
+
+  // A finished turn whose final reply asks the operator something, offers a
+  // choice, or names a blocker. The state stays `idle` (the turn did end, and
+  // `--until idle` watchers rely on that); the ask is lifted into `blockers`.
+  let endOfTurnAsk: EndOfTurnAsk | null = null;
+  if (state === "idle" && !turnOpen) {
+    endOfTurnAsk = detectEndOfTurnAsk(finalReplyRaw && redactSessionText(finalReplyRaw));
+    if (endOfTurnAsk) {
+      for (const line of formatEndOfTurnAsk(endOfTurnAsk)) {
+        pushBlocker(line, endOfTurnAsk.kind, endOfTurnAsk.kind === "choice" ? endOfTurnAsk.options : undefined);
+      }
+    }
   }
 
   // Also surface recent failed actions as blockers when the latest action in the turn failed.
@@ -1379,7 +1433,7 @@ function projectTranscriptBrief(input: {
     if (trailingAction?.status === "failed") {
       const exitSuffix = trailingAction.exitCode != null ? ` (exit ${trailingAction.exitCode})` : "";
       const targetSuffix = trailingAction.target ? `: ${trailingAction.target}` : "";
-      pushBlocker(`Failed ${trailingAction.tool}${exitSuffix}${targetSuffix}`);
+      pushBlocker(`Failed ${trailingAction.tool}${exitSuffix}${targetSuffix}`, "failure");
     }
   }
 
@@ -1417,6 +1471,8 @@ function projectTranscriptBrief(input: {
       activeTool,
     },
     blockers,
+    blockerDetails,
+    endOfTurnAsk,
   };
 }
 
@@ -1495,11 +1551,11 @@ function findUniqueTranscriptForRow(
 // A standalone broker has no tail subscriber to populate the discovery cache.
 // Read recent Codex rollouts on demand. Do not start watchers, attach to a
 // session, enumerate running processes or reconcile persisted agent state.
-async function sessionDiscovery(deps: SessionBriefReadDeps) {
+async function sessionDiscovery(deps: SessionBriefReadDeps, options?: { transcriptsOnly: boolean }) {
   if (deps.readCache) return deps.readCache();
   const cached = getCachedTailDiscovery();
   if (cached.readStatus?.initialized) return cached;
-  const recent = await CodexSource.discoverTranscripts([], "shallow");
+  const recent = await CodexSource.discoverTranscripts([], "shallow", options);
   const transcripts = [...recent, ...cached.transcripts.filter(row => row.source !== "codex")];
   const sources = cached.readStatus?.sources.map(row => row.harness === "codex"
     ? { ...row, availability: "available" as const } : row) ?? [];
@@ -1508,6 +1564,19 @@ async function sessionDiscovery(deps: SessionBriefReadDeps) {
     totals: { ...cached.totals, transcripts: transcripts.length },
     readStatus: { initialized: true, scope: "shallow" as const, sources },
   };
+}
+
+export async function resolveBriefTranscript(
+  deps: SessionBriefReadDeps,
+  url: URL,
+  options?: { transcriptsOnly: boolean },
+) {
+  const cached = await sessionDiscovery(deps, options);
+  const built = buildObservedSessionInventory({ ...deps, readCache: () => cached }, 2_000);
+  const inventory = deps.nameSessions ? deps.nameSessions(built) : built;
+  const row = resolveBriefSession(inventory, url);
+  const transcript = findUniqueTranscriptForRow(cached.transcripts, row);
+  return { row, transcript };
 }
 
 /** Deterministic, read-only Live Session Brief (`GET /v1/observed-sessions/brief`). */
@@ -1531,12 +1600,7 @@ export function createSessionBriefRead(deps: SessionBriefReadDeps) {
         }
       }
 
-      const cached = await sessionDiscovery(deps);
-      const built = buildObservedSessionInventory({ ...deps, readCache: () => cached }, 2_000);
-      const inventory = deps.nameSessions ? deps.nameSessions(built) : built;
-      const row = resolveBriefSession(inventory, url);
-      const transcript = findUniqueTranscriptForRow(cached.transcripts, row);
-
+      const { row, transcript } = await resolveBriefTranscript(deps, url);
       const nowMs = clock();
       const window = await readBoundedTranscriptWindow(transcript.transcriptPath);
       const projected = projectTranscriptBrief({

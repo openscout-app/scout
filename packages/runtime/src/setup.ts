@@ -858,25 +858,41 @@ function readNodeAliasSync(): string | null {
 }
 
 function readGitHeadBranch(projectRoot: string): { found: boolean; branch: string | null } {
-  const dotGitPath = join(projectRoot, ".git");
-  let gitDirectory = dotGitPath;
-  try {
-    const marker = readFileSync(dotGitPath, "utf8");
-    const match = /^gitdir:\s*(.+)\s*$/imu.exec(marker);
-    if (!match?.[1]) return { found: false, branch: null };
-    gitDirectory = isAbsolute(match[1])
-      ? match[1]
-      : resolve(projectRoot, match[1]);
-  } catch {
-    // A normal checkout has a .git directory, not a gitdir marker file.
+  const normalizedRoot = resolve(projectRoot);
+  if (!existsSync(normalizedRoot)) {
+    return { found: true, branch: null };
   }
 
-  try {
-    const head = readFileSync(join(gitDirectory, "HEAD"), "utf8").trim();
-    const match = /^ref:\s*refs\/heads\/(.+)$/u.exec(head);
-    return { found: true, branch: match?.[1]?.trim() || null };
-  } catch {
-    return { found: false, branch: null };
+  let current = normalizedRoot;
+  while (true) {
+    const dotGitPath = join(current, ".git");
+    if (existsSync(dotGitPath)) {
+      let gitDirectory = dotGitPath;
+      try {
+        const marker = readFileSync(dotGitPath, "utf8");
+        const match = /^gitdir:\s*(.+)\s*$/imu.exec(marker);
+        if (!match?.[1]) return { found: false, branch: null };
+        gitDirectory = isAbsolute(match[1])
+          ? match[1]
+          : resolve(current, match[1]);
+      } catch {
+        // A normal checkout has a .git directory, not a gitdir marker file.
+      }
+
+      try {
+        const head = readFileSync(join(gitDirectory, "HEAD"), "utf8").trim();
+        const match = /^ref:\s*refs\/heads\/(.+)$/u.exec(head);
+        return { found: true, branch: match?.[1]?.trim() || null };
+      } catch {
+        return { found: !existsSync(gitDirectory), branch: null };
+      }
+    }
+
+    const parent = dirname(current);
+    if (parent === current) {
+      return { found: true, branch: null };
+    }
+    current = parent;
   }
 }
 
@@ -952,8 +968,12 @@ function resolveWorkspaceQualifier(projectRoot: string): { workspaceQualifier: s
   };
 }
 
-export function buildRelayAgentInstance(agentId: string, projectRoot: string): ResolvedRelayAgentConfig["instance"] {
-  const nodeQualifier = resolveNodeQualifier();
+export function buildRelayAgentInstance(
+  agentId: string,
+  projectRoot: string,
+  resolvedNodeQualifier?: string,
+): ResolvedRelayAgentConfig["instance"] {
+  const nodeQualifier = resolvedNodeQualifier ?? resolveNodeQualifier();
   const { workspaceQualifier, branch } = resolveWorkspaceQualifier(projectRoot);
   return {
     id: [agentId, workspaceQualifier, nodeQualifier].filter(Boolean).join("."),
@@ -2589,7 +2609,9 @@ export async function installClaudeStatuslineTool(): Promise<ClaudeStatuslineIns
   }
 }
 
-export async function readRelayAgentOverrides(): Promise<Record<string, RelayAgentOverride>> {
+export async function readRelayAgentOverrides(options?: {
+  projectRoot?: string;
+}): Promise<Record<string, RelayAgentOverride>> {
   const supportPaths = resolveOpenScoutSupportPaths();
   const raw = await readJsonFile<{
     version?: number;
@@ -2597,11 +2619,15 @@ export async function readRelayAgentOverrides(): Promise<Record<string, RelayAge
   }>(supportPaths.relayAgentsRegistryPath);
 
   const agents = raw?.agents ?? {};
+  const filterRoot = options?.projectRoot ? normalizePath(options.projectRoot) : null;
+  const nodeQualifier = resolveNodeQualifier();
   return Object.fromEntries(
-    Object.entries(agents).map(([agentId, record]) => {
+    Object.entries(agents)
+      .filter(([, record]) => !filterRoot || normalizePath(record.projectRoot) === filterRoot)
+      .map(([agentId, record]) => {
       const definitionId = normalizeAgentId(record.definitionId || record.agentId || agentId);
       const projectRoot = normalizePath(record.projectRoot);
-      const concreteAgentId = buildRelayAgentInstance(definitionId, projectRoot).id;
+      const concreteAgentId = buildRelayAgentInstance(definitionId, projectRoot, nodeQualifier).id;
       const defaultHarness = normalizeManagedHarness(
         typeof record.defaultHarness === "string"
           ? record.defaultHarness
@@ -2642,11 +2668,12 @@ export async function readRelayAgentOverrides(): Promise<Record<string, RelayAge
 export async function writeRelayAgentOverrides(overrides: Record<string, RelayAgentOverride>): Promise<void> {
   assertTestIsolatedUserData("write the relay-agents registry", "OPENSCOUT_SUPPORT_DIRECTORY");
   const registryPath = resolveOpenScoutSupportPaths().relayAgentsRegistryPath;
+  const nodeQualifier = resolveNodeQualifier();
   const normalizedAgents = Object.fromEntries(
     Object.entries(overrides).map(([agentId, record]) => {
       const definitionId = normalizeAgentId(record.definitionId || record.agentId || agentId);
       const projectRoot = normalizePath(record.projectRoot);
-      const concreteAgentId = buildRelayAgentInstance(definitionId, projectRoot).id;
+      const concreteAgentId = buildRelayAgentInstance(definitionId, projectRoot, nodeQualifier).id;
       const defaultHarness = normalizeManagedHarness(
         typeof record.defaultHarness === "string"
           ? record.defaultHarness

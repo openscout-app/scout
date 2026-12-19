@@ -270,6 +270,8 @@ test("each bracket code maps to its status by the code alone", async () => {
     const answer = await h.send("POST", "/click", { leaseId: LEASE, x: 1, y: 1 });
     expect(answer.status, error).toBe(status);
     expect(answer.body.error, error).toBe(code);
+    // Even untagged failures must not probe an unadvertised capability.
+    expect(h.agentCalls().some(call => call.method === "permissions.snapshot")).toBe(false);
     expect(answer.body.status).toBeUndefined();
   }
 });

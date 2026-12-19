@@ -189,4 +189,41 @@ describe("mesh overview", () => {
       ["desktop", liveDesktop.id, "answering"],
     ]);
   });
+
+  test("requireUnique and skipStale avoid probing unmatched, ambiguous, or stale peers", async () => {
+    const peerProbes: string[] = [];
+    const localReads: string[] = [];
+    const now = Date.now();
+    const nodeA = { id: "alpha-openscout", name: "alpha-box", hostName: "alpha-box.local", brokerUrl: "http://alpha.test:43110", lastSeenAt: now } as NodeDefinition;
+    const nodeB = { id: "beta-openscout", name: "beta-box", hostName: "beta-box.local", brokerUrl: "http://beta.test:43110", lastSeenAt: now } as NodeDefinition;
+    const staleVm = { id: "scout-vm-openscout", name: "scout-vm", hostName: "scout-vm", brokerUrl: "http://stale.test:43110", lastSeenAt: now - 5 * 24 * 60 * 60 * 1000 } as NodeDefinition;
+    const uniqueDeps: ScoutRecentDeps = {
+      timeoutMs: 50,
+      readLocal: async (path) => {
+        localReads.push(path);
+        if (path === "/v1/node") return nodeA;
+        if (path === "/v1/mesh/nodes") return { [nodeA.id]: nodeA, [nodeB.id]: nodeB, [staleVm.id]: staleVm };
+        if (path === "/v1/mesh/node-state") return report(nodeA);
+        throw new Error(`unexpected local read: ${path}`);
+      },
+      peerFetch: async (url) => {
+        peerProbes.push(url);
+        return Response.json(report(nodeB));
+      },
+    };
+
+    const ambiguous = await loadScoutMeshOverview({ machine: "box", requireUnique: true, skipStale: true }, uniqueDeps);
+    expect(ambiguous.machines).toEqual([]);
+    expect(peerProbes).toEqual([]);
+    expect(localReads).not.toContain("/v1/trust/peers");
+
+    const unmatched = await loadScoutMeshOverview({ machine: "nonexistent", requireUnique: true, skipStale: true }, uniqueDeps);
+    expect(unmatched.machines).toEqual([]);
+    expect(peerProbes).toEqual([]);
+
+    const staleHit = await loadScoutMeshOverview({ machine: "scout", requireUnique: true, skipStale: true }, uniqueDeps);
+    expect(staleHit.machines).toHaveLength(1);
+    expect(staleHit.machines[0]?.reach).toBe("no_answer");
+    expect(peerProbes).toEqual([]);
+  });
 });

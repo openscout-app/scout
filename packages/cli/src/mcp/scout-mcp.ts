@@ -35,10 +35,13 @@ import {
 } from "../lib/core/broker/broker-capability.ts";
 import {
   executeDirectHarnessFallback,
+  canRetryLocalAsk,
   resolveDirectHarnessFallbackPlan,
   type DirectHarnessRunner,
+  type FallbackRunReporter,
 } from "../lib/core/broker/direct-fallback.ts";
-import { requireScoutDirectory, replyToScoutTask } from "../lib/core/broker/service.ts";
+import { askRuntimeWithRetry, type AskRuntimeRetryOptions } from "../lib/core/broker/ask-runtime-retry.ts";
+import { reportFallbackRun, requireScoutDirectory, replyToScoutTask } from "../lib/core/broker/service.ts";
 import { skillClient, skillAskReceipt } from "../lib/core/broker/skill-client.ts";
 import { registerFlightCancelTool } from "./flight-cancel.ts";
 import { registerVercelBoardDispatcherTool, registerVercelBoardPlanTool } from "./vercel-board-plan.ts";
@@ -72,6 +75,8 @@ import {
   type ScoutMcpAppWorkSnapshot,
 } from "./mcp-apps.ts";
 import { loadScoutMeshOverview, renderScoutMeshOverviewLines, type ScoutMeshMachine, type ScoutMeshOverview } from "../lib/core/mesh/overview.ts";
+import { loadScoutMachineInventory } from "../lib/core/mesh/recent.ts";
+import { resolveScoutMachines } from "../lib/core/mesh/machine-selector.ts";
 import { loadCliCrewWhoAmISummary, resolveCliCrewRoleForAsk } from "../lib/core/crew/service.ts";
 import type { CrewRoleAskResolution } from "@openscout/runtime/crew";
 import {
@@ -119,10 +124,16 @@ import {
   type RouteAliasBinding,
   type RouteAliasResolveResult,
   type CrewWhoAmISummary,
+  NORMALIZED_SESSION_LIMITS,
+  normalizedSessionJsonSchemas,
   OBSERVED_SESSION_BRIEF_SCHEMA,
   OBSERVED_SESSION_FLEET_RADAR_SCHEMA,
   OBSERVED_SESSION_RADAR_SCHEMA,
   ORCHESTRATION_ROLE_IDS,
+  SessionRawRefSchema,
+  type NormalizedSession,
+  type SessionRawRef,
+  type SessionRawSlice,
   type ObservedSessionBrief,
   type ObservedSessionFleetRadar,
   type ObservedSessionRadar,
@@ -161,6 +172,7 @@ import {
   askScoutQuestion,
   askScoutSessionById,
   attachScoutManagedLocalSession,
+  describeScoutChannelRead,
   listScoutAgents,
   loadScoutFlight,
   loadScoutInvocationLifecycle,
@@ -229,6 +241,7 @@ import {
   ASK_ERROR_CODES,
   INLINE_ASK_WAIT_STATUSES,
   nativeSessionUuid,
+  type ScoutAskCommand,
   type ScoutAskReplyMode,
   type ScoutAskReceipt,
 } from "../lib/core/broker/ask-types.ts";
@@ -250,9 +263,12 @@ import { registerSessionDiscoveryTools, sessionDiscoveryDependencies } from "./s
 import { registerSessionRenameTools } from "./session-rename.ts";
 import { waitForStdioServerClosure } from "./stdio-server-lifecycle.ts";
 import {
+  readNormalizedSession,
   readObservedSessionBrief,
   readObservedSessionFleetRadar,
   readObservedSessionRadar,
+  readSessionRawSlice,
+  type ReadNormalizedSessionOptions,
   type ReadObservedSessionBriefOptions,
   type ReadObservedSessionFleetRadarOptions,
   type ReadObservedSessionRadarOptions,
@@ -842,13 +858,18 @@ type ScoutMcpDependencies = {
     requesterId: string,
     baseUrl: string,
   ) => Promise<ScoutLabelCancelTarget[] | null>;
-  loadMeshOverview?: (machine?: string) => Promise<ScoutMeshOverview>;
+  loadMeshOverview?: (
+    machine?: string,
+    options?: { requireUnique?: boolean; skipStale?: boolean },
+  ) => Promise<ScoutMeshOverview>;
   readDecisions?: typeof readBrokerDecisions;
   resolveCrewRole?: (
     role: string,
     options: { currentDirectory: string; env: NodeJS.ProcessEnv },
   ) => Promise<CrewRoleAskResolution>;
   directFallbackRunner?: DirectHarnessRunner;
+  runtimeRetry?: AskRuntimeRetryOptions;
+  reportFallbackRun?: FallbackRunReporter;
   progressHeartbeatMs?: number;
   loadCrewSummary?: (options: {
     currentDirectory: string;
@@ -864,6 +885,12 @@ type ScoutMcpDependencies = {
   readSessionBrief?: (
     input: ReadObservedSessionBriefOptions,
   ) => Promise<ObservedSessionBrief>;
+  readNormalizedSession?: (
+    input: ReadNormalizedSessionOptions & { signal?: AbortSignal },
+  ) => Promise<NormalizedSession>;
+  readSessionRawSlice?: (
+    input: { rawRef: SessionRawRef; nodeId?: string; signal?: AbortSignal },
+  ) => Promise<SessionRawSlice>;
   toolUseQueryDeps?: ToolUseCodeModeDeps;
   startWorkPlan?: (
     brokerUrl: string,
@@ -1285,12 +1312,17 @@ const messagesInboxResultSchema = z.object({
   messages: z.array(brokerMessageSchema),
 });
 
+const channelReadFailure = "Channel history is unavailable. Try again.";
+
 const messagesChannelResultSchema = z.object({
   currentDirectory: z.string(),
   brokerUrl: z.string(),
   channel: z.string(),
   limit: z.number(),
   since: z.number().nullable(),
+  readAs: z.string().optional(),
+  nameRewritten: z.boolean().optional(),
+  conversationId: z.string().optional(),
   messages: z.array(brokerMessageSchema),
 });
 
@@ -1732,6 +1764,7 @@ const askReceiptSchema = z.object({
   model: z.string().optional(),
   projectPath: z.string().optional(),
   receiptPath: z.string().optional(),
+  nativeSessionId: z.string().optional(),
   next: z
     .object({
       tool: z.enum(["agent_resolve", "agent_search", "agent_start"]),
@@ -3251,6 +3284,36 @@ function exactCandidateMatches(
   ].some((value) => normalizeSearchValue(value) === normalizedQuery);
 }
 
+type TtlCacheEntry<T> = { expiresAt: number; promise: Promise<T> };
+const relaySetupCache = new Map<string, TtlCacheEntry<Awaited<ReturnType<typeof loadResolvedRelayAgents>>>>();
+const brokerDirectoryCache = new Map<string, TtlCacheEntry<Awaited<ReturnType<typeof requireScoutDirectory>>>>();
+const rosterTagsCache = new Map<string, TtlCacheEntry<Map<string, AgentRosterTag>>>();
+
+function cachedWithTtl<T>(
+  cache: Map<string, TtlCacheEntry<T>>,
+  key: string,
+  ttlMs: number,
+  loader: () => Promise<T>,
+  bypass = false,
+): Promise<T> {
+  if (bypass) return loader();
+  const now = Date.now();
+  const existing = cache.get(key);
+  if (existing && existing.expiresAt > now) return existing.promise;
+  const promise = loader().catch((error) => {
+    if (cache.get(key)?.promise === promise) cache.delete(key);
+    throw error;
+  });
+  cache.set(key, { expiresAt: now + ttlMs, promise });
+  return promise;
+}
+
+export function clearMcpDirectoryReadCaches(): void {
+  relaySetupCache.clear();
+  brokerDirectoryCache.clear();
+  rosterTagsCache.clear();
+}
+
 async function loadScoutAgentDirectoryWithRoster(
   currentDirectory: string,
   brokerUrl?: string,
@@ -3261,14 +3324,35 @@ async function loadScoutAgentDirectoryWithRoster(
   }
   const effectiveBrokerUrl = brokerUrl ?? resolveScoutBrokerUrl();
   const includeRoster = options.includeRoster !== false;
+  const home = process.env.HOME?.trim() || "";
+  const isTestEnv = process.env.NODE_ENV === "test" || Boolean(process.env.BUN_TEST);
   const [broker, setup, rosterTags] = await Promise.all([
-    requireScoutDirectory(effectiveBrokerUrl, options.signal),
-    loadResolvedRelayAgents({
-      currentDirectory,
-      ...(process.env.HOME?.trim() ? { userLevelHintsHome: process.env.HOME.trim() } : {}),
-    }),
+    cachedWithTtl(
+      brokerDirectoryCache,
+      effectiveBrokerUrl,
+      3_000,
+      () => requireScoutDirectory(effectiveBrokerUrl, options.signal),
+      isTestEnv || Boolean(options.signal),
+    ),
+    cachedWithTtl(
+      relaySetupCache,
+      `${currentDirectory}::${home}`,
+      15_000,
+      () => loadResolvedRelayAgents({
+        currentDirectory,
+        readOnly: true,
+        ...(home ? { userLevelHintsHome: home } : {}),
+      }),
+      isTestEnv,
+    ),
     includeRoster
-      ? loadRosterTagsForMcp(effectiveBrokerUrl, options.signal)
+      ? cachedWithTtl(
+          rosterTagsCache,
+          effectiveBrokerUrl,
+          5_000,
+          () => loadRosterTagsForMcp(effectiveBrokerUrl, options.signal),
+          isTestEnv || Boolean(options.signal),
+        )
       : Promise.resolve(new Map<string, AgentRosterTag>()),
   ]);
   if (options.signal?.aborted) {
@@ -3444,9 +3528,33 @@ export async function searchScoutAgentsForMcp(input: {
     console.error(`searchScoutAgentsForMcp ${label} ${Math.round(performance.now() - mark)}ms`);
     mark = performance.now();
   };
+  const effectiveBrokerUrl = input.brokerUrl ?? resolveScoutBrokerUrl();
+  const limit = Math.max(1, Math.min(input.limit ?? 10, 50));
+  const params = new URLSearchParams();
+  if (input.query?.trim()) params.set("q", input.query.trim());
+  params.set("limit", String(limit));
+  if (input.currentDirectory?.trim()) params.set("currentDirectory", input.currentDirectory.trim());
+  try {
+    const fast = await requestScoutBrokerJson<{ candidates?: ScoutMcpAgentCandidate[] }>(
+      effectiveBrokerUrl,
+      `/v1/agents/search?${params.toString()}`,
+      input.signal ? { signal: input.signal } : {},
+    );
+    if (Array.isArray(fast?.candidates)) {
+      lap("broker-search");
+      return fast.candidates;
+    }
+  } catch (error) {
+    if (input.signal?.aborted) throw error;
+    const status = error instanceof ScoutBrokerHttpError ? error.status : null;
+    if (status !== 404 && status !== 405 && status !== 501) {
+      // Fall through to legacy directory path only when the broker does not expose /v1/agents/search
+      // or returned an incompatible error payload; rethrow fatal transport errors only if fallback also fails.
+    }
+  }
   const { entries, rosterTags } = await loadScoutAgentDirectoryWithRoster(
     input.currentDirectory,
-    input.brokerUrl,
+    effectiveBrokerUrl,
     { includeRoster: true, ...(input.signal ? { signal: input.signal } : {}) },
   );
   lap("load");
@@ -3462,7 +3570,6 @@ export async function searchScoutAgentsForMcp(input: {
   const currentProjectRoot =
     await findNearestProjectRoot(input.currentDirectory) ?? input.currentDirectory;
   lap("projectRoot");
-  const limit = Math.max(1, Math.min(input.limit ?? 10, 50));
 
   const result = candidates
     .map((candidate) => ({
@@ -3911,7 +4018,50 @@ function defaultScoutMcpDependencies(
     readLabelCancelTargets: (label, requesterId, baseUrl) => readScoutLabelCancelTargets(label, requesterId, baseUrl),
     readLabelFeed: (label, baseUrl, options) =>
       readScoutLabelFeed(label, options, baseUrl),
-    loadMeshOverview: (machine) => loadScoutMeshOverview(machine ? { machine } : {}),
+    loadMeshOverview: (() => {
+      const overviewCache = new Map<string, TtlCacheEntry<ScoutMeshOverview>>();
+      const inventoryCache = new Map<string, TtlCacheEntry<Awaited<ReturnType<typeof loadScoutMachineInventory>>>>();
+      return async (machine?: string, loadOptions?: { requireUnique?: boolean; skipStale?: boolean }) => {
+        const suffix = `${loadOptions?.requireUnique ? ":u" : ""}${loadOptions?.skipStale ? ":s" : ""}`;
+        const key = `${machine?.trim().toLowerCase() || "__all__"}${suffix}`;
+        let inv: Awaited<ReturnType<typeof loadScoutMachineInventory>> | undefined;
+        if (machine) {
+          inv = await cachedWithTtl(inventoryCache, "inv", 10_000, () => loadScoutMachineInventory());
+          const nodes = Object.values({ ...inv.knownNodes, [inv.localNode.id]: inv.localNode });
+          let matches: ReturnType<typeof resolveScoutMachines>;
+          try {
+            matches = resolveScoutMachines(nodes, machine);
+          } catch {
+            return { machines: [], howTo: "" };
+          }
+          if (matches.length === 0 || (loadOptions?.requireUnique && matches.length !== 1)) {
+            return { machines: [], howTo: "" };
+          }
+        }
+        return cachedWithTtl(
+          overviewCache,
+          key,
+          5_000,
+          () => loadScoutMeshOverview(
+            machine ? { machine, ...loadOptions } : {},
+            inv ? { inventory: inv } : {},
+          ),
+        );
+      };
+    })(),
+    loadCrewSummary: (() => {
+      const crewCache = new Map<string, TtlCacheEntry<Awaited<ReturnType<typeof loadCliCrewWhoAmISummary>>>>();
+      return (input) => cachedWithTtl(
+        crewCache,
+        `${input.currentDirectory}::${input.env.OPENSCOUT_CREW_ROLE?.trim() ?? ""}`,
+        15_000,
+        () => loadCliCrewWhoAmISummary({
+          currentDirectory: input.currentDirectory,
+          env: input.env,
+          hostTimeoutMs: 800,
+        }),
+      );
+    })(),
     readSessionRadar: (input, envOverride) => readObservedSessionRadar({ env: envOverride ?? env }, input),
     readSessionFleetRadar: (input) => readObservedSessionFleetRadar({ env }, input),
     readSessionBrief: (input) => readObservedSessionBrief({ env }, input),
@@ -3962,7 +4112,7 @@ export const SCOUT_COMPUTER_MCP_INSTRUCTIONS = [
 /** Instructions for query-only profiles that expose `query` without `ask` or computer tools. */
 export const SCOUT_QUERY_MCP_INSTRUCTIONS = [
   "Scout Query: run strictly read-only async JavaScript in QuickJS WASM (`query`) to join local Scout metadata.",
-  "- Call `query` with `{ describe: \"all\" }` (or `core` | `providers` | `address`) for the TypeScript API, then `{ code: \"...\" }` to fetch and shape everything in one round trip.",
+  "- Call `query` with `{ describe: \"all\" }` (or `core` | `session` | `providers` | `address` | `tools`) for the TypeScript API, then `{ code: \"...\" }` to fetch and shape everything in one round trip.",
   "- When Scout cannot do what you need, say which call failed and how, instead of working around it silently.",
 ].join("\n");
 
@@ -4949,13 +5099,18 @@ export function createScoutMcpServer(options: {
         return { view: "room", roomId, senderId: resolvedSenderId, ...roomData };
       }
       if (view === "channel") {
-        const resolvedChannel = channel?.trim() || "shared";
-        const messages = await deps.loadMessages({
-          channel: resolvedChannel,
-          limit: cap,
-          baseUrl: brokerUrl,
-        }).catch(() => []);
-        return { view: "channel", channel: resolvedChannel, senderId: resolvedSenderId, messages };
+        const target = describeScoutChannelRead(channel);
+        const base = { view: "channel", ...target, senderId: resolvedSenderId };
+        try {
+          const messages = await deps.loadMessages({
+            channel: target.channel,
+            limit: cap,
+            baseUrl: brokerUrl,
+          });
+          return { ...base, ok: true, messages };
+        } catch {
+          return { ...base, ok: false, messages: [], detail: channelReadFailure };
+        }
       }
       if (view === "feed") {
         const feed = await deps.readBrokerFeed({
@@ -5696,18 +5851,23 @@ export function createScoutMcpServer(options: {
         options.defaultCurrentDirectory,
       );
       const brokerUrl = deps.resolveBrokerUrl();
-      const resolvedChannel = channel?.trim() || "shared";
+      const target = describeScoutChannelRead(channel);
       const resolvedLimit = limit ?? 20;
-      const messages = await deps.loadMessages({
-        channel: resolvedChannel,
-        since,
-        limit: resolvedLimit,
-        baseUrl: brokerUrl,
-      });
+      let messages: ScoutBrokerMessageRecord[];
+      try {
+        messages = await deps.loadMessages({
+          channel: target.channel,
+          since,
+          limit: resolvedLimit,
+          baseUrl: brokerUrl,
+        });
+      } catch {
+        throw new Error(channelReadFailure);
+      }
       const structuredContent = {
         currentDirectory: resolvedCurrentDirectory,
         brokerUrl,
-        channel: resolvedChannel,
+        ...target,
         limit: resolvedLimit,
         since: since ?? null,
         messages,
@@ -6290,9 +6450,11 @@ export function createScoutMcpServer(options: {
   async function machineForQuery(query: string): Promise<ScoutMeshMachine | undefined> {
     const host = query.replace(/^@/, "").trim();
     if (!host || /\s/.test(host)) return undefined;
-    const load = deps.loadMeshOverview ?? ((machine?: string) => loadScoutMeshOverview(machine ? { machine } : {}));
+    const load = deps.loadMeshOverview
+      ?? ((machine?: string, opts?: { requireUnique?: boolean; skipStale?: boolean }) =>
+        loadScoutMeshOverview(machine ? { machine, ...opts } : {}));
     try {
-      const overview = await load(host);
+      const overview = await load(host, { requireUnique: true, skipStale: true });
       return overview.machines.length === 1 ? overview.machines[0] : undefined;
     } catch {
       // Not a machine name, or the broker could not list machines: the agent
@@ -6782,115 +6944,126 @@ export function createScoutMcpServer(options: {
           }
         : null;
 
+      const askContextFor = (error: unknown) => ({
+        error,
+        to: targetTo,
+        host: effectiveOnHost,
+        task,
+        channel,
+        completion,
+        relation,
+        env,
+        harness: resolvedHarness,
+        model: resolvedModel,
+        runtimeProfile: effectiveProfile,
+        projectPath: targetProjectPath,
+        currentDirectory: resolvedCurrentDirectory,
+      });
+      let transientFallbackTrigger: unknown = null;
       if (!structuredContent) {
-        try {
-          structuredContent = await deps.scoutAskHandler({
-            requestId: effectiveRequestId,
-            task,
-            ...(taskImage ? { image: taskImage } : {}),
-            ...(taskDecision?.images.length ? { decisionImages: taskDecision.images } : {}),
-            ...(completion ? { completion } : {}),
-            ...(relation ? { relation } : {}),
-            senderId: resolvedSenderId,
-            ...(effectiveProfile
-              ? {
-                  runtimeProfile: effectiveProfile,
-                  ...(targetProjectPath ? { projectPath: targetProjectPath } : {}),
-                }
-              : targetProjectPath
-              ? { projectPath: targetProjectPath }
-              : { to: targetTo ?? "" }),
-            body,
-            ...(resolvedHarness ? { harness: resolvedHarness } : {}),
-            ...(resolvedModel ? { model: resolvedModel } : {}),
-            ...(resolvedReasoningEffort ? { reasoningEffort: resolvedReasoningEffort } : {}),
-            ...(placement ? { placement } : {}),
-            ...(resolvedExecutionMode ? { executionMode: resolvedExecutionMode } : {}),
-            ...(inputWorkload ? { workload: inputWorkload } : {}),
-            ...(resolvedSandbox ? { sandbox: resolvedSandbox } : {}),
-            ...(effectiveRuntime ? { runtimeLiteral: effectiveRuntime } : {}),
-            ...(crewResolution?.ok ? { crewRole: crewResolution.role } : {}),
-            ...((effectiveRuntime || harness || model || reasoningEffort) ? {
-              executionSource: {
-                ...(resolvedHarness
-                  ? { harness: harness ? "flag" as const : "literal" as const }
-                  : {}),
-                ...(resolvedModel
-                  ? { model: model ? "flag" as const : "literal" as const }
-                  : {}),
-                ...(resolvedReasoningEffort
-                  ? { reasoningEffort: reasoningEffort ? "flag" as const : "literal" as const }
-                  : {}),
-              },
-            } : {}),
-            ...(workspace ? { workspace } : {}),
-            ...(session ? { session } : {}),
-            ...(workItem ? { workItem } : {}),
-            ...(labels ? { labels } : {}),
-            ...(channel ? { channel } : {}),
-            ...(resolveExplicitSessionId(env) ? { requesterSessionId: resolveExplicitSessionId(env)! } : {}),
-            ...(resolvedReplyToSessionId ? { replyToSessionId: resolvedReplyToSessionId } : {}),
-            ...(claimedSessionHarness(resolvedReplyToSessionId, env) ? { replyToSessionHarness: claimedSessionHarness(resolvedReplyToSessionId, env) } : {}),
-            ...((traceparent ?? env.TRACEPARENT) ? { traceparent: traceparent ?? env.TRACEPARENT } : {}),
-            replyMode: resolvedReplyMode,
-            currentDirectory: resolvedCurrentDirectory,
-            source: "scout-mcp",
-            ...(effectiveOnHost ? { host: effectiveOnHost } : {}),
-            aliasScope: aliasProject || aliasHost ? {
-              ...(aliasProject ? { projectRoot: resolve(resolvedCurrentDirectory, aliasProject) } : {}),
-              ...(aliasHost ? { nodeId: aliasHost } : {}),
-            } : undefined,
-          });
-        } catch (error) {
-          askDispatchError = error;
-        }
+        const askCommand: ScoutAskCommand = {
+          requestId: effectiveRequestId,
+          task,
+          ...(taskImage ? { image: taskImage } : {}),
+          ...(taskDecision?.images.length ? { decisionImages: taskDecision.images } : {}),
+          ...(completion ? { completion } : {}),
+          ...(relation ? { relation } : {}),
+          senderId: resolvedSenderId,
+          ...(effectiveProfile
+            ? {
+                runtimeProfile: effectiveProfile,
+                ...(targetProjectPath ? { projectPath: targetProjectPath } : {}),
+              }
+            : targetProjectPath
+            ? { projectPath: targetProjectPath }
+            : { to: targetTo ?? "" }),
+          body,
+          ...(resolvedHarness ? { harness: resolvedHarness } : {}),
+          ...(resolvedModel ? { model: resolvedModel } : {}),
+          ...(resolvedReasoningEffort ? { reasoningEffort: resolvedReasoningEffort } : {}),
+          ...(placement ? { placement } : {}),
+          ...(resolvedExecutionMode ? { executionMode: resolvedExecutionMode } : {}),
+          ...(inputWorkload ? { workload: inputWorkload } : {}),
+          ...(resolvedSandbox ? { sandbox: resolvedSandbox } : {}),
+          ...(effectiveRuntime ? { runtimeLiteral: effectiveRuntime } : {}),
+          ...(crewResolution?.ok ? { crewRole: crewResolution.role } : {}),
+          ...((effectiveRuntime || harness || model || reasoningEffort) ? {
+            executionSource: {
+              ...(resolvedHarness
+                ? { harness: harness ? "flag" as const : "literal" as const }
+                : {}),
+              ...(resolvedModel
+                ? { model: model ? "flag" as const : "literal" as const }
+                : {}),
+              ...(resolvedReasoningEffort
+                ? { reasoningEffort: reasoningEffort ? "flag" as const : "literal" as const }
+                : {}),
+            },
+          } : {}),
+          ...(workspace ? { workspace } : {}),
+          ...(session ? { session } : {}),
+          ...(workItem ? { workItem } : {}),
+          ...(labels ? { labels } : {}),
+          ...(channel ? { channel } : {}),
+          ...(resolveExplicitSessionId(env) ? { requesterSessionId: resolveExplicitSessionId(env)! } : {}),
+          ...(resolvedReplyToSessionId ? { replyToSessionId: resolvedReplyToSessionId } : {}),
+          ...(claimedSessionHarness(resolvedReplyToSessionId, env) ? { replyToSessionHarness: claimedSessionHarness(resolvedReplyToSessionId, env) } : {}),
+          ...((traceparent ?? env.TRACEPARENT) ? { traceparent: traceparent ?? env.TRACEPARENT } : {}),
+          replyMode: resolvedReplyMode,
+          currentDirectory: resolvedCurrentDirectory,
+          source: "scout-mcp",
+          ...(effectiveOnHost ? { host: effectiveOnHost } : {}),
+          aliasScope: aliasProject || aliasHost ? {
+            ...(aliasProject ? { projectRoot: resolve(resolvedCurrentDirectory, aliasProject) } : {}),
+            ...(aliasHost ? { nodeId: aliasHost } : {}),
+          } : undefined,
+        };
+        const outcome = await askRuntimeWithRetry({
+          ask: () => deps.scoutAskHandler(askCommand),
+          baseUrl: () => deps.resolveBrokerUrl(),
+          canRetry: (error) => canRetryLocalAsk(askContextFor(error)),
+          retry: deps.runtimeRetry,
+        });
+        structuredContent = outcome.receipt;
+        askDispatchError = outcome.failure;
+        transientFallbackTrigger = outcome.trigger;
       }
 
-      const transientFallbackTrigger = askDispatchError
-        ?? (structuredContent && !structuredContent.ok && (structuredContent.error?.code === "broker_unreachable" || structuredContent.error?.code === "preflight_failed")
-          ? new BrokerTransientError(structuredContent.error.message, {
-              baseUrl: deps.resolveBrokerUrl(),
-              reason: "unreachable",
-            })
-          : null);
       if (transientFallbackTrigger) {
-        const fallbackPlan = resolveDirectHarnessFallbackPlan({
-          error: transientFallbackTrigger,
-          to: targetTo,
-          host: effectiveOnHost,
-          task,
-          channel,
-          completion,
-          relation,
-          env,
-          harness: resolvedHarness,
-          model: resolvedModel,
-          runtimeProfile: effectiveProfile,
-          projectPath: targetProjectPath,
-          currentDirectory: resolvedCurrentDirectory,
-        });
+        const fallbackPlan = resolveDirectHarnessFallbackPlan(askContextFor(transientFallbackTrigger));
         if (fallbackPlan) {
           const fallback = await executeDirectHarnessFallback({
             plan: fallbackPlan,
             prompt: body,
             requestId: effectiveRequestId,
+            requesterId: resolvedSenderId,
             env,
             runner: deps.directFallbackRunner,
+            // An ask that never went to the real runtime must not be recorded there.
+            report: deps.reportFallbackRun ?? (deps.scoutAskHandler === defaultScoutAskHandler
+              ? (run) => reportFallbackRun(deps.resolveBrokerUrl(), run) : undefined),
           });
           structuredContent = {
             ok: fallback.ok,
             state: fallback.ok ? "completed" : "failed",
-            ids: {},
+            ids: fallback.recorded ? {
+              targetAgentId: fallback.recorded.targetAgentId,
+              invocationId: fallback.recorded.invocationId,
+              flightId: fallback.recorded.flightId,
+              conversationId: fallback.recorded.conversationId,
+              messageId: fallback.recorded.messageId,
+            } : {},
             delivery: "inline",
             mode: fallback.mode,
             fallbackReason: fallback.fallbackReason,
             reply: fallback.reply,
             stdout: fallback.stdout,
             stderr: fallback.stderr,
-            exitCode: fallback.exitCode,
+            ...(fallback.exitCode !== null ? { exitCode: fallback.exitCode } : {}),
             harness: fallback.harness,
             ...(fallback.model ? { model: fallback.model } : {}),
             projectPath: fallback.projectPath,
+            ...(fallback.nativeSessionId ? { nativeSessionId: fallback.nativeSessionId } : {}),
             ...(fallback.receiptPath ? { receiptPath: fallback.receiptPath } : {}),
             ...(!fallback.ok
               ? {
@@ -6898,7 +7071,7 @@ export function createScoutMcpServer(options: {
                   retryable: false,
                   error: {
                     code: "flight_failed" as const,
-                    message: fallback.error ?? formatTargetHarnessError(fallback.stderr.trim() || `exited with code ${fallback.exitCode}`, fallback.harness),
+                    message: fallback.error ?? formatTargetHarnessError(fallback.stderr, fallback.harness),
                     errorOrigin: "target_harness" as const,
                     retryable: false,
                   },
@@ -8977,6 +9150,84 @@ export function createScoutMcpServer(options: {
           ...deps.toolUseQueryDeps,
         }),
       );
+    }
+
+    // Radar grants metadata, not transcript content, even on a built-in profile.
+    if (!options.remotePrincipal && queryGrantFilter("sessions")
+      && toolFilter("tail_events")
+      && URL.canParse(brokerUrl) && isLoopbackProofOrigin(new URL(brokerUrl))) {
+      const sessionEnv = {
+        ...requestEnv,
+        OPENSCOUT_BROKER_URL: brokerUrl,
+        OPENSCOUT_BROKER_SOCKET_PATH: resolveBrokerSocketPathForBaseUrl(brokerUrl) ?? undefined,
+      };
+      const selectorPart = z.string().trim().min(1).max(1024).regex(/^[^\x00-\x1f]+$/u);
+      const toQueryError = (error: unknown): ScoutQueryOperationError => {
+        const message = error instanceof Error ? error.message : String(error);
+        return new ScoutQueryOperationError(message, { retryable: /HTTP (?:503|504)\b/u.test(message) });
+      };
+
+      ops.push({
+        id: "session.normalized",
+        section: "session",
+        namespace: "session",
+        methodName: "normalized",
+        methodDts:
+          "/** Normalized, typed view of one local session: state (incl. waiting_on_operator / blocked), blockers, and the newest turns with replies and tool calls. Every item carries a rawRef deep link for session.raw. Bounded and redacted; local machine only. Select with `ref` (session id, agent id, or canonical ref) or the exact { nodeId, harness, nativeSessionId } tuple. */\n  normalized(opts: { ref?: string; nodeId?: string; harness?: string; nativeSessionId?: string; turns?: number }): Promise<NormalizedSession>;",
+        inputSchema: z.object({
+          ref: selectorPart.optional(),
+          nodeId: selectorPart.optional(),
+          harness: z.string().trim().min(1).max(64).optional(),
+          nativeSessionId: selectorPart.optional(),
+          turns: z.number().int().min(1).max(NORMALIZED_SESSION_LIMITS.maxTurns).optional(),
+        }).strict().refine((opts) => (opts.ref === undefined) !== (opts.nativeSessionId === undefined), {
+          message: "pass exactly one of ref or nativeSessionId",
+          path: ["ref"],
+        }),
+        execute: async (opts) => {
+          try {
+            const input = { ...opts, ...(signal ? { signal } : {}) };
+            return deps.readNormalizedSession
+              ? await deps.readNormalizedSession(input)
+              : await readNormalizedSession({ env: sessionEnv }, opts, signal ? { signal } : {});
+          } catch (error) {
+            throw toQueryError(error);
+          }
+        },
+      });
+
+      ops.push({
+        id: "session.raw",
+        section: "session",
+        namespace: "session",
+        methodName: "raw",
+        methodDts:
+          "/** Follow one rawRef from session.normalized to the original transcript records behind it (<= 64 KB, redacted). The ref names no file: it resolves only within that session's own transcript. */\n  raw(opts: { rawRef: SessionRawRef; nodeId?: string }): Promise<SessionRawSlice>;",
+        inputSchema: z.object({
+          rawRef: SessionRawRefSchema,
+          nodeId: selectorPart.optional(),
+        }).strict(),
+        execute: async (opts) => {
+          try {
+            return deps.readSessionRawSlice
+              ? await deps.readSessionRawSlice({ ...opts, ...(signal ? { signal } : {}) })
+              : await readSessionRawSlice({ env: sessionEnv }, opts, signal ? { signal } : {});
+          } catch (error) {
+            throw toQueryError(error);
+          }
+        },
+      });
+
+      ops.push({
+        id: "session.jsonSchema",
+        section: "session",
+        namespace: "session",
+        methodName: "jsonSchema",
+        methodDts:
+          "/** JSON Schema (draft 2020-12) of NormalizedSession, SessionRawRef and SessionRawSlice, derived from the protocol's Zod contract. */\n  jsonSchema(): Promise<{ normalizedSession: Record<string, unknown>; rawRef: Record<string, unknown>; rawSlice: Record<string, unknown> }>;",
+        inputSchema: z.object({}).strict().optional(),
+        execute: async () => normalizedSessionJsonSchemas(),
+      });
     }
 
     if (queryGrantFilter("flights")) {

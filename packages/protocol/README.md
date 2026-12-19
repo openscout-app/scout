@@ -10,7 +10,7 @@ Scout is aware of adjacent standards such as A2A, but this package is not trying
 
 ## Quickstart
 
-`@openscout/protocol` is pure, dependency-free TypeScript: typed records, discriminated-union control events, and hand-written validators for the Scout control plane. Use it at the boundary where user intent becomes runtime-owned state.
+`@openscout/protocol` is pure TypeScript: typed records, discriminated-union control events, and validators for the Scout control plane. Its one runtime dependency is Zod, which defines the normalized session contract (`NormalizedSessionSchema`) and its JSON Schema. Use it at the boundary where user intent becomes runtime-owned state.
 
 ```ts
 import {

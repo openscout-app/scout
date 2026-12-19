@@ -881,46 +881,97 @@ export class SpineBrokerStore {
       return accepted;
     };
 
+    let cutoffCreatedAt = Number.NEGATIVE_INFINITY;
+    const refreshCutoff = (): void => {
+      if (byId.size < limit) return;
+      const top = [...byId.values()].sort((a, b) => b.msg.createdAt - a.msg.createdAt);
+      cutoffCreatedAt = top[limit - 1]!.msg.createdAt;
+      if (byId.size > limit * 4) {
+        byId.clear();
+        for (const entry of top.slice(0, limit * 2)) {
+          byId.set(entry.msg.id, entry);
+        }
+      }
+    };
+
+    const pageLimit = Math.min(SPINE_MAX_LIMIT, Math.max(limit * 2, 100));
+    const collectStreamByCreatedAt = (filter: { conversationId?: string; actorId?: string }): void => {
+      let beforeCreatedAt: number | undefined;
+      let beforeId: string | undefined;
+      while (true) {
+        const page = this.options.kernel.reader.listMessagesByCreatedAt({
+          ...filter,
+          since,
+          beforeCreatedAt,
+          beforeId,
+          limit: pageLimit,
+        });
+        if (page.items.length === 0) break;
+        collect(page.items.map((entry) => entry.record));
+        refreshCutoff();
+        const last = page.items[page.items.length - 1]!;
+        if (!page.hasMore) break;
+        if (cutoffCreatedAt > Number.NEGATIVE_INFINITY && last.createdAt < cutoffCreatedAt) break;
+        beforeCreatedAt = last.createdAt;
+        beforeId = last.id;
+      }
+    };
+
+    const convSortKey = (stat: { lastMessageAt: number; messageCount: number } | undefined): number => {
+      if (!stat) return Number.POSITIVE_INFINITY;
+      if (stat.messageCount === 0) return -1;
+      return stat.lastMessageAt > 0 ? stat.lastMessageAt : Number.POSITIVE_INFINITY;
+    };
+
     if (conversationIds) {
-      for (const convId of conversationIds) {
-        collect(this.listCollectionPages("message", { conversationId: convId }));
+      const stats = this.options.kernel.reader.getConversationMessageStats(conversationIds);
+      const ordered = [...conversationIds].sort(
+        (lhs, rhs) => convSortKey(stats.get(rhs)) - convSortKey(stats.get(lhs)),
+      );
+      for (const convId of ordered) {
+        const stat = stats.get(convId);
+        if (stat && stat.messageCount === 0) continue;
+        if (stat && stat.lastMessageAt > 0) {
+          if (since !== undefined && stat.lastMessageAt < since) break;
+          if (cutoffCreatedAt > Number.NEGATIVE_INFINITY && stat.lastMessageAt < cutoffCreatedAt) break;
+        }
+        collectStreamByCreatedAt({ conversationId: convId });
       }
     } else if (participantId) {
-      const memberConvIds = new Set<string>();
-      for (const memberRow of this.listCollectionPages("member", { actorId: participantId })) {
-        const cid = typeof memberRow.conversationId === "string" ? memberRow.conversationId : "";
-        if (cid) memberConvIds.add(cid);
-      }
+      const memberConvIds = new Set<string>(
+        this.options.kernel.reader.listMemberConversationIds(participantId),
+      );
       if (conversationsById) {
         for (const conv of Object.values(conversationsById)) {
           if (conv.participantIds.includes(participantId)) memberConvIds.add(conv.id);
         }
       }
-      for (const cid of memberConvIds) {
-        collect(this.listCollectionPages("message", { conversationId: cid }));
+      const stats = this.options.kernel.reader.getConversationMessageStats(memberConvIds);
+      const ordered = [...memberConvIds].sort(
+        (lhs, rhs) => convSortKey(stats.get(rhs)) - convSortKey(stats.get(lhs)),
+      );
+      for (const cid of ordered) {
+        const stat = stats.get(cid);
+        if (stat && stat.messageCount === 0) continue;
+        if (stat && stat.lastMessageAt > 0) {
+          if (since !== undefined && stat.lastMessageAt < since) break;
+          if (cutoffCreatedAt > Number.NEGATIVE_INFINITY && stat.lastMessageAt < cutoffCreatedAt) break;
+        }
+        collectStreamByCreatedAt({ conversationId: cid });
       }
-      collect(this.listCollectionPages("message", { actorId: participantId }));
+      collectStreamByCreatedAt({ actorId: participantId });
     } else {
       // Enumerate conversations in indexed activity order. `conversation.lastMessageAt`
       // tracks exact `MAX(created_at)` of all messages in the conversation, so pruning
       // conversations strictly older than our current global top-N cutoff is exact even
       // under out-of-order ingestion or filtered broker-timeout status messages.
-      let cutoffCreatedAt = Number.NEGATIVE_INFINITY;
-      const refreshCutoff = (): void => {
-        if (byId.size < limit) return;
-        const top = [...byId.values()].sort((a, b) => b.msg.createdAt - a.msg.createdAt);
-        cutoffCreatedAt = top[limit - 1]!.msg.createdAt;
-        if (byId.size > limit * 4) {
-          byId.clear();
-          for (const entry of top.slice(0, limit * 2)) {
-            byId.set(entry.msg.id, entry);
-          }
-        }
-      };
-
       for (const conv of this.listCollectionPages("conversation", {})) {
         const cid = typeof conv.id === "string" ? conv.id : "";
         if (!cid) continue;
+        const messageCount = typeof conv.messageCount === "number" && Number.isFinite(conv.messageCount)
+          ? conv.messageCount
+          : -1;
+        if (messageCount === 0) continue;
         const lastMessageAt = typeof conv.lastMessageAt === "number" && Number.isFinite(conv.lastMessageAt)
           ? conv.lastMessageAt
           : 0;
@@ -928,18 +979,7 @@ export class SpineBrokerStore {
           if (since !== undefined && lastMessageAt < since) continue;
           if (cutoffCreatedAt > Number.NEGATIVE_INFINITY && lastMessageAt < cutoffCreatedAt) continue;
         }
-        let before: string | undefined;
-        while (true) {
-          const page = this.options.kernel.reader.listInternal("message", { conversationId: cid }, {
-            limit: SPINE_MAX_LIMIT,
-            before,
-          });
-          if (page.items.length === 0) break;
-          collect(page.items);
-          refreshCutoff();
-          if (!page.hasMore || !page.nextCursor) break;
-          before = page.nextCursor;
-        }
+        collectStreamByCreatedAt({ conversationId: cid });
       }
     }
 
@@ -1147,7 +1187,7 @@ export class SpineBrokerStore {
     };
   }
 
-  listScoutDispatches(options?: { limit?: number; askedLabel?: string; invocationId?: string }): ScoutDispatchRecord[] {
+  listScoutDispatches(options?: { limit?: number; askedLabel?: string; invocationId?: string; before?: number; beforeId?: string }): ScoutDispatchRecord[] {
     return this.options.aux?.listScoutDispatches(options) ?? [];
   }
 

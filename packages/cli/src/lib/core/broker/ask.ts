@@ -252,6 +252,10 @@ export function buildScoutAskReceipt(input: {
       error: {
         code: "broker_unreachable",
         message: "broker is not reachable",
+        // Nothing listening is not worth a long wait; a dropped connection is.
+        ...(/ECONNREFUSED|ConnectionRefused|Unable to connect|socket does not exist/i.test(failure?.detail ?? "")
+          ? { reason: "connection_refused" }
+          : {}),
       },
     };
   }

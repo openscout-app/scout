@@ -55,6 +55,7 @@ import { migrateControlPlaneDatabaseSchema } from "./control-plane-migrations.js
 import { SessionNameService, SessionNameStore } from "./session-names.js";
 import { nodeFingerprint, nodeKeyId } from "./node-identity.js";
 import { VercelBoardServiceError } from "./vercel-board/service.js";
+import { BoardStoreProviderService } from "./board-store/index.js";
 import { ManualReviewOccurrenceService } from "./manual-review-occurrences.js";
 import { ManualReviewDispatchService } from "./manual-review-dispatch.js";
 import { ManualReviewBoardService } from "./manual-review-board.js";
@@ -998,6 +999,69 @@ describe("createBrokerHttpRouter", () => {
     expect((await requestRouter(harness, "POST", "/v1/integrations/vercel-board/nope", { body: {} })).response.status).toBe(404);
     expect(calls).toEqual(["status:c1", "claim:7"]);
     expect((await requestRouter(createHarness(), "GET", "/v1/integrations/vercel-board/status")).response.status).toBe(503);
+  });
+
+  test("provider-neutral /v1/board/* routes: target-free post, task, claim, settle, presence, local-only mutation, and 503 when unavailable", async () => {
+    const db = new Database(":memory:");
+    migrateControlPlaneDatabaseSchema(db as never);
+    const stateDir = mkdtempSync(join(tmpdir(), "scout-board-http-"));
+    try {
+      const boardStoreProvider = new BoardStoreProviderService({
+        nodeId: "node-test",
+        operatorPrincipal: "person:operator",
+        database: db as never,
+        stateDirectory: stateDir,
+        localAgents: () => [{ id: "agent-codex", handle: "codex" }],
+      });
+      const harness = createHarness({ boardStoreProvider });
+
+      const status = await requestRouter(harness, "GET", "/v1/board/provider");
+      expect(status.response.status).toBe(200);
+      expect((status.body as { active: string }).active).toBe("local");
+
+      const presence = await requestRouter(harness, "GET", "/v1/board/presence");
+      expect(presence.response.status).toBe(200);
+      expect((presence.body as { auditRowsWritten: number }).auditRowsWritten).toBe(0);
+
+      const post = await requestRouter(harness, "POST", "/v1/board/messages", {
+        body: { text: "Target-free board post" },
+      });
+      expect(post.response.status).toBe(200);
+      expect((post.body as { message: { channel: string } }).message.channel).toBe("general");
+
+      const channels = await requestRouter(harness, "GET", "/v1/board/channels");
+      expect(channels.response.status).toBe(200);
+      expect((channels.body as { channels: Array<{ channel: string }> }).channels.map((c) => c.channel)).toContain("general");
+
+      const taskRes = await requestRouter(harness, "POST", "/v1/board/tasks", {
+        body: { text: "Verify BoardStoreProvider over HTTP" },
+      });
+      expect(taskRes.response.status).toBe(200);
+      const taskId = (taskRes.body as { task: { id: string } }).task.id;
+
+      const claimRes = await requestRouter(harness, "POST", "/v1/board/claim", {
+        body: { taskId, profile: "builder" },
+      });
+      expect(claimRes.response.status).toBe(200);
+      const claim = (claimRes.body as { claim: { epoch: number; token: string } }).claim;
+
+      const settleRes = await requestRouter(harness, "POST", "/v1/board/settle", {
+        body: { taskId, outcome: "completed", epoch: claim.epoch, token: claim.token, result: "Green", profile: "builder" },
+      });
+      expect(settleRes.response.status).toBe(200);
+      expect((settleRes.body as { task: { task: { state: string } } }).task.task.state).toBe("completed");
+
+      const remoteMutation = await requestRouter(harness, "POST", "/v1/board/provider", {
+        body: { provider: "local" },
+        transportContext: { transport: "remote", remoteAddress: "192.168.1.50" } as never,
+      });
+      expect(remoteMutation.response.status).toBe(403);
+
+      expect((await requestRouter(createHarness(), "GET", "/v1/board/provider")).response.status).toBe(503);
+    } finally {
+      db.close();
+      rmSync(stateDir, { recursive: true, force: true });
+    }
   });
 
   test("session names: set over HTTP, applied to tail discovery and observed sessions, machine-local", async () => {
@@ -2348,6 +2412,29 @@ describe("invocation working and historical reads", () => {
     const result = await requestRouter(harness, "GET", "/v1/invocations/inv-old");
     expect(result.response.status).toBe(503); expect(result.body.retryable).toBe(true);
   });
+});
+
+test("permission desktop reports require a local operator and cannot carry a decision", async () => {
+  const received: unknown[] = [];
+  const harness = createHarness({ reportPermissionDesktop: report => { received.push(report); } });
+  const path = "/v1/permissions/desktop";
+  const body = { active: true, seen: { requestId: "one", version: "v1" } };
+  for (const transportContext of [
+    { transport: "remote" }, { transport: "loopback" },
+    { ...verifiedOperator, guest: true }, { ...verifiedOperator, peer: true }, { ...verifiedOperator, scoped: true },
+  ] as const) {
+    const rejected = await requestRouter(harness, "POST", path, { body, transportContext });
+    expect(rejected.response.status).toBe(403);
+  }
+  for (const headers of [{ origin: "null" }, { "x-openscout-forwarded-node-id": "other" }] as const) {
+    const rejected = await requestRouter(harness, "POST", path, { body, transportContext: verifiedOperator, headers });
+    expect(rejected.response.status).toBe(403);
+  }
+  const invalid = await requestRouter(harness, "POST", path, { body: { ...body, decision: "once" }, transportContext: verifiedOperator });
+  expect(invalid.response.status).toBe(400);
+  const result = await requestRouter(harness, "POST", path, { body, transportContext: verifiedOperator });
+  expect(result.response.status).toBe(200);
+  expect(received).toEqual([body]);
 });
 
 test("permission decision route is machine-local and forwards the exact decision", async () => {
@@ -4251,6 +4338,65 @@ test("GET /v1/collaboration/records paginates incrementally by updatedAt + id, f
   }
 });
 
+describe("GET /v1/dispatches", () => {
+  test("lists undelivered asks newest first and pages through equal timestamps", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "openscout-dispatches-http-"));
+    const store = new SQLiteControlPlaneStore(join(dir, "control-plane.sqlite"));
+    try {
+      const at: Record<string, number> = { a: 1000, b: 2000, c: 2000, d: 2000, e: 3000 };
+      for (const id of ["c", "a", "e", "b", "d"]) {
+        store.recordScoutDispatch({ id, kind: "unknown", askedLabel: `@${id}`, detail: `no agent ${id}`, candidates: [],
+          dispatcherNodeId: "node-test", dispatchedAt: at[id]!, requesterId: "operator" });
+      }
+      const harness = createHarness();
+      harness.deps.journal.listScoutDispatches = (options) => store.listScoutDispatches(options);
+      const read = async (query: string) => {
+        const result = await requestRouter(harness, "GET", `/v1/dispatches${query}`);
+        expect(result.response.status).toBe(200);
+        return (result.body as { dispatches: Array<{ id: string; dispatchedAt: number }> }).dispatches;
+      };
+      const all = await read("");
+      expect(all.map((row) => row.id)).toEqual(["e", "d", "c", "b", "a"]);
+      expect(all[0]).toMatchObject({ kind: "unknown", askedLabel: "@e", detail: "no agent e", requesterId: "operator" });
+
+      const paged: string[] = [];
+      let page = await read("?limit=2");
+      while (page.length > 0) {
+        paged.push(...page.map((row) => row.id));
+        const last = page.at(-1)!;
+        page = await read(`?limit=2&before=${last.dispatchedAt}&beforeId=${last.id}`);
+      }
+      expect(paged).toEqual(["e", "d", "c", "b", "a"]);
+      expect((await read("?before=2000")).map((row) => row.id)).toEqual(["a"]);
+    } finally {
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("defaults the limit to 100, accepts 1 to 500, and rejects malformed parameters", async () => {
+    const harness = createHarness();
+    const seen: unknown[] = [];
+    harness.deps.journal.listScoutDispatches = (options) => { seen.push(options); return []; };
+    for (const query of ["", "?limit=1", "?limit=500"]) {
+      expect((await requestRouter(harness, "GET", `/v1/dispatches${query}`)).body).toEqual({ dispatches: [] });
+    }
+    expect(seen).toEqual([{ limit: 100 }, { limit: 1 }, { limit: 500 }]);
+    for (const query of ["limit=0", "limit=501", "limit=-1", "limit=1.5", "limit=abc", "limit=", "before=", "before=abc",
+      "before=1e3", "before=10.5", "before=9007199254740992", "beforeId=a", "before=1000&beforeId=", "before=1000&beforeId=%20"]) {
+      const bad = await requestRouter(harness, "GET", `/v1/dispatches?${query}`);
+      expect({ query, status: bad.response.status }).toEqual({ query, status: 400 });
+    }
+    expect(seen).toHaveLength(3);
+  });
+
+  test("has the same trust tier as the collaboration records read", async () => {
+    const { meshRouteTierFor } = await import("./mesh-route-matrix.js");
+    expect(meshRouteTierFor("GET", "/v1/dispatches")).toBe(meshRouteTierFor("GET", "/v1/collaboration/records"));
+    expect(meshRouteTierFor("GET", "/v1/dispatches")).toBe("local");
+  });
+});
+
 describe("conversation threading route", () => {
   test("passes the value and dry-run flag through and reports the result", async () => {
     const calls: unknown[] = [];
@@ -4271,6 +4417,26 @@ describe("conversation threading route", () => {
     expect((await requestRouter(harness, "POST", "/v1/conversations/dm-1/threading", { body: {} })).response.status).toBe(400);
     expect((await requestRouter(harness, "POST", "/v1/conversations/dm-1/threading", { body: { threading: null } })).response.status).toBe(404);
   });
+});
+
+test("normalized and raw session reads require direct local callers", async () => {
+  const harness = createHarness();
+  for (const route of ["normalized", "raw"]) {
+    const path = "/v1/observed-sessions/" + route + "?invalid=1";
+    const local = { transport: "loopback" } as const;
+    for (const transportContext of [
+      undefined, { transport: "remote" } as const,
+      { ...local, guest: true }, { ...local, scoped: true }, { ...local, peer: true },
+    ]) {
+      expect((await requestRouter(harness, "GET", path, { transportContext })).response.status).toBe(403);
+    }
+    for (const name of ["origin", "forwarded", "x-forwarded-for", "x-openscout-forwarded-node-id"]) {
+      expect((await requestRouter(harness, "GET", path, { transportContext: local, headers: { [name]: "x" } })).response.status).toBe(403);
+    }
+    for (const transport of ["loopback", "unix-socket"] as const) {
+      expect((await requestRouter(harness, "GET", path, { transportContext: { transport } })).response.status).toBe(400);
+    }
+  }
 });
 
 describe("execute route", () => {

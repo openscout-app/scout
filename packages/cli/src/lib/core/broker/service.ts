@@ -84,6 +84,8 @@ import {
   type MessageAttachment,
   type MessageRecord,
   type ScoutDeliverResponse,
+  type ScoutFallbackRunRecord,
+  type ScoutFallbackRunReport,
   type ScoutCompletionRequest,
   type ScoutCompletionRelation,
   type ScoutCompletionReply,
@@ -1145,6 +1147,11 @@ async function brokerPostJson<T>(
   });
 }
 
+/** Records a finished direct fallback run; the runtime returns the same record for a repeat. */
+export async function reportFallbackRun(baseUrl: string, run: ScoutFallbackRunReport): Promise<ScoutFallbackRunRecord> {
+  return brokerPostJson<ScoutFallbackRunRecord>(baseUrl, scoutBrokerPaths.v1.fallbackRuns, run, { signal: AbortSignal.timeout(5_000) });
+}
+
 function isScoutDeliverResponse(value: unknown): value is ScoutDeliverResponse {
   if (!value || typeof value !== "object") {
     return false;
@@ -2082,11 +2089,26 @@ export function scoutConversationIdForChannel(channel?: string): string {
   return stableChannelId(scoutChannelNaturalKey(channelName));
 }
 
-function scoutChannelName(channel?: string): string {
-  const sanitized = sanitizeConversationSegment(channel?.trim() || "shared");
-  const name = sanitized.startsWith("channel.")
+/** Expose lossy substitutions separately from case, whitespace and the channel prefix. */
+export function describeScoutChannelRead(channel?: string) {
+  const requested = channel?.trim() || "shared";
+  const sanitized = sanitizeConversationSegment(requested);
+  return {
+    channel: requested,
+    readAs: scoutChannelLabel(sanitized),
+    nameRewritten: sanitized !== requested.toLowerCase(),
+    conversationId: scoutConversationIdForChannel(requested),
+  };
+}
+
+function scoutChannelLabel(sanitized: string): string {
+  return sanitized.startsWith("channel.")
     ? sanitized.slice("channel.".length) || "shared"
     : sanitized;
+}
+
+function scoutChannelName(channel?: string): string {
+  const name = scoutChannelLabel(sanitizeConversationSegment(channel?.trim() || "shared"));
   return name === "shared" ? "broadcast" : name;
 }
 

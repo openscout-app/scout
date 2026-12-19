@@ -2,6 +2,14 @@ export type ScoutId = string;
 
 export type ScoutAttributionSource = "local-admin" | "scoped" | "system" | "unverified" | "turn";
 
+export interface ScoutAttributionVia {
+  shareId?: string;
+  shareRevision?: number;
+  grantId?: string;
+  grantIssuerId?: string;
+  deviceId?: string;
+}
+
 export interface ScoutAttribution {
   actorId: ScoutId;
   rootActorId: ScoutId;
@@ -11,6 +19,8 @@ export interface ScoutAttribution {
   peerKeyId?: string;
   /** First verified mesh key in this chain of work, carried through parents. */
   rootPeerKeyId?: string;
+  /** Verified authority chain (Share / grant / device) preserved across hops. */
+  via?: ScoutAttributionVia;
 }
 
 export type ActorKind =

@@ -112,7 +112,7 @@ async function inferSenderIdForProjectRoot(
   projectRoot: string,
   preferredDefinitionIds: string[] = [],
 ): Promise<string> {
-  const overrides = await readRelayAgentOverrides();
+  const overrides = await readRelayAgentOverrides({ projectRoot });
   const projectConfig = await readProjectConfig(projectRoot);
   const configuredDefinitionId = normalizeAgentSelectorSegment(
     projectConfig?.agent?.id?.trim() ?? "",
