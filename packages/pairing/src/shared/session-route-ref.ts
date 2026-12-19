@@ -12,11 +12,19 @@ export function canonicalSessionHarness(value: string | null | undefined): Agent
   const normalized = value?.trim().toLowerCase().replace(/_/gu, "-") ?? "";
   const alias = normalized === "claude-code" || normalized === "claude-stream-json"
     ? "claude"
-    : normalized === "codex-app-server" || normalized === "codex-exec"
+    : normalized === "codex-app-server" || normalized === "codex-exec" || normalized === "codex-cli"
       ? "codex"
-      : normalized === "pi-rpc"
-        ? "pi"
-        : normalized;
+      : normalized === "agy" || normalized === "antigravity-acp" || normalized === "google-antigravity"
+        ? "antigravity"
+        : normalized === "pi-rpc"
+          ? "pi"
+          : normalized === "kimi-acp" || normalized === "kimi-code"
+            ? "kimi"
+            : normalized === "opencode-acp"
+              ? "opencode"
+              : normalized === "cursor-acp" || normalized === "cursor-agent"
+                ? "cursor"
+                : normalized;
   return KNOWN_HARNESSES.has(alias) ? alias as AgentHarness : null;
 }
 

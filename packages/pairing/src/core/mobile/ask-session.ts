@@ -2,6 +2,7 @@ import { statfs } from "node:fs/promises";
 import { basename } from "node:path";
 import { isSessionReplyHarness, scoutSessionReplyTarget, validateScoutSessionReplyResult } from "@openscout/runtime/client";
 import { resolveOpenScoutSupportPaths } from "@openscout/runtime/config";
+import { canonicalSessionHarness } from "../../shared/session-route-ref.ts";
 import { sessionAttachmentReference } from "../pairing/runtime/bridge/fileserver.ts";
 // Reply from the phone to a harness session Scout did not start (seen in the
 // transcript tail: session id, harness, cwd). A session open somewhere gets
@@ -119,6 +120,9 @@ const REFUSAL_MESSAGES: Record<string, string> = {
   session_wake_failed: "Scout couldn't start this session, so nothing was sent.",
   session_fork_unroutable: "Scout couldn't start a copy of this session, so nothing was sent.",
   session_blocked: "This session is waiting on a prompt in its terminal. Answer that first, then send again.",
+  busy: "This session is busy right now, so nothing was sent. Send again when it finishes.",
+  activity_unknown: "Scout couldn't tell whether this session is idle right now, so nothing was sent. Send again in a moment.",
+  sandbox_session_input_denied: "This session runs under a sandbox policy, so direct host input was refused and nothing was sent.",
   in_place_failed: "Scout could not confirm whether input reached this session. Keep this reply; do not send a new copy.",
   scout_app_unavailable: "This session is open in the ChatGPT app. Send the reply there, or use Scout's draft mode on this Mac; nothing was sent.",
   scout_app_accessibility: "Scout.app has no Accessibility permission. Use draft mode on this Mac and send manually; nothing was sent.",
@@ -233,7 +237,7 @@ export async function askMobileHarnessSession(
   deps: MobileAskSessionDeps,
 ): Promise<MobileAskSessionResult> {
   const sessionId = input.sessionId.trim();
-  const harness = input.harness?.trim() ?? "";
+  const harness = canonicalSessionHarness(input.harness) ?? "";
   const originalBody = input.body.trim();
   let body = originalBody;
   if (!body && !input.attachmentIds?.length) return mobileAskSessionRefusal("empty_body");
