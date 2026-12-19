@@ -60,6 +60,7 @@ export class BrowserRouter {
   private readonly now: () => number;
   private readonly platform: NodeJS.Platform;
   private readonly supervision?: BrowserSupervisionController;
+  private readonly defaultToScoutProfile: boolean;
   private lease: BrowserLease | null = null;
 
   constructor(
@@ -69,6 +70,7 @@ export class BrowserRouter {
       now?: () => number;
       platform?: NodeJS.Platform;
       supervision?: BrowserSupervisionController;
+      defaultToScoutProfile?: boolean;
     } = {},
   ) {
     this.adapters = new Map(adapters.map((adapter) => [adapter.id, adapter]));
@@ -76,6 +78,7 @@ export class BrowserRouter {
     this.now = options.now ?? (() => Date.now());
     this.platform = options.platform ?? process.platform;
     this.supervision = options.supervision;
+    this.defaultToScoutProfile = options.defaultToScoutProfile ?? false;
   }
 
   /** Health reading for every registered adapter, in preference order. */
@@ -390,6 +393,14 @@ export class BrowserRouter {
         data: { code: "incompatible_adapter_mode" },
         at,
       };
+    }
+
+    // Keep default actions on the same profile, including when a disconnected
+    // Companion would otherwise cause a fallback to an unrelated tab store.
+    if (this.defaultToScoutProfile && !active && !request.adapter && !request.mode
+      && (!request.profile || isDedicatedScoutDirectoryName(request.profile))
+      && (!request.profileScope || request.profileScope === "scout-scoped")) {
+      request = { ...request, mode: "regular" };
     }
 
     let modePreferredAdapter: BrowserAdapterId | null = null;

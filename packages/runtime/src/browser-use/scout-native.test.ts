@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, realpathSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -713,9 +713,6 @@ describe("two-mode normal-Chrome profile architecture & macOS com.google.Chrome 
       ]);
       const existsOnlyPersonal = (p: string) => installedBins.has(p);
 
-      // resolveChromeBinary still finds normal Chrome for --profile-directory handoffs, never Chrome for Testing
-      expect(resolveChromeBinary(undefined, { platform: "darwin", exists: existsOnlyPersonal, env: {} })).toBe(personalChrome);
-
       // resolveManagedChromeBinary refuses to silently pick personal Google Chrome.app on macOS
       const readPersonalPlist = (p: string) => {
         if (p === "/Applications/Google Chrome.app/Contents/Info.plist") return plistFor("com.google.Chrome");
@@ -797,15 +794,32 @@ describe("two-mode normal-Chrome profile architecture & macOS com.google.Chrome 
     }
   });
 
-  test("the Scout profile only opens in regular Google Chrome on macOS", () => {
-    const stable = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
-    const other = "/Applications/Chromium.app/Contents/MacOS/Chromium";
-    const env = { CHROME_PATH: other, SCOUT_CHROME_BIN: other };
-    const platform = "darwin";
-    const exists = (p: string) => p === stable || p === other;
-    expect(DEFAULT_SCOUT_CHROME_PROFILE_DIRECTORY).toBe("Scout");
-    expect(resolveChromeBinary(other, { platform, exists, env })).toBe(stable);
-    expect(resolveChromeBinary(undefined, { platform, exists: (p) => p === other, env })).toBeNull();
+  test("regular Chrome requires a verified bundle, executable and matching profile store", () => {
+    const { dir, cleanup } = makeSupportDir();
+    try {
+      const contents = join(realpathSync(dir), "Renamed.app", "Contents");
+      const stable = join(contents, "MacOS", "Google Chrome");
+      const other = join(contents, "MacOS", "Helper");
+      const env = { SCOUT_CHROME_BIN: other, CHROME_PATH: stable };
+      const exists = (p: string) => p === stable || p === other;
+      const resolve = () => resolveChromeBinary(other, { platform: "darwin", exists, env });
+      mkdirSync(join(contents, "MacOS"), { recursive: true });
+      writeFileSync(other, "", { mode: 0o755 });
+      writeFileSync(stable, "", { mode: 0o755 });
+      expect(resolve()).toBeNull();
+      const plist = (id: string) => writeFileSync(join(contents, "Info.plist"),
+        `<plist version="1.0"><dict><key>CFBundleIdentifier</key><string>${id}</string></dict></plist>`);
+      plist("com.google.Chrome.preview");
+      expect(resolve()).toBeNull();
+      plist("com.google.Chrome");
+      chmodSync(stable, 0o644);
+      expect(resolve()).toBeNull();
+      chmodSync(stable, 0o755);
+      expect(resolve()).toBe(stable);
+      expect(resolveChromeBinary(other, { platform: "darwin", exists, env: {} })).toBeNull();
+    } finally {
+      cleanup();
+    }
   });
 
   test("managed discovery and overrides skip alternate Google Chrome channels even when renamed", () => {

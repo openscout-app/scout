@@ -54,6 +54,21 @@ describe("BrowserRouter", () => {
     expect(fallback.adapter).toBe("browser-use");
   });
 
+  test("the Scout default keeps opens and follow-ups in regular Chrome when the extension disconnects", async () => {
+    const native = fakeAdapter("scout-native", true);
+    const router = new BrowserRouter([
+      fakeAdapter("scout-companion", false, "companion"),
+      fakeAdapter("scout-desktop", true),
+      { ...native, execute: async (req) => ({ ...await native.execute(req), mode: req.mode ?? "managed" }) },
+    ], { platform: "darwin", defaultToScoutProfile: true });
+    for (const action of ["open", "snapshot"] as const) {
+      const receipt = await router.execute({ action, driverId: "agent-1", url: "https://example.com" });
+      expect(receipt).toMatchObject({ adapter: "scout-native", mode: "regular" });
+    }
+    const explicit = await router.execute({ action: "open", driverId: "agent-1", mode: "managed", url: "https://example.com" });
+    expect(explicit.mode).toBe("managed");
+  });
+
   test("honors mode=managed/regular and mode=companion when adapter is omitted", async () => {
     const router = new BrowserRouter([
       fakeAdapter("scout-companion", true, "companion"),

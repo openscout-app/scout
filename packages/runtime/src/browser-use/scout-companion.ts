@@ -133,7 +133,8 @@ export function createScoutCompanionAdapter(options: CompanionAdapterOptions = {
       return { id: "scout-companion", available: false, mode: "companion", bridgeUrl, reason: NOT_RUNNING };
     }
     if (state.roles.length > 0) {
-      const profiles: BrowserProfileInfo[] = state.roles.map((role) => ({
+      const chromeRoles = state.roles.filter((role) => state.connections.includes(`chrome-${role}`));
+      const profiles: BrowserProfileInfo[] = chromeRoles.map((role) => ({
         name: role === "scout" ? "Scout" : "Personal (companion)",
         source: "chrome",
         mode: "regular",
@@ -142,7 +143,7 @@ export function createScoutCompanionAdapter(options: CompanionAdapterOptions = {
       return {
         id: "scout-companion",
         available: true,
-        mode: state.roles.includes("scout") ? "regular" : "companion",
+        mode: chromeRoles.includes("scout") ? "regular" : "companion",
         bridgeUrl,
         profiles,
       };
@@ -206,7 +207,9 @@ export function createScoutCompanionAdapter(options: CompanionAdapterOptions = {
       }
 
       const state = await bridgeState();
-      const key = BRIDGE_KEYS[role].find((k) => state.connections.includes(k));
+      const mode: BrowserSurfaceMode = request.mode ?? (role === "scout" ? "regular" : "companion");
+      const candidates = mode === "regular" ? [`chrome-${role}`] : BRIDGE_KEYS[role];
+      const key = candidates.find((k) => state.connections.includes(k));
       if (!key) {
         const reason = !state.running
           ? NOT_RUNNING
@@ -218,7 +221,6 @@ export function createScoutCompanionAdapter(options: CompanionAdapterOptions = {
         return fail(request, lease, at, reason, { code: "companion_not_connected", profileRole: role });
       }
 
-      const mode: BrowserSurfaceMode = request.mode ?? (role === "scout" ? "regular" : "companion");
       const postCommand = async (body: Record<string, unknown>): Promise<{ ok: boolean; status: number; data: Record<string, unknown> }> => {
         const response = await fetchImpl(`${bridgeUrl}/command`, {
           method: "POST",
