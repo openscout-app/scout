@@ -186,11 +186,15 @@ test("owned bridge doctor worker reports disabled publication and skips an env-r
     { OPENSCOUT_MESH_RENDEZVOUS_URL: "https://other.example.test", OPENSCOUT_MESH_RENDEZVOUS_TOKEN: "SYNTHETIC-ENV-TOKEN" },
   ]) {
     const result = Bun.spawnSync([process.execPath, main, "__doctor-check", "mesh-bridge"], {
-      cwd: f.root, env: { ...f.env, ...env }, timeout: 20000, killSignal: "SIGKILL",
+      cwd: f.root,
+      env: { ...f.env, ...env, OPENSCOUT_BASE_MESH_BRIDGE_ENABLED: "1", OPENSCOUT_MESH_BRIDGE_BIN: "" },
+      timeout: 20000, killSignal: "SIGKILL",
     });
     expect(result.exitCode, result.stderr.toString()).toBe(0);
     const check = JSON.parse(result.stdout.toString());
-    expect(check).toMatchObject({ name: "mesh-bridge", state: "working" });
+    // This host has a valid config and no installed mesh extension.
+    expect(check).toMatchObject({ name: "mesh-bridge", state: "impaired", next: "scout setup" });
+    expect(check.detail).toContain("mesh extension is absent");
     expect(check.detail).toContain(env.OPENSCOUT_MESH_RENDEZVOUS_TOKEN ? "host credential audience not checked" : "Rendezvous publishing disabled.");
     expect(result.stdout.toString()).not.toContain("SYNTHETIC-ENV-TOKEN");
     expect(existsSync(f.marker)).toBe(false);

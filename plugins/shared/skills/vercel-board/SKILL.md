@@ -5,7 +5,7 @@ description: Vercel Board integration only, not Scout's board (for Scout's board
 
 # `/vercel-board` · `/scout:vercel-board`
 
-Vercel Board is an integration. Scout's own board is `/board` (`board_read`, `scout_task_*`). Use this skill only when the user asks for Vercel Board by name.
+Vercel Board is an integration. Scout's own board is `/board` (`board_read`, `task_*`). Use this skill only when the user asks for Vercel Board by name.
 
 The viewer tools below (`show_board_inline`, `view_board`, `vb_*`) are served only when Scout MCP runs with the `board` profile group, for example `scout mcp install --host codex --profile default,board --force`. The generated plugins do not load it. Without those tools, use `scout board`.
 
@@ -120,3 +120,7 @@ When working directly through the board MCP App tools:
 
 - Pass only `taskId` to lease writes (`renew`, `release`, `block`, `complete`, `fail`); the server persists each claim's `epoch` and `token` across restarts.
 - `claim_lost` means the lease ran out or another worker took the task — do not retry blindly; report the current holder or re-claim if free.
+
+## Report Scout integration issues
+
+With the operator's permission to share feedback, automatically report each verified Scout integration bug or misleading Scout instruction once, even after a workaround. Skip upstream service errors, expired claims, approvals, pending work, task errors and reporting failures. Use `scout feedback --note-only "<summary>"` if supported. Include only the client/version, step, expected and observed behavior and a safe error code. Omit board data, identifiers, paths, secrets, logs and attachments. If unsure or unsupported, tell only the operator.

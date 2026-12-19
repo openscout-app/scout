@@ -75,12 +75,15 @@ export function renderHostInventory(inventory: HostInventory): string {
     }
   }
   lines.push(`Ownership ledger: ${inventory.ledger.readable ? `${inventory.ledger.rows.length} row(s)` : "unreadable"} at ${inventory.ledger.path}`);
+  if (inventory.nextAction) {
+    lines.push(`Next: ${inventory.nextAction.command ?? "scout doctor --fix"} (${inventory.nextAction.code})`);
+  }
   lines.push("Read-only: nothing was changed. Machine-readable: scout doctor --host --json.");
   return lines.join("\n");
 }
 
 async function runHostDoctor(context: ScoutCommandContext, outputJson: boolean): Promise<void> {
-  const inventory = await loadHostInventory({ env: context.env });
+  const inventory = await loadHostInventory({ env: context.env, cwd: defaultScoutContextDirectory(context) });
   const check = doctorHostCheck(inventory);
   if (outputJson) {
     context.output.writeText(`${JSON.stringify(inventory)}\n`);
@@ -103,9 +106,10 @@ export async function runDoctorCommand(context: ScoutCommandContext, args: strin
   }
   let repairFailed = false;
   if (options.fix) {
-    const inventory = await loadHostInventory({ env: context.env });
+    const cwd = defaultScoutContextDirectory(context);
+    const inventory = await loadHostInventory({ env: context.env, cwd });
     const plan = planHostRepair(inventory, options);
-    const outcomes = options.dryRun ? [] : await executeHostRepair(plan, createHostInventoryDeps({ env: context.env }));
+    const outcomes = options.dryRun ? [] : await executeHostRepair(plan, createHostInventoryDeps({ env: context.env, cwd }));
     const native = options.dryRun || !outputJson ? null : await loadNativeScoutdDoctorReport({ fix: true, yes: options.yes, env: context.env });
     const report = { schema: "scout.host.repair/v1", dryRun: options.dryRun, complete: inventory.complete,
       unknown: inventory.unknown, ledgerReadable: inventory.ledger.readable, ...plan, outcomes, native };
@@ -221,10 +225,16 @@ export async function runDoctorCommand(context: ScoutCommandContext, args: strin
     sharedMcp,
     host,
   ], bun.supported);
+  const checksForNext = [store, meshBridge, sharedMcp, host];
+  const firstImpaired = checksForNext.find((c) => c.state === "impaired") ?? checksForNext.find((c) => c.state === "inconclusive");
+  const nextAction = firstImpaired?.next
+    ? { check: firstImpaired.name, state: firstImpaired.state, detail: firstImpaired.detail, command: firstImpaired.next }
+    : null;
   writeDoctorJsonLine(context, {
     phase: "complete",
     ok: assessment === "ready",
     assessment,
+    nextAction,
     report,
     store,
     meshBridge,

@@ -27,6 +27,7 @@ export type CommsVerbosity = "terse" | "normal" | "detailed";
 export type CommsTone = "direct" | "warm" | "formal";
 export type ProvisionalAgentNamesMode = "replace" | "extend";
 export type WorktreeRetireMode = "on" | "off";
+export type RexHandoffMode = "on" | "off";
 
 /**
  * Terminal themes the Scout apps draw terminals with. `auto` follows the
@@ -92,6 +93,11 @@ export type OpenScoutUserConfig = {
   worktreeRetireIdleHours?: number;
   /** The theme the apps draw terminals with. Default `auto`. */
   terminalTheme?: TerminalThemeId;
+  /**
+   * Whether paired phones and iPads offer Open in Rex for this host's Rex
+   * server. Default `off`. Scout only observes Rex; Rex decides who attaches.
+   */
+  rexHandoff?: RexHandoffMode;
   /** The harness, model and effort the `scout` guide answers with, as last picked there, and its own commands. */
   guide?: {
     harness?: string;

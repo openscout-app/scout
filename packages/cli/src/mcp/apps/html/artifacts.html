@@ -75,7 +75,7 @@ body{font:var(--fs)/1.45 var(--sans);font-feature-settings:"ss01","cv11";color:v
 </head>
 <body>
 <div id="app"></div>
-<script type="module">// host-bridge.ts
+<script type="module">// packages/cli/src/mcp/apps/host-bridge.ts
 var PROTOCOL_VERSION = "2026-01-26";
 var DEFAULT_REQUEST_TIMEOUT_MS = 60000;
 var METHOD_NOT_FOUND = -32601;
@@ -394,7 +394,7 @@ function applyHostStyleVariables(variables, root = document.documentElement) {
   }
 }
 
-// ui-kit.ts
+// packages/cli/src/mcp/apps/ui-kit.ts
 function esc(text) {
   return String(text ?? "").replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;");
 }
@@ -402,7 +402,7 @@ function scoutMark() {
   return `<svg class="scout-mark" viewBox="0 0 18 18" fill="none" aria-hidden="true"><path d="M9 1 16 5v8l-7 4-7-4V5Z" stroke="currentColor" stroke-width="1.65" stroke-linejoin="round"/><path d="M9 4.43 13 6.71v4.58L9 13.57 5 11.29V6.71Z" fill="currentColor"/></svg>`;
 }
 
-// work-link.ts
+// packages/cli/src/mcp/apps/work-link.ts
 async function openWorkLink(app, url) {
   const caps = app.getHostCapabilities();
   const local = ["127.0.0.1", "localhost", "[::1]"].includes(url.hostname);
@@ -432,7 +432,7 @@ async function openWorkLink(app, url) {
   }
 }
 
-// card.ts
+// packages/cli/src/mcp/apps/card.ts
 var ACTION_CAP = 2;
 var BUILD_META_KEY = "openscout/build";
 var WEB_META_KEY = "openscout/web";
@@ -660,7 +660,7 @@ class Card {
   }
 }
 
-// artifacts-client.ts
+// packages/cli/src/mcp/apps/artifacts-client.ts
 var data = null;
 var failure = null;
 var card = new Card("Overview", draw);

@@ -94,6 +94,41 @@ Agents can change it without approval. The value is stored in
 `~/.openscout/user.json` as `terminalTheme`. The paired phone receives it each
 time it opens a terminal. An unknown stored value reads as `auto`.
 
+## Rex Handoff
+
+`rex-handoff` decides whether paired phones and iPads offer Open in Rex for
+this host. [Rex](https://www.superlogical.com/rex/) is a terminal with its own
+server and sessions. Scout's own terminal (SSH and tmux) stays the default
+either way.
+
+| Value | Paired devices |
+| --- | --- |
+| `off` (default) | Hear nothing about Rex. The runtime does not read Rex. |
+| `on` | See Open in Rex while a Rex server runs on this host. |
+
+```bash
+scout settings set rex-handoff on
+scout settings get rex-handoff
+```
+
+Scout only reads Rex, through `rex server status` and `rex client ls` with
+`--autostart=false`. It never starts a Rex server or changes Rex's settings.
+Rex decides who can attach. With Rex's built-in Tailscale on, any device
+signed in to the tailnet as the Rex owner can attach and act as that user.
+Rex admits those devices by Tailscale user, so it has no per-device revoke for
+them, and unpairing a device from Scout does not remove it from Rex. To stop
+that, turn off Serve over Tailscale in Rex's settings. `rex server tailscale
+off` does the same until the Rex server restarts.
+
+An agent's change to this setting waits for the operator's approval. The
+paired device asks with `mobile/terminal/handoffs` (tRPC
+`mobile.terminalHandoffs`), which answers only a trusted paired device over
+the encrypted bridge. The answer has Rex's version, session count, how a device
+reaches it, and its tailnet address. It has no logins or device names.
+
+`OPENSCOUT_REX_BIN` picks the `rex` executable. Otherwise the runtime tries
+`rex` on `PATH`, then the CLI that Rex.app installs.
+
 ## Agent worktree base
 
 A session asked to run in a new worktree gets a git worktree at

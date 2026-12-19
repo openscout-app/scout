@@ -129,8 +129,29 @@ describe("runFlightCommand", () => {
   });
 });
 
-test("cancel accepts one flight and no wait timeout", () => {
+test("cancel accepts one flight, optional reason/force, interrupt alias, and no wait timeout", () => {
   expect(parseFlightCommandOptions(["cancel", "flight-queued"])).toEqual({ command: "cancel", flightId: "flight-queued" });
+  expect(parseFlightCommandOptions(["cancel", "flight-running", "--reason", "Wrong branch", "--force"])).toEqual({
+    command: "cancel",
+    flightId: "flight-running",
+    reason: "Wrong branch",
+    force: true,
+  });
+  expect(parseFlightCommandOptions(["interrupt", "flight-running", "--force"])).toEqual({
+    command: "cancel",
+    flightId: "flight-running",
+    force: true,
+  });
   expect(() => parseFlightCommandOptions(["cancel", "flight-queued", "--timeout", "10"])).toThrow("does not accept --timeout");
   expect(() => parseFlightCommandOptions(["cancel"])).toThrow("requires <flightId>");
+});
+
+test("steer parses flight id and prompt", () => {
+  expect(parseFlightCommandOptions(["steer", "flt-42", "Focus", "on", "tests"])).toEqual({
+    command: "steer",
+    flightId: "flt-42",
+    prompt: "Focus on tests",
+  });
+  expect(() => parseFlightCommandOptions(["steer", "flt-42"])).toThrow("requires <prompt>");
+  expect(() => parseFlightCommandOptions(["steer"])).toThrow("requires <flightId>");
 });

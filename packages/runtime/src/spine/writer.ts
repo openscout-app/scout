@@ -981,6 +981,16 @@ export class SpineWriter {
     return { deleted, minRetainedSeq };
   }
 
+  /**
+   * Runs `fn` in one write transaction on tables outside the sequenced log
+   * (peer cursors and the peer mirror). It appends nothing to `log` and does
+   * not advance the head, so nothing written here reaches the change stream.
+   */
+  writeUnlogged<T>(fn: (db: ControlPlaneSqliteDatabase) => T): T {
+    if (this.closed) throw new Error("SpineWriter is closed.");
+    return this.inImmediateTx(() => fn(this.db));
+  }
+
   close(): void {
     if (this.closed) return;
     this.closed = true;

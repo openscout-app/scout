@@ -53,6 +53,8 @@ body{font:var(--fs)/1.45 var(--sans);font-feature-settings:"ss01","cv11";color:v
 .c-empty b{color:var(--c-ink);font-weight:500;display:block;margin-bottom:2px}
 .c-cmd{font:calc(var(--fs) - 1px) var(--mono);background:var(--c-inset);border-radius:var(--br);padding:7px 10px;margin:8px 0 0;overflow-wrap:anywhere}
 .c-sel{user-select:all;-webkit-user-select:all}
+.c-read{margin:8px 0 0;font-size:12px;color:var(--c-muted);border-top:1px solid var(--c-line);padding-top:8px;overflow-wrap:anywhere}
+.c-read code{font:11px var(--mono);color:var(--c-ink)}
 .c-link-fallback{font-size:12px;color:var(--c-muted);margin-top:8px;overflow-wrap:anywhere}
 .c-link-fallback .c-sel{font:11px var(--mono);color:var(--c-ink)}
 .c-skel{margin-top:6px}
@@ -67,7 +69,27 @@ body{font:var(--fs)/1.45 var(--sans);font-feature-settings:"ss01","cv11";color:v
 </head>
 <body>
 <div id="app"></div>
-<script type="module">// host-bridge.ts
+<script type="module">// packages/cli/src/mcp/apps/channel-read.ts
+function channelRead(result, previous) {
+  const sc = result.structuredContent;
+  const channel = previous?.channel ?? sc?.channel;
+  if (typeof channel !== "string" || !channel)
+    return null;
+  const query = previous ?? {
+    view: "channel",
+    channel,
+    limit: typeof sc?.limit === "number" ? sc.limit : 20,
+    ...typeof sc?.since === "number" ? { since: sc.since } : {}
+  };
+  const identity = [
+    typeof sc?.readAs === "string" && (sc.nameRewritten || sc.readAs !== channel) ? `Read as ${sc.readAs}` : "",
+    typeof sc?.conversationId === "string" ? sc.conversationId : ""
+  ].filter(Boolean).join(" · ");
+  const failed = result.isError || sc?.ok === false || !Array.isArray(sc?.messages);
+  return { query, identity, error: failed ? "Channel history is unavailable. Try again." : null };
+}
+
+// packages/cli/src/mcp/apps/host-bridge.ts
 var PROTOCOL_VERSION = "2026-01-26";
 var DEFAULT_REQUEST_TIMEOUT_MS = 60000;
 var METHOD_NOT_FOUND = -32601;
@@ -386,7 +408,7 @@ function applyHostStyleVariables(variables, root = document.documentElement) {
   }
 }
 
-// ui-kit.ts
+// packages/cli/src/mcp/apps/ui-kit.ts
 function esc(text) {
   return String(text ?? "").replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;");
 }
@@ -394,7 +416,7 @@ function scoutMark() {
   return `<svg class="scout-mark" viewBox="0 0 18 18" fill="none" aria-hidden="true"><path d="M9 1 16 5v8l-7 4-7-4V5Z" stroke="currentColor" stroke-width="1.65" stroke-linejoin="round"/><path d="M9 4.43 13 6.71v4.58L9 13.57 5 11.29V6.71Z" fill="currentColor"/></svg>`;
 }
 
-// work-link.ts
+// packages/cli/src/mcp/apps/work-link.ts
 async function openWorkLink(app, url) {
   const caps = app.getHostCapabilities();
   const local = ["127.0.0.1", "localhost", "[::1]"].includes(url.hostname);
@@ -424,7 +446,7 @@ async function openWorkLink(app, url) {
   }
 }
 
-// card.ts
+// packages/cli/src/mcp/apps/card.ts
 var ROW_CAP = 5;
 var ACTION_CAP = 2;
 var BUILD_META_KEY = "openscout/build";
@@ -653,13 +675,15 @@ class Card {
   }
 }
 
-// rooms-client.ts
+// packages/cli/src/mcp/apps/rooms-client.ts
 var kind = "inbox";
 var scope = null;
 var items = [];
 var total = 0;
 var failure = null;
 var ready = false;
+var channel = null;
+var refreshing = false;
 var card = new Card("Messages", draw);
 function str(value) {
   return typeof value === "string" && value.trim() ? value.trim() : null;
@@ -695,20 +719,39 @@ function pick(sc) {
     return Array.isArray(sc.messages) ? "inbox" : "chat";
   if (Array.isArray(sc.items) && !Array.isArray(sc.messages))
     return "feed";
-  if (typeof sc.channel === "string" && !sc.senderId)
+  if (sc.view === "channel" || typeof sc.channel === "string" && !sc.senderId)
     return "channel";
   return "inbox";
 }
-function hydrate(result) {
+async function refresh() {
+  if (!channel || refreshing)
+    return;
+  const query = channel.query;
+  refreshing = true;
+  card.render();
+  const result = await card.call({ name: "scout_rooms_snapshot", arguments: query }).catch(() => ({ isError: true, content: [] }));
+  refreshing = false;
+  if (channel?.query === query)
+    hydrate(result, query);
+  else
+    card.render();
+}
+function hydrate(result, query) {
   ready = true;
+  const sc = result.structuredContent ?? {};
+  kind = query ? "channel" : pick(sc);
+  channel = kind === "channel" ? channelRead(result, query) : null;
+  if (channel?.error) {
+    failure = { text: channel.error, down: false };
+    card.render();
+    return;
+  }
   if (result.isError) {
     failure = { text: resultText(result, 240) || "Scout did not answer.", down: runtimeUnavailable(result) };
     card.render();
     return;
   }
   failure = null;
-  const sc = result.structuredContent ?? {};
-  kind = pick(sc);
   if (kind === "chat") {
     const subs = sc.subscriptions ?? sc.rooms ?? sc.chatStatus?.subscriptions ?? [];
     total = subs.length;
@@ -738,17 +781,22 @@ function openPath() {
   return "/chats";
 }
 function draw() {
+  const identity = channel?.identity ? `<div class="c-read">${esc(channel.identity)}</div>` : "";
+  const actions = [
+    channel && card.can("tools") ? { id: "refresh", label: "Refresh", disabled: refreshing, run: refresh } : null,
+    openAction()
+  ];
   if (failure) {
     if (failure.down)
       return card.noRuntime("Messages");
-    return header("Messages") + empty("Scout could not read messages.", failure.text) + card.footer(null, [openAction()]);
+    return header("Messages", channel?.query.channel) + empty("Scout could not read messages.", failure.text) + identity + card.footer(null, actions);
   }
   if (!ready)
     return header("Messages", null, "reading…") + skeleton(3);
   const name = kind === "chat" ? "Chat" : kind === "feed" ? "Activity" : "Messages";
   const body = items.length ? rows(items) + (total > ROW_CAP ? more(`+ ${total - ROW_CAP} more`) : "") : empty(kind === "chat" ? "Not listening to any room." : "Nothing new.", kind === "chat" ? null : "No messages here yet.");
   const note = kind === "chat" ? null : total ? plural(total, kind === "feed" ? "item" : "message") : null;
-  return header(name, scope) + body + card.footer(note, [openAction()]);
+  return header(name, scope) + body + identity + card.footer(note, actions);
 }
 function openAction() {
   const url = card.page(openPath());

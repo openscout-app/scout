@@ -20,6 +20,20 @@ export type ComputerRuntimeRequest = (
 ) => Promise<ComputerRuntimeAnswer | null>;
 
 export const COMPUTER_RUNTIME_ROUTE_PREFIX = "/v1/host-agent/computer";
+export const HOSTS_COMPUTER_RPC_ROUTE = "/v1/hosts/computer/rpc";
+
+export type ComputerRuntimeRequestOptions = {
+  /** Mesh host name or node id. When set, routes through local POST /v1/hosts/computer/rpc. */
+  host?: string;
+  /** Optional broker base URL override. */
+  brokerUrl?: string;
+  /** Optional broker Unix socket path override. */
+  socketPath?: string;
+  /** Optional request timeout in milliseconds. */
+  timeoutMs?: number;
+  /** Optional JSON requester override for tests. */
+  requestJson?: typeof requestScoutBrokerJson;
+};
 
 function isTimeoutError(error: unknown): boolean {
   if (!error || typeof error !== "object") return false;
@@ -31,39 +45,81 @@ function isTimeoutError(error: unknown): boolean {
   return typeof message === "string" && /timed?\s*out|aborted/i.test(message);
 }
 
-export const requestComputerRuntime: ComputerRuntimeRequest = async (method, path, body) => {
-  const route = `${COMPUTER_RUNTIME_ROUTE_PREFIX}${path}`;
-  const agentHeader = process.env.OPENSCOUT_AGENT?.trim();
-  try {
-    const baseUrl = process.env.OPENSCOUT_BROKER_URL?.trim() || resolveBrokerControlUrl();
-    const value = await requestScoutBrokerJson<unknown>(baseUrl, route, {
-      method,
-      ...(method === "POST" ? { body: body ?? {} } : {}),
-      ...(agentHeader ? { headers: { "x-openscout-agent": agentHeader } } : {}),
-      socketPath: process.env.OPENSCOUT_BROKER_SOCKET_PATH?.trim() || undefined,
-      signal: AbortSignal.timeout(method === "GET" ? 5_000 : 40_000),
-    });
-    return { status: 200, body: value };
-  } catch (error) {
-    if (error instanceof ScoutBrokerHttpError) {
-      let parsed: unknown = null;
-      try { parsed = JSON.parse(error.body); } catch { parsed = null; }
-      return { status: error.status, body: parsed };
+export function createComputerRuntimeRequest(options: ComputerRuntimeRequestOptions = {}): ComputerRuntimeRequest {
+  const host = options.host?.trim() || undefined;
+  const requestJson = options.requestJson ?? requestScoutBrokerJson;
+  return async (method, path, body) => {
+    const agentHeader = process.env.OPENSCOUT_AGENT?.trim();
+    const baseUrl = options.brokerUrl?.trim() || process.env.OPENSCOUT_BROKER_URL?.trim() || resolveBrokerControlUrl();
+    const socketPath = options.socketPath?.trim() || process.env.OPENSCOUT_BROKER_SOCKET_PATH?.trim() || undefined;
+    const defaultTimeoutMs = method === "GET"
+      ? (host ? 15_000 : 5_000)
+      : (host ? 45_000 : 40_000);
+    const timeoutMs = options.timeoutMs ?? defaultTimeoutMs;
+    try {
+      if (host) {
+        const rpcTimeoutMs = Math.min(Math.max(timeoutMs - 2_000, 1_000), 60_000);
+        const envelope = await requestJson<{ status?: unknown; body?: unknown }>(
+          baseUrl,
+          HOSTS_COMPUTER_RPC_ROUTE,
+          {
+            method: "POST",
+            body: {
+              host,
+              route: `${method} ${path}`,
+              ...(method === "POST" ? { body: body ?? {} } : {}),
+              timeoutMs: rpcTimeoutMs,
+            },
+            ...(agentHeader ? { headers: { "x-openscout-agent": agentHeader } } : {}),
+            socketPath,
+            signal: AbortSignal.timeout(timeoutMs),
+          },
+        );
+        if (envelope && typeof envelope === "object" && typeof envelope.status === "number") {
+          return { status: envelope.status, body: envelope.body ?? null };
+        }
+        return {
+          status: 502,
+          body: {
+            error: "invalid_peer_response",
+            detail: `The Scout runtime returned an unreadable computer RPC envelope for host "${host}".`,
+          },
+        };
+      }
+      const route = `${COMPUTER_RUNTIME_ROUTE_PREFIX}${path}`;
+      const value = await requestJson<unknown>(baseUrl, route, {
+        method,
+        ...(method === "POST" ? { body: body ?? {} } : {}),
+        ...(agentHeader ? { headers: { "x-openscout-agent": agentHeader } } : {}),
+        socketPath,
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      return { status: 200, body: value };
+    } catch (error) {
+      if (error instanceof ScoutBrokerHttpError) {
+        let parsed: unknown = null;
+        try { parsed = JSON.parse(error.body); } catch { parsed = null; }
+        return { status: error.status, body: parsed };
+      }
+      if (isTimeoutError(error)) {
+        return {
+          status: 504,
+          body: {
+            error: "runtime_timeout",
+            retryable: true,
+            detail: host
+              ? `The Scout runtime did not answer in time for host "${host}" — Scout Computer may still be running. Retry shortly.`
+              : "The Scout runtime did not answer in time — Scout Computer may still be running. Retry shortly.",
+            next: "Retry the call shortly; do not relaunch Scout Computer.",
+          },
+        };
+      }
+      return null;
     }
-    if (isTimeoutError(error)) {
-      return {
-        status: 504,
-        body: {
-          error: "runtime_timeout",
-          retryable: true,
-          detail: "The Scout runtime did not answer in time — Scout Computer may still be running. Retry shortly.",
-          next: "Retry the call shortly; do not relaunch Scout Computer.",
-        },
-      };
-    }
-    return null;
-  }
-};
+  };
+}
+
+export const requestComputerRuntime: ComputerRuntimeRequest = createComputerRuntimeRequest();
 
 export type ComputerRuntimeAgentBuild = {
   bundlePath?: string;

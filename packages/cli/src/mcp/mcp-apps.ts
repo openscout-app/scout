@@ -265,6 +265,7 @@ export interface ScoutMcpAppFlightSummary {
   workId?: string | null;
   requesterId?: string | null;
   targetAgentId?: string | null;
+  targetDisplayName?: string | null;
   sessionId?: string | null;
   harness?: string | null;
   project?: string | null;
@@ -283,6 +284,8 @@ export interface ScoutMcpAppFlightSummary {
   prompt?: string | null;
   /** True when the target agent runs on this node. */
   hostIsLocal?: boolean | null;
+  /** Node id of the host executing this flight, when known. */
+  targetNodeId?: string | null;
   /** Full node name of the host that runs the target agent. */
   hostName?: string | null;
   /** Human-readable reason the flight is waiting or queued (e.g. target busy, approval). */
@@ -308,6 +311,8 @@ export interface ScoutMcpAppWorkArtifact {
 }
 
 export interface ScoutMcpAppWorkSnapshot {
+  targetDisplayName?: string | null;
+  harness?: string | null;
   workId: string | null;
   flightId: string | null;
   title: string | null;
@@ -380,7 +385,7 @@ export interface ScoutBeforeAfterPair {
 
 export interface ScoutMcpAppsDependencies {
   getFlight: (flightId: string) => Promise<ScoutMcpAppFlightSummary | null>;
-  readFlightTail: (input: { sessionId?: string | null; flightId: string; limit: number }) => Promise<ScoutMcpAppTailEvent[]>;
+  readFlightTail: (input: { sessionId?: string | null; flightId: string; nodeId?: string; limit: number }) => Promise<ScoutMcpAppTailEvent[]>;
   openWork?: (workId: string, origin: string) => Promise<boolean>;
   readWorkSnapshot?: (input: {
     workId?: string | null;
@@ -393,7 +398,7 @@ export interface ScoutMcpAppsDependencies {
   cancelFlight?: (flightId: string) => Promise<ScoutMcpAppCancelResult>;
   readRadar?: (input: { mode?: "local" | "fleet" | "hosts"; on?: string; limit?: number }) => Promise<Record<string, unknown>>;
   peekSession?: (input: { ref: string; on?: string }) => Promise<Record<string, unknown>>;
-  readRooms?: (input: { view?: "inbox" | "channel" | "feed" | "room" | "chat"; channel?: string; roomId?: string; limit?: number }) => Promise<Record<string, unknown>>;
+  readRooms?: (input: { view?: "inbox" | "channel" | "feed" | "room" | "chat"; channel?: string; roomId?: string; limit?: number; since?: number }) => Promise<Record<string, unknown>>;
   replyRoom?: (input: { channel?: string; roomId?: string; body: string; replyTo?: string }) => Promise<Record<string, unknown>>;
   readViewport?: (input: { path?: string; includeWindows?: boolean }) => Promise<Record<string, unknown>>;
   controlViewport?: (input: { action: "pip" | "release" | "undo_wm"; leaseId?: string; screenId?: string; summary?: string }) => Promise<Record<string, unknown>>;
@@ -1144,6 +1149,7 @@ export function registerScoutMcpApps(
       const nativeEvents = await deps.readFlightTail({
         flightId: trimmed,
         sessionId: flight?.sessionId ?? null,
+        ...(flight?.hostIsLocal === false && flight.targetNodeId ? { nodeId: flight.targetNodeId } : {}),
         limit: limit ?? 20,
       });
       const combinedText = [flight?.summary, flight?.output].filter(Boolean).join("\n");
@@ -1156,6 +1162,7 @@ export function registerScoutMcpApps(
       const structuredContent = {
         flightId: flight?.id ?? trimmed,
         title: flight?.title ?? null,
+        targetDisplayName: flight?.targetDisplayName ?? null,
         invocationId: flight?.invocationId ?? null,
         workId: flight?.workId ?? null,
         requesterId: flight?.requesterId ?? null,
@@ -1245,6 +1252,7 @@ export function registerScoutMcpApps(
         ? await deps.readFlightTail({
             flightId: targetFlightId,
             sessionId: flight?.sessionId ?? null,
+            ...(flight?.hostIsLocal === false && flight.targetNodeId ? { nodeId: flight.targetNodeId } : {}),
             limit: limit ?? 24,
           })
         : [];
@@ -1269,8 +1277,10 @@ export function registerScoutMcpApps(
         workId: flight?.workId ?? workId ?? null,
         flightId: flight?.id ?? flightId ?? null,
         title: flight?.title ?? null,
+        targetDisplayName: flight?.targetDisplayName ?? null,
         state: flight?.state ?? "unknown",
         phase: lifecycle.phase,
+        harness: lifecycle.harness,
         terminal: lifecycle.terminal,
         prompt: truncatePrompt(flight?.prompt),
         summary: flight?.summary ?? null,
@@ -1460,17 +1470,21 @@ export function registerScoutMcpApps(
         view: z.enum(["inbox", "channel", "feed", "room", "chat"]).optional(),
         channel: z.string().trim().min(1).max(200).optional(),
         roomId: z.string().trim().min(1).max(200).optional(),
-        limit: z.number().int().min(1).max(100).optional(),
+        limit: z.number().int().min(1).max(200).optional(),
+        since: z.number().optional(),
       }),
       annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false, openWorldHint: false },
       _meta: SCOUT_APP_ONLY_TOOL_META,
     },
-    async ({ view, channel, roomId, limit }) => {
+    async ({ view, channel, roomId, limit, since }) => {
       if (!deps.readRooms) {
         const sc = { ok: false, view: view ?? "inbox", messages: [], items: [], detail: "Rooms snapshot unavailable." };
         return { content: [{ type: "text" as const, text: sc.detail }], structuredContent: sc };
       }
-      const sc = await deps.readRooms({ view: view ?? "inbox", channel, roomId, limit: limit ?? 30 });
+      const sc = await deps.readRooms({
+        view: view ?? "inbox", channel, roomId, since,
+        limit: view === "channel" ? limit ?? 30 : Math.min(limit ?? 30, 100),
+      });
       return {
         content: [{ type: "text" as const, text: `Scout rooms snapshot (${view ?? "inbox"})` }],
         structuredContent: sc,

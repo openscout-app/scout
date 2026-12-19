@@ -54,6 +54,7 @@ import {
 } from "@openscout/runtime/config";
 
 import { getTailFanout } from "./tail-fanout.ts";
+import { liveActivityTokenRegistered } from "./live-activity.ts";
 import type { TailEvent } from "@openscout/runtime/harnesses";
 
 import { log } from "./log.ts";
@@ -82,7 +83,7 @@ import {
   sendScoutMobileMessage,
 } from "../../../mobile/service.ts";
 import { askScoutQuestion, loadScoutBrokerContext, lookupScoutAskReceipt, readPermissionHistory, savePermissionHistoryRule, readScoutBrokerTailRecent } from "../../../broker/service.ts";
-import { askMobileHarnessSession, MOBILE_ATTACHMENT_SESSION_SENDER_ID } from "../../../mobile/ask-session.ts";
+import { askMobileHarnessSession, MOBILE_ATTACHMENT_SESSION_SENDER_ID, scoutStateFreeDiskBytes } from "../../../mobile/ask-session.ts";
 import { mobilePatchPaths, mobileTranscriptEvents, mobileTranscriptRefs } from "../../../mobile/session-transcript.ts";
 import { loadSessionRefObservePayload } from "../../../observe/service.ts";
 import { formatSessionRouteRef } from "../../../../shared/session-route-ref.ts";
@@ -98,6 +99,7 @@ import {
   provisionMobileTerminalAccess,
   readMobileTerminalStatus,
 } from "./mobile-terminal-provision.ts";
+import { readMobileTerminalHandoffs } from "./mobile-terminal-handoffs.ts";
 import {
   MAX_PASTE_IMAGE_BASE64_LENGTH,
   MAX_REMOTE_TEXT_LENGTH,
@@ -113,7 +115,7 @@ import {
 } from "./mobile-remote.ts";
 import { requireCredentialIdentity } from "./credential-binding.ts";
 import { InvalidMobileTerminalSessionError } from "./mobile-terminal-session.ts";
-import { syncMobilePushRegistrationWithRelay } from "@openscout/runtime/mobile-push";
+import { syncLiveActivityPushToken, syncMobilePushRegistrationWithRelay } from "@openscout/runtime/mobile-push";
 import {
   connectCodexDeckThread,
   getCodexDeckThreadSnapshot,
@@ -994,6 +996,19 @@ async function queryHerdrInboxItems(): Promise<MobileInboxItem[]> {
   }));
 }
 
+/**
+ * The open asks the phone's Live Activity counts: declared needs, runtime
+ * permission requests, and session approvals and questions. Herdr terminal
+ * prompts are left out, as the phone leaves them out of its count.
+ */
+export async function queryLiveActivityInboxItems(bridge: Bridge): Promise<MobileInboxItem[]> {
+  const [needs, permissions] = await Promise.all([
+    queryOperatorNeedInboxItems(),
+    queryPermissionInboxItems(),
+  ]);
+  return [...needs, ...permissions, ...queryMobileInboxItems(bridge)];
+}
+
 function queryMobileInboxItems(bridge: Bridge): MobileInboxItem[] {
   const items: MobileInboxItem[] = [];
 
@@ -1133,6 +1148,7 @@ const mobileAskSessionProcedure = procedure
         ask: askScoutQuestion,
         senderId: resolveOperatorName().trim() || "operator",
         fallbackCurrentDirectory: resolveMobileCurrentDirectory(),
+        freeDiskBytes: scoutStateFreeDiskBytes,
       });
     });
 
@@ -1173,6 +1189,36 @@ const mobileRouter = t.router({
           conversationId: item.conversationId ?? (broker ? conversationIdForSession(broker.snapshot, item.sessionId) : null),
         })),
       };
+    }),
+
+  // A Live Activity's ActivityKit push token ("update") or the app's
+  // push-to-start token ("start"). The host then pushes its summary there
+  // while the app is suspended. A null token removes it.
+  liveActivitySync: procedure
+    .input(z.object({
+      kind: z.enum(["update", "start"]),
+      pushToken: z.string().regex(/^[0-9a-fA-F]{16,256}$/).nullable().optional(),
+      activityId: z.string().max(200).nullable().optional(),
+      appBundleId: z.string().min(1).max(200),
+      apnsEnvironment: z.enum(["development", "production"]),
+    }))
+    .mutation(({ input, ctx }) => {
+      if (!ctx.deviceId) {
+        throw new TRPCError({
+          code: "UNAUTHORIZED",
+          message: "Live Activity registration requires a paired mobile device",
+        });
+      }
+      const result = syncLiveActivityPushToken({
+        deviceId: ctx.deviceId,
+        kind: input.kind,
+        appBundleId: input.appBundleId,
+        apnsEnvironment: input.apnsEnvironment,
+        pushToken: input.pushToken,
+        activityId: input.activityId ?? null,
+      });
+      if (result.registered) liveActivityTokenRegistered();
+      return result;
     }),
 
   pushSync: procedure
@@ -1759,6 +1805,7 @@ const mobileRouter = t.router({
       // so renaming the operator display name never shifts the receipt namespace.
       senderId: MOBILE_ATTACHMENT_SESSION_SENDER_ID,
       fallbackCurrentDirectory: resolveMobileCurrentDirectory(),
+      freeDiskBytes: scoutStateFreeDiskBytes,
     })),
 
   // Approve / Deny a Claude permission prompt in a Herdr pane: presses the
@@ -1945,6 +1992,20 @@ const mobileRouter = t.router({
         }
         throw error;
       }
+    }),
+
+  // Other terminal apps this host offers the device (Rex), each only after the
+  // operator turned it on. Read-only: Scout never starts or configures them.
+  terminalHandoffs: procedure
+    .input(z.object({}).optional())
+    .query(async ({ ctx }) => {
+      if (!ctx.secureTransport || !ctx.trustedPeer || !ctx.deviceId) {
+        throw new TRPCError({
+          code: "UNAUTHORIZED",
+          message: "Terminal handoffs require a trusted paired device over the encrypted bridge.",
+        });
+      }
+      return await readMobileTerminalHandoffs();
     }),
 
   // -- Remote (keyboard, trackpad, screen, apps, dictation over the bridge) -

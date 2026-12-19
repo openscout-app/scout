@@ -200,6 +200,11 @@ export type MeshPostQuantumStatus = {
 
 export type MeshTrustedPeerListing = {
   peers: Array<TrustedPeerRecord & { postQuantum?: boolean }>;
+  /**
+   * Keys on hold: another key for the same machine is in use. Not used for
+   * sends until restored. Empty when the runtime predates holds.
+   */
+  held: TrustedPeerRecord[];
   /** Absent when the runtime predates Scout 0.7.2. */
   postQuantum: MeshPostQuantumStatus | null;
 };
@@ -210,9 +215,14 @@ export async function readMeshTrustedPeers(
 ): Promise<MeshTrustedPeerListing> {
   const payload = await requestJson(fetchImpl, brokerUrlFor(brokerUrl, "/v1/trust/peers")) as {
     peers: Array<TrustedPeerRecord & { postQuantum?: boolean }>;
+    held?: TrustedPeerRecord[];
     postQuantum?: MeshPostQuantumStatus;
   };
-  return { peers: payload.peers, postQuantum: payload.postQuantum ?? null };
+  return {
+    peers: payload.peers,
+    held: Array.isArray(payload.held) ? payload.held : [],
+    postQuantum: payload.postQuantum ?? null,
+  };
 }
 
 export async function revokeMeshTrustedPeer(
@@ -221,6 +231,18 @@ export async function revokeMeshTrustedPeer(
   fetchImpl: MeshTrustFetch = fetch,
 ): Promise<void> {
   await requestJson(fetchImpl, brokerUrlFor(brokerUrl, "/v1/trust/revoke"), {
+    method: "POST",
+    body: { keyId },
+  });
+}
+
+/** Take a key off hold so the runtime can send under it again — `scout mesh restore`. */
+export async function restoreMeshTrustedPeer(
+  brokerUrl: string,
+  keyId: string,
+  fetchImpl: MeshTrustFetch = fetch,
+): Promise<void> {
+  await requestJson(fetchImpl, brokerUrlFor(brokerUrl, "/v1/trust/restore"), {
     method: "POST",
     body: { keyId },
   });

@@ -70,7 +70,7 @@ for (const [fileName, title, entry] of pages) {
   const html = wrapCard(title, await bundleScript(entry));
   writeFileSync(resolve(htmlDir, fileName), html, "utf8");
   manifest[fileName] = createHash("sha256").update(html, "utf8").digest("hex");
-  sizes.push(`${fileName}=${html.length}B`);
+  sizes.push(`${fileName}=${Buffer.byteLength(html)}B`);
 }
 
 writeFileSync(resolve(htmlDir, "manifest.json"), `${JSON.stringify(manifest, null, 2)}\n`, "utf8");

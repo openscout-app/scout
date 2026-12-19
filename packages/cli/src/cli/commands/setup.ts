@@ -8,6 +8,9 @@ import { runScoutSetup } from "../../lib/core/setup/service.ts";
 import { renderScoutSetupReport } from "../../lib/ui/terminal/setup.ts";
 import { resolveOpenScoutSupportPaths } from "@openscout/runtime/config";
 import { ensureOperatorAttributionKey } from "@openscout/runtime/mesh";
+import { loadHostInventory } from "../../lib/host/inventory.ts";
+import { planHostRepair } from "../../lib/host/repair.ts";
+import { reconcileBundledExtensions } from "../../lib/host/reconcile.ts";
 import { scoutTuiNeedsDownload, SCOUT_TUI_INSTALL_OFFER } from "./tui.ts";
 import { installScoutMcpForHosts } from "./mcp-install.ts";
 import {
@@ -100,6 +103,30 @@ export async function runSetupCommand(context: ScoutCommandContext, args: string
     return;
   }
   const options = parseSetupCommandOptions(args, defaultScoutContextDirectory(context));
+  if (options.dryRun) {
+    const inventory = await loadHostInventory({ env: context.env });
+    const plan = planHostRepair(inventory, { yes: false, force: false });
+    const extensions = reconcileBundledExtensions({ env: context.env, dryRun: true });
+    const preview = {
+      schema: "scout.setup.plan/v1",
+      dryRun: true,
+      verdict: inventory.verdict,
+      complete: inventory.complete,
+      nextAction: inventory.nextAction,
+      extensions,
+      ...plan,
+    };
+    context.output.writeValue(preview, () => [
+      "Scout setup preview (dry run — no files or services changed)",
+      `Host verdict: ${inventory.verdict}${inventory.complete ? "" : " (incomplete)"}`,
+      ...extensions.map((ext) => `extension ${ext.name}: ${ext.status}`),
+      ...plan.steps.map((step) => `plan: ${step.kind} ${step.target} — ${step.reason}`),
+      ...plan.holds.map((step) => `held: ${step.kind} ${step.target} — ${step.reason}`),
+      ...plan.proposals.map((step) => `proposal: ${step.reason} (${step.command ?? "scout doctor --fix --yes --force"})`),
+    ].join("\n"));
+    return;
+  }
+  const bundledExtensions = reconcileBundledExtensions({ env: context.env });
   // Only explicit --source-root flags change discovery. Leave existing roots
   // and automatic local discovery alone on every other setup invocation.
   // The runtime and the operator's own surfaces (web, pairing) sign
@@ -124,6 +151,7 @@ export async function runSetupCommand(context: ScoutCommandContext, args: string
   const hostGuides = buildSetupHostHints(mcpOutcomes);
   const fullReport = {
     ...report,
+    ...(bundledExtensions.length > 0 ? { bundledExtensions } : {}),
     ...(mcpOutcomes.length > 0 ? { mcp: mcpOutcomes } : {}),
     ...(hostGuides.length > 0 ? { hostGuides } : {}),
   };

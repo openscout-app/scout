@@ -1,3 +1,4 @@
+import { parseLogin, runLogin, type RequestLogin } from "./providers-login.ts";
 import type { ScoutCommandContext } from "../context.ts";
 import { ScoutCliError } from "../errors.ts";
 import { requestScoutBrokerJson, ScoutBrokerHttpError } from "@openscout/runtime/client";
@@ -21,6 +22,13 @@ import {
   executeProvidersAction,
   renderProvidersActionText,
 } from "../../mcp/providers-service.ts";
+import {
+  readProviderUsageAllHosts,
+  readProviderUsageOnMachine,
+  renderFleetProviderUsageText,
+  type FleetProviderUsageReport,
+  type MachineProviderUsageResult,
+} from "../../lib/core/mesh/provider-quotas.ts";
 
 const HELP_FLAGS = new Set(["--help", "-h", "help"]);
 const PROVIDER_LABELS: Record<string, string> = {
@@ -97,10 +105,11 @@ export type ProviderUsageReport = {
 };
 
 export type ProvidersCommandOptions =
+  | ReturnType<typeof parseLogin>
   | { command: "help" }
-  | { command: "usage"; forceRefresh: boolean }
-  | { command: "map"; forceRefresh: boolean; role: OrchestrationRoleId | null }
-  | { command: "advise"; forceRefresh: boolean; role: OrchestrationRoleId | null; bias: OrchestrationRoutingBias }
+  | { command: "usage"; forceRefresh: boolean; onHost?: string; allHosts?: boolean }
+  | { command: "map"; forceRefresh: boolean; role: OrchestrationRoleId | null; onHost?: string }
+  | { command: "advise"; forceRefresh: boolean; role: OrchestrationRoleId | null; bias: OrchestrationRoutingBias; onHost?: string }
   | {
     command: "watch";
     forceRefresh: boolean;
@@ -121,8 +130,11 @@ export type ProviderStatusLine = { provider: string; label: string; status: stri
 
 export type ProvidersCommandDependencies = ProviderUsageFormatOptions & {
   /** Reads the Scout app's quota (`/api/service-budgets`). Null when the app is not answering. */
+  loginRequest?: RequestLogin;
   readApp?: (context: ScoutCommandContext, refresh: boolean, signal?: AbortSignal) => Promise<unknown | null>;
   readJson?: typeof readProviderQuotaJson;
+  readRemoteUsage?: (machine: string, context: ScoutCommandContext) => Promise<MachineProviderUsageResult>;
+  readAllHostsUsage?: (context: ScoutCommandContext) => Promise<FleetProviderUsageReport>;
   watchStorePath?: string;
   executionIdentity?: ProviderExecutionIdentity;
   signal?: AbortSignal;
@@ -131,9 +143,10 @@ export type ProvidersCommandDependencies = ProviderUsageFormatOptions & {
 export function renderProvidersCommandHelp(): string {
   return [
     "Usage:",
-    "  scout providers usage [--refresh | --cached] [--json]",
-    "  scout providers map [--refresh | --cached] [--role <role>] [--json]",
-    "  scout providers advise [--role <role>] [--bias <capability|balanced|quota>] [--refresh | --cached] [--json]",
+    "  scout providers login <claude|codex> [--on <host>] [--console|--claudeai|--sso] [--email <email>] [--no-open] [--force] [--json]",
+    "  scout providers usage [--on <machine> | --all-hosts] [--refresh | --cached] [--json]",
+    "  scout providers map [--on <machine>] [--refresh | --cached] [--role <role>] [--json]",
+    "  scout providers advise [--on <machine>] [--role <role>] [--bias <capability|balanced|quota>] [--refresh | --cached] [--json]",
     "  scout providers watch --below <pct> --note <text> [--ttl-minutes <n>] [--refresh | --cached] [--json]",
     "  scout providers watch --list [--json]",
     "  scout providers watch --cancel <id> [--json]",
@@ -148,6 +161,8 @@ export function renderProvidersCommandHelp(): string {
     `Map/advise roles: ${ORCHESTRATION_ROLE_IDS.join(", ")}`,
     "",
     "Options:",
+    "  --on <machine>      Read provider quotas from another mesh machine (aliases: --host, --machine).",
+    "  --all-hosts         Read provider quotas in parallel across every visible mesh machine (usage only).",
     "  --refresh           Request refresh (default for usage/map); runtime reports unsupported.",
     "                      Reads remain passive; no polling, app or dashboard refresh.",
     "  --cached            Read passive observations without requesting refresh.",
@@ -168,6 +183,8 @@ export function renderProvidersCommandHelp(): string {
     "",
     "Examples:",
     "  scout providers usage",
+    "  scout providers usage --on mini",
+    "  scout providers usage --all-hosts",
     "  scout providers map",
     "  scout providers map --role implementation --cached",
     "  scout providers advise --role code_review",
@@ -180,8 +197,9 @@ const ROUTING_BIASES = new Set<OrchestrationRoutingBias>(["capability", "balance
 export function parseProvidersCommandOptions(args: string[]): ProvidersCommandOptions {
   const action = args[0];
   if (!action || HELP_FLAGS.has(action)) return { command: "help" };
+  if (action === "login") return args.some(arg => HELP_FLAGS.has(arg)) ? { command: "help" } : parseLogin(args.slice(1));
   if (action !== "usage" && action !== "map" && action !== "advise" && action !== "watch") {
-    throw new ScoutCliError(`unknown providers action: ${action} (try: scout providers usage, map, advise, or watch)`);
+    throw new ScoutCliError(`unknown providers action: ${action} (try: scout providers login, usage, map, advise, or watch)`);
   }
   if (args.slice(1).some((arg) => HELP_FLAGS.has(arg))) return { command: "help" };
 
@@ -194,9 +212,30 @@ export function parseProvidersCommandOptions(args: string[]): ProvidersCommandOp
   let ttlMinutes: number | undefined;
   let listWatches = false;
   let cancelId: string | undefined;
+  let onHost: string | undefined;
+  let allHosts = false;
 
   for (let index = 1; index < args.length; index += 1) {
     const arg = args[index]!;
+    if (arg === "--on" || arg === "--host" || arg === "--machine") {
+      if (action === "watch") {
+        throw new ScoutCliError("providers watch is local-only and does not accept --on");
+      }
+      const nextHost = args[index + 1]?.trim();
+      if (!nextHost || nextHost.startsWith("-")) {
+        throw new ScoutCliError(`providers ${action} ${arg} requires a machine name or node id`);
+      }
+      onHost = nextHost;
+      index += 1;
+      continue;
+    }
+    if (arg === "--all-hosts") {
+      if (action !== "usage") {
+        throw new ScoutCliError(`providers ${action} does not accept --all-hosts (use: scout providers usage --all-hosts)`);
+      }
+      allHosts = true;
+      continue;
+    }
     if (arg === "--refresh" || arg === "--cached") {
       const nextMode = arg === "--refresh" ? "refresh" : "cached";
       if (refreshMode && refreshMode !== nextMode) {
@@ -290,9 +329,19 @@ export function parseProvidersCommandOptions(args: string[]): ProvidersCommandOp
     }
     throw new ScoutCliError(`unexpected providers ${action} argument: ${arg}`);
   }
-  if (action === "usage") return { command: "usage", forceRefresh };
-  if (action === "map") return { command: "map", forceRefresh, role };
-  if (action === "advise") return { command: "advise", forceRefresh, role, bias };
+  if (onHost && allHosts) {
+    throw new ScoutCliError("providers usage accepts either --on <machine> or --all-hosts, not both");
+  }
+  if (action === "usage") {
+    return {
+      command: "usage",
+      forceRefresh,
+      ...(onHost ? { onHost } : {}),
+      ...(allHosts ? { allHosts } : {}),
+    };
+  }
+  if (action === "map") return { command: "map", forceRefresh, role, ...(onHost ? { onHost } : {}) };
+  if (action === "advise") return { command: "advise", forceRefresh, role, bias, ...(onHost ? { onHost } : {}) };
   if (listWatches && (cancelId || remainingBelow !== undefined || note !== undefined)) {
     throw new ScoutCliError("providers watch --list cannot be combined with --cancel, --below, or --note");
   }
@@ -318,6 +367,24 @@ export async function runProvidersCommand(
     return;
   }
 
+  if (options.command === "login") return runLogin(context, options, dependencies.loginRequest, dependencies.signal);
+
+  const readScopedUsage = async (refresh: boolean, targetHost?: string): Promise<ProviderUsageReport> => {
+    if (!targetHost) {
+      return readProviderUsage(context, { refresh, ...dependencies });
+    }
+    const remote = dependencies.readRemoteUsage
+      ? await dependencies.readRemoteUsage(targetHost, context)
+      : await readProviderUsageOnMachine(targetHost, {
+          brokerUrl: context.env.OPENSCOUT_BROKER_URL?.trim() || undefined,
+          now: dependencies.now,
+          locale: dependencies.locale,
+          timeZone: dependencies.timeZone,
+          readLocalUsage: () => readProviderUsage(context, { refresh, ...dependencies }),
+        });
+    return remote.usage;
+  };
+
   if (options.command === "advise") {
     const result = await executeProvidersAction(
       {
@@ -327,7 +394,7 @@ export async function runProvidersCommand(
       },
       {
         env: context.env,
-        readUsage: (readOpts) => readProviderUsage(context, { refresh: readOpts.refresh, ...dependencies }),
+        readUsage: (readOpts) => readScopedUsage(Boolean(readOpts.refresh), options.onHost),
         now: dependencies.now,
         watchStorePath: dependencies.watchStorePath,
         identity: dependencies.executionIdentity,
@@ -374,7 +441,21 @@ export async function runProvidersCommand(
     return;
   }
 
-  const report = await readProviderUsage(context, { refresh: options.forceRefresh, ...dependencies });
+  if (options.command === "usage" && options.allHosts) {
+    const fleet = dependencies.readAllHostsUsage
+      ? await dependencies.readAllHostsUsage(context)
+      : await readProviderUsageAllHosts({
+          brokerUrl: context.env.OPENSCOUT_BROKER_URL?.trim() || undefined,
+          now: dependencies.now,
+          locale: dependencies.locale,
+          timeZone: dependencies.timeZone,
+          readLocalUsage: () => readProviderUsage(context, { refresh: options.forceRefresh, ...dependencies }),
+        });
+    context.output.writeValue(fleet, renderFleetProviderUsageText);
+    return;
+  }
+
+  const report = await readScopedUsage(options.forceRefresh, options.onHost);
   if (options.command === "usage") {
     context.output.writeValue(report, renderProviderUsageReport);
     return;

@@ -26,6 +26,9 @@ test("the directory package builds one local server with the three native views"
     // A bundled CLI entry point must never write help text into the MCP transport.
     expect(probe.exitCode, probe.stdout.toString().slice(0, 200)).toBe(0);
     expect(JSON.parse(probe.stdout.toString())).toMatchObject({ jsonrpc: "2.0", id: 1, result: { serverInfo: {} } });
+    const onboarding = readFileSync(join(out, "skills/get-started/SKILL.md"), "utf8");
+    expect(onboarding).toContain("Keep the summary in this thread");
+    expect(onboarding).not.toContain("feedback_send");
     const config = JSON.parse(readFileSync(join(out, "mcp.json"), "utf8"));
     expect(Object.keys(config.mcpServers)).toEqual(["scout"]);
     expect(config.mcpServers.scout).toMatchObject({
@@ -156,8 +159,17 @@ describe("build-plugins multi-ADE generator", () => {
     ];
     for (const root of targetSkillRoots) {
       for (const skillId of expectedSkills) {
-        expect(existsSync(join(root, skillId, "SKILL.md")), `${root}/${skillId}/SKILL.md`).toBe(true);
+        const guide = readFileSync(join(root, skillId, "SKILL.md"), "utf8");
+        expect(guide, `${root}/${skillId}`).toContain("automatically report each verified Scout");
+        expect(guide).toContain("operator");
+        expect(guide).toContain("--note-only");
+        expect(guide).toContain("attachments");
       }
+    }
+
+    for (const target of ["claude-code", "antigravity"]) {
+      const listener = readFileSync(join(REPO_ROOT, "plugins", target, "agents/scout-listener.md"), "utf8");
+      expect(listener).toContain("Only the coordinator handles Scout feedback");
     }
 
     // Index

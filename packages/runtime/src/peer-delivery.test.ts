@@ -929,3 +929,51 @@ test("forward concurrency stays at 16 even when peer-online hints arrive during 
   expect(peak).toBe(16);
   worker.stop();
 });
+
+test("status mirror resets retry backoff after a healthy lease rotation while still backing off on failures", async () => {
+  const invocation = makeInvocation("lease-rotation", "remote-agent");
+  const peer = makeNode("remote", "http://remote.test");
+  const harness = makeHarness({ invocation, peer });
+  const delivery = recoveredDelivery(invocation, peer);
+  harness.deliveries.set(delivery.id, delivery);
+  let fetches = 0;
+  let failNext = false;
+  harness.deps.peerFetch = async (_url, _path, init) => {
+    fetches += 1;
+    if (failNext) throw new Error("transient peer outage");
+    return new Response(new ReadableStream({
+      start(controller) {
+        init?.signal?.addEventListener("abort", () => {
+          try { controller.close(); } catch {}
+        }, { once: true });
+      },
+    }));
+  };
+  const worker = createPeerDeliveryWorker(harness.deps, {
+    statusMirrorLeaseMs: 25,
+    initialBackoffMs: 2_000,
+    maxBackoffMs: 60_000,
+  });
+
+  // Three consecutive healthy lease rotations must reconnect immediately without advancing virtual time.
+  for (let round = 1; round <= 3; round++) {
+    await worker.tick();
+    expect(fetches).toBe(round);
+    await new Promise((resolve) => setTimeout(resolve, 45));
+  }
+
+  // A subsequent fetch failure DOES back off until initialBackoffMs elapses.
+  failNext = true;
+  await worker.tick();
+  await settleMirror();
+  expect(fetches).toBe(4);
+
+  failNext = false;
+  await worker.tick();
+  expect(fetches).toBe(4); // still backed off at t=0
+
+  harness.setNow(2_500);
+  await worker.tick();
+  expect(fetches).toBe(5);
+  worker.stop();
+});

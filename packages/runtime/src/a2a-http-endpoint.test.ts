@@ -4,6 +4,7 @@ import type { A2ASendMessageParams, AgentEndpoint, InvocationRequest } from "@op
 import { a2aAgentCardFromScoutCard, a2aTaskFromFlight } from "@openscout/protocol";
 
 import {
+  A2APeerError,
   a2aExecutionUrlForEndpoint,
   invokeA2AHttpEndpoint,
   isA2AHttpEndpoint,
@@ -466,5 +467,29 @@ describe("A2A HTTP endpoints", () => {
     await expect(invokeA2AHttpEndpoint(endpoint, makeInvocation()))
       .rejects
       .toThrow(/^tool failed \(-32603\)$/);
+  });
+
+  test("marks a JSON-RPC error as a peer answer and an unreachable peer as a plain error", async () => {
+    const baseUrl = startJsonServer(() => Response.json({
+      jsonrpc: "2.0",
+      id: "rpc-error",
+      error: { code: -32603, message: "tool failed" },
+    }));
+    const answered = await invokeA2AHttpEndpoint(
+      makeEndpoint({ metadata: { a2aExecutionUrl: `${baseUrl}/a2a/weather-agent` } }),
+      makeInvocation(),
+    ).catch((error: unknown) => error);
+    expect(answered).toBeInstanceOf(A2APeerError);
+    expect((answered as A2APeerError).code).toBe(-32603);
+
+    const closed = startJsonServer(() => new Response("unused"));
+    servers.pop()?.stop(true);
+    const unreachable = await invokeA2AHttpEndpoint(
+      makeEndpoint({ metadata: { a2aExecutionUrl: `${closed}/a2a/weather-agent` } }),
+      makeInvocation(),
+    ).catch((error: unknown) => error);
+    expect(unreachable).toBeInstanceOf(Error);
+    expect(unreachable).not.toBeInstanceOf(A2APeerError);
+    expect((unreachable as Error).message).toContain("could not be reached");
   });
 });

@@ -77,7 +77,7 @@ body{font:var(--fs)/1.45 var(--sans);font-feature-settings:"ss01","cv11";color:v
 </head>
 <body>
 <div id="app"></div>
-<script type="module">// host-bridge.ts
+<script type="module">// packages/cli/src/mcp/apps/host-bridge.ts
 var PROTOCOL_VERSION = "2026-01-26";
 var DEFAULT_REQUEST_TIMEOUT_MS = 60000;
 var METHOD_NOT_FOUND = -32601;
@@ -396,7 +396,7 @@ function applyHostStyleVariables(variables, root = document.documentElement) {
   }
 }
 
-// ui-kit.ts
+// packages/cli/src/mcp/apps/ui-kit.ts
 function esc(text) {
   return String(text ?? "").replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;");
 }
@@ -449,7 +449,7 @@ function harnessName(key) {
   return HARNESS_NAMES[key] ?? key;
 }
 
-// work-link.ts
+// packages/cli/src/mcp/apps/work-link.ts
 async function openWorkLink(app, url) {
   const caps = app.getHostCapabilities();
   const local = ["127.0.0.1", "localhost", "[::1]"].includes(url.hostname);
@@ -479,7 +479,7 @@ async function openWorkLink(app, url) {
   }
 }
 
-// card.ts
+// packages/cli/src/mcp/apps/card.ts
 var ROW_CAP = 5;
 var ACTION_CAP = 2;
 var BUILD_META_KEY = "openscout/build";
@@ -714,7 +714,34 @@ class Card {
   }
 }
 
-// radar-client.ts
+// packages/cli/src/mcp/apps/brief-actions.ts
+function briefActionRows(actions) {
+  const rows = [];
+  const clean = (value) => typeof value === "string" ? value.trim() : "";
+  for (const action of actions) {
+    const a = action && typeof action === "object" ? action : {};
+    const kind = clean(a.kind) || "action";
+    const tool = clean(a.tool);
+    const summary = clean(action) || clean(a.summary);
+    const target = clean(a.target);
+    const detail = summary !== tool && summary || target;
+    const text = detail || tool || clean(a.kind);
+    if (!text)
+      continue;
+    const status = clean(a.status);
+    const at = typeof a.at === "number" ? a.at : null;
+    const last = rows.at(-1);
+    if (last && last.kind === kind && last.tool === tool && last.target === target && last.text === text && last.status === status) {
+      last.count++;
+      last.at = at;
+    } else {
+      rows.push({ kind, tool, text, target, at, status, count: 1, detailed: Boolean(detail) });
+    }
+  }
+  return rows;
+}
+
+// packages/cli/src/mcp/apps/radar-client.ts
 var SWEEP_META_KEY = "openscout/sweep";
 var view = { kind: "loading", what: "radar" };
 var radar = null;
@@ -853,7 +880,7 @@ function hydrate(result) {
   if (Array.isArray(sc.machines) && !Array.isArray(sc.sessions) && !Array.isArray(sc.workingNow)) {
     view = { kind: "hosts", machines: sc.machines, at: Date.now() };
   } else if (sc.schema === "scout.session-brief/v1" || "workspace" in sc && "recentActions" in sc) {
-    view = { kind: "session", brief: sc, host: str(input.on), fromRadar: false };
+    view = { kind: "session", brief: sc, ref: exactRef(sc, null) ?? str(input.ref), host: str(input.on), fromRadar: false };
   } else {
     view = fromRadar(sc, result);
     radar = view.kind === "radar" ? view : radar;
@@ -887,6 +914,10 @@ async function peek() {
     await card.say(`Peek at Scout session ${ref}${host ? ` on ${host}` : ""}.`);
     return;
   }
+  await readBrief(ref, host, true);
+}
+async function readBrief(ref, host, fromRadar) {
+  const previous = view.kind === "session" ? view : null;
   busy = true;
   view = { kind: "loading", what: "session" };
   card.render();
@@ -894,15 +925,17 @@ async function peek() {
     const result = await card.call({ name: "scout_session_peek", arguments: { ref, ...host ? { on: host } : {} } });
     busy = false;
     const sc = result.structuredContent;
-    if (result.isError || !sc || sc.ok === false) {
+    if (result.isError || !sc || sc.ok === false || !Array.isArray(sc.recentActions)) {
       view = { kind: "error", what: "session", text: firstSentence(resultText(result) || String(sc?.detail ?? "")) || "Scout could not read this session.", down: runtimeUnavailable(result) };
     } else {
-      view = { kind: "session", brief: sc, host, fromRadar: true };
+      view = { kind: "session", brief: sc, ref, host, fromRadar };
     }
   } catch {
     busy = false;
     view = { kind: "error", what: "session", text: "Scout could not read this session.", down: false };
   }
+  if (previous && view.kind === "error")
+    view = { ...previous, stale: true };
   card.render();
 }
 async function retry() {
@@ -988,18 +1021,21 @@ function drawSession(v) {
     ["Files", typeof b.workspace?.changedCount === "number" && b.workspace.changedCount > 0 ? `${b.workspace.changedCount} changed` : null]
   ];
   const kv = facts.filter(([, value]) => value).map(([key, value]) => `<dt>${esc(key)}</dt><dd>${esc(value)}</dd>`).join("");
-  const steps = (b.recentActions ?? []).slice(-3).reverse().map((step) => ({
-    tone: step.status === "failed" ? "bad" : step.status === "running" ? "work" : "done",
-    title: [str(step.tool), str(step.target)].filter(Boolean).join(" ") || "Step",
+  const steps = briefActionRows(b.recentActions ?? []).slice(-3).reverse().map((step) => ({
+    tone: step.status === "failed" ? "bad" : step.status === "running" ? "idle" : "done",
+    title: step.text + (step.count > 1 ? ` ×${step.count}` : ""),
+    meta: [step.detailed && step.tool, step.status],
     age: typeof step.at === "number" ? age(step.at) : ""
   }));
+  const ref = v.ref;
   const state = b.activity?.state === "waiting_for_approval" ? "waiting" : str(b.activity?.state);
   const body = `<div class="c-title">${esc(str(b.title) ?? str(b.goal)?.slice(0, 90) ?? "Session")}</div>` + (kv ? `<dl class="c-kv">${kv}</dl>` : "") + (steps.length ? group("Last steps") + rows(steps) : "");
-  return header("Session", [harness, where].filter(Boolean).join(" · "), [state, ageOf(b.activity)].filter(Boolean).join(" · ")) + body + card.footer(null, [
+  return header("Session", [harness, where].filter(Boolean).join(" · "), [state, ageOf(b.activity)].filter(Boolean).join(" · ")) + body + card.footer(v.stale ? "Refresh failed. Showing the previous brief." : null, [
     v.fromRadar && radar ? { id: "back", label: "Back", run: () => {
       view = radar;
       card.render();
     } } : null,
+    ref && card.can("tools") ? { id: "refresh", label: "Refresh", run: () => readBrief(ref, v.host, v.fromRadar) } : null,
     openAction("Open session", sessionPath(b.identity, v.host))
   ]);
 }

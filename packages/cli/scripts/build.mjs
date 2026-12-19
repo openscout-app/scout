@@ -48,6 +48,23 @@ const knowledgeIndexChildOutput = resolve(outputDirectory, "knowledge-index-chil
 const pairingRuntimeControllerOutput = resolve(outputDirectory, "pairing-runtime-controller.mjs");
 const runtimeOutputDirectory = resolve(outputDirectory, "runtime");
 const buildManifestOutput = resolve(outputDirectory, "build-manifest.json");
+const hostManifestOutput = resolve(outputDirectory, "host-manifest.json");
+
+function computeCoreToolCatalogDigestFromSource() {
+  const source = readFileSync(resolve(repoRoot, "packages", "protocol", "src", "mcp-core-tools.ts"), "utf8");
+  const entries = [];
+  for (const match of source.matchAll(
+    /\{\s*name:\s*"([^"]+)"[^}]*access:\s*"(read|write)"[^}]*summary:\s*"((?:[^"\\]|\\.)*)"\s*\}/g,
+  )) {
+    const summary = JSON.parse(`"${match[3]}"`);
+    entries.push({ name: match[1], line: `${match[1]}|${match[2]}|${summary}` });
+  }
+  if (entries.length === 0) {
+    throw new Error("Could not extract SCOUT_MCP_CORE_TOOL_CATALOG entries for host-manifest.json");
+  }
+  entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+  return createHash("sha256").update(entries.map((entry) => entry.line).join("\n")).digest("hex").slice(0, 16);
+}
 
 function gitOutput(args) {
   const result = spawnSync("git", ["-C", repoRoot, ...args], {
@@ -539,6 +556,55 @@ for (const built of builtModules) {
 }
 
 writeFileSync(buildManifestOutput, `${JSON.stringify(buildManifest, null, 2)}\n`);
+
+// Bundle the mesh extension right inside @openscout/scout so every CLI release
+// carries its matching cloud MCP bridge and scout-base / setup / update can
+// reconcile ~/.openscout/extensions/mesh offline with zero manual steps.
+const bundledExtensions = {};
+const meshExtensionEntry = resolve(repoRoot, "packages", "mesh-extension", "src", "main.ts");
+if (existsSync(meshExtensionEntry)) {
+  const meshOutDir = resolve(outputDirectory, "extensions", "mesh");
+  const meshBinDir = resolve(meshOutDir, "bin");
+  mkdirSync(meshBinDir, { recursive: true });
+  const meshBuild = spawnSync(
+    "bun",
+    ["build", meshExtensionEntry, "--target=bun", "--format=esm", "--outdir", meshBinDir, "--entry-naming=scout-mesh"],
+    { cwd: repoRoot, stdio: "inherit" },
+  );
+  if ((meshBuild.status ?? 1) !== 0) {
+    process.exit(meshBuild.status ?? 1);
+  }
+  const meshBinPath = resolve(meshBinDir, "scout-mesh");
+  chmodSync(meshBinPath, 0o755);
+  const meshVersion = buildManifest.version ?? "0.0.0";
+  const meshManifestPath = resolve(meshOutDir, "extension.json");
+  writeFileSync(
+    meshManifestPath,
+    `${JSON.stringify({ api: 1, name: "mesh", version: meshVersion, summary: "Mesh coordination through the runtime HTTP API", command: "bin/scout-mesh" }, null, 2)}\n`,
+    { mode: 0o644 },
+  );
+  // Byte-for-byte identical to scoutExtensionDigest() for CLI-only extensions.
+  const meshDigest = createHash("sha256")
+    .update(readFileSync(meshManifestPath))
+    .update("\0")
+    .update(readFileSync(meshBinPath))
+    .digest("hex");
+  bundledExtensions.mesh = {
+    version: meshVersion,
+    treeDigest: meshDigest,
+    relativePath: "extensions/mesh",
+  };
+  console.log(`  bundled extension mesh -> ${meshOutDir} (${meshDigest.slice(0, 12)})`);
+}
+
+const hostManifest = {
+  schema: "scout.host.manifest/v1",
+  cliVersion: buildManifest.version ?? "0.0.0",
+  commit: buildManifest.commit,
+  coreToolCatalogDigest: computeCoreToolCatalogDigestFromSource(),
+  bundledExtensions,
+};
+writeFileSync(hostManifestOutput, `${JSON.stringify(hostManifest, null, 2)}\n`);
 
 rmSync(backupOutputDirectory, { recursive: true, force: true });
 if (existsSync(finalOutputDirectory)) {

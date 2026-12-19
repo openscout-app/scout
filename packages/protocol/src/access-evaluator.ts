@@ -28,8 +28,8 @@ import type { ScoutPrincipal } from "./mcp-events.js";
 export const HOST_ROLES = ["owner", "admin", "member", "service"] as const;
 export type HostRole = (typeof HOST_ROLES)[number];
 
-/** Host actions: the same verbs as mesh access (`scout-access/1`). */
-export const HOST_ACTIONS = ["discover", "message", "request", "read-own", "read-history", "admin"] as const;
+/** Host actions: the same verbs as mesh access (`scout-access/1`), with distinct `cancel` authority. */
+export const HOST_ACTIONS = ["discover", "message", "request", "cancel", "read-own", "read-history", "admin"] as const;
 export type HostAction = (typeof HOST_ACTIONS)[number];
 
 /** Content roles, least first. Each holds everything the one before it holds. */

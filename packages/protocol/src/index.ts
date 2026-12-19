@@ -27,6 +27,7 @@ export * from "./work-plan.js";
 export * from "./work-topology.js";
 export * from "./derived-records.js";
 export * from "./boards.js";
+export * from "./board-store.js";
 export * from "./board-swarm.js";
 export * from "./work-claims.js";
 export * from "./work-update.js";
@@ -39,6 +40,7 @@ export * from "./messages.js";
 export * from "./message-reactions.js";
 export * from "./read-receipts.js";
 export * from "./invocations.js";
+export * from "./fallback-runs.js";
 export * from "./agent-runs.js";
 export * from "./budget.js";
 export * from "./agent-broker-feed.js";
@@ -91,6 +93,7 @@ export * from "./agent-notifications.js";
 export * from "./session-task.js";
 
 export * from "./mcp-core-tools.js";
+export * from "./mcp-bridge-inventory.js";
 export * from "./mcp-local-tools.js";
 export * from "./mcp-tool-naming.js";
 
@@ -112,6 +115,7 @@ export type { ObservedSessionIdentity, ObservedSessionLink, SessionReadAvailabil
 
 export type { ObservedSessionMaterialFile, ObservedSessionMaterials } from "./session-materials.js";
 export * from "./session-brief.js";
+export * from "./normalized-session.js";
 export * from "./session-names.js";
 
 export * from "./host-attention.js";
@@ -123,10 +127,13 @@ export * from "./flight-outcome.js";
 export * from "./task-ready.js";
 
 export * from "./shows.js";
+export * from "./lineage.js";
 export * from "./posts.js";
 export * from "./desk.js";
 export * from "./feed-work.js";
 export * from "./access-evaluator.js";
+export * from "./shares.js";
+export * from "./presence-fleet.js";
 export * from "./access-evaluator-cases.js";
 export * from "./turn-credentials.js";
 export * from "./workload-grant.js";

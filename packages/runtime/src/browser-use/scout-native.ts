@@ -3,15 +3,16 @@
  * - Normal Chrome two-mode profiles inside the user's installed Chrome User Data
  *   directory (never hijacking com.google.Chrome with a foreign --user-data-dir):
  *   1. Scout-scoped profile (default): --profile-directory=Scout (or existing
- *      Scout-scoped profile), paired with Scout Browser Companion or Chrome's
- *      opt-in chrome://inspect/#remote-debugging.
+ *      Scout-scoped profile). This adapter opens pages there; the Scout Browser
+ *      Companion extension, installed in that profile only, drives them
+ *      (scout-companion). `scout browser setup` checks both.
  *   2. Personal Chrome profile (permitted): --profile-directory=Default|Profile N,
  *      gated behind explicit permission (`allowPersonalProfile: true` or a
  *      personal-profile lease).
  * - Isolated managed CDP profiles (under Scout/ChromeProfiles or
- *   Action/ChromeProfiles): only auto-launched on distinct non-personal
- *   Chromium bundles on macOS (Google Chrome Canary, Chromium, Brave Browser),
- *   never downloading Chrome for Testing and never silently launching
+ *   Action/ChromeProfiles): auto-launched only when a separate Chromium-family
+ *   browser happens to be installed (optional; nothing requires one), never
+ *   downloading Chrome for Testing and never launching
  *   /Applications/Google Chrome.app with a foreign --user-data-dir.
  */
 import { spawn } from "node:child_process";
@@ -981,10 +982,18 @@ function personalChromeForeignDirError(chromeBin: string): string {
   return (
     `Refusing to launch ${chromeBin} with a foreign --user-data-dir on macOS because it hijacks com.google.Chrome ` +
     `(breaking Dock clicks and hiding personal profiles in the profile switcher). ` +
-    `Use normal Chrome with the Scout-scoped profile (mode: "regular", profile: "${DEFAULT_SCOUT_CHROME_PROFILE_DIRECTORY}") ` +
-    `paired with Scout Browser Companion (scout-companion) or Chrome's opt-in chrome://inspect/#remote-debugging, ` +
-    `use Scout Desktop (scout-desktop), or install a distinct Chromium bundle (Google Chrome Canary, Chromium, or Brave Browser). ` +
-    `Set ${PERSONAL_CHROME_FOREIGN_DIR_OVERRIDE_ENV}=1 only to explicitly override this guard.`
+    `Use normal Chrome with the Scout profile instead (mode: "regular", profile "${DEFAULT_SCOUT_CHROME_PROFILE_DIRECTORY}" by default), ` +
+    `driven by the Scout Browser Companion extension installed in that profile; \`scout browser setup --dry-run\` shows what is missing. ` +
+    `Scout's built-in browser (scout-desktop) needs no Chrome at all.`
+  );
+}
+
+/** What to say when Scout can open pages in a Chrome profile but has no extension there to drive them. */
+export function scoutProfileNotPairedMessage(profileDirectory: string = DEFAULT_SCOUT_CHROME_PROFILE_DIRECTORY): string {
+  return (
+    `Scout can open pages in Chrome profile '${profileDirectory}' but cannot drive them yet: `
+    + `the Scout Browser Companion extension is not connected in that profile. `
+    + `Run \`scout browser setup --dry-run\` for the next step.`
   );
 }
 
@@ -1565,8 +1574,20 @@ export async function resolveBrowserProfileProcess(
   return { profile: name, pid, bundleId: chromeBundleIdFor(chromeBin ?? "") };
 }
 
+/**
+ * Page script: a form field's value, or null for a password box. What the page scripts read goes
+ * to an agent, so a typed password must never be part of it. The autocomplete check keeps the box
+ * covered while the page's own "show password" button has switched it to plain text.
+ */
+const READABLE_VALUE_SCRIPT = `const readableValue = (el) => {
+    const isPassword = el.type === "password"
+      || /(^|\\s)(current|new)-password(\\s|$)/i.test(el.getAttribute("autocomplete") || "");
+    return typeof el.value === "string" && !isPassword ? el.value : null;
+  };`;
+
 /** Page script: the visible interactive elements and a text excerpt. Shared with scout-desktop. */
 export const SNAPSHOT_SCRIPT = `(() => {
+  ${READABLE_VALUE_SCRIPT}
   const visible = (el) => {
     const r = el.getBoundingClientRect();
     if (r.width <= 0 || r.height <= 0) return false;
@@ -1608,7 +1629,7 @@ export const SNAPSHOT_SCRIPT = `(() => {
       role: el.getAttribute("role") || null,
       label: el.getAttribute("aria-label") || el.getAttribute("title") || el.getAttribute("placeholder") || text || null,
       text,
-      value: typeof el.value === "string" ? el.value.slice(0, 120) : null,
+      value: readableValue(el)?.slice(0, 120) ?? null,
       href: el.getAttribute("href") || null,
       rect: { x: Math.round(r.x), y: Math.round(r.y), width: Math.round(r.width), height: Math.round(r.height) },
     });
@@ -1631,6 +1652,7 @@ export const SNAPSHOT_SCRIPT = `(() => {
 
 export function buildClickScript(selector?: string, label?: string): string {
   return `(() => {
+    ${READABLE_VALUE_SCRIPT}
     const query = ${JSON.stringify({ selector: selector ?? null, label: label ?? null })};
     const visible = (el) => {
       const r = el.getBoundingClientRect();
@@ -1666,7 +1688,7 @@ export function buildClickScript(selector?: string, label?: string): string {
       el.getAttribute("placeholder"),
       el.innerText,
       el.textContent,
-      el.value,
+      readableValue(el),
     ]
       .filter((v) => typeof v === "string")
       .map((v) => v.replace(/\\s+/g, " ").trim().toLowerCase())
@@ -1699,7 +1721,7 @@ export function buildClickScript(selector?: string, label?: string): string {
       const ranked = candidates
         .map((el) => {
           const labels = labelOf(el);
-          const display = (el.getAttribute("aria-label") || el.innerText || el.textContent || el.getAttribute("title") || el.value || "").replace(/\\s+/g, " ").trim().slice(0, 80);
+          const display = (el.getAttribute("aria-label") || el.innerText || el.textContent || el.getAttribute("title") || readableValue(el) || "").replace(/\\s+/g, " ").trim().slice(0, 80);
           let score = 0;
           for (const tok of tokens) {
             if (labels.some((v) => v.includes(tok))) score += 2;
@@ -1876,7 +1898,28 @@ export function buildScoutBrowserContextScript(origin: string, context: ScoutBro
   return `(() => { if (location.origin === ${JSON.stringify(origin)}) { window.${SCOUT_BROWSER_CONTEXT_GLOBAL} = Object.freeze(${JSON.stringify(context)}); } })();`;
 }
 
-export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptions = {}): BrowserAdapter {
+export type ScoutProfileSetupStep = {
+  id: "chrome" | "profile" | "bridge" | "extension";
+  status: "ok" | "created" | "would_create" | "missing" | "not_set_up" | "failed";
+  detail: string;
+  /** What to do when this step is not ok. */
+  next?: string;
+};
+
+export type ScoutNativeBrowserAdapter = BrowserAdapter & {
+  /**
+   * Checks, and unless `dryRun` creates, the Scout profile folder inside normal
+   * Chrome's own User Data folder. Idempotent; never touches Local State or another profile.
+   */
+  prepareScoutProfile(options?: { dryRun?: boolean; profile?: string }): Promise<{
+    profileDirectory: string;
+    steps: ScoutProfileSetupStep[];
+  }>;
+  /** Opens a window of the given Scout profile in normal Chrome (no URL, no foreign user data folder). */
+  openScoutProfileWindow(profileDirectory?: string): Promise<void>;
+};
+
+export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptions = {}): ScoutNativeBrowserAdapter {
   const platform = options.platform ?? process.platform;
   const exists = options.existsSyncImpl ?? existsSync;
   const env = options.env ?? process.env;
@@ -2861,7 +2904,7 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
           reason:
             `Normal Chrome opt-in remote debugging is active on port ${regularCdp.port}, `
             + `but browser-wide CDP cannot isolate '${scoutProfileDirectory}' from personal Chrome profiles. `
-            + `Use Scout Browser Companion (scout-companion), Scout Desktop (scout-desktop), or pass mode='regular' with explicit personal-profile permission.`,
+            + `Use the Scout Browser Companion extension in the Scout profile (scout-companion), Scout's built-in browser (scout-desktop), or pass mode='regular' with explicit personal-profile permission.`,
         };
       }
       if (managedBinary.blockedPersonalChrome) {
@@ -2881,6 +2924,59 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
         profiles: discovered.all,
         reason: managedBinary.reason ?? "Google Chrome binary not found on this host.",
       };
+    },
+
+    async prepareScoutProfile(setupOptions: { dryRun?: boolean; profile?: string } = {}) {
+      const dryRun = setupOptions.dryRun === true;
+      const requested = setupOptions.profile?.trim() || scoutProfileDirectory;
+      const steps: ScoutProfileSetupStep[] = [];
+      if (!isDedicatedScoutDirectoryName(requested)) {
+        steps.push({
+          id: "profile",
+          status: "failed",
+          detail: `'${requested}' is not a Scout profile folder.`,
+          next: `Use '${DEFAULT_SCOUT_CHROME_PROFILE_DIRECTORY}' or 'Scout-<name>'. Your own profiles need no setup; Scout opens them only with allowPersonalProfile.`,
+        });
+        return { profileDirectory: requested, steps };
+      }
+      const chromeBin = resolveChromeBinary(options.chromeBin, { platform, exists, env });
+      steps.push(chromeBin
+        ? { id: "chrome", status: "ok", detail: chromeBin }
+        : { id: "chrome", status: "missing", detail: "Google Chrome was not found on this host.", next: "Install Google Chrome." });
+
+      const existing = (await readRegularChromeProfiles(chromeUserDataDir, { scoutProfileDirectory: requested, platform }))
+        .find((p) => p.profileScope === "scout-scoped" && normalizeDirKey(p.directory) === normalizeDirKey(requested));
+      if (existing) {
+        steps.push({ id: "profile", status: "ok", detail: `Chrome profile '${existing.name}' (${requested}) sits next to your own profiles.` });
+      } else if (dryRun) {
+        steps.push({ id: "profile", status: "would_create", detail: `Would create profile folder '${requested}' in Chrome's User Data folder.` });
+      } else {
+        try {
+          const ensured = await ensureScoutChromeProfile(chromeUserDataDir, { directory: requested, platform });
+          steps.push({
+            id: "profile",
+            status: ensured.created ? "created" : "ok",
+            detail: `${ensured.created ? "Created" : "Found"} Chrome profile '${ensured.name}' (${ensured.directory}).`,
+          });
+        } catch (error) {
+          steps.push({
+            id: "profile",
+            status: "failed",
+            detail: error instanceof Error ? error.message : String(error),
+            next: "Create a Chrome profile named Scout yourself (Chrome > Profiles > Add), then run setup again.",
+          });
+        }
+      }
+      return { profileDirectory: requested, steps };
+    },
+
+    async openScoutProfileWindow(profileDirectory?: string): Promise<void> {
+      const directory = profileDirectory?.trim() || scoutProfileDirectory;
+      if (!isDedicatedScoutDirectoryName(directory)) {
+        throw new Error(`Refusing to open '${directory}': not a Scout profile folder.`);
+      }
+      const opener = options.openRegularUrl ?? defaultOpenRegularUrl;
+      await opener("about:blank", { profileDirectory: directory, profileScope: "scout-scoped" });
     },
 
     async resolveProfileDirectory(profile: string): Promise<string | null> {
@@ -2980,6 +3076,25 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
           },
           at,
         };
+      }
+
+      // With no mode named, the Scout profile in normal Chrome is the default whenever
+      // managed Chrome cannot run here (no separate Chromium bundle and none already live).
+      if (
+        request.mode === undefined
+        && lease?.mode === undefined
+        && (request.profile === undefined || isDedicatedScoutDirectoryName(request.profile))
+      ) {
+        const managedRunnable = Boolean(resolveManagedChromeBinary({
+          explicit: options.chromeBin,
+          platform,
+          exists,
+          env,
+          allowPersonalChromeForeignDataDir: allowForeignPersonalChrome,
+        }).chromeBin);
+        if (!managedRunnable && !(await findLiveCdpPort())) {
+          request = { ...request, mode: "regular" };
+        }
       }
 
       if (request.mode === "regular") {
@@ -3094,7 +3209,8 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
                 ...(regularCdpAuthorized && regularCdp ? { cdpPort: regularCdp.port } : {}),
                 note: regularCdpAuthorized && regularCdp
                   ? `Opened in regular Chrome (${profileScope}) with authorized opt-in remote debugging active on port ${regularCdp.port}.`
-                  : `Opened in regular Chrome (${profileScope} profile '${profileName ?? profileDirectory ?? scoutProfileDirectory}'); connect Scout Browser Companion (scout-companion) for profile-scoped DOM control.`,
+                  : `Opened in regular Chrome (${profileScope} profile '${profileName ?? profileDirectory ?? scoutProfileDirectory}'). ${scoutProfileNotPairedMessage(profileDirectory ?? scoutProfileDirectory)}`,
+                ...(regularCdpAuthorized ? {} : { code: "companion_not_connected" }),
               },
               at,
             };
@@ -3127,7 +3243,7 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
                 controlAvailable: false,
                 error:
                   "Refusing unpermissioned CDP access on regular Chrome's browser-wide remote debugging endpoint because it cannot isolate the Scout-scoped profile from personal Chrome profiles. "
-                  + "Use Scout Browser Companion (scout-companion) for profile-scoped control, Scout Desktop (scout-desktop), a distinct Chromium bundle, or pass allowPersonalProfile: true if personal-profile access is explicitly intended.",
+                  + "Use the Scout Browser Companion extension in that profile (scout-companion; `scout browser setup` checks it), Scout's built-in browser (scout-desktop), or pass allowPersonalProfile: true if personal-profile access is explicitly intended.",
                 data: {
                   code: "regular_cdp_profile_isolation_unverified",
                   profile: profileMatch.name,
@@ -3159,8 +3275,9 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
             leaseId: lease?.leaseId,
             url: request.url,
             controlAvailable: false,
-            error: "Regular Chrome is open-only unless Scout Browser Companion (scout-companion) is connected or chrome://inspect/#remote-debugging is enabled with explicit personal-profile permission.",
+            error: scoutProfileNotPairedMessage(profileMatch.directory ?? scoutProfileDirectory),
             data: {
+              code: "companion_not_connected",
               profile: profileMatch.name,
               ...(profileMatch.directory ? { profileDirectory: profileMatch.directory } : {}),
               profileScope,

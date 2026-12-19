@@ -108,6 +108,67 @@ describe("trusted peers store", () => {
     expect(regranted?.revokedAt).toBeUndefined();
   });
 
+  test("re-enrollment under a new key puts the node's old key on hold", () => {
+    const store = createStore();
+    store.upsertTrustedPeer(peer({ keyId: KEY_A, nodeId: "node-remote-1", metadata: { note: "kept" } }));
+    store.upsertTrustedPeer(peer({ keyId: KEY_C, nodeId: "node-remote-2", label: "Other" }));
+
+    const superseded = store.upsertTrustedPeer(peer({ keyId: KEY_B, nodeId: "node-remote-1" }), { supersede: true });
+
+    expect(superseded).toEqual([KEY_A]);
+    // Held keys neither send nor authenticate, but stay listed with their state.
+    expect(store.trustedPeer(KEY_A)).toBeUndefined();
+    const held = store.listHeldTrustedPeers();
+    expect(held.map((found) => found.keyId)).toEqual([KEY_A]);
+    expect(held[0]!.hold).toMatchObject({ inUseKeyId: KEY_B, reason: "re-enrolled" });
+    expect(held[0]!.metadata).toEqual({ note: "kept" });
+    expect(held[0]!.revokedAt).toBeUndefined();
+    // Another node's key is never superseded by this node's enrollment.
+    expect(store.listTrustedPeers().map((found) => found.keyId).sort()).toEqual([KEY_B, KEY_C]);
+  });
+
+  test("a key on hold can be restored or revoked, and is put on hold only once", () => {
+    const store = createStore();
+    store.upsertTrustedPeer(peer({ keyId: KEY_A, metadata: { note: "kept" } }));
+    store.upsertTrustedPeer(peer({ keyId: KEY_B }));
+    const hold = { at: Date.now(), inUseKeyId: KEY_B, reason: "presented-other-key" as const };
+
+    expect(store.restoreTrustedPeer(KEY_A)).toBe(false);
+    expect(store.holdTrustedPeer(KEY_A, hold)).toBe(true);
+    expect(store.holdTrustedPeer(KEY_A, hold)).toBe(false);
+
+    expect(store.restoreTrustedPeer(KEY_A)).toBe(true);
+    expect(store.trustedPeer(KEY_A)?.hold).toBeUndefined();
+    expect(store.trustedPeer(KEY_A)?.metadata).toEqual({ note: "kept" });
+    expect(store.listHeldTrustedPeers()).toEqual([]);
+
+    expect(store.holdTrustedPeer(KEY_A, hold)).toBe(true);
+    expect(store.revokeTrustedPeer(KEY_A, Date.now())).toBe(true);
+    expect(store.listHeldTrustedPeers()).toEqual([]);
+    expect(store.restoreTrustedPeer(KEY_A)).toBe(false);
+    expect(store.trustedPeer(KEY_A)).toBeUndefined();
+  });
+
+  test("granting a key on hold again takes it off hold", () => {
+    const store = createStore();
+    store.upsertTrustedPeer(peer({ keyId: KEY_A }));
+    store.holdTrustedPeer(KEY_A, { at: Date.now(), inUseKeyId: KEY_B, reason: "re-enrolled" });
+
+    store.upsertTrustedPeer(peer({ keyId: KEY_A, tier: "observe" }));
+
+    expect(store.trustedPeer(KEY_A)?.tier).toBe("observe");
+    expect(store.listHeldTrustedPeers()).toEqual([]);
+  });
+
+  test("an upsert that is not an enrollment, such as a tier change, supersedes nothing", () => {
+    const store = createStore();
+    store.upsertTrustedPeer(peer({ keyId: KEY_A }));
+    store.upsertTrustedPeer(peer({ keyId: KEY_B }));
+
+    expect(store.upsertTrustedPeer(peer({ keyId: KEY_A, tier: "observe" }))).toEqual([]);
+    expect(store.listTrustedPeers()).toHaveLength(2);
+  });
+
   test("expired peers are excluded from lookups like revoked ones", () => {
     const store = createStore();
     const now = Date.now();

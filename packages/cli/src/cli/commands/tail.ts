@@ -83,6 +83,7 @@ export function renderTailCommandHelp(): string {
     "  scout tail --verbose",
     "  scout tail --source codex --kind tool-result",
     "  scout tail --project openscout --query permission --once",
+    "  scout tail --session <session-id> --transcripts --once",
     "  scout tail --transcripts --limit 200 --json",
   ].join("\n");
 }

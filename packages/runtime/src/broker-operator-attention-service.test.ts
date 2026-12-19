@@ -55,6 +55,7 @@ function issue(input: Partial<OperatorDeliveryIssueInput> = {}): OperatorDeliver
 }
 
 function createHarness(input: {
+  permissionAlertState?: (id: string) => import("./permission-alerts.js").PermissionAlertState;
   broadcastResult?: MobilePushBroadcastResult;
   conversation?: ConversationDefinition;
   originConversation?: ConversationDefinition;
@@ -68,6 +69,7 @@ function createHarness(input: {
   const alerts: MobilePushAlert[] = [];
   const warnings: string[] = [];
   const service = new BrokerOperatorAttentionService({
+    ...(input.permissionAlertState ? { permissionAlertState: input.permissionAlertState } : {}),
     nodeId: "node-1",
     systemActorId: "scout.system",
     operatorActorId: "operator",
@@ -110,7 +112,42 @@ function createHarness(input: {
 }
 
 describe("BrokerOperatorAttentionService", () => {
-  test("records a system message and mobile alert for delivery issues", async () => {
+  test("desktop review only defers its permission alert and leaves resolution sync intact", () => {
+    const { service, alerts, warnings } = createHarness({ permissionAlertState: () => ({ version: "v" }) });
+    const request = { requestId: "q1", agentId: "a", requesterNodeId: "n", text: "Open test fixture" };
+    service.reportPermissionDesktop({ active: true });
+    service.queuePermissionRequest(request);
+    service.queuePermissionRequest(request);
+    service.queuePermissionRequest({ ...request, requestId: "q2" });
+    service.queuePermissionRequest({ ...request, requestId: "q3" });
+    expect(alerts).toHaveLength(0);
+    service.reportPermissionDesktop({ active: true, seen: { requestId: "q1", version: "v" } });
+    service.queuePermissionResolvedNotice({ requestId: "q2" });
+    service.reportPermissionDesktop({ active: false });
+    expect(warnings.some(line => line.includes("q1: skipped: reviewed on desktop"))).toBe(true);
+    expect(warnings.some(line => line.includes("q2: skipped: resolved"))).toBe(true);
+    expect(warnings.join(" ")).not.toContain(request.text);
+    expect(alerts.map(alert => [alert.payload?.kind, alert.payload?.requestId])).toEqual([
+      ["permission_resolved", "q2"], ["permission_request", "q3"],
+    ]);
+  });
+
+  test("failure reported as a result permits explicit requeue but a partial delivery never doubles up", async () => {
+    const request = { requestId: "q1", agentId: "a", requesterNodeId: "n", text: "Open test fixture" };
+    for (const deliveredCount of [0, 1]) {
+      const { service, alerts } = createHarness({ broadcastResult: broadcastResult({
+        attemptedCount: 2, deliveredCount,
+        failures: [{ deviceId: "b", tokenSuffix: "x", status: 503, reason: "ServiceUnavailable" }],
+      }) });
+      service.queuePermissionRequest(request);
+      await new Promise(resolve => setTimeout(resolve, 0));
+      expect(alerts).toHaveLength(1);
+      service.queuePermissionRequest(request);
+      expect(alerts).toHaveLength(deliveredCount ? 1 : 2);
+    }
+  });
+
+  test("records delivery diagnostics without an operator mention or push", async () => {
     const harness = createHarness();
 
     await harness.service.recordDeliveryIssue(issue());
@@ -127,15 +164,10 @@ describe("BrokerOperatorAttentionService", () => {
         originNodeId: "node-1",
         class: "system",
         body: "Could not route @missing",
-        audience: {
-          notify: ["operator"],
-          reason: "mention",
-        },
         visibility: "workspace",
         createdAt: 10_000,
         metadata: expect.objectContaining({
           source: "broker",
-          operatorAttention: "delivery_issue",
           deliveryIssueKind: "rejected",
           requestId: "deliver-1",
           requesterId: "remote-agent",
@@ -145,27 +177,36 @@ describe("BrokerOperatorAttentionService", () => {
         }),
       }),
     ]);
-    expect(harness.alerts).toEqual([
+    expect(harness.messages[0]?.audience).toBeUndefined();
+    expect(harness.messages[0]?.metadata?.operatorAttention).toBeUndefined();
+    expect(harness.alerts).toEqual([]);
+  });
+
+  test("a key on hold is one line in the system channel for the operator, with no push", async () => {
+    const harness = createHarness();
+    const text = "Peer has two keys; one works and is in use, the other (osc1:0000-0000) is on hold. Check it?";
+
+    await harness.service.recordMeshKeyHeld({ text, nodeId: "node-2", heldKeyId: "0".repeat(64), inUseKeyId: "1".repeat(64) });
+
+    expect(harness.messages).toEqual([
       expect.objectContaining({
-      title: "Scout delivery needs attention",
-      body: "Open Scout for details.",
-      sound: "default",
-      urgency: "interrupt",
-        threadId: "scout.delivery",
-        payload: expect.objectContaining({
-          destination: "inbox",
-          itemId: "delivery:deliver-1",
-          kind: "delivery_issue",
-          messageId: "msg-1",
-          conversationId: "channel.system",
-          requestId: "deliver-1",
-          requesterId: "remote-agent",
-          requesterNodeId: "remote-node",
-          targetLabel: "@missing",
-          reason: "rejected",
-        }),
+        conversationId: "channel.system",
+        actorId: "scout.system",
+        class: "system",
+        body: text,
+        audience: { notify: ["operator"], reason: "mention" },
+        policy: "durable",
+        metadata: {
+          source: "broker",
+          operatorAttention: "mesh_key_held",
+          nodeId: "node-2",
+          heldKeyId: "0".repeat(64),
+          inUseKeyId: "1".repeat(64),
+          itemId: `mesh-key-held:${"0".repeat(64)}`,
+        },
       }),
     ]);
+    expect(harness.alerts).toEqual([]);
   });
 
   test("does not queue operator self-notifications", async () => {
@@ -203,6 +244,8 @@ describe("BrokerOperatorAttentionService", () => {
         deliveryIssueKind: "rejected",
       }),
     }));
+    expect(harness.messages[0]?.audience?.notify).toEqual(["remote-agent"]);
+    expect(harness.alerts).toEqual([]);
     expect(harness.messages[1]).toEqual(expect.objectContaining({
       conversationId: "channel.system",
       class: "system",
@@ -224,6 +267,7 @@ describe("BrokerOperatorAttentionService", () => {
     }));
 
     expect(harness.messages).toHaveLength(1);
+    expect(harness.messages[0]?.audience).toBeUndefined();
     expect(harness.messages[0]).toEqual(expect.objectContaining({
       conversationId: "chat-origin",
       replyToMessageId: "msg-origin",
@@ -383,15 +427,19 @@ describe("BrokerOperatorAttentionService", () => {
       }),
     });
 
-    await harness.service.recordDeliveryIssue(issue({ requestId: "deliver-1" }));
-    await harness.service.recordDeliveryIssue(issue({ requestId: "deliver-2" }));
+    for (const messageId of ["msg-1", "msg-2"]) {
+      await harness.service.sendOperatorSignalAlert({
+        signal: { kind: "need", blocking: true, replyExpectation: "required", question: "Proceed?" },
+        messageId, conversationId: "dm", requesterId: "agent", requesterNodeId: "node",
+      });
+    }
 
     expect(harness.warnings).toEqual([
       "[openscout-runtime] mobile push credentials are missing; operator attention was recorded without APNS.",
       "[openscout-runtime] push relay rate-limited (minute); retry in 12s.",
-      "[openscout-runtime] failed to send operator delivery issue push to device-1 (abcd): 500",
+      "[openscout-runtime] failed to send operator push to device-1 (abcd): 500",
       "[openscout-runtime] push relay rate-limited (minute); retry in 12s.",
-      "[openscout-runtime] failed to send operator delivery issue push to device-1 (abcd): 500",
+      "[openscout-runtime] failed to send operator push to device-1 (abcd): 500",
     ]);
   });
 });

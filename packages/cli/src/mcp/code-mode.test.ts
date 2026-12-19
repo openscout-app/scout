@@ -6,10 +6,17 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 
 import {
+  NORMALIZED_SESSION_SCHEMA,
   SCOUT_MCP_CORE_TOOL_NAMES,
   SCOUT_MCP_LOCAL_DEFAULT_TOOLS,
+  SESSION_RAW_SLICE_SCHEMA,
+  normalizedSessionJsonSchemas,
+  type NormalizedSession,
   type ObservedSessionRadar,
+  type SessionRawRef,
+  type SessionRawSlice,
 } from "@openscout/protocol";
+import { SCOUT_QUERY_SESSION_TYPE_DEFS } from "./code-mode.ts";
 import {
   listQuotaWatches,
   readA2AExposureStore,
@@ -181,6 +188,7 @@ function makeRadar(): ObservedSessionRadar {
 }
 
 async function connectTestServer(options: {
+  remotePrincipal?: boolean;
   profile?: string;
   toolFilter?: (name: string) => boolean;
   claudeRemaining?: number;
@@ -209,6 +217,8 @@ async function connectTestServer(options: {
   defaultCurrentDirectory?: string;
   agentsOverride?: Array<Record<string, unknown>>;
   emptyProviders?: boolean;
+  readNormalizedSessionImpl?: (input: Record<string, unknown>) => Promise<NormalizedSession>;
+  readSessionRawSliceImpl?: (input: { rawRef: SessionRawRef; nodeId?: string }) => Promise<SessionRawSlice>;
 } = {}) {
   const watchStorePath = options.watchStorePath ?? makeWatchStorePath();
   let claudeRem = options.claudeRemaining ?? 64;
@@ -220,6 +230,7 @@ async function connectTestServer(options: {
   const resolvedProfile = options.toolFilter ? undefined : resolveLocalMcpProfile(options.profile ?? "query");
 
   const server = createScoutMcpServer({
+    remotePrincipal: options.remotePrincipal,
     defaultCurrentDirectory: options.defaultCurrentDirectory ?? process.cwd(),
     ...(resolvedProfile ? { profile: resolvedProfile } : { toolFilter: options.toolFilter }),
     env: {
@@ -276,6 +287,8 @@ async function connectTestServer(options: {
         ];
       },
       readSessionRadar: async () => makeRadar(),
+      ...(options.readNormalizedSessionImpl ? { readNormalizedSession: options.readNormalizedSessionImpl } : {}),
+      ...(options.readSessionRawSliceImpl ? { readSessionRawSlice: options.readSessionRawSliceImpl } : {}),
       getFlight: async (_brokerUrl, flightId) =>
         options.getFlightImpl
           ? options.getFlightImpl(flightId)
@@ -1371,6 +1384,8 @@ describe("providers and query MCP tools", () => {
   test("buildScoutMcpInstructions scopes server instructions strictly to enabled tool groups", () => {
     const coord = buildScoutMcpInstructions(resolveLocalMcpProfile("coordination").includes, { env: {} });
     expect(coord).toContain("`ask`");
+    expect(coord).toContain("feedback_send");
+    expect(coord).toContain("noteOnly=true");
     expect(coord).not.toContain("scua_browser_");
     expect(coord).not.toContain("scua_drive_");
     expect(coord).not.toContain("scua_wm_");
@@ -1415,6 +1430,9 @@ describe("providers and query MCP tools", () => {
 
     const queryOnly = buildScoutMcpInstructions((name) => name === "query", { env: {} });
     expect(queryOnly).toBe(SCOUT_QUERY_MCP_INSTRUCTIONS);
+    expect(queryOnly).not.toContain("feedback_send");
+    expect(buildScoutMcpInstructions((name) => name === "feedback_send", { env: {} })).toContain("noteOnly=true");
+    expect(buildScoutMcpInstructions((name) => name === "ask", { env: {} })).not.toContain("feedback_send");
 
     const computer = buildScoutMcpInstructions(resolveLocalMcpProfile("computer").includes, { env: {} });
     expect(computer).toBe(SCOUT_COMPUTER_MCP_INSTRUCTIONS);
@@ -1752,7 +1770,7 @@ describe("providers and query MCP tools", () => {
     }
   });
 
-  test("lean profile exposes 5 tools, authorizes full read-only query grants, and enforces zero-arg brief budget", async () => {
+  test("lean profile exposes 6 tools, authorizes full read-only query grants, and enforces zero-arg brief budget", async () => {
     const harness = await connectTestServer({
       profile: "lean",
       searchAgentsDelayMs: 180,
@@ -1761,6 +1779,7 @@ describe("providers and query MCP tools", () => {
       const listed = await harness.client.listTools();
       expect(listed.tools.map((t) => t.name).sort()).toEqual([
         "ask",
+        "execute",
         "query",
         "reply",
         "show",
@@ -2492,6 +2511,9 @@ describe("providers and query MCP tools", () => {
       hostname: "127.0.0.1",
       fetch(req) {
         const u = new URL(req.url);
+        if (u.pathname === "/v1/agents/search") {
+          return Response.json({ error: "not_found" }, { status: 404 });
+        }
         if (u.pathname === "/v1/brief") {
           if (slowStage === "modern-brief-providers-slow") {
             return Response.json({
@@ -2805,6 +2827,188 @@ describe("providers and query MCP tools", () => {
       await withSessions.close();
       await withoutSessions.close();
       rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("query session operations", () => {
+  const rawRef: SessionRawRef = { kind: "jsonl_span", harness: "claude", nativeSessionId: "sess-a", byteStart: 120, byteEnd: 480 };
+  const session: NormalizedSession = {
+    schema: NORMALIZED_SESSION_SCHEMA,
+    identity: { nodeId: "node-local", harness: "claude", nativeSessionId: "sess-a" },
+    title: "Cursor table",
+    cwd: "~/work/project",
+    state: "waiting_on_operator",
+    lastActivityAt: NOW,
+    activeTool: null,
+    goal: "Add the cursor table",
+    blockers: [{ kind: "question", text: "Awaiting answer: Should I push the branch?", rawRef }],
+    turns: [{
+      index: 0,
+      startedAt: NOW - 60_000,
+      endedAt: NOW,
+      status: "ended",
+      prompt: { id: "p1", at: NOW - 60_000, text: "Add the cursor table", rawRef: null },
+      replies: [{ id: "r1", at: NOW, text: "Done. Should I push the branch?", final: true, rawRef }],
+      toolCalls: [],
+      omitted: { replies: 0, toolCalls: 0 },
+      rawRef: null,
+    }],
+    coverage: { format: "jsonl", transcriptBytes: 480, windowTruncated: false, turnsOmitted: 0, redacted: true, scannedAt: NOW },
+    rawRef: null,
+  };
+
+  test("transcript operations require both grants, a local principal and a direct local runtime", async () => {
+    for (const options of [
+      { profile: "lean" },
+      { profile: "codex" },
+      { profile: "lean,sessions", remotePrincipal: true },
+      { toolFilter: (name: string) => name === "query" || name === "tail_events" },
+      { toolFilter: (name: string) => name === "query" || name === "session_radar" },
+      { profile: "full", brokerUrl: "https://example.invalid" },
+      { toolFilter: (name: string) => name === "query" || name === "whoami" },
+    ]) {
+      const harness = await connectTestServer(options);
+      try {
+        const result = await harness.client.callTool({ name: "query", arguments: { describe: "session" } });
+        expect(result.structuredContent).toMatchObject({ operations: [] });
+        const probe = await harness.client.callTool({ name: "query", arguments: { code: "return typeof scout.session;" } });
+        expect(probe.structuredContent).toMatchObject({ value: "undefined" });
+      } finally {
+        await harness.close();
+      }
+    }
+  });
+
+  test("describe lists the session section and its types", async () => {
+    const harness = await connectTestServer({ profile: "full" });
+    try {
+      const described = await harness.client.callTool({ name: "query", arguments: { describe: "session" } });
+      expect(described.isError).not.toBe(true);
+      const data = described.structuredContent as { operations: string[] };
+      expect(data.operations).toEqual(["session.normalized", "session.raw", "session.jsonSchema"]);
+      const apiText = (described.content as Array<{ type: string; text: string }>)[0]?.text ?? "";
+      expect(apiText).toContain("interface NormalizedSession {");
+      expect(apiText).toContain("normalized(opts:");
+      expect(apiText).toContain("{ session: ScoutQuerySessionApi }");
+    } finally {
+      await harness.close();
+    }
+  });
+
+  test("the describe types name every property of the Zod contract", () => {
+    const seen = new Set<string>();
+    const walk = (node: unknown): void => {
+      if (!node || typeof node !== "object") return;
+      if (Array.isArray(node)) return node.forEach(walk);
+      const record = node as Record<string, unknown>;
+      if (record.properties && typeof record.properties === "object") {
+        for (const key of Object.keys(record.properties as object)) seen.add(key);
+      }
+      Object.values(record).forEach(walk);
+    };
+    const schemas = normalizedSessionJsonSchemas();
+    walk(schemas.normalizedSession);
+    walk(schemas.rawSlice);
+    for (const key of seen) {
+      expect(SCOUT_QUERY_SESSION_TYPE_DEFS).toMatch(new RegExp(`\\b${key}\\??:`, "u"));
+    }
+  });
+
+  test("normalized and raw reads run in one round trip and follow a rawRef", async () => {
+    const normalizedCalls: Array<Record<string, unknown>> = [];
+    const rawCalls: Array<{ rawRef: SessionRawRef }> = [];
+    const harness = await connectTestServer({
+      profile: "lean,sessions",
+      readNormalizedSessionImpl: async (input) => {
+        normalizedCalls.push(input);
+        return session;
+      },
+      readSessionRawSliceImpl: async (input) => {
+        rawCalls.push(input);
+        return {
+          schema: SESSION_RAW_SLICE_SCHEMA,
+          identity: session.identity,
+          rawRef: input.rawRef,
+          records: ['{"type":"assistant"}'],
+          bytes: 20,
+          truncated: false,
+          redacted: true,
+        };
+      },
+    });
+    try {
+      const result = await harness.client.callTool({
+        name: "query",
+        arguments: {
+          code: `
+            const s = await scout.session.normalized({ ref: "sess-a", turns: 3 });
+            const blocker = s.blockers[0];
+            const raw = await scout.session.raw({ rawRef: blocker.rawRef });
+            return { state: s.state, ask: blocker.text, records: raw.records.length };
+          `,
+        },
+      });
+      expect(result.isError).not.toBe(true);
+      expect((result.structuredContent as { value: unknown }).value).toEqual({
+        state: "waiting_on_operator",
+        ask: "Awaiting answer: Should I push the branch?",
+        records: 1,
+      });
+      expect(normalizedCalls[0]).toMatchObject({ ref: "sess-a", turns: 3 });
+      expect(rawCalls[0]!.rawRef).toEqual(rawRef);
+    } finally {
+      await harness.close();
+    }
+  });
+
+  test("inputs are validated by Zod before any read", async () => {
+    let reads = 0;
+    const harness = await connectTestServer({
+      profile: "lean,sessions",
+      readNormalizedSessionImpl: async () => {
+        reads += 1;
+        return session;
+      },
+      readSessionRawSliceImpl: async () => {
+        reads += 1;
+        throw new Error("unreachable");
+      },
+    });
+    try {
+      const cases = [
+        "return await scout.session.normalized({});",
+        "return await scout.session.normalized({ ref: 'a', nativeSessionId: 'b' });",
+        "return await scout.session.normalized({ ref: 'a', turns: 50 });",
+        "return await scout.session.raw({ rawRef: { kind: 'file', path: 'unrelated.jsonl' } });",
+        "return await scout.session.raw({ rawRef: { kind: 'jsonl_span', harness: 'claude', nativeSessionId: 's', byteStart: 0, byteEnd: 9, path: 'unrelated.jsonl' } });",
+      ];
+      for (const code of cases) {
+        const result = await harness.client.callTool({ name: "query", arguments: { code } });
+        expect(result.isError).toBe(true);
+        expect((result.structuredContent as { error: string }).error).toContain("invalid input");
+      }
+      expect(reads).toBe(0);
+    } finally {
+      await harness.close();
+    }
+  });
+
+  test("custom filters with both grants can read the derived JSON Schema", async () => {
+    const harness = await connectTestServer({
+      toolFilter: (name) => ["query", "session_radar", "tail_events"].includes(name),
+    });
+    try {
+      const result = await harness.client.callTool({
+        name: "query",
+        arguments: { code: "const s = await scout.session.jsonSchema(); return Object.keys(s.normalizedSession.properties);" },
+      });
+      expect(result.isError).not.toBe(true);
+      expect((result.structuredContent as { value: string[] }).value).toEqual(
+        expect.arrayContaining(["state", "blockers", "turns", "rawRef"]),
+      );
+    } finally {
+      await harness.close();
     }
   });
 });

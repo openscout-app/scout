@@ -1,4 +1,4 @@
-import type { CrewWhoAmISummary } from "@openscout/protocol";
+import { scoutNodeMatchesSessionHost, type CrewWhoAmISummary } from "@openscout/protocol";
 import {
   buildCrewWhoAmISummary,
   checkCrewState,
@@ -43,7 +43,12 @@ export function createCliCrewReachabilityChecker(options: {
         const match = overview.machines.find(
           (machine) => machine.host.toLowerCase() === key
             || machine.nodeId.toLowerCase() === key
-            || machine.nodeName?.toLowerCase() === key,
+            || machine.nodeName?.toLowerCase() === key
+            || scoutNodeMatchesSessionHost({
+              id: machine.nodeId,
+              name: machine.nodeName ?? undefined,
+              hostName: machine.host,
+            }, host),
         );
         if (!match) {
           return {
@@ -116,6 +121,7 @@ export async function loadCliCrewWhoAmISummary(options: {
   activeRole?: string | null;
   checker?: CrewReachabilityChecker;
   loadMeshOverview?: (machine?: string) => Promise<ScoutMeshOverview>;
+  hostTimeoutMs?: number;
   state?: LoadedCrewState;
 } = {}): Promise<CrewWhoAmISummary | null> {
   const env = options.env ?? process.env;
@@ -136,6 +142,7 @@ export async function loadCliCrewWhoAmISummary(options: {
   const checker = options.checker ?? createCliCrewReachabilityChecker({
     env,
     loadMeshOverview: options.loadMeshOverview,
+    hostTimeoutMs: options.hostTimeoutMs,
   });
   const check = await checkCrewState(state, checker);
   return buildCrewWhoAmISummary({ state, check, activeRole });

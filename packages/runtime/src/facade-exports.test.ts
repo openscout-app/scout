@@ -19,7 +19,7 @@ const facadeSources = {
   ],
   config: [
     "support-paths", "scout-home", "home-migrate", "local-config", "user-config", "user-config-fields",
-    "crew", "instance", "path-trust",
+    "crew", "instance", "path-trust", "./layered-config.js",
   ],
   setup: ["./setup.js", "onboarding", "openscout-discovery", "diagnostic-report", "core-report", "system-probes"],
   harnesses: [

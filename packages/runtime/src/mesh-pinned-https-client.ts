@@ -119,9 +119,14 @@ export type PinnedHttpsClientDeps = {
   onHandshake?: (origin: string) => void;
 };
 
+export type PinnedHttpsRequestInit = RequestInit & {
+  /** Per-request time-to-headers budget in ms; defaults to the client's responseTimeoutMs. */
+  responseTimeoutMs?: number;
+};
+
 export type PinnedHttpsClient = {
   /** Fetch over a connection whose served TLS key matches `peer.spkiFingerprint`. */
-  fetch(url: string, peer: PinnedPeer, init?: RequestInit): Promise<Response>;
+  fetch(url: string, peer: PinnedPeer, init?: PinnedHttpsRequestInit): Promise<Response>;
   /**
    * Fetch an `https:` URL with chain validation disabled — for the signed node
    * card probe of a peer we hold **no** pin for yet (§11.4 resolution order 2,
@@ -134,7 +139,7 @@ export type PinnedHttpsClient = {
    * Never used for a peer that already has a pin — that peer's card probe goes
    * over `fetch` above.
    */
-  probeFetch(url: string, init?: RequestInit): Promise<Response>;
+  probeFetch(url: string, init?: PinnedHttpsRequestInit): Promise<Response>;
   /** Drop cached sessions for an origin (all pins) — used by pin-mismatch recovery. */
   invalidate(origin: string): void;
   close(): void;
@@ -334,17 +339,26 @@ export function createPinnedHttpsClient(deps: PinnedHttpsClientDeps = {}): Pinne
     return certificatePem;
   }
 
-  async function bunFetch(url: URL, peer: PinnedPeer, init: RequestInit): Promise<Response> {
+  function effectiveResponseTimeoutMs(init: PinnedHttpsRequestInit): number {
+    return typeof init.responseTimeoutMs === "number"
+      && Number.isFinite(init.responseTimeoutMs)
+      && init.responseTimeoutMs > 0
+      ? Math.floor(init.responseTimeoutMs)
+      : responseTimeoutMs;
+  }
+
+  async function bunFetch(url: URL, peer: PinnedPeer, init: PinnedHttpsRequestInit): Promise<Response> {
     const origin = originOf(url);
-    init.signal?.throwIfAborted();
-    const anchor = await bunAnchorPem(url, peer, init.signal);
+    const { responseTimeoutMs: _requestTimeoutMs, ...fetchInit } = init;
+    fetchInit.signal?.throwIfAborted();
+    const anchor = await bunAnchorPem(url, peer, fetchInit.signal);
     const timeout = new AbortController();
-    const timer = setTimeout(() => timeout.abort(new PeerTimeoutError("response")), responseTimeoutMs);
+    const timer = setTimeout(() => timeout.abort(new PeerTimeoutError("response")), effectiveResponseTimeoutMs(init));
     try {
       return await fetch(url, {
-        ...init,
-        signal: AbortSignal.any([timeout.signal, ...(init.signal ? [init.signal] : [])]),
-        redirect: init.redirect ?? "error",
+        ...fetchInit,
+        signal: AbortSignal.any([timeout.signal, ...(fetchInit.signal ? [fetchInit.signal] : [])]),
+        redirect: fetchInit.redirect ?? "error",
         tls: {
           // The pinned certificate is the *only* trust anchor for this request,
           // so Bun's own handshake refuses any server that cannot prove the
@@ -446,9 +460,10 @@ export function createPinnedHttpsClient(deps: PinnedHttpsClientDeps = {}): Pinne
 
   async function nodeFetch(
     url: URL,
-    init: RequestInit,
+    init: PinnedHttpsRequestInit,
     transport: { agent?: HttpsAgent; rejectUnauthorized?: boolean },
   ): Promise<Response> {
+    const requestResponseTimeoutMs = effectiveResponseTimeoutMs(init);
     init.signal?.throwIfAborted();
     const headers = new Headers(init.headers);
     const body = requestBodyBuffer(init.body);
@@ -515,7 +530,7 @@ export function createPinnedHttpsClient(deps: PinnedHttpsClientDeps = {}): Pinne
       request.on("socket", (socket) => {
         const connected = () => {
           clearTimeout(timer);
-          timer = setTimeout(() => request.destroy(new PeerTimeoutError("response")), responseTimeoutMs);
+          timer = setTimeout(() => request.destroy(new PeerTimeoutError("response")), requestResponseTimeoutMs);
         };
         if (!(socket as TLSSocket).encrypted || socket.connecting) socket.once("secureConnect", connected);
         else connected();
@@ -572,27 +587,28 @@ export function createPinnedHttpsClient(deps: PinnedHttpsClientDeps = {}): Pinne
       if (parsed.protocol !== "https:") {
         throw new TypeError(`probeFetch is for https URLs only; got ${url}`);
       }
-      const probeInit: RequestInit = { ...init, redirect: init.redirect ?? "error" };
+      const { responseTimeoutMs: _requestTimeoutMs, ...restInit } = init;
+      const probeInit: RequestInit = { ...restInit, redirect: restInit.redirect ?? "error" };
       if (!RUNTIME_IS_BUN) {
-        return nodeFetch(parsed, probeInit, { rejectUnauthorized: false });
+        return nodeFetch(parsed, { ...init, redirect: init.redirect ?? "error" }, { rejectUnauthorized: false });
       }
       try {
-        await bunPeerCertificateDer(parsed.hostname, defaultPort(parsed), originOf(parsed), undefined, init.signal);
+        await bunPeerCertificateDer(parsed.hostname, defaultPort(parsed), originOf(parsed), undefined, restInit.signal);
       } catch (error) {
-        if (init.signal?.aborted) throw init.signal.reason;
+        if (restInit.signal?.aborted) throw restInit.signal.reason;
         if (error instanceof PeerTlsPinError || error instanceof PeerTimeoutError) throw error;
         throw new PeerTlsConnectionError(parsed.origin, error);
       }
       const timeout = new AbortController();
-      const timer = setTimeout(() => timeout.abort(new PeerTimeoutError("response")), responseTimeoutMs);
+      const timer = setTimeout(() => timeout.abort(new PeerTimeoutError("response")), effectiveResponseTimeoutMs(init));
       try {
         return await fetch(parsed, {
           ...probeInit,
-          signal: AbortSignal.any([timeout.signal, ...(init.signal ? [init.signal] : [])]),
+          signal: AbortSignal.any([timeout.signal, ...(restInit.signal ? [restInit.signal] : [])]),
           tls: { rejectUnauthorized: false, checkServerIdentity: () => undefined, ecdhCurve: meshTlsEcdhCurve() } as BunFetchRequestInit["tls"],
         } satisfies BunFetchRequestInit);
       } catch (error) {
-        if (init.signal?.aborted) throw init.signal.reason;
+        if (restInit.signal?.aborted) throw restInit.signal.reason;
         if (timeout.signal.aborted) throw timeout.signal.reason;
         throw new PeerTransportError(`node card transport to ${parsed.origin} failed`, { cause: error });
       } finally { clearTimeout(timer); }

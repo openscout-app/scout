@@ -85,7 +85,7 @@ test("peer mirror indexes follow delivery status and replacement flight identiti
 test("peer forward candidates rotate past a 500-delivery leased prefix without scanning terminal history", async () => {
   const { journal, path } = await journalFixture();
   const deliveries = Array.from({ length: 1205 }, (_, index) => ({
-    ...pair(index).delivery, status: index < 600 ? "completed" : "accepted",
+    ...pair(index).delivery, status: index < 300 ? "pending" : index < 600 ? "completed" : "accepted",
     ...(index < 1100 ? { leaseOwner: "other", leaseExpiresAt: 999_999 } : {}),
   } as DeliveryIntent));
   await journal.appendEntries({ kind: "deliveries.record", deliveries });

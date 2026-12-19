@@ -1111,4 +1111,26 @@ describe("createSessionRadarRead and HTTP router mounts", () => {
     expect(second.status).toBe(200);
     expect(calls).toBe(2);
   });
+
+  test("reports a Codex turn that ended with an error as errored", async () => {
+    const transcriptPath = writeJsonl([
+      { type: "session_meta", payload: { id: "failed-id", cwd: root }, timestamp: "2026-06-15T12:00:00Z" },
+      { type: "event_msg", payload: { type: "user_message", message: "Draft the overview" }, timestamp: "2026-06-15T12:00:01Z" },
+      {
+        type: "event_msg",
+        payload: { type: "task_complete", last_agent_message: null, error: { message: "Model is not supported." } },
+        timestamp: "2026-06-15T12:00:02Z",
+      },
+    ]);
+    const read = createSessionBriefRead({
+      nodeId: "node-1",
+      now: () => BASE_NOW_MS,
+      readEndpoints: () => ({}),
+      readCache: () => makeCache([transcriptEntry({ source: "codex", sessionId: "failed-id", transcriptPath })]),
+      readWorkspaceFootprint: async () => STUB_WORKSPACE,
+    });
+    const brief = (await read(new URL("http://local/v1/observed-sessions/brief?ref=failed-id"))).body as ObservedSessionBrief;
+    expect(brief.activity.state).toBe("errored");
+    expect(JSON.stringify(brief)).toContain("Model is not supported.");
+  });
 });

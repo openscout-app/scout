@@ -11,6 +11,7 @@ import {
   type EventInventoryAdapter,
   type SemanticEventKind,
 } from "../event-inventory.js";
+import { codexTaskCompleteError } from "./turn-error.js";
 import { isScoutPairingPath, scoutPairingAdapterRoot } from "../../scout-state-paths.js";
 
 const CODEX_ADAPTER_ID = "codex";
@@ -112,6 +113,8 @@ function semanticForCodexPayloadType(payloadType: string | undefined): SemanticE
     case "thread_name_updated":
     case "turn_aborted":
       return "metadata";
+    case "error":
+      return "error";
     default:
       return payloadType ? "metadata" : "unknown";
   }
@@ -215,6 +218,10 @@ function extractFromCodexJsonl(record: Record<string, unknown>): AdapterEventExt
       detail: payloadName ?? payloadType,
       rawSubtype: payloadType,
     }));
+    const turnError = payloadType === "task_complete" && payload ? codexTaskCompleteError(payload) : null;
+    if (turnError) {
+      entries.push(extraction("codex-jsonl", type, "error", { detail: turnError, rawSubtype: payloadType }));
+    }
     return entries;
   }
 

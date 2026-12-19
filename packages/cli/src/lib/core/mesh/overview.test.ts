@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import type { NodeDefinition } from "@openscout/protocol";
+import type { NodeDefinition, TrustedPeerRecord } from "@openscout/protocol";
 import type { MeshNodeStateReport } from "@openscout/runtime/mesh";
 import { loadScoutMeshOverview, renderScoutMeshOverviewLines } from "./overview.ts";
 import type { ScoutRecentDeps } from "./recent.ts";
@@ -67,6 +67,41 @@ describe("mesh overview", () => {
     expect(lines.at(-1)).toContain("Never ssh in");
   });
 
+  test("a machine with a key on hold says so once, with the commands, and asks are not blocked", async () => {
+    const box = { id: "box-node", meshId: "openscout", name: "box", brokerUrl: "http://box:43110" } as NodeDefinition;
+    const key = (keyId: string, fingerprint: string): TrustedPeerRecord => ({
+      keyId, publicKey: `public-${keyId}`, fingerprint, nodeId: box.id, label: "box", tier: "control", grantedVia: "sas", grantedAt: 1,
+    });
+    const inUse = key("1".repeat(64), "osc1:1111-1111");
+    const held = { ...key("0".repeat(64), "osc1:0000-0000"), hold: { at: 1, inUseKeyId: inUse.keyId, reason: "presented-other-key" as const } };
+    const overview = await loadScoutMeshOverview({}, {
+      timeoutMs: 50,
+      readLocal: async (path) => {
+        if (path === "/v1/node") return mini;
+        if (path === "/v1/mesh/nodes") return { [box.id]: box };
+        if (path === "/v1/mesh/node-state") return report(mini);
+        if (path === "/v1/trust/peers") return { peers: [inUse], held: [held] };
+        throw new Error(path);
+      },
+      peerFetch: async () => Response.json(report(box)),
+    });
+
+    const row = overview.machines.find((machine) => machine.host === "box")!;
+    if (row.reach !== "answering") throw new Error("box should answer");
+    expect(row.ask).toEqual({ status: "ready" });
+    expect(row.heldKeys).toEqual([{
+      keyId: held.keyId,
+      fingerprint: held.fingerprint,
+      inUseKeyId: inUse.keyId,
+      revoke: "scout mesh revoke osc1:0000-0000",
+      restore: "scout mesh restore osc1:0000-0000",
+    }]);
+    expect(overview.machines.find((machine) => machine.local)?.heldKeys).toBeUndefined();
+    expect(renderScoutMeshOverviewLines(overview)).toContain(
+      "box: quiet · one key works and is in use, the other (osc1:0000-0000) is on hold. Check it? `scout mesh revoke osc1:0000-0000` drops it; `scout mesh restore osc1:0000-0000` puts it back",
+    );
+  });
+
   test("an older peer without a project list says unknown, not empty", async () => {
     const overview = await loadScoutMeshOverview({ machine: "archie" }, deps({ "http://archie:43110": report(archie) }));
     const row = overview.machines[0]!;
@@ -94,5 +129,101 @@ describe("mesh overview", () => {
     if (row.reach !== "answering") throw new Error("archie should answer");
     expect(row.activity.working).toBe(3);
     expect(renderScoutMeshOverviewLines(overview)[0]).toBe("archie: 3 working · 2 live sessions");
+  });
+
+  test("resolves derived host labels like laptop-local and avoids dormant duplicate collisions", async () => {
+    const now = Date.now();
+    const laptop = {
+      id: "laptop-local-openscout",
+      meshId: "openscout",
+      name: "laptop.local",
+      hostName: "laptop.local",
+      brokerUrl: "http://laptop.test:43110",
+      lastSeenAt: now - 1_000,
+    } as NodeDefinition;
+    const liveDesktop = {
+      id: "desktop-openscout",
+      meshId: "openscout",
+      name: "desktop",
+      hostName: "desktop.local",
+      brokerUrl: "http://desktop.test:43110",
+      lastSeenAt: now - 1_000,
+    } as NodeDefinition;
+    const dormantDesktop = {
+      id: "desktop-local-openscout",
+      meshId: "openscout",
+      name: "desktop",
+      hostName: "desktop.local",
+      brokerUrl: "http://desktop-old.test:43110",
+      lastSeenAt: now - 75 * 24 * 60 * 60 * 1000,
+    } as NodeDefinition;
+
+    const customDeps: ScoutRecentDeps = {
+      timeoutMs: 50,
+      readLocal: async (path) => {
+        if (path === "/v1/node") return mini;
+        if (path === "/v1/mesh/nodes") {
+          return {
+            [laptop.id]: laptop,
+            [liveDesktop.id]: liveDesktop,
+            [dormantDesktop.id]: dormantDesktop,
+          };
+        }
+        if (path === "/v1/mesh/node-state") return report(mini);
+        throw new Error(path);
+      },
+      peerFetch: async (url) => {
+        if (url === "http://laptop.test:43110") return Response.json(report(laptop));
+        if (url === "http://desktop.test:43110") return Response.json(report(liveDesktop));
+        throw new Error(`unexpected peer probe: ${url}`);
+      },
+    };
+
+    const laptopOverview = await loadScoutMeshOverview({ machine: "laptop-local", askCheck: false }, customDeps);
+    expect(laptopOverview.machines.map((m) => [m.host, m.nodeId, m.reach])).toEqual([
+      ["laptop-local", laptop.id, "answering"],
+    ]);
+
+    const desktopOverview = await loadScoutMeshOverview({ machine: "desktop", askCheck: false }, customDeps);
+    expect(desktopOverview.machines.map((m) => [m.host, m.nodeId, m.reach])).toEqual([
+      ["desktop", liveDesktop.id, "answering"],
+    ]);
+  });
+
+  test("requireUnique and skipStale avoid probing unmatched, ambiguous, or stale peers", async () => {
+    const peerProbes: string[] = [];
+    const localReads: string[] = [];
+    const now = Date.now();
+    const nodeA = { id: "alpha-openscout", name: "alpha-box", hostName: "alpha-box.local", brokerUrl: "http://alpha.test:43110", lastSeenAt: now } as NodeDefinition;
+    const nodeB = { id: "beta-openscout", name: "beta-box", hostName: "beta-box.local", brokerUrl: "http://beta.test:43110", lastSeenAt: now } as NodeDefinition;
+    const staleVm = { id: "scout-vm-openscout", name: "scout-vm", hostName: "scout-vm", brokerUrl: "http://stale.test:43110", lastSeenAt: now - 5 * 24 * 60 * 60 * 1000 } as NodeDefinition;
+    const uniqueDeps: ScoutRecentDeps = {
+      timeoutMs: 50,
+      readLocal: async (path) => {
+        localReads.push(path);
+        if (path === "/v1/node") return nodeA;
+        if (path === "/v1/mesh/nodes") return { [nodeA.id]: nodeA, [nodeB.id]: nodeB, [staleVm.id]: staleVm };
+        if (path === "/v1/mesh/node-state") return report(nodeA);
+        throw new Error(`unexpected local read: ${path}`);
+      },
+      peerFetch: async (url) => {
+        peerProbes.push(url);
+        return Response.json(report(nodeB));
+      },
+    };
+
+    const ambiguous = await loadScoutMeshOverview({ machine: "box", requireUnique: true, skipStale: true }, uniqueDeps);
+    expect(ambiguous.machines).toEqual([]);
+    expect(peerProbes).toEqual([]);
+    expect(localReads).not.toContain("/v1/trust/peers");
+
+    const unmatched = await loadScoutMeshOverview({ machine: "nonexistent", requireUnique: true, skipStale: true }, uniqueDeps);
+    expect(unmatched.machines).toEqual([]);
+    expect(peerProbes).toEqual([]);
+
+    const staleHit = await loadScoutMeshOverview({ machine: "scout", requireUnique: true, skipStale: true }, uniqueDeps);
+    expect(staleHit.machines).toHaveLength(1);
+    expect(staleHit.machines[0]?.reach).toBe("no_answer");
+    expect(peerProbes).toEqual([]);
   });
 });

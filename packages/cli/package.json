@@ -1,8 +1,8 @@
 {
   "name": "@openscout/scout",
-  "version": "0.10.2",
+  "version": "0.10.4",
   "mcpName": "io.github.openscout-app/scout",
-  "description": "Coordinate Claude Code, Codex, Cursor, OpenCode, Kimi, Grok, Pi, and Devin agents with local-first messaging, task orchestration, and MCP.",
+  "description": "A local-first runtime for coding agents. Coordinate Claude Code, Codex, Cursor and more across projects and machines from your terminal or through MCP.",
   "keywords": [
     "openscout",
     "ai-agents",

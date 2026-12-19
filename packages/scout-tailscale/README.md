@@ -113,10 +113,10 @@ node nor creates a Scout grant. No hosted payload or bootstrap fallback occurs.
 
 ## Hosted profile mode
 
-For this separate mode, the owner needs Scout running on the destination Mac and a published
+For this separate mode, the owner needs Scout running on the destination host and a published
 `oscout.net` profile with assistant requests enabled. Replace `<owner>` with
 that profile's handle. The owner approves the matching code and permitted
-agent IDs on that Mac; Tailscale reachability alone does not grant access.
+agent IDs on that host; Tailscale reachability alone does not grant access.
 
 ```sh
 scout-tailscale connect --owner "https://oscout.net/<owner>"
@@ -138,9 +138,9 @@ Reinstalling the client, replacing its key, or logging into the hosted gateway
 does not restore that destination. A completed `ask` reply is the final setup
 check; successful connection and discovery do not prove execution.
 
-**Machines.** Each Mac grants access on its own. Run `connect --owner` again
+**Machines.** Each host grants access on its own. Run `connect --owner` again
 to request another machine; the owner picks it by approving in Scout on that
-Mac. Then:
+host. Then:
 
 ```sh
 scout-tailscale machines          # every approved machine: availability, agents, tailnet status

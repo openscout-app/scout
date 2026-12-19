@@ -25,6 +25,7 @@ import {
   type Row,
   type Tone,
 } from "./card.ts";
+import { briefActionRows } from "./brief-actions.ts";
 import { harnessKey, harnessName } from "./ui-kit.ts";
 
 type Activity = { state?: string; lastActivityAt?: number | null; ageSeconds?: number | null };
@@ -57,7 +58,7 @@ type Brief = {
   workspace?: { repoName?: string | null; branch?: string | null; changedCount?: number; dirtyFiles?: string[] };
   goal?: string | null;
   latestIntent?: string | null;
-  recentActions?: Array<{ tool?: string; target?: string | null; status?: string; at?: number | null }>;
+  recentActions?: unknown[];
   blockers?: string[];
 };
 
@@ -79,7 +80,7 @@ const SWEEP_META_KEY = "openscout/sweep";
 type View =
   | { kind: "loading"; what: "radar" | "session" | "hosts" }
   | { kind: "radar"; scope: string; at: number; fleet: boolean; sessions: Session[]; nodeId: string | null; total: number; sweep: Sweep | null; gaps: string[] }
-  | { kind: "session"; brief: Brief; host: string | null; fromRadar: boolean }
+  | { kind: "session"; brief: Brief; ref: string | null; host: string | null; fromRadar: boolean; stale?: boolean }
   | { kind: "hosts"; machines: Machine[]; at: number }
   | { kind: "error"; what: "radar" | "session" | "hosts"; text: string; down: boolean };
 
@@ -234,7 +235,7 @@ function hydrate(result: CallToolResult): void {
   if (Array.isArray(sc.machines) && !Array.isArray(sc.sessions) && !Array.isArray(sc.workingNow)) {
     view = { kind: "hosts", machines: sc.machines, at: Date.now() };
   } else if (sc.schema === "scout.session-brief/v1" || ("workspace" in sc && "recentActions" in sc)) {
-    view = { kind: "session", brief: sc as Brief, host: str(input.on), fromRadar: false };
+    view = { kind: "session", brief: sc as Brief, ref: exactRef(sc, null) ?? str(input.ref), host: str(input.on), fromRadar: false };
   } else {
     view = fromRadar(sc, result);
     radar = view.kind === "radar" ? view : radar;
@@ -265,6 +266,11 @@ async function peek(): Promise<void> {
     await card.say(`Peek at Scout session ${ref}${host ? ` on ${host}` : ""}.`);
     return;
   }
+  await readBrief(ref, host, true);
+}
+
+async function readBrief(ref: string, host: string | null, fromRadar: boolean): Promise<void> {
+  const previous = view.kind === "session" ? view : null;
   busy = true;
   view = { kind: "loading", what: "session" };
   card.render();
@@ -272,15 +278,16 @@ async function peek(): Promise<void> {
     const result = await card.call({ name: "scout_session_peek", arguments: { ref, ...(host ? { on: host } : {}) } });
     busy = false;
     const sc = result.structuredContent as Record<string, unknown> | undefined;
-    if (result.isError || !sc || sc.ok === false) {
+    if (result.isError || !sc || sc.ok === false || !Array.isArray(sc.recentActions)) {
       view = { kind: "error", what: "session", text: firstSentence(resultText(result) || String(sc?.detail ?? "")) || "Scout could not read this session.", down: runtimeUnavailable(result) };
     } else {
-      view = { kind: "session", brief: sc as Brief, host, fromRadar: true };
+      view = { kind: "session", brief: sc as Brief, ref, host, fromRadar };
     }
   } catch {
     busy = false;
     view = { kind: "error", what: "session", text: "Scout could not read this session.", down: false };
   }
+  if (previous && view.kind === "error") view = { ...previous, stale: true };
   card.render();
 }
 
@@ -370,19 +377,24 @@ function drawSession(v: Extract<View, { kind: "session" }>): string {
     ["Files", typeof b.workspace?.changedCount === "number" && b.workspace.changedCount > 0 ? `${b.workspace.changedCount} changed` : null],
   ];
   const kv = facts.filter(([, value]) => value).map(([key, value]) => `<dt>${esc(key)}</dt><dd>${esc(value)}</dd>`).join("");
-  const steps = (b.recentActions ?? []).slice(-3).reverse().map((step): Row => ({
-    tone: step.status === "failed" ? "bad" : step.status === "running" ? "work" : "done",
-    title: [str(step.tool), str(step.target)].filter(Boolean).join(" ") || "Step",
+  const steps = briefActionRows(b.recentActions ?? []).slice(-3).reverse().map((step): Row => ({
+    tone: step.status === "failed" ? "bad" : step.status === "running" ? "idle" : "done",
+    title: step.text + (step.count > 1 ? ` ×${step.count}` : ""),
+    meta: [step.detailed && step.tool, step.status],
     age: typeof step.at === "number" ? age(step.at) : "",
   }));
+  const ref = v.ref;
   const state = b.activity?.state === "waiting_for_approval" ? "waiting" : str(b.activity?.state);
   const body = `<div class="c-title">${esc(str(b.title) ?? str(b.goal)?.slice(0, 90) ?? "Session")}</div>`
     + (kv ? `<dl class="c-kv">${kv}</dl>` : "")
     + (steps.length ? group("Last steps") + rows(steps) : "");
   return header("Session", [harness, where].filter(Boolean).join(" · "), [state, ageOf(b.activity)].filter(Boolean).join(" · "))
     + body
-    + card.footer(null, [
+    + card.footer(v.stale ? "Refresh failed. Showing the previous brief." : null, [
       v.fromRadar && radar ? { id: "back", label: "Back", run: () => { view = radar!; card.render(); } } : null,
+      ref && card.can("tools")
+        ? { id: "refresh", label: "Refresh", run: () => readBrief(ref, v.host, v.fromRadar) }
+        : null,
       openAction("Open session", sessionPath(b.identity, v.host)),
     ]);
 }

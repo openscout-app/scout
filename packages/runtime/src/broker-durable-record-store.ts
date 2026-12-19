@@ -838,7 +838,7 @@ export class BrokerDurableRecordStore {
       assertExplicitReplyAdmission(message, durableReplyFlight ? { ...replySnapshot,
         flights: { ...replySnapshot.flights, [durableReplyFlight.id]: durableReplyFlight } } : replySnapshot, this.options.completionFlight);
       const taskEntries: BrokerJournalEntry[] = [];
-      const followup = message.metadata?.taskFollowup as { invocationId?: string; cancel?: boolean; flightId?: string; requesterSession?: FollowupSession } | undefined;
+      const followup = message.metadata?.taskFollowup as { invocationId?: string; cancel?: boolean; steer?: boolean; flightId?: string; requesterSession?: FollowupSession } | undefined;
       if (followup?.invocationId) {
         const task = this.options.completionInvocation?.(followup.invocationId) ?? replySnapshot.invocations[followup.invocationId];
         const current = this.options.completionCurrentFlight?.(followup.invocationId) ?? this.options.runtime.flightForInvocation?.(followup.invocationId);
@@ -853,7 +853,7 @@ export class BrokerDurableRecordStore {
         if ((!followup.cancel && (taskTerminal(flight) || flight.metadata?.taskFinalReplyMessageId)) || (followup.cancel && flight.state !== "cancelled")) throw finishedTaskError(task.id);
         // Choose delivery under the writer, not from the sender's possibly queued
         // observation: startup may already have passed the prompt snapshot.
-        if (!followup.cancel) message = { ...message,
+        if (!followup.cancel && !followup.steer) message = { ...message,
           audience: followupAudience(task, flight),
           metadata: { ...message.metadata,
             targetSessionId: flightSessionTrace(flight).at(-1)?.sessionId ?? task.execution?.targetSessionId } };
