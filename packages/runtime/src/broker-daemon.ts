@@ -1017,7 +1017,7 @@ const trustEnrollmentService = new TrustEnrollmentService({
   publicKey: nodeIdentity.publicKey,
   nodeId,
   fingerprint: nodeIdentityFingerprint,
-});
+}, undefined, change => operatorAttentionService.notifyMeshEnrollment(change));
 const trustEndpointRateLimiter = new TrustEndpointRateLimiter();
 function scopedAccessAvailable(): boolean {
   if (!meshAccessStore || !localAdminKey || effectiveGateMode() !== "enforce") return false;
@@ -4154,6 +4154,7 @@ function agentDisplayNameFor(actorId: string): string | undefined {
 }
 
 const operatorAttentionService = new BrokerOperatorAttentionService({
+  publishEphemeralEvent: publishEphemeralRuntimeEvent,
   permissionAlertState: (id) => permissionService.alertState(id),
   nodeId,
   systemActorId: systemActor.id,

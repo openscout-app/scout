@@ -2,6 +2,7 @@ import {
   nativeActorName,
   type AgentNotificationView,
   type ConversationDefinition,
+  type ControlEvent,
   type MessageRecord,
   type ScoutOperatorSignal,
 } from "@openscout/protocol";
@@ -19,6 +20,26 @@ import type {
   MobilePushAlert,
   MobilePushBroadcastResult,
 } from "./mobile-push.js";
+import type { EnrollmentAttentionChange, EnrollmentSessionSummary } from "./mesh-trust-enrollment.js";
+
+// Local Hub only. Trust enrollment has no access-network ID or requester-selected tier.
+// Keep SAS words on the dedicated verification surface, never in a notification.
+export function meshEnrollmentAttention(meshId: string, sessions: EnrollmentSessionSummary[]) {
+  return sessions.filter(session => session.state === "ready").map(session => ({
+    kind: "mesh.enrollment",
+    meshId,
+    enrollmentId: session.id,
+    remoteCard: session.remoteCard,
+    createdAt: session.createdAt,
+    expiresAt: session.expiresAt,
+    tierChoices: ["observe", "control"],
+    action: {
+      kind: "verify-sas",
+      sessionsPath: "/v1/trust/enroll/sessions",
+      label: "Compare all six SAS words on both hosts before choosing a trust tier.",
+    },
+  }));
+}
 
 export type OperatorDeliveryIssueKind = "unassigned_scout" | "rejected" | "unavailable";
 
@@ -125,6 +146,7 @@ export type MeshKeyHeldInput = {
 };
 
 export type BrokerOperatorAttentionServiceOptions = {
+  publishEphemeralEvent?: (event: ControlEvent) => void;
   permissionAlertState?: (id: string) => PermissionAlertState;
   nodeId: string;
   systemActorId: string;
@@ -170,6 +192,23 @@ export class BrokerOperatorAttentionService {
 
   reportPermissionDesktop(report: PermissionDesktopReport): void {
     this.permissionAlerts.report(report);
+  }
+
+  // Live invalidation only: subscribers reconcile against the local Hub on reconnect.
+  notifyMeshEnrollment(change: EnrollmentAttentionChange): void {
+    const at = this.options.now?.() ?? Date.now();
+    try {
+      this.options.publishEphemeralEvent?.({
+        id: this.options.createId("msig"),
+        kind: "mobile.signal",
+        ts: at,
+        actorId: this.options.operatorActorId,
+        nodeId: this.options.nodeId,
+        payload: { signal: `mesh.enrollment.${change.state}`, requestId: change.enrollmentId, at },
+      });
+    } catch (error) {
+      this.options.warn?.(`[openscout-runtime] enrollment notification failed: ${error}`);
+    }
   }
 
   queueDeliveryIssue(input: OperatorDeliveryIssueInput): void {

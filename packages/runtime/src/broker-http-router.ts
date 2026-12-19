@@ -11,6 +11,7 @@ import { brokerPrincipalAccess, PrincipalAccessError } from "./broker-principal-
 import { projectConnectionsSnapshot } from "./connections-projection.js";
 import { guestGrantStatus } from "./guest-access.js";
 import type { MeshBindState } from "./mesh-bind-controller.js";
+import { meshEnrollmentAttention } from "./broker-operator-attention-service.js";
 import { applyPrincipalPolicy, computerPolicyPreview, principalPolicyChange, principalPolicyPreview, hubChange, hubObject, notificationPatch, OperatorHubStore } from "./operator-hub.js";
 import { applyComputerPolicyChange, evaluateComputerPolicy, evaluatePrincipalAccess, normalizeComputerPolicyAgent, parseComputerPolicyCapability, parseComputerPolicyChange, parsePrincipalAccessTarget, parsePolicyPrincipal, projectFlightRecord, type FlightState, type HubChange, type HubProposal } from "@openscout/protocol";
 import { TRUSTED_PEER_PQ_KEY_METADATA, trustedPeerPqSigningKey } from "./mesh-peer-auth.js";
@@ -1291,7 +1292,9 @@ export function createBrokerHttpRouter(
       const share = config.share.filter(peerKeyId => peerKeyId !== keyId);
       if (share.length !== config.share.length) approvals.write({ ...config, share });
     }
-    return meshTrust?.peers?.revokeTrustedPeer(keyId, Date.now()) ?? false;
+    const revoked = meshTrust?.peers?.revokeTrustedPeer(keyId, Date.now()) ?? false;
+    if (revoked) meshTrust?.enrollment.rejectForPeer(keyId);
+    return revoked;
   };
   const routeRequest = async function(request: RuntimeHttpRequestLike, response: RuntimeHttpResponseLike): Promise<void> {
   const method = request.method ?? "GET";
@@ -1431,13 +1434,14 @@ export function createBrokerHttpRouter(
           .then(([hooks, lifecycle]) => ({ hooks, lifecycle, lifecycleErrors: lifecycleErrors() }))
           .catch(() => ({ error: "hook_health_unavailable" })) : null;
         const { prefs, proposals } = store.read();
+        const routing = await brokerService.readNotificationRouting?.().catch(() => null) ?? null;
+        const attention = meshEnrollmentAttention(meshId, meshTrust?.enrollment.list() ?? []);
         json(response, 200, {
-          notifications: { prefs, routing: await brokerService.readNotificationRouting?.().catch(() => null) ?? null },
+          notifications: { prefs, routing, attention },
           hooks: hookHealth,
           hosts: {
             localNodeId: nodeId, known: Object.keys(runtime.snapshot().nodes).length, trusted: peers(),
-            enrollments: meshTrust?.enrollment.list().filter(entry => entry.state === "ready")
-              .map(({ id, remoteCard, expiresAt }) => ({ id, remoteCard, expiresAt })) ?? [],
+            enrollments: attention.map(({ enrollmentId: id, remoteCard, expiresAt }) => ({ id, remoteCard, expiresAt })),
           },
           accessRules: permissionRulesView(loadContinuationPolicy(policyPath), policyPath),
           principalPolicies: store.policies(),
