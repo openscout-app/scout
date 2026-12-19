@@ -55,6 +55,9 @@
     "postpack": "node ../../scripts/restore-publish-manifest.mjs .",
     "postpublish": "node ../../scripts/restore-publish-manifest.mjs ."
   },
+  "dependencies": {
+    "zod": "4.4.3"
+  },
   "devDependencies": {
     "typescript": "^5"
   }

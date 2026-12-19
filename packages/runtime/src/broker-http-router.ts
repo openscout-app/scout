@@ -72,6 +72,7 @@ import { extractTraceContextFromHeaders, withTraceSpan } from "./trace-context.j
 import { handleAttachmentRoute, executeHostAttachmentRead, ATTACHMENT_READ_PATH, type AttachmentHttpDeps } from "./broker-attachments-http.js";
 import { createSessionMaterialsRead } from "./broker-session-materials-read.js";
 import { createSessionBriefRead, createSessionRadarRead, type SessionBriefReadDeps } from "./broker-session-brief-read.js";
+import { createNormalizedSessionRead, createSessionRawSliceRead } from "./broker-session-normalized-read.js";
 import { createBrokerBriefRead, queryExactOwnedFlights } from "./broker-brief-read.js";
 import { searchBrokerAgents } from "./broker-agent-search.js";
 import { createBrokerRoleStageRoutes } from "./broker-role-stage-routes.js";
@@ -984,6 +985,8 @@ export function createBrokerHttpRouter(
   };
   const readSessionBrief = createSessionBriefRead(sessionBriefDeps);
   const readSessionRadar = createSessionRadarRead(sessionBriefDeps);
+  const readNormalizedSession = createNormalizedSessionRead(sessionBriefDeps);
+  const readSessionRawSlice = createSessionRawSliceRead(sessionBriefDeps);
   const readBrokerBrief = createBrokerBriefRead({
     nodeId,
     readNode: () => brokerService.readNode(),
@@ -5366,10 +5369,7 @@ export function createBrokerHttpRouter(
     const result = await readSessionBrief(url); json(response, result.status, result.body); return;
   }
 
-  // `execute`: Scout's one generic action verb. `GET` lists the operations;
-  // `POST { op, args?, dryRun?, requestId?, requesterId? }` runs one. Local
-  // callers only, like the brief: no remote, guest, scoped, peer or browser.
-  const executeCallerRefused = (): boolean => {
+  const localCallerRefused = (): boolean => {
     const tc = request.transportContext;
     return !tc
       || tc.transport === "remote"
@@ -5381,13 +5381,27 @@ export function createBrokerHttpRouter(
       || request.headers["x-forwarded-for"] !== undefined
       || request.headers["origin"] !== undefined;
   };
+  // Normalized sessions and their raw slices stay on this machine: no mesh variant.
+  if (method === "GET" && url.pathname === "/v1/observed-sessions/normalized") {
+    if (localCallerRefused()) { json(response, 403, { error: "forbidden" }); return; }
+    const result = await readNormalizedSession(url); json(response, result.status, result.body); return;
+  }
+
+  if (method === "GET" && url.pathname === "/v1/observed-sessions/raw") {
+    if (localCallerRefused()) { json(response, 403, { error: "forbidden" }); return; }
+    const result = await readSessionRawSlice(url); json(response, result.status, result.body); return;
+  }
+
+  // `execute`: Scout's one generic action verb. `GET` lists the operations;
+  // `POST { op, args?, dryRun?, requestId?, requesterId? }` runs one. Local
+  // callers only, like the brief: no remote, guest, scoped, peer or browser.
   if (method === "GET" && url.pathname === "/v1/execute") {
-    if (executeCallerRefused()) { json(response, 403, { error: "forbidden" }); return; }
+    if (localCallerRefused()) { json(response, 403, { error: "forbidden" }); return; }
     json(response, 200, executeRegistry.catalog());
     return;
   }
   if (method === "POST" && url.pathname === "/v1/execute") {
-    if (executeCallerRefused()) { json(response, 403, { error: "forbidden" }); return; }
+    if (localCallerRefused()) { json(response, 403, { error: "forbidden" }); return; }
     try {
       const body = await readRequestBody<Record<string, unknown>>(request, { maxBytes: 64 * 1024 });
       const { requesterId, ...rest } = (body && typeof body === "object" && !Array.isArray(body) ? body : {}) as Record<string, unknown>;

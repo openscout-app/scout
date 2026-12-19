@@ -11,7 +11,7 @@ import { defaultScoutContextDirectory, type ScoutCommandContext } from "../conte
 import { ScoutCliError } from "../errors.ts";
 import { INTERPRET_HELP, INTERPRET_USAGE, writeFacts, type Interpreter, type InterpretTarget } from "../interpret.ts";
 import { parsePeekCommandOptions } from "../options.ts";
-import { readObservedSessionBrief, type ReadObservedSessionBriefOptions } from "../runtime-read.ts";
+import { normalizeObservedSessionBriefOptions, readObservedSessionBrief, type ReadObservedSessionBriefOptions } from "../runtime-read.ts";
 import { formatCompactAgeSeconds } from "./radar.ts";
 
 export const PEEK_WATCH_INTERVAL_MS = 2_000;
@@ -75,7 +75,15 @@ function formatActionLine(action: ObservedSessionActionSummary): string {
   return `  [${statusLabel}] ${action.tool}${target}`;
 }
 
-export function renderObservedSessionBrief(brief: ObservedSessionBrief): string {
+/**
+ * Render the brief as plain text. `transcriptHint` adds the command that shows
+ * the full recent transcript; pass it only when the session is on this machine,
+ * because `scout tail` reads the local firehose.
+ */
+export function renderObservedSessionBrief(
+  brief: ObservedSessionBrief,
+  options: { transcriptHint?: boolean } = {},
+): string {
   const agentLinks = brief.links
     .filter((link) => link.kind === "agent")
     .map((link) => link.id)
@@ -130,6 +138,10 @@ export function renderObservedSessionBrief(brief: ObservedSessionBrief): string 
     for (const blocker of shownBlockers) {
       lines.push(`  ! ${oneLine(blocker, 120)}`);
     }
+  }
+
+  if (options.transcriptHint && /^[A-Za-z0-9._:-]+$/u.test(brief.identity.nativeSessionId)) {
+    lines.push(`more:     scout tail --session ${brief.identity.nativeSessionId} --transcripts --once`);
   }
 
   return lines.join("\n");
@@ -279,7 +291,9 @@ export async function runPeekCommand(
 
   const writeBrief = (brief: ObservedSessionBrief) => writeFacts(context, {
     facts: brief,
-    render: renderObservedSessionBrief,
+    render: (facts: ObservedSessionBrief) => renderObservedSessionBrief(facts, {
+      transcriptHint: !options.on && !normalizeObservedSessionBriefOptions(options).nodeId,
+    }),
     json: options.json,
     options,
     subject: "Scout session brief",
