@@ -35,7 +35,15 @@ import { redactSessionText } from "./session-text-redaction.js";
 import { detectEndOfTurnAsk, formatEndOfTurnAsk, type EndOfTurnAsk } from "./session-turn-ask.js";
 import { getCachedTailDiscovery } from "./tail/index.js";
 import { CodexSource } from "./tail/codex-source.js";
+import { modelFromTailRaw } from "./tail/session-model.js";
 import type { DiscoveredTranscript } from "./tail/types.js";
+import {
+  expandSearchText,
+  extractSessionAttribution,
+  tokenizeQueryTerms,
+  type SessionAttributionRecord,
+  type SessionAttributionStore,
+} from "./attribution/index.js";
 
 export const SESSION_BRIEF_FULL_READ_MAX_BYTES = 512 * 1024;
 export const SESSION_BRIEF_HEAD_READ_BYTES = 64 * 1024;
@@ -63,6 +71,8 @@ export type SessionBriefReadDeps = ObservedSessionReadDeps & {
   now?: () => number;
   onActivity?: (harness: string, sessionId: string, state: string) => void;
   readWorkspaceFootprint?: (cwd: string | null) => Promise<ObservedSessionWorkspaceFootprint>;
+  /** Optional persistent local swarm attribution store (cached incremental brief + FTS5). */
+  attributionStore?: SessionAttributionStore | null;
 };
 
 export class SessionBriefError extends Error {
@@ -738,6 +748,7 @@ export type ProjectedBriefBlocker = {
 
 export type ProjectedTranscript = {
   cwd: string | null;
+  model: string | null;
   goal: string | null;
   latestIntent: string | null;
   recentActions: ObservedSessionActionSummary[];
@@ -947,6 +958,18 @@ export function projectTranscriptBrief(input: {
     : headIdentity;
 
   const cwd = fallbackCwd ?? headIdentity.firstCwd ?? tailIdentity.firstCwd ?? null;
+  let modelRaw: string | null = transcript.model?.trim() || null;
+  for (const { record } of headLines) {
+    const named = modelFromTailRaw(record);
+    if (named) modelRaw = named;
+  }
+  if (window.headTailTruncated) {
+    for (const { record } of tailLines) {
+      const named = modelFromTailRaw(record);
+      if (named) modelRaw = named;
+    }
+  }
+  const model = redactAndClip(modelRaw, OBSERVED_SESSION_BRIEF_LIMITS.modelChars);
   const touchedMap = new Map<string, ObservedSessionMaterialFile>();
   const goal = extractHeadGoalAndTouches(
     headLines,
@@ -1460,6 +1483,7 @@ export function projectTranscriptBrief(input: {
 
   return {
     cwd,
+    model,
     goal,
     latestIntent: redactAndClip(latestIntentRaw, OBSERVED_SESSION_BRIEF_LIMITS.intentChars),
     recentActions,
@@ -1619,6 +1643,7 @@ export function createSessionBriefRead(deps: SessionBriefReadDeps) {
         links: row.links,
         title: redactAndClip(row.title, OBSERVED_SESSION_BRIEF_LIMITS.intentChars),
         cwd: projected.cwd,
+        ...(projected.model ? { model: projected.model } : {}),
         activity: projected.activity,
         workspace,
         goal: projected.goal,
@@ -1658,6 +1683,7 @@ function matchesProjectFilter(
   cwd: string | null,
   workspace: ObservedSessionWorkspaceFootprint,
   transcriptProject: string | undefined,
+  touchedRepos: readonly string[] = [],
 ): boolean {
   const trimmed = projectFilter.trim();
   if (!trimmed) return true;
@@ -1671,6 +1697,8 @@ function matchesProjectFilter(
     if (workspace.repoRoot && (isWithinOrEqualPath(workspace.repoRoot, target) || isWithinOrEqualPath(target, workspace.repoRoot))) {
       return true;
     }
+    const targetBase = basename(target);
+    if (touchedRepos.some((repo) => repo === targetBase)) return true;
     return false;
   }
 
@@ -1678,10 +1706,102 @@ function matchesProjectFilter(
   if (workspace.repoName === normalized) return true;
   if (cwd && basename(cwd) === normalized) return true;
   if (transcriptProject === normalized) return true;
+  if (touchedRepos.some((repo) => repo === normalized)) return true;
   if (normalized.includes("/") && cwd && isAbsolute(cwd)) {
     return resolve(cwd).endsWith(`${sep}${normalized.split("/").join(sep)}`);
   }
   return false;
+}
+
+const RADAR_PROJECTION_CACHE_MAX = 512;
+
+type CachedRadarProjection = {
+  transcriptPath: string;
+  mtimeMs: number;
+  sizeBytes: number;
+  projected: ProjectedTranscript;
+};
+
+function scoreRadarQueryCandidate(
+  terms: readonly string[],
+  input: {
+    identity: ObservedSessionIdentity;
+    links: readonly { kind: string; id: string }[];
+    title: string | null;
+    model: string | null;
+    agentNickname: string | null;
+    parentSessionId: string | null;
+    cwd: string | null;
+    repoName: string | null;
+    branch: string | null;
+    goal: string | null;
+    latestIntent: string | null;
+    blockers: readonly string[];
+    touchedFiles: readonly ObservedSessionMaterialFile[];
+    attribution: SessionAttributionRecord | null;
+  },
+): number {
+  if (terms.length === 0) return 0;
+  const weightedFields: Array<[number, string]> = [
+    [
+      8,
+      expandSearchText([
+        input.identity.harness,
+        input.identity.nativeSessionId,
+        input.model,
+        input.agentNickname,
+        input.parentSessionId,
+        ...input.links.map((link) => link.id),
+      ]).toLowerCase(),
+    ],
+    [
+      6,
+      expandSearchText([
+        input.repoName,
+        input.branch,
+        input.cwd,
+        ...(input.attribution?.touchedRepos ?? []),
+      ]).toLowerCase(),
+    ],
+    [
+      5,
+      expandSearchText([
+        ...input.touchedFiles.map((file) => file.path),
+        ...(input.attribution?.touchedPaths.map((file) => file.path) ?? []),
+      ]).toLowerCase(),
+    ],
+    [
+      4,
+      expandSearchText([
+        input.title,
+        input.goal,
+        input.latestIntent,
+        ...input.blockers,
+      ]).toLowerCase(),
+    ],
+    [
+      2,
+      expandSearchText([
+        ...(input.attribution?.milestones.map((m) => m.text) ?? []),
+        ...(input.attribution?.commands ?? []),
+      ]).toLowerCase(),
+    ],
+  ];
+
+  let rawScore = 0;
+  const matchedTerms = new Set<string>();
+  for (const term of terms) {
+    for (const [weight, haystack] of weightedFields) {
+      if (haystack.includes(term)) {
+        rawScore += weight;
+        matchedTerms.add(term);
+      }
+    }
+  }
+  if (matchedTerms.size === 0) return 0;
+  // Require strong multi-term match when several terms are present, while rewarding full coverage.
+  const coverage = matchedTerms.size / terms.length;
+  return rawScore * (0.4 + 0.6 * coverage);
 }
 
 async function mapWithConcurrency<T, R>(
@@ -1736,18 +1856,22 @@ function collectRadarFiles(
 export function createSessionRadarRead(deps: SessionBriefReadDeps) {
   let active = 0;
   const inFlight = new Map<string, Promise<{ status: number; body: unknown }>>();
+  const projectionCache = new Map<string, CachedRadarProjection>();
+  const attributionCache = new Map<string, SessionAttributionRecord>();
   const readWorkspace = deps.readWorkspaceFootprint ?? readWorkspaceFootprint;
   const clock = deps.now ?? Date.now;
 
   return async (url: URL): Promise<{ status: number; body: unknown }> => {
     let limit: number;
     let rawProject: string | null;
+    let rawQuery: string | null;
+    let rawModel: string | null;
     let activeOnly: boolean;
     let effectiveMaxAgeSeconds: number | null;
     try {
       for (const key of url.searchParams.keys()) {
         if (
-          !["limit", "project", "activeOnly", "maxAgeSeconds", "all"].includes(key)
+          !["limit", "project", "activeOnly", "maxAgeSeconds", "all", "query", "model"].includes(key)
           || url.searchParams.getAll(key).length !== 1
         ) {
           throw new ObservedSessionReadError(400, "invalid_session_query");
@@ -1762,6 +1886,16 @@ export function createSessionRadarRead(deps: SessionBriefReadDeps) {
 
       rawProject = url.searchParams.get("project");
       if (rawProject !== null && !validParam(rawProject, 4096)) {
+        throw new ObservedSessionReadError(400, "invalid_session_query");
+      }
+
+      rawQuery = url.searchParams.get("query");
+      if (rawQuery !== null && !validParam(rawQuery, 300)) {
+        throw new ObservedSessionReadError(400, "invalid_session_query");
+      }
+
+      rawModel = url.searchParams.get("model");
+      if (rawModel !== null && !validParam(rawModel, OBSERVED_SESSION_BRIEF_LIMITS.modelChars)) {
         throw new ObservedSessionReadError(400, "invalid_session_query");
       }
 
@@ -1799,7 +1933,7 @@ export function createSessionRadarRead(deps: SessionBriefReadDeps) {
       return { status: 400, body: { error: "invalid_session_query" } };
     }
 
-    const queryKey = JSON.stringify([limit, rawProject, activeOnly, effectiveMaxAgeSeconds]);
+    const queryKey = JSON.stringify([limit, rawProject, rawQuery, rawModel, activeOnly, effectiveMaxAgeSeconds]);
     const existing = inFlight.get(queryKey);
     if (existing) {
       return existing;
@@ -1863,10 +1997,15 @@ export function createSessionRadarRead(deps: SessionBriefReadDeps) {
           return promise;
         };
 
+        const queryTerms = rawQuery ? tokenizeQueryTerms(rawQuery) : [];
+        const modelNeedle = rawModel ? rawModel.trim().toLowerCase() : null;
+        const needsAttribution = Boolean(deps.attributionStore || queryTerms.length > 0 || rawProject !== null);
+
         type PendingRadarCandidate = {
           row: (typeof candidates)[number];
           transcript: DiscoveredTranscript | undefined;
           cwd: string | null;
+          model: string | null;
           activity: ObservedSessionActivity;
           goal: string | null;
           latestIntent: string | null;
@@ -1874,11 +2013,15 @@ export function createSessionRadarRead(deps: SessionBriefReadDeps) {
           touchedFiles: ObservedSessionMaterialFile[];
           hasBlocker: boolean;
           workspace?: ObservedSessionWorkspaceFootprint;
+          attribution: SessionAttributionRecord | null;
+          queryScore: number;
         };
 
         const filteredCandidates = await mapWithConcurrency(candidates, RADAR_SCAN_CONCURRENCY, async (row): Promise<PendingRadarCandidate | null> => {
-          const transcript = transcriptByKey.get(observedSessionKey(row.identity));
+          const sessionKey = observedSessionKey(row.identity);
+          const transcript = transcriptByKey.get(sessionKey);
           let cwd = row.cwd;
+          let model: string | null = redactAndClip(transcript?.model, OBSERVED_SESSION_BRIEF_LIMITS.modelChars);
           let activity: ObservedSessionActivity = {
             state: "unknown",
             lastActivityAt: null,
@@ -1890,18 +2033,50 @@ export function createSessionRadarRead(deps: SessionBriefReadDeps) {
           let blockers: string[] = [];
           let touchedFiles: ObservedSessionMaterialFile[] = [];
           let hasBlocker = false;
+          let attribution: SessionAttributionRecord | null = null;
 
           if (transcript && !row.identityConflict && row.availability === "available") {
             try {
-              const window = await readBoundedTranscriptWindow(transcript.transcriptPath);
-              const projected = projectTranscriptBrief({
-                identity: row.identity,
-                transcript,
-                window,
-                fallbackCwd: row.cwd,
-                nowMs,
-              });
+              const fileStat = await stat(transcript.transcriptPath);
+              const cachedProj = projectionCache.get(sessionKey);
+              let projected: ProjectedTranscript;
+              if (
+                cachedProj
+                && cachedProj.transcriptPath === transcript.transcriptPath
+                && cachedProj.mtimeMs === Math.trunc(fileStat.mtimeMs)
+                && cachedProj.sizeBytes === fileStat.size
+                && !isRadarActiveState(cachedProj.projected.activity.state)
+              ) {
+                const lastActivityAt = cachedProj.projected.activity.lastActivityAt;
+                projected = {
+                  ...cachedProj.projected,
+                  activity: {
+                    ...cachedProj.projected.activity,
+                    ageSeconds: lastActivityAt !== null ? Math.max(0, Math.floor((nowMs - lastActivityAt) / 1_000)) : null,
+                  },
+                };
+              } else {
+                const window = await readBoundedTranscriptWindow(transcript.transcriptPath);
+                projected = projectTranscriptBrief({
+                  identity: row.identity,
+                  transcript,
+                  window,
+                  fallbackCwd: row.cwd,
+                  nowMs,
+                });
+                if (projectionCache.size >= RADAR_PROJECTION_CACHE_MAX) {
+                  const oldest = projectionCache.keys().next().value;
+                  if (oldest !== undefined) projectionCache.delete(oldest);
+                }
+                projectionCache.set(sessionKey, {
+                  transcriptPath: transcript.transcriptPath,
+                  mtimeMs: Math.trunc(fileStat.mtimeMs),
+                  sizeBytes: fileStat.size,
+                  projected,
+                });
+              }
               cwd = projected.cwd;
+              model = projected.model ?? model;
               activity = projected.activity;
               deps.onActivity?.(row.identity.harness, row.identity.nativeSessionId, activity.state);
               goal = projected.goal;
@@ -1921,17 +2096,82 @@ export function createSessionRadarRead(deps: SessionBriefReadDeps) {
           if (
             effectiveMaxAgeSeconds !== null
             && !isRadarActiveState(activity.state)
-            && !liveProcessKeys.has(observedSessionKey(row.identity))
+            && !liveProcessKeys.has(sessionKey)
             && (activity.ageSeconds === null || activity.ageSeconds > effectiveMaxAgeSeconds)
           ) {
             return null;
           }
+          if (modelNeedle && !(model ?? "").toLowerCase().includes(modelNeedle)) {
+            return null;
+          }
 
-          // Only resolve workspace footprints before ranking when project filtering requires it.
+          if (needsAttribution && transcript && !row.identityConflict && row.availability === "available") {
+            try {
+              const existingAttr = deps.attributionStore?.get(sessionKey) ?? attributionCache.get(sessionKey) ?? null;
+              const rawParent = transcript.parentSessionId?.trim() || null;
+              const parentSessionId = rawParent && rawParent !== row.identity.nativeSessionId ? rawParent : null;
+              const extracted = await extractSessionAttribution({
+                sessionKey,
+                nodeId: row.identity.nodeId,
+                harness: row.identity.harness,
+                nativeSessionId: row.identity.nativeSessionId,
+                transcriptPath: transcript.transcriptPath,
+                parentSessionId,
+                subagentId: transcript.subagentId?.trim() || null,
+                agentNickname: transcript.agentNickname ?? null,
+                title: row.title,
+                links: row.links,
+                cwd,
+                modelHint: model,
+                activityState: activity.state,
+                lastActivityAt: activity.lastActivityAt,
+                existing: existingAttr,
+                now: nowMs,
+              });
+              attribution = extracted.record;
+              if (attributionCache.size >= RADAR_PROJECTION_CACHE_MAX) {
+                const oldest = attributionCache.keys().next().value;
+                if (oldest !== undefined) attributionCache.delete(oldest);
+              }
+              attributionCache.set(sessionKey, attribution);
+              if (deps.attributionStore && extracted.mode !== "cache_hit") {
+                try { deps.attributionStore.upsert(attribution); } catch { /* Best-effort attribution sync. */ }
+              }
+            } catch {
+              // Best-effort attribution extraction; radar stays resilient.
+            }
+          }
+
+          // Only resolve workspace footprints before ranking when project or query filtering requires it.
           let workspace: ObservedSessionWorkspaceFootprint | undefined;
           if (rawProject !== null) {
             workspace = await memoizedWorkspace(cwd);
-            if (!matchesProjectFilter(rawProject, cwd, workspace, transcript?.project)) {
+            if (!matchesProjectFilter(rawProject, cwd, workspace, transcript?.project, attribution?.touchedRepos ?? [])) {
+              return null;
+            }
+          }
+
+          let queryScore = 0;
+          if (queryTerms.length > 0) {
+            workspace = workspace ?? await memoizedWorkspace(cwd);
+            const rawParent = transcript?.parentSessionId?.trim() || null;
+            queryScore = scoreRadarQueryCandidate(queryTerms, {
+              identity: row.identity,
+              links: row.links,
+              title: row.title,
+              model,
+              agentNickname: transcript?.agentNickname ?? null,
+              parentSessionId: rawParent && rawParent !== row.identity.nativeSessionId ? rawParent : null,
+              cwd,
+              repoName: workspace.repoName,
+              branch: workspace.branch,
+              goal,
+              latestIntent,
+              blockers,
+              touchedFiles,
+              attribution,
+            });
+            if (queryScore <= 0) {
               return null;
             }
           }
@@ -1940,6 +2180,7 @@ export function createSessionRadarRead(deps: SessionBriefReadDeps) {
             row,
             transcript,
             cwd,
+            model,
             activity,
             goal,
             latestIntent,
@@ -1947,12 +2188,17 @@ export function createSessionRadarRead(deps: SessionBriefReadDeps) {
             touchedFiles,
             hasBlocker,
             workspace,
+            attribution,
+            queryScore,
           };
         });
 
         const matched = filteredCandidates
           .filter((entry): entry is PendingRadarCandidate => entry !== null)
           .sort((a, b) => {
+            if (queryTerms.length > 0 && b.queryScore !== a.queryScore) {
+              return b.queryScore - a.queryScore;
+            }
             const activeA = isRadarActiveState(a.activity.state) ? 0 : 1;
             const activeB = isRadarActiveState(b.activity.state) ? 0 : 1;
             if (activeA !== activeB) return activeA - activeB;
@@ -1993,6 +2239,7 @@ export function createSessionRadarRead(deps: SessionBriefReadDeps) {
             ...(parentSessionId ? { parentSessionId } : {}),
             ...(subagentId ? { subagentId } : {}),
             ...(agentNickname ? { agentNickname } : {}),
+            ...(candidate.model ? { model: candidate.model } : {}),
           };
         });
 

@@ -55,10 +55,10 @@ export function modelFromTailRaw(raw: unknown): string | null {
     if (fromMessage) return fromMessage;
   }
 
-  // Codex `turn_context` carries the turn's model in its payload.
-  if (obj.type === "turn_context") {
-    const fromTurn = modelString(record(obj.payload)?.model);
-    if (fromTurn) return fromTurn;
+  // Codex carries the turn's model in `turn_context` and `token_usage_record` payloads.
+  if (obj.type === "turn_context" || obj.type === "token_usage_record") {
+    const fromPayload = modelString(record(obj.payload)?.model);
+    if (fromPayload) return fromPayload;
   }
 
   return modelString(obj.model_id)

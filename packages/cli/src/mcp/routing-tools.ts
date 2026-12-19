@@ -2,15 +2,25 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import * as z from "zod/v4";
 import { RoutingStore, resolveRoute, disabledRouteResult, type RouteOptions } from "@openscout/runtime/routing";
 import { knowledgeIndexEnabled } from "@openscout/runtime/knowledge";
+import { resolveLiveAttributionRoute } from "@openscout/runtime/attribution";
 import { loadScoutCheck, parseCheckSince, type ScoutCheckOptions } from "../lib/core/mesh/check.ts";
 
 export function routingToolDependencies(brokerUrl: string) {
   return {
     where: (topic: string, options: RouteOptions) => {
-      if (!knowledgeIndexEnabled()) return disabledRouteResult(topic);
+      if (!knowledgeIndexEnabled()) {
+        const live = resolveLiveAttributionRoute(topic, options);
+        return live ? live.result : disabledRouteResult(topic);
+      }
       const store = new RoutingStore();
-      try { return resolveRoute(store, topic, options); }
-      finally { store.close(); }
+      try {
+        const resolved = resolveRoute(store, topic, options);
+        if (resolved.outcome !== "none") return resolved;
+        const live = resolveLiveAttributionRoute(topic, options);
+        return live ? live.result : resolved;
+      } finally {
+        store.close();
+      }
     },
     check: (options: ScoutCheckOptions) => loadScoutCheck(options, { brokerUrl }),
   };

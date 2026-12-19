@@ -163,7 +163,7 @@ function isRadarRow(value: unknown, nodeId: string): value is ObservedSessionRad
     && typeof row.activity === "object" && row.activity !== null && ACTIVITY_STATES.has(row.activity.state)
     && nullableNumber(row.activity.lastActivityAt) && nullableNumber(row.activity.ageSeconds)
     && [row.title, row.cwd, row.repoName, row.branch, row.headline, row.activity.activeTool].every(nullableText)
-    && [row.goal, row.parentSessionId, row.subagentId, row.agentNickname].every(optionalText)
+    && [row.goal, row.parentSessionId, row.subagentId, row.agentNickname, row.model].every(optionalText)
     && typeof row.changedFileCount === "number" && typeof row.hasBlocker === "boolean"
     && optionalTexts(row.blockers) && optionalTexts(row.files);
 }
@@ -341,6 +341,7 @@ function toFleetSession(
     parentSessionId,
     subagentId: row.subagentId?.trim() || null,
     agentNickname: nickname,
+    ...(row.model ? { model: row.model } : {}),
   };
 }
 

@@ -1,8 +1,11 @@
 import { knowledgeIndexEnabled, KNOWLEDGE_INDEX_OFF } from "@openscout/runtime/knowledge";
+import { resolveLiveAttributionRoute, type SessionAttributionHit } from "@openscout/runtime/attribution";
 import { RoutingStore, readRoutingBrokerSource, refreshRoutingIndex, resolveRoute, routingStatus, type RouteKind, type RouteResult } from "@openscout/runtime/routing";
+import type { ObservedSessionRadarRow } from "@openscout/protocol";
 import { resolveScoutBrokerUrl } from "../../lib/core/broker/service.ts";
 import type { ScoutCommandContext } from "../context.ts";
 import { ScoutCliError } from "../errors.ts";
+import { readObservedSessionRadar } from "../runtime-read.ts";
 
 export const ROUTE_HELP = `scout where — advisory local topic routing (does not dispatch or report live status)
 
@@ -66,9 +69,76 @@ export function renderRouteResult(result: RouteResult, explain = false): string 
   return lines.join("\n");
 }
 
+function renderLiveAttributionLines(hits: readonly SessionAttributionHit[]): string[] {
+  const lines: string[] = [];
+  for (const hit of hits) {
+    const r = hit.record;
+    const who = [r.agentNickname, r.harness, r.model].filter(Boolean).join(" · ");
+    const repo = [r.repoName, r.branch].filter(Boolean).join("@") || r.cwd || "(unknown)";
+    const extraRepos = r.touchedRepos.filter((name) => name !== r.repoName);
+    const repoPart = extraRepos.length > 0 ? `${repo} (+${extraRepos.join(", ")})` : repo;
+    const parentPart = r.parentSessionId ? ` · child of ${r.parentSessionId}` : "";
+    lines.push(`  [${r.activityState}] ${r.nativeSessionId} (${who}) · ${repoPart}${parentPart}`);
+    if (hit.snippet) {
+      lines.push(`    match (${hit.matchedTerms.join(", ")}): ${hit.snippet}`);
+    }
+  }
+  return lines;
+}
+
+function renderRadarFallbackLines(rows: readonly ObservedSessionRadarRow[]): string[] {
+  const lines: string[] = [];
+  for (const row of rows) {
+    const who = [row.agentNickname, row.identity.harness, row.model].filter(Boolean).join(" · ");
+    const repo = [row.repoName, row.branch].filter(Boolean).join("@") || row.cwd || "(unknown)";
+    const parentPart = row.parentSessionId ? ` · child of ${row.parentSessionId}` : "";
+    lines.push(`  [${row.activity.state}] ${row.identity.nativeSessionId} (${who}) · ${repo}${parentPart}`);
+    const summary = row.headline ?? row.goal ?? row.title;
+    if (summary) lines.push(`    ${summary}`);
+  }
+  return lines;
+}
+
 export async function runRouteCommand(context: ScoutCommandContext, args: string[]): Promise<void> {
   if (args[0] !== "--" && args.some((arg) => arg === "--help" || arg === "-h")) { context.output.writeText(ROUTE_HELP); return; }
   const { command, query, options } = parseRouteCommand(args);
+  if (command === "query" && !knowledgeIndexEnabled()) {
+    const live = resolveLiveAttributionRoute(query, options);
+    if (live && live.hits.length > 0) {
+      context.output.writeValue(
+        { ...live.result, liveHits: live.hits },
+        (r) => [
+          `${r.outcome}: ${r.reason}`,
+          ...renderLiveAttributionLines(r.liveHits),
+          "Coverage: always-on local session attribution (deep project/transcript index is off).",
+        ].join("\n"),
+      );
+      return;
+    }
+    try {
+      const radar = await readObservedSessionRadar(context, {
+        ...(options.machine ? { on: options.machine } : {}),
+        query,
+        all: true,
+        limit: 5,
+      });
+      if (radar.sessions.length > 0) {
+        context.output.writeValue(
+          { outcome: radar.sessions.length === 1 ? "resolved" : "candidates", query, topic: query, sessions: radar.sessions },
+          (r) => [
+            `${r.outcome}: Live observed session matches; inspect with scout peek <id>`,
+            ...renderRadarFallbackLines(r.sessions),
+            "Coverage: live observed session radar (deep project/transcript index is off).",
+          ].join("\n"),
+        );
+        return;
+      }
+    } catch {
+      // Broker unreachable or busy; fall through to the index-off notice.
+    }
+    context.output.writeValue({ enabled: false, message: KNOWLEDGE_INDEX_OFF }, r => r.message);
+    return;
+  }
   if (!knowledgeIndexEnabled()) { context.output.writeValue({ enabled: false, message: KNOWLEDGE_INDEX_OFF }, r => r.message); return; }
   const store = new RoutingStore();
   try {
@@ -81,7 +151,16 @@ export async function runRouteCommand(context: ScoutCommandContext, args: string
       store.feedback({ query, outcome: options.outcome!, chosenTarget: options.target, correctedTo: options.correctedTo });
       context.output.writeValue({ recorded: true }, () => "Where feedback recorded.");
     } else {
-      context.output.writeValue(resolveRoute(store, query, options), (r) => renderRouteResult(r, options.explain));
+      const resolved = resolveRoute(store, query, options);
+      const live = resolveLiveAttributionRoute(query, options);
+      if (resolved.outcome === "none" && live && live.hits.length > 0) {
+        context.output.writeValue(
+          { ...live.result, liveHits: live.hits },
+          (r) => [`${r.outcome}: ${r.reason}`, ...renderLiveAttributionLines(r.liveHits)].join("\n"),
+        );
+      } else {
+        context.output.writeValue(resolved, (r) => renderRouteResult(r, options.explain));
+      }
     }
   } finally { store.close(); }
 }

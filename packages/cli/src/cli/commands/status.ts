@@ -211,11 +211,12 @@ export async function runStatusCommand(context: ScoutCommandContext, args: strin
     const value = {
       scope: "orientation", instance: currentInstanceSummary(), currentDirectory: defaultScoutContextDirectory(context),
       health: "not_checked",
-      commands: { health: "scout doctor", agents: "scout who", work: "scout status --all", blocked: "scout status --all --blocked" },
+      commands: { health: "scout doctor", sessions: "scout radar", agents: "scout who", work: "scout status --all", blocked: "scout status --all --blocked" },
     };
     context.output.writeValue(value, row => [
       "Scout status", renderInstanceLine(row.instance), `Project context: ${row.currentDirectory}`,
       "Health has not been checked. Run scout doctor for a live assessment.",
+      "Sessions: scout radar",
       "Agents: scout who", "Work: scout status <handle> or scout status --all",
       "Needs attention: scout status --all --blocked",
     ].join("\n"));

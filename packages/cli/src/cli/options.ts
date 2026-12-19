@@ -1932,6 +1932,8 @@ export type ScoutRadarCommandOptions = ContextRootOptions & ScoutInterpretOption
   on?: string;
   allHosts: boolean;
   project?: string;
+  query?: string;
+  model?: string;
   activeOnly: boolean;
   all: boolean;
   maxAgeSeconds?: number;
@@ -2003,6 +2005,8 @@ export function parseRadarCommandOptions(
   let allHosts = false;
   const interpretation: ScoutInterpretOptions = {};
   let rawProject: string | undefined;
+  let query: string | undefined;
+  let model: string | undefined;
   let activeOnly = false;
   let all = false;
   let maxAgeSeconds: number | undefined;
@@ -2077,6 +2081,38 @@ export function parseRadarCommandOptions(
       index = value.nextIndex;
       continue;
     }
+    if (current === "--query" || current.startsWith("--query=")) {
+      if (query !== undefined) {
+        throw new ScoutCliError("--query may appear only once");
+      }
+      const value = parseFlagValue(parsed.args, index, "--query");
+      const trimmed = value.value.trim();
+      if (!trimmed || trimmed.startsWith("--")) {
+        missingFlagValue("--query");
+      }
+      if (trimmed.length > 300 || /[\x00-\x1f]/u.test(trimmed)) {
+        throw new ScoutCliError("invalid query filter");
+      }
+      query = trimmed;
+      index = value.nextIndex;
+      continue;
+    }
+    if (current === "--model" || current.startsWith("--model=")) {
+      if (model !== undefined) {
+        throw new ScoutCliError("--model may appear only once");
+      }
+      const value = parseFlagValue(parsed.args, index, "--model");
+      const trimmed = value.value.trim();
+      if (!trimmed || trimmed.startsWith("-")) {
+        missingFlagValue("--model");
+      }
+      if (trimmed.length > 96 || /[\x00-\x1f]/u.test(trimmed)) {
+        throw new ScoutCliError("invalid model filter");
+      }
+      model = trimmed;
+      index = value.nextIndex;
+      continue;
+    }
     if (current === "--limit" || current.startsWith("--limit=")) {
       if (limit !== undefined) {
         throw new ScoutCliError("--limit may appear only once");
@@ -2112,6 +2148,8 @@ export function parseRadarCommandOptions(
     allHosts,
     ...interpretation,
     project,
+    query,
+    model,
     activeOnly,
     all,
     maxAgeSeconds,

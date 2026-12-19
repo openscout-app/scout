@@ -73,6 +73,7 @@ import { extractTraceContextFromHeaders, withTraceSpan } from "./trace-context.j
 import { handleAttachmentRoute, executeHostAttachmentRead, ATTACHMENT_READ_PATH, type AttachmentHttpDeps } from "./broker-attachments-http.js";
 import { createSessionMaterialsRead } from "./broker-session-materials-read.js";
 import { createSessionBriefRead, createSessionRadarRead, type SessionBriefReadDeps } from "./broker-session-brief-read.js";
+import { SessionAttributionStore } from "./attribution/index.js";
 import { createNormalizedSessionRead, createSessionRawSliceRead } from "./broker-session-normalized-read.js";
 import { createBrokerBriefRead, queryExactOwnedFlights } from "./broker-brief-read.js";
 import { searchBrokerAgents } from "./broker-agent-search.js";
@@ -981,6 +982,12 @@ export function createBrokerHttpRouter(
   const readRepoDiff = createRepoDiffReadHandler(deps.readRepoDiff);
   const readSessionMaterials = createSessionMaterialsRead({ nodeId, readCache: deps.readObservedSessionCache,
     readEndpoints: runtime.peek ? () => runtime.peek!().endpoints : undefined });
+  let attributionStore: SessionAttributionStore | null = null;
+  try {
+    attributionStore = new SessionAttributionStore();
+  } catch {
+    // Un-isolated test routers without OPENSCOUT_CONTROL_HOME fall back to in-memory radar caching.
+  }
   const sessionBriefDeps: SessionBriefReadDeps = {
     onActivity: (harness, sessionId, state) => deps.mcpEvents?.observeSession({ host: nodeId, harness, sessionId, state }),
     nodeId,
@@ -988,6 +995,7 @@ export function createBrokerHttpRouter(
     readEndpoints: runtime.peek ? () => runtime.peek!().endpoints : undefined,
     nameSessions: sessionNameService ? (inventory) => sessionNameService.applyToObservedInventory(inventory) : undefined,
     readWorkspaceFootprint: deps.readObservedSessionWorkspaceFootprint,
+    attributionStore,
   };
   const readSessionBrief = createSessionBriefRead(sessionBriefDeps);
   const readSessionRadar = createSessionRadarRead(sessionBriefDeps);

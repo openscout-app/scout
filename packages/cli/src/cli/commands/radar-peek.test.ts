@@ -157,6 +157,10 @@ describe("radar and peek option parsing", () => {
     expect(resolveRadarProjectFilter(".", "/workspace/scout", "/home/dev")).toBe("/workspace/scout");
     expect(resolveRadarProjectFilter("../talkie", "/workspace/scout", "/home/dev")).toBe("/workspace/talkie");
     expect(resolveRadarProjectFilter("~/repos/talkie", "/workspace/scout", "/home/dev")).toBe("/home/dev/repos/talkie");
+    const parsed = parseRadarCommandOptions(["--query", "rune vs electron", "--model", "astra", "--limit", "5"], "/workspace/scout");
+    expect(parsed.query).toBe("rune vs electron");
+    expect(parsed.model).toBe("astra");
+    expect(parsed.limit).toBe(5);
 
     expect(
       parseRadarCommandOptions(["--project", "../talkie", "--active", "--limit", "15", "--json"], "/workspace/scout"),
@@ -359,6 +363,11 @@ describe("scout radar and scout peek commands", () => {
       readBrief: async () => brief,
     });
     expect(JSON.parse(json.lines[0]!)).toEqual(brief);
+
+    const longIntent = "Rune showed its window in 0.76 seconds versus 2.22 for Electron. It also reached the workspace first in this series, reversing the earlier result. Checking once more with the normal launcher.";
+    const withModel = renderObservedSessionBrief(makeBrief({ model: "gpt-6.3-astra", latestIntent: longIntent }));
+    expect(withModel).toContain("model:    gpt-6.3-astra");
+    expect(withModel).toContain(`intent:   ${longIntent}`);
   });
 
   test("peek --watch polls read-only every 2s for idle, changed, and blocked, and fails cleanly on timeout", async () => {

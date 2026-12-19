@@ -85,7 +85,7 @@ export const SCOUT_COMMANDS: ScoutCommandRegistration[] = [
   {
     name: "radar",
     summary: "Live read-only fleet brief of observed sessions",
-    grammar: { flags: "--active --all --all-hosts --context-root= --host= --interpret= --limit= --machine= --on= --project= --question= --runtime= --since=" },
+    grammar: { flags: "--active --all --all-hosts --context-root= --host= --interpret= --limit= --machine= --model= --on= --project= --query= --question= --runtime= --since=" },
   },
   {
     name: "peek",

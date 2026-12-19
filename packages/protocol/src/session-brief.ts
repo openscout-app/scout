@@ -27,6 +27,8 @@ export const OBSERVED_SESSION_BRIEF_LIMITS = {
   blockers: 5,
   /** Max characters of one blocker line. */
   blockerChars: 240,
+  /** Max characters of a model identifier after redaction. */
+  modelChars: 96,
   dirtyFiles: 20,
   /** Max worktree-relative file paths carried per radar row. */
   radarFiles: 8,
@@ -92,6 +94,8 @@ export type ObservedSessionBrief = {
   links: ObservedSessionLink[];
   title: string | null;
   cwd: string | null;
+  /** Latest model identifier recorded in the transcript, redacted and bounded. Absent on older runtimes. */
+  model?: string | null;
   activity: ObservedSessionActivity;
   workspace: ObservedSessionWorkspaceFootprint;
   /** The first operator ask in the transcript; redacted and bounded. */
@@ -131,6 +135,8 @@ export type ObservedSessionRadarRow = {
   subagentId?: string | null;
   /** Observed harness-assigned child nickname, redacted and bounded. */
   agentNickname?: string | null;
+  /** Latest model identifier recorded in the transcript, redacted and bounded. Absent on older runtimes. */
+  model?: string | null;
 };
 
 export type ObservedSessionRadar = {
@@ -170,6 +176,8 @@ export type ObservedSessionFleetSession = {
   parentSessionId: string | null;
   subagentId: string | null;
   agentNickname: string | null;
+  /** Latest model identifier recorded in the transcript, redacted and bounded. Absent on older runtimes. */
+  model?: string | null;
 };
 
 export type ObservedSessionFleetParentRef = {

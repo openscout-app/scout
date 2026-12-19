@@ -1,6 +1,7 @@
 import { setTimeout as delay } from "node:timers/promises";
 import { resolveBrokerControlUrl } from "@openscout/runtime/config";
 import {
+  OBSERVED_SESSION_BRIEF_LIMITS,
   parseScoutComposerRouteTarget,
   type ObservedSessionActionSummary,
   type ObservedSessionBrief,
@@ -99,6 +100,7 @@ export function renderObservedSessionBrief(
 
   const lines: string[] = [
     `session:  ${formatBriefIdentity(brief)}${agentLinks ? ` (${agentLinks})` : ""}${titleSuffix}`,
+    ...(brief.model ? [`model:    ${oneLine(brief.model, OBSERVED_SESSION_BRIEF_LIMITS.modelChars)}`] : []),
     `state:    ${stateParts.join(" · ")}`,
     `repo:     ${formatWorkspaceSummary(brief)}`,
   ];
@@ -118,7 +120,7 @@ export function renderObservedSessionBrief(
   }
 
   lines.push(`goal:     ${brief.goal ? oneLine(brief.goal, 120) : "(none)"}`);
-  lines.push(`intent:   ${brief.latestIntent ? oneLine(brief.latestIntent, 136) : "(none)"}`);
+  lines.push(`intent:   ${brief.latestIntent ? oneLine(brief.latestIntent, OBSERVED_SESSION_BRIEF_LIMITS.intentChars) : "(none)"}`);
 
   const shownActions = brief.recentActions.slice(-5);
   if (shownActions.length === 0) {
