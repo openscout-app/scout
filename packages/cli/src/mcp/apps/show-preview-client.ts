@@ -4,10 +4,11 @@
  * It answers "look at this": the title, the first block of what was shown and
  * one question. "Looks good" says so in the chat; "Open page" opens the show
  * when it has a URL. Codex Canvas keeps its feedback form, which sends only
- * when the user presses Send.
+ * when the user presses Send. Removal and restoration get a receipt instead
+ * of a publication preview, including on dry runs.
  */
 import type { CallToolResult, ToolInput } from "./host-bridge.ts";
-import { Card, age, empty, esc, header, resultText, skeleton } from "./card.ts";
+import { Card, age, empty, esc, header, plural, resultText, skeleton } from "./card.ts";
 
 type Preview = { ok?: boolean; kind?: string; name?: string; ext?: string; dataUri?: string; content?: string; truncated?: boolean; lineCount?: number };
 type Show = {
@@ -22,8 +23,10 @@ type Show = {
   initialPreview?: Preview;
 };
 
-let show: Show | null = null;
-let failure: string | null = null;
+type View = { show: Show } | { status: string; outcome: string; id: string; count: number } | { error: string };
+
+let pending: ToolInput["arguments"];
+let view: View | null = null;
 let feedback = "";
 let notice: string | null = null;
 let sending = false;
@@ -32,6 +35,44 @@ const card = new Card("Preview", draw);
 
 function str(value: unknown): string | null {
   return typeof value === "string" && value.trim() ? value.trim() : null;
+}
+
+// All show calls share this resource. A host may replay the result without
+// the input; only the receipt can tell us whether anything actually changed.
+function readResult(result: CallToolResult, args: Record<string, unknown> = {}): View {
+  const data = result.structuredContent ?? {};
+  if (result.isError || data.error !== undefined) return { error: resultText(result, 240) || "Scout did not answer." };
+  const { removed, changed, dryRun, count } = data;
+  const id = str(data.id);
+  const requested = args.remove !== undefined || args.restore !== undefined || args.dryRun !== undefined;
+  if (requested || removed !== undefined || changed !== undefined || dryRun !== undefined) {
+    const mismatch = requested && (id !== (removed ? args.remove : args.restore) || dryRun !== (args.dryRun ?? false));
+    if (mismatch || !id || id === "show" || typeof removed !== "boolean" || typeof changed !== "boolean"
+      || typeof dryRun !== "boolean" || typeof count !== "number" || !Number.isSafeInteger(count) || count < 1) {
+      return { error: "Scout did not confirm the requested visibility change." };
+    }
+    const status = dryRun ? "Dry run" : changed ? "Applied" : "Unchanged";
+    const outcome = !changed ? (removed ? "Already removed" : "Already visible")
+      : dryRun ? (removed ? "Would remove from Shows" : "Would restore to Shows")
+      : removed ? "Removed from Shows" : "Restored to Shows";
+    return { status, outcome, id, count };
+  }
+  if (!Array.isArray(data.paths) && !data.initialPreview && !str(data.url) && !str(data.title) && !str(data.caption)) {
+    return { error: "Scout did not return anything to review." };
+  }
+  const show: Show = {
+    title: str(args.title) ?? undefined,
+    caption: str(args.caption) ?? undefined,
+    questions: Array.isArray(args.questions) ? args.questions : undefined,
+    audience: str(args.audience) ?? undefined,
+    ...data,
+    id: id && id !== "show" ? id : undefined,
+  };
+  return { show };
+}
+
+function idLine(id: string): string {
+  return `<div class="c-cap">Show ID <span class="c-sel">${esc(id)}</span></div>`;
 }
 
 function title(s: Show): string {
@@ -64,14 +105,21 @@ function canvasForm(s: Show): string {
 }
 
 function draw(): string {
-  if (failure) return header("Preview") + empty("Scout could not show this.", failure) + card.footer(null, []);
-  if (!show) return header("Preview", null, "opening…") + skeleton(2);
-  const s = show;
+  if (!view) return header("Show", null, "opening…") + skeleton(2);
+  if ("error" in view) return header("Show") + empty("Show result unavailable.", view.error) + card.footer(null, []);
+  if ("status" in view) {
+    return header("Show", view.status)
+      + `<div class="c-title">${esc(view.outcome)}</div>` + idLine(view.id)
+      + card.footer(`${plural(view.count, "item")} · Files unchanged`, []);
+  }
+  const s = view.show;
   const canvas = s.audience === "Canvas";
   const q = str(s.questions?.[0]);
-  let body = `<div class="c-title">${esc(title(s))}</div>`;
+  const headline = title(s);
+  let body = `<div class="c-title">${esc(headline)}</div>`;
+  if (s.id && s.id !== headline) body += idLine(s.id);
   const caption = str(s.caption);
-  if (caption && caption.split("\n")[0] !== title(s)) body += `<div class="c-ctx">${esc(caption.slice(0, 280))}</div>`;
+  if (caption && caption.split("\n")[0] !== headline) body += `<div class="c-ctx">${esc(caption.slice(0, 280))}</div>`;
   body += block(s.initialPreview);
   if (q) body += `<div class="c-q">${esc(q)}</div>`;
   const more = (s.questions?.length ?? 0) > 1 ? `${(s.questions?.length ?? 1) - 1} more question${(s.questions?.length ?? 2) > 2 ? "s" : ""}` : null;
@@ -82,23 +130,22 @@ function draw(): string {
   return header("Preview", str(s.audience) === "pair" ? null : str(s.audience), s.createdAt ? age(s.createdAt) : null)
     + body
     + card.footer(notice ?? more, [
-      card.can("message") ? { id: "good", label: "Looks good", run: () => card.say(`Looks good: "${title(s)}".`) } : null,
+      card.can("message") ? { id: "good", label: "Looks good", run: () => card.say(`Looks good: "${headline}".`) } : null,
       page ? { id: "open", label: "Open page", primary: true, run: () => card.open(page) } : null,
     ]);
 }
 
 async function submit(): Promise<void> {
   const text = feedback.trim();
-  if (!text || !show || sending) return;
+  if (!text || !view || !("show" in view) || sending) return;
+  const current = view;
   sending = true;
   card.render();
-  const sent = await card.say(`Feedback on ${title(show)}: ${text}`);
+  const sent = await card.say(`Feedback on ${title(current.show)}: ${text}`);
   sending = false;
-  if (sent) {
-    feedback = "";
-    notice = "Feedback sent to chat.";
-  } else {
-    notice = "Could not send. Copy your feedback into chat.";
+  if (view === current) {
+    if (sent) feedback = "";
+    notice = sent ? "Feedback sent to chat." : "Could not send. Copy your feedback into chat.";
   }
   card.render();
 }
@@ -115,22 +162,15 @@ document.addEventListener("submit", (event) => {
 
 card.start({
   input: (params: ToolInput) => {
-    const a = (params.arguments ?? {}) as Record<string, unknown>;
-    show = {
-      title: str(a.title) ?? undefined,
-      caption: str(a.caption) ?? undefined,
-      questions: Array.isArray(a.questions) ? (a.questions as string[]) : undefined,
-      audience: str(a.audience) ?? undefined,
-    };
+    pending = params.arguments;
+    view = null;
     card.render();
   },
   result: (result: CallToolResult) => {
-    if (result.isError) {
-      failure = resultText(result, 240) || "Scout did not answer.";
-    } else {
-      failure = null;
-      show = { ...(show ?? {}), ...((result.structuredContent ?? {}) as Show) };
-    }
+    view = readResult(result, pending);
+    pending = undefined;
+    feedback = "";
+    notice = null;
     card.render();
   },
 });
