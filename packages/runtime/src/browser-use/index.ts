@@ -67,7 +67,7 @@ import { createScoutNativeBrowserAdapter } from "./scout-native.js";
 import { createScoutSafariAdapter } from "./scout-safari.js";
 import { createComputerBrowserSupervision, type BrowserSupervisionController } from "./supervision.js";
 
-/** Default Scout browser router: Companion (Chrome/Safari) -> Scout Desktop tabs -> Scout managed Chrome (virtual agent space by default) -> Safari -> browser-use CLI. */
+/** On macOS, unnamed browsing stays in the Scout profile of regular Chrome. */
 export function createDefaultBrowserRouter(
   options: { supervision?: BrowserSupervisionController | null } = {},
 ): BrowserRouter {
@@ -80,5 +80,5 @@ export function createDefaultBrowserRouter(
     createScoutNativeBrowserAdapter(),
     createScoutSafariAdapter(),
     createBrowserUseAdapter(),
-  ], { supervision });
+  ], { supervision, defaultToScoutProfile: process.platform === "darwin" });
 }

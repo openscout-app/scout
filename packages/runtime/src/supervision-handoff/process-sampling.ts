@@ -10,7 +10,7 @@ function metadata(bytes: Buffer, pid: number) {
   if (seconds === 0n || microseconds >= 1_000_000n) return undefined;
   return { uid: bytes.readUInt32LE(20), startSeconds: seconds.toString(), startMicroseconds: microseconds.toString() };
 }
-function executable(value: ReturnType<DarwinProcessSource["executable"]>) {
+export function decodeDarwinExecutablePath(value: ReturnType<DarwinProcessSource["executable"]>) {
   // proc_pidpath returns the string length excluding its terminal NUL.
   if (value.count <= 0 || value.count >= PID_PATH_BYTES || value.bytes.length !== PID_PATH_BYTES || value.bytes[value.count] !== 0) return undefined;
   const bytes = value.bytes.subarray(0, value.count);
@@ -35,7 +35,7 @@ export function sampleDarwinProcess(instance: SelectedInstance, pid: number, sou
     if (identity.uid !== instance.uid) return unavailable("foreign_uid");
     const path1 = source.executable(pid);
     if (path1.count <= 0) return failure(path1.errno);
-    const path = executable(path1);
+    const path = decodeDarwinExecutablePath(path1);
     if (!path) return unavailable("incomplete_native_read");
     const second = source.bsdInfo(pid);
     // Disappearance during a partial sample is unknown, not an absence proof.
@@ -46,7 +46,7 @@ export function sampleDarwinProcess(instance: SelectedInstance, pid: number, sou
     if (final.uid !== identity.uid || final.startSeconds !== identity.startSeconds || final.startMicroseconds !== identity.startMicroseconds) return unavailable("identity_changed");
     const path2 = source.executable(pid);
     if (path2.count <= 0) return failure(path2.errno);
-    const finalPath = executable(path2);
+    const finalPath = decodeDarwinExecutablePath(path2);
     if (!finalPath) return unavailable("incomplete_native_read");
     if (finalPath !== path) return unavailable("identity_changed");
     return { state: "sampled", sample: { format: "darwin-bsd-process/1", instance: { ...instance }, pid, ...identity, bootSession, executable: path } };
