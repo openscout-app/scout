@@ -315,6 +315,7 @@ function spawnBrokerWithHosts(hosts: string[], executable: string): void {
 // A sibling base child: broker restarts do not cycle room accumulation.
 const roomListeningSupervisor = createRoomListeningSupervisor({
   runtimeRevision: () => [runtimeEntrypoint(config), join(config.runtimePackageDir, "package.json"),
+    join(config.runtimePackageDir, "dist/runtime/room-listening-daemon.mjs"),
     join(config.runtimePackageDir, "dist/room-listening-daemon.js"), join(config.runtimePackageDir, "src/room-listening-daemon.ts")]
     .map(path => { try { const stat = statSync(path); return `${path}:${stat.ino}:${stat.size}:${stat.mtimeMs}`; } catch { return `${path}:missing`; } }).join("|"),
   statusChanged: status => {

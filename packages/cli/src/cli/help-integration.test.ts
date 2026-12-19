@@ -35,7 +35,19 @@ for (const args of [[], ["--help"], ["--version"], ["doctor", "--help"], ["help"
     });
     afterAll(async () => { if (directory) await rm(directory, { recursive: true, force: true }); });
     test(name, async () => {
-      const child = Bun.spawn([process.execPath, "--preload", preload, entry, ...args], { stdout: "pipe", stderr: "pipe" });
+      // Bare `scout` opens the guide, which asks the runtime for its health and
+      // the web app for provider quotas. Point it at neither, so the result does
+      // not depend on how busy this host's own Scout is.
+      const env = args.length ? process.env : {
+        ...process.env,
+        OPENSCOUT_BROKER_URL: "http://127.0.0.1:1",
+        OPENSCOUT_BROKER_SOCKET_PATH: join(directory, "no-runtime.sock"),
+        OPENSCOUT_SUPPORT_DIRECTORY: join(directory, "support"),
+        OPENSCOUT_CONTROL_HOME: join(directory, "control"),
+        OPENSCOUT_WEB_AUTH_TOKEN: "",
+        OPENSCOUT_WEB_PORT: "1",
+      };
+      const child = Bun.spawn([process.execPath, "--preload", preload, entry, ...args], { env, stdout: "pipe", stderr: "pipe" });
       const [stdout, stderr, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
       if (args[1] === "not-a-command") {
         expect(code).toBe(1);
@@ -43,6 +55,7 @@ for (const args of [[], ["--help"], ["--version"], ["doctor", "--help"], ["help"
       } else {
         expect({ args, stderr, code }).toEqual({ args, stderr: "", code: 0 });
         expect(stdout.length).toBeGreaterThan(0);
+        if (!args.length) expect(stdout).toContain("runtime not answering");
       }
     });
   });

@@ -66,10 +66,14 @@ function makeLoopbackPostRequest(path: string, body: unknown): RuntimeHttpReques
   }) as unknown as RuntimeHttpRequestLike;
 }
 
-function freePort(): Promise<number> {
+/**
+ * A port that is free on `host`. Pass the address the listener will use: a port
+ * another process holds on every interface still reads as free on loopback.
+ */
+function freePort(host = "127.0.0.1"): Promise<number> {
   return new Promise((resolve, reject) => {
     const server = createHttpServer();
-    server.listen(0, "127.0.0.1", () => {
+    server.listen(0, host, () => {
       const addr = server.address();
       if (!addr || typeof addr === "string") {
         server.close();
@@ -279,7 +283,7 @@ describe("automatic guard-protected guest TLS binding", () => {
   test("guest transport does not persist mesh-bind.json, suppresses mDNS on non-loopback binds, stands down on expiry/revoke, and preserves explicit operator mesh scope", async () => {
     const dir = mkdtempSync(join(tmpdir(), "scout-guest-tls-lifecycle-"));
     tempDirs.push(dir);
-    const port = await freePort();
+    const port = await freePort("0.0.0.0");
     let activeGuest = true;
     let allowMdns = false;
     let mdnsCreated = 0;

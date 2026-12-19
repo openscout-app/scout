@@ -1,8 +1,22 @@
-import { describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
   classifyPermissionWithJev,
   parseJevPermissionResponse,
 } from "./jev-permission-classifier.js";
+
+// The classifier reads saved provider keys from the Scout home. Give these tests
+// an empty one, so they never load this host's own keys.
+const originalHome = process.env.OPENSCOUT_HOME;
+const emptyHome = mkdtempSync(join(tmpdir(), "scout-classifier-home-"));
+beforeAll(() => { process.env.OPENSCOUT_HOME = emptyHome; });
+afterAll(() => {
+  if (originalHome === undefined) delete process.env.OPENSCOUT_HOME;
+  else process.env.OPENSCOUT_HOME = originalHome;
+  rmSync(emptyHome, { recursive: true, force: true });
+});
 
 describe("jev-permission-classifier", () => {
   test("parses strict JSON buckets and downgrades low-confidence classifications fail-closed", () => {

@@ -1,11 +1,11 @@
-/** Compiled first-party runtime witness. Run after the runtime build on Node 24. */
+/** Compiled first-party runtime witness. Run after the runtime build on Node 24 or newer. */
 import assert from "node:assert/strict";
 import {mkdtempSync, readFileSync, writeFileSync, readdirSync, rmSync, chmodSync} from "node:fs";
 import {tmpdir} from "node:os";
 import {join} from "node:path";
 import {pairingTrustOwner, PairingTrustOwner} from "../packages/runtime/dist/pairing-security/trust-owner.js";
 
-assert.equal(Number(process.versions.node.split(".")[0]), 24, "qualification requires Node 24");
+assert.ok(Number(process.versions.node.split(".")[0]) >= 24, "qualification requires Node 24 or newer");
 const parent = mkdtempSync(join(tmpdir(), "pairing-capsule-parent-"));
 chmodSync(parent, 0o775);
 const root = mkdtempSync(join(parent, "pairing-capsule-compiled-"));

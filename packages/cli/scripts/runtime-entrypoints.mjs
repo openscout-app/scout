@@ -6,8 +6,7 @@ import { REFLECT_METADATA_BANNER, verifyBundleStaticChecks } from "../../../scri
 /**
  * Build installed runtime entrypoints together with their sibling workers.
  * Uses code-splitting + minification across the Bun daemon entrypoints so
- * base-daemon, broker-daemon, broker-process-manager, and mesh-discover share
- * one deduplicated runtime graph instead of re-bundling it 4 times.
+ * all of them share one deduplicated runtime graph.
  */
 export function bundleRuntimeEntrypoints(repoRoot, outputDirectory) {
   rmSync(outputDirectory, { recursive: true, force: true });
@@ -15,6 +14,7 @@ export function bundleRuntimeEntrypoints(repoRoot, outputDirectory) {
   const sharedBunSources = [
     "base-daemon.ts",
     "broker-daemon.ts",
+    "room-listening-daemon.ts",
     "broker-process-manager.ts",
     "mesh-discover.ts",
   ].map((file) => resolve(repoRoot, "packages", "runtime", "src", file));
