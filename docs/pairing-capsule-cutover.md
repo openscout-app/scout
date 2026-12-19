@@ -22,7 +22,7 @@ after the root has migrated. This ID is separate from trust-mutation IDs.
    `trust-owner.js`, `trust-capsule.js`, `trust-cutover.js` and
    `trust-reclamation.js`. Run the source
    census and `bun run test:pairing-capsule`. Test the emitted owner under the
-   supported Node 24 runtime, not only Bun source imports:
+   supported runtime, Node 24 or newer, not only Bun source imports:
    `node scripts/pairing-cutover-compiled-smoke.mjs`. The root unit chain builds
    the runtime and runs this version-checked witness too.
 3. Check each consuming artifact's dependency lock/build manifest against that
