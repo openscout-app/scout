@@ -172,6 +172,11 @@ function plan(options: RunOptions): { tools: ToolLevel; caps: RunCapabilities } 
   return { tools: tools as ToolLevel, caps };
 }
 
+export const CODEX_RUN_NO_MCP = {
+  sandbox: "read-only", approvalPolicy: "never", noMcp: true,
+  launchArgs: ["-c", 'web_search="disabled"', "-c", "features.computer_use=false", "-c", "features.browser_use=false"],
+} as const;
+
 function adapterOptionsFor(harness: LocalAgentHarness, tools: ToolLevel, options: RunOptions): Record<string, unknown> {
   const mcpNone = (options.mcp ?? "none") === "none";
   const historyNone = (options.history ?? "none") === "none";
@@ -185,9 +190,7 @@ function adapterOptionsFor(harness: LocalAgentHarness, tools: ToolLevel, options
   }
   if (harness === "codex") {
     return {
-      sandbox: "read-only",
-      approvalPolicy: "never",
-      ...(mcpNone ? { launchArgs: ["-c", "mcp_servers={}"] } : {}),
+      ...(mcpNone ? CODEX_RUN_NO_MCP : { sandbox: "read-only", approvalPolicy: "never" }),
       ...(historyNone ? { ephemeral: true } : {}),
     };
   }

@@ -24,6 +24,8 @@ describe("parseDoctorCommandOptions", () => {
       parseDoctorCommandOptions(["--context-root", "/tmp/repo", "--json", "--detail", "--fix", "--yes"], "/tmp/workspace"),
     ).toMatchObject({ currentDirectory: "/tmp/repo", json: true, detail: true, fix: true, yes: true });
 
+    expect(parseDoctorCommandOptions(["--capabilities", "--json"], ".")).toMatchObject({ capabilities: true, json: true });
+    expect(() => parseDoctorCommandOptions(["--capabilities", "--fix"], ".")).toThrow("read-only");
     expect(() => parseDoctorCommandOptions(["--yes"], "/tmp/workspace")).toThrow("--yes requires --fix");
   });
 });

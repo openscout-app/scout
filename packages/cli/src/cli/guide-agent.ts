@@ -95,15 +95,15 @@ export type GuideAgent = {
 
 /** Codex features that reach past the folder: off for the guide's session. */
 const GUIDE_CODEX_FEATURES_OFF = [
-  "plugins", "apps", "remote_plugin", "computer_use", "browser_use", "browser_use_external",
-  "in_app_browser", "goals", "image_generation", "multi_agent", "multi_agent_v2", "view_image",
+  "computer_use", "browser_use", "browser_use_external",
+  "in_app_browser", "goals", "image_generation", "view_image",
 ];
 
 export const GUIDE_CODEX_LOCKDOWN = {
   sandbox: "read-only",
   approvalPolicy: "never",
+  noMcp: true,
   launchArgs: [
-    "-c", "mcp_servers={}",
     "-c", 'web_search="disabled"',
     ...GUIDE_CODEX_FEATURES_OFF.flatMap(feature => ["-c", `features.${feature}=false`]),
   ],
@@ -135,7 +135,7 @@ export function openGuideAgent(cwd: string, initial: GuideAgentChoice, system: s
         // The guide answers from the context it is given. Claude Code gets no tools;
         // Codex cannot drop its shell, so it reads only: a read-only sandbox, no approvals,
         // and no MCP servers, plugins, browser, computer use, web search or image tools.
-        adapterOptions: current.harness === "claude" ? { tools: "" } : GUIDE_CODEX_LOCKDOWN,
+        adapterOptions: current.harness === "claude" ? { tools: "", strictMcpConfig: true } : GUIDE_CODEX_LOCKDOWN,
         warmth: "lazy",
       });
       const result = await (await client).turn({ input: prompt, timeoutMs: 120_000, signal });

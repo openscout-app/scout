@@ -113,6 +113,7 @@ export type CodexAppServerSessionOptions = {
   launchArgs?: string[];
   /** Use a dedicated stdio server with this Scout MCP profile and tool allowlist. */
   profiledScoutMcp?: ProfiledScoutMcp;
+  noMcp?: boolean;
   approvalPolicy?: CodexAppServerApprovalPolicy;
   sandbox?: CodexAppServerSandboxMode;
   /** Start the thread without writing it to Codex's session history. */
@@ -1293,6 +1294,7 @@ export class CodexAppServerTransport {
       env: normalizeEnvironmentOverrides(options.env),
       launchArgs: normalizeCodexAppServerLaunchArgs(options.launchArgs),
       profiledScoutMcp: options.profiledScoutMcp,
+      noMcp: options.noMcp,
       connection: resolveCodexAppServerConnectionConfig(options.connection),
       threadName: options.threadName?.trim() || null,
     });
@@ -1368,8 +1370,8 @@ export class CodexAppServerTransport {
     const handlers = this.connectionHandlers(() => connection);
     let daemonVersion: Promise<CodexAppServerDaemonVersion | null> | null = null;
     if (connectionConfig.mode === "attach") {
-      if (this.options.profiledScoutMcp) {
-        throw new Error("A dedicated Scout MCP profile requires a private Codex app-server; use foreground or background placement instead of attached.");
+      if (this.options.profiledScoutMcp || this.options.noMcp) {
+        throw new Error("A restricted MCP policy requires a private Codex app-server; use foreground or background placement instead of attached.");
       }
       // `codex app-server daemon version` only describes the default control
       // socket, and it is read-only: it never starts or restarts the daemon.
@@ -1405,6 +1407,8 @@ export class CodexAppServerTransport {
         env,
         codexExecutable,
         profiledScoutMcp: this.options.profiledScoutMcp,
+        noMcp: this.options.noMcp,
+        launchArgs,
       });
       signal.throwIfAborted();
       if (scoutMcp.unknownReason) {
@@ -1414,9 +1418,8 @@ export class CodexAppServerTransport {
         executable: codexExecutable,
         args: [
           "app-server",
-          ...(this.options.profiledScoutMcp ? [] : scoutMcp.args),
-          ...launchArgs,
-          ...(this.options.profiledScoutMcp ? scoutMcp.args : []),
+          ...(this.options.profiledScoutMcp || this.options.noMcp
+            ? [...launchArgs, ...scoutMcp.args] : [...scoutMcp.args, ...launchArgs]),
         ],
         cwd: this.options.cwd,
         env,

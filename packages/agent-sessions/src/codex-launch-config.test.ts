@@ -1,3 +1,4 @@
+import { renderedCodexTools } from "./codex-capabilities";
 import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -215,5 +216,36 @@ describe("codexHomeScoutMcpEntry with the real Codex CLI", () => {
       });
       if (config) expect(await get("scout")).toMatchObject({ enabled: false });
     }
+  });
+});
+
+describe("restricted Codex launches", () => {
+  test("reads namespaced and nested declarations without treating examples as grants", () => {
+    const tools = renderedCodexTools([
+      { type: "message", role: "user", content: "spawn_agent" },
+      { type: "additional_tools", role: "developer", tools: [
+        { type: "namespace", name: "functions", tools: [
+          { type: "custom", name: "exec", description: "Example: tools.exec_command()\n### `apply_patch`\n" },
+        ] },
+        { type: "namespace", name: "collaboration", tools: [{ type: "function", name: "spawn_agent" }] },
+      ] },
+    ]);
+    expect(tools).toEqual(["collaboration.spawn_agent", "functions.exec", "functions.exec.apply_patch"]);
+    expect(() => renderedCodexTools([])).toThrow("inventory");
+  });
+
+  test("refuses an unreadable inventory instead of inheriting the host", async () => {
+    const home = codexHome();
+    await expect(resolveScoutMcpCodexLaunch({
+      currentDirectory: home, codexExecutable: join(home, "missing"), noMcp: true,
+    })).rejects.toThrow("Codex inspection failed");
+  });
+
+  test.skipIf(!Bun.which("codex"))("rejects an inherited entry under the reserved role name", async () => {
+    const home = codexHome('[mcp_servers.scout_role]\ncommand = "other"\n');
+    await expect(resolveScoutMcpCodexLaunch({
+      currentDirectory: home, env: { ...process.env, CODEX_HOME: home, OPENSCOUT_CLI_BIN: process.execPath },
+      codexExecutable: Bun.which("codex"), profiledScoutMcp: { profile: "sessions", enabledTools: ["whoami"] },
+    })).rejects.toThrow("already configured");
   });
 });

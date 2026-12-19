@@ -40,8 +40,8 @@ describe("buildLocalCodexLaunchArgs", () => {
 
 describe("codexAdapterOptions", () => {
   test("passes a known sandbox, approval policy and extra launch args", () => {
-    expect(codexAdapterOptions({ sandbox: "read-only", approvalPolicy: "never", launchArgs: ["-c", "mcp_servers={}"] }))
-      .toEqual({ sandbox: "read-only", approvalPolicy: "never", launchArgs: ["-c", "mcp_servers={}"] });
+    expect(codexAdapterOptions({ sandbox: "read-only", approvalPolicy: "never", noMcp: true, launchArgs: ["-c", "features.browser_use=false"] }))
+      .toEqual({ sandbox: "read-only", approvalPolicy: "never", noMcp: true, launchArgs: ["-c", "features.browser_use=false"] });
   });
 
   test("drops unknown values and keeps the app-server defaults when unset", () => {

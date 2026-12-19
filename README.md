@@ -81,6 +81,15 @@ Then run `scout doctor` again. If readiness fails, follow the first blocking
 diagnostic. See [Install Scout](./install.md) for Linux service configuration
 and recovery steps.
 
+With Bun, run `scout doctor --capabilities` from the directory you want to
+check. It previews three Codex policies for Scoutbot, Guide and local runs
+that opt out of MCP. It checks native delegation, Scoutbot shell tools,
+enabled MCP servers and the configured Scoutbot allowlist. Add `--json` for
+expected and observed names. Exit codes are 0 for a match, 1 for drift and
+2 when Codex cannot report the evidence. This checks a fresh launch with
+the current home and directory. It does not inspect an existing thread,
+call MCP tools or send a model turn.
+
 From a project directory, inspect your identity and available harnesses:
 
 ```bash

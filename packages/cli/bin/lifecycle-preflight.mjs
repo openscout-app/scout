@@ -292,6 +292,8 @@ export const NODE_DOCTOR_HELP = [
 export const DOCTOR_HELP = [
     "Usage: scout doctor [--detail | --json] [--context-root <path>] [--fix [--dry-run] [--yes] [--force]]",
     "       scout doctor --host [--json]",
+    "       scout doctor --capabilities [--context-root <path>] [--json]",
+    "--capabilities  Inspect restricted Codex launches (native tools and MCP configuration).",
     "", "Bun CLI:", "Default: concise checks as they finish, with a 6-second deadline per check.",
     "FAIL means observed impairment; ? means inconclusive, not confirmed failure.",
     "Exit codes: 0 ready, 1 impaired, 2 inconclusive.",

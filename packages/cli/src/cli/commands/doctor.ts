@@ -100,6 +100,13 @@ export async function runDoctorCommand(context: ScoutCommandContext, args: strin
   }
   const options = parseDoctorCommandOptions(args, defaultScoutContextDirectory(context));
   const outputJson = context.output.mode === "json" || options.json;
+  if (options.capabilities) {
+    const { codexCapabilityReport, renderCodexCapabilityReport } = await import("../codex-capability-report.ts");
+    const report = await codexCapabilityReport(options.currentDirectory, context.env);
+    context.output.writeText(outputJson ? JSON.stringify(report) : renderCodexCapabilityReport(report));
+    process.exitCode = report.exitCode;
+    return;
+  }
   if (options.host) {
     await runHostDoctor(context, outputJson);
     return;
