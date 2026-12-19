@@ -372,4 +372,63 @@ describe("EphemeralPresenceBus", () => {
     expect(resurrected).toEqual({ accepted: false, reason: "auth_generation_revoked", auditRowsWritten: 0 });
     db.close();
   });
+
+  test("cancel, requeue, hasQueued, and dispatchNext deliver or safely requeue on failure", async () => {
+    const db = new Database(":memory:");
+    const queue = new SessionFollowupQueueService({
+      hostNodeId: "node-a",
+      database: db,
+    });
+
+    expect(queue.hasQueued("sess-drain")).toBe(false);
+    const first = queue.enqueue({
+      sessionId: "sess-drain",
+      requestId: "req-drain-1",
+      body: "First queued prompt",
+      actorId: "operator",
+    }).item;
+    const second = queue.enqueue({
+      sessionId: "sess-drain",
+      requestId: "req-drain-2",
+      body: "Second queued prompt",
+      actorId: "person.guest",
+      shareId: "shr-active",
+    }).item;
+    expect(queue.hasQueued("sess-drain")).toBe(true);
+
+    // Cancelling one item leaves the other intact
+    const cancelled = queue.cancel("sess-drain", second.id, "operator_cancelled");
+    expect(cancelled?.state).toBe("cancelled");
+    expect(cancelled?.cancelReason).toBe("operator_cancelled");
+    expect(queue.cancel("sess-drain", second.id)).toBeNull();
+    expect(queue.list("sess-drain").map((item) => item.id)).toEqual([first.id]);
+
+    // Transient delivery failure restores item back to queued
+    const failed = await queue.dispatchNext("sess-drain", {
+      deliver: async () => ({ ok: false, detail: "temporarily unreachable" }),
+    });
+    expect(failed.dispatched).toBe(false);
+    expect(failed.reason).toBe("delivery_failed");
+    expect(failed.item?.state).toBe("queued");
+    expect(queue.hasQueued("sess-drain")).toBe(true);
+
+    // Subsequent delivery succeeds and drains the queue
+    const deliveredBodies: string[] = [];
+    const ok = await queue.dispatchNext("sess-drain", {
+      deliver: async (item) => {
+        deliveredBodies.push(item.body);
+        return { ok: true, receipt: { id: "rcpt-1" } };
+      },
+    });
+    expect(ok.dispatched).toBe(true);
+    expect(ok.item?.state).toBe("dispatched");
+    expect(deliveredBodies).toEqual(["First queued prompt"]);
+    expect(queue.hasQueued("sess-drain")).toBe(false);
+
+    const empty = await queue.dispatchNext("sess-drain", {
+      deliver: async () => ({ ok: true }),
+    });
+    expect(empty).toEqual({ dispatched: false, item: null, reason: "empty" });
+    db.close();
+  });
 });

@@ -2147,6 +2147,18 @@ const flightLifecycleService = new BrokerFlightLifecycleService({
       void workOrchestrator.onTerminalFlight(flight, invocation)
         .catch((error) => console.error("[openscout-runtime] work orchestrator advance failed", error));
     }
+    if (followupQueueService) {
+      const endpoint = homeEndpointForAgent(runtime.peek(), flight.targetAgentId);
+      const candidates = new Set(
+        [endpoint?.sessionId, invocation?.conversationId, flight.id, flight.targetAgentId]
+          .filter((value): value is string => typeof value === "string" && value.trim().length > 0),
+      );
+      for (const candidate of candidates) {
+        if (!followupQueueService.hasQueued(candidate)) continue;
+        void drainSessionFollowupQueue(candidate, { onlyIfIdle: false })
+          .catch((error) => console.error("[openscout-runtime] followup queue drain failed", error));
+      }
+    }
     // Role lifecycle (orchestrator post_ask_summary, etc.). Best-effort; never
     // fail the flight record path. Uses a short-lived SQLite connection so we
     // don't hold the projection store lock.
@@ -2906,6 +2918,100 @@ const followupQueueService = routeAliasDatabase ? new SessionFollowupQueueServic
   database: routeAliasDatabase,
   currentAuthGeneration: () => shareCustodyService?.currentAuthGeneration() ?? 1,
 }) : undefined;
+
+const drainingFollowupSessions = new Set<string>();
+
+function isFollowupItemAllowed(item: import("@openscout/protocol").QueuedSessionFollowup): boolean {
+  if (!item.shareId) return true;
+  if (!shareCustodyService) return true;
+  if (item.authGeneration < shareCustodyService.currentAuthGeneration()) return false;
+  const share = shareCustodyService.getShare(item.shareId);
+  return Boolean(share && !share.revokedAt);
+}
+
+async function drainSessionFollowupQueue(
+  sessionId: string,
+  options: { onlyIfIdle?: boolean } = {},
+): Promise<import("./presence-fleet/followup-queue.js").DispatchFollowupResult> {
+  if (!followupQueueService) {
+    return { dispatched: false, item: null, reason: "empty" };
+  }
+  const key = sessionId.trim();
+  if (!key || !followupQueueService.hasQueued(key)) {
+    return { dispatched: false, item: null, reason: "empty" };
+  }
+  if (drainingFollowupSessions.has(key)) {
+    return { dispatched: false, item: null, reason: "session_busy", detail: "Follow-up dispatch already in progress for this session." };
+  }
+  if (options.onlyIfIdle) {
+    const target = resolveSessionActuationTarget(key, {});
+    if (target.kind === "local" && findActiveFlightForLocalEndpoint(target.endpoint, true)) {
+      return { dispatched: false, item: null, reason: "session_busy", detail: "Session is busy; follow-up will send when the current turn ends." };
+    }
+  }
+  drainingFollowupSessions.add(key);
+  try {
+    return await followupQueueService.dispatchNext(key, {
+      isAllowed: isFollowupItemAllowed,
+      deliver: async (item) => {
+        const steered = await steerBrokerSession(item.sessionId, {
+          prompt: item.body,
+          requestId: item.requestId,
+          attribution: {
+            actorId: item.actorId,
+            rootActorId: item.actorId,
+            source: item.shareId ? "scoped" : "local-admin",
+            ...(item.shareId ? { via: { shareId: item.shareId } } : {}),
+          },
+          allowRemoteForward: true,
+          ...(item.hostNodeId && item.hostNodeId !== nodeId ? { host: item.hostNodeId } : {}),
+        });
+        if (steered.ok && steered.steered) {
+          return { ok: true, detail: steered.detail ?? "Steered active session.", receipt: steered };
+        }
+        const conversation = runtime.conversation(item.sessionId);
+        if (conversation) {
+          const messageId = createRuntimeId("msg");
+          await postConversationMessage({
+            id: messageId,
+            conversationId: conversation.id,
+            actorId: item.actorId,
+            originNodeId: nodeId,
+            class: "agent",
+            body: item.body,
+            visibility: "workspace",
+            policy: "durable",
+            createdAt: Date.now(),
+            metadata: {
+              followupQueueId: item.id,
+              followupRequestId: item.requestId,
+              ...(item.shareId ? { shareId: item.shareId } : {}),
+            },
+          });
+          return { ok: true, detail: `Posted follow-up to conversation ${conversation.id}.`, receipt: { messageId, conversationId: conversation.id } };
+        }
+        const accepted = await deliveryAcceptanceService.accept({
+          requestId: item.requestId,
+          requesterId: item.actorId,
+          requesterNodeId: nodeId,
+          intent: "consult",
+          body: item.body,
+          target: {
+            kind: "session_id",
+            sessionId: item.sessionId,
+            ...(item.hostNodeId && item.hostNodeId !== nodeId ? { host: item.hostNodeId } : {}),
+          },
+          targetSessionId: item.sessionId,
+          ensureAwake: true,
+          labels: ["followup-queue", ...(item.shareId ? [`share:${item.shareId}`] : [])],
+        });
+        return { ok: true, detail: `Dispatched follow-up to session ${item.sessionId}.`, receipt: accepted };
+      },
+    });
+  } finally {
+    drainingFollowupSessions.delete(key);
+  }
+}
 
 const presenceBus = new EphemeralPresenceBus({
   currentAuthGeneration: () => shareCustodyService?.currentAuthGeneration() ?? 1,
@@ -6866,6 +6972,7 @@ const routeRequest = createBrokerHttpRouter({
   shareCustodyService,
   lineageService,
   followupQueueService,
+  drainSessionFollowupQueue,
   presenceBus,
   readFleetProviderQuotas,
   observerSupervisor,
