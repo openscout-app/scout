@@ -812,7 +812,7 @@ describe("Spine Hard Kernel — schema, writer, reader & invariants", () => {
       for (const [coll, filter] of [
         ["grant", { kind: "workload" }],
         ["grant", { subjectId: "a1", kind: "workload" }],
-        ["delivery", { targetId: "a1" }],
+        ["delivery", { targetId: "a1", messageId: "m1" }],
         ["delivery", { invocationId: "inv_1", status: "queued" }],
       ] as Array<[SpineCollection, Record<string, unknown>]>) {
         try {
@@ -1173,7 +1173,7 @@ describe("Spine Hard Kernel — schema, writer, reader & invariants", () => {
         ["message", {}, curMsgGlobal], ["message", { conversationId: "c1" }, curSeq], ["message", { actorId: "a1" }, curSeq],
         ["invocation", {}, curTuple], ["invocation", { requesterId: "a1" }, curTuple], ["invocation", { targetActorId: "a1" }, curTuple], ["invocation", { parentId: "i0" }, curTuple], ["invocation", { conversationId: "c1" }, curTuple],
         ["flight", {}, curTuple], ["flight", { invocationId: "i1" }, curTuple], ["flight", { state: "running" }, curTuple], ["flight", { targetActorId: "a1" }, curTuple], ["flight", { targetActorId: "a1", state: "running" }, curTuple],
-        ["delivery", {}, curTuple], ["delivery", { status: "queued" }, curTuple], ["delivery", { targetId: "a1", status: "queued" }, curTuple], ["delivery", { invocationId: "i1" }, curId], ["delivery", { messageId: "m1" }, curId],
+        ["delivery", {}, curTuple], ["delivery", { status: "queued" }, curTuple], ["delivery", { targetId: "a1" }, curTuple], ["delivery", { targetId: "a1", status: "queued" }, curTuple], ["delivery", { invocationId: "i1" }, curId], ["delivery", { messageId: "m1" }, curId],
         ["decision", {}, curTuple], ["decision", { status: "pending" }, curTuple], ["decision", { flightId: "f1" }, curTuple], ["decision", { decidedWithoutOperator: true }, curTuple],
         ["grant", {}, curId], ["grant", { subjectId: "a1" }, curId], ["grant", { status: "active" }, curId], ["grant", { subjectId: "a1", status: "active" }, curId], ["grant", { kind: "workload", status: "active" }, curId],
         ["show", {}, curTuple], ["show", { conversationId: "c1" }, curTuple],

@@ -19,11 +19,11 @@
  * sessions; the stats endpoint reports event-loop delay so a stall shows up
  * as a number instead of a guess.
  */
-import { createLoopbackAuthority, LOOPBACK_PROOF_HEADER, publishLoopbackKey, sharedMcpKeyFile } from "@openscout/runtime/client";
+import { createLoopbackAuthority, eventsKeyFile, LOOPBACK_PROOF_HEADER, publishLoopbackKey, sharedMcpKeyFile } from "@openscout/runtime/client";
 import { resolveOpenScoutStateDirectory } from "@openscout/runtime/config";
 import { randomUUID } from "node:crypto";
 import { homedir, hostname, networkInterfaces } from "node:os";
-import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import type { Server } from "@modelcontextprotocol/sdk/server/index.js";
@@ -32,6 +32,8 @@ import { resolveScoutBrokerUrl } from "../lib/core/broker/service.ts";
 import { codexThreadIdFromMeta, codexTurnIdFromMeta, findCodexRollout, readCodexRolloutCwd } from "./codex-threads.ts";
 import { findLoopbackPeerPid, isProcessAlive, resolvePeerIdentity, type PeerIdentity } from "./peer-process.ts";
 import { resolveLocalMcpProfile, type LocalMcpProfile } from "./local-tool-profile.ts";
+import { localEventReader } from "./scout-mcp.ts";
+import { MCP_EVENTS_PROTOCOL } from "@openscout/protocol";
 import { createSharedScoutTools, type ScoutSessionContext, type SharedToolRequest } from "./shared-tools.ts";
 
 /** Keys that name one session. The shared process's own values never leak into a connection. */
@@ -358,11 +360,14 @@ export function startSharedScoutMcpServer(options: SharedMcpServerOptions = {}):
     return turn.context;
   };
 
+  const stateDirectory = resolveOpenScoutStateDirectory(baseEnv);
+  const modernInFlight = new Map<number, number>();
   const open = async (request: Request, clientPort: number): Promise<Response> => {
-    // Clients may probe first (Claude sends server/discover). Only an
-    // initialize opens a session; answer anything else as the SDK would,
-    // without the cost of resolving the peer.
-    if (!(await isInitializeRequest(request))) return jsonRpcError(400, -32000, "Bad Request: Server not initialized");
+    // Revision 2026-07-28 is stateless. Never let a client-supplied
+    // clientInfo or session id stand in for the OS peer on these requests.
+    const modern = request.headers.get("mcp-protocol-version") === MCP_EVENTS_PROTOCOL
+      && baseEnv.OPENSCOUT_MCP_EVENTS !== "0" && existsSync(eventsKeyFile(stateDirectory));
+    if (!modern && !(await isInitializeRequest(request))) return jsonRpcError(400, -32000, "Bad Request: Server not initialized");
     const peerPid = await findLoopbackPeerPid(clientPort);
     if (!peerPid) return new Response("could not find the local process for this connection", { status: 403 });
     const identity = await (options.resolveIdentity ?? resolvePeerIdentity)(peerPid);
@@ -372,7 +377,8 @@ export function startSharedScoutMcpServer(options: SharedMcpServerOptions = {}):
       return new Response(`Scout MCP: ${mismatch}. Use that runtime's own MCP server.`, { status: 409 });
     }
     const env = sessionEnvironment(baseEnv, identity.env);
-    if (options.notifications) env.OPENSCOUT_MCP_ENABLE_NOTIFICATIONS = "1";
+    if (modern) env.OPENSCOUT_MCP_ENABLE_NOTIFICATIONS = "0";
+    else if (options.notifications) env.OPENSCOUT_MCP_ENABLE_NOTIFICATIONS = "1";
     const lifetime = new AbortController();
     let server: Server | undefined;
     let connection: Connection | undefined;
@@ -385,6 +391,31 @@ export function startSharedScoutMcpServer(options: SharedMcpServerOptions = {}):
         notify: (params) => server!.notification({ method: "notifications/scout/reply", params }),
       },
     };
+    if (modern) {
+      if (identity.harness !== "claude" || !identity.sessionId || env.CLAUDE_CODE_EXPERIMENTAL_MCP_EVENTS !== "1") {
+        return jsonRpcError(400, -32000, "Use initialize for this client");
+      }
+      const active = modernInFlight.get(peerPid) ?? 0;
+      if (active >= maxInFlight) return new Response("too many requests in flight for this process", { status: 429 });
+      modernInFlight.set(peerPid, active + 1);
+      clientPids.add(peerPid);
+      registerClient(peerPid);
+      try {
+        const { createModernScoutHandler, eventBrokerClient } = await import("./mcp-events.ts");
+        const reader = await localEventReader(env, context.currentDirectory, identity.sessionId);
+        server = tools.connect(context);
+        const handler = await createModernScoutHandler(reader, server, eventBrokerClient(serverRuntimeUrl, stateDirectory));
+        try { return await handler.fetch(request); }
+        finally { await handler.close(); }
+      } catch {
+        return jsonRpcError(503, -32603, "Local MCP Events unavailable; use initialize for legacy tools");
+      } finally {
+        lifetime.abort();
+        const remaining = modernInFlight.get(peerPid)! - 1;
+        if (remaining) modernInFlight.set(peerPid, remaining);
+        else modernInFlight.delete(peerPid);
+      }
+    }
     server = tools.connect(async (call: SharedToolRequest) => {
       // Catalog traffic (tools/list, prompts) is the same for every thread.
       if (!connection || identity.harness !== "codex" || call.method !== "tools/call") return context;

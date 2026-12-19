@@ -1,3 +1,4 @@
+import { claudeEventEnvironment } from "./managed-agent-environment.js";
 import { randomUUID } from "node:crypto";
 import type { AgentEndpoint } from "@openscout/protocol";
 import { stat } from "node:fs/promises";
@@ -193,6 +194,7 @@ export async function startRexAgent<T>(
   const nativeSessionId = input.harness === "claude" ? randomUUID() : undefined;
   const harnessArgs = nativeSessionId ? ["--session-id", nativeSessionId, "--name", name] : ["-c", "check_for_update_on_startup=false"];
   const command = ["/usr/bin/env", ...unsets.flatMap(key => ["-u", key]),
+    ...(input.harness === "claude" ? claudeEventEnvironment().map(([key, value]) => `${key}=${value}`) : []),
     ...userSpawnPaneAssignments().map(([key, value]) => `${key}=${value}`),
     `OPENSCOUT_AGENT=${agentId}`, `OPENSCOUT_SETUP_CWD=${input.projectPath}`, `OPENSCOUT_HARNESS=${input.harness}`, executable.path, ...harnessArgs];
   // Rex creates one window and returns its exact block. Never retry creation on a timeout.
