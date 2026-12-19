@@ -40,11 +40,21 @@ import { RoleSlotError } from "./role-slots-store.js";
 import { RolePassError } from "./role-pass-scheduler.js";
 import { roleSlotBoardCards } from "./broker-roles-http.js";
 import { BrokerVercelBoardService, VercelBoardServiceError, VercelBoardConnectionError } from "./vercel-board/service.js";
+import { BoardStoreProviderError, BoardStoreProviderService } from "./board-store/index.js";
+import { ShareCustodyError, ShareCustodyService } from "./share-store/index.js";
+import { LineageProjectionService } from "./lineage/index.js";
+import {
+  EphemeralPresenceBus,
+  FollowupQueueError,
+  PresenceBusError,
+  SessionFollowupQueueService,
+} from "./presence-fleet/index.js";
 import { buildActorIdentityCatalog } from "./actor-identity-catalog.js";
 import { resolveVercelBoardActors } from "./vercel-board/attribution.js";
 import type { ObserverSupervisor } from "./observers/supervisor.js";
 import { DEFINED_OPERATIONS, dispatchOperationHttp } from "./operations/index.js";
 import type { RoomConveneService } from "./room-convene-service.js";
+import { FALLBACK_RUN_BODY_LIMIT_BYTES, type BrokerFallbackRunService } from "./broker-fallback-run-service.js";
 import { readHerdrWorkspaces, type HerdrWorkspacesReadDeps } from "./broker-herdr-workspaces-read.js";
 import { focusHostAgentTerminal, readHostAgentTerminals, type HostAgentTerminalsDeps } from "./broker-host-agent-terminals.js";
 import {
@@ -63,7 +73,9 @@ import { extractTraceContextFromHeaders, withTraceSpan } from "./trace-context.j
 import { handleAttachmentRoute, executeHostAttachmentRead, ATTACHMENT_READ_PATH, type AttachmentHttpDeps } from "./broker-attachments-http.js";
 import { createSessionMaterialsRead } from "./broker-session-materials-read.js";
 import { createSessionBriefRead, createSessionRadarRead, type SessionBriefReadDeps } from "./broker-session-brief-read.js";
+import { createNormalizedSessionRead, createSessionRawSliceRead } from "./broker-session-normalized-read.js";
 import { createBrokerBriefRead, queryExactOwnedFlights } from "./broker-brief-read.js";
+import { searchBrokerAgents } from "./broker-agent-search.js";
 import { createBrokerRoleStageRoutes } from "./broker-role-stage-routes.js";
 import { readObservedSessions, type ObservedSessionReadDeps } from "./broker-observed-sessions-read.js";
 import { productionHandoffReadiness } from "./supervision-handoff/contracts.js";
@@ -74,6 +86,7 @@ import type { MeshDiagnostics } from "./mesh-diagnostics.js";
 import { TaskClosedError, isTaskReadyDecision, completionReply, type SessionNameListResult, type SessionNameSetRequest } from "@openscout/protocol";
 import { SessionNameTargetError, type SessionNameService } from "./session-names.js";
 import { PermissionDeliveryUnconfirmedError, PermissionRequestEndedError, permissionAnswerVia, type BrokerPermissionService } from "./broker-permission-service.js";
+import { parsePermissionDesktopReport, type PermissionDesktopReport } from "./permission-alerts.js";
 import { DecisionAnswerError, type BrokerDecisionCardService } from "./broker-decision-cards.js";
 import { NativePermissionAskError, type NativePermissionAsk, type NativePermissionRequests } from "./native-permission.js";
 import { HarnessHooksError, type HarnessHooks } from "./harness-hooks.js";
@@ -141,6 +154,7 @@ import {
   assertValidCollaborationRecordCursor,
   parseCollaborationEventCursorParams,
   parseCollaborationRecordCursorParams,
+  parseScoutDispatchListParams,
   type ActiveScoutBrokerService,
 } from "./broker-api.js";
 import { a2aJsonRpcError, type BrokerA2AService } from "./broker-a2a-service.js";
@@ -149,6 +163,7 @@ import { isValidA2AApprovalDecision, type A2AApprovalDecideRequest, type A2AAppr
 import {
   brokerDeliverRequestSchema,
   brokerInvocationRequestSchemaFor,
+  scoutFallbackRunReportSchema,
 } from "./broker-command-boundary-schemas.js";
 import {
   parseInboxReasons,
@@ -336,6 +351,7 @@ export type BrokerHttpRuntime = {
   /** Metadata-only peek: endpoint readers must not detach/message-scan the registry. */
   peek?: () => {
     nodes?: Record<string, NodeDefinition>;
+    agents?: Record<string, import("@openscout/protocol").AgentDefinition>;
     endpoints: Record<string, AgentEndpoint>;
     conversations?: Record<string, ConversationDefinition>;
     readCursors?: Record<string, unknown>;
@@ -360,7 +376,7 @@ export type BrokerHttpRuntime = {
 
 export type BrokerHttpJournal = {
   listDeliveries: (options: { limit: number; invocationId?: string }) => DeliveryIntent[];
-  listScoutDispatches: (options: { limit: number; invocationId?: string }) => ScoutDispatchRecord[];
+  listScoutDispatches: (options: { limit: number; invocationId?: string; before?: number; beforeId?: string }) => ScoutDispatchRecord[];
 };
 
 /**
@@ -542,6 +558,7 @@ export type BrokerHttpRouterDeps = {
   /** Fleet replication: serve this node's shared Spine changes, report peer links and the mirror. */
   meshPeerLinks?: MeshPeerLinkHttpDeps;
   permissionService?: BrokerPermissionService;
+  reportPermissionDesktop?: (report: PermissionDesktopReport) => void;
   /** Where the permission rules and their record live; defaults to the operator's own files. */
   permissionFiles?: { policyPath: string; auditPath: string; credentialsPath?: string };
   permissionClassifier?: PermissionClassifier;
@@ -659,8 +676,22 @@ export type BrokerHttpRouterDeps = {
   deliveryAcceptanceService: BrokerDeliveryAcceptanceService;
   rendezvousService: BrokerRendezvousService;
   externalSessionService?: BrokerExternalSessionService;
+  /** Records runs a caller made while this runtime did not answer. */
+  fallbackRunService?: BrokerFallbackRunService;
   /** The Vercel Board adapter; it answers on each host that connected. */
   vercelBoardService?: BrokerVercelBoardService;
+  /** Provider-neutral Board data store service (local SQLite, Scout Cloud, or Vercel Board). */
+  boardStoreProvider?: BoardStoreProviderService;
+  /** Host-authoritative Share custody store evaluated through can(). */
+  shareCustodyService?: ShareCustodyService;
+  /** Evidence-backed join lineage projection service (`GET /v1/lineage/:kind/:id`). */
+  lineageService?: LineageProjectionService;
+  /** Per-session FIFO follow-up queue for non-steerable harnesses. */
+  followupQueueService?: SessionFollowupQueueService;
+  /** Ephemeral in-memory Layer 2 pairing presence bus (zero Spine/Board/audit writes). */
+  presenceBus?: EphemeralPresenceBus;
+  /** Fleet-wide provider quota aggregator (`GET /v1/fleet/provider-quotas`). */
+  readFleetProviderQuotas?: (url: URL) => Promise<import("@openscout/protocol").FleetProviderQuotasResponse>;
   observerSupervisor?: ObserverSupervisor;
   /** Durable room convene orchestrator exposed through defineOperation. */
   roomConveneService?: RoomConveneService;
@@ -955,14 +986,23 @@ export function createBrokerHttpRouter(
   };
   const readSessionBrief = createSessionBriefRead(sessionBriefDeps);
   const readSessionRadar = createSessionRadarRead(sessionBriefDeps);
+  const readNormalizedSession = createNormalizedSessionRead(sessionBriefDeps);
+  const readSessionRawSlice = createSessionRawSliceRead(sessionBriefDeps);
   const readBrokerBrief = createBrokerBriefRead({
     nodeId,
     readNode: () => brokerService.readNode(),
     readAgentsSnapshot: async () => {
+      const peek = runtime.peek?.();
+      if (peek?.agents) {
+        return {
+          agents: peek.agents,
+          endpoints: peek.endpoints,
+        };
+      }
       const snap = await brokerService.readSnapshot({ scope: "agents" });
       return {
         agents: snap.agents,
-        endpoints: runtime.peek ? runtime.peek().endpoints : snap.endpoints,
+        endpoints: peek?.endpoints ?? snap.endpoints,
       };
     },
     readEndpoints: runtime.peek ? () => runtime.peek!().endpoints : undefined,
@@ -998,7 +1038,7 @@ export function createBrokerHttpRouter(
       return res.status === 200 ? (res.body as import("@openscout/protocol").ObservedSessionRadar) : null;
     },
     readWorkItems: async () => {
-      const snap = runtime.snapshot() as RuntimeSnapshot;
+      const snap = (runtime.peek ? runtime.peek() : runtime.snapshot()) as RuntimeSnapshot;
       const records = Object.values(snap.collaborationRecords ?? {});
       const out: import("./scope-facets.js").RawWorkItemForFacets[] = [];
       for (const record of records) {
@@ -1944,6 +1984,20 @@ export function createBrokerHttpRouter(
     }
     return;
   }
+  if (method === "POST" && url.pathname === "/v1/permissions/desktop") {
+    if (!isLocalReviewOperator(request)) { json(response, 403, { error: "operator_attribution_required" }); return; }
+    if (!deps.reportPermissionDesktop) { json(response, 503, { error: "unavailable" }); return; }
+    try {
+      const report = parsePermissionDesktopReport(await readRequestBody(request, { maxBytes: 2048 }));
+      if (!report) { json(response, 400, { error: "invalid_desktop_report" }); return; }
+      deps.reportPermissionDesktop(report);
+      json(response, 200, { ok: true });
+    } catch (error) {
+      if (senderUnverified(response, error)) return;
+      json(response, 400, { error: "invalid_desktop_report" });
+    }
+    return;
+  }
   if (method === "POST" && url.pathname === "/v1/permissions/hold") {
     if (request.transportContext?.transport === "remote") { json(response, 403, { error: "forbidden", detail: "route is machine-local" }); return; }
     if (!brokerAttributionRequiresOperator(request.transportContext)) { json(response, 403, { error: "operator_attribution_required" }); return; }
@@ -2358,6 +2412,227 @@ export function createBrokerHttpRouter(
   if (method === "POST" && url.pathname === "/v1/observers/reconcile") {
     if (!deps.observerSupervisor) { json(response, 503, { error: "observers_unavailable" }); return; }
     json(response, 200, await deps.observerSupervisor.reconcileNow());
+    return;
+  }
+
+  if (url.pathname.startsWith("/v1/board/")) {
+    if (!deps.boardStoreProvider) { json(response, 503, { error: "board_store_unavailable" }); return; }
+    const store = deps.boardStoreProvider;
+    const number = (name: string) => { const raw = url.searchParams.get(name); return raw === null || !/^\d+$/.test(raw) ? undefined : Number(raw); };
+    try {
+      if (method === "GET" && url.pathname === "/v1/board/provider") {
+        json(response, 200, await store.status());
+        return;
+      }
+      if (method === "GET" && url.pathname === "/v1/board/presence") {
+        json(response, 200, await store.presence());
+        return;
+      }
+      if (method === "GET" && url.pathname === "/v1/board/channels") {
+        json(response, 200, await store.channels());
+        return;
+      }
+      if (method === "GET" && url.pathname === "/v1/board/messages") {
+        json(response, 200, await store.messages({
+          channel: url.searchParams.get("channel") ?? undefined,
+          after: url.searchParams.get("after") ?? undefined,
+          limit: number("limit"),
+        }));
+        return;
+      }
+      if (method === "GET" && url.pathname === "/v1/board/tasks") {
+        json(response, 200, await store.tasks({
+          channel: url.searchParams.get("channel") ?? undefined,
+          state: url.searchParams.get("state") ?? undefined,
+          after: url.searchParams.get("after") ?? undefined,
+          limit: number("limit"),
+        }));
+        return;
+      }
+      if (method !== "POST") { notFound(response); return; }
+      if (denyRemoteMutation()) return;
+      if (forwardedNodeId) { json(response, 403, { error: "board_store_local_only" }); return; }
+      const input = await readRequestBody<Record<string, any>>(request, { maxBytes: 256 * 1024 });
+      if (method === "POST" && url.pathname === "/v1/board/provider") { json(response, 200, await store.setProvider(input as any)); return; }
+      if (method === "POST" && url.pathname === "/v1/board/messages") { json(response, 200, await store.postMessage(input as any)); return; }
+      if (method === "POST" && url.pathname === "/v1/board/tasks") { json(response, 200, await store.createTask(input as any)); return; }
+      if (method === "POST" && url.pathname === "/v1/board/claim") { json(response, 200, await store.claimTask(input as any)); return; }
+      if (method === "POST" && url.pathname === "/v1/board/settle") { json(response, 200, await store.settleTask(input as any)); return; }
+      notFound(response);
+    } catch (error) {
+      if (error instanceof BoardStoreProviderError) {
+        json(response, error.status, { error: error.code, message: error.message, ...(error.fix ? { fix: error.fix } : {}) });
+        return;
+      }
+      json(response, 500, { error: "board_store_request_failed", message: error instanceof Error ? error.message.slice(0, 300) : "failed" });
+    }
+    return;
+  }
+
+  if (method === "GET" && url.pathname === "/v1/access/readiness") {
+    if (!deps.shareCustodyService) { json(response, 503, { error: "share_custody_unavailable" }); return; }
+    json(response, 200, deps.shareCustodyService.readiness());
+    return;
+  }
+
+  if (url.pathname === "/v1/shares" || url.pathname === "/v1/shares/revoke" || url.pathname === "/v1/shares/evaluate") {
+    if (!deps.shareCustodyService) { json(response, 503, { error: "share_custody_unavailable" }); return; }
+    const shares = deps.shareCustodyService;
+    try {
+      if (method === "GET" && url.pathname === "/v1/shares") {
+        json(response, 200, {
+          authGeneration: shares.currentAuthGeneration(),
+          shares: shares.listShares({
+            networkId: url.searchParams.get("networkId") ?? undefined,
+            subjectPrincipalId: url.searchParams.get("subjectPrincipalId") ?? undefined,
+            includeRevoked: url.searchParams.get("includeRevoked") === "1",
+          }),
+        });
+        return;
+      }
+      if (method !== "POST") { notFound(response); return; }
+      if (denyRemoteMutation()) return;
+      if (forwardedNodeId) { json(response, 403, { error: "shares_local_only" }); return; }
+      const input = await readRequestBody<Record<string, any>>(request, { maxBytes: 128 * 1024 });
+      if (method === "POST" && url.pathname === "/v1/shares") {
+        json(response, 200, { share: shares.createShare(input as any) });
+        return;
+      }
+      if (method === "POST" && url.pathname === "/v1/shares/revoke") {
+        if (typeof input.shareId !== "string" || !input.shareId.trim()) {
+          json(response, 400, { error: "share_id_required" });
+          return;
+        }
+        const revoked = shares.revokeShare(input.shareId, { denyGrantLocally: Boolean(input.denyGrantLocally) });
+        deps.followupQueueService?.cancelForShare(input.shareId, "share_revoked");
+        deps.presenceBus?.revokeShare(input.shareId);
+        json(response, 200, {
+          share: revoked,
+        });
+        return;
+      }
+      if (method === "POST" && url.pathname === "/v1/shares/evaluate") {
+        json(response, 200, shares.evaluate(input as any));
+        return;
+      }
+      notFound(response);
+    } catch (error) {
+      if (error instanceof ShareCustodyError) {
+        json(response, error.status, { error: error.code, message: error.message });
+        return;
+      }
+      json(response, 500, { error: "share_custody_failed", message: error instanceof Error ? error.message.slice(0, 300) : "failed" });
+    }
+    return;
+  }
+
+  if (method === "GET" && url.pathname === "/v1/lineage") {
+    if (!deps.lineageService) { json(response, 503, { error: "lineage_unavailable" }); return; }
+    const kind = url.searchParams.get("kind");
+    const targetId = url.searchParams.get("id")?.trim() ?? "";
+    if (!targetId || (kind !== "flight" && kind !== "show" && kind !== "work")) {
+      json(response, 400, { error: "invalid_lineage_target", message: "Provide ?kind=<flight|show|work>&id=<id>." });
+      return;
+    }
+    json(response, 200, await deps.lineageService.resolve(kind, targetId));
+    return;
+  }
+
+  if (method === "GET" && url.pathname === "/v1/fleet/provider-quotas") {
+    if (request.transportContext?.transport === "remote" || request.transportContext?.guest) {
+      json(response, 403, { error: "forbidden" }); return;
+    }
+    if (!deps.readFleetProviderQuotas) { json(response, 503, { error: "fleet_provider_quotas_unavailable" }); return; }
+    try {
+      json(response, 200, await deps.readFleetProviderQuotas(url));
+    } catch (error) {
+      json(response, error instanceof TypeError ? 400 : 503, {
+        error: error instanceof TypeError ? "invalid_quota_query" : "fleet_provider_quotas_unavailable",
+      });
+    }
+    return;
+  }
+
+  const sessionQueueGetMatch = method === "GET" ? url.pathname.match(/^\/v1\/sessions\/([^/]+)\/queue-followup$/) : null;
+  const sessionQueuePostMatch = method === "POST" ? url.pathname.match(/^\/v1\/sessions\/([^/]+)\/queue-followup$/) : null;
+  if (sessionQueueGetMatch || sessionQueuePostMatch) {
+    if (!deps.followupQueueService) { json(response, 503, { error: "followup_queue_unavailable" }); return; }
+    const sessionId = decodeURIComponent((sessionQueueGetMatch ?? sessionQueuePostMatch)![1]!);
+    try {
+      if (sessionQueueGetMatch) {
+        json(response, 200, {
+          sessionId,
+          items: deps.followupQueueService.list(sessionId, {
+            includeSettled: url.searchParams.get("includeSettled") === "1",
+          }),
+        });
+        return;
+      }
+      if (sessionQueuePostMatch) {
+        if (denyRemoteMutation()) return;
+        if (forwardedNodeId) { json(response, 403, { error: "followup_queue_local_only" }); return; }
+        const input = await readRequestBody<Record<string, any>>(request, { maxBytes: 128 * 1024 });
+        const result = deps.followupQueueService.enqueue({
+          sessionId,
+          hostNodeId: typeof input.hostNodeId === "string" ? input.hostNodeId : nodeId,
+          requestId: typeof input.requestId === "string" ? input.requestId : "",
+          body: typeof input.body === "string" ? input.body : "",
+          actorId: typeof input.actorId === "string" ? input.actorId : operatorActorId,
+          shareId: typeof input.shareId === "string" ? input.shareId : undefined,
+        });
+        json(response, 200, result);
+        return;
+      }
+      notFound(response);
+    } catch (error) {
+      if (error instanceof FollowupQueueError) {
+        json(response, error.status, { error: error.code, message: error.message });
+        return;
+      }
+      json(response, 500, { error: "followup_queue_failed", message: error instanceof Error ? error.message.slice(0, 300) : "failed" });
+    }
+    return;
+  }
+
+  if (url.pathname === "/v1/presence/state" || url.pathname === "/v1/presence/submit-together") {
+    if (!deps.presenceBus) { json(response, 503, { error: "presence_bus_unavailable" }); return; }
+    try {
+      if (method === "GET" && url.pathname === "/v1/presence/state") {
+        const resourceKind = url.searchParams.get("resourceKind");
+        const resourceId = url.searchParams.get("resourceId")?.trim() ?? "";
+        const viewerPrincipalId = url.searchParams.get("viewerPrincipalId")?.trim() || operatorActorId;
+        if (!resourceId || (resourceKind !== "project" && resourceKind !== "session" && resourceKind !== "work" && resourceKind !== "show")) {
+          json(response, 400, { error: "invalid_presence_query", message: "Provide ?resourceKind=<project|session|work|show>&resourceId=<id>." });
+          return;
+        }
+        json(response, 200, deps.presenceBus.snapshot({ viewerPrincipalId, resourceKind, resourceId }));
+        return;
+      }
+      if (method !== "POST") { notFound(response); return; }
+      if (denyRemoteMutation()) return;
+      if (forwardedNodeId) { json(response, 403, { error: "presence_local_only" }); return; }
+      const input = await readRequestBody<Record<string, any>>(request, { maxBytes: 128 * 1024 });
+      if (method === "POST" && url.pathname === "/v1/presence/state") {
+        json(response, 200, deps.presenceBus.publish(input as any));
+        return;
+      }
+      if (method === "POST" && url.pathname === "/v1/presence/submit-together") {
+        if (!deps.followupQueueService) { json(response, 503, { error: "followup_queue_unavailable" }); return; }
+        json(response, 200, deps.presenceBus.submitTogether(input as any, deps.followupQueueService, operatorActorId));
+        return;
+      }
+      notFound(response);
+    } catch (error) {
+      if (error instanceof PresenceBusError) {
+        json(response, error.status, { error: error.code, message: error.message, ...(error.extra ?? {}) });
+        return;
+      }
+      if (error instanceof FollowupQueueError) {
+        json(response, error.status, { error: error.code, message: error.message });
+        return;
+      }
+      json(response, 500, { error: "presence_request_failed", message: error instanceof Error ? error.message.slice(0, 300) : "failed" });
+    }
     return;
   }
 
@@ -4307,6 +4582,16 @@ export function createBrokerHttpRouter(
     return;
   }
 
+  // Asks with no invocation (unknown, ambiguous or unavailable targets) exist only here.
+  if (method === "GET" && url.pathname === "/v1/dispatches") {
+    try {
+      json(response, 200, { dispatches: journal.listScoutDispatches(parseScoutDispatchListParams(url.searchParams)) });
+    } catch (error) {
+      badRequest(response, error);
+    }
+    return;
+  }
+
   if (method === "GET" && url.pathname === "/v1/collaboration/events") {
     try {
       json(response, 200, await brokerService.readCollaborationEvents?.({
@@ -5088,10 +5373,7 @@ export function createBrokerHttpRouter(
     const result = await readSessionBrief(url); json(response, result.status, result.body); return;
   }
 
-  // `execute`: Scout's one generic action verb. `GET` lists the operations;
-  // `POST { op, args?, dryRun?, requestId?, requesterId? }` runs one. Local
-  // callers only, like the brief: no remote, guest, scoped, peer or browser.
-  const executeCallerRefused = (): boolean => {
+  const localCallerRefused = (): boolean => {
     const tc = request.transportContext;
     return !tc
       || tc.transport === "remote"
@@ -5103,13 +5385,27 @@ export function createBrokerHttpRouter(
       || request.headers["x-forwarded-for"] !== undefined
       || request.headers["origin"] !== undefined;
   };
+  // Normalized sessions and their raw slices stay on this machine: no mesh variant.
+  if (method === "GET" && url.pathname === "/v1/observed-sessions/normalized") {
+    if (localCallerRefused()) { json(response, 403, { error: "forbidden" }); return; }
+    const result = await readNormalizedSession(url); json(response, result.status, result.body); return;
+  }
+
+  if (method === "GET" && url.pathname === "/v1/observed-sessions/raw") {
+    if (localCallerRefused()) { json(response, 403, { error: "forbidden" }); return; }
+    const result = await readSessionRawSlice(url); json(response, result.status, result.body); return;
+  }
+
+  // `execute`: Scout's one generic action verb. `GET` lists the operations;
+  // `POST { op, args?, dryRun?, requestId?, requesterId? }` runs one. Local
+  // callers only, like the brief: no remote, guest, scoped, peer or browser.
   if (method === "GET" && url.pathname === "/v1/execute") {
-    if (executeCallerRefused()) { json(response, 403, { error: "forbidden" }); return; }
+    if (localCallerRefused()) { json(response, 403, { error: "forbidden" }); return; }
     json(response, 200, executeRegistry.catalog());
     return;
   }
   if (method === "POST" && url.pathname === "/v1/execute") {
-    if (executeCallerRefused()) { json(response, 403, { error: "forbidden" }); return; }
+    if (localCallerRefused()) { json(response, 403, { error: "forbidden" }); return; }
     try {
       const body = await readRequestBody<Record<string, unknown>>(request, { maxBytes: 64 * 1024 });
       const { requesterId, ...rest } = (body && typeof body === "object" && !Array.isArray(body) ? body : {}) as Record<string, unknown>;
@@ -5131,6 +5427,39 @@ export function createBrokerHttpRouter(
       if (error instanceof SenderUnverifiedError) { json(response, 403, { ok: false, error: "sender_unverified", message: error.message }); return; }
       badRequest(response, error);
     }
+    return;
+  }
+
+  if (method === "GET" && url.pathname === "/v1/agents/search") {
+    const tc = request.transportContext;
+    if (
+      !tc
+      || tc.transport === "remote"
+      || tc.guest
+      || tc.scoped
+      || tc.peer
+      || request.headers["x-openscout-forwarded-node-id"] !== undefined
+      || request.headers["forwarded"] !== undefined
+      || request.headers["x-forwarded-for"] !== undefined
+      || request.headers["origin"] !== undefined
+    ) {
+      json(response, 403, { error: "forbidden" });
+      return;
+    }
+    const rawLimit = url.searchParams.get("limit");
+    const parsedLimit = rawLimit !== null && /^\d+$/.test(rawLimit) ? Number(rawLimit) : undefined;
+    const peek = runtime.peek?.();
+    const agents = peek?.agents ?? (await brokerService.readSnapshot({ scope: "agents" })).agents;
+    const endpoints = peek?.endpoints ?? (await brokerService.readSnapshot({ scope: "agents" })).endpoints;
+    const result = searchBrokerAgents({
+      agents,
+      endpoints,
+      rosterTags: agentRosterService?.tags(),
+      query: url.searchParams.get("q") ?? undefined,
+      currentDirectory: url.searchParams.get("currentDirectory") ?? undefined,
+      limit: parsedLimit,
+    });
+    json(response, 200, result);
     return;
   }
 
@@ -6410,6 +6739,22 @@ export function createBrokerHttpRouter(
       if (lookup instanceof SkillLookupError) {
         json(response, lookup.status, { error: lookup.code, detail: lookup.message });
       } else badRequest(response, error);
+    }
+    return;
+  }
+
+  // The caller already ran this ask itself; record the result and start nothing.
+  if (method === "POST" && url.pathname === "/v1/asks/fallback-runs") {
+    if (!mayUseControlRoute(false)) { json(response, 403, { error: "forbidden" }); return; }
+    if (!deps.fallbackRunService) { notFound(response); return; }
+    try {
+      const report = await readValidatedRequestBody(request, scoutFallbackRunReportSchema, { maxBytes: FALLBACK_RUN_BODY_LIMIT_BYTES });
+      const attribution = brokerAttributionFor({ claimedActorId: report.requesterId, context: request.transportContext,
+        personActorIds: brokerPersonActorIds(currentAttributionSnapshot()) });
+      const record = await deps.fallbackRunService.record(report, attribution);
+      json(response, record.recorded ? 201 : 200, record);
+    } catch (error) {
+      badRequest(response, error);
     }
     return;
   }

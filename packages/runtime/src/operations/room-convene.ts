@@ -95,6 +95,8 @@ export const RoomConveneRecordSchema = z.object({
   joinDeadlineAt: z.number(),
   readyAt: z.number().optional(),
   escalatedAt: z.number().optional(),
+  missingReportedAt: z.number().optional()
+    .describe("When the missing participants were reported in the room (onMissing: error)."),
   escalationTarget: z.enum(["scoutbot", "operator"]).optional(),
   escalationInvocationId: z.string().optional(),
   summary: z.object({

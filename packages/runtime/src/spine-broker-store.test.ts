@@ -549,4 +549,154 @@ describe("SpineBrokerStore restart hydration and durable health counts", () => {
       collaborationRecords: 0,
     });
   });
+
+  test("listMessages returns exact top-N across multiple conversations and out-of-order timestamps", async () => {
+    const dir = makeTempDir("scout-spine-list-messages-");
+    const bridge = await createSpineDaemonBridge({
+      controlHome: dir,
+      nodeId: "node_list",
+      auxStore: null,
+      endpointGcIntervalMs: 0,
+    });
+    openBridges.push(bridge);
+
+    const store = new SpineBrokerStore({ kernel: bridge.kernel, aux: null });
+    const entries: Parameters<SpineBrokerStore["commitEntries"]>[0] = [
+      {
+        kind: "conversation.upsert",
+        conversation: {
+          id: "conv_old",
+          kind: "direct",
+          title: "Old",
+          visibility: "private",
+          shareMode: "local",
+          authorityNodeId: "node_list",
+          participantIds: ["operator", "agent_a"],
+          createdAt: 1_000,
+        },
+      },
+      {
+        kind: "conversation.upsert",
+        conversation: {
+          id: "conv_recent",
+          kind: "direct",
+          title: "Recent",
+          visibility: "private",
+          shareMode: "local",
+          authorityNodeId: "node_list",
+          participantIds: ["operator", "agent_b"],
+          createdAt: 2_000,
+        },
+      },
+      {
+        kind: "conversation.upsert",
+        conversation: {
+          id: "conv_other",
+          kind: "direct",
+          title: "Other",
+          visibility: "private",
+          shareMode: "local",
+          authorityNodeId: "node_list",
+          participantIds: ["agent_a", "agent_b"],
+          createdAt: 3_000,
+        },
+      },
+    ];
+    for (let i = 0; i < 15; i += 1) {
+      entries.push({
+        kind: "message.record",
+        message: {
+          id: `msg_old_${i}`,
+          conversationId: "conv_old",
+          actorId: "agent_a",
+          originNodeId: "node_list",
+          class: "agent",
+          body: `old ${i}`,
+          visibility: "private",
+          policy: "durable",
+          createdAt: 1_100 + i * 10,
+        },
+      });
+    }
+    // Ingest out-of-order timestamps in conv_recent (5_000 then 4_500 then 5_500)
+    entries.push(
+      {
+        kind: "message.record",
+        message: {
+          id: "msg_recent_mid",
+          conversationId: "conv_recent",
+          actorId: "agent_b",
+          originNodeId: "node_list",
+          class: "agent",
+          body: "recent mid",
+          visibility: "private",
+          policy: "durable",
+          createdAt: 5_000,
+        },
+      },
+      {
+        kind: "message.record",
+        message: {
+          id: "msg_recent_earlier",
+          conversationId: "conv_recent",
+          actorId: "agent_b",
+          originNodeId: "node_list",
+          class: "agent",
+          body: "recent earlier",
+          visibility: "private",
+          policy: "durable",
+          createdAt: 4_500,
+        },
+      },
+      {
+        kind: "message.record",
+        message: {
+          id: "msg_recent_newest",
+          conversationId: "conv_recent",
+          actorId: "agent_b",
+          originNodeId: "node_list",
+          class: "agent",
+          body: "recent newest",
+          visibility: "private",
+          policy: "durable",
+          createdAt: 5_500,
+        },
+      },
+      // Operator authored one message in conv_other where they aren't a member
+      {
+        kind: "message.record",
+        message: {
+          id: "msg_authored_other",
+          conversationId: "conv_other",
+          actorId: "operator",
+          originNodeId: "node_list",
+          class: "agent",
+          body: "authored in other",
+          visibility: "private",
+          policy: "durable",
+          createdAt: 5_200,
+        },
+      },
+    );
+    await store.commitEntries(entries, async () => {});
+
+    const top3 = store.listMessages({ participantId: "operator", limit: 3 });
+    expect(top3.map((m) => m.id)).toEqual([
+      "msg_recent_mid",
+      "msg_authored_other",
+      "msg_recent_newest",
+    ]);
+
+    const since5100 = store.listMessages({ participantId: "operator", since: 5_100, limit: 10 });
+    expect(since5100.map((m) => m.id)).toEqual([
+      "msg_authored_other",
+      "msg_recent_newest",
+    ]);
+
+    const convTop2 = store.listMessages({ conversationId: "conv_recent", limit: 2 });
+    expect(convTop2.map((m) => m.id)).toEqual([
+      "msg_recent_mid",
+      "msg_recent_newest",
+    ]);
+  });
 });

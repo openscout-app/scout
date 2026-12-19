@@ -103,6 +103,7 @@ describe("mesh route matrix", () => {
   });
 
   test("permission decisions, request dismissals and receipt recovery remain machine-local", () => {
+    expect(meshRouteTierFor("POST", "/v1/permissions/desktop")).toBe("local");
     expect(meshRouteTierFor("POST", "/v1/permissions/decide")).toBe("local");
     expect(meshRouteTierFor("POST", "/v1/permissions/native")).toBe("local");
     expect(meshRouteTierFor("POST", "/v1/permissions/native/wait")).toBe("local");

@@ -16,8 +16,8 @@ import { validateTaskAsk, taskNotificationPolicy, sessionTaskHeadline, SCOUT_TAS
 import { bindDecisionCard, decisionPictureAttachmentId } from "./decision-card-binding.js";
 import { isExternalSessionEndpoint } from "./external-session-transport.js";
 import { acceptSessionInput, recoverSessionInputDelivery, validateSessionInputRequest, type SessionInputDeliveryOptions } from "./broker-session-input-delivery.js";
-import { BrokerCommandAdmission } from "./broker-storage-pressure.js";
-import { acceptedDeliveryResponse, deliveryRequestMessageId, deliveryRequestInvocationId, recoverAcceptedInvocation, recoverAcceptedDelivery, type DeliveryAcceptanceEnvelope } from "./broker-delivery-receipt-recovery.js";
+import { BrokerBusyError, BrokerCommandAdmission } from "./broker-storage-pressure.js";
+import { acceptedDeliveryResponse, deliveryRequestMessageId, deliveryRequestInvocationId, failedAskDispatchId, recoverAcceptedInvocation, recoverAcceptedDelivery, type DeliveryAcceptanceEnvelope } from "./broker-delivery-receipt-recovery.js";
 import { readMessageRecord } from "./broker-message-records.js";
 import { iterateMessageRecordsAsync } from "./broker-message-records.js";
 import {
@@ -40,6 +40,7 @@ import {
   type ScoutSkillSummary,
   type ScoutDispatchEnvelope,
   type ScoutDispatchRecord,
+  type ScoutDispatchRequest,
   type ScoutDispatchUnavailableTarget,
   type ScoutOwnedRuntimeCatalog,
   type ScoutReturnAddress,
@@ -60,6 +61,7 @@ import {
   projectPathRouteTarget,
   remediationForDispatch,
   type InvocationResolution,
+  dispatchRequest,
 } from "./broker-delivery-routing.js";
 import { executionForBrokerRuntimeProfile } from "./broker-runtime-profiles.js";
 import type { DeliveryWorkItemResolution } from "./broker-work-item-store.js";
@@ -206,6 +208,8 @@ export type BrokerDeliveryAcceptanceServiceOptions = SessionInputDeliveryOptions
       invocationId?: string;
       conversationId?: string;
       requesterId?: string;
+      id?: string;
+      request?: ScoutDispatchRequest;
     },
   ) => Promise<{ record: ScoutDispatchRecord }>;
   describeUnavailableDeliveryTarget: (
@@ -392,13 +396,42 @@ export class BrokerDeliveryAcceptanceService {
     payload: ScoutDeliverRequest,
     options: { signal?: AbortSignal; receiptReserved?: boolean; admissionReserved?: boolean; executionPayload?: ScoutDeliverRequest } = {},
   ): Promise<ScoutDeliverResponse> {
-    const response = await this.acceptDelivery(payload, options);
+    let response: ScoutDeliverResponse;
+    try {
+      response = await this.acceptDelivery(payload, options);
+    } catch (error) {
+      await this.recordFailedAsk(options.executionPayload ?? payload, error, options.signal)
+        .catch((recordError) => this.options.warn?.(`[openscout-runtime] could not record a failed ask: ${String(recordError)}`));
+      throw error;
+    }
     // This is live read-model status, not part of the durable receipt. In
     // particular, a retry should get a usable link after projection recovers.
     if (response.kind === "delivery" && response.workItem && this.options.workPageAvailable?.() === false) {
       return { ...response, workPageUnavailable: true };
     }
     return response;
+  }
+
+  /** An ask the runtime refused or could not start has no invocation; this row keeps it readable. */
+  private async recordFailedAsk(payload: ScoutDeliverRequest, error: unknown, signal?: AbortSignal): Promise<void> {
+    if (payload.intent !== "consult" || signal?.aborted) return;
+    // An overloaded runtime told the caller to try again; do not add a write to the load.
+    if (error instanceof BrokerBusyError) return;
+    const { requesterId } = callerContextForDelivery(payload, { operatorActorId: this.options.operatorActorId, nodeId: this.options.nodeId });
+    const requestId = payload.requestId?.trim();
+    // The ask may have been accepted before this error, or by an earlier attempt.
+    if (requestId && await this.recoverReceipt(requesterId, requestId)) return;
+    const askedLabel = askedLabelForRouteTarget(payload);
+    const envelope = buildDispatchEnvelope(
+      { kind: "unknown", label: askedLabel, detail: error instanceof Error ? error.message : String(error) },
+      askedLabel, this.options.nodeId, this.options.runtimeSnapshot(), { homeEndpointFor: this.options.homeEndpointForAgent },
+    );
+    await this.options.recordScoutDispatch({ ...envelope, kind: "failed", candidates: [] }, {
+      requesterId,
+      // Attempts of one request share a row.
+      ...(requestId ? { id: failedAskDispatchId(requesterId, requestId) } : {}),
+      request: dispatchRequest(payload),
+    });
   }
 
   private async acceptDelivery(
@@ -1027,7 +1060,7 @@ export class BrokerDeliveryAcceptanceService {
             snapshot,
             { homeEndpointFor: this.options.homeEndpointForAgent },
           ),
-          { requesterId },
+          { requesterId, request: dispatchRequest(payload) },
         )).record
         : null;
       throwIfAborted(options.signal);
@@ -1331,6 +1364,7 @@ export class BrokerDeliveryAcceptanceService {
         ),
         {
           requesterId,
+          request: dispatchRequest(payload),
         },
       );
       throwIfAborted(options.signal);
@@ -1423,6 +1457,7 @@ export class BrokerDeliveryAcceptanceService {
         this.options.buildUnavailableDispatchEnvelope(targetLabel, unavailable),
         {
           requesterId,
+          request: dispatchRequest(payload),
         },
       );
       throwIfAborted(options.signal);

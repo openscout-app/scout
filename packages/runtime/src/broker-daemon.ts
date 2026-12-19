@@ -1,6 +1,7 @@
 // Must stay the first import: materializes OPENSCOUT_INSTANCE before any module reads paths/ports.
 import { openScoutCheckoutInstanceDefault, openScoutInstanceBootstrap } from "./instance-checkout-bootstrap.js";
-import { createSteerRecorder, forwardedSteerReceipt, type SteerOptions, type SteerReceipt, type SteerResult } from "./broker-steer.js";
+import { createSteerRecorder, forwardedSteerReceipt, SqliteSteerIdempotencyStore, type SteerOptions, type SteerReceipt, type SteerResult } from "./broker-steer.js";
+import { LineageProjectionService } from "./lineage/index.js";
 import { createHarnessLoginManager } from "./broker-harness-login.js";
 import { agentThreadForkEndpoints, agentThreadReceipt, createThreadLocks } from "./broker-agent-threads.js";
 import { brokerPrincipalAccess } from "./broker-principal-access.js";
@@ -12,10 +13,19 @@ import { darwinSleepClocks, LiveTurnWindow, createTurnCredentialIssuer, installT
 import { brokerAttributionRequiresOperator, brokerPersonActorIds, withMeshPeerKeyIds } from "./broker-attribution.js";
 import { BrokerWorkRetryService } from "./broker-work-retry.js";
 import { BrokerVercelBoardService } from "./vercel-board/service.js";
+import { BoardStoreProviderService } from "./board-store/index.js";
+import { ShareCustodyService } from "./share-store/index.js";
+import {
+  aggregateFleetProviderQuotas,
+  EphemeralPresenceBus,
+  SessionFollowupQueueService,
+} from "./presence-fleet/index.js";
+import type { MeshProviderQuotasPayload } from "./broker-provider-quota-read.js";
 import { vercelBoardAgentRoute } from "./vercel-board/agent-route.js";
 import { createVercelBoardRoomBridge, selectActiveVercelBoardLocalAgents } from "./vercel-board/room-bridge.js";
 import { createBoardObserverAdapter, createObserverConfigReader, ObserverSupervisor } from "./observers/index.js";
 import { RoomConveneService } from "./room-convene-service.js";
+import { BrokerFallbackRunService } from "./broker-fallback-run-service.js";
 import { HubCollectorService } from "./hub/collector.js";
 import { ManagedAgentsPuller } from "./hub/managed-agents.js";
 import { BrokerShowStore } from "./broker-show-store.js";
@@ -181,6 +191,7 @@ import {
   type QuestionRecord,
   type ScoutDispatchEnvelope,
   type ScoutDispatchRecord,
+  type ScoutDispatchRequest,
   type ScoutOperatorSignal,
   AGENT_HARNESSES,
   scoutSessionHostForNode,
@@ -862,7 +873,7 @@ const readDurableConversation = async (id: string): Promise<ConversationDefiniti
 const bootstrapProjectionOptions = () => undefined;
 const routeAliasDatabase = sharedControlPlaneStore?.routeAliasDatabase ?? null;
 const integrationSetupService = routeAliasDatabase
-  ? new BrokerIntegrationSetupService({ database: routeAliasDatabase, ownerRealmId: meshId, nodeId, snapshot: () => runtime.snapshot(), verifyCredentials: verifySlackWorkerCredentials })
+  ? new BrokerIntegrationSetupService({ database: routeAliasDatabase, ownerRealmId: meshId, nodeId, snapshot: () => runtime.peek(), verifyCredentials: verifySlackWorkerCredentials })
   : undefined;
 const integrationSlackEvents = integrationSetupService && routeAliasDatabase ? new IntegrationSlackEvents(routeAliasDatabase, integrationSetupService) : undefined;
 const integrationSlackDelivery = integrationSetupService && routeAliasDatabase ? new IntegrationSlackDeliveryService(routeAliasDatabase, integrationSetupService) : undefined;
@@ -874,7 +885,7 @@ const routeAliasService = routeAliasDatabase
       ownerRealmId: meshId,
       nodeId,
       operatorActorId: "operator",
-      runtimeSnapshot: () => runtime.routingSnapshot(),
+      runtimeSnapshot: () => runtime.peek(),
       createId: createRuntimeId,
     })
   : undefined;
@@ -892,7 +903,7 @@ const sessionNameService = routeAliasDatabase
 const agentRosterService = routeAliasDatabase
   ? new AgentRosterService({
       store: new AgentRosterStore(routeAliasDatabase),
-      registry: () => runtime.routingSnapshot(),
+      registry: () => runtime.peek(),
       log: (message) => console.log(message),
     })
   : undefined;
@@ -924,7 +935,7 @@ const verifyTurnCredentialHere = (credential: unknown) => verifyTurnCredential(c
   publicKey: nodeIdentity.publicKey,
   nodeId,
   flight: (flightId) => {
-    const flight = runtime.routingSnapshot().flights[flightId];
+    const flight = runtime.peek().flights[flightId];
     return flight && runtime.flightForInvocation(flight.invocationId)?.id === flightId ? flight : undefined;
   },
 });
@@ -1484,7 +1495,7 @@ const wakeLocalSessionForBroker = (input: ExactSessionWakeInput): Promise<LocalS
   wakeLocalHarnessSession({
     nodeId,
     registry: { upsertActor: upsertActorDurably, upsertEndpoint: persistEndpoint },
-    snapshotEndpoints: () => runtime.snapshot().endpoints,
+    snapshotEndpoints: () => runtime.peek().endpoints,
     actorFor: (actorId) => runtime.peek().actors[actorId],
     harnessSupportsResume: (harness) => Boolean(findHarnessEntry(harness)?.resume),
     observeEndpointSession: observeLocalAgentEndpointSession,
@@ -1493,7 +1504,7 @@ const wakeLocalSessionForBroker = (input: ExactSessionWakeInput): Promise<LocalS
   }, input);
 
 const deliveryRouter = new BrokerDeliveryRouter({
-  runtimeSnapshot: () => runtime.routingSnapshot(),
+  runtimeSnapshot: () => runtime.peek(),
   nodeId,
   isInactiveLocalAgent,
   log: (message) => console.log(message),
@@ -1992,6 +2003,8 @@ async function recordScoutDispatchDurably(
     invocationId?: string;
     conversationId?: string;
     requesterId?: string;
+    id?: string;
+    request?: ScoutDispatchRequest;
   } = {},
 ): Promise<{
   record: ScoutDispatchRecord;
@@ -1999,7 +2012,7 @@ async function recordScoutDispatchDurably(
   entries: BrokerJournalEntry[];
 }> {
   const record: ScoutDispatchRecord = {
-    id: createRuntimeId("scout-dispatch"),
+    id: options.id ?? createRuntimeId("scout-dispatch"),
     invocationId: options.invocationId,
     conversationId: options.conversationId,
     requesterId: options.requesterId,
@@ -2007,7 +2020,8 @@ async function recordScoutDispatchDurably(
   };
 
   const dispatchEntries: BrokerJournalEntry[] = [
-    { kind: "scout.dispatch.record", dispatch: record },
+    // Only the stored copy repeats the request: the caller already has it.
+    { kind: "scout.dispatch.record", dispatch: options.request ? { ...record, request: options.request } : record },
   ];
 
   let syntheticMessage: MessageRecord | null = null;
@@ -2861,7 +2875,7 @@ const vercelBoardService = routeAliasDatabase ? new BrokerVercelBoardService({
   localAgents: () => selectActiveVercelBoardLocalAgents(runtime.peek(), nodeId),
   // The same resolution and admission a `scout ask --to <agent>` gets, so a role names an agent the runtime can reach.
   agentRoute: agentId => {
-    const snapshot = runtime.routingSnapshot();
+    const snapshot = runtime.peek();
     return vercelBoardAgentRoute(agentId, {
       agent: id => snapshot.agents[id],
       resolveLabel: label => deliveryRouter.resolveTarget({ target: { kind: "agent_label", label } }),
@@ -2870,6 +2884,61 @@ const vercelBoardService = routeAliasDatabase ? new BrokerVercelBoardService({
   },
   warn: (message, error) => console.warn(`[openscout-runtime] ${message}`, error ?? ""),
 }) : undefined;
+
+const boardStoreProvider = routeAliasDatabase ? new BoardStoreProviderService({
+  nodeId,
+  operatorPrincipal: operatorActorId,
+  database: routeAliasDatabase,
+  stateDirectory: join(controlHome, "board-store"),
+  remoteBoards: vercelBoardService,
+  localAgents: () => selectActiveVercelBoardLocalAgents(runtime.peek(), nodeId),
+}) : undefined;
+
+const shareCustodyService = routeAliasDatabase ? new ShareCustodyService({
+  hostNodeId: nodeId,
+  database: routeAliasDatabase,
+  meshAccessStore: meshAccessStore ?? undefined,
+  isProtectedIngressEnforced: scopedAccessAvailable,
+}) : undefined;
+
+const followupQueueService = routeAliasDatabase ? new SessionFollowupQueueService({
+  hostNodeId: nodeId,
+  database: routeAliasDatabase,
+  currentAuthGeneration: () => shareCustodyService?.currentAuthGeneration() ?? 1,
+}) : undefined;
+
+const presenceBus = new EphemeralPresenceBus({
+  currentAuthGeneration: () => shareCustodyService?.currentAuthGeneration() ?? 1,
+});
+meshAccessStore?.onGenerationChange?.((generation) => {
+  presenceBus.onAuthGenerationChange(generation);
+});
+
+const readFleetProviderQuotas = async (url: URL) => {
+  const snapshot = runtime.peek();
+  return aggregateFleetProviderQuotas({
+    localNodeId: nodeId,
+    localNodeName: nodeName,
+    endpoints: snapshot.endpoints,
+    peers: Object.values(snapshot.nodes ?? {}),
+    url,
+    fetchPeerQuotas: async (peer, querySuffix, timeoutMs) => {
+      const response = await daemonMeshPeerFetch(
+        peer.brokerUrl!,
+        `/v1/mesh/provider-quotas${querySuffix}`,
+        {
+          method: "GET",
+          signal: AbortSignal.timeout(timeoutMs),
+          responseTimeoutMs: timeoutMs,
+        },
+      );
+      if (!response.ok) {
+        throw new Error(`HTTP ${response.status}`);
+      }
+      return (await response.json()) as MeshProviderQuotasPayload;
+    },
+  });
+};
 
 const observerSupervisor = new ObserverSupervisor({
   readConfig: createObserverConfigReader(),
@@ -3976,6 +4045,7 @@ function agentDisplayNameFor(actorId: string): string | undefined {
 
 const operatorAttentionService = new BrokerOperatorAttentionService({
   publishEphemeralEvent: publishEphemeralRuntimeEvent,
+  permissionAlertState: (id) => permissionService.alertState(id),
   nodeId,
   systemActorId: systemActor.id,
   operatorActorId,
@@ -4762,12 +4832,12 @@ const deliveryAcceptanceService: BrokerDeliveryAcceptanceService = new BrokerDel
     // The operator and the people they authorize (person actors, whose
     // sends the runtime has verified); never an agent.
     mayOpenThreads: (requesterId) =>
-      requesterId === operatorActorId || brokerPersonActorIds(runtime.snapshot()).has(requesterId),
+      requesterId === operatorActorId || brokerPersonActorIds(runtime.peek()).has(requesterId),
     nodeId,
-    conversations: () => runtime.snapshot().conversations,
-    endpoints: () => runtime.snapshot().endpoints,
-    agent: (agentId) => runtime.snapshot().agents[agentId],
-    findDirectConversation: (requesterId, agentId) => findDirectConversation(runtime.snapshot(), requesterId, agentId),
+    conversations: () => runtime.peek().conversations,
+    endpoints: () => runtime.peek().endpoints,
+    agent: (agentId) => runtime.peek().agents[agentId],
+    findDirectConversation: (requesterId, agentId) => findDirectConversation(runtime.peek(), requesterId, agentId),
     readAgentThreading: readLocalAgentThreading,
     ensureDirectConversation: (requesterId, agentId) => ensureBrokerDeliveryConversation({ requesterId, targetAgentId: agentId }),
     upsertConversation: upsertConversationDurably,
@@ -4794,7 +4864,7 @@ const deliveryAcceptanceService: BrokerDeliveryAcceptanceService = new BrokerDel
   },
   checkTaskPeer: payload => {
     if (!payload.task) return;
-    const snapshot = runtime.snapshot();
+    const snapshot = runtime.peek();
     const target = payload.target;
     const host = target?.kind === "project_path" ? target.host : target?.kind === "session_id" ? target.host : undefined;
     const actorId = target?.kind === "agent_id" ? target.agentId : target?.kind === "agent_label"
@@ -4820,7 +4890,7 @@ const deliveryAcceptanceService: BrokerDeliveryAcceptanceService = new BrokerDel
   nodeId,
   operatorActorId,
   requestReceipts,
-  runtimeSnapshot: () => runtime.snapshot(),
+  runtimeSnapshot: () => runtime.peek(),
   readRuntimeCatalog: readBrokerRuntimeCatalogSnapshot,
   createId: createRuntimeId,
   syncRegisteredLocalAgentsIfChanged,
@@ -4861,7 +4931,7 @@ const deliveryAcceptanceService: BrokerDeliveryAcceptanceService = new BrokerDel
 const startupTrafficGate = new BrokerStartupTrafficGate(true);
 
 const homeService = new BrokerHomeService({
-  runtimeSnapshot: () => runtime.snapshot(),
+  runtimeSnapshot: () => runtime.peek(),
   listActivityItems: (options) => projection.listActivityItems(options),
   projectionStatus: () => projection.statusSnapshot(),
   actorDisplayName: brokerActorDisplayName,
@@ -4906,7 +4976,7 @@ const brokerService = createBrokerCoreService({
   // Observe-tier twin of the home feed: bounded, scoped to agents homed here,
   // and readable by a signed peer where /v1/home never is (mesh trust cone §4).
   readMeshNodeState: (query) => readMeshNodeState({
-    snapshot: () => runtime.snapshot(),
+    snapshot: () => runtime.peek(),
     nodeId,
     meshId,
     actorDisplayName: brokerActorDisplayName,
@@ -4937,7 +5007,7 @@ const brokerService = createBrokerCoreService({
 });
 
 const brokerRepoTailService = new BrokerRepoTailService({
-  readBrokerSnapshot: async () => runtime.snapshot(),
+  readBrokerSnapshot: async () => runtime.peek(),
   getRepoWatchSnapshot,
   repoWatchHintsFromBrokerSnapshot,
   repoWatchHintsFromTailDiscovery,
@@ -5305,6 +5375,23 @@ const worktreeRetirement = new WorktreeRetirementService({
   log: (line) => console.log(line),
 });
 
+const fallbackRunService = new BrokerFallbackRunService({
+  nodeId,
+  systemActorId: systemActor.id,
+  receiptDirectories: [
+    join(controlHome, "state", "fallback-receipts"),
+    // Callers without OPENSCOUT_CONTROL_HOME write here.
+    join(supportDirectory, "fallback-receipts"),
+  ],
+  personActorIds: () => brokerPersonActorIds(runtime.peek()),
+  invocation: (id) => knownInvocations.get(id) ?? journal.getInvocation(id),
+  flightForInvocation: (id) => journal.getCurrentFlightForInvocation(id),
+  upsertActor: upsertActorDurably,
+  ensureActor: ensureBrokerActorForDelivery,
+  ensureConversation: ensureBrokerDeliveryConversation,
+  recordInvocation: recordInvocationDurably,
+  log: (message) => console.warn(`[openscout-runtime] ${message}`),
+});
 const roomConveneService = new RoomConveneService({
   nodeId,
   operatorId: operatorActorId,
@@ -5746,6 +5833,19 @@ async function cancelBrokerFlight(
 const recordSteer = createSteerRecorder({
   nodeId, createId: () => createRuntimeId("msg"),
   read: id => journal.getMessage(id), post: postConversationMessage,
+  reservations: routeAliasDatabase ? new SqliteSteerIdempotencyStore(routeAliasDatabase) : undefined,
+});
+
+const lineageService = new LineageProjectionService({
+  getFlight: (id) => journal.getFlight(id),
+  getInvocation: (id) => journal.getInvocation(id),
+  getWork: (id) => runtime.collaborationRecord(id),
+  listMessages: () => Object.values(runtime.peek().messages),
+  getShow: async (id) => {
+    try { return await showStore.get(id); } catch { return null; }
+  },
+  getShowTombstone: (id) => showStore.tombstone(id),
+  listShowsForFlight: async (flightId) => (await showStore.listAll()).filter((s) => s.flightId === flightId),
 });
 
 async function steerBrokerFlight(
@@ -6573,6 +6673,7 @@ const routeRequest = createBrokerHttpRouter({
     },
   }),
   permissionService,
+  reportPermissionDesktop: (report) => operatorAttentionService.reportPermissionDesktop(report),
   permissionClassifier,
   permissionChains: { view: chainView, resolveAgent: resolveChainAgent, stop: stopPermissionChain },
   decisionCards: decisionCardService,
@@ -6721,7 +6822,7 @@ const routeRequest = createBrokerHttpRouter({
       }
       // Archiving stops the thread's fork; a later message resumes it.
       const forks = archived
-        ? agentThreadForkEndpoints(Object.values(runtime.snapshot().endpoints), result.conversation, nodeId)
+        ? agentThreadForkEndpoints(Object.values(runtime.peek().endpoints), result.conversation, nodeId)
         : [];
       const stoppedSessions: string[] = [];
       if (!options?.dryRun) {
@@ -6743,7 +6844,7 @@ const routeRequest = createBrokerHttpRouter({
     }),
     agentThreadingSettings: {
       resolveAgentId: (label) => {
-        const agents = runtime.snapshot().agents;
+        const agents = runtime.peek().agents;
         if (agents[label]) return label;
         const wanted = label.replace(/^@/, "");
         const matches = Object.values(agents).filter((agent) =>
@@ -6751,7 +6852,7 @@ const routeRequest = createBrokerHttpRouter({
         return matches.length === 1 ? matches[0]!.id : undefined;
       },
       nodeId,
-      findOperatorDirectConversation: (agentId) => findDirectConversation(runtime.snapshot(), operatorActorId, agentId),
+      findOperatorDirectConversation: (agentId) => findDirectConversation(runtime.peek(), operatorActorId, agentId),
       ensureOperatorDirectConversation: (agentId) => ensureBrokerDeliveryConversation({ requesterId: operatorActorId, targetAgentId: agentId }),
       readAgentThreading: readLocalAgentThreading,
       setAgentThreading: setLocalAgentThreading,
@@ -6764,8 +6865,15 @@ const routeRequest = createBrokerHttpRouter({
   rendezvousService,
   externalSessionService,
   vercelBoardService,
+  boardStoreProvider,
+  shareCustodyService,
+  lineageService,
+  followupQueueService,
+  presenceBus,
+  readFleetProviderQuotas,
   observerSupervisor,
   roomConveneService,
+  fallbackRunService,
   routeAliasService,
   agentRosterService,
   sessionNameService,
@@ -6783,7 +6891,7 @@ const routeRequest = createBrokerHttpRouter({
     ingressPosture: () => inspectMeshAccessIngressPosture({ protectedLocalIngress: Boolean(localAdminKey),
       supportDirectory: resolveOpenScoutSupportPaths().supportDirectory, entrypoints: currentLocalNode().meshEntrypoints ?? [],
       tailscaleRuntimeListenerGuard: () => tailscaleListenerGuard.report() }),
-    listAgents: () => Object.values(runtime.snapshot().agents).filter((agent) => agent.authorityNodeId === nodeId).map((agent) => {
+    listAgents: () => Object.values(runtime.peek().agents).filter((agent) => agent.authorityNodeId === nodeId).map((agent) => {
       const roots = new Set(runtime.endpointsForAgent(agent.id, { nodeId }).map((endpoint) => brokerTargetProjectRoot(agent, endpoint)).filter((root): root is string => Boolean(root)));
       const metadataRoot = brokerTargetProjectRoot(agent, null);
       if (metadataRoot) roots.add(metadataRoot);
@@ -6794,7 +6902,7 @@ const routeRequest = createBrokerHttpRouter({
     openThread: ({ requesterId, targetAgentId }) => ensureBrokerDeliveryConversation({ requesterId, targetAgentId }),
     postMessage: (message) => postConversationMessage(message),
     invoke: (invocation) => handleInvocationRequest(invocation),
-    existingInvocation: (id) => runtime.snapshot().invocations[id],
+    existingInvocation: (id) => runtime.peek().invocations[id],
     flightForInvocation: (id) => runtime.flightForInvocation(id),
   },
   guest: {
@@ -6815,18 +6923,18 @@ const routeRequest = createBrokerHttpRouter({
     },
     // Milestone one: only agents whose authority is this node. A guest ask is
     // never forwarded to, or recreated on, another node.
-    listAgents: () => Object.values(runtime.snapshot().agents)
+    listAgents: () => Object.values(runtime.peek().agents)
       .filter((agent) => agent.authorityNodeId === nodeId)
       .map((agent) => ({ id: agent.id, displayName: agent.displayName, ...(agent.handle ? { handle: agent.handle } : {}) })),
     ensureGuestActor: (actor) => upsertActorDurably(actor),
     openThread: ({ requesterId, targetAgentId }) => ensureBrokerDeliveryConversation({ requesterId, targetAgentId }),
     postMessage: (message) => postConversationMessage(message),
     invoke: (invocation) => handleInvocationRequest(invocation),
-    existingInvocation: (invocationId) => runtime.snapshot().invocations[invocationId],
+    existingInvocation: (invocationId) => runtime.peek().invocations[invocationId],
     flightForInvocation: (invocationId) => runtime.flightForInvocation(invocationId),
   },
   meshPing: createMeshPing({
-    nodes: () => Object.values(runtime.snapshot().nodes),
+    nodes: () => Object.values(runtime.peek().nodes),
     peers: () => trustedPeerStore?.listTrustedPeers() ?? [],
     localNodeId: nodeId, meshId, identity: () => nodeIdentity,
     onVerifiedPeerCard: (card) => learnPeerPqKeyFromCard(card),
@@ -7506,6 +7614,7 @@ function startBrokerCoordination(): void {
   void vercelBoardService?.start().catch(error => console.error("[openscout-runtime] Vercel Board adapter did not start:", error));
   void observerSupervisor.start().catch(error => console.error("[openscout-runtime] Declarative observer supervisor did not start:", error));
   roomConveneService.start();
+  fallbackRunService.start();
   hubCollector?.start();
   managedAgentsPuller?.start();
   if (routeAliasService) {
@@ -7549,6 +7658,7 @@ async function shutdownBroker(exitCode = 0, detail = "broker shutdown"): Promise
   await observerSupervisor.stop();
   await vercelBoardService?.stop();
   roomConveneService.stop();
+  fallbackRunService.stop();
   await hubCollector?.stop();
   await managedAgentsPuller?.stop();
   await otlpReceiver?.close().catch(() => {

@@ -793,14 +793,14 @@ export async function loadHarnessCatalogSnapshot(
   options.signal?.throwIfAborted();
   const overrides = await readHarnessCatalogOverrides(options.overridePath);
   options.signal?.throwIfAborted();
-  const entries: ResolvedHarnessCatalogEntry[] = [];
-  for (const entry of mergeHarnessCatalogEntries(createBuiltInHarnessCatalog(), overrides)) {
-    entries.push({
+  const merged = mergeHarnessCatalogEntries(createBuiltInHarnessCatalog(), overrides);
+  const entries: ResolvedHarnessCatalogEntry[] = await Promise.all(
+    merged.map(async (entry) => ({
       ...entry,
-      source: overrides[entry.name] ? "local" : "builtin",
+      source: overrides[entry.name] ? ("local" as const) : ("builtin" as const),
       readinessReport: await evaluateReadinessAsync(entry, options, commandEnv),
-    });
-  }
+    })),
+  );
   return {
     version: HARNESS_CATALOG_VERSION,
     generatedAt: (options.now ?? Date.now)(),

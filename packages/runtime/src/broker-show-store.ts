@@ -8,9 +8,11 @@ import {
   SHOW_LIMITS,
   serializeCheckpoint,
   validateCheckpoint,
+  type RedactedScoutShow,
   type ScoutCheckpoint,
   type ScoutShow,
   type ScoutShowRevision,
+  type ScoutShowTombstone,
   type ShowAudience,
 } from "@openscout/protocol";
 import { execSystemFile } from "./system-probes/exec.js";
@@ -24,6 +26,8 @@ export interface CommitShowInput {
   currentDirectory: string;
   agentId: string;
   sessionId?: string;
+  flightId?: string;
+  invocationId?: string;
   harness?: string;
   title?: string;
   caption?: string;
@@ -39,6 +43,8 @@ export interface CommitShowPacketInput {
   currentDirectory: string;
   agentId: string;
   sessionId?: string;
+  flightId?: string;
+  invocationId?: string;
   harness?: string;
   title?: string;
   caption?: string;
@@ -53,6 +59,8 @@ export interface CommitCheckpointShowInput {
   currentDirectory: string;
   agentId: string;
   sessionId?: string;
+  flightId?: string;
+  invocationId?: string;
   harness?: string;
   title?: string;
   caption?: string;
@@ -299,6 +307,50 @@ export class BrokerShowStore {
     }
     return { show, revisions: revisions.length > 0 ? revisions : [show], packet };
   }
+  /** Read an immutable provenance tombstone retained after a superseded Show payload was evicted. */
+  async tombstone(id: string): Promise<ScoutShowTombstone | null> {
+    if (!/^[a-f0-9-]{36}$/.test(id)) return null;
+    try {
+      return JSON.parse(await readFile(join(this.directory, `${id}.tombstone.json`), "utf8")) as ScoutShowTombstone;
+    } catch {
+      return null;
+    }
+  }
+  /**
+   * Scoped single-revision Show view stripping absolute host paths
+   * (`projectRoot`, `worktree`, `sourcePath`, `requestPath`), sibling packet
+   * exhibits, and prior revisions.
+   */
+  async redactedVersion(id: string): Promise<RedactedScoutShow> {
+    const show = await this.get(id);
+    const rel = relative(show.worktree, show.sourcePath);
+    const safeRelativePath =
+      rel && !rel.startsWith("..") && !isAbsolute(rel)
+        ? rel.split(sep).join("/")
+        : basename(show.sourcePath);
+    return {
+      id: show.id,
+      itemId: show.itemId,
+      sha256: show.sha256,
+      agentId: show.agentId,
+      ...(show.sessionId ? { sessionId: show.sessionId } : {}),
+      ...(show.flightId ? { flightId: show.flightId } : {}),
+      ...(show.invocationId ? { invocationId: show.invocationId } : {}),
+      ...(show.harness ? { harness: show.harness } : {}),
+      nodeId: show.nodeId,
+      ...(show.branch ? { branch: show.branch } : {}),
+      ...(show.revision ? { revision: show.revision } : {}),
+      relativePath: safeRelativePath,
+      kind: show.kind,
+      mediaType: show.mediaType,
+      byteSize: show.byteSize,
+      ...(show.title ? { title: show.title } : {}),
+      ...(show.caption !== undefined ? { caption: show.caption } : {}),
+      ...(show.questions ? { questions: show.questions } : {}),
+      ...(show.audience ? { audience: show.audience } : {}),
+      createdAt: show.createdAt,
+    };
+  }
   blobPath(id: string): string { return join(this.directory, `${id}.blob`); }
   async show(input: CommitShowInput): Promise<ScoutShow> {
     return (await this.showRequest(input)).show;
@@ -374,6 +426,8 @@ export class BrokerShowStore {
       const manifestResult = await this.commitInlineCheckpoint(validated.checkpoint, callerWorkspace, {
         agentId: input.agentId,
         sessionId: input.sessionId,
+        ...(input.flightId ? { flightId: input.flightId } : {}),
+        ...(input.invocationId ? { invocationId: input.invocationId } : {}),
         harness: input.harness,
         title: input.title,
         caption: input.caption,
@@ -421,6 +475,8 @@ export class BrokerShowStore {
       packetId?: string;
       packetIndex?: number;
       requestId?: string;
+      flightId?: string;
+      invocationId?: string;
     },
   ): Promise<{ show: ScoutShow; replayed: boolean }> {
     const title = normalizeOptionalText(input.title, SHOW_LIMITS.titleCharacters, "show_title_too_long");
@@ -445,7 +501,9 @@ export class BrokerShowStore {
       return { show: earlier, replayed: true };
     }
     const live = new Set(records.flatMap(r => [`${r.id}.json`, `${r.id}.blob`]));
-    for (const file of await readdir(this.directory)) if (!live.has(file)) await rm(join(this.directory, file), { force: true });
+    for (const file of await readdir(this.directory)) {
+      if (!live.has(file) && !file.endsWith(".tombstone.json")) await rm(join(this.directory, file), { force: true });
+    }
     const id = randomUUID();
     const temporary = join(this.directory, `${id}.tmp`);
     try {
@@ -476,6 +534,8 @@ export class BrokerShowStore {
         ...(previous ? { supersedes: previous.id } : {}),
         agentId: input.agentId,
         sessionId: input.sessionId,
+        ...(input.flightId ? { flightId: input.flightId } : {}),
+        ...(input.invocationId ? { invocationId: input.invocationId } : {}),
         harness: input.harness,
         nodeId: this.nodeId,
         projectRoot: workspace.projectRoot,
@@ -543,9 +603,11 @@ export class BrokerShowStore {
         }
       }
     }
-    // Recover uncommitted files from interrupted writes. Only this serialized writer owns the directory.
+    // Recover uncommitted files from interrupted writes. Preserve immutable tombstones alongside live files.
     const live = new Set(records.flatMap(r => [`${r.id}.json`, `${r.id}.blob`]));
-    for (const file of await readdir(this.directory)) if (!live.has(file)) await rm(join(this.directory, file), { force: true });
+    for (const file of await readdir(this.directory)) {
+      if (!live.has(file) && !file.endsWith(".tombstone.json")) await rm(join(this.directory, file), { force: true });
+    }
     const id = randomUUID();
     const temporary = join(this.directory, `${id}.tmp`);
     const handle = await open(sourcePath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
@@ -592,6 +654,8 @@ export class BrokerShowStore {
         ...(previous ? { supersedes: previous.id } : {}),
         agentId: input.agentId,
         sessionId: input.sessionId,
+        ...(input.flightId ? { flightId: input.flightId } : {}),
+        ...(input.invocationId ? { invocationId: input.invocationId } : {}),
         harness: input.harness,
         nodeId: this.nodeId,
         projectRoot,
@@ -611,8 +675,27 @@ export class BrokerShowStore {
         ...(input.requestId !== undefined ? { requestId: input.requestId, requestPath: lexical } : {}),
         createdAt: Math.max(Date.now(), (records.at(-1)?.createdAt ?? 0) + 1),
       };
-      // Admission is complete. Evict only superseded versions; every existing latest survives until commit.
-      for (const r of victims) { await rm(join(this.directory, `${r.id}.json`), { force: true }); await rm(this.blobPath(r.id), { force: true }); }
+      // Admission is complete. Retain immutable provenance tombstones before evicting superseded blobs.
+      const evictedAt = Date.now();
+      for (const r of victims) {
+        const tombstone: ScoutShowTombstone = {
+          id: r.id,
+          itemId: r.itemId,
+          sha256: r.sha256,
+          agentId: r.agentId,
+          ...(r.sessionId ? { sessionId: r.sessionId } : {}),
+          ...(r.flightId ? { flightId: r.flightId } : {}),
+          ...(r.invocationId ? { invocationId: r.invocationId } : {}),
+          nodeId: r.nodeId,
+          createdAt: r.createdAt,
+          evictedAt,
+        };
+        const tombTmp = join(this.directory, `${r.id}.tombstone.pending`);
+        await writeFile(tombTmp, JSON.stringify(tombstone), { mode: 0o600 });
+        await rename(tombTmp, join(this.directory, `${r.id}.tombstone.json`));
+        await rm(join(this.directory, `${r.id}.json`), { force: true });
+        await rm(this.blobPath(r.id), { force: true });
+      }
       await rename(temporary, this.blobPath(id));
       const metadata = join(this.directory, `${id}.pending`);
       await writeFile(metadata, JSON.stringify(record), { mode: 0o600 });

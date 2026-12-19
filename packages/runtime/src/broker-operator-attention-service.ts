@@ -15,6 +15,7 @@ import {
   notificationProjectName,
   pushDeliveryForLevel,
 } from "./agent-notification-builders.js";
+import { PermissionAlerts, type PermissionAlertState, type PermissionDesktopReport } from "./permission-alerts.js";
 import type {
   MobilePushAlert,
   MobilePushBroadcastResult,
@@ -146,6 +147,7 @@ export type MeshKeyHeldInput = {
 
 export type BrokerOperatorAttentionServiceOptions = {
   publishEphemeralEvent?: (event: ControlEvent) => void;
+  permissionAlertState?: (id: string) => PermissionAlertState;
   nodeId: string;
   systemActorId: string;
   operatorActorId: string;
@@ -177,7 +179,20 @@ export type BrokerOperatorAttentionServiceOptions = {
 export class BrokerOperatorAttentionService {
   private loggedMissingOperatorApnsCredentials = false;
 
-  constructor(private readonly options: BrokerOperatorAttentionServiceOptions) {}
+  private readonly permissionAlerts: PermissionAlerts;
+
+  constructor(private readonly options: BrokerOperatorAttentionServiceOptions) {
+    this.permissionAlerts = new PermissionAlerts(
+      options.permissionAlertState ?? (() => "urgent"),
+      () => this.now(),
+      undefined,
+      (id, reason) => this.logPermissionPush(id, `skipped: ${reason}`),
+    );
+  }
+
+  reportPermissionDesktop(report: PermissionDesktopReport): void {
+    this.permissionAlerts.report(report);
+  }
 
   // Live invalidation only: subscribers reconcile against the local Hub on reconnect.
   notifyMeshEnrollment(change: EnrollmentAttentionChange): void {
@@ -263,13 +278,15 @@ export class BrokerOperatorAttentionService {
   }
 
   queuePermissionRequest(input: PermissionRequestInput): void {
-    void this.sendPermissionRequestAlert(input).catch((error) => {
-      this.logPermissionPush(input.requestId, `failed: ${error instanceof Error ? error.message : String(error)}`);
-      this.options.warn?.(
-        `[openscout-runtime] failed to notify operator about permission request: ${
-          error instanceof Error ? error.message : String(error)
-        }`,
-      );
+    this.permissionAlerts.queue(input.requestId, async () => {
+      try {
+        return await this.sendPermissionRequestAlert(input);
+      } catch (error) {
+        const detail = error instanceof Error ? error.message : String(error);
+        this.logPermissionPush(input.requestId, `failed: ${detail}`);
+        this.options.warn?.(`[openscout-runtime] failed to notify operator about permission request: ${detail}`);
+        throw error;
+      }
     });
   }
 
@@ -294,6 +311,7 @@ export class BrokerOperatorAttentionService {
   }
 
   queuePermissionResolvedNotice(input: PermissionResolvedNoticeInput): void {
+    this.permissionAlerts.finish(input.requestId, "resolved");
     void this.sendPermissionResolvedNotice(input).catch((error) => {
       this.options.warn?.(
         `[openscout-runtime] failed to send silent permission-resolved sync: ${
@@ -413,7 +431,7 @@ export class BrokerOperatorAttentionService {
     this.warnForBroadcastResult(result);
   }
 
-  async sendPermissionRequestAlert(input: PermissionRequestInput): Promise<void> {
+  async sendPermissionRequestAlert(input: PermissionRequestInput): Promise<boolean> {
     const startedAt = this.now();
     const notification = agentNotificationForPermissionRequest({
       requestId: input.requestId,
@@ -454,6 +472,9 @@ export class BrokerOperatorAttentionService {
 
     this.logPermissionPush(input.requestId, `${permissionPushOutcome(result)} in ${this.now() - startedAt}ms`);
     this.warnForBroadcastResult(result);
+    // A partial success must not alert the same phone again. An intentional
+    // skip (no devices or a preference) is final too.
+    return result.deliveredCount > 0 || (!result.rateLimited && result.failures.length === 0);
   }
 
   async sendNativeQuestionAlert(input: NativeQuestionInput): Promise<void> {

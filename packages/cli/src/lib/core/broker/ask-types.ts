@@ -131,7 +131,10 @@ export type ScoutAskWaitSummary = {
 export type ScoutAskError = {
   code: (typeof ASK_ERROR_CODES)[number];
   message: string;
-  /** The runtime's own refusal code, such as session_live_unbound, when it gave one. */
+  /**
+   * The runtime's own refusal code, such as session_live_unbound, when it gave
+   * one. `connection_refused` with `broker_unreachable` means nothing listens.
+   */
   reason?: string;
   errorOrigin?: ScoutErrorOrigin;
   retryable?: boolean;

@@ -122,6 +122,9 @@
     "packages/protocol": {
       "name": "@openscout/protocol",
       "version": "0.10.4",
+      "dependencies": {
+        "zod": "4.4.3",
+      },
       "devDependencies": {
         "typescript": "^5",
       },

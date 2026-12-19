@@ -7,6 +7,7 @@ import {
   readCodexRolloutUsageObservation,
   type CodexQuotaWindowObservation,
 } from "./adapters/codex/usage.js";
+import { codexTaskCompleteError } from "./adapters/codex/turn-error.js";
 import { codexContextWindowTokens } from "./adapters/codex/context-window.js";
 import { projectCodexAssistantText, type CodexHostMetadata } from "./adapters/codex/host-metadata.js";
 import { claudeContextWindowTokens } from "./adapters/claude-code/context-window.js";
@@ -2035,9 +2036,16 @@ class CodexHistoryParser {
       case "token_count":
         this.captureTokenUsage(payload, capturedAt);
         break;
-      case "task_complete":
-        this.endTurn("completed", normalizeTimestamp(payload.completed_at) ?? capturedAt);
+      case "error":
+        this.reportTurnError(capturedAt, maybeString(payload.message) ?? "Codex reported an error.");
         break;
+      case "task_complete": {
+        const completedAt = normalizeTimestamp(payload.completed_at) ?? capturedAt;
+        const error = codexTaskCompleteError(payload);
+        if (error) this.reportTurnError(completedAt, error);
+        this.endTurn(error ? "failed" : "completed", completedAt);
+        break;
+      }
       case "context_compacted":
       case "web_search_end":
         break;
@@ -2625,6 +2633,18 @@ class CodexHistoryParser {
     });
 
     return block;
+  }
+
+  /** Codex can report one failure as an `error` event and again on `task_complete`. */
+  private reportTurnError(capturedAt: number, message: string): void {
+    const turn = this.ensureTurn(capturedAt);
+    if (turn.blocks.some((block) => block.type === "error" && block.message === message)) return;
+    const block = this.startBlock<Extract<Block, { type: "error" }>>(turn, capturedAt, {
+      type: "error",
+      message,
+      status: "completed",
+    });
+    this.emitBlockEnd(capturedAt, turn, block, "completed");
   }
 
   private emitBlockEnd(
