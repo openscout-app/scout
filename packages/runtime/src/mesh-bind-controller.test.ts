@@ -52,10 +52,14 @@ function tempSupportDir(): string {
   return dir;
 }
 
-function freePort(): Promise<number> {
+/**
+ * A port that is free on `host`. Pass the address the listener will use: a port
+ * another process holds on every interface still reads as free on loopback.
+ */
+function freePort(host = "127.0.0.1"): Promise<number> {
   return new Promise((resolve, reject) => {
     const server = createHttpServer();
-    server.listen(0, "127.0.0.1", () => {
+    server.listen(0, host, () => {
       const address = server.address();
       if (!address || typeof address === "string") {
         server.close();
@@ -333,7 +337,7 @@ describe("mesh bind controller", () => {
 
   test("browse startup failure tears down mDNS registration state", async () => {
     const support = tempSupportDir();
-    const port = await freePort();
+    const port = await freePort("0.0.0.0");
     const identity = loadOrCreateNodeIdentity(support);
     const keyId = nodeKeyId(identity.publicKey);
     let unpublishCalls = 0;

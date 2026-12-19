@@ -364,6 +364,7 @@ export function buildSpineLiveSqlInventory(
     ["flight.by_target_state", "flight", { targetActorId: "actor_probe", state: "running" }, curTupleNumId],
     ["delivery.list", "delivery", {}, curTupleNumId],
     ["delivery.by_status", "delivery", { status: "queued" }, curTupleNumId],
+    ["delivery.by_target", "delivery", { targetId: "actor_probe" }, curTupleNumId],
     ["delivery.by_target_status", "delivery", { targetId: "actor_probe", status: "queued" }, curTupleNumId],
     ["delivery.by_invocation", "delivery", { invocationId: "inv_probe" }, curId],
     ["delivery.by_message", "delivery", { messageId: "msg_probe" }, curId],

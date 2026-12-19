@@ -14,12 +14,14 @@ const runtimeDistDir = resolve(binDir, "../dist/runtime");
 const entrypoints = {
   base: resolve(runtimeDistDir, "base-daemon.mjs"),
   broker: resolve(runtimeDistDir, "broker-daemon.mjs"),
+  listening: resolve(runtimeDistDir, "room-listening-daemon.mjs"),
   service: resolve(runtimeDistDir, "broker-process-manager.mjs"),
   discover: resolve(runtimeDistDir, "mesh-discover.mjs"),
 };
 const processNames = {
   base: "scout-base",
   broker: "scout-broker",
+  listening: "scout-listening",
   service: "scout-service",
   discover: "scout-discover",
 };
@@ -27,11 +29,11 @@ const processNames = {
 const [, , command = "service", ...args] = process.argv;
 // Handle lifecycle help and validate arguments before importing or building any
 // entrypoint. Daemon modules start work as a top-level import side effect.
-const lifecycleCommands = new Set(["base", "broker", "service", "discover"]);
+const lifecycleCommands = new Set(["base", "broker", "listening", "service", "discover"]);
 if (command === "--help" || command === "-h" || command === "help"
     || (lifecycleCommands.has(command) && args.some(arg => arg === "--help" || arg === "-h"))) {
-  console.log("Usage: openscout-runtime <base|broker|service|discover> [options]\n"
-    + "  base / broker        Run the daemon in the foreground (no flags).\n"
+  console.log("Usage: openscout-runtime <base|broker|listening|service|discover> [options]\n"
+    + "  base / broker / listening  Run the daemon in the foreground (no flags).\n"
     + "  service [install|start|stop|restart|uninstall|status] [--json]\n"
     + "                       Manage the local broker service; default: status.\n"
     + "  discover [seed ...]  Discover mesh peers through the broker.\n"
@@ -68,12 +70,12 @@ if (!existsSync(entrypoint)) {
 const processName = processNames[command] ?? "scout-runtime";
 process.title = processName;
 
-// Long-lived daemons (base/broker/discover) run in-process: this wrapper BECOMES the
+// Long-lived daemons (base/broker/listening/discover) run in-process: this wrapper BECOMES the
 // daemon instead of spawning a second bun, so scoutd → scout-base → scout-broker stays
 // three processes (no duplicate scout-broker for doctor to flag) and the daemon's own
 // SIGINT/SIGTERM handlers are the only ones installed. `service` keeps the pass-through
 // spawn path (short-lived, not part of the supervision tree).
-const LONG_LIVED_COMMANDS = new Set(["base", "broker", "discover"]);
+const LONG_LIVED_COMMANDS = new Set(["base", "broker", "listening", "discover"]);
 
 if (LONG_LIVED_COMMANDS.has(command)) {
   // Give the entry the same argv shape it saw when spawned: [exec, entry, ...args].
