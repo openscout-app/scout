@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { copyFileSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, truncateSync, utimesSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -8,7 +8,11 @@ import { CallToolResultSchema } from "@modelcontextprotocol/sdk/types.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { createScoutMcpServer } from "./scout-mcp.ts";
 import { openWorkLink, workLink } from "./apps/work-link.ts";
+import { downscaleImageToJpeg } from "./image-downscale.ts";
+import { noisyPng } from "./test-helpers/noisy-png.ts";
 import {
+  ARTIFACT_PREVIEW_IMAGE_CAP,
+  capturePreviewPathFor,
   deriveFlightLifecycle,
   detectBeforeAfterPairs,
   extractSafeFilePaths,
@@ -16,6 +20,7 @@ import {
   SCOUT_MCP_APP_HTML_FILES,
   SCOUT_MCP_APP_PROMPT_MAX_CHARS,
   truncatePrompt,
+  readCapturePreview,
   readSafeArtifactPreview,
   SCOUT_ARTIFACTS_APP_URI,
   SCOUT_BOARD_APP_URI,
@@ -167,6 +172,150 @@ describe("Scout MCP Apps (previews, task lifecycle, persistent panel)", () => {
         { stem: "hero", before: "/tmp/hero-before.png", after: "/tmp/hero-after.png" },
         { stem: "card", before: "/tmp/card_before.webp", after: "/tmp/card_after.webp" },
       ]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("same-stem PNG and JPEG captures keep distinct, reusable previews", async () => {
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), "scout-capture-pair-")));
+    try {
+      const png = join(dir, "frame.png");
+      const jpg = join(dir, "frame.jpg");
+      const encoded = await downscaleImageToJpeg(noisyPng(1600, 800, 2), 2_000_000);
+      if (!encoded.ok) throw new Error(encoded.error);
+      expect(encoded.bytes.length).toBeGreaterThan(ARTIFACT_PREVIEW_IMAGE_CAP);
+      writeFileSync(png, noisyPng(800, 400));
+      writeFileSync(jpg, encoded.bytes);
+      // Both originals must predate both previews to expose a stem-only cache key.
+      const first = await readCapturePreview(png);
+      const second = await readCapturePreview(jpg);
+      expect(first.previewPath).toBe(png + ".preview.jpg");
+      expect(second.previewPath).toBe(jpg + ".preview.jpg");
+      expect(first.dataUri === second.dataUri).toBe(false);
+      for (const [path, preview] of [[png, first], [jpg, second]] as const) {
+        expect(preview.previewSize!).toBeLessThanOrEqual(ARTIFACT_PREVIEW_IMAGE_CAP);
+        const cached = await readCapturePreview(path, { generate: false, allowedRoots: [dir] });
+        expect(cached.dataUri === preview.dataUri).toBe(true);
+      }
+      expect(readFileSync(jpg).equals(encoded.bytes)).toBe(true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("capture bounds and unavailable image support fall back without writing", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "scout-capture-bounds-"));
+    const capture = join(dir, "frame.png");
+    try {
+      writeFileSync(capture, noisyPng(64, 64));
+      truncateSync(capture, ARTIFACT_PREVIEW_IMAGE_CAP);
+      const exact = await readCapturePreview(capture);
+      expect(exact).toMatchObject({ kind: "image", size: ARTIFACT_PREVIEW_IMAGE_CAP, mime: "image/png" });
+      expect(exact.downscaled).toBeUndefined();
+      writeFileSync(capture, noisyPng(800, 400));
+      const runtime = Bun as unknown as { Image?: unknown };
+      const saved = runtime.Image;
+      try {
+        runtime.Image = undefined;
+        const fallback = await readCapturePreview(capture);
+        expect(fallback.previewError).toContain("unavailable");
+        expect(fallback.dataUri).toBeUndefined();
+      } finally {
+        runtime.Image = saved;
+      }
+      truncateSync(capture, 64 * 1024 * 1024 + 1);
+      expect((await readCapturePreview(capture)).previewError).toContain("too large");
+      expect(existsSync(capturePreviewPathFor(capture))).toBe(false);
+      const portrait = await downscaleImageToJpeg(noisyPng(200, 2000), ARTIFACT_PREVIEW_IMAGE_CAP);
+      expect(portrait).toMatchObject({ ok: true, width: 160, height: 1600 });
+      expect((await downscaleImageToJpeg(noisyPng(64, 64), 1)).ok).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("readCapturePreview makes a downscaled copy of an over-cap capture beside it and leaves the capture as written", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "scout-capture-preview-test-"));
+    try {
+      const capture = join(dir, "snap.png");
+      const png = noisyPng(800, 400);
+      expect(png.length).toBeGreaterThan(ARTIFACT_PREVIEW_IMAGE_CAP);
+      writeFileSync(capture, png);
+      const previewPath = capturePreviewPathFor(realpathSync(capture));
+
+      // The plain reader gives no data URI over the cap.
+      const plain = readSafeArtifactPreview(capture);
+      expect(plain).toMatchObject({ ok: true, kind: "binary", mime: "image/png", truncated: true });
+      expect(plain.dataUri).toBeUndefined();
+
+      // Read-only with nothing to reuse: the same answer, and nothing is written.
+      expect(await readCapturePreview(capture, { generate: false })).toEqual(plain);
+      expect(existsSync(previewPath)).toBe(false);
+
+      const preview = await readCapturePreview(capture);
+      expect(preview).toMatchObject({
+        ok: true,
+        kind: "image",
+        mime: "image/jpeg",
+        size: png.length,
+        downscaled: true,
+        previewPath,
+        width: 800,
+        height: 400,
+        sourceWidth: 800,
+        sourceHeight: 400,
+      });
+      expect(preview.truncated).toBeUndefined();
+      expect(preview.dataUri?.startsWith("data:image/jpeg;base64,")).toBe(true);
+      expect(preview.previewSize).toBe(statSync(previewPath).size);
+      expect(preview.previewSize!).toBeLessThanOrEqual(ARTIFACT_PREVIEW_IMAGE_CAP);
+      expect(readFileSync(capture).equals(png)).toBe(true);
+
+      // Read-only reuses the copy a capture tool wrote.
+      expect(await readCapturePreview(capture, { generate: false })).toMatchObject({
+        kind: "image",
+        dataUri: preview.dataUri,
+        sourceWidth: 800,
+        sourceHeight: 400,
+      });
+
+      // A copy older than the capture is stale: read-only skips it, a capture tool makes it again.
+      const hourAgo = new Date(Date.now() - 3_600_000);
+      utimesSync(previewPath, hourAgo, hourAgo);
+      expect((await readCapturePreview(capture, { generate: false })).dataUri).toBeUndefined();
+      expect((await readCapturePreview(capture)).dataUri?.startsWith("data:image/jpeg;base64,")).toBe(true);
+      expect(statSync(previewPath).mtimeMs).toBeGreaterThan(hourAgo.getTime());
+
+      // Under the cap: the plain reader's answer, and no copy.
+      const small = join(dir, "small.png");
+      writeFileSync(small, noisyPng(64, 64));
+      expect(await readCapturePreview(small)).toEqual(readSafeArtifactPreview(small));
+      expect(existsSync(capturePreviewPathFor(realpathSync(small)))).toBe(false);
+
+      // An over-cap file that does not decode reports why and writes nothing.
+      const broken = join(dir, "broken.png");
+      writeFileSync(broken, Buffer.alloc(ARTIFACT_PREVIEW_IMAGE_CAP + 1, 7));
+      const brokenPreview = await readCapturePreview(broken);
+      expect(brokenPreview).toMatchObject({ ok: true, kind: "binary", truncated: true });
+      expect(brokenPreview.dataUri).toBeUndefined();
+      expect(brokenPreview.previewError).toBeString();
+      expect(existsSync(capturePreviewPathFor(realpathSync(broken)))).toBe(false);
+
+      // The plain reader's path checks still decide: blocked and out-of-root paths are refused and nothing is written.
+      expect((await readCapturePreview(join(homedir(), ".ssh", "id_ed25519"))).ok).toBe(false);
+      const outsideDir = mkdtempSync(join(tmpdir(), "scout-capture-preview-outside-"));
+      try {
+        const outside = join(outsideDir, "outside.png");
+        writeFileSync(outside, png);
+        expect((await readCapturePreview(outside, { allowedRoots: [dir] })).ok).toBe(false);
+        const escape = join(dir, "escape.png");
+        symlinkSync(outside, escape);
+        expect((await readCapturePreview(escape, { allowedRoots: [dir] })).ok).toBe(false);
+        expect(existsSync(capturePreviewPathFor(realpathSync(outside)))).toBe(false);
+      } finally {
+        rmSync(outsideDir, { recursive: true, force: true });
+      }
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -352,6 +501,7 @@ describe("Scout MCP Apps (previews, task lifecycle, persistent panel)", () => {
 
       const viewportHtml = await page(SCOUT_VIEWPORT_APP_URI);
       expect(viewportHtml).toContain("<title>Scout Computer</title>");
+      expect(viewportHtml).toContain("Preview of ");
       expect(viewportHtml).not.toContain("scout_viewport_control");
 
       const decisionHtml = await page(SCOUT_DECISION_APP_URI);
@@ -622,6 +772,16 @@ describe("Scout MCP Apps (previews, task lifecycle, persistent panel)", () => {
         arguments: { path: outsidePath },
       });
       expect((vpBlocked as any).structuredContent.preview).toBeUndefined();
+
+      const capture = join(tempDir, "viewport.png");
+      writeFileSync(capture, noisyPng(800, 400));
+      const snapshot = async () => (await client.callTool({
+        name: "scout_viewport_snapshot", arguments: { path: capture, includeWindows: false },
+      })).structuredContent as { preview: { dataUri?: string } };
+      expect((await snapshot()).preview.dataUri).toBeUndefined();
+      expect(existsSync(capturePreviewPathFor(capture))).toBe(false);
+      const generated = await readCapturePreview(capture);
+      expect((await snapshot()).preview.dataUri === generated.dataUri).toBe(true);
 
       // 4. work_start is in default local profile and returns workId + followUrl + topology for the inline Swarm card
       expect((byName.get("work_start")?._meta as any)?.ui?.resourceUri).toBe(SCOUT_FLIGHT_TAIL_APP_URI);

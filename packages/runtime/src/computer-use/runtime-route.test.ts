@@ -1,5 +1,5 @@
 import { afterAll, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -18,10 +18,11 @@ const LEASED = ["drive.begin", "drive.status", "drive.touch", "drive.release", "
 type Route = (body: Record<string, unknown>) => ComputerRuntimeAnswer | null;
 
 /** A client whose requests to the runtime are recorded. The runtime is its only way to an app. */
-function harness(options: { capabilities?: ComputerRuntimeAnswer | null; routes?: Record<string, Route>; runtimeLeases?: unknown[] } = {}) {
+function harness(options: { host?: string; capabilities?: ComputerRuntimeAnswer | null; routes?: Record<string, Route>; runtimeLeases?: unknown[] } = {}) {
   const runtime: Array<{ method: string; path: string; body?: unknown }> = [];
   const capabilities = "capabilities" in options ? options.capabilities : { status: 200, body: { reachable: true, leased: true, methods: LEASED } };
   const client = createScoutComputerClient({
+    host: options.host,
     runtimeRequestImpl: async (method, path, body) => {
       runtime.push({ method, path, ...(body !== undefined ? { body } : {}) });
       if (path === "/capabilities") return capabilities ?? null;
@@ -297,7 +298,8 @@ test("a runtime that stops answering mid-run is an unknown outcome, never a seco
 });
 
 test("a screenshot through the runtime lands at the path the caller asked for by a local copy", async () => {
-  const made = join(dir, "runtime-made.png"), wanted = join(dir, "wanted.png");
+  // The caller's folder does not exist yet: the copy makes it.
+  const made = join(dir, "runtime-made.png"), wanted = join(dir, "shots-not-made-yet", "wanted.png");
   writeFileSync(made, "png-bytes");
   const h = harness({ routes: { "/screenshot": () => ({ status: 200, body: { status: "screenshot", outputPath: made } }) } });
   // No lease, no capture: the runtime is not asked for one.
@@ -326,6 +328,25 @@ test("release and note through the runtime end with the lease forgotten or a pla
 
 const withScreen = { status: 200, body: { reachable: true, leased: true, methods: [...LEASED, ...SCREEN] } };
 
+test("remote capture paths never create local folders or copies", async () => {
+  const made = join(dir, "remote.png");
+  const folder = join(dir, "not-local");
+  const wanted = join(folder, "copy.png");
+  writeFileSync(made, "unrelated local file");
+  const capture = () => ({ status: 200, body: { outputPath: made } });
+  const h = harness({
+    host: "peer",
+    capabilities: withScreen,
+    routes: { "/screenshot": capture, "/screen/snapshot": capture },
+  });
+  expect(h.client.remoteHost).toBe("peer");
+  const lease = { leaseId: LEASE, driveToken: TOKEN };
+  expect(await h.client.screenshot({ ...lease, bundleId: "com.apple.Safari", outputPath: wanted }))
+    .toMatchObject({ ok: true, outputPath: made });
+  expect(await h.client.layerSnapshot({ ...lease, out: wanted })).toMatchObject({ ok: true, outputPath: made });
+  expect(existsSync(folder)).toBe(false);
+});
+
 test("under a lease each agent screen tool goes to its screen route with the lease and token", async () => {
   const shot = join(dir, "agent-own", "snap.png");
   mkdirSync(join(dir, "agent-own"), { recursive: true });
@@ -351,7 +372,8 @@ test("under a lease each agent screen tool goes to its screen route with the lea
   expect(await h.client.layerOpen({ width: 1440, height: 900, pip: false, apps: ["com.apple.mail"], bundleId: "com.apple.Safari" })).toMatchObject({ ok: true, leaseId: LEASE, data: { screenId: "screen-1" } });
   expect(await h.client.layerPlace({ apps: [" com.apple.Notes "] })).toMatchObject({ ok: true, leaseId: LEASE });
   expect(await h.client.layerStatus()).toMatchObject({ active: true, handoff: { screenId: "screen-1", via: "runtime" } });
-  const wanted = join(dir, "wanted-snap.png");
+  // The caller's folder does not exist yet: the copy makes it.
+  const wanted = join(dir, "snaps-not-made-yet", "wanted-snap.png");
   const snap = await h.client.layerSnapshot({ windowId: 7, full: true, out: wanted });
   expect(snap).toMatchObject({ ok: true, outputPath: wanted });
   expect(readFileSync(wanted, "utf8")).toBe("png");
