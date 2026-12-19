@@ -30,6 +30,8 @@ import {
   type BrowserWindowBounds,
 } from "@openscout/protocol";
 import type { BrowserAdapter } from "./adapter.js";
+import { nativeDarwinProcessSource } from "../supervision-handoff/darwin-process-source.js";
+import { decodeDarwinExecutablePath } from "../supervision-handoff/process-sampling.js";
 
 const DEFAULT_CDP_PORT = 9334;
 const DEFAULT_PROFILE_NAME = "agent-browser";
@@ -55,6 +57,8 @@ export type ScoutNativeBrowserOptions = {
   defaultProfile?: string;
   /** Override platform detection for deterministic unit tests. */
   platform?: NodeJS.Platform;
+  /** Inject the running profile owner in tests without starting a browser. */
+  readMacProfileOwner?: typeof readMacProfileOwner;
   /** Override filesystem existence probe for deterministic unit tests. */
   existsSyncImpl?: (path: string) => boolean;
   /** Override process environment for deterministic unit tests. */
@@ -1036,7 +1040,7 @@ export function resolveChromeBinary(
 }
 
 // A renamed or explicitly configured alternate channel still owns a separate profile store.
-function isAlternateChromeChannel(identity: MacOsAppBundleIdentity): boolean {
+function isAlternateChromeChannel(identity: MacOsAppBundleIdentity | { bundleId: string }): boolean {
   return "bundleId" in identity && identity.bundleId.toLowerCase().startsWith("com.google.chrome.");
 }
 
@@ -1558,6 +1562,24 @@ function existingProfileDir(
 
 export type BrowserProfileProcess = { profile: string; pid: number; bundleId: string };
 
+// The browser already holding a profile may predate the current launch policy.
+// Distinguish an unreadable live owner from an unused directory.
+async function readMacProfileOwner(dir: string): Promise<{ pid: number; bundleId: string | null } | null> {
+  const pid = await readProfileBrowserPid(dir);
+  if (pid === null) return null;
+  try {
+    const bin = decodeDarwinExecutablePath(nativeDarwinProcessSource().executable(pid));
+    if (bin) return { pid, bundleId: readEnclosingAppBundleInfo(bin).bundleId };
+  } catch {
+    // No native process information. Leave this profile alone.
+  }
+  return { pid, bundleId: null };
+}
+
+function allowedMacProfileOwner(owner: Awaited<ReturnType<typeof readMacProfileOwner>>): owner is { pid: number; bundleId: string } {
+  return !!owner?.bundleId && !isAlternateChromeChannel({ bundleId: owner.bundleId });
+}
+
 /**
  * The running browser behind a Scout browser profile: its pid and its app's bundle id.
  * The agent screen moves exactly this process, never another instance of the same app
@@ -1565,12 +1587,18 @@ export type BrowserProfileProcess = { profile: string; pid: number; bundleId: st
  */
 export async function resolveBrowserProfileProcess(
   profileName: string,
-  options: { supportDir?: string; chromeBin?: string; isAlive?: (pid: number) => boolean } = {},
+  options: Pick<ScoutNativeBrowserOptions, "supportDir" | "platform" | "chromeBin" | "readMacProfileOwner">
+    & { isAlive?: (pid: number) => boolean } = {},
 ): Promise<BrowserProfileProcess | null> {
   const name = profileName.trim();
   if (!name || name.includes("/") || name.startsWith(".")) return null;
-  const dir = existingProfileDir(options.supportDir ?? join(homedir(), "Library/Application Support"), name);
+  const platform = options.platform ?? process.platform;
+  const dir = existingProfileDir(options.supportDir ?? join(homedir(), "Library/Application Support"), name, platform);
   if (!dir) return null;
+  if (platform === "darwin") {
+    const owner = await (options.readMacProfileOwner ?? readMacProfileOwner)(dir);
+    return allowedMacProfileOwner(owner) ? { profile: name, ...owner } : null;
+  }
   const pid = await readProfileBrowserPid(dir, options.isAlive);
   if (pid === null) return null;
   const chromeBin = options.chromeBin
@@ -1953,6 +1981,7 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
     return isCaseInsensitive ? trimmed.toLowerCase() : trimmed;
   };
   const verifiedManagedPorts = new Map<number, { profile: string; profileDir: string; wsPath: string }>();
+  const macOwner = options.readMacProfileOwner ?? readMacProfileOwner;
 
   async function verifyManagedEndpointOwnership(
     profileName: string,
@@ -1978,6 +2007,7 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
 
     const activeInfo = await readDevToolsActivePortInfo(verifiedDir);
     if (!activeInfo?.wsPath) return null;
+    if (platform === "darwin" && !allowedMacProfileOwner(await macOwner(verifiedDir))) return null;
     if (expected && (activeInfo.port !== expected.port || activeInfo.wsPath !== expected.wsPath)) {
       return null;
     }
@@ -2226,6 +2256,9 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
       );
     }
     const profileDir = await resolveProfileDir(safeName);
+    if (platform === "darwin" && await macOwner(profileDir)) {
+      throw new Error("A running browser owns this profile but could not be verified. Use the Scout profile in regular Google Chrome.");
+    }
     if (isForeignUserDataDir(profileDir, chromeUserDataDir, platform)) {
       const managedIdentity = classifyMacOsAppBundle(managedBinary.chromeBin, platform);
       if (managedIdentity.state === "unknown") {
@@ -3495,7 +3528,7 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
             // (e.g. colliding with regular Chrome), refuse explicitly instead of reporting alreadyClosed.
             const dir = existingProfileDir(supportDir, profileName, platform);
             const staleOrColliding = dir ? await readDevToolsActivePortInfo(dir) : null;
-            if (staleOrColliding && (await probeCdpPort(staleOrColliding.port))) {
+            if (staleOrColliding && (platform === "darwin" || await probeCdpPort(staleOrColliding.port))) {
               return {
                 ok: false,
                 action: "close",
