@@ -16,10 +16,11 @@
 //                                          keeps id, cwd, git branch and parent thread only
 // CLAUDE_CONFIG_DIR and CODEX_HOME are honoured.
 //
-// With the runtime it calls, on loopback only: GET /health, then
+// With the runtime it calls, via local socket or loopback: GET /health, then
 // GET /v1/observed-sessions/radar or /v1/observed-sessions/brief.
 
 import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, readSync, readdirSync, realpathSync } from "node:fs";
+import { get as httpGet } from "node:http";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -430,6 +431,38 @@ export function runtimeBase(env = process.env) {
   return loopbackOrigin(env.OPENSCOUT_BROKER_URL?.trim() || "http://127.0.0.1:43110");
 }
 
+function socketGet(socketPath, path, ms) {
+  return new Promise((done, reject) => {
+    // Never allow a long Unix address to be silently truncated to another socket.
+    const maxBytes = process.platform === "linux" ? 107 : 103;
+    if (!socketPath.startsWith("/") || resolve(socketPath) !== socketPath ||
+        Buffer.byteLength(socketPath) > maxBytes || !lstatSync(socketPath).isSocket()) {
+      throw new Error("Invalid local broker socket");
+    }
+    httpGet({ socketPath, path, agent: false, signal: AbortSignal.timeout(ms) }, response => {
+      response.on("error", reject);
+      const status = response.statusCode;
+      if (status !== 200) {
+        done({ status, body: null });
+        response.destroy();
+        return;
+      }
+      const chunks = [];
+      let bytes = 0;
+      response.on("data", chunk => {
+        bytes += chunk.length;
+        if (bytes > 4 * 1024 * 1024) response.destroy(new Error("Response too large"));
+        else chunks.push(chunk);
+      });
+      response.on("end", () => {
+        let body = null;
+        try { body = JSON.parse(Buffer.concat(chunks).toString("utf8")); } catch {}
+        done({ status, body });
+      });
+    }).on("error", reject);
+  });
+}
+
 async function get(base, path, ms) {
   const response = await fetch(`${base}${path}`, { redirect: "manual", signal: AbortSignal.timeout(ms) });
   let body = null;
@@ -445,13 +478,20 @@ const LOCAL_ONLY = "Scout Radar for Claude reads this machine only. For other ma
 
 /** Only an absent runtime permits a file sweep. Never bypass an answering runtime's refusal. */
 async function runtimeRead(path, requestedNode) {
-  if (process.env.SCOUT_RADAR_OFFLINE === "1") return { offline: true };
-  const base = runtimeBase();
-  if (!base) return { error: LOCAL_ONLY + " Configure a loopback HTTP runtime URL." };
+  const socket = process.env.OPENSCOUT_BROKER_SOCKET_PATH;
+  const pinned = socket !== undefined || process.env.OPENSCOUT_BROKER_SOCKET_ONLY === "1";
+  if (process.env.SCOUT_RADAR_OFFLINE === "1") {
+    return pinned ? { error: "Offline mode conflicts with the selected Scout socket. Unset SCOUT_RADAR_OFFLINE." } : { offline: true };
+  }
+  if (pinned && !socket) return { error: "Scout requires an absolute broker socket. Check OPENSCOUT_BROKER_SOCKET_PATH." };
+  const base = pinned ? null : runtimeBase();
+  if (!pinned && !base) return { error: LOCAL_ONLY + " Configure a loopback HTTP runtime URL." };
+  const read = (route, ms) => pinned ? socketGet(socket, route, ms) : get(base, route, ms);
   let health;
   try {
-    health = await get(base, "/health", PROBE_MS);
+    health = await read("/health", PROBE_MS);
   } catch {
+    if (pinned) return { error: "Cannot reach the selected Scout socket. Check OPENSCOUT_BROKER_SOCKET_PATH." };
     return { offline: true };
   }
   if (health.status !== 200 || !health.body?.ok || !health.body.nodeId) {
@@ -460,7 +500,7 @@ async function runtimeRead(path, requestedNode) {
   const node = health.body.nodeId;
   if (requestedNode && requestedNode !== node) return { error: LOCAL_ONLY };
   try {
-    const { status, body } = await get(base, path, READ_MS);
+    const { status, body } = await read(path, READ_MS);
     if (status === 401 || status === 403) return { error: "The local Scout runtime refused this read. Run `scout doctor` to check access." };
     if (status !== 200 || !body) return { error: "Scout could not complete this read (HTTP " + status + ")." };
     return { body, node };

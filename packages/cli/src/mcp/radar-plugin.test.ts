@@ -227,6 +227,68 @@ describe("Scout Radar plugin server", () => {
     expect(other.result.content[0].text).toContain("this machine only");
   });
 
+  test("pins both tools to the selected socket and never substitutes TCP or a sweep", async () => {
+    let probes = 0;
+    const tcp = Bun.serve({
+      hostname: "127.0.0.1", port: 0,
+      fetch() { probes++; return new Response("wrong instance", { status: 503 }); },
+    });
+    const socket = join(home, "r.sock");
+    const env = { OPENSCOUT_BROKER_URL: `http://127.0.0.1:${tcp.port}` };
+    const selected = { ...env, OPENSCOUT_BROKER_SOCKET_PATH: socket };
+    const strict = { ...env, OPENSCOUT_BROKER_SOCKET_ONLY: "1" };
+    const requests = [call(1, "session_radar"), call(2, "session_peek", { ref: "s1" })];
+    const denied = async (settings: Record<string, string>, reason: RegExp) => {
+      const replies = await talk(settings, requests);
+      expect(probes).toBe(0);
+      for (const { result } of replies) {
+        expect(result.isError).toBe(true);
+        expect(result.content[0].text).toMatch(reason);
+        expect(result._meta["openscout/sweep"]).toBeUndefined();
+        expect(result.structuredContent).toBeUndefined();
+      }
+    };
+    try {
+      await denied(strict, /socket/i);
+      await denied(selected, /socket/i);
+      await denied({ ...env, OPENSCOUT_BROKER_SOCKET_PATH: "r.sock" }, /socket/i);
+      const seen: string[] = [];
+      let status = 200;
+      const broker = Bun.serve({
+        unix: socket,
+        fetch(request) {
+          const { pathname, search } = new URL(request.url);
+          seen.push(pathname + search);
+          if (pathname === "/health") return Response.json({ ok: true, nodeId: "chosen" });
+          if (status === 302) return Response.redirect(env.OPENSCOUT_BROKER_URL);
+          if (status === 403) return new Response(null, { status });
+          return Response.json(pathname.endsWith("/brief")
+            ? { schema: "scout.session-brief/v1", identity: { nodeId: "chosen", harness: "claude", nativeSessionId: "s1" }, recentActions: [], activity: { state: "working" } }
+            : { schema: "scout.session-radar/v1", nodeId: "chosen", sessions: [] });
+        },
+      });
+      try {
+        await denied({ ...selected, ...strict, SCOUT_RADAR_OFFLINE: "1" }, /offline/i);
+        const alias = join(home, "alias.sock");
+        symlinkSync(socket, alias);
+        await denied({ ...env, OPENSCOUT_BROKER_SOCKET_PATH: alias }, /socket/i);
+        expect(seen).toEqual([]);
+        const [snapshot, peek] = await talk(selected, requests);
+        expect(snapshot.result.structuredContent.nodeId).toBe("chosen");
+        expect(peek.result.structuredContent.identity.nodeId).toBe("chosen");
+        expect(seen.sort()).toEqual(["/health", "/health", "/v1/observed-sessions/brief?ref=s1", "/v1/observed-sessions/radar"]);
+        status = 302;
+        await denied(selected, /HTTP 302/);
+        status = 403;
+        await denied({ ...selected, ...strict }, /refused/i);
+      } finally {
+        broker.stop(true);
+      }
+    } finally {
+      tcp.stop(true);
+    }
+  });
+
   test("reads the runtime when it answers, and reports a refusal", async () => {
     const body = {
       schema: "scout.session-radar/v1", nodeId: "air", scannedAt: Date.now(), availability: "available", totalMatched: 1, truncated: false,

@@ -32,12 +32,12 @@ The server needs Node.js 18 or newer and has no dependencies.
 
 ## Privacy
 
-Set `SCOUT_RADAR_OFFLINE=1` to skip the runtime probe entirely. Radar then
+Without a selected socket, set `SCOUT_RADAR_OFFLINE=1` to skip the runtime probe entirely. Radar then
 uses local files and Peek is unavailable.
 
 The server reads files on this machine and writes nothing. It keeps nothing
 between calls, starts no process, and connects to nothing but the Scout
-runtime on this machine's loopback address.
+runtime over a local Unix socket or loopback HTTP.
 
 Without the Scout runtime it reads only these paths. `~/.claude` is
 `CLAUDE_CONFIG_DIR` when set, and `~/.codex` is `CODEX_HOME` when set.
@@ -57,7 +57,13 @@ An incomplete header is skipped. `activeOnly: true` skips Codex files entirely.
 It checks whether each Claude Code process is still running with a signal-0
 check, which does not affect the process.
 
-With the Scout runtime it calls `http://127.0.0.1:43110/health` (300 ms
+`OPENSCOUT_BROKER_SOCKET_PATH` selects an absolute Unix socket instead of
+the HTTP address below. `OPENSCOUT_BROKER_SOCKET_ONLY=1` requires that path.
+In either case Radar uses only that socket for both requests, rejects offline
+mode and never falls back to TCP or files. Socket responses are limited to
+4 MiB each.
+
+By default Radar calls `http://127.0.0.1:43110/health` (300 ms
 timeout) and then `/v1/observed-sessions/radar` or
 `/v1/observed-sessions/brief` (3 s timeout). `OPENSCOUT_BROKER_URL` changes
 the address. Only HTTP on `127.0.0.1`, `localhost` or `[::1]` is accepted.
