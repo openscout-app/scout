@@ -60,6 +60,7 @@ export class BrowserRouter {
   private readonly now: () => number;
   private readonly platform: NodeJS.Platform;
   private readonly supervision?: BrowserSupervisionController;
+  private readonly defaultToScoutProfile: boolean;
   private lease: BrowserLease | null = null;
 
   constructor(
@@ -69,6 +70,7 @@ export class BrowserRouter {
       now?: () => number;
       platform?: NodeJS.Platform;
       supervision?: BrowserSupervisionController;
+      defaultToScoutProfile?: boolean;
     } = {},
   ) {
     this.adapters = new Map(adapters.map((adapter) => [adapter.id, adapter]));
@@ -76,6 +78,7 @@ export class BrowserRouter {
     this.now = options.now ?? (() => Date.now());
     this.platform = options.platform ?? process.platform;
     this.supervision = options.supervision;
+    this.defaultToScoutProfile = options.defaultToScoutProfile ?? false;
   }
 
   /** Health reading for every registered adapter, in preference order. */
@@ -89,13 +92,16 @@ export class BrowserRouter {
     return Promise.all(ordered.map((adapter) => adapter.health()));
   }
 
-  /** Active lease if still valid, else null. */
   /**
    * True when the Scout Browser Companion extension is connected in the kind of
    * normal Chrome profile this request is for: the Scout profile by default, or a
    * personal profile it was set up in (the personal grant is still checked).
    */
   private async companionDrivesRegularProfile(request: BrowserActionRequest): Promise<boolean> {
+    // The extension attests a role. Only native Chrome can target an exact Scout directory.
+    if (request.profile && (request.profileScope === "scout-scoped" || isDedicatedScoutDirectoryName(request.profile))) {
+      return false;
+    }
     const companion = this.adapters.get("scout-companion");
     if (!companion) return false;
     const reading = await companion.health();
@@ -107,6 +113,7 @@ export class BrowserRouter {
     return Boolean(reading.profiles?.some((p) => p.mode === "regular" && p.profileScope === scope));
   }
 
+  /** Active lease if still valid, else null. */
   currentLease(): BrowserLease | null {
     if (this.lease && this.lease.expiresAt <= this.now()) {
       this.lease = null;
@@ -390,6 +397,14 @@ export class BrowserRouter {
         data: { code: "incompatible_adapter_mode" },
         at,
       };
+    }
+
+    // Keep default actions on the same profile, including when a disconnected
+    // Companion would otherwise cause a fallback to an unrelated tab store.
+    if (this.defaultToScoutProfile && !active && !request.adapter && !request.mode
+      && (!request.profile || isDedicatedScoutDirectoryName(request.profile))
+      && (!request.profileScope || request.profileScope === "scout-scoped")) {
+      request = { ...request, mode: "regular" };
     }
 
     let modePreferredAdapter: BrowserAdapterId | null = null;

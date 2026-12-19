@@ -54,6 +54,21 @@ describe("BrowserRouter", () => {
     expect(fallback.adapter).toBe("browser-use");
   });
 
+  test("the Scout default keeps opens and follow-ups in regular Chrome when the extension disconnects", async () => {
+    const native = fakeAdapter("scout-native", true);
+    const router = new BrowserRouter([
+      fakeAdapter("scout-companion", false, "companion"),
+      fakeAdapter("scout-desktop", true),
+      { ...native, execute: async (req) => ({ ...await native.execute(req), mode: req.mode ?? "managed" }) },
+    ], { platform: "darwin", defaultToScoutProfile: true });
+    for (const action of ["open", "snapshot"] as const) {
+      const receipt = await router.execute({ action, driverId: "agent-1", url: "https://example.com" });
+      expect(receipt).toMatchObject({ adapter: "scout-native", mode: "regular" });
+    }
+    const explicit = await router.execute({ action: "open", driverId: "agent-1", mode: "managed", url: "https://example.com" });
+    expect(explicit.mode).toBe("managed");
+  });
+
   test("honors mode=managed/regular and mode=companion when adapter is omitted", async () => {
     const router = new BrowserRouter([
       fakeAdapter("scout-companion", true, "companion"),
@@ -259,6 +274,14 @@ describe("BrowserRouter", () => {
     expect(sent[0]).toMatchObject({ browser: "chrome-scout", profileRole: "scout", action: "open", url: "https://openscout.app" });
     expect(sent[0]!.allowPersonalProfile).toBeUndefined();
 
+    // The role alone cannot prove a requested directory. Avoid sending the command at all.
+    for (const profile of ["Scout", "Scout-Staging"]) {
+      const explicit = await companion.execute({ action: "tabs", driverId: "agent-1", mode: "regular", profile });
+      expect(explicit.ok).toBe(false);
+      expect(explicit.data).toMatchObject({ code: "companion_profile_mismatch" });
+    }
+    expect(sent).toHaveLength(1);
+
     // A reply from an extension in another profile is refused.
     replyRole = "personal";
     const mismatch = await companion.execute({ action: "snapshot", driverId: "agent-1" });
@@ -341,6 +364,11 @@ describe("BrowserRouter", () => {
     expect((await router.execute({
       action: "open", driverId: "a", url: "https://openscout.app", mode: "regular", profile: "Default", allowPersonalProfile: true,
     })).adapter).toBe("scout-native");
+
+    for (const profile of ["Scout", "Scout-Staging"]) {
+      const open = await router.execute({ action: "open", driverId: "a", url: "https://openscout.app", mode: "regular", profile });
+      expect(open.adapter).toBe("scout-native");
+    }
 
     const unset = new BrowserRouter([companionFor([]), fakeAdapter("scout-native", true, "regular")]);
     expect((await unset.execute({ action: "open", driverId: "a", url: "https://openscout.app", mode: "regular" })).adapter).toBe("scout-native");

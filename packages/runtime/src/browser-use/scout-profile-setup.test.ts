@@ -6,11 +6,15 @@ import { createScoutCompanionAdapter } from "./scout-companion.ts";
 import { createScoutNativeBrowserAdapter } from "./scout-native.ts";
 import { setupScoutChromeProfile } from "./scout-profile-setup.ts";
 
-const PERSONAL_CHROME = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
-
 function fixture() {
   const dir = mkdtempSync(join(tmpdir(), "scout-profile-setup-test-"));
   const chromeDir = join(dir, "Google", "Chrome");
+  const contents = join(dir, "Google Chrome.app", "Contents");
+  const chromeBin = join(contents, "MacOS", "Google Chrome");
+  mkdirSync(join(contents, "MacOS"), { recursive: true });
+  writeFileSync(chromeBin, "", { mode: 0o755 });
+  writeFileSync(join(contents, "Info.plist"),
+    '<plist version="1.0"><dict><key>CFBundleIdentifier</key><string>com.google.Chrome</string></dict></plist>');
   mkdirSync(chromeDir, { recursive: true });
   const localState = JSON.stringify({ profile: { last_used: "Default", info_cache: { Default: { name: "Personal" } } } });
   writeFileSync(join(chromeDir, "Local State"), localState);
@@ -20,7 +24,8 @@ function fixture() {
     chromeUserDataDir: chromeDir,
     platform: "darwin",
     // Only personal Google Chrome is installed: managed launch is refused.
-    existsSyncImpl: (p) => p === PERSONAL_CHROME,
+    chromeBin,
+    existsSyncImpl: (p) => p === chromeBin,
     env: {},
     fetchImpl: (async () => { throw new Error("ECONNREFUSED"); }) as typeof fetch,
     openRegularUrl: async (url, opts) => { opened.push({ url, ...opts }); },
@@ -105,6 +110,13 @@ describe("Scout profile setup", () => {
       expect(unassigned.steps.find((s) => s.id === "extension")?.status).toBe("not_set_up");
       expect(unassigned.next).toContain("This is Scout's profile");
 
+      const staging = await setupScoutChromeProfile({
+        native: f.native, companion: companionWith({ ok: true, browsers: ["chrome-scout"] }),
+        profile: "Scout-Staging", dryRun: true,
+      });
+      expect(staging.ok).toBe(false);
+      expect(staging.steps.at(-1)).toMatchObject({ id: "extension", status: "failed" });
+
       const personal = await setupScoutChromeProfile({
         native: f.native,
         companion: companionWith({ ok: true, browsers: ["chrome-scout"] }),
@@ -114,6 +126,70 @@ describe("Scout profile setup", () => {
       expect(personal.steps).toEqual([expect.objectContaining({ id: "profile", status: "failed" })]);
       await expect(f.native.openScoutProfileWindow("Default")).rejects.toThrow("not a Scout profile folder");
       expect(f.opened).toEqual([]);
+    } finally {
+      f.cleanup();
+    }
+  });
+
+  test("a different browser or personal profile cannot satisfy regular Scout setup", async () => {
+    const f = fixture();
+    try {
+      for (const key of ["safari-scout", "chrome-personal"]) {
+        const companion = companionWith({ ok: true, browsers: [key] });
+        const report = await setupScoutChromeProfile({ native: f.native, companion, dryRun: true });
+        expect(report.ok).toBe(false);
+        expect(report.steps.at(-1)?.status).toBe("missing");
+        const receipt = await companion.execute({ action: "tabs", mode: "regular", driverId: "agent-1" });
+        expect(receipt.data).toMatchObject({ code: "companion_not_connected" });
+      }
+    } finally {
+      f.cleanup();
+    }
+  });
+
+  test("an active staging profile and a managed binary cannot steal the default open", async () => {
+    const f = fixture();
+    try {
+      const localState = JSON.stringify({ profile: { last_used: "Scout-Staging", info_cache: {
+        "Scout-Staging": { name: "Scout staging" }, Default: { name: "Personal" },
+      } } });
+      writeFileSync(join(f.chromeDir, "Local State"), localState);
+      mkdirSync(join(f.chromeDir, "Scout-Staging"));
+      const native = createScoutNativeBrowserAdapter({
+        supportDir: f.dir, chromeUserDataDir: f.chromeDir, platform: "darwin",
+        chromeBin: process.execPath, env: {},
+        openRegularUrl: async (url, opts) => { f.opened.push({ url, ...opts }); },
+        launchChrome: async () => { throw new Error("unexpected managed launch"); },
+      });
+      const receipt = await native.execute({ action: "open", driverId: "agent-1", url: "https://example.com" });
+      expect(receipt).toMatchObject({ ok: true, mode: "regular" });
+      expect(f.opened[0]?.profileDirectory).toBe("Scout");
+      expect(existsSync(join(f.chromeDir, "Scout", "Preferences"))).toBe(true);
+      expect(readFileSync(join(f.chromeDir, "Local State"), "utf8")).toBe(localState);
+    } finally {
+      f.cleanup();
+    }
+  });
+
+  test("an explicit Scout request never follows another directory's display name", async () => {
+    const f = fixture();
+    try {
+      const state = JSON.stringify({ profile: { last_used: "Scout-Staging", info_cache: {
+        "Scout-Staging": { name: "Scout" }, Default: { name: "Personal" },
+      } } });
+      writeFileSync(join(f.chromeDir, "Local State"), state);
+      mkdirSync(join(f.chromeDir, "Scout-Staging"));
+      const before = await f.native.resolveProfileDirectory?.("Scout");
+      const receipt = await f.native.execute({
+        action: "open", driverId: "agent-1", mode: "regular", profile: "Scout", url: "https://example.com",
+      });
+      expect(receipt).toMatchObject({ ok: true, mode: "regular" });
+      expect(f.opened[0]?.profileDirectory).toBe("Scout");
+      expect(before).toBeNull();
+      expect(await f.native.resolveProfileDirectory?.("Scout")).toBe("Scout");
+      expect(await f.native.resolveProfileDirectory?.("Personal")).toBe("Default");
+      expect(existsSync(join(f.chromeDir, "Scout", "Preferences"))).toBe(true);
+      expect(readFileSync(join(f.chromeDir, "Local State"), "utf8")).toBe(state);
     } finally {
       f.cleanup();
     }

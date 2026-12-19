@@ -66,7 +66,15 @@ export async function setupScoutChromeProfile(args: {
   }
   steps.push({ id: "bridge", status: "ok", detail: "Bridge answering on 127.0.0.1:4321." });
 
-  if (bridge.roles.includes("scout")) {
+  if (bridge.connections.includes("chrome-scout") && prepared.profileDirectory.toLowerCase() !== "scout") {
+    steps.push({
+      id: "extension", status: "failed",
+      detail: "The paired Scout role cannot verify a different Chrome profile folder.",
+      next: "Run `scout browser setup --dry-run` for the dedicated Scout profile.",
+    });
+    return finish();
+  }
+  if (bridge.connections.includes("chrome-scout")) {
     steps.push({ id: "extension", status: "ok", detail: "Scout Browser Companion is connected in the Scout profile." });
     return finish();
   }
