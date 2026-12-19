@@ -36,8 +36,8 @@ export function resolveHookAllowCacheDirectory(): string {
 
 /**
  * True only when the operator has no active continuation grants, custom rules,
- * project allow lists, or automatic mode. Any active policy disables the fast
- * path so every call runs through Scout's permission supervisor.
+ * project allow lists, or automatic mode. Older hook clients used this to decide
+ * whether to cache a read-only deferral to the harness.
  */
 export function isFastPathEligiblePolicy(policy: ContinuationPolicyFile): boolean {
   if (policy.grants.length > 0) return false;

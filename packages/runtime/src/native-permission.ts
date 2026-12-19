@@ -322,15 +322,8 @@ export class NativePermissionRequests {
           });
           return { skipped: "defer" };
         }
-        const verdict = this.verdictFor(ask);
-        if (verdict?.act === "continue") {
-          this.deps.onSupervisorDecision?.(ask, verdict);
-          return { decision: "allow", reason: verdict.reason, grant: verdict.grant };
-        }
-        // Antigravity's PreToolUse fires before the harness evaluates its own
-        // permission rules and prompt UI. Never pre-empt it with a Scout card or
-        // a pre-emptive refusal: only auto-apply approvals granted by Scout's own
-        // policy, and defer everything else immediately to Antigravity.
+        // Even older hooks that set escalate:true only observed PreToolUse.
+        // The harness has yet to decide whether permission is needed.
         return { skipped: "defer" };
       }
 
@@ -383,7 +376,7 @@ export class NativePermissionRequests {
           return { decision: "allow", reason: claudeVerdict.reason, grant: claudeVerdict.grant };
         }
         classifier = review.classifier;
-        if (review.mode === "delay" && review.delayMs && review.delayMs > 0) {
+        if (review.mode === "delay" && review.delayMs && Number.isFinite(review.delayMs) && Math.round(review.delayMs) > 0) {
           delayedAutoApplyMs = review.delayMs;
           autoApplyVerdict = claudeVerdict;
         }
@@ -440,10 +433,12 @@ export class NativePermissionRequests {
       };
       const context = await nativePermissionContext(ask, record);
       const actorId = `native:${ask.harness}:${ask.sessionId}`;
+      const notify = () => this.deps.notify?.({ requestId: live.id, prompt, actorId, view: nativePermissionView(ask, context?.text) });
       live.id = await this.deps.permissions.raise({
         prompt, actorId, ...(claudeVerdict ? { verdict: claudeVerdict } : {}),
         ...(delayedAutoApplyMs ? {
           autoApplyDelayMs: delayedAutoApplyMs,
+          onAutoApplyRevoked: notify,
           autoApplyVerdict,
           canAutoApply: () => this.deps.recheckAutoAllow
             ? this.deps.recheckAutoAllow(ask)
@@ -459,7 +454,7 @@ export class NativePermissionRequests {
       if (requestKey) this.liveByKey.set(requestKey, live);
       this.renew(live);
       this.watchRegistry();
-      this.deps.notify?.({ requestId: live.id, prompt, actorId, view: nativePermissionView(ask, context?.text) });
+      if (!delayedAutoApplyMs) notify();
       return { requestId: live.id };
     };
 

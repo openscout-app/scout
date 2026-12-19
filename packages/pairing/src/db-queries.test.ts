@@ -4954,10 +4954,16 @@ describe("web db query work items", () => {
 test("permission requests retain separate rows and point attention at the waiting agent", () => {
   const store = createSeededStore(); const now = Date.now();
   try {
-    for (const id of ["permission-a", "permission-b"]) store.recordCollaborationRecord({
+    for (const id of ["permission-a", "permission-b", "permission-countdown", "permission-managed"]) store.recordCollaborationRecord({
       id, kind: "question", title: "Permission request", summary: "Exact prompt", state: "open", acceptanceState: "none",
       createdById: "agent-1", askedById: "agent-1", ownerId: "operator", nextMoveOwnerId: "operator",
-      createdAt: now, updatedAt: now, metadata: { permissionRequest: { sessionId: id, version: "v", projectRoot: "/p" } },
+      createdAt: now, updatedAt: now, metadata: {
+        permissionRequest: { sessionId: id, version: "v", projectRoot: "/p",
+          ...(id === "permission-countdown" ? { autoApplyAt: now + 1000 } : {}),
+          ...(id === "permission-b" ? { native: { harness: "claude" } } : {}),
+        },
+        ...(id !== "permission-a" ? { permissionVerdict: { act: "continue" } } : {}),
+      },
     });
     const rows = queryFleetAttentionRows(["operator"], 20).filter(row => row.record_id.startsWith("permission-"));
     expect(rows.map(row => row.record_id).sort()).toEqual(["permission-a", "permission-b"]);

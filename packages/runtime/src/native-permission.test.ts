@@ -30,6 +30,7 @@ function harness(options: {
   supervisor?: Parameters<typeof NativePermissionRequests.prototype.open>[0] extends never
     ? never
     : ConstructorParameters<typeof NativePermissionRequests>[0]["supervisor"];
+  onSupervisorDecision?: ConstructorParameters<typeof NativePermissionRequests>[0]["onSupervisorDecision"];
   reviewAutoContinue?: ConstructorParameters<typeof NativePermissionRequests>[0]["reviewAutoContinue"];
   notifyQuestion?: ConstructorParameters<typeof NativePermissionRequests>[0]["notifyQuestion"];
 } = {}) {
@@ -53,6 +54,7 @@ function harness(options: {
     watch: (directory) => { watched.push(directory); return () => { unwatched++; }; },
     launchedByScout: async () => options.launchedByScout ?? false,
     ...(options.supervisor ? { supervisor: options.supervisor } : {}),
+    ...(options.onSupervisorDecision ? { onSupervisorDecision: options.onSupervisorDecision } : {}),
     ...(options.reviewAutoContinue ? { reviewAutoContinue: options.reviewAutoContinue } : {}),
     ...(options.notifyQuestion ? { notifyQuestion: options.notifyQuestion } : {}),
     notify: ({ requestId }) => { notified.push(requestId); },
@@ -335,7 +337,7 @@ test("open stores hook-time context from registry cwd even after the hook cwd mo
   }
 });
 
-test("antigravity native permissions skip non-escalating asks before supervisor, auto-allow in-policy escalations, and defer non-approved escalations without raising cards", async () => {
+test("legacy Antigravity PreToolUse requests always defer before policy, even with escalate set", async () => {
   const policy = {
     allowModel: false,
     grants: [{ scope: "project" as const, path: "/tmp/project", level: "workspace" as const }],
@@ -376,7 +378,7 @@ test("antigravity native permissions skip non-escalating asks before supervisor,
     expect(supervisorCalls).toBe(0);
     expect(h.notified).toEqual([]);
 
-    // 2. Escalated call covered by Scout policy auto-allows without raising a card.
+    // A sandbox override covered by policy is still only a pre-tool event.
     const auto = await h.native.open({
       harness: "antigravity",
       sessionId: "agy-session-1",
@@ -385,8 +387,8 @@ test("antigravity native permissions skip non-escalating asks before supervisor,
       toolInput: { CommandLine: "bun test", BypassSandbox: true },
       escalate: true,
     });
-    expect(auto).toMatchObject({ decision: "allow" });
-    expect(supervisorCalls).toBe(1);
+    expect(auto).toEqual({ skipped: "defer" });
+    expect(supervisorCalls).toBe(0);
     expect(h.notified).toEqual([]);
 
     // 3. Escalated command outside policy defers immediately to Antigravity (no card raised, no pre-emption).
@@ -399,6 +401,7 @@ test("antigravity native permissions skip non-escalating asks before supervisor,
       escalate: true,
     });
     expect(deferredResult).toEqual({ skipped: "defer" });
+    expect(supervisorCalls).toBe(0);
     expect(h.notified).toEqual([]);
     expect(h.records.size).toBe(0);
   } finally {
@@ -497,6 +500,23 @@ test("a deny rule refuses an escalated Claude call straight back, while Antigrav
   }
 });
 
+test("a real Claude permission request auto-approved on first use is audited without an alert", async () => {
+  const decisions: string[] = [];
+  const h = harness({
+    supervisor: () => ({ act: "continue", reason: "project grant", risk: "workspace", grant: "project" }),
+    onSupervisorDecision: (_, verdict) => { decisions.push(verdict.act); },
+  });
+  try {
+    const result = await h.native.open({ ...ask, toolInput: { command: "bun test" } });
+    expect(result).toMatchObject({ decision: "allow" });
+    expect(decisions).toEqual(["continue"]);
+    expect(h.notified).toEqual([]);
+    expect(h.records.size).toBe(0);
+  } finally {
+    await h.native.close();
+  }
+});
+
 test("an ask rule raises the card and keeps the verdict on the record", async () => {
   const policy = { allowModel: false, grants: [{ scope: "project" as const, path: "/tmp/project", level: "silent" as const }] };
   const h = harness({
@@ -505,6 +525,7 @@ test("an ask rule raises the card and keeps the verdict on the record", async ()
   try {
     const result = await h.native.open({ ...ask, toolInput: { command: "git push origin main" } });
     if (!("requestId" in result)) throw new Error("expected a card");
+    expect(h.notified).toEqual([result.requestId]);
     expect(h.records.get(result.requestId)?.metadata?.permissionVerdict).toMatchObject({ rule: "Bash(git push:*)", list: "ask" });
   } finally {
     await h.native.close();
@@ -602,9 +623,29 @@ describe("native permission reattach & pre-resolved replay buffer", () => {
       expect("requestId" in result).toBe(true);
       if (!("requestId" in result)) return;
       const req = h.records.get(result.requestId)!.metadata!.permissionRequest as Record<string, unknown>;
+      expect(h.notified).toEqual([]);
       expect(typeof req.autoApplyAt).toBe("number");
       expect(req.classifier).toEqual(classifier);
       expect(await h.native.wait(result.requestId, 1_000)).toEqual({ state: "decided", decision: "allow" });
+    } finally {
+      await h.native.close();
+    }
+  });
+
+  test("a revoked auto-allow notifies once when a real decision is needed", async () => {
+    let allowed = true;
+    const h = harness({
+      supervisor: () => ({ act: allowed ? "continue" : "notify", reason: "grant", risk: "workspace", grant: "project" }),
+      reviewAutoContinue: async () => ({ mode: "delay", delayMs: 30 }),
+    });
+    try {
+      const result = await h.native.open(ask);
+      if (!("requestId" in result)) throw new Error("Expected a countdown");
+      expect(h.notified).toEqual([]);
+      allowed = false;
+      await Bun.sleep(80);
+      expect(h.notified).toEqual([result.requestId]);
+      expect(h.records.get(result.requestId)?.state).toBe("open");
     } finally {
       await h.native.close();
     }
@@ -621,6 +662,7 @@ describe("native permission reattach & pre-resolved replay buffer", () => {
       expect("requestId" in result).toBe(true);
       if (!("requestId" in result)) return;
       const req = h.records.get(result.requestId)!.metadata!.permissionRequest as Record<string, unknown>;
+      expect(h.notified).toEqual([result.requestId]);
       expect(req.autoApplyAt).toBeUndefined();
       expect(req.classifier).toEqual(classifier);
       expect(h.records.get(result.requestId)?.state).toBe("open");

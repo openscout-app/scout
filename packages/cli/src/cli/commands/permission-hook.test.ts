@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, test } from "bun:test";
@@ -11,8 +11,6 @@ const hook = JSON.stringify({
   hook_event_name: "PermissionRequest", session_id: "0f10496b", cwd: "/tmp/project", permission_mode: "default",
   tool_name: "Bash", tool_input: { command: "rm -rf dist", description: "Remove the build output" },
 });
-
-const EMPTY_AGY_RULES = { allow: [], ask: [], deny: [] };
 
 function runtime(replies: Array<unknown | Error>) {
   const posts: Array<{ path: string; body: unknown }> = [];
@@ -167,46 +165,49 @@ describe("scout permission-hook antigravity", () => {
     expect(out.map((line) => JSON.parse(line))).toEqual([{ decision: "ask" }, { decision: "ask" }, {}]);
   });
 
-  test("records unsandboxed commands and ask_question on PreToolUse, clears on PostToolUse/Stop, and defers PreToolUse to Antigravity with decision ask when broker is offline", async () => {
+  test("tool use never asks Scout for permission or creates a speculative wait", async () => {
     const recordsDirectory = mkdtempSync(join(tmpdir(), "scout-agy-hook-"));
     const sessionId = "3a102f26-6237-46c4-ae20-6152148eecaa";
-    const out: string[] = [];
-    const now = 1_800_000_000_000;
-    const offlinePost = async () => { throw new Error("ECONNREFUSED"); };
+    const now = Date.now();
     try {
-      await handleAntigravityPermissionHook(JSON.stringify({
-        hookEventName: "PreToolUse",
-        conversationId: sessionId,
-        cwd: "/tmp/workspace",
-        workspacePaths: ["/tmp/workspace"],
-        toolCall: { id: "t1", name: "run_command", args: { CommandLine: "bun test", BypassSandbox: false } },
-      }), { recordsDirectory, now: () => now, post: offlinePost, write: (t) => out.push(t), antigravityPermissionRules: EMPTY_AGY_RULES });
-      expect(await readAntigravitySessionRecords({ directory: recordsDirectory, now })).toEqual([]);
-      expect(out).toEqual(['{"decision":"ask"}\n']);
+      for (const toolCall of [
+        { name: "run_command", args: { CommandLine: "bun test" } },
+        { name: "shell_exec", args: { command: "git status", cwd: "/other" } },
+        { name: "run_command", args: { CommandLine: "bun test", BypassSandbox: true } },
+        { name: "write_file", args: { TargetFile: "/other/file" } },
+        { name: "edit_file", args: { Path: "/other/file" } },
+        { name: "read_file", args: { Path: "/other/file" } },
+      ]) {
+        const r = runtime([{ decision: "allow" }]);
+        await handleAntigravityPermissionHook(JSON.stringify({
+          hookEventName: "PreToolUse", conversationId: sessionId, cwd: "/workspace", toolCall,
+        }), { ...r.deps, recordsDirectory, now: () => now });
+        expect(r.posts).toEqual([]);
+        expect(r.out.map(line => JSON.parse(line))).toEqual([{ decision: "ask" }]);
+        expect(await readAntigravitySessionRecords({ directory: recordsDirectory, now })).toEqual([]);
+      }
+    } finally {
+      rmSync(recordsDirectory, { recursive: true, force: true });
+    }
+  });
 
-      await handleAntigravityPermissionHook(JSON.stringify({
-        hookEventName: "PreToolUse",
-        conversationId: sessionId,
-        cwd: "/tmp/workspace",
-        workspacePaths: ["/tmp/workspace"],
-        toolCall: { id: "t2", name: "run_command", args: { CommandLine: "gh pr create", BypassSandbox: true, toolSummary: "Create PR" } },
-      }), { recordsDirectory, now: () => now, post: offlinePost, write: (t) => out.push(t), antigravityPermissionRules: EMPTY_AGY_RULES });
-      const waiting = await readAntigravitySessionRecords({ directory: recordsDirectory, now });
-      expect(waiting).toHaveLength(1);
-      expect(waiting[0]).toMatchObject({
-        sessionId,
-        status: "waiting",
-        waitingFor: "Unsandboxed command: gh pr create",
-      });
-
-      await handleAntigravityPermissionHook(JSON.stringify({
-        hookEventName: "PostToolUse",
-        conversationId: sessionId,
-        cwd: "/tmp/workspace",
-        toolCall: { id: "t2", name: "run_command", args: {} },
-      }), { recordsDirectory, now: () => now, post: offlinePost, write: (t) => out.push(t) });
-      expect(await readAntigravitySessionRecords({ directory: recordsDirectory, now })).toEqual([]);
-      expect(out).toEqual(['{"decision":"ask"}\n', '{"decision":"ask"}\n', "{}\n"]);
+  test("explicit artifact feedback stays visible until PostToolUse or Stop", async () => {
+    const recordsDirectory = mkdtempSync(join(tmpdir(), "scout-agy-feedback-"));
+    const conversationId = "3a102f26-6237-46c4-ae20-6152148eecaa";
+    try {
+      for (const event of ["PostToolUse", "Stop"]) {
+        const r = runtime([]);
+        const deps = { ...r.deps, recordsDirectory };
+        await handleAntigravityPermissionHook(JSON.stringify({
+          hookEventName: "PreToolUse", conversationId, cwd: "/workspace",
+          toolCall: { name: "write_file", args: { ArtifactMetadata: { RequestFeedback: true } } },
+        }), deps);
+        expect(await readAntigravitySessionRecords({ directory: recordsDirectory })).toHaveLength(1);
+        await handleAntigravityPermissionHook(JSON.stringify({ hookEventName: event, conversationId }), deps);
+        expect(await readAntigravitySessionRecords({ directory: recordsDirectory })).toEqual([]);
+        expect(r.posts).toEqual([]);
+        expect(r.out.map(line => JSON.parse(line))).toEqual([{ decision: "ask" }, {}]);
+      }
     } finally {
       rmSync(recordsDirectory, { recursive: true, force: true });
     }
@@ -231,331 +232,6 @@ describe("scout permission-hook antigravity", () => {
     }
   });
 
-  test("Turbo asks the supervisor about ordinary commands without manufacturing a waiting session", async () => {
-    const recordsDirectory = mkdtempSync(join(tmpdir(), "scout-agy-turbo-"));
-    try {
-      const allow = { decision: "allow" };
-      const cases = [
-        [false, null, allow, "allow"],
-        [undefined, null, allow, "allow"],
-        [false, null, { skipped: "defer" }, "ask"],
-        [false, null, new Error("offline"), "ask"],
-        [false, "allow", allow, "ask"],
-        [false, "deny", allow, "ask"],
-        [false, "ask", allow, "ask"],
-      ] as const;
-      for (const [bypass, rule, reply, expected] of cases) {
-        const r = runtime([reply]);
-        await handleAntigravityPermissionHook(JSON.stringify({
-          hookEventName: "PreToolUse", conversationId: "3a102f26-6237-46c4-ae20-6152148eecaa", cwd: "/tmp/workspace",
-          toolCall: { id: "t1", name: "run_command", args: { CommandLine: "bun test", BypassSandbox: bypass } },
-        }), {
-          ...r.deps, recordsDirectory, turboEnabled: true,
-          antigravityPermissionRules: rule ? { ...EMPTY_AGY_RULES, [rule]: ["command(bun test)"] } : EMPTY_AGY_RULES,
-        });
-        expect(r.posts).toHaveLength(rule ? 0 : 1);
-        expect(r.out.map(line => JSON.parse(line))).toEqual([{ decision: expected }]);
-        expect(await readAntigravitySessionRecords({ directory: recordsDirectory })).toEqual([]);
-      }
-    } finally {
-      rmSync(recordsDirectory, { recursive: true, force: true });
-    }
-  });
-
-  test("Antigravity cannot borrow the session grant for a command in another directory", async () => {
-    const recordsDirectory = mkdtempSync(join(tmpdir(), "scout-agy-cwd-"));
-    try {
-      for (const [directory, expected] of [
-        [{ Cwd: "/work/a/" }, "allow"],
-        [{ Cwd: "." }, "allow"],
-        [{ Cwd: "/work/b" }, "ask"],
-        [{ Cwd: "/work/b", BypassSandbox: true }, "ask"],
-        [{ Cwd: "/work/a", cwd: "/work/b" }, "ask"],
-        [{ working_directory: "link/.." }, "ask"],
-        [{ workdir: 42 }, "ask"],
-      ] as const) {
-        const r = runtime([{ decision: "allow" }]);
-        await handleAntigravityPermissionHook(JSON.stringify({
-          hookEventName: "PreToolUse", conversationId: "3a102f26-6237-46c4-ae20-6152148eecaa", cwd: "/work/a",
-          toolCall: { id: "t1", name: "run_command", args: { CommandLine: "bun test", ...directory } },
-        }), { ...r.deps, recordsDirectory, turboEnabled: true, antigravityPermissionRules: EMPTY_AGY_RULES });
-        expect(r.posts).toHaveLength(expected === "allow" ? 1 : 0);
-        expect(r.out.map(line => JSON.parse(line))).toEqual([{ decision: expected }]);
-      }
-    } finally {
-      rmSync(recordsDirectory, { recursive: true, force: true });
-    }
-  });
-
-  test("auto-allows in-policy Antigravity escalations immediately and never pre-empts non-approved calls", async () => {
-    const recordsDirectory = mkdtempSync(join(tmpdir(), "scout-agy-engine-"));
-    const sessionId = "3a102f26-6237-46c4-ae20-6152148eecaa";
-    const now = 1_800_000_000_000;
-    try {
-      // 1. Routine sandboxed call skips the broker completely and defers immediately.
-      const sandboxedRun = runtime([]);
-      await handleAntigravityPermissionHook(JSON.stringify({
-        hookEventName: "PreToolUse",
-        conversationId: sessionId,
-        cwd: "/tmp/workspace",
-        workspacePaths: ["/tmp/workspace"],
-        toolCall: { id: "t1", name: "run_command", args: { CommandLine: "bun test", BypassSandbox: false } },
-      }), { ...sandboxedRun.deps, turboEnabled: false, recordsDirectory, now: () => now, antigravityPermissionRules: EMPTY_AGY_RULES });
-      expect(sandboxedRun.posts).toEqual([]);
-      expect(sandboxedRun.out.map((l) => JSON.parse(l))).toEqual([{ decision: "ask" }]);
-      expect(await readAntigravitySessionRecords({ directory: recordsDirectory, now })).toEqual([]);
-
-      // 2. Policy auto-allow on an escalated call returns decision: allow with zero polls and clears waiting record.
-      const autoRun = runtime([{ decision: "allow", reason: "workspace continues workspace", grant: "project:/tmp/workspace" }]);
-      await handleAntigravityPermissionHook(JSON.stringify({
-        hookEventName: "PreToolUse",
-        conversationId: sessionId,
-        cwd: "/tmp/workspace",
-        workspacePaths: ["/tmp/workspace"],
-        toolCall: { id: "t2", name: "run_command", args: { CommandLine: "bun test", BypassSandbox: true } },
-      }), { ...autoRun.deps, recordsDirectory, now: () => now, antigravityPermissionRules: EMPTY_AGY_RULES });
-      expect(autoRun.posts).toEqual([{
-        path: "/v1/permissions/native",
-        body: {
-          harness: "antigravity",
-          sessionId,
-          cwd: "/tmp/workspace",
-          toolName: "run_command",
-          toolInput: { CommandLine: "bun test", BypassSandbox: true },
-          requestKey: "t2",
-          escalate: true,
-        },
-      }]);
-      expect(autoRun.out.map((l) => JSON.parse(l))).toEqual([{ decision: "allow" }]);
-      expect(await readAntigravitySessionRecords({ directory: recordsDirectory, now })).toEqual([]);
-
-      // 3. Deferred escalation never polls or pre-empts; it records passive waiting state and returns decision: ask.
-      const deferRun = runtime([{ skipped: "defer" }]);
-      await handleAntigravityPermissionHook(JSON.stringify({
-        hookEventName: "PreToolUse",
-        conversationId: sessionId,
-        cwd: "/tmp/workspace",
-        workspacePaths: ["/tmp/workspace"],
-        toolCall: { id: "t3", name: "run_command", args: { CommandLine: "git push origin main", BypassSandbox: true } },
-      }), { ...deferRun.deps, recordsDirectory, now: () => now, antigravityPermissionRules: EMPTY_AGY_RULES });
-      expect(deferRun.posts).toHaveLength(1);
-      expect(deferRun.posts[0]).toMatchObject({ path: "/v1/permissions/native", body: { harness: "antigravity", escalate: true } });
-      expect(deferRun.out.map((l) => JSON.parse(l))).toEqual([{ decision: "ask" }]);
-      expect(await readAntigravitySessionRecords({ directory: recordsDirectory, now })).toHaveLength(1);
-
-      // 4. Even if an older runtime returns a deny or requestId, the hook still defers instead of pre-empting.
-      for (const reply of [
-        { decision: "deny", reason: "deny rule Bash(sudo:*)", grant: "project:/tmp/workspace", rule: "Bash(sudo:*)" },
-        { requestId: "perm-legacy-1" },
-      ]) {
-        const legacyRun = runtime([reply]);
-        await handleAntigravityPermissionHook(JSON.stringify({
-          hookEventName: "PreToolUse",
-          conversationId: sessionId,
-          cwd: "/tmp/workspace",
-          workspacePaths: ["/tmp/workspace"],
-          toolCall: { id: "t4", name: "run_command", args: { CommandLine: "sudo ls", BypassSandbox: true } },
-        }), { ...legacyRun.deps, recordsDirectory, now: () => now, antigravityPermissionRules: EMPTY_AGY_RULES });
-        expect(legacyRun.posts).toHaveLength(1);
-        expect(legacyRun.out.map((l) => JSON.parse(l))).toEqual([{ decision: "ask" }]);
-      }
-    } finally {
-      rmSync(recordsDirectory, { recursive: true, force: true });
-    }
-  });
-
-  test("never calls the broker for Antigravity file reads outside the workspace, and checks policy only for out-of-workspace writes", async () => {
-    const recordsDirectory = mkdtempSync(join(tmpdir(), "scout-agy-read-"));
-    const sessionId = "4b213f37-7348-47d7-bf30-7263a39ffbbf";
-    const now = 1_800_000_000_000;
-    const outside = "/Users/someone/.gemini/antigravity/builtin/skills/native_swarm/SKILL.md";
-    try {
-      for (const name of ["read_file", "view_file"]) {
-        const read = runtime([]);
-        await handleAntigravityPermissionHook(JSON.stringify({
-          hookEventName: "PreToolUse",
-          conversationId: sessionId,
-          cwd: "/tmp/workspace",
-          workspacePaths: ["/tmp/workspace"],
-          toolCall: { id: `r-${name}`, name, args: { Path: outside } },
-        }), { ...read.deps, recordsDirectory, now: () => now });
-        expect(read.posts).toEqual([]);
-        expect(read.out).toEqual(['{"decision":"ask"}\n']);
-        expect(await readAntigravitySessionRecords({ directory: recordsDirectory, now })).toEqual([]);
-      }
-
-      for (const pathKey of ["Path", "file_path", "TargetFile"] as const) {
-        const write = runtime([{ decision: "allow", reason: "policy allows write", grant: "project:/tmp/workspace" }]);
-        await handleAntigravityPermissionHook(JSON.stringify({
-          hookEventName: "PreToolUse",
-          conversationId: sessionId,
-          cwd: "/tmp/workspace",
-          workspacePaths: ["/tmp/workspace"],
-          toolCall: { id: `w-${pathKey}`, name: "write_file", args: { [pathKey]: outside } },
-        }), { ...write.deps, recordsDirectory, now: () => now, antigravityPermissionRules: EMPTY_AGY_RULES });
-        expect(write.posts).toHaveLength(1);
-        expect(write.posts[0]).toMatchObject({ body: { toolName: "write_file", escalate: true, requestKey: `w-${pathKey}` } });
-        expect(write.out.map((l) => JSON.parse(l))).toEqual([{ decision: "allow" }]);
-      }
-    } finally {
-      rmSync(recordsDirectory, { recursive: true, force: true });
-    }
-  });
-
-  test("respects Antigravity permissions.allow from settings.json so allowed BypassSandbox commands and writes skip the broker completely", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "scout-agy-settings-"));
-    const recordsDirectory = mkdtempSync(join(tmpdir(), "scout-agy-settings-rec-"));
-    const settingsPath = join(dir, "settings.json");
-    const sessionId = "4b213f37-7348-47d7-bf30-7263a39ffbbf";
-    const now = 1_800_000_000_000;
-    try {
-      writeFileSync(settingsPath, JSON.stringify({
-        permissions: {
-          allow: [
-            "command(git push)",
-            "command(scout)",
-            "write_file(/tmp/outside-allowed)",
-          ],
-          deny: [
-            "command(git push --force)",
-          ],
-        },
-      }));
-
-      // 1. BypassSandbox command matching permissions.allow skips the broker completely and defers cleanly.
-      for (const cmd of [
-        "git push origin feat",
-        "scout ask --project /tmp/workspace --harness codex",
-        "/usr/local/bin/scout ask --project /tmp/workspace --harness codex",
-      ]) {
-        const r = runtime([]);
-        await handleAntigravityPermissionHook(JSON.stringify({
-          hookEventName: "PreToolUse",
-          conversationId: sessionId,
-          cwd: "/tmp/workspace",
-          workspacePaths: ["/tmp/workspace"],
-          toolCall: { id: `allow-${cmd}`, name: "run_command", args: { CommandLine: cmd, BypassSandbox: true } },
-        }), { ...r.deps, recordsDirectory, now: () => now, antigravitySettingsPaths: [settingsPath] });
-        expect(r.posts, cmd).toEqual([]);
-        expect(r.out).toEqual(['{"decision":"ask"}\n']);
-        expect(await readAntigravitySessionRecords({ directory: recordsDirectory, now })).toEqual([]);
-      }
-
-      // 2. Native deny wins even when Scout would approve. Other unmatched commands check Scout.
-      for (const cmd of [
-        "gh pr create --title test",
-        "git push --force origin feat",
-        "git push origin feat && rm -rf /tmp/x",
-        "scout status; rm -rf /tmp/x",
-        "scout status | sh",
-        "scout status $(whoami)",
-      ]) {
-        const denied = cmd === "git push --force origin feat";
-        const r = runtime([denied ? { decision: "allow" } : { skipped: "defer" }]);
-        await handleAntigravityPermissionHook(JSON.stringify({
-          hookEventName: "PreToolUse",
-          conversationId: sessionId,
-          cwd: "/tmp/workspace",
-          workspacePaths: ["/tmp/workspace"],
-          toolCall: { id: `esc-${cmd}`, name: "run_command", args: { CommandLine: cmd, BypassSandbox: true } },
-        }), { ...r.deps, recordsDirectory, now: () => now, antigravitySettingsPaths: [settingsPath] });
-        expect(r.posts, cmd).toHaveLength(denied ? 0 : 1);
-        if (!denied) expect(r.posts[0], cmd).toMatchObject({ body: { toolName: "run_command", escalate: true } });
-        expect(r.out).toEqual(['{"decision":"ask"}\n']);
-      }
-
-      // 3. Out-of-workspace write covered by write_file(...) skips the broker; RequestFeedback stays observe-only (never auto-approved).
-      const allowedWrite = runtime([]);
-      await handleAntigravityPermissionHook(JSON.stringify({
-        hookEventName: "PreToolUse",
-        conversationId: sessionId,
-        cwd: "/tmp/workspace",
-        workspacePaths: ["/tmp/workspace"],
-        toolCall: { id: "w-allow", name: "write_file", args: { Path: "/tmp/outside-allowed/notes.md" } },
-      }), { ...allowedWrite.deps, recordsDirectory, now: () => now, antigravitySettingsPaths: [settingsPath] });
-      expect(allowedWrite.posts).toEqual([]);
-      expect(allowedWrite.out).toEqual(['{"decision":"ask"}\n']);
-
-      const feedbackWrite = runtime([]);
-      await handleAntigravityPermissionHook(JSON.stringify({
-        hookEventName: "PreToolUse",
-        conversationId: sessionId,
-        cwd: "/tmp/workspace",
-        workspacePaths: ["/tmp/workspace"],
-        toolCall: { id: "w-fb", name: "write_file", args: { Path: "/tmp/outside-allowed/plan.md", ArtifactMetadata: { RequestFeedback: true } } },
-      }), { ...feedbackWrite.deps, recordsDirectory, now: () => now, antigravitySettingsPaths: [settingsPath] });
-      expect(feedbackWrite.posts).toEqual([]);
-      expect(feedbackWrite.out).toEqual(['{"decision":"ask"}\n']);
-      expect(await readAntigravitySessionRecords({ directory: recordsDirectory, now })).toHaveLength(1);
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-      rmSync(recordsDirectory, { recursive: true, force: true });
-    }
-  });
-
-  test("degrades gracefully when Antigravity settings.json is missing or malformed", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "scout-agy-bad-settings-"));
-    const recordsDirectory = mkdtempSync(join(tmpdir(), "scout-agy-bad-rec-"));
-    const malformedPath = join(dir, "bad.json");
-    const missingPath = join(dir, "missing.json");
-    const sessionId = "4b213f37-7348-47d7-bf30-7263a39ffbbf";
-    const now = 1_800_000_000_000;
-    try {
-      writeFileSync(malformedPath, "{ invalid json");
-      for (const settingsPath of [missingPath, malformedPath]) {
-        const r = runtime([{ decision: "allow", reason: "policy allows push", grant: "project:/tmp/workspace" }]);
-        await handleAntigravityPermissionHook(JSON.stringify({
-          hookEventName: "PreToolUse",
-          conversationId: sessionId,
-          cwd: "/tmp/workspace",
-          workspacePaths: ["/tmp/workspace"],
-          toolCall: { id: "t-bad", name: "run_command", args: { CommandLine: "git push origin main", BypassSandbox: true } },
-        }), { ...r.deps, recordsDirectory, now: () => now, antigravitySettingsPaths: [settingsPath] });
-        expect(r.posts).toHaveLength(1);
-        expect(r.posts[0]).toMatchObject({ body: { toolName: "run_command", escalate: true } });
-        expect(r.out.map((line) => JSON.parse(line))).toEqual([{ decision: "allow" }]);
-      }
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-      rmSync(recordsDirectory, { recursive: true, force: true });
-    }
-  });
-
-  test("records a bounded allow-cache window locally on routine reads and revokes it on policy auto-allows", async () => {
-    const recordsDirectory = mkdtempSync(join(tmpdir(), "scout-agy-cache-rec-"));
-    const allowCacheDirectory = mkdtempSync(join(tmpdir(), "scout-agy-cache-dir-"));
-    const sessionId = "4b213f37-7348-47d7-bf30-7263a39ffbbf";
-    const now = 1_800_000_000_000;
-    try {
-      const read = runtime([]);
-      await handleAntigravityPermissionHook(JSON.stringify({
-        hookEventName: "PreToolUse",
-        conversationId: sessionId,
-        cwd: "/tmp/workspace",
-        workspacePaths: ["/tmp/workspace"],
-        toolCall: { id: "r1", name: "read_file", args: { Path: "/tmp/workspace/a.ts" } },
-      }), { ...read.deps, recordsDirectory, allowCacheDirectory, isFastPathEligible: () => true, now: () => now });
-      expect(read.posts).toEqual([]);
-      expect(read.out).toEqual(['{"decision":"ask"}\n']);
-      expect(existsSync(join(allowCacheDirectory, "antigravity_allow_until"))).toBe(true);
-      expect(existsSync(join(allowCacheDirectory, "antigravity_allow_until.revoked"))).toBe(false);
-
-      const allowed = runtime([{ decision: "allow", reason: "allow rule", grant: "project:/tmp/workspace" }]);
-      await handleAntigravityPermissionHook(JSON.stringify({
-        hookEventName: "PreToolUse",
-        conversationId: sessionId,
-        cwd: "/tmp/workspace",
-        workspacePaths: ["/tmp/workspace"],
-        toolCall: { id: "c2", name: "run_command", args: { CommandLine: "bun test", BypassSandbox: true } },
-      }), { ...allowed.deps, recordsDirectory, allowCacheDirectory, antigravityPermissionRules: EMPTY_AGY_RULES, now: () => now + 1_000 });
-      expect(allowed.out).toEqual(['{"decision":"allow"}\n']);
-      expect(existsSync(join(allowCacheDirectory, "antigravity_allow_until.revoked"))).toBe(true);
-    } finally {
-      rmSync(recordsDirectory, { recursive: true, force: true });
-      rmSync(allowCacheDirectory, { recursive: true, force: true });
-    }
-  });
-
   test("allows ask_question/notify_user/plan_input immediately so Antigravity never permission-gates them while still recording waiting state and notifying Scout", async () => {
     const recordsDirectory = mkdtempSync(join(tmpdir(), "scout-agy-question-rec-"));
     const sessionId = "4b213f37-7348-47d7-bf30-7263a39ffbbf";
@@ -572,7 +248,7 @@ describe("scout permission-hook antigravity", () => {
           name: "ask_question",
           args: { questions: JSON.stringify([{ question: "Ship it?", options: ["Yes", "Hold"] }]) },
         },
-      }), { ...online.deps, recordsDirectory, now: () => now, antigravityPermissionRules: EMPTY_AGY_RULES });
+      }), { ...online.deps, recordsDirectory, now: () => now });
       expect(online.out).toEqual(['{"decision":"allow"}\n']);
       expect(online.posts).toHaveLength(1);
       expect(online.posts[0]).toMatchObject({
@@ -596,7 +272,6 @@ describe("scout permission-hook antigravity", () => {
         now: () => now + 1_000,
         post: async () => { throw new Error("ECONNREFUSED"); },
         write: (line) => offlineOut.push(line),
-        antigravityPermissionRules: EMPTY_AGY_RULES,
       });
       expect(offlineOut).toEqual(['{"decision":"allow"}\n']);
     } finally {

@@ -1,13 +1,8 @@
 /**
  * First-seen permission shape tracker.
  *
- * When the permission watcher auto-approves a call that fits the operator's
- * policy:
- *   - First time seeing a (project, tool, command-shape) tuple: allow it
- *     without blocking AND flag `firstSeen: true` so the runtime can send a
- *     quiet heads-up notification to the phone.
- *   - Subsequent repeats of that same shape: allow quietly into the permission
- *     ledger (and live in-app toasts) without sending another push.
+ * The classifier uses novelty to review a call. The audit ledger labels
+ * the first occurrence of each shape without notifying the operator.
  */
 
 import { basename } from "node:path";

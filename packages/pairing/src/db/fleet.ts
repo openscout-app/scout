@@ -513,6 +513,13 @@ export function queryFleetAttentionRows(requesterIds: string[], limit: number): 
            OR (cr.kind = 'question' AND cr.state IN ('open', 'answered'))
          )
          AND cr.next_move_owner_id IN (${requesterClause})
+         -- Match the mobile permission inbox while the supervisor is answering.
+         AND json_type(cr.detail_json, '$.metadata.permissionRequest.autoApplyAt') IS NULL
+         AND NOT (
+           json_type(cr.detail_json, '$.metadata.permissionRequest') IS NOT NULL
+           AND json_type(cr.detail_json, '$.metadata.permissionRequest.native') IS NULL
+           AND json_extract(cr.detail_json, '$.metadata.permissionVerdict.act') IS 'continue'
+         )
          -- A record the operator requested (a work item they dispatched, a
          -- question they asked) coming back to them is the operator's own
          -- ask ending, not an agent asking. Only agent-declared records count.

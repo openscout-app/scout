@@ -58,6 +58,19 @@ const broker = (records: ReturnType<typeof permissionRecord>[], baseUrl = "http:
   async () => ({ baseUrl, snapshot: snapshot(records, extra) });
 
 describe("queryPermissionInboxItems", () => {
+  test("the phone skips automatic decisions but shows a native hold or revoked countdown", async () => {
+    const requests = [
+      { version: "v", decisions: ["once"], native: { harness: "claude" }, autoApplyAt: 123 },
+      { version: "v", decisions: ["once"], invocationId: "managed" },
+      { version: "v", decisions: ["once"], native: { harness: "claude" } },
+    ].map((permissionRequest, index) => {
+      const record = permissionRecord(String(index), { permissionRequest });
+      return { ...record, metadata: { ...record.metadata, permissionVerdict: { act: "continue" } } };
+    });
+    const items = await queryPermissionInboxItems({ loadBroker: broker(requests) });
+    expect(items.map(item => item.id)).toEqual(["2"]);
+  });
+
   test("a managed Board permission names the live adapter, file and task, keeping its own answer route", async () => {
     const display = { action: "File access", target: "src/core.test.ts" };
     const record = permissionRecord("request", {
