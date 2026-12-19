@@ -164,6 +164,30 @@ describe("Scout profile setup", () => {
     }
   });
 
+  test("an explicit Scout request never follows another directory's display name", async () => {
+    const f = fixture();
+    try {
+      const state = JSON.stringify({ profile: { last_used: "Scout-Staging", info_cache: {
+        "Scout-Staging": { name: "Scout" }, Default: { name: "Personal" },
+      } } });
+      writeFileSync(join(f.chromeDir, "Local State"), state);
+      mkdirSync(join(f.chromeDir, "Scout-Staging"));
+      const before = await f.native.resolveProfileDirectory?.("Scout");
+      const receipt = await f.native.execute({
+        action: "open", driverId: "agent-1", mode: "regular", profile: "Scout", url: "https://example.com",
+      });
+      expect(receipt).toMatchObject({ ok: true, mode: "regular" });
+      expect(f.opened[0]?.profileDirectory).toBe("Scout");
+      expect(before).toBeNull();
+      expect(await f.native.resolveProfileDirectory?.("Scout")).toBe("Scout");
+      expect(await f.native.resolveProfileDirectory?.("Personal")).toBe("Default");
+      expect(existsSync(join(f.chromeDir, "Scout", "Preferences"))).toBe(true);
+      expect(readFileSync(join(f.chromeDir, "Local State"), "utf8")).toBe(state);
+    } finally {
+      f.cleanup();
+    }
+  });
+
   test("with no mode named and only personal Chrome installed, open goes to the Scout profile and says what is missing", async () => {
     const f = fixture();
     try {

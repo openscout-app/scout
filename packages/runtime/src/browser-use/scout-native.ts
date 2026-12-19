@@ -2433,6 +2433,8 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
     const dirNeedle = normalizeDirKey(requested);
     const byDir = dirNeedle ? regularProfiles.find((p) => normalizeDirKey(p.directory) === dirNeedle) : undefined;
     if (byDir) return { match: byDir };
+    // A reserved directory may need setup. A mutable display name cannot stand in for it.
+    if (isDedicatedScoutDirectoryName(requested)) return { match: null };
     const nameNeedle = requested.trim().toLowerCase();
     const byName = regularProfiles.find((p) => p.name.toLowerCase() === nameNeedle);
     if (byName) return { match: byName };
@@ -2988,6 +2990,7 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
       if (!dirNeedle) return null;
       const byDir = regularProfiles.find((p) => normalizeDirKey(p.directory) === dirNeedle);
       if (byDir?.directory) return byDir.directory;
+      if (isDedicatedScoutDirectoryName(profile)) return null;
       const nameNeedle = profile.trim().toLowerCase();
       const byNameMatches = regularProfiles.filter((p) => p.name.toLowerCase() === nameNeedle && p.directory);
       if (byNameMatches.length === 1 && byNameMatches[0]?.directory) {
