@@ -7,9 +7,9 @@
  */
 import { randomUUID } from "node:crypto";
 import { resolveBrowserProfileProcess, type BrowserProfileProcess } from "../browser-use/scout-native.js";
-import { copyFile, readFile, stat } from "node:fs/promises";
+import { copyFile, mkdir, readFile, stat } from "node:fs/promises";
 import { homedir } from "node:os";
-import { join, resolve as resolvePath } from "node:path";
+import { dirname, join, resolve as resolvePath } from "node:path";
 import {
   createComputerRuntimeRequest,
   HOSTS_COMPUTER_RPC_ROUTE,
@@ -194,6 +194,12 @@ function legacyAgentCapabilityTokenPath(): string {
   return resolvePath(homedir(), LEGACY_COMPUTER_DIR, "runtime/agent/capability-token");
 }
 
+/** Copy a capture to the path a caller asked for, making that path's folder first. */
+async function copyCapture(from: string, to: string): Promise<void> {
+  await mkdir(dirname(to), { recursive: true });
+  await copyFile(from, to);
+}
+
 async function readTrimmedToken(path: string): Promise<string | undefined> {
   try {
     const token = (await readFile(path, "utf8")).trim();
@@ -265,6 +271,8 @@ export function normalizeDriveNoteLine(raw: string): { line: string; truncated: 
 }
 
 export interface ScoutComputerClient {
+  /** Remote capture paths belong to this host, not the caller's filesystem. */
+  readonly remoteHost?: string;
   status(): Promise<ComputerStatus>;
   /** Ask the runtime to start Scout Computer on demand (subject to computer policy). */
   start?(options?: { wait?: boolean; timeoutMs?: number; agent?: string }): Promise<ComputerReceipt>;
@@ -1004,6 +1012,7 @@ export function createScoutComputerClient(options: ScoutComputerOptions = {}): S
   }
 
   return {
+    ...(remoteHost ? { remoteHost } : {}),
     async status(): Promise<ComputerStatus> {
       const detailed = await runtimeCapabilitiesDetailed();
       if (!detailed.ok) {
@@ -1428,7 +1437,7 @@ export function createScoutComputerClient(options: ScoutComputerOptions = {}): S
         const wanted = opts.out?.trim();
         if (!remoteHost && wanted && written && resolvePath(wanted) !== written) {
           try {
-            await copyFile(written, resolvePath(wanted));
+            await copyCapture(written, resolvePath(wanted));
             receipt.outputPath = resolvePath(wanted);
           } catch (error) {
             receipt.data = { ...(receipt.data as Record<string, unknown>), copyError: (error as Error).message };
@@ -1474,7 +1483,7 @@ export function createScoutComputerClient(options: ScoutComputerOptions = {}): S
         const wanted = opts.out?.trim();
         if (!remoteHost && wanted && written && resolvePath(wanted) !== written) {
           try {
-            await copyFile(written, resolvePath(wanted));
+            await copyCapture(written, resolvePath(wanted));
             receipt.outputPath = resolvePath(wanted);
             receipt.data = { ...(receipt.data as Record<string, unknown>), recordingPath: resolvePath(wanted), writtenAt: written };
           } catch (error) {
@@ -1551,7 +1560,7 @@ export function createScoutComputerClient(options: ScoutComputerOptions = {}): S
       const wanted = opts.outputPath?.trim();
       if (!remoteHost && receipt.ok && wanted && receipt.outputPath && receipt.outputPath !== wanted) {
         try {
-          await copyFile(receipt.outputPath, wanted);
+          await copyCapture(receipt.outputPath, wanted);
           receipt.outputPath = wanted;
         } catch (error) {
           receipt.data = { ...(receipt.data as Record<string, unknown>), copyError: (error as Error).message };

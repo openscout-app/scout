@@ -52,12 +52,15 @@ function hydrate(result: CallToolResult): void {
   } else if (sc.kind === "screenshot" || sc.kind === "layer_snapshot" || sc.capturePath || sc.preview) {
     const preview = sc.preview ?? {};
     const src = typeof preview.dataUri === "string" && /^data:image\/(png|jpeg|webp|gif);base64,/u.test(preview.dataUri) ? preview.dataUri : null;
+    const dimensions = src && preview.downscaled && preview.sourceWidth && preview.sourceHeight
+      ? `Preview of ${preview.sourceWidth} × ${preview.sourceHeight}`
+      : null;
     const app = str(sc.bundleId) ?? (sc.pid ? `pid ${sc.pid}` : null);
     view = {
       kind: "capture",
       src,
       app,
-      caption: [fileName(str(sc.capturePath)), src ? null : preview.truncated ? "too large to show here" : "no preview"].filter(Boolean).join(" · "),
+      caption: [fileName(str(sc.capturePath)), dimensions, src ? null : preview.truncated ? "too large to show here" : "no preview"].filter(Boolean).join(" · "),
     };
   } else if (result.isError) {
     failure = resultText(result, 240) || "Scout Computer did not answer.";

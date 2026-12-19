@@ -1,9 +1,9 @@
 import { createHash } from "node:crypto";
 import { brotliDecompressSync, gunzipSync } from "node:zlib";
 import { closeSync, constants, fstatSync, openSync, readSync, realpathSync } from "node:fs";
-import { readFile } from "node:fs/promises";
+import { open, readFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { basename, dirname, extname, relative, sep } from "node:path";
+import { basename, dirname, extname, join, relative, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import {
@@ -15,6 +15,7 @@ import {
 } from "@openscout/protocol";
 import * as z from "zod/v4";
 import SCOUT_MCP_APP_HTML_SHA256 from "./apps/html/manifest.json";
+import { downscaleImageToJpeg, type DownscaledImage } from "./image-downscale.ts";
 import {
   checkpointReviewToolResult,
   checkpointReviewUnavailableToolResult,
@@ -375,6 +376,17 @@ export interface ScoutArtifactPreviewResult {
   content?: string;
   dataUri?: string;
   error?: string;
+  /** Set when `dataUri` holds a downscaled copy of an image over the inline cap. */
+  downscaled?: boolean;
+  previewSize?: number;
+  /** Pixel size of the image in `dataUri`. */
+  width?: number;
+  height?: number;
+  /** Pixel size of the source image. Coordinates on the preview scale to these. */
+  sourceWidth?: number;
+  sourceHeight?: number;
+  /** Why no downscaled copy could be made for an image over the inline cap. */
+  previewError?: string;
 }
 
 export interface ScoutBeforeAfterPair {
@@ -762,7 +774,7 @@ function isWithinAllowedRoots(realPath: string, canonicalRoots: readonly string[
 }
 
 function readBoundedPrefix(path: string, maxBytes: number): { buf: Buffer; size: number; isFile: boolean } {
-  const flags = constants.O_RDONLY | (typeof constants.O_NONBLOCK === "number" ? constants.O_NONBLOCK : 0);
+  const flags = constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
   const fd = openSync(path, flags);
   try {
     const st = fstatSync(fd);
@@ -783,11 +795,110 @@ function readBoundedPrefix(path: string, maxBytes: number): { buf: Buffer; size:
   }
 }
 
+/** Largest image, in bytes, that `readSafeArtifactPreview` inlines as a data URI. */
+export const ARTIFACT_PREVIEW_IMAGE_CAP = 512 * 1024;
+
+/** Largest capture, in bytes, that `readCapturePreview` decodes to make a downscaled copy. */
+const CAPTURE_PREVIEW_SOURCE_CAP = 64 * 1024 * 1024;
+
+const DOWNSCALABLE_IMAGE_MIMES = new Set(["image/png", "image/jpeg", "image/webp"]);
+
+// Resolve directory aliases (e.g. the system temp directory), but leave the
+// final component intact for O_NOFOLLOW on both the prefix and full reads.
+function captureSourcePath(path: string): string {
+  return join(realpathSync(dirname(path)), basename(path));
+}
+
+// A viewport can reuse a recent capture, but never trust an adjacent file.
+// Keep at most eight JPEGs (4 MiB total), never the source pixels. Reads do
+// not extend the lifetime. Each hit requires a fresh authorized source read.
+const capturePreviews = new Map<string, {
+  digest: string;
+  image: DownscaledImage;
+  expiry: ReturnType<typeof setTimeout>;
+}>();
+
+function rememberCapture(path: string, digest: string, image: DownscaledImage): void {
+  const evict = capturePreviews.has(path) ? path
+    : capturePreviews.size >= 8 ? capturePreviews.keys().next().value : undefined;
+  if (evict !== undefined) {
+    clearTimeout(capturePreviews.get(evict)!.expiry);
+    capturePreviews.delete(evict);
+  }
+  const expiry = setTimeout(() => capturePreviews.delete(path), 60_000);
+  expiry.unref();
+  capturePreviews.set(path, { digest, image, expiry });
+}
+
+/** Downscale only the requested capture, in memory. Viewport reads never initiate a conversion. */
+export async function readCapturePreview(
+  filePath: string,
+  options: { allowedRoots?: readonly string[]; generate?: boolean } = {},
+): Promise<ScoutArtifactPreviewResult> {
+  const base = readSafeArtifactPreview(filePath, undefined, { allowedRoots: options.allowedRoots, rejectSymlink: true });
+  if (!base.ok || base.kind !== "binary" || !base.truncated || !DOWNSCALABLE_IMAGE_MIMES.has(base.mime)) {
+    return base;
+  }
+
+  try {
+    const realPath = captureSourcePath(base.path);
+    if (!isSafePreviewPath(realPath)) return base;
+    if (options.allowedRoots && !isWithinAllowedRoots(realPath, resolveCanonicalRoots(options.allowedRoots))) return base;
+    const cached = capturePreviews.get(realPath);
+    if (!cached && options.generate === false) return base;
+
+    // Bound the read on the same descriptor we inspected, even if a capture grows.
+    const file = await open(realPath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    let source: Buffer;
+    try {
+      const info = await file.stat();
+      if (!info.isFile() || info.size !== base.size) return base;
+      if (info.size > CAPTURE_PREVIEW_SOURCE_CAP) {
+        return { ...base, previewError: `Capture is too large to downscale (${info.size} bytes).` };
+      }
+      source = Buffer.allocUnsafe(info.size);
+      let offset = 0;
+      while (offset < source.length) {
+        const { bytesRead } = await file.read(source, offset, source.length - offset, offset);
+        if (!bytesRead) return base;
+        offset += bytesRead;
+      }
+    } finally {
+      await file.close();
+    }
+    const digest = createHash("sha256").update(source).digest("hex");
+    let image = cached?.digest === digest ? cached.image : undefined;
+    if (!image) {
+      if (options.generate === false) return base;
+      const scaled = await downscaleImageToJpeg(source, ARTIFACT_PREVIEW_IMAGE_CAP);
+      if (!scaled.ok) return { ...base, previewError: scaled.error };
+      image = scaled;
+      rememberCapture(realPath, digest, image);
+    }
+
+    return {
+      ...base,
+      kind: "image",
+      mime: image.mime,
+      truncated: undefined,
+      dataUri: `data:${image.mime};base64,${Buffer.from(image.bytes).toString("base64")}`,
+      downscaled: true,
+      previewSize: image.bytes.byteLength,
+      width: image.width,
+      height: image.height,
+      sourceWidth: image.sourceWidth,
+      sourceHeight: image.sourceHeight,
+    };
+  } catch {
+    return { ...base, previewError: "Capture preview unavailable." };
+  }
+}
+
 /** Read a safe in-panel preview of a local workspace/show file for MCP Apps. */
 export function readSafeArtifactPreview(
   filePath: string,
   maxBytes = 24_000,
-  options: { allowedRoots?: readonly string[] } = {},
+  options: { allowedRoots?: readonly string[]; rejectSymlink?: boolean } = {},
 ): ScoutArtifactPreviewResult {
   const trimmed = filePath.trim();
   const name = basename(trimmed) || trimmed;
@@ -807,7 +918,7 @@ export function readSafeArtifactPreview(
 
   let realPath: string;
   try {
-    realPath = realpathSync(trimmed);
+    realPath = options.rejectSymlink ? captureSourcePath(trimmed) : realpathSync(trimmed);
   } catch {
     return {
       ok: false,
@@ -852,7 +963,7 @@ export function readSafeArtifactPreview(
   }
 
   const realExt = extname(realPath).toLowerCase() || ext;
-  const imageCap = 512 * 1024;
+  const imageCap = ARTIFACT_PREVIEW_IMAGE_CAP;
   const isArcDiagram = name.toLowerCase().endsWith(".arc.json");
   const textCap = Math.max(512, Math.min(maxBytes, isArcDiagram ? 160_000 : 48_000));
   const readCap = IMAGE_MIMES[realExt] ? imageCap : textCap;
@@ -1364,12 +1475,22 @@ export function registerScoutMcpApps(
     },
   );
 
+  const resolvePreviewRoots = (): readonly string[] | undefined =>
+    typeof deps.allowedPreviewRoots === "function"
+      ? deps.allowedPreviewRoots()
+      : deps.allowedPreviewRoots;
+
   const readAuthorizedPreview = (filePath: string, maxBytes?: number): ScoutArtifactPreviewResult => {
-    const resolvedRoots =
-      typeof deps.allowedPreviewRoots === "function"
-        ? deps.allowedPreviewRoots()
-        : deps.allowedPreviewRoots;
+    const resolvedRoots = resolvePreviewRoots();
     return readSafeArtifactPreview(filePath, maxBytes, {
+      ...(resolvedRoots ? { allowedRoots: resolvedRoots } : {}),
+    });
+  };
+
+  const readAuthorizedCapturePreview = (filePath: string): Promise<ScoutArtifactPreviewResult> => {
+    const resolvedRoots = resolvePreviewRoots();
+    return readCapturePreview(filePath, {
+      generate: false,
       ...(resolvedRoots ? { allowedRoots: resolvedRoots } : {}),
     });
   };
@@ -1533,7 +1654,8 @@ export function registerScoutMcpApps(
       _meta: SCOUT_APP_ONLY_TOOL_META,
     },
     async ({ path, includeWindows }) => {
-      const preview = path ? readAuthorizedPreview(path) : null;
+      // Read-only: reuse only a matching in-memory preview from a capture tool.
+      const preview = path ? await readAuthorizedCapturePreview(path) : null;
       if (!deps.readViewport) {
         const sc = { ok: true, preview: preview?.ok ? preview : undefined, windows: [], displays: [] };
         return { content: [{ type: "text" as const, text: "Viewport snapshot ready." }], structuredContent: sc };

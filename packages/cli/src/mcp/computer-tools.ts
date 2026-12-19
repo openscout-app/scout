@@ -2,7 +2,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import * as z from "zod/v4";
 import type { ComputerReceipt } from "@openscout/protocol";
 import { createScoutComputerClient, type ScoutComputerClient } from "@openscout/runtime";
-import { readSafeArtifactPreview, SCOUT_VIEWPORT_TOOL_META } from "./mcp-apps.ts";
+import { readCapturePreview, SCOUT_VIEWPORT_TOOL_META, type ScoutArtifactPreviewResult } from "./mcp-apps.ts";
 import { COMPUTER_START_HINT } from "../cli/commands/computer-start.ts";
 
 const LEASED = " Needs a scoped lease: pass its leaseId, or leave it out to use the last one this session began. Without a lease the call is refused (scoped_lease_required). " +
@@ -33,6 +33,8 @@ function formatReceipt(receipt: ComputerReceipt) {
 }
 
 function extractCapturePath(receipt: ComputerReceipt): string | null {
+  // A successful local copy supersedes the original runtime path.
+  if (typeof receipt.outputPath === "string" && receipt.outputPath.trim()) return receipt.outputPath.trim();
   const data = receipt.data as Record<string, unknown> | undefined;
   for (const key of ["path", "outputPath", "out", "file", "filePath"]) {
     if (typeof data?.[key] === "string" && data[key].trim()) return data[key].trim();
@@ -40,15 +42,29 @@ function extractCapturePath(receipt: ComputerReceipt): string | null {
   return null;
 }
 
-function formatCaptureReceipt(
+const INLINE_IMAGE_MIMES = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]);
+
+/** A standard MCP image block of the preview, so clients without MCP Apps still show the capture. */
+function previewImageContent(preview: ScoutArtifactPreviewResult | null) {
+  if (!preview?.ok || preview.kind !== "image" || !preview.dataUri) return [];
+  const match = /^data:([^;,]+);base64,(.+)$/.exec(preview.dataUri);
+  if (!match || !INLINE_IMAGE_MIMES.has(match[1]!)) return [];
+  return [{ type: "image" as const, data: match[2]!, mimeType: match[1]! }];
+}
+
+async function formatCaptureReceipt(
+  client: ScoutComputerClient,
   kind: "screenshot" | "layer_snapshot",
   receipt: ComputerReceipt,
   context: Record<string, unknown> = {},
 ) {
   const capturePath = receipt.ok ? extractCapturePath(receipt) : null;
-  const preview = capturePath ? readSafeArtifactPreview(capturePath) : null;
+  const preview = capturePath && !client.remoteHost ? await readCapturePreview(capturePath) : null;
   return {
-    content: [{ type: "text" as const, text: JSON.stringify(receipt, null, 2) }],
+    content: [
+      { type: "text" as const, text: JSON.stringify(receipt, null, 2) },
+      ...previewImageContent(preview),
+    ],
     structuredContent: {
       kind,
       ok: receipt.ok,
@@ -315,7 +331,7 @@ export function registerComputerTools(
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: false },
       _meta: SCOUT_VIEWPORT_TOOL_META,
     },
-    async (args) => formatCaptureReceipt("layer_snapshot", await client.layerSnapshot(args), {
+    async (args) => formatCaptureReceipt(client, "layer_snapshot", await client.layerSnapshot(args), {
       leaseId: args.leaseId,
       screenId: args.screenId,
       windowId: args.windowId,
@@ -393,7 +409,7 @@ export function registerComputerTools(
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: false },
       _meta: SCOUT_VIEWPORT_TOOL_META,
     },
-    async (args) => formatCaptureReceipt("screenshot", await client.screenshot(args), {
+    async (args) => formatCaptureReceipt(client, "screenshot", await client.screenshot(args), {
       bundleId: args.bundleId,
       pid: args.pid,
       windowId: args.windowId,
