@@ -18,3 +18,14 @@ test("Scoutbot socket-only requests fail closed instead of falling back to TCP",
     await new Promise<void>(resolve => server.close(() => resolve()));
   }
 });
+
+test("a managed agent on the wrong loopback port cannot escape onto TCP", async () => {
+  const before = process.env.OPENSCOUT_MANAGED_AGENT;
+  process.env.OPENSCOUT_MANAGED_AGENT = "1";
+  try {
+    await expect(requestScoutBrokerJson("http://127.0.0.1:1", "/health")).rejects.toThrow("does not match");
+  } finally {
+    if (before === undefined) delete process.env.OPENSCOUT_MANAGED_AGENT;
+    else process.env.OPENSCOUT_MANAGED_AGENT = before;
+  }
+});

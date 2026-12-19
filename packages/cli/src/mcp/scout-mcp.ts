@@ -36,6 +36,7 @@ import {
 } from "../lib/core/broker/broker-capability.ts";
 import {
   executeDirectHarnessFallback,
+  canRetryLocalAsk,
   resolveDirectHarnessFallbackPlan,
   type DirectHarnessRunner,
   type FallbackRunReporter,
@@ -3742,8 +3743,7 @@ function defaultScoutMcpDependencies(
       }
       return mcpSessionAgentId(currentDirectory, scopedEnv);
     },
-    resolveBrokerUrl: () =>
-      env.OPENSCOUT_BROKER_URL?.trim() || resolveScoutBrokerUrl(),
+    resolveBrokerUrl: () => resolveScoutBrokerUrl(env),
     loadMessages: (input) => loadScoutMessages(input),
     readBrokerFeed: (input) => readScoutBrokerFeed(input),
     readTailEvents: (input) => readScoutTailEvents(input),
@@ -6963,7 +6963,7 @@ export function createScoutMcpServer(options: {
           }
         : null;
 
-      const fallbackPlanFor = (error: unknown) => resolveDirectHarnessFallbackPlan({
+      const askContextFor = (error: unknown) => ({
         error,
         to: targetTo,
         host: effectiveOnHost,
@@ -7040,7 +7040,7 @@ export function createScoutMcpServer(options: {
         const outcome = await askRuntimeWithRetry({
           ask: () => deps.scoutAskHandler(askCommand),
           baseUrl: () => deps.resolveBrokerUrl(),
-          canFallBack: (error) => fallbackPlanFor(error) !== null,
+          canRetry: (error) => canRetryLocalAsk(askContextFor(error)),
           retry: deps.runtimeRetry,
         });
         structuredContent = outcome.receipt;
@@ -7049,7 +7049,7 @@ export function createScoutMcpServer(options: {
       }
 
       if (transientFallbackTrigger) {
-        const fallbackPlan = fallbackPlanFor(transientFallbackTrigger);
+        const fallbackPlan = resolveDirectHarnessFallbackPlan(askContextFor(transientFallbackTrigger));
         if (fallbackPlan) {
           const fallback = await executeDirectHarnessFallback({
             plan: fallbackPlan,

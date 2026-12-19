@@ -22,7 +22,7 @@ function harness(env: Record<string, string>) {
   `, { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
   const wiring = new Function("process", "resolveLegacyWebEntry", "dirname", "fileURLToPath",
     "scheduleWebStartRetry", "warn", "waitForBrokerHealth", "readTailscaleSelfWebHosts",
-    "resolveEdgeConfig", "forwardedProtoForEdgeScheme", "fetch", "brokerControlUrl", "log", "webStartRequestHeaders", body)(
+    "resolveEdgeConfig", "forwardedProtoForEdgeScheme", "fetchLocalBroker", "brokerControlUrl", "log", "webStartRequestHeaders", body)(
     { env }, resolveLegacyWebEntry, dirname, fileURLToPath, () => { retries++; },
     (...args: unknown[]) => warnings.push(args), async () => true, async () => [],
     () => ({ scheme: "http" }), () => "http", async () => {

@@ -92,7 +92,7 @@ describe("waitForBrokerFlight", () => {
     }) as typeof fetch;
 
     const started = performance.now();
-    const flight = await waitForBrokerFlight("http://broker.test", "flt-sse-1", {
+    const flight = await waitForBrokerFlight("https://broker.test", "flt-sse-1", {
       invocationId: "inv-sse-1",
       timeoutSeconds: 5,
       onUpdate: (_f, detail) => updates.push(detail),
@@ -146,7 +146,7 @@ describe("waitForBrokerFlight", () => {
       throw new Error(`unexpected path: ${path}`);
     }) as typeof fetch;
 
-    const flight = await waitForBrokerFlight("http://broker.test", "flt-local", {
+    const flight = await waitForBrokerFlight("https://broker.test", "flt-local", {
       invocationId: "inv-handoff-sse",
       timeoutSeconds: 2,
       onHandoff: (event) => handoffs.push({
@@ -202,7 +202,7 @@ describe("waitForBrokerFlight", () => {
       throw new Error(`unexpected path: ${path}`);
     }) as typeof fetch;
 
-    const flight = await waitForBrokerFlight("http://broker.test", "flt-eof", {
+    const flight = await waitForBrokerFlight("https://broker.test", "flt-eof", {
       invocationId: "inv-eof",
       timeoutSeconds: 2,
       pollIntervalMs: 5,
@@ -247,7 +247,7 @@ describe("waitForBrokerFlight", () => {
     setTimeout(() => controller.abort(new Error("caller cancelled")), 20);
 
     await expect(
-      waitForBrokerFlight("http://broker.test", "flt-abort", {
+      waitForBrokerFlight("https://broker.test", "flt-abort", {
         invocationId: "inv-abort",
         signal: controller.signal,
         timeoutSeconds: 10,
@@ -288,7 +288,7 @@ describe("waitForBrokerFlight", () => {
 
     let caught: unknown;
     try {
-      await waitForBrokerFlight("http://broker.test", "flt-timeout", {
+      await waitForBrokerFlight("https://broker.test", "flt-timeout", {
         invocationId: "inv-timeout",
         timeoutSeconds: 0.04,
       });
@@ -406,7 +406,7 @@ describe("waitForBrokerFlight", () => {
       return jsonResponse({ error: "unexpected" }, 500);
     }) as typeof fetch;
 
-    const result = await waitForBrokerFlight("http://broker.test", "flt-orig-1", {
+    const result = await waitForBrokerFlight("https://broker.test", "flt-orig-1", {
       invocationId: "inv-superseded",
       timeoutSeconds: 2,
       onHandoff: (event) => {
@@ -464,7 +464,7 @@ describe("waitForBrokerFlight", () => {
     }) as typeof fetch;
 
     await expect(
-      waitForBrokerFlight("http://broker.test", "flt-fail-sse", {
+      waitForBrokerFlight("https://broker.test", "flt-fail-sse", {
         invocationId: "inv-fail-sse",
         timeoutSeconds: 2,
       }),
@@ -492,7 +492,7 @@ describe("waitForBrokerFlight", () => {
 
     const timeoutStart = performance.now();
     await expect(
-      waitForBrokerFlight("http://broker.test", "flt-slow-fb", {
+      waitForBrokerFlight("https://broker.test", "flt-slow-fb", {
         exactFlight: true,
         timeoutSeconds: 0.05,
         fallbackLoadFlight: slowFallback,
@@ -504,7 +504,7 @@ describe("waitForBrokerFlight", () => {
     setTimeout(() => abortController.abort(new Error("caller_cancelled")), 25);
     const abortStart = performance.now();
     await expect(
-      waitForBrokerFlight("http://broker.test", "flt-slow-fb", {
+      waitForBrokerFlight("https://broker.test", "flt-slow-fb", {
         exactFlight: true,
         timeoutSeconds: 2,
         signal: abortController.signal,

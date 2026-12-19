@@ -1626,7 +1626,7 @@ describe("local agent broker snapshots", () => {
     const originalSocketPath = process.env.OPENSCOUT_BROKER_SOCKET_PATH;
     const spineMessageQueries: string[] = [];
     const seenSnapshotPaths: string[] = [];
-    process.env.OPENSCOUT_BROKER_URL = "http://broker.test:43110";
+    process.env.OPENSCOUT_BROKER_URL = "https://broker.test:43110";
     process.env.OPENSCOUT_BROKER_SOCKET_PATH = join(tmpdir(), `missing-local-agents-${Date.now()}.sock`);
 
     const nowMs = Date.now();

@@ -408,7 +408,7 @@ describe("broker session input receipts", () => {
       }) as typeof globalThis.fetch;
       const prepared = prepareScoutSessionReply({ clientMessageId: "retained-native", requesterId: "operator", requesterNodeId: "node-1",
         sessionId: "native-1", harness: "claude", body: "continue", source: "reference-client" });
-      const broker = { baseUrl: "http://native-client.test", expectedNodeId: "node-1", socketPath: null };
+      const broker = { baseUrl: "https://native-client.test", expectedNodeId: "node-1", socketPath: null };
       await expect(deliverScoutRequest(broker, prepared)).rejects.toThrow("lost response");
       service = createHarness({ requestReceipts: new BrokerRequestReceipts(directory), submitSessionInput: async () => {
         throw new Error("replay must not submit or resume");

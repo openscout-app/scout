@@ -2,6 +2,7 @@
 import { heapStats } from "bun:jsc";
 import { watchScoutMessages } from "../service.ts";
 let stream!: ReadableStreamDefaultController<Uint8Array>;
+process.env.OPENSCOUT_BROKER_URL = "https://watch-retention.test";
 let received = 0;
 let lifecycles = 0;
 const encoder = new TextEncoder();

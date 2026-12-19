@@ -13,7 +13,7 @@ import type {
   ScoutBrokerChildServiceSnapshots,
   ScoutBrokerJsonRequestTrace,
 } from "./broker-api.js";
-import { requestScoutBrokerJsonWithTrace } from "./broker-api.js";
+import { isLocalBrokerOrigin, requestScoutBrokerJsonWithTrace } from "./broker-api.js";
 import { CONTROL_PLANE_SCHEMA_VERSION } from "./schema-version.js";
 import { openControlPlaneSqliteDatabase } from "./sqlite-adapter.js";
 import {
@@ -48,7 +48,6 @@ import {
   isUnreachableMeshBrokerUrl,
   isWildcardHost,
   meshBindConfigPath,
-  normalizeBrokerUrl,
   readPersistedAdvertiseScope,
   resolveAdvertiseScope,
   writePersistedAdvertiseScope,
@@ -371,53 +370,14 @@ export function resolveScoutBrokerControlUrl(
   return resolveBrokerControlUrl();
 }
 
-function isLoopbackBrokerHostname(hostname: string): boolean {
-  const normalized = hostname.trim().toLowerCase();
-  return normalized === "127.0.0.1"
-    || normalized === "localhost"
-    || normalized === "::1"
-    || normalized === "[::1]";
-}
-
-function isLoopbackBrokerUrlForPort(rawUrl: string, localPort: number): boolean {
-  let parsed: URL;
-  try {
-    parsed = new URL(rawUrl);
-  } catch {
-    return false;
-  }
-  if (parsed.protocol !== "http:" || !isLoopbackBrokerHostname(parsed.hostname)) {
-    return false;
-  }
-  if (parsed.pathname && parsed.pathname !== "/") {
-    return false;
-  }
-  const targetPort = parsed.port || "80";
-  return targetPort === String(localPort);
-}
-
+/** Never infer a socket from an advertised peer URL, even our own. */
 export function resolveBrokerSocketPathForBaseUrl(
   baseUrl: string,
   config: BrokerServiceConfig = resolveBrokerServiceConfig(),
 ): string | null {
-  const normalized = normalizeBrokerUrl(baseUrl);
-  const explicitUrl = process.env.OPENSCOUT_BROKER_URL?.trim();
-  if (isLoopbackBrokerUrlForPort(normalized, config.brokerPort)) {
-    return config.brokerSocketPath;
-  }
-  if (explicitUrl) {
-    // An explicit OPENSCOUT_BROKER_URL targeting a remote host, HTTPS endpoint,
-    // or non-daemon port must NEVER silently redirect onto the local UDS socket,
-    // even when OPENSCOUT_BROKER_SOCKET_PATH is also set.
-    return null;
-  }
-  if (
-    normalized === normalizeBrokerUrl(config.brokerUrl)
-    || normalized === normalizeBrokerUrl(resolveScoutBrokerControlUrl(config))
-  ) {
-    return config.brokerSocketPath;
-  }
-  return null;
+  const url = new URL(baseUrl);
+  return isLocalBrokerOrigin(url) && Number(url.port || 80) === config.brokerPort
+    ? config.brokerSocketPath : null;
 }
 
 function runtimePackageDir(): string {
@@ -1223,7 +1183,7 @@ async function readHeadlessBrokerHealth(
   trace: ScoutBrokerJsonRequestTrace;
 }> {
   const result = await requestScoutBrokerJsonWithTrace<ScoutBrokerHealthPayload>(
-    config.brokerUrl,
+    resolveScoutBrokerControlUrl(config),
     "/health",
     { socketPath: config.brokerSocketPath },
   );

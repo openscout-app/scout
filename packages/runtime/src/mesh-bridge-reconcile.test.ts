@@ -14,6 +14,7 @@ const factory=new Function('h',new Bun.Transpiler({loader:'ts'}).transformSync(`
 const {dirname,join,resolve,promisify,fileURLToPath,meshBridgeLaunchKey,meshBridgeExtensionCommand,meshBridgeArgs,resolveMeshBridgeEntrypoint,meshBridgeSelectionRefusal,MESH_BRIDGE_INSTALL_FIX}=h;
 // This fixture has an installed extension but no bundled distribution.
 const existsSync=()=>false,execFile=()=>{throw new Error("unexpected extension installation")};
+const fetchLocalBroker=()=>{throw new Error('unexpected broker read')};
 const Date={now:()=>h.now};const process={env:h.env,pid:99,execPath:'/bin/bun',cwd:()=>'/fixture',get platform(){return h.platform}};
 const config={supportDirectory:'/fixture/support',mode:'dev'};const brokerControlUrl='http://127.0.0.1:4800';
 let shuttingDown=false,meshBridgeProcess=null,meshBridgeRunningKey=null,meshBridgeSelectionKey=null,meshBridgeObservedLaunch={};

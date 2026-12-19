@@ -1,3 +1,5 @@
+import { isLocalBrokerOrigin, requireBrokerNetworkTransport } from "./broker-transport.js";
+export { isLocalBrokerOrigin, requireBrokerNetworkTransport } from "./broker-transport.js";
 import { budgetRead, budgetWrite, type BudgetQuery } from "./broker-budget.js";
 import { existsSync } from "node:fs";
 import { request as httpRequest } from "node:http";
@@ -771,7 +773,7 @@ async function withBrokerAttribution<T>(baseUrl: string, path: string, options: 
       method: "GET",
       signal: options.signal,
       socketPath: options.socketPath,
-      redirect: options.redirect ?? "error",
+      redirect: "error",
     });
     const node = JSON.parse(response.text) as { card?: { keyId?: unknown } };
     if (!response.ok || typeof node.card?.keyId !== "string") throw new Error("Operator attribution is unavailable: broker identity could not be verified");
@@ -854,7 +856,7 @@ async function requestBrokerOverHttp<T>(
       headers: requestHeaders(options),
       body: requestBody(options),
       signal: options.signal,
-      redirect: options.redirect ?? "error",
+      redirect: "error",
     });
   } catch (error) {
     if (isBrokerConnectionRefusedError(error)) {
@@ -869,22 +871,6 @@ async function requestBrokerOverHttp<T>(
     status: response.status,
     text: await response.text(),
   };
-}
-
-function shouldFallbackFromUnixSocket(error: unknown): boolean {
-  const code = error && typeof error === "object" && "code" in error
-    ? (error as { code?: unknown }).code
-    : undefined;
-  return code === "ENOENT"
-    || code === "ECONNREFUSED"
-    || code === "ENOTSOCK"
-    || code === "EACCES"
-    || code === "EINVAL"
-    || code === "FailedToOpenSocket";
-}
-
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
 }
 
 function requestBrokerOverUnixSocket<T>(
@@ -974,6 +960,32 @@ function defaultBrokerRequestSignal(options: ScoutBrokerJsonRequestOptions<unkno
   return options.signal ?? AbortSignal.timeout(DEFAULT_BROKER_JSON_REQUEST_TIMEOUT_MS);
 }
 
+// Select before I/O. A socket failure is final, including for reads and streams.
+// Never reinterpret a peer URL as a local request, even with an inherited socket.
+export function brokerWireSocket(baseUrl: string, path: string, supplied?: string | null): string | null {
+  const origin = new URL(baseUrl);
+  if (new URL(path, origin).origin !== origin.origin) throw new Error("Cross-origin broker path refused");
+  const socket = supplied?.trim();
+  if (socket) {
+    if (!isLocalBrokerOrigin(origin)) throw new Error("A remote broker cannot use a local Scout socket");
+    return socket;
+  }
+  if (process.env.OPENSCOUT_BROKER_SOCKET_ONLY === "1") {
+    throw new Error("Scout broker socket-only request has no socket path");
+  }
+  if (isLocalBrokerOrigin(origin) && Number(origin.port || 80) === resolveBrokerPort()) {
+    const local = resolveLocalBrokerSocketPathForBaseUrl(baseUrl);
+    if (!local) throw new Error("Could not resolve the local Scout broker socket");
+    return local;
+  }
+  if (isLocalBrokerOrigin(origin) && (process.env.OPENSCOUT_MANAGED_AGENT === "1"
+      || process.env.OPENSCOUT_CLIENT_INSTANCE || process.env.OPENSCOUT_REPLY_CONTEXT_FILE)) {
+    throw new Error("Local Scout agent endpoint does not match the configured broker socket");
+  }
+  requireBrokerNetworkTransport(origin);
+  return null;
+}
+
 async function requestBrokerWire<T>(
   baseUrl: string,
   path: string,
@@ -983,37 +995,16 @@ async function requestBrokerWire<T>(
     ...options,
     signal: defaultBrokerRequestSignal(options),
   };
-  const socketOnly = process.env.OPENSCOUT_BROKER_SOCKET_ONLY === "1";
-  const socketPath = options.socketPath?.trim();
-  if (socketOnly && !socketPath) throw new Error("Scout broker socket-only request has no socket path");
+  const socketPath = brokerWireSocket(baseUrl, path, options.socketPath);
   if (socketPath) {
-    try {
-      return {
-        response: await requestBrokerOverUnixSocket(socketPath, baseUrl, path, requestOptions),
-        trace: {
-          transport: "unix_socket",
-          socketPath,
-        },
-      };
-    } catch (error) {
-      if (socketOnly || !shouldFallbackFromUnixSocket(error)) {
-        throw error;
-      }
-      return {
-        response: await requestBrokerOverHttp(baseUrl, path, requestOptions),
-        trace: {
-          transport: "http",
-          socketPath,
-          socketFallbackError: `${socketPath}: ${errorMessage(error)}`,
-        },
-      };
-    }
+    return {
+      response: await requestBrokerOverUnixSocket(socketPath, baseUrl, path, requestOptions),
+      trace: { transport: "unix_socket", socketPath },
+    };
   }
   return {
     response: await requestBrokerOverHttp(baseUrl, path, requestOptions),
-    trace: {
-      transport: "http",
-    },
+    trace: { transport: "http" },
   };
 }
 
@@ -1274,7 +1265,7 @@ async function openBrokerEventStreamOverHttp(
       method: "GET",
       headers,
       signal: transportController.signal,
-      redirect: options.redirect ?? "error",
+      redirect: "error",
     });
   } catch (error) {
     cleanupSignal();
@@ -1321,28 +1312,11 @@ export async function openScoutBrokerEventStream(
     ...signedOptions.headers,
   };
 
-  const socketOnly = process.env.OPENSCOUT_BROKER_SOCKET_ONLY === "1";
-  const socketPath = options.socketPath?.trim();
-  if (socketOnly && !socketPath) {
-    throw new Error("Scout broker socket-only request has no socket path");
-  }
+  const socketPath = brokerWireSocket(baseUrl, path, options.socketPath);
   if (socketPath) {
-    try {
-      return await openBrokerEventStreamOverUnixSocket(socketPath, baseUrl, path, headers, options.signal);
-    } catch (error) {
-      if (socketOnly || !shouldFallbackFromUnixSocket(error)) {
-        throw error;
-      }
-      return openBrokerEventStreamOverHttp(baseUrl, path, headers, options, {
-        transport: "http",
-        socketPath,
-        socketFallbackError: `${socketPath}: ${errorMessage(error)}`,
-      });
-    }
+    return openBrokerEventStreamOverUnixSocket(socketPath, baseUrl, path, headers, options.signal);
   }
-  return openBrokerEventStreamOverHttp(baseUrl, path, headers, options, {
-    transport: "http",
-  });
+  return openBrokerEventStreamOverHttp(baseUrl, path, headers, options, { transport: "http" });
 }
 
 function parsePositiveInt(
@@ -1793,12 +1767,14 @@ export async function maybePostJsonToActiveScoutBrokerService<T>(
  * Matches the local control URL, explicit `OPENSCOUT_BROKER_URL` (honoring the
  * canonical mesh-scope loopback refusal), or local host/port advertisement
  * without loading SQLite, Drizzle, or probing LAN/Tailscale interfaces.
- * Callers targeting auto-discovered mesh HTTPS URLs fall back to HTTP/TLS.
+ * Peer URLs are never mapped to this socket.
  */
 export function resolveLocalBrokerSocketPathForBaseUrl(
   baseUrl: string,
   env: NodeJS.ProcessEnv = process.env,
 ): string | null {
+  const origin = new URL(baseUrl);
+  if (!isLocalBrokerOrigin(origin)) return null;
   const normalized = normalizeBrokerUrl(baseUrl);
   const controlUrl = resolveBrokerControlUrl();
   const supportDirectory = resolveOpenScoutStateDirectory(env);
@@ -1816,7 +1792,8 @@ export function resolveLocalBrokerSocketPathForBaseUrl(
   const hostForUrl = isWildcardHost(explicitHost) ? "127.0.0.1" : explicitHost;
   const advertisedUrl = usableExplicitUrl || (advertiseScope !== "mesh" ? `http://${hostForUrl}:${effectivePort}` : null);
   const matchesLocal =
-    normalized === normalizeBrokerUrl(controlUrl)
+    (origin.port || "80") === String(resolveBrokerPort())
+    || normalized === normalizeBrokerUrl(controlUrl)
     || (advertisedUrl !== null && normalized === normalizeBrokerUrl(advertisedUrl));
   if (!matchesLocal) {
     return null;

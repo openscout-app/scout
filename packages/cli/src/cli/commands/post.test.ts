@@ -6,12 +6,17 @@ import { adoptBrokerAttributionKey, forgetAdoptedBrokerAttributionKey } from "@o
 import { createScoutCommandContext } from "../context.ts";
 import { runPostCommand } from "./post.ts";
 const originalFetch = globalThis.fetch;
-const previousEnv = { url: process.env.OPENSCOUT_BROKER_URL, socket: process.env.OPENSCOUT_BROKER_SOCKET_PATH };
+const previousEnv = {
+  url: process.env.OPENSCOUT_BROKER_URL,
+  socket: process.env.OPENSCOUT_BROKER_SOCKET_PATH,
+  socketOnly: process.env.OPENSCOUT_BROKER_SOCKET_ONLY,
+};
 const restoreEnv = (key: string, value: string | undefined) => { if (value === undefined) delete process.env[key]; else process.env[key] = value; };
 // `scout post` prefers the local runtime's Unix socket, which a replaced fetch
 // cannot intercept. A remote URL has no local socket, so every request goes
 // through fetch; the missing socket path keeps a regression off the host too.
 beforeEach(() => {
+  delete process.env.OPENSCOUT_BROKER_SOCKET_ONLY;
   process.env.OPENSCOUT_BROKER_URL = "https://post.test";
   process.env.OPENSCOUT_BROKER_SOCKET_PATH = "/nonexistent/scout-post-test.sock";
   globalThis.fetch = (() => { throw new Error("unexpected fetch"); }) as unknown as typeof fetch;
@@ -20,6 +25,7 @@ afterEach(() => {
   globalThis.fetch = originalFetch;
   restoreEnv("OPENSCOUT_BROKER_URL", previousEnv.url);
   restoreEnv("OPENSCOUT_BROKER_SOCKET_PATH", previousEnv.socket);
+  restoreEnv("OPENSCOUT_BROKER_SOCKET_ONLY", previousEnv.socketOnly);
   forgetAdoptedBrokerAttributionKey();
 });
 test("post sends text, file, links and milestone with the ordinary sender and current session", async () => {

@@ -56,12 +56,14 @@ import { SQLiteControlPlaneStore } from "./sqlite-store.js";
 
 const servers = new Set<ReturnType<typeof Bun.serve>>();
 
-afterEach(() => {
+async function stopPeerServers() {
   for (const server of servers) {
-    server.stop(true);
+    await server.stop(true);
   }
   servers.clear();
-});
+}
+
+afterEach(stopPeerServers);
 
 function withClassicalCrypto(run: () => Promise<void>): () => Promise<void> {
   return async () => {
@@ -141,6 +143,7 @@ function startPeerServer(input: {
 }): { baseUrl: string; requests: CapturedRequest[] } {
   const requests: CapturedRequest[] = [];
   const server = Bun.serve({
+    hostname: "127.0.0.1",
     port: 0,
     async fetch(request) {
       const url = new URL(request.url);
@@ -173,16 +176,17 @@ function startPeerServer(input: {
   return { baseUrl: `http://127.0.0.1:${server.port}`, requests };
 }
 
-/** Same shape as `startPeerServer`, but behind a real TLS listener. */
+/** A real TLS listener that can be stopped independently for fallback tests. */
 function startTlsPeerServer(input: {
   tlsIdentity: NodeTlsIdentity;
   /** static card, or a provider when the test rotates it mid-run */
   card?: SignedNodeCard | unknown | (() => unknown);
   cardStatus?: number;
   onCardRequest?: () => void;
-}): { baseUrl: string; requests: CapturedRequest[] } {
+}): { baseUrl: string; requests: CapturedRequest[]; stop: () => Promise<void> } {
   const requests: CapturedRequest[] = [];
   const server = Bun.serve({
+    hostname: "127.0.0.1",
     port: 0,
     tls: {
       key: input.tlsIdentity.keyPair.privateKey.export({ type: "pkcs8", format: "pem" }) as string,
@@ -210,7 +214,14 @@ function startTlsPeerServer(input: {
     },
   });
   servers.add(server);
-  return { baseUrl: `https://127.0.0.1:${server.port}`, requests };
+  return {
+    baseUrl: `https://127.0.0.1:${server.port}`,
+    requests,
+    async stop() {
+      await server.stop(true);
+      servers.delete(server);
+    },
+  };
 }
 
 function makeClient(local: NodeIdentity, deps: Partial<MeshPeerClientDeps> = {}) {
@@ -243,11 +254,13 @@ describe("mesh peer client", () => {
     const local = freshIdentity();
     const peer = freshIdentity();
     const card = peerCard(peer);
-    const { baseUrl, requests } = startPeerServer({ card });
+    let cardProbes = 0;
+    const { baseUrl, requests } = startPeerServer({ card, onCardRequest: () => { cardProbes += 1; } });
 
     const response = await postJson(makeClient(local), baseUrl, "/v1/mesh/messages", { hello: "mesh" });
 
     expect(response.ok).toBe(true);
+    expect(cardProbes).toBe(1);
     expect(requests).toHaveLength(1);
     const received = requests[0]!;
     expect(received.method).toBe("POST");
@@ -476,7 +489,7 @@ describe("mesh peer client", () => {
       }) as typeof fetch,
     });
 
-    const response = await client("http://peer.test", "/v1/mesh/messages", {
+    const response = await client("http://127.0.0.1:54321", "/v1/mesh/messages", {
       method: "POST",
       body: JSON.stringify({ hello: "mesh" }),
     });
@@ -606,7 +619,7 @@ describe("mesh peer client", () => {
       }) as typeof fetch,
     });
 
-    const result = await client("http://peer.test", "/v1/mesh/messages", {
+    const result = await client("http://127.0.0.1:54321", "/v1/mesh/messages", {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ hello: "mesh" }),
@@ -797,13 +810,16 @@ describe("mesh peer client — pinned TLS (§11.4)", () => {
     const tls = await freshTlsIdentity();
     let clock = 1_700_000_000_000;
     let card: SignedNodeCard = peerCard(peer, clock, { spkiFingerprint: tls.spkiFingerprint });
+    let cardProbes = 0;
     const { baseUrl, requests } = startTlsPeerServer({
       tlsIdentity: tls,
       card: () => card,
+      onCardRequest: () => { cardProbes += 1; },
     });
     const client = makeClient(local, { now: () => clock, cardCacheTtlMs: 60_000 });
 
     await postJson(client, baseUrl, "/v1/mesh/messages", { n: 1 });
+    expect(cardProbes).toBe(1);
     expect(requests).toHaveLength(1);
 
     // The cached card expires, and the refreshed card drops `tls`. A peer that
@@ -813,6 +829,7 @@ describe("mesh peer client — pinned TLS (§11.4)", () => {
     await expect(
       postJson(client, baseUrl, "/v1/mesh/messages", { n: 2 }),
     ).rejects.toBeInstanceOf(PeerTlsDowngradeError);
+    expect(cardProbes).toBe(2);
     expect(requests).toHaveLength(1);
   });
 
@@ -936,9 +953,9 @@ describe("authenticated mesh route fallback", () => {
     const tls = await freshTlsIdentity();
     const card = peerCard(remote, undefined, { spkiFingerprint: tls.spkiFingerprint });
     const dead = startTlsPeerServer({ tlsIdentity: tls, card });
-    for (const server of servers) server.stop(true);
-    servers.clear();
     const live = startTlsPeerServer({ tlsIdentity: tls, card });
+    expect(dead.baseUrl).not.toBe(live.baseUrl);
+    await dead.stop();
     const node: NodeDefinition = { id: "peer-node", meshId: "mesh", name: "Peer", advertiseScope: "mesh", registeredAt: 1, brokerUrl: dead.baseUrl, meshEntrypoints: [{ kind: "http", url: live.baseUrl }] };
     const grant: TrustedPeerRecord = { keyId: card.keyId, publicKey: card.publicKey, fingerprint: card.fingerprint, nodeId: node.id, label: "Peer", tier: "control", grantedVia: "sas", grantedAt: 1, tlsSpkiFingerprint: tls.spkiFingerprint };
     const trustedPeers = (url: string) => trustedMeshPeersForBrokerUrl(url, [node], [grant]);
@@ -964,7 +981,6 @@ describe("authenticated mesh route fallback", () => {
     const tls = await freshTlsIdentity();
     const card = peerCard(remote, undefined, { spkiFingerprint: tls.spkiFingerprint });
     const first = startTlsPeerServer({ tlsIdentity: tls, card });
-    const firstServer = [...servers][0]!;
     const fallback = startTlsPeerServer({ tlsIdentity: tls, card });
     const node: NodeDefinition = { id: "peer-node", meshId: "mesh", name: "Peer", advertiseScope: "mesh", registeredAt: 1, brokerUrl: first.baseUrl, meshEntrypoints: [{ kind: "http", url: fallback.baseUrl }] };
     const grant: TrustedPeerRecord = { keyId: card.keyId, publicKey: card.publicKey, fingerprint: card.fingerprint, nodeId: node.id, label: "Peer", tier: "control", grantedVia: "sas", grantedAt: 1, tlsSpkiFingerprint: tls.spkiFingerprint };
@@ -974,8 +990,7 @@ describe("authenticated mesh route fallback", () => {
     try {
       await forwardMeshMessage(node, {} as MeshMessageBundle, { peerFetch: client, timeoutMs: 500 });
       expect(first.requests).toHaveLength(1);
-      firstServer.stop(true);
-      servers.delete(firstServer);
+      await first.stop();
       await forwardMeshMessage(node, {} as MeshMessageBundle, { peerFetch: client, timeoutMs: 500 });
       expect(first.requests).toHaveLength(1);
       expect(fallback.requests).toHaveLength(1);
@@ -987,8 +1002,8 @@ describe("authenticated mesh route fallback", () => {
     const local = freshIdentity();
     const calls: string[] = [];
     const client = makeClient(local, { fetchImpl: (async (url) => { calls.push(String(url)); throw new Error("connection refused"); }) as typeof fetch });
-    await expect(postJson(client, "http://dead:43110", "/v1/mesh/messages", {})).rejects.toBeInstanceOf(PeerCardUnavailableError);
-    expect(calls).toEqual(["http://dead:43110/v1/node"]);
+    await expect(postJson(client, "http://127.0.0.1:54322", "/v1/mesh/messages", {})).rejects.toBeInstanceOf(PeerCardUnavailableError);
+    expect(calls).toEqual(["http://127.0.0.1:54322/v1/node"]);
   });
 
   test("fallback aliases cannot bypass an actual enrolled key or TLS pin mismatch", async () => {
@@ -1283,4 +1298,13 @@ test("typed recovery timeout cannot erase a pin mismatch or reuse its stale card
   await expect(f.client("https://peer", "/work")).rejects.toBeInstanceOf(PeerTlsPinError);
   expect(f.sent).toHaveLength(1);
   expect(f.invalidated).toContain("https://peer");
+});
+
+test("plaintext remote peers are rejected before discovery, even without a pin", async () => {
+  let requests = 0;
+  const client = makeClient(freshIdentity(), {
+    fetchImpl: (async () => { requests++; return Response.json({}); }) as typeof fetch,
+  });
+  await expect(client("http://peer.test:43110", "/v1/node")).rejects.toThrow("HTTPS");
+  expect(requests).toBe(0);
 });

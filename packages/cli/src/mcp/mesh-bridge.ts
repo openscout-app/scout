@@ -365,7 +365,7 @@ export async function startScoutMeshMcpBridge(
   };
 
   const eventsEnabled = (options.env ?? process.env).OPENSCOUT_MCP_EVENTS === "1";
-  const broker = eventBrokerClient(options.env?.OPENSCOUT_BROKER_URL?.trim() || resolveScoutBrokerUrl(), resolveOpenScoutStateDirectory(options.env ?? process.env));
+  const broker = eventBrokerClient(resolveScoutBrokerUrl(options.env), resolveOpenScoutStateDirectory(options.env ?? process.env));
   const modernInstances = new Map<string, Promise<Awaited<ReturnType<typeof createModernScoutHandler>>>>();
   const modernRequests = new Map<string, AbortController>();
   const deliveryWorker = eventsEnabled ? startMcpEventDeliveryWorker({ relayUrl: options.relayUrl, token: options.token, broker, log }) : undefined;
@@ -574,7 +574,7 @@ export async function startScoutMeshMcpBridge(
   const watchMailbox = () => {
     if (closed) return;
     void watchMailboxNotifications({
-      brokerUrl: options.env?.OPENSCOUT_BROKER_URL?.trim() || resolveScoutBrokerUrl(),
+      brokerUrl: resolveScoutBrokerUrl(options.env),
       signal: mailboxAbort.signal,
       // Route every hint to the relay, which delivers only to that owner's open stream.
       // Gating on this process's instances would drop hints after a bridge restart,

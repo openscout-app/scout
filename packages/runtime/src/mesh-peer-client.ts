@@ -1,3 +1,4 @@
+import { isLocalBrokerOrigin } from "./broker-transport.js";
 import type { NodeDefinition, TrustedPeerHold, TrustedPeerRecord } from "@openscout/protocol";
 import { httpMeshUrlsForNode } from "./mesh-dial-order.js";
 import {
@@ -51,9 +52,7 @@ import {
  * 2. **Card-advertised TLS** — an `https:` peer with no durable pin is pinned
  *    against its own verified card's `tls.spkiFingerprint`, and a later
  *    tls-absent card from that base URL is refused.
- * 3. **Never enrolled, no card TLS** — plain HTTP, today's behavior. §11.8 is
- *    explicit that there is no downgrade defense for a peer never seen over
- *    TLS; the SAS handshake is the mitigation at enrollment.
+ * 3. **Unenrolled remote peers** also require HTTPS, including the card probe.
  *
  * An expected peer never takes the legacy unsigned path, redirects are never
  * followed, and no pin is ever adopted from the wire.
@@ -641,7 +640,9 @@ export function createMeshPeerFetch(deps: MeshPeerClientDeps = {}): MeshPeerFetc
       isHttps,
     };
 
-    // §11.4 rule 1: a pinned peer is never reachable over plaintext again.
+    if (!expectation.isHttps && !isLocalBrokerOrigin(new URL(normalized))) {
+      throw new PeerTlsDowngradeError("Remote Scout peers require HTTPS", normalized);
+    }
     if (expectation.durablePin && !expectation.isHttps) {
       throw new PeerTlsDowngradeError(
         `peer ${normalized} holds a durable TLS pin; refusing to send over ${parsed.protocol}//`,
@@ -668,7 +669,7 @@ export function createMeshPeerFetch(deps: MeshPeerClientDeps = {}): MeshPeerFetc
         const { responseTimeoutMs, ...rawFetchInit } = init;
         const headers = new Headers(rawFetchInit.headers);
         injectTraceHeaders(headers, span.context);
-        const requestInit: RequestInit = { ...rawFetchInit, headers, redirect: rawFetchInit.redirect ?? "error" };
+        const requestInit: RequestInit = { ...rawFetchInit, headers, redirect: "error" };
         let response: Response;
         if (!resolution.keyId) {
           response = await fetchImpl(url, requestInit);

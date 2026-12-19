@@ -1,4 +1,4 @@
-import { statSync } from "node:fs";
+import { brokerWireSocket } from "@openscout/runtime/broker-api";
 import {
   createSpineClient,
   CursorExpiredError,
@@ -26,10 +26,7 @@ import {
   ScoutFlightWaitError,
   type ScoutFlightHandoffEvent,
 } from "@openscout/runtime/client";
-import {
-  resolveBrokerServiceConfig,
-  resolveBrokerSocketPathForBaseUrl,
-} from "@openscout/runtime/daemon";
+import { resolveBrokerSocketPathForBaseUrl } from "@openscout/runtime/daemon";
 import {
   createRuntimeRegistrySnapshot,
   queryRuntimeIdentitySnapshot,
@@ -83,52 +80,6 @@ async function mapWithConcurrency<T, R>(
   return results;
 }
 
-function isLiveUnixSocket(path: string | null | undefined): path is string {
-  const trimmed = path?.trim();
-  if (!trimmed) return false;
-  try {
-    return statSync(trimmed).isSocket();
-  } catch {
-    return false;
-  }
-}
-
-function isLoopbackHost(hostname: string): boolean {
-  const normalized = hostname.trim().toLowerCase();
-  return normalized === "127.0.0.1"
-    || normalized === "localhost"
-    || normalized === "::1"
-    || normalized === "[::1]";
-}
-
-/**
- * Resolves the local daemon's UDS socket path ONLY when `baseUrl` explicitly
- * targets `http:` on a loopback host at the local daemon's own configured
- * `brokerPort`. Explicit remote URLs (`https://...`, non-loopback hosts) and
- * custom/ephemeral loopback ports (`OPENSCOUT_BROKER_URL=http://127.0.0.1:<port>`)
- * NEVER silently redirect onto `OPENSCOUT_BROKER_SOCKET_PATH`.
- */
-function resolveAutoCliSpineSocketPath(baseUrl: string): string | null {
-  let parsed: URL;
-  try {
-    parsed = new URL(baseUrl);
-  } catch {
-    return null;
-  }
-  if (parsed.protocol !== "http:" || !isLoopbackHost(parsed.hostname)) {
-    return null;
-  }
-  if (parsed.pathname && parsed.pathname !== "/") {
-    return null;
-  }
-  const config = resolveBrokerServiceConfig();
-  const targetPort = parsed.port || "80";
-  if (targetPort !== String(config.brokerPort)) {
-    return null;
-  }
-  return resolveBrokerSocketPathForBaseUrl(baseUrl, config);
-}
-
 export type CreateCliSpineClientOptions = {
   socketPath?: string | null;
   timeoutMs?: number;
@@ -138,22 +89,20 @@ export type CreateCliSpineClientOptions = {
 
 /**
  * Builds a `@openscout/client` `SpineClient` targeting the local UDS socket
- * when present, falling back to HTTP `baseUrl` on canonical `/v1/...` routes.
+ * for the configured daemon, even when that socket is unavailable.
  */
 export function createCliSpineClient(
   baseUrl: string,
   options: CreateCliSpineClientOptions = {},
 ): SpineClient {
   const normalizedBaseUrl = baseUrl.trim().replace(/\/+$/, "");
-  const resolvedSocket = options.socketPath === undefined
-    ? resolveAutoCliSpineSocketPath(normalizedBaseUrl)
-    : options.socketPath;
-  const useSocket = isLiveUnixSocket(resolvedSocket);
+  const resolvedSocket = brokerWireSocket(normalizedBaseUrl, "/", options.socketPath === undefined
+    ? resolveBrokerSocketPathForBaseUrl(normalizedBaseUrl) : options.socketPath);
 
   const baseFetch: SpineFetchLike =
-    options.fetch ?? ((input, init) => globalThis.fetch(input, init));
+    options.fetch ?? ((input, init) => globalThis.fetch(input, { ...init, redirect: "error" }));
 
-  if (useSocket) {
+  if (resolvedSocket) {
     return createSpineClient({
       socketPath: resolvedSocket,
       timeoutMs: options.timeoutMs,

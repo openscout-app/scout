@@ -211,7 +211,7 @@ describe("runSessionCommand intake", () => {
     const previousFetch = globalThis.fetch;
     const previousBrokerUrl = process.env.OPENSCOUT_BROKER_URL;
     const requests: Array<{ path: string; body: Record<string, unknown> }> = [];
-    process.env.OPENSCOUT_BROKER_URL = "http://broker.test";
+    process.env.OPENSCOUT_BROKER_URL = "https://broker.test";
     globalThis.fetch = (async (input, init) => {
       const url = new URL(input instanceof Request ? input.url : String(input));
       const body = init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : {};

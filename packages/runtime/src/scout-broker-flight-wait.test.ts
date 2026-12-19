@@ -29,7 +29,7 @@ function stubBroker(storedFlight: Record<string, unknown> | null): string[] {
 test("a flight rotated out of the snapshot hot set is still found in durable storage", async () => {
   const paths = stubBroker({ id: "flt-rotated", invocationId: "inv-rotated", state: "completed", summary: "replied." });
 
-  const flight = await waitForScoutFlight("http://broker.test", "flt-rotated", { timeoutSeconds: 2 });
+  const flight = await waitForScoutFlight("https://broker.test", "flt-rotated", { timeoutSeconds: 2 });
 
   expect(flight.state).toBe("completed");
   expect(paths).toEqual(["/v1/flights/flt-rotated"]);
@@ -38,7 +38,7 @@ test("a flight rotated out of the snapshot hot set is still found in durable sto
 test("a flight missing from both the hot set and storage is still reported as gone", async () => {
   stubBroker(null);
 
-  await expect(waitForScoutFlight("http://broker.test", "flt-gone", { timeoutSeconds: 2 }))
+  await expect(waitForScoutFlight("https://broker.test", "flt-gone", { timeoutSeconds: 2 }))
     .rejects.toThrow("Flight flt-gone is no longer available.");
 });
 
@@ -70,7 +70,7 @@ test("runtime waitForScoutFlight preserves exact-flight semantics by default", a
     return jsonResponse({ error: "unexpected" }, 500);
   }) as typeof fetch;
 
-  const flight = await waitForScoutFlight("http://broker.test", "flt-orig", {
+  const flight = await waitForScoutFlight("https://broker.test", "flt-orig", {
     timeoutSeconds: 2,
     pollIntervalMs: 10,
   });

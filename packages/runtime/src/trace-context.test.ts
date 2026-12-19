@@ -126,7 +126,7 @@ describe("W3C Trace Context parsing, formatting, and propagation", () => {
         childEnvTraceparent = agentEnv.TRACEPARENT;
         childEnvTracestate = agentEnv.TRACESTATE;
 
-        const response = await peerFetch("http://peer.local:43110", "/v1/mesh/messages", {
+        const response = await peerFetch("http://127.0.0.1:54321", "/v1/mesh/messages", {
           method: "POST",
           body: JSON.stringify({ hello: true }),
         });

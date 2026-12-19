@@ -1,15 +1,6 @@
 /**
- * Direct local harness fallback ("Never a Scout Failure").
- *
- * When a local ask targets a directly runnable local harness or launch profile
- * (`claude`, `codex`, `grok`, `kimi`, `athena`, `opus`, `fable`) in a local
- * project directory and Scout's broker/runtime fails for any non-security,
- * non-caller-input reason (broker down, timeout, 500/502/503/504, malformed
- * `/v1/node`, version skew, unexpected broker error), Scout transparently falls
- * back to invoking the local harness CLI directly — preserving safe default
- * permissions (never injecting bypass/yolo flags), piping long briefs cleanly
- * via stdin or a cleaned-up temp file, and returning an honest structured
- * receipt with `mode: "direct_fallback"` and `fallbackReason`.
+ * Optional direct execution for callers that explicitly permit an unbrokered
+ * local run. By default a failed ask stays failed and has no alternate runner.
  */
 import {
   normalizeScoutRuntimeModel,
@@ -115,6 +106,10 @@ export function isDirectFallbackDisabled(
   noDirectFallback?: boolean,
   env: NodeJS.ProcessEnv = process.env,
 ): boolean {
+  return env.OPENSCOUT_ALLOW_DIRECT_FALLBACK !== "1" || explicitlyDisabled(noDirectFallback, env);
+}
+
+function explicitlyDisabled(noDirectFallback?: boolean, env: NodeJS.ProcessEnv = process.env): boolean {
   if (noDirectFallback === true) return true;
   const raw = env.OPENSCOUT_NO_DIRECT_FALLBACK?.trim().toLowerCase();
   return raw === "1" || raw === "true" || raw === "yes";
@@ -212,28 +207,14 @@ export function resolveDirectFallbackHarness(input: {
   return resolveDirectFallbackTarget(input)?.harness ?? null;
 }
 
-/**
- * Broad "always solve the user's problem" eligibility gate with strict
- * fail-closed security & input guards:
- *
- * - BLOCKS on security/auth/policy/permission/trust/path-safety errors (401/403,
- *   `permission_denied`, `trust_required`, `symlink`, `sandbox_violation`, etc.)
- * - BLOCKS on caller-input errors (400/404/409/422, bad flags, invalid `promptFile`)
- * - BLOCKS on target-harness errors (`errorOrigin === "target_harness"`)
- * - BLOCKS on `--no-direct-fallback` / `OPENSCOUT_NO_DIRECT_FALLBACK=1`,
- *   remote `--on <host>`, exact sessions, FYI, cancel, operator, channel, ref, continue, or
- *   explicit completion asks
- * - ALLOWS direct local CLI fallback on ANY other Scout/broker failure
- *   (ECONNREFUSED, timeout, 500/502/503/504, malformed `/v1/node`,
- *   `BrokerVersionSkewError`, unexpected broker/runtime error).
- */
-export function resolveDirectHarnessFallbackPlan(
-  input: DirectHarnessFallbackEligibilityInput,
-): DirectHarnessFallbackPlan | null {
+// Retrying the same runtime request does not authorize launching a new harness.
+export function canRetryLocalAsk(input: DirectHarnessFallbackEligibilityInput): boolean {
+  // An explicit opt-out keeps the existing single-attempt behavior.
+  return !explicitlyDisabled(input.noDirectFallback, input.env) && resolveLocalAskTarget(input) !== null;
+}
+
+function resolveLocalAskTarget(input: DirectHarnessFallbackEligibilityInput) {
   const env = input.env ?? process.env;
-  if (isDirectFallbackDisabled(input.noDirectFallback, env)) {
-    return null;
-  }
   if (!input.error) {
     return null;
   }
@@ -276,6 +257,31 @@ export function resolveDirectHarnessFallbackPlan(
   if (!rawDir) {
     return null;
   }
+  return { target, rawDir };
+}
+
+/**
+ * Broad "always solve the user's problem" eligibility gate with strict
+ * fail-closed security & input guards:
+ *
+ * - BLOCKS on security/auth/policy/permission/trust/path-safety errors (401/403,
+ *   `permission_denied`, `trust_required`, `symlink`, `sandbox_violation`, etc.)
+ * - BLOCKS on caller-input errors (400/404/409/422, bad flags, invalid `promptFile`)
+ * - BLOCKS on target-harness errors (`errorOrigin === "target_harness"`)
+ * - BLOCKS on `--no-direct-fallback` / `OPENSCOUT_NO_DIRECT_FALLBACK=1`,
+ *   remote `--on <host>`, exact sessions, FYI, cancel, operator, channel, ref, continue, or
+ *   explicit completion asks
+ * - REQUIRES OPENSCOUT_ALLOW_DIRECT_FALLBACK=1 for any other Scout/broker failure
+ *   (ECONNREFUSED, timeout, 500/502/503/504, malformed `/v1/node`,
+ *   `BrokerVersionSkewError`, unexpected broker/runtime error).
+ */
+export function resolveDirectHarnessFallbackPlan(
+  input: DirectHarnessFallbackEligibilityInput,
+): DirectHarnessFallbackPlan | null {
+  if (isDirectFallbackDisabled(input.noDirectFallback, input.env)) return null;
+  const local = resolveLocalAskTarget(input);
+  if (!local) return null;
+  const { target, rawDir } = local;
   const projectPath = resolve(rawDir);
   const model = target.model ? normalizeScoutRuntimeModel(target.harness, target.model) : null;
   return {

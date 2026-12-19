@@ -1,3 +1,4 @@
+import { resolveLocalBrokerSocketPathForBaseUrl } from "@openscout/runtime/broker-api";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import * as z from "zod/v4";
 import type { MessageRecord, ScoutReplyContext } from "@openscout/protocol";
@@ -42,12 +43,12 @@ async function runtimeRead(path: "/v1/attachments/read" | "/v1/hosts/web-request
   const origin = new URL(deps.brokerUrl);
   if (!["http:", "https:"].includes(origin.protocol) || origin.username || origin.password
     || !["localhost", "127.0.0.1", "[::1]"].includes(origin.hostname)) throw new Error("Attachment inspection requires the local broker control URL.");
-  const socketPath = deps.env.OPENSCOUT_BROKER_SOCKET_PATH?.trim();
-  if (deps.env.OPENSCOUT_BROKER_SOCKET_ONLY === "1" && !socketPath) throw new Error("Attachment inspection requires the configured broker socket.");
+  const socketPath = deps.env.OPENSCOUT_BROKER_SOCKET_PATH?.trim() || (deps.env.OPENSCOUT_BROKER_SOCKET_ONLY === "1" ? null : resolveLocalBrokerSocketPathForBaseUrl(origin.origin, deps.env));
+  if (!socketPath) throw new Error("Attachment inspection requires the configured broker socket.");
   const response = await (deps.fetchImpl ?? fetch)(new URL(path, origin), {
     method: "POST", body: JSON.stringify(body), headers: { accept: "application/json", "content-type": "application/json" },
     redirect: "error", credentials: "omit", signal: AbortSignal.timeout(8_000),
-    ...(socketPath ? { unix: socketPath } : {}),
+    unix: socketPath,
   });
   const reader = response.body?.getReader();
   try {

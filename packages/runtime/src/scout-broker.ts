@@ -54,6 +54,7 @@ import {
   formatScoutBrokerUnreachableMessage,
   maybePostJsonToActiveScoutBrokerService,
   maybeReadJsonFromActiveScoutBrokerService,
+  openScoutBrokerEventStream,
   requestScoutBrokerJson,
   ScoutBrokerHttpError,
 } from "./broker-api.js";
@@ -252,7 +253,7 @@ function relayHubDirectory(): string {
 }
 
 export function resolveScoutBrokerUrl(): string {
-  const explicit = process.env.OPENSCOUT_BROKER_URL?.trim();
+  const explicit = process.env.OPENSCOUT_BROKER_INTERNAL_URL?.trim() || process.env.OPENSCOUT_BROKER_URL?.trim();
   if (explicit) return explicit;
   return resolveScoutBrokerControlUrl();
 }
@@ -1744,7 +1745,8 @@ export async function watchScoutMessages(options: ScoutWatchOptions): Promise<vo
   }
 
   try {
-    const response = await fetch(new URL("/v1/events/stream", broker.baseUrl), {
+    const response = await openScoutBrokerEventStream(broker.baseUrl, "/v1/events/stream", {
+      socketPath: resolveBrokerSocketPathForBaseUrl(broker.baseUrl),
       headers: {
         accept: "text/event-stream",
       },
@@ -1920,7 +1922,8 @@ export async function watchScoutThread(options: ScoutThreadWatchOptions): Promis
   renewTimer.unref?.();
 
   try {
-    const response = await fetch(new URL(`/v1/thread-watches/${encodeURIComponent(watch.watchId)}/stream`, baseUrl), {
+    const response = await openScoutBrokerEventStream(baseUrl, `/v1/thread-watches/${encodeURIComponent(watch.watchId)}/stream`, {
+      socketPath: resolveBrokerSocketPathForBaseUrl(baseUrl),
       headers: {
         accept: "text/event-stream",
       },

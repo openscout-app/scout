@@ -16,7 +16,7 @@ import golden from "./test-helpers/delivery-golden.json";
 const fetch = globalThis.fetch;
 afterEach(() => { globalThis.fetch = fetch; });
 const normalized = (value: unknown) => JSON.parse(JSON.stringify(value));
-const broker = { baseUrl: "http://delivery.test", expectedNodeId: "node-1", socketPath: null };
+const broker = { baseUrl: "https://delivery.test", expectedNodeId: "node-1", socketPath: null };
 const replyInput = { clientMessageId: " session-key ", requesterId: "operator", requesterNodeId: "node-1",
   sessionId: " native-session ", harness: "codex" as const, body: "  keep going  ", source: "scout-mobile" };
 const attachments = [

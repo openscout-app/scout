@@ -122,7 +122,7 @@ describe("server command helpers", () => {
     const originalSocketPath = process.env.OPENSCOUT_BROKER_SOCKET_PATH;
     const originalBrokerUrl = process.env.OPENSCOUT_BROKER_URL;
     const requested: string[] = [];
-    process.env.OPENSCOUT_BROKER_URL = "http://broker.test:43110";
+    process.env.OPENSCOUT_BROKER_URL = "https://broker.test:43110";
     process.env.OPENSCOUT_BROKER_SOCKET_PATH = join(tmpdir(), `missing-scout-broker-${Date.now()}.sock`);
     globalThis.fetch = (async (input: RequestInfo | URL) => {
       const url = new URL(input instanceof Request ? input.url : String(input));

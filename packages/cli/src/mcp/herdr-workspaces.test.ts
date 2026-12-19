@@ -172,7 +172,7 @@ describe("herdr_workspaces", () => {
 describe("herdrWorkspacesDependencies", () => {
   test("asks only the selected broker and snapshots its environment", async () => {
     const seen: string[] = [];
-    const env = { OPENSCOUT_BROKER_URL: "http://localhost:43121", OPENSCOUT_WEB_URL: "https://web-must-not-be-used.invalid" };
+    const env = { OPENSCOUT_BROKER_URL: "http://localhost:43121", OPENSCOUT_BROKER_SOCKET_PATH: "/tmp/scout-test-broker.sock", OPENSCOUT_WEB_URL: "https://web-must-not-be-used.invalid" };
     const deps = herdrWorkspacesDependencies({ env,
       fetchImpl: Object.assign(async (input: Parameters<typeof fetch>[0]) => {
         seen.push(String(input));
@@ -191,7 +191,7 @@ describe("herdrWorkspacesDependencies", () => {
 
   test("a failed read is unavailable, with safe HTTP status and no web fallback", async () => {
     let calls = 0;
-    const deps = herdrWorkspacesDependencies({ env: { OPENSCOUT_BROKER_URL: "http://localhost:43121" },
+    const deps = herdrWorkspacesDependencies({ env: { OPENSCOUT_BROKER_URL: "http://localhost:43121", OPENSCOUT_BROKER_SOCKET_PATH: "/tmp/scout-test-broker.sock" },
       fetchImpl: Object.assign(async () => { calls++; return Response.json({ error: "local_only", detail: "do-not-reflect" }, { status: 403 }); }, { preconnect() {} }) as typeof fetch,
     });
     expect(await deps.readDigests()).toEqual({ digests: [], truncated: false, available: false,

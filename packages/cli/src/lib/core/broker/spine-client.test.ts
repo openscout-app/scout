@@ -1167,6 +1167,15 @@ describe("Wave 3 CLI & MCP Spine primary", () => {
     expect(buildScoutAskReceipt(baseInput).error?.message).toContain("/v1 read failed");
   });
 
+  test("an absent configured socket cannot redirect the client onto TCP", () => {
+    isolateOpenScoutEnv();
+    process.env.OPENSCOUT_BROKER_SOCKET_PATH = "/tmp/missing-scout-spine.sock";
+    process.env.OPENSCOUT_BROKER_PORT = "43110";
+    const client = createCliSpineClient("http://127.0.0.1:43110");
+    expect(client.transport.socketPath).toBe(process.env.OPENSCOUT_BROKER_SOCKET_PATH);
+    expect(() => createCliSpineClient("http://peer.example.test:43110")).toThrow("HTTPS");
+  });
+
   test("B1 regression: explicit remote or custom-port OPENSCOUT_BROKER_URL never redirects Spine or /health onto OPENSCOUT_BROKER_SOCKET_PATH", async () => {
     isolateOpenScoutEnv();
     const livePrimary = startLiveSpineServer({ nodeId: "node_b1_primary", mountMode: "primary" });

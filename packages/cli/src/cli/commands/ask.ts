@@ -18,6 +18,7 @@ import { readTaskCallbackFile, resolvePromptBody } from "../input-file.ts";
 import { askRuntimeWithRetry, type AskRuntimeRetryOptions } from "../../lib/core/broker/ask-runtime-retry.ts";
 import {
   executeDirectHarnessFallback,
+  canRetryLocalAsk,
   resolveDirectHarnessFallbackPlan,
   type DirectHarnessRunner,
   type FallbackRunReporter,
@@ -510,7 +511,7 @@ export async function runAskWithOptions(
       : { to: to ?? "" };
   context.stderr(`request ${requestId} (reuse with --request-id after an uncertain receipt)`);
   const callerSessionId = claimedSessionId(context.env);
-  const fallbackPlanFor = (error: unknown) => resolveDirectHarnessFallbackPlan({
+  const askContextFor = (error: unknown) => ({
     error,
     to,
     host: options.onHost,
@@ -568,12 +569,12 @@ export async function runAskWithOptions(
   const { receipt: rawReceipt, failure: askFailure, trigger: brokerFallbackTrigger } = await askRuntimeWithRetry({
     ask: () => askHandler(askCommand),
     baseUrl: () => deps.brokerUrl ?? resolveScoutBrokerUrl(),
-    canFallBack: (error) => fallbackPlanFor(error) !== null,
+    canRetry: (error) => canRetryLocalAsk(askContextFor(error)),
     retry: deps.runtimeRetry,
     onRetry: () => context.stderr("runtime did not answer; retrying the same request"),
   });
   if (brokerFallbackTrigger) {
-    const fallbackPlan = fallbackPlanFor(brokerFallbackTrigger);
+    const fallbackPlan = resolveDirectHarnessFallbackPlan(askContextFor(brokerFallbackTrigger));
     if (fallbackPlan) {
       const fallback = await executeDirectHarnessFallback({
         plan: fallbackPlan,

@@ -300,7 +300,7 @@ test("actual base startup and retry use allowlisted metadata without proxy heade
   `, { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
   const start = new Function(
     "waitForBrokerHealth", "readTailscaleSelfWebHosts", "resolveEdgeConfig",
-    "fetch", "scheduleWebStartRetry", "resolveLegacyWebEntry", "dirname", "fileURLToPath", "webStartRequestHeaders", factory,
+    "fetchLocalBroker", "scheduleWebStartRetry", "resolveLegacyWebEntry", "dirname", "fileURLToPath", "webStartRequestHeaders", factory,
   )(
     async () => true,
     async () => ["mesh.example.test"],

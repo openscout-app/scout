@@ -5,6 +5,7 @@ import {
   requireScoutSessionInputSupport,
   scoutDeliveryRequestId,
   type OutgoingAttachmentInput,
+  openScoutBrokerEventStream,
   requestScoutBrokerJson,
   ScoutBrokerHttpError,
   waitForBrokerFlight,
@@ -3920,7 +3921,8 @@ export async function watchScoutMessages(options: ScoutWatchOptions): Promise<vo
   }
 
   try {
-    const response = await fetch(new URL(scoutBrokerPaths.v1.eventsStream, broker.baseUrl), {
+    const response = await openScoutBrokerEventStream(broker.baseUrl, scoutBrokerPaths.v1.eventsStream, {
+      socketPath: resolveBrokerSocketPathForBaseUrl(broker.baseUrl),
       headers: { accept: "text/event-stream" },
       signal: controller.signal,
     });

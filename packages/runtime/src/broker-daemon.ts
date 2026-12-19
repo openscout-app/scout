@@ -626,6 +626,10 @@ const nodeName = process.env.OPENSCOUT_NODE_NAME ?? hostname();
 const tailnetName = process.env.TAILSCALE_TAILNET ?? undefined;
 const brokerSocketPath = process.env.OPENSCOUT_BROKER_SOCKET_PATH
   ?? resolveBrokerServiceConfig().brokerSocketPath;
+// The peer advertisement belongs to the broker. Give its children the local
+// control origin and exact socket so they never have to discover their own IP.
+process.env.OPENSCOUT_BROKER_INTERNAL_URL = brokerControlUrl;
+process.env.OPENSCOUT_BROKER_SOCKET_PATH = brokerSocketPath;
 // Health is a cache read on its own thread: runtime work never delays it.
 const healthResponder = new BrokerHealthResponder({
   socketPath: brokerHealthSocketPath(brokerSocketPath),
@@ -3987,8 +3991,8 @@ async function probeExistingBroker() {
         ok?: boolean;
         nodeId?: string;
         meshId?: string;
-      }>(brokerUrl, "/health", { socketPath: brokerSocketPath }),
-      requestScoutBrokerJson<NodeDefinition>(brokerUrl, "/v1/node", { socketPath: brokerSocketPath }),
+      }>(brokerControlUrl, "/health", { socketPath: brokerSocketPath }),
+      requestScoutBrokerJson<NodeDefinition>(brokerControlUrl, "/v1/node", { socketPath: brokerSocketPath }),
     ]);
 
     if (!health.ok || !node.id) {

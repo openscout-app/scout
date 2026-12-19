@@ -55,13 +55,13 @@ function receiptTransportFailure(receipt: ScoutAskReceipt | null, baseUrl: () =>
 
 /**
  * Send one ask. `ask` must send the same command and requestId every time.
- * Only a connection-type failure that `canFallBack` accepts is retried; every
+ * Only a connection-type failure that `canRetry` accepts is retried; every
  * other outcome, such as a refusal from the runtime, returns at once.
  */
 export async function askRuntimeWithRetry(input: {
   readonly ask: () => Promise<ScoutAskReceipt>;
   readonly baseUrl: () => string;
-  readonly canFallBack: (trigger: unknown) => boolean;
+  readonly canRetry: (trigger: unknown) => boolean;
   readonly retry?: AskRuntimeRetryOptions;
   readonly onRetry?: () => void;
 }): Promise<AskRuntimeOutcome> {
@@ -82,7 +82,7 @@ export async function askRuntimeWithRetry(input: {
     }
     const trigger = failure ?? receiptTransportFailure(receipt, input.baseUrl);
     const outcome = { receipt, failure, trigger, attempts };
-    if (!trigger || !isBrokerTransientFailure(trigger) || !input.canFallBack(trigger)) return outcome;
+    if (!trigger || !isBrokerTransientFailure(trigger) || !input.canRetry(trigger)) return outcome;
 
     onlyAbsent &&= isRuntimeAbsentFailure(trigger);
     const delay = RETRY_DELAYS_MS[Math.min(attempts, RETRY_DELAYS_MS.length) - 1]!;

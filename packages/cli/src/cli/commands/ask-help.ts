@@ -41,7 +41,7 @@ export function renderAskCommandHelp(): string {
     "                        html, pdf or image file. Sandboxed: no file, process, network",
     "                        or imports. The file is read and sent with the ask",
     "  --request-id <id>     local retries only; remote sends always use a fresh message ID",
-    "  --no-direct-fallback  disable transparent direct local harness fallback when broker is down",
+    "  --no-direct-fallback  override OPENSCOUT_ALLOW_DIRECT_FALLBACK=1 (direct fallback is off by default)",
     "",
     "Remote A2A: use an HTTPS URL first or --to <url>. Use -- before a URL used as local prompt text.",
     "  Allowed: --as, --request-id, --prompt-file/--body-file, --reply-mode, --no-wait,",

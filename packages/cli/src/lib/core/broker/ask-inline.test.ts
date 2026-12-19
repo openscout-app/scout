@@ -116,7 +116,7 @@ describe("waitInlineForAskReceipt with real waitForScoutFlight", () => {
 
     const result = await waitInlineForAskReceipt({
       receipt: acceptedReceipt,
-      brokerUrl: "http://broker.test",
+      brokerUrl: "https://broker.test",
       timeoutSeconds: 2,
       waitForFlight: (baseUrl, flightId, options) => waitForScoutFlight(baseUrl, flightId, {
         ...options,
@@ -205,7 +205,7 @@ describe("waitInlineForAskReceipt with real waitForScoutFlight", () => {
 
     const result = await waitInlineForAskReceipt({
       receipt: acceptedReceipt,
-      brokerUrl: "http://broker.test",
+      brokerUrl: "https://broker.test",
       timeoutSeconds: 0.04,
       waitForFlight: (baseUrl, flightId, options) => waitForScoutFlight(baseUrl, flightId, {
         ...options,
@@ -253,7 +253,7 @@ describe("waitInlineForAskReceipt with real waitForScoutFlight", () => {
 
     const timedOut = await waitInlineForAskReceipt({
       receipt: acceptedReceipt,
-      brokerUrl: "http://broker.test",
+      brokerUrl: "https://broker.test",
       timeoutSeconds: 0.02,
       waitForFlight: (baseUrl, flightId, options) => waitForScoutFlight(baseUrl, flightId, {
         ...options,
@@ -290,7 +290,7 @@ describe("waitInlineForAskReceipt with real waitForScoutFlight", () => {
 
     const failed = await waitInlineForAskReceipt({
       receipt: acceptedReceipt,
-      brokerUrl: "http://broker.test",
+      brokerUrl: "https://broker.test",
       timeoutSeconds: 2,
       waitForFlight: (baseUrl, flightId, options) => waitForScoutFlight(baseUrl, flightId, {
         ...options,
@@ -323,7 +323,7 @@ describe("waitInlineForAskReceipt with real waitForScoutFlight", () => {
 
     const transport = await waitInlineForAskReceipt({
       receipt: acceptedReceipt,
-      brokerUrl: "http://broker.test",
+      brokerUrl: "https://broker.test",
       timeoutSeconds: 2,
       waitForFlight: (baseUrl, flightId, options) => waitForScoutFlight(baseUrl, flightId, {
         ...options,

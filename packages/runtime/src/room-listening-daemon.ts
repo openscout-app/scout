@@ -1,5 +1,7 @@
 // Must stay the first import: materializes OPENSCOUT_INSTANCE before any module reads paths/ports.
 import "./instance-bootstrap.js";
+import { deriveOpenScoutInstanceLayout } from "./instance.js";
+import { localBrokerFetch } from "./broker-transport.js";
 import { openControlPlaneSqliteDatabase } from "./sqlite-adapter.js";
 import { join } from "node:path";
 import { mkdir, chmod, writeFile, unlink } from "node:fs/promises";
@@ -22,7 +24,11 @@ const ownerLock = openControlPlaneSqliteDatabase(ownerLockPath, { create: true }
 await chmod(ownerLockPath, 0o600);
 ownerLock.exec("PRAGMA busy_timeout=0; BEGIN EXCLUSIVE;");
 await writeFile(lockPath, String(process.pid), { mode: 0o600 });
-const service = createRoomListeningService({ controlHome, brokerUrl: process.env.OPENSCOUT_BROKER_URL ?? resolveBrokerControlUrl() });
+const service = createRoomListeningService({
+  controlHome,
+  brokerUrl: process.env.OPENSCOUT_BROKER_URL ?? resolveBrokerControlUrl(),
+  fetcher: localBrokerFetch(process.env.OPENSCOUT_BROKER_SOCKET_PATH ?? deriveOpenScoutInstanceLayout().brokerSocketPath),
+});
 let ready = false, closing = false;
 const server = createRoomListeningHttpServer(service, () => ready);
 async function shutdown(code: number) {

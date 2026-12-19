@@ -38,7 +38,7 @@ function runtimeFixture(overrides: Partial<ObservedSessionInventory> = {}): Obse
     coverage: { kind: "cached_window", scope: "recent", truncated: false, links: { agents: "available", conversations: "unsupported", terminals: "unsupported" } }, ...overrides };
 }
 function runtimeDeps(value: ObservedSessionInventory) {
-  return sessionDiscoveryDependencies("http://web-must-not-be-read.invalid", { env: { OPENSCOUT_BROKER_URL: "http://localhost:43121" },
+  return sessionDiscoveryDependencies("http://web-must-not-be-read.invalid", { env: { OPENSCOUT_BROKER_URL: "http://localhost:43121", OPENSCOUT_BROKER_SOCKET_PATH: "/tmp/scout-test-broker.sock" },
     fetchImpl: Object.assign(async () => Response.json(value), { preconnect: () => undefined }), readNativeApp: async () => ({ threads: [], available: false, truncated: false }) });
 }
 
@@ -302,7 +302,7 @@ describe("Scoutbot read-only session tools", () => {
       paths.push(new URL(String(input)).pathname);
       return Response.json({ error: "forbidden" }, { status: 401 });
     }) as typeof fetch;
-    const deps = sessionDiscoveryDependencies("http://localhost:43120", { env: { OPENSCOUT_BROKER_URL: "http://localhost:43121" }, fetchImpl,
+    const deps = sessionDiscoveryDependencies("http://localhost:43120", { env: { OPENSCOUT_BROKER_URL: "http://localhost:43121", OPENSCOUT_BROKER_SOCKET_PATH: "/tmp/scout-test-broker.sock" }, fetchImpl,
       readNativeApp: async () => ({ threads: [], available: false, truncated: false }) });
     const inventory = await deps.readInventory();
     expect(inventory).toMatchObject({ sessions: [], terminals: [], runtime: null,
@@ -318,7 +318,7 @@ describe("Scoutbot read-only session tools", () => {
       expect(new Headers(init?.headers).get("cookie")).toBeNull();
       return Response.json(runtimeFixture());
     }) as typeof fetch;
-    await sessionDiscoveryDependencies("https://web-must-not-be-read.invalid", { env: { OPENSCOUT_BROKER_URL: "http://localhost:43121", OPENSCOUT_WEB_AUTH_TOKEN: "configured-token" }, fetchImpl,
+    await sessionDiscoveryDependencies("https://web-must-not-be-read.invalid", { env: { OPENSCOUT_BROKER_URL: "http://localhost:43121", OPENSCOUT_BROKER_SOCKET_PATH: "/tmp/scout-test-broker.sock", OPENSCOUT_WEB_AUTH_TOKEN: "configured-token" }, fetchImpl,
       readNativeApp: async () => ({ threads: [], available: false, truncated: false }) }).readInventory();
     expect(paths).toEqual(["/v1/observed-sessions"]);
   });
@@ -404,7 +404,7 @@ test("search missing or conflicting runtime identity never guesses a node or pic
   }
 });
 test("runtime refusal does not erase indexed hits or masquerade as no matches", async () => {
-  const factory = sessionDiscoveryDependencies("http://web.invalid", { env: { OPENSCOUT_BROKER_URL: "http://localhost:1" }, fetchImpl: Object.assign(async () => Response.json({ error: "forbidden" }, { status: 403 }), { preconnect: () => undefined }), readNativeApp: async () => ({ threads: [], available: false, truncated: false }) });
+  const factory = sessionDiscoveryDependencies("http://web.invalid", { env: { OPENSCOUT_BROKER_URL: "http://localhost:1", OPENSCOUT_BROKER_SOCKET_PATH: "/tmp/scout-test-broker.sock" }, fetchImpl: Object.assign(async () => Response.json({ error: "forbidden" }, { status: 403 }), { preconnect: () => undefined }), readNativeApp: async () => ({ threads: [], available: false, truncated: false }) });
   const client = await clientFor({ ...factory, openStore: dependencies().openStore });
   const reply = await client.callTool({ name: "session_search", arguments: { query: "build" } });
   expect(reply.structuredContent).toMatchObject({ inventoryStatus: "unavailable", runtimeError: { status: 403, code: "forbidden" }, results: [{ sessionId: "native-1", identity: null, nodeId: null, actions: [] }] });

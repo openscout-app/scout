@@ -1079,7 +1079,6 @@ describe("providers and query MCP tools", () => {
         OPENSCOUT_AGENT: "client-one",
         OPENSCOUT_SESSION_ID: "sess-one",
         OPENSCOUT_BROKER_URL: brokerOne.url.toString().replace(/\/$/, ""),
-        OPENSCOUT_BROKER_SOCKET_PATH: "/nonexistent/scout-test-one.sock",
       },
     });
     const serverTwo = shared.connect({
@@ -1091,7 +1090,6 @@ describe("providers and query MCP tools", () => {
         OPENSCOUT_AGENT: "client-two",
         OPENSCOUT_SESSION_ID: "sess-two",
         OPENSCOUT_BROKER_URL: brokerTwo.url.toString().replace(/\/$/, ""),
-        OPENSCOUT_BROKER_SOCKET_PATH: "/nonexistent/scout-test-two.sock",
       },
     });
 
@@ -2594,7 +2592,6 @@ describe("providers and query MCP tools", () => {
           OPENSCOUT_SESSION_ID: "sess-a",
           OPENSCOUT_AGENT: "caller-a",
           OPENSCOUT_BROKER_URL: slowLegacyUrl,
-          OPENSCOUT_BROKER_SOCKET_PATH: "/nonexistent/scout-slow-legacy.sock",
         },
         dependencies: {
           resolveBrokerUrl: () => slowLegacyUrl,

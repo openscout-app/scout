@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { describe, expect, test } from "bun:test";
 import { readAntigravitySessionRecords } from "@openscout/runtime";
 
+import { resolveScoutBrokerUrl } from "../../lib/core/broker/url.ts";
 import { handleAntigravityPermissionHook, handleClaudePermissionHook, resolvePermissionHookBrokerUrl } from "./permission-hook.ts";
 
 const hook = JSON.stringify({
@@ -617,8 +618,19 @@ describe("permission hook broker URL", () => {
     }
   });
 
-  test("keeps another instance's port on loopback", () => {
-    expect(resolvePermissionHookBrokerUrl({ OPENSCOUT_BROKER_URL: "https://192.168.18.22:24400" }, local)).toBe("http://127.0.0.1:24400");
+  test("agent replies use the local broker and leave explicit remote destinations alone", () => {
+    const here = "https://192.168.18.22:43110";
+    const agent = { OPENSCOUT_MANAGED_AGENT: "1", OPENSCOUT_BROKER_URL: here };
+    expect(resolveScoutBrokerUrl(agent, local)).toBe(local.controlUrl());
+    expect(resolveScoutBrokerUrl({ OPENSCOUT_CLIENT_INSTANCE: "prod", OPENSCOUT_BROKER_URL: here }, local)).toBe(local.controlUrl());
+    expect(resolveScoutBrokerUrl({ OPENSCOUT_BROKER_URL: here }, local)).toBe(here);
+    for (const url of ["https://192.0.2.40:43110", here + "/proxy", "https://other-host.local"]) {
+      expect(resolveScoutBrokerUrl({ ...agent, OPENSCOUT_BROKER_URL: url }, local)).toBe(url);
+    }
+  });
+
+  test("leaves another instance on its explicit HTTPS endpoint", () => {
+    expect(resolvePermissionHookBrokerUrl({ OPENSCOUT_BROKER_URL: "https://192.168.18.22:24400" }, local)).toBe("https://192.168.18.22:24400");
   });
 
   test("keeps an explicit loopback URL and a URL for another host", () => {

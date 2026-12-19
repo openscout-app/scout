@@ -233,7 +233,7 @@ async function withBrokerSocket(handler: (request: Request) => Response | Promis
   const server = Bun.serve({ unix: socket, fetch: handler });
   const output: string[] = [];
   // The https LAN address is unreachable here: only the socket can answer.
-  const env = { OPENSCOUT_BROKER_URL: "https://192.0.2.1:9", OPENSCOUT_BROKER_SOCKET_PATH: socket, OPENSCOUT_AGENT: "agent-b" };
+  const env = { OPENSCOUT_BROKER_URL: "http://127.0.0.1:9", OPENSCOUT_BROKER_SOCKET_PATH: socket, OPENSCOUT_AGENT: "agent-b" };
   try { await run(env, output); } finally { server.stop(true); rmSync(dir, { recursive: true, force: true }); }
 }
 
