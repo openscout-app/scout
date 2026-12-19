@@ -504,7 +504,6 @@ describe("scout-native browser profile process", () => {
   });
 
   test("names the app a Chrome binary belongs to", () => {
-    expect(chromeBundleIdFor("/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary")).toBe("com.google.Chrome.canary");
     expect(chromeBundleIdFor("/Applications/Chromium.app/Contents/MacOS/Chromium")).toBe("org.chromium.Chromium");
     expect(chromeBundleIdFor("/Applications/Brave Browser.app/Contents/MacOS/Brave Browser")).toBe("com.brave.Browser");
     expect(chromeBundleIdFor("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")).toBe("com.google.Chrome");
@@ -693,7 +692,6 @@ describe("two-mode normal-Chrome profile architecture & macOS com.google.Chrome 
       const plistFor = (bundleId: string) =>
         `<?xml version="1.0"?><plist version="1.0"><dict><key>CFBundleIdentifier</key><string>${bundleId}</string></dict></plist>`;
       const distinctPlists: Record<string, string> = {
-        "/Applications/Google Chrome Canary.app/Contents/Info.plist": plistFor("com.google.Chrome.canary"),
         "/Applications/Chromium.app/Contents/Info.plist": plistFor("org.chromium.Chromium"),
         "/Applications/Brave Browser.app/Contents/Info.plist": plistFor("com.brave.Browser"),
       };
@@ -702,7 +700,6 @@ describe("two-mode normal-Chrome profile architecture & macOS com.google.Chrome 
         throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
       };
       expect(isPersonalGoogleChromeBundle(personalChrome, "darwin")).toBe(true);
-      expect(isPersonalGoogleChromeBundle("/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary", "darwin", { readFileSync: readDistinctPlist })).toBe(false);
       expect(isPersonalGoogleChromeBundle("/Applications/Chromium.app/Contents/MacOS/Chromium", "darwin", { readFileSync: readDistinctPlist })).toBe(false);
       expect(isPersonalGoogleChromeBundle("/Applications/Brave Browser.app/Contents/MacOS/Brave Browser", "darwin", { readFileSync: readDistinctPlist })).toBe(false);
       expect(isPersonalGoogleChromeBundle(personalChrome, "linux")).toBe(false);
@@ -800,24 +797,38 @@ describe("two-mode normal-Chrome profile architecture & macOS com.google.Chrome 
     }
   });
 
+  test("the Scout profile only opens in regular Google Chrome on macOS", () => {
+    const stable = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
+    const other = "/Applications/Chromium.app/Contents/MacOS/Chromium";
+    const env = { CHROME_PATH: other, SCOUT_CHROME_BIN: other };
+    const platform = "darwin";
+    const exists = (p: string) => p === stable || p === other;
+    expect(DEFAULT_SCOUT_CHROME_PROFILE_DIRECTORY).toBe("Scout");
+    expect(resolveChromeBinary(other, { platform, exists, env })).toBe(stable);
+    expect(resolveChromeBinary(undefined, { platform, exists: (p) => p === other, env })).toBeNull();
+  });
+
+  test("managed discovery and overrides skip alternate Google Chrome channels even when renamed", () => {
+    const alias = "/Applications/Chromium.app/Contents/MacOS/Chromium";
+    const readFileSync = () =>
+      '<plist version="1.0"><dict><key>CFBundleIdentifier</key><string>com.google.Chrome.preview</string></dict></plist>';
+    const options = { platform: "darwin" as const, exists: (p: string) => p === alias, readFileSync, env: {} };
+    expect(resolveManagedChromeBinary(options).chromeBin).toBeNull();
+    expect(resolveManagedChromeBinary({ ...options, explicit: alias }).chromeBin).toBeNull();
+    expect(resolveManagedChromeBinary({ ...options, env: { CHROME_PATH: alias } }).chromeBin).toBeNull();
+  });
+
   test("prefers distinct non-personal Chromium bundles on macOS and ignores Chrome for Testing", () => {
     const personalChrome = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
-    const canary = "/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary";
     const brave = "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser";
     const chromeForTesting = "/Applications/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing";
     const xmlPlist = (bundleId: string) =>
       `<?xml version="1.0"?><plist version="1.0"><dict><key>CFBundleIdentifier</key><string>${bundleId}</string></dict></plist>`;
     const mockPlist = (p: string) => {
-      if (p === "/Applications/Google Chrome Canary.app/Contents/Info.plist") return xmlPlist("com.google.Chrome.canary");
       if (p === "/Applications/Brave Browser.app/Contents/Info.plist") return xmlPlist("com.brave.Browser");
       if (p === "/Applications/Google Chrome.app/Contents/Info.plist") return xmlPlist("com.google.Chrome");
       throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
     };
-
-    const withCanary = (p: string) => p === personalChrome || p === canary || p === chromeForTesting;
-    expect(resolveManagedChromeBinary({ platform: "darwin", exists: withCanary, readFileSync: mockPlist, env: {} })).toEqual({
-      chromeBin: canary,
-    });
 
     const withBraveOnly = (p: string) => p === personalChrome || p === brave || p === chromeForTesting;
     expect(resolveManagedChromeBinary({ platform: "darwin", exists: withBraveOnly, readFileSync: mockPlist, env: {} })).toEqual({

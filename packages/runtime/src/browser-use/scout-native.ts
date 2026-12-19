@@ -189,7 +189,6 @@ class CdpSession {
 const MACOS_PERSONAL_CHROME_BIN = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
 
 const MACOS_DISTINCT_CHROMIUM_BINS = [
-  "/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary",
   "/Applications/Chromium.app/Contents/MacOS/Chromium",
   "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
 ] as const;
@@ -998,9 +997,8 @@ export function scoutProfileNotPairedMessage(profileDirectory: string = DEFAULT_
 }
 
 /**
- * Resolves the user's installed normal Chrome/Chromium binary (used for normal
- * Chrome `--profile-directory` handoffs). Never discovers or downloads Chrome
- * for Testing, Puppeteer, or Playwright browser binaries.
+ * On macOS the Scout profile lives inside normal Google Chrome. A managed
+ * browser has a different profile store, even with the same directory name.
  */
 export function resolveChromeBinary(
   explicit?: string,
@@ -1017,15 +1015,23 @@ export function resolveChromeBinary(
     explicit,
     env.SCOUT_CHROME_BIN,
     env.CHROME_PATH,
-    ...(platform === "darwin"
-      ? [MACOS_PERSONAL_CHROME_BIN, ...MACOS_DISTINCT_CHROMIUM_BINS]
-      : [...LINUX_CHROMIUM_BINS]),
+    ...(platform === "darwin" ? [MACOS_PERSONAL_CHROME_BIN] : LINUX_CHROMIUM_BINS),
   ].filter((candidate): candidate is string => Boolean(candidate));
 
   for (const candidate of candidates) {
-    if (exists(candidate)) return candidate;
+    if (!exists(candidate)) continue;
+    if (platform !== "darwin") return candidate;
+    const binary = canonicalizePathPreservingCase(candidate);
+    const info = readEnclosingAppBundleInfo(binary);
+    if (info.bundleId?.toLowerCase() === "com.google.chrome") return binary;
+    if (!info.plistPresent && binary === MACOS_PERSONAL_CHROME_BIN) return binary;
   }
   return null;
+}
+
+// A renamed or explicitly configured alternate channel still owns a separate profile store.
+function isAlternateChromeChannel(identity: MacOsAppBundleIdentity): boolean {
+  return "bundleId" in identity && identity.bundleId.toLowerCase().startsWith("com.google.chrome.");
 }
 
 export type ManagedChromeBinaryResolution = {
@@ -1037,8 +1043,7 @@ export type ManagedChromeBinaryResolution = {
 /**
  * Resolves a Chromium binary that is safe to launch with an isolated foreign
  * `--user-data-dir` for managed CDP. On macOS, skips personal `Google Chrome.app`
- * (`com.google.Chrome`) in favor of distinct installed Chromium bundles
- * (Canary, Chromium, Brave) and refuses personal Chrome unless explicitly opted in.
+ * (`com.google.Chrome`) in favor of distinct installed Chromium bundles.
  * Never discovers Chrome for Testing, Puppeteer, or Playwright binaries.
  */
 export function resolveManagedChromeBinary(options: {
@@ -1070,6 +1075,9 @@ export function resolveManagedChromeBinary(options: {
         reason: unknownAppBundleError(canonicalCandidate, identity.reason),
       };
     }
+    if (isAlternateChromeChannel(identity)) {
+      return { chromeBin: null, reason: "Use the Scout profile in regular Google Chrome." };
+    }
     if (identity.state === "verified_personal" && !allowForeign) {
       return {
         chromeBin: null,
@@ -1085,6 +1093,7 @@ export function resolveManagedChromeBinary(options: {
       if (!exists(candidate)) continue;
       const canonicalCandidate = canonicalizePathPreservingCase(candidate, options.realpath ?? realpathSync);
       const identity = classifyMacOsAppBundle(canonicalCandidate, platform, bundleCheckOpts);
+      if (isAlternateChromeChannel(identity)) continue;
       if (identity.state === "verified_distinct") {
         return { chromeBin: canonicalCandidate };
       }
@@ -1101,7 +1110,7 @@ export function resolveManagedChromeBinary(options: {
           reason: unknownAppBundleError(MACOS_PERSONAL_CHROME_BIN, identity.reason),
         };
       }
-      if (allowForeign && identity.state === "verified_personal") {
+      if (allowForeign && identity.state === "verified_personal" && !isAlternateChromeChannel(identity)) {
         return { chromeBin: MACOS_PERSONAL_CHROME_BIN };
       }
       return {
@@ -1492,7 +1501,6 @@ export async function readDevToolsActivePortInfo(
 
 /** The macOS app a Chrome binary belongs to, by bundle id: what a lease names to move its windows. */
 export function chromeBundleIdFor(chromeBin: string): string {
-  if (chromeBin.includes("Google Chrome Canary.app")) return "com.google.Chrome.canary";
   if (chromeBin.includes("Chromium.app")) return "org.chromium.Chromium";
   if (chromeBin.includes("Brave Browser.app")) return "com.brave.Browser";
   return "com.google.Chrome";
