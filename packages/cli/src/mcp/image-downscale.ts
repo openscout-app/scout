@@ -44,18 +44,6 @@ function bunImageConstructor(): BunImageConstructor | null {
   return typeof bun?.Image === "function" ? (bun.Image as BunImageConstructor) : null;
 }
 
-/** Read an encoded image's pixel size, or null when it cannot be read here. */
-export async function readImageSize(source: Uint8Array): Promise<{ width: number; height: number } | null> {
-  const BunImage = bunImageConstructor();
-  if (!BunImage) return null;
-  try {
-    const { width, height } = await new BunImage(source).metadata();
-    return width > 0 && height > 0 ? { width, height } : null;
-  } catch {
-    return null;
-  }
-}
-
 export async function downscaleImageToJpeg(
   source: Uint8Array,
   maxBytes: number,
