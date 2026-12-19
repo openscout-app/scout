@@ -359,6 +359,66 @@ describe("Browser Use virtual agent space & supervision", () => {
     expect(notes.length).toBeGreaterThanOrEqual(2);
   });
 
+  test("keeps an idle fallback lease while the operator has the screen", async () => {
+    let clock = 1_000_000;
+    let paused = "true";
+    let statusDelay = 0;
+    const { client, calls } = makeFakeComputerClient();
+    const supervision = createComputerBrowserSupervision({
+      client: { ...client, layerStatus: async () => {
+        clock += statusDelay;
+        return { active: true, handoff: { paused } };
+      } },
+      idleMs: 60_000,
+      now: () => clock,
+    });
+    const open = (driverId: string) =>
+      supervision.prepare({ action: "open", url: "http://127.0.0.1:43122", driverId, screen: "agent" }, "scout-native");
+    const released = () => calls.filter((c) => c.method === "driveRelease").length;
+
+    await open("first");
+    clock += 61_000;
+    await open("second");
+    expect(released()).toBe(0);
+    paused = "false";
+    clock += 61_000;
+    await open("second");
+    expect(released()).toBe(2);
+    paused = "true";
+    clock += 599_000;
+    statusDelay = 1_000;
+    await open("second");
+    expect(released()).toBe(3);
+    expect(calls.filter(c => c.method === "driveRelease").at(-1)?.args).toMatchObject({ summary: "max_ttl_reached" });
+  });
+
+  test("an idle status reply cannot release a fallback lease used while it was in flight", async () => {
+    let clock = 1_000_000;
+    const { client, calls } = makeFakeComputerClient();
+    const checking = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    const supervision = createComputerBrowserSupervision({
+      client: { ...client, layerStatus: async () => {
+        checking.resolve();
+        await resume.promise;
+        return { active: true, handoff: { paused: "false" } };
+      } },
+      idleMs: 60_000,
+      now: () => clock,
+    });
+    const open = (driverId: string, screen: "live" | "agent") =>
+      supervision.prepare({ action: "open", url: "http://127.0.0.1:43122", driverId, screen }, "scout-native");
+    await open("first", "agent");
+    clock += 61_000;
+    const sweep = open("second", "agent");
+    await checking.promise;
+    const renewed = await open("first", "live");
+    resume.resolve();
+    await sweep;
+    expect(renewed.supervision.active).toBe(true);
+    expect(calls.some(c => c.method === "driveRelease")).toBe(false);
+  });
+
   test("rolls back fallback driveBegin when layerOpen fails instead of leaking a lease", async () => {
     const { client, calls } = makeFakeComputerClient();
     client.layerOpen = async (args) => {

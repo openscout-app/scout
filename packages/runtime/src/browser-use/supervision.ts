@@ -226,12 +226,28 @@ export function createComputerBrowserSupervision(
   }
 
   async function sweepLocalLeases(): Promise<void> {
-    const at = now();
     for (const held of [...heldByKey.values()]) {
+      if (heldByKey.get(held.key) !== held) continue;
+      const at = now();
       if (at >= held.maxExpiresAt) {
         await releaseLocalEntry(held, "done", "max_ttl_reached");
       } else if (at - held.lastActivityAt >= idleMs) {
-        await releaseLocalEntry(held, "done", "idle_timeout");
+        // A paused screen is in the operator's hands, so the agent's silence means nothing.
+        const idleSince = held.lastActivityAt;
+        const status = held.screenId
+          ? await getClient().layerStatus({ leaseId: held.leaseId, screenId: held.screenId }).catch(() => null)
+          : null;
+        if (heldByKey.get(held.key) !== held) continue;
+        const checkedAt = now();
+        if (checkedAt >= held.maxExpiresAt) {
+          await releaseLocalEntry(held, "done", "max_ttl_reached");
+        } else if (held.lastActivityAt !== idleSince) {
+          continue;
+        } else if (status?.active && status.handoff?.paused === "true") {
+          held.lastActivityAt = checkedAt;
+        } else {
+          await releaseLocalEntry(held, "done", "idle_timeout");
+        }
       }
     }
   }

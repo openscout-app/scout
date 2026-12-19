@@ -1801,6 +1801,49 @@ export function createHostAgentComputer(deps: HostAgentComputerDeps = {}): HostA
     secrets.delete(entry.leaseId);
   }
 
+  /**
+   * The operator has the screen while it is paused: they took control of it, or
+   * stopped the agent to look. The agent cannot act then, so its silence does
+   * not mean the browser is done. An agent that cannot say is not paused.
+   */
+  async function operatorHasBrowserScreen(entry: HeldBrowserLease): Promise<boolean> {
+    const heldEntry = held.get(entry.leaseId);
+    if (!heldEntry || !entry.screenId) return false;
+    const remaining = entry.maxExpiresAt - browserLeaseNow();
+    if (remaining <= 0) return false;
+    const reply = await call!("screen.status", {
+      leaseId: entry.leaseId,
+      leaseSecret: heldEntry.secret,
+      screenId: entry.screenId,
+    }, { timeoutMs: Math.min(3_000, remaining) }).catch(() => null);
+    return reply?.ok === true && reply.result?.paused === "true";
+  }
+
+  /** Close an expired lease, unless it is only idle and the operator has its screen. The maximum always holds. */
+  async function expireBrowserLease(entry: HeldBrowserLease): Promise<void> {
+    if (browserLeases.get(entry.key) !== entry) return;
+    const at = browserLeaseNow();
+    if (at < entry.maxExpiresAt) {
+      const idleSince = entry.lastActivityAt;
+      if (at - idleSince < browserLeaseIdleMs) {
+        scheduleBrowserLeaseTimer(entry);
+        return;
+      }
+      const operatorHasIt = await operatorHasBrowserScreen(entry);
+      // The lease may have ended, been used or hit its limit while we asked.
+      if (browserLeases.get(entry.key) !== entry) return;
+      const checkedAt = browserLeaseNow();
+      if (checkedAt < entry.maxExpiresAt && entry.lastActivityAt !== idleSince) return;
+      if (checkedAt < entry.maxExpiresAt && operatorHasIt) {
+        // Handing back starts a fresh idle window, so the agent has time to resume.
+        entry.lastActivityAt = checkedAt;
+        scheduleBrowserLeaseTimer(entry);
+        return;
+      }
+    }
+    await teardownBrowserLease(entry, "done", browserLeaseNow() >= entry.maxExpiresAt ? "max_ttl_reached" : "idle_timeout");
+  }
+
   function scheduleBrowserLeaseTimer(entry: HeldBrowserLease): void {
     if (entry.timer) {
       clearTimeout(entry.timer);
@@ -1810,10 +1853,9 @@ export function createHostAgentComputer(deps: HostAgentComputerDeps = {}): HostA
     const idleAt = entry.lastActivityAt + browserLeaseIdleMs;
     const deadline = Math.min(entry.maxExpiresAt, idleAt);
     const delay = Math.max(10, deadline - at);
-    const summary = entry.maxExpiresAt <= idleAt ? "max_ttl_reached" : "idle_timeout";
     const timer = setTimeout(() => {
       if (browserLeases.get(entry.key) !== entry) return;
-      void teardownBrowserLease(entry, "done", summary);
+      void expireBrowserLease(entry);
     }, delay);
     timer.unref?.();
     entry.timer = timer;
@@ -1821,22 +1863,16 @@ export function createHostAgentComputer(deps: HostAgentComputerDeps = {}): HostA
 
   async function sweepBrowserLeases(): Promise<void> {
     const at = browserLeaseNow();
-    const expired: Array<{ entry: HeldBrowserLease; summary: string }> = [];
+    const expired: HeldBrowserLease[] = [];
     for (const entry of browserLeases.values()) {
       if (!held.has(entry.leaseId)) {
         if (entry.timer) clearTimeout(entry.timer);
         browserLeases.delete(entry.key);
         continue;
       }
-      if (at >= entry.maxExpiresAt) {
-        expired.push({ entry, summary: "max_ttl_reached" });
-      } else if (at - entry.lastActivityAt >= browserLeaseIdleMs) {
-        expired.push({ entry, summary: "idle_timeout" });
-      }
+      if (at >= entry.maxExpiresAt || at - entry.lastActivityAt >= browserLeaseIdleMs) expired.push(entry);
     }
-    for (const { entry, summary } of expired) {
-      await teardownBrowserLease(entry, "done", summary);
-    }
+    for (const entry of expired) await expireBrowserLease(entry);
   }
 
   async function reconcileBrowserLeasesWithAgent(): Promise<void> {
