@@ -11,6 +11,10 @@ export const QUIET_PROCESS_FILES = [
   "src/cli/extension-numeric-spike.test.ts",
 ] as const;
 
+// Four workers finish the main batch in a fraction of the serial time. More add
+// little and load the host enough to slow timing-sensitive tests.
+export const SOURCE_TEST_WORKERS = 4;
+
 export function sourceTestFiles(root: string): string[] {
   const files: string[] = [];
   const visit = (directory: string) => {
@@ -33,7 +37,7 @@ if (import.meta.main) {
   const root = resolve(import.meta.dir, "..");
   for (const files of sourceTestPlan(sourceTestFiles(root))) {
     console.log(JSON.stringify({event:"cli-unit-process",files,version:Bun.version,revision:Bun.revision}));
-    const child = Bun.spawn([process.execPath, "test", "--isolate", ...files.map(file => `./${file}`)], {
+    const child = Bun.spawn([process.execPath, "test", files.length > 1 ? `--parallel=${SOURCE_TEST_WORKERS}` : "--isolate", ...files.map(file => `./${file}`)], {
       cwd: root, stdin: "inherit", stdout: "inherit", stderr: "inherit",
     });
     const code = await child.exited;
