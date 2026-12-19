@@ -44,7 +44,7 @@ const ANSI_OSC = /\x1B\][^\x07]*(?:\x07|\x1B\\)/gu;
 const FOOTER = /\b(?:Esc to cancel|to cancel)\b/i;
 const PROCEED = /\b(?:Do you want to proceed\?|Proceed\?(?:\s*\([^)]*\))?)/i;
 const PERMISSION_RULE = /\bPermission rule\s+(.+?)\s+requires confirmation/i;
-const REQUIRES_APPROVAL = /^\s*(?:This command requires approval|Confirm the command is safe to run outside of the sandbox|(?:This command (?:is |was )?)?flagged as potentially unsafe|(?:A variable in )?this command can['’]t be checked before it runs|Command contains .+ that can['’]t be checked|(?:Command\s+)?parser aborted(?:\s*\([^)]*\))?)[.!]?\s*$/i;
+const REQUIRES_APPROVAL = /^\s*(?:This command requires approval|Confirm the command is safe to run outside of the sandbox|(?:This command (?:is |was )?)?flagged as potentially unsafe|(?:[A-Za-z][A-Za-z0-9 ,/'’-]{0,120}\s+in\s+)?this command can['’]t be checked before it runs|Command contains .+ that can['’]t be checked(?: before it runs)?|(?:Command\s+)?parser aborted(?:\s*\([^)]*\))?)[.!]?\s*$/i;
 const HOLD = /\bauto mode held this action\b/i;
 const PLAN_PROMPT = /\bYes, and use auto mode\b|\bNo, keep planning\b/i;
 const POST_PROMPT_ACTIVITY = /(?:^|\n)\s*(?:⏺|●)\s+(?:Bash|Edit|Glob|Grep|Read|Search|Task|Update|WebFetch|WebSearch|Write)\b/imu;
@@ -138,16 +138,7 @@ export function parseContinuationDialog(paneBody: string): ContinuationDialog {
     lines,
     (line, index) => index > noticeFloor && index < proceedIndex && PERMISSION_RULE.test(line),
   );
-  const approvalIndex = findLastIndex(
-    lines,
-    (line, index) => index > noticeFloor
-      && index < proceedIndex
-      && REQUIRES_APPROVAL.test(line)
-      && lines.slice(index + 1, proceedIndex).every((after) => {
-        const trimmed = after.trim();
-        return !trimmed || isDialogNoticeLine(trimmed);
-      }),
-  );
+  const approvalIndex = findTrailingApprovalNoticeStart(lines, noticeFloor, proceedIndex);
   const rule = permissionIndex >= 0
     ? lines[permissionIndex]?.match(PERMISSION_RULE)?.[1]?.trim() ?? null
     : null;
@@ -247,7 +238,7 @@ function commandNear(
         }
         if (fenceIndexes.length === 2) {
           const afterClose = rawBlock.slice(fenceIndexes[1]! + 1);
-          const trailingOnlyNotices = afterClose.every((line) => isDialogNoticeLine(line));
+          const trailingOnlyNotices = stripTrailingDialogNotices(afterClose).length === 0;
           if (trailingOnlyNotices) {
             const rawInner = rawBlock.slice(fenceIndexes[0]! + 1, fenceIndexes[1]!);
             const inner = stripUniformBoxGutter(rawInner);
@@ -264,10 +255,7 @@ function commandNear(
       }
       // Outside a fence, strip dialog notices only from the trailing edge so
       // literal notice prose embedded inside a multiline command is preserved.
-      const block = [...rawBlock];
-      while (block.length > 0 && isDialogNoticeLine(block[block.length - 1]!)) {
-        block.pop();
-      }
+      const block = stripTrailingDialogNotices(rawBlock);
       if (block.length > 0) {
         const full = block.join("\n");
         return {
@@ -278,10 +266,12 @@ function commandNear(
       }
     }
   }
-  const previous = lines
-    .slice(Math.max(minIndex + 1, around - 6), around)
-    .map((line) => line.trim())
-    .filter(Boolean)
+  const previous = stripTrailingDialogNotices(
+    lines
+      .slice(Math.max(minIndex + 1, around - 6), around)
+      .map((line) => line.trim())
+      .filter(Boolean),
+  )
     .filter((line) => !isDialogNoticeLine(line) && !COMMAND_FENCE_RULE.test(line))
     .map((line) => line.replace(/^[│┃]\s*/u, "").trim())
     .filter(Boolean)
@@ -334,6 +324,83 @@ function findLastIndex(
 
 function isDialogNoticeLine(line: string): boolean {
   return /^\/permissions\b/i.test(line) || REQUIRES_APPROVAL.test(line);
+}
+
+/**
+ * Strips single-line or terminal-wrapped (2–3 line) Claude dialog notice lines
+ * from the trailing edge of `trimmedLines` without touching command content above.
+ */
+function stripTrailingDialogNotices(trimmedLines: readonly string[]): string[] {
+  let end = trimmedLines.length;
+  while (end > 0) {
+    if (isDialogNoticeLine(trimmedLines[end - 1]!)) {
+      end -= 1;
+      continue;
+    }
+    let matchedSpan = 0;
+    for (const span of [2, 3]) {
+      if (end < span) continue;
+      const slice = trimmedLines.slice(end - span, end);
+      if (slice.some((line) => COMMAND_FENCE_RULE.test(line) || COMMAND_HEADER.test(line))) continue;
+      if (REQUIRES_APPROVAL.test(slice.join(" "))) {
+        matchedSpan = span;
+        break;
+      }
+    }
+    if (matchedSpan > 0) {
+      end -= matchedSpan;
+      continue;
+    }
+    break;
+  }
+  return trimmedLines.slice(0, end);
+}
+
+/**
+ * Finds the earliest line index (strictly after `noticeFloor`, before `proceedIndex`)
+ * of a trailing single-line or wrapped `REQUIRES_APPROVAL` notice block.
+ */
+function findTrailingApprovalNoticeStart(
+  lines: readonly string[],
+  noticeFloor: number,
+  proceedIndex: number,
+): number {
+  const entries: Array<{ index: number; text: string }> = [];
+  for (let i = noticeFloor + 1; i < proceedIndex; i += 1) {
+    const trimmed = lines[i]?.trim() ?? "";
+    if (trimmed) entries.push({ index: i, text: trimmed });
+  }
+  let end = entries.length;
+  let approvalStart = -1;
+  while (end > 0) {
+    const last = entries[end - 1]!;
+    if (REQUIRES_APPROVAL.test(last.text)) {
+      approvalStart = last.index;
+      end -= 1;
+      continue;
+    }
+    if (isDialogNoticeLine(last.text)) {
+      end -= 1;
+      continue;
+    }
+    let matchedSpan = 0;
+    for (const span of [2, 3]) {
+      if (end < span) continue;
+      const slice = entries.slice(end - span, end);
+      if (slice.some((entry) => COMMAND_FENCE_RULE.test(entry.text) || COMMAND_HEADER.test(entry.text))) continue;
+      if (REQUIRES_APPROVAL.test(slice.map((entry) => entry.text).join(" "))) {
+        matchedSpan = span;
+        break;
+      }
+    }
+    if (matchedSpan > 0) {
+      approvalStart = entries[end - matchedSpan]!.index;
+      end -= matchedSpan;
+      continue;
+    }
+    break;
+  }
+  return approvalStart;
 }
 
 function findClosingFence(lines: readonly string[], start: number, end: number): number {

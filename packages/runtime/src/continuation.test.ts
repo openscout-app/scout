@@ -244,6 +244,78 @@ describe("parseContinuationDialog", () => {
     expect(parsedScrolled.command).not.toContain("╌");
     expect(parsedScrolled.options.map((o) => o.kind)).toEqual(["allow", "deny"]);
   });
+
+  test("strips Claude's backslash/line-break safety warning below the command so the real command is parsed", () => {
+    const fencedBackslash = [
+      " Bash command",
+      " Run command with escaped space",
+      "╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌",
+      " │ ls ~/Library/Application\\ Support/Scout",
+      "╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌",
+      "",
+      " A backslash before a space or line break in this command can't be checked before it runs",
+      "",
+      " Do you want to proceed?",
+      " ❯ 1. Yes",
+      "   2. Yes, and don't ask again for this session",
+      "   3. No",
+      "",
+      " Esc to cancel · Tab to amend",
+    ].join("\n");
+    const parsedFenced = parseContinuationDialog(fencedBackslash);
+    expect(parsedFenced.live).toBe(true);
+    expect(parsedFenced.kind).toBe("permission");
+    expect(parsedFenced.action).toBe("bash");
+    expect(parsedFenced.command).toBe("ls ~/Library/Application\\ Support/Scout");
+    expect(parsedFenced.commandExact).toBe(true);
+    expect(parsedFenced.options.map((o) => o.kind)).toEqual(["allow", "allow_always", "deny"]);
+
+    const unfencedBackslash = [
+      " Bash command",
+      "   git log --oneline \\",
+      "     -n 5",
+      "   A backslash before a space or line break in this command can't be checked before it runs",
+      "",
+      " Do you want to proceed?",
+      " ❯ 1. Yes",
+      "   2. Yes, and don't ask again",
+      "   3. No",
+      " Esc to cancel · Tab to amend",
+    ].join("\n");
+    const parsedUnfenced = parseContinuationDialog(unfencedBackslash);
+    expect(parsedUnfenced.live).toBe(true);
+    expect(parsedUnfenced.kind).toBe("permission");
+    expect(parsedUnfenced.action).toBe("bash");
+    expect(parsedUnfenced.command).toBe("git log --oneline \\ -n 5");
+    expect(parsedUnfenced.command).not.toContain("can't be checked");
+    expect(parsedUnfenced.options.map((o) => o.kind)).toEqual(["allow", "allow_always", "deny"]);
+
+    // 80-column narrow pane wraps the 88-char backslash warning onto two lines.
+    const wrappedBackslash = [
+      " Bash command",
+      " Run command with escaped space",
+      "╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌",
+      " │ ls ~/Library/Application\\ Support/Scout",
+      "╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌",
+      "",
+      " A backslash before a space or line break in this command can't be checked",
+      " before it runs",
+      "",
+      " Do you want to proceed?",
+      " ❯ 1. Yes",
+      "   2. Yes, and don't ask again for this session",
+      "   3. No",
+      "",
+      " Esc to cancel · Tab to amend",
+    ].join("\n");
+    const parsedWrapped = parseContinuationDialog(wrappedBackslash);
+    expect(parsedWrapped.live).toBe(true);
+    expect(parsedWrapped.kind).toBe("permission");
+    expect(parsedWrapped.action).toBe("bash");
+    expect(parsedWrapped.command).toBe("ls ~/Library/Application\\ Support/Scout");
+    expect(parsedWrapped.commandExact).toBe(true);
+    expect(parsedWrapped.options.map((o) => o.kind)).toEqual(["allow", "allow_always", "deny"]);
+  });
 });
 
 describe("classifyContinuationRisk", () => {
