@@ -8756,7 +8756,9 @@ export function createScoutMcpServer(options: {
       inputSchema: z.object({
         on: z.string().trim().min(1).max(256).optional().describe("Mesh host name/node id (mutually exclusive with allHosts)."),
         allHosts: z.boolean().optional().describe("Scan all visible mesh hosts live (mutually exclusive with on)."),
-        project: z.string().trim().min(1).max(4096).optional().describe("Repo path or basename filter."),
+        project: z.string().trim().min(1).max(4096).optional().describe("Repo path, basename, or cross-repo touched worktree filter."),
+        query: z.string().trim().min(1).max(300).optional().describe("Filter and rank by topic, file path, turn milestone, or agent/subagent attribution."),
+        model: z.string().trim().min(1).max(96).optional().describe("Filter by recorded model substring (e.g. 'astra', 'opus')."),
         activeOnly: z.boolean().optional().describe("Only active or blocked sessions."),
         since: z.string().trim().min(2).max(32).optional().describe("Recency window, e.g. '30m', '2h' (default), '24h', '7d'."),
         all: z.boolean().optional().describe("Disable recency window (return historical up to limit)."),
@@ -8771,7 +8773,7 @@ export function createScoutMcpServer(options: {
       },
       _meta: SCOUT_RADAR_TOOL_META,
     },
-    async ({ on, allHosts, project, activeOnly, since, all, limit }) => {
+    async ({ on, allHosts, project, query, model, activeOnly, since, all, limit }) => {
       if (allHosts && on !== undefined) {
         throw new Error("allHosts cannot be combined with on");
       }
@@ -8785,6 +8787,8 @@ export function createScoutMcpServer(options: {
       if (allHosts) {
         const fleet = await (deps.readSessionFleetRadar ?? ((input) => readObservedSessionFleetRadar({ env }, input)))({
           ...(resolvedProject !== undefined ? { project: resolvedProject } : {}),
+          ...(query !== undefined ? { query } : {}),
+          ...(model !== undefined ? { model } : {}),
           ...(activeOnly !== undefined ? { activeOnly } : {}),
           ...(all ? { all: true } : {}),
           ...(maxAgeSeconds !== undefined ? { maxAgeSeconds } : {}),
@@ -8798,6 +8802,8 @@ export function createScoutMcpServer(options: {
       const radar = await (deps.readSessionRadar ?? ((input) => readObservedSessionRadar({ env }, input)))({
         ...(on !== undefined ? { on } : {}),
         ...(resolvedProject !== undefined ? { project: resolvedProject } : {}),
+        ...(query !== undefined ? { query } : {}),
+        ...(model !== undefined ? { model } : {}),
         ...(activeOnly !== undefined ? { activeOnly } : {}),
         ...(all ? { all: true } : {}),
         ...(maxAgeSeconds !== undefined ? { maxAgeSeconds } : {}),

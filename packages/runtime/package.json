@@ -547,6 +547,12 @@
       "import": "./dist/knowledge/index.js",
       "default": "./dist/knowledge/index.js"
     },
+    "./attribution": {
+      "bun": "./src/attribution/index.ts",
+      "types": "./dist/attribution/index.d.ts",
+      "import": "./dist/attribution/index.js",
+      "default": "./dist/attribution/index.js"
+    },
     "./memory": {
       "bun": "./src/memory/index.ts",
       "types": "./dist/memory/index.d.ts",

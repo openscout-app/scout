@@ -1156,4 +1156,63 @@ describe("createSessionRadarRead and HTTP router mounts", () => {
     const row = radar.sessions.find((s) => s.identity.nativeSessionId === "codex-model-1");
     expect(row?.model).toBe("gpt-6.3-astra");
   });
+
+  test("radar supports query and model filters, cross-repo touched worktrees, and populates SessionAttributionStore", async () => {
+    const { SessionAttributionStore, resolveLiveAttributionRoute } = await import("./attribution/index.js");
+    const attrStore = new SessionAttributionStore(join(root, "radar-attr.sqlite"));
+    try {
+      const siblingWorktree = join(root, "dev", "openscout-app", "scout-platform-rune-launch");
+      const astraPath = writeJsonl([
+        { type: "session_meta", payload: { id: "astra-rune-1", cwd: join(root, "dev", "talkie-rune") }, timestamp: "2026-06-15T12:00:00Z" },
+        { type: "turn_context", payload: { model: "gpt-6.3-astra", cwd: join(root, "dev", "talkie-rune") }, timestamp: "2026-06-15T12:00:01Z" },
+        { type: "event_msg", payload: { type: "user_message", message: "Compare Rune vs Electron startup" }, timestamp: "2026-06-15T12:00:02Z" },
+        {
+          type: "response_item",
+          payload: {
+            type: "custom_tool_call",
+            name: "apply_patch",
+            call_id: "p1",
+            input: `*** Begin Patch\n*** Update File: ${siblingWorktree}/apps/electron/build/desktop-runtime.ts\n@@\n*** End Patch`,
+          },
+          timestamp: "2026-06-15T12:00:03Z",
+        },
+        { type: "event_msg", payload: { type: "agent_message", message: "Rune showed its window in 0.76s vs 2.22s for Electron." }, timestamp: "2026-06-15T12:00:04Z" },
+      ]);
+      const opusPath = writeJsonl([
+        { type: "user", cwd: join(root, "dev", "blog"), session_id: "opus-blog-1", timestamp: "2026-06-15T12:00:00Z", message: { role: "user", content: "Edit blog header" } },
+        { type: "assistant", session_id: "opus-blog-1", timestamp: "2026-06-15T12:00:05Z", message: { role: "assistant", model: "claude-opus-5-5", content: [{ type: "text", text: "Updated blog header spacing." }] } },
+      ]);
+      const radarRead = createSessionRadarRead({
+        nodeId: "node-1",
+        now: () => BASE_NOW_MS,
+        readEndpoints: () => ({}),
+        readCache: () => makeCache([
+          transcriptEntry({ source: "codex", sessionId: "astra-rune-1", transcriptPath: astraPath, cwd: join(root, "dev", "talkie-rune"), mtimeMs: BASE_NOW_MS }),
+          transcriptEntry({ source: "claude", sessionId: "opus-blog-1", transcriptPath: opusPath, cwd: join(root, "dev", "blog"), mtimeMs: BASE_NOW_MS }),
+        ]),
+        readWorkspaceFootprint: async (cwd) => ({
+          ...STUB_WORKSPACE,
+          repoRoot: cwd,
+          repoName: cwd?.endsWith("talkie-rune") ? "talkie-rune" : "blog",
+          branch: cwd?.endsWith("talkie-rune") ? "experiment/rune" : "main",
+        }),
+        attributionStore: attrStore,
+      });
+
+      const byQuery = (await radarRead(new URL("http://local/v1/observed-sessions/radar?query=rune+electron+astra"))).body as ObservedSessionRadar;
+      expect(byQuery.sessions.map((s) => s.identity.nativeSessionId)).toEqual(["astra-rune-1"]);
+
+      const byModel = (await radarRead(new URL("http://local/v1/observed-sessions/radar?model=opus"))).body as ObservedSessionRadar;
+      expect(byModel.sessions.map((s) => s.identity.nativeSessionId)).toEqual(["opus-blog-1"]);
+
+      const byCrossRepo = (await radarRead(new URL("http://local/v1/observed-sessions/radar?project=scout-platform-rune-launch"))).body as ObservedSessionRadar;
+      expect(byCrossRepo.sessions.map((s) => s.identity.nativeSessionId)).toEqual(["astra-rune-1"]);
+
+      const routed = resolveLiveAttributionRoute("desktop-runtime astra", { now: BASE_NOW_MS }, attrStore);
+      expect(routed?.result.outcome).toBe("resolved");
+      expect(routed?.hits[0]?.record.nativeSessionId).toBe("astra-rune-1");
+    } finally {
+      attrStore.close();
+    }
+  });
 });

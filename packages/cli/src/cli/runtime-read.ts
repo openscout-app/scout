@@ -29,6 +29,8 @@ import {
 export type ReadObservedSessionRadarOptions = {
   on?: string;
   project?: string;
+  query?: string;
+  model?: string;
   activeOnly?: boolean;
   all?: boolean;
   maxAgeSeconds?: number;
@@ -141,6 +143,20 @@ export function buildObservedSessionRadarQuery(opts: ReadObservedSessionRadarOpt
       throw new ScoutCliError("invalid project filter");
     }
     params.set("project", project);
+  }
+  if (opts.query !== undefined) {
+    const query = opts.query.trim();
+    if (!query || query.length > 300 || /[\x00-\x1f]/u.test(query)) {
+      throw new ScoutCliError("invalid query filter");
+    }
+    params.set("query", query);
+  }
+  if (opts.model !== undefined) {
+    const model = opts.model.trim();
+    if (!model || model.length > 96 || /[\x00-\x1f]/u.test(model)) {
+      throw new ScoutCliError("invalid model filter");
+    }
+    params.set("model", model);
   }
   if (opts.activeOnly) {
     params.set("activeOnly", "1");

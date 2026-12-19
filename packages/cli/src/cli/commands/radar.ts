@@ -23,13 +23,15 @@ import {
 export const RADAR_HELP = `scout radar — live read-only fleet brief of observed sessions
 
 Usage:
-  scout radar [--on <machine> | --all-hosts] [--project <path-or-name>] [--active] [--since <dur> | --all] [--limit <n>] [--json] ${INTERPRET_USAGE}
+  scout radar [--on <machine> | --all-hosts] [--project <path-or-name>] [--query <text>] [--model <name>] [--active] [--since <dur> | --all] [--limit <n>] [--json] ${INTERPRET_USAGE}
 
 Options:
   --on <machine>      Read another machine in this mesh (aliases: --host, --machine)
   --all-hosts         Read every visible mesh machine live in one call (short limit per machine,
                       grouped into waiting on the operator, working now, recently finished, and can't see)
-  --project <value>   Filter by repository path or basename
+  --project <value>   Filter by repository path, basename, or cross-repo touched worktree
+  --query <text>      Filter and rank by topic, file path, milestone, or agent/subagent attribution
+  --model <name>      Filter by recorded model substring (e.g. astra, opus, sonnet)
   --active            Include only active or blocked sessions
   --since <dur>       Recency window for idle sessions (e.g. 30m, 2h, 24h, 7d; default 2h)
   --all               Include all observed sessions without a recency cutoff
@@ -327,6 +329,8 @@ export async function runRadarCommand(
   if (options.allHosts) {
     const fleet = await (deps.readFleetRadar ?? readObservedSessionFleetRadar)(context, {
       project: options.project,
+      query: options.query,
+      model: options.model,
       activeOnly: options.activeOnly,
       all: options.all,
       maxAgeSeconds: options.maxAgeSeconds,
@@ -346,6 +350,8 @@ export async function runRadarCommand(
   const radar = await (deps.readRadar ?? readObservedSessionRadar)(context, {
     on: options.on,
     project: options.project,
+    query: options.query,
+    model: options.model,
     activeOnly: options.activeOnly,
     all: options.all,
     maxAgeSeconds: options.maxAgeSeconds,

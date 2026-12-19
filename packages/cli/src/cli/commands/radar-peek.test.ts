@@ -157,6 +157,10 @@ describe("radar and peek option parsing", () => {
     expect(resolveRadarProjectFilter(".", "/workspace/scout", "/home/dev")).toBe("/workspace/scout");
     expect(resolveRadarProjectFilter("../talkie", "/workspace/scout", "/home/dev")).toBe("/workspace/talkie");
     expect(resolveRadarProjectFilter("~/repos/talkie", "/workspace/scout", "/home/dev")).toBe("/home/dev/repos/talkie");
+    const parsed = parseRadarCommandOptions(["--query", "rune vs electron", "--model", "astra", "--limit", "5"], "/workspace/scout");
+    expect(parsed.query).toBe("rune vs electron");
+    expect(parsed.model).toBe("astra");
+    expect(parsed.limit).toBe(5);
 
     expect(
       parseRadarCommandOptions(["--project", "../talkie", "--active", "--limit", "15", "--json"], "/workspace/scout"),
