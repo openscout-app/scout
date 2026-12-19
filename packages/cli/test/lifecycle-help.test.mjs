@@ -22,13 +22,13 @@ for (const wrapper of ["packages/runtime/bin/openscout-runtime.mjs", "packages/c
       // entrypoint error and falls back to help.
       const marker = join(dir, "runtime-imported");
       const poison = 'import { writeFileSync } from "node:fs"; writeFileSync(process.env.SCOUT_TEST_IMPORT_MARKER, "imported"); throw new Error("LIFECYCLE ENTRY IMPORTED");';
-      for (const command of ["base-daemon", "broker-daemon", "broker-process-manager", "mesh-discover"]) {
+      for (const command of ["base-daemon", "broker-daemon", "room-listening-daemon", "broker-process-manager", "mesh-discover"]) {
         writeFileSync(join(dir, "dist", command + ".js"), poison);
         writeFileSync(join(dir, "dist/runtime", command + ".mjs"), poison);
       }
       for (const entry of ["main.mjs", "node/main.mjs"]) writeFileSync(join(dir, "dist", entry), poison);
       const runtime = !wrapper.endsWith("/scout.mjs");
-      const commands = runtime ? [["broker"], ["base"], ["discover"], ...["install", "start", "stop", "restart", "uninstall", "status"].map(a => ["service", a])]
+      const commands = runtime ? [["broker"], ["listening"], ["base"], ["discover"], ...["install", "start", "stop", "restart", "uninstall", "status"].map(a => ["service", a])]
         : [["setup"], ["up", "."], ...["start", "stop", "restart", "status"].map(a => ["app", a])];
       if (!runtime) {
         const run = args => spawnSync(process.execPath, [join(dir, "bin/entry.mjs"), ...args], {
