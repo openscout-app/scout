@@ -392,6 +392,31 @@ export function parseCollaborationEventCursorParams(
   };
 }
 
+export type ScoutDispatchListQuery = {
+  limit: number;
+  /** Only dispatches before this time (ms); with `beforeId`, a strict (dispatchedAt, id) cursor. */
+  before?: number;
+  beforeId?: string;
+};
+
+/** `GET /v1/dispatches` parameters. Throws on anything malformed. */
+export function parseScoutDispatchListParams(searchParams: URLSearchParams): ScoutDispatchListQuery {
+  const rawLimit = searchParams.get("limit");
+  const limit = rawLimit === null ? 100 : Number(rawLimit);
+  if (rawLimit !== null && (!/^\d+$/u.test(rawLimit) || limit < 1 || limit > 500)) {
+    throw new Error("limit must be an integer from 1 to 500.");
+  }
+  const before = parseStrictIntegerCursorTimestamp(searchParams.get("before"));
+  if (before !== undefined && !Number.isSafeInteger(before)) {
+    throw new Error("before must be an integer timestamp in milliseconds.");
+  }
+  const beforeId = searchParams.get("beforeId") ?? undefined;
+  if (beforeId !== undefined && (!beforeId.trim() || before === undefined)) {
+    throw new Error("beforeId requires a dispatch id and a before timestamp.");
+  }
+  return { limit, ...(before !== undefined ? { before } : {}), ...(beforeId !== undefined ? { beforeId } : {}) };
+}
+
 export type ScoutBrokerThreadEventQuery = {
   conversationId: string;
   afterSeq?: number;
@@ -676,7 +701,9 @@ function senderClaimField(path: string, body: Record<string, unknown>): string |
     case "/v1/manual-review/occurrences": return "requestedById";
     case "/v1/flights":
     case "/v1/invocations":
+    case "/v1/asks/fallback-runs":
     case "/v1/deliver":
+    case "/v1/execute":
     case "/v1/skills/run": return "requesterId";
   }
   if (/^\/v1\/roles\/assignments\/[^/]+\/revoke$/.test(path)) return "revokedById";

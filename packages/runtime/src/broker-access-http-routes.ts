@@ -196,7 +196,8 @@ export async function handleBrokerAccessRoute(request: RuntimeHttpRequestLike, r
     const previous = queues.get(id) ?? Promise.resolve();
     const current = previous.catch(() => {}).then(async () => {
       const resource = resourceFor(deps, proof, body.target);
-      if (!resource || !store.allowed(proof, operation, resource)) notFound();
+      // Share-bound grants must never exercise legacy unscoped message/request RPC.
+      if (!resource || !store.allowed(proof, operation, resource, undefined, true, { excludeShareBoundGrants: true })) notFound();
       const existing = store.work(id);
       if (existing && existing.request_hash !== accessRequestHash(payload)) throw new MeshAccessError("request_conflict", "request ID already used", 409);
       const actorId = `principal.${proof.principalId}`;
@@ -208,9 +209,9 @@ export async function handleBrokerAccessRoute(request: RuntimeHttpRequestLike, r
       store.recordWork(id, proof, resource, payload);
       await deps.ensureGuestActor({ id: actorId, kind: "bridge", displayName: accessMembership(store.policy(proof.networkId)!, proof.principalId)!.principal.label,
         labels: ["scoped-principal"], metadata: { networkId: proof.networkId, principalId: proof.principalId } });
-      if (!resourceFor(deps, proof, body.target) || !store.allowed(proof, operation, resourceFor(deps, proof, body.target)!)) notFound();
+      if (!resourceFor(deps, proof, body.target) || !store.allowed(proof, operation, resourceFor(deps, proof, body.target)!, undefined, true, { excludeShareBoundGrants: true })) notFound();
       const conversation = await deps.openThread({ requesterId: actorId, targetAgentId: body.target });
-      if (!resourceFor(deps, proof, body.target) || !store.allowed(proof, operation, resourceFor(deps, proof, body.target)!)) notFound();
+      if (!resourceFor(deps, proof, body.target) || !store.allowed(proof, operation, resourceFor(deps, proof, body.target)!, undefined, true, { excludeShareBoundGrants: true })) notFound();
       await deps.postMessage({ id: `msg-${id}`, conversationId: conversation.id, actorId, originNodeId: deps.nodeId, class: "agent", body: body.body,
         mentions: [], audience: operation === "message"
           ? { delivery: "none", visibleTo: [actorId, body.target], reason: "direct_message" }
@@ -218,7 +219,7 @@ export async function handleBrokerAccessRoute(request: RuntimeHttpRequestLike, r
         visibility: "private", policy: "durable", createdAt: deps.now?.() ?? Date.now(),
         metadata: { source: ACCESS_PROTOCOL, clientMessageId: id, wake: operation === "message" ? "never" : "permitted", networkId: proof.networkId, principalId: proof.principalId, scopedRequestId: body.requestId } });
       if (operation === "request") {
-        if (!resourceFor(deps, proof, body.target) || !store.allowed(proof, "request", resourceFor(deps, proof, body.target)!)) notFound();
+        if (!resourceFor(deps, proof, body.target) || !store.allowed(proof, "request", resourceFor(deps, proof, body.target)!, undefined, true, { excludeShareBoundGrants: true })) notFound();
         await deps.invoke({ origin: { source: "unknown" }, id, requesterId: actorId, requesterNodeId: deps.nodeId, targetAgentId: body.target, action: "consult", task: body.body,
           conversationId: conversation.id, messageId: `msg-${id}`, ensureAwake: true, stream: false, createdAt: deps.now?.() ?? Date.now(),
           metadata: { source: ACCESS_PROTOCOL, networkId: proof.networkId, principalId: proof.principalId } });

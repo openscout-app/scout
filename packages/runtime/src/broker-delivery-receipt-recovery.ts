@@ -17,6 +17,10 @@ export function deliveryRequestMessageId(requesterId: string, requestId: string)
 export function deliveryRequestInvocationId(requesterId: string, requestId: string): string {
   return `inv-request-${createHash("sha256").update(JSON.stringify([requesterId, requestId, "deliver"])).digest("hex")}`;
 }
+/** Every failed attempt of a request shares one row, which keeps the first reason. */
+export function failedAskDispatchId(requesterId: string, requestId: string): string {
+  return `scout-dispatch-request-${createHash("sha256").update(JSON.stringify([requesterId, requestId, "deliver"])).digest("hex")}`;
+}
 export function recoverAcceptedInvocation(invocation: InvocationRequest | undefined, requesterId: string, requestId: string): DeliveryResponse | null {
   if (!invocation || invocation.id !== deliveryRequestInvocationId(requesterId, requestId) || invocation.requesterId !== requesterId) return null;
   const message = invocation.metadata?.acceptedDeliveryReceipt as MessageRecord | undefined;

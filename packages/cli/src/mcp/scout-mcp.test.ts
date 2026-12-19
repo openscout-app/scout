@@ -352,6 +352,48 @@ describe("createScoutMcpServer", () => {
     });
   });
 
+  test("identifies rewritten channels on successful empty reads", async () => {
+    const { client } = await connectTestServer({ loadMessages: async () => [] });
+    const channel = "work/example-build";
+    const result = await client.callTool({ name: "messages_channel", arguments: { channel } });
+    const snapshot = await client.callTool({
+      name: "scout_rooms_snapshot",
+      arguments: { view: "channel", channel },
+    });
+    const expected = {
+      channel,
+      readAs: "work-example-build",
+      nameRewritten: true,
+      conversationId: expect.any(String),
+      messages: [],
+    };
+    expect(result.structuredContent).toMatchObject(expected);
+    expect(snapshot.structuredContent).toMatchObject({ ...expected, view: "channel", ok: true });
+  });
+
+  test("reports channel failures without echoing upstream diagnostics", async () => {
+    const { client } = await connectTestServer({
+      loadMessages: async () => {
+        throw new Error("upstream-internal-diagnostic");
+      },
+    });
+    const channel = "homepage-polish";
+    const snapshot = await client.callTool({
+      name: "scout_rooms_snapshot",
+      arguments: { view: "channel", channel },
+    });
+    expect(snapshot.structuredContent).toMatchObject({
+      view: "channel",
+      channel,
+      ok: false,
+      messages: [],
+      detail: "Channel history is unavailable. Try again.",
+    });
+    const result = await client.callTool({ name: "message_channel", arguments: { channel } });
+    expect(result.isError).toBe(true);
+    expect(JSON.stringify([snapshot, result])).not.toContain("upstream-internal-diagnostic");
+  });
+
   test("validates the protocol broker feed without an invented unblock count through MCP", async () => {
     let receivedInput:
       | {
@@ -784,6 +826,29 @@ describe("createScoutMcpServer", () => {
     expect(received?.localOnly).toBe(true);
     expect(received?.reporter?.agentId).toBe("hudson.main");
     expect(received?.reporter?.project).toBe("app");
+  });
+
+  test("note-only feedback skips sender lookup and rejects diagnostics or images before submission", async () => {
+    let lookups = 0;
+    const received: unknown[] = [];
+    const { client } = await connectTestServer({
+      resolveSenderId: async () => { lookups++; return "private-agent"; },
+      submitFeedback: async (feedback) => {
+        received.push(feedback);
+        return { id: "note-1", status: "uploaded", localPath: "unused" };
+      },
+    });
+    const note = { note: "Tool list returned an empty response", noteOnly: true };
+    const response = await client.callTool({ name: "feedback_send", arguments: note });
+    expect(response.structuredContent).toMatchObject({ id: "note-1", status: "uploaded" });
+    for (const extra of [{ diagnostics: true }, { image: "private.png" }, { images: ["private.png"] }]) {
+      const result = await client.callTool({ name: "feedback_send", arguments: { ...note, ...extra } });
+      expect(result.isError).toBe(true);
+    }
+    expect(lookups).toBe(0);
+    expect(received).toEqual([{
+      message: note.note, noteOnly: true, diagnostics: false, localOnly: false, client: "mcp", version: expect.any(String),
+    }]);
   });
 
   test("feedback_send still files when the sender cannot be resolved", async () => {
@@ -3332,6 +3397,23 @@ test("disconnect cancels an unfinished MCP notification wait", async () => {
   await client.close();
   expect(waitSignal?.aborted).toBe(true);
   expect(cancelled).toBe(true);
+});
+
+test("a Radar UUID in to sends the same FYI as targetSessionId", async () => {
+  const id = "019251b8-10cf-7abc-a123-000000000001";
+  const asks: ScoutAskCommand[] = [];
+  const { client } = await connectTestServer({
+    resolveSenderId: async () => "worker",
+    scoutAskHandler: async (command) => {
+      asks.push(command);
+      return { ok: true, state: "queued", ids: { messageId: "msg-fyi" } };
+    },
+  });
+  for (const target of [{ to: id }, { targetSessionId: id }]) {
+    const result = await client.callTool({ name: "ask", arguments: { ...target, body: "Maintenance complete.", fyi: true } });
+    expect(result.isError).not.toBe(true);
+  }
+  expect(asks.map(ask => [ask.to, ask.task?.fyi])).toEqual([[`session:${id}`, true], [`session:${id}`, true]]);
 });
 
 describe("explicit completion MCP contract", () => {

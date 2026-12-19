@@ -1320,14 +1320,11 @@ async function listPairingSpineCollection<T extends Record<string, unknown>>(
     signal?: AbortSignal;
     /** Page size requested from Spine. */
     limit?: number;
-    /** Stop once this many items are read (newest first for time-ordered collections). */
-    maxItems?: number;
     params?: Record<string, string>;
   } = {},
 ): Promise<T[]> {
   const segment = collection === "node" ? "nodes" : collection;
   const pageLimit = options.limit ?? 250;
-  const maxItems = options.maxItems ?? Number.POSITIVE_INFINITY;
   const out: T[] = [];
   let before: string | undefined;
   const seenCursors = new Set<string>();
@@ -1344,10 +1341,9 @@ async function listPairingSpineCollection<T extends Record<string, unknown>>(
       throw new Error(`Spine /v1/${segment} returned invalid page payload`);
     }
     for (const item of page.items) {
-      if (out.length >= maxItems) break;
       if (item && typeof item === "object") out.push(item);
     }
-    if (!page.hasMore || out.length >= maxItems) break;
+    if (!page.hasMore) return out;
     // Spine pages carry `nextCursor`; `nextBefore` is the pre-Spine name.
     const rawCursor = page.nextCursor ?? page.nextBefore;
     const nextCursor = typeof rawCursor === "string" ? rawCursor.trim() : "";
@@ -1358,7 +1354,7 @@ async function listPairingSpineCollection<T extends Record<string, unknown>>(
     before = nextCursor;
   }
 
-  return out;
+  throw new Error(`Spine /v1/${segment} exceeded the page budget before the last page`);
 }
 
 function buildPairingRegistryRecords(
@@ -1447,9 +1443,9 @@ async function readPairingSpineContext(
   const [rawConversations, rawMembers, rawMessages, rawInvocations, rawFlights] = await Promise.all([
     listPairingSpineCollection<Record<string, unknown>>(baseUrl, "conversation", { signal }),
     listPairingSpineCollection<Record<string, unknown>>(baseUrl, "member", { signal }),
-    listPairingSpineCollection<Record<string, unknown>>(baseUrl, "message", { signal, maxItems: 500 }),
-    listPairingSpineCollection<Record<string, unknown>>(baseUrl, "invocation", { signal, maxItems: 500 }),
-    listPairingSpineCollection<Record<string, unknown>>(baseUrl, "flight", { signal, maxItems: 500 }),
+    listPairingSpineCollection<Record<string, unknown>>(baseUrl, "message", { signal, limit: 500 }),
+    listPairingSpineCollection<Record<string, unknown>>(baseUrl, "invocation", { signal, limit: 500 }),
+    listPairingSpineCollection<Record<string, unknown>>(baseUrl, "flight", { signal, limit: 500 }),
   ]);
 
   const conversations: Record<string, ConversationDefinition> = {};
@@ -1596,84 +1592,69 @@ export async function loadScoutBrokerNodeContext(
   };
 }
 
-const FOCUSED_CONTEXT_MAX_CONVERSATIONS = 200;
-
-/**
- * A broker context that holds only the named actors, their endpoints, and
- * the conversations the non-operator ones belong to. Starting a session with
- * one agent needs those records, not the whole registry: on a long-running
- * host the full read is thousands of actors and conversations and does not
- * fit its time budget when the runtime is busy.
- */
+/** Resolve only the participants needed for mobile startup. An incomplete
+ * membership read must not be mistaken for a missing direct conversation. */
 export async function loadScoutBrokerFocusedContext(
   actorIds: string[],
   baseUrl = resolveScoutBrokerUrl(),
-): Promise<ScoutBrokerContext | null> {
+): Promise<ScoutBrokerContext> {
   const signal = boundedBrokerSignal(undefined, BROKER_CONTEXT_TIMEOUT_MS);
-  try {
-    const head = await brokerReadJson<{ nodeId?: string }>(baseUrl, "/v1/head", { signal });
-    const localNodeId = typeof head?.nodeId === "string" ? head.nodeId.trim() : "";
-    if (!localNodeId) return null;
-    const ids = [...new Set(actorIds.map((id) => id.trim()).filter(Boolean))];
+  const head = await brokerReadJson<{ nodeId?: string }>(baseUrl, "/v1/head", { signal });
+  const localNodeId = head?.nodeId?.trim();
+  if (!localNodeId) throw new Error("broker /v1/head returned no nodeId");
+  const ids = [...new Set(actorIds.map(id => id.trim()).filter(Boolean))];
 
-    const readRecord = (collection: string, id: string) =>
-      brokerReadJson<{ record?: Record<string, unknown> }>(
-        baseUrl,
-        `/v1/${collection}/${encodeURIComponent(id)}`,
-        { signal },
-      ).then((response) => response?.record ?? null).catch(() => null);
-
-    const [rawNodes, perActor] = await Promise.all([
-      listPairingSpineCollection<Record<string, unknown>>(baseUrl, "node", { signal }),
-      Promise.all(ids.map(async (id) => {
-        const [actor, endpoints, memberships] = await Promise.all([
-          readRecord("actor", id),
-          listPairingSpineCollection<Record<string, unknown>>(baseUrl, "endpoint", {
-            signal,
-            params: { actorId: id },
-          }),
-          // The operator belongs to nearly every conversation; the other
-          // participant's memberships already cover the ones between them.
-          id === OPERATOR_ID
-            ? Promise.resolve([] as Record<string, unknown>[])
-            : listPairingSpineCollection<Record<string, unknown>>(baseUrl, "member", {
-              signal,
-              params: { actorId: id },
-              maxItems: FOCUSED_CONTEXT_MAX_CONVERSATIONS,
-            }),
-        ]);
-        return { actor, endpoints, memberships };
-      })),
-    ]);
-
-    const conversationIds = [...new Set(perActor.flatMap(({ memberships }) => memberships
-      .map((member) => typeof member.conversationId === "string" ? member.conversationId : "")
-      .filter(Boolean)))];
-    const rawConversations = (await Promise.all(
-      conversationIds.map((id) => readRecord("conversation", id)),
-    )).filter((record): record is Record<string, unknown> => record !== null);
-
-    const { localNode, nodes, actors, agents, endpoints } = buildPairingRegistryRecords(
-      localNodeId,
-      rawNodes,
-      perActor.flatMap(({ actor }) => actor ? [actor] : []),
-      perActor.flatMap(({ endpoints: actorEndpoints }) => actorEndpoints),
+  async function readRecord(collection: "actor" | "conversation", id: string) {
+    const response = await brokerReadJson<{ record?: Record<string, unknown> }>(
+      baseUrl, `/v1/${collection}/${encodeURIComponent(id)}`, { signal },
     );
-    const conversations: Record<string, ConversationDefinition> = {};
-    for (const raw of rawConversations) {
-      if (typeof raw.id === "string" && raw.id) {
-        conversations[raw.id] = raw as unknown as ConversationDefinition;
-      }
-    }
-
-    return {
-      baseUrl,
-      node: localNode,
-      snapshot: createRuntimeRegistrySnapshot({ nodes, actors, agents, endpoints, conversations }),
-    };
-  } catch {
-    return null;
+    if (response?.record?.id !== id) throw new Error(`Invalid Spine ${collection} record`);
+    return response.record;
   }
+
+  const [rawNodes, participants] = await Promise.all([
+    listPairingSpineCollection(baseUrl, "node", { signal }),
+    Promise.all(ids.map(async actorId => {
+      const options = { signal, params: { actorId } };
+      const [actor, endpoints, memberships] = await Promise.all([
+        readRecord("actor", actorId).catch(error => {
+          // A new participant may not yet be registered. Other errors are fatal.
+          if (error instanceof ScoutBrokerHttpError && error.status === 404) return null;
+          throw error;
+        }),
+        listPairingSpineCollection(baseUrl, "endpoint", options),
+        // The other participant covers our shared conversations. The operator
+        // can be a member of almost every conversation on a busy runtime.
+        actorId === OPERATOR_ID ? [] : listPairingSpineCollection(baseUrl, "member", options),
+      ]);
+      return { actor, endpoints, memberships };
+    })),
+  ]);
+  const { localNode, nodes, actors, agents, endpoints } = buildPairingRegistryRecords(
+    localNodeId, rawNodes, participants.flatMap(({ actor }) => actor ? [actor] : []),
+    participants.flatMap(({ endpoints }) => endpoints),
+  );
+  const conversations: Record<string, ConversationDefinition> = {};
+  const conversationIds = new Set<string>();
+  for (const { memberships } of participants) {
+    for (const { conversationId } of memberships) {
+      if (typeof conversationId !== "string" || !conversationId) throw new Error("Invalid Spine membership");
+      conversationIds.add(conversationId);
+    }
+  }
+  // Limit concurrent point reads, never the number of conversations examined.
+  const pending = conversationIds.values();
+  async function loadConversations() {
+    for (const id of pending) {
+      const record = await readRecord("conversation", id);
+      conversations[id] = record as unknown as ConversationDefinition;
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(8, conversationIds.size) }, loadConversations));
+  return {
+    baseUrl, node: localNode,
+    snapshot: createRuntimeRegistrySnapshot({ nodes, actors, agents, endpoints, conversations }),
+  };
 }
 
 /**

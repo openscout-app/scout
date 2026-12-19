@@ -991,3 +991,50 @@ test("continueReady sends a grounded prompt instead of bare Continue unless the 
   await custom.tasks.continueReady({ invocationId: "parent", requestId: "cont-3", actorId: "operator", notify: false, body: "Ship the migration next." });
   expect(custom.successors[0].body).toContain("Successor task:\nShip the migration next.");
 });
+
+test("ask with ref + steer routes to the mid-turn steer handler without loosening non-steer followupAudience", async () => {
+  const { h } = await taskFixture("running");
+  const steered: Array<{ flightId: string; prompt: string }> = [];
+  const tasks = new BrokerTaskService({
+    nodeId: "node",
+    operatorActorId: "operator",
+    snapshot: () => h.runtime.snapshot(),
+    invocation: (id) => h.journal.getInvocation(id),
+    flight: (id) => h.journal.getFlight(id),
+    currentFlight: (id) => h.journal.getCurrentFlightForInvocation(id),
+    openOperatorTasks: () => h.journal.openOperatorTasks(),
+    postMessage: (message) => h.messages.postConversationMessage(message),
+    recordFlight: (flight, eligible) => h.lifecycle.recordFlight(flight, eligible),
+    accept: async () => { throw new Error("unexpected accept"); },
+    steer: async (_invocation, flight, prompt) => {
+      steered.push({ flightId: flight.id, prompt });
+      return {
+        ok: true,
+        steered: true,
+        method: "protocol:codex_turn_steer",
+        transport: "codex_app_server",
+      };
+    },
+  });
+
+  // Normal non-steer ref on a running flight still fails closed via followupAudience.
+  await expect(tasks.ask({
+    requestId: "req-normal-ref",
+    senderId: "operator",
+    body: "Also check docs",
+    task: { version: 1, ref: "parent" },
+  })).rejects.toThrow("Follow-up not sent");
+
+  // Explicit steer=true on a running flight routes through steer and records durable status.
+  const receipt = await tasks.ask({
+    requestId: "req-steer-1",
+    senderId: "operator",
+    body: "Prioritize the regression test",
+    task: { version: 1, ref: "parent", steer: true },
+  });
+  expect(receipt.accepted).toBe(true);
+  expect(steered).toEqual([{ flightId: "flight-parent", prompt: "Prioritize the regression test" }]);
+  const msg = h.runtime.peek().messages[taskMessageId("operator", "req-steer-1")];
+  expect(msg?.metadata?.workerSteered).toBe(true);
+  expect(msg?.metadata?.steerMethod).toBe("protocol:codex_turn_steer");
+});

@@ -205,7 +205,7 @@ import { buildMultiplexerServerEnvironment, buildUserSpawnEnvironment, isProdOpe
 const MODULE_DIRECTORY = dirname(fileURLToPath(import.meta.url));
 const OPENSCOUT_REPO_ROOT = resolve(MODULE_DIRECTORY, "..", "..", "..");
 
-type LocalAgentRecord = {
+export type LocalAgentRecord = {
   definitionId?: string;
   registrationSource?: RelayAgentOverride["source"];
   project: string;
@@ -1002,7 +1002,7 @@ export function normalizeLocalAgentSystemPrompt(agentId: string, projectName: st
   return trimmed;
 }
 
-async function readLocalAgentRegistry(): Promise<Record<string, LocalAgentRecord>> {
+export async function readLocalAgentRegistry(): Promise<Record<string, LocalAgentRecord>> {
   const overrides = await readRelayAgentOverrides();
   return Object.fromEntries(
     Object.entries(overrides).map(([agentId, override]) => [
@@ -1933,7 +1933,7 @@ function normalizeLocalAgentCardLifecycle(
   };
 }
 
-function normalizeLocalAgentRecord(agentId: string, record: LocalAgentRecord): LocalAgentRecord {
+export function normalizeLocalAgentRecord(agentId: string, record: LocalAgentRecord): LocalAgentRecord {
   const cwd = normalizeProjectPath(record.cwd || process.cwd());
   const projectRoot = normalizeProjectPath(record.projectRoot || cwd);
   const project = record.project?.trim() || projectNameForRoot(projectRoot);
@@ -2894,7 +2894,7 @@ export async function retireLocalAgent(agentId: string): Promise<ScoutLocalAgent
 }
 
 // Observation, interrupt and shutdown do not compile or grant a launch posture.
-function codexAgentLocation(agentName: string, record: LocalAgentRecord, systemPrompt?: string) {
+export function codexAgentLocation(agentName: string, record: LocalAgentRecord, systemPrompt?: string) {
   return {
     agentName,
     sessionId: record.tmuxSession,
@@ -2907,7 +2907,7 @@ function codexAgentLocation(agentName: string, record: LocalAgentRecord, systemP
   };
 }
 
-function buildCodexAgentSessionOptions(
+export function buildCodexAgentSessionOptions(
   agentName: string,
   record: LocalAgentRecord,
   systemPrompt?: string,
@@ -2934,7 +2934,7 @@ function buildCodexAgentSessionOptions(
   });
 }
 
-function buildClaudeAgentSessionOptions(
+export function buildClaudeAgentSessionOptions(
   agentName: string,
   record: LocalAgentRecord,
   systemPrompt?: string,
@@ -2958,7 +2958,7 @@ function buildClaudeAgentSessionOptions(
   };
 }
 
-function buildPiAgentSessionOptions(
+export function buildPiAgentSessionOptions(
   agentName: string,
   record: LocalAgentRecord,
   systemPrompt?: string,
@@ -3322,7 +3322,7 @@ function claudeEndpointNativeSession(endpoint: AgentEndpoint): { id: string; for
   return forkFrom ? { id, forkFrom } : { id };
 }
 
-function buildPiEndpointSessionOptions(endpoint: AgentEndpoint): {
+export function buildPiEndpointSessionOptions(endpoint: AgentEndpoint): {
   agentName: string;
   sessionId: string;
   cwd: string;
@@ -5704,7 +5704,7 @@ async function ensureLocalAgentOnlineOnce(agentName: string, record: LocalAgentR
   return registry[agentName];
 }
 
-function localAgentAcpPoolKey(agentId: string, record: LocalAgentRecord): string {
+export function localAgentAcpPoolKey(agentId: string, record: LocalAgentRecord): string {
   const definitionId = record.definitionId ?? agentId;
   const projectRoot = record.projectRoot ?? record.cwd;
   const instance = buildRelayAgentInstance(definitionId, projectRoot);
@@ -6860,10 +6860,8 @@ async function invokeFlatSessionInPlace(
     ? { ...endpoint, metadata: { ...endpoint.metadata, flatDispatch: true } } : endpoint);
   if (!session) return null;
   const agentRuntimeId = endpoint.agentId;
-  // An endpoint Scout already runs holds the session itself. A Claude session
-  // is still looked for: the operator can open it again beside Scout's copy,
-  // and their pane is then the place it is open.
-  if (session.harness !== "claude" && isLocalAgentEndpointAlive(endpoint)) {
+  // An attached managed endpoint already owns the session.
+  if (await isLocalAgentEndpointAliveAsync(endpoint)) {
     const left = hooks.inPlaceCheckpoint?.() ?? null;
     if (flatSessionWasTypedInPlace(left)) {
       // An earlier runtime typed this ask where the session was open. Sending

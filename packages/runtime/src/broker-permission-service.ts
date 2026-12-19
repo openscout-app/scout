@@ -879,6 +879,22 @@ export class BrokerPermissionService {
     return this.reconciling;
   }
 
+  /** Read the live waiter as well as the record. Expired hooks and withdrawn
+   * prompts can leave a record behind. A review must match the live version. */
+  alertState(id: string): import("./permission-alerts.js").PermissionAlertState {
+    const pending = this.pending.get(id);
+    // A decision can be waiting on hook delivery while the record still looks open.
+    if (!pending || pending.done || pending.busy) return "closed";
+    const record = this.deps.read(id);
+    if (!record || record.state !== "open") return "closed";
+    const request = record.metadata?.permissionRequest as Record<string, unknown> | undefined;
+    if (pending.held || request?.heldByOperator === true) return "held";
+    const verdict = record.metadata?.permissionVerdict as Record<string, unknown> | undefined;
+    // A short auto-apply countdown or an escalation signal needs immediate attention.
+    if (pending.autoApplyAt !== undefined || verdict?.signal || verdict?.held === "true") return "urgent";
+    return { version: pending.prompt.version };
+  }
+
   private adopt(record: QuestionRecord): Promise<Pending> {
     let adoption = this.adopting.get(record.id);
     if (!adoption) {

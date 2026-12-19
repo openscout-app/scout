@@ -695,6 +695,24 @@ describe("tail transcript sources", () => {
     expect(asked?.prompt?.words).toBe("Tighten the header.");
   });
 
+  test("shows why a Codex task failed", () => {
+    const parse = (payload: Record<string, unknown>) => CodexSource.parseLine(
+      JSON.stringify({ timestamp: "2026-12-18T15:00:00.000Z", type: "event_msg", payload }),
+      makeContext("codex", {
+        source: "codex",
+        transcriptPath: "/tmp/codex/rollout-failed.jsonl",
+        sessionId: "codex-failed",
+        cwd: "/work/project",
+        project: "project",
+        harness: "unattributed",
+        mtimeMs: Date.now(),
+        size: 100,
+      }),
+    )?.summary;
+    expect(parse({ type: "task_complete", error: { message: "Model is not supported." } })).toBe("task failed · Model is not supported.");
+    expect(parse({ type: "task_complete", error: null })).toBe("task complete");
+  });
+
   test("joins Codex tool results to their tool calls by call_id", () => {
     const transcript = {
       source: "codex" as const,

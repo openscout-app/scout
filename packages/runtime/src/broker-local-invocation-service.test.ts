@@ -1129,6 +1129,20 @@ describe("BrokerLocalInvocationService", () => {
     expect(harness.persistedFlights.at(-1)?.state).toBe("queued");
   });
 
+  test("reports the observed delivery rather than the dormant launch transport", async () => {
+    const endpoint = testEndpoint({ harness: "claude", transport: "tmux" });
+    const receipt = { surface: "gui", method: "scout-computer", ladderAttempted: ["gui"] };
+    const harness = createHarness({
+      endpoint,
+      invokeResult: { output: "done", metadata: { lastInPlaceDelivery: { via: "scout-computer", ...receipt } } },
+    });
+    harness.seedFlight(testFlight());
+    await harness.service.execute(testInvocation());
+    expect(harness.persistedFlights.at(-1)?.metadata?.dispatchAck).toMatchObject({ ...receipt, transport: "scout-computer" });
+    expect(harness.postedMessages[0]?.metadata).toMatchObject({ ...receipt, responderTransport: "scout-computer" });
+    expect(harness.persistedEndpoints.at(-1)?.transport).toBe("tmux");
+  });
+
   test("runs a pairing endpoint to completion and posts a broker reply", async () => {
     const endpoint = testEndpoint({
       id: "endpoint-pairing",

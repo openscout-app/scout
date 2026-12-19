@@ -34,18 +34,31 @@ export function renderMeshPeers(peers: TrustedPeerRecord[]): string {
     return "No trusted peers. Run `scout mesh enroll <peer-url>` to enroll one.";
   }
 
+  const active = peers.filter((peer) => !peer.hold).length;
+  const held = peers.length - active;
   const lines: string[] = [];
-  lines.push(`${peers.length} trusted peer${peers.length === 1 ? "" : "s"} (labels are unverified)`);
+  lines.push(
+    `${active} trusted peer${active === 1 ? "" : "s"}${held > 0 ? `, ${held} key${held === 1 ? "" : "s"} on hold` : ""} (labels are unverified)`,
+  );
   for (const peer of peers) {
-    lines.push(`  ${peer.label} — ${peer.tier}`);
+    lines.push(`  ${peer.label} — ${peer.tier}${peer.hold ? ", on hold" : ""}`);
     lines.push(`    Key ID: ${shortKeyId(peer.keyId)}`);
     lines.push(`    Fingerprint: ${peer.fingerprint}`);
     lines.push(`    Granted: ${ago(peer.grantedAt)} via ${peer.grantedVia}`);
     if (peer.lastSeenAt) {
       lines.push(`    Last seen: ${ago(peer.lastSeenAt)}`);
     }
+    if (peer.hold) {
+      const why = peer.hold.reason === "re-enrolled" ? "re-enrolled under" : "presents";
+      lines.push(`    On hold: ${ago(peer.hold.at)}; the machine ${why} key ${shortKeyId(peer.hold.inUseKeyId)}, which is in use`);
+      lines.push(`    \`scout mesh revoke ${peer.fingerprint}\` drops it; \`scout mesh restore ${peer.fingerprint}\` puts it back`);
+    }
   }
   return lines.join("\n");
+}
+
+export function renderMeshPeerRestored(keyId: string): string {
+  return `Restored key ${shortKeyId(keyId)}. The runtime can send under it again.`;
 }
 
 export function renderMeshTrustSection(trust: MeshTrustSection): string {

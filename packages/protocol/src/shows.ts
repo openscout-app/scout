@@ -18,6 +18,10 @@ export interface ScoutShow {
   supersedes?: string;
   agentId: string;
   sessionId?: string;
+  /** Optional runtime-verified flight that produced this Show. */
+  flightId?: string;
+  /** Optional runtime-verified invocation that produced this Show. */
+  invocationId?: string;
   harness?: string;
   nodeId: string;
   projectRoot: string;
@@ -51,6 +55,51 @@ export interface ScoutShowDetailResponse {
   revisions: ScoutShow[];
   packet: ScoutShow[];
   url: string;
+}
+
+/**
+ * Immutable provenance tombstone retained after a superseded Show payload is
+ * evicted so lineage and review verdicts remain verifiable (`evicted` state).
+ */
+export interface ScoutShowTombstone {
+  id: string;
+  itemId: string;
+  sha256: string;
+  agentId: string;
+  sessionId?: string;
+  flightId?: string;
+  invocationId?: string;
+  nodeId: string;
+  createdAt: number;
+  evictedAt: number;
+}
+
+/**
+ * Redacted single-revision Show view safe for scoped Share callers:
+ * omits absolute host paths (`projectRoot`, `worktree`, `sourcePath`, `requestPath`),
+ * sibling packet files, and prior revisions.
+ */
+export interface RedactedScoutShow {
+  id: string;
+  itemId: string;
+  sha256: string;
+  agentId: string;
+  sessionId?: string;
+  flightId?: string;
+  invocationId?: string;
+  harness?: string;
+  nodeId: string;
+  branch?: string;
+  revision?: ScoutShowRevision;
+  relativePath: string;
+  kind: ScoutShow["kind"];
+  mediaType: string;
+  byteSize: number;
+  title?: string;
+  caption?: string;
+  questions?: string[];
+  audience?: ShowAudience;
+  createdAt: number;
 }
 
 export const SHOW_LIMITS = {

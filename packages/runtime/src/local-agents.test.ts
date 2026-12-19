@@ -1647,6 +1647,9 @@ describe("local agent broker snapshots", () => {
       }
       if (url.pathname === "/v1/message") {
         spineMessageQueries.push(url.search);
+        if (url.searchParams.get("before") !== "next page") {
+          return Response.json({ items: [{ ...fullPage[0], createdAt: 1 }], hasMore: true, nextCursor: "next page" });
+        }
         return new Response(JSON.stringify({
           items: [
             { id: "msg-old", conversationId: "chn-1", actorId: "agent-1", body: "stale", createdAt: 1_700_000_000_000 },
@@ -1667,13 +1670,13 @@ describe("local agent broker snapshots", () => {
     try {
       const snap1 = await readBrokerReplySnapshot({ agentRuntimeId: "agent-1" });
       expect(seenSnapshotPaths).toEqual([]);
-      expect(spineMessageQueries).toHaveLength(1);
+      expect(spineMessageQueries).toHaveLength(2);
       expect(Object.keys((snap1 as { messages?: Record<string, unknown> }).messages ?? {})).toEqual(["msg-fresh"]);
 
       // When askedAt is supplied in epoch seconds, retain messages from askedAtMs - 1000 onward.
       const snap2 = await readBrokerReplySnapshot({ agentRuntimeId: "agent-1", askedAt: 1_700_000_010 });
       expect(seenSnapshotPaths).toEqual([]);
-      expect(spineMessageQueries).toHaveLength(2);
+      expect(spineMessageQueries).toHaveLength(4);
       expect(Object.keys((snap2 as { messages?: Record<string, unknown> }).messages ?? {}).sort()).toEqual(["msg-fresh", "msg-window"]);
     } finally {
       globalThis.fetch = originalFetch;

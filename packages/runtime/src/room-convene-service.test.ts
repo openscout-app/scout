@@ -263,6 +263,68 @@ describe("RoomConveneService", () => {
     }
   });
 
+  test("reports missing participants once in an onMissing error room, across sweeps and restarts", async () => {
+    const h = createHarness();
+    try {
+      const created = await h.makeService({ summonFailFor: "offline-agent" }).convene({
+        title: "review-room",
+        venue: "local",
+        participants: ["operator", "agent:offline-agent"],
+        joinTimeoutSeconds: 30,
+        onMissing: "error",
+      });
+      const reports = () => h.roomMessages.filter((message) => message.body.includes("offline-agent"));
+      expect(reports()).toHaveLength(1);
+
+      const service = h.makeService();
+      await service.reconcileAll();
+      h.advance(60_000);
+      await service.reconcileAll();
+      await service.status({ id: created.convene.id, reconcile: true, limit: 20 });
+      expect(reports()).toHaveLength(1);
+
+      // A room stored by an older runtime never recorded that it was reported.
+      const stored = JSON.parse(readFileSync(h.stateFilePath, "utf8"));
+      delete stored.convenes[0].missingReportedAt;
+      writeFileSync(h.stateFilePath, JSON.stringify(stored));
+      const upgraded = h.makeService();
+      await upgraded.reconcileAll();
+      expect(reports()).toHaveLength(1);
+
+      // The seat can still join late; the sweep notices and the room is ready.
+      const conversation = h.conversations.get(created.convene.channelId)!;
+      h.conversations.set(conversation.id, { ...conversation, participantIds: [...conversation.participantIds, "offline-agent"] });
+      await upgraded.reconcileAll();
+      const joined = await upgraded.status({ id: created.convene.id, limit: 20 });
+      expect(joined.convene?.state).toBe("ready");
+      expect(h.roomMessages.at(-1)?.body).toContain("have joined");
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  test("stops sweeping a reported room, but an explicit read still finds a late join", async () => {
+    const h = createHarness();
+    try {
+      const service = h.makeService({ summonFailFor: "offline-agent" });
+      const { convene } = await service.convene({
+        title: "quiet-room",
+        venue: "local",
+        participants: ["operator", "agent:offline-agent"],
+        joinTimeoutSeconds: 30,
+        onMissing: "error",
+      });
+      h.advance(60 * 60 * 1000);
+      const conversation = h.conversations.get(convene.channelId)!;
+      h.conversations.set(conversation.id, { ...conversation, participantIds: [...conversation.participantIds, "offline-agent"] });
+      await service.reconcileAll();
+      expect((await service.status({ id: convene.id, limit: 20 })).convene?.state).toBe("degraded");
+      expect((await service.status({ reconcile: true, limit: 20 })).convenes?.[0]?.state).toBe("ready");
+    } finally {
+      h.cleanup();
+    }
+  });
+
   test("convenes on vercel-board using existing connection coordinates", async () => {
     const h = createHarness();
     try {

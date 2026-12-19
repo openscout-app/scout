@@ -38,7 +38,7 @@ export type BrowserSurfaceMode = "companion" | "managed" | "regular" | "remote";
  * Trust/ownership boundary of a Chrome profile:
  * - "scout-scoped": dedicated Scout profile inside normal Chrome (--profile-directory=Scout). Default for normal Chrome.
  * - "personal": user's real personal profile inside normal Chrome (--profile-directory=Default|Profile N). Requires explicit permission or lease.
- * - "managed": isolated CDP profile directory under Scout/ChromeProfiles or Action/ChromeProfiles (distinct non-personal browser bundles only).
+ * - "managed": isolated CDP profile directory under Scout/ChromeProfiles or Action/ChromeProfiles (only on an optional separate Chromium-family browser, never personal Google Chrome).
  */
 export type BrowserProfileScope = "scout-scoped" | "personal" | "managed";
 

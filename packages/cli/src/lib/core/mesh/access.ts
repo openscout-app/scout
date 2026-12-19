@@ -1,5 +1,4 @@
-import { httpMeshUrlsForNode } from "@openscout/runtime/mesh";
-import { createMeshPeerFetch, isMeshPeerTrustError, trustedMeshPeerForBrokerUrl, type MeshPeerFetch } from "@openscout/runtime/mesh-peer-client";
+import { createMeshPeerFetch, isMeshPeerTrustError, trustedMeshPeersForBrokerUrl, type MeshPeerFetch } from "@openscout/runtime/mesh-peer-client";
 import type { NodeDefinition, TrustedPeerRecord } from "@openscout/protocol";
 import { MeshPeerHttpError, isTimeoutError, readMeshPeerJson, withinDeadline, type ScoutMeshRefusal } from "./recent.ts";
 
@@ -106,51 +105,11 @@ function controlGrantFix(): ScoutMeshFix {
   };
 }
 
-/** Says which trusted keys collide. Either may be live: two machines can share one stale address. */
-function conflictFix(url: string, nodes: NodeDefinition[], peers: readonly TrustedPeerRecord[]): ScoutMeshFix {
-  const claims = new Set(nodes.filter((node) => httpMeshUrlsForNode(node).some((claimed) => bare(claimed) === bare(url))).map((node) => node.id));
-  const claimants = new Set(peers.flatMap((peer) => peer.nodeId && claims.has(peer.nodeId) ? [peer.nodeId] : []));
-  const named = [...new Set(peers
-    .filter((peer) => peer.nodeId && claims.has(peer.nodeId))
-    .map((peer) => `${plainText(peer.label || peer.nodeId || "")} ${plainText(peer.keyId.slice(0, 8))}`))];
-  return {
-    cause: claimants.size > 1
-      ? `${claimants.size} machines this one trusts claim ${plainText(url)}: ${named.join(", ")}; one address is stale, so compare keys before revoking any`
-      : `this machine trusts ${named.length} keys for ${plainText(url)}: ${named.join(", ")}; compare with its own card, and revoke a key only if that machine replaced it`,
-    next: "scout mesh peers",
-    then: "scout mesh card",
-    fixOn: "this machine",
-  };
-}
-
-function bare(url: string): string {
-  return url.replace(/\/$/, "");
-}
-
-function plainText(text: string): string {
-  return text.replace(/[^\x20-\x7e]|`/g, "?").slice(0, 80);
-}
-
-/** Two keys that claim one machine stop every send before it leaves this host. */
-export function diagnoseLocalTrust(
-  node: NodeDefinition,
-  nodes: Iterable<NodeDefinition>,
-  peers: readonly TrustedPeerRecord[],
-): ScoutMeshFix | null {
-  const known = Array.from(nodes);
-  for (const url of httpMeshUrlsForNode(node)) {
-    try {
-      trustedMeshPeerForBrokerUrl(url, known, peers);
-    } catch {
-      return conflictFix(url, known, peers);
-    }
-  }
-  return null;
-}
-
 /**
- * Would an ask to this machine be let through? Checks local trust first, since
- * the runtime refuses there before sending, then reads a control route.
+ * Would an ask to this machine be let through? Reads a control route through
+ * the trust the runtime sends with. When several trusted keys claim the
+ * machine, the key it presents decides, as it does for the runtime; only a key
+ * that matches none of them blocks the ask.
  */
 export async function checkAskAccess(
   node: NodeDefinition,
@@ -162,15 +121,12 @@ export async function checkAskAccess(
     timeoutMs: number;
   },
 ): Promise<ScoutMeshAskAccess> {
-  const local = input.peers ? diagnoseLocalTrust(node, input.nodes, input.peers) : null;
-  if (local) return { status: "blocked", ...local };
   // The runtime pins each trusted key when it sends; check through the same pins.
   const nodes = Array.from(input.nodes);
-  const trusted = (url: string) => input.peers ? trustedMeshPeerForBrokerUrl(url, nodes, input.peers) : undefined;
+  const peers = input.peers;
   const peerFetch = input.peerFetch ?? createMeshPeerFetch({
     log: () => {},
-    expectedPeerKeyId: (url) => trusted(url)?.keyId,
-    expectedPeerTlsPin: (url) => trusted(url)?.tlsSpkiFingerprint,
+    trustedPeers: (url) => peers ? trustedMeshPeersForBrokerUrl(url, nodes, peers) : [],
   });
   try {
     await withinDeadline(input.timeoutMs, (signal) => readMeshPeerJson(node, CONTROL_PROBE_PATH, {

@@ -13,9 +13,16 @@ import {
   type ToolUseQueryResult,
   type ToolUseSummaryResult,
 } from "@openscout/runtime";
-import { A2A_GRANT_ACTIONS, ORCHESTRATION_ROLE_IDS } from "@openscout/protocol";
+import {
+  A2A_GRANT_ACTIONS,
+  NormalizedBlockerKindSchema,
+  NormalizedSessionStateSchema,
+  NormalizedToolCallKindSchema,
+  NormalizedToolCallStatusSchema,
+  ORCHESTRATION_ROLE_IDS,
+} from "@openscout/protocol";
 
-export const SCOUT_QUERY_DESCRIBE_SECTIONS = ["all", "core", "providers", "address", "tools"] as const;
+export const SCOUT_QUERY_DESCRIBE_SECTIONS = ["all", "core", "session", "providers", "address", "tools"] as const;
 export type ScoutQueryDescribeSection = (typeof SCOUT_QUERY_DESCRIBE_SECTIONS)[number];
 export type ScoutQueryOperationSection = Exclude<ScoutQueryDescribeSection, "all">;
 
@@ -47,8 +54,28 @@ const MAX_QUERY_TIMEOUT_MS = 60_000;
 const DEFAULT_QUERY_SLICE_MS = 150;
 const DEFAULT_QUERY_HOST_CALLS = 25;
 
+const literalUnion = (values: readonly string[]): string => values.map((value) => JSON.stringify(value)).join(" | ");
+
+/**
+ * TypeScript shapes of the protocol's normalized session contract, for
+ * `describe`. Enum members come from the Zod schemas; a parity test checks
+ * every JSON Schema property appears here.
+ */
+export const SCOUT_QUERY_SESSION_TYPE_DEFS = [
+  `type SessionRawRef =\n  | { kind: "jsonl_span"; harness: string; nativeSessionId: string; byteStart: number; byteEnd: number }\n  | { kind: "record_id"; harness: string; nativeSessionId: string; recordId: string };`,
+  `type NormalizedSessionState = ${literalUnion(NormalizedSessionStateSchema.options)};`,
+  `interface NormalizedBlocker { kind: ${literalUnion(NormalizedBlockerKindSchema.options)}; text: string; options?: string[]; rawRef: SessionRawRef | null; }`,
+  `interface NormalizedOperatorMessage { id: string; at: number | null; text: string; rawRef: SessionRawRef | null; }`,
+  `interface NormalizedAgentReply { id: string; at: number | null; text: string; final: boolean; rawRef: SessionRawRef | null; }`,
+  `interface NormalizedToolCall { id: string; at: number | null; tool: string; kind: ${literalUnion(NormalizedToolCallKindSchema.options)}; target: string | null; status: ${literalUnion(NormalizedToolCallStatusSchema.options)}; rawRef: SessionRawRef | null; resultRawRef: SessionRawRef | null; }`,
+  `interface NormalizedTurn { index: number; startedAt: number | null; endedAt: number | null; status: "open" | "ended"; prompt: NormalizedOperatorMessage | null; replies: NormalizedAgentReply[]; toolCalls: NormalizedToolCall[]; omitted: { replies: number; toolCalls: number }; rawRef: SessionRawRef | null; }`,
+  `interface NormalizedSession { schema: "scout.normalized-session/v1"; identity: { nodeId: string; harness: string; nativeSessionId: string }; title: string | null; cwd: string | null; state: NormalizedSessionState; lastActivityAt: number | null; activeTool: string | null; goal: string | null; blockers: NormalizedBlocker[]; turns: NormalizedTurn[]; coverage: { format: "jsonl" | "records"; transcriptBytes: number; windowTruncated: boolean; turnsOmitted: number; redacted: true; scannedAt: number }; rawRef: SessionRawRef | null; }`,
+  `interface SessionRawSlice { schema: "scout.session-raw-slice/v1"; identity: { nodeId: string; harness: string; nativeSessionId: string }; rawRef: SessionRawRef; records: string[]; bytes: number; truncated: boolean; redacted: true; }`,
+].join("\n");
+
 const SECTION_TYPE_DEFS: Record<ScoutQueryOperationSection, string> = {
   core: "",
+  session: SCOUT_QUERY_SESSION_TYPE_DEFS,
   providers: [
     `type OrchestrationRoleId = ${ORCHESTRATION_ROLE_IDS.map((role) => JSON.stringify(role)).join(" | ")};`,
     `type RoutingBias = "capability" | "balanced" | "quota";`,

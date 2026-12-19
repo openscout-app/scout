@@ -7,6 +7,10 @@ export * from "./work-evidence.js";
 export * from "./host-resource-leases.js";
 export * from "./work-step-runner.js";
 export * from "./vercel-board/design-sweep.js";
+export * from "./board-store/index.js";
+export * from "./share-store/index.js";
+export * from "./lineage/index.js";
+export * from "./presence-fleet/index.js";
 export * from "./broker-work-sweeps.js";
 export {
   WorkLifecycleError,
@@ -42,6 +46,7 @@ export * from "./broker-process-manager.js";
 export * from "./broker-api.js";
 export * from "./broker-flight-wait.js";
 export * from "./broker-brief-read.js";
+export * from "./broker-agent-search.js";
 export * from "./broker-core-service.js";
 export * from "./broker-runtime-catalog-service.js";
 export * from "./broker-rendezvous-service.js";
@@ -69,6 +74,8 @@ export * from "./home-migrate.js";
 export * from "./scout-agent-cards.js";
 export * from "./user-config.js";
 export * from "./user-config-fields.js";
+export * from "./execute-operations.js";
+export * from "./execute-profile-operations.js";
 export * from "./crew.js";
 export * from "./settings-catalog.js";
 export * from "./settings-service.js";
@@ -173,6 +180,7 @@ export {
   EMPTY_ANTIGRAVITY_PERMISSION_RULES,
   defaultAntigravityPermissionSettingsPaths,
   isAllowedByAntigravityPermissionRules,
+  isRestrictedByAntigravityPermissionRules,
   parseAntigravityPermissionRule,
   readAntigravityPermissionRulesFromPaths,
   type AntigravityPermissionRules,

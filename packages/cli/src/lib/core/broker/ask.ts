@@ -15,6 +15,7 @@ import {
   type ScoutAskResult,
   type ScoutFlightRecord,
 } from "./service.ts";
+import { nativeSessionUuid } from "./ask-types.ts";
 import type {
   ScoutAskCommand,
   ScoutAskError,
@@ -251,6 +252,10 @@ export function buildScoutAskReceipt(input: {
       error: {
         code: "broker_unreachable",
         message: "broker is not reachable",
+        // Nothing listening is not worth a long wait; a dropped connection is.
+        ...(/ECONNREFUSED|ConnectionRefused|Unable to connect|socket does not exist/i.test(failure?.detail ?? "")
+          ? { reason: "connection_refused" }
+          : {}),
       },
     };
   }
@@ -345,7 +350,8 @@ function renderedAskTarget(target: ScoutRouteTarget): string {
 }
 
 function askTargetFor(to: string): ScoutRouteTarget | null {
-  const parsed = parseScoutComposerRouteTarget(to);
+  const sessionId = nativeSessionUuid(to);
+  const parsed = parseScoutComposerRouteTarget(sessionId ? `session:${sessionId}` : to);
   if (!parsed) {
     return { kind: "agent_label", label: to };
   }
@@ -478,7 +484,7 @@ const submitAsk: ScoutAskHandler = async (command) => {
     relation: Boolean(command.relation), decisionImages: command.decisionImages?.length ?? 0 });
   if (command.completion || command.relation) {
     const target = command.to?.trim();
-    const exactTarget = target && /^(id|session):[^\s]+$/.test(target);
+    const exactTarget = target && (nativeSessionUuid(target) || /^(id|session):[^\s]+$/.test(target));
     if (!exactTarget || command.projectPath || command.runtimeProfile || command.existingHandle
       || command.host || command.aliasScope || command.harness || command.model || command.reasoningEffort
       || command.placement || command.executionMode || command.workload || command.sandbox || command.workspace === "new_worktree" || command.session === "new") {

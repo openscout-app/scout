@@ -15,11 +15,12 @@ import {
   type ScoutAskCommandOptions,
 } from "../options.ts";
 import { readTaskCallbackFile, resolvePromptBody } from "../input-file.ts";
-import { BrokerTransientError } from "../../lib/core/broker/broker-capability.ts";
+import { askRuntimeWithRetry, type AskRuntimeRetryOptions } from "../../lib/core/broker/ask-runtime-retry.ts";
 import {
   executeDirectHarnessFallback,
   resolveDirectHarnessFallbackPlan,
   type DirectHarnessRunner,
+  type FallbackRunReporter,
 } from "../../lib/core/broker/direct-fallback.ts";
 import { scoutAskHandler, type ScoutAskHandler } from "../../lib/core/broker/ask.ts";
 import {
@@ -30,6 +31,7 @@ import {
 import { isRemoteA2AUrl, runOutboundA2AAsk } from "../../lib/core/a2a/outbound.ts";
 import { resolveCliCrewRoleForAsk } from "../../lib/core/crew/service.ts";
 import type {
+  ScoutAskCommand,
   ScoutAskReceipt,
   ScoutAskWaitSummary,
 } from "../../lib/core/broker/ask-types.ts";
@@ -47,6 +49,7 @@ import {
   type ScoutAskResult,
   type ScoutFlightRecord,
   waitForScoutFlight,
+  reportFallbackRun,
 } from "../../lib/core/broker/service.ts";
 
 const HELP_FLAGS = new Set(["--help", "-h"]);
@@ -393,6 +396,8 @@ export async function runAskWithOptions(
     waitForFlight?: typeof waitForScoutFlight;
     loadFlight?: typeof loadScoutFlight;
     directFallbackRunner?: DirectHarnessRunner;
+    runtimeRetry?: AskRuntimeRetryOptions;
+    reportFallbackRun?: FallbackRunReporter;
   } = {},
 ): Promise<void> {
   const options = await resolveCrewRoleForAskOptions(
@@ -505,87 +510,86 @@ export async function runAskWithOptions(
       : { to: to ?? "" };
   context.stderr(`request ${requestId} (reuse with --request-id after an uncertain receipt)`);
   const callerSessionId = claimedSessionId(context.env);
-  let rawReceipt: ScoutAskReceipt | null = null;
-  let askFailure: unknown = null;
-  try {
-    rawReceipt = await askHandler({
-      requestId,
-      task: { ...(options.task ?? { version: 1 }), ...(callback ? { callback } : {}), ...(decision ? { decision: decision.decision } : {}) },
-      ...(decision?.images.length ? { decisionImages: decision.images } : {}),
-      ...(options.image ? { image: await (await import("../task-image.ts")).readTaskImage(options.image) } : {}),
-      completion: options.completion,
-      relation: options.relation,
-      senderId,
-      senderResolution: options.agentName?.trim() && options.agentName.trim() !== "operator" ? "legacy" : "exact",
-      ...target,
-      body,
-      channel: options.channel,
-      harness: parseScoutHarness(options.harness),
-      model: options.model,
-      reasoningEffort: options.reasoningEffort,
-      placement: options.placement,
-      ...(options.executionMode ? { executionMode: options.executionMode } : {}),
-      ...(options.workload ? { workload: options.workload } : {}),
-      ...(options.sandbox ? { sandbox: options.sandbox } : {}),
-      runtimeLiteral: options.runtimeLiteral,
-      ...(options.role ? { crewRole: options.role } : {}),
-      executionSource: options.executionSource,
-      session: options.session,
-      labels: options.labels,
-      // The project agent's home endpoint can belong to a different harness.
-      // Preserve the calling session instead of letting that endpoint answer for it.
-      ...(resolveExplicitSessionId(context.env) ? { requesterSessionId: resolveExplicitSessionId(context.env)! } : {}),
-      replyToSessionId: callerSessionId,
-      ...(claimedSessionHarness(callerSessionId, context.env) ? { replyToSessionHarness: claimedSessionHarness(callerSessionId, context.env) } : {}),
-      ...(context.env.TRACEPARENT ? { traceparent: context.env.TRACEPARENT } : {}),
-      replyMode,
-      currentDirectory,
-      source: "scout-cli",
-      ...(options.onHost ? { host: options.onHost } : {}),
-      aliasScope: options.aliasProject || options.aliasHost ? {
-        ...(options.aliasProject ? { projectRoot: options.aliasProject } : {}),
-        ...(options.aliasHost ? { nodeId: options.aliasHost } : {}),
-      } : undefined,
-    });
-  } catch (error) {
-    askFailure = error;
-  }
-
-  const brokerFallbackTrigger = askFailure
-    ?? (rawReceipt && !rawReceipt.ok && (rawReceipt.error?.code === "broker_unreachable" || rawReceipt.error?.code === "preflight_failed")
-      ? new BrokerTransientError(rawReceipt.error.message, {
-          baseUrl: deps.brokerUrl ?? resolveScoutBrokerUrl(),
-          reason: "unreachable",
-        })
-      : null);
+  const fallbackPlanFor = (error: unknown) => resolveDirectHarnessFallbackPlan({
+    error,
+    to,
+    host: options.onHost,
+    task: options.task,
+    channel: options.channel,
+    completion: options.completion,
+    relation: options.relation,
+    noDirectFallback: options.noDirectFallback,
+    env: context.env,
+    harness: options.harness,
+    model: options.model,
+    runtimeProfile: options.runtimeProfile,
+    projectPath: options.projectPath,
+    currentDirectory,
+  });
+  const askCommand: ScoutAskCommand = {
+    requestId,
+    task: { ...(options.task ?? { version: 1 }), ...(callback ? { callback } : {}), ...(decision ? { decision: decision.decision } : {}) },
+    ...(decision?.images.length ? { decisionImages: decision.images } : {}),
+    ...(options.image ? { image: await (await import("../task-image.ts")).readTaskImage(options.image) } : {}),
+    completion: options.completion,
+    relation: options.relation,
+    senderId,
+    senderResolution: options.agentName?.trim() && options.agentName.trim() !== "operator" ? "legacy" : "exact",
+    ...target,
+    body,
+    channel: options.channel,
+    harness: parseScoutHarness(options.harness),
+    model: options.model,
+    reasoningEffort: options.reasoningEffort,
+    placement: options.placement,
+    ...(options.executionMode ? { executionMode: options.executionMode } : {}),
+    ...(options.workload ? { workload: options.workload } : {}),
+    ...(options.sandbox ? { sandbox: options.sandbox } : {}),
+    runtimeLiteral: options.runtimeLiteral,
+    ...(options.role ? { crewRole: options.role } : {}),
+    executionSource: options.executionSource,
+    session: options.session,
+    labels: options.labels,
+    // The project agent's home endpoint can belong to a different harness.
+    // Preserve the calling session instead of letting that endpoint answer for it.
+    ...(resolveExplicitSessionId(context.env) ? { requesterSessionId: resolveExplicitSessionId(context.env)! } : {}),
+    replyToSessionId: callerSessionId,
+    ...(claimedSessionHarness(callerSessionId, context.env) ? { replyToSessionHarness: claimedSessionHarness(callerSessionId, context.env) } : {}),
+    ...(context.env.TRACEPARENT ? { traceparent: context.env.TRACEPARENT } : {}),
+    replyMode,
+    currentDirectory,
+    source: "scout-cli",
+    ...(options.onHost ? { host: options.onHost } : {}),
+    aliasScope: options.aliasProject || options.aliasHost ? {
+      ...(options.aliasProject ? { projectRoot: options.aliasProject } : {}),
+      ...(options.aliasHost ? { nodeId: options.aliasHost } : {}),
+    } : undefined,
+  };
+  const { receipt: rawReceipt, failure: askFailure, trigger: brokerFallbackTrigger } = await askRuntimeWithRetry({
+    ask: () => askHandler(askCommand),
+    baseUrl: () => deps.brokerUrl ?? resolveScoutBrokerUrl(),
+    canFallBack: (error) => fallbackPlanFor(error) !== null,
+    retry: deps.runtimeRetry,
+    onRetry: () => context.stderr("runtime did not answer; retrying the same request"),
+  });
   if (brokerFallbackTrigger) {
-    const fallbackPlan = resolveDirectHarnessFallbackPlan({
-      error: brokerFallbackTrigger,
-      host: options.onHost,
-      task: options.task,
-      channel: options.channel,
-      completion: options.completion,
-      relation: options.relation,
-      noDirectFallback: options.noDirectFallback,
-      env: context.env,
-      harness: options.harness,
-      model: options.model,
-      runtimeProfile: options.runtimeProfile,
-      projectPath: options.projectPath,
-      currentDirectory,
-    });
+    const fallbackPlan = fallbackPlanFor(brokerFallbackTrigger);
     if (fallbackPlan) {
       const fallback = await executeDirectHarnessFallback({
         plan: fallbackPlan,
         prompt: body,
         requestId,
+        requesterId: senderId,
         env: context.env,
         logStderr: context.stderr,
         runner: deps.directFallbackRunner,
+        // An ask that never went to the real runtime must not be recorded there.
+        report: deps.reportFallbackRun ?? (deps.askHandler ? undefined
+          : (run) => reportFallbackRun(deps.brokerUrl ?? resolveScoutBrokerUrl(), run)),
       });
       context.output.writeValue(
         { requestId, senderId, ...fallback },
-        (value) => value.reply || value.stderr.trim() || `Direct ${value.harness} fallback exited with code ${value.exitCode}.`,
+        (value) => value.reply || value.error || value.stderr.trim() || `Direct ${value.harness} fallback exited with code ${value.exitCode}.`,
       );
       if (!fallback.ok) {
         process.exitCode = 1;

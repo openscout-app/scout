@@ -206,4 +206,60 @@ describe("runSessionCommand intake", () => {
       .rejects
       .toThrow("does not advertise a resume command");
   });
+
+  test("session interrupt and steer post to broker routes with host and force flags", async () => {
+    const previousFetch = globalThis.fetch;
+    const previousBrokerUrl = process.env.OPENSCOUT_BROKER_URL;
+    const requests: Array<{ path: string; body: Record<string, unknown> }> = [];
+    process.env.OPENSCOUT_BROKER_URL = "http://broker.test";
+    globalThis.fetch = (async (input, init) => {
+      const url = new URL(input instanceof Request ? input.url : String(input));
+      const body = init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : {};
+      requests.push({ path: url.pathname, body });
+      if (url.pathname.endsWith("/interrupt")) {
+        return Response.json({
+          ok: true,
+          interrupted: true,
+          sessionId: "sess-1",
+          nodeId: "node-remote",
+          method: "protocol:codex_turn_interrupt",
+          transport: "codex_app_server",
+          remoteForwarded: true,
+        });
+      }
+      return Response.json({
+        ok: true,
+        steered: true,
+        sessionId: "sess-1",
+        nodeId: "node-remote",
+        method: "protocol:codex_turn_steer",
+        transport: "codex_app_server",
+        remoteForwarded: true,
+      });
+    }) as typeof fetch;
+
+    try {
+      const lines: string[] = [];
+      const context = createScoutCommandContext({
+        cwd: "/tmp/workspace",
+        outputMode: "plain",
+        stdout(line) { lines.push(line); },
+        stderr() {},
+        isTty: false,
+      });
+      await runSessionCommand(context, ["interrupt", "sess-1", "--on", "peer-a", "--force", "--reason", "Stop"]);
+      await runSessionCommand(context, ["steer", "sess-1", "Check", "the", "logs", "--on", "peer-a"]);
+
+      expect(requests).toEqual([
+        { path: "/v1/sessions/sess-1/interrupt", body: { force: true, reason: "Stop", host: "peer-a" } },
+        { path: "/v1/sessions/sess-1/steer", body: { prompt: "Check the logs", host: "peer-a" } },
+      ]);
+      expect(lines[0]).toContain("Session sess-1: interrupted via protocol:codex_turn_interrupt (remote)");
+      expect(lines[1]).toContain("Session sess-1: steered via protocol:codex_turn_steer (remote)");
+    } finally {
+      globalThis.fetch = previousFetch;
+      if (previousBrokerUrl === undefined) delete process.env.OPENSCOUT_BROKER_URL;
+      else process.env.OPENSCOUT_BROKER_URL = previousBrokerUrl;
+    }
+  });
 });

@@ -34,6 +34,7 @@ import {
   selectScoutLabelCancelTargets,
   buildScoutLabelFeed,
   deliverScoutAsk,
+  describeScoutChannelRead,
   replyToScoutMessage,
   isReusableBrokerRegisteredTargetAgent,
   listScoutAgents,
@@ -785,6 +786,36 @@ describe("scoutConversationIdForChannel", () => {
   });
 });
 
+describe("describeScoutChannelRead", () => {
+  test("reports when sanitizing turns the name into a different channel", () => {
+    expect(describeScoutChannelRead("work/example-build")).toEqual({
+      channel: "work/example-build",
+      readAs: "work-example-build",
+      nameRewritten: true,
+      conversationId: scoutConversationIdForChannel("work-example-build"),
+    });
+  });
+
+  test("does not flag trimming, case, or the default channel", () => {
+    expect(describeScoutChannelRead("  Homepage-Polish ")).toMatchObject({
+      channel: "Homepage-Polish",
+      readAs: "homepage-polish",
+      nameRewritten: false,
+    });
+    expect(describeScoutChannelRead("channel.Homepage-Polish")).toMatchObject({
+      readAs: "homepage-polish",
+      nameRewritten: false,
+      conversationId: scoutConversationIdForChannel("homepage-polish"),
+    });
+    expect(describeScoutChannelRead()).toMatchObject({
+      channel: "shared",
+      readAs: "shared",
+      nameRewritten: false,
+      conversationId: scoutConversationIdForChannel("shared"),
+    });
+  });
+});
+
 function useIsolatedOpenScoutHome(): string {
   const home = mkdtempSync(join(tmpdir(), "openscout-desktop-broker-"));
   testDirectories.add(home);
@@ -974,6 +1005,41 @@ describe("scoutAskHandler", () => {
         message:
           "provide one existing target, or a project/runtime launch target",
       },
+    });
+  });
+
+  test("Radar UUIDs reach the existing session for both FYIs and ordinary asks", async () => {
+    useIsolatedOpenScoutHome();
+    const deliveries: unknown[] = [];
+    globalThis.fetch = (async (input, init) => {
+      const request = new Request(input, init);
+      if (new URL(request.url).pathname === "/v1/node") return jsonResponse({ id: "node-1", capabilities: ["ask-reply/1"] });
+      expect(new URL(request.url).pathname).toBe("/v1/deliver");
+      deliveries.push(await request.json());
+      return jsonResponse({ kind: "delivery", accepted: true, conversation: { id: "dm.test" }, message: { id: "msg-fyi" } });
+    }) as typeof fetch;
+    for (const id of ["019251b8-10cf-7abc-a123-000000000001", "12345678-1234-4abc-8123-000000000002"]) {
+      const receipt = await scoutAskHandler({
+        senderId: "operator", senderContext: { agentId: "operator" }, requestId: "notice-" + id,
+        to: id, body: "Maintenance complete.", task: { version: 1, fyi: true },
+      });
+      expect(receipt.ok).toBe(true);
+      expect(deliveries.at(-1)).toMatchObject({
+        target: { kind: "session_id", sessionId: id }, targetSessionId: id, targetLabel: `session:${id}`,
+        task: { fyi: true }, messageMetadata: { targetSessionId: id },
+      });
+      expect(deliveries.at(-1)).not.toHaveProperty("execution");
+    }
+    const id = "019251b8-10cf-7abc-a123-000000000001";
+    const ask = await scoutAskHandler({
+      senderId: "operator", senderContext: { agentId: "operator" }, requestId: "ordinary-ask",
+      to: id, harness: "codex", body: "Continue.", task: { version: 1 },
+    });
+    expect(ask.ok).toBe(true);
+    expect(deliveries).toHaveLength(3);
+    expect(deliveries.at(-1)).toMatchObject({
+      target: { kind: "session_id", sessionId: id }, targetSessionId: id,
+      execution: { session: "existing", targetSessionId: id, harness: "codex" },
     });
   });
 
@@ -4897,9 +4963,11 @@ describe("explicit completion client fences", () => {
       const result = await scoutAskHandler({ senderId: "operator", body: "Review", completion, ...target });
       expect(result.error?.code).toBe("invalid_request");
     }
-    const missingId = await scoutAskHandler({ senderId: "operator", to: "id:agent-1", body: "Review",
-      relation: { kind: "joined", parentFlightId: "parent" } });
-    expect(missingId.error?.message).toContain("stable requestId");
+    for (const to of ["id:agent-1", "019251b8-10cf-7abc-a123-000000000001"]) {
+      const missingId = await scoutAskHandler({ senderId: "operator", to, body: "Review",
+        relation: { kind: "joined", parentFlightId: "parent" } });
+      expect(missingId.error?.message).toContain("stable requestId");
+    }
     expect(requests).toBe(0);
   });
 

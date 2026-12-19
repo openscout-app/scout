@@ -1319,27 +1319,20 @@ export async function createScoutSession(
     branch: input.branch,
   });
 
-  // Read only the operator and the new agent, never the whole registry: the
-  // full read grows with every agent the host has run and times out on a busy
-  // runtime, which failed every New thread from the phone.
-  let broker = await loadScoutBrokerFocusedContext(["operator", localAgent.agentId]);
-  const bindingSync = await registerScoutLocalAgentBinding({
-    agentId: localAgent.agentId,
-    broker,
-  });
+  // Registration can canonicalize the agent id. Read its memberships only
+  // after registration so we do not look up a stale or unrelated identity.
+  const bindingSync = await registerScoutLocalAgentBinding({ agentId: localAgent.agentId });
   const resolvedAgentId = bindingSync?.binding.agent.id ?? localAgent.agentId;
-  if (resolvedAgentId !== localAgent.agentId) {
-    broker = await loadScoutBrokerFocusedContext(["operator", resolvedAgentId]) ?? broker;
-  }
+  const broker = await loadScoutBrokerFocusedContext(["operator", resolvedAgentId]);
 
   const directSession = await openScoutPeerSession({
     sourceId: "operator",
     targetId: resolvedAgentId,
     currentDirectory: currentDirectory ?? workspace.root,
-    ...(broker ? { broker } : {}),
+    broker,
   });
 
-  const snapshot = broker?.snapshot;
+  const snapshot = broker.snapshot;
   const targetAgentId = directSession.targetId;
   const brokerAgent = snapshot?.agents[targetAgentId] ?? null;
   const brokerEndpoint = snapshot ? endpointForAgent(snapshot, targetAgentId) : null;

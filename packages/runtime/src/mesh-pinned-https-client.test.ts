@@ -273,6 +273,8 @@ try {
   await bounded.fetch(${JSON.stringify(`${baseUrl}/slow`)}, { spkiFingerprint: ${JSON.stringify(identity.spkiFingerprint)} });
   result.timeout = "UNBOUNDED";
 } catch (error) { result.timeout = error.name; result.timeoutPhase = error.phase; }
+const overridden = await bounded.fetch(${JSON.stringify(`${baseUrl}/slow`)}, { spkiFingerprint: ${JSON.stringify(identity.spkiFingerprint)} }, { responseTimeoutMs: 1000 });
+result.overrideStatus = overridden.status;
 const streaming = await bounded.fetch(${JSON.stringify(`${baseUrl}/stream`)}, { spkiFingerprint: ${JSON.stringify(identity.spkiFingerprint)} });
 result.streamBody = await streaming.text();
 bounded.close();
@@ -302,9 +304,31 @@ console.log(JSON.stringify(result));
     expect(result.responseCap).toBe("PeerResponseTooLargeError");
     expect(result.timeout).toBe("PeerTimeoutError");
     expect(result.timeoutPhase).toBe("response");
+    expect(result.overrideStatus).toBe(200);
     expect(result.streamBody).toBe(streamText);
     // Only pin-matching requests were delivered, including the capped response.
-    expect(requests.map((request) => request.path)).toEqual(["/v1/node", "/v1/node", "/slow", "/stream"]);
+    expect(requests.map((request) => request.path)).toEqual(["/v1/node", "/v1/node", "/slow", "/slow", "/stream"]);
+  });
+
+  test("per-request responseTimeoutMs overrides the client default for slow peer operations", async () => {
+    const identity = await freshTlsIdentity();
+    const { baseUrl } = startTlsPeer(identity, async () => {
+      await Bun.sleep(120);
+      return Response.json({ ok: true });
+    });
+
+    const client = makeClient({ responseTimeoutMs: 40 });
+    await expect(
+      client.fetch(`${baseUrl}/v1/mesh/sessions/start`, { spkiFingerprint: identity.spkiFingerprint }),
+    ).rejects.toThrow("peer response timed out");
+
+    const response = await client.fetch(
+      `${baseUrl}/v1/mesh/sessions/start`,
+      { spkiFingerprint: identity.spkiFingerprint },
+      { responseTimeoutMs: 1_000 },
+    );
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ ok: true });
   });
 
   test("a caller deadline cancels a stalled TLS handshake before the connector timeout", async () => {

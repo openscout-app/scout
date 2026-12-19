@@ -6,6 +6,7 @@ import { existsSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { FlightRecord, InvocationRequest, ScoutDeliverRequest } from "@openscout/protocol";
+import { directChannelNaturalKey } from "@openscout/protocol";
 import { closeDb } from "../../db/internal/db.ts";
 import { BrokerRequestReceipts } from "../../../../runtime/src/broker-request-receipts.ts";
 
@@ -26,6 +27,7 @@ import {
   invalidateScoutBrokerContextCache,
   listScoutMessageReactions,
   loadScoutBrokerContext,
+  loadScoutBrokerFocusedContext,
   loadScoutMessages,
   loadScoutRemoteApprovals,
   markScoutConversationRead,
@@ -228,6 +230,80 @@ describe("markScoutConversationRead", () => {
 });
 
 describe("loadScoutBrokerContext", () => {
+  test("keeps messages, invocations and flights beyond the first 500 records", async () => {
+    useIsolatedOpenScoutHome();
+    const now = Date.now();
+    globalThis.fetch = (async (input, init) => {
+      const url = new URL(new Request(input, init).url);
+      if (["/v1/message", "/v1/invocation", "/v1/flight"].includes(url.pathname)) {
+        if (url.searchParams.get("before") === "later") {
+          return jsonResponse({ items: [{ id: "newest", createdAt: now }], hasMore: false });
+        }
+        const items = Array.from({ length: 500 }, (_, i) => ({ id: String(i), createdAt: now - 1 }));
+        const cursor = url.pathname === "/v1/invocation" ? { nextBefore: "later" } : { nextCursor: "later" };
+        return jsonResponse({ items, hasMore: true, ...cursor });
+      }
+      return respondSpineSnapshot(url, {}) ?? jsonResponse({}, 404);
+    }) as typeof fetch;
+    const context = await loadScoutBrokerContext(undefined, { force: true });
+    expect(context?.snapshot.messages.newest?.id).toBe("newest");
+    expect(context?.snapshot.invocations.newest?.id).toBe("newest");
+    expect(context?.snapshot.flights.newest?.id).toBe("newest");
+  });
+
+  test("focused startup reuses a direct conversation beyond 200 memberships and rejects partial reads", async () => {
+    useIsolatedOpenScoutHome();
+    const participants = ["agent-1", "operator"];
+    const unexpected: string[] = [];
+    let failure: "none" | "point" | "cycle" | "endless" = "none";
+    let pages = 0;
+    globalThis.fetch = (async (input, init) => {
+      const request = new Request(input, init);
+      const url = new URL(request.url);
+      const path = url.pathname;
+      if (path === "/v1/head" || path === "/v1/nodes") return respondSpineSnapshot(url, {})!;
+      if (path.startsWith("/v1/actor/")) {
+        const id = path.split("/").at(-1);
+        return jsonResponse({ record: { id, kind: id === "operator" ? "human" : "agent" } });
+      }
+      if (path === "/v1/endpoint" && url.searchParams.has("actorId")) return jsonResponse({ items: [] });
+      if (path === "/v1/member" && url.searchParams.get("actorId") === "agent-1") {
+        if (failure === "endless") {
+          return jsonResponse({ items: [], hasMore: true, nextCursor: String(++pages) });
+        }
+        if (url.searchParams.get("before") !== "next" || failure === "cycle") {
+          const items = Array.from({ length: 200 }, (_, i) => ({ conversationId: "room-" + i }));
+          return jsonResponse({ items, hasMore: true, nextCursor: "next" });
+        }
+        return jsonResponse({ items: [{ conversationId: "existing" }], hasMore: false });
+      }
+      if (path.startsWith("/v1/conversation/")) {
+        const id = path.split("/").at(-1);
+        if (id !== "existing") return jsonResponse({ record: { id, kind: "channel" } });
+        if (failure === "point") return jsonResponse({ error: "unavailable" }, 503);
+        return jsonResponse({ record: {
+          id, kind: "direct", visibility: "private", shareMode: "local", participantIds: participants,
+          metadata: { naturalKey: directChannelNaturalKey(participants) },
+        } });
+      }
+      unexpected.push(request.method + " " + path);
+      return jsonResponse({}, 404);
+    }) as typeof fetch;
+    const read = () => loadScoutBrokerFocusedContext(participants);
+    const broker = await read();
+    expect(broker?.snapshot.conversations.existing?.id).toBe("existing");
+    const session = await openScoutPeerSession({ sourceId: "operator", targetId: "agent-1", broker: broker! });
+    expect(session.existed).toBe(true);
+    expect(session.conversation.id).toBe("existing");
+    failure = "point";
+    await expect(read()).rejects.toThrow();
+    failure = "cycle";
+    await expect(read()).rejects.toThrow("invalid cursor");
+    failure = "endless";
+    await expect(read()).rejects.toThrow("page budget");
+    expect(unexpected).toEqual([]);
+  });
+
   test("filters messages to a 24-hour working-set window by default via Spine", async () => {
     useIsolatedOpenScoutHome();
     const now = Date.now();
