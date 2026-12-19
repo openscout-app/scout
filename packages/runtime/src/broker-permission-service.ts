@@ -113,6 +113,20 @@ export const PERMISSION_FLAP_WINDOW_MS = 15_000;
 export const PERMISSION_FLAP_COOLDOWN_MS = 60_000;
 export const DEFAULT_TRANSIENT_MISSES_BEFORE_CLOSE = 2;
 
+export type PendingBrokerPermission = {
+  id: string;
+  sessionId: string;
+  projectRoot: string;
+  version: string;
+  text: string;
+  title: string;
+  harness?: string;
+  risk?: string;
+  actionKind: "command" | "file_change" | "tool_call" | "subagent";
+  detail: string | null;
+  createdAt: number;
+};
+
 export type PermissionReattachment = { prompt?: ManagedPermissionPrompt; sessionOpen: boolean };
 type PermissionRequest = { sessionId: string; projectRoot: string; version: string; invocationId?: string; nodeId?: string; native?: Record<string, unknown> };
 type Pending = {
@@ -183,6 +197,80 @@ export class BrokerPermissionService {
     flapWindowMs?: number;
     flapCooldownMs?: number;
   }) {}
+
+  /** List currently pending, un-actuated permission requests owned by this broker. */
+  listPending(): PendingBrokerPermission[] {
+    const results: PendingBrokerPermission[] = [];
+    const seen = new Set<string>();
+    const toEntry = (id: string, record: QuestionRecord, prompt?: ManagedPermissionPrompt): PendingBrokerPermission | null => {
+      if (record.state !== "open" || actuationAttempted(record)) return null;
+      const req = permissionRequest(record);
+      if (!req) return null;
+      const verdict = record.metadata?.permissionVerdict as { risk?: unknown } | undefined;
+      const risk = typeof verdict?.risk === "string" ? verdict.risk : prompt?.supervisorVerdict?.risk;
+      const nativeMeta = req.native as { harness?: unknown; toolName?: unknown } | undefined;
+      const harness = prompt?.harness
+        ?? (typeof nativeMeta?.harness === "string" && nativeMeta.harness.trim() ? nativeMeta.harness.trim() : undefined);
+      const view = prompt?.view;
+      const actionKind: PendingBrokerPermission["actionKind"] =
+        view?.view === "turn.approve.command"
+          ? "command"
+          : view?.view === "turn.approve.edit"
+            ? "file_change"
+            : "tool_call";
+      const title =
+        view?.view === "turn.approve.command"
+          ? "Approve Command"
+          : view?.view === "turn.approve.edit"
+            ? "Approve File Change"
+            : view?.view === "turn.approve.tool"
+              ? `Approve ${view.tool || "Tool Call"}`
+              : (typeof nativeMeta?.toolName === "string" && nativeMeta.toolName.trim()
+                ? `Approve ${nativeMeta.toolName.trim()}`
+                : (record.title?.trim() || "Permission request"));
+      const detail =
+        view?.view === "turn.approve.command"
+          ? (view.command?.trim() || null)
+          : view?.view === "turn.approve.edit"
+            ? (view.files[0]?.path?.trim() || view.summary?.trim() || null)
+            : view?.view === "turn.approve.tool"
+              ? (view.summary?.trim() || view.tool?.trim() || null)
+              : (req.projectRoot || null);
+      return {
+        id,
+        sessionId: prompt?.sessionId ?? req.sessionId,
+        projectRoot: prompt?.projectRoot ?? req.projectRoot,
+        version: prompt?.version ?? req.version,
+        text: prompt?.text ?? record.summary ?? record.title ?? "Permission request",
+        title,
+        ...(harness ? { harness } : {}),
+        ...(risk ? { risk } : {}),
+        actionKind,
+        detail,
+        createdAt: record.createdAt,
+      };
+    };
+
+    for (const [id, pending] of this.pending) {
+      if (pending.done || pending.busy) continue;
+      const record = this.deps.read(id);
+      if (!record) continue;
+      const entry = toEntry(id, record, pending.prompt);
+      if (entry) {
+        seen.add(id);
+        results.push(entry);
+      }
+    }
+    for (const record of this.deps.requests()) {
+      if (seen.has(record.id) || !this.owns(record)) continue;
+      const entry = toEntry(record.id, record);
+      if (entry) {
+        seen.add(record.id);
+        results.push(entry);
+      }
+    }
+    return results.sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id));
+  }
 
   /** True while this session's flap circuit-breaker is tripped. */
   isSessionFlapTripped(sessionId: string): boolean {
@@ -789,6 +877,22 @@ export class BrokerPermissionService {
       return result;
     })().finally(() => { this.reconciling = undefined; });
     return this.reconciling;
+  }
+
+  /** Read the live waiter as well as the record. Expired hooks and withdrawn
+   * prompts can leave a record behind. A review must match the live version. */
+  alertState(id: string): import("./permission-alerts.js").PermissionAlertState {
+    const pending = this.pending.get(id);
+    // A decision can be waiting on hook delivery while the record still looks open.
+    if (!pending || pending.done || pending.busy) return "closed";
+    const record = this.deps.read(id);
+    if (!record || record.state !== "open") return "closed";
+    const request = record.metadata?.permissionRequest as Record<string, unknown> | undefined;
+    if (pending.held || request?.heldByOperator === true) return "held";
+    const verdict = record.metadata?.permissionVerdict as Record<string, unknown> | undefined;
+    // A short auto-apply countdown or an escalation signal needs immediate attention.
+    if (pending.autoApplyAt !== undefined || verdict?.signal || verdict?.held === "true") return "urgent";
+    return { version: pending.prompt.version };
   }
 
   private adopt(record: QuestionRecord): Promise<Pending> {

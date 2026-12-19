@@ -9,6 +9,7 @@
 import type { CallToolResult } from "./host-bridge.ts";
 import { Card, age, empty, esc, group, header, plural, resultText, rows, runtimeUnavailable, skeleton, type Row, type Tone } from "./card.ts";
 import { harnessKey, harnessName } from "./ui-kit.ts";
+import { workContext } from "./work-context.ts";
 import { workLink } from "./work-link.ts";
 
 type Phase = "queued" | "waking" | "running" | "waiting" | "completed" | "failed" | "cancelled";
@@ -20,6 +21,7 @@ type Work = {
   phase: Phase;
   canCancel: boolean;
   title: string | null;
+  targetDisplayName: string | null;
   target: string | null;
   host: string | null;
   harness: string | null;
@@ -84,10 +86,9 @@ function merge(sc: Record<string, any>, prev: Work | null): Work {
     workId: str(sc.workId) ?? str(ids.workId) ?? str(meta.workId) ?? prev?.workId ?? null,
     phase: terminal && !TERMINAL.includes(phase) ? "completed" : phase,
     canCancel: typeof sc.canCancel === "boolean" ? sc.canCancel && !terminal : phase === "queued" || phase === "waking",
-    title: str(sc.title) ?? str(meta.title) ?? str(sc.prompt)?.slice(0, 140) ?? prev?.title ?? null,
+    ...workContext(sc, prev),
     target: str(sc.targetAgentId) ?? str(ids.targetAgentId) ?? str(flight.targetAgentId) ?? prev?.target ?? null,
     host: str(sc.hostName) ?? str(sc.host) ?? prev?.host ?? null,
-    harness: str(sc.harness) ?? str(meta.harness) ?? prev?.harness ?? null,
     answer: str(sc.output) ?? str(sc.summary) ?? str(flight.output) ?? str(flight.summary) ?? prev?.answer ?? null,
     error: str(sc.error) ?? str(flight.error) ?? null,
     waitingOn: str(sc.waitingOn) ?? null,
@@ -120,7 +121,8 @@ function eventTone(e: Event): Tone {
 
 function who(w: Work): string | null {
   const key = harnessKey(w.harness);
-  return [w.target, key ? harnessName(key) : w.harness, w.host].filter(Boolean).join(" · ") || null;
+  const label = !w.target || /^session-/i.test(w.target) ? w.targetDisplayName ?? w.target : w.target;
+  return [label, key ? harnessName(key) : w.harness, w.host].filter(Boolean).join(" · ") || null;
 }
 
 function draw(): string {
@@ -139,7 +141,7 @@ function draw(): string {
   }));
   let body = `<div class="c-title">${esc(w.title ?? "Ask")}</div>`;
   const by = who(w);
-  if (by) body += `<div class="c-ctx">${esc(by)}${w.members > 1 ? ` · ${esc(plural(w.members, "worker"))}` : ""}</div>`;
+  if (by) body += `<div class="c-ctx" title="${esc(w.target ?? "")}">${esc(by)}${w.members > 1 ? ` · ${esc(plural(w.members, "worker"))}` : ""}</div>`;
   body += steps(w);
   if (w.phase === "waiting" && w.waitingOn) body += `<div class="c-ask">${esc(w.waitingOn)}</div>`;
   if (terminal && (w.error || w.answer)) body += `<div class="c-code">${esc((w.phase === "failed" ? w.error ?? w.answer : w.answer ?? w.error) ?? "")}</div>`;

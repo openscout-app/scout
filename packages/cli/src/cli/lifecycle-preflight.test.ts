@@ -55,8 +55,8 @@ test("source CLI validates before broker maintenance, including global flags and
 test("lifecycle handlers share value and positional grammar", () => {
   expect(parseUpCommandOptions([".", "--name=worker", "--effort", "high", "--json"])).toEqual({ target: ".", agentName: "worker", reasoningEffort: "high" });
   expect(parseUpCommandOptions(["help"]).target).toBe("help");
-  expect(parseSetupCommandOptions(["--source-root", ".", "--default-harness=pi", "--context-root=/work"], "/default")).toEqual({ currentDirectory: "/work", sourceRoots: [resolve(".")], defaultHarness: "pi", installMcp: true });
-  expect(parseSetupCommandOptions(["--no-mcp"], "/default")).toEqual({ currentDirectory: "/default", sourceRoots: [], defaultHarness: null, installMcp: false });
+  expect(parseSetupCommandOptions(["--source-root", ".", "--default-harness=pi", "--context-root=/work"], "/default")).toEqual({ currentDirectory: "/work", sourceRoots: [resolve(".")], defaultHarness: "pi", installMcp: true, dryRun: false });
+  expect(parseSetupCommandOptions(["--no-mcp", "--dry-run"], "/default")).toEqual({ currentDirectory: "/default", sourceRoots: [], defaultHarness: null, installMcp: false, dryRun: true });
   expect(() => parseSetupCommandOptions(["--source-root="], "/default")).toThrow("missing value");
   expect(parseDrainTimeout("9".repeat(400))).toBeNull();
 });

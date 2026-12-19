@@ -1203,6 +1203,8 @@ CREATE INDEX IF NOT EXISTS idx_deliveries_target_node_id
   ON deliveries (target_node_id);
 CREATE INDEX IF NOT EXISTS idx_delivery_attempts_created_at
   ON delivery_attempts (created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_delivery_attempts_delivery_id
+  ON delivery_attempts (delivery_id, created_at);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_durable_actions_idempotency_key
   ON durable_actions (authority_cell_id, kind, idempotency_key)
   WHERE idempotency_key IS NOT NULL;

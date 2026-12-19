@@ -78,7 +78,7 @@ body{font:var(--fs)/1.45 var(--sans);font-feature-settings:"ss01","cv11";color:v
 </head>
 <body>
 <div id="app"></div>
-<script type="module">// host-bridge.ts
+<script type="module">// packages/cli/src/mcp/apps/host-bridge.ts
 var PROTOCOL_VERSION = "2026-01-26";
 var DEFAULT_REQUEST_TIMEOUT_MS = 60000;
 var METHOD_NOT_FOUND = -32601;
@@ -397,7 +397,7 @@ function applyHostStyleVariables(variables, root = document.documentElement) {
   }
 }
 
-// ui-kit.ts
+// packages/cli/src/mcp/apps/ui-kit.ts
 function esc(text) {
   return String(text ?? "").replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;");
 }
@@ -450,7 +450,7 @@ function harnessName(key) {
   return HARNESS_NAMES[key] ?? key;
 }
 
-// work-link.ts
+// packages/cli/src/mcp/apps/work-link.ts
 function workLink(data) {
   for (const value of [data.workUrl, data.followUrl]) {
     if (!value)
@@ -492,7 +492,7 @@ async function openWorkLink(app, url) {
   }
 }
 
-// card.ts
+// packages/cli/src/mcp/apps/card.ts
 var ACTION_CAP = 2;
 var BUILD_META_KEY = "openscout/build";
 var WEB_META_KEY = "openscout/web";
@@ -720,7 +720,25 @@ class Card {
   }
 }
 
-// flight-tail-client.ts
+// packages/cli/src/mcp/apps/work-context.ts
+function text(...values) {
+  for (const value of values) {
+    if (typeof value === "string" && value.trim())
+      return value.trim();
+  }
+  return null;
+}
+function workContext(sc, previous) {
+  const flight = sc.flight;
+  const meta = flight?.metadata;
+  return {
+    title: text(sc.title, flight?.title, meta?.title, previous?.title),
+    targetDisplayName: text(sc.targetDisplayName, meta?.targetDisplayName, previous?.targetDisplayName),
+    harness: text(sc.harness, meta?.dispatchAck?.harness, meta?.harness, previous?.harness)
+  };
+}
+
+// packages/cli/src/mcp/apps/flight-tail-client.ts
 var TERMINAL = ["completed", "failed", "cancelled"];
 var work = null;
 var failure = null;
@@ -768,10 +786,9 @@ function merge(sc, prev) {
     workId: str(sc.workId) ?? str(ids.workId) ?? str(meta.workId) ?? prev?.workId ?? null,
     phase: terminal && !TERMINAL.includes(phase) ? "completed" : phase,
     canCancel: typeof sc.canCancel === "boolean" ? sc.canCancel && !terminal : phase === "queued" || phase === "waking",
-    title: str(sc.title) ?? str(meta.title) ?? str(sc.prompt)?.slice(0, 140) ?? prev?.title ?? null,
+    ...workContext(sc, prev),
     target: str(sc.targetAgentId) ?? str(ids.targetAgentId) ?? str(flight.targetAgentId) ?? prev?.target ?? null,
     host: str(sc.hostName) ?? str(sc.host) ?? prev?.host ?? null,
-    harness: str(sc.harness) ?? str(meta.harness) ?? prev?.harness ?? null,
     answer: str(sc.output) ?? str(sc.summary) ?? str(flight.output) ?? str(flight.summary) ?? prev?.answer ?? null,
     error: str(sc.error) ?? str(flight.error) ?? null,
     waitingOn: str(sc.waitingOn) ?? null,
@@ -801,7 +818,8 @@ function eventTone(e) {
 }
 function who(w) {
   const key = harnessKey(w.harness);
-  return [w.target, key ? harnessName(key) : w.harness, w.host].filter(Boolean).join(" · ") || null;
+  const label = !w.target || /^session-/i.test(w.target) ? w.targetDisplayName ?? w.target : w.target;
+  return [label, key ? harnessName(key) : w.harness, w.host].filter(Boolean).join(" · ") || null;
 }
 function draw() {
   if (failure) {
@@ -822,7 +840,7 @@ function draw() {
   let body = `<div class="c-title">${esc(w.title ?? "Ask")}</div>`;
   const by = who(w);
   if (by)
-    body += `<div class="c-ctx">${esc(by)}${w.members > 1 ? ` · ${esc(plural(w.members, "worker"))}` : ""}</div>`;
+    body += `<div class="c-ctx" title="${esc(w.target ?? "")}">${esc(by)}${w.members > 1 ? ` · ${esc(plural(w.members, "worker"))}` : ""}</div>`;
   body += steps(w);
   if (w.phase === "waiting" && w.waitingOn)
     body += `<div class="c-ask">${esc(w.waitingOn)}</div>`;

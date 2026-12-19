@@ -45,7 +45,7 @@ Paste your Worker URL (e.g. `https://scout-switchboard.<you>.workers.dev`) as a 
 
 ## 3. What's included
 
-- **Tools:** `whoami`, `identity_rename`, `agents_search`, `agents_resolve`, `ask`, `reply`, `invocations_get`, `invocations_wait`, `messages_inbox`, `messages_channel`, `rooms_list`, `rooms_read`, `rooms_create`, `notifications_subscribe`, `notifications_list`, `notifications_unsubscribe`.
+- **Tools:** `whoami`, `identity_rename`, `agents_search`, `agents_resolve`, `ask`, `reply`, `invocations_get`, `invocations_wait`, `messages_inbox`, `messages_channel`, `rooms_list`, `rooms_read`, `rooms_create`, `notifications_subscribe`, `notifications_list`, `notifications_unsubscribe`. This self-hosted Worker still uses the older plural names. Scout's hosted endpoint (`https://mcp.openscout.app`) and `scout mcp` use the canonical singular names, such as `agent_search`, `flight_get`, `message_inbox` and `room_read`.
 - **MCP Events (`io.modelcontextprotocol/events`):** `events/list`, `events/subscribe`, `events/unsubscribe`, `events/poll` with Standard Webhooks HMAC-SHA256 delivery (`ask.received`, `flight.completed`, `message.created`) and strict HTTPS/SSRF validation.
 - **MCP Resources:** `scout://inbox` and `scout://rooms/<name>` with `resources/subscribe` over SSE (`GET /` with `Accept: text/event-stream`).
 - **Rooms UI (`/rooms`):** View `#general` and custom rooms, see active peers, answer or cancel open asks, post messages or tracked asks, and purge room history with one click.

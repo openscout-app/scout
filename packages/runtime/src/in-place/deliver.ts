@@ -1,3 +1,4 @@
+import { resolveSessionDeliveryLadder } from "./ladder.js";
 import { COMPOSER_METHODS, TERMINAL_METHODS, computerAgentCan, submitComputerAgentComposer, typeIntoTtyWithComputerAgent } from "./computer-agent-composer.js";
 import { waitForBlindUserMessage } from "./session-input-port.js";
 import { CLAUDE_APP_LOCATION, ClaudeDesktopDeliveryError, claudeDesktopRouteAvailable, claudeDesktopSessionId, deliverToClaudeDesktop, type ClaudeDesktopDeps } from "./claude-desktop.js";
@@ -14,7 +15,7 @@ import type { ComputerAgentCall } from "../computer-use/index.js";
 //     its terminal host spawned it in (HERDR_PANE_ID, ORCA_TERMINAL_HANDLE,
 //     TMUX_PANE) — the same answer, with no integration needed.
 //
-// Getting in, in the order of `IN_PLACE_HOSTS` (OPENSCOUT_IN_PLACE_ORDER
+// Getting in, in the order of `resolveInPlaceOrder()` (OPENSCOUT_IN_PLACE_ORDER
 // overrides it):
 //   herdr    — `herdr agent prompt`, which submits through Herdr's agent surface.
 //   orca     — `orca terminal send --enter`, Orca's own terminal input.
@@ -154,7 +155,7 @@ export type DeliverInPlaceDeps = {
   claudeDesktop?: ClaudeDesktopDeps;
   /** Asks the session's Scout channel; injectable for tests. Never rejects. */
   askClaudeChannel?: (request: { op: "ping"; sessionId: string } | { op: "deliver"; sessionId: string; body: string }) => Promise<ClaudeChannelReply>;
-  /** Preferred host order; defaults to OPENSCOUT_IN_PLACE_ORDER, then IN_PLACE_HOSTS. */
+  /** Preferred host order; defaults to OPENSCOUT_IN_PLACE_ORDER, then the session ladder. */
   order?: readonly InPlaceHost[];
 };
 
@@ -182,7 +183,10 @@ export function resolveInPlaceOrder(env: NodeJS.ProcessEnv = process.env): InPla
     .map((entry) => (entry === "lattices" || entry === "scout-computer" ? "terminal" : entry))
     .filter((entry): entry is InPlaceHost => (IN_PLACE_HOSTS as readonly string[]).includes(entry));
   const unique = [...new Set(named)];
-  return [...unique, ...IN_PLACE_HOSTS.filter((host) => !unique.includes(host))];
+  const defaults = resolveSessionDeliveryLadder(null).flatMap(kind =>
+    IN_PLACE_HOSTS.filter(host => kind === (host === "channel" || host === "t3" ? "protocol"
+      : host === "terminal" ? "gui" : "terminal")));
+  return [...unique, ...defaults.filter(host => !unique.includes(host))];
 }
 
 /**
@@ -362,7 +366,7 @@ export type InPlaceActivity = "idle" | "busy" | "blocked" | "composing" | "unkno
 
 /** Where a session is open and whether it can take a new turn. Nothing is typed. */
 export type InPlaceProbe =
-  | { live: true; via: InPlaceVia; location: string; activity: InPlaceActivity }
+  | { live: true; via: InPlaceVia; location: string; activity: InPlaceActivity; tmuxTarget?: string }
   /**
    * No place Scout can type into. `held` says a harness process still has the
    * session open, so it is running somewhere out of reach, not closed.
@@ -448,7 +452,7 @@ async function probeInPlaceHost(
     } else if (activity === "idle") {
       activity = composerActivity(await tmuxDraft(candidates.tmux.target, deps), activity);
     }
-    return { live: true, via: "tmux", location: candidates.tmux.location, activity };
+    return { live: true, via: "tmux", location: candidates.tmux.location, tmuxTarget: candidates.tmux.target, activity };
   }
   if (host === "t3" && candidates.t3) {
     return { live: true, via: "t3", location: t3Location(candidates.t3.threadId), activity: await harnessActivity() };

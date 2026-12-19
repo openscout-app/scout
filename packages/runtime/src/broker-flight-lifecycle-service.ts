@@ -58,7 +58,7 @@ type FlightLifecycleJournal = {
   getMessage?: (id: string) => MessageRecord | undefined;
   getFlight?: (id: string) => FlightRecord | undefined;
   getCurrentFlightForInvocation?: (invocationId: string) => FlightRecord | undefined;
-  visitDeliveries(visitor: (delivery: DeliveryIntent) => void | Promise<void>, options?: { activeOnly?: boolean }): Promise<void>;
+  visitDeliveries(visitor: (delivery: DeliveryIntent) => void | Promise<void>, options?: { activeOnly?: boolean; messageId?: string; agentsOnly?: boolean }): Promise<void>;
   listDeliveryAttempts?: (deliveryId: string) => DeliveryAttempt[];
 };
 
@@ -203,7 +203,7 @@ export function deliveryStatusForFlight(flight: FlightRecord): DeliveryStatus | 
 export function staleLocalDeliveryReason(
   snapshot: RuntimeSnapshot,
   delivery: DeliveryIntent,
-  options: { now?: number; graceMs?: number; latestAttemptAt?: number } = {},
+  options: { now?: number; graceMs?: number; latestAttemptAt?: number; endpoints?: AgentEndpoint[] } = {},
 ): string | null {
   if (delivery.metadata?.externalSession === true) return null;
   if (delivery.targetKind !== "agent" || !staleReconcileableDeliveryStatuses.has(delivery.status)) {
@@ -231,7 +231,7 @@ export function staleLocalDeliveryReason(
     return null;
   }
 
-  const endpoints = Object.values(snapshot.endpoints)
+  const endpoints = options.endpoints ?? Object.values(snapshot.endpoints)
     .filter((endpoint) => endpoint.agentId === delivery.targetId);
   if (endpoints.length === 0) {
     return null;
@@ -518,7 +518,9 @@ export class BrokerFlightLifecycleService {
     return true;
   };
 
-  readonly reconcileStaleLocalDeliveries = async (): Promise<void> => {
+  readonly reconcileStaleLocalDeliveries = async (messageId?: string): Promise<void> => {
+    const byAgent = new Map<string, AgentEndpoint[]>();
+    let examined = 0;
     const now = this.now();
     let snapshot: RuntimeSnapshot | undefined;
     let messageFreeSnapshot: RuntimeSnapshot | undefined;
@@ -527,20 +529,32 @@ export class BrokerFlightLifecycleService {
       // Terminal/non-agent records cannot reconcile; avoid a full registry copy
       // on every incoming message when the scan contains no eligible records.
       if (delivery.targetKind !== "agent" || !staleReconcileableDeliveryStatuses.has(delivery.status)) return;
-      snapshot ??= this.options.runtime.peek?.() ?? this.options.runtime.snapshot();
+      if (messageId && delivery.messageId !== messageId) return;
+      if (!messageId && ++examined % 128 === 0) await new Promise<void>(resolve => setImmediate(resolve));
+      if (!snapshot) {
+        snapshot = this.options.runtime.peek?.() ?? this.options.runtime.snapshot();
+        for (const endpoint of Object.values(snapshot.endpoints)) {
+          const bucket = byAgent.get(endpoint.agentId) ?? [];
+          bucket.push(endpoint);
+          byAgent.set(endpoint.agentId, bucket);
+        }
+      }
+      const endpoints = byAgent.get(delivery.targetId);
+      if (!endpoints) return;
+      messageFreeSnapshot ??= { ...snapshot, messages: {} };
+      if (!staleLocalDeliveryReason(messageFreeSnapshot, delivery, { now, endpoints })) return;
       const latestAttemptAt = this.options.journal
         .listDeliveryAttempts?.(delivery.id)
         .at(-1)?.createdAt;
       // Message age can only make a candidate younger. If other timestamps or
       // the endpoint state already rule out reconciliation, avoid opening a
       // cold history view for every active delivery on every accepted message.
-      messageFreeSnapshot ??= { ...snapshot, messages: {} };
-      if (!staleLocalDeliveryReason(messageFreeSnapshot, delivery, { now, latestAttemptAt })) return;
+      if (!staleLocalDeliveryReason(messageFreeSnapshot, delivery, { now, latestAttemptAt, endpoints })) return;
       const message = delivery.messageId
         ? await readMessageRecord(snapshot.messages, delivery.messageId) : undefined;
       const reason = staleLocalDeliveryReason({
         ...snapshot, messages: message ? { [message.id]: message } : {},
-      }, delivery, { now, latestAttemptAt });
+      }, delivery, { now, latestAttemptAt, endpoints });
       if (!reason) {
         return;
       }
@@ -564,7 +578,7 @@ export class BrokerFlightLifecycleService {
         && !(current.leaseOwner && typeof current.leaseExpiresAt === "number"
           && current.leaseExpiresAt > this.now()));
       if (changed) this.options.warn?.(`[openscout-runtime] reconciled stale local delivery ${delivery.id}: ${reason}`);
-    }, { activeOnly: true });
+    }, { activeOnly: true, messageId, agentsOnly: true });
   };
 
   /** Closes open flights that this newly finished flight took over. */
@@ -767,7 +781,7 @@ export class BrokerFlightLifecycleService {
         leaseOwner: null,
         leaseExpiresAt: null,
       });
-    });
+    }, { messageId: invocation.messageId });
   }
 
   private now(): number {

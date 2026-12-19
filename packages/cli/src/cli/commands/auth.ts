@@ -241,6 +241,7 @@ export function renderAuthCommandHelp(): string {
     "  scout auth login --no-host           Account only (the default)",
     "  scout auth login --no-browser        Print the sign-in page instead of opening it",
     "  scout auth login --label <text>      Name the key this sign-in makes (default: Scout CLI on <host>)",
+    "  scout auth login --owner <profile>   Ask that account's owner to approve in the Scout app (e.g. arach)",
     "  scout auth login --key <key|->       Save a download key you already have (- reads stdin)",
     "  scout auth login --json              Print one JSON value when signed in; prompts go to stderr",
     "  scout auth status                    Show account sign-in and host fleet identity",
@@ -370,6 +371,9 @@ export async function runAuthLogin(
   const flag = readFlagValue(args, "--key");
   if (flag !== undefined && readFlagValue(args, "--label") !== undefined) {
     throw new ScoutCliError("--label names the key a browser sign-in makes; a pasted --key keeps the name it was made with.");
+  }
+  if (flag !== undefined && readFlagValue(args, "--owner") !== undefined) {
+    throw new ScoutCliError("--owner asks for approval of a browser sign-in; a pasted --key needs none.");
   }
   let pasted: string | undefined;
   if (flag === "-") {
@@ -576,6 +580,30 @@ export function sanitizeLoginLabel(raw: string): string {
 
 const CANCELLED = "Sign-in cancelled. Nothing was saved.";
 
+const OWNER_HANDLE_PATTERN = /^[a-z0-9](?:[a-z0-9-]{0,37}[a-z0-9])?$/;
+const OWNER_USAGE = "--owner must be a Scout profile such as arach or https://oscout.net/arach";
+
+/** `arach`, `@arach`, `oscout.net/arach` or `https://oscout.net/arach` → `arach`. */
+export function parseOwnerHandle(raw: string): string {
+  let value = raw.trim();
+  if (value.startsWith("@")) value = value.slice(1);
+  let handle: string;
+  if (!value.includes("/")) {
+    handle = value.toLowerCase();
+  } else {
+    let url: URL;
+    try {
+      url = new URL(value.includes("://") ? value : `https://${value}`);
+    } catch {
+      throw new ScoutCliError(OWNER_USAGE);
+    }
+    if (url.protocol !== "https:" || url.host !== "oscout.net" || url.search || url.hash) throw new ScoutCliError(OWNER_USAGE);
+    handle = url.pathname.replace(/^\/+|\/+$/g, "").toLowerCase();
+  }
+  if (!OWNER_HANDLE_PATTERN.test(handle)) throw new ScoutCliError(OWNER_USAGE);
+  return handle;
+}
+
 function mayOpenBrowser(context: ScoutCommandContext, args: string[]): boolean {
   if (args.includes("--no-browser") || !context.isTty) return false;
   return !context.env.SSH_CONNECTION?.trim() && !context.env.SSH_TTY?.trim();
@@ -601,6 +629,8 @@ async function deviceSignIn(context: ScoutCommandContext, args: string[], deps: 
   if (hostNode !== undefined && !HOST_NODE_PATTERN.test(hostNode)) {
     throw new ScoutCliError(`--node must match ${HOST_NODE_PATTERN.source}`);
   }
+  const rawOwner = readFlagValue(args, "--owner");
+  const owner = rawOwner === undefined ? undefined : parseOwnerHandle(rawOwner);
   const { signal, release } = cancellation(deps);
   try {
     let start;
@@ -608,7 +638,7 @@ async function deviceSignIn(context: ScoutCommandContext, args: string[], deps: 
       start = await postJson(
         fetchImpl,
         `${base}${CLI_DEVICE_CODE_PATH}`,
-        hostNode ? { label, node: hostNode } : { label },
+        { label, ...(hostNode ? { node: hostNode } : {}), ...(owner ? { owner } : {}) },
         signal,
       );
     } catch (error) {
@@ -617,6 +647,9 @@ async function deviceSignIn(context: ScoutCommandContext, args: string[], deps: 
     }
     if (start.response.status === 429) {
       throw new ScoutCliError("Too many sign-in attempts from this address. Wait a few minutes, then try again.");
+    }
+    if (owner && start.response.status === 400 && start.body?.error === "unknown_owner") {
+      throw new ScoutCliError(`No Scout profile takes sign-in requests as "${owner}". Check the name, or sign in without --owner.`);
     }
     if (!start.response.ok) {
       const reason = start.body?.error ? ` (${start.body.error})` : "";
@@ -633,6 +666,10 @@ async function deviceSignIn(context: ScoutCommandContext, args: string[], deps: 
     context.stderr(opened
       ? "Opened your browser. Sign in or make an account there, then approve this terminal."
       : "Open it on any device with a browser, sign in or make an account, then approve this terminal.");
+    // The host names the owner back only when it accepted the request for that account.
+    if (owner && start.body?.owner === owner) {
+      context.stderr(`Asked ${owner} to approve in the Scout app. Either way works: the app or the page.`);
+    }
     context.stderr("Waiting for approval…");
     context.stderr(`${describeSignInExpiry(grant.expiresIn)} Press Ctrl-C to cancel.`);
     const cancelled = async (): Promise<ScoutCliError> => {

@@ -20,15 +20,22 @@ what is working.
 From a checkout of this repository:
 
 ```bash
+bun scripts/build-radar-plugin.ts --dry-run /path/to/new/folder
 bun scripts/build-radar-plugin.ts /path/to/new/folder
 claude plugin install /path/to/new/folder
 ```
 
+The dry run validates the version and Radar card digest and lists the seven
+files without creating a folder. The build copies the existing CLI card; it
+does not regenerate it. Use the built folder, not the source directory.
 The server needs Node.js 18 or newer and has no dependencies.
 
 ## Privacy
 
-Scout Radar reads files on this machine and writes nothing. It keeps nothing
+Set `SCOUT_RADAR_OFFLINE=1` to skip the runtime probe entirely. Radar then
+uses local files and Peek is unavailable.
+
+The server reads files on this machine and writes nothing. It keeps nothing
 between calls, starts no process, and connects to nothing but the Scout
 runtime on this machine's loopback address.
 
@@ -41,7 +48,11 @@ Without the Scout runtime it reads only these paths. `~/.claude` is
 | `<session folder>/.git/HEAD` | The branch of each live Claude Code session. For a worktree, the `HEAD` file its `.git` file points to. |
 | `~/.claude/projects/*/` | File names and modification times, to count recent sessions and find a live session's subagents. It opens no file there. |
 | `~/.codex/session_index.jsonl` | Codex thread ids, names and update times. It reads at most the last 4 MiB. |
-| `~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl` | The first line of each file from the last 2 days, at most 64 KiB, and only its session id, folder, git branch, originator and parent thread. It skips Codex's automatic Guardian reviews. |
+| `~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl` | Up to 64 KiB from the start of each rollout today and yesterday. Only the first record is parsed, and only a `session_meta` record supplies the id, folder, git branch and parent thread. It excludes known Guardian reviews. |
+
+Codex rollout files are transcripts. The prefix can include instructions
+and message bytes. Radar does not return these or parse subsequent records.
+An incomplete header is skipped. `activeOnly: true` skips Codex files entirely.
 
 It checks whether each Claude Code process is still running with a signal-0
 check, which does not affect the process.
@@ -49,8 +60,10 @@ check, which does not affect the process.
 With the Scout runtime it calls `http://127.0.0.1:43110/health` (300 ms
 timeout) and then `/v1/observed-sessions/radar` or
 `/v1/observed-sessions/brief` (3 s timeout). `OPENSCOUT_BROKER_URL` changes
-the port; any address other than `127.0.0.1`, `localhost` or `[::1]` is
-ignored. It does not follow redirects.
+the address. Only HTTP on `127.0.0.1`, `localhost` or `[::1]` is accepted.
+An invalid setting, a redirect, or a runtime refusal is an error, not a
+reason to query a different instance or fall back to a file sweep. The
+runtime can read transcripts to produce redacted briefs and session summaries.
 
 Session titles, folder names and branch names from these reads go into the
 tool result, so they become part of your conversation with Claude.

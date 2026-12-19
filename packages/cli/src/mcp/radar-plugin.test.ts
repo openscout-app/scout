@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -21,13 +21,14 @@ function write(path: string, text: string): void {
   writeFileSync(path, text);
 }
 
-function rolloutDir(now = Date.now()): string {
+function rolloutDir(now = Date.now(), root = codex): string {
   const day = new Date(now);
-  return join(codex, "sessions", String(day.getFullYear()), String(day.getMonth() + 1).padStart(2, "0"), String(day.getDate()).padStart(2, "0"));
+  return join(root, "sessions", String(day.getFullYear()), String(day.getMonth() + 1).padStart(2, "0"), String(day.getDate()).padStart(2, "0"));
 }
 
 beforeAll(() => {
   home = mkdtempSync(join(tmpdir(), "scout-radar-plugin-"));
+  buildRadarPlugin(join(home, "plugin"));
   claude = join(home, "claude");
   codex = join(home, "codex");
   process.env.CLAUDE_CONFIG_DIR = claude;
@@ -109,9 +110,51 @@ describe("Scout Radar plugin sweep", () => {
     expect(text).toContain("Needs you (1)");
     expect(text).toContain("Fix retry backoff");
     expect(text).toContain("payments@fix/retry");
-    expect(text).toContain("No transcript was opened.");
+    expect(text).toContain("64 KiB");
+    const full = JSON.stringify(radar.sweep({}));
+    expect(full).not.toContain("transcript text");
+    expect(full).not.toContain("never-read-this-secret");
+    expect(full).not.toContain("x".repeat(1000));
     expect(text).not.toContain("never-read-this-secret");
     expect(text).not.toContain("transcript text");
+  });
+
+  test("does not follow a symlinked index or leak unrelated project counts", () => {
+    const other = join(home, "other");
+    mkdirSync(other);
+    symlinkSync(join(codex, "session_index.jsonl"), join(other, "session_index.jsonl"));
+    process.env.CODEX_HOME = other;
+    try {
+      const result = radar.sweep({ project: "payments-docs" });
+      expect(result.radar.sessions).toEqual([]);
+      expect(result.recentClaude).toBe(0);
+      expect(radar.sweep({}).radar.sessions.some((s: any) => s.identity.harness === "codex")).toBe(false);
+    } finally {
+      process.env.CODEX_HOME = codex;
+    }
+  });
+
+  test("never parses a message, later record, or over-limit header as Codex metadata", () => {
+    const other = join(home, "bounded");
+    const ids = ["wrong-kind", "later", "oversized"];
+    const index = ids.map(id => JSON.stringify({ id, updated_at: Date.now() })).join("\n");
+    write(join(other, "session_index.jsonl"), index);
+    process.env.CODEX_HOME = other;
+    const dir = rolloutDir(Date.now(), other);
+    try {
+      const payload = { cwd: "/not-metadata", instructions: "not-for-the-result" };
+      const header = (id: string) => JSON.stringify({ type: "session_meta", payload: { id, ...payload } });
+      write(join(dir, "rollout-a.jsonl"), JSON.stringify({ type: "response_item", payload: { id: ids[0], ...payload } }));
+      write(join(dir, "rollout-b.jsonl"), "{}\n" + header("later"));
+      write(join(dir, "rollout-c.jsonl"), " ".repeat(65536) + header("oversized"));
+      const result = radar.sweep({});
+      const rows = result.radar.sessions.filter((s: any) => s.identity.harness === "codex");
+      expect(rows).toHaveLength(3);
+      expect(rows.every((s: any) => s.cwd === null)).toBe(true);
+      expect(JSON.stringify(result)).not.toContain("not-for-the-result");
+    } finally {
+      process.env.CODEX_HOME = codex;
+    }
   });
 
   test("activeOnly keeps only sessions that work or need the operator", () => {
@@ -122,38 +165,30 @@ describe("Scout Radar plugin sweep", () => {
   test("only ever reads a runtime on the loopback address", () => {
     expect(radar.runtimeBase({})).toBe("http://127.0.0.1:43110");
     expect(radar.runtimeBase({ OPENSCOUT_BROKER_URL: "http://127.0.0.1:24400" })).toBe("http://127.0.0.1:24400");
-    expect(radar.runtimeBase({ OPENSCOUT_BROKER_URL: "http://localhost:24400/x" })).toBe("http://localhost:24400");
-    expect(radar.runtimeBase({ OPENSCOUT_BROKER_URL: "http://example.com:43110" })).toBe("http://127.0.0.1:43110");
-    expect(radar.runtimeBase({ OPENSCOUT_BROKER_URL: "https://127.0.0.1:43110" })).toBe("http://127.0.0.1:43110");
+    expect(radar.runtimeBase({ OPENSCOUT_BROKER_URL: "http://localhost:24400/x" })).toBe("http://127.0.0.1:24400");
+    expect(radar.runtimeBase({ OPENSCOUT_BROKER_URL: "http://example.com:43110" })).toBeNull();
+    expect(radar.runtimeBase({ OPENSCOUT_BROKER_URL: "https://127.0.0.1:43110" })).toBeNull();
   });
 });
 
 /** Runs the plugin server over stdio and sends it JSON-RPC requests, one per line. */
 async function talk(env: Record<string, string>, requests: unknown[]): Promise<any[]> {
-  const proc = Bun.spawn(["node", SERVER], {
+  const proc = Bun.spawn(["node", join(home, "plugin/server/radar.mjs")], {
+    cwd: home,
     stdin: "pipe",
     stdout: "pipe",
     stderr: "pipe",
     env: { PATH: process.env.PATH ?? "", HOME: home, CLAUDE_CONFIG_DIR: claude, CODEX_HOME: codex, ...env },
   });
   for (const request of requests) proc.stdin.write(`${JSON.stringify(request)}\n`);
-  proc.stdin.flush();
-  const replies: any[] = [];
-  const reader = proc.stdout.getReader();
-  let buffer = "";
-  const wanted = requests.filter((r: any) => r.id !== undefined).length;
-  while (replies.length < wanted) {
-    const { value, done } = await reader.read();
-    if (done) break;
-    buffer += new TextDecoder().decode(value);
-    let newline;
-    while ((newline = buffer.indexOf("\n")) !== -1) {
-      replies.push(JSON.parse(buffer.slice(0, newline)));
-      buffer = buffer.slice(newline + 1);
-    }
-  }
   proc.stdin.end();
-  await proc.exited;
+  const [stdout, stderr, exit] = await Promise.all([
+    new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited,
+  ]);
+  expect(exit).toBe(0);
+  expect(stderr).toBe("");
+  const replies = stdout.trim().split("\n").map(line => JSON.parse(line));
+  expect(replies).toHaveLength(requests.filter((r: any) => r.id !== undefined).length);
   return replies.sort((a, b) => a.id - b.id);
 }
 
@@ -197,17 +232,20 @@ describe("Scout Radar plugin server", () => {
       schema: "scout.session-radar/v1", nodeId: "air", scannedAt: Date.now(), availability: "available", totalMatched: 1, truncated: false,
       sessions: [{ identity: { nodeId: "air", harness: "claude", nativeSessionId: "r-1" }, links: [{ kind: "agent", id: "tlm" }], title: "Ship the radar", cwd: "/x/scout", repoName: "scout", branch: "main", activity: { state: "waiting_for_approval", lastActivityAt: Date.now(), ageSeconds: 1, activeTool: "Bash" }, headline: "Ship the radar", changedFileCount: 2, hasBlocker: true, blockers: ["Bash: bun run build"] }],
     };
-    let refuse = false;
+    let status = 200;
+    const brief = { schema: "scout.session-brief/v1", identity: body.sessions[0]!.identity,
+      title: "Ship the radar", recentActions: [], activity: { state: "working" } };
     const seen: string[] = [];
     const server = Bun.serve({
       port: 0,
       hostname: "127.0.0.1",
       fetch(request) {
         const url = new URL(request.url);
-        seen.push(url.pathname);
-        if (url.pathname === "/health") return Response.json({ ok: true });
-        if (refuse) return Response.json({ error: "forbidden", hint: "this client may not read sessions" }, { status: 403 });
-        return Response.json(body);
+        seen.push(url.pathname + url.search);
+        if (status === 302) return Response.redirect(url.origin + "/unexpected");
+        if (url.pathname === "/health") return Response.json({ ok: true, nodeId: "air" });
+        if (status !== 200) return Response.json({ error: "forbidden", hint: "private diagnostic" }, { status });
+        return Response.json(url.pathname.endsWith("/brief") ? brief : body);
       },
     });
     try {
@@ -218,12 +256,45 @@ describe("Scout Radar plugin server", () => {
       expect(answered.result.content[0].text).toContain("waiting for: Bash: bun run build");
       expect(answered.result.content[0].text).toContain("ref: air/claude/r-1");
       expect(answered.result.content[0].text).toContain("tlm (Claude Code)");
-      expect(seen).toContain("/v1/observed-sessions/radar");
+      expect(seen).toContain("/v1/observed-sessions/radar?activeOnly=true");
 
-      refuse = true;
-      const [refused] = await talk(env, [call(1, "session_radar")]);
-      expect(refused.result.isError).toBe(true);
-      expect(refused.result.content[0].text).toContain("this client may not read sessions");
+      seen.length = 0;
+      const rejected = await talk(env, [
+        call(1, "session_peek", { on: "peer", ref: "s1" }),
+        call(2, "scout_session_peek", { on: "peer", ref: "s1" }),
+        call(3, "scout_radar_snapshot", { mode: "fleet" }),
+        call(4, "scout_radar_snapshot", { mode: "local", on: "peer" }),
+        call(5, "session_radar", { on: "peer" }),
+        call(6, "session_radar", { limit: 101 }),
+        call(7, "session_radar", { since: "bad" }),
+      ]);
+      expect(rejected.every(r => r.result.isError)).toBe(true);
+      expect(seen).toEqual([]);
+      const [offline] = await talk({ ...env, SCOUT_RADAR_OFFLINE: "1" }, [call(1, "session_radar")]);
+      expect(offline.result._meta["openscout/sweep"]).toBeDefined();
+      expect(seen).toEqual([]);
+      const [foreign] = await talk(env, [call(1, "session_peek", { ref: "peer/claude/r-1" })]);
+      expect(foreign.result.isError).toBe(true);
+      expect(seen).toEqual(["/health"]);
+
+      const [peek, refresh, plain, mismatch] = await talk(env, [
+        call(1, "session_peek", { ref: "air/claude/r-1" }),
+        call(2, "scout_session_peek", { ref: "air/claude/r-1" }),
+        call(3, "session_peek", { ref: "tlm" }),
+        call(4, "session_peek", { ref: "air/claude/r-2" }),
+      ]);
+      for (const r of [peek, refresh, plain]) expect(r.result.structuredContent).toEqual(brief);
+      expect(mismatch.result.isError).toBe(true);
+      expect(seen.filter(path => path === "/v1/observed-sessions/brief?nodeId=air&harness=claude&nativeSessionId=r-1")).toHaveLength(2);
+      expect(seen).toContain("/v1/observed-sessions/brief?ref=tlm");
+
+      for (status of [403, 302, 503]) {
+        const [refused] = await talk(env, [call(1, "session_radar")]);
+        expect(refused.result.isError).toBe(true);
+        expect(refused.result._meta["openscout/sweep"]).toBeUndefined();
+        expect(JSON.stringify(refused)).not.toContain("private diagnostic");
+      }
+      expect(seen).not.toContain("/unexpected");
     } finally {
       server.stop(true);
     }
@@ -233,7 +304,14 @@ describe("Scout Radar plugin server", () => {
 describe("Scout Radar plugin build", () => {
   test("writes the plugin, the card page and the license into a new folder", () => {
     const out = join(home, "built");
+    const plan = buildRadarPlugin(out, { dryRun: true });
+    expect(existsSync(out)).toBe(false);
     const files: string[] = buildRadarPlugin(out);
+    expect(files).toEqual(plan);
+    expect(files.sort()).toEqual([".claude-plugin/plugin.json", ".mcp.json", "LICENSE", "README.md",
+      "server/radar.html", "server/radar.mjs", "skills/radar/SKILL.md"]);
+    expect(readFileSync(join(out, "server/radar.html")).equals(
+      readFileSync(join(REPO, "packages/cli/src/mcp/apps/html/radar.html")))).toBe(true);
     for (const file of files) expect(existsSync(join(out, file))).toBe(true);
     const manifest = JSON.parse(readFileSync(join(out, ".claude-plugin/plugin.json"), "utf8"));
     const mcp = JSON.parse(readFileSync(join(out, ".mcp.json"), "utf8"));
@@ -241,6 +319,21 @@ describe("Scout Radar plugin build", () => {
     expect(mcp.mcpServers["scout-radar"].args).toEqual(["${CLAUDE_PLUGIN_ROOT}/server/radar.mjs"]);
     expect(readFileSync(join(out, "server/radar.html"), "utf8")).toContain("<title>Scout Radar</title>");
     expect(() => buildRadarPlugin(out)).toThrow(/already exists/u);
+  });
+
+  test("a missing packaged card fails explicitly instead of searching the host checkout", async () => {
+    const page = join(home, "plugin/server/radar.html");
+    const bytes = readFileSync(page);
+    rmSync(page);
+    try {
+      const [missing] = await talk({ SCOUT_RADAR_OFFLINE: "1" }, [
+        { jsonrpc: "2.0", id: 1, method: "resources/read", params: { uri: "ui://scout/radar.html" } },
+      ]);
+      expect(missing.error.code).toBe(-32603);
+      expect(missing.error.message).toContain("build-radar-plugin.ts");
+    } finally {
+      writeFileSync(page, bytes);
+    }
   });
 
   test("the README names every path the sweep reads", () => {

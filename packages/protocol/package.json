@@ -1,6 +1,6 @@
 {
   "name": "@openscout/protocol",
-  "version": "0.10.2",
+  "version": "0.10.4",
   "description": "Typed protocol for the OpenScout local control plane",
   "license": "Apache-2.0",
   "type": "module",
@@ -54,6 +54,9 @@
     "prepack": "npm run build && node ../../scripts/prepare-publish-manifest.mjs .",
     "postpack": "node ../../scripts/restore-publish-manifest.mjs .",
     "postpublish": "node ../../scripts/restore-publish-manifest.mjs ."
+  },
+  "dependencies": {
+    "zod": "4.4.3"
   },
   "devDependencies": {
     "typescript": "^5"

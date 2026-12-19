@@ -141,7 +141,7 @@ test("an unreachable peer is a bounded per-machine failure, not empty activity",
     const machines = JSON.parse(result.stdout).machines;
     assert.equal(machines.filter(machine => machine.status === "ok").length, 2);
     assert.deepEqual(machines.find(machine => machine.nodeId === "unreachable"), {
-      nodeId: "unreachable", nodeName: "offline", local: false, status: "unavailable", error: "no answer in 3s",
+      nodeId: "unreachable", nodeName: "offline", local: false, status: "unavailable", error: "no answer in 1.5s",
     });
   } finally {
     delete nodes.unreachable;

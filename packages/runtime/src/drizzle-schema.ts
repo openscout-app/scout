@@ -729,6 +729,7 @@ export const deliveryAttemptsTable = sqliteTable("delivery_attempts", {
 }, (table) => [
   index("idx_delivery_attempts_epoch_id").on(sql`CASE WHEN created_at IS NULL THEN NULL WHEN CAST(created_at AS REAL) < 1000000000000 THEN CAST(CAST(created_at AS REAL) * 1000 AS INTEGER) ELSE CAST(created_at AS INTEGER) END DESC`, table.id),
   index("idx_delivery_attempts_created_at").on(desc(table.createdAt)),
+  index("idx_delivery_attempts_delivery_id").on(table.deliveryId, table.createdAt),
 ]);
 
 // -- durable_actions ---------------------------------------------------------

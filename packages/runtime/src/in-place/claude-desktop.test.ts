@@ -240,6 +240,21 @@ describe("deliverToClaudeDesktop", () => {
     }
   });
 
+  test("accepts only complete markdown renderings before Return", async () => {
+    const body = "Review:\n- **one**\n- two";
+    const rendered = "Review:\n• one\n• two";
+    for (const actual of [rendered, rendered.slice(0, -1), "draft " + rendered]) {
+      const path = await transcript();
+      const computer = fakeComputer({ path });
+      computer.deps.computerAgentCall = async (_, params) => params?.text === actual
+        ? { ok: true } : { ok: false, error: "No text element holds that text." };
+      const send = deliverToClaudeDesktop({ desktopSessionId: DESKTOP, transcriptPath: path, body }, computer.deps);
+      if (actual === rendered) await send;
+      else await refusal(send);
+      expect(methods(computer.calls).includes("key:return")).toBe(actual === rendered);
+    }
+  });
+
   test("never presses Return when the composer doesn't hold exactly the words", async () => {
     const path = await transcript();
     const computer = fakeComputer({ path, focus: { ok: false, error: "No text element holds that text." } });

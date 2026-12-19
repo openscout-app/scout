@@ -1346,6 +1346,12 @@ export function applyOpenScoutInstanceEnvironment(
   if (configPorts.broker) values.set("OPENSCOUT_BROKER_PORT", String(configPorts.broker));
   if (configPorts.web) values.set("OPENSCOUT_WEB_PORT", String(configPorts.web));
   if (configPorts.pairing) values.set("OPENSCOUT_PAIRING_PORT", String(configPorts.pairing));
+  // A socket-only client reaches the runtime through the one socket its parent
+  // handed it, such as a proxy that adds the parent's claim. Repointing it at
+  // the broker would bypass that parent. The isolation check still refuses a
+  // socket inside prod's directories.
+  const handedSocket = env.OPENSCOUT_BROKER_SOCKET_PATH?.trim();
+  if (env.OPENSCOUT_BROKER_SOCKET_ONLY === "1" && handedSocket) values.set("OPENSCOUT_BROKER_SOCKET_PATH", handedSocket);
   for (const [key, value] of values) {
     if (env[key] === value) continue;
     env[key] = value;
@@ -1508,13 +1514,28 @@ function spawnerInstance(base: Env): string | null {
   return normalized;
 }
 
+/** True only for plain HTTP loopback broker URLs (safe local overrides). */
+function isLoopbackHttpBrokerUrl(raw: string): boolean {
+  try {
+    const parsed = new URL(raw.trim());
+    if (parsed.protocol !== "http:") return false;
+    const host = parsed.hostname.toLowerCase();
+    return host === "127.0.0.1" || host === "localhost" || host === "::1" || host === "[::1]";
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Env for a terminal or agent a service launches. Always drops OPENSCOUT_INSTANCE
  * and the spawner's markers and sets OPENSCOUT_CLIENT_INSTANCE=<its instance>
  * (only CLI/client code reads it; service bootstraps never do).
- * - prod: every other OPENSCOUT_* value is kept. prod's apply() derives
- *   nothing, so they are the operator's genuine overrides (a prod broker on
- *   OPENSCOUT_BROKER_PORT=45555 must keep its agents on 45555).
+ * - prod: every other OPENSCOUT_* value is kept, except a non-loopback or HTTPS
+ *   OPENSCOUT_BROKER_URL (mesh daemons set OPENSCOUT_BROKER_URL to their peer-facing
+ *   self-signed HTTPS LAN/tailnet URL, which must never leak into local children).
+ *   prod's apply() derives nothing, so local loopback overrides (e.g.
+ *   OPENSCOUT_BROKER_PORT=45555 / OPENSCOUT_BROKER_URL=http://127.0.0.1:45555)
+ *   are preserved.
  * - non-prod: every instance-derived key is dropped too; a child that wants
  *   that broker follows the pointer, and a checkout's `bun run dev` overwrites
  *   whatever it inherited anyway.
@@ -1526,6 +1547,9 @@ export function buildUserSpawnEnvironment(base: Env = process.env): Env {
   const keepOverrides = instance !== null && isProdOpenScoutInstance(instance);
   const keys = keepOverrides ? OPENSCOUT_SPAWN_MARKER_ENV_KEYS : OPENSCOUT_USER_SPAWN_STRIPPED_ENV_KEYS;
   for (const key of keys) delete env[key];
+  if (keepOverrides && env.OPENSCOUT_BROKER_URL !== undefined && !isLoopbackHttpBrokerUrl(env.OPENSCOUT_BROKER_URL)) {
+    delete env.OPENSCOUT_BROKER_URL;
+  }
   delete env.OPENSCOUT_ATTRIBUTION_KEY_FILE;
   delete env.OPENSCOUT_OPERATOR_ATTRIBUTION_HANDOFF_FILE;
   env[OPENSCOUT_CLIENT_INSTANCE_ENV_KEY] = instance ?? OPENSCOUT_PROD_INSTANCE;

@@ -17,7 +17,7 @@
     },
     "packages/agent-sessions": {
       "name": "@openscout/agent-sessions",
-      "version": "0.10.2",
+      "version": "0.10.4",
       "dependencies": {
         "@opencode/client": "2.0.21",
         "@openscout/protocol": "workspace:*",
@@ -41,7 +41,7 @@
     },
     "packages/cli": {
       "name": "@openscout/scout",
-      "version": "0.10.2",
+      "version": "0.10.4",
       "bin": {
         "scout": "./bin/scout",
         "openscout-runtime": "./bin/openscout-runtime.mjs",
@@ -84,7 +84,7 @@
     },
     "packages/mesh-extension": {
       "name": "@openscout/mesh-extension",
-      "version": "0.3.9",
+      "version": "0.10.4",
       "dependencies": {
         "@modelcontextprotocol/core": "2.3.0",
         "@modelcontextprotocol/sdk": "^1.29.0",
@@ -101,7 +101,7 @@
     },
     "packages/pairing": {
       "name": "@openscout/pairing",
-      "version": "0.10.2",
+      "version": "0.10.4",
       "dependencies": {
         "@openscout/agent-sessions": "workspace:*",
         "@openscout/protocol": "workspace:*",
@@ -121,14 +121,17 @@
     },
     "packages/protocol": {
       "name": "@openscout/protocol",
-      "version": "0.10.2",
+      "version": "0.10.4",
+      "dependencies": {
+        "zod": "4.4.3",
+      },
       "devDependencies": {
         "typescript": "^5",
       },
     },
     "packages/runtime": {
       "name": "@openscout/runtime",
-      "version": "0.10.2",
+      "version": "0.10.4",
       "bin": {
         "openscout-runtime": "./bin/openscout-runtime.mjs",
       },
@@ -174,7 +177,7 @@
     },
     "packages/session-trace": {
       "name": "@openscout/session-trace",
-      "version": "0.10.2",
+      "version": "0.10.4",
       "dependencies": {
         "@openscout/agent-sessions": "workspace:*",
       },

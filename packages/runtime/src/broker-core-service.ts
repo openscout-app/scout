@@ -597,28 +597,28 @@ function flightToFeedItem(
 
 async function deliveryMatchesAgent(
   delivery: DeliveryIntent,
-  snapshot: RuntimeRegistrySnapshot,
+  snapshot: Readonly<RuntimeRegistrySnapshot>,
   agentId: string,
   readMessage?: BrokerCoreServiceDeps["readMessage"],
 ): Promise<boolean> {
   if (delivery.targetId === agentId) {
     return true;
   }
-  const message = delivery.messageId
-    ? ((await readMessage?.(delivery.messageId)) ?? await readMessageRecord(snapshot.messages, delivery.messageId))
-    : undefined;
-  if (message && messageMentionsAgent(message, agentId)) {
-    return true;
-  }
   const invocation = delivery.invocationId
     ? snapshot.invocations[delivery.invocationId]
     : undefined;
-  return Boolean(invocation && (invocation.requesterId === agentId || invocation.targetAgentId === agentId));
+  if (invocation && (invocation.requesterId === agentId || invocation.targetAgentId === agentId)) {
+    return true;
+  }
+  const message = delivery.messageId
+    ? ((await readMessage?.(delivery.messageId)) ?? await readMessageRecord(snapshot.messages, delivery.messageId))
+    : undefined;
+  return Boolean(message && messageMentionsAgent(message, agentId));
 }
 
 async function deliveryAt(
   delivery: DeliveryIntent,
-  snapshot: RuntimeRegistrySnapshot,
+  snapshot: Readonly<RuntimeRegistrySnapshot>,
   attempts: DeliveryAttempt[],
   readMessage?: BrokerCoreServiceDeps["readMessage"],
 ): Promise<number> {
@@ -632,7 +632,7 @@ async function deliveryAt(
 
 async function deliveryToFeedItem(
   delivery: DeliveryIntent,
-  snapshot: RuntimeRegistrySnapshot,
+  snapshot: Readonly<RuntimeRegistrySnapshot>,
   attempts: DeliveryAttempt[],
   readMessage?: BrokerCoreServiceDeps["readMessage"],
 ): Promise<AgentBrokerFeedItem> {
@@ -790,17 +790,28 @@ async function readAgentBrokerFeed(
   const since = normalizeSince(input.since);
   const includeAcknowledged = input.includeAcknowledged === true;
   const sourceLimit = Math.min(Math.max(limit * 4, 100), 500);
-  const snapshot = deps.runtime.snapshot();
+  const snapshot = deps.runtime.peek();
+  const messageCache = new Map<string, Promise<MessageRecord | undefined>>();
+  const cachedReadMessage: BrokerCoreServiceDeps["readMessage"] = deps.readMessage
+    ? (messageId) => {
+        const hit = messageCache.get(messageId);
+        if (hit) return hit;
+        const pending = Promise.resolve(deps.readMessage!(messageId));
+        messageCache.set(messageId, pending);
+        return pending;
+      }
+    : undefined;
   const agent = snapshot.agents[agentId];
   const endpoints = Object.values(snapshot.endpoints)
     .filter((endpoint) => endpoint.agentId === agentId)
     .map(endpointStatus);
-  const deliveries: DeliveryIntent[] = [];
+  const visibleDeliveries: DeliveryIntent[] = [];
   for (const delivery of deps.journal.listDeliveries({ limit: sourceLimit })) {
-    if (await deliveryMatchesAgent(delivery, snapshot, agentId, deps.readMessage)) deliveries.push(delivery);
+    if (!visibleDeliveryStatus(delivery.status, includeAcknowledged)) continue;
+    if (await deliveryMatchesAgent(delivery, snapshot, agentId, cachedReadMessage)) {
+      visibleDeliveries.push(delivery);
+    }
   }
-  const visibleDeliveries = deliveries
-    .filter((delivery) => visibleDeliveryStatus(delivery.status, includeAcknowledged));
   const items: AgentBrokerFeedItem[] = [];
 
   for (const flight of Object.values(snapshot.flights)) {
@@ -837,7 +848,7 @@ async function readAgentBrokerFeed(
 
   for (const delivery of visibleDeliveries) {
     const attempts = deps.journal.listDeliveryAttempts(delivery.id);
-    items.push(await deliveryToFeedItem(delivery, snapshot, attempts, deps.readMessage));
+    items.push(await deliveryToFeedItem(delivery, snapshot, attempts, cachedReadMessage));
     for (const attempt of attempts) {
       if (attempt.status === "failed" || includeAcknowledged) {
         items.push(deliveryAttemptToFeedItem(delivery, attempt));
@@ -871,7 +882,7 @@ async function readAgentBrokerFeed(
       && !terminalFlightState(flight.state)
     )
     .map((flight) => flight.id);
-  const pendingDeliveryIds = deliveries
+  const pendingDeliveryIds = visibleDeliveries
     .filter((delivery) => delivery.targetId === agentId && pendingDeliveryStatus(delivery.status))
     .map((delivery) => delivery.id);
   const lastError = sortedItems.find((item) => item.severity === "error")?.summary
@@ -1055,7 +1066,7 @@ export function createBrokerCoreService(
       await readAgentBrokerFeed(deps, query),
     readInvocationLifecycle: async (query) =>
       readInvocationLifecycleModel({
-        snapshot: deps.runtime.snapshot(),
+        snapshot: deps.runtime.peek(),
         invocationId: query.invocationId,
       }),
     readThreadEvents: async (query) =>

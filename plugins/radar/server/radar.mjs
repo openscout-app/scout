@@ -5,21 +5,21 @@
 // It works without the Scout runtime by reading session metadata files, and
 // it reads the Scout runtime instead when one answers on this machine.
 // It talks MCP over stdio itself, has no dependencies, writes nothing, keeps
-// nothing between calls, starts no process and sends nothing anywhere.
+// nothing between calls, starts no process and contacts only the local runtime.
 //
 // Without the runtime it reads, and only reads:
 //   ~/.claude/sessions/*.json              Claude Code's per-process status (never the *.key files)
 //   <session folder>/.git/HEAD             the branch of each live Claude Code session
 //   ~/.claude/projects/*/                  file names and modification times only; no file is opened
 //   ~/.codex/session_index.jsonl           Codex thread ids, names and update times
-//   ~/.codex/sessions/YYYY/MM/DD/*.jsonl   the first line of the last 2 days' files, capped at 64 KiB;
-//                                          keeps id, cwd, git branch, originator and parent thread only
+//   ~/.codex/sessions/YYYY/MM/DD/*.jsonl   bounded prefix (64 KiB), first session_meta record only;
+//                                          keeps id, cwd, git branch and parent thread only
 // CLAUDE_CONFIG_DIR and CODEX_HOME are honoured.
 //
-// With the runtime it calls, on 127.0.0.1 only: GET /health, then
+// With the runtime it calls, on loopback only: GET /health, then
 // GET /v1/observed-sessions/radar or /v1/observed-sessions/brief.
 
-import { closeSync, existsSync, openSync, readFileSync, readSync, readdirSync, statSync } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, readSync, readdirSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -49,25 +49,24 @@ function text(value, max = 200) {
   return line.length <= max ? line : `${line.slice(0, max - 1).trimEnd()}…`;
 }
 
-function readJson(path, cap = 256 * 1024) {
-  try {
-    const size = statSync(path).size;
-    if (size > cap) return null;
-    return JSON.parse(readFileSync(path, "utf8"));
-  } catch {
-    return null;
-  }
-}
-
-function firstLine(path, cap = FIRST_LINE_CAP) {
+/** Bound reads on an opened regular file. Ignore symlinks and never wait on a pipe. */
+function metadata(path, cap, mode = "whole") {
   let fd;
   try {
-    fd = openSync(path, "r");
-    const buffer = Buffer.alloc(cap);
-    const read = readSync(fd, buffer, 0, cap, 0);
-    const chunk = buffer.subarray(0, read).toString("utf8");
-    const end = chunk.indexOf("\n");
-    return end === -1 ? (read < cap ? chunk : null) : chunk.slice(0, end);
+    fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
+    const file = fstatSync(fd);
+    if (!file.isFile() || (mode === "whole" && file.size > cap)) return null;
+    const start = mode === "tail" ? Math.max(0, file.size - cap) : 0;
+    const buffer = Buffer.alloc(Math.min(file.size, cap));
+    const read = readSync(fd, buffer, 0, buffer.length, start);
+    if (mode === "header") {
+      const end = buffer.subarray(0, read).indexOf(10);
+      if (end < 0 && read < file.size) return null;
+      return buffer.toString("utf8", 0, end < 0 ? read : end);
+    }
+    if (!start) return buffer.toString("utf8", 0, read);
+    const newline = buffer.subarray(0, read).indexOf(10);
+    return newline < 0 ? null : buffer.toString("utf8", newline + 1, read);
   } catch {
     return null;
   } finally {
@@ -75,23 +74,17 @@ function firstLine(path, cap = FIRST_LINE_CAP) {
   }
 }
 
-/** The last `cap` bytes of a file; a line cut at the start is dropped. */
-function tail(path, cap) {
-  const size = statSync(path).size;
-  if (size <= cap) return readFileSync(path, "utf8");
-  const fd = openSync(path, "r");
+function readJson(path, cap) {
   try {
-    const buffer = Buffer.alloc(cap);
-    const read = readSync(fd, buffer, 0, cap, size - cap);
-    const chunk = buffer.subarray(0, read).toString("utf8");
-    return chunk.slice(chunk.indexOf("\n") + 1);
-  } finally {
-    closeSync(fd);
+    return JSON.parse(metadata(path, cap));
+  } catch {
+    return null;
   }
 }
 
 function list(dir) {
   try {
+    if (!lstatSync(dir).isDirectory()) return [];
     return readdirSync(dir, { withFileTypes: true });
   } catch {
     return [];
@@ -100,7 +93,7 @@ function list(dir) {
 
 function mtime(path) {
   try {
-    return statSync(path).mtimeMs;
+    return lstatSync(path).mtimeMs;
   } catch {
     return 0;
   }
@@ -130,14 +123,16 @@ function branchOf(cwd) {
   if (typeof cwd !== "string" || !cwd.startsWith("/")) return null;
   let gitDir = join(cwd, ".git");
   try {
-    if (statSync(gitDir).isFile()) {
-      const pointer = readFileSync(gitDir, "utf8").match(/^gitdir:\s*(.+)$/mu)?.[1]?.trim();
+    if (lstatSync(gitDir).isFile()) {
+      const pointer = metadata(gitDir, 4096)?.match(/^gitdir:\s*(.+)$/mu)?.[1]?.trim();
       if (!pointer) return null;
       gitDir = resolve(cwd, pointer);
     }
-    const head = readFileSync(join(gitDir, "HEAD"), "utf8").trim();
+    if (!lstatSync(gitDir).isDirectory()) return null;
+    const head = metadata(join(gitDir, "HEAD"), 4096)?.trim();
+    if (!head) return null;
     const ref = head.match(/^ref:\s*refs\/heads\/(.+)$/u)?.[1];
-    return text(ref ?? (head ? `detached ${head.slice(0, 7)}` : null), 80);
+    return text(ref ?? (/^[a-f0-9]{40,64}$/iu.test(head) ? `detached ${head.slice(0, 7)}` : null), 80);
   } catch {
     return null;
   }
@@ -153,7 +148,7 @@ function ageText(ms, now) {
 }
 
 function sinceMs(value) {
-  const match = typeof value === "string" ? value.trim().match(/^(\d{1,4})([mhd])$/u) : null;
+  const match = typeof value === "string" ? value.trim().match(/^(\d{1,6})([mhd])$/u) : null;
   if (!match) return 2 * HOUR;
   const n = Number(match[1]);
   return n * (match[2] === "m" ? MINUTE : match[2] === "h" ? HOUR : DAY);
@@ -173,7 +168,8 @@ function claudeSessions(now) {
     const sessionId = text(record.sessionId, 120);
     const status = typeof record.status === "string" ? record.status : null;
     const updated = time(record.statusUpdatedAt) ?? time(record.updatedAt);
-    if (!sessionId || !status || seen.has(sessionId)) continue;
+    if (!sessionId || !/^[\w-]+$/u.test(sessionId) || !status || seen.has(sessionId)) continue;
+    if (String(record.pid) + ".json" !== entry.name) continue;
     if (!updated || now - updated > DAY) continue;
     if (!alive(Number(record.pid))) continue;
     seen.add(sessionId);
@@ -232,7 +228,7 @@ function codexIndex() {
   const path = join(codexDir(), "session_index.jsonl");
   const byId = new Map();
   try {
-    for (const line of tail(path, INDEX_CAP).split("\n")) {
+    for (const line of (metadata(path, INDEX_CAP, "tail") ?? "").split("\n")) {
       if (!line.trim()) continue;
       try {
         const entry = JSON.parse(line);
@@ -248,7 +244,7 @@ function codexIndex() {
   return byId;
 }
 
-/** id, cwd, branch, originator and parent thread from each recent rollout's first line. */
+/** id, cwd, branch and parent thread from each recent rollout's first line. */
 function codexRollouts(now) {
   const out = new Map();
   for (let back = 0; back < 2; back += 1) {
@@ -257,7 +253,7 @@ function codexRollouts(now) {
     for (const entry of list(dir)) {
       if (!entry.isFile() || !entry.name.startsWith("rollout-") || !entry.name.endsWith(".jsonl")) continue;
       const path = join(dir, entry.name);
-      const line = firstLine(path);
+      const line = metadata(path, FIRST_LINE_CAP, "header");
       if (!line) continue;
       let meta;
       try {
@@ -278,7 +274,6 @@ function codexRollouts(now) {
       out.set(id, {
         cwd: typeof meta.cwd === "string" ? meta.cwd : null,
         branch: text(meta.git?.branch, 80),
-        originator: text(meta.originator, 60),
         parent: text(meta.parent_thread_id ?? spawn?.parent_thread_id, 120),
         changed: mtime(path),
       });
@@ -304,7 +299,7 @@ function codexSessions(windowMs, now) {
     }));
   }
   rows.sort((a, b) => b.activity.lastActivityAt - a.activity.lastActivityAt);
-  return rows.slice(0, 20);
+  return rows;
 }
 
 function row(harness, id, state, at, now, extra) {
@@ -324,12 +319,12 @@ function row(harness, id, state, at, now, extra) {
   };
 }
 
-const SWEEP_READ = "Read on this machine without the Scout runtime: Claude Code's session status files, each session's .git/HEAD, file names and times under ~/.claude/projects, Codex's session index and the first line of recent Codex session files. No transcript was opened.";
+const SWEEP_READ = "Read on this machine without the Scout runtime: Claude Code's session status files, each session's .git/HEAD, file names and times under ~/.claude/projects, Codex's index and up to 64 KiB per recent rollout for its metadata header. No conversation messages are returned.";
 
 export function sweep({ since, project, activeOnly, limit } = {}, now = Date.now()) {
   const windowMs = sinceMs(since);
   const claude = claudeSessions(now);
-  let sessions = [...claude.rows, ...codexSessions(windowMs, now)];
+  let sessions = activeOnly ? claude.rows : [...claude.rows, ...codexSessions(windowMs, now)];
   if (project) sessions = sessions.filter((s) => s.cwd && (s.cwd === project || basename(s.cwd) === project || s.cwd.startsWith(`${project}/`)));
   if (activeOnly) sessions = sessions.filter((s) => s.activity.state === "working" || s.activity.state === "waiting_for_approval");
   const order = { waiting_for_approval: 0, working: 1, unknown: 2 };
@@ -344,6 +339,8 @@ export function sweep({ since, project, activeOnly, limit } = {}, now = Date.now
     truncated: sessions.length > cap,
     sessions: sessions.slice(0, cap),
   };
+  // Never add machine-wide counts to a scoped result.
+  if (project || activeOnly) return { radar, open: 0, recentClaude: 0 };
   return { radar, open: claude.open, recentClaude: claudeRecent(claude.live, windowMs, now) };
 }
 
@@ -417,18 +414,20 @@ function runtimeText(radar, now = Date.now()) {
 
 // ---------------------------------------------------------------- the runtime
 
-/** The runtime's address: loopback only, so a stray setting never sends a read elsewhere. */
-export function runtimeBase(env = process.env) {
-  const raw = env.OPENSCOUT_BROKER_URL?.trim();
-  if (raw) {
-    try {
-      const url = new URL(raw);
-      if (url.protocol === "http:" && ["127.0.0.1", "localhost", "[::1]"].includes(url.hostname)) return url.origin;
-    } catch {
-      // Fall through to the default.
-    }
+/** Never redirect a configured instance to a different one. */
+function loopbackOrigin(raw) {
+  try {
+    const url = new URL(raw);
+    if (url.protocol !== "http:" || url.username || url.password) return null;
+    if (url.hostname === "localhost") url.hostname = "127.0.0.1";
+    return ["127.0.0.1", "[::1]"].includes(url.hostname) ? url.origin : null;
+  } catch {
+    return null;
   }
-  return "http://127.0.0.1:43110";
+}
+
+export function runtimeBase(env = process.env) {
+  return loopbackOrigin(env.OPENSCOUT_BROKER_URL?.trim() || "http://127.0.0.1:43110");
 }
 
 async function get(base, path, ms) {
@@ -442,22 +441,31 @@ async function get(base, path, ms) {
   return { status: response.status, body };
 }
 
-/** answered, unavailable (no runtime), refused (it said no) or failed (it answered with an error). */
-async function runtimeRead(path) {
+const LOCAL_ONLY = "Scout Radar for Claude reads this machine only. For other machines use the full Scout tools.";
+
+/** Only an absent runtime permits a file sweep. Never bypass an answering runtime's refusal. */
+async function runtimeRead(path, requestedNode) {
+  if (process.env.SCOUT_RADAR_OFFLINE === "1") return { offline: true };
   const base = runtimeBase();
+  if (!base) return { error: LOCAL_ONLY + " Configure a loopback HTTP runtime URL." };
+  let health;
   try {
-    const health = await get(base, "/health", PROBE_MS);
-    if (health.status !== 200) return { outcome: "unavailable" };
+    health = await get(base, "/health", PROBE_MS);
   } catch {
-    return { outcome: "unavailable" };
+    return { offline: true };
   }
+  if (health.status !== 200 || !health.body?.ok || !health.body.nodeId) {
+    return { error: "Scout runtime health check failed (HTTP " + health.status + "). Check the local instance." };
+  }
+  const node = health.body.nodeId;
+  if (requestedNode && requestedNode !== node) return { error: LOCAL_ONLY };
   try {
-    const read = await get(base, path, READ_MS);
-    if (read.status === 200 && read.body && typeof read.body === "object") return { outcome: "answered", body: read.body };
-    const why = text(read.body?.hint ?? read.body?.error ?? `HTTP ${read.status}`, 240);
-    return { outcome: read.status === 401 || read.status === 403 ? "refused" : "failed", why };
+    const { status, body } = await get(base, path, READ_MS);
+    if (status === 401 || status === 403) return { error: "The local Scout runtime refused this read. Run `scout doctor` to check access." };
+    if (status !== 200 || !body) return { error: "Scout could not complete this read (HTTP " + status + ")." };
+    return { body, node };
   } catch {
-    return { outcome: "unavailable" };
+    return { error: "Scout did not finish this read. Try again." };
   }
 }
 
@@ -481,41 +489,61 @@ function error(message) {
 }
 
 async function sessionRadar(args = {}) {
-  if (args.allHosts || args.on) {
-    return error("Scout Radar for Claude reads this machine only. Other machines need the full Scout tools: run `scout mcp install --host claude-code` after setting up Scout.");
+  if (args.project !== undefined && (!args.project.trim() || args.project.length > 4096)) {
+    return error("Pass a non-empty repo path or folder name.");
+  }
+  if (args.limit !== undefined && (!Number.isInteger(args.limit) || args.limit < 1 || args.limit > 100)) {
+    return error("Pass a limit between 1 and 100.");
+  }
+  if (args.since !== undefined && (args.all || !/^[1-9]\d{0,5}[mhd]$/u.test(args.since) || sinceMs(args.since) > 365 * DAY)) {
+    return error("Use a window such as 2h or 7d, up to 365d, without all.");
   }
   const read = await runtimeRead(radarQuery(args));
-  if (read.outcome === "answered" && read.body?.schema === "scout.session-radar/v1" && Array.isArray(read.body.sessions)) {
-    const web = process.env.OPENSCOUT_WEB_PUBLIC_ORIGIN?.trim() || "http://127.0.0.1:43120";
+  if (read.error) return error(read.error);
+  if (!read.offline) {
+    const data = read.body;
+    if (data.schema !== "scout.session-radar/v1" || data.nodeId !== read.node ||
+        !Array.isArray(data.sessions) || data.sessions.some(s => s?.identity?.nodeId !== read.node)) {
+      return error("Unexpected local Radar response.");
+    }
+    const web = loopbackOrigin(process.env.OPENSCOUT_WEB_PUBLIC_ORIGIN?.trim() || "http://127.0.0.1:43120");
     return {
-      content: [{ type: "text", text: runtimeText(read.body) }],
-      structuredContent: read.body,
-      _meta: { ...BUILD, "openscout/web": web },
+      content: [{ type: "text", text: runtimeText(data) }],
+      structuredContent: data,
+      _meta: { ...BUILD, ...(web ? { "openscout/web": web } : {}) },
     };
   }
-  if (read.outcome === "refused") {
-    return error(`The Scout runtime on this machine refused the radar read: ${read.why ?? "no reason given"}. Run \`scout doctor\` to see why.`);
-  }
+  if (args.all) return error("Reading all sessions needs the Scout runtime. Use since for a local sweep.");
   const result = sweep(args);
-  const note = read.outcome === "failed" ? `The Scout runtime answered with an error (${read.why}), so this is the file sweep.\n\n` : "";
   return {
-    content: [{ type: "text", text: note + sweepText(result) }],
+    content: [{ type: "text", text: sweepText(result) }],
     structuredContent: result.radar,
     _meta: { ...BUILD, "openscout/sweep": { read: SWEEP_READ, open: result.open } },
   };
 }
 
 async function sessionPeek(args = {}) {
-  const ref = text(args.ref, 1024);
-  if (!ref) return error("Pass the ref of a session from session_radar.");
-  const read = await runtimeRead(`/v1/observed-sessions/brief?${new URLSearchParams({ ref })}`);
-  if (read.outcome === "answered" && read.body?.schema === "scout.session-brief/v1") {
-    return { content: [{ type: "text", text: briefText(read.body) }], structuredContent: read.body, _meta: { ...BUILD } };
+  const ref = args.ref?.trim();
+  if (!ref || ref.length > 1024) return error("Pass the ref of a session from session_radar.");
+  // The local brief endpoint accepts a tuple or a plain id, not the card's combined ref.
+  const parts = ref.split("/");
+  if (parts.length !== 1 && (parts.length !== 3 || parts.some(part => !part || /\s/u.test(part)))) {
+    return error("Pass an exact node/harness/session ref from session_radar.");
   }
-  if (read.outcome === "refused") return error(`The Scout runtime refused to read ${ref}: ${read.why ?? "no reason given"}.`);
-  if (read.outcome === "failed") return error(`Scout could not read ${ref}: ${read.why ?? "no reason given"}.`);
+  const [nodeId, harness, nativeSessionId] = parts;
+  const query = new URLSearchParams(harness ? { nodeId, harness, nativeSessionId } : { ref });
+  const read = await runtimeRead("/v1/observed-sessions/brief?" + query, harness ? nodeId : null);
+  if (read.error) return error(read.error);
+  if (!read.offline) {
+    const brief = read.body;
+    if (brief.schema !== "scout.session-brief/v1" || brief.identity?.nodeId !== read.node ||
+        (harness && (brief.identity.harness !== harness || brief.identity.nativeSessionId !== nativeSessionId))) {
+      return error("The returned brief does not match the requested session.");
+    }
+    return { content: [{ type: "text", text: briefText(brief) }], structuredContent: brief, _meta: { ...BUILD } };
+  }
   return {
-    ...error(`session_peek needs the Scout runtime, and it isn't running on this machine. Install it once, then start it:\n  ${INSTALL}`),
+    ...error("session_peek needs the Scout runtime. Start it locally or disable offline mode.\n  " + INSTALL),
     _meta: { ...BUILD, "openscout/runtime": "unavailable" },
   };
 }
@@ -579,7 +607,7 @@ const TOOLS = [
     inputSchema: { type: "object", properties: { mode: { type: "string" }, on: { type: "string" }, limit: { type: "integer" } } },
     annotations: READ_ONLY,
     _meta: { ui: { visibility: ["app"] } },
-    run: (args = {}) => sessionRadar({ limit: args.limit }),
+    run: sessionRadar,
   },
   {
     name: "scout_session_peek",
@@ -588,7 +616,7 @@ const TOOLS = [
     inputSchema: { type: "object", properties: { ref: { type: "string" }, on: { type: "string" } }, required: ["ref"] },
     annotations: READ_ONLY,
     _meta: { ui: { visibility: ["app"] } },
-    run: (args = {}) => sessionPeek({ ref: args.ref }),
+    run: sessionPeek,
   },
 ];
 
@@ -599,9 +627,13 @@ function send(message) {
 }
 
 async function handle(message) {
+  if (!message || typeof message.method !== "string" || message.jsonrpc !== "2.0") {
+    return send({ jsonrpc: "2.0", id: null, error: { code: -32600, message: "Invalid request" } });
+  }
   const { id, method, params } = message;
-  const reply = (result) => id !== undefined && send({ jsonrpc: "2.0", id, result });
-  const fail = (code, msg) => id !== undefined && send({ jsonrpc: "2.0", id, error: { code, message: msg } });
+  if (id === undefined) return;
+  const reply = (result) => send({ jsonrpc: "2.0", id, result });
+  const fail = (code, msg) => send({ jsonrpc: "2.0", id, error: { code, message: msg } });
   switch (method) {
     case "initialize":
       return reply({
@@ -617,21 +649,34 @@ async function handle(message) {
     case "tools/call": {
       const tool = TOOLS.find((t) => t.name === params?.name);
       if (!tool) return fail(-32602, `Unknown tool: ${params?.name}`);
+      const args = params.arguments ?? {};
+      if (args.on !== undefined || args.allHosts || (args.mode !== undefined && args.mode !== "local")) {
+        return reply(error(LOCAL_ONLY));
+      }
+      if (typeof args !== "object" || Array.isArray(args) || Object.entries(args).some(([key, value]) => {
+        const fields = tool.inputSchema.properties;
+        if (!Object.hasOwn(fields, key)) return true;
+        const type = fields[key].type;
+        return type === "integer" ? !Number.isInteger(value) : typeof value !== type;
+      })) return reply(error("Invalid Scout Radar arguments. Check the tool schema."));
       try {
-        return reply(await tool.run(params?.arguments ?? {}));
-      } catch (err) {
-        return reply(error(`Scout Radar failed: ${text(String(err?.message ?? err), 240)}`));
+        return reply(await tool.run(args));
+      } catch {
+        return reply(error("Scout Radar could not read session metadata."));
       }
     }
     case "resources/list":
       return reply({ resources: [{ uri: RADAR_URI, name: "Scout Radar", mimeType: "text/html;profile=mcp-app" }] });
     case "resources/read": {
       if (params?.uri !== RADAR_URI) return fail(-32602, `Unknown resource: ${params?.uri}`);
-      // The built plugin carries the page next to this file; a Scout checkout has it in the CLI package.
-      const page = [join(HERE, "radar.html"), join(HERE, "../../../packages/cli/src/mcp/apps/html/radar.html")].find((path) => existsSync(path));
-      if (!page) return fail(-32603, "The Radar page is missing from this plugin. Run scripts/build-radar-plugin.ts.");
+      let page;
+      try {
+        page = readFileSync(join(HERE, "radar.html"), "utf8");
+      } catch {
+        return fail(-32603, "The Radar page is missing from this plugin. Run scripts/build-radar-plugin.ts.");
+      }
       return reply({
-        contents: [{ uri: RADAR_URI, mimeType: "text/html;profile=mcp-app", text: readFileSync(page, "utf8"), _meta: { ui: { prefersBorder: false } } }],
+        contents: [{ uri: RADAR_URI, mimeType: "text/html;profile=mcp-app", text: page, _meta: { ui: { prefersBorder: false } } }],
       });
     }
     default:
@@ -640,7 +685,7 @@ async function handle(message) {
   }
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
   let buffer = "";
   process.stdin.setEncoding("utf8");
   process.stdin.on("data", (chunk) => {
@@ -660,5 +705,5 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
       void handle(message);
     }
   });
-  process.stdin.on("end", () => process.exit(0));
+  // Let outstanding reads and stdout drain after the host closes stdin.
 }

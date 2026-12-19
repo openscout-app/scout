@@ -28,6 +28,12 @@ const telegramEnvKeys = ["TELEGRAM_BOT_TOKEN", "TELEGRAM_WEBHOOK_SECRET_TOKEN", 
 const originalTelegramEnv = Object.fromEntries(telegramEnvKeys.map((key) => [key, process.env[key]]));
 const testDirectories = new Set<string>();
 
+// A token the fixture did not write may be a real credential from outside the
+// test folder, so a failed assertion shows only its length.
+function redactUnexpectedToken(value: string, expected: string): string {
+  return value === expected ? value : `<unexpected ${value.length}-character value>`;
+}
+
 afterEach(() => {
   for (const key of telegramEnvKeys) {
     const original = originalTelegramEnv[key];
@@ -114,6 +120,7 @@ describe("setup inventory", () => {
     { name: "single quotes", text: "TELEGRAM_BOT_TOKEN='fixture single'\n", expected: "fixture single" },
     { name: "first matching assignment", text: "TELEGRAM_BOT_TOKEN=fixture-first\nTELEGRAM_BOT_TOKEN=fixture-second\n", expected: "fixture-first" },
     { name: "literal path metacharacters", text: "TELEGRAM_BOT_TOKEN=fixture-literal\n", expected: "fixture-literal" },
+    { name: "home folder fallback", text: null, homeText: "TELEGRAM_BOT_TOKEN=fixture-home\n", expected: "fixture-home" },
   ]) {
     test(`settings env-file reads preserve ${fixture.name} without a shell`, async () => {
       const home = join(tmpdir(), `openscout-env-file-${Date.now()}-${Math.random().toString(16).slice(2)}`);
@@ -130,8 +137,9 @@ describe("setup inventory", () => {
       for (const key of telegramEnvKeys) delete process.env[key];
       if (fixture.name === "nonregular file") mkdirSync(join(directory, ".env.local"));
       else if (fixture.text !== null) writeFileSync(join(directory, ".env.local"), fixture.text);
+      if (fixture.homeText) writeFileSync(join(home, ".env.local"), fixture.homeText);
       const settings = await readOpenScoutSettings({ currentDirectory: directory });
-      expect(settings.bridges.telegram.botToken).toBe(fixture.expected);
+      expect(redactUnexpectedToken(settings.bridges.telegram.botToken, fixture.expected)).toBe(fixture.expected);
       expect(existsSync(sentinel)).toBe(false);
     });
   }
@@ -641,7 +649,11 @@ describe("setup inventory", () => {
     const relativePaths = setup.projectInventory.map((project) => project.relativePath).sort();
 
     expect(relativePaths).toEqual(["alpha", "group/beta", "mono"]);
-    expect(readFileSync(join(repoAlpha, ".gitignore"), "utf8")).toContain(".openscout/project.json");
+    const alphaGitignore = readFileSync(join(repoAlpha, ".gitignore"), "utf8");
+    expect(alphaGitignore).toContain(".openscout/*.local.*");
+    expect(alphaGitignore).toContain(".openscout/view.json");
+    expect(alphaGitignore).not.toContain(".openscout/project.json");
+    expect(alphaGitignore).not.toContain(".openscout/settings.json");
 
     const alpha = setup.projectInventory.find((project) => project.relativePath === "alpha");
     expect(alpha?.registrationKind).toBe("configured");
@@ -688,10 +700,9 @@ describe("setup inventory", () => {
     expect(setup.projectInventory.some((project) => project.relativePath === "mono/packages/ui")).toBe(false);
 
     await initializeOpenScoutSetup({ currentDirectory: repoAlpha });
-    const gitignoreLines = readFileSync(join(repoAlpha, ".gitignore"), "utf8")
-      .split(/\r?\n/g)
-      .filter((line) => line.trim() === ".openscout/project.json");
-    expect(gitignoreLines).toHaveLength(1);
+    const gitignoreLines = readFileSync(join(repoAlpha, ".gitignore"), "utf8").split(/\r?\n/g);
+    expect(gitignoreLines.filter((line) => line.trim() === ".openscout/*.local.*")).toHaveLength(1);
+    expect(gitignoreLines.filter((line) => line.trim() === ".openscout/view.json")).toHaveLength(1);
   });
 
   test("creates a project manifest directly in the explicit Relay context root", async () => {
@@ -735,6 +746,42 @@ describe("setup inventory", () => {
     };
     expect(manifest.agent?.runtime?.defaultHarness).toBe("claude");
     expect(manifest.agent?.runtime?.profiles?.claude?.transport).toBe("tmux");
-    expect(readFileSync(join(sourceRoot, ".gitignore"), "utf8")).toContain(".openscout/project.json");
+    const rootGitignore = readFileSync(join(sourceRoot, ".gitignore"), "utf8");
+    expect(rootGitignore).toContain(".openscout/*.local.*");
+    expect(rootGitignore).toContain(".openscout/view.json");
+    expect(rootGitignore).not.toContain(".openscout/project.json");
+  });
+
+  test("preserves existing .openscout/project.json ignore entries while adding local-state rules", async () => {
+    const home = join(tmpdir(), `openscout-gitignore-preserve-test-${Date.now()}-${Math.random().toString(16).slice(2)}`);
+    const sourceRoot = join(home, "dev");
+
+    testDirectories.add(home);
+    mkdirSync(sourceRoot, { recursive: true });
+    mkdirSync(join(sourceRoot, ".git"));
+    writeFileSync(join(sourceRoot, ".gitignore"), "node_modules/\n.openscout/project.json\n", "utf8");
+
+    process.env.HOME = home;
+    process.env.OPENSCOUT_SUPPORT_DIRECTORY = join(home, "Library", "Application Support", "OpenScout");
+    process.env.OPENSCOUT_CONTROL_HOME = join(home, ".openscout", "control-plane");
+    process.env.OPENSCOUT_RELAY_HUB = join(home, ".openscout", "relay");
+    process.env.OPENSCOUT_SKIP_USER_PROJECT_HINTS = "1";
+
+    await writeOpenScoutSettings({
+      discovery: {
+        workspaceRoots: [sourceRoot],
+        includeCurrentRepo: true,
+      },
+    }, {
+      currentDirectory: sourceRoot,
+    });
+
+    await initializeOpenScoutSetup({ currentDirectory: sourceRoot });
+
+    const gitignore = readFileSync(join(sourceRoot, ".gitignore"), "utf8");
+    expect(gitignore).toContain("node_modules/");
+    expect(gitignore).toContain(".openscout/project.json");
+    expect(gitignore).toContain(".openscout/*.local.*");
+    expect(gitignore).toContain(".openscout/view.json");
   });
 });

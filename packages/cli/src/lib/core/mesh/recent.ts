@@ -16,7 +16,8 @@ import { createMeshPeerFetch, isMeshPeerTrustError, type MeshPeerFetch } from "@
 import { resolveScoutBrokerUrl } from "../broker/service.ts";
 import { resolveScoutMachines } from "./machine-selector.ts";
 
-export const RECENT_TIMEOUT_MS = 3_000;
+export const RECENT_TIMEOUT_MS = 1_500;
+const STALE_PEER_SKIP_MS = 60 * 60_000;
 export const RECENT_SCOPE = "Node-state only: sessions and work must belong to a home agent; sessions without an agent are out of scope. Sessions have no timestamp.";
 const NODE_STATE_PATH = "/v1/mesh/node-state";
 
@@ -279,7 +280,17 @@ export type ScoutMachineNodeState = {
   local: boolean;
 } & ({ status: "ok"; report: MeshNodeStateReport } | { status: "unavailable"; error: string; http?: ScoutMeshRefusal });
 
-export type ScoutMachineNodeStateOptions = { all?: boolean; machine?: string; nodeIds?: string[]; projectRoot?: string; agentId?: string };
+export type ScoutMachineNodeStateOptions = {
+  all?: boolean;
+  machine?: string;
+  /** When true with `machine`, skip peer probes unless `machine` uniquely matches one node. */
+  requireUnique?: boolean;
+  /** When true with `machine`, skip network probes for stale/dormant peers (used by speculative lookups like agent_search). */
+  skipStale?: boolean;
+  nodeIds?: string[];
+  projectRoot?: string;
+  agentId?: string;
+};
 
 /**
  * Read node-state from every machine this broker knows (or the selected ones),
@@ -299,22 +310,47 @@ export async function loadMachineNodeStates(
   const nodes = Object.values({ ...knownNodes, [localNode.id]: localNode });
   // A machine named explicitly is always probed; otherwise dormant hosts and
   // duplicate records of one host are left out of the 3s-per-host fan-out.
-  const candidates = options.machine
-    ? resolveScoutMachines(nodes, options.machine)
-    : Object.values(visibleMeshNodes(
+  let candidates: NodeDefinition[];
+  if (options.machine) {
+    try {
+      candidates = resolveScoutMachines(nodes, options.machine);
+    } catch (error) {
+      if (options.requireUnique) {
+        return { localNodeId: localNode.id, nodes, machines: [] };
+      }
+      throw error;
+    }
+  } else {
+    candidates = Object.values(visibleMeshNodes(
       Object.fromEntries(nodes.map((node) => [node.id, node])),
       { localNodeId: localNode.id, all: options.all },
     ));
+  }
   const selected = candidates.filter((node) => !options.nodeIds || options.nodeIds.includes(node.id));
+  if (options.machine && options.requireUnique && selected.length !== 1) {
+    return { localNodeId: localNode.id, nodes, machines: [] };
+  }
   const query = new URLSearchParams();
   if (options.projectRoot) query.set("projectRoot", options.projectRoot);
   if (options.agentId) query.set("agentId", options.agentId);
   const path = NODE_STATE_PATH + (query.size ? `?${query}` : "");
   const machines = await Promise.all(selected.map(async (node): Promise<ScoutMachineNodeState> => {
     const identity = { node, nodeId: node.id, nodeName: node.name ?? null, local: node.id === localNode.id };
-    if (!options.machine && !identity.local && isDormantMeshNode(node)) {
+    const allowStaleSkip = !options.machine || options.skipStale === true;
+    if (allowStaleSkip && !identity.local && isDormantMeshNode(node)) {
       const days = Math.floor((Date.now() - (node.lastSeenAt ?? node.registeredAt ?? 0)) / 86_400_000);
       return { ...identity, status: "unavailable", error: `dormant: last seen ${days} days ago; probe it with scout hosts ${node.name ?? node.id}` };
+    }
+    if (
+      allowStaleSkip &&
+      !options.all &&
+      !identity.local &&
+      typeof node.lastSeenAt === "number" &&
+      Number.isFinite(node.lastSeenAt) &&
+      Date.now() - node.lastSeenAt > STALE_PEER_SKIP_MS
+    ) {
+      const hours = Math.max(1, Math.floor((Date.now() - node.lastSeenAt) / 3_600_000));
+      return { ...identity, status: "unavailable", error: `stale: last seen ${hours}h ago; probe it with scout hosts ${node.name ?? node.id}` };
     }
     try {
       const report = await withinDeadline(timeoutMs, async (signal) => {

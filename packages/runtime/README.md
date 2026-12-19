@@ -35,7 +35,9 @@ before upgrading past the removal of the implicit CLI fallback**. Use the
 candidate runtime and the service's uid, home, instance and environment. Exit
 78 blocks the upgrade: stage a trusted mesh extension or an explicit absolute
 CLI override, repair any refused artifact (which blocks overrides too), then
-rerun the check. Otherwise, do not upgrade.
+rerun the check. Otherwise, do not upgrade. A CLI release that bundles the mesh
+extension stages it with `scout setup`; see
+[bundled mesh extension](../../docs/cli-extensions.md#bundled-mesh-extension).
 
 See the [public mesh bridge upgrade note](./MESH-BRIDGE-CUTOVER.md) for the
 checkout command, exit-code meanings, service environment and installation

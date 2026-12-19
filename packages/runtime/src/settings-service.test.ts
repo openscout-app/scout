@@ -84,6 +84,12 @@ describe("settings catalog", () => {
     for (const id of ["verbosity", "tone", "quiet-hours", "working-hours", "agent-names", "terminal-theme"]) expect(risk(id)).toBe("apply");
   });
 
+  test("asks for approval before offering Rex on paired devices", () => {
+    // Rex admits whatever its own settings admit, so only the operator may
+    // turn on the handoff; an agent's change waits for approval.
+    expect(SETTINGS_CATALOG.find((entry) => entry.id === "rex-handoff")?.risk).toBe("confirm");
+  });
+
   test("refuses entries that point at no profile field", () => {
     const entry: SettingCatalogEntry = { ...SETTINGS_CATALOG[0]!, id: "ghost", owner: { store: "user-config", path: "", key: "ghost" } };
     expect(() => createSettingsCatalog([entry])).toThrow(/no field for key "ghost"/);

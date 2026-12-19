@@ -76,6 +76,7 @@ const meshManagementRoutes = [
   ["POST", "/v1/diagnostics/reports/upload"],
   ["POST", "/v1/mesh/bridge/feedback/collect"],
   ["POST", "/v1/mesh/bridge/feedback/upload"],
+  ["POST", "/v1/mesh/bridge/inventory"],
 ] as const;
 for (const mode of ["verify-warn", "enforce"] as const) {
   for (const listener of ["tcp", "unix"] as const) {

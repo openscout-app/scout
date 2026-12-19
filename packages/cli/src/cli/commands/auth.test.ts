@@ -20,7 +20,7 @@ import {
 import { resolveInstalledWebFullClient } from "@openscout/runtime/client";
 
 import { createScoutCommandContext } from "../context.ts";
-import { describeSignInExpiry, fileHostCredentialStore, runAuthCommand, sanitizeLoginLabel } from "./auth.ts";
+import { describeSignInExpiry, fileHostCredentialStore, parseOwnerHandle, runAuthCommand, sanitizeLoginLabel } from "./auth.ts";
 import { runWebCommand, type ScoutWebCommandDeps } from "./web.ts";
 
 const HOST = "https://openscout.app";
@@ -444,6 +444,42 @@ describe("scout auth login for apps", () => {
     const pasted = harness();
     await expect(runAuthCommand(pasted.context, ["login", "--key", "osdist_pasted", "--label", "x"], pasted.deps)).rejects.toThrow("--label names the key");
     expect(pasted.requests).toHaveLength(0);
+    expect(savedKey()).toBeNull();
+  });
+
+  test("--owner sends the profile handle and says the app was asked when the host names it back", async () => {
+    const run = harness({ grant: { status: 200, body: { ...GRANT, owner: "arach" } } });
+    await runAuthCommand(run.context, ["login", "--owner", "https://oscout.net/Arach"], run.deps);
+    expect(run.requests[0]!.body).toEqual({ label: "Scout CLI on mini", owner: "arach" });
+    expect(run.prompts.join("\n")).toContain("Asked arach to approve in the Scout app.");
+    expect(savedKey()).not.toBeNull();
+  });
+
+  test("--owner says nothing about the app when the host did not take it", async () => {
+    const run = harness();
+    await runAuthCommand(run.context, ["login", "--owner", "@arach"], run.deps);
+    expect(run.requests[0]!.body).toEqual({ label: "Scout CLI on mini", owner: "arach" });
+    expect(run.prompts.join("\n")).not.toContain("Scout app");
+  });
+
+  test("--owner accepts a profile handle or link and refuses anything else before any request", async () => {
+    expect(parseOwnerHandle("arach")).toBe("arach");
+    expect(parseOwnerHandle(" @Arach ")).toBe("arach");
+    expect(parseOwnerHandle("oscout.net/arach/")).toBe("arach");
+    for (const bad of ["", "-arach", "a b", "http://oscout.net/arach", "https://evil.example/arach", "https://oscout.net/arach?x=1", "oscout.net/a/b"]) {
+      expect(() => parseOwnerHandle(bad)).toThrow("--owner must be a Scout profile");
+    }
+    const run = harness();
+    await expect(runAuthCommand(run.context, ["login", "--owner", "no such/thing"], run.deps)).rejects.toThrow("--owner must be");
+    expect(run.requests).toHaveLength(0);
+    const pasted = harness();
+    await expect(runAuthCommand(pasted.context, ["login", "--key", "osdist_pasted", "--owner", "arach"], pasted.deps)).rejects.toThrow("--owner asks for approval");
+    expect(pasted.requests).toHaveLength(0);
+  });
+
+  test("an owner the host does not know stops with a plain reason", async () => {
+    const run = harness({ grant: { status: 400, body: { error: "unknown_owner" } } });
+    await expect(runAuthCommand(run.context, ["login", "--owner", "nobody"], run.deps)).rejects.toThrow('No Scout profile takes sign-in requests as "nobody"');
     expect(savedKey()).toBeNull();
   });
 

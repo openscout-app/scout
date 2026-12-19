@@ -126,6 +126,8 @@ export interface FindBlindUserMessageOptions {
   afterByteOffset: number;
   /** Submitted operator prompt text to match (normalized by whitespace collapse). */
   expectedBody: string;
+  /** Exact rich-text rendering verified before submission. */
+  alternateBody?: string;
   /** Optional explicit history adapter type (`"codex" | "claude-code" | "pi"`). */
   adapterType?: string;
 }
@@ -139,6 +141,8 @@ export function findBlindUserMessageAfterOffset(
   options: FindBlindUserMessageOptions,
 ): UserMessage | null {
   const expected = normalizeBlindPromptWords(options.expectedBody);
+  const alternate = options.alternateBody ? normalizeBlindPromptWords(options.alternateBody) : undefined;
+  const matches = (words: string) => words === expected || words === alternate;
   if (!expected || options.afterByteOffset < 0) return null;
 
   const fullBuffer = Buffer.from(options.content, "utf8");
@@ -154,7 +158,7 @@ export function findBlindUserMessageAfterOffset(
       adapterType: options.adapterType,
     });
     for (const message of replay.snapshot.messages ?? []) {
-      if (normalizeBlindPromptWords(message.text) === expected) {
+      if (matches(normalizeBlindPromptWords(message.text))) {
         return message;
       }
     }
@@ -177,7 +181,7 @@ export function findBlindUserMessageAfterOffset(
           : payload?.role === "user"
             ? (payload.content ?? []).map((part) => part.text ?? "").join(" ")
             : "";
-        if (said && normalizeBlindPromptWords(said) === expected) {
+        if (said && matches(normalizeBlindPromptWords(said))) {
           return {
             id: typeof payload?.id === "string" && payload.id.trim() ? payload.id.trim() : `user:${lineOffset}`,
             sessionId: options.transcriptPath,
@@ -202,6 +206,8 @@ export interface WaitForBlindUserMessageOptions {
   transcriptPath: string;
   afterByteOffset: number;
   expectedBody: string;
+  /** Exact rich-text rendering verified before submission. */
+  alternateBody?: string;
   adapterType?: string;
   timeoutMs?: number;
   pollIntervalMs?: number;
@@ -231,6 +237,7 @@ export async function waitForBlindUserMessage(
         content,
         afterByteOffset: options.afterByteOffset,
         expectedBody: options.expectedBody,
+        alternateBody: options.alternateBody,
         adapterType: options.adapterType,
       });
       if (matched) return matched;

@@ -45,8 +45,9 @@ describe("waitInlineForAskReceipt with real waitForScoutFlight", () => {
     },
   };
 
-  test("follows a peer handoff through the real waiter and surfaces the handed-off flight", async () => {
+  test("follows a peer handoff through the real waiter and waits for the handed-off flight to complete", async () => {
     let listCalls = 0;
+    let homeReads = 0;
     globalThis.fetch = (async (input: RequestInfo | URL) => {
       const url = new URL(input instanceof Request ? input.url : String(input));
       if (url.pathname === "/v1/flight/flight-local") {
@@ -58,6 +59,20 @@ describe("waitInlineForAskReceipt with real waitForScoutFlight", () => {
             targetAgentId: "worker.peer",
             state: "queued",
             generation: 1,
+          },
+        });
+      }
+      if (url.pathname === "/v1/flight/flight-home") {
+        homeReads += 1;
+        return jsonResponse({
+          record: {
+            id: "flight-home",
+            invocationId: "inv-task",
+            requesterId: "operator",
+            targetAgentId: "worker.peer",
+            state: homeReads >= 2 ? "completed" : "running",
+            ...(homeReads >= 2 ? { output: "Remote answer" } : {}),
+            generation: 2,
           },
         });
       }
@@ -88,7 +103,8 @@ describe("waitInlineForAskReceipt with real waitForScoutFlight", () => {
                   invocationId: "inv-task",
                   requesterId: "operator",
                   targetAgentId: "worker.peer",
-                  state: "running",
+                  state: homeReads >= 2 ? "completed" : "running",
+                  ...(homeReads >= 2 ? { output: "Remote answer" } : {}),
                   generation: 2,
                 },
               ],
@@ -110,6 +126,95 @@ describe("waitInlineForAskReceipt with real waitForScoutFlight", () => {
       getFlight: loadScoutFlight,
     });
 
+    expect(homeReads).toBeGreaterThanOrEqual(2);
+    expect(result.receipt).toMatchObject({
+      ok: true,
+      state: "completed",
+      delivery: "inline",
+      reply: "Remote answer",
+      ids: {
+        invocationId: "inv-task",
+        flightId: "flight-home",
+        messageId: "msg-1",
+        workId: "work-1",
+      },
+      wait: {
+        status: "completed",
+        flightState: "completed",
+        taskOpen: false,
+        handedOffFromFlightId: "flight-local",
+      },
+    });
+  });
+
+  test("preserves the handed-off flight ID when inline wait times out while the remote flight is still running", async () => {
+    let listCalls = 0;
+    const runningHome = {
+      id: "flight-home",
+      invocationId: "inv-task",
+      requesterId: "operator",
+      targetAgentId: "worker.peer",
+      state: "running",
+      generation: 2,
+    };
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = new URL(input instanceof Request ? input.url : String(input));
+      if (url.pathname === "/v1/flight/flight-local") {
+        return jsonResponse({
+          record: {
+            id: "flight-local",
+            invocationId: "inv-task",
+            requesterId: "operator",
+            targetAgentId: "worker.peer",
+            state: "queued",
+            generation: 1,
+          },
+        });
+      }
+      if (url.pathname === "/v1/flight/flight-home") {
+        return jsonResponse({ record: runningHome });
+      }
+      if (url.pathname === "/v1/flight") {
+        listCalls += 1;
+        return jsonResponse({
+          items: listCalls === 1
+            ? [{
+                id: "flight-local",
+                invocationId: "inv-task",
+                requesterId: "operator",
+                targetAgentId: "worker.peer",
+                state: "queued",
+                generation: 1,
+              }]
+            : [
+                {
+                  id: "flight-local",
+                  invocationId: "inv-task",
+                  requesterId: "operator",
+                  targetAgentId: "worker.peer",
+                  state: "queued",
+                  generation: 1,
+                },
+                runningHome,
+              ],
+          hasMore: false,
+        });
+      }
+      return jsonResponse({ error: `unexpected ${url.pathname}` }, 404);
+    }) as typeof fetch;
+
+    const result = await waitInlineForAskReceipt({
+      receipt: acceptedReceipt,
+      brokerUrl: "http://broker.test",
+      timeoutSeconds: 0.04,
+      waitForFlight: (baseUrl, flightId, options) => waitForScoutFlight(baseUrl, flightId, {
+        ...options,
+        useStream: false,
+        pollIntervalMs: 5,
+      }),
+      getFlight: loadScoutFlight,
+    });
+
     expect(result.receipt).toMatchObject({
       ok: true,
       state: "queued",
@@ -121,7 +226,7 @@ describe("waitInlineForAskReceipt with real waitForScoutFlight", () => {
         workId: "work-1",
       },
       wait: {
-        status: "acknowledged",
+        status: "timed_out",
         flightState: "running",
         taskOpen: true,
         handedOffFromFlightId: "flight-local",

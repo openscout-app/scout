@@ -3,6 +3,7 @@ import { constants } from "node:fs";
 import { mkdir, open, realpath, writeFile } from "node:fs/promises";
 import { join, sep } from "node:path";
 import { z } from "zod";
+import { HOST_INVENTORY_SCHEMA, mcpCatalogStamp, type HostInventorySummary } from "@openscout/protocol";
 import type { DiagnosticReport } from "./diagnostic-report.js";
 import { diagnosticLogLines, redactDiagnosticText } from "./diagnostic-report.js";
 import { mcpEventPrincipalSchema } from "./broker-mcp-events.js";
@@ -44,6 +45,7 @@ export class MeshFeedback {
   private used = 0;
   constructor(private readonly deps: {
     supportDirectory: string; endpoint: string;
+    identityAtStart?: HostInventorySummary["summary"]["identity"];
     health: () => { ready: boolean; advertiseScope: "local" | "mesh";
       tailscale?: { unavailable: boolean; running: boolean | null; stale: boolean; at: number | null } };
     fetch?: typeof fetch; now?: () => number;
@@ -56,6 +58,23 @@ export class MeshFeedback {
       const list = z.array(mcpEventPrincipalSchema).max(128).safeParse(config.remoteDiagnostics);
       return list.success && list.data.some(identity => principalKey(identity) === principalKey(p));
     } catch { return false; }
+  }
+  /** The identity subsystem supplies only a status at startup. No key files, logs or uploads here. */
+  async inventory(input: unknown): Promise<HostInventorySummary> {
+    const parsed = z.object({ principal: mcpEventPrincipalSchema }).strict().safeParse(input);
+    if (!parsed.success) throw new MeshFeedbackError(400, "invalid_inventory_request");
+    const { principal } = parsed.data;
+    if (principal.kind === "workload_grant" || !await this.allowed(principal)) {
+      throw new MeshFeedbackError(403, "diagnostic_consent_required");
+    }
+    const identity = this.deps.identityAtStart ?? "unknown";
+    const catalog = mcpCatalogStamp();
+    if (!await this.allowed(principal)) throw new MeshFeedbackError(403, "diagnostic_consent_revoked");
+    return {
+      schema: HOST_INVENTORY_SCHEMA,
+      summary: { identity, catalog },
+      nextAction: identity === "legacy-conflict" ? "identity.legacy-conflict" : null,
+    };
   }
   private async enter() {
     if (this.now() - this.windowStart >= 60_000) { this.windowStart = this.now(); this.used = 0; }

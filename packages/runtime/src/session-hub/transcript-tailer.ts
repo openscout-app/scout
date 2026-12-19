@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { open, stat } from "node:fs/promises";
 
-import { classifyHarnessPrompt } from "@openscout/agent-sessions";
+import { classifyHarnessPrompt, codexTaskCompleteError } from "@openscout/agent-sessions";
 import type { HubEventInput, HubHookHarness } from "@openscout/protocol";
 
 import {
@@ -372,13 +372,14 @@ function parseCodexLine(
         });
       }
     } else if (payloadType === "task_complete" || payloadType === "turn_aborted") {
+      const error = payloadType === "task_complete" ? codexTaskCompleteError(payload) : null;
       state.codexSeenNativeUserIds.clear();
       state.codexPendingUserPairs = [];
       events.push({
         eventId: deterministicEventId([options.sessionId, CODEX_TRANSCRIPT_FORMAT.eventSource, lineKey, "turn.done"]),
         kind: "turn.done",
         turnId,
-        payload: { reason: payloadType },
+        payload: { reason: payloadType, ...(error ? { error: truncateText(error, MAX_TEXT_CHARS) } : {}) },
         at,
       });
     }

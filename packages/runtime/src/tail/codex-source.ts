@@ -1,11 +1,11 @@
-import { closeSync, openSync, readdirSync, readFileSync, readSync, statSync, type Dirent } from "node:fs";
+import { closeSync, lstatSync, openSync, readdirSync, readFileSync, readSync, statSync, type Dirent } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 
 import { discoveryDirectoryEntries } from "./discovery-directory.js";
 import { isCodexGuardianReview } from "@openscout/agent-sessions/adapters/codex/topology";
 import { classifyCodexPrompt } from "@openscout/agent-sessions/adapters/codex/prompt-markup";
-import { compactClassifiedPrompt, type ClassifiedPrompt } from "@openscout/agent-sessions";
+import { codexTaskCompleteError, compactClassifiedPrompt, type ClassifiedPrompt } from "@openscout/agent-sessions";
 
 import { resolveOpenScoutSupportPaths } from "../support-paths.js";
 import {
@@ -217,6 +217,7 @@ function readCodexMetadata(file: TranscriptFileStat): TranscriptMetadata | null 
 function walkRecentJsonlFiles(
   root: string,
   scope: TailDiscoveryScope,
+  transcriptsOnly: boolean,
 ): TranscriptFileStat[] {
   const cutoff = Date.now() - discoveryWindowMs(scope);
   const found: Array<{ path: string; mtimeMs: number; size: number }> = [];
@@ -228,7 +229,7 @@ function walkRecentJsonlFiles(
       const path = join(dir, entry);
       let stats;
       try {
-        stats = statSync(path);
+        stats = transcriptsOnly ? lstatSync(path) : statSync(path);
       } catch {
         continue;
       }
@@ -236,6 +237,7 @@ function walkRecentJsonlFiles(
         stack.push(path);
         continue;
       }
+      if (transcriptsOnly && !stats.isFile()) continue;
       if (!entry.endsWith(".jsonl") || stats.mtimeMs < cutoff) continue;
       found.push({ path, mtimeMs: stats.mtimeMs, size: stats.size });
     }
@@ -258,11 +260,12 @@ function readCodexTitles(): Map<string, string | null> {
   return titles;
 }
 
-function discoverCodexTranscripts(scope: TailDiscoveryScope): DiscoveredTranscript[] {
-  const titles = readCodexTitles();
+function discoverCodexTranscripts(scope: TailDiscoveryScope, transcriptsOnly: boolean): DiscoveredTranscript[] {
+  // Bounded transcript readers must not load the entire append-only title index.
+  const titles = transcriptsOnly ? new Map<string, string | null>() : readCodexTitles();
   const byPath = new Map<string, TranscriptFileStat>();
   for (const root of codexSessionRoots()) {
-    for (const file of walkRecentJsonlFiles(root, scope)) {
+    for (const file of walkRecentJsonlFiles(root, scope, transcriptsOnly)) {
       const existing = byPath.get(file.path);
       if (!existing || file.mtimeMs > existing.mtimeMs) byPath.set(file.path, file);
     }
@@ -566,7 +569,11 @@ function summarizeCodex(entryType: string, payloadType: string, payload: Record<
   }
   if (entryType === "event_msg") {
     if (payloadType === "task_started") return "task started";
-    if (payloadType === "task_complete") return "task complete";
+    if (payloadType === "task_complete") {
+      const error = codexTaskCompleteError(payload);
+      return error ? clip(`task failed · ${error}`) : "task complete";
+    }
+    if (payloadType === "error") return clip(`error · ${stringifyValue(payload.message)}`);
     if (payloadType === "turn_aborted") return `turn aborted · ${stringifyValue(payload.reason)}`;
     if (payloadType === "token_count") {
       const info = metadataRecord(payload.info);
@@ -643,13 +650,13 @@ function parseCodexLine(line: string, ctx: TailContext): TailEvent | null {
   };
 }
 
-export const CodexSource: TranscriptSource = {
+export const CodexSource = {
   name: SOURCE_NAME,
   discoverProcesses(): Promise<DiscoveredProcess[]> {
     return discoverCodexProcesses();
   },
-  discoverTranscripts(_processes: DiscoveredProcess[], scope: TailDiscoveryScope = "shallow"): DiscoveredTranscript[] {
-    return discoverCodexTranscripts(scope);
+  discoverTranscripts(_processes: DiscoveredProcess[], scope: TailDiscoveryScope = "shallow", options?: { transcriptsOnly: boolean }): DiscoveredTranscript[] {
+    return discoverCodexTranscripts(scope, options?.transcriptsOnly ?? false);
   },
   parseLine(line: string, ctx: TailContext): TailEvent | null {
     return parseCodexLine(line, ctx);
@@ -657,4 +664,4 @@ export const CodexSource: TranscriptSource = {
   findTranscript(sessionRef: string): DiscoveredTranscript | null {
     return findCodexTranscript(sessionRef);
   },
-};
+} satisfies TranscriptSource;

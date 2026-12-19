@@ -29,6 +29,7 @@ import {
   resolveOpenScoutSocketDirectory,
   selectCliOpenScoutInstance,
   buildMultiplexerServerEnvironment,
+  userSpawnPaneAssignments,
   repairOpenScoutInstanceRegistry,
   migrateLegacyOpenScoutInstanceLedger,
   openScoutInstanceRegistryDir,
@@ -243,6 +244,35 @@ describe("applyOpenScoutInstanceEnvironment", () => {
     expect(env.OPENSCOUT_BROKER_INTERNAL_URL).toBeUndefined();
     expect(env.OPENSCOUT_PAIRING_DIR).toBeUndefined();
     expect(findOpenScoutInstanceIsolationViolations({ ...base, env })).toEqual([]);
+  });
+
+  test("a socket-only client keeps the socket its parent handed it; prod's socket is still refused", () => {
+    const devSocket = `${resolveOpenScoutSocketDirectory({ platform: base.platform, name: "dev", env: {} })}/broker.sock`;
+    const proxied: Record<string, string | undefined> = {
+      OPENSCOUT_INSTANCE: "dev",
+      OPENSCOUT_BROKER_SOCKET_ONLY: "1",
+      OPENSCOUT_BROKER_SOCKET_PATH: "/private/tmp/scoutbot-mcp-x/runtime.sock",
+    };
+    applyOpenScoutInstanceEnvironment(proxied, base);
+    expect(proxied.OPENSCOUT_BROKER_SOCKET_PATH).toBe("/private/tmp/scoutbot-mcp-x/runtime.sock");
+    expect(findOpenScoutInstanceIsolationViolations({ ...base, env: proxied })).toEqual([]);
+
+    // Without socket-only, an inherited socket is still overwritten.
+    const inherited: Record<string, string | undefined> = {
+      OPENSCOUT_INSTANCE: "dev",
+      OPENSCOUT_BROKER_SOCKET_PATH: "/private/tmp/scoutbot-mcp-x/runtime.sock",
+    };
+    applyOpenScoutInstanceEnvironment(inherited, base);
+    expect(inherited.OPENSCOUT_BROKER_SOCKET_PATH).toBe(devSocket);
+
+    const prodSocket = `${resolveOpenScoutSocketDirectory({ platform: base.platform, name: "prod", env: {} })}/broker.sock`;
+    const toProd: Record<string, string | undefined> = {
+      OPENSCOUT_INSTANCE: "dev",
+      OPENSCOUT_BROKER_SOCKET_ONLY: "1",
+      OPENSCOUT_BROKER_SOCKET_PATH: prodSocket,
+    };
+    applyOpenScoutInstanceEnvironment(toProd, base);
+    expect(findOpenScoutInstanceIsolationViolations({ ...base, env: toProd }).join("\n")).toContain("OPENSCOUT_BROKER_SOCKET_PATH");
   });
 
   test("a broker URL that targets the instance's own broker is kept (a broker → web child)", () => {
@@ -638,6 +668,46 @@ describe("round 4: user spawns keep prod's overrides", () => {
     }
     expect(agent).toMatchObject({ OPENSCOUT_CLIENT_INSTANCE: "prod", OPENSCOUT_BROKER_PORT: "43110", PATH: "/bin" });
     expect(scoutUserSpawnEnvironment(prod)).toEqual(agent as NodeJS.ProcessEnv);
+  });
+
+  test("a prod mesh broker does not leak HTTPS or non-loopback OPENSCOUT_BROKER_URL into spawned agents or panes", () => {
+    for (const leakedUrl of [
+      "https://192.0.2.10:43110",
+      "https://127.0.0.1:43110",
+      "http://192.0.2.10:43110",
+      "http://0.0.0.0:43110",
+    ]) {
+      const prod = {
+        OPENSCOUT_INSTANCE: "prod",
+        OPENSCOUT_BROKER_PORT: "43110",
+        OPENSCOUT_BROKER_URL: leakedUrl,
+        OPENSCOUT_ADVERTISE_SCOPE: "mesh",
+        PATH: "/bin",
+      };
+      const agent = buildUserSpawnEnvironment(prod);
+      expect(agent.OPENSCOUT_BROKER_URL).toBeUndefined();
+      expect(agent.OPENSCOUT_BROKER_PORT).toBe("43110");
+      expect(agent.OPENSCOUT_CLIENT_INSTANCE).toBe("prod");
+      expect(scoutUserSpawnEnvironment(prod)).toEqual(agent as NodeJS.ProcessEnv);
+      expect(Object.fromEntries(userSpawnPaneAssignments(prod)).OPENSCOUT_BROKER_URL).toBeUndefined();
+    }
+
+    for (const localOverride of [
+      "http://127.0.0.1:45555",
+      "http://localhost:45555",
+      "http://[::1]:45555",
+    ]) {
+      const prod = {
+        OPENSCOUT_INSTANCE: "prod",
+        OPENSCOUT_BROKER_PORT: "45555",
+        OPENSCOUT_BROKER_URL: localOverride,
+        PATH: "/bin",
+      };
+      const agent = buildUserSpawnEnvironment(prod);
+      expect(agent.OPENSCOUT_BROKER_URL).toBe(localOverride);
+      expect(scoutUserSpawnEnvironment(prod)).toEqual(agent as NodeJS.ProcessEnv);
+      expect(Object.fromEntries(userSpawnPaneAssignments(prod)).OPENSCOUT_BROKER_URL).toBe(localOverride);
+    }
   });
 
   test("an invalid spawner instance warns and falls back to the prod pointer", () => {

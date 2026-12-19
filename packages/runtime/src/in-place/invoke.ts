@@ -15,6 +15,7 @@
 import { DeliveryBlockedError } from "../delivery-blocked.js";
 import { RequesterWaitTimeoutError } from "../requester-timeout.js";
 
+import { inPlaceReceipt, sameOwner } from "./ladder.js";
 import type { InPlaceCheckpoint } from "./checkpoint.js";
 import type { BeforeKeystroke, InPlaceActivity, InPlaceDelivery, InPlaceProbe, InPlaceVia } from "./deliver.js";
 import type { SessionReplyReader } from "./reply.js";
@@ -100,7 +101,7 @@ export type InPlaceInvokeDeps = {
 export type InPlaceInvokeResult = {
   output: string;
   /** Null when the ask stopped before anything was typed. */
-  delivery: {
+  delivery: ReturnType<typeof inPlaceReceipt> & {
     via: InPlaceVia;
     location: string;
     heldMs: number;
@@ -202,7 +203,7 @@ export async function invokeSessionInPlace(
     typedAt = resume.at;
     unconfirmed = resume.phase === "typing";
     if (input.wake) {
-      if (!unconfirmed) return { output: "", delivery: { ...place, heldMs: Math.max(0, typedAt - startedAt), replySource: "none" } };
+      if (!unconfirmed) return { output: "", delivery: { ...place, ...inPlaceReceipt(place), heldMs: Math.max(0, typedAt - startedAt), replySource: "none" } };
       throw blocked(
         "in_place_failed",
         `delivery into ${place.location} was interrupted.`,
@@ -276,7 +277,7 @@ export async function invokeSessionInPlace(
       reader = input.wake || viaChannel ? null : await deps.openReplyReader({ sessionId, harness, marker: input.marker, cwds: input.cwds });
       const words = input.wake || reader ? input.prompt : input.explicitReplyPrompt;
       // A plain terminal is typed key by key, where a newline submits.
-      const body = probe.via === "scout-computer" ? words.split(/\s+/u).filter(Boolean).join(" ") : words;
+      const body = probe.via === "scout-computer" && inPlaceReceipt(probe).surface === "terminal" ? words.split(/\s+/u).filter(Boolean).join(" ") : words;
       if (!proceed()) return stopped;
       const transcriptOffset = reader?.offset ?? null;
       const unrecorded: unknown[] = [];
@@ -291,6 +292,9 @@ export async function invokeSessionInPlace(
           // Written before the first keystroke: once the words may be in the
           // session, no restart types them a second time.
           beforeKeystroke: async (at) => {
+            if (!sameOwner(probe, at)) {
+              throw new Error("The session changed surfaces before delivery. Nothing was typed.");
+            }
             // Finding the place again takes time; an ask cancelled meanwhile is not typed.
             if (!proceed()) {
               cancelled = true;
@@ -385,7 +389,7 @@ export async function invokeSessionInPlace(
   const heldMs = Math.max(0, typedAt - startedAt);
   const delivered = (output: string, replySource: "transcript" | "scout_reply" | "none"): InPlaceInvokeResult => ({
     output,
-    delivery: { ...place, heldMs, replySource },
+    delivery: { ...place, ...inPlaceReceipt(place), heldMs, replySource },
   });
   if (input.wake) return delivered("", "none");
   await progress(`Delivered to ${label} in ${place.location}. Waiting for its reply.`);

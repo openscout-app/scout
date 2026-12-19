@@ -14,7 +14,7 @@ profile: ui  profile: ui  profile: ui  profile:ui profile:ui codex     cli      
                                           ▼
                                      scout mcp
                         8 ui://scout/* SEP-1865 MCP Apps
-                    11 zero-token app-only snapshot/control tools
+                    13 zero-token app-only snapshot/control tools
 ```
 
 ## Available MCP Apps
@@ -24,28 +24,29 @@ All eight pages live in [`packages/cli/src/mcp/apps/`](../packages/cli/src/mcp/a
 | Resource URI | Attached tools | What the card shows |
 | --- | --- | --- |
 | `ui://scout/flight-tail.html` | `ask`, `work_start`, `flight_get`, `wait` | Where an ask is: Sent, Picked up, Working, Done; the last three events; the answer or error once it finishes. It follows the ask live. Cancel shows while the ask is queued or waking. Open work. |
-| `ui://scout/radar.html` | `session_radar`, `session_peek`, `host_list` | Sessions that need the operator, then sessions working, at most five rows. Pick a row and Peek for a short brief (goal, what it waits for, last steps). For `host_list`, which machines answer. |
-| `ui://scout/rooms.html` | `message_inbox`, `message_channel`, `broker_feed`, `room_read`, `room_convene`, `chat_status`, `chat_catch_up` | The five latest messages, or the rooms an agent listens to with unread counts. Replies go through the chat. |
+| `ui://scout/radar.html` | `session_radar`, `session_peek`, `host_list` | Sessions that need the operator, then sessions working, at most five rows. Pick a row and Peek for a short brief (goal, blockers, last steps). Refresh rereads that session, including on a remote host. For `host_list`, which machines answer. |
+| `ui://scout/rooms.html` | `message_inbox`, `message_channel`, `broker_feed`, `room_read`, `room_convene`, `chat_status`, `chat_catch_up` | The five latest messages, or the rooms an agent listens to with unread counts. Channel reads show the resolved name and conversation ID. Refresh repeats the requested channel read; failures are distinct from empty history. Replies go through the chat. |
 | `ui://scout/viewport.html` | `scua_status`, `scua_drive_status`, `scua_screenshot`, `scua_layer_snapshot`, `scua_wm_windows` | One capture with its caption, one status line, the drive leases, or the windows. No actions. |
 | `ui://scout/decision.html` | `decision_read` | The first open operator decision: the question, why it is asked, and each option with what it does. A settled decision shows its answer. Discuss takes it to the chat; Open inbox goes to where Scout records the answer. |
 | `ui://scout/board.html` | `board_read` | Scout's own board filtered to Ready, Blocked or Claimed, with counts and five cards. Pick a ready card and Claim asks Claude to claim it for 15 minutes. `board_read` is in the `tasks` tool group, which every generated plugin loads. |
 | `ui://scout/show-preview.html` | `show` | The title, the first block of what was shown (an image or the start of a file) and one review question. Looks good, and Open page when the show has a URL. In Codex Canvas, a feedback field that sends only when the operator presses Send to chat. |
 | `ui://scout/artifacts.html` | `artifact_view` (`aux_pane` and `global` entrypoints) | An overview of this machine: how many sessions need the operator, how many are working, open decisions and previews, and the three latest asks and previews. |
 
-Every card result carries `_meta["openscout/build"]` (`live` or `dev`, and the version), which the card shows in its footer, and `_meta["openscout/web"]`, the web origin of the instance that answered, so links open the right Scout. When the Scout runtime does not answer, the result carries `_meta["openscout/runtime"] = "unavailable"` and the card shows how to install and start Scout instead of an error.
+Card results carry `_meta["openscout/build"]` (`live` or `dev`, and the version), which the card shows in its footer, and, where web links are enabled, `_meta["openscout/web"]`, the web origin of the instance that answered, so links open the right Scout. When the Scout runtime does not answer, the result carries `_meta["openscout/runtime"] = "unavailable"` and the card shows how to install and start Scout instead of an error.
 
 ## Zero-token app-only tools
 
-Refresh, peek, cancel and filter run through app-only tools (`_meta.ui.visibility = ["app"]`) grouped under `LOCAL_MCP_TOOL_GROUPS.apps`. Models never see these tools in their tool list, and UI updates consume zero LLM tokens:
+Interactive refresh, peek, preview, reply, and operator controls run through app-only tools (`_meta.ui.visibility = ["app"]`), listed in `SCOUT_MCP_APP_BACKING_TOOLS` (`@openscout/protocol`) and registered in the default profile. Models never see these tools in their tool list, and UI updates consume zero LLM tokens. They keep these wire names because built app bundles call them:
 
 - `scout_flight_tail`, `scout_flight_cancel`, `scout_artifact_preview`
+- `scout_work_snapshot`, `scout_work_open`
 - `scout_radar_snapshot`, `scout_session_peek`
 - `scout_rooms_snapshot`, `scout_rooms_reply`
 - `scout_viewport_snapshot`, `scout_viewport_control`
 - `scout_decisions_snapshot`
 - `scout_board_snapshot`
 
-The cards call `scout_flight_tail`, `scout_flight_cancel`, `scout_work_open`, `scout_radar_snapshot`, `scout_session_peek` and `scout_board_snapshot`. The other app-only tools stay for clients that use them.
+The cards call `scout_flight_tail`, `scout_flight_cancel`, `scout_work_open`, `scout_radar_snapshot`, `scout_session_peek`, `scout_rooms_snapshot` and `scout_board_snapshot`. The other app-only tools stay for clients that use them.
 
 ## Profiles: UI hosts vs. CLI hosts
 
@@ -57,7 +58,7 @@ Configure `OPENSCOUT_MCP_PROFILE` based on whether the host renders SEP-1865 UI 
 | Codex | `default,chat,routing,operator,tasks` | The CLI profile's tools. Codex renders the inline cards, including the board page. |
 | CLI and TUI hosts (OpenCode, Hermes, headless agents) | `default,chat,routing,operator,tasks` | Keeps context lean; tools still return full plain-text and `structuredContent` receipts. |
 
-The `tasks` group is Scout's board: `board_read`, `task_claim`, `task_renew` and `task_release`. It is what `/board` uses in every generated plugin. The Vercel Board viewer (`show_board_inline`, `view_board`, `vb_*`) is the separate `board` group, which no generated plugin loads. The Antigravity plugin is listener-only and ships no Scout MCP profile.
+The `tasks` group is Scout's board: `board_read`, `board_plan`, `task_claim`, `task_checkpoint`, `task_renew` and `task_release`. It is what `/board` uses in every generated plugin. The Vercel Board viewer (`show_board_inline`, `view_board`, `vb_*`) is the separate `board` group, which no generated plugin loads. The Antigravity plugin is listener-only and ships no Scout MCP profile.
 
 ## Single-source ADE plugins and deployment wrapper
 

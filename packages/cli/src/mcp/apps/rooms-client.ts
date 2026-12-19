@@ -7,7 +7,8 @@
  * rooms this agent listens to. Replies go through the chat, not the card.
  */
 import type { CallToolResult } from "./host-bridge.ts";
-import { Card, ROW_CAP, age, empty, header, more, plural, resultText, rows, runtimeUnavailable, skeleton, type Row, type Tone } from "./card.ts";
+import { channelRead, type ChannelQuery } from "./channel-read.ts";
+import { Card, ROW_CAP, age, empty, esc, header, more, plural, resultText, rows, runtimeUnavailable, skeleton, type Row, type Tone } from "./card.ts";
 
 type Kind = "inbox" | "channel" | "feed" | "room" | "chat";
 type Message = Record<string, unknown>;
@@ -18,6 +19,8 @@ let items: Row[] = [];
 let total = 0;
 let failure: { text: string; down: boolean } | null = null;
 let ready = false;
+let channel: ReturnType<typeof channelRead> = null;
+let refreshing = false;
 
 const card = new Card("Messages", draw);
 
@@ -53,20 +56,38 @@ function pick(sc: Record<string, any>): Kind {
   if (sc._operation === "room_read" || sc._operation === "room_convene" || sc.room || sc.roomId) return "room";
   if (sc.view === "chat_status" || sc.view === "chat_catch_up" || Array.isArray(sc.subscriptions)) return Array.isArray(sc.messages) ? "inbox" : "chat";
   if (Array.isArray(sc.items) && !Array.isArray(sc.messages)) return "feed";
-  if (typeof sc.channel === "string" && !sc.senderId) return "channel";
+  if (sc.view === "channel" || (typeof sc.channel === "string" && !sc.senderId)) return "channel";
   return "inbox";
 }
 
-function hydrate(result: CallToolResult): void {
+async function refresh(): Promise<void> {
+  if (!channel || refreshing) return;
+  const query = channel.query;
+  refreshing = true;
+  card.render();
+  const result = await card.call({ name: "scout_rooms_snapshot", arguments: query })
+    .catch(() => ({ isError: true, content: [] }));
+  refreshing = false;
+  if (channel?.query === query) hydrate(result, query);
+  else card.render();
+}
+
+function hydrate(result: CallToolResult, query?: ChannelQuery): void {
   ready = true;
+  const sc = (result.structuredContent ?? {}) as Record<string, any>;
+  kind = query ? "channel" : pick(sc);
+  channel = kind === "channel" ? channelRead(result, query) : null;
+  if (channel?.error) {
+    failure = { text: channel.error, down: false };
+    card.render();
+    return;
+  }
   if (result.isError) {
     failure = { text: resultText(result, 240) || "Scout did not answer.", down: runtimeUnavailable(result) };
     card.render();
     return;
   }
   failure = null;
-  const sc = (result.structuredContent ?? {}) as Record<string, any>;
-  kind = pick(sc);
   if (kind === "chat") {
     const subs: Message[] = sc.subscriptions ?? sc.rooms ?? sc.chatStatus?.subscriptions ?? [];
     total = subs.length;
@@ -96,9 +117,14 @@ function openPath(): string {
 }
 
 function draw(): string {
+  const identity = channel?.identity ? `<div class="c-read">${esc(channel.identity)}</div>` : "";
+  const actions = [
+    channel && card.can("tools") ? { id: "refresh", label: "Refresh", disabled: refreshing, run: refresh } : null,
+    openAction(),
+  ];
   if (failure) {
     if (failure.down) return card.noRuntime("Messages");
-    return header("Messages") + empty("Scout could not read messages.", failure.text) + card.footer(null, [openAction()]);
+    return header("Messages", channel?.query.channel) + empty("Scout could not read messages.", failure.text) + identity + card.footer(null, actions);
   }
   if (!ready) return header("Messages", null, "reading…") + skeleton(3);
   const name = kind === "chat" ? "Chat" : kind === "feed" ? "Activity" : "Messages";
@@ -106,7 +132,7 @@ function draw(): string {
     ? rows(items) + (total > ROW_CAP ? more(`+ ${total - ROW_CAP} more`) : "")
     : empty(kind === "chat" ? "Not listening to any room." : "Nothing new.", kind === "chat" ? null : "No messages here yet.");
   const note = kind === "chat" ? null : total ? plural(total, kind === "feed" ? "item" : "message") : null;
-  return header(name, scope) + body + card.footer(note, [openAction()]);
+  return header(name, scope) + body + identity + card.footer(note, actions);
 }
 
 function openAction() {

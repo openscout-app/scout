@@ -34,8 +34,22 @@ not its installation path. Ship one bundled executable; changes to additional
 assets must also change the manifest version. No runtime state or credentials
 belong in the artifact.
 
-Built-ins still win. Installing `mesh` does **not** flip `scout mesh`, and does
-not pre-install anything in the native app. That cutover is a later step.
+Built-ins still win. Installing `mesh` does **not** flip `scout mesh`. That
+cutover is a later step.
+
+## Bundled mesh extension
+
+The `@openscout/scout` package ships the `mesh` extension inside the CLI
+(`dist/extensions/mesh`), built from the same release. `scout setup` installs or
+updates `~/.openscout/extensions/mesh` to match the CLI. Before scout-base starts
+an enabled bridge, it does the same. `scout doctor --fix` repairs a mismatch,
+and `scout setup --dry-run` previews the plan without writing. Each step goes
+through the installer above, with its lock, generations and receipts. A
+matching digest writes nothing.
+
+Reconciliation respects explicit choices. A removed installation stays
+removed. `OPENSCOUT_MESH_BRIDGE_BIN` skips `mesh` reconciliation for a checkout
+override.
 
 ## Runtime-owned mesh bridge
 
@@ -45,8 +59,10 @@ that executable directly as one child: `scout-mesh bridge --config <owned-file>`
 It does not launch a second supervisor or use `scout mesh bridge` as a wrapper.
 The foreground built-in verb remains registered until the later flip.
 
-A missing installation is **absent**. Absence retains the legacy source/global
-bridge during this transition. An unsafe, invalid or removed installation is
+A missing installation is **absent**. Without an explicit absolute
+`OPENSCOUT_MESH_BRIDGE_BIN`, an enabled bridge then does not start; there is no
+implicit CLI fallback. A CLI that bundles the extension installs it first, so
+absence is rare. An unsafe, invalid or removed installation is
 **refused**. Refusal stops the prior bridge and backs off, with no older-root or
 built-in fallback. Repairing the installation lifts the refusal. Installer
 removal leaves a disabled marker, so removal is not mistaken for absence.
@@ -73,6 +89,5 @@ The extension checks its actual parent PID, handles SIGTERM/SIGINT/SIGHUP and
 uses a bounded shutdown budget. Scout-base retains its legacy launchd exclusion
 and recorded-process fencing. Fencing rechecks the exact process incarnation
 before signals, confirms exit and refuses a second process if exit cannot be
-confirmed. All tests use fixtures; this change does not install, start or restart
-an operator bridge. App pre-install, OAuth connect UX and the built-in-verb flip
-remain separate work.
+confirmed. All tests use fixtures. Connect a host's bridge to your account with
+`scout mesh bridge connect`. The built-in-verb flip remains separate work.

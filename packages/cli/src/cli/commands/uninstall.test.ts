@@ -270,7 +270,8 @@ describe("scout uninstall", () => {
       await runUninstallCommand(context, ["--yes"], deps());
       expect(process.exitCode).toBe(1);
     } finally {
-      process.exitCode = previousExit;
+      // Bun leaves a nonzero exit code in place when assigned undefined.
+      process.exitCode = previousExit ?? 0;
     }
     const output = JSON.parse(lines.join("\n")) as { failed: number; steps: UninstallStepResult[] };
     expect(output.failed).toBe(1);

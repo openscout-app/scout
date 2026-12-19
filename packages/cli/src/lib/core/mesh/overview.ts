@@ -1,5 +1,6 @@
 import { scoutSessionHostForNode, type TrustedPeerRecord } from "@openscout/protocol";
 import type { MeshNodeStateProject } from "@openscout/runtime/mesh";
+import { meshKeyRef } from "@openscout/runtime/mesh-peer-client";
 import { checkAskAccess, diagnosePostQuantumRefusal, diagnoseRefusal, type ScoutMeshAskAccess } from "./access.ts";
 import { RECENT_TIMEOUT_MS, loadMachineNodeStates, recentReader, withinDeadline, type ScoutRecentDeps } from "./recent.ts";
 
@@ -15,6 +16,11 @@ export type ScoutMeshMachine = {
   nodeId: string;
   nodeName: string | null;
   local: boolean;
+  /**
+   * This machine's keys on hold: another of its keys works and is in use.
+   * Sends never wait on them; the operator revokes or restores each one.
+   */
+  heldKeys?: ScoutMeshHeldKey[];
 } & ({
   reach: "answering";
   activity: { agents: number; working: number; liveSessions: number; runningWork: number };
@@ -35,6 +41,17 @@ export type ScoutMeshMachine = {
   then?: string;
 });
 
+export type ScoutMeshHeldKey = {
+  keyId: string;
+  fingerprint: string;
+  /** The key the machine presents, which sends use. */
+  inUseKeyId: string;
+  /** Drops the held key for good. */
+  revoke: string;
+  /** Puts the held key back in use. */
+  restore: string;
+};
+
 export type ScoutMeshOverview = {
   machines: ScoutMeshMachine[];
   /** One plain sentence on how to start work on another machine. */
@@ -53,12 +70,43 @@ const ASK_CHECK_TIMEOUT_MS = 1_500;
 
 /** The keys this machine trusts, or null when the runtime cannot say. */
 export async function loadTrustedPeers(deps: ScoutRecentDeps, timeoutMs: number): Promise<TrustedPeerRecord[] | null> {
+  return (await loadTrustListing(deps, timeoutMs))?.peers ?? null;
+}
+
+/** The trusted keys and the keys on hold, or null when the runtime cannot say. */
+async function loadTrustListing(
+  deps: ScoutRecentDeps,
+  timeoutMs: number,
+): Promise<{ peers: TrustedPeerRecord[]; held: TrustedPeerRecord[] } | null> {
   try {
-    const answer = await withinDeadline(timeoutMs, (signal) => recentReader(deps)("/v1/trust/peers", signal)) as { peers?: unknown };
-    return Array.isArray(answer?.peers) ? answer.peers as TrustedPeerRecord[] : null;
+    const answer = await withinDeadline(timeoutMs, (signal) => recentReader(deps)("/v1/trust/peers", signal)) as { peers?: unknown; held?: unknown };
+    if (!Array.isArray(answer?.peers)) return null;
+    return {
+      peers: answer.peers as TrustedPeerRecord[],
+      held: Array.isArray(answer.held) ? answer.held as TrustedPeerRecord[] : [],
+    };
   } catch {
     return null;
   }
+}
+
+function heldKeysFor(nodeId: string, held: readonly TrustedPeerRecord[]): ScoutMeshHeldKey[] {
+  return held.filter((peer) => peer.nodeId === nodeId).map((peer) => {
+    const ref = meshKeyRef(peer);
+    return {
+      keyId: peer.keyId,
+      fingerprint: peer.fingerprint,
+      inUseKeyId: peer.hold?.inUseKeyId ?? "",
+      revoke: `scout mesh revoke ${ref}`,
+      restore: `scout mesh restore ${ref}`,
+    };
+  });
+}
+
+/** One line on a held key, in the words the operator notice uses. */
+export function renderHeldKey(key: ScoutMeshHeldKey): string {
+  const ref = meshKeyRef(key);
+  return `one key works and is in use, the other (${ref}) is on hold. Check it? \`${key.revoke}\` drops it; \`${key.restore}\` puts it back`;
 }
 
 /** A local refusal of a classical-only peer names the upgrade, not a generic doctor run. */
@@ -70,17 +118,43 @@ function postQuantumFix<T extends object>(identity: T, error: string) {
 }
 
 export async function loadScoutMeshOverview(
-  options: { machine?: string; all?: boolean; askCheck?: boolean } = {},
+  options: { machine?: string; requireUnique?: boolean; skipStale?: boolean; all?: boolean; askCheck?: boolean } = {},
   deps: ScoutRecentDeps = {},
 ): Promise<ScoutMeshOverview> {
   const timeoutMs = deps.timeoutMs ?? RECENT_TIMEOUT_MS;
-  const [{ machines: states, nodes }, peers] = await Promise.all([
-    loadMachineNodeStates(options, deps),
-    options.askCheck === false ? null : loadTrustedPeers(deps, timeoutMs),
-  ]);
+  let states: Awaited<ReturnType<typeof loadMachineNodeStates>>["machines"];
+  let nodes: Awaited<ReturnType<typeof loadMachineNodeStates>>["nodes"];
+  let trust: Awaited<ReturnType<typeof loadTrustListing>> = null;
+  if (options.requireUnique) {
+    const loaded = await loadMachineNodeStates(options, deps);
+    states = loaded.machines;
+    nodes = loaded.nodes;
+    if (states.length === 0) {
+      return { machines: [], howTo: MESH_HOW_TO };
+    }
+    if (options.askCheck !== false && states.some((state) => !state.local && state.status === "ok")) {
+      trust = await loadTrustListing(deps, timeoutMs);
+    }
+  } else {
+    const [loaded, loadedTrust] = await Promise.all([
+      loadMachineNodeStates(options, deps),
+      options.askCheck === false ? null : loadTrustListing(deps, timeoutMs),
+    ]);
+    states = loaded.machines;
+    nodes = loaded.nodes;
+    trust = loadedTrust;
+  }
+  const peers = trust?.peers ?? null;
   const machines = await Promise.all(states.map(async (state): Promise<ScoutMeshMachine> => {
     const host = scoutSessionHostForNode(state.node);
-    const identity = { host, nodeId: state.nodeId, nodeName: state.nodeName, local: state.local };
+    const heldKeys = heldKeysFor(state.nodeId, trust?.held ?? []);
+    const identity = {
+      host,
+      nodeId: state.nodeId,
+      nodeName: state.nodeName,
+      local: state.local,
+      ...(heldKeys.length > 0 ? { heldKeys } : {}),
+    };
     if (state.status === "unavailable") {
       const refusal = state.http ? diagnoseRefusal(state.http) : null;
       return refusal
@@ -125,7 +199,8 @@ export function renderScoutMeshOverviewLines(overview: ScoutMeshOverview, option
   const limit = options.projectsPerMachine ?? 6;
   const lines = overview.machines.map((machine) => {
     const name = machine.local ? `${machine.host} (this machine)` : machine.host;
-    if (machine.reach === "no_answer") return `${name}: ${machine.fixOn ? "can't read" : "no answer"} (${machine.error}) · next: ${renderMeshFix(machine)}`;
+    const held = (machine.heldKeys ?? []).map((key) => ` · ${renderHeldKey(key)}`).join("");
+    if (machine.reach === "no_answer") return `${name}: ${machine.fixOn ? "can't read" : "no answer"} (${machine.error}) · next: ${renderMeshFix(machine)}${held}`;
     const parts: string[] = [];
     const a = machine.activity;
     const activeWork = Math.max(a.working, a.runningWork);
@@ -137,7 +212,7 @@ export function renderScoutMeshOverviewLines(overview: ScoutMeshOverview, option
       if (names.length > 0) parts.push(`projects: ${names.join(", ")}${more > 0 ? ` +${more}` : ""}`);
     }
     if (machine.ask?.status === "blocked") parts.push(`can't ask (${machine.ask.cause}) · next: ${renderMeshFix(machine.ask)}`);
-    return `${name}: ${parts.join(" · ")}`;
+    return `${name}: ${parts.join(" · ")}${held}`;
   });
   return [...lines, overview.howTo];
 }

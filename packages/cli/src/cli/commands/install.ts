@@ -24,6 +24,7 @@ import {
   SCOUT_DESKTOP_BUNDLE_ID as IDENTITY_SCOUT_DESKTOP_BUNDLE_ID,
   SCOUT_DESKTOP_LEGACY_APP_NAME,
   SCOUT_DESKTOP_RELEASE_FEED_URL,
+  SCOUT_LOGIN_ITEMS_RELATIVE,
 } from "../../lib/host/app-identity.ts";
 import { managedAppInstall, recordManagedInstall, type ManagedInstallInput } from "@openscout/runtime/managed-installs";
 import type { ScoutCommandContext } from "../context.ts";
@@ -92,8 +93,8 @@ export type ScoutAppTarget = {
   replaceableBundleIds: readonly string[];
   /**
    * Whether stale ScoutMenu helpers outside the bundle block the install. Only
-   * the retired Swift app embeds ScoutMenu; Scout Desktop's helpers (ScoutDesk,
-   * ScoutComputer) live inside its bundle and stop with it, by path.
+   * the retired Swift app embeds ScoutMenu. Desktop updates must defer to a
+   * running login item until its owner confirms it is safe to stop.
    */
   reapsMenuHelpers: boolean;
 };
@@ -916,12 +917,18 @@ function acquireInstallLock(deps: ResolvedInstallDependencies): () => void {
   };
 }
 
+// Verification can take time. Check immediately before moving or removing a bundle.
+function checkDesktopHelpers(deps: ResolvedInstallDependencies): void {
+  if (deps.app.name === "desktop") inspectInstallProcessIds(deps);
+}
+
 function recoverIncompleteInstall(deps: ResolvedInstallDependencies): void {
   const backupPath = backupPathFor(deps.appPath);
   const destExists = deps.existsSync(deps.appPath);
   const backupExists = deps.existsSync(backupPath);
   if (!destExists && backupExists) {
     verifyStagedOpenScoutApp(backupPath, deps);
+    checkDesktopHelpers(deps);
     deps.renameSync(backupPath, deps.appPath);
     return;
   }
@@ -936,6 +943,7 @@ function recoverIncompleteInstall(deps: ResolvedInstallDependencies): void {
       // The replacement committed before the previous process exited. Keep the
       // verified destination and finish the post-commit cleanup. This cleanup
       // is not a rollback boundary.
+      checkDesktopHelpers(deps);
       deps.rmSync(backupPath, { recursive: true, force: true });
       return;
     }
@@ -948,6 +956,7 @@ function recoverIncompleteInstall(deps: ResolvedInstallDependencies): void {
         + `${backupError instanceof Error ? backupError.message : String(backupError)}`,
       );
     }
+    checkDesktopHelpers(deps);
     deps.rmSync(deps.appPath, { recursive: true, force: true });
     deps.renameSync(backupPath, deps.appPath);
   }
@@ -957,7 +966,7 @@ function replaceAppTransactionally(
   stagedPath: string,
   deps: ResolvedInstallDependencies,
   expectedVersion: string,
-): string {
+): { version: string; cleanupWarning?: string } {
   const backupPath = backupPathFor(deps.appPath);
   const hadPriorApp = deps.existsSync(deps.appPath);
   let backedUp = false;
@@ -981,6 +990,16 @@ function replaceAppTransactionally(
     moveReplacing(stagedPath, deps.appPath, deps);
     installedVersion = verifyStagedOpenScoutApp(deps.appPath, deps, expectedVersion);
   } catch (error) {
+    if (backedUp || (!hadPriorApp && deps.existsSync(deps.appPath))) {
+      try {
+        checkDesktopHelpers(deps);
+      } catch (busy) {
+        const detail = busy instanceof Error ? busy.message : String(busy);
+        throw new ScoutCliError(
+          `Install failed and rollback was deferred. Do not launch the unverified app. ${detail}`,
+        );
+      }
+    }
     if (backedUp) {
       if (deps.existsSync(deps.appPath)) {
         deps.rmSync(deps.appPath, { recursive: true, force: true });
@@ -1005,13 +1024,20 @@ function replaceAppTransactionally(
   // Verification commits the transaction. Backup cleanup is deliberately
   // outside the rollback region: a cleanup error must never delete a verified
   // new app or try to restore a partially removed backup.
-  if (backedUp && deps.existsSync(backupPath)) {
-    deps.rmSync(backupPath, { recursive: true, force: true });
-  }
   if (!installedVersion) {
     throw new ScoutCliError(`installed ${deps.app.label} has no verified version`);
   }
-  return installedVersion;
+  if (backedUp && deps.existsSync(backupPath)) {
+    try {
+      checkDesktopHelpers(deps);
+    } catch (busy) {
+      // The new app is verified. Record its ownership and leave cleanup for recovery.
+      const detail = busy instanceof Error ? busy.message : String(busy);
+      return { version: installedVersion, cleanupWarning: `Kept ${backupPath}. ${detail}` };
+    }
+    deps.rmSync(backupPath, { recursive: true, force: true });
+  }
+  return { version: installedVersion };
 }
 
 function executableIsInsideApp(executable: string, appPath: string): boolean {
@@ -1061,16 +1087,45 @@ export function processIdsForMenuOutsideApp(psOutput: string, appPath: string): 
   return pids;
 }
 
+// Only the desktop updater can negotiate an idle quit. Never send process
+// signals to embedded helpers or move a bundle they still use. Check every
+// process snapshot, including retries and retirement of a previous filename.
+function desktopInstallPids(deps: ResolvedInstallDependencies, appPath: string): number[] {
+  // comm gives us the executable path, including spaces, without its arguments.
+  const result = deps.run("ps", ["-axww", "-o", "pid=,comm="]);
+  requireSuccess(result, "could not inspect running Scout processes");
+  const previous = deps.app.previousBundleNames.map(name => join(dirname(deps.appPath), name));
+  const roots = [deps.appPath, backupPathFor(deps.appPath), ...previous]
+    .map(path => ({ path, helpers: join(path, SCOUT_LOGIN_ITEMS_RELATIVE) + "/" }));
+  const installed: number[] = [];
+  for (const line of result.stdout.split("\n")) {
+    const match = /^\s*(\d+)\s+(.+)$/.exec(line);
+    if (!match || Number(match[1]) <= 1) continue;
+    const executable = match[2];
+    const owner = roots.find(root => executable.startsWith(root.helpers));
+    if (owner) {
+      // An unrelated app at the previous filename is never retired.
+      if (owner.path !== appPath && previous.includes(owner.path)
+        && !isReplaceableBy(deps.app, readBundleId(deps, owner.path) ?? "")) continue;
+      throw new ScoutCliError(
+        "A Scout helper is running. Finish any recording or computer session, then use the app updater or quit the helper and retry.",
+      );
+    }
+    if (executableIsInsideApp(executable, appPath)) installed.push(Number(match[1]));
+  }
+  return installed;
+}
+
 function inspectInstallProcessIds(
   deps: ResolvedInstallDependencies,
+  appPath = deps.appPath,
 ): { installed: number[]; staleMenus: number[] } {
+  if (deps.app.name === "desktop") return { installed: desktopInstallPids(deps, appPath), staleMenus: [] };
   const result = deps.run("ps", ["-axo", "pid=,args="]);
   requireSuccess(result, "could not inspect running Scout processes");
   return {
-    installed: processIdsForInstalledApp(result.stdout, deps.appPath),
-    // Scout Desktop's own helpers run from inside its bundle and are in
-    // `installed`. ScoutMenu outside the bundle matters only to the Swift app.
-    staleMenus: deps.app.reapsMenuHelpers ? processIdsForMenuOutsideApp(result.stdout, deps.appPath) : [],
+    installed: processIdsForInstalledApp(result.stdout, appPath),
+    staleMenus: deps.app.reapsMenuHelpers ? processIdsForMenuOutsideApp(result.stdout, appPath) : [],
   };
 }
 
@@ -1117,11 +1172,7 @@ function stopRunningApp(deps: ResolvedInstallDependencies): boolean {
  * the rename the still-running pre-rename app is invisible to it.
  */
 function stopAppAtPath(appPath: string, deps: ResolvedInstallDependencies): boolean {
-  const scan = (): number[] => {
-    const result = deps.run("ps", ["-axo", "pid=,args="]);
-    requireSuccess(result, "could not inspect running Scout processes");
-    return processIdsForInstalledApp(result.stdout, appPath);
-  };
+  const scan = () => inspectInstallProcessIds(deps, appPath).installed;
 
   if (scan().length === 0) return false;
   for (const pid of scan()) deps.run("kill", [String(pid)]);
@@ -1320,6 +1371,9 @@ async function installAppFromRelease(
       }
     }
 
+    // Avoid downloading a disk image when a helper is already using the app.
+    // stopRunningApp checks again after staging and before sending any signal.
+    checkDesktopHelpers(deps);
     const asset = findAppDmgAsset(release, app, deps.arch);
     const workDir = deps.mkdtempSync(join(deps.tmpdir(), "scout-install-"));
     const dmgPath = join(workDir, asset.name);
@@ -1327,7 +1381,7 @@ async function installAppFromRelease(
     const stagedPath = join(workDir, app.bundleName);
     let mounted = false;
     let wasRunning = false;
-    let installedAfter = "";
+    let replacement: ReturnType<typeof replaceAppTransactionally>;
 
     try {
       if (options.dmg) {
@@ -1347,7 +1401,7 @@ async function installAppFromRelease(
       confirmInstalled();
       wasRunning = stopRunningApp(deps);
       confirmInstalled();
-      installedAfter = replaceAppTransactionally(stagedPath, deps, target);
+      replacement = replaceAppTransactionally(stagedPath, deps, target);
     } finally {
       if (mounted) unmountDmg(mountPoint, deps);
       deps.rmSync(workDir, { recursive: true, force: true });
@@ -1356,7 +1410,11 @@ async function installAppFromRelease(
     // The pre-rename bundle shares this one's bundle id, so it is retired only
     // now — after the replacement is staged, moved and verified. If it was the
     // copy the operator had running, the relaunch below is what they expect.
-    const retirement = retireLegacyAppBundles(deps, context);
+    const { version: installedAfter, cleanupWarning } = replacement;
+    if (cleanupWarning) context.stderr(cleanupWarning);
+    const retirement = cleanupWarning
+      ? { blocked: true, hadRunning: false }
+      : retireLegacyAppBundles(deps, context);
     if (retirement.hadRunning) wasRunning = true;
 
     if (wasRunning && options.restart && !retirement.blocked) {
@@ -1365,7 +1423,9 @@ async function installAppFromRelease(
 
     await recordAppOwnership(deps, options, installedAfter);
     const status: ScoutInstallStatus = hadInstalledApp ? "updated" : "installed";
-    const relaunchNote = retirement.blocked
+    const relaunchNote = cleanupWarning
+      ? " (backup cleanup deferred, automatic relaunch skipped)"
+      : retirement.blocked
       ? " (legacy app cleanup incomplete; automatic relaunch skipped)"
       : wasRunning
       ? options.restart

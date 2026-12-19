@@ -96,6 +96,10 @@ test("mcp:core catalog matches the tools the hosted bridge registers", () =>
       expect(typeof tool.annotations?.destructiveHint).toBe("boolean");
       expect(entry.name.length).toBeLessThanOrEqual(64);
     }
+    const portableFeedback = portableTools.find(tool => tool.name === "feedback_send")!;
+    for (const tool of [registered.get("feedback_send")!, portableFeedback]) {
+      expect(tool.inputSchema).toMatchObject({ properties: { noteOnly: { type: "boolean" } } });
+    }
     const ask = registered.get("ask")!;
     const portableAsk = portableTools.find(tool => tool.name === "ask")!;
     expect(ask.inputSchema).toMatchObject({ properties: { on: { description: portableAsk.inputSchema.properties.on!.description } } });
@@ -278,7 +282,7 @@ test("default, additive groups and full partition the actual local registrations
   const defaults = await names({});
   expect(defaults).toEqual([
     "agent_resolve", "agent_search", "announce", "ask", "attachment_read", "broker_feed",
-    "connection_status", "current_reply_context", "feedback_send", "flight_get",
+    "connection_status", "current_reply_context", "execute", "feedback_send", "flight_get",
     "host_list", "hub_hooks_preview", "hub_propose_change", "hub_status", "message_channel", "message_inbox", "providers", "reply",
     "room_convene", "room_convene_status", "room_read", "room_say",
     "scout_artifact_preview", "scout_board_snapshot", "scout_decisions_snapshot", "scout_flight_cancel", "scout_flight_tail",
