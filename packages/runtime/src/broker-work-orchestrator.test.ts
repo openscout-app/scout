@@ -36,7 +36,11 @@ function createTestDb() {
   return db as never;
 }
 
-function createTestRouter(workOrchestrator: BrokerWorkOrchestrator, workSweeps?: BrokerWorkSweepService) {
+function createTestRouter(
+  workOrchestrator: BrokerWorkOrchestrator,
+  workSweeps?: BrokerWorkSweepService,
+  extra: Record<string, unknown> = {},
+) {
   return createBrokerHttpRouter({
     host: "127.0.0.1",
     port: 43110,
@@ -46,6 +50,7 @@ function createTestRouter(workOrchestrator: BrokerWorkOrchestrator, workSweeps?:
     workOrchestrator,
     workSweeps,
     brokerService: {},
+    ...extra,
     runtime: {
       snapshot: () => ({ nodes: {}, conversations: {}, endpoints: {} }),
       peek: () => ({ endpoints: {} }),
@@ -87,7 +92,9 @@ async function callRouterRaw<T>(
   };
   // These calls stand for the operator's signed terminal: /v1/work/start
   // attributes its requester, and only a proven operator may default to it.
-  Object.assign(req, { transportContext: { transport: "loopback", operator: true } });
+  Object.assign(req, { transportContext: path.startsWith("/v1/mesh/")
+    ? { transport: "remote", peer: { keyId: "peer-key", tier: "control" } }
+    : { transport: "loopback", operator: true } });
 
   let status = 200;
   const chunks: Buffer[] = [];
@@ -2050,20 +2057,12 @@ describe("BrokerWorkOrchestrator & /v1/work/* routes", () => {
       expect(dry.workers[1]?.branchName).toMatch(/^scout\/bakeoff\/bo-dry-1-[0-9a-f]{8}\/2-claude$/);
       expect(deliveries.length).toBe(0);
 
-      // Named-agent and host-qualified remote targets cannot bind to local bakeoff worktrees (fail closed unless worktrees: false).
+      // Named-agent targets cannot bind to local bakeoff worktrees (fail closed unless worktrees: false).
       await expect(
         orchestrator.start({
           brief: "Named agent isolation check",
           mode: "bakeoff",
           workers: ["codex", "@reviewer"],
-          worktrees: true,
-        }),
-      ).rejects.toMatchObject({ status: 400, code: "bakeoff_worktrees_incompatible_target" });
-      await expect(
-        orchestrator.start({
-          brief: "Remote host isolation check",
-          mode: "bakeoff",
-          workers: ["codex", "codex@remote-test"],
           worktrees: true,
         }),
       ).rejects.toMatchObject({ status: 400, code: "bakeoff_worktrees_incompatible_target" });
@@ -2124,6 +2123,31 @@ describe("BrokerWorkOrchestrator & /v1/work/* routes", () => {
       expect(workItems.get(started.workId)?.state).toBe("done");
       expect(existsSync(wt1)).toBe(true);
       expect(existsSync(wt2)).toBe(true);
+
+      // Remote host targets ARE supported in bake-off with worktrees: true — local contender gets a sibling
+      // worktree while remote contender carries askWorkspace: "new_worktree" and preserves runtime profiles.
+      const mixedDeliveriesBefore = deliveries.length;
+      const mixed = await orchestrator.start({
+        brief: "Cross-host bakeoff check",
+        mode: "bakeoff",
+        workers: ["codex", "opus@remote-test"],
+        worktrees: true,
+        runId: "bo-mixed-1",
+      });
+      expect(mixed.mode).toBe("bakeoff");
+      expect(mixed.worktrees).toBe(true);
+      const mixedDeliveries = deliveries.slice(mixedDeliveriesBefore);
+      expect(mixedDeliveries).toHaveLength(2);
+      const remoteDelivery = mixedDeliveries.find((d) =>
+        (d.target?.kind === "runtime_profile" || d.target?.kind === "project_path") && d.target.host === "remote-test",
+      );
+      expect(remoteDelivery).toBeDefined();
+      expect(remoteDelivery?.target).toMatchObject({
+        kind: "runtime_profile",
+        profile: "opus",
+        host: "remote-test",
+      });
+      expect(remoteDelivery?.invocationMetadata?.askWorkspace).toBe("new_worktree");
 
       // Distinct run IDs differing only by case get distinct worktrees & branches, and plain directories are refused.
       const preparer = createGitBakeoffWorktreePreparer();
@@ -2718,5 +2742,285 @@ describe("Swarm run commands: pause, resume, add, remove, hand off", () => {
     expect(paused.body.code).toBe("work_run_terminal");
     const missing = await callRouter<{ code: string }>(router, "POST", "/v1/work/nope/pause", {});
     expect(missing.status).toBe(404);
+  });
+
+  test("createDaemonWorkFlightCanceller forwards remote flight cancellation, follows handoffs, and retries until peer confirms", async () => {
+    const db = createTestDb();
+    const runs = new WorkRunStore(db);
+    const flights = new Map<string, FlightRecord>();
+    const currentByInvocation = new Map<string, FlightRecord>();
+    const invocations = new Map<string, InvocationRequest>();
+    const remoteCalls: Array<{ invocationId: string; flightId: string; reason: string }> = [];
+    let remoteAvailable = false;
+
+    const canceller = createDaemonWorkFlightCanceller({
+      getFlight: (id) => flights.get(id),
+      getCurrentFlightForInvocation: (invId) => currentByInvocation.get(invId),
+      getInvocation: (invId) => invocations.get(invId),
+      persistFlight: async (next, guard) => {
+        if (guard()) {
+          flights.set(next.id, next);
+          currentByInvocation.set(next.invocationId, next);
+        }
+      },
+      classifySessionInterrupt: (inv) => (inv.targetNodeId && inv.targetNodeId !== "node-local" ? "remote" : "not_needed"),
+      interruptFlightSession: async () => {
+        throw new Error("local interrupt should not be called for remote flights");
+      },
+      cancelRemoteFlight: async (inv, flt, reason) => {
+        remoteCalls.push({ invocationId: inv.id, flightId: flt.id, reason });
+        return remoteAvailable;
+      },
+    });
+
+    const orchestrator = new BrokerWorkOrchestrator({
+      nodeId: "node-local",
+      operatorActorId: "operator",
+      runs,
+      defaultProjectPath: () => "/tmp/project",
+      getFlight: (id) => {
+        const found = flights.get(id);
+        return found ? (currentByInvocation.get(found.invocationId) ?? found) : undefined;
+      },
+      cancelFlight: canceller,
+      acceptDelivery: async (req) => {
+        const invocation: InvocationRequest = {
+          id: "inv-remote-1",
+          requesterId: "operator",
+          requesterNodeId: "node-local",
+          targetAgentId: "worker-remote",
+          targetNodeId: "node-remote",
+          action: "consult",
+          task: req.body,
+          metadata: req.invocationMetadata,
+          createdAt: 1000,
+        };
+        const proxyFlight: FlightRecord = {
+          id: "flt-local-proxy",
+          invocationId: invocation.id,
+          requesterId: "operator",
+          targetAgentId: "worker-remote",
+          state: "queued",
+          startedAt: 1000,
+        };
+        const handedOffRemoteFlight: FlightRecord = {
+          id: "flt-remote-running",
+          invocationId: invocation.id,
+          requesterId: "operator",
+          targetAgentId: "worker-remote",
+          state: "running",
+          startedAt: 1005,
+        };
+        invocations.set(invocation.id, invocation);
+        flights.set(proxyFlight.id, proxyFlight);
+        flights.set(handedOffRemoteFlight.id, handedOffRemoteFlight);
+        // Simulate peer handoff: current flight for invocation is now the remote flight.
+        currentByInvocation.set(invocation.id, handedOffRemoteFlight);
+        return { accepted: true, invocation, flight: proxyFlight } as ScoutDeliverResponse;
+      },
+    });
+
+    const started = await orchestrator.start({
+      brief: "Remote worker cancel forwarding",
+      mode: "panel",
+      workers: ["codex"],
+      synthesize: false,
+    });
+
+    // Attempt 1: remote peer is unreachable -> forwards to handed-off flight, keeps cleanup pending.
+    const first = await orchestrator.cancel(started.runId, "Stop remote worker");
+    expect(remoteCalls).toEqual([{
+      invocationId: "inv-remote-1",
+      flightId: "flt-remote-running",
+      reason: "Stop remote worker",
+    }]);
+    expect(first.cancelledFlightIds).toEqual([]);
+    expect(flights.get("flt-remote-running")?.state).toBe("cancelled");
+    expect(flights.get("flt-remote-running")?.metadata?.workPlanSessionInterrupted).toBe(false);
+
+    // Attempt 2: remote peer confirms -> workPlanSessionInterrupted flips true and worker finalizes.
+    remoteAvailable = true;
+    const second = await orchestrator.cancel(started.runId, "Retry stop remote worker");
+    expect(remoteCalls).toHaveLength(2);
+    expect(second.cancelledFlightIds).toEqual(["flt-local-proxy"]);
+    expect(flights.get("flt-remote-running")?.metadata?.workPlanSessionInterrupted).toBe(true);
+    expect(orchestrator.detail(started.runId)?.workers[0]?.state).toBe("cancelled");
+  });
+
+  test("flight cancel routes enforce local vs control mesh tiers and pass allowRemoteForward accurately", async () => {
+    expect(meshRouteTierFor("POST", "/v1/flights/flt-1/cancel")).toBe("local");
+    expect(meshRouteTierFor("POST", "/v1/mesh/flights/flt-1/cancel")).toBe("control");
+
+    const seen: Array<{ id: string; reason?: string; invocationId?: string; allowRemoteForward: boolean }> = [];
+    const { orchestrator } = harness();
+    const router = createTestRouter(orchestrator, undefined, {
+      cancelFlight: async (
+        id: string,
+        options: { reason?: string; invocationId?: string; allowRemoteForward: boolean },
+      ) => {
+        seen.push({ id, ...options });
+        if (id === "missing") return { ok: false, flightId: id, code: "not_found", detail: "not found" };
+        return { ok: true, flightId: id, state: "cancelled", interrupted: true, remoteForwarded: options.allowRemoteForward };
+      },
+    });
+
+    const localRes = await callRouter<{ ok: boolean; state: string; remoteForwarded?: boolean }>(
+      router,
+      "POST",
+      "/v1/flights/flt-remote/cancel",
+      { reason: "Operator stop" },
+    );
+    expect(localRes.status).toBe(200);
+    expect(localRes.body).toMatchObject({ ok: true, state: "cancelled", remoteForwarded: true });
+
+    const meshRes = await callRouter<{ ok: boolean; state: string; remoteForwarded?: boolean }>(
+      router,
+      "POST",
+      "/v1/mesh/flights/flt-remote/cancel",
+      { reason: "Peer forwarded", invocationId: "inv-remote" },
+    );
+    expect(meshRes.status).toBe(200);
+    expect(meshRes.body).toMatchObject({ ok: true, state: "cancelled", remoteForwarded: false });
+
+    const missingRes = await callRouter<{ ok: boolean; code: string }>(
+      router,
+      "POST",
+      "/v1/flights/missing/cancel",
+      {},
+    );
+    expect(missingRes.status).toBe(404);
+    expect(missingRes.body.code).toBe("not_found");
+
+    expect(seen).toEqual([
+      { id: "flt-remote", reason: "Operator stop", allowRemoteForward: true },
+      { id: "flt-remote", reason: "Peer forwarded", invocationId: "inv-remote", allowRemoteForward: false },
+      { id: "missing", allowRemoteForward: true },
+    ]);
+  });
+
+  test("flight steer and session interrupt/steer routes enforce local vs control tiers and pass flags accurately", async () => {
+    expect(meshRouteTierFor("POST", "/v1/flights/flt-1/steer")).toBe("local");
+    expect(meshRouteTierFor("POST", "/v1/mesh/flights/flt-1/steer")).toBe("control");
+    expect(meshRouteTierFor("POST", "/v1/sessions/sess-1/interrupt")).toBe("local");
+    expect(meshRouteTierFor("POST", "/v1/mesh/sessions/sess-1/interrupt")).toBe("control");
+    expect(meshRouteTierFor("POST", "/v1/sessions/sess-1/steer")).toBe("local");
+    expect(meshRouteTierFor("POST", "/v1/mesh/sessions/sess-1/steer")).toBe("control");
+
+    const calls: Array<Record<string, unknown>> = [];
+    const { orchestrator } = harness();
+    const router = createTestRouter(orchestrator, undefined, {
+      cancelFlight: async (id, options) => {
+        calls.push({ kind: "cancelFlight", id, ...options });
+        return {
+          ok: true,
+          cancelled: true,
+          flightId: id,
+          state: "cancelled",
+          interrupted: true,
+          method: options.force ? "process:sigterm" : "protocol:codex_turn_interrupt",
+          transport: "codex_app_server",
+        };
+      },
+      steerFlight: async (id, options) => {
+        calls.push({ kind: "steerFlight", id, ...options });
+        return {
+          ok: true,
+          steered: true,
+          flightId: id,
+          method: "protocol:codex_turn_steer",
+          transport: "codex_app_server",
+          remoteForwarded: options.allowRemoteForward,
+        };
+      },
+      interruptSession: async (id, options) => {
+        calls.push({ kind: "interruptSession", id, ...options });
+        return {
+          ok: true,
+          interrupted: true,
+          sessionId: id,
+          nodeId: "node-local",
+          method: "protocol:claude_stream_interrupt",
+          transport: "claude_stream_json",
+          cancelledFlightId: "flt-active",
+        };
+      },
+      steerSession: async (id, options) => {
+        calls.push({ kind: "steerSession", id, ...options });
+        return {
+          ok: false,
+          steered: false,
+          sessionId: id,
+          nodeId: "node-local",
+          code: "steer_unsupported",
+          method: null,
+          transport: "claude_stream_json",
+          reason: "steer_unsupported",
+          detail: "Claude stream-json does not support mid-turn steering.",
+        };
+      },
+    });
+
+    const cancelForce = await callRouter<{ ok: boolean; method: string }>(
+      router,
+      "POST",
+      "/v1/flights/flt-9/cancel",
+      { reason: "Hard stop", force: true },
+    );
+    expect(cancelForce.status).toBe(200);
+    expect(cancelForce.body.method).toBe("process:sigterm");
+
+    const steerLocal = await callRouter<{ ok: boolean; steered: boolean; method: string }>(
+      router,
+      "POST",
+      "/v1/flights/flt-9/steer",
+      { prompt: "Run unit tests", requesterId: "operator" },
+    );
+    expect(steerLocal.status).toBe(200);
+    expect(steerLocal.body).toMatchObject({ ok: true, steered: true, method: "protocol:codex_turn_steer" });
+
+    const steerEmpty = await callRouter<{ ok: boolean; code: string }>(
+      router,
+      "POST",
+      "/v1/flights/flt-9/steer",
+      { prompt: "   " },
+    );
+    expect(steerEmpty.status).toBe(400);
+    expect(steerEmpty.body.code).toBe("invalid_prompt");
+
+    const steerMesh = await callRouter<{ ok: boolean; remoteForwarded?: boolean }>(
+      router,
+      "POST",
+      "/v1/mesh/flights/flt-9/steer",
+      { prompt: "Remote steer" },
+    );
+    expect(steerMesh.status).toBe(200);
+    expect(steerMesh.body.remoteForwarded).toBe(false);
+
+    const sessInterrupt = await callRouter<{ ok: boolean; interrupted: boolean; cancelledFlightId: string }>(
+      router,
+      "POST",
+      "/v1/sessions/sess.abc%40peer-a/interrupt",
+      { force: true, host: "peer-a", reason: "Stop runaway turn" },
+    );
+    expect(sessInterrupt.status).toBe(200);
+    expect(sessInterrupt.body).toMatchObject({ ok: true, interrupted: true, cancelledFlightId: "flt-active" });
+
+    const sessSteerUnsupported = await callRouter<{ ok: boolean; code: string; reason: string }>(
+      router,
+      "POST",
+      "/v1/mesh/sessions/sess-claude/steer",
+      { prompt: "Switch tack" },
+    );
+    expect(sessSteerUnsupported.status).toBe(409);
+    expect(sessSteerUnsupported.body).toMatchObject({ ok: false, code: "steer_unsupported", reason: "steer_unsupported" });
+
+    const peer = { actorId: "peer-key", rootActorId: "peer-key", peerKeyId: "peer-key", rootPeerKeyId: "peer-key", source: "unverified" };
+    expect(calls).toEqual([
+      { kind: "cancelFlight", id: "flt-9", reason: "Hard stop", force: true, allowRemoteForward: true },
+      { kind: "steerFlight", id: "flt-9", prompt: "Run unit tests", attribution: { actorId: "operator", rootActorId: "operator", source: "local-admin" }, allowRemoteForward: true },
+      { kind: "steerFlight", id: "flt-9", prompt: "Remote steer", attribution: peer, allowRemoteForward: false },
+      { kind: "interruptSession", id: "sess.abc@peer-a", force: true, reason: "Stop runaway turn", host: "peer-a", allowRemoteForward: true },
+      { kind: "steerSession", id: "sess-claude", prompt: "Switch tack", attribution: peer, allowRemoteForward: false },
+    ]);
   });
 });

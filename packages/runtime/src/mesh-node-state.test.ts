@@ -475,4 +475,28 @@ describe("withNodeCoverage", () => {
     ];
     expect(withNodeCoverage(ranked, 2).map((row) => row.id)).toEqual(["x", "z"]);
   });
+
+  test("enriches projects with optional gitRemote when readGitRemote returns a normalized slug", () => {
+    const snapshot = snapshotWith(
+      { a: agent("a", "arc-server-openscout", { metadata: { projectRoot: "/srv/code/demo" } }) },
+      { e: { ...endpoint("e", "a", "arc-server-openscout", "active"), projectRoot: "/srv/code/demo" } },
+    );
+    const report = readMeshNodeState({
+      snapshot: () => snapshot,
+      nodeId: "arc-server-openscout",
+      meshId: "openscout",
+      actorDisplayName: displayName,
+      readGitRemote: (root) => root === "/srv/code/demo" ? "github.com/example-org/demo" : null,
+      now: () => 1000,
+    });
+    expect(report.projects?.items).toEqual([
+      {
+        root: "/srv/code/demo",
+        name: "demo",
+        gitRemote: "github.com/example-org/demo",
+        agents: 1,
+        liveSessions: 1,
+      },
+    ]);
+  });
 });

@@ -86,7 +86,6 @@ function harness(options: {
     readStdin: async () => "",
     restartWeb: async () => "http://127.0.0.1:43120",
     hostname: () => "mini",
-    ownerEmail: () => undefined,
     now: () => clock,
     sleep: async (ms) => {
       sleeps.push(ms);
@@ -457,20 +456,23 @@ describe("scout auth login for apps", () => {
     expect(savedKey()).not.toBeNull();
   });
 
-  test("without --owner the request goes to git's user.email, and says so", async () => {
-    const run = harness({ grant: { status: 200, body: { ...GRANT, owner: "dev@example.com" } } });
-    run.deps.ownerEmail = () => "dev@example.com";
-    await runAuthCommand(run.context, ["login"], run.deps);
-    expect(run.requests[0]!.body).toEqual({ label: "Scout CLI on mini", owner: "dev@example.com" });
-    expect(run.prompts.join("\n")).toContain("That email is git's user.email.");
-  });
-
-  test("--no-owner sends no owner even when git has an email", async () => {
-    const run = harness();
-    run.deps.ownerEmail = () => "dev@example.com";
-    await runAuthCommand(run.context, ["login", "--no-owner"], run.deps);
-    expect(run.requests[0]!.body).toEqual({ label: "Scout CLI on mini" });
-    expect(run.prompts.join("\n")).not.toContain("Scout app");
+  test("plain login and --no-owner never route using a configured git email", async () => {
+    const config = { GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "user.email", GIT_CONFIG_VALUE_0: "dev@example.com" };
+    const previous = Object.fromEntries(Object.keys(config).map(key => [key, process.env[key]]));
+    try {
+      Object.assign(process.env, config);
+      for (const flags of [[], ["--no-owner"]]) {
+        const run = harness();
+        await runAuthCommand(run.context, ["login", ...flags], run.deps);
+        expect(run.requests[0]!.body).toEqual({ label: "Scout CLI on mini" });
+        expect(run.prompts.join("\n")).not.toContain("dev@example.com");
+      }
+    } finally {
+      for (const [key, value] of Object.entries(previous)) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+    }
   });
 
   test("--code sends the app code and asks for one tap", async () => {

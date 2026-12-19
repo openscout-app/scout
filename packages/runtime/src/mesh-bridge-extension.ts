@@ -1,24 +1,36 @@
 import { eventsKeyFile } from "./loopback-key-file.js";
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, realpathSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { existsSync, mkdirSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { readMeshBridgeConfigSnapshot, validateMeshBridgeConfig } from './mesh-bridge-config.js';
 export { readMeshBridgeConfigSnapshot } from './mesh-bridge-config.js';
 import { findScoutExtension, scoutExtensionDigest, scoutExtensionEnv, type ScoutExtension } from './scout-extensions.js';
 
 /** Refused/removed primary installs block all older installs and legacy fallback. */
 export type MeshBridgeExtension =
-  | { state: 'absent'; key: 'absent' }
+  | { state: 'absent'; key: string }
   | { state: 'refused'; key: 'refused'; reason: 'removed'|'untrusted-or-invalid' }
   | { state: 'ready'; key: string; digest: string; extension: ScoutExtension; command: string };
 export function resolveMeshBridgeExtension(env: NodeJS.ProcessEnv): MeshBridgeExtension {
   const extension=findScoutExtension('mesh',env);
-  if(!extension)return {state:'absent',key:'absent'};
+  if(!extension)return {state:'absent',key:meshBridgeOverrideKey(env)};
   if(extension.refused)return {state:'refused',key:'refused',reason:extension.removed?'removed':'untrusted-or-invalid'};
   try {
     const command=realpathSync(extension.command), digest=scoutExtensionDigest(extension);
     return {state:'ready',key:digest,digest,extension,command};
   } catch { return {state:'refused',key:'refused',reason:'untrusted-or-invalid'}; }
+}
+
+/**
+ * Without an extension, an OPENSCOUT_MESH_BRIDGE_BIN override may run the
+ * bridge. Its file identity is part of the key, so replacing that CLI (an
+ * upgrade) restarts the bridge instead of leaving the old build connected.
+ */
+export function meshBridgeOverrideKey(env: NodeJS.ProcessEnv): string {
+  const entrypoint=env.OPENSCOUT_MESH_BRIDGE_BIN?.trim();
+  if(!entrypoint||!isAbsolute(entrypoint))return 'absent';
+  try { const real=realpathSync(entrypoint),info=statSync(real);return `absent:${real}:${info.size}:${Math.floor(info.mtimeMs)}`; }
+  catch { return 'absent'; }
 }
 
 export function meshBridgeLaunchKey(config:{configDigest:string;configMtimeMs:number},extension:MeshBridgeExtension):string {

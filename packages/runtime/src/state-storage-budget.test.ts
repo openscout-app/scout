@@ -13,7 +13,6 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { gunzipSync } from "node:zlib";
 
 import { openControlPlaneSqliteDatabase } from "./sqlite-adapter.js";
 import {
@@ -146,12 +145,10 @@ describe("StateStorageBudget measurement and pullback", () => {
       },
     );
 
-    // Aged codex session JSONL was gzipped in place (saving >19 KiB and avoiding eviction).
-    expect(report.compressedItems.length).toBe(1);
-    expect(report.savedByCompressionBytes).toBeGreaterThan(19_000);
-    expect(existsSync(codexOldSession)).toBe(false);
-    expect(existsSync(`${codexOldSession}.gz`)).toBe(true);
-    expect(gunzipSync(readFileSync(`${codexOldSession}.gz`)).length).toBe(20_000);
+    // Resume depends on the original rollout, even past the grace period.
+    expect(readFileSync(codexOldSession).length).toBe(20_000);
+    expect(existsSync(codexOldSession)).toBe(true);
+    expect(existsSync(`${codexOldSession}.gz`)).toBe(false);
 
     // Non-compressible cold/ephemeral buckets were LRU-evicted.
     expect(report.reclaimedByEvictionBytes).toBe(25_000 + 25_008 + 20_000);

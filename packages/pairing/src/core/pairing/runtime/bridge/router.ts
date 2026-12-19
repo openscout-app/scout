@@ -83,7 +83,7 @@ import {
   sendScoutMobileMessage,
 } from "../../../mobile/service.ts";
 import { askScoutQuestion, loadScoutBrokerContext, lookupScoutAskReceipt, readPermissionHistory, savePermissionHistoryRule, readScoutBrokerTailRecent } from "../../../broker/service.ts";
-import { askMobileHarnessSession, MOBILE_ATTACHMENT_SESSION_SENDER_ID } from "../../../mobile/ask-session.ts";
+import { askMobileHarnessSession, MOBILE_ATTACHMENT_SESSION_SENDER_ID, scoutStateFreeDiskBytes } from "../../../mobile/ask-session.ts";
 import { mobilePatchPaths, mobileTranscriptEvents, mobileTranscriptRefs } from "../../../mobile/session-transcript.ts";
 import { loadSessionRefObservePayload } from "../../../observe/service.ts";
 import { formatSessionRouteRef } from "../../../../shared/session-route-ref.ts";
@@ -99,6 +99,7 @@ import {
   provisionMobileTerminalAccess,
   readMobileTerminalStatus,
 } from "./mobile-terminal-provision.ts";
+import { readMobileTerminalHandoffs } from "./mobile-terminal-handoffs.ts";
 import {
   MAX_PASTE_IMAGE_BASE64_LENGTH,
   MAX_REMOTE_TEXT_LENGTH,
@@ -1147,6 +1148,7 @@ const mobileAskSessionProcedure = procedure
         ask: askScoutQuestion,
         senderId: resolveOperatorName().trim() || "operator",
         fallbackCurrentDirectory: resolveMobileCurrentDirectory(),
+        freeDiskBytes: scoutStateFreeDiskBytes,
       });
     });
 
@@ -1803,6 +1805,7 @@ const mobileRouter = t.router({
       // so renaming the operator display name never shifts the receipt namespace.
       senderId: MOBILE_ATTACHMENT_SESSION_SENDER_ID,
       fallbackCurrentDirectory: resolveMobileCurrentDirectory(),
+      freeDiskBytes: scoutStateFreeDiskBytes,
     })),
 
   // Approve / Deny a Claude permission prompt in a Herdr pane: presses the
@@ -1989,6 +1992,20 @@ const mobileRouter = t.router({
         }
         throw error;
       }
+    }),
+
+  // Other terminal apps this host offers the device (Rex), each only after the
+  // operator turned it on. Read-only: Scout never starts or configures them.
+  terminalHandoffs: procedure
+    .input(z.object({}).optional())
+    .query(async ({ ctx }) => {
+      if (!ctx.secureTransport || !ctx.trustedPeer || !ctx.deviceId) {
+        throw new TRPCError({
+          code: "UNAUTHORIZED",
+          message: "Terminal handoffs require a trusted paired device over the encrypted bridge.",
+        });
+      }
+      return await readMobileTerminalHandoffs();
     }),
 
   // -- Remote (keyboard, trackpad, screen, apps, dictation over the bridge) -

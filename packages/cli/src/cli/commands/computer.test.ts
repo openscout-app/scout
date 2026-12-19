@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import type { ScoutComputerClient } from "@openscout/runtime";
+import type { ScoutComputerClient, ScoutComputerOptions } from "@openscout/runtime";
 import { createScoutCommandContext, type ScoutCommandContext } from "../context.ts";
 import { runComputerCommand } from "./computer.ts";
 
@@ -298,6 +298,21 @@ describe("scout computer CLI", () => {
     expect(help.lines[0]).not.toMatch(/broker/i);
   });
 
+  test("wait and begin --wait poll the selected lease and retain the issued token", async () => {
+    const { client, calls } = stubClient();
+    client.driveBegin = async () => ({ source: "scout-computer", ok: true, action: "drive_begin", leaseId: "l", at: 1, data: { consent: "pending", driveToken: "example" } });
+    client.driveWait = async args => {
+      calls.push({ method: "driveWait", args });
+      return { source: "scout-computer", ok: true, action: "drive_wait", leaseId: "l", at: 2, data: { consent: "active" } };
+    };
+    const json = makeContext("json");
+    for (const args of [["begin", "--task", "t", "--targets", "app", "--wait"], ["wait", "--lease-id", "l", "--drive-token", "example"]]) {
+      await runComputerCommand(json.context, ["drive", ...args, "--timeout", "2"], client);
+      expect(calls.pop()?.args).toEqual({ leaseId: "l", driveToken: "example", timeoutMs: 2000 });
+    }
+    expect(JSON.parse(json.lines[0]).data).toMatchObject({ consent: "active", driveToken: "example" });
+  });
+
   test("drive begin prints the drive token once, and later commands pass it from --drive-token or SCOUT_DRIVE_TOKEN", async () => {
     const { client, calls } = stubClient();
     const token = "tok-BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB";
@@ -465,5 +480,83 @@ describe("scout computer CLI", () => {
     await runComputerCommand(makeContext("json").context, ["drive", "status", "--json"], client);
     await runComputerCommand(makeContext("json").context, ["drive", "status", "--json"], client);
     expect(mine.closes()).toBe(0);
+  });
+
+  test("--on <host> forwards host option to createClient across subcommands and rejects local-only subcommands", async () => {
+    const seenOptions: Array<ScoutComputerOptions | undefined> = [];
+    const seenCalls: Array<{ method: string; args: unknown }> = [];
+    const makeClient = (options?: ScoutComputerOptions): ScoutComputerClient => {
+      seenOptions.push(options);
+      const stub = stubClient();
+      return {
+        ...stub.client,
+        async status() {
+          seenCalls.push({ method: "status", args: undefined });
+          return stub.client.status();
+        },
+        async listWindows(args) {
+          seenCalls.push({ method: "listWindows", args });
+          return stub.client.listWindows(args);
+        },
+        async act(args) {
+          seenCalls.push({ method: "act", args });
+          return stub.client.act(args);
+        },
+        async start(args) {
+          seenCalls.push({ method: "start", args });
+          return { source: "scout-computer", ok: true, action: "start", data: { started: true, reachable: true, state: "ready" }, at: 1000 };
+        },
+      };
+    };
+
+    await runComputerCommand(makeContext("json").context, ["status", "--on", "remote-mac", "--json"], undefined, makeClient);
+    expect(seenOptions.at(-1)).toEqual({ host: "remote-mac" });
+    expect(seenCalls.at(-1)).toEqual({ method: "status", args: undefined });
+
+    await runComputerCommand(makeContext("plain").context, ["--on=peer-host", "windows"], undefined, makeClient);
+    expect(seenOptions.at(-1)).toEqual({ host: "peer-host" });
+    expect(seenCalls.at(-1)).toEqual({ method: "listWindows", args: { bundleId: undefined, pid: undefined } });
+
+    await runComputerCommand(
+      makeContext("plain").context,
+      ["click", "--x", "12", "--y", "34", "--lease-id", "lease-9", "--drive-token", "tok", "--on", "remote-mac"],
+      undefined,
+      makeClient,
+    );
+    expect(seenOptions.at(-1)).toEqual({ host: "remote-mac" });
+    expect(seenCalls.at(-1)).toEqual({ method: "act", args: { kind: "click", leaseId: "lease-9", driveToken: "tok", x: 12, y: 34 } });
+
+    // `start --on <host>` uses client.start() and does not fall through to local app launching on failure.
+    const offlineRemoteFactory = (options?: ScoutComputerOptions): ScoutComputerClient => ({
+      ...makeClient(options),
+      async status() {
+        return { source: "scout-computer", available: false, agentConnected: false, reason: "offline" };
+      },
+    });
+    const startRun = makeContext("json");
+    await runComputerCommand(startRun.context, ["start", "--on", "remote-mac", "--json"], undefined, offlineRemoteFactory);
+    expect(JSON.parse(startRun.lines[0]!)).toMatchObject({ ok: true, started: true, agentConnected: true });
+
+    const failingRemoteFactory = (options?: ScoutComputerOptions): ScoutComputerClient => ({
+      ...offlineRemoteFactory(options),
+      async start() {
+        return { source: "scout-computer", ok: false, action: "start", error: "Host unreachable (host_unreachable)", data: { code: "host_unreachable" }, at: 1000 };
+      },
+    });
+    await expect(
+      runComputerCommand(makeContext("plain").context, ["start", "--on", "remote-mac"], undefined, failingRemoteFactory),
+    ).rejects.toThrow("host_unreachable");
+
+    // Local-only subcommands reject --on clearly.
+    for (const localOnly of ["restart", "policy", "doctor"]) {
+      await expect(
+        runComputerCommand(makeContext("plain").context, [localOnly, "--on", "remote-mac"], undefined, makeClient),
+        localOnly,
+      ).rejects.toThrow(`--on is not supported for ${localOnly}`);
+    }
+
+    // Missing --on value fails clearly.
+    await expect(runComputerCommand(makeContext("plain").context, ["status", "--on"], undefined, makeClient)).rejects.toThrow("--on needs a mesh host");
+    await expect(runComputerCommand(makeContext("plain").context, ["status", "--on="], undefined, makeClient)).rejects.toThrow("--on needs a mesh host");
   });
 });

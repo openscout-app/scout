@@ -6,6 +6,12 @@ const brokerService = await import("../../../broker/service.ts");
 mock.module("../../../broker/service.ts", () => ({ ...brokerService, loadScoutBrokerContext: async () => null }));
 const hostAttention = await import("../../../attention/herdr-host-attention.ts");
 mock.module("../../../attention/herdr-host-attention.ts", () => ({ ...hostAttention, collectHerdrHostAttention: async () => [] }));
+// The permission list can read open records directly, bypassing loadScoutBrokerContext.
+const runtimePermissions = await import("../../../attention/runtime-permissions.ts");
+mock.module("../../../attention/runtime-permissions.ts", () => ({
+  ...runtimePermissions,
+  queryPermissionInboxItems: async () => [],
+}));
 
 import type { Bridge } from "./bridge.ts";
 const { bridgeRouter, lookupMobileInboxItemForEvent } = await import("./router.ts");

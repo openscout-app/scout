@@ -9,7 +9,7 @@
 // Login and logout also keep the local account record (`account.json`) in step
 // with the credential stores, so the apps can show who is signed in without a
 // network call. The record holds presence and metadata, never a credential.
-import { execFileSync, spawn } from "node:child_process";
+import { spawn } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { hostname as osHostname } from "node:os";
 import { join } from "node:path";
@@ -86,8 +86,6 @@ export type ScoutAuthDeps = {
   sleep?: (ms: number, signal: AbortSignal) => Promise<void>;
   now?: () => number;
   hostname?: () => string;
-  /** The email to route sign-ins to when --owner is not given; defaults to git's user.email. */
-  ownerEmail?: () => string | undefined;
   /** Cancels a waiting sign-in; defaults to Ctrl-C. */
   signal?: AbortSignal;
 };
@@ -243,9 +241,9 @@ export function renderAuthCommandHelp(): string {
     "  scout auth login --no-host           Account only (the default)",
     "  scout auth login --no-browser        Print the sign-in page instead of opening it",
     "  scout auth login --label <text>      Name the key this sign-in makes (default: Scout CLI on <host>)",
-    "  scout auth login --owner <email>     Send the request to the Scout app of that account (default: git user.email)",
-    "  scout auth login --code <code>       Use a code from the Scout app (Settings › Account); approve with one tap",
-    "  scout auth login --no-owner          Don't send the request to any phone",
+    "  scout auth login --owner <email>     Ask the Scout account with this email to approve sign-in",
+    "  scout auth login --code <code>       Use a code from Settings › Account in the Scout app",
+    "  scout auth login --no-owner          Keep sign-in in the browser (default)",
     "  scout auth login --key <key|->       Save a download key you already have (- reads stdin)",
     "  scout auth login --json              Print one JSON value when signed in; prompts go to stderr",
     "  scout auth status                    Show account sign-in and host fleet identity",
@@ -603,18 +601,9 @@ export function parseAppCode(raw: string): string {
   return `${code.slice(0, 4)}-${code.slice(4)}`;
 }
 
-function gitUserEmail(): string | undefined {
-  try {
-    const value = execFileSync("git", ["config", "--get", "user.email"], { encoding: "utf8", timeout: 2000, stdio: ["ignore", "pipe", "ignore"] }).trim();
-    return OWNER_EMAIL_PATTERN.test(value) ? value.toLowerCase() : undefined;
-  } catch {
-    return undefined;
-  }
-}
+type SignInRoute = { owner?: string; invite?: string };
 
-type SignInRoute = { owner?: string; invite?: string; defaulted?: boolean };
-
-function signInRoute(args: string[], deps: ScoutAuthDeps): SignInRoute {
+function signInRoute(args: string[]): SignInRoute {
   const rawCode = readFlagValue(args, "--code");
   const rawOwner = readFlagValue(args, "--owner");
   const noOwner = args.includes("--no-owner");
@@ -623,9 +612,7 @@ function signInRoute(args: string[], deps: ScoutAuthDeps): SignInRoute {
   }
   if (rawCode !== undefined) return { invite: parseAppCode(rawCode) };
   if (rawOwner !== undefined) return { owner: parseOwnerEmail(rawOwner) };
-  if (noOwner) return {};
-  const fallback = (deps.ownerEmail ?? gitUserEmail)();
-  return fallback ? { owner: fallback, defaulted: true } : {};
+  return {};
 }
 
 function mayOpenBrowser(context: ScoutCommandContext, args: string[]): boolean {
@@ -653,7 +640,7 @@ async function deviceSignIn(context: ScoutCommandContext, args: string[], deps: 
   if (hostNode !== undefined && !HOST_NODE_PATTERN.test(hostNode)) {
     throw new ScoutCliError(`--node must match ${HOST_NODE_PATTERN.source}`);
   }
-  const route = signInRoute(args, deps);
+  const route = signInRoute(args);
   const { signal, release } = cancellation(deps);
   try {
     let start;
@@ -700,7 +687,6 @@ async function deviceSignIn(context: ScoutCommandContext, args: string[], deps: 
       context.stderr("Sent to the Scout app that made your code. Tap Approve there.");
     } else if (route.owner && start.body?.owner === route.owner) {
       context.stderr(`Sent to the Scout app signed in as ${route.owner}, if there is one. There, tap the code above.`);
-      if (route.defaulted) context.stderr("(That email is git's user.email. Use --owner <email> for another account, or --no-owner.)");
     }
     context.stderr("Waiting for approval…");
     context.stderr(`${describeSignInExpiry(grant.expiresIn)} Press Ctrl-C to cancel.`);

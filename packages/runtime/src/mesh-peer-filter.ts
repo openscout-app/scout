@@ -49,10 +49,14 @@ export function visibleMeshNodes(nodes: Record<string, NodeDefinition>, options:
 } = {}): Record<string, NodeDefinition> {
   const byUrl = new Map<string, NodeDefinition>();
   for (const node of Object.values(nodes)) {
-    if (!options.all && node.id !== options.localNodeId && isDormantMeshNode(node, options.now)) continue;
+    const isLocal = Boolean(options.localNodeId && node.id === options.localNodeId);
+    if (!options.all && !isLocal && isDormantMeshNode(node, options.now)) continue;
     const key = node.brokerUrl?.replace(/\/$/, "") || node.id;
     const prior = byUrl.get(key);
-    if (!prior || (node.lastSeenAt ?? node.registeredAt ?? 0) > (prior.lastSeenAt ?? prior.registeredAt ?? 0)) byUrl.set(key, node);
+    if (prior && options.localNodeId && prior.id === options.localNodeId) continue;
+    if (!prior || isLocal || (node.lastSeenAt ?? node.registeredAt ?? 0) > (prior.lastSeenAt ?? prior.registeredAt ?? 0)) {
+      byUrl.set(key, node);
+    }
   }
   return Object.fromEntries([...byUrl.values()].map(node => [node.id, node]));
 }

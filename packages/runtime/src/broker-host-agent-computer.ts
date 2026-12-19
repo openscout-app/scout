@@ -9,6 +9,7 @@ import {
 } from "@openscout/protocol";
 
 import { json, readRequestBody, badRequest } from "./broker-http-helpers.js";
+import type { MeshHostResolution } from "./broker-session-wake.js";
 import { HeldComputerAgentConnection, type HeldAgentCall, type HeldAgentReply } from "./computer-use/agent-connection.js";
 import {
   buildComputerSetupUrl,
@@ -18,6 +19,7 @@ import {
 } from "./computer-use/index.js";
 import { ARRANGE_WINDOWS_MAX, WINDOW_SLOTS } from "./computer-use/window-layout.js";
 import { createScoutComputerLauncher, openScoutComputerSetupUrl, type ScoutComputerLauncher } from "./computer-use/launcher.js";
+import { isMeshPeerTrustError, PeerTimeoutError } from "./mesh-peer-client.js";
 import type { OperatorHubStore } from "./operator-hub.js";
 import type { RuntimeHttpRequestLike, RuntimeHttpResponseLike } from "./portable-types.js";
 
@@ -72,6 +74,7 @@ export type HostAgentComputerCaller = {
   agent?: string;
   local?: boolean;
   identityVerified?: boolean;
+  trustedPeer?: boolean;
   policy?: ComputerPolicy;
 };
 
@@ -106,11 +109,12 @@ export type HostAgentComputerDeps = {
   browserLease?: BrowserLeaseLifecycleConfig;
   /** Opens a compact Scout Computer setup URL on missing macOS permissions. Null disables; omitted defaults to `open` on live macOS hosts. */
   openSetupUrl?: ((url: string) => void | Promise<void>) | null;
-  /** Minimum interval between automatic setup prompts for the same missing permission set. */
+  /** Minimum interval between automatic setup prompts for the same missing permission. */
   setupPromptCooldownMs?: number;
 };
 
 export type HostAgentComputer = {
+  computerPolicy?: () => ComputerPolicy;
   /** `route` is "METHOD /v1/host-agent/computer/..."; `input` is the parsed body. */
   handle(route: string, input: unknown, caller?: HostAgentComputerCaller): Promise<HostAgentComputerAnswer>;
   /** Largest request body `route` reads, or undefined when it is not a route. */
@@ -120,6 +124,67 @@ export type HostAgentComputer = {
 };
 
 export const HOST_AGENT_COMPUTER_PREFIX = "/v1/host-agent/computer";
+export const MESH_COMPUTER_RPC_PATH = "/v1/mesh/computer/rpc";
+export const HOSTS_COMPUTER_RPC_PATH = "/v1/hosts/computer/rpc";
+
+/**
+ * Explicit allowlist of Scout Computer sub-routes reachable across trusted
+ * control-tier mesh peers via POST /v1/mesh/computer/rpc (and symmetrically via
+ * local POST /v1/hosts/computer/rpc).
+ *
+ * Host allowance store routes (/allowances, /allowances/remove,
+ * /allowances/remove-all, /allowances/show) are deliberately excluded: peers
+ * must never inspect or mutate the host's local allowance store or policy.
+ */
+export const MESH_COMPUTER_RPC_ALLOWED_ROUTES: ReadonlySet<string> = new Set([
+  // Status / discovery / start
+  "GET /capabilities",
+  "POST /start",
+  "GET /drive/status",
+  "GET /browser-lease/status",
+  "GET /wm/windows",
+  // Leases
+  "POST /drive/begin",
+  "POST /drive/touch",
+  "POST /drive/release",
+  "POST /browser-lease/acquire",
+  "POST /browser-lease/note",
+  "POST /browser-lease/release",
+  // Observe
+  "POST /windows/list",
+  "POST /windows/order",
+  "POST /inspect",
+  "POST /ocr",
+  "POST /screenshot",
+  // Windows & WM
+  "POST /activate",
+  "POST /window/frame",
+  "POST /window/set-frame",
+  "POST /wm/arrange",
+  "POST /wm/stage",
+  "POST /wm/undo",
+  // Act
+  "POST /click",
+  "POST /scroll",
+  "POST /drag",
+  "POST /key",
+  "POST /text",
+  "POST /press",
+  "POST /set-value",
+  "POST /launch",
+  // Agent Screen layers
+  "POST /screen/open",
+  "POST /screen/close",
+  "POST /screen/status",
+  "POST /screen/snapshot",
+  "POST /screen/pip",
+  "POST /screen/place",
+  "POST /screen/focus",
+  "POST /screen/share",
+  "POST /screen/record/start",
+  "POST /screen/record/stop",
+  "POST /record/stop",
+]);
 
 /** Bounds on what crosses this route family in either direction. */
 export const HOST_AGENT_COMPUTER_LIMITS = Object.freeze({
@@ -173,6 +238,8 @@ const AGENT_CODE_STATUS: Readonly<Record<string, number>> = Object.freeze({
   target_not_covered: 403,
   target_protected: 403,
   secure_input: 403,
+  accessibility_denied: 403,
+  screen_recording_denied: 403,
   target_not_found: 404,
   invalid_params: 400,
   nobody_present: 503,
@@ -382,6 +449,17 @@ function shaped(result: Record<string, string>, keys: readonly string[] = [], lo
 }
 
 type Context = { newOutputPath: () => string };
+
+// Older helpers do not tag all denials. Only methods with a known prerequisite
+// can offer a passive hint; a lease tier alone never identifies a permission.
+function legacyPermission(method: string): ComputerMissingPermission | undefined {
+  switch (method) {
+    case "capture.screenshotAppWindow": return "screen_recording";
+    case "input.key": case "input.text":
+    case "pointer.click": case "pointer.drag": case "pointer.scroll":
+    case "ui.press": case "ui.setValue": return "accessibility";
+  }
+}
 
 type Operation = {
   /** The agent method; the first one the agent lists is used. */
@@ -1052,46 +1130,66 @@ export function createHostAgentComputer(deps: HostAgentComputerDeps = {}): HostA
         ? (setupUrl: string) => openScoutComputerSetupUrl(setupUrl)
         : null);
   const setupPromptCooldownMs = deps.setupPromptCooldownMs ?? 15_000;
-  const setupPromptedAt = new Map<string, number>();
-  const setupPromptsInFlight = new Set<string>();
+  // Coalesce only presentation, never the agent calls, grants or drive tokens.
+  const setupPromptedAt = new Map<ComputerMissingPermission, number>();
+  const setupPromptsInFlight = new Set<ComputerMissingPermission>();
 
-  async function promptComputerSetup(
-    missing: readonly ComputerMissingPermission[],
-    reason?: string,
-  ): Promise<{ missingPermissions: ComputerMissingPermission[]; setupUrl: string; setupPrompted: boolean } | null> {
-    const unique = [...new Set(missing)];
-    if (unique.length === 0) return null;
-    const setupUrl = buildComputerSetupUrl(unique, reason);
-    let setupPrompted = false;
-    if (defaultOpenSetupUrl) {
-      const key = [...unique].sort().join(",");
-      const nowMs = Date.now();
-      const last = setupPromptedAt.get(key) ?? 0;
-      if (!setupPromptsInFlight.has(key) && nowMs - last >= setupPromptCooldownMs) {
-        setupPromptsInFlight.add(key);
-        try {
-          await defaultOpenSetupUrl(setupUrl);
-          setupPromptedAt.set(key, Date.now());
-          setupPrompted = true;
-        } catch {
-          // Non-fatal: do not burn cooldown or claim setupPrompted when launch failed.
-        } finally {
-          setupPromptsInFlight.delete(key);
-        }
-      }
+  async function operationSetup(permission: ComputerMissingPermission, leaseId: string | undefined, operation: "link" | "leased" | "snapshot") {
+    const setupUrl = buildComputerSetupUrl([permission]);
+    const guidance = {
+      missingPermissions: [permission],
+      setupUrl,
+      setupPrompted: false,
+      next: `Grant ${permission} in the Scout Computer setup card (${setupUrl}) and retry.`,
+    };
+    // Standalone operations and rolled-back browser opens have no live drive to prompt for.
+    if (operation === "link") return guidance;
+    if (!leaseId) return {};
+    const entry = held.get(leaseId);
+    if (!entry) return {};
+
+    if (operation === "snapshot") {
+      const permissions = await call!("permissions.snapshot", {}, { timeoutMs: 1_500 }).catch(() => null);
+      const field = permission === "accessibility" ? "accessibility" : "screenRecording";
+      if (!permissions?.ok || permissions.result?.[field] !== "denied" || held.get(leaseId) !== entry) return {};
     }
-    return { missingPermissions: unique, setupUrl, setupPrompted };
-  }
 
-  /** Only explicit bracket codes trigger setup prompts; free-form prose is never parsed. */
-  function missingPermissionsFromCode(code: string | undefined): ComputerMissingPermission[] {
-    if (code === "accessibility_denied") return ["accessibility"];
-    if (code === "screen_recording_denied") return ["screen_recording"];
-    return [];
+    // Check after the snapshot: consent or the held connection may have changed.
+    const reply = await call!("drive.status", {}, { timeoutMs: 1_500 }).catch(() => null);
+    if (!reply?.ok || held.get(leaseId) !== entry) return {};
+    const snapshot = parsed(reply.result ?? {}, "snapshot").value as Fields | null;
+    const lease = Array.isArray(snapshot?.leases)
+      ? snapshot.leases.find((item) => item?.leaseId === leaseId)
+      : null;
+    if (!lease || lease.releasedAt || lease.status !== "driving"
+      || ((entry.pendingAtBegin || lease.consent !== undefined) && lease.consent !== "active")) return {};
+
+    // A missing prerequisite does not prove why the operation failed or
+    // whether input took effect. Never launch setup or advise a blind retry.
+    if (operation === "snapshot") {
+      return { ...guidance, next: `Review ${permission} in Scout Computer setup (${setupUrl}). Check the operation result before retrying.` };
+    }
+
+    const last = setupPromptedAt.get(permission);
+    if (!defaultOpenSetupUrl || setupPromptsInFlight.has(permission)
+      || (last !== undefined && Date.now() - last < setupPromptCooldownMs)) return guidance;
+    setupPromptsInFlight.add(permission);
+    try {
+      await defaultOpenSetupUrl(setupUrl);
+      setupPromptedAt.set(permission, Date.now());
+      guidance.setupPrompted = true;
+    } catch {
+      // A failed launch leaves the link usable and the next attempt free to retry.
+    } finally {
+      setupPromptsInFlight.delete(permission);
+    }
+    return guidance;
   }
 
   /** Maps by the bracket code only. The agent's prose is carried as detail, never read. */
-  async function refused(reply: HeldAgentReply, leaseId?: string): Promise<HostAgentComputerAnswer> {
+  async function refused(
+    reply: HeldAgentReply, leaseId?: string, operation?: "link" | "leased", fallback?: ComputerMissingPermission,
+  ): Promise<HostAgentComputerAnswer> {
     if (reply.failure) return noAnswer(reply);
     const message = typeof reply.error === "string" ? reply.error : "";
     const code = BRACKET_CODE.exec(message)?.[1];
@@ -1100,18 +1198,14 @@ export function createHostAgentComputer(deps: HostAgentComputerDeps = {}): HostA
       // The agent has no such method, or removed it and names the replacement.
       return { status: 503, body: scrubbed({ error: "host_agent_unsupported", ...(detail ? { detail } : {}) }) };
     }
-    const setup = await promptComputerSetup(missingPermissionsFromCode(code));
-    const setupFields = setup
-      ? {
-          missingPermissions: setup.missingPermissions,
-          setupUrl: setup.setupUrl,
-          setupPrompted: setup.setupPrompted,
-          next: `Grant ${setup.missingPermissions.join(" and ")} in the Scout Computer setup card (${setup.setupUrl}) and retry.`,
-        }
-      : {};
+    const permission = code === "accessibility_denied" ? "accessibility"
+      : code === "screen_recording_denied" ? "screen_recording" : undefined;
+    const setupFields = operation && permission ? await operationSetup(permission, leaseId, operation) : {};
     const status = code ? AGENT_CODE_STATUS[code] : undefined;
     if (!code) {
-      return { status: 502, body: scrubbed({ error: "host_agent_error", detail: detail || "Scout Computer refused the call without a reason." }) };
+      const hint = fallback && message.trim() && !message.trimStart().startsWith("[")
+        ? await operationSetup(fallback, leaseId, "snapshot") : {};
+      return { status: 502, body: scrubbed({ error: "host_agent_error", detail: detail || "Scout Computer refused the call without a reason.", ...hint }) };
     }
     if (status === undefined) {
       // A code newer than this list: still a 502, but the code is passed on so it can be read.
@@ -1168,10 +1262,17 @@ export function createHostAgentComputer(deps: HostAgentComputerDeps = {}): HostA
     caller?: HostAgentComputerCaller,
   ): HostAgentComputerAnswer | null {
     const policy = activePolicy(caller);
-    if (!policy) return null;
+    if (!policy) return caller?.trustedPeer || caller?.local === false
+      ? { status: 403, body: { error: "policy_denied" } }
+      : null;
     const { agent, identityVerified } = callerAgent(input, caller);
     const local = caller?.local ?? true;
-    const verdict = evaluateComputerPolicy(policy, { agent, local, identityVerified }, capability);
+    const verdict = evaluateComputerPolicy(policy, {
+      agent,
+      local,
+      identityVerified,
+      ...(caller?.trustedPeer ? { trustedPeer: true } : {}),
+    }, capability);
     if (verdict.effect === "allow") return null;
     const detail = capability === "live_desktop"
       ? (verdict.identityVerified
@@ -1451,16 +1552,7 @@ export function createHostAgentComputer(deps: HostAgentComputerDeps = {}): HostA
     const driveToken = randomBytes(32).toString("base64url");
     const boundScreen = params.screen === "live" ? "live" : "agent";
     held.set(leaseId, { secret, tokenHash: hashToken(driveToken), screen: boundScreen, agent: params.agent, begunAt: Date.now(), pendingAtBegin: consent === "pending" });
-    let setupInfo: { missingPermissions: ComputerMissingPermission[]; setupUrl: string; setupPrompted: boolean } | null = null;
-    if (methods?.has("permissions.snapshot")) {
-      const snapshot = await call!("permissions.snapshot", {}, { timeoutMs: 1_500 }).catch(() => ({ ok: false as const, result: undefined }));
-      if (snapshot.ok && snapshot.result) {
-        const missingForTiers: ComputerMissingPermission[] = [];
-        if (tiers.includes("act") && snapshot.result.accessibility === "denied") missingForTiers.push("accessibility");
-        if (tiers.includes("read") && snapshot.result.screenRecording === "denied") missingForTiers.push("screen_recording");
-        setupInfo = await promptComputerSetup(missingForTiers, params.task);
-      }
-    }
+    // Tiers authorize scope, not a specific macOS permission. Even active reads may need no pixels.
     return {
       status: 200,
       body: scrubbed({
@@ -1473,7 +1565,6 @@ export function createHostAgentComputer(deps: HostAgentComputerDeps = {}): HostA
         ...(capped(result.status, 64) ? { status: capped(result.status, 64) } : {}),
         // Set by the agent once a join is accepted; a pending lease gets them later, in drive status.
         ...(consent === "active" ? joined(result) : {}),
-        ...(setupInfo ? setupInfo : {}),
         lease,
       }),
     };
@@ -1569,6 +1660,7 @@ export function createHostAgentComputer(deps: HostAgentComputerDeps = {}): HostA
     // The token is checked before anything else is read and before the agent is asked anything.
     const unlocked = leaseId ? unlock(leaseId, input) : undefined;
     if (unlocked && !("secret" in unlocked)) return unlocked;
+    const entry = leaseId ? held.get(leaseId) : undefined;
     const params = operation.params(input, context);
     const have = await agentMethods({ autoStart: operation.lease !== "required", input, caller });
     if (!(have instanceof Set)) return have as HostAgentComputerAnswer;
@@ -1581,7 +1673,12 @@ export function createHostAgentComputer(deps: HostAgentComputerDeps = {}): HostA
       params.leaseSecret = unlocked.secret;
     }
     const reply = await call!(method, params, { timeoutMs: operation.timeoutMs ?? 10_000 });
-    if (!reply.ok) return refused(reply, leaseId);
+    if (!reply.ok) {
+      if (leaseId && held.get(leaseId) !== entry) return refused(reply);
+      if (method === "screen.status") return refused(reply, leaseId);
+      const fallback = leaseId && have.has("permissions.snapshot") ? legacyPermission(method) : undefined;
+      return refused(reply, leaseId, leaseId ? "leased" : "link", fallback);
+    }
     try {
       return { status: 200, body: scrubbed({ ...operation.result(reply.result ?? {}), ...(params.leaseId ? { leaseId: params.leaseId } : {}) }) };
     } catch (error) {
@@ -1984,7 +2081,7 @@ export function createHostAgentComputer(deps: HostAgentComputerDeps = {}): HostA
           summary: "screen_open_failed",
         }, { timeoutMs: 5_000 }).catch(() => {});
         secrets.delete(leaseId);
-        return refused(openReply, leaseId);
+        return refused(openReply, leaseId, "link");
       }
 
       const openResult = openReply.result ?? {};
@@ -2078,6 +2175,7 @@ export function createHostAgentComputer(deps: HostAgentComputerDeps = {}): HostA
   const local = (route: string) => route.replace(` ${HOST_AGENT_COMPUTER_PREFIX}/`, " /");
 
   return {
+    computerPolicy: deps.policy,
     heldLeaseIds: () => [...secrets.keys()],
     bodyLimit(route) {
       const key = local(route);
@@ -2137,6 +2235,372 @@ export function createHostAgentComputer(deps: HostAgentComputerDeps = {}): HostA
 
 let shared: HostAgentComputer | undefined;
 
+function resolveHostAgentComputer(service?: HostAgentComputer): HostAgentComputer {
+  return service ?? (shared ??= createHostAgentComputer());
+}
+
+function isLocalHostComputerTransport(request: RuntimeHttpRequestLike): boolean {
+  const context = request.transportContext;
+  if (!context || (!["unix-socket", "loopback"].includes(context.transport) || context.guest || context.scoped || context.peer)
+    || request.headers.origin || request.headers["x-openscout-forwarded-node-id"]) {
+    return false;
+  }
+  return true;
+}
+
+type ValidatedComputerRpcRoute =
+  | { ok: true; route: string; fullRoute: string; method: "GET" | "POST" }
+  | { ok: false; status: number; body: HostAgentComputerError };
+
+function validateMeshComputerRpcRoute(rawRoute: unknown): ValidatedComputerRpcRoute {
+  if (typeof rawRoute !== "string" || !rawRoute.trim()) {
+    return {
+      ok: false,
+      status: 400,
+      body: { error: "invalid_params", detail: 'route is required (for example "GET /capabilities" or "POST /click").' },
+    };
+  }
+  if (!MESH_COMPUTER_RPC_ALLOWED_ROUTES.has(rawRoute)) {
+    return {
+      ok: false,
+      status: 403,
+      body: {
+        error: "route_not_allowed",
+        detail: `Computer RPC route "${rawRoute.slice(0, 128)}" is not allowed.`,
+      },
+    };
+  }
+  const method = rawRoute.startsWith("GET ") ? "GET" : "POST";
+  const fullRoute = rawRoute.replace(" ", ` ${HOST_AGENT_COMPUTER_PREFIX}`);
+  return { ok: true, route: rawRoute, fullRoute, method };
+}
+
+function validateRpcSubBody(
+  computer: HostAgentComputer,
+  validated: Extract<ValidatedComputerRpcRoute, { ok: true }>,
+  rawBody: unknown,
+): { ok: true; body: unknown } | { ok: false; status: number; body: HostAgentComputerError } {
+  if (validated.method === "GET") {
+    if (rawBody !== undefined && rawBody !== null) {
+      if (typeof rawBody !== "object" || Array.isArray(rawBody) || Object.keys(rawBody as Record<string, unknown>).length > 0) {
+        return {
+          ok: false,
+          status: 400,
+          body: { error: "invalid_params", detail: `GET computer RPC route "${validated.route}" does not take a request body.` },
+        };
+      }
+    }
+    return { ok: true, body: undefined };
+  }
+  const subBody = rawBody === undefined ? {} : rawBody;
+  if (!subBody || typeof subBody !== "object" || Array.isArray(subBody)) {
+    return {
+      ok: false,
+      status: 400,
+      body: { error: "invalid_params", detail: "body must be a JSON object." },
+    };
+  }
+  const limit = computer.bodyLimit(validated.fullRoute) ?? HOST_AGENT_COMPUTER_LIMITS.bodyBytes;
+  const serializedBytes = Buffer.byteLength(JSON.stringify(subBody), "utf8");
+  if (serializedBytes > limit) {
+    return {
+      ok: false,
+      status: 400,
+      body: { error: "invalid_params", detail: `body exceeds the ${limit}-byte limit for ${validated.route}.` },
+    };
+  }
+  return { ok: true, body: subBody };
+}
+
+const RPC_ENVELOPE_MAX_BYTES = HOST_AGENT_COMPUTER_LIMITS.textBodyBytes + 4_096;
+
+export type MeshComputerRpcRouteContext = {
+  operatorHub?: OperatorHubStore;
+  peerNode?: (keyId: string) => string | undefined;
+};
+
+/**
+ * Serves POST /v1/mesh/computer/rpc (control tier).
+ *
+ * Executes an explicitly allowlisted Scout Computer sub-route on behalf of an
+ * authenticated control-tier mesh peer, enforcing the host's computerPolicy
+ * under the verified `peer:<nodeId|keyId>` identity while keeping local-only
+ * /v1/host-agent/computer/* routes and /allowances/* completely inaccessible.
+ */
+export async function handleMeshComputerRpc(
+  request: RuntimeHttpRequestLike,
+  response: RuntimeHttpResponseLike,
+  url: URL,
+  service?: HostAgentComputer,
+  routeContext?: MeshComputerRpcRouteContext,
+): Promise<boolean> {
+  if (!(request.method === "POST" && url.pathname === "/v1/mesh/computer/rpc")) return false;
+
+  const context = request.transportContext;
+  const peer = context?.peer;
+  if (!context || !peer || context.guest || context.scoped || peer.tier !== "control" || !peer.keyId?.trim() || request.headers.origin) {
+    json(response, 403, { error: "mesh_peer_required", detail: "This route requires an authenticated control-tier mesh peer." });
+    return true;
+  }
+
+  let envelope: unknown;
+  try {
+    envelope = await readRequestBody<unknown>(request, { maxBytes: RPC_ENVELOPE_MAX_BYTES });
+  } catch (error) {
+    badRequest(response, error);
+    return true;
+  }
+  if (!envelope || typeof envelope !== "object" || Array.isArray(envelope)) {
+    json(response, 400, { error: "invalid_params", detail: "The request body must be a JSON object." });
+    return true;
+  }
+
+  const fields = envelope as Record<string, unknown>;
+  const validated = validateMeshComputerRpcRoute(fields.route);
+  if (!validated.ok) {
+    json(response, validated.status, validated.body);
+    return true;
+  }
+
+  const computer = resolveHostAgentComputer(service);
+  const bodyCheck = validateRpcSubBody(computer, validated, fields.body);
+  if (!bodyCheck.ok) {
+    json(response, bodyCheck.status, bodyCheck.body);
+    return true;
+  }
+
+  let policy: ComputerPolicy | undefined;
+  try {
+    policy = routeContext?.operatorHub
+      ? routeContext.operatorHub.computerPolicy()
+      : computer.computerPolicy?.();
+  } catch {
+    // An unavailable host policy cannot authorize a remote request.
+  }
+  if (!policy) {
+    json(response, 403, { error: "policy_denied", detail: "Remote computer access requires a host computer policy." });
+    return true;
+  }
+
+  const peerKeyId = peer.keyId.trim();
+  const peerNodeId = routeContext?.peerNode?.(peerKeyId)?.trim() || undefined;
+  const caller: HostAgentComputerCaller = {
+    local: false,
+    trustedPeer: true,
+    agent: `peer:${peerNodeId || peerKeyId}`,
+    identityVerified: true,
+    policy,
+  };
+
+  const answer = await computer.handle(validated.fullRoute, bodyCheck.body, caller);
+  json(response, 200, { status: answer.status, body: answer.body });
+  return true;
+}
+
+export type HostComputerRpcProxyContext = {
+  operatorHub?: OperatorHubStore;
+  verifiedAgentId?: string;
+  resolveHost?: (host: string) => MeshHostResolution;
+  forwardPeerRpc?: (
+    brokerUrl: string,
+    payload: { route: string; body?: Record<string, unknown> },
+    options: { timeoutMs: number },
+  ) => Promise<{ status: number; body: unknown }>;
+};
+
+function isRpcTimeoutError(error: unknown): boolean {
+  if (error instanceof PeerTimeoutError) return true;
+  if (!error || typeof error !== "object") return false;
+  const name = (error as { name?: unknown }).name;
+  const code = (error as { code?: unknown }).code;
+  return name === "TimeoutError" || name === "AbortError" || code === "ETIMEDOUT" || code === "ABORT_ERR";
+}
+
+/**
+ * Serves POST /v1/hosts/computer/rpc (local tier, loopback/unix-socket only).
+ *
+ * Resolves `host` via `resolveMeshHost`: local host executes symmetrically
+ * against the local HostAgentComputer; trusted reachable peers forward to
+ * `POST /v1/mesh/computer/rpc` with bounded per-request timeouts.
+ */
+export async function handleHostComputerRpc(
+  request: RuntimeHttpRequestLike,
+  response: RuntimeHttpResponseLike,
+  url: URL,
+  service?: HostAgentComputer,
+  routeContext?: HostComputerRpcProxyContext,
+): Promise<boolean> {
+  if (!(request.method === "POST" && url.pathname === "/v1/hosts/computer/rpc")) return false;
+
+  if (!isLocalHostComputerTransport(request)) {
+    json(response, 403, { error: "local_only" });
+    return true;
+  }
+
+  let envelope: unknown;
+  try {
+    envelope = await readRequestBody<unknown>(request, { maxBytes: RPC_ENVELOPE_MAX_BYTES });
+  } catch (error) {
+    badRequest(response, error);
+    return true;
+  }
+  if (!envelope || typeof envelope !== "object" || Array.isArray(envelope)) {
+    json(response, 400, { error: "invalid_params", detail: "The request body must be a JSON object." });
+    return true;
+  }
+
+  const fields = envelope as Record<string, unknown>;
+  const rawHost = fields.host;
+  if (typeof rawHost !== "string" || !rawHost.trim() || rawHost.length > 256 || /[\u0000-\u001f\u007f]/.test(rawHost)) {
+    json(response, 400, { error: "invalid_params", detail: "host is required." });
+    return true;
+  }
+  const host = rawHost.trim();
+
+  const validated = validateMeshComputerRpcRoute(fields.route);
+  if (!validated.ok) {
+    json(response, validated.status, validated.body);
+    return true;
+  }
+
+  const rawTimeout = fields.timeoutMs;
+  if (rawTimeout !== undefined && (typeof rawTimeout !== "number" || !Number.isFinite(rawTimeout) || rawTimeout <= 0)) {
+    json(response, 400, { error: "invalid_params", detail: "timeoutMs must be a positive number." });
+    return true;
+  }
+  const timeoutMs = Math.min(Math.max(Math.round(rawTimeout ?? 15_000), 1_000), 60_000);
+
+  const computer = resolveHostAgentComputer(service);
+  const bodyCheck = validateRpcSubBody(computer, validated, fields.body);
+  if (!bodyCheck.ok) {
+    json(response, bodyCheck.status, bodyCheck.body);
+    return true;
+  }
+
+  if (!routeContext?.resolveHost) {
+    json(response, 503, { error: "mesh_host_resolution_unavailable", detail: "Mesh host resolution is unavailable on this runtime." });
+    return true;
+  }
+
+  const resolution = routeContext.resolveHost(host);
+  if (resolution.kind === "local") {
+    const headerAgent = typeof request.headers["x-openscout-agent"] === "string"
+      ? request.headers["x-openscout-agent"].trim()
+      : undefined;
+    const localCaller: HostAgentComputerCaller = {
+      local: true,
+      agent: routeContext.verifiedAgentId ?? headerAgent,
+      identityVerified: Boolean(routeContext.verifiedAgentId),
+      ...(routeContext.operatorHub ? { policy: routeContext.operatorHub.computerPolicy() } : {}),
+    };
+    const answer = await computer.handle(validated.fullRoute, bodyCheck.body, localCaller);
+    json(response, 200, { status: answer.status, body: answer.body });
+    return true;
+  }
+
+  if (resolution.kind === "unknown") {
+    json(response, 400, {
+      error: "host_unknown",
+      detail: `No mesh host matches "${host}".${resolution.knownHosts.length ? ` Known hosts: ${resolution.knownHosts.join(", ")}.` : ""}`,
+      knownHosts: resolution.knownHosts,
+    });
+    return true;
+  }
+
+  if (resolution.kind === "ambiguous") {
+    json(response, 400, {
+      error: "host_ambiguous",
+      detail: `Host "${host}" matches more than one mesh machine (${resolution.nodes.map((node) => node.id).join(", ")}). Use the exact node id.`,
+      candidates: resolution.nodes.map((node) => ({ id: node.id, name: node.name })),
+    });
+    return true;
+  }
+
+  if (resolution.kind === "not_trusted") {
+    json(response, 403, {
+      error: "host_not_trusted",
+      detail: `Host "${host}" (${resolution.node.id}) is in the mesh but not an enrolled trusted peer. Enroll it with \`scout mesh enroll\`.`,
+      nodeId: resolution.node.id,
+    });
+    return true;
+  }
+
+  if (resolution.kind === "unreachable" || !resolution.node.brokerUrl) {
+    json(response, 503, {
+      error: "host_unreachable",
+      retryable: true,
+      detail: `Host "${host}" (${resolution.node.id}) is currently unreachable.`,
+      nodeId: resolution.node.id,
+    });
+    return true;
+  }
+
+  if (!routeContext.forwardPeerRpc) {
+    json(response, 503, {
+      error: "mesh_computer_proxy_unavailable",
+      detail: "Remote computer RPC forwarding is unavailable on this runtime.",
+    });
+    return true;
+  }
+
+  try {
+    const forwarded = await routeContext.forwardPeerRpc(
+      resolution.node.brokerUrl,
+      {
+        route: validated.route,
+        ...(validated.method === "POST" ? { body: bodyCheck.body as Record<string, unknown> } : {}),
+      },
+      { timeoutMs },
+    );
+    if (!forwarded || typeof forwarded !== "object" || !Number.isInteger(forwarded.status) || forwarded.status < 200 || forwarded.status > 599) {
+      json(response, 502, {
+        error: "invalid_peer_response",
+        detail: `Host "${host}" returned an invalid computer RPC response.`,
+      });
+      return true;
+    }
+    json(response, 200, { status: forwarded.status, body: forwarded.body });
+    return true;
+  } catch (error) {
+    if (isRpcTimeoutError(error)) {
+      json(response, 504, {
+        error: "peer_timeout",
+        retryable: true,
+        detail: `Host "${host}" did not answer computer RPC within ${timeoutMs}ms.`,
+      });
+      return true;
+    }
+    if (isMeshPeerTrustError(error)) {
+      json(response, 403, {
+        error: "peer_trust_error",
+        detail: error instanceof Error ? error.message : String(error),
+      });
+      return true;
+    }
+    const message = error instanceof Error ? error.message : String(error);
+    if (/\breturned (?:401|403):/.test(message)) {
+      json(response, 403, {
+        error: "peer_rejected",
+        detail: `Host "${host}" rejected computer RPC: ${message}`,
+      });
+      return true;
+    }
+    if (/\breturned 404:/.test(message)) {
+      json(response, 503, {
+        error: "peer_computer_rpc_unsupported",
+        detail: `Host "${host}" does not support mesh computer RPC; update Scout on that machine.`,
+      });
+      return true;
+    }
+    json(response, 503, {
+      error: "peer_unreachable",
+      retryable: true,
+      detail: `Failed to forward computer RPC to host "${host}": ${message}`,
+    });
+    return true;
+  }
+}
+
 /**
  * Serves /v1/host-agent/computer/*. Local only, by the same rule as the
  * terminal routes: this acts on the machine's own desktop, so no remote,
@@ -2162,12 +2626,10 @@ export async function handleHostAgentComputerRoute(
   const arranges = request.method === "POST" && (url.pathname === "/v1/host-agent/computer/wm/arrange" || url.pathname === "/v1/host-agent/computer/wm/stage" || url.pathname === "/v1/host-agent/computer/wm/undo");
   if (!(starts || reads || allowances || drives || observes || windows || acts || screens || arranges)) return false;
 
-  const context = request.transportContext;
-  if (!context || (!["unix-socket", "loopback"].includes(context.transport) || context.guest || context.scoped || context.peer)
-    || request.headers.origin || request.headers["x-openscout-forwarded-node-id"]) {
+  if (!isLocalHostComputerTransport(request)) {
     json(response, 403, { error: "local_only" }); return true;
   }
-  const computer = service ?? (shared ??= createHostAgentComputer());
+  const computer = resolveHostAgentComputer(service);
   const route = `${request.method} ${url.pathname}`;
   let input: unknown;
   if (request.method === "POST") {

@@ -1628,6 +1628,11 @@ function normalizeTailDiscoveryOptions(
   return { ...input, force: input.force === true };
 }
 
+/** The registered transcript source for a harness, or null when Scout has none. */
+export function tailSourceFor(name: string): TranscriptSource | null {
+  return sources.find((candidate) => candidate.name === name) ?? null;
+}
+
 /** Passive read: no scheduling, watcher pumping, scan or service startup. */
 export function getCachedTailDiscovery(): DiscoverySnapshot {
   return lastDiscovery ?? emptyDiscoverySnapshot();

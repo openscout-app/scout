@@ -525,6 +525,7 @@ describe("BrokerInvocationDispatchService", () => {
           invocationId: "invocation-missing",
           conversationId: "conversation-1",
           requesterId: "operator",
+          request: { intent: "consult", body: "work" },
         },
       }),
     ]);

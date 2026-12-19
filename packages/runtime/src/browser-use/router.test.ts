@@ -235,31 +235,115 @@ describe("BrowserRouter", () => {
     expect(allowedExec.ok).toBe(true);
   });
 
-  test("scout-companion forwards profileScope and allowPersonalProfile to the bridge", async () => {
-    let sentBody: Record<string, unknown> | null = null;
+  test("scout-companion sends Scout-profile commands to the chrome-scout connection and checks the reply's role", async () => {
+    const sent: Array<Record<string, unknown>> = [];
+    let replyRole = "scout";
     const companion = createScoutCompanionAdapter({
       bridgeUrl: "http://127.0.0.1:4321",
-      fetchImpl: (async (_url: string | URL | Request, init?: RequestInit) => {
-        sentBody = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
-        return Response.json({ ok: true, url: "https://openscout.app", title: "OpenScout" });
+      fetchImpl: (async (url: string | URL | Request, init?: RequestInit) => {
+        if (String(url).endsWith("/health")) {
+          return Response.json({ ok: true, connected: true, browsers: ["chrome-scout"], pending: 0 });
+        }
+        sent.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
+        return Response.json({ ok: true, profileRole: replyRole, url: "https://openscout.app", title: "OpenScout" });
       }) as typeof fetch,
     });
 
-    const receipt = await companion.execute({
-      action: "open",
-      driverId: "agent-1",
-      url: "https://openscout.app",
-      profile: "Scout",
-      profileScope: "scout-scoped",
-      allowPersonalProfile: false,
+    const health = await companion.health();
+    expect(health).toMatchObject({ available: true, mode: "regular" });
+    expect(health.profiles).toEqual([{ name: "Scout", source: "chrome", mode: "regular", profileScope: "scout-scoped" }]);
+
+    const receipt = await companion.execute({ action: "open", driverId: "agent-1", url: "https://openscout.app", mode: "regular" });
+    expect(receipt).toMatchObject({ ok: true, adapter: "scout-companion", mode: "regular", title: "OpenScout" });
+    expect(receipt.data).toMatchObject({ profile: "Scout", profileScope: "scout-scoped" });
+    expect(sent[0]).toMatchObject({ browser: "chrome-scout", profileRole: "scout", action: "open", url: "https://openscout.app" });
+    expect(sent[0]!.allowPersonalProfile).toBeUndefined();
+
+    // A reply from an extension in another profile is refused.
+    replyRole = "personal";
+    const mismatch = await companion.execute({ action: "snapshot", driverId: "agent-1" });
+    expect(mismatch.ok).toBe(false);
+    expect((mismatch.data as { code?: string }).code).toBe("companion_profile_mismatch");
+
+    // A personal profile needs the grant, and then a personal connection.
+    const refused = await companion.execute({ action: "snapshot", driverId: "agent-1", profile: "Default" });
+    expect((refused.data as { code?: string }).code).toBe("personal_profile_permission_required");
+    const noPersonal = await companion.execute({ action: "snapshot", driverId: "agent-1", profile: "Default", allowPersonalProfile: true });
+    expect((noPersonal.data as { code?: string }).code).toBe("companion_not_connected");
+    expect(sent).toHaveLength(2);
+  });
+
+  test("scout-companion writes screenshots to disk and says when the extension is not set up", async () => {
+    const { mkdtemp, readFile, rm } = await import("node:fs/promises");
+    const { tmpdir } = await import("node:os");
+    const { join } = await import("node:path");
+    const dir = await mkdtemp(join(tmpdir(), "scout-companion-test-"));
+    let browsers = ["chrome-scout"];
+    const companion = createScoutCompanionAdapter({
+      bridgeUrl: "http://127.0.0.1:4321",
+      fetchImpl: (async (url: string | URL | Request) => {
+        if (String(url).endsWith("/health")) return Response.json({ ok: true, connected: true, browsers });
+        return Response.json({
+          ok: true,
+          profileRole: "scout",
+          url: "https://openscout.app",
+          screenshot: { format: "png", data: Buffer.from("png-bytes").toString("base64") },
+        });
+      }) as typeof fetch,
     });
-    expect(receipt.ok).toBe(true);
-    expect(sentBody).toMatchObject({
-      action: "open",
-      profile: "Scout",
-      profileScope: "scout-scoped",
-      allowPersonalProfile: false,
+    try {
+      const out = join(dir, "shot.png");
+      const shot = await companion.execute({ action: "screenshot", driverId: "agent-1", outputPath: out });
+      expect(shot.ok).toBe(true);
+      expect(shot.artifactPath).toBe(out);
+      expect(await readFile(out, "utf8")).toBe("png-bytes");
+      expect(JSON.stringify(shot.data)).not.toContain("cG5nLWJ5dGVz");
+
+      // A large capture arrives in pieces.
+      const chunked = createScoutCompanionAdapter({
+        bridgeUrl: "http://127.0.0.1:4321",
+        fetchImpl: (async (url: string | URL | Request, init?: RequestInit) => {
+          if (String(url).endsWith("/health")) return Response.json({ ok: true, browsers: ["chrome-scout"] });
+          const body = JSON.parse(String(init?.body ?? "{}")) as { action: string; index?: number; captureId?: string };
+          if (body.action === "screenshot") {
+            return Response.json({ ok: true, profileRole: "scout", screenshot: { format: "png", captureId: "cap-1", chunks: 2 } });
+          }
+          const parts = [Buffer.from("png-").toString("base64").slice(0, 4), Buffer.from("png-").toString("base64").slice(4)];
+          return Response.json({ ok: true, profileRole: "scout", chunk: { captureId: body.captureId, index: body.index, data: parts[body.index!], last: body.index === 1 } });
+        }) as typeof fetch,
+      });
+      const big = join(dir, "big.png");
+      const bigShot = await chunked.execute({ action: "screenshot", driverId: "agent-1", outputPath: big });
+      expect(bigShot.ok).toBe(true);
+      expect(await readFile(big, "utf8")).toBe("png-");
+
+      browsers = ["chrome"];
+      const health = await companion.health();
+      expect(health.available).toBe(false);
+      expect(health.reason).toContain("This is Scout's profile");
+      const blocked = await companion.execute({ action: "snapshot", driverId: "agent-1" });
+      expect((blocked.data as { code?: string }).code).toBe("companion_not_connected");
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("regular mode goes to the companion only when it is set up in that kind of profile", async () => {
+    const companionFor = (profiles: BrowserAdapterHealth["profiles"]): BrowserAdapter => ({
+      ...fakeAdapter("scout-companion", true, "regular"),
+      async health() {
+        return { id: "scout-companion", available: true, mode: "regular", profiles };
+      },
     });
+    const scoutOnly = [{ name: "Scout", source: "chrome" as const, mode: "regular" as const, profileScope: "scout-scoped" as const }];
+    const router = new BrowserRouter([companionFor(scoutOnly), fakeAdapter("scout-native", true, "regular")]);
+    expect((await router.execute({ action: "open", driverId: "a", url: "https://openscout.app", mode: "regular" })).adapter).toBe("scout-companion");
+    expect((await router.execute({
+      action: "open", driverId: "a", url: "https://openscout.app", mode: "regular", profile: "Default", allowPersonalProfile: true,
+    })).adapter).toBe("scout-native");
+
+    const unset = new BrowserRouter([companionFor([]), fakeAdapter("scout-native", true, "regular")]);
+    expect((await unset.execute({ action: "open", driverId: "a", url: "https://openscout.app", mode: "regular" })).adapter).toBe("scout-native");
   });
 
   test("B2, B7, B8: router rejects switch URLs, blocks lease profile/adapter escalation, enforces adapter/mode compatibility, and refuses regular browser close", async () => {

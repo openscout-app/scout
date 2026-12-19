@@ -64,7 +64,7 @@ export type BrokerMessageServiceDeps = {
     options?: { enqueueProjection?: boolean; dedupeExisting?: boolean },
   ) => Promise<{ deliveries: DeliveryIntent[]; entries: BrokerJournalEntry[]; duplicate?: MessageRecord }>;
   applyProjectedEntries: (entries: BrokerJournalEntry[]) => Promise<void>;
-  reconcileStaleLocalDeliveries: () => Promise<void>;
+  reconcileStaleLocalDeliveries: (messageId: string) => Promise<void>;
   persistFlight: (flight: FlightRecord, eligible?: () => boolean) => Promise<void>;
   /** Local checkpoint after remote authority acceptance; never a local message/fanout. */
   persistAcceptedReply: (invocation: InvocationRequest, receipt: AcceptedInvocationReply, eligible: () => boolean) => Promise<void>;
@@ -181,7 +181,7 @@ export class BrokerMessageService {
     if (recorded?.kind === "message.record" && recorded.message.id === message.id) message = recorded.message;
     await this.deps.mesh.forwardPeerBrokerDeliveries(message, deliveries);
     await this.deps.applyProjectedEntries(entries);
-    await this.deps.reconcileStaleLocalDeliveries();
+    await this.deps.reconcileStaleLocalDeliveries(message.id);
     await this.completeInvocationsForBrokerReply(message);
     return { ok: true, message, deliveries };
   };

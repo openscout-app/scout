@@ -15,6 +15,7 @@ import {
   type DecisionCardSubmission,
   type InvocationRequest,
   type ScoutDeliverRequest,
+  type ScoutFallbackRunReport,
   type ScoutOperatorSignal,
   type ScoutOwnedRuntimeCatalog,
   type ScoutRouteTarget,
@@ -50,6 +51,26 @@ const trimmedNonEmptyString = nonEmptyString.transform((value) => value.trim());
 
 const metadataMapSchema = z.record(z.string(), z.unknown());
 
+const epochMs = z.number().int().nonnegative().max(8_640_000_000_000_000);
+
+export const scoutFallbackRunReportSchema: z.ZodType<ScoutFallbackRunReport> = z.object({
+  requestId: trimmedNonEmptyString,
+  requesterId: trimmedNonEmptyString.optional(),
+  body: z.string().optional(),
+  projectPath: trimmedNonEmptyString,
+  harness: trimmedNonEmptyString,
+  requestedModel: trimmedNonEmptyString.optional(),
+  model: trimmedNonEmptyString.optional(),
+  nativeSessionId: trimmedNonEmptyString.optional(),
+  startedAt: epochMs,
+  completedAt: epochMs,
+  ok: z.boolean(),
+  exitCode: z.number().int().optional(),
+  output: z.string().optional(),
+  error: z.string().optional(),
+  fallbackReason: trimmedNonEmptyString,
+}).strict();
+
 const scoutRoutePolicySchema = z.object({
   preferLocalNodeId: optionalNonEmptyString,
   ambiguous: z.enum(ROUTE_AMBIGUOUS_POLICIES).optional(),
@@ -82,6 +103,7 @@ const scoutRouteTargetSchema: z.ZodType<ScoutRouteTarget> = z.discriminatedUnion
     profile: nonEmptyString,
     projectPath: nonEmptyString,
     reasoningEffort: z.enum(SCOUT_REASONING_EFFORTS).optional(),
+    host: nonEmptyString.optional(),
     ...routeTargetValueSchema,
   }).passthrough(),
   z.object({
@@ -266,7 +288,7 @@ export const brokerDeliverRequestSchema: z.ZodType<ScoutDeliverRequest> = z.obje
   // A previous broker rejects this new discriminant instead of ignoring the
   // option and silently starting ordinary consult execution.
   intent: z.enum(["tell", "consult", "session_input", "explicit_consult", "task_ask"]),
-  task: z.object({ version: z.literal(1), ref: nonEmptyString.optional(), continue: nonEmptyString.optional(), successor: z.object({ host: nonEmptyString.optional(), projectPath: nonEmptyString.optional() }).strict().optional(), cancel: z.boolean().optional(), fyi: z.boolean().optional(), operator: z.boolean().optional(), notify: z.boolean().optional(), defaultAction: nonEmptyString.optional(), window: z.number().positive().optional(), options: z.array(nonEmptyString).optional(), permission: z.boolean().optional(), because: nonEmptyString.optional(), callback: z.object({ code: z.string().trim().min(1).max(SCOUT_TASK_CALLBACK_MAX_CODE_LENGTH) }).strict().optional(),
+  task: z.object({ version: z.literal(1), ref: nonEmptyString.optional(), continue: nonEmptyString.optional(), successor: z.object({ host: nonEmptyString.optional(), projectPath: nonEmptyString.optional() }).strict().optional(), cancel: z.boolean().optional(), steer: z.boolean().optional(), fyi: z.boolean().optional(), operator: z.boolean().optional(), notify: z.boolean().optional(), defaultAction: nonEmptyString.optional(), window: z.number().positive().optional(), options: z.array(nonEmptyString).optional(), permission: z.boolean().optional(), because: nonEmptyString.optional(), callback: z.object({ code: z.string().trim().min(1).max(SCOUT_TASK_CALLBACK_MAX_CODE_LENGTH) }).strict().optional(),
     skill: nonEmptyString.optional(),
     // The card's field rules live in validateTaskAsk, shared with the CLI and MCP.
     decision: z.custom<DecisionCardSubmission>(value => Boolean(value) && typeof value === "object" && !Array.isArray(value), "decision must be an object").optional(),

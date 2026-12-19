@@ -28,6 +28,12 @@ const telegramEnvKeys = ["TELEGRAM_BOT_TOKEN", "TELEGRAM_WEBHOOK_SECRET_TOKEN", 
 const originalTelegramEnv = Object.fromEntries(telegramEnvKeys.map((key) => [key, process.env[key]]));
 const testDirectories = new Set<string>();
 
+// A token the fixture did not write may be a real credential from outside the
+// test folder, so a failed assertion shows only its length.
+function redactUnexpectedToken(value: string, expected: string): string {
+  return value === expected ? value : `<unexpected ${value.length}-character value>`;
+}
+
 afterEach(() => {
   for (const key of telegramEnvKeys) {
     const original = originalTelegramEnv[key];
@@ -114,6 +120,7 @@ describe("setup inventory", () => {
     { name: "single quotes", text: "TELEGRAM_BOT_TOKEN='fixture single'\n", expected: "fixture single" },
     { name: "first matching assignment", text: "TELEGRAM_BOT_TOKEN=fixture-first\nTELEGRAM_BOT_TOKEN=fixture-second\n", expected: "fixture-first" },
     { name: "literal path metacharacters", text: "TELEGRAM_BOT_TOKEN=fixture-literal\n", expected: "fixture-literal" },
+    { name: "home folder fallback", text: null, homeText: "TELEGRAM_BOT_TOKEN=fixture-home\n", expected: "fixture-home" },
   ]) {
     test(`settings env-file reads preserve ${fixture.name} without a shell`, async () => {
       const home = join(tmpdir(), `openscout-env-file-${Date.now()}-${Math.random().toString(16).slice(2)}`);
@@ -130,8 +137,9 @@ describe("setup inventory", () => {
       for (const key of telegramEnvKeys) delete process.env[key];
       if (fixture.name === "nonregular file") mkdirSync(join(directory, ".env.local"));
       else if (fixture.text !== null) writeFileSync(join(directory, ".env.local"), fixture.text);
+      if (fixture.homeText) writeFileSync(join(home, ".env.local"), fixture.homeText);
       const settings = await readOpenScoutSettings({ currentDirectory: directory });
-      expect(settings.bridges.telegram.botToken).toBe(fixture.expected);
+      expect(redactUnexpectedToken(settings.bridges.telegram.botToken, fixture.expected)).toBe(fixture.expected);
       expect(existsSync(sentinel)).toBe(false);
     });
   }

@@ -226,4 +226,41 @@ describe("classifyClaudeCodePrompt", () => {
     expect(result.parts[0]).toMatchObject({ kind: "context", name: "local-command-caveat", label: "Command note" });
     expect(result.harnessOnly).toBe(true);
   });
+
+  test("a project wake shows the person's message as words, the envelope as context", () => {
+    const result = classifyClaudeCodePrompt(`<wake reason="mention" current-time="2026-12-15T23:52:13Z">
+  <project id="chan_1" type="project">
+    <thread ts="cmsg_A">
+      <message trigger="true" from="human" trust="principal" author-id="user_1" id="cmsg_C">It&#39;s not pretty enough &amp; the box needs attachments.
+      <attachment kind="image" name="shot.png"></attachment></message>
+    </thread>
+  </project>
+  <system-note>Reply before any other tool.</system-note>
+</wake>`);
+    expect(result.parts[0]).toMatchObject({ kind: "context", name: "wake", label: "Project thread", detail: "mention" });
+    expect(result.parts.slice(1)).toEqual([{ kind: "words", text: "It's not pretty enough & the box needs attachments." }]);
+    expect(result.words).toBe("It's not pretty enough & the box needs attachments.");
+    expect(result.harnessOnly).toBe(false);
+  });
+
+  test("a wake with no message from a person is context only", () => {
+    const result = classifyClaudeCodePrompt(`<wake reason="reaction"><project id="p"><thread ts="t"><message from="bot" id="m">done</message></thread></project></wake>`);
+    expect(result.parts).toHaveLength(1);
+    expect(result.harnessOnly).toBe(true);
+  });
+
+  test("a coordinator relay cites the person's words and keeps the note as a notice", () => {
+    const result = classifyClaudeCodePrompt(`<coordinator-relay>
+  <relay from="coordinator" session="s1">
+    <cited author="user">let&#39;s improve this</cited>
+    <note>Look at the open PRs first.
+Then report.</note>
+  </relay>
+</coordinator-relay>`);
+    expect(result.parts[0]).toMatchObject({ kind: "context", name: "coordinator-relay", label: "Coordinator relay" });
+    expect(result.parts.slice(1)).toEqual([
+      { kind: "words", text: "let's improve this" },
+      { kind: "notice", source: "session", title: "Coordinator", summary: "Look at the open PRs first.", text: "Look at the open PRs first.\nThen report." },
+    ]);
+  });
 });

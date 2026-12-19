@@ -768,15 +768,24 @@ describe("the decision record", () => {
       prompt: prompt(answers),
     });
     const version = (h.records.get(id)!.metadata!.permissionRequest as { version: string }).version;
+    const beforeHold = h.records.get(id)!;
+    expect(h.service.alertState(id)).toBe("urgent");
     const held = await h.service.hold(id, version);
+    expect(h.service.alertState(id)).toBe("held");
     expect(held.held).toBe(true);
-    const afterHold = h.records.get(id)!.metadata!.permissionRequest as Record<string, unknown>;
+    const persisted = h.records.get(id)!;
+    // A delayed record write must not let the grace timer ring the phone.
+    h.records.set(id, beforeHold);
+    expect(h.service.alertState(id)).toBe("held");
+    h.records.set(id, persisted);
+    const afterHold = persisted.metadata!.permissionRequest as Record<string, unknown>;
     expect(afterHold.autoApplyAt).toBeUndefined();
     expect(afterHold.heldByOperator).toBe(true);
     await new Promise((resolve) => setTimeout(resolve, 100));
     expect(answers).toEqual([]);
     expect(h.records.get(id)?.state).toBe("open");
     await h.service.decide(id, version, "deny");
+    expect(h.service.alertState(id)).toBe("closed");
     expect(answers).toEqual(["deny"]);
   });
 
@@ -822,6 +831,7 @@ describe("the decision record", () => {
     const version = (h.records.get(id)!.metadata!.permissionRequest as { version: string }).version;
     const deciding = h.service.decide(id, version, "once", approve);
     await until(() => Boolean(h.records.get(id)?.metadata?.permissionActuation));
+    expect(h.service.alertState(id)).toBe("closed");
     await expect(h.service.hold(id, version)).rejects.toThrow("already being answered");
     expect((h.records.get(id)?.metadata?.permissionRequest as Record<string, unknown> | undefined)?.heldByOperator).toBeUndefined();
     expect(h.records.get(id)?.metadata?.permissionActuation).toBeDefined();
@@ -845,10 +855,12 @@ describe("the decision record", () => {
       canAutoApply: () => stillAuthorized,
       prompt: prompt(answers),
     });
+    expect(h.service.alertState(id)).toBe("urgent");
     stillAuthorized = false;
     await new Promise((resolve) => setTimeout(resolve, 90));
     expect(answers).toEqual([]);
     expect(h.records.get(id)?.state).toBe("open");
+    expect(h.service.alertState(id)).toEqual({ version: (h.records.get(id)!.metadata!.permissionRequest as { version: string }).version });
     expect((h.records.get(id)?.metadata?.permissionRequest as Record<string, unknown> | undefined)?.autoApplyAt).toBeUndefined();
   });
 

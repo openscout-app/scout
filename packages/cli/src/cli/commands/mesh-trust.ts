@@ -24,22 +24,24 @@ import {
   grantMeshTrustedPeer,
   installMeshGrantFromCard,
   listMeshEnrollmentSessions,
-  listMeshTrustedPeers,
   normalizeSasWords,
   readMeshNodeTrust,
+  readMeshTrustedPeers,
+  restoreMeshTrustedPeer,
   revokeMeshTrustedPeer,
 } from "../../lib/core/mesh/trust-service.ts";
 import {
   renderMeshEnrollmentSessions,
   renderMeshEnrollmentWords,
   renderMeshPeerGrant,
+  renderMeshPeerRestored,
   renderMeshPeerRevoked,
   renderMeshPeers,
 } from "../../lib/ui/terminal/mesh-trust.ts";
 
 /**
  * `scout mesh` trust-cone subcommands (docs/proposals/mesh-trust-cone.md §7 + §3c):
- * peers / grant / revoke / enroll / card / trust install-grant.
+ * peers / grant / revoke / restore / enroll / card / trust install-grant.
  * Operator routes are loopback-only; SAS enroll talks to the peer over HTTP;
  * SSH enroll shells out to `ssh` with an argv array.
  */
@@ -47,10 +49,11 @@ import {
 export const MESH_TRUST_HELP = `scout mesh — trust cone (docs/proposals/mesh-trust-cone.md)
 
 Subcommands:
-  scout mesh peers [--json]                     List trusted peers
+  scout mesh peers [--json]                     List trusted peers and keys on hold
   scout mesh grant <key-id> <tier> [--label <name>]
                                                 Adjust a peer's tier (observe|control)
-  scout mesh revoke <key-id|fingerprint>        Revoke a trusted peer
+  scout mesh revoke <key-id|fingerprint>        Revoke a trusted peer or a key on hold
+  scout mesh restore <key-id|fingerprint>       Put a key on hold back in use
   scout mesh card [--json]                      Print this node's signed node card
   scout mesh trust install-grant - [--tier <tier>]
                                                 Verify a card on stdin and install a grant (SSH path)
@@ -173,15 +176,24 @@ export type MeshRevokeOptions = {
 
 /** `scout mesh revoke <key-id|osc1:fingerprint>` — fingerprint resolved via the peer list. */
 export function parseMeshRevokeArgs(args: string[]): MeshRevokeOptions {
+  return parseMeshKeyArgs("revoke", args);
+}
+
+/** `scout mesh restore <key-id|osc1:fingerprint>` — fingerprint resolved via the keys on hold. */
+export function parseMeshRestoreArgs(args: string[]): MeshRevokeOptions {
+  return parseMeshKeyArgs("restore", args);
+}
+
+function parseMeshKeyArgs(verb: "revoke" | "restore", args: string[]): MeshRevokeOptions {
   const positional: string[] = [];
   for (const current of args) {
     if (current.startsWith("--")) {
-      throw new ScoutCliError(`unknown flag for mesh revoke: ${current}`);
+      throw new ScoutCliError(`unknown flag for mesh ${verb}: ${current}`);
     }
     positional.push(current);
   }
   if (positional.length !== 1) {
-    throw new ScoutCliError("usage: scout mesh revoke <key-id|fingerprint>");
+    throw new ScoutCliError(`usage: scout mesh ${verb} <key-id|fingerprint>`);
   }
   const target = positional[0]!.trim();
   if (FINGERPRINT_PATTERN.test(target.toLowerCase())) {
@@ -276,8 +288,8 @@ export async function runMeshPeersCommand(context: ScoutCommandContext, args: st
   if (args.length > 0) {
     throw new ScoutCliError(`unexpected arguments for mesh peers: ${args.join(" ")}`);
   }
-  const peers = await listMeshTrustedPeers(resolveScoutBrokerUrl());
-  context.output.writeValue(peers, renderMeshPeers);
+  const { peers, held } = await readMeshTrustedPeers(resolveScoutBrokerUrl());
+  context.output.writeValue([...peers, ...held], renderMeshPeers);
 }
 
 export async function runMeshGrantCommand(context: ScoutCommandContext, args: string[]): Promise<void> {
@@ -297,25 +309,51 @@ export async function runMeshRevokeCommand(context: ScoutCommandContext, args: s
   }
   const options = parseMeshRevokeArgs(args);
   const brokerUrl = resolveScoutBrokerUrl();
+  // A key on hold can be revoked as well as an active one.
+  const keyId = await resolveMeshKeyId(options, async () => {
+    const { peers, held } = await readMeshTrustedPeers(brokerUrl);
+    return [...peers, ...held];
+  }, "trusted peer");
 
-  let keyId = options.keyId;
-  if (!keyId && options.fingerprint) {
-    // Fingerprints are display-only; resolve to the canonical key ID via the
-    // local peer list before revoking.
-    const peers = await listMeshTrustedPeers(brokerUrl);
-    const matches = peers.filter((peer) => peer.fingerprint.toLowerCase() === options.fingerprint);
-    if (matches.length !== 1) {
-      throw new ScoutCliError(
-        matches.length === 0
-          ? `no trusted peer with fingerprint ${options.fingerprint}`
-          : `fingerprint ${options.fingerprint} is ambiguous; use the full key ID`,
-      );
-    }
-    keyId = matches[0]!.keyId;
+  await revokeMeshTrustedPeer(brokerUrl, keyId);
+  context.output.writeValue({ keyId, state: "revoked" }, () => renderMeshPeerRevoked(keyId));
+}
+
+export async function runMeshRestoreCommand(context: ScoutCommandContext, args: string[]): Promise<void> {
+  if (args.some((arg) => HELP_FLAGS.has(arg))) {
+    context.output.writeText(MESH_TRUST_HELP);
+    return;
   }
+  const options = parseMeshRestoreArgs(args);
+  const brokerUrl = resolveScoutBrokerUrl();
+  const keyId = await resolveMeshKeyId(
+    options,
+    async () => (await readMeshTrustedPeers(brokerUrl)).held,
+    "key on hold",
+  );
 
-  await revokeMeshTrustedPeer(brokerUrl, keyId!);
-  context.output.writeValue({ keyId, state: "revoked" }, () => renderMeshPeerRevoked(keyId!));
+  await restoreMeshTrustedPeer(brokerUrl, keyId);
+  context.output.writeValue({ keyId, state: "restored" }, () => renderMeshPeerRestored(keyId));
+}
+
+/** Fingerprints are display-only; resolve one to the canonical key ID from the given records. */
+async function resolveMeshKeyId(
+  options: MeshRevokeOptions,
+  records: () => Promise<Array<{ keyId: string; fingerprint: string }>>,
+  noun: string,
+): Promise<string> {
+  if (options.keyId) {
+    return options.keyId;
+  }
+  const matches = (await records()).filter((peer) => peer.fingerprint.toLowerCase() === options.fingerprint);
+  if (matches.length !== 1) {
+    throw new ScoutCliError(
+      matches.length === 0
+        ? `no ${noun} with fingerprint ${options.fingerprint}`
+        : `fingerprint ${options.fingerprint} is ambiguous; use the full key ID`,
+    );
+  }
+  return matches[0]!.keyId;
 }
 
 async function promptSasApproval(question: string): Promise<boolean> {

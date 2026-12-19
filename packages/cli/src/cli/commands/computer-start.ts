@@ -30,6 +30,8 @@ export type ComputerStartDependencies = {
   launchBundle: (bundlePath: string) => Promise<void>;
   sleep: (ms: number) => Promise<void>;
   now: () => number;
+  /** Set when `scout computer start --on <host>` targets a remote mesh host. */
+  remoteHost?: string;
 };
 
 export type ComputerBundleResolution =
@@ -165,6 +167,8 @@ export async function runComputerStartCommand(
     return;
   }
   const { wait, timeoutMs } = parsed;
+  const { remoteHost, ...localOverrides } = overrides;
+  const hasLocalOverrides = Object.keys(localOverrides).length > 0;
   const deps: ComputerStartDependencies = {
     platform: process.platform,
     isDirectory: defaultIsDirectory,
@@ -173,10 +177,11 @@ export async function runComputerStartCommand(
     launchBundle: defaultLaunchBundle,
     sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
     now: () => Date.now(),
-    ...overrides,
+    ...localOverrides,
+    ...(remoteHost ? { remoteHost } : {}),
   };
 
-  if (deps.platform !== "darwin") {
+  if (!remoteHost && deps.platform !== "darwin") {
     throw new ScoutCliError("Scout Computer requires macOS. For web browsing on this host, use `scout browser open <url> --direct --mode managed`.");
   }
 
@@ -193,8 +198,8 @@ export async function runComputerStartCommand(
     return;
   }
 
-  // Prefer the runtime's policy-enforced `/v1/host-agent/computer/start` route when available.
-  if (typeof client.start === "function" && Object.keys(overrides).length === 0) {
+  // Prefer the runtime's policy-enforced `/v1/host-agent/computer/start` (or remote RPC) route when available.
+  if (typeof client.start === "function" && (!hasLocalOverrides || remoteHost)) {
     const runtimeStart = await client.start({
       wait,
       timeoutMs,
@@ -221,13 +226,14 @@ export async function runComputerStartCommand(
         );
         return;
       }
-      if (code === "computer_policy_denied") {
-        throw new ScoutCliError(runtimeStart.error ?? "Starting Scout Computer is denied by policy (computer_policy_denied).");
+      if (remoteHost || code === "computer_policy_denied" || code === "host_agent_not_installed" || code === "host_agent_starting") {
+        throw new ScoutCliError(runtimeStart.error ?? `Scout Computer could not be started${remoteHost ? ` on ${remoteHost}` : ""}.`);
       }
-      if (code === "host_agent_not_installed" || code === "host_agent_starting") {
-        throw new ScoutCliError(runtimeStart.error ?? "Scout Computer could not be started.");
-      }
+    } else if (remoteHost) {
+      throw new ScoutCliError(`Scout Computer could not be started on ${remoteHost}: runtime did not answer.`);
     }
+  } else if (remoteHost) {
+    throw new ScoutCliError(`Scout Computer could not be started on ${remoteHost}: start is unsupported by this client.`);
   }
 
   const resolved = await resolveScoutComputerBundle(context.env, deps);

@@ -72,7 +72,7 @@ export type BrokerCommandServiceDeps = {
     options?: { enqueueProjection?: boolean },
   ) => Promise<{ deliveries: DeliveryIntent[]; entries: BrokerJournalEntry[] }>;
   applyProjectedEntries: (entries: BrokerJournalEntry[]) => Promise<void>;
-  reconcileStaleLocalDeliveries: () => Promise<void>;
+  reconcileStaleLocalDeliveries: (messageId: string) => Promise<void>;
   acceptAndDispatchInvocation: (
     invocation: Extract<ControlCommand, { kind: "agent.invoke" }>["invocation"],
     options: { includeOk: true; logAccepted: true },
@@ -231,7 +231,7 @@ export class BrokerCommandService {
     });
     const mesh = await this.deps.mesh.forwardPeerBrokerDeliveries(message, deliveries);
     await this.deps.applyProjectedEntries(entries);
-    await this.deps.reconcileStaleLocalDeliveries();
+    await this.deps.reconcileStaleLocalDeliveries(message.id);
     this.deps.log?.(
       `[openscout-runtime] message ${message.id} posted by ${message.actorId} to ${message.conversationId} with ${deliveries.length} deliveries`,
     );

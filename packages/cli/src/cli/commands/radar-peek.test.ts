@@ -338,6 +338,10 @@ describe("scout radar and scout peek commands", () => {
     const rendered = renderObservedSessionBrief(brief);
     const lines = rendered.split("\n");
     expect(lines.length).toBeLessThanOrEqual(20);
+    expect(rendered).not.toContain("more:");
+    const local = renderObservedSessionBrief(brief, { transcriptHint: true });
+    expect(local.split("\n").length).toBeLessThanOrEqual(20);
+    expect(local.split("\n").at(-1)).toBe("more:     scout tail --session sess-alpha --transcripts --once");
     expect(rendered).toContain("session:  node-1/codex/sess-alpha (tlm) — Milestone sweep");
     expect(rendered).toContain("state:    working · 5s · tool bash · head+tail window");
     expect(rendered).toContain("repo:     scout@feat/live-session-briefs (abc1234) [+2] · 3 dirty");

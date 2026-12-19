@@ -51,6 +51,27 @@ test("postMeshPeerJson uses the broker-scoped authenticated peer client", async 
   }]);
 });
 
+test("postMeshPeerJson propagates custom timeoutMs as responseTimeoutMs", async () => {
+  let seenResponseTimeoutMs: number | undefined;
+  const peerFetch = async (
+    _baseUrl: string,
+    _path: string,
+    init?: RequestInit & { responseTimeoutMs?: number },
+  ): Promise<Response> => {
+    seenResponseTimeoutMs = init?.responseTimeoutMs;
+    return Response.json({ ok: true });
+  };
+
+  await expect(postMeshPeerJson(
+    "https://peer.tailnet.example:43110",
+    "/v1/mesh/sessions/start",
+    { workspace: "new_worktree" },
+    peerFetch,
+    { timeoutMs: 30_000 },
+  )).resolves.toEqual({ ok: true });
+  expect(seenResponseTimeoutMs).toBe(30_000);
+});
+
 function node(input: Partial<NodeDefinition> = {}): NodeDefinition {
   return {
     id: "node-local",

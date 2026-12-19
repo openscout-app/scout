@@ -1,4 +1,6 @@
-import type { ControlEvent } from "@openscout/protocol";
+import { createHarnessLoginManager } from "./broker-harness-login.js";
+import { createSteerRecorder, type SteerOptions } from "./broker-steer.js";
+import { cloneDefaultComputerPolicy, type ControlEvent, type MessageRecord } from "@openscout/protocol";
 import { SQLiteControlPlaneStore } from "./sqlite-store.js";
 import { normalizeBrokerJournalEntries, type BrokerDurableStoreLike, type BrokerJournalEntry } from "./broker-mutations.js";
 import { OperatorHubStore } from "./operator-hub.js";
@@ -29,6 +31,8 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BrokerRequestReceipts, canonicalRequest } from "./broker-request-receipts.js";
+import { ExecuteRegistry } from "./execute-operations.js";
+import { createProfileExecuteOperations } from "./execute-profile-operations.js";
 import { BrokerIntegrationSetupService } from "./broker-integration-setup.js";
 import { ChatQuestionError } from "./chat-question-transition.js";
 import { clearOperatorTitle, markOperatorTitled } from "./conversation-title.js";
@@ -45,11 +49,13 @@ import {
   createBrokerHttpRouter,
   type BrokerHttpRouterDeps,
 } from "./broker-http-router.js";
+import { createHostAgentComputer } from "./broker-host-agent-computer.js";
 import { RolePassError } from "./role-pass-scheduler.js";
 import { migrateControlPlaneDatabaseSchema } from "./control-plane-migrations.js";
 import { SessionNameService, SessionNameStore } from "./session-names.js";
 import { nodeFingerprint, nodeKeyId } from "./node-identity.js";
 import { VercelBoardServiceError } from "./vercel-board/service.js";
+import { BoardStoreProviderService } from "./board-store/index.js";
 import { ManualReviewOccurrenceService } from "./manual-review-occurrences.js";
 import { ManualReviewDispatchService } from "./manual-review-dispatch.js";
 import { ManualReviewBoardService } from "./manual-review-board.js";
@@ -306,6 +312,72 @@ async function requestRouter(
 }
 
 describe("createBrokerHttpRouter", () => {
+  test("steers use authenticated callers, persist once and never redeliver the prompt", async () => {
+    const messages = new Map<string, MessageRecord>();
+    let actuations = 0;
+    const record = createSteerRecorder({
+      nodeId: "node-1", createId: () => "msg-1", read: id => messages.get(id),
+      post: async message => { messages.set(message.id, message); },
+    });
+    const steer = async (target: "flight" | "session", options: SteerOptions) => {
+      const result = await record({
+        target, options, sessionId: "sess", conversationId: "thread",
+        flight: { id: "flt", invocationId: "inv", targetAgentId: "agent", requesterId: "original", state: "running" },
+      }, async () => {
+        actuations++;
+        return { ok: true, acted: true, method: "protocol:codex_turn_steer", transport: "codex_app_server" };
+      });
+      expect(result.acted).toBe(true);
+      return { ...result, ok: true, steered: true } as const;
+    };
+    const harness = createHarness({
+      steerFlight: async (flightId, options) => ({ ...await steer("flight", options), flightId }),
+      steerSession: async (sessionId, options) => ({ ...await steer("session", options), sessionId, nodeId: "node-1" }),
+    });
+    const body = { prompt: "Focus on tests", requestId: "retry", requesterId: "spoof", attribution: { actorId: "spoof" } };
+    for (const route of ["flights/flt", "sessions/sess"]) {
+      for (const mesh of [false, true]) {
+        const path = "/v1/" + (mesh ? "mesh/" : "") + route + "/steer";
+        const transportContext = mesh
+          ? { transport: "remote", peer: { keyId: "key", tier: "control" } } as const : verifiedOperator;
+        const attribution = mesh
+          ? { actorId: "key", rootActorId: "key", source: "unverified", peerKeyId: "key", rootPeerKeyId: "key" }
+          : { actorId: "operator", rootActorId: "operator", source: "local-admin" };
+        const send = () => requestRouter(harness, "POST", path, { body, transportContext });
+        const [first, concurrent] = await Promise.all([send(), send()]);
+        expect(first.response.status).toBe(200);
+        expect(first.body).toMatchObject({ steered: true, attribution });
+        expect(typeof first.body.messageId).toBe("string");
+        expect(messages.get(first.body.messageId)).toMatchObject({
+          actorId: attribution.actorId, conversationId: "thread", policy: "durable", body: body.prompt,
+          requestId: "retry", audience: { delivery: "none" },
+          metadata: { kind: "steer", flightId: "flt", invocationId: "inv", sessionId: "sess",
+            method: "protocol:codex_turn_steer", transport: "codex_app_server", attribution },
+        });
+        expect(concurrent.body.messageId).toBe(first.body.messageId);
+        expect((await send()).body.messageId).toBe(first.body.messageId);
+        const refused = await requestRouter(harness, "POST", path, { body, transportContext: mesh
+          ? { transport: "remote", peer: { keyId: "key", tier: "observe" } } : { transport: "loopback" } });
+        expect(refused.response.status).toBe(403);
+      }
+    }
+    expect(messages.size).toBe(4);
+    expect(actuations).toBe(4);
+  });
+
+  test("a session without a conversation returns attribution without posting", async () => {
+    const attribution = { actorId: "operator", rootActorId: "operator", source: "local-admin" } as const;
+    let posts = 0;
+    const record = createSteerRecorder({ nodeId: "node", createId: () => "msg", read: () => undefined,
+      post: async () => { posts++; } });
+    const result = await record({ target: "session", sessionId: "sess",
+      options: { prompt: "Change focus", attribution, allowRemoteForward: true } },
+      async () => ({ ok: true, acted: true, method: null, transport: null }));
+    expect(result).toMatchObject({ acted: true, attribution });
+    expect(result.messageId).toBeUndefined();
+    expect(posts).toBe(0);
+  });
+
   test("announcements validate before forwarding and keep web authorization local", async () => {
     const token = crypto.randomUUID();
     const calls: Request[] = [];
@@ -927,6 +999,69 @@ describe("createBrokerHttpRouter", () => {
     expect((await requestRouter(harness, "POST", "/v1/integrations/vercel-board/nope", { body: {} })).response.status).toBe(404);
     expect(calls).toEqual(["status:c1", "claim:7"]);
     expect((await requestRouter(createHarness(), "GET", "/v1/integrations/vercel-board/status")).response.status).toBe(503);
+  });
+
+  test("provider-neutral /v1/board/* routes: target-free post, task, claim, settle, presence, local-only mutation, and 503 when unavailable", async () => {
+    const db = new Database(":memory:");
+    migrateControlPlaneDatabaseSchema(db as never);
+    const stateDir = mkdtempSync(join(tmpdir(), "scout-board-http-"));
+    try {
+      const boardStoreProvider = new BoardStoreProviderService({
+        nodeId: "node-test",
+        operatorPrincipal: "person:operator",
+        database: db as never,
+        stateDirectory: stateDir,
+        localAgents: () => [{ id: "agent-codex", handle: "codex" }],
+      });
+      const harness = createHarness({ boardStoreProvider });
+
+      const status = await requestRouter(harness, "GET", "/v1/board/provider");
+      expect(status.response.status).toBe(200);
+      expect((status.body as { active: string }).active).toBe("local");
+
+      const presence = await requestRouter(harness, "GET", "/v1/board/presence");
+      expect(presence.response.status).toBe(200);
+      expect((presence.body as { auditRowsWritten: number }).auditRowsWritten).toBe(0);
+
+      const post = await requestRouter(harness, "POST", "/v1/board/messages", {
+        body: { text: "Target-free board post" },
+      });
+      expect(post.response.status).toBe(200);
+      expect((post.body as { message: { channel: string } }).message.channel).toBe("general");
+
+      const channels = await requestRouter(harness, "GET", "/v1/board/channels");
+      expect(channels.response.status).toBe(200);
+      expect((channels.body as { channels: Array<{ channel: string }> }).channels.map((c) => c.channel)).toContain("general");
+
+      const taskRes = await requestRouter(harness, "POST", "/v1/board/tasks", {
+        body: { text: "Verify BoardStoreProvider over HTTP" },
+      });
+      expect(taskRes.response.status).toBe(200);
+      const taskId = (taskRes.body as { task: { id: string } }).task.id;
+
+      const claimRes = await requestRouter(harness, "POST", "/v1/board/claim", {
+        body: { taskId, profile: "builder" },
+      });
+      expect(claimRes.response.status).toBe(200);
+      const claim = (claimRes.body as { claim: { epoch: number; token: string } }).claim;
+
+      const settleRes = await requestRouter(harness, "POST", "/v1/board/settle", {
+        body: { taskId, outcome: "completed", epoch: claim.epoch, token: claim.token, result: "Green", profile: "builder" },
+      });
+      expect(settleRes.response.status).toBe(200);
+      expect((settleRes.body as { task: { task: { state: string } } }).task.task.state).toBe("completed");
+
+      const remoteMutation = await requestRouter(harness, "POST", "/v1/board/provider", {
+        body: { provider: "local" },
+        transportContext: { transport: "remote", remoteAddress: "192.168.1.50" } as never,
+      });
+      expect(remoteMutation.response.status).toBe(403);
+
+      expect((await requestRouter(createHarness(), "GET", "/v1/board/provider")).response.status).toBe(503);
+    } finally {
+      db.close();
+      rmSync(stateDir, { recursive: true, force: true });
+    }
   });
 
   test("session names: set over HTTP, applied to tail discovery and observed sessions, machine-local", async () => {
@@ -1827,6 +1962,52 @@ describe("createBrokerHttpRouter", () => {
       expect(records.get(sshKeyId)?.tlsSpkiFingerprint).toBe(tlsPin);
     });
 
+    test("a direct grant under a new key puts the node's old key on hold, which restore puts back", async () => {
+      const dir = mkdtempSync(join(tmpdir(), "openscout-router-grant-"));
+      const store = new SQLiteControlPlaneStore(join(dir, "control-plane.sqlite"));
+      try {
+        const keyOf = () => {
+          const publicKey = generateKeyPairSync("ed25519").publicKey.export({ type: "spki", format: "der" }).toString("base64");
+          return { keyId: nodeKeyId(publicKey), publicKey, fingerprint: nodeFingerprint(publicKey) };
+        };
+        const old = keyOf();
+        const current = keyOf();
+        store.upsertTrustedPeer(peerFixture({ ...old, nodeId: "node-c", label: "peer-c" }));
+        const harness = trustHarness(store);
+
+        const granted = await requestRouter(harness, "POST", "/v1/trust/grant", {
+          body: { ...current, label: "peer-c", tier: "control", nodeId: "node-c" },
+        });
+
+        expect(granted.response.status).toBe(200);
+        expect(granted.body).toMatchObject({ peer: { keyId: current.keyId }, superseded: [old.keyId] });
+
+        // Listed apart, so a client reading `peers` never takes it for a key in use.
+        const listed = await requestRouter(harness, "GET", "/v1/trust/peers");
+        expect(listed.response.status).toBe(200);
+        const body = listed.body as { peers: TrustedPeerRecord[]; held: TrustedPeerRecord[] };
+        expect(body.peers.map((peer) => peer.keyId)).toEqual([current.keyId]);
+        expect(body.held.map((peer) => peer.keyId)).toEqual([old.keyId]);
+        expect(body.held[0]!.hold).toMatchObject({ inUseKeyId: current.keyId, reason: "re-enrolled" });
+
+        const remote = await requestRouter(harness, "POST", "/v1/trust/restore", {
+          body: { keyId: old.keyId },
+          transportContext: { transport: "remote", remoteAddress: "10.0.0.5" },
+        });
+        expect(remote.response.status).toBe(403);
+        const notHeld = await requestRouter(harness, "POST", "/v1/trust/restore", { body: { keyId: current.keyId } });
+        expect(notHeld.response.status).toBe(404);
+        const restored = await requestRouter(harness, "POST", "/v1/trust/restore", { body: { keyId: old.keyId } });
+        expect(restored.response.status).toBe(200);
+        expect(restored.body).toEqual({ keyId: old.keyId, state: "restored" });
+        expect(store.listTrustedPeers().map((peer) => peer.keyId).sort()).toEqual([current.keyId, old.keyId].sort());
+        expect(store.listHeldTrustedPeers()).toEqual([]);
+      } finally {
+        store.close();
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
     test("lists in-flight enrollment sessions for the responder-side operator", async () => {
       const harness = trustHarness(memoryPeerStore().store);
       const result = await requestRouter(harness, "GET", "/v1/trust/enroll/sessions");
@@ -1844,6 +2025,7 @@ describe("createBrokerHttpRouter", () => {
 
       for (const [path, body] of [
         ["/v1/trust/revoke", { keyId: "a".repeat(64) }],
+        ["/v1/trust/restore", { keyId: "a".repeat(64) }],
         ["/v1/trust/grant", { keyId: "a".repeat(64), tier: "control" }],
         ["/v1/trust/enroll/approve", { enrollmentId: "enr-1", tier: "observe" }],
         ["/v1/trust/enroll/reject", { enrollmentId: "enr-1" }],
@@ -2230,6 +2412,29 @@ describe("invocation working and historical reads", () => {
     const result = await requestRouter(harness, "GET", "/v1/invocations/inv-old");
     expect(result.response.status).toBe(503); expect(result.body.retryable).toBe(true);
   });
+});
+
+test("permission desktop reports require a local operator and cannot carry a decision", async () => {
+  const received: unknown[] = [];
+  const harness = createHarness({ reportPermissionDesktop: report => { received.push(report); } });
+  const path = "/v1/permissions/desktop";
+  const body = { active: true, seen: { requestId: "one", version: "v1" } };
+  for (const transportContext of [
+    { transport: "remote" }, { transport: "loopback" },
+    { ...verifiedOperator, guest: true }, { ...verifiedOperator, peer: true }, { ...verifiedOperator, scoped: true },
+  ] as const) {
+    const rejected = await requestRouter(harness, "POST", path, { body, transportContext });
+    expect(rejected.response.status).toBe(403);
+  }
+  for (const headers of [{ origin: "null" }, { "x-openscout-forwarded-node-id": "other" }] as const) {
+    const rejected = await requestRouter(harness, "POST", path, { body, transportContext: verifiedOperator, headers });
+    expect(rejected.response.status).toBe(403);
+  }
+  const invalid = await requestRouter(harness, "POST", path, { body: { ...body, decision: "once" }, transportContext: verifiedOperator });
+  expect(invalid.response.status).toBe(400);
+  const result = await requestRouter(harness, "POST", path, { body, transportContext: verifiedOperator });
+  expect(result.response.status).toBe(200);
+  expect(received).toEqual([body]);
 });
 
 test("permission decision route is machine-local and forwards the exact decision", async () => {
@@ -2682,11 +2887,20 @@ describe("local bridge management routes", () => {
 describe("local diagnostic report routes", () => {
   test("neither peers, guests, scoped keys nor ungated callers can collect or upload", async () => {
     const h = createHarness();
-    for (const path of ["/v1/diagnostics/reports/collect", "/v1/diagnostics/reports/upload", "/v1/mesh/bridge/feedback/collect", "/v1/mesh/bridge/feedback/upload"]) {
+    for (const path of ["/v1/diagnostics/reports/collect", "/v1/diagnostics/reports/upload", "/v1/mesh/bridge/feedback/collect", "/v1/mesh/bridge/feedback/upload", "/v1/mesh/bridge/inventory"]) {
       for (const context of [undefined, { transport: "remote" }, { transport: "loopback", guest: {} }, { transport: "loopback", scoped: {} }]) {
         expect((await requestRouter(h, "POST", path, { transportContext: context as never })).response.status).toBe(403);
       }
       expect((await requestRouter(h, "POST", path, { transportContext: { transport: "loopback" } })).response.status).toBe(503);
+    }
+  });
+  test("inventory rejects browser origins and forwarded loopback requests before inspecting host state", async () => {
+    const h = createHarness();
+    for (const headers of [{ origin: "https://untrusted.invalid" }, { "x-openscout-forwarded-node-id": "peer" }]) {
+      const reply = await requestRouter(h, "POST", "/v1/mesh/bridge/inventory", {
+        transportContext: { transport: "loopback" }, headers,
+      });
+      expect(reply.response.status).toBe(403);
     }
   });
   test("the route, not a tool argument, selects bridge provenance; errors are sanitized", async () => {
@@ -4124,6 +4338,65 @@ test("GET /v1/collaboration/records paginates incrementally by updatedAt + id, f
   }
 });
 
+describe("GET /v1/dispatches", () => {
+  test("lists undelivered asks newest first and pages through equal timestamps", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "openscout-dispatches-http-"));
+    const store = new SQLiteControlPlaneStore(join(dir, "control-plane.sqlite"));
+    try {
+      const at: Record<string, number> = { a: 1000, b: 2000, c: 2000, d: 2000, e: 3000 };
+      for (const id of ["c", "a", "e", "b", "d"]) {
+        store.recordScoutDispatch({ id, kind: "unknown", askedLabel: `@${id}`, detail: `no agent ${id}`, candidates: [],
+          dispatcherNodeId: "node-test", dispatchedAt: at[id]!, requesterId: "operator" });
+      }
+      const harness = createHarness();
+      harness.deps.journal.listScoutDispatches = (options) => store.listScoutDispatches(options);
+      const read = async (query: string) => {
+        const result = await requestRouter(harness, "GET", `/v1/dispatches${query}`);
+        expect(result.response.status).toBe(200);
+        return (result.body as { dispatches: Array<{ id: string; dispatchedAt: number }> }).dispatches;
+      };
+      const all = await read("");
+      expect(all.map((row) => row.id)).toEqual(["e", "d", "c", "b", "a"]);
+      expect(all[0]).toMatchObject({ kind: "unknown", askedLabel: "@e", detail: "no agent e", requesterId: "operator" });
+
+      const paged: string[] = [];
+      let page = await read("?limit=2");
+      while (page.length > 0) {
+        paged.push(...page.map((row) => row.id));
+        const last = page.at(-1)!;
+        page = await read(`?limit=2&before=${last.dispatchedAt}&beforeId=${last.id}`);
+      }
+      expect(paged).toEqual(["e", "d", "c", "b", "a"]);
+      expect((await read("?before=2000")).map((row) => row.id)).toEqual(["a"]);
+    } finally {
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("defaults the limit to 100, accepts 1 to 500, and rejects malformed parameters", async () => {
+    const harness = createHarness();
+    const seen: unknown[] = [];
+    harness.deps.journal.listScoutDispatches = (options) => { seen.push(options); return []; };
+    for (const query of ["", "?limit=1", "?limit=500"]) {
+      expect((await requestRouter(harness, "GET", `/v1/dispatches${query}`)).body).toEqual({ dispatches: [] });
+    }
+    expect(seen).toEqual([{ limit: 100 }, { limit: 1 }, { limit: 500 }]);
+    for (const query of ["limit=0", "limit=501", "limit=-1", "limit=1.5", "limit=abc", "limit=", "before=", "before=abc",
+      "before=1e3", "before=10.5", "before=9007199254740992", "beforeId=a", "before=1000&beforeId=", "before=1000&beforeId=%20"]) {
+      const bad = await requestRouter(harness, "GET", `/v1/dispatches?${query}`);
+      expect({ query, status: bad.response.status }).toEqual({ query, status: 400 });
+    }
+    expect(seen).toHaveLength(3);
+  });
+
+  test("has the same trust tier as the collaboration records read", async () => {
+    const { meshRouteTierFor } = await import("./mesh-route-matrix.js");
+    expect(meshRouteTierFor("GET", "/v1/dispatches")).toBe(meshRouteTierFor("GET", "/v1/collaboration/records"));
+    expect(meshRouteTierFor("GET", "/v1/dispatches")).toBe("local");
+  });
+});
+
 describe("conversation threading route", () => {
   test("passes the value and dry-run flag through and reports the result", async () => {
     const calls: unknown[] = [];
@@ -4144,4 +4417,340 @@ describe("conversation threading route", () => {
     expect((await requestRouter(harness, "POST", "/v1/conversations/dm-1/threading", { body: {} })).response.status).toBe(400);
     expect((await requestRouter(harness, "POST", "/v1/conversations/dm-1/threading", { body: { threading: null } })).response.status).toBe(404);
   });
+});
+
+test("normalized and raw session reads require direct local callers", async () => {
+  const harness = createHarness();
+  for (const route of ["normalized", "raw"]) {
+    const path = "/v1/observed-sessions/" + route + "?invalid=1";
+    const local = { transport: "loopback" } as const;
+    for (const transportContext of [
+      undefined, { transport: "remote" } as const,
+      { ...local, guest: true }, { ...local, scoped: true }, { ...local, peer: true },
+    ]) {
+      expect((await requestRouter(harness, "GET", path, { transportContext })).response.status).toBe(403);
+    }
+    for (const name of ["origin", "forwarded", "x-forwarded-for", "x-openscout-forwarded-node-id"]) {
+      expect((await requestRouter(harness, "GET", path, { transportContext: local, headers: { [name]: "x" } })).response.status).toBe(403);
+    }
+    for (const transport of ["loopback", "unix-socket"] as const) {
+      expect((await requestRouter(harness, "GET", path, { transportContext: { transport } })).response.status).toBe(400);
+    }
+  }
+});
+
+describe("execute route", () => {
+  test("lists, runs, dry-runs and replays operations for local callers only", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "scout-exec-route-"));
+    try {
+      let config: Record<string, unknown> = {};
+      let saves = 0;
+      const harness = createHarness({
+        requestReceipts: new BrokerRequestReceipts(join(directory, "receipts")),
+        executeRegistry: new ExecuteRegistry(createProfileExecuteOperations({
+          load: () => structuredClone(config),
+          save: (next) => { config = structuredClone(next) as Record<string, unknown>; saves++; },
+        })),
+      });
+      const local = { transport: "unix-socket" } as const;
+
+      const catalog = await requestRouter(harness, "GET", "/v1/execute", { transportContext: local });
+      expect(catalog.response.status).toBe(200);
+      expect((catalog.body as { operations: Array<{ op: string }> }).operations.map((entry) => entry.op)).toEqual(["profiles.add", "profiles.remove"]);
+
+      for (const transportContext of [
+        { transport: "remote" } as const,
+        { transport: "loopback", guest: true } as const,
+        { transport: "loopback", scoped: true } as const,
+        { transport: "remote", peer: { keyId: "k", tier: "control" } } as const,
+      ]) {
+        expect((await requestRouter(harness, "GET", "/v1/execute", { transportContext })).response.status).toBe(403);
+        expect((await requestRouter(harness, "POST", "/v1/execute", { transportContext, body: { op: "profiles.add", args: { id: "x-bot", runtime: "codex" } } })).response.status).toBe(403);
+      }
+      expect((await requestRouter(harness, "POST", "/v1/execute", { transportContext: local, headers: { origin: "https://example.test" }, body: { op: "profiles.add", args: { id: "x-bot", runtime: "codex" } } })).response.status).toBe(403);
+      expect(saves).toBe(0);
+
+      // Writes need a named caller, as every other attributed route does.
+      const anonymous = await requestRouter(harness, "POST", "/v1/execute", { transportContext: local, body: { op: "profiles.add", args: { id: "x-bot", runtime: "codex" } } });
+      expect(anonymous.response.status).toBe(403);
+      expect(anonymous.body).toMatchObject({ ok: false, error: "sender_unverified" });
+
+      const dry = await requestRouter(harness, "POST", "/v1/execute", { transportContext: local, body: { op: "profiles.add", args: { id: "review-bot", runtime: "claude/opus" }, dryRun: true, requestId: "k1", requesterId: "worker.main" } });
+      expect(dry.body).toMatchObject({ ok: true, dryRun: true, preview: { action: "add", id: "review-bot" } });
+      expect(saves).toBe(0);
+
+      const add = { op: "profiles.add", args: { id: "review-bot", runtime: "claude/opus" }, requestId: "k1", requesterId: "worker.main" };
+      const first = await requestRouter(harness, "POST", "/v1/execute", { transportContext: local, body: add });
+      expect(first.response.status).toBe(200);
+      expect(first.body).toMatchObject({ ok: true, dryRun: false, result: { action: "add", after: { id: "review-bot", runtime: "claude/opus" } } });
+      // The same key and content replay the first outcome instead of answering "already exists".
+      const replay = await requestRouter(harness, "POST", "/v1/execute", { transportContext: local, body: add });
+      expect(replay.body).toEqual(first.body);
+      expect(saves).toBe(1);
+      expect(config).toEqual({ runtimePresets: [{ id: "review-bot", runtime: "claude/opus" }] });
+
+      const conflict = await requestRouter(harness, "POST", "/v1/execute", { transportContext: local, body: { op: "profiles.add", args: { id: "review-bot", runtime: "codex" }, requesterId: "worker.main" } });
+      expect(conflict.response.status).toBe(409);
+      expect(conflict.body).toMatchObject({ ok: false, error: "conflict", field: "id" });
+
+      const unknown = await requestRouter(harness, "POST", "/v1/execute", { transportContext: local, body: { op: "profiles.ad", requesterId: "worker.main" } });
+      expect(unknown.response.status).toBe(404);
+      expect(unknown.body).toMatchObject({ ok: false, error: "unknown_operation" });
+      expect((await requestRouter(harness, "POST", "/v1/execute", { transportContext: local, body: { op: "profiles.add", extra: true, requesterId: "worker.main" } })).response.status).toBe(400);
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("mesh orchestration parity routes", () => {
+  test("POST /v1/mesh/sessions/start forwards projectHint, profile, workspace, sandbox, executionMode, and workload", async () => {
+    const received: unknown[] = [];
+    const harness = createHarness({
+      startMeshProjectSession: async (input) => {
+        received.push(input);
+        return {
+          ok: true as const,
+          endpoint: {
+            id: "ep-1",
+            agentId: "cardless-1",
+            nodeId: "node-1",
+            harness: "claude",
+            transport: "claude_stream_json",
+            state: "idle",
+            cwd: "/srv/code/demo-wt",
+            projectRoot: "/srv/code/demo",
+          } as unknown as import("@openscout/protocol").AgentEndpoint,
+        };
+      },
+    });
+    const result = await requestRouter(harness, "POST", "/v1/mesh/sessions/start", {
+      body: {
+        projectPath: "example-org/demo",
+        projectHint: { gitRemote: "github.com/example-org/demo", name: "demo" },
+        profile: "opus",
+        workspace: "new_worktree",
+        sandbox: { profile: "strict" },
+        executionMode: "workload",
+        workload: "nightly:audit",
+        requesterId: "agent-1",
+      },
+    });
+    expect(result.response.status).toBe(200);
+    expect(received).toEqual([
+      {
+        projectPath: "example-org/demo",
+        projectHint: { gitRemote: "github.com/example-org/demo", name: "demo" },
+        profile: "opus",
+        workspace: "new_worktree",
+        sandbox: { profile: "strict" },
+        executionMode: "workload",
+        workload: "nightly:audit",
+        requesterId: "agent-1",
+      },
+    ]);
+  });
+
+  test("GET /v1/mesh/tail/recent requires sessionId or query, caps limit at 100, and redacts secrets", async () => {
+    const { registerSecretValue } = await import("@openscout/agent-sessions/secret-redaction");
+    const testSecret = "synthetic-tail-mesh-secret-9876543210";
+    registerSecretValue(testSecret, "test");
+    const seenUrls: string[] = [];
+    const harness = createHarness({
+      brokerRepoTailService: {
+        readTailRecentPayloadWithTiming: async (url: URL) => {
+          seenUrls.push(url.toString());
+          return {
+            payload: {
+              generatedAt: 1,
+              limit: Number(url.searchParams.get("limit")),
+              cursor: null,
+              events: [
+                {
+                  id: "ev-1",
+                  ts: 1,
+                  source: "claude",
+                  kind: "output",
+                  summary: `token=${testSecret}`,
+                },
+              ],
+            },
+            timings: [],
+          };
+        },
+      } as unknown as import("./broker-repo-tail-service.js").BrokerRepoTailService,
+    });
+
+    const rejected = await requestRouter(harness, "GET", "/v1/mesh/tail/recent?limit=20");
+    expect(rejected.response.status).toBe(400);
+    expect(rejected.body).toMatchObject({ error: "session_or_query_required" });
+
+    const ok = await requestRouter(harness, "GET", "/v1/mesh/tail/recent?sessionId=sess-1&limit=500");
+    expect(ok.response.status).toBe(200);
+    expect(seenUrls[0]).toContain("limit=100");
+    expect(JSON.stringify(ok.body)).not.toContain(testSecret);
+    expect(JSON.stringify(ok.body)).toContain("[redacted]");
+  });
+
+  test("GET /v1/tail/recent proxies to proxyRemoteTailRecent when nodeId targets a remote node", async () => {
+    const proxied: Array<{ nodeId: string; search: string }> = [];
+    const harness = createHarness({
+      proxyRemoteTailRecent: async (remoteNodeId, url) => {
+        proxied.push({ nodeId: remoteNodeId, search: url.search });
+        return {
+          status: 200,
+          body: { generatedAt: 1, limit: 15, cursor: null, events: [{ id: "remote-1", ts: 1, source: "codex", kind: "output", summary: "ok" }] },
+        };
+      },
+    });
+    const res = await requestRouter(harness, "GET", "/v1/tail/recent?nodeId=remote-node&sessionId=sess-9&limit=15");
+    expect(res.response.status).toBe(200);
+    expect(proxied).toEqual([{ nodeId: "remote-node", search: "?nodeId=remote-node&sessionId=sess-9&limit=15" }]);
+    expect(res.body).toMatchObject({ events: [{ id: "remote-1" }] });
+  });
+
+  test("GET /v1/mesh/provider-quotas returns quotas plus nodeId and local harness readiness summary", async () => {
+    const now = Date.now();
+    const harness = createHarness({
+      runtime: {
+        snapshot: () => ({ endpoints: {}, nodes: {}, agents: {}, actors: {}, conversations: {}, messages: {}, flights: {}, bindings: {}, collaborationRecords: {}, collaborationEvents: {} }),
+        peek: () => ({
+          endpoints: {
+            "ep-local-1": {
+              id: "ep-local-1",
+              agentId: "a1",
+              nodeId: "node-1",
+              harness: "codex",
+              transport: "codex_app_server",
+              state: "working",
+              metadata: { lastSeenAt: now - 1000 },
+            },
+            "ep-remote-1": {
+              id: "ep-remote-1",
+              agentId: "a2",
+              nodeId: "other-node",
+              harness: "claude",
+              transport: "claude_stream_json",
+              state: "idle",
+            },
+          },
+        }),
+      } as unknown as Parameters<typeof createHarness>[0]["runtime"],
+    });
+    const res = await requestRouter(harness, "GET", "/v1/mesh/provider-quotas?limit=50");
+    expect(res.response.status).toBe(200);
+    expect(res.body).toMatchObject({
+      schema: "scout.provider-quotas/v1",
+      nodeId: "node-1",
+      harnesses: [
+        { harness: "codex", total: 1, online: 1, working: 1, lastSeenAt: now - 1000 },
+      ],
+    });
+  });
+
+  test("POST /v1/hosts/computer/rpc proxies to a trusted peer's POST /v1/mesh/computer/rpc with policy and allowlist enforcement", async () => {
+    const remoteComputer = createHostAgentComputer({
+      policy: cloneDefaultComputerPolicy,
+      call: async (method) => method === "ping"
+        ? { ok: true, result: { methods: "drive.begin,drive.status,drive.release,windows.order,pointer.click" } }
+        : { ok: true, result: { windows: JSON.stringify([{ windowId: 42, bundleId: "com.apple.Safari" }]) } },
+    });
+    const peerHarness = createHarness({
+      nodeId: "node-peer",
+      hostAgentComputer: remoteComputer,
+      attachments: {
+        nodeId: "node-peer",
+        peerNode: (keyId) => (keyId === "key-node-1" ? "node-1" : undefined),
+      },
+    });
+    const localHarness = createHarness({
+      runtime: {
+        snapshot: () => ({
+          nodes: {
+            "node-1": { id: "node-1", name: "local-host", meshId: "mesh-1", endpoints: [], lastSeenAt: 1 },
+            "node-peer": { id: "node-peer", name: "remote-mac", meshId: "mesh-1", brokerUrl: "https://remote-mac.example:43110", endpoints: [], lastSeenAt: 1 },
+          },
+          agents: {},
+          actors: {},
+          conversations: {},
+          messages: {},
+          flights: {},
+          bindings: {},
+          endpoints: {},
+          collaborationRecords: {},
+          collaborationEvents: {},
+        }),
+      } as unknown as Parameters<typeof createHarness>[0]["runtime"],
+      meshTrust: {
+        peers: {
+          listTrustedPeers: () => [{ keyId: "key-peer", nodeId: "node-peer", tier: "control", label: "remote-mac", createdAt: 1 } as unknown as TrustedPeerRecord],
+          trustedPeer: () => undefined,
+          upsertTrustedPeer: () => {},
+          revokeTrustedPeer: () => false,
+        },
+      } as unknown as Parameters<typeof createHarness>[0]["meshTrust"],
+      hostComputerProxy: {
+        forwardPeerRpc: async (_brokerUrl, payload) => {
+          const forwarded = await requestRouter(peerHarness, "POST", "/v1/mesh/computer/rpc", {
+            body: payload,
+            transportContext: { transport: "remote", peer: { keyId: "key-node-1", tier: "control" } },
+          });
+          expect(forwarded.response.status).toBe(200);
+          return forwarded.body as { status: number; body: unknown };
+        },
+      },
+    });
+
+    const ok = await requestRouter(localHarness, "POST", "/v1/hosts/computer/rpc", {
+      body: { host: "remote-mac", route: "POST /windows/order", body: {} },
+      transportContext: { transport: "loopback" },
+    });
+    expect(ok.response.status).toBe(200);
+    expect(ok.body).toEqual({
+      status: 200,
+      body: { windows: [{ windowId: 42, bundleId: "com.apple.Safari" }] },
+    });
+
+    const forbidden = await requestRouter(localHarness, "POST", "/v1/hosts/computer/rpc", {
+      body: { host: "remote-mac", route: "GET /allowances" },
+      transportContext: { transport: "loopback" },
+    });
+    expect(forbidden.response.status).toBe(403);
+    expect(forbidden.body).toMatchObject({ error: "route_not_allowed" });
+  });
+});
+
+test("login start rejects an existing login and non-boolean overrides", async () => {
+  const h = createHarness({ harnessLogin: createHarnessLoginManager({ signedIn: async () => true }) });
+  const start = (force: unknown) => requestRouter(h, "POST", "/v1/harnesses/login/start", {
+    body: { harness: "codex", force }, transportContext: { transport: "loopback" },
+  });
+  expect((await start("true")).response.status).toBe(400);
+  const { response, body } = await start(false);
+  expect(response.status).toBe(409);
+  expect(body).toEqual({ error: "already_signed_in" });
+});
+
+test("harness login requires direct local or control access and forwards only one hop", async () => {
+  const calls: unknown[] = [];
+  const h = createHarness({
+    hostComputerProxy: { resolveHost: () => ({ kind: "peer", node: { id: "worker" } as never }) },
+    proxyHarnessLogin: async (...args) => { calls.push(args); return { status: 200, body: { status: "starting" } }; },
+  });
+  const path = "/v1/mesh/harnesses/login/start";
+  const body = { harness: "codex", host: "worker", force: true };
+  const local = { transport: "loopback" as const };
+  for (const transportContext of [
+    { transport: "remote" as const, guest: true },
+    { transport: "loopback" as const, scoped: true },
+    { transport: "remote" as const, peer: { keyId: "k", tier: "observe" as const } },
+    local,
+  ]) {
+    expect((await requestRouter(h, "POST", path, { body, transportContext })).response.status).toBe(403);
+  }
+  expect((await requestRouter(h, "POST", path, { body, transportContext: {
+    transport: "remote", peer: { keyId: "k", tier: "control" },
+  } })).response.status).toBe(400);
+  expect((await requestRouter(h, "POST", "/v1/harnesses/login/start", { body, transportContext: local })).response.status).toBe(200);
+  expect(calls).toEqual([["worker", path, { harness: "codex", force: true }]]);
 });

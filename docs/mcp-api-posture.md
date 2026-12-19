@@ -5,7 +5,7 @@ noun is **task**. Internal records remain invocations, flights and work items.
 
 ## Choose a local tool profile
 
-Both `scout mcp` (stdio) and `scout mcp serve` (shared HTTP) register **63
+Both `scout mcp` (stdio) and `scout mcp serve` (shared HTTP) register **64
 model-facing tools by default**, plus 13 app-only tools that back the MCP App
 cards. Unregistered tools are absent from `tools/list` and cannot be called. A profile selects tools; it does not grant runtime permissions.
 Opting into a group does not add it to Claude's default tool allowlist.
@@ -14,6 +14,7 @@ Opting into a group does not add it to Claude's default tool allowlist.
 | --- | --- |
 | `whoami`, `feedback_send`, `host_list`, `agent_search`, `agent_resolve` | Identify the sender, file Scout feedback, and find a machine or recipient. |
 | `ask`, `work_start`, `reply`, `current_reply_context`, `flight_get`, `wait` | Start, answer or follow a task. `work_start` starts multi-agent work (panel, relay, bakeoff, pool or sweep). |
+| `execute` | Run one Scout action by name: `execute({ op, args })`. `execute({})` lists the operations and their argument schemas. See [One action verb](#one-action-verb-execute). |
 | `message_inbox`, `message_channel`, `broker_feed`, `attachment_read`, `show`, `announce` | Read recent runtime context, inspect inbound attachments, publish visuals on the project canvas, and speak a short milestone to the operator. |
 | `room_convene`, `room_convene_status`, `room_read`, `room_say` | Convene and participate in multi-agent rooms. |
 | `session_attach_current`, `session_radar`, `session_peek` | Bind the current session to a Scout address and inspect live sessions read-only. |
@@ -52,8 +53,8 @@ scout mcp install --host codex --profile full --force
 `--profile computer`, on its own, serves only the computer-use `scua_*` tools
 and none of the coordination tools. It is for hosts that bring their own
 agents and threads, such as T3 Code (see `arach/t3-cua`). `coordination` is the
-default without `scua_*`; `lean` is only `ask`, `reply`, `wait`, `show` and
-`query`. Either composes with `computer` or the groups above. `codex` (fresh
+default without `scua_*`; `lean` is only `ask`, `reply`, `wait`, `show`,
+`execute` and `query`. Either composes with `computer` or the groups above. `codex` (fresh
 Codex installs) and `full` stand alone.
 
 The flag overrides `OPENSCOUT_MCP_PROFILE`; `--profile default` explicitly
@@ -87,6 +88,42 @@ supervisor supplies the detached bridge with a key-file path, not a secret in
 its environment. The owner-only files protect against callers without access
 to the instance's files, not against other code running as the same OS user.
 
+## One action verb: execute
+
+Reads go through `query`, the read-only brief and JavaScript sandbox. Changes go
+through `execute`, one generic verb over a registry of named operations in the
+runtime. A new action is one registry entry: it does not add an MCP tool or a
+CLI command, and `execute({})` documents it from the same entry that runs it.
+
+| Surface | Call |
+| --- | --- |
+| MCP | `execute({})` for the catalog; `execute({ op, args, dryRun?, requestId? })` to run one |
+| CLI | `scout execute` lists; `scout execute <op> key=value ...`, a JSON object, or `-` for stdin |
+| HTTP | `GET /v1/execute`; `POST /v1/execute` with `{ op, args?, dryRun?, requestId?, requesterId? }` |
+
+- Every operation has a dry run (`dryRun: true`, `--dry-run`) that returns the
+  change without making it.
+- A `requestId` makes a write safe to retry: the same id and args return the
+  first outcome from the runtime's request receipts instead of running again.
+- An operation marked `operator` refuses agent callers. The routes serve local
+  callers only: remote, guest, scoped, peer and browser-origin requests are
+  refused.
+- Refusals are structured: `{ ok: false, error, message, field? }` with
+  `invalid_request`, `unknown_operation`, `invalid_args`, `operator_required`,
+  `conflict` or `not_found`.
+
+The first operations are `profiles.add` and `profiles.remove`. A profile names
+a harness, model and effort (`claude/opus/high`); it is stored in the user's
+`runtimePresets` and resolves after the reserved profiles, so
+`ask({ profile: "review-bot" })` and `scout ask --profile review-bot` run it.
+Reserved profile, harness and effort words cannot be taken.
+
+```sh
+scout execute profiles.add id=review-bot runtime=claude/opus/high --dry-run
+scout execute profiles.add id=review-bot runtime=claude/opus/high
+scout ask --profile review-bot "review the open diff"
+```
+
 ## Hosted endpoint
 
 Remote clients (Claude, ChatGPT, Grok Bot, Cursor, cloud agents) connect to
@@ -115,8 +152,8 @@ Tool names follow one canon, defined in `@openscout/protocol`
 
 - No model-facing tool starts with `scout_`.
 - A one-word tool is a blessed bare verb that matches a `scout` CLI verb:
-  `ask`, `reply`, `wait`, `show`, `query`, `announce`, `whoami`, `providers`,
-  `where`, `check`, and `post`. The `lean` profile is the first five.
+  `ask`, `reply`, `wait`, `show`, `execute`, `query`, `announce`, `whoami`,
+  `providers`, `where`, `check`, and `post`. The `lean` profile is the first six.
 - Every other tool is `<domain>_<action>` with one singular domain noun:
   `agent_search`, `session_radar`, `flight_get`, `message_inbox`, `task_claim`.
 - `scua_*` is the Computer Use namespace.

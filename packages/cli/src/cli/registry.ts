@@ -41,7 +41,7 @@ export const SCOUT_COMMANDS: ScoutCommandRegistration[] = [
   { name: "wm", summary: "Alias for computer wm", hidden: true, grammar: SCOUT_COMMAND_GRAMMAR.wm },
   { name: "runtimes", summary: "Show harness catalog and readiness" },
   { name: "prompt", summary: "Ask Claude or Codex one question and print the answer (also scout -p)" },
-  { name: "providers", summary: "Show provider usage quota windows" },
+  { name: "providers", summary: "Sign in to harnesses or show provider usage quota windows" },
   { name: "crew", summary: "Manage crew role bindings, presets, and live reachability" },
   { name: "role", summary: "Assign roles (orchestrator) and read/write mission logs" },
   { name: "env", summary: "Show executable and agent identity context" },
@@ -55,6 +55,11 @@ export const SCOUT_COMMANDS: ScoutCommandRegistration[] = [
   { name: "locate", summary: "Find a roughly remembered recipient across machines with local topic evidence" },
   { name: "route", summary: "Deprecated alias for where", canonicalName: "where", status: "deprecated", hidden: true, deprecationMessage: "`scout route` is deprecated; use `scout where`." },
   { name: "search", summary: "Past harness sessions — explicit index → FTS (prefer over grepping ~/.codex|claude|kimi|gemini)" },
+  {
+    name: "execute",
+    summary: "Run one Scout action by name (execute with no op lists them)",
+    grammar: { flags: "--as= --dry-run --request-id=" },
+  },
   {
     name: "query",
     summary: "Query derived local indexes (tools: 30-day cross-session tool-use index)",

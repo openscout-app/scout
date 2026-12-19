@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { copyFileSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -29,6 +29,22 @@ import {
 } from "./mcp-apps.ts";
 
 describe("Scout MCP Apps (previews, task lifecycle, persistent panel)", () => {
+  // Optional Work, Show and viewport reads must stay off the installed runtime.
+  // The viewport client reads the process environment directly.
+  const brokerKeys = ["OPENSCOUT_BROKER_URL", "OPENSCOUT_BROKER_SOCKET_PATH"] as const;
+  const saved = new Map<string, string | undefined>();
+  beforeAll(() => {
+    for (const key of brokerKeys) saved.set(key, process.env[key]);
+    process.env.OPENSCOUT_BROKER_URL = "http://127.0.0.1:9";
+    delete process.env.OPENSCOUT_BROKER_SOCKET_PATH;
+  });
+  afterAll(() => {
+    for (const [key, value] of saved) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  });
+
   test("extractSafeFilePaths collects workspace paths and strips obvious secrets", () => {
     const text = [
       "Changed /Users/arach/dev/app/index.html and `/Users/arach/dev/app/video.mp4`.",
@@ -309,7 +325,9 @@ describe("Scout MCP Apps (previews, task lifecycle, persistent panel)", () => {
       expect(showHtml).toContain("arc-canvas");
 
       const radarDoc = await client.readResource({ uri: SCOUT_RADAR_APP_URI });
-      expect(String((radarDoc.contents[0] as any)?.text ?? "")).toContain("Scout Radar");
+      const radarHtml = String((radarDoc.contents[0] as any)?.text ?? "");
+      expect(radarHtml).toContain("Scout Radar");
+      expect(radarHtml).toContain(".brief .tail-kind .tone-run { color: var(--s-ink-1); }");
 
       const roomsDoc = await client.readResource({ uri: SCOUT_ROOMS_APP_URI });
       expect(String((roomsDoc.contents[0] as any)?.text ?? "")).toContain("Scout Rooms");
@@ -443,6 +461,7 @@ describe("Scout MCP Apps (previews, task lifecycle, persistent panel)", () => {
       defaultCurrentDirectory: tempDir,
       env: {},
       dependencies: {
+        resolveSenderId: async () => "operator",
         getFlight: async (_brokerUrl, flightId) => {
           if (flightId === "flt-traced") {
             return {
@@ -751,6 +770,55 @@ describe("Scout MCP Apps (previews, task lifecycle, persistent panel)", () => {
       expect(brHtml).toBe(radarSource);
     } finally {
       rmSync(pkgRoot, { recursive: true, force: true });
+    }
+  });
+
+  test("scout_flight_tail forwards remote targetNodeId to readTailEvents when hostIsLocal is false", async () => {
+    const tailCalls: Array<{ sessionId?: string; query?: string; nodeId?: string }> = [];
+    const server = createScoutMcpServer({
+      defaultCurrentDirectory: "/tmp",
+      dependencies: {
+        getFlight: async (_brokerUrl, flightId) => ({
+          id: flightId,
+          invocationId: "inv-remote-tail",
+          targetAgentId: "worker.remote-box",
+          state: "running",
+          startedAt: 1_700_000_000_000,
+          metadata: {
+            targetNodeId: "remote-box-openscout",
+            sessionId: "sess-remote-42",
+            harness: "codex",
+          },
+        } as any),
+        readTailEvents: async (input) => {
+          tailCalls.push({ sessionId: input.sessionId, query: input.query, nodeId: input.nodeId });
+          return {
+            generatedAt: 1_700_000_005_000,
+            limit: 15,
+            cursor: null,
+            events: [
+              { ts: 1_700_000_004_000, kind: "tool", source: "codex", summary: "running tests on remote host" } as any,
+            ],
+          };
+        },
+      },
+    });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: "remote-tail-host", version: "1.0.0" });
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+    try {
+      const res = await client.callTool({
+        name: "scout_flight_tail",
+        arguments: { flightId: "flt-remote-tail", limit: 15 },
+      });
+      const sc = (res as any).structuredContent;
+      expect(sc.hostIsLocal).toBe(false);
+      expect(tailCalls).toEqual([
+        { sessionId: "sess-remote-42", query: undefined, nodeId: "remote-box-openscout" },
+      ]);
+      expect(sc.events.some((ev: { summary?: string }) => ev.summary?.includes("running tests on remote host"))).toBe(true);
+    } finally {
+      await Promise.all([client.close(), server.close()]);
     }
   });
 });

@@ -192,8 +192,8 @@ const BUCKET_META: Record<StateStorageBucketName, { label: string; tier: StateSt
   logs: { label: "service logs", tier: "ephemeral", autoPrune: true },
 };
 
+// Session rollouts are required to resume threads, even after their processes exit.
 const CODEX_PRUNABLE_SUBDIRS = [
-  "sessions",
   "generated_images",
   "cache",
   "tmp",

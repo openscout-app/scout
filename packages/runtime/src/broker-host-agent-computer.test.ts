@@ -1,16 +1,26 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { EventEmitter } from "node:events";
 
+import {
+  applyComputerPolicyChange,
+  cloneDefaultComputerPolicy,
+  type ComputerPolicy,
+} from "@openscout/protocol";
+
 import { createBrokerHttpRouter, type BrokerHttpRouterDeps } from "./broker-http-router.js";
 import {
   BROWSER_LEASE_DEFAULTS,
   createHostAgentComputer,
   HOST_AGENT_COMPUTER_LIMITS,
   HOST_AGENT_COMPUTER_ROUTES,
+  HOSTS_COMPUTER_RPC_PATH,
   LEASED_COMPUTER_METHODS,
+  MESH_COMPUTER_RPC_ALLOWED_ROUTES,
+  MESH_COMPUTER_RPC_PATH,
   type BrowserLeaseLifecycleConfig,
 } from "./broker-host-agent-computer.js";
 import type { HeldAgentReply } from "./computer-use/agent-connection.js";
+import { PeerTimeoutError } from "./mesh-peer-client.js";
 import { meshRouteMatrixEntries } from "./mesh-route-matrix.js";
 
 const P = "/v1/host-agent/computer";
@@ -260,6 +270,8 @@ test("each bracket code maps to its status by the code alone", async () => {
     const answer = await h.send("POST", "/click", { leaseId: LEASE, x: 1, y: 1 });
     expect(answer.status, error).toBe(status);
     expect(answer.body.error, error).toBe(code);
+    // Even untagged failures must not probe an unadvertised capability.
+    expect(h.agentCalls().some(call => call.method === "permissions.snapshot")).toBe(false);
     expect(answer.body.status).toBeUndefined();
   }
 });
@@ -1141,4 +1153,350 @@ test("runtime browser supervision leases reuse one lease per (driverId, profile)
   expect(failed.status).toBe(502);
   expect(failing.agentCalls().some((c) => c.method === "drive.release" && c.params.summary === "screen_open_failed")).toBe(true);
   expect(failing.computer.heldLeaseIds()).toEqual([]);
+});
+
+test("mesh computer RPC allowlist exposes the 41 remoteable routes and excludes all /allowances routes", () => {
+  expect(MESH_COMPUTER_RPC_ALLOWED_ROUTES.size).toBe(41);
+  for (const forbidden of [
+    "GET /allowances",
+    "POST /allowances/remove",
+    "POST /allowances/remove-all",
+    "POST /allowances/show",
+  ]) {
+    expect(MESH_COMPUTER_RPC_ALLOWED_ROUTES.has(forbidden), forbidden).toBe(false);
+  }
+  const allowedFullRoutes = [...MESH_COMPUTER_RPC_ALLOWED_ROUTES].map((route) => route.replace(" ", ` ${P}`));
+  for (const fullRoute of allowedFullRoutes) {
+    expect(HOST_AGENT_COMPUTER_ROUTES, fullRoute).toContain(fullRoute);
+  }
+});
+
+test("POST /v1/mesh/computer/rpc enforces control-tier peer auth, allowlist, computerPolicy, and driveToken isolation", async () => {
+  const calls: Array<{ method: string; params: Record<string, string> }> = [];
+  let policy: ComputerPolicy = cloneDefaultComputerPolicy();
+  const computer = createHostAgentComputer({
+    policy: () => policy,
+    call: async (method, params = {}) => {
+      calls.push({ method, params });
+      if (method === "ping") {
+        return { ok: true, result: { methods: ALL_METHODS.join(",") } };
+      }
+      if (method === "drive.begin") {
+        return {
+          ok: true,
+          result: {
+            status: "driving",
+            consent: "active",
+            leaseSecret: SECRET,
+            targets: params.targets ?? "",
+            tiers: params.tiers ?? "",
+            screen: params.screen ?? "",
+            lease: JSON.stringify({ leaseId: LEASE, agent: params.agent, task: params.task, status: "driving" }),
+          },
+        };
+      }
+      return { ok: true, result: { status: "ok" } };
+    },
+  });
+
+  const makeRouter = (service: typeof computer) => createBrokerHttpRouter({
+    brokerService: {},
+    host: "127.0.0.1",
+    port: 1,
+    nodeId: "node-local",
+    meshId: "mesh-test",
+    runtime: {},
+    hostAgentComputer: service,
+    attachments: {
+      nodeId: "node-local",
+      peerNode: (keyId: string) => (keyId === "key-peer-1" ? "node-peer-1" : keyId === "key-peer-blocked" ? "node-peer-blocked" : undefined),
+    },
+    webControl: new Proxy({}, { get() { throw new Error("no private web"); } }),
+  } as unknown as BrokerHttpRouterDeps);
+
+  const router = makeRouter(computer);
+  async function sendRpc(
+    body: unknown,
+    extra: { headers?: Record<string, string>; transportContext?: unknown } = {},
+    handle = router,
+  ) {
+    const request = new EventEmitter() as EventEmitter & Record<string, unknown>;
+    Object.assign(request, {
+      method: "POST",
+      url: MESH_COMPUTER_RPC_PATH,
+      headers: extra.headers ?? {},
+      resume() {},
+      destroy() {},
+      transportContext: "transportContext" in extra
+        ? extra.transportContext
+        : { transport: "remote", peer: { keyId: "key-peer-1", tier: "control" } },
+    });
+    const reply = new Reply();
+    const done = handle(request as never, reply as never);
+    queueMicrotask(() => {
+      request.emit("data", Buffer.from(JSON.stringify(body)));
+      request.emit("end");
+    });
+    await done;
+    return { status: reply.status, body: reply.body ? JSON.parse(reply.body) : null };
+  }
+
+  // 1. Refuse non-peer, unverified, observe-tier, guest, scoped, and browser-origin requests before touching the agent.
+  for (const rejected of [
+    { transportContext: undefined },
+    { transportContext: local },
+    { transportContext: { transport: "remote" } },
+    { transportContext: { transport: "remote", peer: { keyId: "key-peer-1", tier: "observe" } } },
+    { transportContext: { transport: "remote", peer: { keyId: "", tier: "control" } } },
+    { transportContext: { transport: "remote", peer: { keyId: "key-peer-1", tier: "control" }, guest: { keyId: "g", grantId: "gr" } } },
+    { transportContext: { transport: "remote", peer: { keyId: "key-peer-1", tier: "control" } }, headers: { origin: "https://example.invalid" } },
+  ]) {
+    const res = await sendRpc({ route: "GET /capabilities" }, rejected);
+    expect(res, JSON.stringify(rejected)).toMatchObject({ status: 403, body: { error: "mesh_peer_required" } });
+  }
+  const scopedRejected = await sendRpc(
+    { route: "GET /capabilities" },
+    { transportContext: { transport: "remote", peer: { keyId: "key-peer-1", tier: "control" }, scoped: {} } },
+  );
+  expect(scopedRejected.status).toBe(403);
+
+  // 2. Refuse all allowance routes, unknown routes, and path traversal with 403 route_not_allowed.
+  for (const badRoute of [
+    "GET /allowances",
+    "POST /allowances/remove",
+    "POST /allowances/remove-all",
+    "POST /allowances/show",
+    "POST /../allowances/show",
+    "POST /v1/host-agent/computer/click",
+    "POST /click?x=1",
+    "POST /unknown",
+    "DELETE /click",
+  ]) {
+    const res = await sendRpc({ route: badRoute, body: {} });
+    expect(res, badRoute).toMatchObject({ status: 403, body: { error: "route_not_allowed" } });
+  }
+  expect(calls).toEqual([]);
+
+  for (const policy of [undefined, () => { throw new Error("policy unavailable"); }]) {
+    const unavailable = createHostAgentComputer({
+      policy,
+      call: async (method) => { calls.push({ method, params: {} }); return null; },
+    });
+    const denied = await sendRpc({ route: "GET /capabilities" }, {}, makeRouter(unavailable));
+    expect(denied).toMatchObject({ status: 403, body: { error: "policy_denied" } });
+    expect(calls).toEqual([]);
+  }
+
+  // 3. Default policy allows agent_screen for verified control-tier peer and ignores spoofed body.agent.
+  const caps = await sendRpc({ route: "GET /capabilities" });
+  expect(caps).toMatchObject({ status: 200, body: { status: 200, body: { reachable: true, leased: true } } });
+
+  const begun = await sendRpc({
+    route: "POST /drive/begin",
+    body: { task: "Verify remote window", agent: "spoofed-local-agent", targets: ["agent-screen"], tiers: ["read", "act"], screen: "agent" },
+  });
+  expect(begun.status).toBe(200);
+  expect(begun.body.status).toBe(200);
+  const driveToken = begun.body.body.driveToken as string;
+  expect(driveToken).toMatch(/^[A-Za-z0-9_-]{43}$/);
+  expect(JSON.stringify(begun.body)).not.toContain(SECRET);
+  const beginCall = calls.find((c) => c.method === "drive.begin");
+  expect(beginCall?.params.agent).toBe("peer:node-peer-1");
+
+  // 4. Default policy denies live_desktop for remote peers.
+  const deniedLive = await sendRpc({
+    route: "POST /drive/begin",
+    body: { task: "Touch live screen", targets: ["com.apple.Safari"], tiers: ["read"], screen: "live" },
+  });
+  expect(deniedLive.status).toBe(200);
+  expect(deniedLive.body).toMatchObject({
+    status: 403,
+    body: { error: "computer_policy_denied", agent: "peer:node-peer-1", capability: "live_desktop", identityVerified: true },
+  });
+
+  // 5. driveToken isolation works identically over mesh RPC.
+  const missingToken = await sendRpc({ route: "POST /click", body: { leaseId: LEASE, x: 10, y: 20 } });
+  expect(missingToken).toMatchObject({ status: 200, body: { status: 403, body: { error: "drive_token_required" } } });
+  const wrongToken = await sendRpc({ route: "POST /click", body: { leaseId: LEASE, driveToken: "x".repeat(43), x: 10, y: 20 } });
+  expect(wrongToken).toMatchObject({ status: 200, body: { status: 403, body: { error: "drive_token_mismatch" } } });
+  const okClick = await sendRpc({ route: "POST /click", body: { leaseId: LEASE, driveToken, x: 10, y: 20 } });
+  expect(okClick).toMatchObject({ status: 200, body: { status: 200, body: { status: "ok", leaseId: LEASE } } });
+  expect(JSON.stringify(okClick.body)).not.toContain(SECRET);
+  expect(JSON.stringify(okClick.body)).not.toContain(driveToken);
+
+  // 6. Explicit allow and deny rules in computerPolicy govern peer:<nodeId>.
+  policy = applyComputerPolicyChange(policy, {
+    upsertRule: { agent: "peer:node-peer-1", effect: "allow", capabilities: ["live_desktop"] },
+  });
+  policy = applyComputerPolicyChange(policy, {
+    upsertRule: { agent: "peer:node-peer-blocked", effect: "deny", capabilities: ["agent_screen", "live_desktop"] },
+  });
+
+  const allowedLive = await sendRpc({
+    route: "POST /drive/begin",
+    body: { task: "Allowed live screen", targets: ["com.apple.Safari"], tiers: ["read"], screen: "live" },
+  });
+  expect(allowedLive).toMatchObject({ status: 200, body: { status: 200, body: { leaseId: LEASE, screen: "live" } } });
+
+  const blockedPeer = await sendRpc(
+    { route: "GET /capabilities" },
+    { transportContext: { transport: "remote", peer: { keyId: "key-peer-blocked", tier: "control" } } },
+  );
+  expect(blockedPeer).toMatchObject({
+    status: 200,
+    body: { status: 403, body: { error: "computer_policy_denied", agent: "peer:node-peer-blocked", capability: "agent_screen" } },
+  });
+
+  // 7. Unmapped peer keyId falls back to peer:<keyId> identity cleanly.
+  policy = applyComputerPolicyChange(policy, {
+    upsertRule: { agent: "peer:key-unmapped", effect: "deny", capabilities: ["agent_screen"] },
+  });
+  const unmappedPeer = await sendRpc(
+    { route: "GET /capabilities" },
+    { transportContext: { transport: "remote", peer: { keyId: "key-unmapped", tier: "control" } } },
+  );
+  expect(unmappedPeer).toMatchObject({
+    status: 200,
+    body: { status: 403, body: { error: "computer_policy_denied", agent: "peer:key-unmapped" } },
+  });
+});
+
+test("POST /v1/hosts/computer/rpc resolves local and remote mesh peers and maps resolution/forwarding failures", async () => {
+  const forwardedCalls: Array<{ brokerUrl: string; payload: { route: string; body?: Record<string, unknown> }; timeoutMs: number }> = [];
+  let forwardImpl: (
+    brokerUrl: string,
+    payload: { route: string; body?: Record<string, unknown> },
+    options: { timeoutMs: number },
+  ) => Promise<{ status: number; body: unknown }> = async (brokerUrl, payload, options) => {
+    forwardedCalls.push({ brokerUrl, payload, timeoutMs: options.timeoutMs });
+    return { status: 200, body: { reachable: true, leased: true, methods: ["windows.order"] } };
+  };
+
+  const localNode = { id: "node-local", meshId: "mesh-test", name: "local-host", hostName: "local-host.local", endpoints: [], lastSeenAt: 1 };
+  const trustedPeerNode = { id: "node-peer-1", meshId: "mesh-test", name: "remote-mac", hostName: "remote-mac.local", brokerUrl: "https://peer-1.example:43110", endpoints: [], lastSeenAt: 1 };
+  const untrustedNode = { id: "node-untrusted", meshId: "mesh-test", name: "untrusted-mac", hostName: "untrusted-mac.local", brokerUrl: "https://untrusted.example:43110", endpoints: [], lastSeenAt: 1 };
+  const offlinePeerNode = { id: "node-offline", meshId: "mesh-test", name: "offline-mac", hostName: "offline-mac.local", endpoints: [], lastSeenAt: 1 };
+  const dupA = { id: "node-dup-a", meshId: "mesh-test", name: "shared-name", hostName: "dup-a.local", brokerUrl: "https://dup-a.example:43110", endpoints: [], lastSeenAt: 1 };
+  const dupB = { id: "node-dup-b", meshId: "mesh-test", name: "shared-name", hostName: "dup-b.local", brokerUrl: "https://dup-b.example:43110", endpoints: [], lastSeenAt: 1 };
+
+  const computer = createHostAgentComputer({
+    call: async (method) => method === "ping"
+      ? { ok: true, result: { methods: ALL_METHODS.join(",") } }
+      : { ok: true, result: { status: "ok", windows: "[]" } },
+  });
+
+  const router = createBrokerHttpRouter({
+    brokerService: {},
+    host: "127.0.0.1",
+    port: 1,
+    nodeId: "node-local",
+    meshId: "mesh-test",
+    runtime: {
+      snapshot: () => ({
+        nodes: {
+          [localNode.id]: localNode,
+          [trustedPeerNode.id]: trustedPeerNode,
+          [untrustedNode.id]: untrustedNode,
+          [offlinePeerNode.id]: offlinePeerNode,
+          [dupA.id]: dupA,
+          [dupB.id]: dupB,
+        },
+      }),
+    },
+    meshTrust: {
+      peers: {
+        listTrustedPeers: () => [
+          { keyId: "k1", nodeId: "node-peer-1", tier: "control" },
+          { keyId: "k2", nodeId: "node-offline", tier: "control" },
+          { keyId: "k3", nodeId: "node-dup-a", tier: "control" },
+          { keyId: "k4", nodeId: "node-dup-b", tier: "control" },
+        ],
+        trustedPeer: () => undefined,
+      },
+    },
+    hostAgentComputer: computer,
+    hostComputerProxy: {
+      forwardPeerRpc: (brokerUrl, payload, options) => forwardImpl(brokerUrl, payload, options),
+    },
+    webControl: new Proxy({}, { get() { throw new Error("no private web"); } }),
+  } as unknown as BrokerHttpRouterDeps);
+
+  async function sendHostRpc(
+    body: unknown,
+    extra: { headers?: Record<string, string>; transportContext?: unknown } = {},
+  ) {
+    const request = new EventEmitter() as EventEmitter & Record<string, unknown>;
+    Object.assign(request, {
+      method: "POST",
+      url: HOSTS_COMPUTER_RPC_PATH,
+      headers: extra.headers ?? {},
+      resume() {},
+      destroy() {},
+      transportContext: "transportContext" in extra ? extra.transportContext : local,
+    });
+    const reply = new Reply();
+    const done = router(request as never, reply as never);
+    queueMicrotask(() => {
+      request.emit("data", Buffer.from(JSON.stringify(body)));
+      request.emit("end");
+    });
+    await done;
+    return { status: reply.status, body: reply.body ? JSON.parse(reply.body) : null };
+  }
+
+  // 1. Strictly local-only transport gate.
+  for (const refused of [
+    { transportContext: { transport: "remote", peer: { keyId: "k1", tier: "control" } } },
+    { transportContext: { transport: "loopback", guest: { keyId: "g", grantId: "gr" } } },
+    { transportContext: local, headers: { origin: "https://example.invalid" } },
+  ]) {
+    expect(await sendHostRpc({ host: "local-host", route: "GET /capabilities" }, refused)).toEqual({ status: 403, body: { error: "local_only" } });
+  }
+
+  // 2. Disallowed routes are refused before host resolution.
+  expect(await sendHostRpc({ host: "remote-mac", route: "GET /allowances" })).toMatchObject({
+    status: 403,
+    body: { error: "route_not_allowed" },
+  });
+
+  // 3. Local host resolves symmetrically and executes against local HostAgentComputer.
+  const localCaps = await sendHostRpc({ host: "local-host", route: "GET /capabilities" });
+  expect(localCaps).toMatchObject({ status: 200, body: { status: 200, body: { reachable: true, leased: true } } });
+  expect(forwardedCalls).toHaveLength(0);
+
+  // 4. Trusted reachable peer forwards to /v1/mesh/computer/rpc with clamped timeoutMs.
+  const peerCaps = await sendHostRpc({ host: "remote-mac", route: "GET /capabilities", timeoutMs: 120_000 });
+  expect(peerCaps).toEqual({ status: 200, body: { status: 200, body: { reachable: true, leased: true, methods: ["windows.order"] } } });
+  expect(forwardedCalls.at(-1)).toEqual({
+    brokerUrl: "https://peer-1.example:43110",
+    payload: { route: "GET /capabilities" },
+    timeoutMs: 60_000,
+  });
+
+  const peerClick = await sendHostRpc({ host: "remote-mac", route: "POST /windows/order", body: {}, timeoutMs: 250 });
+  expect(peerClick.status).toBe(200);
+  expect(forwardedCalls.at(-1)).toEqual({
+    brokerUrl: "https://peer-1.example:43110",
+    payload: { route: "POST /windows/order", body: {} },
+    timeoutMs: 1_000,
+  });
+
+  // 5. Resolution failure mappings: unknown (400), ambiguous (400), not_trusted (403), unreachable (503).
+  expect(await sendHostRpc({ host: "no-such-host", route: "GET /capabilities" })).toMatchObject({ status: 400, body: { error: "host_unknown" } });
+  expect(await sendHostRpc({ host: "shared-name", route: "GET /capabilities" })).toMatchObject({ status: 400, body: { error: "host_ambiguous" } });
+  expect(await sendHostRpc({ host: "untrusted-mac", route: "GET /capabilities" })).toMatchObject({ status: 403, body: { error: "host_not_trusted" } });
+  expect(await sendHostRpc({ host: "offline-mac", route: "GET /capabilities" })).toMatchObject({ status: 503, body: { error: "host_unreachable" } });
+
+  // 6. Forwarding error mappings: timeout (504), rejected (403), unsupported (503), unreachable (503).
+  forwardImpl = async () => { throw new PeerTimeoutError("timed out", "https://peer-1.example:43110"); };
+  expect(await sendHostRpc({ host: "remote-mac", route: "GET /capabilities" })).toMatchObject({ status: 504, body: { error: "peer_timeout", retryable: true } });
+
+  forwardImpl = async () => { throw new Error("/v1/mesh/computer/rpc returned 403: forbidden"); };
+  expect(await sendHostRpc({ host: "remote-mac", route: "GET /capabilities" })).toMatchObject({ status: 403, body: { error: "peer_rejected" } });
+
+  forwardImpl = async () => { throw new Error("/v1/mesh/computer/rpc returned 404: not found"); };
+  expect(await sendHostRpc({ host: "remote-mac", route: "GET /capabilities" })).toMatchObject({ status: 503, body: { error: "peer_computer_rpc_unsupported" } });
+
+  forwardImpl = async () => { throw new Error("connect ECONNREFUSED"); };
+  expect(await sendHostRpc({ host: "remote-mac", route: "GET /capabilities" })).toMatchObject({ status: 503, body: { error: "peer_unreachable", retryable: true } });
 });
