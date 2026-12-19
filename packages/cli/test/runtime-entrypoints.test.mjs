@@ -15,6 +15,17 @@ test("installed runtime bundles emit Spine-native entrypoints and preserve migra
   try {
     assert.equal(bundleRuntimeEntrypoints(repo, runtime), true);
     assert.equal(existsSync(join(runtime, "broker-daemon.mjs")), true);
+    // Exercise the installed launcher through the same command scout-base uses.
+    // A deliberately invalid port reaches the daemon without opening a socket.
+    for (const name of ["openscout-runtime.mjs", "bun-preflight.mjs"]) {
+      cpSync(join(repo, "packages/cli/bin", name), join(root, "bin", name));
+    }
+    const listener = spawnSync("bun", ["run", join(root, "bin/openscout-runtime.mjs"), "listening"], {
+      cwd: root, encoding: "utf8", timeout: 5000,
+      env: { PATH: process.env.PATH, HOME: root, OPENSCOUT_HOME: join(root, "home"), OPENSCOUT_LISTENING_PORT: "0" },
+    });
+    assert.equal(listener.status, 1, listener.stderr);
+    assert.match(listener.stderr, /Invalid listening port/);
     assert.equal(existsSync(join(runtime, "vercel-board-worker.mjs")), false);
     assert.equal(existsSync(join(runtime, "sqlite-projection-worker-entry.js")), false);
     assert.equal(existsSync(join(runtime, "sqlite-projection-worker-entry.ts")), false);

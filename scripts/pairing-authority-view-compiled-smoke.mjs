@@ -4,7 +4,7 @@ import {mkdtempSync,rmSync} from "node:fs";
 import {tmpdir} from "node:os";
 import {join} from "node:path";
 import {pairingTrustOwner} from "../packages/runtime/dist/pairing-security/trust-owner.js";
-assert.equal(Number(process.versions.node.split(".")[0]),24);
+assert.ok(Number(process.versions.node.split(".")[0])>=24,"qualification requires Node 24 or newer");
 const root=mkdtempSync(join(tmpdir(),"pairing-capsule-view-compiled-"));
 try {
  const owner=pairingTrustOwner(root),peer={publicKey:"a".repeat(64),pairedAt:"date"};
