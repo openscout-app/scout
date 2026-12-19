@@ -35,6 +35,7 @@ import { redactSessionText } from "./session-text-redaction.js";
 import { detectEndOfTurnAsk, formatEndOfTurnAsk, type EndOfTurnAsk } from "./session-turn-ask.js";
 import { getCachedTailDiscovery } from "./tail/index.js";
 import { CodexSource } from "./tail/codex-source.js";
+import { modelFromTailRaw } from "./tail/session-model.js";
 import type { DiscoveredTranscript } from "./tail/types.js";
 
 export const SESSION_BRIEF_FULL_READ_MAX_BYTES = 512 * 1024;
@@ -738,6 +739,7 @@ export type ProjectedBriefBlocker = {
 
 export type ProjectedTranscript = {
   cwd: string | null;
+  model: string | null;
   goal: string | null;
   latestIntent: string | null;
   recentActions: ObservedSessionActionSummary[];
@@ -947,6 +949,18 @@ export function projectTranscriptBrief(input: {
     : headIdentity;
 
   const cwd = fallbackCwd ?? headIdentity.firstCwd ?? tailIdentity.firstCwd ?? null;
+  let modelRaw: string | null = transcript.model?.trim() || null;
+  for (const { record } of headLines) {
+    const named = modelFromTailRaw(record);
+    if (named) modelRaw = named;
+  }
+  if (window.headTailTruncated) {
+    for (const { record } of tailLines) {
+      const named = modelFromTailRaw(record);
+      if (named) modelRaw = named;
+    }
+  }
+  const model = redactAndClip(modelRaw, OBSERVED_SESSION_BRIEF_LIMITS.modelChars);
   const touchedMap = new Map<string, ObservedSessionMaterialFile>();
   const goal = extractHeadGoalAndTouches(
     headLines,
@@ -1460,6 +1474,7 @@ export function projectTranscriptBrief(input: {
 
   return {
     cwd,
+    model,
     goal,
     latestIntent: redactAndClip(latestIntentRaw, OBSERVED_SESSION_BRIEF_LIMITS.intentChars),
     recentActions,
@@ -1619,6 +1634,7 @@ export function createSessionBriefRead(deps: SessionBriefReadDeps) {
         links: row.links,
         title: redactAndClip(row.title, OBSERVED_SESSION_BRIEF_LIMITS.intentChars),
         cwd: projected.cwd,
+        ...(projected.model ? { model: projected.model } : {}),
         activity: projected.activity,
         workspace,
         goal: projected.goal,
@@ -1867,6 +1883,7 @@ export function createSessionRadarRead(deps: SessionBriefReadDeps) {
           row: (typeof candidates)[number];
           transcript: DiscoveredTranscript | undefined;
           cwd: string | null;
+          model: string | null;
           activity: ObservedSessionActivity;
           goal: string | null;
           latestIntent: string | null;
@@ -1879,6 +1896,7 @@ export function createSessionRadarRead(deps: SessionBriefReadDeps) {
         const filteredCandidates = await mapWithConcurrency(candidates, RADAR_SCAN_CONCURRENCY, async (row): Promise<PendingRadarCandidate | null> => {
           const transcript = transcriptByKey.get(observedSessionKey(row.identity));
           let cwd = row.cwd;
+          let model: string | null = redactAndClip(transcript?.model, OBSERVED_SESSION_BRIEF_LIMITS.modelChars);
           let activity: ObservedSessionActivity = {
             state: "unknown",
             lastActivityAt: null,
@@ -1902,6 +1920,7 @@ export function createSessionRadarRead(deps: SessionBriefReadDeps) {
                 nowMs,
               });
               cwd = projected.cwd;
+              model = projected.model ?? model;
               activity = projected.activity;
               deps.onActivity?.(row.identity.harness, row.identity.nativeSessionId, activity.state);
               goal = projected.goal;
@@ -1940,6 +1959,7 @@ export function createSessionRadarRead(deps: SessionBriefReadDeps) {
             row,
             transcript,
             cwd,
+            model,
             activity,
             goal,
             latestIntent,
@@ -1993,6 +2013,7 @@ export function createSessionRadarRead(deps: SessionBriefReadDeps) {
             ...(parentSessionId ? { parentSessionId } : {}),
             ...(subagentId ? { subagentId } : {}),
             ...(agentNickname ? { agentNickname } : {}),
+            ...(candidate.model ? { model: candidate.model } : {}),
           };
         });
 

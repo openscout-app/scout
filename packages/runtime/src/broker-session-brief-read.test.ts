@@ -1133,4 +1133,27 @@ describe("createSessionRadarRead and HTTP router mounts", () => {
     expect(brief.activity.state).toBe("errored");
     expect(JSON.stringify(brief)).toContain("Model is not supported.");
   });
+
+  test("extracts latest recorded model onto both session brief and radar rows", async () => {
+    const transcriptPath = writeJsonl([
+      { type: "session_meta", payload: { id: "codex-model-1", cwd: root }, timestamp: "2026-06-15T12:00:00Z" },
+      { type: "turn_context", payload: { model: "gpt-6.1-sol", cwd: root }, timestamp: "2026-06-15T12:00:01Z" },
+      { type: "event_msg", payload: { type: "user_message", message: "Compare startup times" }, timestamp: "2026-06-15T12:00:02Z" },
+      { type: "turn_context", payload: { model: "gpt-6.3-astra", cwd: root }, timestamp: "2026-06-15T12:00:03Z" },
+      { type: "event_msg", payload: { type: "agent_message", message: "Running Rune vs Electron trial." }, timestamp: "2026-06-15T12:00:04Z" },
+    ]);
+    const deps = {
+      nodeId: "node-1",
+      now: () => BASE_NOW_MS,
+      readEndpoints: () => ({}),
+      readCache: () => makeCache([transcriptEntry({ source: "codex", sessionId: "codex-model-1", transcriptPath, mtimeMs: BASE_NOW_MS })]),
+      readWorkspaceFootprint: async () => STUB_WORKSPACE,
+    };
+    const brief = (await createSessionBriefRead(deps)(new URL("http://local/v1/observed-sessions/brief?ref=codex-model-1"))).body as ObservedSessionBrief;
+    expect(brief.model).toBe("gpt-6.3-astra");
+
+    const radar = (await createSessionRadarRead(deps)(new URL("http://local/v1/observed-sessions/radar"))).body as ObservedSessionRadar;
+    const row = radar.sessions.find((s) => s.identity.nativeSessionId === "codex-model-1");
+    expect(row?.model).toBe("gpt-6.3-astra");
+  });
 });

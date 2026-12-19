@@ -113,6 +113,7 @@ test("plain status provides orientation without reading the broker", async () =>
     const lines: string[] = [];
     await runStatusCommand(createScoutCommandContext({ stdout: line => lines.push(line) }), []);
     expect(lines.join("\n")).toContain("Health has not been checked");
+    expect(lines.join("\n")).toContain("Sessions: scout radar");
     expect(lines.join("\n")).toContain("scout status <handle>");
     expect(parseStatusCommandOptions([]).overview).toBe(true);
     expect(parseStatusCommandOptions(["--help"]).help).toBe(true);

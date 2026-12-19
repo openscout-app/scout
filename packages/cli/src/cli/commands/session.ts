@@ -317,7 +317,7 @@ async function runSessionAddressAction(context: ScoutCommandContext, args: strin
       ? {
           note: scope === "self"
             ? "This sender has no broker-registered session yet. It gets an address once its harness session attaches to Scout."
-            : "No known session matches. Only sessions this broker has observed have addresses; another host's sessions appear only once that host shares them.",
+            : "No broker-attached session matches. Only sessions registered with this runtime have addresses; read-only sessions from `scout radar` need `scout session intake` or `scout session send`. Another host's sessions appear only once that host shares them.",
         }
       : {}),
   };

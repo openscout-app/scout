@@ -8614,6 +8614,7 @@ export function createScoutMcpServer(options: {
     parentSessionId: z.string().nullable(),
     subagentId: z.string().nullable(),
     agentNickname: z.string().nullable(),
+    model: z.string().nullable().optional(),
   });
 
   const observedSessionFleetParentRefSchema = z.object({
@@ -8686,6 +8687,7 @@ export function createScoutMcpServer(options: {
         parentSessionId: z.string().nullable().optional(),
         subagentId: z.string().nullable().optional(),
         agentNickname: z.string().nullable().optional(),
+        model: z.string().nullable().optional(),
       }),
     ).optional(),
     // Cross-machine fleet radar fields (`scout.session-fleet-radar/v1`, when `allHosts: true`)
@@ -8703,6 +8705,7 @@ export function createScoutMcpServer(options: {
     links: z.array(observedSessionLinkSchema),
     title: z.string().nullable(),
     cwd: z.string().nullable(),
+    model: z.string().nullable().optional(),
     activity: observedSessionActivitySchema,
     workspace: z.object({
       available: z.boolean(),
