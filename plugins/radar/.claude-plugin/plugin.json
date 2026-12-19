@@ -1,0 +1,10 @@
+{
+  "name": "scout-radar",
+  "version": "0.1.0",
+  "description": "See which Claude Code and Codex sessions on this machine need you and which are working. Works without the Scout runtime; reads it when it runs.",
+  "author": { "name": "OpenScout", "url": "https://openscout.app" },
+  "homepage": "https://openscout.app",
+  "repository": "https://github.com/openscout-app/scout",
+  "license": "Apache-2.0",
+  "keywords": ["sessions", "radar", "codex", "claude-code", "scout"]
+}
