@@ -1,8 +1,11 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, test, setDefaultTimeout } from "bun:test";
 import { chmodSync, mkdtempSync, mkdirSync, rmSync, writeFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { DOCTOR_CHECK_NAMES } from "./doctor-checks.ts";
+
+// The child processes here may take up to 20 s; the default 5 s test limit would end first.
+setDefaultTimeout(25_000);
 
 const roots: string[] = [];
 afterEach(() => {

@@ -132,6 +132,7 @@ const REQUIRED_PACKED_FILES = {
     "package/dist/main.mjs",
     "package/dist/pairing-runtime-controller.mjs",
     "package/dist/knowledge-index-child.mjs",
+    "package/dist/runtime/room-listening-daemon.mjs",
     "package/dist/runtime/task-callback-sandbox-worker-entry.js",
   ],
   "@openscout/scoutd-darwin-arm64": [
