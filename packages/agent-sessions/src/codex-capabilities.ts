@@ -34,11 +34,51 @@ export async function readCodexJson(probe: CodexProbe, args: string[]): Promise<
 
 // The legacy flag still covers older clients. The model can select v2 even
 // when both feature flags are false, and forced v2 overrides agents.enabled.
+const disabledFeatures = ["multi_agent", "multi_agent_v2", "hooks", "plugins", "apps", "remote_plugin"];
 const restrictedCodexArgs = [
+  "-c", 'sandbox_mode="read-only"',
   "-c", "agents.enabled=false",
-  ...["multi_agent", "multi_agent_v2", "plugins", "apps", "remote_plugin"]
+  ...disabledFeatures
     .flatMap(feature => ["-c", `features.${feature}=false`]),
 ];
+
+/** Check the spawned server before it starts or resumes a thread. The response
+ * may contain credentials, so never include its contents in errors or logs. */
+export function verifyRestrictedCodexConfig(response: unknown, allowedTools?: string[]): void {
+  type Config = {
+    agents?: { enabled?: boolean };
+    sandbox_mode?: string;
+    features?: Record<string, boolean>;
+    mcp_servers?: Record<string, { enabled?: boolean; enabled_tools?: string[] }>;
+  };
+  const config = (response as { config?: Config } | null)?.config;
+  if (config?.sandbox_mode !== "read-only" || config.agents?.enabled !== false
+    || disabledFeatures.some(key => config.features?.[key] !== false)
+    || (allowedTools && config.features?.shell_tool !== false)) {
+    throw new CodexPolicyMismatch("Codex did not confirm the restricted sandbox, agent and feature settings.");
+  }
+  const servers = config.mcp_servers;
+  if (!servers || typeof servers !== "object" || Array.isArray(servers)) {
+    throw new CodexPolicyMismatch("Codex did not report its MCP configuration.");
+  }
+  const active = Object.entries(servers).filter(([, server]) => server?.enabled !== false);
+  const role = servers.scout_role;
+  if (allowedTools
+    ? active.length !== 1 || role?.enabled !== true || !Array.isArray(role.enabled_tools)
+      || JSON.stringify([...role.enabled_tools].sort()) !== JSON.stringify([...allowedTools].sort())
+    : active.length !== 0) {
+    throw new CodexPolicyMismatch("The running Codex server did not confirm the requested MCP policy.");
+  }
+}
+
+/** Check the resolved hook setting before asking Codex to render any tools. */
+export async function inspectCodexHooks(probe: CodexProbe, args: string[]): Promise<false> {
+  const features = await readCodexProbe(probe, [...args, "features", "list"]);
+  const hooks = /^hooks[ \t]+.+?[ \t]+(true|false)[ \t]*$/m.exec(features)?.[1];
+  if (!hooks) throw new Error("Codex did not report the hooks setting.");
+  if (hooks === "true") throw new CodexPolicyMismatch("Codex hooks are enabled.");
+  return false;
+}
 
 export async function codexServers(probe: CodexProbe, overrides: string[]) {
   const rows = await readCodexJson(probe, [...overrides, "mcp", "list", "--json"]);

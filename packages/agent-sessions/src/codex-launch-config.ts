@@ -1,4 +1,4 @@
-import { codexServers, readCodexJson, renderedCodexTools, restrictCodexMcp, type CodexProbe } from "./codex-capabilities.js";
+import { codexServers, inspectCodexHooks, readCodexJson, renderedCodexTools, restrictCodexMcp, type CodexProbe } from "./codex-capabilities.js";
 import { repoScoutEntrypoint } from "./repo-scout-entry.js";
 import { spawn } from "node:child_process";
 import { accessSync, constants, existsSync, mkdirSync, writeFileSync } from "node:fs";
@@ -398,11 +398,12 @@ export async function inspectRestrictedCodexLaunch(
     }
     allowedTools = [...tools].sort();
   }
-  const preview = [...args, "-c", "features.hooks=false", "-c", 'sandbox_mode="read-only"'];
+  const hooks = await inspectCodexHooks(probe, args);
+  const preview = [...args];
   if (profile) preview.push("-c", "mcp_servers.scout_role.enabled=false");
   if ((await codexServers(probe, preview)).some(s => s.enabled)) {
     throw new Error("Cannot preview native tools with active MCP servers.");
   }
   const tools = renderedCodexTools(await readCodexJson(probe, [...preview, "debug", "prompt-input"]));
-  return { servers, allowedTools, tools };
+  return { servers, allowedTools, tools, hooks };
 }

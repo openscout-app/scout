@@ -83,12 +83,18 @@ and recovery steps.
 
 With Bun, run `scout doctor --capabilities` from the directory you want to
 check. It previews three Codex policies for Scoutbot, Guide and local runs
-that opt out of MCP. It checks native delegation, Scoutbot shell tools,
-enabled MCP servers and the configured Scoutbot allowlist. Add `--json` for
-expected and observed names. Exit codes are 0 for a match, 1 for drift and
-2 when Codex cannot report the evidence. This checks a fresh launch with
-the current home and directory. It does not inspect an existing thread,
-call MCP tools or send a model turn.
+that opt out of MCP. It checks hooks, native delegation, Scoutbot shell
+commands, enabled MCP servers and the configured Scoutbot allowlist.
+Doctor reads server settings separately and disables MCP before rendering
+native tools, so the preview does not start a required MCP server. A declared
+tool such as `apply_patch` does not prove a write would succeed. Add `--json`
+for fully qualified names and evidence sources. Exit codes are 0 for a match,
+1 for drift and 2 for insufficient evidence.
+
+The preview uses the current home and directory. It sends no model turn and
+executes no tools. At launch, Scout also checks the private app-server's
+`config/read` response before starting or resuming a restricted thread. If
+Codex cannot confirm the required settings, Scout stops that launch.
 
 From a project directory, inspect your identity and available harnesses:
 

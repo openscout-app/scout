@@ -213,6 +213,7 @@ describe("scout doctor --capabilities", () => {
     writeFileSync(join(home, "config.toml"), `
 [features]
 multi_agent_v2 = true
+hooks = true
 [mcp_servers.extra]
 command = "touch"
 args = [${JSON.stringify(marker)}]
@@ -220,7 +221,7 @@ required = true
 [mcp_servers.extra.env]
 SENSITIVE = "never-copy-this-value"
 `);
-    const { codexCapabilityReport } = await import("../codex-capability-report.ts");
+    const { codexCapabilityReport, renderCodexCapabilityReport } = await import("../codex-capability-report.ts");
     const result = await codexCapabilityReport(home, {
       ...process.env, CODEX_HOME: home, OPENSCOUT_CLI_BIN: process.execPath, OPENSCOUT_CODEX_BIN: Bun.which("codex")!,
     });
@@ -229,6 +230,13 @@ SENSITIVE = "never-copy-this-value"
     expect(result.checks.map(row => row.observed?.servers)).toEqual([["scout_role"], [], []]);
     expect(result.exitCode).toBe(0);
     expect(result.checks[0]?.observed?.allowedTools).toContain("ask");
+    expect(result.checks.every(check => check.observed?.hooks === false)).toBe(true);
+    expect(result.evidence.runtimeVerified).toBe(false);
+    const summary = renderCodexCapabilityReport(result);
+    expect(summary).toContain("No live thread");
+    expect(summary).toContain("hooks off");
+    expect(summary).toContain("Declared with MCP off");
+    expect(summary).not.toContain("never-copy-this-value");
     expect(result.checks.flatMap(row => row.observed?.tools ?? []).join(" ")).not.toContain("spawn_agent");
   }, 30_000);
 });

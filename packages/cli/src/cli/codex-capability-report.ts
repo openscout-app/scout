@@ -17,6 +17,7 @@ export async function codexCapabilityReport(currentDirectory: string, env: NodeJ
       servers: profile ? ["scout_role"] : [],
       allowedTools: [...(profile?.enabledTools ?? [])].sort(),
       subagents: false,
+      hooks: false,
       ...(profile ? { shell: false } : {}),
     };
     try {
@@ -43,17 +44,32 @@ export async function codexCapabilityReport(currentDirectory: string, env: NodeJ
   }));
   const exitCode = checks.some(c => c.state === "impaired") ? 1 : checks.some(c => c.state === "inconclusive") ? 2 : 0;
   return { schema: "scout.doctor.capabilities/v1", harness: "codex", version: inventory.selected?.version ?? null,
-    source: inventory.selected?.source ?? null, scope: "Launch preview in the selected directory. No model turn or MCP tool calls.", checks, exitCode };
+    source: inventory.selected?.source ?? null, scope: "Selected directory · resolved settings and native tool declarations only. No live thread, tool execution or model turn.",
+    evidence: { configuration: "codex mcp list/get and features list", nativeTools: "codex debug prompt-input with MCP disabled",
+      runtimeVerified: false }, checks, exitCode };
 }
 
 export function renderCodexCapabilityReport(report: Awaited<ReturnType<typeof codexCapabilityReport>>) {
   const lines = [`Codex ${report.version ?? "(version unavailable)"} · ${report.source ?? "unresolved"}`, report.scope];
+  const inventories = report.checks.flatMap(check => check.observed ? [check.observed.tools] : []);
+  const shared = (inventories[0] ?? []).filter(tool => inventories.every(list => list.includes(tool)));
+  const compact = (names: string[]) => names.map(name => name.replace(/^functions\.(exec\.)?/, "")).join(", ");
   for (const check of report.checks) {
     const mark = check.state === "ready" ? "OK" : check.state === "impaired" ? "FAIL" : "?";
     const observed = check.observed;
-    const detail = check.findings.length ? check.findings.join(". ")
-      : `no native subagents · ${observed?.servers.length ? "no shell · scout_role (" + observed.allowedTools.length + " allowed tools)" : "no MCP servers"}`;
-    lines.push(`${mark}  ${check.role}  ${detail}`);
+    if (check.findings.length || !observed) {
+      lines.push(`${mark}  ${check.role}  ${check.findings.join(". ")}`);
+      continue;
+    }
+    const mcp = observed.servers.length ? `scout_role (${observed.allowedTools.length} allowed tools)` : "no enabled MCP servers";
+    const shell = "shell" in check.expected ? " or shell commands" : "";
+    lines.push(`${mark}  ${check.role}  hooks off · ${mcp} · no native subagents${shell} declared`);
+    const additional = observed.tools.filter(tool => !shared.includes(tool));
+    if (additional.length) lines.push(`    Also declared · ${compact(additional)}`);
+  }
+  if (shared.length) {
+    lines.push("Declared with MCP off in all inspected roles", "    " + compact(shared));
+    lines.push("Tool declarations alone do not establish permission to write or run commands.");
   }
   return lines.join("\n");
 }
