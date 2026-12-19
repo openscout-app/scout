@@ -1,6 +1,6 @@
 import { signLocalAdminRequest } from "../mesh-access-local-auth.js";
 import { randomBytes } from "node:crypto";
-import { afterEach, expect } from "bun:test";
+import { afterAll, afterEach, expect } from "bun:test";
 import { appendFileSync, chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
@@ -37,11 +37,6 @@ function resolveBundledBrokerDaemon(): Promise<string | null> {
       try {
         const dir = mkdtempSync(join(tmpdir(), "openscout-broker-bundle-"));
         bundledBrokerDaemonDir = dir;
-        process.once("exit", () => {
-          if (bundledBrokerDaemonDir) {
-            rmSync(bundledBrokerDaemonDir, { recursive: true, force: true });
-          }
-        });
         const distDir = join(dir, "dist");
         mkdirSync(distDir, { recursive: true });
         writeFileSync(join(dir, "package.json"), readFileSync(join(runtimeDir, "package.json"), "utf8"), "utf8");
@@ -78,6 +73,21 @@ function resolveBundledBrokerDaemon(): Promise<string | null> {
     })();
   }
   return bundledBrokerDaemonPromise;
+}
+
+/** Where the current broker bundle lives, or null when there is none. */
+export function bundledBrokerDaemonDirectory(): string | null {
+  return bundledBrokerDaemonDir;
+}
+
+// `bun test` never fires process "exit", so each file that uses the harness
+// removes the bundle itself. Clearing the promise makes the next file rebuild it.
+async function removeBundledBrokerDaemon(): Promise<void> {
+  await bundledBrokerDaemonPromise;
+  const dir = bundledBrokerDaemonDir;
+  bundledBrokerDaemonPromise = null;
+  bundledBrokerDaemonDir = null;
+  if (dir) rmSync(dir, { recursive: true, force: true });
 }
 
 export type BrokerHarness = {
@@ -418,6 +428,8 @@ export function createBrokerDaemonTestHarness() {
     temporaryDirectories.clear();
   });
 
+  afterAll(removeBundledBrokerDaemon);
+
   async function startBroker(input: {
     controlHome?: string;
     env?: Record<string, string | undefined>;
@@ -453,7 +465,7 @@ export function createBrokerDaemonTestHarness() {
       protectedLocalUrls.add(baseUrl);
     }
     const derivedNodeId = `node-${basename(controlHome).toLowerCase().replace(/[^a-z0-9-]+/g, "-")}`;
-    // Pre-bundle broker-daemon.ts once per test runner process so each spawn skips
+    // Pre-bundle broker-daemon.ts once per test file so each spawn skips
     // cold-transpiling 1,600+ TS modules. Keep raw TS when a custom preload is supplied
     // (custom preloads may mock relative TS module paths).
     const brokerEntrypoint = !input.preload

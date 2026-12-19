@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { resolve } from "node:path";
-import { QUIET_PROCESS_FILES, sourceTestFiles, sourceTestPlan } from "../../scripts/test-source.ts";
+import { QUIET_PROCESS_FILES, TIMING_SENSITIVE_FILES, sourceTestFiles, sourceTestMode, sourceTestPlan } from "../../scripts/test-source.ts";
 
 test("CLI source plan runs every discovered test exactly once and isolates reuse suites by process", () => {
   const files = sourceTestFiles(resolve(import.meta.dir, "../.."));
@@ -11,11 +11,15 @@ test("CLI source plan runs every discovered test exactly once and isolates reuse
   for (const file of QUIET_PROCESS_FILES) {
     expect(groups.filter(group => group.includes(file))).toEqual([[file]]);
   }
+  // Only the main batch may share the host with other workers.
+  expect(groups[1]).toEqual([...TIMING_SENSITIVE_FILES]);
+  expect(groups.map(sourceTestMode)).toEqual(["--parallel=4", ...groups.slice(1).map(() => "--isolate")]);
 });
 test("CLI source plan refuses an empty, duplicate or incomplete inventory", () => {
   expect(() => sourceTestPlan([])).toThrow("empty/duplicate");
   expect(() => sourceTestPlan([...QUIET_PROCESS_FILES,QUIET_PROCESS_FILES[0]])).toThrow("empty/duplicate");
   expect(() => sourceTestPlan(QUIET_PROCESS_FILES.slice(1))).toThrow("missing quiet-process suite");
+  expect(() => sourceTestPlan(QUIET_PROCESS_FILES)).toThrow("missing timing-sensitive suite");
 });
 
 const supported = Bun.revision==="0d9b296af33f2b851fcbf4df3e9ec89751734ba4" && (process.platform==="darwin"&&process.arch==="arm64"||process.platform==="linux"&&process.arch==="x64");
