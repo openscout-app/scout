@@ -502,9 +502,9 @@ describe("scout-native browser profile process", () => {
       expect(await readProfileBrowserPid(dir, (pid) => pid === 5613)).toBe(5613);
       expect(await readProfileBrowserPid(dir, () => false)).toBeNull();
       expect(await resolveBrowserProfileProcess("agent-browser", {
-        supportDir: root, platform: "darwin", readMacProfileOwner: async () => ({ pid: 5613, bundleId: "com.google.Chrome" }),
+        supportDir: root, platform: "darwin", readMacProfileOwner: async () => ({ pid: 5613, bundleId: "org.chromium.Chromium" }),
       }))
-        .toEqual({ profile: "agent-browser", pid: 5613, bundleId: "com.google.Chrome" });
+        .toEqual({ profile: "agent-browser", pid: 5613, bundleId: "org.chromium.Chromium" });
       for (const name of ["work", "../agent-browser", ".hidden", " "]) {
         expect(await resolveBrowserProfileProcess(name, { supportDir: root, isAlive: () => true })).toBeNull();
       }
@@ -868,7 +868,7 @@ describe("two-mode normal-Chrome profile architecture & macOS com.google.Chrome 
       expect((await adapter.execute(tabs)).ok).toBe(true);
       expect(probes).toBeGreaterThan(0);
       probes = 0;
-      for (bundleId of ["com.google.Chrome.preview", null]) {
+      for (bundleId of ["com.google.Chrome.preview", "com.google.Chrome", null]) {
         expect((await adapter.execute(tabs)).ok).toBe(false);
         expect((await adapter.execute({ ...tabs, action: "open", url: "https://example.com" })).ok).toBe(false);
         expect((await adapter.execute({ ...tabs, action: "close", scope: "tab" })).ok).toBe(false);

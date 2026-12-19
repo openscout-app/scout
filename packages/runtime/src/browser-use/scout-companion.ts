@@ -64,6 +64,9 @@ export const COMPANION_NOT_SET_UP_MESSAGE =
   + "in the Scout profile, open its setup page (chrome://extensions > Scout Browser Companion > Extension options) "
   + "and choose \"This is Scout's profile\".";
 
+export const NAMED_SCOUT_PROFILE_MESSAGE =
+  "The extension cannot verify a named Chrome folder. Omit profile to use the paired Scout profile.";
+
 const NOT_RUNNING = "Scout Browser Companion bridge is not running (Scout Computer serves it on 127.0.0.1:4321).";
 
 export function readCompanionBridgeState(payload: unknown): CompanionBridgeState {
@@ -196,6 +199,11 @@ export function createScoutCompanionAdapter(options: CompanionAdapterOptions = {
       }
 
       const role = roleForRequest(request);
+      if (role === "scout" && request.profile) {
+        return fail(request, lease, at,
+          NAMED_SCOUT_PROFILE_MESSAGE,
+          { code: "companion_profile_mismatch", profileRole: role });
+      }
       if (role === "personal" && request.allowPersonalProfile !== true && lease?.personalProfilePermitted !== true) {
         return fail(
           request,

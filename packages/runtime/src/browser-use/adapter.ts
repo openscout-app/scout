@@ -92,13 +92,16 @@ export class BrowserRouter {
     return Promise.all(ordered.map((adapter) => adapter.health()));
   }
 
-  /** Active lease if still valid, else null. */
   /**
    * True when the Scout Browser Companion extension is connected in the kind of
    * normal Chrome profile this request is for: the Scout profile by default, or a
    * personal profile it was set up in (the personal grant is still checked).
    */
   private async companionDrivesRegularProfile(request: BrowserActionRequest): Promise<boolean> {
+    // The extension attests a role. Only native Chrome can target an exact Scout directory.
+    if (request.profile && (request.profileScope === "scout-scoped" || isDedicatedScoutDirectoryName(request.profile))) {
+      return false;
+    }
     const companion = this.adapters.get("scout-companion");
     if (!companion) return false;
     const reading = await companion.health();
@@ -110,6 +113,7 @@ export class BrowserRouter {
     return Boolean(reading.profiles?.some((p) => p.mode === "regular" && p.profileScope === scope));
   }
 
+  /** Active lease if still valid, else null. */
   currentLease(): BrowserLease | null {
     if (this.lease && this.lease.expiresAt <= this.now()) {
       this.lease = null;

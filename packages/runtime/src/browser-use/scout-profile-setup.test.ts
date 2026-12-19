@@ -110,6 +110,13 @@ describe("Scout profile setup", () => {
       expect(unassigned.steps.find((s) => s.id === "extension")?.status).toBe("not_set_up");
       expect(unassigned.next).toContain("This is Scout's profile");
 
+      const staging = await setupScoutChromeProfile({
+        native: f.native, companion: companionWith({ ok: true, browsers: ["chrome-scout"] }),
+        profile: "Scout-Staging", dryRun: true,
+      });
+      expect(staging.ok).toBe(false);
+      expect(staging.steps.at(-1)).toMatchObject({ id: "extension", status: "failed" });
+
       const personal = await setupScoutChromeProfile({
         native: f.native,
         companion: companionWith({ ok: true, browsers: ["chrome-scout"] }),

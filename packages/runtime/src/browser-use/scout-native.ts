@@ -30,6 +30,7 @@ import {
   type BrowserWindowBounds,
 } from "@openscout/protocol";
 import type { BrowserAdapter } from "./adapter.js";
+import { NAMED_SCOUT_PROFILE_MESSAGE } from "./scout-companion.js";
 import { nativeDarwinProcessSource } from "../supervision-handoff/darwin-process-source.js";
 import { decodeDarwinExecutablePath } from "../supervision-handoff/process-sampling.js";
 
@@ -1576,8 +1577,12 @@ async function readMacProfileOwner(dir: string): Promise<{ pid: number; bundleId
   return { pid, bundleId: null };
 }
 
-function allowedMacProfileOwner(owner: Awaited<ReturnType<typeof readMacProfileOwner>>): owner is { pid: number; bundleId: string } {
-  return !!owner?.bundleId && !isAlternateChromeChannel({ bundleId: owner.bundleId });
+function allowedMacProfileOwner(
+  owner: Awaited<ReturnType<typeof readMacProfileOwner>>,
+  allowForeignPersonalChrome: boolean,
+): owner is { pid: number; bundleId: string } {
+  if (!owner?.bundleId || isAlternateChromeChannel({ bundleId: owner.bundleId })) return false;
+  return owner.bundleId.toLowerCase() !== "com.google.chrome" || allowForeignPersonalChrome;
 }
 
 /**
@@ -1597,7 +1602,8 @@ export async function resolveBrowserProfileProcess(
   if (!dir) return null;
   if (platform === "darwin") {
     const owner = await (options.readMacProfileOwner ?? readMacProfileOwner)(dir);
-    return allowedMacProfileOwner(owner) ? { profile: name, ...owner } : null;
+    const allowForeign = isTruthyEnvFlag(process.env[PERSONAL_CHROME_FOREIGN_DIR_OVERRIDE_ENV]);
+    return allowedMacProfileOwner(owner, allowForeign) ? { profile: name, ...owner } : null;
   }
   const pid = await readProfileBrowserPid(dir, options.isAlive);
   if (pid === null) return null;
@@ -2007,7 +2013,7 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
 
     const activeInfo = await readDevToolsActivePortInfo(verifiedDir);
     if (!activeInfo?.wsPath) return null;
-    if (platform === "darwin" && !allowedMacProfileOwner(await macOwner(verifiedDir))) return null;
+    if (platform === "darwin" && !allowedMacProfileOwner(await macOwner(verifiedDir), allowForeignPersonalChrome)) return null;
     if (expected && (activeInfo.port !== expected.port || activeInfo.wsPath !== expected.wsPath)) {
       return null;
     }
@@ -3190,6 +3196,10 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
             };
           }
 
+          const namedScout = profileScope === "scout-scoped" && !!request.profile;
+          const unavailable = namedScout
+            ? { code: "companion_profile_mismatch", message: NAMED_SCOUT_PROFILE_MESSAGE }
+            : { code: "companion_not_connected", message: scoutProfileNotPairedMessage(profileMatch.directory ?? scoutProfileDirectory) };
           if (request.action === "open") {
             if (!request.url) {
               return {
@@ -3252,8 +3262,8 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
                 ...(regularCdpAuthorized && regularCdp ? { cdpPort: regularCdp.port } : {}),
                 note: regularCdpAuthorized && regularCdp
                   ? `Opened in regular Chrome (${profileScope}) with authorized opt-in remote debugging active on port ${regularCdp.port}.`
-                  : `Opened in regular Chrome (${profileScope} profile '${profileName ?? profileDirectory ?? scoutProfileDirectory}'). ${scoutProfileNotPairedMessage(profileDirectory ?? scoutProfileDirectory)}`,
-                ...(regularCdpAuthorized ? {} : { code: "companion_not_connected" }),
+                  : `Opened in regular Chrome (${profileScope} profile '${profileName ?? profileDirectory}'). ${unavailable.message}`,
+                ...(regularCdpAuthorized ? {} : { code: unavailable.code }),
               },
               at,
             };
@@ -3318,9 +3328,9 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
             leaseId: lease?.leaseId,
             url: request.url,
             controlAvailable: false,
-            error: scoutProfileNotPairedMessage(profileMatch.directory ?? scoutProfileDirectory),
+            error: unavailable.message,
             data: {
-              code: "companion_not_connected",
+              code: unavailable.code,
               profile: profileMatch.name,
               ...(profileMatch.directory ? { profileDirectory: profileMatch.directory } : {}),
               profileScope,
