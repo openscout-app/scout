@@ -5,6 +5,7 @@ import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } 
 import {
   CHECKPOINT_SCHEMA,
   CHECKPOINT_SHOW_MEDIA_TYPE,
+  SHOW_ID_PATTERN,
   SHOW_LIMITS,
   serializeCheckpoint,
   validateCheckpoint,
@@ -13,6 +14,7 @@ import {
   type ScoutShow,
   type ScoutShowRevision,
   type ScoutShowTombstone,
+  type ScoutShowVisibilityResult,
   type ShowAudience,
 } from "@openscout/protocol";
 import { execSystemFile } from "./system-probes/exec.js";
@@ -73,6 +75,13 @@ export interface ShowDetail {
   show: ScoutShow;
   revisions: ScoutShow[];
   packet: ScoutShow[];
+  removed: boolean;
+}
+
+// One publication is one card, including any attachments. The next publication
+// of the same source gets a new key, even when it shares the same itemId.
+function publicationKey(show: ScoutShow): string {
+  return show.packetId ?? show.id;
 }
 
 // Check both lexical and resolved paths: a harmless symlink must not launder a secret.
@@ -268,16 +277,68 @@ export class BrokerShowStore {
       if (this.loadPromise === pending) this.loadPromise = null;
     }
   }
-  async list(projectRoot: string, since = 0): Promise<ScoutShow[]> {
-    const root = await realpath(projectRoot);
-    return (await this.records()).filter(r => r.projectRoot === root && r.createdAt > since);
+  // Keep list visibility separate from immutable snapshots and their byte store.
+  // A sibling file survives both staging sweeps, including on older runtimes,
+  // and its atomic replacement doesn't invalidate the snapshot directory cache.
+  private get removedPath(): string {
+    return join(dirname(this.directory), `${basename(this.directory)}.removed.json`);
   }
-  /** Every project's shows after `since`, oldest first. */
-  async listAll(since = 0): Promise<ScoutShow[]> {
-    return (await this.records()).filter(r => r.createdAt > since);
+  private async removedKeys(): Promise<Set<string>> {
+    try {
+      const keys: unknown = JSON.parse(await readFile(this.removedPath, "utf8"));
+      if (Array.isArray(keys) && keys.every(key => typeof key === "string" && SHOW_ID_PATTERN.test(key))) return new Set(keys);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return new Set();
+    }
+    throw new ShowError("show_visibility_unavailable", 503);
+  }
+  async setRemoved(id: string, removed: boolean, dryRun = false): Promise<ScoutShowVisibilityResult> {
+    if (this.busy) throw new ShowError("show_busy_retry", 409);
+    this.busy = true;
+    try {
+      const key = publicationKey(await this.get(id));
+      // Never write a damaged packet key that would make the next list unreadable.
+      if (!SHOW_ID_PATTERN.test(key)) throw new ShowError("show_visibility_unavailable", 503);
+      const records = await this.records();
+      const count = records.filter(r => publicationKey(r) === key).length;
+      if (!count) throw new ShowError("show_not_found", 404);
+      const keys = await this.removedKeys();
+      const changed = keys.has(key) !== removed;
+      if (changed && !dryRun) {
+        if (removed) keys.add(key);
+        else keys.delete(key);
+        // Forget evicted publications when the next visibility change is saved.
+        const retained = new Set(records.map(publicationKey));
+        const next = [...keys].filter(k => retained.has(k));
+        const temp = `${this.removedPath}.${randomUUID()}.tmp`;
+        try {
+          await writeFile(temp, JSON.stringify(next), { flag: "wx", mode: 0o600, flush: true });
+          await rename(temp, this.removedPath);
+        } catch {
+          await rm(temp, { force: true }).catch(() => {});
+          throw new ShowError("show_visibility_unavailable", 503);
+        }
+      }
+      return { id, removed, count, changed, dryRun };
+    } finally {
+      this.busy = false;
+    }
+  }
+  async list(projectRoot: string, since = 0, removed = false): Promise<ScoutShow[]> {
+    const root = await realpath(projectRoot);
+    return (await this.listAll(since, removed)).filter(r => r.projectRoot === root);
+  }
+  /** Every project's visible (or only removed) shows after `since`, oldest first. */
+  async listAll(since = 0, removed = false): Promise<ScoutShow[]> {
+    const [all, keys] = await Promise.all([this.records(), this.removedKeys()]);
+    return all.filter(r => r.createdAt > since && keys.has(publicationKey(r)) === removed);
+  }
+  /** Lineage is evidence about retained snapshots, not a view of the gallery. */
+  async listForFlight(flightId: string): Promise<ScoutShow[]> {
+    return (await this.records()).filter(r => r.flightId === flightId);
   }
   async get(id: string): Promise<ScoutShow> {
-    if (!/^[a-f0-9-]{36}$/.test(id)) throw new ShowError("show_not_found", 404);
+    if (!SHOW_ID_PATTERN.test(id)) throw new ShowError("show_not_found", 404);
     if (this.cachedById !== null && this.cachedStamp !== null) {
       const currentStamp = await this.readDirStamp();
       if (sameDirStamp(this.cachedStamp, currentStamp)) {
@@ -291,6 +352,12 @@ export class BrokerShowStore {
   }
   /** Fetch one show with all retained revisions of its item and sibling exhibits of its packet. */
   async detail(id: string): Promise<ShowDetail> {
+    const detail = await this.snapshotDetail(id);
+    const removed = (await this.removedKeys()).has(publicationKey(detail.show));
+    return { ...detail, removed };
+  }
+  // Idempotent publication retries only need the original snapshots, not list state.
+  private async snapshotDetail(id: string): Promise<Omit<ShowDetail, "removed">> {
     const show = await this.get(id);
     const all = await this.records();
     const revisions = all.filter(r => r.itemId === show.itemId);
@@ -309,7 +376,7 @@ export class BrokerShowStore {
   }
   /** Read an immutable provenance tombstone retained after a superseded Show payload was evicted. */
   async tombstone(id: string): Promise<ScoutShowTombstone | null> {
-    if (!/^[a-f0-9-]{36}$/.test(id)) return null;
+    if (!SHOW_ID_PATTERN.test(id)) return null;
     try {
       return JSON.parse(await readFile(join(this.directory, `${id}.tombstone.json`), "utf8")) as ScoutShowTombstone;
     } catch {
@@ -391,7 +458,7 @@ export class BrokerShowStore {
         });
         if (index === 0 && result.replayed) {
           replayed = true;
-          const detail = await this.detail(result.show.id);
+          const detail = await this.snapshotDetail(result.show.id);
           return { show: detail.show, shows: detail.packet, replayed: true };
         }
         shows.push(result.show);
@@ -438,7 +505,7 @@ export class BrokerShowStore {
         requestId: input.requestId,
       });
       if (manifestResult.replayed) {
-        const detail = await this.detail(manifestResult.show.id);
+        const detail = await this.snapshotDetail(manifestResult.show.id);
         return { show: detail.show, shows: detail.packet, replayed: true };
       }
       const shows: ScoutShow[] = [manifestResult.show];

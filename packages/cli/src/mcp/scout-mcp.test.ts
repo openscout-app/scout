@@ -3691,7 +3691,64 @@ test("show MCP is discoverable and sends local path, caption and resolved caller
     expect(tool?.description).toContain("screenshot"); expect(tool?.description).toContain("document");
     const result = await client.callTool({ name: "show", arguments: { path: "preview.mp4", caption: "The working flow" } });
     expect(result.isError).not.toBe(true);
+    expect(result.structuredContent).toMatchObject({ id: "show-test" });
     expect(requests).toEqual([{ path: "/v1/shows", body: { path: "preview.mp4", caption: "The working flow", caller: { actorId: "agent-test", currentDirectory: "/tmp/openscout-test", metadata: { sessionId: "019ddb1b-test-thread", harness: "codex" } } } }]);
+  } finally { globalThis.fetch = originalFetch; }
+});
+
+test("show MCP keeps removal and restoration distinct from publishing", async () => {
+  const originalFetch = globalThis.fetch;
+  const requests: unknown[] = [];
+  const id = "16c752aa-0060-42f5-911b-b5ca75b63bb5";
+  try {
+    globalThis.fetch = (async (input, init) => {
+      const body = JSON.parse(String(init?.body));
+      requests.push([new URL(String(input)).pathname, body]);
+      return Response.json({ id, ...body, count: 1, changed: true });
+    }) as typeof fetch;
+    const { client } = await connectTestServer({});
+    const tool = (await client.listTools()).tools.find(t => t.name === "show");
+    expect(tool?.inputSchema.properties).toMatchObject({ remove: expect.anything(), restore: expect.anything(), dryRun: expect.anything() });
+    for (const args of [{ remove: id, dryRun: true }, { remove: id }, { restore: id, dryRun: true }, { restore: id }]) {
+      const result = await client.callTool({ name: "show", arguments: args });
+      expect(result.structuredContent).toMatchObject({ id, removed: !!args.remove, dryRun: !!args.dryRun });
+    }
+    for (const args of [
+      { remove: id, restore: id }, { remove: id, path: "file.txt" }, { restore: id, caption: "" }, { restore: id, paths: [] },
+      { path: "file.txt", dryRun: true }, { dryRun: false }, { remove: "../wrong" }, { remove: id, dryRun: "true" }, { remove: id, dry_run: true },
+    ]) {
+      expect((await client.callTool({ name: "show", arguments: args })).isError).toBe(true);
+    }
+    expect(requests).toEqual([[true, true], [true, false], [false, true], [false, false]].map(([removed, dryRun]) =>
+      [`/v1/shows/${id}/visibility`, { removed, dryRun }]));
+    for (const response of [
+      Response.json({ error: "not_found" }, { status: 404 }),
+      Response.json({ id, removed: true, count: 1, changed: true, dryRun: true }),
+    ]) {
+      globalThis.fetch = (async () => response) as unknown as typeof fetch;
+      expect((await client.callTool({ name: "show", arguments: { remove: id } })).isError).toBe(true);
+    }
+  } finally { globalThis.fetch = originalFetch; }
+});
+
+test("show MCP does not expose visibility to a remote principal or the read-only Codex Canvas", async () => {
+  const originalFetch = globalThis.fetch;
+  let calls = 0;
+  try {
+    globalThis.fetch = (async () => { calls++; throw new Error("unexpected request"); }) as unknown as typeof fetch;
+    const remote = await connectTestServer({}, {}, true);
+    const canvas = await connectTestServer({}, { OPENSCOUT_MCP_PROFILE: "codex" });
+    for (const { client } of [remote, canvas]) {
+      const tool = (await client.listTools()).tools.find(t => t.name === "show");
+      expect(tool?.inputSchema.properties).toBeDefined();
+      expect(tool?.inputSchema.properties).not.toHaveProperty("remove");
+      expect(tool?.inputSchema.properties).not.toHaveProperty("restore");
+      const result = await client.callTool({ name: "show", arguments: { remove: "16c752aa-0060-42f5-911b-b5ca75b63bb5" } });
+      expect(result.isError).toBe(true);
+    }
+    const preview = await canvas.client.callTool({ name: "show", arguments: { title: "Test", content: "Preview only" } });
+    expect(preview.structuredContent).toMatchObject({ audience: "Canvas" });
+    expect(calls).toBe(0);
   } finally { globalThis.fetch = originalFetch; }
 });
 

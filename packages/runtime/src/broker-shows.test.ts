@@ -1,13 +1,13 @@
 import { randomUUID } from "node:crypto";
 import { afterEach, expect, spyOn, test } from "bun:test";
-import { mkdtemp, mkdir, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { EventEmitter } from "node:events";
 import type { ScoutShow } from "@openscout/protocol";
 import { BrokerShowStore, assertShowPath } from "./broker-show-store.js";
 import { handleShowRoute, showByteRange } from "./broker-shows-http.js";
-import type { RuntimeHttpRequestLike, RuntimeHttpResponseLike } from "./portable-types.js";
+import type { RuntimeHttpRequestLike, RuntimeHttpResponseLike, RuntimeRequestTransportContext } from "./portable-types.js";
 const dirs: string[] = [];
 afterEach(async () => { for (const dir of dirs.splice(0)) await rm(dir, { recursive: true, force: true }); });
 async function fixture(limits = { fileBytes: 128, storeBytes: 256, records: 100 }) {
@@ -71,14 +71,21 @@ test("parses bounded, open-ended and suffix ranges; rejects invalid or multipart
   for (const range of ["bytes=10-", "bytes=5-2", "bytes=-0", "bytes=0-1,3-4", "bytes=-", "words=1-2"]) expect(() => showByteRange(range, 10)).toThrow();
   expect(() => showByteRange("bytes=0-", 0)).toThrow();
 });
-async function http(store: BrokerShowStore, path: string, options: { method?: string; body?: unknown; range?: string; remote?: boolean } = {}) {
+async function http(store: BrokerShowStore | undefined, path: string, options: {
+  method?: string; body?: unknown; range?: string; headers?: RuntimeHttpRequestLike["headers"];
+  context?: RuntimeRequestTransportContext | null;
+} = {}) {
   const req = new EventEmitter() as EventEmitter & RuntimeHttpRequestLike;
-  Object.assign(req, { method: options.method || "GET", headers: { "content-type": "application/json", range: options.range }, transportContext: { transport: options.remote ? "remote" : "loopback" }, resume() {}, destroy() {} });
+  Object.assign(req, {
+    method: options.method || "GET", headers: { "content-type": "application/json", range: options.range, ...options.headers },
+    transportContext: options.context === null ? undefined : options.context ?? { transport: "loopback" }, resume() {}, destroy() {},
+  });
   const res = new EventEmitter() as EventEmitter & RuntimeHttpResponseLike;
   let status = 0; let headers: Record<string, unknown> = {}; const chunks: Buffer[] = [];
   Object.assign(res, { writeHead(code: number, values: Record<string, unknown>) { status = code; headers = values; }, write(chunk: string | Buffer) { chunks.push(Buffer.from(chunk)); return true; }, end(chunk?: string | Buffer) { if (chunk) chunks.push(Buffer.from(chunk)); }, getHeader(name: string) { return headers[name]; } });
   const pending = handleShowRoute(req, res, new URL(path, "http://localhost"), { store, snapshot: () => ({ agents: { "agent-test": { id: "agent-test" } } as never, endpoints: {} }) });
-  if (options.body) { req.emit("data", Buffer.from(JSON.stringify(options.body))); req.emit("end"); }
+  if (options.body !== undefined) req.emit("data", Buffer.from(JSON.stringify(options.body)));
+  req.emit("end");
   await pending;
   return { status, headers, bytes: Buffer.concat(chunks) };
 }
@@ -86,15 +93,151 @@ test("local create/list/capability and byte GET, remote refusal, range 206 and 4
   const { workspace, store, input } = await fixture(); await writeFile(join(workspace, input.path), "abcdef");
   const created = await http(store, "/v1/shows", { method: "POST", body: { path: input.path, caption: "Look", caller: { actorId: input.agentId, currentDirectory: workspace } } });
   expect(created.status).toBe(201); const show = JSON.parse(created.bytes.toString()).show;
-  expect((await http(store, "/v1/shows/capability")).bytes.toString()).toContain('"shows.v1":true');
+  expect(JSON.parse((await http(store, "/v1/shows/capability")).bytes.toString())).toMatchObject({ "shows.v1": true, "shows.visibility": true });
+  expect(JSON.parse((await http(undefined, "/v1/shows/capability")).bytes.toString())["shows.visibility"]).toBe(false);
   expect((await http(store, `/v1/shows?projectRoot=${encodeURIComponent(workspace)}`)).bytes.toString()).toContain(show.id);
   const bytes = await http(store, `/v1/shows/${show.id}/bytes`, { range: "bytes=1-3" });
   expect(bytes.status).toBe(206); expect(bytes.bytes.toString()).toBe("bcd");
   expect(bytes.headers["content-range"]).toBe("bytes 1-3/6");
   expect(bytes.headers["content-disposition"]).toBe("attachment");
   expect((await http(store, `/v1/shows/${show.id}/bytes`, { range: "bytes=99-" })).status).toBe(416);
-  expect((await http(store, "/v1/shows/capability", { remote: true })).status).toBe(403);
-  expect((await http(store, `/v1/shows/${show.id}/bytes`, { remote: true })).status).toBe(403);
+  expect((await http(store, "/v1/shows/capability", { context: { transport: "remote" } })).status).toBe(403);
+  expect((await http(store, `/v1/shows/${show.id}/bytes`, { context: { transport: "remote" } })).status).toBe(403);
+});
+
+test("removal follows the selected packet and survives restarts without breaking its link or removing later submissions", async () => {
+  const { dir, workspace, store, input } = await fixture();
+  await writeFile(join(workspace, input.path), "before");
+  await writeFile(join(workspace, "other.txt"), "after");
+  const packet = await store.showPacket({ ...input, paths: [input.path, "other.txt"], requestId: "pair" });
+  const id = packet.show.id;
+  const sibling = packet.shows[1]!.id;
+  const metadata = join(store.directory, `${id}.json`);
+  const original = await readFile(metadata);
+  const index = join(dir, "store.removed.json");
+  const events: string[] = [];
+  store.subscribe(show => events.push(show.id));
+  const route = `/v1/shows/${sibling}/visibility`;
+  const change = (body: unknown) => http(store, route, { method: "POST", body });
+  const preview = await change({ removed: true, dryRun: true });
+  expect(JSON.parse(preview.bytes.toString())).toEqual({ id: sibling, count: 2, removed: true, dryRun: true, changed: true });
+  await expect(stat(index)).rejects.toMatchObject({ code: "ENOENT" });
+  expect(JSON.parse((await http(store, "/v1/shows")).bytes.toString())).toEqual({ shows: packet.shows, removed: false });
+  const applied = await change({ removed: true });
+  expect(applied.status).toBe(200);
+  expect(JSON.parse(applied.bytes.toString())).toEqual({ id: sibling, count: 2, removed: true, dryRun: false, changed: true });
+  const stamp = await stat(index);
+  expect(stamp.mode & 0o777).toBe(0o600);
+  expect((await store.setRemoved(id, true)).changed).toBe(false);
+  expect((await store.setRemoved(id, false, true)).changed).toBe(true);
+  expect((await stat(index)).ino).toBe(stamp.ino);
+  expect(await store.list(workspace)).toEqual([]);
+  expect((await store.showPacket({ ...input, paths: [input.path, "other.txt"], requestId: "pair" })).replayed).toBe(true);
+  expect(await store.listAll()).toEqual([]);
+  const next = await store.show(input);
+  const restarted = new BrokerShowStore(store.directory, "node-test");
+  expect(await restarted.listAll()).toEqual([next]);
+  expect(await restarted.list(workspace, 0, true)).toEqual(packet.shows);
+  expect(await restarted.list(workspace, packet.show.createdAt, true)).toEqual([packet.shows[1]!]);
+  expect(await restarted.list(dir, 0, true)).toEqual([]);
+  const removed = await http(restarted, "/v1/shows?removed=1");
+  expect(JSON.parse(removed.bytes.toString())).toEqual({ removed: true, shows: packet.shows });
+  const detail = JSON.parse((await http(restarted, `/v1/shows/${id}`)).bytes.toString());
+  expect(detail).toMatchObject({ removed: true, show: { id }, url: expect.stringContaining(`/show/${id}`) });
+  expect(detail.packet).toEqual(packet.shows);
+  expect(detail.revisions).toEqual([packet.show, next]);
+  expect((await http(restarted, `/v1/shows/${id}/bytes`)).bytes.toString()).toBe("before");
+  expect(await readFile(join(workspace, "other.txt"), "utf8")).toBe("after");
+  const undo = await http(restarted, `/v1/shows/${id}/visibility`, {
+    method: "POST", context: { transport: "unix-socket" }, body: { removed: false },
+  });
+  expect(JSON.parse(undo.bytes.toString())).toEqual({ id, removed: false, count: 2, changed: true, dryRun: false });
+  expect((await restarted.setRemoved(id, false)).changed).toBe(false);
+  expect((await restarted.detail(sibling)).removed).toBe(false);
+  expect(await restarted.listAll()).toEqual([...packet.shows, next]);
+  expect((await restarted.setRemoved(next.id, true)).count).toBe(1);
+  expect(await restarted.listAll()).toEqual(packet.shows);
+  expect(await readFile(metadata)).toEqual(original);
+  expect(events).toEqual([next.id]);
+});
+
+test("visibility leaves lineage live, never revives an eviction and prunes only unretained publications", async () => {
+  const { dir, workspace, store, input } = await fixture({ fileBytes: 128, storeBytes: 256, records: 3 });
+  await writeFile(join(workspace, input.path), "one");
+  const first = await store.show({ ...input, flightId: "flight", invocationId: "invocation" });
+  const redacted = await store.redactedVersion(first.id);
+  const pending = store.setRemoved(first.id, true);
+  await expect(store.show(input)).rejects.toThrow("show_busy_retry");
+  await pending;
+  expect(await store.listAll()).toEqual([]);
+  expect(await store.listForFlight("flight")).toEqual([first]);
+  expect(await store.redactedVersion(first.id)).toEqual(redacted);
+  await writeFile(join(workspace, "asset.txt"), "asset");
+  const pair = await store.showPacket({ ...input, paths: [input.path, "asset.txt"] });
+  await store.setRemoved(pair.show.id, true);
+  const next = await store.show(input);
+  const tombstone = await store.tombstone(first.id);
+  expect(tombstone).toMatchObject({ sha256: first.sha256, flightId: "flight", invocationId: "invocation" });
+  await expect(store.setRemoved(first.id, false)).rejects.toThrow("show_not_found");
+  await store.setRemoved(next.id, true);
+  const restarted = new BrokerShowStore(store.directory, store.nodeId);
+  expect(await restarted.listAll(0, true)).toEqual([...pair.shows, next]);
+  expect(JSON.parse(await readFile(join(dir, "store.removed.json"), "utf8"))).toEqual([pair.show.packetId, next.id]);
+  expect(await restarted.tombstone(first.id)).toEqual(tombstone);
+});
+
+test("an unreadable visibility list cannot be overwritten or silently bring back removed cards", async () => {
+  const { dir, workspace, store, input } = await fixture();
+  await writeFile(join(workspace, input.path), "local");
+  const show = await store.show(input);
+  await store.setRemoved(show.id, true);
+  const path = join(dir, "store.removed.json");
+  for (const corrupt of ["invalid", '["not-a-show"]']) {
+    await writeFile(path, corrupt);
+    await expect(store.listAll()).rejects.toThrow("show_visibility_unavailable");
+    const undo = await http(store, `/v1/shows/${show.id}/visibility`, { method: "POST", body: { removed: false } });
+    expect(undo.status).toBe(503);
+    expect(await readFile(path, "utf8")).toBe(corrupt);
+  }
+  expect(await store.get(show.id)).toEqual(show);
+});
+
+test("show visibility rejects unauthorized and invalid writes without changing the card", async () => {
+  const { workspace, store, input } = await fixture();
+  await writeFile(join(workspace, input.path), "local");
+  const show = await store.show(input);
+  const path = `/v1/shows/${show.id}/visibility`;
+  const post = { method: "POST", body: { removed: true } };
+  const denied: (RuntimeRequestTransportContext | null)[] = [
+    null, { transport: "remote" },
+    { transport: "loopback", peer: { keyId: "peer", tier: "control" } },
+    { transport: "loopback", guest: { keyId: "guest", grantId: "grant" } },
+    { transport: "unix-socket", scoped: {} as NonNullable<RuntimeRequestTransportContext["scoped"]> },
+    { transport: "loopback", principal: { kind: "mesh_peer", keyId: "peer", tier: "control" } },
+  ];
+  for (const context of denied) {
+    expect((await http(store, path, { ...post, context })).status).toBe(403);
+    expect((await http(store, "/v1/shows?removed=1", { context })).status).toBe(403);
+  }
+  for (const headers of [{ origin: "https://example.test" }, { origin: "null" }, { "x-openscout-forwarded-node-id": "peer" }]) {
+    expect((await http(store, path, { ...post, headers })).status).toBe(403);
+  }
+  for (const body of [null, {}, { removed: "true" }, { removed: true, dryRun: "true" }, { removed: true, all: true }, { removed: true, caller: {} }]) {
+    expect((await http(store, path, { ...post, body })).status).toBe(400);
+  }
+  expect((await http(store, path, { ...post, body: { removed: true, pad: "x".repeat(1024) } })).status).toBe(413);
+  for (const type of [undefined, "text/plain"]) {
+    expect((await http(store, path, { ...post, headers: { "content-type": type } })).status).toBe(415);
+  }
+  expect((await http(store, path + "?dryRun=true", post)).status).toBe(400);
+  expect((await http(store, "/v1/shows?removed=1&removed=0")).status).toBe(400);
+  expect((await http(undefined, path, post)).status).toBe(503);
+  expect((await http(store, `/v1/shows/${randomUUID()}/visibility`, post)).status).toBe(404);
+  expect((await http(store, `/v1/shows/${show.itemId}/visibility`, post)).status).toBe(404);
+  const copying = store.showRequest({ ...input, requestId: "copying" });
+  expect((await http(store, path, post)).status).toBe(409);
+  const copy = await copying;
+  expect(await store.listAll()).toEqual([show, copy.show]);
 });
 
 test("event stream filters by canonical project and only publishes committed shows", async () => {
@@ -350,7 +493,9 @@ test("publishes inline scout.checkpoint/v1 exhibits and asset packets over /v1/s
   expect(blobRes.status).toBe(200);
   expect(JSON.parse(blobRes.bytes.toString()).subject.head).toBe(head);
 
-  // Same requestId + same content replays cleanly with 200
+  // A checkpoint and its asset are one publication. Replay doesn't restore it.
+  expect((await store.setRemoved(body.shows[1]!.id, true)).count).toBe(2);
+  expect(await store.listAll()).toEqual([]);
   const replay = await http(store, "/v1/shows", {
     method: "POST",
     body: {
@@ -368,6 +513,9 @@ test("publishes inline scout.checkpoint/v1 exhibits and asset packets over /v1/s
   expect(replayBody.replayed).toBe(true);
   expect(replayBody.show.id).toBe(body.show.id);
   expect(replayBody.shows).toHaveLength(2);
+  expect(await store.listAll()).toEqual([]);
+  expect((await store.setRemoved(body.show.id, false)).count).toBe(2);
+  expect(await store.listAll()).toEqual(body.shows);
 });
 
 test("caches show records in memory across repeated reads, updates on write/eviction, and invalidates on external disk edits", async () => {
@@ -391,7 +539,10 @@ test("caches show records in memory across repeated reads, updates on write/evic
   expect(byProject.map(s => s.id)).toEqual([first.id, second.id]);
   expect(loadSpy).toHaveBeenCalledTimes(1);
 
-  // Repeated warm reads do not touch disk beyond directory stat.
+  // Neither warm reads nor an independent visibility write reload the snapshots.
+  await restarted.setRemoved(first.id, true);
+  expect(await restarted.list(workspace)).toEqual([second]);
+  await restarted.setRemoved(first.id, false);
   for (let i = 0; i < 5; i++) {
     expect((await restarted.listAll()).map(s => s.id)).toEqual([first.id, second.id]);
     expect((await restarted.list(workspace)).map(s => s.id)).toEqual([first.id, second.id]);

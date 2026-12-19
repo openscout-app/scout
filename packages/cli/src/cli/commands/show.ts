@@ -1,10 +1,11 @@
 import { resolve } from "node:path";
-import { SHOW_AUDIENCES, type ShowAudience } from "@openscout/protocol";
+import { SHOW_AUDIENCES, SHOW_ID_PATTERN, type ShowAudience } from "@openscout/protocol";
 import { requestScoutBrokerJson, ScoutBrokerHttpError } from "@openscout/runtime/client";
 import { resolveBrokerSocketPathForBaseUrl } from "@openscout/runtime/daemon";
 import type { ScoutCommandContext } from "../context.ts";
 import { ScoutCliError } from "../errors.ts";
 import { resolveScoutBrokerUrl, resolveScoutSenderId } from "../../lib/core/broker/service.ts";
+import { setShowVisibility } from "../../lib/core/broker/show-visibility.ts";
 import { resolveShowInputs } from "./show-brief.ts";
 
 type ShowResult = {
@@ -16,7 +17,10 @@ type ShowResult = {
 
 const USAGE = [
   "Usage: scout show <path> [more-paths...] [--title <text>] [--caption <text>] [--question <text>]... [--audience pair|review|social]",
+  "       scout show --remove <show-id> [--dry-run]",
+  "       scout show --restore <show-id> [--dry-run]",
   "Publish workspace files, architecture diagrams (*.arc.json), studies, or a brief folder to a clickable Scout Show URL. Never show secrets.",
+  "Remove a card and its attachments from Shows. The files and direct link still work.",
   "",
   "Conventions:",
   "  - *.arc.json with nodeData.<id>.source.path enables live diff badges and click-to-slice code diffs.",
@@ -72,6 +76,23 @@ function parseShowArgs(args: string[]): {
 export async function runShowCommand(context: ScoutCommandContext, args: string[]): Promise<void> {
   if (args.includes("--help") || args.includes("-h")) {
     context.output.writeText(USAGE);
+    return;
+  }
+  if (args.some(arg => arg === "--remove" || arg === "--restore" || arg === "--dry-run")) {
+    const [action, id, ...extra] = args.filter(arg => arg !== "--dry-run");
+    if ((action !== "--remove" && action !== "--restore") || extra.length || args.length > 3 || !id || !SHOW_ID_PATTERN.test(id)) {
+      throw new ScoutCliError(USAGE);
+    }
+    const removed = action === "--remove";
+    const dryRun = args.includes("--dry-run");
+    const result = await setShowVisibility(resolveScoutBrokerUrl(), id, removed, dryRun);
+    context.output.writeValue(result, (value) => {
+      const verb = !value.changed ? (removed ? "Already removed" : "Already visible")
+        : dryRun ? (removed ? "Would remove" : "Would restore")
+        : removed ? "Removed" : "Restored";
+      const undo = !dryRun && removed ? `\nUndo with scout show --restore ${id}` : "";
+      return `${verb} ${value.id} (${value.count} ${value.count === 1 ? "item" : "items"})${undo}`;
+    });
     return;
   }
   const parsed = parseShowArgs(args);

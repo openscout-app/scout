@@ -458,6 +458,7 @@ const expectedRouteInventory = [
   "POST /v1/shares/evaluate",
   "POST /v1/shares/revoke",
   "POST /v1/shows",
+  "POST /v1/shows/:id/visibility",
   "POST /v1/skills/run",
   "POST /v1/surfaces/deck",
   "POST /v1/tasks/notify",

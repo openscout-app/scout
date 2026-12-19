@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { createScoutCommandContext } from "../context.ts";
 import { runShowCommand } from "./show.ts";
 const originalFetch = globalThis.fetch;
-const ENV_KEYS = ["OPENSCOUT_BROKER_URL", "OPENSCOUT_BROKER_SOCKET_PATH", "OPENSCOUT_BROKER_SOCKET_ONLY"] as const;
+const ENV_KEYS = ["OPENSCOUT_BROKER_URL", "OPENSCOUT_BROKER_PORT", "OPENSCOUT_BROKER_SOCKET_PATH", "OPENSCOUT_BROKER_SOCKET_ONLY"] as const;
 const savedEnv = new Map<string, string | undefined>();
 let dir: string;
 let server: ReturnType<typeof Bun.serve> | undefined;
@@ -13,7 +13,8 @@ beforeEach(() => {
   for (const key of ENV_KEYS) savedEnv.set(key, process.env[key]);
   dir = mkdtempSync(join(tmpdir(), "scout-show-"));
   // Only a local daemon URL can select the local socket. Reject HTTP fallback.
-  process.env.OPENSCOUT_BROKER_URL = "http://127.0.0.1:43110";
+  process.env.OPENSCOUT_BROKER_PORT = "1";
+  process.env.OPENSCOUT_BROKER_URL = "http://127.0.0.1:1";
   process.env.OPENSCOUT_BROKER_SOCKET_PATH = join(dir, "broker.sock");
   delete process.env.OPENSCOUT_BROKER_SOCKET_ONLY;
   globalThis.fetch = (() => { throw new Error("show must use the broker socket, not fetch the broker URL"); }) as unknown as typeof fetch;
@@ -27,6 +28,54 @@ afterEach(() => {
 function serveSocket(handler: (request: Request) => Response | Promise<Response>) {
   server = Bun.serve({ unix: process.env.OPENSCOUT_BROKER_SOCKET_PATH!, fetch: handler });
 }
+test("remove and restore use the selected show ID and support previews without publishing", async () => {
+  const id = "52ae8692-7e4c-4f1d-93bd-1c13a55e644b";
+  const requests: unknown[] = [];
+  serveSocket(async request => {
+    const body = await request.json() as { removed: boolean; dryRun: boolean };
+    requests.push([request.method, new URL(request.url).pathname, body]);
+    return Response.json({ id, ...body, changed: true, count: 2 });
+  });
+  const out: string[] = [];
+  const context = createScoutCommandContext({ stdout: line => out.push(line) });
+  await runShowCommand(context, ["--remove", id, "--dry-run"]);
+  await runShowCommand(context, ["--remove", id]);
+  await runShowCommand(context, ["--restore", id]);
+  for (const args of [
+    ["--remove", "../wrong"], ["--restore"], ["--remove", id, "demo.txt"], ["--remove", id, "--restore", id],
+    ["--remove", id, "--dry-run", "--dry-run"], ["demo.txt", "--dry-run"], ["demo.txt", "--caption", "--remove", id],
+  ]) {
+    await expect(runShowCommand(context, args)).rejects.toThrow("Usage:");
+  }
+  expect(requests).toEqual([ [true, true], [true, false], [false, false] ].map(([removed, dryRun]) =>
+    ["POST", `/v1/shows/${id}/visibility`, { removed, dryRun }]));
+  expect(out.join("\n")).toContain("Would remove");
+  expect(out.join("\n")).toContain(`scout show --restore ${id}`);
+  expect(out.join("\n")).toContain("Restored");
+});
+test("show reports an idempotent preview as JSON and never reports an unconfirmed change as success", async () => {
+  const id = "a9370e69-a54f-45bd-a0fe-2266d35c7875";
+  const preview = { id, removed: true, dryRun: true, changed: false, count: 1 };
+  let response = Response.json(preview);
+  serveSocket(() => response);
+  const out: string[] = [];
+  const context = createScoutCommandContext({ outputMode: "json", stdout: line => out.push(line) });
+  await runShowCommand(context, ["--dry-run", "--remove", id]);
+  expect(JSON.parse(out[0]!)).toEqual(preview);
+  const receipt = { ...preview, dryRun: false };
+  for (const bad of [preview, {}, { ...receipt, id: "other" }, { ...receipt, removed: false }, { ...receipt, count: 0 }, { ...receipt, error: "failed" }]) {
+    response = Response.json(bad);
+    await expect(runShowCommand(context, ["--remove", id])).rejects.toThrow("did not confirm");
+  }
+  response = Response.json({ error: "show_forbidden" }, { status: 403 });
+  await expect(runShowCommand(context, ["--restore", id])).rejects.toThrow("show_forbidden");
+  response = Response.json({ error: "show_not_found" }, { status: 404 });
+  await expect(runShowCommand(context, ["--remove", id])).rejects.toThrow("show_not_found");
+  response = Response.json({ error: "not_found" }, { status: 404 });
+  await expect(runShowCommand(context, ["--remove", id])).rejects.toThrow("shows.visibility");
+  expect(out).toHaveLength(1);
+});
+
 test("show posts path and caption over the local broker socket for the local daemon", async () => {
   let body: unknown; let pathname: string | undefined;
   serveSocket(async request => { pathname = new URL(request.url).pathname; body = await request.json(); return Response.json({ show: { id: "version-one" } }, { status: 201 }); });
@@ -45,6 +94,7 @@ test("show validates arguments and offers setup-free help without fetching", asy
   const output: string[] = []; const context = createScoutCommandContext({ stdout: line => output.push(line) });
   await runShowCommand(context, ["--help"]);
   expect(output.join("\n")).toContain("scout show <path>");
+  expect(output.join("\n")).toContain("--restore <show-id> [--dry-run]");
   expect(output.join("\n")).toContain("*.arc.json");
   expect(output.join("\n")).toContain("/show/agent.md");
   for (const args of [[], ["x", "--bad"], ["x", "--caption"], ["x", "--title"], ["x", "--question"]]) await expect(runShowCommand(context, args)).rejects.toThrow("Usage:");

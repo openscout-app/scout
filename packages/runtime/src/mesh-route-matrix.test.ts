@@ -130,6 +130,7 @@ describe("mesh route matrix", () => {
     expect(meshRouteTierFor("GET", "/v1/mesh/peer-mirror")).toBe("local");
     expect(meshRouteTierFor("POST", "/v1/mesh/aliases/resolve")).toBe("control");
     expect(meshRouteTierFor("POST", "/v1/mesh/messages")).toBe("control");
+    expect(meshRouteTierFor("POST", "/v1/shows/render/visibility")).toBe("local");
     expect(meshRouteTierFor("GET", "/trpc")).toBe("control");
     expect(meshRouteTierFor("get", "/v1/node")).toBe("public");
     expect(meshRouteTierFor("GET", "/v1/invocations/inv-123")).toBe("local");

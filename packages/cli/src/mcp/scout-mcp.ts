@@ -41,6 +41,7 @@ import {
 } from "../lib/core/broker/direct-fallback.ts";
 import { askRuntimeWithRetry, type AskRuntimeRetryOptions } from "../lib/core/broker/ask-runtime-retry.ts";
 import { reportFallbackRun, requireScoutDirectory, replyToScoutTask } from "../lib/core/broker/service.ts";
+import { setShowVisibility, showVisibilityId } from "../lib/core/broker/show-visibility.ts";
 import { skillClient, skillAskReceipt } from "../lib/core/broker/skill-client.ts";
 import { registerFlightCancelTool } from "./flight-cancel.ts";
 import { registerVercelBoardDispatcherTool, registerVercelBoardPlanTool } from "./vercel-board-plan.ts";
@@ -5308,8 +5309,14 @@ export function createScoutMcpServer(options: {
   if (codex) registerCodexCanvas(server, options.defaultCurrentDirectory, env.HOME);
   else server.registerTool("show", {
     title: "Show Your Work",
-    description: "Publish a local screenshot, document, `*.arc.json`, paired `*-before.png`/`*-after.png`, HTML, or brief directory to a clickable Scout discussion URL. Re-showing creates a new version. Never show secrets or transcripts.",
-    inputSchema: z.object({
+    description: "Publish a local screenshot, document, `*.arc.json`, paired `*-before.png`/`*-after.png`, HTML, or brief directory to a clickable Scout discussion URL. Re-showing creates a new version. Never show secrets or transcripts."
+      + (options.remotePrincipal ? "" : " Use remove or restore with the returned id to change a card's visibility. Files and direct links stay intact."),
+    inputSchema: z.strictObject({
+      ...(options.remotePrincipal ? {} : {
+        remove: showVisibilityId.optional().describe("Show ID to remove from the gallery, including its attachments."),
+        restore: showVisibilityId.optional().describe("Show ID to return to the gallery."),
+        dryRun: z.boolean().optional().describe("Preview a removal or restoration."),
+      }),
       path: z.string().min(1).optional().describe("Single workspace file or brief directory path."),
       paths: z.array(z.string().min(1)).max(12).optional().describe("Multiple file paths bundled into one packet."),
       title: z.string().max(200).optional().describe("Headline for the discussion page."),
@@ -5320,6 +5327,17 @@ export function createScoutMcpServer(options: {
     annotations: { readOnlyHint: false, idempotentHint: false, destructiveHint: false, openWorldHint: false },
     _meta: SCOUT_SHOW_PREVIEW_TOOL_META,
   }, async input => {
+    const { remove, restore, dryRun = false, ...publication } = input;
+    const id = remove ?? restore;
+    if (id !== undefined) {
+      if (options.remotePrincipal || typeof id !== "string" || typeof dryRun !== "boolean"
+        || (remove && restore) || Object.keys(publication).length) {
+        throw new Error("Use one of remove or restore with a show ID and optional dryRun.");
+      }
+      const result = await setShowVisibility(deps.resolveBrokerUrl(), id, remove !== undefined, dryRun);
+      return { content: createTextContent(result), structuredContent: { ...result } };
+    }
+    if (input.dryRun !== undefined) throw new Error("dryRun requires remove or restore.");
     if (!input.path && (!input.paths || input.paths.length === 0)) {
       throw new Error("show requires either `path` or `paths`");
     }
@@ -5354,8 +5372,9 @@ export function createScoutMcpServer(options: {
     const initialCap = firstPath && firstPath.toLowerCase().endsWith(".arc.json") ? 160_000 : 12_000;
     const initialPreview = firstPath ? readSafeArtifactPreview(firstPath, initialCap) : null;
     const beforeAfterPairs = detectBeforeAfterPairs(resolved.paths);
+    const publishedId = (result?.show as { id?: string } | undefined)?.id ?? result?.id ?? result?.showId;
     const structuredContent = {
-      id: typeof result?.id === "string" ? result.id : (typeof result?.showId === "string" ? result.showId : "show"),
+      id: typeof publishedId === "string" ? publishedId : "show",
       url: typeof result?.url === "string" ? result.url : undefined,
       title: resolved.title ?? (typeof result?.title === "string" ? result.title : undefined),
       caption: resolved.caption ?? (typeof result?.caption === "string" ? result.caption : undefined),
