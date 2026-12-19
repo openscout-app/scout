@@ -19,18 +19,20 @@ profile: ui  profile: ui  profile: ui  profile:ui profile:ui codex     cli      
 
 ## Available MCP Apps
 
-All eight HTML apps live in [`packages/cli/src/mcp/apps/`](../packages/cli/src/mcp/apps), share one graphite hairline CSS system with light and dark theme parity, and bundle into `generated-apps.ts` with zero external runtime dependencies.
+All eight pages live in [`packages/cli/src/mcp/apps/`](../packages/cli/src/mcp/apps) and bundle into single-file HTML under `apps/html/` with no external dependencies. Each page is a small card on one shared frame (`card.ts`, `card-css.ts`): it takes colour, type and corners from the host's theme variables, falls back to Scout's graphite palette in light and dark, draws on a transparent background, sizes itself to its content, and shows at most two actions. Each card links into Scout's web app for the full view.
 
-| Resource URI | Attached tools | What it renders |
+| Resource URI | Attached tools | What the card shows |
 | --- | --- | --- |
-| `ui://scout/flight-tail.html` | `ask`, `flight_get`, `wait` | Live task lifecycle stepper, harness and host pills, zero-token tail polling, prompt disclosure, inline file previews, embedded Follow drawer, one-click cancel, and follow-up dock. |
-| `ui://scout/radar.html` | `session_radar`, `session_peek`, `host_list` | Local, Fleet, and Mesh Hosts switcher, grouped session ledger (waiting on operator, working now, recent), expandable session briefs, editor tab links for touched files, and quick ask dock. |
-| `ui://scout/rooms.html` | `message_inbox`, `message_channel`, `broker_feed`, `room_read`, `room_convene`, `chat_status`, `chat_catch_up` | Inbox, channel, broker feed, and enrolled Hosted Chat switcher, threaded message stream, Pull-to-chat context action, and inline reply dock. |
-| `ui://scout/viewport.html` | `scua_status`, `scua_drive_status`, `scua_screenshot`, `scua_layer_snapshot`, `scua_wm_windows` | Inline capture viewer with click-to-target coordinate crosshair, drive lease supervision strip, scaled 2D Window Stage map, and one-click PiP, Release, and Undo WM actions. |
-| `ui://scout/decision.html` | `decision_read` | Open and settled operator decision cards with option answer buttons and context attach. |
-| `ui://scout/board.html` | `board_read` | Scout's own board: one column for each station of a work lifecycle, and on each card the owner, who holds the lease and how long it has left, the active flight, and a link to the work item. Read-only. `board_read` is in the `tasks` tool group, which every generated plugin loads. |
-| `ui://scout/show-preview.html` | `show` | Interactive Atlas (`*.arc.json`) SVG diagrams with clickable source nodes, paired before/after wipe slider (`<stem>-before.*` and `<stem>-after.*`), images, code previews, and review questions. |
-| `ui://scout/artifacts.html` | `artifact_view` (`aux_pane` and `global` entrypoints) | Persistent **Scout** Control Plane side pane and sidebar with lazy-loaded tabs: Overview, Radar, Flights, Rooms, Decisions, Previews, and Desktop. |
+| `ui://scout/flight-tail.html` | `ask`, `work_start`, `flight_get`, `wait` | Where an ask is: Sent, Picked up, Working, Done; the last three events; the answer or error once it finishes. It follows the ask live. Cancel shows while the ask is queued or waking. Open work. |
+| `ui://scout/radar.html` | `session_radar`, `session_peek`, `host_list` | Sessions that need the operator, then sessions working, at most five rows. Pick a row and Peek for a short brief (goal, blockers, last steps). Refresh rereads that session, including on a remote host. For `host_list`, which machines answer. |
+| `ui://scout/rooms.html` | `message_inbox`, `message_channel`, `broker_feed`, `room_read`, `room_convene`, `chat_status`, `chat_catch_up` | The five latest messages, or the rooms an agent listens to with unread counts. Channel reads show the resolved name and conversation ID. Refresh repeats the requested channel read; failures are distinct from empty history. Replies go through the chat. |
+| `ui://scout/viewport.html` | `scua_status`, `scua_drive_status`, `scua_screenshot`, `scua_layer_snapshot`, `scua_wm_windows` | One capture with its caption, one status line, the drive leases, or the windows. No actions. |
+| `ui://scout/decision.html` | `decision_read` | The first open operator decision: the question, why it is asked, and each option with what it does. A settled decision shows its answer. Discuss takes it to the chat; Open inbox goes to where Scout records the answer. |
+| `ui://scout/board.html` | `board_read` | Scout's own board filtered to Ready, Blocked or Claimed, with counts and five cards. Pick a ready card and Claim asks Claude to claim it for 15 minutes. `board_read` is in the `tasks` tool group, which every generated plugin loads. |
+| `ui://scout/show-preview.html` | `show` | The title, the first block of what was shown (an image or the start of a file) and one review question. Looks good, and Open page when the show has a URL. In Codex Canvas, a feedback field that sends only when the operator presses Send to chat. |
+| `ui://scout/artifacts.html` | `artifact_view` (`aux_pane` and `global` entrypoints) | An overview of this machine: how many sessions need the operator, how many are working, open decisions and previews, and the three latest asks and previews. |
+
+Card results carry `_meta["openscout/build"]` (`live` or `dev`, and the version), which the card shows in its footer, and, where web links are enabled, `_meta["openscout/web"]`, the web origin of the instance that answered, so links open the right Scout. When the Scout runtime does not answer, the result carries `_meta["openscout/runtime"] = "unavailable"` and the card shows how to install and start Scout instead of an error.
 
 ## Zero-token app-only tools
 
@@ -43,6 +45,8 @@ Interactive refresh, peek, preview, reply, and operator controls run through app
 - `scout_viewport_snapshot`, `scout_viewport_control`
 - `scout_decisions_snapshot`
 - `scout_board_snapshot`
+
+The cards call `scout_flight_tail`, `scout_flight_cancel`, `scout_work_open`, `scout_radar_snapshot`, `scout_session_peek`, `scout_rooms_snapshot` and `scout_board_snapshot`. The other app-only tools stay for clients that use them.
 
 ## Profiles: UI hosts vs. CLI hosts
 
