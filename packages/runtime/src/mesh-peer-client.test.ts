@@ -56,12 +56,14 @@ import { SQLiteControlPlaneStore } from "./sqlite-store.js";
 
 const servers = new Set<ReturnType<typeof Bun.serve>>();
 
-afterEach(() => {
+async function stopPeerServers() {
   for (const server of servers) {
-    server.stop(true);
+    await server.stop(true);
   }
   servers.clear();
-});
+}
+
+afterEach(stopPeerServers);
 
 function withClassicalCrypto(run: () => Promise<void>): () => Promise<void> {
   return async () => {
@@ -141,6 +143,7 @@ function startPeerServer(input: {
 }): { baseUrl: string; requests: CapturedRequest[] } {
   const requests: CapturedRequest[] = [];
   const server = Bun.serve({
+    hostname: "127.0.0.1",
     port: 0,
     async fetch(request) {
       const url = new URL(request.url);
@@ -183,6 +186,7 @@ function startTlsPeerServer(input: {
 }): { baseUrl: string; requests: CapturedRequest[] } {
   const requests: CapturedRequest[] = [];
   const server = Bun.serve({
+    hostname: "127.0.0.1",
     port: 0,
     tls: {
       key: input.tlsIdentity.keyPair.privateKey.export({ type: "pkcs8", format: "pem" }) as string,
@@ -243,11 +247,13 @@ describe("mesh peer client", () => {
     const local = freshIdentity();
     const peer = freshIdentity();
     const card = peerCard(peer);
-    const { baseUrl, requests } = startPeerServer({ card });
+    let cardProbes = 0;
+    const { baseUrl, requests } = startPeerServer({ card, onCardRequest: () => { cardProbes += 1; } });
 
     const response = await postJson(makeClient(local), baseUrl, "/v1/mesh/messages", { hello: "mesh" });
 
     expect(response.ok).toBe(true);
+    expect(cardProbes).toBe(1);
     expect(requests).toHaveLength(1);
     const received = requests[0]!;
     expect(received.method).toBe("POST");
@@ -797,13 +803,16 @@ describe("mesh peer client — pinned TLS (§11.4)", () => {
     const tls = await freshTlsIdentity();
     let clock = 1_700_000_000_000;
     let card: SignedNodeCard = peerCard(peer, clock, { spkiFingerprint: tls.spkiFingerprint });
+    let cardProbes = 0;
     const { baseUrl, requests } = startTlsPeerServer({
       tlsIdentity: tls,
       card: () => card,
+      onCardRequest: () => { cardProbes += 1; },
     });
     const client = makeClient(local, { now: () => clock, cardCacheTtlMs: 60_000 });
 
     await postJson(client, baseUrl, "/v1/mesh/messages", { n: 1 });
+    expect(cardProbes).toBe(1);
     expect(requests).toHaveLength(1);
 
     // The cached card expires, and the refreshed card drops `tls`. A peer that
@@ -813,6 +822,7 @@ describe("mesh peer client — pinned TLS (§11.4)", () => {
     await expect(
       postJson(client, baseUrl, "/v1/mesh/messages", { n: 2 }),
     ).rejects.toBeInstanceOf(PeerTlsDowngradeError);
+    expect(cardProbes).toBe(2);
     expect(requests).toHaveLength(1);
   });
 
@@ -936,8 +946,7 @@ describe("authenticated mesh route fallback", () => {
     const tls = await freshTlsIdentity();
     const card = peerCard(remote, undefined, { spkiFingerprint: tls.spkiFingerprint });
     const dead = startTlsPeerServer({ tlsIdentity: tls, card });
-    for (const server of servers) server.stop(true);
-    servers.clear();
+    await stopPeerServers();
     const live = startTlsPeerServer({ tlsIdentity: tls, card });
     const node: NodeDefinition = { id: "peer-node", meshId: "mesh", name: "Peer", advertiseScope: "mesh", registeredAt: 1, brokerUrl: dead.baseUrl, meshEntrypoints: [{ kind: "http", url: live.baseUrl }] };
     const grant: TrustedPeerRecord = { keyId: card.keyId, publicKey: card.publicKey, fingerprint: card.fingerprint, nodeId: node.id, label: "Peer", tier: "control", grantedVia: "sas", grantedAt: 1, tlsSpkiFingerprint: tls.spkiFingerprint };
@@ -974,7 +983,7 @@ describe("authenticated mesh route fallback", () => {
     try {
       await forwardMeshMessage(node, {} as MeshMessageBundle, { peerFetch: client, timeoutMs: 500 });
       expect(first.requests).toHaveLength(1);
-      firstServer.stop(true);
+      await firstServer.stop(true);
       servers.delete(firstServer);
       await forwardMeshMessage(node, {} as MeshMessageBundle, { peerFetch: client, timeoutMs: 500 });
       expect(first.requests).toHaveLength(1);
