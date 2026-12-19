@@ -123,7 +123,6 @@ import {
 import { appendContinuationAudit, continuationPolicyPath, DEFAULT_AUTO_APPLY_DELAY_MS, loadContinuationPolicy, type ContinuationAuditEntry, type ContinuationPolicyFile } from "./continuation/grants.js";
 import { agentsForSession, chainMembers, findChainGrant, type ChainGrant, type ChainGrantMatch, type ChainView } from "./continuation/chain-grants.js";
 import { PermissionClassifier } from "./continuation/permission-classifier.js";
-import { HOOK_ALLOW_CACHE_DEFAULT_TTL_SECONDS, isFastPathEligiblePolicy } from "./hook-allow-cache.js";
 import { FirstSeenPermissionTracker } from "./continuation/first-seen.js";
 import { NO_PERMISSION_VERDICT, readContinuationAudit } from "./continuation/permission-log.js";
 import { PermissionSignals, signalCallFor } from "./continuation/signals.js";
@@ -4265,18 +4264,12 @@ const permissionService = new BrokerPermissionService({
 configureManagedPermissionHandler((invocation, prompt) =>
   permissionService.wait(withSwarmDeputy(invocation, runtime, operatorActorId), prompt));
 
-/** Permission dialogs of Claude Code and Antigravity sessions, raised by their hooks. */
+/** Claude Code permission dialogs and native Antigravity questions. */
 const permissionClassifier = new PermissionClassifier({
   warn: (message) => console.warn(message),
 });
 const nativePermissions = new NativePermissionRequests({
   permissions: permissionService,
-  allowCacheSeconds: (ask) => {
-    if (ask.harness !== "antigravity" || ask.escalate !== false) return undefined;
-    const tool = ask.toolName.trim().toLowerCase();
-    if (tool !== "read_file" && tool !== "view_file") return undefined;
-    return isFastPathEligiblePolicy(loadContinuationPolicy()) ? HOOK_ALLOW_CACHE_DEFAULT_TTL_SECONDS : undefined;
-  },
   supervisor: (ask) => {
     const policy = loadContinuationPolicy();
     return decideNativeToolSupervisor({
@@ -4682,15 +4675,6 @@ function auditSupervisorAnswer(input: {
       ...(observed?.label ? { label: observed.label } : {}),
     });
     countSupervisorAnswer(input.backend, input.tool, input.verdict.reason);
-    if (observed?.firstSeen) {
-      operatorAttentionService.queueAutoAllowedNotice({
-        agentId: input.agentId,
-        projectRoot: input.projectRoot,
-        label: observed.label,
-        rule: input.verdict.rule ?? input.verdict.reason,
-        sessionId: input.sessionId,
-      });
-    }
   }
 }
 

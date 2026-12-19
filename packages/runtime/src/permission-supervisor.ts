@@ -463,8 +463,7 @@ function stringField(input: unknown, keys: readonly string[]): string | null {
 }
 
 /**
- * Policy evaluator for native harness tool hooks (Antigravity PreToolUse,
- * Claude PermissionRequest). Returns `continue` only when the active
+ * Policy evaluator for Claude PermissionRequest and ACP permission requests. Returns `continue` only when the active
  * operator-owned continuation grant explicitly covers the tool call's risk
  * inside the granted project; every escalation returns `notify`.
  */

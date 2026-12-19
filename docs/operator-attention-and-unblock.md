@@ -469,9 +469,15 @@ the grant, risk, and reason. Delivery still goes through the same live-prompt
 revalidation and no-replay protection as an operator decision. A failed automatic
 delivery notifies the operator of the uncertain outcome without replaying it. If
 the operator is already answering, the supervisor yields to that decision. This
-slice covers Scout-managed requests through `wait`. Native Claude Code and
-Antigravity requests consult the supervisor before `raise`; an allow or a deny
-goes straight back to the hook.
+slice covers Scout-managed requests through `wait`. Native Claude Code
+uses `PermissionRequest`. Antigravity's native `PreToolUse` happens before
+its permission check, so Scout defers to the harness. Explicit questions and
+feedback remain visible. ACP permission requests and detected permission
+menus still use the supervisor.
+
+Automatic approvals, including the first of a kind, stay in history without
+a phone alert. A countdown can still be held. If the grant no longer applies
+when the countdown ends, Scout alerts the operator about the open request.
 
 A runtime restart loses the live callback. Each record names the node that wrote
 it, and the runtime reconciles the open records of its own node that no process

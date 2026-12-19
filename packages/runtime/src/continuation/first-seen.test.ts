@@ -43,7 +43,7 @@ describe("FirstSeenPermissionTracker", () => {
     expect(tracker.observeAutoAllow({ projectRoot: "/work/scout", tool: "Bash", command: "xcodebuild build" }).firstSeen).toBe(true);
   });
 
-  test("seeds from prior audit entries so daemon restarts do not re-notify", () => {
+  test("seeds from prior audit entries so a restart preserves known shapes", () => {
     const tracker = new FirstSeenPermissionTracker();
     const prior: ContinuationAuditEntry[] = [
       {

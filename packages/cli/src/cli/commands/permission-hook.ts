@@ -1,27 +1,13 @@
-import { homedir } from "node:os";
-import { resolve } from "node:path";
-
 import { scoutBrokerPaths } from "@openscout/protocol";
 import {
-  HOOK_ALLOW_CACHE_DEFAULT_TTL_SECONDS,
-  defaultAntigravityPermissionSettingsPaths,
   describeAntigravityToolCall,
   extractTraceContextFromEnv,
   formatAntigravityWaitingFor,
   injectTraceHeaders,
-  isAllowedByAntigravityPermissionRules,
-  isRestrictedByAntigravityPermissionRules,
-  isFastPathEligiblePolicy,
   isValidAntigravitySessionId,
-  loadContinuationPolicy,
-  readAntigravityPermissionRulesFromPaths,
-  readHookAllowGeneration,
-  recordHookAllowWindow,
   removeAntigravitySessionRecord,
-  revokeHookAllowCache,
   unwrapAntigravityToolArgs,
   writeAntigravitySessionRecord,
-  type AntigravityPermissionRules,
 } from "@openscout/runtime";
 
 import { resolveLocalBrokerSocketPathForBaseUrl, requireBrokerNetworkTransport } from "@openscout/runtime/broker-api";
@@ -40,12 +26,8 @@ import { hasHelpFlagBeforeSeparator } from "../help-flag.ts";
  *   hook keeps holding until a decision, the dialog leaving, or the timeout
  *   Scout installed with it: a runtime restart only makes it reconnect.
  * - `antigravity`: Antigravity's `PreToolUse` / `PostToolUse` / `Stop` hook.
- *   Never pre-empts Antigravity's permission requests (no Scout card or
- *   blocking wait loop, no pre-emptive denial). On `PreToolUse`, routine calls
- *   defer immediately unless Turbo is checking a command. Escalating calls
- *   check Scout's own policy and auto-apply `{"decision":"allow"}` only when
- *   explicitly approved, deferring everything else back to Antigravity while
- *   recording passive waiting state for Scout's session radar.
+ *   PreToolUse precedes the harness's permission decision. Defer to its
+ *   rules and only surface explicit questions and feedback requests.
  */
 
 const MAX_INPUT_BYTES = 256 * 1024;
@@ -105,7 +87,6 @@ type AntigravityHookInput = {
   cwd?: unknown;
   workspacePaths?: unknown;
   transcriptPath?: unknown;
-  artifactDirectoryPath?: unknown;
   toolCall?: unknown;
 };
 
@@ -118,7 +99,7 @@ function postToolOutput(input: AntigravityHookInput & Record<string, unknown>): 
   return null;
 }
 
-type Opened = { requestId?: string; skipped?: string; allowCacheSeconds?: number; decision?: "allow" | "deny"; reason?: string; grant?: string; rule?: string };
+type Opened = { requestId?: string; skipped?: string; decision?: "allow" | "deny"; reason?: string; grant?: string; rule?: string };
 
 /**
  * What the harness tells its agent when one of the operator's deny rules
@@ -134,7 +115,6 @@ export type PermissionHookDeps = {
   post?: <T>(path: string, body: unknown, timeoutMs: number) => Promise<T>;
   write?: (text: string) => void;
   recordsDirectory?: string;
-  allowCacheDirectory?: string;
   now?: () => number;
   maxWaitMs?: number;
   /** Pause between attempts to reach the runtime (tests shorten it). */
@@ -145,13 +125,6 @@ export type PermissionHookDeps = {
   forwardLifecycle?: (point: string, raw: string) => Promise<void>;
   /** How long the hook waits for that send after answering. */
   lifecycleWaitMs?: number;
-  /** Override Antigravity settings paths checked for harness-native allow/deny rules (used by tests). */
-  antigravitySettingsPaths?: readonly string[];
-  /** Override parsed Antigravity permission rules directly (used by tests). */
-  antigravityPermissionRules?: AntigravityPermissionRules;
-  turboEnabled?: boolean;
-  /** Override local fast-path policy eligibility check for read-only allow-cache windows (used by tests). */
-  isFastPathEligible?: () => boolean;
 };
 
 /** The longest an Antigravity hook stays open after its answer, for the lifecycle send. */
@@ -268,24 +241,6 @@ export async function handleClaudePermissionHook(raw: string, deps: PermissionHo
   }
 }
 
-function isWithinAllowedRoots(targetPath: string, roots: string[]): boolean {
-  const expanded = targetPath.startsWith("~/") ? `${homedir()}${targetPath.slice(1)}` : targetPath;
-  const resolved = resolve(expanded);
-  for (const root of roots) {
-    const cleanRoot = resolve(root);
-    if (resolved === cleanRoot || resolved.startsWith(`${cleanRoot}/`)) return true;
-  }
-  return false;
-}
-
-function antigravityToolFilePath(args: Record<string, unknown>): string {
-  for (const key of ["Path", "file_path", "TargetFile", "path"] as const) {
-    const value = args[key];
-    if (typeof value === "string" && value.trim()) return value.trim();
-  }
-  return "";
-}
-
 function isAntigravityArtifactFeedbackRequest(toolName: string, args: Record<string, unknown>): boolean {
   const normalized = toolName.trim().toLowerCase();
   if (normalized !== "write_file" && normalized !== "edit_file" && normalized !== "read_file" && normalized !== "view_file") {
@@ -295,61 +250,9 @@ function isAntigravityArtifactFeedbackRequest(toolName: string, args: Record<str
   return metadata.RequestFeedback === true || metadata.RequestFeedback === "true";
 }
 
-// The runtime judges the session root. A command that selects another
-// directory needs its own grant. Never normalize through a possible symlink.
-function usesSessionDirectory(args: Record<string, unknown>, cwd: string | null): boolean {
-  if (!cwd?.startsWith("/")) return false;
-  const root = cwd.replace(/\/+$/, "");
-  return ["Cwd", "cwd", "workdir", "WorkingDirectory", "workingDirectory", "working_directory"].every(key => {
-    const value = args[key];
-    return value === undefined || value === "." ||
-      (typeof value === "string" && value.startsWith("/") && value.replace(/\/+$/, "") === root);
-  });
-}
-
-function shouldRecordAntigravityWaiting(
-  toolName: string,
-  args: Record<string, unknown>,
-  allowedRoots: string[],
-  antigravityRules: AntigravityPermissionRules,
-  cwd: string | null,
-): boolean {
-  const normalized = toolName.trim().toLowerCase();
-  if (normalized === "ask_question" || normalized === "notify_user" || normalized === "plan_input") {
-    return true;
-  }
-  if (normalized === "run_command" || normalized === "shell_exec") {
-    const bypass = args.BypassSandbox === true || args.BypassSandbox === "true";
-    if (!bypass) return false;
-    return !isAllowedByAntigravityPermissionRules(toolName, args, antigravityRules, { cwd });
-  }
-  if (normalized === "write_file" || normalized === "edit_file" || normalized === "read_file" || normalized === "view_file") {
-    if (isAntigravityArtifactFeedbackRequest(toolName, args)) return true;
-    // A read changes nothing, so it never raises a card. Antigravity's own policy still decides it.
-    if (normalized === "read_file" || normalized === "view_file") return false;
-    const rawPath = antigravityToolFilePath(args);
-    if (rawPath && allowedRoots.length > 0 && !isWithinAllowedRoots(rawPath, allowedRoots)) {
-      return !isAllowedByAntigravityPermissionRules(toolName, args, antigravityRules, { cwd });
-    }
-  }
-  return false;
-}
-
 function isAntigravityQuestionTool(toolName: string): boolean {
   const normalized = toolName.trim().toLowerCase();
   return normalized === "ask_question" || normalized === "notify_user" || normalized === "plan_input";
-}
-
-function isAntigravityPolicyGatedTool(toolName: string): boolean {
-  const normalized = toolName.trim().toLowerCase();
-  return (
-    normalized === "run_command"
-    || normalized === "shell_exec"
-    || normalized === "write_file"
-    || normalized === "edit_file"
-    || normalized === "read_file"
-    || normalized === "view_file"
-  );
 }
 
 /**
@@ -417,8 +320,7 @@ async function forwardLifecycleRaw(point: string, raw: string): Promise<void> {
 async function answerAntigravityHook(raw: string, deps: PermissionHookDeps): Promise<void> {
   const post = deps.post ?? postJson;
   const write = deps.write ?? ((text: string) => { process.stdout.write(text); });
-  const nowFn = deps.now ?? Date.now;
-  const now = nowFn();
+  const now = (deps.now ?? Date.now)();
   const directory = deps.recordsDirectory;
   let event = "";
   try {
@@ -453,21 +355,10 @@ async function answerAntigravityHook(raw: string, deps: PermissionHookDeps): Pro
       const workspaces = Array.isArray(input.workspacePaths)
         ? input.workspacePaths.filter((p): p is string => typeof p === "string" && Boolean(p.trim()))
         : [];
-      const artifactDir = typeof input.artifactDirectoryPath === "string" && input.artifactDirectoryPath.trim()
-        ? [input.artifactDirectoryPath.trim()]
-        : [];
-      const allowedRoots = [...workspaces, ...(cwd ? [cwd] : []), ...artifactDir, "/tmp", "/private/tmp"];
       const effectiveCwd = cwd ?? workspaces[0] ?? null;
       const transcriptPath = typeof input.transcriptPath === "string" && input.transcriptPath.trim()
         ? input.transcriptPath.trim()
         : null;
-      const antigravityRules = deps.antigravityPermissionRules
-        ?? readAntigravityPermissionRulesFromPaths(
-          deps.antigravitySettingsPaths
-            ?? defaultAntigravityPermissionSettingsPaths({ cwd: effectiveCwd, workspacePaths: workspaces }),
-        );
-      const needsEscalation = Boolean(toolName && shouldRecordAntigravityWaiting(toolName, args, allowedRoots, antigravityRules, effectiveCwd));
-
       const recordWaiting = async () => {
         if (!toolName) return;
         const described = describeAntigravityToolCall(toolName, args);
@@ -525,78 +416,9 @@ async function answerAntigravityHook(raw: string, deps: PermissionHookDeps): Pro
         return;
       }
 
-      const allowCacheDir = deps.allowCacheDirectory;
-      const trackAllowCache = allowCacheDir !== undefined || !deps.post;
-
-      // Antigravity can prompt for an ordinary command even without a sandbox
-      // override. Turbo consults the runtime, but this alone is no evidence of a wait.
-      const commandTool = /^(run_command|shell_exec)$/i.test(toolName);
-      const restricted = commandTool && (!usesSessionDirectory(args, effectiveCwd)
-        || isRestrictedByAntigravityPermissionRules(toolName, args, antigravityRules, { cwd: effectiveCwd }));
-      const command = args.CommandLine ?? args.command;
-      const checkTurbo = commandTool && !needsEscalation && !restricted
-        && (args.BypassSandbox === undefined || args.BypassSandbox === false || args.BypassSandbox === "false")
-        && typeof command === "string" && command.trim().length > 0
-        && (deps.turboEnabled ?? loadContinuationPolicy().defaultMode === "auto")
-        && !isAllowedByAntigravityPermissionRules(toolName, args, antigravityRules, { cwd: effectiveCwd });
-      if (!needsEscalation && !checkTurbo) {
-        const normalizedTool = toolName.trim().toLowerCase();
-        if (
-          trackAllowCache
-          && (normalizedTool === "read_file" || normalizedTool === "view_file")
-        ) {
-          const fastPathEligible = deps.isFastPathEligible
-            ? deps.isFastPathEligible()
-            : isFastPathEligiblePolicy(loadContinuationPolicy());
-          if (fastPathEligible) {
-            const generationBefore = readHookAllowGeneration(allowCacheDir);
-            if (generationBefore !== null) {
-              recordHookAllowWindow({
-                cacheDir: allowCacheDir,
-                generationBefore,
-                ttlSeconds: HOOK_ALLOW_CACHE_DEFAULT_TTL_SECONDS,
-                requestedAtSeconds: Math.floor(nowFn() / 1_000),
-              });
-            }
-          }
-        }
-        await removeAntigravitySessionRecord(sessionId, { directory });
-        write(ANTIGRAVITY_DEFER);
-        return;
-      }
-
-      // For calls that would escalate in Antigravity, ask Scout only whether
-      // Scout's own policy explicitly auto-approves them. Never pre-empt
-      // Antigravity's permission prompt with a Scout card, wait loop, or denial.
-      if (!restricted && toolName && effectiveCwd && isAntigravityPolicyGatedTool(toolName)) {
-        const generationBefore = trackAllowCache ? readHookAllowGeneration(allowCacheDir) : null;
-        const requestKey = typeof toolObj?.id === "string" && toolObj.id.trim() ? toolObj.id.trim() : undefined;
-        let opened: Opened | null = null;
-        try {
-          opened = await post<Opened>(scoutBrokerPaths.v1.permissionsNative, {
-            harness: "antigravity",
-            sessionId,
-            cwd: effectiveCwd,
-            toolName,
-            toolInput: args,
-            ...(transcriptPath ? { transcriptPath } : {}),
-            ...(requestKey ? { requestKey } : {}),
-            escalate: true,
-          }, OPEN_TIMEOUT_MS);
-        } catch {
-          opened = null;
-        }
-
-        if (opened?.decision === "allow") {
-          if (generationBefore !== null) revokeHookAllowCache(allowCacheDir);
-          await removeAntigravitySessionRecord(sessionId, { directory });
-          write(`${JSON.stringify({ decision: "allow" })}\n`);
-          return;
-        }
-      }
-
-      if (needsEscalation) await recordWaiting();
-      else await removeAntigravitySessionRecord(sessionId, { directory });
+      // Even a sandbox override or an external path is only a tool call.
+      // A real permission menu or ACP request is handled separately.
+      await removeAntigravitySessionRecord(sessionId, { directory });
     }
   } catch {
     // Never block Antigravity when hook input or disk state fails.

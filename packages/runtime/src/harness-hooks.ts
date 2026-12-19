@@ -24,7 +24,7 @@ import { resolveOpenScoutSupportPaths } from "./support-paths.js";
  *
  * Antigravity: one named `openscout` entry in `~/.gemini/config/hooks.json`
  * (`PreToolUse`, `PostToolUse`, `Stop`) running a non-blocking Scout wrapper
- * script so questions and approval gates in native Antigravity sessions show up
+ * script so explicit questions in native Antigravity sessions show up
  * in Scout immediately without blocking Antigravity's own UI.
  */
 

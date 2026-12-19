@@ -272,8 +272,18 @@ const EMPTY_SNAPSHOT = {
   invocations: {},
 } as unknown as ScoutBrokerSnapshot;
 
+// Keep countdowns and in-flight managed approvals out of the mobile
+// attention feed. A native classifier hold or a revoked countdown still
+// needs review even when its original policy verdict was "continue".
+function actionablePermission(record: CollaborationRecord): OpenPermission | null {
+  const request = object(record.metadata?.permissionRequest);
+  if (typeof request?.autoApplyAt === "number") return null;
+  if (!request?.native && object(record.metadata?.permissionVerdict)?.act === "continue") return null;
+  return openPermission(record);
+}
+
 /**
- * One item per open permission request. Best-effort: an unreachable runtime
+ * One item per actionable permission request. Best-effort: an unreachable runtime
  * adds nothing rather than failing the rest of the inbox.
  */
 export async function queryPermissionInboxItems(deps: RuntimePermissionDeps = {}): Promise<MobileInboxItem[]> {
@@ -282,7 +292,7 @@ export async function queryPermissionInboxItems(deps: RuntimePermissionDeps = {}
     if (!broker) return [];
     const { snapshot } = broker;
     return Object.values(snapshot.collaborationRecords ?? {})
-      .map(openPermission)
+      .map(actionablePermission)
       .filter((permission): permission is OpenPermission => permission !== null)
       .map((permission) => permissionInboxItem(snapshot, permission))
       .sort((left, right) => right.createdAt - left.createdAt || left.id.localeCompare(right.id));
@@ -292,7 +302,7 @@ export async function queryPermissionInboxItems(deps: RuntimePermissionDeps = {}
   const fast = await readOpenPermissionRecords(baseUrl, AbortSignal.timeout(READ_TIMEOUT_MS));
   const fastPermissions = fast
     ? fast.records
-        .map(openPermission)
+        .map(actionablePermission)
         .filter((permission): permission is OpenPermission => permission !== null)
     : null;
   // Only conclude the inbox is empty when the bounded query was exhaustive.
@@ -307,7 +317,7 @@ export async function queryPermissionInboxItems(deps: RuntimePermissionDeps = {}
     if (!broker) return [];
     const { snapshot } = broker;
     return Object.values(snapshot.collaborationRecords ?? {})
-      .map(openPermission)
+      .map(actionablePermission)
       .filter((permission): permission is OpenPermission => permission !== null)
       .map((permission) => permissionInboxItem(snapshot, permission))
       .sort((left, right) => right.createdAt - left.createdAt || left.id.localeCompare(right.id));
@@ -323,7 +333,7 @@ export async function queryPermissionInboxItems(deps: RuntimePermissionDeps = {}
         ...(broker.snapshot.collaborationRecords ?? {}),
         ...Object.fromEntries(fast.records.map((record) => [record.id, record])),
       })
-        .map(openPermission)
+        .map(actionablePermission)
         .filter((permission): permission is OpenPermission => permission !== null);
 
   return authoritativePermissions

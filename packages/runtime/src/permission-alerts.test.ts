@@ -41,7 +41,23 @@ test("only a local foreground review of the live request version suppresses that
   expect(f.timers.size).toBe(0);
 });
 
-test("unknown, away, stale, urgent and soon auto-applying requests go directly to the phone", () => {
+test("automatic approvals stay quiet and can become actionable after revocation", () => {
+  const f = fixture();
+  f.live.set("countdown", "automatic");
+  f.queue("countdown");
+  f.alerts.report({ active: true });
+  f.queue("queued");
+  f.live.set("queued", "automatic");
+  f.advance(8_000);
+  expect(f.sent).toEqual([]);
+  expect(f.timers.size).toBe(0);
+  f.alerts.report({ active: false });
+  f.live.set("countdown", { version: "v2" });
+  f.queue("countdown", "countdown");
+  expect(f.sent).toEqual(["countdown"]);
+});
+
+test("unknown, away, stale and urgent requests go directly to the phone", () => {
   const f = fixture();
   f.queue("unknown");
   f.alerts.report({ active: true });

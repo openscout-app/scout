@@ -15,7 +15,7 @@ export function parsePermissionDesktopReport(value: unknown): PermissionDesktopR
   return { active, seen: { requestId, version } };
 }
 
-export type PermissionAlertState = "closed" | "held" | "urgent" | { version: string };
+export type PermissionAlertState = "automatic" | "closed" | "held" | "urgent" | { version: string };
 const GRACE_MS = 8_000;
 const PRESENCE_MS = 45_000;
 const LIMIT = 512;
@@ -69,6 +69,7 @@ export class PermissionAlerts {
       if (typeof state === "object" && state.version === reviewed) return;
       this.handled.delete(id);
     }
+    if (state === "automatic") return;
     if (state === "closed" || state === "held") return this.finish(id, state);
     const existing = this.waiting.get(id);
     if (existing) {
@@ -80,6 +81,11 @@ export class PermissionAlerts {
     const escalate = () => {
       if (this.handled.has(id)) return;
       const current = this.read(id);
+      if (current === "automatic") {
+        this.waiting.get(id)?.cancel();
+        this.waiting.delete(id);
+        return;
+      }
       if (current === "closed" || current === "held") return this.finish(id, current);
       this.finish(id);
       // Requeue only on an explicit new signal after a total failure.

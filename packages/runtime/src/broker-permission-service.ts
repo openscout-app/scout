@@ -494,6 +494,8 @@ export class BrokerPermissionService {
     verdict?: PermissionSupervisorVerdict;
     autoApplyDelayMs?: number;
     autoApplyVerdict?: PermissionSupervisorVerdict;
+    /** A fresh policy check left the dialog waiting for a person. */
+    onAutoApplyRevoked?: () => void;
     canAutoApply?: () => boolean | Promise<boolean>;
     classifier?: JevPermissionClassification;
   }): Promise<string> {
@@ -540,6 +542,10 @@ export class BrokerPermissionService {
       this.pending.delete(id);
       throw error;
     }
+    const logAsked = (current: QuestionRecord) => this.log({
+      decision: "asked", requestId: id, record: current, prompt, ...(input.verdict ? { verdict: input.verdict } : {}),
+      reason: input.verdict?.reason ?? "no supervisor",
+    });
     if (delayMs > 0 && input.autoApplyVerdict) {
       const verdict = input.autoApplyVerdict;
       pending.autoApplyTimer = setTimeout(() => {
@@ -554,6 +560,7 @@ export class BrokerPermissionService {
               stillAllowed = false;
             }
             if (!stillAllowed) {
+              if (pending.done || pending.busy || pending.held) return;
               pending.autoApplyAt = undefined;
               const current = this.deps.read(id);
               if (current?.state === "open" && !pending.done && !pending.busy) {
@@ -566,6 +573,11 @@ export class BrokerPermissionService {
                   updatedAt: Date.now(),
                   metadata: { ...current.metadata, permissionRequest: prevReq },
                 }).catch(() => undefined);
+                const waiting = this.deps.read(id);
+                if (!pending.done && !pending.busy && !pending.held && waiting?.state === "open") {
+                  logAsked(waiting);
+                  input.onAutoApplyRevoked?.();
+                }
               }
               return;
             }
@@ -577,9 +589,9 @@ export class BrokerPermissionService {
         });
       }, delayMs);
       pending.autoApplyTimer.unref?.();
+    } else {
+      logAsked(record);
     }
-    this.log({ decision: "asked", requestId: id, record, prompt, ...(input.verdict ? { verdict: input.verdict } : {}),
-      reason: input.verdict?.reason ?? "no supervisor" });
     return id;
   }
 
@@ -890,8 +902,9 @@ export class BrokerPermissionService {
     const request = record.metadata?.permissionRequest as Record<string, unknown> | undefined;
     if (pending.held || request?.heldByOperator === true) return "held";
     const verdict = record.metadata?.permissionVerdict as Record<string, unknown> | undefined;
-    // A short auto-apply countdown or an escalation signal needs immediate attention.
-    if (pending.autoApplyAt !== undefined || verdict?.signal || verdict?.held === "true") return "urgent";
+    // Countdown records stay available for manual intervention without ringing.
+    if (pending.autoApplyAt !== undefined) return "automatic";
+    if (verdict?.signal || verdict?.held === "true") return "urgent";
     return { version: pending.prompt.version };
   }
 

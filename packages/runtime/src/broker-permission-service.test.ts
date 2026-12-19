@@ -749,6 +749,7 @@ describe("the decision record", () => {
     const req = open.metadata?.permissionRequest as Record<string, unknown>;
     expect(typeof req.autoApplyAt).toBe("number");
     expect(req.classifier).toEqual(classifier);
+    expect(h.logs).toEqual([]);
     expect(answers).toEqual([]);
     await until(() => h.records.get(id)?.state === "closed");
     expect(answers).toEqual(["once"]);
@@ -769,7 +770,7 @@ describe("the decision record", () => {
     });
     const version = (h.records.get(id)!.metadata!.permissionRequest as { version: string }).version;
     const beforeHold = h.records.get(id)!;
-    expect(h.service.alertState(id)).toBe("urgent");
+    expect(h.service.alertState(id)).toBe("automatic");
     const held = await h.service.hold(id, version);
     expect(h.service.alertState(id)).toBe("held");
     expect(held.held).toBe(true);
@@ -855,11 +856,13 @@ describe("the decision record", () => {
       canAutoApply: () => stillAuthorized,
       prompt: prompt(answers),
     });
-    expect(h.service.alertState(id)).toBe("urgent");
+    expect(h.service.alertState(id)).toBe("automatic");
+    expect(h.logs).toEqual([]);
     stillAuthorized = false;
     await new Promise((resolve) => setTimeout(resolve, 90));
     expect(answers).toEqual([]);
     expect(h.records.get(id)?.state).toBe("open");
+    expect(h.logs.map(entry => entry.decision)).toEqual(["asked"]);
     expect(h.service.alertState(id)).toEqual({ version: (h.records.get(id)!.metadata!.permissionRequest as { version: string }).version });
     expect((h.records.get(id)?.metadata?.permissionRequest as Record<string, unknown> | undefined)?.autoApplyAt).toBeUndefined();
   });

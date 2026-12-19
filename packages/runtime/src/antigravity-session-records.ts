@@ -7,12 +7,8 @@ import { resolveOpenScoutSupportPaths } from "./support-paths.js";
  * Lightweight local session-status records written by Scout's non-blocking
  * Antigravity lifecycle hook (`scout permission-hook antigravity`).
  *
- * Antigravity runs `PreToolUse` right before a tool step executes (including
- * before showing its sandbox-bypass or file-access confirmation dialog, or
- * before `ask_question` blocks on user input), and runs `PostToolUse` / `Stop`
- * as soon as the step finishes or the loop ends. Recording that window lets
- * Scout surface live Antigravity approvals and questions without delaying or
- * double-prompting Antigravity's own UI.
+ * Record explicit questions and feedback until PostToolUse or Stop.
+ * PreToolUse alone cannot establish a pending permission dialog.
  */
 
 const SESSION_UUID_RE = /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/iu;
