@@ -385,6 +385,9 @@ describe("mesh-extension HTTPS SAS enrollment and host resolution", () => {
         return jsonResponse(200, { card: localCard, gateMode: "verify-enforce" });
       }
       if (target.startsWith("http://broker.test/v1/nodes")) {
+        if (new URL(target).searchParams.get("before") !== "next page") {
+          return jsonResponse(200, { items: [{ id: "node-local" }], hasMore: true, nextCursor: "next page" });
+        }
         return jsonResponse(200, {
           items: [{
             id: "node-peer",

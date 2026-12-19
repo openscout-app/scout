@@ -1310,13 +1310,19 @@ export async function readScoutBrokerTailDiscovery(
 type PairingSpinePage<T> = {
   items?: T[];
   hasMore?: boolean;
+  nextCursor?: string;
   nextBefore?: string;
 };
 
 async function listPairingSpineCollection<T extends Record<string, unknown>>(
   baseUrl: string,
   collection: string,
-  options: { signal?: AbortSignal; limit?: number; params?: Record<string, string> } = {},
+  options: {
+    signal?: AbortSignal;
+    /** Page size requested from Spine. */
+    limit?: number;
+    params?: Record<string, string>;
+  } = {},
 ): Promise<T[]> {
   const segment = collection === "node" ? "nodes" : collection;
   const pageLimit = options.limit ?? 250;
@@ -1338,8 +1344,10 @@ async function listPairingSpineCollection<T extends Record<string, unknown>>(
     for (const item of page.items) {
       if (item && typeof item === "object") out.push(item);
     }
-    if (!page.hasMore) break;
-    const nextCursor = typeof page.nextBefore === "string" ? page.nextBefore.trim() : "";
+    if (!page.hasMore) return out;
+    // Spine pages carry `nextCursor`; `nextBefore` is the pre-Spine name.
+    const rawCursor = page.nextCursor ?? page.nextBefore;
+    const nextCursor = typeof rawCursor === "string" ? rawCursor.trim() : "";
     if (!nextCursor || nextCursor === before || seenCursors.has(nextCursor)) {
       throw new Error(`Spine /v1/${segment} returned hasMore=true with invalid cursor`);
     }
@@ -1347,25 +1355,21 @@ async function listPairingSpineCollection<T extends Record<string, unknown>>(
     before = nextCursor;
   }
 
-  return out;
+  throw new Error(`Spine /v1/${segment} exceeded the page budget before the last page`);
 }
 
-async function readPairingSpineContext(
-  baseUrl: string,
-  options: { signal?: AbortSignal; since?: number; scope?: "conversations" | "agents" } = {},
-): Promise<{ node: ScoutBrokerNodeRecord; snapshot: ScoutBrokerSnapshot }> {
-  const signal = options.signal;
-  const head = await brokerReadJson<{ nodeId?: string }>(baseUrl, "/v1/head", { signal });
-  const localNodeId = typeof head?.nodeId === "string" ? head.nodeId.trim() : "";
-  if (!localNodeId) {
-    throw new Error("broker /v1/head returned no nodeId");
-  }
-  const [rawNodes, rawActors, rawEndpoints] = await Promise.all([
-    listPairingSpineCollection<Record<string, unknown>>(baseUrl, "node", { signal }),
-    listPairingSpineCollection<Record<string, unknown>>(baseUrl, "actor", { signal }),
-    listPairingSpineCollection<Record<string, unknown>>(baseUrl, "endpoint", { signal }),
-  ]);
-
+function buildPairingRegistryRecords(
+  localNodeId: string,
+  rawNodes: Record<string, unknown>[],
+  rawActors: Record<string, unknown>[],
+  rawEndpoints: Record<string, unknown>[],
+): {
+  localNode: ScoutBrokerNodeRecord;
+  nodes: Record<string, NodeDefinition>;
+  actors: Record<string, ActorIdentity>;
+  agents: Record<string, AgentDefinition>;
+  endpoints: Record<string, AgentEndpoint>;
+} {
   const nodes: Record<string, NodeDefinition> = {};
   for (const raw of rawNodes) {
     if (typeof raw.id === "string" && raw.id) {
@@ -1402,6 +1406,32 @@ async function readPairingSpineContext(
       nodeId: ep.nodeId || localNodeId,
     };
   }
+
+  return { localNode, nodes, actors, agents, endpoints };
+}
+
+async function readPairingSpineContext(
+  baseUrl: string,
+  options: { signal?: AbortSignal; since?: number; scope?: "conversations" | "agents" } = {},
+): Promise<{ node: ScoutBrokerNodeRecord; snapshot: ScoutBrokerSnapshot }> {
+  const signal = options.signal;
+  const head = await brokerReadJson<{ nodeId?: string }>(baseUrl, "/v1/head", { signal });
+  const localNodeId = typeof head?.nodeId === "string" ? head.nodeId.trim() : "";
+  if (!localNodeId) {
+    throw new Error("broker /v1/head returned no nodeId");
+  }
+  const [rawNodes, rawActors, rawEndpoints] = await Promise.all([
+    listPairingSpineCollection<Record<string, unknown>>(baseUrl, "node", { signal }),
+    listPairingSpineCollection<Record<string, unknown>>(baseUrl, "actor", { signal }),
+    listPairingSpineCollection<Record<string, unknown>>(baseUrl, "endpoint", { signal }),
+  ]);
+
+  const { localNode, nodes, actors, agents, endpoints } = buildPairingRegistryRecords(
+    localNodeId,
+    rawNodes,
+    rawActors,
+    rawEndpoints,
+  );
 
   if (options.scope === "agents") {
     const rawSnapshot = createRuntimeRegistrySnapshot({ nodes, actors, agents, endpoints });
@@ -1539,6 +1569,93 @@ export async function readScoutBrokerNodeId(): Promise<string | null> {
   } catch {
     return null;
   }
+}
+
+/**
+ * The runtime URL and this node's identity, with an empty snapshot. For
+ * callers that only post to the runtime (binding registration, message
+ * delivery) and never read registry records.
+ */
+export async function loadScoutBrokerNodeContext(
+  baseUrl = resolveScoutBrokerUrl(),
+): Promise<ScoutBrokerContext | null> {
+  const nodeId = baseUrl === resolveScoutBrokerUrl()
+    ? await readScoutBrokerNodeId()
+    : await brokerReadJson<{ nodeId?: string }>(baseUrl, "/v1/head")
+      .then((head) => head?.nodeId?.trim() || null)
+      .catch(() => null);
+  if (!nodeId) return null;
+  const { localNode } = buildPairingRegistryRecords(nodeId, [], [], []);
+  return {
+    baseUrl,
+    node: localNode,
+    snapshot: createRuntimeRegistrySnapshot({ nodes: {}, actors: {}, agents: {}, endpoints: {} }),
+  };
+}
+
+/** Resolve only the participants needed for mobile startup. An incomplete
+ * membership read must not be mistaken for a missing direct conversation. */
+export async function loadScoutBrokerFocusedContext(
+  actorIds: string[],
+  baseUrl = resolveScoutBrokerUrl(),
+): Promise<ScoutBrokerContext> {
+  const signal = boundedBrokerSignal(undefined, BROKER_CONTEXT_TIMEOUT_MS);
+  const head = await brokerReadJson<{ nodeId?: string }>(baseUrl, "/v1/head", { signal });
+  const localNodeId = head?.nodeId?.trim();
+  if (!localNodeId) throw new Error("broker /v1/head returned no nodeId");
+  const ids = [...new Set(actorIds.map(id => id.trim()).filter(Boolean))];
+
+  async function readRecord(collection: "actor" | "conversation", id: string) {
+    const response = await brokerReadJson<{ record?: Record<string, unknown> }>(
+      baseUrl, `/v1/${collection}/${encodeURIComponent(id)}`, { signal },
+    );
+    if (response?.record?.id !== id) throw new Error(`Invalid Spine ${collection} record`);
+    return response.record;
+  }
+
+  const [rawNodes, participants] = await Promise.all([
+    listPairingSpineCollection(baseUrl, "node", { signal }),
+    Promise.all(ids.map(async actorId => {
+      const options = { signal, params: { actorId } };
+      const [actor, endpoints, memberships] = await Promise.all([
+        readRecord("actor", actorId).catch(error => {
+          // A new participant may not yet be registered. Other errors are fatal.
+          if (error instanceof ScoutBrokerHttpError && error.status === 404) return null;
+          throw error;
+        }),
+        listPairingSpineCollection(baseUrl, "endpoint", options),
+        // The other participant covers our shared conversations. The operator
+        // can be a member of almost every conversation on a busy runtime.
+        actorId === OPERATOR_ID ? [] : listPairingSpineCollection(baseUrl, "member", options),
+      ]);
+      return { actor, endpoints, memberships };
+    })),
+  ]);
+  const { localNode, nodes, actors, agents, endpoints } = buildPairingRegistryRecords(
+    localNodeId, rawNodes, participants.flatMap(({ actor }) => actor ? [actor] : []),
+    participants.flatMap(({ endpoints }) => endpoints),
+  );
+  const conversations: Record<string, ConversationDefinition> = {};
+  const conversationIds = new Set<string>();
+  for (const { memberships } of participants) {
+    for (const { conversationId } of memberships) {
+      if (typeof conversationId !== "string" || !conversationId) throw new Error("Invalid Spine membership");
+      conversationIds.add(conversationId);
+    }
+  }
+  // Limit concurrent point reads, never the number of conversations examined.
+  const pending = conversationIds.values();
+  async function loadConversations() {
+    for (const id of pending) {
+      const record = await readRecord("conversation", id);
+      conversations[id] = record as unknown as ConversationDefinition;
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(8, conversationIds.size) }, loadConversations));
+  return {
+    baseUrl, node: localNode,
+    snapshot: createRuntimeRegistrySnapshot({ nodes, actors, agents, endpoints, conversations }),
+  };
 }
 
 /**
@@ -2262,7 +2379,8 @@ export async function registerScoutLocalAgentBinding(input: {
   agentId: string;
   broker?: ScoutBrokerContext | null;
 }): Promise<ScoutLocalAgentBindingSyncResult | null> {
-  const broker = input.broker ?? await loadScoutBrokerContext();
+  // Registration only posts the binding; it needs the node id, not the registry.
+  const broker = input.broker ?? await loadScoutBrokerNodeContext();
   const nodeId = broker?.node.id ?? process.env.OPENSCOUT_NODE_ID ?? "local";
   const binding = await inferLocalAgentBinding(input.agentId, nodeId);
   if (!binding) {
@@ -3398,8 +3516,10 @@ export async function openScoutPeerSession(input: {
   currentDirectory?: string;
   sourceName?: string;
   targetName?: string;
+  /** A context already holding both participants, such as a focused one. */
+  broker?: ScoutBrokerContext;
 }): Promise<ScoutPeerSessionResult> {
-  const broker = await requireScoutBrokerContext();
+  const broker = input.broker ?? await requireScoutBrokerContext();
   const currentDirectory = input.currentDirectory ?? process.cwd();
   const sourceId = await resolveConversationActorId(
     broker.baseUrl,
@@ -3460,7 +3580,12 @@ export async function sendScoutDirectMessage(input: {
   source?: string;
   deviceId?: string;
 }): Promise<ScoutDirectMessageResult> {
-  const broker = await requireScoutBrokerContext();
+  // Delivery needs the runtime URL and node id only; the runtime resolves the target.
+  const baseUrl = resolveScoutBrokerUrl();
+  const broker = await loadScoutBrokerNodeContext(baseUrl);
+  if (!broker) {
+    throw new Error(`Broker is not reachable at ${baseUrl}. Run scout setup first.`);
+  }
   const createdAt = Date.now();
   const source = input.source?.trim() || "scout-mobile";
   const attachments = normalizeOutgoingAttachments(input.attachments, input.clientMessageId);

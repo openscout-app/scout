@@ -44,6 +44,7 @@ import {
 } from "../../service-budgets.ts";
 import {
   loadScoutBrokerContext,
+  loadScoutBrokerFocusedContext,
   readScoutBrokerHome,
   readScoutBrokerRuntimeCatalog,
   openScoutPeerSession,
@@ -1318,20 +1319,20 @@ export async function createScoutSession(
     branch: input.branch,
   });
 
-  const broker = await loadScoutBrokerContext();
-  const bindingSync = await registerScoutLocalAgentBinding({
-    agentId: localAgent.agentId,
-    broker,
-  });
+  // Registration can canonicalize the agent id. Read its memberships only
+  // after registration so we do not look up a stale or unrelated identity.
+  const bindingSync = await registerScoutLocalAgentBinding({ agentId: localAgent.agentId });
   const resolvedAgentId = bindingSync?.binding.agent.id ?? localAgent.agentId;
+  const broker = await loadScoutBrokerFocusedContext(["operator", resolvedAgentId]);
 
   const directSession = await openScoutPeerSession({
     sourceId: "operator",
     targetId: resolvedAgentId,
     currentDirectory: currentDirectory ?? workspace.root,
+    broker,
   });
 
-  const snapshot = broker?.snapshot;
+  const snapshot = broker.snapshot;
   const targetAgentId = directSession.targetId;
   const brokerAgent = snapshot?.agents[targetAgentId] ?? null;
   const brokerEndpoint = snapshot ? endpointForAgent(snapshot, targetAgentId) : null;

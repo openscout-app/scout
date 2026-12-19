@@ -3530,6 +3530,7 @@ export async function readBrokerReplySnapshot(input?: {
         const page = await requestScoutBrokerJson<{
           items?: Array<MessageRecord & { refOnly?: boolean }>;
           hasMore?: boolean;
+          nextCursor?: string;
           nextBefore?: string;
         }>(baseUrl, `/v1/message?${query.toString()}`, { socketPath });
         const items = Array.isArray(page?.items) ? page.items : [];
@@ -3550,7 +3551,9 @@ export async function readBrokerReplySnapshot(input?: {
           spineMessages[message.id] = message;
         }
         if (!page?.hasMore) break;
-        const nextCursor = typeof page.nextBefore === "string" ? page.nextBefore.trim() : "";
+        // Spine pages carry `nextCursor`; `nextBefore` is the pre-Spine name.
+        const rawCursor = page.nextCursor ?? page.nextBefore;
+        const nextCursor = typeof rawCursor === "string" ? rawCursor.trim() : "";
         if (!nextCursor || nextCursor === before || seenCursors.has(nextCursor)) break;
         seenCursors.add(nextCursor);
         before = nextCursor;
