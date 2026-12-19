@@ -4419,6 +4419,26 @@ describe("conversation threading route", () => {
   });
 });
 
+test("normalized and raw session reads require direct local callers", async () => {
+  const harness = createHarness();
+  for (const route of ["normalized", "raw"]) {
+    const path = "/v1/observed-sessions/" + route + "?invalid=1";
+    const local = { transport: "loopback" } as const;
+    for (const transportContext of [
+      undefined, { transport: "remote" } as const,
+      { ...local, guest: true }, { ...local, scoped: true }, { ...local, peer: true },
+    ]) {
+      expect((await requestRouter(harness, "GET", path, { transportContext })).response.status).toBe(403);
+    }
+    for (const name of ["origin", "forwarded", "x-forwarded-for", "x-openscout-forwarded-node-id"]) {
+      expect((await requestRouter(harness, "GET", path, { transportContext: local, headers: { [name]: "x" } })).response.status).toBe(403);
+    }
+    for (const transport of ["loopback", "unix-socket"] as const) {
+      expect((await requestRouter(harness, "GET", path, { transportContext: { transport } })).response.status).toBe(400);
+    }
+  }
+});
+
 describe("execute route", () => {
   test("lists, runs, dry-runs and replays operations for local callers only", async () => {
     const directory = mkdtempSync(join(tmpdir(), "scout-exec-route-"));

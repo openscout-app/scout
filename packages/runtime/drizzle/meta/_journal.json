@@ -281,6 +281,13 @@
       "when": 1797300000000,
       "tag": "0040_collaboration_records_updated_at_id",
       "breakpoints": true
+    },
+    {
+      "idx": 40,
+      "version": "6",
+      "when": 1797644332452,
+      "tag": "0041_delivery_attempts_delivery_id",
+      "breakpoints": true
     }
   ]
 }

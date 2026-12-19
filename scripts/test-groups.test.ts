@@ -103,7 +103,9 @@ describe("change selection", () => {
     expect(selected).toContain("cli");
     expect(selected).toContain("mesh-extension");
     expect(selected).not.toContain("pairing-repo-checks");
-  });
+    // This is the first selection to read every package source file. With a cold
+    // file cache those reads alone take about five seconds.
+  }, 30_000);
 
   test("unknown inputs select the full suite rather than silently skipping tests", () => {
     expect(select(["scripts/new-helper.ts"]).full).toBe(true);

@@ -181,6 +181,10 @@ const bunStagedEntries = [
     `export * from ${JSON.stringify(resolve(repoRoot, "packages/runtime/src/broker-daemon.ts"))};\n`,
   ],
   [
+    "runtime/room-listening-daemon.ts",
+    `export * from ${JSON.stringify(resolve(repoRoot, "packages/runtime/src/room-listening-daemon.ts"))};\n`,
+  ],
+  [
     "runtime/broker-process-manager.ts",
     [
       `export * from ${JSON.stringify(resolve(repoRoot, "packages/runtime/src/broker-process-manager.ts"))};`,

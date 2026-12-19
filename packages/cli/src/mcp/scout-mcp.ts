@@ -123,10 +123,16 @@ import {
   type RouteAliasBinding,
   type RouteAliasResolveResult,
   type CrewWhoAmISummary,
+  NORMALIZED_SESSION_LIMITS,
+  normalizedSessionJsonSchemas,
   OBSERVED_SESSION_BRIEF_SCHEMA,
   OBSERVED_SESSION_FLEET_RADAR_SCHEMA,
   OBSERVED_SESSION_RADAR_SCHEMA,
   ORCHESTRATION_ROLE_IDS,
+  SessionRawRefSchema,
+  type NormalizedSession,
+  type SessionRawRef,
+  type SessionRawSlice,
   type ObservedSessionBrief,
   type ObservedSessionFleetRadar,
   type ObservedSessionRadar,
@@ -165,6 +171,7 @@ import {
   askScoutQuestion,
   askScoutSessionById,
   attachScoutManagedLocalSession,
+  describeScoutChannelRead,
   listScoutAgents,
   loadScoutFlight,
   loadScoutInvocationLifecycle,
@@ -255,9 +262,12 @@ import { registerSessionDiscoveryTools, sessionDiscoveryDependencies } from "./s
 import { registerSessionRenameTools } from "./session-rename.ts";
 import { waitForStdioServerClosure } from "./stdio-server-lifecycle.ts";
 import {
+  readNormalizedSession,
   readObservedSessionBrief,
   readObservedSessionFleetRadar,
   readObservedSessionRadar,
+  readSessionRawSlice,
+  type ReadNormalizedSessionOptions,
   type ReadObservedSessionBriefOptions,
   type ReadObservedSessionFleetRadarOptions,
   type ReadObservedSessionRadarOptions,
@@ -874,6 +884,12 @@ type ScoutMcpDependencies = {
   readSessionBrief?: (
     input: ReadObservedSessionBriefOptions,
   ) => Promise<ObservedSessionBrief>;
+  readNormalizedSession?: (
+    input: ReadNormalizedSessionOptions & { signal?: AbortSignal },
+  ) => Promise<NormalizedSession>;
+  readSessionRawSlice?: (
+    input: { rawRef: SessionRawRef; nodeId?: string; signal?: AbortSignal },
+  ) => Promise<SessionRawSlice>;
   toolUseQueryDeps?: ToolUseCodeModeDeps;
   startWorkPlan?: (
     brokerUrl: string,
@@ -1295,12 +1311,17 @@ const messagesInboxResultSchema = z.object({
   messages: z.array(brokerMessageSchema),
 });
 
+const channelReadFailure = "Channel history is unavailable. Try again.";
+
 const messagesChannelResultSchema = z.object({
   currentDirectory: z.string(),
   brokerUrl: z.string(),
   channel: z.string(),
   limit: z.number(),
   since: z.number().nullable(),
+  readAs: z.string().optional(),
+  nameRewritten: z.boolean().optional(),
+  conversationId: z.string().optional(),
   messages: z.array(brokerMessageSchema),
 });
 
@@ -4091,7 +4112,7 @@ export const SCOUT_COMPUTER_MCP_INSTRUCTIONS = [
 /** Instructions for query-only profiles that expose `query` without `ask` or computer tools. */
 export const SCOUT_QUERY_MCP_INSTRUCTIONS = [
   "Scout Query: run strictly read-only async JavaScript in QuickJS WASM (`query`) to join local Scout metadata.",
-  "- Call `query` with `{ describe: \"all\" }` (or `core` | `providers` | `address`) for the TypeScript API, then `{ code: \"...\" }` to fetch and shape everything in one round trip.",
+  "- Call `query` with `{ describe: \"all\" }` (or `core` | `session` | `providers` | `address` | `tools`) for the TypeScript API, then `{ code: \"...\" }` to fetch and shape everything in one round trip.",
   "- When Scout cannot do what you need, say which call failed and how, instead of working around it silently.",
 ].join("\n");
 
@@ -5078,13 +5099,18 @@ export function createScoutMcpServer(options: {
         return { view: "room", roomId, senderId: resolvedSenderId, ...roomData };
       }
       if (view === "channel") {
-        const resolvedChannel = channel?.trim() || "shared";
-        const messages = await deps.loadMessages({
-          channel: resolvedChannel,
-          limit: cap,
-          baseUrl: brokerUrl,
-        }).catch(() => []);
-        return { view: "channel", channel: resolvedChannel, senderId: resolvedSenderId, messages };
+        const target = describeScoutChannelRead(channel);
+        const base = { view: "channel", ...target, senderId: resolvedSenderId };
+        try {
+          const messages = await deps.loadMessages({
+            channel: target.channel,
+            limit: cap,
+            baseUrl: brokerUrl,
+          });
+          return { ...base, ok: true, messages };
+        } catch {
+          return { ...base, ok: false, messages: [], detail: channelReadFailure };
+        }
       }
       if (view === "feed") {
         const feed = await deps.readBrokerFeed({
@@ -5825,18 +5851,23 @@ export function createScoutMcpServer(options: {
         options.defaultCurrentDirectory,
       );
       const brokerUrl = deps.resolveBrokerUrl();
-      const resolvedChannel = channel?.trim() || "shared";
+      const target = describeScoutChannelRead(channel);
       const resolvedLimit = limit ?? 20;
-      const messages = await deps.loadMessages({
-        channel: resolvedChannel,
-        since,
-        limit: resolvedLimit,
-        baseUrl: brokerUrl,
-      });
+      let messages: ScoutBrokerMessageRecord[];
+      try {
+        messages = await deps.loadMessages({
+          channel: target.channel,
+          since,
+          limit: resolvedLimit,
+          baseUrl: brokerUrl,
+        });
+      } catch {
+        throw new Error(channelReadFailure);
+      }
       const structuredContent = {
         currentDirectory: resolvedCurrentDirectory,
         brokerUrl,
-        channel: resolvedChannel,
+        ...target,
         limit: resolvedLimit,
         since: since ?? null,
         messages,
@@ -9121,6 +9152,84 @@ export function createScoutMcpServer(options: {
       );
     }
 
+    // Radar grants metadata, not transcript content, even on a built-in profile.
+    if (!options.remotePrincipal && queryGrantFilter("sessions")
+      && toolFilter("tail_events")
+      && URL.canParse(brokerUrl) && isLoopbackProofOrigin(new URL(brokerUrl))) {
+      const sessionEnv = {
+        ...requestEnv,
+        OPENSCOUT_BROKER_URL: brokerUrl,
+        OPENSCOUT_BROKER_SOCKET_PATH: resolveBrokerSocketPathForBaseUrl(brokerUrl) ?? undefined,
+      };
+      const selectorPart = z.string().trim().min(1).max(1024).regex(/^[^\x00-\x1f]+$/u);
+      const toQueryError = (error: unknown): ScoutQueryOperationError => {
+        const message = error instanceof Error ? error.message : String(error);
+        return new ScoutQueryOperationError(message, { retryable: /HTTP (?:503|504)\b/u.test(message) });
+      };
+
+      ops.push({
+        id: "session.normalized",
+        section: "session",
+        namespace: "session",
+        methodName: "normalized",
+        methodDts:
+          "/** Normalized, typed view of one local session: state (incl. waiting_on_operator / blocked), blockers, and the newest turns with replies and tool calls. Every item carries a rawRef deep link for session.raw. Bounded and redacted; local machine only. Select with `ref` (session id, agent id, or canonical ref) or the exact { nodeId, harness, nativeSessionId } tuple. */\n  normalized(opts: { ref?: string; nodeId?: string; harness?: string; nativeSessionId?: string; turns?: number }): Promise<NormalizedSession>;",
+        inputSchema: z.object({
+          ref: selectorPart.optional(),
+          nodeId: selectorPart.optional(),
+          harness: z.string().trim().min(1).max(64).optional(),
+          nativeSessionId: selectorPart.optional(),
+          turns: z.number().int().min(1).max(NORMALIZED_SESSION_LIMITS.maxTurns).optional(),
+        }).strict().refine((opts) => (opts.ref === undefined) !== (opts.nativeSessionId === undefined), {
+          message: "pass exactly one of ref or nativeSessionId",
+          path: ["ref"],
+        }),
+        execute: async (opts) => {
+          try {
+            const input = { ...opts, ...(signal ? { signal } : {}) };
+            return deps.readNormalizedSession
+              ? await deps.readNormalizedSession(input)
+              : await readNormalizedSession({ env: sessionEnv }, opts, signal ? { signal } : {});
+          } catch (error) {
+            throw toQueryError(error);
+          }
+        },
+      });
+
+      ops.push({
+        id: "session.raw",
+        section: "session",
+        namespace: "session",
+        methodName: "raw",
+        methodDts:
+          "/** Follow one rawRef from session.normalized to the original transcript records behind it (<= 64 KB, redacted). The ref names no file: it resolves only within that session's own transcript. */\n  raw(opts: { rawRef: SessionRawRef; nodeId?: string }): Promise<SessionRawSlice>;",
+        inputSchema: z.object({
+          rawRef: SessionRawRefSchema,
+          nodeId: selectorPart.optional(),
+        }).strict(),
+        execute: async (opts) => {
+          try {
+            return deps.readSessionRawSlice
+              ? await deps.readSessionRawSlice({ ...opts, ...(signal ? { signal } : {}) })
+              : await readSessionRawSlice({ env: sessionEnv }, opts, signal ? { signal } : {});
+          } catch (error) {
+            throw toQueryError(error);
+          }
+        },
+      });
+
+      ops.push({
+        id: "session.jsonSchema",
+        section: "session",
+        namespace: "session",
+        methodName: "jsonSchema",
+        methodDts:
+          "/** JSON Schema (draft 2020-12) of NormalizedSession, SessionRawRef and SessionRawSlice, derived from the protocol's Zod contract. */\n  jsonSchema(): Promise<{ normalizedSession: Record<string, unknown>; rawRef: Record<string, unknown>; rawSlice: Record<string, unknown> }>;",
+        inputSchema: z.object({}).strict().optional(),
+        execute: async () => normalizedSessionJsonSchemas(),
+      });
+    }
+
     if (queryGrantFilter("flights")) {
       const QUERY_FLIGHT_STATES = [
         "queued",
@@ -10090,16 +10199,32 @@ export function createScoutMcpServer(options: {
   return server;
 }
 
+/** Derive the local event reader exactly as a tool call with no sender override. */
+export async function localEventReader(env: NodeJS.ProcessEnv, directory: string, sessionId: string) {
+  const deps = defaultScoutMcpDependencies(env);
+  const agentId = await resolveMcpSenderId(deps, undefined, directory, env);
+  return { kind: "local_process" as const, transport: "loopback" as const, agentId, sessionId };
+}
+
 export async function runScoutMcpServer(options: {
   profile?: LocalMcpProfile;
   defaultCurrentDirectory: string;
   env?: NodeJS.ProcessEnv;
 }): Promise<void> {
-  const server = createScoutMcpServer({
-    defaultCurrentDirectory: options.defaultCurrentDirectory,
-    env: options.env,
-    profile: options.profile,
-  });
+  const env = options.env ?? process.env;
+  if (env.CLAUDE_CODE_EXPERIMENTAL_MCP_EVENTS === "1" && env.OPENSCOUT_MCP_EVENTS !== "0") {
+    const { eventBrokerClient, serveEventStdio } = await import("./mcp-events.ts");
+    const { resolveOpenScoutStateDirectory } = await import("@openscout/runtime/config");
+    const sessionId = env.CLAUDE_CODE_SESSION_ID || env.CLAUDE_SESSION_ID || randomUUID();
+    const reader = await localEventReader(env, options.defaultCurrentDirectory, sessionId);
+    const broker = eventBrokerClient(env.OPENSCOUT_BROKER_URL?.trim() || resolveScoutBrokerUrl(), resolveOpenScoutStateDirectory(env));
+    // The compatibility client cannot forward asynchronous Scout replies.
+    // Keep the original notification setting for the direct stdio fallback.
+    if (await serveEventStdio(reader, () => createScoutMcpServer({
+      ...options, env: { ...env, OPENSCOUT_MCP_ENABLE_NOTIFICATIONS: "0" },
+    }), broker)) return;
+  }
+  const server = createScoutMcpServer(options);
   const transport = new StdioServerTransport();
   await server.connect(transport);
   await waitForStdioServerClosure({ server, transport });

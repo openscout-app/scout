@@ -1,4 +1,4 @@
-import { afterEach, expect, setSystemTime, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, expect, setSystemTime, test } from "bun:test";
 import { mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -8,6 +8,20 @@ import type { Bridge } from "./core/pairing/runtime/bridge/bridge.ts";
 
 // These bridges run plaintext; pin it rather than read this machine's config.
 const PLAINTEXT = { expectedMode: "plaintext" } as const;
+// A bridge server watches for paired phones' Live Activity tokens, then reads
+// local work and pushes it. Give it an empty store, never this machine's.
+let controlHome: string;
+const previousControlHome = process.env.OPENSCOUT_CONTROL_HOME;
+beforeAll(() => {
+  controlHome = mkdtempSync(join(tmpdir(), "scout-pairing-control-"));
+  process.env.OPENSCOUT_CONTROL_HOME = controlHome;
+});
+afterAll(() => {
+  if (previousControlHome === undefined) delete process.env.OPENSCOUT_CONTROL_HOME;
+  else process.env.OPENSCOUT_CONTROL_HOME = previousControlHome;
+  rmSync(controlHome, { recursive: true, force: true });
+});
+
 const cleanup: Array<() => void> = [];
 afterEach(() => { for (const close of cleanup.splice(0).reverse()) close(); });
 

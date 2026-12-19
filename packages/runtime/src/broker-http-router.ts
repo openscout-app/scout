@@ -72,6 +72,7 @@ import { extractTraceContextFromHeaders, withTraceSpan } from "./trace-context.j
 import { handleAttachmentRoute, executeHostAttachmentRead, ATTACHMENT_READ_PATH, type AttachmentHttpDeps } from "./broker-attachments-http.js";
 import { createSessionMaterialsRead } from "./broker-session-materials-read.js";
 import { createSessionBriefRead, createSessionRadarRead, type SessionBriefReadDeps } from "./broker-session-brief-read.js";
+import { createNormalizedSessionRead, createSessionRawSliceRead } from "./broker-session-normalized-read.js";
 import { createBrokerBriefRead, queryExactOwnedFlights } from "./broker-brief-read.js";
 import { searchBrokerAgents } from "./broker-agent-search.js";
 import { createBrokerRoleStageRoutes } from "./broker-role-stage-routes.js";
@@ -686,6 +687,11 @@ export type BrokerHttpRouterDeps = {
   lineageService?: LineageProjectionService;
   /** Per-session FIFO follow-up queue for non-steerable harnesses. */
   followupQueueService?: SessionFollowupQueueService;
+  /** Dispatches the next valid queued follow-up for a session through the runtime. */
+  drainSessionFollowupQueue?: (
+    sessionId: string,
+    options?: { onlyIfIdle?: boolean },
+  ) => Promise<import("./presence-fleet/followup-queue.js").DispatchFollowupResult>;
   /** Ephemeral in-memory Layer 2 pairing presence bus (zero Spine/Board/audit writes). */
   presenceBus?: EphemeralPresenceBus;
   /** Fleet-wide provider quota aggregator (`GET /v1/fleet/provider-quotas`). */
@@ -984,6 +990,8 @@ export function createBrokerHttpRouter(
   };
   const readSessionBrief = createSessionBriefRead(sessionBriefDeps);
   const readSessionRadar = createSessionRadarRead(sessionBriefDeps);
+  const readNormalizedSession = createNormalizedSessionRead(sessionBriefDeps);
+  const readSessionRawSlice = createSessionRawSliceRead(sessionBriefDeps);
   const readBrokerBrief = createBrokerBriefRead({
     nodeId,
     readNode: () => brokerService.readNode(),
@@ -2548,9 +2556,11 @@ export function createBrokerHttpRouter(
 
   const sessionQueueGetMatch = method === "GET" ? url.pathname.match(/^\/v1\/sessions\/([^/]+)\/queue-followup$/) : null;
   const sessionQueuePostMatch = method === "POST" ? url.pathname.match(/^\/v1\/sessions\/([^/]+)\/queue-followup$/) : null;
-  if (sessionQueueGetMatch || sessionQueuePostMatch) {
+  const sessionQueueDrainMatch = method === "POST" ? url.pathname.match(/^\/v1\/sessions\/([^/]+)\/queue-followup\/drain$/) : null;
+  const sessionQueueDeleteMatch = method === "DELETE" ? url.pathname.match(/^\/v1\/sessions\/([^/]+)\/queue-followup\/([^/]+)$/) : null;
+  if (sessionQueueGetMatch || sessionQueuePostMatch || sessionQueueDrainMatch || sessionQueueDeleteMatch) {
     if (!deps.followupQueueService) { json(response, 503, { error: "followup_queue_unavailable" }); return; }
-    const sessionId = decodeURIComponent((sessionQueueGetMatch ?? sessionQueuePostMatch)![1]!);
+    const sessionId = decodeURIComponent((sessionQueueGetMatch ?? sessionQueuePostMatch ?? sessionQueueDrainMatch ?? sessionQueueDeleteMatch)![1]!);
     try {
       if (sessionQueueGetMatch) {
         json(response, 200, {
@@ -2559,6 +2569,29 @@ export function createBrokerHttpRouter(
             includeSettled: url.searchParams.get("includeSettled") === "1",
           }),
         });
+        return;
+      }
+      if (sessionQueueDeleteMatch) {
+        if (denyRemoteMutation()) return;
+        if (forwardedNodeId) { json(response, 403, { error: "followup_queue_local_only" }); return; }
+        const itemId = decodeURIComponent(sessionQueueDeleteMatch[2]!);
+        const cancelled = deps.followupQueueService.cancel(sessionId, itemId, "operator_cancelled");
+        if (!cancelled) {
+          json(response, 404, { error: "followup_not_found", message: `No queued follow-up ${itemId} for session ${sessionId}.` });
+          return;
+        }
+        json(response, 200, { cancelled: true, item: cancelled });
+        return;
+      }
+      if (sessionQueueDrainMatch) {
+        if (denyRemoteMutation()) return;
+        if (forwardedNodeId) { json(response, 403, { error: "followup_queue_local_only" }); return; }
+        if (!deps.drainSessionFollowupQueue) {
+          json(response, 503, { error: "followup_dispatch_unavailable", message: "Follow-up dispatcher is unavailable on this runtime." });
+          return;
+        }
+        const outcome = await deps.drainSessionFollowupQueue(sessionId, { onlyIfIdle: false });
+        json(response, outcome.reason === "delivery_failed" ? 502 : 200, outcome);
         return;
       }
       if (sessionQueuePostMatch) {
@@ -2573,7 +2606,14 @@ export function createBrokerHttpRouter(
           actorId: typeof input.actorId === "string" ? input.actorId : operatorActorId,
           shareId: typeof input.shareId === "string" ? input.shareId : undefined,
         });
-        json(response, 200, result);
+        let drainOutcome: import("./presence-fleet/followup-queue.js").DispatchFollowupResult | undefined;
+        if (!result.replayed && deps.drainSessionFollowupQueue) {
+          drainOutcome = await deps.drainSessionFollowupQueue(sessionId, { onlyIfIdle: true });
+        }
+        json(response, 200, {
+          ...result,
+          ...(drainOutcome?.dispatched ? { dispatched: true, item: drainOutcome.item ?? result.item, dispatchReceipt: drainOutcome.receipt } : { dispatched: false }),
+        });
         return;
       }
       notFound(response);
@@ -2611,7 +2651,13 @@ export function createBrokerHttpRouter(
       }
       if (method === "POST" && url.pathname === "/v1/presence/submit-together") {
         if (!deps.followupQueueService) { json(response, 503, { error: "followup_queue_unavailable" }); return; }
-        json(response, 200, deps.presenceBus.submitTogether(input as any, deps.followupQueueService, operatorActorId));
+        const submitted = deps.presenceBus.submitTogether(input as any, deps.followupQueueService, operatorActorId);
+        let dispatched = false;
+        if (deps.drainSessionFollowupQueue && submitted.sessionId) {
+          const drainOutcome = await deps.drainSessionFollowupQueue(submitted.sessionId, { onlyIfIdle: true });
+          dispatched = drainOutcome.dispatched;
+        }
+        json(response, 200, { ...submitted, dispatched });
         return;
       }
       notFound(response);
@@ -5366,10 +5412,7 @@ export function createBrokerHttpRouter(
     const result = await readSessionBrief(url); json(response, result.status, result.body); return;
   }
 
-  // `execute`: Scout's one generic action verb. `GET` lists the operations;
-  // `POST { op, args?, dryRun?, requestId?, requesterId? }` runs one. Local
-  // callers only, like the brief: no remote, guest, scoped, peer or browser.
-  const executeCallerRefused = (): boolean => {
+  const localCallerRefused = (): boolean => {
     const tc = request.transportContext;
     return !tc
       || tc.transport === "remote"
@@ -5381,13 +5424,27 @@ export function createBrokerHttpRouter(
       || request.headers["x-forwarded-for"] !== undefined
       || request.headers["origin"] !== undefined;
   };
+  // Normalized sessions and their raw slices stay on this machine: no mesh variant.
+  if (method === "GET" && url.pathname === "/v1/observed-sessions/normalized") {
+    if (localCallerRefused()) { json(response, 403, { error: "forbidden" }); return; }
+    const result = await readNormalizedSession(url); json(response, result.status, result.body); return;
+  }
+
+  if (method === "GET" && url.pathname === "/v1/observed-sessions/raw") {
+    if (localCallerRefused()) { json(response, 403, { error: "forbidden" }); return; }
+    const result = await readSessionRawSlice(url); json(response, result.status, result.body); return;
+  }
+
+  // `execute`: Scout's one generic action verb. `GET` lists the operations;
+  // `POST { op, args?, dryRun?, requestId?, requesterId? }` runs one. Local
+  // callers only, like the brief: no remote, guest, scoped, peer or browser.
   if (method === "GET" && url.pathname === "/v1/execute") {
-    if (executeCallerRefused()) { json(response, 403, { error: "forbidden" }); return; }
+    if (localCallerRefused()) { json(response, 403, { error: "forbidden" }); return; }
     json(response, 200, executeRegistry.catalog());
     return;
   }
   if (method === "POST" && url.pathname === "/v1/execute") {
-    if (executeCallerRefused()) { json(response, 403, { error: "forbidden" }); return; }
+    if (localCallerRefused()) { json(response, 403, { error: "forbidden" }); return; }
     try {
       const body = await readRequestBody<Record<string, unknown>>(request, { maxBytes: 64 * 1024 });
       const { requesterId, ...rest } = (body && typeof body === "object" && !Array.isArray(body) ? body : {}) as Record<string, unknown>;
