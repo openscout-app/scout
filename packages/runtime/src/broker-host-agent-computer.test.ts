@@ -1158,12 +1158,13 @@ test("runtime browser supervision leases reuse one lease per (driverId, profile)
 test("an idle browser lease stays open while the operator has the screen, and never past its maximum", async () => {
   let clock = 1_000_000;
   let screen: HeldAgentReply = { ok: true, result: { status: "open", paused: "true" } };
+  let statusDelay = 0;
   const h = harness({
     browserLease: { idleMs: 60_000, maxMs: 600_000, maxConcurrent: 2, now: () => clock },
     answers: {
       "drive.touch": () => ({ ok: true, result: { status: "driving" } }),
       "screen.open": () => ({ ok: true, result: { status: "open", screenId: "screen-1" } }),
-      "screen.status": () => screen,
+      "screen.status": () => { clock += statusDelay; return screen; },
     },
   });
   const acquire = () => h.send("POST", "/browser-lease/acquire", { driverId: "scout-cli", note: "Browsing docs" });
@@ -1189,12 +1190,21 @@ test("an idle browser lease stays open while the operator has the screen, and ne
   clock += 61_000;
   expect(await active()).toBe(0);
 
-  // The maximum holds even with the operator in control.
+  // An already expired lease must not issue another status request.
   screen = { ok: true, result: { status: "open", paused: "true" } };
   await acquire();
+  const requests = () => h.agentCalls().filter(c => c.method === "screen.status").length;
+  const beforeExpiry = requests();
   clock += 600_000;
   expect(await active()).toBe(0);
-  expect(released()).toEqual(["idle_timeout", "idle_timeout", "max_ttl_reached"]);
+  expect(requests()).toBe(beforeExpiry);
+
+  // Nor may a paused reply extend a lease past the deadline while we wait.
+  await acquire();
+  clock += 599_000;
+  statusDelay = 1_000;
+  expect(await active()).toBe(0);
+  expect(released()).toEqual(["idle_timeout", "idle_timeout", "max_ttl_reached", "max_ttl_reached"]);
 });
 
 test("the idle timer itself asks before it closes a screen the operator has", async () => {

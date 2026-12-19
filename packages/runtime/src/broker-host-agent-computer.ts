@@ -1809,24 +1809,34 @@ export function createHostAgentComputer(deps: HostAgentComputerDeps = {}): HostA
   async function operatorHasBrowserScreen(entry: HeldBrowserLease): Promise<boolean> {
     const heldEntry = held.get(entry.leaseId);
     if (!heldEntry || !entry.screenId) return false;
+    const remaining = entry.maxExpiresAt - browserLeaseNow();
+    if (remaining <= 0) return false;
     const reply = await call!("screen.status", {
       leaseId: entry.leaseId,
       leaseSecret: heldEntry.secret,
       screenId: entry.screenId,
-    }, { timeoutMs: 3_000 }).catch(() => null);
+    }, { timeoutMs: Math.min(3_000, remaining) }).catch(() => null);
     return reply?.ok === true && reply.result?.paused === "true";
   }
 
   /** Close an expired lease, unless it is only idle and the operator has its screen. The maximum always holds. */
   async function expireBrowserLease(entry: HeldBrowserLease): Promise<void> {
-    if (browserLeaseNow() < entry.maxExpiresAt) {
+    if (browserLeases.get(entry.key) !== entry) return;
+    const at = browserLeaseNow();
+    if (at < entry.maxExpiresAt) {
       const idleSince = entry.lastActivityAt;
+      if (at - idleSince < browserLeaseIdleMs) {
+        scheduleBrowserLeaseTimer(entry);
+        return;
+      }
       const operatorHasIt = await operatorHasBrowserScreen(entry);
-      // The agent may have closed or used it while we asked.
-      if (browserLeases.get(entry.key) !== entry || entry.lastActivityAt !== idleSince) return;
-      if (operatorHasIt) {
+      // The lease may have ended, been used or hit its limit while we asked.
+      if (browserLeases.get(entry.key) !== entry) return;
+      const checkedAt = browserLeaseNow();
+      if (checkedAt < entry.maxExpiresAt && entry.lastActivityAt !== idleSince) return;
+      if (checkedAt < entry.maxExpiresAt && operatorHasIt) {
         // Handing back starts a fresh idle window, so the agent has time to resume.
-        entry.lastActivityAt = browserLeaseNow();
+        entry.lastActivityAt = checkedAt;
         scheduleBrowserLeaseTimer(entry);
         return;
       }
