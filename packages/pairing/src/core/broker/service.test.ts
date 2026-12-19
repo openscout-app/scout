@@ -126,6 +126,9 @@ function useIsolatedOpenScoutHome(): string {
   process.env.OPENSCOUT_BROKER_URL = "http://broker.test";
   process.env.OPENSCOUT_BROKER_SOCKET_PATH = join(home, "broker.sock");
   process.env.OPENSCOUT_SKIP_USER_PROJECT_HINTS = "1";
+  // Network fixtures share a URL even when each test has its own home.
+  const brokerUrl = resolveScoutBrokerUrl();
+  testCleanups.push(() => invalidateScoutBrokerContextCache(brokerUrl));
   return home;
 }
 
