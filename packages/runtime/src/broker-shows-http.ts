@@ -3,10 +3,11 @@ import { z } from "zod";
 import { buildShowUrl, SHOW_AUDIENCES, SHOW_LIMITS, validateCheckpoint } from "@openscout/protocol";
 import type { RuntimeSnapshot } from "./scout-dispatcher.js";
 import type { RuntimeHttpRequestLike, RuntimeHttpResponseLike } from "./portable-types.js";
-import { json, readRequestBody, senderUnverified } from "./broker-http-helpers.js";
+import { BrokerHttpRequestError, json, readRequestBody, senderUnverified } from "./broker-http-helpers.js";
 import { BrokerShowStore, ShowError } from "./broker-show-store.js";
 import { attributedCaller, CallerMismatchError, callerSchema, resolveCallerSession } from "./broker-posts-http.js";
 
+const visibilitySchema = z.object({ removed: z.boolean(), dryRun: z.boolean().optional() }).strict();
 const inputSchema = z.object({
   path: z.string().min(1).max(4096).optional(),
   paths: z.array(z.string().min(1).max(4096)).min(1).max(SHOW_LIMITS.maxPacketFiles).optional(),
@@ -50,15 +51,21 @@ export async function handleShowRoute(request: RuntimeHttpRequestLike, response:
   const list = method === "GET" && url.pathname === "/v1/shows";
   const capability = method === "GET" && url.pathname === "/v1/shows/capability";
   const events = method === "GET" && url.pathname === "/v1/shows/events";
+  const visibility = method === "POST" ? url.pathname.match(/^\/v1\/shows\/([^/]+)\/visibility$/) : null;
   const bytesMatch = method === "GET" ? url.pathname.match(/^\/v1\/shows\/([^/]+)\/bytes$/) : null;
   const rawDetailMatch = method === "GET" ? url.pathname.match(/^\/v1\/shows\/([^/]+)$/) : null;
   const detailMatch = rawDetailMatch && rawDetailMatch[1] !== "capability" && rawDetailMatch[1] !== "events" ? rawDetailMatch : null;
-  if (!create && !list && !capability && !events && !bytesMatch && !detailMatch) return false;
+  if (!create && !list && !capability && !events && !bytesMatch && !detailMatch && !visibility) return false;
   try {
     const transport = request.transportContext;
-    if (!transport || transport.transport === "remote" || transport.peer || transport.guest || transport.scoped) throw new ShowError("show_forbidden", 403);
-    // Browser-origin writes cannot turn this local-file verb into a cross-site file reader.
-    if (create && request.headers.origin) throw new ShowError("show_forbidden", 403);
+    // Check ingress evidence here as well as the mesh matrix. A forwarded request
+    // or a non-local principal doesn't gain local authority through a loopback hop.
+    if (!transport || (transport.transport !== "loopback" && transport.transport !== "unix-socket")
+      || transport.peer || transport.guest || transport.scoped || request.headers["x-openscout-forwarded-node-id"] !== undefined
+      || (transport.principal && transport.principal.kind !== "local_process" && transport.principal.kind !== "local_operator")) {
+      throw new ShowError("show_forbidden", 403);
+    }
+    if ((create || visibility) && request.headers.origin !== undefined) throw new ShowError("show_forbidden", 403);
     const store = deps.store;
     if (capability) {
       json(response, 200, {
@@ -66,13 +73,24 @@ export async function handleShowRoute(request: RuntimeHttpRequestLike, response:
         "shows.requestId": Boolean(store),
         "shows.revision": Boolean(store),
         "shows.checkpoint": Boolean(store),
+        "shows.visibility": Boolean(store),
         ...SHOW_LIMITS,
       });
       return true;
     }
     if (!store) throw new ShowError("shows_unavailable", 503);
     const webOrigin = resolveShowWebOrigin(deps);
-    if (create) {
+    if (visibility) {
+      // Don't silently apply a change when a caller put dryRun in the query.
+      if (url.search) throw new ShowError("invalid_show_visibility");
+      const type = request.headers["content-type"];
+      if (typeof type !== "string" || type.split(";")[0]?.trim().toLowerCase() !== "application/json") {
+        throw new ShowError("unsupported_media_type", 415);
+      }
+      const parsed = visibilitySchema.safeParse(await readRequestBody(request, { maxBytes: 1024, requireJsonContentType: true }));
+      if (!parsed.success) throw new ShowError("invalid_show_visibility");
+      json(response, 200, await store.setRemoved(visibility[1]!, parsed.data.removed, parsed.data.dryRun));
+    } else if (create) {
       const parsed = inputSchema.safeParse(await readRequestBody(request, { maxBytes: SHOW_LIMITS.inlineManifestBytes + 32_768, requireJsonContentType: true }));
       if (!parsed.success) throw new ShowError("invalid_show_request");
       const { path, paths, checkpoint, title, caption, questions, audience, requestId } = parsed.data;
@@ -149,8 +167,11 @@ export async function handleShowRoute(request: RuntimeHttpRequestLike, response:
       const since = Number(url.searchParams.get("since") ?? 0);
       if (!Number.isSafeInteger(since) || since < 0) throw new ShowError("invalid_show_since");
       if (list) {
-        const shows = project ? await store.list(project, since) : await store.listAll(since);
-        json(response, 200, { shows });
+        const filter = url.searchParams.getAll("removed");
+        if (filter.length > 1 || (filter.length && filter[0] !== "1" && filter[0] !== "0")) throw new ShowError("invalid_show_visibility");
+        const removed = filter[0] === "1";
+        const shows = project ? await store.list(project, since, removed) : await store.listAll(since, removed);
+        json(response, 200, { shows, removed });
       } else {
         const projectRoot = project ? await realpath(project) : null;
         if (streams >= 32) throw new ShowError("show_stream_limit", 503);
@@ -205,6 +226,9 @@ export async function handleShowRoute(request: RuntimeHttpRequestLike, response:
     if (response.getHeader?.("content-type")) { response.destroy?.(); return true; }
     if (senderUnverified(response, error)) return true;
     if (error instanceof ShowError) json(response, error.status, { error: error.message, ...(error.detail ? { detail: error.detail } : {}) });
+    else if (visibility && error instanceof BrokerHttpRequestError) json(response, error.status, { error: error.code });
+    else if (visibility && error instanceof SyntaxError) json(response, 400, { error: "invalid_show_visibility" });
+    else if (visibility) json(response, 503, { error: "show_visibility_unavailable" });
     else json(response, 400, { error: "show_failed_check_path_and_permissions" });
   }
   return true;

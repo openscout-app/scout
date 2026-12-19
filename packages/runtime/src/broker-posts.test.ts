@@ -70,7 +70,11 @@ test("posts text with links and a file, keeps the author, and survives restart",
   expect(withFile.body.post).toMatchObject({ milestone: true, file: { kind: "image", mediaType: "image/png", name: "shot.png" } });
   // The file is a show too, so the Canvas keeps working; the list folds it into the post.
   expect(await deps.shows!.list(workspace)).toHaveLength(1);
+  // A carried file remains attached to the explicit post, even off the gallery.
+  await deps.shows!.setRemoved(withFile.body.post.file.showId, true);
+  expect(await deps.shows!.list(workspace)).toEqual([]);
   const listed = await http(deps, "/v1/posts");
+  expect(listed.body.posts[1].file).toEqual(withFile.body.post.file);
   expect(listed.body.posts.map((p: { id: string }) => p.id)).toEqual([text.body.post.id, withFile.body.post.id]);
   const restarted = new BrokerPostStore(join(dir, "posts"), "node-test");
   expect((await restarted.list()).map(p => p.id)).toEqual([text.body.post.id, withFile.body.post.id]);
@@ -87,6 +91,10 @@ test("a show no post carries reads as a post, with since and limit", async () =>
   expect((await http(deps, "/v1/posts?limit=1")).body.posts.map((p: { id: string }) => p.id)).toEqual([posted.body.post.id]);
   expect((await http(deps, `/v1/posts?since=${show.createdAt}`)).body.posts).toHaveLength(1);
   expect((await http(deps, "/v1/posts?limit=0")).status).toBe(400);
+  await shows.setRemoved(show.id, true);
+  expect((await http(deps, "/v1/posts")).body.posts).toEqual([posted.body.post]);
+  await shows.setRemoved(show.id, false);
+  expect((await http(deps, "/v1/posts")).body.posts).toEqual(listed.body.posts);
 });
 
 test("refuses remote, browser-origin, empty, oversized and non-http posts", async () => {

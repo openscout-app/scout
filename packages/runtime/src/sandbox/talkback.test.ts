@@ -5,6 +5,7 @@ describe("SandboxTalkbackForwarder", () => {
   test("classifies allowed message, read-own, and outbound ask routes while refusing admin and traversal routes", () => {
     expect(classifyTalkbackRoute("POST", "/v1/messages")).toMatchObject({ action: "message", normalizedPath: "/v1/messages" });
     expect(classifyTalkbackRoute("POST", "/v1/shows")).toMatchObject({ action: "message", normalizedPath: "/v1/shows" });
+    expect(classifyTalkbackRoute("POST", "/v1/shows/render/visibility")).toBeNull();
     expect(classifyTalkbackRoute("GET", "/v1/flights/flt-1")).toMatchObject({ action: "read-own", flightIdParam: "flt-1" });
     expect(classifyTalkbackRoute("POST", "/v1/invocations")).toMatchObject({ action: "request", normalizedPath: "/v1/invocations" });
     expect(classifyTalkbackRoute("POST", "/v1/deliver")).toMatchObject({ action: "request", normalizedPath: "/v1/deliver" });

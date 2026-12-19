@@ -5955,7 +5955,7 @@ const lineageService = new LineageProjectionService({
     try { return await showStore.get(id); } catch { return null; }
   },
   getShowTombstone: (id) => showStore.tombstone(id),
-  listShowsForFlight: async (flightId) => (await showStore.listAll()).filter((s) => s.flightId === flightId),
+  listShowsForFlight: (flightId) => showStore.listForFlight(flightId),
 });
 
 async function steerBrokerFlight(

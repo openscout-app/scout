@@ -55,6 +55,19 @@ export interface ScoutShowDetailResponse {
   revisions: ScoutShow[];
   packet: ScoutShow[];
   url: string;
+  /** List visibility of this publication, absent on older runtimes. Not part of the snapshot. */
+  removed?: boolean;
+}
+
+/** Preview or receipt for one local Show publication, addressed by any retained member. */
+export interface ScoutShowVisibilityResult {
+  id: string;
+  removed: boolean;
+  /** Number of retained snapshots in this publication. */
+  count: number;
+  /** For a preview, whether applying the request would change visibility. */
+  changed: boolean;
+  dryRun: boolean;
 }
 
 /**

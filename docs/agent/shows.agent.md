@@ -10,7 +10,30 @@ in this repository.
 - CLI: `scout show <path> [--caption <text>]`
 - MCP: `show { path, caption? }`
 
-Both use ordinary Scout sender resolution and the process's current directory.
+## Remove and restore
+
+Use the returned `show.id`, not a path or `itemId`. Any retained member
+selects the same publication: a single card, a multi-file packet, or a
+checkpoint with its assets. A later publication of the same file is separate.
+
+- Preview: `scout show --remove <show-id> --dry-run`
+- Remove from lists: `scout show --remove <show-id>`
+- Undo: `scout show --restore <show-id>` (also accepts `--dry-run`)
+
+The local publishing MCP tool accepts `show { remove: id }` or
+`show { restore: id }` with optional `dryRun`. Never mix these with publishing
+arguments. The Codex profile's read-only Canvas tool does not publish or
+manage cards; use the CLI for existing publications.
+
+This is local list visibility, **not** deletion or access revocation. A
+trusted local caller can manage a card without claiming its author. Direct
+links, revision history, explicit posts, provenance, copied bytes and source
+files stay intact. Normal eviction still applies. Replaying a publication's
+`requestId` does not undo removal.
+
+## Publishing
+
+Publishing uses ordinary Scout sender resolution and the process's current directory.
 Session and harness context are supplied when available. Registered endpoints
 supply harness identity. A native harness session id matches the endpoint
 that observed it; only an id held by another agent's endpoint fails with HTTP
@@ -33,13 +56,14 @@ Agents must still choose safe content.
 Every route has mesh tier `local` and independently refuses non-local transport,
 peer, guest, scoped, or missing transport context. They are not forwarded.
 
-- `GET /v1/shows/capability` → `{ "shows.v1": true, "shows.requestId": true,
-  fileBytes, storeBytes, records, captionCharacters, requestIdCharacters }`.
-  Check these booleans, not a version string.
+- `GET /v1/shows/capability` advertises `shows.v1`, `shows.requestId`,
+  `shows.revision`, `shows.checkpoint`, `shows.visibility` and the limits.
+  Check these booleans, not a version string. Missing is not support.
 - `POST /v1/shows` takes `{ path, caption?, requestId?, caller: { actorId,
   currentDirectory, metadata?: { sessionId?, harness? } } }` and returns HTTP
-  201 `{ show: ScoutShow }`. Browser-origin writes are refused. The JSON body
-  cap is 16 KiB; bytes are copied directly by the runtime, not base64 uploaded.
+  201 `{ show: ScoutShow, url }`. Use `paths` for a packet, or `checkpoint`
+  with optional `paths` for a checkpoint. The runtime copies files directly.
+  Browser-origin writes are refused.
 - `requestId` (1 to 256 characters) makes a retry safe. It is scoped to the
   caller's `actorId`. When that agent's retained shows already hold the id with
   the same path (relative to the original caller directory, before following
@@ -50,8 +74,21 @@ peer, guest, scoped, or missing transport context. They are not forwarded.
   the id is free again and a retry makes a new version. A runtime without
   `shows.requestId` refuses the field with HTTP 400 `invalid_show_request`.
 - `GET /v1/shows?projectRoot=<absolute-root>&since=<milliseconds>` returns
-  `{ shows: ScoutShow[] }` in ascending creation order. `since` is exclusive
-  and defaults to zero. This lists retained versions, not just newest cards.
+  `{ shows: ScoutShow[], removed: false }` in ascending creation order. Add
+  `removed=1` for only removed records and require `removed: true` in the
+  response: older runtimes may ignore the filter. Both project and exclusive
+  creation-time filters apply. Re-list from zero after a visibility change;
+  it neither changes creation times nor emits `show.created`.
+- `POST /v1/shows/:id/visibility` accepts only an `application/json` body
+  `{ removed: boolean, dryRun?: boolean }` (1 KiB max), no query parameters.
+  Check the HTTP 200 receipt `{ id, removed, count, changed, dryRun }` against
+  the requested ID, state and mode. `count` is the number of retained packet
+  members. A preview reports whether the request **would** change anything;
+  retrying an applied state returns `changed: false`. Retry `409 show_busy_retry`
+  with the same target and state. Unknown or evicted IDs give `404 show_not_found`;
+  an unreadable visibility index gives `503 show_visibility_unavailable`.
+- `GET /v1/shows/:id` includes the selected publication's `removed` flag
+  alongside the unchanged `show`, `revisions`, `packet` and `url`.
 - `GET /v1/shows/:id/bytes` returns the fixed bytes, `Accept-Ranges: bytes`,
   content length, SHA-256 ETag and `Cache-Control: no-store`. Single byte ranges,
   open-ended ranges and suffix ranges return 206; unsatisfiable/multipart ranges
@@ -128,6 +165,9 @@ evicted just like other superseded versions.
   by the record/caption limits. The next write cleans interrupted staging and
   uncommitted blobs. Committed metadata is atomically renamed after its blob.
 - Rows and blob files live under the instance support directory's `shows/`.
+  The runtime atomically replaces a separate `shows.removed.json` list of
+  packet IDs (singletons use the show ID). An absent list means none removed.
+  A visibility write drops entries with no retained members.
   These are runtime-owned files, not message attachments or replicated records.
   Evicted predecessors may leave dangling `supersedes` IDs by design.
 

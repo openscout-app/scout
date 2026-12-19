@@ -34,6 +34,9 @@ describe("CLI broker update check", () => {
     expect(shouldEnsureBrokerUptodateForCommand("storage", ["prune", "--dry-run"])).toBe(false);
     expect(shouldEnsureBrokerUptodateForCommand("storage", ["compact", "--dry-run"])).toBe(false);
     expect(shouldEnsureBrokerUptodateForCommand("web", ["install"])).toBe(false);
+    expect(shouldEnsureBrokerUptodateForCommand("show", ["--remove", "id", "--dry-run"])).toBe(false);
+    expect(shouldEnsureBrokerUptodateForCommand("show", ["--restore", "id"])).toBe(false);
+    expect(shouldEnsureBrokerUptodateForCommand("show", ["file.png"])).toBe(true);
     expect(shouldEnsureBrokerUptodateForCommand("prompt", ["hello"])).toBe(false);
     expect(shouldEnsureBrokerUptodateForCommand("report")).toBe(false);
     expect(shouldEnsureBrokerUptodateForCommand("feedback")).toBe(false);
