@@ -77,7 +77,7 @@ body{font:var(--fs)/1.45 var(--sans);font-feature-settings:"ss01","cv11";color:v
 </head>
 <body>
 <div id="app"></div>
-<script type="module">// packages/cli/src/mcp/apps/host-bridge.ts
+<script type="module">// scout-mcp-inline-concise/packages/cli/src/mcp/apps/host-bridge.ts
 var PROTOCOL_VERSION = "2026-01-26";
 var DEFAULT_REQUEST_TIMEOUT_MS = 60000;
 var METHOD_NOT_FOUND = -32601;
@@ -396,7 +396,7 @@ function applyHostStyleVariables(variables, root = document.documentElement) {
   }
 }
 
-// packages/cli/src/mcp/apps/ui-kit.ts
+// scout-mcp-inline-concise/packages/cli/src/mcp/apps/ui-kit.ts
 function esc(text) {
   return String(text ?? "").replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;");
 }
@@ -449,7 +449,7 @@ function harnessName(key) {
   return HARNESS_NAMES[key] ?? key;
 }
 
-// packages/cli/src/mcp/apps/work-link.ts
+// scout-mcp-inline-concise/packages/cli/src/mcp/apps/work-link.ts
 async function openWorkLink(app, url) {
   const caps = app.getHostCapabilities();
   const local = ["127.0.0.1", "localhost", "[::1]"].includes(url.hostname);
@@ -479,7 +479,7 @@ async function openWorkLink(app, url) {
   }
 }
 
-// packages/cli/src/mcp/apps/card.ts
+// scout-mcp-inline-concise/packages/cli/src/mcp/apps/card.ts
 var ROW_CAP = 5;
 var ACTION_CAP = 2;
 var BUILD_META_KEY = "openscout/build";
@@ -563,6 +563,7 @@ class Card {
   selected = null;
   build = null;
   web = null;
+  displayMode = "inline";
   root;
   actions = new Map;
   linkFallback = null;
@@ -606,6 +607,10 @@ class Card {
     }
     if (context.styles?.variables)
       applyHostStyleVariables(context.styles.variables);
+    if (context.displayMode && context.displayMode !== this.displayMode) {
+      this.displayMode = context.displayMode;
+      this.render();
+    }
   }
   render() {
     this.actions.clear();
@@ -714,7 +719,7 @@ class Card {
   }
 }
 
-// packages/cli/src/mcp/apps/brief-actions.ts
+// scout-mcp-inline-concise/packages/cli/src/mcp/apps/brief-actions.ts
 function briefActionRows(actions) {
   const rows = [];
   const clean = (value) => typeof value === "string" ? value.trim() : "";
@@ -741,7 +746,7 @@ function briefActionRows(actions) {
   return rows;
 }
 
-// packages/cli/src/mcp/apps/radar-client.ts
+// scout-mcp-inline-concise/packages/cli/src/mcp/apps/radar-client.ts
 var SWEEP_META_KEY = "openscout/sweep";
 var view = { kind: "loading", what: "radar" };
 var radar = null;

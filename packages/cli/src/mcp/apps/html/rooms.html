@@ -69,7 +69,7 @@ body{font:var(--fs)/1.45 var(--sans);font-feature-settings:"ss01","cv11";color:v
 </head>
 <body>
 <div id="app"></div>
-<script type="module">// packages/cli/src/mcp/apps/channel-read.ts
+<script type="module">// scout-mcp-inline-concise/packages/cli/src/mcp/apps/channel-read.ts
 function channelRead(result, previous) {
   const sc = result.structuredContent;
   const channel = previous?.channel ?? sc?.channel;
@@ -89,7 +89,7 @@ function channelRead(result, previous) {
   return { query, identity, error: failed ? "Channel history is unavailable. Try again." : null };
 }
 
-// packages/cli/src/mcp/apps/host-bridge.ts
+// scout-mcp-inline-concise/packages/cli/src/mcp/apps/host-bridge.ts
 var PROTOCOL_VERSION = "2026-01-26";
 var DEFAULT_REQUEST_TIMEOUT_MS = 60000;
 var METHOD_NOT_FOUND = -32601;
@@ -408,7 +408,7 @@ function applyHostStyleVariables(variables, root = document.documentElement) {
   }
 }
 
-// packages/cli/src/mcp/apps/ui-kit.ts
+// scout-mcp-inline-concise/packages/cli/src/mcp/apps/ui-kit.ts
 function esc(text) {
   return String(text ?? "").replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;");
 }
@@ -416,7 +416,7 @@ function scoutMark() {
   return `<svg class="scout-mark" viewBox="0 0 18 18" fill="none" aria-hidden="true"><path d="M9 1 16 5v8l-7 4-7-4V5Z" stroke="currentColor" stroke-width="1.65" stroke-linejoin="round"/><path d="M9 4.43 13 6.71v4.58L9 13.57 5 11.29V6.71Z" fill="currentColor"/></svg>`;
 }
 
-// packages/cli/src/mcp/apps/work-link.ts
+// scout-mcp-inline-concise/packages/cli/src/mcp/apps/work-link.ts
 async function openWorkLink(app, url) {
   const caps = app.getHostCapabilities();
   const local = ["127.0.0.1", "localhost", "[::1]"].includes(url.hostname);
@@ -446,7 +446,7 @@ async function openWorkLink(app, url) {
   }
 }
 
-// packages/cli/src/mcp/apps/card.ts
+// scout-mcp-inline-concise/packages/cli/src/mcp/apps/card.ts
 var ROW_CAP = 5;
 var ACTION_CAP = 2;
 var BUILD_META_KEY = "openscout/build";
@@ -524,6 +524,7 @@ class Card {
   selected = null;
   build = null;
   web = null;
+  displayMode = "inline";
   root;
   actions = new Map;
   linkFallback = null;
@@ -567,6 +568,10 @@ class Card {
     }
     if (context.styles?.variables)
       applyHostStyleVariables(context.styles.variables);
+    if (context.displayMode && context.displayMode !== this.displayMode) {
+      this.displayMode = context.displayMode;
+      this.render();
+    }
   }
   render() {
     this.actions.clear();
@@ -675,7 +680,7 @@ class Card {
   }
 }
 
-// packages/cli/src/mcp/apps/rooms-client.ts
+// scout-mcp-inline-concise/packages/cli/src/mcp/apps/rooms-client.ts
 var kind = "inbox";
 var scope = null;
 var items = [];
