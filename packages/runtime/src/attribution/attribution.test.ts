@@ -270,4 +270,26 @@ describe("SessionAttributionStore and incremental extractor", () => {
       "gpt-6.3-astra",
     ]);
   });
+
+  test("extracts Codex model from token_usage_record when turn_context is outside the tail window", async () => {
+    const path = join(root, "codex-token-usage.jsonl");
+    writeFileSync(
+      path,
+      [
+        JSON.stringify({ type: "session_meta", payload: { id: "sess-usage-model", cwd: join(root, "dev", "talkie-rune") }, timestamp: "2026-12-19T16:00:00Z" }),
+        JSON.stringify({ type: "token_usage_record", payload: { model: "gpt-6.3-astra", usage: { input_tokens: 100 } }, timestamp: "2026-12-19T16:00:02Z" }),
+        JSON.stringify({ type: "event_msg", payload: { type: "agent_message", message: "Benchmarked Rune vs Electron." }, timestamp: "2026-12-19T16:00:03Z" }),
+      ].join("\n") + "\n",
+    );
+    const extracted = await extractSessionAttribution({
+      sessionKey: "mini:codex:sess-usage-model",
+      nodeId: "mini",
+      harness: "codex",
+      nativeSessionId: "sess-usage-model",
+      transcriptPath: path,
+      cwd: join(root, "dev", "talkie-rune"),
+      repoName: "talkie-rune",
+    });
+    expect(extracted.record.model).toBe("gpt-6.3-astra");
+  });
 });
