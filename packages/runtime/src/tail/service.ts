@@ -94,6 +94,10 @@ const QUIET_EVENT_COALESCE_WINDOW_MS = readPositiveIntEnv("OPENSCOUT_TAIL_QUIET_
 const QUIET_EVENT_COALESCE_MAX_KEYS = readPositiveIntEnv("OPENSCOUT_TAIL_QUIET_EVENT_COALESCE_MAX_KEYS", 2_000);
 const RAW_MAX_DEPTH = 5;
 const RAW_MAX_STRING_LEN = 1_000;
+// Conversation turns (assistant replies and user prompts) read their full text
+// from raw.content in Classic Sessions (tail-observe.ts), so give top-level
+// message content a generous cap instead of chopping replies mid-paragraph at 1k.
+const RAW_MAX_MESSAGE_CONTENT_LEN = 64_000;
 const RAW_MAX_ARRAY_ITEMS = 25;
 const RAW_MAX_OBJECT_KEYS = 50;
 const RECENT_TRANSCRIPT_READ_BYTES = 512 * 1024;
@@ -411,9 +415,9 @@ function processForTranscript(
   };
 }
 
-function trimRawString(value: string): string {
-  if (value.length <= RAW_MAX_STRING_LEN) return value;
-  return `${value.slice(0, RAW_MAX_STRING_LEN)}... [truncated ${value.length - RAW_MAX_STRING_LEN} chars]`;
+function trimRawString(value: string, maxLen = RAW_MAX_STRING_LEN): string {
+  if (value.length <= maxLen) return value;
+  return `${value.slice(0, maxLen)}... [truncated ${value.length - maxLen} chars]`;
 }
 
 function compactRawValue(value: unknown, depth = 0): unknown {
@@ -444,10 +448,21 @@ function compactEvent(event: TailEvent): TailEvent {
   const summary = redactSecrets(event.summary);
   const base = event.prompt ? { ...event, prompt: redactSecretsDeep(event.prompt) } : event;
   if (!event.raw) return summary === event.summary ? base : { ...base, summary };
+  const raw = compactRawValue(event.raw);
+  if (
+    (event.kind === "assistant" || event.kind === "user") &&
+    typeof event.raw === "object" && !Array.isArray(event.raw) &&
+    typeof (event.raw as Record<string, unknown>).content === "string" &&
+    raw && typeof raw === "object" && !Array.isArray(raw)
+  ) {
+    (raw as Record<string, unknown>).content = redactSecrets(
+      trimRawString((event.raw as Record<string, unknown>).content as string, RAW_MAX_MESSAGE_CONTENT_LEN),
+    );
+  }
   return {
     ...base,
     summary,
-    raw: compactRawValue(event.raw),
+    raw,
   };
 }
 

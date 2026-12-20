@@ -319,3 +319,146 @@ test("live Tail and history pair parallel Antigravity calls across a watcher res
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("long Antigravity assistant replies preserve full raw.content instead of truncating at 1000 chars", async () => {
+  const root = mkdtempSync(join(tmpdir(), "scout-agy-long-reply-"));
+  const sessionId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+  const logs = join(root, "brain", sessionId, ".system_generated", "logs");
+  const path = join(logs, "transcript.jsonl");
+  mkdirSync(logs, { recursive: true });
+  const longReply = `${"A".repeat(1500)} MIDDLE_MARKER ${"B".repeat(1500)} END_MARKER`;
+  const longToolOut = `${"X".repeat(1500)} TOOL_TAIL`;
+  const lines = [
+    JSON.stringify({
+      step_index: 1,
+      created_at: "2025-01-01T12:00:00Z",
+      source: "MODEL",
+      type: "PLANNER_RESPONSE",
+      content: longReply,
+      tool_calls: [{ name: "run_command", args: { CommandLine: "echo hi" } }],
+    }),
+    JSON.stringify({
+      step_index: 2,
+      created_at: "2025-01-01T12:00:01Z",
+      source: "MODEL",
+      type: "GENERIC",
+      status: "DONE",
+      content: `Created At: 2025-01-01T12:00:00Z\nCompleted At: 2025-01-01T12:00:01Z\nCommand exited with code 0.\n\nCommand output:\n${longToolOut}`,
+    }),
+  ].join("\n") + "\n";
+  const transcript: DiscoveredTranscript = {
+    source: "antigravity",
+    cwd: root,
+    project: "demo",
+    harness: "unattributed",
+    sessionId,
+    transcriptPath: path,
+    mtimeMs: Date.now(),
+    size: lines.length,
+  };
+  const discovery: DiscoverySnapshot = {
+    processes: [],
+    transcripts: [transcript],
+    generatedAt: Date.now(),
+    totals: { total: 0, scoutManaged: 0, hudsonManaged: 0, unattributed: 0, transcripts: 1 },
+  };
+  try {
+    writeFileSync(path, lines);
+    const history = (await readTailEventsForSession(sessionId, { discovery }))!.events;
+    const reply = history.find((e) => e.kind === "assistant");
+    const toolResult = history.find((e) => e.kind === "tool-result");
+    const replyContent = (reply?.raw as { content?: string } | undefined)?.content ?? "";
+    const toolOutput = (toolResult?.raw as { output?: string } | undefined)?.output ?? "";
+    expect(replyContent).toBe(longReply);
+    expect(replyContent).not.toContain("[truncated ");
+    expect(toolOutput).toContain("[truncated ");
+  } finally {
+    __testing.resetTailEventBuffers();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("expands Antigravity @[Quote] pills from Picked element accessible name metadata cleanly", async () => {
+  const root = mkdtempSync(join(tmpdir(), "scout-agy-quote-"));
+  const sessionId = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+  const logs = join(root, "brain", sessionId, ".system_generated", "logs");
+  const path = join(logs, "transcript.jsonl");
+  mkdirSync(logs, { recursive: true });
+  const longQuote = `Header ${"word ".repeat(80)}tail`;
+  const lines = [
+    JSON.stringify({
+      step_index: 0,
+      created_at: "2025-01-01T12:00:00Z",
+      source: "USER_EXPLICIT",
+      type: "USER_INPUT",
+      content: [
+        "<USER_REQUEST>@[Quote]\nCan you explain why this failed?</USER_REQUEST>",
+        "<ADDITIONAL_METADATA>",
+        "Picked <div> element at (10, 20)",
+        "  role: region",
+        "  accessible name: TypeError: cannot read properties of undefined (reading 'sessions')",
+        "  private_internal_token: do-not-leak",
+        "</ADDITIONAL_METADATA>",
+      ].join("\n"),
+    }),
+    JSON.stringify({
+      step_index: 1,
+      created_at: "2025-01-01T12:00:05Z",
+      source: "USER_EXPLICIT",
+      type: "USER_INPUT",
+      content: [
+        "<USER_REQUEST>Please summarize @[Quote]</USER_REQUEST>",
+        "<ADDITIONAL_METADATA>",
+        `Picked <p> element\n  accessible name: "${longQuote}"`,
+        "</ADDITIONAL_METADATA>",
+      ].join("\n"),
+    }),
+    JSON.stringify({
+      step_index: 2,
+      created_at: "2025-01-01T12:00:10Z",
+      source: "USER_EXPLICIT",
+      type: "USER_INPUT",
+      content: "<USER_REQUEST>No quote here</USER_REQUEST><ADDITIONAL_METADATA>Picked <span> element\naccessible name: secret-unquoted</ADDITIONAL_METADATA>",
+    }),
+  ].join("\n") + "\n";
+  const transcript: DiscoveredTranscript = {
+    source: "antigravity",
+    cwd: root,
+    project: "demo",
+    harness: "unattributed",
+    sessionId,
+    transcriptPath: path,
+    mtimeMs: Date.now(),
+    size: lines.length,
+  };
+  const discovery: DiscoverySnapshot = {
+    processes: [],
+    transcripts: [transcript],
+    generatedAt: Date.now(),
+    totals: { total: 0, scoutManaged: 0, hudsonManaged: 0, unattributed: 0, transcripts: 1 },
+  };
+  try {
+    writeFileSync(path, lines);
+    const history = (await readTailEventsForSession(sessionId, { discovery }))!.events;
+    expect(history).toHaveLength(3);
+    expect(history[0]?.summary).toBe(
+      "> TypeError: cannot read properties of undefined (reading 'sessions')\nCan you explain why this failed?",
+    );
+    expect((history[0]?.raw as { content?: string })?.content).toBe(
+      "> TypeError: cannot read properties of undefined (reading 'sessions')\nCan you explain why this failed?",
+    );
+    expect(JSON.stringify(history[0])).not.toContain("@[Quote]");
+    expect(JSON.stringify(history[0])).not.toContain("do-not-leak");
+
+    const secondContent = (history[1]?.raw as { content?: string })?.content ?? "";
+    expect(secondContent.startsWith("Please summarize > Header ")).toBe(true);
+    expect(secondContent).toContain("…");
+    expect(secondContent.length).toBeLessThanOrEqual("Please summarize > ".length + 240);
+
+    expect(history[2]?.summary).toBe("No quote here");
+    expect(JSON.stringify(history[2])).not.toContain("secret-unquoted");
+  } finally {
+    __testing.resetTailEventBuffers();
+    rmSync(root, { recursive: true, force: true });
+  }
+});

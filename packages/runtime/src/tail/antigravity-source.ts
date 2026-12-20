@@ -601,6 +601,43 @@ function describeCall(name: string, args: Record<string, unknown>) {
   return { input, summary: subject ? oneLine(`${name} · ${subject}`) : name };
 }
 
+function extractPickedQuotes(content: string): string[] {
+  const metaMatch = /<ADDITIONAL_METADATA>([\s\S]*?)(?:<\/ADDITIONAL_METADATA>|$)/u.exec(content);
+  if (!metaMatch?.[1]) return [];
+  const meta = metaMatch[1];
+  const quotes: string[] = [];
+  const blockPattern = /Picked\s+(?:<[^>]+>|[\w:-]+)\s+element\b[\s\S]*?(?=Picked\s+(?:<[^>]+>|[\w:-]+)\s+element\b|$)/giu;
+  for (const match of meta.matchAll(blockPattern)) {
+    const block = match[0];
+    const nameMatch = /\baccessible\s+name:\s*([^\r\n]+)/iu.exec(block);
+    if (!nameMatch?.[1]) continue;
+    let quote = nameMatch[1].trim();
+    if (
+      quote.length >= 2
+      && ((quote.startsWith('"') && quote.endsWith('"') && !quote.slice(1, -1).includes('"'))
+        || (quote.startsWith("'") && quote.endsWith("'") && !quote.slice(1, -1).includes("'")))
+    ) {
+      quote = quote.slice(1, -1).trim();
+    }
+    if (quote) {
+      quotes.push(singleLine(redactSecrets(quote), 240));
+    }
+  }
+  return quotes;
+}
+
+function expandAntigravityQuotes(text: string, content: string): string {
+  if (!text.includes("@[Quote]")) return text;
+  const quotes = extractPickedQuotes(content);
+  if (quotes.length === 0) return text;
+  let index = 0;
+  return text.replace(/@\[Quote\]/gu, () => {
+    const quote = quotes[index] ?? quotes[quotes.length - 1];
+    index += 1;
+    return quote ? `> ${quote}` : "@[Quote]";
+  });
+}
+
 function parseLine(line: string, ctx: TailContext): ParsedTailEvents {
   let step;
   try { step = JSON.parse(line); } catch { return null; }
@@ -624,7 +661,8 @@ function parseLine(line: string, ctx: TailContext): ParsedTailEvents {
     case "USER_INPUT": {
       if (step.source !== "USER_EXPLICIT") return null;
       const request = /<USER_REQUEST>([\s\S]*?)(?:<\/USER_REQUEST>|<ADDITIONAL_METADATA>|$)/u.exec(content);
-      const text = (request?.[1] ?? content.split("<ADDITIONAL_METADATA>", 1)[0]).trim();
+      const rawText = (request?.[1] ?? content.split("<ADDITIONAL_METADATA>", 1)[0]).trim();
+      const text = expandAntigravityQuotes(rawText, content);
       return text ? event("user", text, { content: text }) : null;
     }
     case "PLANNER_RESPONSE": {
