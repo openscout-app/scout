@@ -34,12 +34,14 @@ import {
 
 describe("Scout MCP Apps (previews, task lifecycle, persistent panel)", () => {
   // Optional Work, Show and viewport reads must stay off the installed runtime.
-  // The viewport client reads the process environment directly.
+  // The viewport client uses process.env. Servers with an explicit env
+  // resolve the broker from that object alone, even when it's empty.
+  const offlineBroker = { OPENSCOUT_BROKER_URL: "http://127.0.0.1:9" };
   const brokerKeys = ["OPENSCOUT_BROKER_URL", "OPENSCOUT_BROKER_SOCKET_PATH"] as const;
   const saved = new Map<string, string | undefined>();
   beforeAll(() => {
     for (const key of brokerKeys) saved.set(key, process.env[key]);
-    process.env.OPENSCOUT_BROKER_URL = "http://127.0.0.1:9";
+    process.env.OPENSCOUT_BROKER_URL = offlineBroker.OPENSCOUT_BROKER_URL;
     delete process.env.OPENSCOUT_BROKER_SOCKET_PATH;
   });
   afterAll(() => {
@@ -392,7 +394,7 @@ describe("Scout MCP Apps (previews, task lifecycle, persistent panel)", () => {
     const origin = "http://127.0.0.1:24410";
     const server = createScoutMcpServer({
       defaultCurrentDirectory: tmpdir(),
-      env: { OPENSCOUT_WEB_PORT: "24410", OPENSCOUT_WEB_HOST: "127.0.0.1" },
+      env: { ...offlineBroker, OPENSCOUT_WEB_PORT: "24410", OPENSCOUT_WEB_HOST: "127.0.0.1" },
       dependencies: { openWorkPage: async url => { opened.push(url); return true; } },
     });
     const [a, b] = InMemoryTransport.createLinkedPair();
@@ -453,7 +455,7 @@ describe("Scout MCP Apps (previews, task lifecycle, persistent panel)", () => {
 
     const server = createScoutMcpServer({
       defaultCurrentDirectory: tempDir,
-      env: { OPENSCOUT_MCP_PROFILE: "default,chat,operator,apps" },
+      env: { ...offlineBroker, OPENSCOUT_MCP_PROFILE: "default,chat,operator,apps" },
       dependencies: {
         resolveSenderId: async () => "operator",
         readSessionRadar: async () => { throw new Error("unavailable"); },
@@ -695,7 +697,7 @@ describe("Scout MCP Apps (previews, task lifecycle, persistent panel)", () => {
 
     const server = createScoutMcpServer({
       defaultCurrentDirectory: tempDir,
-      env: {},
+      env: { ...offlineBroker },
       dependencies: {
         resolveSenderId: async () => "operator",
         getFlight: async (_brokerUrl, flightId) => {

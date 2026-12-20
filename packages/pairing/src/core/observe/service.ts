@@ -1,4 +1,5 @@
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { readTranscriptReplay, REPLAY_BYTES } from "../mobile/transcript-page.ts";
+import { existsSync, readdirSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, join, resolve } from "node:path";
 
@@ -117,6 +118,7 @@ type HistorySnapshotCacheEntry = HistorySnapshotResult & {
 };
 
 const HISTORY_SNAPSHOT_CACHE_LIMIT = 128;
+const HISTORY_SNAPSHOT_CACHE_BYTES = 32 * 1024 * 1024;
 const historySnapshotCache = new Map<string, HistorySnapshotCacheEntry>();
 const OBSERVE_SUMMARY_TAIL_SIZE = 8;
 // Tail discovery is the normal, materialized session index. This filesystem
@@ -853,9 +855,10 @@ function readHistorySnapshot(
       timedEvents: cached.timedEvents,
     };
   }
+  historySnapshotCache.delete(candidate.path);
   const replay = createHistorySessionSnapshot({
     path: candidate.path,
-    content: readFileSync(candidate.path, "utf8"),
+    content: readTranscriptReplay(candidate.path, "recent"),
     adapterType: candidate.adapterType,
     baseTimestampMs: stat.mtimeMs,
   });
@@ -872,11 +875,14 @@ function readHistorySnapshot(
     size: stat.size,
   };
   historySnapshotCache.set(candidate.path, nextEntry);
-  if (historySnapshotCache.size > HISTORY_SNAPSHOT_CACHE_LIMIT) {
-    const oldestKey = historySnapshotCache.keys().next().value;
-    if (typeof oldestKey === "string") {
-      historySnapshotCache.delete(oldestKey);
-    }
+  // Bound retained replay inputs as well as entry count. Many large open
+  // sessions otherwise leave a full window of parsed events cached per lane.
+  let retained = 0;
+  for (const entry of historySnapshotCache.values()) retained += Math.min(entry.size, REPLAY_BYTES);
+  for (const [key, entry] of historySnapshotCache) {
+    if (historySnapshotCache.size <= HISTORY_SNAPSHOT_CACHE_LIMIT && retained <= HISTORY_SNAPSHOT_CACHE_BYTES) break;
+    historySnapshotCache.delete(key);
+    retained -= Math.min(entry.size, REPLAY_BYTES);
   }
 
   return {

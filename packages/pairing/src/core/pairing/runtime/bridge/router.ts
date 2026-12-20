@@ -93,6 +93,7 @@ import {
 } from "../../../mobile/service.ts";
 import { askScoutQuestion, loadScoutBrokerContext, lookupScoutAskReceipt, readPermissionHistory, savePermissionHistoryRule, readScoutBrokerTailRecent } from "../../../broker/service.ts";
 import { askMobileHarnessSession, MOBILE_ATTACHMENT_SESSION_SENDER_ID, scoutStateFreeDiskBytes } from "../../../mobile/ask-session.ts";
+import { readTranscriptPage, readTranscriptReplay } from "../../../mobile/transcript-page.ts";
 import { mobilePatchPaths, mobileTranscriptEvents, mobileTranscriptRefs } from "../../../mobile/session-transcript.ts";
 import { loadSessionRefObservePayload } from "../../../observe/service.ts";
 import { formatSessionRouteRef } from "../../../../shared/session-route-ref.ts";
@@ -151,7 +152,7 @@ import { createArtifactPresentation } from "./artifact-presentation.ts";
 import { getMobileMeshNodes } from "./mobile-mesh-nodes.ts";
 import { getMobileMeshStatus } from "./mobile-mesh-status.ts";
 
-import { readFileSync, readdirSync, realpathSync, statSync } from "fs";
+import { readdirSync, realpathSync, statSync } from "fs";
 import { basename, isAbsolute, join, relative, resolve } from "path";
 import { homedir } from "os";
 
@@ -588,6 +589,11 @@ function compactTranscriptStepLine(line: string): string | null {
   } catch {
     return null;
   }
+}
+
+function indexedTranscriptStep(line: string, index: number): string | null {
+  const compact = compactTranscriptStepLine(line);
+  return compact ? `{"_line":${index},${compact.slice(1)}` : null;
 }
 
 function isTranscriptMessageLine(line: string): boolean {
@@ -1651,19 +1657,10 @@ const mobileRouter = t.router({
       let hasOlder = false;
       if (threadPath && threadPath.endsWith(".jsonl")) {
         try {
-          const content = readFileSync(threadPath, "utf-8");
-          const lines = content.split("\n").filter((l) => l.trim().length > 0);
-          let index = lines.length - 1;
-          const picked: string[] = [];
-          while (index >= 0 && picked.length < limit) {
-            const compact = compactTranscriptStepLine(lines[index]!);
-            if (compact) picked.push(`{"_line":${index},${compact.slice(1)}`);
-            index -= 1;
-          }
-          picked.reverse();
-          stepLines = picked;
-          start = index + 1;
-          hasOlder = start > 0;
+          const page = readTranscriptPage(threadPath, { limit, project: indexedTranscriptStep });
+          stepLines = page.lines;
+          start = page.start;
+          hasOlder = page.hasOlder;
         } catch {
           stepLines = null;
         }
@@ -2321,44 +2318,17 @@ const historyRouter = t.router({
         });
       }
       try {
-        const content = readFileSync(input.path, "utf-8");
-        const lines = content.split("\n").filter((l) => l.trim().length > 0);
-        if (input.steps) {
-          const limit = input.limit ?? 120;
-          let index = Math.min(input.before ?? lines.length, lines.length) - 1;
-          const picked: string[] = [];
-          while (index >= 0 && picked.length < limit) {
-            const compact = compactTranscriptStepLine(lines[index]!);
-            // `_line` keeps step ids stable while the page's window moves.
-            if (compact) picked.push(`{"_line":${index},${compact.slice(1)}`);
-            index -= 1;
-          }
-          picked.reverse();
-          const start = index + 1;
-          return { path: input.path, lineCount: lines.length, lines: picked, start, hasOlder: start > 0 };
+        const page = readTranscriptPage(input.path, {
+          before: input.before,
+          limit: input.limit ?? (input.steps ? 120 : 500),
+          project: input.steps ? indexedTranscriptStep
+            : input.messages ? (line) => isTranscriptMessageLine(line) ? line : null : undefined,
+          checkOlderMatches: !input.steps && input.messages,
+        });
+        if (!input.steps && input.before === undefined && input.limit === undefined && !input.messages) {
+          return { path: input.path, lineCount: page.lineCount, lines: page.lines };
         }
-        if (input.before === undefined && input.limit === undefined && !input.messages) {
-          const trimmed = lines.length > 500 ? lines.slice(-500) : lines;
-          return { path: input.path, lineCount: lines.length, lines: trimmed };
-        }
-        const limit = input.limit ?? 500;
-        let index = Math.min(input.before ?? lines.length, lines.length) - 1;
-        const picked: string[] = [];
-        while (index >= 0 && picked.length < limit) {
-          const line = lines[index]!;
-          if (!input.messages || isTranscriptMessageLine(line)) picked.push(line);
-          index -= 1;
-        }
-        picked.reverse();
-        const start = index + 1;
-        let hasOlder = start > 0;
-        if (input.messages) {
-          hasOlder = false;
-          for (let i = start - 1; i >= 0; i -= 1) {
-            if (isTranscriptMessageLine(lines[i]!)) { hasOlder = true; break; }
-          }
-        }
-        return { path: input.path, lineCount: lines.length, lines: picked, start, hasOlder };
+        return { path: input.path, ...page };
       } catch (err: any) {
         throw new TRPCError({
           code: "INTERNAL_SERVER_ERROR",
@@ -2394,7 +2364,7 @@ const historyRouter = t.router({
 
       try {
         const fileStat = statSync(input.path);
-        const content = readFileSync(input.path, "utf-8");
+        const content = readTranscriptReplay(input.path, "full");
         const replay = createHistorySessionSnapshot({
           path: input.path,
           content,
