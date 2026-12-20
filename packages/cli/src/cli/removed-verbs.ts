@@ -1,5 +1,5 @@
 import { ScoutCliError } from "./errors.ts";
-export const REMOVED_SCOUT_VERBS = ["tell", "send", "operator", "notify", "broadcast", "speak"] as const;
+export const REMOVED_SCOUT_VERBS = ["tell", "send", "operator", "broadcast", "speak"] as const;
 const quote = (value: string) => /^[a-zA-Z0-9_./:@=-]+$/.test(value) ? value : `'${value.replace(/'/g, "'\\''")}'`;
 export const renderScoutCommand = (verb: string, args: string[]) => ["scout", verb, ...args.map(quote)].join(" ");
 const command = renderScoutCommand;
@@ -20,9 +20,9 @@ export function removedScoutVerbError(verb: string, original: string[]): ScoutCl
     const question = args.some(arg => ["--question", "-q", "--option", "--permission"].includes(arg) || arg.startsWith("--question=") || arg.startsWith("--option="));
     const rest = args.flatMap(arg => arg === "--question" || arg === "-q" || arg === "--message" ? [] : arg.startsWith("--question=") ? [arg.slice(11)] : arg.startsWith("--message=") ? [arg.slice(10)] : [arg]);
     candidates = [command("ask", ["--operator", ...(question ? [] : ["--fyi"]), ...rest])];
-  } else if (verb === "notify" || verb === "speak") {
+  } else if (verb === "speak") {
     const rest = args.flatMap(arg => arg === "--message" || arg === "--speak" ? [] : arg.startsWith("--message=") ? [arg.slice(10)] : [arg]);
-    candidates = [command("ask", ["--operator", "--fyi", "--notify", ...rest])];
+    candidates = [command("notify", rest)];
   } else {
     candidates = [command("ask", [...(verb === "broadcast" ? ["--channel", "shared"] : []), "--fyi", ...args])];
   }

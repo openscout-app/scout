@@ -537,6 +537,14 @@ const MESH_ROUTE_MATRIX: Record<string, MeshRouteTier> = {
   "POST /v1/attachments/read": "local",
   "POST /v1/messages/with-attachments": "local",
   "POST /v1/operator/notify-with-attachment": "local",
+  "POST /v1/notify": "local",
+  "GET /v1/notifications": "local",
+  "GET /v1/notifications/:id": "local",
+  "POST /v1/notifications/:id/ack": "local",
+  "GET /v1/telemetry/agents": "local",
+  "GET /v1/telemetry/sessions": "local",
+  "GET /v1/telemetry/sessions/:id": "local",
+  "GET /v1/telemetry/sessions/:id/tail": "local",
 
   // ── guest: owner-approved guest keys only (never mesh peers)
   "GET /v1/guest/agents": "guest",

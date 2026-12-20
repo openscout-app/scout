@@ -1,8 +1,13 @@
 import { Database } from "bun:sqlite";
+import { execFile } from "node:child_process";
 import { mkdirSync, readFileSync } from "node:fs";
+import { readFile } from "node:fs/promises";
 import { connect as connectHttp2 } from "node:http2";
 import { createPrivateKey, sign as signWithKey } from "node:crypto";
 import { dirname, join } from "node:path";
+import { promisify } from "node:util";
+
+const execFileAsync = promisify(execFile);
 
 import {
   agentNotificationCategory,
@@ -259,9 +264,35 @@ function pushAllowed(status: MobilePushAuthorizationStatus): boolean {
   }
 }
 
-function resolvePushRelayConfig(): PushRelayConfig | null {
-  const url = process.env.OPENSCOUT_PUSH_RELAY_URL?.trim();
-  const sessionToken = process.env.OPENSCOUT_PUSH_RELAY_SESSION?.trim();
+export const DEFAULT_OPENSCOUT_PUSH_RELAY_URL = "https://openscout.app";
+
+type CachedPushRelayCredential = {
+  sourceEnvToken: string | null;
+  sessionToken: string;
+};
+
+let cachedPushRelayCredential: CachedPushRelayCredential | null = null;
+
+export function resetCachedPushRelayCredential(): void {
+  cachedPushRelayCredential = null;
+}
+
+function readEnvPushRelaySessionToken(): string | null {
+  return (
+    process.env.OPENSCOUT_PUSH_RELAY_SESSION?.trim()
+    || process.env.OPENSCOUT_PUSH_RELAY_TOKEN?.trim()
+    || null
+  );
+}
+
+export function resolvePushRelayConfig(): PushRelayConfig | null {
+  const envToken = readEnvPushRelaySessionToken();
+  const sessionToken =
+    cachedPushRelayCredential && cachedPushRelayCredential.sourceEnvToken === envToken
+      ? cachedPushRelayCredential.sessionToken
+      : envToken;
+  const explicitUrl = process.env.OPENSCOUT_PUSH_RELAY_URL?.trim();
+  const url = explicitUrl || (sessionToken ? DEFAULT_OPENSCOUT_PUSH_RELAY_URL : null);
   if (!url || !sessionToken) return null;
   return {
     url: url.replace(/\/+$/g, ""),
@@ -276,25 +307,76 @@ function resolvePushRelayConfig(): PushRelayConfig | null {
 const PUSH_RELAY_TRANSPORT_DEVICE_ID = "push-relay";
 
 function relayAuthHeader(sessionToken: string): string {
-  return sessionToken.startsWith("osn_session_")
-    ? `Bearer ${sessionToken}`
-    : `Bearer osn_session_${sessionToken}`;
+  if (sessionToken.startsWith("osbr_") || sessionToken.startsWith("osn_session_")) {
+    return `Bearer ${sessionToken}`;
+  }
+  return `Bearer osn_session_${sessionToken}`;
+}
+
+function canReloadHostPushCredential(config: PushRelayConfig): boolean {
+  if (process.env.OPENSCOUT_PUSH_RELAY_AUTO_RELOAD === "0") return false;
+  if (process.env.NODE_ENV === "test") return false;
+  try {
+    const hostname = new URL(config.url).hostname.toLowerCase();
+    return hostname === "openscout.app" || hostname.endsWith(".openscout.app");
+  } catch {
+    return false;
+  }
+}
+
+async function readFreshHostPushCredential(): Promise<string | null> {
+  try {
+    const paths = resolveOpenScoutSupportPaths();
+    const tokenFile = join(paths.supportDirectory, "runtime", "mesh-bridge-token");
+    const value = (await readFile(tokenFile, "utf8")).trim();
+    if (value) return value;
+  } catch {
+    // ignore file lookup failures
+  }
+  if (process.platform === "darwin") {
+    try {
+      const { stdout } = await execFileAsync(
+        "/usr/bin/security",
+        ["find-generic-password", "-s", "OPENSCOUT_MCP_BRIDGE_CREDENTIAL", "-w"],
+        { encoding: "utf8", timeout: 2_000 },
+      );
+      const value = stdout.trim();
+      if (value) return value;
+    } catch {
+      // ignore keychain lookup failures
+    }
+  }
+  return null;
 }
 
 async function fetchPushRelay(method: "GET" | "POST", path: string, body?: unknown): Promise<Response> {
   const config = resolvePushRelayConfig();
   if (!config) throw new Error("push relay is not configured");
-  const init: RequestInit = {
-    method,
-    headers: {
-      authorization: relayAuthHeader(config.sessionToken),
-      ...(body !== undefined ? { "content-type": "application/json" } : {}),
-    },
+  const buildInit = (token: string): RequestInit => {
+    const init: RequestInit = {
+      method,
+      headers: {
+        authorization: relayAuthHeader(token),
+        ...(body !== undefined ? { "content-type": "application/json" } : {}),
+      },
+    };
+    if (body !== undefined) {
+      init.body = JSON.stringify(body);
+    }
+    return init;
   };
-  if (body !== undefined) {
-    init.body = JSON.stringify(body);
+  const response = await fetch(`${config.url}${path}`, buildInit(config.sessionToken));
+  if (response.status === 401 && canReloadHostPushCredential(config)) {
+    const fresh = await readFreshHostPushCredential();
+    if (fresh && fresh !== config.sessionToken) {
+      cachedPushRelayCredential = {
+        sourceEnvToken: readEnvPushRelaySessionToken(),
+        sessionToken: fresh,
+      };
+      return fetch(`${config.url}${path}`, buildInit(fresh));
+    }
   }
-  return fetch(`${config.url}${path}`, init);
+  return response;
 }
 
 async function syncPushRelayRegistration(
@@ -344,7 +426,7 @@ async function broadcastPushRelayAlert(alert: MobilePushAlert): Promise<MobilePu
     ...(alert.delivery ? { delivery: alert.delivery } : {}),
     ...(alert.collapseId ? { collapseId: alert.collapseId } : {}),
     payload: {
-      destination: "inbox",
+      destination: opaquePayload.destination ?? "inbox",
       ...opaquePayload,
       ...(itemId ? { itemId } : {}),
     },
@@ -433,6 +515,9 @@ async function postPushRelayAlert(body: Record<string, unknown>): Promise<Mobile
 }
 
 const OPAQUE_MOBILE_PUSH_PAYLOAD_KEYS = [
+  "destination",
+  "routePath",
+  "notificationId",
   "itemId",
   "kind",
   "signalKind",
@@ -445,6 +530,10 @@ const OPAQUE_MOBILE_PUSH_PAYLOAD_KEYS = [
   "flightId",
   "invocationId",
   "workId",
+  "swarmId",
+  "showId",
+  "agentId",
+  "project",
 ] as const;
 
 function opaqueMobilePushPayload(

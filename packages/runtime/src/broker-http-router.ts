@@ -71,6 +71,8 @@ import { resolveMeshHost, type MeshProjectSessionStartInput } from "./broker-ses
 import { ASSISTANT_CLAIM_HEADER } from "./broker-assistant-claims.js";
 import { extractTraceContextFromHeaders, withTraceSpan } from "./trace-context.js";
 import { handleAttachmentRoute, executeHostAttachmentRead, ATTACHMENT_READ_PATH, type AttachmentHttpDeps } from "./broker-attachments-http.js";
+import { handleOperatorNotificationRoute, type OperatorNotificationHttpDeps } from "./broker-notifications-http.js";
+import { handleBrokerTelemetryHttp, type TelemetryHttpDeps } from "./broker-telemetry-http.js";
 import { createSessionMaterialsRead } from "./broker-session-materials-read.js";
 import { createSessionBriefRead, createSessionRadarRead, type SessionBriefReadDeps } from "./broker-session-brief-read.js";
 import { SessionAttributionStore } from "./attribution/index.js";
@@ -432,6 +434,9 @@ export type BrokerHttpRouterDeps = {
   /** Work items as a feed reads them (GET /v1/feed/work). */
   feedWork?: FeedWorkHttpDeps;
   attachments?: AttachmentHttpDeps;
+  notifications?: OperatorNotificationHttpDeps;
+  /** Telemetry read-only session, agent, and live tail surface (/v1/telemetry/*). */
+  telemetry?: TelemetryHttpDeps;
   readObservedSessionCache?: ObservedSessionReadDeps["readCache"];
   readObservedSessionWorkspaceFootprint?: SessionBriefReadDeps["readWorkspaceFootprint"];
   /** One bounded query over this host's own session index (GET /v1/mesh/knowledge/search). */
@@ -2301,6 +2306,8 @@ export function createBrokerHttpRouter(
   if (await handleWorktreeRetirementRoute(request, response, url, deps.worktreeRetirement ?? {})) return;
   if (handleFeedWorkRoute(request, response, url, deps.feedWork ?? {})) return;
   if (await handleAttachmentRoute(request, response, url, deps.attachments ?? { nodeId, peerNode: () => undefined })) return;
+  if (await handleOperatorNotificationRoute(request, response, url, deps.notifications ?? {})) return;
+  if (await handleBrokerTelemetryHttp(request, response, url, deps.telemetry ?? {})) return;
   const aliasItemMatch = method === "PATCH" || method === "DELETE"
     ? url.pathname.match(/^\/v1\/aliases\/([^/]+)$/)
     : null;

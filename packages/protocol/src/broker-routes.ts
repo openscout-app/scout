@@ -6,6 +6,8 @@ export const scoutBrokerPaths = {
   health: "/health",
   v1: {
     announce: "/v1/announce",
+    notify: "/v1/notify",
+    notifications: "/v1/notifications",
     home: "/v1/home",
     node: "/v1/node",
     notificationRouting: "/v1/notification-routing",
@@ -20,6 +22,8 @@ export const scoutBrokerPaths = {
     tailDiscover: "/v1/tail/discover",
     tailRecent: "/v1/tail/recent",
     tailUsage: "/v1/tail/usage",
+    telemetryAgents: "/v1/telemetry/agents",
+    telemetrySessions: "/v1/telemetry/sessions",
     budgetUsage: "/v1/budget/usage",
     budgetSummary: "/v1/budget/summary",
     repoWatchSnapshot: "/v1/repo-watch/snapshot",

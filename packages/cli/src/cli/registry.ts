@@ -27,7 +27,7 @@ export const SCOUT_COMMANDS: ScoutCommandRegistration[] = [
   { name: "quarantine", summary: "Inspect preserved failures and acknowledge reviewed evidence" },
   { name: "status", summary: "Inspect work by handle or filter all blocked/failed work" },
   { name: "operator", hidden: true, summary: "Removed; use ask or reply" },
-  { name: "notify", hidden: true, summary: "Removed; use ask or reply" },
+  { name: "notify", summary: "Send a durable operator notification (with iPhone push and in-app target)" },
   { name: "decision", summary: "Read and answer operator asks as decision cards" },
   { name: "permissions", summary: "Read the permission watcher's rules, record and stats" },
   { name: "diff", summary: "Inspect worktree or session-scoped diffs" },

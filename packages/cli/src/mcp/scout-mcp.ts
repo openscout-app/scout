@@ -162,6 +162,7 @@ import { resolveHost, resolveOperatorName, resolveWebPort } from "@openscout/run
 import { hostname } from "node:os";
 import { announcementInput, announcementResult } from "@openscout/runtime/client";
 import { sendAnnouncement } from "../lib/announce.ts";
+import { sendOperatorNotification } from "../lib/notify.ts";
 import * as z from "zod/v4";
 
 import {
@@ -5323,6 +5324,72 @@ export function createScoutMcpServer(options: {
   }, async input => {
     const result = await sendAnnouncement(deps.resolveBrokerUrl(), input);
     return { content: [{ type: "text", text: JSON.stringify(result) }], structuredContent: result };
+  });
+
+  server.registerTool("notify", {
+    title: "Notify Operator",
+    description: "Send a durable notification directly to the operator (including iPhone push via openscout.app) without creating a chat room. Can point to any destination in Scout (inbox, swarm, session, chat, work, show, agent, project, terminal, ops, settings, or explicit in-app route) and carries a dedicated durable JSON payload. Returns the saved notification record and honest push delivery receipt.",
+    inputSchema: z.strictObject({
+      title: z.string().min(1).max(180).describe("Short lock-screen and inbox headline."),
+      body: z.string().max(4000).optional().describe("Detail text shown in the notification and inbox."),
+      subtitle: z.string().max(160).optional().describe("Optional compact subtitle."),
+      urgency: z.enum(["interrupt", "badge", "silent"]).optional().describe("Push delivery urgency. Defaults to interrupt (sound + lock screen)."),
+      level: z.enum(["time-sensitive", "active", "passive"]).optional().describe("iOS interruption level. Defaults to active for interrupt pushes."),
+      collapseId: z.string().max(64).optional().describe("Optional dedupe/collapse key to replace an earlier notification."),
+      project: z.string().max(120).optional().describe("Project name context."),
+      senderName: z.string().max(80).optional().describe("Display name for the sending agent."),
+      target: z.strictObject({
+        destination: z.enum(["inbox", "home", "chat", "session", "swarm", "work", "show", "agent", "project", "terminal", "ops", "settings", "route"]).optional().describe("Where tapping the notification lands in Scout. Defaults to inbox."),
+        path: z.string().max(240).optional().describe("Explicit in-app path starting with '/', e.g. '/swarms/foo?view=mission&take=burst'."),
+        conversationId: z.string().max(200).optional(),
+        messageId: z.string().max(200).optional(),
+        sessionId: z.string().max(200).optional(),
+        turnId: z.string().max(200).optional(),
+        blockId: z.string().max(200).optional(),
+        swarmId: z.string().max(200).optional(),
+        workId: z.string().max(200).optional(),
+        showId: z.string().max(200).optional(),
+        flightId: z.string().max(200).optional(),
+        requestId: z.string().max(200).optional(),
+        agentId: z.string().max(200).optional(),
+        project: z.string().max(120).optional(),
+        host: z.string().max(120).optional(),
+        params: z.record(z.string(), z.string()).optional(),
+      }).optional().describe("Where in Scout tapping this notification opens (defaults to inbox)."),
+      payload: z.record(z.string(), z.unknown()).optional().describe("Dedicated durable JSON payload stored with the notification for any client to inspect later."),
+      actions: z.array(z.union([
+        z.string().min(1).max(60),
+        z.strictObject({
+          id: z.string().min(1).max(60),
+          label: z.string().min(1).max(60),
+          style: z.enum(["default", "primary", "destructive"]).optional(),
+        }),
+      ])).max(6).optional().describe("Optional action choices attached to the notification."),
+    }),
+    annotations: { readOnlyHint: false, idempotentHint: false, destructiveHint: false, openWorldHint: false },
+  }, async input => {
+    const currentDirectory = resolveToolCurrentDirectory(undefined, options.defaultCurrentDirectory);
+    const caller = await aliasToolCaller(undefined, currentDirectory).catch(() => null);
+    const result = await sendOperatorNotification(deps.resolveBrokerUrl(), {
+      title: input.title,
+      ...(input.body ? { body: input.body } : {}),
+      ...(input.subtitle ? { subtitle: input.subtitle } : {}),
+      ...(input.urgency ? { urgency: input.urgency } : {}),
+      ...(input.level ? { level: input.level } : {}),
+      ...(input.collapseId ? { collapseId: input.collapseId } : {}),
+      ...(input.project ? { project: input.project } : {}),
+      sender: {
+        name: input.senderName?.trim() || caller?.actorId || env.OPENSCOUT_AGENT?.trim() || "Scout",
+        ...(caller?.actorId ? { agentId: caller.actorId } : env.OPENSCOUT_AGENT?.trim() ? { agentId: env.OPENSCOUT_AGENT.trim() } : {}),
+      },
+      ...(input.target ? { target: input.target } : {}),
+      ...(input.payload ? { payload: input.payload } : {}),
+      ...(input.actions ? { actions: input.actions } : {}),
+    });
+    return {
+      content: [{ type: "text", text: JSON.stringify(result) }],
+      structuredContent: { ...result },
+    };
   });
 
   if (codex) registerCodexCanvas(server, options.defaultCurrentDirectory, env.HOME);

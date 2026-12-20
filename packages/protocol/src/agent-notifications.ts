@@ -84,11 +84,142 @@ export type AgentNotificationAction =
 export type AgentNotificationLevel = "time-sensitive" | "active" | "passive";
 
 /**
- * Where a tap lands. `chat` opens the conversation at the message. `inbox`
- * opens the inbox row for the item (an approval, a question, a permission
- * request), where the operator can answer it.
+ * Where a tap lands. `inbox` opens the dedicated Inbox row (default).
+ * Any other destination opens that surface directly inside Scout (iOS, Desktop,
+ * or Web), while keeping the durable notification record addressable by id.
  */
-export type AgentNotificationOpen = "chat" | "inbox";
+export type AgentNotificationOpen =
+  | "chat"
+  | "inbox"
+  | "home"
+  | "session"
+  | "swarm"
+  | "work"
+  | "show"
+  | "agent"
+  | "project"
+  | "terminal"
+  | "ops"
+  | "settings"
+  | "route";
+
+export type OperatorNotificationDestination = AgentNotificationOpen;
+
+export type OperatorNotificationUrgency = "interrupt" | "badge" | "silent";
+
+export type OperatorNotificationStatus =
+  | "unread"
+  | "read"
+  | "acted"
+  | "archived"
+  | "dismissed";
+
+export interface OperatorNotificationTarget {
+  destination: OperatorNotificationDestination;
+  /** Explicit in-app path (for example "/swarms/foo?view=mission&take=burst"). */
+  path?: string;
+  notificationId?: string;
+  conversationId?: string;
+  messageId?: string;
+  sessionId?: string;
+  turnId?: string;
+  blockId?: string;
+  swarmId?: string;
+  workId?: string;
+  showId?: string;
+  flightId?: string;
+  requestId?: string;
+  agentId?: string;
+  project?: string;
+  host?: string;
+  params?: Record<string, string>;
+}
+
+export interface OperatorNotificationActionSpec {
+  id: string;
+  label: string;
+  style?: "default" | "primary" | "destructive";
+}
+
+export interface OperatorNotificationDeliveryFailure {
+  deviceId: string;
+  tokenSuffix: string;
+  status: number | null;
+  reason: string | null;
+}
+
+export interface OperatorNotificationDeliveryReceipt {
+  attemptedCount: number;
+  deliveredCount: number;
+  skippedCount: number;
+  failedCount: number;
+  configMissing: boolean;
+  relayUrl?: string | null;
+  rateLimited?: boolean;
+  retryAfterSeconds?: number | null;
+  failures: OperatorNotificationDeliveryFailure[];
+  deliveredAt: number;
+}
+
+/**
+ * Durable notification record stored by the broker independent of chat channels.
+ * Carries a first-class in-app target plus an arbitrary structured payload so
+ * any client (iOS, Desktop, Web, CLI) can open and act on it durably.
+ */
+export interface OperatorNotificationRecord {
+  id: string;
+  title: string;
+  body?: string;
+  subtitle?: string;
+  category?: string;
+  level: AgentNotificationLevel;
+  urgency: OperatorNotificationUrgency;
+  collapseId?: string;
+  sender: {
+    name: string;
+    agentId?: string;
+    code?: string;
+    harness?: string;
+  };
+  project?: string;
+  host?: string;
+  target: OperatorNotificationTarget;
+  /** Dedicated durable payload stored with the notification record. */
+  payload: Record<string, unknown>;
+  actions?: OperatorNotificationActionSpec[];
+  status: OperatorNotificationStatus;
+  actedActionId?: string;
+  actedNote?: string;
+  delivery?: OperatorNotificationDeliveryReceipt;
+  createdAt: number;
+  updatedAt: number;
+  readAt?: number;
+  actedAt?: number;
+  expiresAt?: number;
+}
+
+export interface CreateOperatorNotificationInput {
+  id?: string;
+  title: string;
+  body?: string;
+  subtitle?: string;
+  category?: string;
+  level?: AgentNotificationLevel;
+  urgency?: OperatorNotificationUrgency;
+  collapseId?: string;
+  sender?: {
+    name?: string;
+    agentId?: string;
+    code?: string;
+    harness?: string;
+  };
+  project?: string;
+  host?: string;
+  target?: Partial<OperatorNotificationTarget>;
+  payload?: Record<string, unknown>;
+  actions?: Array<string | OperatorNotificationActionSpec>;
+  expiresAt?: number;
+}
 
 export type AgentNotification = AgentNotificationView & {
   v: typeof AGENT_NOTIFICATION_VERSION;
@@ -110,13 +241,23 @@ export type AgentNotification = AgentNotificationView & {
   /** Routing back into the app. */
   route?: {
     open?: AgentNotificationOpen;
+    destination?: OperatorNotificationDestination;
+    path?: string;
+    notificationId?: string;
     sessionId?: string;
     turnId?: string;
     blockId?: string;
     conversationId?: string;
     messageId?: string;
+    swarmId?: string;
+    workId?: string;
+    showId?: string;
+    flightId?: string;
+    agentId?: string;
+    project?: string;
     /** The open request record (a permission request or a question) the tap lands on. */
     requestId?: string;
+    params?: Record<string, string>;
   };
 };
 

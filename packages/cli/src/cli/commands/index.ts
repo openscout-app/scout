@@ -152,6 +152,8 @@ export async function loadScoutCommandHandler(name: ScoutCommandName): Promise<S
       return (await import("./ask.ts")).runAskCommand;
     case "announce":
       return (await import("./announce.ts")).runAnnounceCommand;
+    case "notify":
+      return (await import("./notify.ts")).runNotifyCommand;
     case "show":
       return (await import("./show.ts")).runShowCommand;
     case "post":

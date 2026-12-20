@@ -10,7 +10,7 @@ test.each([...REMOVED_SCOUT_VERBS])("removed %s is reserved and never reaches im
   const args = ["--to", "worker", "body with 'quotes' and $HOME; echo bad"];
   const error = removedScoutVerbError(verb, args)!;
   expect(error.message).toContain("Nothing was sent");
-  expect(error.message).toContain("scout ask");
+  expect(error.message).toMatch(/scout (ask|notify)/);
   expect(error.message).toContain("$HOME; echo bad");
   const handler = await loadScoutCommandHandler(verb);
   await expect(handler({} as any, args)).rejects.toThrow("was removed");
@@ -23,8 +23,9 @@ test("tell ref prints every interpretation without guessing or changing the payl
   expect(error.message).toContain("scout ask --ref=inv-1 'result and spaces'");
 });
 test("removed commands rewrite flags and preserve image/options", () => {
-  expect(removedScoutVerbError("notify", ["--message", "down", "--image", "shot.png"])!.message)
-    .toContain("scout ask --operator --fyi --notify down --image shot.png");
+  expect(removedScoutVerbError("notify", ["--message", "down"])).toBeNull();
+  expect(removedScoutVerbError("speak", ["--message", "down", "--speak"])!.message)
+    .toContain("scout notify down");
   expect(removedScoutVerbError("operator", ["--question", "Deploy?", "--option", "yes"])!.message)
     .toContain("scout ask --operator 'Deploy?' --option yes");
   expect(removedScoutVerbError("send", ["--tracked", "--to", "worker", "review"])!.message)

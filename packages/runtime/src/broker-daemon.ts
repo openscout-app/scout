@@ -144,7 +144,9 @@ import { BrokerIntegrationSetupService } from "./broker-integration-setup.js";
 import { GuestGrantStore } from "./guest-access.js";
 import { BrokerExternalSessionService } from "./broker-external-session-service.js";
 import { externalSessionConnections, devinSessionTransport } from "./external-session-transport.js";
-import { startBrokerOtlpReceiver } from "./otlp/broker-lifecycle.js";
+import { startBrokerOtlpReceiver, type OtlpReceiverHandle } from "./otlp/broker-lifecycle.js";
+import { TelemetrySessionsService, type TelemetryApprovalRecord } from "./telemetry-sessions-service.js";
+import { adaptUpstreamSessionProvider, createDefaultUpstreamProviders } from "./upstream-session-providers.js";
 import { directNetworkingEnabled } from "./open-scout-network.js";
 import { configureOtlpTracingFromEnv } from "./trace-context.js";
 import { scoutbotIsolationMetadata } from "./scoutbot-isolation.js";
@@ -6685,8 +6687,49 @@ workOrchestrator = routeAliasDatabase
     })
   : undefined;
 
+let otlpReceiver: OtlpReceiverHandle | undefined;
+const upstreamTelemetryProviders = createDefaultUpstreamProviders({
+  host: hostname(),
+  // ACP seats will be enabled once wired to real live ACP sessions.
+  include: { acp: false, orca: true, otlp: false },
+}).map(adaptUpstreamSessionProvider);
+const telemetrySessionsService = new TelemetrySessionsService({
+  nodeId,
+  hostName: hostname(),
+  snapshot: () => runtime.peek(),
+  getOtlpReceiver: () => otlpReceiver,
+  providers: upstreamTelemetryProviders,
+  listApprovals: () => {
+    const byId = new Map<string, TelemetryApprovalRecord>();
+    for (const item of permissionService.listPending()) {
+      byId.set(item.id, {
+        id: item.id,
+        sessionId: item.sessionId,
+        harness: item.harness,
+        summary: item.title || item.text,
+        status: "pending",
+        createdAt: item.createdAt,
+        source: "permission_service",
+        metadata: { actionKind: item.actionKind, risk: item.risk, projectRoot: item.projectRoot },
+      });
+    }
+    for (const item of nativePermissions.pending()) {
+      if (byId.has(item.requestId)) continue;
+      byId.set(item.requestId, {
+        id: item.requestId,
+        sessionId: item.sessionId,
+        status: "pending",
+        source: "native_permission",
+        metadata: { pid: item.pid },
+      });
+    }
+    return [...byId.values()];
+  },
+});
+
 const harnessLogin = createHarnessLoginManager();
 const routeRequest = createBrokerHttpRouter({
+  telemetry: { service: telemetrySessionsService },
   harnessLogin,
   proxyHarnessLogin: async (id, path, body) => {
     const peer = runtime.node(id);
@@ -7527,7 +7570,7 @@ void lifecycleHooks.refreshScript()
   .finally(() => { void replaySpooledLifecycle(); });
 setInterval(() => { void replaySpooledLifecycle(); }, 30_000).unref();
 
-const otlpReceiver = localAdminKey ? undefined : await startBrokerOtlpReceiver(controlHome);
+otlpReceiver = localAdminKey ? undefined : await startBrokerOtlpReceiver(controlHome);
 const otlpTracing = configureOtlpTracingFromEnv(process.env, { serviceName: "openscout-runtime", nodeId });
 
 function recoverStartupWork(): void {

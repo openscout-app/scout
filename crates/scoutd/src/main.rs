@@ -25,7 +25,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const DEFAULT_BROKER_HOST: &str = "127.0.0.1";
 const DEFAULT_BROKER_HOST_MESH: &str = "0.0.0.0";
 const DEFAULT_BROKER_PORT: u16 = 43_110;
-const DEFAULT_OPENSCOUT_PUSH_RELAY_URL: &str = "https://mesh.oscout.net";
+const DEFAULT_OPENSCOUT_PUSH_RELAY_URL: &str = "https://openscout.app";
 const RESTART_MIN_DELAY: Duration = Duration::from_secs(1);
 const RESTART_MAX_DELAY: Duration = Duration::from_secs(30);
 // Existing control-plane datasets can take well over 15 seconds to open before
@@ -4009,9 +4009,9 @@ fn env_nonempty(name: &str) -> Option<String> {
 fn push_relay_child_environment() -> Vec<(&'static str, String)> {
     resolve_push_relay_child_environment(
         env_nonempty("OPENSCOUT_PUSH_RELAY_URL"),
-        env_nonempty("OPENSCOUT_PUSH_RELAY_SESSION"),
+        env_nonempty("OPENSCOUT_PUSH_RELAY_SESSION").or_else(|| env_nonempty("OPENSCOUT_PUSH_RELAY_TOKEN")),
         env_nonempty("OPENSCOUT_PUSH_RELAY_MESH_ID"),
-        macos_open_scout_network_session(),
+        macos_open_scout_push_credential(),
     )
 }
 
@@ -4039,16 +4039,15 @@ fn resolve_push_relay_child_environment(
 }
 
 #[cfg(target_os = "macos")]
-fn macos_open_scout_network_session() -> Option<String> {
+fn macos_keychain_secret(service: &str, account: Option<&str>) -> Option<String> {
+    let mut args = vec!["find-generic-password", "-s", service];
+    if let Some(account_name) = account {
+        args.push("-a");
+        args.push(account_name);
+    }
+    args.push("-w");
     let output = Command::new("/usr/bin/security")
-        .args([
-            "find-generic-password",
-            "-s",
-            "net.oscout.session",
-            "-a",
-            "session",
-            "-w",
-        ])
+        .args(args)
         .output()
         .ok()?;
     if !output.status.success() {
@@ -4060,8 +4059,14 @@ fn macos_open_scout_network_session() -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
+#[cfg(target_os = "macos")]
+fn macos_open_scout_push_credential() -> Option<String> {
+    macos_keychain_secret("OPENSCOUT_MCP_BRIDGE_CREDENTIAL", None)
+        .or_else(|| macos_keychain_secret("net.oscout.session", Some("session")))
+}
+
 #[cfg(not(target_os = "macos"))]
-fn macos_open_scout_network_session() -> Option<String> {
+fn macos_open_scout_push_credential() -> Option<String> {
     None
 }
 
