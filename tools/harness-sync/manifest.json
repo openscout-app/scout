@@ -1,0 +1,180 @@
+{
+  "schemaVersion": 1,
+  "description": "Pinned upstream harness-interaction watch surface for periodic low-cost extraction into OpenScout's existing session adapters and tail sources.",
+  "defaultWindowDays": 14,
+  "upstreams": [
+    {
+      "id": "t3code",
+      "name": "T3 Code",
+      "repo": "pingdotgg/t3code",
+      "branch": "main",
+      "lastSyncedSha": null,
+      "lastSyncedAt": null,
+      "excludeGlobs": [
+        "**/*.test.ts",
+        "**/*.test.tsx",
+        "**/*.testkit.ts",
+        "**/*Fake*.ts",
+        "**/__fixtures__/**",
+        ".repos/**"
+      ],
+      "categories": [
+        {
+          "id": "codex",
+          "label": "Codex",
+          "watchGlobs": [
+            "apps/server/src/orchestration-v2/Adapters/Codex*.ts",
+            "apps/server/src/codexModelOptions.ts",
+            "apps/server/scripts/codex*.ts"
+          ],
+          "scoutTargets": [
+            "packages/agent-sessions/src/adapters/codex/",
+            "packages/runtime/src/tail/codex-source.ts"
+          ]
+        },
+        {
+          "id": "claude",
+          "label": "Claude Code",
+          "watchGlobs": [
+            "apps/server/src/orchestration-v2/Adapters/Claude*.ts",
+            "apps/server/src/orchestration-v2/Adapters/claude*.ts",
+            "apps/server/src/claudeModelOptions.ts",
+            "apps/server/src/claudeHistoryWorker.ts",
+            "apps/server/src/claude-history-worker.ts",
+            "apps/server/src/cli/claudeHistory.ts"
+          ],
+          "scoutTargets": [
+            "packages/agent-sessions/src/adapters/claude-code/",
+            "packages/runtime/src/tail/claude-source.ts"
+          ]
+        },
+        {
+          "id": "other-harnesses",
+          "label": "Antigravity / Cursor / OpenCode / Pi",
+          "watchGlobs": [
+            "apps/server/src/orchestration-v2/Adapters/Antigravity*.ts",
+            "apps/server/src/orchestration-v2/Adapters/Cursor*.ts",
+            "apps/server/src/orchestration-v2/Adapters/OpenCode*.ts",
+            "apps/server/src/orchestration-v2/Adapters/Pi*.ts",
+            "apps/server/src/orchestration-v2/Adapters/Kiro*.ts"
+          ],
+          "scoutTargets": [
+            "packages/agent-sessions/src/adapters/antigravity/",
+            "packages/agent-sessions/src/adapters/cursor-acp/",
+            "packages/agent-sessions/src/adapters/opencode-v2/",
+            "packages/agent-sessions/src/adapters/pi/",
+            "packages/runtime/src/tail/antigravity-source.ts",
+            "packages/runtime/src/tail/cursor-source.ts"
+          ]
+        },
+        {
+          "id": "session-control",
+          "label": "ACP, Continuation, Turn Control & Recovery",
+          "watchGlobs": [
+            "apps/server/src/orchestration-v2/Adapters/Acp*.ts",
+            "apps/server/src/orchestration-v2/Adapters/ProviderTextDeltaCoalescer.ts",
+            "apps/server/src/orchestration-v2/ProviderContinuationService.ts",
+            "apps/server/src/orchestration-v2/ProviderEventIngestor.ts",
+            "apps/server/src/orchestration-v2/ProviderRuntimeRecoveryService.ts",
+            "apps/server/src/orchestration-v2/ProviderSessionManager.ts",
+            "apps/server/src/orchestration-v2/ProviderTurnControlService.ts",
+            "apps/server/src/project/AgentSessionScanner.ts",
+            "apps/server/src/project/AgentSessionImporter.ts",
+            "apps/server/src/provider/**/*.ts"
+          ],
+          "scoutTargets": [
+            "packages/agent-sessions/src/adapters/acp/",
+            "packages/runtime/src/acp-agent-invocation.ts",
+            "packages/runtime/src/session-hub/"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "orca",
+      "name": "Orca",
+      "repo": "stablyai/orca",
+      "branch": "main",
+      "lastSyncedSha": null,
+      "lastSyncedAt": null,
+      "excludeGlobs": [
+        "**/*.test.ts",
+        "**/*.test.tsx",
+        "**/__fixtures__/**",
+        "**/fixtures/**",
+        "mobile/**",
+        "cloud/**",
+        "docs/**"
+      ],
+      "categories": [
+        {
+          "id": "codex",
+          "label": "Codex",
+          "watchGlobs": [
+            "src/main/codex/**/*.ts",
+            "src/main/codex-cli/**/*.ts",
+            "src/main/codex-usage/**/*.ts"
+          ],
+          "scoutTargets": [
+            "packages/agent-sessions/src/adapters/codex/",
+            "packages/runtime/src/tail/codex-source.ts"
+          ]
+        },
+        {
+          "id": "claude",
+          "label": "Claude Code",
+          "watchGlobs": [
+            "src/main/claude/**/*.ts",
+            "src/main/claude-usage/**/*.ts"
+          ],
+          "scoutTargets": [
+            "packages/agent-sessions/src/adapters/claude-code/",
+            "packages/runtime/src/tail/claude-source.ts"
+          ]
+        },
+        {
+          "id": "acp",
+          "label": "ACP Dialects, History & Turns",
+          "watchGlobs": [
+            "src/main/acp/**/*.ts"
+          ],
+          "scoutTargets": [
+            "packages/agent-sessions/src/adapters/acp/",
+            "packages/runtime/src/acp-agent-invocation.ts"
+          ]
+        },
+        {
+          "id": "other-harnesses",
+          "label": "Cursor / OpenCode / Cline",
+          "watchGlobs": [
+            "src/main/cursor/**/*.ts",
+            "src/main/opencode/**/*.ts",
+            "src/main/opencode2/**/*.ts",
+            "src/main/openclaude/**/*.ts",
+            "src/main/cline/**/*.ts"
+          ],
+          "scoutTargets": [
+            "packages/agent-sessions/src/adapters/cursor-acp/",
+            "packages/agent-sessions/src/adapters/opencode-v2/",
+            "packages/runtime/src/tail/cursor-source.ts"
+          ]
+        },
+        {
+          "id": "pty-hooks",
+          "label": "PTY, Hooks, Launch & CLI Requirements",
+          "watchGlobs": [
+            "src/main/agent-hooks/**/*.ts",
+            "src/main/agent-launch/**/*.ts",
+            "src/main/pty/**/*.ts",
+            "src/main/workspace-hooks/**/*.ts",
+            "src/main/agent-cli-update/agent-cli-model-requirements.*"
+          ],
+          "scoutTargets": [
+            "packages/runtime/src/in-place/",
+            "packages/runtime/src/session-hub/"
+          ]
+        }
+      ]
+    }
+  ]
+}
