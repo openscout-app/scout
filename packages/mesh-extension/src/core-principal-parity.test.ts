@@ -12,7 +12,7 @@ const cases: Record<string, Record<string, unknown>> = {
   session_ack: { sessionId: "s", deliveryId: "d" },
   whoami: {}, feedback_send: { note: "note", localOnly: true }, message_inbox: {}, message_channel: { channel: "room" },
   broker_feed: {}, tail_events: {}, current_reply_context: {}, reply: { body: "reply", to: "m" },
-  agent_search: { query: "target" }, agent_resolve: { label: "target" }, ask: { to: "id:target", body: "work" },
+  agent_search: { query: "target" }, agent_resolve: { label: "target" }, search: { scope: "agents", query: "target" }, ask: { to: "id:target", body: "work" },
   flight_get: { flightId: "f" },
   wait: { flightId: "f", timeoutSeconds: 1 }, label_brief: { label: "label" }, label_feed: { label: "label" },
   work_update: { work: { workId: "w", state: "working" } },

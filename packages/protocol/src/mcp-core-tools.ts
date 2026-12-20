@@ -16,6 +16,7 @@ export type ScoutMcpCoreTool = {
 
 export const SCOUT_MCP_CORE_TOOL_CATALOG = [
   { name: "whoami", title: "Scout Whoami", access: "read", summary: "Show the Scout identity and broker this connection acts as." },
+  { name: "search", title: "Search Scout", access: "read", summary: "Search agents, hosts, sessions, and rooms by query or self-declared metadata." },
   { name: "agent_search", title: "Search Scout Agents", access: "read", summary: "Find agents on the mesh that can take a request." },
   { name: "agent_resolve", title: "Resolve Scout Agent", access: "read", summary: "Resolve one agent handle, or report why it is ambiguous." },
   { name: "reply", title: "Reply", access: "write", summary: "Answer a task or record progress; use to for a conversation reply." },

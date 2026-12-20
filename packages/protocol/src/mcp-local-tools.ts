@@ -21,7 +21,7 @@ export const SCOUT_MCP_APP_BACKING_TOOLS = [
 // Coordination, messaging, rooms, sessions, providers, and hub tools for local
 // coding sessions (excludes `scua_*` desktop/browser computer-use tools).
 export const SCOUT_MCP_LOCAL_COORDINATION_TOOLS = [
-  "whoami", "feedback_send", "host_list", "agent_search", "agent_resolve",
+  "whoami", "feedback_send", "search", "host_list", "agent_search", "agent_resolve",
   "ask", "work_start", "reply", "current_reply_context", "flight_get", "wait", "execute",
   "message_inbox", "message_channel", "broker_feed", "attachment_read", "show", "announce",
   "room_convene", "room_convene_status", "room_read", "room_say",

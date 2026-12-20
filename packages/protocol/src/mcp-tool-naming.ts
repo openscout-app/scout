@@ -24,6 +24,7 @@ export const SCOUT_MCP_BLESSED_BARE_VERBS = [
   "show",
   "execute",
   "query",
+  "search",
   "announce",
   "whoami",
   "providers",

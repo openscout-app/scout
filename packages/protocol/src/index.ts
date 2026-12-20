@@ -96,6 +96,7 @@ export * from "./mcp-core-tools.js";
 export * from "./mcp-bridge-inventory.js";
 export * from "./mcp-local-tools.js";
 export * from "./mcp-tool-naming.js";
+export * from "./search.js";
 
 export * from "./integrations.js";
 export * from "./vercel-board.js";

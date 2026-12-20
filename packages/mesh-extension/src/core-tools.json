@@ -585,6 +585,70 @@
     }
   },
   {
+    "name": "search",
+    "title": "Search Scout",
+    "description": "Search Scout across agents, hosts, sessions, and rooms. Call with {} for a default overview, or pass a query string/array and optional filters (product, tags, capabilities, wake, transport, harness, node, project, state, since). Omit scope to search the default scopes for this connection. Each hit returns its exact routable address (ready for ask or follow-up tools), matchedOn fields, and self-declared profile when available.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "scope": {
+          "anyOf": [
+            { "type": "string" },
+            { "type": "array", "items": { "type": "string" } }
+          ],
+          "description": "Scopes to search: agents, sessions, hosts, rooms, all, or an array (singular/plural accepted). Omit for default scopes."
+        },
+        "query": {
+          "anyOf": [
+            { "type": "string" },
+            { "type": "array", "items": { "type": "string" } }
+          ],
+          "description": "Search query string or array of terms matched across handles, names, self-declared product/summary/tags, harnesses, hosts, sessions, and projects."
+        },
+        "filters": {
+          "type": "object",
+          "description": "Optional structured filters object (all filter fields are also accepted flat at the top level).",
+          "properties": {
+            "product": { "anyOf": [{ "type": "string" }, { "type": "array", "items": { "type": "string" } }], "description": "Filter by self-declared assistant product/family or client name (e.g. 'muse', 'dot', 'grokbot')." },
+            "tags": { "anyOf": [{ "type": "string" }, { "type": "array", "items": { "type": "string" } }], "description": "Filter by self-declared discovery tags (all specified tags must match)." },
+            "capabilities": { "anyOf": [{ "type": "string" }, { "type": "array", "items": { "type": "string" } }], "description": "Filter by self-declared capability keywords (all specified capabilities must match)." },
+            "wake": { "type": "string", "enum": ["webhook", "poll", "interactive_only"], "description": "Filter by self-declared wake posture: webhook, poll, or interactive_only." },
+            "transport": { "type": "string", "enum": ["hosted", "direct", "local"], "description": "Filter by reachability transport: hosted, direct, or local." },
+            "harness": { "type": "string", "description": "Filter by harness name substring (e.g. 'claude', 'codex', 'antigravity')." },
+            "node": { "type": "string", "description": "Filter by host/node name or id substring." },
+            "project": { "type": "string", "description": "Filter by project name or path substring." },
+            "state": { "type": "string", "enum": ["active", "working", "idle", "offline", "any"], "description": "Filter by state: active, working, idle, offline, or any." },
+            "since": { "type": "string", "description": "Recency cutoff: relative duration ('30m', '2h', '7d') or ISO-8601 timestamp." }
+          },
+          "additionalProperties": false
+        },
+        "product": { "anyOf": [{ "type": "string" }, { "type": "array", "items": { "type": "string" } }], "description": "Filter by self-declared assistant product/family or client name (e.g. 'muse', 'dot', 'grokbot')." },
+        "tags": { "anyOf": [{ "type": "string" }, { "type": "array", "items": { "type": "string" } }], "description": "Filter by self-declared discovery tags (all specified tags must match)." },
+        "capabilities": { "anyOf": [{ "type": "string" }, { "type": "array", "items": { "type": "string" } }], "description": "Filter by self-declared capability keywords (all specified capabilities must match)." },
+        "wake": { "type": "string", "enum": ["webhook", "poll", "interactive_only"], "description": "Filter by self-declared wake posture: webhook, poll, or interactive_only." },
+        "transport": { "type": "string", "enum": ["hosted", "direct", "local"], "description": "Filter by reachability transport: hosted, direct, or local." },
+        "harness": { "type": "string", "description": "Filter by harness name substring (e.g. 'claude', 'codex', 'antigravity')." },
+        "node": { "type": "string", "description": "Filter by host/node name or id substring." },
+        "project": { "type": "string", "description": "Filter by project name or path substring." },
+        "state": { "type": "string", "enum": ["active", "working", "idle", "offline", "any"], "description": "Filter by state: active, working, idle, offline, or any." },
+        "since": { "type": "string", "description": "Recency cutoff: relative duration ('30m', '2h', '7d') or ISO-8601 timestamp." },
+        "currentDirectory": { "type": "string" },
+        "limit": { "type": "integer", "minimum": 1, "maximum": 50, "description": "Maximum results returned across requested scopes (1-50, default 10)." }
+      },
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    },
+    "execution": {
+      "taskSupport": "forbidden"
+    }
+  },
+  {
     "name": "agent_search",
     "title": "Search Scout Agents",
     "description": "Search the live Scout broker and discovered agent inventory for routing candidates. Use this when the target is unknown or ambiguous, not as a required preflight for every send. When the query names a machine (e.g. build-host), the result also says whether that machine answers, its projects, and the `ask` with `on` that starts fresh work there; offline agent cards do not mean the machine is down.",
