@@ -20,6 +20,7 @@ import {
   runHostSetupCommand,
   type HostMcpSetupOutcome,
 } from "./host-setup.ts";
+import { runSetupTelemetryCommand } from "./setup-telemetry.ts";
 
 const AGENTS_MD_HELP = `scout setup agents-md — add Scout's pointer block to this project's AGENTS.md
 
@@ -46,6 +47,10 @@ async function runSetupSubcommand(context: ScoutCommandContext, args: string[]):
   const hostTarget = normalizeSetupHost(sub);
   if (hostTarget) {
     await runHostSetupCommand(context, hostTarget, args.slice(1));
+    return true;
+  }
+  if (sub === "telemetry") {
+    await runSetupTelemetryCommand(context, args.slice(1));
     return true;
   }
   if (sub !== "agents-md" && sub !== "permissions") return false;

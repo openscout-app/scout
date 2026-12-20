@@ -10,8 +10,8 @@ automatically.
 Join the intended Hub and space on **the same Scout instance** and accept
 sharing session events. Give the receiver process an ingest-scoped
 `OPENSCOUT_HUB_TOKEN` for that enrollment, and set
-`OPENSCOUT_OTLP_HUB_ENABLED=1`. No mesh credential fallback. For the
-broker-managed receiver also set `OPENSCOUT_OTLP_ENABLED=1`. A broker with
+`OPENSCOUT_OTLP_HUB_ENABLED=1`. No mesh credential fallback. The broker starts
+the loopback OTLP receiver by default unless `OPENSCOUT_OTLP_DISABLED=1`. A broker with
 local-admin-key isolation does not start the optional listener; use standalone
 serve with a private database and an unused loopback port instead:
 

@@ -2,6 +2,15 @@ import { closeSync, mkdirSync, openSync } from "node:fs";
 import { dirname } from "node:path";
 import { openRuntimeSqliteDatabase, type ControlPlaneSqliteDatabase } from "../sqlite-adapter.js";
 import type { OtlpLimits } from "./config.js";
+import {
+  aggregateByHarness,
+  listObservedSessions,
+  querySessionEvents,
+  type OtlpHarnessAggregate,
+  type OtlpObservedSessionSummary,
+  type OtlpSessionEventsOptions,
+  type OtlpStructuredEvent,
+} from "./query.js";
 import type { OtlpObservation } from "./sanitize.js";
 
 export class OtlpObservationStore {
@@ -87,6 +96,25 @@ export class OtlpObservationStore {
     const bounded = Number.isFinite(limit) ? Math.max(1, Math.min(500, Math.floor(limit))) : 100;
     return this.db.query<{ payload: string }>("SELECT payload FROM otlp_observations WHERE received_at > ? ORDER BY seq DESC LIMIT ?")
       .all(this.now() - this.limits.ttlMs, bounded).reverse().map((row) => JSON.parse(row.payload) as OtlpObservation);
+  }
+
+  listRecent(limit = 5000): OtlpObservation[] {
+    const bounded = Number.isFinite(limit) ? Math.max(1, Math.min(this.limits.maxRows, Math.floor(limit))) : 5000;
+    return this.db.query<{ payload: string }>("SELECT payload FROM otlp_observations WHERE received_at > ? ORDER BY seq DESC LIMIT ?")
+      .all(this.now() - this.limits.ttlMs, bounded).reverse().map((row) => JSON.parse(row.payload) as OtlpObservation);
+  }
+
+  listObservedSessions(maxRows = 5000): OtlpObservedSessionSummary[] {
+    return listObservedSessions(this.listRecent(maxRows));
+  }
+
+  aggregateByHarness(maxRows = 5000): OtlpHarnessAggregate[] {
+    return aggregateByHarness(this.listRecent(maxRows));
+  }
+
+  querySessionEvents(sessionId: string, options: OtlpSessionEventsOptions & { maxRows?: number } = {}): OtlpStructuredEvent[] {
+    const { maxRows = 5000, ...rest } = options;
+    return querySessionEvents(this.listRecent(maxRows), sessionId, rest);
   }
 
   cleanup(): void {

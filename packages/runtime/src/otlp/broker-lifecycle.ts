@@ -1,12 +1,22 @@
 import { join } from "node:path";
 import type { startOtlpReceiver } from "./receiver.js";
 
+export type OtlpReceiverHandle = Awaited<ReturnType<typeof startOtlpReceiver>>;
+
+export function isBrokerOtlpEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  const disabled = env.OPENSCOUT_OTLP_DISABLED?.trim().toLowerCase();
+  if (disabled === "1" || disabled === "true") return false;
+  const enabled = env.OPENSCOUT_OTLP_ENABLED?.trim().toLowerCase();
+  if (enabled === "0" || enabled === "false") return false;
+  return true;
+}
+
 export async function startBrokerOtlpReceiver(
   controlHome: string,
   env: NodeJS.ProcessEnv = process.env,
   warn: () => void = () => console.warn("[openscout-runtime] OTLP receiver unavailable; telemetry disabled"),
-): Promise<Awaited<ReturnType<typeof startOtlpReceiver>> | undefined> {
-  if (env.OPENSCOUT_OTLP_ENABLED !== "1") return undefined;
+): Promise<OtlpReceiverHandle | undefined> {
+  if (!isBrokerOtlpEnabled(env)) return undefined;
   try {
     const { startOtlpReceiver, resolveOtlpPort } = await import("./index.js");
     const { createOtlpHubBridge } = await import("./hub-bridge.js");

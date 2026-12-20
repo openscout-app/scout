@@ -204,7 +204,11 @@ export async function startOtlpReceiver(options: OtlpReceiverOptions) {
   cleanupTimer.unref();
 
   return {
-    url: otlpBaseUrl(address.port), flush, status,
+    port: address.port,
+    url: otlpBaseUrl(address.port),
+    store,
+    flush,
+    status,
     close(): Promise<void> {
       if (closePromise) return closePromise;
       closing = true;

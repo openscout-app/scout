@@ -12,7 +12,7 @@ import { sanitizeOtlpRequest, type OtlpSignal } from "./sanitize.js";
 import { otlpSchema } from "./schema.generated.js";
 import { OtlpObservationStore } from "./store.js";
 import { parseOtlpArguments } from "./standalone.js";
-import { startBrokerOtlpReceiver } from "./broker-lifecycle.js";
+import { isBrokerOtlpEnabled, startBrokerOtlpReceiver } from "./broker-lifecycle.js";
 import { openRuntimeSqliteDatabase } from "../sqlite-adapter.js";
 
 const root = protobuf.Root.fromJSON(otlpSchema).resolveAll();
@@ -271,14 +271,32 @@ describe("OTLP retention and lifecycle", () => {
     expect(parseOtlpArguments(["serve", "--database", "/chosen/path", "--port", "45310"], {})).toMatchObject({ command: "serve", port: 45310 });
     expect(() => parseOtlpArguments(["tail", "--limit", "501"], {})).toThrow();
   });
-  test("broker receiver is opt-in and configuration/bind failures only disable telemetry", async () => {
+  test("broker receiver is default-on, disables cleanly via OPENSCOUT_OTLP_DISABLED=1, and treats bind failures as non-fatal", async () => {
     let warnings = 0;
     const path = directory();
-    expect(await startBrokerOtlpReceiver(path, {}, () => warnings++)).toBeUndefined();
+    expect(isBrokerOtlpEnabled({})).toBe(true);
+    expect(isBrokerOtlpEnabled({ OPENSCOUT_OTLP_DISABLED: "1" })).toBe(false);
+    expect(isBrokerOtlpEnabled({ OPENSCOUT_OTLP_ENABLED: "0" })).toBe(false);
+
+    expect(await startBrokerOtlpReceiver(path, { OPENSCOUT_OTLP_DISABLED: "1" }, () => warnings++)).toBeUndefined();
+    expect(await startBrokerOtlpReceiver(path, { OPENSCOUT_OTLP_ENABLED: "0" }, () => warnings++)).toBeUndefined();
     expect(warnings).toBe(0);
-    expect(await startBrokerOtlpReceiver(path, { OPENSCOUT_OTLP_ENABLED: "1", OPENSCOUT_OTLP_PORT: "bad" }, () => warnings++)).toBeUndefined();
-    const occupied = await start();
-    expect(await startBrokerOtlpReceiver(path, { OPENSCOUT_OTLP_ENABLED: "1", OPENSCOUT_OTLP_PORT: new URL(occupied.url).port }, () => warnings++)).toBeUndefined();
+
+    // Find an unused ephemeral port by binding and closing a temporary receiver.
+    const probe = await startOtlpReceiver({ databasePath: join(directory(), "probe.sqlite"), port: 0 });
+    const freePort = probe.port;
+    await probe.close();
+
+    const started = await startBrokerOtlpReceiver(path, { OPENSCOUT_OTLP_PORT: String(freePort) }, () => warnings++);
+    expect(started).toBeDefined();
+    expect(started!.port).toBe(freePort);
+    expect(started!.store).toBeDefined();
+    servers.push(started!);
+    expect(warnings).toBe(0);
+
+    // Invalid port and port already occupied warn and return undefined without throwing.
+    expect(await startBrokerOtlpReceiver(directory(), { OPENSCOUT_OTLP_PORT: "bad" }, () => warnings++)).toBeUndefined();
+    expect(await startBrokerOtlpReceiver(directory(), { OPENSCOUT_OTLP_PORT: String(freePort) }, () => warnings++)).toBeUndefined();
     expect(warnings).toBe(2);
   });
 });

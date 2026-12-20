@@ -315,6 +315,7 @@ export const DOCTOR_HELP = [
 export const SETUP_SUBCOMMANDS = [
   "agents-md",
   "permissions",
+  "telemetry",
   "claude",
   "claude-code",
   "codex",
@@ -339,6 +340,7 @@ export const SETUP_HELP = [
   "  scout setup <host> [--plugin] [--shared] [--no-hooks] [--force] [--dry-run] [--json]",
   "  scout setup agents-md [--dry-run | --remove]",
   "  scout setup permissions [--server <name>]",
+  "  scout setup telemetry [--status | --dry-run | --apply] [--endpoint <url>]",
   "",
   "Configure project discovery, install bundled skills (scout, scout-computer, scout-skills),",
   "register Scout MCP for detected hosts (skip with --no-mcp), and start the local broker.",
