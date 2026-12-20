@@ -90,6 +90,7 @@ export const REGISTERED_RUNTIME_SQLITE_STORES = Object.freeze({
   "launch-admission.sqlite": { tier: "ephemeral", owner: "launchAdmissionLease" },
   "owner-lock.sqlite": { tier: "ephemeral", owner: "roomListenerLock" },
   "sandbox-leases.sqlite": { tier: "ephemeral", owner: "sandboxLeases" },
+  "session-attribution.sqlite": { tier: "cold", owner: "sessionAttribution" },
   "index.sqlite": { tier: "cold", owner: "messageHistoryGenerations" },
 } as const);
 
