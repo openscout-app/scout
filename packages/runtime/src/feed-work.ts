@@ -25,7 +25,7 @@ import type { ControlPlaneSqliteDatabase } from "./sqlite-adapter.js";
 
 export type FeedWorkSpineReader = Pick<
   SpineReaderPool,
-  "get" | "listInternal" | "listMessagesByCreatedAt" | "getConversationMessageStats"
+  "get" | "listInternal" | "listMessagesByCreatedAt" | "getConversationMessageStats" | "findConversationMessage" | "latestEndpointForActor"
 >;
 
 export type FeedWorkRow = {
@@ -184,13 +184,6 @@ type AuxWorkRow = {
   detail_json: string | null;
 };
 
-type SpineConvMessage = {
-  id: string;
-  createdAt: number;
-  record: SpineRecordObject;
-};
-
-const MAX_SPINE_MESSAGES_PER_CONVERSATION = 500;
 const WORK_CONVERSATION_CHUNK = 400;
 
 function asRecord(value: unknown): Record<string, unknown> | null {
@@ -210,17 +203,6 @@ function parseJsonObject(raw: string | null): Record<string, unknown> | null {
   } catch {
     return null;
   }
-}
-
-function endpointSortTime(record: SpineRecordObject): number {
-  const meta = asRecord(record.metadata);
-  return (
-    num(record.updatedAt)
-    ?? num(record.lastSeenAt)
-    ?? num(meta?.updatedAt)
-    ?? num(meta?.startedAt)
-    ?? 0
-  );
 }
 
 /**
@@ -291,13 +273,13 @@ export function queryFeedWorkFromSpine(
   }
   if (activeRows.length === 0) return { tasks, gone };
 
-  const operatorSet = new Set(operatorIds);
-  const convEarliestCreatedAt = new Map<string, number>();
+  const workConversations = new Set<string>();
+  let minCreatedAt = Infinity;
   for (const row of activeRows) {
     if (!row.conversation_id) continue;
     const createdAt = num(row.created_at) ?? num(row.updated_at) ?? 0;
-    const prior = convEarliestCreatedAt.get(row.conversation_id);
-    if (prior === undefined || createdAt < prior) convEarliestCreatedAt.set(row.conversation_id, createdAt);
+    workConversations.add(row.conversation_id);
+    minCreatedAt = Math.min(minCreatedAt, createdAt);
   }
 
   let convWorkItemsLoaded = false;
@@ -305,8 +287,7 @@ export function queryFeedWorkFromSpine(
   const getSiblingWorkItems = (conversationId: string): Array<{ id: string; createdAt: number }> => {
     if (!convWorkItemsLoaded) {
       convWorkItemsLoaded = true;
-      const convIds = [...convEarliestCreatedAt.keys()];
-      const minCreatedAt = Math.min(...convEarliestCreatedAt.values());
+      const convIds = [...workConversations];
       for (let i = 0; i < convIds.length; i += WORK_CONVERSATION_CHUNK) {
         const batch = convIds.slice(i, i + WORK_CONVERSATION_CHUNK);
         const rows = auxDb.query<{ id: string; conversation_id: string; created_at: number | string }>(
@@ -331,50 +312,10 @@ export function queryFeedWorkFromSpine(
     return record;
   };
 
-  const actorEndpointsCache = new Map<string, SpineRecordObject[]>();
-  const getActorEndpoints = (actorId: string): SpineRecordObject[] => {
-    const cached = actorEndpointsCache.get(actorId);
-    if (cached) return cached;
-    const items = spine.listInternal("endpoint", { actorId }, { limit: 50 }).items;
-    items.sort((a, b) => endpointSortTime(b) - endpointSortTime(a));
-    actorEndpointsCache.set(actorId, items);
-    return items;
-  };
-
-  const endpointByIdCache = new Map<string, SpineRecordObject | null>();
-  const getEndpointById = (endpointId: string): SpineRecordObject | null => {
-    if (endpointByIdCache.has(endpointId)) return endpointByIdCache.get(endpointId)!;
-    const record = spine.get("endpoint", endpointId).record ?? null;
-    endpointByIdCache.set(endpointId, record);
-    return record;
-  };
-
-  const convMessagesCache = new Map<string, SpineConvMessage[]>();
-  const getConvMessages = (conversationId: string): SpineConvMessage[] => {
-    const cached = convMessagesCache.get(conversationId);
-    if (cached) return cached;
-    const floor = Math.max(0, (convEarliestCreatedAt.get(conversationId) ?? 0) - 60_000);
-    const out: SpineConvMessage[] = [];
-    let beforeCreatedAt: number | undefined;
-    let beforeId: string | undefined;
-    while (out.length < MAX_SPINE_MESSAGES_PER_CONVERSATION) {
-      const remaining = MAX_SPINE_MESSAGES_PER_CONVERSATION - out.length;
-      const page = spine.listMessagesByCreatedAt({
-        conversationId,
-        since: floor,
-        beforeCreatedAt,
-        beforeId,
-        limit: Math.min(200, remaining),
-      });
-      if (page.items.length === 0) break;
-      out.push(...page.items);
-      if (!page.hasMore) break;
-      const last = page.items[page.items.length - 1]!;
-      beforeCreatedAt = last.createdAt;
-      beforeId = last.id;
-    }
-    convMessagesCache.set(conversationId, out);
-    return out;
+  const endpointCache = new Map<string, SpineRecordObject | null>();
+  const latestEndpoint = (actorId: string): SpineRecordObject | null => {
+    if (!endpointCache.has(actorId)) endpointCache.set(actorId, spine.latestEndpointForActor(actorId));
+    return endpointCache.get(actorId) ?? null;
   };
 
   const hydrateMessageBody = (msg: SpineRecordObject): string | null => {
@@ -412,13 +353,11 @@ export function queryFeedWorkFromSpine(
       ?? asString(invExec?.targetSessionId);
     const turnEndpoint = asString(lastTrace?.endpointId);
 
-    const convMessages = row.conversation_id ? getConvMessages(row.conversation_id) : [];
-
     // Locate final reply: explicit taskFinalReplyMessageId first, else latest matching reply in conversation.
     let replyMsg: SpineRecordObject | null = null;
     const explicitReplyId = asString(flightMeta?.taskFinalReplyMessageId);
     if (explicitReplyId) {
-      const candidate = spine.get("message", explicitReplyId, { hydrateBlob: true }).record ?? null;
+      const candidate = spine.get("message", explicitReplyId).record ?? null;
       if (
         candidate
         && asString(candidate.conversationId) === row.conversation_id
@@ -427,23 +366,10 @@ export function queryFeedWorkFromSpine(
         replyMsg = candidate;
       }
     }
-    if (!replyMsg && row.owner_id && invMessageId) {
-      let best: SpineConvMessage | null = null;
-      for (const entry of convMessages) {
-        const m = entry.record;
-        if (asString(m.actorId) !== row.owner_id) continue;
-        if (asString(m.replyToMessageId) !== invMessageId) continue;
-        const replyKind = asString(asRecord(asRecord(m.metadata)?.completionReply)?.kind) ?? "final";
-        if (row.state !== "working" && replyKind !== "final") continue;
-        if (
-          !best
-          || entry.createdAt > best.createdAt
-          || (entry.createdAt === best.createdAt && entry.id < best.id)
-        ) {
-          best = entry;
-        }
-      }
-      replyMsg = best?.record ?? null;
+    if (!replyMsg && row.conversation_id && row.owner_id && invMessageId) {
+      replyMsg = spine.findConversationMessage(row.conversation_id, {
+        kind: "reply", actorId: row.owner_id, replyTo: invMessageId, finalOnly: row.state !== "working",
+      });
     }
 
     const replyId = asString(replyMsg?.id);
@@ -456,53 +382,36 @@ export function queryFeedWorkFromSpine(
     const createdAt = num(row.created_at) ?? updatedAt;
     const afterAt = replyAt ?? updatedAt;
     const operatorMaxAt = afterAt + FEED_WORK_LIMITS.operatorWindowMs;
-    let operatorMsg: SpineConvMessage | null = null;
-    if (operatorSet.size > 0 && row.conversation_id) {
-      let siblingWork: Array<{ id: string; createdAt: number }> | null = null;
-      for (const entry of convMessages) {
-        if (entry.createdAt <= afterAt || entry.createdAt > operatorMaxAt) continue;
-        const actorId = asString(entry.record.actorId);
-        if (!actorId || !operatorSet.has(actorId)) continue;
-        siblingWork ??= getSiblingWorkItems(row.conversation_id);
-        const openedNextTask = siblingWork.some(
-          (nx) => nx.id !== row.id && nx.createdAt > afterAt && nx.createdAt <= entry.createdAt + 60_000,
-        );
-        if (openedNextTask) continue;
-        if (!operatorMsg || entry.createdAt < operatorMsg.createdAt) {
-          operatorMsg = entry;
-        }
-      }
+    let operatorMsg: SpineRecordObject | null = null;
+    if (operatorIds.length && row.conversation_id) {
+      const first = spine.findConversationMessage(row.conversation_id, {
+        kind: "first", actorIds: operatorIds, after: afterAt, until: operatorMaxAt,
+      });
+      const firstAt = num(first?.createdAt);
+      // If the first line opened the next task, every later line also falls after that task.
+      if (first && firstAt !== null && !getSiblingWorkItems(row.conversation_id).some(
+        (nx) => nx.id !== row.id && nx.createdAt > afterAt && nx.createdAt <= firstAt + 60_000,
+      )) operatorMsg = first;
     }
 
-    // Locate where the ask was sent from (`senderContext.cwd` on the ask message).
+    // Find the requester's ask around work creation, even in a long conversation.
     let askedFrom: string | null = null;
     if (requestedBy && row.conversation_id) {
-      let bestAskAt = -Infinity;
-      for (const entry of convMessages) {
-        if (entry.createdAt < createdAt - 60_000 || entry.createdAt > createdAt + 60_000) continue;
-        if (asString(entry.record.actorId) !== requestedBy) continue;
-        const meta = asRecord(entry.record.metadata);
-        if (asString(meta?.collaborationRecordId) !== row.id) continue;
-        if (entry.createdAt > bestAskAt) {
-          bestAskAt = entry.createdAt;
-          askedFrom = asString(asRecord(meta?.senderContext)?.cwd);
-        }
-      }
+      const ask = spine.findConversationMessage(row.conversation_id, {
+        kind: "ask", actorId: requestedBy, workId: row.id, since: createdAt - 60_000, until: createdAt + 60_000,
+      });
+      askedFrom = asString(asRecord(asRecord(ask?.metadata)?.senderContext)?.cwd);
       if (!askedFrom && invMessageId) {
         const askMsg = spine.get("message", invMessageId).record ?? null;
         const meta = asRecord(askMsg?.metadata);
-        if (asString(askMsg?.actorId) === requestedBy && asString(meta?.collaborationRecordId) === row.id) {
-          askedFrom = asString(asRecord(meta?.senderContext)?.cwd);
+        if (askMsg?.conversationId === row.conversation_id && askMsg.actorId === requestedBy && meta?.collaborationRecordId === row.id) {
+          askedFrom = asString(asRecord(meta.senderContext)?.cwd);
         }
       }
     }
 
     const ownerActor = row.owner_id ? getActor(row.owner_id) : null;
-    const ownerEndpoints = row.owner_id ? getActorEndpoints(row.owner_id) : [];
-    const matchedTurnEndpoint = turnEndpoint
-      ? ownerEndpoints.find((ep) => asString(ep.id) === turnEndpoint) ?? getEndpointById(turnEndpoint)
-      : null;
-    const endpoint = ownerEndpoints[0] ?? matchedTurnEndpoint;
+    const endpoint = row.owner_id ? latestEndpoint(row.owner_id) : null;
     const endpointMeta = asRecord(endpoint?.metadata);
     const invResolvedHarness = asString(asRecord(invExecRes?.harness)?.resolved);
 
@@ -525,9 +434,9 @@ export function queryFeedWorkFromSpine(
         reply_id: replyId,
         reply_body: replyBody,
         reply_at: replyAt,
-        operator_id: operatorMsg?.id ?? null,
-        operator_body: operatorMsg ? hydrateMessageBody(operatorMsg.record) : null,
-        operator_at: operatorMsg?.createdAt ?? null,
+        operator_id: asString(operatorMsg?.id),
+        operator_body: operatorMsg ? hydrateMessageBody(operatorMsg) : null,
+        operator_at: num(operatorMsg?.createdAt),
         harness: asString(endpoint?.harness) ?? asString(lastTrace?.harness) ?? invResolvedHarness ?? asString(invExec?.harness),
         session_id: turnSession,
         endpoint_id: turnEndpoint,

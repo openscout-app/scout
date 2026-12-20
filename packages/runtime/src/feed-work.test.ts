@@ -336,7 +336,7 @@ function spineControlPlane() {
     aux.close();
   };
 
-  return { seed, work, message, invocation, flight, read, close };
+  return { seed, work, message, invocation, flight, read, close, commit };
 }
 
 describe("queryFeedWorkFromSpine", () => {
@@ -421,12 +421,59 @@ describe("queryFeedWorkFromSpine", () => {
       await cp.message("ask-big", "operator", "Write a long report.", 1_000);
       await cp.work("w-big", "done", 2_000, { metadata: { lastInvocationId: "inv-big" } });
       await cp.invocation("inv-big", "w-big", "ask-big", 1_000);
-      await cp.message("reply-big", "session-abc-123", bigBody, 1_900, { replyToMessageId: "ask-big" });
+      await cp.message("reply-big", "session-abc-123", bigBody, 1_900);
+      await cp.flight("flt-big", "inv-big", { taskFinalReplyMessageId: "reply-big" });
 
       const { tasks } = cp.read({ mode: "window", since: 0, limit: -1 });
       expect(tasks[0]?.replyId).toBe("reply-big");
       expect(tasks[0]?.reply?.startsWith("Summary line. xxx")).toBe(true);
       expect(tasks[0]?.reply?.length).toBe(6000);
+    } finally {
+      cp.close();
+    }
+  });
+
+  test("keeps the turn reply and the first operator follow-up after the conversation advances past 500 messages", async () => {
+    const cp = spineControlPlane();
+    try {
+      await cp.seed();
+      await cp.message("ask", "operator", "Please check", 1_000);
+      await cp.work("w1", "done", 2_000, { metadata: { lastInvocationId: "inv" } });
+      await cp.invocation("inv", "w1", "ask", 1_000);
+      await cp.message("reply", "session-abc-123", "Done.", 2_000, { replyToMessageId: "ask" });
+      await cp.message("first", "operator", "Thanks.", 2_001);
+      await cp.message("progress", "session-abc-123", "Late progress.", 2_002, {
+        replyToMessageId: "ask", metadata: { completionReply: { kind: "progress" } },
+      });
+      await cp.commit(Array.from({ length: 501 }, (_, i) => ({
+        kind: "message.record" as const,
+        message: {
+          id: `later-${i}`, conversationId: "conv-1", actorId: "operator", originNodeId: "node-1",
+          class: "agent" as const, body: "More.", visibility: "private" as const, policy: "durable" as const, createdAt: 3_000 + i,
+        },
+      })));
+      const result = cp.read({ mode: "changed", mark: 3_400, since: 0, limit: 1 });
+      expect(result.tasks[0]).toMatchObject({ replyId: "reply", reply: "Done.", operator: { id: "first", text: "Thanks.", at: 2_001 } });
+    } finally {
+      cp.close();
+    }
+  });
+
+  test("selects the owner's newest endpoint even when its id sorts after the first 50", async () => {
+    const cp = spineControlPlane();
+    try {
+      await cp.seed();
+      const now = Date.now();
+      await cp.commit(Array.from({ length: 51 }, (_, i) => ({
+        kind: "agent.endpoint.upsert" as const,
+        endpoint: {
+          id: `z-endpoint-${String(i).padStart(2, "0")}`, agentId: "session-abc-123", nodeId: "node-1",
+          harness: "codex" as const, transport: "codex_app_server" as never, state: "idle" as const,
+          sessionId: "session-abc-123", cwd: `/worktree-${i}`, updatedAt: now + i,
+        },
+      })));
+      await cp.work("w1", "done", 2_000);
+      expect(cp.read({ mode: "window", since: 0, limit: 1 }).tasks[0]?.cwd).toBe("/worktree-50");
     } finally {
       cp.close();
     }
