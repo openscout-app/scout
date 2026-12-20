@@ -175,6 +175,7 @@ export type ScoutDoctorCommandOptions = ContextRootOptions & {
   yes: boolean;
   /** Read-only host inventory (`scout doctor --host`). */
   host: boolean;
+  capabilities: boolean;
 };
 
 function missingFlagValue(flag: string): never {
@@ -659,9 +660,11 @@ export function parseDoctorCommandOptions(
   let dryRun = false;
   let yes = false;
   let host = false;
+  let capabilities = false;
 
   for (const current of parsed.args) {
     if (current === "--detail") { detail = true; continue; }
+    if (current === "--capabilities") { capabilities = true; continue; }
     if (current === "--host") { host = true; continue; }
     if (current === "--json") {
       json = true;
@@ -685,6 +688,7 @@ export function parseDoctorCommandOptions(
   if (yes && !fix) {
     throw new ScoutCliError("--yes requires --fix");
   }
+  if (capabilities && (host || fix || detail)) throw new ScoutCliError("--capabilities is a separate read-only check. Use --json or --context-root.");
   if (host && (fix || detail)) {
     throw new ScoutCliError(`--host is a read-only inventory; it does not take ${fix ? "--fix" : "--detail"}`);
   }
@@ -699,6 +703,7 @@ export function parseDoctorCommandOptions(
     dryRun,
     yes,
     host,
+    capabilities,
   };
 }
 

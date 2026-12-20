@@ -195,8 +195,6 @@ export function scoutbotCodexLaunchArgs(): string[] {
     "-c",
     "features.image_generation=false",
     "-c",
-    "features.multi_agent=false",
-    "-c",
     "web_search=\"disabled\"",
   ];
 }

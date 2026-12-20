@@ -27,6 +27,7 @@ export function codexAdapterOptions(adapterOptions: Record<string, unknown> | un
   approvalPolicy?: CodexAppServerApprovalPolicy;
   launchArgs?: string[];
   ephemeral?: boolean;
+  noMcp?: boolean;
 } {
   const sandbox = adapterOptions?.["sandbox"];
   const approvalPolicy = adapterOptions?.["approvalPolicy"];
@@ -36,6 +37,7 @@ export function codexAdapterOptions(adapterOptions: Record<string, unknown> | un
     ...(approvalPolicy === "untrusted" || approvalPolicy === "on-request" || approvalPolicy === "on-failure" || approvalPolicy === "never"
       ? { approvalPolicy } : {}),
     ...(Array.isArray(launchArgs) ? { launchArgs: launchArgs.filter((arg): arg is string => typeof arg === "string" && arg.length > 0) } : {}),
+    ...(adapterOptions?.["noMcp"] === true ? { noMcp: true } : {}),
     ...(adapterOptions?.["ephemeral"] === true ? { ephemeral: true } : {}),
   };
 }

@@ -4,6 +4,7 @@ import { mkdir, readFile, rm, stat } from "node:fs/promises";
 import { join } from "node:path";
 
 import { registerSharedScoutMcpClient, resolveScoutMcpCodexLaunch, type ProfiledScoutMcp } from "../../codex-launch-config.js";
+import { verifyRestrictedCodexConfig } from "../../codex-capabilities.js";
 import { resolveCodexExecutable } from "../../codex-executable.js";
 import { redactSecrets } from "../../secret-redaction.js";
 import { writeCodexMetadata } from "./codex-metadata-file.js";
@@ -113,6 +114,7 @@ export type CodexAppServerSessionOptions = {
   launchArgs?: string[];
   /** Use a dedicated stdio server with this Scout MCP profile and tool allowlist. */
   profiledScoutMcp?: ProfiledScoutMcp;
+  noMcp?: boolean;
   approvalPolicy?: CodexAppServerApprovalPolicy;
   sandbox?: CodexAppServerSandboxMode;
   /** Start the thread without writing it to Codex's session history. */
@@ -1281,6 +1283,17 @@ export class CodexAppServerTransport {
     ];
   }
 
+  private threadPermissions() {
+    // Thread RPC overrides take precedence over server config, including on resume.
+    if (this.options.noMcp || this.options.profiledScoutMcp) {
+      return { approvalPolicy: "never", sandbox: "read-only" } as const;
+    }
+    return {
+      approvalPolicy: this.options.approvalPolicy ?? "never",
+      sandbox: this.options.sandbox ?? "danger-full-access",
+    };
+  }
+
   private configSignature(options: CodexAppServerSessionOptions): string {
     return JSON.stringify({
       cwd: options.cwd,
@@ -1293,6 +1306,7 @@ export class CodexAppServerTransport {
       env: normalizeEnvironmentOverrides(options.env),
       launchArgs: normalizeCodexAppServerLaunchArgs(options.launchArgs),
       profiledScoutMcp: options.profiledScoutMcp,
+      noMcp: options.noMcp,
       connection: resolveCodexAppServerConnectionConfig(options.connection),
       threadName: options.threadName?.trim() || null,
     });
@@ -1368,8 +1382,8 @@ export class CodexAppServerTransport {
     const handlers = this.connectionHandlers(() => connection);
     let daemonVersion: Promise<CodexAppServerDaemonVersion | null> | null = null;
     if (connectionConfig.mode === "attach") {
-      if (this.options.profiledScoutMcp) {
-        throw new Error("A dedicated Scout MCP profile requires a private Codex app-server; use foreground or background placement instead of attached.");
+      if (this.options.profiledScoutMcp || this.options.noMcp) {
+        throw new Error("A restricted MCP policy requires a private Codex app-server; use foreground or background placement instead of attached.");
       }
       // `codex app-server daemon version` only describes the default control
       // socket, and it is read-only: it never starts or restarts the daemon.
@@ -1405,6 +1419,8 @@ export class CodexAppServerTransport {
         env,
         codexExecutable,
         profiledScoutMcp: this.options.profiledScoutMcp,
+        noMcp: this.options.noMcp,
+        launchArgs,
       });
       signal.throwIfAborted();
       if (scoutMcp.unknownReason) {
@@ -1414,9 +1430,8 @@ export class CodexAppServerTransport {
         executable: codexExecutable,
         args: [
           "app-server",
-          ...(this.options.profiledScoutMcp ? [] : scoutMcp.args),
-          ...launchArgs,
-          ...(this.options.profiledScoutMcp ? scoutMcp.args : []),
+          ...(this.options.profiledScoutMcp || this.options.noMcp
+            ? [...launchArgs, ...scoutMcp.args] : [...scoutMcp.args, ...launchArgs]),
         ],
         cwd: this.options.cwd,
         env,
@@ -1455,6 +1470,13 @@ export class CodexAppServerTransport {
     });
 
     signal.throwIfAborted();
+    if (this.options.noMcp || this.options.profiledScoutMcp) {
+      const response = await this.request("config/read", { cwd: this.options.cwd }).catch(() => {
+        throw new Error("Cannot verify the restricted Codex launch. Check app-server config/read support.");
+      });
+      verifyRestrictedCodexConfig(response, this.options.profiledScoutMcp?.enabledTools);
+      signal.throwIfAborted();
+    }
     // A wake resumes the parked thread or fails; it never falls back to a new
     // thread. A failed wake stays parked, so a later message tries again.
     await this.resumeOrStartThread(signal, this.parked ? this.durableThreadId : null);
@@ -1474,8 +1496,7 @@ export class CodexAppServerTransport {
         const resumed = await this.request<ThreadResumeResult>("thread/resume", {
           threadId: storedThreadId,
           cwd: this.options.cwd,
-          approvalPolicy: this.options.approvalPolicy ?? "never",
-          sandbox: this.options.sandbox ?? "danger-full-access",
+          ...this.threadPermissions(),
           baseInstructions: this.options.systemPrompt,
           persistExtendedHistory: true,
           ...this.attachedRuntimeParams(),
@@ -1522,8 +1543,7 @@ export class CodexAppServerTransport {
 
     const started = await this.request<ThreadStartResult>("thread/start", {
       cwd: this.options.cwd,
-      approvalPolicy: this.options.approvalPolicy ?? "never",
-      sandbox: this.options.sandbox ?? "danger-full-access",
+      ...this.threadPermissions(),
       baseInstructions: this.options.systemPrompt,
       ephemeral: this.options.ephemeral === true,
       experimentalRawEvents: false,
@@ -1567,8 +1587,7 @@ export class CodexAppServerTransport {
       harness: "codex",
       transport: "codex_app_server",
       model: readCodexAppServerModelFromLaunchArgs(this.options.launchArgs),
-      approvalPolicy: this.options.approvalPolicy ?? "never",
-      sandbox: this.options.sandbox ?? "danger-full-access",
+      ...this.threadPermissions(),
     };
   }
 

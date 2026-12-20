@@ -169,15 +169,24 @@ test.each([
     OPENSCOUT_MCP_SHARED_URL: sharedUrl,
     OPENSCOUT_MCP_PROFILE: "default",
   };
+  // Mimic Codex's merged inventory even on build hosts without Codex.
+  const home = mkdtempSync("/tmp/scout-catalog-");
+  const executable = join(home, "codex");
+  const inherited = sharedUrl ? [{ name: "scout", enabled: true }] : [];
+  writeFileSync(executable, `#!/bin/sh
+case "$*" in
+  *"mcp_servers.scout_role.enabled=true"*"mcp list --json") echo '[{"name":"scout_role","enabled":true}]' ;;
+  *"mcp list --json") echo '${JSON.stringify(inherited)}' ;;
+  *) exit 1 ;;
+esac
+`, { mode: 0o700 });
   const launch = await resolveScoutMcpCodexLaunch({
     currentDirectory: options.cwd,
     profiledScoutMcp: options.profiledScoutMcp,
+    launchArgs: options.launchArgs,
     env,
-    codexExecutable: "/bin/codex",
-    mcpGet: async () => sharedUrl
-      ? { status: 0, stdout: JSON.stringify({ transport: { type: "streamable_http", url: sharedUrl } }), stderr: "" }
-      : { status: 1, stdout: "", stderr: "No MCP server named scout" },
-  });
+    codexExecutable: executable,
+  }).finally(() => rmSync(home, { recursive: true, force: true }));
   expect(launch.usesUrl).toBe(false);
   expect(launch.args.includes("mcp_servers.scout.enabled=false")).toBe(Boolean(sharedUrl));
   if (sharedUrl) {

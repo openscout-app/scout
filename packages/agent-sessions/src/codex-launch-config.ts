@@ -1,3 +1,4 @@
+import { codexServers, inspectCodexHooks, readCodexJson, renderedCodexTools, restrictCodexMcp, type CodexProbe } from "./codex-capabilities.js";
 import { repoScoutEntrypoint } from "./repo-scout-entry.js";
 import { spawn } from "node:child_process";
 import { accessSync, constants, existsSync, mkdirSync, writeFileSync } from "node:fs";
@@ -280,38 +281,43 @@ export async function resolveScoutMcpCodexLaunch(options: {
   codexExecutable?: string | null;
   mcpGet?: CodexMcpGet;
   profiledScoutMcp?: ProfiledScoutMcp;
+  noMcp?: boolean;
+  launchArgs?: string[];
 }): Promise<ScoutMcpCodexLaunch> {
   const env = options.env ?? process.env;
-  const homeEntry = options.codexExecutable
-    ? await codexHomeScoutMcpEntry(env, options.codexExecutable, options.mcpGet, options.profiledScoutMcp ? options.currentDirectory : undefined)
-    : null;
-  const unknownReason = homeEntry === "unknown"
-    ? `\`${options.codexExecutable} mcp get scout --json\` did not report the scout MCP entry for CODEX_HOME=${env.CODEX_HOME ?? "~/.codex"}`
-    : null;
+  let roleArgs: string[] = [];
+  if (options.noMcp && options.profiledScoutMcp) throw new Error("Conflicting Codex MCP policies.");
   if (options.profiledScoutMcp) {
     const { profile, enabledTools } = options.profiledScoutMcp;
-    if (unknownReason) throw new Error(`Cannot launch the dedicated Scout MCP profile: ${unknownReason}. Check the Codex MCP configuration and retry.`);
     const resolved = resolveScoutMcpCommand({ currentDirectory: options.currentDirectory, env });
     if (!resolved) throw new Error(`Scout MCP profile "${profile}" requires the Scout CLI; install Scout or set OPENSCOUT_CLI_BIN.`);
     // Codex merges config layers. Reusing the "scout" name could leave a
     // configured URL on the stdio entry, or expose a second, unfiltered server.
-    return {
-      args: [
-        // An absent server cannot be disabled with a transport-less entry.
-        ...(homeEntry ? ["-c", "mcp_servers.scout.enabled=false"] : []),
-        "-c", "mcp_servers.scout_role.enabled=true",
-        "-c", "mcp_servers.scout_role.required=true",
-        "-c", `mcp_servers.scout_role.command=${JSON.stringify(resolved.command)}`,
-        "-c", `mcp_servers.scout_role.args=${JSON.stringify([...resolved.args, "--profile", profile])}`,
-        "-c", `mcp_servers.scout_role.cwd=${JSON.stringify(resolved.cwd)}`,
-        "-c", `mcp_servers.scout_role.env_vars=${JSON.stringify(PROFILED_SCOUT_MCP_ENV_VARS)}`,
-        "-c", `mcp_servers.scout_role.enabled_tools=${JSON.stringify(enabledTools)}`,
-        "-c", 'mcp_servers.scout_role.default_tools_approval_mode="approve"',
-      ],
-      usesUrl: false,
-      unknownReason: null,
-    };
+    roleArgs = [
+      "-c", "mcp_servers.scout_role.enabled=true",
+      "-c", "mcp_servers.scout_role.required=true",
+      "-c", `mcp_servers.scout_role.command=${JSON.stringify(resolved.command)}`,
+      "-c", `mcp_servers.scout_role.args=${JSON.stringify([...resolved.args, "--profile", profile])}`,
+      "-c", `mcp_servers.scout_role.cwd=${JSON.stringify(resolved.cwd)}`,
+      "-c", `mcp_servers.scout_role.env_vars=${JSON.stringify(PROFILED_SCOUT_MCP_ENV_VARS)}`,
+      "-c", `mcp_servers.scout_role.enabled_tools=${JSON.stringify(enabledTools)}`,
+      "-c", 'mcp_servers.scout_role.default_tools_approval_mode="approve"',
+    ];
   }
+  if (options.noMcp || options.profiledScoutMcp) {
+    if (!options.codexExecutable && options.noMcp) throw new Error("Codex is required to verify MCP isolation.");
+    // Without an executable this is only a command preview (no home to inspect).
+    const args = options.codexExecutable
+      ? await restrictCodexMcp({ ...options, codexExecutable: options.codexExecutable }, roleArgs, options.launchArgs ?? [])
+      : roleArgs;
+    return { args, usesUrl: false, unknownReason: null };
+  }
+  const homeEntry = options.codexExecutable
+    ? await codexHomeScoutMcpEntry(env, options.codexExecutable, options.mcpGet)
+    : null;
+  const unknownReason = homeEntry === "unknown"
+    ? `\`${options.codexExecutable} mcp get scout --json\` did not report the scout MCP entry for CODEX_HOME=${env.CODEX_HOME ?? "~/.codex"}`
+    : null;
   if (homeEntry === "url") {
     return { args: [], usesUrl: true, unknownReason: null };
   }
@@ -369,4 +375,35 @@ export function registerSharedScoutMcpClient(env: Record<string, string | undefi
   } catch (error) {
     return error instanceof Error ? error.message : String(error);
   }
+}
+
+/** Preview the same private-server launch policy as the transport. No model
+ * turn. The debug renderer itself can start required MCP servers, so inspect
+ * their configuration separately and turn them off before rendering. */
+export async function inspectRestrictedCodexLaunch(
+  probe: CodexProbe, launchArgs: string[], profile?: ProfiledScoutMcp,
+) {
+  const launch = await resolveScoutMcpCodexLaunch({
+    ...probe, launchArgs, noMcp: !profile, profiledScoutMcp: profile,
+  });
+  const args = [...launchArgs, ...launch.args];
+  const enabled = (await codexServers(probe, args)).filter(s => s.enabled);
+  const servers = enabled.map(s => s.name);
+  let allowedTools: string[] = [];
+  if (profile) {
+    const server = await readCodexJson(probe, [...args, "mcp", "get", "scout_role", "--json"]);
+    const tools = (server as {enabled_tools?: unknown} | null)?.enabled_tools;
+    if (!Array.isArray(tools) || tools.some(t => typeof t !== "string" || !/^[\w.-]+$/.test(t))) {
+      throw new Error("Codex did not report an MCP tool allowlist.");
+    }
+    allowedTools = [...tools].sort();
+  }
+  const hooks = await inspectCodexHooks(probe, args);
+  const preview = [...args];
+  if (profile) preview.push("-c", "mcp_servers.scout_role.enabled=false");
+  if ((await codexServers(probe, preview)).some(s => s.enabled)) {
+    throw new Error("Cannot preview native tools with active MCP servers.");
+  }
+  const tools = renderedCodexTools(await readCodexJson(probe, [...preview, "debug", "prompt-input"]));
+  return { servers, allowedTools, tools, hooks };
 }

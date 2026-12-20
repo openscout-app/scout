@@ -1,3 +1,5 @@
+export { CodexPolicyMismatch } from "../codex-capabilities.js";
+export { inspectRestrictedCodexLaunch } from "../codex-launch-config.js";
 export { closeOwnedStdioProcessGroups, isolateStdioProcessGroup, ownedStdioProcessCleanup } from "./owned-stdio-process.js";
 import type { AcpPermissionToolCall } from "../protocol/primitives.js";
 import { AcpAdapter } from "../adapters/acp/adapter.js";
@@ -872,6 +874,7 @@ function buildCodexSessionOptions(options: {
     ],
     ...(extra.sandbox ? { sandbox: extra.sandbox } : {}),
     ...(extra.approvalPolicy ? { approvalPolicy: extra.approvalPolicy } : {}),
+    ...(extra.noMcp ? { noMcp: true } : {}),
     ...(extra.ephemeral ? { ephemeral: true } : {}),
     clientInfo: {
       name: "openscout-agent-sessions",
@@ -1218,6 +1221,7 @@ export async function completeLocalAgentTurn(
 export {
   run,
   runCapabilities,
+  CODEX_RUN_NO_MCP,
   HarnessError,
   type RunOptions,
   type RunResult,

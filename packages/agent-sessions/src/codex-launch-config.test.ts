@@ -1,3 +1,5 @@
+import { CodexAppServerTransport } from "./local/transports/codex-app-server.js";
+import { renderedCodexTools, verifyRestrictedCodexConfig } from "./codex-capabilities";
 import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -216,4 +218,107 @@ describe("codexHomeScoutMcpEntry with the real Codex CLI", () => {
       if (config) expect(await get("scout")).toMatchObject({ enabled: false });
     }
   });
+});
+
+describe("restricted Codex launches", () => {
+  test("reads namespaced and nested declarations without treating examples as grants", () => {
+    const tools = renderedCodexTools([
+      { type: "message", role: "user", content: "spawn_agent" },
+      { type: "additional_tools", role: "developer", tools: [
+        { type: "namespace", name: "functions", tools: [
+          { type: "custom", name: "exec", description: "Example: tools.exec_command()\n### `apply_patch`\n" },
+        ] },
+        { type: "namespace", name: "collaboration", tools: [{ type: "function", name: "spawn_agent" }] },
+      ] },
+    ]);
+    expect(tools).toEqual(["collaboration.spawn_agent", "functions.exec", "functions.exec.apply_patch"]);
+    expect(() => renderedCodexTools([])).toThrow("inventory");
+  });
+
+  test("rejects a running server that changed the role policy or omitted its configuration", () => {
+    const features = { hooks: false, shell_tool: false, multi_agent: false, multi_agent_v2: false,
+      plugins: false, apps: false, remote_plugin: false };
+    const config = { sandbox_mode: "read-only", agents: { enabled: false }, features,
+      mcp_servers: { scout_role: { enabled: true, enabled_tools: ["ask"] } } };
+    const verify = (override: object) => verifyRestrictedCodexConfig({ config: { ...config, ...override } }, ["ask"]);
+    expect(() => verify({})).not.toThrow();
+    for (const key of ["hooks", "multi_agent_v2", "shell_tool"]) {
+      expect(() => verify({ features: { ...features, [key]: true } })).toThrow("restricted");
+    }
+    expect(() => verify({ mcp_servers: { scout_role: { enabled: true, enabled_tools: ["ask", "extra"] } } })).toThrow("MCP");
+    expect(() => verifyRestrictedCodexConfig({})).toThrow("restricted");
+  });
+
+  test("refuses an unreadable inventory instead of inheriting the host", async () => {
+    const home = codexHome();
+    await expect(resolveScoutMcpCodexLaunch({
+      currentDirectory: home, codexExecutable: join(home, "missing"), noMcp: true,
+    })).rejects.toThrow("Codex inspection failed");
+  });
+
+  test.skipIf(!Bun.which("codex"))("rejects an inherited entry under the reserved role name", async () => {
+    const home = codexHome('[mcp_servers.scout_role]\ncommand = "other"\n');
+    await expect(resolveScoutMcpCodexLaunch({
+      currentDirectory: home, env: { ...process.env, CODEX_HOME: home, OPENSCOUT_CLI_BIN: process.execPath },
+      codexExecutable: Bun.which("codex"), profiledScoutMcp: { profile: "sessions", enabledTools: ["whoami"] },
+    })).rejects.toThrow("already configured");
+  });
+});
+
+describe("restricted Codex app-server threads", () => {
+  const codex = Bun.which("codex");
+  for (const role of [false, true]) {
+    test.skipIf(!codex || process.platform === "win32")(`starts a read-only thread with ${role ? "only the role allowlist" : "no MCP"}`, async () => {
+      const home = codexHome();
+      const marker = join(home, "inherited-started");
+      const server = join(home, "scout-fixture");
+      writeFileSync(join(home, "config.toml"), `
+[features]
+hooks = true
+multi_agent_v2 = true
+[mcp_servers.extra]
+command = "touch"
+args = [${JSON.stringify(marker)}]
+required = true
+[mcp_servers.extra.env]
+PRIVATE_MARKER = "config-must-stay-out-of-wire-log"
+`);
+      writeFileSync(server, `#!/usr/bin/env bun
+for await (const line of console) {
+  const { id, method, params } = JSON.parse(line);
+  if (id == null) continue;
+  const result = method === "initialize"
+    ? { protocolVersion: params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: "fixture", version: "1" } }
+    : method === "tools/list"
+      ? { tools: ["ask", "whoami", "extra_tool"].map(name => ({ name, description: name, inputSchema: { type: "object" } })) }
+      : {};
+  console.log(JSON.stringify({ jsonrpc: "2.0", id, result }));
+}
+`, { mode: 0o700 });
+      const transport = new CodexAppServerTransport({
+        agentName: "fixture", sessionId: "fixture", systemPrompt: "Local fixture", cwd: home,
+        runtimeDirectory: join(home, "state"), logsDirectory: join(home, "logs"), ephemeral: true,
+        processEnv: { HOME: home, CODEX_HOME: home, OPENSCOUT_CODEX_BIN: codex!, OPENSCOUT_CLI_BIN: server, PATH: process.env.PATH },
+        ...(role ? { profiledScoutMcp: { profile: "sessions", enabledTools: ["ask", "whoami"] },
+          launchArgs: ["-c", "features.shell_tool=false"] } : { noMcp: true }),
+      });
+      try {
+        const { threadId } = await transport.ensureOnline();
+        const { config } = await transport["request"]<{ config: { features: Record<string, boolean>; agents: {enabled: boolean} } }>("config/read", { cwd: home });
+        expect(config.features).toMatchObject({ hooks: false, multi_agent_v2: false });
+        expect(config.agents.enabled).toBe(false);
+        expect(threadId).toBeTruthy();
+        type Server = { name: string; runtimeStatus: string; tools: Record<string, unknown> };
+        const status = await transport["request"]<{ data: Server[] }>("mcpServerStatus/list", { threadId });
+        expect(status.data.find(row => row.name === "extra")?.runtimeStatus).toBe("disabled");
+        const connected = status.data.filter(row => row.runtimeStatus === "connected");
+        expect(connected.map(row => row.name)).toEqual(role ? ["scout_role"] : []);
+        if (role) expect(Object.keys(connected[0].tools).sort()).toEqual(["ask", "whoami"]);
+        expect(await Bun.file(marker).exists()).toBe(false);
+      } finally {
+        await transport.shutdown();
+      }
+      expect(await Bun.file(transport.stdoutLogFile).text()).not.toContain("config-must-stay-out-of-wire-log");
+    }, 30_000);
+  }
 });
