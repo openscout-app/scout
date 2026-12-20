@@ -3,7 +3,7 @@
  * self-declared assistant metadata (`profile` + passively observed `client`).
  *
  * Used identically across local Scout MCP (`scout`), portable mesh bridge
- * (`mesh-extension`), and hosted Scout MCP (`mesh-front-door`).
+ * (`mesh-extension`), and hosted Scout MCP gateways.
  */
 
 export const SCOUT_SEARCH_SCOPES = ["agents", "sessions", "hosts", "rooms"] as const;
@@ -177,6 +177,49 @@ function normalizeSlugToken(raw: unknown, maxChars: number): string {
   return cleaned.slice(0, maxChars);
 }
 
+function compactSearchToken(value: string): string {
+  return value.toLowerCase().replace(/[^a-z0-9]+/g, "");
+}
+
+const RELATIVE_SINCE_UNITS_MS: Record<string, number> = {
+  s: 1_000,
+  m: 60_000,
+  h: 3_600_000,
+  d: 86_400_000,
+  w: 7 * 86_400_000,
+};
+
+/**
+ * Parse a `since` recency filter into a Unix ms cutoff timestamp.
+ * Accepts relative durations ('30m', '2h', '7d', '2w'), ISO-8601 timestamps,
+ * or numeric epoch timestamps (seconds or milliseconds).
+ */
+export function parseScoutSearchSinceMs(raw: string | undefined, now = Date.now()): number | undefined {
+  if (!raw) return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+
+  const rel = /^(\d+)\s*([smhdw])$/i.exec(trimmed);
+  if (rel) {
+    const amount = Number.parseInt(rel[1]!, 10);
+    const unit = RELATIVE_SINCE_UNITS_MS[rel[2]!.toLowerCase()];
+    if (Number.isFinite(amount) && amount > 0 && unit) {
+      return now - amount * unit;
+    }
+    return undefined;
+  }
+
+  if (/^\d{10,13}$/.test(trimmed)) {
+    const num = Number(trimmed);
+    if (Number.isFinite(num) && num > 0) {
+      return trimmed.length <= 10 ? num * 1_000 : num;
+    }
+  }
+
+  const parsed = Date.parse(trimmed);
+  return Number.isFinite(parsed) ? parsed : undefined;
+}
+
 function normalizeStringList(raw: unknown, maxItems: number, maxChars: number): string[] {
   const items = Array.isArray(raw) ? raw : typeof raw === "string" ? raw.split(",") : [];
   const seen = new Set<string>();
@@ -318,19 +361,37 @@ export function sanitizeAssistantProfileUpdate(
   input: Record<string, unknown>,
   now: number,
 ): SanitizeProfileResult | SanitizeProfileError {
-  if (input.clearProfile === true) {
-    return { ok: true, changed: Boolean(existing), profile: undefined };
+  const hasNestedProfile = Object.hasOwn(input, "profile");
+  let nestedProfile: Record<string, unknown> = {};
+  let clearedByNullProfile = false;
+  if (hasNestedProfile) {
+    if (input.profile === null) {
+      clearedByNullProfile = true;
+    } else if (input.profile && typeof input.profile === "object" && !Array.isArray(input.profile)) {
+      nestedProfile = input.profile as Record<string, unknown>;
+    } else if (input.profile !== undefined) {
+      return {
+        ok: false,
+        error: "invalid_profile",
+        detail: "profile must be an object with optional product, summary, tags, capabilities, or wake fields (or null to clear).",
+      };
+    }
   }
 
-  const next: ScoutAssistantProfile = existing ? { ...existing } : {};
-  let changed = false;
+  const clearRequested = input.clearProfile === true || clearedByNullProfile;
+  const hasField = (key: string) => Object.hasOwn(input, key) || Object.hasOwn(nestedProfile, key);
+  const readField = (key: string) => (Object.hasOwn(input, key) ? input[key] : nestedProfile[key]);
 
-  if (Object.hasOwn(input, "product")) {
-    if (input.product === null || input.product === "") {
+  const next: ScoutAssistantProfile = clearRequested ? {} : (existing ? { ...existing } : {});
+  let changed = clearRequested && Boolean(existing);
+
+  if (hasField("product")) {
+    const rawProduct = readField("product");
+    if (rawProduct === null || rawProduct === "") {
       delete next.product;
       changed = true;
-    } else if (typeof input.product === "string") {
-      const product = normalizeSlugToken(input.product, MAX_PRODUCT_CHARS);
+    } else if (typeof rawProduct === "string") {
+      const product = normalizeSlugToken(rawProduct, MAX_PRODUCT_CHARS);
       if (!product || RESERVED_PROFILE_PRODUCTS.has(product)) {
         return {
           ok: false,
@@ -345,12 +406,13 @@ export function sanitizeAssistantProfileUpdate(
     }
   }
 
-  if (Object.hasOwn(input, "summary")) {
-    if (input.summary === null || input.summary === "") {
+  if (hasField("summary")) {
+    const rawSummary = readField("summary");
+    if (rawSummary === null || rawSummary === "") {
       delete next.summary;
       changed = true;
-    } else if (typeof input.summary === "string") {
-      const summary = cleanSingleLine(input.summary, MAX_SUMMARY_CHARS);
+    } else if (typeof rawSummary === "string") {
+      const summary = cleanSingleLine(rawSummary, MAX_SUMMARY_CHARS);
       if (summary) next.summary = summary;
       else delete next.summary;
       changed = true;
@@ -359,12 +421,13 @@ export function sanitizeAssistantProfileUpdate(
     }
   }
 
-  if (Object.hasOwn(input, "tags")) {
-    if (input.tags === null || (Array.isArray(input.tags) && input.tags.length === 0) || input.tags === "") {
+  if (hasField("tags")) {
+    const rawTags = readField("tags");
+    if (rawTags === null || (Array.isArray(rawTags) && rawTags.length === 0) || rawTags === "") {
       delete next.tags;
       changed = true;
-    } else if (Array.isArray(input.tags) || typeof input.tags === "string") {
-      const tags = normalizeStringList(input.tags, MAX_TAGS, MAX_SLUG_CHARS)
+    } else if (Array.isArray(rawTags) || typeof rawTags === "string") {
+      const tags = normalizeStringList(rawTags, MAX_TAGS, MAX_SLUG_CHARS)
         .filter((tag) => !RESERVED_PROFILE_PRODUCTS.has(tag));
       if (tags.length > 0) next.tags = tags;
       else delete next.tags;
@@ -374,12 +437,13 @@ export function sanitizeAssistantProfileUpdate(
     }
   }
 
-  if (Object.hasOwn(input, "capabilities")) {
-    if (input.capabilities === null || (Array.isArray(input.capabilities) && input.capabilities.length === 0) || input.capabilities === "") {
+  if (hasField("capabilities")) {
+    const rawCapabilities = readField("capabilities");
+    if (rawCapabilities === null || (Array.isArray(rawCapabilities) && rawCapabilities.length === 0) || rawCapabilities === "") {
       delete next.capabilities;
       changed = true;
-    } else if (Array.isArray(input.capabilities) || typeof input.capabilities === "string") {
-      const capabilities = normalizeStringList(input.capabilities, MAX_CAPABILITIES, MAX_SLUG_CHARS);
+    } else if (Array.isArray(rawCapabilities) || typeof rawCapabilities === "string") {
+      const capabilities = normalizeStringList(rawCapabilities, MAX_CAPABILITIES, MAX_SLUG_CHARS);
       if (capabilities.length > 0) next.capabilities = capabilities;
       else delete next.capabilities;
       changed = true;
@@ -388,12 +452,13 @@ export function sanitizeAssistantProfileUpdate(
     }
   }
 
-  if (Object.hasOwn(input, "wake")) {
-    if (input.wake === null || input.wake === "") {
+  if (hasField("wake")) {
+    const rawWake = readField("wake");
+    if (rawWake === null || rawWake === "") {
       delete next.wake;
       changed = true;
-    } else if (typeof input.wake === "string") {
-      const wake = input.wake.trim().toLowerCase();
+    } else if (typeof rawWake === "string") {
+      const wake = rawWake.trim().toLowerCase();
       if (!(SCOUT_ASSISTANT_WAKE_MODES as readonly string[]).includes(wake)) {
         return {
           ok: false,
@@ -440,6 +505,7 @@ export interface SearchableCandidateFields {
   project?: string | null;
   transport?: string | null;
   state?: ScoutSearchItemState;
+  lastSeenAt?: string | number | null;
   detail?: string | null;
   projects?: string[];
   client?: ScoutObservedClient;
@@ -468,12 +534,15 @@ export function matchAndScoreSearchCandidate(
   fields: SearchableCandidateFields,
   terms: readonly string[],
   filters: NormalizedScoutSearchFilters,
+  now = Date.now(),
 ): SearchMatchOutcome {
   const matchedOn = new Set<string>();
   let score = 0;
 
   const handle = (fields.handle ?? fields.id ?? "").replace(/^@+/, "").toLowerCase();
+  const handleCompact = compactSearchToken(handle);
   const displayName = (fields.displayName ?? "").toLowerCase();
+  const displayNameCompact = compactSearchToken(displayName);
   const selector = (fields.selector ?? "").toLowerCase();
   const node = (fields.node ?? "").toLowerCase();
   const harness = (fields.harness ?? "").toLowerCase();
@@ -482,27 +551,50 @@ export function matchAndScoreSearchCandidate(
   const detail = (fields.detail ?? "").toLowerCase();
   const projects = (fields.projects ?? []).map((p) => p.toLowerCase());
   const clientName = (fields.client?.name ?? "").toLowerCase();
+  const clientNameCompact = compactSearchToken(clientName);
   const product = (fields.profile?.product ?? "").toLowerCase();
+  const productCompact = compactSearchToken(product);
   const summary = (fields.profile?.summary ?? "").toLowerCase();
   const tags = (fields.profile?.tags ?? []).map((t) => t.toLowerCase());
+  const tagsCompact = tags.map(compactSearchToken);
   const capabilities = (fields.profile?.capabilities ?? []).map((c) => c.toLowerCase());
+  const capabilitiesCompact = capabilities.map(compactSearchToken);
   const wake = (fields.profile?.wake ?? "").toLowerCase();
 
   // 1. Apply strict structured filters first.
   if (filters.product.length > 0) {
-    const ok = filters.product.some((p) => product === p || clientName.includes(p) || handle === p);
-    if (!ok) return { matched: false, score: 0, matchedOn: [] };
-    matchedOn.add(product ? "profile.product" : clientName ? "client.name" : "handle");
+    const matchesProductField = filters.product.some((p) => {
+      const cp = compactSearchToken(p);
+      return Boolean(product) && (product === p || (cp.length >= 3 && productCompact === cp));
+    });
+    const matchesClientField = !matchesProductField && filters.product.some((p) => {
+      const cp = compactSearchToken(p);
+      return Boolean(clientName) && (clientName.includes(p) || (cp.length >= 3 && clientNameCompact.includes(cp)));
+    });
+    const matchesHandleField = !matchesProductField && !matchesClientField && filters.product.some((p) => {
+      const cp = compactSearchToken(p);
+      return Boolean(handle) && (handle === p || (cp.length >= 3 && handleCompact === cp));
+    });
+    if (!matchesProductField && !matchesClientField && !matchesHandleField) {
+      return { matched: false, score: 0, matchedOn: [] };
+    }
+    matchedOn.add(matchesProductField ? "profile.product" : matchesClientField ? "client.name" : "handle");
     score += 40;
   }
   if (filters.tags.length > 0) {
-    const ok = filters.tags.every((t) => tags.includes(t));
+    const ok = filters.tags.every((t) => {
+      const ct = compactSearchToken(t);
+      return tags.includes(t) || (ct.length >= 3 && tagsCompact.includes(ct));
+    });
     if (!ok) return { matched: false, score: 0, matchedOn: [] };
     matchedOn.add("profile.tags");
     score += 35;
   }
   if (filters.capabilities.length > 0) {
-    const ok = filters.capabilities.every((c) => capabilities.includes(c));
+    const ok = filters.capabilities.every((c) => {
+      const cc = compactSearchToken(c);
+      return capabilities.includes(c) || (cc.length >= 3 && capabilitiesCompact.includes(cc));
+    });
     if (!ok) return { matched: false, score: 0, matchedOn: [] };
     matchedOn.add("profile.capabilities");
     score += 35;
@@ -548,6 +640,19 @@ export function matchAndScoreSearchCandidate(
     matchedOn.add("state");
     score += 10;
   }
+  if (filters.since) {
+    const cutoffMs = parseScoutSearchSinceMs(filters.since, now);
+    if (cutoffMs !== undefined) {
+      const seenMs = typeof fields.lastSeenAt === "number"
+        ? fields.lastSeenAt
+        : parseTimestamp(fields.lastSeenAt);
+      if (!seenMs || seenMs < cutoffMs) {
+        return { matched: false, score: 0, matchedOn: [] };
+      }
+      matchedOn.add("since");
+      score += 10;
+    }
+  }
 
   // 2. Apply multi-term query (AND semantics across terms).
   if (terms.length === 0) {
@@ -556,28 +661,34 @@ export function matchAndScoreSearchCandidate(
 
   for (const term of terms) {
     let termBest = 0;
+    const compactTerm = compactSearchToken(term);
+    const allowCompact = compactTerm.length >= 3;
     const hit = (field: string, points: number) => {
       matchedOn.add(field);
       if (points > termBest) termBest = points;
     };
 
     if (handle === term) hit("handle", 100);
-    else if (handle.includes(term)) hit("handle", 60);
+    else if (allowCompact && handleCompact === compactTerm) hit("handle", 90);
+    else if (handle.includes(term) || (allowCompact && handleCompact.includes(compactTerm))) hit("handle", 60);
 
     if (product && product === term) hit("profile.product", 95);
-    else if (product && product.includes(term)) hit("profile.product", 55);
+    else if (product && allowCompact && productCompact === compactTerm) hit("profile.product", 88);
+    else if (product && (product.includes(term) || (allowCompact && productCompact.includes(compactTerm)))) hit("profile.product", 55);
 
-    if (tags.includes(term)) hit("profile.tags", 85);
-    else if (tags.some((t) => t.includes(term))) hit("profile.tags", 45);
+    if (tags.includes(term) || (allowCompact && tagsCompact.includes(compactTerm))) hit("profile.tags", 85);
+    else if (tags.some((t) => t.includes(term)) || (allowCompact && tagsCompact.some((t) => t.includes(compactTerm)))) hit("profile.tags", 45);
 
-    if (capabilities.includes(term)) hit("profile.capabilities", 80);
-    else if (capabilities.some((c) => c.includes(term))) hit("profile.capabilities", 45);
+    if (capabilities.includes(term) || (allowCompact && capabilitiesCompact.includes(compactTerm))) hit("profile.capabilities", 80);
+    else if (capabilities.some((c) => c.includes(term)) || (allowCompact && capabilitiesCompact.some((c) => c.includes(compactTerm)))) hit("profile.capabilities", 45);
 
     if (displayName === term) hit("displayName", 80);
-    else if (displayName.includes(term)) hit("displayName", 50);
+    else if (allowCompact && displayNameCompact === compactTerm) hit("displayName", 72);
+    else if (displayName.includes(term) || (allowCompact && displayNameCompact.includes(compactTerm))) hit("displayName", 50);
 
     if (clientName === term) hit("client.name", 75);
-    else if (clientName.includes(term)) hit("client.name", 45);
+    else if (allowCompact && clientNameCompact === compactTerm) hit("client.name", 68);
+    else if (clientName.includes(term) || (allowCompact && clientNameCompact.includes(compactTerm))) hit("client.name", 45);
 
     if (summary && summary.includes(term)) hit("profile.summary", 45);
     if (wake && wake === term) hit("profile.wake", 40);

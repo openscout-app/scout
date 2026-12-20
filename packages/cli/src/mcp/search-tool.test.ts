@@ -1,10 +1,12 @@
 import { describe, expect, test } from "bun:test";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { OBSERVED_SESSION_RADAR_SCHEMA } from "@openscout/protocol";
 import { createScoutMcpServer } from "./scout-mcp.ts";
 
 describe("unified MCP search tool", () => {
-  test("searches agents and hosts with array queries, flat/nested filters, matchedOn, and coverage", async () => {
+  test("searches agents, hosts, and observed sessions with zero-arg, array queries, filters, since, matchedOn, and coverage", async () => {
+    const now = Date.now();
     const server = createScoutMcpServer({
       defaultCurrentDirectory: "/tmp/repo",
       dependencies: {
@@ -12,12 +14,12 @@ describe("unified MCP search tool", () => {
         resolveSenderId: async () => "agent.caller",
         searchAgents: async () => [
           {
-            agentId: "talkie.main.arts-mini",
+            agentId: "talkie.main.build-host",
             label: "@talkie",
             defaultLabel: "@@talkie",
             displayName: "Talkie",
             handle: "talkie",
-            selector: "@talkie.main.node:arts-mini",
+            selector: "@talkie.main.node:build-host",
             defaultSelector: "@talkie",
             state: "active",
             registrationKind: "broker",
@@ -25,39 +27,38 @@ describe("unified MCP search tool", () => {
             harness: "claude",
             model: "claude-opus-4-6",
             workspace: "main",
-            node: "arts-mini",
+            node: "build-host",
             projectRoot: "/Users/dev/talkie",
             transport: "claude_sdk",
             sessionId: null,
           },
           {
-            agentId: "scout.main.air",
-            label: "@scout-air",
-            defaultLabel: "@@scout-air",
-            displayName: "Scout Air",
-            handle: "scout-air",
-            selector: "@scout-air.main.node:air",
-            defaultSelector: "@scout-air",
+            agentId: "scout.main.laptop-host",
+            label: "@scout-laptop",
+            defaultLabel: "@@scout-laptop",
+            displayName: "Scout Laptop",
+            handle: "scout-laptop",
+            selector: "@scout-laptop.main.node:laptop-host",
+            defaultSelector: "@scout-laptop",
             state: "idle",
             registrationKind: "broker",
             routable: true,
             harness: "codex",
             model: "gpt-6.3-astra",
             workspace: "main",
-            node: "air",
+            node: "laptop-host",
             projectRoot: "/Users/dev/scout",
             transport: "codex_app_server",
             sessionId: null,
           },
         ],
         loadMeshOverview: async () => ({
-          generatedAt: Date.now(),
           howTo: "Use ask with on and projectPath.",
           machines: [
             {
-              host: "air",
-              nodeId: "air-local-openscout",
-              nodeName: "air.local",
+              host: "laptop-host",
+              nodeId: "laptop-host-local-openscout",
+              nodeName: "laptop-host.local",
               local: false,
               reach: "answering",
               activity: { agents: 2, working: 1, liveSessions: 1, runningWork: 1 },
@@ -66,7 +67,44 @@ describe("unified MCP search tool", () => {
                 truncated: false,
                 items: [{ name: "scout", root: "/Users/dev/scout", agents: 1, liveSessions: 0 }],
               },
-              startWork: "scout ask --on air --project /Users/dev/scout --harness codex",
+              startWork: "scout ask --on laptop-host --project /Users/dev/scout --harness codex",
+            },
+          ],
+        }),
+        readSessionRadar: async () => ({
+          schema: OBSERVED_SESSION_RADAR_SCHEMA,
+          nodeId: "build-host",
+          scannedAt: now,
+          availability: "available" as const,
+          totalMatched: 2,
+          truncated: false,
+          sessions: [
+            {
+              identity: { nodeId: "build-host", harness: "codex", nativeSessionId: "sess-auth-1" },
+              links: [{ kind: "agent", id: "reviewer" }],
+              title: "OAuth refresh fix",
+              cwd: "/Users/dev/scout",
+              repoName: "scout",
+              branch: "fix/oauth-refresh",
+              activity: { state: "working", lastActivityAt: now - 5 * 60_000, ageSeconds: 300, activeTool: null },
+              headline: "Fixing OAuth token rotation race",
+              changedFileCount: 2,
+              hasBlocker: false,
+              goal: "Fix OAuth refresh race",
+              files: ["src/oauth.ts", "src/oauth.test.ts"],
+              model: "gpt-6.3-astra",
+            },
+            {
+              identity: { nodeId: "build-host", harness: "claude", nativeSessionId: "sess-old-2" },
+              links: [],
+              title: "Old docs cleanup",
+              cwd: "/Users/dev/docs",
+              repoName: "docs",
+              branch: "main",
+              activity: { state: "idle", lastActivityAt: now - 6 * 3_600_000, ageSeconds: 21_600, activeTool: null },
+              headline: "Docs typo sweep",
+              changedFileCount: 0,
+              hasBlocker: false,
             },
           ],
         }),
@@ -77,21 +115,29 @@ describe("unified MCP search tool", () => {
     const [a, b] = InMemoryTransport.createLinkedPair();
     await Promise.all([server.connect(b), client.connect(a)]);
     try {
+      // Zero-arg search({}) returns default overview across agents + hosts
+      const empty = await client.callTool({ name: "search", arguments: {} });
+      expect(empty.isError).toBeFalsy();
+      const emptyData = empty.structuredContent as any;
+      expect(emptyData.scopes).toEqual(["agents", "hosts"]);
+      expect(emptyData.query).toEqual([]);
+      expect(emptyData.results.length).toBeGreaterThanOrEqual(3);
+
       const multi = await client.callTool({
         name: "search",
-        arguments: { scope: ["agent", "machine"], query: ["scout", "air"] },
+        arguments: { scope: ["agent", "machine"], query: ["scout", "laptop"] },
       });
       const data = multi.structuredContent as any;
       expect(data.scopes).toEqual(["agents", "hosts"]);
-      expect(data.query).toEqual(["scout", "air"]);
+      expect(data.query).toEqual(["scout", "laptop"]);
       expect(data.coverage.scopes).toEqual({
         agents: "checked",
         sessions: "not_requested",
         hosts: "checked",
         rooms: "not_requested",
       });
-      expect(data.results.some((r: any) => r.kind === "agent" && r.handle === "scout-air" && r.address === "@scout-air.main.node:air")).toBe(true);
-      expect(data.results.some((r: any) => r.kind === "host" && r.address === "air" && r.projects.includes("/Users/dev/scout"))).toBe(true);
+      expect(data.results.some((r: any) => r.kind === "agent" && r.handle === "scout-laptop" && r.address === "@scout-laptop.main.node:laptop-host")).toBe(true);
+      expect(data.results.some((r: any) => r.kind === "host" && r.address === "laptop-host" && r.projects.includes("/Users/dev/scout"))).toBe(true);
 
       const filtered = await client.callTool({
         name: "search",
@@ -102,11 +148,38 @@ describe("unified MCP search tool", () => {
       expect(filteredData.results[0].matchedOn).toContain("harness");
       expect(filteredData.results[0].matchedOn).toContain("state");
 
+      // Sessions scope hits observed session radar and applies since recency cutoff
+      const sessions = await client.callTool({
+        name: "search",
+        arguments: { scope: "sessions", query: ["oauth", "codex"], since: "1h" },
+      });
+      const sessionsData = sessions.structuredContent as any;
+      expect(sessionsData.coverage.scopes.sessions).toBe("checked");
+      expect(sessionsData.results).toHaveLength(1);
+      expect(sessionsData.results[0]).toMatchObject({
+        kind: "session",
+        source: "host",
+        address: "build-host/codex/sess-auth-1",
+        handle: "reviewer",
+        harness: "codex",
+        state: "working",
+      });
+      expect(sessionsData.results[0].matchedOn).toContain("since");
+
+      // Rooms scope honestly reports unavailable when local broker is unreachable
       const rooms = await client.callTool({
         name: "search",
         arguments: { scope: "rooms", query: "general" },
       });
       expect((rooms.structuredContent as any).coverage.scopes.rooms).toBe("unavailable");
+
+      // Legacy agent_search remains 100% backwards-compatible with strict outputSchema
+      const legacy = await client.callTool({
+        name: "agent_search",
+        arguments: { query: "talkie" },
+      });
+      expect(legacy.isError).toBeFalsy();
+      expect((legacy.structuredContent as any).candidates[0].handle).toBe("talkie");
     } finally {
       await client.close();
       await server.close();

@@ -18,7 +18,7 @@ import {
 import { isRemoteA2AUrl } from "../lib/core/a2a/outbound.ts";
 import { claimedSessionHarness, claimedSessionId, directoryAgentSenderId, isOperatorSenderId } from "../lib/core/broker/sender.js";
 import { createHash, randomUUID } from "node:crypto";
-import { CHECKPOINT_SHOW_MEDIA_TYPE, extractScoutSearchFilters, matchAndScoreSearchCandidate, normalizeScoutSearchScopes, normalizeScoutSearchTerms, parseRosterAddress, projectFlightBriefSummary, REPLY_POINTS_CAPABILITY, REPLY_POINT_LIMITS, REPLY_POINT_STANCES, resolveRuntimeProfileFromTo, SCOUT_ASSISTANT_WAKE_MODES, SCOUT_SEARCH_STATES, SCOUT_SEARCH_TRANSPORTS, sortScoutSearchResults, validateTaskAsk, validateTaskReply, WORK_PLAN_MODES, type AgentRosterTag, type ScoutSearchResultItem, type ScoutSearchScope, type ScoutSearchScopeStatus, type ScoutTaskReply, type WorkPlanSpec, type WorkRunSummary, type WorkStartResponse } from "@openscout/protocol";
+import { CHECKPOINT_SHOW_MEDIA_TYPE, extractScoutSearchFilters, matchAndScoreSearchCandidate, normalizeScoutSearchScopes, normalizeScoutSearchTerms, parseRosterAddress, parseScoutSearchSinceMs, projectFlightBriefSummary, REPLY_POINTS_CAPABILITY, REPLY_POINT_LIMITS, REPLY_POINT_STANCES, resolveRuntimeProfileFromTo, SCOUT_ASSISTANT_WAKE_MODES, SCOUT_SEARCH_STATES, SCOUT_SEARCH_TRANSPORTS, sortScoutSearchResults, validateTaskAsk, validateTaskReply, WORK_PLAN_MODES, type AgentRosterTag, type ScoutSearchResultItem, type ScoutSearchScope, type ScoutSearchScopeStatus, type ScoutTaskReply, type WorkPlanSpec, type WorkRunSummary, type WorkStartResponse } from "@openscout/protocol";
 import { execSystemFile } from "@openscout/runtime/setup";
 import { isLoopbackProofOrigin, requestScoutBrokerJson, ScoutBrokerHttpError, type BrokerBriefPayload } from "@openscout/runtime/client";
 import { resolveBrokerSocketPathForBaseUrl } from "@openscout/runtime/daemon";
@@ -313,7 +313,7 @@ import {
   type ToolUseCodeModeDeps,
 } from "./code-mode.ts";
 import { renderObservedSessionFleetRadar } from "../cli/commands/radar.ts";
-import { renderSessionRadarText } from "./radar-text.ts";
+import { renderSessionRadarText, sessionRadarRef } from "./radar-text.ts";
 import { registerExecuteTool } from "./execute-tool.ts";
 import { renderObservedSessionBrief } from "../cli/commands/peek.ts";
 import { parseRadarSinceSeconds, resolveRadarProjectFilter } from "../cli/options.ts";
@@ -6538,28 +6538,52 @@ export function createScoutMcpServer(options: {
 
   const stringOrStringArraySchema = z.union([z.string(), z.array(z.string())]);
   const searchFilterFields = {
-    product: stringOrStringArraySchema.optional(),
-    tags: stringOrStringArraySchema.optional(),
-    capabilities: stringOrStringArraySchema.optional(),
-    wake: z.enum(SCOUT_ASSISTANT_WAKE_MODES).optional(),
-    transport: z.enum(SCOUT_SEARCH_TRANSPORTS).optional(),
-    harness: z.string().optional(),
-    node: z.string().optional(),
-    project: z.string().optional(),
-    state: z.enum(SCOUT_SEARCH_STATES).optional(),
-    since: z.string().optional(),
+    product: stringOrStringArraySchema
+      .describe("Filter by self-declared assistant product/family or client name (e.g. 'muse', 'dot', 'grokbot').")
+      .optional(),
+    tags: stringOrStringArraySchema
+      .describe("Filter by self-declared discovery tags (all specified tags must match).")
+      .optional(),
+    capabilities: stringOrStringArraySchema
+      .describe("Filter by self-declared capability keywords (all specified capabilities must match).")
+      .optional(),
+    wake: z.enum(SCOUT_ASSISTANT_WAKE_MODES)
+      .describe("Filter by self-declared wake posture: webhook, poll, or interactive_only.")
+      .optional(),
+    transport: z.enum(SCOUT_SEARCH_TRANSPORTS)
+      .describe("Filter by reachability transport: hosted, direct, or local.")
+      .optional(),
+    harness: z.string()
+      .describe("Filter by harness name substring (e.g. 'claude', 'codex', 'antigravity').")
+      .optional(),
+    node: z.string()
+      .describe("Filter by host/node name or id substring.")
+      .optional(),
+    project: z.string()
+      .describe("Filter by project name or path substring.")
+      .optional(),
+    state: z.enum(SCOUT_SEARCH_STATES)
+      .describe("Filter by state: active, working, idle, offline, or any.")
+      .optional(),
+    since: z.string()
+      .describe("Recency cutoff: relative duration ('30m', '2h', '7d') or ISO-8601 timestamp.")
+      .optional(),
   };
   const unifiedSearchInputSchema = z.object({
     scope: stringOrStringArraySchema
-      .describe("Scopes to search: agents, sessions, hosts, rooms, all, or an array. Omit for the default scopes.")
+      .describe("Scopes to search: agents, sessions, hosts, rooms, all, or an array (singular/plural accepted). Omit for default scopes.")
       .optional(),
     query: stringOrStringArraySchema
-      .describe("Search query string or array of terms matched against handles, names, self-declared product/summary/tags, harnesses, hosts, and projects.")
+      .describe("Search query string or array of terms matched across handles, names, self-declared product/summary/tags, harnesses, hosts, sessions, and projects.")
       .optional(),
-    filters: z.object(searchFilterFields).strict().optional(),
+    filters: z.object(searchFilterFields).strict()
+      .describe("Optional structured filters object (all filter fields are also accepted flat at the top level).")
+      .optional(),
     ...searchFilterFields,
     currentDirectory: z.string().optional(),
-    limit: z.number().int().min(1).max(50).optional(),
+    limit: z.number().int().min(1).max(50)
+      .describe("Maximum results returned across requested scopes (1-50, default 10).")
+      .optional(),
   });
 
   server.registerTool(
@@ -6567,7 +6591,7 @@ export function createScoutMcpServer(options: {
     {
       title: "Search Scout",
       description:
-        "Search Scout across agents, hosts, sessions, and rooms using a string or array query and optional filters (product, tags, capabilities, wake, transport, harness, node, project, state). Omit scope to search the default scopes for this connection. Each hit includes its exact routable address, matchedOn fields, and self-declared profile when available.",
+        "Search Scout across agents, hosts, sessions, and rooms. Call with {} for a default overview, or pass a query string/array and optional filters (product, tags, capabilities, wake, transport, harness, node, project, state, since). Omit scope to search the default scopes for this connection. Each hit returns its exact routable address (ready for ask or follow-up tools), matchedOn fields, and self-declared profile when available.",
       inputSchema: unifiedSearchInputSchema,
       annotations: {
         readOnlyHint: true,
@@ -6578,6 +6602,7 @@ export function createScoutMcpServer(options: {
       _meta: createToolUiMeta(),
     },
     async (input) => {
+      const now = Date.now();
       const resolvedCurrentDirectory = resolveToolCurrentDirectory(
         input.currentDirectory,
         options.defaultCurrentDirectory,
@@ -6596,18 +6621,12 @@ export function createScoutMcpServer(options: {
       const results: ScoutSearchResultItem[] = [];
       const totalByScope: Partial<Record<ScoutSearchScope, number>> = {};
 
-      const hasStructuredFilter = Boolean(
-        filters.product.length || filters.tags.length || filters.capabilities.length
-        || filters.wake || filters.transport || filters.harness || filters.node
-        || filters.project || (filters.state && filters.state !== "any"),
-      );
-
       const loadAgentsPromise = scopeSet.has("agents")
         ? deps.searchAgents({
             brokerUrl: deps.resolveBrokerUrl(),
-            query: terms.length === 1 && !hasStructuredFilter ? terms[0] : undefined,
+            query: undefined,
             currentDirectory: resolvedCurrentDirectory,
-            limit: 50,
+            limit: 200,
           }).catch(() => {
             scopeStatus.agents = "error";
             return [] as ScoutMcpAgentCandidate[];
@@ -6625,25 +6644,51 @@ export function createScoutMcpServer(options: {
         : Promise.resolve(null as ScoutMeshOverview | null);
 
       const loadSessionsPromise = scopeSet.has("sessions")
-        ? requestScoutBrokerJson<{ sessions?: Array<Record<string, unknown>> }>(
+        ? (async () => {
+            try {
+              const cutoffMs = parseScoutSearchSinceMs(filters.since, now);
+              const maxAgeSeconds = cutoffMs !== undefined
+                ? Math.max(1, Math.min(365 * 86_400, Math.ceil((now - cutoffMs) / 1_000)))
+                : undefined;
+              const radar = await (deps.readSessionRadar ?? ((radarInput) => readObservedSessionRadar({ env }, radarInput)))({
+                ...(filters.node ? { on: filters.node } : {}),
+                ...(filters.project ? { project: filters.project } : {}),
+                ...(filters.state === "active" || filters.state === "working" ? { activeOnly: true } : {}),
+                ...(maxAgeSeconds !== undefined ? { maxAgeSeconds } : {}),
+                limit: 50,
+              });
+              scopeStatus.sessions = "checked";
+              return radar.sessions;
+            } catch {
+              scopeStatus.sessions = "unavailable";
+              return [] as ObservedSessionRadar["sessions"];
+            }
+          })()
+        : Promise.resolve([] as ObservedSessionRadar["sessions"]);
+
+      const loadRoomsPromise = scopeSet.has("rooms")
+        ? requestScoutBrokerJson<{ conversations?: Record<string, Record<string, unknown>> }>(
             deps.resolveBrokerUrl(),
-            "/v1/sessions",
+            "/v1/conversations",
             { method: "GET" },
           )
             .then((payload) => {
-              scopeStatus.sessions = "checked";
-              return Array.isArray(payload?.sessions) ? payload.sessions : [];
+              scopeStatus.rooms = "checked";
+              return payload?.conversations && typeof payload.conversations === "object"
+                ? Object.values(payload.conversations)
+                : [];
             })
             .catch(() => {
-              scopeStatus.sessions = "unavailable";
+              scopeStatus.rooms = "unavailable";
               return [] as Array<Record<string, unknown>>;
             })
         : Promise.resolve([] as Array<Record<string, unknown>>);
 
-      const [candidates, overview, sessions] = await Promise.all([
+      const [candidates, overview, sessions, conversations] = await Promise.all([
         loadAgentsPromise,
         loadHostsPromise,
         loadSessionsPromise,
+        loadRoomsPromise,
       ]);
 
       if (scopeSet.has("agents") && scopeStatus.agents === "checked") {
@@ -6667,7 +6712,7 @@ export function createScoutMcpServer(options: {
             project: candidate.projectRoot,
             transport: candidate.transport ?? "local",
             state,
-          }, terms, filters);
+          }, terms, filters, now);
           if (!match.matched) continue;
           agentTotal += 1;
           results.push({
@@ -6694,6 +6739,7 @@ export function createScoutMcpServer(options: {
 
       if (scopeSet.has("hosts") && overview && scopeStatus.hosts === "checked") {
         let hostTotal = 0;
+        const overviewAt = new Date(now).toISOString();
         for (const machine of overview.machines) {
           const answering = machine.reach === "answering";
           const projectPaths = answering
@@ -6702,6 +6748,7 @@ export function createScoutMcpServer(options: {
           const state: ScoutSearchResultItem["state"] = answering
             ? (machine.activity.working > 0 ? "working" : "active")
             : "offline";
+          const lastSeenAt = answering ? overviewAt : null;
           const match = matchAndScoreSearchCandidate({
             id: machine.nodeId,
             handle: machine.host,
@@ -6709,9 +6756,10 @@ export function createScoutMcpServer(options: {
             node: machine.host,
             transport: "local",
             state,
+            lastSeenAt,
             projects: projectPaths,
             detail: answering ? machine.startWork : undefined,
-          }, terms, filters);
+          }, terms, filters, now);
           if (!match.matched) continue;
           hostTotal += 1;
           results.push({
@@ -6723,6 +6771,7 @@ export function createScoutMcpServer(options: {
             state,
             routable: answering,
             node: machine.nodeId,
+            ...(lastSeenAt ? { lastSeenAt } : {}),
             matchedOn: match.matchedOn,
             score: match.score,
             ...(projectPaths.length > 0 ? { projects: projectPaths.slice(0, 12) } : {}),
@@ -6734,60 +6783,114 @@ export function createScoutMcpServer(options: {
 
       if (scopeSet.has("sessions") && scopeStatus.sessions === "checked") {
         let sessionTotal = 0;
-        for (const session of sessions) {
-          const sessionId = String(session.id ?? session.sessionId ?? session.nativeSessionId ?? "").trim();
-          if (!sessionId) continue;
-          const rawState = String(session.state ?? session.activityState ?? "unknown").toLowerCase();
+        for (const row of sessions) {
+          const ref = sessionRadarRef(row);
+          const rawState = String(row.activity.state ?? "unknown").toLowerCase();
           const state: ScoutSearchResultItem["state"] =
-            rawState === "working" || rawState === "running" ? "working"
-              : rawState === "active" ? "active"
-                : rawState === "idle" ? "idle"
-                  : rawState === "offline" || rawState === "stopped" ? "offline"
-                    : "unknown";
-          const title = String(session.title ?? session.headline ?? session.name ?? sessionId);
-          const harness = typeof session.harness === "string" ? session.harness : null;
-          const project = typeof session.projectRoot === "string"
-            ? session.projectRoot
-            : (typeof session.project === "string" ? session.project : null);
-          const node = typeof session.nodeId === "string" ? session.nodeId : null;
-          const lastSeenAt = typeof session.updatedAt === "number"
-            ? new Date(session.updatedAt).toISOString()
-            : (typeof session.updatedAt === "string" ? session.updatedAt : null);
+            rawState === "working" || rawState === "waiting_for_approval" ? "working"
+              : rawState === "idle" ? "idle"
+                : rawState === "errored" ? "offline"
+                  : "unknown";
+          const linkedAgent = row.links.find((link) => link.kind === "agent");
+          const handle = linkedAgent?.id ?? row.agentNickname ?? row.identity.nativeSessionId;
+          const title = row.headline || row.title || row.goal || row.identity.nativeSessionId;
+          const project = row.cwd ?? row.repoName ?? null;
+          const lastSeenAt = typeof row.activity.lastActivityAt === "number"
+            ? new Date(row.activity.lastActivityAt).toISOString()
+            : null;
+          const detailParts = [
+            row.repoName && row.branch ? `${row.repoName}@${row.branch}` : row.branch,
+            row.goal && row.goal !== title ? row.goal : null,
+            row.blockers?.length ? `waiting: ${row.blockers[0]}` : null,
+            row.files?.length ? `files: ${row.files.slice(0, 6).join(", ")}` : null,
+          ].filter((part): part is string => Boolean(part));
+          const detail = detailParts.length > 0 ? detailParts.join(" · ") : null;
           const match = matchAndScoreSearchCandidate({
-            id: sessionId,
-            handle: sessionId,
+            id: ref,
+            handle,
             displayName: title,
-            node,
-            harness,
+            selector: ref,
+            node: row.identity.nodeId,
+            harness: row.identity.harness,
+            model: row.model ?? null,
             project,
             transport: "local",
             state,
-            detail: typeof session.headline === "string" ? session.headline : null,
-          }, terms, filters);
+            lastSeenAt,
+            detail,
+          }, terms, filters, now);
           if (!match.matched) continue;
           sessionTotal += 1;
           results.push({
             kind: "session",
-            id: sessionId,
+            id: ref,
             source: "host",
-            address: sessionId,
+            address: ref,
             displayName: title,
+            handle,
             state,
             routable: state !== "offline",
-            node,
-            harness,
+            node: row.identity.nodeId,
+            harness: row.identity.harness,
+            model: row.model ?? null,
             project,
+            transport: "local",
             lastSeenAt,
             matchedOn: match.matchedOn,
             score: match.score,
-            ...(typeof session.headline === "string" ? { detail: session.headline } : {}),
+            ...(detail ? { detail } : {}),
           });
         }
         totalByScope.sessions = sessionTotal;
       }
 
+      if (scopeSet.has("rooms") && scopeStatus.rooms === "checked") {
+        let roomTotal = 0;
+        for (const conv of conversations) {
+          const kind = String(conv.kind ?? "").toLowerCase();
+          if (kind !== "channel" && kind !== "group" && kind !== "shared") continue;
+          const convId = String(conv.id ?? "").trim();
+          if (!convId) continue;
+          const rawTitle = typeof conv.title === "string" && conv.title.trim() ? conv.title.trim() : convId;
+          const slug = rawTitle.replace(/^#+/, "").trim();
+          const lastSeenAt = typeof conv.updatedAt === "number"
+            ? new Date(conv.updatedAt).toISOString()
+            : (typeof conv.createdAt === "number" ? new Date(conv.createdAt).toISOString() : null);
+          const topic = typeof conv.topic === "string" && conv.topic.trim() ? conv.topic.trim() : null;
+          const match = matchAndScoreSearchCandidate({
+            id: convId,
+            handle: slug,
+            displayName: `#${slug}`,
+            node: typeof conv.authorityNodeId === "string" ? conv.authorityNodeId : null,
+            transport: "local",
+            state: "active",
+            lastSeenAt,
+            detail: topic,
+          }, terms, filters, now);
+          if (!match.matched) continue;
+          roomTotal += 1;
+          results.push({
+            kind: "room",
+            id: convId,
+            source: "host",
+            address: `#${slug}`,
+            displayName: `#${slug}`,
+            state: "active",
+            routable: true,
+            node: typeof conv.authorityNodeId === "string" ? conv.authorityNodeId : null,
+            transport: "local",
+            lastSeenAt,
+            matchedOn: match.matchedOn,
+            score: match.score,
+            ...(topic ? { detail: topic } : {}),
+          });
+        }
+        totalByScope.rooms = roomTotal;
+      }
+
       const sorted = sortScoutSearchResults(results);
       const sliced = sorted.slice(0, limit);
+      const requestedErrors = scopes.every((s) => scopeStatus[s] === "error" || scopeStatus[s] === "unavailable");
       const structuredContent = {
         currentDirectory: resolvedCurrentDirectory,
         query: terms,
@@ -6795,7 +6898,7 @@ export function createScoutMcpServer(options: {
         results: sliced,
         coverage: {
           scopes: scopeStatus,
-          host: scopeStatus.agents === "error" && scopeStatus.hosts === "error" ? "unverified" : "checked",
+          host: requestedErrors ? "unverified" : "checked",
           truncated: sorted.length > sliced.length,
           totalByScope,
         },

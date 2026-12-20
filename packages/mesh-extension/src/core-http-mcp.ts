@@ -125,6 +125,7 @@ export class CoreHttpAdapter {
       return { ...context, ...filter, limit: a.limit ?? 20, since: a.since ?? null, messages };
     }
     if (name === 'search') {
+      const now = Date.now();
       const scopes = normalizeScoutSearchScopes(a.scope, ['agents', 'hosts']);
       const scopeSet = new Set<ScoutSearchScope>(scopes);
       const terms = normalizeScoutSearchTerms(a.query);
@@ -167,6 +168,13 @@ export class CoreHttpAdapter {
           const meta = (agent.metadata && typeof agent.metadata === 'object' ? agent.metadata : {}) as Record<string, any>;
           const handle = typeof agent.handle === 'string' ? agent.handle : String(agent.id ?? '');
           const selector = typeof agent.selector === 'string' ? agent.selector : (handle ? `@${handle}` : null);
+          const endpoints = endpointsByAgent.get(String(agent.id ?? '')) ?? [];
+          const latestEndpointSeen = endpoints.reduce<number>((best, ep) => {
+            const ts = typeof ep?.lastSeenAt === 'number' ? ep.lastSeenAt : (typeof ep?.updatedAt === 'number' ? ep.updatedAt : 0);
+            return ts > best ? ts : best;
+          }, 0);
+          const rawSeen = latestEndpointSeen || (typeof agent.updatedAt === 'number' ? agent.updatedAt : 0);
+          const lastSeenAt = rawSeen > 0 ? new Date(rawSeen).toISOString() : null;
           const match = matchAndScoreSearchCandidate({
             id: String(agent.id ?? ''),
             handle,
@@ -178,8 +186,9 @@ export class CoreHttpAdapter {
             project: typeof meta.projectRoot === 'string' ? meta.projectRoot : (typeof meta.project === 'string' ? meta.project : null),
             transport: typeof meta.transport === 'string' ? meta.transport : 'local',
             state,
+            lastSeenAt,
             detail: typeof meta.summary === 'string' ? meta.summary : null,
-          }, terms, filters);
+          }, terms, filters, now);
           if (!match.matched) continue;
           agentTotal += 1;
           results.push({
@@ -197,6 +206,7 @@ export class CoreHttpAdapter {
             model: typeof meta.model === 'string' ? meta.model : (typeof agent.model === 'string' ? agent.model : null),
             project: typeof meta.projectRoot === 'string' ? meta.projectRoot : (typeof meta.project === 'string' ? meta.project : null),
             transport: typeof meta.transport === 'string' ? meta.transport : 'local',
+            ...(lastSeenAt ? { lastSeenAt } : {}),
             matchedOn: match.matchedOn,
             score: match.score,
             ...(typeof meta.summary === 'string' ? { detail: meta.summary } : {}),
@@ -220,7 +230,8 @@ export class CoreHttpAdapter {
             node: n.id,
             transport: 'local',
             state,
-          }, terms, filters);
+            lastSeenAt,
+          }, terms, filters, now);
           if (!match.matched) continue;
           hostTotal += 1;
           results.push({
