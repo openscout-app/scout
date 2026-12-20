@@ -56,7 +56,7 @@ import {
 } from "./sandbox/index.js";
 import type { AgentNotificationView, DurableCheckbackMetadata, SandboxReceipt, TrustedPeerRecord } from "@openscout/protocol";
 import type { PostAuthorNamer } from "./broker-posts-http.js";
-import { queryFeedWork } from "./feed-work.js";
+import { queryFeedWorkFromSpine } from "./feed-work.js";
 import { configuredOperatorActorIds } from "./conversations/legacy-ids.js";
 import { openControlPlaneSqliteDatabase, type ControlPlaneSqliteDatabase } from "./sqlite-adapter.js";
 import { shapeAttentionContext } from "@openscout/agent-sessions";
@@ -5231,16 +5231,16 @@ function createPostAuthorNamer(): PostAuthorNamer {
 }
 const postAuthorName: PostAuthorNamer = (input) => createPostAuthorNamer()(input);
 
-// The feed's read of work items, on its own read-only connection so a long
-// read never holds the projection's writer. Opened on first use; a database
-// not written yet is opened on the next read.
+// The feed's read of work items, joining aux work items (`control-plane.sqlite`)
+// with core entities (`spine.sqlite`) on a dedicated read-only connection so a
+// long read never holds the projection's writer.
 let feedWorkDb: ControlPlaneSqliteDatabase | null = null;
-function readFeedWork(read: Parameters<typeof queryFeedWork>[1]) {
+function readFeedWork(read: Parameters<typeof queryFeedWorkFromSpine>[2]) {
   if (!feedWorkDb) {
     feedWorkDb = openControlPlaneSqliteDatabase(dbPath, { readonly: true, create: false });
     feedWorkDb.exec("PRAGMA busy_timeout = 2500;");
   }
-  return queryFeedWork(feedWorkDb, read, configuredOperatorActorIds());
+  return queryFeedWorkFromSpine(feedWorkDb, spineBridge.kernel.reader, read, configuredOperatorActorIds());
 }
 
 const postStore = new BrokerPostStore(join(supportDirectory, "posts"), nodeId);
