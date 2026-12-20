@@ -1,11 +1,12 @@
 import { describe, expect, test } from "bun:test";
 import { SessionRegistryError } from "@openscout/agent-sessions";
 
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import type { Bridge } from "./bridge.ts";
+import { readTranscriptReplay, REPLAY_BYTES } from "../../../mobile/transcript-page.ts";
 import { bridgeRouter } from "./router.ts";
 import { revokeArtifactPresentation } from "./artifact-presentation.ts";
 
@@ -427,4 +428,60 @@ test("mobile endpoints advertise web/voice only when apps explicitly provide the
     restoreEnvironment("SCOUT_RTC_PORT", before.voice);
     rmSync(root, {recursive:true, force:true});
   }
+});
+
+describe("pairing transcript pages", () => {
+  const message = (content: string) => JSON.stringify({ type: "user", message: { content } });
+
+  test("keeps nonblank cursors and step ids across chunk boundaries, filters and appends", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "scout-transcript-"));
+    try {
+      const path = join(dir, "session.jsonl");
+      const history = createCaller(createBridgeStub().bridge).history;
+      const first = message("first");
+      const tool = JSON.stringify({ type: "user", message: { content: [
+        { type: "tool_result", content: "🌊".repeat(80_000) },
+      ] } });
+      const last = message("last 🦦");
+      writeFileSync(path, [first, "", " \t\r", tool, "invalid", last].join("\n"));
+      expect(await history.read({ path })).toEqual({ path, lineCount: 4, lines: [first, tool, "invalid", last] });
+      const steps = await history.read({ path, steps: true, limit: 2 });
+      expect(steps).toMatchObject({ lineCount: 4, start: 1, hasOlder: true });
+      expect(steps.lines.map(line => JSON.parse(line)._line)).toEqual([1, 3]);
+      expect(steps.lines[0]!.length).toBeLessThan(2_000);
+      expect(await history.read({ path, messages: true, limit: 1 })).toMatchObject({
+        lines: [last], start: 3, hasOlder: true,
+      });
+      expect(await history.read({ path, messages: true, before: 3, limit: 1 })).toMatchObject({
+        lines: [first], start: 0, hasOlder: false,
+      });
+      appendFileSync(path, "\n" + message("added") + "\n");
+      expect(await history.read({ path, limit: 1 })).toMatchObject({ lineCount: 5, start: 4, lines: [message("added")] });
+      expect(await history.read({ path, before: 0 })).toMatchObject({ lines: [], start: 0, hasOlder: false });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("bounds oversized records and replay while preserving access to earlier messages", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "scout-transcript-"));
+    try {
+      const path = join(dir, "session.jsonl");
+      const history = createCaller(createBridgeStub().bridge).history;
+      const first = message("before attachment");
+      const last = message("after attachment");
+      writeFileSync(path, first + "\n" + "x".repeat(REPLAY_BYTES + 1) + "\n" + last);
+      expect(await history.read({ path, limit: 3 })).toMatchObject({
+        lineCount: 3, lines: [first, last], skippedOversize: 1, start: 0, hasOlder: false,
+      });
+      expect(readTranscriptReplay(path, "recent")).toBe(last);
+      await expect(history.snapshot({ path, adapterType: "claude-code" })).rejects.toThrow("history.read");
+      const large = message("x".repeat(2 * 1024 * 1024));
+      writeFileSync(path, [first, large, large].join("\n"));
+      expect(await history.read({ path, limit: 3 })).toMatchObject({ start: 2, hasOlder: true });
+      expect(await history.read({ path, before: 2 })).toMatchObject({ lines: [first, large], hasOlder: false });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

@@ -13,7 +13,8 @@ import { createCredentialBinding } from "./credential-binding.ts";
 //   Outbound (bridge -> phone): Pairing events + JSON-RPC responses (wrapped as { seq, event })
 
 import { log } from "./log.ts";
-import { readdirSync, readFileSync, realpathSync, statSync } from "fs";
+import { readTranscriptPage } from "../../../mobile/transcript-page.ts";
+import { readdirSync, realpathSync, statSync } from "fs";
 import { basename, isAbsolute, join, relative, resolve } from "path";
 import { homedir } from "os";
 import {
@@ -1070,11 +1071,8 @@ async function handleRPCInner(
         }
 
         try {
-          const content = readFileSync(p.path, "utf-8");
-          const lines = content.split("\n").filter((l) => l.trim().length > 0);
-          // Return raw lines (phone parses them) — limit to last 500 lines for large files
-          const trimmed = lines.length > 500 ? lines.slice(-500) : lines;
-          return { id: req.id, result: { path: p.path, lineCount: lines.length, lines: trimmed } };
+          const { lineCount, lines } = readTranscriptPage(p.path, { limit: 500 });
+          return { id: req.id, result: { path: p.path, lineCount, lines } };
         } catch (err: any) {
           return { id: req.id, error: { code: -32000, message: `Cannot read file: ${err.message}` } };
         }
