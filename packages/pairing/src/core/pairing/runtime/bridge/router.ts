@@ -60,6 +60,15 @@ import type { TailEvent } from "@openscout/runtime/harnesses";
 import { log } from "./log.ts";
 import { bridgeWebRequest } from "./web-request.ts";
 import { BRIDGE_WEB_STREAMS, bridgeEventStream, bridgeRuntimeStream } from "./web-stream.ts";
+import {
+  MAX_SWITCHBOARD_AUDIO_BASE64_BYTES,
+  connectSwitchboardBridge,
+  disconnectSwitchboardBridge,
+  readSwitchboardBridgeState,
+  sendSwitchboardBridgeAudio,
+  sendSwitchboardBridgeCommand,
+  streamSwitchboardBridge,
+} from "./voice-switchboard.ts";
 import { resolveConfig } from "./config.ts";
 import { readPairingRuntimeSnapshot } from "../runtime-state.ts";
 import type { Bridge } from "./bridge.ts";
@@ -2100,6 +2109,53 @@ const mobileRouter = t.router({
     )
     .mutation(async ({ input, ctx }) => {
       return await runMobileRemoteDictate(input, { deviceId: ctx.deviceId, admit: ctx.admitRemote });
+    }),
+
+  // -- Voice Switchboard (native full-duplex headset relay over the bridge) --
+  switchboardState: protectedMobileProcedure
+    .input(z.object({ callId: z.string().max(128).optional() }).optional())
+    .query(async ({ input }) => {
+      return await readSwitchboardBridgeState(input?.callId);
+    }),
+
+  switchboardConnect: protectedMobileProcedure
+    .input(z.object({ callId: z.string().max(128).optional() }).optional())
+    .mutation(async ({ input }) => {
+      return await connectSwitchboardBridge(input?.callId);
+    }),
+
+  switchboardDisconnect: protectedMobileProcedure
+    .input(z.object({ callId: z.string().max(128).optional() }).optional())
+    .mutation(async ({ input }) => {
+      return await disconnectSwitchboardBridge(input?.callId);
+    }),
+
+  switchboardCommand: protectedMobileProcedure
+    .input(
+      z.object({
+        callId: z.string().max(128).optional(),
+        event: z.record(z.string(), z.unknown()),
+      }),
+    )
+    .mutation(async ({ input }) => {
+      return await sendSwitchboardBridgeCommand(input);
+    }),
+
+  switchboardAudio: protectedMobileProcedure
+    .input(
+      z.object({
+        callId: z.string().max(128).optional(),
+        pcmBase64: z.string().min(1).max(MAX_SWITCHBOARD_AUDIO_BASE64_BYTES),
+      }),
+    )
+    .mutation(async ({ input }) => {
+      return await sendSwitchboardBridgeAudio(input);
+    }),
+
+  switchboardStream: protectedMobileProcedure
+    .input(z.object({ callId: z.string().max(128).optional() }).optional())
+    .subscription(async function* ({ input, signal }) {
+      yield* streamSwitchboardBridge(input?.callId, signal);
     }),
 });
 
