@@ -809,3 +809,20 @@ test('invocation lookups carry a flight output once, at the top level',async()=>
   const empty:any=await f.adapter.call('flight_get',{flightId:'f'});
   expect(empty.output).toBe('');expect(empty.flight.output).toBe('');
 });
+
+test('search returns typed agent and host hits with matchedOn and honest scope coverage', async () => {
+  const f = fixture();
+  f.snap.actors['a1'] = { id: 'a1', kind: 'agent', handle: 'talkie', displayName: 'Talkie', selector: '@talkie', metadata: { harness: 'claude', project: 'talkie' } };
+  f.snap.endpoints['ep1'] = { id: 'ep1', agentId: 'a1', state: 'active' };
+  f.snap.nodes['n1'] = { id: 'air-local', name: 'air.local', capabilities: ['tasks'] };
+
+  const res: any = await f.adapter.call('search', { scope: ['agent', 'host'], query: 'talkie' });
+  expect(res.scopes).toEqual(['agents', 'hosts']);
+  expect(res.results.length).toBe(1);
+  expect(res.results[0]).toMatchObject({ kind: 'agent', handle: 'talkie', address: '@talkie', source: 'host', state: 'active' });
+  expect(res.results[0].matchedOn).toContain('handle');
+  expect(res.coverage.scopes).toEqual({ agents: 'checked', sessions: 'not_requested', hosts: 'checked', rooms: 'not_requested' });
+
+  const hostRes: any = await f.adapter.call('search', { scope: 'hosts', query: 'air' });
+  expect(hostRes.results.map((r: any) => r.id)).toEqual(['air-local']);
+});

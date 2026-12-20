@@ -152,6 +152,7 @@ export const SCOUT_READ_ONLY_TOOLS = [
   "hub_status",
   "hub_hooks_preview",
   "whoami",
+  "search",
   "host_list",
   "agent_search",
   "agent_resolve",

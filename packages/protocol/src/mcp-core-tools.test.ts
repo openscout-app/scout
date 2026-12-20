@@ -13,7 +13,7 @@ describe("computeCoreToolCatalogDigest", () => {
     const expected = createHash("sha256").update(canonical).digest("hex").slice(0, 16);
     const actual = computeCoreToolCatalogDigest();
     expect(actual).toBe(expected);
-    expect(actual).toBe("3c11c5e87382a461");
+    expect(actual).toBe("31783d595aa846f7");
   });
 
   test("is order-invariant across catalog permutations", () => {

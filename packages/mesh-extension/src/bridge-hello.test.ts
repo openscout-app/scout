@@ -9,7 +9,7 @@ describe("bridge_hello handshake and upgrade query params", () => {
     const url = new URL(
       resolveBridgeWebSocketUrl("https://mcp.openscout.app/v1/mcp?access_token=secret", {
         cliVersion: "0.10.2",
-        catalogDigest: "3c11c5e87382a461",
+        catalogDigest: "31783d595aa846f7",
         toolCount: 24,
       }),
     );
@@ -17,7 +17,7 @@ describe("bridge_hello handshake and upgrade query params", () => {
     expect(url.pathname).toBe("/v1/mcp/bridge");
     expect(url.searchParams.get("access_token")).toBeNull();
     expect(url.searchParams.get("cliVersion")).toBe("0.10.2");
-    expect(url.searchParams.get("catalogDigest")).toBe("3c11c5e87382a461");
+    expect(url.searchParams.get("catalogDigest")).toBe("31783d595aa846f7");
     expect(url.searchParams.get("toolCount")).toBe("24");
   });
 
@@ -61,7 +61,7 @@ describe("bridge_hello handshake and upgrade query params", () => {
       await Bun.sleep(20);
       const parsedUrl = new URL(capturedUrl);
       expect(parsedUrl.searchParams.get("cliVersion")).toBe("0.10.2");
-      expect(parsedUrl.searchParams.get("catalogDigest")).toBe("3c11c5e87382a461");
+      expect(parsedUrl.searchParams.get("catalogDigest")).toBe("31783d595aa846f7");
       expect(parsedUrl.searchParams.get("toolCount")).toBe(String(SCOUT_MCP_CORE_TOOL_NAMES.length));
 
       expect(sent[0]).toEqual({
@@ -72,7 +72,7 @@ describe("bridge_hello handshake and upgrade query params", () => {
         catalogDigest: computeCoreToolCatalogDigest(),
         toolCount: SCOUT_MCP_CORE_TOOL_NAMES.length,
       });
-      expect(sent[0]?.catalogDigest).toBe("3c11c5e87382a461");
+      expect(sent[0]?.catalogDigest).toBe("31783d595aa846f7");
     } finally {
       await handle?.close();
       globalThis.WebSocket = original;

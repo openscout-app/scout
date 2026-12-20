@@ -18,7 +18,7 @@ import {
 import { isRemoteA2AUrl } from "../lib/core/a2a/outbound.ts";
 import { claimedSessionHarness, claimedSessionId, directoryAgentSenderId, isOperatorSenderId } from "../lib/core/broker/sender.js";
 import { createHash, randomUUID } from "node:crypto";
-import { CHECKPOINT_SHOW_MEDIA_TYPE, parseRosterAddress, projectFlightBriefSummary, REPLY_POINTS_CAPABILITY, REPLY_POINT_LIMITS, REPLY_POINT_STANCES, resolveRuntimeProfileFromTo, validateTaskAsk, validateTaskReply, WORK_PLAN_MODES, type AgentRosterTag, type ScoutTaskReply, type WorkPlanSpec, type WorkRunSummary, type WorkStartResponse } from "@openscout/protocol";
+import { CHECKPOINT_SHOW_MEDIA_TYPE, extractScoutSearchFilters, matchAndScoreSearchCandidate, normalizeScoutSearchScopes, normalizeScoutSearchTerms, parseRosterAddress, projectFlightBriefSummary, REPLY_POINTS_CAPABILITY, REPLY_POINT_LIMITS, REPLY_POINT_STANCES, resolveRuntimeProfileFromTo, SCOUT_ASSISTANT_WAKE_MODES, SCOUT_SEARCH_STATES, SCOUT_SEARCH_TRANSPORTS, sortScoutSearchResults, validateTaskAsk, validateTaskReply, WORK_PLAN_MODES, type AgentRosterTag, type ScoutSearchResultItem, type ScoutSearchScope, type ScoutSearchScopeStatus, type ScoutTaskReply, type WorkPlanSpec, type WorkRunSummary, type WorkStartResponse } from "@openscout/protocol";
 import { execSystemFile } from "@openscout/runtime/setup";
 import { isLoopbackProofOrigin, requestScoutBrokerJson, ScoutBrokerHttpError, type BrokerBriefPayload } from "@openscout/runtime/client";
 import { resolveBrokerSocketPathForBaseUrl } from "@openscout/runtime/daemon";
@@ -6535,6 +6535,277 @@ export function createScoutMcpServer(options: {
       structuredContent,
     };
   }
+
+  const stringOrStringArraySchema = z.union([z.string(), z.array(z.string())]);
+  const searchFilterFields = {
+    product: stringOrStringArraySchema.optional(),
+    tags: stringOrStringArraySchema.optional(),
+    capabilities: stringOrStringArraySchema.optional(),
+    wake: z.enum(SCOUT_ASSISTANT_WAKE_MODES).optional(),
+    transport: z.enum(SCOUT_SEARCH_TRANSPORTS).optional(),
+    harness: z.string().optional(),
+    node: z.string().optional(),
+    project: z.string().optional(),
+    state: z.enum(SCOUT_SEARCH_STATES).optional(),
+    since: z.string().optional(),
+  };
+  const unifiedSearchInputSchema = z.object({
+    scope: stringOrStringArraySchema
+      .describe("Scopes to search: agents, sessions, hosts, rooms, all, or an array. Omit for the default scopes.")
+      .optional(),
+    query: stringOrStringArraySchema
+      .describe("Search query string or array of terms matched against handles, names, self-declared product/summary/tags, harnesses, hosts, and projects.")
+      .optional(),
+    filters: z.object(searchFilterFields).strict().optional(),
+    ...searchFilterFields,
+    currentDirectory: z.string().optional(),
+    limit: z.number().int().min(1).max(50).optional(),
+  });
+
+  server.registerTool(
+    "search",
+    {
+      title: "Search Scout",
+      description:
+        "Search Scout across agents, hosts, sessions, and rooms using a string or array query and optional filters (product, tags, capabilities, wake, transport, harness, node, project, state). Omit scope to search the default scopes for this connection. Each hit includes its exact routable address, matchedOn fields, and self-declared profile when available.",
+      inputSchema: unifiedSearchInputSchema,
+      annotations: {
+        readOnlyHint: true,
+        idempotentHint: true,
+        destructiveHint: false,
+        openWorldHint: false,
+      },
+      _meta: createToolUiMeta(),
+    },
+    async (input) => {
+      const resolvedCurrentDirectory = resolveToolCurrentDirectory(
+        input.currentDirectory,
+        options.defaultCurrentDirectory,
+      );
+      const scopes = normalizeScoutSearchScopes(input.scope, ["agents", "hosts"]);
+      const scopeSet = new Set<ScoutSearchScope>(scopes);
+      const terms = normalizeScoutSearchTerms(input.query);
+      const filters = extractScoutSearchFilters(input as Record<string, unknown>);
+      const limit = Math.max(1, Math.min(50, input.limit ?? 10));
+      const scopeStatus: Record<ScoutSearchScope, ScoutSearchScopeStatus> = {
+        agents: scopeSet.has("agents") ? "checked" : "not_requested",
+        sessions: scopeSet.has("sessions") ? "unavailable" : "not_requested",
+        hosts: scopeSet.has("hosts") ? "checked" : "not_requested",
+        rooms: scopeSet.has("rooms") ? "unavailable" : "not_requested",
+      };
+      const results: ScoutSearchResultItem[] = [];
+      const totalByScope: Partial<Record<ScoutSearchScope, number>> = {};
+
+      const hasStructuredFilter = Boolean(
+        filters.product.length || filters.tags.length || filters.capabilities.length
+        || filters.wake || filters.transport || filters.harness || filters.node
+        || filters.project || (filters.state && filters.state !== "any"),
+      );
+
+      const loadAgentsPromise = scopeSet.has("agents")
+        ? deps.searchAgents({
+            brokerUrl: deps.resolveBrokerUrl(),
+            query: terms.length === 1 && !hasStructuredFilter ? terms[0] : undefined,
+            currentDirectory: resolvedCurrentDirectory,
+            limit: 50,
+          }).catch(() => {
+            scopeStatus.agents = "error";
+            return [] as ScoutMcpAgentCandidate[];
+          })
+        : Promise.resolve([] as ScoutMcpAgentCandidate[]);
+
+      const loadHostsPromise = scopeSet.has("hosts")
+        ? (deps.loadMeshOverview
+            ? deps.loadMeshOverview(filters.node || undefined, { skipStale: true })
+            : loadScoutMeshOverview(filters.node ? { machine: filters.node, skipStale: true } : {}))
+            .catch(() => {
+              scopeStatus.hosts = "error";
+              return null as ScoutMeshOverview | null;
+            })
+        : Promise.resolve(null as ScoutMeshOverview | null);
+
+      const loadSessionsPromise = scopeSet.has("sessions")
+        ? requestScoutBrokerJson<{ sessions?: Array<Record<string, unknown>> }>(
+            deps.resolveBrokerUrl(),
+            "/v1/sessions",
+            { method: "GET" },
+          )
+            .then((payload) => {
+              scopeStatus.sessions = "checked";
+              return Array.isArray(payload?.sessions) ? payload.sessions : [];
+            })
+            .catch(() => {
+              scopeStatus.sessions = "unavailable";
+              return [] as Array<Record<string, unknown>>;
+            })
+        : Promise.resolve([] as Array<Record<string, unknown>>);
+
+      const [candidates, overview, sessions] = await Promise.all([
+        loadAgentsPromise,
+        loadHostsPromise,
+        loadSessionsPromise,
+      ]);
+
+      if (scopeSet.has("agents") && scopeStatus.agents === "checked") {
+        let agentTotal = 0;
+        for (const candidate of candidates) {
+          const rawState = String(candidate.state ?? "unknown").toLowerCase();
+          const state: ScoutSearchResultItem["state"] =
+            rawState === "working" ? "working"
+              : rawState === "active" || rawState === "available" ? "active"
+                : rawState === "idle" ? "idle"
+                  : rawState === "offline" ? "offline"
+                    : "unknown";
+          const match = matchAndScoreSearchCandidate({
+            id: candidate.agentId,
+            handle: candidate.handle,
+            displayName: candidate.displayName,
+            selector: candidate.selector,
+            node: candidate.node,
+            harness: candidate.harness,
+            model: candidate.model,
+            project: candidate.projectRoot,
+            transport: candidate.transport ?? "local",
+            state,
+          }, terms, filters);
+          if (!match.matched) continue;
+          agentTotal += 1;
+          results.push({
+            kind: "agent",
+            id: candidate.agentId,
+            source: "host",
+            address: candidate.selector || candidate.label || `@${candidate.handle}`,
+            displayName: candidate.displayName,
+            handle: candidate.handle,
+            selector: candidate.selector,
+            state,
+            routable: candidate.routable,
+            node: candidate.node,
+            harness: candidate.harness,
+            model: candidate.model,
+            project: candidate.projectRoot,
+            transport: candidate.transport ?? "local",
+            matchedOn: match.matchedOn,
+            score: match.score,
+          });
+        }
+        totalByScope.agents = agentTotal;
+      }
+
+      if (scopeSet.has("hosts") && overview && scopeStatus.hosts === "checked") {
+        let hostTotal = 0;
+        for (const machine of overview.machines) {
+          const answering = machine.reach === "answering";
+          const projectPaths = answering
+            ? (machine.projects?.items ?? []).map((item) => item.root || item.name).filter(Boolean)
+            : [];
+          const state: ScoutSearchResultItem["state"] = answering
+            ? (machine.activity.working > 0 ? "working" : "active")
+            : "offline";
+          const match = matchAndScoreSearchCandidate({
+            id: machine.nodeId,
+            handle: machine.host,
+            displayName: machine.nodeName || machine.host,
+            node: machine.host,
+            transport: "local",
+            state,
+            projects: projectPaths,
+            detail: answering ? machine.startWork : undefined,
+          }, terms, filters);
+          if (!match.matched) continue;
+          hostTotal += 1;
+          results.push({
+            kind: "host",
+            id: machine.nodeId,
+            source: "mesh",
+            address: machine.host,
+            displayName: machine.nodeName || machine.host,
+            state,
+            routable: answering,
+            node: machine.nodeId,
+            matchedOn: match.matchedOn,
+            score: match.score,
+            ...(projectPaths.length > 0 ? { projects: projectPaths.slice(0, 12) } : {}),
+            ...(answering ? { detail: machine.startWork } : {}),
+          });
+        }
+        totalByScope.hosts = hostTotal;
+      }
+
+      if (scopeSet.has("sessions") && scopeStatus.sessions === "checked") {
+        let sessionTotal = 0;
+        for (const session of sessions) {
+          const sessionId = String(session.id ?? session.sessionId ?? session.nativeSessionId ?? "").trim();
+          if (!sessionId) continue;
+          const rawState = String(session.state ?? session.activityState ?? "unknown").toLowerCase();
+          const state: ScoutSearchResultItem["state"] =
+            rawState === "working" || rawState === "running" ? "working"
+              : rawState === "active" ? "active"
+                : rawState === "idle" ? "idle"
+                  : rawState === "offline" || rawState === "stopped" ? "offline"
+                    : "unknown";
+          const title = String(session.title ?? session.headline ?? session.name ?? sessionId);
+          const harness = typeof session.harness === "string" ? session.harness : null;
+          const project = typeof session.projectRoot === "string"
+            ? session.projectRoot
+            : (typeof session.project === "string" ? session.project : null);
+          const node = typeof session.nodeId === "string" ? session.nodeId : null;
+          const lastSeenAt = typeof session.updatedAt === "number"
+            ? new Date(session.updatedAt).toISOString()
+            : (typeof session.updatedAt === "string" ? session.updatedAt : null);
+          const match = matchAndScoreSearchCandidate({
+            id: sessionId,
+            handle: sessionId,
+            displayName: title,
+            node,
+            harness,
+            project,
+            transport: "local",
+            state,
+            detail: typeof session.headline === "string" ? session.headline : null,
+          }, terms, filters);
+          if (!match.matched) continue;
+          sessionTotal += 1;
+          results.push({
+            kind: "session",
+            id: sessionId,
+            source: "host",
+            address: sessionId,
+            displayName: title,
+            state,
+            routable: state !== "offline",
+            node,
+            harness,
+            project,
+            lastSeenAt,
+            matchedOn: match.matchedOn,
+            score: match.score,
+            ...(typeof session.headline === "string" ? { detail: session.headline } : {}),
+          });
+        }
+        totalByScope.sessions = sessionTotal;
+      }
+
+      const sorted = sortScoutSearchResults(results);
+      const sliced = sorted.slice(0, limit);
+      const structuredContent = {
+        currentDirectory: resolvedCurrentDirectory,
+        query: terms,
+        scopes,
+        results: sliced,
+        coverage: {
+          scopes: scopeStatus,
+          host: scopeStatus.agents === "error" && scopeStatus.hosts === "error" ? "unverified" : "checked",
+          truncated: sorted.length > sliced.length,
+          totalByScope,
+        },
+      };
+      return {
+        content: createTextContent(structuredContent),
+        structuredContent,
+      };
+    },
+  );
 
   server.registerTool(
     "agent_search",

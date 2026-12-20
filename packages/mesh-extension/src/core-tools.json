@@ -585,6 +585,69 @@
     }
   },
   {
+    "name": "search",
+    "title": "Search Scout",
+    "description": "Search Scout across agents, hosts, sessions, and rooms using a string or array query and optional filters (product, tags, capabilities, wake, transport, harness, node, project, state). Omit scope to search the default scopes for this connection. Each hit includes its exact routable address, matchedOn fields, and self-declared profile when available.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "scope": {
+          "anyOf": [
+            { "type": "string" },
+            { "type": "array", "items": { "type": "string" } }
+          ],
+          "description": "Scopes to search: agents, sessions, hosts, rooms, all, or an array. Omit for the default scopes."
+        },
+        "query": {
+          "anyOf": [
+            { "type": "string" },
+            { "type": "array", "items": { "type": "string" } }
+          ],
+          "description": "Search query string or array of terms matched against handles, names, self-declared product/summary/tags, harnesses, hosts, and projects."
+        },
+        "filters": {
+          "type": "object",
+          "properties": {
+            "product": { "anyOf": [{ "type": "string" }, { "type": "array", "items": { "type": "string" } }] },
+            "tags": { "anyOf": [{ "type": "string" }, { "type": "array", "items": { "type": "string" } }] },
+            "capabilities": { "anyOf": [{ "type": "string" }, { "type": "array", "items": { "type": "string" } }] },
+            "wake": { "type": "string", "enum": ["webhook", "poll", "interactive_only"] },
+            "transport": { "type": "string", "enum": ["hosted", "direct", "local"] },
+            "harness": { "type": "string" },
+            "node": { "type": "string" },
+            "project": { "type": "string" },
+            "state": { "type": "string", "enum": ["active", "working", "idle", "offline", "any"] },
+            "since": { "type": "string" }
+          },
+          "additionalProperties": false
+        },
+        "product": { "anyOf": [{ "type": "string" }, { "type": "array", "items": { "type": "string" } }] },
+        "tags": { "anyOf": [{ "type": "string" }, { "type": "array", "items": { "type": "string" } }] },
+        "capabilities": { "anyOf": [{ "type": "string" }, { "type": "array", "items": { "type": "string" } }] },
+        "wake": { "type": "string", "enum": ["webhook", "poll", "interactive_only"] },
+        "transport": { "type": "string", "enum": ["hosted", "direct", "local"] },
+        "harness": { "type": "string" },
+        "node": { "type": "string" },
+        "project": { "type": "string" },
+        "state": { "type": "string", "enum": ["active", "working", "idle", "offline", "any"] },
+        "since": { "type": "string" },
+        "currentDirectory": { "type": "string" },
+        "limit": { "type": "integer", "minimum": 1, "maximum": 50 }
+      },
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    },
+    "execution": {
+      "taskSupport": "forbidden"
+    }
+  },
+  {
     "name": "agent_search",
     "title": "Search Scout Agents",
     "description": "Search the live Scout broker and discovered agent inventory for routing candidates. Use this when the target is unknown or ambiguous, not as a required preflight for every send. When the query names a machine (e.g. build-host), the result also says whether that machine answers, its projects, and the `ask` with `on` that starts fresh work there; offline agent cards do not mean the machine is down.",
