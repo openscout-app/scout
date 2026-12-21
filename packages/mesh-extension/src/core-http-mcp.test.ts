@@ -820,7 +820,7 @@ test('search returns typed agent and host hits with matchedOn and honest scope c
   const res: any = await f.adapter.call('search', { scope: ['agent', 'host'], query: 'talkie' });
   expect(res.scopes).toEqual(['agents', 'hosts']);
   expect(res.results.length).toBe(1);
-  expect(res.results[0]).toMatchObject({ kind: 'agent', handle: 'talkie', address: '@talkie', source: 'host', state: 'active' });
+  expect(res.results[0]).toMatchObject({ kind: 'agent', handle: 'talkie', address: 'id:a1', source: 'host', state: 'active' });
   expect(res.results[0].matchedOn).toContain('handle');
   expect(res.coverage.scopes).toEqual({ agents: 'checked', sessions: 'not_requested', hosts: 'checked', rooms: 'not_requested' });
 

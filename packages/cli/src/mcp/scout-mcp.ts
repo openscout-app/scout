@@ -6741,7 +6741,9 @@ export function createScoutMcpServer(options: {
             kind: "agent",
             id: candidate.agentId,
             source: "host",
-            address: candidate.selector || candidate.label || `@${candidate.handle}`,
+            address: isRemote
+              ? `id:${candidate.agentId}`
+              : (candidate.selector || candidate.label || `@${candidate.handle}`),
             displayName: candidate.displayName,
             handle: candidate.handle,
             selector: candidate.selector,
@@ -7085,7 +7087,7 @@ export function createScoutMcpServer(options: {
           .string()
           .min(1)
           .optional()
-          .describe("Mesh machine name, e.g. build-host (requires `projectPath` on that host; list via `host_list`)."),
+          .describe("Mesh machine name, e.g. build-host (requires `projectPath` on that host; list via `search({ scope: \"hosts\" })`)."),
         aliasProject: z.string().optional().describe("Project root for `to=alias:<name>`."),
         aliasHost: z.string().optional().describe("Authority node for `to=alias:<name>`."),
         body: z.string().min(1).optional().describe("Inline prompt text (omit when passing promptFile)."),

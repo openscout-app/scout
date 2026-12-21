@@ -259,11 +259,12 @@ export class CoreHttpAdapter {
           }, terms, filters, now);
           if (!match.matched) continue;
           agentTotal += 1;
+          const agentId = String(agent.id ?? handle);
           results.push({
             kind: 'agent',
-            id: String(agent.id ?? handle),
+            id: agentId,
             source: 'host',
-            address: selector ?? (handle ? `@${handle}` : null),
+            address: agentId ? `id:${agentId}` : (selector ?? (handle ? `@${handle}` : null)),
             displayName: typeof agent.displayName === 'string' ? agent.displayName : handle,
             handle,
             selector,
