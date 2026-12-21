@@ -106,7 +106,7 @@ export interface ScoutTrackerProbeResult {
   notFound?: boolean;
 }
 
-export type ScoutTrackerWakeOn = "on_failure" | "on_success" | "always";
+export type ScoutTrackerWakeOn = "on_failure" | "on_success" | "always" | "defer_success";
 
 export interface ScoutTrackerCallback {
   /** Publish a durable Feed post when the tracker settles. Defaults to true. */
@@ -140,6 +140,8 @@ export interface DurableTrackerMetadata extends DurableCheckbackMetadata {
   firedStateKey?: string;
   postId?: ScoutId;
   wakeInvocationId?: ScoutId;
+  /** Invocation that carried this success as a pointer on a later tracker wake. */
+  receiptInvocationId?: ScoutId;
   wakeError?: string;
 }
 

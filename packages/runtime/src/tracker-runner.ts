@@ -153,6 +153,8 @@ export function formatTrackerWakePrompt(input: {
 export class TrackerRunner {
   private timer: unknown;
   private stopped = true;
+  // Concurrent checks must not attach the same receipt while a wake is pending.
+  private readonly reservedReceipts = new Set<string>();
   private readonly inFlight = new Set<string>();
   private readonly now: () => number;
   private readonly setTimer: (run: () => void, ms: number) => unknown;
@@ -193,6 +195,9 @@ export class TrackerRunner {
   }
 
   async create(input: TrackerCreateInput): Promise<DurableAction> {
+    if (input.callback?.wakeOn === "defer_success" && !input.callback.wakeAgent?.trim()) {
+      throw new TrackerError("deferred_receipts_require_wake_agent");
+    }
     const probeError = validateTrackerProbe(input.probe);
     if (probeError) throw new TrackerError(probeError);
 
@@ -311,6 +316,7 @@ export class TrackerRunner {
   }
 
   private async check(actionId: string): Promise<void> {
+    const receipts: string[] = [];
     this.inFlight.add(actionId);
     try {
       const startedAt = this.now();
@@ -395,7 +401,8 @@ export class TrackerRunner {
               this.deps.log?.(`[openscout-runtime] tracker ${leased.id} post failed: ${error instanceof Error ? error.message : String(error)}`);
             }
           }
-          if (callback?.notifyDesk !== false && this.deps.desk) {
+          const deferred = callback?.wakeOn === "defer_success" && outcome === "succeeded";
+          if (!deferred && callback?.notifyDesk !== false && this.deps.desk) {
             const isBad = outcome === "failed" || outcome === "timed_out";
             try {
               await this.deps.desk.callout({
@@ -422,7 +429,17 @@ export class TrackerRunner {
             }
           }
           if (shouldWakeTrackerAgent(callback, outcome) && this.deps.wake) {
-            const prompt = formatTrackerWakePrompt({
+            for (const item of this.list().reverse()) {
+              if (item.state !== "completed" || this.reservedReceipts.has(item.id)) continue;
+              const prior = metadataOf(item);
+              if (prior.callback?.wakeOn !== "defer_success" || prior.receiptInvocationId
+                || prior.callback.wakeAgent !== callback?.wakeAgent || prior.ownerId !== meta.ownerId
+                || prior.currentDirectory !== meta.currentDirectory || prior.lastCheck?.state !== "succeeded") continue;
+              receipts.push(item.id);
+              this.reservedReceipts.add(item.id);
+              if (receipts.length === 10) break;
+            }
+            let prompt = formatTrackerWakePrompt({
               trackerId: leased.id,
               title: meta.title ?? leased.id,
               outcome,
@@ -430,6 +447,7 @@ export class TrackerRunner {
               url,
             });
             try {
+              if (receipts.length) prompt += `\nEarlier successful trackers (no action required): ${receipts.join(", ")}.`;
               const wakeRes = await this.deps.wake({
                 tracker: leased,
                 targetAgent: callback!.wakeAgent!,
@@ -483,6 +501,16 @@ export class TrackerRunner {
           },
         };
         const entries: BrokerJournalEntry[] = [{ kind: "durable.action.record", action: next }];
+        // Record the handoff with the settling action. A failed wake leaves receipts available.
+        if (wakeInvocationId) {
+          for (const id of receipts) {
+            const prior = this.get(id);
+            if (!prior || prior.state !== "completed" || metadataOf(prior).receiptInvocationId) continue;
+            entries.push({ kind: "durable.action.record", action: {
+              ...prior, metadata: { ...metadataOf(prior), receiptInvocationId: wakeInvocationId },
+            } });
+          }
+        }
         if (outcome !== "pending") {
           const attempt: DurableAttempt = {
             id: `${actionId}:settled:${checkNumber}`,
@@ -508,6 +536,7 @@ export class TrackerRunner {
     } catch (error) {
       this.deps.log?.(`[openscout-runtime] tracker ${actionId} check failed: ${error instanceof Error ? error.message : String(error)}`);
     } finally {
+      for (const id of receipts) this.reservedReceipts.delete(id);
       this.inFlight.delete(actionId);
       this.arm();
     }
