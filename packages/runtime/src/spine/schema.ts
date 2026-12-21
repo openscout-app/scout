@@ -367,6 +367,10 @@ CREATE INDEX IF NOT EXISTS work_dependants ON work_edge(target_id,kind,source_id
 CREATE TABLE IF NOT EXISTS peer_enrollment (
   peer_node_id TEXT PRIMARY KEY, enrollment_token INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS adapter_handoff (
+  origin_node_id TEXT NOT NULL, cursor TEXT NOT NULL,
+  PRIMARY KEY(origin_node_id,cursor)
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS adapter_cursor (
   origin_node_id TEXT NOT NULL, scope TEXT NOT NULL, cursor TEXT NOT NULL, updated_at INTEGER NOT NULL,
   PRIMARY KEY(origin_node_id,scope)
@@ -493,14 +497,33 @@ export function initializeSpineSchema(
     if (!metaCols.some(c => c.name === "visibility_epoch")) {
       db.exec("ALTER TABLE store_meta ADD COLUMN visibility_epoch INTEGER NOT NULL DEFAULT 0");
     }
+    // Virtual columns also index rows written before this preview upgrade.
+    for (const [table, column, field] of [
+      ["work", "project_id", "projectId"], ["peer_mirror", "work_id", "workId"],
+    ] as const) {
+      const columns = db.query<{ name: string }>(`PRAGMA table_xinfo(${table})`).all();
+      if (!columns.some(c => c.name === column)) {
+        db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} TEXT GENERATED ALWAYS AS (json_extract(data_json,'$.${field}')) VIRTUAL`);
+      }
+    }
+    db.exec(`CREATE INDEX IF NOT EXISTS work_project ON work(project_id,updated_at DESC,id DESC) WHERE project_id IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_peer_mirror_work ON peer_mirror(work_id,created_at DESC,origin_node_id,id,coll) WHERE work_id IS NOT NULL;`);
     // Domain writes follow their log insert in the same transaction. Parent
     // arrival also invalidates snapshots: children may have arrived first.
-    for (const table of ["conversation", "work", "decision", "show", "actor"]) {
-      const changed = ["authorityNodeId", "shareMode", "conversationId", "workId", "kind"]
-        .map(key => `json_extract(OLD.data_json,'$.${key}') IS NOT json_extract(NEW.data_json,'$.${key}')`)
+    const parentFields = ["authorityNodeId", "shareMode"];
+    const childFields = [...parentFields, "conversationId", "workId"];
+    for (const [table, fields] of Object.entries({
+      conversation: parentFields, work: parentFields, actor: ["authorityNodeId"],
+      message: ["originNodeId", "conversationId"], work_event: childFields,
+      show: childFields, decision: [...childFields, "kind"],
+    })) {
+      const changed = fields
+        .map(key => `json_type(OLD.data_json,'$.${key}') IS NOT json_type(NEW.data_json,'$.${key}')
+          OR json_extract(OLD.data_json,'$.${key}') IS NOT json_extract(NEW.data_json,'$.${key}')`)
         .join(" OR ");
       const invalidate = "UPDATE store_meta SET visibility_epoch = COALESCE((SELECT seq FROM log WHERE seq >= 0 ORDER BY seq DESC LIMIT 1), visibility_epoch) WHERE singleton = 1;";
-      db.exec(`CREATE TRIGGER IF NOT EXISTS visibility_update_${table} AFTER UPDATE OF data_json ON ${table}
+      db.exec(`DROP TRIGGER IF EXISTS visibility_update_${table};
+        CREATE TRIGGER visibility_update_${table} AFTER UPDATE OF data_json ON ${table}
         WHEN ${changed} BEGIN ${invalidate} END;`);
       if (table === "conversation" || table === "work") {
         db.exec(`CREATE TRIGGER IF NOT EXISTS visibility_insert_${table} AFTER INSERT ON ${table}

@@ -66,6 +66,7 @@ describe("Spine Hard Kernel — schema, writer, reader & invariants", () => {
       expect(tables).toEqual([
         "actor",
         "adapter_cursor",
+        "adapter_handoff",
         "conversation",
         "decision",
         "delivery",
@@ -1171,7 +1172,7 @@ describe("Spine Hard Kernel — schema, writer, reader & invariants", () => {
       const curMsgGlobal = encodeSpineCursorForAudit(["c1", 1000]);
 
       const allListVariants: Array<[SpineCollection, Record<string, unknown>, string | null]> = [
-        ["work", {}, curTuple], ["work", { status: "open" }, curTuple], ["work", { conversationId: "c1" }, curTuple],
+        ["work", {}, curTuple], ["work", { projectId: "p" }, curTuple], ["work", { status: "open" }, curTuple], ["work", { conversationId: "c1" }, curTuple],
         ["work_event", {}, curTuple], ["work_event", { workId: "w1" }, curTuple],
         ["node", {}, curId],
         ["actor", {}, curId], ["actor", { kind: "agent" }, curId], ["actor", { handle: "h1" }, curId], ["actor", { authorityNodeId: "n1" }, curId],

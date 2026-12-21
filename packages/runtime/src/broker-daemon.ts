@@ -5180,12 +5180,7 @@ function activeTrustedPeerNodeIds(): Set<string> {
   return active;
 }
 function purgeRevokedPeerMirrors(): void {
-  const active = activeTrustedPeerNodeIds();
-  for (const entry of spinePeerMirror.summary()) {
-    if (!active.has(entry.originNodeId)) {
-      spinePeerMirror.forgetPeer(entry.originNodeId);
-    }
-  }
+  spinePeerMirror.purgeRevokedPeers(activeTrustedPeerNodeIds());
 }
 const meshPeerLinks = process.env.OPENSCOUT_MESH_PEER_LINKS === "0" ? null : createMeshPeerLinks({
   peerFetch: daemonMeshPeerFetch,

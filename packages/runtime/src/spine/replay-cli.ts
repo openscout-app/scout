@@ -381,6 +381,7 @@ export function buildSpineLiveSqlInventory(
     ["show.by_conv", "show", { conversationId: convId }, curTupleNumId],
     ["work.list", "work", {}, curTupleNumId],
     ["work.status", "work", { status: "open" }, curTupleNumId],
+    ["work.project", "work", { projectId: "p" }, curTupleNumId],
     ["work.thread", "work", { conversationId: "c" }, curTupleNumId],
     ["events.list", "work_event", {}, curTupleNumId],
     ["events.work", "work_event", { workId: "w" }, curTupleNumId],

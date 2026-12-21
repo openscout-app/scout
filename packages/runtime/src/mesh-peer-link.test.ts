@@ -358,3 +358,21 @@ describe("mesh peer links", () => {
     expect(ended).toBe(true);
   });
 });
+
+test("mirror HTTP filters work events, rejects ahead cursors and stops replay on a hole", async () => {
+  const kernel = makeKernel(A);
+  const peer = await servePeer(kernel);
+  const mirror = new SpinePeerMirror(kernel.writer);
+  mirror.applyAdapterPage({ origin: "vercel:one", scope: "a", from: null, to: "3",
+    entries: ["w", "x", "y"].map((workId, seq) => ({
+      coll: "work_event", id: workId, op: "put", seq, ts: seq, rev: 1, record: { workId },
+    })) });
+  const url = peer.url + "/v1/mesh/peer-mirror";
+  const page = await (await fetch(url + "?workId=w&coll=work_event")).json() as { rows: { id: string }[] };
+  expect(page.rows.map(r => r.id)).toEqual(["w"]);
+  expect((await fetch(url + "/stream?after=5")).status).toBe(409);
+  kernel.writer.db.exec("DELETE FROM peer_mirror_log WHERE mirror_seq=2");
+  const gap = await (await fetch(url + "/stream?after=1")).text();
+  expect(gap).toContain("event: resync_required");
+  expect(gap).not.toContain("event: change");
+});

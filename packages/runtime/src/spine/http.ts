@@ -144,9 +144,11 @@ export function createSpineHttpHandler(deps: SpineHttpDeps): (request: Request) 
         const storeEpoch = parseOptionalInt(url.searchParams.get("storeEpoch"), "storeEpoch") ?? headerStore.storeEpoch;
         const storeId = url.searchParams.get("storeId") ?? headerStore.storeId;
 
-        const result = deps.reader.changes({ after, limit, maxBytes, storeEpoch, storeId });
+        const result = deps.reader.changes({ after, limit, maxBytes, storeEpoch, storeId,
+          collections: allowV2 ? undefined : SPINE_V1_COLLECTIONS,
+        });
         return jsonResponse(200, {
-          changes: allowV2 ? result.changes : result.changes.filter(entry => SPINE_V1_COLLECTIONS.some(c => c === entry.coll)),
+          changes: result.changes,
           lastSeq: result.lastSeq,
           hasMore: result.hasMore,
           head: result.head,

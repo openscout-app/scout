@@ -48,7 +48,7 @@ export const SPINE_POINT_CONVERSATION_SQL =
   "SELECT id, last_seq, last_message_id, last_message_at, message_count, preview_text, data_json FROM conversation WHERE id = ?1";
 
 export function spinePointByIdSql(collection: Exclude<SpineCollection, "member" | "conversation" | "message">): string {
-  return `SELECT data_json FROM ${collection} WHERE id = ?1`;
+  return `SELECT ${collection === "work" ? "rev, " : ""}data_json FROM ${collection} WHERE id = ?1`;
 }
 
 export function encodeSpineCursorForAudit(tuple: readonly (string | number)[]): string {
@@ -164,6 +164,10 @@ function rejectCombo(collection: SpineCollection, keys: readonly string[]): neve
 
 const parseDataJson = (row: Record<string, unknown>): SpineRecordObject => JSON.parse(row.data_json as string) as SpineRecordObject;
 
+function hydrateWorkRow(row: Record<string, unknown>): SpineRecordObject {
+  return { ...parseDataJson(row), rev: row.rev as number };
+}
+
 function projectEdges(db: ControlPlaneSqliteDatabase, coll: SpineCollection, record: SpineRecordObject) {
   if (coll !== "work") return record;
   const edges = { needs: [] as string[], feedsBackTo: [] as string[] };
@@ -190,6 +194,8 @@ function ascIdQuery(
   eqVals: readonly (string | number)[],
   before: string | null | undefined,
   fetchLimit: number,
+  columns = "id, data_json",
+  hydrateRow = parseDataJson,
 ): BuiltQuery {
   const afterId = before ? (decodeCursor(before, 1) as [string])[0] : null;
   const clauses = eqCols.map((c, i) => `${c} = ?${i + 1}`);
@@ -202,10 +208,10 @@ function ascIdQuery(
   }
   params.push(fetchLimit);
   return {
-    sql: `SELECT id, data_json FROM ${table} WHERE ${clauses.join(" AND ")} ORDER BY id ASC LIMIT ?${params.length}`,
+    sql: `SELECT ${columns} FROM ${table} WHERE ${clauses.join(" AND ")} ORDER BY id ASC LIMIT ?${params.length}`,
     params,
     cursorTuple: (r) => [r.id as string],
-    hydrateRow: parseDataJson,
+    hydrateRow,
   };
 }
 
@@ -444,14 +450,14 @@ export function buildIndexedListQuery(
     case "work":
     case "work_event": {
       const work = collection === "work";
-      assertAllowed(collection, f, work ? ["status", "conversationId"] : ["workId"]);
+      assertAllowed(collection, f, work ? ["status", "conversationId", "projectId"] : ["workId"]);
       if (keys.length > 1) rejectCombo(collection, keys);
       const key = keys[0];
-      const column = key === "conversationId" ? "conversation_id" : key === "workId" ? "work_id" : "status";
+      const column = key === "projectId" ? "project_id" : key === "conversationId" ? "conversation_id" : key === "workId" ? "work_id" : "status";
       const sort = work ? "updated_at" : "created_at";
-      return descTupleQuery(collection, `id, ${sort}, data_json`, sort,
-        key ? [column] : [], key ? [String(f[key])] : [], before, fetchLimit, parseDataJson,
-        key === "conversationId" ? "conversation_id IS NOT NULL" : undefined);
+      return descTupleQuery(collection, `id, ${sort}, rev, data_json`, sort,
+        key ? [column] : [], key ? [String(f[key])] : [], before, fetchLimit, work ? hydrateWorkRow : parseDataJson,
+        key === "conversationId" || key === "projectId" ? `${column} IS NOT NULL` : undefined);
     }
     case "show":
       assertAllowed(collection, f, ["conversationId"]);
@@ -706,10 +712,17 @@ export class SpineReaderPool {
   listInternal(
     collection: SpineCollection,
     filter: Record<string, unknown> = {},
-    options: Omit<SpineListOptions, "maxBytes"> = {},
+    options: Omit<SpineListOptions, "maxBytes"> & { stableParentOrder?: boolean } = {},
   ): SpineListResult {
     const limit = clampLimit(options.limit);
-    const built = buildIndexedListQuery(collection, filter, options.before, limit + 1);
+    // A post or edge edit can move an unseen parent ahead of a recency cursor.
+    const stable = options.stableParentOrder && !Object.keys(filter).length;
+    const built = stable && collection === "conversation"
+      ? ascIdQuery(collection, [], [], options.before, limit + 1,
+        "id, last_seq, last_message_id, last_message_at, message_count, preview_text, data_json", hydrateConversationRow)
+      : stable && collection === "work"
+        ? ascIdQuery(collection, [], [], options.before, limit + 1, "id, rev, data_json", hydrateWorkRow)
+        : buildIndexedListQuery(collection, filter, options.before, limit + 1);
     return this.withReadTx((db) => {
       const head = readSpineHead(db);
       const rows = db.query<Record<string, unknown>>(built.sql).all(...built.params);
@@ -936,6 +949,10 @@ export class SpineReaderPool {
       let lastIncludedSeq = options.after;
 
       for (const row of collapsed) {
+        if (options.collections && !options.collections.includes(row.coll)) {
+          lastIncludedSeq = row.seq;
+          continue;
+        }
         const joined = row.op === "put" ? this.joinChangeRecordInTx(db, row.coll, row.id) : undefined;
         const entry: SpineChangeEntry = {
           seq: row.seq, ts: row.ts, coll: row.coll, id: row.id, rev: row.rev, op: row.op,
@@ -1081,7 +1098,7 @@ export class SpineReaderPool {
       return record;
     }
     const row = db.query<{ data_json: string }>(spinePointByIdSql(collection)).get(id);
-    return row ? projectEdges(db, collection, parseDataJson(row)) : null;
+    return row ? projectEdges(db, collection, collection === "work" ? hydrateWorkRow(row) : parseDataJson(row)) : null;
   }
 
   private joinChangeRecordInTx(db: ControlPlaneSqliteDatabase, collection: SpineCollection, id: string): SpineRecordObject | SpineBlobRef | undefined {

@@ -350,6 +350,7 @@ export type SpinePointResult = {
 };
 
 export type SpineChangesOptions = {
+  collections?: readonly SpineCollection[];
   after: number;
   limit?: number;
   maxBytes?: number;

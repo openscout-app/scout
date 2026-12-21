@@ -30,7 +30,7 @@ import type { SpineHeadListener } from "./writer.js";
  */
 export const PEER_SHARED_COLLECTIONS: readonly SpineCollection[] = ["node", "actor", "conversation", "member", "message", "work", "work_event", "show", "decision"];
 /** Fingerprint of the replicated collection set and authority policy bound to peer cursors. */
-export const PEER_REPLICATED_SET_HASH = `v2:authority:${PEER_SHARED_COLLECTIONS.join(",")}`;
+export const PEER_REPLICATED_SET_HASH = `v2:authority-2:${PEER_SHARED_COLLECTIONS.join(",")}`;
 
 /** Shared authority predicate used identically by live filter and initial snapshot. */
 export function isLocalSharedConversation(
@@ -109,13 +109,14 @@ export function* peerSnapshotEntries(
   const filter = createPeerChangeFilter({ reader, localNodeId });
   function* records(coll: SpineCollection, scope: Record<string, string> = {}): Generator<SpineChangeEntry> {
     for (let before: string | null = null; ;) {
-      const page = reader.listInternal(coll, scope, { before, limit: SNAPSHOT_PAGE });
+      const page = reader.listInternal(coll, scope, { before, limit: SNAPSHOT_PAGE, stableParentOrder: true });
       for (const record of page.items) {
         const id = coll === "member"
           ? memberCompositeId(String(record.conversationId), String(record.actorId))
           : record.id;
         if (typeof id !== "string") continue;
-        const entry = filter({ seq, ts: now(), coll, id, rev: 0, op: "put", record });
+        const rev = coll === "work" && typeof record.rev === "number" ? record.rev : 0;
+        const entry = filter({ seq, ts: now(), coll, id, rev, op: "put", record });
         if (entry) yield entry;
       }
       if (!page.hasMore || !page.nextCursor) return;

@@ -49,9 +49,9 @@ function putMember(kernel: SpineKernel, conversationId: string, actorId: string)
   });
 }
 
-function postMessage(kernel: SpineKernel, id: string, conversationId: string, options: { origin?: string; body?: string } = {}) {
+function postMessage(kernel: SpineKernel, id: string, conversationId: string, options: { origin?: string; body?: string; allowExistingId?: boolean } = {}) {
   return kernel.writer.commit({
-    op: "message.post",
+    op: "message.post", allowExistingId: options.allowExistingId ?? false,
     idem: next(),
     record: {
       id, conversationId, actorId: "agent-a", originNodeId: options.origin ?? NODE, class: "agent",
@@ -164,6 +164,51 @@ describe("peer change stream", () => {
     expect(snapshot()).toEqual([]);
   });
 
+  test("origin and missing-to-null visibility changes retract previously shared records", () => {
+    const k = makeKernel();
+    putConversation(k, "c", "shared");
+    postMessage(k, "m", "c");
+    const show = { id: "s", kind: "text", title: "test", actorId: "a", conversationId: "c" };
+    k.writer.commit({ op: "show.put", idem: next(), record: show });
+    const snapshot = () => [...peerSnapshotEntries(k.reader, NODE, k.reader.head().seq)].map(e => e.id);
+    expect(snapshot()).toEqual(["c", "m", "s"]);
+    const before = k.reader.head().seq;
+    postMessage(k, "m", "c", { origin: PEER, allowExistingId: true });
+    expect(k.reader.visibilityEpoch()).toBeGreaterThan(before);
+    const middle = k.reader.head().seq;
+    k.writer.commit({ op: "show.put", idem: next(), record: { ...show, shareMode: null } });
+    expect(k.reader.visibilityEpoch()).toBeGreaterThan(middle);
+    expect(snapshot()).toEqual(["c"]);
+  });
+
+  test("posts during a paged replacement cannot skip a parent or its member", () => {
+    const k = makeKernel();
+    for (let i = 100; i <= 300; i++) putConversation(k, String(i), "shared");
+    for (const id of ["100", "300"]) putMember(k, id, "a");
+    const snapshot = peerSnapshotEntries(k.reader, NODE, k.reader.head().seq);
+    const first = snapshot.next().value!;
+    for (const id of ["100", "300"]) postMessage(k, "m" + id, id);
+    const rows = [first, ...snapshot];
+    expect(new Set(rows.filter(e => e.coll === "conversation").map(e => e.id)).size).toBe(201);
+    expect(rows.filter(e => e.coll === "member")).toHaveLength(2);
+  });
+
+  test("work hydration uses SQL rev and v1 skips hidden changes before budgeting", async () => {
+    const k = makeKernel();
+    const get = (path: string) => k.httpHandler(new Request("http://spine.local/v1/" + path));
+    for (const [id, size] of [["p", 6000], ["q", 70000]] as const) {
+      k.writer.db.query("INSERT INTO work VALUES (?1,?2,'shared','open',NULL,1,1,?3)").run(id, NODE,
+        JSON.stringify({ id, projectId: id, authorityNodeId: NODE, shareMode: "shared", rev: 1, text: "x".repeat(size) }));
+      k.writer.setWorkEdge(id, "needs", "a", true);
+    }
+    expect(await (await get("changes?after=0&maxBytes=512")).json()).toMatchObject({ changes: [], lastSeq: 2, hasMore: false });
+    expect(k.reader.changes({ after: 1 }).changes[0]).toMatchObject({ rev: 2, record: { refOnly: true } });
+    expect(k.reader.get("work", "q").record).toMatchObject({ rev: 2, needs: ["a"] });
+    const page = await (await get("spine/work?projectId=q")).json() as { items: unknown[] };
+    expect(page.items).toHaveLength(1);
+    expect(page.items[0]).toMatchObject({ id: "q", rev: 2, needs: ["a"] });
+  });
+
   test("preview edges project into list, point, log and peer snapshot without a second copy", () => {
     const k = makeKernel();
     const db = k.writer.db;
@@ -179,7 +224,7 @@ describe("peer change stream", () => {
     expect(changes.at(-1)?.rev).toBe(3); // catch-up coalesces writes to a single key
     for (const row of [k.reader.get("work", "w").record, k.reader.list("work").items[0],
       changes.at(-1)?.record, [...peerSnapshotEntries(k.reader, NODE, 2)][0]?.record]) {
-      expect(row).toMatchObject({ needs: ["a"], feedsBackTo: ["b"] });
+      expect(row).toMatchObject({ rev: 3, needs: ["a"], feedsBackTo: ["b"] });
     }
     expect([...peerSnapshotEntries(k.reader, NODE, 2)].map(entry => entry.id)).toEqual(["w", "event"]);
     k.writer.setWorkEdge("w", "needs", "a", false);
@@ -291,16 +336,31 @@ describe("peer mirror", () => {
 
   test("all mirror list shapes, snapshot and tail use indexed seeks", () => {
     const { reader } = makeKernel();
-    for (let mask = 0; mask < 32; mask++) {
+    for (let mask = 0; mask < 64; mask++) {
       const { sql, params } = mirrorListQuery({
         originNodeId: mask & 1 ? PEER : undefined, coll: mask & 2 ? "work" : undefined,
         id: mask & 4 ? "w" : undefined, conversationId: mask & 8 ? "c" : undefined,
-        includeDeleted: !!(mask & 16),
+        includeDeleted: !!(mask & 16), workId: mask & 32 ? "w" : undefined,
       });
       expect(reader.auditQuery(sql, params).violations).toEqual([]);
     }
     expect(reader.auditQuery(MIRROR_PAGE_SQL, ["", "", ""]).violations).toEqual([]);
     expect(reader.auditQuery(MIRROR_TAIL_SQL, [0]).violations).toEqual([]);
+  });
+
+  test("startup peer purge preserves adapter bookmarks and immutable handoffs across scopes", () => {
+    const mirror = new SpinePeerMirror(makeKernel().writer);
+    const origin = "vercel:one";
+    const id = "vercel-board:conn:h1";
+    for (const [scope, rev] of [["claimed", 1], ["completed", 2]] as const) {
+      expect(mirror.applyAdapterPage({ origin, scope, from: null, to: "42", entries: [
+        { ...message(rev, id, scope), rev, coll: "work_event", record: { id, kind: scope, cursor: "h1" } },
+      ] })).toBe(true);
+    }
+    mirror.purgeRevokedPeers(new Set());
+    expect(mirror.readAdapterCursor(origin, "completed")).toBe("42");
+    expect(mirror.list()[0]?.record?.kind).toBe("claimed");
+    expect(mirror.mirrorHead()).toBe(1);
   });
 
   test("scoped CAS includes empty pages and terminal tombstones; snapshot and tail share one boundary", async () => {
@@ -389,6 +449,8 @@ describe("peer mirror", () => {
     expect(mirror.readCursor(PEER)).toMatchObject({ synced: false, resyncs: 1 });
     mirror.applyEntries(PEER, reset, [message(7, "m1", "one again")], { ...fence, snapshot: true });
     expect(mirror.finishSnapshot(PEER, reset, 7, fence)).toEqual({ swept: 1 });
+    expect(kernel.writer.db.query("SELECT op FROM peer_mirror_log ORDER BY mirror_seq DESC LIMIT 1").get())
+      .toEqual({ op: "origin_reset" });
 
     expect(mirror.list({ originNodeId: PEER }).map((row) => [row.id, row.storeId, row.seq])).toEqual([["m1", "store_b2", 7]]);
     expect(mirror.readCursor(PEER)).toMatchObject({ storeId: "store_b2", seq: 7, synced: true });

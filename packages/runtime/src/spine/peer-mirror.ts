@@ -55,6 +55,7 @@ export type PeerMirrorListFilter = {
   coll?: SpineCollection;
   id?: string;
   conversationId?: string;
+  workId?: string;
   includeDeleted?: boolean;
   limit?: number;
 };
@@ -98,9 +99,10 @@ const CURSOR_SQL = "SELECT peer_node_id, store_id, store_epoch, seq, sync_gen, s
 const NEXT_PEER_SYNC_GEN_READ_SQL = "SELECT peer_sync_gen FROM store_meta WHERE singleton = 1";
 const NEXT_PEER_SYNC_GEN_WRITE_SQL = "UPDATE store_meta SET peer_sync_gen = ?1 WHERE singleton = 1";
 const MIRROR_KEY_SQL = "SELECT store_id, store_epoch, seq FROM peer_mirror WHERE origin_node_id = ?1 AND coll = ?2 AND id = ?3";
-const MIRROR_UPSERT_SQL = `INSERT INTO peer_mirror
+const MIRROR_INSERT_SQL = `INSERT INTO peer_mirror
   (origin_node_id, coll, id, store_id, store_epoch, seq, rev, deleted, sync_gen, conversation_id, created_at, received_at, data_json)
-  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)`;
+const MIRROR_UPSERT_SQL = MIRROR_INSERT_SQL + `
   ON CONFLICT (origin_node_id, coll, id) DO UPDATE SET
     store_id = excluded.store_id, store_epoch = excluded.store_epoch, seq = excluded.seq, rev = excluded.rev,
     deleted = excluded.deleted, sync_gen = excluded.sync_gen, conversation_id = COALESCE(excluded.conversation_id, peer_mirror.conversation_id),
@@ -166,6 +168,10 @@ export function mirrorListQuery(filter: PeerMirrorListFilter = {}) {
   if (filter.id) add("id = ?", filter.id);
   if (filter.conversationId) where.push("conversation_id IS NOT NULL");
   if (filter.conversationId) add("conversation_id = ?", filter.conversationId);
+  if (filter.workId) {
+    where.push("work_id IS NOT NULL");
+    add("work_id = ?", filter.workId);
+  }
   if (!filter.includeDeleted) where.push("deleted = 0");
   const limit = Math.max(1, Math.min(filter.limit ?? 100, 1000));
   params.push(limit);
@@ -174,6 +180,7 @@ export function mirrorListQuery(filter: PeerMirrorListFilter = {}) {
   let index = filter.includeDeleted ? "recent" : "live";
   if (filter.coll) index = "coll";
   if (filter.conversationId) index = "thread";
+  if (filter.workId) index = "work";
   if (filter.originNodeId) index = "origin";
   if (filter.id) index = filter.originNodeId ? "origin_key" : "key";
   const sql = `SELECT * FROM peer_mirror INDEXED BY idx_peer_mirror_${index} WHERE ${where.join(" AND ")}`
@@ -191,6 +198,11 @@ export const MIRROR_TAIL_SQL = `SELECT l.mirror_seq,l.op,l.origin_node_id,l.coll
   m.store_id,m.store_epoch,m.seq,m.rev,m.deleted,m.conversation_id,m.created_at,m.received_at,m.data_json
   FROM peer_mirror_log l LEFT JOIN peer_mirror m USING(origin_node_id,coll,id)
   WHERE l.mirror_seq > ?1 ORDER BY l.mirror_seq LIMIT 64`;
+
+// AUTOINCREMENT retains the high-water mark even if the tail itself was removed.
+function readMirrorHead(db: ControlPlaneSqliteDatabase): number {
+  return db.query<{ seq: number }>("SELECT seq FROM sqlite_sequence WHERE name='peer_mirror_log'").get()?.seq ?? 0;
+}
 
 export class SpinePeerMirror {
   constructor(
@@ -338,11 +350,21 @@ export class SpinePeerMirror {
       const swept = db.query<{ count: number }>(
         "SELECT COUNT(*) AS count FROM peer_mirror WHERE origin_node_id = ?1 AND sync_gen < ?2",
       ).get(peerNodeId, gen)?.count ?? 0;
-      if (swept > 0) db.query("DELETE FROM peer_mirror WHERE origin_node_id = ?1 AND sync_gen < ?2").run(peerNodeId, gen);
+      if (swept > 0) {
+        db.query("DELETE FROM peer_mirror WHERE origin_node_id = ?1 AND sync_gen < ?2").run(peerNodeId, gen);
+        // Invalidate the whole origin: consumers must reload survivors, not just clear it.
+        db.query("INSERT INTO peer_mirror_log(origin_node_id,op) VALUES (?1,'origin_reset')").run(peerNodeId);
+      }
       db.query("UPDATE peer_cursor SET store_id = ?2, store_epoch = ?3, seq = ?4, synced = 1, updated_at = ?5 WHERE peer_node_id = ?1 AND sync_gen = ?6")
         .run(peerNodeId, store.storeId, store.storeEpoch, seq, this.now(), gen);
       return { swept };
     });
+  }
+
+  purgeRevokedPeers(active: ReadonlySet<string>): void {
+    for (const entry of this.summary()) {
+      if (entry.cursor && !active.has(entry.originNodeId)) this.forgetPeer(entry.originNodeId);
+    }
   }
 
   /** Drops one peer's cursor and rows and advances the monotonic sync fence so stale callbacks cannot re-enroll it. */
@@ -355,6 +377,7 @@ export class SpinePeerMirror {
       db.query("DELETE FROM peer_mirror WHERE origin_node_id = ?1").run(peerNodeId);
       db.query(`INSERT INTO peer_enrollment VALUES (?1,1) ON CONFLICT(peer_node_id)
         DO UPDATE SET enrollment_token=enrollment_token+1`).run(peerNodeId);
+      db.query("DELETE FROM adapter_handoff WHERE origin_node_id=?1").run(peerNodeId);
       db.query("DELETE FROM adapter_cursor WHERE origin_node_id=?1").run(peerNodeId);
       db.query("INSERT INTO peer_mirror_log(origin_node_id,op) VALUES (?1,'origin_reset')").run(peerNodeId);
       db.query("DELETE FROM peer_cursor WHERE peer_node_id = ?1").run(peerNodeId);
@@ -386,7 +409,14 @@ export class SpinePeerMirror {
         if (!Number.isSafeInteger(entry.rev) || entry.rev < 0) throw new Error("Invalid source version");
         const deleted = entry.op === "del";
         if (!deleted && !entry.record) throw new Error("Missing adapter record");
-        db.query(MIRROR_UPSERT_SQL + " WHERE excluded.rev > peer_mirror.rev AND peer_mirror.deleted = 0").run(
+        // Canonical handoff IDs carry the feed cursor (which may itself contain colons).
+        const cursor = /^vercel-board:[^:]+:(.+)$/.exec(entry.id)?.[1];
+        if (cursor && !db.query(`INSERT INTO adapter_handoff VALUES (?1,?2)
+          ON CONFLICT DO NOTHING RETURNING cursor`).get(origin, cursor)) continue;
+        const sql = cursor
+          ? MIRROR_INSERT_SQL + " ON CONFLICT DO NOTHING"
+          : MIRROR_UPSERT_SQL + " WHERE excluded.rev > peer_mirror.rev AND peer_mirror.deleted = 0";
+        db.query(sql).run(
           origin, entry.coll, entry.id, origin, 0, entry.seq, entry.rev, deleted ? 1 : 0, 0,
           conversationIdOf(entry), createdAtOf(entry), now, deleted ? null : JSON.stringify(entry.record),
         );
@@ -398,8 +428,13 @@ export class SpinePeerMirror {
     });
   }
 
+  mirrorHead(): number {
+    return readMirrorHead(this.db);
+  }
+
   /** Pin a WAL snapshot only until the final keyset page, never while tailing. */
   stream(signal: AbortSignal, after?: number): ReadableStream<Uint8Array> {
+    if (after !== undefined && after > this.mirrorHead()) throw new RangeError("cursor_ahead");
     const memory = this.writer.dbPath === ":memory:";
     const db = memory ? this.db : openRuntimeSqliteDatabase(this.writer.dbPath, { readonly: true });
     const encoder = new TextEncoder();
@@ -439,9 +474,7 @@ export class SpinePeerMirror {
         try {
           if (after !== undefined) return;
           if (!memory) db.exec("BEGIN DEFERRED");
-          cursor = db.query<{ mirror_seq: number }>(
-            "SELECT mirror_seq FROM peer_mirror_log WHERE mirror_seq >= 0 ORDER BY mirror_seq DESC LIMIT 1",
-          ).get()?.mirror_seq ?? 0;
+          cursor = readMirrorHead(db);
           // A shared in-memory connection cannot hold a read tx across pulls.
           pages = memory ? [...snapshot()].values() : snapshot();
           c.enqueue(frame("snapshot-begin", { mirrorSeq: cursor }));
@@ -457,12 +490,18 @@ export class SpinePeerMirror {
             return c.enqueue(frame("snapshot-end", { mirrorSeq: cursor }, cursor));
           }
           while (!closed) {
+            const head = readMirrorHead(db);
             const entries = db.query<MirrorLogRow>(MIRROR_TAIL_SQL).all(cursor);
+            if ((!entries.length && head !== cursor) || entries.some((row, i) => row.mirror_seq !== cursor + i + 1)) {
+              c.enqueue(frame("resync_required", { reason: "mirror_gap" }));
+              return close();
+            }
             if (entries.length) {
               for (const row of entries) {
                 cursor = row.mirror_seq;
                 c.enqueue(frame("change", {
                   mirrorSeq: cursor, originNodeId: row.origin_node_id, coll: row.coll, id: row.id,
+                  ...(row.op === "origin_reset" ? { reloadOrigin: true } : {}),
                   op: row.op, row: row.op === "put" && row.data_json ? toRow(row) : null,
                 }, cursor));
               }

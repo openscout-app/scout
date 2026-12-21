@@ -159,6 +159,10 @@ export async function handleBrokerMeshPeerLinkRoute(
       json(response, 400, { error: "invalid_cursor" });
       return true;
     }
+    if (after !== undefined && after > deps.mirror.mirrorHead()) {
+      json(response, 409, { error: "cursor_ahead" });
+      return true;
+    }
     const abort = new AbortController();
     response.on("close", () => abort.abort());
     await pipeWebResponseToNode(new Response(deps.mirror.stream(abort.signal, after), {
@@ -189,6 +193,7 @@ export async function handleBrokerMeshPeerLinkRoute(
         coll: collection ?? undefined,
         id: url.searchParams.get("id") ?? undefined,
         conversationId: url.searchParams.get("conversationId") ?? undefined,
+        workId: url.searchParams.get("workId") ?? undefined,
         includeDeleted: url.searchParams.get("includeDeleted") === "1",
         limit: Number.isFinite(limit) ? limit : undefined,
       }),
