@@ -24,6 +24,7 @@ const USAGE = [
   "",
   "Conventions:",
   "  - *.arc.json with nodeData.<id>.source.path enables live diff badges and click-to-slice code diffs.",
+  "  - *.openapi.yaml or *.openapi.json shows an API contract. Include only the endpoints you add or change.",
   "  - Paired <stem>-before.png / <stem>-after.png (or before.png / after.png) enable Before / After wipe.",
   "  - Untracked .openscout/view.json curates focus, tools, pin, hide, pairs, spots, and slices.",
   "  - Live agent guide: GET http://127.0.0.1:43120/show/agent.md (or /api/view/guide).",

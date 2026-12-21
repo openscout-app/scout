@@ -5395,7 +5395,7 @@ export function createScoutMcpServer(options: {
   if (codex) registerCodexCanvas(server, options.defaultCurrentDirectory, env.HOME);
   else server.registerTool("show", {
     title: "Show Your Work",
-    description: "Publish a local screenshot, document, `*.arc.json`, paired `*-before.png`/`*-after.png`, HTML, or brief directory to a clickable Scout discussion URL. Re-showing creates a new version. Never show secrets or transcripts."
+    description: "Publish a local screenshot, document, `*.arc.json`, `*.openapi.yaml` contract, paired `*-before.png`/`*-after.png`, HTML, or brief directory to a clickable Scout discussion URL. Re-showing creates a new version. Never show secrets or transcripts."
       + (options.remotePrincipal ? "" : " Use remove or restore with the returned id to change a card's visibility. Files and direct links stay intact."),
     inputSchema: z.strictObject({
       ...(options.remotePrincipal ? {} : {
