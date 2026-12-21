@@ -29,7 +29,8 @@ export type ProvidersActionInput = {
   bias?: OrchestrationRoutingBias;
   refresh?: boolean;
   watch?: {
-    remainingBelow: number;
+    remainingBelow?: number;
+    remainingAtLeast?: number;
     note: string;
     ttlMinutes?: number;
   };
@@ -299,6 +300,7 @@ export async function executeProvidersAction(
           pools,
           identity,
           remainingBelow: input.watch.remainingBelow,
+          remainingAtLeast: input.watch.remainingAtLeast,
           note: input.watch.note,
           ttlMinutes: input.watch.ttlMinutes,
           now,
@@ -393,10 +395,10 @@ export function renderProvidersActionText(result: ProvidersActionResult): string
     lines.push("");
     if (result.watch.registered && result.watch.watch) {
       const w = result.watch.watch;
-      lines.push(`Watch ${w.id}: ${w.status} (threshold <= ${w.when.remainingBelow}% on ${w.providerId})`);
+      lines.push(`Watch ${w.id}: ${w.status} (threshold ${w.when.remainingAtLeast !== undefined ? ">=" : "<="} ${w.when.remainingAtLeast ?? w.when.remainingBelow}% on ${w.providerId})`);
       if (result.watch.immediateBreach) {
         const b = result.watch.immediateBreach;
-        lines.push(`  IMMEDIATE BREACH: ${b.bindingWindow} is already at ${Math.round(b.observedRemainingPercent)}% remaining.`);
+        lines.push(`  ${b.thresholdRemainingAtLeast !== undefined ? "CAPACITY AVAILABLE" : "IMMEDIATE BREACH"}: ${b.bindingWindow} is already at ${Math.round(b.observedRemainingPercent)}% remaining.`);
         lines.push(`  Note [${b.origin}]: "${b.quotedNote}"`);
       }
     } else {
@@ -414,7 +416,7 @@ export function renderProvidersActionText(result: ProvidersActionResult): string
   if (result.triggeredWatches && result.triggeredWatches.length > 0) {
     lines.push("", "Triggered watches:");
     for (const event of result.triggeredWatches) {
-      lines.push(`  ${event.watchId}: ${event.providerId} ${event.bindingWindow} at ${Math.round(event.observedRemainingPercent)}% (<= ${event.thresholdRemainingBelow}%)`);
+      lines.push(`  ${event.watchId}: ${event.providerId} ${event.bindingWindow} at ${Math.round(event.observedRemainingPercent)}% (${event.thresholdRemainingAtLeast !== undefined ? ">=" : "<="} ${event.thresholdRemainingAtLeast ?? event.thresholdRemainingBelow}%)`);
       lines.push(`    Note [${event.origin}]: "${event.quotedNote}"`);
     }
   }
@@ -422,7 +424,7 @@ export function renderProvidersActionText(result: ProvidersActionResult): string
   if (watches.length > 0) {
     lines.push("", `Active watches (${watches.length}):`);
     for (const w of watches) {
-      lines.push(`  ${w.id} · ${w.providerId} <= ${w.when.remainingBelow}% · "${w.note}"`);
+      lines.push(`  ${w.id} · ${w.providerId} ${w.when.remainingAtLeast !== undefined ? ">=" : "<="} ${w.when.remainingAtLeast ?? w.when.remainingBelow}% · "${w.note}"`);
     }
   }
 

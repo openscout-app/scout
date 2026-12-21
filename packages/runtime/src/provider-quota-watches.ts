@@ -29,7 +29,8 @@ export type RegisterQuotaWatchInput = {
   pool: ProviderPoolObservation;
   pools?: readonly ProviderPoolObservation[];
   identity?: ProviderExecutionIdentity;
-  remainingBelow: number;
+  remainingBelow?: number;
+  remainingAtLeast?: number;
   note: string;
   ttlMinutes?: number;
   now?: number;
@@ -85,7 +86,9 @@ function readStore(filePath: string): ProviderQuotaWatch[] {
       && typeof entry.providerId === "string"
       && typeof entry.note === "string"
       && Boolean(entry.when)
-      && typeof entry.when.remainingBelow === "number"
+      && ((typeof entry.when.remainingBelow === "number" && entry.when.remainingAtLeast === undefined)
+        || (typeof entry.when.remainingAtLeast === "number" && entry.when.remainingBelow === undefined
+          && Array.isArray(entry.when.windows) && entry.when.windows.every(label => typeof label === "string")))
     ));
   } catch {
     return [];
@@ -135,8 +138,10 @@ export function listQuotaWatches(options: {
 }
 
 export async function registerQuotaWatch(input: RegisterQuotaWatchInput): Promise<RegisterQuotaWatchResult> {
-  if (!Number.isFinite(input.remainingBelow) || input.remainingBelow <= 0 || input.remainingBelow > 100) {
-    throw new Error("remainingBelow must be a percentage between 1 and 100.");
+  const threshold = input.remainingAtLeast ?? input.remainingBelow;
+  if (threshold === undefined || (input.remainingBelow !== undefined && input.remainingAtLeast !== undefined)
+    || !Number.isFinite(threshold) || threshold < 1 || threshold > 100) {
+    throw new Error("Specify exactly one quota threshold between 1 and 100.");
   }
   const note = input.note.trim();
   if (!note) {
@@ -159,7 +164,9 @@ export async function registerQuotaWatch(input: RegisterQuotaWatchInput): Promis
     providerId: input.pool.routingProviderId,
     resolvedPoolId: input.pool.poolId,
     accountId: input.pool.accountId,
-    when: { remainingBelow: Math.round(input.remainingBelow) },
+    when: input.remainingAtLeast !== undefined
+      ? { remainingAtLeast: threshold, windows: input.pool.windows.map(w => w.label) }
+      : { remainingBelow: Math.round(threshold) },
     delivery: "next_safe_boundary",
     note: clippedNote,
     status: "active",

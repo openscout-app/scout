@@ -137,6 +137,11 @@ describe("scout providers advise and watch CLI", () => {
     expect(regValue.watch.registered).toBe(true);
     expect(regValue.watch.watch.status).toBe("active");
 
+    const recover = makeContext();
+    await runProvidersCommand(recover.context, ["watch", "--recover-at", "40", "--note", "Resume review"], deps);
+    expect(recover.texts[0]).toContain(">= 40%");
+    expect(() => parseProvidersCommandOptions(["watch", "--below", "10", "--recover-at", "40", "--note", "x"])).toThrow("one quota threshold");
+
     // List watches.
     const listRun = makeContext();
     await runProvidersCommand(listRun.context, ["watch", "--list"], deps);
