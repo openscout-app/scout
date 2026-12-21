@@ -19,28 +19,44 @@ function optionalConfig(path: string) {
   try { return config(path); } catch { return {}; }
 }
 
-function usable(entry: unknown) {
+function pluginLauncher(host: ScoutMcpInstallHost, command: unknown, args: unknown) {
+  if (!Array.isArray(args)) return false;
+  if (host === "claude") {
+    return command === "node" && args.length === 1
+      && args[0] === "${CLAUDE_PLUGIN_ROOT}/scripts/run-scout-mcp.mjs";
+  }
+  // Codex inlines the wrapper and passes its filename as bash's $0.
+  return host === "codex" && command === "bash" && args.length === 3
+    && args[0] === "-c" && args[2] === "run-scout-mcp.sh"
+    && typeof args[1] === "string" && /^ *exec scout mcp "\$@" *$/m.test(args[1]);
+}
+
+function usable(entry: unknown, pluginHost?: ScoutMcpInstallHost) {
   const server = record(entry);
   if (server.disabled === true || server.enabled === false) return false;
+  if (pluginHost && pluginLauncher(pluginHost, server.command, server.args)) return true;
   const command = Array.isArray(server.command) ? server.command[0] : server.command;
   const args = Array.isArray(server.command) ? server.command.slice(1) : server.args;
+  // A standalone "mcp" argument alone cannot identify a plugin script.
+  const mcpArgs = Array.isArray(args) && args.includes("mcp")
+    && (!pluginHost || args.includes("@openscout/scout"));
   const launchesScout = typeof command === "string" && !!command.trim()
-    && ((Array.isArray(args) && args.includes("mcp")) || /(?:^|[\\/])scout(?:\.exe)?$/.test(command));
+    && (mcpArgs || /(?:^|[\\/])scout(?:\.exe)?$/.test(command));
   return launchesScout
     || (typeof server.url === "string" && /^https?:\/\//.test(server.url));
 }
 
 // Hosted chat alone does not supply the local Scout tools.
-function localServers(servers: unknown) {
+function localServers(servers: unknown, pluginHost?: ScoutMcpInstallHost) {
   return Object.entries(record(servers)).filter(([key, value]) =>
-    (key === "scout" || key === "scout-local") && usable(value)).length;
+    (key === "scout" || key === "scout-local") && usable(value, pluginHost)).length;
 }
 
-function providesLocalServer(root: string) {
+function providesLocalServer(root: string, host: ScoutMcpInstallHost) {
   return [".mcp.json", "mcp.json", "mcp_config.json", "plugin.json", ".claude-plugin/plugin.json", ".codex-plugin/plugin.json"]
     .some(file => {
       const data = optionalConfig(join(root, file));
-      return localServers(data.mcpServers ?? data) > 0;
+      return localServers(data.mcpServers ?? data, host) > 0;
     });
 }
 
@@ -89,7 +105,7 @@ export function inspectScoutPlugins(host: ScoutMcpInstallHost, env: NodeJS.Proce
   }
   return {
     installed: roots.size > 0,
-    providers: [...roots].filter(providesLocalServer).length,
+    providers: [...roots].filter(root => providesLocalServer(root, host)).length,
     legacy,
     advice: legacy ? "Remove the legacy scout-antigravity plugin and keep only the canonical scout plugin." : "",
   };

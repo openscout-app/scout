@@ -151,7 +151,7 @@ export async function runSetupCommand(context: ScoutCommandContext, args: string
       { kind: "runtime", target: "broker", action: "verify health and request mesh discovery when reachable" },
     ];
     const mcp = setupMcp(context, options.installMcp, true);
-    const preview = { schema: "scout.setup.plan/v1", dryRun: true, steps, extensions, mcp,
+    const preview = { schema: "scout.setup.plan/v2", dryRun: true, steps, extensions, mcp,
       currentDirectory: options.currentDirectory, sourceRoots: options.sourceRoots, defaultHarness: options.defaultHarness };
     context.output.writeValue(preview, () => [
       "Scout setup preview (dry run; no changes)",

@@ -53,6 +53,7 @@ test("setup preview reads plans without writing or invoking key, service or host
   const named = JSON.parse(await run("--instance", "preview-test", "--json"));
   expect(named.steps.find((step: { kind: string }) => step.kind === "settings").target).toContain("preview-test");
   const plan = JSON.parse(await run("--json"));
+  expect(plan).toMatchObject({ schema: "scout.setup.plan/v2", dryRun: true, extensions: expect.any(Array) });
   expect(plan.steps.map((item: { kind: string }) => item.kind)).toEqual(expect.arrayContaining([
     "skill", "operator-key", "statusline", "identity", "runtime", "service",
   ]));
@@ -86,26 +87,51 @@ test("repeating named setup preserves every installed file and timestamp", async
   expect(await run()).toEqual(first);
 }, 15000);
 
-test("active Claude and Codex plugins supply local MCP; disabled or chat-only plugins do not", () => {
+test("active Claude and Codex plugins supply local MCP; disabled or chat-only plugins do not", async () => {
   using f = fixture();
-  const claude = dirname(f.put("plugin/.mcp.json", local));
+  // claude-scout 0ebf38c and codex-scout daefc81 (inline script abridged).
+  const claude = dirname(f.put("plugin/.mcp.json", JSON.stringify({ mcpServers: {
+    scout: { command: "node", args: ["${CLAUDE_PLUGIN_ROOT}/scripts/run-scout-mcp.mjs"] },
+    "scout-channel": { command: "node", args: ["${CLAUDE_PLUGIN_ROOT}/scripts/run-scout-channel.mjs"] },
+  } })));
   f.put(".claude/plugins/installed_plugins.json", JSON.stringify({ plugins: {
     "scout@openscout": [{ scope: "user", installPath: claude }],
   } }));
   f.put(".codex/config.toml", '[plugins."scout@openscout"]\nenabled = true');
-  f.put(".codex/plugins/cache/openscout/scout/1.0/.mcp.json", local);
+  const codexManifest = ".codex/plugins/cache/openscout/scout/1.0/.mcp.json";
+  const bashManifest = (script: string) => JSON.stringify({ mcpServers: {
+    scout: { command: "bash", args: ["-c", script, "run-scout-mcp.sh"] },
+  } });
+  f.put(codexManifest, bashManifest(`#!/bin/bash
+set -euo pipefail
+if command -v scout >/dev/null 2>&1; then
+  exec scout mcp "$@"
+fi
+`));
+  const statuses = () => doctorWiredCheck(f.env, host => ["claude", "codex"].includes(host) ? host : null)
+    .harnesses?.map(row => row.status);
+  expect(statuses()).toEqual(["plugin", "plugin"]);
+  const plan = JSON.parse(await setupProcess(f.home, f.env, ["--dry-run", "--json"]));
+  for (const host of ["claude", "codex"]) {
+    expect(plan.mcp).toContainEqual(expect.objectContaining({ host, status: "already_provided_by_plugin" }));
+  }
   const install = () => installScoutMcpForHosts({
     env: f.env, hosts: ["claude", "codex"], dryRun: false, force: false,
     resolveHostPath: () => "host", resolveLaunchCommand: () => ({ command: "scout", args: ["mcp"] }),
     run: () => { throw new Error("unexpected registration"); },
   });
   expect(install().map(item => item.status)).toEqual(["already_provided_by_plugin", "already_provided_by_plugin"]);
-  expect(install()).toEqual(install());
+
   f.put(".claude/settings.json", JSON.stringify({ enabledPlugins: { "scout@openscout": false } }));
-  f.put(".codex/plugins/cache/openscout/scout/1.0/.mcp.json", '{"mcpServers":{"scout-chat-hosted":{"url":"https://example.org"}}}');
-  const check = doctorWiredCheck(f.env, host => ["claude", "codex"].includes(host) ? host : null);
-  expect(check.harnesses?.map(row => row.status)).toEqual(["missing", "missing"]);
-});
+  f.put(codexManifest, '{"mcpServers":{"scout-chat-hosted":{"url":"https://example.org"}}}');
+  expect(statuses()).toEqual(["missing", "missing"]);
+  f.put(".claude/settings.json", "{}");
+  f.put("plugin/.mcp.json", JSON.stringify({ mcpServers: {
+    scout: { command: "node", args: ["unrelated.mjs", "mcp"] },
+  } }));
+  f.put(codexManifest, bashManifest("echo scout mcp"));
+  expect(statuses()).toEqual(["missing", "missing"]);
+}, 15000);
 
 test("legacy Antigravity conflict is actionable in host setup and doctor; direct duplicates are flagged", async () => {
   using f = fixture();

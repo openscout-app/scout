@@ -47,6 +47,12 @@ scout setup
 scout doctor
 ```
 
+With Bun, `scout setup --dry-run --json` previews changes without applying them.
+The `scout.setup.plan/v2` response lists setup `steps` (kind, target, action),
+`extensions` and per-host `mcp` outcomes. Unlike v1, it does not run host
+inventory or return repair fields (`verdict`, `complete`, `nextAction`, `holds`,
+`proposals`). Use `scout doctor` to diagnose the host.
+
 Installing the package does not start services. On macOS, `scout setup`
 configures and starts the local runtime. On Linux, `scout setup` saves
 configuration. Run the foreground runtime in a separate terminal or under
