@@ -1,0 +1,126 @@
+import { expect, test } from "bun:test";
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import { tmpdir } from "node:os";
+import { doctorWiredCheck, renderDoctorCheck } from "../doctor-checks.ts";
+import { ALL_AUTO_MCP_HOSTS, parseHostSetupOptions, runHostSetup } from "./host-setup.ts";
+import { installScoutMcpForHosts } from "./mcp-install.ts";
+import { preflightLifecycle, SETUP_HELP } from "../../../bin/lifecycle-preflight.mjs";
+
+function fixture() {
+  const home = mkdtempSync(join(tmpdir(), "setup-wiring-"));
+  function put(file: string, text: string) {
+    const path = join(home, file);
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, text, { mode: 0o700 });
+    return path;
+  }
+  return { home, put, env: { HOME: home, PATH: home },
+    [Symbol.dispose]() { rmSync(home, { recursive: true, force: true }); } };
+}
+
+const local = JSON.stringify({ mcpServers: { "scout-local": { command: "scout", args: ["mcp"] } } });
+
+test("setup preview reads plans without writing or invoking key, service or host tools", () => {
+  using f = fixture();
+  for (const tool of ["security", "launchctl", "systemctl", "codex", "claude", "agy", "scout"]) {
+    f.put(tool, '#!/bin/sh\necho called >> "$HOME/calls"\nexit 1\n');
+  }
+  f.put(".codex/config.toml", '[mcp_servers.scout]\ncommand = "scout"\nargs = ["mcp"]');
+  f.put(".gemini/config/plugins/scout/mcp_config.json", local);
+  const snapshot = () => readdirSync(f.home, { recursive: true }).map(name => {
+    const path = join(f.home, String(name));
+    const stat = statSync(path);
+    return [name, stat.mtimeMs, stat.isFile() ? readFileSync(path, "utf8") : null];
+  });
+  const before = snapshot();
+  const run = (...args: string[]) => {
+    const result = Bun.spawnSync([process.execPath, resolve(import.meta.dir, "../main.ts"), "setup", "--dry-run", ...args], {
+      cwd: f.home, env: { ...f.env, BUN_RUNTIME_TRANSPILER_CACHE_PATH: "0" },
+    });
+    expect(result.exitCode, result.stderr.toString()).toBe(0);
+    expect(snapshot()).toEqual(before);
+    return result.stdout.toString();
+  };
+  expect(SETUP_HELP.split("\n")[1]).toContain("--dry-run");
+  expect(() => preflightLifecycle(["setup", "--dry-run"], f.home, { runtimeHost: "node" })).toThrow("requires Bun");
+  const plan = JSON.parse(run("--json"));
+  expect(plan.steps.map((item: { kind: string }) => item.kind)).toEqual(expect.arrayContaining([
+    "skill", "operator-key", "statusline", "identity", "runtime", "service",
+  ]));
+  expect(plan.mcp.map((item: { host: string }) => item.host)).toEqual(ALL_AUTO_MCP_HOSTS);
+  expect(plan.mcp).toContainEqual(expect.objectContaining({ host: "codex", status: "already_installed" }));
+  expect(plan.mcp).toContainEqual(expect.objectContaining({ host: "antigravity", status: "already_provided_by_plugin" }));
+  expect(run("--no-mcp").split("Disabled by --no-mcp.").length - 1).toBe(ALL_AUTO_MCP_HOSTS.length);
+}, 15000);
+
+test("active Claude and Codex plugins supply local MCP; disabled or chat-only plugins do not", () => {
+  using f = fixture();
+  const claude = dirname(f.put("plugin/.mcp.json", local));
+  f.put(".claude/plugins/installed_plugins.json", JSON.stringify({ plugins: {
+    "scout@openscout": [{ scope: "user", installPath: claude }],
+  } }));
+  f.put(".codex/config.toml", '[plugins."scout@openscout"]\nenabled = true');
+  f.put(".codex/plugins/cache/openscout/scout/1.0/.mcp.json", local);
+  const install = () => installScoutMcpForHosts({
+    env: f.env, hosts: ["claude", "codex"], dryRun: false, force: false,
+    resolveHostPath: () => "host", resolveLaunchCommand: () => ({ command: "scout", args: ["mcp"] }),
+    run: () => { throw new Error("unexpected registration"); },
+  });
+  expect(install().map(item => item.status)).toEqual(["already_provided_by_plugin", "already_provided_by_plugin"]);
+  expect(install()).toEqual(install());
+  f.put(".claude/settings.json", JSON.stringify({ enabledPlugins: { "scout@openscout": false } }));
+  f.put(".codex/plugins/cache/openscout/scout/1.0/.mcp.json", '{"mcpServers":{"scout-chat-hosted":{"url":"https://example.org"}}}');
+  const check = doctorWiredCheck(f.env, host => ["claude", "codex"].includes(host) ? host : null);
+  expect(check.harnesses?.map(row => row.status)).toEqual(["missing", "missing"]);
+});
+
+test("legacy Antigravity conflict is actionable in host setup and doctor; direct duplicates are flagged", async () => {
+  using f = fixture();
+  f.put(".gemini/config/plugins/scout/mcp_config.json", local);
+  const legacy = f.put(".gemini/config/plugins/scout-antigravity/mcp_config.json", local);
+  const check = () => doctorWiredCheck(f.env, host => host === "antigravity" ? host : null);
+  const result = await runHostSetup(parseHostSetupOptions("antigravity", ["--no-hooks"]), undefined, {
+    env: f.env, installSkills: async () => ({ source: "fixture", entries: [] }),
+    installMcp: async () => { throw new Error("duplicate"); },
+  });
+  expect(result.mcp?.status).toBe("already_provided_by_plugin");
+  expect(result.plugin.detail).toContain("Remove the legacy scout-antigravity");
+  expect(renderDoctorCheck(check())).toContain("antigravity: duplicate");
+  rmSync(dirname(legacy), { recursive: true });
+  expect(check().state).toBe("working");
+  expect(check().harnesses).toEqual([{ host: "antigravity", status: "plugin" }]);
+  f.put(".gemini/config/mcp_config.json", local);
+  expect(check().harnesses?.[0]?.status).toBe("duplicate");
+});
+
+test("a second setup MCP pass makes no new registrations or config writes", async () => {
+  using f = fixture();
+  const { setupMcp } = await import("./setup.ts");
+  const { createScoutCommandContext } = await import("../context.ts");
+  f.put("scout", "#!/bin/sh\nexit 1\n");
+  for (const host of ["claude", "codex", "agy"]) {
+    f.put(host, `#!/bin/sh
+case "$2" in
+  get) test -e "$0.add" ;;
+  list) if test -e "$0.add"; then echo 'scout stdio'; fi ;;
+  add) echo registered >> "$0.add" ;;
+  *) exit 1 ;;
+esac
+`);
+  }
+  f.put(".cursor/mcp.json", "{}");
+  const context = createScoutCommandContext({ env: f.env, cwd: f.home, outputMode: "json" });
+  const first = setupMcp(context, true, false);
+  const cursor = join(f.home, ".cursor/mcp.json");
+  const timestamp = statSync(cursor).mtimeMs;
+  const second = setupMcp(context, true, false);
+  for (const host of ["codex", "claude", "antigravity", "cursor"]) {
+    expect(first.find(item => item.host === host)?.status).toBe("installed");
+    expect(second.find(item => item.host === host)?.status).toBe("already_installed");
+  }
+  expect(statSync(cursor).mtimeMs).toBe(timestamp);
+  for (const host of ["claude", "codex", "agy"]) {
+    expect(readFileSync(join(f.home, host + ".add"), "utf8")).toBe("registered\n");
+  }
+});

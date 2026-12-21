@@ -202,6 +202,8 @@ export async function runDoctorCommand(context: ScoutCommandContext, args: strin
     context.output.writeText(renderDoctorCheck(meshBridgeCheck));
     context.output.writeText(renderDoctorCheck(sharedMcpCheck));
     context.output.writeText(renderDoctorCheck(hostCheck));
+    const wired = await collectDoctorCheck("wired", context);
+    context.output.writeText(renderDoctorCheck(wired));
     const nativeSection = renderNativeScoutdDoctorSection(native);
     if (nativeSection) {
       context.output.writeText(nativeSection);
@@ -212,6 +214,7 @@ export async function runDoctorCommand(context: ScoutCommandContext, args: strin
       meshBridgeCheck,
       sharedMcpCheck,
       hostCheck,
+      wired,
       doctorNativeCheck(native),
     ], bun.supported);
     process.exitCode = repairFailed || native.fix.entries.some((entry) => entry.status === "failed") ? 1 : doctorExitCode(assessment);
@@ -221,18 +224,14 @@ export async function runDoctorCommand(context: ScoutCommandContext, args: strin
   writeDoctorJsonLine(context, { phase: "start", target: resolveScoutCoreReportTarget(context.env) });
   const catalog = await loadHarnessCatalogSnapshot({ localOnly: true });
   const report = await loadScoutCoreReport({ env: context.env, catalog });
-  const store = await collectDoctorCheck("store", context);
-  const meshBridge = await collectDoctorCheck("mesh-bridge", context);
-  const sharedMcp = await collectDoctorCheck("shared-mcp", context);
-  const host = await collectDoctorCheck("host", context);
+  const checksForNext = await Promise.all(DOCTOR_CHECK_NAMES.map(name => runDoctorCheck(name, {
+    cwd: options.currentDirectory, env: context.env,
+  })));
+  const byName = Object.fromEntries(checksForNext.map(check => [check.name, check]));
   const assessment = assessDoctorChecks([
     { state: coreServiceStateToDoctorState(report.service.state) },
-    store,
-    meshBridge,
-    sharedMcp,
-    host,
+    ...checksForNext,
   ], bun.supported);
-  const checksForNext = [store, meshBridge, sharedMcp, host];
   const firstImpaired = checksForNext.find((c) => c.state === "impaired") ?? checksForNext.find((c) => c.state === "inconclusive");
   const nextAction = firstImpaired?.next
     ? { check: firstImpaired.name, state: firstImpaired.state, detail: firstImpaired.detail, command: firstImpaired.next }
@@ -243,10 +242,17 @@ export async function runDoctorCommand(context: ScoutCommandContext, args: strin
     assessment,
     nextAction,
     report,
-    store,
-    meshBridge,
-    sharedMcp,
-    host,
+    broker: byName.broker,
+    native: byName.native,
+    runtimes: byName.runtimes,
+    identity: byName["mesh-identity"],
+    probes: byName.probes,
+    pq: byName["post-quantum"],
+    wired: byName.wired,
+    store: byName.store,
+    meshBridge: byName["mesh-bridge"],
+    sharedMcp: byName["shared-mcp"],
+    host: byName.host,
   });
   process.exitCode = doctorExitCode(assessment);
 }

@@ -24,7 +24,7 @@ export const SCOUT_COMMAND_GRAMMAR: Record<string, ScoutCommandGrammar> = {
     "handoffs": node("--connection= --limit= --task="),
     "dispatcher": node("--assurance= --channel= --connection= --default --explain= --file= --labels= --pause --policy= --resume --run --swarm= --trust-any-epoch --trust-authors= --trust-synced="),
   }),
-  "setup": node("--context-root= --default-harness= --source-root=", {
+  "setup": node("--context-root= --default-harness= --dry-run --no-mcp --source-root=", {
     "agents-md": node("--codex --dry-run --remove"),
     "permissions": node("--server="),
     "telemetry": node("--apply --dry-run --endpoint= --status"),

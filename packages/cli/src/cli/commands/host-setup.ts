@@ -1,3 +1,4 @@
+import { inspectScoutPlugins, pluginMcpOutcome } from "./mcp-install-wiring.ts";
 import { execFile } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
@@ -402,7 +403,7 @@ export function renderHostSetupHelp(host: SetupHostId): string {
 
 export type HostMcpSetupOutcome = {
   host: ScoutMcpInstallHost;
-  status: "installed" | "already_installed" | "skipped" | "failed";
+  status: "installed" | "already_installed" | "already_provided_by_plugin" | "skipped" | "failed";
   detail: string;
 };
 
@@ -480,9 +481,9 @@ type PluginDetection = {
   detail: string;
 };
 
-export function detectHostPluginState(host: SetupHostId, home: string): PluginDetection {
+export function detectHostPluginState(host: SetupHostId, home: string, env: NodeJS.ProcessEnv = {}): PluginDetection {
   if (host === "claude") {
-    const installedPath = join(home, ".claude", "plugins", "installed_plugins.json");
+    const installedPath = join(env.CLAUDE_CONFIG_DIR || join(home, ".claude"), "plugins", "installed_plugins.json");
     if (!existsSync(installedPath)) {
       return { installed: false, version: null, staleDevInstall: false, detail: "Claude Scout plugin is not installed yet." };
     }
@@ -517,16 +518,10 @@ export function detectHostPluginState(host: SetupHostId, home: string): PluginDe
     return { installed: false, version: null, staleDevInstall: false, detail: "Claude Scout plugin is not installed yet." };
   }
 
-  if (host === "antigravity") {
-    const candidates = [
-      join(home, ".gemini", "config", "plugins", "scout"),
-      join(home, ".gemini", "antigravity-cli", "plugins", "scout"),
-    ];
-    const found = candidates.find((candidate) => existsSync(candidate));
-    if (found) {
-      return { installed: true, version: null, staleDevInstall: false, detail: `Antigravity Scout plugin found at ${found}.` };
-    }
-    return { installed: false, version: null, staleDevInstall: false, detail: "Antigravity Scout plugin is not installed yet." };
+  if (host === "antigravity" || host === "codex" || host === "cursor") {
+    const plugin = inspectScoutPlugins(host, { ...env, HOME: home });
+    return { installed: plugin.installed, version: null, staleDevInstall: plugin.legacy,
+      detail: plugin.advice || (plugin.installed ? "Scout plugin is installed." : "Scout plugin is not installed yet.") };
   }
 
   if (host === "pi") {
@@ -648,31 +643,7 @@ export async function runHostSetup(
     skillsResult = { status: "skipped", entries: [] };
   }
 
-  // 2. MCP server registration
-  let mcpOutcome: HostMcpSetupOutcome | null = null;
-  if (spec.mcpHost) {
-    try {
-      mcpOutcome = await (deps.installMcp ?? defaultInstallMcp)({
-        host: spec.mcpHost,
-        env,
-        force: options.force,
-        dryRun: options.dryRun,
-        shared: options.shared,
-        context,
-      });
-    } catch (error) {
-      mcpOutcome = {
-        host: spec.mcpHost,
-        status: "failed",
-        detail: error instanceof Error ? error.message : String(error),
-      };
-    }
-    if (mcpOutcome.status === "failed") {
-      nextSteps.push(`Retry MCP install: scout mcp install --host ${spec.mcpHost} --force`);
-    }
-  }
-
-  // 3. Claude statusline
+  // 2. Claude statusline
   let statuslineOutcome: HostSetupReport["statusline"] = null;
   if (spec.hasStatusline) {
     if (options.dryRun) {
@@ -682,7 +653,7 @@ export async function runHostSetup(
     }
   }
 
-  // 4. Runtime hooks
+  // 3. Runtime hooks
   let hooksOutcome: HostHooksSetupOutcome | null = null;
   if (spec.hookTarget) {
     if (options.noHooks) {
@@ -698,7 +669,7 @@ export async function runHostSetup(
     }
   }
 
-  // 4b. Codex global AGENTS.md block (~/.codex/AGENTS.md) so Codex sees Scout
+  // 4. Codex global AGENTS.md block (~/.codex/AGENTS.md) so Codex sees Scout
   // capabilities & skill names even when SKILL.md descriptions are stripped.
   let agentsMdOutcome: AgentGuideResult | null = null;
   if (options.host === "codex") {
@@ -721,7 +692,7 @@ export async function runHostSetup(
       applyCommand: null,
     };
   } else {
-    const detected = detectHostPluginState(options.host, home);
+    const detected = detectHostPluginState(options.host, home, env);
     const cliSteps = spec.plugin.cliInstall ?? [];
     const installCommands = cliSteps.map((step) => step.display);
     const interactiveCommands = [...(spec.plugin.interactiveCommands ?? [])];
@@ -733,7 +704,7 @@ export async function runHostSetup(
         pluginName: spec.plugin.pluginName,
         repositoryUrl: spec.plugin.repositoryUrl,
         installedVersion: detected.version,
-        staleDevInstall: false,
+        staleDevInstall: detected.staleDevInstall,
         detail: detected.detail,
         installCommands,
         interactiveCommands,
@@ -817,6 +788,30 @@ export async function runHostSetup(
       } else if (spec.plugin.repositoryUrl && spec.plugin.repositoryUrl !== spec.agentGuideUrl) {
         nextSteps.push(`Host plugin repo: ${spec.plugin.repositoryUrl}`);
       }
+    }
+  }
+
+  // Inspect after the native installer so a newly installed plugin wins.
+  let mcpOutcome: HostMcpSetupOutcome | null = null;
+  if (spec.mcpHost) {
+    try {
+      mcpOutcome = pluginMcpOutcome(spec.mcpHost, { ...env, HOME: home }) ?? await (deps.installMcp ?? defaultInstallMcp)({
+        host: spec.mcpHost,
+        env: { ...env, HOME: home },
+        force: options.force,
+        dryRun: options.dryRun,
+        shared: options.shared,
+        context,
+      });
+    } catch (error) {
+      mcpOutcome = {
+        host: spec.mcpHost,
+        status: "failed",
+        detail: error instanceof Error ? error.message : String(error),
+      };
+    }
+    if (mcpOutcome.status === "failed") {
+      nextSteps.push(`Retry MCP install: scout mcp install --host ${spec.mcpHost} --force`);
     }
   }
 

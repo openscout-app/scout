@@ -8,11 +8,18 @@ import { runScoutSetup } from "../../lib/core/setup/service.ts";
 import { renderScoutSetupReport } from "../../lib/ui/terminal/setup.ts";
 import { resolveOpenScoutSupportPaths } from "@openscout/runtime/config";
 import { ensureOperatorAttributionKey } from "@openscout/runtime/mesh";
-import { loadHostInventory } from "../../lib/host/inventory.ts";
-import { planHostRepair } from "../../lib/host/repair.ts";
+import { existsSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { installScoutSkillToHarnesses } from "@openscout/runtime/setup";
+import { defaultOperatorAttributionKeyFile } from "@openscout/runtime/mesh/local-auth";
+import { nodeIdentityPath } from "@openscout/runtime/mesh/node-identity";
+import { resolveBrokerServiceAdapter } from "@openscout/runtime/broker-process-manager";
+import { isProdOpenScoutInstance, resolveOpenScoutInstanceName } from "@openscout/runtime/instance";
+import { isClaudeStatuslineWrapperIsolatedFromSettings, resolveClaudeStatuslineWrapperPath } from "@openscout/runtime/claude-statusline";
 import { reconcileBundledExtensions } from "../../lib/host/reconcile.ts";
 import { scoutTuiNeedsDownload, SCOUT_TUI_INSTALL_OFFER } from "./tui.ts";
-import { installScoutMcpForHosts } from "./mcp-install.ts";
+import { installScoutMcpForHosts, resolveExecutableFromSearchPath } from "./mcp-install.ts";
 import {
   ALL_AUTO_MCP_HOSTS,
   buildSetupHostHints,
@@ -109,25 +116,48 @@ export async function runSetupCommand(context: ScoutCommandContext, args: string
   }
   const options = parseSetupCommandOptions(args, defaultScoutContextDirectory(context));
   if (options.dryRun) {
-    const inventory = await loadHostInventory({ env: context.env });
-    const plan = planHostRepair(inventory, { yes: false, force: false });
-    const extensions = reconcileBundledExtensions({ env: context.env, dryRun: true });
-    const preview = {
-      schema: "scout.setup.plan/v1",
-      dryRun: true,
-      verdict: inventory.verdict,
-      complete: inventory.complete,
-      nextAction: inventory.nextAction,
-      extensions,
-      ...plan,
-    };
+    const env = context.env;
+    const paths = resolveOpenScoutSupportPaths();
+    const skills = (await installScoutSkillToHarnesses({ dryRun: true })).entries;
+    const extensions = reconcileBundledExtensions({ env, dryRun: true });
+    const instance = resolveOpenScoutInstanceName(env);
+    const settings = join(env.HOME || homedir(), ".claude", "settings.json");
+    const wrapper = resolveClaudeStatuslineWrapperPath();
+    // Mirror the installer guards without invoking its login shell.
+    const statusline = !isProdOpenScoutInstance(instance) && env.OPENSCOUT_STATUSLINE_INSTANCE?.toLowerCase() !== instance
+      ? "skip: non-prod-instance"
+      : isClaudeStatuslineWrapperIsolatedFromSettings(settings, wrapper)
+        ? "skip: isolated-support-directory"
+        : env.OPENSCOUT_SCOUT_COMMAND?.trim() || resolveExecutableFromSearchPath(["scout"], env)
+          || process.argv[1]?.split("/").pop()?.startsWith("scout") || existsSync(join(import.meta.dir, "../../main.ts"))
+          ? "write wrapper and update settings" : "skip: scout-cli-not-found";
+    const key = defaultOperatorAttributionKeyFile(paths.supportDirectory);
+    const identity = nodeIdentityPath(undefined, { env });
+    const adapter = resolveBrokerServiceAdapter(env);
+    const steps = [
+      { kind: "project", target: options.currentDirectory, action: "ensure local configuration" },
+      ...options.sourceRoots.map(target => ({ kind: "source-root", target, action: "add to discovery" })),
+      ...(options.defaultHarness ? [{ kind: "default-harness", target: options.defaultHarness, action: "select" }] : []),
+      { kind: "settings", target: paths.settingsPath, action: "update onboarding and project discovery" },
+      { kind: "catalog", target: paths.harnessCatalogPath, action: "refresh" },
+      { kind: "registry", target: paths.relayAgentsRegistryPath, action: "refresh" },
+      { kind: "ledger", target: paths.managedInstallsPath, action: "record managed installs" },
+      ...skills.map(entry => ({ kind: "skill", target: entry.target, action: existsSync(entry.target) ? "refresh" : "write" })),
+      { kind: "statusline", target: [settings, wrapper].join(", "), action: statusline },
+      { kind: "operator-key", target: key, action: existsSync(key) ? "skip: retain existing key" : "create owner-only key" },
+      { kind: "identity", target: identity, action: existsSync(identity) ? "skip: retain existing identity" : "initialize on runtime start" },
+      { kind: "service", target: adapter, action: adapter === "headless-foreground"
+        ? "skip start; show foreground handoff if offline" : "start if unhealthy; skip if healthy" },
+      { kind: "runtime", target: "broker", action: "verify health and request mesh discovery when reachable" },
+    ];
+    const mcp = setupMcp(context, options.installMcp, true);
+    const preview = { schema: "scout.setup.plan/v1", dryRun: true, steps, extensions, mcp,
+      currentDirectory: options.currentDirectory, sourceRoots: options.sourceRoots, defaultHarness: options.defaultHarness };
     context.output.writeValue(preview, () => [
-      "Scout setup preview (dry run — no files or services changed)",
-      `Host verdict: ${inventory.verdict}${inventory.complete ? "" : " (incomplete)"}`,
-      ...extensions.map((ext) => `extension ${ext.name}: ${ext.status}`),
-      ...plan.steps.map((step) => `plan: ${step.kind} ${step.target} — ${step.reason}`),
-      ...plan.holds.map((step) => `held: ${step.kind} ${step.target} — ${step.reason}`),
-      ...plan.proposals.map((step) => `proposal: ${step.reason} (${step.command ?? "scout doctor --fix --yes --force"})`),
+      "Scout setup preview (dry run; no changes)",
+      ...extensions.map(ext => `extension ${ext.name}: ${ext.status}`),
+      ...steps.map(step => `${step.kind} ${step.target}: ${step.action}`),
+      ...mcp.map(item => `MCP ${item.host}: ${item.status === "installed" ? "would install" : item.status} - ${item.detail}`),
     ].join("\n"));
     return;
   }
@@ -139,20 +169,7 @@ export async function runSetupCommand(context: ScoutCommandContext, args: string
   // Created once, owner-only; agents never receive it.
   const operatorKey = ensureOperatorAttributionKey(resolveOpenScoutSupportPaths().supportDirectory);
   const report = await runScoutSetup(options);
-  let mcpOutcomes: HostMcpSetupOutcome[] = [];
-  if (options.installMcp) {
-    try {
-      mcpOutcomes = installScoutMcpForHosts({
-        env: context.env,
-        hosts: [...ALL_AUTO_MCP_HOSTS],
-        force: false,
-        dryRun: false,
-        context,
-      });
-    } catch {
-      mcpOutcomes = [];
-    }
-  }
+  const mcpOutcomes = options.installMcp ? setupMcp(context, true, false) : [];
   const hostGuides = buildSetupHostHints(mcpOutcomes);
   const fullReport = {
     ...report,
@@ -180,4 +197,15 @@ export async function runSetupCommand(context: ScoutCommandContext, args: string
   if (context.output.mode !== "json" && scoutTuiNeedsDownload({ env: context.env, cwd: options.currentDirectory })) {
     context.output.writeText(SCOUT_TUI_INSTALL_OFFER);
   }
+}
+
+export function setupMcp(context: ScoutCommandContext, enabled: boolean, dryRun: boolean): HostMcpSetupOutcome[] {
+  return ALL_AUTO_MCP_HOSTS.map(host => {
+    if (!enabled) return { host, status: "skipped", detail: "Disabled by --no-mcp." };
+    try {
+      return installScoutMcpForHosts({ env: context.env, hosts: [host], force: false, dryRun, context })[0]!;
+    } catch (error) {
+      return { host, status: "failed", detail: error instanceof Error ? error.message : String(error) };
+    }
+  });
 }

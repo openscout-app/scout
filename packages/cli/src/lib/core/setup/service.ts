@@ -51,7 +51,7 @@ export type ScoutSetupReport = {
   claudeStatusline: ClaudeStatuslineInstallReport;
   mcp?: Array<{
     host: string;
-    status: "installed" | "already_installed" | "skipped" | "failed";
+    status: "installed" | "already_installed" | "already_provided_by_plugin" | "skipped" | "failed";
     detail: string;
   }>;
   hostGuides?: Array<{
