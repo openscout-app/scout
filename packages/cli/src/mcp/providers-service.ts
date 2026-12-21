@@ -56,6 +56,8 @@ export type ProvidersActionResult = {
 };
 
 export type ProvidersServiceDependencies = {
+  /** Named-host reads must not consume or expose this host's watches. */
+  remoteObservation?: boolean;
   env: NodeJS.ProcessEnv;
   readUsage: (options: { refresh?: boolean }) => Promise<ProviderUsageReport>;
   now?: number;
@@ -254,16 +256,8 @@ export async function executeProvidersAction(
   const report = await deps.readUsage({ refresh: input.refresh ?? false });
   const pools = providerPoolsFromUsageReport(report);
 
-  // Evaluate any existing watches for this session on every observation read.
-  const evaluated = await evaluateStoredQuotaWatches({
-    pools,
-    ownerSessionId: identity.sessionId ?? null,
-    identity,
-    now,
-    filePath: deps.watchStorePath,
-    onFire: deps.onWatchFired,
-  });
-
+  if (deps.remoteObservation && (input.watch || input.unwatch)) throw new Error("Quota watches are local-only.");
+  // A cancellation must win over a simultaneous threshold crossing.
   let unwatchResult: ProvidersActionResult["unwatch"];
   if (input.unwatch) {
     unwatchResult = cancelQuotaWatch({
@@ -272,6 +266,16 @@ export async function executeProvidersAction(
       filePath: deps.watchStorePath,
     });
   }
+
+  // Evaluate any existing watches for this session on every observation read.
+  const evaluated = deps.remoteObservation ? { fired: [], active: [] } : await evaluateStoredQuotaWatches({
+    pools,
+    ownerSessionId: identity.sessionId ?? null,
+    identity,
+    now,
+    filePath: deps.watchStorePath,
+    onFire: deps.onWatchFired,
+  });
 
   let watchResult: ProvidersActionResult["watch"];
   if (input.watch) {
@@ -316,7 +320,7 @@ export async function executeProvidersAction(
     }
   }
 
-  const activeWatches = listQuotaWatches({
+  const activeWatches = deps.remoteObservation ? [] : listQuotaWatches({
     filePath: deps.watchStorePath,
     ownerSessionId: identity.sessionId ?? null,
     activeOnly: true,

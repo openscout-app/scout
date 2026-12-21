@@ -20,6 +20,7 @@ import type {
 import { listQuotaWatches } from "@openscout/runtime";
 import {
   executeProvidersAction,
+  resolveExecutionIdentity,
   renderProvidersActionText,
 } from "../../mcp/providers-service.ts";
 import {
@@ -400,6 +401,7 @@ export async function runProvidersCommand(
       },
       {
         env: context.env,
+        remoteObservation: Boolean(options.onHost),
         readUsage: (readOpts) => readScopedUsage(Boolean(readOpts.refresh), options.onHost),
         now: dependencies.now,
         watchStorePath: dependencies.watchStorePath,
@@ -412,7 +414,9 @@ export async function runProvidersCommand(
 
   if (options.command === "watch") {
     if (options.mode === "list") {
+      const identity = dependencies.executionIdentity ?? await resolveExecutionIdentity(context.env);
       const watches = listQuotaWatches({
+        ownerSessionId: identity.sessionId ?? null,
         filePath: dependencies.watchStorePath,
         now: dependencies.now,
       });

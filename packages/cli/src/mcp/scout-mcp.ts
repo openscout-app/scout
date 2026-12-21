@@ -9525,6 +9525,7 @@ export function createScoutMcpServer(options: {
               readLocalUsage: () => readLocalUsage({ refresh: Boolean(localArgs.refresh) }),
             });
         const actionResult = await executeProvidersAction(localArgs, {
+          remoteObservation: true,
           env,
           readUsage: async () => remote.usage,
           watchStorePath: deps.providerQuotaWatchStorePath,

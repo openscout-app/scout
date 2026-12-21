@@ -131,7 +131,7 @@ export function listQuotaWatches(options: {
       : watch
   ));
   return watches.filter((watch) => {
-    if (options.ownerSessionId && watch.ownerSessionId !== options.ownerSessionId) return false;
+    if (options.ownerSessionId !== undefined && watch.ownerSessionId !== options.ownerSessionId) return false;
     if (options.activeOnly && watch.status !== "active") return false;
     return true;
   });
@@ -219,7 +219,7 @@ export function cancelQuotaWatch(input: CancelQuotaWatchInput): CancelQuotaWatch
     return { cancelled: false, watch: null, reason: `Watch ${id} was not found.` };
   }
   const existing = watches[index]!;
-  if (input.ownerSessionId && existing.ownerSessionId && existing.ownerSessionId !== input.ownerSessionId) {
+  if (input.ownerSessionId !== undefined && existing.ownerSessionId !== input.ownerSessionId) {
     return {
       cancelled: false,
       watch: null,
@@ -253,7 +253,7 @@ export async function evaluateStoredQuotaWatches(
   let changed = false;
   const nextWatches = watches.map((watch) => {
     if (watch.status !== "active") return watch;
-    if (input.ownerSessionId && watch.ownerSessionId !== input.ownerSessionId) return watch;
+    if (input.ownerSessionId !== undefined && watch.ownerSessionId !== input.ownerSessionId) return watch;
     const decision = evaluateQuotaWatch({
       watch,
       pools: input.pools,
@@ -296,7 +296,7 @@ export async function evaluateStoredQuotaWatches(
   }
   const active = nextWatches.filter((watch) => (
     watch.status === "active"
-    && (!input.ownerSessionId || watch.ownerSessionId === input.ownerSessionId)
+    && (input.ownerSessionId === undefined || watch.ownerSessionId === input.ownerSessionId)
   ));
   return { fired, active, changed };
 }

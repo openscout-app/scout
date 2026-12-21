@@ -148,6 +148,18 @@ describe("scout providers advise and watch CLI", () => {
     expect(listRun.texts[0]).toContain(regValue.watch.watch.id);
     expect(listRun.texts[0]).toContain("Switch to final summary");
 
+    const { executeProvidersAction } = await import("../../mcp/providers-service.ts");
+    const { readProviderUsage } = await import("./providers.ts");
+    const observation = {
+      env: {}, now: NOW, watchStorePath, identity: deps.executionIdentity,
+      readUsage: () => readProviderUsage(recover.context, { ...deps, readApp: async () => makeAppBody(10, 10) }),
+    };
+    const remote = await executeProvidersAction({}, { ...observation, remoteObservation: true });
+    expect(remote.triggeredWatches).toBeUndefined();
+    expect(remote.status.watches).toEqual([]);
+    const local = await executeProvidersAction({}, observation);
+    expect(local.triggeredWatches).toMatchObject([{ thresholdRemainingAtLeast: 40 }]);
+
     // Cancel watch.
     const cancelRun = makeContext();
     await runProvidersCommand(cancelRun.context, ["watch", "--cancel", regValue.watch.watch.id], deps);
