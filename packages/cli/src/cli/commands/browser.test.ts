@@ -2,7 +2,10 @@ import { describe, expect, test } from "bun:test";
 import type { BrowserActionRequest, BrowserAdapterHealth, BrowserReceipt } from "@openscout/protocol";
 import { BrowserRouter, type BrowserAdapter } from "@openscout/runtime";
 import { createScoutCommandContext, type ScoutCommandContext } from "../context.ts";
-import { runBrowserCommand } from "./browser.ts";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { companionFolder, runBrowserCommand } from "./browser.ts";
 
 function makeContext(outputMode: "plain" | "json" = "plain"): { context: ScoutCommandContext; lines: string[] } {
   const lines: string[] = [];
@@ -205,4 +208,43 @@ describe("scout browser CLI", () => {
       runBrowserCommand(blankTabArg.context, ["close", "--tab", "   "], router),
     ).rejects.toThrow("Invalid tabId");
   });
+});
+
+test("setup fetches once on a cold cache, preferring packaged files then explicit overrides", async () => {
+  const cli = mkdtempSync(join(tmpdir(), "scout-cli-"));
+  const output = join(cli, "cache");
+  let downloads = 0;
+  const options = { cli, output, override: "", download: async (_repo: string, source: string) => {
+    downloads++;
+    mkdirSync(join(source, "src"));
+    for (const name of ["manifest.json", "setup.html", "bridge.html"]) writeFileSync(join(source, name), "{}");
+    for (const name of ["service-worker", "setup-page", "bridge-page", "messages", "page-actions"]) {
+      writeFileSync(join(source, "src", name + ".ts"), "export const ready = true;");
+    }
+  } };
+  try {
+    expect(await companionFolder(true, undefined, options)).toBeUndefined();
+    expect(downloads).toBe(0);
+    expect(await companionFolder(false, undefined, options)).toBe(output);
+    expect(await companionFolder(false, undefined, options)).toBe(output);
+    expect(downloads).toBe(1);
+    const packaged = join(cli, "browser-companion");
+    await companionFolder(false, undefined, { ...options, output: packaged });
+    expect(await companionFolder(true, undefined, options)).toBe(packaged);
+    expect(await companionFolder(true, undefined, { ...options, override: output })).toBe(output);
+  } finally { rmSync(cli, { recursive: true, force: true }); }
+});
+
+test("setup identifies outdated sources and includes the bundler cause", async () => {
+  const cli = mkdtempSync(join(tmpdir(), "scout-cli-"));
+  const options = { cli, override: cli, output: join(cli, "cache") };
+  try {
+    mkdirSync(join(cli, "src"));
+    writeFileSync(join(cli, "src/service-worker.ts"), 'import "./missing-module.ts";');
+    await expect(companionFolder(false, undefined, options)).rejects.toThrow(/setup.html.*setup-page.ts/);
+    for (const file of ["manifest.json", "setup.html", "bridge.html", "src/setup-page.ts", "src/bridge-page.ts", "src/messages.ts", "src/page-actions.ts"]) {
+      writeFileSync(join(cli, file), "{}");
+    }
+    await expect(companionFolder(false, undefined, options)).rejects.toThrow(/missing-module.ts/);
+  } finally { rmSync(cli, { recursive: true, force: true }); }
 });

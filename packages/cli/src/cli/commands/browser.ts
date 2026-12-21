@@ -1,6 +1,6 @@
 import { existsSync } from "node:fs";
-import { copyFile, mkdir } from "node:fs/promises";
-import { homedir } from "node:os";
+import { copyFile, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { homedir, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -271,47 +271,87 @@ function renderSetupReport(report: ScoutProfileSetupReport): string {
   return lines.join("\n");
 }
 
-// Resolve relative to this CLI checkout, never the caller's working directory.
-// Bundle static entries ourselves: do not execute a discovered package script.
-async function companionFolder(dryRun: boolean, guide?: (text: string) => void) {
-  const override = process.env.SCOUT_BROWSER_COMPANION_DIR?.trim();
-  const output = join(homedir(), ".openscout", "browser-companion");
-  if (!override) {
-    const packaged = join(dirname(fileURLToPath(import.meta.url)), "browser-companion");
-    if (companionBuilt(packaged)) return packaged;
-    if (companionBuilt(output)) return output;
-  }
-  let root = dirname(fileURLToPath(import.meta.url));
-  while (dirname(root) !== root && !existsSync(join(root, ".git"))) root = dirname(root);
-  if (!override && dirname(root) === root) return;
-  const { NATIVE_CANDIDATE_SOURCE_REPOSITORIES } = await import("./install.ts");
-  const sibling = NATIVE_CANDIDATE_SOURCE_REPOSITORIES[0]!.split("/").at(-1)!;
-  const source = override ? resolve(override) : resolve(root, "..", sibling, "packages/browser-companion");
-  if (companionBuilt(source)) return source;
-  if (companionBuilt(join(source, "dist"))) return join(source, "dist");
-  if (dryRun || !existsSync(join(source, "src/service-worker.ts"))) return;
-  if (typeof Bun === "undefined") {
-    guide?.("Run Scout with Bun to build the Companion extension.");
-    return;
-  }
-  try {
-    await mkdir(output, { recursive: true });
-    const result = await Bun.build({
-      entrypoints: ["service-worker", "setup-page", "bridge-page"].map(name => join(source, "src", name + ".ts")),
-      outdir: output, target: "browser", format: "esm", naming: "[name].js",
+const companionRevision = "f99d58cc6dddc89877e0709e050dc27f87a2f9bb";
+const entries = ["service-worker", "setup-page", "bridge-page"];
+const assets = ["setup.html", "bridge.html", "manifest.json"];
+const inputs = [...assets, ...entries.map(name => `src/${name}.ts`), "src/messages.ts", "src/page-actions.ts"];
+
+// Fetch only the pinned extension inputs. Never run scripts from the apps checkout.
+async function fetchCompanion(repository: string, source: string) {
+  await mkdir(join(source, "src"));
+  for (const file of inputs) {
+    const path = `repos/${repository}/contents/packages/browser-companion/${file}?ref=${companionRevision}`;
+    const child = Bun.spawn(["gh", "api", "--hostname", "github.com", path, "-H", "Accept: application/vnd.github.raw+json"], {
+      stdin: "ignore", stdout: "pipe", stderr: "pipe", timeout: 15000,
     });
-    if (!result.success) throw new Error(result.logs.join("\n"));
-    for (const name of ["setup.html", "bridge.html", "manifest.json"]) {
-      await copyFile(join(source, name), join(output, name));
+    const [code, data, error] = await Promise.all([child.exited, new Response(child.stdout).bytes(), new Response(child.stderr).text()]);
+    if (code !== 0) throw new Error(`${file}: ${error.trim() || "gh api failed"}`);
+    await writeFile(join(source, file), data);
+  }
+}
+
+function buildDiagnostic(error: unknown): string {
+  if (error instanceof AggregateError && error.errors.length) return error.errors.map(buildDiagnostic).join("\n");
+  return String(error);
+}
+
+// Resolve relative to this CLI checkout, never the caller's working directory.
+export async function companionFolder(dryRun: boolean, guide?: (text: string) => void, {
+  override = process.env.SCOUT_BROWSER_COMPANION_DIR?.trim(),
+  output = join(homedir(), ".openscout", "browser-companion"),
+  cli = dirname(fileURLToPath(import.meta.url)),
+  download = fetchCompanion,
+} = {}) {
+  const packaged = join(cli, "browser-companion");
+  if (!override && companionBuilt(packaged)) return packaged;
+  if (!override && companionBuilt(output)) return output;
+  let root = cli;
+  while (dirname(root) !== root && !existsSync(join(root, ".git"))) root = dirname(root);
+  const { NATIVE_CANDIDATE_SOURCE_REPOSITORIES } = await import("./install.ts");
+  const repository = NATIVE_CANDIDATE_SOURCE_REPOSITORIES[0]!;
+  const sibling = resolve(root, "..", repository.split("/").at(-1)!, "packages/browser-companion");
+  let source = override ? resolve(override) : dirname(root) !== root && existsSync(sibling) ? sibling : "";
+  if (source && companionBuilt(source)) return source;
+  if (source && companionBuilt(join(source, "dist"))) return join(source, "dist");
+  if (dryRun) return;
+  if (typeof Bun === "undefined") throw new Error("Run Scout with Bun to build the Companion extension.");
+  let temporary: string | undefined;
+  try {
+    if (!source) {
+      guide?.("Fetching pinned Companion sources with gh…");
+      temporary = source = await mkdtemp(join(tmpdir(), "scout-companion-"));
+      try {
+        await download(repository, source);
+      } catch (error) {
+        throw new Error(`Companion download failed: ${String(error)}. Install gh and sign in with read access to ${repository}.`);
+      }
     }
+    const missing = inputs.filter(file => !existsSync(join(source, file)));
+    if (missing.length) throw new Error(`Incompatible Companion at ${source}: missing ${missing.join(", ")}.`);
+    await mkdir(output, { recursive: true });
+    try {
+      const result = await Bun.build({
+        entrypoints: entries.map(name => join(source, "src", name + ".ts")),
+        outdir: output, target: "browser", format: "esm", naming: "[name].js", throw: false,
+      });
+      if (!result.success) throw new AggregateError(result.logs, "Bundle failed");
+    } catch (error) {
+      throw new Error("Companion build failed: " + buildDiagnostic(error));
+    }
+    for (const name of assets) await copyFile(join(source, name), join(output, name));
+    if (!companionBuilt(output)) throw new Error("Companion build incomplete.");
     return output;
-  } catch (error) {
-    guide?.(`Companion build failed: ${String(error)}`);
+  } finally {
+    if (temporary) await rm(temporary, { recursive: true, force: true });
   }
 }
 
 const defaultScoutProfileSetup: ScoutProfileSetupRunner = async (options) => {
-  const extensionDir = await companionFolder(options.dryRun, options.guide);
+  let extensionError: string | undefined;
+  const extensionDir = await companionFolder(options.dryRun, options.guide).catch(error => {
+    extensionError = error instanceof Error ? error.message : String(error);
+    return undefined;
+  });
   if (!options.dryRun && extensionDir && options.guide && process.platform === "darwin" && typeof Bun !== "undefined") {
     try {
       if (await Bun.spawn(["/usr/bin/pbcopy"], { stdin: new TextEncoder().encode(extensionDir) }).exited === 0) {
@@ -321,7 +361,7 @@ const defaultScoutProfileSetup: ScoutProfileSetupRunner = async (options) => {
   }
   return setupScoutChromeProfile({
     ...options, native: createScoutNativeBrowserAdapter(), companion: createScoutCompanionAdapter(),
-    extensionDir, timeoutMs: options.guide ? 120_000 : 0,
+    extensionDir, extensionError, timeoutMs: options.guide ? 120_000 : 0,
   });
 };
 

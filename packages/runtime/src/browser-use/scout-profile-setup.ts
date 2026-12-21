@@ -41,6 +41,7 @@ export async function setupScoutChromeProfile(args: {
   dryRun?: boolean;
   profile?: string;
   extensionDir?: string;
+  extensionError?: string;
   guide?: (message: string) => void;
   timeoutMs?: number;
 }): Promise<ScoutProfileSetupReport> {
@@ -78,11 +79,12 @@ export async function setupScoutChromeProfile(args: {
   const built = folder && companionBuilt(folder) ? folder : undefined;
   if (built) steps.push({ id: "files", status: "ok", detail: built });
   else if (!paired() && !bridge.unassigned.length) {
-    steps.push({ id: "files", status: "missing", detail: "Companion files not ready.",
+    steps.push({ id: "files", status: "missing", detail: args.extensionError ?? "Companion files not ready.",
       next: dryRun ? "Run `scout browser setup` to prepare the extension."
-        : "Set SCOUT_BROWSER_COMPANION_DIR to the Companion package or built extension and retry setup." });
+        : "Set SCOUT_BROWSER_COMPANION_DIR to the current packages/browser-companion folder (with setup.html and src/setup-page.ts) or its built dist directory and retry setup." });
   }
 
+  let waited = false;
   if (!dryRun && !paired() && bridge.running && defaultRole && (built || bridge.unassigned.length)
       && !steps.some(s => s.id === "chrome" && s.status === "missing")) {
     if (!access) {
@@ -100,6 +102,7 @@ export async function setupScoutChromeProfile(args: {
     const deadline = Date.now() + (args.timeoutMs ?? 0);
     if (args.timeoutMs) args.guide?.("Waiting for Chrome to connect…");
     while (!paired() && Date.now() < deadline) {
+      waited = true;
       await new Promise(resolve => setTimeout(resolve, Math.min(1000, deadline - Date.now())));
       bridge = await args.companion.bridgeState();
     }
@@ -116,7 +119,7 @@ export async function setupScoutChromeProfile(args: {
     steps.push({ id: "extension", status: "ok", detail: "Scout Browser Companion connected. " + login });
   } else {
     steps.push({ id: "extension", status: bridge.unassigned.length ? "not_set_up" : "missing",
-      detail: (args.timeoutMs && !dryRun && bridge.running && (openedWindow || access) ? "Timed out. " : "") + "No paired Chrome extension.",
+      detail: (waited && bridge.running ? "Timed out. " : "") + "No paired Chrome extension.",
       next: bridge.unassigned.length ? COMPANION_NOT_SET_UP_MESSAGE : scoutCompanionInstallSteps(built) });
   }
   return finish();

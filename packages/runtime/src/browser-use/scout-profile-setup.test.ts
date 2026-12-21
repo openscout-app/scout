@@ -77,6 +77,11 @@ describe("Scout profile setup", () => {
       chmodSync(join(f.chromeDir, "Local State"), 0);
       const report = await setupScoutChromeProfile({ native: f.native, companion: companionWith(null), dryRun: true });
       expect(report.next).toContain("TCC");
+      const options = { native: f.native, companion: companionWith({ browsers: [] }), timeoutMs: 10 };
+      const missing = await setupScoutChromeProfile(options);
+      expect(missing.steps.at(-1)?.detail).not.toContain("Timed out");
+      const expired = await setupScoutChromeProfile({ ...options, extensionDir: f.extensionDir });
+      expect(expired.steps.at(-1)?.detail).toContain("Timed out");
       for (const action of ["open", "profiles"] as const) {
         const receipt = await f.native.execute({ action, mode: "regular", driverId: "agent", url: "https://example.com" });
         expect(receipt.data).toMatchObject({ code: "chrome_access_denied", next: report.next });
