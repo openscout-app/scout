@@ -11,7 +11,7 @@ import {
   legacyMeshBridgeLaunchAgentPath,
   legacyMeshBridgeLaunchdTarget,
   meshBridgeConfigPath,
-  meshBridgeStatePath,
+  meshBridgeStatePath, readBridgeGeneration,
   waitForLaunchdJobAbsent,
 } from "@openscout/runtime";
 import { resolveOpenScoutSupportPaths } from "@openscout/runtime/config";
@@ -400,6 +400,9 @@ async function bridgeStatus(context: ScoutCommandContext): Promise<void> {
   const pidAlive = typeof state.pid === "number" && isProcessAlive(state.pid);
   const label = state.state === "running" && !pidAlive ? "stale (scout-base not running?)" : state.state ?? "unknown";
   context.stdout(`mesh bridge: ${label}${pidAlive ? ` (pid ${state.pid})` : ""}${state.reason ? ` — ${state.reason}` : ""}`);
+  const generation = pidAlive && state.state === "running" && readBridgeGeneration(supportDirectory(), state.pid);
+  if (generation) context.stdout(`  node=${generation.node} version=${generation.version} digest=${generation.digest} connectedSince=${new Date(generation.connectedSince).toISOString()} bridgeEpoch=${generation.bridgeEpoch}`);
+  else if (pidAlive) context.stdout("  relay generation unconfirmed");
   if (state.entrypoint) context.stdout(`  entrypoint: ${state.entrypoint}`);
   context.stdout(`  logs: ${join(supportDirectory(), "logs", "base", "mesh-bridge.stderr.log")}`);
 }

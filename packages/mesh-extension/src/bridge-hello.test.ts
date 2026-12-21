@@ -24,6 +24,7 @@ describe("bridge_hello handshake and upgrade query params", () => {
   test("sends bridge_hello with pinned catalogDigest on WebSocket open", async () => {
     const original = globalThis.WebSocket;
     let capturedUrl = "";
+    let generation: unknown;
     const sent: Array<Record<string, unknown>> = [];
 
     class FakeSocket extends EventTarget {
@@ -35,6 +36,9 @@ describe("bridge_hello handshake and upgrade query params", () => {
         queueMicrotask(() => this.dispatchEvent(new Event("open")));
       }
       send(data: string) {
+        if (JSON.parse(data).kind === "bridge_hello") this.dispatchEvent(new MessageEvent("message", {
+          data: JSON.stringify({v:1,kind:"bridge_ack",bridgeEpoch:17,connectedSince:1234,node:"example"}),
+        }));
         sent.push(JSON.parse(data) as Record<string, unknown>);
       }
       close() {
@@ -50,6 +54,7 @@ describe("bridge_hello handshake and upgrade query params", () => {
     let handle: Awaited<ReturnType<typeof startScoutMeshMcpBridge>> | undefined;
     try {
       handle = await startScoutMeshMcpBridge({
+        onGeneration: value => { generation = value; },
         relayUrl: "https://mcp.openscout.app/v1/mcp",
         token: "fixture-secret",
         senderId: "bridge",
@@ -59,6 +64,7 @@ describe("bridge_hello handshake and upgrade query params", () => {
         toolNames: [...SCOUT_MCP_CORE_TOOL_NAMES],
       });
       await Bun.sleep(20);
+      expect(generation).toEqual({bridgeEpoch:17,connectedSince:1234,node:"example",version:"0.10.2",digest:computeCoreToolCatalogDigest()});
       const parsedUrl = new URL(capturedUrl);
       expect(parsedUrl.searchParams.get("cliVersion")).toBe("0.10.2");
       expect(parsedUrl.searchParams.get("catalogDigest")).toBe("31783d595aa846f7");

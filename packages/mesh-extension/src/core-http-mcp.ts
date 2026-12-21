@@ -104,7 +104,15 @@ export class CoreHttpAdapter {
     };
     const context = { currentDirectory, brokerUrl: this.options.client.origin, senderId };
     if (EXTERNAL_SESSION_TOOLS.has(name)) return request(`/v1/external-sessions/${name.slice('session_'.length)}`, { ...a, ownerId: senderId });
-    if (name === 'whoami') return { senderId, defaultSenderId: senderId };
+    const runtimeHealthy = async () => {
+      const timeout = AbortSignal.timeout(2000);
+      try {
+        await this.options.client.request('/health', undefined, signal ? AbortSignal.any([signal, timeout]) : timeout);
+        return true;
+      } catch { return false; }
+    };
+    const runtimeDown = { ok: false, layer: 'local_runtime', nextAction: 'Run scout doctor on the host and restart the local runtime.' };
+    if (name === 'whoami') return { senderId, defaultSenderId: senderId, ...((await runtimeHealthy()) ? { ok: true } : runtimeDown) };
     if (name === 'current_reply_context') return { active: !!this.options.replyContext, context: this.options.replyContext ?? null };
     if (name === 'feedback_send') {
       if (a.noteOnly && (a.diagnostics || a.image || a.images?.length)) {
@@ -409,6 +417,7 @@ export class CoreHttpAdapter {
       const hostDegraded = hostScopes.some((scope) => scopeStatus[scope] === 'error' || scopeStatus[scope] === 'unavailable');
       // Omit host-local `currentDirectory` and `brokerUrl` from hosted search responses.
       return {
+        ...(hostScopes.length && hostScopes.every(scope => scopeStatus[scope] === 'error') && !(await runtimeHealthy()) ? runtimeDown : {}),
         query: terms,
         scopes,
         results: sliced,
@@ -488,7 +497,7 @@ export class CoreHttpAdapter {
       return { ...context, flightId: a.flightId, found: !!flight, flight: returned, lifecycle: lifecycle ?? null,
         terminal, output, error: flight?.error ?? null,
         waitStatus: name === 'flight_get' ? 'not_requested' : terminal ? 'completed' : 'timed_out',
-        ...(waitCommand ? { waitCommand, waitHint } : {}) };
+        ...(waitCommand ? { waitCommand, waitHint, nextAction: waitHint } : {}) };
     }
     if (name === 'label_brief' || name === 'label_feed') {
       const [collaborationRecords, flights, invocations, messages] = await Promise.all([

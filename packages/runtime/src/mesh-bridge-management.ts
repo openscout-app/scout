@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { constants, closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
-import { meshBridgeConfigPath, meshBridgeStatePath } from "./mesh-bridge-supervisor.js";
+import { readBridgeGeneration, meshBridgeConfigPath, meshBridgeStatePath } from "./mesh-bridge-supervisor.js";
 
 import { mcpEventPrincipalSchema } from "./broker-mcp-events.js";
 
@@ -83,6 +83,7 @@ export class MeshBridgeManagement {
           : config.tokenKeychainService ? "unverified" : tokenFileValid ? "configured" : "missing",
       },
       observed: {
+        ...(observed?.state === 'running' ? readBridgeGeneration(this.deps.supportDirectory, observed.pid) : {}),
         state: ["running", "idle", "restarting", "unconfigured", "refused"].includes(String(observed?.state)) ? observed!.state : "unavailable",
         pid: typeof observed?.pid === "number" && Number.isInteger(observed.pid) && observed.pid > 1 ? observed.pid : null,
         extensionState: ["ready","absent","refused"].includes(String(observed?.extensionState)) ? observed!.extensionState : "unavailable",

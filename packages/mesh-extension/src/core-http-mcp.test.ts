@@ -59,11 +59,11 @@ test('unknown custom tools fail at startup by name, not silently skipped',()=>{
 });
 test('principal and owner IDs cannot be supplied or changed by a tool caller',async()=>{
   const f=fixture();
-  expect(await f.adapter.call('whoami')).toEqual({ senderId: 'sender', defaultSenderId: 'sender' });
+  expect(await f.adapter.call('whoami')).toMatchObject({ senderId: 'sender', defaultSenderId: 'sender' });
   await expect(f.adapter.call('whoami',{senderId:'victim'})).rejects.toThrow('pinned');
   await expect(f.adapter.call('session_attach',{nativeSessionId:'n',ownerId:'victim'})).rejects.toThrow('invalid arguments');
   await expect(f.adapter.call('feedback_send',{note:'n',principal:{...principal,agentId:'victim'}})).rejects.toThrow('invalid arguments');
-  expect(f.calls).toHaveLength(0);
+  expect(f.calls.map(c=>c.url.pathname)).toEqual(['/health']);
 });
 test('feedback uses only bridge collect/upload and never rescues failures via local provenance',async()=>{
   const f=fixture();await f.adapter.call('feedback_send',{note:'n',diagnostics:true});
@@ -920,4 +920,13 @@ test('default search returns unregistered live observed sessions with narrow met
   const partial: any = await f.adapter.call('search', { scope: 'sessions' });
   expect(partial.coverage.scopes.sessions).toBe('checked');
   expect(partial.coverage.truncated).toBe(true);
+});
+
+test('runtime failure is distinct from relay identity and tool parity', async () => {
+  const client = new RuntimeHttpClient({ brokerUrl:'http://127.0.0.1:1',
+    fetch: (async () => { throw new Error('offline'); }) as typeof fetch });
+  const adapter = new CoreHttpAdapter({client, principal});
+  for (const name of ['whoami','search']) {
+    expect(await adapter.call(name)).toMatchObject({ok:false, layer:'local_runtime', nextAction:expect.stringContaining('scout doctor')});
+  }
 });

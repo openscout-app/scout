@@ -102,6 +102,19 @@ export function meshBridgeStatePath(supportDirectory: string): string {
   return join(supportDirectory, "runtime", "mesh-bridge.json");
 }
 
+export function readBridgeGeneration(directory: string, pid: unknown) {
+  if (typeof pid !== 'number') return null;
+  try {
+    const {value:g} = readMeshBridgeConfigSnapshot(join(directory,'runtime','mesh-bridge.launch.json.generation'));
+    if (g.pid !== pid || typeof g.node !== 'string' || !/^[a-zA-Z0-9._:-]{1,128}$/.test(g.node)
+      || typeof g.version !== 'string' || !/^[a-zA-Z0-9.+-]{1,64}$/.test(g.version)
+      || typeof g.digest !== 'string' || !/^[a-f0-9]{16}$/.test(g.digest)
+      || typeof g.connectedSince !== 'number' || !Number.isFinite(new Date(g.connectedSince).getTime())
+      || typeof g.bridgeEpoch !== 'number' || !Number.isSafeInteger(g.bridgeEpoch)) return null;
+    return {node:g.node,version:g.version,digest:g.digest,connectedSince:g.connectedSince,bridgeEpoch:g.bridgeEpoch};
+  } catch { return null; }
+}
+
 export type ProcessIdentity = { args: string; startedAt: string };
 
 /** `ps` args plus start time; the pair identifies one process across pid reuse. */

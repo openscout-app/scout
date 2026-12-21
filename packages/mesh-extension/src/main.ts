@@ -1,4 +1,5 @@
 #!/usr/bin/env bun
+import { writeFileSync, renameSync } from 'node:fs';
 import { RuntimeHttpClient } from './http-client.ts';
 import { selectRuntimeClient, runtimeClient, resolveScoutBrokerUrl, type ScoutCommandContext } from './cli-context.ts';
 import { loadLaunchConfig, bridgeLaunch } from './bridge-config.ts';
@@ -41,7 +42,17 @@ export async function run(args: string[], env: NodeJS.ProcessEnv = process.env) 
       let tools:'core'|string[]|undefined;
       if(rest.length){if(rest[0]!=='--tools'||!rest[1]||rest.length!==2)throw new Error('bridge accepts only --config and --tools');tools=rest[1]==='core'?'core':rest[1].split(',');}
       const launch=await bridgeLaunch(configFile,tools);
-      const handle=await startScoutMeshMcpBridge({client:launch.client,relayUrl:launch.relayUrl,token:launch.token,senderId:launch.config.sender??'bridge',currentDirectory:launch.currentDirectory,toolNames:launch.toolNames,eventsEnabled:launch.config.eventsEnabled,cliVersion:extensionManifest.version,log:t=>console.error(t)});
+      const handle=await startScoutMeshMcpBridge({client:launch.client,
+        onGeneration: generation => {
+          if (!launch.config.supervisor) return;
+          const file = configFile + '.generation';
+          const temp = file + '.' + crypto.randomUUID();
+          try {
+            writeFileSync(temp, JSON.stringify({pid:process.pid, ...generation}), {flag:'wx',mode:0o600});
+            renameSync(temp,file);
+          } catch { console.error('bridge: could not record relay generation'); }
+        },
+        relayUrl:launch.relayUrl,token:launch.token,senderId:launch.config.sender??'bridge',currentDirectory:launch.currentDirectory,toolNames:launch.toolNames,eventsEnabled:launch.config.eventsEnabled,cliVersion:extensionManifest.version,log:t=>console.error(t)});
       await new Promise<void>(resolve=>{
         let closing=false;
         const stop=()=>{if(closing)return;closing=true;clearInterval(parent);const deadline=setTimeout(()=>process.exit(1),5000);void handle.close().finally(()=>{clearTimeout(deadline);resolve();});};

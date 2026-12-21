@@ -228,6 +228,7 @@ export interface ScoutMeshMcpBridgeOptions {
   toolNames: string[];
   client: RuntimeHttpClient;
   eventsEnabled?: boolean;
+  onGeneration?: (generation: {node:string; version:string; digest:string; connectedSince:number; bridgeEpoch:number} | null) => void;
   /** Version string advertised to the hosted relay via query params and `bridge_hello`. */
   cliVersion?: string;
   /** Override for the 16-hex `mcp:core` catalog digest; defaults to `computeCoreToolCatalogDigest()`. */
@@ -275,7 +276,14 @@ export function resolveBridgeWebSocketUrl(relayUrl: string, meta?: BridgeHelloMe
 export async function startScoutMeshMcpBridge(
   options: ScoutMeshMcpBridgeOptions,
 ): Promise<ScoutMeshMcpBridgeHandle> {
-  const log = options.log ?? (() => {});
+  const log = (line: string) => options.log?.(new Date().toISOString() + " " + line);
+  let previous = "";
+  const transition = (state: string, line: string) => {
+    if (state === previous) return;
+    previous = state;
+    if (state !== "connected") options.onGeneration?.(null);
+    log(line);
+  };
   const tools = selectCoreTools(options.toolNames);
 
   let socket: WebSocket | null = null;
@@ -404,7 +412,7 @@ export async function startScoutMeshMcpBridge(
         // Half-open sockets may refuse a close handshake; reconnect regardless.
       }
       const delay = scheduleReconnect();
-      log(`bridge: ${reason}; reconnecting in ${Math.round(delay / 1000)}s`);
+      transition("retry", `bridge: ${reason}; reconnecting in ${Math.round(delay / 1000)}s`);
     };
 
     const heartbeat = setInterval(() => {
@@ -454,11 +462,22 @@ export async function startScoutMeshMcpBridge(
         catalogDigest,
         toolCount,
       });
-      log(`bridge: connected to relay (tools: ${options.toolNames.join(", ")}; digest: ${catalogDigest}; authenticated relay principals only)`);
+      transition("connected", `bridge: connected to relay (tools: ${options.toolNames.join(", ")}; digest: ${catalogDigest}; authenticated relay principals only)`);
     });
     ws.addEventListener("message", (event) => {
       if (socket !== ws || closed || abandoned) return;
       lastFrameAt = Date.now();
+      if (typeof event.data === "string" && event.data.length < 1024) {
+        try {
+          const ack = JSON.parse(event.data);
+          if (ack?.v === 1 && ack.kind === "bridge_ack" && Number.isSafeInteger(ack.bridgeEpoch)
+            && Number.isSafeInteger(ack.connectedSince) && typeof ack.node === "string") {
+            options.onGeneration?.({ node: ack.node, version: cliVersion ?? "unknown", digest: catalogDigest,
+              connectedSince: ack.connectedSince, bridgeEpoch: ack.bridgeEpoch });
+            return;
+          }
+        } catch { /* malformed frames are ignored below */ }
+      }
       const envelope = parseBridgeBoundEnvelope(
         typeof event.data === "string" ? event.data : "",
       );
@@ -535,12 +554,12 @@ export async function startScoutMeshMcpBridge(
         if (mailboxReconnect) clearTimeout(mailboxReconnect);
         if (reconnectTimer) clearTimeout(reconnectTimer);
         void deliveryWorker?.close();
-        log(terminal.message);
+        transition("terminal", terminal.message);
         options.onTerminalClose?.(terminal);
         return;
       }
       const delay = scheduleReconnect();
-      log(`bridge: relay connection closed (${event.code}); reconnecting in ${Math.round(delay / 1000)}s`);
+      transition("retry", `bridge: relay connection closed (${event.code}); reconnecting in ${Math.round(delay / 1000)}s`);
     });
     ws.addEventListener("error", (event) => {
       const msg = (event as { message?: unknown; error?: { message?: unknown } })?.message
