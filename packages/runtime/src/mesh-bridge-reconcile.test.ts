@@ -23,6 +23,7 @@ const MESH_BRIDGE_UNCONFIGURED_RETRY_MS=300000,MESH_BRIDGE_STOP_TIMEOUT_MS=6000,
 const resolveMeshBridgeDesiredState=()=>h.desired,resolveMeshBridgeExtension=()=>h.selected;
 const resolveOpenScoutRepoRoot=()=>'/public/scout',resolveBunExecutable=()=>({path:'/bin/bun'});
 const loadOpenScoutRuntimeBuildIdentity=()=>({version:'1.0.0'}),writeMeshBridgeLaunchConfig=()=>'/fixture/support/runtime/mesh-bridge.launch.json';
+const clearMeshBridgeGeneration=dir=>{h.clearedBeforeSpawn=[dir,h.launches.length]};
 const spawn=(...args)=>h.spawn(...args),logFile=()=>0,isChildExited=p=>p.exitCode!==null||p.signalCode!==null;
 const readProcessIdentity=()=>({startedAt:'expected',args:'/installed/scout-mesh bridge'});
 const writeMeshBridgeState=s=>h.states.push(s),warn=(...args)=>h.warnings.push(args),log=()=>{};
@@ -39,7 +40,7 @@ function harness(){
  return {h,supervisor:factory(h)};
 }
 test('base launches installed command directly, never an implicit public checkout CLI',async()=>{
- const {h,supervisor}=harness();await supervisor.tick();expect(h.launches[0]).toMatchObject({command:'/installed/scout-mesh',args:['bridge','--config','/fixture/support/runtime/mesh-bridge.launch.json']});expect(h.children).toHaveLength(1);
+ const {h,supervisor}=harness();await supervisor.tick();expect(h.clearedBeforeSpawn).toEqual(['/fixture/support',0]);expect(h.launches[0]).toMatchObject({command:'/installed/scout-mesh',args:['bridge','--config','/fixture/support/runtime/mesh-bridge.launch.json']});expect(h.children).toHaveLength(1);
  const other=harness();other.h.selected={state:'absent',key:'absent'};await other.supervisor.tick();
  expect(other.h.launches).toHaveLength(0);expect(other.h.states.at(-1)).toMatchObject({state:'refused',extensionState:'absent',reason:'extension-absent',fix:MESH_BRIDGE_INSTALL_FIX});
  expect(JSON.stringify(other.h.warnings)).toContain('scout extensions install mesh');
@@ -52,7 +53,7 @@ test('absence stops the previous extension instead of switching to the checkout 
 });
 test('explicit BIN alone allows an absent extension but cannot bypass a removed install',async()=>{
  const {h,supervisor}=harness();h.selected={state:'absent',key:'absent'};h.env.OPENSCOUT_MESH_BRIDGE_BIN=new URL('./mesh-bridge-supervisor.ts',import.meta.url).pathname;
- await supervisor.tick();expect(h.launches[0]).toMatchObject({command:'/bin/bun',args:[h.env.OPENSCOUT_MESH_BRIDGE_BIN,'mesh','bridge','--config','/owned/mcp-bridge.json']});
+ await supervisor.tick();expect(h.clearedBeforeSpawn).toEqual(['/fixture/support',0]);expect(h.launches[0]).toMatchObject({command:'/bin/bun',args:[h.env.OPENSCOUT_MESH_BRIDGE_BIN,'mesh','bridge','--config','/owned/mcp-bridge.json']});
  h.selected={state:'refused',key:'refused',reason:'removed'};await supervisor.tick();expect(h.launches).toHaveLength(1);expect(h.states.at(-1)).toMatchObject({state:'refused',reason:'removed'});
 });
 test('installing an extension never enables a disabled or unconfigured bridge',async()=>{

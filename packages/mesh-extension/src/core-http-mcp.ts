@@ -474,16 +474,24 @@ export class CoreHttpAdapter {
     }
 
     if (name === 'flight_get' || name === 'wait') {
-      // Reserve ten seconds for final reads and delivery before the relay's 60s deadline.
+      // Poll for at most 50s. All reads share one cutoff, leaving 5s for relay delivery.
+      const budget = AbortSignal.timeout(55_000);
+      const readSignal = signal ? AbortSignal.any([signal, budget]) : budget;
+      const read = (path: string) => this.options.client.request(path, undefined, readSignal);
       const deadline = Date.now() + (name === 'wait' ? Math.min(a.timeoutSeconds ?? 30, 50) * 1000 : 0);
       let flight: any, lifecycle: any;
-      do {
-        try { flight = (await request(`/v1/flights/${encodeURIComponent(a.flightId)}`)).flight; }
-        catch (error) { if (error instanceof RuntimeHttpError && error.status === 404) flight = undefined; else throw error; }
-        if (!flight || ['completed','failed','cancelled'].includes(flight.state) || Date.now() >= deadline) break;
-        await delay(Math.min(500, deadline - Date.now()), undefined, { signal });
-      } while (true);
-      if (flight?.invocationId) lifecycle = await request(`/v1/invocations/${encodeURIComponent(flight.invocationId)}/lifecycle`);
+      try {
+        do {
+          try { flight = (await read(`/v1/flights/${encodeURIComponent(a.flightId)}`)).flight; }
+          catch (error) { if (error instanceof RuntimeHttpError && error.status === 404) flight = undefined; else throw error; }
+          if (!flight || ['completed','failed','cancelled'].includes(flight.state) || Date.now() >= deadline) break;
+          await delay(Math.min(500, deadline - Date.now()), undefined, { signal: readSignal });
+        } while (true);
+        if (flight?.invocationId) lifecycle = await read(`/v1/invocations/${encodeURIComponent(flight.invocationId)}/lifecycle`);
+      } catch (error) {
+        // Preserve the last flight and retry guidance only on our own deadline.
+        if (!budget.aborted || signal?.aborted) throw error;
+      }
       const terminal = !!flight && ['completed','failed','cancelled'].includes(flight.state);
       const output = flight?.output ?? null;
       // The reply text is carried once, at the top level; drop the identical copy from the returned flight.

@@ -951,3 +951,34 @@ test('long bridge wait returns guidance before the relay deadline', async () => 
     expect(elapsed).toBe(102_000);
   } finally { Date.now = now; }
 });
+
+test('wait shares the polling cutoff with a stalled lifecycle read', async () => {
+  const { adapter } = fixture();
+  const timeout = AbortSignal.timeout;
+  const budget = new AbortController();
+  const reads: AbortSignal[] = [];
+  const now = Date.now;
+  let time = now();
+  try {
+    Date.now = () => time;
+    AbortSignal.timeout = ms => {
+      expect(ms).toBeLessThanOrEqual(55_000);
+      return budget.signal;
+    };
+    adapter.options.client.request = async (path, _, signal) => {
+      reads.push(signal!);
+      if (path.endsWith('/lifecycle')) {
+        budget.abort();
+        signal?.throwIfAborted();
+        throw new Error('unbounded lifecycle read');
+      }
+      time += 50_000;
+      return { flight: { state: 'running', invocationId: 'i' } };
+    };
+    expect(await adapter.call('wait', { flightId: 'f', timeoutSeconds: 65 })).toMatchObject({
+      found: true, lifecycle: null, waitStatus: 'timed_out', nextAction: expect.stringContaining('scout wait f'),
+    });
+    expect(reads).toHaveLength(2);
+    for (const read of reads) expect(read).toBe(budget.signal);
+  } finally { Date.now = now; AbortSignal.timeout = timeout; }
+});

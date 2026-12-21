@@ -54,9 +54,11 @@ export function writeMeshBridgeLaunchConfig(input:{supportDirectory:string;confi
   const serialized=JSON.stringify(value)+'\n';
   if(Buffer.byteLength(serialized)>64*1024)throw new Error('bridge launch configuration exceeds bound');
   try{writeFileSync(tmp,serialized,{mode:0o600,flag:'wx'});renameSync(tmp,target);}finally{try{unlinkSync(tmp);}catch{}}
-  // Never let a new process inherit an acknowledgement from a previous launch.
-  rmSync(target + '.generation', { force: true });
   return target;
+}
+// A reused PID must not inherit an acknowledgement from a previous launch.
+export function clearMeshBridgeGeneration(supportDirectory: string): void {
+  rmSync(meshBridgeLaunchConfigPath(supportDirectory) + '.generation', { force: true });
 }
 /** Environment contains no ambient Scout credentials; paths are in the launch file. */
 export function meshBridgeExtensionCommand(input:{selected:Extract<MeshBridgeExtension,{state:'ready'}>;configPath:string;env:NodeJS.ProcessEnv;brokerUrl:string;cliVersion:string;runtimeDir?:string}) {

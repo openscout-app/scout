@@ -2,7 +2,7 @@ import { test, expect, beforeEach, afterEach } from 'bun:test';
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
-import { resolveMeshBridgeExtension, meshBridgeLaunchKey, writeMeshBridgeLaunchConfig, meshBridgeExtensionCommand, readMeshBridgeConfigSnapshot, readMeshBridgeDestinationKeyId } from './mesh-bridge-extension.ts';
+import { clearMeshBridgeGeneration, resolveMeshBridgeExtension, meshBridgeLaunchKey, writeMeshBridgeLaunchConfig, meshBridgeExtensionCommand, readMeshBridgeConfigSnapshot, readMeshBridgeDestinationKeyId } from './mesh-bridge-extension.ts';
 import { resolveMeshBridgeDesiredState, meshBridgeConfigPath, meshBridgeStatePath, fenceRecordedMeshBridge } from './mesh-bridge-supervisor.ts';
 import { isMeshBridgeCommand } from './scout-bridge-command.ts';
 import { MeshBridgeManagement } from './mesh-bridge-management.ts';
@@ -48,7 +48,7 @@ test('descriptor never follows caller token/cwd paths and snapshots refuse links
 test('config rewrite during launch refuses stale snapshot and preserves prior descriptor',()=>{
   const path=config(),d=desired();const input={supportDirectory:support,configPath:path,configDigest:d.configDigest,brokerUrl:'http://127.0.0.1:4800',parentPid:process.pid,eventsEnabled:false};const target=writeMeshBridgeLaunchConfig(input);
   writeFileSync(target+'.generation','stale');
-  writeMeshBridgeLaunchConfig(input);
+  clearMeshBridgeGeneration(support);
   expect(statSync(target+'.generation',{throwIfNoEntry:false})).toBeUndefined();
   const old=readFileSync(target,'utf8');config({relayUrl:'https://changed.example.invalid'});expect(()=>writeMeshBridgeLaunchConfig(input)).toThrow();expect(readFileSync(target,'utf8')).toBe(old);
 });
