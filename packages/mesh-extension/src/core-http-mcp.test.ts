@@ -830,8 +830,12 @@ test('search returns typed agent and host hits with matchedOn and honest scope c
 
 test('default search returns unregistered live observed sessions with narrow metadata and honest coverage', async () => {
   const f = fixture();
-  f.snap.actors['a1'] = { id: 'a1', kind: 'agent', handle: 'idle-card', displayName: 'Idle Card', selector: '@idle-card', metadata: { harness: 'codex' } };
+  f.snap.actors['a1'] = { id: 'a1', kind: 'agent', handle: 'idle-card', displayName: 'Idle Card', selector: '@idle-card', metadata: { harness: 'codex', projectRoot: '/Users/example/dev/secret-repo' } };
   f.snap.endpoints['ep1'] = { id: 'ep1', agentId: 'a1', state: 'idle' };
+  f.snap.actors['reviewer.workstation-1'] = { id: 'reviewer.workstation-1', kind: 'agent', handle: 'reviewer', displayName: 'Reviewer', selector: '@reviewer.workstation-1', metadata: { harness: 'claude' } };
+  f.snap.endpoints['ep-rev'] = { id: 'ep-rev', agentId: 'reviewer.workstation-1', state: 'active' };
+  f.snap.actors['offline-card'] = { id: 'offline-card', kind: 'agent', handle: 'offline-card', displayName: 'Offline Card', metadata: { harness: 'codex' } };
+  f.snap.endpoints['ep-off'] = { id: 'ep-off', agentId: 'offline-card', state: 'offline' };
   f.snap.nodes['workstation-1'] = { id: 'workstation-1', name: 'workstation-1.local', capabilities: ['tasks'] };
   f.snap.radar = {
     availability: 'available',
@@ -855,10 +859,17 @@ test('default search returns unregistered live observed sessions with narrow met
         links: [{ kind: 'agent', id: 'reviewer.workstation-1' }],
         repoName: 'scout',
       },
+      {
+        identity: { nodeId: 'workstation-1', harness: 'codex', nativeSessionId: 'linked-offline' },
+        activity: { state: 'idle', lastActivityAt: Date.now() - 12_000 },
+        links: [{ kind: 'agent', id: 'offline-card' }],
+        repoName: 'scout',
+      },
     ],
   };
 
   const res: any = await f.adapter.call('search', {});
+  expect(res.currentDirectory).toBeUndefined();
   expect(res.scopes).toEqual(['agents', 'hosts', 'sessions']);
   expect(res.coverage.host).toBe('checked');
   expect(res.coverage.scopes).toEqual({
@@ -872,28 +883,41 @@ test('default search returns unregistered live observed sessions with narrow met
     kind: 'session',
     source: 'host',
     id: 'workstation-1/antigravity/33d716ad-9a41',
-    address: 'workstation-1/antigravity/33d716ad-9a41',
+    address: null,
     displayName: 'antigravity · demo-app',
     project: 'demo-app',
     harness: 'antigravity',
     state: 'working',
     routable: false,
   });
-  // Verify sensitive prompt/goal/path/blocker fields never leak over hosted bridge search.
+  // Verify sensitive prompt/goal/path/blocker fields and agent projectRoot never leak over hosted bridge search.
   const serialized = JSON.stringify(res);
   expect(serialized).not.toContain('SECRET PROMPT');
   expect(serialized).not.toContain('SECRET GOAL');
   expect(serialized).not.toContain('SECRET BLOCKER');
   expect(serialized).not.toContain('/Users/example');
 
+  // Online verified agent link uses unambiguous host-pinned id:<agentId>.
   const linked = res.results.find((r: any) => r.kind === 'session' && r.harness === 'claude');
-  expect(linked).toMatchObject({ handle: 'reviewer.workstation-1', address: '@reviewer.workstation-1', routable: true });
+  expect(linked).toMatchObject({ handle: 'reviewer.workstation-1', address: 'id:reviewer.workstation-1', routable: true });
   expect(agy.detail).toContain('projectPath');
-  expect(linked.detail).toContain('@reviewer.workstation-1');
+  expect(linked.detail).toContain('id:reviewer.workstation-1');
 
-  // Unavailable radar reports sessions: unavailable and host: unverified (never silent empty checked).
-  f.snap.radar = { availability: 'unavailable', truncated: false, sessions: [] };
-  const degraded: any = await f.adapter.call('search', { scope: 'sessions' });
-  expect(degraded.coverage.scopes.sessions).toBe('unavailable');
-  expect(degraded.coverage.host).toBe('unverified');
+  // Offline linked agent stays non-routable with null address.
+  const offlineLinked = res.results.find((r: any) => r.kind === 'session' && r.harness === 'codex');
+  expect(offlineLinked).toMatchObject({ address: null, routable: false });
+
+  // Unavailable, not_scanned, and unknown radar states report sessions: unavailable and host: unverified.
+  for (const availability of ['unavailable', 'not_scanned', 'unknown']) {
+    f.snap.radar = { availability, truncated: false, sessions: [] };
+    const degraded: any = await f.adapter.call('search', { scope: 'sessions' });
+    expect(degraded.coverage.scopes.sessions).toBe('unavailable');
+    expect(degraded.coverage.host).toBe('unverified');
+  }
+
+  // Partial radar marks coverage.truncated: true.
+  f.snap.radar = { availability: 'partial', truncated: false, sessions: [] };
+  const partial: any = await f.adapter.call('search', { scope: 'sessions' });
+  expect(partial.coverage.scopes.sessions).toBe('checked');
+  expect(partial.coverage.truncated).toBe(true);
 });

@@ -875,7 +875,7 @@
           "description": "Project root to ask when you do not have a specific agent in mind; pair with harness when the capability matters. Scout resolves or creates the concrete worker and returns durable follow-up handles."
         },
         "on": {
-          "description": "Mesh machine name, e.g. build-host (requires `projectPath` on that host; list via `host_list`).",
+          "description": "Mesh machine name, e.g. build-host (requires `projectPath` on that host; list via `search({ scope: \"hosts\" })`).",
           "type": "string",
           "minLength": 1
         },
