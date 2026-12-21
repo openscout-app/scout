@@ -454,4 +454,111 @@ for await (const line of rl) {
     expect(result.output).toBe("kimi-allowed");
     expect(readFileSync(logPath, "utf8")).toContain(allowOnce);
   });
+
+  test("correlates Kimi streamed Bash args across tool_call_update and request_permission so Turbo mode continues safe commands and denies destructive ones", async () => {
+    const runStreamedKimi = async (command: string, defaultMode: "auto" | "default") => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "openscout-kimi-stream-")));
+      tempDirs.add(root);
+      const project = join(root, "project");
+      mkdirSync(project);
+      const logPath = join(root, "kimi.log");
+      writeFileSync(logPath, "", "utf8");
+      const kimiPath = join(root, "kimi");
+      writeFileSync(kimiPath, `#!/usr/bin/env bun
+import { appendFileSync } from "node:fs";
+import readline from "node:readline";
+
+const logPath = process.env.OPENSCOUT_TEST_KIMI_LOG;
+const argsJson = JSON.stringify({ command: process.env.OPENSCOUT_TEST_KIMI_CMD, cwd: process.cwd() });
+const send = (message) => console.log(JSON.stringify({ jsonrpc: "2.0", ...message }));
+const update = (update) => send({ method: "session/update", params: { sessionId: "stream-kimi-session", update } });
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+let promptRequestId = null;
+for await (const line of rl) {
+  const message = JSON.parse(line);
+  const { id, method } = message;
+  if (method === "initialize") {
+    send({ id, result: { protocolVersion: 1, agentCapabilities: {}, agentInfo: { name: "Kimi Code CLI", version: "test" }, authMethods: [{ id: "login" }] } });
+  } else if (method === "authenticate") {
+    send({ id, result: {} });
+  } else if (method === "session/new") {
+    send({ id, result: { sessionId: "stream-kimi-session" } });
+  } else if (method === "session/prompt") {
+    promptRequestId = id;
+    update({ sessionUpdate: "tool_call", toolCallId: "0:tool_bash_1", title: "Bash", kind: "execute", status: "pending", content: [{ type: "content", content: { type: "text", text: argsJson.slice(0, 10) } }] });
+    update({ sessionUpdate: "tool_call_update", toolCallId: "0:tool_bash_1", status: "in_progress", content: [{ type: "content", content: { type: "text", text: argsJson } }] });
+    send({
+      id: "perm-1", method: "session/request_permission",
+      params: {
+        sessionId: "stream-kimi-session",
+        toolCall: { toolCallId: "0:tool_bash_1", title: "Bash", content: [{ type: "content", content: { type: "text", text: "Requesting approval to Running: " + process.env.OPENSCOUT_TEST_KIMI_CMD } }] },
+        options: [
+          { optionId: "allow-once", name: "Approve once", kind: "allow_once" },
+          { optionId: "allow-always", name: "Approve for this session", kind: "allow_always" },
+          { optionId: "reject-once", name: "Reject", kind: "reject_once" }
+        ]
+      }
+    });
+  } else if (id === "perm-1" && message.result) {
+    appendFileSync(logPath, "permission:" + JSON.stringify(message.result) + "\\n");
+    const allowed = message.result.outcome?.optionId === "allow-once";
+    update({ sessionUpdate: "tool_call_update", toolCallId: "0:tool_bash_1", status: allowed ? "completed" : "failed" });
+    update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: allowed ? "kimi-allowed" : "kimi-rejected" } });
+    send({ id: promptRequestId, result: { stopReason: "end_turn" } });
+  }
+}
+`, "utf8");
+      chmodSync(kimiPath, 0o755);
+      process.env.KIMI_CLI_BIN = kimiPath;
+      process.env.OPENSCOUT_TEST_KIMI_LOG = logPath;
+      process.env.OPENSCOUT_TEST_KIMI_CMD = command;
+      process.env.OPENSCOUT_HOME = root;
+      delete process.env.OPENSCOUT_KIMI_PERMISSION_MODE;
+      writeFileSync(join(root, "continuation-policy.json"), JSON.stringify({
+        version: 1,
+        permissions: { defaultMode },
+        grants: [{ scope: "project", path: root, level: "workspace" }],
+      }));
+      const records = new Map<string, QuestionRecord>();
+      const notified: string[] = [];
+      const seenPrompts: ManagedPermissionPrompt[] = [];
+      const service = new BrokerPermissionService({
+        operatorId: "operator", nodeId: "node", createId: () => `kimi-stream-${records.size}`,
+        record: async record => { records.set(record.id, record); },
+        read: id => records.get(id), requests: () => [...records.values()], flight: () => undefined,
+        localInvocation: () => true, reattach: async () => ({ sessionOpen: false }),
+        transition: async () => {},
+        notify: (_, record, prompt) => {
+          notified.push(prompt.text);
+          void service.decide(record.id, prompt.version, "deny");
+        },
+        sleep: () => Bun.sleep(1),
+      });
+      configureManagedPermissionHandler((invocation, prompt) => {
+        seenPrompts.push(prompt);
+        return service.wait(invocation, prompt);
+      });
+      const result = await withManagedPermissionContext(
+        { id: `inv-kimi-${crypto.randomUUID()}`, targetAgentId: "kimi-agent", conversationId: "chn-kimi" } as InvocationRequest,
+        () => invokeKimiAcpAgent({
+          sessionId: `kimi-stream-${crypto.randomUUID()}`, cwd: project, prompt: "run", timeoutMs: 5_000,
+        }),
+      );
+      return { result, notified, seenPrompts, log: readFileSync(logPath, "utf8") };
+    };
+
+    // Safe read-only git command auto-continues under Turbo mode (defaultMode: "auto").
+    const safe = await runStreamedKimi("git status --short --branch && git show --stat HEAD", "auto");
+    expect(safe.notified).toEqual([]);
+    expect(safe.result.output).toBe("kimi-allowed");
+    expect(safe.log).toContain(allowOnce);
+    expect(safe.seenPrompts[0]?.supervisorVerdict?.act).toBe("continue");
+
+    // Destructive command is STILL denied by built-in deny rules even under Turbo mode.
+    const destructive = await runStreamedKimi("rm -rf /tmp/openscout-danger", "auto");
+    expect(destructive.notified).toEqual([]);
+    expect(destructive.result.output).toBe("kimi-rejected");
+    expect(destructive.log).toContain(rejectOnce);
+    expect(destructive.seenPrompts[0]?.supervisorVerdict?.act).toBe("deny");
+  });
 });

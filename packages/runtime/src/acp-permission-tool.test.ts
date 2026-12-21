@@ -113,6 +113,18 @@ test("maps structured File titles and new in-project file writes while blocking 
       toolInput: { Path: newFile },
     });
 
+    // Kimi/Claude "Read" tool name with kind "read" maps cleanly.
+    expect(await acpPermissionTool(project, {
+      title: "Read",
+      kind: "read",
+      rawInput: { path: existing },
+      offersAllowOnce: true,
+    })).toEqual({
+      projectRoot: project,
+      toolName: "read",
+      toolInput: { Path: existing },
+    });
+
     // Reads of non-existent files still escalate.
     expect(await acpPermissionTool(project, {
       title: "read_file",

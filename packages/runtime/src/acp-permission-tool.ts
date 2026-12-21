@@ -7,7 +7,7 @@ import type { ManagedPermissionPrompt } from "./managed-permission.js";
 import type { decideNativeToolSupervisor } from "./permission-supervisor.js";
 
 const fileTools = new Map([
-  ["read_file", "read"], ["view_file", "read"],
+  ["read", "read"], ["read_file", "read"], ["view_file", "read"],
   ["edit_file", "edit"], ["write_file", "edit"],
   ["edit", "edit"], ["write", "edit"], ["multiedit", "edit"],
 ]);
