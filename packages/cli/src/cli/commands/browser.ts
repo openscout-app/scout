@@ -1,3 +1,8 @@
+import { existsSync } from "node:fs";
+import { copyFile, mkdir } from "node:fs/promises";
+import { homedir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import {
   BROWSER_ADAPTER_IDS,
   validateBrowserTabId,
@@ -10,6 +15,7 @@ import {
   type BrowserSurfaceMode,
 } from "@openscout/protocol";
 import {
+  companionBuilt,
   createDefaultBrowserRouter,
   createScoutCompanionAdapter,
   createScoutNativeBrowserAdapter,
@@ -52,9 +58,9 @@ Normal Chrome (two modes):
 
 Setup (once):
   \`scout browser setup --dry-run\` checks Chrome, the Scout profile, the companion bridge and the extension, and changes nothing.
-  \`scout browser setup\` creates the Scout profile if needed and, while the extension is missing, opens a Scout profile window.
-  In that window: chrome://extensions > Developer mode > Load unpacked > the extension's dist/ folder, then choose
-  "This is Scout's profile" on the page it opens. Setup is idempotent: run it again to check.
+  \`scout browser setup\` finds or creates Scout, prepares Companion and waits up to two minutes for pairing.
+  In that window: chrome://extensions > Developer mode > Load unpacked > the printed folder, then choose
+  "This is Scout's profile" on the page it opens. Sign in to sites such as Google in this profile.
   Until then, open still works in the Scout profile; snapshot, click and the rest say what is missing.
 
 Profiles:
@@ -243,13 +249,15 @@ function parseFlags(args: string[]): {
   return { positional, adapter, mode, screen, pip, profile, profileScope, allowPersonalProfile, url, tabId, label, outputPath, width, height, mobile, reset, background, newTab, scope, allowOrigins, dryRun, help };
 }
 
-export type ScoutProfileSetupRunner = (options: { dryRun: boolean; profile?: string }) => Promise<ScoutProfileSetupReport>;
+export type ScoutProfileSetupRunner = (options: { dryRun: boolean; profile?: string; guide?: (message: string) => void }) => Promise<ScoutProfileSetupReport>;
 
 const STEP_LABELS: Record<string, string> = {
   chrome: "Google Chrome",
   profile: "Scout profile",
   bridge: "Companion bridge",
   extension: "Extension",
+  files: "Extension files",
+  access: "Chrome data",
 };
 
 function renderSetupReport(report: ScoutProfileSetupReport): string {
@@ -258,20 +266,64 @@ function renderSetupReport(report: ScoutProfileSetupReport): string {
     : "is not set up yet";
   const lines = [
     `${report.dryRun ? "Dry run: " : ""}Chrome profile '${report.profileDirectory}' ${state}`,
-    ...report.steps.map((step) => `  ${(STEP_LABELS[step.id] ?? step.id).padEnd(18)} ${step.status.padEnd(13)} ${step.detail}`),
+    ...report.steps.map((step) => `  ${(STEP_LABELS[step.id] ?? step.id).padEnd(18)} ${step.status.padEnd(13)} ${step.detail}${step.next ? " Next: " + step.next : ""}`),
   ];
-  if (report.openedWindow) lines.push("", "Opened a Scout profile window to do the next step in.");
-  if (report.next) lines.push("", `Next: ${report.next}`);
   return lines.join("\n");
 }
 
-const defaultScoutProfileSetup: ScoutProfileSetupRunner = (options) => setupScoutChromeProfile({
-  native: createScoutNativeBrowserAdapter(),
-  companion: createScoutCompanionAdapter(),
-  dryRun: options.dryRun,
-  profile: options.profile,
-  extensionDir: process.env.SCOUT_BROWSER_COMPANION_DIR,
-});
+// Resolve relative to this CLI checkout, never the caller's working directory.
+// Bundle static entries ourselves: do not execute a discovered package script.
+async function companionFolder(dryRun: boolean, guide?: (text: string) => void) {
+  const override = process.env.SCOUT_BROWSER_COMPANION_DIR?.trim();
+  const output = join(homedir(), ".openscout", "browser-companion");
+  if (!override) {
+    const packaged = join(dirname(fileURLToPath(import.meta.url)), "browser-companion");
+    if (companionBuilt(packaged)) return packaged;
+    if (companionBuilt(output)) return output;
+  }
+  let root = dirname(fileURLToPath(import.meta.url));
+  while (dirname(root) !== root && !existsSync(join(root, ".git"))) root = dirname(root);
+  if (!override && dirname(root) === root) return;
+  const { NATIVE_CANDIDATE_SOURCE_REPOSITORIES } = await import("./install.ts");
+  const sibling = NATIVE_CANDIDATE_SOURCE_REPOSITORIES[0]!.split("/").at(-1)!;
+  const source = override ? resolve(override) : resolve(root, "..", sibling, "packages/browser-companion");
+  if (companionBuilt(source)) return source;
+  if (companionBuilt(join(source, "dist"))) return join(source, "dist");
+  if (dryRun || !existsSync(join(source, "src/service-worker.ts"))) return;
+  if (typeof Bun === "undefined") {
+    guide?.("Run Scout with Bun to build the Companion extension.");
+    return;
+  }
+  try {
+    await mkdir(output, { recursive: true });
+    const result = await Bun.build({
+      entrypoints: ["service-worker", "setup-page", "bridge-page"].map(name => join(source, "src", name + ".ts")),
+      outdir: output, target: "browser", format: "esm", naming: "[name].js",
+    });
+    if (!result.success) throw new Error(result.logs.join("\n"));
+    for (const name of ["setup.html", "bridge.html", "manifest.json"]) {
+      await copyFile(join(source, name), join(output, name));
+    }
+    return output;
+  } catch (error) {
+    guide?.(`Companion build failed: ${String(error)}`);
+  }
+}
+
+const defaultScoutProfileSetup: ScoutProfileSetupRunner = async (options) => {
+  const extensionDir = await companionFolder(options.dryRun, options.guide);
+  if (!options.dryRun && extensionDir && options.guide && process.platform === "darwin" && typeof Bun !== "undefined") {
+    try {
+      if (await Bun.spawn(["/usr/bin/pbcopy"], { stdin: new TextEncoder().encode(extensionDir) }).exited === 0) {
+        options.guide("Copied extension folder: " + extensionDir);
+      }
+    } catch { /* The path is also printed. */ }
+  }
+  return setupScoutChromeProfile({
+    ...options, native: createScoutNativeBrowserAdapter(), companion: createScoutCompanionAdapter(),
+    extensionDir, timeoutMs: options.guide ? 120_000 : 0,
+  });
+};
 
 export async function runBrowserCommand(
   context: ScoutCommandContext,
@@ -296,9 +348,10 @@ export async function runBrowserCommand(
   if (subcommand === "status") {
     const adapters = await router.health();
     const lease = router.currentLease();
-    const payload = { adapters, lease };
+    const setup = await setupScoutProfile({ dryRun: true });
+    const payload = { adapters, lease, setup };
     context.output.writeValue(payload, () =>
-      adapters.map((a) => {
+      renderSetupReport(setup) + "\n" + adapters.map((a) => {
         const state = a.available ? "ready" : "unavailable";
         const extra = [
           a.bridgeUrl,
@@ -312,7 +365,10 @@ export async function runBrowserCommand(
   }
 
   if (subcommand === "setup") {
-    const report = await setupScoutProfile({ dryRun: parsed.dryRun, profile: parsed.profile });
+    const report = await setupScoutProfile({
+      dryRun: parsed.dryRun, profile: parsed.profile,
+      ...(!parsed.dryRun && context.output.mode !== "json" ? { guide: (message: string) => context.output.writeText(message) } : {}),
+    });
     context.output.writeValue(report, () => renderSetupReport(report));
     if (!report.ok && !report.dryRun) process.exitCode = 1;
     return;
@@ -324,11 +380,16 @@ export async function runBrowserCommand(
       driverId,
       adapter: parsed.adapter ?? "scout-native",
     });
+    const data = receipt.data as { profiles?: Array<{ profileScope?: string }>; next?: string } | undefined;
+    if (data?.profiles && !parsed.adapter) {
+      const paired = (await router.health()).find(a => a.id === "scout-companion")?.profiles?.find(p => p.profileScope === "scout-scoped");
+      if (paired && !data.profiles.some(p => p.profileScope === "scout-scoped")) data.profiles.push(paired);
+    }
     context.output.writeValue(receipt, () => {
       const profiles = (receipt.data as {
         profiles?: Array<{ name: string; source: string; mode?: string; profileScope?: string; directory?: string; active?: boolean; cdpPort?: number }>;
       } | undefined)?.profiles ?? [];
-      return profiles.length
+      const listing = profiles.length
         ? profiles.map((p) => {
             const modeTag = p.mode ?? "managed";
             const tags = [
@@ -340,7 +401,8 @@ export async function runBrowserCommand(
             ].filter(Boolean).join(", ");
             return `${p.name} (${tags})`;
           }).join("\n")
-        : "No Chrome profiles found.";
+        : data?.next ? "Chrome profile inventory unavailable." : "No Chrome profiles found.";
+      return [data?.next, listing].filter(Boolean).join("\n");
     });
     return;
   }
@@ -418,7 +480,8 @@ export async function runBrowserCommand(
     if (!receipt.ok) process.exitCode = 1;
   } else if (receipt.ok) {
     const detail = [receipt.adapter, receipt.url, receipt.title, receipt.artifactPath].filter(Boolean).join(" · ");
-    context.output.writeText(`${receipt.action}: ok${detail ? ` (${detail})` : ""}`);
+    const next = (receipt.data as { next?: string } | undefined)?.next;
+    context.output.writeText(`${receipt.action}: ok${detail ? ` (${detail})` : ""}${next ? "\nNext: " + next : ""}`);
   } else {
     throw new ScoutCliError(receipt.error ?? `browser ${subcommand} failed`);
   }

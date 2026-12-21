@@ -18,8 +18,10 @@ const routingAuthSchema = {
 };
 
 function formatReceipt(receipt: BrowserReceipt) {
+  const next = (receipt.data as { next?: unknown } | undefined)?.next;
+  const payload = typeof next === "string" ? { ...receipt, next } : receipt;
   return {
-    content: [{ type: "text" as const, text: JSON.stringify(receipt, null, 2) }],
+    content: [{ type: "text" as const, text: JSON.stringify(payload, null, 2) }],
     isError: !receipt.ok,
   };
 }
