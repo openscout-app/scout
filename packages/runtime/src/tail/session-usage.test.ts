@@ -116,10 +116,13 @@ describe("session usage", () => {
   test("a partial scan still reports the newest turn and continues on the next read", async () => {
     const path = join(root, "claude.jsonl");
     const usage = { input_tokens: 1, output_tokens: 2, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 };
+    // This model's thinking text is reasoning; later ones write their notes there.
+    const reasoning = claudeAssistant("msg_c", usage, [{ type: "thinking", thinking: "private reasoning" }], "2026-11-13T10:00:02Z");
+    reasoning.message.model = "claude-opus-4-8";
     writeFileSync(path, lines(
       claudeAssistant("msg_a", usage, [{ type: "text", text: "first answer" }], "2026-11-13T10:00:00Z"),
       claudeAssistant("msg_b", usage, [{ type: "text", text: "second answer" }], "2026-11-13T10:00:01Z"),
-      claudeAssistant("msg_c", usage, [{ type: "thinking", thinking: "private reasoning" }], "2026-11-13T10:00:02Z"),
+      reasoning,
       claudeAssistant("msg_d", usage, [], "2026-11-13T10:00:03Z"),
     ));
     const transcript = transcriptFor("claude", path);
@@ -131,6 +134,17 @@ describe("session usage", () => {
     const rest = await readLineTranscriptUsage(ClaudeSource, transcript);
     expect(rest.complete).toBe(true);
     expect(rest.tokens).toEqual({ input: 4, output: 8, cacheRead: 0, cacheWrite: 0 });
+  });
+
+  test("a progress note written as a thinking block is the newest turn", async () => {
+    const path = join(root, "claude.jsonl");
+    const usage = { input_tokens: 1, output_tokens: 2, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 };
+    writeFileSync(path, lines(
+      claudeAssistant("msg_a", usage, [{ type: "text", text: "first answer" }], "2026-11-13T10:00:00Z"),
+      claudeAssistant("msg_b", usage, [{ type: "thinking", thinking: "Both checks pass, committing next.\n" }], "2026-11-13T10:00:01Z"),
+    ));
+    const { lastTurn } = await readLineTranscriptUsage(ClaudeSource, transcriptFor("claude", path));
+    expect(lastTurn).toMatchObject({ kind: "assistant", text: "Both checks pass, committing next." });
   });
 
   test("a long Codex rollout is read from its end", async () => {
