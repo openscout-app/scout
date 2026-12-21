@@ -109,6 +109,24 @@ run `bun run check` and `bun run test:changed`. Before merge, run the full
 `bun run test:unit` once per pull request on the exact head. Repeat that merge
 gate if the head changes. Hosted CI requires explicit authorization.
 
+### Share a local build slot across worktrees
+
+On macOS and Linux, wrap heavy foreground builds in the same per-user queue.
+Use `--land` for a final local gate. It takes the next free slot ahead of ordinary
+builds. After ten minutes ordinary waiters get the same priority, oldest first.
+
+```bash
+python3 scripts/build-queue.py -- bun run check
+python3 scripts/build-queue.py --land --timeout 1800 -- bun run test:unit
+```
+
+Add `--dry-run` before `--` to preview without enqueuing. Wait time is separate
+from command time. A queue timeout exits 124. Commands run directly and keep
+their exit status. Only participating builds share the slot. Keep the command
+in the foreground and preserve inherited file descriptors. A program that closes
+them or detaches can release the slot early. Use a private local directory for
+`SCOUT_BUILD_QUEUE_DIR` to isolate a different resource.
+
 ### Run test groups by name
 
 ```bash
