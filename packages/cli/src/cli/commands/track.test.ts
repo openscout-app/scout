@@ -51,6 +51,9 @@ describe("scout track CLI parser", () => {
       action: "create",
       probe: { kind: "http", url: "https://openscout.app/health", expectStatus: 200, expectBodyContains: "ok" },
     });
+    expect(parseTrackArgs(["gh-pr", "org/repo", "1", "--wake", "builder", "--wake-on", "defer"]))
+      .toMatchObject({ callback: { wakeAgent: "builder", wakeOn: "defer_success" } });
+    expect(() => parseTrackArgs(["gh-pr", "org/repo", "1", "--wake-on", "defer"])).toThrow("requires --wake");
     expect(parseTrackArgs(["list", "--live"])).toEqual({ action: "list", liveOnly: true });
     expect(parseTrackArgs(["show", "tracker-1"])).toEqual({ action: "show", id: "tracker-1" });
     expect(parseTrackArgs(["cancel", "tracker-1"])).toEqual({ action: "cancel", id: "tracker-1" });
