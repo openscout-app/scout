@@ -1,5 +1,7 @@
 import {
+  accessSync,
   chmodSync,
+  constants,
   closeSync,
   existsSync,
   fsyncSync,
@@ -9,6 +11,7 @@ import {
   readdirSync,
   readFileSync,
   readSync,
+  realpathSync,
   renameSync,
   rmSync,
   writeFileSync,
@@ -114,6 +117,7 @@ export type HomeMigrationHostUpdateKind =
   | "launch-agent"
   | "systemd-unit"
   | "linux-desktop"
+  | "claude-statusline"
   | "claude-settings"
   | "antigravity-hooks";
 
@@ -813,6 +817,26 @@ function collectHostReferenceRewrites(
     const targetHooksDir = join(paths.stateDir, "runtime", "hooks");
     const legacyStatuslineDir = join(paths.legacySupportDir, "runtime", "statusline");
     const targetStatuslineDir = join(paths.stateDir, "runtime", "statusline");
+
+    // A migrated wrapper can still run the old cached Bun install, recreating
+    // legacy runtime/statusline on every Claude render. Only retarget Scout's
+    // exact generated script and only when the local launcher is the new package.
+    if (paths.platform === "linux" && !paths.home.includes("'")) {
+      const launcher = join(paths.home, ".local/bin/scout");
+      const current = join(targetStatuslineDir, "claude-statusline.sh");
+      const wrapper = lstatSafe(current) ? current : join(legacyStatuslineDir, "claude-statusline.sh");
+      const cached = join(paths.home, ".cache/.bun/bin/scout");
+      const script = (bin: string) => `#!/bin/sh\nset -eu\nexec '${bin}' statusline claude --delegate "$@"\n`;
+      const planned = planTextHostRewrite("claude-statusline", wrapper, [{ from: script(cached), to: script(launcher) }]);
+      if (planned?.nextContent === script(launcher)) {
+        try {
+          accessSync(launcher, constants.X_OK);
+          if (realpathSync(launcher) === join(realpathSync(paths.home), ".bun/install/global/node_modules/@openscout/scout/bin/scout")) {
+            rewrites.push(planned);
+          }
+        } catch { /* A missing or broken launcher is never a replacement. */ }
+      }
+    }
 
     const antigravityPlanned = planJsonHostRewrite(
       "antigravity-hooks",
