@@ -54,7 +54,8 @@ describe("tools/harness-sync/extract", () => {
     expect(signals).toContain("model options/pricing");
   });
 
-  test("runExtract groups compare deltas and renders compact Markdown packet", async () => {
+  test("runExtract groups compare deltas, includes oldest commit via ~1, and renders compact Markdown packet", async () => {
+    const compareEndpoints: string[] = [];
     const packet = await runExtract({
       repoFilter: "t3code",
       sinceDays: 7,
@@ -80,6 +81,7 @@ describe("tools/harness-sync/extract", () => {
             },
           ]);
         }
+        compareEndpoints.push(endpoint);
         return JSON.stringify({
           commits: [
             {
@@ -110,6 +112,9 @@ describe("tools/harness-sync/extract", () => {
       },
     });
 
+    expect(compareEndpoints).toEqual([
+      "repos/pingdotgg/t3code/compare/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa~1...bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    ]);
     expect(packet.upstreams).toHaveLength(1);
     const up = packet.upstreams[0]!;
     expect(up.categories).toHaveLength(1);
@@ -121,5 +126,67 @@ describe("tools/harness-sync/extract", () => {
     expect(md).toContain("CodexSteerReceipts.ts");
     expect(md).not.toContain("Sidebar.tsx");
     expect(md).toContain("packages/agent-sessions/src/adapters/codex/");
+  });
+
+  test("runExtract falls back from oldest~1 to oldest when ~1 fails on a root commit", async () => {
+    const compareEndpoints: string[] = [];
+    const packet = await runExtract({
+      repoFilter: "t3code",
+      sinceDays: 7,
+      runner: async (args) => {
+        const endpoint = args[1] ?? "";
+        if (endpoint.includes("/commits?")) {
+          return JSON.stringify([
+            {
+              sha: "2222222222222222222222222222222222222222",
+              html_url: "https://github.com/pingdotgg/t3code/commit/2222222222",
+              commit: {
+                message: "fix(codex): add adapter",
+                author: { name: "dev", date: "2026-12-20T12:00:00Z" },
+              },
+            },
+            {
+              sha: "1111111111111111111111111111111111111111",
+              html_url: "https://github.com/pingdotgg/t3code/commit/1111111111",
+              commit: {
+                message: "init",
+                author: { name: "dev", date: "2026-12-18T12:00:00Z" },
+              },
+            },
+          ]);
+        }
+        compareEndpoints.push(endpoint);
+        if (endpoint.includes("~1...")) {
+          throw new Error("gh api failed (exit 1): Not Found");
+        }
+        return JSON.stringify({
+          commits: [
+            {
+              sha: "2222222222222222222222222222222222222222",
+              html_url: "https://github.com/pingdotgg/t3code/commit/2222222222",
+              commit: {
+                message: "fix(codex): add adapter",
+                author: { name: "dev", date: "2026-12-20T12:00:00Z" },
+              },
+            },
+          ],
+          files: [
+            {
+              filename: "apps/server/src/orchestration-v2/Adapters/CodexAdapter.ts",
+              status: "added",
+              additions: 10,
+              deletions: 0,
+            },
+          ],
+        });
+      },
+    });
+
+    expect(compareEndpoints).toEqual([
+      "repos/pingdotgg/t3code/compare/1111111111111111111111111111111111111111~1...2222222222222222222222222222222222222222",
+      "repos/pingdotgg/t3code/compare/1111111111111111111111111111111111111111...2222222222222222222222222222222222222222",
+    ]);
+    expect(packet.upstreams[0]!.baseRef).toBe("111111111111 (7d window)");
+    expect(packet.upstreams[0]!.categories[0]!.files).toHaveLength(1);
   });
 });

@@ -157,7 +157,7 @@ function cleanString(value: unknown, maxLen?: number): string | undefined {
 function sanitizeRoutePath(value: unknown): string | undefined {
   const trimmed = cleanString(value, MAX_PATH_CHARS);
   if (!trimmed) return undefined;
-  if (!trimmed.startsWith("/") || trimmed.startsWith("//") || /[\r\n\0]/.test(trimmed)) {
+  if (!trimmed.startsWith("/") || trimmed.startsWith("//") || trimmed.includes("\\") || /[\r\n\0]/.test(trimmed)) {
     throw new Error("target.path must be a relative in-app path starting with '/'");
   }
   return trimmed;

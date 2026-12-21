@@ -421,7 +421,7 @@ function trimRawString(value: string, maxLen = RAW_MAX_STRING_LEN): string {
 }
 
 function compactRawValue(value: unknown, depth = 0): unknown {
-  if (typeof value === "string") return redactSecrets(trimRawString(value));
+  if (typeof value === "string") return trimRawString(redactSecrets(value));
   if (value == null || typeof value !== "object") return value;
   if (depth >= RAW_MAX_DEPTH) return "[truncated depth]";
 
@@ -455,8 +455,9 @@ function compactEvent(event: TailEvent): TailEvent {
     typeof (event.raw as Record<string, unknown>).content === "string" &&
     raw && typeof raw === "object" && !Array.isArray(raw)
   ) {
-    (raw as Record<string, unknown>).content = redactSecrets(
-      trimRawString((event.raw as Record<string, unknown>).content as string, RAW_MAX_MESSAGE_CONTENT_LEN),
+    (raw as Record<string, unknown>).content = trimRawString(
+      redactSecrets((event.raw as Record<string, unknown>).content as string),
+      RAW_MAX_MESSAGE_CONTENT_LEN,
     );
   }
   return {

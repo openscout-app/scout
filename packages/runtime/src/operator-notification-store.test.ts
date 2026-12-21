@@ -41,18 +41,24 @@ function fakeRequest(
   method: string,
   path: string,
   body?: unknown,
-  options: { transportContext?: RuntimeHttpRequestLike["transportContext"] | null } = {},
+  options: {
+    transportContext?: RuntimeHttpRequestLike["transportContext"] | null;
+    headers?: RuntimeHttpRequestLike["headers"];
+  } = {},
 ): RuntimeHttpRequestLike {
   const chunks = body === undefined ? [] : [Buffer.from(JSON.stringify(body), "utf8")];
   const stream = Readable.from(chunks) as unknown as RuntimeHttpRequestLike;
   const transportContext =
     options.transportContext === null
       ? undefined
-      : (options.transportContext ?? { transport: "local" as const });
+      : (options.transportContext ?? { transport: "loopback" as const });
   Object.assign(stream, {
     method,
     url: path,
-    headers: body === undefined ? {} : { "content-type": "application/json" },
+    headers: {
+      ...(body === undefined ? {} : { "content-type": "application/json" }),
+      ...(options.headers ?? {}),
+    },
     ...(transportContext !== undefined ? { transportContext } : {}),
   });
   return stream;
@@ -201,6 +207,20 @@ describe("durable operator notifications", () => {
 
     expect(() =>
       createOperatorNotification({
+        title: "Backslash path",
+        target: { destination: "route", path: "/\\evil.com" },
+      }),
+    ).toThrow("target.path");
+
+    expect(() =>
+      createOperatorNotification({
+        title: "Protocol-relative path",
+        target: { destination: "route", path: "//evil.com" },
+      }),
+    ).toThrow("target.path");
+
+    expect(() =>
+      createOperatorNotification({
         title: "Missing path",
         target: { destination: "route" },
       }),
@@ -310,5 +330,84 @@ describe("durable operator notifications", () => {
     ).toBe(true);
     expect(missingListRes.status).toBe(403);
     expect(missingListRes.json().error).toBe("notification_forbidden");
+  });
+
+  test("rejects browser Origin and forwarded-node headers with 403 and requires operator+peer for remote reads", async () => {
+    useTempControlHome();
+
+    for (const headers of [
+      { origin: "https://evil.example" },
+      { origin: "null" },
+      { "x-openscout-forwarded-node-id": "peer-node-1" },
+    ]) {
+      const notifyRes = fakeResponse();
+      expect(
+        await handleOperatorNotificationRoute(
+          fakeRequest("POST", "/v1/notify", { title: "CSRF push attempt" }, { headers }),
+          notifyRes.res,
+          new URL("http://127.0.0.1:43110/v1/notify"),
+        ),
+      ).toBe(true);
+      expect(notifyRes.status).toBe(403);
+      expect(notifyRes.json().error).toBe("notification_forbidden");
+
+      const listRes = fakeResponse();
+      expect(
+        await handleOperatorNotificationRoute(
+          fakeRequest("GET", "/v1/notifications", undefined, { headers }),
+          listRes.res,
+          new URL("http://127.0.0.1:43110/v1/notifications"),
+        ),
+      ).toBe(true);
+      expect(listRes.status).toBe(403);
+      expect(listRes.json().error).toBe("notification_forbidden");
+
+      const ackRes = fakeResponse();
+      expect(
+        await handleOperatorNotificationRoute(
+          fakeRequest("POST", "/v1/notifications/ntf-1/ack", { status: "read" }, { headers }),
+          ackRes.res,
+          new URL("http://127.0.0.1:43110/v1/notifications/ntf-1/ack"),
+        ),
+      ).toBe(true);
+      expect(ackRes.status).toBe(403);
+      expect(ackRes.json().error).toBe("notification_forbidden");
+    }
+
+    // Unauthenticated or partially authenticated remote requests to /v1/notifications must fail closed.
+    for (const transportContext of [
+      { transport: "remote" as const },
+      { transport: "remote" as const, operator: true as const },
+      { transport: "remote" as const, peer: { keyId: "peer-key-1", tier: "control" as const } },
+    ]) {
+      const remoteListRes = fakeResponse();
+      expect(
+        await handleOperatorNotificationRoute(
+          fakeRequest("GET", "/v1/notifications", undefined, { transportContext }),
+          remoteListRes.res,
+          new URL("http://127.0.0.1:43110/v1/notifications"),
+        ),
+      ).toBe(true);
+      expect(remoteListRes.status).toBe(403);
+      expect(remoteListRes.json().error).toBe("notification_forbidden");
+    }
+
+    // Verified remote operator + peer is allowed to read /v1/notifications.
+    const verifiedRemoteRes = fakeResponse();
+    expect(
+      await handleOperatorNotificationRoute(
+        fakeRequest("GET", "/v1/notifications", undefined, {
+          transportContext: {
+            transport: "remote",
+            operator: true,
+            peer: { keyId: "peer-key-1", tier: "control" },
+          },
+        }),
+        verifiedRemoteRes.res,
+        new URL("http://127.0.0.1:43110/v1/notifications"),
+      ),
+    ).toBe(true);
+    expect(verifiedRemoteRes.status).toBe(200);
+    expect(verifiedRemoteRes.json().ok).toBe(true);
   });
 });

@@ -282,7 +282,13 @@ export async function extractUpstreamDelta(
       commits = [newest];
       compareFiles = single.files ?? [];
     } else {
-      const rawCompare = await runner(["api", `repos/${spec.repo}/compare/${oldest.sha}...${newest.sha}`]);
+      let rawCompare: string;
+      try {
+        rawCompare = await runner(["api", `repos/${spec.repo}/compare/${oldest.sha}~1...${newest.sha}`]);
+      } catch {
+        baseRef = `${oldest.sha.slice(0, 12)} (${sinceDays}d window)`;
+        rawCompare = await runner(["api", `repos/${spec.repo}/compare/${oldest.sha}...${newest.sha}`]);
+      }
       const data = JSON.parse(rawCompare) as GhApiCompareResponse;
       commits = data.commits.slice(-maxCommits);
       compareFiles = data.files ?? [];
@@ -305,9 +311,7 @@ export async function extractUpstreamDelta(
   }
 
   // Pull per-commit file lists for commits whose subject or recent range likely touched watched paths
-  // Keep API calls tiny: filter commit list via compare's matched file basenames / harness keywords first,
-  // or inspect up to 25 recent commits cleanly.
-  const matchedFileSet = new Set(matchedFiles.map((f) => f.filename));
+  // Keep API calls tiny: filter commit list via harness keywords.
   const candidateCommits = commits.filter((c) => {
     const subj = c.commit.message.split("\n")[0] ?? "";
     return /codex|claude|acp|pty|hook|cursor|opencode|antigravity|adapter|session|thread|steer|resume|compact|model|transcript|jsonl|harness|cli/i.test(subj);
@@ -361,9 +365,6 @@ export async function extractUpstreamDelta(
     ...matchedCommits.map((c) => c.subject),
     ...matchedFiles.map((f) => `${f.filename}\n${f.patch ?? ""}`),
   ].join("\n");
-
-  // Keep matchedFileSet referenced only for clarity if extended later
-  void matchedFileSet;
 
   return {
     id: spec.id,

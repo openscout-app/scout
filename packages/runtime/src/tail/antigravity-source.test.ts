@@ -4,6 +4,7 @@ import { appendFileSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSy
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
+import { registerSecretValue, resetSecretRegistryForTests } from "@openscout/agent-sessions/secret-redaction";
 import { AntigravitySource } from "./antigravity-source.js";
 import { brokerRouter } from "../broker-trpc-router.js";
 import { __testing, readTailEventsForSession, readTailSessionUsage } from "./service.js";
@@ -458,6 +459,200 @@ test("expands Antigravity @[Quote] pills from Picked element accessible name met
     expect(history[2]?.summary).toBe("No quote here");
     expect(JSON.stringify(history[2])).not.toContain("secret-unquoted");
   } finally {
+    __testing.resetTailEventBuffers();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("hardens Antigravity @[Quote] expansion against empty names, positional holes, surplus placeholders, and text amplification", async () => {
+  const root = mkdtempSync(join(tmpdir(), "scout-agy-quote-hardened-"));
+  const sessionId = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
+  const logs = join(root, "brain", sessionId, ".system_generated", "logs");
+  const path = join(logs, "transcript.jsonl");
+  mkdirSync(logs, { recursive: true });
+
+  const tenBlocks = Array.from({ length: 10 }, (_, idx) =>
+    `Picked <div> element\n  accessible name: Quote #${idx + 1}`,
+  ).join("\n");
+  const tenPlaceholders = Array.from({ length: 10 }, () => "@[Quote]").join(" | ");
+
+  const longQuoteBlocks = Array.from({ length: 8 }, (_, idx) =>
+    `Picked <p> element\n  accessible name: Item${idx + 1}-${"q".repeat(210)}`,
+  ).join("\n");
+  const eightPlaceholders = Array.from({ length: 8 }, () => "@[Quote]").join("\n");
+
+  const lines = [
+    // Empty accessible name must not swallow next line; positional hole must not shift block 1; surplus placeholder must stay intact.
+    JSON.stringify({
+      step_index: 0,
+      created_at: "2025-01-01T12:00:00Z",
+      source: "USER_EXPLICIT",
+      type: "USER_INPUT",
+      content: [
+        "<USER_REQUEST>First: @[Quote]\nSecond: @[Quote]\nSurplus: @[Quote]</USER_REQUEST>",
+        "<ADDITIONAL_METADATA>",
+        "Picked <div> element",
+        "  accessible name:   ",
+        "  private_next_line: do-not-swallow-secret",
+        "Picked <span> element",
+        "  accessible name: Visible second quote",
+        "</ADDITIONAL_METADATA>",
+      ].join("\n"),
+    }),
+    // Max 8 quotes expanded even when 10 blocks + 10 placeholders exist.
+    JSON.stringify({
+      step_index: 1,
+      created_at: "2025-01-01T12:00:05Z",
+      source: "USER_EXPLICIT",
+      type: "USER_INPUT",
+      content: `<USER_REQUEST>${tenPlaceholders}</USER_REQUEST><ADDITIONAL_METADATA>${tenBlocks}</ADDITIONAL_METADATA>`,
+    }),
+    // Total expanded quote chars capped at 1,200 even with 8 valid long quotes.
+    JSON.stringify({
+      step_index: 2,
+      created_at: "2025-01-01T12:00:10Z",
+      source: "USER_EXPLICIT",
+      type: "USER_INPUT",
+      content: `<USER_REQUEST>${eightPlaceholders}</USER_REQUEST><ADDITIONAL_METADATA>${longQuoteBlocks}</ADDITIONAL_METADATA>`,
+    }),
+  ].join("\n") + "\n";
+
+  const transcript: DiscoveredTranscript = {
+    source: "antigravity",
+    cwd: root,
+    project: "demo",
+    harness: "unattributed",
+    sessionId,
+    transcriptPath: path,
+    mtimeMs: Date.now(),
+    size: lines.length,
+  };
+  const discovery: DiscoverySnapshot = {
+    processes: [],
+    transcripts: [transcript],
+    generatedAt: Date.now(),
+    totals: { total: 0, scoutManaged: 0, hudsonManaged: 0, unattributed: 0, transcripts: 1 },
+  };
+
+  try {
+    writeFileSync(path, lines);
+    const history = (await readTailEventsForSession(sessionId, { discovery }))!.events;
+    expect(history).toHaveLength(3);
+
+    const firstContent = (history[0]?.raw as { content?: string })?.content ?? "";
+    expect(firstContent).toBe("First: @[Quote]\nSecond: > Visible second quote\nSurplus: @[Quote]");
+    expect(JSON.stringify(history[0])).not.toContain("do-not-swallow-secret");
+
+    const secondContent = (history[1]?.raw as { content?: string })?.content ?? "";
+    expect(secondContent).toContain("> Quote #1");
+    expect(secondContent).toContain("> Quote #8");
+    expect(secondContent).not.toContain("> Quote #9");
+    expect(secondContent).not.toContain("> Quote #10");
+    expect(secondContent.match(/@\[Quote\]/gu)?.length).toBe(2);
+
+    const thirdContent = (history[2]?.raw as { content?: string })?.content ?? "";
+    const expandedLines = thirdContent.split("\n").filter((line) => line.startsWith("> "));
+    const unexpandedLines = thirdContent.split("\n").filter((line) => line === "@[Quote]");
+    expect(expandedLines.length).toBe(5);
+    expect(unexpandedLines.length).toBe(3);
+    const totalExpandedQuoteChars = expandedLines.reduce((sum, line) => sum + line.slice(2).length, 0);
+    expect(totalExpandedQuoteChars).toBeLessThanOrEqual(1_200);
+  } finally {
+    __testing.resetTailEventBuffers();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("redacts registered secrets spanning 64,000-char and 1,000-char truncation boundaries without leaking prefixes", async () => {
+  const root = mkdtempSync(join(tmpdir(), "scout-agy-redact-boundary-"));
+  const sessionId = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee";
+  const logs = join(root, "brain", sessionId, ".system_generated", "logs");
+  const path = join(logs, "transcript.jsonl");
+  mkdirSync(logs, { recursive: true });
+
+  const boundarySecret64k = "SECRET_BOUNDARY_64K_PREFIX_1234567890_SUFFIX_END";
+  const boundarySecret1k = "SECRET_BOUNDARY_1K_PREFIX_ABCDEFGHIJ_SUFFIX_END";
+  registerSecretValue(boundarySecret64k, "boundary-test-64k");
+  registerSecretValue(boundarySecret1k, "boundary-test-1k");
+
+  // Place secrets so they span offset 63,975..64,023 (across 64,000) and offset 980..1,027 (across 1,000).
+  const longMessage = `${"A".repeat(63_975)}${boundarySecret64k}${"Z".repeat(500)}`;
+  const longToolOutput = `${"B".repeat(980)}${boundarySecret1k}${"Y".repeat(200)}`;
+
+  const lines = [
+    JSON.stringify({
+      step_index: 0,
+      created_at: "2025-01-01T12:00:00Z",
+      source: "MODEL",
+      type: "PLANNER_RESPONSE",
+      content: longMessage,
+    }),
+    JSON.stringify({
+      step_index: 1,
+      created_at: "2025-01-01T12:00:01Z",
+      source: "MODEL",
+      type: "GENERIC",
+      status: "DONE",
+      content: `Created At: 2025-01-01T12:00:00Z\nCompleted At: 2025-01-01T12:00:01Z\n${longToolOutput}`,
+    }),
+  ].join("\n") + "\n";
+
+  const transcript: DiscoveredTranscript = {
+    source: "antigravity",
+    cwd: root,
+    project: "demo",
+    harness: "unattributed",
+    sessionId,
+    transcriptPath: path,
+    mtimeMs: Date.now(),
+    size: lines.length,
+  };
+  const discovery: DiscoverySnapshot = {
+    processes: [],
+    transcripts: [transcript],
+    generatedAt: Date.now(),
+    totals: { total: 0, scoutManaged: 0, hudsonManaged: 0, unattributed: 0, transcripts: 1 },
+  };
+
+  try {
+    writeFileSync(path, lines);
+    const history = (await readTailEventsForSession(sessionId, { discovery }))!.events;
+    expect(history).toHaveLength(2);
+
+    const assistantContent = (history[0]?.raw as { content?: string })?.content ?? "";
+    expect(assistantContent).toContain("[redacted]");
+    expect(assistantContent).toContain("[truncated ");
+    expect(assistantContent).not.toContain("SECRET_BOUNDARY_64K");
+    expect(assistantContent).not.toContain(boundarySecret64k.slice(0, 12));
+
+    // Also test compactEvent directly via pushEvent for a raw field spanning 1,000 chars that wasn't pre-scrubbed.
+    const live: TailEvent[] = [];
+    const unsub = __testing.addPublicSubscriberWithoutLoop((ev) => live.push(ev));
+    try {
+      __testing.pushEvent({
+        id: `boundary-1k:${sessionId}`,
+        ts: Date.now(),
+        sessionId,
+        source: "antigravity",
+        kind: "tool-result",
+        summary: "boundary test",
+        raw: { output: longToolOutput },
+        pid: 1,
+        parentPid: null,
+        cwd: root,
+        project: "demo",
+        harness: "unattributed",
+      });
+    } finally {
+      unsub();
+    }
+    const pushedOutput = (live[0]?.raw as { output?: string })?.output ?? "";
+    expect(pushedOutput).toContain("[redacted]");
+    expect(pushedOutput).toContain("[truncated ");
+    expect(pushedOutput).not.toContain("SECRET_BOUNDARY_1K");
+    expect(pushedOutput).not.toContain(boundarySecret1k.slice(0, 12));
+  } finally {
+    resetSecretRegistryForTests();
     __testing.resetTailEventBuffers();
     rmSync(root, { recursive: true, force: true });
   }

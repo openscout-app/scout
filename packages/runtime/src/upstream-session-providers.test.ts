@@ -91,7 +91,7 @@ describe("OrcaSessionProvider", () => {
       origin: "observed",
       provider: "Orca",
       attribution: "Powered by Orca + PTY",
-      canSteer: true,
+      canSteer: false,
       status: "blocked",
       pendingApprovals: 1,
       startedAt: 1_700_000_000_000,
@@ -220,6 +220,70 @@ describe("OrcaSessionProvider", () => {
     await uncached.listSessions();
     await uncached.listSessions();
     expect(uncachedCalls).toBe(2);
+  });
+
+  test("coalesces concurrent cache-miss listSessions() calls and preserves last good snapshot on transient failure", async () => {
+    const root = makeTempDir("openscout-orca-concurrency-");
+    const scrollbackPath = join(root, "pane-1.pty.log");
+    writeFileSync(scrollbackPath, "hello\n");
+
+    let clock = 1_700_000_000_000;
+    let pollCount = 0;
+    let shouldFail = false;
+    let releaseFirstPoll: (() => void) | null = null;
+
+    const provider = new OrcaSessionProvider({
+      now: () => clock,
+      resolveScrollbackPath: (agent) => (agent.paneKey === "pane-1" ? scrollbackPath : null),
+      readAgents: async () => {
+        pollCount += 1;
+        if (pollCount === 1) {
+          await new Promise<void>((resolve) => {
+            releaseFirstPoll = resolve;
+          });
+        }
+        if (shouldFail) {
+          throw new Error("transient orca timeout");
+        }
+        return [
+          {
+            paneKey: "pane-1",
+            agentType: "claude-code",
+            state: "working",
+            worktreeId: "repo/main",
+            worktreePath: root,
+            lastAssistantMessage: `poll-${pollCount}`,
+          },
+        ];
+      },
+    });
+
+    // Three concurrent cache-miss calls must coalesce into one readAgents call.
+    const p1 = provider.listSessions();
+    const p2 = provider.listSessions();
+    const p3 = provider.listSessions();
+    releaseFirstPoll!();
+    const [r1, r2, r3] = await Promise.all([p1, p2, p3]);
+    expect(pollCount).toBe(1);
+    expect(r1[0]!.title).toBe("poll-1");
+    expect(r2[0]!.title).toBe("poll-1");
+    expect(r3[0]!.title).toBe("poll-1");
+
+    // Advance past TTL and fail transiently: last good snapshot and readTail map stay intact.
+    clock += 5_000;
+    shouldFail = true;
+    const staleFallback = await provider.listSessions();
+    expect(pollCount).toBe(2);
+    expect(staleFallback).toHaveLength(1);
+    expect(staleFallback[0]!.title).toBe("poll-1");
+    const tailDuringOutage = await provider.readTail("orca:pane-1", { offset: 0 });
+    expect(tailDuringOutage?.lines).toEqual(["hello"]);
+
+    // Next call retries immediately (didn't cache empty array for 5s) and picks up recovery.
+    shouldFail = false;
+    const recovered = await provider.listSessions();
+    expect(pollCount).toBe(3);
+    expect(recovered[0]!.title).toBe("poll-3");
   });
 });
 

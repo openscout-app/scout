@@ -29,6 +29,13 @@ function rejectIfUntrustedRemote(
   response: RuntimeHttpResponseLike,
   allowOperatorRemote: boolean,
 ): boolean {
+  if (
+    request.headers.origin !== undefined ||
+    request.headers["x-openscout-forwarded-node-id"] !== undefined
+  ) {
+    json(response, 403, { error: "notification_forbidden" });
+    return true;
+  }
   const ctx = request.transportContext;
   if (!ctx) {
     json(response, 403, { error: allowOperatorRemote ? "notification_forbidden" : "notification_local_only" });
@@ -38,7 +45,16 @@ function rejectIfUntrustedRemote(
     json(response, 403, { error: "notification_forbidden" });
     return true;
   }
-  if (ctx.transport === "remote" && !allowOperatorRemote) {
+  if (ctx.transport === "remote") {
+    if (!allowOperatorRemote) {
+      json(response, 403, { error: "notification_local_only" });
+      return true;
+    }
+    if (!ctx.operator || !ctx.peer) {
+      json(response, 403, { error: "notification_forbidden" });
+      return true;
+    }
+  } else if (!allowOperatorRemote && ctx.peer) {
     json(response, 403, { error: "notification_local_only" });
     return true;
   }

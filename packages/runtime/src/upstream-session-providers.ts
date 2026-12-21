@@ -255,9 +255,10 @@ export class OrcaSessionProvider implements UpstreamSessionProvider {
   private readonly originForAgent?: (agent: OrcaAgent) => TelemetrySessionOrigin;
 
   private readonly firstSeenByPane = new Map<string, number>();
-  private readonly lastAgentsBySessionId = new Map<string, OrcaAgent>();
+  private lastAgentsBySessionId = new Map<string, OrcaAgent>();
   private readonly lineTailsByPath = new Map<string, LineTail>();
   private cachedSessions: { expiresAt: number; records: TelemetrySessionRecord[] } | null = null;
+  private inflight: Promise<TelemetrySessionRecord[]> | null = null;
 
   constructor(options: OrcaSessionProviderOptions = {}) {
     this.host = options.host ?? hostname();
@@ -282,27 +283,39 @@ export class OrcaSessionProvider implements UpstreamSessionProvider {
       return this.cachedSessions.records.map((record) => ({ ...record }));
     }
 
+    if (this.inflight) {
+      const records = await this.inflight;
+      return records.map((record) => ({ ...record }));
+    }
+
+    const run = this.refreshSessions();
+    this.inflight = run;
+    try {
+      const records = await run;
+      return records.map((record) => ({ ...record }));
+    } finally {
+      if (this.inflight === run) {
+        this.inflight = null;
+      }
+    }
+  }
+
+  private async refreshSessions(): Promise<TelemetrySessionRecord[]> {
     let agents: OrcaAgent[];
     try {
       agents = await this.readAgentsFn(this.env);
     } catch {
-      if (this.cacheTtlMs > 0) {
-        this.cachedSessions = {
-          expiresAt: this.now() + this.cacheTtlMs,
-          records: [],
-        };
-      }
-      return [];
+      return this.cachedSessions ? this.cachedSessions.records : [];
     }
 
     const timestamp = this.now();
     const records: TelemetrySessionRecord[] = [];
-    this.lastAgentsBySessionId.clear();
+    const nextAgentsBySessionId = new Map<string, OrcaAgent>();
 
     for (const agent of agents) {
       const sessionId = `orca:${agent.paneKey}`;
-      this.lastAgentsBySessionId.set(sessionId, agent);
-      this.lastAgentsBySessionId.set(agent.paneKey, agent);
+      nextAgentsBySessionId.set(sessionId, agent);
+      nextAgentsBySessionId.set(agent.paneKey, agent);
 
       const startedAt = this.firstSeenByPane.get(agent.paneKey) ?? timestamp;
       this.firstSeenByPane.set(agent.paneKey, startedAt);
@@ -331,7 +344,7 @@ export class OrcaSessionProvider implements UpstreamSessionProvider {
         provider: this.provider,
         attribution: this.attribution,
         handoff: buildOrcaHandoff(agent),
-        canSteer: true,
+        canSteer: false,
         status: mapOrcaState(agent.state),
         pendingApprovals: agent.state === "blocked" ? 1 : 0,
         toolCalls: 0,
@@ -343,6 +356,8 @@ export class OrcaSessionProvider implements UpstreamSessionProvider {
       });
     }
 
+    this.lastAgentsBySessionId = nextAgentsBySessionId;
+
     if (this.cacheTtlMs > 0) {
       this.cachedSessions = {
         expiresAt: timestamp + this.cacheTtlMs,
@@ -350,7 +365,7 @@ export class OrcaSessionProvider implements UpstreamSessionProvider {
       };
     }
 
-    return records.map((record) => ({ ...record }));
+    return records;
   }
 
   async readTail(

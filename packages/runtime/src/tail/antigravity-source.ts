@@ -601,17 +601,19 @@ function describeCall(name: string, args: Record<string, unknown>) {
   return { input, summary: subject ? oneLine(`${name} · ${subject}`) : name };
 }
 
-function extractPickedQuotes(content: string): string[] {
+const MAX_EXPANDED_QUOTES = 8;
+const MAX_EXPANDED_QUOTE_TOTAL_CHARS = 1_200;
+
+function extractPickedQuotes(content: string): Array<string | null> {
   const metaMatch = /<ADDITIONAL_METADATA>([\s\S]*?)(?:<\/ADDITIONAL_METADATA>|$)/u.exec(content);
   if (!metaMatch?.[1]) return [];
   const meta = metaMatch[1];
-  const quotes: string[] = [];
+  const quotes: Array<string | null> = [];
   const blockPattern = /Picked\s+(?:<[^>]+>|[\w:-]+)\s+element\b[\s\S]*?(?=Picked\s+(?:<[^>]+>|[\w:-]+)\s+element\b|$)/giu;
   for (const match of meta.matchAll(blockPattern)) {
     const block = match[0];
-    const nameMatch = /\baccessible\s+name:\s*([^\r\n]+)/iu.exec(block);
-    if (!nameMatch?.[1]) continue;
-    let quote = nameMatch[1].trim();
+    const nameMatch = /\baccessible[ \t]+name:[ \t]*([^\r\n]*)/iu.exec(block);
+    let quote = (nameMatch?.[1] ?? "").trim();
     if (
       quote.length >= 2
       && ((quote.startsWith('"') && quote.endsWith('"') && !quote.slice(1, -1).includes('"'))
@@ -619,9 +621,7 @@ function extractPickedQuotes(content: string): string[] {
     ) {
       quote = quote.slice(1, -1).trim();
     }
-    if (quote) {
-      quotes.push(singleLine(redactSecrets(quote), 240));
-    }
+    quotes.push(quote ? singleLine(redactSecrets(quote), 240) : null);
   }
   return quotes;
 }
@@ -631,10 +631,16 @@ function expandAntigravityQuotes(text: string, content: string): string {
   const quotes = extractPickedQuotes(content);
   if (quotes.length === 0) return text;
   let index = 0;
+  let expandedCount = 0;
+  let expandedChars = 0;
   return text.replace(/@\[Quote\]/gu, () => {
-    const quote = quotes[index] ?? quotes[quotes.length - 1];
+    const quote = quotes[index] ?? null;
     index += 1;
-    return quote ? `> ${quote}` : "@[Quote]";
+    if (!quote || expandedCount >= MAX_EXPANDED_QUOTES) return "@[Quote]";
+    if (expandedChars + quote.length > MAX_EXPANDED_QUOTE_TOTAL_CHARS) return "@[Quote]";
+    expandedCount += 1;
+    expandedChars += quote.length;
+    return `> ${quote}`;
   });
 }
 
