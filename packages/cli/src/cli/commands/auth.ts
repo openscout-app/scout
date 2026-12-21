@@ -1078,7 +1078,7 @@ export async function runAuthCommand(
   deps: ScoutAuthDeps = {},
 ): Promise<void> {
   const [subcommand, ...rest] = args;
-  if (!subcommand || subcommand === "help" || subcommand === "--help" || subcommand === "-h" || rest.includes("--help")) {
+  if (!subcommand || subcommand === "help" || subcommand === "--help" || subcommand === "-h" || rest.includes("--help") || rest.includes("-h")) {
     context.output.writeText(renderAuthCommandHelp());
     return;
   }

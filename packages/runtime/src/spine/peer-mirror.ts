@@ -1,5 +1,5 @@
 import type { ControlPlaneSqliteDatabase } from "../sqlite-adapter.js";
-import { PEER_SHARED_COLLECTIONS } from "./peer-changes.js";
+import { PEER_REPLICATED_SET_HASH, PEER_SHARED_COLLECTIONS } from "./peer-changes.js";
 import {
   splitMemberCompositeId,
   type SpineChangeEntry,
@@ -30,6 +30,8 @@ export type PeerCursor = PeerStoreRef & {
   synced: boolean;
   resyncs: number;
   updatedAt: number;
+  /** Fingerprint of the negotiated collection set and policy version. */
+  replicatedSetHash: string | null;
 };
 
 export type PeerMirrorRow = PeerStoreRef & {
@@ -45,7 +47,7 @@ export type PeerMirrorRow = PeerStoreRef & {
   record: SpineRecordObject | null;
 };
 
-export type PeerMirrorApplyResult = { applied: number; replayed: number; ignored: number };
+export type PeerMirrorApplyResult = { applied: number; replayed: number; ignored: number; incompatible: boolean };
 
 export type PeerMirrorListFilter = {
   originNodeId?: string;
@@ -72,6 +74,7 @@ type CursorRow = {
   synced: number;
   resyncs: number;
   updated_at: number;
+  replicated_set_hash: string | null;
 };
 
 type MirrorRow = {
@@ -90,7 +93,9 @@ type MirrorRow = {
   data_json: string | null;
 };
 
-const CURSOR_SQL = "SELECT peer_node_id, store_id, store_epoch, seq, sync_gen, synced, resyncs, updated_at FROM peer_cursor WHERE peer_node_id = ?1";
+const CURSOR_SQL = "SELECT peer_node_id, store_id, store_epoch, seq, sync_gen, synced, resyncs, updated_at, replicated_set_hash FROM peer_cursor WHERE peer_node_id = ?1";
+const NEXT_PEER_SYNC_GEN_READ_SQL = "SELECT peer_sync_gen FROM store_meta WHERE singleton = 1";
+const NEXT_PEER_SYNC_GEN_WRITE_SQL = "UPDATE store_meta SET peer_sync_gen = ?1 WHERE singleton = 1";
 const MIRROR_KEY_SQL = "SELECT store_id, store_epoch, seq FROM peer_mirror WHERE origin_node_id = ?1 AND coll = ?2 AND id = ?3";
 const MIRROR_UPSERT_SQL = `INSERT INTO peer_mirror
   (origin_node_id, coll, id, store_id, store_epoch, seq, rev, deleted, sync_gen, conversation_id, created_at, received_at, data_json)
@@ -113,6 +118,7 @@ function toCursor(row: CursorRow): PeerCursor {
     synced: row.synced === 1,
     resyncs: row.resyncs,
     updatedAt: row.updated_at,
+    replicatedSetHash: row.replicated_set_hash ?? null,
   };
 }
 
@@ -163,19 +169,27 @@ export class SpinePeerMirror {
   }
 
   /**
-   * Starts a full resync of one peer and returns its new sync generation.
-   * Existing rows stay readable until `finishSnapshot` sweeps the ones the
-   * snapshot did not send again.
+   * Starts a full resync of one peer and returns its new monotonic sync
+   * generation (never reused across `forgetPeer` / re-enrollment). Existing
+   * rows stay readable until `finishSnapshot` sweeps rows not re-sent.
    */
-  beginSnapshot(peerNodeId: string, store: PeerStoreRef): number {
+  beginSnapshot(
+    peerNodeId: string,
+    store: PeerStoreRef,
+    options: { replicatedSetHash?: string } = {},
+  ): number {
     return this.writer.writeUnlogged((db) => {
       const current = db.query<CursorRow>(CURSOR_SQL).get(peerNodeId);
-      const gen = (current?.sync_gen ?? 0) + 1;
-      db.query(`INSERT INTO peer_cursor (peer_node_id, store_id, store_epoch, seq, sync_gen, synced, resyncs, updated_at)
-        VALUES (?1, ?2, ?3, 0, ?4, 0, ?5, ?6)
+      const storedGen = db.query<{ peer_sync_gen: number }>(NEXT_PEER_SYNC_GEN_READ_SQL).get()?.peer_sync_gen ?? 0;
+      const gen = Math.max(storedGen, current?.sync_gen ?? 0) + 1;
+      db.query(NEXT_PEER_SYNC_GEN_WRITE_SQL).run(gen);
+      const setHash = options.replicatedSetHash ?? PEER_REPLICATED_SET_HASH;
+      db.query(`INSERT INTO peer_cursor (peer_node_id, store_id, store_epoch, seq, sync_gen, synced, resyncs, updated_at, replicated_set_hash)
+        VALUES (?1, ?2, ?3, 0, ?4, 0, ?5, ?6, ?7)
         ON CONFLICT (peer_node_id) DO UPDATE SET store_id = excluded.store_id, store_epoch = excluded.store_epoch,
-          seq = 0, sync_gen = excluded.sync_gen, synced = 0, resyncs = excluded.resyncs, updated_at = excluded.updated_at`)
-        .run(peerNodeId, store.storeId, store.storeEpoch, gen, (current?.resyncs ?? 0) + (current ? 1 : 0), this.now());
+          seq = 0, sync_gen = excluded.sync_gen, synced = 0, resyncs = excluded.resyncs, updated_at = excluded.updated_at,
+          replicated_set_hash = excluded.replicated_set_hash`)
+        .run(peerNodeId, store.storeId, store.storeEpoch, gen, (current?.resyncs ?? 0) + (current ? 1 : 0), this.now(), setHash);
       return gen;
     });
   }
@@ -184,20 +198,39 @@ export class SpinePeerMirror {
    * Applies entries from one peer in one transaction, and moves its cursor
    * to `cursorSeq` when given. Snapshot entries overwrite whatever is there;
    * live entries apply only when newer than the row they replace.
+   *
+   * Rejects stale callbacks whose store ref or syncGen no longer match the
+   * active cursor (e.g. late responses arriving after `forgetPeer` or a newer
+   * enrollment/resync).
    */
   applyEntries(
     peerNodeId: string,
     store: PeerStoreRef,
     entries: readonly SpineChangeEntry[],
-    options: { snapshot?: boolean; cursorSeq?: number } = {},
+    options: { snapshot?: boolean; cursorSeq?: number; syncGen?: number } = {},
   ): PeerMirrorApplyResult {
     return this.writer.writeUnlogged((db) => {
       const cursor = db.query<CursorRow>(CURSOR_SQL).get(peerNodeId);
-      if (!cursor) throw new Error(`peer ${peerNodeId} has no cursor; begin a snapshot first`);
-      const result: PeerMirrorApplyResult = { applied: 0, replayed: 0, ignored: 0 };
+      if (!cursor) {
+        if (options.syncGen !== undefined) {
+          return { applied: 0, replayed: 0, ignored: entries.length, incompatible: false };
+        }
+        throw new Error(`peer ${peerNodeId} has no cursor; begin a snapshot first`);
+      }
+      if (
+        cursor.store_id !== store.storeId
+        || cursor.store_epoch !== store.storeEpoch
+        || (options.syncGen !== undefined && cursor.sync_gen !== options.syncGen)
+      ) {
+        return { applied: 0, replayed: 0, ignored: entries.length, incompatible: false };
+      }
+      const result: PeerMirrorApplyResult = { applied: 0, replayed: 0, ignored: 0, incompatible: false };
       const receivedAt = this.now();
+      let sawUnknownCollection = false;
       for (const entry of entries) {
         if (!SHARED.has(entry.coll)) {
+          sawUnknownCollection = true;
+          result.incompatible = true;
           result.ignored += 1;
           continue;
         }
@@ -220,39 +253,56 @@ export class SpinePeerMirror {
         );
         result.applied += 1;
       }
-      if (options.cursorSeq !== undefined && !options.snapshot) {
-        this.moveCursorInTx(db, peerNodeId, store, options.cursorSeq);
+      if (sawUnknownCollection) {
+        // Invalidate resume so subsequent frames or snapshot-end cannot advance past dropped collections.
+        db.query("UPDATE peer_cursor SET synced = 0, replicated_set_hash = NULL, updated_at = ?2 WHERE peer_node_id = ?1")
+          .run(peerNodeId, receivedAt);
+      } else if (options.cursorSeq !== undefined && !options.snapshot) {
+        this.moveCursorInTx(db, peerNodeId, store, options.cursorSeq, options.syncGen);
       }
       return result;
     });
   }
 
   /** Moves a synced peer's cursor forward (never back) without applying entries. */
-  advanceCursor(peerNodeId: string, store: PeerStoreRef, seq: number): void {
-    this.writer.writeUnlogged((db) => this.moveCursorInTx(db, peerNodeId, store, seq));
+  advanceCursor(peerNodeId: string, store: PeerStoreRef, seq: number, options: { syncGen?: number } = {}): void {
+    this.writer.writeUnlogged((db) => this.moveCursorInTx(db, peerNodeId, store, seq, options.syncGen));
   }
 
   /**
    * Ends a snapshot: rows of this peer that the snapshot did not send are
-   * swept, and the cursor resumes from the snapshot head.
+   * swept, and the cursor resumes from the snapshot head. Rejects stale
+   * store refs or sync generations.
    */
   finishSnapshot(peerNodeId: string, store: PeerStoreRef, seq: number, gen: number): { swept: number } {
     return this.writer.writeUnlogged((db) => {
       const cursor = db.query<CursorRow>(CURSOR_SQL).get(peerNodeId);
-      if (!cursor || cursor.sync_gen !== gen) return { swept: 0 };
+      if (
+        !cursor
+        || cursor.sync_gen !== gen
+        || cursor.store_id !== store.storeId
+        || cursor.store_epoch !== store.storeEpoch
+        || cursor.replicated_set_hash !== PEER_REPLICATED_SET_HASH
+      ) {
+        return { swept: 0 };
+      }
       const swept = db.query<{ count: number }>(
         "SELECT COUNT(*) AS count FROM peer_mirror WHERE origin_node_id = ?1 AND sync_gen < ?2",
       ).get(peerNodeId, gen)?.count ?? 0;
       if (swept > 0) db.query("DELETE FROM peer_mirror WHERE origin_node_id = ?1 AND sync_gen < ?2").run(peerNodeId, gen);
-      db.query("UPDATE peer_cursor SET store_id = ?2, store_epoch = ?3, seq = ?4, synced = 1, updated_at = ?5 WHERE peer_node_id = ?1")
-        .run(peerNodeId, store.storeId, store.storeEpoch, seq, this.now());
+      db.query("UPDATE peer_cursor SET store_id = ?2, store_epoch = ?3, seq = ?4, synced = 1, updated_at = ?5 WHERE peer_node_id = ?1 AND sync_gen = ?6")
+        .run(peerNodeId, store.storeId, store.storeEpoch, seq, this.now(), gen);
       return { swept };
     });
   }
 
-  /** Drops one peer's cursor and rows. */
+  /** Drops one peer's cursor and rows and advances the monotonic sync fence so stale callbacks cannot re-enroll it. */
   forgetPeer(peerNodeId: string): void {
     this.writer.writeUnlogged((db) => {
+      const current = db.query<CursorRow>(CURSOR_SQL).get(peerNodeId);
+      const storedGen = db.query<{ peer_sync_gen: number }>(NEXT_PEER_SYNC_GEN_READ_SQL).get()?.peer_sync_gen ?? 0;
+      const nextGen = Math.max(storedGen, current?.sync_gen ?? 0) + 1;
+      db.query(NEXT_PEER_SYNC_GEN_WRITE_SQL).run(nextGen);
       db.query("DELETE FROM peer_mirror WHERE origin_node_id = ?1").run(peerNodeId);
       db.query("DELETE FROM peer_cursor WHERE peer_node_id = ?1").run(peerNodeId);
     });
@@ -300,7 +350,13 @@ export class SpinePeerMirror {
     return [...byOrigin.values()].sort((a, b) => a.originNodeId.localeCompare(b.originNodeId));
   }
 
-  private moveCursorInTx(db: ControlPlaneSqliteDatabase, peerNodeId: string, store: PeerStoreRef, seq: number): void {
+  private moveCursorInTx(db: ControlPlaneSqliteDatabase, peerNodeId: string, store: PeerStoreRef, seq: number, syncGen?: number): void {
+    if (syncGen !== undefined) {
+      db.query(`UPDATE peer_cursor SET seq = MAX(seq, ?4), updated_at = ?5
+        WHERE peer_node_id = ?1 AND store_id = ?2 AND store_epoch = ?3 AND synced = 1 AND sync_gen = ?6`)
+        .run(peerNodeId, store.storeId, store.storeEpoch, seq, this.now(), syncGen);
+      return;
+    }
     db.query(`UPDATE peer_cursor SET seq = MAX(seq, ?4), updated_at = ?5
       WHERE peer_node_id = ?1 AND store_id = ?2 AND store_epoch = ?3 AND synced = 1`)
       .run(peerNodeId, store.storeId, store.storeEpoch, seq, this.now());

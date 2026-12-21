@@ -115,6 +115,7 @@ export type ScoutCommandName =
   | "watch"
   | "web"
   | "auth"
+  | "logout"
   | "who"
   | "whoami"
   | "here";
@@ -304,6 +305,8 @@ export async function loadScoutCommandHandler(name: ScoutCommandName): Promise<S
       return (await import("./web.ts")).runWebCommand;
     case "auth":
       return (await import("./auth.ts")).runAuthCommand;
+    case "logout":
+      return async (context, args) => (await import("./auth.ts")).runAuthCommand(context, ["logout", ...args]);
     case "tail":
       return (await import("./tail.ts")).runTailCommand;
     case "traces":

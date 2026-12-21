@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { existsSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
 import {
   openRuntimeSqliteDatabase,
@@ -10,6 +11,7 @@ import { verifyShadowCommitSeal, type SpineShadowCommitSeal } from "./shadow-sea
 import {
   applySpineWriterPragmas,
   initializeSpineSchema,
+  preflightSpineSchemaVersion,
   readSpineHead,
   SPINE_JOURNAL_SYNC_READ_SQL,
   SPINE_JOURNAL_SYNC_WRITE_SQL,
@@ -631,9 +633,33 @@ export class SpineWriter {
     const safePaths = assertSafeSpineStoragePaths(options.dbPath, rawBlobsDir);
     this.dbPath = safePaths.dbPath;
     this.blobs = new SpineBlobStore(safePaths.blobsDir);
+    // Preflight existing on-disk stores read-only BEFORE opening writable so a
+    // newer WAL-mode store is never checkpointed or mutated on refusal.
+    if (safePaths.dbPath !== ":memory:" && existsSync(safePaths.dbPath)) {
+      const walExists = existsSync(`${safePaths.dbPath}-wal`);
+      const shmPath = `${safePaths.dbPath}-shm`;
+      const shmExistedBefore = existsSync(shmPath);
+      // A checkpointed WAL-mode DB copied without -wal/-shm sidecars requires
+      // `immutable=1` for read-only open; an active -wal sidecar is read directly.
+      const roTarget = walExists
+        ? safePaths.dbPath
+        : `file:${safePaths.dbPath.replaceAll("%", "%25").replaceAll("?", "%3F").replaceAll("#", "%23")}?mode=ro&immutable=1`;
+      const ro = openRuntimeSqliteDatabase(roTarget, { readonly: true });
+      try {
+        preflightSpineSchemaVersion(ro);
+      } catch (error) {
+        try { ro.close?.(); } catch {}
+        if (!shmExistedBefore && existsSync(shmPath)) {
+          try { rmSync(shmPath, { force: true }); } catch {}
+        }
+        throw error;
+      }
+      try { ro.close?.(); } catch {}
+    }
     const db = openRuntimeSqliteDatabase(safePaths.dbPath, { create: true });
     let head: SpineHead;
     try {
+      preflightSpineSchemaVersion(db);
       applySpineWriterPragmas(db, options.synchronous ?? "NORMAL");
       head = initializeSpineSchema(db, { nodeId: options.nodeId });
     } catch (error) {

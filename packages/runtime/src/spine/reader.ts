@@ -2,6 +2,7 @@ import { openRuntimeSqliteDatabase, type ControlPlaneSqliteDatabase } from "../s
 import type { SpineBlobStore } from "./blobs.js";
 import {
   applySpineReaderPragmas,
+  preflightSpineSchemaVersion,
   readSpineHead,
   SPINE_SHADOW_WATERMARK_OP,
   SPINE_SHADOW_WATERMARK_READ_SQL,
@@ -477,6 +478,7 @@ export class SpineReaderPool {
       for (let i = 0; i < size; i += 1) {
         const db = openRuntimeSqliteDatabase(options.dbPath, { readonly: true });
         try {
+          preflightSpineSchemaVersion(db);
           applySpineReaderPragmas(db);
         } catch (error) {
           try { db.close?.(); } catch {}

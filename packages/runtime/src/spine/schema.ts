@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { ControlPlaneSqliteDatabase } from "../sqlite-adapter.js";
 import {
   SPINE_SCHEMA_VERSION,
+  SpineError,
   type SpineHead,
   type SpineSynchronousMode,
 } from "./types.js";
@@ -49,7 +50,8 @@ CREATE TABLE IF NOT EXISTS store_meta (
   store_epoch INTEGER NOT NULL,
   schema_version INTEGER NOT NULL,
   min_retained_seq INTEGER NOT NULL DEFAULT 0,
-  journal_sync_json TEXT
+  journal_sync_json TEXT,
+  peer_sync_gen INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS log (
@@ -343,7 +345,8 @@ CREATE TABLE IF NOT EXISTS peer_cursor (
   sync_gen INTEGER NOT NULL,
   synced INTEGER NOT NULL CHECK (synced IN (0, 1)),
   resyncs INTEGER NOT NULL DEFAULT 0,
-  updated_at INTEGER NOT NULL
+  updated_at INTEGER NOT NULL,
+  replicated_set_hash TEXT
 );
 
 CREATE TABLE IF NOT EXISTS peer_mirror (
@@ -374,16 +377,63 @@ type StoreMetaRow = {
   min_retained_seq: number;
 };
 
+/**
+ * Read-only preflight guard that MUST run before persistent writer pragmas
+ * (e.g. `PRAGMA journal_mode = WAL`) or schema DDL so an older binary leaves
+ * a newer-schema store completely untouched on disk.
+ */
+export function preflightSpineSchemaVersion(db: ControlPlaneSqliteDatabase): void {
+  const anyTable = db
+    .query<{ name: string }>("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' LIMIT 1")
+    .get();
+  if (!anyTable) {
+    return;
+  }
+  let row: { schema_version: unknown } | null = null;
+  try {
+    row = db.query<{ schema_version: unknown }>("SELECT schema_version FROM store_meta WHERE singleton = 1").get();
+  } catch (error) {
+    throw new SpineError(
+      503,
+      "schema_version_unsupported",
+      `Existing Spine store has unreadable store_meta.schema_version (${error instanceof Error ? error.message : String(error)}); refusing to open.`,
+    );
+  }
+  if (!row || typeof row.schema_version !== "number" || !Number.isInteger(row.schema_version)) {
+    throw new SpineError(
+      503,
+      "schema_version_unsupported",
+      "Existing Spine store is missing a valid store_meta.schema_version; refusing to open.",
+    );
+  }
+  if (row.schema_version > SPINE_SCHEMA_VERSION) {
+    throw new SpineError(
+      503,
+      "schema_version_unsupported",
+      `Spine store schema_version ${row.schema_version} is newer than supported ${SPINE_SCHEMA_VERSION}. Upgrade Scout before opening this store.`,
+      { found: row.schema_version, supported: SPINE_SCHEMA_VERSION },
+    );
+  }
+}
+
 export function initializeSpineSchema(
   db: ControlPlaneSqliteDatabase,
   options: { nodeId?: string; storeId?: string; storeEpoch?: number } = {},
 ): SpineHead {
+  preflightSpineSchemaVersion(db);
   db.exec(SPINE_SCHEMA_DDL);
 
-  // Idempotent additive column migration for databases created before journal_sync_json existed.
+  // Idempotent additive column migrations for existing v1 stores.
   const metaCols = db.query<{ name: string }>("PRAGMA table_info(store_meta)").all();
   if (!metaCols.some((c) => c.name === "journal_sync_json")) {
     db.exec("ALTER TABLE store_meta ADD COLUMN journal_sync_json TEXT;");
+  }
+  if (!metaCols.some((c) => c.name === "peer_sync_gen")) {
+    db.exec("ALTER TABLE store_meta ADD COLUMN peer_sync_gen INTEGER NOT NULL DEFAULT 0;");
+  }
+  const cursorCols = db.query<{ name: string }>("PRAGMA table_info(peer_cursor)").all();
+  if (!cursorCols.some((c) => c.name === "replicated_set_hash")) {
+    db.exec("ALTER TABLE peer_cursor ADD COLUMN replicated_set_hash TEXT;");
   }
 
   const existing = db.query<StoreMetaRow>(SPINE_STORE_META_SQL).get();

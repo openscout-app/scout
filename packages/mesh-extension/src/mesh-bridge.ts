@@ -173,6 +173,52 @@ export class MeshRelayServerTransport implements Transport {
   }
 }
 
+export const BRIDGE_CLOSE_REPLACED = 4001;
+export const BRIDGE_CLOSE_CREDENTIAL_REVOKED = 4003;
+
+export type TerminalBridgeCloseInfo = {
+  code: number;
+  reason: string;
+  status: "replaced" | "credential_revoked";
+  message: string;
+};
+
+export function classifyTerminalBridgeClose(
+  code: number,
+  reason: string,
+  lastErrorMessage?: string,
+): TerminalBridgeCloseInfo | null {
+  if (code === BRIDGE_CLOSE_REPLACED) {
+    return {
+      code,
+      reason,
+      status: "replaced",
+      message:
+        "bridge: relay replaced this connection (4001); stopping reconnect. Run `scout mesh bridge connect --node <unique-name>` if two hosts share one node name.",
+    };
+  }
+  if (code === BRIDGE_CLOSE_CREDENTIAL_REVOKED) {
+    return {
+      code,
+      reason,
+      status: "credential_revoked",
+      message:
+        "bridge: credential_revoked (4003); stopping reconnect. Re-link this host with `scout mesh bridge connect`.",
+    };
+  }
+  const combined = `${reason} ${lastErrorMessage ?? ""}`;
+  if (/\b401\b|unauthorized|credential_revoked/iu.test(combined)) {
+    return {
+      code,
+      reason,
+      status: "credential_revoked",
+      message:
+        "bridge: credential_revoked (HTTP 401); stopping reconnect. Re-link this host with `scout mesh bridge connect`.",
+    };
+  }
+  return null;
+}
+
 export interface ScoutMeshMcpBridgeOptions {
   relayUrl: string;
   token: string;
@@ -187,6 +233,8 @@ export interface ScoutMeshMcpBridgeOptions {
   /** Override for the 16-hex `mcp:core` catalog digest; defaults to `computeCoreToolCatalogDigest()`. */
   catalogDigest?: string;
   log?: (line: string) => void;
+  /** Called once when the relay closes the bridge permanently (4001 replaced, 4003 revoked, or 401 handshake). */
+  onTerminalClose?: (info: TerminalBridgeCloseInfo) => void;
 }
 
 export interface ScoutMeshMcpBridgeHandle {
@@ -343,6 +391,7 @@ export async function startScoutMeshMcpBridge(
     let openedAt = Date.now();
     let abandoned = false;
     let pingCount = 0;
+    let lastErrorMessage = "";
 
     const forceReconnect = (reason: string) => {
       if (closed || abandoned) return;
@@ -479,10 +528,24 @@ export async function startScoutMeshMcpBridge(
       if (abandoned || socket !== ws) return;
       socket = null;
       if (closed) return;
+      const terminal = classifyTerminalBridgeClose(event.code, event.reason ?? "", lastErrorMessage);
+      if (terminal) {
+        closed = true;
+        mailboxAbort.abort();
+        if (mailboxReconnect) clearTimeout(mailboxReconnect);
+        if (reconnectTimer) clearTimeout(reconnectTimer);
+        void deliveryWorker?.close();
+        log(terminal.message);
+        options.onTerminalClose?.(terminal);
+        return;
+      }
       const delay = scheduleReconnect();
       log(`bridge: relay connection closed (${event.code}); reconnecting in ${Math.round(delay / 1000)}s`);
     });
-    ws.addEventListener("error", () => {
+    ws.addEventListener("error", (event) => {
+      const msg = (event as { message?: unknown; error?: { message?: unknown } })?.message
+        ?? (event as { error?: { message?: unknown } })?.error?.message;
+      if (typeof msg === "string" && msg.trim()) lastErrorMessage = msg;
       // The paired close event drives reconnection.
     });
   };

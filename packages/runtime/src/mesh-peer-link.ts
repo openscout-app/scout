@@ -2,7 +2,7 @@ import { json } from "./broker-http-helpers.js";
 import type { MeshPeerFetch } from "./mesh-peer-client.js";
 import type { RuntimeHttpRequestLike, RuntimeHttpResponseLike } from "./portable-types.js";
 import { spineResponseHeaders, pipeWebResponseToNode } from "./spine/http.js";
-import { openPeerChangeStream } from "./spine/peer-changes.js";
+import { openPeerChangeStream, PEER_REPLICATED_SET_HASH } from "./spine/peer-changes.js";
 import type { PeerStoreRef, SpinePeerMirror } from "./spine/peer-mirror.js";
 import type { SpineReaderPool } from "./spine/reader.js";
 import { parseStreamCursor } from "./spine/stream.js";
@@ -100,6 +100,14 @@ export async function handleBrokerMeshPeerLinkRoute(
     let handle: ReturnType<typeof openPeerChangeStream>;
     try {
       const rawAfter = url.searchParams.get("after")?.trim();
+      const rawSet = url.searchParams.get("set")?.trim();
+      if (rawAfter && rawSet && rawSet !== PEER_REPLICATED_SET_HASH) {
+        json(response, 409, {
+          error: "store_mismatch",
+          message: "Peer replicated collection set changed; resync from snapshot.",
+        });
+        return true;
+      }
       handle = openPeerChangeStream({
         reader: changes.reader,
         subscribeHead: changes.subscribeHead,
@@ -325,10 +333,15 @@ export function createMeshPeerLinks(deps: MeshPeerLinksDeps): MeshPeerLinks {
     link.controller = controller;
     status.nextAttemptAt = null;
     const cursor = deps.mirror.readCursor(peer.nodeId);
-    const resume = cursor?.synced && !link.forceResync ? cursor : null;
+    const resume = cursor?.synced
+      && cursor.replicatedSetHash === PEER_REPLICATED_SET_HASH
+      && !link.forceResync
+      ? cursor
+      : null;
+    const setParam = `set=${encodeURIComponent(PEER_REPLICATED_SET_HASH)}`;
     const path = resume
-      ? `${MESH_PEER_CHANGES_PATH}?after=${encodeURIComponent(`${resume.storeId}:${resume.storeEpoch}:${resume.seq}`)}`
-      : MESH_PEER_CHANGES_PATH;
+      ? `${MESH_PEER_CHANGES_PATH}?after=${encodeURIComponent(`${resume.storeId}:${resume.storeEpoch}:${resume.seq}`)}&${setParam}`
+      : `${MESH_PEER_CHANGES_PATH}?${setParam}`;
     status.state = resume ? "connecting" : "syncing";
     status.connects += 1;
 
@@ -351,6 +364,10 @@ export function createMeshPeerLinks(deps: MeshPeerLinksDeps): MeshPeerLinks {
         headers: { accept: "text/event-stream" },
         signal: controller.signal,
       });
+      if (!current(link) || controller.signal.aborted) {
+        await response.body?.cancel().catch(() => undefined);
+        return;
+      }
       if (!response.ok || !response.body) {
         const body = await response.json().catch(() => null) as { error?: unknown } | null;
         const code = typeof body?.error === "string" ? body.error : "";
@@ -365,9 +382,15 @@ export function createMeshPeerLinks(deps: MeshPeerLinksDeps): MeshPeerLinks {
         status.lastError = "peer sent no Scout-Store header";
         return;
       }
+      if (!current(link) || controller.signal.aborted) {
+        await response.body.cancel().catch(() => undefined);
+        return;
+      }
       let gen: number | null = null;
+      const syncGen = resume
+        ? resume.syncGen
+        : (gen = deps.mirror.beginSnapshot(peer.nodeId, store, { replicatedSetHash: PEER_REPLICATED_SET_HASH }));
       if (!resume) {
-        gen = deps.mirror.beginSnapshot(peer.nodeId, store);
         link.forceResync = false;
         if (cursor) status.resyncs += 1;
       }
@@ -381,34 +404,51 @@ export function createMeshPeerLinks(deps: MeshPeerLinksDeps): MeshPeerLinks {
       let snapshotEntries: SpineChangeEntry[] = [];
       let liveEntries: SpineChangeEntry[] = [];
       let cursorSeq: number | undefined;
+      let incompatible = false;
 
-      const flushSnapshot = () => {
-        if (snapshotEntries.length === 0) return;
+      const flushSnapshot = (): boolean => {
+        if (snapshotEntries.length === 0 || !current(link) || controller.signal.aborted) return true;
         const entries = snapshotEntries;
         snapshotEntries = [];
-        const result = deps.mirror.applyEntries(peer.nodeId, store, entries, { snapshot: true });
+        const result = deps.mirror.applyEntries(peer.nodeId, store, entries, { snapshot: true, syncGen });
         status.applied += result.applied;
-        status.lastAppliedAt = now();
-        deps.onApplied?.({ peerNodeId: peer.nodeId, entries, snapshot: true });
+        if (result.incompatible) {
+          incompatible = true;
+          outcome = "unsupported";
+          status.lastError = "peer sent unsupported collection";
+          return false;
+        }
+        if (result.applied > 0) {
+          status.lastAppliedAt = now();
+          deps.onApplied?.({ peerNodeId: peer.nodeId, entries, snapshot: true });
+        }
+        return true;
       };
-      const flushLive = () => {
-        if (liveEntries.length === 0 && cursorSeq === undefined) return;
+      const flushLive = (): boolean => {
+        if ((liveEntries.length === 0 && cursorSeq === undefined) || !current(link) || controller.signal.aborted) return true;
         const entries = liveEntries;
         liveEntries = [];
         const seq = cursorSeq;
         cursorSeq = undefined;
-        const result = deps.mirror.applyEntries(peer.nodeId, store, entries, { cursorSeq: seq });
+        const result = deps.mirror.applyEntries(peer.nodeId, store, entries, { cursorSeq: seq, syncGen });
         status.applied += result.applied;
         status.replayed += result.replayed;
+        if (result.incompatible) {
+          incompatible = true;
+          outcome = "unsupported";
+          status.lastError = "peer sent unsupported collection";
+          return false;
+        }
         if (result.applied > 0) {
           status.lastAppliedAt = now();
           deps.onApplied?.({ peerNodeId: peer.nodeId, entries, snapshot: false });
         }
+        return true;
       };
 
       reading: while (true) {
         const { value, done } = await reader.read();
-        if (done) break;
+        if (done || !current(link) || controller.signal.aborted) break;
         armIdle();
         status.lastFrameAt = now();
         buffer += decoder.decode(value, { stream: true });
@@ -427,7 +467,7 @@ export function createMeshPeerLinks(deps: MeshPeerLinksDeps): MeshPeerLinks {
           if (frame.event === "snapshot") {
             snapshotEntries.push(data as unknown as SpineChangeEntry);
           } else if (frame.event === "snapshot-end") {
-            flushSnapshot();
+            if (!flushSnapshot() || incompatible) break reading;
             if (gen !== null && typeof data.seq === "number") {
               const { swept } = deps.mirror.finishSnapshot(peer.nodeId, store, data.seq, gen);
               status.state = "live";
@@ -448,9 +488,9 @@ export function createMeshPeerLinks(deps: MeshPeerLinksDeps): MeshPeerLinks {
             break reading;
           }
         }
-        flushSnapshot();
+        if (!flushSnapshot() || incompatible) break reading;
         if (status.state === "live") {
-          flushLive();
+          if (!flushLive() || incompatible) break reading;
           progressed = true;
           link.attempt = 0;
         }
@@ -479,13 +519,23 @@ export function createMeshPeerLinks(deps: MeshPeerLinksDeps): MeshPeerLinks {
     // One link per node. A node can have several active keys while an old
     // key waits to be revoked; the first record listed for a node wins, so
     // listPeers orders records by preference.
+    const trustedNodeIds = new Set<string>();
     const wanted = new Map<string, MeshPeerLinkPeer>();
     for (const peer of deps.listPeers()) {
+      trustedNodeIds.add(peer.nodeId);
       if (peer.brokerUrl && !wanted.has(peer.nodeId)) wanted.set(peer.nodeId, peer);
     }
     for (const [nodeId, link] of [...links]) {
       const peer = wanted.get(nodeId);
       if (!peer || peer.brokerUrl !== link.peer.brokerUrl || peer.keyId !== link.peer.keyId) drop(nodeId);
+    }
+    // Purge mirrored rows and cursors for any peer whose trust was revoked or expired.
+    for (const entry of deps.mirror.summary()) {
+      if (!trustedNodeIds.has(entry.originNodeId)) {
+        drop(entry.originNodeId);
+        deps.mirror.forgetPeer(entry.originNodeId);
+        log(`mesh peer link: purged mirror for untrusted peer ${entry.originNodeId}`);
+      }
     }
     for (const peer of wanted.values()) {
       if (links.has(peer.nodeId)) continue;

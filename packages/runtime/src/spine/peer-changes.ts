@@ -29,6 +29,16 @@ import type { SpineHeadListener } from "./writer.js";
  * record, so two hosts never send the same record.
  */
 export const PEER_SHARED_COLLECTIONS: readonly SpineCollection[] = ["node", "actor", "conversation", "member", "message"];
+/** Fingerprint of the replicated collection set and authority policy bound to peer cursors. */
+export const PEER_REPLICATED_SET_HASH = `v1:authority:${PEER_SHARED_COLLECTIONS.join(",")}`;
+
+/** Shared authority predicate used identically by live filter and initial snapshot. */
+export function isLocalSharedConversation(
+  record: SpineRecordObject | null | undefined,
+  localNodeId: string,
+): boolean {
+  return Boolean(record && record.shareMode === "shared" && record.authorityNodeId === localNodeId);
+}
 
 const SNAPSHOT_PAGE = 200;
 const SHARE_CACHE_LIMIT = 2_000;
@@ -63,7 +73,7 @@ export function createPeerChangeFilter(options: PeerChangeFilterOptions): SpineC
     const cached = shared.get(conversationId);
     if (cached !== undefined) return cached;
     const record = reader.get("conversation", conversationId).record;
-    const value = record?.shareMode === "shared";
+    const value = isLocalSharedConversation(record, localNodeId);
     if (shared.size >= SHARE_CACHE_LIMIT) shared.clear();
     shared.set(conversationId, value);
     return value;
@@ -90,7 +100,7 @@ export function createPeerChangeFilter(options: PeerChangeFilterOptions): SpineC
         // shared. Spine has no conversation delete today; drop one if it comes.
         if (entry.op === "del") return null;
         const record = fullRecord(reader, entry);
-        const isShared = record?.shareMode === "shared";
+        const isShared = isLocalSharedConversation(record, localNodeId);
         shared.set(entry.id, isShared);
         return record && isShared ? { ...entry, record } : null;
       }
@@ -145,7 +155,7 @@ export function* peerSnapshotEntries(
   for (let before: string | null = null; ;) {
     const page = reader.listInternal("conversation", {}, { before, limit: SNAPSHOT_PAGE });
     for (const conversation of page.items) {
-      if (conversation.shareMode !== "shared" || typeof conversation.id !== "string") continue;
+      if (!isLocalSharedConversation(conversation, localNodeId) || typeof conversation.id !== "string") continue;
       sharedConversations.push(conversation.id);
       yield snapshotEntry(seq, now(), "conversation", conversation.id, conversation);
     }

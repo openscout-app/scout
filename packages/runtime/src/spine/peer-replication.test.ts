@@ -244,9 +244,9 @@ describe("peer mirror", () => {
     mirror.finishSnapshot(PEER, store, 10, gen);
 
     expect(mirror.applyEntries(PEER, store, [message(11, "m1", "one"), message(12, "m2", "two")], { cursorSeq: 12 }))
-      .toEqual({ applied: 2, replayed: 0, ignored: 0 });
+      .toEqual({ applied: 2, replayed: 0, ignored: 0, incompatible: false });
     expect(mirror.applyEntries(PEER, store, [message(11, "m1", "stale"), message(12, "m2", "two")], { cursorSeq: 11 }))
-      .toEqual({ applied: 0, replayed: 2, ignored: 0 });
+      .toEqual({ applied: 0, replayed: 2, ignored: 0, incompatible: false });
 
     const rows = mirror.list({ originNodeId: PEER, coll: "message" });
     expect(rows.map((row) => [row.id, row.record?.body])).toEqual([["m2", "two"], ["m1", "one"]]);

@@ -9,6 +9,7 @@ import {
   assertTestIsolatedUserData,
   isTestRunnerProcess,
 } from "@openscout/runtime/config";
+import { sharedMcpPort, sharedMcpUrl } from "@openscout/runtime/extensions";
 import {
   claudeStatuslineCommandWrapperPath,
   isOpenScoutClaudeStatuslineCommand,
@@ -31,6 +32,12 @@ import {
   SCOUT_COMPUTER_LAUNCHD_LABEL,
   scoutAppUninstallCandidates,
 } from "../../lib/host/app-identity.ts";
+import {
+  claudeDesktopConfigPath,
+  cursorMcpConfigPath,
+  openCodeConfigPath,
+  t3SettingsPath,
+} from "./host-config-planners.ts";
 import { processIdsForInstalledApp } from "./install.ts";
 import { resolveExecutableFromSearchPath } from "./mcp-install.ts";
 import { planZedScoutContextServerRemoval, readZedScoutContextServer, zedSettingsPath } from "./zed-settings.ts";
@@ -90,6 +97,8 @@ export type UninstallDependencies = {
   /** Stop and remove the runtime service for the selected instance. */
   uninstallService: () => Promise<unknown>;
   removeClaudeHooks: (paths: { settingsPath: string; wrapperPath: string }) => Promise<{ outcome: string }>;
+  /** Revoke and remove saved Scout Keychain/account credentials (`auth logout --all`). */
+  logoutCredentials?: () => Promise<{ removed: boolean; detail: string }>;
   /** The script this CLI runs from; decides bun vs npm for the global package. */
   scriptPath: string;
   appCandidates: string[];
@@ -110,9 +119,10 @@ export function renderUninstallHelp(): string {
     "     the Scout Mac app, stop and remove the runtime service, remove the app",
     "     (Scout Desktop, and the retired Swift Scout.app, OpenScout.app, ScoutMenu.app)",
     "  2. take Scout's entries out of harness settings: Claude statusline (restoring the",
-    "     one it replaced), Claude permission hook, MCP registrations (Claude, Codex, Zed),",
-    "     and the Scout skill files",
-    "  3. remove Scout's code and config under ~/.openscout, ~/.scout and the support folder",
+    "     one it replaced), Claude permission hook, MCP registrations (Claude, Codex, Zed,",
+    "     Cursor, Antigravity, Claude Desktop, T3, OpenCode), and the Scout skill files",
+    "  3. revoke and remove saved Scout credentials, then remove Scout's code and config",
+    "     under ~/.openscout, ~/.scout and the support folder",
     "  4. remove the global @openscout/scout package (bun or npm, whichever installed it)",
     "",
     "Collected data (messages, work, history) is kept and listed at the end.",
@@ -383,17 +393,62 @@ function skillSteps(home: string, ledger: ManagedInstallRecord[]): UninstallStep
 }
 
 const SCOUT_LAUNCHER = /(?:^|\/)scout(?:\.mjs)?$/u;
+const RUNTIME_LAUNCHER = /(?:^|\/)(?:bun|node|deno|tsx)(?:\.exe)?$/u;
+const RUNTIME_WITH_RUN_SUBCOMMAND = /(?:^|\/)(?:bun|deno)(?:\.exe)?$/u;
+const PACKAGE_RUNNER = /(?:^|\/)(?:bunx|npx)(?:\.exe)?$/u;
+const SCOUT_PACKAGE_SPEC = /^(?:@openscout\/)?scout(?:@[^\s]+)?$/u;
+
+function isAllowedScoutMcpTrailingArgs(trailing: string[]): boolean {
+  let i = 0;
+  while (i < trailing.length) {
+    const token = trailing[i]!;
+    if (token === "--profile") {
+      if (i + 1 >= trailing.length || !trailing[i + 1] || trailing[i + 1]!.startsWith("-")) return false;
+      i += 2;
+      continue;
+    }
+    if (token.startsWith("--profile=") && token.length > "--profile=".length) {
+      i += 1;
+      continue;
+    }
+    return false;
+  }
+  return true;
+}
+
+function isScoutMcpInvocation(command: string, args: string[]): boolean {
+  const mcpIndex = args.indexOf("mcp");
+  if (mcpIndex < 0) return false;
+  const beforeMcp = args.slice(0, mcpIndex);
+  const afterMcp = args.slice(mcpIndex + 1);
+  if (!isAllowedScoutMcpTrailingArgs(afterMcp)) return false;
+
+  if (SCOUT_LAUNCHER.test(command)) {
+    return beforeMcp.length === 0;
+  }
+  if (RUNTIME_LAUNCHER.test(command)) {
+    if (beforeMcp.length === 1) return SCOUT_LAUNCHER.test(beforeMcp[0]!);
+    if (beforeMcp.length === 2 && beforeMcp[0] === "run" && RUNTIME_WITH_RUN_SUBCOMMAND.test(command)) {
+      return SCOUT_LAUNCHER.test(beforeMcp[1]!);
+    }
+    return false;
+  }
+  if (PACKAGE_RUNNER.test(command)) {
+    const rest = beforeMcp.filter((arg) => arg !== "-y" && arg !== "--yes");
+    return rest.length === 1 && SCOUT_PACKAGE_SPEC.test(rest[0]!);
+  }
+  return false;
+}
 
 /**
  * `claude mcp get scout` / `codex mcp get scout` output describes the Scout
  * CLI's MCP server: `Command:` is a scout launcher (or a runtime running one)
- * and `Args:` ends in `mcp`.
+ * and `Args:` invokes `mcp` (with optional `--profile <selection>`).
  */
 export function looksLikeScoutMcpEntry(output: string): boolean {
   const command = /^\s*command:\s*(.+?)\s*$/imu.exec(output)?.[1] ?? "";
   const args = (/^\s*args:\s*(.+?)\s*$/imu.exec(output)?.[1] ?? "").split(/\s+/u).filter(Boolean);
-  if (args[args.length - 1] !== "mcp") return false;
-  return SCOUT_LAUNCHER.test(command) || args.slice(0, -1).some((arg) => SCOUT_LAUNCHER.test(arg));
+  return isScoutMcpInvocation(command, args);
 }
 
 function cliMcpStep(deps: UninstallDependencies, host: "claude" | "codex"): UninstallStep {
@@ -420,6 +475,141 @@ function cliMcpStep(deps: UninstallDependencies, host: "claude" | "codex"): Unin
   };
 }
 
+function looksLikeScoutJsonMcpEntry(entry: unknown, expectedSharedUrl?: string): boolean {
+  if (!isRecord(entry)) return false;
+  if (typeof entry.command === "string") {
+    const args = Array.isArray(entry.args)
+      ? entry.args.filter((arg): arg is string => typeof arg === "string")
+      : [];
+    if (isScoutMcpInvocation(entry.command, args)) return true;
+  } else if (Array.isArray(entry.command)) {
+    const tokens = entry.command.filter((arg): arg is string => typeof arg === "string");
+    if (tokens.length >= 2 && isScoutMcpInvocation(tokens[0]!, tokens.slice(1))) return true;
+  }
+  const url = typeof entry.url === "string" ? entry.url.trim().replace(/\/+$/u, "") : "";
+  if (url && expectedSharedUrl && url === expectedSharedUrl.replace(/\/+$/u, "")) return true;
+  return false;
+}
+
+function looksLikeAntigravityScoutListEntry(stdout: string, expectedSharedUrl?: string): boolean {
+  const normalizedUrl = expectedSharedUrl?.replace(/\/+$/u, "");
+  for (const rawLine of stdout.split(/\r?\n/u)) {
+    const match = /^\s*scout\s+(stdio|http)\s+(?:(?:enabled|disabled)\s+)?(.+?)\s*$/iu.exec(rawLine);
+    if (!match) continue;
+    const kind = match[1]!.toLowerCase();
+    const rest = match[2]!.trim();
+    if (kind === "http") {
+      if (normalizedUrl && rest.replace(/\/+$/u, "") === normalizedUrl) return true;
+      continue;
+    }
+    const tokens = rest.split(/\s+/u).filter(Boolean);
+    if (tokens.length >= 2 && isScoutMcpInvocation(tokens[0]!, tokens.slice(1))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function jsonFileMcpStep(
+  deps: UninstallDependencies,
+  spec: {
+    id: string;
+    title: string;
+    path: string;
+    rootKey: "mcpServers" | "mcp";
+    expectedSharedUrl?: string;
+  },
+): UninstallStep {
+  const base = { id: `integration:mcp:${spec.id}`, category: "integration" as const, title: spec.title, path: spec.path };
+  let text: string;
+  try {
+    text = readFileSync(spec.path, "utf8");
+  } catch {
+    return { ...base, state: "missing" };
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch (error) {
+    return { ...base, state: "skipped", detail: `Could not read ${spec.title} config: ${errorText(error)}` };
+  }
+  if (!isRecord(parsed) || !isRecord(parsed[spec.rootKey])) {
+    return { ...base, state: "missing" };
+  }
+  const container = parsed[spec.rootKey] as Record<string, unknown>;
+  if (!Object.prototype.hasOwnProperty.call(container, "scout")) {
+    return { ...base, state: "missing" };
+  }
+  if (!looksLikeScoutJsonMcpEntry(container.scout, spec.expectedSharedUrl)) {
+    return { ...base, state: "skipped", detail: `${spec.rootKey}.scout does not run the Scout CLI; left alone.` };
+  }
+  return {
+    ...base,
+    state: "present",
+    run: () => {
+      const current = JSON.parse(readFileSync(spec.path, "utf8")) as Record<string, unknown>;
+      if (!isRecord(current[spec.rootKey])) return { status: "skipped", detail: "Already gone." };
+      const map = { ...(current[spec.rootKey] as Record<string, unknown>) };
+      if (!Object.prototype.hasOwnProperty.call(map, "scout")) return { status: "skipped", detail: "Already gone." };
+      if (!looksLikeScoutJsonMcpEntry(map.scout, spec.expectedSharedUrl)) {
+        return { status: "skipped", detail: `${spec.rootKey}.scout changed before removal and no longer runs the Scout CLI; left alone.` };
+      }
+      delete map.scout;
+      const next = { ...current, [spec.rootKey]: map };
+      writeFileSync(spec.path, `${JSON.stringify(next, null, 2)}\n`);
+      return { status: "removed" };
+    },
+  };
+}
+
+function antigravityMcpStep(deps: UninstallDependencies, expectedSharedUrl?: string): UninstallStep {
+  const base = { id: "integration:mcp:antigravity", category: "integration" as const, title: "Antigravity MCP server `scout`" };
+  const executable = deps.findExecutable("agy");
+  if (!executable) return { ...base, state: "missing", detail: "Antigravity (agy) is not installed." };
+  const listed = deps.run(executable, ["mcp", "list"]);
+  if (listed.error || listed.status !== 0) return { ...base, state: "missing" };
+  if (!/^\s*scout\s+(?:stdio|http)\b/mu.test(listed.stdout)) return { ...base, state: "missing" };
+  if (!looksLikeAntigravityScoutListEntry(listed.stdout, expectedSharedUrl)) {
+    return { ...base, state: "skipped", detail: "Antigravity `scout` MCP entry does not run the Scout CLI; left alone." };
+  }
+  return {
+    ...base,
+    state: "present",
+    detail: `${executable} mcp remove scout`,
+    run: () => {
+      const current = deps.run(executable, ["mcp", "list"]);
+      if (current.error || current.status !== 0 || !looksLikeAntigravityScoutListEntry(current.stdout, expectedSharedUrl)) {
+        return { status: "skipped", detail: "Antigravity `scout` MCP entry changed before removal; left alone." };
+      }
+      const removed = deps.run(executable, ["mcp", "remove", "scout"]);
+      if (removed.error || removed.status !== 0) {
+        throw new Error(removed.stderr.trim() || removed.stdout.trim() || removed.error?.message || `exit ${removed.status}`);
+      }
+      return { status: "removed" };
+    },
+  };
+}
+
+function credentialsStep(deps: UninstallDependencies): UninstallStep {
+  const base = {
+    id: "config:credentials",
+    category: "config" as const,
+    title: "Saved Scout Keychain & host credentials",
+  };
+  if (!deps.logoutCredentials) {
+    return { ...base, state: "missing" };
+  }
+  return {
+    ...base,
+    state: "present",
+    detail: "scout auth logout --all",
+    run: async () => {
+      const result = await deps.logoutCredentials!();
+      return { status: result.removed ? "removed" : "skipped", detail: result.detail };
+    },
+  };
+}
+
 function zedMcpStep(deps: UninstallDependencies): UninstallStep {
   const settingsPath = zedSettingsPath({ ...deps.env, HOME: deps.home }, deps.platform);
   const base = { id: "integration:mcp:zed", category: "integration" as const, title: "Zed context server `scout`", path: settingsPath };
@@ -437,15 +627,27 @@ function zedMcpStep(deps: UninstallDependencies): UninstallStep {
   }
   if (entry === undefined) return { ...base, state: "missing" };
   const command = isRecord(entry) && typeof entry.command === "string" ? entry.command : "";
-  const args = isRecord(entry) && Array.isArray(entry.args) ? entry.args : [];
-  if (args[args.length - 1] !== "mcp" || !(SCOUT_LAUNCHER.test(command) || args.some((arg) => typeof arg === "string" && SCOUT_LAUNCHER.test(arg)))) {
+  const args = isRecord(entry) && Array.isArray(entry.args)
+    ? entry.args.filter((arg): arg is string => typeof arg === "string")
+    : [];
+  if (!isScoutMcpInvocation(command, args)) {
     return { ...base, state: "skipped", detail: "context_servers.scout does not run the Scout CLI; left alone." };
   }
   return {
     ...base,
     state: "present",
     run: () => {
-      const plan = planZedScoutContextServerRemoval(readFileSync(settingsPath, "utf8"));
+      const latestText = readFileSync(settingsPath, "utf8");
+      const latestEntry = readZedScoutContextServer(latestText);
+      if (latestEntry === undefined) return { status: "skipped", detail: "Already gone." };
+      const latestCmd = isRecord(latestEntry) && typeof latestEntry.command === "string" ? latestEntry.command : "";
+      const latestArgs = isRecord(latestEntry) && Array.isArray(latestEntry.args)
+        ? latestEntry.args.filter((arg): arg is string => typeof arg === "string")
+        : [];
+      if (!isScoutMcpInvocation(latestCmd, latestArgs)) {
+        return { status: "skipped", detail: "context_servers.scout changed before removal and no longer runs the Scout CLI; left alone." };
+      }
+      const plan = planZedScoutContextServerRemoval(latestText);
       if (plan.action === "absent") return { status: "skipped", detail: "Already gone." };
       writeFileSync(settingsPath, plan.text);
       return { status: "removed" };
@@ -755,7 +957,42 @@ export function buildUninstallPlan(deps: UninstallDependencies, options: { delet
       ledger,
     }));
     steps.push(hookStep(deps, claudeSettings, join(runtimeDirectory, "hooks", CLAUDE_PERMISSION_HOOK_WRAPPER)));
-    steps.push(cliMcpStep(deps, "claude"), cliMcpStep(deps, "codex"), zedMcpStep(deps));
+    const expectedSharedUrl = sharedMcpUrl(sharedMcpPort(deps.env));
+    steps.push(
+      cliMcpStep(deps, "claude"),
+      cliMcpStep(deps, "codex"),
+      zedMcpStep(deps),
+      antigravityMcpStep(deps, expectedSharedUrl),
+      jsonFileMcpStep(deps, {
+        id: "cursor",
+        title: "Cursor MCP server `scout`",
+        path: cursorMcpConfigPath({ ...deps.env, HOME: deps.home }),
+        rootKey: "mcpServers",
+        expectedSharedUrl,
+      }),
+      jsonFileMcpStep(deps, {
+        id: "claude-desktop",
+        title: "Claude Desktop MCP server `scout`",
+        path: claudeDesktopConfigPath({ ...deps.env, HOME: deps.home }, deps.platform),
+        rootKey: "mcpServers",
+        expectedSharedUrl,
+      }),
+      jsonFileMcpStep(deps, {
+        id: "t3",
+        title: "T3 Code MCP server `scout`",
+        path: t3SettingsPath({ ...deps.env, HOME: deps.home }),
+        rootKey: "mcpServers",
+        expectedSharedUrl,
+      }),
+      jsonFileMcpStep(deps, {
+        id: "opencode",
+        title: "OpenCode MCP server `scout`",
+        path: openCodeConfigPath({ ...deps.env, HOME: deps.home }),
+        rootKey: "mcp",
+        expectedSharedUrl,
+      }),
+    );
+    steps.push(credentialsStep(deps));
     steps.push(...skillSteps(deps.home, ledger));
     steps.push(...otherLedgerSteps(ledger));
   }
@@ -941,6 +1178,25 @@ export function defaultUninstallDependencies(env: NodeJS.ProcessEnv = process.en
       return runRuntimeBrokerService("uninstall");
     },
     removeClaudeHooks: ({ settingsPath, wrapperPath }) => new HarnessHooks({ settingsPath, wrapperPath }).remove(),
+    logoutCredentials: async () => {
+      const { runAuthCommand } = await import("./auth.ts");
+      const output: string[] = [];
+      const dummyContext = {
+        cwd: process.cwd(),
+        env,
+        outputMode: "plain",
+        stdout: (line: string) => output.push(line),
+        stderr: (line: string) => output.push(line),
+        output: {
+          writeText: (text: string) => output.push(text),
+          writeJson: (data: unknown) => output.push(JSON.stringify(data)),
+        },
+      } as unknown as ScoutCommandContext;
+      await runAuthCommand(dummyContext, ["logout", "--all"]);
+      const detail = output.join(" ").trim() || "Cleared saved Scout credentials.";
+      const removed = /removed|revoked/iu.test(detail);
+      return { removed, detail };
+    },
     scriptPath: process.argv[1] ?? "",
     appCandidates: scoutAppUninstallCandidates(home),
     sleep: (ms) => { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); },

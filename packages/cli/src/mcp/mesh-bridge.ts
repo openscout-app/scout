@@ -262,6 +262,51 @@ export function resolveBridgeTokenFromConfig(
   return readMode0600TokenFile(tokenPath);
 }
 
+const BRIDGE_CLOSE_REPLACED = 4001;
+const BRIDGE_CLOSE_CREDENTIAL_REVOKED = 4003;
+
+type TerminalCliBridgeClose = {
+  code: number;
+  reason: string;
+  status: "replaced" | "credential_revoked";
+  message: string;
+};
+
+function classifyTerminalCliBridgeClose(
+  code: number,
+  reason: string,
+  lastErrorMessage?: string,
+): TerminalCliBridgeClose | null {
+  if (code === BRIDGE_CLOSE_REPLACED) {
+    return {
+      code,
+      reason,
+      status: "replaced",
+      message:
+        "bridge: relay replaced this connection (4001); stopping reconnect. Run `scout mesh bridge connect --node <unique-name>` if two hosts share one node name.",
+    };
+  }
+  if (code === BRIDGE_CLOSE_CREDENTIAL_REVOKED) {
+    return {
+      code,
+      reason,
+      status: "credential_revoked",
+      message:
+        "bridge: credential_revoked (4003); stopping reconnect. Re-link this host with `scout mesh bridge connect`.",
+    };
+  }
+  if (/\b401\b|unauthorized|credential_revoked/iu.test(`${reason} ${lastErrorMessage ?? ""}`)) {
+    return {
+      code,
+      reason,
+      status: "credential_revoked",
+      message:
+        "bridge: credential_revoked (HTTP 401); stopping reconnect. Re-link this host with `scout mesh bridge connect`.",
+    };
+  }
+  return null;
+}
+
 const RECONNECT_MAX_DELAY_MS = 30_000;
 const MAX_IDENTITY_INSTANCES = 16;
 // The relay's Durable Object can lose the socket without a close frame
@@ -426,6 +471,7 @@ export async function startScoutMeshMcpBridge(
     let openedAt = Date.now();
     let abandoned = false;
     let pingCount = 0;
+    let lastErrorMessage = "";
 
     const forceReconnect = (reason: string) => {
       if (closed || abandoned) return;
@@ -558,10 +604,23 @@ export async function startScoutMeshMcpBridge(
       if (abandoned || socket !== ws) return;
       socket = null;
       if (closed) return;
+      const terminal = classifyTerminalCliBridgeClose(event.code, event.reason ?? "", lastErrorMessage);
+      if (terminal) {
+        closed = true;
+        mailboxAbort.abort();
+        if (mailboxReconnect) clearTimeout(mailboxReconnect);
+        if (reconnectTimer) clearTimeout(reconnectTimer);
+        void deliveryWorker?.close();
+        log(terminal.message);
+        return;
+      }
       const delay = scheduleReconnect();
       log(`bridge: relay connection closed (${event.code}); reconnecting in ${Math.round(delay / 1000)}s`);
     });
-    ws.addEventListener("error", () => {
+    ws.addEventListener("error", (event) => {
+      const msg = (event as { message?: unknown; error?: { message?: unknown } })?.message
+        ?? (event as { error?: { message?: unknown } })?.error?.message;
+      if (typeof msg === "string" && msg.trim()) lastErrorMessage = msg;
       // The paired close event drives reconnection.
     });
   };
