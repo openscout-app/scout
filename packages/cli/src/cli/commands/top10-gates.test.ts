@@ -31,8 +31,21 @@ describe("Top 10 CLI gates (G2, G7, G8)", () => {
   test("top-level `scout logout` dispatches through main.ts without falling through to `scout auth --all`", async () => {
     const root = mkdtempSync(join(tmpdir(), "scout-logout-dispatch-"));
     try {
+      // Stub `security` and `secret-tool` on PATH so this test never touches the real OS keychain.
+      const binDir = join(root, "bin");
+      const shimLog = join(root, "keychain-calls.log");
+      mkdirSync(binDir, { recursive: true });
+      const shimScript = `#!/bin/sh\necho "$0 $*" >> ${JSON.stringify(shimLog)}\nexit 44\n`;
+      writeFileSync(join(binDir, "security"), shimScript, { mode: 0o755 });
+      writeFileSync(join(binDir, "secret-tool"), shimScript, { mode: 0o755 });
+
       const proc = Bun.spawn(["bun", SCOUT_MAIN, "logout", "--all"], {
-        env: { ...process.env, HOME: root, OPENSCOUT_SUPPORT_DIRECTORY: join(root, "state") },
+        env: {
+          ...process.env,
+          HOME: root,
+          OPENSCOUT_SUPPORT_DIRECTORY: join(root, "state"),
+          PATH: `${binDir}:${process.env.PATH ?? "/usr/bin:/bin"}`,
+        },
         stdout: "pipe",
         stderr: "pipe",
       });
@@ -132,7 +145,7 @@ describe("Top 10 CLI gates (G2, G7, G8)", () => {
         findExecutable: (name) => (name === "agy" ? "/usr/local/bin/agy" : null),
         run: (cmd, args) => {
           if (cmd === "/usr/local/bin/agy" && args.join(" ") === "mcp list") {
-            return { status: 0, stdout: "scout stdio /usr/local/bin/scout mcp\n", stderr: "" };
+            return { status: 0, stdout: "scout stdio enabled /usr/local/bin/scout mcp --profile lean\n", stderr: "" };
           }
           if (cmd === "/usr/local/bin/agy" && args.join(" ") === "mcp remove scout") {
             agyRemoved = true;

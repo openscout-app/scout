@@ -636,9 +636,15 @@ export class SpineWriter {
     // Preflight existing on-disk stores read-only BEFORE opening writable so a
     // newer WAL-mode store is never checkpointed or mutated on refusal.
     if (safePaths.dbPath !== ":memory:" && existsSync(safePaths.dbPath)) {
+      const walExists = existsSync(`${safePaths.dbPath}-wal`);
       const shmPath = `${safePaths.dbPath}-shm`;
       const shmExistedBefore = existsSync(shmPath);
-      const ro = openRuntimeSqliteDatabase(safePaths.dbPath, { readonly: true });
+      // A checkpointed WAL-mode DB copied without -wal/-shm sidecars requires
+      // `immutable=1` for read-only open; an active -wal sidecar is read directly.
+      const roTarget = walExists
+        ? safePaths.dbPath
+        : `file:${safePaths.dbPath.replaceAll("%", "%25").replaceAll("?", "%3F").replaceAll("#", "%23")}?mode=ro&immutable=1`;
+      const ro = openRuntimeSqliteDatabase(roTarget, { readonly: true });
       try {
         preflightSpineSchemaVersion(ro);
       } catch (error) {

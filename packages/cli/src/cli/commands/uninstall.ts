@@ -394,16 +394,42 @@ function skillSteps(home: string, ledger: ManagedInstallRecord[]): UninstallStep
 
 const SCOUT_LAUNCHER = /(?:^|\/)scout(?:\.mjs)?$/u;
 
+function isAllowedScoutMcpTrailingArgs(trailing: string[]): boolean {
+  let i = 0;
+  while (i < trailing.length) {
+    const token = trailing[i]!;
+    if (token === "--profile") {
+      if (i + 1 >= trailing.length || !trailing[i + 1] || trailing[i + 1]!.startsWith("-")) return false;
+      i += 2;
+      continue;
+    }
+    if (token.startsWith("--profile=") && token.length > "--profile=".length) {
+      i += 1;
+      continue;
+    }
+    return false;
+  }
+  return true;
+}
+
+function isScoutMcpInvocation(command: string, args: string[]): boolean {
+  const mcpIndex = args.indexOf("mcp");
+  if (mcpIndex < 0) return false;
+  const beforeMcp = args.slice(0, mcpIndex);
+  const afterMcp = args.slice(mcpIndex + 1);
+  if (!isAllowedScoutMcpTrailingArgs(afterMcp)) return false;
+  return SCOUT_LAUNCHER.test(command) || beforeMcp.some((arg) => SCOUT_LAUNCHER.test(arg));
+}
+
 /**
  * `claude mcp get scout` / `codex mcp get scout` output describes the Scout
  * CLI's MCP server: `Command:` is a scout launcher (or a runtime running one)
- * and `Args:` ends in `mcp`.
+ * and `Args:` invokes `mcp` (with optional `--profile <selection>`).
  */
 export function looksLikeScoutMcpEntry(output: string): boolean {
   const command = /^\s*command:\s*(.+?)\s*$/imu.exec(output)?.[1] ?? "";
   const args = (/^\s*args:\s*(.+?)\s*$/imu.exec(output)?.[1] ?? "").split(/\s+/u).filter(Boolean);
-  if (args[args.length - 1] !== "mcp") return false;
-  return SCOUT_LAUNCHER.test(command) || args.slice(0, -1).some((arg) => SCOUT_LAUNCHER.test(arg));
+  return isScoutMcpInvocation(command, args);
 }
 
 function cliMcpStep(deps: UninstallDependencies, host: "claude" | "codex"): UninstallStep {
@@ -432,14 +458,14 @@ function cliMcpStep(deps: UninstallDependencies, host: "claude" | "codex"): Unin
 
 function looksLikeScoutJsonMcpEntry(entry: unknown, expectedSharedUrl?: string): boolean {
   if (!isRecord(entry)) return false;
-  const command = typeof entry.command === "string" ? entry.command : "";
-  const args = Array.isArray(entry.args)
-    ? entry.args.filter((arg): arg is string => typeof arg === "string")
-    : Array.isArray(entry.command)
-      ? entry.command.filter((arg): arg is string => typeof arg === "string")
+  if (typeof entry.command === "string") {
+    const args = Array.isArray(entry.args)
+      ? entry.args.filter((arg): arg is string => typeof arg === "string")
       : [];
-  if (args.length > 0 && args[args.length - 1] === "mcp") {
-    return SCOUT_LAUNCHER.test(command) || args.some((arg) => SCOUT_LAUNCHER.test(arg));
+    if (isScoutMcpInvocation(entry.command, args)) return true;
+  } else if (Array.isArray(entry.command)) {
+    const tokens = entry.command.filter((arg): arg is string => typeof arg === "string");
+    if (tokens.length >= 2 && isScoutMcpInvocation(tokens[0]!, tokens.slice(1))) return true;
   }
   const url = typeof entry.url === "string" ? entry.url.trim().replace(/\/+$/u, "") : "";
   if (url && expectedSharedUrl && url === expectedSharedUrl.replace(/\/+$/u, "")) return true;
@@ -449,7 +475,7 @@ function looksLikeScoutJsonMcpEntry(entry: unknown, expectedSharedUrl?: string):
 function looksLikeAntigravityScoutListEntry(stdout: string, expectedSharedUrl?: string): boolean {
   const normalizedUrl = expectedSharedUrl?.replace(/\/+$/u, "");
   for (const rawLine of stdout.split(/\r?\n/u)) {
-    const match = /^\s*scout\s+(stdio|http)\s+(.+?)\s*$/iu.exec(rawLine);
+    const match = /^\s*scout\s+(stdio|http)\s+(?:(?:enabled|disabled)\s+)?(.+?)\s*$/iu.exec(rawLine);
     if (!match) continue;
     const kind = match[1]!.toLowerCase();
     const rest = match[2]!.trim();
@@ -458,7 +484,7 @@ function looksLikeAntigravityScoutListEntry(stdout: string, expectedSharedUrl?: 
       continue;
     }
     const tokens = rest.split(/\s+/u).filter(Boolean);
-    if (tokens.length >= 2 && tokens[tokens.length - 1] === "mcp" && tokens.slice(0, -1).some((token) => SCOUT_LAUNCHER.test(token))) {
+    if (tokens.length >= 2 && isScoutMcpInvocation(tokens[0]!, tokens.slice(1))) {
       return true;
     }
   }

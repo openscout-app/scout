@@ -88,6 +88,30 @@ describe("Spine downgrade fence (G1)", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("valid checkpointed WAL store copied without sidecars opens cleanly", () => {
+    const dir = mkdtempSync(join(tmpdir(), "spine-restored-wal-"));
+    try {
+      const sourcePath = join(dir, "source.sqlite");
+      const restoredPath = join(dir, "restored.sqlite");
+      const source = openSpineKernel({ dbPath: sourcePath, nodeId: "node-a" });
+      source.writer.db.exec("PRAGMA wal_checkpoint(TRUNCATE);");
+      source.close();
+
+      copyFileSync(sourcePath, restoredPath);
+      expect(existsSync(`${restoredPath}-wal`)).toBe(false);
+      expect(existsSync(`${restoredPath}-shm`)).toBe(false);
+
+      const restored = openSpineKernel({ dbPath: restoredPath, nodeId: "node-a" });
+      try {
+        expect(restored.reader.head().seq).toBe(0);
+      } finally {
+        restored.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("Peer mirror authority, revocation fencing, and set negotiation (G5)", () => {
