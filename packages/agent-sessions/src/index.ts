@@ -62,6 +62,7 @@ export type {
   TaskTailSource,
 } from "./task-tail.js";
 export { createAdapter as createClaudeCodeAdapter } from "./adapters/claude-code/index.js";
+export { isProgressNote } from "./adapters/claude-code/progress-notes.js";
 export {
   readClaudeCodeBudgetObservations,
 } from "./adapters/claude-code/usage.js";

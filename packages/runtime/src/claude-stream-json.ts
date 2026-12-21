@@ -7,6 +7,7 @@ import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 
+import { isProgressNote } from "@openscout/agent-sessions";
 import type {
   Action,
   ActionBlock,
@@ -501,6 +502,7 @@ export function buildClaudeStreamJsonSessionSnapshot(
 
   let currentTurn: (TurnState & { nextBlockIndex: number; nextMessageIndex: number }) | null = null;
   const blockById = new Map<string, BlockState>();
+  let messageModel: string | undefined;
   let activeContentBlocks = new Map<number, BlockState>();
   let pendingToolBlocks = new Map<number, PendingToolBlock>();
 
@@ -620,6 +622,8 @@ export function buildClaudeStreamJsonSessionSnapshot(
 
       if (streamEventType === "message_start") {
         const turn = ensureTurn();
+        const model = (streamEvent?.message as Record<string, unknown> | undefined)?.model;
+        if (typeof model === "string" && model.trim()) messageModel = model;
         turn.nextMessageIndex += 1;
         activeContentBlocks.clear();
         pendingToolBlocks.clear();
@@ -666,8 +670,14 @@ export function buildClaudeStreamJsonSessionSnapshot(
 
         if (deltaType === "thinking_delta") {
           const blockState = activeContentBlocks.get(blockIndex);
-          if (blockState?.block.type === "reasoning" && typeof delta?.thinking === "string") {
-            (blockState.block as ReasoningBlock).text += delta.thinking;
+          if (blockState && typeof delta?.thinking === "string") {
+            const block = blockState.block as TextBlock | ReasoningBlock;
+            // a thinking block opens empty; once it has text it may be a note to the reader
+            if (block.type === "reasoning" && !block.text && isProgressNote(messageModel ?? snapshot.session.model, delta.thinking)) {
+              blockState.block = { ...block, type: "text", text: delta.thinking };
+            } else {
+              block.text += delta.thinking;
+            }
           }
           continue;
         }

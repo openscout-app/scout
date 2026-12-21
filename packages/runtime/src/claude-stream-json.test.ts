@@ -518,6 +518,19 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
 });
 
 describe("buildClaudeStreamJsonSessionSnapshot", () => {
+  test.each([["claude-opus-5-6", "text"], ["claude-opus-4-8", "reasoning"]])("a thinking block with text from %s reads as %s", (model, type) => {
+    const event = (body: object) => JSON.stringify({ type: "stream_event", session_id: "s", event: body });
+    const snapshot = buildClaudeStreamJsonSessionSnapshot([
+      JSON.stringify({ type: "system", subtype: "init", session_id: "s", cwd: "/repo", model: "opus" }),
+      event({ type: "message_start", message: { id: "m", model } }),
+      event({ type: "content_block_start", index: 0, content_block: { type: "thinking", thinking: "" } }),
+      event({ type: "content_block_delta", index: 0, delta: { type: "thinking_delta", thinking: "Both checks " } }),
+      event({ type: "content_block_delta", index: 0, delta: { type: "thinking_delta", thinking: "pass." } }),
+      event({ type: "content_block_stop", index: 0 }),
+    ].join("\n"), { agentName: "a", sessionId: "relay", cwd: "/repo" }, "s");
+    expect(snapshot?.turns[0]?.blocks.map(({ block }) => block)).toMatchObject([{ type, text: "Both checks pass.", status: "completed" }]);
+  });
+
   test("projects reasoning and pending AskUserQuestion blocks from stream-json history", () => {
     const raw = [
       JSON.stringify({
