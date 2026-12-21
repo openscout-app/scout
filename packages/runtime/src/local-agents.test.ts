@@ -903,6 +903,23 @@ describe("local agent prompts", () => {
     }
   });
 
+  test("an unverified remote operator keeps Scout provenance unlike the local operator", () => {
+    const endpoint = promptEndpoint("codex_app_server");
+    const actor = { actorId: "operator", rootActorId: "operator" };
+    expect(endpointInvocationPrompt(endpoint, "codex", {
+      ...operatorTurn,
+      metadata: { attribution: { ...actor, source: "local-admin" } },
+    })).toBe(operatorTurn.task);
+
+    const remote = endpointInvocationPrompt(endpoint, "codex", {
+      ...operatorTurn,
+      requesterNodeId: "node-2",
+      metadata: { attribution: { ...actor, source: "unverified", peerKeyId: "operator" } },
+    });
+    expect(remote).toContain("ScoutReplyContext");
+    expect(remote).toContain('"fromAgentId": "operator"');
+  });
+
   test("operator prompts keep attachments, user context and fork provenance", () => {
     const prompt = endpointInvocationPrompt(promptEndpoint("codex_app_server"), "codex", {
       ...operatorTurn,

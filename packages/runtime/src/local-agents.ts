@@ -1,3 +1,4 @@
+import { brokerAttributionFromMetadata } from "./broker-attribution.js";
 import { canResumeOneOffTmuxWorker } from "./broker-cardless-session-reaper.js";
 import { existingCodexNativeSession } from "@openscout/agent-sessions/local";
 import { isDirectLocalAgentTransport } from "./local-agent-transports.js";
@@ -3034,10 +3035,11 @@ function attachedPiEndpointLaunchArgs(endpoint: AgentEndpoint): string[] {
   );
 }
 
-// The broker resolves the caller to an actor. A UI source label alone
-// cannot distinguish the operator from an agent using the same client.
+// A mesh peer can also be named "operator". Keep legacy turns without attribution plain.
 function isPlainOperatorTurn(invocation: InvocationRequest): boolean {
-  return invocation.requesterId === "operator" && !hasExplicitCompletion(invocation);
+  return invocation.requesterId === "operator"
+    && brokerAttributionFromMetadata(invocation.metadata)?.source !== "unverified"
+    && !hasExplicitCompletion(invocation);
 }
 
 function transcriptInvocationPrompt(invocation: InvocationRequest, agentName: string): string {
