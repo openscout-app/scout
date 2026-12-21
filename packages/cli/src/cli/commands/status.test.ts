@@ -67,7 +67,7 @@ test("a Spine read failure reports the failure and unknown work status", async (
     const request = input instanceof Request ? input : new Request(input, init);
     const url = new URL(request.url);
     requested.push(`${request.method} ${url.pathname}`);
-    if (url.pathname === "/v1/head") {
+    if (url.pathname === "/v1/spine/head") {
       return new Response(JSON.stringify({ error: "spine exploded" }), {
         status: 500,
         headers: { "content-type": "application/json" },
@@ -92,7 +92,7 @@ test("a Spine read failure reports the failure and unknown work status", async (
   await expect(runStatusCommand(context, ["--all"]))
     .rejects
     .toThrow("work status is unknown");
-  expect(requested).toContain("GET /v1/head");
+  expect(requested).toContain("GET /v1/spine/head");
   expect(requested).not.toContain("GET /v1/snapshot");
 });
 

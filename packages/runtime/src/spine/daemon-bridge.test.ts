@@ -82,6 +82,9 @@ describe("Spine daemon bridge (unconditional primary + one-shot migration)", () 
     expect(resolveMountedSpinePath("/v1/nodes")).toEqual({ kind: "spine", rewrittenPath: "/v1/nodes" });
     expect(resolveMountedSpinePath("/v1/message")).toEqual({ kind: "spine", rewrittenPath: "/v1/message" });
     expect(resolveMountedSpinePath("/v1/commands")).toEqual({ kind: "spine", rewrittenPath: "/v1/commands" });
+    expect(resolveMountedSpinePath("/v1/work/board")).toBeNull();
+    expect(resolveMountedSpinePath("/v1/work_event")).toBeNull();
+    expect(resolveMountedSpinePath("/v1/spine/work")).toEqual({ kind: "spine", rewrittenPath: "/v1/work" });
     expect(resolveMountedSpinePath("/spine/v1/head")).toEqual({ kind: "spine", rewrittenPath: "/v1/head" });
     expect(resolveMountedSpinePath("/v1/spine/message")).toEqual({ kind: "spine", rewrittenPath: "/v1/message" });
     expect(resolveMountedSpinePath("/v1/spine/status")).toEqual({ kind: "status" });
@@ -251,6 +254,9 @@ describe("Spine daemon bridge (unconditional primary + one-shot migration)", () 
     });
     expect(blocked.status).toBe(503);
 
+    expect((await fetch(`${baseUrl}/v1/spine/work`)).status).toBe(503);
+    expect((await fetch(`${baseUrl}/v1/spine/head`)).status).toBe(200);
+
     // Admit traffic and test live Spine client write/read/status.
     gate.admitCore();
     gate.admitHistory();
@@ -263,6 +269,13 @@ describe("Spine daemon bridge (unconditional primary + one-shot migration)", () 
 
     const badStatusMethod = await fetch(`${baseUrl}/v1/spine/status`, { method: "POST" });
     expect(badStatusMethod.status).toBe(405);
+
+    for (const coll of ["work", "work_event"]) {
+      const result = await fetch(`${baseUrl}/v1/spine/${coll}`);
+      expect(await result.json()).toMatchObject({ collection: coll, items: [] });
+    }
+    await fetch(`${baseUrl}/v1/work/board`);
+    expect(fallbackHits).toContain("GET /v1/work/board");
 
     // Bare /v1/node falls through to legacy router.
     const bareNodeRes = await fetch(`${baseUrl}/v1/node`);

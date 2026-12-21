@@ -51,7 +51,8 @@ CREATE TABLE IF NOT EXISTS store_meta (
   schema_version INTEGER NOT NULL,
   min_retained_seq INTEGER NOT NULL DEFAULT 0,
   journal_sync_json TEXT,
-  peer_sync_gen INTEGER NOT NULL DEFAULT 0
+  peer_sync_gen INTEGER NOT NULL DEFAULT 0,
+  visibility_epoch INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS log (
@@ -337,6 +338,43 @@ CREATE INDEX IF NOT EXISTS idx_quota_provider_time ON quota_observation(provider
 -- Peer replication (outside the sequenced log). One cursor per trusted peer,
 -- and a read-only mirror of that peer's shared records keyed by origin node.
 -- Rows here never reach this node's own change stream.
+-- Preview only. The broker continues to own work in its existing store.
+CREATE TABLE IF NOT EXISTS work (
+  id TEXT PRIMARY KEY, authority_node_id TEXT NOT NULL, share_mode TEXT NOT NULL,
+  status TEXT NOT NULL, conversation_id TEXT, updated_at INTEGER NOT NULL,
+  rev INTEGER NOT NULL, data_json TEXT NOT NULL
+    CHECK (json_extract(data_json,'$.id') IS id
+      AND json_extract(data_json,'$.authorityNodeId') IS authority_node_id
+      AND json_extract(data_json,'$.shareMode') IS share_mode
+      AND json_type(data_json,'$.needs') IS NULL AND json_type(data_json,'$.feedsBackTo') IS NULL)
+);
+CREATE INDEX IF NOT EXISTS work_recent ON work(updated_at DESC,id DESC);
+CREATE INDEX IF NOT EXISTS work_status ON work(status,updated_at DESC,id DESC);
+CREATE INDEX IF NOT EXISTS work_conversation ON work(conversation_id,updated_at DESC,id DESC) WHERE conversation_id IS NOT NULL;
+CREATE TABLE IF NOT EXISTS work_event (
+  id TEXT PRIMARY KEY, work_id TEXT NOT NULL, created_at INTEGER NOT NULL,
+  rev INTEGER NOT NULL, data_json TEXT NOT NULL
+    CHECK (json_extract(data_json,'$.workId') IS work_id AND json_extract(data_json,'$.id') IS id)
+);
+CREATE INDEX IF NOT EXISTS work_event_recent ON work_event(created_at DESC,id DESC);
+CREATE INDEX IF NOT EXISTS work_history ON work_event(work_id,created_at DESC,id DESC);
+CREATE TABLE IF NOT EXISTS work_edge (
+  source_id TEXT NOT NULL REFERENCES work(id), kind TEXT NOT NULL CHECK(kind IN ('needs','feedsBackTo')),
+  target_id TEXT NOT NULL, PRIMARY KEY(source_id,kind,target_id)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS work_dependants ON work_edge(target_id,kind,source_id);
+
+CREATE TABLE IF NOT EXISTS peer_enrollment (
+  peer_node_id TEXT PRIMARY KEY, enrollment_token INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS adapter_cursor (
+  origin_node_id TEXT NOT NULL, scope TEXT NOT NULL, cursor TEXT NOT NULL, updated_at INTEGER NOT NULL,
+  PRIMARY KEY(origin_node_id,scope)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS peer_mirror_log (
+  mirror_seq INTEGER PRIMARY KEY AUTOINCREMENT, origin_node_id TEXT NOT NULL,
+  coll TEXT, id TEXT, op TEXT NOT NULL CHECK(op IN ('put','del','origin_reset'))
+);
 CREATE TABLE IF NOT EXISTS peer_cursor (
   peer_node_id TEXT PRIMARY KEY,
   store_id TEXT NOT NULL,
@@ -365,6 +403,25 @@ CREATE TABLE IF NOT EXISTS peer_mirror (
   data_json TEXT,
   PRIMARY KEY (origin_node_id, coll, id)
 ) WITHOUT ROWID;
+CREATE TRIGGER IF NOT EXISTS mirror_insert AFTER INSERT ON peer_mirror BEGIN
+  INSERT INTO peer_mirror_log(origin_node_id,coll,id,op)
+  VALUES(NEW.origin_node_id,NEW.coll,NEW.id,CASE NEW.deleted WHEN 1 THEN 'del' ELSE 'put' END);
+END;
+CREATE TRIGGER IF NOT EXISTS mirror_update AFTER UPDATE ON peer_mirror BEGIN
+  INSERT INTO peer_mirror_log(origin_node_id,coll,id,op)
+  VALUES(NEW.origin_node_id,NEW.coll,NEW.id,CASE NEW.deleted WHEN 1 THEN 'del' ELSE 'put' END);
+END;
+CREATE TRIGGER IF NOT EXISTS mirror_delete AFTER DELETE ON peer_mirror BEGIN
+  INSERT INTO peer_mirror_log(origin_node_id,coll,id,op) VALUES(OLD.origin_node_id,OLD.coll,OLD.id,'del');
+END;
+CREATE INDEX IF NOT EXISTS idx_peer_mirror_origin_key ON peer_mirror(origin_node_id,id,created_at DESC,coll);
+CREATE INDEX IF NOT EXISTS idx_peer_mirror_key ON peer_mirror(id,created_at DESC,origin_node_id,coll);
+CREATE INDEX IF NOT EXISTS idx_peer_mirror_recent ON peer_mirror(created_at DESC, origin_node_id, id, coll);
+CREATE INDEX IF NOT EXISTS idx_peer_mirror_summary ON peer_mirror(origin_node_id,coll,received_at) WHERE deleted = 0;
+CREATE INDEX IF NOT EXISTS idx_peer_mirror_live ON peer_mirror(created_at DESC, origin_node_id, id, coll) WHERE deleted = 0;
+CREATE INDEX IF NOT EXISTS idx_peer_mirror_origin ON peer_mirror(origin_node_id,created_at DESC,id,coll);
+CREATE INDEX IF NOT EXISTS idx_peer_mirror_coll ON peer_mirror(coll,created_at DESC,origin_node_id,id);
+CREATE INDEX IF NOT EXISTS idx_peer_mirror_thread ON peer_mirror(conversation_id,created_at DESC,origin_node_id,id,coll) WHERE conversation_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_peer_mirror_origin_gen ON peer_mirror(origin_node_id, sync_gen);
 CREATE INDEX IF NOT EXISTS idx_peer_mirror_conversation ON peer_mirror(conversation_id, coll, created_at, origin_node_id, id) WHERE conversation_id IS NOT NULL;
 `;
@@ -421,32 +478,71 @@ export function initializeSpineSchema(
   options: { nodeId?: string; storeId?: string; storeEpoch?: number } = {},
 ): SpineHead {
   preflightSpineSchemaVersion(db);
-  db.exec(SPINE_SCHEMA_DDL);
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    db.exec(SPINE_SCHEMA_DDL);
 
-  // Idempotent additive column migrations for existing v1 stores.
-  const metaCols = db.query<{ name: string }>("PRAGMA table_info(store_meta)").all();
-  if (!metaCols.some((c) => c.name === "journal_sync_json")) {
-    db.exec("ALTER TABLE store_meta ADD COLUMN journal_sync_json TEXT;");
-  }
-  if (!metaCols.some((c) => c.name === "peer_sync_gen")) {
-    db.exec("ALTER TABLE store_meta ADD COLUMN peer_sync_gen INTEGER NOT NULL DEFAULT 0;");
-  }
-  const cursorCols = db.query<{ name: string }>("PRAGMA table_info(peer_cursor)").all();
-  if (!cursorCols.some((c) => c.name === "replicated_set_hash")) {
-    db.exec("ALTER TABLE peer_cursor ADD COLUMN replicated_set_hash TEXT;");
-  }
+    // Idempotent additive column migrations for existing v1 stores.
+    const metaCols = db.query<{ name: string }>("PRAGMA table_info(store_meta)").all();
+    if (!metaCols.some((c) => c.name === "journal_sync_json")) {
+      db.exec("ALTER TABLE store_meta ADD COLUMN journal_sync_json TEXT;");
+    }
+    if (!metaCols.some((c) => c.name === "peer_sync_gen")) {
+      db.exec("ALTER TABLE store_meta ADD COLUMN peer_sync_gen INTEGER NOT NULL DEFAULT 0;");
+    }
+    if (!metaCols.some(c => c.name === "visibility_epoch")) {
+      db.exec("ALTER TABLE store_meta ADD COLUMN visibility_epoch INTEGER NOT NULL DEFAULT 0");
+    }
+    // Domain writes follow their log insert in the same transaction. Parent
+    // arrival also invalidates snapshots: children may have arrived first.
+    for (const table of ["conversation", "work", "decision", "show", "actor"]) {
+      const changed = ["authorityNodeId", "shareMode", "conversationId", "workId", "kind"]
+        .map(key => `json_extract(OLD.data_json,'$.${key}') IS NOT json_extract(NEW.data_json,'$.${key}')`)
+        .join(" OR ");
+      const invalidate = "UPDATE store_meta SET visibility_epoch = COALESCE((SELECT seq FROM log WHERE seq >= 0 ORDER BY seq DESC LIMIT 1), visibility_epoch) WHERE singleton = 1;";
+      db.exec(`CREATE TRIGGER IF NOT EXISTS visibility_update_${table} AFTER UPDATE OF data_json ON ${table}
+        WHEN ${changed} BEGIN ${invalidate} END;`);
+      if (table === "conversation" || table === "work") {
+        db.exec(`CREATE TRIGGER IF NOT EXISTS visibility_insert_${table} AFTER INSERT ON ${table}
+          WHEN NEW.share_mode = 'shared'
+          BEGIN ${invalidate} END;`);
+      }
+    }
+    db.exec(`CREATE TRIGGER IF NOT EXISTS work_local_insert BEFORE INSERT ON work
+      WHEN NEW.authority_node_id != (SELECT node_id FROM store_meta WHERE singleton=1)
+      BEGIN SELECT RAISE(ABORT, 'Foreign work authority'); END;
+      CREATE TRIGGER IF NOT EXISTS work_local_update BEFORE UPDATE ON work
+      WHEN NEW.authority_node_id != (SELECT node_id FROM store_meta WHERE singleton=1)
+      BEGIN SELECT RAISE(ABORT, 'Foreign work authority'); END;`);
+    const cursorCols = db.query<{ name: string }>("PRAGMA table_info(peer_cursor)").all();
+    // A scalar adapter bookmark has no safe scope; discard rather than
+    // guessing which board it covered. The adapter will replay by version.
+    if (cursorCols.some(c => c.name === "opaque_cursor")) {
+      db.exec("ALTER TABLE peer_cursor DROP COLUMN opaque_cursor");
+    }
+    if (!cursorCols.some((c) => c.name === "replicated_set_hash")) {
+      db.exec("ALTER TABLE peer_cursor ADD COLUMN replicated_set_hash TEXT;");
+    }
 
-  const existing = db.query<StoreMetaRow>(SPINE_STORE_META_SQL).get();
+    const existing = db.query<StoreMetaRow>(SPINE_STORE_META_SQL).get();
 
-  if (!existing) {
-    const nodeId = options.nodeId?.trim() || `node_${randomUUID()}`;
-    const storeId = options.storeId?.trim() || `store_${randomUUID()}`;
-    const storeEpoch = options.storeEpoch ?? 1;
-    db.query(
-      "INSERT INTO store_meta (singleton, node_id, store_id, store_epoch, schema_version, min_retained_seq) VALUES (1, ?1, ?2, ?3, ?4, 0)",
-    ).run(nodeId, storeId, storeEpoch, SPINE_SCHEMA_VERSION);
+    if (!existing) {
+      const nodeId = options.nodeId?.trim() || `node_${randomUUID()}`;
+      const storeId = options.storeId?.trim() || `store_${randomUUID()}`;
+      const storeEpoch = options.storeEpoch ?? 1;
+      db.query(
+        "INSERT INTO store_meta (singleton, node_id, store_id, store_epoch, schema_version, min_retained_seq) VALUES (1, ?1, ?2, ?3, ?4, 0)",
+      ).run(nodeId, storeId, storeEpoch, SPINE_SCHEMA_VERSION);
+    }
+
+    if (existing && existing.schema_version < SPINE_SCHEMA_VERSION) {
+      db.query("UPDATE store_meta SET schema_version = ?1 WHERE singleton = 1").run(SPINE_SCHEMA_VERSION);
+    }
+    db.exec("COMMIT");
+  } catch (error) {
+    db.exec("ROLLBACK");
+    throw error;
   }
-
   return readSpineHead(db);
 }
 

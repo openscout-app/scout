@@ -164,6 +164,15 @@ function rejectCombo(collection: SpineCollection, keys: readonly string[]): neve
 
 const parseDataJson = (row: Record<string, unknown>): SpineRecordObject => JSON.parse(row.data_json as string) as SpineRecordObject;
 
+function projectEdges(db: ControlPlaneSqliteDatabase, coll: SpineCollection, record: SpineRecordObject) {
+  if (coll !== "work") return record;
+  const edges = { needs: [] as string[], feedsBackTo: [] as string[] };
+  for (const edge of db.query<{ kind: keyof typeof edges; target_id: string }>(
+    "SELECT kind,target_id FROM work_edge WHERE source_id = ?1 ORDER BY kind,target_id",
+  ).all(String(record.id))) edges[edge.kind].push(edge.target_id);
+  return { ...record, ...edges };
+}
+
 function hydrateConversationRow(row: Record<string, unknown>): SpineRecordObject {
   return {
     ...parseDataJson(row),
@@ -209,10 +218,12 @@ function descTupleQuery(
   before: string | null | undefined,
   fetchLimit: number,
   hydrateRow: (row: Record<string, unknown>) => SpineRecordObject = parseDataJson,
+  partialPredicate?: string,
 ): BuiltQuery {
   const cursor = before ? (decodeCursor(before, 2) as [number, string]) : null;
   const clauses = eqCols.map((c, i) => `${c} = ?${i + 1}`);
   const params: (string | number)[] = [...eqVals];
+  if (partialPredicate) clauses.push(partialPredicate);
   if (cursor) {
     params.push(cursor[0], cursor[1]);
     clauses.push(`(${sortCol}, id) < (?${params.length - 1}, ?${params.length})`);
@@ -430,6 +441,18 @@ export function buildIndexedListQuery(
       rejectCombo(collection, keys);
     }
 
+    case "work":
+    case "work_event": {
+      const work = collection === "work";
+      assertAllowed(collection, f, work ? ["status", "conversationId"] : ["workId"]);
+      if (keys.length > 1) rejectCombo(collection, keys);
+      const key = keys[0];
+      const column = key === "conversationId" ? "conversation_id" : key === "workId" ? "work_id" : "status";
+      const sort = work ? "updated_at" : "created_at";
+      return descTupleQuery(collection, `id, ${sort}, data_json`, sort,
+        key ? [column] : [], key ? [String(f[key])] : [], before, fetchLimit, parseDataJson,
+        key === "conversationId" ? "conversation_id IS NOT NULL" : undefined);
+    }
     case "show":
       assertAllowed(collection, f, ["conversationId"]);
       return descTupleQuery(
@@ -494,6 +517,12 @@ export class SpineReaderPool {
     }
     this.readers = opened;
     this.ownsHandles = true;
+  }
+
+  visibilityEpoch(): number {
+    return this.withReadTx(db => db.query<{ visibility_epoch: number }>(
+      "SELECT visibility_epoch FROM store_meta WHERE singleton = 1",
+    ).get()!.visibility_epoch);
   }
 
   head(): SpineHead {
@@ -619,7 +648,7 @@ export class SpineReaderPool {
 
       for (let idx = 0; idx < candidates.length; idx += 1) {
         const row = candidates[idx]!;
-        const item = built.hydrateRow(row);
+        const item = projectEdges(db, collection, built.hydrateRow(row));
         const itemBytes = Buffer.byteLength(JSON.stringify(item), "utf8");
         const commaBytes = items.length > 0 ? 1 : 0;
         const nextItemsPayloadBytes = itemsPayloadBytes + commaBytes + itemBytes;
@@ -686,7 +715,7 @@ export class SpineReaderPool {
       const rows = db.query<Record<string, unknown>>(built.sql).all(...built.params);
       const hasMore = rows.length > limit;
       const candidates = hasMore ? rows.slice(0, limit) : rows;
-      const items = candidates.map((row) => built.hydrateRow(row));
+      const items = candidates.map((row) => projectEdges(db, collection, built.hydrateRow(row)));
       const lastRow = candidates.length > 0 ? candidates[candidates.length - 1]! : null;
       const nextCursor = hasMore && lastRow ? encodeCursor(built.cursorTuple(lastRow)) : null;
       return { head, collection, items, nextCursor, hasMore, bytes: 0 };
@@ -1052,7 +1081,7 @@ export class SpineReaderPool {
       return record;
     }
     const row = db.query<{ data_json: string }>(spinePointByIdSql(collection)).get(id);
-    return row ? (JSON.parse(row.data_json) as SpineRecordObject) : null;
+    return row ? projectEdges(db, collection, parseDataJson(row)) : null;
   }
 
   private joinChangeRecordInTx(db: ControlPlaneSqliteDatabase, collection: SpineCollection, id: string): SpineRecordObject | SpineBlobRef | undefined {

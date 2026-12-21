@@ -377,11 +377,11 @@ describe("Wave 3 CLI & MCP Spine primary", () => {
       expect(Object.keys(identityRes.context.snapshot.messages)).toHaveLength(0);
     }
     expect(live.seenPaths.some((p) => p.includes("/v1/snapshot"))).toBe(false);
-    expect(live.seenPaths.some((p) => p.includes("/v1/endpoint"))).toBe(false);
-    expect(live.seenPaths.some((p) => p.includes("/v1/conversation"))).toBe(false);
-    expect(live.seenPaths.some((p) => p.includes("/v1/flight"))).toBe(false);
-    expect(live.seenPaths.some((p) => p.includes("/v1/message"))).toBe(false);
-    expect(live.seenPaths.some((p) => p.includes("/v1/invocation"))).toBe(false);
+    expect(live.seenPaths.some((p) => p.includes("/v1/spine/endpoint"))).toBe(false);
+    expect(live.seenPaths.some((p) => p.includes("/v1/spine/conversation"))).toBe(false);
+    expect(live.seenPaths.some((p) => p.includes("/v1/spine/flight"))).toBe(false);
+    expect(live.seenPaths.some((p) => p.includes("/v1/spine/message"))).toBe(false);
+    expect(live.seenPaths.some((p) => p.includes("/v1/spine/invocation"))).toBe(false);
 
     // 2. HTTP: scope="agents" -> only head and actor (skips /v1/node; current local agents only).
     live.seenPaths.length = 0;
@@ -391,15 +391,15 @@ describe("Wave 3 CLI & MCP Spine primary", () => {
       expect(Object.keys(agentsRes.context.snapshot.agents)).toEqual(["agent-alpha"]);
     }
     expect(live.seenPaths.some((p) => p.includes("/v1/snapshot"))).toBe(false);
-    expect(live.seenPaths.some((p) => p.includes("/v1/node"))).toBe(false);
-    expect(live.seenPaths.some((p) => p.includes("/v1/conversation"))).toBe(false);
-    expect(live.seenPaths.some((p) => p.includes("/v1/message"))).toBe(false);
+    expect(live.seenPaths.some((p) => p.includes("/v1/spine/node"))).toBe(false);
+    expect(live.seenPaths.some((p) => p.includes("/v1/spine/conversation"))).toBe(false);
+    expect(live.seenPaths.some((p) => p.includes("/v1/spine/message"))).toBe(false);
 
     live.seenPaths.length = 0;
     const directory = await loadScoutBrokerContextResult(live.baseUrl, { scope: "directory" });
     expect(directory.ok).toBe(true);
     expect([...new Set(live.seenPaths.map(path => path.split("?")[0]))].sort())
-      .toEqual(["GET /v1/actor", "GET /v1/endpoint", "GET /v1/head", "GET /v1/nodes"]);
+      .toEqual(["GET /v1/spine/actor", "GET /v1/spine/endpoint", "GET /v1/spine/head", "GET /v1/spine/nodes"]);
 
     // 3. HTTP: scope="conversations" -> retains conversations, bounded messages, invocations, flights, and referenced endpoints.
     live.seenPaths.length = 0;
@@ -478,7 +478,7 @@ describe("Wave 3 CLI & MCP Spine primary", () => {
     const urls = await resolveMeshEnrollPeerUrls(live.baseUrl, "studio-box", fetch, "node_mesh_1");
     expect(urls).toEqual(["https://198.51.100.12:43110"]);
     expect(live.seenPaths.some((p) => p.includes("/v1/snapshot"))).toBe(false);
-    expect(live.seenPaths.some((p) => p.startsWith("GET /v1/nodes"))).toBe(true);
+    expect(live.seenPaths.some((p) => p.startsWith("GET /v1/spine/nodes"))).toBe(true);
   });
 
   test("mesh service loadMeshStatus reads nodes from Spine with 0 /v1/snapshot calls", async () => {
@@ -502,13 +502,13 @@ describe("Wave 3 CLI & MCP Spine primary", () => {
     expect(report.localNode?.id).toBe("node_mesh_status_1");
     expect(Object.keys(report.nodes).sort()).toEqual(["node_mesh_status_1", "node_peer_2"]);
     expect(live.seenPaths.some((p) => p.includes("/v1/snapshot"))).toBe(false);
-    expect(live.seenPaths.some((p) => p.startsWith("GET /v1/node"))).toBe(true);
+    expect(live.seenPaths.some((p) => p.startsWith("GET /v1/spine/node"))).toBe(true);
   });
 
   test("loadScoutBrokerContextResult fails closed on 404 and 500 without calling /v1/snapshot", async () => {
     isolateOpenScoutEnv();
 
-    // 1. 404 on /v1/head -> fails closed as snapshot_read_failed and NEVER calls /v1/snapshot
+    // 1. 404 on /v1/spine/head -> fails closed as snapshot_read_failed and NEVER calls /v1/snapshot
     const seen404: string[] = [];
     globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       const req = input instanceof Request ? input : new Request(input, init);
@@ -522,16 +522,16 @@ describe("Wave 3 CLI & MCP Spine primary", () => {
     if (!err404Ctx.ok) {
       expect(err404Ctx.reason).toBe("snapshot_read_failed");
     }
-    expect(seen404).toContain("GET /v1/head");
+    expect(seen404).toContain("GET /v1/spine/head");
     expect(seen404.some((p) => p.includes("/v1/snapshot"))).toBe(false);
 
-    // 2. HTTP 500 on /v1/head -> returns snapshot_read_failed and NEVER calls /v1/snapshot
+    // 2. HTTP 500 on /v1/spine/head -> returns snapshot_read_failed and NEVER calls /v1/snapshot
     const seen500: string[] = [];
     globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       const req = input instanceof Request ? input : new Request(input, init);
       const url = new URL(req.url);
       seen500.push(`${req.method} ${url.pathname}${url.search}`);
-      if (url.pathname === "/v1/head") {
+      if (url.pathname === "/v1/spine/head") {
         return jsonResponse({ error: "internal_error", message: "sqlite busy" }, 500);
       }
       return jsonResponse({ error: "unexpected" }, 500);
@@ -588,7 +588,7 @@ describe("Wave 3 CLI & MCP Spine primary", () => {
     });
     expect(exactCompleted.state).toBe("completed");
     expect(exactCompleted.output).toBe("already finished");
-    expect(live.seenPaths).toEqual(["GET /v1/flight/flt-done"]);
+    expect(live.seenPaths).toEqual(["GET /v1/spine/flight/flt-done"]);
     expect(live.seenPaths.some((p) => p.includes("/changes/stream") || p.includes("/snapshot"))).toBe(false);
 
     // Non-exact wait reconciles against newer invocation peers via 1 list (still 0 SSE, 0 /v1/snapshot).
@@ -596,8 +596,8 @@ describe("Wave 3 CLI & MCP Spine primary", () => {
     const completed = await waitForScoutFlight(live.baseUrl, "flt-done", { timeoutSeconds: 2 });
     expect(completed.state).toBe("completed");
     expect(completed.output).toBe("already finished");
-    expect(live.seenPaths.filter((p) => p === "GET /v1/flight/flt-done").length).toBe(1);
-    expect(live.seenPaths.filter((p) => p.startsWith("GET /v1/flight?")).length).toBe(1);
+    expect(live.seenPaths.filter((p) => p === "GET /v1/spine/flight/flt-done").length).toBe(1);
+    expect(live.seenPaths.filter((p) => p.startsWith("GET /v1/spine/flight?")).length).toBe(1);
     expect(live.seenPaths.some((p) => p.includes("/changes/stream") || p.includes("/snapshot"))).toBe(false);
 
     live.seenPaths.length = 0;
@@ -609,7 +609,7 @@ describe("Wave 3 CLI & MCP Spine primary", () => {
     }
     expect(failureErr).toBeInstanceOf(ScoutFlightWaitError);
     expect((failureErr as ScoutFlightWaitError).kind).toBe("terminal_failure");
-    expect(live.seenPaths).toEqual(["GET /v1/flight/flt-fail"]);
+    expect(live.seenPaths).toEqual(["GET /v1/spine/flight/flt-fail"]);
   });
 
   test("waitForScoutFlight catches GET-to-SSE race transition using GET Scout-Seq header", async () => {
@@ -628,12 +628,12 @@ describe("Wave 3 CLI & MCP Spine primary", () => {
       },
     });
 
-    // Wrap fetch so the moment GET /v1/flight/flt-race finishes, we commit the
+    // Wrap fetch so the moment GET /v1/spine/flight/flt-race finishes, we commit the
     // completion BEFORE client.streamChanges opens — proving after=headSeq catches it!
     let committedRace = false;
     const raceFetch: SpineFetchLike = async (input, init) => {
       const response = await globalThis.fetch(input, init);
-      if (!committedRace && input.includes("/v1/flight/flt-race")) {
+      if (!committedRace && input.includes("/v1/spine/flight/flt-race")) {
         committedRace = true;
         live.kernel.writer.commit({
           op: "flight.put",
@@ -778,7 +778,7 @@ describe("Wave 3 CLI & MCP Spine primary", () => {
 
     const recoveryFetch: SpineFetchLike = async (input) => {
       const url = new URL(input);
-      if (url.pathname === "/v1/flight/flt-409") {
+      if (url.pathname === "/v1/spine/flight/flt-409") {
         getCount += 1;
         if (getCount === 1) {
           return jsonResponse(
@@ -810,7 +810,7 @@ describe("Wave 3 CLI & MCP Spine primary", () => {
           { "Scout-Seq": "2", "Scout-Store": "store_b:2" },
         );
       }
-      if (url.pathname === "/v1/flight") {
+      if (url.pathname === "/v1/spine/flight") {
         return jsonResponse(
           {
             items: [
@@ -829,7 +829,7 @@ describe("Wave 3 CLI & MCP Spine primary", () => {
           { "Scout-Seq": getCount <= 1 ? "10" : "2", "Scout-Store": getCount <= 1 ? "store_a:1" : "store_b:2" },
         );
       }
-      if (url.pathname === "/v1/changes/stream") {
+      if (url.pathname === "/v1/spine/changes/stream") {
         streamCount += 1;
         return jsonResponse(
           { error: "store_epoch_mismatch", message: "store restarted", actualStore: "store_b:2" },
@@ -855,7 +855,7 @@ describe("Wave 3 CLI & MCP Spine primary", () => {
 
     const persistent410Fetch: SpineFetchLike = async (input) => {
       const url = new URL(input);
-      if (url.pathname === "/v1/flight/flt-410") {
+      if (url.pathname === "/v1/spine/flight/flt-410") {
         return jsonResponse(
           {
             record: {
@@ -870,7 +870,7 @@ describe("Wave 3 CLI & MCP Spine primary", () => {
           { "Scout-Seq": "5", "Scout-Store": "store_c:1" },
         );
       }
-      if (url.pathname === "/v1/flight") {
+      if (url.pathname === "/v1/spine/flight") {
         return jsonResponse(
           {
             items: [
@@ -888,7 +888,7 @@ describe("Wave 3 CLI & MCP Spine primary", () => {
           { "Scout-Seq": "5", "Scout-Store": "store_c:1" },
         );
       }
-      if (url.pathname === "/v1/changes/stream") {
+      if (url.pathname === "/v1/spine/changes/stream") {
         persistent410Streams += 1;
         return jsonResponse(
           { error: "cursor_expired", message: "compacted", minSeq: 999 },
@@ -996,7 +996,7 @@ describe("Wave 3 CLI & MCP Spine primary", () => {
       baseUrl: "http://spine.test",
       fetch: async (input) => {
         const url = new URL(input);
-        if (url.pathname === "/v1/flight/flt-500-sse") {
+        if (url.pathname === "/v1/spine/flight/flt-500-sse") {
           return jsonResponse(
             {
               record: {
@@ -1011,7 +1011,7 @@ describe("Wave 3 CLI & MCP Spine primary", () => {
             { "Scout-Seq": "3", "Scout-Store": "store_1:1" },
           );
         }
-        if (url.pathname === "/v1/flight") {
+        if (url.pathname === "/v1/spine/flight") {
           return jsonResponse(
             {
               items: [
@@ -1057,8 +1057,8 @@ describe("Wave 3 CLI & MCP Spine primary", () => {
       baseUrl: "http://spine.test",
       fetch: async (input) => {
         const url = new URL(input);
-        if (url.pathname === "/v1/head") return headResponse();
-        if (url.pathname === "/v1/actor") {
+        if (url.pathname === "/v1/spine/head") return headResponse();
+        if (url.pathname === "/v1/spine/actor") {
           return jsonResponse(
             { items: [{ id: "a1", kind: "agent", displayName: "A1" }], hasMore: true, nextCursor: null },
             200,
@@ -1077,8 +1077,8 @@ describe("Wave 3 CLI & MCP Spine primary", () => {
       baseUrl: "http://spine.test",
       fetch: async (input) => {
         const url = new URL(input);
-        if (url.pathname === "/v1/head") return headResponse();
-        if (url.pathname === "/v1/actor") {
+        if (url.pathname === "/v1/spine/head") return headResponse();
+        if (url.pathname === "/v1/spine/actor") {
           return jsonResponse(
             { items: [{ id: "a1", kind: "agent", displayName: "A1" }], hasMore: true, nextCursor: "   " },
             200,
@@ -1098,8 +1098,8 @@ describe("Wave 3 CLI & MCP Spine primary", () => {
       baseUrl: "http://spine.test",
       fetch: async (input) => {
         const url = new URL(input);
-        if (url.pathname === "/v1/head") return headResponse();
-        if (url.pathname === "/v1/actor") {
+        if (url.pathname === "/v1/spine/head") return headResponse();
+        if (url.pathname === "/v1/spine/actor") {
           actorPage += 1;
           const nextCursor = actorPage === 1 ? "cur-1" : actorPage === 2 ? "cur-2" : "cur-1";
           return jsonResponse(
@@ -1122,8 +1122,8 @@ describe("Wave 3 CLI & MCP Spine primary", () => {
       baseUrl: "http://spine.test",
       fetch: async (input) => {
         const url = new URL(input);
-        if (url.pathname === "/v1/head") return headResponse();
-        if (url.pathname === "/v1/actor") {
+        if (url.pathname === "/v1/spine/head") return headResponse();
+        if (url.pathname === "/v1/spine/actor") {
           validPages += 1;
           if (validPages === 1) {
             return jsonResponse(
@@ -1198,17 +1198,17 @@ describe("Wave 3 CLI & MCP Spine primary", () => {
       expect((init as { unix?: string } | undefined)?.unix).toBeUndefined();
       remoteSeen.push(`${req.method} ${url.origin}${url.pathname}${url.search}`);
       if (url.pathname === "/health") return jsonResponse({ ok: true, nodeId: "remote-node", meshId: "mesh-r" });
-      if (url.pathname === "/v1/head") return jsonResponse({ nodeId: "remote-node", seq: 1, storeEpoch: "r:1" });
-      if (url.pathname === "/v1/nodes") {
+      if (url.pathname === "/v1/spine/head") return jsonResponse({ nodeId: "remote-node", seq: 1, storeEpoch: "r:1" });
+      if (url.pathname === "/v1/spine/nodes") {
         return jsonResponse({
           items: [{ id: "remote-node", meshId: "mesh-r", name: "remote", advertiseScope: "mesh", registeredAt: 1 }],
           hasMore: false,
         });
       }
-      if (url.pathname === "/v1/actor" || url.pathname === "/v1/endpoint") {
+      if (url.pathname === "/v1/spine/actor" || url.pathname === "/v1/spine/endpoint") {
         return jsonResponse({ items: [], hasMore: false });
       }
-      if (url.pathname === "/v1/flight/flt-remote") {
+      if (url.pathname === "/v1/spine/flight/flt-remote") {
         return jsonResponse({
           record: { id: "flt-remote", invocationId: "inv-remote", requesterId: "operator", targetAgentId: "agent-1", state: "completed", output: "remote-ok" },
         }, 200, { "Scout-Seq": "1", "Scout-Store": "r:1" });
@@ -1541,7 +1541,7 @@ describe("Wave 3 CLI & MCP Spine primary", () => {
     expect(Object.keys(spineAgents.snapshot.nodes)).toEqual([]);
     expect(Object.keys(spineAgents.snapshot.actors)).toEqual([]);
     expect(Object.keys(spineAgents.snapshot.endpoints)).toEqual([]);
-    expect(live.seenPaths.some((p) => p.includes("/v1/node"))).toBe(false);
+    expect(live.seenPaths.some((p) => p.includes("/v1/spine/node"))).toBe(false);
 
     // 3. conversations scope parity: 14/14 invocations (12 newest in conv-parity + inv_1 active + inv_2 in quiet conv-quiet)
     const spineConversations = await loadSpineScopedContext(client, "conversations", { baseUrl: live.baseUrl });
@@ -1578,13 +1578,13 @@ describe("Wave 3 CLI & MCP Spine primary", () => {
     isolateOpenScoutEnv();
     process.env.OPENSCOUT_SPINE_MODE = "primary";
 
-    // Case 1: Provenance-bearing 404 on GET /v1/message/msg-huge?hydrate=1 must fail closed (NOT ok with empty body!)
+    // Case 1: Provenance-bearing 404 on GET /v1/spine/message/msg-huge?hydrate=1 must fail closed (NOT ok with empty body!)
     const nodeId1 = "node_fail_hydrate";
     const liveHydrate = startLiveSpineServer({
       nodeId: nodeId1,
       mountMode: "primary",
       extraHandler: (_req, url) => {
-        if (url.pathname === "/v1/message/msg-huge" && url.searchParams.get("hydrate") === "1") {
+        if (url.pathname === "/v1/spine/message/msg-huge" && url.searchParams.get("hydrate") === "1") {
           return jsonResponse(
             { error: "not_found", message: "message/msg-huge not found." },
             404,
@@ -1620,13 +1620,13 @@ describe("Wave 3 CLI & MCP Spine primary", () => {
     }
     expect(liveHydrate.seenPaths.some((p) => p.includes("/v1/snapshot"))).toBe(false);
 
-    // Case 2: Provenance-bearing 404 on GET /v1/invocation/inv_1 during active-flight backfill must fail closed (NOT silently drop running flight!)
+    // Case 2: Provenance-bearing 404 on GET /v1/spine/invocation/inv_1 during active-flight backfill must fail closed (NOT silently drop running flight!)
     const nodeId2 = "node_fail_backfill";
     const liveBackfill = startLiveSpineServer({
       nodeId: nodeId2,
       mountMode: "primary",
       extraHandler: (_req, url) => {
-        if (url.pathname === "/v1/invocation/inv_1") {
+        if (url.pathname === "/v1/spine/invocation/inv_1") {
           return jsonResponse(
             { error: "not_found", message: "invocation/inv_1 not found." },
             404,
@@ -1687,14 +1687,14 @@ describe("Wave 3 CLI & MCP Spine primary", () => {
     globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       const req = input instanceof Request ? input : new Request(input, init);
       const url = new URL(req.url);
-      if (url.pathname === "/v1/head") {
+      if (url.pathname === "/v1/spine/head") {
         return jsonResponse(
           { nodeId: "node-1", storeId: "store_1", storeEpoch: 1, seq: 1, minSeq: 0, schemaVersion: 1 },
           200,
           { "Scout-Seq": "1", "Scout-Store": "store_1:1" },
         );
       }
-      if (url.pathname === "/v1/actor") {
+      if (url.pathname === "/v1/spine/actor") {
         return jsonResponse(
           { items: [{ id: "a1", kind: "agent", displayName: "A1" }], hasMore: true, nextCursor: null },
           200,
@@ -1860,7 +1860,7 @@ describe("Wave 3 CLI & MCP Spine primary", () => {
     isolateOpenScoutEnv();
 
     for (const mode of ["primary"] as const) {
-      const prefix = "/v1";
+      const prefix = "/v1/spine";
       process.env.OPENSCOUT_SPINE_MODE = mode;
 
       // Case 1: HTTP 200 on /message/msg-huge?hydrate=1 returning wrong record id "quiet" -> MUST reject!
@@ -2680,7 +2680,7 @@ describe("Wave 3 CLI & MCP Spine primary", () => {
     for (const mode of ["primary"] as const) {
       for (const useStream of [true, false]) {
         const nodeId = `node_r9b1_${mode}_${useStream ? "sse" : "poll"}`;
-        const prefix = mode === "primary" ? "/v1" : "/spine/v1";
+        const prefix = "/v1/spine";
         let initialGetDone = false;
         let listCount = 0;
         const legacyCalls: string[] = [];
@@ -2770,7 +2770,7 @@ describe("Wave 3 CLI & MCP Spine primary", () => {
 
     for (const mode of ["primary"] as const) {
       for (const useStream of [true, false]) {
-        const prefix = mode === "primary" ? "/v1" : "/spine/v1";
+        const prefix = "/v1/spine";
 
         // Case 1: Initial GET returns flight-home gen 2 running -> right before list, commit gen 1 completed "STALE", then gen 2 completed "peer finished".
         {
@@ -2982,7 +2982,7 @@ describe("Wave 3 CLI & MCP Spine primary", () => {
     for (const mode of ["primary"] as const) {
       for (const useStream of [true, false]) {
         const nodeId = `node_r9b3_${mode}_${useStream ? "sse" : "poll"}`;
-        const prefix = mode === "primary" ? "/v1" : "/spine/v1";
+        const prefix = "/v1/spine";
         let listCalls = 0;
         const legacyCalls: string[] = [];
         const timers: ReturnType<typeof setTimeout>[] = [];
@@ -3084,7 +3084,7 @@ describe("Wave 3 CLI & MCP Spine primary", () => {
 
     for (const mode of ["primary"] as const) {
       for (const useStream of [true, false]) {
-        const prefix = mode === "primary" ? "/v1" : "/spine/v1";
+        const prefix = "/v1/spine";
 
         // Reproduction A: initial unresolved gen 2 superseded by absent flight-home -> same-ID gen 1 STALE ignored -> gen 2 completion resolves.
         {
@@ -3305,7 +3305,7 @@ describe("Wave 3 CLI & MCP Spine primary", () => {
 
     for (const mode of ["primary"] as const) {
       for (const useStream of [true, false]) {
-        const prefix = mode === "primary" ? "/v1" : "/spine/v1";
+        const prefix = "/v1/spine";
 
         // Case 1: Pre-committed terminal flight-local (gen 1, STALE) + terminal flight-home (gen 2, DONE2).
         {
@@ -3482,7 +3482,7 @@ describe("Wave 3 CLI & MCP Spine primary", () => {
 
     for (const mode of ["primary"] as const) {
       for (const useStream of [true, false]) {
-        const prefix = mode === "primary" ? "/v1" : "/spine/v1";
+        const prefix = "/v1/spine";
         const nodeId = `node_r11b1_${mode}_${useStream ? "sse" : "poll"}`;
         const live = startLiveSpineServer({ nodeId, mountMode: mode });
         live.kernel.writer.commitBatch([
@@ -3576,7 +3576,7 @@ describe("Wave 3 CLI & MCP Spine primary", () => {
     for (const mode of ["primary"] as const) {
       for (const useStream of [true, false]) {
         for (const overwriteState of ["running", "completed"] as const) {
-          const prefix = mode === "primary" ? "/v1" : "/spine/v1";
+          const prefix = "/v1/spine";
           const nodeId = `node_r11b2_${mode}_${useStream ? "sse" : "poll"}_${overwriteState}`;
           let overwroteBeforeList = false;
           const timers: ReturnType<typeof setTimeout>[] = [];
@@ -3683,7 +3683,7 @@ describe("Wave 3 CLI & MCP Spine primary", () => {
 
     for (const mode of ["primary"] as const) {
       for (const useStream of [true, false]) {
-        const prefix = mode === "primary" ? "/v1" : "/spine/v1";
+        const prefix = "/v1/spine";
         const nodeId = `node_r11b3_${mode}_${useStream ? "sse" : "poll"}`;
         let listCalls = 0;
 
@@ -3940,7 +3940,7 @@ describe("Wave 3 CLI & MCP Spine primary", () => {
 
     for (const mode of ["primary"] as const) {
       for (const useStream of [true, false]) {
-        const prefix = mode === "primary" ? "/v1" : "/spine/v1";
+        const prefix = "/v1/spine";
         const nodeId = `node_r12b3_${mode}_${useStream ? "sse" : "poll"}`;
         let driftedBeforeList = false;
 
@@ -4022,7 +4022,7 @@ describe("Wave 3 CLI & MCP Spine primary", () => {
 
       // SSE recovery check: if a real inv-task peer later commits after flight-local drifted to inv-other, resolve it cleanly!
       {
-        const prefix = mode === "primary" ? "/v1" : "/spine/v1";
+        const prefix = "/v1/spine";
         const nodeId = `node_r12b3_rec_${mode}`;
         let driftedBeforeList = false;
         const timers: ReturnType<typeof setTimeout>[] = [];
@@ -4353,7 +4353,7 @@ describe("Wave 3 CLI & MCP Spine primary", () => {
 
     for (const mode of ["primary"] as const) {
       for (const useStream of [true, false]) {
-        const prefix = mode === "primary" ? "/v1" : "/spine/v1";
+        const prefix = "/v1/spine";
         const nodeId = `node_r13b3_${mode}_${useStream ? "sse" : "poll"}`;
         const live = startLiveSpineServer({ nodeId, mountMode: mode });
 
@@ -4581,7 +4581,7 @@ describe("Wave 3 CLI & MCP Spine primary", () => {
 
     for (const mode of ["primary"] as const) {
       for (const useStream of [true, false]) {
-        const prefix = mode === "primary" ? "/v1" : "/spine/v1";
+        const prefix = "/v1/spine";
         const nodeId = `node_r14b2_${mode}_${useStream ? "sse" : "poll"}`;
         let rewroteBeforeList = false;
 
@@ -4697,7 +4697,7 @@ describe("Wave 3 CLI & MCP Spine primary", () => {
 
     for (const mode of ["primary"] as const) {
       for (const useStream of [true, false]) {
-        const prefix = mode === "primary" ? "/v1" : "/spine/v1";
+        const prefix = "/v1/spine";
 
         // Repro A: page 1 has running flight-zz-home, DONE1 commits between page 1 and page 2 -> resolves DONE1 cleanly (never misses update on SSE)!
         {
@@ -4878,7 +4878,7 @@ describe("Wave 3 CLI & MCP Spine primary", () => {
     isolateOpenScoutEnv();
 
     for (const mode of ["primary"] as const) {
-      const prefix = mode === "primary" ? "/v1" : "/spine/v1";
+      const prefix = "/v1/spine";
 
       for (const useStream of [true, false]) {
         // Repro A (early): commit DONE2 on attempt 1 + 4 unrelated writes on attempts 2..5, then stop -> resolves DONE2!
@@ -5190,7 +5190,7 @@ describe("Wave 3 CLI & MCP Spine primary", () => {
 
     for (const mode of ["primary"] as const) {
       for (const useStream of [true, false]) {
-        const prefix = mode === "primary" ? "/v1" : "/spine/v1";
+        const prefix = "/v1/spine";
         const nodeId = `node_r15b2_${mode}_${useStream ? "sse" : "poll"}`;
         let upgradedBeforeList = false;
 
@@ -5286,7 +5286,7 @@ describe("Wave 3 CLI & MCP Spine primary", () => {
 
     for (const mode of ["primary"] as const) {
       for (const useStream of [true, false]) {
-        const prefix = mode === "primary" ? "/v1" : "/spine/v1";
+        const prefix = "/v1/spine";
         const nodeId = `node_r16b1_${mode}_${useStream ? "sse" : "poll"}`;
         let upgradedBeforeList = false;
 
@@ -5797,7 +5797,7 @@ describe("Wave 3 CLI & MCP Spine primary", () => {
       const ctx = await loadSpineScopedContext(client, scope, { messageLimit: 0 });
       expect(Object.keys(ctx.snapshot.conversations)).toHaveLength(17);
       expect(Object.keys(ctx.snapshot.messages)).toHaveLength(0);
-      expect(live.seenPaths.some((p) => p.includes("/v1/message"))).toBe(false);
+      expect(live.seenPaths.some((p) => p.includes("/v1/spine/message"))).toBe(false);
     }
   });
 });

@@ -43,7 +43,7 @@ function startLiveSpineHarness(nodeId = "node_e2e_1"): LiveSpineHarness {
 
   const dispatch = async (req: Request): Promise<Response> => {
     const url = new URL(req.url, "http://localhost");
-    if (url.pathname === "/v1/changes/stream") {
+    if (url.pathname === "/v1/spine/changes/stream") {
       const ac = new AbortController();
       const onCallerAbort = () => ac.abort();
       req.signal.addEventListener("abort", onCallerAbort, { once: true });
@@ -130,7 +130,7 @@ describe("Real @openscout/client <-> live Wave 1 spine/ end-to-end (HTTP + UDS)"
     const hUds = await udsClient.head();
     expect(hHttp.head.nodeId).toBe("node_e2e_wire");
     expect(hHttp.head.seq).toBe(0);
-    expect(hHttp.head.schema).toBe(1);
+    expect(hHttp.head.schema).toBe(2);
     expect(hHttp.meta.store).toMatch(/^store_.+:1$/);
     expect(hUds.head).toEqual(hHttp.head);
     expect(hUds.meta).toEqual(hHttp.meta);

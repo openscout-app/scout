@@ -16,6 +16,28 @@ describe("Spine downgrade fence (G1)", () => {
     expect(BENCH_SCHEMA_VERSION).toBe(SPINE_SCHEMA_VERSION);
   });
 
+  test("upgrades v1 in place without replacing store identity or peer cursor", () => {
+    const dir = mkdtempSync(join(tmpdir(), "spine-migrate-"));
+    try {
+      const dbPath = join(dir, "spine.sqlite");
+      const db = new Database(dbPath);
+      db.exec(`CREATE TABLE store_meta(singleton INTEGER PRIMARY KEY, node_id TEXT, store_id TEXT,
+        store_epoch INTEGER, schema_version INTEGER, min_retained_seq INTEGER);
+        INSERT INTO store_meta VALUES(1,'n','old',4,1,0);
+        CREATE TABLE peer_cursor(peer_node_id TEXT PRIMARY KEY,store_id TEXT,store_epoch INTEGER,
+          seq INTEGER,sync_gen INTEGER,synced INTEGER,resyncs INTEGER,updated_at INTEGER,opaque_cursor TEXT);
+        INSERT INTO peer_cursor VALUES('p','s',1,73,2,1,0,0,'unscoped');`);
+      db.close();
+      const k = openSpineKernel({ dbPath });
+      try {
+        expect(k.reader.head()).toMatchObject({ storeId: "old", storeEpoch: 4, schemaVersion: 2 });
+        expect(new SpinePeerMirror(k.writer).readCursor("p")).toMatchObject({ seq: 73, replicatedSetHash: null });
+        expect(k.reader.list("work").items).toEqual([]);
+        expect(k.writer.db.query("SELECT 1 FROM pragma_table_info('peer_cursor') WHERE name='opaque_cursor'").all()).toEqual([]);
+      } finally { k.close(); }
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
   test("preflight rejects newer schema_version before WAL pragma or DDL mutates disk", () => {
     const dir = mkdtempSync(join(tmpdir(), "spine-fence-"));
     try {
@@ -215,17 +237,24 @@ describe("Peer mirror authority, revocation fencing, and set negotiation (G5)", 
       links.stop();
 
       // 2. Monotonic syncGen across forgetPeer/re-enrollment blocks stale store/gen writes & finishes.
-      const gOld = mirror.beginSnapshot("P", storeOld);
+      const gOld = mirror.beginSnapshot("P", storeOld, { enrollmentToken: mirror.enrollmentToken("P"), previous: mirror.readCursor("P") })!;
       mirror.forgetPeer("P");
-      const gFresh = mirror.beginSnapshot("P", storeNew);
+      expect(mirror.beginSnapshot("P", storeOld, { enrollmentToken: 0, previous: null })).toBeNull();
+      expect(mirror.readCursor("P")).toBeNull();
+      const gFresh = mirror.beginSnapshot("P", storeNew, { enrollmentToken: mirror.enrollmentToken("P"), previous: mirror.readCursor("P") })!;
       expect(gFresh).toBeGreaterThan(gOld);
-      mirror.finishSnapshot("P", storeNew, 8, gFresh);
-      mirror.applyEntries("P", storeNew, [entry(9, "m-new")], { cursorSeq: 9, syncGen: gFresh });
+      mirror.finishSnapshot("P", storeNew, 8, { enrollmentToken: mirror.enrollmentToken("P"), syncGen: gFresh });
+      mirror.applyEntries("P", storeNew, [entry(9, "m-new")], { enrollmentToken: mirror.enrollmentToken("P"), cursorSeq: 9, syncGen: gFresh });
+
+      const fresh = { enrollmentToken: mirror.enrollmentToken("P"), syncGen: gFresh };
+      mirror.advanceCursor("P", storeNew, 999, { ...fresh, enrollmentToken: 0 });
+      mirror.finishSnapshot("P", storeNew, 1, fresh);
+      expect(mirror.readCursor("P")?.seq).toBe(9);
 
       // Stale snapshot write and finish from gOld must be rejected without touching rows or cursor.
-      const staleApply = mirror.applyEntries("P", storeOld, [entry(1, "m-old")], { snapshot: true, syncGen: gOld });
+      const staleApply = mirror.applyEntries("P", storeOld, [entry(1, "m-old")], { enrollmentToken: 0, snapshot: true, syncGen: gOld });
       expect(staleApply.applied).toBe(0);
-      mirror.finishSnapshot("P", storeOld, 1, gOld);
+      mirror.finishSnapshot("P", storeOld, 1, { enrollmentToken: mirror.enrollmentToken("P"), syncGen: gOld });
       expect(mirror.readCursor("P")?.storeId).toBe("new-store");
       expect(mirror.readCursor("P")?.seq).toBe(9);
       expect(mirror.list().map((r) => r.id)).toEqual(["m-new"]);
@@ -239,8 +268,8 @@ describe("Peer mirror authority, revocation fencing, and set negotiation (G5)", 
     try {
       const mirror = new SpinePeerMirror(k.writer);
       const store = { storeId: "S", storeEpoch: 1 };
-      const g = mirror.beginSnapshot("P", store);
-      mirror.finishSnapshot("P", store, 42, g);
+      const g = mirror.beginSnapshot("P", store, { enrollmentToken: mirror.enrollmentToken("P"), previous: mirror.readCursor("P") })!;
+      mirror.finishSnapshot("P", store, 42, { enrollmentToken: mirror.enrollmentToken("P"), syncGen: g });
       expect(mirror.readCursor("P")?.replicatedSetHash).toBe(PEER_REPLICATED_SET_HASH);
 
       // Simulate legacy v1 cursor with NULL replicated_set_hash.
@@ -265,8 +294,8 @@ describe("Peer mirror authority, revocation fencing, and set negotiation (G5)", 
       const res = mirror.applyEntries(
         "P",
         store,
-        [{ seq: 43, ts: 2000, coll: "decision", id: "dec-1", rev: 1, op: "put", record: { id: "dec-1" } }],
-        { cursorSeq: 43, syncGen: g },
+        [{ seq: 43, ts: 2000, coll: "grant", id: "dec-1", rev: 1, op: "put", record: { id: "dec-1" } }],
+        { enrollmentToken: mirror.enrollmentToken("P"), cursorSeq: 43, syncGen: g },
       );
       expect(res.ignored).toBe(1);
       expect(res.incompatible).toBe(true);
@@ -284,9 +313,9 @@ describe("Peer mirror authority, revocation fencing, and set negotiation (G5)", 
       const mirror = new SpinePeerMirror(k.writer);
       let cancelled = false;
       const frames: Array<[string, unknown]> = [
-        ["snapshot", { seq: 42, coll: "decision", id: "d", rev: 1, op: "put", ts: 1, record: { id: "d" } }],
+        ["snapshot", { seq: 42, coll: "grant", id: "d", rev: 1, op: "put", ts: 1, record: { id: "d" } }],
         ["snapshot-end", { seq: 42 }],
-        ["change", { seq: 43, coll: "decision", id: "d", rev: 1, op: "put", ts: 2, record: { id: "d" } }],
+        ["change", { seq: 43, coll: "grant", id: "d", rev: 1, op: "put", ts: 2, record: { id: "d" } }],
         ["cursor", { seq: 44 }],
       ];
       const payload = frames
@@ -303,7 +332,7 @@ describe("Peer mirror authority, revocation fencing, and set negotiation (G5)", 
       const links = createMeshPeerLinks({
         mirror,
         listPeers: () => [{ nodeId: "P", keyId: "k1", brokerUrl: "http://peer.invalid" }],
-        peerFetch: async () => new Response(body, { headers: { "scout-store": "S:1" } }),
+        peerFetch: async () => new Response(body, { headers: { "scout-store": "S:1", "scout-replicated-set": PEER_REPLICATED_SET_HASH } }),
       });
 
       await Bun.sleep(40);

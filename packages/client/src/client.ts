@@ -12,7 +12,7 @@ const DEFAULT_CMD_RETRY: Required<SpineCommandRetryOptions> = {
   maxAttempts: 3, initialDelayMs: 50, maxDelayMs: 1_000, backoffFactor: 2,
 };
 
-/** Generates an RFC 9562 UUIDv7 string for `POST /v1/commands` `idem` keys. */
+/** Generates an RFC 9562 UUIDv7 string for `POST /v1/spine/commands` `idem` keys. */
 export function createIdempotencyKey(): string {
   const bytes = new Uint8Array(16);
   crypto.getRandomValues(bytes);
@@ -308,27 +308,27 @@ export class SpineClient {
     this.commandRetry = { ...DEFAULT_CMD_RETRY, ...config.commandRetry };
   }
 
-  /** R1: `GET /v1/head` */
+  /** R1: `GET /v1/spine/head` */
   async head(options?: SpineRequestOptions): Promise<SpineHeadResponse> {
-    const { data, meta } = await this.transport.requestJson<Record<string, unknown>>("GET", "/v1/head", {
+    const { data, meta } = await this.transport.requestJson<Record<string, unknown>>("GET", "/v1/spine/head", {
       request: options, validateRaw: assertSafeRawJsonSeq,
     });
     const rawSeq = data.seq;
     let seq: number;
     if (rawSeq !== undefined) {
       if (typeof rawSeq !== "number" || !Number.isSafeInteger(rawSeq) || rawSeq < 0) {
-        throw new SpineTransportError(`Invalid spine /v1/head seq: ${String(rawSeq)}`, { meta, retryable: false });
+        throw new SpineTransportError(`Invalid spine /v1/spine/head seq: ${String(rawSeq)}`, { meta, retryable: false });
       }
       if (meta.seq !== null && meta.seq !== rawSeq) {
-        throw new SpineTransportError(`Contradictory /v1/head seq: header ${meta.seq} !== body ${rawSeq}`, { meta, retryable: false });
+        throw new SpineTransportError(`Contradictory /v1/spine/head seq: header ${meta.seq} !== body ${rawSeq}`, { meta, retryable: false });
       }
       seq = rawSeq;
     } else if (meta.seq !== null) {
       seq = meta.seq;
     } else {
-      throw new SpineTransportError("Spine /v1/head response is missing a valid seq", { meta, retryable: false });
+      throw new SpineTransportError("Spine /v1/spine/head response is missing a valid seq", { meta, retryable: false });
     }
-    const { storeId, storeEpoch } = resolveStoreProvenance(data, meta.store, meta, "/v1/head");
+    const { storeId, storeEpoch } = resolveStoreProvenance(data, meta.store, meta, "/v1/spine/head");
     const head: SpineHead = {
       nodeId: String(data.nodeId ?? ""), storeId, storeEpoch, seq,
       minSeq: typeof data.minSeq === "number" && Number.isSafeInteger(data.minSeq) && data.minSeq >= 0 ? data.minSeq : 0,
@@ -341,7 +341,7 @@ export class SpineClient {
     return { head, meta };
   }
 
-  /** R2: `GET /v1/<collection>?<indexed-filter>&before=&limit=` (`node` list routes to `/v1/nodes`) */
+  /** R2: `GET /v1/spine/<collection>?<indexed-filter>&before=&limit=` (`node` list routes to `/v1/spine/nodes`) */
   async list<T = unknown>(collection: SpineCollection, params: SpineListParams = {}, options?: SpineRequestOptions): Promise<SpineListResponse<T>> {
     const query = new URLSearchParams();
     if (params.filter) for (const [k, v] of Object.entries(params.filter)) if (v !== undefined && v !== null) query.set(k, String(v));
@@ -350,7 +350,7 @@ export class SpineClient {
     const qs = query.toString();
     const listSegment = collection === "node" ? "nodes" : collection;
     const { data, meta } = await this.transport.requestJson<Record<string, unknown>>(
-      "GET", `/v1/${encodeURIComponent(listSegment)}${qs ? `?${qs}` : ""}`,
+      "GET", `/v1/spine/${encodeURIComponent(listSegment)}${qs ? `?${qs}` : ""}`,
       { request: options, context: { collection, expectIndexedFilter: true } },
     );
     const items = Array.isArray(data.items) ? (data.items as T[]) : Array.isArray(data) ? (data as T[]) : [];
@@ -359,22 +359,22 @@ export class SpineClient {
     return { items, nextBefore, hasMore: typeof data.hasMore === "boolean" ? data.hasMore : nextBefore !== undefined, meta };
   }
 
-  /** R3: `GET /v1/<collection>/<id>` */
+  /** R3: `GET /v1/spine/<collection>/<id>` */
   async get<T = unknown>(collection: SpineCollection, id: string, options?: SpineGetOptions): Promise<SpineGetResponse<T>> {
     const suffix = options?.hydrate ? "?hydrate=1" : "";
     const { data, meta } = await this.transport.requestJson<unknown>(
-      "GET", `/v1/${encodeURIComponent(collection)}/${encodeURIComponent(id)}${suffix}`, { request: options, context: { collection } },
+      "GET", `/v1/spine/${encodeURIComponent(collection)}/${encodeURIComponent(id)}${suffix}`, { request: options, context: { collection } },
     );
     const record = data && typeof data === "object" && !Array.isArray(data) && "record" in data ? (data as { record: T }).record : (data as T);
     return { record, meta };
   }
 
-  /** R4: `GET /v1/changes?after=<seq>&limit=` */
+  /** R4: `GET /v1/spine/changes?after=<seq>&limit=` */
   async changes<T = unknown>(params: SpineChangesParams, options?: SpineRequestOptions): Promise<SpineChangesResponse<T>> {
     const query = new URLSearchParams({ after: String(params.after) });
     if (params.limit !== undefined) query.set("limit", String(params.limit));
     const headers = params.storeEpoch ? { ...options?.headers, "Scout-Store": params.storeEpoch } : options?.headers;
-    const { data, meta } = await this.transport.requestJson<Record<string, unknown>>("GET", `/v1/changes?${query.toString()}`, {
+    const { data, meta } = await this.transport.requestJson<Record<string, unknown>>("GET", `/v1/spine/changes?${query.toString()}`, {
       request: { ...options, headers }, context: { after: params.after, expectedStore: params.storeEpoch },
     });
     assertStoreEpoch(params.storeEpoch, meta.store, params.after, meta);
@@ -392,7 +392,7 @@ export class SpineClient {
     return { changes, nextAfter, hasMore: Boolean(data.hasMore), meta };
   }
 
-  /** R5: `GET /v1/changes/stream?after=<seq>` with `Last-Event-ID` reconnect and `410`/`409` surfacing. */
+  /** R5: `GET /v1/spine/changes/stream?after=<seq>` with `Last-Event-ID` reconnect and `410`/`409` surfacing. */
   async *streamChanges<T = unknown>(params: SpineStreamChangesParams): AsyncIterable<SpineChangeEvent<T>> {
     const reconnect = params.reconnect ?? true;
     const initialRetryMs = params.initialRetryMs ?? 100;
@@ -407,7 +407,7 @@ export class SpineClient {
       if (currentStore) headers["Scout-Store"] = currentStore;
       let cleanup: (() => void) | undefined, bodyToCancel: ReadableStream<Uint8Array> | null = null, reconnectError: Error | undefined;
       try {
-        const stream = await this.transport.openStream(`/v1/changes/stream?after=${encodeURIComponent(String(cursorSeq))}`, {
+        const stream = await this.transport.openStream(`/v1/spine/changes/stream?after=${encodeURIComponent(String(cursorSeq))}`, {
           request: { signal: params.signal, headers }, context: { after: cursorSeq, expectedStore: currentStore },
         });
         cleanup = stream.cleanup;
@@ -468,12 +468,12 @@ export class SpineClient {
     }
   }
 
-  /** W1: `POST /v1/commands` with mandatory `idem` and safe retry on transient network/5xx failure. */
+  /** W1: `POST /v1/spine/commands` with mandatory `idem` and safe retry on transient network/5xx failure. */
   async command<TResult = unknown, TPayload = unknown>(
     input: SpineCommandInput<TPayload>, options?: SpineCommandOptions,
   ): Promise<SpineCommandResponse<TResult>> {
     const idem = input.idem?.trim();
-    if (!idem) throw new SpineTransportError("POST /v1/commands requires a non-empty idempotency key (idem)");
+    if (!idem) throw new SpineTransportError("POST /v1/spine/commands requires a non-empty idempotency key (idem)");
     // Serialize once before retrying so local JSON errors fail fast and caller mutations cannot alter wire bytes.
     const rawBody = serializeJsonBody({
       operation: input.operation, payload: input.payload, idem,
@@ -486,7 +486,7 @@ export class SpineClient {
     let lastError: unknown;
     for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
       try {
-        const { data, meta } = await this.transport.requestJson<Record<string, unknown>>("POST", "/v1/commands", {
+        const { data, meta } = await this.transport.requestJson<Record<string, unknown>>("POST", "/v1/spine/commands", {
           rawBody, request: { ...options, headers },
         });
         return {

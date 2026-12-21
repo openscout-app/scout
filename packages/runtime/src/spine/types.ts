@@ -1,4 +1,4 @@
-export const SPINE_SCHEMA_VERSION = 1;
+export const SPINE_SCHEMA_VERSION = 2;
 export const SPINE_INLINE_BODY_LIMIT_BYTES = 64 * 1024;
 export const SPINE_DEFAULT_PAGE_BYTES = 128 * 1024;
 export const SPINE_MAX_PAGE_BYTES = 256 * 1024;
@@ -6,7 +6,7 @@ export const SPINE_DEFAULT_LIMIT = 100;
 export const SPINE_MAX_LIMIT = 500;
 export const SPINE_DEFAULT_PREVIEW_CHARS = 240;
 
-export const SPINE_COLLECTIONS = [
+export const SPINE_V1_COLLECTIONS = [
   "node",
   "actor",
   "endpoint",
@@ -22,6 +22,8 @@ export const SPINE_COLLECTIONS = [
   "quota_observation",
 ] as const;
 
+export const SPINE_COLLECTIONS = [...SPINE_V1_COLLECTIONS, "work", "work_event"] as const;
+
 export type SpineCollection = (typeof SPINE_COLLECTIONS)[number];
 
 // Canonical singular Spine collection names plus `nodes` for node list queries.
@@ -30,6 +32,8 @@ export type SpineCollection = (typeof SPINE_COLLECTIONS)[number];
 // `/v1/conversations`, `/v1/deliveries`, `/v1/decisions`, `/v1/invocations`)
 // stay non-colliding with zero header shims.
 const COLLECTION_ALIASES: Record<string, SpineCollection> = {
+  work: "work",
+  work_event: "work_event",
   node: "node",
   nodes: "node",
   actor: "actor",
@@ -47,7 +51,7 @@ const COLLECTION_ALIASES: Record<string, SpineCollection> = {
 };
 
 export function resolveSpineCollection(raw: string): SpineCollection | null {
-  return COLLECTION_ALIASES[raw] ?? null;
+  return Object.hasOwn(COLLECTION_ALIASES, raw) ? COLLECTION_ALIASES[raw]! : null;
 }
 
 export type SpineLogOp = "put" | "del";

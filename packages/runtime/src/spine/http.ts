@@ -3,6 +3,7 @@ import type { SpineReaderPool } from "./reader.js";
 import { openSpineChangeStream, parseStreamCursor } from "./stream.js";
 import {
   resolveSpineCollection,
+  SPINE_V1_COLLECTIONS,
   SpineError,
   type SpineCommand,
   type SpineHead,
@@ -123,7 +124,8 @@ export function createSpineHttpHandler(deps: SpineHttpDeps): (request: Request) 
   return async (request: Request): Promise<Response> => {
     const url = new URL(request.url, "http://localhost");
     const method = request.method.toUpperCase();
-    const pathname = url.pathname.replace(/\/+$/, "") || "/";
+    const { path, allowV2 } = spineMount(url.pathname);
+    const pathname = path.replace(/\/+$/, "") || "/";
 
     try {
       // 1. GET /v1/head
@@ -144,7 +146,7 @@ export function createSpineHttpHandler(deps: SpineHttpDeps): (request: Request) 
 
         const result = deps.reader.changes({ after, limit, maxBytes, storeEpoch, storeId });
         return jsonResponse(200, {
-          changes: result.changes,
+          changes: allowV2 ? result.changes : result.changes.filter(entry => SPINE_V1_COLLECTIONS.some(c => c === entry.coll)),
           lastSeq: result.lastSeq,
           hasMore: result.hasMore,
           head: result.head,
@@ -181,6 +183,7 @@ export function createSpineHttpHandler(deps: SpineHttpDeps): (request: Request) 
           storeEpoch,
           storeId,
           batchLimit,
+          filter: allowV2 ? undefined : entry => SPINE_V1_COLLECTIONS.some(c => c === entry.coll) ? entry : null,
           heartbeatMs: deps.heartbeatMs,
           maxPendingFrames: deps.maxPendingFrames,
           signal: request.signal,
@@ -224,7 +227,7 @@ export function createSpineHttpHandler(deps: SpineHttpDeps): (request: Request) 
           const collection = (segments.length === 1 && collectionSegment === "node")
             ? null
             : resolveSpineCollection(collectionSegment);
-          if (collection) {
+          if (collection && (allowV2 || SPINE_V1_COLLECTIONS.some(c => c === collection))) {
             if (segments.length === 2) {
               const id = decodePathSegment(segments[1]!);
               const hydrateBlob = url.searchParams.get("hydrate") === "1"
@@ -343,7 +346,12 @@ function normalizeIncomingCommand(raw: unknown): SpineCommand {
   return base as unknown as SpineCommand;
 }
 
-export function isSpineRoutePath(pathname: string): boolean {
+function spineMount(path: string) {
+  const allowV2 = path.startsWith("/v1/spine/");
+  return { allowV2, path: allowV2 ? "/v1/" + path.slice("/v1/spine/".length) : path };
+}
+
+export function isSpineRoutePath(pathname: string, allowV2 = false): boolean {
   const clean = pathname.replace(/\/+$/, "") || "/";
   if (clean === "/v1/head" || clean === "/v1/changes" || clean === "/v1/changes/stream" || clean === "/v1/commands") {
     return true;
@@ -355,7 +363,8 @@ export function isSpineRoutePath(pathname: string): boolean {
     const first = decodeURIComponent(segments[0]!);
     // Reserve bare `/v1/node` for the public signed node card in broker-http-router.ts.
     if (segments.length === 1 && first === "node") return false;
-    return resolveSpineCollection(first) !== null;
+    const collection = resolveSpineCollection(first);
+    return collection !== null && (allowV2 || SPINE_V1_COLLECTIONS.some(c => c === collection));
   } catch {
     return true;
   }
@@ -428,7 +437,8 @@ export async function handleSpineNodeRequest(
 ): Promise<boolean> {
   const rawUrl = req.url ?? "/";
   const url = new URL(rawUrl, "http://localhost");
-  if (!isSpineRoutePath(url.pathname)) {
+  const { path, allowV2 } = spineMount(url.pathname);
+  if (!isSpineRoutePath(path, allowV2)) {
     return false;
   }
 

@@ -80,6 +80,7 @@ async function servePeer(
         url,
         request.method ?? "GET",
         {
+          mirror: new SpinePeerMirror(ref.current.writer),
           changes: {
             reader: ref.current.reader,
             subscribeHead: (listener) => ref.current.writer.subscribeHead(listener),
@@ -275,6 +276,32 @@ describe("mesh peer links", () => {
     expect(opened).toBe(1);
   });
 
+  test("local mirror SSE resumes a visibility sweep without importing peer data", async () => {
+    const a = makeKernel(A);
+    const b = makeKernel(B);
+    seed(a);
+    post(a, "m-hidden");
+    const mirror = new SpinePeerMirror(b.writer);
+    const links = link(await servePeer(a), mirror);
+    await until(() => links.status()[0]?.synced && messageIds(mirror).length === 1);
+    const local = await servePeer(b);
+    const url = local.url + "/v1/mesh/peer-mirror/stream";
+    const seq = b.writer.db.query<{ seq: number }>("SELECT MAX(mirror_seq) AS seq FROM peer_mirror_log").get()!.seq;
+    a.writer.commit({
+      op: "conversation.put", idem: `hide-${++idem}`,
+      record: { id: "c-fleet", kind: "channel", title: "fleet", visibility: "private", shareMode: "local", authorityNodeId: A },
+    });
+    await until(() => links.status()[0]?.synced && !messageIds(mirror).length);
+    const response = await fetch(url, { headers: { "Last-Event-ID": String(seq) } });
+    expect(response.status).toBe(200);
+    const reader = response.body!.getReader();
+    const first = new TextDecoder().decode((await reader.read()).value);
+    expect(first).toContain('"op":"del"');
+    expect(first).not.toContain("snapshot");
+    await reader.cancel();
+    expect(b.reader.head().seq).toBe(0);
+  });
+
   test("a peer without the route is marked unsupported; an unsigned remote caller is refused", async () => {
     const mirror = new SpinePeerMirror(makeKernel(B).writer);
     const links = createMeshPeerLinks({
@@ -288,6 +315,7 @@ describe("mesh peer links", () => {
 
     const a = makeKernel(A);
     const remote = await servePeer(a, { transport: "remote" });
+    expect((await fetch(`${remote.url}/v1/mesh/peer-mirror/stream`)).status).toBe(403);
     const response = await fetch(`${remote.url}/v1/mesh/changes/stream`);
     expect(response.status).toBe(403);
     expect(await response.json()).toEqual({ error: "peer_signature_required" });

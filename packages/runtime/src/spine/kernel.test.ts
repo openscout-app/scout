@@ -50,7 +50,7 @@ afterEach(() => {
 });
 
 describe("Spine Hard Kernel — schema, writer, reader & invariants", () => {
-  test("initializes WAL pragmas, 12 domain tables + store_meta + zero-payload log + request_receipt", () => {
+  test("initializes WAL pragmas, v2 domain tables + store_meta + zero-payload log + request_receipt", () => {
     const { kernel } = createTempKernel();
     try {
       const jm = kernel.writer.db.query<{ journal_mode: string }>("PRAGMA journal_mode;").get();
@@ -65,6 +65,7 @@ describe("Spine Hard Kernel — schema, writer, reader & invariants", () => {
 
       expect(tables).toEqual([
         "actor",
+        "adapter_cursor",
         "conversation",
         "decision",
         "delivery",
@@ -77,11 +78,16 @@ describe("Spine Hard Kernel — schema, writer, reader & invariants", () => {
         "message",
         "node",
         "peer_cursor",
+        "peer_enrollment",
         "peer_mirror",
+        "peer_mirror_log",
         "quota_observation",
         "request_receipt",
         "show",
         "store_meta",
+        "work",
+        "work_edge",
+        "work_event",
       ]);
 
       // Verify log table is strictly zero-payload (no body/payload/data_json columns).
@@ -93,7 +99,7 @@ describe("Spine Hard Kernel — schema, writer, reader & invariants", () => {
       expect(head.storeEpoch).toBe(1);
       expect(head.seq).toBe(0);
       expect(head.minSeq).toBe(0);
-      expect(head.schemaVersion).toBe(1);
+      expect(head.schemaVersion).toBe(2);
     } finally {
       kernel.close();
     }
@@ -1165,6 +1171,8 @@ describe("Spine Hard Kernel — schema, writer, reader & invariants", () => {
       const curMsgGlobal = encodeSpineCursorForAudit(["c1", 1000]);
 
       const allListVariants: Array<[SpineCollection, Record<string, unknown>, string | null]> = [
+        ["work", {}, curTuple], ["work", { status: "open" }, curTuple], ["work", { conversationId: "c1" }, curTuple],
+        ["work_event", {}, curTuple], ["work_event", { workId: "w1" }, curTuple],
         ["node", {}, curId],
         ["actor", {}, curId], ["actor", { kind: "agent" }, curId], ["actor", { handle: "h1" }, curId], ["actor", { authorityNodeId: "n1" }, curId],
         ["endpoint", {}, curId], ["endpoint", { actorId: "a1" }, curId], ["endpoint", { nodeId: "n1" }, curId], ["endpoint", { state: "active" }, curId], ["endpoint", { expiredBefore: 200 }, curTuple],

@@ -128,6 +128,7 @@ describe("mesh route matrix", () => {
     expect(meshRouteTierFor("GET", "/v1/changes/stream")).toBe("local");
     expect(meshRouteTierFor("GET", "/v1/mesh/peer-links")).toBe("local");
     expect(meshRouteTierFor("GET", "/v1/mesh/peer-mirror")).toBe("local");
+    expect(meshRouteTierFor("GET", "/v1/mesh/peer-mirror/stream")).toBe("local");
     expect(meshRouteTierFor("POST", "/v1/mesh/aliases/resolve")).toBe("control");
     expect(meshRouteTierFor("POST", "/v1/mesh/messages")).toBe("control");
     expect(meshRouteTierFor("POST", "/v1/shows/render/visibility")).toBe("local");
