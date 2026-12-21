@@ -6,7 +6,7 @@ import { join, resolve } from "node:path";
 import { startScoutMeshMcpBridge } from "../../mcp/mesh-bridge.ts";
 import { loadScoutCommandHandler } from "./index.ts";
 import { defaultMeshBridgeNodeName } from "./mesh-bridge.ts";
-import { buildUninstallPlan, executeUninstallPlan, type UninstallDependencies } from "./uninstall.ts";
+import { buildUninstallPlan, executeUninstallPlan, looksLikeScoutMcpEntry, type UninstallDependencies } from "./uninstall.ts";
 
 const SCOUT_MAIN = resolve(import.meta.dir, "../../main.ts");
 
@@ -238,6 +238,18 @@ describe("Top 10 CLI gates (G2, G7, G8)", () => {
         mcpServers: { scout?: { command?: string } };
       };
       expect(preserved.mcpServers.scout?.command).toBe("other");
+      // 3. A foreign binary passing a project path ending in `scout` before `mcp` must NOT match.
+      expect(looksLikeScoutMcpEntry("Command: /bin/other\nArgs: --project /tmp/g8-check/scout mcp --profile lean")).toBe(false);
+      expect(looksLikeScoutMcpEntry("Command: /usr/local/bin/bun\nArgs: /usr/local/bin/scout.mjs mcp --profile lean")).toBe(true);
+      const foreignAgyDeps: UninstallDependencies = {
+        ...makeDeps(),
+        run: () => ({ status: 0, stdout: "scout stdio enabled /bin/other --project /tmp/g8-check/scout mcp --profile lean\n", stderr: "" }),
+      };
+      const foreignAgyStep = buildUninstallPlan(foreignAgyDeps, { deleteData: false }).steps.find(
+        (s) => s.id === "integration:mcp:antigravity",
+      );
+      expect(foreignAgyStep?.state).toBe("skipped");
+      expect(foreignAgyStep?.run).toBeUndefined();
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

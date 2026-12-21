@@ -393,6 +393,9 @@ function skillSteps(home: string, ledger: ManagedInstallRecord[]): UninstallStep
 }
 
 const SCOUT_LAUNCHER = /(?:^|\/)scout(?:\.mjs)?$/u;
+const RUNTIME_LAUNCHER = /(?:^|\/)(?:bun|node|deno|tsx)(?:\.exe)?$/u;
+const PACKAGE_RUNNER = /(?:^|\/)(?:bunx|npx)(?:\.exe)?$/u;
+const SCOUT_PACKAGE_SPEC = /^(?:@openscout\/)?scout(?:@[^\s]+)?$/u;
 
 function isAllowedScoutMcpTrailingArgs(trailing: string[]): boolean {
   let i = 0;
@@ -418,7 +421,20 @@ function isScoutMcpInvocation(command: string, args: string[]): boolean {
   const beforeMcp = args.slice(0, mcpIndex);
   const afterMcp = args.slice(mcpIndex + 1);
   if (!isAllowedScoutMcpTrailingArgs(afterMcp)) return false;
-  return SCOUT_LAUNCHER.test(command) || beforeMcp.some((arg) => SCOUT_LAUNCHER.test(arg));
+
+  if (SCOUT_LAUNCHER.test(command)) {
+    return beforeMcp.length === 0;
+  }
+  if (RUNTIME_LAUNCHER.test(command)) {
+    if (beforeMcp.length === 1) return SCOUT_LAUNCHER.test(beforeMcp[0]!);
+    if (beforeMcp.length === 2 && beforeMcp[0] === "run") return SCOUT_LAUNCHER.test(beforeMcp[1]!);
+    return false;
+  }
+  if (PACKAGE_RUNNER.test(command)) {
+    const rest = beforeMcp.filter((arg) => arg !== "-y" && arg !== "--yes");
+    return rest.length === 1 && SCOUT_PACKAGE_SPEC.test(rest[0]!);
+  }
+  return false;
 }
 
 /**
@@ -608,15 +624,27 @@ function zedMcpStep(deps: UninstallDependencies): UninstallStep {
   }
   if (entry === undefined) return { ...base, state: "missing" };
   const command = isRecord(entry) && typeof entry.command === "string" ? entry.command : "";
-  const args = isRecord(entry) && Array.isArray(entry.args) ? entry.args : [];
-  if (args[args.length - 1] !== "mcp" || !(SCOUT_LAUNCHER.test(command) || args.some((arg) => typeof arg === "string" && SCOUT_LAUNCHER.test(arg)))) {
+  const args = isRecord(entry) && Array.isArray(entry.args)
+    ? entry.args.filter((arg): arg is string => typeof arg === "string")
+    : [];
+  if (!isScoutMcpInvocation(command, args)) {
     return { ...base, state: "skipped", detail: "context_servers.scout does not run the Scout CLI; left alone." };
   }
   return {
     ...base,
     state: "present",
     run: () => {
-      const plan = planZedScoutContextServerRemoval(readFileSync(settingsPath, "utf8"));
+      const latestText = readFileSync(settingsPath, "utf8");
+      const latestEntry = readZedScoutContextServer(latestText);
+      if (latestEntry === undefined) return { status: "skipped", detail: "Already gone." };
+      const latestCmd = isRecord(latestEntry) && typeof latestEntry.command === "string" ? latestEntry.command : "";
+      const latestArgs = isRecord(latestEntry) && Array.isArray(latestEntry.args)
+        ? latestEntry.args.filter((arg): arg is string => typeof arg === "string")
+        : [];
+      if (!isScoutMcpInvocation(latestCmd, latestArgs)) {
+        return { status: "skipped", detail: "context_servers.scout changed before removal and no longer runs the Scout CLI; left alone." };
+      }
+      const plan = planZedScoutContextServerRemoval(latestText);
       if (plan.action === "absent") return { status: "skipped", detail: "Already gone." };
       writeFileSync(settingsPath, plan.text);
       return { status: "removed" };
