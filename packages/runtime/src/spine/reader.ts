@@ -691,6 +691,56 @@ export class SpineReaderPool {
     });
   }
 
+  /** Use the persisted update time, including writes that omitted it in the payload. */
+  latestEndpointForActor(actorId: string): SpineRecordObject | null {
+    return this.withReadTx((db) => {
+      const row = db.query<{ data_json: string }>(
+        "SELECT data_json FROM endpoint WHERE actor_id = ? ORDER BY updated_at DESC, id ASC LIMIT 1",
+      ).get(actorId);
+      return row ? parseDataJson(row) : null;
+    });
+  }
+
+  /**
+   * Select a single turn's message using the conversation/time index. A page
+   * of recent messages can omit every relevant row for an older work item.
+   * Keep the actor predicate off the global actor index for busy operators.
+   */
+  findConversationMessage(
+    conversationId: string,
+    match:
+      | { kind: "reply"; actorId: string; replyTo: string; finalOnly: boolean }
+      | { kind: "ask"; actorId: string; workId: string; since: number; until: number }
+      | { kind: "first"; actorIds: readonly string[]; after: number; until: number },
+  ): SpineRecordObject | null {
+    const params: (string | number)[] = [conversationId];
+    let predicate: string;
+    switch (match.kind) {
+      case "reply":
+        predicate = "+actor_id = ? AND reply_to_message_id = ?";
+        params.push(match.actorId, match.replyTo);
+        if (match.finalOnly) predicate += " AND COALESCE(json_extract(data_json, '$.metadata.completionReply.kind'), 'final') = 'final'";
+        break;
+      case "ask":
+        predicate = "created_at BETWEEN ? AND ? AND +actor_id = ? AND json_extract(data_json, '$.metadata.collaborationRecordId') = ?";
+        params.push(match.since, match.until, match.actorId, match.workId);
+        break;
+      case "first":
+        if (!match.actorIds.length) return null;
+        predicate = `created_at > ? AND created_at <= ? AND +actor_id IN (${match.actorIds.map(() => "?").join(", ")})`;
+        params.push(match.after, match.until, ...match.actorIds);
+        break;
+    }
+    const order = match.kind === "first" ? "ASC" : "DESC";
+    return this.withReadTx((db) => {
+      const row = db.query<{ data_json: string }>(
+        `SELECT data_json FROM message WHERE conversation_id = ? AND ${predicate}
+         ORDER BY created_at ${order}, id ASC LIMIT 1`,
+      ).get(...params);
+      return row ? parseDataJson(row) : null;
+    });
+  }
+
   /**
    * Indexed `created_at DESC, id DESC` message page read for exact top-N
    * `listMessages()` queries with early termination even under out-of-order ingestion.

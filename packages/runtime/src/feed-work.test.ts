@@ -6,7 +6,15 @@ import { join } from "node:path";
 import type { WorkItemRecord } from "@openscout/protocol";
 
 import { feedWorkRead, handleFeedWorkRoute } from "./broker-feed-work-http.js";
-import { projectFeedWorkRow, queryFeedWork, readFeedPresentation, type FeedWorkRow } from "./feed-work.js";
+import {
+  projectFeedWorkRow,
+  queryFeedWork,
+  queryFeedWorkFromSpine,
+  readFeedPresentation,
+  type FeedWorkRow,
+} from "./feed-work.js";
+import { openSpineKernel } from "./spine/index.js";
+import { SpineBrokerStore } from "./spine-broker-store.js";
 import { openControlPlaneSqliteDatabase } from "./sqlite-adapter.js";
 import { SQLiteControlPlaneStore } from "./sqlite-store.js";
 
@@ -195,5 +203,279 @@ describe("GET /v1/feed/work", () => {
   test("leaves other paths to the next route", () => {
     expect(handleFeedWorkRoute({ method: "GET", transportContext: local } as never, reply().response, new URL("http://x/v1/feed"), {})).toBe(false);
     expect(handleFeedWorkRoute({ method: "POST", transportContext: local } as never, reply().response, new URL("http://x/v1/feed/work"), {})).toBe(false);
+  });
+});
+
+function spineControlPlane() {
+  const root = mkdtempSync(join(tmpdir(), "openscout-feed-work-spine-"));
+  roots.push(root);
+  const auxPath = join(root, "control-plane.sqlite");
+  const kernel = openSpineKernel({ dbPath: join(root, "spine.sqlite"), nodeId: "node-1" });
+  const aux = new SQLiteControlPlaneStore(auxPath, { auxOnly: true });
+  const store = new SpineBrokerStore({ kernel, aux });
+
+  const commit = (entries: Parameters<SpineBrokerStore["commitEntries"]>[0]) =>
+    store.commitEntries(entries, async () => {});
+
+  const seed = async () => {
+    await commit([
+      { kind: "node.upsert", node: { id: "node-1", meshId: "mesh-1", name: "Test node", advertiseScope: "local", registeredAt: 1 } },
+      { kind: "actor.upsert", actor: { id: "operator", kind: "person", displayName: "Operator" } },
+      { kind: "actor.upsert", actor: { id: "session-abc-123", kind: "agent", displayName: "openscout-app-epicurus-2" } },
+      {
+        kind: "agent.endpoint.upsert",
+        endpoint: {
+          id: "endpoint.session-abc-123.codex",
+          agentId: "session-abc-123",
+          nodeId: "node-1",
+          harness: "codex",
+          transport: "codex_app_server" as never,
+          state: "idle",
+          sessionId: "session-abc-123",
+          cwd: "/repo-wt",
+          projectRoot: "/repo",
+          metadata: { branch: "feat/feed-spine" },
+        },
+      },
+      {
+        kind: "conversation.upsert",
+        conversation: {
+          id: "conv-1",
+          kind: "direct",
+          title: "Direct",
+          visibility: "private",
+          shareMode: "local",
+          authorityNodeId: "node-1",
+          participantIds: ["session-abc-123", "operator"],
+        },
+      },
+    ]);
+  };
+
+  const work = (id: string, state: WorkItemRecord["state"], at: number, extra: Partial<WorkItemRecord> = {}) =>
+    commit({
+      kind: "collaboration.record",
+      record: {
+        id,
+        kind: "work_item",
+        title: `Work ${id}`,
+        state,
+        acceptanceState: "none",
+        createdById: "operator",
+        ownerId: "session-abc-123",
+        nextMoveOwnerId: "operator",
+        requestedById: "operator",
+        conversationId: "conv-1",
+        createdAt: at,
+        updatedAt: at,
+        ...extra,
+      } as WorkItemRecord,
+    });
+
+  const message = (id: string, actorId: string, body: string, createdAt: number, extra: Record<string, unknown> = {}) =>
+    commit({
+      kind: "message.record",
+      message: {
+        id,
+        conversationId: "conv-1",
+        actorId,
+        originNodeId: "node-1",
+        class: "agent",
+        body,
+        visibility: "private",
+        policy: "durable",
+        createdAt,
+        ...extra,
+      },
+    });
+
+  const invocation = (id: string, workId: string, messageId: string, createdAt: number, extra: Record<string, unknown> = {}) =>
+    commit({
+      kind: "invocation.record",
+      invocation: {
+        id,
+        requesterId: "operator",
+        requesterNodeId: "node-1",
+        targetAgentId: "session-abc-123",
+        action: "consult",
+        task: `Task ${workId}`,
+        collaborationRecordId: workId,
+        conversationId: "conv-1",
+        messageId,
+        ensureAwake: true,
+        stream: false,
+        createdAt,
+        ...extra,
+      },
+    });
+
+  const flight = (id: string, invocationId: string, metadata: Record<string, unknown>) =>
+    commit({
+      kind: "flight.record",
+      flight: {
+        id,
+        invocationId,
+        requesterId: "operator",
+        targetAgentId: "session-abc-123",
+        state: "completed",
+        metadata,
+      },
+    });
+
+  const read = (q: Parameters<typeof queryFeedWorkFromSpine>[2]) => {
+    const auxDb = openControlPlaneSqliteDatabase(auxPath, { readonly: true, create: false });
+    try {
+      return queryFeedWorkFromSpine(auxDb, kernel.reader, q, OPERATORS);
+    } finally {
+      auxDb.close();
+    }
+  };
+
+  const close = () => {
+    kernel.close();
+    aux.close();
+  };
+
+  return { seed, work, message, invocation, flight, read, close, commit };
+}
+
+describe("queryFeedWorkFromSpine", () => {
+  test("joins aux work items with Spine actors, endpoints, invocations, flights, and messages under auxOnly", async () => {
+    const cp = spineControlPlane();
+    try {
+      await cp.seed();
+      await cp.message("ask-1", "operator", "Inventory 0.11.1", 1_000, {
+        metadata: { collaborationRecordId: "w1", senderContext: { cwd: "/caller/repo" } },
+      });
+      await cp.work("w1", "done", 2_000, { metadata: { lastInvocationId: "inv-1" } });
+      await cp.invocation("inv-1", "w1", "ask-1", 1_000);
+      await cp.flight("flt-1", "inv-1", {
+        sessionTrace: [{ sessionId: "harness-uuid-1", endpointId: "endpoint.session-abc-123.codex", startedAt: 1_100, lastAcknowledgedAt: 1_100 }],
+      });
+      await cp.message("reply-1", "session-abc-123", "Mini inventory complete.", 1_900, { replyToMessageId: "ask-1" });
+      await cp.message("op-1", "operator", "Looks right.", 2_500);
+
+      const { tasks, gone } = cp.read({ mode: "window", since: 0, limit: -1 });
+      expect(gone).toEqual([]);
+      expect(tasks).toHaveLength(1);
+      expect(tasks[0]).toMatchObject({
+        id: "w1",
+        state: "done",
+        operatorAsked: true,
+        askedFrom: "/caller/repo",
+        ownerId: "session-abc-123",
+        ownerName: "openscout-app-epicurus-2",
+        harness: "codex",
+        sessionId: "harness-uuid-1",
+        endpointId: "endpoint.session-abc-123.codex",
+        cwd: "/repo-wt",
+        projectRoot: "/repo",
+        branch: "feat/feed-spine",
+        replyId: "reply-1",
+        reply: "Mini inventory complete.",
+        finishedAt: 1_900,
+        operator: { id: "op-1", text: "Looks right.", at: 2_500 },
+      });
+    } finally {
+      cp.close();
+    }
+  });
+
+  test("changed mode detects older work items when Spine receives a new message in their conversation", async () => {
+    const cp = spineControlPlane();
+    try {
+      await cp.seed();
+      await cp.work("w-old", "done", 1_000);
+      expect(cp.read({ mode: "changed", mark: 5_000, since: 0, limit: -1 }).tasks).toEqual([]);
+
+      await cp.message("late-op", "operator", "Follow-up note.", 6_000);
+      const changed = cp.read({ mode: "changed", mark: 5_000, since: 0, limit: -1 });
+      expect(changed.tasks.map((t) => t.id)).toEqual(["w-old"]);
+      expect(changed.tasks[0]?.operator).toEqual({ id: "late-op", text: "Follow-up note.", at: 6_000 });
+      // Respects the `since` floor even when the conversation moved.
+      expect(cp.read({ mode: "changed", mark: 5_000, since: 2_000, limit: -1 }).tasks).toEqual([]);
+    } finally {
+      cp.close();
+    }
+  });
+
+  test("excludes an operator message that opens the next task within 60s", async () => {
+    const cp = spineControlPlane();
+    try {
+      await cp.seed();
+      await cp.work("w1", "done", 1_000);
+      await cp.message("next-ask", "operator", "Start task two.", 5_000);
+      await cp.work("w2", "done", 5_500);
+      const byId = new Map(cp.read({ mode: "window", since: 0, limit: -1 }).tasks.map((t) => [t.id, t]));
+      expect(byId.get("w1")?.operator).toBeNull();
+    } finally {
+      cp.close();
+    }
+  });
+
+  test("hydrates blob-backed replies above the Spine inline body limit", async () => {
+    const cp = spineControlPlane();
+    try {
+      await cp.seed();
+      const bigBody = `Summary line. ${"x".repeat(70_000)}`;
+      await cp.message("ask-big", "operator", "Write a long report.", 1_000);
+      await cp.work("w-big", "done", 2_000, { metadata: { lastInvocationId: "inv-big" } });
+      await cp.invocation("inv-big", "w-big", "ask-big", 1_000);
+      await cp.message("reply-big", "session-abc-123", bigBody, 1_900);
+      await cp.flight("flt-big", "inv-big", { taskFinalReplyMessageId: "reply-big" });
+
+      const { tasks } = cp.read({ mode: "window", since: 0, limit: -1 });
+      expect(tasks[0]?.replyId).toBe("reply-big");
+      expect(tasks[0]?.reply?.startsWith("Summary line. xxx")).toBe(true);
+      expect(tasks[0]?.reply?.length).toBe(6000);
+    } finally {
+      cp.close();
+    }
+  });
+
+  test("keeps the turn reply and the first operator follow-up after the conversation advances past 500 messages", async () => {
+    const cp = spineControlPlane();
+    try {
+      await cp.seed();
+      await cp.message("ask", "operator", "Please check", 1_000);
+      await cp.work("w1", "done", 2_000, { metadata: { lastInvocationId: "inv" } });
+      await cp.invocation("inv", "w1", "ask", 1_000);
+      await cp.message("reply", "session-abc-123", "Done.", 2_000, { replyToMessageId: "ask" });
+      await cp.message("first", "operator", "Thanks.", 2_001);
+      await cp.message("progress", "session-abc-123", "Late progress.", 2_002, {
+        replyToMessageId: "ask", metadata: { completionReply: { kind: "progress" } },
+      });
+      await cp.commit(Array.from({ length: 501 }, (_, i) => ({
+        kind: "message.record" as const,
+        message: {
+          id: `later-${i}`, conversationId: "conv-1", actorId: "operator", originNodeId: "node-1",
+          class: "agent" as const, body: "More.", visibility: "private" as const, policy: "durable" as const, createdAt: 3_000 + i,
+        },
+      })));
+      const result = cp.read({ mode: "changed", mark: 3_400, since: 0, limit: 1 });
+      expect(result.tasks[0]).toMatchObject({ replyId: "reply", reply: "Done.", operator: { id: "first", text: "Thanks.", at: 2_001 } });
+    } finally {
+      cp.close();
+    }
+  });
+
+  test("selects the owner's newest endpoint even when its id sorts after the first 50", async () => {
+    const cp = spineControlPlane();
+    try {
+      await cp.seed();
+      const now = Date.now();
+      await cp.commit(Array.from({ length: 51 }, (_, i) => ({
+        kind: "agent.endpoint.upsert" as const,
+        endpoint: {
+          id: `z-endpoint-${String(i).padStart(2, "0")}`, agentId: "session-abc-123", nodeId: "node-1",
+          harness: "codex" as const, transport: "codex_app_server" as never, state: "idle" as const,
+          sessionId: "session-abc-123", cwd: `/worktree-${i}`, updatedAt: now + i,
+        },
+      })));
+      await cp.work("w1", "done", 2_000);
+      expect(cp.read({ mode: "window", since: 0, limit: 1 }).tasks[0]?.cwd).toBe("/worktree-50");
+    } finally {
+      cp.close();
+    }
   });
 });
