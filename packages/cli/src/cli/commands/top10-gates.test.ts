@@ -240,6 +240,9 @@ describe("Top 10 CLI gates (G2, G7, G8)", () => {
       expect(preserved.mcpServers.scout?.command).toBe("other");
       // 3. A foreign binary passing a project path ending in `scout` before `mcp` must NOT match.
       expect(looksLikeScoutMcpEntry("Command: /bin/other\nArgs: --project /tmp/g8-check/scout mcp --profile lean")).toBe(false);
+      expect(looksLikeScoutMcpEntry("Command: node\nArgs: run scout mcp")).toBe(false);
+      expect(looksLikeScoutMcpEntry("Command: tsx\nArgs: run scout mcp")).toBe(false);
+      expect(looksLikeScoutMcpEntry("Command: bun\nArgs: run /usr/local/bin/scout.mjs mcp --profile lean")).toBe(true);
       expect(looksLikeScoutMcpEntry("Command: /usr/local/bin/bun\nArgs: /usr/local/bin/scout.mjs mcp --profile lean")).toBe(true);
       const foreignAgyDeps: UninstallDependencies = {
         ...makeDeps(),

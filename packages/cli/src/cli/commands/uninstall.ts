@@ -394,6 +394,7 @@ function skillSteps(home: string, ledger: ManagedInstallRecord[]): UninstallStep
 
 const SCOUT_LAUNCHER = /(?:^|\/)scout(?:\.mjs)?$/u;
 const RUNTIME_LAUNCHER = /(?:^|\/)(?:bun|node|deno|tsx)(?:\.exe)?$/u;
+const RUNTIME_WITH_RUN_SUBCOMMAND = /(?:^|\/)(?:bun|deno)(?:\.exe)?$/u;
 const PACKAGE_RUNNER = /(?:^|\/)(?:bunx|npx)(?:\.exe)?$/u;
 const SCOUT_PACKAGE_SPEC = /^(?:@openscout\/)?scout(?:@[^\s]+)?$/u;
 
@@ -427,7 +428,9 @@ function isScoutMcpInvocation(command: string, args: string[]): boolean {
   }
   if (RUNTIME_LAUNCHER.test(command)) {
     if (beforeMcp.length === 1) return SCOUT_LAUNCHER.test(beforeMcp[0]!);
-    if (beforeMcp.length === 2 && beforeMcp[0] === "run") return SCOUT_LAUNCHER.test(beforeMcp[1]!);
+    if (beforeMcp.length === 2 && beforeMcp[0] === "run" && RUNTIME_WITH_RUN_SUBCOMMAND.test(command)) {
+      return SCOUT_LAUNCHER.test(beforeMcp[1]!);
+    }
     return false;
   }
   if (PACKAGE_RUNNER.test(command)) {
