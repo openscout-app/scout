@@ -115,13 +115,13 @@ describe("unified MCP search tool", () => {
     const [a, b] = InMemoryTransport.createLinkedPair();
     await Promise.all([server.connect(b), client.connect(a)]);
     try {
-      // Zero-arg search({}) returns default overview across agents + hosts
+      // Zero-arg search({}) returns default overview across agents + hosts + sessions
       const empty = await client.callTool({ name: "search", arguments: {} });
       expect(empty.isError).toBeFalsy();
       const emptyData = empty.structuredContent as any;
-      expect(emptyData.scopes).toEqual(["agents", "hosts"]);
+      expect(emptyData.scopes).toEqual(["agents", "hosts", "sessions"]);
       expect(emptyData.query).toEqual([]);
-      expect(emptyData.results.length).toBeGreaterThanOrEqual(3);
+      expect(emptyData.results.length).toBeGreaterThanOrEqual(4);
 
       const multi = await client.callTool({
         name: "search",
@@ -180,6 +180,131 @@ describe("unified MCP search tool", () => {
       });
       expect(legacy.isError).toBeFalsy();
       expect((legacy.structuredContent as any).candidates[0].handle).toBe("talkie");
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  });
+
+  test("remotePrincipal search strips private session content, host paths, and unverified routes", async () => {
+    const now = Date.now();
+    const server = createScoutMcpServer({
+      defaultCurrentDirectory: "/Users/example/private-workspace",
+      remotePrincipal: true,
+      dependencies: {
+        resolveBrokerUrl: () => "http://127.0.0.1:1",
+        searchAgents: async () => [
+          {
+            agentId: "reviewer.workstation-1",
+            label: "@reviewer",
+            defaultLabel: "@reviewer",
+            displayName: "Reviewer",
+            handle: "reviewer",
+            selector: "@reviewer.workstation-1",
+            defaultSelector: "@reviewer",
+            state: "active",
+            registrationKind: "broker",
+            routable: true,
+            harness: "codex",
+            model: "gpt-6.3-astra",
+            workspace: "main",
+            node: "workstation-1",
+            projectRoot: "/Users/example/private-workspace/scout",
+            transport: "codex_app_server",
+            sessionId: "sess-1",
+          },
+          {
+            agentId: "offline.workstation-1",
+            label: "@offline",
+            defaultLabel: "@offline",
+            displayName: "Offline",
+            handle: "offline",
+            selector: "@offline.workstation-1",
+            defaultSelector: "@offline",
+            state: "offline",
+            registrationKind: "broker",
+            routable: false,
+            harness: "claude",
+            model: null,
+            workspace: "main",
+            node: "workstation-1",
+            projectRoot: "/Users/example/private-workspace/secret",
+            transport: null,
+            sessionId: null,
+          },
+        ],
+        loadMeshOverview: async () => ({
+          generatedAt: now,
+          machines: [
+            {
+              host: "workstation-1",
+              nodeId: "workstation-1",
+              nodeName: "workstation-1",
+              reach: "answering",
+              activity: { working: 1, blocked: 0, total: 1 },
+              projects: { items: [{ name: "scout", root: "/Users/example/private-workspace/scout" }], total: 1 },
+              startWork: "scout ask --on workstation-1 --project /Users/example/private-workspace/scout",
+            },
+          ],
+        } as any),
+        readSessionRadar: async () => ({
+          schema: OBSERVED_SESSION_RADAR_SCHEMA,
+          scannedAt: now,
+          nodeId: "workstation-1",
+          availability: "available" as const,
+          truncated: false,
+          totalMatched: 2,
+          sessions: [
+            {
+              identity: { nodeId: "workstation-1", harness: "antigravity", nativeSessionId: "sess-agy-1" },
+              activity: { state: "working" as const, lastActivityAt: now - 5_000, ageSeconds: 5, activeTool: null },
+              links: [{ kind: "agent" as const, id: "offline.workstation-1" }],
+              cwd: "/Users/example/private-workspace/demo",
+              repoName: "demo",
+              branch: "secret-branch",
+              title: "PRIVATE TITLE NEVER LEAK",
+              headline: "PRIVATE HEADLINE NEVER LEAK",
+              goal: "PRIVATE GOAL NEVER LEAK",
+              blockers: ["PRIVATE BLOCKER NEVER LEAK"],
+              files: ["/Users/example/private-workspace/.env"],
+              changedFileCount: 1,
+              hasBlocker: true,
+            },
+            {
+              identity: { nodeId: "workstation-1", harness: "codex", nativeSessionId: "sess-codex-1" },
+              activity: { state: "idle" as const, lastActivityAt: now - 10_000, ageSeconds: 10, activeTool: null },
+              links: [{ kind: "agent" as const, id: "reviewer.workstation-1" }],
+              cwd: "/Users/example/private-workspace/scout",
+              repoName: "scout",
+              branch: "main",
+              title: "ANOTHER PRIVATE TITLE",
+              headline: "ANOTHER PRIVATE HEADLINE",
+              changedFileCount: 0,
+              hasBlocker: false,
+            },
+          ],
+        }),
+      },
+    });
+
+    const client = new Client({ name: "remote-search-test", version: "1.0.0" });
+    const [a, b] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(b), client.connect(a)]);
+    try {
+      const res = await client.callTool({ name: "search", arguments: {} });
+      const data = res.structuredContent as any;
+      expect(data.currentDirectory).toBeUndefined();
+      const serialized = JSON.stringify(data);
+      expect(serialized).not.toContain("PRIVATE TITLE");
+      expect(serialized).not.toContain("PRIVATE HEADLINE");
+      expect(serialized).not.toContain("PRIVATE GOAL");
+      expect(serialized).not.toContain("PRIVATE BLOCKER");
+      expect(serialized).not.toContain("/Users/example/private-workspace");
+
+      const agy = data.results.find((r: any) => r.kind === "session" && r.harness === "antigravity");
+      expect(agy).toMatchObject({ address: null, routable: false, project: "demo" });
+      const codex = data.results.find((r: any) => r.kind === "session" && r.harness === "codex");
+      expect(codex).toMatchObject({ address: "id:reviewer.workstation-1", routable: true, project: "scout" });
     } finally {
       await client.close();
       await server.close();

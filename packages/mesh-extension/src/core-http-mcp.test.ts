@@ -30,6 +30,7 @@ function fixture() {
     const result = path === '/v1/actor' ? { items: [...Object.values(snap.actors ?? {}), ...Object.values(snap.agents ?? {}).map((a: any) => ({ kind: 'agent', ...a }))], hasMore: false }
       : path === '/v1/endpoint' ? { items: Object.values(snap.endpoints ?? {}), hasMore: false }
       : path === '/v1/nodes' ? { items: Object.values(snap.nodes ?? {}), hasMore: false }
+      : path === '/v1/observed-sessions/radar' ? (snap.radar ?? { availability: 'available', truncated: false, sessions: [] })
       : path === '/v1/flight' ? { items: Object.values(snap.flights ?? {}), hasMore: false }
       : path === '/v1/invocation' ? { items: Object.values(snap.invocations ?? {}), hasMore: false }
       : path === '/v1/message' ? { items: Object.values(snap.messages ?? {}), hasMore: false }
@@ -819,10 +820,104 @@ test('search returns typed agent and host hits with matchedOn and honest scope c
   const res: any = await f.adapter.call('search', { scope: ['agent', 'host'], query: 'talkie' });
   expect(res.scopes).toEqual(['agents', 'hosts']);
   expect(res.results.length).toBe(1);
-  expect(res.results[0]).toMatchObject({ kind: 'agent', handle: 'talkie', address: '@talkie', source: 'host', state: 'active' });
+  expect(res.results[0]).toMatchObject({ kind: 'agent', handle: 'talkie', address: 'id:a1', source: 'host', state: 'active' });
   expect(res.results[0].matchedOn).toContain('handle');
   expect(res.coverage.scopes).toEqual({ agents: 'checked', sessions: 'not_requested', hosts: 'checked', rooms: 'not_requested' });
 
   const hostRes: any = await f.adapter.call('search', { scope: 'hosts', query: 'air' });
   expect(hostRes.results.map((r: any) => r.id)).toEqual(['air-local']);
+});
+
+test('default search returns unregistered live observed sessions with narrow metadata and honest coverage', async () => {
+  const f = fixture();
+  f.snap.actors['a1'] = { id: 'a1', kind: 'agent', handle: 'idle-card', displayName: 'Idle Card', selector: '@idle-card', metadata: { harness: 'codex', projectRoot: '/Users/example/dev/secret-repo' } };
+  f.snap.endpoints['ep1'] = { id: 'ep1', agentId: 'a1', state: 'idle' };
+  f.snap.actors['reviewer.workstation-1'] = { id: 'reviewer.workstation-1', kind: 'agent', handle: 'reviewer', displayName: 'Reviewer', selector: '@reviewer.workstation-1', metadata: { harness: 'claude' } };
+  f.snap.endpoints['ep-rev'] = { id: 'ep-rev', agentId: 'reviewer.workstation-1', state: 'active' };
+  f.snap.actors['offline-card'] = { id: 'offline-card', kind: 'agent', handle: 'offline-card', displayName: 'Offline Card', metadata: { harness: 'codex' } };
+  f.snap.endpoints['ep-off'] = { id: 'ep-off', agentId: 'offline-card', state: 'offline' };
+  f.snap.nodes['workstation-1'] = { id: 'workstation-1', name: 'workstation-1.local', capabilities: ['tasks'] };
+  f.snap.radar = {
+    availability: 'available',
+    truncated: false,
+    sessions: [
+      {
+        identity: { nodeId: 'workstation-1', harness: 'antigravity', nativeSessionId: '33d716ad-9a41' },
+        activity: { state: 'working', lastActivityAt: Date.now() - 5_000 },
+        links: [],
+        repoName: 'demo-app',
+        cwd: '/Users/example/dev/demo-app',
+        model: 'gemini-neon',
+        headline: 'SECRET PROMPT TEXT THAT MUST NEVER LEAK',
+        goal: 'SECRET GOAL',
+        files: ['/Users/example/.env'],
+        blockers: ['SECRET BLOCKER'],
+      },
+      {
+        identity: { nodeId: 'workstation-1', harness: 'claude', nativeSessionId: 'linked-1' },
+        activity: { state: 'idle', lastActivityAt: Date.now() - 10_000 },
+        links: [{ kind: 'agent', id: 'reviewer.workstation-1' }],
+        repoName: 'scout',
+      },
+      {
+        identity: { nodeId: 'workstation-1', harness: 'codex', nativeSessionId: 'linked-offline' },
+        activity: { state: 'idle', lastActivityAt: Date.now() - 12_000 },
+        links: [{ kind: 'agent', id: 'offline-card' }],
+        repoName: 'scout',
+      },
+    ],
+  };
+
+  const res: any = await f.adapter.call('search', {});
+  expect(res.currentDirectory).toBeUndefined();
+  expect(res.scopes).toEqual(['agents', 'hosts', 'sessions']);
+  expect(res.coverage.host).toBe('checked');
+  expect(res.coverage.scopes).toEqual({
+    agents: 'checked',
+    sessions: 'checked',
+    hosts: 'checked',
+    rooms: 'not_requested',
+  });
+  const agy = res.results.find((r: any) => r.kind === 'session' && r.harness === 'antigravity');
+  expect(agy).toMatchObject({
+    kind: 'session',
+    source: 'host',
+    id: 'workstation-1/antigravity/33d716ad-9a41',
+    address: null,
+    displayName: 'antigravity · demo-app',
+    project: 'demo-app',
+    harness: 'antigravity',
+    state: 'working',
+    routable: false,
+  });
+  // Verify sensitive prompt/goal/path/blocker fields and agent projectRoot never leak over hosted bridge search.
+  const serialized = JSON.stringify(res);
+  expect(serialized).not.toContain('SECRET PROMPT');
+  expect(serialized).not.toContain('SECRET GOAL');
+  expect(serialized).not.toContain('SECRET BLOCKER');
+  expect(serialized).not.toContain('/Users/example');
+
+  // Online verified agent link uses unambiguous host-pinned id:<agentId>.
+  const linked = res.results.find((r: any) => r.kind === 'session' && r.harness === 'claude');
+  expect(linked).toMatchObject({ handle: 'reviewer.workstation-1', address: 'id:reviewer.workstation-1', routable: true });
+  expect(agy.detail).toContain('projectPath');
+  expect(linked.detail).toContain('id:reviewer.workstation-1');
+
+  // Offline linked agent stays non-routable with null address.
+  const offlineLinked = res.results.find((r: any) => r.kind === 'session' && r.harness === 'codex');
+  expect(offlineLinked).toMatchObject({ address: null, routable: false });
+
+  // Unavailable, not_scanned, and unknown radar states report sessions: unavailable and host: unverified.
+  for (const availability of ['unavailable', 'not_scanned', 'unknown']) {
+    f.snap.radar = { availability, truncated: false, sessions: [] };
+    const degraded: any = await f.adapter.call('search', { scope: 'sessions' });
+    expect(degraded.coverage.scopes.sessions).toBe('unavailable');
+    expect(degraded.coverage.host).toBe('unverified');
+  }
+
+  // Partial radar marks coverage.truncated: true.
+  f.snap.radar = { availability: 'partial', truncated: false, sessions: [] };
+  const partial: any = await f.adapter.call('search', { scope: 'sessions' });
+  expect(partial.coverage.scopes.sessions).toBe('checked');
+  expect(partial.coverage.truncated).toBe(true);
 });

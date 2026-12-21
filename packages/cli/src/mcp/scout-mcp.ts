@@ -6674,7 +6674,7 @@ export function createScoutMcpServer(options: {
         input.currentDirectory,
         options.defaultCurrentDirectory,
       );
-      const scopes = normalizeScoutSearchScopes(input.scope, ["agents", "hosts"]);
+      const scopes = normalizeScoutSearchScopes(input.scope, ["agents", "hosts", "sessions"]);
       const scopeSet = new Set<ScoutSearchScope>(scopes);
       const terms = normalizeScoutSearchTerms(input.query);
       const filters = extractScoutSearchFilters(input as Record<string, unknown>);
@@ -6685,17 +6685,20 @@ export function createScoutMcpServer(options: {
         hosts: scopeSet.has("hosts") ? "checked" : "not_requested",
         rooms: scopeSet.has("rooms") ? "unavailable" : "not_requested",
       };
+      let radarTruncated = false;
       const results: ScoutSearchResultItem[] = [];
       const totalByScope: Partial<Record<ScoutSearchScope, number>> = {};
 
-      const loadAgentsPromise = scopeSet.has("agents")
+      const isRemote = options.remotePrincipal === true;
+      const needAgents = scopeSet.has("agents") || (isRemote && scopeSet.has("sessions"));
+      const loadAgentsPromise = needAgents
         ? deps.searchAgents({
             brokerUrl: deps.resolveBrokerUrl(),
             query: undefined,
             currentDirectory: resolvedCurrentDirectory,
             limit: 200,
           }).catch(() => {
-            scopeStatus.agents = "error";
+            if (scopeSet.has("agents")) scopeStatus.agents = "error";
             return [] as ScoutMcpAgentCandidate[];
           })
         : Promise.resolve([] as ScoutMcpAgentCandidate[]);
@@ -6724,7 +6727,13 @@ export function createScoutMcpServer(options: {
                 ...(maxAgeSeconds !== undefined ? { maxAgeSeconds } : {}),
                 limit: 50,
               });
+              const availability = radar && typeof radar === "object" ? String(radar.availability ?? "") : "";
+              if (availability !== "available" && availability !== "partial") {
+                scopeStatus.sessions = "unavailable";
+                return [] as ObservedSessionRadar["sessions"];
+              }
               scopeStatus.sessions = "checked";
+              radarTruncated = Boolean(radar.truncated || availability === "partial");
               return radar.sessions;
             } catch {
               scopeStatus.sessions = "unavailable";
@@ -6758,6 +6767,16 @@ export function createScoutMcpServer(options: {
         loadRoomsPromise,
       ]);
 
+      const verifiedRemoteAgentsById = new Map<string, { agentId: string; routable: boolean }>();
+      for (const candidate of candidates) {
+        if (candidate.agentId) {
+          verifiedRemoteAgentsById.set(candidate.agentId, {
+            agentId: candidate.agentId,
+            routable: candidate.routable === true && String(candidate.state ?? "").toLowerCase() !== "offline",
+          });
+        }
+      }
+
       if (scopeSet.has("agents") && scopeStatus.agents === "checked") {
         let agentTotal = 0;
         for (const candidate of candidates) {
@@ -6768,6 +6787,9 @@ export function createScoutMcpServer(options: {
                 : rawState === "idle" ? "idle"
                   : rawState === "offline" ? "offline"
                     : "unknown";
+          const safeProject = isRemote
+            ? (candidate.projectRoot ? basename(candidate.projectRoot) : null)
+            : candidate.projectRoot;
           const match = matchAndScoreSearchCandidate({
             id: candidate.agentId,
             handle: candidate.handle,
@@ -6776,7 +6798,7 @@ export function createScoutMcpServer(options: {
             node: candidate.node,
             harness: candidate.harness,
             model: candidate.model,
-            project: candidate.projectRoot,
+            project: safeProject,
             transport: candidate.transport ?? "local",
             state,
           }, terms, filters, now);
@@ -6786,7 +6808,9 @@ export function createScoutMcpServer(options: {
             kind: "agent",
             id: candidate.agentId,
             source: "host",
-            address: candidate.selector || candidate.label || `@${candidate.handle}`,
+            address: isRemote
+              ? `id:${candidate.agentId}`
+              : (candidate.selector || candidate.label || `@${candidate.handle}`),
             displayName: candidate.displayName,
             handle: candidate.handle,
             selector: candidate.selector,
@@ -6795,7 +6819,7 @@ export function createScoutMcpServer(options: {
             node: candidate.node,
             harness: candidate.harness,
             model: candidate.model,
-            project: candidate.projectRoot,
+            project: safeProject,
             transport: candidate.transport ?? "local",
             matchedOn: match.matchedOn,
             score: match.score,
@@ -6810,12 +6834,17 @@ export function createScoutMcpServer(options: {
         for (const machine of overview.machines) {
           const answering = machine.reach === "answering";
           const projectPaths = answering
-            ? (machine.projects?.items ?? []).map((item) => item.root || item.name).filter(Boolean)
+            ? (machine.projects?.items ?? []).map((item) => isRemote ? basename(item.root || item.name) : (item.root || item.name)).filter(Boolean)
             : [];
           const state: ScoutSearchResultItem["state"] = answering
             ? (machine.activity.working > 0 ? "working" : "active")
             : "offline";
           const lastSeenAt = answering ? overviewAt : null;
+          const hostDetail = answering
+            ? (isRemote
+                ? `Host online. Start work with ask({ projectPath: "<abs-path-on-host>", harness: "<claude|codex|antigravity>", body: "..." })`
+                : machine.startWork)
+            : undefined;
           const match = matchAndScoreSearchCandidate({
             id: machine.nodeId,
             handle: machine.host,
@@ -6825,7 +6854,7 @@ export function createScoutMcpServer(options: {
             state,
             lastSeenAt,
             projects: projectPaths,
-            detail: answering ? machine.startWork : undefined,
+            detail: hostDetail,
           }, terms, filters, now);
           if (!match.matched) continue;
           hostTotal += 1;
@@ -6842,7 +6871,7 @@ export function createScoutMcpServer(options: {
             matchedOn: match.matchedOn,
             score: match.score,
             ...(projectPaths.length > 0 ? { projects: projectPaths.slice(0, 12) } : {}),
-            ...(answering ? { detail: machine.startWork } : {}),
+            ...(hostDetail ? { detail: hostDetail } : {}),
           });
         }
         totalByScope.hosts = hostTotal;
@@ -6858,13 +6887,69 @@ export function createScoutMcpServer(options: {
               : rawState === "idle" ? "idle"
                 : rawState === "errored" ? "offline"
                   : "unknown";
+          const agentLinks = row.links.filter((link) => link.kind === "agent" && link.id.trim()).map((link) => link.id.trim());
+          const lastSeenAt = typeof row.activity.lastActivityAt === "number"
+            ? new Date(row.activity.lastActivityAt).toISOString()
+            : null;
+
+          if (isRemote) {
+            // Remote bridge callers receive narrow safe routing metadata only
+            // (no raw headlines, titles, goals, blockers, file lists, or local cwd paths).
+            const reachableLinks = agentLinks
+              .map((id) => verifiedRemoteAgentsById.get(id))
+              .filter((entry): entry is { agentId: string; routable: boolean } => Boolean(entry && entry.routable));
+            const verifiedLink = reachableLinks.length === 1 ? reachableLinks[0] : undefined;
+            const project = row.repoName?.trim() || (row.cwd?.trim() ? basename(row.cwd.trim()) : null);
+            const handle = verifiedLink?.agentId ?? agentLinks[0] ?? row.agentNickname ?? row.identity.nativeSessionId;
+            const displayName = project
+              ? `${row.identity.harness} · ${project}`
+              : `${row.identity.harness} · ${row.identity.nativeSessionId.slice(0, 12)}`;
+            const routable = Boolean(verifiedLink) && state !== "offline";
+            const address = routable && verifiedLink ? `id:${verifiedLink.agentId}` : null;
+            const detail = routable && address
+              ? `Live ${row.identity.harness} session linked to host agent ${address}. Ask directly with ask({ to: "${address}", body: "..." }).`
+              : `Live observed ${row.identity.harness} session (not directly askable). Start work on this host with ask({ projectPath: "<abs-path-on-host>", harness: "${row.identity.harness}", body: "..." }).`;
+            const match = matchAndScoreSearchCandidate({
+              id: ref,
+              handle,
+              displayName,
+              selector: address ?? ref,
+              node: row.identity.nodeId,
+              harness: row.identity.harness,
+              model: row.model ?? null,
+              project,
+              transport: "local",
+              state,
+              lastSeenAt,
+            }, terms, filters, now);
+            if (!match.matched) continue;
+            sessionTotal += 1;
+            results.push({
+              kind: "session",
+              id: ref,
+              source: "host",
+              address,
+              displayName,
+              handle,
+              state,
+              routable,
+              node: row.identity.nodeId,
+              harness: row.identity.harness,
+              model: row.model ?? null,
+              project,
+              transport: "local",
+              ...(lastSeenAt ? { lastSeenAt } : {}),
+              matchedOn: match.matchedOn,
+              score: match.score,
+              detail,
+            });
+            continue;
+          }
+
           const linkedAgent = row.links.find((link) => link.kind === "agent");
           const handle = linkedAgent?.id ?? row.agentNickname ?? row.identity.nativeSessionId;
           const title = row.headline || row.title || row.goal || row.identity.nativeSessionId;
           const project = row.cwd ?? row.repoName ?? null;
-          const lastSeenAt = typeof row.activity.lastActivityAt === "number"
-            ? new Date(row.activity.lastActivityAt).toISOString()
-            : null;
           const detailParts = [
             row.repoName && row.branch ? `${row.repoName}@${row.branch}` : row.branch,
             row.goal && row.goal !== title ? row.goal : null,
@@ -6957,16 +7042,16 @@ export function createScoutMcpServer(options: {
 
       const sorted = sortScoutSearchResults(results);
       const sliced = sorted.slice(0, limit);
-      const requestedErrors = scopes.every((s) => scopeStatus[s] === "error" || scopeStatus[s] === "unavailable");
+      const requestedDegraded = scopes.some((s) => scopeStatus[s] === "error" || scopeStatus[s] === "unavailable");
       const structuredContent = {
-        currentDirectory: resolvedCurrentDirectory,
+        ...(isRemote ? {} : { currentDirectory: resolvedCurrentDirectory }),
         query: terms,
         scopes,
         results: sliced,
         coverage: {
           scopes: scopeStatus,
-          host: requestedErrors ? "unverified" : "checked",
-          truncated: sorted.length > sliced.length,
+          host: requestedDegraded ? "unverified" : "checked",
+          truncated: sorted.length > sliced.length || radarTruncated,
           totalByScope,
         },
       };
@@ -7069,7 +7154,7 @@ export function createScoutMcpServer(options: {
           .string()
           .min(1)
           .optional()
-          .describe("Mesh machine name, e.g. build-host (requires `projectPath` on that host; list via `host_list`)."),
+          .describe("Mesh machine name, e.g. build-host (requires `projectPath` on that host; list via `search({ scope: \"hosts\" })`)."),
         aliasProject: z.string().optional().describe("Project root for `to=alias:<name>`."),
         aliasHost: z.string().optional().describe("Authority node for `to=alias:<name>`."),
         body: z.string().min(1).optional().describe("Inline prompt text (omit when passing promptFile)."),

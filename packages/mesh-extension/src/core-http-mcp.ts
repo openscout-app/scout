@@ -2,11 +2,12 @@ import { TaskClosedError, validateTaskAsk, validateTaskReply, REPLY_POINTS_CAPAB
 import { principalSchema } from "./identity.ts";
 import { labelBrief, labelFeed, matchingLabelWorks } from "./label-views.ts";
 import { createHash, randomUUID } from 'node:crypto';
+import { basename } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { CallToolRequestSchema, ListToolsRequestSchema, type Tool } from '@modelcontextprotocol/sdk/types.js';
 import { AjvJsonSchemaValidator } from '@modelcontextprotocol/sdk/validation/ajv-provider.js';
-import { diagnoseAgentIdentity, parseAgentIdentity, namedChannelNaturalKey, systemChannelNaturalKey, stableChannelId, parseScoutComposerRouteTarget, normalizeScoutLaunchableHarness, parseScoutRuntimeSpec, SCOUT_MCP_CORE_TOOL_NAMES, resolveCanonicalMcpToolName, normalizeScoutSearchScopes, normalizeScoutSearchTerms, extractScoutSearchFilters, matchAndScoreSearchCandidate, sortScoutSearchResults, type McpEventPrincipal, type ScoutSearchResultItem, type ScoutSearchScope, type ScoutSearchScopeStatus } from '@openscout/protocol';
+import { diagnoseAgentIdentity, parseAgentIdentity, namedChannelNaturalKey, systemChannelNaturalKey, stableChannelId, parseScoutComposerRouteTarget, normalizeScoutLaunchableHarness, parseScoutRuntimeSpec, SCOUT_MCP_CORE_TOOL_NAMES, resolveCanonicalMcpToolName, normalizeScoutSearchScopes, normalizeScoutSearchTerms, extractScoutSearchFilters, matchAndScoreSearchCandidate, parseScoutSearchSinceMs, sortScoutSearchResults, type McpEventPrincipal, type ScoutSearchResultItem, type ScoutSearchScope, type ScoutSearchScopeStatus } from '@openscout/protocol';
 import definitions from './core-tools.json';
 import { RuntimeHttpClient, RuntimeHttpError } from './http-client.ts';
 
@@ -126,7 +127,7 @@ export class CoreHttpAdapter {
     }
     if (name === 'search') {
       const now = Date.now();
-      const scopes = normalizeScoutSearchScopes(a.scope, ['agents', 'hosts']);
+      const scopes = normalizeScoutSearchScopes(a.scope, ['agents', 'hosts', 'sessions']);
       const scopeSet = new Set<ScoutSearchScope>(scopes);
       const terms = normalizeScoutSearchTerms(a.query);
       const filters = extractScoutSearchFilters(a);
@@ -137,16 +138,70 @@ export class CoreHttpAdapter {
         hosts: scopeSet.has('hosts') ? 'checked' : 'not_requested',
         rooms: scopeSet.has('rooms') ? 'unavailable' : 'not_requested',
       };
-      const [rawActors, rawEndpoints, nodes] = await Promise.all([
-        scopeSet.has('agents') ? listSpine('actor', { kind: 'agent' }) : Promise.resolve([]),
-        scopeSet.has('agents') ? listSpine('endpoint') : Promise.resolve([]),
-        scopeSet.has('hosts') ? listSpine('node') : Promise.resolve([]),
+      let radarTruncated = false;
+
+      // Also load agent/endpoint inventory when sessions are requested so linked-session
+      // routability is verified against live endpoint reachability rather than assumed.
+      const needAgentInventory = scopeSet.has('agents') || scopeSet.has('sessions');
+      let agentInventoryLoaded = false;
+      const loadAgents = needAgentInventory
+        ? Promise.all([listSpine('actor', { kind: 'agent' }), listSpine('endpoint')])
+            .then((pair) => {
+              agentInventoryLoaded = true;
+              return pair;
+            })
+            .catch(() => {
+              if (scopeSet.has('agents')) scopeStatus.agents = 'error';
+              return [[], []] as [any[], any[]];
+            })
+        : Promise.resolve([[], []] as [any[], any[]]);
+
+      const loadNodes = scopeSet.has('hosts')
+        ? listSpine('node').catch(() => {
+            scopeStatus.hosts = 'error';
+            return [] as any[];
+          })
+        : Promise.resolve([] as any[]);
+
+      const loadSessions = scopeSet.has('sessions')
+        ? (async (): Promise<any[]> => {
+            try {
+              const cutoffMs = parseScoutSearchSinceMs(filters.since, now);
+              const maxAgeSeconds = cutoffMs !== undefined
+                ? Math.max(1, Math.min(365 * 86_400, Math.ceil((now - cutoffMs) / 1_000)))
+                : undefined;
+              const radar = await request(query('/v1/observed-sessions/radar', {
+                limit: 50,
+                ...(filters.project ? { project: filters.project } : {}),
+                ...(filters.state === 'active' || filters.state === 'working' ? { activeOnly: '1' } : {}),
+                ...(maxAgeSeconds !== undefined ? { maxAgeSeconds } : {}),
+              }));
+              const availability = radar && typeof radar === 'object' ? String(radar.availability ?? '') : '';
+              if (availability !== 'available' && availability !== 'partial') {
+                scopeStatus.sessions = 'unavailable';
+                return [];
+              }
+              scopeStatus.sessions = 'checked';
+              radarTruncated = Boolean(radar.truncated || availability === 'partial');
+              return Array.isArray(radar.sessions) ? radar.sessions : [];
+            } catch (error) {
+              scopeStatus.sessions = error instanceof RuntimeHttpError && error.status === 404 ? 'unavailable' : 'error';
+              return [];
+            }
+          })()
+        : Promise.resolve([] as any[]);
+
+      const [[rawActors, rawEndpoints], nodes, radarSessions] = await Promise.all([
+        loadAgents,
+        loadNodes,
+        loadSessions,
       ]);
       const results: ScoutSearchResultItem[] = [];
       const totalByScope: Partial<Record<ScoutSearchScope, number>> = {};
 
-      if (scopeSet.has('agents')) {
-        const endpointsByAgent = new Map<string, any[]>();
+      const endpointsByAgent = new Map<string, any[]>();
+      const verifiedAgentsById = new Map<string, { agentId: string; reachable: boolean }>();
+      if (agentInventoryLoaded) {
         for (const ep of rawEndpoints) {
           const owner = typeof ep?.agentId === 'string' ? ep.agentId : (typeof ep?.actorId === 'string' ? ep.actorId : undefined);
           if (!owner) continue;
@@ -154,6 +209,15 @@ export class CoreHttpAdapter {
           list.push(ep);
           endpointsByAgent.set(owner, list);
         }
+        for (const actor of rawActors) {
+          if (!actor || actor.kind !== 'agent') continue;
+          const agent = sanitizeAgentRecord(actor, endpointsByAgent);
+          const id = String(agent.id ?? '').trim();
+          if (id) verifiedAgentsById.set(id, { agentId: id, reachable: agent.reachable === true });
+        }
+      }
+
+      if (scopeSet.has('agents') && scopeStatus.agents === 'checked') {
         let agentTotal = 0;
         for (const actor of rawActors) {
           if (!actor || actor.kind !== 'agent') continue;
@@ -175,6 +239,10 @@ export class CoreHttpAdapter {
           }, 0);
           const rawSeen = latestEndpointSeen || (typeof agent.updatedAt === 'number' ? agent.updatedAt : 0);
           const lastSeenAt = rawSeen > 0 ? new Date(rawSeen).toISOString() : null;
+          // Sanitize local project paths to project basenames on hosted bridge responses.
+          const rawProject = typeof meta.projectRoot === 'string' && meta.projectRoot.trim()
+            ? basename(meta.projectRoot.trim())
+            : (typeof meta.project === 'string' && meta.project.trim() ? basename(meta.project.trim()) : null);
           const match = matchAndScoreSearchCandidate({
             id: String(agent.id ?? ''),
             handle,
@@ -183,7 +251,7 @@ export class CoreHttpAdapter {
             node: typeof meta.nodeQualifier === 'string' ? meta.nodeQualifier : (typeof agent.homeNodeId === 'string' ? agent.homeNodeId : null),
             harness: typeof meta.harness === 'string' ? meta.harness : (typeof agent.harness === 'string' ? agent.harness : null),
             model: typeof meta.model === 'string' ? meta.model : (typeof agent.model === 'string' ? agent.model : null),
-            project: typeof meta.projectRoot === 'string' ? meta.projectRoot : (typeof meta.project === 'string' ? meta.project : null),
+            project: rawProject,
             transport: typeof meta.transport === 'string' ? meta.transport : 'local',
             state,
             lastSeenAt,
@@ -191,11 +259,12 @@ export class CoreHttpAdapter {
           }, terms, filters, now);
           if (!match.matched) continue;
           agentTotal += 1;
+          const agentId = String(agent.id ?? handle);
           results.push({
             kind: 'agent',
-            id: String(agent.id ?? handle),
+            id: agentId,
             source: 'host',
-            address: selector ?? (handle ? `@${handle}` : null),
+            address: agentId ? `id:${agentId}` : (selector ?? (handle ? `@${handle}` : null)),
             displayName: typeof agent.displayName === 'string' ? agent.displayName : handle,
             handle,
             selector,
@@ -204,7 +273,7 @@ export class CoreHttpAdapter {
             node: typeof meta.nodeQualifier === 'string' ? meta.nodeQualifier : (typeof agent.homeNodeId === 'string' ? agent.homeNodeId : null),
             harness: typeof meta.harness === 'string' ? meta.harness : (typeof agent.harness === 'string' ? agent.harness : null),
             model: typeof meta.model === 'string' ? meta.model : (typeof agent.model === 'string' ? agent.model : null),
-            project: typeof meta.projectRoot === 'string' ? meta.projectRoot : (typeof meta.project === 'string' ? meta.project : null),
+            project: rawProject,
             transport: typeof meta.transport === 'string' ? meta.transport : 'local',
             ...(lastSeenAt ? { lastSeenAt } : {}),
             matchedOn: match.matchedOn,
@@ -215,7 +284,7 @@ export class CoreHttpAdapter {
         totalByScope.agents = agentTotal;
       }
 
-      if (scopeSet.has('hosts')) {
+      if (scopeSet.has('hosts') && scopeStatus.hosts === 'checked') {
         let hostTotal = 0;
         for (const n of values(nodes)) {
           if (!n || typeof n.id !== 'string') continue;
@@ -246,22 +315,107 @@ export class CoreHttpAdapter {
             lastSeenAt,
             matchedOn: match.matchedOn,
             score: match.score,
+            detail: supportsTasks
+              ? `Host online. Start work with ask({ projectPath: "<abs-path-on-host>", harness: "<claude|codex|antigravity>", body: "..." })`
+              : `Host visible (task dispatch not advertised on this node).`,
           });
         }
         totalByScope.hosts = hostTotal;
       }
 
+      if (scopeSet.has('sessions') && scopeStatus.sessions === 'checked') {
+        let sessionTotal = 0;
+        for (const row of radarSessions) {
+          const identity = row?.identity;
+          const nodeId = typeof identity?.nodeId === 'string' ? identity.nodeId.trim() : '';
+          const harness = typeof identity?.harness === 'string' ? identity.harness.trim() : '';
+          const nativeSessionId = typeof identity?.nativeSessionId === 'string' ? identity.nativeSessionId.trim() : '';
+          if (!nodeId || !harness || !nativeSessionId) continue;
+          const ref = `${nodeId}/${harness}/${nativeSessionId}`;
+          const rawState = String(row?.activity?.state ?? 'unknown').toLowerCase();
+          const state: ScoutSearchResultItem['state'] =
+            rawState === 'working' || rawState === 'waiting_for_approval' ? 'working'
+              : rawState === 'idle' ? 'idle'
+                : rawState === 'errored' ? 'offline'
+                  : 'unknown';
+          const links = Array.isArray(row?.links) ? row.links : [];
+          const agentLinks = links
+            .filter((link: any) => link?.kind === 'agent' && typeof link?.id === 'string' && link.id.trim())
+            .map((link: any) => String(link.id).trim());
+          // Require an exact, verified, reachable host agent link before advertising routability;
+          // use unambiguous host-pinned `id:<agentId>` so a same-named cloud peer cannot intercept.
+          const reachableLinks = agentLinks
+            .map((id: string) => verifiedAgentsById.get(id))
+            .filter((entry: { agentId: string; reachable: boolean } | undefined): entry is { agentId: string; reachable: boolean } => Boolean(entry && entry.reachable));
+          const verifiedLink = reachableLinks.length === 1 ? reachableLinks[0] : undefined;
+          // Keep hosted session projection deliberately narrow: safe routing metadata only
+          // (no raw prompts, headlines, goals, file lists, blockers, or home paths).
+          const rawRepo = typeof row?.repoName === 'string' ? row.repoName.trim() : '';
+          const rawCwd = typeof row?.cwd === 'string' ? row.cwd.trim() : '';
+          const project = rawRepo || (rawCwd ? basename(rawCwd) : null);
+          const nickname = typeof row?.agentNickname === 'string' && row.agentNickname.trim() ? row.agentNickname.trim() : null;
+          const handle = verifiedLink?.agentId ?? agentLinks[0] ?? nickname ?? nativeSessionId;
+          const displayName = project ? `${harness} · ${project}` : `${harness} · ${nativeSessionId.slice(0, 12)}`;
+          const model = typeof row?.model === 'string' && row.model.trim() ? row.model.trim() : null;
+          const lastSeenAt = typeof row?.activity?.lastActivityAt === 'number'
+            ? new Date(row.activity.lastActivityAt).toISOString()
+            : null;
+          const routable = Boolean(verifiedLink) && state !== 'offline';
+          const address = routable && verifiedLink ? `id:${verifiedLink.agentId}` : null;
+          const detail = routable && address
+            ? `Live ${harness} session linked to host agent ${address}. Ask directly with ask({ to: "${address}", body: "..." }).`
+            : `Live observed ${harness} session (not directly askable). Start work on this host with ask({ projectPath: "<abs-path-on-host>", harness: "${harness}", body: "..." }).`;
+          const match = matchAndScoreSearchCandidate({
+            id: ref,
+            handle,
+            displayName,
+            selector: address ?? ref,
+            node: nodeId,
+            harness,
+            model,
+            project,
+            transport: 'local',
+            state,
+            lastSeenAt,
+          }, terms, filters, now);
+          if (!match.matched) continue;
+          sessionTotal += 1;
+          results.push({
+            kind: 'session',
+            id: ref,
+            source: 'host',
+            address,
+            displayName,
+            handle,
+            state,
+            routable,
+            node: nodeId,
+            harness,
+            model,
+            project,
+            transport: 'local',
+            ...(lastSeenAt ? { lastSeenAt } : {}),
+            matchedOn: match.matchedOn,
+            score: match.score,
+            detail,
+          });
+        }
+        totalByScope.sessions = sessionTotal;
+      }
+
       const sorted = sortScoutSearchResults(results);
       const sliced = sorted.slice(0, limit);
+      const hostScopes = scopes.filter((scope) => scope !== 'rooms');
+      const hostDegraded = hostScopes.some((scope) => scopeStatus[scope] === 'error' || scopeStatus[scope] === 'unavailable');
+      // Omit host-local `currentDirectory` and `brokerUrl` from hosted search responses.
       return {
-        ...context,
         query: terms,
         scopes,
         results: sliced,
         coverage: {
           scopes: scopeStatus,
-          host: 'checked',
-          truncated: sorted.length > sliced.length,
+          host: hostDegraded ? 'unverified' : 'checked',
+          truncated: sorted.length > sliced.length || radarTruncated,
           totalByScope,
         },
       };
