@@ -1,90 +1,327 @@
 import { describe, expect, test } from "bun:test";
 
+import type { ProcessRecord } from "../app-lifecycle.ts";
 import {
+  classifyMenuProcesses,
+  isDeskWorkerArgs,
   isDisallowedMenuBundlePath,
   parseMenuCommand,
   renderMenuCommandHelp,
   resolveInstalledMenuTarget,
+  resolveRepoMenuTarget,
+  runMenuCommand,
 } from "./menu.ts";
 
+function proc(pid: number, args: string): ProcessRecord {
+  const head = args.split(/\s+/)[0] ?? "";
+  return {
+    pid,
+    ppid: 1,
+    elapsedSeconds: 10,
+    command: head,
+    args,
+    executable: head,
+  };
+}
+
 describe("menu command helpers", () => {
-  test("documents the quick launch flow", () => {
-    expect(renderMenuCommandHelp()).toContain("scout menu");
-    expect(renderMenuCommandHelp()).toContain("scout menu restart");
+  test("documents Scout Desk quick launch flow and aliases", () => {
+    const help = renderMenuCommandHelp();
+    expect(help).toContain("scout menu");
+    expect(help).toContain("scout menu restart");
+    expect(help).toContain("scout desk open");
+    expect(help).toContain("Scout Desk");
   });
 
   test("defaults to launch", () => {
     expect(parseMenuCommand([])).toEqual({
       action: "launch",
+      legacy: false,
       passthroughArgs: [],
     });
   });
 
-  test("normalizes common aliases", () => {
+  test("normalizes common aliases and --legacy", () => {
     expect(parseMenuCommand(["open"]).action).toBe("launch");
     expect(parseMenuCommand(["start"]).action).toBe("launch");
     expect(parseMenuCommand(["stop"]).action).toBe("quit");
+    expect(parseMenuCommand(["restart", "--legacy"])).toEqual({
+      action: "restart",
+      legacy: true,
+      passthroughArgs: [],
+    });
   });
 
   test("treats leading flags as launch passthrough", () => {
     expect(parseMenuCommand(["--version", "0.2.16"])).toEqual({
       action: "launch",
+      legacy: false,
       passthroughArgs: ["--version", "0.2.16"],
     });
   });
 
-  test("resolves standalone /Applications/ScoutMenu.app first and falls back to embedded ScoutMenu.app", () => {
-    const standaloneFiles = new Set(["/Applications/ScoutMenu.app"]);
-    expect(resolveInstalledMenuTarget({
-      env: {},
-      home: "/Users/example",
-      exists: (path) => standaloneFiles.has(path),
-    })).toEqual({
-      appBundlePath: "/Applications/ScoutMenu.app",
-      helperPath: "/Applications/ScoutMenu.app",
-      bundleId: "app.openscout.scout.menu",
-      processName: "ScoutMenu",
-    });
-
-    const embeddedFiles = new Set([
+  test("prefers ScoutDesk.app embedded inside installed Scout.app", () => {
+    const files = new Set([
       "/Applications/Scout.app",
-      "/Applications/Scout.app/Contents/Library/LoginItems/ScoutMenu.app",
+      "/Applications/Scout.app/Contents/Library/LoginItems/ScoutDesk.app",
+      "/Applications/ScoutMenu.app",
     ]);
     expect(resolveInstalledMenuTarget({
       env: {},
       home: "/Users/example",
-      exists: (path) => embeddedFiles.has(path),
+      exists: (path) => files.has(path),
     })).toEqual({
+      kind: "desk",
       appBundlePath: "/Applications/Scout.app",
-      helperPath: "/Applications/Scout.app/Contents/Library/LoginItems/ScoutMenu.app",
-      bundleId: "app.openscout.scout.menu",
-      processName: "ScoutMenu",
+      helperPath: "/Applications/Scout.app/Contents/Library/LoginItems/ScoutDesk.app",
+      bundleId: "app.openscout.desk",
+      processName: "scout-desk",
+      mode: "installed-app",
     });
+  });
 
-    // Electron Scout.app without ScoutMenu.app returns null (never launches ScoutCompanion or backups).
-    const electronOnly = new Set([
+  test("supports earlier ScoutCompanion.app helper name inside Electron Scout.app", () => {
+    const files = new Set([
       "/Applications/Scout.app",
       "/Applications/Scout.app/Contents/Library/LoginItems/ScoutCompanion.app",
     ]);
     expect(resolveInstalledMenuTarget({
       env: {},
       home: "/Users/example",
-      exists: (path) => electronOnly.has(path),
+      exists: (path) => files.has(path),
+    })).toEqual({
+      kind: "desk",
+      appBundlePath: "/Applications/Scout.app",
+      helperPath: "/Applications/Scout.app/Contents/Library/LoginItems/ScoutCompanion.app",
+      bundleId: "app.openscout.desk",
+      processName: "scout-desk",
+      mode: "installed-app",
+    });
+  });
+
+  test("resolves standalone /Applications/Scout Desk.app when Scout.app is absent", () => {
+    const files = new Set(["/Applications/Scout Desk.app"]);
+    expect(resolveInstalledMenuTarget({
+      env: {},
+      home: "/Users/example",
+      exists: (path) => files.has(path),
+    })).toEqual({
+      kind: "desk",
+      appBundlePath: "/Applications/Scout Desk.app",
+      helperPath: "/Applications/Scout Desk.app",
+      bundleId: "app.openscout.desk",
+      processName: "scout-desk",
+      mode: "installed-app",
+    });
+  });
+
+  test("rejects foreign bundles wearing a Scout Desk filename", () => {
+    const files = new Set(["/Applications/Scout Desk.app"]);
+    expect(resolveInstalledMenuTarget({
+      env: {},
+      home: "/Users/example",
+      exists: (path) => files.has(path),
+      bundleIdOf: () => "com.example.not-scout",
     })).toBeNull();
   });
 
-  test("rejects backup, archive, Trash, DMG, and AppTranslocation bundle paths", () => {
+  test("falls back to retired ScoutMenu.app when no Desk bundle exists or when --legacy is set", () => {
+    const retiredOnly = new Set([
+      "/Applications/Scout.app",
+      "/Applications/Scout.app/Contents/Library/LoginItems/ScoutMenu.app",
+    ]);
+    expect(resolveInstalledMenuTarget({
+      env: {},
+      home: "/Users/example",
+      exists: (path) => retiredOnly.has(path),
+    })).toEqual({
+      kind: "retired-menu",
+      appBundlePath: "/Applications/Scout.app",
+      helperPath: "/Applications/Scout.app/Contents/Library/LoginItems/ScoutMenu.app",
+      bundleId: "app.openscout.scout.menu",
+      processName: "ScoutMenu",
+      mode: "installed-app",
+    });
+
+    const both = new Set([
+      "/Applications/Scout.app",
+      "/Applications/Scout.app/Contents/Library/LoginItems/ScoutDesk.app",
+      "/Applications/ScoutMenu.app",
+    ]);
+    expect(resolveInstalledMenuTarget({
+      env: {},
+      home: "/Users/example",
+      exists: (path) => both.has(path),
+      legacy: true,
+    })).toEqual({
+      kind: "retired-menu",
+      appBundlePath: "/Applications/ScoutMenu.app",
+      helperPath: "/Applications/ScoutMenu.app",
+      bundleId: "app.openscout.scout.menu",
+      processName: "ScoutMenu",
+      mode: "installed-app",
+    });
+  });
+
+  test("resolves local checkout Desk builds from either an app checkout or workspace root", () => {
+    const standaloneFiles = new Set([
+      "/workspace/app-repo/apps/companion/app/dist/Scout Desk.app",
+    ]);
+    expect(resolveRepoMenuTarget("/workspace", {
+      exists: (path) => standaloneFiles.has(path),
+      listChildDirs: (dir) => dir === "/workspace" ? ["/workspace/app-repo"] : [],
+    })).toEqual({
+      kind: "desk",
+      appBundlePath: "/workspace/app-repo/apps/companion/app/dist/Scout Desk.app",
+      helperPath: "/workspace/app-repo/apps/companion/app/dist/Scout Desk.app",
+      bundleId: "app.openscout.desk",
+      processName: "scout-desk",
+      mode: "repo-build",
+    });
+
+    const electronFiles = new Set([
+      "/workspace/desktop-repo/apps/electron/dist/release/mac-arm64/Scout.app",
+      "/workspace/desktop-repo/apps/electron/dist/release/mac-arm64/Scout.app/Contents/Library/LoginItems/ScoutDesk.app",
+    ]);
+    expect(resolveRepoMenuTarget("/workspace", {
+      exists: (path) => electronFiles.has(path),
+      listChildDirs: (dir) => dir === "/workspace" ? ["/workspace/desktop-repo"] : [],
+    })).toEqual({
+      kind: "desk",
+      appBundlePath: "/workspace/desktop-repo/apps/electron/dist/release/mac-arm64/Scout.app",
+      helperPath: "/workspace/desktop-repo/apps/electron/dist/release/mac-arm64/Scout.app/Contents/Library/LoginItems/ScoutDesk.app",
+      bundleId: "app.openscout.desk",
+      processName: "scout-desk",
+      mode: "repo-build",
+    });
+  });
+
+  test("rejects backup, archive, previous-swap, Trash, DMG, and AppTranslocation bundle paths", () => {
     expect(isDisallowedMenuBundlePath("/Users/example/scout-backup-20261005-203548/Applications/Scout.app")).toBe(true);
-    expect(isDisallowedMenuBundlePath("/Volumes/Scout/ScoutMenu.app")).toBe(true);
+    expect(isDisallowedMenuBundlePath("/Users/example/repo/apps/electron/dist/previous/Scout.app/Contents/Library/LoginItems/ScoutDesk.app")).toBe(true);
+    expect(isDisallowedMenuBundlePath("/Users/example/repo/apps/electron/dist/release.prev/mac-arm64/Scout.app")).toBe(true);
+    expect(isDisallowedMenuBundlePath("/Volumes/Scout/ScoutDesk.app")).toBe(true);
     expect(isDisallowedMenuBundlePath("/Users/example/.Trash/ScoutMenu.app")).toBe(true);
     expect(isDisallowedMenuBundlePath("/private/var/folders/x/AppTranslocation/abc/d/ScoutMenu.app")).toBe(true);
-    expect(isDisallowedMenuBundlePath("/Applications/ScoutMenu.app")).toBe(false);
+    expect(isDisallowedMenuBundlePath("/Applications/Scout.app")).toBe(false);
 
     // Explicit env override pointing at a backup folder is ignored.
     expect(resolveInstalledMenuTarget({
-      env: { OPENSCOUT_MENU_BUNDLE_PATH: "/Users/example/scout-backup-20261005-203548/Applications/Scout.app/Contents/Library/LoginItems/ScoutMenu.app" },
+      env: { OPENSCOUT_DESK_BUNDLE_PATH: "/Users/example/repo/apps/electron/dist/previous/Scout.app/Contents/Library/LoginItems/ScoutDesk.app" },
       home: "/Users/example",
-      exists: (path) => path === "/Applications/ScoutMenu.app" || path.includes("scout-backup"),
-    })?.helperPath).toBe("/Applications/ScoutMenu.app");
+      exists: (path) => path === "/Applications/Scout Desk.app" || path.includes("dist/previous"),
+    })?.helperPath).toBe("/Applications/Scout Desk.app");
+  });
+
+  test("separates main scout-desk process from mic/hyper-guard workers and foreign/retired copies", () => {
+    expect(isDeskWorkerArgs("/Applications/Scout Desk.app/Contents/MacOS/scout-desk --fab-mic-worker --fab-mic-warm")).toBe(true);
+    expect(isDeskWorkerArgs("/Applications/Scout Desk.app/Contents/MacOS/scout-desk --fab-hyper-guard")).toBe(true);
+    expect(isDeskWorkerArgs("/Applications/Scout Desk.app/Contents/MacOS/scout-desk")).toBe(false);
+
+    const target = {
+      kind: "desk" as const,
+      helperPath: "/Applications/Scout Desk.app",
+      processName: "scout-desk",
+    };
+    const snapshot = classifyMenuProcesses([
+      proc(10, "/Applications/Scout Desk.app/Contents/MacOS/scout-desk"),
+      proc(11, "/Applications/Scout Desk.app/Contents/MacOS/scout-desk --fab-mic-worker --fab-mic-warm"),
+      proc(12, "/Applications/Scout Desk.app/Contents/MacOS/scout-desk --fab-hyper-guard"),
+      proc(20, "/Users/example/other/ScoutDesk.app/Contents/MacOS/scout-desk"),
+      proc(21, "/Users/example/other/ScoutDesk.app/Contents/MacOS/scout-desk --fab-mic-worker"),
+      proc(30, "/Applications/ScoutMenu.app/Contents/MacOS/ScoutMenu"),
+    ], target);
+
+    expect(snapshot.ours).toEqual([10]);
+    expect(snapshot.ourWorkers).toEqual([11, 12]);
+    expect(snapshot.others).toEqual([{ pid: 20, executable: "/Users/example/other/ScoutDesk.app/Contents/MacOS/scout-desk" }]);
+    expect(snapshot.retired).toEqual([{ pid: 30, executable: "/Applications/ScoutMenu.app/Contents/MacOS/ScoutMenu" }]);
+  });
+});
+
+describe("runMenuCommand lifecycle", () => {
+  function mockContext() {
+    const values: Array<{ value: unknown; rendered: string }> = [];
+    const texts: string[] = [];
+    const context = {
+      cwd: "/workspace",
+      env: {},
+      output: {
+        writeText: (text: string) => texts.push(text),
+        writeValue: (value: unknown, render: (v: unknown) => string) => {
+          values.push({ value, rendered: render(value) });
+        },
+      },
+    } as unknown as Parameters<typeof runMenuCommand>[0];
+    return { context, values, texts };
+  }
+
+  test("launches Scout Desk even when only orphaned background workers are running", async () => {
+    const { context, values } = mockContext();
+    const opened: string[] = [];
+    const helperPath = "/Applications/Scout.app/Contents/Library/LoginItems/ScoutDesk.app";
+    let launched = false;
+
+    await runMenuCommand(context, [], {
+      platform: "darwin",
+      ensureTelemetry: async () => {},
+      resolveInstalled: () => ({
+        kind: "desk",
+        appBundlePath: "/Applications/Scout.app",
+        helperPath,
+        bundleId: "app.openscout.desk",
+        processName: "scout-desk",
+        mode: "installed-app",
+      }),
+      readProcesses: () => launched
+        ? [proc(100, `${helperPath}/Contents/MacOS/scout-desk`), proc(101, `${helperPath}/Contents/MacOS/scout-desk --fab-mic-worker`)]
+        : [proc(101, `${helperPath}/Contents/MacOS/scout-desk --fab-mic-worker`)],
+      openBundle: (path) => {
+        opened.push(path);
+        launched = true;
+        return { ok: true, stdout: "", stderr: "" };
+      },
+    });
+
+    expect(opened).toEqual([helperPath]);
+    expect(values[0]?.rendered).toContain("Opened Scout Desk.");
+  });
+
+  test("restart stops owned main process and workers without touching foreign copies", async () => {
+    const { context, values } = mockContext();
+    const stopped: number[][] = [];
+    const opened: string[] = [];
+    const helperPath = "/Applications/Scout.app/Contents/Library/LoginItems/ScoutDesk.app";
+
+    await runMenuCommand(context, ["restart"], {
+      platform: "darwin",
+      ensureTelemetry: async () => {},
+      resolveInstalled: () => ({
+        kind: "desk",
+        appBundlePath: "/Applications/Scout.app",
+        helperPath,
+        bundleId: "app.openscout.desk",
+        processName: "scout-desk",
+        mode: "installed-app",
+      }),
+      readProcesses: () => [
+        proc(100, `${helperPath}/Contents/MacOS/scout-desk`),
+        proc(101, `${helperPath}/Contents/MacOS/scout-desk --fab-hyper-guard`),
+        proc(200, "/Users/example/other/ScoutDesk.app/Contents/MacOS/scout-desk"),
+      ],
+      stopPids: async (pids) => {
+        stopped.push(pids);
+        return { survivors: [] };
+      },
+      openBundle: (path) => {
+        opened.push(path);
+        return { ok: true, stdout: "", stderr: "" };
+      },
+    });
+
+    expect(stopped).toEqual([[100, 101]]);
+    expect(opened).toEqual([helperPath]);
+    expect(values[0]?.rendered).toContain("Restarted Scout Desk.");
+    expect(values[0]?.rendered).toContain("Another Scout Desk process is running (pid 200)");
   });
 });

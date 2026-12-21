@@ -5,9 +5,13 @@ import { defaultDeskRoutinesDir, discoverDeskRoutines } from "@openscout/runtime
 import type { ScoutCommandContext } from "../context.ts";
 import { ScoutCliError } from "../errors.ts";
 import { resolveScoutBrokerUrl } from "../../lib/core/broker/service.ts";
+import { runMenuCommand, type ScoutMenuDependencies } from "./menu.ts";
+
+const DESK_LIFECYCLE_VERBS = new Set(["open", "launch", "start", "restart", "quit", "stop", "build"]);
 
 const DESK_USAGE = `Usage:
   scout desk [status]
+  scout desk open | launch | start | restart | quit | stop | build
   scout desk callout <text> [--source <id>] [--tone warm|atc|info|alert] [--ttl 15m] [--speak] [--action-label <label>] [--url <url>] [--session <id>] [--expand decisions|search]
   scout desk callout --clear [--id <id> | --source <id>]
   scout desk loose-end <title> --key <key> [--source <id>] [--project <name>] [--subtitle <text>] [--url <url>] [--session <id>]
@@ -16,10 +20,11 @@ const DESK_USAGE = `Usage:
 
 export const DESK_HELP = `${DESK_USAGE}
 
-Publish or inspect local signals on the Scout Desk conduit:
-  - callout    Ephemeral 1-line note in the Desk top strip (replaces prior callout per source).
-  - loose-end  Idempotent item in 02 LOOSE ENDS (persists until cleared on Desk or by routine).
-  - routines   List or run local Eve-aligned routines from ~/.openscout/desk/routines/<id>/AGENT.md.`;
+Launch or control the Scout Desk menu bar app, or publish local signals on the Desk conduit:
+  - open/launch/restart/quit  Control the macOS Scout Desk menu bar app (same as \`scout menu\`).
+  - callout                   Ephemeral 1-line note in the Desk top strip (replaces prior callout per source).
+  - loose-end                 Idempotent item in 02 LOOSE ENDS (persists until cleared on Desk or by routine).
+  - routines                  List or run local Eve-aligned routines from ~/.openscout/desk/routines/<id>/AGENT.md.`;
 
 export function parseDurationMs(raw: string): number {
   const trimmed = raw.trim().toLowerCase();
@@ -275,12 +280,20 @@ async function runRoutinesSubcommand(context: ScoutCommandContext, rawArgs: stri
     `Ran ${runId}: ${published.callouts} callout(s), ${published.looseEnds} loose end(s) published`);
 }
 
-export async function runDeskCommand(context: ScoutCommandContext, args: string[]): Promise<void> {
+export async function runDeskCommand(
+  context: ScoutCommandContext,
+  args: string[],
+  dependencies: { menu?: ScoutMenuDependencies } = {},
+): Promise<void> {
   if (args.includes("--help") || args.includes("-h")) {
     context.output.writeText(DESK_HELP);
     return;
   }
   const sub = args[0];
+  if (sub && DESK_LIFECYCLE_VERBS.has(sub)) {
+    await runMenuCommand(context, args, dependencies.menu);
+    return;
+  }
   if (!sub || sub === "status") {
     const snapshot = await fetchDeskJson<DeskStateSnapshot>("/v1/desk");
     const routines = discoverDeskRoutines();
