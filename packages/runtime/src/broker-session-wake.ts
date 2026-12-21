@@ -18,6 +18,7 @@ import { compareLocalEndpointPreference, endpointCandidateState } from "./broker
 import { isCardlessSessionSpawnTransport } from "./harness-adapter/runtime-descriptors.js";
 import { findLiveClaudeSession } from "./claude-session-records.js";
 import { sessionObservationMetadata, type LocalEndpointSessionObservation } from "./session-observation.js";
+import { resolveOpenScoutSupportPaths } from "./support-paths.js";
 import { locateHarnessSession } from "./session-locator.js";
 import { execSystemFile } from "./system-probes/exec.js";
 
@@ -67,7 +68,7 @@ export type LocalSessionWakeDeps = {
    * app, or another app-server). Only consulted when the caller opts into
    * `forkIfLive`; plain exact-session wakes keep the park-until-released path.
    */
-  isCodexThreadLive?: (threadId: string) => Promise<boolean>;
+  isCodexThreadLive?: (threadId: string, options?: { codexHome?: string }) => Promise<boolean>;
   /** Mints the native id for a new fork. Test seam. */
   createForkSessionId?: () => string;
   log?: (message: string) => void;
@@ -303,7 +304,10 @@ export async function wakeLocalHarnessSession(
   // second writer on a thread the operator still has open.
   if (session.harness === "codex" && input.forkIfLive) {
     try {
-      if (await (deps.isCodexThreadLive ?? isCodexThreadHeldByWriter)(session.nativeSessionId)) {
+      const options = session.codexBackgroundHome
+        ? { codexHome: join(resolveOpenScoutSupportPaths().runtimeDirectory, session.codexBackgroundHome) }
+        : undefined;
+      if (await (deps.isCodexThreadLive ?? isCodexThreadHeldByWriter)(session.nativeSessionId, options)) {
         return {
           ok: false,
           reason: "session_live_fork_unsupported",
@@ -332,6 +336,9 @@ export async function wakeLocalHarnessSession(
   try {
     const actor = buildCardlessSessionActor(cardlessInput);
     const endpoint = buildCardlessSessionEndpoint(cardlessInput);
+    if (session.codexBackgroundHome) {
+      endpoint.metadata = { ...endpoint.metadata, codexBackgroundHome: session.codexBackgroundHome };
+    }
     await deps.registry.upsertActor(actor);
     await deps.registry.upsertEndpoint(endpoint);
     deps.log?.(

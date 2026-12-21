@@ -148,6 +148,7 @@ import {
 import {
   relayAgentLogsDirectory,
   relayAgentRuntimeDirectory,
+  CODEX_BACKGROUND_HOMES,
   resolveOpenScoutSupportPaths,
 } from "./support-paths.js";
 import { sharedMcpLaunchEnvironment } from "./shared-mcp.js";
@@ -3228,6 +3229,12 @@ export function codexConnectionForEndpoint(
  * therefore appear as top-level tasks in the normal Codex app.
  */
 export function codexHomeForEndpoint(endpoint: AgentEndpoint): string {
+  // A flat wake of a Scout-created thread found its rollout in this
+  // instance. Do not let endpoint metadata select an arbitrary directory.
+  if (endpoint.metadata?.flatDispatch === true) {
+    const store = CODEX_BACKGROUND_HOMES.find((name) => name === endpoint.metadata?.codexBackgroundHome);
+    if (store) return join(resolveOpenScoutSupportPaths().runtimeDirectory, store);
+  }
   // SCO-098: a thread Scout did not create lives in the operator store, no
   // matter where this endpoint is placed — resuming it through the background
   // home cannot find its rollout ("no rollout found for thread id").

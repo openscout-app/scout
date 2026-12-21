@@ -21,6 +21,7 @@ import {
   type LocalSessionWakeDeps,
   type PeerSessionWakeResponse,
 } from "./broker-session-wake.js";
+import { buildCodexEndpointSessionOptions } from "./local-agents.js";
 import { locateHarnessSession, type SessionLocateResult } from "./session-locator.js";
 
 const NATIVE_SESSION_ID = "4fad8bb9-b4d3-4432-be75-8cfd636e78c0";
@@ -135,6 +136,43 @@ describe("wakeLocalHarnessSession", () => {
       transport: "antigravity_acp",
       metadata: { externalSessionId: NATIVE_SESSION_ID },
     });
+  });
+
+  test("a managed Codex reply checks the writer lock and resumes in the rollout's own store", async () => {
+    const root = mkdtempSync(join(tmpdir(), "scout-wake-managed-"));
+    const saved = { HOME: process.env.HOME, OPENSCOUT_STATE_DIR: process.env.OPENSCOUT_STATE_DIR };
+    try {
+      process.env.HOME = root;
+      process.env.OPENSCOUT_STATE_DIR = root;
+      const home = join(root, "runtime", "codex-background-home");
+      const day = join(home, "sessions", "2026", "08", "03");
+      mkdirSync(day, { recursive: true });
+      // A migration may leave the older rollout outside the current default.
+      mkdirSync(home + ".noindex");
+      writeFileSync(join(day, `rollout-${NATIVE_SESSION_ID}.jsonl`),
+        JSON.stringify({ type: "session_meta", payload: { id: NATIVE_SESSION_ID, cwd: root } }));
+      const input = { nativeSessionId: NATIVE_SESSION_ID, harness: "codex" as const, forkIfLive: true };
+      expect(locateHarnessSession({ ...input, codexSessionsRoot: join(root, "other") }).ok).toBe(false);
+      const { deps, upsertedEndpoints } = createLocalDeps();
+      delete deps.locate;
+      let live = true;
+      let checked: string | undefined;
+      deps.isCodexThreadLive = async (_, options) => { checked = options?.codexHome; return live; };
+      expect(await wakeLocalHarnessSession(deps, input)).toMatchObject({ ok: false, reason: "session_live_fork_unsupported" });
+      expect(checked).toBe(home);
+      expect(upsertedEndpoints).toHaveLength(0);
+      live = false;
+      expect((await wakeLocalHarnessSession(deps, input)).ok).toBe(true);
+      expect(buildCodexEndpointSessionOptions(upsertedEndpoints[0]!)).toMatchObject({
+        env: { CODEX_HOME: home }, threadId: NATIVE_SESSION_ID, requireExistingThread: true,
+      });
+    } finally {
+      for (const [key, value] of Object.entries(saved)) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 
   test("a caller in another folder wakes the session in the session's own folder", async () => {
