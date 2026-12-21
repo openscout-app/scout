@@ -5168,6 +5168,24 @@ const meshApprovalWatch = createMeshApprovalWatch({
 // OPENSCOUT_MESH_PEER_LINKS=0 turns the reading side off; this node's own
 // stream is served either way.
 const spinePeerMirror = new SpinePeerMirror(spineBridge.kernel.writer);
+function activeTrustedPeerNodeIds(): Set<string> {
+  const active = new Set<string>();
+  const nowMs = Date.now();
+  for (const peer of trustedPeerStore?.listTrustedPeers() ?? []) {
+    if (peer.revokedAt || !peer.nodeId || peer.nodeId === nodeId) continue;
+    if (peer.expiresAt && peer.expiresAt <= nowMs) continue;
+    active.add(peer.nodeId);
+  }
+  return active;
+}
+function purgeRevokedPeerMirrors(): void {
+  const active = activeTrustedPeerNodeIds();
+  for (const entry of spinePeerMirror.summary()) {
+    if (!active.has(entry.originNodeId)) {
+      spinePeerMirror.forgetPeer(entry.originNodeId);
+    }
+  }
+}
 const meshPeerLinks = process.env.OPENSCOUT_MESH_PEER_LINKS === "0" ? null : createMeshPeerLinks({
   peerFetch: daemonMeshPeerFetch,
   mirror: spinePeerMirror,
@@ -5181,6 +5199,9 @@ const meshPeerLinks = process.env.OPENSCOUT_MESH_PEER_LINKS === "0" ? null : cre
   }),
   log: (message) => console.log(`[openscout-runtime] ${message}`),
 });
+if (!meshPeerLinks) {
+  purgeRevokedPeerMirrors();
+}
 
 async function forwardAttachmentHostRead(input: import("./host-web-request.js").HostWebRequest & { nodeId: string }): Promise<import("./host-web-request.js").HostWebResponse> {
   const authority = runtime.node(input.nodeId);
@@ -7094,7 +7115,12 @@ const routeRequest = createBrokerHttpRouter({
       listTrustedPeers: () => trustedPeerStore.listTrustedPeers(),
       listHeldTrustedPeers: () => trustedPeerStore.listHeldTrustedPeers(),
       trustedPeer: (keyId) => trustedPeerStore.trustedPeer(keyId),
-      revokeTrustedPeer: (keyId, at) => trustedPeerStore.revokeTrustedPeer(keyId, at),
+      revokeTrustedPeer: (keyId, at) => {
+        const result = trustedPeerStore.revokeTrustedPeer(keyId, at);
+        if (meshPeerLinks) meshPeerLinks.reconcile();
+        else purgeRevokedPeerMirrors();
+        return result;
+      },
       restoreTrustedPeer: (keyId) => trustedPeerStore.restoreTrustedPeer(keyId),
       upsertTrustedPeer: (peer, options) => {
         const superseded = trustedPeerStore.upsertTrustedPeer(peer, options);

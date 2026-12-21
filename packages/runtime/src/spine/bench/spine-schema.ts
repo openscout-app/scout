@@ -14,8 +14,9 @@ import { createHash, randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { ExplainedQuery } from "./query-plan.js";
+import { SPINE_SCHEMA_VERSION } from "../types.js";
 
-export const SPINE_SCHEMA_VERSION = 1;
+export { SPINE_SCHEMA_VERSION };
 export const INLINE_BODY_MAX_BYTES = 64 * 1024; // 64 KiB inline threshold
 export const MAX_PAGE_RESPONSE_BYTES = 256 * 1024; // 256 KiB hard wire cap
 export const BODY_PREVIEW_MAX_BYTES = 180;

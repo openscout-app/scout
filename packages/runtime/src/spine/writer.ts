@@ -10,6 +10,7 @@ import { verifyShadowCommitSeal, type SpineShadowCommitSeal } from "./shadow-sea
 import {
   applySpineWriterPragmas,
   initializeSpineSchema,
+  preflightSpineSchemaVersion,
   readSpineHead,
   SPINE_JOURNAL_SYNC_READ_SQL,
   SPINE_JOURNAL_SYNC_WRITE_SQL,
@@ -634,6 +635,7 @@ export class SpineWriter {
     const db = openRuntimeSqliteDatabase(safePaths.dbPath, { create: true });
     let head: SpineHead;
     try {
+      preflightSpineSchemaVersion(db);
       applySpineWriterPragmas(db, options.synchronous ?? "NORMAL");
       head = initializeSpineSchema(db, { nodeId: options.nodeId });
     } catch (error) {

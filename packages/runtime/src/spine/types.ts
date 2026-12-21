@@ -378,7 +378,8 @@ export type SpineErrorCode =
   | "stale_batch"
   | "missing_blob"
   | "record_too_large"
-  | "payload_too_large";
+  | "payload_too_large"
+  | "schema_version_unsupported";
 
 export class SpineError extends Error {
   constructor(

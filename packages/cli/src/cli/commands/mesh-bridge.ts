@@ -433,10 +433,21 @@ export function meshBridgeConnectorUrl(relayUrl: string): string {
   return relayUrl;
 }
 
+/** Derive a unique, URL-safe default bridge node name from the machine's hostname. */
+export function defaultMeshBridgeNodeName(host = hostname()): string {
+  const normalized = host
+    .replace(/\.local$/iu, "")
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]+/gu, "-")
+    .replace(/^-+|-+$/gu, "");
+  return normalized || "default";
+}
+
 async function connectBridge(context: ScoutCommandContext, args: string[]): Promise<void> {
   const existing = loadConfigFile(defaultConfigPath());
   const relayUrl = readFlag(args, "--relay") ?? existing?.relayUrl ?? DEFAULT_OPENSCOUT_MESH_RELAY_URL;
-  const node = (readFlag(args, "--node") ?? existing?.node ?? "default").toLowerCase();
+  const node = (readFlag(args, "--node") ?? existing?.node ?? defaultMeshBridgeNodeName()).toLowerCase();
   const label = readFlag(args, "--label") ?? hostname().replace(/\.local$/, "");
   const openBrowser = !args.includes("--no-open");
 
