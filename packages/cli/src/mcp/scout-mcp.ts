@@ -6607,7 +6607,7 @@ export function createScoutMcpServer(options: {
         input.currentDirectory,
         options.defaultCurrentDirectory,
       );
-      const scopes = normalizeScoutSearchScopes(input.scope, ["agents", "hosts"]);
+      const scopes = normalizeScoutSearchScopes(input.scope, ["agents", "hosts", "sessions"]);
       const scopeSet = new Set<ScoutSearchScope>(scopes);
       const terms = normalizeScoutSearchTerms(input.query);
       const filters = extractScoutSearchFilters(input as Record<string, unknown>);
@@ -6618,6 +6618,7 @@ export function createScoutMcpServer(options: {
         hosts: scopeSet.has("hosts") ? "checked" : "not_requested",
         rooms: scopeSet.has("rooms") ? "unavailable" : "not_requested",
       };
+      let radarTruncated = false;
       const results: ScoutSearchResultItem[] = [];
       const totalByScope: Partial<Record<ScoutSearchScope, number>> = {};
 
@@ -6657,7 +6658,12 @@ export function createScoutMcpServer(options: {
                 ...(maxAgeSeconds !== undefined ? { maxAgeSeconds } : {}),
                 limit: 50,
               });
+              if (!radar || radar.availability === "unavailable") {
+                scopeStatus.sessions = "unavailable";
+                return [] as ObservedSessionRadar["sessions"];
+              }
               scopeStatus.sessions = "checked";
+              radarTruncated = Boolean(radar.truncated || radar.availability === "partial");
               return radar.sessions;
             } catch {
               scopeStatus.sessions = "unavailable";
@@ -6890,7 +6896,7 @@ export function createScoutMcpServer(options: {
 
       const sorted = sortScoutSearchResults(results);
       const sliced = sorted.slice(0, limit);
-      const requestedErrors = scopes.every((s) => scopeStatus[s] === "error" || scopeStatus[s] === "unavailable");
+      const requestedDegraded = scopes.some((s) => scopeStatus[s] === "error" || scopeStatus[s] === "unavailable");
       const structuredContent = {
         currentDirectory: resolvedCurrentDirectory,
         query: terms,
@@ -6898,8 +6904,8 @@ export function createScoutMcpServer(options: {
         results: sliced,
         coverage: {
           scopes: scopeStatus,
-          host: requestedErrors ? "unverified" : "checked",
-          truncated: sorted.length > sliced.length,
+          host: requestedDegraded ? "unverified" : "checked",
+          truncated: sorted.length > sliced.length || radarTruncated,
           totalByScope,
         },
       };

@@ -492,6 +492,14 @@ export async function startScoutMeshMcpBridge(
   const mailboxAbort = new AbortController();
   let mailboxReconnect: ReturnType<typeof setTimeout> | null = null;
   let mailboxAttempt = 0;
+  let lastMailboxErrorCategory: string | null = null;
+  const classifyMailboxError = (error: unknown): string => {
+    const msg = error instanceof Error ? error.message.toLowerCase() : "";
+    if (msg.includes("refused")) return "event_stream_refused";
+    if (msg.includes("timeout") || msg.includes("timed out")) return "timeout";
+    if (msg.includes("abort")) return "aborted";
+    return "unavailable";
+  };
   const watchMailbox = () => {
     if (closed) return;
     void watchMailboxNotifications({
@@ -503,10 +511,19 @@ export async function startScoutMeshMcpBridge(
       // while the owner's GET stream is still connected but has not POSTed again.
       onNotification: ({ agent, payload }) => {
         mailboxAttempt = 0;
+        if (lastMailboxErrorCategory !== null) {
+          lastMailboxErrorCategory = null;
+          log("bridge: mailbox event stream recovered");
+        }
         sendRaw({ v: 1, kind: "mcp_notify", id: crypto.randomUUID(), agent, payload });
       },
     }).catch((error) => {
-      if (!closed) log("bridge: mailbox event stream unavailable");
+      if (closed) return;
+      const category = classifyMailboxError(error);
+      if (category !== lastMailboxErrorCategory) {
+        lastMailboxErrorCategory = category;
+        log(`bridge: mailbox event stream ${category} (polling remains available)`);
+      }
     }).finally(() => {
       if (!closed) {
         const delay = Math.min(RECONNECT_MAX_DELAY_MS, 1_000 * 2 ** Math.min(mailboxAttempt++, 5));

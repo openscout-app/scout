@@ -30,6 +30,7 @@ function fixture() {
     const result = path === '/v1/actor' ? { items: [...Object.values(snap.actors ?? {}), ...Object.values(snap.agents ?? {}).map((a: any) => ({ kind: 'agent', ...a }))], hasMore: false }
       : path === '/v1/endpoint' ? { items: Object.values(snap.endpoints ?? {}), hasMore: false }
       : path === '/v1/nodes' ? { items: Object.values(snap.nodes ?? {}), hasMore: false }
+      : path === '/v1/observed-sessions/radar' ? (snap.radar ?? { availability: 'available', truncated: false, sessions: [] })
       : path === '/v1/flight' ? { items: Object.values(snap.flights ?? {}), hasMore: false }
       : path === '/v1/invocation' ? { items: Object.values(snap.invocations ?? {}), hasMore: false }
       : path === '/v1/message' ? { items: Object.values(snap.messages ?? {}), hasMore: false }
@@ -825,4 +826,74 @@ test('search returns typed agent and host hits with matchedOn and honest scope c
 
   const hostRes: any = await f.adapter.call('search', { scope: 'hosts', query: 'air' });
   expect(hostRes.results.map((r: any) => r.id)).toEqual(['air-local']);
+});
+
+test('default search returns unregistered live observed sessions with narrow metadata and honest coverage', async () => {
+  const f = fixture();
+  f.snap.actors['a1'] = { id: 'a1', kind: 'agent', handle: 'idle-card', displayName: 'Idle Card', selector: '@idle-card', metadata: { harness: 'codex' } };
+  f.snap.endpoints['ep1'] = { id: 'ep1', agentId: 'a1', state: 'idle' };
+  f.snap.nodes['workstation-1'] = { id: 'workstation-1', name: 'workstation-1.local', capabilities: ['tasks'] };
+  f.snap.radar = {
+    availability: 'available',
+    truncated: false,
+    sessions: [
+      {
+        identity: { nodeId: 'workstation-1', harness: 'antigravity', nativeSessionId: '33d716ad-9a41' },
+        activity: { state: 'working', lastActivityAt: Date.now() - 5_000 },
+        links: [],
+        repoName: 'demo-app',
+        cwd: '/Users/example/dev/demo-app',
+        model: 'gemini-neon',
+        headline: 'SECRET PROMPT TEXT THAT MUST NEVER LEAK',
+        goal: 'SECRET GOAL',
+        files: ['/Users/example/.env'],
+        blockers: ['SECRET BLOCKER'],
+      },
+      {
+        identity: { nodeId: 'workstation-1', harness: 'claude', nativeSessionId: 'linked-1' },
+        activity: { state: 'idle', lastActivityAt: Date.now() - 10_000 },
+        links: [{ kind: 'agent', id: 'reviewer.workstation-1' }],
+        repoName: 'scout',
+      },
+    ],
+  };
+
+  const res: any = await f.adapter.call('search', {});
+  expect(res.scopes).toEqual(['agents', 'hosts', 'sessions']);
+  expect(res.coverage.host).toBe('checked');
+  expect(res.coverage.scopes).toEqual({
+    agents: 'checked',
+    sessions: 'checked',
+    hosts: 'checked',
+    rooms: 'not_requested',
+  });
+  const agy = res.results.find((r: any) => r.kind === 'session' && r.harness === 'antigravity');
+  expect(agy).toMatchObject({
+    kind: 'session',
+    source: 'host',
+    id: 'workstation-1/antigravity/33d716ad-9a41',
+    address: 'workstation-1/antigravity/33d716ad-9a41',
+    displayName: 'antigravity · demo-app',
+    project: 'demo-app',
+    harness: 'antigravity',
+    state: 'working',
+    routable: false,
+  });
+  // Verify sensitive prompt/goal/path/blocker fields never leak over hosted bridge search.
+  const serialized = JSON.stringify(res);
+  expect(serialized).not.toContain('SECRET PROMPT');
+  expect(serialized).not.toContain('SECRET GOAL');
+  expect(serialized).not.toContain('SECRET BLOCKER');
+  expect(serialized).not.toContain('/Users/example');
+
+  const linked = res.results.find((r: any) => r.kind === 'session' && r.harness === 'claude');
+  expect(linked).toMatchObject({ handle: 'reviewer.workstation-1', address: '@reviewer.workstation-1', routable: true });
+  expect(agy.detail).toContain('projectPath');
+  expect(linked.detail).toContain('@reviewer.workstation-1');
+
+  // Unavailable radar reports sessions: unavailable and host: unverified (never silent empty checked).
+  f.snap.radar = { availability: 'unavailable', truncated: false, sessions: [] };
+  const degraded: any = await f.adapter.call('search', { scope: 'sessions' });
+  expect(degraded.coverage.scopes.sessions).toBe('unavailable');
+  expect(degraded.coverage.host).toBe('unverified');
 });

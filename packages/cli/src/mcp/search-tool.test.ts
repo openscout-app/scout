@@ -115,13 +115,13 @@ describe("unified MCP search tool", () => {
     const [a, b] = InMemoryTransport.createLinkedPair();
     await Promise.all([server.connect(b), client.connect(a)]);
     try {
-      // Zero-arg search({}) returns default overview across agents + hosts
+      // Zero-arg search({}) returns default overview across agents + hosts + sessions
       const empty = await client.callTool({ name: "search", arguments: {} });
       expect(empty.isError).toBeFalsy();
       const emptyData = empty.structuredContent as any;
-      expect(emptyData.scopes).toEqual(["agents", "hosts"]);
+      expect(emptyData.scopes).toEqual(["agents", "hosts", "sessions"]);
       expect(emptyData.query).toEqual([]);
-      expect(emptyData.results.length).toBeGreaterThanOrEqual(3);
+      expect(emptyData.results.length).toBeGreaterThanOrEqual(4);
 
       const multi = await client.callTool({
         name: "search",
