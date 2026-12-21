@@ -409,8 +409,9 @@ export class SpinePeerMirror {
         if (!Number.isSafeInteger(entry.rev) || entry.rev < 0) throw new Error("Invalid source version");
         const deleted = entry.op === "del";
         if (!deleted && !entry.record) throw new Error("Missing adapter record");
-        // Canonical handoff IDs carry the feed cursor (which may itself contain colons).
-        const cursor = /^vercel-board:[^:]+:(.+)$/.exec(entry.id)?.[1];
+        // Adapter handoffs are work events with an explicit feed cursor, not an ID namespace.
+        const cursor = entry.coll === "work_event" && entry.record && "cursor" in entry.record
+          && typeof entry.record.cursor === "string" ? entry.record.cursor : null;
         if (cursor && !db.query(`INSERT INTO adapter_handoff VALUES (?1,?2)
           ON CONFLICT DO NOTHING RETURNING cursor`).get(origin, cursor)) continue;
         const sql = cursor

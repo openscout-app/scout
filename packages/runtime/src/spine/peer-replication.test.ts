@@ -164,7 +164,7 @@ describe("peer change stream", () => {
     expect(snapshot()).toEqual([]);
   });
 
-  test("origin and missing-to-null visibility changes retract previously shared records", () => {
+  test("origin and missing-to-null visibility changes retract previously shared records", async () => {
     const k = makeKernel();
     putConversation(k, "c", "shared");
     postMessage(k, "m", "c");
@@ -179,6 +179,16 @@ describe("peer change stream", () => {
     k.writer.commit({ op: "show.put", idem: next(), record: { ...show, shareMode: null } });
     expect(k.reader.visibilityEpoch()).toBeGreaterThan(middle);
     expect(snapshot()).toEqual(["c"]);
+    expect(k.reader.get("conversation", "c").record?.previewText).toBe("body of m");
+    const head = k.reader.head();
+    expect([...peerSnapshotEntries(k.reader, NODE, head.seq)][0]?.record).toMatchObject({ previewText: null });
+    const live = open(k, { after: head.seq, storeId: head.storeId, storeEpoch: head.storeEpoch });
+    putConversation(k, "c", "shared");
+    const { frames } = await readFrames(live.stream, f => f.some(x => x.event === "change"));
+    live.close();
+    expect(frames.find(x => x.event === "change")?.data).toMatchObject({
+      coll: "conversation", record: { previewText: null },
+    });
   });
 
   test("posts during a paged replacement cannot skip a parent or its member", () => {
@@ -352,7 +362,12 @@ describe("peer mirror", () => {
     const mirror = new SpinePeerMirror(makeKernel().writer);
     const origin = "vercel:one";
     const id = "vercel-board:conn:h1";
+    expect(mirror.applyAdapterPage({ origin, scope: "messages", from: null, to: "2", entries: [
+      message(1, id, "ordinary"), { ...message(2, id, ""), op: "del", rev: 2, record: undefined },
+    ] })).toBe(true);
+    expect(mirror.list()).toEqual([]);
     for (const [scope, rev] of [["claimed", 1], ["completed", 2]] as const) {
+      const id = rev === 1 ? "vercel-board:conn:h1" : "alternate-id";
       expect(mirror.applyAdapterPage({ origin, scope, from: null, to: "42", entries: [
         { ...message(rev, id, scope), rev, coll: "work_event", record: { id, kind: scope, cursor: "h1" } },
       ] })).toBe(true);
@@ -360,7 +375,7 @@ describe("peer mirror", () => {
     mirror.purgeRevokedPeers(new Set());
     expect(mirror.readAdapterCursor(origin, "completed")).toBe("42");
     expect(mirror.list()[0]?.record?.kind).toBe("claimed");
-    expect(mirror.mirrorHead()).toBe(1);
+    expect(mirror.mirrorHead()).toBe(3);
   });
 
   test("scoped CAS includes empty pages and terminal tombstones; snapshot and tail share one boundary", async () => {

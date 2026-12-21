@@ -92,6 +92,8 @@ export function createPeerChangeFilter(options: PeerChangeFilterOptions): SpineC
       : options.reader.get(entry.coll, entry.id).record;
     if (!record && entry.op !== "del") return null;
     if (!isRecordPeerShared(options, entry.coll, entry.id, record)) return null;
+    // Cached previews can outlive the message's visibility. Only ship bodies via filtered messages.
+    if (entry.coll === "conversation" && record) record = { ...record, previewText: null };
     if (entry.coll === "message" && record?.body === null && record.bodyRef) {
       record = options.reader.get(entry.coll, entry.id, { hydrateBlob: true }).record;
       if (!record) return null;
