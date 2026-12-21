@@ -9,6 +9,7 @@ import type { RuntimeHttpRequestLike, RuntimeHttpResponseLike } from "./portable
 function createTestHarness(options?: {
   probe?: (probe: unknown) => Promise<ScoutTrackerProbeResult>;
   nowStart?: number;
+  rejectFirstWake?: boolean;
 }) {
   let clock = options?.nowStart ?? 1_000_000;
   const actions = new Map<string, DurableAction>();
@@ -49,6 +50,7 @@ function createTestHarness(options?: {
     },
     wake: async ({ targetAgent, outcome, prompt, postId }) => {
       wakes.push({ targetAgent, outcome, prompt, postId });
+      if (options?.rejectFirstWake && wakes.length === 1) throw new Error("unreachable");
       return { invocationId: `inv-${wakes.length}` };
     },
     probe: options?.probe as never,
@@ -234,6 +236,41 @@ describe("TrackerRunner", () => {
     expect(h.looseEnds).toHaveLength(0);
     expect(h.wakes).toHaveLength(0);
     expect(h.timers).toHaveLength(0);
+  });
+
+  test("deferred successes survive a refused wake and ride one matching tracker callback", async () => {
+    let success = true;
+    const h = createTestHarness({ rejectFirstWake: true, probe: async () => success
+      ? { state: "succeeded", summary: "external success text" } : { state: "failed", summary: "failed" } });
+    h.runner.start();
+    const create = (ownerId = "owner", currentDirectory = "project", wakeAgent = "builder") => h.runner.create({
+      ownerId, currentDirectory, probe: { kind: "gh-pr", repo: "org/repo", pr: 1 },
+      callback: { wakeAgent, wakeOn: "defer_success" },
+    });
+    const receipt = await create();
+    const others = [await create("other"), await create("owner", "other"), await create("owner", "project", "other")];
+    await h.runner.checkDue();
+    expect(h.posts).toHaveLength(4);
+    expect(h.callouts).toHaveLength(0);
+    expect(h.wakes).toHaveLength(0);
+    success = false;
+    await create();
+    await h.runner.checkDue();
+    expect(h.wakes[0]?.prompt).toContain(receipt.id);
+    expect(h.runner.get(receipt.id)?.metadata?.receiptInvocationId).toBeUndefined();
+    await create();
+    await create();
+    await h.runner.checkDue();
+    expect(h.wakes).toHaveLength(3);
+    expect(h.wakes.slice(1).filter(w => w.prompt.includes(receipt.id))).toHaveLength(1);
+    expect(h.runner.get(receipt.id)?.metadata?.receiptInvocationId).toBeTruthy();
+    for (const wake of h.wakes) {
+      for (const other of others) expect(wake.prompt).not.toContain(other.id);
+      expect(wake.prompt).not.toContain("external success text");
+    }
+    await create();
+    await h.runner.checkDue();
+    expect(h.wakes.at(-1)?.prompt).not.toContain(receipt.id);
   });
 
   test("times out deterministically and fires callbacks once", async () => {
