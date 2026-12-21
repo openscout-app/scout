@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { existsSync, readdirSync, realpathSync } from "node:fs";
+import { existsSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -439,6 +439,55 @@ export function resolveRepoMenuTarget(
   return null;
 }
 
+export function verifyBuiltStandaloneDeskBundle(
+  buildRepoRoot: string,
+  env: NodeJS.ProcessEnv = process.env,
+  options: {
+    stat?: (path: string) => { isDirectory: () => boolean; isFile: () => boolean };
+    bundleIdOf?: (path: string) => string | null;
+    realPathOf?: (path: string) => string;
+  } = {},
+): ResolvedInstalledMenuTarget | null {
+  const stat = options.stat ?? statSync;
+  const bundleIdOf = options.bundleIdOf ?? readBundleIdentifier;
+  const realPathOf = options.realPathOf ?? safeRealpath;
+  const outDir = env.DESK_OUT?.trim()
+    ? resolve(env.DESK_OUT.trim())
+    : join(buildRepoRoot, "apps", "companion", "app", "dist");
+
+  for (const name of ["Scout Desk.app", SCOUT_DESK_HELPER_NAME] as const) {
+    const bundlePath = join(outDir, name);
+    let bundleStat: { isDirectory: () => boolean; isFile: () => boolean };
+    try {
+      bundleStat = stat(bundlePath);
+    } catch {
+      continue;
+    }
+    if (!bundleStat.isDirectory() || isDisallowedMenuBundlePath(bundlePath, realPathOf)) continue;
+
+    const executablePath = join(bundlePath, "Contents", "MacOS", SCOUT_DESK_EXECUTABLE_NAME);
+    let execStat: { isDirectory: () => boolean; isFile: () => boolean };
+    try {
+      execStat = stat(executablePath);
+    } catch {
+      continue;
+    }
+    if (!execStat.isFile()) continue;
+
+    if (classifyScoutBundleId(bundleIdOf(bundlePath)) !== "desk-helper") continue;
+
+    return {
+      kind: "desk",
+      appBundlePath: bundlePath,
+      helperPath: bundlePath,
+      bundleId: SCOUT_DESK_BUNDLE_ID,
+      processName: SCOUT_DESK_EXECUTABLE_NAME,
+      mode: "repo-build",
+    };
+  }
+  return null;
+}
+
 export function findRepoDeskBuildScript(
   startDirectory: string,
   exists: (path: string) => boolean = existsSync,
@@ -719,6 +768,7 @@ export type ScoutMenuDependencies = {
   resolveInstalled?: (options: { env: NodeJS.ProcessEnv; legacy: boolean }) => ResolvedInstalledMenuTarget | null;
   resolveRepo?: (startDirectory: string, options: { env?: NodeJS.ProcessEnv; legacy: boolean }) => ResolvedInstalledMenuTarget | null;
   findDeskBuildScript?: (startDirectory: string, env?: NodeJS.ProcessEnv) => string | null;
+  verifyBuiltDesk?: (buildRepoRoot: string, env: NodeJS.ProcessEnv) => ResolvedInstalledMenuTarget | null;
   findLegacyRepoHelper?: (startDirectory: string, env?: NodeJS.ProcessEnv) => string | null;
   runBuild?: (command: string, args: string[], options: { cwd?: string; env: NodeJS.ProcessEnv }) => void;
   ensureTelemetry?: (context: ScoutCommandContext, action: ScoutMenuAction) => Promise<void>;
@@ -944,6 +994,7 @@ export async function runMenuCommand(
   const resolveInstalled = dependencies.resolveInstalled ?? ((opts) => resolveInstalledMenuTarget(opts));
   const resolveRepo = dependencies.resolveRepo ?? ((dir, opts) => resolveRepoMenuTarget(dir, opts));
   const findDeskBuildScript = dependencies.findDeskBuildScript ?? ((dir, env) => findRepoDeskBuildScript(dir, existsSync, env));
+  const verifyBuiltDesk = dependencies.verifyBuiltDesk ?? ((root, env) => verifyBuiltStandaloneDeskBundle(root, env));
   const findLegacyRepoHelper = dependencies.findLegacyRepoHelper ?? ((dir, env) => findRepoLegacyMenuHelper(dir, existsSync, env));
   const runBuild = dependencies.runBuild ?? ((cmd, cmdArgs, opts) => {
     runProcess(cmd, cmdArgs, opts);
@@ -963,12 +1014,13 @@ export async function runMenuCommand(
           cwd: dirname(buildScript),
           env: context.env,
         });
-        const builtTarget = dependencies.resolveRepo
-          ? resolveRepo(buildRepoRoot, { env: context.env, legacy: false })
-          : resolveRepoMenuTarget(buildRepoRoot, { env: {}, legacy: false, listChildDirs: () => [] });
-        if (!builtTarget || !builtTarget.helperPath.startsWith(`${buildRepoRoot}/`)) {
+        const builtTarget = verifyBuiltDesk(buildRepoRoot, context.env);
+        if (!builtTarget) {
+          const expectedOutDir = context.env.DESK_OUT?.trim()
+            ? resolve(context.env.DESK_OUT.trim())
+            : join(buildRepoRoot, "apps", "companion", "app", "dist");
           throw new ScoutCliError(
-            `Scout Desk build finished, but no Desk bundle was found under ${join(buildRepoRoot, "apps", "companion", "app", "dist")}.`,
+            `Scout Desk build finished, but no valid Desk bundle (with Contents/MacOS/${SCOUT_DESK_EXECUTABLE_NAME} and bundle id ${SCOUT_DESK_BUNDLE_ID}) was found under ${expectedOutDir}.`,
           );
         }
         context.output.writeValue({

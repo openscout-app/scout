@@ -11,6 +11,7 @@ import {
   resolveInstalledMenuTarget,
   resolveRepoMenuTarget,
   runMenuCommand,
+  verifyBuiltStandaloneDeskBundle,
 } from "./menu.ts";
 
 function proc(pid: number, args: string): ProcessRecord {
@@ -395,16 +396,56 @@ describe("runMenuCommand lifecycle", () => {
       { OPENSCOUT_APP_REPO_DIR: "/workspace/other-repo" },
     )).toBe(siblingScript);
 
-    // If build runs without producing a Desk bundle, fail instead of claiming success.
+    // If build runs without producing a valid standalone Desk bundle, fail instead of claiming success.
     const { context } = mockContext();
     await expect(runMenuCommand(context, ["build"], {
       platform: "darwin",
       ensureTelemetry: async () => {},
       findDeskBuildScript: () => "/workspace/app-repo/apps/companion/app/scripts/build-desk.sh",
       runBuild: () => {},
-      resolveRepo: () => null,
+      verifyBuiltDesk: () => null,
       readProcesses: () => [],
-    })).rejects.toThrow("no Desk bundle was found");
+    })).rejects.toThrow("no valid Desk bundle");
+
+    // Pre-existing Electron embedded helper or empty regular file named Scout Desk.app must NOT satisfy build verification.
+    const onlyRegularFile = "/workspace/app-repo/apps/companion/app/dist/Scout Desk.app";
+    expect(verifyBuiltStandaloneDeskBundle("/workspace/app-repo", {}, {
+      stat: (path) => {
+        if (path === onlyRegularFile) return { isDirectory: () => false, isFile: () => true };
+        throw new Error("ENOENT");
+      },
+      bundleIdOf: () => "app.openscout.desk",
+      realPathOf: (p) => p,
+    })).toBeNull();
+
+    // Directory without Contents/MacOS/scout-desk executable must NOT satisfy build verification.
+    expect(verifyBuiltStandaloneDeskBundle("/workspace/app-repo", {}, {
+      stat: (path) => {
+        if (path === onlyRegularFile) return { isDirectory: () => true, isFile: () => false };
+        throw new Error("ENOENT");
+      },
+      bundleIdOf: () => "app.openscout.desk",
+      realPathOf: (p) => p,
+    })).toBeNull();
+
+    // Real standalone Desk bundle directory with executable and app.openscout.desk id passes.
+    const validExec = `${onlyRegularFile}/Contents/MacOS/scout-desk`;
+    expect(verifyBuiltStandaloneDeskBundle("/workspace/app-repo", {}, {
+      stat: (path) => {
+        if (path === onlyRegularFile) return { isDirectory: () => true, isFile: () => false };
+        if (path === validExec) return { isDirectory: () => false, isFile: () => true };
+        throw new Error("ENOENT");
+      },
+      bundleIdOf: () => "app.openscout.desk",
+      realPathOf: (p) => p,
+    })).toEqual({
+      kind: "desk",
+      appBundlePath: onlyRegularFile,
+      helperPath: onlyRegularFile,
+      bundleId: "app.openscout.desk",
+      processName: "scout-desk",
+      mode: "repo-build",
+    });
   });
 
   test("rejects symlinked rollback targets in both installed and repo menu resolution", () => {
