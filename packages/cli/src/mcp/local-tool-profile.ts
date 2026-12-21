@@ -26,7 +26,19 @@ export const LOCAL_MCP_TOOL_GROUPS = {
   ],
 } as const;
 
-export type LocalMcpProfile = { name: string; includes: (tool: string) => boolean };
+export type LocalMcpProfile = {
+  name: string;
+  includes: (tool: string) => boolean;
+  /** Serve the three spine tools in place of the tools they wrap. */
+  spine?: boolean;
+};
+
+/**
+ * The spine: ask (create work), work (act on work), find (look things up).
+ * Each wraps handlers that the default profile also serves; none is a new
+ * record type.
+ */
+export const SPINE_PROFILE_TOOLS: readonly string[] = ["ask", "work", "find"];
 
 /**
  * Computer use alone: the `scua_*` tools and nothing else. For hosts that bring
@@ -42,6 +54,11 @@ export function resolveLocalMcpProfile(value = "default"): LocalMcpProfile {
     if (groups.size !== 1) throw new ScoutCliError(`Invalid MCP profile "${value}". Use computer on its own.`);
     const tools = new Set(COMPUTER_PROFILE_TOOLS);
     return { name: "computer", includes: tool => tools.has(tool) };
+  }
+  if (groups.has("spine")) {
+    if (groups.size !== 1) throw new ScoutCliError(`Invalid MCP profile "${value}". Use spine on its own.`);
+    const tools = new Set(SPINE_PROFILE_TOOLS);
+    return { name: "spine", spine: true, includes: tool => tools.has(tool) };
   }
   groups.delete("default");
   const names = [...groups].sort();

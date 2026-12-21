@@ -101,6 +101,7 @@ export function createSharedScoutTools(baseEnv: NodeJS.ProcessEnv = process.env,
     },
     env,
     toolFilter: profile.includes,
+    spine: profile.spine,
     sessionScope: () => current()?.scope,
   });
 

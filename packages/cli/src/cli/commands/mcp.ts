@@ -57,6 +57,7 @@ export function renderMcpCommandHelp(): string {
     `  ${Object.keys(LOCAL_MCP_TOOL_GROUPS).join(", ")}`,
     "The flag overrides OPENSCOUT_MCP_PROFILE. Use --profile default for no groups.",
     "--profile computer serves only the computer-use (scua_*) tools, for hosts such as T3 Code.",
+    "--profile spine serves three tools: ask (create work), work (act on work), find (look things up).",
     "",
     "Route with tool fields, not quoted handles in the body. Use ask for tasks,",
     "ask with fyi=true for news, and reply by ref to answer an existing task.",

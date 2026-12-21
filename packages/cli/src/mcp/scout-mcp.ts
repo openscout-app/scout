@@ -1,6 +1,7 @@
 import { registerOperatorHubTools } from "./operator-hub.ts";
 import { boardInstructions, registerBoardApp } from "./apps/board-app.ts";
 import { resolveLocalMcpProfile, type LocalMcpProfile } from "./local-tool-profile.ts";
+import { registerSpineTools, type CapturedScoutTool } from "./spine-tools.ts";
 import { claimedSessionHarness, claimedSessionId, directoryAgentSenderId, isOperatorSenderId } from "../lib/core/broker/sender.js";
 import { createHash, randomUUID } from "node:crypto";
 import { parseRosterAddress, REPLY_POINTS_CAPABILITY, REPLY_POINT_LIMITS, REPLY_POINT_STANCES, resolveRuntimeProfileFromTo, validateTaskAsk, validateTaskReply, WORK_PLAN_MODES, type AgentRosterTag, type ScoutTaskReply, type WorkPlanSpec, type WorkRunSummary, type WorkStartResponse } from "@openscout/protocol";
@@ -3688,6 +3689,8 @@ export function createScoutMcpServer(options: {
   env?: NodeJS.ProcessEnv;
   dependencies?: Partial<ScoutMcpDependencies>;
   toolFilter?: (toolName: string) => boolean;
+  /** Serve ask/work/find over the captured handlers instead of the handlers themselves. */
+  spine?: boolean;
   /** For a server whose tools serve many connections: the connection of the current call. */
   sessionScope?: () => ScoutMcpSessionScope | undefined;
 }): McpServer {
@@ -3699,7 +3702,9 @@ export function createScoutMcpServer(options: {
 
   // Tool exposure policy must gate registration itself, not a later
   // tools/list projection: an unregistered tool rejects tools/call too.
-  const toolFilter = options.toolFilter ?? resolveLocalMcpProfile(env.OPENSCOUT_MCP_PROFILE).includes;
+  const envProfile = options.toolFilter ? undefined : resolveLocalMcpProfile(env.OPENSCOUT_MCP_PROFILE);
+  const toolFilter = options.toolFilter ?? envProfile!.includes;
+  const spine = options.spine ?? envProfile?.spine ?? false;
   const computerOnly = !toolFilter("ask") && toolFilter("scua_act");
 
   const server = new McpServer({
@@ -3723,7 +3728,15 @@ export function createScoutMcpServer(options: {
   };
 
   const registerTool = server.registerTool.bind(server) as (...args: unknown[]) => unknown;
+  // Under the spine profile every handler is captured and none is exposed:
+  // ask/work/find dispatch to them in-process, so the spine adds no write path.
+  const capturedTools = new Map<string, CapturedScoutTool>();
   server.registerTool = ((name: string, ...rest: unknown[]) => {
+    if (spine) {
+      const [config, handler] = rest as [unknown, CapturedScoutTool["handler"]];
+      capturedTools.set(name, { config, handler });
+      return undefined;
+    }
     if (!toolFilter(name)) return undefined;
     return registerTool(name, ...rest);
   }) as typeof server.registerTool;
@@ -7889,6 +7902,8 @@ export function createScoutMcpServer(options: {
     },
   );
 
+  if (spine) registerSpineTools(registerTool, capturedTools);
+
   return server;
 }
 
@@ -7901,6 +7916,7 @@ export async function runScoutMcpServer(options: {
     defaultCurrentDirectory: options.defaultCurrentDirectory,
     env: options.env,
     toolFilter: options.profile?.includes,
+    spine: options.profile?.spine,
   });
   const transport = new StdioServerTransport();
   await server.connect(transport);

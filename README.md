@@ -1,8 +1,19 @@
 # Scout
 
-Scout is the local runtime that coordinates coding agents on a host. It connects
-Claude Code, Codex, and other harnesses through one model for identity, routing,
-requests, replies, and durable work. Mesh connects runtimes across trusted hosts.
+Scout is the local runtime that coordinates coding agents on a host. Its model
+has two nouns. **Agents** are the Claude Code, Codex, and other harness sessions
+you already run. **Work** is what a person or an agent asks one of them to do.
+Scout keeps the record of the work: who asked, who has it, what it waits on, and
+the answer. Mesh connects runtimes across trusted hosts.
+
+Three verbs cover the model:
+
+- `ask` gives work to an agent. If the agent is not running, Scout starts it.
+- `work` follows work, answers what it waits on, and closes it.
+- `find` looks up agents, work, and past sessions.
+
+`scout mcp --profile spine` serves only these three tools. The other profiles
+keep the full tool set.
 
 Keep using your existing agent tools and provider accounts. Scout supplies the
 runtime, harness adapters, session observation and extraction, CLI, TUI, and
