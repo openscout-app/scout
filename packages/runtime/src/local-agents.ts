@@ -1,3 +1,4 @@
+import { brokerAttributionFromMetadata } from "./broker-attribution.js";
 import { canResumeOneOffTmuxWorker } from "./broker-cardless-session-reaper.js";
 import { existingCodexNativeSession } from "@openscout/agent-sessions/local";
 import { isDirectLocalAgentTransport } from "./local-agent-transports.js";
@@ -3034,6 +3035,19 @@ function attachedPiEndpointLaunchArgs(endpoint: AgentEndpoint): string[] {
   );
 }
 
+// A mesh peer can also be named "operator". Keep legacy turns without attribution plain.
+function isPlainOperatorTurn(invocation: InvocationRequest): boolean {
+  return invocation.requesterId === "operator"
+    && brokerAttributionFromMetadata(invocation.metadata)?.source !== "unverified"
+    && !hasExplicitCompletion(invocation);
+}
+
+function transcriptInvocationPrompt(invocation: InvocationRequest, agentName: string): string {
+  return isPlainOperatorTurn(invocation)
+    ? plainPromptParts(invocation).join("\n\n")
+    : buildAttachedSessionInvocationPrompt(invocation, agentName);
+}
+
 export function endpointInvocationPrompt(
   endpoint: AgentEndpoint,
   agentName: string,
@@ -3044,8 +3058,17 @@ export function endpointInvocationPrompt(
   const attachedTransport = endpointMetadataString(endpoint, "attachedTransport");
   const sessionBacked = endpoint.metadata?.sessionBacked === true;
 
+  const acp = endpoint.transport.endsWith("_acp");
+  if (isPlainOperatorTurn(invocation) && (
+    acp || endpoint.transport === "codex_app_server"
+    || endpoint.transport === "claude_stream_json" || endpoint.transport === "pi_rpc"
+  )) {
+    return plainPromptParts(invocation).join("\n\n");
+  }
+
   if (
     invocation.action === "consult"
+    && !hasExplicitCompletion(invocation)
     && !invocation.conversationId
     && !invocation.messageId
     && (
@@ -3065,7 +3088,7 @@ export function endpointInvocationPrompt(
   // harness as text, and its transcript would show it as the operator's
   // prompt. An ask that opts into explicit completion still needs the reply
   // instructions, because a plain final answer does not complete it.
-  if (endpoint.transport.endsWith("_acp") && !hasExplicitCompletion(invocation)) {
+  if (acp && !hasExplicitCompletion(invocation)) {
     return buildPlainAcpInvocationPrompt(invocation);
   }
 
@@ -4125,18 +4148,7 @@ export function buildAttachedSessionInvocationPrompt(invocation: InvocationReque
     .join("\n");
 }
 
-/**
- * What Scout types into a tmux agent's composer. It reads like a message from a
- * colleague: the task as written, then one plain sentence on who sent it and
- * how to answer. Venue rules, verbs and command reference live in the Scout
- * skill, not in front of every message.
- */
-/**
- * What Scout sends a harness over ACP when it should read like a person typing:
- * the task as written, then a short note on who sent it. Over ACP the turn's
- * own answer goes back to the requester, so no reply instructions are needed.
- */
-export function buildPlainAcpInvocationPrompt(invocation: InvocationRequest): string {
+function plainPromptParts(invocation: InvocationRequest, includeFork = true): string[] {
   const contextEntries = invocationContextEntries(invocation);
   const parts: string[] = [invocation.task];
   const attachmentsContext = buildInvocationAttachmentsPrompt(invocation);
@@ -4144,18 +4156,34 @@ export function buildPlainAcpInvocationPrompt(invocation: InvocationRequest): st
   if (contextEntries.length > 0) {
     parts.push(`Context: ${JSON.stringify(Object.fromEntries(contextEntries))}`);
   }
+  if (includeFork && invocation.execution?.session === "fork") {
+    const source = invocation.execution.forkFromStateId?.trim() || invocation.execution.forkFromSessionId?.trim();
+    if (source) parts.push(`(This picks up from ${source} in a new session.)`);
+  }
+  return parts;
+}
+
+/**
+ * What Scout sends a harness over ACP when it should read like a person typing:
+ * the task as written, then a short note on who sent it. Over ACP the turn's
+ * own answer goes back to the requester, so no reply instructions are needed.
+ */
+export function buildPlainAcpInvocationPrompt(invocation: InvocationRequest): string {
+  const parts = plainPromptParts(invocation, invocation.action !== "wake");
   if (invocation.action === "wake") {
     parts.push(`(For your information, from ${invocation.requesterId} through Scout. No reply needed.)`);
     return parts.join(" ");
-  }
-  if (invocation.execution?.session === "fork") {
-    const source = invocation.execution.forkFromStateId?.trim() || invocation.execution.forkFromSessionId?.trim();
-    if (source) parts.push(`(This picks up from ${source} in a new session.)`);
   }
   parts.push(`(From ${invocation.requesterId} through Scout.)`);
   return parts.join(" ");
 }
 
+/**
+ * What Scout types into a tmux agent's composer. It reads like a message from a
+ * colleague: the task as written, then one plain sentence on who sent it and
+ * how to answer. Venue rules, verbs and command reference live in the Scout
+ * skill, not in front of every message.
+ */
 export function buildLocalAgentNudge(agentName: string, invocation: InvocationRequest, flightId: string): string {
   const relayCommand = brokerRelayCommand();
   const contextEntries = invocationContextEntries(invocation);
@@ -6899,7 +6927,7 @@ async function invokeFlatSessionInPlace(
     ...session,
     cwds: [endpoint.cwd, endpoint.projectRoot],
     label: String(endpoint.metadata?.displayName ?? agentRuntimeId),
-    prompt: tagged(buildAttachedSessionInvocationPrompt(invocation, agentRuntimeId)),
+    prompt: tagged(transcriptInvocationPrompt(invocation, agentRuntimeId)),
     explicitReplyPrompt: tagged(buildLocalAgentNudge(agentRuntimeId, invocation, flightId)),
     marker,
     wake: invocation.action === "wake",
@@ -7511,7 +7539,7 @@ export async function invokeLocalAgentEndpoint(
     transcriptWaitMs: inPlaceBudgetMs("OPENSCOUT_IN_PLACE_REPLY_WAIT_MS", IN_PLACE_REPLY_WAIT_MS),
   });
   await sendLocalAgentPrompt(agentRuntimeId, onlineRecord, transcriptReader
-    ? withScoutTaskMarker(buildAttachedSessionInvocationPrompt(invocation, agentRuntimeId), invocation.id)
+    ? withScoutTaskMarker(transcriptInvocationPrompt(invocation, agentRuntimeId), invocation.id)
     : buildLocalAgentNudge(agentRuntimeId, invocation, flightId));
   // The harness is up once the prompt landed, so its own session record exists
   // to be read. Evidence rides back on the result and never fails the turn.
