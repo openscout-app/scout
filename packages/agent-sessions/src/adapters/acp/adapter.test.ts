@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -501,5 +501,161 @@ describe("working directory validation", () => {
     await expect(adapter.start()).rejects.toThrow(
       /working directory does not exist: \/nonexistent-openscout-acp-probe/,
     );
+  });
+});
+
+describe("permission toolCall correlation", () => {
+  test("merges prior tool_call kind, rawInput, and locations into request_permission", async () => {
+    const tempRoot = mkdtempSync(join(tmpdir(), "openscout-acp-merge-"));
+    tempPaths.add(tempRoot);
+    const executable = writeFakeAcpExecutable(tempRoot, `#!/usr/bin/env bun
+import readline from "node:readline";
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+let promptRequestId = null;
+for await (const line of rl) {
+  const message = JSON.parse(line);
+  const { id, method, params = {} } = message;
+  if (method === "initialize") {
+    console.log(JSON.stringify({ jsonrpc: "2.0", id, result: { protocolVersion: 1, agentCapabilities: {}, agentInfo: { name: "Fake", version: "1.0" }, authMethods: [] } }));
+  } else if (method === "session/new") {
+    console.log(JSON.stringify({ jsonrpc: "2.0", id, result: { sessionId: "s-merge" } }));
+  } else if (method === "session/prompt") {
+    promptRequestId = id;
+    console.log(JSON.stringify({
+      jsonrpc: "2.0", method: "session/update",
+      params: { sessionId: params.sessionId, update: {
+        sessionUpdate: "tool_call", toolCallId: "tc-1", title: "read_file", kind: "read",
+        status: "pending", rawInput: { path: "README.md" }, locations: [{ path: "README.md" }]
+      } }
+    }));
+    console.log(JSON.stringify({
+      jsonrpc: "2.0", id: "perm-merge", method: "session/request_permission",
+      params: {
+        sessionId: params.sessionId,
+        toolCall: { toolCallId: "tc-1", title: "read_file", status: "pending" },
+        options: [
+          { optionId: "allow-once", name: "Allow once", kind: "allow_once" },
+          { optionId: "reject-once", name: "Reject", kind: "reject_once" }
+        ]
+      }
+    }));
+  } else if (id === "perm-merge" && message.result) {
+    console.log(JSON.stringify({ jsonrpc: "2.0", id: promptRequestId, result: { stopReason: "end_turn" } }));
+  }
+}
+`);
+    const sessionId = `acp-merge-${crypto.randomUUID()}`;
+    const adapter = createAdapter({
+      sessionId,
+      name: "Fake ACP Merge",
+      cwd: tempRoot,
+      options: { command: executable, startupTimeoutMs: 2_000, requestTimeoutMs: 2_000, promptTimeoutMs: 5_000 },
+    });
+    const collector = createEventCollector();
+    adapter.on("event", (event) => collector.push(event));
+    await adapter.start();
+    adapter.send({ sessionId, text: "read readme" });
+    await collector.waitFor((events) => events.some((event) => event.event === "block:action:approval"));
+    const approval = collector.events.find((event) => event.event === "block:action:approval");
+    expect(approval?.event).toBe("block:action:approval");
+    if (approval?.event === "block:action:approval") {
+      expect(approval.approval.acpToolCall).toMatchObject({
+        title: "read_file",
+        kind: "read",
+        rawInput: { path: "README.md" },
+        locations: [{ path: "README.md" }],
+        offersAllowOnce: true,
+      });
+      adapter.decide(approval.turnId, approval.blockId, "approve");
+    }
+    await collector.waitFor((events) => events.some((event) => event.event === "turn:end"));
+    await adapter.shutdown();
+  });
+
+  test("recovers streamed JSON args for kimi-acp before execution without leaking to other ACP adapters", async () => {
+    const tempRoot = realpathSync(mkdtempSync(join(tmpdir(), "openscout-acp-kimi-stream-")));
+    tempPaths.add(tempRoot);
+    const executable = writeFakeAcpExecutable(tempRoot, `#!/usr/bin/env bun
+import readline from "node:readline";
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+let promptRequestId = null;
+for await (const line of rl) {
+  const message = JSON.parse(line);
+  const { id, method, params = {} } = message;
+  if (method === "initialize") {
+    console.log(JSON.stringify({ jsonrpc: "2.0", id, result: { protocolVersion: 1, agentCapabilities: {}, agentInfo: { name: "Kimi", version: "1.0" }, authMethods: [] } }));
+  } else if (method === "session/new") {
+    console.log(JSON.stringify({ jsonrpc: "2.0", id, result: { sessionId: "s-kimi" } }));
+  } else if (method === "session/prompt") {
+    promptRequestId = id;
+    console.log(JSON.stringify({
+      jsonrpc: "2.0", method: "session/update",
+      params: { sessionId: params.sessionId, update: {
+        sessionUpdate: "tool_call", toolCallId: "0:tool_1", title: "Bash", kind: "execute",
+        status: "pending", content: [{ type: "content", content: { type: "text", text: '{"comm' } }]
+      } }
+    }));
+    console.log(JSON.stringify({
+      jsonrpc: "2.0", method: "session/update",
+      params: { sessionId: params.sessionId, update: {
+        sessionUpdate: "tool_call_update", toolCallId: "0:tool_1", status: "in_progress",
+        content: [{ type: "content", content: { type: "text", text: '{"command":"git status","cwd":"' + process.cwd() + '"}' } }]
+      } }
+    }));
+    console.log(JSON.stringify({
+      jsonrpc: "2.0", id: "perm-kimi", method: "session/request_permission",
+      params: {
+        sessionId: params.sessionId,
+        toolCall: {
+          toolCallId: "0:tool_1",
+          title: "Bash",
+          content: [{ type: "content", content: { type: "text", text: "Requesting approval to Running: git status" } }]
+        },
+        options: [
+          { optionId: "approve_once", name: "Approve once", kind: "allow_once" },
+          { optionId: "approve_always", name: "Approve for this session", kind: "allow_always" },
+          { optionId: "reject", name: "Reject", kind: "reject_once" }
+        ]
+      }
+    }));
+  } else if (id === "perm-kimi" && message.result) {
+    console.log(JSON.stringify({ jsonrpc: "2.0", id: promptRequestId, result: { stopReason: "end_turn" } }));
+  }
+}
+`);
+
+    for (const adapterType of ["kimi-acp", "acp"] as const) {
+      const sessionId = `acp-stream-${adapterType}-${crypto.randomUUID()}`;
+      const adapter = createAdapter({
+        sessionId,
+        name: `Fake ${adapterType}`,
+        cwd: tempRoot,
+        options: {
+          adapterType,
+          command: executable,
+          startupTimeoutMs: 2_000,
+          requestTimeoutMs: 2_000,
+          promptTimeoutMs: 5_000,
+        },
+      });
+      const collector = createEventCollector();
+      adapter.on("event", (event) => collector.push(event));
+      await adapter.start();
+      adapter.send({ sessionId, text: "check status" });
+      await collector.waitFor((events) => events.some((event) => event.event === "block:action:approval"));
+      const approval = collector.events.find((event) => event.event === "block:action:approval");
+      expect(approval?.event).toBe("block:action:approval");
+      if (approval?.event === "block:action:approval") {
+        expect(approval.approval.acpToolCall?.kind).toBe("execute");
+        if (adapterType === "kimi-acp") {
+          expect(approval.approval.acpToolCall?.rawInput).toEqual({ command: "git status", cwd: tempRoot });
+        } else {
+          expect(approval.approval.acpToolCall?.rawInput).toBeUndefined();
+        }
+        adapter.decide(approval.turnId, approval.blockId, "approve");
+      }
+      await collector.waitFor((events) => events.some((event) => event.event === "turn:end"));
+      await adapter.shutdown();
+    }
   });
 });

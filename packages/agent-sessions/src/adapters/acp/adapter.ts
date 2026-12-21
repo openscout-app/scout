@@ -95,6 +95,7 @@ type AcpSessionUpdate = {
   kind?: string | null;
   status?: "pending" | "in_progress" | "completed" | "failed" | null;
   rawInput?: unknown;
+  locations?: unknown;
   rawOutput?: unknown;
   sessionId?: string;
   [key: string]: unknown;
@@ -122,6 +123,20 @@ type AcpInitializeResponse = {
   authMethods?: Array<{ id?: string; methodId?: string; name?: string }>;
 };
 
+type AcpTrackedToolCall = {
+  title?: string;
+  kind?: string;
+  rawInput?: unknown;
+  locations?: unknown;
+  /**
+   * Kimi ACP streams cumulative JSON tool arguments in `tool_call` /
+   * `tool_call_update` text content before requesting permission, and only
+   * emits `rawInput` after approval when execution starts.
+   */
+  streamedRawInput?: Record<string, unknown>;
+  completed?: boolean;
+};
+
 type ActiveTurnState = {
   turnId: string;
   blockIndex: number;
@@ -130,6 +145,7 @@ type ActiveTurnState = {
   blocks: Map<string, Block>;
   endedBlocks: Set<string>;
   toolBlocksByCallId: Map<string, string>;
+  toolCallsByCallId: Map<string, AcpTrackedToolCall>;
   ended: boolean;
   /** Antigravity: the response of the latest prompt that took over this turn. */
   steer?: Promise<{ stopReason?: string; usage?: unknown }> | null;
@@ -529,8 +545,25 @@ function toolUpdateFromSessionUpdate(update: AcpSessionUpdate): AcpToolCallUpdat
     status: update.status ?? null,
     content: Array.isArray(update.content) ? update.content as AcpToolCallContent[] : null,
     rawInput: update.rawInput,
+    locations: update.locations,
     rawOutput: update.rawOutput,
   };
+}
+
+function parseStreamedJsonObject(content: AcpToolCallContent[] | null | undefined): Record<string, unknown> | undefined {
+  if (!Array.isArray(content) || content.length !== 1) return undefined;
+  const entry = content[0];
+  if (!entry || entry.type !== "content" || entry.content?.type !== "text" || typeof entry.content.text !== "string") {
+    return undefined;
+  }
+  const trimmed = entry.content.text.trim();
+  if (!trimmed.startsWith("{") || !trimmed.endsWith("}")) return undefined;
+  try {
+    const parsed = JSON.parse(trimmed);
+    return isRecord(parsed) ? parsed : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 function promptToContent(prompt: Prompt, includeImages: boolean): AcpContentBlock[] {
@@ -1182,6 +1215,7 @@ export class AcpAdapter extends BaseAdapter {
       blocks: new Map(),
       endedBlocks: new Set(),
       toolBlocksByCallId: new Map(),
+      toolCallsByCallId: new Map(),
       ended: false,
     };
     this.activeTurn = active;
@@ -1381,12 +1415,18 @@ export class AcpAdapter extends BaseAdapter {
       case "agent_thought_chunk":
         this.appendContentText("reasoning", update.content);
         return;
-      case "tool_call":
-        this.upsertToolBlock(toolUpdateFromSessionUpdate(update));
+      case "tool_call": {
+        const toolUpdate = toolUpdateFromSessionUpdate(update);
+        if (this.activeTurn) this.recordToolCallMetadata(this.activeTurn, toolUpdate);
+        this.upsertToolBlock(toolUpdate);
         return;
-      case "tool_call_update":
-        this.upsertToolBlock(toolUpdateFromSessionUpdate(update));
+      }
+      case "tool_call_update": {
+        const toolUpdate = toolUpdateFromSessionUpdate(update);
+        if (this.activeTurn) this.recordToolCallMetadata(this.activeTurn, toolUpdate);
+        this.upsertToolBlock(toolUpdate);
         return;
+      }
       case "plan":
         this.emitPlan(update);
         return;
@@ -1460,6 +1500,59 @@ export class AcpAdapter extends BaseAdapter {
       block,
     });
     return block.id;
+  }
+
+  private recordToolCallMetadata(active: ActiveTurnState, input: AcpToolCallUpdate): void {
+    const toolCallId = stringValue(input.toolCallId);
+    if (!toolCallId) return;
+    let tracked = active.toolCallsByCallId.get(toolCallId);
+    if (!tracked) {
+      tracked = {};
+      active.toolCallsByCallId.set(toolCallId, tracked);
+    }
+    if (input.status === "completed" || input.status === "failed") {
+      tracked.completed = true;
+      return;
+    }
+    const title = stringValue(input.title);
+    if (title) tracked.title = title;
+    const kind = stringValue(input.kind);
+    if (kind) tracked.kind = kind;
+    if (input.rawInput !== undefined) {
+      tracked.rawInput = input.rawInput;
+      tracked.streamedRawInput = undefined;
+    }
+    if (input.locations !== undefined) {
+      tracked.locations = input.locations;
+    }
+    if (this.type === "kimi-acp" && !tracked.completed && tracked.rawInput === undefined && input.content !== undefined) {
+      tracked.streamedRawInput = parseStreamedJsonObject(input.content);
+    }
+  }
+
+  private mergePermissionToolCall(active: ActiveTurnState, toolCall: AcpToolCallUpdate): AcpToolCallUpdate {
+    const toolCallId = stringValue(toolCall.toolCallId);
+    const tracked = toolCallId ? active.toolCallsByCallId.get(toolCallId) : undefined;
+    if (!tracked) return toolCall;
+
+    const reqTitle = stringValue(toolCall.title);
+    const title = reqTitle ?? tracked.title ?? toolCall.title;
+    const kind = stringValue(toolCall.kind) ?? tracked.kind ?? toolCall.kind;
+    const locations = toolCall.locations !== undefined ? toolCall.locations : tracked.locations;
+    const titleMatchesTracked = !reqTitle || !tracked.title || reqTitle.toLowerCase() === tracked.title.toLowerCase();
+    const rawInput = toolCall.rawInput !== undefined
+      ? toolCall.rawInput
+      : tracked.rawInput !== undefined
+        ? tracked.rawInput
+        : (this.type === "kimi-acp" && titleMatchesTracked ? tracked.streamedRawInput : undefined);
+
+    return {
+      ...toolCall,
+      title,
+      kind,
+      rawInput,
+      locations,
+    };
   }
 
   private upsertToolBlock(input: AcpToolCallUpdate): string | null {
@@ -1598,10 +1691,11 @@ export class AcpAdapter extends BaseAdapter {
     }
 
     const params = isRecord(message.params) ? message.params : {};
-    const toolCall = isRecord(params.toolCall) ? params.toolCall as AcpToolCallUpdate : {};
+    const rawToolCall = isRecord(params.toolCall) ? params.toolCall as AcpToolCallUpdate : {};
+    const toolCall = this.mergePermissionToolCall(active, rawToolCall);
     const options = Array.isArray(params.options) ? params.options.filter(isRecord) : [];
     const toolCallId = toolCall.toolCallId ?? crypto.randomUUID();
-    const blockId = this.upsertToolBlock({ ...toolCall, toolCallId, status: "pending" });
+    const blockId = this.upsertToolBlock({ ...rawToolCall, toolCallId, status: "pending" });
     if (!blockId) {
       this.writeResult(message.id, { outcome: { outcome: "cancelled" } });
       return;
