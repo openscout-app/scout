@@ -379,7 +379,7 @@ test("the app grammar hands install and update their own arguments", () => {
   expect(() => parseAppCommand(["update"])).toThrow("not a lifecycle action");
 });
 
-test("findRepoDistDirectory prefers Electron release builds over retired Swift builds and checks workspace siblings", () => {
+test("findRepoDistDirectory prefers Electron release builds over retired Swift builds and checks workspace children", () => {
   const electronBuild = "/workspace/app-repo/apps/electron/dist/release/mac-arm64/Scout.app";
   const swiftBuild = "/workspace/app-repo/apps/macos/dist/Scout.app";
   expect(findRepoDistDirectory(
@@ -389,6 +389,13 @@ test("findRepoDistDirectory prefers Electron release builds over retired Swift b
   )).toBe(electronBuild);
   expect(findRepoDistDirectory("/workspace/app-repo/packages/web", (path) => path === swiftBuild))
     .toBe(swiftBuild);
+  // Rejects symlinked release -> previous rollback targets.
+  expect(findRepoDistDirectory(
+    "/workspace/app-repo",
+    (path) => path === electronBuild,
+    () => [],
+    (path) => path.replace("/dist/release/mac-arm64/", "/dist/previous/"),
+  )).toBeNull();
   expect(findRepoDistDirectory("/workspace", () => false)).toBeNull();
 });
 

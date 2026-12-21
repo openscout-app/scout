@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { existsSync, readdirSync } from "node:fs";
+import { existsSync, readdirSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -107,9 +107,15 @@ function standardRetiredAppBundlePaths(home: string = homedir()): string[] {
   ]);
 }
 
-/** Reject backup, archive, previous-swap, Trash, DMG, or temp copies so LaunchServices never revives a stale app. */
-export function isDisallowedMenuBundlePath(bundlePath: string): boolean {
-  const normalized = resolve(bundlePath);
+function safeRealpath(targetPath: string): string {
+  try {
+    return realpathSync(targetPath);
+  } catch {
+    return resolve(targetPath);
+  }
+}
+
+function isDisallowedPathString(normalized: string): boolean {
   if (normalized.startsWith("/Volumes/") || normalized.startsWith("/tmp/") || normalized.startsWith("/private/tmp/")) {
     return true;
   }
@@ -123,6 +129,17 @@ export function isDisallowedMenuBundlePath(bundlePath: string): boolean {
     return true;
   }
   return /(?:^|\/)(?:scout-backup[^/]*|backups?|archives?)(?:\/|$)/iu.test(normalized);
+}
+
+/** Reject backup, archive, previous-swap, Trash, DMG, or temp copies (including symlink targets) so LaunchServices never revives a stale app. */
+export function isDisallowedMenuBundlePath(
+  bundlePath: string,
+  realPathOf: (path: string) => string = safeRealpath,
+): boolean {
+  const normalized = resolve(bundlePath);
+  if (isDisallowedPathString(normalized)) return true;
+  const canonical = realPathOf(normalized);
+  return canonical !== normalized && isDisallowedPathString(canonical);
 }
 
 function defaultBundleIdReader(exists: (path: string) => boolean): (path: string) => string | null {
@@ -143,6 +160,7 @@ function resolveExplicitEnvTarget(
   env: NodeJS.ProcessEnv,
   exists: (path: string) => boolean,
   bundleIdOf: (path: string) => string | null,
+  realPathOf: (path: string) => string,
   legacy: boolean,
 ): ResolvedInstalledMenuTarget | null {
   const candidates = legacy
@@ -150,7 +168,7 @@ function resolveExplicitEnvTarget(
     : [env.OPENSCOUT_DESK_BUNDLE_PATH?.trim(), env.OPENSCOUT_MENU_BUNDLE_PATH?.trim()];
 
   for (const raw of candidates) {
-    if (!raw || isDisallowedMenuBundlePath(raw) || !exists(raw)) continue;
+    if (!raw || !exists(raw) || isDisallowedMenuBundlePath(raw, realPathOf)) continue;
     const resolvedPath = resolve(raw);
     const id = bundleIdOf(resolvedPath);
     const idKind = id ? classifyScoutBundleId(id) : null;
@@ -195,14 +213,16 @@ export function resolveInstalledMenuTarget(options: {
   home?: string;
   exists?: (path: string) => boolean;
   bundleIdOf?: (path: string) => string | null;
+  realPathOf?: (path: string) => string;
   legacy?: boolean;
 } = {}): ResolvedInstalledMenuTarget | null {
   const env = options.env ?? process.env;
   const exists = options.exists ?? existsSync;
   const bundleIdOf = options.bundleIdOf ?? defaultBundleIdReader(exists);
+  const realPathOf = options.realPathOf ?? (exists === existsSync ? safeRealpath : resolve);
   const legacy = options.legacy === true;
 
-  const explicit = resolveExplicitEnvTarget(env, exists, bundleIdOf, legacy);
+  const explicit = resolveExplicitEnvTarget(env, exists, bundleIdOf, realPathOf, legacy);
   if (explicit) return explicit;
 
   const explicitApp = env.OPENSCOUT_SCOUT_APP_PATH?.trim();
@@ -214,10 +234,10 @@ export function resolveInstalledMenuTarget(options: {
     ];
 
     for (const appBundlePath of appCandidates) {
-      if (isDisallowedMenuBundlePath(appBundlePath) || !exists(appBundlePath)) continue;
+      if (!exists(appBundlePath) || isDisallowedMenuBundlePath(appBundlePath, realPathOf)) continue;
       const helpers = scoutDesktopHelperPaths(appBundlePath);
       for (const candidate of helpers.deskCandidates) {
-        if (!exists(candidate) || isForeignBundle(candidate, "desk-helper", bundleIdOf)) continue;
+        if (!exists(candidate) || isDisallowedMenuBundlePath(candidate, realPathOf) || isForeignBundle(candidate, "desk-helper", bundleIdOf)) continue;
         return {
           kind: "desk",
           appBundlePath,
@@ -230,7 +250,7 @@ export function resolveInstalledMenuTarget(options: {
     }
 
     for (const standalonePath of standardStandaloneDeskPaths(options.home)) {
-      if (isDisallowedMenuBundlePath(standalonePath) || !exists(standalonePath)) continue;
+      if (!exists(standalonePath) || isDisallowedMenuBundlePath(standalonePath, realPathOf)) continue;
       if (isForeignBundle(standalonePath, "desk-helper", bundleIdOf)) continue;
       return {
         kind: "desk",
@@ -244,7 +264,7 @@ export function resolveInstalledMenuTarget(options: {
   }
 
   for (const standalonePath of standardStandaloneRetiredMenuPaths(options.home)) {
-    if (isDisallowedMenuBundlePath(standalonePath) || !exists(standalonePath)) continue;
+    if (!exists(standalonePath) || isDisallowedMenuBundlePath(standalonePath, realPathOf)) continue;
     if (isForeignBundle(standalonePath, "retired-menu", bundleIdOf)) continue;
     return {
       kind: "retired-menu",
@@ -262,9 +282,9 @@ export function resolveInstalledMenuTarget(options: {
   ];
 
   for (const appBundlePath of retiredAppCandidates) {
-    if (isDisallowedMenuBundlePath(appBundlePath) || !exists(appBundlePath)) continue;
+    if (!exists(appBundlePath) || isDisallowedMenuBundlePath(appBundlePath, realPathOf)) continue;
     const embeddedMenuPath = join(appBundlePath, RETIRED_SCOUT_MENU_HELPER_RELATIVE);
-    if (exists(embeddedMenuPath) && !isForeignBundle(embeddedMenuPath, "retired-menu", bundleIdOf)) {
+    if (exists(embeddedMenuPath) && !isDisallowedMenuBundlePath(embeddedMenuPath, realPathOf) && !isForeignBundle(embeddedMenuPath, "retired-menu", bundleIdOf)) {
       return {
         kind: "retired-menu",
         appBundlePath,
@@ -289,8 +309,37 @@ function immediateChildDirs(dir: string): string[] {
   }
 }
 
-function candidateAppRepoRoots(
+/**
+ * Ancestor roots for the owning checkout (plus explicit OPENSCOUT_APP_REPO_DIR when set).
+ * Never scans unrelated sibling directories when locating executable build scripts.
+ */
+function owningRepoRoots(startDirectory: string, env: NodeJS.ProcessEnv = process.env): string[] {
+  const roots: string[] = [];
+  const seen = new Set<string>();
+  const add = (dir: string) => {
+    const normalized = resolve(dir);
+    if (!seen.has(normalized)) {
+      seen.add(normalized);
+      roots.push(normalized);
+    }
+  };
+
+  const explicit = env.OPENSCOUT_APP_REPO_DIR?.trim();
+  if (explicit) add(explicit);
+
+  let current = resolve(startDirectory);
+  while (true) {
+    add(current);
+    const parent = dirname(current);
+    if (parent === current) break;
+    current = parent;
+  }
+  return roots;
+}
+
+function candidateAppBundleRoots(
   startDirectory: string,
+  env: NodeJS.ProcessEnv = process.env,
   listChildDirs: (dir: string) => string[] = immediateChildDirs,
 ): string[] {
   const roots: string[] = [];
@@ -303,20 +352,23 @@ function candidateAppRepoRoots(
     }
   };
 
-  let current = resolve(startDirectory);
-  let depth = 0;
+  const explicit = env.OPENSCOUT_APP_REPO_DIR?.trim();
+  if (explicit) add(explicit);
+
+  const start = resolve(startDirectory);
+  add(start);
+  // Allow immediate child repos when invoked directly from a multi-repo workspace root,
+  // never walking into unrelated sibling directories above startDirectory.
+  for (const child of listChildDirs(start)) {
+    add(child);
+  }
+
+  let current = dirname(start);
   while (true) {
     add(current);
-    // Check immediate sibling/child repos at workspace root and one level up.
-    if (depth <= 1) {
-      for (const child of listChildDirs(current)) {
-        add(child);
-      }
-    }
     const parent = dirname(current);
     if (parent === current) break;
     current = parent;
-    depth += 1;
   }
   return roots;
 }
@@ -328,21 +380,29 @@ function candidateAppRepoRoots(
 export function resolveRepoMenuTarget(
   startDirectory: string,
   options: {
+    env?: NodeJS.ProcessEnv;
     exists?: (path: string) => boolean;
     bundleIdOf?: (path: string) => string | null;
+    realPathOf?: (path: string) => string;
     listChildDirs?: (dir: string) => string[];
     legacy?: boolean;
   } = {},
 ): ResolvedInstalledMenuTarget | null {
+  const env = options.env ?? process.env;
   const exists = options.exists ?? existsSync;
   const bundleIdOf = options.bundleIdOf ?? defaultBundleIdReader(exists);
+  const realPathOf = options.realPathOf ?? (exists === existsSync ? safeRealpath : resolve);
   const listChildDirs = options.listChildDirs ?? (exists === existsSync ? immediateChildDirs : () => []);
   if (options.legacy) return null;
 
-  for (const root of candidateAppRepoRoots(startDirectory, listChildDirs)) {
+  for (const root of candidateAppBundleRoots(startDirectory, env, listChildDirs)) {
     for (const name of STANDALONE_DESK_NAMES) {
       const standaloneBuild = join(root, "apps", "companion", "app", "dist", name);
-      if (exists(standaloneBuild) && !isForeignBundle(standaloneBuild, "desk-helper", bundleIdOf)) {
+      if (
+        exists(standaloneBuild)
+        && !isDisallowedMenuBundlePath(standaloneBuild, realPathOf)
+        && !isForeignBundle(standaloneBuild, "desk-helper", bundleIdOf)
+      ) {
         return {
           kind: "desk",
           appBundlePath: standaloneBuild,
@@ -355,10 +415,14 @@ export function resolveRepoMenuTarget(
     }
 
     const packagedDesktop = join(root, "apps", "electron", "dist", "release", "mac-arm64", "Scout.app");
-    if (exists(packagedDesktop)) {
+    if (exists(packagedDesktop) && !isDisallowedMenuBundlePath(packagedDesktop, realPathOf)) {
       const helpers = scoutDesktopHelperPaths(packagedDesktop);
       for (const candidate of helpers.deskCandidates) {
-        if (exists(candidate) && !isForeignBundle(candidate, "desk-helper", bundleIdOf)) {
+        if (
+          exists(candidate)
+          && !isDisallowedMenuBundlePath(candidate, realPathOf)
+          && !isForeignBundle(candidate, "desk-helper", bundleIdOf)
+        ) {
           return {
             kind: "desk",
             appBundlePath: packagedDesktop,
@@ -378,8 +442,9 @@ export function resolveRepoMenuTarget(
 export function findRepoDeskBuildScript(
   startDirectory: string,
   exists: (path: string) => boolean = existsSync,
+  env: NodeJS.ProcessEnv = process.env,
 ): string | null {
-  for (const root of candidateAppRepoRoots(startDirectory)) {
+  for (const root of owningRepoRoots(startDirectory, env)) {
     const script = join(root, "apps", "companion", "app", "scripts", "build-desk.sh");
     if (exists(script)) return script;
   }
@@ -389,8 +454,9 @@ export function findRepoDeskBuildScript(
 function findRepoLegacyMenuHelper(
   startDirectory: string,
   exists: (path: string) => boolean = existsSync,
+  env: NodeJS.ProcessEnv = process.env,
 ): string | null {
-  for (const root of candidateAppRepoRoots(startDirectory)) {
+  for (const root of owningRepoRoots(startDirectory, env)) {
     const candidate = join(root, "apps", "macos", "bin", "openscout-menu.ts");
     if (exists(candidate)) return candidate;
   }
@@ -651,12 +717,28 @@ export type ScoutMenuDependencies = {
   stopPids?: (pids: number[]) => Promise<{ survivors: number[] }>;
   openBundle?: (helperPath: string, env: NodeJS.ProcessEnv) => { ok: boolean; stdout: string; stderr: string };
   resolveInstalled?: (options: { env: NodeJS.ProcessEnv; legacy: boolean }) => ResolvedInstalledMenuTarget | null;
-  resolveRepo?: (startDirectory: string, options: { legacy: boolean }) => ResolvedInstalledMenuTarget | null;
-  findDeskBuildScript?: (startDirectory: string) => string | null;
-  findLegacyRepoHelper?: (startDirectory: string) => string | null;
+  resolveRepo?: (startDirectory: string, options: { env?: NodeJS.ProcessEnv; legacy: boolean }) => ResolvedInstalledMenuTarget | null;
+  findDeskBuildScript?: (startDirectory: string, env?: NodeJS.ProcessEnv) => string | null;
+  findLegacyRepoHelper?: (startDirectory: string, env?: NodeJS.ProcessEnv) => string | null;
   runBuild?: (command: string, args: string[], options: { cwd?: string; env: NodeJS.ProcessEnv }) => void;
   ensureTelemetry?: (context: ScoutCommandContext, action: ScoutMenuAction) => Promise<void>;
+  sleep?: (ms: number) => Promise<void>;
+  launchPollAttempts?: number;
+  launchPollIntervalMs?: number;
 };
+
+async function waitForMenuSnapshot(
+  readProcesses: () => ProcessRecord[],
+  target: ResolvedInstalledMenuTarget,
+  options: { sleep: (ms: number) => Promise<void>; attempts: number; intervalMs: number },
+): Promise<MenuProcessSnapshot> {
+  let snapshot = classifyMenuProcesses(readProcesses(), target);
+  for (let attempt = 1; attempt < options.attempts && snapshot.ours.length === 0; attempt += 1) {
+    if (options.intervalMs > 0) await options.sleep(options.intervalMs);
+    snapshot = classifyMenuProcesses(readProcesses(), target);
+  }
+  return snapshot;
+}
 
 async function runWithLegacyRepoHelper(
   context: ScoutCommandContext,
@@ -675,7 +757,14 @@ async function runWithLegacyRepoHelper(
 
   if (command.action === "quit" || command.action === "restart") {
     const snap = classifyMenuProcesses(deps.readProcesses(), target);
-    if (snap.ours.length > 0) await deps.stopPids(snap.ours);
+    if (snap.ours.length > 0) {
+      const { survivors } = await deps.stopPids(snap.ours);
+      if (survivors.length > 0) {
+        throw new ScoutCliError(
+          `Failed to stop ${menuLabel("retired-menu")}; still running (pid ${survivors.join(", ")}).`,
+        );
+      }
+    }
   }
   if (command.action !== "quit") {
     deps.runBuild(process.execPath, [helperPath, command.action, ...command.passthroughArgs], {
@@ -707,7 +796,7 @@ async function runWithResolvedTarget(
   context: ScoutCommandContext,
   command: ScoutMenuCommand,
   resolvedTarget: ResolvedInstalledMenuTarget | null,
-  deps: Required<Pick<ScoutMenuDependencies, "readProcesses" | "stopPids" | "openBundle">>,
+  deps: Required<Pick<ScoutMenuDependencies, "readProcesses" | "stopPids" | "openBundle" | "sleep" | "launchPollAttempts" | "launchPollIntervalMs">>,
 ): Promise<ScoutMenuResult> {
   if (command.action === "dmg") {
     throw new ScoutCliError(
@@ -746,7 +835,14 @@ async function runWithResolvedTarget(
         break;
       case "restart": {
         const toStop = [...before.ours, ...before.ourWorkers];
-        if (toStop.length > 0) await deps.stopPids(toStop);
+        if (toStop.length > 0) {
+          const { survivors } = await deps.stopPids(toStop);
+          if (survivors.length > 0) {
+            throw new ScoutCliError(
+              `Failed to stop ${menuLabel(kind)} before restart; still running (pid ${survivors.join(", ")}).`,
+            );
+          }
+        }
         const opened = deps.openBundle(resolvedTarget.helperPath, context.env);
         if (!opened.ok) {
           const detail = opened.stderr || opened.stdout || `Failed to open ${resolvedTarget.helperPath}.`;
@@ -756,7 +852,14 @@ async function runWithResolvedTarget(
       }
       case "quit": {
         const toStop = [...before.ours, ...before.ourWorkers];
-        if (toStop.length > 0) await deps.stopPids(toStop);
+        if (toStop.length > 0) {
+          const { survivors } = await deps.stopPids(toStop);
+          if (survivors.length > 0) {
+            throw new ScoutCliError(
+              `Failed to stop ${menuLabel(kind)}; still running (pid ${survivors.join(", ")}).`,
+            );
+          }
+        }
         break;
       }
       case "status":
@@ -765,14 +868,29 @@ async function runWithResolvedTarget(
     }
   }
 
-  const after = classifyMenuProcesses(deps.readProcesses(), resolvedTarget);
-  const running = command.action === "quit"
-    ? false
-    : (resolvedTarget ? after.ours.length > 0 || (command.action === "launch" || command.action === "restart") : after.others.length > 0);
+  const after = resolvedTarget && (command.action === "launch" || command.action === "restart") && !alreadyRunning
+    ? await waitForMenuSnapshot(deps.readProcesses, resolvedTarget, {
+        sleep: deps.sleep,
+        attempts: deps.launchPollAttempts,
+        intervalMs: deps.launchPollIntervalMs,
+      })
+    : classifyMenuProcesses(deps.readProcesses(), resolvedTarget);
+
+  if (command.action === "quit" && resolvedTarget && (after.ours.length > 0 || after.ourWorkers.length > 0)) {
+    const remaining = [...after.ours, ...after.ourWorkers];
+    throw new ScoutCliError(
+      `Failed to stop ${menuLabel(kind)}; still running (pid ${remaining.join(", ")}).`,
+    );
+  }
+
+  const running = resolvedTarget ? after.ours.length > 0 : after.others.length > 0;
   const installed = Boolean(resolvedTarget);
   const warnings: string[] = [];
   if (resolvedTarget?.kind === "retired-menu") {
     warnings.push("Using retired ScoutMenu.app; install Scout Desktop (`scout desktop install`) for Scout Desk.");
+  }
+  if ((command.action === "launch" || command.action === "restart") && resolvedTarget && !running) {
+    warnings.push(`${menuLabel(kind)} was opened, but no matching process was observed yet.`);
   }
   for (const other of after.others) {
     warnings.push(`Another ${menuLabel(kind)} process is running (pid ${other.pid}): ${other.executable}`);
@@ -825,41 +943,52 @@ export async function runMenuCommand(
     runProcess("open", ["-g", helperPath], { env, allowFailure: true }));
   const resolveInstalled = dependencies.resolveInstalled ?? ((opts) => resolveInstalledMenuTarget(opts));
   const resolveRepo = dependencies.resolveRepo ?? ((dir, opts) => resolveRepoMenuTarget(dir, opts));
-  const findDeskBuildScript = dependencies.findDeskBuildScript ?? findRepoDeskBuildScript;
-  const findLegacyRepoHelper = dependencies.findLegacyRepoHelper ?? findRepoLegacyMenuHelper;
+  const findDeskBuildScript = dependencies.findDeskBuildScript ?? ((dir, env) => findRepoDeskBuildScript(dir, existsSync, env));
+  const findLegacyRepoHelper = dependencies.findLegacyRepoHelper ?? ((dir, env) => findRepoLegacyMenuHelper(dir, existsSync, env));
   const runBuild = dependencies.runBuild ?? ((cmd, cmdArgs, opts) => {
     runProcess(cmd, cmdArgs, opts);
   });
+  const sleep = dependencies.sleep ?? ((ms: number) => new Promise((done) => setTimeout(done, ms)));
+  const launchPollAttempts = dependencies.launchPollAttempts ?? (dependencies.readProcesses ? 2 : 12);
+  const launchPollIntervalMs = dependencies.launchPollIntervalMs ?? (dependencies.readProcesses ? 0 : 150);
 
   const cwd = defaultScoutContextDirectory(context);
 
   if (command.action === "build") {
     if (!command.legacy) {
-      const buildScript = findDeskBuildScript(cwd);
+      const buildScript = findDeskBuildScript(cwd, context.env);
       if (buildScript) {
+        const buildRepoRoot = resolve(dirname(buildScript), "..", "..", "..", "..");
         runBuild("bash", [buildScript, ...command.passthroughArgs], {
           cwd: dirname(buildScript),
           env: context.env,
         });
-        const builtTarget = resolveRepo(cwd, { legacy: false });
+        const builtTarget = dependencies.resolveRepo
+          ? resolveRepo(buildRepoRoot, { env: context.env, legacy: false })
+          : resolveRepoMenuTarget(buildRepoRoot, { env: {}, legacy: false, listChildDirs: () => [] });
+        if (!builtTarget || !builtTarget.helperPath.startsWith(`${buildRepoRoot}/`)) {
+          throw new ScoutCliError(
+            `Scout Desk build finished, but no Desk bundle was found under ${join(buildRepoRoot, "apps", "companion", "app", "dist")}.`,
+          );
+        }
         context.output.writeValue({
           action: "build" as const,
           kind: "desk" as const,
           mode: "repo-build" as const,
           bundleId: SCOUT_DESK_BUNDLE_ID,
-          bundlePath: builtTarget?.appBundlePath ?? null,
-          helperPath: builtTarget?.helperPath ?? null,
-          installed: Boolean(builtTarget),
-          running: builtTarget ? classifyMenuProcesses(readProcesses(), builtTarget).ours.length > 0 : false,
+          bundlePath: builtTarget.appBundlePath,
+          helperPath: builtTarget.helperPath,
+          installed: true,
+          running: classifyMenuProcesses(readProcesses(), builtTarget).ours.length > 0,
           message: renderActionMessage("build", "desk"),
         }, renderMenuResult);
         return;
       }
       throw new ScoutCliError(
-        "scout menu build requires an app checkout (apps/companion/app/scripts/build-desk.sh not found).",
+        "scout menu build requires an app checkout (apps/companion/app/scripts/build-desk.sh not found; set OPENSCOUT_APP_REPO_DIR if running outside the checkout).",
       );
     }
-    const legacyHelper = findLegacyRepoHelper(cwd);
+    const legacyHelper = findLegacyRepoHelper(cwd, context.env);
     if (!legacyHelper) {
       throw new ScoutCliError("scout menu build --legacy requires an app checkout.");
     }
@@ -873,7 +1002,7 @@ export async function runMenuCommand(
   }
 
   if (command.action === "dmg") {
-    const legacyHelper = findLegacyRepoHelper(cwd);
+    const legacyHelper = findLegacyRepoHelper(cwd, context.env);
     if (command.legacy && legacyHelper) {
       const result = await runWithLegacyRepoHelper(context, legacyHelper, command, {
         readProcesses,
@@ -887,17 +1016,20 @@ export async function runMenuCommand(
       readProcesses,
       stopPids,
       openBundle,
+      sleep,
+      launchPollAttempts,
+      launchPollIntervalMs,
     });
     context.output.writeValue(result, renderMenuResult);
     return;
   }
 
   const installedTarget = resolveInstalled({ env: context.env, legacy: command.legacy });
-  const repoTarget = installedTarget ? null : resolveRepo(cwd, { legacy: command.legacy });
+  const repoTarget = installedTarget ? null : resolveRepo(cwd, { env: context.env, legacy: command.legacy });
   const resolvedTarget = installedTarget ?? repoTarget;
 
   if (!resolvedTarget && command.legacy) {
-    const legacyHelper = findLegacyRepoHelper(cwd);
+    const legacyHelper = findLegacyRepoHelper(cwd, context.env);
     if (legacyHelper) {
       const result = await runWithLegacyRepoHelper(context, legacyHelper, command, {
         readProcesses,
@@ -913,6 +1045,9 @@ export async function runMenuCommand(
     readProcesses,
     stopPids,
     openBundle,
+    sleep,
+    launchPollAttempts,
+    launchPollIntervalMs,
   });
   context.output.writeValue(result, renderMenuResult);
 }

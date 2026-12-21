@@ -3,6 +3,7 @@ import { describe, expect, test } from "bun:test";
 import type { ProcessRecord } from "../app-lifecycle.ts";
 import {
   classifyMenuProcesses,
+  findRepoDeskBuildScript,
   isDeskWorkerArgs,
   isDisallowedMenuBundlePath,
   parseMenuCommand,
@@ -323,5 +324,96 @@ describe("runMenuCommand lifecycle", () => {
     expect(opened).toEqual([helperPath]);
     expect(values[0]?.rendered).toContain("Restarted Scout Desk.");
     expect(values[0]?.rendered).toContain("Another Scout Desk process is running (pid 200)");
+  });
+
+  test("quit and restart fail on surviving processes and restart never reopens after a failed stop", async () => {
+    const { context } = mockContext();
+    const opened: string[] = [];
+    const helperPath = "/Applications/Scout.app/Contents/Library/LoginItems/ScoutDesk.app";
+    const deps = {
+      platform: "darwin" as const,
+      ensureTelemetry: async () => {},
+      resolveInstalled: () => ({
+        kind: "desk" as const,
+        appBundlePath: "/Applications/Scout.app",
+        helperPath,
+        bundleId: "app.openscout.desk",
+        processName: "scout-desk",
+        mode: "installed-app" as const,
+      }),
+      readProcesses: () => [proc(42, `${helperPath}/Contents/MacOS/scout-desk`)],
+      stopPids: async () => ({ survivors: [42] }),
+      openBundle: (path: string) => {
+        opened.push(path);
+        return { ok: true, stdout: "", stderr: "" };
+      },
+    };
+
+    await expect(runMenuCommand(context, ["quit"], deps)).rejects.toThrow("still running (pid 42)");
+    await expect(runMenuCommand(context, ["restart"], deps)).rejects.toThrow("still running (pid 42)");
+    expect(opened).toEqual([]);
+  });
+
+  test("launch reports running: false when open returns 0 but no matching process is observed", async () => {
+    const { context, values } = mockContext();
+    const helperPath = "/Applications/Scout.app/Contents/Library/LoginItems/ScoutDesk.app";
+
+    await runMenuCommand(context, ["launch"], {
+      platform: "darwin",
+      ensureTelemetry: async () => {},
+      resolveInstalled: () => ({
+        kind: "desk",
+        appBundlePath: "/Applications/Scout.app",
+        helperPath,
+        bundleId: "app.openscout.desk",
+        processName: "scout-desk",
+        mode: "installed-app",
+      }),
+      readProcesses: () => [],
+      openBundle: () => ({ ok: true, stdout: "", stderr: "" }),
+      launchPollAttempts: 2,
+      launchPollIntervalMs: 0,
+    });
+
+    expect(values[0]?.value).toMatchObject({ action: "launch", running: false });
+    expect(values[0]?.rendered).toContain("no matching process was observed yet");
+  });
+
+  test("build ignores unrelated sibling scripts and fails when the expected bundle is not produced", async () => {
+    // Sibling repo under parent directory must never be executed from an empty project.
+    const siblingScript = "/workspace/other-repo/apps/companion/app/scripts/build-desk.sh";
+    expect(findRepoDeskBuildScript(
+      "/workspace/empty-project",
+      (path) => path === siblingScript,
+      {},
+    )).toBeNull();
+
+    // Explicit OPENSCOUT_APP_REPO_DIR selects an out-of-tree checkout intentionally.
+    expect(findRepoDeskBuildScript(
+      "/workspace/empty-project",
+      (path) => path === siblingScript,
+      { OPENSCOUT_APP_REPO_DIR: "/workspace/other-repo" },
+    )).toBe(siblingScript);
+
+    // If build runs without producing a Desk bundle, fail instead of claiming success.
+    const { context } = mockContext();
+    await expect(runMenuCommand(context, ["build"], {
+      platform: "darwin",
+      ensureTelemetry: async () => {},
+      findDeskBuildScript: () => "/workspace/app-repo/apps/companion/app/scripts/build-desk.sh",
+      runBuild: () => {},
+      resolveRepo: () => null,
+      readProcesses: () => [],
+    })).rejects.toThrow("no Desk bundle was found");
+  });
+
+  test("rejects symlinked rollback targets in both installed and repo menu resolution", () => {
+    const releaseDesk = "/workspace/app-repo/apps/electron/dist/release/mac-arm64/Scout.app/Contents/Library/LoginItems/ScoutDesk.app";
+    const previousDesk = "/workspace/app-repo/apps/electron/dist/previous/Scout.app/Contents/Library/LoginItems/ScoutDesk.app";
+    expect(isDisallowedMenuBundlePath(releaseDesk, () => previousDesk)).toBe(true);
+    expect(resolveRepoMenuTarget("/workspace/app-repo", {
+      exists: (path) => path === releaseDesk || path === "/workspace/app-repo/apps/electron/dist/release/mac-arm64/Scout.app",
+      realPathOf: (path) => path.replace("/dist/release/mac-arm64/", "/dist/previous/"),
+    })).toBeNull();
   });
 });
