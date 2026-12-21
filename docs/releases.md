@@ -145,6 +145,23 @@ node scripts/release-notes.mjs <version>
 `scripts/release-notes.test.mjs` fails when a section from 0.5.1 on has no
 headline bullet.
 
+## 0.11.0 canonical search, operator notify, and OTLP telemetry
+
+Scout 0.11.0 adds the canonical `search` MCP verb with narrow observed-session
+discovery across local and bridge scopes, introduces the durable operator
+`notify` primitive and runtime telemetry routes, enables the loopback OTLP
+receiver by default, bounds pairing transcript paging memory, restores
+Spine-backed feed work details, and correlates ACP permission prompts with
+prior tool call metadata. Install with `bun add -g @openscout/scout`.
+
+### What's changed
+
+* Add canonical search, operator notify, and default OTLP telemetry
+* Return narrow observed sessions in default local and bridge search
+* Bound pairing transcript paging and restore Spine-backed feed work
+* Correlate ACP permission prompts with prior tool metadata and Kimi args
+* Preserve full session replies and harden notify and push handling
+
 ## 0.8.4 operator question routing, swarm orchestration, and hardened permission supervision
 
 Scout 0.8.4 separates cross-harness operator question tools from permission

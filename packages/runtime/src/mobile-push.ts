@@ -1,13 +1,9 @@
 import { Database } from "bun:sqlite";
-import { execFile } from "node:child_process";
 import { mkdirSync, readFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { connect as connectHttp2 } from "node:http2";
 import { createPrivateKey, sign as signWithKey } from "node:crypto";
 import { dirname, join } from "node:path";
-import { promisify } from "node:util";
-
-const execFileAsync = promisify(execFile);
 
 import {
   agentNotificationCategory,
@@ -20,6 +16,7 @@ import {
   type PushSealingKeys,
 } from "./mobile-push-seal.js";
 import { resolveOpenScoutSupportPaths } from "./support-paths.js";
+import { execSystemFile } from "./system-probes/exec.js";
 
 export type MobilePushPlatform = "ios";
 export type MobilePushEnvironment = "development" | "production";
@@ -335,10 +332,10 @@ async function readFreshHostPushCredential(): Promise<string | null> {
   }
   if (process.platform === "darwin") {
     try {
-      const { stdout } = await execFileAsync(
+      const { stdout } = await execSystemFile(
         "/usr/bin/security",
         ["find-generic-password", "-s", "OPENSCOUT_MCP_BRIDGE_CREDENTIAL", "-w"],
-        { encoding: "utf8", timeout: 2_000 },
+        { timeoutMs: 2_000, probeId: "mobile-push.keychain" },
       );
       const value = stdout.trim();
       if (value) return value;
