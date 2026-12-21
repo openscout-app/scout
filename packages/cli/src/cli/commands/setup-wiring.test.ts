@@ -23,7 +23,7 @@ async function setupProcess(cwd: string, env: NodeJS.ProcessEnv, args: string[])
   const child = Bun.spawn([process.execPath, resolve(import.meta.dir, "../main.ts"), "setup", ...args], {
     cwd, stdout: "pipe", stderr: "pipe", env: { ...env, BUN_RUNTIME_TRANSPILER_CACHE_PATH: "0" },
   });
-  const [code, stdout, stderr] = await Promise.all([child.exited, child.stdout.text(), child.stderr.text()]);
+  const [code, stdout, stderr] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]);
   expect(code, stderr).toBe(0);
   return stdout;
 }
