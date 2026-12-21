@@ -17,7 +17,9 @@ export async function runCoreBootstrap(argv: string[], readiness?: (
   const command = input.command === "relay" ? input.args[0] : input.command;
   applyInstanceFlag(process);
   selectCliOpenScoutInstance(process.env);
-  applyOpenScoutInstanceEnvironment(process.env);
+  applyOpenScoutInstanceEnvironment(process.env, {
+    readOnly: command === "setup" && input.args.includes("--dry-run"),
+  });
   assertOpenScoutInstanceIsolation("scout");
   const { createScoutCommandContext } = await import("./context.ts");
   const args = input.command === "relay" ? input.args.slice(1) : input.args;

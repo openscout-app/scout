@@ -275,6 +275,11 @@ async function upsertInto(
     installedAt: input.installedAt ?? existing?.installedAt ?? now,
     updatedAt: input.updatedAt ?? now,
   };
+  // Reconfirming the same installation is not an update.
+  if (existing && input.updatedAt === undefined
+    && JSON.stringify(existing) === JSON.stringify({ ...next, updatedAt: existing.updatedAt })) {
+    return existing;
+  }
   const installs = [
     ...file.installs.filter((entry) => entry.id !== id),
     next,

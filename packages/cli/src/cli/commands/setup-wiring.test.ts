@@ -19,9 +19,18 @@ function fixture() {
     [Symbol.dispose]() { rmSync(home, { recursive: true, force: true }); } };
 }
 
+async function setupProcess(cwd: string, env: NodeJS.ProcessEnv, args: string[]) {
+  const child = Bun.spawn([process.execPath, resolve(import.meta.dir, "../main.ts"), "setup", ...args], {
+    cwd, stdout: "pipe", stderr: "pipe", env: { ...env, BUN_RUNTIME_TRANSPILER_CACHE_PATH: "0" },
+  });
+  const [code, stdout, stderr] = await Promise.all([child.exited, child.stdout.text(), child.stderr.text()]);
+  expect(code, stderr).toBe(0);
+  return stdout;
+}
+
 const local = JSON.stringify({ mcpServers: { "scout-local": { command: "scout", args: ["mcp"] } } });
 
-test("setup preview reads plans without writing or invoking key, service or host tools", () => {
+test("setup preview reads plans without writing or invoking key, service or host tools", async () => {
   using f = fixture();
   for (const tool of ["security", "launchctl", "systemctl", "codex", "claude", "agy", "scout"]) {
     f.put(tool, '#!/bin/sh\necho called >> "$HOME/calls"\nexit 1\n');
@@ -34,24 +43,47 @@ test("setup preview reads plans without writing or invoking key, service or host
     return [name, stat.mtimeMs, stat.isFile() ? readFileSync(path, "utf8") : null];
   });
   const before = snapshot();
-  const run = (...args: string[]) => {
-    const result = Bun.spawnSync([process.execPath, resolve(import.meta.dir, "../main.ts"), "setup", "--dry-run", ...args], {
-      cwd: f.home, env: { ...f.env, BUN_RUNTIME_TRANSPILER_CACHE_PATH: "0" },
-    });
-    expect(result.exitCode, result.stderr.toString()).toBe(0);
+  const run = async (...args: string[]) => {
+    const stdout = await setupProcess(f.home, f.env, ["--dry-run", ...args]);
     expect(snapshot()).toEqual(before);
-    return result.stdout.toString();
+    return stdout;
   };
   expect(SETUP_HELP.split("\n")[1]).toContain("--dry-run");
   expect(() => preflightLifecycle(["setup", "--dry-run"], f.home, { runtimeHost: "node" })).toThrow("requires Bun");
-  const plan = JSON.parse(run("--json"));
+  const named = JSON.parse(await run("--instance", "preview-test", "--json"));
+  expect(named.steps.find((step: { kind: string }) => step.kind === "settings").target).toContain("preview-test");
+  const plan = JSON.parse(await run("--json"));
   expect(plan.steps.map((item: { kind: string }) => item.kind)).toEqual(expect.arrayContaining([
     "skill", "operator-key", "statusline", "identity", "runtime", "service",
   ]));
   expect(plan.mcp.map((item: { host: string }) => item.host)).toEqual(ALL_AUTO_MCP_HOSTS);
   expect(plan.mcp).toContainEqual(expect.objectContaining({ host: "codex", status: "already_installed" }));
   expect(plan.mcp).toContainEqual(expect.objectContaining({ host: "antigravity", status: "already_provided_by_plugin" }));
-  expect(run("--no-mcp").split("Disabled by --no-mcp.").length - 1).toBe(ALL_AUTO_MCP_HOSTS.length);
+  expect((await run("--no-mcp")).split("Disabled by --no-mcp.").length - 1).toBe(ALL_AUTO_MCP_HOSTS.length);
+}, 15000);
+
+test("repeating named setup preserves every installed file and timestamp", async () => {
+  using f = fixture();
+  const repo = join(f.home, "repo");
+  mkdirSync(join(repo, ".git"), { recursive: true });
+  f.put(".claude/settings.json", JSON.stringify({ statusLine: { type: "command", command: "custom" } }));
+  const run = async () => {
+    const stdout = await setupProcess(repo, {
+      ...f.env, OPENSCOUT_SERVICE_ADAPTER: "headless-foreground",
+      OPENSCOUT_STATUSLINE_INSTANCE: "repeat-test", OPENSCOUT_SCOUT_COMMAND: "scout",
+    }, ["--instance", "repeat-test", "--no-mcp", "--json", "--source-root", repo, "--default-harness", "codex"]);
+    const report = JSON.parse(stdout);
+    expect(report.claudeStatusline.status).toBe("installed");
+    expect(report.scoutSkill.entries.length).toBeGreaterThan(0);
+    expect(report.scoutSkill.entries.every((entry: { status: string }) => entry.status === "installed")).toBe(true);
+    return readdirSync(f.home, { recursive: true }).sort().flatMap(name => {
+      const path = join(f.home, String(name));
+      const stat = statSync(path, { bigint: true });
+      return stat.isFile() ? [[name, stat.mtimeNs, Bun.hash(readFileSync(path))]] : [];
+    });
+  };
+  const first = await run();
+  expect(await run()).toEqual(first);
 }, 15000);
 
 test("active Claude and Codex plugins supply local MCP; disabled or chat-only plugins do not", () => {
