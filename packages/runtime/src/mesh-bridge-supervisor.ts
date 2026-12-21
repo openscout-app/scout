@@ -102,7 +102,15 @@ export function meshBridgeStatePath(supportDirectory: string): string {
   return join(supportDirectory, "runtime", "mesh-bridge.json");
 }
 
-export function readBridgeGeneration(directory: string, pid: unknown) {
+export function readLiveMeshBridge(directory: string, state: { state?: unknown; pid?: unknown; updatedAt?: unknown } | null, now = Date.now()) {
+  if (state?.state !== "running" || typeof state.pid !== "number"
+    || typeof state.updatedAt !== "number" || !Number.isFinite(state.updatedAt)
+    || state.updatedAt > now || now - state.updatedAt > 10_000
+    || findRecordedLiveMeshBridgePid(directory) !== state.pid) return null;
+  return { pid: state.pid, generation: readBridgeGeneration(directory, state.pid) };
+}
+
+function readBridgeGeneration(directory: string, pid: unknown) {
   if (typeof pid !== 'number') return null;
   try {
     const {value:g} = readMeshBridgeConfigSnapshot(join(directory,'runtime','mesh-bridge.launch.json.generation'));

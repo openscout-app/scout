@@ -46,7 +46,11 @@ test('descriptor never follows caller token/cwd paths and snapshots refuse links
   writeFileSync(path,'x'.repeat(65537));expect(()=>readMeshBridgeConfigSnapshot(path)).toThrow();rmSync(path);const other=join(root,'other');writeFileSync(other,'{}');symlinkSync(other,path);expect(()=>readMeshBridgeConfigSnapshot(path)).toThrow();
 });
 test('config rewrite during launch refuses stale snapshot and preserves prior descriptor',()=>{
-  const path=config(),d=desired();const input={supportDirectory:support,configPath:path,configDigest:d.configDigest,brokerUrl:'http://127.0.0.1:4800',parentPid:process.pid,eventsEnabled:false};const target=writeMeshBridgeLaunchConfig(input),old=readFileSync(target,'utf8');config({relayUrl:'https://changed.example.invalid'});expect(()=>writeMeshBridgeLaunchConfig(input)).toThrow();expect(readFileSync(target,'utf8')).toBe(old);
+  const path=config(),d=desired();const input={supportDirectory:support,configPath:path,configDigest:d.configDigest,brokerUrl:'http://127.0.0.1:4800',parentPid:process.pid,eventsEnabled:false};const target=writeMeshBridgeLaunchConfig(input);
+  writeFileSync(target+'.generation','stale');
+  writeMeshBridgeLaunchConfig(input);
+  expect(statSync(target+'.generation',{throwIfNoEntry:false})).toBeUndefined();
+  const old=readFileSync(target,'utf8');config({relayUrl:'https://changed.example.invalid'});expect(()=>writeMeshBridgeLaunchConfig(input)).toThrow();expect(readFileSync(target,'utf8')).toBe(old);
 });
 test('observed refused selection remains distinct and redacted',()=>{
   config();mkdirSync(dirname(meshBridgeStatePath(support)),{recursive:true});writeFileSync(meshBridgeStatePath(support),JSON.stringify({state:'refused',extensionState:'refused',pid:null,updatedAt:1000,artifactDigest:'not-a-digest',extensionVersion:'secret-version',token:'never-echo'}));

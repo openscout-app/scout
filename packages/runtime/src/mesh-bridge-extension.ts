@@ -1,6 +1,6 @@
 import { eventsKeyFile } from "./loopback-key-file.js";
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { rmSync, existsSync, mkdirSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { readMeshBridgeConfigSnapshot, validateMeshBridgeConfig } from './mesh-bridge-config.js';
 export { readMeshBridgeConfigSnapshot } from './mesh-bridge-config.js';
@@ -54,6 +54,8 @@ export function writeMeshBridgeLaunchConfig(input:{supportDirectory:string;confi
   const serialized=JSON.stringify(value)+'\n';
   if(Buffer.byteLength(serialized)>64*1024)throw new Error('bridge launch configuration exceeds bound');
   try{writeFileSync(tmp,serialized,{mode:0o600,flag:'wx'});renameSync(tmp,target);}finally{try{unlinkSync(tmp);}catch{}}
+  // Never let a new process inherit an acknowledgement from a previous launch.
+  rmSync(target + '.generation', { force: true });
   return target;
 }
 /** Environment contains no ambient Scout credentials; paths are in the launch file. */

@@ -930,3 +930,24 @@ test('runtime failure is distinct from relay identity and tool parity', async ()
     expect(await adapter.call(name)).toMatchObject({ok:false, layer:'local_runtime', nextAction:expect.stringContaining('scout doctor')});
   }
 });
+
+test('HTTP success does not override unhealthy runtime payloads', async () => {
+  const client = new RuntimeHttpClient({ brokerUrl:'http://127.0.0.1:1',
+    fetch: (async () => Response.json({ok:false})) as typeof fetch });
+  const adapter = new CoreHttpAdapter({client, principal});
+  expect(await adapter.call('whoami')).toMatchObject({ok:false, layer:'local_runtime'});
+});
+
+test('long bridge wait returns guidance before the relay deadline', async () => {
+  const {adapter, snap} = fixture();
+  snap.flights.f.state = 'running';
+  const now = Date.now;
+  let elapsed = 0;
+  try {
+    Date.now = () => (elapsed += 51_000);
+    expect(await adapter.call('wait', {flightId:'f', timeoutSeconds:65})).toMatchObject({
+      terminal:false, waitStatus:'timed_out', nextAction:expect.stringContaining('scout wait f'),
+    });
+    expect(elapsed).toBe(102_000);
+  } finally { Date.now = now; }
+});

@@ -107,8 +107,8 @@ export class CoreHttpAdapter {
     const runtimeHealthy = async () => {
       const timeout = AbortSignal.timeout(2000);
       try {
-        await this.options.client.request('/health', undefined, signal ? AbortSignal.any([signal, timeout]) : timeout);
-        return true;
+        const health = await this.options.client.request('/health', undefined, signal ? AbortSignal.any([signal, timeout]) : timeout);
+        return health?.ok === true;
       } catch { return false; }
     };
     const runtimeDown = { ok: false, layer: 'local_runtime', nextAction: 'Run scout doctor on the host and restart the local runtime.' };
@@ -474,7 +474,8 @@ export class CoreHttpAdapter {
     }
 
     if (name === 'flight_get' || name === 'wait') {
-      const deadline = Date.now() + (name === 'wait' ? (a.timeoutSeconds ?? 30) * 1000 : 0);
+      // Reserve ten seconds for final reads and delivery before the relay's 60s deadline.
+      const deadline = Date.now() + (name === 'wait' ? Math.min(a.timeoutSeconds ?? 30, 50) * 1000 : 0);
       let flight: any, lifecycle: any;
       do {
         try { flight = (await request(`/v1/flights/${encodeURIComponent(a.flightId)}`)).flight; }
@@ -492,7 +493,7 @@ export class CoreHttpAdapter {
       }
       const waitCommand = !terminal ? `scout wait ${a.flightId} --timeout 1800` : undefined;
       const waitHint = waitCommand
-        ? `For waits >90s without polling loops, run \`${waitCommand}\` in the background (run_command / bash background) so your harness wakes you reactively on completion, or call wait again.`
+        ? `For waits >50s without polling loops, run \`${waitCommand}\` in the background (run_command / bash background) so your harness wakes you reactively on completion, or call wait again.`
         : undefined;
       return { ...context, flightId: a.flightId, found: !!flight, flight: returned, lifecycle: lifecycle ?? null,
         terminal, output, error: flight?.error ?? null,
@@ -642,7 +643,7 @@ export class CoreHttpAdapter {
       const inline = isAsk && (a.wait || a.replyMode === 'inline') && flightId ? await this.call('wait', { flightId, timeoutSeconds: a.timeoutSeconds ?? 30 }, signal) : undefined;
       const waitCommand = isAsk && flightId && (!inline || !inline.terminal) ? `scout wait ${flightId} --timeout 1800` : undefined;
       const waitHint = waitCommand
-        ? `For waits >90s without polling loops, run \`${waitCommand}\` in the background (run_command / bash background) so your harness wakes you reactively on completion, or call wait again.`
+        ? `For waits >50s without polling loops, run \`${waitCommand}\` in the background (run_command / bash background) so your harness wakes you reactively on completion, or call wait again.`
         : undefined;
       return { ...context, ...result, ...(inline ? { flight: inline.flight, waitStatus: inline.waitStatus } : {}), flightId,
         ...(waitCommand ? { waitCommand, waitHint } : {}),

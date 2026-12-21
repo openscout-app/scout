@@ -11,7 +11,7 @@ import {
   legacyMeshBridgeLaunchAgentPath,
   legacyMeshBridgeLaunchdTarget,
   meshBridgeConfigPath,
-  meshBridgeStatePath, readBridgeGeneration,
+  meshBridgeStatePath, readLiveMeshBridge,
   waitForLaunchdJobAbsent,
 } from "@openscout/runtime";
 import { resolveOpenScoutSupportPaths } from "@openscout/runtime/config";
@@ -397,23 +397,14 @@ async function bridgeStatus(context: ScoutCommandContext): Promise<void> {
     context.stdout(loadConfigFile(defaultConfigPath()) ? "mesh bridge: configured; scout-base has not reported it yet" : "mesh bridge: not configured");
     return;
   }
-  const pidAlive = typeof state.pid === "number" && isProcessAlive(state.pid);
-  const label = state.state === "running" && !pidAlive ? "stale (scout-base not running?)" : state.state ?? "unknown";
-  context.stdout(`mesh bridge: ${label}${pidAlive ? ` (pid ${state.pid})` : ""}${state.reason ? ` — ${state.reason}` : ""}`);
-  const generation = pidAlive && state.state === "running" && readBridgeGeneration(supportDirectory(), state.pid);
+  const live = readLiveMeshBridge(supportDirectory(), state);
+  const label = state.state === "running" && !live ? "stale (scout-base not running?)" : state.state ?? "unknown";
+  context.stdout(`mesh bridge: ${label}${live ? ` (pid ${state.pid})` : ""}${state.reason ? ` — ${state.reason}` : ""}`);
+  const generation = live?.generation;
   if (generation) context.stdout(`  node=${generation.node} version=${generation.version} digest=${generation.digest} connectedSince=${new Date(generation.connectedSince).toISOString()} bridgeEpoch=${generation.bridgeEpoch}`);
-  else if (pidAlive) context.stdout("  relay generation unconfirmed");
+  else if (live) context.stdout("  relay generation unconfirmed");
   if (state.entrypoint) context.stdout(`  entrypoint: ${state.entrypoint}`);
   context.stdout(`  logs: ${join(supportDirectory(), "logs", "base", "mesh-bridge.stderr.log")}`);
-}
-
-function isProcessAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
-  }
 }
 
 /** Public relay origins whose clients connect at the hosted MCP endpoint. */
