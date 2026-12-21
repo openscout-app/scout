@@ -9,6 +9,7 @@ import {
   assertTestIsolatedUserData,
   isTestRunnerProcess,
 } from "@openscout/runtime/config";
+import { sharedMcpPort, sharedMcpUrl } from "@openscout/runtime/extensions";
 import {
   claudeStatuslineCommandWrapperPath,
   isOpenScoutClaudeStatuslineCommand,
@@ -429,7 +430,7 @@ function cliMcpStep(deps: UninstallDependencies, host: "claude" | "codex"): Unin
   };
 }
 
-function looksLikeScoutJsonMcpEntry(entry: unknown): boolean {
+function looksLikeScoutJsonMcpEntry(entry: unknown, expectedSharedUrl?: string): boolean {
   if (!isRecord(entry)) return false;
   const command = typeof entry.command === "string" ? entry.command : "";
   const args = Array.isArray(entry.args)
@@ -440,8 +441,27 @@ function looksLikeScoutJsonMcpEntry(entry: unknown): boolean {
   if (args.length > 0 && args[args.length - 1] === "mcp") {
     return SCOUT_LAUNCHER.test(command) || args.some((arg) => SCOUT_LAUNCHER.test(arg));
   }
-  const url = typeof entry.url === "string" ? entry.url : "";
-  if (url && /^https?:\/\/(?:127\.0\.0\.1|localhost):\d+\/mcp$/u.test(url)) return true;
+  const url = typeof entry.url === "string" ? entry.url.trim().replace(/\/+$/u, "") : "";
+  if (url && expectedSharedUrl && url === expectedSharedUrl.replace(/\/+$/u, "")) return true;
+  return false;
+}
+
+function looksLikeAntigravityScoutListEntry(stdout: string, expectedSharedUrl?: string): boolean {
+  const normalizedUrl = expectedSharedUrl?.replace(/\/+$/u, "");
+  for (const rawLine of stdout.split(/\r?\n/u)) {
+    const match = /^\s*scout\s+(stdio|http)\s+(.+?)\s*$/iu.exec(rawLine);
+    if (!match) continue;
+    const kind = match[1]!.toLowerCase();
+    const rest = match[2]!.trim();
+    if (kind === "http") {
+      if (normalizedUrl && rest.replace(/\/+$/u, "") === normalizedUrl) return true;
+      continue;
+    }
+    const tokens = rest.split(/\s+/u).filter(Boolean);
+    if (tokens.length >= 2 && tokens[tokens.length - 1] === "mcp" && tokens.slice(0, -1).some((token) => SCOUT_LAUNCHER.test(token))) {
+      return true;
+    }
+  }
   return false;
 }
 
@@ -452,6 +472,7 @@ function jsonFileMcpStep(
     title: string;
     path: string;
     rootKey: "mcpServers" | "mcp";
+    expectedSharedUrl?: string;
   },
 ): UninstallStep {
   const base = { id: `integration:mcp:${spec.id}`, category: "integration" as const, title: spec.title, path: spec.path };
@@ -474,7 +495,7 @@ function jsonFileMcpStep(
   if (!Object.prototype.hasOwnProperty.call(container, "scout")) {
     return { ...base, state: "missing" };
   }
-  if (!looksLikeScoutJsonMcpEntry(container.scout)) {
+  if (!looksLikeScoutJsonMcpEntry(container.scout, spec.expectedSharedUrl)) {
     return { ...base, state: "skipped", detail: `${spec.rootKey}.scout does not run the Scout CLI; left alone.` };
   }
   return {
@@ -485,6 +506,9 @@ function jsonFileMcpStep(
       if (!isRecord(current[spec.rootKey])) return { status: "skipped", detail: "Already gone." };
       const map = { ...(current[spec.rootKey] as Record<string, unknown>) };
       if (!Object.prototype.hasOwnProperty.call(map, "scout")) return { status: "skipped", detail: "Already gone." };
+      if (!looksLikeScoutJsonMcpEntry(map.scout, spec.expectedSharedUrl)) {
+        return { status: "skipped", detail: `${spec.rootKey}.scout changed before removal and no longer runs the Scout CLI; left alone.` };
+      }
       delete map.scout;
       const next = { ...current, [spec.rootKey]: map };
       writeFileSync(spec.path, `${JSON.stringify(next, null, 2)}\n`);
@@ -493,18 +517,25 @@ function jsonFileMcpStep(
   };
 }
 
-function antigravityMcpStep(deps: UninstallDependencies): UninstallStep {
+function antigravityMcpStep(deps: UninstallDependencies, expectedSharedUrl?: string): UninstallStep {
   const base = { id: "integration:mcp:antigravity", category: "integration" as const, title: "Antigravity MCP server `scout`" };
   const executable = deps.findExecutable("agy");
   if (!executable) return { ...base, state: "missing", detail: "Antigravity (agy) is not installed." };
   const listed = deps.run(executable, ["mcp", "list"]);
   if (listed.error || listed.status !== 0) return { ...base, state: "missing" };
   if (!/^\s*scout\s+(?:stdio|http)\b/mu.test(listed.stdout)) return { ...base, state: "missing" };
+  if (!looksLikeAntigravityScoutListEntry(listed.stdout, expectedSharedUrl)) {
+    return { ...base, state: "skipped", detail: "Antigravity `scout` MCP entry does not run the Scout CLI; left alone." };
+  }
   return {
     ...base,
     state: "present",
     detail: `${executable} mcp remove scout`,
     run: () => {
+      const current = deps.run(executable, ["mcp", "list"]);
+      if (current.error || current.status !== 0 || !looksLikeAntigravityScoutListEntry(current.stdout, expectedSharedUrl)) {
+        return { status: "skipped", detail: "Antigravity `scout` MCP entry changed before removal; left alone." };
+      }
       const removed = deps.run(executable, ["mcp", "remove", "scout"]);
       if (removed.error || removed.status !== 0) {
         throw new Error(removed.stderr.trim() || removed.stdout.trim() || removed.error?.message || `exit ${removed.status}`);
@@ -869,34 +900,39 @@ export function buildUninstallPlan(deps: UninstallDependencies, options: { delet
       ledger,
     }));
     steps.push(hookStep(deps, claudeSettings, join(runtimeDirectory, "hooks", CLAUDE_PERMISSION_HOOK_WRAPPER)));
+    const expectedSharedUrl = sharedMcpUrl(sharedMcpPort(deps.env));
     steps.push(
       cliMcpStep(deps, "claude"),
       cliMcpStep(deps, "codex"),
       zedMcpStep(deps),
-      antigravityMcpStep(deps),
+      antigravityMcpStep(deps, expectedSharedUrl),
       jsonFileMcpStep(deps, {
         id: "cursor",
         title: "Cursor MCP server `scout`",
         path: cursorMcpConfigPath({ ...deps.env, HOME: deps.home }),
         rootKey: "mcpServers",
+        expectedSharedUrl,
       }),
       jsonFileMcpStep(deps, {
         id: "claude-desktop",
         title: "Claude Desktop MCP server `scout`",
         path: claudeDesktopConfigPath({ ...deps.env, HOME: deps.home }, deps.platform),
         rootKey: "mcpServers",
+        expectedSharedUrl,
       }),
       jsonFileMcpStep(deps, {
         id: "t3",
         title: "T3 Code MCP server `scout`",
         path: t3SettingsPath({ ...deps.env, HOME: deps.home }),
         rootKey: "mcpServers",
+        expectedSharedUrl,
       }),
       jsonFileMcpStep(deps, {
         id: "opencode",
         title: "OpenCode MCP server `scout`",
         path: openCodeConfigPath({ ...deps.env, HOME: deps.home }),
         rootKey: "mcp",
+        expectedSharedUrl,
       }),
     );
     steps.push(credentialsStep(deps));

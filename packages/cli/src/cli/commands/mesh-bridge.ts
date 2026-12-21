@@ -1,4 +1,5 @@
 import { DEFAULT_OPENSCOUT_MESH_RELAY_URL, OPENSCOUT_HOSTED_MCP_URL } from "@openscout/protocol";
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync, chmodSync } from "node:fs";
 import { homedir, hostname } from "node:os";
 import { join } from "node:path";
@@ -433,15 +434,22 @@ export function meshBridgeConnectorUrl(relayUrl: string): string {
   return relayUrl;
 }
 
-/** Derive a unique, URL-safe default bridge node name from the machine's hostname. */
+const MAX_BRIDGE_NODE_LENGTH = 64;
+
+/** Derive a unique, gateway-valid (`[a-z0-9][a-z0-9._-]{0,63}`) default bridge node name from the machine's hostname. */
 export function defaultMeshBridgeNodeName(host = hostname()): string {
   const normalized = host
     .replace(/\.local$/iu, "")
     .trim()
     .toLowerCase()
     .replace(/[^a-z0-9._-]+/gu, "-")
-    .replace(/^-+|-+$/gu, "");
-  return normalized || "default";
+    .replace(/^[^a-z0-9]+/gu, "")
+    .replace(/[-._]+$/gu, "");
+  if (!normalized) return "default";
+  if (normalized.length <= MAX_BRIDGE_NODE_LENGTH) return normalized;
+  const suffix = createHash("sha256").update(normalized).digest("hex").slice(0, 8);
+  const prefix = normalized.slice(0, MAX_BRIDGE_NODE_LENGTH - 1 - suffix.length).replace(/[-._]+$/gu, "");
+  return prefix ? `${prefix}-${suffix}` : `host-${suffix}`;
 }
 
 async function connectBridge(context: ScoutCommandContext, args: string[]): Promise<void> {

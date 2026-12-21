@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { copyFileSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -49,6 +49,41 @@ describe("Spine downgrade fence (G1)", () => {
       expect((verify.query("PRAGMA journal_mode").get() as { journal_mode: string }).journal_mode).toBe("delete");
       expect((verify.query("SELECT COUNT(*) AS n FROM sqlite_master WHERE name = 'idx_show_created'").get() as { n: number }).n).toBe(0);
       verify.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("preflight rejects newer uncheckpointed WAL store with zero disk mutation", () => {
+    const dir = mkdtempSync(join(tmpdir(), "spine-fence-wal-"));
+    try {
+      const sourcePath = join(dir, "source.sqlite");
+      const dbPath = join(dir, "spine.sqlite");
+      openSpineKernel({ dbPath: sourcePath, nodeId: "node-a" }).close();
+
+      const raw = new Database(sourcePath);
+      raw.exec("PRAGMA journal_mode = WAL; UPDATE store_meta SET schema_version = 99;");
+      copyFileSync(sourcePath, dbPath);
+      copyFileSync(`${sourcePath}-wal`, `${dbPath}-wal`);
+      raw.close();
+
+      const beforeHash = Bun.hash(readFileSync(dbPath));
+      const beforeWalSize = statSync(`${dbPath}-wal`).size;
+      expect(beforeWalSize).toBeGreaterThan(0);
+      expect(existsSync(`${dbPath}-shm`)).toBe(false);
+
+      let caught: unknown = null;
+      try {
+        openSpineKernel({ dbPath, nodeId: "node-a" });
+      } catch (error) {
+        caught = error;
+      }
+
+      expect(caught).toBeInstanceOf(SpineError);
+      expect((caught as SpineError).code).toBe("schema_version_unsupported");
+      expect(Bun.hash(readFileSync(dbPath))).toBe(beforeHash);
+      expect(statSync(`${dbPath}-wal`).size).toBe(beforeWalSize);
+      expect(existsSync(`${dbPath}-shm`)).toBe(false);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -202,7 +237,7 @@ describe("Peer mirror authority, revocation fencing, and set negotiation (G5)", 
       expect(requestedPath).not.toContain("after=");
       expect(requestedPath).toContain(`set=${PEER_REPLICATED_SET_HASH}`);
 
-      // Unrecognized collection must NOT advance cursorSeq.
+      // Unrecognized collection must NOT advance cursorSeq and must invalidate synced state.
       const res = mirror.applyEntries(
         "P",
         store,
@@ -210,7 +245,50 @@ describe("Peer mirror authority, revocation fencing, and set negotiation (G5)", 
         { cursorSeq: 43, syncGen: g },
       );
       expect(res.ignored).toBe(1);
+      expect(res.incompatible).toBe(true);
       expect(mirror.readCursor("P")?.seq).toBe(42);
+      expect(mirror.readCursor("P")?.synced).toBe(false);
+      expect(mirror.readCursor("P")?.replicatedSetHash).toBeNull();
+    } finally {
+      k.close();
+    }
+  });
+
+  test("incompatible collection in peer stream halts consumption before snapshot-end or cursor frames advance", async () => {
+    const k = openSpineKernel({ dbPath: ":memory:", nodeId: "A" });
+    try {
+      const mirror = new SpinePeerMirror(k.writer);
+      let cancelled = false;
+      const frames: Array<[string, unknown]> = [
+        ["snapshot", { seq: 42, coll: "decision", id: "d", rev: 1, op: "put", ts: 1, record: { id: "d" } }],
+        ["snapshot-end", { seq: 42 }],
+        ["change", { seq: 43, coll: "decision", id: "d", rev: 1, op: "put", ts: 2, record: { id: "d" } }],
+        ["cursor", { seq: 44 }],
+      ];
+      const payload = frames
+        .map(([event, data]) => `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`)
+        .join("");
+      const body = new ReadableStream({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode(payload));
+        },
+        cancel() {
+          cancelled = true;
+        },
+      });
+      const links = createMeshPeerLinks({
+        mirror,
+        listPeers: () => [{ nodeId: "P", keyId: "k1", brokerUrl: "http://peer.invalid" }],
+        peerFetch: async () => new Response(body, { headers: { "scout-store": "S:1" } }),
+      });
+
+      await Bun.sleep(40);
+      const cursor = mirror.readCursor("P");
+      expect(cancelled).toBe(true);
+      expect(cursor?.seq ?? 0).toBe(0);
+      expect(cursor?.synced ?? false).toBe(false);
+      expect(mirror.list()).toHaveLength(0);
+      links.stop();
     } finally {
       k.close();
     }

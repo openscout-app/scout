@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { existsSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
 import {
   openRuntimeSqliteDatabase,
@@ -632,6 +633,23 @@ export class SpineWriter {
     const safePaths = assertSafeSpineStoragePaths(options.dbPath, rawBlobsDir);
     this.dbPath = safePaths.dbPath;
     this.blobs = new SpineBlobStore(safePaths.blobsDir);
+    // Preflight existing on-disk stores read-only BEFORE opening writable so a
+    // newer WAL-mode store is never checkpointed or mutated on refusal.
+    if (safePaths.dbPath !== ":memory:" && existsSync(safePaths.dbPath)) {
+      const shmPath = `${safePaths.dbPath}-shm`;
+      const shmExistedBefore = existsSync(shmPath);
+      const ro = openRuntimeSqliteDatabase(safePaths.dbPath, { readonly: true });
+      try {
+        preflightSpineSchemaVersion(ro);
+      } catch (error) {
+        try { ro.close?.(); } catch {}
+        if (!shmExistedBefore && existsSync(shmPath)) {
+          try { rmSync(shmPath, { force: true }); } catch {}
+        }
+        throw error;
+      }
+      try { ro.close?.(); } catch {}
+    }
     const db = openRuntimeSqliteDatabase(safePaths.dbPath, { create: true });
     let head: SpineHead;
     try {

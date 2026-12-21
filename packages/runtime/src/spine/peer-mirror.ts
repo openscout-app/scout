@@ -47,7 +47,7 @@ export type PeerMirrorRow = PeerStoreRef & {
   record: SpineRecordObject | null;
 };
 
-export type PeerMirrorApplyResult = { applied: number; replayed: number; ignored: number };
+export type PeerMirrorApplyResult = { applied: number; replayed: number; ignored: number; incompatible: boolean };
 
 export type PeerMirrorListFilter = {
   originNodeId?: string;
@@ -213,7 +213,7 @@ export class SpinePeerMirror {
       const cursor = db.query<CursorRow>(CURSOR_SQL).get(peerNodeId);
       if (!cursor) {
         if (options.syncGen !== undefined) {
-          return { applied: 0, replayed: 0, ignored: entries.length };
+          return { applied: 0, replayed: 0, ignored: entries.length, incompatible: false };
         }
         throw new Error(`peer ${peerNodeId} has no cursor; begin a snapshot first`);
       }
@@ -222,14 +222,15 @@ export class SpinePeerMirror {
         || cursor.store_epoch !== store.storeEpoch
         || (options.syncGen !== undefined && cursor.sync_gen !== options.syncGen)
       ) {
-        return { applied: 0, replayed: 0, ignored: entries.length };
+        return { applied: 0, replayed: 0, ignored: entries.length, incompatible: false };
       }
-      const result: PeerMirrorApplyResult = { applied: 0, replayed: 0, ignored: 0 };
+      const result: PeerMirrorApplyResult = { applied: 0, replayed: 0, ignored: 0, incompatible: false };
       const receivedAt = this.now();
       let sawUnknownCollection = false;
       for (const entry of entries) {
         if (!SHARED.has(entry.coll)) {
           sawUnknownCollection = true;
+          result.incompatible = true;
           result.ignored += 1;
           continue;
         }
@@ -252,8 +253,11 @@ export class SpinePeerMirror {
         );
         result.applied += 1;
       }
-      // Never advance the resume cursor past an unexpected/ignored collection.
-      if (options.cursorSeq !== undefined && !options.snapshot && !sawUnknownCollection) {
+      if (sawUnknownCollection) {
+        // Invalidate resume so subsequent frames or snapshot-end cannot advance past dropped collections.
+        db.query("UPDATE peer_cursor SET synced = 0, replicated_set_hash = NULL, updated_at = ?2 WHERE peer_node_id = ?1")
+          .run(peerNodeId, receivedAt);
+      } else if (options.cursorSeq !== undefined && !options.snapshot) {
         this.moveCursorInTx(db, peerNodeId, store, options.cursorSeq, options.syncGen);
       }
       return result;
@@ -278,6 +282,7 @@ export class SpinePeerMirror {
         || cursor.sync_gen !== gen
         || cursor.store_id !== store.storeId
         || cursor.store_epoch !== store.storeEpoch
+        || cursor.replicated_set_hash !== PEER_REPLICATED_SET_HASH
       ) {
         return { swept: 0 };
       }

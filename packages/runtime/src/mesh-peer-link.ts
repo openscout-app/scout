@@ -404,20 +404,28 @@ export function createMeshPeerLinks(deps: MeshPeerLinksDeps): MeshPeerLinks {
       let snapshotEntries: SpineChangeEntry[] = [];
       let liveEntries: SpineChangeEntry[] = [];
       let cursorSeq: number | undefined;
+      let incompatible = false;
 
-      const flushSnapshot = () => {
-        if (snapshotEntries.length === 0 || !current(link) || controller.signal.aborted) return;
+      const flushSnapshot = (): boolean => {
+        if (snapshotEntries.length === 0 || !current(link) || controller.signal.aborted) return true;
         const entries = snapshotEntries;
         snapshotEntries = [];
         const result = deps.mirror.applyEntries(peer.nodeId, store, entries, { snapshot: true, syncGen });
         status.applied += result.applied;
+        if (result.incompatible) {
+          incompatible = true;
+          outcome = "unsupported";
+          status.lastError = "peer sent unsupported collection";
+          return false;
+        }
         if (result.applied > 0) {
           status.lastAppliedAt = now();
           deps.onApplied?.({ peerNodeId: peer.nodeId, entries, snapshot: true });
         }
+        return true;
       };
-      const flushLive = () => {
-        if ((liveEntries.length === 0 && cursorSeq === undefined) || !current(link) || controller.signal.aborted) return;
+      const flushLive = (): boolean => {
+        if ((liveEntries.length === 0 && cursorSeq === undefined) || !current(link) || controller.signal.aborted) return true;
         const entries = liveEntries;
         liveEntries = [];
         const seq = cursorSeq;
@@ -425,10 +433,17 @@ export function createMeshPeerLinks(deps: MeshPeerLinksDeps): MeshPeerLinks {
         const result = deps.mirror.applyEntries(peer.nodeId, store, entries, { cursorSeq: seq, syncGen });
         status.applied += result.applied;
         status.replayed += result.replayed;
+        if (result.incompatible) {
+          incompatible = true;
+          outcome = "unsupported";
+          status.lastError = "peer sent unsupported collection";
+          return false;
+        }
         if (result.applied > 0) {
           status.lastAppliedAt = now();
           deps.onApplied?.({ peerNodeId: peer.nodeId, entries, snapshot: false });
         }
+        return true;
       };
 
       reading: while (true) {
@@ -452,7 +467,7 @@ export function createMeshPeerLinks(deps: MeshPeerLinksDeps): MeshPeerLinks {
           if (frame.event === "snapshot") {
             snapshotEntries.push(data as unknown as SpineChangeEntry);
           } else if (frame.event === "snapshot-end") {
-            flushSnapshot();
+            if (!flushSnapshot() || incompatible) break reading;
             if (gen !== null && typeof data.seq === "number") {
               const { swept } = deps.mirror.finishSnapshot(peer.nodeId, store, data.seq, gen);
               status.state = "live";
@@ -473,9 +488,9 @@ export function createMeshPeerLinks(deps: MeshPeerLinksDeps): MeshPeerLinks {
             break reading;
           }
         }
-        flushSnapshot();
+        if (!flushSnapshot() || incompatible) break reading;
         if (status.state === "live") {
-          flushLive();
+          if (!flushLive() || incompatible) break reading;
           progressed = true;
           link.attempt = 0;
         }
