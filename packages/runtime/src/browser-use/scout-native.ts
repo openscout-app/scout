@@ -1211,7 +1211,7 @@ export function validateManagedProfileName(profileName: string): string {
 /**
  * True when a directory name is a dedicated Scout-scoped normal-Chrome directory
  * (`Scout` or `Scout-<slug>`). Reserved personal Chrome directories (`Default`,
- * `Profile N`) are NEVER Scout-scoped, regardless of config or display name.
+ * `Profile N`) are never dedicated directory names. Discovery may identify a named Scout alias.
  */
 export function isDedicatedScoutDirectoryName(directory: string): boolean {
   try {
@@ -1226,8 +1226,8 @@ export function isDedicatedScoutDirectoryName(directory: string): boolean {
 
 /**
  * Classifies a regular Chrome profile strictly by dedicated directory identity
- * (NEVER by mutable Chrome display name). `Default` and `Profile N` are always
- * `"personal"`, even if their display name is `"Scout"` or `"Scout Work"`.
+ * for direct directory requests. Only inventory-level matching can resolve
+ * the Scout alias: a single entry cannot establish uniqueness.
  */
 export function classifyRegularChromeProfileScope(
   directory: string,
@@ -1313,6 +1313,23 @@ async function readProfileDisplayNameFromPreferences(profileDir: string): Promis
   }
 }
 
+// Only call for operations on Chrome User Data, not managed profiles or launch errors.
+export function chromeAccessHint(error: unknown, platform: NodeJS.Platform, env: NodeJS.ProcessEnv = process.env) {
+  if (platform !== "darwin" || !["EPERM", "EACCES"].includes((error as NodeJS.ErrnoException)?.code ?? "")) return;
+  const host = env.TERM_PROGRAM === "Apple_Terminal" ? "Terminal" :
+    env.TERM_PROGRAM || env.__CFBundleIdentifier || basename(process.execPath);
+  return 'macOS denied access to Chrome User Data (likely TCC). Run `scout browser setup` for Companion without Full Disk Access, '
+    + `or grant the launching terminal/host (${host}) Full Disk Access in System Settings → Privacy & Security, then quit and reopen it.`;
+}
+
+// Never guess among duplicate names, redirect a staging profile, or override a real Scout directory.
+function scoutMatch(profiles: BrowserProfileInfo[], requested: string) {
+  const exact = profiles.find(p => p.directory?.toLowerCase() === requested.toLowerCase());
+  if (exact || requested.toLowerCase() !== "scout") return exact;
+  return profiles.find(p => p.profileScope === "scout-scoped" && p.name === "Scout"
+    && p.directory && !isDedicatedScoutDirectoryName(p.directory));
+}
+
 /**
  * Reads only non-secret profile directory + display-name metadata from Chrome's
  * Local State (`profile.last_used` and `profile.info_cache[*].name`). Never reads
@@ -1320,14 +1337,22 @@ async function readProfileDisplayNameFromPreferences(profileDir: string): Promis
  */
 export async function readRegularChromeProfiles(
   chromeUserDataDir: string,
-  options: { scoutProfileDirectory?: string; platform?: NodeJS.Platform } = {},
+  options: { scoutProfileDirectory?: string; platform?: NodeJS.Platform; onDenied?: (error: unknown) => void } = {},
 ): Promise<BrowserProfileInfo[]> {
   const platform = options.platform ?? process.platform;
   const scoutProfileDirectory = safeResolveScoutProfileDirectory(options.scoutProfileDirectory);
   const profiles: BrowserProfileInfo[] = [];
   const seenDirs = new Set<string>();
+  const namedScout = new Set<string>();
 
   try {
+    if (platform === "darwin") {
+      try {
+        accessSync(chromeUserDataDir, constants.R_OK | constants.X_OK);
+      } catch (error) {
+        if (chromeAccessHint(error, platform)) throw error;
+      }
+    }
     const raw = await readFile(join(chromeUserDataDir, "Local State"), "utf8");
     const parsed = JSON.parse(raw) as {
       profile?: {
@@ -1345,7 +1370,9 @@ export async function readRegularChromeProfiles(
         try {
           safeDir = validateChromeProfileDirectory(directory);
           assertRegularProfileDirectorySafe(chromeUserDataDir, safeDir, platform);
-        } catch {
+          if (entry.name === "Scout" && !isDedicatedScoutDirectoryName(safeDir)) namedScout.add(safeDir);
+        } catch (error) {
+          if (chromeAccessHint(error, platform)) throw error;
           continue;
         }
         const rawName = typeof entry.name === "string" && entry.name.trim()
@@ -1364,7 +1391,12 @@ export async function readRegularChromeProfiles(
         });
       }
     }
-  } catch {
+  } catch (error) {
+    if (chromeAccessHint(error, platform)) {
+      if (!options.onDenied) throw error;
+      options.onDenied(error);
+      return [];
+    }
     // Local State may not exist yet on a fresh host; still inspect an ensured Scout directory below.
   }
 
@@ -1389,6 +1421,10 @@ export async function readRegularChromeProfiles(
     }
   }
 
+  if (namedScout.size === 1 && !seenDirs.has("scout") && !existsSync(join(chromeUserDataDir, "Scout"))) {
+    const alias = profiles.find(p => p.directory && namedScout.has(p.directory));
+    if (alias) alias.profileScope = "scout-scoped";
+  }
   return profiles.sort((a, b) => {
     if (a.active && !b.active) return -1;
     if (!a.active && b.active) return 1;
@@ -1419,7 +1455,7 @@ export type EnsuredScoutChromeProfile = {
 /**
  * Ensures a dedicated Scout-scoped profile exists inside normal Chrome's User
  * Data directory (e.g. `~/Library/Application Support/Google/Chrome/Scout`),
- * reusing only the requested directory from Local State if present.
+ * reusing the unique matching profile in Local State if present.
  * Never reclassifies `Default` or `Profile N`, refuses symlinks/escapes, and
  * never modifies Chrome's `Local State` or any personal profile directory.
  */
@@ -1445,9 +1481,7 @@ export async function ensureScoutChromeProfile(
     scoutProfileDirectory: targetDir,
     platform,
   });
-  const matchedExisting = existingRegular.find((p) =>
-    p.profileScope === "scout-scoped" && p.directory?.toLowerCase() === targetDir.toLowerCase(),
-  );
+  const matchedExisting = scoutMatch(existingRegular, targetDir);
 
   if (matchedExisting?.directory) {
     const safeMatchedDir = assertRegularProfileDirectorySafe(chromeUserDataDir, matchedExisting.directory, platform);
@@ -1938,8 +1972,8 @@ export function buildScoutBrowserContextScript(origin: string, context: ScoutBro
 }
 
 export type ScoutProfileSetupStep = {
-  id: "chrome" | "profile" | "bridge" | "extension";
-  status: "ok" | "created" | "would_create" | "missing" | "not_set_up" | "failed";
+  id: "chrome" | "profile" | "bridge" | "extension" | "files" | "access";
+  status: "ok" | "created" | "would_create" | "missing" | "not_set_up" | "optional" | "failed";
   detail: string;
   /** What to do when this step is not ok. */
   next?: string;
@@ -2065,19 +2099,21 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
   }
 
   async function discoverProfiles(probeLive = false): Promise<{
+    accessHint?: string;
     managed: BrowserProfileInfo[];
     regular: BrowserProfileInfo[];
     scoutScoped: BrowserProfileInfo[];
     personal: BrowserProfileInfo[];
     all: BrowserProfileInfo[];
   }> {
+    let accessHint: string | undefined;
     const [managed, regular] = await Promise.all([
       discoverManagedProfiles(probeLive),
-      readRegularChromeProfiles(chromeUserDataDir, { scoutProfileDirectory, platform }),
+      readRegularChromeProfiles(chromeUserDataDir, { scoutProfileDirectory, platform, onDenied: e => { accessHint = chromeAccessHint(e, platform, env); } }),
     ]);
     const scoutScoped = regular.filter((p) => p.profileScope === "scout-scoped");
     const personal = regular.filter((p) => p.profileScope !== "scout-scoped");
-    return { managed, regular, scoutScoped, personal, all: [...managed, ...regular] };
+    return { accessHint, managed, regular, scoutScoped, personal, all: [...managed, ...regular] };
   }
 
   async function resolveProfileDir(profileName: string): Promise<string> {
@@ -2465,9 +2501,8 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
     requested: string | undefined,
     regularProfiles: BrowserProfileInfo[],
   ): { match: BrowserProfileInfo | null; error?: string } {
-    if (!requested) {
-      return { match: regularProfiles.find((p) => p.profileScope === "scout-scoped"
-        && normalizeDirKey(p.directory) === normalizeDirKey(scoutProfileDirectory)) ?? null };
+    if (!requested || requested.trim().toLowerCase() === "scout") {
+      return { match: scoutMatch(regularProfiles, requested?.trim() || scoutProfileDirectory) ?? null };
     }
     const dirNeedle = normalizeDirKey(requested);
     const byDir = dirNeedle ? regularProfiles.find((p) => normalizeDirKey(p.directory) === dirNeedle) : undefined;
@@ -2551,7 +2586,8 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
       const dir = matched.match.directory ?? matched.match.name;
       const safeDir = validateChromeProfileDirectory(dir);
       assertRegularProfileDirectorySafe(chromeUserDataDir, safeDir, platform);
-      const scope = classifyRegularChromeProfileScope(safeDir, matched.match.name, scoutProfileDirectory);
+      const scope = request.profile.trim().toLowerCase() === "scout" ? matched.match.profileScope
+        : classifyRegularChromeProfileScope(safeDir, matched.match.name, scoutProfileDirectory);
       const normalized: BrowserProfileInfo = { ...matched.match, directory: safeDir, profileScope: scope };
       if (request.profileScope === "scout-scoped" && scope === "personal") {
         return {
@@ -2988,35 +3024,36 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
         ? { id: "chrome", status: "ok", detail: chromeBin }
         : { id: "chrome", status: "missing", detail: "Google Chrome was not found on this host.", next: "Install Google Chrome." });
 
-      const existing = (await readRegularChromeProfiles(chromeUserDataDir, { scoutProfileDirectory: requested, platform }))
-        .find((p) => p.profileScope === "scout-scoped" && normalizeDirKey(p.directory) === normalizeDirKey(requested));
-      if (existing) {
-        steps.push({ id: "profile", status: "ok", detail: `Chrome profile '${existing.name}' (${requested}) sits next to your own profiles.` });
-      } else if (dryRun) {
-        steps.push({ id: "profile", status: "would_create", detail: `Would create profile folder '${requested}' in Chrome's User Data folder.` });
-      } else {
-        try {
-          const ensured = await ensureScoutChromeProfile(chromeUserDataDir, { directory: requested, platform });
-          steps.push({
-            id: "profile",
-            status: ensured.created ? "created" : "ok",
-            detail: `${ensured.created ? "Created" : "Found"} Chrome profile '${ensured.name}' (${ensured.directory}).`,
-          });
-        } catch (error) {
-          steps.push({
-            id: "profile",
-            status: "failed",
-            detail: error instanceof Error ? error.message : String(error),
-            next: "Create a Chrome profile named Scout yourself (Chrome > Profiles > Add), then run setup again.",
-          });
+      try {
+        const profiles = await readRegularChromeProfiles(chromeUserDataDir, { scoutProfileDirectory: requested, platform });
+        const existing = scoutMatch(profiles, requested);
+        if (existing?.directory) {
+          steps.push({ id: "profile", status: "ok", detail: `Found Chrome profile '${existing.name}' (${existing.directory}).` });
+          return { profileDirectory: existing.directory, steps };
         }
+        if (dryRun && platform === "darwin" && existsSync(chromeUserDataDir)) {
+          accessSync(chromeUserDataDir, constants.W_OK);
+        }
+        if (dryRun || !chromeBin) {
+          steps.push({ id: "profile", status: "would_create", detail: `Would create profile folder '${requested}'.`, next: "Run `scout browser setup`." });
+        } else {
+          const ensured = await ensureScoutChromeProfile(chromeUserDataDir, { directory: requested, platform });
+          steps.push({ id: "profile", status: ensured.created ? "created" : "ok", detail: `Chrome profile '${ensured.name}' (${ensured.directory}).` });
+          return { profileDirectory: ensured.directory, steps };
+        }
+      } catch (error) {
+        const hint = chromeAccessHint(error, platform, env);
+        steps.push(hint
+          ? { id: "access", status: "failed", detail: "Cannot inspect Chrome profiles.", next: hint }
+          : { id: "profile", status: "failed", detail: String(error), next: "Check the Chrome profile directory and retry setup." });
       }
       return { profileDirectory: requested, steps };
     },
 
     async openScoutProfileWindow(profileDirectory?: string): Promise<void> {
       const directory = profileDirectory?.trim() || scoutProfileDirectory;
-      if (!isDedicatedScoutDirectoryName(directory)) {
+      if (!isDedicatedScoutDirectoryName(directory)
+        && scoutMatch(await readRegularChromeProfiles(chromeUserDataDir, { platform }), "Scout")?.directory !== directory) {
         throw new Error(`Refusing to open '${directory}': not a Scout profile folder.`);
       }
       const opener = options.openRegularUrl ?? defaultOpenRegularUrl;
@@ -3024,7 +3061,8 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
     },
 
     async resolveProfileDirectory(profile: string): Promise<string | null> {
-      const regularProfiles = await readRegularChromeProfiles(chromeUserDataDir, { scoutProfileDirectory, platform });
+      const regularProfiles = await readRegularChromeProfiles(chromeUserDataDir, { scoutProfileDirectory, platform, onDenied: () => {} });
+      if (profile.trim().toLowerCase() === "scout") return scoutMatch(regularProfiles, "Scout")?.directory ?? null;
       const dirNeedle = normalizeDirKey(profile);
       if (!dirNeedle) return null;
       const byDir = regularProfiles.find((p) => normalizeDirKey(p.directory) === dirNeedle);
@@ -3107,6 +3145,7 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
           leaseId: lease?.leaseId,
           controlAvailable: true,
           data: {
+            ...(discovered.accessHint ? { code: "chrome_access_denied", next: discovered.accessHint } : {}),
             profiles: discovered.all,
             scoutScopedProfiles: discovered.scoutScoped,
             personalProfiles: discovered.personal,
@@ -3259,7 +3298,7 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
                 note: regularCdpAuthorized && regularCdp
                   ? `Opened in regular Chrome (${profileScope}) with authorized opt-in remote debugging active on port ${regularCdp.port}.`
                   : `Opened in regular Chrome (${profileScope} profile '${profileName ?? profileDirectory}'). ${unavailable.message}`,
-                ...(regularCdpAuthorized ? {} : { code: unavailable.code }),
+                ...(regularCdpAuthorized ? {} : { code: unavailable.code, next: unavailable.message }),
               },
               at,
             };
@@ -3334,6 +3373,9 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
             at,
           };
         } catch (error) {
+          const path = (error as NodeJS.ErrnoException)?.path;
+          const hint = path && (path === chromeUserDataDir || path.startsWith(chromeUserDataDir + "/"))
+            ? chromeAccessHint(error, platform, env) : undefined;
           return {
             ok: false,
             action: request.action,
@@ -3342,7 +3384,8 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
             leaseId: lease?.leaseId,
             url: request.url,
             controlAvailable: false,
-            error: error instanceof Error ? error.message : String(error),
+            error: hint ?? (error instanceof Error ? error.message : String(error)),
+            ...(hint ? { data: { code: "chrome_access_denied", next: hint } } : {}),
             at,
           };
         }
@@ -3372,7 +3415,14 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
         }
         if (request.action === "open" && request.mode === undefined && !existingProfileDir(supportDir, profileName, platform)) {
           // Guard against accidentally creating a blank managed profile when the caller named a regular Chrome profile.
-          const regularProfiles = await readRegularChromeProfiles(chromeUserDataDir, { scoutProfileDirectory, platform });
+          let denied: string | undefined;
+          const regularProfiles = await readRegularChromeProfiles(chromeUserDataDir, {
+            scoutProfileDirectory, platform, onDenied: error => { denied = chromeAccessHint(error, platform, env); },
+          });
+          if (denied) return {
+            ok: false, action: "open", adapter: "scout-native", mode: "regular", controlAvailable: false,
+            error: denied, data: { code: "chrome_access_denied", next: denied }, at,
+          };
           const regularMatch = matchRegularProfile(profileName, regularProfiles).match;
           if (regularMatch) {
             return {

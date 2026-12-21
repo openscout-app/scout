@@ -9,6 +9,7 @@ export {
   type ScoutCompanionAdapter,
 } from "./scout-companion.js";
 export {
+  companionBuilt,
   scoutCompanionInstallSteps,
   setupScoutChromeProfile,
   type ScoutProfileSetupReport,
