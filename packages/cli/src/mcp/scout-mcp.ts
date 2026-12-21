@@ -9384,7 +9384,10 @@ export function createScoutMcpServer(options: {
       .number()
       .min(1)
       .max(100)
+      .optional()
       .describe("Fire a one-shot guardrail when any fresh quota window on self drops to or below this percent."),
+    remainingAtLeast: z.number().min(1).max(100).optional()
+      .describe("Instead of remainingBelow, signal when all watched quota windows have this much fresh capacity on a provider read."),
     note: z
       .string()
       .trim()
@@ -9398,7 +9401,8 @@ export function createScoutMcpServer(options: {
       .max(10_080)
       .optional()
       .describe("Watch lifetime in minutes (default 360)."),
-  });
+  }).refine(w => (w.remainingBelow === undefined) !== (w.remainingAtLeast === undefined),
+    "Choose one of remainingBelow or remainingAtLeast.");
 
   const providersInputSchema = z.object({
     on: z
@@ -9521,6 +9525,7 @@ export function createScoutMcpServer(options: {
               readLocalUsage: () => readLocalUsage({ refresh: Boolean(localArgs.refresh) }),
             });
         const actionResult = await executeProvidersAction(localArgs, {
+          remoteObservation: true,
           env,
           readUsage: async () => remote.usage,
           watchStorePath: deps.providerQuotaWatchStorePath,

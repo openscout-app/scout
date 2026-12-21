@@ -88,7 +88,8 @@ export type ProviderQuotaWatch = {
   providerId: string;
   resolvedPoolId: string | null;
   accountId: string | null;
-  when: { remainingBelow: number };
+  when: { remainingBelow: number; remainingAtLeast?: never }
+    | { remainingAtLeast: number; remainingBelow?: never; windows: string[] };
   delivery: "next_safe_boundary";
   note: string;
   status: ProviderQuotaWatchStatus;
@@ -108,7 +109,8 @@ export type ProviderQuotaWatchCallbackPayload = {
   providerId: string;
   poolId: string | null;
   cycleKey: string;
-  thresholdRemainingBelow: number;
+  thresholdRemainingBelow?: number;
+  thresholdRemainingAtLeast?: number;
   observedRemainingPercent: number;
   bindingWindow: string;
   resetIn: string;
@@ -641,12 +643,23 @@ export function evaluateQuotaWatch(input: {
     return { kind: "stale_or_unknown", reason: "No fresh, unexpired quota window is available for this pool." };
   }
 
+  const recovery = watch.when.remainingAtLeast;
+  if (watch.when.remainingAtLeast !== undefined) {
+    // A narrow or stale sample must never turn a missing bottleneck into spare capacity.
+    const labels = new Set(eligible.map(w => w.label));
+    if (targetPool.accountId !== watch.accountId || eligible.length !== targetPool.windows.length
+      || labels.size !== eligible.length || watch.when.windows.some(label => !labels.has(label))
+      || eligible.some(w => !Number.isFinite(w.percentRemaining))) {
+      return { kind: "stale_or_unknown", reason: "Recovery requires fresh evidence for all watched windows on the same account." };
+    }
+  }
+
   // Evaluate every individual window; pick the tightest (lowest remaining).
   const binding = [...eligible].sort((a, b) => a.percentRemaining - b.percentRemaining)[0]!;
-  if (binding.percentRemaining > watch.when.remainingBelow) {
+  if (recovery !== undefined ? binding.percentRemaining < recovery : binding.percentRemaining > watch.when.remainingBelow!) {
     return {
       kind: "pending",
-      reason: `${binding.label} is at ${Math.round(binding.percentRemaining)}% remaining (threshold <= ${watch.when.remainingBelow}%).`,
+      reason: `${binding.label} is at ${Math.round(binding.percentRemaining)}% remaining (threshold ${recovery !== undefined ? ">=" : "<="} ${recovery ?? watch.when.remainingBelow}%).`,
       observedRemainingPercent: binding.percentRemaining,
       bindingWindow: binding.label,
     };
@@ -682,7 +695,7 @@ export function evaluateQuotaWatch(input: {
       providerId: watch.providerId,
       poolId: targetPool.poolId,
       cycleKey,
-      thresholdRemainingBelow: watch.when.remainingBelow,
+      ...(recovery !== undefined ? { thresholdRemainingAtLeast: recovery } : { thresholdRemainingBelow: watch.when.remainingBelow }),
       observedRemainingPercent: binding.percentRemaining,
       bindingWindow: binding.label,
       resetIn: binding.resetIn,

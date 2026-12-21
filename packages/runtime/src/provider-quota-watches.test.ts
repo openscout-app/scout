@@ -152,3 +152,22 @@ describe("provider quota watch store", () => {
     expect(cancelled.watch?.status).toBe("cancelled");
   });
 });
+
+test("recovery needs every watched window fresh on the original account and fires once", async () => {
+  const filePath = makeStoreFile();
+  const pool = (weekly: number, ageMs = 1000) => makePool(80, {
+    windows: [...makePool(80).windows, { ...makePool(weekly).windows[0]!, label: "weekly", freshness: { ageMs, label: "sample" } }],
+  });
+  const watch = await registerQuotaWatch({ ownerSessionId: "self", pool: pool(0), remainingAtLeast: 20,
+    note: "Check the held run", now: NOW, filePath });
+  expect(watch.watch.status).toBe("active");
+  expect(listQuotaWatches({ filePath, ownerSessionId: null })).toEqual([]);
+  expect(cancelQuotaWatch({ filePath, ownerSessionId: null, id: watch.watch.id }).cancelled).toBe(false);
+  expect((await evaluateStoredQuotaWatches({ filePath, pools: [pool(80)], ownerSessionId: null, now: NOW + 60_000 })).fired).toEqual([]);
+  const read = (p: ProviderPoolObservation) => evaluateStoredQuotaWatches({ filePath, pools: [p], now: NOW + 60_000 });
+  for (const partial of [makePool(80), pool(19), pool(80, 86_400_000), { ...pool(80), accountId: null }]) {
+    expect((await read(partial)).fired).toHaveLength(0);
+  }
+  expect((await read(pool(20))).fired).toMatchObject([{ thresholdRemainingAtLeast: 20, bindingWindow: "weekly" }]);
+  expect((await read(pool(30))).fired).toHaveLength(0);
+});
