@@ -27,7 +27,7 @@ test("live observer connects, routes safely, hot-loads switches, and deduplicate
   chmodSync(join(bin, "busctl"), 0o755);
   const lines = (): string[][] => existsSync(logPath) ? readFileSync(logPath, "utf8").trim().split("\n").filter(Boolean).map(line => JSON.parse(line)) : [];
   const streams: ServerResponse[] = [];
-  const registry = createRuntimeRegistrySnapshot({ conversations: {
+  const registry = createRuntimeRegistrySnapshot({ actors: { builder: { id: "builder", kind: "agent", displayName: "Builder" } }, conversations: {
     old: { id: "dm/builder?operator", title: "Builder and operator", kind: "direct", participantIds: ["builder", "operator"],
       authorityNodeId: "archie", visibility: "private", shareMode: "local", metadata: { createdAt: 1000, updatedAt: 1000 } },
   } });
@@ -35,10 +35,7 @@ test("live observer connects, routes safely, hot-loads switches, and deduplicate
   expect(queryRuntimeRegistrySnapshot(registry, { scope: "conversations", since: Date.now() }).conversations).toEqual({});
   let routingReads = 0;
   const server = createServer((req, res) => {
-    if (req.url === `${scoutBrokerPaths.v1.snapshot}?scope=identity`) {
-      res.setHeader("content-type", "application/json");
-      res.end(JSON.stringify({ actors: { builder: { id: "builder", kind: "agent", displayName: "Builder" } } }));
-    } else if (req.url === scoutBrokerPaths.v1.notificationRouting) {
+    if (req.url === scoutBrokerPaths.v1.notificationRouting) {
       routingReads++;
       res.setHeader("content-type", "application/json");
       res.end(JSON.stringify(queryRuntimeNotificationRouting(registry)));
@@ -103,9 +100,7 @@ test("older broker routing API fails closed without opening a stream or reading 
   const paths: string[] = [];
   const server = createServer((req, res) => {
     paths.push(req.url!);
-    if (req.url === `${scoutBrokerPaths.v1.snapshot}?scope=identity`) {
-      res.setHeader("content-type", "application/json"); res.end('{"actors":{}}');
-    } else { res.writeHead(404); res.end('{"error":"not found"}'); }
+    res.writeHead(404); res.end('{"error":"not found"}');
   });
   await new Promise<void>(accept => server.listen(socketPath, accept));
   const child = Bun.spawn([bun, entrypoint, "run"], {
@@ -115,7 +110,7 @@ test("older broker routing API fails closed without opening a stream or reading 
   });
   try {
     await until(() => existsSync(statusPath) && JSON.parse(readFileSync(statusPath, "utf8")).error.includes("HTTP 404"));
-    expect(paths).toEqual([`${scoutBrokerPaths.v1.snapshot}?scope=identity`, scoutBrokerPaths.v1.notificationRouting]);
+    expect(paths).toEqual([scoutBrokerPaths.v1.notificationRouting]);
     expect(JSON.parse(readFileSync(statusPath, "utf8")).connected).toBe(false);
   } finally {
     child.kill("SIGTERM");

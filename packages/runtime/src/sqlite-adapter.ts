@@ -39,7 +39,7 @@ export type ControlPlaneSqliteTransactionalDatabase = ControlPlaneSqliteDatabase
 };
 
 type ControlPlaneSqliteDatabaseConstructor = {
-  new (path: string, options?: ControlPlaneSqliteOpenOptions): ControlPlaneSqliteDatabase;
+  new (path: string, options?: ControlPlaneSqliteOpenOptions | number): ControlPlaneSqliteDatabase;
 };
 
 type NodeSqliteStatementSync = {
@@ -87,8 +87,16 @@ export function openRuntimeSqliteDatabase(
 ): ControlPlaneSqliteDatabase {
   const adapter = controlPlaneSqliteAdapterKind();
   if (adapter === "bun-sqlite") {
-    const { Database } = require("bun:sqlite") as { Database: ControlPlaneSqliteDatabaseConstructor };
-    return observeSqliteDatabase(bunDatabaseWithImmediateTransactions(new Database(path, options)), { database: "runtime" });
+    const { Database, constants } = require("bun:sqlite") as {
+      Database: ControlPlaneSqliteDatabaseConstructor;
+      constants: { SQLITE_OPEN_READONLY: number; SQLITE_OPEN_URI: number };
+    };
+    // Linux Bun can treat a file: URI as a literal filename. Explicit URI mode
+    // keeps the checkpointed Spine preflight read-only without creating sidecars.
+    const flags = options?.readonly && path.startsWith("file:") && path.endsWith("?mode=ro&immutable=1")
+      ? constants.SQLITE_OPEN_READONLY | constants.SQLITE_OPEN_URI
+      : options;
+    return observeSqliteDatabase(bunDatabaseWithImmediateTransactions(new Database(path, flags)), { database: "runtime" });
   }
 
   const { DatabaseSync } = require("node:sqlite") as NodeSqliteModule;

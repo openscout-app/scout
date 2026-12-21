@@ -96,16 +96,21 @@ const ACTIVE_FLIGHT_STATES = new Set(["queued", "waking", "running", "waiting"])
 
 /** Routing metadata for live notifications; never includes historical payloads. */
 export type RuntimeNotificationRoutingSnapshot = {
+  actors?: Record<string, ActorIdentity>;
   conversations: Record<string, Pick<ConversationDefinition, "id" | "participantIds" | "title">>;
   invocations: Record<string, Pick<InvocationRequest, "id" | "requesterId" | "conversationId"> & { metadata?: { replyMode?: string } }>;
 };
 
 export function queryRuntimeNotificationRouting(
-  snapshot: Pick<RuntimeRegistrySnapshot, "conversations" | "invocations" | "flights">,
+  snapshot: Pick<RuntimeRegistrySnapshot, "actors" | "conversations" | "invocations" | "flights">,
 ): RuntimeNotificationRoutingSnapshot {
   const activeInvocationIds = new Set(Object.values(snapshot.flights)
     .filter(flight => ACTIVE_FLIGHT_STATES.has(flight.state)).map(flight => flight.invocationId));
   return {
+    ...(Object.keys(snapshot.actors).length ? {
+      actors: Object.fromEntries(Object.values(snapshot.actors).map(({ id, kind, displayName }) =>
+        [id, { id, kind, displayName }])),
+    } : {}),
     conversations: Object.fromEntries(Object.values(snapshot.conversations).map(({ id, participantIds, title }) =>
       [id, { id, participantIds: [...participantIds], title }])),
     invocations: Object.fromEntries(Object.values(snapshot.invocations)

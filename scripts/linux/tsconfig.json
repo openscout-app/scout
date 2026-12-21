@@ -6,8 +6,8 @@
     "lib": ["ES2022", "DOM"],
     "types": ["bun-types", "node"],
     "typeRoots": [
-      "../../apps/desktop/node_modules",
-      "../../apps/desktop/node_modules/@types"
+      "../../packages/cli/node_modules",
+      "../../packages/cli/node_modules/@types"
     ],
     "strict": true,
     "skipLibCheck": true,

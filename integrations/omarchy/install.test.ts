@@ -21,7 +21,7 @@ test("apply backs up customization and preserves layout and notification prefere
   await writeFile(join(home, ".config/omarchy/shell.json"), "intentional shell layout");
   await mkdir(join(home, ".config/openscout"), { recursive: true }); await writeFile(join(home, ".config/openscout/linux-notifications.json"), "intentional notification preferences");
   await install(["--home", home, "--cli", cli, "--apply"]);
-  const receipt = JSON.parse(await readFile(join(home, ".local/share/openscout/linux-desktop/desktop-install.json"), "utf8"));
+  const receipt = JSON.parse(await readFile(join(home, ".openscout/state/linux-desktop/desktop-install.json"), "utf8"));
   expect(receipt.cliBin).toBe(cli); expect(receipt.cliVersion).toBe("0.3.8");
   expect(await readFile(join(receipt.backup, ".config/omarchy/plugins/scout.linux/Widget.qml"), "utf8")).toBe("intentional custom widget");
   expect(await readFile(join(home, ".config/omarchy/shell.json"), "utf8")).toBe("intentional shell layout");
@@ -50,7 +50,7 @@ test("a copied TUI is reused without rewriting its inode and survives receipt-on
   const {home, cli} = await fixture(); const source = join(home, "public-tui");
   await writeFile(source, "#!/bin/sh\nprintf '%s\\n' '--ambient off|shimmer'\n", {mode: 0o755});
   await install(["--home", home, "--cli", cli, "--tui", source, "--apply"]);
-  const receiptPath = join(home, ".local/share/openscout/linux-desktop/desktop-install.json");
+  const receiptPath = join(home, ".openscout/state/linux-desktop/desktop-install.json");
   const first = JSON.parse(await readFile(receiptPath, "utf8")); const inode = (await stat(first.tuiBin)).ino;
   await install(["--home", home, "--cli", cli, "--tui", source, "--apply"]);
   expect((await stat(first.tuiBin)).ino).toBe(inode);

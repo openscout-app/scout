@@ -318,6 +318,7 @@ export type HostInventoryDeps = {
   /** The process table, or null when it cannot be read. */
   processes: () => ProcessRecord[] | null;
   fileModifiedAt: (path: string) => number | null;
+  realPath?: (path: string) => string | null;
   cli: () => HostCliInfo;
   /** Broker /health, read-only, short deadline. Never throws. */
   runtimeHealth: () => Promise<HostRuntimeHealth>;
@@ -542,8 +543,14 @@ async function inspectRuntime(
   result.path = definitionPath;
 
   const program = definition?.programArguments[0] ?? null;
-  const pathSource = hostSourceForPath(deps, program);
-  result.source = health.mode === "dev" || pathSource === "checkout"
+  // Linux package shims may report dev mode. Resolve the actual broker entry point
+  // (including explicit Bun invocations) before falling back to the mode hint.
+  const args = definition?.programArguments ?? [];
+  const entry = args[2] === "broker" ? args[1] : program;
+  const resolved = deps.platform === "linux" && entry ? deps.realPath?.(entry) : null;
+  const pathSource = hostSourceForPath(deps, resolved ?? program);
+  const installed = resolved && (pathSource === "bun" || pathSource === "npm") && resolved.endsWith("/@openscout/scout/bin/openscout-runtime.mjs");
+  result.source = (health.mode === "dev" && !installed) || pathSource === "checkout"
     ? "checkout"
     : pathSource ?? (health.mode === "production" ? "release" : null);
   result.version = health.version;
@@ -1596,6 +1603,7 @@ export function createHostInventoryDeps(input: { env?: NodeJS.ProcessEnv; home?:
     arch: process.arch,
     home,
     now: () => Date.now(),
+    realPath: (path) => { try { return realpathSync(path); } catch { return null; } },
     exists: (path) => {
       try {
         statSync(path);

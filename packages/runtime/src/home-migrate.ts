@@ -113,6 +113,7 @@ export type HomeMigrationPaths = {
 export type HomeMigrationHostUpdateKind =
   | "launch-agent"
   | "systemd-unit"
+  | "linux-desktop"
   | "claude-settings"
   | "antigravity-hooks";
 
@@ -589,7 +590,7 @@ export function planHomeMigration(options: ScoutHomeOptions = {}): HomeMigration
 }
 
 const LAUNCH_AGENT_PLIST_PATTERN = /^app\.openscout(?:\.[^/]+)?\.plist$/;
-const SYSTEMD_UNIT_PATTERN = /^openscout(?:[-.][^/]+)?\.service$/;
+const SYSTEMD_UNIT_PATTERN = /^(?:openscout(?:[-.][^/]+)?|scout(?:-notifications)?)\.service$/;
 
 type HostTextReplacement = {
   from: string;
@@ -765,6 +766,31 @@ function collectHostReferenceRewrites(
       }
     } else {
       const xdgConfigHome = env.XDG_CONFIG_HOME?.trim() || join(paths.home, ".config");
+      // Plan against the legacy receipt, then re-read its destination after the move.
+      const bin = join(paths.home, ".local", "bin");
+      const desktop = join(paths.stateDir, "linux-desktop");
+      const legacy = join(paths.legacySupportDir, "linux-desktop");
+      const source = lstatSafe(desktop) ? desktop : legacy;
+      if (lstatSafe(source)?.isDirectory()) {
+        for (const file of ["desktop-install.json", "tui-hud-install.json"]) {
+          const planned = planJsonHostRewrite("linux-desktop", join(source, file), serviceReplacements);
+          if (planned) rewrites.push(planned);
+        }
+      }
+      if (lstatSafe(bin)?.isDirectory()) {
+        const launcher = planTextHostRewrite("linux-desktop", join(bin, "scout-notifications"), serviceReplacements);
+        if (launcher) rewrites.push(launcher);
+        // Only replace the exact receipt lookup in previously generated Python helpers.
+        if (lstatSafe(source)?.isDirectory() && lstatSafe(join(source, "desktop-install.json"))?.isFile()) {
+          for (const [name, prefix] of [["scout-hud-tui", "common."], ["scout-menu-common.py", ""]] as const) {
+            const planned = planTextHostRewrite("linux-desktop", join(bin, name), [{
+              from: "receipt = " + prefix + "data_home() / 'openscout/linux-desktop/desktop-install.json'",
+              to: "receipt = Path(" + JSON.stringify(join(desktop, "desktop-install.json")) + ")",
+            }]);
+            if (planned) rewrites.push(planned);
+          }
+        }
+      }
       const systemdDir = join(xdgConfigHome, "systemd", "user");
       const dirStat = lstatSafe(systemdDir);
       if (dirStat && dirStat.isDirectory() && !dirStat.isSymbolicLink()) {

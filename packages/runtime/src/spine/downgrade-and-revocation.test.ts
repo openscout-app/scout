@@ -93,7 +93,7 @@ describe("Spine downgrade fence (G1)", () => {
     const dir = mkdtempSync(join(tmpdir(), "spine-restored-wal-"));
     try {
       const sourcePath = join(dir, "source.sqlite");
-      const restoredPath = join(dir, "restored.sqlite");
+      const restoredPath = join(dir, "restored %?#.sqlite");
       const source = openSpineKernel({ dbPath: sourcePath, nodeId: "node-a" });
       source.writer.db.exec("PRAGMA wal_checkpoint(TRUNCATE);");
       source.close();

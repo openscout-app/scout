@@ -1,6 +1,7 @@
 #!/usr/bin/env bun
 import { mkdir, readFile, writeFile, chmod, copyFile, stat, rm, rename } from "node:fs/promises";
 import { existsSync } from "node:fs";
+import { resolveOpenScoutStateDir } from "../../packages/runtime/src/scout-home.ts";
 import { homedir } from "node:os";
 import { dirname, join, resolve, relative } from "node:path";
 import { parseArgs } from "node:util";
@@ -23,10 +24,9 @@ export async function install(argv: string[]): Promise<void> {
   const { values } = parseArgs({ args: argv, options: { apply: { type: "boolean", default: false }, home: { type: "string" }, cli: { type: "string" }, tui: { type: "string" }, "enable-hud": { type: "boolean", default: false } } });
   const home = resolve(values.home ?? homedir());
   const config = values.home ? join(home, ".config") : process.env.XDG_CONFIG_HOME || join(home, ".config");
-  const data = values.home ? join(home, ".local/share") : process.env.XDG_DATA_HOME || join(home, ".local/share");
   const bin = join(home, ".local/bin");
   const plugin = join(config, "omarchy/plugins/scout.linux");
-  const installation = join(data, "openscout/linux-desktop");
+  const installation = join(resolveOpenScoutStateDir({ home, env: values.home ? {} : process.env }), "linux-desktop");
   const cli = values.cli ? resolve(values.cli) : Bun.which("scout");
   if (!cli) throw new Error("Install the public Scout CLI or select --cli /path/to/scout");
   const child = Bun.spawn([cli, "--version"], { stdout: "pipe", stderr: "pipe" });
