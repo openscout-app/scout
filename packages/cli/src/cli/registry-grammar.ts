@@ -273,7 +273,7 @@ export const SCOUT_COMMAND_GRAMMAR: Record<string, ScoutCommandGrammar> = {
   "memory": node("--body= --dir= --include-superseded --limit= --max-bytes= --pinned --scope= --source= --tags= --title= --trust= --ttl-hours=", { "put": node(), "search": node(), "list": node(), "get": node(), "supersede": node(), "forget": node(), "hot-block": node(), "sync": node() }),
   "alias": node("--expires-at= --expires-in= --host= --if-revision= --include-inactive --project= --replace --self --self-agent --target= --to=", { "set": node(), "list": node(), "resolve": node(), "repoint": node(), "unset": node() }),
   "wait": node("--timeout="),
-  "flight": node("--timeout=", { "get": node(), "wait": node(), "cancel": node() }),
+  "flight": node("--timeout=", { "audit": node("--hours="), "get": node(), "wait": node(), "cancel": node() }),
   "work-retry": node("--attempt="),
   "agent": node("", {
     "start": node("--effort= --harness= --model= --name= --permission-profile= --provider= --reasoning-effort="),

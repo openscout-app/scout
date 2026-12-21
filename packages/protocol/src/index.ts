@@ -152,3 +152,4 @@ export * from "./role-stage.js";
 export * from "./computer-policy.js";
 export * from "./operator-hub.js";
 export * from "./sandbox.js";
+export * from "./flight-friction.js";
