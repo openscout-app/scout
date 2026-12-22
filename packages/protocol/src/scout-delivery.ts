@@ -95,7 +95,9 @@ export type ScoutDeliverRejectReason =
   | "unknown_target"
   | "ambiguous_target"
   | "invalid_target"
-  | "missing_target";
+  | "missing_target"
+  /** The recipient's inbox accepts only replies to asks it sent (inbox-admission.ts). */
+  | "recipient_replies_only";
 
 /** Advertised by /v1/node before clients may request live session input. */
 export const SCOUT_SESSION_INPUT_RECEIPTS_CAPABILITY = "session-input-receipts/1";

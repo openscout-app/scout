@@ -71,6 +71,7 @@ export * from "./scout-reply-context.js";
 export * from "./scout-composer.js";
 export * from "./deliveries.js";
 export * from "./inbox.js";
+export * from "./inbox-admission.js";
 export * from "./transports.js";
 export * from "./events.js";
 export * from "./thread-events.js";
