@@ -11,7 +11,7 @@ type Receipt = Extract<ScoutDeliverResponse, { kind: "delivery" }>;
 // The worker is a deterministic fixture behind a simulated tmux transport, not
 // an LLM. Routing, dispatch, the flight writer, work promotion, the Ready
 // routes and the same-session Continue are the real runtime.
-test("a task marked notify becomes Ready for the operator; Hold keeps it; Continue goes back into the session", async () => {
+test("a task marked notify becomes Ready for the operator; Hold keeps it; Continue goes back into the session; Done closes it", async () => {
   const root = mkdtempSync(join(tmpdir(), "scout-task-ready-"));
   const log = broker.writeFakeTmuxBin(join(root, "bin"));
   const runtime = await broker.startBroker({ controlHome: root, devInstance: true, env: {
@@ -86,6 +86,37 @@ test("a task marked notify becomes Ready for the operator; Hold keeps it; Contin
   expect(await work(workId)).toMatchObject({ state: "working", acceptanceState: "none", nextMoveOwnerId: "ready-worker" });
   const successor = await flightOf(continued.continuation!.invocationId!);
   expect(successor.invocationId).not.toBe(marked.flight!.invocationId);
+
+  // The successor finishes: its result reaches the same work item, which returns to review.
+  await answer("successor-answer", successor.invocationId, "Nothing remains.");
+  await broker.waitFor(() => flightOf(successor.invocationId), flight => Boolean(flight.metadata?.ready));
+  expect(await broker.waitFor(() => work(workId), record => record?.state === "review")).toMatchObject({
+    acceptanceState: "pending", nextMoveOwnerId: "operator", metadata: { lastInvocationId: successor.invocationId },
+  });
+
+  // Done: Ready ends, the work closes, and no turn starts.
+  const done = await broker.postJson<TaskReadyDecideResponse>(url, "/v1/tasks/ready/decide", { ref: successor.invocationId, decision: "done" });
+  expect(done.ready).toMatchObject({ state: "done", doneById: "operator" });
+  expect(done.continuation).toBeUndefined();
+  expect((await flightOf(successor.invocationId)).metadata?.ready).toMatchObject({ state: "done", doneAt: done.ready.doneAt });
+  const closed = await work(workId);
+  expect(closed).toMatchObject({ state: "done", acceptanceState: "accepted" });
+  expect(closed?.nextMoveOwnerId).toBeUndefined();
+  const again = await broker.postJson<TaskReadyDecideResponse>(url, "/v1/tasks/ready/decide", { ref: successor.invocationId, decision: "done" });
+  expect(again.ready).toEqual(done.ready);
+  expect(pastes()).toBe(3);
+
+  // An open task waiting on review: Done completes it.
+  const review = await ask("review-ask", "Open the pull request.", true);
+  await broker.waitFor(async () => pastes(), count => count === 4);
+  await broker.postJson(url, "/v1/messages/reply", { requestId: "review-wait", senderId: "ready-worker", ref: review.flight!.invocationId,
+    body: "The pull request is open.", waitingOn: { kind: "review", summary: "The pull request is open." } });
+  const waiting = await broker.waitFor(() => flightOf(review.flight!.invocationId), flight => Boolean(flight.metadata?.ready));
+  expect(waiting.state).toBe("waiting");
+  const reviewWorkId = waiting.metadata!.collaborationRecordId as string;
+  await broker.postJson(url, "/v1/tasks/ready/decide", { ref: review.flight!.invocationId, decision: "done" });
+  expect(await flightOf(review.flight!.invocationId)).toMatchObject({ state: "completed", metadata: { ready: { state: "done" } } });
+  expect(await work(reviewWorkId)).toMatchObject({ state: "done", acceptanceState: "accepted" });
 
   // A task that is not Ready cannot be decided again.
   const refused = await broker.postJsonStatus(url, "/v1/tasks/ready/decide", { ref: marked.flight!.invocationId, decision: "continue" });

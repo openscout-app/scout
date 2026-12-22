@@ -41,7 +41,9 @@ export function isFailedWork(record: CollaborationRecord, flight?: FlightRecord)
 export function projectWorkFlight(record: WorkItemRecord, flight: FlightRecord, now: number,
   options: { operatorActorId?: string } = {}): WorkItemRecord {
   // A task the operator asked to hear about lands in review for them.
-  const ready = flight.state === "completed" && Boolean(taskReadyOf(flight)) && Boolean(options.operatorActorId);
+  // Once they said Done, there is nothing left for them to review.
+  const readiness = taskReadyOf(flight);
+  const ready = flight.state === "completed" && Boolean(readiness) && readiness!.state !== "done" && Boolean(options.operatorActorId);
   const review = flight.state === "completed" && (record.acceptanceState !== "none" || ready);
   const state = flight.state === "completed" ? review ? "review" : "done"
     : flight.state === "failed" || flight.state === "cancelled" ? "cancelled" : "working";
