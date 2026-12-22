@@ -1,4 +1,7 @@
 /**
+ * For Claude Code's own records only. Another harness that runs a Claude model
+ * makes its own choice about thinking, so this rule says nothing about it.
+ *
  * The note a Claude model writes the reader between tool calls: what it just
  * found, what it does next. Newer models send it as a `thinking` block, right
  * before the tool call it introduces; older ones as `text`. Nothing on the

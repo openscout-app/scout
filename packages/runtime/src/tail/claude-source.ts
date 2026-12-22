@@ -3,8 +3,9 @@ import { open as openFile, readdir, stat } from "node:fs/promises";
 import { basename, join } from "node:path";
 
 import { emptyIfMissing } from "./discovery-directory.js";
+import { isProgressNote } from "@openscout/agent-sessions/adapters/claude-code/progress-notes";
 import { classifyClaudeCodePrompt } from "@openscout/agent-sessions/adapters/claude-code/prompt-markup";
-import { compactClassifiedPrompt, isProgressNote, type ClassifiedPrompt } from "@openscout/agent-sessions";
+import { compactClassifiedPrompt, type ClassifiedPrompt } from "@openscout/agent-sessions";
 
 import { claudeProjectForPath, claudeProjectRoots, claudeProjectsRoot, hubLabelForPath } from "../claude-projects.js";
 import { resolveTailThinkingMode } from "../user-config.js";

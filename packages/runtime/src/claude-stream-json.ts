@@ -7,7 +7,7 @@ import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 
-import { isProgressNote } from "@openscout/agent-sessions";
+import { isProgressNote } from "@openscout/agent-sessions/adapters/claude-code/progress-notes";
 import type {
   Action,
   ActionBlock,

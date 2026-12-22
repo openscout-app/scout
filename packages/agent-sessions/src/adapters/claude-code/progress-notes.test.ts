@@ -111,3 +111,17 @@ describe("a note reads as a message, reasoning as reasoning", () => {
     expect(fromLive(stream("claude-opus-4-8"))).toEqual([["reasoning", ""], ["reasoning", "Both checks pass."]]);
   });
 });
+
+test("the rule is Claude Code's own: Pi on the same model keeps its thinking as reasoning", () => {
+  const { snapshot } = createHistorySessionSnapshot({
+    path: "/tmp/pi.jsonl",
+    adapterType: "pi",
+    baseTimestampMs: 0,
+    content: [
+      { type: "session", id: "pi-1", cwd: "/repo", timestamp: "2026-12-21T12:00:00.000Z" },
+      { type: "message", id: "u", timestamp: "2026-12-21T12:00:01.000Z", message: { role: "user", content: [{ type: "text", text: "go" }] } },
+      { type: "message", id: "a", timestamp: "2026-12-21T12:00:02.000Z", message: { role: "assistant", provider: "anthropic", model: "claude-opus-5-6", content: [{ type: "thinking", thinking: NOTE }] } },
+    ].map((record) => JSON.stringify(record)).join("\n"),
+  });
+  expect(snapshot.turns.flatMap((turn) => turn.blocks).map(({ block }) => block.type)).toEqual(["reasoning"]);
+});
