@@ -20,7 +20,7 @@ const USAGE = [
   "       scout show --remove <show-id> [--dry-run]",
   "       scout show --restore <show-id> [--dry-run]",
   "Publish workspace files, architecture diagrams (*.arc.json), studies, or a brief folder to a clickable Scout Show URL. Never show secrets.",
-  "Remove a card and its attachments from Shows. The files and direct link still work.",
+  "Remove a card and its attachments from Artifacts. The files and direct link still work.",
   "",
   "Conventions:",
   "  - *.arc.json with nodeData.<id>.source.path enables live diff badges and click-to-slice code diffs.",
