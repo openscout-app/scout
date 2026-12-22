@@ -23,7 +23,7 @@ export const INTEGRATION_HELP = [
   "scout integration resume <operation> --if-revision <n> --app <app-id>",
   "scout integration connect|follow|status|claim|promote|plan|lead|role|messages|handoffs|dispatcher vercel-board ...   (see scout integration vercel-board --help)",
   "",
-  "Local pilot setup. Uses an existing registered project agent; does not create or install a Slack app.",
+  "Local host setup. Uses an existing registered project agent; does not create or install a Slack app.",
   "Authority confirmation records the human operator's confirmation; agents must not infer it.",
   "Never pass credentials here. Status reports the next setup action, not a connected integration.",
 ].join("\n");
