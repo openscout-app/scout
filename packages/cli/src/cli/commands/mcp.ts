@@ -9,7 +9,6 @@ import {
   selectedLocalMcpProfile,
   type LocalMcpProfileDescription,
 } from "../../mcp/local-tool-profile.ts";
-import { runScoutMcpServer } from "../../mcp/scout-mcp.ts";
 import { renderMcpInstallHelp, runMcpInstallCommand } from "./mcp-install.ts";
 import { ScoutCliError } from "../errors.ts";
 import { hasHelpFlagBeforeSeparator } from "../help-flag.ts";
@@ -188,6 +187,7 @@ export async function runMcpCommand(
   if (options.enableNotifications) {
     context.env.OPENSCOUT_MCP_ENABLE_NOTIFICATIONS = "1";
   }
+  const { runScoutMcpServer } = await import("../../mcp/scout-mcp.ts");
   await runScoutMcpServer({
     defaultCurrentDirectory: options.currentDirectory,
     profile: options.profile,

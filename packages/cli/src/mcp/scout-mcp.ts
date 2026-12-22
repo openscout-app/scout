@@ -674,13 +674,7 @@ type ScoutMcpDependencies = {
     nodeId?: string;
     baseUrl?: string;
   }) => Promise<ScoutTailRecentResult>;
-  searchAgents: (input: {
-    query?: string;
-    currentDirectory: string;
-    limit?: number;
-    brokerUrl?: string;
-    signal?: AbortSignal;
-  }) => Promise<ScoutMcpAgentCandidate[]>;
+  searchAgents: typeof searchScoutAgentsForMcp;
   resolveAgent: (input: {
     brokerUrl?: string;
     label: string;
@@ -3518,7 +3512,11 @@ function withRosterTag(candidate: ScoutMcpAgentCandidate, tags: Map<string, Agen
   return roster ? { ...candidate, roster } : candidate;
 }
 
+// The broker also caps /v1/agents/search at 50, before unified search filters.
+const AGENT_CANDIDATE_LIMIT = 50;
+
 export async function searchScoutAgentsForMcp(input: {
+  onTotalMatched?: (total: number) => void;
   query?: string;
   currentDirectory: string;
   limit?: number;
@@ -3533,18 +3531,19 @@ export async function searchScoutAgentsForMcp(input: {
     mark = performance.now();
   };
   const effectiveBrokerUrl = input.brokerUrl ?? resolveScoutBrokerUrl();
-  const limit = Math.max(1, Math.min(input.limit ?? 10, 50));
+  const limit = Math.max(1, Math.min(input.limit ?? 10, AGENT_CANDIDATE_LIMIT));
   const params = new URLSearchParams();
   if (input.query?.trim()) params.set("q", input.query.trim());
   params.set("limit", String(limit));
   if (input.currentDirectory?.trim()) params.set("currentDirectory", input.currentDirectory.trim());
   try {
-    const fast = await requestScoutBrokerJson<{ candidates?: ScoutMcpAgentCandidate[] }>(
+    const fast = await requestScoutBrokerJson<{ candidates?: ScoutMcpAgentCandidate[]; totalMatched?: number }>(
       effectiveBrokerUrl,
       `/v1/agents/search?${params.toString()}`,
       input.signal ? { signal: input.signal } : {},
     );
     if (Array.isArray(fast?.candidates)) {
+      if (typeof fast.totalMatched === "number") input.onTotalMatched?.(fast.totalMatched);
       lap("broker-search");
       return fast.candidates;
     }
@@ -3575,7 +3574,7 @@ export async function searchScoutAgentsForMcp(input: {
     await findNearestProjectRoot(input.currentDirectory) ?? input.currentDirectory;
   lap("projectRoot");
 
-  const result = candidates
+  const scored = candidates
     .map((candidate) => ({
       candidate,
       score:
@@ -3595,7 +3594,9 @@ export async function searchScoutAgentsForMcp(input: {
       return left.candidate.displayName.localeCompare(
         right.candidate.displayName,
       );
-    })
+    });
+  input.onTotalMatched?.(scored.length);
+  const result = scored
     .slice(0, limit)
     .map((entry) => withRosterTag(withMinimalLabel(entry.candidate, directory), rosterTags));
   lap("score+sort+decorate");
@@ -3749,8 +3750,7 @@ function defaultScoutMcpDependencies(
     loadMessages: (input) => loadScoutMessages(input),
     readBrokerFeed: (input) => readScoutBrokerFeed(input),
     readTailEvents: (input) => readScoutTailEvents(input),
-    searchAgents: ({ query, currentDirectory, limit, brokerUrl, signal }) =>
-      searchScoutAgentsForMcp({ query, currentDirectory, limit, brokerUrl, signal }),
+    searchAgents: searchScoutAgentsForMcp,
     resolveAgent: resolveScoutAgentForMcp,
     createAgentCard: ({
       projectPath,
@@ -6658,7 +6658,7 @@ export function createScoutMcpServer(options: {
     {
       title: "Search Scout",
       description:
-        "Search Scout across agents, hosts, sessions, and rooms. Call with {} for a default overview, or pass a query string/array and optional filters (product, tags, capabilities, wake, transport, harness, node, project, state, since). Omit scope to search the default scopes for this connection. Each hit returns its exact routable address (ready for ask or follow-up tools), matchedOn fields, and self-declared profile when available.",
+        "Live discovery of agents, hosts, observed sessions, and rooms. For indexed session history, run scout search query in the CLI. Call with {} for a default overview, or pass a query string/array and optional filters (product, tags, capabilities, wake, transport, harness, node, project, state, since). Omit scope to search the default scopes for this connection. Each hit returns its exact routable address (ready for ask or follow-up tools), matchedOn fields, and self-declared profile when available.",
       inputSchema: unifiedSearchInputSchema,
       annotations: {
         readOnlyHint: true,
@@ -6691,12 +6691,14 @@ export function createScoutMcpServer(options: {
 
       const isRemote = options.remotePrincipal === true;
       const needAgents = scopeSet.has("agents") || (isRemote && scopeSet.has("sessions"));
+      let agentCandidateTotal: number | undefined;
       const loadAgentsPromise = needAgents
         ? deps.searchAgents({
             brokerUrl: deps.resolveBrokerUrl(),
             query: undefined,
             currentDirectory: resolvedCurrentDirectory,
-            limit: 200,
+            limit: AGENT_CANDIDATE_LIMIT,
+            onTotalMatched: total => { agentCandidateTotal = total; },
           }).catch(() => {
             if (scopeSet.has("agents")) scopeStatus.agents = "error";
             return [] as ScoutMcpAgentCandidate[];
@@ -7040,6 +7042,10 @@ export function createScoutMcpServer(options: {
         totalByScope.rooms = roomTotal;
       }
 
+      // Older brokers may omit the total. A full page then cannot prove completeness.
+      const agentsTruncated = agentCandidateTotal === undefined
+        ? candidates.length >= AGENT_CANDIDATE_LIMIT
+        : candidates.length < agentCandidateTotal;
       const sorted = sortScoutSearchResults(results);
       const sliced = sorted.slice(0, limit);
       const requestedDegraded = scopes.some((s) => scopeStatus[s] === "error" || scopeStatus[s] === "unavailable");
@@ -7051,7 +7057,7 @@ export function createScoutMcpServer(options: {
         coverage: {
           scopes: scopeStatus,
           host: requestedDegraded ? "unverified" : "checked",
-          truncated: sorted.length > sliced.length || radarTruncated,
+          truncated: sorted.length > sliced.length || radarTruncated || agentsTruncated,
           totalByScope,
         },
       };
