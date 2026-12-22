@@ -2168,7 +2168,7 @@ export function createBrokerHttpRouter(
     if (!brokerAttributionRequiresOperator(request.transportContext)) { json(response, 403, { error: "operator_attribution_required" }); return; }
     try {
       const body = await readRequestBody<{ ref?: unknown; decision?: unknown; requestId?: unknown }>(request);
-      if (typeof body.ref !== "string" || !body.ref.trim() || !isTaskReadyDecision(body.decision)) throw new TaskReadyError(400, "ref and decision (continue/hold) are required");
+      if (typeof body.ref !== "string" || !body.ref.trim() || !isTaskReadyDecision(body.decision)) throw new TaskReadyError(400, "ref and decision (done/continue/hold) are required");
       if (!deps.taskReady) throw new TaskReadyError(503, "Ready is unavailable");
       json(response, 200, await deps.taskReady.decide({ ref: body.ref.trim(), decision: body.decision, actorId: "operator",
         ...(typeof body.requestId === "string" && body.requestId.trim() ? { requestId: body.requestId.trim() } : {}) }));

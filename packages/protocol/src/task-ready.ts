@@ -18,6 +18,8 @@
  *     working with an accepted event.
  *   - Hold: Ready leaves the operator's list but stays on the flight and
  *     findable. A later change to the task's work item brings it back.
+ *   - Done: the task is finished. Ready leaves the list for good, no turn
+ *     starts, and the work item closes.
  *
  * Ready is not a question: it has no options and no answer text. It is not
  * the board station `ready` (planned, ready to start) either.
@@ -39,7 +41,7 @@ export interface TaskReadyNotifyMark {
   at: number;
 }
 
-export type TaskReadyState = "ready" | "continued";
+export type TaskReadyState = "ready" | "continued" | "done";
 
 /** `metadata.ready` on a flight. */
 export interface TaskReady {
@@ -54,9 +56,11 @@ export interface TaskReady {
   heldById?: string;
   continuedAt?: number;
   continuedById?: string;
+  doneAt?: number;
+  doneById?: string;
 }
 
-export type TaskReadyDecision = "continue" | "hold";
+export type TaskReadyDecision = "continue" | "hold" | "done";
 
 export interface TaskNotifyRequest {
   /** The task: an invocation, flight, work item, task message or binding ref. */
@@ -89,7 +93,7 @@ export interface TaskReadyDecideResponse {
 }
 
 export function isTaskReadyDecision(value: unknown): value is TaskReadyDecision {
-  return value === "continue" || value === "hold";
+  return value === "continue" || value === "hold" || value === "done";
 }
 
 function notifyMarkOf(metadata: Record<string, unknown> | undefined): TaskReadyNotifyMark | undefined {
@@ -114,7 +118,7 @@ export function taskReadyOf(flight: Pick<FlightRecord, "metadata"> | undefined |
   const value = flight?.metadata?.[TASK_READY_KEY];
   if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
   const ready = value as Partial<TaskReady>;
-  if ((ready.state !== "ready" && ready.state !== "continued") || typeof ready.at !== "number"
+  if ((ready.state !== "ready" && ready.state !== "continued" && ready.state !== "done") || typeof ready.at !== "number"
     || typeof ready.summary !== "string" || typeof ready.nodeId !== "string") return undefined;
   return ready as TaskReady;
 }

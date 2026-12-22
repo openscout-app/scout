@@ -7,6 +7,7 @@ import {
   TaskReadyError,
   TaskReadyNotifier,
   planContinuedWorkItem,
+  planDoneWorkItem,
   planReadyWorkItem,
   prepareTaskReady,
   taskReadyEntered,
@@ -134,7 +135,18 @@ describe("work item plans", () => {
     expect(continued.metadata?.taskReadyPriorAcceptance).toBeUndefined();
   });
 
+  test("Done closes the work and accepts the review it was in", () => {
+    const landed = planReadyWorkItem(work(), { operatorActorId: "operator", summary: "Done.", now: 500, flightId: "flt-1" })!;
+    const done = planDoneWorkItem(landed, { now: 600 })!;
+    expect(done).toEqual(expect.objectContaining({ state: "done", acceptanceState: "accepted", completedAt: 600 }));
+    expect(done.nextMoveOwnerId).toBeUndefined();
+    expect(done.metadata?.taskReadyPriorAcceptance).toBeUndefined();
+    // Work left in working (no review) closes without claiming a review.
+    expect(planDoneWorkItem(work(), { now: 600 })).toEqual(expect.objectContaining({ state: "done", acceptanceState: "none" }));
+  });
+
   test("settled work is left alone", () => {
+    expect(planDoneWorkItem(work({ state: "cancelled" }), { now: 1 })).toBeUndefined();
     expect(planReadyWorkItem(work({ state: "done" }), { operatorActorId: "operator", summary: "", now: 1, flightId: "f" })).toBeUndefined();
     expect(planReadyWorkItem(work({ acceptanceState: "accepted" }), { operatorActorId: "operator", summary: "", now: 1, flightId: "f" })).toBeUndefined();
   });
@@ -146,6 +158,7 @@ describe("BrokerTaskReadyService", () => {
     let item = record;
     const events: CollaborationEvent[] = [];
     const delivered: unknown[] = [];
+    const settled: unknown[] = [];
     let id = 0;
     const subject = new BrokerTaskReadyService({
       nodeId: "node-1", operatorActorId: "operator",
@@ -155,11 +168,12 @@ describe("BrokerTaskReadyService", () => {
       workItem: () => item,
       recordWorkItem: async (next) => { item = next; },
       appendWorkEvent: async (event) => { events.push(event); },
+      settleWorkItem: async (task, input) => { settled.push({ id: task.flight.id, ...input }); },
       deliverContinue: async (task, input) => { delivered.push({ id: task.invocation.id, ...input }); return { invocationId: "inv-2", flightId: "flt-2" }; },
       createId: (prefix) => `${prefix}-${++id}`,
       now: () => 900,
     });
-    return { subject, events, delivered, stored: () => stored, item: () => item };
+    return { subject, events, delivered, settled, stored: () => stored, item: () => item };
   }
   const readyFlight = flight({ state: "completed", output: "Done.",
     metadata: { ...mark, ready: { state: "ready", at: 500, summary: "Done.", nodeId: "node-1" }, nextMoveOwnerId: "operator" } });
@@ -186,6 +200,38 @@ describe("BrokerTaskReadyService", () => {
     expect(stored().metadata?.nextMoveOwnerId).toBe("operator");
     expect(item()?.state).toBe("review");
     expect(events.map((event) => event.kind)).toEqual(["dismissed"]);
+  });
+
+  test("Done ends Ready for good, closes the work and starts no turn", async () => {
+    const { subject, stored, settled, delivered } = service(readyFlight, reviewWork);
+    const result = await subject.decide({ ref: "inv-1", decision: "done", actorId: "operator" });
+    expect(result).toEqual(expect.objectContaining({ decision: "done", ready: expect.objectContaining({ state: "done", doneAt: 900, doneById: "operator" }) }));
+    expect(stored().metadata).toEqual(expect.objectContaining({ ready: result.ready, nextMoveOwnerId: null }));
+    expect(settled).toEqual([{ id: "flt-1", actorId: "operator", now: 900 }]);
+    expect(delivered).toEqual([]);
+    // A later write of the finished flight does not make it Ready again.
+    expect(prepareTaskReady(stored(), stored(), invocation(), context).metadata?.ready).toEqual(result.ready);
+    // A retry answers the same; the other moves are over.
+    expect((await subject.decide({ ref: "inv-1", decision: "done", actorId: "operator" })).ready).toEqual(result.ready);
+    expect(settled).toHaveLength(1);
+    await expect(subject.decide({ ref: "inv-1", decision: "continue", actorId: "operator" })).rejects.toThrow(/not Ready \(done\)/);
+  });
+
+  test("Done works on a held task, and completes a flight still waiting on review", async () => {
+    const held = service(flight({ ...readyFlight, metadata: { ...readyFlight.metadata, ready: { ...(readyFlight.metadata!.ready as object), heldAt: 600 } } }));
+    expect((await held.subject.decide({ ref: "inv-1", decision: "done", actorId: "operator" })).ready.state).toBe("done");
+    const waiting = service(flight({ state: "waiting", metadata: { ...mark, ready: readyFlight.metadata!.ready,
+      waitingOn: { kind: "review", summary: "PR is up for review.", since: 400 } } }));
+    await waiting.subject.decide({ ref: "inv-1", decision: "done", actorId: "operator" });
+    expect(waiting.stored()).toEqual(expect.objectContaining({ state: "completed", completedAt: 900, output: "PR is up for review." }));
+    expect(waiting.stored().metadata?.waitingOn).toBeUndefined();
+  });
+
+  test("a work item that cannot close leaves the task Ready", async () => {
+    const { subject, stored } = service(readyFlight, reviewWork);
+    (subject as unknown as { options: { settleWorkItem: () => Promise<never> } }).options.settleWorkItem = async () => { throw new Error("store busy"); };
+    await expect(subject.decide({ ref: "inv-1", decision: "done", actorId: "operator" })).rejects.toThrow("store busy");
+    expect(stored().metadata?.ready).toEqual(expect.objectContaining({ state: "ready" }));
   });
 
   test("Continue delivers into the session, hands the move back, and accepts the work", async () => {
