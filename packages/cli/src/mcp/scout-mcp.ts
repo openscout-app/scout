@@ -6658,7 +6658,7 @@ export function createScoutMcpServer(options: {
     {
       title: "Search Scout",
       description:
-        "Live discovery of agents, hosts, observed sessions, and rooms. For indexed session history use session_search (scout search query). Call with {} for a default overview, or pass a query string/array and optional filters (product, tags, capabilities, wake, transport, harness, node, project, state, since). Omit scope to search the default scopes for this connection. Each hit returns its exact routable address (ready for ask or follow-up tools), matchedOn fields, and self-declared profile when available.",
+        "Live discovery of agents, hosts, observed sessions, and rooms. For indexed session history, run scout search query in the CLI. Call with {} for a default overview, or pass a query string/array and optional filters (product, tags, capabilities, wake, transport, harness, node, project, state, since). Omit scope to search the default scopes for this connection. Each hit returns its exact routable address (ready for ask or follow-up tools), matchedOn fields, and self-declared profile when available.",
       inputSchema: unifiedSearchInputSchema,
       annotations: {
         readOnlyHint: true,
