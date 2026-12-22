@@ -48,7 +48,7 @@
   "scripts": {
     "prebuild": "bun ../../scripts/generate-runtime-catalog.ts",
     "build": "rm -rf dist && tsc -p tsconfig.json",
-    "check": "tsc --noEmit -p tsconfig.json && bun run check:catalog",
+    "check": "bun ../../scripts/typecheck.mjs && bun run check:catalog",
     "check:catalog": "bun ../../scripts/generate-runtime-catalog.ts --check",
     "test": "bun test src/*.test.ts",
     "prepack": "npm run build && node ../../scripts/prepare-publish-manifest.mjs .",
