@@ -68,10 +68,12 @@ and approval-gated LAN pairing need no web client. Web commands use
 an app-supplied server entry and an explicitly installed matching client; they
 explain the missing app instead of serving a bundled fallback.
 
-Scout is for high-trust local developer environments. It is not enterprise-ready,
-compliance-ready, or a hardened untrusted multi-tenant system. See the
-[public-source boundary](./public-source-boundary.md) for source ownership and
-release invariants.
+Scout is a self-hosted, local-first runtime (Apache 2.0) running on hosts you
+control — single-tenant by construction, with optional microVM/OCI sandboxes,
+a zero-secret egress sidecar, and per-agent Workload Authorization Grants. See
+[openscout.app/docs](https://openscout.app/docs) for the canonical documentation
+and the [public-source boundary](./public-source-boundary.md) for source
+ownership and release invariants.
 
 ## Next
 
