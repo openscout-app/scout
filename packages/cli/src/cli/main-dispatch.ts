@@ -6,9 +6,8 @@ import {
   resolveBrokerControlUrl,
   resolveOpenScoutScoutHome,
 } from "@openscout/runtime/config";
-import { existsSync, statSync } from "node:fs";
-import { join } from "node:path";
-import { spawnSync } from "node:child_process";
+import { accessSync, constants, statSync } from "node:fs";
+import { basename, delimiter, join } from "node:path";
 import { homedir } from "node:os";
 import { parseScoutArgv } from "./argv.ts";
 import { isGuideFlag, isGuideQuestion } from "./bare-scout.ts";
@@ -230,17 +229,25 @@ let _scoutBinPath: string | null = null;
 function getScoutBinPath(): string {
   if (_scoutBinPath) return _scoutBinPath;
   const envBin = process.env.SCOUT_CLI_BIN?.trim();
-  if (envBin && existsSync(envBin)) {
-    _scoutBinPath = envBin;
-    return _scoutBinPath;
+  // Under Bun or Node, execPath identifies the interpreter, not the shim.
+  const candidates = [
+    envBin,
+    basename(process.execPath) === "scout" ? process.execPath : undefined,
+    join(homedir(), ".bun", "bin", "scout"),
+    ...(process.env.PATH ?? "").split(delimiter).filter(Boolean).map(dir => join(dir, "scout")),
+  ];
+  for (const candidate of candidates) {
+    if (!candidate) continue;
+    try {
+      accessSync(candidate, constants.X_OK);
+      if (!statSync(candidate).isFile()) continue;
+      _scoutBinPath = candidate;
+      return candidate;
+    } catch {
+      // Missing or not executable; keep searching.
+    }
   }
-  // Bun scripts: process.execPath is the bun binary, not the shim.
-  _scoutBinPath = join(homedir(), ".bun", "bin", "scout");
-  if (!existsSync(_scoutBinPath)) {
-    // Fallback: resolve via $PATH
-    _scoutBinPath = spawnSync("which", ["scout"], { encoding: "utf8" }).stdout.trim();
-  }
-  return _scoutBinPath;
+  return "";
 }
 
 function readCurrentCliMtime(): number | null {

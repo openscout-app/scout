@@ -17,9 +17,10 @@ const HELP_FLAGS = new Set(["--help", "-h"]);
 // it prints continues the same ranking where the page stopped.
 const SEARCH_PAGE_LIMIT = 500;
 
-const SEARCH_HELP = `scout search — explicit harness-session knowledge index and query
+const SEARCH_HELP = `scout search — index and query harness session history
 
-Indexing is explicit (not ambient). Warm a span, then query the built FTS index.
+Indexing is explicit (not ambient). Warm a span, then query it here or with MCP session_search.
+For live discovery of agents, hosts, observed sessions and rooms, use MCP search.
 
 Usage:
   scout search status
