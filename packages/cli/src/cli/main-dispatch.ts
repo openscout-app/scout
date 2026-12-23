@@ -1,11 +1,7 @@
 import { removedScoutVerbError } from "./removed-verbs.ts";
-import { prepareScoutExtensionContext } from "./extension-context-runner.ts";
 import { selectedScoutExtensionInvocation } from "./extension-context.ts";
-import {
-  resolveEffectiveLocalConfig,
-  resolveBrokerControlUrl,
-  resolveOpenScoutScoutHome,
-} from "@openscout/runtime/config";
+import { resolveEffectiveLocalConfig, resolveBrokerControlUrl } from "@openscout/runtime/local-config";
+import { resolveOpenScoutScoutHome } from "@openscout/runtime/support-paths";
 import { accessSync, constants, statSync } from "node:fs";
 import { basename, delimiter, join } from "node:path";
 import { homedir } from "node:os";
@@ -19,7 +15,6 @@ import { resolveReservedScoutExtension, ScoutCommandUnavailableError, renderScou
 import { loadScoutCommandHandler } from "./commands/index.ts";
 import { renderScoutHelp } from "./help.ts";
 import { hasHelpFlagBeforeSeparator } from "./help-flag.ts";
-import { parseImplicitAskCommandOptions } from "./options.ts";
 import { findScoutCommandRegistration, unknownScoutCommandMessage } from "./registry.ts";
 import { findScoutExtension, runScoutExtension, scoutExtensionEnv } from "./extensions.ts";
 import {
@@ -117,10 +112,12 @@ async function main() {
   const dispatchExtension = reservedExtension ?? (!registration ? findScoutExtension(command, context.env) : undefined);
   if (dispatchExtension?.refused) throw new ScoutCliError(dispatchExtension.refused);
   const brokerUrl = dispatchExtension?.api === 2 ? context.env.OPENSCOUT_BROKER_URL?.trim() || resolveBrokerControlUrl() : "";
-  const frame = dispatchExtension?.api === 2 ? prepareScoutExtensionContext({ extension: dispatchExtension, env: context.env,
-    selection: selectedScoutExtensionInvocation(), brokerUrl, ports: resolveEffectiveLocalConfig().ports,
-    cli: { version: SCOUT_APP_VERSION, executable: process.argv[1]!, runtimeExecutable: process.execPath,
-      output: input.outputMode === "json" ? "json" : "plain", cwd: context.cwd } }) : undefined;
+  const frame = dispatchExtension?.api === 2
+    ? (await import("./extension-context-runner.ts")).prepareScoutExtensionContext({ extension: dispatchExtension, env: context.env,
+      selection: selectedScoutExtensionInvocation(), brokerUrl, ports: resolveEffectiveLocalConfig().ports,
+      cli: { version: SCOUT_APP_VERSION, executable: process.argv[1]!, runtimeExecutable: process.execPath,
+        output: input.outputMode === "json" ? "json" : "plain", cwd: context.cwd } })
+    : undefined;
 
   // Help and diagnostics must not refresh/restart the service they describe.
   if (dispatchExtension?.api !== 2 && command !== "brief" && command !== "radar" && command !== "peek" && command !== "observer" && command !== "observers" && shouldEnsureBrokerUptodateForCommand(command, commandArgs)) {
@@ -177,6 +174,7 @@ async function main() {
     if (!command.startsWith("@") && !routeArgs.some(arg => routeFlags.includes(arg.split("=")[0]!))) {
       throw new ScoutCliError(unknownScoutCommandMessage(command, SCOUT_APP_VERSION));
     }
+    const { parseImplicitAskCommandOptions } = await import("./options.ts");
     const options = parseImplicitAskCommandOptions(implicitPromptArgs, defaultScoutContextDirectory(context));
     await adoptOperatorTerminalKeyFor("ask", commandArgs, context.env);
     const { runAskWithOptions } = await import("./commands/ask.ts");

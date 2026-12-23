@@ -26,7 +26,7 @@ import {
 import { ScoutCliError } from "./errors.ts";
 import { unknownScoutFlagMessage } from "./registry.ts";
 import { MAX_INLINE_ASK_TIMEOUT_SECONDS, nativeSessionUuid } from "../lib/core/broker/ask-types.ts";
-import { isRemoteA2AUrl, parseRemoteA2AUrl } from "../lib/core/a2a/outbound.ts";
+import { isRemoteA2AUrl, parseRemoteA2AUrl } from "../lib/core/a2a/url.ts";
 
 import { parseContextRootCommandOptions, parseContextRootPrefix, type ContextRootOptions } from "./context-root-option.ts";
 export { parseContextRootCommandOptions };

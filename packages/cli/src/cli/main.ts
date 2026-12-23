@@ -13,7 +13,7 @@ import {
   assertOpenScoutInstanceIsolation,
   selectCliOpenScoutInstance,
   selectStatuslineOpenScoutInstance,
-} from "@openscout/runtime/config";
+} from "@openscout/runtime/instance";
 
 async function runCoreReadiness(command: string, context: ScoutCommandContext, args: string[]): Promise<void> {
   if (command === "__doctor-check") {
