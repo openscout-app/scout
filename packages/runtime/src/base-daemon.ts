@@ -88,7 +88,7 @@ import { selectInstanceAwareEntrypoint } from "./instance.js";
 import { createSharedMcpSupervisor, readSharedMcpOptIn, resolveSharedMcpCommand, settleSharedMcpOptIn, sharedMcpClientsDirectory, sharedMcpPort } from "./shared-mcp.js";
 
 import { loadOpenScoutRuntimeBuildIdentity } from "./build-info.js";
-import { resolveMeshBridgeExtension, meshBridgeLaunchKey, meshBridgeExtensionCommand, writeMeshBridgeLaunchConfig, readMeshBridgeDestinationKeyId, type MeshBridgeExtension } from "./mesh-bridge-extension.js";
+import { clearMeshBridgeGeneration, resolveMeshBridgeExtension, meshBridgeLaunchKey, meshBridgeExtensionCommand, writeMeshBridgeLaunchConfig, readMeshBridgeDestinationKeyId, type MeshBridgeExtension } from "./mesh-bridge-extension.js";
 
 const RESTART_MIN_DELAY_MS = 1_000;
 const RESTART_MAX_DELAY_MS = 30_000;
@@ -1048,6 +1048,7 @@ async function spawnMeshBridge(desired: Extract<MeshBridgeDesiredState, { run: t
       launch = {command:bun.path,args:meshBridgeArgs(entrypoint,desired.configPath),
         env:{...process.env,OPENSCOUT_PARENT_PID:String(process.pid)}};
     }
+    clearMeshBridgeGeneration(config.supportDirectory);
   } catch {
     meshBridgeNextStartAt = Date.now() + MESH_BRIDGE_UNCONFIGURED_RETRY_MS;
     meshBridgeUnconfiguredMtimeMs = desired.configMtimeMs;

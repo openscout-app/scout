@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { constants, closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
-import { meshBridgeConfigPath, meshBridgeStatePath } from "./mesh-bridge-supervisor.js";
+import { readLiveMeshBridge, meshBridgeConfigPath, meshBridgeStatePath } from "./mesh-bridge-supervisor.js";
 
 import { mcpEventPrincipalSchema } from "./broker-mcp-events.js";
 
@@ -69,6 +69,7 @@ export class MeshBridgeManagement {
     const observed = readOwnedJson(meshBridgeStatePath(this.deps.supportDirectory), 16 * 1024);
     const updatedAt = typeof observed?.updatedAt === "number" && Number.isFinite(observed.updatedAt) ? observed.updatedAt : null;
     const now = (this.deps.now ?? Date.now)();
+    const live = readLiveMeshBridge(this.deps.supportDirectory, observed, now);
     return {
       config: config ? { enabled: config.enabled, relayUrl: config.relayUrl,
         sender: config.sender ?? null, node: config.node ?? null, tools: config.tools,
@@ -83,13 +84,14 @@ export class MeshBridgeManagement {
           : config.tokenKeychainService ? "unverified" : tokenFileValid ? "configured" : "missing",
       },
       observed: {
+        ...live?.generation,
         state: ["running", "idle", "restarting", "unconfigured", "refused"].includes(String(observed?.state)) ? observed!.state : "unavailable",
         pid: typeof observed?.pid === "number" && Number.isInteger(observed.pid) && observed.pid > 1 ? observed.pid : null,
         extensionState: ["ready","absent","refused"].includes(String(observed?.extensionState)) ? observed!.extensionState : "unavailable",
         artifactDigest: typeof observed?.artifactDigest === "string" && /^[a-f0-9]{64}$/.test(observed.artifactDigest) ? observed.artifactDigest : null,
         extensionVersion: typeof observed?.extensionVersion === "string" && /^[0-9]+\.[0-9]+\.[0-9]+(?:[-+][a-zA-Z0-9.-]+)?$/.test(observed.extensionVersion) ? observed.extensionVersion : null,
         updatedAt, ageMs: updatedAt === null ? null : Math.max(0, now - updatedAt),
-        stale: updatedAt === null || updatedAt > now || now - updatedAt > 10_000,
+        stale: (observed?.state === "running" && !live) || updatedAt === null || updatedAt > now || now - updatedAt > 10_000,
       },
     };
   }

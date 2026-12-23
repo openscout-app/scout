@@ -59,11 +59,11 @@ test('unknown custom tools fail at startup by name, not silently skipped',()=>{
 });
 test('principal and owner IDs cannot be supplied or changed by a tool caller',async()=>{
   const f=fixture();
-  expect(await f.adapter.call('whoami')).toEqual({ senderId: 'sender', defaultSenderId: 'sender' });
+  expect(await f.adapter.call('whoami')).toMatchObject({ senderId: 'sender', defaultSenderId: 'sender' });
   await expect(f.adapter.call('whoami',{senderId:'victim'})).rejects.toThrow('pinned');
   await expect(f.adapter.call('session_attach',{nativeSessionId:'n',ownerId:'victim'})).rejects.toThrow('invalid arguments');
   await expect(f.adapter.call('feedback_send',{note:'n',principal:{...principal,agentId:'victim'}})).rejects.toThrow('invalid arguments');
-  expect(f.calls).toHaveLength(0);
+  expect(f.calls.map(c=>c.url.pathname)).toEqual(['/health']);
 });
 test('feedback uses only bridge collect/upload and never rescues failures via local provenance',async()=>{
   const f=fixture();await f.adapter.call('feedback_send',{note:'n',diagnostics:true});
@@ -920,4 +920,95 @@ test('default search returns unregistered live observed sessions with narrow met
   const partial: any = await f.adapter.call('search', { scope: 'sessions' });
   expect(partial.coverage.scopes.sessions).toBe('checked');
   expect(partial.coverage.truncated).toBe(true);
+});
+
+test('runtime failure is distinct from relay identity and tool parity', async () => {
+  const client = new RuntimeHttpClient({ brokerUrl:'http://127.0.0.1:1',
+    fetch: (async () => { throw new Error('offline'); }) as typeof fetch });
+  const adapter = new CoreHttpAdapter({client, principal});
+  for (const name of ['whoami','search']) {
+    expect(await adapter.call(name)).toMatchObject({ok:false, layer:'local_runtime', nextAction:expect.stringContaining('scout doctor')});
+  }
+});
+
+test('HTTP success does not override unhealthy runtime payloads', async () => {
+  const client = new RuntimeHttpClient({ brokerUrl:'http://127.0.0.1:1',
+    fetch: (async () => Response.json({ok:false})) as typeof fetch });
+  const adapter = new CoreHttpAdapter({client, principal});
+  expect(await adapter.call('whoami')).toMatchObject({ok:false, layer:'local_runtime'});
+});
+
+test('long bridge wait returns guidance before the relay deadline', async () => {
+  const {adapter, snap} = fixture();
+  snap.flights.f.state = 'running';
+  const now = Date.now;
+  let elapsed = 0;
+  try {
+    Date.now = () => (elapsed += 51_000);
+    expect(await adapter.call('wait', {flightId:'f', timeoutSeconds:65})).toMatchObject({
+      terminal:false, waitStatus:'timed_out', nextAction:expect.stringContaining('scout wait f'),
+    });
+    expect(elapsed).toBe(102_000);
+  } finally { Date.now = now; }
+});
+
+test('wait shares the polling cutoff with a stalled lifecycle read', async () => {
+  const { adapter } = fixture();
+  const timeout = AbortSignal.timeout;
+  const budget = new AbortController();
+  const reads: AbortSignal[] = [];
+  const now = Date.now;
+  let time = now();
+  try {
+    Date.now = () => time;
+    AbortSignal.timeout = ms => {
+      expect(ms).toBeLessThanOrEqual(55_000);
+      return budget.signal;
+    };
+    adapter.options.client.request = async (path, _, signal) => {
+      reads.push(signal!);
+      if (path.endsWith('/lifecycle')) {
+        budget.abort();
+        signal?.throwIfAborted();
+        throw new Error('unbounded lifecycle read');
+      }
+      time += 50_000;
+      return { flight: { state: 'running', invocationId: 'i' } };
+    };
+    expect(await adapter.call('wait', { flightId: 'f', timeoutSeconds: 65 })).toMatchObject({
+      found: true, lifecycle: null, waitStatus: 'timed_out', nextAction: expect.stringContaining('scout wait f'),
+    });
+    expect(reads).toHaveLength(2);
+    for (const read of reads) expect(read).toBe(budget.signal);
+  } finally { Date.now = now; AbortSignal.timeout = timeout; }
+});
+
+test('inline ask charges delayed delivery to the polling and lifecycle budget', async () => {
+  const { adapter } = fixture();
+  const now = Date.now, timeout = AbortSignal.timeout;
+  const budget = new AbortController();
+  let elapsed = 0;
+  try {
+    Date.now = () => elapsed;
+    AbortSignal.timeout = ms => {
+      expect(elapsed + ms).toBe(55_000);
+      return budget.signal;
+    };
+    adapter.options.client.request = async (path, body, signal) => {
+      expect(signal).toBe(budget.signal);
+      if (path === '/v1/node') { elapsed += 19_000; return { nodeId: "node", capabilities: ["ask-reply/1"] }; }
+      if (path === '/v1/deliver') { elapsed += 19_000; return { flight: { id: "f" } }; }
+      if (path.startsWith("/v1/flights/")) { elapsed += 12_000; return { flight: { state: 'running', invocationId: 'i' } }; }
+      if (path.endsWith('/lifecycle')) {
+        elapsed = 55_000;
+        budget.abort();
+        signal?.throwIfAborted();
+      }
+      throw new Error(path);
+    };
+    expect(await adapter.call('ask', { to: 'id:target', body: 'work', wait: true, timeoutSeconds: 65 })).toMatchObject({
+      flightId: 'f', waitStatus: 'timed_out', waitHint: expect.stringContaining('scout wait f'),
+    });
+    expect(elapsed).toBe(55_000);
+  } finally { Date.now = now; AbortSignal.timeout = timeout; }
 });

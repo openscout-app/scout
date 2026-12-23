@@ -102,6 +102,27 @@ export function meshBridgeStatePath(supportDirectory: string): string {
   return join(supportDirectory, "runtime", "mesh-bridge.json");
 }
 
+export function readLiveMeshBridge(directory: string, state: { state?: unknown; pid?: unknown; updatedAt?: unknown } | null, now = Date.now()) {
+  if (state?.state !== "running" || typeof state.pid !== "number"
+    || typeof state.updatedAt !== "number" || !Number.isFinite(state.updatedAt)
+    || state.updatedAt > now || now - state.updatedAt > 10_000
+    || findRecordedLiveMeshBridgePid(directory) !== state.pid) return null;
+  return { pid: state.pid, generation: readBridgeGeneration(directory, state.pid) };
+}
+
+function readBridgeGeneration(directory: string, pid: unknown) {
+  if (typeof pid !== 'number') return null;
+  try {
+    const {value:g} = readMeshBridgeConfigSnapshot(join(directory,'runtime','mesh-bridge.launch.json.generation'));
+    if (g.pid !== pid || typeof g.node !== 'string' || !/^[a-zA-Z0-9._:-]{1,128}$/.test(g.node)
+      || typeof g.version !== 'string' || !/^[a-zA-Z0-9.+-]{1,64}$/.test(g.version)
+      || typeof g.digest !== 'string' || !/^[a-f0-9]{16}$/.test(g.digest)
+      || typeof g.connectedSince !== 'number' || !Number.isFinite(new Date(g.connectedSince).getTime())
+      || typeof g.bridgeEpoch !== 'number' || !Number.isSafeInteger(g.bridgeEpoch)) return null;
+    return {node:g.node,version:g.version,digest:g.digest,connectedSince:g.connectedSince,bridgeEpoch:g.bridgeEpoch};
+  } catch { return null; }
+}
+
 export type ProcessIdentity = { args: string; startedAt: string };
 
 /** `ps` args plus start time; the pair identifies one process across pid reuse. */

@@ -73,7 +73,7 @@ export class CoreHttpAdapter {
     this.tools = selectCoreTools(options.tools);
     principalSchema.parse(options.principal);
   }
-  async call(requestedName: string, input: unknown = {}, signal?: AbortSignal): Promise<any> {
+  async call(requestedName: string, input: unknown = {}, signal?: AbortSignal, inlineBudget?: { cutoff: number; signal: AbortSignal }): Promise<any> {
     // A legacy tool name (SCOUT_MCP_TOOL_ALIASES) runs its canonical tool, only when this adapter serves it.
     const name = resolveCanonicalMcpToolName(requestedName);
     const tool = this.tools.find(t => t.name === name); if (!tool) throw new CoreToolUserError(`unsupported bridge tool: ${name}`);
@@ -82,7 +82,14 @@ export class CoreHttpAdapter {
     const a = { ...checked.data };const p = this.options.principal; const senderId = p.agentId;
     if (a.senderId !== undefined && a.senderId !== senderId) throw new CoreToolUserError(`sender identity is pinned to the relay principal (@${senderId}); use identity_rename to change your Scout handle`);
     const currentDirectory = a.currentDirectory ?? this.options.currentDirectory ?? '/';
-    const request = (path: string, body?: unknown) => this.options.client.request(path, body, signal);
+    // Start the relay clock before node lookup and delivery, not at the first poll.
+    if (name === 'ask' && (a.wait || a.replyMode === 'inline')) {
+      inlineBudget = { cutoff: Date.now() + 55_000, signal: AbortSignal.timeout(55_000) };
+    }
+    const requestSignal = inlineBudget && name === 'ask'
+      ? signal ? AbortSignal.any([signal, inlineBudget.signal]) : inlineBudget.signal
+      : signal;
+    const request = (path: string, body?: unknown) => this.options.client.request(path, body, requestSignal);
     const listSpine = async (collection: string, params: Record<string, string> = {}): Promise<any[]> => {
       const segment = collection === 'node' ? 'nodes' : collection;
       const items: any[] = [];
@@ -104,7 +111,15 @@ export class CoreHttpAdapter {
     };
     const context = { currentDirectory, brokerUrl: this.options.client.origin, senderId };
     if (EXTERNAL_SESSION_TOOLS.has(name)) return request(`/v1/external-sessions/${name.slice('session_'.length)}`, { ...a, ownerId: senderId });
-    if (name === 'whoami') return { senderId, defaultSenderId: senderId };
+    const runtimeHealthy = async () => {
+      const timeout = AbortSignal.timeout(2000);
+      try {
+        const health = await this.options.client.request('/health', undefined, signal ? AbortSignal.any([signal, timeout]) : timeout);
+        return health?.ok === true;
+      } catch { return false; }
+    };
+    const runtimeDown = { ok: false, layer: 'local_runtime', nextAction: 'Run scout doctor on the host and restart the local runtime.' };
+    if (name === 'whoami') return { senderId, defaultSenderId: senderId, ...((await runtimeHealthy()) ? { ok: true } : runtimeDown) };
     if (name === 'current_reply_context') return { active: !!this.options.replyContext, context: this.options.replyContext ?? null };
     if (name === 'feedback_send') {
       if (a.noteOnly && (a.diagnostics || a.image || a.images?.length)) {
@@ -409,6 +424,7 @@ export class CoreHttpAdapter {
       const hostDegraded = hostScopes.some((scope) => scopeStatus[scope] === 'error' || scopeStatus[scope] === 'unavailable');
       // Omit host-local `currentDirectory` and `brokerUrl` from hosted search responses.
       return {
+        ...(hostScopes.length && hostScopes.every(scope => scopeStatus[scope] === 'error') && !(await runtimeHealthy()) ? runtimeDown : {}),
         query: terms,
         scopes,
         results: sliced,
@@ -465,15 +481,28 @@ export class CoreHttpAdapter {
     }
 
     if (name === 'flight_get' || name === 'wait') {
-      const deadline = Date.now() + (name === 'wait' ? (a.timeoutSeconds ?? 30) * 1000 : 0);
+      // Poll for at most 50s. All reads share one cutoff, leaving 5s for relay delivery.
+      const budget = inlineBudget?.signal ?? AbortSignal.timeout(55_000);
+      const readSignal = signal ? AbortSignal.any([signal, budget]) : budget;
+      const read = (path: string) => this.options.client.request(path, undefined, readSignal);
+      const deadline = Math.min(
+        Date.now() + (name === 'wait' ? Math.min(a.timeoutSeconds ?? 30, 50) * 1000 : 0),
+        inlineBudget ? inlineBudget.cutoff - 5_000 : Infinity,
+      );
       let flight: any, lifecycle: any;
-      do {
-        try { flight = (await request(`/v1/flights/${encodeURIComponent(a.flightId)}`)).flight; }
-        catch (error) { if (error instanceof RuntimeHttpError && error.status === 404) flight = undefined; else throw error; }
-        if (!flight || ['completed','failed','cancelled'].includes(flight.state) || Date.now() >= deadline) break;
-        await delay(Math.min(500, deadline - Date.now()), undefined, { signal });
-      } while (true);
-      if (flight?.invocationId) lifecycle = await request(`/v1/invocations/${encodeURIComponent(flight.invocationId)}/lifecycle`);
+      try {
+        do {
+          readSignal.throwIfAborted();
+          try { flight = (await read(`/v1/flights/${encodeURIComponent(a.flightId)}`)).flight; }
+          catch (error) { if (error instanceof RuntimeHttpError && error.status === 404) flight = undefined; else throw error; }
+          if (!flight || ['completed','failed','cancelled'].includes(flight.state) || Date.now() >= deadline) break;
+          await delay(Math.min(500, deadline - Date.now()), undefined, { signal: readSignal });
+        } while (true);
+        if (flight?.invocationId) lifecycle = await read(`/v1/invocations/${encodeURIComponent(flight.invocationId)}/lifecycle`);
+      } catch (error) {
+        // Preserve the last flight and retry guidance only on our own deadline.
+        if (!budget.aborted || signal?.aborted) throw error;
+      }
       const terminal = !!flight && ['completed','failed','cancelled'].includes(flight.state);
       const output = flight?.output ?? null;
       // The reply text is carried once, at the top level; drop the identical copy from the returned flight.
@@ -483,12 +512,12 @@ export class CoreHttpAdapter {
       }
       const waitCommand = !terminal ? `scout wait ${a.flightId} --timeout 1800` : undefined;
       const waitHint = waitCommand
-        ? `For waits >90s without polling loops, run \`${waitCommand}\` in the background (run_command / bash background) so your harness wakes you reactively on completion, or call wait again.`
+        ? `For waits >50s without polling loops, run \`${waitCommand}\` in the background (run_command / bash background) so your harness wakes you reactively on completion, or call wait again.`
         : undefined;
       return { ...context, flightId: a.flightId, found: !!flight, flight: returned, lifecycle: lifecycle ?? null,
         terminal, output, error: flight?.error ?? null,
         waitStatus: name === 'flight_get' ? 'not_requested' : terminal ? 'completed' : 'timed_out',
-        ...(waitCommand ? { waitCommand, waitHint } : {}) };
+        ...(waitCommand ? { waitCommand, waitHint, nextAction: waitHint } : {}) };
     }
     if (name === 'label_brief' || name === 'label_feed') {
       const [collaborationRecords, flights, invocations, messages] = await Promise.all([
@@ -630,10 +659,10 @@ export class CoreHttpAdapter {
         throw error;
       }
       const flightId = result.flight?.id ?? result.flightId;
-      const inline = isAsk && (a.wait || a.replyMode === 'inline') && flightId ? await this.call('wait', { flightId, timeoutSeconds: a.timeoutSeconds ?? 30 }, signal) : undefined;
+      const inline = isAsk && (a.wait || a.replyMode === 'inline') && flightId ? await this.call('wait', { flightId, timeoutSeconds: a.timeoutSeconds ?? 30 }, signal, inlineBudget) : undefined;
       const waitCommand = isAsk && flightId && (!inline || !inline.terminal) ? `scout wait ${flightId} --timeout 1800` : undefined;
       const waitHint = waitCommand
-        ? `For waits >90s without polling loops, run \`${waitCommand}\` in the background (run_command / bash background) so your harness wakes you reactively on completion, or call wait again.`
+        ? `For waits >50s without polling loops, run \`${waitCommand}\` in the background (run_command / bash background) so your harness wakes you reactively on completion, or call wait again.`
         : undefined;
       return { ...context, ...result, ...(inline ? { flight: inline.flight, waitStatus: inline.waitStatus } : {}), flightId,
         ...(waitCommand ? { waitCommand, waitHint } : {}),

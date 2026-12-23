@@ -32,6 +32,8 @@ export type ScoutMeshMachine = {
   ask?: ScoutMeshAskAccess;
 } | {
   reach: "no_answer";
+  directProbe?: "timeout";
+  lastSeenAt?: number;
   error: string;
   /** The command that explains or fixes the miss. */
   next: string;
@@ -156,6 +158,14 @@ export async function loadScoutMeshOverview(
       ...(heldKeys.length > 0 ? { heldKeys } : {}),
     };
     if (state.status === "unavailable") {
+      if (!state.local && /^no answer in [0-9.]+s$/.test(state.error)) {
+        const lastSeenAt = state.node.lastSeenAt;
+        const seen = typeof lastSeenAt === "number" && Number.isFinite(new Date(lastSeenAt).getTime());
+        return { ...identity, reach: "no_answer" as const, directProbe: "timeout" as const,
+          ...(seen ? { lastSeenAt } : {}),
+          error: `${state.error}; direct probe timed out, not proof of offline${seen ? '; last seen ' + new Date(lastSeenAt).toISOString() : ''}`,
+          next: "Retry the direct probe or check hosted whoami for relay reachability" };
+      }
       const refusal = state.http ? diagnoseRefusal(state.http) : null;
       return refusal
         ? { ...identity, reach: "no_answer", error: refusal.cause, next: refusal.next, fixOn: refusal.fixOn, ...(refusal.then ? { then: refusal.then } : {}) }
