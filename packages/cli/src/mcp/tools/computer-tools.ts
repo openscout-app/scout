@@ -3,7 +3,7 @@ import * as z from "zod/v4";
 import type { ComputerReceipt } from "@openscout/protocol";
 import { createScoutComputerClient, type ScoutComputerClient } from "@openscout/runtime";
 import { readCapturePreview, SCOUT_VIEWPORT_TOOL_META, type ScoutArtifactPreviewResult } from "../mcp-apps.ts";
-import { COMPUTER_START_HINT } from "../../cli/commands/computer-start.ts";
+import { COMPUTER_START_HINT } from "../../lib/core/computer.ts";
 
 const LEASED = " Needs a scoped lease: pass its leaseId, or leave it out to use the last one this session began. Without a lease the call is refused (scoped_lease_required). " +
   "Receipts under a lease have data.leaseTime: idleSecondsLeft, maximumSecondsLeft, and keptAlive (recording, in_use or false). " +

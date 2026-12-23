@@ -7,7 +7,7 @@ import { ScoutCliError } from "../errors.ts";
 import { resolveScoutSenderId } from "../../lib/core/broker/sender.ts";
 import { resolveScoutBrokerUrl } from "../../lib/core/broker/url.ts";
 import { setShowVisibility } from "../../lib/core/broker/show-visibility.ts";
-import { resolveShowInputs } from "./show-brief.ts";
+import { resolveShowInputs } from "../../lib/core/show-brief.ts";
 
 type ShowResult = {
   error?: string;

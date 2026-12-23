@@ -2,7 +2,7 @@ import { requestScoutBrokerJson } from "@openscout/runtime/client";
 import { resolveScoutBrokerUrl } from "../../lib/core/broker/url.ts";
 import { readFileSync } from "node:fs";
 import { parseArgs } from "node:util";
-import { meshBridgeTokenFilePath } from "../../mcp/transport/mesh-bridge.ts";
+import { meshBridgeTokenFilePath } from "../../lib/core/mesh/bridge-config.ts";
 import {
   A2A_ADMIN_INVITES_PATH,
   A2A_ADMIN_REVOCATIONS_PATH,

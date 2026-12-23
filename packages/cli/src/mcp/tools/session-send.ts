@@ -3,7 +3,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import * as z from "zod/v4";
 import { type InPlaceDelivery } from "@openscout/runtime/harnesses";
 
-import { deliverDirectSessionInput, renderInPlaceDelivery } from "../../cli/commands/session.ts";
+import { deliverDirectSessionInput, renderInPlaceDelivery } from "../../lib/core/session-delivery.ts";
 
 /**
  * `session_send` — the write side next to `herdr_workspaces`.
