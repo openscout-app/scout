@@ -1,5 +1,5 @@
 import { requestScoutBrokerJson } from "@openscout/runtime/client";
-import { resolveScoutBrokerUrl } from "../../lib/core/broker/service.ts";
+import { resolveScoutBrokerUrl } from "../../lib/core/broker/url.ts";
 import { readFileSync } from "node:fs";
 import { parseArgs } from "node:util";
 import { meshBridgeTokenFilePath } from "../../mcp/mesh-bridge.ts";

@@ -20,6 +20,8 @@ function makeScan(entries: Array<{ file: string; source: string }>): CliBoundari
     "cold_start_heavy_import",
     "command_process_exit",
     "bare_service_file",
+    "uncurated_runtime_import",
+    "broker_service_importer",
   ] as const;
   const countsByRule = Object.fromEntries(rules.map((r) => [r, {} as Record<string, number>])) as Record<
     (typeof rules)[number],
@@ -56,7 +58,20 @@ describe("check-cli-boundaries", () => {
       },
       {
         file: "packages/cli/src/mcp/tools.ts",
-        source: `import { x } from "../cli/commands/radar.ts";`,
+        source: `
+          import { x } from "../cli/commands/radar.ts";
+          import { raw } from "@openscout/runtime/broker-api";
+          import { curated } from "@openscout/runtime/client";
+          import { send } from "../lib/core/broker/service.ts";
+        `,
+      },
+      {
+        file: "packages/cli/src/mcp/types-only.ts",
+        source: `
+          import type { ScoutAskResult } from "../lib/core/broker/service.ts";
+          import { type ScoutFlightRecord } from "../lib/core/broker/service.ts";
+          import { resolveBrokerControlUrl } from "@openscout/runtime/config";
+        `,
       },
     ]);
 
@@ -69,6 +84,10 @@ describe("check-cli-boundaries", () => {
     expect(scan.countsByRule.command_process_exit["packages/cli/src/cli/commands/ask.ts"]).toBe(1);
     expect(scan.countsByRule.cold_start_heavy_import["packages/cli/src/statusline.ts"]).toBe(1);
     expect(scan.countsByRule.mcp_imports_cli["packages/cli/src/mcp/tools.ts"]).toBe(1);
+    expect(scan.countsByRule.uncurated_runtime_import["packages/cli/src/mcp/tools.ts"]).toBe(1);
+    expect(scan.countsByRule.broker_service_importer["packages/cli/src/mcp/tools.ts"]).toBe(1);
+    expect(scan.countsByRule.uncurated_runtime_import["packages/cli/src/mcp/types-only.ts"]).toBeUndefined();
+    expect(scan.countsByRule.broker_service_importer["packages/cli/src/mcp/types-only.ts"]).toBeUndefined();
   });
 
   test("shrink-only baseline fails on increases/new violations and passes on burn-down or renames", () => {

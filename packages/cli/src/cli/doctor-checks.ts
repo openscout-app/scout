@@ -19,7 +19,7 @@ import { loadNativeScoutdDoctorReport, type NativeScoutdDoctorReport } from "./s
 import { spawn } from "node:child_process";
 import { readMeshTrustedPeers, type MeshTrustedPeerListing } from "../lib/core/mesh/trust-service.ts";
 import { postQuantumWarnings } from "../lib/core/mesh/service.ts";
-import { resolveScoutBrokerUrl } from "../lib/core/broker/service.ts";
+import { resolveScoutBrokerUrl } from "../lib/core/broker/url.ts";
 import type { HostInventory } from "../lib/host/inventory.ts";
 import { loadHostManifest } from "../lib/host/host-manifest.ts";
 import { resolveMeshBridgeExtension, type MeshBridgeExtension } from "../../../runtime/src/mesh-bridge-extension.ts";

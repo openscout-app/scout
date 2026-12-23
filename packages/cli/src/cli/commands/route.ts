@@ -2,7 +2,7 @@ import { knowledgeIndexEnabled, KNOWLEDGE_INDEX_OFF } from "@openscout/runtime/k
 import { resolveLiveAttributionRoute, type SessionAttributionHit } from "@openscout/runtime/attribution";
 import { RoutingStore, readRoutingBrokerSource, refreshRoutingIndex, resolveRoute, routingStatus, type RouteKind, type RouteResult } from "@openscout/runtime/routing";
 import type { ObservedSessionRadarRow } from "@openscout/protocol";
-import { resolveScoutBrokerUrl } from "../../lib/core/broker/service.ts";
+import { resolveScoutBrokerUrl } from "../../lib/core/broker/url.ts";
 import type { ScoutCommandContext } from "../context.ts";
 import { ScoutCliError } from "../errors.ts";
 import { readObservedSessionRadar } from "../runtime-read.ts";

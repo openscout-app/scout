@@ -3,7 +3,7 @@ import { resolve } from "node:path";
 import type { SlackSetupReceipt } from "@openscout/protocol";
 import type { ScoutCommandContext } from "../context.ts";
 import { ScoutCliError } from "../errors.ts";
-import { resolveScoutBrokerUrl } from "../../lib/core/broker/service.ts";
+import { resolveScoutBrokerUrl } from "../../lib/core/broker/url.ts";
 import { VERCEL_BOARD_HELP, runVercelBoardCommand } from "./vercel-board.ts";
 
 export const INTEGRATION_HELP = [

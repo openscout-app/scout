@@ -4,7 +4,7 @@ import type { DeskCallout, DeskCalloutTone, DeskLooseEnd, DeskStateSnapshot } fr
 import { defaultDeskRoutinesDir, discoverDeskRoutines } from "@openscout/runtime";
 import type { ScoutCommandContext } from "../context.ts";
 import { ScoutCliError } from "../errors.ts";
-import { resolveScoutBrokerUrl } from "../../lib/core/broker/service.ts";
+import { resolveScoutBrokerUrl } from "../../lib/core/broker/url.ts";
 
 const DESK_USAGE = `Usage:
   scout desk [status]
