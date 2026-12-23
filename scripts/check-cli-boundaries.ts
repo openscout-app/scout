@@ -16,7 +16,9 @@ export type CliBoundaryRule =
   | "hot_path_full_snapshot"
   | "cold_start_heavy_import"
   | "command_process_exit"
-  | "bare_service_file";
+  | "bare_service_file"
+  | "uncurated_runtime_import"
+  | "broker_service_importer";
 
 const CLI_MCP_ALLOWED_FILES = new Set([
   "packages/cli/src/cli/commands/mcp.ts",
@@ -55,6 +57,25 @@ const COLD_START_FILES = new Set([
 const COLD_START_FORBIDDEN_IMPORTS = new Set([
   "@openscout/runtime",
   "@openscout/runtime/config",
+]);
+
+const CURATED_RUNTIME_FACADES = new Set([
+  "@openscout/runtime/client",
+  "@openscout/runtime/daemon",
+  "@openscout/runtime/config",
+  "@openscout/runtime/setup",
+  "@openscout/runtime/harnesses",
+  "@openscout/runtime/mesh",
+  "@openscout/runtime/pairing-security",
+  "@openscout/runtime/routing",
+  "@openscout/runtime/storage",
+  "@openscout/runtime/extensions",
+]);
+
+const BROKER_SERVICE_TARGETS = new Set([
+  "packages/cli/src/lib/core/broker/service.ts",
+  "packages/cli/src/lib/core/broker/service.js",
+  "packages/cli/src/lib/core/broker/service",
 ]);
 
 export interface CliBoundaryHit {
@@ -96,6 +117,8 @@ const ALL_RULES: readonly CliBoundaryRule[] = [
   "cold_start_heavy_import",
   "command_process_exit",
   "bare_service_file",
+  "uncurated_runtime_import",
+  "broker_service_importer",
 ];
 
 function normalizePath(p: string): string {
@@ -121,6 +144,25 @@ function lineNumberFor(tree: ts.SourceFile, node: ts.Node): number {
   return tree.getLineAndCharacterOfPosition(node.getStart(tree)).line + 1;
 }
 
+function isTypeOnlyImportDeclaration(node: ts.ImportDeclaration): boolean {
+  const clause = node.importClause;
+  if (!clause) return false;
+  if (clause.isTypeOnly) return true;
+  if (clause.name) return false;
+  if (clause.namedBindings && ts.isNamedImports(clause.namedBindings)) {
+    return clause.namedBindings.elements.length > 0 && clause.namedBindings.elements.every((el) => el.isTypeOnly);
+  }
+  return false;
+}
+
+function isTypeOnlyExportDeclaration(node: ts.ExportDeclaration): boolean {
+  if (node.isTypeOnly) return true;
+  if (node.exportClause && ts.isNamedExports(node.exportClause)) {
+    return node.exportClause.elements.length > 0 && node.exportClause.elements.every((el) => el.isTypeOnly);
+  }
+  return false;
+}
+
 export function scanCliFileBoundaries(relPath: string, source: string): CliBoundaryHit[] {
   const normalized = normalizePath(relPath);
   const hits: CliBoundaryHit[] = [];
@@ -137,10 +179,16 @@ export function scanCliFileBoundaries(relPath: string, source: string): CliBound
   const isHotPath = HOT_PATH_NO_FULL_SNAPSHOT_FILES.has(normalized);
   const isColdStart = COLD_START_FILES.has(normalized);
 
-  const checkSpecifier = (specifier: string, node: ts.Node, isDynamic: boolean): void => {
+  const checkSpecifier = (specifier: string, node: ts.Node, isDynamic: boolean, isTypeOnly: boolean): void => {
     const line = lineNumberFor(tree, node);
     if (!isDynamic && isColdStart && COLD_START_FORBIDDEN_IMPORTS.has(specifier)) {
       hits.push({ file: normalized, line, rule: "cold_start_heavy_import", detail: specifier });
+    }
+    if (
+      (specifier === "@openscout/runtime" || specifier.startsWith("@openscout/runtime/"))
+      && !CURATED_RUNTIME_FACADES.has(specifier)
+    ) {
+      hits.push({ file: normalized, line, rule: "uncurated_runtime_import", detail: specifier });
     }
     if (!specifier.startsWith(".")) return;
 
@@ -162,11 +210,14 @@ export function scanCliFileBoundaries(relPath: string, source: string): CliBound
     if (isCommand && target.startsWith("packages/cli/src/cli/commands/")) {
       hits.push({ file: normalized, line, rule: "command_imports_command", detail: specifier });
     }
+    if (!isTypeOnly && normalized !== "packages/cli/src/lib/core/broker/service.ts" && BROKER_SERVICE_TARGETS.has(target)) {
+      hits.push({ file: normalized, line, rule: "broker_service_importer", detail: specifier });
+    }
   };
 
   const visit = (node: ts.Node): void => {
     if (ts.isImportDeclaration(node) && ts.isStringLiteral(node.moduleSpecifier)) {
-      checkSpecifier(node.moduleSpecifier.text, node.moduleSpecifier, false);
+      checkSpecifier(node.moduleSpecifier.text, node.moduleSpecifier, false, isTypeOnlyImportDeclaration(node));
       if (isHotPath && node.importClause?.namedBindings && ts.isNamedImports(node.importClause.namedBindings)) {
         for (const el of node.importClause.namedBindings.elements) {
           const importedName = el.propertyName?.text ?? el.name.text;
@@ -181,14 +232,14 @@ export function scanCliFileBoundaries(relPath: string, source: string): CliBound
         }
       }
     } else if (ts.isExportDeclaration(node) && node.moduleSpecifier && ts.isStringLiteral(node.moduleSpecifier)) {
-      checkSpecifier(node.moduleSpecifier.text, node.moduleSpecifier, false);
+      checkSpecifier(node.moduleSpecifier.text, node.moduleSpecifier, false, isTypeOnlyExportDeclaration(node));
     } else if (
       ts.isCallExpression(node)
       && node.expression.kind === ts.SyntaxKind.ImportKeyword
       && node.arguments[0]
       && ts.isStringLiteral(node.arguments[0])
     ) {
-      checkSpecifier(node.arguments[0].text, node.arguments[0], true);
+      checkSpecifier(node.arguments[0].text, node.arguments[0], true, false);
     } else if (
       isCommand
       && ts.isCallExpression(node)
@@ -307,7 +358,7 @@ export function buildCliBoundariesBaseline(scan: CliBoundariesScanResult): CliBo
   return {
     schemaVersion: 1,
     description:
-      "Shrink-only boundary ratchet for packages/cli/src (workspace escapes, layer inversions, sibling command edges, hot-path O(N) scans, cold-start heavy imports, command process.exit, bare service.ts files). Counts may only decrease toward 0.",
+      "Shrink-only boundary ratchet for packages/cli/src (workspace escapes, layer inversions, sibling command edges, hot-path O(N) scans, cold-start heavy imports, command process.exit, bare service.ts files, uncurated @openscout/runtime imports, and broker/service.ts value fan-in). Counts may only decrease toward 0.",
     totalHits: scan.totalHits,
     rules: scan.countsByRule,
   };

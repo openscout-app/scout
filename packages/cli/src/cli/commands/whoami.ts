@@ -17,11 +17,8 @@ import { join } from "node:path";
 import type { ScoutCommandContext } from "../context.ts";
 import { defaultScoutContextDirectory } from "../context.ts";
 import { parseContextRootCommandOptions } from "../options.ts";
-import {
-  resolveHerdrAgentName,
-  resolveScoutBrokerUrl,
-  resolveScoutSenderId,
-} from "../../lib/core/broker/service.ts";
+import { resolveHerdrAgentName, resolveScoutSenderId } from "../../lib/core/broker/sender.ts";
+import { resolveScoutBrokerUrl } from "../../lib/core/broker/url.ts";
 import { loadCliCrewWhoAmISummary } from "../../lib/core/crew/service.ts";
 
 const HELP_FLAGS = new Set(["--help", "-h"]);

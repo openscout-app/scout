@@ -11,7 +11,7 @@ import {
   type MachineRecord,
 } from "@openscout/protocol";
 
-import { resolveScoutBrokerUrl } from "../broker/service.ts";
+import { resolveScoutBrokerUrl } from "../broker/url.ts";
 
 export type MachineSourceStatus = {
   tailscale: { available: boolean; running: boolean; backendState: string | null; peerCount: number };

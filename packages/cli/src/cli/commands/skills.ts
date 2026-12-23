@@ -3,8 +3,13 @@ import { homedir } from "node:os";
 import { parseArgs } from "node:util";
 import { registeredSkill, skillBrief, skillRunInput } from "@openscout/runtime/skills";
 import { defaultScoutContextDirectory, type ScoutCommandContext } from "../context.ts";
-import { claimedSessionHarness, claimedSessionId } from "../../lib/core/broker/sender.js";
-import { resolveHumanAskSenderName, resolveScoutBrokerUrl, resolveScoutSenderId } from "../../lib/core/broker/service.ts";
+import {
+  claimedSessionHarness,
+  claimedSessionId,
+  resolveHumanAskSenderName,
+  resolveScoutSenderId,
+} from "../../lib/core/broker/sender.ts";
+import { resolveScoutBrokerUrl } from "../../lib/core/broker/url.ts";
 import { skillAskReceipt, skillClient } from "../../lib/core/broker/skill-client.ts";
 import { renderScoutAskReceipt } from "./ask.ts";
 import { installSkillEntry } from "../skills-entry.ts";
