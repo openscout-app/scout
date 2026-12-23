@@ -914,6 +914,26 @@ test("a screen recording starts and stops without a screen id or a recording id"
   expect(h.leaked()).toBe(false);
 });
 
+test("screen open and record start validate and forward recording fidelity, codec, and fps", async () => {
+  const h = harness({ answers: {
+    "screen.open": { ok: true, result: { status: "open", screenId: "screen-1", recording: "/agent/out/compact.mov", recordingCodec: "hevc", recordingFps: "24" } },
+    "screen.record.start": { ok: true, result: { status: "recording", screenId: "screen-1", path: "/agent/out/balanced.mov", codec: "hevc", fps: "30" } },
+  } });
+  await h.begin();
+  const opened = await h.send("POST", "/screen/open", { leaseId: LEASE, record: true, fidelity: "compact" });
+  expect(opened.status).toBe(200);
+  expect(h.agentCalls().at(-1)?.params).toMatchObject({ record: "true", codec: "hevc", fps: "24", width: "1024", height: "640" });
+
+  const started = await h.send("POST", "/screen/record/start", { leaseId: LEASE, fidelity: "balanced" });
+  expect(started.status).toBe(200);
+  expect(h.agentCalls().at(-1)?.params).toMatchObject({ codec: "hevc", fps: "30" });
+
+  expect((await h.send("POST", "/screen/open", { leaseId: LEASE, fidelity: "compact" })).status).toBe(400);
+  expect((await h.send("POST", "/screen/record/start", { leaseId: LEASE, codec: "vp9" })).status).toBe(400);
+  expect((await h.send("POST", "/screen/record/start", { leaseId: LEASE, fps: 12 })).status).toBe(400);
+  expect(h.leaked()).toBe(false);
+});
+
 test("a lease the agent no longer knows is answered with what the runtime saw of it", async () => {
   let ended = false;
   const h = harness({ answers: {
