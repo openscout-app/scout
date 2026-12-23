@@ -982,3 +982,33 @@ test('wait shares the polling cutoff with a stalled lifecycle read', async () =>
     for (const read of reads) expect(read).toBe(budget.signal);
   } finally { Date.now = now; AbortSignal.timeout = timeout; }
 });
+
+test('inline ask charges delayed delivery to the polling and lifecycle budget', async () => {
+  const { adapter } = fixture();
+  const now = Date.now, timeout = AbortSignal.timeout;
+  const budget = new AbortController();
+  let elapsed = 0;
+  try {
+    Date.now = () => elapsed;
+    AbortSignal.timeout = ms => {
+      expect(elapsed + ms).toBe(55_000);
+      return budget.signal;
+    };
+    adapter.options.client.request = async (path, body, signal) => {
+      expect(signal).toBe(budget.signal);
+      if (path === '/v1/node') { elapsed += 19_000; return { nodeId: "node", capabilities: ["ask-reply/1"] }; }
+      if (path === '/v1/deliver') { elapsed += 19_000; return { flight: { id: "f" } }; }
+      if (path.startsWith("/v1/flights/")) { elapsed += 12_000; return { flight: { state: 'running', invocationId: 'i' } }; }
+      if (path.endsWith('/lifecycle')) {
+        elapsed = 55_000;
+        budget.abort();
+        signal?.throwIfAborted();
+      }
+      throw new Error(path);
+    };
+    expect(await adapter.call('ask', { to: 'id:target', body: 'work', wait: true, timeoutSeconds: 65 })).toMatchObject({
+      flightId: 'f', waitStatus: 'timed_out', waitHint: expect.stringContaining('scout wait f'),
+    });
+    expect(elapsed).toBe(55_000);
+  } finally { Date.now = now; AbortSignal.timeout = timeout; }
+});

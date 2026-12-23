@@ -73,7 +73,7 @@ export class CoreHttpAdapter {
     this.tools = selectCoreTools(options.tools);
     principalSchema.parse(options.principal);
   }
-  async call(requestedName: string, input: unknown = {}, signal?: AbortSignal): Promise<any> {
+  async call(requestedName: string, input: unknown = {}, signal?: AbortSignal, inlineBudget?: { cutoff: number; signal: AbortSignal }): Promise<any> {
     // A legacy tool name (SCOUT_MCP_TOOL_ALIASES) runs its canonical tool, only when this adapter serves it.
     const name = resolveCanonicalMcpToolName(requestedName);
     const tool = this.tools.find(t => t.name === name); if (!tool) throw new CoreToolUserError(`unsupported bridge tool: ${name}`);
@@ -82,7 +82,14 @@ export class CoreHttpAdapter {
     const a = { ...checked.data };const p = this.options.principal; const senderId = p.agentId;
     if (a.senderId !== undefined && a.senderId !== senderId) throw new CoreToolUserError(`sender identity is pinned to the relay principal (@${senderId}); use identity_rename to change your Scout handle`);
     const currentDirectory = a.currentDirectory ?? this.options.currentDirectory ?? '/';
-    const request = (path: string, body?: unknown) => this.options.client.request(path, body, signal);
+    // Start the relay clock before node lookup and delivery, not at the first poll.
+    if (name === 'ask' && (a.wait || a.replyMode === 'inline')) {
+      inlineBudget = { cutoff: Date.now() + 55_000, signal: AbortSignal.timeout(55_000) };
+    }
+    const requestSignal = inlineBudget && name === 'ask'
+      ? signal ? AbortSignal.any([signal, inlineBudget.signal]) : inlineBudget.signal
+      : signal;
+    const request = (path: string, body?: unknown) => this.options.client.request(path, body, requestSignal);
     const listSpine = async (collection: string, params: Record<string, string> = {}): Promise<any[]> => {
       const segment = collection === 'node' ? 'nodes' : collection;
       const items: any[] = [];
@@ -475,13 +482,17 @@ export class CoreHttpAdapter {
 
     if (name === 'flight_get' || name === 'wait') {
       // Poll for at most 50s. All reads share one cutoff, leaving 5s for relay delivery.
-      const budget = AbortSignal.timeout(55_000);
+      const budget = inlineBudget?.signal ?? AbortSignal.timeout(55_000);
       const readSignal = signal ? AbortSignal.any([signal, budget]) : budget;
       const read = (path: string) => this.options.client.request(path, undefined, readSignal);
-      const deadline = Date.now() + (name === 'wait' ? Math.min(a.timeoutSeconds ?? 30, 50) * 1000 : 0);
+      const deadline = Math.min(
+        Date.now() + (name === 'wait' ? Math.min(a.timeoutSeconds ?? 30, 50) * 1000 : 0),
+        inlineBudget ? inlineBudget.cutoff - 5_000 : Infinity,
+      );
       let flight: any, lifecycle: any;
       try {
         do {
+          readSignal.throwIfAborted();
           try { flight = (await read(`/v1/flights/${encodeURIComponent(a.flightId)}`)).flight; }
           catch (error) { if (error instanceof RuntimeHttpError && error.status === 404) flight = undefined; else throw error; }
           if (!flight || ['completed','failed','cancelled'].includes(flight.state) || Date.now() >= deadline) break;
@@ -648,7 +659,7 @@ export class CoreHttpAdapter {
         throw error;
       }
       const flightId = result.flight?.id ?? result.flightId;
-      const inline = isAsk && (a.wait || a.replyMode === 'inline') && flightId ? await this.call('wait', { flightId, timeoutSeconds: a.timeoutSeconds ?? 30 }, signal) : undefined;
+      const inline = isAsk && (a.wait || a.replyMode === 'inline') && flightId ? await this.call('wait', { flightId, timeoutSeconds: a.timeoutSeconds ?? 30 }, signal, inlineBudget) : undefined;
       const waitCommand = isAsk && flightId && (!inline || !inline.terminal) ? `scout wait ${flightId} --timeout 1800` : undefined;
       const waitHint = waitCommand
         ? `For waits >50s without polling loops, run \`${waitCommand}\` in the background (run_command / bash background) so your harness wakes you reactively on completion, or call wait again.`
