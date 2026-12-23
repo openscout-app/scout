@@ -77,7 +77,17 @@ body{font:var(--fs)/1.45 var(--sans);font-feature-settings:"ss01","cv11";color:v
 </head>
 <body>
 <div id="app"></div>
-<script type="module">// scout-mcp-inline-concise/packages/cli/src/mcp/apps/host-bridge.ts
+<script type="module">// packages/cli/src/lib/radar-delivery.ts
+function radarDeliveryLabel(delivery) {
+  if (!delivery)
+    return null;
+  if (!delivery.via)
+    return delivery.state === "conflict" ? "check identity" : "unavailable";
+  const via = delivery.via === "claude-channel" ? "MCP channel" : "Claude attach";
+  return delivery.state === "idle" ? via : `${via} · ${delivery.state}`;
+}
+
+// packages/cli/src/mcp/apps/host-bridge.ts
 var PROTOCOL_VERSION = "2026-01-26";
 var DEFAULT_REQUEST_TIMEOUT_MS = 60000;
 var METHOD_NOT_FOUND = -32601;
@@ -396,7 +406,7 @@ function applyHostStyleVariables(variables, root = document.documentElement) {
   }
 }
 
-// scout-mcp-inline-concise/packages/cli/src/mcp/apps/ui-kit.ts
+// packages/cli/src/mcp/apps/ui-kit.ts
 function esc(text) {
   return String(text ?? "").replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;");
 }
@@ -449,7 +459,7 @@ function harnessName(key) {
   return HARNESS_NAMES[key] ?? key;
 }
 
-// scout-mcp-inline-concise/packages/cli/src/mcp/apps/work-link.ts
+// packages/cli/src/mcp/apps/work-link.ts
 async function openWorkLink(app, url) {
   const caps = app.getHostCapabilities();
   const local = ["127.0.0.1", "localhost", "[::1]"].includes(url.hostname);
@@ -479,7 +489,7 @@ async function openWorkLink(app, url) {
   }
 }
 
-// scout-mcp-inline-concise/packages/cli/src/mcp/apps/card.ts
+// packages/cli/src/mcp/apps/card.ts
 var ROW_CAP = 5;
 var ACTION_CAP = 2;
 var BUILD_META_KEY = "openscout/build";
@@ -719,7 +729,7 @@ class Card {
   }
 }
 
-// scout-mcp-inline-concise/packages/cli/src/mcp/apps/brief-actions.ts
+// packages/cli/src/mcp/apps/brief-actions.ts
 function briefActionRows(actions) {
   const rows = [];
   const clean = (value) => typeof value === "string" ? value.trim() : "";
@@ -746,7 +756,7 @@ function briefActionRows(actions) {
   return rows;
 }
 
-// scout-mcp-inline-concise/packages/cli/src/mcp/apps/radar-client.ts
+// packages/cli/src/mcp/apps/radar-client.ts
 var SWEEP_META_KEY = "openscout/sweep";
 var view = { kind: "loading", what: "radar" };
 var radar = null;
@@ -812,6 +822,7 @@ function rowOf(s, fleet) {
     title,
     meta: [
       harnessLabel(s.identity?.harness),
+      radarDeliveryLabel(s.delivery),
       repoAt(s.repoName, s.branch, s.cwd),
       s.parentSessionId ? "subagent" : null,
       fleet && s.host && !s.local ? s.host : null

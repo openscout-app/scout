@@ -1,7 +1,7 @@
 import type { ScoutCommandContext } from "../context.ts";
 import { defaultScoutContextDirectory } from "../context.ts";
 import { parseWhoCommandOptions } from "../options.ts";
-import { listScoutAgents, type ScoutWhoEntry } from "../../lib/core/broker/service.ts";
+import { listScoutAgents, type ScoutWhoEntry } from "../../lib/core/broker/directory.ts";
 import { renderScoutAgentList } from "../../lib/ui/terminal/broker.ts";
 
 const HELP_FLAGS = new Set(["--help", "-h"]);

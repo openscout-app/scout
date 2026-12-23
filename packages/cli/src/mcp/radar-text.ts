@@ -1,3 +1,4 @@
+import { radarDeliveryLabel } from "../lib/radar-delivery.ts";
 /**
  * The text `session_radar` returns over MCP for one machine.
  *
@@ -7,7 +8,7 @@
  */
 import { basename } from "node:path";
 import type { ObservedSessionRadar, ObservedSessionRadarRow } from "@openscout/protocol";
-import { formatCompactAgeSeconds } from "../cli/commands/radar.ts";
+import { formatCompactAgeSeconds } from "../lib/ui/terminal/radar.ts";
 import { describePartialRadarSources } from "../lib/core/mesh/session-brief.ts";
 
 function oneLine(value: string | null | undefined, maxChars: number): string | null {
@@ -48,6 +49,7 @@ function summary(row: ObservedSessionRadarRow, agents: ReadonlySet<string>, extr
   const title = oneLine(row.headline ?? row.title ?? row.goal, 100) ?? oneLine(row.identity.nativeSessionId, 36) ?? "session";
   const parts = [
     who(row, agents),
+    radarDeliveryLabel(row.delivery),
     repoAt(row),
     formatCompactAgeSeconds(row.activity.ageSeconds),
     ...extra,

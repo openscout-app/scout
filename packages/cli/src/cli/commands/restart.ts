@@ -2,7 +2,7 @@ import type { ScoutCommandContext } from "../context.ts";
 import { defaultScoutContextDirectory } from "../context.ts";
 import { hasFlagBeforeSeparator, hasHelpFlagBeforeSeparator } from "../help-flag.ts";
 import { parseContextRootCommandOptions } from "../options.ts";
-import { loadScoutAgentStatuses, restartScoutAgents } from "../../lib/core/agents/service.ts";
+import { loadScoutAgentStatuses, restartScoutAgents } from "../../lib/core/agents.ts";
 import { renderScoutRestartPlan, renderScoutRestartResult } from "../../lib/ui/terminal/agents.ts";
 
 export const RESTART_HELP = [

@@ -13,7 +13,7 @@ import { guestGrantStatus } from "./guest-access.js";
 import type { MeshBindState } from "./mesh-bind-controller.js";
 import { meshEnrollmentAttention } from "./broker-operator-attention-service.js";
 import { applyPrincipalPolicy, computerPolicyPreview, principalPolicyChange, principalPolicyPreview, hubChange, hubObject, notificationPatch, OperatorHubStore } from "./operator-hub.js";
-import { applyComputerPolicyChange, evaluateComputerPolicy, evaluatePrincipalAccess, normalizeComputerPolicyAgent, parseComputerPolicyCapability, parseComputerPolicyChange, parsePrincipalAccessTarget, parsePolicyPrincipal, projectFlightRecord, type FlightState, type HubChange, type HubProposal } from "@openscout/protocol";
+import { flightFriction, applyComputerPolicyChange, evaluateComputerPolicy, evaluatePrincipalAccess, normalizeComputerPolicyAgent, parseComputerPolicyCapability, parseComputerPolicyChange, parsePrincipalAccessTarget, parsePolicyPrincipal, projectFlightRecord, type FlightState, type HubChange, type HubProposal } from "@openscout/protocol";
 import { TRUSTED_PEER_PQ_KEY_METADATA, trustedPeerPqSigningKey } from "./mesh-peer-auth.js";
 import { postQuantumStatusWithPairing } from "./post-quantum-refusal-log.js";
 import { onLifecycle, lifecycleTail, lifecycleErrors } from "./lifecycle/index.js";
@@ -2168,7 +2168,7 @@ export function createBrokerHttpRouter(
     if (!brokerAttributionRequiresOperator(request.transportContext)) { json(response, 403, { error: "operator_attribution_required" }); return; }
     try {
       const body = await readRequestBody<{ ref?: unknown; decision?: unknown; requestId?: unknown }>(request);
-      if (typeof body.ref !== "string" || !body.ref.trim() || !isTaskReadyDecision(body.decision)) throw new TaskReadyError(400, "ref and decision (continue/hold) are required");
+      if (typeof body.ref !== "string" || !body.ref.trim() || !isTaskReadyDecision(body.decision)) throw new TaskReadyError(400, "ref and decision (done/continue/hold) are required");
       if (!deps.taskReady) throw new TaskReadyError(503, "Ready is unavailable");
       json(response, 200, await deps.taskReady.decide({ ref: body.ref.trim(), decision: body.decision, actorId: "operator",
         ...(typeof body.requestId === "string" && body.requestId.trim() ? { requestId: body.requestId.trim() } : {}) }));
@@ -6908,6 +6908,15 @@ export function createBrokerHttpRouter(
   if (method === "GET" && url.pathname === "/v1/flights") {
     const flights = runtime.peek?.().flights;
     if (!flights) { json(response, 503, { error: "flight_inventory_unavailable" }); return; }
+    if (url.searchParams.has("frictionHours")) {
+      const hours = Number(url.searchParams.get("frictionHours"));
+      if (url.searchParams.size !== 1 || !Number.isInteger(hours) || hours < 1 || hours > 720) {
+        json(response, 400, { error: "invalid_friction_window" });
+        return;
+      }
+      json(response, 200, flightFriction(Object.values(flights), hours, Date.now()));
+      return;
+    }
     const requesterSessionId = url.searchParams.get("requesterSessionId")?.trim() || undefined;
     const requesterId = url.searchParams.get("requesterId")?.trim() || undefined;
     const traceId = url.searchParams.get("traceId")?.trim() || undefined;

@@ -476,11 +476,12 @@ async function publishCheckpointToShow(
     audience?: ShowAudience;
   },
 ): Promise<CheckpointShowPublishResult> {
-  const [{ requestScoutBrokerJson, ScoutBrokerHttpError }, { resolveBrokerSocketPathForBaseUrl }, { resolveScoutBrokerUrl, resolveScoutSenderId }] =
+  const [{ requestScoutBrokerJson, ScoutBrokerHttpError }, { resolveBrokerSocketPathForBaseUrl }, { resolveScoutBrokerUrl }, { resolveScoutSenderId }] =
     await Promise.all([
       import("@openscout/runtime/client"),
       import("@openscout/runtime/daemon"),
-      import("../../lib/core/broker/service.ts"),
+      import("../../lib/core/broker/url.ts"),
+      import("../../lib/core/broker/sender.ts"),
     ]);
 
   const agentId = await resolveScoutSenderId(null, context.cwd, context.env);

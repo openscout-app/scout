@@ -7,6 +7,7 @@ import {
   hasExplicitCompletion,
   isDeadFlight,
   recordedFlightLiveness,
+  taskReadyOf,
   type SupervisorDeadlines,
   type MessageRecord,
 } from "@openscout/protocol";
@@ -354,8 +355,9 @@ export class BrokerFlightLifecycleService {
         if (!completion) throw new Error("completion_state_invalid");
         // Adapter/status snapshots never own the contract revision or obligations.
         flightToRecord = { ...flightToRecord, metadata: { ...flightToRecord.metadata, completion } };
-        if (flightToRecord.state === "completed" || (flightToRecord.state === "failed"
-          && ["empty_reply", "empty_completed_output"].includes(String(flightToRecord.metadata?.failureStage)))) {
+        // The operator's Done closes a task under review; no further agent reply is owed.
+        if (taskReadyOf(flightToRecord)?.state !== "done" && (flightToRecord.state === "completed" || (flightToRecord.state === "failed"
+          && ["empty_reply", "empty_completed_output"].includes(String(flightToRecord.metadata?.failureStage))))) {
           const replyId = flightToRecord.metadata?.replyMessageId;
           const reply = typeof replyId === "string"
             ? await readMessageRecord(this.options.runtime.snapshot().messages, replyId) ?? this.options.journal.getMessage?.(replyId)

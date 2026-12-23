@@ -9,7 +9,7 @@ import { resolveOpenScoutSupportPaths } from "@openscout/runtime/config";
 
 import type { ScoutCommandContext } from "../context.ts";
 import { ScoutCliError } from "../errors.ts";
-import { resolveScoutBrokerUrl } from "../../lib/core/broker/service.ts";
+import { resolveScoutBrokerUrl } from "../../lib/core/broker/url.ts";
 import { listMeshTrustedPeers } from "../../lib/core/mesh/trust-service.ts";
 
 export const MESH_APPROVALS_HELP = `scout mesh approvals — answer another Mac's permission requests here

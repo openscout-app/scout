@@ -69,7 +69,7 @@ test("session ids are checked, and the socket is named by a short hash that fits
 test("a path that cannot fit is refused by name, never truncated", async () => {
   const env = { OPENSCOUT_CLAUDE_CHANNEL_DIR: `/tmp/${"d".repeat(90)}` };
   await expect(serveClaudeChannelSocket({ sessionId: SESSION, env, deliver: async () => true })).rejects.toThrow("too long");
-  expect(await askClaudeChannel({ op: "ping", sessionId: SESSION }, { env })).toMatchObject({ ok: false, code: "channel_unavailable" });
+  expect(await askClaudeChannel({ op: "ping", sessionId: SESSION }, { env })).toMatchObject({ ok: false, code: "channel_refused" });
 });
 
 test("a channel answers a ping with its host process, and takes words for its own session", async () => {
@@ -81,6 +81,8 @@ test("a channel answers a ping with its host process, and takes words for its ow
   expect(await askClaudeChannel({ op: "ping", sessionId: SESSION }, { env })).toEqual({ ok: true, sessionId: SESSION, hostPid: 4242 });
   expect(await askClaudeChannel({ op: "deliver", sessionId: SESSION, body: "check the build" }, { env }))
     .toEqual({ ok: true, sessionId: SESSION, hostPid: 4242 });
+  expect(await askClaudeChannel({ op: "deliver", sessionId: SESSION, expectedHostPid: 42, body: "old host" }, { env }))
+    .toMatchObject({ ok: false, code: "channel_refused" });
   expect(received).toEqual(["check the build"]);
 });
 
@@ -117,12 +119,24 @@ test("a live listener is never unlinked: not a second channel, not a slow one, n
   const path = claudeChannelSocketPath(SESSION, env)!;
   for (const reply of [null, JSON.stringify({ ok: false, code: "channel_refused", message: "Unknown request schema." })]) {
     await foreignListener(path, reply);
+    expect(await askClaudeChannel({ op: "ping", sessionId: SESSION }, { env, timeoutMs: 100 }))
+      .toMatchObject({ ok: false, code: "channel_refused" });
     await expect(serveClaudeChannelSocket({ sessionId: SESSION, env, deliver: async () => true }))
       .rejects.toBeInstanceOf(ClaudeChannelSocketInUseError);
     expect((await stat(path)).isSocket()).toBe(true);
     for (const server of raw.splice(0)) await new Promise((resolve) => server.close(resolve));
   }
 });
+
+test.each(["bad JSON", JSON.stringify({ ok: true, sessionId: SESSION, hostPid: 999 })])(
+  "an invalid acknowledgement after writing is uncertain (%s)", async response => {
+    const env = await channelEnv();
+    const path = join(folder!, "other.sock");
+    await foreignListener(path, response);
+    expect(await askClaudeChannel({ op: "deliver", sessionId: SESSION, expectedHostPid: 42, body: "x" }, { env, socketPath: path }))
+      .toMatchObject({ ok: false, code: "channel_no_answer" });
+  },
+);
 
 test("a channel that closes leaves a newer channel's socket in place", async () => {
   const env = await channelEnv();

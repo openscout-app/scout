@@ -46,7 +46,7 @@ describe("runDownCommand", () => {
       ...harnesses,
       resolveLocalAgentByName,
     }));
-    mock.module("../../lib/core/agents/service.ts", () => ({
+    mock.module("../../lib/core/agents.ts", () => ({
       downAllScoutAgents: mock(async () => []),
       downScoutAgent,
     }));

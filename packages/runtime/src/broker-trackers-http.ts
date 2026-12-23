@@ -36,7 +36,7 @@ const callbackSchema = z.object({
   post: z.boolean().optional(),
   notifyDesk: z.boolean().optional(),
   wakeAgent: z.string().min(1).max(256).optional(),
-  wakeOn: z.enum(["on_failure", "on_success", "always"]).optional(),
+  wakeOn: z.enum(["on_failure", "on_success", "always", "defer_success"]).optional(),
 }).strict();
 
 const createSchema = z.object({

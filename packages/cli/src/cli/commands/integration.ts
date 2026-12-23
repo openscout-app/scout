@@ -3,7 +3,8 @@ import { resolve } from "node:path";
 import type { SlackSetupReceipt } from "@openscout/protocol";
 import type { ScoutCommandContext } from "../context.ts";
 import { ScoutCliError } from "../errors.ts";
-import { resolveScoutBrokerUrl } from "../../lib/core/broker/service.ts";
+import { requestBrokerJson } from "../../lib/core/broker/request.ts";
+import { resolveScoutBrokerUrl } from "../../lib/core/broker/url.ts";
 import { VERCEL_BOARD_HELP, runVercelBoardCommand } from "./vercel-board.ts";
 
 export const INTEGRATION_HELP = [
@@ -23,7 +24,7 @@ export const INTEGRATION_HELP = [
   "scout integration resume <operation> --if-revision <n> --app <app-id>",
   "scout integration connect|follow|status|claim|promote|plan|lead|role|messages|handoffs|dispatcher vercel-board ...   (see scout integration vercel-board --help)",
   "",
-  "Local pilot setup. Uses an existing registered project agent; does not create or install a Slack app.",
+  "Local host setup. Uses an existing registered project agent; does not create or install a Slack app.",
   "Authority confirmation records the human operator's confirmation; agents must not infer it.",
   "Never pass credentials here. Status reports the next setup action, not a connected integration.",
 ].join("\n");
@@ -121,12 +122,15 @@ export async function runIntegrationCommand(context: ScoutCommandContext, args: 
   }
   if (!args.length || args.some((arg) => ["--help", "-h", "help"].includes(arg))) { context.output.writeText(INTEGRATION_HELP); return; }
   const request = parseIntegrationCommand(args, context.cwd, context.env);
-  const response = await fetch(new URL(request.path, resolveScoutBrokerUrl()), {
-    method: request.body ? "POST" : "GET", headers: { "content-type": "application/json" },
-    ...(request.body ? { body: JSON.stringify(request.body) } : {}), signal: AbortSignal.timeout(["credentials", "rotate-credentials"].includes(args[0] ?? "") ? 75_000 : 15_000),
+  const payload = await requestBrokerJson<SlackSetupReceipt>(resolveScoutBrokerUrl(context.env), request.path, {
+    method: request.body ? "POST" : "GET",
+    ...(request.body ? { body: JSON.stringify(request.body) } : {}),
+    signal: AbortSignal.timeout(["credentials", "rotate-credentials"].includes(args[0] ?? "") ? 75_000 : 15_000),
+  }, {
+    env: context.env,
+    fallbackPrefix: "Broker returned",
+    errorClass: "cli",
   });
-  const payload = await response.json() as SlackSetupReceipt & { error?: string; detail?: string };
-  if (!response.ok) throw new ScoutCliError(payload.detail ?? payload.error ?? `Broker returned HTTP ${response.status}`);
   if (["manifest", "t3", "rex"].includes(args[0] ?? "")) { context.output.writeValue(payload, value => JSON.stringify(value, null, 2)); return; }
   context.output.writeValue(payload, (receipt) => [
     `${receipt.operation.displayName}: ${receipt.operation.state} (${receipt.readiness})`,

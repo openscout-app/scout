@@ -24,11 +24,11 @@ import {
   upsertA2AExposurePolicy,
 } from "@openscout/runtime";
 import type { ProviderUsageReport } from "../cli/commands/providers.ts";
-import type { ScoutFlightRecord } from "../lib/core/broker/service.ts";
+import type { ScoutFlightRecord } from "../lib/core/broker/transport.ts";
 import type { AddressQueryServiceDeps } from "./address-service.ts";
 import { resolveLocalMcpProfile } from "./local-tool-profile.ts";
 import { buildScoutMcpInstructions, createScoutMcpServer, SCOUT_COMPUTER_MCP_INSTRUCTIONS, SCOUT_QUERY_MCP_INSTRUCTIONS } from "./scout-mcp.ts";
-import { createSharedScoutTools } from "./shared-tools.ts";
+import { createSharedScoutTools } from "./transport/shared-tools.ts";
 
 const NOW = Date.UTC(2026, 11, 12, 6, 0, 0);
 const tempDirs: string[] = [];

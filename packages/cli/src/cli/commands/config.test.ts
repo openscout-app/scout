@@ -140,4 +140,41 @@ describe("scout config show --effective", () => {
     await runConfigCommand(context, ["--help"]);
     expect(lines.join("\n")).toContain("scout config show --effective [--json]");
   });
+
+  test("routes set/get JSON output through context.output without corrupting values and throws ScoutCliError on unknown ids", async () => {
+    const fixture = createFixture();
+    const priorHome = process.env.OPENSCOUT_HOME;
+    const priorSupport = process.env.OPENSCOUT_SUPPORT_DIRECTORY;
+    process.env.OPENSCOUT_HOME = fixture.openscoutHome;
+    process.env.OPENSCOUT_SUPPORT_DIRECTORY = fixture.stateDir;
+    try {
+      const setLines: string[] = [];
+      const setContext = createScoutCommandContext({
+        cwd: fixture.repo,
+        env: fixture.env,
+        outputMode: "json",
+        stdout: (line) => setLines.push(line),
+      });
+      await runConfigCommand(setContext, ["set", "name", "Ada", "--json"]);
+      const setPayload = JSON.parse(setLines.join("\n")) as { ok: boolean; id: string; value: string };
+      expect(setPayload).toMatchObject({ ok: true, id: "name", value: "Ada" });
+
+      const getLines: string[] = [];
+      const getContext = createScoutCommandContext({
+        cwd: fixture.repo,
+        env: fixture.env,
+        outputMode: "json",
+        stdout: (line) => getLines.push(line),
+      });
+      await runConfigCommand(getContext, ["get", "name"]);
+      expect(JSON.parse(getLines.join("\n"))).toMatchObject({ ok: true, id: "name", value: "Ada" });
+
+      await expect(runConfigCommand(getContext, ["get", "no-such-key"])).rejects.toThrow("unknown config id: no-such-key");
+    } finally {
+      if (priorHome === undefined) delete process.env.OPENSCOUT_HOME;
+      else process.env.OPENSCOUT_HOME = priorHome;
+      if (priorSupport === undefined) delete process.env.OPENSCOUT_SUPPORT_DIRECTORY;
+      else process.env.OPENSCOUT_SUPPORT_DIRECTORY = priorSupport;
+    }
+  });
 });

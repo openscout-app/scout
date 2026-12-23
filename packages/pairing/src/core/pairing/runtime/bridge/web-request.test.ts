@@ -2,7 +2,12 @@ import { afterEach, describe, expect, test } from "bun:test";
 
 import type { Bridge } from "./bridge.ts";
 import { bridgeRouter } from "./router.ts";
-import { BRIDGE_WEB_REQUEST_MAX_BYTES, bridgeWebRequest, isAllowedBridgeWebPath } from "./web-request.ts";
+import {
+  BRIDGE_WEB_REQUEST_MAX_BYTES,
+  bridgeMcpAppCall,
+  bridgeWebRequest,
+  isAllowedBridgeWebPath,
+} from "./web-request.ts";
 
 type Call = { url: string; init: RequestInit };
 
@@ -155,5 +160,35 @@ describe("web.request procedure", () => {
     const result = await caller(true).web.request({ path: "/api/agents" });
     expect(result.status).toBe(200);
     expect(new Headers(calls[0]?.init.headers).get("authorization")).toBe("Bearer test-token");
+  });
+
+  test("mcpApps.invoke requires an encrypted trusted device", async () => {
+    await expect(caller(false).mcpApps.invoke({ verb: "presenter", name: "presenter_state" })).rejects.toThrow(/trusted/);
+  });
+
+  test("mcpApps.invoke posts to the scoped extension endpoint with runtime credential", async () => {
+    process.env.OPENSCOUT_WEB_AUTH_TOKEN = "test-token";
+    const { calls, impl } = stubFetch(() => Response.json({ ok: true, result: { structuredContent: { beat: 0 } } }));
+    globalThis.fetch = impl;
+    const result = await caller(true).mcpApps.invoke({
+      verb: "presenter",
+      name: "presenter_accept_transition",
+      arguments: { beatId: "a1" },
+    });
+    expect(result.status).toBe(200);
+    expect(calls[0]?.url).toContain("/api/mcp-apps/ext/presenter/call");
+    expect(calls[0]?.init.method).toBe("POST");
+    expect(new Headers(calls[0]?.init.headers).get("authorization")).toBe("Bearer test-token");
+    expect(JSON.parse(String(calls[0]?.init.body))).toEqual({
+      name: "presenter_accept_transition",
+      arguments: { beatId: "a1" },
+    });
+  });
+
+  test("bridgeMcpAppCall rejects unsafe verbs and empty tool names without fetching", async () => {
+    const { calls, impl } = stubFetch(() => Response.json({ ok: true }));
+    expect((await bridgeMcpAppCall({ verb: "../evil", name: "x" }, deps(impl))).status).toBe(400);
+    expect((await bridgeMcpAppCall({ verb: "presenter", name: "   " }, deps(impl))).status).toBe(400);
+    expect(calls.length).toBe(0);
   });
 });

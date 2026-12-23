@@ -1,4 +1,4 @@
-import { chatListeningRequest } from "./chat-listening.ts";
+import { chatListeningRequest } from "../../lib/core/chat-listening.ts";
 import { createHash, randomUUID } from "node:crypto";
 import { lookup } from "node:dns/promises";
 import { isIP } from "node:net";

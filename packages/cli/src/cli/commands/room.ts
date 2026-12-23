@@ -22,7 +22,7 @@ import {
   parseOperationCliArgs,
   renderOperationHelp,
 } from "../operation-cli.ts";
-import { resolveScoutBrokerUrl } from "../../lib/core/broker/service.ts";
+import { resolveScoutBrokerUrl } from "../../lib/core/broker/url.ts";
 import { resolveCommandSenderId } from "../../lib/core/broker/sender.ts";
 
 export const ROOM_HELP = [

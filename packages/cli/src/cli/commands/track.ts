@@ -3,7 +3,8 @@ import { requestScoutBrokerJson, ScoutBrokerHttpError } from "@openscout/runtime
 import { resolveBrokerSocketPathForBaseUrl } from "@openscout/runtime/broker-process-manager";
 import type { ScoutCommandContext } from "../context.ts";
 import { ScoutCliError } from "../errors.ts";
-import { resolveScoutBrokerUrl, resolveScoutSenderId } from "../../lib/core/broker/service.ts";
+import { resolveScoutSenderId } from "../../lib/core/broker/sender.ts";
+import { resolveScoutBrokerUrl } from "../../lib/core/broker/url.ts";
 
 const USAGE = [
   "Usage:",
@@ -31,7 +32,9 @@ Options:
   --timeout <duration>              -> stop waiting after (e.g. 30m, 2h; default 30m)
   --grace <duration>                -> first-run grace window before not-found fails (default 15s)
   --wake <agent>                    -> Scout agent ID to call back with a pointer when settled
-  --wake-on <fail|done|always>      -> when to wake --wake (default: fail)
+  --wake-on <fail|done|always|defer>      -> when to wake --wake (default: fail)
+  --wake-on defer                   -> send failures immediately and include quiet successes on the next
+                                       tracker wake for the same agent, owner and project (up to 10)
   --no-post                         -> do not publish a Feed post on completion
   --no-desk                         -> do not publish a Scout Desk callout on completion
   --json                            -> print raw JSON response
@@ -65,8 +68,9 @@ function normalizeWakeOn(raw: string): ScoutTrackerWakeOn {
   const v = raw.trim().toLowerCase();
   if (v === "fail" || v === "failure" || v === "on_failure") return "on_failure";
   if (v === "done" || v === "success" || v === "on_success") return "on_success";
+  if (v === "defer") return "defer_success";
   if (v === "always") return "always";
-  throw new ScoutCliError(`Invalid --wake-on value "${raw}". Expected fail, done, or always.`);
+  throw new ScoutCliError(`Invalid --wake-on value "${raw}". Expected fail, done, always, or defer.`);
 }
 
 export type ParsedTrackCommand =
@@ -195,6 +199,7 @@ export function parseTrackArgs(rawArgs: string[]): ParsedTrackCommand {
     throw new ScoutCliError(`Unknown tracker target "${sub}".\n\n${USAGE}`);
   }
 
+  if (wakeOn === "defer_success" && !wakeAgent?.trim()) throw new ScoutCliError("--wake-on defer requires --wake <agent>");
   return {
     action: "create",
     title,

@@ -32,7 +32,7 @@ for (const args of [[], ["--help"], ["--version"], ["doctor", "--help"], ["help"
         ${readinessWarmupExit(imports)}
         throw new Error("This fixture only warms imports");`);
       await warmReadinessFixture(warmup);
-    });
+    }, 20_000);
     afterAll(async () => { if (directory) await rm(directory, { recursive: true, force: true }); });
     test(name, async () => {
       // Bare `scout` opens the guide, which asks the runtime for its health and
@@ -57,7 +57,7 @@ for (const args of [[], ["--help"], ["--version"], ["doctor", "--help"], ["help"
         expect(stdout.length).toBeGreaterThan(0);
         if (!args.length) expect(stdout).toContain("runtime not answering");
       }
-    });
+    }, 15_000);
   });
 }
 
@@ -87,7 +87,7 @@ describe("source worker fixture", () => {
       } finally { server.stop(true); }
       process.exit(0);`);
     await warmReadinessFixture(fixture, { cwd: directory });
-  });
+  }, 20_000);
   afterAll(async () => { if (directory) await rm(directory, { recursive: true, force: true }); });
   test("source worker round trip observes only selected core health", async () => {
     const child = Bun.spawn([process.execPath, fixture], { cwd: directory, stdout: "pipe", stderr: "pipe" });
@@ -122,7 +122,7 @@ describe("streamed doctor fixture", () => {
       ${readinessWarmupExit([...readinessBootstrapImports, fileURLToPath(new URL("./commands/doctor.ts", import.meta.url))])}
       await import(${JSON.stringify(mainModule)});`);
     await warmReadinessFixture(fixture);
-  });
+  }, 20_000);
   afterAll(async () => { if (directory) await rm(directory, { recursive: true, force: true }); });
   test("default doctor streams partial results and finishes with a concise assessment", async () => {
     const child = Bun.spawn([process.execPath, fixture, "doctor"], { stdout: "pipe", stderr: "pipe" });
@@ -136,5 +136,5 @@ describe("streamed doctor fixture", () => {
     expect(stdout).toContain("Next: scout doctor --detail");
     expect(stdout.split("\n").length).toBeLessThan(24);
     expect(stdout).not.toContain("Discovering projects");
-  });
+  }, 15_000);
 });

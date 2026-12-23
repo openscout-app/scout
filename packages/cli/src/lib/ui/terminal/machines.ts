@@ -12,7 +12,7 @@ import {
   type MachineRecord,
 } from "@openscout/protocol";
 
-import type { MachinesReport } from "../../core/machines/service.ts";
+import type { MachinesReport } from "../../core/machines.ts";
 
 function presenceDot(machine: MachineRecord, now: number): string {
   switch (machinePresence(machine, now)) {

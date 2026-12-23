@@ -2,8 +2,14 @@ import { mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } 
 import { join } from "node:path";
 import { isA2ATerminalTaskState } from "@openscout/protocol";
 import { resolveOpenScoutStateDirectory } from "@openscout/runtime";
-import type { ScoutCommandContext } from "../../../cli/context.ts";
 import { parseRemoteA2AUrl, resumeRemoteTask, type OutboundA2AAskResult } from "./outbound.ts";
+
+export type RemoteTaskOutputContext = {
+  env: NodeJS.ProcessEnv;
+  output: {
+    writeValue<T>(value: T, formatText?: (value: T) => string): void;
+  };
+};
 
 type Receipt = Pick<OutboundA2AAskResult, "targetUrl" | "contextId" | "state"> & {
   taskId: string;
@@ -111,7 +117,7 @@ export function renderRemoteReceipt(value: ReturnType<typeof remoteReceipt>) {
   ].filter(Boolean).join("\n");
 }
 
-export async function tryRemoteTask(ctx: ScoutCommandContext, ref: string, timeoutSeconds?: number) {
+export async function tryRemoteTask(ctx: RemoteTaskOutputContext, ref: string, timeoutSeconds?: number) {
   const explicit = ref.startsWith("a2a:");
   const id = explicit ? ref.slice(4) : ref;
   const matches = read(ctx.env).filter(row => row.taskId === id);

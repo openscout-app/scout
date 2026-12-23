@@ -5,10 +5,10 @@ import { join, resolve } from "node:path";
 // suites deliberately require second-spawn reuse and must not inherit late FD
 // activity from unrelated files. All assertions still run; nothing is skipped.
 export const QUIET_PROCESS_FILES = [
-  "src/cli/extension-async-io.test.ts",
-  "src/cli/extension-context-reclaim.test.ts",
-  "src/cli/extension-context.test.ts",
-  "src/cli/extension-numeric-spike.test.ts",
+  "src/cli/extensions/extension-async-io.test.ts",
+  "src/cli/extensions/extension-context-reclaim.test.ts",
+  "src/cli/extensions/extension-context.test.ts",
+  "src/cli/extensions/extension-numeric-spike.test.ts",
 ] as const;
 
 // These tests assert short real-time windows or child-process deadlines. Other

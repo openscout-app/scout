@@ -1,3 +1,4 @@
+import { backgroundTranscript } from "./claude-attach.js";
 // The answer a session gives to words typed into it, read from the harness's
 // own transcript. A session the operator runs does not report back to Scout;
 // its transcript is the only record of what it said. Only the lines written
@@ -202,9 +203,10 @@ export async function openSessionReplyReader(input: {
     path = await findCodexTranscript(input.sessionId);
   } else {
     const live = await findLiveClaudeSession(input.sessionId).catch(() => null);
+    if (live?.kind === "bg") path = await backgroundTranscript(live).catch(() => null);
     for (const cwd of [live?.cwd, ...(input.cwds ?? [])]) {
-      path = cwd ? claudeTranscriptPathForSession(cwd, input.sessionId) : null;
       if (path) break;
+      path = cwd ? claudeTranscriptPathForSession(cwd, input.sessionId) : null;
     }
   }
   if (!path) return null;

@@ -2,6 +2,7 @@ import {
   completionReply,
   flightWaitingOn,
   parseReplyWaitingOn,
+  taskReadyOf,
   type CollaborationRecord,
   type FlightRecord,
   type FlightWaitingOn,
@@ -100,6 +101,8 @@ export function holdBlockedFlight(previous: FlightRecord | undefined, next: Flig
   const waitingOn = flightWaitingOn(previous);
   if (!previous || !waitingOn?.replyMessageId || TERMINAL.includes(previous.state)) return next;
   if (next.metadata?.completedByBrokerReply === true || next.state === "cancelled") return next;
+  // The operator's Done settles the review the flight waited on.
+  if (taskReadyOf(next)?.state === "done") return next;
   const turnEnded = next.state === "completed"
     || (next.state === "failed" && ["empty_reply", "empty_completed_output"].includes(String(next.metadata?.failureStage)));
   if (!turnEnded && next.state !== "running") return next;
