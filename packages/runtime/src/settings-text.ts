@@ -6,10 +6,14 @@ import {
   parse,
   parseTree,
   printParseErrorCode,
-  SyntaxKind,
   type Node,
   type ParseError,
+  type SyntaxKind,
 } from "jsonc-parser";
+
+// `jsonc-parser` declares `SyntaxKind` as an ambient `const enum`, which fails
+// under `isolatedModules: true` when imported as a value by downstream web builds.
+const JSONC_COMMA_TOKEN: SyntaxKind.CommaToken = 5;
 
 /**
  * Read and edit a harness settings file as text. Harnesses accept comments and
@@ -64,7 +68,7 @@ export function removeJsonNode(text: string, node: Node): string {
   const start = prev ? prev.offset + prev.length : node.offset + node.length;
   const scanner = createScanner(text, true);
   scanner.setPosition(start);
-  const comma = parent && scanner.scan() === SyntaxKind.CommaToken ? scanner.getTokenOffset() : undefined;
+  const comma = parent && scanner.scan() === JSONC_COMMA_TOKEN ? scanner.getTokenOffset() : undefined;
   let nextText = text.slice(0, node.offset) + text.slice(node.offset + node.length);
   if (comma !== undefined) {
     const position = comma > node.offset ? comma - node.length : comma;
