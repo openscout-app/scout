@@ -7,7 +7,7 @@ import { basename, delimiter, join } from "node:path";
 import { homedir } from "node:os";
 import { parseScoutArgv } from "./argv.ts";
 import { isGuideFlag, isGuideQuestion } from "./bare-scout.ts";
-import { validateVersionArgs, VERSION_HELP } from "../../bin/lifecycle-preflight.mjs";
+import { hasVersionDriftFlag, validateVersionArgs, VERSION_HELP } from "../../bin/lifecycle-preflight.mjs";
 import { resolveCliVersionInfo } from "./version.ts";
 import { createScoutCommandContext, defaultScoutContextDirectory } from "./context.ts";
 import { ScoutCliError } from "./errors.ts";
@@ -49,6 +49,12 @@ async function main() {
       validateVersionArgs(input);
     } catch (error) {
       throw new ScoutCliError(error instanceof Error ? error.message : String(error));
+    }
+    if (hasVersionDriftFlag(input)) {
+      const { collectVersionDrift, renderVersionDriftReport } = await import("../lib/host/version-drift.ts");
+      const report = await collectVersionDrift({ env: context.env });
+      context.output.writeValue(report, renderVersionDriftReport);
+      return;
     }
     const info = resolveCliVersionInfo();
     context.output.writeValue(info, (value) => value.version);

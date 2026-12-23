@@ -86,4 +86,32 @@ describe("installScoutMcpAppResultMeta", () => {
     expect(resolveScoutBuildChannel({ OPENSCOUT_INSTANCE: "dev-x" }, "file:///usr/lib/dist/main.mjs")).toBe("dev");
     expect(resolveScoutBuildChannel({ OPENSCOUT_INSTANCE: "prod" }, "file:///usr/lib/dist/main.mjs")).toBe("live");
   });
+
+  test("flags stale direct-stdio builds when on-disk version moves ahead of running version", async () => {
+    const stale = server();
+    installScoutMcpAppResultMeta(stale, {
+      channel: () => "live",
+      version: "0.10.5",
+      diskVersion: () => "0.11.2",
+    });
+    const staleResult = await call(stale, "card_tool");
+    expect((staleResult._meta as Record<string, unknown>)[SCOUT_BUILD_META_KEY]).toEqual({
+      channel: "live",
+      version: "0.10.5",
+      diskVersion: "0.11.2",
+      stale: true,
+    });
+
+    const current = server();
+    installScoutMcpAppResultMeta(current, {
+      channel: () => "live",
+      version: "0.11.2",
+      diskVersion: () => "0.11.2",
+    });
+    const currentResult = await call(current, "card_tool");
+    expect((currentResult._meta as Record<string, unknown>)[SCOUT_BUILD_META_KEY]).toEqual({
+      channel: "live",
+      version: "0.11.2",
+    });
+  });
 });

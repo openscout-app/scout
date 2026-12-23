@@ -21,9 +21,20 @@ const serverFlags = {
 } as const;
 
 export function parseMcpCommandOptions(args: string[], defaultCurrentDirectory: string, env = process.env) {
-  const { values } = parseArgs({ args, options: { ...serverFlags, "context-root": { type: "string" } } });
+  const { values } = parseArgs({
+    args,
+    options: {
+      ...serverFlags,
+      "context-root": { type: "string" },
+      "direct-stdio": { type: "boolean" },
+      bridge: { type: "boolean" },
+    },
+  });
   return {
     currentDirectory: values["context-root"] === undefined ? defaultCurrentDirectory : resolve(values["context-root"]),
+    explicitContextRoot: values["context-root"] === undefined ? null : resolve(values["context-root"]),
+    directStdio: Boolean(values["direct-stdio"]),
+    forceBridge: Boolean(values.bridge),
     enableNotifications: Boolean(values.notifications || values["enable-notifications"]),
     profile: selectedLocalMcpProfile(values.profile, env),
   };
@@ -119,7 +130,7 @@ export function renderMcpCommandHelp(): string {
   );
   return [
     "Usage:",
-    "  scout mcp [--profile <selection>] [--context-root <path>] [--notifications]",
+    "  scout mcp [--profile <selection>] [--context-root <path>] [--notifications] [--bridge | --direct-stdio]",
     "  scout mcp serve [--profile <selection>] [--port <n>] [--host 127.0.0.1] [--idle-timeout <seconds>] [--notifications]",
     "  scout mcp describe [--profile <selection>] [--shared] [--json]",
     "  scout mcp install [--profile <selection>] [--host <codex|claude|claude-desktop|t3|cursor|opencode|hermes|zed|antigravity>] [--shared] [--force] [--dry-run]",
@@ -191,6 +202,10 @@ export async function runMcpCommand(
   const { runScoutMcpServer } = await import("../../mcp/scout-mcp.ts");
   await runScoutMcpServer({
     defaultCurrentDirectory: options.currentDirectory,
+    explicitContextRoot: options.explicitContextRoot,
+    // The shared daemon reads this session's launch environment, so a flag never reaches it.
+    directStdio: options.directStdio || options.enableNotifications,
+    forceBridge: options.forceBridge,
     profile: options.profile,
     env: context.env,
   });

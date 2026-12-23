@@ -111,6 +111,7 @@ export type ScoutCommandName =
   | "up"
   | "uninstall"
   | "update"
+  | "deliver"
   | "wait"
   | "watch"
   | "web"
@@ -324,6 +325,8 @@ export async function loadScoutCommandHandler(name: ScoutCommandName): Promise<S
       return (await import("./up.ts")).runUpCommand;
     case "update":
       return (await import("./update.ts")).runUpdateCommand;
+    case "deliver":
+      return (await import("./deliver.ts")).runDeliverCommand;
     case "uninstall":
       return (await import("./uninstall.ts")).runUninstallCommand;
     case "wait":

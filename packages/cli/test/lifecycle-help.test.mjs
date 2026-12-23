@@ -158,7 +158,7 @@ test("packages/cli/bin/scout.mjs: --version, -v, -V, and version never import di
 
     const helpResult = run(["version", "--help"]);
     assert.equal(helpResult.status, 0, helpResult.stderr);
-    assert.match(helpResult.stdout, /Usage: scout version \[--json\]/);
+    assert.match(helpResult.stdout, /Usage: scout version \[--drift\] \[--json\]/);
     assert.equal(existsSync(marker), false);
 
     const helpJsonResult = run(["version", "--help", "--json"]);

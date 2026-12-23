@@ -123,17 +123,24 @@ export function parseDrainTimeout(value) {
 }
 
 export const VERSION_HELP = [
-  "Usage: scout version [--json]",
+  "Usage: scout version [--drift] [--json]",
   "",
-  "Print the Scout CLI version and build identity.",
+  "Print the Scout CLI version and build identity, or inspect version drift",
+  "across every local Scout surface with --drift.",
   "Aliases: --version, -v, -V",
   "",
   "Options:",
-  "  --json  Print structured version metadata as JSON.",
+  "  --drift  Compare on-disk CLI version against running runtime, shared MCP,",
+  "           stdio MCP clients, web, app, and installed harness plugins.",
+  "  --json   Print structured version metadata or drift report as JSON.",
 ].join("\n");
 
+export function hasVersionDriftFlag(input) {
+  return [input.command, ...input.args].includes("--drift");
+}
+
 export function validateVersionArgs(input) {
-  const extra = [input.command, ...input.args].filter(Boolean);
+  const extra = [input.command, ...input.args].filter((token) => Boolean(token) && token !== "--drift");
   if (extra.length > 0) {
     throw new Error(`unexpected arguments for version: ${extra.join(" ")}`);
   }

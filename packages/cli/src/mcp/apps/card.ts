@@ -30,7 +30,12 @@ export const ACTION_CAP = 2;
 
 export type Tone = "need" | "work" | "done" | "bad" | "idle" | "off";
 
-export type BuildInfo = { channel: "live" | "dev"; version: string };
+export type BuildInfo = {
+  channel: "live" | "dev";
+  version: string;
+  diskVersion?: string;
+  stale?: boolean;
+};
 
 /** `_meta` keys the server adds to every result of a tool that shows a card. */
 export const BUILD_META_KEY = "openscout/build";
@@ -134,10 +139,18 @@ export function resultText(result: CallToolResult | null | undefined, max = 400)
 
 export function readBuild(result: CallToolResult | null | undefined): BuildInfo | null {
   const raw = (result?._meta as Record<string, unknown> | undefined)?.[BUILD_META_KEY] as
-    | { channel?: unknown; version?: unknown }
+    | { channel?: unknown; version?: unknown; diskVersion?: unknown; stale?: unknown }
     | undefined;
   if (!raw || (raw.channel !== "live" && raw.channel !== "dev") || typeof raw.version !== "string") return null;
-  return { channel: raw.channel, version: raw.version.slice(0, 40) };
+  const diskVersion = typeof raw.diskVersion === "string" && raw.diskVersion.trim()
+    ? raw.diskVersion.trim().slice(0, 40)
+    : undefined;
+  const stale = raw.stale === true && Boolean(diskVersion && diskVersion !== raw.version);
+  return {
+    channel: raw.channel,
+    version: raw.version.slice(0, 40),
+    ...(stale ? { diskVersion, stale: true } : {}),
+  };
 }
 
 /** The Scout web origin this server's links open, or null when links are off. */
@@ -236,8 +249,16 @@ export class Card {
   footer(note: string | null, actions: Array<Action | null | false | undefined>): string {
     const shown = actions.filter((action): action is Action => Boolean(action)).slice(0, ACTION_CAP);
     for (const action of shown) this.actions.set(action.id, action);
+    const buildLabelText = this.build
+      ? this.build.stale && this.build.diskVersion
+        ? `${this.build.channel} · ${this.build.version} → ${this.build.diskVersion}`
+        : `${this.build.channel} · ${this.build.version}`
+      : "";
+    const buildTitle = this.build?.stale && this.build.diskVersion
+      ? `Scout MCP server is on ${this.build.version}; ${this.build.diskVersion} is installed on disk`
+      : "Scout build";
     const label = this.build
-      ? `<span class="c-build" title="Scout build">${esc(this.build.channel)} · ${esc(this.build.version)}</span>`
+      ? `<span class="c-build${this.build.stale ? " stale" : ""}" title="${esc(buildTitle)}">${esc(buildLabelText)}</span>`
       : "";
     const buttons = shown
       .map((action) => {

@@ -342,6 +342,9 @@ export async function localEventReader(env: NodeJS.ProcessEnv, directory: string
 export async function runScoutMcpServer(options: {
   profile?: LocalMcpProfile;
   defaultCurrentDirectory: string;
+  explicitContextRoot?: string | null;
+  directStdio?: boolean;
+  forceBridge?: boolean;
   env?: NodeJS.ProcessEnv;
 }): Promise<void> {
   const env = options.env ?? process.env;
@@ -356,6 +359,23 @@ export async function runScoutMcpServer(options: {
     if (await serveEventStdio(reader, () => createScoutMcpServer({
       ...options, env: { ...env, OPENSCOUT_MCP_ENABLE_NOTIFICATIONS: "0" },
     }), broker)) return;
+  }
+  const effectiveProfile = options.profile ?? resolveLocalMcpProfile(env.OPENSCOUT_MCP_PROFILE);
+  const { resolveSharedMcpBridgeTarget, runStdioToSharedHttpBridge } = await import("./transport/stdio-http-bridge.ts");
+  const bridgeTarget = await resolveSharedMcpBridgeTarget({
+    profile: effectiveProfile,
+    env,
+    cwd: options.defaultCurrentDirectory,
+    explicitContextRoot: options.explicitContextRoot,
+    directStdio: options.directStdio,
+    forceBridge: options.forceBridge,
+  });
+  if (bridgeTarget) {
+    await runStdioToSharedHttpBridge({
+      url: bridgeTarget.url,
+      healthUrl: bridgeTarget.healthUrl,
+    });
+    return;
   }
   const server = createScoutMcpServer(options);
   const transport = new StdioServerTransport();
