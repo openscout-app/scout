@@ -46,9 +46,9 @@ test("reports local live sessions in JSON and previews offline without mutating 
     fetch(request) {
       const path = new URL(request.url).pathname;
       requests.add(path);
-      if (path === "/v1/head") return Response.json({ nodeId: "local-test-node", seq: 1, storeEpoch: "test:1" });
-      if (path === "/v1/flight") return Response.json({ items: [], hasMore: false });
-      if (path === "/v1/endpoint") return Response.json({ hasMore: false, items: [
+      if (path === "/v1/spine/head") return Response.json({ nodeId: "local-test-node", seq: 1, storeEpoch: "test:1" });
+      if (path === "/v1/spine/flight") return Response.json({ items: [], hasMore: false });
+      if (path === "/v1/spine/endpoint") return Response.json({ hasMore: false, items: [
         { id: "live", agentId: "a", nodeId: "local-test-node", state: "working", cwd: join(active, "src") },
         { id: "stopped", agentId: "b", nodeId: "local-test-node", state: "stopped", cwd: candidate },
         { id: "remote", agentId: "c", nodeId: "remote-test-node", state: "working", cwd: candidate },
@@ -80,7 +80,7 @@ test("reports local live sessions in JSON and previews offline without mutating 
       expect.objectContaining({ path: active, action: "skipped", skipReason: "active" }),
       expect.objectContaining({ path: candidate, action: "would_remove" }),
     ]));
-    expect(new Set(requests)).toEqual(new Set(["/v1/head", "/v1/endpoint", "/v1/flight"]));
+    expect(new Set(requests)).toEqual(new Set(["/v1/spine/head", "/v1/spine/endpoint", "/v1/spine/flight"]));
     expect(stderr).toEqual([]);
 
     await server.stop(true);

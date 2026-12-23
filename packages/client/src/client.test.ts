@@ -126,7 +126,7 @@ describe("@openscout/client transport & six wire shapes", () => {
     const callerB = new AbortController();
 
     // 1. Timeout on slow request A does NOT abort callerA's signal or sibling B.
-    const slowTimedOut = client.transport.requestJson("GET", "/v1/head?slow=1", {
+    const slowTimedOut = client.transport.requestJson("GET", "/v1/spine/head?slow=1", {
       request: { signal: callerA.signal, timeoutMs: 35 },
     });
     const healthyB = client.get<MockRecord>("messages", "fast", { signal: callerB.signal });
@@ -140,7 +140,7 @@ describe("@openscout/client transport & six wire shapes", () => {
     expect((bRes as PromiseFulfilledResult<{ record: MockRecord }>).value.record.body).toBe("ok");
 
     // 2. Aborting callerA aborts only A, leaving callerB untouched.
-    const abortableA = client.transport.requestJson("GET", "/v1/head?slow=1", { request: { signal: callerA.signal } });
+    const abortableA = client.transport.requestJson("GET", "/v1/spine/head?slow=1", { request: { signal: callerA.signal } });
     const siblingB = client.head({ signal: callerB.signal });
     callerA.abort("user cancelled A");
 
@@ -154,7 +154,7 @@ describe("@openscout/client transport & six wire shapes", () => {
     expect(bOk.status).toBe("fulfilled");
   });
 
-  test("POST /v1/commands requires idem, generates UUIDv7 via helper, and safely retries dropped connections", async () => {
+  test("POST /v1/spine/commands requires idem, generates UUIDv7 via helper, and safely retries dropped connections", async () => {
     const client = createSpineClient({
       socketPath: server.socketPath,
       commandRetry: { maxAttempts: 4, initialDelayMs: 5, maxDelayMs: 20, backoffFactor: 2 },
@@ -505,7 +505,7 @@ describe("@openscout/client transport & six wire shapes", () => {
       expect(() => readSpineMeta(new Headers({ "Scout-Seq": badHeader, "Scout-Store": "ep" }))).toThrow(SpineTransportError);
     }
 
-    // /v1/head rejects malformed Scout-Seq header, fractional JSON seq, duplicate seq keys, and contradictory header/body metadata.
+    // /v1/spine/head rejects malformed Scout-Seq header, fractional JSON seq, duplicate seq keys, and contradictory header/body metadata.
     for (const badHead of [
       { body: '{"nodeId":"n","storeId":"ep","storeEpoch":"ep","seq":1.00000000000000001}', headers: { "Scout-Seq": "1", "Scout-Store": "ep" } },
       { body: '{"nodeId":"n","storeId":"ep","storeEpoch":"ep","seq":9007199254740990.9}', headers: { "Scout-Seq": "1", "Scout-Store": "ep" } },
@@ -694,7 +694,7 @@ describe("@openscout/client transport & six wire shapes", () => {
     expect(sentBodies[1]).not.toContain("mutated-after-send");
   });
 
-  test("routes list('node') to /v1/nodes without sending any custom x-openscout-spine header", async () => {
+  test("routes list('node') to /v1/spine/nodes without sending any custom x-openscout-spine header", async () => {
     const seen: Array<{ url: string; method: string; spineHeader: string | null }> = [];
     const client = createSpineClient({
       baseUrl: "http://localhost",
@@ -705,7 +705,7 @@ describe("@openscout/client transport & six wire shapes", () => {
           method: init?.method ?? "GET",
           spineHeader: headers.get("x-openscout-spine"),
         });
-        if (String(url).includes("/v1/changes/stream")) {
+        if (String(url).includes("/v1/spine/changes/stream")) {
           const stream = new ReadableStream({
             start(controller) {
               controller.enqueue(new TextEncoder().encode("id: ep:1\ndata: {\"seq\":1,\"collection\":\"message\",\"id\":\"m1\"}\n\n"));
@@ -735,11 +735,11 @@ describe("@openscout/client transport & six wire shapes", () => {
     }
 
     expect(seen.map((entry) => `${entry.method} ${new URL(entry.url).pathname}`)).toEqual([
-      "GET /v1/head",
-      "GET /v1/nodes",
-      "GET /v1/node/node-1",
-      "POST /v1/commands",
-      "GET /v1/changes/stream",
+      "GET /v1/spine/head",
+      "GET /v1/spine/nodes",
+      "GET /v1/spine/node/node-1",
+      "POST /v1/spine/commands",
+      "GET /v1/spine/changes/stream",
     ]);
     expect(seen.every((entry) => entry.spineHeader === null)).toBe(true);
   });

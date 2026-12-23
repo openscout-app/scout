@@ -66,8 +66,8 @@ for (const mode of ["mcp", "channel"] as const) for (const shutdown of ["EOF", "
     const path = new URL(request.url).pathname;
     if (path === "/health") return Response.json({ ok: true });
     if (path === "/v1/node") return Response.json({ id: "fixture-node" });
-    if (path === "/v1/head") return Response.json({ nodeId: "fixture-node", seq: 1, storeEpoch: "test:1" });
-    if (["/v1/actor", "/v1/member", "/v1/endpoint", "/v1/flight", "/v1/conversation", "/v1/invocation", "/v1/nodes"].includes(path)) {
+    if (path === "/v1/spine/head") return Response.json({ nodeId: "fixture-node", seq: 1, storeEpoch: "test:1" });
+    if (["/v1/spine/actor", "/v1/spine/member", "/v1/spine/endpoint", "/v1/spine/flight", "/v1/spine/conversation", "/v1/spine/invocation", "/v1/spine/nodes"].includes(path)) {
       return Response.json({ items: [], hasMore: false });
     }
     if (path === "/v1/messages") return Response.json([]);

@@ -1,6 +1,7 @@
 const RESTORING_READ_PATHS = new Set([
   "/health",
   "/v1/head",
+  "/v1/spine/head",
   "/v1/home",
   "/v1/node",
   "/v1/spine/status",

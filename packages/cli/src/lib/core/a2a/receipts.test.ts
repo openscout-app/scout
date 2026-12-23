@@ -33,8 +33,8 @@ function respondFakeSpineBroker(
   const flights = Object.values(data.flights ?? {});
   const invocations = Object.values(data.invocations ?? {});
 
-  if (url.pathname === "/v1/head") return json(head);
-  if (url.pathname === "/v1/nodes") {
+  if (url.pathname === "/v1/spine/head") return json(head);
+  if (url.pathname === "/v1/spine/nodes") {
     return json({
       collection: "node",
       items: [{ id: head.nodeId, meshId: "mesh-test", name: "local", advertiseScope: "local", registeredAt: 1 }],
@@ -43,31 +43,31 @@ function respondFakeSpineBroker(
       head,
     });
   }
-  if (url.pathname === "/v1/flight") {
+  if (url.pathname === "/v1/spine/flight") {
     const state = url.searchParams.get("state");
     const items = state ? flights.filter((item) => item.state === state) : flights;
     return json({ collection: "flight", items, nextCursor: null, hasMore: false, head });
   }
-  if (url.pathname.startsWith("/v1/flight/")) {
-    const id = decodeURIComponent(url.pathname.slice("/v1/flight/".length));
+  if (url.pathname.startsWith("/v1/spine/flight/")) {
+    const id = decodeURIComponent(url.pathname.slice("/v1/spine/flight/".length));
     const record = data.flights?.[id];
     return record
       ? json({ collection: "flight", id, record, head })
       : json({ error: "not_found", message: `flight/${id} not found.` }, 404);
   }
-  if (url.pathname === "/v1/invocation") {
+  if (url.pathname === "/v1/spine/invocation") {
     return json({ collection: "invocation", items: invocations, nextCursor: null, hasMore: false, head });
   }
-  if (url.pathname.startsWith("/v1/invocation/")) {
-    const id = decodeURIComponent(url.pathname.slice("/v1/invocation/".length));
+  if (url.pathname.startsWith("/v1/spine/invocation/")) {
+    const id = decodeURIComponent(url.pathname.slice("/v1/spine/invocation/".length));
     const record = data.invocations?.[id];
     return record
       ? json({ collection: "invocation", id, record, head })
       : json({ error: "not_found", message: `invocation/${id} not found.` }, 404);
   }
-  const emptyCollections = new Set(["/v1/actor", "/v1/endpoint", "/v1/conversation", "/v1/member", "/v1/message"]);
+  const emptyCollections = new Set(["/v1/spine/actor", "/v1/spine/endpoint", "/v1/spine/conversation", "/v1/spine/member", "/v1/spine/message"]);
   if (emptyCollections.has(url.pathname)) {
-    const collection = url.pathname.slice("/v1/".length);
+    const collection = url.pathname.slice("/v1/spine/".length);
     return json({ collection, items: [], nextCursor: null, hasMore: false, head });
   }
   if (url.pathname === "/v1/collaboration/records") {
@@ -283,7 +283,7 @@ test("local broker handles take priority over bare remote task IDs while a2a: ro
     expect(localWait.found).toBe(true);
     expect(localWait.invocationId).toBe("inv-local-42");
     expect(remoteCalls).toEqual(["SendMessage", "GetTask"]);
-    expect(brokerCalls).toContain("/v1/flight/shared-42");
+    expect(brokerCalls).toContain("/v1/spine/flight/shared-42");
     expect(brokerCalls).not.toContain("/v1/snapshot");
 
     // When the local broker is unavailable, bare refs MUST fail closed rather than falling back to remote.

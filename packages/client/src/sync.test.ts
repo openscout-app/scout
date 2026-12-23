@@ -282,48 +282,48 @@ describe("SpineSyncEngine 3-step loop & resync recovery", () => {
       baseUrl: "http://localhost",
       fetch: async (url) => {
         const path = new URL(url).pathname;
-        if (path === "/v1/messages") {
+        if (path === "/v1/spine/messages") {
           return new Response(JSON.stringify({ items: [{ id: "x", rev: 5, seq: 5, body: "v5-current" }], hasMore: false }), {
             status: 200,
             headers: { "content-type": "application/json", "Scout-Seq": "5", "Scout-Store": "ep-1" },
           });
         }
-        if (path === "/v1/messages/x") {
+        if (path === "/v1/spine/messages/x") {
           // Stale read returning (4, 4) for a refOnly event at (6, 6).
           return new Response(JSON.stringify({ record: { id: "x", rev: 4, seq: 4, body: "stale-v4" } }), {
             status: 200,
             headers: { "content-type": "application/json", "Scout-Seq": "6", "Scout-Store": "ep-1" },
           });
         }
-        if (path === "/v1/messages/y") {
+        if (path === "/v1/spine/messages/y") {
           // Stale header-only read (no seq/rev on body, Scout-Seq: 4 < event.seq 7).
           return new Response(JSON.stringify({ record: { id: "y", body: "stale-header-only" } }), {
             status: 200,
             headers: { "content-type": "application/json", "Scout-Seq": "4", "Scout-Store": "ep-1" },
           });
         }
-        if (path === "/v1/messages/z") {
+        if (path === "/v1/spine/messages/z") {
           // Unverifiable read: no record.seq, no record.rev, and no Scout-Seq header at all!
           return new Response(JSON.stringify({ record: { id: "z", body: "unverifiable" } }), {
             status: 200,
             headers: { "content-type": "application/json", "Scout-Store": "ep-1" },
           });
         }
-        if (path === "/v1/messages/w") {
+        if (path === "/v1/spine/messages/w") {
           // Conflicting read: record.seq === event.seq (9) but record.rev (4) < event.rev (9)!
           return new Response(JSON.stringify({ record: { id: "w", seq: 9, rev: 4, body: "conflicting-rev" } }), {
             status: 200,
             headers: { "content-type": "application/json", "Scout-Seq": "9", "Scout-Store": "ep-1" },
           });
         }
-        if (path === "/v1/messages/future") {
+        if (path === "/v1/spine/messages/future") {
           // Future hydrated record (seq=11 > event.seq=10) with NO rev -> must use rev=0 so real (11, 3) wins!
           return new Response(JSON.stringify({ record: { id: "future", seq: 11, body: "future-no-rev" } }), {
             status: 200,
             headers: { "content-type": "application/json", "Scout-Seq": "11", "Scout-Store": "ep-1" },
           });
         }
-        if (path === "/v1/changes/stream") {
+        if (path === "/v1/spine/changes/stream") {
           const sse = [
             'id: ep-1:6\ndata: {"seq":6,"rev":6,"coll":"messages","id":"x","op":"upsert","refOnly":true}\n\n',
             'id: ep-1:7\ndata: {"seq":7,"rev":7,"coll":"messages","id":"y","op":"upsert","refOnly":true}\n\n',
@@ -367,7 +367,7 @@ describe("SpineSyncEngine 3-step loop & resync recovery", () => {
       baseUrl: "http://localhost",
       fetch: async (url) => {
         const path = new URL(url).pathname;
-        if (path === "/v1/messages") {
+        if (path === "/v1/spine/messages") {
           return new Response(JSON.stringify({ items: [{ id: "m", seq: 7, body: "mounted-no-rev" }], hasMore: false }), {
             status: 200,
             headers: { "content-type": "application/json", "Scout-Seq": "6", "Scout-Store": "ep-1" },
@@ -405,20 +405,20 @@ describe("SpineSyncEngine 3-step loop & resync recovery", () => {
         baseUrl: "http://localhost",
         fetch: async (url) => {
           const path = new URL(url).pathname;
-          if (path === "/v1/conversations") {
+          if (path === "/v1/spine/conversations") {
             call += 1;
             const epoch = stabilizeOnRetry && call > 1 ? "epoch-B" : "epoch-A";
             const headers: Record<string, string> = { "content-type": "application/json", "Scout-Store": epoch };
             if (stabilizeOnRetry && call > 1) headers["Scout-Seq"] = "2";
             return new Response(JSON.stringify({ items: [{ id: `conv-${epoch}`, rev: 1, seq: 1 }], hasMore: false }), { status: 200, headers });
           }
-          if (path === "/v1/messages") {
+          if (path === "/v1/spine/messages") {
             return new Response(JSON.stringify({ items: [{ id: "msg-epoch-B", rev: 2, seq: 2 }], hasMore: false }), {
               status: 200,
               headers: { "content-type": "application/json", "Scout-Seq": "2", "Scout-Store": "epoch-B" },
             });
           }
-          if (path === "/v1/changes/stream") {
+          if (path === "/v1/spine/changes/stream") {
             return new Response(new ReadableStream({ start() {} }), {
               status: 200,
               headers: { "content-type": "text/event-stream", "Scout-Seq": "2", "Scout-Store": "epoch-B" },
@@ -453,12 +453,12 @@ describe("SpineSyncEngine 3-step loop & resync recovery", () => {
       await recovering.stop();
     }
 
-    // 3. Page lacking Scout-Store fails closed even when /v1/head returns valid Scout-Store.
+    // 3. Page lacking Scout-Store fails closed even when /v1/spine/head returns valid Scout-Store.
     const missingStoreClient = createSpineClient({
       baseUrl: "http://localhost",
       fetch: async (url) => {
         const path = new URL(url).pathname;
-        if (path === "/v1/head") {
+        if (path === "/v1/spine/head") {
           return new Response(JSON.stringify({ nodeId: "n", storeId: "ep-1", storeEpoch: "ep-1", seq: 5, minSeq: 0, schema: 1 }), {
             status: 200,
             headers: { "content-type": "application/json", "Scout-Seq": "5", "Scout-Store": "ep-1" },
@@ -483,7 +483,7 @@ describe("SpineSyncEngine 3-step loop & resync recovery", () => {
       baseUrl: "http://localhost",
       fetch: async (url) => {
         const path = new URL(url).pathname;
-        if (path === "/v1/messages") {
+        if (path === "/v1/spine/messages") {
           listPhase += 1;
           if (listPhase === 1) {
             return new Response(JSON.stringify({ items: [{ id: "good-1", rev: 1, seq: 3, body: "keep" }], hasMore: false }), {
@@ -531,7 +531,7 @@ describe("SpineSyncEngine 3-step loop & resync recovery", () => {
     await expect(badCustomEngine.start()).rejects.toBeInstanceOf(StoreEpochMismatchError);
     expect(badCustomEngine.store.size).toBe(0);
 
-    // 6. Empty mounted: [] with /v1/head missing valid seq (Scout-Seq: wat, no body seq) fails instead of fabricating seq=0.
+    // 6. Empty mounted: [] with /v1/spine/head missing valid seq (Scout-Seq: wat, no body seq) fails instead of fabricating seq=0.
     const badHeadClient = createSpineClient({
       baseUrl: "http://localhost",
       fetch: async () =>
@@ -544,7 +544,7 @@ describe("SpineSyncEngine 3-step loop & resync recovery", () => {
     await expect(badHeadEngine.start()).rejects.toThrow();
     expect(badHeadEngine.seq).toBeNull();
 
-    // 7. Malformed Scout-Seq, fractional /v1/head, and contradictory storeId/storeEpoch (both key orderings) during 410 resync preserve baseline (A, 5).
+    // 7. Malformed Scout-Seq, fractional /v1/spine/head, and contradictory storeId/storeEpoch (both key orderings) during 410 resync preserve baseline (A, 5).
     for (const badResync of [
       { body: '{"nodeId":"n","storeId":"A","storeEpoch":"A","seq":9}', headers: { "Scout-Seq": "wat", "Scout-Store": "A" } },
       { body: '{"nodeId":"n","storeId":"A","storeEpoch":"A","seq":9.000000000000001}', headers: { "Scout-Seq": "9", "Scout-Store": "A" } },
@@ -558,7 +558,7 @@ describe("SpineSyncEngine 3-step loop & resync recovery", () => {
         baseUrl: "http://localhost",
         fetch: async (url) => {
           const path = new URL(url).pathname;
-          if (path === "/v1/head") {
+          if (path === "/v1/spine/head") {
             headCall += 1;
             if (headCall === 1) {
               return new Response('{"nodeId":"n","storeId":"A","storeEpoch":"A","seq":5,"minSeq":0,"schema":1}', {
@@ -606,7 +606,7 @@ describe("SpineSyncEngine 3-step loop & resync recovery", () => {
         baseUrl: "http://localhost",
         fetch: async (url) => {
           const path = new URL(url).pathname;
-          if (path === "/v1/messages") {
+          if (path === "/v1/spine/messages") {
             return new Response(JSON.stringify({ items: [{ id: "seed-1", seq: 5, rev: 1, body: "intact" }], hasMore: false }), {
               status: 200,
               headers: { "content-type": "application/json", "Scout-Seq": "5", "Scout-Store": "store-1:1" },
@@ -647,7 +647,7 @@ describe("SpineSyncEngine 3-step loop & resync recovery", () => {
       baseUrl: "http://localhost",
       fetch: async (url) => {
         const path = new URL(url).pathname;
-        if (path === "/v1/messages") {
+        if (path === "/v1/spine/messages") {
           bootstrapCalls += 1;
           await new Promise<void>((r) => { releasePage = r; });
           return new Response(JSON.stringify({ items: [{ id: "m1", rev: 1, seq: 1 }], hasMore: false }), {
@@ -756,14 +756,14 @@ describe("SpineSyncEngine 3-step loop & resync recovery", () => {
       baseUrl: "http://localhost",
       fetch: async (url) => {
         const path = new URL(url).pathname;
-        if (path === "/v1/messages") {
+        if (path === "/v1/spine/messages") {
           const seq = genPhase === 1 ? 1 : 5;
           return new Response(JSON.stringify({ items: [{ id: `gen-${genPhase}`, rev: seq, seq }], hasMore: false }), {
             status: 200,
             headers: { "content-type": "application/json", "Scout-Seq": String(seq), "Scout-Store": "ep-race" },
           });
         }
-        if (path === "/v1/messages/slow-old") {
+        if (path === "/v1/spine/messages/slow-old") {
           oldGetStartedResolve();
           // Intentionally ignore signal so we prove the post-await generation guard blocks mutation!
           await new Promise<void>((r) => { releaseOldGet = r; });
@@ -772,7 +772,7 @@ describe("SpineSyncEngine 3-step loop & resync recovery", () => {
             headers: { "content-type": "application/json", "Scout-Seq": "2", "Scout-Store": "ep-race" },
           });
         }
-        if (path === "/v1/changes/stream") {
+        if (path === "/v1/spine/changes/stream") {
           const sse = genPhase === 1
             ? 'id: ep-race:2\ndata: {"seq":2,"rev":2,"coll":"messages","id":"slow-old","op":"upsert","refOnly":true}\n\n'
             : 'id: ep-race:6\ndata: {"seq":6,"rev":6,"coll":"messages","id":"gen-2-live","op":"upsert","record":{"id":"gen-2-live","rev":6,"seq":6}}\n\n';
@@ -817,13 +817,13 @@ describe("SpineSyncEngine 3-step loop & resync recovery", () => {
       baseUrl: "http://localhost",
       fetch: async (url) => {
         const path = new URL(url).pathname;
-        if (path === "/v1/messages") {
+        if (path === "/v1/spine/messages") {
           return new Response(JSON.stringify({ items: [], hasMore: false }), {
             status: 200,
             headers: { "content-type": "application/json", "Scout-Seq": "1", "Scout-Store": "ep-re" },
           });
         }
-        if (path === "/v1/messages/re-1") {
+        if (path === "/v1/spine/messages/re-1") {
           return new Response(JSON.stringify({ record: { id: "re-1", seq: 2, rev: 2, body: "must-not-write" } }), {
             status: 200,
             headers: { "content-type": "application/json", "Scout-Seq": "2", "Scout-Store": "ep-re" },
@@ -872,7 +872,7 @@ describe("SpineSyncEngine 3-step loop & resync recovery", () => {
       baseUrl: "http://localhost",
       fetch: async (url) => {
         const path = new URL(url).pathname;
-        if (path === "/v1/messages") {
+        if (path === "/v1/spine/messages") {
           listCalls += 1;
           if (listCalls === 1) {
             return new Response(JSON.stringify({ items: [{ id: "m1", rev: 1, seq: 1, body: "init" }], hasMore: false }), {
@@ -889,7 +889,7 @@ describe("SpineSyncEngine 3-step loop & resync recovery", () => {
             headers: { "content-type": "application/json", "Scout-Seq": "10", "Scout-Store": "ep-1" },
           });
         }
-        if (path === "/v1/changes/stream") {
+        if (path === "/v1/spine/changes/stream") {
           streamCalls += 1;
           if (streamCalls === 1) {
             return new Response(JSON.stringify({ code: "cursor_expired", minSeq: 8 }), {
