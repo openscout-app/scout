@@ -224,4 +224,27 @@ describe("request-receipt lookup and accepted-then-disconnected recovery", () =>
       env: { OPENSCOUT_ALLOW_DIRECT_FALLBACK: "1" },
     })).toBeNull();
   });
+
+  test("resolveEffectiveDeliverRequesterId matches unsigned operator claim rewriting", async () => {
+    const {
+      resolveEffectiveDeliverRequesterId,
+      setUnsignedOperatorClaimPolicy,
+    } = await import("@openscout/runtime/client");
+    try {
+      setUnsignedOperatorClaimPolicy({
+        isOperatorClaim: (actorId) => actorId === "operator",
+        replacement: () => "project.agent.local",
+      });
+      // Without a signing key, an operator claim rewrites to the named replacement.
+      expect(
+        resolveEffectiveDeliverRequesterId("http://127.0.0.1:43110", "operator"),
+      ).toBe("project.agent.local");
+      // Explicit non-operator sender IDs stay unchanged.
+      expect(
+        resolveEffectiveDeliverRequesterId("http://127.0.0.1:43110", "custom.agent"),
+      ).toBe("custom.agent");
+    } finally {
+      setUnsignedOperatorClaimPolicy(undefined);
+    }
+  });
 });

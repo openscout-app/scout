@@ -732,6 +732,29 @@ export function setUnsignedOperatorClaimPolicy(policy: UnsignedOperatorClaimPoli
   unsignedOperatorClaimPolicy = policy;
 }
 
+/**
+ * Resolve the effective requester actor ID that `POST /v1/deliver` sends on the
+ * wire under the active operator signing key and unsigned-claim policy.
+ */
+export function resolveEffectiveDeliverRequesterId(
+  baseUrl: string,
+  claimedActorId: string,
+  body?: unknown,
+): string {
+  const trimmed = claimedActorId.trim();
+  if (!unsignedOperatorClaimPolicy || !trimmed || !unsignedOperatorClaimPolicy.isOperatorClaim(trimmed)) {
+    return trimmed;
+  }
+  const serializedBody = body === undefined ? undefined : typeof body === "string" ? body : JSON.stringify(body);
+  const adopted = adoptedBrokerAttributionKey
+    && adoptedKeySigns(baseUrl, "POST", "/v1/deliver", serializedBody)
+    ? adoptedBrokerAttributionKey
+    : undefined;
+  const keyFile = adoptedBrokerAttributionKey ? undefined : process.env.OPENSCOUT_ATTRIBUTION_KEY_FILE;
+  const signed = Boolean(adopted ?? (keyFile ? readLocalAdminKey(keyFile) : undefined));
+  return signed ? "operator" : unsignedOperatorClaimPolicy.replacement();
+}
+
 /** Rewrite operator claims in sender fields: to the named sender when unsigned, to `operator` when signed. */
 function withOperatorClaimFor(path: string, body: unknown, policy: UnsignedOperatorClaimPolicy, signed: boolean): unknown {
   if (!body || typeof body !== "object" || Array.isArray(body)) return body;

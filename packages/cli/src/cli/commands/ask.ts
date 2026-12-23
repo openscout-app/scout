@@ -3,6 +3,7 @@ export { renderAskCommandHelp };
 import { remoteReceipt, renderRemoteReceipt, saveRemoteTask } from "../../lib/core/a2a/receipts.ts";
 import { claimedSessionHarness, claimedSessionId } from "../../lib/core/broker/sender.js";
 import { resolveExplicitSessionId } from "../../mcp/providers-service.ts";
+import { resolveEffectiveDeliverRequesterId } from "@openscout/runtime/client";
 import { flightSessionTrace } from "@openscout/protocol";
 import { createHash, randomUUID } from "node:crypto";
 import { buildFlightLinks } from "./flight.ts";
@@ -534,6 +535,7 @@ export async function runAskWithOptions(
     workload: options.workload,
     sandbox: options.sandbox,
     outcomeUncertain,
+    explicitRequestId: Boolean(options.requestId?.trim()),
   });
   const askCommand: ScoutAskCommand = {
     requestId,
@@ -574,13 +576,26 @@ export async function runAskWithOptions(
       ...(options.aliasHost ? { nodeId: options.aliasHost } : {}),
     } : undefined,
   };
+  const effectiveBrokerUrl = deps.brokerUrl ?? resolveScoutBrokerUrl();
+  const deliverProbeBody = {
+    requestId,
+    caller: { actorId: senderId },
+    ...(askCommand.image ? { image: askCommand.image } : {}),
+    ...(askCommand.decisionImages?.length ? { decisionImages: askCommand.decisionImages } : {}),
+    ...(askCommand.task ? { task: askCommand.task } : {}),
+  };
+  const effectiveRequesterId = resolveEffectiveDeliverRequesterId(
+    effectiveBrokerUrl,
+    senderId,
+    deliverProbeBody,
+  );
   const reconcileReceipt = deps.reconcileRequestReceipt
-    ? () => deps.reconcileRequestReceipt!(requestId, senderId)
+    ? () => deps.reconcileRequestReceipt!(requestId, effectiveRequesterId)
     : deps.askHandler
       ? undefined
-      : () => recoverScoutAskRequestReceipt(deps.brokerUrl ?? resolveScoutBrokerUrl(), {
+      : () => recoverScoutAskRequestReceipt(effectiveBrokerUrl, {
           requestId,
-          requesterId: senderId,
+          requesterId: effectiveRequesterId,
         });
   const {
     receipt: rawReceipt,

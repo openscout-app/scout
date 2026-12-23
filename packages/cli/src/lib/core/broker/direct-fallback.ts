@@ -75,6 +75,8 @@ export interface DirectHarnessFallbackEligibilityInput {
   readonly sandbox?: SandboxRequest;
   readonly workspace?: ScoutAskWorkspace;
   readonly outcomeUncertain?: boolean;
+  /** Caller supplied an explicit idempotency key (`--request-id` / `requestId`). */
+  readonly explicitRequestId?: boolean;
 }
 
 export interface DirectHarnessFallbackPlan {
@@ -325,7 +327,7 @@ export function resolveDirectHarnessFallbackPlan(
   input: DirectHarnessFallbackEligibilityInput,
 ): DirectHarnessFallbackPlan | null {
   if (isDirectFallbackDisabled(input.noDirectFallback, input.env)) return null;
-  if (input.outcomeUncertain === true || isUncertainReceiptError(input.error)) return null;
+  if (input.outcomeUncertain === true || input.explicitRequestId === true || isUncertainReceiptError(input.error)) return null;
   if (hasUnenforceableDirectFallbackConstraints(input)) return null;
   const local = resolveLocalAskTarget(input);
   if (!local) return null;

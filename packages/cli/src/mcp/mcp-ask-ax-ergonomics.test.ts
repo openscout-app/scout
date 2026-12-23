@@ -1018,4 +1018,71 @@ describe("Part 4 & Part 5: Direct local harness fallback and explicit error orig
       await waitMcp.close();
     }
   });
+
+  test("definitive retry rejection is never overridden by receipt reconciliation, and explicit requestId retries refuse direct fallback", async () => {
+    const dir = makeTempDir();
+    const env = { OPENSCOUT_ALLOW_DIRECT_FALLBACK: "1", OPENSCOUT_CONTROL_HOME: join(dir, "control-home") };
+    let fallbackLaunches = 0;
+    const directFallbackRunner = async () => {
+      fallbackLaunches += 1;
+      return { stdout: "duplicate unbrokered run", stderr: "", exitCode: 0 };
+    };
+
+    // 1. Disconnect on attempt 1, then definitive 409 request_conflict on attempt 2:
+    // reconcileReceipt must NOT override the definitive rejection with an earlier receipt.
+    let attempts = 0;
+    let reconcileCalls = 0;
+    const { askRuntimeWithRetry } = await import("../lib/core/broker/ask-runtime-retry.ts");
+    const { ScoutBrokerHttpError } = await import("@openscout/runtime/client");
+    const conflictOutcome = await askRuntimeWithRetry({
+      ask: async () => {
+        attempts += 1;
+        if (attempts === 1) {
+          throw Object.assign(new Error("socket hang up"), { code: "ECONNRESET" });
+        }
+        throw new ScoutBrokerHttpError(409, "/v1/deliver", JSON.stringify({ error: "request_conflict" }), "request_conflict");
+      },
+      baseUrl: () => "http://127.0.0.1:43110",
+      canRetry: () => true,
+      reconcileReceipt: async () => {
+        reconcileCalls += 1;
+        return { ok: true, state: "queued", ids: { flightId: "flt-previous-different-body" } };
+      },
+      retry: { windowMs: 5_000, absentWindowMs: 5_000, sleep: async () => {} },
+    });
+    expect(attempts).toBe(2);
+    expect(reconcileCalls).toBe(0);
+    expect(conflictOutcome.receipt).toBeNull();
+    expect(conflictOutcome.outcomeUncertain).toBe(false);
+    expect(conflictOutcome.failure).toBeInstanceOf(ScoutBrokerHttpError);
+
+    // 2. Explicit --request-id / requestId retry when broker is offline (ECONNREFUSED)
+    // refuses direct fallback in both CLI and MCP so an accepted ask is never duplicated.
+    const offlineHandler = async () => {
+      throw Object.assign(new Error("connect ECONNREFUSED 127.0.0.1:43110"), { code: "ECONNREFUSED" });
+    };
+    const cliContext = { cwd: dir, env, stderr: () => {}, output: { writeValue: () => {}, writeText: () => {} } } as never;
+    const retryOpts = parseAskCommandOptions(
+      ["--project", dir, "--harness", "codex", "--request-id", "req-explicit-retry-1", "Do not duplicate"],
+      dir,
+    );
+    await expect(
+      runAskWithOptions(cliContext, retryOpts, { askHandler: offlineHandler, directFallbackRunner, runtimeRetry: noRetry }),
+    ).rejects.toThrow("ECONNREFUSED");
+
+    const { client, close } = await connectMcp(
+      { scoutAskHandler: offlineHandler, directFallbackRunner, runtimeRetry: noRetry },
+      { defaultCurrentDirectory: dir, env },
+    );
+    try {
+      const mcpRes = await client.callTool({
+        name: "ask",
+        arguments: { projectPath: dir, harness: "codex", requestId: "req-explicit-retry-2", body: "Do not duplicate" },
+      });
+      expect(mcpRes.isError).toBe(true);
+    } finally {
+      await close();
+    }
+    expect(fallbackLaunches).toBe(0);
+  });
 });

@@ -3,9 +3,10 @@ import type { ScoutCommandContext } from "../context.ts";
 import { defaultScoutContextDirectory } from "../context.ts";
 import { ScoutCliError } from "../errors.ts";
 import type { WorkRunSummary } from "@openscout/protocol";
-import { requestScoutBrokerJson, ScoutBrokerHttpError } from "@openscout/runtime/client";
+import { requestScoutBrokerJson, resolveEffectiveDeliverRequesterId, ScoutBrokerHttpError } from "@openscout/runtime/client";
 import { lookupScoutAskRequestReceipt } from "../../lib/core/broker/request-receipt.ts";
 import {
+  resolveHumanAskSenderName,
   resolveScoutBrokerUrl,
   resolveScoutSenderId,
   loadScoutInvocationSnapshot,
@@ -169,12 +170,28 @@ export async function runWaitCommand(
     }
 
     if (confirmedWorkRunMiss && resolution.candidates.length === 0) {
-      const requesterId = await resolveScoutSenderId(null, defaultScoutContextDirectory(context), context.env);
-      const receiptLookup = await lookupScoutAskRequestReceipt(brokerUrl, {
+      const cwd = defaultScoutContextDirectory(context);
+      const rawAskSenderId = await resolveScoutSenderId(
+        resolveHumanAskSenderName(null, context.env),
+        cwd,
+        context.env,
+      );
+      const primaryRequesterId = resolveEffectiveDeliverRequesterId(brokerUrl, rawAskSenderId);
+      const fallbackAgentSenderId = await resolveScoutSenderId(null, cwd, context.env);
+      const requesterCandidates = [...new Set([primaryRequesterId, fallbackAgentSenderId].filter(Boolean))];
+      let receiptLookup = await lookupScoutAskRequestReceipt(brokerUrl, {
         requestId: options.ref,
-        requesterId,
+        requesterId: requesterCandidates[0]!,
         operation: "deliver",
       });
+      for (const candidate of requesterCandidates.slice(1)) {
+        if (receiptLookup.state !== "absent") break;
+        receiptLookup = await lookupScoutAskRequestReceipt(brokerUrl, {
+          requestId: options.ref,
+          requesterId: candidate,
+          operation: "deliver",
+        });
+      }
       if (receiptLookup.state === "done") {
         const resolvedHandle = receiptLookup.invocationId ?? receiptLookup.flightId ?? receiptLookup.messageId;
         if (resolvedHandle) {

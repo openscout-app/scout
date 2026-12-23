@@ -114,7 +114,11 @@ export async function askRuntimeWithRetry(input: {
     trigger: unknown,
     attempts: number,
   ): Promise<AskRuntimeOutcome> => {
-    if (trigger && sawUncertainDisconnect && input.reconcileReceipt) {
+    // Only reconcile when the final outcome is still a transient transport
+    // failure after an uncertain disconnect. Never override a definitive
+    // rejection (for example, 409 request-id conflict or 400/403 refusal).
+    const finalUncertain = Boolean(trigger && sawUncertainDisconnect && isBrokerTransientFailure(trigger));
+    if (finalUncertain && input.reconcileReceipt) {
       const recovered = await input.reconcileReceipt().catch(() => null);
       if (recovered?.ok) {
         return { receipt: recovered, failure: null, trigger: null, attempts, outcomeUncertain: false };
@@ -125,7 +129,7 @@ export async function askRuntimeWithRetry(input: {
       failure,
       trigger,
       attempts,
-      outcomeUncertain: Boolean(trigger && sawUncertainDisconnect),
+      outcomeUncertain: finalUncertain,
     };
   };
 

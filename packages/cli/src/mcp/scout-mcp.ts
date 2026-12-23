@@ -20,7 +20,7 @@ import { claimedSessionHarness, claimedSessionId, directoryAgentSenderId, isOper
 import { createHash, randomUUID } from "node:crypto";
 import { CHECKPOINT_SHOW_MEDIA_TYPE, extractScoutSearchFilters, matchAndScoreSearchCandidate, normalizeScoutSearchScopes, normalizeScoutSearchTerms, parseRosterAddress, parseScoutSearchSinceMs, projectFlightBriefSummary, REPLY_POINTS_CAPABILITY, REPLY_POINT_LIMITS, REPLY_POINT_STANCES, resolveRuntimeProfileFromTo, SCOUT_ASSISTANT_WAKE_MODES, SCOUT_SEARCH_STATES, SCOUT_SEARCH_TRANSPORTS, sortScoutSearchResults, validateTaskAsk, validateTaskReply, WORK_PLAN_MODES, type AgentRosterTag, type ScoutSearchResultItem, type ScoutSearchScope, type ScoutSearchScopeStatus, type ScoutTaskReply, type WorkPlanSpec, type WorkRunSummary, type WorkStartResponse } from "@openscout/protocol";
 import { execSystemFile } from "@openscout/runtime/setup";
-import { isLoopbackProofOrigin, requestScoutBrokerJson, ScoutBrokerHttpError, type BrokerBriefPayload } from "@openscout/runtime/client";
+import { isLoopbackProofOrigin, requestScoutBrokerJson, resolveEffectiveDeliverRequesterId, ScoutBrokerHttpError, type BrokerBriefPayload } from "@openscout/runtime/client";
 import { resolveBrokerSocketPathForBaseUrl } from "@openscout/runtime/daemon";
 import { readTaskImage } from "../cli/task-image.ts";
 import { prepareDecision, readDecisionFile } from "../cli/decision-file.ts";
@@ -7537,6 +7537,7 @@ export function createScoutMcpServer(options: {
         sandbox: resolvedSandbox,
         workspace,
         outcomeUncertain,
+        explicitRequestId: Boolean(requestId?.trim()),
       });
       let transientFallbackTrigger: unknown = null;
       let outcomeUncertain = false;
@@ -7598,12 +7599,23 @@ export function createScoutMcpServer(options: {
             ...(aliasHost ? { nodeId: aliasHost } : {}),
           } : undefined,
         };
+        const effectiveRequesterId = resolveEffectiveDeliverRequesterId(
+          deps.resolveBrokerUrl(),
+          resolvedSenderId,
+          {
+            requestId: effectiveRequestId,
+            caller: { actorId: resolvedSenderId },
+            ...(taskImage ? { image: taskImage } : {}),
+            ...(taskDecision?.images.length ? { decisionImages: taskDecision.images } : {}),
+            ...(task ? { task } : {}),
+          },
+        );
         const reconcileReceipt = deps.reconcileRequestReceipt
-          ? () => deps.reconcileRequestReceipt!(effectiveRequestId, resolvedSenderId)
+          ? () => deps.reconcileRequestReceipt!(effectiveRequestId, effectiveRequesterId)
           : deps.scoutAskHandler === defaultScoutAskHandler
             ? () => recoverScoutAskRequestReceipt(deps.resolveBrokerUrl(), {
                 requestId: effectiveRequestId,
-                requesterId: resolvedSenderId,
+                requesterId: effectiveRequesterId,
               })
             : undefined;
         const outcome = await askRuntimeWithRetry({
