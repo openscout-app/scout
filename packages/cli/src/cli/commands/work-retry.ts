@@ -1,6 +1,6 @@
 import type { ScoutCommandContext } from "../context.ts";
 import { ScoutCliError } from "../errors.ts";
-import { retryScoutWorkItem } from "../../lib/core/broker/service.ts";
+import { retryScoutWorkItem } from "../../lib/core/broker/board.ts";
 
 export const WORK_RETRY_HELP = "Usage: scout work-retry <workId> [--attempt <number>]\n\nRetry the original ask in a fresh session, whatever the failure cause. Without --attempt the runtime uses the next attempt, or repeats the pending one after an uncertain receipt. Reuse the same attempt to recover its receipt.";
 

@@ -21,8 +21,8 @@ import { createHash } from "node:crypto";
 import { registerVercelBoardDispatcherTool, registerVercelBoardPlanTool } from "../vercel-board-plan.ts";
 import { registerBoardTools } from "../board-tools.ts";
 import * as z from "zod/v4";
+import { readScoutLabelCancelTargets } from "../../lib/core/broker/labels.ts";
 import {
-  readScoutLabelCancelTargets,
   moveScoutWorkItem,
   claimScoutWorkItem,
   planScoutWorkSwarm,
@@ -36,7 +36,7 @@ import {
   readScoutDerivedRecord,
   writeScoutDerivedRecord,
   readScoutDerivedPending,
-} from "../../lib/core/broker/service.ts";
+} from "../../lib/core/broker/board.ts";
 import type { ScoutAskReceipt } from "../../lib/core/broker/ask-types.ts";
 
 export function registerWorkAndLabelTools(ctx: McpServerContext): void {

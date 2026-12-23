@@ -1,7 +1,7 @@
 /** Scout's native board, swarm plans, task leases and checkpoints. Only the runtime writes work items. */
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import * as z from "zod/v4";
-import type { WorkCheckpointOutcome } from "../lib/core/broker/service.ts";
+import type { WorkCheckpointOutcome } from "../lib/core/broker/board.ts";
 import { boardReadInputSchema, SCOUT_BOARD_TOOL_META } from "./mcp-apps.ts";
 import {
   BOARD_FILTERS,

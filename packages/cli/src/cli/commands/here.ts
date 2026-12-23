@@ -23,12 +23,11 @@ import { findNearestProjectRoot } from "@openscout/runtime/setup";
 
 import {
   readScoutBrokerSnapshotResult,
-  resolveHerdrAgentName,
-  resolveScoutBrokerUrl,
-  resolveScoutSenderId,
   type ScoutBrokerSnapshot,
   type ScoutBrokerSnapshotResult,
-} from "../../lib/core/broker/service.ts";
+} from "../../lib/core/broker/transport.ts";
+import { resolveHerdrAgentName, resolveScoutSenderId } from "../../lib/core/broker/sender.ts";
+import { resolveScoutBrokerUrl } from "../../lib/core/broker/url.ts";
 import { currentSessionReturnAddress } from "../../lib/session-return-address.ts";
 import type { ScoutCommandContext } from "../context.ts";
 import { defaultScoutContextDirectory } from "../context.ts";

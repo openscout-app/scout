@@ -2,7 +2,7 @@ import { createTRPCClient, createWSClient, wsLink } from "@trpc/client";
 import { requestScoutBrokerJson, type BrokerRouter } from "@openscout/runtime/client";
 import type { TailEvent, TailEventKind } from "@openscout/runtime/harnesses";
 
-import { resolveScoutBrokerUrl } from "../broker/url.ts";
+import { resolveScoutBrokerUrl } from "./broker/url.ts";
 
 export type ScoutTailRecentOptions = {
   limit?: number;

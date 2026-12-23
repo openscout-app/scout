@@ -4,9 +4,9 @@ import { parseChannelCommandOptions } from "../options.ts";
 import {
   loadScoutMessages,
   markScoutConversationRead,
-  resolveScoutSenderId,
   scoutConversationIdForChannel,
-} from "../../lib/core/broker/service.ts";
+} from "../../lib/core/broker/messages.ts";
+import { resolveScoutSenderId } from "../../lib/core/broker/sender.ts";
 import { runScoutChannelServer } from "../../mcp/scout-channel.ts";
 import { resolveScoutChannelDirectory } from "../../mcp/scout-channel-identity.ts";
 import { renderScoutMessageList } from "../../lib/ui/terminal/broker.ts";

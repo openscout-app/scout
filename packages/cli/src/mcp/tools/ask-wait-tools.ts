@@ -72,15 +72,11 @@ import {
   resolveEffectiveAskRequesterId,
   resolveWaitReceiptRequesterCandidates,
 } from "../../lib/core/broker/request-receipt.ts";
-import {
-  reportFallbackRun,
-  isScoutFlightWaitTimeoutError,
-  ScoutFlightWaitError,
-  type ScoutFlightRecord,
-} from "../../lib/core/broker/service.ts";
+import { reportFallbackRun, type ScoutFlightRecord } from "../../lib/core/broker/transport.ts";
+import { isScoutFlightWaitTimeoutError, ScoutFlightWaitError } from "@openscout/runtime/client";
 import { skillClient, skillAskReceipt } from "../../lib/core/broker/skill-client.ts";
 import { SCOUT_FLIGHT_TAIL_TOOL_META } from "../mcp-apps.ts";
-import { resolveCliCrewRoleForAsk } from "../../lib/core/crew/service.ts";
+import { resolveCliCrewRoleForAsk } from "../../lib/core/crew.ts";
 import { resolve } from "node:path";
 import * as z from "zod/v4";
 import { scoutAskHandler as defaultScoutAskHandler } from "../../lib/core/broker/ask.ts";

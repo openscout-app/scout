@@ -34,7 +34,7 @@ import {
   ContextSpliceError,
 } from "../../lib/core/broker/context-splice.ts";
 import { isRemoteA2AUrl, runOutboundA2AAsk } from "../../lib/core/a2a/outbound.ts";
-import { resolveCliCrewRoleForAsk } from "../../lib/core/crew/service.ts";
+import { resolveCliCrewRoleForAsk } from "../../lib/core/crew.ts";
 import type {
   ScoutAskCommand,
   ScoutAskReceipt,
@@ -48,14 +48,12 @@ import {
 import {
   loadScoutFlight,
   parseScoutHarness,
-  resolveHumanAskSenderName,
-  resolveScoutBrokerUrl,
-  resolveScoutSenderId,
   type ScoutAskResult,
-  type ScoutFlightRecord,
   waitForScoutFlight,
-  reportFallbackRun,
 } from "../../lib/core/broker/service.ts";
+import { resolveHumanAskSenderName, resolveScoutSenderId } from "../../lib/core/broker/sender.ts";
+import { resolveScoutBrokerUrl } from "../../lib/core/broker/url.ts";
+import { type ScoutFlightRecord, reportFallbackRun } from "../../lib/core/broker/transport.ts";
 
 const HELP_FLAGS = new Set(["--help", "-h"]);
 const DEFAULT_ASK_DISPATCH_SETTLE_MS = 4_000;

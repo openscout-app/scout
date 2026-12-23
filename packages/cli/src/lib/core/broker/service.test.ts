@@ -30,39 +30,49 @@ import {
   askScoutAgentById,
   askScoutQuestion,
   askScoutSessionById,
-  buildScoutLabelBrief,
-  selectScoutLabelCancelTargets,
-  buildScoutLabelFeed,
   deliverScoutAsk,
-  describeScoutChannelRead,
   replyToScoutMessage,
   isReusableBrokerRegisteredTargetAgent,
   listScoutAgents,
-  loadScoutBrokerContext,
-  loadScoutBrokerContextResult,
   loadScoutFlight,
-  markScoutConversationRead,
   parseScoutHarness,
   parseScoutLocalHarness,
-  readScoutCapabilityMatrix,
-  readScoutBrokerHealth,
-  resolveScoutBrokerUrl,
-  resolveHumanAskSenderName,
-  resolveScoutMatchParticipantId,
-  resolveScoutSenderId,
   scoutBrokerAgentRegistrationFromConfig,
-  scoutConversationIdForChannel,
   sendScoutDirectMessage,
   sendScoutMessage,
   sendScoutMessageToAgentIds,
-  updateScoutWorkItem,
-  ScoutFlightWaitError,
-  ScoutWorkClaimConflictError,
-  ScoutWorkUpdateConflictError,
   waitForScoutFlight,
-  watchScoutMessages,
   replyToScoutTask,
 } from "./service.ts";
+import {
+  buildScoutLabelBrief,
+  selectScoutLabelCancelTargets,
+  buildScoutLabelFeed,
+} from "./labels.ts";
+import {
+  describeScoutChannelRead,
+  markScoutConversationRead,
+  scoutConversationIdForChannel,
+  watchScoutMessages,
+} from "./messages.ts";
+import {
+  loadScoutBrokerContext,
+  loadScoutBrokerContextResult,
+  readScoutCapabilityMatrix,
+  readScoutBrokerHealth,
+} from "./transport.ts";
+import { resolveScoutBrokerUrl } from "./url.ts";
+import {
+  resolveHumanAskSenderName,
+  resolveScoutMatchParticipantId,
+  resolveScoutSenderId,
+} from "./sender.ts";
+import {
+  updateScoutWorkItem,
+  ScoutWorkClaimConflictError,
+  ScoutWorkUpdateConflictError,
+} from "./board.ts";
+import { ScoutFlightWaitError } from "@openscout/runtime/client";
 import { scoutAskHandler } from "./ask.ts";
 import { runAskCommand } from "../../../cli/commands/ask.ts";
 import { createScoutCommandContext } from "../../../cli/context.ts";

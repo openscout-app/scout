@@ -34,7 +34,7 @@ import {
   type RuntimeActorIdentity,
   type RuntimeRegistrySnapshot,
 } from "@openscout/runtime/routing";
-import type { ScoutFlightRecord } from "./service.ts";
+import type { ScoutFlightRecord } from "./transport.ts";
 
 export type SpineBrokerContextScope = "directory" | "identity" | "agents" | "conversations";
 

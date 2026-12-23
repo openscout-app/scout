@@ -11,7 +11,7 @@ import {
   type LoadedCrewState,
 } from "@openscout/runtime/crew";
 
-import { loadScoutMeshOverview, type ScoutMeshOverview } from "../mesh/overview.ts";
+import { loadScoutMeshOverview, type ScoutMeshOverview } from "./mesh/overview.ts";
 
 export function createCliCrewReachabilityChecker(options: {
   env?: NodeJS.ProcessEnv;

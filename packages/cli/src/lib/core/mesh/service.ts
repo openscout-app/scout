@@ -22,10 +22,10 @@ import {
 import {
   readScoutBrokerHealth,
   loadScoutBrokerContext,
-  resolveScoutBrokerUrl,
   type ScoutBrokerHealthState,
   type ScoutBrokerNodeRecord,
-} from "../broker/service.ts";
+} from "../broker/transport.ts";
+import { resolveScoutBrokerUrl } from "../broker/url.ts";
 import {
   createCliSpineClient,
   loadSpineScopedContext,

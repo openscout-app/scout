@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "description": "Shrink-only boundary ratchet for packages/cli/src (workspace escapes, layer inversions, sibling command edges, hot-path O(N) scans, cold-start heavy imports, command process.exit, bare service.ts files, uncurated @openscout/runtime imports, and broker/service.ts value fan-in). Counts may only decrease toward 0.",
-  "totalHits": 294,
+  "totalHits": 273,
   "rules": {
     "workspace_escape": {
       "packages/cli/src/cli/doctor-checks.ts": 2,
@@ -66,13 +66,9 @@
     },
     "bare_service_file": {
       "packages/cli/src/cli/commands/service.ts": 1,
-      "packages/cli/src/lib/core/agents/service.ts": 1,
       "packages/cli/src/lib/core/broker/service.ts": 1,
-      "packages/cli/src/lib/core/crew/service.ts": 1,
-      "packages/cli/src/lib/core/machines/service.ts": 1,
       "packages/cli/src/lib/core/mesh/service.ts": 1,
-      "packages/cli/src/lib/core/setup/service.ts": 1,
-      "packages/cli/src/lib/core/tail/service.ts": 1
+      "packages/cli/src/lib/core/setup/service.ts": 1
     },
     "uncurated_runtime_import": {
       "packages/cli/src/cli/codex-capability-report.ts": 1,
@@ -151,7 +147,7 @@
       "packages/cli/src/lib/core/broker/sender.ts": 1,
       "packages/cli/src/lib/core/broker/spine-client.ts": 1,
       "packages/cli/src/lib/core/broker/url.ts": 1,
-      "packages/cli/src/lib/core/crew/service.ts": 1,
+      "packages/cli/src/lib/core/crew.ts": 1,
       "packages/cli/src/lib/core/mesh/access.ts": 1,
       "packages/cli/src/lib/core/mesh/check.ts": 1,
       "packages/cli/src/lib/core/mesh/enroll-pending.ts": 1,
@@ -194,38 +190,21 @@
     "broker_service_importer": {
       "packages/cli/src/cli/commands/ask.ts": 1,
       "packages/cli/src/cli/commands/card.ts": 1,
-      "packages/cli/src/cli/commands/channel.ts": 1,
-      "packages/cli/src/cli/commands/checkpoint.ts": 1,
       "packages/cli/src/cli/commands/flight.ts": 1,
-      "packages/cli/src/cli/commands/here.ts": 1,
-      "packages/cli/src/cli/commands/inbox.ts": 1,
-      "packages/cli/src/cli/commands/label.ts": 1,
-      "packages/cli/src/cli/commands/latest.ts": 1,
       "packages/cli/src/cli/commands/match.ts": 1,
       "packages/cli/src/cli/commands/reply.ts": 1,
-      "packages/cli/src/cli/commands/server.ts": 1,
       "packages/cli/src/cli/commands/session.ts": 1,
-      "packages/cli/src/cli/commands/status.ts": 1,
       "packages/cli/src/cli/commands/up.ts": 1,
       "packages/cli/src/cli/commands/wait.ts": 1,
-      "packages/cli/src/cli/commands/watch.ts": 1,
       "packages/cli/src/cli/commands/who.ts": 1,
-      "packages/cli/src/cli/commands/work-retry.ts": 1,
       "packages/cli/src/cli/interpret.ts": 1,
-      "packages/cli/src/lib/core/agents/service.ts": 1,
-      "packages/cli/src/lib/core/broker/ask-inline.ts": 1,
+      "packages/cli/src/lib/core/agents.ts": 1,
       "packages/cli/src/lib/core/broker/ask.ts": 1,
-      "packages/cli/src/lib/core/mesh/service.ts": 1,
-      "packages/cli/src/lib/core/setup/service.ts": 1,
       "packages/cli/src/mcp/agent-directory.ts": 1,
       "packages/cli/src/mcp/apps/register-mcp-apps.ts": 1,
       "packages/cli/src/mcp/default-dependencies.ts": 1,
-      "packages/cli/src/mcp/schemas.ts": 1,
       "packages/cli/src/mcp/scout-channel.ts": 1,
-      "packages/cli/src/mcp/scout-mcp.ts": 1,
-      "packages/cli/src/mcp/tools/ask-wait-tools.ts": 1,
-      "packages/cli/src/mcp/tools/identity-messages-tools.ts": 1,
-      "packages/cli/src/mcp/tools/work-label-tools.ts": 1
+      "packages/cli/src/mcp/scout-mcp.ts": 1
     }
   }
 }

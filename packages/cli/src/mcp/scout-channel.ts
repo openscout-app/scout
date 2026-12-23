@@ -9,13 +9,12 @@ import {
 } from "@modelcontextprotocol/sdk/types.js";
 import * as z from "zod/v4";
 
+import { loadScoutBrokerContext, type ScoutBrokerContext } from "../lib/core/broker/transport.ts";
 import {
-  loadScoutBrokerContext,
   replyToScoutMessage,
   sendScoutMessage,
   sendScoutMessageToAgentIds,
   askScoutAgentById,
-  type ScoutBrokerContext,
 } from "../lib/core/broker/service.ts";
 import { resolveBrokerRequestSocketPath } from "../lib/core/broker/request.ts";
 import { resolveScoutSenderId } from "../lib/core/broker/sender.ts";

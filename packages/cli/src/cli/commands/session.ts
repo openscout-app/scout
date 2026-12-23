@@ -48,10 +48,9 @@ import {
   attachScoutManagedLocalSession,
   ensureScoutCodexChatWork,
   interruptScoutSession,
-  loadScoutLiveSessionContext,
-  readScoutBrokerSnapshotResult,
   steerScoutSession,
 } from "../../lib/core/broker/service.ts";
+import { loadScoutLiveSessionContext, readScoutBrokerSnapshotResult } from "../../lib/core/broker/transport.ts";
 import { isConfirmedBrokerAbsentError, requestBrokerJson } from "../../lib/core/broker/request.ts";
 import { resolveScoutSenderId } from "../../lib/core/broker/sender.ts";
 import { resolveScoutBrokerUrl } from "../../lib/core/broker/url.ts";
