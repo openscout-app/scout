@@ -1325,14 +1325,14 @@ function instanceConfigPorts(openscoutHome: string): { broker?: number; web?: nu
  */
 export function applyOpenScoutInstanceEnvironment(
   env: Env = process.env,
-  options: Omit<OpenScoutInstanceLayoutOptions, "env"> = {},
+  options: Omit<OpenScoutInstanceLayoutOptions, "env"> & { readOnly?: boolean } = {},
 ): ApplyOpenScoutInstanceResult {
   const name = options.name !== undefined
     ? normalizeOpenScoutInstanceName(options.name)
     : resolveOpenScoutInstanceName(env);
   const home = options.home ?? homedir();
   // Claim before deriving, so exported ports come from the recorded claim.
-  if (!isProdOpenScoutInstance(name)) claimOpenScoutInstance(name, env, home);
+  if (!options.readOnly && !isProdOpenScoutInstance(name)) claimOpenScoutInstance(name, env, home);
   const layout = deriveOpenScoutInstanceLayout({ ...options, env, name });
   const applied: string[] = [];
   const meshFenced: string[] = [];

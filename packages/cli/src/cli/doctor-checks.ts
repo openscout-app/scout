@@ -1,3 +1,6 @@
+import { ALL_AUTO_MCP_HOSTS } from "./commands/host-setup.ts";
+import { resolveHostPath, type ScoutMcpInstallHost } from "./commands/mcp-install.ts";
+import { directScoutServers, inspectScoutPlugins } from "./mcp-install-wiring.ts";
 import { inspectMeshBridgeCredentialConfig, inspectNodeIdentity, type NodeIdentityInspection } from "@openscout/runtime/mesh";
 import { resolveMeshRendezvousPublishConfig } from "@openscout/runtime";
 import { resolveOpenScoutSupportPaths } from "@openscout/runtime/config";
@@ -34,10 +37,11 @@ export function doctorBunReport(version = process.versions.bun) {
     supported: supportedBunVersion(version), upgrade: "bun upgrade" };
 }
 
-export const DOCTOR_CHECK_NAMES = ["broker", "store", "native", "runtimes", "mesh-bridge", "mesh-identity", "shared-mcp", "probes", "post-quantum", "host"] as const;
+export const DOCTOR_CHECK_NAMES = ["broker", "store", "native", "runtimes", "mesh-bridge", "mesh-identity", "shared-mcp", "probes", "post-quantum", "host", "wired"] as const;
 export type DoctorCheckName = typeof DOCTOR_CHECK_NAMES[number];
 export type DoctorCheck = {
   name: DoctorCheckName;
+  harnesses?: HarnessWiring[];
   state: "working" | "impaired" | "inconclusive";
   detail: string;
   next?: string;
@@ -351,8 +355,44 @@ export function doctorHostCheck(inventory: HostInventory): DoctorCheck {
 }
 
 /** Internal read-only worker. Never routes through startup maintenance. */
+type HarnessWiring = {
+  host: ScoutMcpInstallHost;
+  status: "plugin" | "mcp" | "duplicate" | "missing" | "invalid" | "legacy";
+  next?: string;
+};
+
+export function doctorWiredCheck(env: NodeJS.ProcessEnv, resolve = resolveHostPath): DoctorCheck {
+  const harnesses: HarnessWiring[] = [];
+  for (const host of ALL_AUTO_MCP_HOSTS) {
+    const path = resolve(host, env);
+    const plugin = inspectScoutPlugins(host, env);
+    if (!path && !plugin.installed) continue;
+    try {
+      const direct = path ? directScoutServers(host, path, env) : 0;
+      if (plugin.providers + direct > 1) {
+        harnesses.push({ host, status: "duplicate", next: plugin.advice || "Keep only one Scout MCP registration." });
+      } else if (plugin.legacy) {
+        harnesses.push({ host, status: "legacy", next: plugin.advice });
+      } else if (plugin.providers || direct) {
+        harnesses.push({ host, status: plugin.providers ? "plugin" : "mcp" });
+      } else {
+        harnesses.push({ host, status: "missing", next: `scout setup ${host}` });
+      }
+    } catch {
+      harnesses.push({ host, status: "invalid", next: `Check ${host} MCP configuration syntax.` });
+    }
+  }
+  // Connecting a detected host is optional. Only broken registrations impair readiness.
+  const failed = harnesses.find(item => item.status === "duplicate" || item.status === "legacy" || item.status === "invalid");
+  const connected = harnesses.filter(item => item.status === "plugin" || item.status === "mcp").length;
+  return { name: "wired", harnesses, state: failed ? "impaired" : "working",
+    detail: `${connected} of ${harnesses.length} detected MCP hosts wired.`,
+    ...(failed ? { next: failed.next } : {}) };
+}
+
 export async function collectDoctorCheck(name: DoctorCheckName, context: ScoutCommandContext): Promise<DoctorCheck> {
   switch (name) {
+    case "wired": return doctorWiredCheck(context.env);
     case "store": {
       return doctorStoreCheck({ env: context.env });
     }
@@ -491,6 +531,10 @@ export async function runDoctorCheck(
 
 export function renderDoctorCheck(check: DoctorCheck): string {
   const head = `${check.state === "working" ? "OK" : check.state === "impaired" ? "FAIL" : "?"} ${check.name}: ${brief(check.detail)}`;
+  if (check.harnesses) {
+    return [head, ...check.harnesses.map(item =>
+      `  ${item.host}: ${item.status}${item.next ? " - " + item.next : ""}`)].join("\n");
+  }
   if (check.state !== "working" && check.next) {
     return `${head}\n  → ${brief(check.next)}`;
   }

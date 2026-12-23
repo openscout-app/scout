@@ -295,6 +295,7 @@ export const DOCTOR_HELP = [
     "       scout doctor --capabilities [--context-root <path>] [--json]",
     "--capabilities  Inspect restricted Codex launches (native tools and MCP configuration).",
     "", "Bun CLI:", "Default: concise checks as they finish, with a 6-second deadline per check.",
+    "The wired check lists detected MCP hosts, missing registrations and duplicate plugin wiring.",
     "FAIL means observed impairment; ? means inconclusive, not confirmed failure.",
     "Exit codes: 0 ready, 1 impaired, 2 inconclusive.",
     "--detail  Full core report, including project inventory and internal paths.",
@@ -336,7 +337,7 @@ export const SETUP_SUBCOMMANDS = [
 
 export const SETUP_HELP = [
   "Usage:",
-  "  scout setup [--source-root <path>] [--default-harness <name>] [--context-root <path>] [--no-mcp] [--json]",
+  "  scout setup [--source-root <path>] [--default-harness <name>] [--context-root <path>] [--no-mcp] [--dry-run] [--json]",
   "  scout setup <host> [--plugin] [--shared] [--no-hooks] [--force] [--dry-run] [--json]",
   "  scout setup agents-md [--dry-run | --remove]",
   "  scout setup permissions [--server <name>]",
@@ -344,6 +345,7 @@ export const SETUP_HELP = [
   "",
   "Configure project discovery, install bundled skills (scout, scout-computer, scout-skills),",
   "register Scout MCP for detected hosts (skip with --no-mcp), and start the local broker.",
+  "Use --dry-run with Bun to preview setup writes and skips without changing the host.",
   "Private app readiness is not required. Repeat --source-root to add workspace roots.",
   "",
   "Host quick setup (<host>):",
@@ -506,6 +508,8 @@ export function preflightLifecycle(argv, currentDirectory = process.cwd(), { run
   if (appInstallVerb) return null;
   if (isDesktop) parseAppCommand(args);
   else if (command === "up") parseUpCommandOptions(args);
-  else parseSetupCommandOptions(args, currentDirectory);
+  else if (parseSetupCommandOptions(args, currentDirectory).dryRun && runtimeHost === "node") {
+    throw new Error("Setup preview requires Bun. Run scout setup --dry-run with Bun.");
+  }
   return null;
 }

@@ -109,9 +109,7 @@ describe("streamed doctor fixture", () => {
     const mainModule = fileURLToPath(new URL("./main.ts", import.meta.url));
     await writeFile(fixture, `import { mock } from "bun:test";
       import * as actual from ${JSON.stringify(checksModule)};
-      const runCheck = actual.runDoctorCheck;
       mock.module(${JSON.stringify(checksModule)}, () => ({ ...actual,
-        runDoctorCheck: (name, input) => runCheck(name, { ...input, timeoutMs: 2500 }),
         collectDoctorCheck: async name => {
           if (name === "native") return new Promise(() => setInterval(() => {}, 1000));
           return {name, state: name === "probes" ? "impaired" : "working",
@@ -130,11 +128,11 @@ describe("streamed doctor fixture", () => {
     expect({ stderr, code }).toEqual({ stderr: "", code: 1 });
     expect(stdout).toContain("OK broker: Check completed.");
     expect(stdout).toContain("FAIL probes: Probe observation failed.\n  → scout doctor --detail");
-    expect(stdout).toContain("? native: No result within 2.5s");
+    expect(stdout).toContain("? native: No result within 6s");
     expect(stdout.indexOf("OK broker:")).toBeLessThan(stdout.indexOf("? native:"));
-    expect(stdout).toContain("8 working, 1 impaired, 1 inconclusive");
+    expect(stdout).toContain("9 working, 1 impaired, 1 inconclusive");
     expect(stdout).toContain("Next: scout doctor --detail");
-    expect(stdout.split("\n").length).toBeLessThan(24);
+    expect(stdout.trimEnd().split("\n").length).toBeLessThan(24);
     expect(stdout).not.toContain("Discovering projects");
   }, 15_000);
 });

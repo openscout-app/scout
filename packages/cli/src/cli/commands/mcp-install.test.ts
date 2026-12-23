@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { afterAll, describe, expect, test } from "bun:test";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -13,6 +13,11 @@ import {
   waitForSharedMcpServer,
   parseMcpInstallCommandOptions,
 } from "./mcp-install.ts";
+
+// Never infer installed plugins or profiles from the test runner's login.
+const cleanHome = mkdtempSync(join(tmpdir(), "scout-mcp-clean-"));
+const cleanEnv = { HOME: cleanHome };
+afterAll(() => rmSync(cleanHome, { recursive: true, force: true }));
 
 const SHARED_URL = "http://127.0.0.1:43115/mcp";
 type Call = { command: string; args: string[] };
@@ -32,7 +37,7 @@ describe("shared Scout MCP install", () => {
   test("points Codex and Claude Code at the shared URL, replacing their entries, and leaves Zed alone", () => {
     const calls: Call[] = [];
     const outcomes = installScoutMcpForHosts({
-      env: process.env,
+      env: cleanEnv,
       hosts: ["codex", "claude", "zed"],
       force: false,
       dryRun: false,
@@ -57,7 +62,7 @@ describe("shared Scout MCP install", () => {
     const calls: string[][] = [];
     let listing = "scout-alt stdio /somewhere";
     const install = (force = false, dryRun = false) => installScoutMcpForHosts({
-      env: {}, hosts: ["antigravity"], force, dryRun,
+      env: cleanEnv, hosts: ["antigravity"], force, dryRun,
       resolveHostPath: () => "agy",
       resolveLaunchCommand: () => ({ command: "/bin/scout", args: ["mcp"] }),
       run: (_command, args) => {
@@ -66,7 +71,7 @@ describe("shared Scout MCP install", () => {
       },
     })[0]?.status;
     expect(install(false, true)).toBe("installed");
-    expect(calls).toEqual([["mcp", "list"]]);
+    expect(calls).toEqual([]);
     expect(install()).toBe("installed");
     expect(calls.at(-1)).toEqual(["mcp", "add", "--type", "stdio", "scout", "/bin/scout", "mcp", "--profile", "lean"]);
     listing = "scout   stdio   /custom/scout";
@@ -79,7 +84,7 @@ describe("shared Scout MCP install", () => {
   test("adds without removing when a host has no scout entry", () => {
     const calls: Call[] = [];
     installScoutMcpForHosts({
-      env: process.env, hosts: ["codex"], force: false, dryRun: false, sharedUrl: SHARED_URL,
+      env: cleanEnv, hosts: ["codex"], force: false, dryRun: false, sharedUrl: SHARED_URL,
       resolveHostPath: () => "/tmp/codex", resolveLaunchCommand: noStdio, run: recordingRunner(calls, 1),
     });
     expect(calls.map((call) => call.args[1])).toEqual(["get", "add"]);
@@ -87,7 +92,7 @@ describe("shared Scout MCP install", () => {
 
   function sharedInput(supportDirectory: string, calls: Call[], overrides: Partial<Parameters<typeof enableSharedScoutMcp>[0]> = {}) {
     return {
-      env: process.env,
+      env: cleanEnv,
       hosts: ["codex", "claude"] as Array<"codex" | "claude">,
       dryRun: false,
       supportDirectory,
@@ -179,7 +184,7 @@ describe("shared Scout MCP install", () => {
     }));
     expect(readSharedMcpOptIn(dir)).toBeNull();
     expect(existsSync(join(dir, "shared-mcp.json"))).toBe(false);
-    expect(calls.every((call) => call.args[1] === "get")).toBe(true);
+    expect(calls).toEqual([]);
     expect(lines[0]).toContain("profile: lean");
     expect(lines).toContain(`[codex] Would run: /tmp/codex mcp add scout --url ${SHARED_URL}`);
   });
@@ -277,7 +282,7 @@ describe("installScoutMcpForHosts", () => {
   test("reports already-installed hosts without changing them", () => {
     const calls: Array<{ command: string; args: string[] }> = [];
     const outcomes = installScoutMcpForHosts({
-      env: process.env,
+      env: cleanEnv,
       hosts: ["codex", "claude"],
       force: false,
       dryRun: false,
@@ -318,7 +323,7 @@ describe("installScoutMcpForHosts", () => {
       { status: 0, stdout: "", stderr: "" },
     ];
     const outcomes = installScoutMcpForHosts({
-      env: process.env,
+      env: cleanEnv,
       ...parseMcpInstallCommandOptions(["--host", "codex", "--force"], { OPENSCOUT_MCP_PROFILE: "full" }),
       resolveHostPath: () => "/tmp/codex",
       resolveLaunchCommand: () => ({
@@ -348,7 +353,7 @@ describe("installScoutMcpForHosts", () => {
   test("supports dry-run installs", () => {
     const calls: Array<{ command: string; args: string[] }> = [];
     const outcomes = installScoutMcpForHosts({
-      env: process.env,
+      env: cleanEnv,
       ...parseMcpInstallCommandOptions(["--host", "claude", "--dry-run", "--profile=git,chat"], {}),
       resolveHostPath: () => "/tmp/claude",
       resolveLaunchCommand: () => ({
@@ -368,9 +373,7 @@ describe("installScoutMcpForHosts", () => {
         detail: "Would run: /tmp/claude mcp add --scope user scout -- /tmp/scout mcp --profile chat,git",
       },
     ]);
-    expect(calls).toEqual([
-      { command: "/tmp/claude", args: ["mcp", "get", "scout"] },
-    ]);
+    expect(calls).toEqual([]);
   });
 });
 
@@ -385,7 +388,7 @@ describe("installScoutMcpForHosts for Zed", () => {
 
   function installZed(settingsPath: string | null, options: { force?: boolean; dryRun?: boolean } = {}) {
     const [outcome] = installScoutMcpForHosts({
-      env: process.env,
+      env: cleanEnv,
       hosts: ["zed"],
       force: options.force ?? false,
       dryRun: options.dryRun ?? false,
@@ -494,7 +497,7 @@ describe("installScoutMcpForHosts for Claude Desktop, T3 Code, Cursor, OpenCode,
     writeFileSync(t3Path, JSON.stringify({ providerInstances: { claudeAgent: { enabled: true } } }, null, 2));
 
     const outcomes = installScoutMcpForHosts({
-      env: process.env,
+      env: cleanEnv,
       hosts: ["t3", "claude-desktop"],
       force: false,
       dryRun: false,
@@ -518,7 +521,7 @@ describe("installScoutMcpForHosts for Claude Desktop, T3 Code, Cursor, OpenCode,
 
     // Re-running without changes is idempotent
     const second = installScoutMcpForHosts({
-      env: process.env,
+      env: cleanEnv,
       hosts: ["t3", "claude-desktop"],
       force: false,
       dryRun: false,
@@ -548,7 +551,7 @@ describe("installScoutMcpForHosts for Claude Desktop, T3 Code, Cursor, OpenCode,
     );
 
     const outcomes = installScoutMcpForHosts({
-      env: process.env,
+      env: cleanEnv,
       hosts: ["opencode", "hermes"],
       force: false,
       dryRun: false,
@@ -575,7 +578,7 @@ describe("installScoutMcpForHosts for Claude Desktop, T3 Code, Cursor, OpenCode,
 
     // Re-running is idempotent, and conflicting entry requires --force
     const repeat = installScoutMcpForHosts({
-      env: process.env,
+      env: cleanEnv,
       hosts: ["hermes"],
       force: false,
       dryRun: false,
@@ -586,7 +589,7 @@ describe("installScoutMcpForHosts for Claude Desktop, T3 Code, Cursor, OpenCode,
     expect(repeat[0]?.status).toBe("already_installed");
 
     const conflict = installScoutMcpForHosts({
-      env: process.env,
+      env: cleanEnv,
       hosts: ["hermes"],
       force: false,
       dryRun: false,
@@ -597,7 +600,7 @@ describe("installScoutMcpForHosts for Claude Desktop, T3 Code, Cursor, OpenCode,
     expect(conflict[0]?.status).toBe("skipped");
 
     const forced = installScoutMcpForHosts({
-      env: process.env,
+      env: cleanEnv,
       hosts: ["hermes"],
       force: true,
       dryRun: false,
@@ -612,7 +615,7 @@ describe("installScoutMcpForHosts for Claude Desktop, T3 Code, Cursor, OpenCode,
   test("adds native tasks to fresh Codex stdio installs only while preserving legacy shared opt-in profiles", async () => {
     const calls: Call[] = [];
     const outcomes = installScoutMcpForHosts({
-      env: {},
+      env: cleanEnv,
       hosts: ["codex", "claude"],
       force: false,
       dryRun: false,
@@ -634,7 +637,7 @@ describe("installScoutMcpForHosts for Claude Desktop, T3 Code, Cursor, OpenCode,
     const legacyDir = mkdtempSync(join(tmpdir(), "scout-legacy-shared-"));
     writeSharedMcpOptIn(legacyDir, 43115, 1);
     const legacyLines = await enableSharedScoutMcp({
-      env: {},
+      env: cleanEnv,
       hosts: ["codex"],
       dryRun: true,
       supportDirectory: legacyDir,
@@ -652,7 +655,7 @@ describe("installScoutMcpForHosts for Claude Desktop, T3 Code, Cursor, OpenCode,
     const envT3Path = join(envDir, "t3.json");
     const envCalls: Call[] = [];
     const envOutcomes = installScoutMcpForHosts({
-      env: { OPENSCOUT_MCP_PROFILE: "full" },
+      env: { ...cleanEnv, OPENSCOUT_MCP_PROFILE: "full" },
       hosts: ["codex", "claude", "opencode", "t3"],
       force: false,
       dryRun: false,
@@ -674,7 +677,7 @@ describe("installScoutMcpForHosts for Claude Desktop, T3 Code, Cursor, OpenCode,
 
     const envSharedDir = mkdtempSync(join(tmpdir(), "scout-env-shared-"));
     const envSharedLines = await enableSharedScoutMcp({
-      env: { OPENSCOUT_MCP_PROFILE: "full" },
+      env: { ...cleanEnv, OPENSCOUT_MCP_PROFILE: "full" },
       hosts: ["codex"],
       dryRun: true,
       supportDirectory: envSharedDir,
@@ -688,7 +691,7 @@ describe("installScoutMcpForHosts for Claude Desktop, T3 Code, Cursor, OpenCode,
     // Explicit --profile overrides an invalid OPENSCOUT_MCP_PROFILE in --shared mode without throwing.
     const overrideSharedDir = mkdtempSync(join(tmpdir(), "scout-override-shared-"));
     const overrideSharedLines = await enableSharedScoutMcp({
-      env: { OPENSCOUT_MCP_PROFILE: "invalid" },
+      env: { ...cleanEnv, OPENSCOUT_MCP_PROFILE: "invalid" },
       profile: resolveLocalMcpProfile("full"),
       hosts: ["codex"],
       dryRun: true,

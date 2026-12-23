@@ -1,3 +1,4 @@
+import { directScoutServers, pluginMcpOutcome } from "../mcp-install-wiring.ts";
 import { spawnSync } from "node:child_process";
 import { accessSync, constants, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
@@ -104,7 +105,7 @@ type CommandRunner = (
 type HostInstallOutcome =
   | {
       host: ScoutMcpInstallHost;
-      status: "installed" | "already_installed";
+      status: "installed" | "already_installed" | "already_provided_by_plugin";
       detail: string;
     }
   | {
@@ -218,7 +219,7 @@ function resolveHermesConfigPath(env: NodeJS.ProcessEnv): string | null {
 }
 
 /** The host's executable, or for config-file hosts its user config path. */
-function resolveHostPath(
+export function resolveHostPath(
   host: ScoutMcpInstallHost,
   env: NodeJS.ProcessEnv,
 ): string | null {
@@ -397,8 +398,8 @@ function installThroughHostCli(input: {
   run: CommandRunner;
 }): HostInstallOutcome {
   const { label, remove, add } = CLI_HOSTS[input.host];
-  const existing = input.run(input.executablePath, ["mcp", "get", "scout"]);
-  if (!commandFailed(existing) && !input.force) {
+  const existing = !input.dryRun && !commandFailed(input.run(input.executablePath, ["mcp", "get", "scout"]));
+  if (existing && !input.force) {
     return {
       host: input.host,
       status: "already_installed",
@@ -415,7 +416,7 @@ function installThroughHostCli(input: {
     };
   }
 
-  if (!commandFailed(existing) && input.force) {
+  if (existing && input.force) {
     const removed = input.run(input.executablePath, remove);
     if (commandFailed(removed)) {
       return {
@@ -695,6 +696,8 @@ export function installScoutMcpForHosts(input: {
     if (sharedUrl && (host === "antigravity" || host === "zed" || isConfigFileHost)) {
       return { host, status: "skipped", detail: `Skipped ${host}: it keeps its own Scout MCP server.` };
     }
+    const plugin = pluginMcpOutcome(host, input.env);
+    if (plugin) return plugin;
     const executablePath = resolvePath(host, input.env);
     if (!executablePath) {
       return {
@@ -707,13 +710,24 @@ export function installScoutMcpForHosts(input: {
             : `Skipped ${host}: executable not found.`,
       };
     }
-    if (host === "antigravity") {
-      const listed = run(executablePath, ["mcp", "list"]);
-      if (commandFailed(listed)) {
-        return { host, status: "failed", detail: "Antigravity could not list its MCP servers." };
+    if (!input.force && !sharedUrl && !isConfigFileHost && host !== "zed") {
+      try {
+        if (directScoutServers(host, executablePath, input.env)) {
+          return { host, status: "already_installed", detail: "Scout MCP is already configured." };
+        }
+      } catch {
+        return { host, status: "failed", detail: "Cannot read the host MCP configuration." };
       }
-      if (!input.force && /^\s*scout\s+(?:stdio|http)\b/m.test(listed.stdout)) {
-        return { host, status: "already_installed", detail: `Antigravity already has a scout MCP entry.${explicitProfileName ? " Rerun with --force to set its profile." : ""}` };
+    }
+    if (host === "antigravity") {
+      if (!input.dryRun) {
+        const listed = run(executablePath, ["mcp", "list"]);
+        if (commandFailed(listed)) {
+          return { host, status: "failed", detail: "Antigravity could not list its MCP servers." };
+        }
+        if (!input.force && /^\s*scout\s+(?:stdio|http)\b/m.test(listed.stdout)) {
+          return { host, status: "already_installed", detail: `Antigravity already has a scout MCP entry.${explicitProfileName ? " Rerun with --force to set its profile." : ""}` };
+        }
       }
       const launch = stdioLaunch(host);
       const args = ["mcp", "add", "--type", "stdio", "scout", launch.command, ...launch.args];
@@ -766,6 +780,11 @@ export async function waitForSharedMcpServer(port: number, profile: string, time
     if (Date.now() >= deadline) return false;
     await new Promise((resolve) => setTimeout(resolve, 250));
   }
+}
+
+function renderHostOutcome(outcome: HostInstallOutcome) {
+  const status = outcome.status === "already_provided_by_plugin" ? outcome.status + ": " : "";
+  return `[${outcome.host}] ${status}${outcome.detail}`;
 }
 
 function hostFailed(outcomes: HostInstallOutcome[]): boolean {
@@ -849,7 +868,7 @@ export async function enableSharedScoutMcp(input: {
     resolveHostPath: input.resolveHostPath,
     sharedUrl: url,
   });
-  const hostLines = (outcomes: HostInstallOutcome[]) => outcomes.map((outcome) => `[${outcome.host}] ${outcome.detail}`);
+  const hostLines = (outcomes: HostInstallOutcome[]) => outcomes.map(renderHostOutcome);
 
   if (input.dryRun) {
     let statusLine: string;
@@ -935,7 +954,7 @@ export async function runMcpInstallCommand(
     context,
   });
 
-  const lines = outcomes.map((outcome) => `[${outcome.host}] ${outcome.detail}`);
+  const lines = outcomes.map(renderHostOutcome);
   if (!options.dryRun && !options.profile && outcomes.some(o => o.host === "codex" && o.status === "installed")) {
     lines.push(
       "Open a new Codex session and try “Show this project’s plan in Scout Canvas and ask for feedback.”",

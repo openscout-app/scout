@@ -30,6 +30,7 @@ import {
   isOpenScoutClaudeStatuslineCommand,
   resolveClaudeStatuslineDelegatePath,
   resolveClaudeStatuslineWrapperPath,
+  readClaudeStatuslineDelegate,
   writeClaudeStatuslineDelegate,
 } from "./claude-statusline.js";
 import { upsertManagedInstall } from "./managed-installs.js";
@@ -1374,9 +1375,18 @@ async function readJsonFile<T>(filePath: string): Promise<T | null> {
   }
 }
 
-async function writeJsonFile(filePath: string, value: unknown): Promise<void> {
+async function writeTextIfChanged(filePath: string, content: string): Promise<void> {
+  const current = await readFile(filePath, "utf8").catch((error: NodeJS.ErrnoException) => {
+    if (error.code !== "ENOENT") throw error;
+    return null;
+  });
+  if (current === content) return;
   await mkdir(dirname(filePath), { recursive: true });
-  await writeFile(filePath, JSON.stringify(value, null, 2) + "\n", "utf8");
+  await writeFile(filePath, content, "utf8");
+}
+
+async function writeJsonFile(filePath: string, value: unknown): Promise<void> {
+  await writeTextIfChanged(filePath, JSON.stringify(value, null, 2) + "\n");
 }
 
 function codexEnvironmentPath(projectRoot: string): string {
@@ -2286,8 +2296,7 @@ export async function installScoutSkillToHarnesses(
         continue;
       }
       try {
-        await mkdir(dirname(target), { recursive: true });
-        await writeFile(target, content, "utf8");
+        await writeTextIfChanged(target, content);
         await upsertManagedInstall({
           kind: "skill",
           owner: "openscout",
@@ -2477,8 +2486,7 @@ export async function installClaudeStatuslineTool(): Promise<ClaudeStatuslineIns
   }
 
   try {
-    await mkdir(dirname(wrapperPath), { recursive: true });
-    await writeFile(
+    await writeTextIfChanged(
       wrapperPath,
       [
         "#!/bin/sh",
@@ -2486,9 +2494,8 @@ export async function installClaudeStatuslineTool(): Promise<ClaudeStatuslineIns
         `exec ${scoutInvocation} statusline claude --delegate "$@"`,
         "",
       ].join("\n"),
-      "utf8",
     );
-    await chmod(wrapperPath, 0o755);
+    if (((await stat(wrapperPath)).mode & 0o777) !== 0o755) await chmod(wrapperPath, 0o755);
 
     const rawSettings = await readJsonFile<unknown>(settingsPath);
     const settings = isPlainRecord(rawSettings) ? rawSettings : {};
@@ -2534,10 +2541,10 @@ export async function installClaudeStatuslineTool(): Promise<ClaudeStatuslineIns
       padding: typeof existingStatusLine?.padding === "number" ? existingStatusLine.padding : 0,
     };
 
-    await writeJsonFile(settingsPath, {
-      ...settings,
-      statusLine: nextStatusLine,
-    });
+    if (JSON.stringify(existingStatusLine) !== JSON.stringify(nextStatusLine)) {
+      await writeJsonFile(settingsPath, { ...settings, statusLine: nextStatusLine });
+    }
+    const delegate = await readClaudeStatuslineDelegate(delegatePath);
 
     await upsertManagedInstall({
       kind: "statusline",
@@ -2559,7 +2566,7 @@ export async function installClaudeStatuslineTool(): Promise<ClaudeStatuslineIns
         delegatePath,
         command,
         scoutInvocation,
-        ...(previousCommand && !previousIsScout ? { previousCommand } : {}),
+        ...(delegate ? { previousCommand: delegate.command } : {}),
       },
     });
 
