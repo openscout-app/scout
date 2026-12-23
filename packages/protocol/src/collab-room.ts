@@ -7,6 +7,7 @@
 
 import type {
   PairingAnchorSurface,
+  PairingSharedLane,
   PresenceActivity,
   PresenceActorKind,
   PresencePointer,
@@ -33,6 +34,51 @@ export type CollabShareMode = (typeof COLLAB_SHARE_MODES)[number];
 
 export const COLLAB_FRAME_KINDS = ["demo", "session", "doc", "deck", "diff", "canvas"] as const;
 export type CollabFrameKind = (typeof COLLAB_FRAME_KINDS)[number];
+
+export const COLLAB_SESSION_PROJECTIONS = ["highlights", "full_redacted", "replay"] as const;
+export type CollabSessionProjection = (typeof COLLAB_SESSION_PROJECTIONS)[number];
+
+export type RoomVoiceFloorMode = "aside" | "drafting" | "agent_floor";
+
+export interface RoomVoiceFloorState {
+  holderPrincipalId: string | null;
+  holderDisplayName?: string;
+  holderTabIncarnation?: string;
+  updatedAt: number;
+}
+
+export interface CollabSessionBinding {
+  sessionId: string;
+  frameId: string;
+  title: string;
+  harness: string;
+  projection: CollabSessionProjection;
+  status: "live" | "idle" | "sleeping" | "replay";
+  updatedAt: number;
+}
+
+export interface CollabSessionTurn {
+  turnId: string;
+  sessionId: string;
+  seq: number;
+  role: "user" | "assistant" | "artifact" | "aside" | "system";
+  actorId: string;
+  actorKind: PresenceActorKind | "system";
+  actorName: string;
+  harness?: string;
+  body: string;
+  pinRefs?: string[];
+  artifactId?: string;
+  asideDigestCount?: number;
+  heardByAgent?: boolean;
+  mergedAuthors?: Array<{
+    principalId: string;
+    displayName: string;
+    laneId: string;
+    revision: number;
+  }>;
+  createdAt: number;
+}
 
 export type CollabRoomId = string & { readonly __brand: "CollabRoomId" };
 export type CollabFrameId = string & { readonly __brand: "CollabFrameId" };
@@ -182,6 +228,8 @@ export interface RoomPresenceParticipant {
   selection?: PresenceSelection;
   anchorSurface?: PairingAnchorSurface;
   activity: PresenceActivity;
+  voiceMode?: RoomVoiceFloorMode;
+  lane?: PairingSharedLane;
   cursorChat?: string;
   followingPrincipalId?: string;
   color: string;
@@ -244,6 +292,16 @@ export type RoomPresenceClientFrame =
       label?: string;
     }
   | {
+      type: "lane.update";
+      lane: PairingSharedLane | null;
+      voiceMode?: RoomVoiceFloorMode;
+    }
+  | {
+      type: "floor.set";
+      action: "take" | "release" | "pass";
+      targetPrincipalId?: string;
+    }
+  | {
       type: "ping";
       ts?: number;
     };
@@ -255,6 +313,7 @@ export type RoomPresenceServerFrame =
       roomId: string;
       authGeneration: number;
       participants: RoomPresenceParticipant[];
+      voiceFloor: RoomVoiceFloorState;
       serverTime: number;
     }
   | {
@@ -296,6 +355,15 @@ export type RoomPresenceServerFrame =
       revokedPrincipalId?: string;
     }
   | {
+      type: "floor.changed";
+      floor: RoomVoiceFloorState;
+    }
+  | {
+      type: "session.turn";
+      sessionId: string;
+      turn: CollabSessionTurn;
+    }
+  | {
       type: "pong";
       ts: number;
     }
@@ -310,6 +378,32 @@ const FRAME_KIND_SET = new Set<string>(COLLAB_FRAME_KINDS);
 const SHARE_MODE_SET = new Set<string>(COLLAB_SHARE_MODES);
 const ACTIVITY_SET = new Set<string>(["idle", "typing", "dictating", "working"]);
 const INTENT_ACTION_SET = new Set<string>(["point", "click", "toggle", "pin"]);
+const VOICE_MODE_SET = new Set<string>(["aside", "drafting", "agent_floor"]);
+const PROJECTION_SET = new Set<string>(COLLAB_SESSION_PROJECTIONS);
+const LANE_ACTIVITY_SET = new Set<string>(["idle", "typing", "dictating"]);
+
+export function isCollabSessionProjection(value: unknown): value is CollabSessionProjection {
+  return typeof value === "string" && PROJECTION_SET.has(value);
+}
+
+export function parsePairingSharedLane(raw: unknown): PairingSharedLane | null {
+  if (!isPlainRecord(raw)) return null;
+  const laneId = boundedString(raw.laneId, 128);
+  if (!laneId) return null;
+  if (typeof raw.revision !== "number" || !Number.isInteger(raw.revision) || raw.revision < 0) return null;
+  if (typeof raw.content !== "string" || raw.content.length > 4000) return null;
+  if (typeof raw.contentSha256 !== "string" || raw.contentSha256.length > 128) return null;
+  if (typeof raw.activity !== "string" || !LANE_ACTIVITY_SET.has(raw.activity)) return null;
+  if (typeof raw.shared !== "boolean") return null;
+  return {
+    laneId,
+    revision: raw.revision,
+    content: raw.content,
+    contentSha256: raw.contentSha256,
+    activity: raw.activity as PairingSharedLane["activity"],
+    shared: raw.shared,
+  };
+}
 
 const MAX_SHORT_TEXT = 160;
 const MAX_CURSOR_CHAT = 120;
@@ -591,6 +685,38 @@ export function parseRoomPresenceClientFrame(raw: unknown): RoomPresenceClientFr
         ...(action ? { action } : {}),
         ...(targetId ? { targetId } : {}),
         ...(label ? { label } : {}),
+      };
+    }
+    case "lane.update": {
+      let lane: PairingSharedLane | null;
+      if (raw.lane === null) {
+        lane = null;
+      } else {
+        const parsed = parsePairingSharedLane(raw.lane);
+        if (!parsed) return null;
+        lane = parsed;
+      }
+      let voiceMode: RoomVoiceFloorMode | undefined;
+      if (raw.voiceMode !== undefined) {
+        if (typeof raw.voiceMode !== "string" || !VOICE_MODE_SET.has(raw.voiceMode)) return null;
+        voiceMode = raw.voiceMode as RoomVoiceFloorMode;
+      }
+      return {
+        type: "lane.update",
+        lane,
+        ...(voiceMode ? { voiceMode } : {}),
+      };
+    }
+    case "floor.set": {
+      if (raw.action !== "take" && raw.action !== "release" && raw.action !== "pass") return null;
+      const targetPrincipalId =
+        raw.targetPrincipalId === undefined ? undefined : boundedString(raw.targetPrincipalId, 128);
+      if (raw.action === "pass" && !targetPrincipalId) return null;
+      if (raw.targetPrincipalId !== undefined && !targetPrincipalId) return null;
+      return {
+        type: "floor.set",
+        action: raw.action,
+        ...(targetPrincipalId ? { targetPrincipalId } : {}),
       };
     }
     case "ping": {

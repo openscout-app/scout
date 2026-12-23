@@ -117,6 +117,54 @@ describe("collab-room protocol", () => {
 
     expect(
       parseRoomPresenceClientFrame({
+        type: "lane.update",
+        voiceMode: "drafting",
+        lane: {
+          laneId: "lane-art",
+          revision: 3,
+          content: "Keep the SQLite fallback",
+          contentSha256: "abc123",
+          activity: "dictating",
+          shared: true,
+        },
+      }),
+    ).toEqual({
+      type: "lane.update",
+      voiceMode: "drafting",
+      lane: {
+        laneId: "lane-art",
+        revision: 3,
+        content: "Keep the SQLite fallback",
+        contentSha256: "abc123",
+        activity: "dictating",
+        shared: true,
+      },
+    });
+
+    expect(
+      parseRoomPresenceClientFrame({
+        type: "floor.set",
+        action: "take",
+      }),
+    ).toEqual({ type: "floor.set", action: "take" });
+
+    expect(
+      parseRoomPresenceClientFrame({
+        type: "floor.set",
+        action: "pass",
+      }),
+    ).toBeNull();
+
+    expect(
+      parseRoomPresenceClientFrame({
+        type: "floor.set",
+        action: "pass",
+        targetPrincipalId: "acct_maya",
+      }),
+    ).toEqual({ type: "floor.set", action: "pass", targetPrincipalId: "acct_maya" });
+
+    expect(
+      parseRoomPresenceClientFrame({
         type: "follow",
         targetPrincipalId: "acct_art",
       }),
