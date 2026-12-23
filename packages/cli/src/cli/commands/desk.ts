@@ -6,7 +6,6 @@ import type { ScoutCommandContext } from "../context.ts";
 import { ScoutCliError } from "../errors.ts";
 import { requestBrokerJson } from "../../lib/core/broker/request.ts";
 import { resolveScoutBrokerUrl } from "../../lib/core/broker/url.ts";
-import { runMenuCommand, type ScoutMenuDependencies } from "./menu.ts";
 
 const DESK_LIFECYCLE_VERBS = new Set(["open", "launch", "start", "restart", "quit", "stop", "build"]);
 
@@ -281,7 +280,7 @@ async function runRoutinesSubcommand(context: ScoutCommandContext, rawArgs: stri
 export async function runDeskCommand(
   context: ScoutCommandContext,
   args: string[],
-  dependencies: { menu?: ScoutMenuDependencies } = {},
+  launch: (context: ScoutCommandContext, args: string[]) => Promise<void>,
 ): Promise<void> {
   if (args.includes("--help") || args.includes("-h")) {
     context.output.writeText(DESK_HELP);
@@ -289,7 +288,7 @@ export async function runDeskCommand(
   }
   const sub = args[0];
   if (sub && DESK_LIFECYCLE_VERBS.has(sub)) {
-    await runMenuCommand(context, args, dependencies.menu);
+    await launch(context, args);
     return;
   }
   if (!sub || sub === "status") {
