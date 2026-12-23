@@ -202,6 +202,8 @@ export type ScoutInstallFetcher = (
 ) => Promise<Response>;
 
 export type ScoutInstallDependencies = {
+  /** `scout install` on Linux is `scout update`; the command registry supplies it. */
+  runLinuxUpdate?: (context: ScoutCommandContext, args: string[]) => Promise<void>;
   platform?: NodeJS.Platform;
   fetch?: ScoutInstallFetcher;
   run?: ScoutInstallCommandRunner;
@@ -1536,6 +1538,10 @@ export async function runInstallCommand(
   if (args.some((arg) => HELP_FLAGS.has(arg))) {
     context.output.writeText(renderInstallCommandHelp());
     return;
+  }
+  if ((dependencies.platform ?? process.platform) === "linux" && !parseAppTargetArgs(args).app) {
+    if (!dependencies.runLinuxUpdate) throw new ScoutCliError("On Linux, run `scout update`.");
+    return dependencies.runLinuxUpdate(context, args);
   }
   if (!args.includes("--all")) {
     context.stderr("`scout install` is now `scout desktop install`; `scout update` updates the CLI and runtime.");

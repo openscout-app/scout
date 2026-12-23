@@ -1,6 +1,6 @@
 import { eventsKeyFile } from "./loopback-key-file.js";
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { rmSync, existsSync, mkdirSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { readMeshBridgeConfigSnapshot, validateMeshBridgeConfig } from './mesh-bridge-config.js';
 export { readMeshBridgeConfigSnapshot } from './mesh-bridge-config.js';
@@ -55,6 +55,10 @@ export function writeMeshBridgeLaunchConfig(input:{supportDirectory:string;confi
   if(Buffer.byteLength(serialized)>64*1024)throw new Error('bridge launch configuration exceeds bound');
   try{writeFileSync(tmp,serialized,{mode:0o600,flag:'wx'});renameSync(tmp,target);}finally{try{unlinkSync(tmp);}catch{}}
   return target;
+}
+// A reused PID must not inherit an acknowledgement from a previous launch.
+export function clearMeshBridgeGeneration(supportDirectory: string): void {
+  rmSync(meshBridgeLaunchConfigPath(supportDirectory) + '.generation', { force: true });
 }
 /** Environment contains no ambient Scout credentials; paths are in the launch file. */
 export function meshBridgeExtensionCommand(input:{selected:Extract<MeshBridgeExtension,{state:'ready'}>;configPath:string;env:NodeJS.ProcessEnv;brokerUrl:string;cliVersion:string;runtimeDir?:string}) {

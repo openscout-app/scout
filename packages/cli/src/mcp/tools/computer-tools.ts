@@ -225,13 +225,18 @@ export function registerComputerTools(
         "and they go back when the run ends. Without apps the screen opens empty. " +
         "profile names a Scout browser profile (such as agent-browser) whose browser is already running: only that browser process moves, never the operator's own instance of the same app; the lease must name its app (data.apps shows which). " +
         "sharing says who else may use the screen: private (the default), watch (other agents may watch) or act (other agents may watch or act). It works only on a host that serves shared agent screens; anywhere else it is refused. " +
-        "record: true starts recording the screen as soon as it opens (the lease needs the act tier); data.recordingPath is where the .mov is written. Stop it with scua_layer_record action stop, which returns the finished file.",
+        "record: true starts recording the screen as soon as it opens (the lease needs the act tier); data.recordingPath is where the .mov is written. " +
+        "Pass fidelity (compact, balanced, studio, master) or explicit codec (h264, hevc, prores) and fps (24, 25, 30, 50, 60) with record: true to choose memory/size vs smoothness. " +
+        "Stop it with scua_layer_record action stop, which returns the finished file.",
       inputSchema: inputs({
         leaseId: z.string().optional(),
         apps: z.array(z.string().min(1)).max(4).optional(),
         profile: z.string().min(1).optional(),
         sharing: z.enum(["private", "watch", "act"]).optional(),
         record: z.boolean().optional(),
+        fidelity: z.enum(["compact", "balanced", "studio", "master"]).optional(),
+        codec: z.enum(["h264", "hevc", "prores"]).optional(),
+        fps: z.union([z.literal(24), z.literal(25), z.literal(30), z.literal(50), z.literal(60)]).optional(),
         bundleId: z.string().optional(),
         width: z.number().int().positive().optional(),
         height: z.number().int().positive().optional(),
@@ -344,6 +349,7 @@ export function registerComputerTools(
       title: "Scout Computer · Record Agent Layer",
       description:
         "Record the lease's agent screen to a .mov. action start begins recording the open screen (or open one with scua_layer_open record: true); " +
+        "pass fidelity (compact, balanced, studio, master) or explicit codec (h264, hevc, prores) and fps (24, 25, 30, 50, 60) on start to trade file size and memory against smoothness. " +
         "action stop ends it, waits for the movie to be finished, and returns its path in data.recordingPath (and outputPath). " +
         "No recording id is needed: a lease has one agent screen and one screen recording. " +
         "out (on stop) copies the finished movie to a path you choose; without it, the path returned is a file on this host that this session can read. " +
@@ -351,15 +357,24 @@ export function registerComputerTools(
         "and the next call then says so and gives the movie's path. The lease needs agent-screen in targets and the act tier." + LEASED,
       inputSchema: inputs({
         action: z.enum(["start", "stop"]),
+        fidelity: z.enum(["compact", "balanced", "studio", "master"]).optional(),
+        codec: z.enum(["h264", "hevc", "prores"]).optional(),
+        fps: z.union([z.literal(24), z.literal(25), z.literal(30), z.literal(50), z.literal(60)]).optional(),
         out: z.string().min(1).optional(),
         leaseId: z.string().optional(),
         screenId: z.string().optional(),
       }),
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
     },
-    async (args) => args.out && args.action !== "stop"
-      ? formatReceipt({ source: "scout-computer", ok: false, action: "layer_record_start", error: "out is taken on stop, where the finished movie is copied to it. Nothing was run. (invalid_params)", data: { code: "invalid_params" }, at: Date.now() })
-      : formatReceipt(await client.layerRecord(args)),
+    async (args) => {
+      if (args.out && args.action !== "stop") {
+        return formatReceipt({ source: "scout-computer", ok: false, action: "layer_record_start", error: "out is taken on stop, where the finished movie is copied to it. Nothing was run. (invalid_params)", data: { code: "invalid_params" }, at: Date.now() });
+      }
+      if ((args.fidelity !== undefined || args.codec !== undefined || args.fps !== undefined) && args.action !== "start") {
+        return formatReceipt({ source: "scout-computer", ok: false, action: "layer_record_stop", error: "fidelity, codec, and fps are taken on start, not stop. Nothing was run. (invalid_params)", data: { code: "invalid_params" }, at: Date.now() });
+      }
+      return formatReceipt(await client.layerRecord(args));
+    },
   );
 
   server.registerTool(

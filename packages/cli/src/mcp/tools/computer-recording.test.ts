@@ -182,4 +182,41 @@ describe("recording the agent screen through scua_* tools", () => {
       await close();
     }
   });
+
+  test("fidelity presets resolve codec, fps, and compact canvas size on layer open and record start", async () => {
+    const { client, sent } = setup();
+    const { call, close } = await connect(client);
+    try {
+      await call("scua_drive_begin", begin);
+      const compact = await call("scua_layer_open", { record: true, fidelity: "compact" });
+      expect(compact.isError).toBe(false);
+      const openBody = sent.find((entry) => entry.path === "/screen/open")?.body;
+      expect(openBody).toMatchObject({ record: true, codec: "hevc", fps: 24, width: 1024, height: 640 });
+
+      await call("scua_layer_record", { action: "stop" });
+      const started = await call("scua_layer_record", { action: "start", fidelity: "balanced", fps: 25 });
+      expect(started.isError).toBe(false);
+      const startBody = sent.find((entry) => entry.path === "/screen/record/start")?.body;
+      expect(startBody).toMatchObject({ codec: "hevc", fps: 25 });
+    } finally {
+      await close();
+    }
+  });
+
+  test("recording fidelity is refused on stop or on open without record: true", async () => {
+    const { client, sent } = setup();
+    const { call, close } = await connect(client);
+    try {
+      await call("scua_drive_begin", begin);
+      const openBad = await call("scua_layer_open", { fidelity: "compact" });
+      expect(openBad.isError).toBe(true);
+      expect(sent.some((entry) => entry.path === "/screen/open")).toBe(false);
+
+      const stopBad = await call("scua_layer_record", { action: "stop", fidelity: "studio" });
+      expect(stopBad.isError).toBe(true);
+      expect(sent.some((entry) => entry.path === "/screen/record/stop")).toBe(false);
+    } finally {
+      await close();
+    }
+  });
 });

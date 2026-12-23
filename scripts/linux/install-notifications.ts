@@ -1,5 +1,6 @@
 #!/usr/bin/env bun
 import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { resolveOpenScoutStateDir } from "../../packages/runtime/src/scout-home.js";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { defaultSettings } from "./notification-policy.js";
@@ -8,11 +9,10 @@ const args = process.argv.slice(2);
 const selectedHome = args.find(arg => arg.startsWith("--home="))?.slice("--home=".length);
 const home = selectedHome ? resolve(selectedHome) : homedir();
 const configHome = (!selectedHome && process.env.XDG_CONFIG_HOME) || join(home, ".config");
-const dataHome = (!selectedHome && process.env.XDG_DATA_HOME) || join(home, ".local", "share");
 const apply = args.includes("--apply");
 const candidate = args.find(arg => arg.startsWith("--candidate="))?.slice("--candidate=".length);
 const notificationPlugin = args.find(arg => arg.startsWith("--notification-plugin="))?.slice("--notification-plugin=".length);
-const installDirectory = join(dataHome, "openscout", "linux-desktop");
+const installDirectory = join(resolveOpenScoutStateDir({ home, env: selectedHome ? {} : process.env }), "linux-desktop");
 const scriptPath = join(installDirectory, "scout-notifications.js");
 const executable = join(home, ".local", "bin", "scout-notifications");
 const configPath = join(configHome, "openscout", "linux-notifications.json");

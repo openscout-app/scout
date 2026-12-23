@@ -45,7 +45,7 @@ mock.module(${JSON.stringify(service)}, () => ({ runScoutSetup: async () => repo
 const { runSetupCommand } = await import(${JSON.stringify(command)});
 const { createScoutCommandContext } = await import(${JSON.stringify(context)});
 ${readinessWarmupExit()}
-await runSetupCommand(createScoutCommandContext({ cwd: ${JSON.stringify(home)}, outputMode: ${JSON.stringify(mode)}, isTty: false }), ["--source-root", ${JSON.stringify(home)}]);
+await runSetupCommand(createScoutCommandContext({ cwd: ${JSON.stringify(home)}, outputMode: ${JSON.stringify(mode)}, isTty: false }), ["--no-mcp", "--source-root", ${JSON.stringify(home)}]);
 `);
         env = { ...process.env, HOME: home, OPENSCOUT_HOME: join(home, ".openscout"),
           OPENSCOUT_SUPPORT_DIRECTORY: join(home, "support"), OPENSCOUT_CONTROL_HOME: join(home, "control"),
@@ -125,7 +125,7 @@ mock.module(${JSON.stringify(onboardingModule)}, () => ({
 const { runSetupCommand } = await import(${JSON.stringify(command)});
 const { createScoutCommandContext } = await import(${JSON.stringify(context)});
 ${readinessWarmupExit()}
-await runSetupCommand(createScoutCommandContext({ cwd: ${JSON.stringify(home)}, outputMode: ${JSON.stringify(mode)}, isTty: false }), ["--source-root", ${JSON.stringify(home)}]);
+await runSetupCommand(createScoutCommandContext({ cwd: ${JSON.stringify(home)}, outputMode: ${JSON.stringify(mode)}, isTty: false }), ["--no-mcp", "--source-root", ${JSON.stringify(home)}]);
 `);
         env = { ...process.env, HOME: home, OPENSCOUT_HOME: join(home, ".openscout"),
           OPENSCOUT_SUPPORT_DIRECTORY: join(home, "support"), OPENSCOUT_CONTROL_HOME: join(home, "control"),

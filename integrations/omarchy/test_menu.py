@@ -32,7 +32,7 @@ class DesktopMenuTest(unittest.TestCase):
         status = module('scout-menu-status')
         rows = status.work_rows([{'kind': 'invocation', 'state': 'recorded'}, {'kind': 'flight'}, {'kind': 'flight', 'state': 'waking'}, {'kind': 'flight', 'state': 'running'}, {'kind': 'work_item', 'state': 'working'}, {'kind': 'work_item', 'state': 'active'}, {'kind': 'question', 'state': 'open'}, {'kind': 'flight', 'state': 'running', 'blocked': True}])
         self.assertEqual([row['active'] for row in rows], [False, False, False, True, True, False, False, False])
-    def test_budget_reader_starts_web_before_usage_and_uses_selected_cli(self):
+    def test_budget_reader_uses_selected_cli_without_starting_web(self):
         status = module('scout-menu-status')
         events = []
         def run(argv, **kwargs):
@@ -42,14 +42,14 @@ class DesktopMenuTest(unittest.TestCase):
         with patch.object(status.common, 'scout_binary', return_value='/installed/public/scout'), patch.object(status.common, 'ensure_web', side_effect=lambda: events.append('start-web')), patch.object(status.subprocess, 'run', side_effect=run):
             result = status.read_command(['scout', 'providers', 'usage', '--cached', '--json'])
         self.assertIsNone(result['error'])
-        self.assertEqual(events, ['start-web', ['/installed/public/scout', 'providers', 'usage', '--cached', '--json']])
+        self.assertEqual(events, [['/installed/public/scout', 'providers', 'usage', '--cached', '--json']])
 
-    def test_budget_start_failure_does_not_query_usage(self):
+    def test_budget_reader_reports_cli_failures(self):
         status = module('scout-menu-status')
-        with patch.object(status.common, 'ensure_web', side_effect=ValueError('web unavailable')), patch.object(status.subprocess, 'run') as run:
+        from subprocess import CompletedProcess
+        with patch.object(status.common, 'scout_binary', return_value='/installed/public/scout'), patch.object(status.subprocess, 'run', return_value=CompletedProcess([], 1, '', 'broker unavailable')):
             result = status.read_command(['scout', 'providers', 'usage', '--cached', '--json'])
-        self.assertEqual(result['error'], 'web unavailable')
-        run.assert_not_called()
+        self.assertEqual(result['error'], 'broker unavailable')
 
     def test_missing_capacity_is_unknown_and_out_of_range_is_clamped(self):
         status = module('scout-menu-status')
@@ -66,8 +66,12 @@ class DesktopMenuTest(unittest.TestCase):
             receipt = root / 'openscout/linux-desktop/desktop-install.json'
             receipt.parent.mkdir(parents=True)
             receipt.write_text(json.dumps({'cliBin':str(cli)}))
-            with patch.dict(os.environ, {'XDG_DATA_HOME':tmp}, clear=True), patch.object(common.shutil, 'which', return_value='/old/cache/scout'):
+            with patch.dict(os.environ, {'XDG_DATA_HOME':tmp, 'HOME':tmp}, clear=True), patch.object(common.shutil, 'which', return_value='/old/cache/scout'):
                 self.assertEqual(common.scout_binary(), str(cli))
+                current = root / '.openscout/state/linux-desktop/desktop-install.json'
+                current.parent.mkdir(parents=True)
+                current.write_text(receipt.read_text())
+                self.assertEqual(common.desktop_receipt(), current)
                 with patch.dict(os.environ, {'SCOUT_CLI_BIN':str(root/'missing')}):
                     with self.assertRaises(ValueError): common.scout_binary()
 

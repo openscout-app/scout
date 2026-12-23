@@ -13,9 +13,15 @@ import type { MeshHostResolution } from "./broker-session-wake.js";
 import { HeldComputerAgentConnection, type HeldAgentCall, type HeldAgentReply } from "./computer-use/agent-connection.js";
 import {
   buildComputerSetupUrl,
+  COMPUTER_RECORDING_CODECS,
+  COMPUTER_RECORDING_FIDELITIES,
+  COMPUTER_RECORDING_FPS,
   LEASE_LIMITS_SECONDS,
   normalizeDriveNoteLine,
+  resolveComputerRecordingOptions,
   type ComputerMissingPermission,
+  type ComputerRecordingCodec,
+  type ComputerRecordingFps,
 } from "./computer-use/index.js";
 import { ARRANGE_WINDOWS_MAX, WINDOW_SLOTS } from "./computer-use/window-layout.js";
 import { createScoutComputerLauncher, openScoutComputerSetupUrl, type ScoutComputerLauncher } from "./computer-use/launcher.js";
@@ -318,6 +324,23 @@ function choice<T extends string>(input: Fields, key: string, allowed: readonly 
   }
   if (typeof value !== "string" || !allowed.includes(value as T)) throw new InvalidInput(`${key} must be ${allowed.join(" or ")}.`);
   return value as T;
+}
+
+function recordingFps(input: Fields): ComputerRecordingFps | undefined {
+  const value = input.fps;
+  if (value === undefined || value === null) return undefined;
+  const parsed = typeof value === "number" ? value : typeof value === "string" && /^\d+$/.test(value.trim()) ? Number(value.trim()) : NaN;
+  if (!Number.isInteger(parsed) || !(COMPUTER_RECORDING_FPS as readonly number[]).includes(parsed)) {
+    throw new InvalidInput(`fps must be one of ${COMPUTER_RECORDING_FPS.join(", ")}.`);
+  }
+  return parsed as ComputerRecordingFps;
+}
+
+function recordingFormatParams(input: Fields, includeSize: boolean): { codec?: ComputerRecordingCodec; fps?: ComputerRecordingFps; width?: number; height?: number } {
+  const fidelity = choice(input, "fidelity", COMPUTER_RECORDING_FIDELITIES);
+  const codec = choice(input, "codec", COMPUTER_RECORDING_CODECS);
+  const fps = recordingFps(input);
+  return resolveComputerRecordingOptions({ fidelity, codec, fps }, includeSize);
 }
 
 function flag(input: Fields, key: string): boolean | undefined {
@@ -775,11 +798,20 @@ const OPERATIONS: Readonly<Record<string, Operation>> = Object.freeze({
       const width = number(input, "width", { min: 640, max: 3_840, integer: true });
       const height = number(input, "height", { min: 400, max: 2_160, integer: true });
       if ((width === undefined) !== (height === undefined)) throw new InvalidInput("width and height must be given together.");
-      put(params, "width", width);
-      put(params, "height", height);
       const pip = flag(input, "pip");
       if (pip !== undefined) params.pip = pip ? "on" : "off";
-      put(params, "record", flag(input, "record"));
+      const record = flag(input, "record");
+      put(params, "record", record);
+      const format = recordingFormatParams(input, Boolean(record) && width === undefined);
+      if ((format.codec !== undefined || format.fps !== undefined) && !record) {
+        throw new InvalidInput("fidelity, codec, and fps on screen open require record: true.");
+      }
+      put(params, "width", width ?? format.width);
+      put(params, "height", height ?? format.height);
+      if (record) {
+        put(params, "codec", format.codec);
+        put(params, "fps", format.fps);
+      }
       // The named apps' open windows move to the agent's own screen, and go back when the run ends.
       screenApps(input, params, false);
       // Who else may use the screen. Left out, the agent opens it private.
@@ -851,7 +883,17 @@ const OPERATIONS: Readonly<Record<string, Operation>> = Object.freeze({
   },
   "POST /screen/pip": { methods: ["screen.pip"], lease: "required", params: screenOnly, result: screenResult },
   // A lease has one agent screen, so the id may be left out; the agent finds the lease's own screen.
-  "POST /screen/record/start": { methods: ["screen.record.start"], lease: "required", timeoutMs: 15_000, params: screenOptional, result: screenResult },
+  "POST /screen/record/start": {
+    methods: ["screen.record.start"], lease: "required", timeoutMs: 15_000,
+    params(input) {
+      const params = screenOptional(input);
+      const format = recordingFormatParams(input, false);
+      put(params, "codec", format.codec);
+      put(params, "fps", format.fps);
+      return params;
+    },
+    result: screenResult,
+  },
   "POST /screen/record/stop": { methods: ["screen.record.stop"], lease: "required", timeoutMs: 30_000, params: screenOptional, result: screenResult },
 });
 

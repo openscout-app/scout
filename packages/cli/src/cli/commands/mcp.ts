@@ -203,7 +203,8 @@ export async function runMcpCommand(
   await runScoutMcpServer({
     defaultCurrentDirectory: options.currentDirectory,
     explicitContextRoot: options.explicitContextRoot,
-    directStdio: options.directStdio,
+    // The shared daemon reads this session's launch environment, so a flag never reaches it.
+    directStdio: options.directStdio || options.enableNotifications,
     forceBridge: options.forceBridge,
     profile: options.profile,
     env: context.env,

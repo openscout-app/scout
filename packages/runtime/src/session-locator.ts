@@ -19,6 +19,7 @@ import {
   defaultAntigravitySessionRoots,
   normalizeSessionLocatorHarness,
 } from "./harness-adapter/transcript-descriptors.js";
+import { CODEX_BACKGROUND_HOMES, resolveOpenScoutSupportPaths, type CodexBackgroundHome } from "./support-paths.js";
 import { expandHomePath } from "./tool-resolution.js";
 
 export type LocatedHarnessSession = {
@@ -27,6 +28,7 @@ export type LocatedHarnessSession = {
   cwd: string;
   path: string;
   lastActivityAt: number;
+  codexBackgroundHome?: CodexBackgroundHome;
   /** How the id matched (filename, session_meta id, session_meta session_id, …). */
   match: string;
 };
@@ -208,10 +210,13 @@ function extractClaudeMeta(path: string, mirror: boolean): { ids: string[]; cwd?
   return { ids: [...ids], ...(cwd ? { cwd } : {}) };
 }
 
-function locateCodexSessions(root: string, nativeSessionId: string): LocatedHarnessSession[] {
+function locateCodexSessions(root: string, nativeSessionId: string, codexBackgroundHome?: CodexBackgroundHome): LocatedHarnessSession[] {
   if (!pathExists(root)) return [];
   const needle = normalizeSessionId(nativeSessionId).toLowerCase();
-  const files = walkFiles(root, (name) => name.startsWith("rollout-") && name.endsWith(".jsonl"));
+  // Managed Codex rollouts use the thread id as their suffix. Never read
+  // every background transcript just to resolve a single reply.
+  const suffix = codexBackgroundHome ? `-${needle}.jsonl` : ".jsonl";
+  const files = walkFiles(root, (name) => name.startsWith("rollout-") && name.toLowerCase().endsWith(suffix));
   const hits: LocatedHarnessSession[] = [];
   for (const path of files) {
     const meta = extractCodexMeta(path);
@@ -220,6 +225,7 @@ function locateCodexSessions(root: string, nativeSessionId: string): LocatedHarn
     const cwd = meta.cwd?.trim() || "";
     hits.push({
       harness: CODEX_HARNESS,
+      ...(codexBackgroundHome ? { codexBackgroundHome } : {}),
       nativeSessionId: matched,
       cwd,
       path,
@@ -341,6 +347,14 @@ export function locateHarnessSession(input: SessionLocateInput): SessionLocateRe
   const candidates: LocatedHarnessSession[] = [];
   if (!requestedHarness || requestedHarness === CODEX_HARNESS) {
     candidates.push(...locateCodexSessions(codexRoot, nativeSessionId));
+    // A root override is an isolation boundary. Only the default lookup can
+    // fall back to this instance's own background stores.
+    if (!candidates.length && !input.codexSessionsRoot && !input.homeDir) {
+      const runtime = resolveOpenScoutSupportPaths().runtimeDirectory;
+      for (const store of CODEX_BACKGROUND_HOMES) {
+        candidates.push(...locateCodexSessions(join(runtime, store, "sessions"), nativeSessionId, store));
+      }
+    }
   }
   if (!requestedHarness || requestedHarness === CLAUDE_HARNESS) {
     for (const { root, mirror } of claudeProjectRoots(home, input.claudeProjectsRoot?.trim())) {

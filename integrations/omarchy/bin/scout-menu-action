@@ -36,11 +36,10 @@ def main(args):
             raise ValueError(result.stderr.strip() or result.stdout.strip() or 'Scout could not open')
         return 'Opened in browser'
     if args == ['refresh-usage']:
-        common.ensure_web()
         result = subprocess.run([common.scout_binary(), 'providers', 'usage'], capture_output=True, text=True, timeout=25, env=env)
         if result.returncode:
             raise ValueError(result.stderr.strip() or 'Could not refresh provider limits')
-        return 'Provider limits refreshed'
+        return 'Provider usage checked'
     if len(args) == 2 and args[0] == 'copy-host':
         hostname = args[1]
         if not hostname or len(hostname) > 253 or re.search(r'[\x00-\x20\x7f]', hostname):

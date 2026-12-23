@@ -7,7 +7,7 @@ import { isCodexGuardianReview } from "@openscout/agent-sessions/adapters/codex/
 import { classifyCodexPrompt } from "@openscout/agent-sessions/adapters/codex/prompt-markup";
 import { codexTaskCompleteError, compactClassifiedPrompt, type ClassifiedPrompt } from "@openscout/agent-sessions";
 
-import { resolveOpenScoutSupportPaths } from "../support-paths.js";
+import { CODEX_BACKGROUND_HOMES, resolveOpenScoutSupportPaths } from "../support-paths.js";
 import {
   buildParentChain,
   classifyAttribution,
@@ -100,8 +100,7 @@ export function codexSessionRoots(): string[] {
     join(homedir(), ".codex", "sessions"),
     join(homedir(), ".openai-codex", "sessions"),
     ...(codexHome ? [join(resolve(codexHome), "sessions")] : []),
-    join(resolveOpenScoutSupportPaths().runtimeDirectory, "codex-background-home.noindex", "sessions"),
-    join(resolveOpenScoutSupportPaths().runtimeDirectory, "codex-background-home", "sessions"),
+    ...CODEX_BACKGROUND_HOMES.map((home) => join(resolveOpenScoutSupportPaths().runtimeDirectory, home, "sessions")),
   ];
   return [...new Set(roots)];
 }

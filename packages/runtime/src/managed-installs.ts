@@ -275,6 +275,11 @@ async function upsertInto(
     installedAt: input.installedAt ?? existing?.installedAt ?? now,
     updatedAt: input.updatedAt ?? now,
   };
+  // Reconfirming the same installation is not an update.
+  if (existing && input.updatedAt === undefined
+    && JSON.stringify(existing) === JSON.stringify({ ...next, updatedAt: existing.updatedAt })) {
+    return existing;
+  }
   const installs = [
     ...file.installs.filter((entry) => entry.id !== id),
     next,
@@ -344,7 +349,7 @@ export function managedInstallSourceForPath(
   isCheckout: (path: string) => boolean = () => false,
 ): ManagedInstallSource | null {
   if (!path) return null;
-  if (path.includes("/.bun/install/global/")) return "bun";
+  if (path.includes("/.bun/install/global/") || path.includes("/install/global/node_modules/@openscout/scout/")) return "bun";
   if (path.includes("/Cellar/") || path.includes("/homebrew/")) return "brew";
   if (path.includes("/lib/node_modules/")) return "npm";
   if (isCheckout(path)) return "checkout";

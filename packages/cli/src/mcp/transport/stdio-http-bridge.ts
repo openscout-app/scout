@@ -23,7 +23,9 @@ import {
   sharedMcpUrl,
   type SharedMcpHealthProbe,
 } from "@openscout/runtime/extensions";
+import { resolveScoutBrokerUrl } from "../../lib/core/broker/url.ts";
 import { LOCAL_MCP_TOOL_GROUPS, type LocalMcpProfile } from "../local-tool-profile.ts";
+import { runtimeMismatch } from "./shared-http.ts";
 
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
 
@@ -76,6 +78,16 @@ export function profileRequiresStdioOnlyTools(profile: LocalMcpProfile): boolean
 }
 
 /**
+ * The shared daemon refuses a session that names another runtime. Notice that
+ * here, while direct stdio is still possible, instead of failing `initialize`.
+ */
+function namesAnotherRuntime(env: NodeJS.ProcessEnv): boolean {
+  const { OPENSCOUT_BROKER_URL: explicit, ...local } = env;
+  if (!explicit?.trim()) return false;
+  return runtimeMismatch(local, { OPENSCOUT_BROKER_URL: explicit }, resolveScoutBrokerUrl(local)) !== null;
+}
+
+/**
  * Decide whether `scout mcp` should bridge to the shared local HTTP daemon.
  * Returns null whenever direct in-process stdio should be used instead.
  */
@@ -93,7 +105,7 @@ export async function resolveSharedMcpBridgeTarget(
   ) {
     return null;
   }
-  if (profileRequiresStdioOnlyTools(options.profile)) {
+  if (profileRequiresStdioOnlyTools(options.profile) || namesAnotherRuntime(env)) {
     return null;
   }
   if (options.explicitContextRoot) {

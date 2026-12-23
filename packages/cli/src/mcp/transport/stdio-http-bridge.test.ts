@@ -1,3 +1,4 @@
+import { resolveScoutBrokerUrl } from "../../lib/core/broker/url.ts";
 import { afterEach, describe, expect, test } from "bun:test";
 import { PassThrough } from "node:stream";
 import { probeSharedMcpHealth } from "@openscout/runtime/extensions";
@@ -146,6 +147,27 @@ describe("resolveSharedMcpBridgeTarget", () => {
       resolveSupportDirectory: () => "/tmp",
       probeHealth: healthy,
     })).toBeNull();
+  });
+});
+
+describe("sessions that name a runtime", () => {
+  const resolveFor = (env: NodeJS.ProcessEnv) => resolveSharedMcpBridgeTarget({
+    profile: resolveLocalMcpProfile("default"),
+    env,
+    readOptIn: () => ({ url: "http://127.0.0.1:43115/mcp", port: 43115, enabledAt: 1, state: "on" }),
+    resolveSupportDirectory: () => "/tmp",
+    probeHealth: async () => ({
+      reachable: true, ok: true, version: "0.11.2", profile: "default", pid: 100,
+      startedAt: null, connections: 0, status: 200, error: null,
+    }),
+  });
+
+  test("uses direct stdio for another runtime and the bridge for this one", async () => {
+    const local = new URL(resolveScoutBrokerUrl({}));
+    const port = Number(local.port);
+    expect(await resolveFor({ OPENSCOUT_BROKER_URL: `http://127.0.0.1:${port + 1}` })).toBeNull();
+    expect(await resolveFor({ OPENSCOUT_BROKER_URL: "https://runtime.example.test:43110" })).toBeNull();
+    expect(await resolveFor({ OPENSCOUT_BROKER_URL: `http://localhost:${port}` })).not.toBeNull();
   });
 });
 

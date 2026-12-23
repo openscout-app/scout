@@ -11,6 +11,7 @@ import { codexTaskCompleteError } from "./adapters/codex/turn-error.js";
 import { codexContextWindowTokens } from "./adapters/codex/context-window.js";
 import { projectCodexAssistantText, type CodexHostMetadata } from "./adapters/codex/host-metadata.js";
 import { claudeContextWindowTokens } from "./adapters/claude-code/context-window.js";
+import { isProgressNote } from "./adapters/claude-code/progress-notes.js";
 import {
   observedContextWindowTokens,
   recordObservedContextWindow,
@@ -911,8 +912,8 @@ class ClaudeCodeHistoryParser {
         if (skipTextBlocks) {
           continue;
         }
-        const block = this.startBlock<Extract<Block, { type: "reasoning" }>>(turn, capturedAt, {
-          type: "reasoning",
+        const block = this.startBlock<TextualBlock>(turn, capturedAt, {
+          type: isProgressNote(this.session.model, contentPart.thinking) ? "text" : "reasoning",
           text: typeof contentPart.thinking === "string"
             ? contentPart.thinking
             : typeof contentPart.text === "string"
@@ -950,6 +951,8 @@ class ClaudeCodeHistoryParser {
     const streamType = typeof eventRecord.type === "string" ? eventRecord.type : "";
 
     if (streamType === "message_start") {
+      const model = isRecord(eventRecord.message) ? maybeString(eventRecord.message.model) : undefined;
+      if (model) this.session.model = model;
       this.activeStreamBlocks.clear();
       this.sawStreamTextThisTurn = false;
       return;
@@ -980,7 +983,7 @@ class ClaudeCodeHistoryParser {
       const initialText = contentType === "thinking"
         ? typeof contentRecord.thinking === "string" ? contentRecord.thinking : ""
         : typeof contentRecord.text === "string" ? contentRecord.text : "";
-      this.appendTextDelta(capturedAt, turn, block, initialText);
+      this.appendTextDelta(capturedAt, turn, this.noteBlock(capturedAt, turn, index, block, initialText), initialText);
       return;
     }
 
@@ -999,7 +1002,8 @@ class ClaudeCodeHistoryParser {
         return;
       }
       if (deltaType === "thinking_delta") {
-        this.appendTextDelta(capturedAt, turn, block, typeof deltaRecord.thinking === "string" ? deltaRecord.thinking : "");
+        const text = typeof deltaRecord.thinking === "string" ? deltaRecord.thinking : "";
+        this.appendTextDelta(capturedAt, turn, this.noteBlock(capturedAt, turn, index, block, text), text);
       }
       return;
     }
@@ -1014,6 +1018,15 @@ class ClaudeCodeHistoryParser {
       this.emitBlockEnd(capturedAt, turn, block, "completed");
       this.activeStreamBlocks.delete(index);
     }
+  }
+
+  /** A streamed thinking block opens empty. Once it has text it is a note, and goes on as one. */
+  private noteBlock(capturedAt: number, turn: Turn, index: number, block: TextualBlock, text: string): TextualBlock {
+    if (block.type !== "reasoning" || block.text || !isProgressNote(this.session.model, text)) return block;
+    this.emitBlockEnd(capturedAt, turn, block, "completed");
+    const note = this.startBlock<TextualBlock>(turn, capturedAt, { type: "text", text: "", status: "streaming" });
+    this.activeStreamBlocks.set(index, note);
+    return note;
   }
 
   private handleToolUse(record: Record<string, unknown>, capturedAt: number): void {

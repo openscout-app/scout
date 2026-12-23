@@ -1,3 +1,4 @@
+import { runInstallCommand } from "./install.ts";
 import { afterEach, describe, expect, test } from "bun:test";
 import { createHostInventoryDeps, inspectHostInventory } from "../../lib/host/inventory.ts";
 
@@ -57,7 +58,8 @@ function localHost(input: { failBun?: boolean; registry?: Record<string, unknown
       home,
       readFile: (path: string) => files.get(path) ?? null,
       exists: (path: string) => files.has(path),
-      realPath: (path: string) => (files.has(path) || path.startsWith(pkg) ? path : null),
+      realPath: (path: string) => path === "/h/.bun/bin/scout" && files.has(path)
+        ? `${pkg}/bin/scout` : files.has(path) || path.startsWith(pkg) ? path : null,
       isLink: () => false,
       link: () => {},
       copyFile: () => {},
@@ -200,11 +202,11 @@ describe("scout update — arguments", () => {
     expect(() => parseUpdateArgs(["--version="])).toThrow("--version needs a version");
   });
 
-  test("refuses to run off macOS", async () => {
+  test("refuses unsupported platforms", async () => {
     const { context } = harness();
     const host = localHost();
-    await expect(runUpdateCommand(context, [], { ...host.local, platform: "linux" }))
-      .rejects.toThrow("only supported on macOS");
+    await expect(runUpdateCommand(context, [], { ...host.local, platform: "win32" }))
+      .rejects.toThrow("macOS and Linux");
   });
 });
 
@@ -287,6 +289,94 @@ describe("coordinated updates", () => {
     await runUpdateCommand(harness().context, ["--all"], host.deps);
     expect(host.commands).toEqual(["/h/.bun/bin/bun add -g @openscout/scout@0.2.101"]);
     expect(host.fetched).toHaveLength(1);
+  });
+
+  async function linuxService(state = "active") {
+    const host = await coordinated("linux");
+    const runtime = host.inventory.facets.runtime;
+    const path = "/h/.config/systemd/user/scout.service";
+    const entry = "/h/.bun/install/global/node_modules/@openscout/scout/bin/openscout-runtime.mjs";
+    const unit = "[Service]\nExecStart=/h/.bun/bin/bun " + entry + " broker\n";
+    runtime.service = { path, label: null, programArguments: ["/h/.bun/bin/bun", entry, "broker"],
+      supportDirectory: null, loaded: null, pid: null, state: null };
+    runtime.install = "installed";
+    runtime.run = state === "active" ? "running" : "stopped";
+    runtime.version = "0.2.100";
+    runtime.details.healthOk = state === "active";
+    const snapshot = { nodeId: "host", keyId: "key", storePath: "/h/.openscout/state", messageCount: 12, peerKeys: ["peer"] };
+    const deps = {
+      ...host.deps,
+      readContinuity: async () => snapshot,
+      all: {
+        ...host.deps.all,
+        readFile: (name: string) => name === path ? unit : host.deps.all.readFile(name),
+        run: (command: string, args: readonly string[]) => {
+          if (command !== "systemctl") return host.deps.all.run(command, args);
+          host.commands.push([command, ...args].join(" "));
+          if (args[1] === "restart") runtime.version = "0.2.101";
+          return { status: 0, stdout: `ActiveState=${state}\nFragmentPath=${path}\nDropInPaths=\nNeedDaemonReload=no\n`, stderr: "" };
+        },
+      },
+    };
+    return { ...host, deps, snapshot };
+  }
+
+  test("Linux install previews the user service and cli-only verifies its restart", async () => {
+    const host = await linuxService();
+    const check = harness();
+    await runInstallCommand(check.context, ["--check", "--json"], {
+      platform: "linux",
+      runLinuxUpdate: (context, args) => runUpdateCommand(context, args, { ...host.deps, platform: "linux" }),
+    });
+    expect(JSON.parse(check.text()).parts.map((p: {status: string}) => p.status)).toEqual(["would-change", "would-change", "skipped"]);
+    expect(host.commands.every(cmd => cmd.startsWith("systemctl --user show"))).toBe(true);
+    const apply = harness();
+    await runUpdateCommand(apply.context, ["--cli-only", "--json"], host.deps);
+    expect(host.commands.filter(cmd => !cmd.includes("--user show"))).toEqual([
+      "/h/.bun/bin/bun add -g @openscout/scout@0.2.101", "systemctl --user restart scout.service",
+    ]);
+    expect(JSON.parse(apply.text()).continuity.ok).toBe(true);
+    expect(process.exitCode).toBe(0);
+  });
+
+  test("Linux never starts a stopped unit or restarts a foreign package", async () => {
+    const inactive = await linuxService("inactive");
+    await runUpdateCommand(harness().context, [], inactive.deps);
+    expect(inactive.commands.at(-1)).toContain("bun add");
+    const foreign = await linuxService();
+    foreign.deps.all.realPath = () => "/another/copy";
+    const apply = harness();
+    await runUpdateCommand(apply.context, ["--force"], foreign.deps);
+    expect(apply.text()).toContain("Check ExecStart");
+    expect(foreign.commands).toEqual([]);
+    expect(process.exitCode).toBe(1);
+  });
+
+  test("Linux checks the required Bun version before changing the package", async () => {
+    const host = await linuxService();
+    host.deps.fetch = async () => Response.json({ "dist-tags": { latest: "1.0.0" }, versions: { "1.0.0": { engines: { bun: ">=1.4.4" } } } });
+    host.deps.all.run = () => ({ status: 0, stdout: "1.4.2", stderr: "" });
+    const apply = harness();
+    await runUpdateCommand(apply.context, [], host.deps);
+    expect(apply.text()).toContain("Update /h/.bun/bin/bun");
+    expect(process.exitCode).toBe(1);
+  });
+
+  test("Linux reports lost mesh trust or a failed systemctl restart separately from installation", async () => {
+    for (const restartFails of [false, true]) {
+      const host = await linuxService();
+      const run = host.deps.all.run;
+      host.deps.all.run = (cmd, args) => restartFails && args[1] === "restart"
+        ? { status: 1, stdout: "", stderr: "restart refused" } : run(cmd, args);
+      let reads = 0;
+      host.deps.readContinuity = async () => reads++ ? { ...host.snapshot, peerKeys: [] } : host.snapshot;
+      const apply = harness();
+      await runUpdateCommand(apply.context, [], host.deps);
+      expect(apply.text()).toContain("cli: updated");
+      expect(apply.text()).toContain("runtime: failed");
+      expect(apply.text()).toContain(restartFails ? "restart refused" : "trusted mesh peers missing");
+      expect(process.exitCode).toBe(1);
+    }
   });
 
   test("bare `scout update` updates installed Desktop by default, reconciles bundled extensions, and writes a receipt", async () => {

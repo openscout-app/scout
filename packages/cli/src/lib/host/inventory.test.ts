@@ -335,6 +335,17 @@ describe("host inventory", () => {
     expect(inventory.unknown).toContain("desktop");
   });
 
+  test("a Linux package shim resolves to its owner even when health reports dev mode", async () => {
+    const unit = `${HOME}/.config/systemd/user/openscout.service`;
+    const shim = `${HOME}/.bun/bin/openscout-runtime`;
+    const inputs = deps({ platform: "linux", paths: { [unit]: true, [shim]: true }, bundles: {}, jobs: {}, processes: [],
+      definitions: { [unit]: parseSystemdUnit(`[Service]\nExecStart=${shim} broker\n`, HOME) }, health: health({ mode: "dev" }) });
+    inputs.realPath = () => `${HOME}/.bun/install/global/node_modules/@openscout/scout/bin/openscout-runtime.mjs`;
+    expect((await inspectHostInventory(inputs)).facets.runtime.source).toBe("bun");
+    inputs.realPath = () => "/work/scout/bin/openscout-runtime.mjs";
+    expect((await inspectHostInventory(inputs)).facets.runtime.source).toBe("checkout");
+  });
+
   test("Linux or headless: app bundles and launchd are not applicable", async () => {
     const unit = `${HOME}/.config/systemd/user/openscout.service`;
     const world: World = {

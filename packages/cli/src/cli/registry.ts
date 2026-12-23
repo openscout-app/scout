@@ -109,7 +109,7 @@ export const SCOUT_COMMANDS: ScoutCommandRegistration[] = [
   { name: "show", summary: "Show a file or remove and restore a card without deleting its files" },
   { name: "post", summary: "Post a short update, with an optional file or links, to the operator's Feed" },
   { name: "track", summary: "Track a long-running CI run, PR, npm publish, or URL and call back when it settles" },
-  { name: "desk", summary: "Publish callouts and loose ends or run local routines for the Desk" },
+  { name: "desk", summary: "Launch Scout Desk or publish callouts, loose ends, and routines" },
   { name: "scope", summary: "Validate composable scope cuts, sync local GitHub mirror, and materialize Eve role views" },
   { name: "workspace", summary: "Manage the zero-authority workspace suggestion box (allowlist, status, doctor, steer)" },
   {
@@ -163,7 +163,7 @@ export const SCOUT_COMMANDS: ScoutCommandRegistration[] = [
     summary: "Alias for desktop (opens Scout Desktop)",
     canonicalName: "desktop",
   },
-  { name: "menu", summary: "Launch the OpenScout macOS menu bar app" },
+  { name: "menu", summary: "Launch or control the macOS Scout Desk menu bar app" },
   { name: "install", summary: "Alias of `scout desktop install`; every part of Scout with --all" },
   { name: "update", summary: "Update the Scout npm package and runtime on this machine" },
   { name: "deliver", summary: "Inspect version drift across local Scout surfaces and apply safe updates" },

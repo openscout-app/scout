@@ -162,8 +162,13 @@ export async function loadScoutCommandHandler(name: ScoutCommandName): Promise<S
       return (await import("./post.ts")).runPostCommand;
     case "track":
       return (await import("./track.ts")).runTrackCommand;
-    case "desk":
-      return (await import("./desk.ts")).runDeskCommand;
+    case "desk": {
+      const { runDeskCommand } = await import("./desk.ts");
+      return (context, args) => runDeskCommand(context, args, async (ctx, argv) => {
+        const { runMenuCommand } = await import("./menu.ts");
+        await runMenuCommand(ctx, argv);
+      });
+    }
     case "workspace":
       return (await import("./workspace.ts")).runWorkspaceCommand;
     case "agent":
@@ -241,7 +246,9 @@ export async function loadScoutCommandHandler(name: ScoutCommandName): Promise<S
     case "inbox":
       return (await import("./inbox.ts")).runInboxCommand;
     case "install":
-      return (await import("./install.ts")).runInstallCommand;
+      return async (context, args) => (await import("./install.ts")).runInstallCommand(context, args, {
+        runLinuxUpdate: async (...input) => (await import("./update.ts")).runUpdateCommand(...input),
+      });
     case "label":
       return (await import("./label.ts")).runLabelCommand;
     case "latest":

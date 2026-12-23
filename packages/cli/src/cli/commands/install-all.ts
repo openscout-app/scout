@@ -150,7 +150,7 @@ function defaultRun(
   return { status: result.status, stdout: result.stdout ?? "", stderr: result.stderr ?? "", error: result.error };
 }
 
-function resolveDependencies(dependencies: InstallAllDependencies): Resolved {
+export function resolveInstallAllDependencies(dependencies: InstallAllDependencies): Resolved {
   return {
     env: dependencies.env ?? process.env,
     home: dependencies.home ?? homedir(),
@@ -718,7 +718,7 @@ export async function collectInstallAll(
   options: InstallAllOptions,
   dependencies: InstallAllDependencies,
 ): Promise<InstallAllResult> {
-  const deps = resolveDependencies(dependencies);
+  const deps = resolveInstallAllDependencies(dependencies);
   const includeApp = options.app !== false;
   const includeWeb = options.web !== false;
   const later = (["runtime", "app", "web"] as const)

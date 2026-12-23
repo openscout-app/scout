@@ -1,5 +1,15 @@
 import type { ComputerActKind } from "@openscout/protocol";
-import { createScoutComputerClient, type ScoutComputerClient, type ScoutComputerOptions } from "@openscout/runtime";
+import {
+  COMPUTER_RECORDING_CODECS,
+  COMPUTER_RECORDING_FIDELITIES,
+  COMPUTER_RECORDING_FPS,
+  createScoutComputerClient,
+  type ComputerRecordingCodec,
+  type ComputerRecordingFidelity,
+  type ComputerRecordingFps,
+  type ScoutComputerClient,
+  type ScoutComputerOptions,
+} from "@openscout/runtime";
 import type { ScoutCommandContext } from "../context.ts";
 import { ScoutCliError } from "../errors.ts";
 import { runBrowserCommand } from "./browser.ts";
@@ -25,7 +35,8 @@ Usage:
                              [--join-screen <id> --join-role watch|act] [--on <host>] [--json]
   scout computer drive note <line> --lease-id <id> [--drive-token <token>] [--on <host>] [--json]
   scout computer drive release --lease-id <id> [--drive-token <token>] [--outcome done|failed|cancelled] [--summary <text>] [--on <host>] [--json]
-  scout computer layer open --lease-id <id> [--drive-token <token>] [--apps <id,id,...> | --bundle-id <id>] [--width <n> --height <n>] [--no-pip] [--sharing private|watch|act] [--on <host>] [--json]
+  scout computer layer open --lease-id <id> [--drive-token <token>] [--apps <id,id,...> | --bundle-id <id>] [--width <n> --height <n>] [--no-pip] [--record [--fidelity compact|balanced|studio|master] [--codec h264|hevc|prores] [--fps 24|25|30|50|60]] [--sharing private|watch|act] [--on <host>] [--json]
+  scout computer layer record <start|stop> --lease-id <id> [--drive-token <token>] [--screen-id <id>] [--fidelity compact|balanced|studio|master] [--codec h264|hevc|prores] [--fps 24|25|30|50|60] [--output <path>] [--on <host>] [--json]
   scout computer layer share --sharing private|watch|act --lease-id <id> [--drive-token <token>] [--screen-id <id>] [--on <host>] [--json]
   scout computer layer place --apps <id,id,...> --lease-id <id> [--drive-token <token>] [--screen-id <id>] [--on <host>] [--json]
   scout computer layer status --lease-id <id> --screen-id <id> [--drive-token <token>] [--on <host>] [--json]
@@ -113,7 +124,7 @@ const REMOVED_FLAGS: Readonly<Record<string, string>> = {
   input: "--input is not taken: ocr reads an app's window. Name the app with --bundle-id or --pid.",
 };
 
-const BOOLEAN_FLAGS = new Set(["wait", "launch", "full", "no-pip", "pip"]);
+const BOOLEAN_FLAGS = new Set(["wait", "launch", "full", "no-pip", "pip", "record"]);
 
 function parseArgs(args: string[]) {
   const positional: string[] = [];
@@ -352,7 +363,7 @@ async function runComputerCommandWith(
       context.output.writeText(COMPUTER_HELP);
       return;
     }
-    const { flags } = parseArgs(args.slice(2));
+    const { positional, flags } = parseArgs(args.slice(2));
     const layerLeaseId = strFlag(flags, "lease-id");
     const layerRef = layerLeaseId
       ? { leaseId: layerLeaseId, ...(driveToken(flags) ? { driveToken: driveToken(flags) } : {}), ...(strFlag(flags, "screen-id") ? { screenId: strFlag(flags, "screen-id") } : {}) }
@@ -360,6 +371,25 @@ async function runComputerCommandWith(
     const sharing = strFlag(flags, "sharing");
     if (sharing !== undefined && sharing !== "private" && sharing !== "watch" && sharing !== "act") throw new ScoutCliError("--sharing must be private, watch or act");
     if (sharing !== undefined && action !== "open" && action !== "share") throw new ScoutCliError("--sharing goes with layer open or layer share");
+    const parseRecordingFlags = () => {
+      const fidelityRaw = strFlag(flags, "fidelity");
+      if (fidelityRaw !== undefined && !(COMPUTER_RECORDING_FIDELITIES as readonly string[]).includes(fidelityRaw)) {
+        throw new ScoutCliError(`--fidelity must be ${COMPUTER_RECORDING_FIDELITIES.join(", ")}`);
+      }
+      const codecRaw = strFlag(flags, "codec");
+      if (codecRaw !== undefined && !(COMPUTER_RECORDING_CODECS as readonly string[]).includes(codecRaw)) {
+        throw new ScoutCliError(`--codec must be ${COMPUTER_RECORDING_CODECS.join(", ")}`);
+      }
+      const fpsVal = numFlag(flags, "fps");
+      if (fpsVal !== undefined && !(COMPUTER_RECORDING_FPS as readonly number[]).includes(fpsVal)) {
+        throw new ScoutCliError(`--fps must be one of ${COMPUTER_RECORDING_FPS.join(", ")}`);
+      }
+      return {
+        ...(fidelityRaw ? { fidelity: fidelityRaw as ComputerRecordingFidelity } : {}),
+        ...(codecRaw ? { codec: codecRaw as ComputerRecordingCodec } : {}),
+        ...(fpsVal !== undefined ? { fps: fpsVal as ComputerRecordingFps } : {}),
+      };
+    };
     if (action === "status") {
       const status = await client.layerStatus(layerRef);
       const why = typeof status.handoff?.error === "string" ? `\n${status.handoff.error}` : "";
@@ -371,14 +401,29 @@ async function runComputerCommandWith(
       for (const gone of ["pid", "window-id"]) {
         if (flags[gone] !== undefined) throw new ScoutCliError(`--${gone} is not taken by layer open: name apps by bundle id with --apps, and all their open windows move.`);
       }
+      const rec = parseRecordingFlags();
       receipt = await client.layerOpen({
         bundleId: strFlag(flags, "bundle-id"),
         width: numFlag(flags, "width"),
         height: numFlag(flags, "height"),
         pip: flags["no-pip"] ? false : flags.pip ? true : undefined,
+        ...(flags.record ? { record: true } : {}),
+        ...rec,
         ...layerRef,
         ...(strFlag(flags, "apps") ? { apps: strFlag(flags, "apps")!.split(",").map((app) => app.trim()).filter(Boolean) } : {}),
         ...(sharing ? { sharing } : {}),
+      });
+    } else if (action === "record") {
+      const recAction = positional[0];
+      if (recAction !== "start" && recAction !== "stop") {
+        throw new ScoutCliError("layer record needs start or stop");
+      }
+      const rec = parseRecordingFlags();
+      receipt = await client.layerRecord({
+        action: recAction,
+        ...(recAction === "start" ? rec : {}),
+        ...(recAction === "stop" ? { out: strFlag(flags, "output") ?? strFlag(flags, "out") } : {}),
+        ...layerRef,
       });
     } else if (action === "share") {
       if (!sharing) throw new ScoutCliError("layer share needs --sharing private|watch|act");
@@ -399,7 +444,7 @@ async function runComputerCommandWith(
     } else if (action === "pip") {
       receipt = await client.layerPip(layerRef);
     } else {
-      throw new ScoutCliError(`unknown layer subcommand: ${action} (try: open|share|place|close|status|snapshot|pip)`);
+      throw new ScoutCliError(`unknown layer subcommand: ${action} (try: open|record|share|place|close|status|snapshot|pip)`);
     }
     if (context.output.mode === "json") {
       context.output.writeValue(receipt, () => "");

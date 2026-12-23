@@ -246,7 +246,7 @@ export function resolveEffectiveLocalConfig(): LocalConfig {
  * Port defaults for the current OPENSCOUT_INSTANCE: prod keeps OPENSCOUT_PORTS,
  * any other instance gets its own block. Env and ~/.openscout/config.json win.
  */
-function instanceDefaultPorts(): { broker: number; web: number; pairing: number } {
+export function instanceDefaultPorts(): { broker: number; web: number; pairing: number } {
   // The layout reads the instance ledger (read-only): a claimed block wins
   // over the raw hashed slot. Claims happen only in the bootstraps.
   const ports = deriveOpenScoutInstanceLayout().ports;

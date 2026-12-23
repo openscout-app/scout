@@ -655,6 +655,57 @@ describe("planHomeMigration & runHomeMigration", () => {
     expect(second.updatedHostFiles).toHaveLength(0);
   });
 
+  test("a migrated Claude statusline stops invoking a cached CLI without replacing custom scripts", async () => {
+    const { home, platform, env, paths } = createSandbox("linux");
+    const options = { home, platform, env };
+    const wrapper = join(paths.legacySupportDir, "runtime/statusline/claude-statusline.sh");
+    const installed = join(home, ".bun/install/global/node_modules/@openscout/scout/bin/scout");
+    const launcher = join(home, ".local/bin/scout");
+    for (const path of [wrapper, installed, launcher]) mkdirSync(join(path, ".."), { recursive: true });
+    const script = (bin: string) => `#!/bin/sh\nset -eu\nexec '${bin}' statusline claude --delegate "$@"\n`;
+    const stale = script(join(home, ".cache/.bun/bin/scout"));
+    writeFileSync(wrapper, stale, { mode: 0o755 });
+    expect(planHomeMigration(options).hostUpdates).toHaveLength(0);
+    writeFileSync(installed, "#!/bin/sh\n", { mode: 0o644 });
+    symlinkSync(installed, launcher);
+    expect(planHomeMigration(options).hostUpdates).toHaveLength(0);
+    chmodSync(installed, 0o755);
+    writeFileSync(wrapper, stale + "# customized\n");
+    expect(planHomeMigration(options).hostUpdates).toHaveLength(0);
+    writeFileSync(wrapper, stale);
+    expect(planHomeMigration(options).hostUpdates.map(update => update.kind)).toEqual(["claude-statusline"]);
+    await runHomeMigration(options);
+    const moved = join(paths.stateDir, "runtime/statusline/claude-statusline.sh");
+    expect(readFileSync(moved, "utf8")).toBe(script(launcher));
+    expect(statSync(moved).mode & 0o111).toBe(0o111);
+    expect(inspectHomeLayoutStatus(options).migrationPending).toBe(false);
+  });
+
+  test("Linux moves the HUD and repairs its receipt, launcher and user services exactly once", async () => {
+    const { home, platform, env, paths } = createSandbox("linux");
+    const desktop = join(paths.legacySupportDir, "linux-desktop");
+    const bin = join(home, ".local/bin");
+    const units = join(home, ".config/systemd/user");
+    for (const dir of [desktop, bin, units]) mkdirSync(dir, { recursive: true });
+    writeFileSync(join(desktop, "desktop-install.json"), JSON.stringify({ tuiBin: join(desktop, "bin/scout-tui") }));
+    writeFileSync(join(bin, "scout-hud-tui"), "receipt = common.data_home() / 'openscout/linux-desktop/desktop-install.json'", { mode: 0o755 });
+    writeFileSync(join(bin, "scout-notifications"), `exec ${desktop}/scout-notifications.js`, { mode: 0o755 });
+    for (const name of ["scout", "scout-notifications", "another"]) {
+      writeFileSync(join(units, name + ".service"), `ExecStart=${desktop}/run`);
+    }
+    const opts = { home, platform, env };
+    expect(inspectHomeLayoutStatus(opts).pendingHostUpdates).toBe(5);
+    await runHomeMigration(opts);
+    const moved = join(paths.stateDir, "linux-desktop");
+    expect(JSON.parse(readFileSync(join(moved, "desktop-install.json"), "utf8")).tuiBin).toBe(join(moved, "bin/scout-tui"));
+    for (const path of [join(bin, "scout-hud-tui"), join(bin, "scout-notifications"), join(units, "scout.service"), join(units, "scout-notifications.service")]) {
+      expect(readFileSync(path, "utf8")).toContain(moved);
+    }
+    expect(statSync(join(bin, "scout-hud-tui")).mode & 0o111).toBe(0o111);
+    expect(readFileSync(join(units, "another.service"), "utf8")).toContain(desktop);
+    expect(inspectHomeLayoutStatus(opts).migrationPending).toBe(false);
+  });
+
   test("updates Linux systemd user units and repairs stale host configs even after files were already migrated", async () => {
     const xdgConfig = mkdtempSync(join(tmpdir(), "openscout-xdg-config-"));
     sandboxes.push(xdgConfig);

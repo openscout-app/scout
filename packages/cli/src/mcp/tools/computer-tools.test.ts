@@ -376,7 +376,8 @@ describe("MCP scua_* tools", () => {
       expect(keys("scua_focus")).toEqual(["bundleId", "launch", "leaseId", "pid", "windowId"]);
       expect(keys("scua_inspect")).toEqual(["bundleId", "leaseId", "pid", "windowId"]);
       expect(keys("scua_act")).toContain("windowId");
-      expect(keys("scua_layer_open")).toEqual(["apps", "bundleId", "height", "leaseId", "pip", "profile", "record", "sharing", "width"]);
+      expect(keys("scua_layer_open")).toEqual(["apps", "bundleId", "codec", "fidelity", "fps", "height", "leaseId", "pip", "profile", "record", "sharing", "width"]);
+      expect(keys("scua_layer_record")).toEqual(["action", "codec", "fidelity", "fps", "leaseId", "out", "screenId"]);
       expect(keys("scua_layer_place")).toEqual(["apps", "leaseId", "profile", "screenId"]);
       for (const gone of ["imagePath", "app"]) expect(keys("scua_act")).not.toContain(gone);
       for (const gone of ["pointerControl", "showSupervisionLabel", "attentionApproval"]) expect(keys("scua_drive_begin")).not.toContain(gone);

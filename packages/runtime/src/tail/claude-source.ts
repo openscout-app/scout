@@ -3,6 +3,7 @@ import { open as openFile, readdir, stat } from "node:fs/promises";
 import { basename, join } from "node:path";
 
 import { emptyIfMissing } from "./discovery-directory.js";
+import { isProgressNote } from "@openscout/agent-sessions/adapters/claude-code/progress-notes";
 import { classifyClaudeCodePrompt } from "@openscout/agent-sessions/adapters/claude-code/prompt-markup";
 import { compactClassifiedPrompt, type ClassifiedPrompt } from "@openscout/agent-sessions";
 
@@ -414,7 +415,7 @@ function clip(text: string, max = MAX_SUMMARY_LEN): string {
   return flat.length <= max ? flat : flat.slice(0, max - 1) + "…";
 }
 
-function summarizeBlocks(content: unknown): string {
+function summarizeBlocks(content: unknown, model?: unknown): string {
   if (typeof content === "string") return clip(content);
   if (!Array.isArray(content)) return "";
   const parts: string[] = [];
@@ -427,15 +428,17 @@ function summarizeBlocks(content: unknown): string {
     } else if (blockType === "thinking" && typeof blockObj.thinking === "string") {
       // Claude returns thinking blocks with an EMPTY `thinking` field whenever
       // the caller leaves `display` at its default of "omitted" — the default on
-      // every current model, so in practice every Claude transcript is signed
-      // but textless (measured 2026-08-04: 10,428 blocks on this machine, none
-      // with text). `[thinking]` with nothing behind it promises reasoning we
+      // every current model — and private reasoning stays empty under "updates"
+      // too, where only progress notes have text. `[thinking]` with nothing behind it promises reasoning we
       // cannot show, so the default is to drop the beat entirely; operators who
       // want to see that the agent stopped to think can set it back.
       // NB: this is Claude-specific. Kimi's source reads `part.think`, which
       // does carry text, and is deliberately not gated on this setting.
       const thinking = blockObj.thinking.trim();
-      if (thinking) {
+      if (isProgressNote(typeof model === "string" ? model : undefined, thinking)) {
+        // a note to the reader, not reasoning: it reads like any other message
+        parts.push(thinking);
+      } else if (thinking) {
         parts.push(`[thinking] ${blockObj.thinking}`);
       } else if (resolveTailThinkingMode() === "tag") {
         parts.push("[thinking]");
@@ -522,7 +525,7 @@ function classifyKind(rawType: string, blocks: unknown): TailEventKind {
 
 function summaryForType(rawType: string, obj: Record<string, unknown>, blocks: unknown): string {
   if (rawType === "user" || rawType === "assistant") {
-    return summarizeBlocks(blocks);
+    return summarizeBlocks(blocks, (obj.message as Record<string, unknown> | undefined)?.model);
   }
   if (rawType === "permission-mode") {
     return `permission-mode → ${String(obj.permissionMode ?? "")}`;

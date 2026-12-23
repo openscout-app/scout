@@ -67,6 +67,15 @@ describe("runtime bridge management", () => {
     mkdirSync(join(dir, "runtime"));
     writeFileSync(meshBridgeStatePath(dir), JSON.stringify({ state: "running", pid: 123, updatedAt: 1000, token: "private-value", entrypoint: "/tmp/internal-path" }));
     const observed = manager.read().observed;
+    writeFileSync(join(dir, "runtime", "mesh-bridge.launch.json.generation"), JSON.stringify({
+      pid: process.pid, node: "fixture", version: "1", digest: "a".repeat(16), connectedSince: 1, bridgeEpoch: 22,
+    }), { mode: 0o600 });
+    for (const updatedAt of [1000, 100000]) {
+      writeFileSync(meshBridgeStatePath(dir), JSON.stringify({ state: "running", pid: process.pid, processStartedAt: "previous", updatedAt }));
+      const reused = manager.read().observed;
+      expect(reused.stale).toBe(true);
+      expect(reused.bridgeEpoch).toBeUndefined();
+    }
     expect(observed).toEqual({ state: "running", pid: 123, extensionState:"unavailable", artifactDigest:null, extensionVersion:null, updatedAt: 1000, ageMs: 99_000, stale: true });
     expect(JSON.stringify(manager.read())).not.toMatch(/private-value|internal-path/);
   });

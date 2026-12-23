@@ -50,6 +50,13 @@ every current model does. The block is real (it carries a signature, and the
 tokens are billed), but there is no text in it, so the tail has a beat it can
 name and nothing it can quote.
 
+Some thinking blocks do carry words. From Claude Opus 5.5, Claude Sonnet 5.5 and
+Claude Fable 5 on, the short notes a model writes between tool calls ("what I
+found, what I do next") arrive as thinking blocks, and Claude Code asks for
+their text. Scout shows those as ordinary messages, whatever this setting says.
+If you turn on reasoning summaries, Claude marks nothing to tell the two apart,
+so summaries from these models read as messages too.
+
 `tail-thinking` decides what the tail does with those beats:
 
 | Value | Behavior |

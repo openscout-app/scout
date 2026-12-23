@@ -4,6 +4,7 @@ import type { LifecycleProcess, LifecycleTree } from "../app-lifecycle.ts";
 import {
   assertAppNotOlderThanCli,
   excludedAppLocation,
+  findRepoDistDirectory,
   lifecycleProblems,
   parseAppCommand,
   runAppCommand,
@@ -234,6 +235,9 @@ describe("selectInstalledAppBundle", () => {
     ["/Users/you/Apps/Scout.app.openscout-previous/Scout.app", "an install backup"],
     ["/Volumes/Scout 0.6.1/Scout.app", "a read-only volume (a mounted disk image)"],
     ["/Users/you/dev/openscout/apps/macos/dist/Scout.app", "a checkout build"],
+    ["/Users/you/dev/openscout/apps/electron/dist/release/mac-arm64/Scout.app", "a checkout build"],
+    ["/Users/you/dev/openscout/apps/electron/dist/previous/Scout.app", "an install backup"],
+    ["/Users/you/dev/openscout/apps/electron/dist/release.prev/mac-arm64/Scout.app", "an install backup"],
   ];
   for (const [path, reason] of excluded) {
     test(`never launches a Spotlight hit in ${reason}: ${path}`, () => {
@@ -373,6 +377,26 @@ test("the app grammar hands install and update their own arguments", () => {
     .toEqual({ action: "install", args: ["legacy", "--version", "v0.7.1"], json: false });
   expect(parseAppGrammar(["update", "--check"])).toEqual({ action: "update", args: ["--check"], json: false });
   expect(() => parseAppCommand(["update"])).toThrow("not a lifecycle action");
+});
+
+test("findRepoDistDirectory prefers Electron release builds over retired Swift builds and checks workspace children", () => {
+  const electronBuild = "/workspace/app-repo/apps/electron/dist/release/mac-arm64/Scout.app";
+  const swiftBuild = "/workspace/app-repo/apps/macos/dist/Scout.app";
+  expect(findRepoDistDirectory(
+    "/workspace",
+    (path) => path === electronBuild || path === swiftBuild,
+    (dir) => dir === "/workspace" ? ["/workspace/app-repo"] : [],
+  )).toBe(electronBuild);
+  expect(findRepoDistDirectory("/workspace/app-repo/packages/web", (path) => path === swiftBuild))
+    .toBe(swiftBuild);
+  // Rejects symlinked release -> previous rollback targets.
+  expect(findRepoDistDirectory(
+    "/workspace/app-repo",
+    (path) => path === electronBuild,
+    () => [],
+    (path) => path.replace("/dist/release/mac-arm64/", "/dist/previous/"),
+  )).toBeNull();
+  expect(findRepoDistDirectory("/workspace", () => false)).toBeNull();
 });
 
 test("app rejects unsupported flags and extra actions before lifecycle work", () => {

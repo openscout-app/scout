@@ -66,8 +66,9 @@ For first installation, run `omarchy bar put scout.linux --section right`. Exist
 entries retain their placement. After updating, run `omarchy-shell shell rescanPlugins`;
 if the shell retains older compiled plugin code, run `omarchy restart shell`. No files in
 `/usr/share/omarchy` are modified. The menu consumes supported Scout CLI reads;
-budget reads start the web child through `scout server start` before querying
-the feed. They do not launch another broker.
+budget reads use `scout providers usage --cached` directly. The menu can show
+broker status and quotas without a web server. Opening web views requires
+the separate Scout web app.
 
 Install the [notification observer](../../docs/linux-desktop.md) separately if
 you want live notification controls. Without it, that panel reports the missing

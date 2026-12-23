@@ -9,6 +9,7 @@ export type RuntimeContinuitySnapshot = {
   keyId: string | null;
   storePath: string | null;
   messageCount: number | null;
+  peerKeys?: string[];
 };
 
 export type RuntimeContinuityCheck = {
@@ -43,5 +44,8 @@ export function verifyPostRestartContinuity(
   ) {
     mismatches.push(`messageCount regressed (${before.messageCount} -> ${after.messageCount})`);
   }
+  if (before.storePath && !after.storePath) mismatches.push("storePath missing after restart");
+  if (before.messageCount !== null && after.messageCount === null) mismatches.push("messageCount missing after restart");
+  if (before.peerKeys?.some(key => !after.peerKeys?.includes(key))) mismatches.push("trusted mesh peers missing after restart");
   return { ok: mismatches.length === 0, before, after, mismatches };
 }

@@ -1738,12 +1738,12 @@ describe("textless thinking blocks", () => {
     size: 100,
   };
 
-  function parse(content: unknown[]) {
+  function parse(content: unknown[], model?: string) {
     return ClaudeSource.parseLine(
       JSON.stringify({
         type: "assistant",
         timestamp: "2026-08-04T12:00:00.000Z",
-        message: { id: "msg-thinking", content },
+        message: { id: "msg-thinking", model, content },
       }),
       makeContext("claude", transcript),
     );
@@ -1774,6 +1774,12 @@ describe("textless thinking blocks", () => {
     resetTailThinkingModeCache();
     const event = parse([{ type: "thinking", thinking: "Weigh the two fixes.", signature: "x" }]);
     expect(event?.summary).toBe("[thinking] Weigh the two fixes.");
+  });
+
+  test("reads a progress note as a message, from the models that write them as thinking", () => {
+    const note = [{ type: "thinking", thinking: "Both checks pass, so I'm committing next.  \n", signature: "x" }];
+    expect(parse(note, "claude-opus-5-6")).toMatchObject({ kind: "assistant", summary: "Both checks pass, so I'm committing next." });
+    expect(parse(note, "claude-opus-4-8")?.summary).toStartWith("[thinking] ");
   });
 });
 

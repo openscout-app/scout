@@ -16,6 +16,7 @@ import {
 } from "./broker-process-manager.js";
 import {
   DEFAULT_LOCAL_CONFIG,
+  instanceDefaultPorts,
   loadLocalConfig,
   localConfigExists,
   localConfigPath,
@@ -432,6 +433,13 @@ export async function loadOpenScoutOnboardingState(options: OnboardingObservatio
   };
 }
 
+async function recordSetupOnce(currentDirectory: string | undefined, now: number): Promise<void> {
+  const { onboarding } = await readOpenScoutSettings({ currentDirectory });
+  if (onboarding.initRanAt == null) {
+    await writeOpenScoutSettings({ onboarding: { initRanAt: now } }, { currentDirectory });
+  }
+}
+
 export async function ensureOpenScoutOnboardingLocalConfig(options: {
   currentDirectory?: string;
   host?: string;
@@ -441,24 +449,19 @@ export async function ensureOpenScoutOnboardingLocalConfig(options: {
   const shouldWrite = !localConfigExists() || Boolean(options.host || options.ports);
   if (shouldWrite) {
     const current = loadLocalConfig();
+    const defaults = instanceDefaultPorts();
     writeLocalConfig({
       ...current,
       version: 1,
       host: options.host ?? current.host ?? DEFAULT_LOCAL_CONFIG.host,
       ports: {
-        broker: options.ports?.broker ?? current.ports?.broker ?? DEFAULT_LOCAL_CONFIG.ports.broker,
-        web: options.ports?.web ?? current.ports?.web ?? DEFAULT_LOCAL_CONFIG.ports.web,
-        pairing: options.ports?.pairing ?? current.ports?.pairing ?? DEFAULT_LOCAL_CONFIG.ports.pairing,
+        broker: options.ports?.broker ?? current.ports?.broker ?? defaults.broker,
+        web: options.ports?.web ?? current.ports?.web ?? defaults.web,
+        pairing: options.ports?.pairing ?? current.ports?.pairing ?? defaults.pairing,
       },
     });
   }
-  await writeOpenScoutSettings({
-    onboarding: {
-      initRanAt: options.now ?? nowMs(),
-    },
-  }, {
-    currentDirectory: options.currentDirectory,
-  });
+  await recordSetupOnce(options.currentDirectory, options.now ?? nowMs());
   return loadOpenScoutOnboardingState({ currentDirectory: options.currentDirectory });
 }
 
@@ -524,6 +527,15 @@ export async function saveOpenScoutOnboardingProject(input: {
   // An explicit clear needs its own settings contract; this onboarding writer
   // treats omission/empty input as preservation.
   const rootsProvided = sourceRoots.length > 0;
+  const { onboarding, discovery } = existingSettings;
+  const rootsChanged = rootsProvided && (onboarding.sourceRootsAnsweredAt == null
+    || JSON.stringify(sourceRoots) !== JSON.stringify(discovery.workspaceRoots));
+  const harnessChanged = onboarding.harnessChosenAt == null
+    || agents.defaultHarness !== existingSettings.agents.defaultHarness
+    || agents.defaultTransport !== existingSettings.agents.defaultTransport;
+  if (!rootsChanged && !harnessChanged && discovery.contextRoot === contextRoot && onboarding.inputsSavedAt != null) {
+    return loadOpenScoutOnboardingState({ currentDirectory: input.currentDirectory ?? contextRoot });
+  }
 
   await writeOpenScoutSettings({
     discovery: {
@@ -532,8 +544,8 @@ export async function saveOpenScoutOnboardingProject(input: {
     },
     agents,
     onboarding: {
-      ...(rootsProvided ? { sourceRootsAnsweredAt: now } : {}),
-      harnessChosenAt: now,
+      ...(rootsChanged ? { sourceRootsAnsweredAt: now } : {}),
+      ...(harnessChanged ? { harnessChosenAt: now } : {}),
       inputsSavedAt: now,
     },
   }, {
@@ -611,10 +623,9 @@ export async function runOpenScoutOnboardingSetup(input: {
   });
 
   const setup = await initializeOpenScoutSetup({ currentDirectory: contextRoot });
-  const [scoutSkill, claudeStatusline] = await Promise.all([
-    installScoutSkillToHarnesses(),
-    installClaudeStatuslineTool(),
-  ]);
+  // Both installers read-modify-write the same managed-install ledger.
+  const scoutSkill = await installScoutSkillToHarnesses();
+  const claudeStatusline = await installClaudeStatuslineTool();
   let broker = await brokerServiceStatus();
   let brokerWarning: string | null = null;
   let brokerHandoff: OpenScoutBrokerHandoff | null = null;
@@ -679,17 +690,13 @@ export async function markOpenScoutOnboardingCommand(input: {
   now?: number;
 }): Promise<OpenScoutOnboardingState> {
   const now = input.now ?? nowMs();
-  const onboarding = input.command === "setup"
-    ? { initRanAt: now }
-    : input.command === "doctor"
-      ? { doctorRanAt: now }
-      : { runtimesRanAt: now };
-
-  await writeOpenScoutSettings({
-    onboarding,
-  }, {
-    currentDirectory: input.currentDirectory,
-  });
+  if (input.command === "setup") {
+    await recordSetupOnce(input.currentDirectory, now);
+  } else {
+    await writeOpenScoutSettings({
+      onboarding: input.command === "doctor" ? { doctorRanAt: now } : { runtimesRanAt: now },
+    }, { currentDirectory: input.currentDirectory });
+  }
 
   const observed = await observeOnboardingReadiness(input);
   const state = await loadOpenScoutOnboardingState({

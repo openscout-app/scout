@@ -1,5 +1,7 @@
 import {
+  accessSync,
   chmodSync,
+  constants,
   closeSync,
   existsSync,
   fsyncSync,
@@ -9,6 +11,7 @@ import {
   readdirSync,
   readFileSync,
   readSync,
+  realpathSync,
   renameSync,
   rmSync,
   writeFileSync,
@@ -113,6 +116,8 @@ export type HomeMigrationPaths = {
 export type HomeMigrationHostUpdateKind =
   | "launch-agent"
   | "systemd-unit"
+  | "linux-desktop"
+  | "claude-statusline"
   | "claude-settings"
   | "antigravity-hooks";
 
@@ -589,7 +594,7 @@ export function planHomeMigration(options: ScoutHomeOptions = {}): HomeMigration
 }
 
 const LAUNCH_AGENT_PLIST_PATTERN = /^app\.openscout(?:\.[^/]+)?\.plist$/;
-const SYSTEMD_UNIT_PATTERN = /^openscout(?:[-.][^/]+)?\.service$/;
+const SYSTEMD_UNIT_PATTERN = /^(?:openscout(?:[-.][^/]+)?|scout(?:-notifications)?)\.service$/;
 
 type HostTextReplacement = {
   from: string;
@@ -765,6 +770,31 @@ function collectHostReferenceRewrites(
       }
     } else {
       const xdgConfigHome = env.XDG_CONFIG_HOME?.trim() || join(paths.home, ".config");
+      // Plan against the legacy receipt, then re-read its destination after the move.
+      const bin = join(paths.home, ".local", "bin");
+      const desktop = join(paths.stateDir, "linux-desktop");
+      const legacy = join(paths.legacySupportDir, "linux-desktop");
+      const source = lstatSafe(desktop) ? desktop : legacy;
+      if (lstatSafe(source)?.isDirectory()) {
+        for (const file of ["desktop-install.json", "tui-hud-install.json"]) {
+          const planned = planJsonHostRewrite("linux-desktop", join(source, file), serviceReplacements);
+          if (planned) rewrites.push(planned);
+        }
+      }
+      if (lstatSafe(bin)?.isDirectory()) {
+        const launcher = planTextHostRewrite("linux-desktop", join(bin, "scout-notifications"), serviceReplacements);
+        if (launcher) rewrites.push(launcher);
+        // Only replace the exact receipt lookup in previously generated Python helpers.
+        if (lstatSafe(source)?.isDirectory() && lstatSafe(join(source, "desktop-install.json"))?.isFile()) {
+          for (const [name, prefix] of [["scout-hud-tui", "common."], ["scout-menu-common.py", ""]] as const) {
+            const planned = planTextHostRewrite("linux-desktop", join(bin, name), [{
+              from: "receipt = " + prefix + "data_home() / 'openscout/linux-desktop/desktop-install.json'",
+              to: "receipt = Path(" + JSON.stringify(join(desktop, "desktop-install.json")) + ")",
+            }]);
+            if (planned) rewrites.push(planned);
+          }
+        }
+      }
       const systemdDir = join(xdgConfigHome, "systemd", "user");
       const dirStat = lstatSafe(systemdDir);
       if (dirStat && dirStat.isDirectory() && !dirStat.isSymbolicLink()) {
@@ -787,6 +817,26 @@ function collectHostReferenceRewrites(
     const targetHooksDir = join(paths.stateDir, "runtime", "hooks");
     const legacyStatuslineDir = join(paths.legacySupportDir, "runtime", "statusline");
     const targetStatuslineDir = join(paths.stateDir, "runtime", "statusline");
+
+    // A migrated wrapper can still run the old cached Bun install, recreating
+    // legacy runtime/statusline on every Claude render. Only retarget Scout's
+    // exact generated script and only when the local launcher is the new package.
+    if (paths.platform === "linux" && !paths.home.includes("'")) {
+      const launcher = join(paths.home, ".local/bin/scout");
+      const current = join(targetStatuslineDir, "claude-statusline.sh");
+      const wrapper = lstatSafe(current) ? current : join(legacyStatuslineDir, "claude-statusline.sh");
+      const cached = join(paths.home, ".cache/.bun/bin/scout");
+      const script = (bin: string) => `#!/bin/sh\nset -eu\nexec '${bin}' statusline claude --delegate "$@"\n`;
+      const planned = planTextHostRewrite("claude-statusline", wrapper, [{ from: script(cached), to: script(launcher) }]);
+      if (planned?.nextContent === script(launcher)) {
+        try {
+          accessSync(launcher, constants.X_OK);
+          if (realpathSync(launcher) === join(realpathSync(paths.home), ".bun/install/global/node_modules/@openscout/scout/bin/scout")) {
+            rewrites.push(planned);
+          }
+        } catch { /* A missing or broken launcher is never a replacement. */ }
+      }
+    }
 
     const antigravityPlanned = planJsonHostRewrite(
       "antigravity-hooks",

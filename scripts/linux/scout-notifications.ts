@@ -6,7 +6,7 @@ import { request } from "node:http";
 import { StringDecoder } from "node:string_decoder";
 import type { ControlEvent } from "../../packages/protocol/src/events.js";
 import { scoutBrokerPaths } from "../../packages/protocol/src/broker-routes.js";
-import { resolveOpenScoutSupportPaths } from "../../packages/runtime/src/support-paths.js";
+import { resolveOpenScoutSocketDirectory } from "../../packages/runtime/src/instance.js";
 import { defaultSettings, escapeMarkup, NotificationGate, NotificationProjection, parseSettings, SseDecoder, type DesktopNotification, type NotificationSettings } from "./notification-policy.js";
 
 const configPath = process.env.OPENSCOUT_LINUX_NOTIFICATION_CONFIG
@@ -14,7 +14,7 @@ const configPath = process.env.OPENSCOUT_LINUX_NOTIFICATION_CONFIG
 const stateDirectory = join(process.env.XDG_STATE_HOME || join(homedir(), ".local", "state"), "openscout");
 const seenPath = join(stateDirectory, "notification-seen.json");
 const statusPath = join(stateDirectory, "notifications-status.json");
-const socketPath = process.env.OPENSCOUT_BROKER_SOCKET_PATH || join(resolveOpenScoutSupportPaths().runtimeDirectory, "broker.sock");
+const socketPath = process.env.OPENSCOUT_BROKER_SOCKET_PATH || join(resolveOpenScoutSocketDirectory(), "broker.sock");
 
 function atomicJson(path: string, value: unknown): void {
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
@@ -51,7 +51,7 @@ function readJson(path: string): Promise<unknown> {
       response.setEncoding("utf8");
       response.on("data", chunk => {
         body += chunk;
-        if (body.length > 10_000_000) req.destroy(new Error("Broker identity response exceeded its limit"));
+        if (body.length > 10_000_000) req.destroy(new Error("Broker routing response exceeded its limit"));
       });
       response.on("error", reject);
       response.on("end", () => {
@@ -61,7 +61,7 @@ function readJson(path: string): Promise<unknown> {
         } catch (error) { reject(error); }
       });
     });
-    req.setTimeout(5000, () => req.destroy(new Error("Broker identity request timed out")));
+    req.setTimeout(5000, () => req.destroy(new Error("Broker routing request timed out")));
     req.on("error", reject); req.end();
   });
 }
@@ -115,12 +115,8 @@ async function run(): Promise<void> {
   try {
     while (!stopped) {
       try {
-        // Identity-only warm-up avoids loading or notifying historical messages.
-        const identity = await readJson(`${scoutBrokerPaths.v1.snapshot}?scope=identity`);
-        projection.hydrate(identity as Parameters<NotificationProjection["hydrate"]>[0]);
-        // Dedicated metadata endpoint retains idle conversation participants and
-        // active invocation routing without fetching any historical payloads.
-        // Older brokers return 404; never fall back to an unscoped snapshot.
+        // Read routing metadata only. The stream hello supplies the local node ID.
+        // Older brokers may omit display names. The projection falls back to actor IDs.
         const routing = await readJson(scoutBrokerPaths.v1.notificationRouting);
         projection.hydrate(routing as Parameters<NotificationProjection["hydrate"]>[0]);
         await new Promise<void>((resolve, reject) => {

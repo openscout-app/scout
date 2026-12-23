@@ -16,7 +16,7 @@ def main():
     cli = common.scout_binary()
     env = os.environ.copy()
     env.pop('NO_COLOR', None) # This explicitly requested visual terminal needs colors.
-    receipt = common.data_home() / 'openscout/linux-desktop/desktop-install.json'
+    receipt = common.desktop_receipt()
     installed = json.loads(receipt.read_text()) if receipt.exists() else {}
     binary = env.get('SCOUT_TUI_BIN') or installed.get('tuiBin')
     if binary:
