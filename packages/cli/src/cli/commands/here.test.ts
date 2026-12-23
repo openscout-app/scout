@@ -5,7 +5,7 @@ import { join } from "node:path";
 
 import type { ObservedSessionRadar } from "@openscout/protocol";
 
-import type { ScoutBrokerSnapshot } from "../../lib/core/broker/service.ts";
+import type { ScoutBrokerSnapshot } from "../../lib/core/broker/transport.ts";
 import { createScoutCommandContext } from "../context.ts";
 import { shouldEnsureBrokerUptodateForCommand } from "../uptodate.ts";
 import {

@@ -38,7 +38,7 @@ const strangerCloseCode = await new Promise<number>((resolve) => {
   const transport = { current: null as SecureTransport | null };
   socket.onopen = () => {
     transport.current = new SecureTransport(
-      { send: (frame) => socket.send(frame) },
+      { send: (frame) => socket.send(frame as string | Uint8Array<ArrayBuffer>) },
       "initiator",
       generateKeyPair(),
       {},

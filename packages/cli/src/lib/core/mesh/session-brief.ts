@@ -324,6 +324,7 @@ function toFleetSession(
     host,
     local,
     identity: row.identity,
+    ...(row.delivery ? { delivery: row.delivery } : {}),
     links: row.links,
     handle,
     title: row.title,

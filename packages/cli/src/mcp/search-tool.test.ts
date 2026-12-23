@@ -5,6 +5,43 @@ import { OBSERVED_SESSION_RADAR_SCHEMA } from "@openscout/protocol";
 import { createScoutMcpServer } from "./scout-mcp.ts";
 
 describe("unified MCP search tool", () => {
+  test("reports incomplete coverage when the only matching agent is beyond the broker page", async () => {
+    const agents = Array.from({ length: 51 }, (_, i) => {
+      const handle = i === 50 ? "needle" : `worker-${i}`;
+      return { agentId: handle, handle, displayName: handle, selector: `@${handle}`, state: "active" };
+    });
+    const broker = Bun.serve({
+      hostname: "127.0.0.1", port: 0,
+      fetch(request) {
+        const url = new URL(request.url);
+        if (url.pathname !== "/v1/agents/search") return new Response(null, { status: 404 });
+        const limit = Math.min(50, Number(url.searchParams.get("limit")));
+        return Response.json({ candidates: agents.slice(0, limit), totalMatched: agents.length });
+      },
+    });
+    const server = createScoutMcpServer({
+      defaultCurrentDirectory: "/tmp",
+      dependencies: { resolveBrokerUrl: () => broker.url.origin },
+    });
+    const client = new Client({ name: "search-test", version: "1" });
+    const [a, b] = InMemoryTransport.createLinkedPair();
+    try {
+      await Promise.all([server.connect(b), client.connect(a)]);
+      const search = () => client.callTool({ name: "search", arguments: { scope: "agents", query: "needle" } });
+      expect((await search()).structuredContent).toMatchObject({
+        results: [], coverage: { scopes: { agents: "checked" }, truncated: true },
+      });
+      agents.shift();
+      expect((await search()).structuredContent).toMatchObject({
+        results: [{ id: "needle" }], coverage: { truncated: false },
+      });
+    } finally {
+      broker.stop(true);
+      await client.close();
+      await server.close();
+    }
+  });
+
   test("searches agents, hosts, and observed sessions with zero-arg, array queries, filters, since, matchedOn, and coverage", async () => {
     const now = Date.now();
     const server = createScoutMcpServer({

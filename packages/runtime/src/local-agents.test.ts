@@ -862,90 +862,104 @@ describe("local agent prompts", () => {
     expect(execute).not.toContain("Task:");
   });
 
-  test("session-backed ACP harnesses get the operator's text, not the relay envelope", () => {
-    const invocation = {
-      id: "inv-1",
-      requesterId: "operator",
-      requesterNodeId: "node-1",
-      targetAgentId: "grok",
-      action: "consult",
-      task: "What changed in the router?",
-      conversationId: "dm.operator.grok",
-      messageId: "msg-request-1",
-      ensureAwake: true,
-      stream: false,
-      createdAt: 1,
-    } as const;
-    for (const transport of ["grok_acp", "kimi_acp", "cursor_acp", "opencode_acp", "devin_acp", "antigravity_acp"] as const) {
-      for (const sessionBacked of [true, false]) {
-        const endpoint = {
-          id: `endpoint-${transport}`,
-          agentId: "grok",
-          nodeId: "node-1",
-          harness: "grok",
-          transport,
-          state: "idle",
-          metadata: { sessionBacked },
-        } as AgentEndpoint;
-        const prompt = endpointInvocationPrompt(endpoint, "grok", invocation);
-        expect(prompt).toBe("What changed in the router? (From operator through Scout.)");
-        expect(prompt).not.toContain("SCOUT BROKER REPLY MODE");
+  const operatorTurn = {
+    id: "inv-1",
+    origin: { source: "unknown" },
+    requesterId: "operator",
+    requesterNodeId: "node-1",
+    targetAgentId: "codex",
+    action: "consult",
+    task: "What changed in the router?\n  Keep it short.",
+    conversationId: "dm.operator.codex",
+    messageId: "msg-request-1",
+    ensureAwake: true,
+    stream: false,
+    createdAt: 1,
+  } as const;
+
+  function promptEndpoint(transport: AgentEndpoint["transport"], sessionBacked = true): AgentEndpoint {
+    return {
+      id: "endpoint-1",
+      agentId: "codex",
+      nodeId: "node-1",
+      harness: "codex",
+      transport,
+      state: "idle",
+      metadata: { sessionBacked },
+    } as AgentEndpoint;
+  }
+
+  test("new and continued direct-return turns send the operator's exact text", () => {
+    for (const transport of [
+      "codex_app_server", "claude_stream_json", "pi_rpc", "grok_acp", "kimi_acp",
+      "cursor_acp", "opencode_acp", "devin_acp", "antigravity_acp",
+    ] as const) {
+      for (const session of ["new", "existing"] as const) {
+        const endpoint = promptEndpoint(transport, session === "existing");
+        expect(endpointInvocationPrompt(endpoint, "codex", {
+          ...operatorTurn, execution: { session },
+        })).toBe(operatorTurn.task);
       }
     }
   });
 
-  test("ACP asks that need explicit completion keep the reply instructions", () => {
-    const endpoint = {
-      id: "endpoint-grok",
-      agentId: "grok",
-      nodeId: "node-1",
-      harness: "grok",
-      transport: "grok_acp",
-      state: "idle",
-      metadata: { sessionBacked: true },
-    } as AgentEndpoint;
-    const prompt = endpointInvocationPrompt(endpoint, "grok", {
-      id: "inv-1",
-      requesterId: "operator",
-      requesterNodeId: "node-1",
-      targetAgentId: "grok",
-      action: "consult",
-      task: "Finish the migration.",
-      conversationId: "dm.operator.grok",
-      messageId: "msg-request-1",
-      ensureAwake: true,
-      stream: false,
-      createdAt: 1,
-      metadata: { completion: { mode: "explicit" }, completionFlightId: "flt-1" },
+  test("an unverified remote operator keeps Scout provenance unlike the local operator", () => {
+    const endpoint = promptEndpoint("codex_app_server");
+    const actor = { actorId: "operator", rootActorId: "operator" };
+    expect(endpointInvocationPrompt(endpoint, "codex", {
+      ...operatorTurn,
+      metadata: { attribution: { ...actor, source: "local-admin" } },
+    })).toBe(operatorTurn.task);
+
+    const remote = endpointInvocationPrompt(endpoint, "codex", {
+      ...operatorTurn,
+      requesterNodeId: "node-2",
+      metadata: { attribution: { ...actor, source: "unverified", peerKeyId: "operator" } },
     });
-    expect(prompt).toContain("SCOUT BROKER REPLY MODE");
-    expect(prompt).toContain("explicit completion");
+    expect(remote).toContain("ScoutReplyContext");
+    expect(remote).toContain('"fromAgentId": "operator"');
   });
 
-  test("session-backed non-ACP endpoints still get the attached-session prompt", () => {
-    const endpoint = {
-      id: "endpoint-codex",
-      agentId: "codex",
-      nodeId: "node-1",
-      harness: "codex",
-      transport: "codex_app_server",
-      state: "idle",
-      metadata: { sessionBacked: true },
-    } as AgentEndpoint;
-    const prompt = endpointInvocationPrompt(endpoint, "codex", {
-      id: "inv-1",
-      requesterId: "operator",
-      requesterNodeId: "node-1",
-      targetAgentId: "codex",
-      action: "consult",
-      task: "What changed in the router?",
-      conversationId: "dm.operator.codex",
-      messageId: "msg-request-1",
-      ensureAwake: true,
-      stream: false,
-      createdAt: 1,
+  test("operator prompts keep attachments, user context and fork provenance", () => {
+    const prompt = endpointInvocationPrompt(promptEndpoint("codex_app_server"), "codex", {
+      ...operatorTurn,
+      execution: { session: "fork", forkFromSessionId: "session-1" },
+      context: {
+        focus: "routing",
+        [SCOUT_MESSAGE_ATTACHMENTS_CONTEXT_KEY]: [
+          { id: "att-1", mediaType: "image/png", fileName: "router.png", url: "https://example.org/router.png" },
+        ],
+      },
     });
-    expect(prompt).toContain("SCOUT BROKER REPLY MODE");
+    expect(prompt.startsWith(operatorTurn.task)).toBe(true);
+    expect(prompt).toContain("Attachments:");
+    expect(prompt).toContain("https://example.org/router.png");
+    expect(prompt).toContain('Context: {"focus":"routing"}');
+    expect(prompt).toContain("picks up from session-1");
+    expect(prompt).not.toMatch(/<!-- SCOUT|ScoutReplyContext|<details>|Task:/);
+  });
+
+  test("peer asks keep their transport's reply contract even with a UI source", () => {
+    const peer = { ...operatorTurn, requesterId: "reviewer", metadata: { source: "scout-web" } };
+    for (const sessionBacked of [true, false]) {
+      const prompt = endpointInvocationPrompt(promptEndpoint("codex_app_server", sessionBacked), "codex", peer);
+      expect(prompt).toContain("SCOUT BROKER REPLY MODE");
+      expect(prompt).toContain("ScoutReplyContext");
+      expect(prompt).toContain('"fromAgentId": "reviewer"');
+    }
+    expect(endpointInvocationPrompt(promptEndpoint("grok_acp"), "codex", peer))
+      .toBe(buildPlainAcpInvocationPrompt(peer));
+  });
+
+  test("operator asks that need explicit completion keep the reply instructions", () => {
+    for (const transport of ["codex_app_server", "grok_acp"] as const) {
+      const prompt = endpointInvocationPrompt(promptEndpoint(transport), "codex", {
+        ...operatorTurn,
+        metadata: { completion: { mode: "explicit" }, completionFlightId: "flt-1" },
+      });
+      expect(prompt).toContain("SCOUT BROKER REPLY MODE");
+      expect(prompt).toContain("explicit completion");
+    }
   });
 
   test("wake nudge delivers direct messages without reply marker instructions", () => {

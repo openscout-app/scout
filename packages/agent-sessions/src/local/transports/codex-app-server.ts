@@ -130,7 +130,7 @@ export type CodexAppServerSessionOptions = {
   }) => Promise<boolean>;
   /** Optional owner lifetime; checked before launching or starting a turn. */
   signal?: AbortSignal;
-  /** Bounds startup/handshake only; never limits a running inference turn. */
+  /** Bounds startup/handshake only; never limits a running inference turn. Default 60s, or OPENSCOUT_CODEX_STARTUP_TIMEOUT_MS. */
   startupTimeoutMs?: number;
   /** Bounds each control response (including submission acknowledgement). */
   controlRequestTimeoutMs?: number;
@@ -152,6 +152,17 @@ export type CodexAppServerSessionOptions = {
 };
 
 export const DEFAULT_CODEX_IDLE_PARK_MS = 60 * 60 * 1000;
+export const DEFAULT_CODEX_STARTUP_TIMEOUT_MS = 60_000;
+
+export function resolveCodexStartupTimeoutMs(
+  value: number | undefined,
+  env: Record<string, string | undefined> = process.env,
+): number {
+  if (typeof value === "number" && Number.isFinite(value) && value > 0) return value;
+  const fromEnv = Number(env.OPENSCOUT_CODEX_STARTUP_TIMEOUT_MS);
+  if (env.OPENSCOUT_CODEX_STARTUP_TIMEOUT_MS?.trim() && Number.isFinite(fromEnv) && fromEnv > 0) return fromEnv;
+  return DEFAULT_CODEX_STARTUP_TIMEOUT_MS;
+}
 
 export function resolveCodexIdleParkMs(value: number | undefined, env: Record<string, string | undefined> = process.env): number {
   if (typeof value === "number" && Number.isFinite(value) && value >= 0) return value;
@@ -349,16 +360,19 @@ export class CodexAppServerRequesterTimeoutError extends Error {
 export class CodexAppServerControlError extends Error {
   readonly code: "CODEX_APP_SERVER_CONTROL_TIMEOUT" | "CODEX_APP_SERVER_CONTROL_ABORTED";
   readonly method: string;
+  readonly phase?: string;
   readonly timeoutMs?: number;
   readonly submissionUnknown: boolean;
 
-  constructor(input: { method: string; timeoutMs?: number; submissionUnknown?: boolean; aborted?: boolean }) {
+  constructor(input: { method: string; phase?: string; timeoutMs?: number; submissionUnknown?: boolean; aborted?: boolean }) {
+    const phaseNote = input.phase && input.phase !== input.method ? ` (during ${input.phase})` : "";
     super(input.aborted
-      ? `Aborted while waiting for Codex app-server ${input.method}.`
-      : `Timed out after ${input.timeoutMs}ms waiting for Codex app-server ${input.method}.`);
+      ? `Aborted while waiting for Codex app-server ${input.method}${phaseNote}.`
+      : `Timed out after ${input.timeoutMs}ms waiting for Codex app-server ${input.method}${phaseNote}.`);
     this.name = "CodexAppServerControlError";
     this.code = input.aborted ? "CODEX_APP_SERVER_CONTROL_ABORTED" : "CODEX_APP_SERVER_CONTROL_TIMEOUT";
     this.method = input.method;
+    this.phase = input.phase;
     this.timeoutMs = input.timeoutMs;
     this.submissionUnknown = input.submissionUnknown === true;
   }
@@ -1327,16 +1341,21 @@ export class CodexAppServerTransport {
 
     const controller = new AbortController();
     const ownerSignal = this.options.signal;
-    const onAbort = () => controller.abort(new CodexAppServerControlError({ method: "startup", aborted: true }));
+    let startupPhase = "startup";
+    const setPhase = (phase: string) => { startupPhase = phase; };
+    const onAbort = () => controller.abort(new CodexAppServerControlError({ method: "startup", phase: startupPhase, aborted: true }));
     ownerSignal?.addEventListener("abort", onAbort, { once: true });
-    const timeoutMs = controlDeadlineMs(this.options.startupTimeoutMs);
-    const timer = setTimeout(() => controller.abort(new CodexAppServerControlError({ method: "startup", timeoutMs })), timeoutMs);
+    const timeoutMs = resolveCodexStartupTimeoutMs(this.options.startupTimeoutMs, this.options.processEnv ?? this.options.env ?? process.env);
+    const startupRpcTimeoutMs = this.options.controlRequestTimeoutMs ?? timeoutMs;
+    const timer = setTimeout(() => controller.abort(new CodexAppServerControlError({ method: "startup", phase: startupPhase, timeoutMs })), timeoutMs);
     this.startupSignal = controller.signal;
     let startup!: Promise<void>;
     startup = (async () => {
       try {
-        await waitForStartup(this.startSession(controller.signal), controller.signal);
+        await waitForStartup(this.startSession(controller.signal, setPhase, startupRpcTimeoutMs), controller.signal);
       } catch (error) {
+        // Record the failure before closing so timed-out starts leave a trace in stderr.log.
+        this.writeLog(this.stderrLogPath, `[openscout] ${errorMessage(error)}\n`);
         // Share cleanup with every startup waiter. Never let an old failure
         // detach the connection created by a later startup attempt.
         const failedConnection = this.connection;
@@ -1344,6 +1363,7 @@ export class CodexAppServerTransport {
         this.connection = null;
         failedConnection?.detach();
         await failedConnection?.close();
+        await this.wireLog.flush().catch(() => undefined);
         throw error;
       } finally {
         clearTimeout(timer);
@@ -1356,15 +1376,21 @@ export class CodexAppServerTransport {
     await startup;
   }
 
-  private async startSession(signal: AbortSignal): Promise<void> {
+  private async startSession(
+    signal: AbortSignal,
+    setPhase: (phase: string) => void = () => undefined,
+    rpcTimeoutMs?: number,
+  ): Promise<void> {
     this.setPersistenceActive(true);
     signal.throwIfAborted();
     await this.wireLog.flush();
     signal.throwIfAborted();
     // This prompt file is observational; baseInstructions goes over JSON-RPC.
+    setPhase("prompt_persist");
     this.promptDirty = true;
     await this.persistPrompt();
     this.proactiveShutdown = null;
+    setPhase("cwd_check");
     try {
       await assertCodexWorkingDirectory(this.options.cwd, this.options.agentName);
     } catch (error) {
@@ -1397,6 +1423,7 @@ export class CodexAppServerTransport {
         })();
         daemonVersion = executable ? readCodexAppServerDaemonVersion({ executable, env }) : null;
       }
+      setPhase("socket_connect");
       connection = await connectCodexAppServerSocket({
         socketPath: connectionConfig.socketPath,
         handlers,
@@ -1414,6 +1441,7 @@ export class CodexAppServerTransport {
     } else {
       const launchArgs = normalizeCodexAppServerLaunchArgs(this.options.launchArgs);
       const codexExecutable = resolveCodexExecutable(env);
+      setPhase("mcp_launch_config");
       const scoutMcp = await resolveScoutMcpCodexLaunch({
         currentDirectory: this.options.cwd,
         env,
@@ -1426,6 +1454,7 @@ export class CodexAppServerTransport {
       if (scoutMcp.unknownReason) {
         this.writeLog(this.stderrLogPath, `[openscout] ${scoutMcp.unknownReason}\n`);
       }
+      setPhase("spawn");
       connection = spawnCodexAppServerStdioConnection({
         executable: codexExecutable,
         args: [
@@ -1456,12 +1485,13 @@ export class CodexAppServerTransport {
       version: "0.0.0",
     };
 
+    setPhase("initialize");
     const initialized = await this.request<InitializeResult>("initialize", {
       clientInfo,
       capabilities: {
         experimentalApi: true,
       },
-    });
+    }, rpcTimeoutMs);
     this.notify("initialized");
     this.serverIdentity = buildCodexAppServerIdentity({
       connection,
@@ -1471,7 +1501,8 @@ export class CodexAppServerTransport {
 
     signal.throwIfAborted();
     if (this.options.noMcp || this.options.profiledScoutMcp) {
-      const response = await this.request("config/read", { cwd: this.options.cwd }).catch(() => {
+      setPhase("config/read");
+      const response = await this.request("config/read", { cwd: this.options.cwd }, rpcTimeoutMs).catch(() => {
         throw new Error("Cannot verify the restricted Codex launch. Check app-server config/read support.");
       });
       verifyRestrictedCodexConfig(response, this.options.profiledScoutMcp?.enabledTools);
@@ -1479,20 +1510,27 @@ export class CodexAppServerTransport {
     }
     // A wake resumes the parked thread or fails; it never falls back to a new
     // thread. A failed wake stays parked, so a later message tries again.
-    await this.resumeOrStartThread(signal, this.parked ? this.durableThreadId : null);
+    await this.resumeOrStartThread(signal, this.parked ? this.durableThreadId : null, setPhase, rpcTimeoutMs);
     this.parked = false;
     signal.throwIfAborted();
+    setPhase("state_persist");
     await this.persistState();
     signal.throwIfAborted();
   }
 
-  private async resumeOrStartThread(signal: AbortSignal, parkedThreadId: string | null = null): Promise<void> {
+  private async resumeOrStartThread(
+    signal: AbortSignal,
+    parkedThreadId: string | null = null,
+    setPhase: (phase: string) => void = () => undefined,
+    rpcTimeoutMs?: number,
+  ): Promise<void> {
     const requestedThreadId = this.options.threadId?.trim() || parkedThreadId || null;
     const storedThreadId = requestedThreadId ?? await readOptionalFile(this.threadIdPath);
     signal.throwIfAborted();
     if (storedThreadId) {
       const threadOrigin = requestedThreadId ? "requested" : "stored";
       try {
+        setPhase("thread/resume");
         const resumed = await this.request<ThreadResumeResult>("thread/resume", {
           threadId: storedThreadId,
           cwd: this.options.cwd,
@@ -1500,7 +1538,7 @@ export class CodexAppServerTransport {
           baseInstructions: this.options.systemPrompt,
           persistExtendedHistory: true,
           ...this.attachedRuntimeParams(),
-        });
+        }, rpcTimeoutMs);
         this.threadId = resumed.thread.id;
         this.threadPath = resumed.thread.path ?? null;
         await this.persistThreadId({ confirmed: true });
@@ -1541,6 +1579,7 @@ export class CodexAppServerTransport {
       throw new Error(`Codex app-server session for ${this.options.agentName} requires an existing thread${detail}.`);
     }
 
+    setPhase("thread/start");
     const started = await this.request<ThreadStartResult>("thread/start", {
       cwd: this.options.cwd,
       ...this.threadPermissions(),
@@ -1550,7 +1589,7 @@ export class CodexAppServerTransport {
       persistExtendedHistory: true,
       ...this.attachedRuntimeParams(),
       ...(this.connectionConfig.mode === "attach" ? { threadSource: "user" } : {}),
-    });
+    }, rpcTimeoutMs);
     this.threadId = started.thread.id;
     this.threadPath = started.thread.path ?? null;
     if (this.durableThreadId !== this.threadId) {
@@ -1558,14 +1597,15 @@ export class CodexAppServerTransport {
     }
     await this.persistThreadId();
     signal.throwIfAborted();
-    await this.nameStartedThread(started.thread.id);
+    setPhase("thread/name/set");
+    await this.nameStartedThread(started.thread.id, rpcTimeoutMs);
   }
 
-  private async nameStartedThread(threadId: string): Promise<void> {
+  private async nameStartedThread(threadId: string, rpcTimeoutMs?: number): Promise<void> {
     const name = this.options.threadName?.trim();
     if (!name) return;
     try {
-      await this.request("thread/name/set", { threadId, name });
+      await this.request("thread/name/set", { threadId, name }, rpcTimeoutMs);
     } catch (error) {
       this.writeLog(
         this.stderrLogPath,

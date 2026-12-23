@@ -1,10 +1,8 @@
 import type { ScoutCommandContext } from "../context.ts";
 import { defaultScoutContextDirectory } from "../context.ts";
 import { parseInboxCommandOptions } from "../options.ts";
-import {
-  loadScoutMessages,
-  resolveScoutSenderId,
-} from "../../lib/core/broker/service.ts";
+import { loadScoutMessages } from "../../lib/core/broker/messages.ts";
+import { resolveScoutSenderId } from "../../lib/core/broker/sender.ts";
 import { renderScoutMessageList } from "../../lib/ui/terminal/broker.ts";
 
 function newestMessagesFirst<T extends { createdAt: number }>(messages: T[]): T[] {

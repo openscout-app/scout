@@ -46,6 +46,11 @@ import {
 import {
   inspectMeshBridgeCredentialConfig,
   inspectNodeIdentity,
+  resolveMeshBridgeDesiredState,
+  resolveMeshBridgeExtension,
+  resolveMeshRendezvousPublishConfig,
+  type MeshBridgeDesiredState,
+  type MeshBridgeExtension,
   type NodeIdentityInspection,
 } from "@openscout/runtime/mesh";
 import {
@@ -53,14 +58,11 @@ import {
   sharedMcpOptInPath,
   type SharedMcpOptIn,
 } from "@openscout/runtime/extensions";
-import { readLocalAccountRecord, type LocalAccountRecord } from "../../../../runtime/src/account-record.ts";
-import { resolveMeshBridgeExtension, type MeshBridgeExtension } from "../../../../runtime/src/mesh-bridge-extension.ts";
-import { resolveMeshBridgeDesiredState, type MeshBridgeDesiredState } from "../../../../runtime/src/mesh-bridge-supervisor.ts";
-import { resolveMeshRendezvousPublishConfig } from "../../../../runtime/src/mesh-rendezvous.ts";
-import { readSystemdUnitServiceDefinition, resolveSystemdUserUnitName, systemdUserUnitDirectory } from "../../../../runtime/src/systemd-user-service.ts";
+import { readLocalAccountRecord, type LocalAccountRecord } from "@openscout/runtime/routing";
+import { readSystemdUnitServiceDefinition, resolveSystemdUserUnitName, systemdUserUnitDirectory } from "@openscout/runtime/daemon";
 
-import { argvZeroIs, readProcessTable, type ProcessRecord } from "../../cli/app-lifecycle.ts";
-import { resolveCliVersionInfo } from "../../cli/version.ts";
+import { argvZeroIs, readProcessTable, type ProcessRecord } from "./app-lifecycle.ts";
+import { resolveCliVersionInfo } from "../shared/version.ts";
 import { loadHostManifest, type HostManifest } from "./host-manifest.ts";
 import {
   classifyScoutBundleId,

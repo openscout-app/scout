@@ -7,8 +7,8 @@ import {
   isScoutFlightWaitTimeoutError,
   ScoutFlightWaitError,
   type ScoutFlightHandoffEvent,
-  type ScoutFlightRecord,
-} from "./service.ts";
+} from "@openscout/runtime/client";
+import type { ScoutFlightRecord } from "./transport.ts";
 
 export { DEFAULT_INLINE_ASK_TIMEOUT_SECONDS, MAX_INLINE_ASK_TIMEOUT_SECONDS };
 

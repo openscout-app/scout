@@ -135,6 +135,7 @@ export * from "./feed-work.js";
 export * from "./access-evaluator.js";
 export * from "./shares.js";
 export * from "./presence-fleet.js";
+export * from "./collab-room.js";
 export * from "./access-evaluator-cases.js";
 export * from "./turn-credentials.js";
 export * from "./workload-grant.js";

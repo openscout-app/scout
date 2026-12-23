@@ -43,8 +43,8 @@ import {
   deleteKeychainSecret,
   revokeMeshBridgeCredential,
   storeKeychainSecret,
-} from "../../mcp/mesh-bridge-connect.ts";
-import { meshBridgeTokenFilePath, readKeychainSecret, type ScoutMeshBridgeConfigFile } from "../../mcp/mesh-bridge.ts";
+} from "../../lib/core/mesh/bridge-connect.ts";
+import { meshBridgeTokenFilePath, readKeychainSecret, type ScoutMeshBridgeConfigFile } from "../../lib/core/mesh/bridge-config.ts";
 import type { ScoutCommandContext } from "../context.ts";
 import { ScoutCliError } from "../errors.ts";
 

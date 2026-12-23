@@ -24,6 +24,8 @@ describe("taskReadyListed", () => {
     expect(taskReadyListed({ ...ready, heldAt: 20 }, 15)).toBe(false);
     expect(taskReadyListed({ ...ready, heldAt: 20 }, 25)).toBe(true);
     expect(taskReadyListed({ ...ready, state: "continued" })).toBe(false);
+    // Done is final: a later change to the work does not bring it back.
+    expect(taskReadyListed({ ...ready, state: "done", doneAt: 20 }, 25)).toBe(false);
   });
 });
 

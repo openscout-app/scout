@@ -4,7 +4,8 @@ import type { DeskCallout, DeskCalloutTone, DeskLooseEnd, DeskStateSnapshot } fr
 import { defaultDeskRoutinesDir, discoverDeskRoutines } from "@openscout/runtime";
 import type { ScoutCommandContext } from "../context.ts";
 import { ScoutCliError } from "../errors.ts";
-import { resolveScoutBrokerUrl } from "../../lib/core/broker/service.ts";
+import { requestBrokerJson } from "../../lib/core/broker/request.ts";
+import { resolveScoutBrokerUrl } from "../../lib/core/broker/url.ts";
 
 const DESK_USAGE = `Usage:
   scout desk [status]
@@ -40,14 +41,11 @@ function normalizeFlagArgs(args: string[]): string[] {
 }
 
 async function fetchDeskJson<T>(path: string, init?: RequestInit): Promise<T> {
-  const response = await fetch(new URL(path, resolveScoutBrokerUrl()), init);
-  const payload = await response.json().catch(() => ({})) as T & { error?: string; detail?: string };
-  if (!response.ok) {
-    throw new ScoutCliError(
-      payload.detail ? `${payload.error}: ${payload.detail}` : payload.error || `desk request failed (${response.status})`,
-    );
-  }
-  return payload;
+  return requestBrokerJson<T>(resolveScoutBrokerUrl(), path, init, {
+    fallbackPrefix: "desk request failed",
+    errorFormat: "error-with-detail",
+    errorClass: "cli",
+  });
 }
 
 async function runCalloutSubcommand(context: ScoutCommandContext, rawArgs: string[]): Promise<void> {

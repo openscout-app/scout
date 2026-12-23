@@ -4,7 +4,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import type { SessionNameSetResult } from "@openscout/protocol";
 
-import { registerSessionRenameTools } from "../../mcp/session-rename.ts";
+import { registerSessionRenameTools } from "../../mcp/tools/session-rename.ts";
 import { ScoutCliError } from "../errors.ts";
 import { parseSessionRenameArgs, renderSessionRename } from "./session-rename.ts";
 

@@ -1,6 +1,6 @@
 import { loadLaunchConfig } from './bridge-config.ts';
 import { eventBrokerClient as detachedEvents } from './mcp-events.ts';
-import { eventBrokerClient as cliEvents } from '../../cli/src/mcp/mcp-events.ts';
+import { eventBrokerClient as cliEvents } from '../../cli/src/mcp/transport/mcp-events.ts';
 import { eventsKeyFile, loopbackProofHeaders, readLoopbackKey } from '@openscout/runtime/client';
 import { expect, test } from 'bun:test';
 import { mkdtempSync, writeFileSync, readFileSync } from 'node:fs';

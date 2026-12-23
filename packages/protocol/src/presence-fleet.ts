@@ -57,12 +57,31 @@ export interface EnqueueSessionFollowupInput {
   shareId?: string;
 }
 
-export type PairingAnchorSurface = "diff" | "show" | "doc" | "thread";
+export type PairingAnchorSurface = "diff" | "show" | "doc" | "thread" | "demo" | "canvas";
+
+export type PresenceActorKind = "person" | "agent";
+
+export type PresenceActivity = "idle" | "typing" | "dictating" | "working";
+
+export interface PresencePointer {
+  containerId: string;
+  normX: number;
+  normY: number;
+}
+
+export interface PresenceSelection {
+  containerId: string;
+  from: number;
+  to: number;
+}
 
 export interface PairingSemanticAnchor {
   surface: PairingAnchorSurface;
   resourceId: string;
   revision: string;
+  frameId?: string;
+  elementId?: string;
+  quote?: string;
   sha256?: string;
   hunkFingerprint?: string;
   line?: number;
@@ -81,13 +100,21 @@ export interface PairingSharedLane {
 
 export interface PairingPresenceState {
   principalId: string;
+  actorKind?: PresenceActorKind;
   displayName?: string;
+  avatarUrl?: string;
+  harness?: string;
   tabIncarnation: string;
   resourceKind: "project" | "session" | "work" | "show";
   resourceId: string;
+  frameId?: string;
   shareId?: string;
   authGeneration: number;
   anchor?: PairingSemanticAnchor;
+  pointer?: PresencePointer;
+  selection?: PresenceSelection;
+  activity?: PresenceActivity;
+  cursorChat?: string;
   followingPrincipalId?: string;
   lane?: PairingSharedLane;
   updatedAt: number;
@@ -96,13 +123,21 @@ export interface PairingPresenceState {
 
 export interface PublishPairingPresenceInput {
   principalId: string;
+  actorKind?: PresenceActorKind;
   displayName?: string;
+  avatarUrl?: string;
+  harness?: string;
   tabIncarnation: string;
   resourceKind: "project" | "session" | "work" | "show";
   resourceId: string;
+  frameId?: string;
   shareId?: string;
   authGeneration?: number;
   anchor?: PairingSemanticAnchor;
+  pointer?: PresencePointer;
+  selection?: PresenceSelection;
+  activity?: PresenceActivity;
+  cursorChat?: string;
   followingPrincipalId?: string;
   lane?: PairingSharedLane;
   ttlMs?: number;

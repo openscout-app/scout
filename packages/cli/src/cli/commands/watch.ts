@@ -1,11 +1,8 @@
 import type { ScoutCommandContext } from "../context.ts";
 import { defaultScoutContextDirectory } from "../context.ts";
 import { parseWatchCommandOptions } from "../options.ts";
-import {
-  loadScoutMessages,
-  watchScoutMessages,
-  type ScoutBrokerMessageRecord,
-} from "../../lib/core/broker/service.ts";
+import { loadScoutMessages, watchScoutMessages } from "../../lib/core/broker/messages.ts";
+import type { ScoutBrokerMessageRecord } from "../../lib/core/broker/transport.ts";
 import {
   renderScoutMessage,
   renderScoutMessageList,

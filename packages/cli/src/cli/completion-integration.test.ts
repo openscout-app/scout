@@ -58,19 +58,19 @@ for (const shell of ["bash", "zsh"] as const) {
       `source "$1"; COMP_WORDS=(scout extensions in); COMP_CWORD=2; _scout; printf '%s\\n' "\${COMPREPLY[@]}"`,
       `source "$1"; COMP_WORDS=(scout mesh approvals w); COMP_CWORD=3; _scout; printf '%s\\n' "\${COMPREPLY[@]}"`,
       `source "$1"; COMP_WORDS=(scout ask --ha); COMP_CWORD=2; _scout; printf '%s\\n' "\${COMPREPLY[@]}"`,
-      `source "$1"; COMP_WORDS=(scout --json search --harness codex q); COMP_CWORD=5; _scout; printf '%s\\n' "\${COMPREPLY[@]}"`,
+      `source "$1"; COMP_WORDS=(scout --json search query --harness codex --af); COMP_CWORD=6; _scout; printf '%s\\n' "\${COMPREPLY[@]}"`,
       `source "$1"; COMP_WORDS=(scout --instance dev ext); COMP_CWORD=3; _scout; printf '%s\\n' "\${COMPREPLY[@]}"`,
     ] : [
       `compdef() { :; }; compadd() { shift; print -rl -- "$@"; }; source "$1"; words=(scout extensions in); CURRENT=3; _scout`,
       `compdef() { :; }; compadd() { shift; print -rl -- "$@"; }; source "$1"; words=(scout mesh approvals w); CURRENT=4; _scout`,
       `compdef() { :; }; compadd() { shift; print -rl -- "$@"; }; source "$1"; words=(scout ask --ha); CURRENT=3; _scout`,
-      `compdef() { :; }; compadd() { shift; print -rl -- "$@"; }; source "$1"; words=(scout --json search --harness codex q); CURRENT=6; _scout`,
+      `compdef() { :; }; compadd() { shift; print -rl -- "$@"; }; source "$1"; words=(scout --json search query --harness codex --af); CURRENT=7; _scout`,
       `compdef() { :; }; compadd() { shift; print -rl -- "$@"; }; source "$1"; words=(scout --instance dev ext); CURRENT=4; _scout`,
     ];
     for (const [i, script] of tests.entries()) {
       const result = await run(executable!, ["-c", script, "fixture", file]);
       expect(result.stderr).toBe(""); expect(result.code).toBe(0);
-      expect(result.stdout.trim()).toBe(["install", "watch", "--harness", "query", "extensions"][i]!);
+      expect(result.stdout.trim()).toBe(["install", "watch", "--harness", "--after", "extensions"][i]!);
     }
   });
 }

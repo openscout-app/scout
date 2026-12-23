@@ -1,6 +1,11 @@
 import { constants, copyFileSync, existsSync, mkdtempSync, rmSync, statSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
+import {
+  DEFAULT_ANTIGRAVITY_APP_DATA_DIR,
+  isValidAntigravityAppDataDir,
+  resolveAntigravitySessionAppDataDir,
+} from "./app-data-dir.js";
 
 /**
  * agy answers a failed turn (quota, an API error, a broken session) with a
@@ -41,9 +46,17 @@ async function loadDatabase(): Promise<DatabaseCtor | null> {
   return databaseCtor;
 }
 
-export function antigravityConversationPath(nativeSessionId: string, home = homedir()): string | null {
+export function antigravityConversationPath(
+  nativeSessionId: string,
+  home = homedir(),
+  appDataDir?: string,
+): string | null {
   if (!NATIVE_SESSION_ID.test(nativeSessionId)) return null;
-  return join(home, ".gemini", "antigravity-cli", "conversations", `${nativeSessionId}.db`);
+  const resolvedDir = appDataDir !== undefined
+    ? (isValidAntigravityAppDataDir(appDataDir) ? appDataDir.trim() : null)
+    : (resolveAntigravitySessionAppDataDir(nativeSessionId, home) ?? DEFAULT_ANTIGRAVITY_APP_DATA_DIR);
+  if (!resolvedDir) return null;
+  return join(home, ".gemini", resolvedDir, "conversations", `${nativeSessionId}.db`);
 }
 
 function walIsEmpty(file: string): boolean {
@@ -89,8 +102,12 @@ function withSteps<A>(Ctor: DatabaseCtor, file: string, read: (database: Databas
 }
 
 /** The last step index before a prompt, or -1. Null when the log can't be read. */
-export async function antigravityLastStepIndex(nativeSessionId: string, home?: string): Promise<number | null> {
-  const file = antigravityConversationPath(nativeSessionId, home);
+export async function antigravityLastStepIndex(
+  nativeSessionId: string,
+  home?: string,
+  appDataDir?: string,
+): Promise<number | null> {
+  const file = antigravityConversationPath(nativeSessionId, home, appDataDir);
   const Ctor = await loadDatabase();
   if (!file || !Ctor || !existsSync(file)) return file && Ctor ? -1 : null;
   try {
@@ -106,8 +123,9 @@ export async function antigravityTurnOutcome(
   nativeSessionId: string,
   index: number,
   home?: string,
+  appDataDir?: string,
 ): Promise<AntigravityTurnOutcome> {
-  const file = antigravityConversationPath(nativeSessionId, home);
+  const file = antigravityConversationPath(nativeSessionId, home, appDataDir);
   const Ctor = await loadDatabase();
   if (!file || !Ctor || !existsSync(file)) return { kind: "ok" };
   try {

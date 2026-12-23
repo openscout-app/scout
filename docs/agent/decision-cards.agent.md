@@ -303,8 +303,9 @@ without a card. Answers do not change: `POST /v1/decisions/answer` as above.
 - `packages/runtime/src/decision-synthesis.ts`, `decision-synthesis-model.ts`:
   grounding rules and the model call.
 - `packages/runtime/src/permission-card.ts`, `decision-card-binding.ts`.
-- `packages/cli/src/cli/commands/decision.ts`, `cli/decision-file.ts`, and
-  MCP `ask.decision` and `decision_read` in `mcp/scout-mcp.ts`.
+- `packages/cli/src/cli/commands/decision.ts`, `lib/core/decision-file.ts`,
+  `lib/core/decisions.ts`, and MCP `ask.decision` / `decision_read` in
+  `mcp/tools/ask-wait-tools.ts` and `mcp/tools/identity-messages-tools.ts`.
 
 ## Verification
 

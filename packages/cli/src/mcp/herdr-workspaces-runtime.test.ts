@@ -7,7 +7,7 @@ import { readHerdrWorkspaces } from "../../../runtime/src/broker-herdr-workspace
 import type { HerdrSessionInfo } from "../../../runtime/src/system-probes/herdr.ts";
 import type { ProbeSnapshot } from "../../../runtime/src/system-probes/registry.ts";
 import { readRuntimeHerdrWorkspaces } from "./herdr-workspaces-runtime.ts";
-import { herdrWorkspacesDependencies, registerHerdrWorkspaceTools } from "./herdr-workspaces.ts";
+import { herdrWorkspacesDependencies, registerHerdrWorkspaceTools } from "./tools/herdr-workspaces.ts";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
@@ -210,7 +210,7 @@ test("MCP preserves runtime availability/coverage and never upgrades missing obs
 });
 
 test("the retired browser-cookie adapter is absent and runtime reads cannot return to it", () => {
-  const source = readFileSync(new URL("./herdr-workspaces.ts", import.meta.url), "utf8");
+  const source = readFileSync(new URL("./tools/herdr-workspaces.ts", import.meta.url), "utf8");
   expect(source).not.toContain("web-api"); expect(source).not.toContain("/api/terminal-hosts");
   const factory = readFileSync(new URL("./scout-mcp.ts", import.meta.url), "utf8");
   expect(factory).toContain("herdrWorkspacesDependencies({ env })");

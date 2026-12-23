@@ -30,6 +30,7 @@ import {
   missingObservedSession,
   type ObservedSessionReadDeps,
 } from "./broker-observed-sessions-read.js";
+import { claudeRadarReader } from "./in-place/claude-radar.js";
 import { execSystemFile } from "./system-probes/exec.js";
 import { redactSessionText } from "./session-text-redaction.js";
 import { detectEndOfTurnAsk, formatEndOfTurnAsk, type EndOfTurnAsk } from "./session-turn-ask.js";
@@ -68,6 +69,7 @@ export const RADAR_DEFAULT_MAX_AGE_SECONDS = 2 * 3_600;
 export const RADAR_MAX_AGE_SECONDS_CAP = 365 * 86_400;
 
 export type SessionBriefReadDeps = ObservedSessionReadDeps & {
+  readClaudeDelivery?: ReturnType<typeof claudeRadarReader>;
   now?: () => number;
   onActivity?: (harness: string, sessionId: string, state: string) => void;
   readWorkspaceFootprint?: (cwd: string | null) => Promise<ObservedSessionWorkspaceFootprint>;
@@ -2209,6 +2211,7 @@ export function createSessionRadarRead(deps: SessionBriefReadDeps) {
           });
 
         const page = matched.slice(0, limit);
+        const readDelivery = deps.readClaudeDelivery ?? claudeRadarReader();
         const sessions = await mapWithConcurrency(page, RADAR_SCAN_CONCURRENCY, async (candidate): Promise<ObservedSessionRadarRow> => {
           const workspace = candidate.workspace ?? await memoizedWorkspace(candidate.cwd);
           const redactedTitle = redactAndClip(candidate.row.title, OBSERVED_SESSION_BRIEF_LIMITS.headlineChars);
@@ -2222,7 +2225,10 @@ export function createSessionRadarRead(deps: SessionBriefReadDeps) {
           const subagentId = candidate.transcript?.subagentId?.trim() || null;
           const agentNickname = redactAndClip(candidate.transcript?.agentNickname, 64);
 
+          const delivery = candidate.row.identity.harness === "claude"
+            ? await readDelivery(candidate.row.identity.nativeSessionId).catch(() => undefined) : undefined;
           return {
+            ...(delivery ? { delivery } : {}),
             identity: candidate.row.identity,
             links: candidate.row.links,
             title: redactedTitle,

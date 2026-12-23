@@ -2,7 +2,7 @@
  * The shared Scout MCP server as a supervised service.
  *
  * One `scout mcp serve` process can serve every local Claude and Codex
- * session (see packages/cli/src/mcp/shared-http.ts). It is opt-in:
+ * session (see packages/cli/src/mcp/transport/shared-http.ts). It is opt-in:
  * `scout mcp install --shared` writes an opt-in file in the instance's
  * support directory, and scout-base runs the server on the instance's `mcp`
  * port while that file exists.

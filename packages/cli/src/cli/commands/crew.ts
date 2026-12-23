@@ -17,7 +17,7 @@ import {
   type CrewScope,
 } from "@openscout/runtime/crew";
 
-import { createCliCrewReachabilityChecker } from "../../lib/core/crew/service.ts";
+import { createCliCrewReachabilityChecker } from "../../lib/core/crew.ts";
 import type { ScoutCommandContext } from "../context.ts";
 import { defaultScoutContextDirectory } from "../context.ts";
 import { ScoutCliError } from "../errors.ts";

@@ -1,7 +1,0 @@
-{
-  "path": "packages/cli/src/lib/core/broker/service.ts",
-  "symbol": "node:child_process",
-  "category": "process-lifecycle",
-  "reason": "owns optional ffplay audio process lifecycle for voice preview",
-  "owner": "desktop"
-}

@@ -39,10 +39,10 @@ describe("runUpCommand", () => {
       resolveLocalAgentByName,
       SUPPORTED_LOCAL_AGENT_HARNESSES,
     }));
-    mock.module("../../lib/core/agents/service.ts", () => ({
+    mock.module("../../lib/core/agents.ts", () => ({
       upScoutAgent,
     }));
-    mock.module("../../lib/core/broker/service.ts", () => ({
+    mock.module("../../lib/core/broker/harnesses.ts", () => ({
       parseScoutHarness: (value?: string) => value,
       parseScoutLocalHarness: (value?: string) => value,
     }));
@@ -91,12 +91,12 @@ describe("runUpCommand", () => {
       resolveLocalAgentByName,
       SUPPORTED_LOCAL_AGENT_HARNESSES,
     }));
-    mock.module("../../lib/core/agents/service.ts", () => ({
+    mock.module("../../lib/core/agents.ts", () => ({
       upScoutAgent: mock(async () => {
         throw new Error("unexpected startup");
       }),
     }));
-    mock.module("../../lib/core/broker/service.ts", () => ({
+    mock.module("../../lib/core/broker/harnesses.ts", () => ({
       parseScoutHarness: (value?: string) => value,
       parseScoutLocalHarness: (value?: string) => value,
     }));
@@ -127,7 +127,7 @@ test("up help and unsupported flags never resolve or start an agent", async () =
     ...harnesses,
     resolveLocalAgentByName: resolveAgent, SUPPORTED_LOCAL_AGENT_HARNESSES,
   }));
-  mock.module("../../lib/core/agents/service.ts", () => ({ upScoutAgent: startAgent }));
+  mock.module("../../lib/core/agents.ts", () => ({ upScoutAgent: startAgent }));
   const writeText = mock(() => {});
   const context = {
     cwd: "/tmp/current", env: {}, stdout: () => {}, stderr: () => {}, isTty: false,

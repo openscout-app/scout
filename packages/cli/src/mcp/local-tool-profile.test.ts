@@ -140,9 +140,15 @@ describe("local MCP profiles", () => {
 
   test("tasks compositions include app-only scout_board_snapshot while standalone lean stays at 6 tools", () => {
     const lean = describeLocalMcpProfile("lean", {});
-    expect(lean.toolCount).toBe(6);
+    expect(lean.toolCount).toBe(SCOUT_MCP_LOCAL_LEAN_TOOLS.length);
     expect(lean.tools).toEqual(["ask", "execute", "query", "reply", "show", "wait"]);
     expect(lean.tools).not.toContain("scout_board_snapshot");
+    const leanBase = lean.baseProfiles.find((entry) => entry.name === "lean");
+    expect(leanBase?.toolCount).toBe(SCOUT_MCP_LOCAL_LEAN_TOOLS.length);
+    expect(leanBase?.summary).toContain(`${SCOUT_MCP_LOCAL_LEAN_TOOLS.length}-tool`);
+    for (const tool of SCOUT_MCP_LOCAL_LEAN_TOOLS) {
+      expect(leanBase?.summary).toContain(tool);
+    }
 
     for (const profileName of ["lean,tasks", "lean,apps,tasks", "lean,board,tasks"]) {
       const resolved = resolveLocalMcpProfile(profileName);

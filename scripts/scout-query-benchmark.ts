@@ -2,7 +2,7 @@
 import {
   formatScoutQueryBenchmarkReport,
   runScoutQueryBenchmark,
-} from "../packages/cli/src/mcp/query-benchmark.ts";
+} from "../packages/cli/src/evals/query-benchmark.ts";
 
 const args = new Set(process.argv.slice(2));
 const mode = args.has("--live") ? "live" : "fixture";

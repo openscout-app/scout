@@ -1,3 +1,4 @@
+import { findClaudeBackground } from "./claude-attach.js";
 import { resolveSessionDeliveryLadder } from "./ladder.js";
 import { COMPOSER_METHODS, TERMINAL_METHODS, computerAgentCan, submitComputerAgentComposer, typeIntoTtyWithComputerAgent } from "./computer-agent-composer.js";
 import { waitForBlindUserMessage } from "./session-input-port.js";
@@ -29,7 +30,9 @@ import type { ComputerAgentCall } from "../computer-use/index.js";
 //   terminal — a Claude session in a plain terminal tab, typed into by its tty
 //              through the Scout Computer agent (Terminal and iTerm2). A Claude
 //              session the Claude desktop app runs has no tab: the agent types
-//              into the app's composer instead (claude-desktop.ts).
+//              into the app's composer instead (claude-desktop.ts). A background
+//              job without a channel can lend a temporary terminal to an
+//              exact, idle session (claude-attach.ts).
 // A Codex thread held by the ChatGPT app's Codex (its app-server is stdio-only,
 // so no process can join it) gets the words through the app's own thread link
 // (`codex://threads/<id>?prompt=`). Scout.app's combined focus + Return has no
@@ -68,10 +71,10 @@ import {
   type ProcessHostLocation,
 } from "./process-host.js";
 import { resolveRexBlockSurface, sendRexPrompt, type RexSurface } from "../rex-terminal.js";
-import { askClaudeChannel, isClaudeChannelSessionId, type ClaudeChannelReply } from "./claude-channel-socket.js";
+import { askClaudeChannel, claudeChannelState, isClaudeChannelSessionId, type ClaudeChannelReply } from "./claude-channel-socket.js";
 
 export type InPlaceHost = "herdr" | "orca" | "rex" | "tmux" | "t3" | "channel" | "terminal";
-export type InPlaceVia = "herdr" | "orca" | "rex" | "tmux" | "t3" | "claude-channel" | "scout-computer" | "scout-app";
+export type InPlaceVia = "herdr" | "orca" | "rex" | "tmux" | "t3" | "claude-channel" | "claude-attach" | "scout-computer" | "scout-app";
 
 /**
  * The preferred order when more than one host holds a session. A T3 Code
@@ -119,6 +122,7 @@ export type DeliverInPlaceDeps = {
   promptHerdr?: (match: HerdrPaneMatch, body: string) => Promise<void>;
   resolveRexBlock?: (blockId: string) => Promise<RexSurface | null>;
   promptRex?: (surface: RexSurface, pid: number, harness: string, body: string) => Promise<void>;
+  findClaudeBackground?: typeof findClaudeBackground;
   findClaudeRecord?: (sessionId: string) => Promise<ClaudeSessionRecord | null>;
   /** The tmux sessions Scout launched itself, by the mark it leaves on them. */
   scoutLaunchedTmuxSessions?: () => Promise<Set<string>>;
@@ -154,13 +158,13 @@ export type DeliverInPlaceDeps = {
   /** Seams for the Claude desktop route. */
   claudeDesktop?: ClaudeDesktopDeps;
   /** Asks the session's Scout channel; injectable for tests. Never rejects. */
-  askClaudeChannel?: (request: { op: "ping"; sessionId: string } | { op: "deliver"; sessionId: string; body: string }) => Promise<ClaudeChannelReply>;
+  askClaudeChannel?: (request: { op: "ping"; sessionId: string } | { op: "deliver"; sessionId: string; body: string; expectedHostPid?: number }) => Promise<ClaudeChannelReply>;
   /** Preferred host order; defaults to OPENSCOUT_IN_PLACE_ORDER, then the session ladder. */
   order?: readonly InPlaceHost[];
 };
 
 export type InPlaceReadDeps = Pick<DeliverInPlaceDeps,
-  "ownSessionIds" | "findHerdrPane" | "findClaudeRecord" | "scoutLaunchedTmuxSessions" |
+  "ownSessionIds" | "findHerdrPane" | "findClaudeRecord" | "findClaudeBackground" | "scoutLaunchedTmuxSessions" |
   "codexThreadPids" | "locateProcess" | "self" | "selfTty" | "readOrcaAgents" |
   "tmuxComposerDraft" | "ttyForPid" | "codexHeldByApp" | "findCodexTranscript" | "codexActivity" |
   "managedTmuxContext" | "ownTmuxPane" | "managedTmuxPane" | "readTmuxTail" | "computerAgentCall"
@@ -311,7 +315,9 @@ async function gatherInPlaceCandidates(
   if (candidates.claude && isClaudeChannelSessionId(sessionId)
     && !(deps.ownSessionIds ?? []).includes(sessionId)) {
     const ping = await (deps.askClaudeChannel ?? askClaudeChannel)({ op: "ping", sessionId }).catch(() => null);
-    candidates.channel = ping?.ok === true && ping.hostPid === candidates.claude.pid;
+    const state = claudeChannelState(ping, sessionId, candidates.claude.pid);
+    if (state === "conflict") return { ok: false, code: "session_ambiguous" };
+    candidates.channel = state === "verified";
   }
   candidates.held = pids.length > 0 || candidates.herdr !== null;
   for (const pid of pids) {
@@ -425,6 +431,14 @@ function inPlaceHarnessActivity(sessionId: string, harness: string | null, candi
 
 type LiveInPlaceProbe = Extract<InPlaceProbe, { live: true }>;
 
+async function backgroundJob(sessionId: string, candidates: Candidates, deps: InPlaceReadDeps) {
+  const record = candidates.claude;
+  if (record?.kind !== "bg" || record.sessionId !== sessionId || !record.jobId || candidates.channel
+    || candidates.herdr || candidates.orca || candidates.rex || candidates.t3 || candidates.tmux
+    || deps.ownSessionIds?.includes(sessionId)) return null;
+  return (deps.findClaudeBackground ?? findClaudeBackground)(record);
+}
+
 async function probeInPlaceHost(
   host: InPlaceHost, sessionId: string, candidates: Candidates, deps: InPlaceReadDeps,
   harnessActivity: () => Promise<InPlaceActivity>, checkGate = false,
@@ -459,6 +473,12 @@ async function probeInPlaceHost(
   }
   if (host === "channel" && candidates.channel) {
     return { live: true, via: "claude-channel", location: channelLocation(sessionId), activity: await harnessActivity() };
+  }
+  if (host === "terminal" && candidates.claude?.kind === "bg") {
+    const job = await backgroundJob(sessionId, candidates, deps);
+    if (!job) return null;
+    const activity = await harnessActivity();
+    return { live: true, via: "claude-attach", location: job.location, activity: activity === "idle" ? job.activity : activity };
   }
   if (host === "terminal" && claudeDesktopSessionId(candidates.claude)) {
     if (!await claudeDesktopRouteAvailable(deps.computerAgentCall)) return null;
@@ -812,6 +832,15 @@ export async function deliverInPlace(
 
   // A plain terminal tab: only Claude Code records the process to type into.
   const order = deps.order ?? resolveInPlaceOrder();
+  if (order.includes("terminal") && candidates.claude?.kind === "bg") {
+    const job = await backgroundJob(sessionId, candidates, deps);
+    if (!job) return { ok: false, code: "not_live" };
+    const activity = await inPlaceHarnessActivity(sessionId, harness, candidates, deps)();
+    const place = { via: "claude-attach" as const, location: job.location };
+    if (activity === "blocked") return { ok: false, code: "session_blocked", ...place };
+    if (activity !== "idle") return { ok: false, code: "busy", ...place, detail: "Claude is not idle." };
+    return job.submit(body, before);
+  }
   const desktopSessionId = order.includes("terminal") ? claudeDesktopSessionId(candidates.claude) : null;
   if (desktopSessionId && candidates.claude) return deliverToClaudeApp(desktopSessionId, candidates.claude, body, deps, before);
   if (!order.includes("terminal") || candidates.terminalPid === null) return { ok: false, code: "not_live" };
@@ -929,9 +958,14 @@ async function deliverToClaudeChannel(
   } catch (error) {
     return { ok: false, code: "in_place_failed", ...place, nothingSent: true, detail: errorText(error) };
   }
-  const reply = await claudeChannel(deps)({ op: "deliver", sessionId, body })
+  const reply = await claudeChannel(deps)({ op: "deliver", sessionId, body, expectedHostPid: candidates.claude?.pid })
     .catch((error): ClaudeChannelReply => ({ ok: false, code: "channel_no_answer", message: errorText(error) }));
-  if (reply.ok) return { ok: true, ...place };
+  if (reply.ok) {
+    if (reply.sessionId !== sessionId || reply.hostPid !== candidates.claude?.pid) {
+      return { ok: false, code: "in_place_failed", ...place, detail: "The channel owner changed. Verify delivery before retrying." };
+    }
+    return { ok: true, ...place };
+  }
   return {
     ok: false,
     code: "in_place_failed",

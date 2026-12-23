@@ -1,4 +1,4 @@
-import type { ScoutAgentStatus } from "../../core/agents/service.ts";
+import type { ScoutAgentStatus } from "../../core/agents.ts";
 
 function formatUptime(startedAt: number): string {
   const now = Math.floor(Date.now() / 1000);

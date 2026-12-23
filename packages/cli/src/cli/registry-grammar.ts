@@ -192,7 +192,11 @@ export const SCOUT_COMMAND_GRAMMAR: Record<string, ScoutCommandGrammar> = {
   "where": node("--corrected-to= --explain --full --kind= --machine= --outcome= --target=", { "index": node(), "status": node(), "feedback": node() }),
   "locate": node("--agent= --machine= --project="),
   "route": node("--corrected-to= --explain --full --kind= --machine= --outcome= --target=", { "index": node(), "status": node(), "feedback": node() }),
-  "search": node("--days= --force --harness= --hours= --limit= --project= --source=", { "status": node(), "index": node(), "query": node() }),
+  "search": node("", {
+    "status": node(),
+    "index": node("--days= --force --harness= --hours= --limit= --source="),
+    "query": node("--after= --days= --harness= --hours= --limit= --on= --project="),
+  }),
   "inbox": node("--as= --context-root= --latest= --limit= --since="),
   "match": node("--message= --project= --session= --wait=", { "new": node() }),
   "send": node("--alias-host= --alias-project= --as= --body-file= --channel= --context-root= --harness= --message-file= --no-notifs --ref= --speak --timeout= --to= --tracked --wait --wake"),

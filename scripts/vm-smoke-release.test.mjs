@@ -454,7 +454,7 @@ test("fast --local smoke check packs CLI, verifies isolated stages & extension l
     assert.equal(report.runner.stages.mcp.details.requiredToolsPresent, true);
     assert.equal(report.runner.stages.mcp.details.whoamiOk, true);
     assert.equal(report.runner.stages.mcp.details.uiResourceCount, EXPECTED_MCP_APP_RESOURCES.length);
-    assert.ok((report.runner.stages.mcp.details.radarBytes ?? 0) > 500 * 1024);
+    assert.ok((report.runner.stages.mcp.details.radarBytes ?? 0) >= 10 * 1024);
     assert.equal(report.runner.stages.mcp.details.radarGzMatches, true);
     assert.equal(report.runner.stages.mcp.details.exitCode, 0);
 

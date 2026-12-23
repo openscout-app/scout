@@ -8,7 +8,7 @@ import {
   type ScoutLabelBriefWorkItem,
   type ScoutLabelFeed,
   type ScoutLabelFeedEvent,
-} from "../../lib/core/broker/service.ts";
+} from "../../lib/core/broker/labels.ts";
 
 const HELP_FLAGS = new Set(["--help", "-h"]);
 const DEFAULT_LABEL_WATCH_INTERVAL_SECONDS = 5;
