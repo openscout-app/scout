@@ -286,7 +286,8 @@ describe("scout match options", () => {
     expect(peerEvents[0]).toMatchObject({ matchId: "match-ceremony", codename: "BlueBird" });
     expect(ownerEvents[1].communication).toMatchObject({
       peerSessionIds: ["session:peer"],
-      sendCommand: 'scout tell --to session:peer "<message>"',
+      sendCommand: 'scout ask --fyi --to session:peer "<message>"',
+      askCommand: 'scout ask --to session:peer "<request>"',
       inboxCommand: "scout inbox --latest 10 --json",
       coordinationChecklist: [
         "worktree path or creation request",
@@ -298,7 +299,8 @@ describe("scout match options", () => {
     });
     expect(peerEvents[0].communication).toMatchObject({
       peerSessionIds: ["session:creator"],
-      sendCommand: 'scout tell --to session:creator "<message>"',
+      sendCommand: 'scout ask --fyi --to session:creator "<message>"',
+      askCommand: 'scout ask --to session:creator "<request>"',
       inboxCommand: "scout inbox --latest 10 --json",
     });
     service.dispose();
@@ -331,7 +333,9 @@ describe("scout match options", () => {
 
   test("renders an exact-session continuation command after matching", () => {
     const rendered = renderMatchResponse(matchedResponse("/repo/talkie"));
-    expect(rendered).toContain('Message: scout tell --to session:peer "<message>"');
+    expect(rendered).toContain('Message: scout ask --fyi --to session:peer "<message>"');
+    expect(rendered).toContain('Work: scout ask --to session:peer "<request>"');
+    expect(rendered).not.toContain("scout tell");
     expect(rendered).toContain("scout inbox --latest 10 --json");
     expect(rendered).toContain("Project: /repo/talkie");
     expect(rendered).toContain(

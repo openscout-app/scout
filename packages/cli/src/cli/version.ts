@@ -4,6 +4,13 @@ import { fileURLToPath } from "node:url";
 
 import { SCOUT_APP_VERSION } from "../lib/shared/product.ts";
 
+export type ScoutBuildIdentity = {
+  version: string | null;
+  commit: string | null;
+  builtAt: string | null;
+  stale: boolean;
+};
+
 export type ScoutVersionInfo = {
   ok: true;
   schema: "scout.version/v1";
@@ -11,6 +18,7 @@ export type ScoutVersionInfo = {
   commit: string | null;
   source: "checkout" | "package";
   executable: string;
+  build?: ScoutBuildIdentity;
 };
 
 function readJsonFile(path: string): Record<string, unknown> | null {
@@ -137,9 +145,21 @@ export function resolveCliVersionInfo(options: {
   );
   const source: "checkout" | "package" = isCheckout ? "checkout" : "package";
   const manifestCommit = typeof manifest?.commit === "string" && manifest.commit.trim() ? manifest.commit.trim() : null;
+  const manifestBuiltAt = typeof manifest?.builtAt === "string" && manifest.builtAt.trim() ? manifest.builtAt.trim() : null;
   const commit = isCheckout && packageDirectory
     ? (readGitHeadCommit(packageDirectory) ?? manifestCommit)
     : manifestCommit;
+  const build: ScoutBuildIdentity | undefined = manifest
+    ? {
+        version: manifestVersion,
+        commit: manifestCommit,
+        builtAt: manifestBuiltAt,
+        stale: isCheckout && (
+          (manifestVersion !== null && manifestVersion !== version)
+          || (manifestCommit !== null && commit !== null && manifestCommit !== commit)
+        ),
+      }
+    : undefined;
 
   return {
     ok: true,
@@ -148,5 +168,6 @@ export function resolveCliVersionInfo(options: {
     commit,
     source,
     executable: options.executable ?? process.argv[1] ?? process.execPath,
+    ...(build ? { build } : {}),
   };
 }

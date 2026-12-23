@@ -20,7 +20,11 @@ import {
 } from "@openscout/runtime/extensions";
 
 import type { ScoutCommandContext } from "../context.ts";
-import { selectedLocalMcpProfile, type LocalMcpProfile } from "../../mcp/local-tool-profile.ts";
+import {
+  LEAN_PROFILE_TOOLS,
+  selectedLocalMcpProfile,
+  type LocalMcpProfile,
+} from "../../mcp/local-tool-profile.ts";
 import { ScoutCliError } from "../errors.ts";
 import {
   claudeDesktopConfigPath,
@@ -283,10 +287,9 @@ export function renderMcpInstallHelp(): string {
     "",
     "Codex stdio defaults to `codex` for Board, Radar, Peek and local Canvas review.",
     "Other coding-agent hosts (`claude`, `antigravity`, `opencode`, `hermes`,",
-    "`zed`, and `--shared`) default to the 5-tool `lean` profile (`query`,",
-    "`ask`, `reply`, `wait`, `show`) unless `--profile` or",
-    "`OPENSCOUT_MCP_PROFILE` is set (use `--profile default`, `lean,computer`,",
-    "or `full` to widen the tool set).",
+    `\`zed\`, and \`--shared\`) default to the ${LEAN_PROFILE_TOOLS.length}-tool \`lean\` profile (${LEAN_PROFILE_TOOLS.map((tool) => `\`${tool}\``).join(", ")})`,
+    "unless `--profile` or `OPENSCOUT_MCP_PROFILE` is set (use `--profile default`,",
+    "`lean,computer`, or `full` to widen the tool set).",
     "",
     "UI-capable hosts (`claude-desktop`, `t3`, `cursor`) default to the full",
     "SEP-1865 MCP Apps profile (`default,chat,routing,operator,apps`) unless",

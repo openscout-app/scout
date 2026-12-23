@@ -21,7 +21,7 @@ import {
   type ScoutMessagePostResult,
 } from "../../lib/core/broker/service.ts";
 import { renderScoutMessagePostResult } from "../../lib/ui/terminal/broker.ts";
-import { formatScoutSendRoutingError } from "./send.ts";
+import { formatScoutRoutingError } from "../../lib/core/broker/routing-error.ts";
 
 const HELP_FLAGS = new Set(["help", "--help", "-h"]);
 
@@ -291,7 +291,7 @@ function assertMatchedMessageSent(result: ScoutMessagePostResult): void {
   }
   if (result.unresolvedTargets.length > 0) {
     throw new ScoutCliError(
-      `the match completed, but the message was not sent: ${formatScoutSendRoutingError(result)}`,
+      `the match completed, but the message was not sent: ${formatScoutRoutingError(result)}`,
     );
   }
   if (result.routingError) {
@@ -368,6 +368,7 @@ export function renderMatchResponse(response: ScoutRendezvousResponse): string {
       `Temporary handoff: ${response.matchId}`,
       "Connection ready. Both sessions should now use this exact-session route:",
       `Message: ${guide.sendCommand}`,
+      `Work: ${guide.askCommand}`,
       `Inbox: ${guide.inboxCommand}`,
       `Project: ${guide.projectRoot}`,
       `First exchange: ${guide.coordinationChecklist.join(", ")}.`,
@@ -401,7 +402,8 @@ function buildMatchCommunicationGuide(
   return {
     peerSessionIds,
     projectRoot: response.projectRoot,
-    sendCommand: `scout tell --to ${target} "<message>"`,
+    sendCommand: `scout ask --fyi --to ${target} "<message>"`,
+    askCommand: `scout ask --to ${target} "<request>"`,
     inboxCommand: "scout inbox --latest 10 --json",
     coordinationChecklist: [
       "worktree path or creation request",
