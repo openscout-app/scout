@@ -303,12 +303,14 @@ describe("runtime-read radar and brief helpers", () => {
 describe("scout radar and scout peek commands", () => {
   test("renders scannable radar table in plain mode and exact JSON in --json mode", async () => {
     const radar = makeRadar({ totalMatched: 5, truncated: true });
+    radar.sessions[1]!.delivery = { via: "claude-channel", state: "blocked" };
     mockBrokerFetch(() => Response.json(radar));
 
     const plain = createMemoryContext("plain");
     await runRadarCommand(plain.context, ["--active"]);
     const rendered = plain.lines.join("\n");
     expect(rendered).toContain("STATE");
+    expect(rendered).toContain("MCP channel · blocked");
     expect(rendered).toContain("SESSION");
     expect(rendered).toContain("REPO@BRANCH");
     expect(rendered).toContain("HEADLINE");

@@ -71,7 +71,7 @@ import {
   type ProcessHostLocation,
 } from "./process-host.js";
 import { resolveRexBlockSurface, sendRexPrompt, type RexSurface } from "../rex-terminal.js";
-import { askClaudeChannel, isClaudeChannelSessionId, type ClaudeChannelReply } from "./claude-channel-socket.js";
+import { askClaudeChannel, claudeChannelState, isClaudeChannelSessionId, type ClaudeChannelReply } from "./claude-channel-socket.js";
 
 export type InPlaceHost = "herdr" | "orca" | "rex" | "tmux" | "t3" | "channel" | "terminal";
 export type InPlaceVia = "herdr" | "orca" | "rex" | "tmux" | "t3" | "claude-channel" | "claude-attach" | "scout-computer" | "scout-app";
@@ -158,7 +158,7 @@ export type DeliverInPlaceDeps = {
   /** Seams for the Claude desktop route. */
   claudeDesktop?: ClaudeDesktopDeps;
   /** Asks the session's Scout channel; injectable for tests. Never rejects. */
-  askClaudeChannel?: (request: { op: "ping"; sessionId: string } | { op: "deliver"; sessionId: string; body: string }) => Promise<ClaudeChannelReply>;
+  askClaudeChannel?: (request: { op: "ping"; sessionId: string } | { op: "deliver"; sessionId: string; body: string; expectedHostPid?: number }) => Promise<ClaudeChannelReply>;
   /** Preferred host order; defaults to OPENSCOUT_IN_PLACE_ORDER, then the session ladder. */
   order?: readonly InPlaceHost[];
 };
@@ -315,7 +315,9 @@ async function gatherInPlaceCandidates(
   if (candidates.claude && isClaudeChannelSessionId(sessionId)
     && !(deps.ownSessionIds ?? []).includes(sessionId)) {
     const ping = await (deps.askClaudeChannel ?? askClaudeChannel)({ op: "ping", sessionId }).catch(() => null);
-    candidates.channel = ping?.ok === true && ping.hostPid === candidates.claude.pid;
+    const state = claudeChannelState(ping, sessionId, candidates.claude.pid);
+    if (state === "conflict") return { ok: false, code: "session_ambiguous" };
+    candidates.channel = state === "verified";
   }
   candidates.held = pids.length > 0 || candidates.herdr !== null;
   for (const pid of pids) {
@@ -956,9 +958,14 @@ async function deliverToClaudeChannel(
   } catch (error) {
     return { ok: false, code: "in_place_failed", ...place, nothingSent: true, detail: errorText(error) };
   }
-  const reply = await claudeChannel(deps)({ op: "deliver", sessionId, body })
+  const reply = await claudeChannel(deps)({ op: "deliver", sessionId, body, expectedHostPid: candidates.claude?.pid })
     .catch((error): ClaudeChannelReply => ({ ok: false, code: "channel_no_answer", message: errorText(error) }));
-  if (reply.ok) return { ok: true, ...place };
+  if (reply.ok) {
+    if (reply.sessionId !== sessionId || reply.hostPid !== candidates.claude?.pid) {
+      return { ok: false, code: "in_place_failed", ...place, detail: "The channel owner changed. Verify delivery before retrying." };
+    }
+    return { ok: true, ...place };
+  }
   return {
     ok: false,
     code: "in_place_failed",

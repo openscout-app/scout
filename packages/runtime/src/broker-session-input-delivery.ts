@@ -122,6 +122,7 @@ export async function acceptSessionInput(
   catch { throw new Error("request_outcome_unknown: session input may have been submitted; retain the same request id"); }
   if (!result.ok) {
     if (result.code === "not_live") return null;
+    if (result.code === "in_place_failed" && result.nothingSent) return reject(result.code, result.detail);
     if (result.code === "in_place_failed") throw new Error("request_outcome_unknown: session input may have been submitted; retain the same request id");
     return reject(result.code, "The live session cannot accept input right now.");
   }

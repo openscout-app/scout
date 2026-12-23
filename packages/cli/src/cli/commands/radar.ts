@@ -1,3 +1,4 @@
+import { radarDeliveryLabel } from "../../lib/radar-delivery.ts";
 import { basename } from "node:path";
 import type {
   ObservedSessionActivity,
@@ -125,9 +126,11 @@ export function renderObservedSessionRadar(radar: ObservedSessionRadar): string 
     session: formatSessionCell(row, agentCounts),
     repoBranch: formatRepoBranchCell(row),
     headline: oneLine(row.headline ?? row.title, 56),
+    delivery: radarDeliveryLabel(row.delivery),
     files: String(row.changedFileCount),
   }));
 
+  const hasDelivery = rows.some(row => row.delivery);
   const stateWidth = Math.max("STATE".length, ...rows.map((row) => row.state.length));
   const sessionWidth = Math.max("SESSION".length, ...rows.map((row) => row.session.length));
   const repoWidth = Math.max("REPO@BRANCH".length, ...rows.map((row) => row.repoBranch.length));
@@ -140,6 +143,7 @@ export function renderObservedSessionRadar(radar: ObservedSessionRadar): string 
       "REPO@BRANCH".padEnd(repoWidth),
       "HEADLINE".padEnd(headlineWidth),
       "FILES",
+      ...(hasDelivery ? ["DELIVERY"] : []),
     ].join("  "),
   ];
 
@@ -151,6 +155,7 @@ export function renderObservedSessionRadar(radar: ObservedSessionRadar): string 
         row.repoBranch.padEnd(repoWidth),
         row.headline.padEnd(headlineWidth),
         row.files,
+        ...(hasDelivery ? [row.delivery ?? "—"] : []),
       ].join("  "),
     );
   }
@@ -210,7 +215,7 @@ function renderFinishedGroup(group: ObservedSessionFleetFinishedGroup): string[]
     const repo = formatFleetRepo(s);
     const repoPart = repo !== "-" ? ` · ${repo}` : "";
     lines.push(
-      `  ${formatHostLabel(s.host, s.local)} · ${oneLine(s.handle, 36)} (${oneLine(s.identity.harness, 40)})${repoPart} · ${formatFleetFinishedSummary(s)}`,
+      `  ${formatHostLabel(s.host, s.local)} · ${oneLine(s.handle, 36)} (${oneLine(s.identity.harness, 40)})${repoPart}${s.delivery ? " · " + radarDeliveryLabel(s.delivery) : ""} · ${formatFleetFinishedSummary(s)}`,
     );
   } else if (group.parent) {
     const p = group.parent;
@@ -243,6 +248,7 @@ export function renderObservedSessionFleetRadar(fleet: ObservedSessionFleetRadar
         formatHostLabel(s.host, s.local),
         `${oneLine(s.handle, 36)} (${oneLine(s.identity.harness, 40)})`,
         ...(repo !== "-" ? [repo] : []),
+        ...(s.delivery ? [radarDeliveryLabel(s.delivery)] : []),
         ...(age ? [age] : []),
         ...(s.parentSessionId ? [`subagent of ${oneLine(s.parentSessionId, 28)}`] : []),
       ];
@@ -261,6 +267,7 @@ export function renderObservedSessionFleetRadar(fleet: ObservedSessionFleetRadar
       const parts = [
         formatHostLabel(s.host, s.local),
         `${oneLine(s.handle, 36)} (${oneLine(s.identity.harness, 40)})`,
+        ...(s.delivery ? [radarDeliveryLabel(s.delivery)] : []),
         ...(age ? [age] : []),
         ...(s.activity.activeTool ? [`tool ${oneLine(s.activity.activeTool, 60)}`] : []),
         ...(s.parentSessionId ? [`subagent of ${oneLine(s.parentSessionId, 28)}`] : []),

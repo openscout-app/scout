@@ -669,7 +669,7 @@ describe("the Scout channel", () => {
         typeIntoTty: async (tty) => { typedTty.push(tty); },
       }));
       expect(result).toEqual({ ok: true, via: "claude-channel", location: "Claude channel 4cc36bba" });
-      expect(scout.asked.filter((request) => request.op === "deliver")).toEqual([{ op: "deliver", sessionId: SESSION, body: "check the build" }]);
+      expect(scout.asked.filter((request) => request.op === "deliver")).toEqual([{ op: "deliver", sessionId: SESSION, body: "check the build", expectedHostPid: 77085 }]);
       expect(typedTty).toEqual([]);
     }
   });
@@ -699,9 +699,11 @@ describe("the Scout channel", () => {
     for (const hostPid of [4242, null]) {
       const moved = channel("ok", hostPid);
       const result = await deliverInPlace({ sessionId: SESSION, harness: "claude", body: "x" }, noHosts({
-        order: [...ORDER], askClaudeChannel: moved.askClaudeChannel, findClaudeRecord: async () => claudeRecord({ kind: "bg", status: "idle" }),
+        order: [...ORDER], askClaudeChannel: moved.askClaudeChannel,
+        findClaudeRecord: async () => claudeRecord({ kind: "bg", jobId: "abcdef01", status: "idle" }),
+        findClaudeBackground: async () => { throw new Error("a channel conflict must prevent attach"); },
       }));
-      expect(result).toMatchObject({ ok: false, code: "not_live" });
+      expect(result).toMatchObject({ ok: false, code: "session_ambiguous" });
       expect(delivered(moved)).toBe(false);
     }
     // Scout's own background copy of the session is never the operator's.

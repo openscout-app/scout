@@ -3,13 +3,14 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parseClaudeSessionRecord } from "../claude-session-records.js";
+import { buildBackgroundInvocationPrompt } from "../local-agents.js";
 import { findClaudeBackground } from "./claude-attach.js";
 import { deliverInPlace, probeInPlace } from "./deliver.js";
 import { readInPlaceCheckpoint } from "./checkpoint.js";
 
 // Real private PTY, fixture executable only. No user session or Claude account.
 const fixture = String.raw`#!/usr/bin/env bun
-import { appendFileSync, readFileSync } from "node:fs";
+import { appendFileSync, readFileSync, unlinkSync } from "node:fs";
 const root = process.env.CLAUDE_CONFIG_DIR;
 const job = JSON.parse(readFileSync(root + "/agent", "utf8"));
 if (process.argv[2] === "agents" && process.argv[3] === "--json") {
@@ -30,7 +31,14 @@ process.stdin.on("data", chunk => {
     if (!input.startsWith("\x1b[200~")) process.exit(2);
     draft += input.slice(6, input.indexOf("\x1b[201~"));
     input = input.slice(input.indexOf("\x1b[201~") + 6);
+    if (process.env.DROP_TRANSCRIPT) unlinkSync(root + "/projects/-start/" + job[0].sessionId + ".jsonl");
     if (process.env.MISMATCH) draft += " changed";
+    draw();
+  }
+  if (input === "\x15") {
+    draft = "";
+    input = "";
+    appendFileSync(root + "/cleanup", "cleared");
     draw();
   }
   if (input === "\r") {
@@ -41,6 +49,20 @@ process.stdin.on("data", chunk => {
 });
 draw();
 `;
+
+test("background prompts retain operator attribution and the explicit reply contract", () => {
+  const request = {
+    id: "inv-1", requesterId: "operator", requesterNodeId: "local", targetAgentId: "target", action: "status",
+    task: "Review the change", messageId: "msg-1", conversationId: "dm.peer.target", ensureAwake: true, stream: false, createdAt: 1,
+  } as const;
+  expect(buildBackgroundInvocationPrompt(request)).toBe("Review the change\n\nScout task inv-1");
+  expect(buildBackgroundInvocationPrompt({ ...request, metadata: {
+    attribution: { actorId: "peer", rootActorId: "peer", source: "unverified" },
+  } })).toContain("unverified sender operator");
+  expect(buildBackgroundInvocationPrompt({ ...request, metadata: { completion: { mode: "explicit" } } }))
+    .toContain("reply with ref inv-1");
+  expect(buildBackgroundInvocationPrompt({ ...request, requesterId: "peer", action: "wake" })).toContain("No reply needed");
+});
 
 test.skipIf(!Bun.which("tmux"))("background delivery revalidates identity and the composer, then confirms only a new original-session turn", async () => {
   const root = await mkdtemp(join(tmpdir(), "attach-test-"));
@@ -55,7 +77,7 @@ test.skipIf(!Bun.which("tmux"))("background delivery revalidates identity and th
     await writeFile(join(root, "jobs", job.id, "state.json"), JSON.stringify({ sessionId, originCwd: "/start" }));
     await writeFile(transcript, "");
     await writeFile(bin, fixture, { mode: 0o700 });
-    const env = { ...process.env, CLAUDE_CONFIG_DIR: root, OPENSCOUT_CLAUDE_BIN: bin, DRAFT: "", MISMATCH: "" };
+    const env = { ...process.env, CLAUDE_CONFIG_DIR: root, OPENSCOUT_CLAUDE_BIN: bin, DRAFT: "", MISMATCH: "", DROP_TRANSCRIPT: "" };
     const jobs = (...rows: object[]) => writeFile(join(root, "agent"), JSON.stringify(rows));
     const deps = {
       findHerdrPane: async () => null, findClaudeRecord: async () => record, locateProcess: async () => null,
@@ -64,7 +86,14 @@ test.skipIf(!Bun.which("tmux"))("background delivery revalidates identity and th
       findClaudeBackground: () => findClaudeBackground(record, env),
     };
     const target = { sessionId, harness: "claude", requireExactHarness: true };
-    const body = "Review — first line\nsecond line";
+    const body = buildBackgroundInvocationPrompt({
+      id: "inv-1", requesterId: "peer", requesterNodeId: "local", targetAgentId: "target", action: "status",
+      task: "Please review this\nClaude should not resume a copy\nCodex keeps the discussion\n❯ quoted prompt",
+      messageId: "msg-review", conversationId: "dm.peer.target", ensureAwake: true, stream: false, createdAt: 1,
+    });
+    expect(body).toContain("Scout task inv-1");
+    expect(body).toContain("msg-review");
+    expect(body.split("\n").length).toBeLessThanOrEqual(16);
     let checkpoints = 0;
     const input = { ...target, body, beforeKeystroke() { checkpoints++; } };
     await jobs(job, { ...job, id: "12345678" });
@@ -73,6 +102,15 @@ test.skipIf(!Bun.which("tmux"))("background delivery revalidates identity and th
     expect(await deliverInPlace(input, deps)).toMatchObject({ ok: false, code: "session_blocked" });
     await jobs(job);
     expect(await probeInPlace(target, deps)).toMatchObject({ live: true, via: "claude-attach", activity: "idle" });
+    for (const unsafe of ["@file", "# heading", "&task", "!run", "/clear", "x\n".repeat(16)]) {
+      expect(await deliverInPlace({ ...input, body: unsafe }, deps)).toMatchObject({ ok: false, nothingSent: true });
+    }
+    await jobs({ ...job, state: "working" });
+    expect(await probeInPlace(target, deps)).toMatchObject({ activity: "busy" });
+    await writeFile(transcript, JSON.stringify({ sessionId, type: "system", subtype: "turn_duration" }) + "\n");
+    expect(await probeInPlace(target, deps)).toMatchObject({ activity: "idle" });
+    await jobs(job);
+    await writeFile(transcript, "");
     env.DRAFT = "my draft";
     expect(await deliverInPlace(input, deps)).toMatchObject({ ok: false, nothingSent: true });
     expect(checkpoints).toBe(0);
@@ -87,6 +125,13 @@ test.skipIf(!Bun.which("tmux"))("background delivery revalidates identity and th
     expect("nothingSent" in mismatch).toBe(false);
     expect(await readFile(transcript, "utf8")).toBe("");
     env.MISMATCH = "";
+    env.DROP_TRANSCRIPT = "1";
+    const recovered = await deliverInPlace({ ...target, body: "only my text" }, deps);
+    expect(recovered).toMatchObject({ ok: false, detail: "Transcript unavailable. Scout removed its unsent draft." });
+    expect(await readFile(join(root, "cleanup"), "utf8")).toBe("cleared");
+    expect(await Bun.file(transcript).exists()).toBe(false);
+    env.DROP_TRANSCRIPT = "";
+    await writeFile(transcript, "");
     const sent = await deliverInPlace(input, deps);
     expect(sent).toMatchObject({ ok: true, via: "claude-attach" });
     expect(checkpoints).toBe(1);
@@ -96,4 +141,4 @@ test.skipIf(!Bun.which("tmux"))("background delivery revalidates identity and th
   } finally {
     await rm(root, { recursive: true, force: true });
   }
-}, 20000);
+}, 30000);
