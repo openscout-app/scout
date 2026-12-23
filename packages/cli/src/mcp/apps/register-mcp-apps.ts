@@ -361,7 +361,7 @@ export function registerScoutMcpAppSurfaces(
 
       let matchedSweep: SweepDetailPayload | null = null;
       if (relatedWorkIds.size > 0 && broker) {
-        const sweepsList = await ctx.aliasBrokerRequest<SweepListPayload>("/v1/work/sweeps").catch((): SweepListPayload => ({}));
+        const sweepsList = await ctx.brokerRequest<SweepListPayload>("/v1/work/sweeps").catch((): SweepListPayload => ({}));
         const hit = (sweepsList.sweeps ?? []).find((item) =>
           relatedWorkIds.has(item.run.rootWorkId)
           || (item.params.pages ?? []).some((p) => relatedWorkIds.has(p.workId)),
@@ -370,7 +370,7 @@ export function registerScoutMcpAppSurfaces(
           rootWorkId = hit.run.rootWorkId;
           relatedWorkIds.add(hit.run.rootWorkId);
           for (const p of hit.params.pages ?? []) relatedWorkIds.add(p.workId);
-          matchedSweep = await ctx.aliasBrokerRequest<SweepDetailPayload>(
+          matchedSweep = await ctx.brokerRequest<SweepDetailPayload>(
             `/v1/work/sweeps/${encodeURIComponent(hit.run.id)}`,
           ).catch(() => null);
         }
@@ -423,7 +423,7 @@ export function registerScoutMcpAppSurfaces(
       // Include orchestrated panel/relay workers (including planned stages & pending synthesizer).
       let matchedWorkRun: WorkRunSummary | null = null;
       if (rootWorkId && broker) {
-        matchedWorkRun = await ctx.aliasBrokerRequest<WorkRunSummary>(
+        matchedWorkRun = await ctx.brokerRequest<WorkRunSummary>(
           `/v1/work/runs/${encodeURIComponent(rootWorkId)}`,
         ).catch(() => null);
       }
@@ -683,7 +683,7 @@ export function registerScoutMcpAppSurfaces(
     },
     listShows: async (limit) => {
       type ShowsPayload = { shows?: Array<Record<string, unknown>>; items?: Array<Record<string, unknown>> };
-      const payload: ShowsPayload = await ctx.aliasBrokerRequest<ShowsPayload>(
+      const payload: ShowsPayload = await ctx.brokerRequest<ShowsPayload>(
         `/v1/shows?limit=${encodeURIComponent(String(limit))}`,
       ).catch((): ShowsPayload => ({ shows: [] }));
       const list: Array<Record<string, unknown>> = Array.isArray(payload.shows)
@@ -751,7 +751,7 @@ export function registerScoutMcpAppSurfaces(
       const resolvedSenderId = await resolveMcpSenderId(ctx.deps, undefined, resolvedCurrentDirectory, ctx.call().env)
         .catch(() => mcpSessionAgentId(resolvedCurrentDirectory, ctx.call().env));
       if (view === "room" && roomId) {
-        const roomData = await ctx.aliasBrokerRequest<Record<string, unknown>>(
+        const roomData = await ctx.brokerRequest<Record<string, unknown>>(
           `/v1/rooms/${encodeURIComponent(roomId)}/messages?limit=${encodeURIComponent(String(cap))}`,
         ).catch(() => ({ messages: [] }));
         return { view: "room", roomId, senderId: resolvedSenderId, ...roomData };
@@ -806,7 +806,7 @@ export function registerScoutMcpAppSurfaces(
       if (roomId) {
         try {
           // The rooms.say operation route; it attributes the session's agent id.
-          const res = await ctx.aliasBrokerRequest<Record<string, unknown>>("/v1/rooms/messages", {
+          const res = await ctx.brokerRequest<Record<string, unknown>>("/v1/rooms/messages", {
             method: "POST",
             body: JSON.stringify({ room: roomId, body, actorId: resolvedSenderId, ...(replyTo ? { replyToMessageId: replyTo } : {}) }),
           });
@@ -816,7 +816,7 @@ export function registerScoutMcpAppSurfaces(
         }
       }
       try {
-        const res = await ctx.aliasBrokerRequest<Record<string, unknown>>("/v1/messages", {
+        const res = await ctx.brokerRequest<Record<string, unknown>>("/v1/messages", {
           method: "POST",
           body: JSON.stringify({
             senderId: resolvedSenderId,

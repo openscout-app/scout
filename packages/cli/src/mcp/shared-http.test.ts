@@ -11,7 +11,8 @@ import { resolveLocalMcpProfile } from "./local-tool-profile.ts";
 import { createSharedScoutTools } from "./shared-tools.ts";
 import { codexThreadIdFromMeta, codexTurnIdFromMeta, findCodexRollout, readCodexRolloutCwd, uuidV7Time } from "./codex-threads.ts";
 import { parseLinuxPeerEnvironment, parseLsofPeer, parseProcArgs2, readProcessEnvironment, resolvePeerIdentity, type PeerIdentity } from "./peer-process.ts";
-import { openEventStream, runtimeMismatch, sessionEnvironment, startSharedScoutMcpServer, type SharedMcpServerHandle } from "./shared-http.ts";
+import { directoryAgentSenderId } from "../lib/core/broker/sender.ts";
+import { openEventStream, RUNTIME_KEYS, runtimeMismatch, sessionEnvironment, startSharedScoutMcpServer, type SharedMcpServerHandle } from "./shared-http.ts";
 
 const THREAD = "01a1de30-0d85-7523-91ab-a55828c0e4ac";
 const OTHER_THREAD = "01a1de30-2422-7520-8aaa-30d696b4c9ea";
@@ -176,14 +177,110 @@ describe("session environment", () => {
     );
     expect(env).toEqual({ OPENSCOUT_BROKER_URL: "http://runtime", OPENSCOUT_WEB_PORT: "1", OPENSCOUT_AGENT: "peer" });
   });
+
+  test("strips OPENSCOUT_CODEX_THREAD_ID, crew role, traceparent, and attribution key from launcher env", () => {
+    const base: NodeJS.ProcessEnv = {
+      HOME: "/h",
+      OPENSCOUT_BROKER_URL: "http://runtime",
+      OPENSCOUT_CODEX_THREAD_ID: "launcher-codex-thread",
+      OPENSCOUT_CREW_ROLE: "launcher-role",
+      TRACEPARENT: "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+      TRACESTATE: "vendor=launcher",
+      OPENSCOUT_ATTRIBUTION_KEY_FILE: "/tmp/launcher-key.pem",
+      SHELLEY_CONVERSATION_ID: "launcher-shelley",
+    };
+    const claudePeer = sessionEnvironment(base, { CLAUDE_CODE_SESSION_ID: "peer-claude" });
+    expect(claudePeer).toEqual({
+      HOME: "/h",
+      OPENSCOUT_BROKER_URL: "http://runtime",
+      CLAUDE_CODE_SESSION_ID: "peer-claude",
+    });
+    const anonPeer = sessionEnvironment(base, {});
+    expect(anonPeer).toEqual({
+      HOME: "/h",
+      OPENSCOUT_BROKER_URL: "http://runtime",
+    });
+  });
 });
 
 describe("shared tool definitions", () => {
   test("nothing that names a session is read while the shared tools are built", () => {
     const tools = createSharedScoutTools({ HOME: "/h", PATH: process.env.PATH });
-    const sessionKeys = [...tools.buildTimeReads].filter((key) => !/^(OPENSCOUT_BROKER_|OPENSCOUT_WEB_|SCOUT_WEB_|OPENSCOUT_EXPOSE_)/.test(key));
-    expect(sessionKeys).toEqual([]);
+    const nonRuntimeReads = [...tools.buildTimeReads].filter((key) => !RUNTIME_KEYS.test(key));
+    expect(nonRuntimeReads).toEqual([]);
     expect(tools.methods).toContain("tools/call");
+  });
+
+  test("contaminated launcher env never leaks into session_rename(self=true) or per-session unsigned operator claim rewrites", async () => {
+    const recorded: Array<{ path: string; body: any }> = [];
+    const runtime = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch: async (request) => {
+        const url = new URL(request.url);
+        const body = request.method === "POST" ? await request.json() : null;
+        recorded.push({ path: url.pathname, body });
+        return Response.json({ ok: true, id: "rec-1", name: body?.name ?? null });
+      },
+    });
+    try {
+      const runtimeUrl = `http://127.0.0.1:${runtime.port}`;
+      const contaminatedServerEnv: NodeJS.ProcessEnv = {
+        HOME: "/h",
+        PATH: process.env.PATH,
+        OPENSCOUT_BROKER_URL: runtimeUrl,
+        OPENSCOUT_CODEX_THREAD_ID: "launcher-codex-thread",
+        OPENSCOUT_CREW_ROLE: "launcher-role",
+        TRACEPARENT: "00-launcher-trace-01",
+      };
+      const tools = createSharedScoutTools(contaminatedServerEnv, resolveLocalMcpProfile("full"));
+      const connect = async (name: string, peerEnv: Record<string, string>, currentDirectory: string) => {
+        const server = tools.connect({
+          env: sessionEnvironment(contaminatedServerEnv, peerEnv),
+          currentDirectory,
+          scope: { lifetime: new AbortController().signal, flights: new Set<string>(), notify: async () => {} },
+        });
+        const [a, b] = InMemoryTransport.createLinkedPair();
+        await server.connect(b);
+        const client = new Client({ name, version: "0" });
+        await client.connect(a);
+        return client;
+      };
+
+      const [claude, anon, alpha, beta] = await Promise.all([
+        connect("claude-peer", { CLAUDE_CODE_SESSION_ID: "peer-claude-123" }, "/work/claude-proj"),
+        connect("anon-peer", {}, "/work/anon-proj"),
+        connect("alpha", { OPENSCOUT_AGENT: "operator" }, "/work/alpha-repo"),
+        connect("beta", { OPENSCOUT_AGENT: "operator" }, "/work/beta-repo"),
+      ]);
+
+      // Claude peer calling session_rename(self=true) must target Claude, never the launcher's Codex thread.
+      const claudeRename = await claude.callTool({ name: "session_rename", arguments: { self: true, name: "my claude" } });
+      expect(claudeRename.isError).toBeFalsy();
+      const renameCall = recorded.find((r) => r.path.includes("session-names"));
+      expect(renameCall?.body).toMatchObject({ harness: "claude", nativeSessionId: "peer-claude-123", name: "my claude" });
+
+      // Anonymous peer must NOT inherit the launcher's Codex thread.
+      const anonRename = await anon.callTool({ name: "session_rename", arguments: { self: true, name: "oops" } });
+      expect(anonRename.isError).toBe(true);
+
+      // Unsigned operator claims on /v1/shows must rewrite to each session's own workspace directory, never server cwd.
+      const [alphaShow, betaShow] = await Promise.all([
+        alpha.callTool({ name: "show", arguments: { path: "/work/alpha-repo/shot.png", caption: "from-alpha" } }),
+        beta.callTool({ name: "show", arguments: { path: "/work/beta-repo/shot.png", caption: "from-beta" } }),
+      ]);
+      expect(alphaShow.isError).toBeFalsy();
+      expect(betaShow.isError).toBeFalsy();
+      const shows = recorded.filter((r) => r.path === "/v1/shows").map((r) => [r.body.caption, r.body.caller.actorId, r.body.caller.currentDirectory]).sort();
+      expect(shows).toEqual([
+        ["from-alpha", directoryAgentSenderId("/work/alpha-repo", contaminatedServerEnv), "/work/alpha-repo"],
+        ["from-beta", directoryAgentSenderId("/work/beta-repo", contaminatedServerEnv), "/work/beta-repo"],
+      ]);
+
+      await Promise.all([claude.close(), anon.close(), alpha.close(), beta.close()]);
+    } finally {
+      runtime.stop(true);
+    }
   });
 
   test("concurrent calls on two connections each see their own session", async () => {

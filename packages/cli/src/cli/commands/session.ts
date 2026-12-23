@@ -49,11 +49,12 @@ import {
   ensureScoutCodexChatWork,
   interruptScoutSession,
   loadScoutLiveSessionContext,
-  resolveScoutBrokerUrl,
   readScoutBrokerSnapshotResult,
-  resolveScoutSenderId,
   steerScoutSession,
 } from "../../lib/core/broker/service.ts";
+import { requestBrokerJson } from "../../lib/core/broker/request.ts";
+import { resolveScoutSenderId } from "../../lib/core/broker/sender.ts";
+import { resolveScoutBrokerUrl } from "../../lib/core/broker/url.ts";
 import { askScoutApp } from "../scout-app-socket.ts";
 import { runSessionNamesAction, runSessionRenameAction } from "./session-rename.ts";
 import {
@@ -772,22 +773,29 @@ const TERMINAL_REGISTRY_RUNTIME_TIMEOUT_MS = 3_000;
 
 class RuntimeUnreachableError extends Error {}
 
-async function terminalRegistryRequest<T>(path: string, init?: RequestInit): Promise<T> {
-  let response: Response;
+async function terminalRegistryRequest<T>(
+  env: NodeJS.ProcessEnv,
+  path: string,
+  init?: RequestInit,
+): Promise<T> {
   try {
-    response = await fetch(new URL(path, resolveScoutBrokerUrl()), {
-      ...init,
-      headers: { "content-type": "application/json", ...(init?.headers ?? {}) },
-      signal: AbortSignal.timeout(TERMINAL_REGISTRY_RUNTIME_TIMEOUT_MS),
-    });
+    return await requestBrokerJson<T>(
+      resolveScoutBrokerUrl(env),
+      path,
+      {
+        ...init,
+        signal: AbortSignal.timeout(TERMINAL_REGISTRY_RUNTIME_TIMEOUT_MS),
+      },
+      {
+        env,
+        fallbackPrefix: "runtime returned",
+        errorClass: "cli",
+      },
+    );
   } catch (error) {
+    if (error instanceof ScoutCliError) throw error;
     throw new RuntimeUnreachableError(error instanceof Error ? error.message : String(error));
   }
-  const payload = await response.json().catch(() => ({})) as T & { error?: string; detail?: string };
-  if (!response.ok) {
-    throw new ScoutCliError(payload.detail ?? payload.error ?? `runtime returned HTTP ${response.status}`);
-  }
-  return payload;
 }
 
 async function registerTerminalSessionIntake(
@@ -797,6 +805,7 @@ async function registerTerminalSessionIntake(
   if (terminalRegistryViaRuntime(context)) {
     try {
       const result = await terminalRegistryRequest<{ session: TerminalSessionRecord }>(
+        context.env,
         scoutBrokerPaths.v1.terminalSessionsIntake,
         { method: "POST", body: JSON.stringify({ ...input, source: "scout-cli" }) },
       );
@@ -824,6 +833,7 @@ async function listTerminalSessionRecords(
     if (options.backend) query.set("backend", options.backend);
     try {
       const result = await terminalRegistryRequest<{ sessions: TerminalSessionRecord[] }>(
+        context.env,
         `${scoutBrokerPaths.v1.terminalSessions}?${query.toString()}`,
       );
       return result.sessions;

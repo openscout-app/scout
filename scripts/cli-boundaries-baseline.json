@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "description": "Shrink-only boundary ratchet for packages/cli/src (workspace escapes, layer inversions, sibling command edges, hot-path O(N) scans, cold-start heavy imports, command process.exit, bare service.ts files, uncurated @openscout/runtime imports, and broker/service.ts value fan-in). Counts may only decrease toward 0.",
-  "totalHits": 295,
+  "totalHits": 294,
   "rules": {
     "workspace_escape": {
       "packages/cli/src/cli/doctor-checks.ts": 2,
@@ -203,7 +203,6 @@
       "packages/cli/src/cli/commands/latest.ts": 1,
       "packages/cli/src/cli/commands/match.ts": 1,
       "packages/cli/src/cli/commands/reply.ts": 1,
-      "packages/cli/src/cli/commands/scope.ts": 1,
       "packages/cli/src/cli/commands/server.ts": 1,
       "packages/cli/src/cli/commands/session.ts": 1,
       "packages/cli/src/cli/commands/status.ts": 1,

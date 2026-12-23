@@ -542,6 +542,7 @@ export type ScoutBrokerJsonRequestOptions<T> = {
   socketPath?: string | null;
   signal?: AbortSignal;
   redirect?: RequestRedirect;
+  env?: NodeJS.ProcessEnv;
   acceptErrorJson?: (value: unknown) => value is T;
 };
 
@@ -849,7 +850,8 @@ async function withBrokerAttribution<T>(baseUrl: string, path: string, options: 
   }
   const adopted = adoptedBrokerAttributionKey && adoptedKeySigns(baseUrl, method, path, requestBody(options))
     ? adoptedBrokerAttributionKey : undefined;
-  const keyFile = adoptedBrokerAttributionKey ? undefined : process.env.OPENSCOUT_ATTRIBUTION_KEY_FILE;
+  const attributionEnv = options.env ?? process.env;
+  const keyFile = adoptedBrokerAttributionKey ? undefined : attributionEnv.OPENSCOUT_ATTRIBUTION_KEY_FILE;
   const key = adopted ?? (keyFile ? readLocalAdminKey(keyFile) : undefined);
   if (method.toUpperCase() === "POST" && unsignedOperatorClaimPolicy && options.body !== undefined) {
     const rewritten = withOperatorClaimFor(path.split("?")[0]!, options.body, unsignedOperatorClaimPolicy, Boolean(key));
@@ -1056,7 +1058,12 @@ function defaultBrokerRequestSignal(options: ScoutBrokerJsonRequestOptions<unkno
 
 // Select before I/O. A socket failure is final, including for reads and streams.
 // Never reinterpret a peer URL as a local request, even with an inherited socket.
-export function brokerWireSocket(baseUrl: string, path: string, supplied?: string | null): string | null {
+export function brokerWireSocket(
+  baseUrl: string,
+  path: string,
+  supplied?: string | null,
+  env: NodeJS.ProcessEnv = process.env,
+): string | null {
   const origin = new URL(baseUrl);
   if (new URL(path, origin).origin !== origin.origin) throw new Error("Cross-origin broker path refused");
   const socket = supplied?.trim();
@@ -1064,7 +1071,7 @@ export function brokerWireSocket(baseUrl: string, path: string, supplied?: strin
     if (!isLocalBrokerOrigin(origin)) throw new Error("A remote broker cannot use a local Scout socket");
     return socket;
   }
-  if (process.env.OPENSCOUT_BROKER_SOCKET_ONLY === "1") {
+  if (env.OPENSCOUT_BROKER_SOCKET_ONLY === "1") {
     throw new Error("Scout broker socket-only request has no socket path");
   }
   if (isLocalBrokerOrigin(origin) && Number(origin.port || 80) === resolveBrokerPort()) {
@@ -1072,8 +1079,8 @@ export function brokerWireSocket(baseUrl: string, path: string, supplied?: strin
     if (!local) throw new Error("Could not resolve the local Scout broker socket");
     return local;
   }
-  if (isLocalBrokerOrigin(origin) && (process.env.OPENSCOUT_MANAGED_AGENT === "1"
-      || process.env.OPENSCOUT_CLIENT_INSTANCE || process.env.OPENSCOUT_REPLY_CONTEXT_FILE)) {
+  if (isLocalBrokerOrigin(origin) && (env.OPENSCOUT_MANAGED_AGENT === "1"
+      || env.OPENSCOUT_CLIENT_INSTANCE || env.OPENSCOUT_REPLY_CONTEXT_FILE)) {
     throw new Error("Local Scout agent endpoint does not match the configured broker socket");
   }
   requireBrokerNetworkTransport(origin);
@@ -1089,7 +1096,7 @@ async function requestBrokerWire<T>(
     ...options,
     signal: defaultBrokerRequestSignal(options),
   };
-  const socketPath = brokerWireSocket(baseUrl, path, options.socketPath);
+  const socketPath = brokerWireSocket(baseUrl, path, options.socketPath, options.env);
   if (socketPath) {
     return {
       response: await requestBrokerOverUnixSocket(socketPath, baseUrl, path, requestOptions),
@@ -1168,6 +1175,7 @@ export type ScoutBrokerEventStreamOptions = {
   signal?: AbortSignal;
   socketPath?: string | null;
   redirect?: RequestRedirect;
+  env?: NodeJS.ProcessEnv;
 };
 
 export type ScoutBrokerEventStreamResponse = {
@@ -1400,13 +1408,14 @@ export async function openScoutBrokerEventStream(
     signal: options.signal,
     socketPath: options.socketPath,
     redirect: options.redirect,
+    env: options.env,
   });
   const headers: Record<string, string> = {
     accept: "text/event-stream",
     ...signedOptions.headers,
   };
 
-  const socketPath = brokerWireSocket(baseUrl, path, options.socketPath);
+  const socketPath = brokerWireSocket(baseUrl, path, options.socketPath, options.env);
   if (socketPath) {
     return openBrokerEventStreamOverUnixSocket(socketPath, baseUrl, path, headers, options.signal);
   }

@@ -244,40 +244,48 @@ export async function runScopeCommand(context: ScoutCommandContext, rawArgs: str
 
     // Broker owns canonical publication. Only run an offline non-publishing preview (:memory:)
     // when --preview is requested or when the broker is not running.
-    if (!preview && !process.env.OPENSCOUT_SCOPE_OFFLINE) {
+    if (!preview && !context.env.OPENSCOUT_SCOPE_OFFLINE) {
       try {
-        const { resolveScoutBrokerUrl } = await import("../../lib/core/broker/service.ts");
-        const resp = await fetch(new URL(`/v1/roles/${encodeURIComponent(slug)}/materialize`, resolveScoutBrokerUrl()), {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({ force, workspaceId }),
-          signal: AbortSignal.timeout(3_000),
-        });
-        if (resp.ok) {
-          const res = (await resp.json()) as {
-            ran: boolean;
-            reason: string;
-            stage: {
-              role: { slug: string; scope: string };
-              provenance: { stateHash: string; publishedGeneration: number; lastError?: { message: string } | null };
-              materialized: { data: unknown };
-            };
+        const [{ resolveScoutBrokerUrl }, { requestBrokerJson }] = await Promise.all([
+          import("../../lib/core/broker/url.ts"),
+          import("../../lib/core/broker/request.ts"),
+        ]);
+        const res = await requestBrokerJson<{
+          ran: boolean;
+          reason: string;
+          stage: {
+            role: { slug: string; scope: string };
+            provenance: { stateHash: string; publishedGeneration: number; lastError?: { message: string } | null };
+            materialized: { data: unknown };
           };
-          if (json) {
-            context.stdout(JSON.stringify({ published: true, ...res }, null, 2));
-            return;
-          }
-          context.stdout(
-            `Role ${res.stage.role.slug} (${res.stage.role.scope}): published gen=${res.stage.provenance.publishedGeneration} ran=${res.ran} reason=${res.reason} stateHash=${res.stage.provenance.stateHash}`,
-          );
-          if (res.stage.provenance.lastError) {
-            throw new ScoutCliError(`routine failed: ${res.stage.provenance.lastError.message}`);
-          }
-          if (res.stage.materialized.data) {
-            context.stdout(JSON.stringify(res.stage.materialized.data, null, 2));
-          }
+        }>(
+          resolveScoutBrokerUrl(context.env),
+          `/v1/roles/${encodeURIComponent(slug)}/materialize`,
+          {
+            method: "POST",
+            body: JSON.stringify({ force, workspaceId }),
+            signal: AbortSignal.timeout(3_000),
+          },
+          {
+            env: context.env,
+            fallbackPrefix: "role materialization failed",
+            errorClass: "cli",
+          },
+        );
+        if (json) {
+          context.stdout(JSON.stringify({ published: true, ...res }, null, 2));
           return;
         }
+        context.stdout(
+          `Role ${res.stage.role.slug} (${res.stage.role.scope}): published gen=${res.stage.provenance.publishedGeneration} ran=${res.ran} reason=${res.reason} stateHash=${res.stage.provenance.stateHash}`,
+        );
+        if (res.stage.provenance.lastError) {
+          throw new ScoutCliError(`routine failed: ${res.stage.provenance.lastError.message}`);
+        }
+        if (res.stage.materialized.data) {
+          context.stdout(JSON.stringify(res.stage.materialized.data, null, 2));
+        }
+        return;
       } catch (error) {
         if (error instanceof ScoutCliError) throw error;
         // Broker unreachable — fall through to non-publishing offline preview

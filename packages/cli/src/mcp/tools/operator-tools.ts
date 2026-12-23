@@ -147,10 +147,10 @@ export function registerOperatorTools(ctx: McpServerContext): void {
         },
       },
     };
-    const result = await ctx.aliasBrokerRequest<Record<string, unknown>>("/v1/shows", { method: "POST", body: JSON.stringify(payload) });
+    const result = await ctx.brokerRequest<Record<string, unknown>>("/v1/shows", { method: "POST", body: JSON.stringify(payload) });
     const firstPath = resolved.paths[0];
     const initialCap = firstPath && firstPath.toLowerCase().endsWith(".arc.json") ? 160_000 : 12_000;
-    const initialPreview = firstPath ? readSafeArtifactPreview(firstPath, initialCap) : null;
+    const initialPreview = firstPath ? readSafeArtifactPreview(firstPath, initialCap, { homeDir: ctx.call().env.HOME }) : null;
     const beforeAfterPairs = detectBeforeAfterPairs(resolved.paths);
     const publishedId = (result?.show as { id?: string } | undefined)?.id ?? result?.id ?? result?.showId;
     const structuredContent = {
@@ -186,7 +186,7 @@ export function registerOperatorTools(ctx: McpServerContext): void {
   }, async input => {
     const currentDirectory = resolveToolCurrentDirectory(undefined, ctx.call().defaultCurrentDirectory);
     const caller = await ctx.aliasToolCaller(undefined, currentDirectory);
-    const result = await ctx.aliasBrokerRequest("/v1/posts", { method: "POST", body: JSON.stringify({
+    const result = await ctx.brokerRequest("/v1/posts", { method: "POST", body: JSON.stringify({
       ...input, caller: { ...caller, metadata: { ...caller.metadata,
         harness: reporterHarness(ctx.call().env),
       } },

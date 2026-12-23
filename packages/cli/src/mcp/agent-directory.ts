@@ -666,15 +666,16 @@ export function clearMcpDirectoryReadCaches(): void {
 export async function loadScoutAgentDirectoryWithRoster(
   currentDirectory: string,
   brokerUrl?: string,
-  options: { includeRoster?: boolean; signal?: AbortSignal } = {},
+  options: { includeRoster?: boolean; signal?: AbortSignal; env?: NodeJS.ProcessEnv } = {},
 ): Promise<{ entries: InternalAgentDirectoryEntry[]; rosterTags: Map<string, AgentRosterTag> }> {
   if (options.signal?.aborted) {
     throw options.signal.reason instanceof Error ? options.signal.reason : new Error("Aborted");
   }
-  const effectiveBrokerUrl = brokerUrl ?? resolveScoutBrokerUrl();
+  const env = options.env ?? process.env;
+  const effectiveBrokerUrl = brokerUrl ?? resolveScoutBrokerUrl(env);
   const includeRoster = options.includeRoster !== false;
-  const home = process.env.HOME?.trim() || "";
-  const isTestEnv = process.env.NODE_ENV === "test" || Boolean(process.env.BUN_TEST);
+  const home = env.HOME?.trim() || "";
+  const isTestEnv = env.NODE_ENV === "test" || Boolean(env.BUN_TEST);
   const [broker, setup, rosterTags] = await Promise.all([
     cachedWithTtl(
       brokerDirectoryCache,
@@ -873,15 +874,17 @@ export async function searchScoutAgentsForMcp(input: {
   limit?: number;
   brokerUrl?: string;
   signal?: AbortSignal;
+  env?: NodeJS.ProcessEnv;
 }): Promise<ScoutMcpAgentCandidate[]> {
-  const debugTiming = process.env.OPENSCOUT_MCP_DEBUG_TIMING === "1";
+  const env = input.env ?? process.env;
+  const debugTiming = env.OPENSCOUT_MCP_DEBUG_TIMING === "1";
   let mark = performance.now();
   const lap = (label: string) => {
     if (!debugTiming) return;
     console.error(`searchScoutAgentsForMcp ${label} ${Math.round(performance.now() - mark)}ms`);
     mark = performance.now();
   };
-  const effectiveBrokerUrl = input.brokerUrl ?? resolveScoutBrokerUrl();
+  const effectiveBrokerUrl = input.brokerUrl ?? resolveScoutBrokerUrl(env);
   const limit = Math.max(1, Math.min(input.limit ?? 10, AGENT_CANDIDATE_LIMIT));
   const params = new URLSearchParams();
   if (input.query?.trim()) params.set("q", input.query.trim());
@@ -909,7 +912,7 @@ export async function searchScoutAgentsForMcp(input: {
   const { entries, rosterTags } = await loadScoutAgentDirectoryWithRoster(
     input.currentDirectory,
     effectiveBrokerUrl,
-    { includeRoster: true, ...(input.signal ? { signal: input.signal } : {}) },
+    { includeRoster: true, ...(input.signal ? { signal: input.signal } : {}), env },
   );
   lap("load");
   const directory = buildAgentCandidateDirectory(entries);
@@ -958,6 +961,7 @@ export async function resolveScoutAgentForMcp(input: {
   label: string;
   currentDirectory: string;
   brokerUrl?: string;
+  env?: NodeJS.ProcessEnv;
 }): Promise<ScoutMcpResolveResult> {
   const rawLabel = input.label.trim();
   if (!rawLabel) {
@@ -967,7 +971,7 @@ export async function resolveScoutAgentForMcp(input: {
   const { entries, rosterTags } = await loadScoutAgentDirectoryWithRoster(
     input.currentDirectory,
     input.brokerUrl,
-    { includeRoster: Boolean(parseRosterAddress(rawLabel)) },
+    { includeRoster: Boolean(parseRosterAddress(rawLabel)), env: input.env },
   );
   const directory = buildAgentCandidateDirectory(entries);
   const candidates = directory.candidates;

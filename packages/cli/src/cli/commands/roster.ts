@@ -13,6 +13,7 @@ import {
 
 import type { ScoutCommandContext } from "../context.ts";
 import { ScoutCliError } from "../errors.ts";
+import { requestBrokerJson } from "../../lib/core/broker/request.ts";
 import { resolveScoutBrokerUrl } from "../../lib/core/broker/url.ts";
 
 const HELP_FLAGS = new Set(["help", "--help", "-h"]);
@@ -41,13 +42,9 @@ export function renderRosterCommandHelp(): string {
 }
 
 async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
-  const response = await fetch(new URL(path, resolveScoutBrokerUrl()), {
-    ...init,
-    headers: { "content-type": "application/json", ...(init?.headers ?? {}) },
+  return requestBrokerJson<T>(resolveScoutBrokerUrl(), path, init, {
+    errorClass: "cli",
   });
-  const payload = await response.json().catch(() => ({})) as T & { error?: string; detail?: string };
-  if (!response.ok) throw new ScoutCliError(payload.detail ?? payload.error ?? `broker returned HTTP ${response.status}`);
-  return payload;
 }
 
 function renderEntry(entry: AgentRosterEntry): string {
