@@ -17,3 +17,4 @@ export * from "../open-scout-network.js";
 export * from "../relay-transport.js";
 export * from "../mesh-bridge-extension.js";
 export * from "../mesh-bridge-supervisor.js";
+export * from "../mesh-rendezvous.js";

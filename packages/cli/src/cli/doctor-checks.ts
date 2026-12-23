@@ -22,8 +22,11 @@ import { postQuantumWarnings } from "../lib/core/mesh/service.ts";
 import { resolveScoutBrokerUrl } from "../lib/core/broker/url.ts";
 import type { HostInventory } from "../lib/host/inventory.ts";
 import { loadHostManifest } from "../lib/host/host-manifest.ts";
-import { resolveMeshBridgeExtension, type MeshBridgeExtension } from "../../../runtime/src/mesh-bridge-extension.ts";
-import { resolveMeshBridgeDesiredState } from "../../../runtime/src/mesh-bridge-supervisor.ts";
+import {
+  resolveMeshBridgeDesiredState,
+  resolveMeshBridgeExtension,
+  type MeshBridgeExtension,
+} from "@openscout/runtime/mesh";
 
 /** The executing Bun, not a different executable found later on PATH. */
 export function doctorBunReport(version = process.versions.bun) {

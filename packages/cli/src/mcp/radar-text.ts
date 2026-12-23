@@ -8,7 +8,7 @@ import { radarDeliveryLabel } from "../lib/radar-delivery.ts";
  */
 import { basename } from "node:path";
 import type { ObservedSessionRadar, ObservedSessionRadarRow } from "@openscout/protocol";
-import { formatCompactAgeSeconds } from "../cli/commands/radar.ts";
+import { formatCompactAgeSeconds } from "../lib/ui/terminal/radar.ts";
 import { describePartialRadarSources } from "../lib/core/mesh/session-brief.ts";
 
 function oneLine(value: string | null | undefined, maxChars: number): string | null {

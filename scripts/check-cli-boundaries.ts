@@ -25,6 +25,7 @@ const CLI_MCP_ALLOWED_FILES = new Set([
   "packages/cli/src/cli/commands/mcp-install.ts",
   "packages/cli/src/cli/commands/mcp-install-wiring.ts",
   "packages/cli/src/cli/commands/channel.ts",
+  "packages/cli/src/cli/commands/mesh-bridge.ts",
 ]);
 
 const HOT_PATH_NO_FULL_SNAPSHOT_FILES = new Set([

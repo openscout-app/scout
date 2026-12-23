@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { expect, test } from "bun:test";
 
-import { connectMeshBridge, revokeMeshBridgeCredential } from "./mesh-bridge-connect.ts";
+import { connectMeshBridge, revokeMeshBridgeCredential } from "./bridge-connect.ts";
 
 function base64Url(buffer: Buffer): string {
   return buffer.toString("base64").replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");

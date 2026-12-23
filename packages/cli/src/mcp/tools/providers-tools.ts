@@ -2,7 +2,7 @@ import { createPlainTextContent } from "../helpers.ts";
 import type { McpServerContext } from "../context.ts";
 import { ORCHESTRATION_ROLE_IDS } from "@openscout/protocol";
 import * as z from "zod/v4";
-import { readProviderUsage } from "../cli-adapters.ts";
+import { readProviderUsage } from "../../lib/core/providers/read-usage.ts";
 import { readProviderUsageAllHosts, readProviderUsageOnMachine, renderFleetProviderUsageText } from "../../lib/core/mesh/provider-quotas.ts";
 import { executeProvidersAction, renderProvidersActionText, type ProvidersActionInput } from "../../lib/core/providers/providers-service.ts";
 

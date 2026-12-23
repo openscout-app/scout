@@ -1,6 +1,6 @@
 import { createTextContent, resolveToolCurrentDirectory } from "../helpers.ts";
 import type { McpServerContext } from "../context.ts";
-import { loadShowBriefModule } from "../cli-adapters.ts";
+import { resolveShowInputs } from "../../lib/core/show-brief.ts";
 import { setShowVisibility, showVisibilityId } from "../../lib/core/broker/show-visibility.ts";
 import { detectBeforeAfterPairs, readSafeArtifactPreview, SCOUT_SHOW_PREVIEW_TOOL_META } from "../mcp-apps.ts";
 import { reporterHarness } from "@openscout/runtime/setup";
@@ -122,7 +122,6 @@ export function registerOperatorTools(ctx: McpServerContext): void {
       throw new Error("show requires either `path` or `paths`");
     }
     const currentDirectory = resolveToolCurrentDirectory(undefined, ctx.call().defaultCurrentDirectory);
-    const { resolveShowInputs } = await loadShowBriefModule();
     const rawPaths = input.paths && input.paths.length > 0 ? input.paths : [input.path!];
     const resolved = await resolveShowInputs({
       paths: rawPaths,
