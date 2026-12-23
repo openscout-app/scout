@@ -7,19 +7,21 @@ import {
   resolveScoutAgentForMcp,
 } from "./agent-directory.ts";
 import { execSystemFile, submitDiagnosticReport } from "@openscout/runtime/setup";
+import { replyToScoutTask } from "../lib/core/broker/messages.ts";
 import {
-  replyToScoutTask,
   askScoutAgentById,
   askScoutQuestion,
   askScoutSessionById,
   attachScoutManagedLocalSession,
-  loadScoutFlight,
-  loadScoutInvocationLifecycle,
   sendScoutMessage,
   sendScoutMessageToAgentIds,
   replyToScoutMessage,
-  waitForScoutFlight,
 } from "../lib/core/broker/service.ts";
+import {
+  loadScoutFlight,
+  loadScoutInvocationLifecycle,
+  waitForScoutFlight,
+} from "../lib/core/broker/flights.ts";
 import { loadScoutInvocationSnapshot } from "../lib/core/broker/transport.ts";
 import { loadScoutMessages, readScoutBrokerFeed } from "../lib/core/broker/messages.ts";
 import {

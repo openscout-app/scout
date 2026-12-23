@@ -37,11 +37,11 @@ import type {
   ScoutManagedLocalSessionAttachment,
   ScoutAskByIdResult,
   ScoutAskResult,
-  ScoutInvocationLifecycleRecord,
   ScoutMessagePostResult,
   ScoutReplyPostResult,
   ScoutStructuredMessagePostResult,
 } from "../lib/core/broker/service.ts";
+import type { ScoutInvocationLifecycleRecord } from "../lib/core/broker/flights.ts";
 import {
   moveScoutWorkItem,
   claimScoutWorkItem,

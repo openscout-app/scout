@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, mock, test } from "bun:test";
 import * as harnesses from "@openscout/runtime/harnesses";
-import * as brokerService from "../../lib/core/broker/service.ts";
+import * as brokerHarnesses from "../../lib/core/broker/harnesses.ts";
 import type { ScoutOutput } from "../output.ts";
 
 const SUPPORTED_LOCAL_AGENT_HARNESSES = ["claude", "codex", "grok", "grok-acp", "kimi", "pi", "cursor", "opencode"];
@@ -68,8 +68,8 @@ describe("runCardCommand", () => {
       retireScoutAgentCard: mock(async () => null),
       updateScoutAgentCard,
     }));
-    mock.module("../../lib/core/broker/service.ts", () => ({
-      ...brokerService,
+    mock.module("../../lib/core/broker/harnesses.ts", () => ({
+      ...brokerHarnesses,
       parseScoutLocalHarness: (value?: string) => value,
     }));
     mock.module("../../lib/ui/terminal/cards.ts", () => ({
@@ -143,8 +143,8 @@ describe("runCardCommand", () => {
       retireScoutAgentCard,
       updateScoutAgentCard: mock(async () => null),
     }));
-    mock.module("../../lib/core/broker/service.ts", () => ({
-      ...brokerService,
+    mock.module("../../lib/core/broker/harnesses.ts", () => ({
+      ...brokerHarnesses,
       parseScoutLocalHarness: (value?: string) => value,
     }));
     mock.module("../../lib/ui/terminal/cards.ts", () => ({

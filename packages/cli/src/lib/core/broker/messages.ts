@@ -1,9 +1,12 @@
 import {
   namedChannelNaturalKey,
+  REPLY_POINTS_CAPABILITY,
+  SCOUT_TASKS_CAPABILITY,
   stableChannelId,
   systemChannelNaturalKey,
   type ControlEvent,
   type InvocationRequest,
+  type ScoutTaskReply,
 } from "@openscout/protocol";
 import {
   formatScoutBrokerUnreachableMessage,
@@ -12,6 +15,10 @@ import {
 } from "@openscout/runtime/client";
 import { resolveBrokerSocketPathForBaseUrl } from "@openscout/runtime/daemon";
 
+import {
+  assertBrokerNodeCapability,
+  assertNodeRecordSupportsCapability,
+} from "./broker-capability.ts";
 import {
   scoutBrokerMessagesListPath,
   scoutBrokerMessagesPath,
@@ -24,6 +31,7 @@ import {
   requireScoutBrokerNode,
   type ScoutAgentBrokerFeed,
   type ScoutBrokerMessageRecord,
+  type ScoutBrokerNodeRecord,
   type ScoutBrokerReadCursorRecord,
 } from "./transport.ts";
 import { resolveScoutBrokerUrl } from "./url.ts";
@@ -508,4 +516,26 @@ export async function watchScoutMessages(
       options.signal.removeEventListener("abort", abort);
     }
   }
+}
+
+/** Resolve task handles on the runtime, then use its existing typed completion writer. */
+export async function replyToScoutTask(input: ScoutTaskReply): Promise<unknown> {
+  const baseUrl = resolveScoutBrokerUrl();
+  const node = await assertBrokerNodeCapability<ScoutBrokerNodeRecord>({
+    baseUrl,
+    readNode: () => brokerReadJson<ScoutBrokerNodeRecord>(baseUrl, scoutBrokerPaths.v1.node),
+    capability: SCOUT_TASKS_CAPABILITY,
+    actionLabel: "replying",
+  });
+  // An older runtime accepts the reply but drops points it does not know.
+  if (input.points?.length) {
+    assertNodeRecordSupportsCapability<ScoutBrokerNodeRecord>({
+      baseUrl,
+      node,
+      capability: REPLY_POINTS_CAPABILITY,
+      actionLabel: "replying",
+      missingMessage: `Broker does not advertise ${REPLY_POINTS_CAPABILITY}; send the reply without points or upgrade the runtime`,
+    });
+  }
+  return brokerPostJson(baseUrl, "/v1/messages/reply", input);
 }

@@ -46,12 +46,8 @@ import { readCliInputFile } from "../../lib/core/input-file.ts";
 import { parseObservedSessionSelector, readObservedSessionMaterials } from "../../lib/core/runtime-read.ts";
 import type { ObservedSessionMaterials } from "@openscout/protocol";
 import { scoutBrokerPaths } from "@openscout/protocol";
-import {
-  attachScoutManagedLocalSession,
-  ensureScoutCodexChatWork,
-  interruptScoutSession,
-  steerScoutSession,
-} from "../../lib/core/broker/service.ts";
+import { attachScoutManagedLocalSession, ensureScoutCodexChatWork } from "../../lib/core/broker/service.ts";
+import { interruptScoutSession, steerScoutSession } from "../../lib/core/broker/flights.ts";
 import { loadScoutLiveSessionContext, readScoutBrokerSnapshotResult } from "../../lib/core/broker/transport.ts";
 import { isConfirmedBrokerAbsentError, requestBrokerJson } from "../../lib/core/broker/request.ts";
 import { resolveScoutSenderId } from "../../lib/core/broker/sender.ts";

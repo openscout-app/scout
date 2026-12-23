@@ -10,7 +10,7 @@ import {
   loadScoutFlight,
   steerScoutFlight,
   waitForScoutFlight,
-} from "../../lib/core/broker/service.ts";
+} from "../../lib/core/broker/flights.ts";
 import { isScoutFlightWaitTimeoutError, ScoutFlightWaitError } from "@openscout/runtime/client";
 import { resolveScoutBrokerUrl } from "../../lib/core/broker/url.ts";
 import type { ScoutFlightRecord } from "../../lib/core/broker/transport.ts";

@@ -1,7 +1,7 @@
 import { afterAll, expect, test } from "bun:test";
 import { createRuntimeRegistrySnapshot } from "@openscout/runtime/routing";
 import { buildWorkStatuses, parseStatusCommandOptions, runStatusCommand, selectWorkStatuses } from "./status.ts";
-import { resolveScoutWaitReference } from "../../lib/core/broker/service.ts";
+import { resolveScoutWaitReference } from "../../lib/core/broker/flights.ts";
 import { shouldEnsureBrokerUptodateForCommand } from "../uptodate.ts";
 import { createScoutCommandContext } from "../context.ts";
 

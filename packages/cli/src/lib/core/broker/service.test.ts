@@ -26,24 +26,25 @@ import { SUPPORTED_LOCAL_AGENT_HARNESSES } from "@openscout/runtime/harnesses";
 
 import {
   attachScoutManagedLocalSession,
-  cancelScoutFlight,
   askScoutAgentById,
   askScoutQuestion,
   askScoutSessionById,
   deliverScoutAsk,
   replyToScoutMessage,
   isReusableBrokerRegisteredTargetAgent,
-  listScoutAgents,
-  loadScoutFlight,
-  parseScoutHarness,
-  parseScoutLocalHarness,
   scoutBrokerAgentRegistrationFromConfig,
   sendScoutDirectMessage,
   sendScoutMessage,
   sendScoutMessageToAgentIds,
-  waitForScoutFlight,
-  replyToScoutTask,
 } from "./service.ts";
+import {
+  cancelScoutFlight,
+  loadScoutFlight,
+  waitForScoutFlight,
+} from "./flights.ts";
+import { listScoutAgents } from "./directory.ts";
+import { parseScoutHarness, parseScoutLocalHarness } from "./harnesses.ts";
+import { replyToScoutTask } from "./messages.ts";
 import {
   buildScoutLabelBrief,
   selectScoutLabelCancelTargets,

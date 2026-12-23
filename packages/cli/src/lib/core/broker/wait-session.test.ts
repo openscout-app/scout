@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 
-import { latestFlightForSession } from "./service.ts";
+import { latestFlightForSession } from "./flights.ts";
 import type { ScoutFlightRecord } from "./transport.ts";
 
 const flight = (id: string, state: string, startedAt: number, extra: Partial<ScoutFlightRecord> = {}): ScoutFlightRecord => ({

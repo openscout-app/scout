@@ -8,7 +8,7 @@ import type { ScoutCommandContext } from "../context.ts";
 import { defaultScoutContextDirectory } from "../context.ts";
 import { ScoutCliError } from "../errors.ts";
 import { hasHelpFlagBeforeSeparator } from "../help-flag.ts";
-import { parseScoutLocalHarness } from "../../lib/core/broker/service.ts";
+import { parseScoutLocalHarness } from "../../lib/core/broker/harnesses.ts";
 import { upScoutAgent } from "../../lib/core/agents.ts";
 import { renderScoutUpResult } from "../../lib/ui/terminal/agents.ts";
 

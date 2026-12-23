@@ -11,11 +11,15 @@ import {
   type InvocationRequest,
   type MessageRecord,
   type NodeDefinition,
+  isScoutRendezvousFailureResponse,
+  SCOUT_RENDEZVOUS_MAX_WAIT_MS,
   type ScoutCapabilityMatrixSnapshot,
   type ScoutDispatchRecord,
   type ScoutFallbackRunRecord,
   type ScoutFallbackRunReport,
   type ScoutOwnedRuntimeCatalog,
+  type ScoutRendezvousRequest,
+  type ScoutRendezvousResponse,
 } from "@openscout/protocol";
 import { SpineTransportError } from "@openscout/client";
 import {
@@ -557,4 +561,28 @@ export async function loadScoutInvocationSnapshot(
     return null;
   }
   return snapshot;
+}
+
+export async function matchScoutRendezvous(
+  request: ScoutRendezvousRequest,
+  baseUrl = resolveScoutBrokerUrl(),
+): Promise<ScoutRendezvousResponse> {
+  const requestedWaitMs = request.action === "join"
+    ? request.waitMs ?? SCOUT_RENDEZVOUS_MAX_WAIT_MS
+    : 0;
+  const requestTimeoutMs = Math.max(30_000, requestedWaitMs + 5_000);
+  return brokerPostJson<ScoutRendezvousResponse>(
+    baseUrl,
+    scoutBrokerPaths.v1.rendezvousMatch,
+    request,
+    {
+      signal: AbortSignal.timeout(requestTimeoutMs),
+      acceptErrorJson: (value): value is ScoutRendezvousResponse =>
+        Boolean(
+          value
+          && typeof value === "object"
+          && isScoutRendezvousFailureResponse(value as ScoutRendezvousResponse),
+        ),
+    },
+  );
 }

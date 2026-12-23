@@ -45,12 +45,9 @@ import {
   MAX_INLINE_ASK_TIMEOUT_SECONDS,
   waitInlineForAskReceipt,
 } from "../../lib/core/broker/ask-inline.ts";
-import {
-  loadScoutFlight,
-  parseScoutHarness,
-  type ScoutAskResult,
-  waitForScoutFlight,
-} from "../../lib/core/broker/service.ts";
+import { loadScoutFlight, waitForScoutFlight } from "../../lib/core/broker/flights.ts";
+import { parseScoutHarness } from "../../lib/core/broker/harnesses.ts";
+import type { ScoutAskResult } from "../../lib/core/broker/service.ts";
 import { resolveHumanAskSenderName, resolveScoutSenderId } from "../../lib/core/broker/sender.ts";
 import { resolveScoutBrokerUrl } from "../../lib/core/broker/url.ts";
 import { type ScoutFlightRecord, reportFallbackRun } from "../../lib/core/broker/transport.ts";
