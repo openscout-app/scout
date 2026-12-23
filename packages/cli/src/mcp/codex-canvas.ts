@@ -4,7 +4,11 @@ import * as z from "zod/v4";
 import { readSafeArtifactPreview, SCOUT_SHOW_PREVIEW_TOOL_META } from "./mcp-apps.ts";
 
 /** A one-shot Canvas review. Never publish a Show, fetch a URL or grant the iframe a file reader. */
-export function registerCodexCanvas(server: McpServer, workspace: string, home?: string) {
+export function registerCodexCanvas(
+  server: McpServer,
+  workspace: string | (() => string),
+  home?: string | (() => string | undefined),
+) {
   server.registerTool("show", {
     title: "Review in Scout Canvas",
     description: "Preview one artifact inline and invite feedback. Supply text, an Arc diagram as JSON text (format arc), or a user-selected image or text file under the server workspace. No broker or publishing. Never include credentials or session logs.",
@@ -19,11 +23,13 @@ export function registerCodexCanvas(server: McpServer, workspace: string, home?:
     _meta: SCOUT_SHOW_PREVIEW_TOOL_META,
   }, async ({ title, content, format, path, questions }) => {
     if (Boolean(path) === Boolean(content)) throw new Error("Supply exactly one of content or path.");
-    const root = resolve(workspace);
+    const resolvedWorkspace = typeof workspace === "function" ? workspace() : workspace;
+    const resolvedHome = typeof home === "function" ? home() : home;
+    const root = resolve(resolvedWorkspace);
     const name = format === "arc" ? "review.arc.json" : "review.txt";
     const initialPreview = path
       ? readSafeArtifactPreview(resolve(root, path), 48000, {
-        allowedRoots: root === "/" || (home && root === resolve(home)) ? [] : [root],
+        allowedRoots: root === "/" || (resolvedHome && root === resolve(resolvedHome)) ? [] : [root],
       })
       : { ok: true, path: "", name, ext: format === "arc" ? ".json" : ".txt", kind: "text",
           mime: "text/plain", size: Buffer.byteLength(content!), content };

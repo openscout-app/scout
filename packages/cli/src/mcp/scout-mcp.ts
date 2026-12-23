@@ -305,7 +305,13 @@ export function createScoutMcpServer(options: {
         : undefined,
   });
 
-  if (codex) registerCodexCanvas(server, options.defaultCurrentDirectory, env.HOME);
+  if (codex) {
+    registerCodexCanvas(
+      server,
+      () => ctx.call().defaultCurrentDirectory,
+      () => ctx.call().env.HOME,
+    );
+  }
   registerOperatorTools(ctx);
   registerExternalSessionTools(ctx);
   registerAliasTools(ctx);

@@ -90,7 +90,10 @@ function resolveBudgetRoots(distDir, spec) {
   }
   if (spec.includeDynamicMatch) {
     const match = parseRelativeEdges(entryPath).dynamics.find((p) => spec.includeDynamicMatch.test(basename(p)));
-    return match ? [entryPath, match] : [entryPath];
+    if (!match) {
+      throw new Error(`Could not find dynamic chunk matching ${spec.includeDynamicMatch} from ${spec.entry} for budget "${spec.id}"`);
+    }
+    return [entryPath, match];
   }
   return [entryPath];
 }

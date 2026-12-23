@@ -313,19 +313,51 @@ export function buildCliBoundariesBaseline(scan: CliBoundariesScanResult): CliBo
   };
 }
 
+export function validateBaselineUpdate(
+  scan: CliBoundariesScanResult,
+  existing: CliBoundariesBaseline | null,
+  options: { allowIncrease?: boolean } = {},
+): { ok: true; next: CliBoundariesBaseline } | { ok: false; violations: string[] } {
+  if (existing && !options.allowIncrease) {
+    const evaluation = evaluateCliBoundaries(scan, existing);
+    if (!evaluation.passed) {
+      return { ok: false, violations: evaluation.violations };
+    }
+  }
+  return { ok: true, next: buildCliBoundariesBaseline(scan) };
+}
+
 async function main(): Promise<void> {
   const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
   const args = new Set(process.argv.slice(2));
   const updateBaseline = args.has("--update-baseline");
+  const allowIncrease = args.has("--allow-increase");
   const asJson = args.has("--json");
 
   const scan = await scanCliBoundaries(root);
   const baselineFile = join(root, BASELINE_PATH);
 
   if (updateBaseline) {
-    const next = buildCliBoundariesBaseline(scan);
-    await writeFile(baselineFile, `${JSON.stringify(next, null, 2)}\n`, "utf8");
-    console.log(`Updated ${BASELINE_PATH}: ${next.totalHits} legacy hits across ${scan.scannedFiles} CLI production files.`);
+    let existing: CliBoundariesBaseline | null = null;
+    try {
+      existing = JSON.parse(await readFile(baselineFile, "utf8")) as CliBoundariesBaseline;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") {
+        throw error;
+      }
+      existing = null;
+    }
+    const result = validateBaselineUpdate(scan, existing, { allowIncrease });
+    if (!result.ok) {
+      console.error("Refusing to update baseline: --update-baseline is shrink-only and detected new or increased violations:");
+      for (const violation of result.violations) {
+        console.error(`  - ${violation}`);
+      }
+      console.error("Fix the violations first (or pass --allow-increase only for an explicit file move/consolidation that does not raise total debt).");
+      process.exit(1);
+    }
+    await writeFile(baselineFile, `${JSON.stringify(result.next, null, 2)}\n`, "utf8");
+    console.log(`Updated ${BASELINE_PATH}: ${result.next.totalHits} legacy hits across ${scan.scannedFiles} CLI production files.`);
     return;
   }
 

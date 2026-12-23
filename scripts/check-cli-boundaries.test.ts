@@ -4,6 +4,7 @@ import {
   buildCliBoundariesBaseline,
   evaluateCliBoundaries,
   scanCliFileBoundaries,
+  validateBaselineUpdate,
   type CliBoundariesScanResult,
 } from "./check-cli-boundaries.ts";
 
@@ -102,5 +103,10 @@ describe("check-cli-boundaries", () => {
     const regressedEval = evaluateCliBoundaries(regressed, baseline);
     expect(regressedEval.passed).toBe(false);
     expect(regressedEval.violations[0]).toContain("packages/cli/src/mcp/new-tool.ts");
+
+    // --update-baseline validation refuses increases by default and accepts shrink-only updates
+    expect(validateBaselineUpdate(regressed, baseline).ok).toBe(false);
+    expect(validateBaselineUpdate(burned, baseline).ok).toBe(true);
+    expect(validateBaselineUpdate(regressed, baseline, { allowIncrease: true }).ok).toBe(true);
   });
 });
