@@ -20,7 +20,7 @@ import { loadScoutCommandHandler } from "../cli/commands/index.ts";
 import { parseMcpCommandOptions } from "../cli/commands/mcp.ts";
 import { SCOUT_READ_ONLY_TOOLS } from "../lib/core/setup/agent-guide.ts";
 import { createScoutMcpServer } from "./scout-mcp.ts";
-import { SCOUT_MCP_CORE_TOOLS } from "./mesh-bridge.ts";
+import { SCOUT_MCP_CORE_TOOLS } from "./transport/mesh-bridge.ts";
 
 function launchConfigValue(args: string[], key: string) {
   const prefix = `${key}=`;

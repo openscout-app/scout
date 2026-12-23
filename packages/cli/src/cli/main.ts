@@ -1,6 +1,6 @@
 import "../bun-bootstrap.ts";
 import { homedir } from "node:os";
-import { captureScoutExtensionSelection, rememberScoutExtensionSelection } from "./extension-context.ts";
+import { captureScoutExtensionSelection, rememberScoutExtensionSelection } from "./extensions/extension-context.ts";
 import { ScoutCommandUnavailableError, renderScoutCommandUnavailable } from "./command-unavailable.ts";
 import type { ScoutCommandContext } from "./context.ts";
 import { runCoreBootstrap } from "./core-bootstrap.ts";

@@ -1,5 +1,5 @@
 import { removedScoutVerbError } from "./removed-verbs.ts";
-import { selectedScoutExtensionInvocation } from "./extension-context.ts";
+import { selectedScoutExtensionInvocation } from "./extensions/extension-context.ts";
 import { resolveEffectiveLocalConfig, resolveBrokerControlUrl } from "@openscout/runtime/local-config";
 import { resolveOpenScoutScoutHome } from "@openscout/runtime/support-paths";
 import { accessSync, constants, statSync } from "node:fs";
@@ -16,7 +16,7 @@ import { loadScoutCommandHandler } from "./commands/index.ts";
 import { renderScoutHelp } from "./help.ts";
 import { hasHelpFlagBeforeSeparator } from "./help-flag.ts";
 import { findScoutCommandRegistration, unknownScoutCommandMessage } from "./registry.ts";
-import { findScoutExtension, runScoutExtension, scoutExtensionEnv } from "./extensions.ts";
+import { findScoutExtension, runScoutExtension, scoutExtensionEnv } from "./extensions/extensions.ts";
 import {
   normalizeCliBinaryMtimeMs,
   shouldEnsureBrokerUptodateForCommand,
@@ -77,7 +77,7 @@ async function main() {
       throw new ScoutCliError(`The guide is off here (--json or SCOUT_NO_GUIDE). To ask from a script: scout -p "${flags.question}"`);
     }
     if (action === "guide") {
-      const { runScoutGuide } = await import("./guide.ts");
+      const { runScoutGuide } = await import("./guide/guide.ts");
       const { readHarnessOrder } = await import("./commands/prompt.ts");
       await runScoutGuide(context, SCOUT_APP_VERSION, { harnessOrder: () => readHarnessOrder(context) }, undefined, flags);
     } else {
@@ -113,7 +113,7 @@ async function main() {
   if (dispatchExtension?.refused) throw new ScoutCliError(dispatchExtension.refused);
   const brokerUrl = dispatchExtension?.api === 2 ? context.env.OPENSCOUT_BROKER_URL?.trim() || resolveBrokerControlUrl() : "";
   const frame = dispatchExtension?.api === 2
-    ? (await import("./extension-context-runner.ts")).prepareScoutExtensionContext({ extension: dispatchExtension, env: context.env,
+    ? (await import("./extensions/extension-context-runner.ts")).prepareScoutExtensionContext({ extension: dispatchExtension, env: context.env,
       selection: selectedScoutExtensionInvocation(), brokerUrl, ports: resolveEffectiveLocalConfig().ports,
       cli: { version: SCOUT_APP_VERSION, executable: process.argv[1]!, runtimeExecutable: process.execPath,
         output: input.outputMode === "json" ? "json" : "plain", cwd: context.cwd } })

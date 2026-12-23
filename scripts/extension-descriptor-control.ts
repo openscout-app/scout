@@ -7,7 +7,7 @@ import { spawn } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { INHERITED_DESCRIPTOR_LAYOUTS, MAX_INHERITED_DESCRIPTOR_SLOT } from "../packages/runtime/src/inherited-descriptors.ts";
-import type { checkReclaimedDescriptors, DescriptorForm, WitnessEvent } from "../packages/cli/src/cli/extension-descriptor-witness.ts";
+import type { checkReclaimedDescriptors, DescriptorForm, WitnessEvent } from "../packages/cli/src/cli/extensions/extension-descriptor-witness.ts";
 
 let library: ReturnType<typeof openNative> | undefined;
 function openNative() {

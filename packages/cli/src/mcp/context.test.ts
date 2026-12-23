@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 
-import { createSharedScoutTools } from "./shared-tools.ts";
+import { createSharedScoutTools } from "./transport/shared-tools.ts";
 import { resolveLocalMcpProfile } from "./local-tool-profile.ts";
 
 describe("McpServerContext modular registration invariants", () => {

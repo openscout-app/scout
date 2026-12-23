@@ -5,7 +5,7 @@
   "rules": {
     "workspace_escape": {
       "packages/cli/src/cli/doctor-checks.ts": 2,
-      "packages/cli/src/cli/extension-descriptor-witness.ts": 1,
+      "packages/cli/src/cli/extensions/extension-descriptor-witness.ts": 1,
       "packages/cli/src/lib/host/inventory.ts": 5
     },
     "lib_imports_surface": {
@@ -14,9 +14,9 @@
     },
     "mcp_imports_cli": {
       "packages/cli/src/mcp/cli-adapters.ts": 4,
-      "packages/cli/src/mcp/computer-tools.ts": 1,
       "packages/cli/src/mcp/radar-text.ts": 1,
-      "packages/cli/src/mcp/session-send.ts": 1
+      "packages/cli/src/mcp/tools/computer-tools.ts": 1,
+      "packages/cli/src/mcp/tools/session-send.ts": 1
     },
     "cli_imports_mcp": {
       "packages/cli/src/cli/commands/address.ts": 1,
@@ -130,10 +130,10 @@
       "packages/cli/src/cli/core-bootstrap.ts": 1,
       "packages/cli/src/cli/discovery-env.ts": 1,
       "packages/cli/src/cli/doctor-checks.ts": 1,
-      "packages/cli/src/cli/extension-context.ts": 2,
-      "packages/cli/src/cli/guide-agent.ts": 1,
-      "packages/cli/src/cli/guide-history.ts": 1,
-      "packages/cli/src/cli/guide-quick-commands.ts": 1,
+      "packages/cli/src/cli/extensions/extension-context.ts": 2,
+      "packages/cli/src/cli/guide/guide-agent.ts": 1,
+      "packages/cli/src/cli/guide/guide-history.ts": 1,
+      "packages/cli/src/cli/guide/guide-quick-commands.ts": 1,
       "packages/cli/src/cli/main-dispatch.ts": 2,
       "packages/cli/src/cli/main.ts": 1,
       "packages/cli/src/cli/operation-cli.ts": 1,
@@ -167,23 +167,23 @@
       "packages/cli/src/lib/ui/terminal/mesh-trust.ts": 1,
       "packages/cli/src/mcp/address-service.ts": 1,
       "packages/cli/src/mcp/apps/register-mcp-apps.ts": 1,
-      "packages/cli/src/mcp/attachment-reader.ts": 1,
-      "packages/cli/src/mcp/browser-tools.ts": 1,
       "packages/cli/src/mcp/code-mode.ts": 1,
-      "packages/cli/src/mcp/computer-tools.ts": 1,
-      "packages/cli/src/mcp/execute-tool.ts": 1,
       "packages/cli/src/mcp/herdr-workspaces-runtime.ts": 1,
-      "packages/cli/src/mcp/memory-tools.ts": 1,
-      "packages/cli/src/mcp/operation-tools.ts": 1,
-      "packages/cli/src/mcp/peer-process.ts": 1,
-      "packages/cli/src/mcp/routing-tools.ts": 2,
       "packages/cli/src/mcp/schemas.ts": 1,
       "packages/cli/src/mcp/scout-mcp.ts": 2,
-      "packages/cli/src/mcp/session-discovery.ts": 1,
       "packages/cli/src/mcp/session-inventory-runtime.ts": 1,
+      "packages/cli/src/mcp/tools/attachment-reader.ts": 1,
+      "packages/cli/src/mcp/tools/browser-tools.ts": 1,
+      "packages/cli/src/mcp/tools/computer-tools.ts": 1,
+      "packages/cli/src/mcp/tools/execute-tool.ts": 1,
       "packages/cli/src/mcp/tools/identity-messages-tools.ts": 1,
+      "packages/cli/src/mcp/tools/memory-tools.ts": 1,
+      "packages/cli/src/mcp/tools/operation-tools.ts": 1,
       "packages/cli/src/mcp/tools/query-tools.ts": 1,
-      "packages/cli/src/mcp/window-tools.ts": 1,
+      "packages/cli/src/mcp/tools/routing-tools.ts": 2,
+      "packages/cli/src/mcp/tools/session-discovery.ts": 1,
+      "packages/cli/src/mcp/tools/window-tools.ts": 1,
+      "packages/cli/src/mcp/transport/peer-process.ts": 1,
       "packages/cli/src/node-onboarding.ts": 6,
       "packages/cli/src/statusline.ts": 1
     },
@@ -203,8 +203,8 @@
       "packages/cli/src/mcp/agent-directory.ts": 1,
       "packages/cli/src/mcp/apps/register-mcp-apps.ts": 1,
       "packages/cli/src/mcp/default-dependencies.ts": 1,
-      "packages/cli/src/mcp/scout-channel.ts": 1,
-      "packages/cli/src/mcp/scout-mcp.ts": 1
+      "packages/cli/src/mcp/scout-mcp.ts": 1,
+      "packages/cli/src/mcp/transport/scout-channel.ts": 1
     }
   }
 }
