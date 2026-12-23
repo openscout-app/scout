@@ -109,6 +109,14 @@ run `bun run check` and `bun run test:changed`. Before merge, run the full
 `bun run test:unit` once per pull request on the exact head. Repeat that merge
 gate if the head changes. Hosted CI requires explicit authorization.
 
+### Typecheck without a CPU spike
+
+Each package's `check` runs `scripts/typecheck.mjs`: TypeScript 7's native
+compiler on one thread, with a build info cache in `node_modules/.cache`. On
+macOS it also runs at utility priority. One check runs at a time for each user,
+in its own queue. Use the `check` script instead of calling `tsc` directly.
+TypeScript 5 stays for package builds and for scripts that use the compiler API.
+
 ### Share a local build slot across worktrees
 
 On macOS and Linux, wrap heavy foreground builds in the same per-user queue.

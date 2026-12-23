@@ -326,7 +326,6 @@ event for semantic completion.
 - no global consensus guarantee
 - no CRDT convergence guarantee
 - no replicated external transcript storage
-- not enterprise/compliance-ready current posture
 
 ## Source Paths
 

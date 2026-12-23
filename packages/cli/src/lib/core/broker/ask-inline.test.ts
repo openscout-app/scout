@@ -6,7 +6,7 @@ import {
   resolveInlineAskTimeoutSeconds,
   waitInlineForAskReceipt,
 } from "./ask-inline.ts";
-import { loadScoutFlight, waitForScoutFlight } from "./service.ts";
+import { loadScoutFlight, waitForScoutFlight } from "./flights.ts";
 
 const originalFetch = globalThis.fetch;
 

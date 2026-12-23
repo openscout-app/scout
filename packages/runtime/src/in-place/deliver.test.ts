@@ -669,7 +669,7 @@ describe("the Scout channel", () => {
         typeIntoTty: async (tty) => { typedTty.push(tty); },
       }));
       expect(result).toEqual({ ok: true, via: "claude-channel", location: "Claude channel 4cc36bba" });
-      expect(scout.asked.filter((request) => request.op === "deliver")).toEqual([{ op: "deliver", sessionId: SESSION, body: "check the build" }]);
+      expect(scout.asked.filter((request) => request.op === "deliver")).toEqual([{ op: "deliver", sessionId: SESSION, body: "check the build", expectedHostPid: 77085 }]);
       expect(typedTty).toEqual([]);
     }
   });
@@ -699,9 +699,11 @@ describe("the Scout channel", () => {
     for (const hostPid of [4242, null]) {
       const moved = channel("ok", hostPid);
       const result = await deliverInPlace({ sessionId: SESSION, harness: "claude", body: "x" }, noHosts({
-        order: [...ORDER], askClaudeChannel: moved.askClaudeChannel, findClaudeRecord: async () => claudeRecord({ kind: "bg", status: "idle" }),
+        order: [...ORDER], askClaudeChannel: moved.askClaudeChannel,
+        findClaudeRecord: async () => claudeRecord({ kind: "bg", jobId: "abcdef01", status: "idle" }),
+        findClaudeBackground: async () => { throw new Error("a channel conflict must prevent attach"); },
       }));
-      expect(result).toMatchObject({ ok: false, code: "not_live" });
+      expect(result).toMatchObject({ ok: false, code: "session_ambiguous" });
       expect(delivered(moved)).toBe(false);
     }
     // Scout's own background copy of the session is never the operator's.
@@ -733,16 +735,19 @@ describe("the Scout channel", () => {
   });
 
   test("a refusal says nothing was sent; silence after the words were written does not", async () => {
-    const findClaudeRecord = async () => claudeRecord({ kind: "bg", status: "idle" });
+    let attachments = 0;
+    const findClaudeBackground = async () => { attachments++; return null; };
+    const findClaudeRecord = async () => claudeRecord({ kind: "bg", jobId: "abcdef01", status: "idle" });
     const refused = await deliverInPlace({ sessionId: SESSION, harness: "claude", body: "x" }, noHosts({
       order: [...ORDER], askClaudeChannel: channel("not_accepted").askClaudeChannel, findClaudeRecord,
     }));
     expect(refused).toMatchObject({ ok: false, code: "in_place_failed", via: "claude-channel", nothingSent: true });
     const silent = await deliverInPlace({ sessionId: SESSION, harness: "claude", body: "x" }, noHosts({
-      order: [...ORDER], askClaudeChannel: channel("no_answer").askClaudeChannel, findClaudeRecord,
+      order: [...ORDER], askClaudeChannel: channel("no_answer").askClaudeChannel, findClaudeRecord, findClaudeBackground,
     }));
     expect(silent).toMatchObject({ ok: false, code: "in_place_failed", via: "claude-channel" });
     expect("nothingSent" in silent).toBe(false);
+    expect(attachments).toBe(0);
   });
 
   test("a tmux pane that holds the session is still typed into first, and Codex never asks a channel", async () => {

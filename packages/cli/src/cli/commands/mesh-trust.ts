@@ -10,7 +10,7 @@ import {
 
 import type { ScoutCommandContext } from "../context.ts";
 import { ScoutCliError } from "../errors.ts";
-import { resolveScoutBrokerUrl } from "../../lib/core/broker/service.ts";
+import { resolveScoutBrokerUrl } from "../../lib/core/broker/url.ts";
 import {
   clearPendingMeshEnrollment,
   loadPendingMeshEnrollment,

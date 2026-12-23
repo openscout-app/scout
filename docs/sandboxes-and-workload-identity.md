@@ -179,8 +179,9 @@ scout sandbox reclaim
 
 ## Boundaries and current limits
 
-- Scout remains v0.x software for high-trust local developer environments, not
-  an enterprise or multi-tenant isolation platform.
+- Scout runs on hosts you control rather than as a hosted multi-tenant sandbox
+  service; isolation guarantees come from the selected host sandbox provider
+  (`apple-container` or `oci`) and its verified receipt claims.
 - On Linux, `oci` containers share the host kernel (`sharedKernelWithHost: true`).
   Use `apple-container` on macOS, a macOS VM-backed OCI engine
   (`sharedKernelWithHost: false`), or a dedicated Linux VM host when kernel

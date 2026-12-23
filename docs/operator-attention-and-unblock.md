@@ -67,9 +67,14 @@ service, keyed by the flight id, so a flight rings once. If the agent has an
 open operator question or permission, that request owns the ping and Ready
 does not ring.
 
-The operator has two moves, both through `POST /v1/tasks/ready/decide`
+The operator has three moves, all through `POST /v1/tasks/ready/decide`
 `{ ref, decision }`. The route is machine-local and operator-only.
 
+- `done`: the task is finished. Ready ends for good (`state: "done"`,
+  `doneAt`), no turn starts, and the work item closes with a `done` event; a
+  review it was in counts as accepted. A flight still waiting on review
+  completes. The work item stays open while a newer turn on it is running, or
+  when a Board owns it. Sending `done` again returns the same answer.
 - `continue`: "Continue" goes into the same session. An open task gets a
   follow-up that starts its next turn. A finished task gets a successor in the
   same session, still marked `notify`, and bound to the same work item. The

@@ -3,7 +3,8 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 
 import { stripTerminalControls } from "../lib/ui/terminal/plain.ts";
-import { resolveScoutBrokerUrl, waitForScoutFlight } from "../lib/core/broker/service.ts";
+import { resolveScoutBrokerUrl } from "../lib/core/broker/url.ts";
+import { waitForScoutFlight } from "../lib/core/broker/flights.ts";
 import { runAskWithOptions } from "./commands/ask.ts";
 import { defaultScoutContextDirectory, type ScoutCommandContext } from "./context.ts";
 import { parseAskCommandOptions, type ScoutInterpretOptions } from "./options.ts";

@@ -18,7 +18,7 @@ import {
 } from "@openscout/protocol";
 
 import type { BrokerJournalEntry } from "./broker-mutations.js";
-import { planReadyWorkItem, TASK_READY_PRIOR_ACCEPTANCE_KEY } from "./broker-task-ready.js";
+import { planDoneWorkItem, planReadyWorkItem, TASK_READY_PRIOR_ACCEPTANCE_KEY } from "./broker-task-ready.js";
 
 type DurableStore = {
   runWrite<T>(work: () => Promise<T>): Promise<T>;
@@ -225,6 +225,14 @@ function workItemProtected(record: CollaborationRecord): boolean {
     || record.acceptanceState === "accepted"
     // Board owns a Board item's state: its custodian settles the task, and the result returns as an event.
     || record.externalContext?.source.adapterId === "vercel-board";
+}
+
+/** The operator's own Done needs no second review of the move into done. */
+function confirmPlacement(record: CollaborationRecord): CollaborationRecord {
+  const placement = record.metadata?.workPlacement as { reviewPending?: boolean } | undefined;
+  if (!placement?.reviewPending) return record;
+  const { reviewPending: _settled, ...settled } = placement;
+  return { ...record, metadata: { ...record.metadata, workPlacement: settled } };
 }
 
 export class BrokerWorkItemStore {
@@ -508,6 +516,48 @@ export class BrokerWorkItemStore {
   };
 
   /** The work item a task's invocation points at. */
+  /**
+   * The operator said Done: close the task's work item in one write. Left
+   * alone when it is already settled, when a Board owns it, or when another
+   * turn on the same work is still open.
+   */
+  readonly settleDoneWorkItem = async (
+    flight: FlightRecord,
+    invocation: InvocationRequest,
+    input: { actorId: string; now: number },
+  ): Promise<void> => {
+    const workId = invocationWorkId(invocation);
+    if (!workId) return;
+    const entries = await this.options.durableStore.runWrite(async () => {
+      const record = this.options.durableWorkItem?.(workId) ?? this.options.runtime.collaborationRecord(workId);
+      if (!record || record.kind !== "work_item" || workItemProtected(record)) return [];
+      const newest = this.options.newestFlightForWork?.(workId);
+      if (newest && newest.id !== flight.id && !isTerminalFlightState(newest.state)) return [];
+      const planned = planDoneWorkItem(record, { now: input.now });
+      if (!planned) return [];
+      const eventId = `work-done-${flight.id}`;
+      const placed = this.options.placeWorkChange?.(record, planned, { now: input.now, actorId: input.actorId, moveId: `${eventId}:move` });
+      const nextRecord = confirmPlacement(placed?.record ?? planned);
+      const event: CollaborationEvent = {
+        id: eventId, recordId: nextRecord.id, recordKind: "work_item", kind: "done",
+        actorId: input.actorId, at: input.now, summary: "Done: closed by the operator.",
+        metadata: { source: "scout-ready", taskReady: "done", flightId: flight.id, invocationId: flight.invocationId,
+          ...(placed?.move ? { workMove: placed.move } : {}) },
+      };
+      assertValidCollaborationRecord(nextRecord);
+      assertValidCollaborationEvent(event, nextRecord);
+      return this.options.durableStore.commitEntries(
+        [{ kind: "collaboration.record", record: nextRecord }, { kind: "collaboration.event.record", event }],
+        async () => {
+          await this.options.runtime.upsertCollaboration(nextRecord);
+          await this.options.runtime.appendCollaborationEvent(event);
+        },
+        { enqueueProjection: false },
+      );
+    });
+    await this.options.durableStore.applyProjectedEntries(entries);
+  };
+
   readonly workIdForInvocation = (invocation: InvocationRequest | undefined): string | undefined =>
     invocation ? invocationWorkId(invocation) : undefined;
 

@@ -278,11 +278,17 @@ function parsePort(value: string, flag: string): number {
 }
 
 function runInitCommand(args: string[]): void {
-  const options = parseInitOptions(args);
+  const { output, rest } = parseOutput(args);
+  const options = parseInitOptions(rest);
   const path = localConfigPath();
   const existed = localConfigExists();
   if (existed && !options.force) {
-    process.stdout.write(`Scout local config already exists at ${path}\n${formatConfig(loadLocalConfig())}\n`);
+    const existing = loadLocalConfig();
+    if (output === "json") {
+      writeJson({ ok: true, path, created: false, overwritten: false, config: existing });
+    } else {
+      process.stdout.write(`Scout local config already exists at ${path}\n${formatConfig(existing)}\n`);
+    }
     return;
   }
 
@@ -298,22 +304,36 @@ function runInitCommand(args: string[]): void {
   };
 
   writeLocalConfig(next);
-  process.stdout.write(`${existed ? "Overwrote" : "Created"} ${path}\n${formatConfig(next)}\n`);
+  if (output === "json") {
+    writeJson({ ok: true, path, created: !existed, overwritten: existed, config: next });
+  } else {
+    process.stdout.write(`${existed ? "Overwrote" : "Created"} ${path}\n${formatConfig(next)}\n`);
+  }
 }
 
 async function runConfigCommand(args: string[]): Promise<void> {
-  const [subcommand, key, ...values] = args;
+  const { output, rest } = parseOutput(args);
+  const [subcommand, key, ...values] = rest;
   if (subcommand === "set" && key === "name") {
     const name = values.join(" ").trim();
     if (!name) {
       throw new Error("config set name requires a value");
     }
     await saveOpenScoutOnboardingIdentity({ name, currentDirectory: process.cwd() });
-    process.stdout.write(`Scout operator name set to ${name}\n`);
+    if (output === "json") {
+      writeJson({ ok: true, id: "name", value: name });
+    } else {
+      process.stdout.write(`Scout operator name set to ${name}\n`);
+    }
     return;
   }
   if ((subcommand === "get" || subcommand === "show") && (!key || key === "name")) {
-    process.stdout.write(`${resolveOperatorName()}\n`);
+    const name = resolveOperatorName();
+    if (output === "json") {
+      writeJson({ ok: true, id: "name", value: name });
+    } else {
+      process.stdout.write(`${name}\n`);
+    }
     return;
   }
   throw new Error("Node headless config supports: scout config set name <name>, scout config get name");

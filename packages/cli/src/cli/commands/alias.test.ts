@@ -20,7 +20,7 @@ describe("scout alias", () => {
   });
 
   test("set sends a structured route target, inferred caller scope, expiry, and CAS", async () => {
-    process.env.OPENSCOUT_BROKER_URL = "http://127.0.0.1:43110";
+    process.env.OPENSCOUT_BROKER_URL = "http://127.0.0.1:43998";
     const requests: Array<{ url: string; method?: string; body?: unknown }> = [];
     globalThis.fetch = (async (input, init) => {
       requests.push({
@@ -54,7 +54,7 @@ describe("scout alias", () => {
 
     expect(requests).toHaveLength(1);
     expect(requests[0]).toEqual(expect.objectContaining({
-      url: "http://127.0.0.1:43110/v1/aliases",
+      url: "http://127.0.0.1:43998/v1/aliases",
       method: "POST",
       body: expect.objectContaining({
         alias: "patch",

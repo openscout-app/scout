@@ -11,7 +11,7 @@ if (events.filter(e=>e.event==="native-collected").length !== 9 || events.filter
   || !events.some(e=>e.event==="second-spawn-reuse") || !events.some(e=>e.event==="complete"&&e.modeExchanges===8&&e.reapFirstExchanges===1&&e.reuse===true)
   || events.some(e=>e.event==="failure"||e.event==="collection-incomplete")) throw Error("cold witness completion record missing");
 const warmEnv = {...process.env}; delete warmEnv.BUN_JSC_useDFGJIT;
-const matrix = await command([process.execPath,"test",...checkpointFiles("packages/cli/src/cli/extension-async-io.test.ts")],warmEnv);
+const matrix = await command([process.execPath,"test",...checkpointFiles("packages/cli/src/cli/extensions/extension-async-io.test.ts")],warmEnv);
 if (!/\b(\d+) pass\b/.test(matrix) || Number(matrix.match(/\b(\d+) pass\b/)![1]) < 28 || /\b[1-9]\d* skip\b/.test(matrix) || !/\b0 fail\b/.test(matrix)) throw Error("warm matrix incomplete/skipped");
 const controls=["stale-second-close","second-spawn-close","finalizer-close","mapping","eof","cloexec","collection-retained","cancel-double-close"];
 // Freeze case identities, not just totals: replacing a deleted control with an
@@ -23,9 +23,9 @@ for(const form of ["context","credential"]) {
   for(const control of controls) if(!matrix.includes(`(pass) async ${form} sensitivity: ${control}`)) throw Error("required sensitivity control missing");
 }
 for(const name of ["compiled helper collection refuses retained wrapper","compiled helper collection cannot close reclaimed endpoint numbers"]) if(!matrix.includes(`(pass) ${name}`)) throw Error("compiler collection control missing");
-const cohort = await command([process.execPath,"test",...checkpointFiles("packages/runtime/src/extension-channel-io.test.ts","packages/runtime/src/extension-channel-qualification.test.ts","scripts/extension-numeric-spike/pipe-pressure.test.ts","scripts/check-native-compile-fence.test.ts","packages/runtime/src/supervision-handoff/native-load-fence.test.ts","packages/cli/src/cli/extension-context.test.ts")],warmEnv);
+const cohort = await command([process.execPath,"test",...checkpointFiles("packages/runtime/src/extension-channel-io.test.ts","packages/runtime/src/extension-channel-qualification.test.ts","scripts/extension-numeric-spike/pipe-pressure.test.ts","scripts/check-native-compile-fence.test.ts","packages/runtime/src/supervision-handoff/native-load-fence.test.ts","packages/cli/src/cli/extensions/extension-context.test.ts")],warmEnv);
 if (!/Ran \d+ tests across 6 files\./.test(cohort) || /\b[1-9]\d* skip\b/.test(cohort)) throw Error("pure/pressure/fence cohort incomplete/skipped");
-const runner = await command([process.execPath,"test",...checkpointFiles("packages/cli/src/cli/extension-context-executor.test.ts","packages/cli/src/cli/extension-context-reclaim.test.ts")],warmEnv);
+const runner = await command([process.execPath,"test",...checkpointFiles("packages/cli/src/cli/extensions/extension-context-executor.test.ts","packages/cli/src/cli/extensions/extension-context-reclaim.test.ts")],warmEnv);
 if (Number(runner.match(/\b(\d+) pass\b/)?.[1]??0)<25 || /\b[1-9]\d* skip\b/.test(runner)) throw Error("actual-runner positive cohort incomplete/skipped");
 await command(["node","--test",...checkpointFiles("packages/cli/test/extension-channel-package.test.mjs")],warmEnv);
 for(const control of controls) if(!runner.includes(`(pass) actual context runner sensitivity: ${control}`)) throw Error("actual-runner sensitivity control missing");

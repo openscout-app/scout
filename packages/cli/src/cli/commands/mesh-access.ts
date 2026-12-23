@@ -27,7 +27,7 @@ import { nodeFingerprint, verifySignedNodeCard, type SignedNodeCard, type NodeId
 import { createPinnedHttpsClient, type PinnedHttpsClient } from "@openscout/runtime/mesh/pinned-https-client";
 import type { ScoutCommandContext } from "../context.ts";
 import { ScoutCliError } from "../errors.ts";
-import { resolveScoutBrokerUrl } from "../../lib/core/broker/service.ts";
+import { resolveScoutBrokerUrl } from "../../lib/core/broker/url.ts";
 
 export const MESH_ACCESS_HELP = `scout mesh access — scoped person and service access (v1)
 

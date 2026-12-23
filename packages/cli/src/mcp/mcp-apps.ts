@@ -735,11 +735,11 @@ export function detectBeforeAfterPairs(paths: readonly string[]): ScoutBeforeAft
   return pairs;
 }
 
-function resolveCanonicalRoots(roots?: readonly string[]): string[] {
+function resolveCanonicalRoots(roots?: readonly string[], homeDir?: string): string[] {
   if (!roots?.length) return [];
   let canonicalHome: string | null = null;
   try {
-    canonicalHome = realpathSync(homedir());
+    canonicalHome = realpathSync(homeDir?.trim() || homedir());
   } catch {
     canonicalHome = null;
   }
@@ -833,9 +833,9 @@ function rememberCapture(path: string, digest: string, image: DownscaledImage): 
 /** Downscale only the requested capture, in memory. Viewport reads never initiate a conversion. */
 export async function readCapturePreview(
   filePath: string,
-  options: { allowedRoots?: readonly string[]; generate?: boolean } = {},
+  options: { allowedRoots?: readonly string[]; generate?: boolean; homeDir?: string } = {},
 ): Promise<ScoutArtifactPreviewResult> {
-  const base = readSafeArtifactPreview(filePath, undefined, { allowedRoots: options.allowedRoots, rejectSymlink: true });
+  const base = readSafeArtifactPreview(filePath, undefined, { allowedRoots: options.allowedRoots, rejectSymlink: true, homeDir: options.homeDir });
   if (!base.ok || base.kind !== "binary" || !base.truncated || !DOWNSCALABLE_IMAGE_MIMES.has(base.mime)) {
     return base;
   }
@@ -843,7 +843,7 @@ export async function readCapturePreview(
   try {
     const realPath = captureSourcePath(base.path);
     if (!isSafePreviewPath(realPath)) return base;
-    if (options.allowedRoots && !isWithinAllowedRoots(realPath, resolveCanonicalRoots(options.allowedRoots))) return base;
+    if (options.allowedRoots && !isWithinAllowedRoots(realPath, resolveCanonicalRoots(options.allowedRoots, options.homeDir))) return base;
     const cached = capturePreviews.get(realPath);
     if (!cached && options.generate === false) return base;
 
@@ -898,7 +898,7 @@ export async function readCapturePreview(
 export function readSafeArtifactPreview(
   filePath: string,
   maxBytes = 24_000,
-  options: { allowedRoots?: readonly string[]; rejectSymlink?: boolean } = {},
+  options: { allowedRoots?: readonly string[]; rejectSymlink?: boolean; homeDir?: string } = {},
 ): ScoutArtifactPreviewResult {
   const trimmed = filePath.trim();
   const name = basename(trimmed) || trimmed;
@@ -947,7 +947,7 @@ export function readSafeArtifactPreview(
   }
 
   if (options.allowedRoots !== undefined) {
-    const canonicalRoots = resolveCanonicalRoots(options.allowedRoots);
+    const canonicalRoots = resolveCanonicalRoots(options.allowedRoots, options.homeDir);
     if (canonicalRoots.length === 0 || !isWithinAllowedRoots(realPath, canonicalRoots)) {
       return {
         ok: false,

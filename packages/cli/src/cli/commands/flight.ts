@@ -7,14 +7,13 @@ import type { ScoutCommandContext } from "../context.ts";
 import { ScoutCliError } from "../errors.ts";
 import {
   cancelScoutFlight,
-  isScoutFlightWaitTimeoutError,
   loadScoutFlight,
-  resolveScoutBrokerUrl,
-  ScoutFlightWaitError,
   steerScoutFlight,
   waitForScoutFlight,
-  type ScoutFlightRecord,
-} from "../../lib/core/broker/service.ts";
+} from "../../lib/core/broker/flights.ts";
+import { isScoutFlightWaitTimeoutError, ScoutFlightWaitError } from "@openscout/runtime/client";
+import { resolveScoutBrokerUrl } from "../../lib/core/broker/url.ts";
+import type { ScoutFlightRecord } from "../../lib/core/broker/transport.ts";
 
 const HELP_FLAGS = new Set(["--help", "-h"]);
 const DEFAULT_FLIGHT_WAIT_TIMEOUT_SECONDS = 30;

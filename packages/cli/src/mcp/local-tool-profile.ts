@@ -6,7 +6,7 @@ import {
   SCOUT_MCP_LOCAL_DEFAULT_TOOLS,
   SCOUT_MCP_LOCAL_LEAN_TOOLS,
 } from "@openscout/protocol";
-import { ScoutCliError } from "../cli/errors.ts";
+import { ScoutCliError } from "../lib/shared/errors.ts";
 
 /**
  * Canonical read-only metadata grant keys for `query` (and zero-arg brief).
@@ -134,9 +134,9 @@ export type LocalMcpProfile = {
 };
 
 /**
- * Minimal 5-tool coordination profile (`ask`, `reply`, `wait`, `show`,
- * `query`). Collapses local read-only metadata into `query` (zero-arg
- * brief + JS joins) while composing cleanly with `computer` or optional groups.
+ * Minimal coordination profile derived from protocol (`SCOUT_MCP_LOCAL_LEAN_TOOLS`).
+ * Collapses local read-only metadata into `query` (zero-arg brief + JS joins)
+ * while composing cleanly with `computer` or optional groups.
  */
 export const LEAN_PROFILE_TOOLS: readonly string[] = [...SCOUT_MCP_LOCAL_LEAN_TOOLS];
 export const LEAN_PROFILE_QUERY_GRANTS: readonly ScoutQueryGrant[] = [...SCOUT_QUERY_GRANTS];
@@ -382,7 +382,7 @@ export function describeLocalMcpProfile(
       },
       {
         name: "lean",
-        summary: "Minimal 5-tool coordination profile (ask, reply, wait, show, query)",
+        summary: `Minimal ${LEAN_PROFILE_TOOLS.length}-tool coordination profile (${LEAN_PROFILE_TOOLS.join(", ")})`,
         toolCount: countFor("lean"),
       },
       {

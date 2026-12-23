@@ -61,7 +61,7 @@ export type LocalSessionWakeDeps = {
    * live Claude session there gets an endpoint and the ask is delivered in
    * place; without it, every live Claude session is refused as before.
    */
-  probeInPlace?: (input: { sessionId: string; harness: string; requireExactHarness: true }) => Promise<{ live: boolean; claudeDesktop?: true }>;
+  probeInPlace?: (input: { sessionId: string; harness: string; requireExactHarness: true }) => Promise<{ live: boolean; claudeDesktop?: true; code?: string }>;
   /**
    * Whether a Codex thread is held open by another writer (its CLI, desktop
    * app, or another app-server). Only consulted when the caller opts into
@@ -272,6 +272,13 @@ export async function wakeLocalHarnessSession(
         const probe = deps.probeInPlace
           ? await deps.probeInPlace({ sessionId: session.nativeSessionId, harness: "claude", requireExactHarness: true })
           : null;
+        if (probe && !probe.live && probe.code === "session_ambiguous") {
+          return {
+            ok: false, reason: "session_ambiguous",
+            detail: "Scout cannot verify a single owner for this live session. Nothing was sent.",
+            remediation: "Check the active session and its channel in Radar before retrying.",
+          };
+        }
         if (probe && !probe.live && probe.claudeDesktop) {
           return {
             ok: false,

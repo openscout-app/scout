@@ -88,7 +88,7 @@ test('bundled CLI fixed host resolver loads its sibling; public gate remains fal
   try {
     stageExtensionChannel(dir,true);
     const main=join(dir,'main.mjs');
-    const build=run(['build',resolve(root,'packages/cli/src/cli/extension-context-host.ts'),'--target=bun','--format=esm','--outfile',main]);assert.equal(build.status,0,build.stderr);
+    const build=run(['build',resolve(root,'packages/cli/src/cli/extensions/extension-context-host.ts'),'--target=bun','--format=esm','--outfile',main]);assert.equal(build.status,0,build.stderr);
     const result=run(['-e',`import{scoutExtensionContextBackend,loadScoutExtensionChannelHost}from ${JSON.stringify(main)};if(scoutExtensionContextBackend()!==false)throw Error('gate opened');(await loadScoutExtensionChannelHost()).verifyExtensionChannelHostAssets();`],dir);
     assert.equal(result.status,0,result.stderr);
     rmSync(join(dir,'extension-channel-host.mjs'));assert.notEqual(run(['-e',`import{loadScoutExtensionChannelHost}from ${JSON.stringify(main)};await loadScoutExtensionChannelHost();`],dir).status,0,'no source-tree fallback');

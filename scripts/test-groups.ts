@@ -44,6 +44,7 @@ const RELEASE_SCRIPT_TESTS = [
   "scripts/bundle-core.test.mjs",
   "scripts/check-core-boundary.test.mjs",
   "scripts/check-packed-dependencies.test.mjs",
+  "scripts/typecheck.test.mjs",
 ];
 
 const PAIRING_REPO_CHECKS = ["scripts/pairing-trust-owner-census.test.ts", "scripts/pairing-v1-closure.test.ts"];

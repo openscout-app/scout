@@ -1,9 +1,7 @@
 import { setTimeout as delay } from "node:timers/promises";
 import { resolveBrokerControlUrl } from "@openscout/runtime/config";
 import {
-  OBSERVED_SESSION_BRIEF_LIMITS,
   parseScoutComposerRouteTarget,
-  type ObservedSessionActionSummary,
   type ObservedSessionBrief,
   type ObservedSessionWatchCondition,
 } from "@openscout/protocol";
@@ -12,8 +10,9 @@ import { defaultScoutContextDirectory, type ScoutCommandContext } from "../conte
 import { ScoutCliError } from "../errors.ts";
 import { INTERPRET_HELP, INTERPRET_USAGE, writeFacts, type Interpreter, type InterpretTarget } from "../interpret.ts";
 import { parsePeekCommandOptions } from "../options.ts";
-import { normalizeObservedSessionBriefOptions, readObservedSessionBrief, type ReadObservedSessionBriefOptions } from "../runtime-read.ts";
-import { formatCompactAgeSeconds } from "./radar.ts";
+import { normalizeObservedSessionBriefOptions, readObservedSessionBrief, type ReadObservedSessionBriefOptions } from "../../lib/core/runtime-read.ts";
+import { formatBriefIdentity, renderObservedSessionBrief } from "../../lib/ui/terminal/peek.ts";
+export { renderObservedSessionBrief };
 
 export const PEEK_WATCH_INTERVAL_MS = 2_000;
 
@@ -44,110 +43,6 @@ Examples:
   scout peek tlm --watch --until idle --timeout 180
   scout peek sess-123 --json
   scout peek sess-123 --interpret tlm --question "is this ready to merge?"`;
-
-function oneLine(value: string | null | undefined, maxChars: number): string {
-  const collapsed = (value ?? "").replace(/\s+/g, " ").trim();
-  if (!collapsed) return "";
-  if (collapsed.length <= maxChars) return collapsed;
-  return `${collapsed.slice(0, Math.max(1, maxChars - 1)).trimEnd()}…`;
-}
-
-function formatBriefIdentity(brief: ObservedSessionBrief): string {
-  return `${brief.identity.nodeId}/${brief.identity.harness}/${brief.identity.nativeSessionId}`;
-}
-
-function formatWorkspaceSummary(brief: ObservedSessionBrief): string {
-  const { workspace } = brief;
-  if (!workspace.available) {
-    return `${brief.cwd ?? "(unknown)"} · git unavailable`;
-  }
-  const repoBranch = `${workspace.repoName ?? "(repo)"}@${workspace.branch ?? "detached"}`;
-  const commit = workspace.headCommit ? ` (${workspace.headCommit})` : "";
-  const syncParts: string[] = [];
-  if (typeof workspace.ahead === "number" && workspace.ahead > 0) syncParts.push(`+${workspace.ahead}`);
-  if (typeof workspace.behind === "number" && workspace.behind > 0) syncParts.push(`-${workspace.behind}`);
-  const sync = syncParts.length > 0 ? ` [${syncParts.join("/")}]` : "";
-  return `${repoBranch}${commit}${sync} · ${workspace.changedCount} dirty`;
-}
-
-function formatActionLine(action: ObservedSessionActionSummary): string {
-  const statusLabel = action.status === "completed" ? "ok" : action.status;
-  const target = action.target ? ` ${oneLine(action.target, 84)}` : "";
-  return `  [${statusLabel}] ${action.tool}${target}`;
-}
-
-/**
- * Render the brief as plain text. `transcriptHint` adds the command that shows
- * the full recent transcript; pass it only when the session is on this machine,
- * because `scout tail` reads the local firehose.
- */
-export function renderObservedSessionBrief(
-  brief: ObservedSessionBrief,
-  options: { transcriptHint?: boolean } = {},
-): string {
-  const agentLinks = brief.links
-    .filter((link) => link.kind === "agent")
-    .map((link) => link.id)
-    .join(", ");
-  const titleSuffix = brief.title ? ` — ${oneLine(brief.title, 64)}` : "";
-  const age = formatCompactAgeSeconds(brief.activity.ageSeconds);
-  const stateParts = [
-    brief.activity.state,
-    ...(age ? [age] : []),
-    ...(brief.activity.activeTool ? [`tool ${brief.activity.activeTool}`] : []),
-    ...(brief.coverage.headTailTruncated ? ["head+tail window"] : []),
-  ];
-
-  const lines: string[] = [
-    `session:  ${formatBriefIdentity(brief)}${agentLinks ? ` (${agentLinks})` : ""}${titleSuffix}`,
-    ...(brief.model ? [`model:    ${oneLine(brief.model, OBSERVED_SESSION_BRIEF_LIMITS.modelChars)}`] : []),
-    `state:    ${stateParts.join(" · ")}`,
-    `repo:     ${formatWorkspaceSummary(brief)}`,
-  ];
-
-  if (brief.workspace.dirtyFiles.length > 0) {
-    const shownDirty = brief.workspace.dirtyFiles.slice(0, 4);
-    const remainingDirty = Math.max(0, brief.workspace.changedCount - shownDirty.length);
-    lines.push(
-      `dirty:    ${shownDirty.join(", ")}${remainingDirty > 0 ? ` (+${remainingDirty} more)` : ""}`,
-    );
-  } else if (brief.touchedFiles.length > 0) {
-    const shownTouched = brief.touchedFiles.slice(0, 4);
-    const remainingTouched = Math.max(0, brief.touchedFiles.length - shownTouched.length);
-    lines.push(
-      `touched:  ${shownTouched.map((file) => `${file.path}${file.state === "modified" ? "*" : ""}`).join(", ")}${remainingTouched > 0 ? ` (+${remainingTouched} more)` : ""}`,
-    );
-  }
-
-  lines.push(`goal:     ${brief.goal ? oneLine(brief.goal, 120) : "(none)"}`);
-  lines.push(`intent:   ${brief.latestIntent ? oneLine(brief.latestIntent, OBSERVED_SESSION_BRIEF_LIMITS.intentChars) : "(none)"}`);
-
-  const shownActions = brief.recentActions.slice(-5);
-  if (shownActions.length === 0) {
-    lines.push("actions:  none");
-  } else {
-    lines.push(`actions:  last ${shownActions.length} of ${brief.recentActions.length}`);
-    for (const action of shownActions) {
-      lines.push(formatActionLine(action));
-    }
-  }
-
-  if (brief.blockers.length === 0) {
-    lines.push("blockers: none");
-  } else {
-    const shownBlockers = brief.blockers.slice(0, 4);
-    lines.push(`blockers: ${brief.blockers.length}`);
-    for (const blocker of shownBlockers) {
-      lines.push(`  ! ${oneLine(blocker, 120)}`);
-    }
-  }
-
-  if (options.transcriptHint && /^[A-Za-z0-9._:-]+$/u.test(brief.identity.nativeSessionId)) {
-    lines.push(`more:     scout tail --session ${brief.identity.nativeSessionId} --transcripts --once`);
-  }
-
-  return lines.join("\n");
-}
 
 export function matchesObservedSessionWatchCondition(
   condition: ObservedSessionWatchCondition,

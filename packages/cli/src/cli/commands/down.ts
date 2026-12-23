@@ -4,7 +4,7 @@ import type { ScoutCommandContext } from "../context.ts";
 import { defaultScoutContextDirectory } from "../context.ts";
 import { ScoutCliError } from "../errors.ts";
 import { hasHelpFlagBeforeSeparator } from "../help-flag.ts";
-import { downAllScoutAgents, downScoutAgent } from "../../lib/core/agents/service.ts";
+import { downAllScoutAgents, downScoutAgent } from "../../lib/core/agents.ts";
 import { renderScoutAgentStatusList, renderScoutDownResult } from "../../lib/ui/terminal/agents.ts";
 
 export const DOWN_HELP = [

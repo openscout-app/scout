@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
@@ -44,6 +44,45 @@ describe("scout version contract", () => {
     expect(info.version).toBe(packageVersion);
     expect(info.source).toBe("checkout");
     expect(info.commit).toMatch(/^[0-9a-f]{40}$/);
+  });
+
+  test("exposes built dist manifest provenance alongside checkout identity and flags stale dist", () => {
+    const dir = mkdtempSync(join(tmpdir(), "scout-version-build-"));
+    tempRoots.push(dir);
+    mkdirSync(join(dir, "src"), { recursive: true });
+    mkdirSync(join(dir, "dist"), { recursive: true });
+    mkdirSync(join(dir, ".git"), { recursive: true });
+    writeFileSync(join(dir, "src/main.ts"), "// checkout marker\n", "utf8");
+    writeFileSync(join(dir, ".git/HEAD"), "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n", "utf8");
+    writeFileSync(join(dir, "package.json"), JSON.stringify({ version: "0.11.0" }), "utf8");
+    writeFileSync(join(dir, "dist/build-manifest.json"), JSON.stringify({
+      version: "0.10.4",
+      commit: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      builtAt: "2026-04-01T00:00:00.000Z",
+    }), "utf8");
+
+    const staleInfo = resolveCliVersionInfo({ packageDirectory: dir, executable: "/tmp/scout" });
+    expect(staleInfo).toMatchObject({
+      ok: true,
+      schema: "scout.version/v1",
+      version: "0.11.0",
+      commit: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      source: "checkout",
+      build: {
+        version: "0.10.4",
+        commit: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        builtAt: "2026-04-01T00:00:00.000Z",
+        stale: true,
+      },
+    });
+
+    writeFileSync(join(dir, "dist/build-manifest.json"), JSON.stringify({
+      version: "0.11.0",
+      commit: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      builtAt: "2026-04-02T00:00:00.000Z",
+    }), "utf8");
+    const freshInfo = resolveCliVersionInfo({ packageDirectory: dir, executable: "/tmp/scout" });
+    expect(freshInfo.build?.stale).toBe(false);
   });
 
   for (const [label, entry] of [["launcher", launcherEntry], ["source", sourceEntry]] as const) {

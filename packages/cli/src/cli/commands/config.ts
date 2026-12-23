@@ -24,7 +24,38 @@ import {
 import "./profile-hooks.ts";
 import type { ScoutCommandContext } from "../context.ts";
 import { defaultScoutContextDirectory } from "../context.ts";
+import { ScoutCliError } from "../errors.ts";
 import { hasHelpFlagBeforeSeparator } from "../help-flag.ts";
+
+function stripJsonFlag(args: string[]): { json: boolean; rest: string[] } {
+  let json = false;
+  const rest: string[] = [];
+  for (const arg of args) {
+    if (arg === "--json") {
+      json = true;
+      continue;
+    }
+    rest.push(arg);
+  }
+  return { json, rest };
+}
+
+function writeConfigOutput<T>(
+  context: ScoutCommandContext,
+  jsonFlag: boolean,
+  value: T,
+  renderPlain: (value: T) => string,
+): void {
+  if (context.output.mode === "json") {
+    context.output.writeValue(value, renderPlain);
+    return;
+  }
+  if (jsonFlag) {
+    context.output.writeText(JSON.stringify(value, null, 2));
+    return;
+  }
+  context.output.writeText(renderPlain(value));
+}
 
 function parseEffectiveProjectFlag(args: string[]): string | undefined {
   for (let index = 0; index < args.length; index += 1) {
@@ -121,18 +152,36 @@ function runEffectiveConfigShow(context: ScoutCommandContext, args: string[]): v
   context.output.writeText(renderEffectiveLayeredConfig(result));
 }
 
-async function runAgentNamesConfig(args: string[]): Promise<void> {
+async function runAgentNamesConfig(
+  context: ScoutCommandContext,
+  args: string[],
+  jsonFlag: boolean,
+): Promise<void> {
   const [action, ...rest] = args;
 
   if (!action || action === "show") {
     const config = loadUserConfig();
     const resolved = resolveProvisionalAgentNamePool(config);
-    console.log(`agent-names: ${describeProvisionalAgentNamePool(config)}`);
-    console.log(`source: ${formatProvisionalAgentNamePoolSource(resolved)}`);
-    console.log(`drop-in path: ${defaultProvisionalAgentNamesPath()}`);
-    if (resolved.names.length > 0) {
-      console.log(`preview: ${resolved.names.slice(0, 12).join(", ")}${resolved.names.length > 12 ? ", …" : ""}`);
-    }
+    const lines = [
+      `agent-names: ${describeProvisionalAgentNamePool(config)}`,
+      `source: ${formatProvisionalAgentNamePoolSource(resolved)}`,
+      `drop-in path: ${defaultProvisionalAgentNamesPath()}`,
+      ...(resolved.names.length > 0
+        ? [`preview: ${resolved.names.slice(0, 12).join(", ")}${resolved.names.length > 12 ? ", …" : ""}`]
+        : []),
+    ];
+    writeConfigOutput(
+      context,
+      jsonFlag,
+      {
+        ok: true,
+        description: describeProvisionalAgentNamePool(config),
+        source: formatProvisionalAgentNamePoolSource(resolved),
+        dropInPath: defaultProvisionalAgentNamesPath(),
+        names: resolved.names,
+      },
+      () => lines.join("\n"),
+    );
     return;
   }
 
@@ -141,24 +190,34 @@ async function runAgentNamesConfig(args: string[]): Promise<void> {
     const mode = rest.includes("--extend") ? "extend" : "replace";
     const config = seedProvisionalAgentNamesInUserConfig({ empty, mode });
     saveUserConfig(config);
-    console.log(`Saved ${config.provisionalAgentNames?.length ?? 0} names to Scout settings (user.json)`);
-    console.log(`mode: ${config.provisionalAgentNamesMode}`);
-    console.log(empty
-      ? "Edit with: scout config set agent-names ada,grace,linus"
-      : "Trim or extend the list in settings, or switch mode with: scout config set agent-names-mode extend");
+    const lines = [
+      `Saved ${config.provisionalAgentNames?.length ?? 0} names to Scout settings (user.json)`,
+      `mode: ${config.provisionalAgentNamesMode}`,
+      empty
+        ? "Edit with: scout config set agent-names ada,grace,linus"
+        : "Trim or extend the list in settings, or switch mode with: scout config set agent-names-mode extend",
+    ];
+    writeConfigOutput(
+      context,
+      jsonFlag,
+      {
+        ok: true,
+        count: config.provisionalAgentNames?.length ?? 0,
+        mode: config.provisionalAgentNamesMode,
+      },
+      () => lines.join("\n"),
+    );
     return;
   }
 
-  console.error("usage: scout config agent-names [show]");
-  console.error("       scout config agent-names init [--empty] [--extend]");
-  process.exit(1);
+  throw new ScoutCliError([
+    "usage: scout config agent-names [show]",
+    "       scout config agent-names init [--empty] [--extend]",
+  ].join("\n"));
 }
 
-function printUsage(): never {
-  for (const line of formatUserConfigUsageLines()) {
-    console.error(line);
-  }
-  process.exit(1);
+function throwUsageError(): never {
+  throw new ScoutCliError(formatUserConfigUsageLines().join("\n"));
 }
 
 export async function runConfigCommand(context: ScoutCommandContext, args: string[]): Promise<void> {
@@ -166,10 +225,11 @@ export async function runConfigCommand(context: ScoutCommandContext, args: strin
     context.output.writeText(formatUserConfigUsageLines().join("\n"));
     return;
   }
-  const [subcommand, id, ...rest] = args;
+  const { json: jsonFlag, rest: cleanArgs } = stripJsonFlag(args);
+  const [subcommand, id, ...rest] = cleanArgs;
 
   if (
-    args.includes("--effective")
+    cleanArgs.includes("--effective")
     && (!subcommand || subcommand === "show" || subcommand.startsWith("--"))
   ) {
     runEffectiveConfigShow(context, subcommand === "show" ? args.slice(1) : args);
@@ -177,22 +237,24 @@ export async function runConfigCommand(context: ScoutCommandContext, args: strin
   }
 
   if (subcommand === "agent-names") {
-    await runAgentNamesConfig(rest);
+    await runAgentNamesConfig(context, [id, ...rest].filter((item): item is string => item !== undefined), jsonFlag);
     return;
   }
 
   if (subcommand === "list") {
-    for (const fieldId of listUserConfigFieldIds()) {
-      console.log(fieldId);
-    }
+    const ids = listUserConfigFieldIds();
+    writeConfigOutput(context, jsonFlag, { ok: true, ids }, () => ids.join("\n"));
     return;
   }
 
   if (subcommand === "set" && id === "agent-names-init-file") {
     const empty = rest.includes("--empty");
     const path = writeProvisionalAgentNamesFile({ empty });
-    console.log(`Wrote JSON name pool to ${path}`);
-    console.log("Advanced override only — prefer scout config agent-names init for Scout settings.");
+    const lines = [
+      `Wrote JSON name pool to ${path}`,
+      "Advanced override only — prefer scout config agent-names init for Scout settings.",
+    ];
+    writeConfigOutput(context, jsonFlag, { ok: true, path, empty }, () => lines.join("\n"));
     return;
   }
 
@@ -204,8 +266,7 @@ export async function runConfigCommand(context: ScoutCommandContext, args: strin
       value = rest.length > 0 ? parseUserConfigFieldValue(field, rest) : undefined;
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      console.error(message);
-      process.exit(1);
+      throw new ScoutCliError(message);
     }
 
     // `scout config set` is the profile part of `scout settings`: the same
@@ -217,30 +278,47 @@ export async function runConfigCommand(context: ScoutCommandContext, args: strin
       });
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      console.error(message);
-      process.exit(1);
+      throw new ScoutCliError(message);
     }
-    console.log(formatUserConfigSetMessage(field, value));
+    const message = formatUserConfigSetMessage(field, value);
+    writeConfigOutput(
+      context,
+      jsonFlag,
+      { ok: true, id: field.id, value: value ?? null, message },
+      () => message,
+    );
     return;
   }
 
   if (subcommand === "get" && field) {
-    console.log(formatUserConfigFieldGet(field, loadUserConfig()));
+    const formatted = formatUserConfigFieldGet(field, loadUserConfig());
+    writeConfigOutput(
+      context,
+      jsonFlag,
+      { ok: true, id: field.id, value: formatted },
+      () => formatted,
+    );
     return;
   }
 
   if (!subcommand || subcommand === "show") {
-    for (const line of listUserConfigSummaryLines(loadUserConfig())) {
-      console.log(line);
-    }
+    const userConfig = loadUserConfig();
+    const lines = listUserConfigSummaryLines(userConfig);
+    writeConfigOutput(
+      context,
+      jsonFlag,
+      { ok: true, config: userConfig, lines },
+      () => lines.join("\n"),
+    );
     return;
   }
 
   if ((subcommand === "set" || subcommand === "get") && id && !field) {
-    console.error(`unknown config id: ${id}`);
-    console.error(`known ids: ${listUserConfigFieldIds().join(", ")}`);
-    process.exit(1);
+    throw new ScoutCliError([
+      `unknown config id: ${id}`,
+      `known ids: ${listUserConfigFieldIds().join(", ")}`,
+    ].join("\n"));
   }
 
-  printUsage();
+  throwUsageError();
 }

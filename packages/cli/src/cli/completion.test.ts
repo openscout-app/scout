@@ -7,9 +7,9 @@ import { join } from "node:path";
 import { scoutCompletionCandidates, completeScoutExtension, renderScoutCompletion } from "./completion.ts";
 import { scoutCommandHelp, scoutGrammarFlags } from "./command-help.ts";
 import { runScoutDiscovery } from "./discovery.ts";
-import { findScoutExtension, readScoutExtensionDocs, SCOUT_EXTENSION_API_VERSION } from "./extensions.ts";
-import { mutateScoutExtension } from "./extension-install.ts";
-import { SCOUT_COMMANDS } from "./registry.ts";
+import { findScoutExtension, readScoutExtensionDocs, SCOUT_EXTENSION_API_VERSION } from "./extensions/extensions.ts";
+import { mutateScoutExtension } from "./extensions/extension-install.ts";
+import { SCOUT_COMMANDS, SCOUT_COMMAND_GLOBAL_FLAGS } from "./registry.ts";
 
 const roots: string[] = [];
 afterAll(() => roots.forEach(p => rmSync(p, { recursive: true, force: true })));
@@ -63,11 +63,11 @@ test("flags, arity, inline values, cursor and literal boundary are respected", a
   expect(await f.query(["ask", "--ver"])).toEqual([]);
   expect(await f.query(["install", "--version", ""])).toEqual([]);
   expect(await f.query(["send", "--wait", "--tr"])).toEqual(["--tracked"]);
-  expect(await f.query(["--json", "search", "--harness", "codex", "q"])).toEqual(["query"]);
+  expect(await f.query(["--json", "search", "query", "--harness", "codex", "--af"])).toEqual(["--after"]);
   expect(await f.query(["--instance", "dev", "ext"])).toEqual(["extensions"]);
   expect(await f.query(["--instance=dev", "ext"])).toEqual(["extensions"]);
-  expect(await f.query(["search", "--harness", ""])).toEqual([]);
-  expect(await f.query(["search", "--harness=co"])).toEqual([]);
+  expect(await f.query(["search", "query", "--harness", ""])).toEqual([]);
+  expect(await f.query(["search", "query", "--harness=co"])).toEqual([]);
   expect(await f.query(["search", "--", ""])).toEqual([]);
   expect(await scoutCompletionCandidates(["search", "q", "ignored"], 1, f.env)).toEqual(["query"]);
   for (const cursor of [-1, 20, 0.5, NaN]) expect(await scoutCompletionCandidates([""], cursor, f.env)).toEqual([]);
@@ -192,7 +192,22 @@ test("builtin help has identical human Markdown and JSON data without handler im
   }
   const data = JSON.parse(output[1]!);
   expect(data.markdown).toBe(output[0]); expect(JSON.parse(output[2]!)).toEqual(data);
-  expect(data.subcommands.query).toBeDefined(); expect(data.flags).toContainEqual({ name: "--harness", takesValue: true });
+  expect(data.flags).toEqual(scoutGrammarFlags(SCOUT_COMMAND_GLOBAL_FLAGS));
+  const shared = "--days= --harness= --hours= --limit=";
+  for (const [action, spec] of Object.entries({
+    status: "",
+    index: shared + " --force --source=",
+    query: shared + " --after= --on= --project=",
+  })) {
+    const expected = scoutGrammarFlags(spec);
+    expect(data.subcommands[action].flags).toEqual(expect.arrayContaining(expected));
+    expect(data.subcommands[action].flags).toHaveLength(expected.length);
+    const help = scoutCommandHelp(["search", action], "test", f.env);
+    expect(help.flags).toEqual([...data.flags, ...data.subcommands[action].flags]);
+    expect(await f.query(["search", action, "--"])).toEqual(
+      help.flags!.map(flag => flag.name).filter(name => name.startsWith("--")).sort(),
+    );
+  }
   expect(() => scoutCommandHelp(["missing-verb"], "test", f.env)).toThrow("unknown command");
   expect(() => scoutCommandHelp(["search", "missing-verb"], "test", f.env)).toThrow("unknown subcommand");
 });

@@ -6,7 +6,8 @@ import type { ScoutCommandContext } from "../context.ts";
 import { defaultScoutContextDirectory } from "../context.ts";
 import { parseContextRootCommandOptions } from "../options.ts";
 import { hasHelpFlagBeforeSeparator } from "../help-flag.ts";
-import { resolveScoutBrokerUrl, resolveScoutSenderId } from "../../lib/core/broker/service.ts";
+import { resolveScoutSenderId } from "../../lib/core/broker/sender.ts";
+import { resolveScoutBrokerUrl } from "../../lib/core/broker/url.ts";
 import { resolveScoutAppRoot, resolveScoutWorkspaceRoot } from "../../lib/shared/paths.ts";
 
 type ScoutEnvReport = {

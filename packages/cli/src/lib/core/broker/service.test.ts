@@ -26,43 +26,54 @@ import { SUPPORTED_LOCAL_AGENT_HARNESSES } from "@openscout/runtime/harnesses";
 
 import {
   attachScoutManagedLocalSession,
-  cancelScoutFlight,
   askScoutAgentById,
   askScoutQuestion,
   askScoutSessionById,
-  buildScoutLabelBrief,
-  selectScoutLabelCancelTargets,
-  buildScoutLabelFeed,
   deliverScoutAsk,
-  describeScoutChannelRead,
   replyToScoutMessage,
   isReusableBrokerRegisteredTargetAgent,
-  listScoutAgents,
-  loadScoutBrokerContext,
-  loadScoutBrokerContextResult,
-  loadScoutFlight,
-  markScoutConversationRead,
-  parseScoutHarness,
-  parseScoutLocalHarness,
-  readScoutCapabilityMatrix,
-  readScoutBrokerHealth,
-  resolveScoutBrokerUrl,
-  resolveHumanAskSenderName,
-  resolveScoutMatchParticipantId,
-  resolveScoutSenderId,
   scoutBrokerAgentRegistrationFromConfig,
-  scoutConversationIdForChannel,
   sendScoutDirectMessage,
   sendScoutMessage,
   sendScoutMessageToAgentIds,
+} from "./service.ts";
+import {
+  cancelScoutFlight,
+  loadScoutFlight,
+  waitForScoutFlight,
+} from "./flights.ts";
+import { listScoutAgents } from "./directory.ts";
+import { parseScoutHarness, parseScoutLocalHarness } from "./harnesses.ts";
+import { replyToScoutTask } from "./messages.ts";
+import {
+  buildScoutLabelBrief,
+  selectScoutLabelCancelTargets,
+  buildScoutLabelFeed,
+} from "./labels.ts";
+import {
+  describeScoutChannelRead,
+  markScoutConversationRead,
+  scoutConversationIdForChannel,
+  watchScoutMessages,
+} from "./messages.ts";
+import {
+  loadScoutBrokerContext,
+  loadScoutBrokerContextResult,
+  readScoutCapabilityMatrix,
+  readScoutBrokerHealth,
+} from "./transport.ts";
+import { resolveScoutBrokerUrl } from "./url.ts";
+import {
+  resolveHumanAskSenderName,
+  resolveScoutMatchParticipantId,
+  resolveScoutSenderId,
+} from "./sender.ts";
+import {
   updateScoutWorkItem,
-  ScoutFlightWaitError,
   ScoutWorkClaimConflictError,
   ScoutWorkUpdateConflictError,
-  waitForScoutFlight,
-  watchScoutMessages,
-  replyToScoutTask,
-} from "./service.ts";
+} from "./board.ts";
+import { ScoutFlightWaitError } from "@openscout/runtime/client";
 import { scoutAskHandler } from "./ask.ts";
 import { runAskCommand } from "../../../cli/commands/ask.ts";
 import { createScoutCommandContext } from "../../../cli/context.ts";

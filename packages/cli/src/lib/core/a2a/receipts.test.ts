@@ -283,7 +283,7 @@ test("local broker handles take priority over bare remote task IDs while a2a: ro
     expect(localWait.found).toBe(true);
     expect(localWait.invocationId).toBe("inv-local-42");
     expect(remoteCalls).toEqual(["SendMessage", "GetTask"]);
-    expect(brokerCalls).toContain("/v1/head");
+    expect(brokerCalls).toContain("/v1/flight/shared-42");
     expect(brokerCalls).not.toContain("/v1/snapshot");
 
     // When the local broker is unavailable, bare refs MUST fail closed rather than falling back to remote.
