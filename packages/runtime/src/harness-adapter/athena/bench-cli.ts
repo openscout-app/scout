@@ -110,6 +110,10 @@ export interface AthenaStressBenchmarkOptions {
   readonly readProbeIterations?: number;
   /** Number of rawRef SHA-256 pointers to verify (default: 120). */
   readonly rawRefSamples?: number;
+  /** Maximum p99 point-read latency in ms for the pass gate (default: 5). */
+  readonly pointReadP99BudgetMs?: number;
+  /** Maximum p99 thread-page latency in ms for the pass gate (default: 10). */
+  readonly threadPageP99BudgetMs?: number;
   /** Optional custom client factory (e.g. `@openscout/client` `createSpineClient`). */
   readonly createClient?: (socketPath: string) => AthenaBenchSpineClient;
 }
@@ -161,6 +165,8 @@ export async function runAthenaStressBenchmark(
   const seed = options.seed ?? 0x41746865;
   const readProbeIterations = options.readProbeIterations ?? 120;
   const rawRefSamples = options.rawRefSamples ?? 120;
+  const pointReadP99BudgetMs = options.pointReadP99BudgetMs ?? 5;
+  const threadPageP99BudgetMs = options.threadPageP99BudgetMs ?? 10;
 
   const dir = mkdtempSync(join(tmpdir(), "openscout-athena-bench-"));
   const transcriptDir = join(dir, "transcripts");
@@ -515,8 +521,8 @@ export async function runAthenaStressBenchmark(
     const gates = {
       zeroSnapshotCalls: snapshotCalls === 0,
       zeroLostOrDuplicateTurns: duplicateOrLostTurns === 0 && expectedTurnKeys.size === sessionCount * turnsPerSession,
-      pointReadP99Under5ms: pointRead.count > 0 && pointRead.p99Ms < 5,
-      threadPageP99Under10ms: threadPage.count > 0 && threadPage.p99Ms < 10,
+      pointReadP99Under5ms: pointRead.count > 0 && pointRead.p99Ms < pointReadP99BudgetMs,
+      threadPageP99Under10ms: threadPage.count > 0 && threadPage.p99Ms < threadPageP99BudgetMs,
       rawRefAllVerified: rawRefVerified > 0 && rawRefFailed === 0,
       permissionsRoutedThroughDecide: totalPermissionDecisions > 0,
     };
