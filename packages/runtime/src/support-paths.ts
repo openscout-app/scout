@@ -5,6 +5,11 @@ import { dirname, join } from "node:path";
 import { deriveOpenScoutInstanceLayout, isProdOpenScoutInstance, resolveOpenScoutInstanceName } from "./instance.js";
 import { resolveOpenScoutToolDir, scoutHomeReadPath } from "./scout-home.js";
 
+// Store identity, not a caller-supplied path: exact resumes must keep using
+// the rollout's original home even if both generations exist.
+export const CODEX_BACKGROUND_HOMES = ["codex-background-home.noindex", "codex-background-home"] as const;
+export type CodexBackgroundHome = typeof CODEX_BACKGROUND_HOMES[number];
+
 export type OpenScoutSupportPaths = {
   supportDirectory: string;
   logsDirectory: string;
