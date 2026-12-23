@@ -13,10 +13,10 @@
       "packages/cli/src/lib/host/reconcile.ts": 1
     },
     "mcp_imports_cli": {
+      "packages/cli/src/mcp/cli-adapters.ts": 11,
       "packages/cli/src/mcp/computer-tools.ts": 1,
       "packages/cli/src/mcp/local-tool-profile.ts": 1,
       "packages/cli/src/mcp/radar-text.ts": 1,
-      "packages/cli/src/mcp/scout-mcp.ts": 11,
       "packages/cli/src/mcp/session-send.ts": 1
     },
     "cli_imports_mcp": {

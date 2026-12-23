@@ -1,0 +1,1628 @@
+import {
+  REPLY_MODE_VALUES,
+  LOCAL_AGENT_HARNESS_VALUES,
+  createAgentPickerFieldMeta,
+  createToolUiMeta,
+  targetLabelInputSchema,
+  targetAgentIdInputSchema,
+  targetSessionIdInputSchema,
+  projectPathInputSchema,
+  workItemInputSchema,
+  completionRequestSchema,
+  completionRelationSchema,
+  askResultSchema,
+  askReceiptSchema,
+  invocationLookupResultSchema,
+} from "../schemas.ts";
+import {
+  resolveMcpSenderId,
+  createPlainTextContent,
+  renderSwarmLinkText,
+  renderFollowLinkText,
+  renderMcpAskSummary,
+  buildReactiveWaitGuidance,
+  renderMcpAskPrimitiveSummary,
+  resolveAskReplyMode,
+  areMcpReplyNotificationsEnabled,
+  resolveMcpReplyToSessionId,
+  workUrlFor,
+  resolveAskSwarmId,
+  buildScoutFollowArtifacts,
+  isTerminalFlightState,
+  loadInvocationLifecycleForFlight,
+  waitForFlightForMcp,
+  buildInvocationLookupContent,
+  renderInvocationLookupSummary,
+  scheduleScoutReplyNotification,
+  resolveToolCurrentDirectory,
+} from "../helpers.ts";
+import { buildStartSuggestionForTarget, diagnosePreciseTargetLabel, buildExactTargetIdsDiagnostic } from "../agent-directory.ts";
+import type { McpServerContext } from "../context.ts";
+import { appendContextSpliceToBody, buildCallerContextSplice, ContextSpliceError } from "../../lib/core/broker/context-splice.ts";
+import { isRemoteA2AUrl } from "../../lib/core/a2a/outbound.ts";
+import { claimedSessionHarness } from "../../lib/core/broker/sender.js";
+import { randomUUID } from "node:crypto";
+import {
+  resolveRuntimeProfileFromTo,
+  validateTaskAsk,
+  WORK_PLAN_MODES,
+  type WorkPlanSpec,
+  type WorkStartResponse,
+  parseScoutRuntimeSpec,
+  normalizeScoutLaunchableHarness,
+  SCOUT_RUNTIME_HARNESS_ALIASES,
+  SCOUT_REASONING_EFFORTS,
+  SCOUT_RESERVED_RUNTIME_PROFILE_IDS,
+} from "@openscout/protocol";
+import { requestScoutBrokerJson } from "@openscout/runtime/client";
+import { readTaskImage, prepareDecision, readDecisionFile, readTaskCallbackFile, resolveMcpPromptBody } from "../cli-adapters.ts";
+import {
+  BrokerTransientError,
+  classifyAskReceiptErrorOrigin,
+  formatTargetHarnessError,
+  isBrokerTransientFailure,
+} from "../../lib/core/broker/broker-capability.ts";
+import { executeDirectHarnessFallback, canRetryLocalAsk, resolveDirectHarnessFallbackPlan } from "../../lib/core/broker/direct-fallback.ts";
+import { askRuntimeWithRetry } from "../../lib/core/broker/ask-runtime-retry.ts";
+import {
+  lookupScoutAskRequestReceipt,
+  recoverScoutAskRequestReceipt,
+  resolveEffectiveAskRequesterId,
+  resolveWaitReceiptRequesterCandidates,
+} from "../../lib/core/broker/request-receipt.ts";
+import {
+  reportFallbackRun,
+  isScoutFlightWaitTimeoutError,
+  ScoutFlightWaitError,
+  type ScoutFlightRecord,
+} from "../../lib/core/broker/service.ts";
+import { skillClient, skillAskReceipt } from "../../lib/core/broker/skill-client.ts";
+import { SCOUT_FLIGHT_TAIL_TOOL_META } from "../mcp-apps.ts";
+import { resolveCliCrewRoleForAsk } from "../../lib/core/crew/service.ts";
+import { resolve } from "node:path";
+import * as z from "zod/v4";
+import { scoutAskHandler as defaultScoutAskHandler } from "../../lib/core/broker/ask.ts";
+import { nativeSessionUuid, type ScoutAskCommand, type ScoutAskReceipt } from "../../lib/core/broker/ask-types.ts";
+import { DEFAULT_INLINE_ASK_TIMEOUT_SECONDS, MAX_INLINE_ASK_TIMEOUT_SECONDS, waitInlineForAskReceipt } from "../../lib/core/broker/ask-inline.ts";
+import { resolveExplicitSessionId } from "../../lib/core/providers/providers-service.ts";
+
+export function registerAskAndWaitTools(ctx: McpServerContext): void {
+  const askConfig = {
+      title: "Ask",
+      description: "Create a task and return on acceptance. Pick one route: `to`, `operator`, `channel` (FYI only), `projectPath` (+ `on` for another mesh machine), `ref` (follow-up/cancel/steer), or `continue` (successor). `fyi=true` sends a message without a task; `cancel=true` or `steer=true` requires `ref`; `notify=true` pings the operator when ready. Wait with `wait`.",
+      inputSchema: z.object({
+        operator: z.boolean().optional(), ref: z.string().min(1).optional(), continue: z.string().min(1).optional(),
+        cancel: z.boolean().optional(), steer: z.boolean().optional(), fyi: z.boolean().optional(), notify: z.boolean().optional(),
+        defaultAction: z.string().min(1).optional(), options: z.array(z.string().min(1)).optional(),
+        permission: z.boolean().optional(), because: z.string().min(1).optional(), window: z.number().positive().optional(),
+        skill: z.string().min(1).optional().describe("Registered Scout skill on worker host (new agent asks only)."),
+        callback: z.string().min(1).optional().describe("Local JS module path run sandboxed on task completion (`export default ({ result, scout }) => ...`)."),
+        image: z.string().optional().describe("Local image path."),
+        decision: z.union([z.string().min(1), z.record(z.string(), z.unknown())]).optional().describe("Operator tasks only: decision card object or local JSON path (2-3 options A/B/C, door one_way|two_way)."),
+        subject: z.object({ kind: z.literal("show"), itemId: z.string().min(1), showId: z.string().min(1) }).strict().optional().describe("Operator tasks only: `{ kind: 'show', itemId, showId }` from `show`."),
+        completion: completionRequestSchema.optional().describe("Require explicit final reply (exact local/session targets; needs requestId)."),
+        relation: completionRelationSchema.optional().describe("Join child work or continue parent flight (needs requestId)."),
+        requestId: z.string().min(1).max(256).optional().describe("Caller-supplied idempotency key; pass one so retries or wait can recover accepted asks after a transport disconnect."),
+        to: z
+          .string()
+          .min(1)
+          .optional()
+          .describe("Agent id, label, profile (fable/opus/kimi/grok), target:<name>, or ⌖name. A bare v4 or v7 UUID from Radar addresses that exact session. Use @<label> or id:<agent> to select an agent explicitly."),
+        targetSessionId: targetSessionIdInputSchema,
+        projectPath: projectPathInputSchema,
+        on: z
+          .string()
+          .min(1)
+          .optional()
+          .describe("Mesh machine name, e.g. build-host (requires `projectPath` on that host; list via `search({ scope: \"hosts\" })`)."),
+        aliasProject: z.string().optional().describe("Project root for `to=alias:<name>`."),
+        aliasHost: z.string().optional().describe("Authority node for `to=alias:<name>`."),
+        body: z.string().min(1).optional().describe("Inline prompt text (omit when passing promptFile)."),
+        promptFile: z
+          .string()
+          .min(1)
+          .max(1024)
+          .optional()
+          .describe("Absolute path to a local UTF-8 brief/markdown file (<= 512 KiB, regular non-symlink file; allows scratch/tmp/repo paths; local clients only)."),
+        attachDiff: z
+          .union([z.boolean(), z.string().min(1).max(200)])
+          .optional()
+          .describe("Splice caller-side git diff (true for HEAD, or a git rev range) sealed with SHA-256 (local clients only)."),
+        attachFiles: z
+          .array(z.string().min(1).max(512))
+          .max(16)
+          .optional()
+          .describe("Splice caller-side repo-contained text files sealed with SHA-256 (local clients only; secret files and escapes rejected)."),
+        currentDirectory: z.string().optional(),
+        senderId: z.string().optional(),
+        traceparent: z.string().optional().describe("W3C traceparent for correlation."),
+        replyToSessionId: z.string().optional().describe("Requester session id for replies (auto-detected when omitted)."),
+        labels: z.array(z.string()).optional().describe("Tags for grouping/cancelling tasks."),
+        workItem: workItemInputSchema.optional(),
+        channel: z.string().optional(),
+        replyMode: z
+          .enum(REPLY_MODE_VALUES)
+          .describe(`'notify' (default, returns ids immediately), 'inline' (waits up to ${MAX_INLINE_ASK_TIMEOUT_SECONDS}s), or 'none'.`)
+          .optional(),
+        timeoutSeconds: z
+          .number()
+          .int()
+          .min(1)
+          .max(MAX_INLINE_ASK_TIMEOUT_SECONDS)
+          .optional()
+          .describe(`Inline wait budget in seconds (default ${DEFAULT_INLINE_ASK_TIMEOUT_SECONDS}, max ${MAX_INLINE_ASK_TIMEOUT_SECONDS}).`),
+        runtime: z.string().optional().describe("RuntimeSpec: harness[/model[/effort]]."),
+        role: z.string().min(1).optional().describe("Crew role from crew.json; overridden by explicit runtime or to."),
+        profile: z.string().trim().min(1).max(64).optional().describe(`Launch profile: ${SCOUT_RESERVED_RUNTIME_PROFILE_IDS.join(", ")}, or a user profile added with execute profiles.add.`),
+        harness: z.enum([...LOCAL_AGENT_HARNESS_VALUES, ...Object.keys(SCOUT_RUNTIME_HARNESS_ALIASES)]).optional(),
+        model: z.string().min(1).optional(),
+        reasoningEffort: z.enum(SCOUT_REASONING_EFFORTS).optional(),
+        placement: z
+          .enum(["background", "foreground", "attached", "sandboxed"])
+          .optional()
+          .describe("Session placement: background (default), foreground, attached, or sandboxed."),
+        executionMode: z
+          .enum(["work", "workload"])
+          .optional()
+          .describe("'work' (default, personal) vs. 'workload' (automated, WAG-scoped)."),
+        workload: z
+          .string()
+          .min(1)
+          .refine(
+            (value) => /^[a-z0-9][a-z0-9._:/-]{0,127}$/i.test(value) && !value.includes(".."),
+            "invalid workload slug",
+          )
+          .optional()
+          .describe("Workload slug (implies executionMode='workload')."),
+        sandbox: z
+          .union([
+            z.string().min(1).refine(
+              (value) => value === "none" || /^[a-z0-9][a-z0-9._-]{0,63}$/.test(value),
+              "invalid sandbox profile name",
+            ),
+            z.object({
+              profile: z.string().min(1).refine(
+                (value) => value === "none" || /^[a-z0-9][a-z0-9._-]{0,63}$/.test(value),
+                "invalid sandbox profile name",
+              ).optional(),
+              require: z.object({
+                boundary: z.array(z.enum(["none", "process", "container", "vm", "remote_vm"])).optional(),
+                sharedKernelWithHost: z.literal(false).optional(),
+                filesystem: z.enum(["host_shared", "readonly_bind", "copy_in"]).optional(),
+                network: z.enum(["open", "egress_allowlist", "none"]).optional(),
+                hostLoopbackReachable: z.literal(false).optional(),
+                lanReachable: z.literal(false).optional(),
+                tailnetReachable: z.literal(false).optional(),
+                credentials: z.array(z.enum(["host_ambient", "proxied", "sandbox_signin", "injected_bearer", "none"])).optional(),
+                gui: z.enum(["none", "virtual_display", "macos_desktop"]).optional(),
+                ports: z.boolean().optional(),
+              }).strict().optional(),
+            }).strict(),
+          ])
+          .optional()
+          .describe("Sandbox profile name or `{ profile, require }` policy."),
+        workspace: z.enum(["same", "new_worktree"]).optional(),
+        session: z.enum(["reuse", "new"]).optional().describe("Session reuse hint (use targetSessionId for exact continuation)."),
+        wait: z.boolean().optional().describe("Alias for replyMode='inline'."),
+      }).strict(),
+      outputSchema: askReceiptSchema,
+      annotations: {
+        readOnlyHint: false,
+        idempotentHint: false,
+        destructiveHint: false,
+        openWorldHint: false,
+      },
+      _meta: ctx.codex ? undefined : {
+        ...createToolUiMeta({
+          to: createAgentPickerFieldMeta({
+            selection: "single",
+            valueField: "label",
+            resolveTool: "agent_resolve",
+          }),
+        }),
+        ...SCOUT_FLIGHT_TAIL_TOOL_META,
+      },
+    };
+  const handleAsk = async ({
+      requestId,
+      operator, ref, continue: predecessor, cancel, steer, fyi, notify, defaultAction, options: answerOptions, permission, because, skill, window, callback, image, decision, subject,
+      completion,
+      relation,
+      to,
+      targetSessionId,
+      projectPath,
+      on: onHost,
+      aliasProject,
+      aliasHost,
+      body: rawBody,
+      promptFile,
+      attachDiff,
+      attachFiles,
+      currentDirectory,
+      senderId,
+      replyToSessionId,
+      traceparent,
+      labels,
+      workItem,
+      channel,
+      replyMode,
+      timeoutSeconds,
+      runtime,
+      role,
+      profile,
+      harness: inputHarness,
+      model,
+      reasoningEffort,
+      placement,
+      executionMode: inputExecutionMode,
+      workload: inputWorkload,
+      sandbox: inputSandbox,
+      workspace,
+      session,
+      wait,
+    }: z.infer<typeof askConfig.inputSchema>) => {
+      if (inputExecutionMode === "work" && inputWorkload) {
+        throw new Error("executionMode='work' cannot be combined with a workload slug.");
+      }
+      const resolvedExecutionMode = inputExecutionMode ?? (inputWorkload ? "workload" : undefined);
+      if ((completion || relation) && !requestId?.trim()) {
+        throw new Error("Explicit completion asks require a stable requestId; reuse it when retrying.");
+      }
+      const resolvedCurrentDirectory = resolveToolCurrentDirectory(
+        currentDirectory,
+        ctx.call().defaultCurrentDirectory,
+      );
+      const resolvedSenderId = await resolveMcpSenderId(
+        ctx.deps,
+        senderId,
+        resolvedCurrentDirectory,
+        ctx.call().env,
+      );
+      const resolvedReplyToSessionId = resolveMcpReplyToSessionId(
+        replyToSessionId,
+        ctx.call().env,
+      );
+      const resolvedReplyMode = resolveAskReplyMode({
+        awaitReply: wait,
+        replyMode,
+      });
+      if (to && targetSessionId) throw new Error("use exactly one of to or targetSessionId");
+      const targetSession = targetSessionId?.trim() || nativeSessionUuid(to);
+      const rawTargetTo = targetSession ? `session:${targetSession}` : to?.trim();
+      const promotedProfile =
+        !profile
+        && !targetSession
+        && !completion
+        && !relation
+          ? resolveRuntimeProfileFromTo(rawTargetTo)
+          : null;
+      const effectiveProfile = profile ?? promotedProfile ?? undefined;
+      const targetTo = promotedProfile ? undefined : rawTargetTo;
+      const harness = normalizeScoutLaunchableHarness(inputHarness) ?? undefined;
+      const shouldResolveRole = Boolean(
+        role?.trim()
+        && !targetTo
+        && !runtime
+        && !harness
+        && !effectiveProfile
+        && !operator
+        && !ref
+        && !predecessor
+        && !channel,
+      );
+      const crewResolution = shouldResolveRole
+        ? await (ctx.deps.resolveCrewRole ?? ((r, o) => resolveCliCrewRoleForAsk(r, {
+            currentDirectory: o.currentDirectory,
+            env: o.env,
+            loadMeshOverview: ctx.deps.loadMeshOverview,
+          })))(role!.trim(), {
+            currentDirectory: resolvedCurrentDirectory,
+            env: ctx.call().env,
+          })
+        : null;
+      const effectiveRuntime = runtime ?? (crewResolution?.ok ? crewResolution.selectedRuntime : undefined);
+      const effectiveOnHost = onHost?.trim() || (crewResolution?.ok ? crewResolution.selectedHost : undefined);
+      const parsedRuntime = runtime ? parseScoutRuntimeSpec(runtime) : null;
+      const runtimeConflict = parsedRuntime?.ok
+        ? ([
+            ["harness", harness, parsedRuntime.value.harness],
+            ["model", model, parsedRuntime.value.model],
+            ["reasoningEffort", reasoningEffort, parsedRuntime.value.reasoningEffort],
+          ] as const).find(([, explicit, literal]) => (
+            explicit && literal && explicit.toLowerCase() !== literal.toLowerCase()
+          ))
+        : undefined;
+      const resolvedHarness = harness
+        ?? (parsedRuntime?.ok ? parsedRuntime.value.harness : undefined)
+        ?? (crewResolution?.ok ? crewResolution.selectedSpec.harness : undefined);
+      const resolvedModel = model
+        ?? (parsedRuntime?.ok ? parsedRuntime.value.model : undefined)
+        ?? (crewResolution?.ok ? crewResolution.selectedSpec.model : undefined);
+      const resolvedReasoningEffort = reasoningEffort
+        ?? (parsedRuntime?.ok ? parsedRuntime.value.reasoningEffort : undefined)
+        ?? (crewResolution?.ok ? crewResolution.selectedSpec.reasoningEffort : undefined);
+      // A path on another machine is that machine's to resolve.
+      const targetProjectPath = projectPath?.trim() && effectiveOnHost
+        ? projectPath.trim()
+        : projectPath?.trim()
+        ? resolve(resolvedCurrentDirectory, projectPath.trim())
+        : !operator && !ref && !predecessor && !channel && !targetTo && (effectiveProfile && effectiveOnHost || (!effectiveProfile && (effectiveRuntime || resolvedHarness || resolvedModel || resolvedReasoningEffort || shouldResolveRole)))
+          ? resolvedCurrentDirectory
+        : undefined;
+      const hasContextSplice = (attachDiff !== undefined && attachDiff !== false)
+        || (attachFiles?.length ?? 0) > 0;
+      if (hasContextSplice) {
+        let earlySpliceError: string | null = null;
+        if ((rawTargetTo && isRemoteA2AUrl(rawTargetTo)) || (targetTo && isRemoteA2AUrl(targetTo))) {
+          earlySpliceError = "Remote A2A URL asks cannot be combined with attachDiff or attachFiles.";
+        } else if (!ctx.call().defaultCurrentDirectory?.trim() || ctx.call().defaultCurrentDirectory.trim() === "/") {
+          earlySpliceError = "Context splicing requires a configured workspace root.";
+        }
+        if (earlySpliceError) {
+          return presentAskReceipt(
+            {
+              ok: false,
+              state: "failed" as const,
+              ids: {},
+              error: { code: "invalid_request" as const, message: earlySpliceError },
+            },
+            {
+              resolvedReplyMode,
+              timeoutSeconds,
+              resolvedCurrentDirectory,
+              resolvedSenderId,
+              targetLabel: targetTo ?? targetProjectPath,
+              targetSession,
+              swarmId: resolveAskSwarmId({ workItem, labels, relation }),
+            },
+          );
+        }
+      }
+      // The callback file is read on this side: the task may run on another host.
+      const taskCallback = callback ? await readTaskCallbackFile(resolve(resolvedCurrentDirectory, callback)) : undefined;
+      // Decision pictures are read on this side, like the callback, and sent as images.
+      const taskDecision = decision === undefined ? undefined : typeof decision === "string"
+        ? await readDecisionFile(resolve(resolvedCurrentDirectory, decision))
+        : await prepareDecision(decision, resolvedCurrentDirectory);
+      const task = { version: 1 as const, operator, ref, continue: predecessor, cancel, steer, fyi, notify, defaultAction, options: answerOptions, permission, because, skill, window,
+        ...(taskCallback ? { callback: taskCallback } : {}), ...(taskDecision ? { decision: taskDecision.decision } : {}), ...(subject ? { subject } : {}) };
+      const resolvedSandbox = typeof inputSandbox === "string"
+        ? { profile: inputSandbox }
+        : inputSandbox;
+      validateTaskAsk(task, { to: targetTo, channel, capability: !predecessor && Boolean(targetProjectPath || effectiveProfile),
+        execution: Boolean(effectiveRuntime || harness || model || reasoningEffort || placement || resolvedSandbox || effectiveOnHost || projectPath || effectiveProfile || shouldResolveRole || workspace === "new_worktree" || session === "new"), relation: Boolean(relation),
+        decisionImages: taskDecision?.images.length ?? 0 });
+      const taskImage = image ? await readTaskImage(resolve(resolvedCurrentDirectory, image)) : undefined;
+      let contextSplice: Awaited<ReturnType<typeof buildCallerContextSplice>> = null;
+      let contextSpliceError: string | null = null;
+      if (hasContextSplice) {
+        // Pin caller-side context splicing strictly to the trusted session workspace
+        // (`options.defaultCurrentDirectory`), never letting the tool argument
+        // `currentDirectory` override the containment root.
+        try {
+          contextSplice = await buildCallerContextSplice({
+            currentDirectory: ctx.call().defaultCurrentDirectory,
+            attachDiff,
+            attachFiles,
+          });
+        } catch (error) {
+          contextSpliceError = error instanceof ContextSpliceError
+            ? error.message
+            : (error instanceof Error ? error.message : String(error));
+        }
+      }
+      const resolvedPromptBody = await resolveMcpPromptBody({ body: rawBody, promptFile }, "prompt");
+      const body = appendContextSpliceToBody(resolvedPromptBody, contextSplice);
+      const effectiveRequestId = requestId ?? `ask-${randomUUID()}`;
+      let askDispatchError: unknown = null;
+      let structuredContent: ScoutAskReceipt | null = contextSpliceError
+        ? {
+            ok: false,
+            state: "failed" as const,
+            ids: {},
+            error: { code: "invalid_request" as const, message: contextSpliceError },
+          }
+        : crewResolution && !crewResolution.ok
+        ? {
+            ok: false,
+            state: "failed" as const,
+            ids: {},
+            error: { code: "invalid_request" as const, message: crewResolution.error },
+          }
+        : parsedRuntime && !parsedRuntime.ok
+        ? {
+            ok: false,
+            state: "failed" as const,
+            ids: {},
+            error: { code: "invalid_request" as const, message: `runtime_spec_invalid: ${parsedRuntime.error}` },
+          }
+        : runtimeConflict
+          ? {
+              ok: false,
+              state: "failed" as const,
+              ids: {},
+              error: {
+                code: "invalid_request" as const,
+                message: `runtime_conflict: conflicting runtime ${runtimeConflict[0]}: explicit ${runtimeConflict[1]} and literal ${runtimeConflict[2]}`,
+              },
+            }
+        : effectiveProfile && targetTo
+          ? {
+              ok: false,
+              state: "failed" as const,
+              ids: {},
+              error: {
+                code: "invalid_request" as const,
+                message: "runtime_conflict: profile is a launch target; do not combine it with to",
+              },
+            }
+        : targetTo && targetProjectPath
+        ? {
+            ok: false,
+            state: "failed" as const,
+            ids: {},
+            error: {
+              code: "invalid_request" as const,
+              message: "provide either to or projectPath, not both",
+            },
+          }
+        : null;
+
+      const askContextFor = (error: unknown, outcomeUncertain = false) => ({
+        error,
+        to: targetTo,
+        host: effectiveOnHost,
+        task,
+        channel,
+        completion,
+        relation,
+        env: ctx.call().env,
+        harness: resolvedHarness,
+        model: resolvedModel,
+        runtimeProfile: effectiveProfile,
+        projectPath: targetProjectPath,
+        currentDirectory: resolvedCurrentDirectory,
+        placement,
+        executionMode: resolvedExecutionMode,
+        workload: inputWorkload,
+        sandbox: resolvedSandbox,
+        workspace,
+        outcomeUncertain,
+        explicitRequestId: Boolean(requestId?.trim()),
+      });
+      let transientFallbackTrigger: unknown = null;
+      let outcomeUncertain = false;
+      if (!structuredContent) {
+        const askCommand: ScoutAskCommand = {
+          requestId: effectiveRequestId,
+          task,
+          ...(taskImage ? { image: taskImage } : {}),
+          ...(taskDecision?.images.length ? { decisionImages: taskDecision.images } : {}),
+          ...(completion ? { completion } : {}),
+          ...(relation ? { relation } : {}),
+          senderId: resolvedSenderId,
+          ...(effectiveProfile
+            ? {
+                runtimeProfile: effectiveProfile,
+                ...(targetProjectPath ? { projectPath: targetProjectPath } : {}),
+              }
+            : targetProjectPath
+            ? { projectPath: targetProjectPath }
+            : { to: targetTo ?? "" }),
+          body,
+          ...(resolvedHarness ? { harness: resolvedHarness } : {}),
+          ...(resolvedModel ? { model: resolvedModel } : {}),
+          ...(resolvedReasoningEffort ? { reasoningEffort: resolvedReasoningEffort } : {}),
+          ...(placement ? { placement } : {}),
+          ...(resolvedExecutionMode ? { executionMode: resolvedExecutionMode } : {}),
+          ...(inputWorkload ? { workload: inputWorkload } : {}),
+          ...(resolvedSandbox ? { sandbox: resolvedSandbox } : {}),
+          ...(effectiveRuntime ? { runtimeLiteral: effectiveRuntime } : {}),
+          ...(crewResolution?.ok ? { crewRole: crewResolution.role } : {}),
+          ...((effectiveRuntime || harness || model || reasoningEffort) ? {
+            executionSource: {
+              ...(resolvedHarness
+                ? { harness: harness ? "flag" as const : "literal" as const }
+                : {}),
+              ...(resolvedModel
+                ? { model: model ? "flag" as const : "literal" as const }
+                : {}),
+              ...(resolvedReasoningEffort
+                ? { reasoningEffort: reasoningEffort ? "flag" as const : "literal" as const }
+                : {}),
+            },
+          } : {}),
+          ...(workspace ? { workspace } : {}),
+          ...(session ? { session } : {}),
+          ...(workItem ? { workItem } : {}),
+          ...(labels ? { labels } : {}),
+          ...(channel ? { channel } : {}),
+          ...(resolveExplicitSessionId(ctx.call().env) ? { requesterSessionId: resolveExplicitSessionId(ctx.call().env)! } : {}),
+          ...(resolvedReplyToSessionId ? { replyToSessionId: resolvedReplyToSessionId } : {}),
+          ...(claimedSessionHarness(resolvedReplyToSessionId, ctx.call().env) ? { replyToSessionHarness: claimedSessionHarness(resolvedReplyToSessionId, ctx.call().env) } : {}),
+          ...((traceparent ?? ctx.call().env.TRACEPARENT) ? { traceparent: traceparent ?? ctx.call().env.TRACEPARENT } : {}),
+          replyMode: resolvedReplyMode,
+          currentDirectory: resolvedCurrentDirectory,
+          source: "scout-mcp",
+          ...(effectiveOnHost ? { host: effectiveOnHost } : {}),
+          aliasScope: aliasProject || aliasHost ? {
+            ...(aliasProject ? { projectRoot: resolve(resolvedCurrentDirectory, aliasProject) } : {}),
+            ...(aliasHost ? { nodeId: aliasHost } : {}),
+          } : undefined,
+        };
+        const resolveReconcileRequesterId = () => resolveEffectiveAskRequesterId(ctx.deps.resolveBrokerUrl(), askCommand);
+        const reconcileReceipt = ctx.deps.reconcileRequestReceipt
+          ? () => ctx.deps.reconcileRequestReceipt!(effectiveRequestId, resolveReconcileRequesterId())
+          : ctx.deps.scoutAskHandler === defaultScoutAskHandler
+            ? () => recoverScoutAskRequestReceipt(ctx.deps.resolveBrokerUrl(), {
+                requestId: effectiveRequestId,
+                requesterId: resolveReconcileRequesterId(),
+              })
+            : undefined;
+        const outcome = await askRuntimeWithRetry({
+          ask: () => ctx.deps.scoutAskHandler(askCommand),
+          baseUrl: () => ctx.deps.resolveBrokerUrl(),
+          canRetry: (error) => canRetryLocalAsk(askContextFor(error)),
+          reconcileReceipt,
+          retry: ctx.deps.runtimeRetry,
+        });
+        structuredContent = outcome.receipt;
+        askDispatchError = outcome.failure;
+        transientFallbackTrigger = outcome.trigger;
+        outcomeUncertain = outcome.outcomeUncertain;
+      }
+
+      if (transientFallbackTrigger) {
+        const fallbackPlan = resolveDirectHarnessFallbackPlan(askContextFor(transientFallbackTrigger, outcomeUncertain));
+        if (fallbackPlan) {
+          const fallback = await executeDirectHarnessFallback({
+            plan: fallbackPlan,
+            prompt: body,
+            requestId: effectiveRequestId,
+            requesterId: resolvedSenderId,
+            env: ctx.call().env,
+            runner: ctx.deps.directFallbackRunner,
+            // An ask that never went to the real runtime must not be recorded there.
+            report: ctx.deps.reportFallbackRun ?? (ctx.deps.scoutAskHandler === defaultScoutAskHandler
+              ? (run) => reportFallbackRun(ctx.deps.resolveBrokerUrl(), run) : undefined),
+          });
+          structuredContent = {
+            ok: fallback.ok,
+            state: fallback.ok ? "completed" : "failed",
+            ids: fallback.recorded ? {
+              targetAgentId: fallback.recorded.targetAgentId,
+              invocationId: fallback.recorded.invocationId,
+              flightId: fallback.recorded.flightId,
+              conversationId: fallback.recorded.conversationId,
+              messageId: fallback.recorded.messageId,
+            } : {},
+            delivery: "inline",
+            mode: fallback.mode,
+            fallbackReason: fallback.fallbackReason,
+            reply: fallback.reply,
+            stdout: fallback.stdout,
+            stderr: fallback.stderr,
+            ...(fallback.exitCode !== null ? { exitCode: fallback.exitCode } : {}),
+            harness: fallback.harness,
+            ...(fallback.model ? { model: fallback.model } : {}),
+            projectPath: fallback.projectPath,
+            ...(fallback.nativeSessionId ? { nativeSessionId: fallback.nativeSessionId } : {}),
+            ...(fallback.receiptPath ? { receiptPath: fallback.receiptPath } : {}),
+            ...(!fallback.ok
+              ? {
+                  errorOrigin: "target_harness" as const,
+                  retryable: false,
+                  error: {
+                    code: "flight_failed" as const,
+                    message: fallback.error ?? formatTargetHarnessError(fallback.stderr, fallback.harness),
+                    errorOrigin: "target_harness" as const,
+                    retryable: false,
+                  },
+                }
+              : {}),
+          };
+        } else if (askDispatchError) {
+          if (outcomeUncertain) {
+            const detail = askDispatchError instanceof Error ? askDispatchError.message : String(askDispatchError);
+            throw new BrokerTransientError(
+              `Ask outcome is uncertain for requestId ${effectiveRequestId} after transport disconnect; reuse requestId "${effectiveRequestId}" on retry or call wait with "${effectiveRequestId}" once the runtime is back. (${detail})`,
+              { baseUrl: ctx.deps.resolveBrokerUrl(), reason: "unreachable", cause: askDispatchError },
+            );
+          }
+          if (isBrokerTransientFailure(askDispatchError) && !(askDispatchError instanceof BrokerTransientError)) {
+            const detail = askDispatchError instanceof Error ? askDispatchError.message : String(askDispatchError);
+            throw new BrokerTransientError(
+              `Broker temporarily unavailable at ${ctx.deps.resolveBrokerUrl()} (retryable: runtime may be starting or restarting — retry in a few seconds): ${detail}`,
+              { baseUrl: ctx.deps.resolveBrokerUrl(), reason: "unreachable", cause: askDispatchError },
+            );
+          }
+          throw askDispatchError;
+        }
+      }
+      if (!structuredContent) {
+        throw new Error("Ask did not produce a receipt.");
+      }
+      if (contextSplice) {
+        structuredContent = {
+          ...structuredContent,
+          contextSplice: contextSplice.summary,
+        };
+      }
+
+      return presentAskReceipt(structuredContent, { resolvedReplyMode, timeoutSeconds, resolvedCurrentDirectory, resolvedSenderId,
+        targetLabel: targetTo ?? targetProjectPath, targetSession, swarmId: resolveAskSwarmId({ workItem, labels, relation }) });
+    };
+
+  async function presentAskReceipt(structuredContent: ScoutAskReceipt, context: {
+    resolvedReplyMode: "notify" | "inline" | "none"; timeoutSeconds?: number; resolvedCurrentDirectory: string;
+    resolvedSenderId: string; targetLabel?: string; targetSession?: string; followUrl?: string; swarmId?: string | null;
+  }) {
+    const { resolvedReplyMode, timeoutSeconds, resolvedCurrentDirectory, resolvedSenderId, targetSession } = context;
+    let observedFlight: ScoutFlightRecord | null = null;
+    if (structuredContent.ok && resolvedReplyMode === "inline" && structuredContent.ids.flightId) {
+      const inlineResult = await waitInlineForAskReceipt({
+        receipt: structuredContent,
+        brokerUrl: ctx.deps.resolveBrokerUrl(),
+        timeoutSeconds,
+        waitForFlight: ctx.deps.waitForFlight,
+        getFlight: ctx.deps.getFlight,
+      });
+      structuredContent = inlineResult.receipt;
+      observedFlight = inlineResult.flight;
+    } else if (
+      structuredContent.ok && resolvedReplyMode === "notify"
+      && areMcpReplyNotificationsEnabled(ctx.call().env)
+      && structuredContent.ids.flightId
+    ) {
+      // Queued dispatches materialize their flight after the receipt
+      // returns, so schedule by flight id and let the scheduler's wait
+      // absorb materialization instead of gating on an immediate fetch.
+      const flight = await ctx.deps.getFlight(
+        ctx.deps.resolveBrokerUrl(),
+        structuredContent.ids.flightId,
+      ).catch(() => null);
+      const followArtifacts = buildScoutFollowArtifacts(
+        {
+          flight,
+          workId: structuredContent.ids.workId,
+          workPageUnavailable: structuredContent.workPageUnavailable,
+          flightId: structuredContent.ids.flightId,
+          invocationId: structuredContent.ids.invocationId,
+          conversationId: structuredContent.ids.conversationId ?? null,
+          workItem: null,
+          targetAgentId: structuredContent.ids.targetAgentId ?? flight?.targetAgentId ?? null,
+          swarmId: context.swarmId ?? null,
+        },
+        ctx.call().env, context.followUrl,
+      );
+      scheduleScoutReplyNotification({
+        server: ctx.server,
+        deps: ctx.deps,
+        brokerUrl: ctx.deps.resolveBrokerUrl(),
+        flight: flight ?? { id: structuredContent.ids.flightId },
+        context: {
+          currentDirectory: resolvedCurrentDirectory,
+          senderId: resolvedSenderId,
+          targetAgentId: structuredContent.ids.targetAgentId ?? flight?.targetAgentId ?? null,
+          targetLabel: context.targetLabel ?? null,
+          conversationId: structuredContent.ids.conversationId ?? null,
+          messageId: structuredContent.ids.messageId ?? null,
+          bindingRef: structuredContent.ids.bindingRef ? `ref:${structuredContent.ids.bindingRef}` : null,
+          flightId: structuredContent.ids.flightId,
+          workItem: null,
+          workId: structuredContent.ids.workId ?? null,
+          workUrl: followArtifacts.links.work,
+          ids: followArtifacts.ids,
+          links: followArtifacts.links,
+          followUrl: followArtifacts.followUrl,
+        },
+      });
+      structuredContent = {
+        ...structuredContent,
+        delivery: "mcp_notification" as const,
+        notification: {
+          method: "notifications/scout/reply" as const,
+          status: "scheduled" as const,
+        },
+      };
+    }
+    if (structuredContent.ok && !structuredContent.delivery) {
+      structuredContent = {
+        ...structuredContent,
+        delivery: resolvedReplyMode === "inline"
+          ? "inline"
+          : "none",
+        ...(resolvedReplyMode === "notify"
+          ? {
+              notification: {
+                method: "notifications/scout/reply" as const,
+                status: "not_scheduled" as const,
+              },
+            }
+          : {}),
+      };
+    }
+
+    const followArtifacts = buildScoutFollowArtifacts({
+      flight: observedFlight,
+      flightId: structuredContent.ids.flightId,
+      invocationId: structuredContent.ids.invocationId,
+      workId: structuredContent.ids.workId,
+      workPageUnavailable: structuredContent.workPageUnavailable,
+      workItem: null,
+      conversationId: structuredContent.ids.conversationId ?? null,
+      targetAgentId: structuredContent.ids.targetAgentId ?? null,
+      targetSessionId: targetSession ?? null,
+      swarmId: context.swarmId ?? null,
+    }, ctx.call().env, context.followUrl);
+    if (!structuredContent.ok || structuredContent.error || structuredContent.wait?.status === "terminal_failure" || structuredContent.wait?.status === "transport_error") {
+      const classified = classifyAskReceiptErrorOrigin(structuredContent.error?.code, structuredContent.wait?.status);
+      const errorOrigin = structuredContent.errorOrigin ?? structuredContent.error?.errorOrigin ?? classified.errorOrigin;
+      const retryable = structuredContent.retryable ?? structuredContent.error?.retryable ?? classified.retryable;
+      structuredContent = {
+        ...structuredContent,
+        errorOrigin,
+        retryable,
+        ...(structuredContent.error
+          ? {
+              error: {
+                ...structuredContent.error,
+                errorOrigin: structuredContent.error.errorOrigin ?? errorOrigin,
+                retryable: structuredContent.error.retryable ?? retryable,
+              },
+            }
+          : {}),
+      };
+    }
+
+    const reactiveWait = structuredContent.ok
+      && structuredContent.ids.flightId
+      && structuredContent.state !== "completed"
+      && structuredContent.wait?.status !== "completed"
+      && structuredContent.wait?.status !== "terminal_failure"
+      ? buildReactiveWaitGuidance(structuredContent.ids.flightId)
+      : undefined;
+    return {
+      content: createPlainTextContent(
+        renderMcpAskPrimitiveSummary(structuredContent) + (context.followUrl ? ` Follow the task: ${context.followUrl}${renderSwarmLinkText(followArtifacts.links)}` : renderFollowLinkText(followArtifacts)),
+      ),
+      structuredContent: {
+        ...structuredContent,
+        ...(reactiveWait ? reactiveWait : {}),
+        links: followArtifacts.links,
+        followUrl: followArtifacts.followUrl,
+      },
+    };
+  }
+
+  ctx.registerTool("ask", askConfig, handleAsk);
+
+  ctx.registerTool("skill_list", {
+    title: "List Scout skills", description: "List registered Scout skills, descriptions and real paths on the selected host. Set all for a read-only inventory that includes unregistered harness skills.",
+    inputSchema: z.object({ all: z.boolean().optional(), on: askConfig.inputSchema.shape.on }).strict(), annotations: { readOnlyHint: true, destructiveHint: false },
+  }, async ({ all, on }) => {
+    const { skills } = await skillClient(ctx.deps.resolveBrokerUrl()).list({ all, host: on });
+    return { content: createPlainTextContent(JSON.stringify(skills)), structuredContent: { skills } };
+  });
+  ctx.registerTool("skill_run", {
+    title: "Run a Scout skill", description: "Ask an agent to use a skill on the target machine with this brief. Returns the receipt and follow link.",
+    inputSchema: z.object({ name: z.string().min(1), brief: z.string().trim().min(1),
+      projectPath: projectPathInputSchema, harness: askConfig.inputSchema.shape.harness,
+      on: askConfig.inputSchema.shape.on, requestId: askConfig.inputSchema.shape.requestId }).strict(),
+    outputSchema: askReceiptSchema,
+    annotations: { readOnlyHint: false, idempotentHint: false, destructiveHint: false },
+  }, async ({ name, brief, projectPath, harness, on, requestId }) => {
+    const resolvedCurrentDirectory = ctx.call().defaultCurrentDirectory;
+    const resolvedSenderId = await resolveMcpSenderId(ctx.deps, undefined, resolvedCurrentDirectory, ctx.call().env);
+    const replyToSessionId = resolveMcpReplyToSessionId(undefined, ctx.call().env);
+    const result = await skillClient(ctx.deps.resolveBrokerUrl()).run({
+      name, brief, target: { project: projectPath, harness, host: on }, currentDirectory: resolvedCurrentDirectory,
+      requestId: requestId ?? `ask-${randomUUID()}`, senderId: resolvedSenderId, replyToSessionId,
+      replyToSessionHarness: claimedSessionHarness(replyToSessionId, ctx.call().env), source: "scout-mcp",
+    });
+    return presentAskReceipt(skillAskReceipt(result), { resolvedReplyMode: "notify", resolvedCurrentDirectory,
+      resolvedSenderId, targetLabel: result.receipt.targetLabel, followUrl: result.followUrl });
+  });
+
+  if (ctx.exposeDeprecatedInvocationsAsk) {
+  ctx.registerTool(
+    "invocations_ask",
+    {
+      title: "Deprecated Scout Invocation Ask",
+      description:
+        "DEPRECATED compatibility surface. Do not use this as an agent front door; use ask to talk to the broker. Agent/card targets create fresh sessions; only targetSessionId continues exact prior context. Ask creates broker invocation and flight records as side effects, then use flight_get or wait to observe those records. This tool is hidden unless OPENSCOUT_EXPOSE_DEPRECATED_INVOCATIONS_ASK=1 is set for an older client.",
+      inputSchema: z
+        .object({
+          body: z.string().min(1),
+          currentDirectory: z.string().optional(),
+          senderId: z.string().optional(),
+          targetSessionId: targetSessionIdInputSchema,
+          targetAgentId: targetAgentIdInputSchema,
+          targetLabel: targetLabelInputSchema,
+          replyToSessionId: z
+            .string()
+            .describe(
+              "Optional requester session that should receive the eventual reply. When omitted, uses the current native Codex or Claude session id when available.",
+            )
+            .optional(),
+          labels: z.array(z.string()).optional(),
+          workItem: workItemInputSchema.optional(),
+          channel: z.string().optional(),
+          shouldSpeak: z.boolean().optional(),
+          awaitReply: z
+            .boolean()
+            .describe("Compatibility alias for replyMode='inline'.")
+            .optional(),
+          replyMode: z
+            .enum(REPLY_MODE_VALUES)
+            .describe(
+              "Reply delivery mode (default 'notify'): 'inline' returns a quick acknowledgement or immediate completion, 'notify' returns durable ids and emits notifications/scout/reply when OPENSCOUT_MCP_ENABLE_NOTIFICATIONS=1 (always on for the hosted bridge), and 'none' returns durable ids only. Inline acknowledgement waits use timeoutSeconds only as a caller wait budget.",
+            )
+            .optional(),
+          timeoutSeconds: z
+            .number()
+            .int()
+            .min(1)
+            .max(MAX_INLINE_ASK_TIMEOUT_SECONDS)
+            .optional()
+            .describe(`Caller wait budget in seconds for inline waits only (default ${DEFAULT_INLINE_ASK_TIMEOUT_SECONDS}, max ${MAX_INLINE_ASK_TIMEOUT_SECONDS}); it never cancels or fails the broker ask.`),
+        })
+        .refine(
+          (value) =>
+            Boolean(value.targetSessionId?.trim() || value.targetAgentId?.trim() || value.targetLabel?.trim()),
+          {
+            message: "Provide targetSessionId, targetAgentId, or targetLabel.",
+            path: ["targetSessionId"],
+          },
+        ),
+      outputSchema: askResultSchema,
+      annotations: {
+        readOnlyHint: false,
+        idempotentHint: false,
+        destructiveHint: false,
+        openWorldHint: false,
+      },
+      _meta: createToolUiMeta({
+        targetSessionId: createAgentPickerFieldMeta({
+          selection: "single",
+          valueField: "sessionId",
+        }),
+        targetAgentId: createAgentPickerFieldMeta({
+          selection: "single",
+          valueField: "agentId",
+        }),
+        targetLabel: createAgentPickerFieldMeta({
+          selection: "single",
+          valueField: "label",
+          resolveTool: "agent_resolve",
+        }),
+      }),
+    },
+    async ({
+      body,
+      currentDirectory,
+      senderId,
+      targetSessionId,
+      targetAgentId,
+      targetLabel,
+      replyToSessionId,
+      labels,
+      workItem,
+      channel,
+      shouldSpeak,
+      awaitReply,
+      replyMode,
+      timeoutSeconds,
+    }) => {
+      const resolvedCurrentDirectory = resolveToolCurrentDirectory(
+        currentDirectory,
+        ctx.call().defaultCurrentDirectory,
+      );
+      const resolvedSenderId = await resolveMcpSenderId(
+        ctx.deps,
+        senderId,
+        resolvedCurrentDirectory,
+        ctx.call().env,
+      );
+      const resolvedReplyMode = resolveAskReplyMode({ awaitReply, replyMode });
+      const shouldAwait = resolvedReplyMode === "inline";
+      const replyNotificationsEnabled = areMcpReplyNotificationsEnabled(ctx.call().env);
+      const resolvedReplyToSessionId = resolveMcpReplyToSessionId(
+        replyToSessionId,
+        ctx.call().env,
+      );
+
+      if (targetSessionId?.trim()) {
+        const trimmedTargetSessionId = targetSessionId.trim();
+        const result = await ctx.deps.askSessionById({
+          senderId: resolvedSenderId,
+          targetSessionId: trimmedTargetSessionId,
+          body,
+          workItem,
+          channel,
+          shouldSpeak,
+          labels,
+          replyToSessionId: resolvedReplyToSessionId,
+          ...(claimedSessionHarness(resolvedReplyToSessionId, ctx.call().env) ? { replyToSessionHarness: claimedSessionHarness(resolvedReplyToSessionId, ctx.call().env) } : {}),
+          ...(ctx.call().env.TRACEPARENT ? { traceparent: ctx.call().env.TRACEPARENT } : {}),
+          replyMode: resolvedReplyMode,
+          currentDirectory: resolvedCurrentDirectory,
+          source: "scout-mcp",
+        });
+        const waitResult = shouldAwait
+          ? await waitForFlightForMcp({
+              deps: ctx.deps,
+              brokerUrl: ctx.deps.resolveBrokerUrl(),
+              flight: result.flight ?? null,
+              timeoutSeconds,
+            })
+          : { flight: null, waitStatus: "not_requested" as const };
+        const completedFlight = waitResult.flight;
+        const trackedWorkItem = result.workItem ?? null;
+        const notificationScheduled =
+          resolvedReplyMode === "notify"
+          && replyNotificationsEnabled
+          && Boolean(result.flight);
+        const followArtifacts = buildScoutFollowArtifacts(
+          {
+            flight: completedFlight ?? result.flight ?? null,
+            conversationId: result.conversationId ?? null,
+            workItem: trackedWorkItem,
+            targetSessionId: trimmedTargetSessionId,
+            targetAgentId: result.flight?.targetAgentId ?? null,
+          },
+          ctx.call().env,
+        );
+        if (notificationScheduled && result.flight) {
+          scheduleScoutReplyNotification({
+            server: ctx.server,
+            deps: ctx.deps,
+            brokerUrl: ctx.deps.resolveBrokerUrl(),
+            flight: result.flight,
+            context: {
+              currentDirectory: resolvedCurrentDirectory,
+              senderId: resolvedSenderId,
+              targetAgentId: result.flight.targetAgentId ?? null,
+              targetLabel: null,
+              conversationId: result.conversationId ?? null,
+              messageId: result.messageId ?? null,
+              flightId: result.flight.id,
+              workItem: trackedWorkItem,
+              workId: trackedWorkItem?.id ?? null,
+              workUrl: workUrlFor(trackedWorkItem, ctx.call().env),
+              ids: followArtifacts.ids,
+              links: followArtifacts.links,
+              followUrl: followArtifacts.followUrl,
+            },
+          });
+        }
+        const unresolvedTargetId = result.unresolvedTargetId ?? null;
+        const structuredContent = {
+          currentDirectory: resolvedCurrentDirectory,
+          senderId: resolvedSenderId,
+          targetAgentId: result.flight?.targetAgentId ?? null,
+          targetSessionId: trimmedTargetSessionId,
+          targetLabel: null,
+          replyToSessionId: resolvedReplyToSessionId ?? null,
+          usedBroker: result.usedBroker,
+          awaited: shouldAwait,
+          waitStatus: waitResult.waitStatus,
+          replyMode: resolvedReplyMode,
+          delivery: notificationScheduled
+            ? "mcp_notification" as const
+            : shouldAwait
+              ? "inline" as const
+              : "none" as const,
+          notification: resolvedReplyMode === "notify"
+            ? {
+                method: "notifications/scout/reply" as const,
+                status: notificationScheduled ? "scheduled" as const : "not_scheduled" as const,
+              }
+            : null,
+          conversationId: result.conversationId ?? null,
+          messageId: result.messageId ?? null,
+          flight: completedFlight ?? result.flight ?? null,
+          flightId: completedFlight?.id ?? result.flight?.id ?? null,
+          output:
+            waitResult.waitStatus === "completed" || waitResult.waitStatus === "terminal"
+              ? completedFlight?.output ?? completedFlight?.summary ?? null
+              : null,
+          unresolvedTargetId,
+          unresolvedTargetLabel: null,
+          workItem: trackedWorkItem,
+          workId: trackedWorkItem?.id ?? null,
+          workUrl: workUrlFor(trackedWorkItem, ctx.call().env),
+          ids: followArtifacts.ids,
+          links: followArtifacts.links,
+          followUrl: followArtifacts.followUrl,
+          targetDiagnostic:
+            result.targetDiagnostic ??
+            buildExactTargetIdsDiagnostic(unresolvedTargetId ? [unresolvedTargetId] : []),
+          startSuggestion: null,
+        };
+        return {
+          content: createPlainTextContent(
+            renderMcpAskSummary(structuredContent),
+          ),
+          structuredContent,
+        };
+      }
+
+      if (targetAgentId?.trim()) {
+        const result = await ctx.deps.askAgentById({
+          senderId: resolvedSenderId,
+          targetAgentId: targetAgentId.trim(),
+          body,
+          workItem,
+          channel,
+          shouldSpeak,
+          labels,
+          replyToSessionId: resolvedReplyToSessionId,
+          ...(claimedSessionHarness(resolvedReplyToSessionId, ctx.call().env) ? { replyToSessionHarness: claimedSessionHarness(resolvedReplyToSessionId, ctx.call().env) } : {}),
+          ...(ctx.call().env.TRACEPARENT ? { traceparent: ctx.call().env.TRACEPARENT } : {}),
+          replyMode: resolvedReplyMode,
+          currentDirectory: resolvedCurrentDirectory,
+          source: "scout-mcp",
+        });
+        const waitResult = shouldAwait
+          ? await waitForFlightForMcp({
+              deps: ctx.deps,
+              brokerUrl: ctx.deps.resolveBrokerUrl(),
+              flight: result.flight ?? null,
+              timeoutSeconds,
+            })
+          : { flight: null, waitStatus: "not_requested" as const };
+        const completedFlight = waitResult.flight;
+        const trackedWorkItem = result.workItem ?? null;
+        const notificationScheduled =
+          resolvedReplyMode === "notify"
+          && replyNotificationsEnabled
+          && Boolean(result.flight);
+        const followArtifacts = buildScoutFollowArtifacts(
+          {
+            flight: completedFlight ?? result.flight ?? null,
+            conversationId: result.conversationId ?? null,
+            workItem: trackedWorkItem,
+            targetAgentId: targetAgentId.trim(),
+          },
+          ctx.call().env,
+        );
+        if (notificationScheduled && result.flight) {
+          scheduleScoutReplyNotification({
+            server: ctx.server,
+            deps: ctx.deps,
+            brokerUrl: ctx.deps.resolveBrokerUrl(),
+            flight: result.flight,
+            context: {
+              currentDirectory: resolvedCurrentDirectory,
+              senderId: resolvedSenderId,
+              targetAgentId: targetAgentId.trim(),
+              targetLabel: null,
+              conversationId: result.conversationId ?? null,
+              messageId: result.messageId ?? null,
+              flightId: result.flight.id,
+              workItem: trackedWorkItem,
+              workId: trackedWorkItem?.id ?? null,
+              workUrl: workUrlFor(trackedWorkItem, ctx.call().env),
+              ids: followArtifacts.ids,
+              links: followArtifacts.links,
+              followUrl: followArtifacts.followUrl,
+            },
+          });
+        }
+        const unresolvedTargetId = result.unresolvedTargetId ?? null;
+        const structuredContent = {
+          currentDirectory: resolvedCurrentDirectory,
+          senderId: resolvedSenderId,
+          targetAgentId: targetAgentId.trim(),
+          targetSessionId: null,
+          targetLabel: null,
+          replyToSessionId: resolvedReplyToSessionId ?? null,
+          usedBroker: result.usedBroker,
+          awaited: shouldAwait,
+          waitStatus: waitResult.waitStatus,
+          replyMode: resolvedReplyMode,
+          delivery: notificationScheduled
+            ? "mcp_notification" as const
+            : shouldAwait
+              ? "inline" as const
+              : "none" as const,
+          notification: resolvedReplyMode === "notify"
+            ? {
+                method: "notifications/scout/reply" as const,
+                status: notificationScheduled ? "scheduled" as const : "not_scheduled" as const,
+              }
+            : null,
+          conversationId: result.conversationId ?? null,
+          messageId: result.messageId ?? null,
+          flight: completedFlight ?? result.flight ?? null,
+          flightId: completedFlight?.id ?? result.flight?.id ?? null,
+          output:
+            waitResult.waitStatus === "completed" || waitResult.waitStatus === "terminal"
+              ? completedFlight?.output ?? completedFlight?.summary ?? null
+              : null,
+          unresolvedTargetId,
+          unresolvedTargetLabel: null,
+          workItem: trackedWorkItem,
+          workId: trackedWorkItem?.id ?? null,
+          workUrl: workUrlFor(trackedWorkItem, ctx.call().env),
+          ids: followArtifacts.ids,
+          links: followArtifacts.links,
+          followUrl: followArtifacts.followUrl,
+          targetDiagnostic:
+            result.targetDiagnostic ??
+            buildExactTargetIdsDiagnostic(unresolvedTargetId ? [unresolvedTargetId] : []),
+          startSuggestion: null,
+        };
+        return {
+          content: createPlainTextContent(
+            renderMcpAskSummary(structuredContent),
+          ),
+          structuredContent,
+        };
+      }
+
+      const targetCheck = await diagnosePreciseTargetLabel({
+        deps: ctx.deps,
+        targetLabel,
+        currentDirectory: resolvedCurrentDirectory,
+      });
+      if (targetCheck.blocked) {
+        const structuredContent = {
+          currentDirectory: resolvedCurrentDirectory,
+          senderId: resolvedSenderId,
+          targetAgentId: null,
+          targetSessionId: null,
+          targetLabel: targetLabel!.trim(),
+          replyToSessionId: resolvedReplyToSessionId ?? null,
+          usedBroker: true,
+          awaited: shouldAwait,
+          waitStatus: "not_requested" as const,
+          replyMode: resolvedReplyMode,
+          delivery: "none" as const,
+          notification: null,
+          conversationId: null,
+          messageId: null,
+          flight: null,
+          flightId: null,
+          output: null,
+          unresolvedTargetId: null,
+          unresolvedTargetLabel: targetLabel!.trim(),
+          workItem: null,
+          workId: null,
+          workUrl: null,
+          targetDiagnostic: targetCheck.diagnostic,
+          startSuggestion: targetCheck.startSuggestion,
+        };
+        return {
+          content: createPlainTextContent(
+            renderMcpAskSummary(structuredContent),
+          ),
+          structuredContent,
+        };
+      }
+
+      const result = await ctx.deps.askQuestion({
+        senderId: resolvedSenderId,
+        targetLabel: targetLabel!.trim(),
+        body,
+        workItem,
+        channel,
+        shouldSpeak,
+        labels,
+        replyToSessionId: resolvedReplyToSessionId,
+        ...(claimedSessionHarness(resolvedReplyToSessionId, ctx.call().env) ? { replyToSessionHarness: claimedSessionHarness(resolvedReplyToSessionId, ctx.call().env) } : {}),
+        ...(ctx.call().env.TRACEPARENT ? { traceparent: ctx.call().env.TRACEPARENT } : {}),
+        replyMode: resolvedReplyMode,
+        currentDirectory: resolvedCurrentDirectory,
+        source: "scout-mcp",
+      });
+      const waitResult = shouldAwait
+        ? await waitForFlightForMcp({
+            deps: ctx.deps,
+            brokerUrl: ctx.deps.resolveBrokerUrl(),
+            flight: result.flight ?? null,
+            timeoutSeconds,
+          })
+        : { flight: null, waitStatus: "not_requested" as const };
+      const completedFlight = waitResult.flight;
+      const trackedWorkItem = result.workItem ?? null;
+      const notificationScheduled =
+        resolvedReplyMode === "notify"
+        && replyNotificationsEnabled
+        && Boolean(result.flight);
+      const followArtifacts = buildScoutFollowArtifacts(
+        {
+          flight: completedFlight ?? result.flight ?? null,
+          conversationId: result.conversationId ?? null,
+          workItem: trackedWorkItem,
+          targetAgentId: result.flight?.targetAgentId ?? null,
+        },
+        ctx.call().env,
+      );
+      if (notificationScheduled && result.flight) {
+        scheduleScoutReplyNotification({
+          server: ctx.server,
+          deps: ctx.deps,
+          brokerUrl: ctx.deps.resolveBrokerUrl(),
+          flight: result.flight,
+          context: {
+            currentDirectory: resolvedCurrentDirectory,
+            senderId: resolvedSenderId,
+            targetAgentId: result.flight.targetAgentId ?? null,
+            targetLabel: targetLabel!.trim(),
+            conversationId: result.conversationId ?? null,
+            messageId: result.messageId ?? null,
+            bindingRef: result.bindingRef ? `ref:${result.bindingRef}` : null,
+            flightId: result.flight.id,
+            workItem: trackedWorkItem,
+            workId: trackedWorkItem?.id ?? null,
+            workUrl: workUrlFor(trackedWorkItem, ctx.call().env),
+            ids: followArtifacts.ids,
+            links: followArtifacts.links,
+            followUrl: followArtifacts.followUrl,
+          },
+        });
+      }
+      const startSuggestion = result.unresolvedTarget
+        ? await buildStartSuggestionForTarget(
+            result.unresolvedTarget,
+            resolvedCurrentDirectory,
+          )
+        : null;
+      const structuredContent = {
+        currentDirectory: resolvedCurrentDirectory,
+        senderId: resolvedSenderId,
+        targetAgentId: result.flight?.targetAgentId ?? null,
+        targetSessionId: null,
+        targetLabel: targetLabel!.trim(),
+        replyToSessionId: resolvedReplyToSessionId ?? null,
+        usedBroker: result.usedBroker,
+        awaited: shouldAwait,
+        waitStatus: waitResult.waitStatus,
+        replyMode: resolvedReplyMode,
+        delivery: notificationScheduled
+          ? "mcp_notification" as const
+          : shouldAwait
+            ? "inline" as const
+            : "none" as const,
+        notification: resolvedReplyMode === "notify"
+          ? {
+              method: "notifications/scout/reply" as const,
+              status: notificationScheduled ? "scheduled" as const : "not_scheduled" as const,
+            }
+          : null,
+        conversationId: result.conversationId ?? null,
+        messageId: result.messageId ?? null,
+        bindingRef: result.bindingRef ? `ref:${result.bindingRef}` : null,
+        flight: completedFlight ?? result.flight ?? null,
+        flightId: completedFlight?.id ?? result.flight?.id ?? null,
+        output:
+          waitResult.waitStatus === "completed" || waitResult.waitStatus === "terminal"
+            ? completedFlight?.output ?? completedFlight?.summary ?? null
+            : null,
+        unresolvedTargetId: null,
+        unresolvedTargetLabel: result.unresolvedTarget ?? null,
+        workItem: trackedWorkItem,
+        workId: trackedWorkItem?.id ?? null,
+        workUrl: workUrlFor(trackedWorkItem, ctx.call().env),
+        ids: followArtifacts.ids,
+        links: followArtifacts.links,
+        followUrl: followArtifacts.followUrl,
+        targetDiagnostic: result.targetDiagnostic ?? null,
+        startSuggestion,
+      };
+      return {
+        content: createPlainTextContent(
+          renderMcpAskSummary(structuredContent),
+        ),
+        structuredContent,
+      };
+    },
+  );
+  }
+
+  ctx.registerTool(
+    "work_start",
+    {
+      title: "Start Multi-Agent Scout Work",
+      description:
+        "Start multi-agent Scout work (panel, relay, bakeoff, pool, or sweep). Returns workId and Follow URL; pass dryRun=true to preview resolved workers.",
+      inputSchema: z.object({
+        brief: z.string().min(1).describe("Task brief."),
+        title: z.string().min(1).optional().describe("Concise title."),
+        mode: z.enum(WORK_PLAN_MODES).optional().describe("panel (default) | relay | bakeoff | pool | sweep."),
+        workers: z.array(z.string().min(1)).optional().describe("Worker specs (roles, harnesses, profiles, RuntimeSpecs, or @host)."),
+        synthesize: z.union([z.string().min(1), z.literal(false)]).optional().describe("Synthesizer/judge target, or false to disable."),
+        items: z.array(z.string().min(1)).optional().describe("Work items (pool mode)."),
+        concurrency: z.number().int().min(1).optional().describe("Max concurrent items (pool mode)."),
+        worktrees: z.boolean().optional().describe("Isolate contenders in git worktrees (default true for bakeoff)."),
+        projectPath: z.string().min(1).optional().describe("Project root (default cwd)."),
+        representativePage: z.string().min(1).optional().describe("Representative route (sweep mode)."),
+        pages: z.array(z.string().min(1)).optional().describe("Routes (sweep mode)."),
+        lifecycle: z.string().min(1).optional().describe("Lifecycle preset id."),
+        channel: z.string().min(1).optional(),
+        role: z.string().min(1).optional(),
+        lead: z.string().min(1).optional(),
+        requestId: z.string().min(1).max(256).optional().describe("Idempotency key."),
+        dryRun: z.boolean().optional().describe("Preview plan without dispatching."),
+        currentDirectory: z.string().optional(),
+      }).strict(),
+      annotations: {
+        readOnlyHint: false,
+        idempotentHint: false,
+        destructiveHint: false,
+        openWorldHint: false,
+      },
+      _meta: SCOUT_FLIGHT_TAIL_TOOL_META,
+    },
+    async (input) => {
+      const resolvedCurrentDirectory = resolveToolCurrentDirectory(
+        input.currentDirectory,
+        ctx.call().defaultCurrentDirectory,
+      );
+      const brokerUrl = ctx.deps.resolveBrokerUrl();
+      const spec: WorkPlanSpec = {
+        brief: input.brief.trim(),
+        projectPath: input.projectPath?.trim() || resolvedCurrentDirectory,
+        ...(input.title ? { title: input.title } : {}),
+        ...(input.mode ? { mode: input.mode } : {}),
+        ...(input.workers?.length ? { workers: input.workers } : {}),
+        ...(input.synthesize !== undefined ? { synthesize: input.synthesize } : {}),
+        ...(input.items?.length ? { items: input.items } : {}),
+        ...(input.concurrency !== undefined ? { concurrency: input.concurrency } : {}),
+        ...(input.worktrees !== undefined ? { worktrees: input.worktrees } : {}),
+        ...(input.representativePage ? { representativePage: input.representativePage } : {}),
+        ...(input.pages?.length ? { pages: input.pages } : {}),
+        ...(input.lifecycle ? { lifecycle: input.lifecycle } : {}),
+        ...(input.channel ? { channel: input.channel } : {}),
+        ...(input.role ? { role: input.role } : {}),
+        ...(input.lead ? { lead: input.lead } : {}),
+        ...(input.requestId ? { requestId: input.requestId } : {}),
+        ...(input.dryRun ? { dryRun: true } : {}),
+        requesterId: await resolveMcpSenderId(ctx.deps, undefined, resolvedCurrentDirectory, ctx.call().env),
+      };
+      const result = ctx.deps.startWorkPlan
+        ? await ctx.deps.startWorkPlan(brokerUrl, spec)
+        : await requestScoutBrokerJson<WorkStartResponse>(brokerUrl, "/v1/work/start", {
+            method: "POST",
+            body: spec,
+            signal: AbortSignal.timeout(30_000),
+          });
+      const firstFlightId = result.workers.find((w) => w.flightId)?.flightId ?? null;
+      const structuredContent = {
+        ...result,
+        flightId: firstFlightId,
+        workUrl: result.followUrl,
+      };
+      const workerLines = result.workers.map((w, i) =>
+        `  ${i + 1}. ${w.label}${w.flightId ? ` (${w.flightId})` : ""} — ${w.state}`,
+      );
+      if (result.synthesizer) {
+        workerLines.push(`  -> ${result.synthesizer.label} — ${result.synthesizer.state}`);
+      }
+      const text = [
+        `${result.dryRun ? "Dry-run plan" : "Started"} ${result.workId} (${result.mode} · ${result.topology.kind})`,
+        `Follow: ${result.followUrl}`,
+        ...workerLines,
+      ].join("\n");
+      return {
+        content: [{ type: "text" as const, text }],
+        structuredContent,
+      };
+    },
+  );
+
+  ctx.registerTool(
+    "flight_get",
+    {
+      title: "Get Scout Task",
+      description:
+        "Fetch the current broker flight state for a previously-created Scout task. Use this with a flightId returned by ask to observe long-running work without blocking the original ask call.",
+      inputSchema: z.object({
+        currentDirectory: z.string().optional(),
+        flightId: z.string().min(1),
+      }),
+      outputSchema: invocationLookupResultSchema,
+      annotations: {
+        readOnlyHint: true,
+        idempotentHint: true,
+        destructiveHint: false,
+        openWorldHint: false,
+      },
+      _meta: SCOUT_FLIGHT_TAIL_TOOL_META,
+    },
+    async ({ currentDirectory, flightId }) => {
+      const resolvedCurrentDirectory = resolveToolCurrentDirectory(
+        currentDirectory,
+        ctx.call().defaultCurrentDirectory,
+      );
+      const trimmedFlightId = flightId.trim();
+      const brokerUrl = ctx.deps.resolveBrokerUrl();
+      const flight = await ctx.deps.getFlight(brokerUrl, trimmedFlightId);
+      const lifecycle = await loadInvocationLifecycleForFlight({
+        deps: ctx.deps,
+        brokerUrl,
+        flight,
+      });
+      const structuredContent = buildInvocationLookupContent({
+        currentDirectory: resolvedCurrentDirectory,
+        flightId: trimmedFlightId,
+        flight,
+        lifecycle,
+        waitStatus: "not_requested",
+        env: ctx.call().env,
+      });
+      return {
+        content: createPlainTextContent(
+          renderInvocationLookupSummary(structuredContent),
+        ),
+        structuredContent,
+      };
+    },
+  );
+
+  const invocationsWaitInputSchema = z.object({
+    currentDirectory: z.string().optional(),
+    flightId: z.string().min(1),
+    timeoutSeconds: z
+      .number()
+      .int()
+      .min(1)
+      .max(300)
+      .default(30)
+      .describe("Caller wait budget in seconds; elapsed time returns the latest state and does not cancel or fail the ask."),
+  });
+  async function handleInvocationsWait(
+    { currentDirectory, flightId, timeoutSeconds }: z.infer<typeof invocationsWaitInputSchema>,
+    extra?: {
+      signal?: AbortSignal;
+      _meta?: { progressToken?: string | number };
+      sendNotification?: (notification: {
+        method: "notifications/progress";
+        params: {
+          progressToken: string | number;
+          progress: number;
+          total?: number;
+          message?: string;
+        };
+      }) => Promise<void>;
+    },
+  ) {
+    const resolvedCurrentDirectory = resolveToolCurrentDirectory(
+      currentDirectory,
+      ctx.call().defaultCurrentDirectory,
+    );
+    const requestedId = flightId.trim();
+    const brokerUrl = ctx.deps.resolveBrokerUrl();
+    // Accept an invocation id too, or a caller/generated requestId after an
+    // uncertain disconnect (resolved via requester-scoped GET /v1/request-receipts/:id).
+    let requestedInvocationId = requestedId.startsWith("inv-") ? requestedId : undefined;
+    let trimmedFlightId = requestedInvocationId
+      ? (await ctx.deps.getFlight(brokerUrl, requestedInvocationId))?.id ?? requestedId
+      : requestedId;
+    if (!requestedId.startsWith("flt-") && !requestedId.startsWith("inv-")) {
+      const requesterId = await resolveMcpSenderId(ctx.deps, undefined, resolvedCurrentDirectory, ctx.call().env);
+      const requesterCandidates = resolveWaitReceiptRequesterCandidates(
+        brokerUrl,
+        requesterId,
+        resolvedCurrentDirectory,
+        ctx.call().env,
+      );
+      let lookup: Awaited<ReturnType<typeof lookupScoutAskRequestReceipt>> = { state: "absent" };
+      for (const candidate of requesterCandidates) {
+        lookup = await (ctx.deps.lookupRequestReceipt ?? lookupScoutAskRequestReceipt)(brokerUrl, {
+          requestId: requestedId,
+          requesterId: candidate,
+          operation: "deliver",
+        });
+        if (lookup.state !== "absent") break;
+      }
+      if (lookup.state === "done") {
+        if (lookup.invocationId) requestedInvocationId = lookup.invocationId;
+        trimmedFlightId = lookup.flightId
+          ?? (lookup.invocationId ? (await ctx.deps.getFlight(brokerUrl, lookup.invocationId))?.id : undefined)
+          ?? trimmedFlightId;
+      } else if (lookup.state === "unknown") {
+        throw new Error(
+          `Request receipt for ${requestedId} is still unknown on the runtime; wait for reconciliation instead of launching a replacement ask.`,
+        );
+      }
+    }
+    let flight: ScoutFlightRecord | null = null;
+    let waitStatus: "completed" | "terminal" | "pending" = "pending";
+
+    // Emit periodic MCP progress notifications (~15s) when the client supplied
+    // `_meta.progressToken` so clients honoring progress keep single waits alive.
+    const progressToken = extra?._meta?.progressToken;
+    const sendNotification = extra?.sendNotification;
+    const waitStartedAt = Date.now();
+    const progressHeartbeatMs = ctx.deps.progressHeartbeatMs ?? 15_000;
+    let progressTimer: ReturnType<typeof setInterval> | null = null;
+    if (progressToken !== undefined && typeof sendNotification === "function" && progressHeartbeatMs > 0) {
+      progressTimer = setInterval(() => {
+        const elapsedSeconds = Math.max(1, Math.round((Date.now() - waitStartedAt) / 1000));
+        void sendNotification({
+          method: "notifications/progress",
+          params: {
+            progressToken,
+            progress: Math.min(elapsedSeconds, timeoutSeconds),
+            total: timeoutSeconds,
+            message: `Waiting for flight ${trimmedFlightId} (${elapsedSeconds}s / ${timeoutSeconds}s)`,
+          },
+        }).catch(() => {});
+      }, progressHeartbeatMs);
+      progressTimer.unref?.();
+    }
+
+    try {
+      flight = await ctx.deps.waitForFlight(
+        brokerUrl,
+        trimmedFlightId,
+        {
+          timeoutSeconds,
+          ...(requestedInvocationId ? { invocationId: requestedInvocationId } : {}),
+          ...(extra?.signal ? { signal: extra.signal } : {}),
+        },
+      );
+      waitStatus = "completed";
+    } catch (error) {
+      if (error instanceof ScoutFlightWaitError && error.flight) {
+        flight = error.flight;
+      } else {
+        const lookupId = error instanceof ScoutFlightWaitError
+          ? (error.invocationId ?? error.flightId ?? trimmedFlightId)
+          : trimmedFlightId;
+        flight = await ctx.deps.getFlight(brokerUrl, lookupId);
+      }
+      if (isTerminalFlightState(flight?.state)) {
+        waitStatus = "terminal";
+      } else if (!isScoutFlightWaitTimeoutError(error)) {
+        throw error;
+      }
+    } finally {
+      if (progressTimer) {
+        clearInterval(progressTimer);
+      }
+    }
+    const lifecycle = await loadInvocationLifecycleForFlight({
+      deps: ctx.deps,
+      brokerUrl,
+      flight,
+    });
+
+    const structuredContent = buildInvocationLookupContent({
+      currentDirectory: resolvedCurrentDirectory,
+      flightId: flight?.id ?? trimmedFlightId,
+      flight,
+      lifecycle,
+      waitStatus,
+      env: ctx.call().env,
+    });
+    return {
+      content: createPlainTextContent(
+        renderInvocationLookupSummary(structuredContent),
+      ),
+      structuredContent,
+    };
+  }
+
+  ctx.registerTool(
+    "wait",
+    {
+      title: "Wait For Scout Task",
+      description:
+        "Wait briefly for a previously-created Scout task to finish, then return the latest flight state. This is a bounded follow-up wait, not the long-running ask submission path.",
+      inputSchema: invocationsWaitInputSchema,
+      outputSchema: invocationLookupResultSchema,
+      annotations: {
+        readOnlyHint: true,
+        idempotentHint: true,
+        destructiveHint: false,
+        openWorldHint: false,
+      },
+      _meta: ctx.codex ? undefined : SCOUT_FLIGHT_TAIL_TOOL_META,
+    },
+    handleInvocationsWait,
+  );
+}
