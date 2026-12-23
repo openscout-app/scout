@@ -2,6 +2,7 @@
 // No filesystem, process, network, environment, stdin, or stdout access.
 // Topology file reads and stdin writes stay in the live adapter shell.
 
+import { isProgressNote } from "./progress-notes.js";
 import {
   isClaudeCodeQuotaEvent,
   readClaudeCodeQuotaObservation,
@@ -61,6 +62,8 @@ export class ClaudeCodeEventNormalizer implements HarnessEventNormalizer {
   private toolBlockMap = new Map<string, string>();
   private questionBlockMap = new Map<string, string>();
   private activeStreamBlocks = new Map<number, TextualBlock>();
+  /** The model of the message being read; the session may only name an alias such as "opus". */
+  private messageModel?: string;
   private sawStreamTextThisTurn = false;
 
   constructor(context: HarnessEventNormalizerContext, options: ClaudeCodeNormalizerOptions = {}) {
@@ -266,6 +269,7 @@ export class ClaudeCodeEventNormalizer implements HarnessEventNormalizer {
   private handleAssistant(event: Record<string, unknown>): AgentSessionStreamEvent[] {
     if (!this.currentTurn) return [];
 
+    this.noteMessageModel(event.message);
     const content = asRecord(event.message)?.content ?? event.content;
     if (!Array.isArray(content)) return [];
 
@@ -283,7 +287,7 @@ export class ClaudeCodeEventNormalizer implements HarnessEventNormalizer {
         const inline = utf8ByteLength(JSON.stringify(text))
           <= MAX_OPAQUE_BLOCK_VALUE_UTF8_BYTES;
         const block = this.startBlock(this.currentTurn, {
-          type: "reasoning",
+          type: isProgressNote(this.messageModel ?? this.session.model, record.thinking) ? "text" : "reasoning",
           text: inline ? text : "",
           status: inline ? "completed" : "streaming",
         }, events);
@@ -340,6 +344,7 @@ export class ClaudeCodeEventNormalizer implements HarnessEventNormalizer {
 
     const streamType = typeof streamEvent.type === "string" ? streamEvent.type : "";
     if (streamType === "message_start") {
+      this.noteMessageModel(streamEvent.message);
       this.activeStreamBlocks.clear();
       this.sawStreamTextThisTurn = false;
       return [];
@@ -367,7 +372,7 @@ export class ClaudeCodeEventNormalizer implements HarnessEventNormalizer {
       const initialText = contentType === "thinking"
         ? typeof contentBlock.thinking === "string" ? contentBlock.thinking : ""
         : typeof contentBlock.text === "string" ? contentBlock.text : "";
-      this.appendTextDelta(block, initialText, events);
+      this.appendTextDelta(this.noteBlock(this.currentTurn, index, block, initialText, events), initialText, events);
       return events;
     }
 
@@ -383,7 +388,8 @@ export class ClaudeCodeEventNormalizer implements HarnessEventNormalizer {
         return events;
       }
       if (deltaType === "thinking_delta") {
-        this.appendTextDelta(block, typeof delta.thinking === "string" ? delta.thinking : "", events);
+        const text = typeof delta.thinking === "string" ? delta.thinking : "";
+        this.appendTextDelta(this.noteBlock(this.currentTurn, index, block, text, events), text, events);
       }
       return events;
     }
@@ -676,6 +682,26 @@ export class ClaudeCodeEventNormalizer implements HarnessEventNormalizer {
       block: snapshotNormalizedValue(block),
     });
     return block;
+  }
+
+  private noteMessageModel(message: unknown): void {
+    const model = asRecord(message)?.model;
+    if (typeof model === "string" && model.trim()) this.messageModel = model;
+  }
+
+  /** A streamed thinking block opens empty. Once it has text it is a note, and goes on as one. */
+  private noteBlock(
+    turn: Turn,
+    index: number,
+    block: TextualBlock,
+    text: string,
+    events: AgentSessionStreamEvent[],
+  ): TextualBlock {
+    if (block.type !== "reasoning" || block.text || !isProgressNote(this.messageModel ?? this.session.model, text)) return block;
+    this.emitBlockEnd(turn, block, "completed", events);
+    const note = this.startBlock(turn, { type: "text", text: "", status: "streaming" }, events) as TextualBlock;
+    this.activeStreamBlocks.set(index, note);
+    return note;
   }
 
   private emitBlockEnd(

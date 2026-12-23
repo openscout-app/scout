@@ -87,6 +87,12 @@
       "import": "./dist/adapters/claude-code/prompt-markup.js",
       "default": "./dist/adapters/claude-code/prompt-markup.js"
     },
+    "./adapters/claude-code/progress-notes": {
+      "bun": "./src/adapters/claude-code/progress-notes.ts",
+      "types": "./dist/adapters/claude-code/progress-notes.d.ts",
+      "import": "./dist/adapters/claude-code/progress-notes.js",
+      "default": "./dist/adapters/claude-code/progress-notes.js"
+    },
     "./adapters/claude-code/team-topology": {
       "bun": "./src/adapters/claude-code/team-topology.ts",
       "types": "./dist/adapters/claude-code/team-topology.d.ts",
