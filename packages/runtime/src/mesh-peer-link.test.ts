@@ -80,6 +80,7 @@ async function servePeer(
         url,
         request.method ?? "GET",
         {
+          mirror: new SpinePeerMirror(ref.current.writer),
           changes: {
             reader: ref.current.reader,
             subscribeHead: (listener) => ref.current.writer.subscribeHead(listener),
@@ -275,6 +276,32 @@ describe("mesh peer links", () => {
     expect(opened).toBe(1);
   });
 
+  test("local mirror SSE resumes a visibility sweep without importing peer data", async () => {
+    const a = makeKernel(A);
+    const b = makeKernel(B);
+    seed(a);
+    post(a, "m-hidden");
+    const mirror = new SpinePeerMirror(b.writer);
+    const links = link(await servePeer(a), mirror);
+    await until(() => links.status()[0]?.synced && messageIds(mirror).length === 1);
+    const local = await servePeer(b);
+    const url = local.url + "/v1/mesh/peer-mirror/stream";
+    const seq = b.writer.db.query<{ seq: number }>("SELECT MAX(mirror_seq) AS seq FROM peer_mirror_log").get()!.seq;
+    a.writer.commit({
+      op: "conversation.put", idem: `hide-${++idem}`,
+      record: { id: "c-fleet", kind: "channel", title: "fleet", visibility: "private", shareMode: "local", authorityNodeId: A },
+    });
+    await until(() => links.status()[0]?.synced && !messageIds(mirror).length);
+    const response = await fetch(url, { headers: { "Last-Event-ID": String(seq) } });
+    expect(response.status).toBe(200);
+    const reader = response.body!.getReader();
+    const first = new TextDecoder().decode((await reader.read()).value);
+    expect(first).toContain('"op":"del"');
+    expect(first).not.toContain("snapshot");
+    await reader.cancel();
+    expect(b.reader.head().seq).toBe(0);
+  });
+
   test("a peer without the route is marked unsupported; an unsigned remote caller is refused", async () => {
     const mirror = new SpinePeerMirror(makeKernel(B).writer);
     const links = createMeshPeerLinks({
@@ -288,6 +315,7 @@ describe("mesh peer links", () => {
 
     const a = makeKernel(A);
     const remote = await servePeer(a, { transport: "remote" });
+    expect((await fetch(`${remote.url}/v1/mesh/peer-mirror/stream`)).status).toBe(403);
     const response = await fetch(`${remote.url}/v1/mesh/changes/stream`);
     expect(response.status).toBe(403);
     expect(await response.json()).toEqual({ error: "peer_signature_required" });
@@ -329,4 +357,22 @@ describe("mesh peer links", () => {
     ]);
     expect(ended).toBe(true);
   });
+});
+
+test("mirror HTTP filters work events, rejects ahead cursors and stops replay on a hole", async () => {
+  const kernel = makeKernel(A);
+  const peer = await servePeer(kernel);
+  const mirror = new SpinePeerMirror(kernel.writer);
+  mirror.applyAdapterPage({ origin: "vercel:one", scope: "a", from: null, to: "3",
+    entries: ["w", "x", "y"].map((workId, seq) => ({
+      coll: "work_event", id: workId, op: "put", seq, ts: seq, rev: 1, record: { workId },
+    })) });
+  const url = peer.url + "/v1/mesh/peer-mirror";
+  const page = await (await fetch(url + "?workId=w&coll=work_event")).json() as { rows: { id: string }[] };
+  expect(page.rows.map(r => r.id)).toEqual(["w"]);
+  expect((await fetch(url + "/stream?after=5")).status).toBe(409);
+  kernel.writer.db.exec("DELETE FROM peer_mirror_log WHERE mirror_seq=2");
+  const gap = await (await fetch(url + "/stream?after=1")).text();
+  expect(gap).toContain("event: resync_required");
+  expect(gap).not.toContain("event: change");
 });

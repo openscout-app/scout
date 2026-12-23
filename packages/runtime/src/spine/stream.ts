@@ -93,6 +93,7 @@ export type SpineChangeStreamOptions = {
    * was dropped.
    */
   filter?: SpineChangeFilter;
+  resyncRequired?: () => boolean;
 };
 
 export type SpineChangeStreamHandle = {
@@ -262,6 +263,12 @@ export function openSpineChangeStream(options: SpineChangeStreamOptions): SpineC
       async pull(controller) {
         try {
           while (!closed) {
+            if (options.resyncRequired?.()) {
+              controller.enqueue(encoder.encode('event: resync_required\ndata: {"reason":"visibility_epoch"}\n\n'));
+              controller.close();
+              cleanup();
+              return;
+            }
             if (pendingIndex < pendingChanges.length) {
               const entry = pendingChanges[pendingIndex++]!;
               if (pendingIndex === pendingChanges.length) {

@@ -10,7 +10,6 @@ import {
   SpineError,
   type SpineChangeEntry,
   type SpineCollection,
-  type SpineHead,
   type SpineRecordObject,
 } from "./types.js";
 import type { SpineHeadListener } from "./writer.js";
@@ -22,15 +21,16 @@ import type { SpineHeadListener } from "./writer.js";
  * - its own node card;
  * - actors whose authority is this node;
  * - conversations whose `shareMode` is `shared`, with their members;
- * - messages in those conversations that this node originated.
+ * - messages in those conversations that this node originated;
+ * - locally shared work and its events, shows and operator needs.
  *
  * A message a peer forwarded here keeps the peer as its origin and is left
  * out: the peer serves it from its own stream. That keeps one origin per
  * record, so two hosts never send the same record.
  */
-export const PEER_SHARED_COLLECTIONS: readonly SpineCollection[] = ["node", "actor", "conversation", "member", "message"];
+export const PEER_SHARED_COLLECTIONS: readonly SpineCollection[] = ["node", "actor", "conversation", "member", "message", "work", "work_event", "show", "decision"];
 /** Fingerprint of the replicated collection set and authority policy bound to peer cursors. */
-export const PEER_REPLICATED_SET_HASH = `v1:authority:${PEER_SHARED_COLLECTIONS.join(",")}`;
+export const PEER_REPLICATED_SET_HASH = `v2:authority-2:${PEER_SHARED_COLLECTIONS.join(",")}`;
 
 /** Shared authority predicate used identically by live filter and initial snapshot. */
 export function isLocalSharedConversation(
@@ -41,7 +41,6 @@ export function isLocalSharedConversation(
 }
 
 const SNAPSHOT_PAGE = 200;
-const SHARE_CACHE_LIMIT = 2_000;
 
 export type PeerChangeFilterOptions = {
   reader: SpineReaderPool;
@@ -53,137 +52,90 @@ function isRefOnly(record: unknown): boolean {
   return Boolean(record && typeof record === "object" && (record as { refOnly?: unknown }).refOnly === true);
 }
 
-/** A change entry's record, read again in full when the log join returned a blob reference. */
-function fullRecord(reader: SpineReaderPool, entry: SpineChangeEntry): SpineRecordObject | null {
-  const record = entry.record;
-  if (record && !isRefOnly(record)) {
-    const object = record as SpineRecordObject;
-    // Inline message rows keep `body`; blob-backed rows carry `body: null` and a bodyRef.
-    if (entry.coll !== "message" || object.body !== null || !object.bodyRef) return object;
-  }
-  return reader.get(entry.coll, entry.id, { hydrateBlob: true }).record;
-}
-
-/** Builds the filter that keeps shared records only. One per open stream. */
-export function createPeerChangeFilter(options: PeerChangeFilterOptions): SpineChangeFilter {
-  const { reader, localNodeId } = options;
-  const shared = new Map<string, boolean>();
-
-  const conversationShared = (conversationId: string): boolean => {
-    const cached = shared.get(conversationId);
-    if (cached !== undefined) return cached;
-    const record = reader.get("conversation", conversationId).record;
-    const value = isLocalSharedConversation(record, localNodeId);
-    if (shared.size >= SHARE_CACHE_LIMIT) shared.clear();
-    shared.set(conversationId, value);
-    return value;
-  };
-
-  return (entry) => {
-    switch (entry.coll) {
-      case "node": {
-        if (entry.id !== localNodeId) return null;
-        if (entry.op === "del") return entry;
-        const record = fullRecord(reader, entry);
-        return record ? { ...entry, record } : null;
+/** Dependants inherit visibility, never authority from a foreign parent. */
+export function isRecordPeerShared(
+  { reader, localNodeId }: PeerChangeFilterOptions,
+  coll: SpineCollection, id: string, record: SpineRecordObject | null,
+): boolean {
+  const parent = (kind: "conversation" | "work", key: unknown) =>
+    typeof key === "string" && isLocalSharedConversation(reader.get(kind, key).record, localNodeId);
+  switch (coll) {
+    case "node": return id === localNodeId;
+    case "actor": return !record || record.authorityNodeId === localNodeId;
+    case "work":
+    case "conversation": return isLocalSharedConversation(record, localNodeId);
+    case "member": return parent("conversation", splitMemberCompositeId(id)?.conversationId);
+    case "message": return record?.originNodeId === localNodeId && parent("conversation", record.conversationId);
+    case "work_event":
+    case "decision":
+    case "show": {
+      if (!record || (coll === "decision" && record.kind !== "need")) return false;
+      if (record.authorityNodeId !== undefined && record.authorityNodeId !== localNodeId) return false;
+      if (record.shareMode !== undefined && record.shareMode !== "shared") return false;
+      if (record.workId || coll === "work_event") {
+        return parent("work", record.workId)
+          && (!record.conversationId || parent("conversation", record.conversationId));
       }
-      case "actor": {
-        // A deleted actor has no record left to check. Every actor this node is
-        // the authority for was shared, and any other actor is another node's,
-        // so the id alone reveals nothing private.
-        if (entry.op === "del") return entry;
-        const record = fullRecord(reader, entry);
-        return record && record.authorityNodeId === localNodeId ? { ...entry, record } : null;
-      }
-      case "conversation": {
-        // A delete carries no record, so it cannot show the conversation was
-        // shared. Spine has no conversation delete today; drop one if it comes.
-        if (entry.op === "del") return null;
-        const record = fullRecord(reader, entry);
-        const isShared = isLocalSharedConversation(record, localNodeId);
-        shared.set(entry.id, isShared);
-        return record && isShared ? { ...entry, record } : null;
-      }
-      case "member": {
-        const ids = splitMemberCompositeId(entry.id);
-        if (!ids || !conversationShared(ids.conversationId)) return null;
-        if (entry.op === "del") return entry;
-        const record = fullRecord(reader, entry);
-        return record ? { ...entry, record } : null;
-      }
-      case "message": {
-        if (entry.op === "del") return null;
-        const record = fullRecord(reader, entry);
-        if (!record || record.originNodeId !== localNodeId) return null;
-        const conversationId = typeof record.conversationId === "string" ? record.conversationId : "";
-        return conversationId && conversationShared(conversationId) ? { ...entry, record } : null;
-      }
-      default:
-        return null;
+      if (record.conversationId) return parent("conversation", record.conversationId);
+      return isLocalSharedConversation(record, localNodeId);
     }
+    default: return false;
+  }
+}
+
+export function createPeerChangeFilter(options: PeerChangeFilterOptions): SpineChangeFilter {
+  return entry => {
+    if (!PEER_SHARED_COLLECTIONS.includes(entry.coll)) return null;
+    // Resolve metadata before opening a blob; private bodies stay on disk.
+    let record = entry.op === "del" ? null : entry.record && !isRefOnly(entry.record)
+      ? entry.record as SpineRecordObject
+      : options.reader.get(entry.coll, entry.id).record;
+    if (!record && entry.op !== "del") return null;
+    if (!isRecordPeerShared(options, entry.coll, entry.id, record)) return null;
+    // Cached previews can outlive the message's visibility. Only ship bodies via filtered messages.
+    if (entry.coll === "conversation" && record) record = { ...record, previewText: null };
+    if (entry.coll === "message" && record?.body === null && record.bodyRef) {
+      record = options.reader.get(entry.coll, entry.id, { hydrateBlob: true }).record;
+      if (!record) return null;
+    }
+    return record ? { ...entry, record } : entry;
   };
 }
 
-function snapshotEntry(seq: number, ts: number, coll: SpineCollection, id: string, record: SpineRecordObject): SpineChangeEntry {
-  return { seq, ts, coll, id, rev: 0, op: "put", record };
-}
-
-/**
- * Every shared record as it is now, read page by page. Entries carry the
- * snapshot head seq: the stream that follows resumes after it, so a record
- * that changes while the snapshot is read is sent again from the log.
- */
 export function* peerSnapshotEntries(
   reader: SpineReaderPool,
   localNodeId: string,
   seq: number,
   now: () => number = Date.now,
 ): Generator<SpineChangeEntry> {
-  const self = reader.get("node", localNodeId).record;
-  if (self) yield snapshotEntry(seq, now(), "node", localNodeId, self);
-
-  for (let before: string | null = null; ;) {
-    const page = reader.listInternal("actor", { authorityNodeId: localNodeId }, { before, limit: SNAPSHOT_PAGE });
-    for (const actor of page.items) {
-      if (typeof actor.id === "string") yield snapshotEntry(seq, now(), "actor", actor.id, actor);
-    }
-    if (!page.hasMore || !page.nextCursor) break;
-    before = page.nextCursor;
-  }
-
-  const sharedConversations: string[] = [];
-  for (let before: string | null = null; ;) {
-    const page = reader.listInternal("conversation", {}, { before, limit: SNAPSHOT_PAGE });
-    for (const conversation of page.items) {
-      if (!isLocalSharedConversation(conversation, localNodeId) || typeof conversation.id !== "string") continue;
-      sharedConversations.push(conversation.id);
-      yield snapshotEntry(seq, now(), "conversation", conversation.id, conversation);
-    }
-    if (!page.hasMore || !page.nextCursor) break;
-    before = page.nextCursor;
-  }
-
-  for (const conversationId of sharedConversations) {
+  const filter = createPeerChangeFilter({ reader, localNodeId });
+  function* records(coll: SpineCollection, scope: Record<string, string> = {}): Generator<SpineChangeEntry> {
     for (let before: string | null = null; ;) {
-      const page = reader.listInternal("member", { conversationId }, { before, limit: SNAPSHOT_PAGE });
-      for (const member of page.items) {
-        if (typeof member.actorId !== "string") continue;
-        yield snapshotEntry(seq, now(), "member", memberCompositeId(conversationId, member.actorId), member);
+      const page = reader.listInternal(coll, scope, { before, limit: SNAPSHOT_PAGE, stableParentOrder: true });
+      for (const record of page.items) {
+        const id = coll === "member"
+          ? memberCompositeId(String(record.conversationId), String(record.actorId))
+          : record.id;
+        if (typeof id !== "string") continue;
+        const rev = coll === "work" && typeof record.rev === "number" ? record.rev : 0;
+        const entry = filter({ seq, ts: now(), coll, id, rev, op: "put", record });
+        if (entry) yield entry;
       }
-      if (!page.hasMore || !page.nextCursor) break;
+      if (!page.hasMore || !page.nextCursor) return;
       before = page.nextCursor;
     }
-    for (let before: string | null = null; ;) {
-      const page = reader.listInternal("message", { conversationId }, { before, limit: SNAPSHOT_PAGE });
-      for (const listed of page.items) {
-        if (listed.originNodeId !== localNodeId || typeof listed.id !== "string") continue;
-        const message = listed.body === null && listed.bodyRef
-          ? reader.get("message", listed.id, { hydrateBlob: true }).record ?? listed
-          : listed;
-        yield snapshotEntry(seq, now(), "message", listed.id, message);
+  }
+  // Do not page through private message histories or unrelated work events.
+  // The same predicate still checks each descendant, including its origin.
+  for (const coll of PEER_SHARED_COLLECTIONS) {
+    if (coll === "member" || coll === "message" || coll === "work_event") continue;
+    for (const entry of records(coll)) {
+      yield entry;
+      if (coll === "conversation") {
+        yield* records("member", { conversationId: entry.id });
+        yield* records("message", { conversationId: entry.id });
       }
-      if (!page.hasMore || !page.nextCursor) break;
-      before = page.nextCursor;
+      if (coll === "work") yield* records("work_event", { workId: entry.id });
     }
   }
 }
@@ -223,7 +175,12 @@ function sseFrame(event: string, data: unknown, id?: string): string {
 export function openPeerChangeStream(options: PeerChangeStreamOptions): SpineChangeStreamHandle {
   const { reader, subscribeHead, localNodeId } = options;
   const filter = createPeerChangeFilter({ reader, localNodeId });
+  const head = reader.head();
+  // Epoch is the log position of the last visibility transition. An offline
+  // peer cannot skip revocations even if it missed the resync frame.
+  const resyncRequired = () => reader.visibilityEpoch() > (options.after?.after ?? head.seq);
   const liveOptions = {
+    resyncRequired,
     reader,
     subscribeHead,
     heartbeatMs: options.heartbeatMs,
@@ -237,7 +194,6 @@ export function openPeerChangeStream(options: PeerChangeStreamOptions): SpineCha
     return openSpineChangeStream({ ...liveOptions, ...options.after });
   }
 
-  const head: SpineHead = reader.head();
   const now = options.now ?? Date.now;
   const encoder = new TextEncoder();
   const entries = peerSnapshotEntries(reader, localNodeId, head.seq, now);
@@ -269,6 +225,11 @@ export function openPeerChangeStream(options: PeerChangeStreamOptions): SpineCha
           return;
         }
         if (phase === "records") {
+          if (resyncRequired()) {
+            controller.enqueue(encoder.encode(sseFrame("resync_required", { reason: "visibility_epoch" })));
+            close();
+            return;
+          }
           const next = entries.next();
           if (!next.done) {
             controller.enqueue(encoder.encode(sseFrame("snapshot", next.value)));

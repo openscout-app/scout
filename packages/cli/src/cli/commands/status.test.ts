@@ -67,7 +67,7 @@ test("a Spine read failure reports the failure and unknown work status", async (
     const request = input instanceof Request ? input : new Request(input, init);
     const url = new URL(request.url);
     requested.push(`${request.method} ${url.pathname}`);
-    if (url.pathname === "/v1/head") {
+    if (url.pathname === "/v1/spine/head") {
       return new Response(JSON.stringify({ error: "spine exploded" }), {
         status: 500,
         headers: { "content-type": "application/json" },
@@ -92,7 +92,7 @@ test("a Spine read failure reports the failure and unknown work status", async (
   await expect(runStatusCommand(context, ["--all"]))
     .rejects
     .toThrow("work status is unknown");
-  expect(requested).toContain("GET /v1/head");
+  expect(requested).toContain("GET /v1/spine/head");
   expect(requested).not.toContain("GET /v1/snapshot");
 });
 
@@ -158,7 +158,7 @@ test("single-handle status and wait resolution use targeted Spine lookups instea
     const request = input instanceof Request ? input : new Request(input, init);
     const url = new URL(request.url);
     requested.push(`${request.method} ${url.pathname}${url.search}`);
-    if (url.pathname === "/v1/flight/flt-target-1") {
+    if (url.pathname === "/v1/spine/flight/flt-target-1") {
       return new Response(JSON.stringify({
         record: {
           id: "flt-target-1",
@@ -173,7 +173,7 @@ test("single-handle status and wait resolution use targeted Spine lookups instea
         },
       }), { status: 200, headers: spineHeaders });
     }
-    if (url.pathname === "/v1/invocation/inv-target-1") {
+    if (url.pathname === "/v1/spine/invocation/inv-target-1") {
       return new Response(JSON.stringify({
         record: {
           id: "inv-target-1",
@@ -190,7 +190,7 @@ test("single-handle status and wait resolution use targeted Spine lookups instea
         },
       }), { status: 200, headers: spineHeaders });
     }
-    if (url.pathname === "/v1/flight" && url.searchParams.get("invocationId") === "inv-target-1") {
+    if (url.pathname === "/v1/spine/flight" && url.searchParams.get("invocationId") === "inv-target-1") {
       return new Response(JSON.stringify({
         items: [{
           id: "flt-target-1",
@@ -206,7 +206,7 @@ test("single-handle status and wait resolution use targeted Spine lookups instea
         hasMore: false,
       }), { status: 200, headers: spineHeaders });
     }
-    if (url.pathname === "/v1/endpoint" && url.searchParams.get("actorId") === "session-target-1") {
+    if (url.pathname === "/v1/spine/endpoint" && url.searchParams.get("actorId") === "session-target-1") {
       return new Response(JSON.stringify({
         items: [{
           id: "ep-1",
@@ -243,21 +243,21 @@ test("single-handle status and wait resolution use targeted Spine lookups instea
     state: "failed",
     assignee: { harness: "codex", model: "gpt-6.3-astra" },
   });
-  expect(requested).toContain("GET /v1/flight/flt-target-1");
-  expect(requested).toContain("GET /v1/invocation/inv-target-1");
-  expect(requested.some((entry) => entry.startsWith("GET /v1/endpoint?actorId=session-target-1"))).toBe(true);
-  expect(requested).not.toContain("GET /v1/head");
-  expect(requested.some((entry) => entry.startsWith("GET /v1/conversation"))).toBe(false);
-  expect(requested.some((entry) => entry.startsWith("GET /v1/actor"))).toBe(false);
+  expect(requested).toContain("GET /v1/spine/flight/flt-target-1");
+  expect(requested).toContain("GET /v1/spine/invocation/inv-target-1");
+  expect(requested.some((entry) => entry.startsWith("GET /v1/spine/endpoint?actorId=session-target-1"))).toBe(true);
+  expect(requested).not.toContain("GET /v1/spine/head");
+  expect(requested.some((entry) => entry.startsWith("GET /v1/spine/conversation"))).toBe(false);
+  expect(requested.some((entry) => entry.startsWith("GET /v1/spine/actor"))).toBe(false);
 
   requested.length = 0;
   lines.length = 0;
   await runStatusCommand(context, ["inv-target-1"]);
   const invParsed = JSON.parse(lines.join("\n")) as { work: Array<{ id: string }> };
   expect(invParsed.work[0]?.id).toBe("flt-target-1");
-  expect(requested).toContain("GET /v1/invocation/inv-target-1");
-  expect(requested.some((entry) => entry.startsWith("GET /v1/flight?invocationId=inv-target-1"))).toBe(true);
-  expect(requested).not.toContain("GET /v1/head");
+  expect(requested).toContain("GET /v1/spine/invocation/inv-target-1");
+  expect(requested.some((entry) => entry.startsWith("GET /v1/spine/flight?invocationId=inv-target-1"))).toBe(true);
+  expect(requested).not.toContain("GET /v1/spine/head");
 
   requested.length = 0;
   const resolvedFlight = await resolveScoutWaitReference("https://broker.test", "flt-target-1");
@@ -307,7 +307,7 @@ test("single-handle status fails closed when a targeted Spine read returns 500",
   await expect(runStatusCommand(context, ["flt-target-500"]))
     .rejects
     .toThrow("Spine read failed");
-  expect(requested).toEqual(["GET /v1/flight/flt-target-500"]);
+  expect(requested).toEqual(["GET /v1/spine/flight/flt-target-500"]);
 });
 
 test("session handles preserve indirect targetSessionId resolution via full snapshot lookup", async () => {
@@ -318,13 +318,13 @@ test("session handles preserve indirect targetSessionId resolution via full snap
     const request = input instanceof Request ? input : new Request(input, init);
     const url = new URL(request.url);
     requested.push(`${request.method} ${url.pathname}`);
-    if (url.pathname === "/v1/head") {
+    if (url.pathname === "/v1/spine/head") {
       return Response.json({ seq: 10, nodeId: "node-1" });
     }
-    if (url.pathname === "/v1/node") {
+    if (url.pathname === "/v1/spine/nodes") {
       return Response.json({ id: "node-1", name: "local", capabilities: ["spine/1"] });
     }
-    if (url.pathname === "/v1/flight") {
+    if (url.pathname === "/v1/spine/flight") {
       return Response.json({
         items: [
           {
@@ -351,7 +351,7 @@ test("session handles preserve indirect targetSessionId resolution via full snap
         nextCursor: null,
       });
     }
-    if (url.pathname === "/v1/invocation") {
+    if (url.pathname === "/v1/spine/invocation") {
       return Response.json({
         items: [
           {
@@ -383,5 +383,5 @@ test("session handles preserve indirect targetSessionId resolution via full snap
     flightId: "flt-active-indirect",
     invocationId: "inv-active-indirect",
   });
-  expect(requested).toContain("GET /v1/head");
+  expect(requested).toContain("GET /v1/spine/head");
 });

@@ -249,17 +249,17 @@ function respondSpineSnapshot(
     new Response(JSON.stringify(body), { status, headers });
   const nodeId = String(localNode.id ?? "node-1");
   const nodesMap: Record<string, any> = { [nodeId]: localNode, ...(snapshot.nodes ?? {}) };
-  if (path === "/v1/head") {
+  if (path === "/v1/spine/head") {
     return spineJson({ nodeId, seq: 1, storeEpoch: "test:1" });
   }
-  if (path === "/v1/nodes") {
+  if (path === "/v1/spine/nodes") {
     return spineJson({ items: Object.values(nodesMap), hasMore: false });
   }
-  if (path.startsWith("/v1/node/")) {
-    const id = decodeURIComponent(path.slice("/v1/node/".length));
+  if (path.startsWith("/v1/spine/node/")) {
+    const id = decodeURIComponent(path.slice("/v1/spine/node/".length));
     return nodesMap[id] ? spineJson({ record: nodesMap[id] }) : spineJson({ error: "not_found" }, 404);
   }
-  if (path === "/v1/actor") {
+  if (path === "/v1/spine/actor") {
     const byId = new Map<string, any>();
     for (const actor of Object.values(snapshot.actors ?? {})) {
       if (actor && typeof actor === "object" && "id" in actor) byId.set(String((actor as any).id), actor);
@@ -271,34 +271,34 @@ function respondSpineSnapshot(
     }
     return spineJson({ items: [...byId.values()], hasMore: false });
   }
-  if (path === "/v1/endpoint") {
+  if (path === "/v1/spine/endpoint") {
     return spineJson({ items: Object.values(snapshot.endpoints ?? {}), hasMore: false });
   }
-  if (path === "/v1/conversation") {
+  if (path === "/v1/spine/conversation") {
     return spineJson({ items: Object.values(snapshot.conversations ?? {}), hasMore: false });
   }
-  if (path === "/v1/member") {
+  if (path === "/v1/spine/member") {
     const items = Object.values(snapshot.readCursors ?? {}).map((cursor: any) => ({
       ...cursor,
       readSeq: cursor.lastReadSeq,
     }));
     return spineJson({ items, hasMore: false });
   }
-  if (path === "/v1/message") {
+  if (path === "/v1/spine/message") {
     const convId = url.searchParams.get("conversationId");
     const items = Object.values(snapshot.messages ?? {}).filter(
       (msg: any) => !convId || msg.conversationId === convId,
     );
     return spineJson({ items, hasMore: false });
   }
-  if (path === "/v1/invocation") {
+  if (path === "/v1/spine/invocation") {
     const convId = url.searchParams.get("conversationId");
     const items = Object.values(snapshot.invocations ?? {}).filter(
       (inv: any) => !convId || inv.conversationId === convId,
     );
     return spineJson({ items, hasMore: false });
   }
-  if (path === "/v1/flight") {
+  if (path === "/v1/spine/flight") {
     const invId = url.searchParams.get("invocationId");
     const state = url.searchParams.get("state");
     const items = Object.values(snapshot.flights ?? {}).filter(
@@ -306,8 +306,8 @@ function respondSpineSnapshot(
     );
     return spineJson({ items, hasMore: false });
   }
-  if (path.startsWith("/v1/flight/")) {
-    const id = decodeURIComponent(path.slice("/v1/flight/".length));
+  if (path.startsWith("/v1/spine/flight/")) {
+    const id = decodeURIComponent(path.slice("/v1/spine/flight/".length));
     const found = (snapshot.flights ?? {})[id];
     return found ? spineJson({ record: found }) : spineJson({ error: "not_found" }, 404);
   }
@@ -344,7 +344,7 @@ describe("listScoutAgents", () => {
       const request = input instanceof Request ? input : new Request(input, init);
       const url = new URL(request.url);
       const path = url.pathname;
-      if (failHistory && path === "/v1/message") return jsonResponse({ error: "record_too_large" }, 422);
+      if (failHistory && path === "/v1/spine/message") return jsonResponse({ error: "record_too_large" }, 422);
       if (path === "/health") return jsonResponse({ ok: true, nodeId: mini.id });
       if (path === "/v1/node") return jsonResponse(mini);
       if (path === "/v1/aliases") return jsonResponse({ bindings: [] });
@@ -2449,18 +2449,18 @@ describe("waitForScoutFlight", () => {
     globalThis.fetch = (async (input: RequestInfo | URL) => {
       const url = new URL(input instanceof Request ? input.url : String(input));
       paths.push(url.pathname);
-      if (url.pathname === "/v1/flight/flight-1") {
+      if (url.pathname === "/v1/spine/flight/flight-1") {
         return jsonResponse({ record: flight });
       }
-      if (url.pathname === "/v1/flight") {
+      if (url.pathname === "/v1/spine/flight") {
         listCalls += 1;
         return jsonResponse({ items: [listCalls === 1 ? flight : { ...flight, state: "completed" }], hasMore: false });
       }
       return jsonResponse({ error: "not_found" }, 404);
     }) as typeof fetch;
     expect((await waitForScoutFlight("https://broker.test", "flight-1", { useStream: false, pollIntervalMs: 5 })).state).toBe("completed");
-    expect(paths).toContain("/v1/flight/flight-1");
-    expect(paths).toContain("/v1/flight");
+    expect(paths).toContain("/v1/spine/flight/flight-1");
+    expect(paths).toContain("/v1/spine/flight");
     expect(paths.some((p) => p.includes("/v1/snapshot"))).toBe(false);
   });
 
@@ -2517,7 +2517,7 @@ describe("waitForScoutFlight", () => {
     let requests = 0;
     globalThis.fetch = (async (input: RequestInfo | URL) => {
       const path = new URL(input instanceof Request ? input.url : String(input)).pathname;
-      expect(path).toBe("/v1/flight/flight-1");
+      expect(path).toBe("/v1/spine/flight/flight-1");
       requests++;
       controller.abort();
       return jsonResponse({ record: { id: "flight-1", invocationId: "inv-1", requesterId: "operator", targetAgentId: "worker", state: "running" } });
@@ -2539,8 +2539,8 @@ describe("waitForScoutFlight", () => {
     };
     globalThis.fetch = (async (input: RequestInfo | URL) => {
       const url = new URL(input instanceof Request ? input.url : String(input));
-      if (url.pathname === "/v1/flight/flight-1") return jsonResponse({ record: ackFlight });
-      if (url.pathname === "/v1/flight") return jsonResponse({ items: [ackFlight], hasMore: false });
+      if (url.pathname === "/v1/spine/flight/flight-1") return jsonResponse({ record: ackFlight });
+      if (url.pathname === "/v1/spine/flight") return jsonResponse({ items: [ackFlight], hasMore: false });
       return jsonResponse({ error: "not_found" }, 404);
     }) as unknown as typeof fetch;
 
@@ -2569,10 +2569,10 @@ describe("waitForScoutFlight", () => {
     globalThis.fetch = (async (input: RequestInfo | URL) => {
       const url = new URL(input instanceof Request ? input.url : String(input));
       paths.push(url.pathname);
-      if (url.pathname === "/v1/flight/flight-local") {
+      if (url.pathname === "/v1/spine/flight/flight-local") {
         return jsonResponse({ record: localFlight });
       }
-      if (url.pathname === "/v1/flight/flight-home") {
+      if (url.pathname === "/v1/spine/flight/flight-home") {
         return jsonResponse({
           record: {
             id: "flight-home",
@@ -2585,7 +2585,7 @@ describe("waitForScoutFlight", () => {
           },
         });
       }
-      if (url.pathname === "/v1/flight") {
+      if (url.pathname === "/v1/spine/flight") {
         listCalls += 1;
         return jsonResponse({
           items: [
@@ -2626,8 +2626,8 @@ describe("waitForScoutFlight", () => {
     expect(flight.invocationId).toBe("inv-task");
     expect(flight.state).toBe("completed");
     expect(flight.output).toBe("peer finished");
-    expect(paths).toContain("/v1/flight/flight-local");
-    expect(paths).toContain("/v1/flight");
+    expect(paths).toContain("/v1/spine/flight/flight-local");
+    expect(paths).toContain("/v1/spine/flight");
     expect(handoffs).toEqual([
       { fromFlightId: "flight-local", toFlightId: "flight-home", invocationId: "inv-task" },
     ]);
@@ -2658,10 +2658,10 @@ describe("waitForScoutFlight", () => {
     globalThis.fetch = (async (input: RequestInfo | URL) => {
       const url = new URL(input instanceof Request ? input.url : String(input));
       paths.push(url.pathname);
-      if (url.pathname === "/v1/flight/flight-placeholder") {
+      if (url.pathname === "/v1/spine/flight/flight-placeholder") {
         return jsonResponse({ record: placeholder });
       }
-      if (url.pathname === "/v1/flight") {
+      if (url.pathname === "/v1/spine/flight") {
         return jsonResponse({ items: [placeholder, authority], hasMore: false });
       }
       return jsonResponse({ error: "not_found" }, 404);
@@ -2674,7 +2674,7 @@ describe("waitForScoutFlight", () => {
 
     expect(flight.id).toBe("flight-authority");
     expect(flight.state).toBe("completed");
-    expect(paths).toEqual(["/v1/flight/flight-placeholder", "/v1/flight"]);
+    expect(paths).toEqual(["/v1/spine/flight/flight-placeholder", "/v1/spine/flight"]);
   });
 
   test("exactFlight mode stays on exact flight reads instead of following invocation handoffs", async () => {
@@ -2685,7 +2685,7 @@ describe("waitForScoutFlight", () => {
       const path = new URL(input instanceof Request ? input.url : String(input)).pathname;
       paths.push(path);
       polls += 1;
-      expect(path).toBe("/v1/flight/flight-exact");
+      expect(path).toBe("/v1/spine/flight/flight-exact");
       return jsonResponse({
         record: {
           id: "flight-exact",
@@ -2707,7 +2707,7 @@ describe("waitForScoutFlight", () => {
     });
 
     expect(flight.id).toBe("flight-exact");
-    expect(paths).toEqual(["/v1/flight/flight-exact", "/v1/flight/flight-exact"]);
+    expect(paths).toEqual(["/v1/spine/flight/flight-exact", "/v1/spine/flight/flight-exact"]);
   });
 
   test("preserves handed-off flight state on typed timeout and terminal failure errors", async () => {
@@ -2731,10 +2731,10 @@ describe("waitForScoutFlight", () => {
     };
     globalThis.fetch = (async (input: RequestInfo | URL) => {
       const path = new URL(input instanceof Request ? input.url : String(input)).pathname;
-      if (path === "/v1/flight/flight-local") {
+      if (path === "/v1/spine/flight/flight-local") {
         return jsonResponse({ record: localFlight });
       }
-      if (path === "/v1/flight") {
+      if (path === "/v1/spine/flight") {
         return jsonResponse({ items: [localFlight, failedFlight], hasMore: false });
       }
       return jsonResponse({ error: "not_found" }, 404);
@@ -2773,8 +2773,8 @@ describe("waitForScoutFlight", () => {
     };
     globalThis.fetch = (async (input: RequestInfo | URL) => {
       const path = new URL(input instanceof Request ? input.url : String(input)).pathname;
-      if (path === "/v1/flight/flight-queued") return jsonResponse({ record: queuedFlight });
-      if (path === "/v1/flight") return jsonResponse({ items: [queuedFlight], hasMore: false });
+      if (path === "/v1/spine/flight/flight-queued") return jsonResponse({ record: queuedFlight });
+      if (path === "/v1/spine/flight") return jsonResponse({ items: [queuedFlight], hasMore: false });
       return jsonResponse({ error: "not_found" }, 404);
     }) as unknown as typeof fetch;
 
@@ -3792,9 +3792,9 @@ describe("sendScoutMessage", () => {
     });
     expect(requests).toEqual([
       // Spine identity scope for sender resolution — never /v1/snapshot.
-      "GET /v1/head",
-      "GET /v1/nodes",
-      "GET /v1/actor",
+      "GET /v1/spine/head",
+      "GET /v1/spine/nodes",
+      "GET /v1/spine/actor",
       "POST /v1/actors",
       "POST /v1/deliver",
     ]);
@@ -4541,7 +4541,7 @@ describe("loadScoutBrokerContextResult", () => {
       const request = input instanceof Request ? input : new Request(input, init);
       const url = new URL(request.url);
       requested.push(`${request.method} ${url.pathname}`);
-      if (url.pathname === "/v1/head") {
+      if (url.pathname === "/v1/spine/head") {
         return jsonResponse({ error: "spine exploded" }, 500);
       }
       return jsonResponse({ error: "not found" }, 404);
@@ -4554,19 +4554,19 @@ describe("loadScoutBrokerContextResult", () => {
       expect(result.reason).toBe("snapshot_read_failed");
       expect(result.detail).toContain("spine exploded");
     }
-    expect(requested).toContain("GET /v1/head");
+    expect(requested).toContain("GET /v1/spine/head");
     expect(requested).not.toContain("GET /v1/snapshot");
   });
 
-  test("reports snapshot_read_failed when /v1/nodes errors while /v1/head succeeds", async () => {
+  test("reports snapshot_read_failed when /v1/spine/nodes errors while /v1/spine/head succeeds", async () => {
     useIsolatedOpenScoutHome();
     globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       const request = input instanceof Request ? input : new Request(input, init);
       const url = new URL(request.url);
-      if (url.pathname === "/v1/head") {
+      if (url.pathname === "/v1/spine/head") {
         return jsonResponse({ nodeId: "node-1", seq: 1, storeEpoch: "test:1" });
       }
-      if (url.pathname === "/v1/nodes") {
+      if (url.pathname === "/v1/spine/nodes") {
         return jsonResponse({ error: "node exploded" }, 502);
       }
       return jsonResponse({ items: [], hasMore: false });
@@ -4848,7 +4848,7 @@ describe("loadScoutBrokerContextResult", () => {
     });
 
     expect(result.usedBroker).toBe(true);
-    expect(requested).toContain("GET /v1/head");
+    expect(requested).toContain("GET /v1/spine/head");
     expect(requested).not.toContain("GET /v1/snapshot?scope=identity");
     // The registered actor row satisfied sender resolution — no synthesized
     // upsert replaced its labels/metadata.
@@ -4862,7 +4862,7 @@ describe("scoutAskHandler preflight diagnostics", () => {
     globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       const request = input instanceof Request ? input : new Request(input, init);
       const url = new URL(request.url);
-      if (url.pathname === "/v1/head") {
+      if (url.pathname === "/v1/spine/head") {
         return jsonResponse({ error: "spine exploded" }, 500);
       }
       return jsonResponse({ error: "not found" }, 404);

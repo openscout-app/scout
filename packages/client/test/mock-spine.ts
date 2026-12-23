@@ -170,7 +170,7 @@ export function createMockSpineServer(opts?: {
 
   const handleRequest = async (req: Request): Promise<Response> => {
     const url = new URL(req.url);
-    const path = url.pathname;
+    const path = url.pathname.replace("/v1/spine/", "/v1/");
 
     if (slowDelayMs > 0 && url.searchParams.get("slow") === "1") {
       await new Promise((r) => setTimeout(r, slowDelayMs));

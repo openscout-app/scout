@@ -100,7 +100,7 @@ export function resolveMountedSpinePath(
     candidate = clean;
   }
 
-  if (!candidate || !isSpineRoutePath(candidate)) {
+  if (!candidate || !isSpineRoutePath(candidate, clean.startsWith("/v1/spine/"))) {
     return null;
   }
   return { kind: "spine", rewrittenPath: candidate };
@@ -306,7 +306,9 @@ export async function createSpineDaemonBridge(
         return true;
       }
 
-      const rewrittenUrl = `${match.rewrittenPath}${parsedUrl.search}`;
+      const rewrittenUrl = cleanPath.startsWith("/v1/spine/")
+        ? rawUrl
+        : `${match.rewrittenPath}${parsedUrl.search}`;
       return kernel.handleNodeRequest(withRewrittenRequestUrl(req, rewrittenUrl), res);
     };
 

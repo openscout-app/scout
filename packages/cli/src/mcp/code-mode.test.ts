@@ -1448,13 +1448,13 @@ describe("providers and query MCP tools", () => {
         const url = new URL(req.url);
         seen.push(`${url.pathname}${url.search}`);
         const head = { nodeId, storeId: "store", storeEpoch: 1, seq: 1, minSeq: 0, schemaVersion: 1 };
-        if (url.pathname === "/v1/head") return Response.json(head);
+        if (url.pathname === "/v1/spine/head") return Response.json(head);
         const page = (item: unknown) => Response.json({ items: [item], hasMore: false, nextCursor: null, head });
-        if (url.pathname === "/v1/nodes") return page({ id: nodeId, name: nodeId, hostName: nodeId });
-        if (url.pathname === "/v1/actor") return page({
+        if (url.pathname === "/v1/spine/nodes") return page({ id: nodeId, name: nodeId, hostName: nodeId });
+        if (url.pathname === "/v1/spine/actor") return page({
           id: agentId, kind: "agent", displayName: `Agent ${agentId}`, handle: agentId, authorityNodeId: nodeId,
         });
-        if (url.pathname === "/v1/endpoint") return page({
+        if (url.pathname === "/v1/spine/endpoint") return page({
           id: `ep-${agentId}`, actorId: agentId, nodeId, harness: "codex", state: "idle",
         });
         if (url.pathname === "/v1/roster") {
@@ -1493,7 +1493,7 @@ describe("providers and query MCP tools", () => {
       expect(results.some((entry) => entry.agentId === "agent-a")).toBe(false);
       // Zero requests leaked to process-default broker A.
       expect(seenA).toEqual([]);
-      expect(seenB.filter(path => path.startsWith("/v1/actor"))).toHaveLength(1);
+      expect(seenB.filter(path => path.startsWith("/v1/spine/actor"))).toHaveLength(1);
       expect(seenB.some(path => /^\/v1\/(snapshot|message|flight|invocation)/.test(path))).toBe(false);
       expect(seenB.filter((path) => path.startsWith("/v1/roster")).length).toBeLessThanOrEqual(1);
     } finally {
@@ -2544,8 +2544,8 @@ describe("providers and query MCP tools", () => {
           if (u.pathname === "/v1/node") {
             return Response.json({ id: "node-slow", meshId: "mesh-slow", name: "slow", hostName: "slow", brokerUrl: "", capabilities: ["broker"], registeredAt: NOW, lastSeenAt: NOW });
           }
-          if (u.pathname === "/v1/head") return Response.json({ nodeId: "node-slow", seq: 1, storeEpoch: "test:1" });
-          if (["/v1/actor", "/v1/endpoint", "/v1/flight", "/v1/conversation", "/v1/invocation", "/v1/nodes"].includes(u.pathname)) {
+          if (u.pathname === "/v1/spine/head") return Response.json({ nodeId: "node-slow", seq: 1, storeEpoch: "test:1" });
+          if (["/v1/spine/actor", "/v1/spine/endpoint", "/v1/spine/flight", "/v1/spine/conversation", "/v1/spine/invocation", "/v1/spine/nodes"].includes(u.pathname)) {
             return Response.json({ items: [], hasMore: false });
           }
           if (u.pathname === "/v1/messages") return Response.json([]);

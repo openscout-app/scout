@@ -30,15 +30,15 @@ function serverFor(id) {
     if (url.pathname === "/v1/mesh/nodes") body = nodes;
     if (url.pathname === "/v1/mesh/node-state" && !url.search) body = state(nodes[id]); // old broker: no query params
     if (url.pathname === "/v1/aliases") body = { bindings: [] };
-    if (url.pathname === "/v1/head") body = { nodeId: id, seq: 1, storeEpoch: "test:1" };
-    if (url.pathname === "/v1/nodes") body = { items: Object.values(nodes), hasMore: false };
-    if (url.pathname === "/v1/actor") body = {
+    if (url.pathname === "/v1/spine/head") body = { nodeId: id, seq: 1, storeEpoch: "test:1" };
+    if (url.pathname === "/v1/spine/nodes") body = { items: Object.values(nodes), hasMore: false };
+    if (url.pathname === "/v1/spine/actor") body = {
       items: Object.values(nodes).map(node => ({
         kind: "agent", id: `agent-${node.id}`, homeNodeId: node.id, metadata: { projectRoot: "/repo" },
       })),
       hasMore: false,
     };
-    if (url.pathname === "/v1/endpoint") body = { items: [], hasMore: false };
+    if (url.pathname === "/v1/spine/endpoint") body = { items: [], hasMore: false };
     response.writeHead(body ? 200 : 404, { "Content-Type": "application/json" });
     response.end(JSON.stringify(body ?? { error: "unsupported" }));
   });

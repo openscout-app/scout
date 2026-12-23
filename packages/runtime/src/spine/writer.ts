@@ -23,7 +23,7 @@ import {
   assertCanonicalIdemPrefix,
   memberCompositeId,
   parseDeterministicShadowIdem,
-  SPINE_COLLECTIONS,
+  SPINE_V1_COLLECTIONS,
   SPINE_DEFAULT_PREVIEW_CHARS,
   SPINE_INLINE_BODY_LIMIT_BYTES,
   SpineError,
@@ -190,7 +190,7 @@ export function buildSpineWriterAuditQueries(): SpineAuditQueryEntry[] {
     { name: "writer.rev_member", sql: SPINE_REV_MEMBER_SQL, params: ["conv_probe", "actor_probe"] },
     { name: "writer.rev_log", sql: SPINE_REV_LOG_SQL, params: ["node", "node_probe"] },
   ];
-  for (const coll of SPINE_COLLECTIONS) {
+  for (const coll of SPINE_V1_COLLECTIONS) {
     if (coll !== "member") {
       entries.push({ name: `writer.rev.${coll}`, sql: spineRevByIdSql(coll), params: ["id_probe"] });
     }
@@ -967,6 +967,23 @@ export class SpineWriter {
 
     if (highestNewSeq !== null) this.notifyHead(highestNewSeq);
     return results;
+  }
+
+  /** Internal preview primitive; deliberately not a broker command. */
+  setWorkEdge(source: string, kind: "needs" | "feedsBackTo", target: string, present: boolean): void {
+    const seq = this.inImmediateTx(() => {
+      const sql = present
+        ? "INSERT INTO work_edge VALUES (?1,?2,?3) ON CONFLICT DO NOTHING RETURNING source_id"
+        : "DELETE FROM work_edge WHERE source_id=?1 AND kind=?2 AND target_id=?3 RETURNING source_id";
+      if (!this.db.query(sql).get(source, kind, target)) return null;
+      const now = Date.now();
+      const row = this.db.query<{ rev: number }>(`UPDATE work SET rev=rev+1, updated_at=?2,
+        data_json=json_set(data_json,'$.updatedAt',?2) WHERE id=?1 RETURNING rev`).get(source, now);
+      if (!row) throw new Error("Missing work edge source");
+      this.db.query(SPINE_INSERT_LOG_CMD_SQL).run(now, "work", source, row.rev, "put", null);
+      return this.db.query<{ seq: number }>(SPINE_LAST_INSERT_ROWID_SQL).get()!.seq;
+    });
+    if (seq !== null) this.notifyHead(seq);
   }
 
   gcExpiredEndpoints(now: number = Date.now(), limit = 500): SpineEndpointGcResult {

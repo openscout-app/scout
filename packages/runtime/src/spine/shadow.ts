@@ -1730,6 +1730,8 @@ export function createEmptyLegacyReplayState(): {
       grant: new Set(),
       show: new Set(),
       quota_observation: new Set(),
+      work: new Set(),
+      work_event: new Set(),
     },
   };
 }

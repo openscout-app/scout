@@ -505,10 +505,10 @@ describe("mesh enrollment over self-signed HTTPS and host resolution", () => {
         if (url.pathname === "/v1/node") {
           return jsonResponse(200, { card: localCard, gateMode: "verify-enforce" });
         }
-        if (url.pathname === "/v1/head") {
+        if (url.pathname === "/v1/spine/head") {
           return jsonResponse(200, { nodeId: "local-box-openscout", seq: 1, storeEpoch: "s:1" });
         }
-        if (url.pathname === "/v1/nodes") {
+        if (url.pathname === "/v1/spine/nodes") {
           return jsonResponse(200, {
             items: [
               { id: "local-box-openscout", name: "local-box", hostName: "local-box.local" },
@@ -522,7 +522,7 @@ describe("mesh enrollment over self-signed HTTPS and host resolution", () => {
             hasMore: false,
           });
         }
-        if (url.pathname === "/v1/actor" || url.pathname === "/v1/endpoint") {
+        if (url.pathname === "/v1/spine/actor" || url.pathname === "/v1/spine/endpoint") {
           return jsonResponse(200, { items: [], hasMore: false });
         }
         if (url.pathname === "/v1/trust/grant") {
@@ -604,13 +604,13 @@ describe("mesh enrollment over self-signed HTTPS and host resolution", () => {
     };
     const nodesFetch = (async (input: unknown) => {
       const url = new URL(String(input));
-      if (url.pathname === "/v1/head") {
+      if (url.pathname === "/v1/spine/head") {
         return jsonResponse(200, { nodeId: "self-node", seq: 1, storeEpoch: "s:1" });
       }
-      if (url.pathname === "/v1/nodes") {
+      if (url.pathname === "/v1/spine/nodes") {
         return jsonResponse(200, { items: Object.values(discoveredNodes), hasMore: false });
       }
-      if (url.pathname === "/v1/actor" || url.pathname === "/v1/endpoint") {
+      if (url.pathname === "/v1/spine/actor" || url.pathname === "/v1/spine/endpoint") {
         return jsonResponse(200, { items: [], hasMore: false });
       }
       return jsonResponse(404, { error: "not_found" });

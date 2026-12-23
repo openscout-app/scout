@@ -1,7 +1,7 @@
 export type SpineCollection =
   | "node" | "nodes" | "actor" | "endpoint" | "conversation" | "member" | "message"
   | "invocation" | "flight" | "delivery" | "decision" | "grant" | "show"
-  | "quota_observation" | (string & {});
+  | "work" | "work_event" | "quota_observation" | (string & {});
 
 export interface SpineMeta { seq: number | null; store: string | null; }
 export interface SpineHead { nodeId: string; storeId: string; storeEpoch: string; seq: number; minSeq: number; schema: number | string; }

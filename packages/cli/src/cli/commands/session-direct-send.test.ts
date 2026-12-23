@@ -23,9 +23,9 @@ function startBroker(): { url: string; requests: string[] } {
     fetch(request) {
       const url = new URL(request.url);
       requests.push(`${url.pathname}${url.search}`);
-      if (url.pathname === "/v1/head") return Response.json({ nodeId, seq: 1, storeEpoch: "test:1" });
-      if (url.pathname === "/v1/endpoint") return Response.json({ items: [endpoint], hasMore: false });
-      if (url.pathname === "/v1/flight" && url.searchParams.has("state")) return Response.json({ items: [], hasMore: false });
+      if (url.pathname === "/v1/spine/head") return Response.json({ nodeId, seq: 1, storeEpoch: "test:1" });
+      if (url.pathname === "/v1/spine/endpoint") return Response.json({ items: [endpoint], hasMore: false });
+      if (url.pathname === "/v1/spine/flight" && url.searchParams.has("state")) return Response.json({ items: [], hasMore: false });
       return Response.json({ error: "unexpected read" }, { status: 500 });
     },
   });
@@ -53,8 +53,8 @@ test("direct input reads endpoints and active flights, never the full snapshot",
   expect(result).toMatchObject({ ok: true, via: "tmux" });
   expect(prompts).toEqual(["%17"]);
   const reads = broker.requests.map(path => new URL(path, broker.url));
-  expect(reads.map(url => url.pathname).sort()).toEqual(["/v1/endpoint", ...Array(4).fill("/v1/flight"), "/v1/head"]);
-  expect(reads.filter(url => url.pathname === "/v1/flight").map(url => url.searchParams.get("state")).sort())
+  expect(reads.map(url => url.pathname).sort()).toEqual(["/v1/spine/endpoint", ...Array(4).fill("/v1/spine/flight"), "/v1/spine/head"]);
+  expect(reads.filter(url => url.pathname === "/v1/spine/flight").map(url => url.searchParams.get("state")).sort())
     .toEqual(["queued", "running", "waiting", "waking"]);
 });
 
