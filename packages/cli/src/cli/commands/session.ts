@@ -1,4 +1,4 @@
-import { currentSessionReturnAddress, stampSessionReturnAddress } from "../../mcp/session-return-address.ts";
+import { currentSessionReturnAddress, stampSessionReturnAddress } from "../../lib/session-return-address.ts";
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, openSync, readFileSync, readdirSync } from "node:fs";

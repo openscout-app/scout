@@ -5,7 +5,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
 import { forgetMissingManagedInstall } from "@openscout/runtime/managed-installs";
 import { resolveScoutHome } from "@openscout/runtime/config";
-import { argvZeroIs, bootoutLaunchdJob, kickstartLaunchdJob } from "../../cli/app-lifecycle.ts";
+import { argvZeroIs, bootoutLaunchdJob, kickstartLaunchdJob } from "./app-lifecycle.ts";
 import {
   RETIRED_SCOUT_BUNDLE_IDS, RETIRED_SCOUT_MENU_BUNDLE_ID, RETIRED_SCOUT_MENU_HELPER_RELATIVE, SCOUT_COMPUTER_LAUNCHD_LABEL,
   isRetiredScoutLaunchdLabel, scoutAppUninstallCandidates, scoutDesktopHelperPaths, SCOUT_COMPUTER_BUNDLE_ID, SCOUT_DESKTOP_BUNDLE_ID,

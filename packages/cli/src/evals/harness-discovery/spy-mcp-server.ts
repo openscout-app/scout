@@ -26,7 +26,7 @@ import {
   ListToolsRequestSchema,
   type Tool,
 } from "@modelcontextprotocol/sdk/types.js";
-import portableCoreTools from "../../../../mesh-extension/src/core-tools.json";
+import { SCOUT_MCP_CORE_TOOL_NAMES } from "@openscout/protocol";
 import {
   buildScoutMcpInstructions,
   createScoutMcpServer,
@@ -145,7 +145,7 @@ export async function loadRealScoutMcpSurface(options: {
       return rest;
     });
 
-    const portableCoreToolNames = (portableCoreTools as readonly { name: string }[]).map((tool) => tool.name);
+    const portableCoreToolNames = [...SCOUT_MCP_CORE_TOOL_NAMES];
 
     return {
       instructions: harvestedInstructions,

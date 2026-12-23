@@ -148,7 +148,7 @@ describe("scout providers advise and watch CLI", () => {
     expect(listRun.texts[0]).toContain(regValue.watch.watch.id);
     expect(listRun.texts[0]).toContain("Switch to final summary");
 
-    const { executeProvidersAction } = await import("../../mcp/providers-service.ts");
+    const { executeProvidersAction } = await import("../../lib/core/providers/providers-service.ts");
     const { readProviderUsage } = await import("./providers.ts");
     const observation = {
       env: {}, now: NOW, watchStorePath, identity: deps.executionIdentity,

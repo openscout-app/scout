@@ -18,6 +18,7 @@ import { brotliCompressSync, constants as zlibConstants } from "node:zlib";
 import { spawnSync } from "node:child_process";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { computeCoreToolCatalogDigest } from "@openscout/protocol";
 import { stageExtensionChannel } from "../../runtime/scripts/stage-extension-channel.mjs";
 import { stageScoutd } from "./stage-scoutd.mjs";
 import { checkBundleClosures } from "./check-bundle-closures.mjs";
@@ -50,22 +51,6 @@ const pairingRuntimeControllerOutput = resolve(outputDirectory, "pairing-runtime
 const runtimeOutputDirectory = resolve(outputDirectory, "runtime");
 const buildManifestOutput = resolve(outputDirectory, "build-manifest.json");
 const hostManifestOutput = resolve(outputDirectory, "host-manifest.json");
-
-function computeCoreToolCatalogDigestFromSource() {
-  const source = readFileSync(resolve(repoRoot, "packages", "protocol", "src", "mcp-core-tools.ts"), "utf8");
-  const entries = [];
-  for (const match of source.matchAll(
-    /\{\s*name:\s*"([^"]+)"[^}]*access:\s*"(read|write)"[^}]*summary:\s*"((?:[^"\\]|\\.)*)"\s*\}/g,
-  )) {
-    const summary = JSON.parse(`"${match[3]}"`);
-    entries.push({ name: match[1], line: `${match[1]}|${match[2]}|${summary}` });
-  }
-  if (entries.length === 0) {
-    throw new Error("Could not extract SCOUT_MCP_CORE_TOOL_CATALOG entries for host-manifest.json");
-  }
-  entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
-  return createHash("sha256").update(entries.map((entry) => entry.line).join("\n")).digest("hex").slice(0, 16);
-}
 
 function gitOutput(args) {
   const result = spawnSync("git", ["-C", repoRoot, ...args], {
@@ -620,7 +605,7 @@ const hostManifest = {
   schema: "scout.host.manifest/v1",
   cliVersion: buildManifest.version ?? "0.0.0",
   commit: buildManifest.commit,
-  coreToolCatalogDigest: computeCoreToolCatalogDigestFromSource(),
+  coreToolCatalogDigest: computeCoreToolCatalogDigest(),
   bundledExtensions,
 };
 writeFileSync(hostManifestOutput, `${JSON.stringify(hostManifest, null, 2)}\n`);

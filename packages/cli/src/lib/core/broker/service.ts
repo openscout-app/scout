@@ -39,7 +39,7 @@ import type {
   WorkTaskCheckpointResponse,
 } from "@openscout/protocol";
 import { WatchFrameAccumulator, WatchReferenceCache } from "./watch-retention.ts";
-import { assertLocalAttachmentBroker, postOperatorAttachment } from "../../../cli/notify-attachment-runtime.ts";
+import { assertLocalAttachmentBroker, postOperatorAttachment } from "./notify-attachment-runtime.ts";
 import { setTimeout as delay } from "node:timers/promises";
 import { resolveScoutMachines } from "../mesh/machine-selector.ts";
 import type {

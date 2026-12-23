@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 import { findScoutExtension, scoutExtensionDigest } from "@openscout/runtime/extensions";
 
 import { mutateScoutExtension, type ScoutExtensionInstallReceipt } from "../../cli/extension-install.ts";
-import { resolveCliVersionInfo } from "../../cli/version.ts";
+import { resolveCliVersionInfo } from "../shared/version.ts";
 
 export type BundledExtensionReconcileStatus =
   | "current"

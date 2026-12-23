@@ -27,7 +27,7 @@ import {
   type ScoutBrokerSnapshot,
   type ScoutBrokerSnapshotResult,
 } from "../../lib/core/broker/service.ts";
-import { currentSessionReturnAddress } from "../../mcp/session-return-address.ts";
+import { currentSessionReturnAddress } from "../../lib/session-return-address.ts";
 import type { ScoutCommandContext } from "../context.ts";
 import { defaultScoutContextDirectory } from "../context.ts";
 import { ScoutCliError } from "../errors.ts";
