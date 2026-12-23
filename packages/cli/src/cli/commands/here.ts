@@ -3,6 +3,8 @@ import { writeFile } from "node:fs/promises";
 import { basename, resolve } from "node:path";
 
 import type { ObservedSessionRadar, ObservedSessionRadarRow } from "@openscout/protocol";
+import { requestScoutBrokerJson } from "@openscout/runtime/client";
+import { resolveBrokerRequestSocketPath } from "../../lib/core/broker/request.ts";
 import {
   detectCodingAgentHost,
   detectRexBlockHarness,
@@ -311,18 +313,17 @@ async function defaultReadTmuxPane(pane: string): Promise<{ tty: string; session
 }
 
 async function defaultReadRadar(brokerUrl: string): Promise<ObservedSessionRadar | null> {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 2_000);
   try {
-    const response = await fetch(`${brokerUrl.replace(/\/+$/u, "")}/v1/observed-sessions/radar?all=true&limit=100`, {
-      signal: controller.signal,
-    });
-    if (!response.ok) return null;
-    return await response.json() as ObservedSessionRadar;
+    return await requestScoutBrokerJson<ObservedSessionRadar>(
+      brokerUrl,
+      "/v1/observed-sessions/radar?all=true&limit=100",
+      {
+        socketPath: resolveBrokerRequestSocketPath(brokerUrl),
+        signal: AbortSignal.timeout(2_000),
+      },
+    );
   } catch {
     return null;
-  } finally {
-    clearTimeout(timer);
   }
 }
 

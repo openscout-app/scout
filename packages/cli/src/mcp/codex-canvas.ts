@@ -30,6 +30,7 @@ export function registerCodexCanvas(
     const initialPreview = path
       ? readSafeArtifactPreview(resolve(root, path), 48000, {
         allowedRoots: root === "/" || (resolvedHome && root === resolve(resolvedHome)) ? [] : [root],
+        homeDir: resolvedHome,
       })
       : { ok: true, path: "", name, ext: format === "arc" ? ".json" : ".txt", kind: "text",
           mime: "text/plain", size: Buffer.byteLength(content!), content };

@@ -42,7 +42,7 @@ export function registerExternalSessionTools(ctx: McpServerContext): void {
       annotations: { readOnlyHint: operation === "get" || operation === "poll", idempotentHint: true, destructiveHint: false, openWorldHint: operation === "attach" },
     }, async (input) => {
       const ownerId = await resolveMcpSenderId(ctx.deps, undefined, ctx.call().defaultCurrentDirectory, ctx.call().env);
-      const result = await ctx.aliasBrokerRequest(`/v1/external-sessions/${operation}`, { method: "POST", body: JSON.stringify({ ...input, ownerId }) });
+      const result = await ctx.brokerRequest(`/v1/external-sessions/${operation}`, { method: "POST", body: JSON.stringify({ ...input, ownerId }) });
       return { content: [{ type: "text" as const, text: JSON.stringify(result) }] };
     });
   }

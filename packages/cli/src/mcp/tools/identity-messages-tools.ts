@@ -605,14 +605,14 @@ export function registerIdentityAndMessageTools(ctx: McpServerContext): void {
       if (points?.length) {
         await assertBrokerNodeCapability({
           baseUrl: ctx.deps.resolveBrokerUrl(),
-          readNode: () => ctx.aliasBrokerRequest<{ id?: string; nodeId?: string; capabilities?: string[] }>("/v1/node"),
+          readNode: () => ctx.brokerRequest<{ id?: string; nodeId?: string; capabilities?: string[] }>("/v1/node"),
           capability: REPLY_POINTS_CAPABILITY,
           actionLabel: "replying",
           missingMessage: `Broker does not advertise ${REPLY_POINTS_CAPABILITY}; send the reply without points or upgrade the runtime`,
         });
       }
       const ownerId = await resolveMcpSenderId(ctx.deps, undefined, ctx.call().defaultCurrentDirectory, ctx.call().env);
-      const result = await ctx.aliasBrokerRequest("/v1/external-sessions/reply", {
+      const result = await ctx.brokerRequest("/v1/external-sessions/reply", {
         method: "POST", body: JSON.stringify({ ownerId, sessionId, deliveryId, replyToken, body, ref, ...(points ? { points } : {}),
           requestId: requestId ?? `external-${createHash("sha256").update(JSON.stringify([deliveryId, progress ? ["progress", body] : ["final"]])).digest("hex")}`, progress, failed,
           ...(image ? { image: await readTaskImage(resolve(ctx.call().currentDirectory(), image)) } : {}),

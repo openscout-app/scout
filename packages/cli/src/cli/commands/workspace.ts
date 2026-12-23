@@ -20,6 +20,7 @@ import {
 } from "@openscout/runtime";
 import type { ScoutCommandContext } from "../context.ts";
 import { ScoutCliError } from "../errors.ts";
+import { requestBrokerJson } from "../../lib/core/broker/request.ts";
 import { resolveScoutBrokerUrl } from "../../lib/core/broker/url.ts";
 
 const WORKSPACE_USAGE = `Usage:
@@ -64,14 +65,11 @@ export interface WorkspaceCliDeps {
 }
 
 async function defaultFetchWorkspaceJson<T>(path: string, init?: RequestInit): Promise<T> {
-  const response = await fetch(new URL(path, resolveScoutBrokerUrl()), init);
-  const payload = await response.json().catch(() => ({})) as T & { error?: string; detail?: string };
-  if (!response.ok) {
-    throw new ScoutCliError(
-      payload.detail ? `${payload.error}: ${payload.detail}` : payload.error || `workspace request failed (${response.status})`,
-    );
-  }
-  return payload;
+  return requestBrokerJson<T>(resolveScoutBrokerUrl(), path, init, {
+    fallbackPrefix: "workspace request failed",
+    errorFormat: "error-with-detail",
+    errorClass: "cli",
+  });
 }
 
 async function resolveVersionForSuggestion(

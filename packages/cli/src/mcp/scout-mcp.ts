@@ -8,7 +8,9 @@ import { DEFINED_OPERATIONS } from "@openscout/runtime/operations";
 import { createScoutComputerClient, createScoutWindowManager } from "@openscout/runtime";
 
 import { chatListeningRequest } from "../lib/core/chat-listening.ts";
+import { createBrokerJsonRequest } from "../lib/core/broker/request.ts";
 import { cancelScoutFlight, readScoutBoard, resolveScoutBrokerUrl } from "../lib/core/broker/service.ts";
+import { resolveExplicitSessionId } from "../lib/session-env.ts";
 import { routeContextDependencies } from "../lib/core/mesh/route-context.ts";
 import { MCP_FEEDBACK_GUIDE } from "../lib/shared/issue-feedback.ts";
 import { SCOUT_APP_VERSION } from "../lib/shared/product.ts";
@@ -206,22 +208,18 @@ export function createScoutMcpServer(options: {
     env,
   });
 
-  const aliasBrokerRequest = async <T>(path: string, init?: RequestInit): Promise<T> => {
-    const response = await fetch(new URL(path, deps.resolveBrokerUrl()), {
-      ...init,
-      headers: { "content-type": "application/json", ...(init?.headers ?? {}) },
-    });
-    const payload = await response.json().catch(() => ({})) as T & { error?: string; detail?: string };
-    if (!response.ok) throw new Error(payload.detail ?? payload.error ?? `broker returned HTTP ${response.status}`);
-    return payload;
-  };
+  const brokerRequest = createBrokerJsonRequest({
+    resolveBrokerUrl: () => deps.resolveBrokerUrl(),
+    env,
+    errorClass: "error",
+  });
 
-  registerOperatorHubTools(server, aliasBrokerRequest);
-  registerIntegrationTools(server, aliasBrokerRequest, {
+  registerOperatorHubTools(server, brokerRequest);
+  registerIntegrationTools(server, brokerRequest, {
     env,
     get defaultCurrentDirectory() { return options.defaultCurrentDirectory; },
   });
-  registerDiffTools(server, aliasBrokerRequest);
+  registerDiffTools(server, brokerRequest);
   registerBrowserTools(server);
   const computerClient = createScoutComputerClient();
   const windowManager = createScoutWindowManager();
@@ -238,10 +236,7 @@ export function createScoutMcpServer(options: {
   };
 
   const aliasToolCaller = async (senderId: string | undefined, currentDirectory: string): Promise<McpAliasCaller> => {
-    const callerSessionId = env.OPENSCOUT_SESSION_ID?.trim()
-      || env.CODEX_THREAD_ID?.trim()
-      || env.CLAUDE_CODE_SESSION_ID?.trim()
-      || env.ANTIGRAVITY_CONVERSATION_ID?.trim();
+    const callerSessionId = resolveExplicitSessionId(env);
     return {
       actorId: await resolveMcpSenderId(deps, senderId, currentDirectory, env),
       currentDirectory,
@@ -280,16 +275,16 @@ export function createScoutMcpServer(options: {
     configuredWebPort,
     registerTool: server.registerTool,
     call,
-    aliasBrokerRequest,
+    brokerRequest,
     aliasToolCaller,
     boardReadDeps,
   };
 
   registerScoutMcpAppSurfaces(ctx, { computerClient, windowManager });
 
-  registerSessionRenameTools(server, aliasBrokerRequest, env);
+  registerSessionRenameTools(server, brokerRequest, env);
   registerChatListeningTools(server, (operation, body) => chatListeningRequest({ env }, operation, body));
-  registerOperationTools(server, DEFINED_OPERATIONS, aliasBrokerRequest, {
+  registerOperationTools(server, DEFINED_OPERATIONS, brokerRequest, {
     // Room writes send this session's agent id, as every other MCP write does;
     // a named sender is kept, and an operator claim becomes the session's id.
     enrichInput: async (op, input) => {

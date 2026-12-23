@@ -71,8 +71,8 @@ export function defaultScoutMcpDependencies(
     loadMessages: (input) => loadScoutMessages(input),
     readBrokerFeed: (input) => readScoutBrokerFeed(input),
     readTailEvents: (input) => readScoutTailEvents(input),
-    searchAgents: searchScoutAgentsForMcp,
-    resolveAgent: resolveScoutAgentForMcp,
+    searchAgents: (input) => searchScoutAgentsForMcp({ ...input, env: input.env ?? env }),
+    resolveAgent: (input) => resolveScoutAgentForMcp({ ...input, env }),
     createAgentCard: ({
       projectPath,
       agentName,

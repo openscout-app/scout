@@ -3689,7 +3689,7 @@ test("show MCP is discoverable and sends local path, caption and resolved caller
       requests.push({ path: new URL(String(input)).pathname, body: JSON.parse(String(init?.body)) });
       return Response.json({ show: { id: "show-test" } }, { status: 201 });
     }) as typeof fetch;
-    const { client } = await connectTestServer({ resolveSenderId: async () => "agent-test" });
+    const { client } = await connectTestServer({ resolveBrokerUrl: () => "http://127.0.0.1:43997", resolveSenderId: async () => "agent-test" });
     const tools = await client.listTools();
     const tool = tools.tools.find(t => t.name === "show");
     expect(tool?.description).toContain("screenshot"); expect(tool?.description).toContain("document");
@@ -3784,7 +3784,7 @@ test("room writes over MCP send this session's agent id and never the operator",
       return Response.json({ channelId: "chn-1", messageId: "msg-1", actorId: "agent-test", createdAt: 1 });
     }) as typeof fetch;
     // The real resolver turns an operator claim into the session's agent id.
-    const { client } = await connectTestServer({ resolveSenderId: async (senderId) => senderId && senderId !== "operator" ? senderId : "agent-test" });
+    const { client } = await connectTestServer({ resolveBrokerUrl: () => "http://127.0.0.1:43997", resolveSenderId: async (senderId) => senderId && senderId !== "operator" ? senderId : "agent-test" });
     const say = (await client.listTools()).tools.find(t => t.name === "room_say");
     expect(JSON.stringify(say?.inputSchema)).not.toContain("defaults to operator");
     await client.callTool({ name: "room_say", arguments: { room: "release-sync", body: "green" } });
@@ -3808,7 +3808,7 @@ test("post MCP carries its posting guidance and sends text, file, links and call
       requests.push({ path: new URL(String(input)).pathname, body: JSON.parse(String(init?.body)) });
       return Response.json({ post: { id: "post-test" } }, { status: 201 });
     }) as typeof fetch;
-    const { client } = await connectTestServer({ resolveSenderId: async () => "agent-test" });
+    const { client } = await connectTestServer({ resolveBrokerUrl: () => "http://127.0.0.1:43997", resolveSenderId: async () => "agent-test" });
     const tool = (await client.listTools()).tools.find(t => t.name === "post");
     for (const phrase of ["Post when", "you're blocked", "Don't post", "acknowledgements", "short, plain and confident"]) expect(tool?.description).toContain(phrase);
     const result = await client.callTool({ name: "post", arguments: { text: "The header ships", file: "shot.png", links: [{ url: "https://example.test/pr/1" }], milestone: true } });

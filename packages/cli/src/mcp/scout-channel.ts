@@ -11,14 +11,20 @@ import * as z from "zod/v4";
 
 import {
   loadScoutBrokerContext,
-  resolveScoutBrokerUrl,
-  resolveScoutSenderId,
   replyToScoutMessage,
   sendScoutMessage,
   sendScoutMessageToAgentIds,
   askScoutAgentById,
   type ScoutBrokerContext,
 } from "../lib/core/broker/service.ts";
+import { resolveBrokerRequestSocketPath } from "../lib/core/broker/request.ts";
+import { resolveScoutSenderId } from "../lib/core/broker/sender.ts";
+import { resolveScoutBrokerUrl } from "../lib/core/broker/url.ts";
+import {
+  openScoutBrokerEventStream,
+  requestScoutBrokerJson,
+  ScoutBrokerHttpError,
+} from "@openscout/runtime/client";
 import { SCOUT_APP_VERSION } from "../lib/shared/product.ts";
 import {
   SCOUT_CHANNEL_MCP_TOOL_ALIASES,
@@ -66,11 +72,12 @@ async function resolveChannelIdentity(
 async function registerScoutChannelCard(
   broker: ScoutBrokerContext,
   identity: ScoutChannelIdentity,
+  env: NodeJS.ProcessEnv = process.env,
 ): Promise<void> {
   if (!identity.card) return;
   const records = buildScoutChannelCardRecords({ identity, card: identity.card, nodeId: broker.node.id });
-  await postBrokerJson(broker, "/v1/actors", records.actor);
-  await postBrokerJson(broker, "/v1/agents", records.agent);
+  await postBrokerJson(broker, "/v1/actors", records.actor, env);
+  await postBrokerJson(broker, "/v1/agents", records.agent, env);
 }
 
 function startBrokerSubscription(
@@ -79,22 +86,26 @@ function startBrokerSubscription(
   onMessage: (message: MessageRecord) => Promise<boolean> | boolean,
   signal: AbortSignal,
   ownAgentId: string = agentId,
+  env: NodeJS.ProcessEnv = process.env,
 ): void {
   const connect = async () => {
     while (!signal.aborted) {
+      let stream: Awaited<ReturnType<typeof openScoutBrokerEventStream>> | null = null;
       try {
-        const streamUrl = new URL("/v1/inbox/stream", broker.baseUrl);
-        streamUrl.searchParams.set("targetId", agentId);
-        const response = await fetch(
-          streamUrl,
-          { headers: { accept: "text/event-stream" }, signal },
-        );
-        if (!response.ok || !response.body) {
+        const streamPath = `/v1/inbox/stream?${new URLSearchParams({ targetId: agentId }).toString()}`;
+        stream = await openScoutBrokerEventStream(broker.baseUrl, streamPath, {
+          headers: { accept: "text/event-stream" },
+          signal,
+          socketPath: resolveBrokerRequestSocketPath(broker.baseUrl, env),
+          env,
+        });
+        if (!stream.ok || !stream.body) {
+          stream.close();
           await new Promise((r) => setTimeout(r, 3000));
           continue;
         }
 
-        const reader = response.body.getReader();
+        const reader = stream.body.getReader();
         const decoder = new TextDecoder();
         let buffer = "";
 
@@ -143,7 +154,7 @@ function startBrokerSubscription(
               const claim = await claimInboxItem(broker, {
                 itemId: item.id,
                 targetId: agentId,
-              });
+              }, env);
               if (!claim?.message) {
                 continue;
               }
@@ -153,14 +164,14 @@ function startBrokerSubscription(
                   itemId: claim.id,
                   leaseOwner: `scout-channel:${agentId}`,
                   leaseGeneration: claim.leaseGeneration,
-                });
+                }, env);
               } else {
                 await nackInboxItem(broker, {
                   itemId: claim.id,
                   leaseOwner: `scout-channel:${agentId}`,
                   leaseGeneration: claim.leaseGeneration,
                   reason: "channel notification was not accepted by host",
-                });
+                }, env);
               }
             }
           }
@@ -170,7 +181,10 @@ function startBrokerSubscription(
         const msg =
           error instanceof Error ? error.message : String(error);
         if (msg.includes("AbortError")) return;
+        console.error(`[scout-channel] inbox delivery error for ${agentId}: ${msg}`);
         await new Promise((r) => setTimeout(r, 3000));
+      } finally {
+        stream?.close();
       }
     }
   };
@@ -190,59 +204,72 @@ function displayNameForChannelActor(
   );
 }
 
-async function postBrokerJson<T>(
-  broker: ScoutBrokerContext,
+export async function postScoutChannelBrokerJson<T>(
+  broker: Pick<ScoutBrokerContext, "baseUrl">,
   path: string,
   payload: unknown,
-): Promise<T | null> {
-  try {
-    const response = await fetch(new URL(path, broker.baseUrl), {
-      method: "POST",
-      headers: {
-        "content-type": "application/json",
-        accept: "application/json",
-      },
-      body: JSON.stringify(payload),
-    });
-    if (!response.ok) return null;
-    return await response.json() as T;
-  } catch {
-    return null;
-  }
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<T> {
+  return requestScoutBrokerJson<T>(broker.baseUrl, path, {
+    method: "POST",
+    body: payload,
+    socketPath: resolveBrokerRequestSocketPath(broker.baseUrl, env),
+    env,
+  });
 }
 
-async function claimInboxItem(
-  broker: ScoutBrokerContext,
+async function postBrokerJson<T>(
+  broker: Pick<ScoutBrokerContext, "baseUrl">,
+  path: string,
+  payload: unknown,
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<T> {
+  return postScoutChannelBrokerJson<T>(broker, path, payload, env);
+}
+
+export async function claimInboxItem(
+  broker: Pick<ScoutBrokerContext, "baseUrl">,
   input: {
     itemId: string;
     targetId: string;
   },
+  env: NodeJS.ProcessEnv = process.env,
 ): Promise<InboxItem | null> {
-  const result = await postBrokerJson<{ claimed?: InboxItem | null }>(
-    broker,
-    "/v1/inbox/claim",
-    {
-      itemId: input.itemId,
-      targetId: input.targetId,
-      leaseOwner: `scout-channel:${input.targetId}`,
-      leaseMs: 30_000,
-    },
-  );
-  return result?.claimed ?? null;
+  try {
+    const result = await postBrokerJson<{ claimed?: InboxItem | null }>(
+      broker,
+      "/v1/inbox/claim",
+      {
+        itemId: input.itemId,
+        targetId: input.targetId,
+        leaseOwner: `scout-channel:${input.targetId}`,
+        leaseMs: 30_000,
+      },
+      env,
+    );
+    return result?.claimed ?? null;
+  } catch (error) {
+    if (error instanceof ScoutBrokerHttpError && (error.status === 404 || error.status === 409)) {
+      return null;
+    }
+    throw error;
+  }
 }
 
-async function ackInboxItem(
-  broker: ScoutBrokerContext,
+export async function ackInboxItem(
+  broker: Pick<ScoutBrokerContext, "baseUrl">,
   input: { itemId: string; leaseOwner: string; leaseGeneration?: number },
+  env: NodeJS.ProcessEnv = process.env,
 ): Promise<void> {
-  await postBrokerJson(broker, "/v1/inbox/ack", input);
+  await postBrokerJson(broker, "/v1/inbox/ack", input, env);
 }
 
-async function nackInboxItem(
-  broker: ScoutBrokerContext,
+export async function nackInboxItem(
+  broker: Pick<ScoutBrokerContext, "baseUrl">,
   input: { itemId: string; leaseOwner: string; leaseGeneration?: number; reason?: string },
+  env: NodeJS.ProcessEnv = process.env,
 ): Promise<void> {
-  await postBrokerJson(broker, "/v1/inbox/nack", input);
+  await postBrokerJson(broker, "/v1/inbox/nack", input, env);
 }
 
 const SESSION_SOCKET_RESYNC_MS = 5_000;
@@ -396,7 +423,7 @@ async function upsertScoutChannelEndpoint(input: {
   state: AgentEndpoint["state"];
   env: NodeJS.ProcessEnv;
 }): Promise<void> {
-  await postBrokerJson(input.broker, "/v1/endpoints", buildScoutChannelEndpoint(input));
+  await postBrokerJson(input.broker, "/v1/endpoints", buildScoutChannelEndpoint(input), input.env);
 }
 
 function startScoutChannelHeartbeat(input: {
@@ -408,14 +435,20 @@ function startScoutChannelHeartbeat(input: {
 }): void {
   const heartbeat = async () => {
     if (input.signal.aborted) return;
-    await upsertScoutChannelEndpoint({ ...input, state: "active" });
+    try {
+      await upsertScoutChannelEndpoint({ ...input, state: "active" });
+    } catch (error) {
+      if (!input.signal.aborted) {
+        console.error(`[scout-channel] endpoint heartbeat failed for ${input.agentId}: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
   };
 
   void heartbeat();
   const interval = setInterval(() => void heartbeat(), 15_000);
   input.signal.addEventListener("abort", () => {
     clearInterval(interval);
-    void upsertScoutChannelEndpoint({ ...input, state: "offline" });
+    void upsertScoutChannelEndpoint({ ...input, state: "offline" }).catch(() => {});
   }, { once: true });
 }
 
@@ -625,7 +658,11 @@ export async function runScoutChannelServer(options: {
   const abortController = new AbortController();
   server.onclose = () => abortController.abort();
 
-  await registerScoutChannelCard(broker, identity);
+  try {
+    await registerScoutChannelCard(broker, identity, env);
+  } catch (error) {
+    console.error(`[scout-channel] card registration failed for ${agentId}: ${error instanceof Error ? error.message : String(error)}`);
+  }
 
   const answeredAgentIds = [agentId, ...(identity.sharedAgentId ? [identity.sharedAgentId] : [])];
   for (const answeredAgentId of answeredAgentIds) {
@@ -667,7 +704,7 @@ export async function runScoutChannelServer(options: {
   };
 
   for (const answeredAgentId of answeredAgentIds) {
-    startBrokerSubscription(broker, answeredAgentId, deliverChannelMessage, abortController.signal, agentId);
+    startBrokerSubscription(broker, answeredAgentId, deliverChannelMessage, abortController.signal, agentId, env);
   }
 
   try {

@@ -32,7 +32,7 @@ export function registerAliasTools(ctx: McpServerContext): void {
       const currentDirectory = resolveToolCurrentDirectory(input.currentDirectory, ctx.call().defaultCurrentDirectory);
       const target = input.to ? parseScoutComposerRouteTarget(input.to) : undefined;
       if (input.to && !target) throw new Error(`invalid route target: ${input.to}`);
-      const result = await ctx.aliasBrokerRequest<{ binding: RouteAliasBinding }>("/v1/aliases", {
+      const result = await ctx.brokerRequest<{ binding: RouteAliasBinding }>("/v1/aliases", {
         method: "POST",
         body: JSON.stringify({
           alias: input.alias,
@@ -70,7 +70,7 @@ export function registerAliasTools(ctx: McpServerContext): void {
       if (input.includeInactive) params.set("includeInactive", "true");
       if (input.targetAgentId) params.set("targetAgentId", input.targetAgentId);
       if (input.targetSessionId) params.set("targetSessionId", input.targetSessionId);
-      const result = await ctx.aliasBrokerRequest<{ bindings: RouteAliasBinding[] }>(`/v1/aliases?${params}`);
+      const result = await ctx.brokerRequest<{ bindings: RouteAliasBinding[] }>(`/v1/aliases?${params}`);
       return { content: createTextContent(result), structuredContent: result };
     },
   );
@@ -85,7 +85,7 @@ export function registerAliasTools(ctx: McpServerContext): void {
     },
     async (input) => {
       const currentDirectory = resolveToolCurrentDirectory(input.currentDirectory, ctx.call().defaultCurrentDirectory);
-      const result = await ctx.aliasBrokerRequest<RouteAliasResolveResult>("/v1/aliases/resolve", {
+      const result = await ctx.brokerRequest<RouteAliasResolveResult>("/v1/aliases/resolve", {
         method: "POST",
         body: JSON.stringify({
           alias: input.alias,
@@ -120,7 +120,7 @@ export function registerAliasTools(ctx: McpServerContext): void {
         const currentDirectory = resolveToolCurrentDirectory(input.currentDirectory, ctx.call().defaultCurrentDirectory);
         let bindingId = input.bindingId;
         if (!bindingId) {
-          const resolved = await ctx.aliasBrokerRequest<RouteAliasResolveResult>("/v1/aliases/resolve", {
+          const resolved = await ctx.brokerRequest<RouteAliasResolveResult>("/v1/aliases/resolve", {
             method: "POST",
             body: JSON.stringify({
               alias: input.alias,
@@ -133,7 +133,7 @@ export function registerAliasTools(ctx: McpServerContext): void {
         if (!bindingId) throw new Error(`unknown alias ${input.alias}`);
         const target = input.to ? parseScoutComposerRouteTarget(input.to) : undefined;
         if (name === "alias_repoint" && !target) throw new Error("alias_repoint requires to");
-        const result = await ctx.aliasBrokerRequest<{ binding: RouteAliasBinding }>(`/v1/aliases/${encodeURIComponent(bindingId)}`, {
+        const result = await ctx.brokerRequest<{ binding: RouteAliasBinding }>(`/v1/aliases/${encodeURIComponent(bindingId)}`, {
           method: name === "alias_repoint" ? "PATCH" : "DELETE",
           body: JSON.stringify({
             target,

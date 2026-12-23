@@ -37,14 +37,14 @@ import { MCP_EVENTS_PROTOCOL } from "@openscout/protocol";
 import { createSharedScoutTools, type ScoutSessionContext, type SharedToolRequest } from "./shared-tools.ts";
 
 /** Keys that name one session. The shared process's own values never leak into a connection. */
-const SESSION_KEYS = /^(AI_AGENT$|AGENT$|CLAUDE_|CLAUDECODE$|CODEX_|GROK_|KIMI_|OPENCODE($|_)|PI_|FLUE_|DEVIN_|HERMES_|CURSOR_AGENT$|ANTIGRAVITY_|OPENSCOUT_AGENT$|OPENSCOUT_MANAGED_AGENT$|OPENSCOUT_HARNESS$|OPENSCOUT_SESSION_ID$|OPENSCOUT_REPLY_CONTEXT|OPENSCOUT_MCP_ENABLE_NOTIFICATIONS$|TMUX|TERM_PROGRAM|GHOSTTY_|HERDR_|REX_|PWD$)/;
+export const SESSION_KEYS = /^(AI_AGENT$|AGENT$|CLAUDE_|CLAUDECODE$|CODEX_|GROK_|KIMI_|OPENCODE($|_)|PI_|FLUE_|DEVIN_|HERMES_|CURSOR_AGENT$|ANTIGRAVITY_|SHELLEY_CONVERSATION_ID$|OPENSCOUT_AGENT$|OPENSCOUT_MANAGED_AGENT$|OPENSCOUT_HARNESS$|OPENSCOUT_SESSION_ID$|OPENSCOUT_CODEX_THREAD_ID$|OPENSCOUT_CREW_ROLE$|OPENSCOUT_ATTRIBUTION_KEY_FILE$|OPENSCOUT_REPLY_CONTEXT|OPENSCOUT_MCP_ENABLE_NOTIFICATIONS$|TRACEPARENT$|TRACESTATE$|TMUX|TERM_PROGRAM|GHOSTTY_|HERDR_|REX_|PWD$)/;
 
 /**
  * Keys that choose the runtime. A shared server serves one runtime: its own
  * values win in every session, so tools that read them at call time agree
  * with the ones that read them when the shared tools were built.
  */
-const RUNTIME_KEYS = /^(OPENSCOUT_BROKER_|OPENSCOUT_WEB_|SCOUT_WEB_|OPENSCOUT_INSTANCE|OPENSCOUT_CLIENT_INSTANCE$|OPENSCOUT_EXPOSE_)/;
+export const RUNTIME_KEYS = /^(OPENSCOUT_BROKER_|OPENSCOUT_WEB_|SCOUT_WEB_|OPENSCOUT_INSTANCE|OPENSCOUT_CLIENT_INSTANCE$|OPENSCOUT_EXPOSE_)/;
 
 type CodexThread = {
   /** Claimed by the first call that names a thread, before anything awaits; never changes. */
