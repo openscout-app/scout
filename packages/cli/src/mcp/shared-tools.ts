@@ -15,7 +15,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { setUnsignedOperatorClaimPolicy } from "@openscout/runtime/client";
+import { setBrokerRequestEnvResolver, setUnsignedOperatorClaimPolicy } from "@openscout/runtime/client";
 import { directoryAgentSenderId, isOperatorSenderId } from "../lib/core/broker/sender.ts";
 import { resolveLocalMcpProfile } from "./local-tool-profile.ts";
 import { createScoutMcpServer, type ScoutMcpSessionScope } from "./scout-mcp.ts";
@@ -97,12 +97,18 @@ export function createSharedScoutTools(baseEnv: NodeJS.ProcessEnv = process.env,
     },
   });
 
-  // Shared-HTTP mode serves concurrent sessions from one process, so unsigned
-  // operator claims must rewrite to the active session's directory/env rather
-  // than the shared server process's cwd.
+  // Shared-HTTP mode serves concurrent sessions from one process, so runtime
+  // broker writes and unsigned operator claims must resolve against the active
+  // session's env and directory rather than the shared server process.
+  setBrokerRequestEnvResolver(() => current()?.env ?? process.env);
   setUnsignedOperatorClaimPolicy({
     isOperatorClaim: isOperatorSenderId,
-    replacement: () => directoryAgentSenderId(current()?.currentDirectory ?? baseEnv.HOME ?? "/", targetEnv()),
+    replacement: () => {
+      const store = current();
+      return store
+        ? directoryAgentSenderId(store.currentDirectory, store.env)
+        : directoryAgentSenderId(process.cwd(), process.env);
+    },
   });
 
   const template: McpServer = createScoutMcpServer({

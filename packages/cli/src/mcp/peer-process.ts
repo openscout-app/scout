@@ -205,10 +205,24 @@ export type PeerIdentity = {
  * the process's own environment and directory. Walks a few ancestors in
  * case the connection comes from a helper the harness started.
  */
-/** Session ids a process inherited from whoever launched it. They name the launcher, not the process. */
-const INHERITED_SESSION_KEYS = ["CLAUDE_CODE_SESSION_ID", "CLAUDE_SESSION_ID", "CODEX_THREAD_ID", "ANTIGRAVITY_CONVERSATION_ID", "OPENSCOUT_SESSION_ID"];
+/** Session ids and launcher context a process inherited from whoever launched it. They name the launcher, not the process. */
+const INHERITED_SESSION_KEYS = [
+  "CLAUDE_CODE_SESSION_ID",
+  "CLAUDE_SESSION_ID",
+  "CLAUDE_CODE_REMOTE_SESSION_ID",
+  "CODEX_THREAD_ID",
+  "OPENSCOUT_CODEX_THREAD_ID",
+  "ANTIGRAVITY_CONVERSATION_ID",
+  "SHELLEY_CONVERSATION_ID",
+  "OPENCODE_SESSION_ID",
+  "OPENSCOUT_SESSION_ID",
+  "OPENSCOUT_CREW_ROLE",
+  "OPENSCOUT_ATTRIBUTION_KEY_FILE",
+  "TRACEPARENT",
+  "TRACESTATE",
+];
 
-function withoutInheritedSession(env: Record<string, string>): Record<string, string> {
+export function withoutInheritedSession(env: Record<string, string>): Record<string, string> {
   const copy = { ...env };
   for (const key of INHERITED_SESSION_KEYS) delete copy[key];
   return copy;

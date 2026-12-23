@@ -1,11 +1,18 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+import {
+  requestScoutBrokerJson,
+  ScoutBrokerHttpError,
+  setBrokerRequestEnvResolver,
+  setUnsignedOperatorClaimPolicy,
+} from "@openscout/runtime/client";
 import { ScoutCliError } from "../../shared/errors.ts";
-import { createBrokerJsonRequest, requestBrokerJson } from "./request.ts";
+import { createBrokerJsonRequest, isBrokerUnreachableError, requestBrokerJson } from "./request.ts";
+import { directoryAgentSenderId, isOperatorSenderId } from "./sender.ts";
 import { ackInboxItem, claimInboxItem, nackInboxItem } from "../../../mcp/scout-channel.ts";
 
 type RecordedRequest = {
@@ -203,6 +210,105 @@ describe("unified broker JSON request client", () => {
       "/v1/inbox/claim",
       "/v1/inbox/ack",
       "/v1/inbox/nack",
+    ]);
+  });
+
+  test("isBrokerUnreachableError distinguishes connection absence from transport-policy and HTTP errors", async () => {
+    expect(isBrokerUnreachableError(Object.assign(new Error("connect failed"), { code: "ECONNREFUSED" }))).toBe(true);
+    expect(isBrokerUnreachableError(Object.assign(new Error("missing sock"), { code: "ENOENT" }))).toBe(true);
+    expect(isBrokerUnreachableError(Object.assign(new Error("timed out"), { name: "TimeoutError" }))).toBe(true);
+    expect(isBrokerUnreachableError(new Error("Scout broker socket does not exist: /tmp/x.sock"))).toBe(true);
+
+    // HTTP errors, CLI errors, and transport-policy refusals must NOT trigger offline fallback.
+    expect(isBrokerUnreachableError(new ScoutCliError("bad request"))).toBe(false);
+    expect(isBrokerUnreachableError(new ScoutBrokerHttpError(403, "/v1/roles/x/materialize", "denied"))).toBe(false);
+    expect(isBrokerUnreachableError(new Error("Scout broker socket-only request has no socket path"))).toBe(false);
+    expect(isBrokerUnreachableError(new Error("Remote Scout broker requires HTTPS"))).toBe(false);
+    expect(isBrokerUnreachableError(new Error("Operator attribution is unavailable: broker identity could not be verified"))).toBe(false);
+
+    // Verify actual socket-only error from requestBrokerJson is NOT classified as unreachable.
+    let socketPolicyError: unknown;
+    try {
+      await requestBrokerJson("http://127.0.0.1:1", "/v1/aliases", undefined, {
+        env: { OPENSCOUT_BROKER_SOCKET_ONLY: "1" },
+        socketPath: null,
+      });
+    } catch (error) {
+      socketPolicyError = error;
+    }
+    expect(isBrokerUnreachableError(socketPolicyError)).toBe(false);
+  });
+
+  test("setBrokerRequestEnvResolver isolates callers omitting options.env from process.env attribution keys and enables per-call claim rewrites", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "scout-attr-iso-"));
+    const keyFile = join(dir, "launcher.key");
+    writeFileSync(keyFile, "a1".repeat(32), { mode: 0o600 });
+    const prevKey = process.env.OPENSCOUT_ATTRIBUTION_KEY_FILE;
+
+    const seenHeaders: Array<Record<string, string | string[] | undefined>> = [];
+    const seenBodies: unknown[] = [];
+    const fake = await startUnixSocketBroker((req, res) => {
+      res.setHeader("content-type", "application/json");
+      if (req.url === "/v1/node") {
+        res.end(JSON.stringify({ card: { keyId: "b".repeat(64) } }));
+        return;
+      }
+      seenBodies.push(req.parsedBody);
+      res.end(JSON.stringify({ ok: true }));
+    });
+    // Capture request headers via a tiny wrapper server on TCP loopback (non-prod port).
+    const headerServer = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      async fetch(request) {
+        const url = new URL(request.url);
+        if (url.pathname === "/v1/node") {
+          return Response.json({ card: { keyId: "b".repeat(64) } });
+        }
+        seenHeaders.push({ "x-openscout-local-admin": request.headers.get("x-openscout-local-admin") ?? undefined });
+        seenBodies.push(await request.json());
+        return Response.json({ ok: true });
+      },
+    });
+    cleanups.push(fake.close);
+    cleanups.push(async () => {
+      headerServer.stop(true);
+      setBrokerRequestEnvResolver(null);
+      setUnsignedOperatorClaimPolicy(undefined);
+      if (prevKey === undefined) delete process.env.OPENSCOUT_ATTRIBUTION_KEY_FILE;
+      else process.env.OPENSCOUT_ATTRIBUTION_KEY_FILE = prevKey;
+      rmSync(dir, { recursive: true, force: true });
+    });
+
+    process.env.OPENSCOUT_ATTRIBUTION_KEY_FILE = keyFile;
+    let activeDir = "/work/session-alpha";
+    let activeEnv: NodeJS.ProcessEnv = {};
+    setBrokerRequestEnvResolver(() => activeEnv);
+    setUnsignedOperatorClaimPolicy({
+      isOperatorClaim: isOperatorSenderId,
+      replacement: () => directoryAgentSenderId(activeDir, activeEnv),
+    });
+
+    const baseUrl = `http://127.0.0.1:${headerServer.port}`;
+    // Caller omits options.env (like show-visibility.ts or ask-wait-tools.ts): must NOT pick up process.env key,
+    // and runtime withOperatorClaimFor must rewrite raw "operator" to the active session's workspace agent.
+    await requestScoutBrokerJson(baseUrl, "/v1/shows", {
+      method: "POST",
+      body: { caller: { actorId: "operator" } },
+    });
+    activeDir = "/work/session-beta";
+    await requestScoutBrokerJson(baseUrl, "/v1/shows", {
+      method: "POST",
+      body: { caller: { actorId: "operator" } },
+    });
+
+    expect(seenHeaders).toEqual([
+      { "x-openscout-local-admin": undefined },
+      { "x-openscout-local-admin": undefined },
+    ]);
+    expect(seenBodies).toEqual([
+      { caller: { actorId: directoryAgentSenderId("/work/session-alpha", {}) } },
+      { caller: { actorId: directoryAgentSenderId("/work/session-beta", {}) } },
     ]);
   });
 });

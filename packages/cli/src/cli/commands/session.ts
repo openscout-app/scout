@@ -52,7 +52,7 @@ import {
   readScoutBrokerSnapshotResult,
   steerScoutSession,
 } from "../../lib/core/broker/service.ts";
-import { requestBrokerJson } from "../../lib/core/broker/request.ts";
+import { isBrokerUnreachableError, requestBrokerJson } from "../../lib/core/broker/request.ts";
 import { resolveScoutSenderId } from "../../lib/core/broker/sender.ts";
 import { resolveScoutBrokerUrl } from "../../lib/core/broker/url.ts";
 import { askScoutApp } from "../scout-app-socket.ts";
@@ -793,8 +793,10 @@ async function terminalRegistryRequest<T>(
       },
     );
   } catch (error) {
-    if (error instanceof ScoutCliError) throw error;
-    throw new RuntimeUnreachableError(error instanceof Error ? error.message : String(error));
+    if (isBrokerUnreachableError(error)) {
+      throw new RuntimeUnreachableError(error instanceof Error ? error.message : String(error));
+    }
+    throw error;
   }
 }
 

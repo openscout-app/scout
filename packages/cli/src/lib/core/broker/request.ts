@@ -167,6 +167,60 @@ export async function requestBrokerJson<T>(
   }
 }
 
+const UNREACHABLE_ERROR_CODES = new Set([
+  "ENOENT",
+  "ECONNREFUSED",
+  "ECONNRESET",
+  "EHOSTUNREACH",
+  "ENETUNREACH",
+  "ETIMEDOUT",
+  "EPIPE",
+]);
+
+function extractErrorCode(error: unknown): string | undefined {
+  if (!error || typeof error !== "object") return undefined;
+  const code = (error as { code?: unknown }).code;
+  if (typeof code === "string" && code) return code;
+  const cause = (error as { cause?: unknown }).cause;
+  if (cause && typeof cause === "object") {
+    const causeCode = (cause as { code?: unknown }).code;
+    if (typeof causeCode === "string" && causeCode) return causeCode;
+  }
+  return undefined;
+}
+
+/**
+ * Positively identify connection-absence failures (missing socket, refused
+ * connection, timeout) so callers with an offline fallback (e.g. `session`
+ * SQLite intake or `scope` offline preview) NEVER downgrade transport-policy,
+ * HTTPS-enforcement, or attribution errors into offline mode.
+ */
+export function isBrokerUnreachableError(error: unknown): boolean {
+  if (error instanceof ScoutCliError || error instanceof ScoutBrokerHttpError) {
+    return false;
+  }
+  const code = extractErrorCode(error);
+  if (code && UNREACHABLE_ERROR_CODES.has(code)) {
+    return true;
+  }
+  if (error instanceof Error) {
+    if (error.name === "TimeoutError" || error.name === "AbortError") {
+      return true;
+    }
+    const msg = error.message;
+    if (
+      msg.includes("ECONNREFUSED")
+      || msg.includes("Scout broker socket does not exist")
+      || msg.includes("Broker is not reachable")
+      || msg.includes("Unable to connect")
+      || msg.includes("fetch failed")
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function createBrokerJsonRequest(
   options: BrokerJsonRequestOptions & {
     resolveBrokerUrl?: () => string;

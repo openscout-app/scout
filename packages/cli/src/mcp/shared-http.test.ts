@@ -10,7 +10,7 @@ import { SCOUT_MCP_LOCAL_DEFAULT_TOOLS } from "@openscout/protocol";
 import { resolveLocalMcpProfile } from "./local-tool-profile.ts";
 import { createSharedScoutTools } from "./shared-tools.ts";
 import { codexThreadIdFromMeta, codexTurnIdFromMeta, findCodexRollout, readCodexRolloutCwd, uuidV7Time } from "./codex-threads.ts";
-import { parseLinuxPeerEnvironment, parseLsofPeer, parseProcArgs2, readProcessEnvironment, resolvePeerIdentity, type PeerIdentity } from "./peer-process.ts";
+import { parseLinuxPeerEnvironment, parseLsofPeer, parseProcArgs2, readProcessEnvironment, resolvePeerIdentity, withoutInheritedSession, type PeerIdentity } from "./peer-process.ts";
 import { directoryAgentSenderId } from "../lib/core/broker/sender.ts";
 import { openEventStream, RUNTIME_KEYS, runtimeMismatch, sessionEnvironment, startSharedScoutMcpServer, type SharedMcpServerHandle } from "./shared-http.ts";
 
@@ -170,6 +170,22 @@ describe("session environment", () => {
     expect(env).toEqual({ HOME: "/h", OPENSCOUT_BROKER_URL: "http://runtime", CLAUDE_CODE_SESSION_ID: "peer-session", PWD: "/p", REX_SESSION: "peer-session" });
   });
 
+  test("withoutInheritedSession strips parent Codex alias, crew role, traceparent, and attribution key for child harnesses", () => {
+    const cleaned = withoutInheritedSession({
+      HOME: "/h",
+      CODEX_THREAD_ID: "parent-codex",
+      OPENSCOUT_CODEX_THREAD_ID: "parent-codex-alias",
+      OPENSCOUT_CREW_ROLE: "parent-role",
+      OPENSCOUT_ATTRIBUTION_KEY_FILE: "/tmp/parent.key",
+      TRACEPARENT: "00-parent-01",
+      TRACESTATE: "k=v",
+      SHELLEY_CONVERSATION_ID: "parent-shelley",
+      CLAUDE_CODE_REMOTE_SESSION_ID: "parent-remote",
+      CUSTOM_KEEP: "1",
+    });
+    expect(cleaned).toEqual({ HOME: "/h", CUSTOM_KEEP: "1" });
+  });
+
   test("the server's runtime wins over the one a session names", () => {
     const env = sessionEnvironment(
       { OPENSCOUT_BROKER_URL: "http://runtime", OPENSCOUT_WEB_PORT: "1" },
@@ -211,16 +227,24 @@ describe("shared tool definitions", () => {
     expect(tools.methods).toContain("tools/call");
   });
 
-  test("contaminated launcher env never leaks into session_rename(self=true) or per-session unsigned operator claim rewrites", async () => {
-    const recorded: Array<{ path: string; body: any }> = [];
+  test("contaminated launcher env never leaks into session_rename(self=true), show visibility (omitting options.env), or per-session identity", async () => {
+    const recorded: Array<{ path: string; body: any; signed: boolean }> = [];
+    const keyDir = mkdtempSync(join(tmpdir(), "scout-shared-attr-key-"));
+    const keyPath = join(keyDir, "launcher.key");
+    writeFileSync(keyPath, "a1".repeat(32), { mode: 0o600 });
+    const prevKey = process.env.OPENSCOUT_ATTRIBUTION_KEY_FILE;
+    process.env.OPENSCOUT_ATTRIBUTION_KEY_FILE = keyPath;
     const runtime = Bun.serve({
       port: 0,
       hostname: "127.0.0.1",
       fetch: async (request) => {
         const url = new URL(request.url);
+        if (url.pathname === "/v1/node") {
+          return Response.json({ card: { keyId: "b".repeat(64) } });
+        }
         const body = request.method === "POST" ? await request.json() : null;
-        recorded.push({ path: url.pathname, body });
-        return Response.json({ ok: true, id: "rec-1", name: body?.name ?? null });
+        recorded.push({ path: url.pathname, body, signed: Boolean(request.headers.get("x-openscout-local-admin")) });
+        return Response.json({ ok: true, id: "16c752aa-0060-42f5-911b-b5ca75b63bb5", removed: true, dryRun: true, count: 1, changed: true, name: body?.name ?? null });
       },
     });
     try {
@@ -231,6 +255,7 @@ describe("shared tool definitions", () => {
         OPENSCOUT_BROKER_URL: runtimeUrl,
         OPENSCOUT_CODEX_THREAD_ID: "launcher-codex-thread",
         OPENSCOUT_CREW_ROLE: "launcher-role",
+        OPENSCOUT_ATTRIBUTION_KEY_FILE: keyPath,
         TRACEPARENT: "00-launcher-trace-01",
       };
       const tools = createSharedScoutTools(contaminatedServerEnv, resolveLocalMcpProfile("full"));
@@ -259,26 +284,39 @@ describe("shared tool definitions", () => {
       expect(claudeRename.isError).toBeFalsy();
       const renameCall = recorded.find((r) => r.path.includes("session-names"));
       expect(renameCall?.body).toMatchObject({ harness: "claude", nativeSessionId: "peer-claude-123", name: "my claude" });
+      expect(renameCall?.signed).toBe(false);
 
       // Anonymous peer must NOT inherit the launcher's Codex thread.
       const anonRename = await anon.callTool({ name: "session_rename", arguments: { self: true, name: "oops" } });
       expect(anonRename.isError).toBe(true);
 
-      // Unsigned operator claims on /v1/shows must rewrite to each session's own workspace directory, never server cwd.
+      // Shared write path omitting options.env (show-visibility.ts) must NOT pick up process.env.OPENSCOUT_ATTRIBUTION_KEY_FILE.
+      const visRes = await alpha.callTool({
+        name: "show",
+        arguments: { remove: "16c752aa-0060-42f5-911b-b5ca75b63bb5", dryRun: true },
+      });
+      expect(visRes.isError).toBeFalsy();
+      const visCall = recorded.find((r) => r.path.includes("/visibility"));
+      expect(visCall?.signed).toBe(false);
+
+      // Per-session caller attribution on /v1/shows uses each session's own workspace directory and stays unsigned.
       const [alphaShow, betaShow] = await Promise.all([
         alpha.callTool({ name: "show", arguments: { path: "/work/alpha-repo/shot.png", caption: "from-alpha" } }),
         beta.callTool({ name: "show", arguments: { path: "/work/beta-repo/shot.png", caption: "from-beta" } }),
       ]);
       expect(alphaShow.isError).toBeFalsy();
       expect(betaShow.isError).toBeFalsy();
-      const shows = recorded.filter((r) => r.path === "/v1/shows").map((r) => [r.body.caption, r.body.caller.actorId, r.body.caller.currentDirectory]).sort();
+      const shows = recorded.filter((r) => r.path === "/v1/shows").map((r) => [r.body.caption, r.body.caller.actorId, r.body.caller.currentDirectory, r.signed]).sort();
       expect(shows).toEqual([
-        ["from-alpha", directoryAgentSenderId("/work/alpha-repo", contaminatedServerEnv), "/work/alpha-repo"],
-        ["from-beta", directoryAgentSenderId("/work/beta-repo", contaminatedServerEnv), "/work/beta-repo"],
+        ["from-alpha", directoryAgentSenderId("/work/alpha-repo", contaminatedServerEnv), "/work/alpha-repo", false],
+        ["from-beta", directoryAgentSenderId("/work/beta-repo", contaminatedServerEnv), "/work/beta-repo", false],
       ]);
 
       await Promise.all([claude.close(), anon.close(), alpha.close(), beta.close()]);
     } finally {
+      if (prevKey === undefined) delete process.env.OPENSCOUT_ATTRIBUTION_KEY_FILE;
+      else process.env.OPENSCOUT_ATTRIBUTION_KEY_FILE = prevKey;
+      rmSync(keyDir, { recursive: true, force: true });
       runtime.stop(true);
     }
   });

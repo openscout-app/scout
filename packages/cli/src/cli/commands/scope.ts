@@ -245,11 +245,11 @@ export async function runScopeCommand(context: ScoutCommandContext, rawArgs: str
     // Broker owns canonical publication. Only run an offline non-publishing preview (:memory:)
     // when --preview is requested or when the broker is not running.
     if (!preview && !context.env.OPENSCOUT_SCOPE_OFFLINE) {
+      const [{ resolveScoutBrokerUrl }, { isBrokerUnreachableError, requestBrokerJson }] = await Promise.all([
+        import("../../lib/core/broker/url.ts"),
+        import("../../lib/core/broker/request.ts"),
+      ]);
       try {
-        const [{ resolveScoutBrokerUrl }, { requestBrokerJson }] = await Promise.all([
-          import("../../lib/core/broker/url.ts"),
-          import("../../lib/core/broker/request.ts"),
-        ]);
         const res = await requestBrokerJson<{
           ran: boolean;
           reason: string;
@@ -287,7 +287,7 @@ export async function runScopeCommand(context: ScoutCommandContext, rawArgs: str
         }
         return;
       } catch (error) {
-        if (error instanceof ScoutCliError) throw error;
+        if (!isBrokerUnreachableError(error)) throw error;
         // Broker unreachable — fall through to non-publishing offline preview
       }
     }
