@@ -19,16 +19,16 @@ import { SCOUT_APP_VERSION } from "../lib/shared/product.ts";
 import { installScoutMcpAppResultMeta, resolveScoutBuildChannel } from "./app-result-meta.ts";
 import { registerBoardApp } from "./apps/board-app.ts";
 import { registerScoutMcpAppSurfaces } from "./apps/register-mcp-apps.ts";
-import { registerAttachmentReaderTool } from "./attachment-reader.ts";
-import type { BoardToolDeps } from "./board-tools.ts";
-import { registerBrowserTools } from "./browser-tools.ts";
-import { registerChatListeningTools } from "./chat-listening-tools.ts";
-import { registerCodexCanvas } from "./codex-canvas.ts";
-import { registerComputerTools } from "./computer-tools.ts";
+import { registerAttachmentReaderTool } from "./tools/attachment-reader.ts";
+import type { BoardToolDeps } from "./tools/board-tools.ts";
+import { registerBrowserTools } from "./tools/browser-tools.ts";
+import { registerChatListeningTools } from "./tools/chat-listening-tools.ts";
+import { registerCodexCanvas } from "./tools/codex-canvas.ts";
+import { registerComputerTools } from "./tools/computer-tools.ts";
 import type { McpAliasCaller, McpCallScope, McpServerContext } from "./context.ts";
 import { defaultScoutMcpDependencies } from "./default-dependencies.ts";
-import { registerDiffTools } from "./diff-tools.ts";
-import { registerExecuteTool } from "./execute-tool.ts";
+import { registerDiffTools } from "./tools/diff-tools.ts";
+import { registerExecuteTool } from "./tools/execute-tool.ts";
 import { registerFlightCancelTool } from "./flight-cancel.ts";
 import {
   buildScoutPath,
@@ -39,9 +39,9 @@ import {
   resolveToolCurrentDirectory,
   sessionScopeResolvers,
 } from "./helpers.ts";
-import { herdrWorkspacesDependencies, registerHerdrWorkspaceTools } from "./herdr-workspaces.ts";
+import { herdrWorkspacesDependencies, registerHerdrWorkspaceTools } from "./tools/herdr-workspaces.ts";
 import { buildScoutMcpInstructions, SCOUT_BOARD_MCP_INSTRUCTIONS } from "./instructions.ts";
-import { registerIntegrationTools } from "./integrations.ts";
+import { registerIntegrationTools } from "./tools/integrations.ts";
 import {
   deriveScoutQueryGrantsFromToolFilter,
   resolveLocalMcpProfile,
@@ -49,16 +49,16 @@ import {
   type ScoutQueryGrant,
 } from "./local-tool-profile.ts";
 import { SCOUT_ROOMS_TOOL_META } from "./mcp-apps.ts";
-import { registerMemoryTools } from "./memory-tools.ts";
-import { registerOperationTools } from "./operation-tools.ts";
-import { registerOperatorHubTools } from "./operator-hub.ts";
-import { registerRouteContext } from "./route-context.ts";
-import { registerRoutingTools, routingToolDependencies } from "./routing-tools.ts";
+import { registerMemoryTools } from "./tools/memory-tools.ts";
+import { registerOperationTools } from "./tools/operation-tools.ts";
+import { registerOperatorHubTools } from "./tools/operator-hub.ts";
+import { registerRouteContext } from "./tools/route-context.ts";
+import { registerRoutingTools, routingToolDependencies } from "./tools/routing-tools.ts";
 import type { ScoutMcpDependencies, ScoutMcpSessionScope } from "./schemas.ts";
-import { registerSessionDiscoveryTools, sessionDiscoveryDependencies } from "./session-discovery.ts";
-import { registerSessionRenameTools } from "./session-rename.ts";
-import { registerSessionSendTool, sessionSendDependencies } from "./session-send.ts";
-import { waitForStdioServerClosure } from "./stdio-server-lifecycle.ts";
+import { registerSessionDiscoveryTools, sessionDiscoveryDependencies } from "./tools/session-discovery.ts";
+import { registerSessionRenameTools } from "./tools/session-rename.ts";
+import { registerSessionSendTool, sessionSendDependencies } from "./tools/session-send.ts";
+import { waitForStdioServerClosure } from "./transport/stdio-server-lifecycle.ts";
 import { installScoutMcpToolAliases } from "./tool-aliases.ts";
 import { registerAgentDiscoveryTools } from "./tools/agent-discovery-tools.ts";
 import { registerAliasTools } from "./tools/alias-tools.ts";
@@ -73,7 +73,7 @@ import {
   registerSessionRadarTools,
 } from "./tools/session-tools.ts";
 import { registerWorkAndLabelTools } from "./tools/work-label-tools.ts";
-import { registerWindowTools } from "./window-tools.ts";
+import { registerWindowTools } from "./tools/window-tools.ts";
 
 export {
   SCOUT_MCP_UI_META_KEY,
@@ -346,7 +346,7 @@ export async function runScoutMcpServer(options: {
 }): Promise<void> {
   const env = options.env ?? process.env;
   if (env.CLAUDE_CODE_EXPERIMENTAL_MCP_EVENTS === "1" && env.OPENSCOUT_MCP_EVENTS !== "0") {
-    const { eventBrokerClient, serveEventStdio } = await import("./mcp-events.ts");
+    const { eventBrokerClient, serveEventStdio } = await import("./transport/mcp-events.ts");
     const { resolveOpenScoutStateDirectory } = await import("@openscout/runtime/config");
     const sessionId = env.CLAUDE_CODE_SESSION_ID || env.CLAUDE_SESSION_ID || randomUUID();
     const reader = await localEventReader(env, options.defaultCurrentDirectory, sessionId);

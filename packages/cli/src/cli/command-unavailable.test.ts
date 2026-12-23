@@ -2,8 +2,8 @@ import { afterEach, expect, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join, resolve } from "node:path";
-import { mutateScoutExtension } from "./extension-install.ts";
-import { findScoutExtension } from "./extensions.ts";
+import { mutateScoutExtension } from "./extensions/extension-install.ts";
+import { findScoutExtension } from "./extensions/extensions.ts";
 import { findScoutCommandRegistration } from "./registry.ts";
 
 const verb = "reserved-fixture";

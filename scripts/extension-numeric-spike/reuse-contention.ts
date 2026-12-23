@@ -27,7 +27,7 @@ try {
   const identities = () => occupied.map(fd => {const s=fstatSync(fd);return [fd,s.dev,s.ino,s.isFile()];});
   const before = JSON.stringify(identities());
   const name = "async context: whole witness, normal, 64 KiB, reclaim/reuse/collection";
-  const output = await command([process.execPath,"test",join(import.meta.dir,"../../packages/cli/src/cli/extension-async-io.test.ts"),"--test-name-pattern",`^${name}$`]);
+  const output = await command([process.execPath,"test",join(import.meta.dir,"../../packages/cli/src/cli/extensions/extension-async-io.test.ts"),"--test-name-pattern",`^${name}$`]);
   if (!output.includes(`(pass) ${name}`) || !/\b1 pass\b/.test(output) || !/\b0 fail\b/.test(output)) throw Error("isolated unchanged case did not pass");
   if (JSON.stringify(identities()) !== before) throw Error("parent contender identity lost");
   console.log(JSON.stringify({event:"isolated-reuse-passed",parentFormerStillOccupied:true}));

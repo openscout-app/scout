@@ -179,7 +179,7 @@ export async function runMcpCommand(
 
   if (subcommand === "serve") {
     const options = parseMcpServeCommandOptions(args.slice(1), context.env);
-    const { runSharedScoutMcpServer } = await import("../../mcp/shared-http.ts");
+    const { runSharedScoutMcpServer } = await import("../../mcp/transport/shared-http.ts");
     await runSharedScoutMcpServer({ ...options, env: context.env });
     return;
   }

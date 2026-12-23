@@ -7,8 +7,8 @@ import { join } from "node:path";
 import { scoutCompletionCandidates, completeScoutExtension, renderScoutCompletion } from "./completion.ts";
 import { scoutCommandHelp, scoutGrammarFlags } from "./command-help.ts";
 import { runScoutDiscovery } from "./discovery.ts";
-import { findScoutExtension, readScoutExtensionDocs, SCOUT_EXTENSION_API_VERSION } from "./extensions.ts";
-import { mutateScoutExtension } from "./extension-install.ts";
+import { findScoutExtension, readScoutExtensionDocs, SCOUT_EXTENSION_API_VERSION } from "./extensions/extensions.ts";
+import { mutateScoutExtension } from "./extensions/extension-install.ts";
 import { SCOUT_COMMANDS, SCOUT_COMMAND_GLOBAL_FLAGS } from "./registry.ts";
 
 const roots: string[] = [];

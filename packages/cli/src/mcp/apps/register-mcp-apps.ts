@@ -20,7 +20,7 @@ import {
 import { isLoopbackProofOrigin, requestScoutBrokerJson } from "@openscout/runtime/client";
 import { resolveBrokerSocketPathForBaseUrl } from "@openscout/runtime/daemon";
 import { readBrokerDecisions } from "../../lib/core/decisions.ts";
-import { readBoardForTool } from "../board-tools.ts";
+import { readBoardForTool } from "../tools/board-tools.ts";
 import { cancelScoutFlight } from "../../lib/core/broker/service.ts";
 import { describeScoutChannelRead } from "../../lib/core/broker/messages.ts";
 import { loadScoutBrokerContext, type ScoutFlightRecord } from "../../lib/core/broker/transport.ts";

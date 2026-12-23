@@ -1,7 +1,7 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 
 import type { BrokerJsonRequest } from "../lib/core/broker/request.ts";
-import type { BoardToolDeps } from "./board-tools.ts";
+import type { BoardToolDeps } from "./tools/board-tools.ts";
 import type { ScoutQueryGrant } from "./local-tool-profile.ts";
 import type { ScoutMcpDependencies, ScoutMcpSessionScope } from "./schemas.ts";
 

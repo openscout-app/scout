@@ -50,7 +50,7 @@ const COLD_START_FILES = new Set([
   "packages/cli/src/statusline.ts",
   "packages/cli/src/cli/main.ts",
   "packages/cli/src/cli/discovery-env.ts",
-  "packages/cli/src/cli/extension-context.ts",
+  "packages/cli/src/cli/extensions/extension-context.ts",
   "packages/cli/src/cli/main-dispatch.ts",
 ]);
 

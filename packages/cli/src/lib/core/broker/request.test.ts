@@ -13,7 +13,7 @@ import {
 import { ScoutCliError } from "../../shared/errors.ts";
 import { createBrokerJsonRequest, isConfirmedBrokerAbsentError, requestBrokerJson } from "./request.ts";
 import { directoryAgentSenderId, isOperatorSenderId } from "./sender.ts";
-import { ackInboxItem, claimInboxItem, nackInboxItem } from "../../../mcp/scout-channel.ts";
+import { ackInboxItem, claimInboxItem, nackInboxItem } from "../../../mcp/transport/scout-channel.ts";
 
 type RecordedRequest = {
   method: string;

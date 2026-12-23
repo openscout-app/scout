@@ -25,7 +25,7 @@ import {
   deleteKeychainSecret,
   revokeMeshBridgeCredential,
   storeKeychainSecret,
-} from "../../mcp/mesh-bridge-connect.ts";
+} from "../../mcp/transport/mesh-bridge-connect.ts";
 import {
   SCOUT_MCP_CORE_TOOLS,
   meshBridgeTokenFilePath,
@@ -33,7 +33,7 @@ import {
   resolveBridgeTokenFromConfig,
   startScoutMeshMcpBridge,
   type ScoutMeshBridgeConfigFile,
-} from "../../mcp/mesh-bridge.ts";
+} from "../../mcp/transport/mesh-bridge.ts";
 
 const MESH_BRIDGE_HELP = `scout mesh bridge — Hold the outbound MCP relay connection for this node
 

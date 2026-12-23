@@ -7,8 +7,8 @@ import {
   scoutConversationIdForChannel,
 } from "../../lib/core/broker/messages.ts";
 import { resolveScoutSenderId } from "../../lib/core/broker/sender.ts";
-import { runScoutChannelServer } from "../../mcp/scout-channel.ts";
-import { resolveScoutChannelDirectory } from "../../mcp/scout-channel-identity.ts";
+import { runScoutChannelServer } from "../../mcp/transport/scout-channel.ts";
+import { resolveScoutChannelDirectory } from "../../mcp/transport/scout-channel-identity.ts";
 import { renderScoutMessageList } from "../../lib/ui/terminal/broker.ts";
 
 function newestMessagesFirst<T extends { createdAt: number }>(messages: T[]): T[] {

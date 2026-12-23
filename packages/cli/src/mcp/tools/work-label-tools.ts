@@ -19,7 +19,7 @@ import type { McpServerContext } from "../context.ts";
 import { claimedSessionId } from "../../lib/core/broker/sender.js";
 import { createHash } from "node:crypto";
 import { registerVercelBoardDispatcherTool, registerVercelBoardPlanTool } from "../vercel-board-plan.ts";
-import { registerBoardTools } from "../board-tools.ts";
+import { registerBoardTools } from "./board-tools.ts";
 import * as z from "zod/v4";
 import { readScoutLabelCancelTargets } from "../../lib/core/broker/labels.ts";
 import {
