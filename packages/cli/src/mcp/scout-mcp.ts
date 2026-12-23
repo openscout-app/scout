@@ -284,8 +284,8 @@ import {
 } from "../cli/runtime-read.ts";
 import {
   readProviderUsage,
-  type ProviderUsageReport,
 } from "../cli/commands/providers.ts";
+import type { ProviderUsageReport } from "../lib/core/providers/usage-report.ts";
 import {
   readProviderUsageAllHosts,
   readProviderUsageOnMachine,
@@ -300,7 +300,7 @@ import {
   renderProvidersActionText,
   resolveExplicitSessionId,
   type ProvidersActionInput,
-} from "./providers-service.ts";
+} from "../lib/core/providers/providers-service.ts";
 import {
   addressListQueryInputSchema,
   addressPreviewGrantQueryInputSchema,

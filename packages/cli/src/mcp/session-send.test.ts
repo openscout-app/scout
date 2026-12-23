@@ -3,7 +3,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { registerSessionSendTool, type SessionSendDependencies } from "./session-send.ts";
-import { currentSessionReturnAddress, stampSessionReturnAddress } from "./session-return-address.ts";
+import { currentSessionReturnAddress, stampSessionReturnAddress } from "../lib/session-return-address.ts";
 
 async function useClient(deps: SessionSendDependencies, run: (client: Client) => Promise<void>) {
   const server = new McpServer({ name: "test", version: "1" });

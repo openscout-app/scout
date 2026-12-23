@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 
 import { computeCoreToolCatalogDigest } from "@openscout/protocol";
 
-import { resolveCliVersionInfo } from "../../cli/version.ts";
+import { resolveCliVersionInfo } from "../shared/version.ts";
 
 export { computeCoreToolCatalogDigest };
 

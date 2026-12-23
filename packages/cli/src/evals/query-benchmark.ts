@@ -8,11 +8,11 @@ import {
   type ObservedSessionRadar,
 } from "@openscout/protocol";
 import { upsertA2AExposurePolicy } from "@openscout/runtime";
-import type { ProviderUsageReport } from "../cli/commands/providers.ts";
+import type { ProviderUsageReport } from "../lib/core/providers/usage-report.ts";
 import type { ScoutFlightRecord } from "../lib/core/broker/service.ts";
-import { createScoutMcpServer } from "./scout-mcp.ts";
-import { resolveLocalMcpProfile } from "./local-tool-profile.ts";
-import type { AddressQueryServiceDeps } from "./address-service.ts";
+import { createScoutMcpServer } from "../mcp/scout-mcp.ts";
+import { resolveLocalMcpProfile } from "../mcp/local-tool-profile.ts";
+import type { AddressQueryServiceDeps } from "../mcp/address-service.ts";
 
 type BenchmarkServerDependencies = NonNullable<
   NonNullable<Parameters<typeof createScoutMcpServer>[0]>["dependencies"]

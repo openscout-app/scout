@@ -22,7 +22,7 @@ import {
   registerQuotaWatch,
 } from "@openscout/runtime";
 
-import type { ProviderUsageReport } from "../cli/commands/providers.ts";
+import type { ProviderUsageReport } from "./usage-report.ts";
 
 export type ProvidersActionInput = {
   role?: OrchestrationRoleId;
@@ -172,7 +172,7 @@ export async function resolveExecutionIdentity(
  * OPENSCOUT_AGENT, so an agent without an active session never reads watches
  * keyed by agent name.
  */
-import { resolveExplicitSessionId } from "../lib/session-env.ts";
+import { resolveExplicitSessionId } from "../../session-env.ts";
 export { resolveExplicitSessionId };
 
 export type PureProvidersSnapshotDeps = {

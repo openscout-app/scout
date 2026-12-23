@@ -1,4 +1,4 @@
-import { currentSessionReturnAddress, stampSessionReturnAddress, type SessionReturnAddress } from "./session-return-address.ts";
+import { currentSessionReturnAddress, stampSessionReturnAddress, type SessionReturnAddress } from "../lib/session-return-address.ts";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import * as z from "zod/v4";
 import { type InPlaceDelivery } from "@openscout/runtime/harnesses";

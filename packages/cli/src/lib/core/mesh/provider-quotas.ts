@@ -16,8 +16,8 @@ import {
   buildProviderUsageReport,
   type ProviderUsageFormatOptions,
   type ProviderUsageReport,
-} from "../../../cli/commands/providers.ts";
-import { providerPoolsFromUsageReport } from "../../../mcp/providers-service.ts";
+} from "../providers/usage-report.ts";
+import { providerPoolsFromUsageReport } from "../providers/providers-service.ts";
 import { stripTerminalControls } from "../../ui/terminal/plain.ts";
 import { diagnoseRefusal } from "./access.ts";
 import { resolveScoutMachines } from "./machine-selector.ts";
