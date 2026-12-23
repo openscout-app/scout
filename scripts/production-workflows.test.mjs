@@ -97,6 +97,22 @@ test('the hosted release path dispatches the MCP Registry listing for stable ver
   assert.match(step, /if: \$\{\{ !contains\(needs\.resolve\.outputs\.version, '-'\) \}\}/);
   assert.match(step, /gh workflow run publish-mcp-registry\.yml --repo "\$GITHUB_REPOSITORY" --ref main -f tag="\$TAG"/);
 });
+test('release-scout-tui builds all four target archives using one non-arm64 macOS runner with fail-fast disabled', () => {
+  const source = workflow('release-scout-tui');
+  const buildJob = source.slice(source.indexOf('\n  build:'), source.indexOf('\n  publish:'));
+  assert.match(buildJob, /fail-fast: false/);
+  assert.match(buildJob, /runner: macos-15-intel/);
+  assert.doesNotMatch(buildJob, /runner: macos-15(?:\s|$)/);
+  for (const spec of [
+    'darwin-x64:x86_64-apple-darwin:true',
+    'darwin-arm64:aarch64-apple-darwin:false',
+    'linux-x64:x86_64-unknown-linux-musl:true',
+    'linux-arm64:aarch64-unknown-linux-musl:true',
+  ]) {
+    assert.ok(buildJob.includes(spec), `missing build target ${spec}`);
+  }
+  assert.match(buildJob, /codesign --verify --strict "\$bin"/);
+});
 test('release-package-npm manifest validator accepts the current SCOUT_APP_VERSION declaration', () => {
   const source = workflow('release-package-npm');
   const startMarker = "          node --input-type=module <<'JS'\n";
