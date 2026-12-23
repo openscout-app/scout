@@ -87,6 +87,21 @@ test("repeating named setup preserves every installed file and timestamp", async
   expect(await run()).toEqual(first);
 }, 15000);
 
+test("doctor requires an MCP server launch, not just the Scout executable", () => {
+  using f = fixture();
+  const status = (scout: unknown) => {
+    f.put(".claude.json", JSON.stringify({ mcpServers: { scout } }));
+    return doctorWiredCheck(f.env, host => host === "claude" ? host : null).harnesses?.[0]?.status;
+  };
+  for (const entry of [
+    { command: "scout" }, { command: "scout", args: ["doctor"] },
+    { command: ["scout", "help", "mcp"] }, { command: "scout", args: ["mcp", "install"] },
+    { command: "echo", args: ["mcp"] },
+  ]) expect(status(entry)).toBe("missing");
+  expect(status({ command: ["scout", "mcp", "--profile", "lean"] })).toBe("mcp");
+  expect(status({ command: "npx", args: ["-y", "@openscout/scout", "mcp"] })).toBe("mcp");
+});
+
 test("active Claude and Codex plugins supply local MCP; disabled or chat-only plugins do not", async () => {
   using f = fixture();
   // claude-scout 0ebf38c and codex-scout daefc81 (inline script abridged).

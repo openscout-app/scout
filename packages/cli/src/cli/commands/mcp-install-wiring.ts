@@ -31,18 +31,31 @@ function pluginLauncher(host: ScoutMcpInstallHost, command: unknown, args: unkno
     && typeof args[1] === "string" && /^ *exec scout mcp "\$@" *$/m.test(args[1]);
 }
 
+function stdioArgs(args: unknown[]) {
+  if (args[0] !== "mcp") return false;
+  for (let i = 1; i < args.length; i++) {
+    if (args[i] === "--notifications") continue;
+    if (args[i] !== "--profile" && args[i] !== "--context-root") return false;
+    const value = args[++i];
+    if (typeof value !== "string" || !value.trim() || value.startsWith("--")) return false;
+  }
+  return true;
+}
+
 function usable(entry: unknown, pluginHost?: ScoutMcpInstallHost) {
   const server = record(entry);
   if (server.disabled === true || server.enabled === false) return false;
   if (pluginHost && pluginLauncher(pluginHost, server.command, server.args)) return true;
   const command = Array.isArray(server.command) ? server.command[0] : server.command;
   const args = Array.isArray(server.command) ? server.command.slice(1) : server.args;
-  // A standalone "mcp" argument alone cannot identify a plugin script.
-  const mcpArgs = Array.isArray(args) && args.includes("mcp")
-    && (!pluginHost || args.includes("@openscout/scout"));
-  const launchesScout = typeof command === "string" && !!command.trim()
-    && (mcpArgs || /(?:^|[\\/])scout(?:\.exe)?$/.test(command));
-  return launchesScout
+  // Match the stdio invocation, not a mention of mcp in another command.
+  const executable = typeof command === "string" ? command.split(/[\\/]/).pop() : "";
+  const argv = Array.isArray(args) ? args : [];
+  const packageIndex = argv[0] === "-y" || argv[0] === "--yes" ? 1 : 0;
+  const scoutArgs = /^scout(?:\.exe)?$/.test(executable ?? "") ? argv
+    : /^(?:npx|bunx)(?:\.cmd|\.exe)?$/.test(executable ?? "") && argv[packageIndex] === "@openscout/scout"
+      ? argv.slice(packageIndex + 1) : [];
+  return stdioArgs(scoutArgs)
     || (typeof server.url === "string" && /^https?:\/\//.test(server.url));
 }
 
