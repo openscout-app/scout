@@ -198,7 +198,13 @@ export function registerSessionRadarTools(ctx: McpServerContext): void {
     processes: z.enum(["not_scanned", "available", "unavailable", "unknown"]),
   });
 
+  const radarDeliverySchema = z.object({
+    via: z.enum(["claude-channel", "claude-attach"]).nullable(),
+    state: z.enum(["idle", "busy", "blocked", "unknown", "conflict", "unavailable"]),
+  }).optional();
+
   const observedSessionFleetSessionSchema = z.object({
+    delivery: radarDeliverySchema,
     host: z.string(),
     local: z.boolean(),
     identity: observedSessionIdentitySchema,
@@ -284,6 +290,7 @@ export function registerSessionRadarTools(ctx: McpServerContext): void {
         branch: z.string().nullable(),
         activity: observedSessionActivitySchema,
         headline: z.string().nullable(),
+        delivery: radarDeliverySchema,
         changedFileCount: z.number(),
         hasBlocker: z.boolean(),
         goal: z.string().nullable().optional(),

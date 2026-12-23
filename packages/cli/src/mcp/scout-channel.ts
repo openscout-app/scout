@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { resolve } from "node:path";
 
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
@@ -265,11 +266,12 @@ export function startSessionSocketBinding(input: {
   serve?: typeof serveClaudeChannelSocket;
   log?: (line: string) => void;
   intervalMs?: number;
-}): { sync: () => Promise<void>; current: () => ClaudeChannelSocketServer | null } {
+}): { sync: () => Promise<void>; current: () => ClaudeChannelSocketServer | null; read: (ref: string) => Promise<string | null> } {
   const findHost = input.findHost ?? ((env) => findClaudeChannelHost(env));
   const serve = input.serve ?? serveClaudeChannelSocket;
   const log = input.log ?? ((line: string) => { process.stderr.write(`scout channel: ${line}\n`); });
   let socket: ClaudeChannelSocketServer | null = null;
+  let boundPid: number | null = null;
   let lastNote = "";
   let running: Promise<void> | null = null;
   const note = (line: string) => {
@@ -277,14 +279,41 @@ export function startSessionSocketBinding(input: {
     lastNote = line;
   };
 
-  const deliver = (sessionId: string) => async (body: string) => {
+  // The runtime owns the durable message. This channel may only return words
+  // already delivered to this exact session. No project inbox or arbitrary ID
+  // lookup, and no ref survives a session change or a channel restart.
+  const pending = new Map<string, { body: string; sessionId: string; pid: number; expires: number }>();
+  function prune() {
+    for (const [ref, item] of pending) if (item.expires <= Date.now()) pending.delete(ref);
+  }
+  const read = async (ref: string) => {
+    prune();
+    const item = pending.get(ref);
+    if (!item || input.signal.aborted) return null;
+    const live = await findHost(input.env).catch(() => null);
+    if (!live?.channelLoaded || live.pid !== item.pid || live.sessionId !== item.sessionId
+      || socket?.sessionId !== item.sessionId || pending.get(ref) !== item || input.signal.aborted) return null;
+    return item.body;
+  };
+  const deliver = ({ sessionId, pid }: ClaudeChannelHost) => async (body: string) => {
+    const live = await findHost(input.env).catch(() => null);
+    if (input.signal.aborted || !live?.channelLoaded || live.sessionId !== sessionId || live.pid !== pid) return false;
+    prune();
+    // Keep short messages self-contained. At capacity send inline rather
+    // than invalidating a reference the agent may still be about to read.
+    const ref = body.length > 600 && pending.size < 32 ? randomUUID() : null;
+    if (ref) pending.set(ref, { body, sessionId, pid, expires: Date.now() + 60 * 60 * 1000 });
     try {
       await input.server.notification({
         method: "notifications/claude/channel",
-        params: { content: body, meta: { delivery: "session", session_id: sessionId } },
+        params: {
+          content: ref ? `Scout has a message for this session. Use read_delivery with ref ${ref} to read it before responding.` : body,
+          meta: { delivery: "session", session_id: sessionId, ...(ref ? { ref } : {}) },
+        },
       });
       return true;
     } catch {
+      if (ref) pending.delete(ref);
       return false;
     }
   };
@@ -293,7 +322,8 @@ export function startSessionSocketBinding(input: {
     if (input.signal.aborted) return;
     const host = await findHost(input.env).catch(() => null);
     const wanted = host?.channelLoaded ? host : null;
-    if (socket && socket.sessionId === wanted?.sessionId) return;
+    if (socket && socket.sessionId === wanted?.sessionId && boundPid === wanted.pid) return;
+    pending.clear();
     if (socket) {
       await socket.close();
       socket = null;
@@ -302,9 +332,10 @@ export function startSessionSocketBinding(input: {
     // case outside a channel session, and nothing to report.
     if (!wanted) return;
     try {
-      const opened = await serve({ sessionId: wanted.sessionId, hostPid: wanted.pid, env: input.env, deliver: deliver(wanted.sessionId) });
+      const opened = await serve({ sessionId: wanted.sessionId, hostPid: wanted.pid, env: input.env, deliver: deliver(wanted) });
       if (input.signal.aborted) return void await opened.close();
       socket = opened;
+      boundPid = wanted.pid;
       lastNote = "";
     } catch (error) {
       // The inbox path still works; exact-session delivery waits for the next try.
@@ -321,9 +352,10 @@ export function startSessionSocketBinding(input: {
   interval.unref?.();
   input.signal.addEventListener("abort", () => {
     clearInterval(interval);
+    pending.clear();
     void (running ?? Promise.resolve()).finally(() => socket?.close());
   }, { once: true });
-  return { sync, current: () => socket };
+  return { sync, current: () => socket, read };
 }
 
 function scoutChannelEndpointId(agentId: string): string {
@@ -424,8 +456,19 @@ export async function runScoutChannelServer(options: {
     },
   );
 
+  let binding: ReturnType<typeof startSessionSocketBinding> | undefined;
   server.setRequestHandler(ListToolsRequestSchema, async () => ({
     tools: [
+      {
+        name: "read_delivery",
+        description: "Read a long Scout message referenced by a notification in this Claude session. References expire in one hour or when this channel closes.",
+        inputSchema: {
+          type: "object" as const,
+          properties: { ref: { type: "string", description: "The ref from this session's Scout notification." } },
+          required: ["ref"],
+        },
+        annotations: { readOnlyHint: true },
+      },
       {
         name: "reply",
         description:
@@ -482,6 +525,12 @@ export async function runScoutChannelServer(options: {
     const args = (req.params.arguments ?? {}) as Record<string, string>;
     // scout_reply and scout_send are silent legacy names (SCOUT_CHANNEL_MCP_TOOL_ALIASES).
     const toolName = resolveCanonicalMcpToolName(req.params.name, SCOUT_CHANNEL_MCP_TOOL_ALIASES);
+
+    if (toolName === "read_delivery") {
+      const text = typeof args.ref === "string" ? await binding?.read(args.ref) : null;
+      return text ? { content: [{ type: "text", text }] }
+        : { isError: true, content: [{ type: "text", text: "This reference is unavailable in this session. Ask the sender to resend it." }] };
+    }
 
     if (toolName === "reply") {
       const to = args.to?.trim();
@@ -589,7 +638,7 @@ export async function runScoutChannelServer(options: {
     });
   }
 
-  startSessionSocketBinding({ server, env, signal: abortController.signal });
+  binding = startSessionSocketBinding({ server, env, signal: abortController.signal });
 
   const deliverChannelMessage = async (message: MessageRecord) => {
     const senderName = displayNameForChannelActor(broker, message);

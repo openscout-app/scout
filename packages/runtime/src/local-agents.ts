@@ -4163,6 +4163,21 @@ function plainPromptParts(invocation: InvocationRequest, includeFork = true): st
   return parts;
 }
 
+/** A borrowed terminal has a small, visible composer. Keep the message,
+ * attribution, routing identifiers and reply contract without the full guide.
+ * An independent session may have no Scout tools, so keep the task inline. */
+export function buildBackgroundInvocationPrompt(invocation: InvocationRequest): string {
+  if (isPlainOperatorTurn(invocation)) return withScoutTaskMarker(plainPromptParts(invocation).join("\n\n"), invocation.id);
+  const ref = invocation.messageId ?? invocation.id;
+  const unverified = brokerAttributionFromMetadata(invocation.metadata)?.source === "unverified";
+  const reply = invocation.action === "wake" ? "FYI. No reply needed."
+    : hasExplicitCompletion(invocation)
+      ? `Use Scout current_reply_context, then reply with ref ${invocation.id} and a stable requestId for explicit completion. A plain final answer cannot complete this task.`
+      : "Your final answer goes to the sender.";
+  const header = `Scout from ${unverified ? "unverified sender " : ""}${invocation.requesterId} (${ref}). ${reply}`;
+  return withScoutTaskMarker([header, ...plainPromptParts(invocation)].join("\n"), invocation.id);
+}
+
 /**
  * What Scout sends a harness over ACP when it should read like a person typing:
  * the task as written, then a short note on who sent it. Over ACP the turn's
@@ -4922,7 +4937,7 @@ function extractActiveTmuxComposerText(paneTail: string): string | null {
  * and its placeholder that way. Typed text is never dim, so removing dim runs
  * leaves what a person wrote.
  */
-function stripDimTerminalRuns(value: string): string {
+export function stripDimTerminalRuns(value: string): string {
   let out = "";
   let dim = false;
   let last = 0;
@@ -6928,6 +6943,7 @@ async function invokeFlatSessionInPlace(
     cwds: [endpoint.cwd, endpoint.projectRoot],
     label: String(endpoint.metadata?.displayName ?? agentRuntimeId),
     prompt: tagged(transcriptInvocationPrompt(invocation, agentRuntimeId)),
+    backgroundPrompt: buildBackgroundInvocationPrompt(invocation),
     explicitReplyPrompt: tagged(buildLocalAgentNudge(agentRuntimeId, invocation, flightId)),
     marker,
     wake: invocation.action === "wake",

@@ -1,3 +1,4 @@
+import { radarDeliveryLabel } from "../lib/radar-delivery.ts";
 /**
  * The text `session_radar` returns over MCP for one machine.
  *
@@ -48,6 +49,7 @@ function summary(row: ObservedSessionRadarRow, agents: ReadonlySet<string>, extr
   const title = oneLine(row.headline ?? row.title ?? row.goal, 100) ?? oneLine(row.identity.nativeSessionId, 36) ?? "session";
   const parts = [
     who(row, agents),
+    radarDeliveryLabel(row.delivery),
     repoAt(row),
     formatCompactAgeSeconds(row.activity.ageSeconds),
     ...extra,
