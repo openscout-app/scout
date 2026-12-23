@@ -1,6 +1,7 @@
 import { afterAll, expect, test } from "bun:test";
 import { createRuntimeRegistrySnapshot } from "@openscout/runtime/routing";
 import { buildWorkStatuses, parseStatusCommandOptions, runStatusCommand, selectWorkStatuses } from "./status.ts";
+import { resolveScoutWaitReference } from "../../lib/core/broker/service.ts";
 import { shouldEnsureBrokerUptodateForCommand } from "../uptodate.ts";
 import { createScoutCommandContext } from "../context.ts";
 
@@ -146,4 +147,165 @@ test("a session handle resolves to the task that session is running, else its la
   }));
   expect(selectWorkStatuses(finished, parseStatusCommandOptions(["session-abc"]))[0]?.id).toBe("flt-now");
   expect(() => selectWorkStatuses(finished, parseStatusCommandOptions(["session-other"]))).toThrow("no work found");
+});
+
+test("single-handle status and wait resolution use targeted Spine lookups instead of full snapshot scans", async () => {
+  process.env.OPENSCOUT_BROKER_URL = "https://broker.test";
+  process.env.OPENSCOUT_BROKER_SOCKET_PATH = "/nonexistent/openscout-status-targeted-test.sock";
+  const requested: string[] = [];
+  const spineHeaders = { "content-type": "application/json", "scout-seq": "42", "scout-store": "store-1" };
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const request = input instanceof Request ? input : new Request(input, init);
+    const url = new URL(request.url);
+    requested.push(`${request.method} ${url.pathname}${url.search}`);
+    if (url.pathname === "/v1/flight/flt-target-1") {
+      return new Response(JSON.stringify({
+        record: {
+          id: "flt-target-1",
+          invocationId: "inv-target-1",
+          requesterId: "parent",
+          targetAgentId: "session-target-1",
+          state: "failed",
+          error: "Timed out after 60000ms waiting for Codex app-server startup (during thread/start).",
+          startedAt: 100,
+          completedAt: 200,
+          metadata: { bindingRef: "ref-target" },
+        },
+      }), { status: 200, headers: spineHeaders });
+    }
+    if (url.pathname === "/v1/invocation/inv-target-1") {
+      return new Response(JSON.stringify({
+        record: {
+          id: "inv-target-1",
+          requesterId: "parent",
+          requesterNodeId: "node-1",
+          targetAgentId: "session-target-1",
+          action: "consult",
+          task: "Review CLI",
+          messageId: "msg-target-1",
+          conversationId: "conv-1",
+          ensureAwake: true,
+          stream: true,
+          createdAt: 90,
+        },
+      }), { status: 200, headers: spineHeaders });
+    }
+    if (url.pathname === "/v1/flight" && url.searchParams.get("invocationId") === "inv-target-1") {
+      return new Response(JSON.stringify({
+        items: [{
+          id: "flt-target-1",
+          invocationId: "inv-target-1",
+          requesterId: "parent",
+          targetAgentId: "session-target-1",
+          state: "failed",
+          error: "Timed out after 60000ms waiting for Codex app-server startup (during thread/start).",
+          startedAt: 100,
+          completedAt: 200,
+          metadata: { bindingRef: "ref-target" },
+        }],
+        hasMore: false,
+      }), { status: 200, headers: spineHeaders });
+    }
+    if (url.pathname === "/v1/endpoint" && url.searchParams.get("actorId") === "session-target-1") {
+      return new Response(JSON.stringify({
+        items: [{
+          id: "ep-1",
+          agentId: "session-target-1",
+          nodeId: "node-1",
+          harness: "codex",
+          transport: "codex_app_server",
+          state: "idle",
+          cwd: "/repo",
+          sessionId: "session-target-1",
+          metadata: { model: "gpt-6.3-astra" },
+        }],
+        hasMore: false,
+      }), { status: 200, headers: spineHeaders });
+    }
+    return new Response(JSON.stringify({ error: "not found" }), { status: 404, headers: spineHeaders });
+  }) as unknown as typeof fetch;
+
+  const lines: string[] = [];
+  const context = createScoutCommandContext({
+    cwd: "/tmp/openscout-test",
+    env: {},
+    outputMode: "json",
+    stdout: (line) => lines.push(line),
+    stderr: () => undefined,
+    isTty: false,
+  });
+
+  await runStatusCommand(context, ["flt-target-1"]);
+  const parsed = JSON.parse(lines.join("\n")) as { work: Array<{ id: string; state: string; assignee?: { harness: string; model: string | null } }> };
+  expect(parsed.work).toHaveLength(1);
+  expect(parsed.work[0]).toMatchObject({
+    id: "flt-target-1",
+    state: "failed",
+    assignee: { harness: "codex", model: "gpt-6.3-astra" },
+  });
+  expect(requested).toContain("GET /v1/flight/flt-target-1");
+  expect(requested).toContain("GET /v1/invocation/inv-target-1");
+  expect(requested.some((entry) => entry.startsWith("GET /v1/endpoint?actorId=session-target-1"))).toBe(true);
+  expect(requested).not.toContain("GET /v1/head");
+  expect(requested.some((entry) => entry.startsWith("GET /v1/conversation"))).toBe(false);
+  expect(requested.some((entry) => entry.startsWith("GET /v1/actor"))).toBe(false);
+
+  requested.length = 0;
+  lines.length = 0;
+  await runStatusCommand(context, ["inv-target-1"]);
+  const invParsed = JSON.parse(lines.join("\n")) as { work: Array<{ id: string }> };
+  expect(invParsed.work[0]?.id).toBe("flt-target-1");
+  expect(requested).toContain("GET /v1/invocation/inv-target-1");
+  expect(requested.some((entry) => entry.startsWith("GET /v1/flight?invocationId=inv-target-1"))).toBe(true);
+  expect(requested).not.toContain("GET /v1/head");
+
+  requested.length = 0;
+  const resolvedFlight = await resolveScoutWaitReference("https://broker.test", "flt-target-1");
+  expect(resolvedFlight).toMatchObject({
+    found: true,
+    kind: "flight",
+    flightId: "flt-target-1",
+    invocationId: "inv-target-1",
+    messageId: "msg-target-1",
+    bindingRef: "ref-target",
+  });
+  expect(requested).not.toContain("GET /v1/head");
+
+  requested.length = 0;
+  const resolvedInv = await resolveScoutWaitReference("https://broker.test", "inv-target-1");
+  expect(resolvedInv).toMatchObject({
+    found: true,
+    kind: "invocation",
+    flightId: "flt-target-1",
+    invocationId: "inv-target-1",
+  });
+  expect(requested).not.toContain("GET /v1/head");
+});
+
+test("single-handle status fails closed when a targeted Spine read returns 500", async () => {
+  process.env.OPENSCOUT_BROKER_URL = "https://broker.test";
+  process.env.OPENSCOUT_BROKER_SOCKET_PATH = "/nonexistent/openscout-status-targeted-500.sock";
+  const requested: string[] = [];
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const request = input instanceof Request ? input : new Request(input, init);
+    const url = new URL(request.url);
+    requested.push(`${request.method} ${url.pathname}`);
+    return new Response(JSON.stringify({ error: "spine exploded" }), {
+      status: 500,
+      headers: { "content-type": "application/json" },
+    });
+  }) as unknown as typeof fetch;
+
+  const context = createScoutCommandContext({
+    cwd: "/tmp/openscout-test",
+    env: {},
+    stdout: () => undefined,
+    stderr: () => undefined,
+    isTty: false,
+  });
+
+  await expect(runStatusCommand(context, ["flt-target-500"]))
+    .rejects
+    .toThrow("Spine read failed");
+  expect(requested).toEqual(["GET /v1/flight/flt-target-500"]);
 });
