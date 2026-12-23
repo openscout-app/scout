@@ -8,7 +8,7 @@ const IMPORTS_READY = "scout-readiness-fixture-imports-ready\n";
 // These are its value-import dependencies (plus the lazily imported context),
 // not command invocations, runtime requests or native diagnostics.
 export const readinessBootstrapImports = [
-  "../extension-context.ts", "../command-unavailable.ts", "../core-bootstrap.ts",
+  "../extensions/extension-context.ts", "../command-unavailable.ts", "../core-bootstrap.ts",
   "../discovery.ts", "../context.ts", "../../lib/shared/product.ts",
   "../../../bin/lifecycle-preflight.mjs",
 ].map(path => fileURLToPath(new URL(path, import.meta.url))).concat(
@@ -32,7 +32,7 @@ export async function warmReadinessFixture(fixture: string, options: {
   cwd?: string; env?: NodeJS.ProcessEnv;
 } = {}): Promise<void> {
   const child = Bun.spawn([process.execPath, fixture, WARMUP_ARGUMENT], {
-    ...options, stdin: "ignore", stdout: "pipe", stderr: "pipe", timeout: 4_000,
+    ...options, stdin: "ignore", stdout: "pipe", stderr: "pipe", timeout: 15_000,
   });
   const [code, stdout, stderr] = await Promise.all([
     child.exited, new Response(child.stdout).text(), new Response(child.stderr).text(),

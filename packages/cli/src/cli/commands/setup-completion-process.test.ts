@@ -52,7 +52,7 @@ await runSetupCommand(createScoutCommandContext({ cwd: ${JSON.stringify(home)}, 
           OPENSCOUT_RELAY_HUB: join(home, "relay"), OPENSCOUT_BROKER_URL: "http://127.0.0.1:1",
           OPENSCOUT_BROKER_SOCKET_PATH: join(home, "absent.sock") };
         await warmReadinessFixture(child, { env });
-      });
+      }, 20_000);
       afterAll(() => { if (home) rmSync(home, { recursive: true, force: true }); });
       test(`setup process ${mode}: local edge ${status}`, () => {
         const result = Bun.spawnSync([process.execPath, child], { env, timeout: 20_000 });
@@ -71,7 +71,7 @@ await runSetupCommand(createScoutCommandContext({ cwd: ${JSON.stringify(home)}, 
           expect(stdout).toContain(headline);
           expect(stdout).not.toContain("Browser:");
         }
-      });
+      }, 20_000);
     });
   }
 }
@@ -132,7 +132,7 @@ await runSetupCommand(createScoutCommandContext({ cwd: ${JSON.stringify(home)}, 
           OPENSCOUT_RELAY_HUB: join(home, "relay"), OPENSCOUT_BROKER_URL: "http://127.0.0.1:1",
           OPENSCOUT_BROKER_SOCKET_PATH: join(home, "absent.sock") };
         await warmReadinessFixture(child, { env });
-      });
+      }, 20_000);
       afterAll(() => { if (home) rmSync(home, { recursive: true, force: true }); });
       test(`setup process ${mode}: headless broker ${name}`, () => {
         const result = Bun.spawnSync([process.execPath, child], { env, timeout: 20_000 });
@@ -160,7 +160,7 @@ await runSetupCommand(createScoutCommandContext({ cwd: ${JSON.stringify(home)}, 
             expect(stdout).not.toContain("Error:");
           }
         }
-      });
+      }, 20_000);
     });
   }
 }

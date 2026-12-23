@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
-import { startScoutMeshMcpBridge } from "../../mcp/mesh-bridge.ts";
+import { startScoutMeshMcpBridge } from "../../mcp/transport/mesh-bridge.ts";
 import { loadScoutCommandHandler } from "./index.ts";
 import { defaultMeshBridgeNodeName } from "./mesh-bridge.ts";
 import { buildUninstallPlan, executeUninstallPlan, looksLikeScoutMcpEntry, type UninstallDependencies } from "./uninstall.ts";

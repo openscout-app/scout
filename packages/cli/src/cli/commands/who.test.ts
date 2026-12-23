@@ -3,7 +3,7 @@ import { describe, expect, test } from "bun:test";
 import { createScoutCommandContext } from "../context.ts";
 import { renderWhoCommandHelp, runWhoCommand, selectWhoDisplayEntries } from "./who.ts";
 import { parseWhoCommandOptions } from "../options.ts";
-import type { ScoutWhoEntry } from "../../lib/core/broker/service.ts";
+import type { ScoutWhoEntry } from "../../lib/core/broker/directory.ts";
 
 describe("who command help", () => {
   test("documents routing discovery and qualified handles", () => {

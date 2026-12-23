@@ -5,7 +5,7 @@ import { join } from "node:path";
 
 import { findScoutExtension, scoutExtensionDigest } from "@openscout/runtime/extensions";
 
-import { mutateScoutExtension, readScoutExtensionInstallReceipt } from "../../cli/extension-install.ts";
+import { mutateScoutExtension, readScoutExtensionInstallReceipt } from "../../cli/extensions/extension-install.ts";
 import { bundledExtensionDigest, reconcileBundledExtensions } from "./reconcile.ts";
 
 function makeExtensionArtifact(dir: string, version: string, body: string): string {

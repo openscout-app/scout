@@ -42,6 +42,10 @@ local callers retain their asserted ordinary sender ID, so no card, hook, skill,
 or harness setup is required. This is the existing trusted-local-user model,
 not authenticated multi-tenant agent attribution.
 
+To show an API contract, name the file `<name>.openapi.yaml` or
+`<name>.openapi.json`. An OpenAPI 3.1 fragment with only the endpoints you add
+or change is enough. It is stored as text; the runtime does not validate it.
+
 Files must be regular files within the caller's worktree (or current directory
 outside Git). Save screenshots and recordings there before showing them. Both
 lexical and canonical paths pass the secret-path policy; symlink targets cannot

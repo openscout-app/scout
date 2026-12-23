@@ -11,17 +11,15 @@ import {
 } from "@openscout/runtime/config";
 import { sharedMcpPort, sharedMcpUrl } from "@openscout/runtime/extensions";
 import {
+  CLAUDE_PERMISSION_HOOK_WRAPPER,
+  HarnessHooks,
   claudeStatuslineCommandWrapperPath,
   isOpenScoutClaudeStatuslineCommand,
   readClaudeStatuslineDelegate,
-} from "@openscout/runtime/harnesses";
-import {
-  CLAUDE_PERMISSION_HOOK_WRAPPER,
-  HarnessHooks,
   scoutClaudeHookCommands,
-} from "../../../../runtime/src/harness-hooks.ts";
-import { systemdUserUnitDirectory, resolveSystemdUserUnitName } from "../../../../runtime/src/systemd-user-service.ts";
-import type { ManagedInstallRecord } from "../../../../runtime/src/managed-installs.ts";
+} from "@openscout/runtime/harnesses";
+import { systemdUserUnitDirectory, resolveSystemdUserUnitName } from "@openscout/runtime/daemon";
+import type { ManagedInstallRecord } from "@openscout/runtime/managed-installs";
 
 import type { ScoutCommandContext } from "../context.ts";
 import { ScoutCliError } from "../errors.ts";

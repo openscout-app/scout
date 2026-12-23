@@ -1,3 +1,5 @@
+import { radarDeliveryLabel } from "../../lib/radar-delivery.ts";
+import type { ObservedSessionDelivery } from "@openscout/protocol";
 /**
  * The Radar, Session and Hosts cards (`ui://scout/radar.html`), shown by
  * `session_radar`, `session_peek` and `host_list`.
@@ -33,6 +35,7 @@ type Identity = { nodeId?: string; harness?: string; nativeSessionId?: string };
 
 /** One session row, from a one-host radar, the fleet radar or the file sweep. */
 type Session = {
+  delivery?: ObservedSessionDelivery;
   identity?: Identity;
   host?: string;
   local?: boolean;
@@ -154,6 +157,7 @@ function rowOf(s: Session, fleet: boolean): Row {
     title,
     meta: [
       harnessLabel(s.identity?.harness),
+      radarDeliveryLabel(s.delivery),
       repoAt(s.repoName, s.branch, s.cwd),
       s.parentSessionId ? "subagent" : null,
       fleet && s.host && !s.local ? s.host : null,

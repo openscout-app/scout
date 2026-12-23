@@ -41,10 +41,10 @@ function expectNoReview(html: string) {
 test("Show removal and restoration distinguish dry runs, changes and no-ops without offering review", async () => {
   const card = await previewCard();
   for (const [removed, dryRun, changed, outcome] of [
-    [true, false, true, "Removed from Shows"],
-    [false, false, true, "Restored to Shows"],
-    [true, true, true, "Would remove from Shows"],
-    [false, true, true, "Would restore to Shows"],
+    [true, false, true, "Removed from Artifacts"],
+    [false, false, true, "Restored to Artifacts"],
+    [true, true, true, "Would remove from Artifacts"],
+    [false, true, true, "Would restore to Artifacts"],
     [true, false, false, "Already removed"],
     [false, false, false, "Already visible"],
     [true, true, false, "Already removed"],
@@ -95,7 +95,7 @@ test("the Show ID and review actions belong to the right result across publicati
   // Even if the host also supplies preview fields, this is a receipt.
   const removed = await card.result({ structuredContent: { ...publication, ...receipt, count: 1 } });
   expectNoReview(removed);
-  expect(removed).toContain("Removed from Shows");
+  expect(removed).toContain("Removed from Artifacts");
   expect(removed).toContain("1 item");
   expect(removed).not.toMatch(/Draft|Sample|Ready\?/u);
   const canvas = await card.result({ structuredContent: { title: "Canvas", audience: "Canvas", questions: ["Feedback?"] } });

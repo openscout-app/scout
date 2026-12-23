@@ -3,7 +3,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "no
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { startSharedScoutMcpServer } from "../../mcp/shared-http.ts";
+import { startSharedScoutMcpServer } from "../../mcp/transport/shared-http.ts";
 import { resolveLocalMcpProfile } from "../../mcp/local-tool-profile.ts";
 import { drainSharedMcpOptIn, readSharedMcpOptIn, writeSharedMcpOptIn } from "@openscout/runtime/extensions";
 

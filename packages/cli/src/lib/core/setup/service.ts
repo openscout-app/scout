@@ -20,7 +20,7 @@ import {
 } from "../../app/host/runtime-service-client.ts";
 import { resolveOpenScoutSupportPaths } from "@openscout/runtime/config";
 import { withScoutCoreCommandLock } from "./command-lock.ts";
-import { readScoutCapabilityMatrix } from "../broker/service.ts";
+import { readScoutCapabilityMatrix } from "../broker/transport.ts";
 
 export type ScoutDoctorReport = {
   currentDirectory: string;

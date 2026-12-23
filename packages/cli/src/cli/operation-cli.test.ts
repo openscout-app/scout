@@ -8,7 +8,7 @@ import {
   ROOMS_CONVENE_STATUS_OPERATION,
 } from "@openscout/runtime/operations";
 import { parseOperationCliArgs, renderOperationHelp } from "./operation-cli.ts";
-import { registerOperationTools } from "../mcp/operation-tools.ts";
+import { registerOperationTools } from "../mcp/tools/operation-tools.ts";
 
 describe("operation CLI & MCP projections", () => {
   test("parses positional, repeatable, alias, and JSON CLI flags from the operation schema", async () => {

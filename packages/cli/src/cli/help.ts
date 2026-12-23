@@ -4,7 +4,7 @@ import {
   listScoutExtensionCommands,
   listScoutPrimaryCommands,
 } from "./registry.ts";
-import { listScoutExtensions, type ScoutExtension } from "./extensions.ts";
+import { listScoutExtensions, type ScoutExtension } from "./extensions/extensions.ts";
 
 export function renderScoutExtensionLines(installed: ScoutExtension[]): string {
   const byName = new Map(installed.map((extension) => [extension.name, extension]));

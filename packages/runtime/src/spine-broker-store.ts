@@ -22,7 +22,7 @@ import {
 import type { ScoutBrokerMessageQuery } from "./broker-api.js";
 import { isBrokerRequesterWaitTimeoutStatusMessage } from "./broker-core-message-read-model.js";
 import type { BrokerInvocationDispatchJob } from "./broker-dispatch-job.js";
-import { newestWorkFlight } from "./broker-failed-work.js";
+import { invocationWorkId, newestWorkFlight } from "./broker-failed-work.js";
 import { matchesPendingInvocationResultReply, pendingInvocationResultReply } from "./broker-invocation-result-delivery-service.js";
 import { matchesPendingTerminalReport, pendingTerminalReport } from "./broker-terminal-report-delivery-service.js";
 import {
@@ -591,7 +591,8 @@ export class SpineBrokerStore {
       if (seen.has(flight.invocationId)) continue;
       seen.add(flight.invocationId);
       const inv = this.getInvocation(flight.invocationId);
-      if (inv && inv.collaborationRecordId === workId) {
+      // A Continue successor carries its work item only in metadata.
+      if (inv && invocationWorkId(inv) === workId) {
         invocations.push(inv);
       }
     }

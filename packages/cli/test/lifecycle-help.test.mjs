@@ -147,6 +147,12 @@ test("packages/cli/bin/scout.mjs: --version, -v, -V, and version never import di
       assert.equal(payload.version, "1.2.3");
       assert.equal(payload.commit, "0123456789abcdef0123456789abcdef01234567");
       assert.equal(payload.source, "package");
+      assert.deepEqual(payload.build, {
+        version: "1.2.3",
+        commit: "0123456789abcdef0123456789abcdef01234567",
+        builtAt: null,
+        stale: false,
+      });
       assert.equal(existsSync(marker), false, JSON.stringify(args));
     }
 

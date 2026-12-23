@@ -370,6 +370,30 @@ describe("EphemeralPresenceBus", () => {
       authGeneration: 1,
     });
     expect(resurrected).toEqual({ accepted: false, reason: "auth_generation_revoked", auditRowsWritten: 0 });
+
+    // Agent presence coin with demo anchor and container-relative pointer
+    const agentPub = bus.publish({
+      principalId: "agent.codex",
+      actorKind: "agent",
+      displayName: "Codex",
+      harness: "codex",
+      tabIncarnation: "run-1",
+      resourceKind: "project",
+      resourceId: "proj-1",
+      frameId: "frame-demo",
+      anchor: { surface: "demo", resourceId: "demo-1", revision: "rev-1", frameId: "frame-demo", normX: 0.5, normY: 0.4 },
+      pointer: { containerId: "demo-stage", normX: 0.5, normY: 0.4 },
+      activity: "working",
+    });
+    expect(agentPub.accepted).toBe(true);
+    expect(agentPub.auditRowsWritten).toBe(0);
+    expect(agentPub.state).toMatchObject({
+      actorKind: "agent",
+      harness: "codex",
+      frameId: "frame-demo",
+      activity: "working",
+      pointer: { containerId: "demo-stage", normX: 0.5, normY: 0.4 },
+    });
     db.close();
   });
 

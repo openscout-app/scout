@@ -12,7 +12,7 @@ import {
 } from "@openscout/protocol";
 import { LOCAL_MCP_TOOL_GROUPS, resolveLocalMcpProfile } from "./local-tool-profile.ts";
 import { createScoutMcpServer } from "./scout-mcp.ts";
-import { createSharedScoutTools } from "./shared-tools.ts";
+import { createSharedScoutTools } from "./transport/shared-tools.ts";
 
 type CallResult = { isError?: boolean; content?: Array<{ type: string; text?: string }>; structuredContent?: unknown };
 

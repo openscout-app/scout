@@ -1,14 +1,9 @@
 import { removedScoutVerbError } from "./removed-verbs.ts";
-import { prepareScoutExtensionContext } from "./extension-context-runner.ts";
-import { selectedScoutExtensionInvocation } from "./extension-context.ts";
-import {
-  resolveEffectiveLocalConfig,
-  resolveBrokerControlUrl,
-  resolveOpenScoutScoutHome,
-} from "@openscout/runtime/config";
-import { existsSync, statSync } from "node:fs";
-import { join } from "node:path";
-import { spawnSync } from "node:child_process";
+import { selectedScoutExtensionInvocation } from "./extensions/extension-context.ts";
+import { resolveEffectiveLocalConfig, resolveBrokerControlUrl } from "@openscout/runtime/local-config";
+import { resolveOpenScoutScoutHome } from "@openscout/runtime/support-paths";
+import { accessSync, constants, statSync } from "node:fs";
+import { basename, delimiter, join } from "node:path";
 import { homedir } from "node:os";
 import { parseScoutArgv } from "./argv.ts";
 import { isGuideFlag, isGuideQuestion } from "./bare-scout.ts";
@@ -20,9 +15,8 @@ import { resolveReservedScoutExtension, ScoutCommandUnavailableError, renderScou
 import { loadScoutCommandHandler } from "./commands/index.ts";
 import { renderScoutHelp } from "./help.ts";
 import { hasHelpFlagBeforeSeparator } from "./help-flag.ts";
-import { parseImplicitAskCommandOptions } from "./options.ts";
 import { findScoutCommandRegistration, unknownScoutCommandMessage } from "./registry.ts";
-import { findScoutExtension, runScoutExtension, scoutExtensionEnv } from "./extensions.ts";
+import { findScoutExtension, runScoutExtension, scoutExtensionEnv } from "./extensions/extensions.ts";
 import {
   normalizeCliBinaryMtimeMs,
   shouldEnsureBrokerUptodateForCommand,
@@ -83,7 +77,7 @@ async function main() {
       throw new ScoutCliError(`The guide is off here (--json or SCOUT_NO_GUIDE). To ask from a script: scout -p "${flags.question}"`);
     }
     if (action === "guide") {
-      const { runScoutGuide } = await import("./guide.ts");
+      const { runScoutGuide } = await import("./guide/guide.ts");
       const { readHarnessOrder } = await import("./commands/prompt.ts");
       await runScoutGuide(context, SCOUT_APP_VERSION, { harnessOrder: () => readHarnessOrder(context) }, undefined, flags);
     } else {
@@ -118,10 +112,12 @@ async function main() {
   const dispatchExtension = reservedExtension ?? (!registration ? findScoutExtension(command, context.env) : undefined);
   if (dispatchExtension?.refused) throw new ScoutCliError(dispatchExtension.refused);
   const brokerUrl = dispatchExtension?.api === 2 ? context.env.OPENSCOUT_BROKER_URL?.trim() || resolveBrokerControlUrl() : "";
-  const frame = dispatchExtension?.api === 2 ? prepareScoutExtensionContext({ extension: dispatchExtension, env: context.env,
-    selection: selectedScoutExtensionInvocation(), brokerUrl, ports: resolveEffectiveLocalConfig().ports,
-    cli: { version: SCOUT_APP_VERSION, executable: process.argv[1]!, runtimeExecutable: process.execPath,
-      output: input.outputMode === "json" ? "json" : "plain", cwd: context.cwd } }) : undefined;
+  const frame = dispatchExtension?.api === 2
+    ? (await import("./extensions/extension-context-runner.ts")).prepareScoutExtensionContext({ extension: dispatchExtension, env: context.env,
+      selection: selectedScoutExtensionInvocation(), brokerUrl, ports: resolveEffectiveLocalConfig().ports,
+      cli: { version: SCOUT_APP_VERSION, executable: process.argv[1]!, runtimeExecutable: process.execPath,
+        output: input.outputMode === "json" ? "json" : "plain", cwd: context.cwd } })
+    : undefined;
 
   // Help and diagnostics must not refresh/restart the service they describe.
   if (dispatchExtension?.api !== 2 && command !== "brief" && command !== "radar" && command !== "peek" && command !== "observer" && command !== "observers" && shouldEnsureBrokerUptodateForCommand(command, commandArgs)) {
@@ -178,6 +174,7 @@ async function main() {
     if (!command.startsWith("@") && !routeArgs.some(arg => routeFlags.includes(arg.split("=")[0]!))) {
       throw new ScoutCliError(unknownScoutCommandMessage(command, SCOUT_APP_VERSION));
     }
+    const { parseImplicitAskCommandOptions } = await import("./options.ts");
     const options = parseImplicitAskCommandOptions(implicitPromptArgs, defaultScoutContextDirectory(context));
     await adoptOperatorTerminalKeyFor("ask", commandArgs, context.env);
     const { runAskWithOptions } = await import("./commands/ask.ts");
@@ -230,17 +227,25 @@ let _scoutBinPath: string | null = null;
 function getScoutBinPath(): string {
   if (_scoutBinPath) return _scoutBinPath;
   const envBin = process.env.SCOUT_CLI_BIN?.trim();
-  if (envBin && existsSync(envBin)) {
-    _scoutBinPath = envBin;
-    return _scoutBinPath;
+  // Under Bun or Node, execPath identifies the interpreter, not the shim.
+  const candidates = [
+    envBin,
+    basename(process.execPath) === "scout" ? process.execPath : undefined,
+    join(homedir(), ".bun", "bin", "scout"),
+    ...(process.env.PATH ?? "").split(delimiter).filter(Boolean).map(dir => join(dir, "scout")),
+  ];
+  for (const candidate of candidates) {
+    if (!candidate) continue;
+    try {
+      accessSync(candidate, constants.X_OK);
+      if (!statSync(candidate).isFile()) continue;
+      _scoutBinPath = candidate;
+      return candidate;
+    } catch {
+      // Missing or not executable; keep searching.
+    }
   }
-  // Bun scripts: process.execPath is the bun binary, not the shim.
-  _scoutBinPath = join(homedir(), ".bun", "bin", "scout");
-  if (!existsSync(_scoutBinPath)) {
-    // Fallback: resolve via $PATH
-    _scoutBinPath = spawnSync("which", ["scout"], { encoding: "utf8" }).stdout.trim();
-  }
-  return _scoutBinPath;
+  return "";
 }
 
 function readCurrentCliMtime(): number | null {

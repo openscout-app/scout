@@ -58,7 +58,7 @@ import { liveActivityTokenRegistered } from "./live-activity.ts";
 import type { TailEvent } from "@openscout/runtime/harnesses";
 
 import { log } from "./log.ts";
-import { bridgeWebRequest } from "./web-request.ts";
+import { bridgeMcpAppCall, bridgeWebRequest } from "./web-request.ts";
 import { BRIDGE_WEB_STREAMS, bridgeEventStream, bridgeRuntimeStream } from "./web-stream.ts";
 import {
   MAX_SWITCHBOARD_AUDIO_BASE64_BYTES,
@@ -2663,6 +2663,19 @@ export const bridgeRouter = t.router({
       .subscription(async function* ({ input, signal }) {
         yield* bridgeEventStream(input.path, signal);
       }),
+  }),
+
+  // Scoped SEP-1865 MCP App tool execution for paired devices (iPad/iPhone).
+  // Keeps web.request strictly GET-only while routing tool calls through the
+  // host web server's per-extension allowlist (`/api/mcp-apps/ext/:verb/call`).
+  mcpApps: t.router({
+    invoke: protectedMobileProcedure
+      .input(z.object({
+        verb: z.string().regex(/^[a-z0-9][a-z0-9_-]{0,63}$/i).optional(),
+        name: z.string().min(1).max(200),
+        arguments: z.record(z.string(), z.unknown()).optional(),
+      }))
+      .mutation(({ input }) => bridgeMcpAppCall(input)),
   }),
 
   // -- Top-level procedures (no sub-router grouping) -----------------------

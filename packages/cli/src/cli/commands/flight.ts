@@ -1,17 +1,19 @@
+import type { flightFriction } from "@openscout/protocol";
+import { requestScoutBrokerJson } from "@openscout/runtime/broker-api";
+import { resolveBrokerSocketPathForBaseUrl } from "@openscout/runtime/broker-process-manager";
 import { resolveHost, resolveWebPort } from "@openscout/runtime/config";
 
 import type { ScoutCommandContext } from "../context.ts";
 import { ScoutCliError } from "../errors.ts";
 import {
   cancelScoutFlight,
-  isScoutFlightWaitTimeoutError,
   loadScoutFlight,
-  resolveScoutBrokerUrl,
-  ScoutFlightWaitError,
   steerScoutFlight,
   waitForScoutFlight,
-  type ScoutFlightRecord,
-} from "../../lib/core/broker/service.ts";
+} from "../../lib/core/broker/flights.ts";
+import { isScoutFlightWaitTimeoutError, ScoutFlightWaitError } from "@openscout/runtime/client";
+import { resolveScoutBrokerUrl } from "../../lib/core/broker/url.ts";
+import type { ScoutFlightRecord } from "../../lib/core/broker/transport.ts";
 
 const HELP_FLAGS = new Set(["--help", "-h"]);
 const DEFAULT_FLIGHT_WAIT_TIMEOUT_SECONDS = 30;
@@ -70,6 +72,7 @@ export function renderFlightCommandHelp(): string {
     "Follow an existing Scout ask flight.",
     "",
     "Commands:",
+    "  audit [--hours 24] [--json]        Recent outcomes and current blockers on this runtime (1–720 hours)",
     "  cancel <flightId> [--reason <text>] [--force]",
     "                                     Cancel or interrupt a queued/running flight (alias: interrupt)",
     "  steer <flightId> <prompt>          Send mid-turn steering input to an active flight",
@@ -200,6 +203,21 @@ export async function runFlightCommand(
   context: ScoutCommandContext,
   args: string[],
 ): Promise<void> {
+  if (args[0] === "audit" && !args.some(arg => HELP_FLAGS.has(arg))) {
+    const hours = args.length === 1 ? 24 : args.length === 3 && args[1] === "--hours" ? Number(args[2]) : NaN;
+    if (!Number.isInteger(hours) || hours < 1 || hours > 720) throw new ScoutCliError("Usage: scout flight audit [--hours 1..720]");
+    const url = resolveScoutBrokerUrl();
+    const report = await requestScoutBrokerJson<ReturnType<typeof flightFriction>>(url, `/v1/flights?frictionHours=${hours}`, {
+      socketPath: resolveBrokerSocketPathForBaseUrl(url) ?? undefined, signal: AbortSignal.timeout(10_000),
+    });
+    context.output.writeValue(report, r => [
+      `Retained outcomes in ${hours}h · ${Object.entries(r.outcomes).map(([k,v]) => v + " " + k).join(", ")} · ${r.undated} undated excluded`,
+      `Now · ${r.active} active · ${r.blocked} waiting or stalled · showing ${r.oldest.length}`,
+      ...Object.entries(r.reasons).map(([reason, count]) => `  ${reason} × ${count}`),
+      ...r.oldest.map(f => `  ${f.id}  ${f.target}  ${f.reason}  ${f.silentMs === null ? "unknown" : Math.floor(f.silentMs / 60000) + "m"} since last evidence`),
+    ].join("\n"));
+    return;
+  }
   const options = parseFlightCommandOptions(args);
   if (options.command === "help") {
     context.output.writeText(renderFlightCommandHelp());

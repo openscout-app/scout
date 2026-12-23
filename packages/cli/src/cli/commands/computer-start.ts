@@ -19,8 +19,7 @@ const EXECUTABLE_RELATIVE = join("Contents", "MacOS", "ScoutComputer");
 const DEFAULT_TIMEOUT_MS = 15_000;
 const POLL_INTERVAL_MS = 300;
 
-export const COMPUTER_START_HINT =
-  "Run `scout computer start` to launch Scout Computer in the background. For web browsing without Scout Computer, pass direct=true or screen='live' (CLI: `scout browser open <url> --direct --mode managed`).";
+export { COMPUTER_START_HINT } from "../../lib/core/computer.ts";
 
 export type ComputerStartDependencies = {
   platform: string;

@@ -66,7 +66,7 @@ export function recoverSessionInputDelivery(message: MessageRecord | undefined, 
     || !response.targetAgentId || response.targetAgentId !== receipt.targetAgentId
     || submitted?.kind !== "in_place" || submitted.state !== "submitted"
     || !isSessionReplyHarness(submitted.harness)
-    || !["herdr", "orca", "tmux", "rex", "t3", "claude-channel", "scout-computer", "lattices", "scout-app"].includes(submitted.via)
+    || !["herdr", "orca", "tmux", "rex", "t3", "claude-channel", "claude-attach", "scout-computer", "lattices", "scout-app"].includes(submitted.via)
     || typeof submitted.location !== "string" || !submitted.location
     || !submitted.sessionId || submitted.sessionId !== response.targetSessionId || submitted.sessionId !== receipt.targetSessionId) return null;
   const { scoutSessionInputAcceptance: _, ...metadata } = message.metadata ?? {};
@@ -122,6 +122,7 @@ export async function acceptSessionInput(
   catch { throw new Error("request_outcome_unknown: session input may have been submitted; retain the same request id"); }
   if (!result.ok) {
     if (result.code === "not_live") return null;
+    if (result.code === "in_place_failed" && result.nothingSent) return reject(result.code, result.detail);
     if (result.code === "in_place_failed") throw new Error("request_outcome_unknown: session input may have been submitted; retain the same request id");
     return reject(result.code, "The live session cannot accept input right now.");
   }

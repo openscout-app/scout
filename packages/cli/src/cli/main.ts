@@ -1,6 +1,6 @@
 import "../bun-bootstrap.ts";
 import { homedir } from "node:os";
-import { captureScoutExtensionSelection, rememberScoutExtensionSelection } from "./extension-context.ts";
+import { captureScoutExtensionSelection, rememberScoutExtensionSelection } from "./extensions/extension-context.ts";
 import { ScoutCommandUnavailableError, renderScoutCommandUnavailable } from "./command-unavailable.ts";
 import type { ScoutCommandContext } from "./context.ts";
 import { runCoreBootstrap } from "./core-bootstrap.ts";
@@ -13,7 +13,7 @@ import {
   assertOpenScoutInstanceIsolation,
   selectCliOpenScoutInstance,
   selectStatuslineOpenScoutInstance,
-} from "@openscout/runtime/config";
+} from "@openscout/runtime/instance";
 
 async function runCoreReadiness(command: string, context: ScoutCommandContext, args: string[]): Promise<void> {
   if (command === "__doctor-check") {
