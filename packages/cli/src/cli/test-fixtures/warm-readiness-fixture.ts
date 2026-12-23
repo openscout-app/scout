@@ -8,7 +8,7 @@ const IMPORTS_READY = "scout-readiness-fixture-imports-ready\n";
 // These are its value-import dependencies (plus the lazily imported context),
 // not command invocations, runtime requests or native diagnostics.
 export const readinessBootstrapImports = [
-  "../extension-context.ts", "../command-unavailable.ts", "../core-bootstrap.ts",
+  "../extensions/extension-context.ts", "../command-unavailable.ts", "../core-bootstrap.ts",
   "../discovery.ts", "../context.ts", "../../lib/shared/product.ts",
   "../../../bin/lifecycle-preflight.mjs",
 ].map(path => fileURLToPath(new URL(path, import.meta.url))).concat(
