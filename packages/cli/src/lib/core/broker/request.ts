@@ -167,14 +167,9 @@ export async function requestBrokerJson<T>(
   }
 }
 
-const UNREACHABLE_ERROR_CODES = new Set([
+const CONFIRMED_BROKER_ABSENT_CODES = new Set([
   "ENOENT",
   "ECONNREFUSED",
-  "ECONNRESET",
-  "EHOSTUNREACH",
-  "ENETUNREACH",
-  "ETIMEDOUT",
-  "EPIPE",
 ]);
 
 function extractErrorCode(error: unknown): string | undefined {
@@ -190,30 +185,27 @@ function extractErrorCode(error: unknown): string | undefined {
 }
 
 /**
- * Positively identify connection-absence failures (missing socket, refused
- * connection, timeout) so callers with an offline fallback (e.g. `session`
- * SQLite intake or `scope` offline preview) NEVER downgrade transport-policy,
- * HTTPS-enforcement, or attribution errors into offline mode.
+ * Positively identify confirmed pre-delivery broker absence (missing local
+ * Unix socket or refused TCP connection) so mutation paths with offline
+ * fallbacks (`session` SQLite intake, `scope` offline preview) never swallow
+ * ambiguous mid-flight failures (`ECONNRESET`, `EPIPE`, timeouts, aborts),
+ * TLS certificate errors (`fetch failed`), or transport/attribution policy
+ * rejections.
  */
-export function isBrokerUnreachableError(error: unknown): boolean {
+export function isConfirmedBrokerAbsentError(error: unknown): boolean {
   if (error instanceof ScoutCliError || error instanceof ScoutBrokerHttpError) {
     return false;
   }
   const code = extractErrorCode(error);
-  if (code && UNREACHABLE_ERROR_CODES.has(code)) {
-    return true;
+  if (code) {
+    return CONFIRMED_BROKER_ABSENT_CODES.has(code);
   }
   if (error instanceof Error) {
-    if (error.name === "TimeoutError" || error.name === "AbortError") {
-      return true;
-    }
     const msg = error.message;
     if (
       msg.includes("ECONNREFUSED")
       || msg.includes("Scout broker socket does not exist")
       || msg.includes("Broker is not reachable")
-      || msg.includes("Unable to connect")
-      || msg.includes("fetch failed")
     ) {
       return true;
     }

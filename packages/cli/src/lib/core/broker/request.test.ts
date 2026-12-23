@@ -11,7 +11,7 @@ import {
   setUnsignedOperatorClaimPolicy,
 } from "@openscout/runtime/client";
 import { ScoutCliError } from "../../shared/errors.ts";
-import { createBrokerJsonRequest, isBrokerUnreachableError, requestBrokerJson } from "./request.ts";
+import { createBrokerJsonRequest, isConfirmedBrokerAbsentError, requestBrokerJson } from "./request.ts";
 import { directoryAgentSenderId, isOperatorSenderId } from "./sender.ts";
 import { ackInboxItem, claimInboxItem, nackInboxItem } from "../../../mcp/scout-channel.ts";
 
@@ -213,20 +213,28 @@ describe("unified broker JSON request client", () => {
     ]);
   });
 
-  test("isBrokerUnreachableError distinguishes connection absence from transport-policy and HTTP errors", async () => {
-    expect(isBrokerUnreachableError(Object.assign(new Error("connect failed"), { code: "ECONNREFUSED" }))).toBe(true);
-    expect(isBrokerUnreachableError(Object.assign(new Error("missing sock"), { code: "ENOENT" }))).toBe(true);
-    expect(isBrokerUnreachableError(Object.assign(new Error("timed out"), { name: "TimeoutError" }))).toBe(true);
-    expect(isBrokerUnreachableError(new Error("Scout broker socket does not exist: /tmp/x.sock"))).toBe(true);
+  test("isConfirmedBrokerAbsentError accepts only pre-delivery absence and rejects ambiguous/policy/TLS failures", async () => {
+    expect(isConfirmedBrokerAbsentError(Object.assign(new Error("connect failed"), { code: "ECONNREFUSED" }))).toBe(true);
+    expect(isConfirmedBrokerAbsentError(Object.assign(new Error("missing sock"), { code: "ENOENT" }))).toBe(true);
+    expect(isConfirmedBrokerAbsentError(new TypeError("fetch failed", { cause: { code: "ECONNREFUSED" } }))).toBe(true);
+    expect(isConfirmedBrokerAbsentError(new Error("Scout broker socket does not exist: /tmp/x.sock"))).toBe(true);
+
+    // Ambiguous mid-flight errors, timeouts, aborts, and TLS cert errors must NOT trigger offline fallback.
+    expect(isConfirmedBrokerAbsentError(Object.assign(new Error("reset"), { code: "ECONNRESET" }))).toBe(false);
+    expect(isConfirmedBrokerAbsentError(Object.assign(new Error("broken pipe"), { code: "EPIPE" }))).toBe(false);
+    expect(isConfirmedBrokerAbsentError(Object.assign(new Error("timed out"), { name: "TimeoutError" }))).toBe(false);
+    expect(isConfirmedBrokerAbsentError(Object.assign(new Error("aborted"), { name: "AbortError" }))).toBe(false);
+    expect(isConfirmedBrokerAbsentError(new TypeError("fetch failed", { cause: { code: "DEPTH_ZERO_SELF_SIGNED_CERT" } }))).toBe(false);
+    expect(isConfirmedBrokerAbsentError(new TypeError("fetch failed"))).toBe(false);
 
     // HTTP errors, CLI errors, and transport-policy refusals must NOT trigger offline fallback.
-    expect(isBrokerUnreachableError(new ScoutCliError("bad request"))).toBe(false);
-    expect(isBrokerUnreachableError(new ScoutBrokerHttpError(403, "/v1/roles/x/materialize", "denied"))).toBe(false);
-    expect(isBrokerUnreachableError(new Error("Scout broker socket-only request has no socket path"))).toBe(false);
-    expect(isBrokerUnreachableError(new Error("Remote Scout broker requires HTTPS"))).toBe(false);
-    expect(isBrokerUnreachableError(new Error("Operator attribution is unavailable: broker identity could not be verified"))).toBe(false);
+    expect(isConfirmedBrokerAbsentError(new ScoutCliError("bad request"))).toBe(false);
+    expect(isConfirmedBrokerAbsentError(new ScoutBrokerHttpError(403, "/v1/roles/x/materialize", "denied"))).toBe(false);
+    expect(isConfirmedBrokerAbsentError(new Error("Scout broker socket-only request has no socket path"))).toBe(false);
+    expect(isConfirmedBrokerAbsentError(new Error("Remote Scout broker requires HTTPS"))).toBe(false);
+    expect(isConfirmedBrokerAbsentError(new Error("Operator attribution is unavailable: broker identity could not be verified"))).toBe(false);
 
-    // Verify actual socket-only error from requestBrokerJson is NOT classified as unreachable.
+    // Verify actual socket-only error from requestBrokerJson is NOT classified as broker absence.
     let socketPolicyError: unknown;
     try {
       await requestBrokerJson("http://127.0.0.1:1", "/v1/aliases", undefined, {
@@ -236,7 +244,7 @@ describe("unified broker JSON request client", () => {
     } catch (error) {
       socketPolicyError = error;
     }
-    expect(isBrokerUnreachableError(socketPolicyError)).toBe(false);
+    expect(isConfirmedBrokerAbsentError(socketPolicyError)).toBe(false);
   });
 
   test("setBrokerRequestEnvResolver isolates callers omitting options.env from process.env attribution keys and enables per-call claim rewrites", async () => {
