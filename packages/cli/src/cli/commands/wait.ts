@@ -19,7 +19,7 @@ import {
   resolveScoutWaitReference,
   waitForScoutInvocation,
   type ScoutWaitResolution,
-} from "../../lib/core/broker/service.ts";
+} from "../../lib/core/broker/flights.ts";
 import {
   formatTargetHarnessError,
   type ScoutErrorOrigin,

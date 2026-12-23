@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "description": "Shrink-only boundary ratchet for packages/cli/src (workspace escapes, layer inversions, sibling command edges, hot-path O(N) scans, cold-start heavy imports, command process.exit, bare service.ts files, uncurated @openscout/runtime imports, and broker/service.ts value fan-in). Counts may only decrease toward 0.",
-  "totalHits": 215,
+  "totalHits": 204,
   "rules": {
     "workspace_escape": {
       "packages/cli/src/cli/extensions/extension-descriptor-witness.ts": 1
@@ -161,22 +161,11 @@
       "packages/cli/src/node-onboarding.ts": 4
     },
     "broker_service_importer": {
-      "packages/cli/src/cli/commands/ask.ts": 1,
-      "packages/cli/src/cli/commands/card.ts": 1,
-      "packages/cli/src/cli/commands/flight.ts": 1,
       "packages/cli/src/cli/commands/match.ts": 1,
-      "packages/cli/src/cli/commands/reply.ts": 1,
       "packages/cli/src/cli/commands/session.ts": 1,
-      "packages/cli/src/cli/commands/up.ts": 1,
-      "packages/cli/src/cli/commands/wait.ts": 1,
-      "packages/cli/src/cli/commands/who.ts": 1,
-      "packages/cli/src/cli/interpret.ts": 1,
       "packages/cli/src/lib/core/agents.ts": 1,
       "packages/cli/src/lib/core/broker/ask.ts": 1,
-      "packages/cli/src/mcp/agent-directory.ts": 1,
-      "packages/cli/src/mcp/apps/register-mcp-apps.ts": 1,
       "packages/cli/src/mcp/default-dependencies.ts": 1,
-      "packages/cli/src/mcp/scout-mcp.ts": 1,
       "packages/cli/src/mcp/transport/scout-channel.ts": 1
     }
   }

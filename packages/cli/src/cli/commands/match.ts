@@ -13,11 +13,8 @@ import { findNearestProjectRoot } from "@openscout/runtime/setup";
 import type { ScoutCommandContext } from "../context.ts";
 import { defaultScoutContextDirectory } from "../context.ts";
 import { ScoutCliError } from "../errors.ts";
-import {
-  matchScoutRendezvous,
-  sendScoutMessage,
-  type ScoutMessagePostResult,
-} from "../../lib/core/broker/service.ts";
+import { matchScoutRendezvous } from "../../lib/core/broker/transport.ts";
+import { sendScoutMessage, type ScoutMessagePostResult } from "../../lib/core/broker/service.ts";
 import { resolveScoutMatchParticipantId, resolveScoutSenderId } from "../../lib/core/broker/sender.ts";
 import { renderScoutMessagePostResult } from "../../lib/ui/terminal/broker.ts";
 import { formatScoutRoutingError } from "../../lib/core/broker/routing-error.ts";

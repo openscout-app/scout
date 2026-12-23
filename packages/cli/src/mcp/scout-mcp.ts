@@ -9,7 +9,7 @@ import { createScoutComputerClient, createScoutWindowManager } from "@openscout/
 
 import { chatListeningRequest } from "../lib/core/chat-listening.ts";
 import { createBrokerJsonRequest } from "../lib/core/broker/request.ts";
-import { cancelScoutFlight } from "../lib/core/broker/service.ts";
+import { cancelScoutFlight } from "../lib/core/broker/flights.ts";
 import { readScoutBoard } from "../lib/core/broker/board.ts";
 import { resolveScoutBrokerUrl } from "../lib/core/broker/url.ts";
 import { resolveExplicitSessionId } from "../lib/session-env.ts";

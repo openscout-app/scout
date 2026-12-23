@@ -31,7 +31,7 @@ Dependencies flow strictly downward. No lower layer imports a higher layer, and 
 
 `scripts/check-cli-boundaries.ts` enforces this contract on every `bun run check` using a shrink-only baseline (`scripts/cli-boundaries-baseline.json`):
 
-- **Layer rules:** `lib/` never imports `cli/` or `mcp/`; `mcp/` never imports `cli/`; `cli/` never imports `mcp/` (except the MCP/channel launcher commands in `cli/commands/{mcp,mcp-install,mcp-install-wiring,channel}.ts`).
+- **Layer rules:** `lib/` never imports `cli/` or `mcp/`; `mcp/` never imports `cli/` (`0` violations); `cli/` never imports `mcp/` (`0` violations, with MCP/channel/mesh-bridge launchers explicitly allowlisted in `cli/commands/{mcp,mcp-install,mcp-install-wiring,channel,mesh-bridge}.ts`).
 - **Workspace isolation:** relative imports never escape `packages/cli/`.
 - **Command discipline:** commands avoid sibling command imports and avoid `process.exit()` (prefer `ScoutCliError` / `process.exitCode` so piped stdout drains cleanly).
 - **Cold-start and hot-path fences:** `COLD_START_FILES` (`statusline.ts`, `cli/main.ts`, `cli/main-dispatch.ts`, `cli/discovery-env.ts`, `cli/extensions/extension-context.ts`) cannot statically import broad runtime barrels (`@openscout/runtime`, `@openscout/runtime/config`); hot paths (`ask`, `wait`, `statusline`, `main-dispatch`) cannot pull full registry snapshots (`loadSpineScopedContext` / `loadSpineLiveSessionContext`).
@@ -53,21 +53,24 @@ packages/cli/src/
     schemas.ts, helpers.ts, default-dependencies.ts, local-tool-profile.ts, agent-directory.ts
     tools/           All MCP tool registrars (strictly zero direct process.env / process.cwd reads)
     transport/       Shared HTTP daemon, stdio lifecycle, peer-process identity, Codex threads,
-                     Scout channel, mailbox notifications, mesh bridge, and MCP events
+                     Scout channel, mailbox notifications, mesh bridge runtime, and MCP events
     apps/            HTML MCP App bundles and registration
   lib/
     core/
       broker/
         request.ts   Unified runtime JSON client (UDS-first, socket-only fence, error formatting)
-        transport.ts Health, node/context/snapshot/capability/catalog/invocation reads
+        transport.ts Health, node/context/snapshot/capability/catalog/invocation/rendezvous reads
         url.ts       Runtime URL resolution
         sender.ts    Sender & session identity resolution
+        harnesses.ts Supported Scout/local harness parsing
+        flights.ts   Flight & invocation lookup, wait resolution/streaming, cancel, steer, interrupt
+        directory.ts Agent roster tags, directory reads, and `who` listing
         board.ts     Boards, work items, claims, checkpoints, moves, lifecycles, derived records
         labels.ts    Label briefs, feeds, and cancel targets
-        messages.ts  Channel ids/names, message/feed/activity reads, read cursors, watch streams
+        messages.ts  Channel ids/names, message/feed/activity reads, read cursors, task replies, watch
         voice.ts     Relay voice config, on-air lock, and optional ffplay speech output
         ask*.ts      Ask command dispatch, inline waits, runtime retries, and direct fallback
-        service.ts   Remaining ask/flight/delivery/agent-registration orchestration
+        service.ts   Remaining ask/delivery/agent-registration orchestration
       agents.ts, crew.ts, machines.ts, tail.ts
       mesh/          Mesh discovery, trust, peer fetches, and remote read helpers
       setup/         Headless onboarding, readiness, runtime probes, and command locks

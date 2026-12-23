@@ -1,6 +1,6 @@
 import type { ScoutActivityItem } from "../../core/broker/messages.ts";
 import type { ScoutBrokerMessageRecord } from "../../core/broker/transport.ts";
-import type { ScoutWhoEntry } from "../../core/broker/service.ts";
+import type { ScoutWhoEntry } from "../../core/broker/directory.ts";
 import {
   formatScoutLastSeen,
   formatScoutTimestamp,

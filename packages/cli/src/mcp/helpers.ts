@@ -21,7 +21,7 @@ import type { ScoutReplyContext } from "@openscout/protocol";
 import { resolveHost, resolveWebPort } from "@openscout/runtime/config";
 import * as z from "zod/v4";
 import type { ScoutAgentBrokerFeed, ScoutFlightRecord } from "../lib/core/broker/transport.ts";
-import type { ScoutInvocationLifecycleRecord } from "../lib/core/broker/service.ts";
+import type { ScoutInvocationLifecycleRecord } from "../lib/core/broker/flights.ts";
 import type { ScoutLabelBrief, ScoutLabelFeed } from "../lib/core/broker/labels.ts";
 import type { ScoutTrackedWorkItem } from "../lib/core/broker/board.ts";
 import type { ScoutAskReceipt } from "../lib/core/broker/ask-types.ts";

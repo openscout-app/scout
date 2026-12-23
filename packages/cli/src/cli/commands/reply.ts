@@ -5,7 +5,7 @@ import type { ScoutCommandContext } from "../context.ts";
 import { defaultScoutContextDirectory } from "../context.ts";
 import { unknownScoutFlagMessage } from "../registry.ts";
 import { readTaskImage } from "../../lib/core/task-image.ts";
-import { replyToScoutTask } from "../../lib/core/broker/service.ts";
+import { replyToScoutTask } from "../../lib/core/broker/messages.ts";
 import { resolveScoutSenderId } from "../../lib/core/broker/sender.ts";
 
 export function renderReplyCommandHelp(): string {

@@ -31,7 +31,8 @@ import {
   readScoutBrokerHealth,
   readScoutBrokerSnapshotResult,
 } from "./transport.ts";
-import { requireScoutDirectory, waitForScoutFlight } from "./service.ts";
+import { requireScoutDirectory } from "./directory.ts";
+import { waitForScoutFlight } from "./flights.ts";
 import { ScoutFlightWaitError } from "@openscout/runtime/client";
 import { resolveMeshEnrollPeerUrls, type MeshTrustFetch } from "../mesh/trust-service.ts";
 import { loadMeshStatus } from "../mesh/service.ts";

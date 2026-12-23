@@ -25,7 +25,7 @@ import {
   listScoutAgents,
   loadScoutRosterTags,
   type ScoutWhoEntry,
-} from "../lib/core/broker/service.ts";
+} from "../lib/core/broker/directory.ts";
 import { resolveScoutBrokerUrl } from "../lib/core/broker/url.ts";
 import { basename, resolve } from "node:path";
 import { findNearestProjectRoot, loadResolvedRelayAgents } from "@openscout/runtime/setup";

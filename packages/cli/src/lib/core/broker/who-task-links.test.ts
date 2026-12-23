@@ -1,7 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import type { CollaborationRecord, ConversationDefinition, InvocationRequest } from "@openscout/protocol";
 
-import { existingConversationForChannelId, scoutWhoTaskLinks } from "./service.ts";
+import { existingConversationForChannelId } from "./service.ts";
+import { scoutWhoTaskLinks } from "./directory.ts";
 
 function invocation(input: Partial<InvocationRequest> & Pick<InvocationRequest, "id" | "targetAgentId" | "task" | "createdAt">): InvocationRequest {
   return {

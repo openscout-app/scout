@@ -42,7 +42,7 @@ describe("runUpCommand", () => {
     mock.module("../../lib/core/agents.ts", () => ({
       upScoutAgent,
     }));
-    mock.module("../../lib/core/broker/service.ts", () => ({
+    mock.module("../../lib/core/broker/harnesses.ts", () => ({
       parseScoutHarness: (value?: string) => value,
       parseScoutLocalHarness: (value?: string) => value,
     }));
@@ -96,7 +96,7 @@ describe("runUpCommand", () => {
         throw new Error("unexpected startup");
       }),
     }));
-    mock.module("../../lib/core/broker/service.ts", () => ({
+    mock.module("../../lib/core/broker/harnesses.ts", () => ({
       parseScoutHarness: (value?: string) => value,
       parseScoutLocalHarness: (value?: string) => value,
     }));
