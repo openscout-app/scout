@@ -62,7 +62,7 @@ body{font:var(--fs)/1.45 var(--sans);font-feature-settings:"ss01","cv11";color:v
 </head>
 <body>
 <div id="app"></div>
-<script type="module">// scout-mcp-inline-concise/packages/cli/src/mcp/apps/host-bridge.ts
+<script type="module">// packages/cli/src/mcp/apps/host-bridge.ts
 var PROTOCOL_VERSION = "2026-01-26";
 var DEFAULT_REQUEST_TIMEOUT_MS = 60000;
 var METHOD_NOT_FOUND = -32601;
@@ -381,7 +381,7 @@ function applyHostStyleVariables(variables, root = document.documentElement) {
   }
 }
 
-// scout-mcp-inline-concise/packages/cli/src/mcp/apps/ui-kit.ts
+// packages/cli/src/mcp/apps/ui-kit.ts
 function esc(text) {
   return String(text ?? "").replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;");
 }
@@ -389,7 +389,7 @@ function scoutMark() {
   return `<svg class="scout-mark" viewBox="0 0 18 18" fill="none" aria-hidden="true"><path d="M9 1 16 5v8l-7 4-7-4V5Z" stroke="currentColor" stroke-width="1.65" stroke-linejoin="round"/><path d="M9 4.43 13 6.71v4.58L9 13.57 5 11.29V6.71Z" fill="currentColor"/></svg>`;
 }
 
-// scout-mcp-inline-concise/packages/cli/src/mcp/apps/work-link.ts
+// packages/cli/src/mcp/apps/work-link.ts
 async function openWorkLink(app, url) {
   const caps = app.getHostCapabilities();
   const local = ["127.0.0.1", "localhost", "[::1]"].includes(url.hostname);
@@ -419,7 +419,7 @@ async function openWorkLink(app, url) {
   }
 }
 
-// scout-mcp-inline-concise/packages/cli/src/mcp/apps/card.ts
+// packages/cli/src/mcp/apps/card.ts
 var ACTION_CAP = 2;
 var BUILD_META_KEY = "openscout/build";
 var WEB_META_KEY = "openscout/web";
@@ -637,7 +637,7 @@ class Card {
   }
 }
 
-// scout-mcp-inline-concise/packages/cli/src/mcp/apps/show-preview-client.ts
+// packages/cli/src/mcp/apps/show-preview-client.ts
 var pending;
 var view = null;
 var feedback = "";
@@ -660,7 +660,7 @@ function readResult(result, args = {}) {
       return { error: "Scout did not confirm the requested visibility change." };
     }
     const status = dryRun ? "Dry run" : changed ? "Applied" : "Unchanged";
-    const outcome = !changed ? removed ? "Already removed" : "Already visible" : dryRun ? removed ? "Would remove from Shows" : "Would restore to Shows" : removed ? "Removed from Shows" : "Restored to Shows";
+    const outcome = !changed ? removed ? "Already removed" : "Already visible" : dryRun ? removed ? "Would remove from Artifacts" : "Would restore to Artifacts" : removed ? "Removed from Artifacts" : "Restored to Artifacts";
     return { status, outcome, id, count };
   }
   if (!Array.isArray(data.paths) && !data.initialPreview && !str(data.url) && !str(data.title) && !str(data.caption)) {

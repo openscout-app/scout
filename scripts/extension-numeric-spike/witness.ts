@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pair, flags, clearCloseOnExecForNegativeControl } from "./pair.ts";
 import { createExtensionChannelCandidate, ChannelIoError } from "../../packages/runtime/src/extension-channel-io.ts";
-import { checkReclaimedDescriptors, type DescriptorForm, type WitnessEvent } from "../../packages/cli/src/cli/extension-descriptor-witness.ts";
+import { checkReclaimedDescriptors, type DescriptorForm, type WitnessEvent } from "../../packages/cli/src/cli/extensions/extension-descriptor-witness.ts";
 import { INHERITED_DESCRIPTOR_LAYOUTS, MAX_INHERITED_DESCRIPTOR_SLOT } from "../../packages/runtime/src/inherited-descriptors.ts";
 export type AsyncWitnessOptions = { io?: "async"; mode?: "normal" | "timeout" | "cancel" | "crash" | "read-timeout" | "read-cancel" };
 type AnyFault = Fault | "cancel-double-close";

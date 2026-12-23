@@ -5,12 +5,13 @@
  * so Ready is decided from the flight's state alone. After the write,
  * {@link TaskReadyNotifier} rings the operator once per flight.
  * {@link BrokerTaskReadyService} sets the mark on a running task and carries
- * out the operator's two moves, Continue and Hold.
+ * out the operator's three moves: Done, Continue and Hold.
  */
 import {
   TASK_READY_KEY,
   TASK_READY_NOTIFY_KEY,
   flightFinishedForReady,
+  flightWaitingOn,
   taskReadyNotify,
   taskReadyOf,
   taskReadySummary,
@@ -120,6 +121,22 @@ export function planContinuedWorkItem(record: WorkItemRecord, input: { now: numb
   };
 }
 
+/** Done: the operator finished it. A review it was in counts as accepted. */
+export function planDoneWorkItem(record: WorkItemRecord, input: { now: number }): WorkItemRecord | undefined {
+  if (isWorkItemSettled(record)) return undefined;
+  const { [TASK_READY_PRIOR_ACCEPTANCE_KEY]: _prior, ...metadata } = record.metadata ?? {};
+  return {
+    ...record,
+    state: "done",
+    acceptanceState: record.acceptanceState === "none" ? "none" : "accepted",
+    nextMoveOwnerId: undefined,
+    waitingOn: undefined,
+    completedAt: record.completedAt ?? input.now,
+    updatedAt: Math.max(input.now, record.updatedAt),
+    metadata,
+  };
+}
+
 function isWorkItemSettled(record: WorkItemRecord): boolean {
   return record.state === "done" || record.state === "cancelled" || record.acceptanceState === "accepted";
 }
@@ -183,6 +200,13 @@ export class TaskReadyNotifier {
 // ---------------------------------------------------------------------------
 // Moves
 
+/** A flight waiting on review completes with the summary the operator reviewed. */
+function finishReviewedFlight(flight: FlightRecord, now: number): FlightRecord {
+  const { waitingOn: _waitingOn, ...metadata } = flight.metadata ?? {};
+  const reviewed = flightWaitingOn(flight)?.summary;
+  return { ...flight, state: "completed", completedAt: now, output: flight.output ?? reviewed ?? flight.summary, metadata };
+}
+
 type Task = { invocation: InvocationRequest; flight: FlightRecord };
 
 export type BrokerTaskReadyServiceOptions = {
@@ -195,6 +219,8 @@ export type BrokerTaskReadyServiceOptions = {
   workItem: (invocation: InvocationRequest) => WorkItemRecord | undefined;
   recordWorkItem: (record: WorkItemRecord) => Promise<void>;
   appendWorkEvent: (event: CollaborationEvent) => Promise<void>;
+  /** Close the task's work item for the operator's Done, when nothing else on it is still running. */
+  settleWorkItem: (task: Task, input: { actorId: string; now: number }) => Promise<void>;
   /**
    * Deliver "Continue" into the task's session: a follow-up on a task that is
    * still open, or a successor in the same session for a finished one.
@@ -233,19 +259,34 @@ export class BrokerTaskReadyService {
     return { ok: true, invocationId: invocation.id, flightId: current.id, notify: taskReadyNotify(invocation, current) };
   }
 
-  /** The operator's Continue or Hold on a Ready task. */
+  /** The operator's Done, Continue or Hold on a Ready task. */
   async decide(input: { ref: string; decision: TaskReadyDecision; actorId: string; requestId?: string }): Promise<TaskReadyDecideResponse> {
     if (input.actorId !== this.options.operatorActorId) throw new TaskReadyError(403, "only the operator decides a Ready task");
     const task = await this.localTask(input.ref);
     const { invocation } = task;
     const flight = this.options.flight(task.flight.id) ?? task.flight;
     const ready = taskReadyOf(flight);
+    // A retried Done whose first answer was lost.
+    if (ready?.state === "done" && input.decision === "done") {
+      return { ok: true, invocationId: invocation.id, flightId: flight.id, decision: "done", ready };
+    }
     if (!ready || ready.state !== "ready") {
       throw new TaskReadyError(409, `task ${invocation.id} is not Ready${ready ? ` (${ready.state})` : ""}`);
     }
     const now = this.now();
-    const work = this.options.workItem(invocation);
 
+    if (input.decision === "done") {
+      // Close the work first: if that fails, the task is still Ready for another try.
+      await this.options.settleWorkItem({ invocation, flight }, { actorId: input.actorId, now });
+      const latest = this.options.flight(flight.id) ?? flight;
+      const done: TaskReady = { ...(taskReadyOf(latest) ?? ready), state: "done", doneAt: now, doneById: input.actorId };
+      const settled = isTerminalFlightState(latest.state) ? latest : finishReviewedFlight(latest, now);
+      // Null, not absent: the flight writer keeps a finished flight's older metadata keys.
+      await this.options.recordFlight({ ...settled, metadata: { ...settled.metadata, nextMoveOwnerId: null, [TASK_READY_KEY]: done } });
+      return { ok: true, invocationId: invocation.id, flightId: flight.id, decision: "done", ready: done };
+    }
+
+    const work = this.options.workItem(invocation);
     if (input.decision === "hold") {
       const held: TaskReady = { ...ready, heldAt: now, heldById: input.actorId };
       await this.options.recordFlight({ ...flight, metadata: { ...flight.metadata, [TASK_READY_KEY]: held } });

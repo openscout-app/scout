@@ -1,6 +1,6 @@
 {
   "name": "@openscout/scout",
-  "version": "0.11.0",
+  "version": "0.11.1",
   "mcpName": "io.github.openscout-app/scout",
   "description": "A local-first runtime for coding agents. Coordinate Claude Code, Codex, Cursor and more across projects and machines from your terminal or through MCP.",
   "keywords": [
@@ -89,7 +89,7 @@
     "prepack": "bun run build && node ../../scripts/prepare-publish-manifest.mjs .",
     "postpack": "node ../../scripts/restore-publish-manifest.mjs .",
     "postpublish": "node ../../scripts/restore-publish-manifest.mjs .",
-    "check": "tsc -p tsconfig.json",
+    "check": "bun ../../scripts/typecheck.mjs",
     "test:source": "bun run --cwd ../board-app build && bun ./scripts/test-source.ts"
   },
   "publishConfig": {

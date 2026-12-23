@@ -77,11 +77,19 @@ test("a PID-bound Claude channel takes precedence over a pane but is not a durab
   const reads: unknown[] = [];
   const route = await inspectSessionInputRoute(claude, deps({
     findClaudeRecord: async () => record({ status: "busy", tmux }),
-    askClaudeChannel: async request => { reads.push(request); return { ok: true, hostPid: 42 }; },
+    askClaudeChannel: async request => { reads.push(request); return { ok: true, sessionId, hostPid: 42 }; },
   }));
   expect(reads).toEqual([{ op: "ping", sessionId }]);
   expect(route).toMatchObject({ kind: "live_direct", via: "claude-channel", activity: "busy",
     canSteerWhileBusy: true, canQueue: false, alternatives: ["live_host"] });
+});
+
+test("a stale channel prevents a fallback to a terminal even when the pane is known", async () => {
+  const route = await inspectSessionInputRoute(claude, deps({
+    findClaudeRecord: async () => record({ tmux }),
+    askClaudeChannel: async () => ({ ok: true, sessionId, hostPid: 999 }),
+  }));
+  expect(route).toMatchObject({ kind: "handoff_only", via: null });
 });
 
 test("a T3 Code thread is a direct transport that queues a busy turn's input", async () => {
@@ -105,7 +113,6 @@ test.each([
     locateProcess: async () => inOrca ? orca : null,
     findClaudeRecord: async () => record({ tmux: inTmux ? tmux : null }),
     ttyForPid: async () => "ttys001",
-    askClaudeChannel: async () => ({ ok: true, hostPid: 999 }), // An old channel is not a route.
     computerAgentCall: async () => ({ ok: true, result: { methods: "ping,terminal.typeText" } }),
   }));
   expect(route).toMatchObject({ kind: "live_host", via, activity: "idle", provenance: "observed",

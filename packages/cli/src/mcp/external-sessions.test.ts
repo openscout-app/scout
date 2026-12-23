@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { createScoutMcpServer } from "./scout-mcp.ts";
-import { SCOUT_MCP_CORE_TOOLS } from "./mesh-bridge.ts";
+import { SCOUT_MCP_CORE_TOOLS } from "./transport/mesh-bridge.ts";
 
 test("hosted attachment tools pin authenticated owner and exclude credentials and arbitrary URLs", async () => {
   const requests: Array<{ path: string; body: Record<string, unknown> }> = [];

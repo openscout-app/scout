@@ -20,7 +20,7 @@
   ],
   "scripts": {
     "build": "rm -rf dist && tsc -p tsconfig.json",
-    "check": "tsc --noEmit -p tsconfig.json",
+    "check": "bun ../../scripts/typecheck.mjs",
     "test": "bun test ./src"
   },
   "devDependencies": {

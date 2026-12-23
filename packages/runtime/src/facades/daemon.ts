@@ -6,3 +6,4 @@ export * from "../pairing-local-socket.js";
 export * from "../inherited-descriptors.js";
 export * from "../broker-core-service.js";
 export * from "../repo-watch/index.js";
+export * from "../systemd-user-service.js";

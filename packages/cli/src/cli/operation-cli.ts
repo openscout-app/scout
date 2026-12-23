@@ -6,7 +6,7 @@ import {
   type OperationDefinition,
 } from "@openscout/runtime/operations";
 import { ScoutCliError } from "./errors.ts";
-import { buildOperationRequestUrl } from "../mcp/operation-tools.ts";
+import { buildOperationRequestUrl } from "../lib/operation-request-url.ts";
 
 export interface ParsedOperationCliArgs {
   readonly help: boolean;

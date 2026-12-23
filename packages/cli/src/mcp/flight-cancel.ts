@@ -1,6 +1,6 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import * as z from "zod/v4";
-import type { CancelScoutFlightResult } from "../lib/core/broker/service.ts";
+import type { CancelScoutFlightResult } from "../lib/core/broker/flights.ts";
 
 export function registerFlightCancelTool(
   server: McpServer,

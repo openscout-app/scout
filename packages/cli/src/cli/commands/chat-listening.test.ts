@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createScoutCommandContext } from "../context.ts";
 import { runChatCommand, renderChatHelp } from "./chat.ts";
-import { chatListeningRequest } from "./chat-listening.ts";
+import { chatListeningRequest } from "../../lib/core/chat-listening.ts";
 const originalFetch = globalThis.fetch;
 const dirs: string[] = [];
 afterEach(async () => { globalThis.fetch = originalFetch; for (const dir of dirs.splice(0)) await rm(dir, { recursive: true, force: true }); });

@@ -61,6 +61,17 @@ Useful follow-ups from Grok Bot:
 - `ask` for owned work that needs a reply
 - Inspect a flight with `flight_get` when something needs attention
 
+### Webhook wakeups (Routines)
+
+To let Scout wake a Grok Bot Routine when asks arrive (`ask.received`), replies finish (`flight.completed`), or room messages post (`message.created`):
+
+1. Have Grok Bot inspect existing hooks with `notification_list({})`.
+2. Have it propose the Routine endpoint over MCP via `notification_subscribe` with `url`, `events`, optional write-only `authHeader` (`key`, `API-Key`, `X-Key`, `X-API-Key`, `Authorization`, or `X-*-Key`/`-Token`/`-Secret`), and default `payloadMode: "wake_only"` (pass `dryRun: true` first to preview). Never paste keys or signing secrets into chat.
+3. Open the returned `approvalUrl` (**[console.openscout.app/#hub/webhooks](https://console.openscout.app/#hub/webhooks)**) to run **Test ping**, click **Approve**, and optionally trust the hostname for future `wake_only` renewals by that handle. Escalating to `payloadMode: "full"` always requires fresh approval.
+4. On wakeup, the receiver verifies the Standard Webhooks signature and Grok Bot pulls full ask or message content over authenticated MCP (`message_inbox`, `flight_get`, `room_read`).
+
+Full protocol and header reference: [openscout.app/docs/mcp-events](https://openscout.app/docs/mcp-events).
+
 ### How the hosted path connects
 
 ```text

@@ -9,8 +9,8 @@ import { setCrewRole, type CrewReachabilityChecker } from "@openscout/runtime/cr
 import { createScoutCommandContext } from "../context.ts";
 import { parseAskCommandOptions } from "../options.ts";
 import { DEFAULT_INLINE_ASK_TIMEOUT_SECONDS } from "../../lib/core/broker/ask-inline.ts";
-import { ScoutFlightWaitError } from "../../lib/core/broker/service.ts";
-import { resolveCliCrewRoleForAsk } from "../../lib/core/crew/service.ts";
+import { ScoutFlightWaitError } from "@openscout/runtime/client";
+import { resolveCliCrewRoleForAsk } from "../../lib/core/crew.ts";
 import {
   formatScoutAskReceiptError,
   formatScoutAskRoutingError,

@@ -96,6 +96,7 @@ test("show validates arguments and offers setup-free help without fetching", asy
   expect(output.join("\n")).toContain("scout show <path>");
   expect(output.join("\n")).toContain("--restore <show-id> [--dry-run]");
   expect(output.join("\n")).toContain("*.arc.json");
+  expect(output.join("\n")).toContain("*.openapi.yaml");
   expect(output.join("\n")).toContain("/show/agent.md");
   for (const args of [[], ["x", "--bad"], ["x", "--caption"], ["x", "--title"], ["x", "--question"]]) await expect(runShowCommand(context, args)).rejects.toThrow("Usage:");
 });

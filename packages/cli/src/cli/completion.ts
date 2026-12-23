@@ -3,7 +3,7 @@ import { spawn } from "node:child_process";
 import { join } from "node:path";
 import { findScoutCommandRegistration, listScoutPrimaryCommands, SCOUT_GLOBAL_FLAGS, SCOUT_COMMAND_GLOBAL_FLAGS } from "./registry.ts";
 import { scoutGrammarFlags } from "./command-help.ts";
-import { findScoutExtension, listScoutExtensions, scoutExtensionEnv, SCOUT_COMPLETION_WORD, type ScoutExtension } from "./extensions.ts";
+import { findScoutExtension, listScoutExtensions, scoutExtensionEnv, SCOUT_COMPLETION_WORD, type ScoutExtension } from "./extensions/extensions.ts";
 import type { ScoutCommandGrammar } from "./registry-grammar.ts";
 
 export const SCOUT_COMPLETION_TIMEOUT_MS = 500;

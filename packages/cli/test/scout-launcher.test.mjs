@@ -115,6 +115,26 @@ test("runs bundled headless service status directly on Node when packaged", () =
   assert.equal(status.usesLaunchAgent, false);
 });
 
+test("Node --json config set name persists clean operator name and returns JSON", () => {
+  assert.ok(existsSync(nodeEntrypoint), "headless entry must be built for this test");
+  const env = bunlessEnv({ OPENSCOUT_RUNTIME_HOST: "node" });
+  const setResult = spawnSync(process.execPath, [scoutBin, "--json", "config", "set", "name", "Ada"], {
+    cwd: repoRoot,
+    env,
+    encoding: "utf8",
+  });
+  assert.equal(setResult.status, 0, setResult.stderr);
+  assert.deepEqual(JSON.parse(setResult.stdout), { ok: true, id: "name", value: "Ada" });
+
+  const getResult = spawnSync(process.execPath, [scoutBin, "--json", "config", "get", "name"], {
+    cwd: repoRoot,
+    env,
+    encoding: "utf8",
+  });
+  assert.equal(getResult.status, 0, getResult.stderr);
+  assert.deepEqual(JSON.parse(getResult.stdout), { ok: true, id: "name", value: "Ada" });
+});
+
 test("prints a direct next step after headless setup", { timeout: 15_000 }, () => {
   assert.ok(existsSync(nodeEntrypoint), "headless entry must be built for this test");
   const work = temporaryDirectory("openscout-launcher-work-");

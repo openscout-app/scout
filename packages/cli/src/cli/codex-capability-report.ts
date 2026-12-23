@@ -1,7 +1,7 @@
 import { resolveCodexExecutableInventoryAsync } from "@openscout/agent-sessions/codex-executable";
 import { CodexPolicyMismatch, CODEX_RUN_NO_MCP, inspectRestrictedCodexLaunch, normalizeCodexAppServerLaunchArgs } from "@openscout/agent-sessions/local";
 import { scoutbotCodexLaunchArgs, scoutbotMcpConfig } from "@openscout/runtime/scoutbot-role";
-import { GUIDE_CODEX_LOCKDOWN } from "./guide-agent.ts";
+import { GUIDE_CODEX_LOCKDOWN } from "./guide/guide-agent.ts";
 
 export async function codexCapabilityReport(currentDirectory: string, env: NodeJS.ProcessEnv) {
   const inventory = await resolveCodexExecutableInventoryAsync(env);

@@ -3,7 +3,8 @@ import { requestScoutBrokerJson, ScoutBrokerHttpError } from "@openscout/runtime
 import { resolveBrokerSocketPathForBaseUrl } from "@openscout/runtime/broker-process-manager";
 import type { ScoutCommandContext } from "../context.ts";
 import { ScoutCliError } from "../errors.ts";
-import { resolveScoutBrokerUrl, resolveScoutSenderId } from "../../lib/core/broker/service.ts";
+import { resolveScoutSenderId } from "../../lib/core/broker/sender.ts";
+import { resolveScoutBrokerUrl } from "../../lib/core/broker/url.ts";
 
 const USAGE = [
   "Usage:",

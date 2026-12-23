@@ -14,7 +14,6 @@ import {
   parseInboxCommandOptions,
   parseImplicitAskCommandOptions,
   parseLatestCommandOptions,
-  parseSendCommandOptions,
   parseWatchCommandOptions,
 } from "./options.ts";
 
@@ -27,45 +26,6 @@ describe("parseDoctorCommandOptions", () => {
     expect(parseDoctorCommandOptions(["--capabilities", "--json"], ".")).toMatchObject({ capabilities: true, json: true });
     expect(() => parseDoctorCommandOptions(["--capabilities", "--fix"], ".")).toThrow("read-only");
     expect(() => parseDoctorCommandOptions(["--yes"], "/tmp/workspace")).toThrow("--yes requires --fix");
-  });
-});
-
-describe("parseSendCommandOptions", () => {
-  test("parses plain, tracked, composer-route, wake, ref, and message-file targets", () => {
-    const validCases: Array<[string[], Record<string, unknown>]> = [
-      [["--to", "hudson", "branch", "pushed"], { tracked: false, targetLabel: "hudson", message: "branch pushed" }],
-      [["--tracked", "--to", "hudson", "--no-notifs", "run", "the", "sweep"], { tracked: true, noNotifs: true, wait: false, message: "run the sweep" }],
-      [["--to", "hudson", "--tracked", "--wait", "--timeout", "300", "current", "blocker?"], { wait: true, timeoutSeconds: 300, message: "current blocker?" }],
-      [["--context-root", "/tmp/repo", "--message-file", "status.md"], { message: "", messageFile: "/tmp/repo/status.md", currentDirectory: "/tmp/repo" }],
-      [["--to", "hudson", "literal", "@codex", "stays", "text"], { targetLabel: "hudson", message: "literal @codex stays text" }],
-      [["--ref", "7f3a9c21", "follow", "up"], { targetLabel: "ref:7f3a9c21", targetRef: "7f3a9c21", message: "follow up" }],
-      [[">>", "hudson", "status", "is", "green"], { targetLabel: "hudson", message: "status is green" }],
-      [[">>", "⌖mw-talkie", "status", "is", "green"], { targetLabel: "target:mw-talkie", message: "status is green" }],
-      [[">>", "channel:ops", "status", "is", "green"], { channel: "ops", message: "status is green" }],
-      [["--to", "hudson", "--wake", "please", "continue"], { targetLabel: "hudson", wake: true, message: "please continue" }],
-    ];
-
-    for (const [args, expected] of validCases) {
-      expect(parseSendCommandOptions(args, "/tmp/workspace")).toMatchObject(expected);
-    }
-  });
-
-  test("rejects invalid tracking combinations, repeated destinations, and mixed inline/file bodies", () => {
-    const invalidCases: Array<[string[], string | RegExp]> = [
-      [["--to", "hudson", "--no-notifs", "hello"], /add --tracked/],
-      [["--to", "hudson", "--wait", "hello"], /add --tracked/],
-      [["--to", "hudson", "--tracked", "--timeout", "300", "hello"], "--timeout requires --wait"],
-      [["--to", "hudson", "--tracked", "--wait", "--timeout", "0", "hello"], "--timeout must be a positive number of seconds"],
-      [["--to", "hudson", "--tracked", "--wait", "--no-notifs", "hello"], /mutually exclusive/],
-      [["--to", "a", "--to", "b", "review"], /exactly one destination/],
-      [["--to", "a", "--ref", "7f3a9c21", "review"], /exactly one destination/],
-      [["--ref", "7f3a9c21", "--ref", "8e2b1d10", "review"], /exactly one destination/],
-      [["--message-file", "status.md", "@hudson", "ready"], "provide either an inline message or --message-file/--body-file"],
-    ];
-
-    for (const [args, pattern] of invalidCases) {
-      expect(() => parseSendCommandOptions(args, "/tmp/workspace")).toThrow(pattern);
-    }
   });
 });
 

@@ -1,6 +1,6 @@
 /** Owned synthetic stream: no broker or harness is contacted. */
 import { heapStats } from "bun:jsc";
-import { watchScoutMessages } from "../service.ts";
+import { watchScoutMessages } from "../messages.ts";
 let stream!: ReadableStreamDefaultController<Uint8Array>;
 process.env.OPENSCOUT_BROKER_URL = "https://watch-retention.test";
 let received = 0;

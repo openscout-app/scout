@@ -7,7 +7,7 @@ import {
   watchScoutTailEvents,
   type TailEvent,
   type TailEventKind,
-} from "../../lib/core/tail/service.ts";
+} from "../../lib/core/tail.ts";
 
 const HELP_FLAGS = new Set(["--help", "-h"]);
 const TAIL_EVENT_KINDS = new Set<TailEventKind>([

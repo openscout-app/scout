@@ -53,8 +53,8 @@ function readResult(result: CallToolResult, args: Record<string, unknown> = {}):
     }
     const status = dryRun ? "Dry run" : changed ? "Applied" : "Unchanged";
     const outcome = !changed ? (removed ? "Already removed" : "Already visible")
-      : dryRun ? (removed ? "Would remove from Shows" : "Would restore to Shows")
-      : removed ? "Removed from Shows" : "Restored to Shows";
+      : dryRun ? (removed ? "Would remove from Artifacts" : "Would restore to Artifacts")
+      : removed ? "Removed from Artifacts" : "Restored to Artifacts";
     return { status, outcome, id, count };
   }
   if (!Array.isArray(data.paths) && !data.initialPreview && !str(data.url) && !str(data.title) && !str(data.caption)) {

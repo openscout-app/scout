@@ -1,0 +1,7 @@
+{
+  "path": "packages/cli/src/cli/extensions/extensions.test.ts",
+  "symbol": "spawnSync",
+  "category": "test",
+  "reason": "uses /bin/chmod to preserve the sticky bit while testing extension ancestor permissions; Bun chmodSync drops it",
+  "owner": "cli"
+}

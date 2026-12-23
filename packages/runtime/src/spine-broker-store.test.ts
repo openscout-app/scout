@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import type { CollaborationRecord, QuestionRecord, WorkItemRecord } from "@openscout/protocol";
+import type { CollaborationRecord, FlightRecord, InvocationRequest, QuestionRecord, WorkItemRecord } from "@openscout/protocol";
 
 import { createInMemoryControlRuntime } from "./broker.js";
 import { createBrokerCoreService } from "./broker-core-service.js";
@@ -548,6 +548,31 @@ describe("SpineBrokerStore restart hydration and durable health counts", () => {
       flights: 0,
       collaborationRecords: 0,
     });
+  });
+
+  test("newestFlightForWork finds a Continue successor linked only through metadata", async () => {
+    const bridge = await createSpineDaemonBridge({
+      controlHome: makeTempDir("scout-spine-newest-work-"), nodeId: "node_work", auxStore: null, endpointGcIntervalMs: 0,
+    });
+    openBridges.push(bridge);
+    const store = new SpineBrokerStore({ kernel: bridge.kernel, aux: null });
+    const ask = (id: string, createdAt: number, link: Partial<InvocationRequest>): InvocationRequest => ({
+      id, requesterId: "operator", requesterNodeId: "node_work", targetAgentId: "agent_a", action: "consult",
+      task: id, ensureAwake: true, stream: false, createdAt, ...link,
+    });
+    const flight = (id: string, invocationId: string, startedAt: number): FlightRecord => ({
+      id, invocationId, requesterId: "operator", targetAgentId: "agent_a", state: "completed", output: id,
+      startedAt, completedAt: startedAt + 10,
+    });
+    await store.commitEntries([
+      { kind: "invocation.record", invocation: ask("inv_first", 1_000, { collaborationRecordId: "work_1" }) },
+      { kind: "flight.record", flight: flight("flt_first", "inv_first", 1_000) },
+      { kind: "invocation.record", invocation: ask("inv_next", 2_000, { metadata: { collaborationRecordId: "work_1" } }) },
+      { kind: "flight.record", flight: flight("flt_next", "inv_next", 2_000) },
+      { kind: "invocation.record", invocation: ask("inv_other", 3_000, { metadata: { collaborationRecordId: "work_2" } }) },
+      { kind: "flight.record", flight: flight("flt_other", "inv_other", 3_000) },
+    ]);
+    expect(store.newestFlightForWork("work_1")?.id).toBe("flt_next");
   });
 
   test("listMessages returns exact top-N across multiple conversations and out-of-order timestamps", async () => {

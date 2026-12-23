@@ -111,7 +111,14 @@ export type ObservedSessionBrief = {
   coverage: ObservedSessionBriefCoverage;
 };
 
+/** Point-in-time input route. Absent for unobserved transports and older hosts. */
+export type ObservedSessionDelivery = {
+  via: "claude-channel" | "claude-attach" | null;
+  state: "idle" | "busy" | "blocked" | "unknown" | "conflict" | "unavailable";
+};
+
 export type ObservedSessionRadarRow = {
+  delivery?: ObservedSessionDelivery;
   identity: ObservedSessionIdentity;
   links: ObservedSessionLink[];
   title: string | null;
@@ -153,6 +160,7 @@ export type ObservedSessionRadar = {
 };
 
 export type ObservedSessionFleetSession = {
+  delivery?: ObservedSessionDelivery;
   /** Machine name `--on` / MCP `on` accepts. */
   host: string;
   local: boolean;

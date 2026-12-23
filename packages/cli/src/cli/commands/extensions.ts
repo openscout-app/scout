@@ -9,13 +9,13 @@ import {
   OFFICIAL_SCOUT_EXTENSIONS,
   OFFICIAL_SCOUT_RELEASE_REPO,
   type FetchLike,
-} from "../extension-archive.ts";
-import { runExtensionInputPermissions } from "../extension-input-permissions.ts";
-import { scoutExtensionTreeDigest } from "../extension-tree-digest.ts";
-import { mutateScoutExtension, readScoutExtensionInstallReceipt, ScoutExtensionInstallError, type ScoutExtensionInstallOptions } from "../extension-install.ts";
+} from "../extensions/extension-archive.ts";
+import { runExtensionInputPermissions } from "../extensions/extension-input-permissions.ts";
+import { scoutExtensionTreeDigest } from "../extensions/extension-tree-digest.ts";
+import { mutateScoutExtension, readScoutExtensionInstallReceipt, ScoutExtensionInstallError, type ScoutExtensionInstallOptions } from "../extensions/extension-install.ts";
 import type { ScoutCommandContext } from "../context.ts";
 import { ScoutCliError } from "../errors.ts";
-import { listScoutExtensions, scoutExtensionsHome } from "../extensions.ts";
+import { listScoutExtensions, scoutExtensionsHome } from "../extensions/extensions.ts";
 import { renderScoutExtensionLines } from "../help.ts";
 
 const EXTENSIONS_HELP = `scout extensions — Manage installed CLI extensions

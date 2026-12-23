@@ -10,11 +10,8 @@ import {
 import { ScoutBrokerHttpError } from "@openscout/runtime/client";
 import { findNearestProjectRoot } from "@openscout/runtime/setup";
 
-import {
-  deliverScoutAsk,
-  type ScoutAskResult,
-  type ScoutFlightRecord,
-} from "./service.ts";
+import { deliverScoutAsk, type ScoutAskResult } from "./service.ts";
+import type { ScoutFlightRecord } from "./transport.ts";
 import { nativeSessionUuid } from "./ask-types.ts";
 import type {
   ScoutAskCommand,

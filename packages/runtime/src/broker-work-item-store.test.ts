@@ -65,7 +65,7 @@ function testFlight(input: Partial<FlightRecord> = {}): FlightRecord {
   };
 }
 
-function createStore(options: { operatorActorId?: string } = {}) {
+function createStore(options: Pick<BrokerWorkItemStoreOptions, "operatorActorId" | "newestFlightForWork"> = {}) {
   const runtime = createInMemoryControlRuntime({}, { localNodeId: "node-1" });
   const appended: BrokerJournalEntry[][] = [];
   const projected: BrokerJournalEntry[][] = [];
@@ -305,6 +305,30 @@ describe("BrokerWorkItemStore", () => {
     expect(appended[1]?.[1]).toEqual(expect.objectContaining({
       event: expect.objectContaining({ id: "work-ready-flight-1", kind: "review_requested" }),
     }));
+  });
+
+  test("the operator's Done closes the work item once, and never while a newer turn is open", async () => {
+    let newest: FlightRecord | undefined;
+    const { runtime, appended, store, promote } = createStore({ operatorActorId: "operator", newestFlightForWork: () => newest });
+    await store.recordDeliveryWorkItemIfNeeded({
+      payload: testPayload(), requestId: "deliver-1", requesterId: "agent-2",
+      targetAgentId: "agent-1", conversationId: "conversation-1", createdAt: 100,
+    });
+    const flight = testFlight({ requesterId: "agent-2", metadata: { ready: { state: "ready", at: 200, summary: "Shipped.", nodeId: "node-1" } } });
+    newest = flight;
+    await promote(testInvocation({ requesterId: "agent-2" }), flight, "Shipped.");
+    const before = appended.length;
+
+    newest = testFlight({ id: "flight-2", invocationId: "invocation-2", state: "running", completedAt: undefined, output: undefined });
+    await store.settleDoneWorkItem(flight, testInvocation(), { actorId: "operator", now: 900 });
+    expect(runtime.collaborationRecord("work-1")?.state).toBe("review");
+
+    newest = flight;
+    await store.settleDoneWorkItem(flight, testInvocation(), { actorId: "operator", now: 900 });
+    await store.settleDoneWorkItem(flight, testInvocation(), { actorId: "operator", now: 950 });
+    expect(runtime.collaborationRecord("work-1")).toEqual(expect.objectContaining({ state: "done", acceptanceState: "accepted", completedAt: 900 }));
+    expect(appended).toHaveLength(before + 1);
+    expect(appended.at(-1)?.[1]).toEqual(expect.objectContaining({ event: expect.objectContaining({ kind: "done", actorId: "operator" }) }));
   });
 
   test("completes finished work when no review was asked for", async () => {

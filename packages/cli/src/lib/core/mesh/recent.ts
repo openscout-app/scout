@@ -13,7 +13,7 @@ import { epochMs, type NodeDefinition } from "@openscout/protocol";
 import { requestScoutBrokerJson } from "@openscout/runtime/client";
 import { resolveBrokerSocketPathForBaseUrl } from "@openscout/runtime/daemon";
 import { createMeshPeerFetch, isMeshPeerTrustError, type MeshPeerFetch } from "@openscout/runtime/mesh-peer-client";
-import { resolveScoutBrokerUrl } from "../broker/service.ts";
+import { resolveScoutBrokerUrl } from "../broker/url.ts";
 import { resolveScoutMachines } from "./machine-selector.ts";
 
 export const RECENT_TIMEOUT_MS = 1_500;

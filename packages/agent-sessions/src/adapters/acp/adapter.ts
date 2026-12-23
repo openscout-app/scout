@@ -20,6 +20,7 @@ import type {
   TurnStatus,
 } from "../../protocol/primitives.js";
 import { scoutUserSpawnEnvironment } from "../../scout-state-paths.js";
+import { antigravityAppDataDirFromArgs } from "../antigravity-acp/app-data-dir.js";
 import { antigravityLastStepIndex, antigravityTurnOutcome } from "../antigravity-acp/turn-outcome.js";
 
 type JsonRpcId = string | number | null;
@@ -234,6 +235,7 @@ type AcpAdapterOptions = {
   adapterType: string;
   command: string;
   args: string[];
+  antigravityAppDataDir: string | null;
   cwd: string;
   protocolVersion: number;
   startupTimeoutMs: number;
@@ -301,10 +303,12 @@ function parseOptions(config: AdapterConfig): AcpAdapterOptions {
     ? sessionModeRaw
     : "auto";
 
+  const args = stringArray(raw.args);
   return {
     adapterType: stringValue(raw.adapterType) ?? "acp",
     command,
-    args: stringArray(raw.args),
+    args,
+    antigravityAppDataDir: stringValue(raw.antigravityAppDataDir) ?? antigravityAppDataDirFromArgs(args),
     cwd,
     protocolVersion: numberValue(raw.protocolVersion, ACP_PROTOCOL_VERSION),
     startupTimeoutMs: numberValue(raw.startupTimeoutMs, DEFAULT_STARTUP_TIMEOUT_MS),
@@ -1131,7 +1135,11 @@ export class AcpAdapter extends BaseAdapter {
     const turnId = active.turnId;
     const stall = antigravity ? this.watchAntigravityStall(turnId) : null;
     const nativeId = this.currentSessionId;
-    const stepsBefore = antigravity ? await antigravityLastStepIndex(nativeId) : null;
+    const antigravityHome = stringValue(this.config.env?.HOME) ?? undefined;
+    const antigravityAppDataDir = this.acpOptions.antigravityAppDataDir ?? undefined;
+    const stepsBefore = antigravity
+      ? await antigravityLastStepIndex(nativeId, antigravityHome, antigravityAppDataDir)
+      : null;
 
     try {
       let response = await this.request<PromptResponse>("session/prompt", {
@@ -1165,7 +1173,7 @@ export class AcpAdapter extends BaseAdapter {
       this.attentionUnsafe = false;
       // agy ends a failed turn with a plain end_turn; the failure is in its log.
       if (stepsBefore !== null && response.stopReason === "end_turn" && !active.ended) {
-        const outcome = await antigravityTurnOutcome(nativeId, stepsBefore);
+        const outcome = await antigravityTurnOutcome(nativeId, stepsBefore, antigravityHome, antigravityAppDataDir);
         if (outcome.kind === "failed") {
           this.updateProviderMeta({ lastFailureReason: outcome.reason });
           this.emit("event", { event: "turn:error", sessionId: this.session.id, turnId, message: outcome.message });

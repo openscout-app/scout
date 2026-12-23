@@ -1,10 +1,10 @@
 {
   "name": "@openscout/mesh-extension",
-  "version": "0.11.0",
+  "version": "0.11.1",
   "private": true,
   "type": "module",
   "scripts": {
-    "check": "tsc --noEmit",
+    "check": "bun ../../scripts/typecheck.mjs",
     "test": "bun test src",
     "build": "bun run scripts/build.ts",
     "sync:core-tools": "bun scripts/sync-core-tools.ts"

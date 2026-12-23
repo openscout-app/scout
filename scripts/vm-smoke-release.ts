@@ -1651,8 +1651,10 @@ async function main() {
         }
         const radarBytes = Buffer.byteLength(radarHtml, "utf8");
         metrics.radarBytes = radarBytes;
-        if (radarBytes <= 500 * 1024) {
-          throw new Error(\`Expected ui://scout/radar.html > 500 KiB, got \${radarBytes} bytes\`);
+        // Pruned MCP app bundles are ~28-45 KiB; enforce a non-trivial floor
+        // and verify exact SHA-256 parity against dist/mcp-apps/bundle.json.br below.
+        if (radarBytes < 10 * 1024) {
+          throw new Error(\`Expected ui://scout/radar.html >= 10 KiB, got \${radarBytes} bytes\`);
         }
         const radarSha = createHash("sha256").update(radarHtml, "utf8").digest("hex");
         metrics.radarSha256 = radarSha;
