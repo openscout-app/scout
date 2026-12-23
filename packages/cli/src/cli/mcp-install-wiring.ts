@@ -1,8 +1,8 @@
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import type { ScoutMcpInstallHost } from "./mcp-install.ts";
-import { readZedScoutContextServer } from "./zed-settings.ts";
+import type { ScoutMcpInstallHost } from "./commands/mcp-install.ts";
+import { readZedScoutContextServer } from "./commands/zed-settings.ts";
 
 function record(value: unknown): Record<string, unknown> {
   return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};

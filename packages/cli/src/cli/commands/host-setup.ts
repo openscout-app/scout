@@ -1,4 +1,4 @@
-import { inspectScoutPlugins, pluginMcpOutcome } from "./mcp-install-wiring.ts";
+import { inspectScoutPlugins, pluginMcpOutcome } from "../mcp-install-wiring.ts";
 import { execFile } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";

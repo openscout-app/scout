@@ -1,4 +1,4 @@
-import { directScoutServers, pluginMcpOutcome } from "./mcp-install-wiring.ts";
+import { directScoutServers, pluginMcpOutcome } from "../mcp-install-wiring.ts";
 import { spawnSync } from "node:child_process";
 import { accessSync, constants, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";

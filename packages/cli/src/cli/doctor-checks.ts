@@ -1,6 +1,6 @@
 import { ALL_AUTO_MCP_HOSTS } from "./commands/host-setup.ts";
 import { resolveHostPath, type ScoutMcpInstallHost } from "./commands/mcp-install.ts";
-import { directScoutServers, inspectScoutPlugins } from "./commands/mcp-install-wiring.ts";
+import { directScoutServers, inspectScoutPlugins } from "./mcp-install-wiring.ts";
 import { inspectMeshBridgeCredentialConfig, inspectNodeIdentity, type NodeIdentityInspection } from "@openscout/runtime/mesh";
 import { resolveMeshRendezvousPublishConfig } from "@openscout/runtime";
 import { resolveOpenScoutSupportPaths } from "@openscout/runtime/config";
