@@ -71,6 +71,8 @@ describe("check-cli-boundaries", () => {
           import type { ScoutAskResult } from "../lib/core/broker/service.ts";
           import { type ScoutFlightRecord } from "../lib/core/broker/service.ts";
           import { resolveBrokerControlUrl } from "@openscout/runtime/config";
+          import { applyOpenScoutInstanceEnvironment } from "@openscout/runtime/instance";
+          import { createMeshPeerFetch } from "@openscout/runtime/mesh-peer-client";
         `,
       },
     ]);

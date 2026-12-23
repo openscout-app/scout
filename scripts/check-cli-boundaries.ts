@@ -72,6 +72,22 @@ const CURATED_RUNTIME_FACADES = new Set([
   "@openscout/runtime/extensions",
 ]);
 
+/**
+ * Intentional lightweight runtime leaf subpaths that stay separate from the
+ * broad facades above so cold-start entrypoints (main, statusline, node-main)
+ * honor bundle closure budgets and mesh callers do not drag X.509 decorator
+ * globals onto every `@openscout/runtime/mesh` import.
+ */
+export const APPROVED_RUNTIME_LEAF_IMPORTS = new Set([
+  "@openscout/runtime/instance",
+  "@openscout/runtime/local-config",
+  "@openscout/runtime/support-paths",
+  "@openscout/runtime/claude-statusline",
+  "@openscout/runtime/mesh-peer-client",
+  "@openscout/runtime/mesh/pinned-https-client",
+  "@openscout/runtime/mesh/local-auth",
+]);
+
 const BROKER_SERVICE_TARGETS = new Set([
   "packages/cli/src/lib/core/broker/service.ts",
   "packages/cli/src/lib/core/broker/service.js",
@@ -187,6 +203,7 @@ export function scanCliFileBoundaries(relPath: string, source: string): CliBound
     if (
       (specifier === "@openscout/runtime" || specifier.startsWith("@openscout/runtime/"))
       && !CURATED_RUNTIME_FACADES.has(specifier)
+      && !APPROVED_RUNTIME_LEAF_IMPORTS.has(specifier)
     ) {
       hits.push({ file: normalized, line, rule: "uncurated_runtime_import", detail: specifier });
     }
