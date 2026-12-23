@@ -733,16 +733,19 @@ describe("the Scout channel", () => {
   });
 
   test("a refusal says nothing was sent; silence after the words were written does not", async () => {
-    const findClaudeRecord = async () => claudeRecord({ kind: "bg", status: "idle" });
+    let attachments = 0;
+    const findClaudeBackground = async () => { attachments++; return null; };
+    const findClaudeRecord = async () => claudeRecord({ kind: "bg", jobId: "abcdef01", status: "idle" });
     const refused = await deliverInPlace({ sessionId: SESSION, harness: "claude", body: "x" }, noHosts({
       order: [...ORDER], askClaudeChannel: channel("not_accepted").askClaudeChannel, findClaudeRecord,
     }));
     expect(refused).toMatchObject({ ok: false, code: "in_place_failed", via: "claude-channel", nothingSent: true });
     const silent = await deliverInPlace({ sessionId: SESSION, harness: "claude", body: "x" }, noHosts({
-      order: [...ORDER], askClaudeChannel: channel("no_answer").askClaudeChannel, findClaudeRecord,
+      order: [...ORDER], askClaudeChannel: channel("no_answer").askClaudeChannel, findClaudeRecord, findClaudeBackground,
     }));
     expect(silent).toMatchObject({ ok: false, code: "in_place_failed", via: "claude-channel" });
     expect("nothingSent" in silent).toBe(false);
+    expect(attachments).toBe(0);
   });
 
   test("a tmux pane that holds the session is still typed into first, and Codex never asks a channel", async () => {
