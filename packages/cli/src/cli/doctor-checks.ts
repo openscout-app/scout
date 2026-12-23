@@ -382,10 +382,12 @@ export function doctorWiredCheck(env: NodeJS.ProcessEnv, resolve = resolveHostPa
       harnesses.push({ host, status: "invalid", next: `Check ${host} MCP configuration syntax.` });
     }
   }
-  const failed = harnesses.filter(item => item.next);
-  return { name: "wired", harnesses, state: failed.length ? "impaired" : harnesses.length ? "working" : "inconclusive",
-    detail: `${harnesses.length - failed.length} of ${harnesses.length} detected MCP hosts wired.`,
-    ...(failed.length ? { next: failed[0].next } : {}) };
+  // Connecting a detected host is optional. Only broken registrations impair readiness.
+  const failed = harnesses.find(item => item.status === "duplicate" || item.status === "legacy" || item.status === "invalid");
+  const connected = harnesses.filter(item => item.status === "plugin" || item.status === "mcp").length;
+  return { name: "wired", harnesses, state: failed ? "impaired" : "working",
+    detail: `${connected} of ${harnesses.length} detected MCP hosts wired.`,
+    ...(failed ? { next: failed.next } : {}) };
 }
 
 export async function collectDoctorCheck(name: DoctorCheckName, context: ScoutCommandContext): Promise<DoctorCheck> {

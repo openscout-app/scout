@@ -89,9 +89,16 @@ test("repeating named setup preserves every installed file and timestamp", async
 
 test("doctor requires an MCP server launch, not just the Scout executable", () => {
   using f = fixture();
+  const check = () => doctorWiredCheck(f.env, host => host === "claude" ? host : null);
+  expect(check()).toMatchObject({
+    state: "working", detail: "0 of 1 detected MCP hosts wired.",
+    harnesses: [{ host: "claude", status: "missing", next: "scout setup claude" }],
+  });
+  f.put(".claude.json", "{");
+  expect(check()).toMatchObject({ state: "impaired", harnesses: [{ status: "invalid" }] });
   const status = (scout: unknown) => {
     f.put(".claude.json", JSON.stringify({ mcpServers: { scout } }));
-    return doctorWiredCheck(f.env, host => host === "claude" ? host : null).harnesses?.[0]?.status;
+    return check().harnesses?.[0]?.status;
   };
   for (const entry of [
     { command: "scout" }, { command: "scout", args: ["doctor"] },
@@ -159,6 +166,7 @@ test("legacy Antigravity conflict is actionable in host setup and doctor; direct
   });
   expect(result.mcp?.status).toBe("already_provided_by_plugin");
   expect(result.plugin.detail).toContain("Remove the legacy scout-antigravity");
+  expect(check().state).toBe("impaired");
   expect(renderDoctorCheck(check())).toContain("antigravity: duplicate");
   rmSync(dirname(legacy), { recursive: true });
   expect(check().state).toBe("working");

@@ -36,7 +36,7 @@ function fixture() {
 }
 test("the default assessment contains only core checks, never CA or private Web-PTY prerequisites", () => {
   // `host` is Scout core's own read-only host inventory, not a private app prerequisite.
-  expect([...DOCTOR_CHECK_NAMES]).toEqual(["broker", "store", "native", "runtimes", "mesh-bridge", "mesh-identity", "shared-mcp", "probes", "post-quantum", "host"]);
+  expect([...DOCTOR_CHECK_NAMES]).toEqual(["broker", "store", "native", "runtimes", "mesh-bridge", "mesh-identity", "shared-mcp", "probes", "post-quantum", "host", "wired"]);
 });
 test("real source setup is headless/core-only even with hostile private dependency executables on PATH", () => {
   const f = fixture();
@@ -94,6 +94,11 @@ mock.module(${JSON.stringify(source("./scoutd.ts"))},()=>({...native,loadNativeS
 // The host inventory reads /Applications and the process table, which a temp HOME does not isolate.
 const inventory=await import(${JSON.stringify(source("../lib/host/inventory.ts"))});
 mock.module(${JSON.stringify(source("../lib/host/inventory.ts"))},()=>({...inventory,loadHostInventory:async(input)=>inventory.inspectHostInventory({...inventory.createHostInventoryDeps(input),platform:"linux",processes:()=>[]})}));
+// Doctor re-enters argv[1] for each JSON check. Dispatch workers through the
+// real bootstrap with the same mocks instead of recursively running this suite.
+if (process.argv[2] === "__doctor-check") {
+ await import(${JSON.stringify(source("../main.ts"))});
+} else {
 const {runDoctorCommand}=await import(${JSON.stringify(source("./commands/doctor.ts"))});
 const {createScoutCommandContext}=await import(${JSON.stringify(source("./context.ts"))});
 for(const args of [["--json"],["--detail"],["--fix","--yes"]]) {
@@ -101,11 +106,12 @@ for(const args of [["--json"],["--detail"],["--fix","--yes"]]) {
  process.exitCode=0;
  await runDoctorCommand(createScoutCommandContext({cwd:process.env.HOME,env:process.env,outputMode:json?"json":"plain",stdout:s=>lines.push(s)}),args);
  expect(process.exitCode).toBe(2);
- if(json){const events=lines.map(s=>JSON.parse(s));expect(events.every(e=>e.schema==="scout.doctor.core/v1"&&e.scope==="core")).toBe(true);const last=events.at(-1);expect(last.ok).toBe(false);expect(last.assessment).toBe("inconclusive");expect(last.store.name).toBe("store");const report=last.report;expect(report.optional.app.availability).toBe("not_checked");expect(report.localEdge).toBeUndefined();expect(report.terminalPty).toBeUndefined();}
+ if(json){const events=lines.map(s=>JSON.parse(s));expect(events.every(e=>e.schema==="scout.doctor.core/v1"&&e.scope==="core")).toBe(true);const last=events.at(-1);expect(last.ok).toBe(false);expect(last.assessment).toBe("inconclusive");expect(last.store.name).toBe("store");expect(last.wired.state).toBe("working");const report=last.report;expect(report.optional.app.availability).toBe("not_checked");expect(report.localEdge).toBeUndefined();expect(report.terminalPty).toBeUndefined();}
  else {expect(lines.join("\\n")).toContain("Scope: core only");expect(lines.join("\\n")).not.toContain("Web terminal (Node PTY relay)");}
 }
 process.exitCode=0;
 expect(reads).toBe(3);expect(fixes).toEqual([false,true]);
+}
 `);
   const result = Bun.spawnSync([process.execPath, child], { cwd: f.root, env: f.env, timeout: 20000, killSignal: "SIGKILL" });
   expect(result.exitCode, result.stderr.toString() + result.stdout.toString()).toBe(0);
