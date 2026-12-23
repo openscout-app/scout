@@ -122,6 +122,18 @@ export const BROKER_RUNTIME_PROFILES: Readonly<
     supportsReasoningEffort: false,
     execution: { harness: "opencode", session: "new" },
   },
+  deepseek: {
+    id: "deepseek",
+    displayName: "DeepSeek Flash",
+    supportsReasoningEffort: false,
+    execution: { harness: "opencode", model: "opencode-go/deepseek-v4.1-flash", session: "new" },
+  },
+  dsf: {
+    id: "dsf",
+    displayName: "DeepSeek Flash",
+    supportsReasoningEffort: false,
+    execution: { harness: "opencode", model: "opencode-go/deepseek-v4.1-flash", session: "new" },
+  },
 };
 
 export const CODEX_EXECUTABLE_BINARY_NAME = "codex";

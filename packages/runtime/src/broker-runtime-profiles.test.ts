@@ -73,6 +73,14 @@ describe("broker runtime profiles", () => {
       reasoningEffort: "xhigh",
       session: "new",
     });
+    for (const profileId of ["deepseek", "DSF"]) {
+      expect(executionForBrokerRuntimeProfile({ profileId })).toEqual({
+        harness: "opencode",
+        model: "opencode-go/deepseek-v4.1-flash",
+        session: "new",
+      });
+      expect(executionForBrokerRuntimeProfile({ profileId, reasoningEffort: "high" })).toBeNull();
+    }
     expect(executionForBrokerRuntimeProfile({
       profileId: "opus",
       reasoningEffort: "surprise-me",

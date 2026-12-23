@@ -17,10 +17,10 @@ describe("Scout baseline runtime", () => {
     });
   });
 
-  test("uses DeepSeek Flash for OpenRouter-style OpenCode nodes", () => {
+  test("uses DeepSeek Flash for OpenCode nodes", () => {
     expect(resolveScoutBaselineRuntime(["opencode"])).toEqual({
       harness: "opencode",
-      model: "deepseek-v4-flash",
+      model: "opencode-go/deepseek-v4.1-flash",
       effort: null,
       label: "DeepSeek Flash",
       purpose: SCOUT_BASELINE_PURPOSE,

@@ -2,7 +2,7 @@
 
 export const SCOUT_RUNTIME_CATALOG_DATA = {
   "schemaVersion": "openscout.runtime-catalog.v1",
-  "revision": "2026-12-11.1",
+  "revision": "2026-12-23.1",
   "harnesses": [
     {
       "id": "claude",
@@ -550,6 +550,14 @@ export const SCOUT_RUNTIME_CATALOG_DATA = {
           "enabled": true,
           "family": "DeepSeek",
           "version": "V4 Pro"
+        },
+        {
+          "id": "opencode-go/deepseek-v4.1-flash",
+          "label": "DeepSeek V4.1 Flash",
+          "enabled": true,
+          "family": "DeepSeek",
+          "version": "V4.1 Flash",
+          "contextWindowTokens": 1000000
         },
         {
           "id": "opencode-go/grok-4.5",

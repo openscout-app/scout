@@ -292,3 +292,18 @@ test("published family alias normalization follows live data and keeps stable Co
   expect(normalizeScoutRuntimeModel("codex", "6", catalog)).toEqual({ ok: true, requested: "6", resolved: "gpt-6-astra" });
   expect(normalizeScoutRuntimeModel("codex", "gpt-6-sol", catalog)).toEqual({ ok: true, requested: "gpt-6-sol", resolved: "gpt-6-sol" });
 });
+
+test("runtime literals carry provider-qualified models for OpenCode and Pi", () => {
+  for (const [literal, value] of [
+    ["opencode/opencode-go/deepseek-v4.1-flash", { harness: "opencode", model: "opencode-go/deepseek-v4.1-flash" }],
+    ["opencode/openrouter/deepseek/deepseek-v4.1-flash", { harness: "opencode", model: "openrouter/deepseek/deepseek-v4.1-flash" }],
+    ["pi/deepseek/deepseek-flash/high", { harness: "pi", model: "deepseek/deepseek-flash", reasoningEffort: "high" }],
+    ["pi/deepseek-flash/high", { harness: "pi", model: "deepseek-flash", reasoningEffort: "high" }],
+  ] as const) {
+    const parsed = parseScoutRuntimeSpec(literal);
+    expect(parsed).toEqual({ ok: true, value });
+    if (parsed.ok) expect(formatScoutRuntimeSpec(parsed.value)).toBe(literal);
+  }
+  expect(parseScoutRuntimeSpec("opencode/opencode-go//high").ok).toBe(false);
+  expect(parseScoutRuntimeSpec("codex/openai/gpt-5.6-sol").ok).toBe(false);
+});

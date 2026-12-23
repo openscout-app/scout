@@ -18,11 +18,15 @@ describe("runtime profile syntax", () => {
       "opus",
       "oc",
       "opencode",
+      "deepseek",
+      "dsf",
     ]);
     expect(normalizeReservedRuntimeProfileId(" FABLE ")).toBe("fable");
     expect(normalizeReservedRuntimeProfileId(" CARBON ")).toBe("carbon");
     expect(normalizeReservedRuntimeProfileId(" Neon ")).toBe("neon");
     expect(normalizeReservedRuntimeProfileId(" OC ")).toBe("oc");
+    expect(normalizeReservedRuntimeProfileId("DeepSeek")).toBe("deepseek");
+    expect(normalizeReservedRuntimeProfileId("DSF")).toBe("dsf");
     expect(normalizeReservedRuntimeProfileId("Composer Review")).toBeNull();
   });
 

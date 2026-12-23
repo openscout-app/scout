@@ -196,6 +196,7 @@ export function resolveRuntimeListPreferences(input: {
   const brokerIds = new Set((input.brokerProfiles ?? []).map((profile) => profile.id));
   for (const profile of input.brokerProfiles ?? []) {
     if (profile.id === "oc" && brokerIds.has("opencode")) continue;
+    if (profile.id === "dsf" && brokerIds.has("deepseek")) continue;
     pushPreset({
       id: profile.id,
       label: profile.displayName,

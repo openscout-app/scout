@@ -19,6 +19,8 @@ export const SCOUT_RESERVED_RUNTIME_PROFILE_IDS = [
   "opus",
   "oc",
   "opencode",
+  "deepseek",
+  "dsf",
 ] as const;
 
 export type ScoutReservedRuntimeProfileId =

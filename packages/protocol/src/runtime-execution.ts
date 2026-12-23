@@ -418,25 +418,36 @@ export function normalizeScoutRuntimeModel(
   return { ok: true, requested, resolved: requested };
 }
 
-/** Parse the shell-safe `<harness>[/<model>[/<effort>]]` production. */
+/** Harnesses whose model ids are `provider/model`, so they contain slashes. */
+const PROVIDER_QUALIFIED_MODEL_HARNESSES: ReadonlySet<string> = new Set(["opencode", "pi"]);
+
+/**
+ * Parse the shell-safe `<harness>[/<model>[/<effort>]]` production. For a
+ * harness with provider-qualified models, a last segment that is not an effort
+ * belongs to the model: `opencode/opencode-go/deepseek-v4.1-flash`.
+ */
 export function parseScoutRuntimeSpec(input: string): ScoutRuntimeSpecParseResult {
   const raw = input.trim();
   const parts = raw.split("/");
-  if (!raw || parts.length > 3 || parts.some((part) => !part.trim())) {
+  const harness = normalizeScoutLaunchableHarness(parts[0]);
+  const qualified = harness !== null && PROVIDER_QUALIFIED_MODEL_HARNESSES.has(harness);
+  if (!raw || (parts.length > 3 && !qualified) || parts.some((part) => !part.trim())) {
     return {
       ok: false,
       error: "runtime must be <harness>[/<model>[/<effort>]]",
     };
   }
-  const harness = normalizeScoutLaunchableHarness(parts[0]);
   if (!harness) {
     return {
       ok: false,
       error: `unsupported runtime harness "${parts[0]}"; expected one of: ${SCOUT_LAUNCHABLE_HARNESSES.join(", ")}`,
     };
   }
-  const model = parts[1]?.trim();
-  const effortRaw = parts[2]?.trim();
+  const rest = parts.slice(1).map((part) => part.trim());
+  const lastIsEffort = rest.length > 1
+    && (!qualified || normalizeScoutReasoningEffort(rest[rest.length - 1]!) !== null);
+  const effortRaw = lastIsEffort ? rest.pop() : undefined;
+  const model = rest.join("/") || undefined;
   const reasoningEffort = effortRaw ? normalizeScoutReasoningEffort(effortRaw) : null;
   if (effortRaw && !reasoningEffort) {
     return {

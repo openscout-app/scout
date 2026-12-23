@@ -861,7 +861,7 @@
           "maxLength": 256
         },
         "to": {
-          "description": "Agent id, label, profile (fable/opus/kimi/grok), target:<name>, or ⌖name. A bare v4 or v7 UUID from Radar addresses that exact session. Use @<label> or id:<agent> to select an agent explicitly.",
+          "description": "Agent id, label, profile (fable/opus/kimi/grok/deepseek), target:<name>, or ⌖name. A bare v4 or v7 UUID from Radar addresses that exact session. Use @<label> or id:<agent> to select an agent explicitly.",
           "type": "string",
           "minLength": 1
         },
@@ -1021,7 +1021,7 @@
           "minLength": 1
         },
         "profile": {
-          "description": "Launch profile: antigravity, carbon, neon, fable, kimi, grok, opus, oc, opencode, or a user profile added with execute profiles.add.",
+          "description": "Launch profile: antigravity, carbon, neon, fable, kimi, grok, opus, oc, opencode, deepseek, dsf, or a user profile added with execute profiles.add.",
           "type": "string",
           "minLength": 1,
           "maxLength": 64

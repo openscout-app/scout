@@ -439,7 +439,7 @@ function rejectUnsupportedRuntimeProfileEffort(
   reasoningEffort: string | undefined,
 ): void {
   // These profiles expose no effort selector through their ACP transports.
-  if (reasoningEffort && (profile === "kimi" || profile === "oc" || profile === "opencode")) {
+  if (reasoningEffort && ["kimi", "oc", "opencode", "deepseek", "dsf"].includes(profile)) {
     throw new ScoutCliError(
       `reasoning_effort_harness_mismatch: ${profile} runtime profile does not support reasoning effort through its ACP transport`,
     );
