@@ -338,13 +338,11 @@ impl Config {
             broker_port,
             env_nonempty("OPENSCOUT_BROKER_URL"),
         );
-        let broker_socket_path = PathBuf::from(
-            env_nonempty("OPENSCOUT_BROKER_SOCKET_PATH").unwrap_or_else(|| {
-                runtime_directory
-                    .join("broker.sock")
-                    .to_string_lossy()
-                    .to_string()
-            }),
+        let broker_socket_path = resolve_broker_socket_path(
+            &support_directory,
+            env_nonempty,
+            installed_plist.as_deref(),
+            default_socket_directory,
         );
         let probes_socket_path =
             PathBuf::from(env_nonempty("OPENSCOUT_PROBES_SOCKET").unwrap_or_else(|| {
@@ -2603,7 +2601,10 @@ fn fetch_health_observation(config: &Config) -> HealthStatus {
             return health;
         }
         Err(error) => HealthStatus {
-            state: if matches!(error.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock) {
+            state: if matches!(
+                error.kind(),
+                io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+            ) {
                 "timed_out"
             } else {
                 "unreachable"
@@ -4009,7 +4010,8 @@ fn env_nonempty(name: &str) -> Option<String> {
 fn push_relay_child_environment() -> Vec<(&'static str, String)> {
     resolve_push_relay_child_environment(
         env_nonempty("OPENSCOUT_PUSH_RELAY_URL"),
-        env_nonempty("OPENSCOUT_PUSH_RELAY_SESSION").or_else(|| env_nonempty("OPENSCOUT_PUSH_RELAY_TOKEN")),
+        env_nonempty("OPENSCOUT_PUSH_RELAY_SESSION")
+            .or_else(|| env_nonempty("OPENSCOUT_PUSH_RELAY_TOKEN")),
         env_nonempty("OPENSCOUT_PUSH_RELAY_MESH_ID"),
         macos_open_scout_push_credential(),
     )
@@ -4046,10 +4048,7 @@ fn macos_keychain_secret(service: &str, account: Option<&str>) -> Option<String>
         args.push(account_name);
     }
     args.push("-w");
-    let output = Command::new("/usr/bin/security")
-        .args(args)
-        .output()
-        .ok()?;
+    let output = Command::new("/usr/bin/security").args(args).output().ok()?;
     if !output.status.success() {
         return None;
     }
@@ -4239,6 +4238,67 @@ fn resolve_state_paths(
     (support, control)
 }
 
+/// Unix socket the runtime listens on.
+///
+/// An explicit path wins. Otherwise an installed service keeps the socket its
+/// plist hands to the runtime, as long as it still uses the same support
+/// folder. Only then the default applies, which matches `brokerSocketPath` in
+/// packages/runtime/src/instance.ts.
+fn resolve_broker_socket_path(
+    support_directory: &Path,
+    env: impl Fn(&str) -> Option<String>,
+    installed_plist: Option<&str>,
+    default_directory: impl Fn() -> Option<PathBuf>,
+) -> PathBuf {
+    if let Some(path) = env("OPENSCOUT_BROKER_SOCKET_PATH") {
+        return PathBuf::from(path);
+    }
+    let from_plist = |key: &str| {
+        installed_plist
+            .and_then(|plist| plist_string_value(plist, key))
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+    };
+    if from_plist("OPENSCOUT_SUPPORT_DIRECTORY").as_deref() == Some(support_directory) {
+        if let Some(path) = from_plist("OPENSCOUT_BROKER_SOCKET_PATH") {
+            return path;
+        }
+    }
+    match default_directory() {
+        Some(base) => base
+            .join("scout")
+            .join(instance_folder(&env).unwrap_or_else(|| "prod".to_string()))
+            .join("broker.sock"),
+        None => support_directory.join("runtime/broker.sock"),
+    }
+}
+
+/// The per-user temp folder that holds Scout's sockets. launchd and a shell can
+/// carry a different TMPDIR, so ask the system, as the runtime does.
+#[cfg(target_os = "macos")]
+fn default_socket_directory() -> Option<PathBuf> {
+    let mut buffer = [0u8; libc::PATH_MAX as usize];
+    let length = unsafe {
+        libc::confstr(
+            libc::_CS_DARWIN_USER_TEMP_DIR,
+            buffer.as_mut_ptr().cast(),
+            buffer.len(),
+        )
+    };
+    // The length counts the trailing NUL; zero is an error.
+    if length < 2 || length > buffer.len() {
+        return None;
+    }
+    std::str::from_utf8(&buffer[..length - 1])
+        .ok()
+        .map(PathBuf::from)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn default_socket_directory() -> Option<PathBuf> {
+    None
+}
+
 /// The plist of this service, or of the older label it replaces.
 fn installed_service_plist(
     launch_agents: &Path,
@@ -4255,24 +4315,28 @@ fn installed_service_plist(
     })
 }
 
-/// Folder that holds everything a non-prod instance owns; None for prod. A stray
-/// dev command must never resolve to the installed service's folders.
-fn default_instance_root(home: &Path, env: impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
+/// Folder name of a non-prod instance; None for prod.
+fn instance_folder(env: impl Fn(&str) -> Option<String>) -> Option<String> {
     let name = launch_instance(&env).trim().to_lowercase();
     if matches!(name.as_str(), "" | "prod" | "default" | "production") {
         return None;
     }
     Some(
+        name.split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join("-"),
+    )
+}
+
+/// Folder that holds everything a non-prod instance owns; None for prod. A stray
+/// dev command must never resolve to the installed service's folders.
+fn default_instance_root(home: &Path, env: impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
+    let folder = instance_folder(&env)?;
+    Some(
         env("OPENSCOUT_INSTANCE_ROOT")
             .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                let folder = name
-                    .split(|c: char| !c.is_ascii_alphanumeric())
-                    .filter(|part| !part.is_empty())
-                    .collect::<Vec<_>>()
-                    .join("-");
-                home.join(".openscout/instances").join(folder)
-            }),
+            .unwrap_or_else(|| home.join(".openscout/instances").join(folder)),
     )
 }
 
@@ -5276,8 +5340,8 @@ mod tests {
         let mut config = test_config("/runtime", "/bin/scoutd", "test");
         config.broker_host = "127.0.0.1".into();
         config.broker_port = trap.local_addr().unwrap().port();
-        config.broker_socket_path = std::env::temp_dir()
-            .join(format!("missing-scout-{}.sock", std::process::id()));
+        config.broker_socket_path =
+            std::env::temp_dir().join(format!("missing-scout-{}.sock", std::process::id()));
         assert!(!fetch_health_observation(&config).reachable);
         assert!(fetch_node_broker_url(&config).is_err());
         assert!(warm_repo_watch_snapshot(&config).is_err());
@@ -5336,6 +5400,52 @@ mod tests {
             probes_socket_path: PathBuf::from("/Users/test/.openscout/run/scoutd-probes.sock"),
             repo_watch_interval: None,
         }
+    }
+
+    #[test]
+    fn runtime_socket_follows_the_installed_service_then_the_runtime_default() {
+        let support = PathBuf::from("/Users/test/.openscout/state");
+        let plist = |support: &str| {
+            format!(
+                "<key>OPENSCOUT_SUPPORT_DIRECTORY</key><string>{support}</string>\
+                 <key>OPENSCOUT_BROKER_SOCKET_PATH</key><string>/var/run/installed/broker.sock</string>"
+            )
+        };
+        let resolve = |env: &[(&str, &str)], plist: Option<&str>| {
+            super::resolve_broker_socket_path(
+                &support,
+                |key| {
+                    env.iter()
+                        .find(|(name, _)| *name == key)
+                        .map(|(_, value)| value.to_string())
+                },
+                plist,
+                || Some(PathBuf::from("/var/folders/x/T/")),
+            )
+        };
+        let installed = plist("/Users/test/.openscout/state");
+        let other = plist("/Users/test/elsewhere");
+        let explicit = [("OPENSCOUT_BROKER_SOCKET_PATH", "/given/broker.sock")];
+
+        assert_eq!(
+            resolve(&explicit, Some(&installed)),
+            PathBuf::from("/given/broker.sock")
+        );
+        assert_eq!(
+            resolve(&[], Some(&installed)),
+            PathBuf::from("/var/run/installed/broker.sock")
+        );
+        // Another support folder is another runtime: do not probe the installed one.
+        for plist in [None, Some(other.as_str())] {
+            assert_eq!(
+                resolve(&[], plist),
+                PathBuf::from("/var/folders/x/T/scout/prod/broker.sock")
+            );
+        }
+        assert_eq!(
+            resolve(&[("OPENSCOUT_INSTANCE", "Dev_Feature")], None),
+            PathBuf::from("/var/folders/x/T/scout/dev-feature/broker.sock")
+        );
     }
 
     #[test]
@@ -7380,7 +7490,8 @@ mod tests {
             .any(|(key, value)| key == "OPENSCOUT_CLIENT_INSTANCE" && value.is_none()));
         assert!(command
             .get_envs()
-            .any(|(key, value)| key == "OPENSCOUT_AGENT" && value == Some(std::ffi::OsStr::new("scoutd"))));
+            .any(|(key, value)| key == "OPENSCOUT_AGENT"
+                && value == Some(std::ffi::OsStr::new("scoutd"))));
         assert!(!args.iter().any(|a| a == "install" || a == "restart"));
         fs::remove_dir_all(root).unwrap();
     }
