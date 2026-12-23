@@ -50,7 +50,7 @@ describe("waitInlineForAskReceipt with real waitForScoutFlight", () => {
     let homeReads = 0;
     globalThis.fetch = (async (input: RequestInfo | URL) => {
       const url = new URL(input instanceof Request ? input.url : String(input));
-      if (url.pathname === "/v1/flight/flight-local") {
+      if (url.pathname === "/v1/spine/flight/flight-local") {
         return jsonResponse({
           record: {
             id: "flight-local",
@@ -62,7 +62,7 @@ describe("waitInlineForAskReceipt with real waitForScoutFlight", () => {
           },
         });
       }
-      if (url.pathname === "/v1/flight/flight-home") {
+      if (url.pathname === "/v1/spine/flight/flight-home") {
         homeReads += 1;
         return jsonResponse({
           record: {
@@ -76,7 +76,7 @@ describe("waitInlineForAskReceipt with real waitForScoutFlight", () => {
           },
         });
       }
-      if (url.pathname === "/v1/flight") {
+      if (url.pathname === "/v1/spine/flight") {
         expect(url.searchParams.get("invocationId")).toBe("inv-task");
         listCalls += 1;
         return jsonResponse({
@@ -159,7 +159,7 @@ describe("waitInlineForAskReceipt with real waitForScoutFlight", () => {
     };
     globalThis.fetch = (async (input: RequestInfo | URL) => {
       const url = new URL(input instanceof Request ? input.url : String(input));
-      if (url.pathname === "/v1/flight/flight-local") {
+      if (url.pathname === "/v1/spine/flight/flight-local") {
         return jsonResponse({
           record: {
             id: "flight-local",
@@ -171,10 +171,10 @@ describe("waitInlineForAskReceipt with real waitForScoutFlight", () => {
           },
         });
       }
-      if (url.pathname === "/v1/flight/flight-home") {
+      if (url.pathname === "/v1/spine/flight/flight-home") {
         return jsonResponse({ record: runningHome });
       }
-      if (url.pathname === "/v1/flight") {
+      if (url.pathname === "/v1/spine/flight") {
         listCalls += 1;
         return jsonResponse({
           items: listCalls === 1
@@ -246,8 +246,8 @@ describe("waitInlineForAskReceipt with real waitForScoutFlight", () => {
     };
     globalThis.fetch = (async (input: RequestInfo | URL) => {
       const url = new URL(input instanceof Request ? input.url : String(input));
-      if (url.pathname === "/v1/flight/flight-local") return jsonResponse({ record: queuedFlight });
-      if (url.pathname === "/v1/flight") return jsonResponse({ items: [queuedFlight], hasMore: false });
+      if (url.pathname === "/v1/spine/flight/flight-local") return jsonResponse({ record: queuedFlight });
+      if (url.pathname === "/v1/spine/flight") return jsonResponse({ items: [queuedFlight], hasMore: false });
       return jsonResponse({ error: "not_found" }, 404);
     }) as unknown as typeof fetch;
 
@@ -283,8 +283,8 @@ describe("waitInlineForAskReceipt with real waitForScoutFlight", () => {
     };
     globalThis.fetch = (async (input: RequestInfo | URL) => {
       const url = new URL(input instanceof Request ? input.url : String(input));
-      if (url.pathname === "/v1/flight/flight-local") return jsonResponse({ record: queuedFlight });
-      if (url.pathname === "/v1/flight") return jsonResponse({ items: [queuedFlight, failedPeerFlight], hasMore: false });
+      if (url.pathname === "/v1/spine/flight/flight-local") return jsonResponse({ record: queuedFlight });
+      if (url.pathname === "/v1/spine/flight") return jsonResponse({ items: [queuedFlight, failedPeerFlight], hasMore: false });
       return jsonResponse({ error: "not_found" }, 404);
     }) as unknown as typeof fetch;
 
