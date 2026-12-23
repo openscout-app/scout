@@ -1250,15 +1250,11 @@ export async function loadSpineTargetedWorkSnapshot(
       }
     }
   } else if (trimmed.startsWith("session-")) {
-    const rawSessionFlights = await listSpineCollectionPaginated<Record<string, unknown>>(client, "flight", {
-      filter: { targetActorId: trimmed },
-      pageSize: DEFAULT_SPINE_PAGE_SIZE,
-      maxItems: 50,
-      signal: options.signal,
-    });
-    for (const raw of rawSessionFlights) {
-      if (isPlainRecord(raw) && addFlightFromRaw(raw)) found = true;
-    }
+    // Session handles also match indirect invocation targetSessionId and flight
+    // session traces, and active flights may sit beyond any bounded page. Leave
+    // session handles to full-snapshot resolution so indirect active work is
+    // never hidden by an older direct flight.
+    return { found: false, snapshot: createRuntimeRegistrySnapshot() };
   } else {
     const [rawFlight, rawInvocation] = await Promise.all([
       getSpineRecordIfExists(client, "flight", trimmed, { signal: options.signal }),

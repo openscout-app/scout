@@ -309,3 +309,79 @@ test("single-handle status fails closed when a targeted Spine read returns 500",
     .toThrow("Spine read failed");
   expect(requested).toEqual(["GET /v1/flight/flt-target-500"]);
 });
+
+test("session handles preserve indirect targetSessionId resolution via full snapshot lookup", async () => {
+  process.env.OPENSCOUT_BROKER_URL = "https://broker.test";
+  process.env.OPENSCOUT_BROKER_SOCKET_PATH = "/nonexistent/openscout-status-session-indirect.sock";
+  const requested: string[] = [];
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const request = input instanceof Request ? input : new Request(input, init);
+    const url = new URL(request.url);
+    requested.push(`${request.method} ${url.pathname}`);
+    if (url.pathname === "/v1/head") {
+      return Response.json({ seq: 10, nodeId: "node-1" });
+    }
+    if (url.pathname === "/v1/node") {
+      return Response.json({ id: "node-1", name: "local", capabilities: ["spine/1"] });
+    }
+    if (url.pathname === "/v1/flight") {
+      return Response.json({
+        items: [
+          {
+            id: "flt-old-direct",
+            invocationId: "inv-old-direct",
+            requesterId: "operator",
+            targetAgentId: "session-target-99",
+            state: "completed",
+            summary: "Older completed direct flight",
+            startedAt: 100,
+            completedAt: 200,
+          },
+          {
+            id: "flt-active-indirect",
+            invocationId: "inv-active-indirect",
+            requesterId: "operator",
+            targetAgentId: "relay-agent",
+            state: "running",
+            summary: "Active indirect flight on session-target-99",
+            startedAt: 300,
+            metadata: { targetSessionId: "session-target-99" },
+          },
+        ],
+        nextCursor: null,
+      });
+    }
+    if (url.pathname === "/v1/invocation") {
+      return Response.json({
+        items: [
+          {
+            id: "inv-old-direct",
+            requesterId: "operator",
+            targetAgentId: "session-target-99",
+            task: "Old task",
+            createdAt: 90,
+          },
+          {
+            id: "inv-active-indirect",
+            requesterId: "operator",
+            targetAgentId: "relay-agent",
+            task: "Active indirect task",
+            createdAt: 290,
+            execution: { targetSessionId: "session-target-99" },
+          },
+        ],
+        nextCursor: null,
+      });
+    }
+    return Response.json({ items: [], nextCursor: null });
+  }) as unknown as typeof fetch;
+
+  const resolved = await resolveScoutWaitReference("https://broker.test", "session-target-99");
+  expect(resolved).toMatchObject({
+    found: true,
+    kind: "session",
+    flightId: "flt-active-indirect",
+    invocationId: "inv-active-indirect",
+  });
+  expect(requested).toContain("GET /v1/head");
+});
