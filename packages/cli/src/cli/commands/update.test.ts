@@ -324,7 +324,10 @@ describe("coordinated updates", () => {
   test("Linux install previews the user service and cli-only verifies its restart", async () => {
     const host = await linuxService();
     const check = harness();
-    await runInstallCommand(check.context, ["--check", "--json"], { platform: "linux", linuxUpdate: host.deps });
+    await runInstallCommand(check.context, ["--check", "--json"], {
+      platform: "linux",
+      runLinuxUpdate: (context, args) => runUpdateCommand(context, args, { ...host.deps, platform: "linux" }),
+    });
     expect(JSON.parse(check.text()).parts.map((p: {status: string}) => p.status)).toEqual(["would-change", "would-change", "skipped"]);
     expect(host.commands.every(cmd => cmd.startsWith("systemctl --user show"))).toBe(true);
     const apply = harness();

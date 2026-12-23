@@ -1,9 +1,9 @@
 import { basename, join } from "node:path";
 import { inspectHomeLayoutStatus, runHomeMigration } from "@openscout/runtime/config";
-import { readSystemdUnitServiceDefinition } from "../../../../runtime/src/systemd-user-service.ts";
-import type { HostInventory } from "../../lib/host/inventory.ts";
-import { assertHomeMigrationWritersStopped } from "./home.ts";
-import { bunGlobalLayout, type InstallAllPartResult, type resolveInstallAllDependencies } from "./install-all.ts";
+import { readSystemdUnitServiceDefinition } from "@openscout/runtime/daemon";
+import type { HostInventory } from "../lib/host/inventory.ts";
+import { assertHomeMigrationWritersStopped } from "./commands/home.ts";
+import { bunGlobalLayout, type InstallAllPartResult, type resolveInstallAllDependencies } from "./commands/install-all.ts";
 
 type Dependencies = ReturnType<typeof resolveInstallAllDependencies>;
 

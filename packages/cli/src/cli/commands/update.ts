@@ -20,7 +20,7 @@ import {
   reconcileBundledExtensions,
   type BundledExtensionReconcileEntry,
 } from "../../lib/host/reconcile.ts";
-import { planLinuxUpdate } from "./linux-update.ts";
+import { planLinuxUpdate } from "../linux-update.ts";
 import { updateInstalledDesktop } from "./install.ts";
 import type { ScoutCommandContext } from "../context.ts";
 import { ScoutCliError } from "../errors.ts";
