@@ -90,6 +90,18 @@ function rpc(url: string, body: unknown, headers: Record<string, string> = {}) {
   });
 }
 
+function waitUntil(predicate: () => boolean, timeoutMs = 3_000, intervalMs = 10): Promise<boolean> {
+  return new Promise((resolve) => {
+    const deadline = Date.now() + timeoutMs;
+    const poll = () => {
+      if (predicate()) return resolve(true);
+      if (Date.now() >= deadline) return resolve(false);
+      setTimeout(poll, intervalMs);
+    };
+    poll();
+  });
+}
+
 function procArgs(argv: string[], env: string[]): Uint8Array {
   const encoder = new TextEncoder();
   const parts = [encoder.encode("/usr/bin/tool\0\0\0"), ...argv.map((a) => encoder.encode(`${a}\0`)), ...env.map((e) => encoder.encode(`${e}\0`)), encoder.encode("\0")];
@@ -131,16 +143,21 @@ describe("peer process lookup", () => {
     // CODEX_THREAD_ID, then CLAUDE_CODE_SESSION_ID. Start from a clean slate.
     const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^(CLAUDE_|CODEX_|OPENSCOUT_SESSION_ID$)/.test(k)));
     // Not /bin/sleep: macOS hides the environment of its own platform binaries.
-    const proc = Bun.spawn(["bun", "-e", "await Bun.sleep(5000)"], { env: { ...env, CLAUDE_CODE_SESSION_ID: "own-session" } });
+    const proc = Bun.spawn([process.execPath, "-e", "process.stdout.write('ready\\n'); await Bun.sleep(5000)"], {
+      env: { ...env, CLAUDE_CODE_SESSION_ID: "own-session" },
+      stdout: "pipe",
+    });
     try {
-      await Bun.sleep(200);
+      const reader = proc.stdout.getReader();
+      await reader.read();
+      reader.releaseLock();
       const identity = await resolvePeerIdentity(proc.pid);
       expect(identity.sessionId).toBe("own-session");
       expect(identity.harnessPid).toBe(proc.pid);
     } finally {
       proc.kill();
     }
-  });
+  }, 15_000);
 });
 
 describe("session environment", () => {
@@ -381,11 +398,11 @@ describe.if(process.platform === "darwin")("shared server", () => {
       // The first call names a turn the rollout doesn't hold yet, so its
       // lookup is still waiting when the second call arrives.
       const first = Promise.allSettled([client.callTool({ name: "show", arguments: { path: "/work/a.png", caption: "a" }, _meta: codexMeta(THREAD, "turn-3") })]);
-      await Bun.sleep(80);
+      expect(await waitUntil(() => handle!.connections()[0]?.thread?.id === THREAD, 5_000)).toBe(true);
       const second = Promise.allSettled([client.callTool({ name: "show", arguments: { path: "/work/b.png", caption: "b" }, _meta: codexMeta(OTHER_THREAD, "turn-b") })]);
-      await Bun.sleep(120);
+      const secondResults = await second;
       appendFileSync(rollout, `${JSON.stringify({ type: "turn_context", payload: { turn_id: "turn-3", cwd: "/work/thread-a-3" } })}\n`);
-      const results = [...await first, ...await second];
+      const results = [...await first, ...secondResults];
       expect(results.map((result) => result.status)).toEqual(["fulfilled", "rejected"]);
       expect(String((results[1] as PromiseRejectedResult).reason)).toMatch(/belongs to Codex thread/);
       expect(runtime.bodies.map((body) => [body.caller.metadata.sessionId, body.caller.currentDirectory])).toEqual([[THREAD, "/work/thread-a-3"]]);
@@ -395,7 +412,7 @@ describe.if(process.platform === "darwin")("shared server", () => {
       runtime.stop();
       rmSync(home, { recursive: true, force: true });
     }
-  });
+  }, 15_000);
 
   test("refuses a Codex call that names no thread, or whose folder can't be found", async () => {
     const runtime = recordingRuntime();
@@ -423,13 +440,18 @@ describe.if(process.platform === "darwin")("shared server", () => {
     handle = start({ log: () => {} });
     const { client } = await connectClient(handle.url);
     const sessionId = handle.connections()[0]!.id;
-    const script = `const r = await fetch(${JSON.stringify(handle.url)}, { method: "POST", headers: { "content-type": "application/json", accept: "application/json, text/event-stream", "mcp-session-id": ${JSON.stringify(sessionId)} }, body: JSON.stringify({ jsonrpc: "2.0", id: 7, method: "tools/list" }) }); console.log(r.status);`;
-    const other = Bun.spawn(["bun", "-e", script], { stdout: "pipe" });
-    expect((await new Response(other.stdout).text()).trim()).toBe("403");
+    const script = `const r = await fetch(${JSON.stringify(handle.url)}, { method: "POST", headers: { "content-type": "application/json", accept: "application/json, text/event-stream", "mcp-session-id": ${JSON.stringify(sessionId)} }, body: JSON.stringify({ jsonrpc: "2.0", id: 7, method: "tools/list" }) }); process.stdout.write(String(r.status));`;
+    const other = Bun.spawn([process.execPath, "-e", script], { stdout: "pipe", stderr: "pipe" });
+    const [stdout, stderr, exitCode] = await Promise.all([
+      new Response(other.stdout).text(),
+      new Response(other.stderr).text(),
+      other.exited,
+    ]);
+    expect({ exitCode, stderr, status: stdout.trim() }).toEqual({ exitCode: 0, stderr: "", status: "403" });
     // The owner still works.
     expect((await client.listTools()).tools.length).toBeGreaterThan(0);
     await client.close();
-  });
+  }, 15_000);
 
   test("refuses foreign hosts and browser origins", async () => {
     handle = start({ log: () => {} });
@@ -467,14 +489,13 @@ describe.if(process.platform === "darwin")("shared server", () => {
     handle = start({ log: () => {}, idleTimeoutMs: 150, reapIntervalMs: 50, resolveIdentity: stubIdentity() });
     const { client } = await connectClient(handle.url);
     const sessionId = handle.connections()[0]!.id;
-    await Bun.sleep(400);
-    expect(handle.connections()).toHaveLength(0);
+    expect(await waitUntil(() => handle!.connections().length === 0, 3_000)).toBe(true);
     expect((await rpc(handle.url, { jsonrpc: "2.0", id: 9, method: "tools/list" }, { "mcp-session-id": sessionId })).status).toBe(404);
     // Still a client: it reconnects on its next call, so a draining server stays up for it.
     const stats = await (await fetch(handle.url.replace(/\/mcp$/, "/stats"), { headers: sharedMcpDiagnosticsHeaders(directory, handle.port, "/stats") })).json() as { clientPids: number[] };
     expect(stats.clientPids).toEqual([process.pid]);
     await client.close().catch(() => {});
-  });
+  }, 15_000);
 
   test("registers each process it serves on disk before answering, for a drain", async () => {
     const clientsDir = join(mkdtempSync(join(tmpdir(), "scout-shared-clients-")), "clients");

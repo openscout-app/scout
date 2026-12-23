@@ -67,10 +67,41 @@ test("the slot stays held until the compiler exits", { skip: process.platform ==
     lines.push(`type N${i} = \`${i}-${"${D}".repeat(4)}\`;`, `export type K${i} = { [P in N${i}]: P }[N${i}];`, `export const v${i}: K${i} = "${i}-0000";`);
   }
   writeFileSync(join(dir, "src", "index.ts"), `${lines.join("\n")}\n`);
-  const { CI: _ci, ...env } = process.env;
+  const { CI: _ci, SCOUT_BUILD_QUEUE_ACTIVE: _active, ...env } = process.env;
   const child = spawn(process.execPath, [runner], { cwd: dir, env: { ...env, SCOUT_TYPECHECK_QUEUE_DIR: queue } });
   const closed = new Promise((done) => child.on("close", done));
-  await new Promise((admitted) => child.stderr.on("data", (data) => String(data).includes("Admitted") && admitted()));
+  await new Promise((resolve, reject) => {
+    let stderr = "";
+    const cleanup = () => {
+      clearTimeout(timer);
+      child.stderr.off("data", onData);
+      child.off("error", onError);
+      child.off("close", onClose);
+    };
+    const timer = setTimeout(() => {
+      cleanup();
+      child.kill("SIGKILL");
+      reject(new Error(`typecheck runner did not print Admitted within 15s; stderr=${stderr}`));
+    }, 15_000);
+    const onData = (data) => {
+      stderr += String(data);
+      if (stderr.includes("Admitted")) {
+        cleanup();
+        resolve();
+      }
+    };
+    const onError = (error) => {
+      cleanup();
+      reject(error);
+    };
+    const onClose = (code, signal) => {
+      cleanup();
+      reject(new Error(`typecheck runner exited (${code ?? signal}) before Admitted; stderr=${stderr}`));
+    };
+    child.stderr.on("data", onData);
+    child.once("error", onError);
+    child.once("close", onClose);
+  });
   const probe = () => spawnSync("python3", ["-c",
     "import fcntl,sys\nwith open(sys.argv[1],'a+') as f:\n fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)",
     join(queue, "slot")]).status !== 0;

@@ -338,7 +338,7 @@ export function startSharedScoutMcpServer(options: SharedMcpServerOptions = {}):
       // Codex writes a turn's turn_context before it samples the model; allow
       // a moment in case the call outruns the rollout writer.
       let cwd: string | null = null;
-      for (let attempt = 0; attempt < 4 && !cwd; attempt += 1) {
+      for (let attempt = 0; attempt < 6 && !cwd; attempt += 1) {
         if (attempt) await Bun.sleep(100 * attempt);
         cwd = await readCodexRolloutCwd(thread.rollout, turnId);
       }

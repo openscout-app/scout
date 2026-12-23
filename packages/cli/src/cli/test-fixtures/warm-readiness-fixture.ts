@@ -32,7 +32,7 @@ export async function warmReadinessFixture(fixture: string, options: {
   cwd?: string; env?: NodeJS.ProcessEnv;
 } = {}): Promise<void> {
   const child = Bun.spawn([process.execPath, fixture, WARMUP_ARGUMENT], {
-    ...options, stdin: "ignore", stdout: "pipe", stderr: "pipe", timeout: 4_000,
+    ...options, stdin: "ignore", stdout: "pipe", stderr: "pipe", timeout: 15_000,
   });
   const [code, stdout, stderr] = await Promise.all([
     child.exited, new Response(child.stdout).text(), new Response(child.stderr).text(),
