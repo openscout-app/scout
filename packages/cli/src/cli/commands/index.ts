@@ -245,7 +245,9 @@ export async function loadScoutCommandHandler(name: ScoutCommandName): Promise<S
     case "inbox":
       return (await import("./inbox.ts")).runInboxCommand;
     case "install":
-      return (await import("./install.ts")).runInstallCommand;
+      return async (context, args) => (await import("./install.ts")).runInstallCommand(context, args, {
+        runLinuxUpdate: async (...input) => (await import("./update.ts")).runUpdateCommand(...input),
+      });
     case "label":
       return (await import("./label.ts")).runLabelCommand;
     case "latest":

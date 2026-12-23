@@ -48,6 +48,24 @@ process manager, as your user with Bun on PATH), then rerun
 `scout setup --source-root ~/dev` and `scout doctor --json` from another
 shell to verify runtime health and agent readiness.
 
+#### Updating on Linux
+
+Run `scout update --check` to preview the package and user service changes.
+Exit status 10 means an update is available. Run `scout update` to apply it.
+On Linux, `scout install` runs the same update. Both use the existing global
+Bun or npm installation. The signed desktop apps are available on macOS.
+
+The updater checks the Bun version used by the service. It restarts an active
+shared Scout user unit and checks broker identity, message count and trusted
+peers. Inactive units stay stopped. Restart foreground brokers yourself.
+For an older CLI that reports macOS only, update the package with its original
+manager, for example `bun add -g --exact @openscout/scout@latest`.
+
+Before upgrading a legacy installation, preview `scout home migrate --dry-run`
+and back up the old state. The updater can migrate an unambiguous shared
+`scout.service` installation while the broker is stopped. Resolve conflicts or
+custom service overrides first. Check `scout home status` if migration stops.
+
 #### Optional: run the runtime as a systemd user unit
 
 On a machine with a systemd user manager you can have Scout install and run

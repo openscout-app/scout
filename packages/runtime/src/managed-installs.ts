@@ -344,7 +344,7 @@ export function managedInstallSourceForPath(
   isCheckout: (path: string) => boolean = () => false,
 ): ManagedInstallSource | null {
   if (!path) return null;
-  if (path.includes("/.bun/install/global/")) return "bun";
+  if (path.includes("/.bun/install/global/") || path.includes("/install/global/node_modules/@openscout/scout/")) return "bun";
   if (path.includes("/Cellar/") || path.includes("/homebrew/")) return "brew";
   if (path.includes("/lib/node_modules/")) return "npm";
   if (isCheckout(path)) return "checkout";

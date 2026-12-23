@@ -27,7 +27,7 @@ scout-notifications test
 ```
 
 The installer bundles the observer into
-`${XDG_DATA_HOME:-~/.local/share}/openscout/linux-desktop`, creates a CLI wrapper
+`${OPENSCOUT_STATE_DIR:-~/.openscout/state}/linux-desktop`, creates a CLI wrapper
 and user service, and preserves existing notification preferences. It adds
 notification controls to an existing `scout.linux` Omarchy bar plugin, backing
 up `Widget.qml` before editing it. Install the public
@@ -124,7 +124,7 @@ prompts or messages forwarded without a local `message.posted` event.
 Before each stream connection, the observer hydrates sender identity and
 metadata for every conversation, including old idle operator threads, plus
 invocations referenced by active flights. The dedicated routing endpoint
-returns conversation IDs, participants and titles, and invocation IDs,
+returns actor IDs, kinds and display names, conversation IDs, participants and titles, and invocation IDs,
 requester/conversation IDs and reply mode. It excludes message bodies,
 invocation task text, flight results and attention history. A completion after
 startup uses its live result summary, or a generic fallback when absent.
