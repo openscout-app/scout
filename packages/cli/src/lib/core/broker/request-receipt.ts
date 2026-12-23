@@ -14,7 +14,7 @@ import {
 
 import type { ScoutAskCommand, ScoutAskReceipt } from "./ask-types.ts";
 import { directoryAgentSenderId, isOperatorSenderId } from "./sender.ts";
-import type { ScoutFlightRecord } from "./service.ts";
+import type { ScoutFlightRecord } from "./transport.ts";
 
 export type ScoutRequestReceiptOperation = "deliver" | "invoke";
 

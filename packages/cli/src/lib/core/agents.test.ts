@@ -43,7 +43,7 @@ describe("agent service wiring", () => {
       createScoutAgentService,
     }));
 
-    const { createScoutAgentCard: wiredCreateScoutAgentCard } = await import("./service.ts");
+    const { createScoutAgentCard: wiredCreateScoutAgentCard } = await import("./agents.ts");
     const card = await wiredCreateScoutAgentCard({
       projectPath: "/tmp/alpha",
       currentDirectory: "/tmp/alpha",

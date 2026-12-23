@@ -34,13 +34,14 @@ import { readTaskImage } from "../../lib/core/task-image.ts";
 import { assertBrokerNodeCapability } from "../../lib/core/broker/broker-capability.ts";
 import { SCOUT_DECISION_TOOL_META, SCOUT_RADAR_TOOL_META, SCOUT_ROOMS_TOOL_META } from "../mcp-apps.ts";
 import { loadScoutMeshOverview, renderScoutMeshOverviewLines } from "../../lib/core/mesh/overview.ts";
-import { loadCliCrewWhoAmISummary } from "../../lib/core/crew/service.ts";
+import { loadCliCrewWhoAmISummary } from "../../lib/core/crew.ts";
 import { basename, resolve } from "node:path";
 import { findNearestProjectRoot, reporterHarness, type DiagnosticOptions } from "@openscout/runtime/setup";
 import { CODING_AGENT_DETECTION_HINTS, detectCodingAgentHost, detectRexBlockHarness } from "@openscout/runtime";
 import { hostname } from "node:os";
 import * as z from "zod/v4";
-import { describeScoutChannelRead, type ScoutBrokerMessageRecord } from "../../lib/core/broker/service.ts";
+import { describeScoutChannelRead } from "../../lib/core/broker/messages.ts";
+import type { ScoutBrokerMessageRecord } from "../../lib/core/broker/transport.ts";
 import { SCOUT_APP_VERSION } from "../../lib/shared/product.ts";
 
 export function registerIdentityAndMessageTools(ctx: McpServerContext): void {

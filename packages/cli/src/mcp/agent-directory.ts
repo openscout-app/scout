@@ -23,10 +23,10 @@ import { requestScoutBrokerJson, ScoutBrokerHttpError } from "@openscout/runtime
 import {
   requireScoutDirectory,
   listScoutAgents,
-  resolveScoutBrokerUrl,
   loadScoutRosterTags,
   type ScoutWhoEntry,
 } from "../lib/core/broker/service.ts";
+import { resolveScoutBrokerUrl } from "../lib/core/broker/url.ts";
 import { basename, resolve } from "node:path";
 import { findNearestProjectRoot, loadResolvedRelayAgents } from "@openscout/runtime/setup";
 import * as z from "zod/v4";

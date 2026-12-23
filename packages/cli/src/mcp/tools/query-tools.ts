@@ -17,7 +17,7 @@ import {
 import { resolveBrokerSocketPathForBaseUrl } from "@openscout/runtime/daemon";
 import { detectCodingAgentHost, detectRexBlockHarness } from "@openscout/runtime";
 import * as z from "zod/v4";
-import type { ScoutFlightRecord } from "../../lib/core/broker/service.ts";
+import type { ScoutFlightRecord } from "../../lib/core/broker/transport.ts";
 import { readProviderUsage } from "../cli-adapters.ts";
 import { resolveRadarProjectFilter } from "../../lib/core/radar-filters.ts";
 import {

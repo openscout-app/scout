@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 
 import type { MachineRecord } from "@openscout/protocol";
 
-import type { MachinesReport } from "../../core/machines/service.ts";
+import type { MachinesReport } from "../../core/machines.ts";
 import { renderMachineDetail, renderMachineForget, renderMachines } from "./machines.ts";
 
 const NOW = Date.now();

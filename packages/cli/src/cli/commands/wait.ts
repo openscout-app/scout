@@ -8,15 +8,16 @@ import {
   lookupScoutAskRequestReceipt,
   resolveWaitReceiptRequesterCandidates,
 } from "../../lib/core/broker/request-receipt.ts";
+import { resolveHumanAskSenderName, resolveScoutSenderId } from "../../lib/core/broker/sender.ts";
+import { resolveScoutBrokerUrl } from "../../lib/core/broker/url.ts";
 import {
-  resolveHumanAskSenderName,
-  resolveScoutBrokerUrl,
-  resolveScoutSenderId,
   loadScoutInvocationSnapshot,
-  resolveScoutWaitReference,
-  waitForScoutInvocation,
   type ScoutFlightRecord,
   type ScoutInvocationSnapshot,
+} from "../../lib/core/broker/transport.ts";
+import {
+  resolveScoutWaitReference,
+  waitForScoutInvocation,
   type ScoutWaitResolution,
 } from "../../lib/core/broker/service.ts";
 import {

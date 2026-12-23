@@ -28,12 +28,11 @@ import {
 } from "./spine-client.ts";
 import {
   loadScoutBrokerContextResult,
-  requireScoutDirectory,
   readScoutBrokerHealth,
   readScoutBrokerSnapshotResult,
-  ScoutFlightWaitError,
-  waitForScoutFlight,
-} from "./service.ts";
+} from "./transport.ts";
+import { requireScoutDirectory, waitForScoutFlight } from "./service.ts";
+import { ScoutFlightWaitError } from "@openscout/runtime/client";
 import { resolveMeshEnrollPeerUrls, type MeshTrustFetch } from "../mesh/trust-service.ts";
 import { loadMeshStatus } from "../mesh/service.ts";
 import { buildScoutAskReceipt } from "./ask.ts";

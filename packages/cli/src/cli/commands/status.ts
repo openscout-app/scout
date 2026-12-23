@@ -5,9 +5,9 @@ import { ScoutCliError } from "../errors.ts";
 import {
   readScoutBrokerSnapshotResult,
   readScoutBrokerTargetedWorkSnapshotResult,
-  resolveScoutSenderId,
   type ScoutBrokerSnapshot,
-} from "../../lib/core/broker/service.ts";
+} from "../../lib/core/broker/transport.ts";
+import { resolveScoutSenderId } from "../../lib/core/broker/sender.ts";
 import { deriveOpenScoutInstanceLayout, resolveBrokerControlUrl } from "@openscout/runtime/config";
 
 export type StatusOptions = {

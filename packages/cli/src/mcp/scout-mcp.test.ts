@@ -17,7 +17,7 @@ import {
 } from "./scout-mcp.ts";
 import { ASK_ERROR_CODES, type ScoutAskCommand } from "../lib/core/broker/ask-types.ts";
 import { DEFAULT_INLINE_ASK_TIMEOUT_SECONDS, MAX_INLINE_ASK_TIMEOUT_SECONDS } from "../lib/core/broker/ask-inline.ts";
-import { ScoutFlightWaitError } from "../lib/core/broker/service.ts";
+import { ScoutFlightWaitError } from "@openscout/runtime/client";
 import { ScoutBrokerHttpError } from "@openscout/runtime/client";
 
 const openClients = new Set<Client>();

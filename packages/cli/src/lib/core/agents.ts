@@ -7,12 +7,12 @@ import {
   type UpScoutAgentInput,
 } from "@openscout/runtime/harnesses";
 
+import { loadScoutBrokerContext } from "./broker/transport.ts";
 import {
-  loadScoutBrokerContext,
   openScoutPeerSession,
   registerScoutLocalAgentBinding,
   retireScoutLocalAgentBinding,
-} from "../broker/service.ts";
+} from "./broker/service.ts";
 
 const scoutAgentService = createScoutAgentService({
   loadScoutBrokerContext,

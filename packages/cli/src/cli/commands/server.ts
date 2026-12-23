@@ -29,7 +29,8 @@ import {
 } from "@openscout/runtime/harnesses";
 import { resolveOpenScoutSetupContextRoot } from "@openscout/runtime/setup";
 
-import { readScoutBrokerNode, resolveScoutBrokerUrl } from "../../lib/core/broker/service.ts";
+import { readScoutBrokerNode } from "../../lib/core/broker/transport.ts";
+import { resolveScoutBrokerUrl } from "../../lib/core/broker/url.ts";
 import type { ScoutCommandContext } from "../context.ts";
 import { ScoutCliError } from "../errors.ts";
 

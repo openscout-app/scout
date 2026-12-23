@@ -31,10 +31,18 @@ import type { CrewRoleAskResolution } from "@openscout/runtime/crew";
 import type { LiveTerminalDetection, LiveTerminalSession } from "@openscout/runtime/harnesses";
 import type { DiagnosticOptions, DiagnosticReceipt } from "@openscout/runtime/setup";
 import * as z from "zod/v4";
-import type { ScoutAgentStatus } from "../lib/core/agents/service.ts";
+import type { ScoutAgentStatus } from "../lib/core/agents.ts";
+import type {
+  OutgoingAttachmentInput,
+  ScoutManagedLocalSessionAttachment,
+  ScoutAskByIdResult,
+  ScoutAskResult,
+  ScoutInvocationLifecycleRecord,
+  ScoutMessagePostResult,
+  ScoutReplyPostResult,
+  ScoutStructuredMessagePostResult,
+} from "../lib/core/broker/service.ts";
 import {
-  type OutgoingAttachmentInput,
-  type ScoutManagedLocalSessionAttachment,
   moveScoutWorkItem,
   claimScoutWorkItem,
   planScoutWorkSwarm,
@@ -47,24 +55,22 @@ import {
   readScoutDerivedRecord,
   writeScoutDerivedRecord,
   readScoutDerivedPending,
-  type ScoutAskByIdResult,
-  type ScoutAskResult,
-  type ScoutAgentBrokerFeed,
-  type ScoutFlightHandoffEvent,
-  type ScoutFlightRecord,
-  type ScoutInvocationLifecycleRecord,
-  type ScoutLabelBrief,
-  type ScoutLabelCancelTarget,
-  type ScoutLabelFeed,
-  type ScoutBrokerMessageRecord,
-  type ScoutMessagePostResult,
-  type ScoutReplyPostResult,
   type ScoutTrackedWorkItem,
   type ScoutWorkItemUpdate,
   type ScoutWorkItemInput,
-  type ScoutStructuredMessagePostResult,
-} from "../lib/core/broker/service.ts";
-import type { ScoutTailRecentResult, TailEventKind } from "../lib/core/tail/service.ts";
+} from "../lib/core/broker/board.ts";
+import type {
+  ScoutAgentBrokerFeed,
+  ScoutFlightRecord,
+  ScoutBrokerMessageRecord,
+} from "../lib/core/broker/transport.ts";
+import type { ScoutFlightHandoffEvent } from "@openscout/runtime/client";
+import type {
+  ScoutLabelBrief,
+  ScoutLabelCancelTarget,
+  ScoutLabelFeed,
+} from "../lib/core/broker/labels.ts";
+import type { ScoutTailRecentResult, TailEventKind } from "../lib/core/tail.ts";
 import type { ScoutAskHandler } from "../lib/core/broker/ask.ts";
 import {
   ASK_ERROR_CODES,

@@ -1,4 +1,17 @@
-import { DEFAULT_BOARD_ID, scoutBrokerBoardPath, type BoardListResponse, type BoardRead, type BoardReadQuery, CHANNEL_ID_PREFIX, EMPTY_SESSION_TASK_LINK, REPLY_POINTS_CAPABILITY, SCOUT_TASKS_CAPABILITY,agentRosterTag, resolveSessionTaskLink, type SessionTaskLink, flightSessionTrace, workRevisionOf, type AgentRosterListResult, type AgentRosterTag, type ScoutTaskReply, type AttachmentUpload, type WorkClaimConflict, type WorkClaimRequest, type WorkClaimResponse, type WorkUpdateConflict, type WorkUpdateRequest, type WorkUpdateResponse } from "@openscout/protocol";
+import {
+  CHANNEL_ID_PREFIX,
+  EMPTY_SESSION_TASK_LINK,
+  REPLY_POINTS_CAPABILITY,
+  SCOUT_TASKS_CAPABILITY,
+  agentRosterTag,
+  resolveSessionTaskLink,
+  type SessionTaskLink,
+  flightSessionTrace,
+  type AgentRosterListResult,
+  type AgentRosterTag,
+  type ScoutTaskReply,
+  type AttachmentUpload,
+} from "@openscout/protocol";
 import {
   assertBrokerNodeCapability,
   assertNodeRecordSupportsCapability,
@@ -32,13 +45,6 @@ export {
   SCOUT_ERROR_ORIGINS,
   type ScoutErrorOrigin,
 };
-import type {
-  WorkSwarmPlanRequest,
-  WorkSwarmPlanResponse,
-  WorkTaskCheckpointRequest,
-  WorkTaskCheckpointResponse,
-} from "@openscout/protocol";
-import { WatchFrameAccumulator, WatchReferenceCache } from "./watch-retention.ts";
 import { assertLocalAttachmentBroker, postOperatorAttachment } from "./notify-attachment-runtime.ts";
 import { setTimeout as delay } from "node:timers/promises";
 import { resolveScoutMachines } from "../mesh/machine-selector.ts";
@@ -47,14 +53,11 @@ import type {
   inferLocalAgentBinding,
   LocalAgentBinding,
 } from "@openscout/runtime/harnesses";
-import { mkdir, readFile, unlink, writeFile } from "node:fs/promises";
-import { basename, join, resolve } from "node:path";
+import { basename, resolve } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 
 import {
   buildScoutReturnAddress as buildScoutReturnAddressRecord,
-  type ActorIdentity,
-  type AgentBrokerFeed,
   type AgentDefinition,
   type AgentEndpoint,
   diagnoseAgentIdentity,
@@ -63,41 +66,29 @@ import {
   formatMinimalAgentIdentity,
   type FlightRecord,
   type InvocationRequest,
-  type NodeDefinition,
   type AgentHarness,
   type AgentSelector,
   type AgentSelectorCandidate,
   type AgentState,
-  type ConversationBinding,
-  type ConversationDefinition,
-  type ConversationReadCursor,
   conversationNaturalKey,
   conversationsWithNaturalKey,
   BUILT_IN_AGENT_DEFINITION_IDS,
-  type ControlEvent,
-  type CollaborationAcceptanceState,
   type CollaborationEvent,
-  type CollaborationProgress,
-  type CollaborationPriority,
   type CollaborationRecord,
-  type CollaborationWaitingOn,
+  type ControlEvent,
   type MessageAttachment,
   type MessageRecord,
   type ScoutDeliverResponse,
-  type ScoutFallbackRunRecord,
-  type ScoutFallbackRunReport,
+  type ScoutDispatchRecord,
   type ScoutCompletionRequest,
   type ScoutCompletionRelation,
   type ScoutCompletionReply,
   SCOUT_COMPLETION_CAPABILITY,
   type ScoutDeliverRequest,
-  type ScoutDispatchRecord,
-  type ScoutCapabilityMatrixSnapshot,
-  type ScoutOwnedRuntimeCatalog,
   type ScoutProjectAgentSpec,
+  stableChannelId,
   type WakePolicy,
   type WorkItemRecord,
-  type WorkItemState,
   type ScoutReturnAddress,
   type ScoutRouteTarget,
   type ScoutRendezvousRequest,
@@ -107,26 +98,7 @@ import {
   type RouteAliasBinding,
   type RouteAliasScope,
   epochMs,
-  namedChannelNaturalKey,
   parseScoutComposerRouteTarget,
-  stableChannelId,
-  systemChannelNaturalKey,
-} from "@openscout/protocol";
-import type {
-  DerivedPendingItem,
-  DerivedRead,
-  DerivedWriteRequest,
-  DerivedWriteResponse,
-  WorkLifecycleSummary,
-  WorkMoveRecord,
-  WorkMoveRequest,
-  WorkMoveResponse,
-  WorkReviewRequest,
-  VercelBoardPlanRequest,
-  VercelBoardPlanResponse,
-  VercelBoardDispatcherStatus,
-  VercelBoardDispatchRunResponse,
-  WorkReviewResponse,
 } from "@openscout/protocol";
 import {
   ensureRelayAgentConfigured,
@@ -140,18 +112,9 @@ import {
 import {
   formatScoutBrokerUnreachableMessage,
   isScoutFlightWaitTimeoutError,
-  maybePostJsonToActiveScoutBrokerService,
-  getActiveScoutBrokerService,
-  maybeReadJsonFromActiveScoutBrokerService,
   openScoutBrokerEventStream,
-  requestScoutBrokerJson,
   ScoutBrokerHttpError,
   ScoutFlightWaitError,
-  requestScoutBrokerJsonWithTrace,
-  type ScoutBrokerBuildIdentity,
-  type ScoutBrokerChildServiceSnapshots,
-  type ScoutBrokerHealthPayload,
-  type ScoutBrokerJsonRequestTrace,
   type ScoutFlightHandoffEvent,
   type ScoutFlightWaitErrorKind,
 } from "@openscout/runtime/client";
@@ -165,23 +128,16 @@ import {
 } from "@openscout/runtime/harnesses";
 import {
   createRuntimeRegistrySnapshot,
-  type RuntimeRegistrySnapshot,
 } from "@openscout/runtime/routing";
-import { resolveOpenScoutSupportPaths, resolveOperatorName } from "@openscout/runtime/config";
+import { resolveOperatorName } from "@openscout/runtime/config";
 
 import {
-  openAiAudioSpeechUrl,
-  scoutBrokerMessagesPath,
-  scoutBrokerInvocationPath,
   scoutBrokerInvocationLifecyclePath,
   scoutBrokerInvocationStreamPath,
-  scoutBrokerMessagesListPath,
   scoutBrokerPaths,
 } from "./paths.ts";
-import { SpineTransportError } from "@openscout/client";
 import {
   createCliSpineClient,
-  loadSpineLiveSessionContext,
   loadSpineScopedContext,
   loadSpineTargetedWorkSnapshot,
   waitForSpineFlight,
@@ -192,7 +148,46 @@ import type {
   ScoutAskSenderContext,
   ScoutAskWorkspace,
 } from "./ask-types.ts";
+import {
+  createTrackedWorkItemSummary,
+  type ScoutTrackedWorkItem,
+  type ScoutWorkItemInput,
+} from "./board.ts";
+import {
+  scoutChannelName,
+  scoutChannelNaturalKey,
+  scoutConversationIdForChannel,
+} from "./messages.ts";
 import { isOperatorSenderId } from "./sender.ts";
+import {
+  brokerPostJson,
+  brokerReadJson,
+  loadScoutBrokerContext,
+  loadScoutBrokerContextResult,
+  loadScoutInvocationSnapshot,
+  readScoutBrokerHealth,
+  readScoutBrokerNode,
+  readScoutBrokerSnapshot,
+  readScoutBrokerSnapshotResult,
+  requireScoutBrokerContext,
+  requireScoutBrokerNode,
+  type ScoutBrokerActorRecord,
+  type ScoutBrokerAgentRecord,
+  type ScoutBrokerCollaborationRecord,
+  type ScoutBrokerContext,
+  type ScoutBrokerConversationBindingRecord,
+  type ScoutBrokerConversationRecord,
+  type ScoutBrokerEndpointRecord,
+  type ScoutBrokerFlightRecord,
+  type ScoutBrokerInvocationRecord,
+  type ScoutBrokerMessageRecord,
+  type ScoutBrokerNodeRecord,
+  type ScoutBrokerReadFailureReason,
+  type ScoutBrokerSnapshot,
+  type ScoutFlightRecord,
+  type ScoutInvocationSnapshot,
+} from "./transport.ts";
+import { resolveScoutBrokerUrl } from "./url.ts";
 export {
   resolveHerdrAgentName,
   resolveHumanAskSenderName,
@@ -200,26 +195,20 @@ export {
   resolveScoutMatchParticipantId,
   resolveScoutSenderId,
 } from "./sender.ts";
-
-export type ScoutBrokerActorRecord = ActorIdentity;
-export type ScoutBrokerAgentRecord = AgentDefinition;
-export type ScoutBrokerEndpointRecord = AgentEndpoint;
-export type ScoutBrokerConversationRecord = ConversationDefinition;
-export type ScoutBrokerMessageRecord = MessageRecord;
-export type ScoutBrokerReadCursorRecord = ConversationReadCursor;
-export type ScoutBrokerNodeRecord = NodeDefinition;
-export type ScoutBrokerFlightRecord = FlightRecord;
-export type ScoutBrokerInvocationRecord = InvocationRequest;
-export type ScoutBrokerConversationBindingRecord = ConversationBinding;
-export type ScoutBrokerCollaborationRecord = CollaborationRecord;
-export type ScoutBrokerSnapshot = RuntimeRegistrySnapshot;
-export type ScoutAgentBrokerFeed = AgentBrokerFeed;
-export type ScoutCapabilitySnapshot = ScoutCapabilityMatrixSnapshot;
-
-export type ScoutBrokerContext = {
-  baseUrl: string;
-  node: ScoutBrokerNodeRecord;
-  snapshot: ScoutBrokerSnapshot;
+export { resolveScoutBrokerUrl };
+export type {
+  ScoutBrokerActorRecord,
+  ScoutBrokerAgentRecord,
+  ScoutBrokerCollaborationRecord,
+  ScoutBrokerConversationBindingRecord,
+  ScoutBrokerConversationRecord,
+  ScoutBrokerEndpointRecord,
+  ScoutBrokerFlightRecord,
+  ScoutBrokerInvocationRecord,
+  ScoutBrokerMessageRecord,
+  ScoutBrokerNodeRecord,
+  ScoutBrokerSnapshot,
+  ScoutFlightRecord,
 };
 
 export type ScoutManagedLocalSessionTransport = "codex_app_server" | "antigravity_acp" | "tmux" | "ghostty" | "rex";
@@ -230,80 +219,6 @@ export type ScoutManagedLocalSessionAttachment = {
   selector: string | null;
   endpointId: string;
   sessionId: string;
-};
-
-export type ScoutBrokerHealthState = {
-  baseUrl: string;
-  reachable: boolean;
-  ok: boolean;
-  checkedAt: number;
-  transport: ScoutBrokerJsonRequestTrace["transport"] | "in_process" | null;
-  socketPath: string | null;
-  socketFallbackError: string | null;
-  nodeId: string | null;
-  meshId: string | null;
-  build: ScoutBrokerBuildIdentity | null;
-  services: ScoutBrokerChildServiceSnapshots | null;
-  counts: {
-    nodes: number;
-    actors: number;
-    agents: number;
-    agentRecords?: number;
-    rawAgentRecords?: number;
-    configuredAgents?: number;
-    scoutManagedAgents?: number;
-    currentAgentRegistrations?: number;
-    localAgentRegistrations?: number;
-    remoteAgentRegistrations?: number;
-    staleAgentRegistrations?: number;
-    retiredAgentRegistrations?: number;
-    oneTimeAgentCards?: number;
-    persistentAgentCards?: number;
-    conversations: number;
-    messages: number;
-    flights: number;
-    collaborationRecords: number;
-  } | null;
-  error: string | null;
-};
-
-export type ScoutBrokerHomeAgentRecord = {
-  id: string;
-  title: string;
-  role: string | null;
-  summary: string | null;
-  projectRoot: string | null;
-  state: "offline" | "available" | "working";
-  reachable: boolean;
-  statusLabel: string;
-  statusDetail: string | null;
-  activeTask: string | null;
-  lastSeenAt: number | null;
-};
-
-export type ScoutBrokerHomeActivityRecord = {
-  id: string;
-  kind: "message" | "system";
-  actorId: string;
-  actorName: string;
-  title: string;
-  detail: string | null;
-  conversationId: string | null;
-  channel: string | null;
-  timestamp: number;
-  /** The runtime the actor runs on ("claude", "codex", "kimi", …), resolved
-   *  from the actor's registered endpoint. null when the actor has no endpoint
-   *  (the operator, broker notices) — consumers must render nothing rather than
-   *  guess a runtime. */
-  harness: string | null;
-};
-
-export type ScoutBrokerHomePayload = {
-  updatedAt: number;
-  agents: ScoutBrokerHomeAgentRecord[];
-  activity: ScoutBrokerHomeActivityRecord[];
-  activitySource: "sqlite_projection" | "runtime_snapshot";
-  activityState: "ready" | "warming" | "degraded" | "disabled";
 };
 
 export type ScoutMentionTarget = {
@@ -384,28 +299,6 @@ export type ScoutReplyPostResult = {
     | "reply_target_conversation_mismatch";
 };
 
-export type ScoutFlightRecord = {
-  id: string;
-  invocationId: string;
-  requesterId: string;
-  targetAgentId: string;
-  state: string;
-  summary?: string;
-  output?: string;
-  error?: string;
-  startedAt?: number;
-  completedAt?: number;
-  labels?: string[];
-  metadata?: Record<string, unknown>;
-};
-
-/**
- * Minimal compatibility shape returned by `GET /v1/invocations/:id/lifecycle`.
- * The rich `ScoutInvocationLifecycle` projection was removed in the ask-overbuild
- * simplification (Phase 2); the flight_get/wait tools read the flight first
- * and only used this as a fallback (targetAgentId). Mirror of the broker's
- * `InvocationLifecycleSummary`.
- */
 export type ScoutInvocationLifecycleRecord = {
   invocationId: string;
   flightId?: string;
@@ -413,109 +306,6 @@ export type ScoutInvocationLifecycleRecord = {
   state?: string;
   startedAt?: number;
   completedAt?: number;
-};
-
-export type ScoutLabelBriefFlight = {
-  id: string;
-  invocationId: string;
-  state: string;
-  requesterId: string;
-  targetAgentId: string;
-  summary: string | null;
-  output: string | null;
-  error: string | null;
-  labels: string[];
-  conversationId: string | null;
-  messageId: string | null;
-  workId: string | null;
-  startedAt: number | null;
-  completedAt: number | null;
-  lastActivityAt: number | null;
-};
-
-export type ScoutLabelBriefWorkItem = {
-  id: string;
-  title: string;
-  state: string;
-  ownerId: string | null;
-  nextMoveOwnerId: string | null;
-  summary: string | null;
-  labels: string[];
-  updatedAt: number;
-};
-
-export type ScoutLabelBrief = {
-  label: string;
-  generatedAt: number;
-  lastActivityAt: number | null;
-  participants: string[];
-  counts: {
-    flights: number;
-    activeFlights: number;
-    workItems: number;
-  };
-  flightsByState: Record<string, number>;
-  activeFlights: ScoutLabelBriefFlight[];
-  recentFlights: ScoutLabelBriefFlight[];
-  workItems: ScoutLabelBriefWorkItem[];
-};
-
-export type ScoutLabelFeedEventKind =
-  | "message"
-  | "invocation_created"
-  | "flight_started"
-  | "flight_state"
-  | "flight_completed"
-  | "flight_failed"
-  | "flight_cancelled"
-  | "work_event"
-  | "work_snapshot";
-
-export type ScoutLabelFeedEvent = {
-  id: string;
-  label: string;
-  at: number;
-  kind: ScoutLabelFeedEventKind;
-  category: "message" | "invocation" | "flight" | "work";
-  actorId: string | null;
-  targetAgentId: string | null;
-  conversationId: string | null;
-  messageId: string | null;
-  invocationId: string | null;
-  flightId: string | null;
-  workId: string | null;
-  state: string | null;
-  eventKind: string | null;
-  summary: string;
-  labels: string[];
-};
-
-export type ScoutLabelFeedOptions = {
-  since?: number | null;
-  limit?: number | null;
-};
-
-export type ScoutLabelFeed = {
-  label: string;
-  generatedAt: number;
-  cursor: string | null;
-  since: number | null;
-  counts: {
-    events: number;
-    messages: number;
-    invocations: number;
-    flights: number;
-    workEvents: number;
-  };
-  events: ScoutLabelFeedEvent[];
-};
-
-export type ScoutInvocationSnapshot = {
-  invocationId: string;
-  invocation: ScoutBrokerInvocationRecord | null;
-  flight: ScoutFlightRecord | null;
-  deliveries: unknown[];
-  dispatches: ScoutDispatchRecord[];
 };
 
 export type ScoutWaitResolution =
@@ -564,54 +354,6 @@ export type ScoutAskByIdResult = {
   targetDiagnostic?: ScoutAskTargetDiagnostic;
 };
 
-export type ScoutWorkItemInput = {
-  title: string;
-  summary?: string;
-  priority?: CollaborationPriority;
-  labels?: string[];
-  parentId?: string;
-  acceptanceState?: CollaborationAcceptanceState;
-  metadata?: Record<string, unknown>;
-};
-
-export type ScoutTrackedWorkItem = {
-  id: string;
-  title: string;
-  summary: string | null;
-  state: "open" | "working" | "waiting" | "review" | "done" | "cancelled";
-  acceptanceState: CollaborationAcceptanceState;
-  ownerId: string | null;
-  nextMoveOwnerId: string | null;
-  conversationId: string | null;
-  priority: CollaborationPriority | null;
-  revision?: number;
-};
-
-export type ScoutWorkItemUpdate = {
-  workId: string;
-  actorId: string;
-  title?: string;
-  summary?: string | null;
-  state?: WorkItemState;
-  acceptanceState?: CollaborationAcceptanceState;
-  ownerId?: string | null;
-  nextMoveOwnerId?: string | null;
-  priority?: CollaborationPriority | null;
-  labels?: string[];
-  waitingOn?: CollaborationWaitingOn | null;
-  progress?: CollaborationProgress | null;
-  metadata?: Record<string, unknown>;
-  eventSummary?: string;
-  updatedAtMs?: number;
-  source?: string;
-  /** The caller's session, recorded on a claim this update takes. */
-  sessionAddress?: string;
-  /** Optional optimistic concurrency guard against the item's revision. */
-  expectedRevision?: number;
-  /** Optional caller-supplied idempotency key for safe retries. */
-  requestId?: string;
-};
-
 export type ScoutAskTargetDiagnostic = ScoutTargetDiagnostic;
 
 export type ScoutAskAmbiguousCandidate = {
@@ -653,38 +395,6 @@ export class ScoutDirectDeliveryUnavailableError extends Error {
     this.delivery = delivery;
   }
 }
-
-export type ScoutWatchOptions = {
-  channel?: string;
-  conversationId?: string;
-  allConversations?: boolean;
-  signal?: AbortSignal;
-  onMessage: (message: ScoutBrokerMessageRecord) => void;
-  onLifecycle?: (lifecycle: ScoutBrokerConversationLifecycleRecord) => void;
-};
-
-export type ScoutBrokerConversationLifecycleState =
-  | "queued"
-  | "dispatching"
-  | "acknowledged"
-  | "working"
-  | "waiting"
-  | "completed"
-  | "failed"
-  | "cancelled"
-  | "expired";
-
-export type ScoutBrokerConversationLifecycleRecord = {
-  conversationId: string;
-  messageId?: string | null;
-  clientMessageId?: string | null;
-  invocationId?: string | null;
-  flightId?: string | null;
-  targetAgentId?: string | null;
-  state: ScoutBrokerConversationLifecycleState;
-  summary?: string | null;
-  error?: string | null;
-};
 
 export type ScoutWhoRegistrationKind = "broker" | "configured" | "discovered";
 
@@ -736,21 +446,8 @@ export function scoutWhoTaskLinks(
   return links;
 }
 
-type RelayConfig = {
-  channels?: Record<string, { audio: boolean; voice?: string }>;
-  defaultVoice?: string;
-  pronunciations?: Record<string, string>;
-  openaiApiKey?: string;
-};
-
 const LEGACY_SCOUT_DIRECT_CONVERSATION_ID = "channel.shared";
 const OPERATOR_ID = "operator";
-function relayHubDirectory(): string {
-  return resolveOpenScoutSupportPaths().relayHubDirectory;
-}
-
-import { resolveScoutBrokerUrl } from "./url.ts";
-export { resolveScoutBrokerUrl };
 
 export function parseScoutHarness(
   value?: string | null,
@@ -873,15 +570,6 @@ function buildScoutReturnAddress(
   });
 }
 
-function sanitizeConversationSegment(value: string): string {
-  return (
-    value
-      .trim()
-      .toLowerCase()
-      .replace(/[^a-z0-9._-]+/g, "-") || "shared"
-  );
-}
-
 function metadataString(
   metadata: Record<string, unknown> | undefined,
   key: string,
@@ -913,165 +601,6 @@ function deliveryRequestId(
   return `deliver-client-${digest}`;
 }
 
-function metadataStringList(
-  metadata: Record<string, unknown> | undefined,
-  key: string,
-): string[] {
-  const value = metadata?.[key];
-  if (!Array.isArray(value)) {
-    return [];
-  }
-  return value
-    .map((entry) => typeof entry === "string" ? entry.trim() : "")
-    .filter(Boolean);
-}
-
-function metadataNumber(
-  metadata: Record<string, unknown> | undefined,
-  key: string,
-): number | undefined {
-  const value = metadata?.[key];
-  return typeof value === "number" && Number.isFinite(value)
-    ? value
-    : undefined;
-}
-
-function normalizeSingleScoutLabel(label: string): string {
-  return label.trim();
-}
-
-function normalizeLabelList(labels: string[] | undefined): string[] {
-  const seen = new Set<string>();
-  const normalized: string[] = [];
-  for (const label of labels ?? []) {
-    const trimmed = normalizeSingleScoutLabel(label);
-    if (!trimmed || seen.has(trimmed)) {
-      continue;
-    }
-    seen.add(trimmed);
-    normalized.push(trimmed);
-  }
-  return normalized;
-}
-
-function labelListIncludes(labels: string[], label: string): boolean {
-  return Boolean(label) && labels.includes(label);
-}
-
-function labelsForMessage(message: ScoutBrokerMessageRecord): string[] {
-  return normalizeLabelList([
-    ...metadataStringList(message.metadata, "labels"),
-  ]);
-}
-
-function messageWorkId(message: ScoutBrokerMessageRecord): string | undefined {
-  return metadataString(message.metadata, "workId")
-    ?? metadataString(message.metadata, "collaborationRecordId");
-}
-
-function labelsForFlight(
-  flight: ScoutFlightRecord,
-  invocation: ScoutBrokerInvocationRecord | undefined,
-  workRecord: ScoutBrokerCollaborationRecord | undefined,
-): string[] {
-  return normalizeLabelList([
-    ...(flight.labels ?? []),
-    ...metadataStringList(flight.metadata, "labels"),
-    ...(invocation?.labels ?? []),
-    ...metadataStringList(invocation?.metadata, "labels"),
-    ...(workRecord?.labels ?? []),
-  ]);
-}
-
-function flightWorkId(
-  flight: ScoutFlightRecord,
-  invocation: ScoutBrokerInvocationRecord | undefined,
-): string | undefined {
-  return invocation?.collaborationRecordId
-    ?? metadataString(flight.metadata, "workId")
-    ?? metadataString(flight.metadata, "collaborationRecordId")
-    ?? metadataString(invocation?.metadata, "workId")
-    ?? metadataString(invocation?.metadata, "collaborationRecordId");
-}
-
-function flightConversationId(
-  flight: ScoutFlightRecord,
-  invocation: ScoutBrokerInvocationRecord | undefined,
-): string | null {
-  return invocation?.conversationId
-    ?? metadataString(flight.metadata, "conversationId")
-    ?? null;
-}
-
-function flightMessageId(
-  flight: ScoutFlightRecord,
-  invocation: ScoutBrokerInvocationRecord | undefined,
-): string | null {
-  return invocation?.messageId
-    ?? metadataString(flight.metadata, "messageId")
-    ?? null;
-}
-
-function flightLastActivityAt(
-  flight: ScoutFlightRecord,
-  invocation: ScoutBrokerInvocationRecord | undefined,
-): number | null {
-  return flight.completedAt
-    ?? flight.startedAt
-    ?? invocation?.createdAt
-    ?? null;
-}
-
-function isActiveLabelFlightState(state: string): boolean {
-  return state === "queued" || state === "waking" || state === "running" || state === "waiting";
-}
-
-function matchingWorkIdsForLabel(
-  snapshot: ScoutBrokerSnapshot,
-  label: string,
-): string[] {
-  const normalizedLabel = normalizeSingleScoutLabel(label);
-  const workIds = new Set<string>();
-
-  for (const record of Object.values(snapshot.collaborationRecords ?? {})) {
-    if (record.kind === "work_item" && labelListIncludes(normalizeLabelList(record.labels), normalizedLabel)) {
-      workIds.add(record.id);
-    }
-  }
-
-  for (const invocation of Object.values(snapshot.invocations ?? {}) as ScoutBrokerInvocationRecord[]) {
-    const labels = normalizeLabelList([
-      ...(invocation.labels ?? []),
-      ...metadataStringList(invocation.metadata, "labels"),
-    ]);
-    if (invocation.collaborationRecordId && labelListIncludes(labels, normalizedLabel)) {
-      workIds.add(invocation.collaborationRecordId);
-    }
-  }
-
-  for (const flight of Object.values(snapshot.flights ?? {}) as ScoutFlightRecord[]) {
-    const invocation = snapshot.invocations?.[flight.invocationId] as ScoutBrokerInvocationRecord | undefined;
-    const workId = flightWorkId(flight, invocation);
-    const labels = labelsForFlight(
-      flight,
-      invocation,
-      workId ? snapshot.collaborationRecords?.[workId] : undefined,
-    );
-    if (workId && labelListIncludes(labels, normalizedLabel)) {
-      workIds.add(workId);
-    }
-  }
-
-  for (const message of Object.values(snapshot.messages ?? {}) as ScoutBrokerMessageRecord[]) {
-    const workId = messageWorkId(message);
-    if (workId && labelListIncludes(labelsForMessage(message), normalizedLabel)) {
-      workIds.add(workId);
-    }
-  }
-
-  return [...workIds].sort((left, right) => left.localeCompare(right));
-}
-
 function metadataBoolean(
   metadata: Record<string, unknown> | undefined,
   key: string,
@@ -1100,57 +629,6 @@ function isBuiltInBrokerAgent(
     ?? metadataString(agent?.metadata, "definitionId")
     ?? agentId;
   return BUILT_IN_AGENT_DEFINITION_IDS.has(definitionId);
-}
-
-async function brokerReadJson<T>(baseUrl: string, path: string, signal?: AbortSignal): Promise<T> {
-  signal?.throwIfAborted();
-  const direct = await maybeReadJsonFromActiveScoutBrokerService<T>(
-    baseUrl,
-    path,
-  );
-  if (direct.handled) {
-    return direct.value;
-  }
-
-  return requestScoutBrokerJson<T>(baseUrl, path, {
-    signal,
-    socketPath: resolveBrokerSocketPathForBaseUrl(baseUrl),
-  });
-}
-
-type BrokerPostJsonOptions<T> = {
-  acceptErrorJson?: (value: unknown) => value is T;
-  signal?: AbortSignal;
-};
-
-async function brokerPostJson<T>(
-  baseUrl: string,
-  path: string,
-  body: unknown,
-  options: BrokerPostJsonOptions<T> = {},
-): Promise<T> {
-  const direct = await maybePostJsonToActiveScoutBrokerService<T>(
-    baseUrl,
-    path,
-    body,
-    { signal: options.signal },
-  );
-  if (direct.handled) {
-    return direct.value;
-  }
-
-  return requestScoutBrokerJson<T>(baseUrl, path, {
-    method: "POST",
-    body,
-    acceptErrorJson: options.acceptErrorJson,
-    signal: options.signal,
-    socketPath: resolveBrokerSocketPathForBaseUrl(baseUrl),
-  });
-}
-
-/** Records a finished direct fallback run; the runtime returns the same record for a repeat. */
-export async function reportFallbackRun(baseUrl: string, run: ScoutFallbackRunReport): Promise<ScoutFallbackRunRecord> {
-  return brokerPostJson<ScoutFallbackRunRecord>(baseUrl, scoutBrokerPaths.v1.fallbackRuns, run, { signal: AbortSignal.timeout(5_000) });
 }
 
 function isScoutDeliverResponse(value: unknown): value is ScoutDeliverResponse {
@@ -1302,850 +780,6 @@ function scoutTargetDiagnosticFromDeliveryFailure(
     };
   }
   return undefined;
-}
-
-export async function readScoutBrokerHealth(
-  baseUrl = resolveScoutBrokerUrl(),
-  options: { signal?: AbortSignal } = {},
-): Promise<ScoutBrokerHealthState> {
-  const checkedAt = Date.now();
-  try {
-    options.signal?.throwIfAborted();
-    const direct = await maybeReadJsonFromActiveScoutBrokerService<ScoutBrokerHealthPayload>(
-      baseUrl,
-      scoutBrokerPaths.health,
-    );
-    const healthResult = direct.handled
-      ? {
-          health: direct.value,
-          transport: "in_process" as const,
-          socketPath: null,
-          socketFallbackError: null,
-        }
-      : await (async () => {
-          const result = await requestScoutBrokerJsonWithTrace<ScoutBrokerHealthPayload>(baseUrl, scoutBrokerPaths.health, {
-            socketPath: resolveBrokerSocketPathForBaseUrl(baseUrl),
-            ...(options.signal ? { signal: options.signal } : {}),
-          });
-          return {
-            health: result.value,
-            transport: result.trace.transport,
-            socketPath: result.trace.socketPath ?? null,
-            socketFallbackError: result.trace.socketFallbackError ?? null,
-          };
-        })();
-    const health = healthResult.health;
-
-    return {
-      baseUrl,
-      reachable: true,
-      ok: Boolean(health.ok),
-      checkedAt,
-      transport: healthResult.transport,
-      socketPath: healthResult.socketPath,
-      socketFallbackError: healthResult.socketFallbackError,
-      nodeId: health.nodeId ?? null,
-      meshId: health.meshId ?? null,
-      build: health.build ?? null,
-      services: health.services ?? null,
-      counts: health.counts
-        ? {
-            nodes: health.counts.nodes ?? 0,
-            actors: health.counts.actors ?? 0,
-            agents: health.counts.agents ?? 0,
-            agentRecords: health.counts.agentRecords,
-            rawAgentRecords: health.counts.rawAgentRecords,
-            configuredAgents: health.counts.configuredAgents,
-            scoutManagedAgents: health.counts.scoutManagedAgents,
-            currentAgentRegistrations: health.counts.currentAgentRegistrations,
-            localAgentRegistrations: health.counts.localAgentRegistrations,
-            remoteAgentRegistrations: health.counts.remoteAgentRegistrations,
-            staleAgentRegistrations: health.counts.staleAgentRegistrations,
-            retiredAgentRegistrations: health.counts.retiredAgentRegistrations,
-            oneTimeAgentCards: health.counts.oneTimeAgentCards,
-            persistentAgentCards: health.counts.persistentAgentCards,
-            conversations: health.counts.conversations ?? 0,
-            messages: health.counts.messages ?? 0,
-            flights: health.counts.flights ?? 0,
-            collaborationRecords: health.counts.collaborationRecords ?? 0,
-          }
-        : null,
-      error: null,
-    };
-  } catch (error) {
-    return {
-      baseUrl,
-      reachable: false,
-      ok: false,
-      checkedAt,
-      transport: null,
-      socketPath: resolveBrokerSocketPathForBaseUrl(baseUrl),
-      socketFallbackError: null,
-      nodeId: null,
-      meshId: null,
-      build: null,
-      services: null,
-      counts: null,
-      error: error instanceof Error ? error.message : null,
-    };
-  }
-}
-
-export async function readScoutBrokerHome(
-  baseUrl = resolveScoutBrokerUrl(),
-): Promise<ScoutBrokerHomePayload | null> {
-  try {
-    return await brokerReadJson<ScoutBrokerHomePayload>(
-      baseUrl,
-      scoutBrokerPaths.v1.home,
-    );
-  } catch {
-    return null;
-  }
-}
-
-export type ScoutBrokerReadFailureReason =
-  | "health_failed"
-  | "node_read_failed"
-  | "snapshot_read_failed";
-
-export type ScoutBrokerSnapshotResult =
-  | { ok: true; snapshot: ScoutBrokerSnapshot }
-  | { ok: false; reason: "snapshot_read_failed"; detail: string };
-
-function scoutBrokerReadErrorDetail(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
-
-export type ScoutBrokerTargetedWorkSnapshotResult =
-  | { ok: true; found: boolean; snapshot: ScoutBrokerSnapshot }
-  | { ok: false; reason: "snapshot_read_failed"; detail: string };
-
-export async function readScoutBrokerTargetedWorkSnapshotResult(
-  ref: string,
-  baseUrl = resolveScoutBrokerUrl(),
-): Promise<ScoutBrokerTargetedWorkSnapshotResult> {
-  try {
-    const activeService = getActiveScoutBrokerService(baseUrl);
-    if (activeService?.readSnapshot) {
-      return { ok: true, found: true, snapshot: await activeService.readSnapshot() as ScoutBrokerSnapshot };
-    }
-    const client = createCliSpineClient(baseUrl);
-    const targeted = await loadSpineTargetedWorkSnapshot(client, ref);
-    return {
-      ok: true,
-      found: targeted.found,
-      snapshot: targeted.snapshot,
-    };
-  } catch (error) {
-    return {
-      ok: false,
-      reason: "snapshot_read_failed",
-      detail: scoutBrokerReadErrorDetail(error),
-    };
-  }
-}
-
-export async function readScoutBrokerSnapshotResult(
-  baseUrl = resolveScoutBrokerUrl(),
-): Promise<ScoutBrokerSnapshotResult> {
-  try {
-    const activeService = getActiveScoutBrokerService(baseUrl);
-    if (activeService?.readSnapshot) {
-      return { ok: true, snapshot: await activeService.readSnapshot() as ScoutBrokerSnapshot };
-    }
-    const client = createCliSpineClient(baseUrl);
-    const spineContext = await loadSpineScopedContext(client, undefined, { baseUrl });
-    return {
-      ok: true,
-      snapshot: spineContext.snapshot,
-    };
-  } catch (error) {
-    return {
-      ok: false,
-      reason: "snapshot_read_failed",
-      detail: scoutBrokerReadErrorDetail(error),
-    };
-  }
-}
-
-export async function readScoutBrokerSnapshot(
-  baseUrl = resolveScoutBrokerUrl(),
-): Promise<ScoutBrokerSnapshot | null> {
-  const result = await readScoutBrokerSnapshotResult(baseUrl);
-  return result.ok ? result.snapshot : null;
-}
-
-export async function readScoutCapabilityMatrix(
-  baseUrl = resolveScoutBrokerUrl(),
-): Promise<ScoutCapabilitySnapshot | null> {
-  try {
-    return await brokerReadJson<ScoutCapabilitySnapshot>(
-      baseUrl,
-      scoutBrokerPaths.v1.capabilities,
-    );
-  } catch {
-    return null;
-  }
-}
-
-export type ScoutRuntimeCatalogSnapshot = {
-  schemaVersion: "openscout.runtime-catalog-snapshot.v1";
-  catalog: ScoutOwnedRuntimeCatalog;
-  source: "remote" | "persisted" | "bundled";
-  checkedAt: number;
-  nextCheckAt: number;
-  url: string;
-  warnings: string[];
-};
-
-export async function readScoutRuntimeCatalog(
-  baseUrl = resolveScoutBrokerUrl(),
-): Promise<ScoutRuntimeCatalogSnapshot | null> {
-  try {
-    return await brokerReadJson<ScoutRuntimeCatalogSnapshot>(
-      baseUrl,
-      scoutBrokerPaths.v1.runtimeCatalog,
-    );
-  } catch {
-    return null;
-  }
-}
-
-export async function readScoutLabelBrief(
-  label: string,
-  baseUrl = resolveScoutBrokerUrl(),
-): Promise<ScoutLabelBrief | null> {
-  const snapshot = await readScoutBrokerSnapshot(baseUrl);
-  return snapshot ? buildScoutLabelBrief(snapshot, label) : null;
-}
-
-export async function readScoutLabelFeed(
-  label: string,
-  options: ScoutLabelFeedOptions = {},
-  baseUrl = resolveScoutBrokerUrl(),
-): Promise<ScoutLabelFeed | null> {
-  const snapshot = await readScoutBrokerSnapshot(baseUrl);
-  if (!snapshot) {
-    return null;
-  }
-  const collaborationEvents = await readLabelCollaborationEvents(
-    baseUrl,
-    snapshot,
-    label,
-    options.limit,
-  );
-  return buildScoutLabelFeed(snapshot, label, {
-    ...options,
-    collaborationEvents,
-  });
-}
-
-export type ScoutLabelCancelTarget = {
-  invocationId: string;
-  flightId: string;
-  state: string;
-  targetAgentId: string;
-};
-
-/**
- * The unfinished tasks a requester asked for that carry a label: what cancel
- * by label stops. One entry per task, on its newest unfinished flight. Only
- * the requester's own tasks are returned; the runtime still checks each cancel.
- */
-export function selectScoutLabelCancelTargets(
-  snapshot: ScoutBrokerSnapshot,
-  label: string,
-  requesterId: string,
-): ScoutLabelCancelTarget[] {
-  const normalizedLabel = normalizeSingleScoutLabel(label);
-  const matchingWorkIds = new Set(matchingWorkIdsForLabel(snapshot, normalizedLabel));
-  const byInvocation = new Map<string, ScoutLabelCancelTarget & { at: number }>();
-  for (const flight of Object.values(snapshot.flights ?? {}) as ScoutFlightRecord[]) {
-    if (!isActiveLabelFlightState(flight.state)) continue;
-    const invocation = snapshot.invocations?.[flight.invocationId] as ScoutBrokerInvocationRecord | undefined;
-    if ((invocation?.requesterId ?? flight.requesterId) !== requesterId) continue;
-    const workId = flightWorkId(flight, invocation);
-    const labels = labelsForFlight(flight, invocation, workId ? snapshot.collaborationRecords?.[workId] : undefined);
-    if (!labelListIncludes(labels, normalizedLabel) && !(workId && matchingWorkIds.has(workId))) continue;
-    const at = flightLastActivityAt(flight, invocation) ?? 0;
-    const known = byInvocation.get(flight.invocationId);
-    if (known && known.at >= at) continue;
-    byInvocation.set(flight.invocationId, {
-      invocationId: flight.invocationId, flightId: flight.id, state: flight.state, targetAgentId: flight.targetAgentId, at,
-    });
-  }
-  return [...byInvocation.values()]
-    .sort((left, right) => left.at - right.at || left.invocationId.localeCompare(right.invocationId))
-    .map(({ at: _at, ...target }) => target);
-}
-
-export async function readScoutLabelCancelTargets(
-  label: string,
-  requesterId: string,
-  baseUrl = resolveScoutBrokerUrl(),
-): Promise<ScoutLabelCancelTarget[] | null> {
-  const snapshot = await readScoutBrokerSnapshot(baseUrl);
-  return snapshot ? selectScoutLabelCancelTargets(snapshot, label, requesterId) : null;
-}
-
-export function buildScoutLabelBrief(
-  snapshot: ScoutBrokerSnapshot,
-  label: string,
-  now = Date.now(),
-): ScoutLabelBrief {
-  const normalizedLabel = normalizeSingleScoutLabel(label);
-  const participants = new Set<string>();
-  const matchedFlights: ScoutLabelBriefFlight[] = [];
-  const matchedWorkItems: ScoutLabelBriefWorkItem[] = [];
-  const matchingWorkIds = new Set<string>();
-
-  for (const record of Object.values(snapshot.collaborationRecords ?? {})) {
-    if (record.kind !== "work_item") {
-      continue;
-    }
-    const labels = normalizeLabelList(record.labels);
-    if (!labelListIncludes(labels, normalizedLabel)) {
-      continue;
-    }
-    matchingWorkIds.add(record.id);
-    if (record.ownerId) participants.add(record.ownerId);
-    if (record.nextMoveOwnerId) participants.add(record.nextMoveOwnerId);
-    matchedWorkItems.push({
-      id: record.id,
-      title: record.title,
-      state: record.state,
-      ownerId: record.ownerId ?? null,
-      nextMoveOwnerId: record.nextMoveOwnerId ?? null,
-      summary: record.summary ?? null,
-      labels,
-      updatedAt: record.updatedAt,
-    });
-  }
-
-  for (const flight of Object.values(snapshot.flights ?? {}) as ScoutFlightRecord[]) {
-    const invocation = snapshot.invocations?.[flight.invocationId] as ScoutBrokerInvocationRecord | undefined;
-    const workId = flightWorkId(flight, invocation);
-    const labels = labelsForFlight(flight, invocation, workId ? snapshot.collaborationRecords?.[workId] : undefined);
-    const matchesLabel = labelListIncludes(labels, normalizedLabel)
-      || (workId ? matchingWorkIds.has(workId) : false);
-    if (!matchesLabel) {
-      continue;
-    }
-
-    participants.add(flight.requesterId);
-    participants.add(flight.targetAgentId);
-    matchedFlights.push({
-      id: flight.id,
-      invocationId: flight.invocationId,
-      state: flight.state,
-      requesterId: flight.requesterId,
-      targetAgentId: flight.targetAgentId,
-      summary: flight.summary ?? null,
-      output: flight.output ?? null,
-      error: flight.error ?? null,
-      labels,
-      conversationId: flightConversationId(flight, invocation),
-      messageId: flightMessageId(flight, invocation),
-      workId: workId ?? null,
-      startedAt: flight.startedAt ?? null,
-      completedAt: flight.completedAt ?? null,
-      lastActivityAt: flightLastActivityAt(flight, invocation),
-    });
-  }
-
-  matchedFlights.sort((left, right) => (right.lastActivityAt ?? 0) - (left.lastActivityAt ?? 0));
-  matchedWorkItems.sort((left, right) => right.updatedAt - left.updatedAt);
-
-  const flightsByState: Record<string, number> = {};
-  for (const flight of matchedFlights) {
-    flightsByState[flight.state] = (flightsByState[flight.state] ?? 0) + 1;
-  }
-
-  const activeFlights = matchedFlights.filter((flight) => isActiveLabelFlightState(flight.state));
-  const lastActivityAt = [
-    ...matchedFlights.map((flight) => flight.lastActivityAt ?? 0),
-    ...matchedWorkItems.map((workItem) => workItem.updatedAt),
-  ].reduce((max, value) => Math.max(max, value), 0) || null;
-
-  return {
-    label: normalizedLabel,
-    generatedAt: now,
-    lastActivityAt,
-    participants: [...participants].sort((left, right) => left.localeCompare(right)),
-    counts: {
-      flights: matchedFlights.length,
-      activeFlights: activeFlights.length,
-      workItems: matchedWorkItems.length,
-    },
-    flightsByState,
-    activeFlights: activeFlights.slice(0, 12),
-    recentFlights: matchedFlights.slice(0, 12),
-    workItems: matchedWorkItems.slice(0, 12),
-  };
-}
-
-export function buildScoutLabelFeed(
-  snapshot: ScoutBrokerSnapshot,
-  label: string,
-  options: ScoutLabelFeedOptions & { collaborationEvents?: CollaborationEvent[] } = {},
-  now = Date.now(),
-): ScoutLabelFeed {
-  const normalizedLabel = normalizeSingleScoutLabel(label);
-  const matchingWorkIds = new Set(matchingWorkIdsForLabel(snapshot, normalizedLabel));
-  const events = new Map<string, ScoutLabelFeedEvent>();
-
-  for (const message of Object.values(snapshot.messages ?? {}) as ScoutBrokerMessageRecord[]) {
-    const labels = labelsForMessage(message);
-    const workId = messageWorkId(message);
-    const matchesLabel = labelListIncludes(labels, normalizedLabel)
-      || (workId ? matchingWorkIds.has(workId) : false);
-    if (!matchesLabel) {
-      continue;
-    }
-    addLabelFeedEvent(events, {
-      id: `message:${message.id}`,
-      label: normalizedLabel,
-      at: message.createdAt,
-      kind: "message",
-      category: "message",
-      actorId: message.actorId,
-      targetAgentId: null,
-      conversationId: message.conversationId,
-      messageId: message.id,
-      invocationId: metadataString(message.metadata, "invocationId") ?? null,
-      flightId: metadataString(message.metadata, "flightId") ?? null,
-      workId: workId ?? null,
-      state: null,
-      eventKind: message.class,
-      summary: compactLabelFeedSummary(message.body),
-      labels: labelFeedLabels(labels, normalizedLabel),
-    });
-  }
-
-  for (const invocation of Object.values(snapshot.invocations ?? {}) as ScoutBrokerInvocationRecord[]) {
-    const workRecord = invocation.collaborationRecordId
-      ? snapshot.collaborationRecords?.[invocation.collaborationRecordId]
-      : undefined;
-    const labels = normalizeLabelList([
-      ...(invocation.labels ?? []),
-      ...metadataStringList(invocation.metadata, "labels"),
-      ...(workRecord?.labels ?? []),
-    ]);
-    const matchesLabel = labelListIncludes(labels, normalizedLabel)
-      || (invocation.collaborationRecordId
-        ? matchingWorkIds.has(invocation.collaborationRecordId)
-        : false);
-    if (!matchesLabel) {
-      continue;
-    }
-    addLabelFeedEvent(events, {
-      id: `invocation:${invocation.id}`,
-      label: normalizedLabel,
-      at: invocation.createdAt,
-      kind: "invocation_created",
-      category: "invocation",
-      actorId: invocation.requesterId,
-      targetAgentId: invocation.targetAgentId,
-      conversationId: invocation.conversationId ?? null,
-      messageId: invocation.messageId ?? null,
-      invocationId: invocation.id,
-      flightId: null,
-      workId: invocation.collaborationRecordId ?? null,
-      state: null,
-      eventKind: invocation.action,
-      summary: compactLabelFeedSummary(invocation.task),
-      labels: labelFeedLabels(labels, normalizedLabel),
-    });
-  }
-
-  for (const flight of Object.values(snapshot.flights ?? {}) as ScoutFlightRecord[]) {
-    const invocation = snapshot.invocations?.[flight.invocationId] as ScoutBrokerInvocationRecord | undefined;
-    const workId = flightWorkId(flight, invocation);
-    const labels = labelsForFlight(
-      flight,
-      invocation,
-      workId ? snapshot.collaborationRecords?.[workId] : undefined,
-    );
-    const matchesLabel = labelListIncludes(labels, normalizedLabel)
-      || (workId ? matchingWorkIds.has(workId) : false);
-    if (!matchesLabel) {
-      continue;
-    }
-    const conversationId = flightConversationId(flight, invocation);
-    const messageId = flightMessageId(flight, invocation);
-    const flightSummary = compactLabelFeedSummary(
-      flight.summary
-        ?? flight.output
-        ?? flight.error
-        ?? `${flight.targetAgentId} ${flight.state}`,
-    );
-    if (flight.startedAt) {
-      addLabelFeedEvent(events, {
-        id: `flight:${flight.id}:started`,
-        label: normalizedLabel,
-        at: flight.startedAt,
-        kind: "flight_started",
-        category: "flight",
-        actorId: flight.requesterId,
-        targetAgentId: flight.targetAgentId,
-        conversationId,
-        messageId,
-        invocationId: flight.invocationId,
-        flightId: flight.id,
-        workId: workId ?? null,
-        state: flight.state,
-        eventKind: "started",
-        summary: flightSummary,
-        labels: labelFeedLabels(labels, normalizedLabel),
-      });
-    }
-    if (flight.completedAt) {
-      const kind = terminalFlightLabelEventKind(flight.state);
-      addLabelFeedEvent(events, {
-        id: `flight:${flight.id}:${flight.state}:${flight.completedAt}`,
-        label: normalizedLabel,
-        at: flight.completedAt,
-        kind,
-        category: "flight",
-        actorId: flight.requesterId,
-        targetAgentId: flight.targetAgentId,
-        conversationId,
-        messageId,
-        invocationId: flight.invocationId,
-        flightId: flight.id,
-        workId: workId ?? null,
-        state: flight.state,
-        eventKind: flight.state,
-        summary: flightSummary,
-        labels: labelFeedLabels(labels, normalizedLabel),
-      });
-    } else {
-      const stateAt = flightLastActivityAt(flight, invocation)
-        ?? metadataNumber(flight.metadata, "updatedAt")
-        ?? now;
-      addLabelFeedEvent(events, {
-        id: `flight:${flight.id}:state:${flight.state}:${stateAt}`,
-        label: normalizedLabel,
-        at: stateAt,
-        kind: "flight_state",
-        category: "flight",
-        actorId: flight.requesterId,
-        targetAgentId: flight.targetAgentId,
-        conversationId,
-        messageId,
-        invocationId: flight.invocationId,
-        flightId: flight.id,
-        workId: workId ?? null,
-        state: flight.state,
-        eventKind: flight.state,
-        summary: flightSummary,
-        labels: labelFeedLabels(labels, normalizedLabel),
-      });
-    }
-  }
-
-  const seenWorkEventRecordIds = new Set<string>();
-  for (const event of options.collaborationEvents ?? []) {
-    if (!matchingWorkIds.has(event.recordId)) {
-      continue;
-    }
-    seenWorkEventRecordIds.add(event.recordId);
-    const record = snapshot.collaborationRecords?.[event.recordId];
-    const labels = normalizeLabelList(record?.labels);
-    addLabelFeedEvent(events, {
-      id: `work-event:${event.id}`,
-      label: normalizedLabel,
-      at: event.at,
-      kind: "work_event",
-      category: "work",
-      actorId: event.actorId,
-      targetAgentId: record?.nextMoveOwnerId ?? record?.ownerId ?? null,
-      conversationId: record?.conversationId ?? null,
-      messageId: metadataString(event.metadata, "messageId") ?? null,
-      invocationId: metadataString(event.metadata, "invocationId") ?? null,
-      flightId: metadataString(event.metadata, "flightId") ?? null,
-      workId: event.recordId,
-      state: record && "state" in record ? record.state : null,
-      eventKind: event.kind,
-      summary: compactLabelFeedSummary(event.summary ?? record?.summary ?? record?.title ?? event.kind),
-      labels: labelFeedLabels(labels, normalizedLabel),
-    });
-  }
-
-  for (const workId of matchingWorkIds) {
-    if (seenWorkEventRecordIds.has(workId)) {
-      continue;
-    }
-    const record = snapshot.collaborationRecords?.[workId];
-    if (!record?.kind || record.kind !== "work_item") {
-      continue;
-    }
-    addLabelFeedEvent(events, {
-      id: `work:${record.id}:snapshot:${record.updatedAt}`,
-      label: normalizedLabel,
-      at: record.updatedAt,
-      kind: "work_snapshot",
-      category: "work",
-      actorId: record.nextMoveOwnerId ?? record.ownerId ?? record.createdById,
-      targetAgentId: record.nextMoveOwnerId ?? record.ownerId ?? null,
-      conversationId: record.conversationId ?? null,
-      messageId: null,
-      invocationId: null,
-      flightId: null,
-      workId: record.id,
-      state: record.state,
-      eventKind: record.state,
-      summary: compactLabelFeedSummary(record.progress?.summary ?? record.summary ?? record.title),
-      labels: labelFeedLabels(record.labels ?? [], normalizedLabel),
-    });
-  }
-
-  const since = typeof options.since === "number" && Number.isFinite(options.since)
-    ? options.since
-    : null;
-  let sorted = [...events.values()]
-    .filter((event) => since === null || event.at > since)
-    .sort((left, right) => {
-      const timeDelta = left.at - right.at;
-      if (timeDelta !== 0) return timeDelta;
-      return left.id.localeCompare(right.id);
-    });
-  const limit = typeof options.limit === "number" && Number.isFinite(options.limit) && options.limit > 0
-    ? Math.floor(options.limit)
-    : null;
-  if (limit !== null && sorted.length > limit) {
-    sorted = sorted.slice(-limit);
-  }
-  const cursor = sorted.at(-1)?.id ?? null;
-
-  return {
-    label: normalizedLabel,
-    generatedAt: now,
-    cursor,
-    since,
-    counts: {
-      events: sorted.length,
-      messages: sorted.filter((event) => event.category === "message").length,
-      invocations: sorted.filter((event) => event.category === "invocation").length,
-      flights: sorted.filter((event) => event.category === "flight").length,
-      workEvents: sorted.filter((event) => event.category === "work").length,
-    },
-    events: sorted,
-  };
-}
-
-function addLabelFeedEvent(
-  events: Map<string, ScoutLabelFeedEvent>,
-  event: ScoutLabelFeedEvent,
-): void {
-  events.set(event.id, event);
-}
-
-function labelFeedLabels(labels: string[], label: string): string[] {
-  return normalizeLabelList([...labels, label]);
-}
-
-function terminalFlightLabelEventKind(state: string): ScoutLabelFeedEventKind {
-  if (state === "failed") return "flight_failed";
-  if (state === "cancelled") return "flight_cancelled";
-  return "flight_completed";
-}
-
-function compactLabelFeedSummary(value: string | null | undefined): string {
-  const normalized = value
-    ?.replace(/\s+/g, " ")
-    .trim();
-  if (!normalized) {
-    return "(no summary)";
-  }
-  return normalized.length <= 220
-    ? normalized
-    : `${normalized.slice(0, 217)}...`;
-}
-
-async function readLabelCollaborationEvents(
-  baseUrl: string,
-  snapshot: ScoutBrokerSnapshot,
-  label: string,
-  limit: number | null | undefined,
-): Promise<CollaborationEvent[]> {
-  const recordIds = matchingWorkIdsForLabel(snapshot, label);
-  if (recordIds.length === 0) {
-    return [];
-  }
-
-  const perRecordLimit = Math.max(
-    20,
-    Math.min(100, Math.ceil((limit ?? 50) / Math.max(1, Math.min(recordIds.length, 10)))),
-  );
-  const eventLists = await Promise.all(
-    recordIds.map(async (recordId) => {
-      const search = new URLSearchParams({
-        recordId,
-        limit: String(perRecordLimit),
-      });
-      try {
-        return await brokerReadJson<CollaborationEvent[]>(
-          baseUrl,
-          `${scoutBrokerPaths.v1.collaborationEvents}?${search.toString()}`,
-        );
-      } catch {
-        return [];
-      }
-    }),
-  );
-  return eventLists.flat();
-}
-
-export type ScoutBrokerContextResult =
-  | { ok: true; context: ScoutBrokerContext }
-  | { ok: false; reason: ScoutBrokerReadFailureReason; detail: string };
-
-export async function loadScoutBrokerContextResult(
-  baseUrl = resolveScoutBrokerUrl(),
-  options: { scope?: "directory" | "agents" | "conversations" | "identity"; signal?: AbortSignal } = {},
-): Promise<ScoutBrokerContextResult> {
-  try {
-    const activeService = getActiveScoutBrokerService(baseUrl);
-    if (activeService) {
-      const node = await activeService.readNode();
-      const snapshot = await activeService.readSnapshot({ scope: options.scope === "directory" ? undefined : options.scope });
-      if (node?.id) {
-        return {
-          ok: true,
-          context: {
-            baseUrl,
-            node: node as ScoutBrokerNodeRecord,
-            snapshot: snapshot as ScoutBrokerSnapshot,
-          },
-        };
-      }
-    }
-    const client = createCliSpineClient(baseUrl);
-    const spineContext = await loadSpineScopedContext(client, options.scope, {
-      baseUrl,
-      signal: options.signal,
-    });
-    return {
-      ok: true,
-      context: {
-        baseUrl,
-        node: spineContext.node,
-        snapshot: spineContext.snapshot,
-      },
-    };
-  } catch (error) {
-    if (
-      error instanceof SpineTransportError
-      && error.status === undefined
-      && error.retryable
-      && !error.aborted
-    ) {
-      return {
-        ok: false,
-        reason: "health_failed",
-        detail: scoutBrokerReadErrorDetail(error),
-      };
-    }
-    return {
-      ok: false,
-      reason: "snapshot_read_failed",
-      detail: scoutBrokerReadErrorDetail(error),
-    };
-  }
-}
-
-export async function loadScoutBrokerContext(
-  baseUrl = resolveScoutBrokerUrl(),
-  options: { signal?: AbortSignal } = {},
-): Promise<ScoutBrokerContext | null> {
-  const result = await loadScoutBrokerContextResult(baseUrl, options);
-  return result.ok ? result.context : null;
-}
-
-/**
- * Node, endpoints and unfinished flights only. Direct session input runs in
- * the shared MCP process, so it reads only head, endpoints, and active flights
- * from Spine.
- */
-export async function loadScoutLiveSessionContext(
-  baseUrl = resolveScoutBrokerUrl(),
-): Promise<{ nodeId: string; endpoints: Record<string, AgentEndpoint>; flights: Record<string, FlightRecord> } | null> {
-  try {
-    const client = createCliSpineClient(baseUrl);
-    return await loadSpineLiveSessionContext(client);
-  } catch {
-    return null;
-  }
-}
-
-export async function readScoutBrokerNode(
-  baseUrl = resolveScoutBrokerUrl(),
-  options: { signal?: AbortSignal } = {},
-): Promise<ScoutBrokerNodeRecord | null> {
-  try {
-    const node = await brokerReadJson<ScoutBrokerNodeRecord>(baseUrl, scoutBrokerPaths.v1.node, options.signal);
-    return typeof node?.id === "string" && node.id.trim().length > 0 ? node : null;
-  } catch {
-    return null;
-  }
-}
-
-async function requireScoutBrokerNode(
-  baseUrl = resolveScoutBrokerUrl(),
-  options: { signal?: AbortSignal } = {},
-): Promise<{ baseUrl: string; node: ScoutBrokerNodeRecord }> {
-  const node = await readScoutBrokerNode(baseUrl, options);
-  if (!node) {
-    throw new Error(formatScoutBrokerUnreachableMessage(baseUrl));
-  }
-  return { baseUrl, node };
-}
-
-export async function requireScoutBrokerContext(
-  baseUrl = resolveScoutBrokerUrl(),
-  options: { signal?: AbortSignal } = {},
-): Promise<ScoutBrokerContext> {
-  const context = await loadScoutBrokerContext(baseUrl, options);
-  if (!context) {
-    throw new Error(formatScoutBrokerUnreachableMessage(baseUrl));
-  }
-  return context;
-}
-
-export function scoutConversationIdForChannel(channel?: string): string {
-  const channelName = scoutChannelName(channel);
-  return stableChannelId(scoutChannelNaturalKey(channelName));
-}
-
-/** Expose lossy substitutions separately from case, whitespace and the channel prefix. */
-export function describeScoutChannelRead(channel?: string) {
-  const requested = channel?.trim() || "shared";
-  const sanitized = sanitizeConversationSegment(requested);
-  return {
-    channel: requested,
-    readAs: scoutChannelLabel(sanitized),
-    nameRewritten: sanitized !== requested.toLowerCase(),
-    conversationId: scoutConversationIdForChannel(requested),
-  };
-}
-
-function scoutChannelLabel(sanitized: string): string {
-  return sanitized.startsWith("channel.")
-    ? sanitized.slice("channel.".length) || "shared"
-    : sanitized;
-}
-
-function scoutChannelName(channel?: string): string {
-  const name = scoutChannelLabel(sanitizeConversationSegment(channel?.trim() || "shared"));
-  return name === "shared" ? "broadcast" : name;
-}
-
-function scoutChannelNaturalKey(channelName: string): string {
-  return channelName === "system"
-    ? systemChannelNaturalKey(channelName)
-    : namedChannelNaturalKey(channelName);
 }
 
 function buildMentionCandidate(
@@ -3094,29 +1728,6 @@ function buildScoutEntityId(prefix: string, createdAtMs: number): string {
   return `${prefix}-${createdAtMs.toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
 }
 
-function createTrackedWorkItemSummary(
-  record: CollaborationRecord,
-): ScoutTrackedWorkItem {
-  if (record.kind !== "work_item") {
-    throw new Error(
-      `expected work_item collaboration record, received ${record.kind}`,
-    );
-  }
-
-  return {
-    id: record.id,
-    title: record.title,
-    summary: record.summary ?? null,
-    state: record.state,
-    acceptanceState: record.acceptanceState,
-    ownerId: record.ownerId ?? null,
-    nextMoveOwnerId: record.nextMoveOwnerId ?? null,
-    conversationId: record.conversationId ?? null,
-    priority: record.priority ?? null,
-    revision: workRevisionOf(record),
-  };
-}
-
 /** The work id a pinned Codex chat always gets, so pinning twice reuses it. */
 export function scoutCodexChatWorkId(threadId: string): string {
   return `work-codex-${threadId}`;
@@ -3252,167 +1863,6 @@ function normalizeWorkItemLabels(
   }
   const normalized = labels.map((label) => label.trim()).filter(Boolean);
   return normalized.length > 0 ? normalized : undefined;
-}
-
-/** A claim the runtime refused. The message names the holder, the lease left and what to do. */
-export class ScoutWorkClaimConflictError extends Error {
-  constructor(readonly conflict: WorkClaimConflict) {
-    super(conflict.error);
-    this.name = "ScoutWorkClaimConflictError";
-  }
-}
-
-/** A work update the runtime refused (stale revision, terminal reopen, or task-owned lifecycle). */
-export class ScoutWorkUpdateConflictError extends Error {
-  constructor(readonly conflict: WorkUpdateConflict) {
-    super(conflict.error);
-    this.name = "ScoutWorkUpdateConflictError";
-  }
-}
-
-function workClaimConflictFrom(error: unknown): ScoutWorkClaimConflictError | null {
-  if (error instanceof ScoutWorkClaimConflictError) return error;
-  if (error instanceof ScoutBrokerHttpError && error.status === 409) {
-    try {
-      const body = JSON.parse(error.body) as Partial<WorkClaimConflict>;
-      if (typeof body.code === "string" && body.code.startsWith("work_claim_") && typeof body.error === "string") {
-        // Keep the broker's recovery details, including an explicit null (no published head).
-        if (body.unmetNeeds !== undefined && !(Array.isArray(body.unmetNeeds) && body.unmetNeeds.every(id => typeof id === "string"))) {
-          delete body.unmetNeeds;
-        }
-        if (body.currentHeadCommit != null && typeof body.currentHeadCommit !== "string") delete body.currentHeadCommit;
-        return new ScoutWorkClaimConflictError(body as WorkClaimConflict);
-      }
-    } catch {
-      return null;
-    }
-  }
-  // The in-process broker throws the runtime's own conflict error.
-  const conflict = (error as { conflict?: WorkClaimConflict } | null)?.conflict;
-  if (conflict && typeof conflict.code === "string" && conflict.code.startsWith("work_claim_")) {
-    return new ScoutWorkClaimConflictError(conflict);
-  }
-  return null;
-}
-
-function workUpdateConflictFrom(error: unknown): ScoutWorkUpdateConflictError | null {
-  if (error instanceof ScoutWorkUpdateConflictError) return error;
-  if (error instanceof ScoutBrokerHttpError && error.status === 409) {
-    try {
-      const body = JSON.parse(error.body) as Partial<WorkUpdateConflict>;
-      if (typeof body.code === "string" && body.code.startsWith("work_update_") && typeof body.error === "string") {
-        return new ScoutWorkUpdateConflictError(body as WorkUpdateConflict);
-      }
-    } catch {
-      return null;
-    }
-  }
-  const conflict = (error as { conflict?: WorkUpdateConflict } | null)?.conflict;
-  if (conflict && typeof conflict.code === "string" && conflict.code.startsWith("work_update_")) {
-    return new ScoutWorkUpdateConflictError(conflict);
-  }
-  return null;
-}
-
-/** Scout's boards and one board's columns and cards. `default` names the default lifecycle. */
-export async function readScoutBoard(
-  boardId: string = DEFAULT_BOARD_ID,
-  query: BoardReadQuery = {},
-  baseUrl = resolveScoutBrokerUrl(),
-): Promise<BoardRead & BoardListResponse> {
-  const [read, list] = await Promise.all([
-    brokerReadJson<BoardRead>(baseUrl, scoutBrokerBoardPath(boardId, query)),
-    brokerReadJson<BoardListResponse>(baseUrl, scoutBrokerPaths.v1.boards),
-  ]);
-  return { ...read, boards: list.boards };
-}
-
-/** Publish the root and task graph in one runtime write. */
-export function planScoutWorkSwarm(
-  brokerUrl: string,
-  request: WorkSwarmPlanRequest,
-  options?: { signal?: AbortSignal },
-): Promise<WorkSwarmPlanResponse> {
-  return brokerPostJson<WorkSwarmPlanResponse>(brokerUrl, scoutBrokerPaths.v1.workPlan, request, options);
-}
-
-export type WorkCheckpointOutcome =
-  | { ok: true; result: WorkTaskCheckpointResponse }
-  | { ok: false; conflict: WorkClaimConflict };
-
-export async function checkpointScoutWorkItem(
-  brokerUrl: string,
-  request: WorkTaskCheckpointRequest,
-  options?: { signal?: AbortSignal },
-): Promise<WorkCheckpointOutcome> {
-  try {
-    const result = await brokerPostJson<WorkTaskCheckpointResponse>(brokerUrl, scoutBrokerPaths.v1.workCheckpoint, request, options);
-    return { ok: true, result };
-  } catch (error) {
-    const refused = workClaimConflictFrom(error);
-    if (!refused) throw error;
-    return { ok: false, conflict: refused.conflict };
-  }
-}
-
-/** Claim, renew or release a work item. The runtime decides as one compare-and-set. */
-export async function claimScoutWorkItem(
-  input: WorkClaimRequest,
-  baseUrl = resolveScoutBrokerUrl(),
-): Promise<WorkClaimResponse> {
-  try {
-    return await brokerPostJson<WorkClaimResponse>(baseUrl, scoutBrokerPaths.v1.workClaim, input);
-  } catch (error) {
-    throw workClaimConflictFrom(error) ?? error;
-  }
-}
-
-/**
- * Patch a work item through the runtime's atomic work-update command.
- * The runtime evaluates lifecycle fences, revision checks, and claims under
- * its single writer and commits the record and event in one journal batch.
- */
-export async function updateScoutWorkItem(
-  input: ScoutWorkItemUpdate,
-  baseUrl = resolveScoutBrokerUrl(),
-): Promise<ScoutTrackedWorkItem | null> {
-  const health = await readScoutBrokerHealth(baseUrl);
-  if (!health.reachable || !health.ok) {
-    return null;
-  }
-
-  const payload: WorkUpdateRequest = {
-    workId: input.workId.trim(),
-    actorId: input.actorId,
-    ...(input.title !== undefined ? { title: input.title } : {}),
-    ...(input.summary !== undefined ? { summary: input.summary } : {}),
-    ...(input.state !== undefined ? { state: input.state } : {}),
-    ...(input.acceptanceState !== undefined ? { acceptanceState: input.acceptanceState } : {}),
-    ...(input.ownerId !== undefined ? { ownerId: input.ownerId } : {}),
-    ...(input.nextMoveOwnerId !== undefined ? { nextMoveOwnerId: input.nextMoveOwnerId } : {}),
-    ...(input.priority !== undefined ? { priority: input.priority } : {}),
-    ...(input.labels !== undefined ? { labels: input.labels } : {}),
-    ...(input.waitingOn !== undefined ? { waitingOn: input.waitingOn } : {}),
-    ...(input.progress !== undefined ? { progress: input.progress } : {}),
-    ...(input.metadata !== undefined ? { metadata: input.metadata } : {}),
-    ...(input.eventSummary !== undefined ? { eventSummary: input.eventSummary } : {}),
-    ...(input.expectedRevision !== undefined ? { expectedRevision: input.expectedRevision } : {}),
-    ...(input.requestId !== undefined ? { requestId: input.requestId } : {}),
-    ...(input.sessionAddress !== undefined ? { sessionAddress: input.sessionAddress } : {}),
-    ...(input.updatedAtMs !== undefined ? { updatedAtMs: input.updatedAtMs } : {}),
-    source: input.source?.trim() || "scout-mcp",
-  };
-
-  try {
-    const response = await brokerPostJson<WorkUpdateResponse>(
-      baseUrl,
-      scoutBrokerPaths.v1.workUpdate,
-      payload,
-    );
-    return createTrackedWorkItemSummary(response.record);
-  } catch (error) {
-    throw workClaimConflictFrom(error) ?? workUpdateConflictFrom(error) ?? error;
-  }
 }
 
 async function ensureBrokerDirectConversationBetween(
@@ -4830,22 +3280,6 @@ export async function loadScoutFlight(
   }
 }
 
-export async function loadScoutInvocationSnapshot(
-  baseUrl: string,
-  invocationId: string,
-  signal?: AbortSignal,
-): Promise<ScoutInvocationSnapshot | null> {
-  const snapshot = await brokerReadJson<ScoutInvocationSnapshot>(
-    baseUrl,
-    scoutBrokerInvocationPath(invocationId),
-    signal,
-  );
-  if (!snapshot.invocation && !snapshot.flight) {
-    return null;
-  }
-  return snapshot;
-}
-
 export async function loadScoutInvocationLifecycle(
   baseUrl: string,
   invocationId: string,
@@ -5275,412 +3709,6 @@ function isTerminalFlightStateValue(state: string | null | undefined): boolean {
   return state === "completed" || state === "failed" || state === "cancelled";
 }
 
-export async function loadScoutMessages(
-  options: {
-    channel?: string;
-    conversationId?: string;
-    participantId?: string;
-    inboxOnly?: boolean;
-    since?: number;
-    limit?: number;
-    baseUrl?: string;
-  } = {},
-): Promise<ScoutBrokerMessageRecord[]> {
-  const search = new URLSearchParams();
-  if (options.conversationId || options.channel || !options.participantId) {
-    search.set(
-      "conversationId",
-      options.conversationId ?? scoutConversationIdForChannel(options.channel),
-    );
-  }
-  if (options.participantId) {
-    search.set("participantId", options.participantId);
-  }
-  if (options.inboxOnly) {
-    search.set("inboxOnly", "1");
-  }
-  if (
-    typeof options.since === "number" &&
-    Number.isFinite(options.since) &&
-    options.since > 0
-  ) {
-    search.set("since", String(options.since));
-  }
-  if (
-    typeof options.limit === "number" &&
-    Number.isFinite(options.limit) &&
-    options.limit > 0
-  ) {
-    search.set("limit", String(options.limit));
-  }
-  return brokerReadJson<ScoutBrokerMessageRecord[]>(
-    options.baseUrl ?? resolveScoutBrokerUrl(),
-    scoutBrokerMessagesListPath(search),
-  );
-}
-
-export async function readScoutBrokerFeed(
-  options: {
-    agentId: string;
-    since?: number | null;
-    limit?: number;
-    includeAcknowledged?: boolean;
-    baseUrl?: string;
-  },
-): Promise<ScoutAgentBrokerFeed | null> {
-  const agentId = options.agentId.trim();
-  if (!agentId) {
-    return null;
-  }
-  const search = new URLSearchParams();
-  search.set("agentId", agentId);
-  if (
-    typeof options.since === "number" &&
-    Number.isFinite(options.since) &&
-    options.since > 0
-  ) {
-    search.set("since", String(options.since));
-  }
-  if (
-    typeof options.limit === "number" &&
-    Number.isFinite(options.limit) &&
-    options.limit > 0
-  ) {
-    search.set("limit", String(options.limit));
-  }
-  if (options.includeAcknowledged) {
-    search.set("includeAcknowledged", "1");
-  }
-  try {
-    return await brokerReadJson<ScoutAgentBrokerFeed>(
-      options.baseUrl ?? resolveScoutBrokerUrl(),
-      scoutBrokerMessagesPath(search),
-    );
-  } catch {
-    return null;
-  }
-}
-
-export async function markScoutConversationRead(
-  options: {
-    channel?: string;
-    conversationId?: string;
-    actorId?: string;
-    readerNodeId?: string;
-    lastReadMessageId?: string;
-    lastReadSeq?: number;
-    lastReadAt?: number;
-    metadata?: Record<string, unknown>;
-    baseUrl?: string;
-  } = {},
-): Promise<{
-  ok: true;
-  cursor: ScoutBrokerReadCursorRecord;
-  acknowledgedDeliveries: number;
-}> {
-  const baseUrl = options.baseUrl ?? resolveScoutBrokerUrl();
-  const readerNodeId = options.readerNodeId ?? (await requireScoutBrokerNode(baseUrl)).node.id;
-  const conversationId = options.conversationId ?? scoutConversationIdForChannel(options.channel);
-  try {
-    return await brokerPostJson(
-      baseUrl,
-      `/v1/conversations/${encodeURIComponent(conversationId)}/read-cursors`,
-      {
-        actorId: options.actorId,
-        readerNodeId,
-        lastReadMessageId: options.lastReadMessageId,
-        lastReadSeq: options.lastReadSeq,
-        lastReadAt: options.lastReadAt,
-        metadata: options.metadata,
-      },
-    );
-  } catch (error) {
-    if (error instanceof ScoutBrokerHttpError) throw error;
-    throw new Error(formatScoutBrokerUnreachableMessage(baseUrl));
-  }
-}
-
-export type ScoutActivityItem = {
-  id: string;
-  kind: string;
-  ts: number;
-  conversationId?: string;
-  messageId?: string;
-  invocationId?: string;
-  flightId?: string;
-  recordId?: string;
-  actorId?: string;
-  counterpartId?: string;
-  agentId?: string;
-  workspaceRoot?: string;
-  sessionId?: string;
-  title?: string;
-  summary?: string;
-  payload?: Record<string, unknown>;
-};
-
-export async function loadScoutActivityItems(
-  options: {
-    agentId?: string;
-    actorId?: string;
-    conversationId?: string;
-    limit?: number;
-    baseUrl?: string;
-  } = {},
-): Promise<ScoutActivityItem[]> {
-  const search = new URLSearchParams();
-  if (options.agentId) search.set("agentId", options.agentId);
-  if (options.actorId) search.set("actorId", options.actorId);
-  if (options.conversationId)
-    search.set("conversationId", options.conversationId);
-  if (typeof options.limit === "number" && options.limit > 0)
-    search.set("limit", String(options.limit));
-  const q = search.toString();
-  const path = q
-    ? `${scoutBrokerPaths.v1.activity}?${q}`
-    : scoutBrokerPaths.v1.activity;
-  return brokerReadJson<ScoutActivityItem[]>(
-    options.baseUrl ?? resolveScoutBrokerUrl(),
-    path,
-  );
-}
-
-export async function watchScoutMessages(
-  options: ScoutWatchOptions,
-): Promise<void> {
-  const baseUrl = resolveScoutBrokerUrl();
-  const conversationId = options.conversationId ?? (
-    options.allConversations ? undefined : scoutConversationIdForChannel(options.channel)
-  );
-  if (!conversationId && !options.allConversations) {
-    throw new Error(`Channel "${options.channel?.trim() || "shared"}" does not have a chat yet.`);
-  }
-  const controller = new AbortController();
-  let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
-  const abort = () => {
-    controller.abort();
-    void reader?.cancel().catch(() => {});
-  };
-
-  if (options.signal) {
-    if (options.signal.aborted) controller.abort();
-    else options.signal.addEventListener("abort", abort, { once: true });
-  }
-
-  try {
-    controller.signal.throwIfAborted();
-    const response = await openScoutBrokerEventStream(
-      baseUrl,
-      scoutBrokerPaths.v1.eventsStream,
-      {
-        socketPath: resolveBrokerSocketPathForBaseUrl(baseUrl),
-        headers: { accept: "text/event-stream" },
-        signal: controller.signal,
-      },
-    );
-    if (!response.ok || !response.body) {
-      throw new Error(
-        `${scoutBrokerPaths.v1.eventsStream} returned ${response.status}`,
-      );
-    }
-    reader = response.body.getReader();
-    controller.signal.throwIfAborted();
-    const decoder = new TextDecoder();
-    const frames = new WatchFrameAccumulator();
-    type MessageReference = { id: string; conversationId: string; clientMessageId: string | null };
-    type InvocationReference = Pick<InvocationRequest, "id" | "conversationId" | "messageId" | "targetAgentId" | "ensureAwake">;
-    const messagesById = new WatchReferenceCache<MessageReference>();
-    const invocationsById = new WatchReferenceCache<InvocationReference>();
-    const messageReference = (message: ScoutBrokerMessageRecord): MessageReference => ({
-      id: message.id, conversationId: message.conversationId,
-      clientMessageId: typeof message.metadata?.clientMessageId === "string"
-        ? message.metadata.clientMessageId.trim() || null : null,
-    });
-    const invocationReference = (invocation: InvocationRequest): InvocationReference => ({
-      id: invocation.id, conversationId: invocation.conversationId, messageId: invocation.messageId,
-      targetAgentId: invocation.targetAgentId, ensureAwake: invocation.ensureAwake,
-    });
-    const recover = async <T>(read: () => Promise<T>): Promise<T | undefined> => {
-      try { return await read(); } catch {
-        controller.signal.throwIfAborted();
-        return undefined;
-      }
-    };
-    const findMessage = async (id: string | undefined): Promise<MessageReference | undefined> => {
-      if (!id) return undefined;
-      const cached = messagesById.get(id);
-      if (cached) return cached;
-      // Exact durable reads survive both local cache and runtime hot-set eviction.
-      const stored = await recover(() => brokerReadJson<{ message: ScoutBrokerMessageRecord }>(
-        baseUrl, `/v1/messages/${encodeURIComponent(id)}`, controller.signal,
-      ));
-      if (!stored?.message) return undefined;
-      const reference = messageReference(stored.message);
-      messagesById.set(reference);
-      return reference;
-    };
-    const findInvocation = async (id: string): Promise<InvocationReference | undefined> => {
-      const cached = invocationsById.get(id);
-      if (cached) return cached;
-      const stored = await recover(() => loadScoutInvocationSnapshot(baseUrl, id, controller.signal));
-      if (!stored?.invocation) return undefined;
-      const reference = invocationReference(stored.invocation);
-      invocationsById.set(reference);
-      return reference;
-    };
-
-    const lifecycleStateForFlight = (
-      state: string | undefined,
-    ): ScoutBrokerConversationLifecycleState | null => {
-      switch (state) {
-        case "queued":
-          return "queued";
-        case "waking":
-          return "dispatching";
-        case "running":
-          return "working";
-        case "waiting":
-          return "waiting";
-        case "completed":
-          return "completed";
-        case "failed":
-          return "failed";
-        case "cancelled":
-          return "cancelled";
-        default:
-          return null;
-      }
-    };
-
-    const emitLifecycle = (
-      record: ScoutBrokerConversationLifecycleRecord,
-    ) => {
-      if (conversationId && record.conversationId !== conversationId) return;
-      options.onLifecycle?.(record);
-    };
-
-    const handleBlock = async (block: string) => {
-      const trimmed = block.trim();
-      if (!trimmed) return;
-      let eventName = "";
-      const dataLines: string[] = [];
-      for (const line of trimmed.split("\n")) {
-        if (line.startsWith("event:"))
-          eventName = line.slice("event:".length).trim();
-        if (line.startsWith("data:"))
-          dataLines.push(line.slice("data:".length).trim());
-      }
-      if (dataLines.length === 0) return;
-      let event: ControlEvent;
-      try {
-        event = JSON.parse(dataLines.join("\n")) as ControlEvent;
-      } catch {
-        return;
-      }
-      if (event.kind === "message.posted" || eventName === "message.posted") {
-        const message = (
-          event as Extract<ControlEvent, { kind: "message.posted" }>
-        ).payload?.message as ScoutBrokerMessageRecord | undefined;
-        if (!message) return;
-        if (options.onLifecycle) messagesById.set(messageReference(message));
-        if (conversationId && message.conversationId !== conversationId) return;
-        options.onMessage(message);
-        return;
-      }
-
-      if (!options.onLifecycle) return;
-
-      if (event.kind === "invocation.requested") {
-        const invocation = (
-          event as Extract<ControlEvent, { kind: "invocation.requested" }>
-        ).payload?.invocation;
-        if (!invocation?.conversationId) return;
-        invocationsById.set(invocationReference(invocation));
-        const message = await findMessage(invocation.messageId);
-        emitLifecycle({
-          conversationId: invocation.conversationId,
-          messageId: invocation.messageId ?? null,
-          clientMessageId: message?.clientMessageId ?? null,
-          invocationId: invocation.id,
-          targetAgentId: invocation.targetAgentId,
-          state: invocation.ensureAwake ? "dispatching" : "queued",
-        });
-        return;
-      }
-
-      if (event.kind === "flight.updated") {
-        const flight = (
-          event as Extract<ControlEvent, { kind: "flight.updated" }>
-        ).payload?.flight;
-        if (!flight) return;
-        const invocation = await findInvocation(flight.invocationId);
-        if (!invocation?.conversationId) return;
-        const message = await findMessage(invocation.messageId);
-        emitLifecycle({
-          conversationId: invocation.conversationId,
-          messageId: invocation.messageId ?? null,
-          clientMessageId: message?.clientMessageId ?? null,
-          invocationId: invocation.id,
-          flightId: flight.id,
-          targetAgentId: flight.targetAgentId,
-          state: lifecycleStateForFlight(flight.state) ?? "dispatching",
-          summary: flight.summary ?? null,
-          error: flight.error ?? null,
-        });
-        return;
-      }
-
-      if (event.kind === "delivery.state.changed") {
-        const delivery = (
-          event as Extract<ControlEvent, { kind: "delivery.state.changed" }>
-        ).payload?.delivery;
-        if (!delivery) return;
-        if (
-          delivery.status !== "peer_acked" &&
-          delivery.status !== "acknowledged" &&
-          delivery.status !== "running"
-        ) return;
-        const invocation = delivery.invocationId
-          ? await findInvocation(delivery.invocationId) : undefined;
-        const message = await findMessage(delivery.messageId ?? invocation?.messageId);
-        const lifecycleConversationId = invocation?.conversationId ?? message?.conversationId;
-        if (!lifecycleConversationId) return;
-        emitLifecycle({
-          conversationId: lifecycleConversationId,
-          messageId: delivery.messageId ?? invocation?.messageId ?? null,
-          clientMessageId: message?.clientMessageId ?? null,
-          invocationId: delivery.invocationId ?? invocation?.id ?? null,
-          flightId:
-            typeof delivery.metadata?.flightId === "string"
-              ? delivery.metadata.flightId
-              : null,
-          targetAgentId: delivery.targetId,
-          state: delivery.status === "running" ? "working" : "acknowledged",
-        });
-      }
-    };
-
-    while (!controller.signal.aborted) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      for (const block of frames.push(decoder.decode(value, { stream: true }))) {
-        controller.signal.throwIfAborted();
-        await handleBlock(block);
-      }
-    }
-  } catch (error) {
-    const isAbort = error instanceof Error && error.name === "AbortError";
-    if (!isAbort && !controller.signal.aborted) throw error;
-  } finally {
-    controller.abort();
-    await reader?.cancel().catch(() => {});
-    reader?.releaseLock();
-    if (options.signal) {
-      options.signal.removeEventListener("abort", abort);
-    }
-  }
-}
-
 function whoStateRank(state: AgentState | "discovered"): number {
   switch (state) {
     case "active":
@@ -5918,125 +3946,9 @@ export async function listScoutAgents(
     });
 }
 
-export async function loadScoutRelayConfig(): Promise<RelayConfig> {
-  try {
-    const raw = await readFile(
-      join(relayHubDirectory(), "config.json"),
-      "utf8",
-    );
-    return JSON.parse(raw) as RelayConfig;
-  } catch {
-    return {};
-  }
-}
-
-export function getScoutVoiceForChannel(
-  config: RelayConfig,
-  channel?: string,
-): string {
-  const entry = channel ? config.channels?.[channel] : undefined;
-  return entry?.voice || config.defaultVoice || "nova";
-}
-
-function applyPronunciations(
-  text: string,
-  pronunciations?: Record<string, string>,
-): string {
-  if (!pronunciations) return text;
-  let result = text;
-  for (const [word, phonetic] of Object.entries(pronunciations)) {
-    result = result.replace(new RegExp(`\\b${word}\\b`, "gi"), phonetic);
-  }
-  return result;
-}
-
-export async function acquireScoutOnAir(
-  agent: string,
-  timeoutMs = 30_000,
-): Promise<void> {
-  const hub = relayHubDirectory();
-  await mkdir(hub, { recursive: true });
-  const lockPath = join(hub, "on-air.lock");
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    try {
-      const raw = await readFile(lockPath, "utf8");
-      const lock = JSON.parse(raw) as { ts?: number };
-      if (Date.now() - Number(lock.ts ?? 0) > 30_000) break;
-      await new Promise((resolve) => setTimeout(resolve, 2_000));
-    } catch {
-      break;
-    }
-  }
-  await writeFile(lockPath, JSON.stringify({ agent, ts: Date.now() }) + "\n");
-}
-
-export async function releaseScoutOnAir(): Promise<void> {
-  try {
-    await unlink(join(relayHubDirectory(), "on-air.lock"));
-  } catch {
-    // Ignore missing locks.
-  }
-}
-
-export async function speakScoutText(
-  text: string,
-  voice: string,
-): Promise<void> {
-  const config = await loadScoutRelayConfig();
-  const apiKey = process.env.OPENAI_API_KEY || config.openaiApiKey || null;
-  const clean = applyPronunciations(text.trim(), config.pronunciations);
-  if (!apiKey || !clean) return;
-
-  const { spawn } = await import("node:child_process");
-  const response = await fetch(openAiAudioSpeechUrl, {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${apiKey}`,
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify({
-      model: "tts-1",
-      voice,
-      input: clean,
-      response_format: "pcm",
-      speed: 1.1,
-    }),
-  });
-  if (!response.ok || !response.body) return;
-
-  const player = spawn(
-    "ffplay",
-    [
-      "-nodisp",
-      "-autoexit",
-      "-loglevel",
-      "quiet",
-      "-f",
-      "s16le",
-      "-ar",
-      "24000",
-      "-ch_layout",
-      "mono",
-      "-",
-    ],
-    { stdio: ["pipe", "ignore", "ignore"] },
-  );
-
-  const reader = response.body.getReader();
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    player.stdin.write(value);
-  }
-  player.stdin.end();
-  await new Promise<void>((resolve) => player.on("close", () => resolve()));
-}
-
 export function defaultScoutAgentNameForPath(projectPath: string): string {
   return basename(projectPath);
 }
-
 
 export type CancelScoutFlightResult =
   | {
@@ -6385,74 +4297,6 @@ export async function steerScoutSession(
   }
 }
 
-// ── Work lifecycles ──
-
-export type ScoutWorkPosition = {
-  workId: string;
-  lifecycleId: string;
-  lifecycleVersion: number;
-  station: string;
-  stationName: string;
-  state: string;
-  reviewPending: boolean;
-  revision: number;
-  next: Array<{ station: string; name: string; state: string }>;
-};
-
-export async function moveScoutWorkItem(input: WorkMoveRequest): Promise<WorkMoveResponse> {
-  try {
-    return await brokerPostJson<WorkMoveResponse>(resolveScoutBrokerUrl(), scoutBrokerPaths.v1.workMove, input);
-  } catch (error) {
-    throw workClaimConflictFrom(error) ?? error;
-  }
-}
-
-/** The Board dispatcher's settings, decisions and held claims. Read-only. */
-export async function readScoutBoardDispatcher(connectionId: string): Promise<VercelBoardDispatcherStatus> {
-  return brokerReadJson<VercelBoardDispatcherStatus>(resolveScoutBrokerUrl(), `${scoutBrokerPaths.v1.vercelBoardDispatcher}?${new URLSearchParams({ connection: connectionId })}`);
-}
-
-/** Why the dispatcher would or would not claim one Board task now. Claims nothing. */
-export async function explainScoutBoardDispatch(connectionId: string, taskId: string): Promise<VercelBoardDispatchRunResponse> {
-  return brokerReadJson<VercelBoardDispatchRunResponse>(resolveScoutBrokerUrl(), `${scoutBrokerPaths.v1.vercelBoardDispatcher}?${new URLSearchParams({ connection: connectionId, explain: taskId })}`);
-}
-
-/** The Board planning path: creates Board tasks only. Work items appear when the connected runtime projects them. */
-export async function planScoutBoardTasks(input: VercelBoardPlanRequest): Promise<VercelBoardPlanResponse> {
-  return brokerPostJson<VercelBoardPlanResponse>(resolveScoutBrokerUrl(), scoutBrokerPaths.v1.vercelBoardPlan, input);
-}
-
-export async function reviewScoutWorkMove(input: WorkReviewRequest): Promise<WorkReviewResponse> {
-  return brokerPostJson<WorkReviewResponse>(resolveScoutBrokerUrl(), scoutBrokerPaths.v1.workReview, input);
-}
-
-export async function readScoutDerivedRecord(input: { workId: string; kind: string }): Promise<DerivedRead> {
-  const query = `?workId=${encodeURIComponent(input.workId)}&kind=${encodeURIComponent(input.kind)}`;
-  return brokerReadJson<DerivedRead>(resolveScoutBrokerUrl(), `${scoutBrokerPaths.v1.derived}${query}`);
-}
-
-export async function writeScoutDerivedRecord(input: DerivedWriteRequest): Promise<DerivedWriteResponse> {
-  return brokerPostJson<DerivedWriteResponse>(resolveScoutBrokerUrl(), scoutBrokerPaths.v1.derived, input);
-}
-
-export async function readScoutDerivedPending(limit?: number): Promise<DerivedPendingItem[]> {
-  const query = limit ? `?limit=${limit}` : "";
-  return (await brokerReadJson<{ pending: DerivedPendingItem[] }>(resolveScoutBrokerUrl(), `${scoutBrokerPaths.v1.derivedPending}${query}`)).pending;
-}
-
-export async function readScoutWorkLifecycles(workId?: string): Promise<{
-  lifecycles: WorkLifecycleSummary[];
-  position?: ScoutWorkPosition;
-  moves?: WorkMoveRecord[];
-}> {
-  const baseUrl = resolveScoutBrokerUrl();
-  const query = workId ? `?workId=${encodeURIComponent(workId)}` : "";
-  const result = await brokerReadJson<{ lifecycles: WorkLifecycleSummary[]; position?: ScoutWorkPosition }>(baseUrl, `${scoutBrokerPaths.v1.workLifecycles}${query}`);
-  if (!workId) return result;
-  const { moves } = await brokerReadJson<{ moves: WorkMoveRecord[] }>(baseUrl, `${scoutBrokerPaths.v1.workMoves}${query}&limit=20`);
-  return { ...result, moves };
-}
-
 /** Resolve task handles on the runtime, then use its existing typed completion writer. */
 export async function replyToScoutTask(input: ScoutTaskReply): Promise<unknown> {
   const baseUrl = resolveScoutBrokerUrl();
@@ -6475,6 +4319,3 @@ export async function replyToScoutTask(input: ScoutTaskReply): Promise<unknown> 
   return brokerPostJson(baseUrl, "/v1/messages/reply", input);
 }
 
-export async function retryScoutWorkItem(input: import("@openscout/protocol").WorkRetryRequest): Promise<import("@openscout/protocol").WorkRetryResponse> {
-  return brokerPostJson(resolveScoutBrokerUrl(), scoutBrokerPaths.v1.workRetry, input);
-}

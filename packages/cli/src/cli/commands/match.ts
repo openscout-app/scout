@@ -15,11 +15,10 @@ import { defaultScoutContextDirectory } from "../context.ts";
 import { ScoutCliError } from "../errors.ts";
 import {
   matchScoutRendezvous,
-  resolveScoutMatchParticipantId,
-  resolveScoutSenderId,
   sendScoutMessage,
   type ScoutMessagePostResult,
 } from "../../lib/core/broker/service.ts";
+import { resolveScoutMatchParticipantId, resolveScoutSenderId } from "../../lib/core/broker/sender.ts";
 import { renderScoutMessagePostResult } from "../../lib/ui/terminal/broker.ts";
 import { formatScoutRoutingError } from "../../lib/core/broker/routing-error.ts";
 

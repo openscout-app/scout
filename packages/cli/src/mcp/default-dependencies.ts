@@ -15,31 +15,34 @@ import {
   attachScoutManagedLocalSession,
   loadScoutFlight,
   loadScoutInvocationLifecycle,
-  loadScoutInvocationSnapshot,
-  loadScoutMessages,
-  readScoutBrokerFeed,
-  readScoutLabelFeed,
-  readScoutLabelBrief,
-  readScoutLabelCancelTargets,
-  resolveScoutBrokerUrl,
-  resolveScoutSenderId,
   sendScoutMessage,
   sendScoutMessageToAgentIds,
   replyToScoutMessage,
+  waitForScoutFlight,
+} from "../lib/core/broker/service.ts";
+import { loadScoutInvocationSnapshot } from "../lib/core/broker/transport.ts";
+import { loadScoutMessages, readScoutBrokerFeed } from "../lib/core/broker/messages.ts";
+import {
+  readScoutLabelFeed,
+  readScoutLabelBrief,
+  readScoutLabelCancelTargets,
+} from "../lib/core/broker/labels.ts";
+import { resolveScoutBrokerUrl } from "../lib/core/broker/url.ts";
+import { resolveScoutSenderId } from "../lib/core/broker/sender.ts";
+import {
   updateScoutWorkItem,
   moveScoutWorkItem,
   reviewScoutWorkMove,
   readScoutWorkLifecycles,
-  waitForScoutFlight,
-} from "../lib/core/broker/service.ts";
+} from "../lib/core/broker/board.ts";
 import { createCliSpineClient } from "../lib/core/broker/spine-client.ts";
 import { loadScoutMeshOverview, type ScoutMeshOverview } from "../lib/core/mesh/overview.ts";
 import { loadScoutMachineInventory } from "../lib/core/mesh/recent.ts";
 import { resolveScoutMachines } from "../lib/core/mesh/machine-selector.ts";
-import { loadCliCrewWhoAmISummary } from "../lib/core/crew/service.ts";
+import { loadCliCrewWhoAmISummary } from "../lib/core/crew.ts";
 import { detectCurrentLiveTerminalSession } from "@openscout/runtime/harnesses";
-import { createScoutAgentCard, upScoutAgent } from "../lib/core/agents/service.ts";
-import { readScoutTailEvents } from "../lib/core/tail/service.ts";
+import { createScoutAgentCard, upScoutAgent } from "../lib/core/agents.ts";
+import { readScoutTailEvents } from "../lib/core/tail.ts";
 import { scoutAskHandler as defaultScoutAskHandler } from "../lib/core/broker/ask.ts";
 import { readObservedSessionBrief, readObservedSessionFleetRadar, readObservedSessionRadar } from "../lib/core/runtime-read.ts";
 

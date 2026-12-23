@@ -85,8 +85,8 @@ mock.module(${JSON.stringify(runtime("setup"))},()=>({
 const catalog=await import(${JSON.stringify(runtime("harnesses"))});
 let reads=0;
 mock.module(${JSON.stringify(runtime("harnesses"))},()=>({...catalog,loadHarnessCatalogSnapshot:async(options)=>{expect(options).toEqual({localOnly:true});reads++;return {entries:[]};}}));
-const broker=await import(${JSON.stringify(source("../lib/core/broker/service.ts"))});
-mock.module(${JSON.stringify(source("../lib/core/broker/service.ts"))},()=>({...broker,readScoutCapabilityMatrix:async()=>null}));
+const broker=await import(${JSON.stringify(source("../lib/core/broker/transport.ts"))});
+mock.module(${JSON.stringify(source("../lib/core/broker/transport.ts"))},()=>({...broker,readScoutCapabilityMatrix:async()=>null}));
 mock.module(${JSON.stringify(source("../lib/app/host/runtime-service-client.ts"))},()=>({getRuntimeBrokerServiceStatus:async()=>({health:{ok:true},reachable:true,serviceAdapter:"headless-foreground"})}));
 let fixes=[];
 const native=await import(${JSON.stringify(source("./scoutd.ts"))});

@@ -9,7 +9,7 @@ import {
 } from "@openscout/protocol";
 import { upsertA2AExposurePolicy } from "@openscout/runtime";
 import type { ProviderUsageReport } from "../lib/core/providers/usage-report.ts";
-import type { ScoutFlightRecord } from "../lib/core/broker/service.ts";
+import type { ScoutFlightRecord } from "../lib/core/broker/transport.ts";
 import { createScoutMcpServer } from "../mcp/scout-mcp.ts";
 import { resolveLocalMcpProfile } from "../mcp/local-tool-profile.ts";
 import type { AddressQueryServiceDeps } from "../mcp/address-service.ts";

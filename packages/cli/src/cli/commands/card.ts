@@ -8,8 +8,9 @@ import { defaultScoutContextDirectory } from "../context.ts";
 import { ScoutCliError } from "../errors.ts";
 import { hasHelpFlagBeforeSeparator } from "../help-flag.ts";
 import { parseCardCreateCommandOptions } from "../options.ts";
-import { cleanupScoutAgentCards, createScoutAgentCard, retireScoutAgentCard, updateScoutAgentCard } from "../../lib/core/agents/service.ts";
-import { parseScoutLocalHarness, resolveScoutAgentName } from "../../lib/core/broker/service.ts";
+import { cleanupScoutAgentCards, createScoutAgentCard, retireScoutAgentCard, updateScoutAgentCard } from "../../lib/core/agents.ts";
+import { parseScoutLocalHarness } from "../../lib/core/broker/service.ts";
+import { resolveScoutAgentName } from "../../lib/core/broker/sender.ts";
 import { renderScoutAgentCard } from "../../lib/ui/terminal/cards.ts";
 
 const HELP_FLAGS = new Set(["help", "--help", "-h"]);
