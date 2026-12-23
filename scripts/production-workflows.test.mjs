@@ -99,6 +99,7 @@ test('the hosted release path dispatches the MCP Registry listing for stable ver
 });
 test('release-scout-tui builds all four target archives using one non-arm64 macOS runner with fail-fast disabled', () => {
   const source = workflow('release-scout-tui');
+  assert.match(source, /^run-name:\s+Release scout-tui \$\{\{ inputs\.tag \|\| github\.event\.workflow_run\.head_sha \}\}$/m);
   const buildJob = source.slice(source.indexOf('\n  build:'), source.indexOf('\n  publish:'));
   assert.match(buildJob, /fail-fast: false/);
   assert.match(buildJob, /runner: macos-15-intel/);
