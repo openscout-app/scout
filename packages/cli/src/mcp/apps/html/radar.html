@@ -47,6 +47,7 @@ body{font:var(--fs)/1.45 var(--sans);font-feature-settings:"ss01","cv11";color:v
 .c-note{font-size:11px;color:var(--c-faint);margin-right:auto;display:flex;gap:8px;align-items:center;flex-wrap:wrap;min-width:0}
 .c-acts{display:flex;gap:8px;margin-left:auto}
 .c-build{font:10.5px var(--mono);border:1px solid var(--c-line2);border-radius:4px;padding:0 4px;line-height:16px}
+.c-build.stale{border-color:var(--c-warn);color:var(--c-warn)}
 .c-btn{font:inherit;font-size:calc(var(--fs) - .5px);min-height:var(--bh);padding:0 12px;border-radius:var(--br);border:1px solid var(--c-line2);background:transparent;color:var(--c-ink);cursor:pointer;white-space:nowrap}
 .c-btn:hover:not([disabled]){background:var(--c-hover)}
 .c-btn.pri{background:var(--c-ink);color:var(--c-bg);border-color:transparent}
@@ -548,7 +549,13 @@ function readBuild(result) {
   const raw = result?._meta?.[BUILD_META_KEY];
   if (!raw || raw.channel !== "live" && raw.channel !== "dev" || typeof raw.version !== "string")
     return null;
-  return { channel: raw.channel, version: raw.version.slice(0, 40) };
+  const diskVersion = typeof raw.diskVersion === "string" && raw.diskVersion.trim() ? raw.diskVersion.trim().slice(0, 40) : undefined;
+  const stale = raw.stale === true && Boolean(diskVersion && diskVersion !== raw.version);
+  return {
+    channel: raw.channel,
+    version: raw.version.slice(0, 40),
+    ...stale ? { diskVersion, stale: true } : {}
+  };
 }
 function readWeb(result) {
   const raw = result?._meta?.[WEB_META_KEY];
@@ -638,7 +645,9 @@ class Card {
     const shown = actions.filter((action) => Boolean(action)).slice(0, ACTION_CAP);
     for (const action of shown)
       this.actions.set(action.id, action);
-    const label = this.build ? `<span class="c-build" title="Scout build">${esc(this.build.channel)} · ${esc(this.build.version)}</span>` : "";
+    const buildLabelText = this.build ? this.build.stale && this.build.diskVersion ? `${this.build.channel} · ${this.build.version} → ${this.build.diskVersion}` : `${this.build.channel} · ${this.build.version}` : "";
+    const buildTitle = this.build?.stale && this.build.diskVersion ? `Scout MCP server is on ${this.build.version}; ${this.build.diskVersion} is installed on disk` : "Scout build";
+    const label = this.build ? `<span class="c-build${this.build.stale ? " stale" : ""}" title="${esc(buildTitle)}">${esc(buildLabelText)}</span>` : "";
     const buttons = shown.map((action) => {
       const off = action.disabled || action.needsSelection && !this.selected;
       return `<button type="button" class="c-btn${action.primary ? " pri" : ""}" data-act="${esc(action.id)}"${off ? " disabled" : ""}>${esc(action.label)}</button>`;

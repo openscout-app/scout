@@ -347,6 +347,22 @@ export type SharedMcpListenerProbe = {
   profile: string | null;
   status: number | null;
   error: string | null;
+  version?: string | null;
+  pid?: number | null;
+  startedAt?: string | null;
+  connections?: number | null;
+};
+
+export type SharedMcpHealthProbe = {
+  reachable: boolean;
+  ok: boolean;
+  version: string | null;
+  profile: string | null;
+  pid: number | null;
+  startedAt: string | null;
+  connections: number | null;
+  status: number | null;
+  error: string | null;
 };
 
 function decodeXmlEntities(text: string): string {
@@ -501,6 +517,46 @@ export function sharedMcpDiagnosticsHeaders(directory: string, port: number, pat
   return loopbackProofHeaders(readLoopbackKey(sharedMcpKeyFile(directory, port)), "shared-mcp", { method: "GET", path });
 }
 
+/** Fast unauthenticated loopback probe against the shared Scout MCP HTTP listener (/health). */
+export async function probeSharedMcpHealth(port: number, timeoutMs = 1_000): Promise<SharedMcpHealthProbe> {
+  try {
+    const response = await fetch(`http://127.0.0.1:${port}/health`, {
+      redirect: "error",
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (!response.ok) {
+      return {
+        reachable: false, ok: false, version: null, profile: null, pid: null,
+        startedAt: null, connections: null, status: response.status, error: `HTTP ${response.status}`,
+      };
+    }
+    const payload = await response.json().catch(() => null) as {
+      ok?: unknown; version?: unknown; profile?: unknown; pid?: unknown; startedAt?: unknown; connections?: unknown;
+    } | null;
+    return {
+      reachable: true,
+      ok: payload?.ok === true,
+      version: typeof payload?.version === "string" ? payload.version : null,
+      profile: typeof payload?.profile === "string" ? payload.profile : null,
+      pid: typeof payload?.pid === "number" ? payload.pid : null,
+      startedAt: typeof payload?.startedAt === "string" ? payload.startedAt : null,
+      connections: typeof payload?.connections === "number" ? payload.connections : null,
+      status: response.status,
+      error: null,
+    };
+  } catch (error) {
+    const cause = error && typeof error === "object" && "cause" in error
+      ? (error as { cause?: { code?: string; message?: string } }).cause
+      : undefined;
+    const code = cause?.code ?? (error && typeof error === "object" && "code" in error ? String((error as { code?: unknown }).code) : null);
+    const detail = code || (error instanceof Error ? error.message : String(error));
+    return {
+      reachable: false, ok: false, version: null, profile: null, pid: null,
+      startedAt: null, connections: null, status: null, error: detail,
+    };
+  }
+}
+
 /** Single fast probe against the shared Scout MCP HTTP listener (/stats). */
 export async function probeSharedMcpServer(port: number, timeoutMs = 1_000, supportDirectory = resolveOpenScoutStateDirectory()): Promise<SharedMcpListenerProbe> {
   try {
@@ -511,9 +567,20 @@ export async function probeSharedMcpServer(port: number, timeoutMs = 1_000, supp
     if (!response.ok) {
       return { reachable: false, profile: null, status: response.status, error: `HTTP ${response.status}` };
     }
-    const payload = await response.json().catch(() => null) as { profile?: unknown } | null;
+    const payload = await response.json().catch(() => null) as {
+      profile?: unknown; version?: unknown; pid?: unknown; startedAt?: unknown; connections?: unknown;
+    } | null;
     const profile = typeof payload?.profile === "string" ? payload.profile : null;
-    return { reachable: true, profile, status: response.status, error: null };
+    return {
+      reachable: true,
+      profile,
+      status: response.status,
+      error: null,
+      ...(typeof payload?.version === "string" ? { version: payload.version } : {}),
+      ...(typeof payload?.pid === "number" ? { pid: payload.pid } : {}),
+      ...(typeof payload?.startedAt === "string" ? { startedAt: payload.startedAt } : {}),
+      ...(typeof payload?.connections === "number" ? { connections: payload.connections } : {}),
+    };
   } catch (error) {
     const cause = error && typeof error === "object" && "cause" in error
       ? (error as { cause?: { code?: string; message?: string } }).cause

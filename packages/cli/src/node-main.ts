@@ -1,4 +1,4 @@
-import { extractInstanceFlag, parseScoutArgv, validateVersionArgs, VERSION_HELP } from "../bin/lifecycle-preflight.mjs";
+import { extractInstanceFlag, hasVersionDriftFlag, parseScoutArgv, validateVersionArgs, VERSION_HELP } from "../bin/lifecycle-preflight.mjs";
 import { runCoreBootstrap } from "./cli/core-bootstrap.ts";
 
 if (process.argv[2] === "hook" && process.argv[3] === "ingest") {
@@ -17,6 +17,7 @@ try {
         const flags = [
           { name: "--help", takesValue: false },
           { name: "-h", takesValue: false },
+          { name: "--drift", takesValue: false },
           { name: "--json", takesValue: false },
           { name: "--instance", takesValue: true },
         ];
@@ -49,11 +50,16 @@ try {
       }
     } else {
       validateVersionArgs(parsed);
-      const { resolveCliVersionInfo, resolveCliVersionString } = await import("./cli/version.ts");
-      if (parsed.outputMode === "json") {
-        process.stdout.write(`${JSON.stringify(resolveCliVersionInfo())}\n`);
+      if (hasVersionDriftFlag(parsed)) {
+        process.stderr.write("scout version --drift requires the Bun CLI runtime.\n");
+        process.exitCode = 1;
       } else {
-        process.stdout.write(`${resolveCliVersionString()}\n`);
+        const { resolveCliVersionInfo, resolveCliVersionString } = await import("./cli/version.ts");
+        if (parsed.outputMode === "json") {
+          process.stdout.write(`${JSON.stringify(resolveCliVersionInfo())}\n`);
+        } else {
+          process.stdout.write(`${resolveCliVersionString()}\n`);
+        }
       }
     }
   } else if (!await runCoreBootstrap(process.argv.slice(2))) {

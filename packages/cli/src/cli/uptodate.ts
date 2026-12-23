@@ -27,6 +27,7 @@ export function shouldEnsureBrokerUptodateForCommand(command: string | null, arg
       return false;
     }
   }
+  if (command === "deliver" || command === "version") return false;
   if (
     (command === "update" || command === "install")
     && (args.includes("--check") || args.includes("--dry-run") || args.includes("-n"))

@@ -15,6 +15,11 @@ import { join } from "node:path";
 import { resolveBrokerControlUrl, resolveOpenScoutSupportPaths } from "@openscout/runtime/config";
 
 import { parseScoutDesktopRelease, SCOUT_DESKTOP_RELEASE_FEED_URL } from "../../lib/host/app-identity.ts";
+import {
+  verifyPostRestartContinuity,
+  type RuntimeContinuityCheck,
+  type RuntimeContinuitySnapshot,
+} from "../../lib/host/continuity.ts";
 import { loadHostInventory, type HostInventory } from "../../lib/host/inventory.ts";
 import {
   reconcileBundledExtensions,
@@ -34,23 +39,15 @@ import {
   type InstallAllDependencies,
 } from "./install-all.ts";
 
-export { UPDATE_AVAILABLE_EXIT_CODE, updateCheckExitCode };
+export {
+  UPDATE_AVAILABLE_EXIT_CODE,
+  updateCheckExitCode,
+  verifyPostRestartContinuity,
+  type RuntimeContinuityCheck,
+  type RuntimeContinuitySnapshot,
+};
 
 export const SCOUT_UPDATE_RECEIPT_SCHEMA = "scout.update.receipt/v1" as const;
-
-export type RuntimeContinuitySnapshot = {
-  nodeId: string | null;
-  keyId: string | null;
-  storePath: string | null;
-  messageCount: number | null;
-};
-
-export type RuntimeContinuityCheck = {
-  ok: boolean;
-  before: RuntimeContinuitySnapshot;
-  after: RuntimeContinuitySnapshot;
-  mismatches: string[];
-};
 
 export type ScoutUpdateReceipt = {
   schema: typeof SCOUT_UPDATE_RECEIPT_SCHEMA;
@@ -96,34 +93,6 @@ type ScoutUpdateOptions = {
 };
 
 const DEFAULT_NPM_REGISTRY = "https://registry.npmjs.org";
-
-export function verifyPostRestartContinuity(
-  before: RuntimeContinuitySnapshot,
-  after: RuntimeContinuitySnapshot,
-): RuntimeContinuityCheck {
-  const mismatches: string[] = [];
-  if (before.nodeId && after.nodeId && before.nodeId !== after.nodeId) {
-    mismatches.push(`nodeId changed (${before.nodeId} -> ${after.nodeId})`);
-  } else if (before.nodeId && !after.nodeId) {
-    mismatches.push(`nodeId missing after restart (was ${before.nodeId})`);
-  }
-  if (before.keyId && after.keyId && before.keyId !== after.keyId) {
-    mismatches.push(`keyId changed (${before.keyId} -> ${after.keyId})`);
-  } else if (before.keyId && !after.keyId) {
-    mismatches.push(`keyId missing after restart (was ${before.keyId})`);
-  }
-  if (before.storePath && after.storePath && before.storePath !== after.storePath) {
-    mismatches.push(`storePath changed (${before.storePath} -> ${after.storePath})`);
-  }
-  if (
-    typeof before.messageCount === "number"
-    && typeof after.messageCount === "number"
-    && after.messageCount < before.messageCount
-  ) {
-    mismatches.push(`messageCount regressed (${before.messageCount} -> ${after.messageCount})`);
-  }
-  return { ok: mismatches.length === 0, before, after, mismatches };
-}
 
 function receiptStamp(date: Date): string {
   return date.toISOString().replace(/[-:]/g, "").replace(/\..*$/, "").replace("T", "-");

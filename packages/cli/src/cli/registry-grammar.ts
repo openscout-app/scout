@@ -9,7 +9,7 @@ const node = (flags = "", subcommands?: Record<string, ScoutCommandGrammar>, opt
 });
 export const SCOUT_COMMAND_GRAMMAR: Record<string, ScoutCommandGrammar> = {
   "help": node("--detail"),
-  "version": node(""),
+  "version": node("--drift"),
   "integration": node("--agent= --allow= --allowed-channels= --allowed-users= --app-token-key= --app= --assurance= --board= --bot-token-key= --card= --channel= --channels= --confirm-owner --confirm-workspace-authority --connection= --credential-backend= --credential= --default --explain= --file= --follow-mode= --id= --idempotency-key= --if-revision= --labels= --limit= --local --mirror= --mode= --name= --no-probe --pause --policy= --probe-channel= --project= --remove --request-id= --resume --role= --roles= --run --self-serve= --swarm= --sync-channels= --task= --team= --thread= --trust-any-epoch --trust-authors= --trust-synced= --url= --workspace=", { "setup": node("", { "slack": node() }), "connect": node("", { "vercel-board": node() }), "follow": node("", { "vercel-board": node() }), "claim": node("", { "vercel-board": node() }), "promote": node("", { "vercel-board": node() }), "messages": node("", { "vercel-board": node() }), "handoffs": node("", { "vercel-board": node() }), "role": node("", { "vercel-board": node() }), "dispatcher": node("", { "vercel-board": node() }), "vercel-board": node(), "status": node("", { "vercel-board": node() }), "manifest": node(), "rebind": node(), "verify": node(), "start": node(), "pause": node(), "resume": node(), "disconnect": node(), "credentials": node(), "rotate-credentials": node(), "rex": node("--session=", { "start": node("--project= --harness= --name="), "status": node("--block=") }), "t3": node("", { "inspect": node(), "attach": node(), "board": node(), "refresh": node(), "run": node() }) }),
   "board": node("--all --assurance= --channel= --connection= --limit= --local --mode=", {
     "connect": node("--allow= --board= --channels= --credential= --follow-mode= --id= --local --mirror= --no-probe --probe-channel= --roles= --self-serve= --sync-channels= --team= --url="),
@@ -312,7 +312,7 @@ export const SCOUT_COMMAND_GRAMMAR: Record<string, ScoutCommandGrammar> = {
   "hosts": node("--all"),
   "connections": node("--dry-run --json --propose --rationale= --request-id=", { "status": node("--json"), "revoke": node("--dry-run --json --propose --rationale= --request-id=") }),
   "latest": node("--actor= --agent= --channel= --context-root= --conversation= --limit= --messages"),
-  "mcp": node("--context-root= --enable-notifications --notifications --profile=", {
+  "mcp": node("--bridge --context-root= --direct-stdio --enable-notifications --notifications --profile=", {
     "describe": node("--profile= --shared", undefined, { inheritFlags: false }),
     "install": node("--dry-run --force --host= --profile= --shared", undefined, { inheritFlags: false }),
     "serve": node("--enable-notifications --host= --idle-timeout= --notifications --port= --profile=", undefined, { inheritFlags: false }),
@@ -329,6 +329,7 @@ export const SCOUT_COMMAND_GRAMMAR: Record<string, ScoutCommandGrammar> = {
   "install": node("-f --all --candidate= --check --dmg= --force --no-restart --tag= --version=", { "desktop": node(), "legacy": node() }),
   "uninstall": node("-y --delete-data --dry-run --yes"),
   "update": node("--all --check --dry-run --force --version="),
+  "deliver": node("--apply --check --dry-run --skip-desktop --skip-plugins --skip-web"),
   "prompt": node("-m --cwd= --harness= --model= --read --system= --timeout="),
   "settings": node("--dry-run", { "list": node(), "get": node(), "set": node(), "unset": node(), "apply": node() }),
   "config": node("--empty --extend", { "show": node(), "list": node(), "get": node(), "set": node(), "agent-names": node("", { "show": node(), "init": node() }) }),

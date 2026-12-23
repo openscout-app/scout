@@ -1,5 +1,5 @@
 import "./bun-bootstrap.ts";
-import { extractInstanceFlag, parseScoutArgv, validateVersionArgs, VERSION_HELP } from "../bin/lifecycle-preflight.mjs";
+import { extractInstanceFlag, hasVersionDriftFlag, parseScoutArgv, validateVersionArgs, VERSION_HELP } from "../bin/lifecycle-preflight.mjs";
 
 let fastHandled = false;
 try {
@@ -13,13 +13,15 @@ try {
       }
     } else {
       validateVersionArgs(parsed);
-      const { resolveCliVersionInfo, resolveCliVersionString } = await import("./cli/version.ts");
-      if (parsed.outputMode === "json") {
-        process.stdout.write(`${JSON.stringify(resolveCliVersionInfo(), null, 2)}\n`);
-      } else {
-        process.stdout.write(`${resolveCliVersionString()}\n`);
+      if (!hasVersionDriftFlag(parsed)) {
+        const { resolveCliVersionInfo, resolveCliVersionString } = await import("./cli/version.ts");
+        if (parsed.outputMode === "json") {
+          process.stdout.write(`${JSON.stringify(resolveCliVersionInfo(), null, 2)}\n`);
+        } else {
+          process.stdout.write(`${resolveCliVersionString()}\n`);
+        }
+        fastHandled = true;
       }
-      fastHandled = true;
     }
   }
 } catch (error) {

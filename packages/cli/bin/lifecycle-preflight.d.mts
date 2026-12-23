@@ -15,6 +15,7 @@ export const INSTALL_HELP: string;
 export const QUICK_LINKS: string;
 export const VERSION_HELP: string;
 export function parseScoutArgv(argv: string[]): ScoutCliInput;
+export function hasVersionDriftFlag(input: ScoutCliInput): boolean;
 export function validateVersionArgs(input: ScoutCliInput): void;
 export function parseDrainTimeout(value: string): number | null;
 export function renderAppCommandHelp(): string;

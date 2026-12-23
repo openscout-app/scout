@@ -8,6 +8,7 @@ import { basename } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { SCOUT_APP_VERSION } from "../lib/shared/product.ts";
+import { resolveCliPackageRoot, resolveCliVersionString } from "../lib/shared/version.ts";
 
 export const SCOUT_BUILD_META_KEY = "openscout/build";
 export const SCOUT_WEB_META_KEY = "openscout/web";
@@ -38,10 +39,40 @@ export function resolveScoutBuildChannel(
   return basename(fileURLToPath(moduleUrl)).endsWith(".ts") ? "dev" : "live";
 }
 
+const DISK_VERSION_CACHE_TTL_MS = 30_000;
+
+/**
+ * Periodically checks the on-disk @openscout/scout package version so a
+ * long-lived direct-stdio MCP server notices when a newer build was installed
+ * after startup.
+ */
+function createCachedDiskVersionReader(ttlMs = DISK_VERSION_CACHE_TTL_MS): () => string | null {
+  let cachedAt = 0;
+  let cachedVersion: string | null = null;
+  return () => {
+    const now = Date.now();
+    if (cachedAt > 0 && now - cachedAt < ttlMs) return cachedVersion;
+    cachedAt = now;
+    try {
+      const root = resolveCliPackageRoot();
+      cachedVersion = root ? resolveCliVersionString({ packageDirectory: root }) : null;
+    } catch {
+      cachedVersion = null;
+    }
+    return cachedVersion;
+  };
+}
+
 export function installScoutMcpAppResultMeta(
   server: McpServer,
   // Read on each call: shared tools see a different session's env on each connection.
-  options: { channel: () => ScoutBuildChannel; version?: string; webOrigin?: () => string | null },
+  options: {
+    channel: () => ScoutBuildChannel;
+    version?: string;
+    webOrigin?: () => string | null;
+    /** Optional on-disk version reader for stale-process detection; defaults to cached package.json check. */
+    diskVersion?: () => string | null;
+  },
 ): void {
   const registered = (server as unknown as McpServerInternals)._registeredTools;
   const handlers = (server.server as unknown as ProtocolInternals)._requestHandlers;
@@ -50,6 +81,7 @@ export function installScoutMcpAppResultMeta(
   }
   const call = handlers.get("tools/call");
   if (!call) return;
+  const readDiskVersion = options.diskVersion ?? (options.version ? () => null : createCachedDiskVersionReader());
   handlers.set("tools/call", async (request, extra) => {
     const result = await call(request, extra);
     const name = (request as { params?: { name?: unknown } } | undefined)?.params?.name;
@@ -60,8 +92,16 @@ export function installScoutMcpAppResultMeta(
     if (!forCard) return result;
     if (!result || typeof result !== "object") return result;
     const typed = result as { _meta?: Record<string, unknown>; isError?: boolean; content?: Array<{ type?: string; text?: string }> };
+    const runningVersion = options.version ?? SCOUT_APP_VERSION;
+    const diskVersion = readDiskVersion();
+    const stale = Boolean(diskVersion && diskVersion !== runningVersion);
+    const buildMeta: Record<string, unknown> = {
+      channel: options.channel(),
+      version: runningVersion,
+      ...(stale ? { diskVersion, stale: true } : {}),
+    };
     const added: Record<string, unknown> = {
-      [SCOUT_BUILD_META_KEY]: { channel: options.channel(), version: options.version ?? SCOUT_APP_VERSION },
+      [SCOUT_BUILD_META_KEY]: buildMeta,
     };
     const web = options.webOrigin?.();
     if (web) added[SCOUT_WEB_META_KEY] = web;

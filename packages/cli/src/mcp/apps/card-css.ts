@@ -73,6 +73,7 @@ body{font:var(--fs)/1.45 var(--sans);font-feature-settings:"ss01","cv11";color:v
 .c-note{font-size:11px;color:var(--c-faint);margin-right:auto;display:flex;gap:8px;align-items:center;flex-wrap:wrap;min-width:0}
 .c-acts{display:flex;gap:8px;margin-left:auto}
 .c-build{font:10.5px var(--mono);border:1px solid var(--c-line2);border-radius:4px;padding:0 4px;line-height:16px}
+.c-build.stale{border-color:var(--c-warn);color:var(--c-warn)}
 .c-btn{font:inherit;font-size:calc(var(--fs) - .5px);min-height:var(--bh);padding:0 12px;border-radius:var(--br);border:1px solid var(--c-line2);background:transparent;color:var(--c-ink);cursor:pointer;white-space:nowrap}
 .c-btn:hover:not([disabled]){background:var(--c-hover)}
 .c-btn.pri{background:var(--c-ink);color:var(--c-bg);border-color:transparent}

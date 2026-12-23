@@ -27,6 +27,7 @@ body{font:var(--fs)/1.45 var(--sans);font-feature-settings:"ss01","cv11";color:v
 .c-note{font-size:11px;color:var(--c-faint);margin-right:auto;display:flex;gap:8px;align-items:center;flex-wrap:wrap;min-width:0}
 .c-acts{display:flex;gap:8px;margin-left:auto}
 .c-build{font:10.5px var(--mono);border:1px solid var(--c-line2);border-radius:4px;padding:0 4px;line-height:16px}
+.c-build.stale{border-color:var(--c-warn);color:var(--c-warn)}
 .c-btn{font:inherit;font-size:calc(var(--fs) - .5px);min-height:var(--bh);padding:0 12px;border-radius:var(--br);border:1px solid var(--c-line2);background:transparent;color:var(--c-ink);cursor:pointer;white-space:nowrap}
 .c-btn:hover:not([disabled]){background:var(--c-hover)}
 .c-btn.pri{background:var(--c-ink);color:var(--c-bg);border-color:transparent}
@@ -59,7 +60,7 @@ body{font:var(--fs)/1.45 var(--sans);font-feature-settings:"ss01","cv11";color:v
 </head>
 <body>
 <div id="app"></div>
-<script type="module">// scout-mcp-inline-concise/packages/cli/src/mcp/apps/host-bridge.ts
+<script type="module">// packages/cli/src/mcp/apps/host-bridge.ts
 var PROTOCOL_VERSION = "2026-01-26";
 var DEFAULT_REQUEST_TIMEOUT_MS = 60000;
 var METHOD_NOT_FOUND = -32601;
@@ -378,7 +379,7 @@ function applyHostStyleVariables(variables, root = document.documentElement) {
   }
 }
 
-// scout-mcp-inline-concise/packages/cli/src/mcp/apps/ui-kit.ts
+// packages/cli/src/mcp/apps/ui-kit.ts
 function esc(text) {
   return String(text ?? "").replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;");
 }
@@ -386,7 +387,7 @@ function scoutMark() {
   return `<svg class="scout-mark" viewBox="0 0 18 18" fill="none" aria-hidden="true"><path d="M9 1 16 5v8l-7 4-7-4V5Z" stroke="currentColor" stroke-width="1.65" stroke-linejoin="round"/><path d="M9 4.43 13 6.71v4.58L9 13.57 5 11.29V6.71Z" fill="currentColor"/></svg>`;
 }
 
-// scout-mcp-inline-concise/packages/cli/src/mcp/apps/work-link.ts
+// packages/cli/src/mcp/apps/work-link.ts
 async function openWorkLink(app, url) {
   const caps = app.getHostCapabilities();
   const local = ["127.0.0.1", "localhost", "[::1]"].includes(url.hostname);
@@ -416,7 +417,7 @@ async function openWorkLink(app, url) {
   }
 }
 
-// scout-mcp-inline-concise/packages/cli/src/mcp/apps/card.ts
+// packages/cli/src/mcp/apps/card.ts
 var ACTION_CAP = 2;
 var BUILD_META_KEY = "openscout/build";
 var WEB_META_KEY = "openscout/web";
@@ -454,7 +455,13 @@ function readBuild(result) {
   const raw = result?._meta?.[BUILD_META_KEY];
   if (!raw || raw.channel !== "live" && raw.channel !== "dev" || typeof raw.version !== "string")
     return null;
-  return { channel: raw.channel, version: raw.version.slice(0, 40) };
+  const diskVersion = typeof raw.diskVersion === "string" && raw.diskVersion.trim() ? raw.diskVersion.trim().slice(0, 40) : undefined;
+  const stale = raw.stale === true && Boolean(diskVersion && diskVersion !== raw.version);
+  return {
+    channel: raw.channel,
+    version: raw.version.slice(0, 40),
+    ...stale ? { diskVersion, stale: true } : {}
+  };
 }
 function readWeb(result) {
   const raw = result?._meta?.[WEB_META_KEY];
@@ -544,7 +551,9 @@ class Card {
     const shown = actions.filter((action) => Boolean(action)).slice(0, ACTION_CAP);
     for (const action of shown)
       this.actions.set(action.id, action);
-    const label = this.build ? `<span class="c-build" title="Scout build">${esc(this.build.channel)} · ${esc(this.build.version)}</span>` : "";
+    const buildLabelText = this.build ? this.build.stale && this.build.diskVersion ? `${this.build.channel} · ${this.build.version} → ${this.build.diskVersion}` : `${this.build.channel} · ${this.build.version}` : "";
+    const buildTitle = this.build?.stale && this.build.diskVersion ? `Scout MCP server is on ${this.build.version}; ${this.build.diskVersion} is installed on disk` : "Scout build";
+    const label = this.build ? `<span class="c-build${this.build.stale ? " stale" : ""}" title="${esc(buildTitle)}">${esc(buildLabelText)}</span>` : "";
     const buttons = shown.map((action) => {
       const off = action.disabled || action.needsSelection && !this.selected;
       return `<button type="button" class="c-btn${action.primary ? " pri" : ""}" data-act="${esc(action.id)}"${off ? " disabled" : ""}>${esc(action.label)}</button>`;
@@ -635,7 +644,7 @@ class Card {
   }
 }
 
-// scout-mcp-inline-concise/packages/cli/src/mcp/apps/decision-client.ts
+// packages/cli/src/mcp/apps/decision-client.ts
 var views = null;
 var failure = null;
 var card = new Card("Decision", draw);

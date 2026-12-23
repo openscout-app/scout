@@ -8,7 +8,7 @@ import { spawnSync } from "node:child_process";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
-import { applyInstanceFlag, parseScoutArgv, preflightLifecycle, QUICK_LINKS, validateVersionArgs, VERSION_HELP } from "./lifecycle-preflight.mjs";
+import { applyInstanceFlag, hasVersionDriftFlag, parseScoutArgv, preflightLifecycle, QUICK_LINKS, validateVersionArgs, VERSION_HELP } from "./lifecycle-preflight.mjs";
 
 const binDir = dirname(fileURLToPath(import.meta.url));
 const packageDir = resolve(binDir, "..");
@@ -54,6 +54,7 @@ async function main() {
         const flags = [
           { name: "--help", takesValue: false },
           { name: "-h", takesValue: false },
+          { name: "--drift", takesValue: false },
           { name: "--json", takesValue: false },
           { name: "--instance", takesValue: true },
         ];
@@ -92,12 +93,14 @@ async function main() {
       console.error(`error: ${error.message}`);
       process.exit(1);
     }
-    if (parsed.outputMode === "json") {
-      process.stdout.write(`${JSON.stringify(buildVersionInfo())}\n`);
-    } else {
-      process.stdout.write(`${resolveFastVersion()}\n`);
+    if (!hasVersionDriftFlag(parsed)) {
+      if (parsed.outputMode === "json") {
+        process.stdout.write(`${JSON.stringify(buildVersionInfo())}\n`);
+      } else {
+        process.stdout.write(`${resolveFastVersion()}\n`);
+      }
+      return;
     }
-    return;
   }
 
   // Chat is a standalone HTTP client: do not load broker/setup entrypoints.

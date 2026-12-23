@@ -29,6 +29,7 @@ import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/
 import type { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { ErrorCode, McpError } from "@modelcontextprotocol/sdk/types.js";
 import { resolveScoutBrokerUrl } from "../../lib/core/broker/url.ts";
+import { SCOUT_APP_VERSION } from "../../lib/shared/product.ts";
 import { codexThreadIdFromMeta, codexTurnIdFromMeta, findCodexRollout, readCodexRolloutCwd } from "./codex-threads.ts";
 import { findLoopbackPeerPid, isProcessAlive, resolvePeerIdentity, type PeerIdentity } from "./peer-process.ts";
 import { resolveLocalMcpProfile, type LocalMcpProfile } from "../local-tool-profile.ts";
@@ -135,10 +136,12 @@ function liveClients(clientPids: Set<number>): number[] {
   return [...clientPids].sort((a, b) => a - b);
 }
 
-function statsOf(connections: Map<string, Connection>, lag: ReturnType<typeof createLagSampler>, clientPids: Set<number>) {
+function statsOf(connections: Map<string, Connection>, lag: ReturnType<typeof createLagSampler>, clientPids: Set<number>, startedAt: string) {
   const memory = process.memoryUsage();
   return {
     pid: process.pid,
+    version: SCOUT_APP_VERSION,
+    startedAt,
     connections: connections.size,
     clientPids: liveClients(clientPids),
     rssMB: +(memory.rss / 1048576).toFixed(1),
@@ -304,11 +307,12 @@ export function startSharedScoutMcpServer(options: SharedMcpServerOptions = {}):
       log(`could not register client pid ${pid}: ${error instanceof Error ? error.message : String(error)}`);
     }
   };
+  const startedAt = new Date().toISOString();
   const profile = options.profile ?? resolveLocalMcpProfile(baseEnv.OPENSCOUT_MCP_PROFILE);
   const lag = createLagSampler();
   // Built once: every connection runs these tool definitions and handlers.
   const tools = createSharedScoutTools(baseEnv, profile);
-  const stats = () => ({ ...statsOf(connections, lag, clientPids), profile: profile.name });
+  const stats = () => ({ ...statsOf(connections, lag, clientPids, startedAt), profile: profile.name });
 
   const close = async (connection: Connection, reason: string) => {
     if (!connections.delete(connection.id)) return;
@@ -478,6 +482,21 @@ export function startSharedScoutMcpServer(options: SharedMcpServerOptions = {}):
       const refused = refuseForeignRequest(request);
       if (refused) return refused;
       const url = new URL(request.url);
+      if (url.pathname === "/health") {
+        const address = srv.requestIP(request)?.address;
+        if (!address || !["127.0.0.1", "::1", "::ffff:127.0.0.1"].includes(address) || request.method !== "GET") {
+          return new Response("method or address not allowed", { status: 403 });
+        }
+        return Response.json({
+          ok: true,
+          schema: "scout.mcp.health/v1",
+          version: SCOUT_APP_VERSION,
+          pid: process.pid,
+          startedAt,
+          profile: profile.name,
+          connections: connections.size,
+        });
+      }
       if (url.pathname === "/stats" || url.pathname === "/sessions") {
         const address = srv.requestIP(request)?.address;
         if (!address || !["127.0.0.1", "::1", "::ffff:127.0.0.1"].includes(address) || request.method !== "GET"

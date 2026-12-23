@@ -131,7 +131,7 @@ describe("scout version contract", () => {
     test(`${label}: version --help prints usage and exits 0`, async () => {
       const result = await runEntry(entry, ["version", "--help"]);
       expect(result.status, result.stderr).toBe(0);
-      expect(result.stdout).toContain("Usage: scout version [--json]");
+      expect(result.stdout).toContain("Usage: scout version [--drift] [--json]");
     });
 
     test(`${label}: structured JSON help works for help version --json and version --help --json`, async () => {
