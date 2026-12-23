@@ -7,6 +7,7 @@
 #
 # Linux builds are static musl, so they run regardless of the host's libc.
 name: Release scout-tui
+run-name: Release scout-tui ${{ inputs.tag || github.event.workflow_run.head_sha }}
 
 on:
   workflow_run:
