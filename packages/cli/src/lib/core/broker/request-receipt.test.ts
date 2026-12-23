@@ -270,6 +270,34 @@ describe("request-receipt lookup and accepted-then-disconnected recovery", () =>
     })).toBeNull();
   });
 
+  test("preserves outcomeUncertain when ECONNRESET is followed by BrokerVersionSkewError preflight failure", async () => {
+    const { BrokerVersionSkewError } = await import("./broker-capability.ts");
+    let attempts = 0;
+    const outcome = await askRuntimeWithRetry({
+      ask: async () => {
+        attempts += 1;
+        if (attempts === 1) {
+          throw Object.assign(new Error("socket hang up"), { code: "ECONNRESET" });
+        }
+        throw new BrokerVersionSkewError("Broker requires deliver/2", "deliver/2");
+      },
+      baseUrl: () => "http://127.0.0.1:43110",
+      canRetry: () => true,
+      reconcileReceipt: async () => null,
+      retry: { windowMs: 5_000, absentWindowMs: 5_000, sleep: async () => {} },
+    });
+
+    expect(attempts).toBe(2);
+    expect(outcome.outcomeUncertain).toBe(true);
+    expect(resolveDirectHarnessFallbackPlan({
+      error: outcome.trigger,
+      outcomeUncertain: outcome.outcomeUncertain,
+      harness: "codex",
+      projectPath: "/tmp/repo",
+      env: { OPENSCOUT_ALLOW_DIRECT_FALLBACK: "1" },
+    })).toBeNull();
+  });
+
   test("resolveEffectiveDeliverRequesterId and ask/wait helpers mirror unsigned sandbox/workload and exact directory replacement", async () => {
     const {
       adoptBrokerAttributionKey,
@@ -342,6 +370,9 @@ describe("request-receipt lookup and accepted-then-disconnected recovery", () =>
         port: 0,
         async fetch(req) {
           const url = new URL(req.url);
+          if (url.pathname === "/v1/node") {
+            return Response.json({ card: { keyId: "node-key-1" } });
+          }
           if (url.pathname === "/v1/deliver") {
             const payload = await req.json() as { caller?: { actorId?: string } };
             seenRequesters.push(payload.caller?.actorId ?? "");
@@ -373,6 +404,18 @@ describe("request-receipt lookup and accepted-then-disconnected recovery", () =>
       expect(resolveEffectiveDeliverRequesterId(wireBaseUrl, "operator", {
         requestId: "req-oversized-1",
       })).toBe(expectedDirectoryReplacement);
+
+      // Two callers sharing an explicit requestId keep isolated wire-requester cache entries.
+      await requestScoutBrokerJson(wireBaseUrl, "/v1/deliver", {
+        method: "POST",
+        body: { requestId: "req-shared-1", caller: { actorId: "caller-a" }, body: "hi" },
+      });
+      await requestScoutBrokerJson(wireBaseUrl, "/v1/deliver", {
+        method: "POST",
+        body: { requestId: "req-shared-1", caller: { actorId: "caller-b" }, body: "hi" },
+      });
+      expect(resolveEffectiveDeliverRequesterId(wireBaseUrl, "caller-a", { requestId: "req-shared-1" })).toBe("caller-a");
+      expect(resolveEffectiveDeliverRequesterId(wireBaseUrl, "caller-b", { requestId: "req-shared-1" })).toBe("caller-b");
     } finally {
       forgetAdoptedBrokerAttributionKey();
       setUnsignedOperatorClaimPolicy(undefined);

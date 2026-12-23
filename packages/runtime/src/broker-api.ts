@@ -726,8 +726,8 @@ let unsignedOperatorClaimPolicy: UnsignedOperatorClaimPolicy | undefined;
 const MAX_RECORDED_DELIVER_REQUESTERS = 256;
 const recordedDeliverRequesters = new Map<string, string>();
 
-function deliverRequesterCacheKey(baseUrl: string, requestId: string): string {
-  return `${baseUrl}\0${requestId}`;
+function deliverRequesterCacheKey(baseUrl: string, claimedActorId: string, requestId: string): string {
+  return `${baseUrl}\0${claimedActorId}\0${requestId}`;
 }
 
 function extractDeliverRequestId(body: unknown): string | undefined {
@@ -748,12 +748,19 @@ function extractDeliverWireRequesterId(body: unknown): string | undefined {
   return typeof requesterId === "string" && requesterId.trim() ? requesterId.trim() : undefined;
 }
 
-function recordDeliverRequester(baseUrl: string, method: string, path: string, body: unknown): void {
+function recordDeliverRequester(
+  baseUrl: string,
+  method: string,
+  path: string,
+  claimedActorId: string | undefined,
+  body: unknown,
+): void {
   if (method.toUpperCase() !== "POST" || path.split("?")[0] !== "/v1/deliver") return;
   const requestId = extractDeliverRequestId(body);
   const wireRequesterId = extractDeliverWireRequesterId(body);
-  if (!requestId || !wireRequesterId) return;
-  const key = deliverRequesterCacheKey(baseUrl, requestId);
+  const originalActorId = claimedActorId?.trim() || wireRequesterId;
+  if (!requestId || !wireRequesterId || !originalActorId) return;
+  const key = deliverRequesterCacheKey(baseUrl, originalActorId, requestId);
   recordedDeliverRequesters.delete(key);
   recordedDeliverRequesters.set(key, wireRequesterId);
   while (recordedDeliverRequesters.size > MAX_RECORDED_DELIVER_REQUESTERS) {
@@ -787,14 +794,14 @@ export function resolveEffectiveDeliverRequesterId(
   body?: unknown,
   options?: { readonly forceUnsigned?: boolean },
 ): string {
-  if (!options?.forceUnsigned) {
+  const trimmed = claimedActorId.trim();
+  if (!options?.forceUnsigned && trimmed) {
     const requestId = extractDeliverRequestId(body);
     if (requestId) {
-      const recorded = recordedDeliverRequesters.get(deliverRequesterCacheKey(baseUrl, requestId));
+      const recorded = recordedDeliverRequesters.get(deliverRequesterCacheKey(baseUrl, trimmed, requestId));
       if (recorded) return recorded;
     }
   }
-  const trimmed = claimedActorId.trim();
   if (!unsignedOperatorClaimPolicy || !trimmed || !unsignedOperatorClaimPolicy.isOperatorClaim(trimmed)) {
     return trimmed;
   }
@@ -835,8 +842,9 @@ function withOperatorClaimFor(path: string, body: unknown, policy: UnsignedOpera
 
 async function withBrokerAttribution<T>(baseUrl: string, path: string, options: ScoutBrokerJsonRequestOptions<T>): Promise<ScoutBrokerJsonRequestOptions<T>> {
   const method = options.method ?? (options.body === undefined ? "GET" : "POST");
+  const originalActorId = extractDeliverWireRequesterId(options.body);
   if (options.headers?.["x-openscout-local-admin"]) {
-    recordDeliverRequester(baseUrl, method, path, options.body);
+    recordDeliverRequester(baseUrl, method, path, originalActorId, options.body);
     return options;
   }
   const adopted = adoptedBrokerAttributionKey && adoptedKeySigns(baseUrl, method, path, requestBody(options))
@@ -848,7 +856,7 @@ async function withBrokerAttribution<T>(baseUrl: string, path: string, options: 
     if (rewritten !== options.body) options = { ...options, body: rewritten as typeof options.body };
   }
   if (!key) {
-    recordDeliverRequester(baseUrl, method, path, options.body);
+    recordDeliverRequester(baseUrl, method, path, originalActorId, options.body);
     return options;
   }
   const body = requestBody(options);
@@ -865,7 +873,7 @@ async function withBrokerAttribution<T>(baseUrl: string, path: string, options: 
     destinationKeyId = node.card.keyId;
     brokerAttributionAudiences.set(baseUrl, destinationKeyId);
   }
-  recordDeliverRequester(baseUrl, method, path, options.body);
+  recordDeliverRequester(baseUrl, method, path, originalActorId, options.body);
   return { ...options, headers: { ...options.headers, ...signLocalAdminRequest(key, { method, path, body, destinationKeyId }) } };
 }
 

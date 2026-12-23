@@ -98,7 +98,9 @@ function isDefinitiveRejection(error: unknown): boolean {
   if (isUncertainTransportDisconnect(error)) return false;
   if (isRuntimeAbsentFailure(error)) return false;
   if (isBrokerTransientFailure(error)) return false;
-  if (error instanceof BrokerVersionSkewError) return true;
+  // Version skew is a preflight failure, not proof that an earlier delivery
+  // attempt was rejected — preserve uncertainty across it.
+  if (error instanceof BrokerVersionSkewError) return false;
   if (error instanceof ScoutBrokerHttpError) {
     return error.status >= 400 && error.status < 500;
   }
