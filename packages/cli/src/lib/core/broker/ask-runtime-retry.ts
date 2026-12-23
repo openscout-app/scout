@@ -7,7 +7,13 @@
  */
 import { ScoutBrokerHttpError } from "@openscout/runtime/client";
 import type { ScoutAskReceipt } from "./ask-types.ts";
-import { BrokerTransientError, BrokerVersionSkewError, isBrokerTransientFailure } from "./broker-capability.ts";
+import {
+  BrokerTransientError,
+  BrokerVersionSkewError,
+  isBrokerTransientFailure,
+  isCallerInputError,
+  isSecurityOrPolicyError,
+} from "./broker-capability.ts";
 
 export interface AskRuntimeRetryOptions {
   /** How long to keep retrying a runtime that drops or times out. */
@@ -87,6 +93,18 @@ function receiptTransportFailure(receipt: ScoutAskReceipt | null, baseUrl: () =>
   });
 }
 
+function isDefinitiveRejection(error: unknown): boolean {
+  if (!error) return false;
+  if (isUncertainTransportDisconnect(error)) return false;
+  if (isRuntimeAbsentFailure(error)) return false;
+  if (isBrokerTransientFailure(error)) return false;
+  if (error instanceof BrokerVersionSkewError) return true;
+  if (error instanceof ScoutBrokerHttpError) {
+    return error.status >= 400 && error.status < 500;
+  }
+  return isSecurityOrPolicyError(error) || isCallerInputError(error);
+}
+
 /**
  * Send one ask. `ask` must send the same command and requestId every time.
  * Only a connection-type failure that `canRetry` accepts is retried; every
@@ -114,11 +132,14 @@ export async function askRuntimeWithRetry(input: {
     trigger: unknown,
     attempts: number,
   ): Promise<AskRuntimeOutcome> => {
-    // Only reconcile when the final outcome is still a transient transport
-    // failure after an uncertain disconnect. Never override a definitive
-    // rejection (for example, 409 request-id conflict or 400/403 refusal).
-    const finalUncertain = Boolean(trigger && sawUncertainDisconnect && isBrokerTransientFailure(trigger));
-    if (finalUncertain && input.reconcileReceipt) {
+    // Preserve uncertainty across any non-definitive failure (for example,
+    // ECONNRESET followed by ENOENT because the broker socket disappeared, or
+    // HTTP 500 / request_outcome_unknown). Only a definitive broker/caller
+    // rejection (such as 409 request_conflict or 400/403 refusal) or a valid
+    // receipt clears uncertainty.
+    const outcomeUncertain = Boolean(trigger && sawUncertainDisconnect && !isDefinitiveRejection(trigger));
+    const canReconcile = outcomeUncertain && !isRuntimeAbsentFailure(trigger);
+    if (canReconcile && input.reconcileReceipt) {
       const recovered = await input.reconcileReceipt().catch(() => null);
       if (recovered?.ok) {
         return { receipt: recovered, failure: null, trigger: null, attempts, outcomeUncertain: false };
@@ -129,7 +150,7 @@ export async function askRuntimeWithRetry(input: {
       failure,
       trigger,
       attempts,
-      outcomeUncertain: finalUncertain,
+      outcomeUncertain,
     };
   };
 

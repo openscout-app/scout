@@ -3,8 +3,11 @@ import type { ScoutCommandContext } from "../context.ts";
 import { defaultScoutContextDirectory } from "../context.ts";
 import { ScoutCliError } from "../errors.ts";
 import type { WorkRunSummary } from "@openscout/protocol";
-import { requestScoutBrokerJson, resolveEffectiveDeliverRequesterId, ScoutBrokerHttpError } from "@openscout/runtime/client";
-import { lookupScoutAskRequestReceipt } from "../../lib/core/broker/request-receipt.ts";
+import { requestScoutBrokerJson, ScoutBrokerHttpError } from "@openscout/runtime/client";
+import {
+  lookupScoutAskRequestReceipt,
+  resolveWaitReceiptRequesterCandidates,
+} from "../../lib/core/broker/request-receipt.ts";
 import {
   resolveHumanAskSenderName,
   resolveScoutBrokerUrl,
@@ -176,9 +179,12 @@ export async function runWaitCommand(
         cwd,
         context.env,
       );
-      const primaryRequesterId = resolveEffectiveDeliverRequesterId(brokerUrl, rawAskSenderId);
-      const fallbackAgentSenderId = await resolveScoutSenderId(null, cwd, context.env);
-      const requesterCandidates = [...new Set([primaryRequesterId, fallbackAgentSenderId].filter(Boolean))];
+      const requesterCandidates = resolveWaitReceiptRequesterCandidates(
+        brokerUrl,
+        rawAskSenderId,
+        cwd,
+        context.env,
+      );
       let receiptLookup = await lookupScoutAskRequestReceipt(brokerUrl, {
         requestId: options.ref,
         requesterId: requesterCandidates[0]!,

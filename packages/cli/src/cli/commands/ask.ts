@@ -3,7 +3,6 @@ export { renderAskCommandHelp };
 import { remoteReceipt, renderRemoteReceipt, saveRemoteTask } from "../../lib/core/a2a/receipts.ts";
 import { claimedSessionHarness, claimedSessionId } from "../../lib/core/broker/sender.js";
 import { resolveExplicitSessionId } from "../../mcp/providers-service.ts";
-import { resolveEffectiveDeliverRequesterId } from "@openscout/runtime/client";
 import { flightSessionTrace } from "@openscout/protocol";
 import { createHash, randomUUID } from "node:crypto";
 import { buildFlightLinks } from "./flight.ts";
@@ -17,7 +16,10 @@ import {
 } from "../options.ts";
 import { readTaskCallbackFile, resolvePromptBody } from "../input-file.ts";
 import { askRuntimeWithRetry, type AskRuntimeRetryOptions } from "../../lib/core/broker/ask-runtime-retry.ts";
-import { recoverScoutAskRequestReceipt } from "../../lib/core/broker/request-receipt.ts";
+import {
+  recoverScoutAskRequestReceipt,
+  resolveEffectiveAskRequesterId,
+} from "../../lib/core/broker/request-receipt.ts";
 import {
   executeDirectHarnessFallback,
   canRetryLocalAsk,
@@ -577,25 +579,14 @@ export async function runAskWithOptions(
     } : undefined,
   };
   const effectiveBrokerUrl = deps.brokerUrl ?? resolveScoutBrokerUrl();
-  const deliverProbeBody = {
-    requestId,
-    caller: { actorId: senderId },
-    ...(askCommand.image ? { image: askCommand.image } : {}),
-    ...(askCommand.decisionImages?.length ? { decisionImages: askCommand.decisionImages } : {}),
-    ...(askCommand.task ? { task: askCommand.task } : {}),
-  };
-  const effectiveRequesterId = resolveEffectiveDeliverRequesterId(
-    effectiveBrokerUrl,
-    senderId,
-    deliverProbeBody,
-  );
+  const resolveReconcileRequesterId = () => resolveEffectiveAskRequesterId(effectiveBrokerUrl, askCommand);
   const reconcileReceipt = deps.reconcileRequestReceipt
-    ? () => deps.reconcileRequestReceipt!(requestId, effectiveRequesterId)
+    ? () => deps.reconcileRequestReceipt!(requestId, resolveReconcileRequesterId())
     : deps.askHandler
       ? undefined
       : () => recoverScoutAskRequestReceipt(effectiveBrokerUrl, {
           requestId,
-          requesterId: effectiveRequesterId,
+          requesterId: resolveReconcileRequesterId(),
         });
   const {
     receipt: rawReceipt,

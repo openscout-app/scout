@@ -6,9 +6,14 @@
  * to let `wait` resolve a caller-supplied or generated `requestId` without
  * launching a replacement ask.
  */
-import { requestScoutBrokerJson, ScoutBrokerHttpError } from "@openscout/runtime/client";
+import {
+  requestScoutBrokerJson,
+  resolveEffectiveDeliverRequesterId,
+  ScoutBrokerHttpError,
+} from "@openscout/runtime/client";
 
-import type { ScoutAskReceipt } from "./ask-types.ts";
+import type { ScoutAskCommand, ScoutAskReceipt } from "./ask-types.ts";
+import { directoryAgentSenderId, isOperatorSenderId } from "./sender.ts";
 import type { ScoutFlightRecord } from "./service.ts";
 
 export type ScoutRequestReceiptOperation = "deliver" | "invoke";
@@ -200,4 +205,84 @@ export async function recoverScoutAskRequestReceipt(
     operation: "deliver",
   });
   return lookup.state === "done" ? lookup.receipt : null;
+}
+
+/**
+ * Resolve the effective requester actor ID that `POST /v1/deliver` uses for a
+ * `ScoutAskCommand` (preferring the exact wire actor ID recorded when the
+ * delivery ran, and otherwise evaluating the full delivery payload including
+ * `execution.sandbox`, `execution.workload`, `body`, and attachments).
+ */
+export function resolveEffectiveAskRequesterId(
+  brokerUrl: string,
+  command: Pick<
+    ScoutAskCommand,
+    | "requestId"
+    | "senderId"
+    | "body"
+    | "task"
+    | "image"
+    | "decisionImages"
+    | "workItem"
+    | "harness"
+    | "model"
+    | "reasoningEffort"
+    | "placement"
+    | "executionMode"
+    | "workload"
+    | "sandbox"
+  >,
+): string {
+  const probeBody = {
+    ...(command.requestId ? { requestId: command.requestId } : {}),
+    caller: { actorId: command.senderId },
+    body: command.body,
+    ...(command.task ? { task: command.task } : {}),
+    ...(command.image ? { image: command.image } : {}),
+    ...(command.decisionImages?.length ? { decisionImages: command.decisionImages } : {}),
+    ...(command.workItem ? { workItem: command.workItem } : {}),
+    ...(!command.task?.fyi && !command.task?.ref
+      ? {
+          execution: {
+            ...(command.harness ? { harness: command.harness } : {}),
+            ...(command.model?.trim() ? { model: command.model.trim() } : {}),
+            ...(command.reasoningEffort?.trim() ? { reasoningEffort: command.reasoningEffort.trim() } : {}),
+            ...(command.placement ? { placement: command.placement } : {}),
+            ...(command.executionMode ? { executionMode: command.executionMode } : {}),
+            ...(command.workload ? { workload: command.workload } : {}),
+            ...(command.sandbox ? { sandbox: command.sandbox } : {}),
+          },
+        }
+      : {}),
+  };
+  return resolveEffectiveDeliverRequesterId(brokerUrl, command.senderId, probeBody);
+}
+
+/**
+ * Resolve ordered requester ID candidates for looking up a `requestId` receipt
+ * during `wait`: the primary effective requester ID first, followed by the
+ * exact unsigned operator replacement when `claimedActorId` is an operator
+ * claim (covering asks sent unsigned because of `sandbox`, `workload`, or
+ * payload size from a signed terminal).
+ */
+export function resolveWaitReceiptRequesterCandidates(
+  brokerUrl: string,
+  claimedActorId: string,
+  currentDirectory: string,
+  env: NodeJS.ProcessEnv = process.env,
+): string[] {
+  const primary = resolveEffectiveDeliverRequesterId(brokerUrl, claimedActorId);
+  if (!isOperatorSenderId(claimedActorId)) {
+    return primary ? [primary] : [];
+  }
+  const policyReplacement = resolveEffectiveDeliverRequesterId(
+    brokerUrl,
+    claimedActorId,
+    undefined,
+    { forceUnsigned: true },
+  );
+  const unsignedReplacement = policyReplacement !== claimedActorId
+    ? policyReplacement
+    : directoryAgentSenderId(currentDirectory, env);
+  return [...new Set([primary, unsignedReplacement].filter(Boolean))];
 }

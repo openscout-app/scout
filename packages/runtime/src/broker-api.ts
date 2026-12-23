@@ -647,6 +647,7 @@ export function forgetAdoptedBrokerAttributionKey(): void {
   adoptedBrokerAttributionBaseUrl = undefined;
   adoptedBrokerAttributionRoutes = undefined;
   adoptedBrokerAttributionUnsignedKeyParts = undefined;
+  recordedDeliverRequesters.clear();
 }
 
 function hasKeyContaining(value: unknown, parts: readonly string[]): boolean {
@@ -722,6 +723,45 @@ export type UnsignedOperatorClaimPolicy = {
 };
 
 let unsignedOperatorClaimPolicy: UnsignedOperatorClaimPolicy | undefined;
+const MAX_RECORDED_DELIVER_REQUESTERS = 256;
+const recordedDeliverRequesters = new Map<string, string>();
+
+function deliverRequesterCacheKey(baseUrl: string, requestId: string): string {
+  return `${baseUrl}\0${requestId}`;
+}
+
+function extractDeliverRequestId(body: unknown): string | undefined {
+  if (!body || typeof body !== "object" || Array.isArray(body)) return undefined;
+  const raw = (body as Record<string, unknown>).requestId;
+  return typeof raw === "string" && raw.trim() ? raw.trim() : undefined;
+}
+
+function extractDeliverWireRequesterId(body: unknown): string | undefined {
+  if (!body || typeof body !== "object" || Array.isArray(body)) return undefined;
+  const record = body as Record<string, unknown>;
+  const caller = record.caller;
+  if (caller && typeof caller === "object" && !Array.isArray(caller)) {
+    const actorId = (caller as Record<string, unknown>).actorId;
+    if (typeof actorId === "string" && actorId.trim()) return actorId.trim();
+  }
+  const requesterId = record.requesterId;
+  return typeof requesterId === "string" && requesterId.trim() ? requesterId.trim() : undefined;
+}
+
+function recordDeliverRequester(baseUrl: string, method: string, path: string, body: unknown): void {
+  if (method.toUpperCase() !== "POST" || path.split("?")[0] !== "/v1/deliver") return;
+  const requestId = extractDeliverRequestId(body);
+  const wireRequesterId = extractDeliverWireRequesterId(body);
+  if (!requestId || !wireRequesterId) return;
+  const key = deliverRequesterCacheKey(baseUrl, requestId);
+  recordedDeliverRequesters.delete(key);
+  recordedDeliverRequesters.set(key, wireRequesterId);
+  while (recordedDeliverRequesters.size > MAX_RECORDED_DELIVER_REQUESTERS) {
+    const oldest = recordedDeliverRequesters.keys().next().value;
+    if (oldest === undefined) break;
+    recordedDeliverRequesters.delete(oldest);
+  }
+}
 
 /**
  * A client claims the operator only on a request a key signs. With a policy
@@ -730,20 +770,36 @@ let unsignedOperatorClaimPolicy: UnsignedOperatorClaimPolicy | undefined;
  */
 export function setUnsignedOperatorClaimPolicy(policy: UnsignedOperatorClaimPolicy | undefined): void {
   unsignedOperatorClaimPolicy = policy;
+  recordedDeliverRequesters.clear();
 }
 
 /**
  * Resolve the effective requester actor ID that `POST /v1/deliver` sends on the
  * wire under the active operator signing key and unsigned-claim policy.
+ *
+ * When a `POST /v1/deliver` with `body.requestId` has already been prepared by
+ * `withBrokerAttribution` for `baseUrl`, returns the exact wire actor ID sent
+ * on that request (capturing size limits, unsigned body keys, and signing state).
  */
 export function resolveEffectiveDeliverRequesterId(
   baseUrl: string,
   claimedActorId: string,
   body?: unknown,
+  options?: { readonly forceUnsigned?: boolean },
 ): string {
+  if (!options?.forceUnsigned) {
+    const requestId = extractDeliverRequestId(body);
+    if (requestId) {
+      const recorded = recordedDeliverRequesters.get(deliverRequesterCacheKey(baseUrl, requestId));
+      if (recorded) return recorded;
+    }
+  }
   const trimmed = claimedActorId.trim();
   if (!unsignedOperatorClaimPolicy || !trimmed || !unsignedOperatorClaimPolicy.isOperatorClaim(trimmed)) {
     return trimmed;
+  }
+  if (options?.forceUnsigned) {
+    return unsignedOperatorClaimPolicy.replacement();
   }
   const serializedBody = body === undefined ? undefined : typeof body === "string" ? body : JSON.stringify(body);
   const adopted = adoptedBrokerAttributionKey
@@ -778,8 +834,11 @@ function withOperatorClaimFor(path: string, body: unknown, policy: UnsignedOpera
 }
 
 async function withBrokerAttribution<T>(baseUrl: string, path: string, options: ScoutBrokerJsonRequestOptions<T>): Promise<ScoutBrokerJsonRequestOptions<T>> {
-  if (options.headers?.["x-openscout-local-admin"]) return options;
   const method = options.method ?? (options.body === undefined ? "GET" : "POST");
+  if (options.headers?.["x-openscout-local-admin"]) {
+    recordDeliverRequester(baseUrl, method, path, options.body);
+    return options;
+  }
   const adopted = adoptedBrokerAttributionKey && adoptedKeySigns(baseUrl, method, path, requestBody(options))
     ? adoptedBrokerAttributionKey : undefined;
   const keyFile = adoptedBrokerAttributionKey ? undefined : process.env.OPENSCOUT_ATTRIBUTION_KEY_FILE;
@@ -788,7 +847,10 @@ async function withBrokerAttribution<T>(baseUrl: string, path: string, options: 
     const rewritten = withOperatorClaimFor(path.split("?")[0]!, options.body, unsignedOperatorClaimPolicy, Boolean(key));
     if (rewritten !== options.body) options = { ...options, body: rewritten as typeof options.body };
   }
-  if (!key) return options;
+  if (!key) {
+    recordDeliverRequester(baseUrl, method, path, options.body);
+    return options;
+  }
   const body = requestBody(options);
   let destinationKeyId = brokerAttributionAudiences.get(baseUrl);
   if (!destinationKeyId) {
@@ -803,6 +865,7 @@ async function withBrokerAttribution<T>(baseUrl: string, path: string, options: 
     destinationKeyId = node.card.keyId;
     brokerAttributionAudiences.set(baseUrl, destinationKeyId);
   }
+  recordDeliverRequester(baseUrl, method, path, options.body);
   return { ...options, headers: { ...options.headers, ...signLocalAdminRequest(key, { method, path, body, destinationKeyId }) } };
 }
 

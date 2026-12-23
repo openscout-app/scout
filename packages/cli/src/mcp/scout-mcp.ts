@@ -20,7 +20,7 @@ import { claimedSessionHarness, claimedSessionId, directoryAgentSenderId, isOper
 import { createHash, randomUUID } from "node:crypto";
 import { CHECKPOINT_SHOW_MEDIA_TYPE, extractScoutSearchFilters, matchAndScoreSearchCandidate, normalizeScoutSearchScopes, normalizeScoutSearchTerms, parseRosterAddress, parseScoutSearchSinceMs, projectFlightBriefSummary, REPLY_POINTS_CAPABILITY, REPLY_POINT_LIMITS, REPLY_POINT_STANCES, resolveRuntimeProfileFromTo, SCOUT_ASSISTANT_WAKE_MODES, SCOUT_SEARCH_STATES, SCOUT_SEARCH_TRANSPORTS, sortScoutSearchResults, validateTaskAsk, validateTaskReply, WORK_PLAN_MODES, type AgentRosterTag, type ScoutSearchResultItem, type ScoutSearchScope, type ScoutSearchScopeStatus, type ScoutTaskReply, type WorkPlanSpec, type WorkRunSummary, type WorkStartResponse } from "@openscout/protocol";
 import { execSystemFile } from "@openscout/runtime/setup";
-import { isLoopbackProofOrigin, requestScoutBrokerJson, resolveEffectiveDeliverRequesterId, ScoutBrokerHttpError, type BrokerBriefPayload } from "@openscout/runtime/client";
+import { isLoopbackProofOrigin, requestScoutBrokerJson, ScoutBrokerHttpError, type BrokerBriefPayload } from "@openscout/runtime/client";
 import { resolveBrokerSocketPathForBaseUrl } from "@openscout/runtime/daemon";
 import { readTaskImage } from "../cli/task-image.ts";
 import { prepareDecision, readDecisionFile } from "../cli/decision-file.ts";
@@ -42,7 +42,12 @@ import {
   type FallbackRunReporter,
 } from "../lib/core/broker/direct-fallback.ts";
 import { askRuntimeWithRetry, type AskRuntimeRetryOptions } from "../lib/core/broker/ask-runtime-retry.ts";
-import { lookupScoutAskRequestReceipt, recoverScoutAskRequestReceipt } from "../lib/core/broker/request-receipt.ts";
+import {
+  lookupScoutAskRequestReceipt,
+  recoverScoutAskRequestReceipt,
+  resolveEffectiveAskRequesterId,
+  resolveWaitReceiptRequesterCandidates,
+} from "../lib/core/broker/request-receipt.ts";
 import { reportFallbackRun, requireScoutDirectory, replyToScoutTask } from "../lib/core/broker/service.ts";
 import { setShowVisibility, showVisibilityId } from "../lib/core/broker/show-visibility.ts";
 import { skillClient, skillAskReceipt } from "../lib/core/broker/skill-client.ts";
@@ -7599,23 +7604,13 @@ export function createScoutMcpServer(options: {
             ...(aliasHost ? { nodeId: aliasHost } : {}),
           } : undefined,
         };
-        const effectiveRequesterId = resolveEffectiveDeliverRequesterId(
-          deps.resolveBrokerUrl(),
-          resolvedSenderId,
-          {
-            requestId: effectiveRequestId,
-            caller: { actorId: resolvedSenderId },
-            ...(taskImage ? { image: taskImage } : {}),
-            ...(taskDecision?.images.length ? { decisionImages: taskDecision.images } : {}),
-            ...(task ? { task } : {}),
-          },
-        );
+        const resolveReconcileRequesterId = () => resolveEffectiveAskRequesterId(deps.resolveBrokerUrl(), askCommand);
         const reconcileReceipt = deps.reconcileRequestReceipt
-          ? () => deps.reconcileRequestReceipt!(effectiveRequestId, effectiveRequesterId)
+          ? () => deps.reconcileRequestReceipt!(effectiveRequestId, resolveReconcileRequesterId())
           : deps.scoutAskHandler === defaultScoutAskHandler
             ? () => recoverScoutAskRequestReceipt(deps.resolveBrokerUrl(), {
                 requestId: effectiveRequestId,
-                requesterId: effectiveRequesterId,
+                requesterId: resolveReconcileRequesterId(),
               })
             : undefined;
         const outcome = await askRuntimeWithRetry({
@@ -8562,11 +8557,21 @@ export function createScoutMcpServer(options: {
       : requestedId;
     if (!requestedId.startsWith("flt-") && !requestedId.startsWith("inv-")) {
       const requesterId = await resolveMcpSenderId(deps, undefined, resolvedCurrentDirectory, env);
-      const lookup = await (deps.lookupRequestReceipt ?? lookupScoutAskRequestReceipt)(brokerUrl, {
-        requestId: requestedId,
+      const requesterCandidates = resolveWaitReceiptRequesterCandidates(
+        brokerUrl,
         requesterId,
-        operation: "deliver",
-      });
+        resolvedCurrentDirectory,
+        env,
+      );
+      let lookup: Awaited<ReturnType<typeof lookupScoutAskRequestReceipt>> = { state: "absent" };
+      for (const candidate of requesterCandidates) {
+        lookup = await (deps.lookupRequestReceipt ?? lookupScoutAskRequestReceipt)(brokerUrl, {
+          requestId: requestedId,
+          requesterId: candidate,
+          operation: "deliver",
+        });
+        if (lookup.state !== "absent") break;
+      }
       if (lookup.state === "done") {
         if (lookup.invocationId) requestedInvocationId = lookup.invocationId;
         trimmedFlightId = lookup.flightId
