@@ -183,6 +183,7 @@ import {
   createCliSpineClient,
   loadSpineLiveSessionContext,
   loadSpineScopedContext,
+  loadSpineTargetedWorkSnapshot,
   waitForSpineFlight,
 } from "./spine-client.ts";
 import { buildScoutAskMetadata } from "./ask-metadata.ts";
@@ -1414,6 +1415,35 @@ export type ScoutBrokerSnapshotResult =
 
 function scoutBrokerReadErrorDetail(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+export type ScoutBrokerTargetedWorkSnapshotResult =
+  | { ok: true; found: boolean; snapshot: ScoutBrokerSnapshot }
+  | { ok: false; reason: "snapshot_read_failed"; detail: string };
+
+export async function readScoutBrokerTargetedWorkSnapshotResult(
+  ref: string,
+  baseUrl = resolveScoutBrokerUrl(),
+): Promise<ScoutBrokerTargetedWorkSnapshotResult> {
+  try {
+    const activeService = getActiveScoutBrokerService(baseUrl);
+    if (activeService?.readSnapshot) {
+      return { ok: true, found: true, snapshot: await activeService.readSnapshot() as ScoutBrokerSnapshot };
+    }
+    const client = createCliSpineClient(baseUrl);
+    const targeted = await loadSpineTargetedWorkSnapshot(client, ref);
+    return {
+      ok: true,
+      found: targeted.found,
+      snapshot: targeted.snapshot,
+    };
+  } catch (error) {
+    return {
+      ok: false,
+      reason: "snapshot_read_failed",
+      detail: scoutBrokerReadErrorDetail(error),
+    };
+  }
 }
 
 export async function readScoutBrokerSnapshotResult(
@@ -4846,8 +4876,11 @@ export async function resolveScoutWaitReference(
     return { found: false, input: original, candidates: [] };
   }
 
-  const spineContext = await loadSpineScopedContext(createCliSpineClient(baseUrl), undefined, { baseUrl });
-  const snapshot = spineContext.snapshot;
+  const client = createCliSpineClient(baseUrl);
+  const targeted = await loadSpineTargetedWorkSnapshot(client, original);
+  const snapshot = targeted.found
+    ? targeted.snapshot
+    : (await loadSpineScopedContext(client, undefined, { baseUrl })).snapshot;
   const invocations = Object.values(snapshot.invocations ?? {});
   const flights = Object.values(snapshot.flights ?? {}) as ScoutFlightRecord[];
   const messages = Object.values(snapshot.messages ?? {});

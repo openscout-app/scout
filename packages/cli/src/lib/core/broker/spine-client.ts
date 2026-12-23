@@ -1075,6 +1075,211 @@ export async function loadSpineLiveSessionContext(
   return { nodeId, endpoints, flights };
 }
 
+async function getSpineRecordIfExists(
+  client: SpineClient,
+  collection: SpineCollection,
+  id: string,
+  options: { hydrate?: boolean; signal?: AbortSignal } = {},
+): Promise<Record<string, unknown> | null> {
+  try {
+    const response = await client.get<Record<string, unknown>>(collection, id, {
+      ...(options.hydrate ? { hydrate: true } : {}),
+      ...(options.signal ? { signal: options.signal } : {}),
+    });
+    return isPlainRecord(response.record) ? response.record : null;
+  } catch (error) {
+    if (error instanceof SpineError && error.status === 404 && hasSpineProvenance(error)) {
+      return null;
+    }
+    throw error;
+  }
+}
+
+export type TargetedSpineWorkSnapshotResult = {
+  found: boolean;
+  snapshot: RuntimeRegistrySnapshot;
+};
+
+/**
+ * Point-lookup a single work handle (`flt-*`, `inv-*`, `msg-*`, `session-*`, or
+ * an exact unprefixed flight/invocation ID) via indexed Spine point GETs and
+ * filtered lists instead of paging the entire runtime snapshot.
+ *
+ * Returns `{ found: false }` when the handle requires a full-snapshot scan
+ * (such as `ref:<binding>`, an 8-character suffix, or an unmatched id).
+ * Propagates all non-404 Spine errors fail-closed.
+ */
+export async function loadSpineTargetedWorkSnapshot(
+  client: SpineClient,
+  rawRef: string,
+  options: { signal?: AbortSignal } = {},
+): Promise<TargetedSpineWorkSnapshotResult> {
+  const trimmed = rawRef.trim();
+  if (!trimmed || trimmed.startsWith("ref:")) {
+    return { found: false, snapshot: createRuntimeRegistrySnapshot() };
+  }
+
+  const flights: Record<string, FlightRecord> = {};
+  const invocations: Record<string, InvocationRequest> = {};
+  const endpoints: Record<string, AgentEndpoint> = {};
+  const messages: Record<string, MessageRecord> = {};
+
+  const hydrateFlightDependencies = async (): Promise<void> => {
+    const missingInvocationIds = new Set<string>();
+    const targetActorIds = new Set<string>();
+    const replyMessageIds = new Set<string>();
+
+    for (const flight of Object.values(flights)) {
+      if (flight.invocationId && !Object.hasOwn(invocations, flight.invocationId)) {
+        missingInvocationIds.add(flight.invocationId);
+      }
+      if (flight.targetAgentId) targetActorIds.add(flight.targetAgentId);
+      const replyId = typeof flight.metadata?.replyMessageId === "string" ? flight.metadata.replyMessageId.trim() : "";
+      if (!flight.output && replyId && !Object.hasOwn(messages, replyId)) {
+        replyMessageIds.add(replyId);
+      }
+    }
+    for (const invocation of Object.values(invocations)) {
+      if (invocation.targetAgentId) targetActorIds.add(invocation.targetAgentId);
+    }
+
+    await Promise.all([
+      mapWithConcurrency([...missingInvocationIds], SPINE_FANOUT_CONCURRENCY, async (invId) => {
+        const raw = await getSpineRecordIfExists(client, "invocation", invId, { signal: options.signal });
+        if (!raw) return;
+        const normalized = normalizeInvocationRecord(raw);
+        if (normalized) {
+          invocations[normalized.id] = normalized;
+          if (normalized.targetAgentId) targetActorIds.add(normalized.targetAgentId);
+        }
+      }),
+      mapWithConcurrency([...replyMessageIds], SPINE_FANOUT_CONCURRENCY, async (msgId) => {
+        const raw = await getSpineRecordIfExists(client, "message", msgId, { hydrate: true, signal: options.signal });
+        if (!raw) return;
+        const normalized = normalizeMessageRecord(raw);
+        if (normalized) messages[normalized.id] = normalized;
+      }),
+    ]);
+
+    await mapWithConcurrency([...targetActorIds], SPINE_FANOUT_CONCURRENCY, async (actorId) => {
+      const rawEndpoints = await listSpineCollectionPaginated<Record<string, unknown>>(client, "endpoint", {
+        filter: { actorId },
+        pageSize: DEFAULT_SPINE_PAGE_SIZE,
+        signal: options.signal,
+      });
+      for (const raw of rawEndpoints) {
+        if (!isPlainRecord(raw)) continue;
+        const endpoint = normalizeEndpointRecord(raw);
+        if (endpoint) endpoints[endpoint.id] = endpoint;
+      }
+    });
+  };
+
+  const addFlightFromRaw = (raw: Record<string, unknown> | null): boolean => {
+    if (!raw) return false;
+    const normalized = normalizeFlightRecord(raw);
+    if (!normalized) return false;
+    flights[normalized.id] = normalized;
+    return true;
+  };
+
+  const addInvocationAndFlights = async (raw: Record<string, unknown> | null): Promise<boolean> => {
+    if (!raw) return false;
+    const normalized = normalizeInvocationRecord(raw);
+    if (!normalized) return false;
+    invocations[normalized.id] = normalized;
+    const rawFlights = await listSpineCollectionPaginated<Record<string, unknown>>(client, "flight", {
+      filter: { invocationId: normalized.id },
+      pageSize: DEFAULT_SPINE_PAGE_SIZE,
+      signal: options.signal,
+    });
+    for (const candidate of rawFlights) {
+      if (isPlainRecord(candidate)) addFlightFromRaw(candidate);
+    }
+    return true;
+  };
+
+  let found = false;
+
+  if (trimmed.startsWith("flt-")) {
+    found = addFlightFromRaw(await getSpineRecordIfExists(client, "flight", trimmed, { signal: options.signal }));
+  } else if (trimmed.startsWith("inv-")) {
+    found = await addInvocationAndFlights(await getSpineRecordIfExists(client, "invocation", trimmed, { signal: options.signal }));
+  } else if (trimmed.startsWith("msg-")) {
+    const rawMessage = await getSpineRecordIfExists(client, "message", trimmed, { hydrate: true, signal: options.signal });
+    const message = rawMessage ? normalizeMessageRecord(rawMessage) : null;
+    if (message) {
+      messages[message.id] = message;
+      const metaInvId = typeof message.metadata?.invocationId === "string" ? message.metadata.invocationId.trim() : "";
+      if (metaInvId) {
+        found = await addInvocationAndFlights(await getSpineRecordIfExists(client, "invocation", metaInvId, { signal: options.signal }));
+      }
+      if (!found && message.conversationId) {
+        const convInvocations = await listSpineCollectionPaginated<Record<string, unknown>>(client, "invocation", {
+          filter: { conversationId: message.conversationId },
+          pageSize: DEFAULT_SPINE_PAGE_SIZE,
+          signal: options.signal,
+        });
+        for (const rawInv of convInvocations) {
+          if (!isPlainRecord(rawInv)) continue;
+          const inv = normalizeInvocationRecord(rawInv);
+          if (inv && inv.messageId === message.id) {
+            found = await addInvocationAndFlights(rawInv);
+            break;
+          }
+        }
+      }
+      const signalValue = message.metadata?.operatorSignal;
+      if (signalValue && typeof signalValue === "object" && !Array.isArray(signalValue)
+        && (signalValue as Record<string, unknown>).kind === "need") {
+        found = true;
+        if (message.conversationId) {
+          const convMessages = await listSpineCollectionPaginated<Record<string, unknown>>(client, "message", {
+            filter: { conversationId: message.conversationId },
+            pageSize: DEFAULT_SPINE_PAGE_SIZE,
+            signal: options.signal,
+          });
+          for (const rawCandidate of convMessages) {
+            if (!isPlainRecord(rawCandidate)) continue;
+            const candidate = normalizeMessageRecord(rawCandidate);
+            if (candidate && candidate.id !== message.id) {
+              messages[candidate.id] = candidate;
+            }
+          }
+        }
+      }
+    }
+  } else if (trimmed.startsWith("session-")) {
+    // Session handles also match indirect invocation targetSessionId and flight
+    // session traces, and active flights may sit beyond any bounded page. Leave
+    // session handles to full-snapshot resolution so indirect active work is
+    // never hidden by an older direct flight.
+    return { found: false, snapshot: createRuntimeRegistrySnapshot() };
+  } else {
+    const [rawFlight, rawInvocation] = await Promise.all([
+      getSpineRecordIfExists(client, "flight", trimmed, { signal: options.signal }),
+      getSpineRecordIfExists(client, "invocation", trimmed, { signal: options.signal }),
+    ]);
+    if (addFlightFromRaw(rawFlight)) found = true;
+    if (await addInvocationAndFlights(rawInvocation)) found = true;
+  }
+
+  if (!found) {
+    return { found: false, snapshot: createRuntimeRegistrySnapshot() };
+  }
+
+  await hydrateFlightDependencies();
+  return {
+    found: true,
+    snapshot: createRuntimeRegistrySnapshot({
+      flights,
+      invocations,
+      endpoints,
+      messages,
+    }),
+  };
+}
+
 /* ── Spine Flight Wait (Point GET + SSE Push, 0 /v1/snapshot) ── */
 
 export type SpineResyncBackoffInfo = {

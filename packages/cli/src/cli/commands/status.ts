@@ -2,7 +2,12 @@ import { tryRemoteTask } from "../../lib/core/a2a/receipts.ts";
 import type { ScoutCommandContext } from "../context.ts";
 import { defaultScoutContextDirectory } from "../context.ts";
 import { ScoutCliError } from "../errors.ts";
-import { readScoutBrokerSnapshotResult, resolveScoutSenderId, type ScoutBrokerSnapshot } from "../../lib/core/broker/service.ts";
+import {
+  readScoutBrokerSnapshotResult,
+  readScoutBrokerTargetedWorkSnapshotResult,
+  resolveScoutSenderId,
+  type ScoutBrokerSnapshot,
+} from "../../lib/core/broker/service.ts";
 import { deriveOpenScoutInstanceLayout, resolveBrokerControlUrl } from "@openscout/runtime/config";
 
 export type StatusOptions = {
@@ -265,6 +270,11 @@ export async function runStatusCommand(context: ScoutCommandContext, args: strin
 }
 
 export async function readWorkStatuses(options: StatusOptions): Promise<WorkStatus[]> {
+  if (options.ref) {
+    const targeted = await readScoutBrokerTargetedWorkSnapshotResult(options.ref);
+    if (!targeted.ok) throw new ScoutCliError(`broker state unavailable — Spine read failed: ${targeted.detail}; work status is unknown (not an empty result)`);
+    if (targeted.found) return selectWorkStatuses(buildWorkStatuses(targeted.snapshot), options);
+  }
   const snapshotResult = await readScoutBrokerSnapshotResult();
   if (!snapshotResult.ok) throw new ScoutCliError(`broker state unavailable — Spine read failed: ${snapshotResult.detail}; work status is unknown (not an empty result)`);
   const snapshot = snapshotResult.snapshot;
