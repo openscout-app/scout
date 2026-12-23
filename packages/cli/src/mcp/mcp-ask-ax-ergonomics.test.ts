@@ -873,4 +873,149 @@ describe("Part 4 & Part 5: Direct local harness fallback and explicit error orig
       }),
     ).toMatchObject({ harness: "kimi", fallbackReason: "version skew (ask-reply/1)" });
   });
+
+  test("CLI and MCP refuse direct fallback when sandbox, workload, placement, or new_worktree constraints cannot be honored", async () => {
+    const dir = makeTempDir();
+    const env = { OPENSCOUT_ALLOW_DIRECT_FALLBACK: "1", OPENSCOUT_CONTROL_HOME: join(dir, "control-home") };
+    let launches = 0;
+    const directFallbackRunner = async () => {
+      launches += 1;
+      return { stdout: "unexpected unbrokered run", stderr: "", exitCode: 0 };
+    };
+    const askHandler = async () => {
+      throw Object.assign(new Error("connect ECONNREFUSED 127.0.0.1:43110"), { code: "ECONNREFUSED" });
+    };
+    const context = { cwd: dir, env, stderr: () => {}, output: { writeValue: () => {}, writeText: () => {} } } as never;
+
+    for (const cliArgs of [
+      ["--project", dir, "--harness", "codex", "--sandbox", "strict", "Run sandboxed audit"],
+      ["--project", dir, "--harness", "codex", "--workload", "nightly-check", "Run workload"],
+      ["--project", dir, "--harness", "codex", "--placement", "foreground", "Open interactive session"],
+    ]) {
+      const opts = parseAskCommandOptions(cliArgs, dir);
+      await expect(
+        runAskWithOptions(context, opts, { askHandler, directFallbackRunner, runtimeRetry: noRetry }),
+      ).rejects.toThrow("ECONNREFUSED");
+    }
+
+    const { client, close } = await connectMcp(
+      { scoutAskHandler: askHandler, directFallbackRunner, runtimeRetry: noRetry },
+      { defaultCurrentDirectory: dir, env },
+    );
+    try {
+      for (const args of [
+        { projectPath: dir, harness: "codex", sandbox: "strict", body: "Run sandboxed audit" },
+        { projectPath: dir, harness: "codex", workload: "nightly-check", body: "Run workload" },
+        { projectPath: dir, harness: "codex", placement: "sandboxed", body: "Run placed" },
+        { projectPath: dir, harness: "codex", workspace: "new_worktree", body: "Isolate edits" },
+      ]) {
+        const res = await client.callTool({ name: "ask", arguments: args });
+        expect(res.isError).toBe(true);
+      }
+      expect(launches).toBe(0);
+    } finally {
+      await close();
+    }
+  });
+
+  test("accepted-then-disconnected asks recover via request-receipts or fail with requestId instead of launching a second direct run, and MCP wait resolves requestId", async () => {
+    const dir = makeTempDir();
+    const env = { OPENSCOUT_ALLOW_DIRECT_FALLBACK: "1", OPENSCOUT_CONTROL_HOME: join(dir, "control-home") };
+    let fallbackLaunches = 0;
+    const directFallbackRunner = async () => {
+      fallbackLaunches += 1;
+      return { stdout: "duplicate run", stderr: "", exitCode: 0 };
+    };
+    const disconnectError = () => Object.assign(new Error("socket hang up"), { code: "ECONNRESET" });
+
+    // 1. Disconnected with no confirmed receipt: direct fallback MUST NOT launch and error MUST surface requestId.
+    const uncertainMcp = await connectMcp(
+      {
+        scoutAskHandler: async () => { throw disconnectError(); },
+        directFallbackRunner,
+        runtimeRetry: noRetry,
+        reconcileRequestReceipt: async () => null,
+      },
+      { defaultCurrentDirectory: dir, env },
+    );
+    try {
+      const res = await uncertainMcp.client.callTool({
+        name: "ask",
+        arguments: { projectPath: dir, harness: "codex", requestId: "req-uncertain-42", body: "Review once" },
+      });
+      expect(res.isError).toBe(true);
+      const text = (res.content as Array<{ text?: string }>)[0]?.text ?? "";
+      expect(text).toContain("req-uncertain-42");
+      expect(fallbackLaunches).toBe(0);
+    } finally {
+      await uncertainMcp.close();
+    }
+
+    let writtenCli: unknown;
+    const cliContext = { cwd: dir, env, stderr: () => {}, output: { writeValue: (v: unknown) => { writtenCli = v; }, writeText: () => {} } } as never;
+    const uncertainOpts = parseAskCommandOptions(
+      ["--project", dir, "--harness", "codex", "--request-id", "req-cli-uncertain-9", "--reply-mode", "none", "Review once"],
+      dir,
+    );
+    await expect(
+      runAskWithOptions(cliContext, uncertainOpts, {
+        askHandler: async () => { throw disconnectError(); },
+        directFallbackRunner,
+        runtimeRetry: noRetry,
+        reconcileRequestReceipt: async () => null,
+      }),
+    ).rejects.toThrow("req-cli-uncertain-9");
+    expect(fallbackLaunches).toBe(0);
+
+    // 2. Accepted-then-disconnected: reconcileRequestReceipt returns original accepted flight with zero duplicate launch.
+    const recoveredReceipt = {
+      ok: true as const,
+      state: "queued" as const,
+      ids: { flightId: "flt-accepted-77", invocationId: "inv-accepted-77", targetAgentId: "codex.main" },
+    };
+    await runAskWithOptions(cliContext, uncertainOpts, {
+      askHandler: async () => { throw disconnectError(); },
+      directFallbackRunner,
+      runtimeRetry: noRetry,
+      reconcileRequestReceipt: async (reqId) => (reqId === "req-cli-uncertain-9" ? recoveredReceipt : null),
+    });
+    expect(writtenCli).toMatchObject({ receipt: { ok: true, ids: { flightId: "flt-accepted-77" } } });
+    expect(fallbackLaunches).toBe(0);
+
+    // 3. MCP wait resolves caller-supplied requestId through lookupRequestReceipt to the recovered flight.
+    const waitedFlightIds: string[] = [];
+    const waitMcp = await connectMcp(
+      {
+        lookupRequestReceipt: async (_baseUrl, input) => (
+          input.requestId === "req-uncertain-42"
+            ? { state: "done", receipt: recoveredReceipt, flightId: "flt-accepted-77", invocationId: "inv-accepted-77" }
+            : { state: "absent" }
+        ),
+        waitForFlight: async (_baseUrl, flightId) => {
+          waitedFlightIds.push(flightId);
+          return {
+            id: flightId,
+            invocationId: "inv-accepted-77",
+            requesterId: "operator.main",
+            targetAgentId: "codex.main",
+            state: "completed",
+            output: "Recovered answer",
+          };
+        },
+        getFlight: async () => null,
+      },
+      { defaultCurrentDirectory: dir, env },
+    );
+    try {
+      const waitRes = await waitMcp.client.callTool({
+        name: "wait",
+        arguments: { flightId: "req-uncertain-42", timeoutSeconds: 5 },
+      });
+      expect(waitRes.isError).toBeFalsy();
+      expect(waitedFlightIds).toEqual(["flt-accepted-77"]);
+      expect((waitRes.structuredContent as Record<string, unknown>).flightId).toBe("flt-accepted-77");
+    } finally {
+      await waitMcp.close();
+    }
+  });
 });

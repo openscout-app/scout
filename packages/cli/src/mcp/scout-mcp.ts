@@ -42,6 +42,7 @@ import {
   type FallbackRunReporter,
 } from "../lib/core/broker/direct-fallback.ts";
 import { askRuntimeWithRetry, type AskRuntimeRetryOptions } from "../lib/core/broker/ask-runtime-retry.ts";
+import { lookupScoutAskRequestReceipt, recoverScoutAskRequestReceipt } from "../lib/core/broker/request-receipt.ts";
 import { reportFallbackRun, requireScoutDirectory, replyToScoutTask } from "../lib/core/broker/service.ts";
 import { setShowVisibility, showVisibilityId } from "../lib/core/broker/show-visibility.ts";
 import { skillClient, skillAskReceipt } from "../lib/core/broker/skill-client.ts";
@@ -868,6 +869,8 @@ type ScoutMcpDependencies = {
   directFallbackRunner?: DirectHarnessRunner;
   runtimeRetry?: AskRuntimeRetryOptions;
   reportFallbackRun?: FallbackRunReporter;
+  reconcileRequestReceipt?: (requestId: string, requesterId: string) => Promise<ScoutAskReceipt | null>;
+  lookupRequestReceipt?: typeof lookupScoutAskRequestReceipt;
   progressHeartbeatMs?: number;
   loadCrewSummary?: (options: {
     currentDirectory: string;
@@ -7148,7 +7151,7 @@ export function createScoutMcpServer(options: {
         subject: z.object({ kind: z.literal("show"), itemId: z.string().min(1), showId: z.string().min(1) }).strict().optional().describe("Operator tasks only: `{ kind: 'show', itemId, showId }` from `show`."),
         completion: completionRequestSchema.optional().describe("Require explicit final reply (exact local/session targets; needs requestId)."),
         relation: completionRelationSchema.optional().describe("Join child work or continue parent flight (needs requestId)."),
-        requestId: z.string().min(1).max(256).optional().describe("Idempotency key; reuse on retries."),
+        requestId: z.string().min(1).max(256).optional().describe("Caller-supplied idempotency key; pass one so retries or wait can recover accepted asks after a transport disconnect."),
         to: z
           .string()
           .min(1)
@@ -7514,7 +7517,7 @@ export function createScoutMcpServer(options: {
           }
         : null;
 
-      const askContextFor = (error: unknown) => ({
+      const askContextFor = (error: unknown, outcomeUncertain = false) => ({
         error,
         to: targetTo,
         host: effectiveOnHost,
@@ -7528,8 +7531,15 @@ export function createScoutMcpServer(options: {
         runtimeProfile: effectiveProfile,
         projectPath: targetProjectPath,
         currentDirectory: resolvedCurrentDirectory,
+        placement,
+        executionMode: resolvedExecutionMode,
+        workload: inputWorkload,
+        sandbox: resolvedSandbox,
+        workspace,
+        outcomeUncertain,
       });
       let transientFallbackTrigger: unknown = null;
+      let outcomeUncertain = false;
       if (!structuredContent) {
         const askCommand: ScoutAskCommand = {
           requestId: effectiveRequestId,
@@ -7588,19 +7598,29 @@ export function createScoutMcpServer(options: {
             ...(aliasHost ? { nodeId: aliasHost } : {}),
           } : undefined,
         };
+        const reconcileReceipt = deps.reconcileRequestReceipt
+          ? () => deps.reconcileRequestReceipt!(effectiveRequestId, resolvedSenderId)
+          : deps.scoutAskHandler === defaultScoutAskHandler
+            ? () => recoverScoutAskRequestReceipt(deps.resolveBrokerUrl(), {
+                requestId: effectiveRequestId,
+                requesterId: resolvedSenderId,
+              })
+            : undefined;
         const outcome = await askRuntimeWithRetry({
           ask: () => deps.scoutAskHandler(askCommand),
           baseUrl: () => deps.resolveBrokerUrl(),
           canRetry: (error) => canRetryLocalAsk(askContextFor(error)),
+          reconcileReceipt,
           retry: deps.runtimeRetry,
         });
         structuredContent = outcome.receipt;
         askDispatchError = outcome.failure;
         transientFallbackTrigger = outcome.trigger;
+        outcomeUncertain = outcome.outcomeUncertain;
       }
 
       if (transientFallbackTrigger) {
-        const fallbackPlan = resolveDirectHarnessFallbackPlan(askContextFor(transientFallbackTrigger));
+        const fallbackPlan = resolveDirectHarnessFallbackPlan(askContextFor(transientFallbackTrigger, outcomeUncertain));
         if (fallbackPlan) {
           const fallback = await executeDirectHarnessFallback({
             plan: fallbackPlan,
@@ -7649,6 +7669,13 @@ export function createScoutMcpServer(options: {
               : {}),
           };
         } else if (askDispatchError) {
+          if (outcomeUncertain) {
+            const detail = askDispatchError instanceof Error ? askDispatchError.message : String(askDispatchError);
+            throw new BrokerTransientError(
+              `Ask outcome is uncertain for requestId ${effectiveRequestId} after transport disconnect; reuse requestId "${effectiveRequestId}" on retry or call wait with "${effectiveRequestId}" once the runtime is back. (${detail})`,
+              { baseUrl: deps.resolveBrokerUrl(), reason: "unreachable", cause: askDispatchError },
+            );
+          }
           if (isBrokerTransientFailure(askDispatchError) && !(askDispatchError instanceof BrokerTransientError)) {
             const detail = askDispatchError instanceof Error ? askDispatchError.message : String(askDispatchError);
             throw new BrokerTransientError(
@@ -8515,11 +8542,30 @@ export function createScoutMcpServer(options: {
     );
     const requestedId = flightId.trim();
     const brokerUrl = deps.resolveBrokerUrl();
-    // Accept an invocation id too: getFlight resolves it to its flight.
-    const requestedInvocationId = requestedId.startsWith("inv-") ? requestedId : undefined;
-    const trimmedFlightId = requestedInvocationId
+    // Accept an invocation id too, or a caller/generated requestId after an
+    // uncertain disconnect (resolved via requester-scoped GET /v1/request-receipts/:id).
+    let requestedInvocationId = requestedId.startsWith("inv-") ? requestedId : undefined;
+    let trimmedFlightId = requestedInvocationId
       ? (await deps.getFlight(brokerUrl, requestedInvocationId))?.id ?? requestedId
       : requestedId;
+    if (!requestedId.startsWith("flt-") && !requestedId.startsWith("inv-")) {
+      const requesterId = await resolveMcpSenderId(deps, undefined, resolvedCurrentDirectory, env);
+      const lookup = await (deps.lookupRequestReceipt ?? lookupScoutAskRequestReceipt)(brokerUrl, {
+        requestId: requestedId,
+        requesterId,
+        operation: "deliver",
+      });
+      if (lookup.state === "done") {
+        if (lookup.invocationId) requestedInvocationId = lookup.invocationId;
+        trimmedFlightId = lookup.flightId
+          ?? (lookup.invocationId ? (await deps.getFlight(brokerUrl, lookup.invocationId))?.id : undefined)
+          ?? trimmedFlightId;
+      } else if (lookup.state === "unknown") {
+        throw new Error(
+          `Request receipt for ${requestedId} is still unknown on the runtime; wait for reconciliation instead of launching a replacement ask.`,
+        );
+      }
+    }
     let flight: ScoutFlightRecord | null = null;
     let waitStatus: "completed" | "terminal" | "pending" = "pending";
 

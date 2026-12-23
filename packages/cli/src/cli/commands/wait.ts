@@ -1,10 +1,13 @@
 import { tryRemoteTask } from "../../lib/core/a2a/receipts.ts";
 import type { ScoutCommandContext } from "../context.ts";
+import { defaultScoutContextDirectory } from "../context.ts";
 import { ScoutCliError } from "../errors.ts";
 import type { WorkRunSummary } from "@openscout/protocol";
 import { requestScoutBrokerJson, ScoutBrokerHttpError } from "@openscout/runtime/client";
+import { lookupScoutAskRequestReceipt } from "../../lib/core/broker/request-receipt.ts";
 import {
   resolveScoutBrokerUrl,
+  resolveScoutSenderId,
   loadScoutInvocationSnapshot,
   resolveScoutWaitReference,
   waitForScoutInvocation,
@@ -112,7 +115,7 @@ export async function runWaitCommand(
     return;
   }
   const brokerUrl = resolveScoutBrokerUrl();
-  const resolution = await resolveScoutWaitReference(brokerUrl, options.ref);
+  let resolution = await resolveScoutWaitReference(brokerUrl, options.ref);
   if (!resolution.found) {
     // Check if the ref is an orchestrated multi-agent work run (workId or runId).
     // Only treat an explicit 404 as a confirmed local miss; propagate broker errors and malformed 200s fail-closed.
@@ -165,14 +168,48 @@ export async function runWaitCommand(
       return;
     }
 
-    if (confirmedWorkRunMiss && resolution.candidates.length === 0 && await tryRemoteTask(context, options.ref, timeoutSeconds)) return;
+    if (confirmedWorkRunMiss && resolution.candidates.length === 0) {
+      const requesterId = await resolveScoutSenderId(null, defaultScoutContextDirectory(context), context.env);
+      const receiptLookup = await lookupScoutAskRequestReceipt(brokerUrl, {
+        requestId: options.ref,
+        requesterId,
+        operation: "deliver",
+      });
+      if (receiptLookup.state === "done") {
+        const resolvedHandle = receiptLookup.invocationId ?? receiptLookup.flightId ?? receiptLookup.messageId;
+        if (resolvedHandle) {
+          const reResolved = await resolveScoutWaitReference(brokerUrl, resolvedHandle);
+          if (reResolved.found) {
+            resolution = reResolved;
+          } else if (receiptLookup.invocationId) {
+            resolution = {
+              found: true,
+              input: options.ref,
+              kind: "invocation",
+              invocationId: receiptLookup.invocationId,
+              flightId: receiptLookup.flightId ?? null,
+              messageId: receiptLookup.messageId ?? null,
+              bindingRef: null,
+            };
+          }
+        }
+      } else if (receiptLookup.state === "unknown") {
+        throw new ScoutCliError(
+          `request ${options.ref} outcome is still unknown on the runtime; wait for reconciliation or retry with --request-id ${options.ref} instead of launching a replacement ask.`,
+        );
+      }
+    }
 
-    const candidates = resolution.candidates.length > 0
-      ? ` Candidates: ${resolution.candidates.join(", ")}.`
-      : "";
-    throw new ScoutCliError(
-      `could not resolve wait ref: ${options.ref}.${candidates} Use a handle from the ask receipt (invocation, flight, message, or ref:<id>), or list what this broker knows with scout status --all.`,
-    );
+    if (!resolution.found && confirmedWorkRunMiss && resolution.candidates.length === 0 && await tryRemoteTask(context, options.ref, timeoutSeconds)) return;
+
+    if (!resolution.found) {
+      const candidates = resolution.candidates.length > 0
+        ? ` Candidates: ${resolution.candidates.join(", ")}.`
+        : "";
+      throw new ScoutCliError(
+        `could not resolve wait ref: ${options.ref}.${candidates} Use a handle from the ask receipt (invocation, flight, message, requestId, or ref:<id>), or list what this runtime knows with scout status --all.`,
+      );
+    }
   }
 
   let timedOut = false;

@@ -5,6 +5,7 @@ import type { ScoutCommandContext } from "../context.ts";
 import { defaultScoutContextDirectory } from "../context.ts";
 import {
   describeLocalMcpProfile,
+  LEAN_PROFILE_TOOLS,
   LOCAL_MCP_TOOL_GROUPS,
   selectedLocalMcpProfile,
   type LocalMcpProfileDescription,
@@ -137,7 +138,7 @@ export function renderMcpCommandHelp(): string {
     `  ${Object.keys(LOCAL_MCP_TOOL_GROUPS).join(", ")}`,
     "The flag overrides OPENSCOUT_MCP_PROFILE. Use --profile default for no groups.",
     "--profile coordination serves coordination and inline app tools without scua_* (composes with computer or optional groups, e.g. coordination,query).",
-    "--profile lean serves 5 minimal coordination tools (ask, reply, wait, show, query) with read-only metadata collapsed into query (composes with computer or optional groups).",
+    `--profile lean serves ${LEAN_PROFILE_TOOLS.length} minimal coordination tools (${LEAN_PROFILE_TOOLS.join(", ")}) with read-only metadata collapsed into query (composes with computer or optional groups).`,
     "--profile computer serves only the computer-use (scua_*) tools on its own, or composes with coordination/optional groups (e.g. coordination,computer).",
     "",
     "Route with tool fields, not quoted handles in the body. Use ask for tasks,",

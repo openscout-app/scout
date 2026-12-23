@@ -1,0 +1,203 @@
+/**
+ * Requester-scoped lookup against the runtime's durable request-receipt ledger
+ * (`GET /v1/request-receipts/:id?requesterId=...&operation=...`).
+ *
+ * Used to reconcile an ask whose HTTP acknowledgement dropped mid-flight and
+ * to let `wait` resolve a caller-supplied or generated `requestId` without
+ * launching a replacement ask.
+ */
+import { requestScoutBrokerJson, ScoutBrokerHttpError } from "@openscout/runtime/client";
+
+import type { ScoutAskReceipt } from "./ask-types.ts";
+import type { ScoutFlightRecord } from "./service.ts";
+
+export type ScoutRequestReceiptOperation = "deliver" | "invoke";
+
+export type RawBrokerRequestReceipt = {
+  requesterId?: string;
+  requestId?: string;
+  operation?: string;
+  state?: "unknown" | "done" | "retryable" | "failed";
+  result?: unknown;
+  failure?: {
+    message?: string;
+    code?: string;
+    evidence?: string;
+  };
+};
+
+export type ScoutRequestReceiptLookupResult =
+  | {
+      readonly state: "done";
+      readonly receipt: ScoutAskReceipt;
+      readonly flightId?: string;
+      readonly invocationId?: string;
+      readonly messageId?: string;
+      readonly conversationId?: string;
+      readonly targetAgentId?: string;
+    }
+  | {
+      readonly state: "unknown";
+    }
+  | {
+      readonly state: "failed" | "retryable";
+      readonly message?: string;
+      readonly code?: string;
+    }
+  | {
+      readonly state: "absent";
+    }
+  | {
+      readonly state: "unreachable";
+      readonly error: unknown;
+    };
+
+function nonEmptyString(value: unknown): string | undefined {
+  return typeof value === "string" && value.trim().length > 0 ? value.trim() : undefined;
+}
+
+function receiptStateFromFlight(flight: ScoutFlightRecord | undefined): ScoutAskReceipt["state"] {
+  if (!flight) return "queued";
+  if (flight.state === "completed") return "completed";
+  if (flight.state === "failed" || flight.state === "cancelled") return "failed";
+  return "queued";
+}
+
+function mapDeliveryResultToAskReceipt(rawResult: unknown): {
+  receipt: ScoutAskReceipt;
+  flightId?: string;
+  invocationId?: string;
+  messageId?: string;
+  conversationId?: string;
+  targetAgentId?: string;
+} | null {
+  if (!rawResult || typeof rawResult !== "object" || Array.isArray(rawResult)) {
+    return null;
+  }
+  const result = rawResult as {
+    accepted?: unknown;
+    flight?: ScoutFlightRecord;
+    flightId?: unknown;
+    invocationId?: unknown;
+    targetAgentId?: unknown;
+    bindingRef?: unknown;
+    sessionAlias?: unknown;
+    conversation?: { id?: unknown };
+    message?: { id?: unknown; conversationId?: unknown };
+    workItem?: { id?: unknown };
+    workPageUnavailable?: unknown;
+  };
+  const flight = result.flight && typeof result.flight === "object" ? result.flight : undefined;
+  const flightId = nonEmptyString(flight?.id) ?? nonEmptyString(result.flightId);
+  const invocationId = nonEmptyString(flight?.invocationId) ?? nonEmptyString(result.invocationId);
+  const messageId = nonEmptyString(result.message?.id);
+  const conversationId = nonEmptyString(result.conversation?.id) ?? nonEmptyString(result.message?.conversationId);
+  const targetAgentId = nonEmptyString(flight?.targetAgentId) ?? nonEmptyString(result.targetAgentId);
+  const workId = nonEmptyString(result.workItem?.id);
+  const bindingRef = nonEmptyString(result.bindingRef);
+  const sessionAlias = nonEmptyString(result.sessionAlias);
+  const sessionId = typeof flight?.metadata?.targetSessionId === "string"
+    ? nonEmptyString(flight.metadata.targetSessionId)
+    : undefined;
+
+  if (result.accepted !== true && !flightId && !invocationId && !messageId) {
+    return null;
+  }
+
+  const state = receiptStateFromFlight(flight);
+  const ids: ScoutAskReceipt["ids"] = {
+    ...(targetAgentId ? { targetAgentId } : {}),
+    ...(sessionId ? { sessionId } : {}),
+    ...(invocationId ? { invocationId } : {}),
+    ...(flightId ? { flightId } : {}),
+    ...(conversationId ? { conversationId } : {}),
+    ...(messageId ? { messageId } : {}),
+    ...(workId ? { workId } : {}),
+    ...(bindingRef ? { bindingRef } : {}),
+    ...(sessionAlias ? { sessionAlias } : {}),
+  };
+
+  return {
+    receipt: {
+      ok: state !== "failed",
+      state,
+      ...(result.accepted === true ? { recording: "recorded" as const } : {}),
+      ...(result.workPageUnavailable === true ? { workPageUnavailable: true } : {}),
+      ids,
+    },
+    ...(flightId ? { flightId } : {}),
+    ...(invocationId ? { invocationId } : {}),
+    ...(messageId ? { messageId } : {}),
+    ...(conversationId ? { conversationId } : {}),
+    ...(targetAgentId ? { targetAgentId } : {}),
+  };
+}
+
+export async function lookupScoutAskRequestReceipt(
+  baseUrl: string,
+  input: {
+    readonly requestId: string;
+    readonly requesterId: string;
+    readonly operation?: ScoutRequestReceiptOperation;
+    readonly signal?: AbortSignal;
+  },
+): Promise<ScoutRequestReceiptLookupResult> {
+  const requestId = input.requestId.trim();
+  const requesterId = input.requesterId.trim();
+  if (!requestId || !requesterId) {
+    return { state: "absent" };
+  }
+  const operation = input.operation ?? "deliver";
+  const path = `/v1/request-receipts/${encodeURIComponent(requestId)}`
+    + `?requesterId=${encodeURIComponent(requesterId)}`
+    + `&operation=${encodeURIComponent(operation)}`;
+  try {
+    const payload = await requestScoutBrokerJson<{ receipt?: RawBrokerRequestReceipt | null }>(
+      baseUrl,
+      path,
+      { signal: input.signal ?? AbortSignal.timeout(5_000) },
+    );
+    const record = payload?.receipt;
+    if (!record || typeof record !== "object") {
+      return { state: "absent" };
+    }
+    if (record.state === "done") {
+      const mapped = mapDeliveryResultToAskReceipt(record.result);
+      if (mapped) {
+        return { state: "done", ...mapped };
+      }
+      return { state: "unknown" };
+    }
+    if (record.state === "unknown") {
+      return { state: "unknown" };
+    }
+    if (record.state === "failed" || record.state === "retryable") {
+      return {
+        state: record.state,
+        ...(nonEmptyString(record.failure?.message) ? { message: nonEmptyString(record.failure?.message) } : {}),
+        ...(nonEmptyString(record.failure?.code) ? { code: nonEmptyString(record.failure?.code) } : {}),
+      };
+    }
+    return { state: "absent" };
+  } catch (error) {
+    if (error instanceof ScoutBrokerHttpError && error.status === 404) {
+      return { state: "absent" };
+    }
+    return { state: "unreachable", error };
+  }
+}
+
+export async function recoverScoutAskRequestReceipt(
+  baseUrl: string,
+  input: {
+    readonly requestId: string;
+    readonly requesterId: string;
+    readonly signal?: AbortSignal;
+  },
+): Promise<ScoutAskReceipt | null> {
+  const lookup = await lookupScoutAskRequestReceipt(baseUrl, {
+    ...input,
+    operation: "deliver",
+  });
+  return lookup.state === "done" ? lookup.receipt : null;
+}

@@ -5,8 +5,11 @@
 import {
   normalizeScoutRuntimeModel,
   parseScoutComposerRouteTarget,
+  type ExecutionMode,
+  type SandboxRequest,
   type ScoutFallbackRunRecord,
   type ScoutFallbackRunReport,
+  type SessionPlacement,
 } from "@openscout/protocol";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
@@ -14,7 +17,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
-import { nativeSessionUuid } from "./ask-types.ts";
+import { nativeSessionUuid, type ScoutAskWorkspace } from "./ask-types.ts";
 import {
   formatBrokerErrorShortReason,
   formatTargetHarnessError,
@@ -66,6 +69,12 @@ export interface DirectHarnessFallbackEligibilityInput {
   readonly runtimeProfile?: string;
   readonly projectPath?: string;
   readonly currentDirectory?: string;
+  readonly placement?: SessionPlacement;
+  readonly executionMode?: ExecutionMode;
+  readonly workload?: string;
+  readonly sandbox?: SandboxRequest;
+  readonly workspace?: ScoutAskWorkspace;
+  readonly outcomeUncertain?: boolean;
 }
 
 export interface DirectHarnessFallbackPlan {
@@ -260,6 +269,38 @@ function resolveLocalAskTarget(input: DirectHarnessFallbackEligibilityInput) {
   return { target, rawDir };
 }
 
+function requestsSandboxIsolation(sandbox: SandboxRequest | undefined): boolean {
+  if (!sandbox) return false;
+  const profile = sandbox.profile?.trim().toLowerCase();
+  if (profile === "none" && sandbox.require === undefined) return false;
+  return true;
+}
+
+function hasUnenforceableDirectFallbackConstraints(
+  input: DirectHarnessFallbackEligibilityInput,
+): boolean {
+  if (input.executionMode === "workload") return true;
+  if (Boolean(input.workload?.trim())) return true;
+  if (requestsSandboxIsolation(input.sandbox)) return true;
+  if (input.placement !== undefined && input.placement !== "background") return true;
+  if (input.workspace === "new_worktree") return true;
+  return false;
+}
+
+function isUncertainReceiptError(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const { code, message, body, cause } = error as {
+    code?: unknown;
+    message?: unknown;
+    body?: unknown;
+    cause?: unknown;
+  };
+  if (typeof code === "string" && /request_outcome_unknown/i.test(code)) return true;
+  if (typeof message === "string" && /request_outcome_unknown/i.test(message)) return true;
+  if (typeof body === "string" && /request_outcome_unknown/i.test(body)) return true;
+  return cause !== error && isUncertainReceiptError(cause);
+}
+
 /**
  * Broad "always solve the user's problem" eligibility gate with strict
  * fail-closed security & input guards:
@@ -268,6 +309,11 @@ function resolveLocalAskTarget(input: DirectHarnessFallbackEligibilityInput) {
  *   `permission_denied`, `trust_required`, `symlink`, `sandbox_violation`, etc.)
  * - BLOCKS on caller-input errors (400/404/409/422, bad flags, invalid `promptFile`)
  * - BLOCKS on target-harness errors (`errorOrigin === "target_harness"`)
+ * - BLOCKS on uncertain receipt outcomes (`outcomeUncertain` or `request_outcome_unknown`)
+ *   so an already-accepted runtime ask is never duplicated by a fresh direct launch
+ * - BLOCKS when execution constraints cannot be honored by a fresh local CLI
+ *   (`sandbox`, `workload`, `executionMode: "workload"`, non-background `placement`,
+ *   or `workspace: "new_worktree"`)
  * - BLOCKS on `--no-direct-fallback` / `OPENSCOUT_NO_DIRECT_FALLBACK=1`,
  *   remote `--on <host>`, exact sessions, FYI, cancel, operator, channel, ref, continue, or
  *   explicit completion asks
@@ -279,6 +325,8 @@ export function resolveDirectHarnessFallbackPlan(
   input: DirectHarnessFallbackEligibilityInput,
 ): DirectHarnessFallbackPlan | null {
   if (isDirectFallbackDisabled(input.noDirectFallback, input.env)) return null;
+  if (input.outcomeUncertain === true || isUncertainReceiptError(input.error)) return null;
+  if (hasUnenforceableDirectFallbackConstraints(input)) return null;
   const local = resolveLocalAskTarget(input);
   if (!local) return null;
   const { target, rawDir } = local;

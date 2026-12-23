@@ -16,6 +16,7 @@ import {
 } from "../options.ts";
 import { readTaskCallbackFile, resolvePromptBody } from "../input-file.ts";
 import { askRuntimeWithRetry, type AskRuntimeRetryOptions } from "../../lib/core/broker/ask-runtime-retry.ts";
+import { recoverScoutAskRequestReceipt } from "../../lib/core/broker/request-receipt.ts";
 import {
   executeDirectHarnessFallback,
   canRetryLocalAsk,
@@ -213,17 +214,18 @@ export async function loadInitialScoutAskFlight(
   brokerUrl: string,
   flightId: string,
   timeoutMs = DEFAULT_ASK_DISPATCH_SETTLE_MS,
+  loadFlight: typeof loadScoutFlight = loadScoutFlight,
 ): Promise<ScoutFlightRecord | null> {
   const deadline = Date.now() + timeoutMs;
   let latest: ScoutFlightRecord | null = null;
   while (Date.now() < deadline) {
-    latest = await loadScoutFlight(brokerUrl, flightId);
+    latest = await loadFlight(brokerUrl, flightId);
     if (!latest || isSettledInitialDispatchFlight(latest)) {
       return latest;
     }
     await new Promise((resolve) => setTimeout(resolve, 250));
   }
-  return latest ?? await loadScoutFlight(brokerUrl, flightId);
+  return latest ?? await loadFlight(brokerUrl, flightId);
 }
 
 function renderBindingRef(bindingRef?: string | null): string | null {
@@ -399,6 +401,7 @@ export async function runAskWithOptions(
     directFallbackRunner?: DirectHarnessRunner;
     runtimeRetry?: AskRuntimeRetryOptions;
     reportFallbackRun?: FallbackRunReporter;
+    reconcileRequestReceipt?: (requestId: string, requesterId: string) => Promise<ScoutAskReceipt | null>;
   } = {},
 ): Promise<void> {
   const options = await resolveCrewRoleForAskOptions(
@@ -511,7 +514,7 @@ export async function runAskWithOptions(
       : { to: to ?? "" };
   context.stderr(`request ${requestId} (reuse with --request-id after an uncertain receipt)`);
   const callerSessionId = claimedSessionId(context.env);
-  const askContextFor = (error: unknown) => ({
+  const askContextFor = (error: unknown, outcomeUncertain = false) => ({
     error,
     to,
     host: options.onHost,
@@ -526,6 +529,11 @@ export async function runAskWithOptions(
     runtimeProfile: options.runtimeProfile,
     projectPath: options.projectPath,
     currentDirectory,
+    placement: options.placement,
+    executionMode: options.executionMode,
+    workload: options.workload,
+    sandbox: options.sandbox,
+    outcomeUncertain,
   });
   const askCommand: ScoutAskCommand = {
     requestId,
@@ -566,15 +574,29 @@ export async function runAskWithOptions(
       ...(options.aliasHost ? { nodeId: options.aliasHost } : {}),
     } : undefined,
   };
-  const { receipt: rawReceipt, failure: askFailure, trigger: brokerFallbackTrigger } = await askRuntimeWithRetry({
+  const reconcileReceipt = deps.reconcileRequestReceipt
+    ? () => deps.reconcileRequestReceipt!(requestId, senderId)
+    : deps.askHandler
+      ? undefined
+      : () => recoverScoutAskRequestReceipt(deps.brokerUrl ?? resolveScoutBrokerUrl(), {
+          requestId,
+          requesterId: senderId,
+        });
+  const {
+    receipt: rawReceipt,
+    failure: askFailure,
+    trigger: brokerFallbackTrigger,
+    outcomeUncertain,
+  } = await askRuntimeWithRetry({
     ask: () => askHandler(askCommand),
     baseUrl: () => deps.brokerUrl ?? resolveScoutBrokerUrl(),
     canRetry: (error) => canRetryLocalAsk(askContextFor(error)),
+    reconcileReceipt,
     retry: deps.runtimeRetry,
     onRetry: () => context.stderr("runtime did not answer; retrying the same request"),
   });
   if (brokerFallbackTrigger) {
-    const fallbackPlan = resolveDirectHarnessFallbackPlan(askContextFor(brokerFallbackTrigger));
+    const fallbackPlan = resolveDirectHarnessFallbackPlan(askContextFor(brokerFallbackTrigger, outcomeUncertain));
     if (fallbackPlan) {
       const fallback = await executeDirectHarnessFallback({
         plan: fallbackPlan,
@@ -598,6 +620,13 @@ export async function runAskWithOptions(
       return;
     }
     if (askFailure) {
+      if (outcomeUncertain) {
+        const detail = askFailure instanceof Error ? askFailure.message : String(askFailure);
+        throw new Error(
+          `Ask outcome is uncertain for requestId ${requestId} after transport disconnect; do not launch a duplicate ask — retry with --request-id ${requestId} or run \`scout wait ${requestId}\` once the runtime is back. (${detail})`,
+          { cause: askFailure },
+        );
+      }
       throw askFailure;
     }
   }
@@ -632,9 +661,13 @@ export async function runAskWithOptions(
   if (replyMode !== "inline") {
     // Notify returns the canonical durable receipt. Native startup and its
     // first status transition are observed through the returned handle.
-    const flight = replyMode !== "notify" && receipt.ids.flightId
-      ? await loadInitialScoutAskFlight(resolveScoutBrokerUrl(), receipt.ids.flightId)
-        .catch(() => null)
+    const flight = replyMode !== "notify" && receipt.ids.flightId && (deps.loadFlight || deps.brokerUrl || !deps.askHandler)
+      ? await loadInitialScoutAskFlight(
+          deps.brokerUrl ?? resolveScoutBrokerUrl(),
+          receipt.ids.flightId,
+          DEFAULT_ASK_DISPATCH_SETTLE_MS,
+          deps.loadFlight,
+        ).catch(() => null)
       : null;
     context.output.writeValue(
       {
