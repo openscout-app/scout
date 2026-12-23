@@ -161,6 +161,58 @@ export type ComputerTargetSelector = {
   pid?: number;
 };
 
+export const COMPUTER_RECORDING_CODECS = ["h264", "hevc", "prores"] as const;
+export type ComputerRecordingCodec = (typeof COMPUTER_RECORDING_CODECS)[number];
+
+export const COMPUTER_RECORDING_FPS = [24, 25, 30, 50, 60] as const;
+export type ComputerRecordingFps = (typeof COMPUTER_RECORDING_FPS)[number];
+
+export const COMPUTER_RECORDING_FIDELITIES = ["compact", "balanced", "studio", "master"] as const;
+export type ComputerRecordingFidelity = (typeof COMPUTER_RECORDING_FIDELITIES)[number];
+
+export type ComputerRecordingFidelityPreset = {
+  readonly codec: ComputerRecordingCodec;
+  readonly fps: ComputerRecordingFps;
+  readonly width: number;
+  readonly height: number;
+  readonly label: string;
+};
+
+/**
+ * Memory-aware recording presets for the off-screen Agent Screen.
+ * Explicit `codec`, `fps`, `width`, or `height` passed by a caller overrides the preset field.
+ */
+export const COMPUTER_RECORDING_FIDELITY_PRESETS: Readonly<Record<ComputerRecordingFidelity, ComputerRecordingFidelityPreset>> = Object.freeze({
+  compact: { codec: "hevc", fps: 24, width: 1024, height: 640, label: "Compact (memory-aware)" },
+  balanced: { codec: "hevc", fps: 30, width: 1440, height: 900, label: "Balanced" },
+  studio: { codec: "h264", fps: 60, width: 1440, height: 900, label: "Studio" },
+  master: { codec: "prores", fps: 60, width: 1440, height: 900, label: "Master" },
+});
+
+export type ComputerRecordingOptions = {
+  fidelity?: ComputerRecordingFidelity;
+  codec?: ComputerRecordingCodec;
+  fps?: ComputerRecordingFps;
+};
+
+export function resolveComputerRecordingOptions(
+  opts: ComputerRecordingOptions & { width?: number; height?: number },
+  includeSize: boolean,
+): { codec?: ComputerRecordingCodec; fps?: ComputerRecordingFps; width?: number; height?: number } {
+  const preset = opts.fidelity ? COMPUTER_RECORDING_FIDELITY_PRESETS[opts.fidelity] : undefined;
+  const codec = opts.codec ?? preset?.codec;
+  const fps = opts.fps ?? preset?.fps;
+  const hasExplicitSize = opts.width !== undefined || opts.height !== undefined;
+  const width = hasExplicitSize ? opts.width : includeSize ? preset?.width : undefined;
+  const height = hasExplicitSize ? opts.height : includeSize ? preset?.height : undefined;
+  return {
+    ...(codec !== undefined ? { codec } : {}),
+    ...(fps !== undefined ? { fps } : {}),
+    ...(width !== undefined ? { width } : {}),
+    ...(height !== undefined ? { height } : {}),
+  };
+}
+
 /** How layer open names apps. `pid`, `windowId` and `windowTitle` are refused: an app is named by bundle id and all its open windows move. */
 export type ComputerLayerOpenOptions = {
   bundleId?: string;
@@ -333,14 +385,14 @@ export interface ScoutComputerClient {
    * Opens the lease's own agent screen. `apps` (or `bundleId`) names up to four apps whose open windows
    * move there; they go back when the run ends. Each must be named on the lease.
    */
-  layerOpen(options?: ComputerLayerOpenOptions & ComputerLayerRef & { apps?: string[]; profile?: string; sharing?: ComputerScreenSharing; record?: boolean }): Promise<ComputerReceipt>;
+  layerOpen(options?: ComputerLayerOpenOptions & ComputerLayerRef & ComputerRecordingOptions & { apps?: string[]; profile?: string; sharing?: ComputerScreenSharing; record?: boolean }): Promise<ComputerReceipt>;
   /**
    * Starts or stops recording the lease's agent screen. Start answers with the
    * path the movie is written to; stop waits for the movie to be finished and
    * answers with its path, copied to `out` when given. The lease is kept alive
    * while the recording runs.
    */
-  layerRecord(options: { action: "start" | "stop"; out?: string } & ComputerLayerRef): Promise<ComputerReceipt>;
+  layerRecord(options: { action: "start" | "stop"; out?: string } & ComputerRecordingOptions & ComputerLayerRef): Promise<ComputerReceipt>;
   /** The lease this process would use for a call without a leaseId, or null. */
   currentLease?(): ComputerLeaseInfo | null;
   /**
@@ -1353,7 +1405,7 @@ export function createScoutComputerClient(options: ScoutComputerOptions = {}): S
       return underLease("layer_share", SHARED_SCREEN_METHOD, "/screen/share", gate.leaseId, { sharing: opts.sharing, ...(screenId ? { screenId } : {}) });
     },
 
-    async layerOpen(opts: ComputerLayerOpenOptions & ComputerLayerRef & { apps?: string[]; profile?: string; sharing?: ComputerScreenSharing; record?: boolean } = {}): Promise<ComputerReceipt> {
+    async layerOpen(opts: ComputerLayerOpenOptions & ComputerLayerRef & ComputerRecordingOptions & { apps?: string[]; profile?: string; sharing?: ComputerScreenSharing; record?: boolean } = {}): Promise<ComputerReceipt> {
       rememberDriveToken(opts);
       const gate = await leaseGate("layer_open", opts.leaseId);
       if (gate.use === "refuse") return gate.receipt;
@@ -1377,14 +1429,23 @@ export function createScoutComputerClient(options: ScoutComputerOptions = {}): S
         return incomplete("layer_open", gate.leaseId, "pass width and height together, or neither.");
       }
       // The named apps' open windows move to the agent's own screen and go back when the run ends.
+      const hasRecordingFormat = opts.fidelity !== undefined || opts.codec !== undefined || opts.fps !== undefined;
+      if (hasRecordingFormat && !opts.record) {
+        return incomplete("layer_open", gate.leaseId, "fidelity, codec, and fps on layer open require record: true.");
+      }
+      const resolvedRecording = opts.record
+        ? resolveComputerRecordingOptions(opts, true)
+        : resolveComputerRecordingOptions({ width: opts.width, height: opts.height }, false);
       const receipt = await underLease("layer_open", "screen.open", "/screen/open", gate.leaseId, {
-        ...(opts.width !== undefined ? { width: opts.width, height: opts.height } : {}),
+        ...(resolvedRecording.width !== undefined ? { width: resolvedRecording.width, height: resolvedRecording.height } : {}),
         ...(opts.pip !== undefined ? { pip: opts.pip } : {}),
         ...(apps.length ? { apps } : {}),
         // Scout's own browser moves alone: the agent takes only this process of its app.
         ...(browser.target ? { pids: [browser.target.pid] } : {}),
         ...(opts.sharing !== undefined ? { sharing: opts.sharing } : {}),
         ...(opts.record ? { record: true } : {}),
+        ...(opts.record && resolvedRecording.codec !== undefined ? { codec: resolvedRecording.codec } : {}),
+        ...(opts.record && resolvedRecording.fps !== undefined ? { fps: resolvedRecording.fps } : {}),
       });
       const screenId = receipt.ok ? (receipt.data as { screenId?: unknown }).screenId : undefined;
       if (typeof screenId === "string" && screenId) runtimeScreens.set(gate.leaseId, screenId);
@@ -1458,7 +1519,12 @@ export function createScoutComputerClient(options: ScoutComputerOptions = {}): S
       const screenId = opts.screenId?.trim() || runtimeScreens.get(gate.leaseId);
       const clock = leaseClocks.get(gate.leaseId);
       if (opts.action === "start") {
-        const receipt = await underLease(action, "screen.record.start", "/screen/record/start", gate.leaseId, screenId ? { screenId } : {});
+        const resolvedRecording = resolveComputerRecordingOptions(opts, false);
+        const receipt = await underLease(action, "screen.record.start", "/screen/record/start", gate.leaseId, {
+          ...(screenId ? { screenId } : {}),
+          ...(resolvedRecording.codec !== undefined ? { codec: resolvedRecording.codec } : {}),
+          ...(resolvedRecording.fps !== undefined ? { fps: resolvedRecording.fps } : {}),
+        });
         if (receipt.ok) {
           const path = recordingPath(receipt.data, "path", "recording", "outputPath");
           if (clock) clock.recording = { ...(path ? { path } : {}), ...(screenId ? { screenId } : {}), startedAt: now() };
