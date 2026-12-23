@@ -5,7 +5,7 @@ import type { ObservedSessionRadarRow } from "@openscout/protocol";
 import { resolveScoutBrokerUrl } from "../../lib/core/broker/url.ts";
 import type { ScoutCommandContext } from "../context.ts";
 import { ScoutCliError } from "../errors.ts";
-import { readObservedSessionRadar } from "../runtime-read.ts";
+import { readObservedSessionRadar } from "../../lib/core/runtime-read.ts";
 
 export const ROUTE_HELP = `scout where — advisory local topic routing (does not dispatch or report live status)
 

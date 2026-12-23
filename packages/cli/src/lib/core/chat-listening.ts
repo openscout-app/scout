@@ -1,12 +1,15 @@
-import type { ScoutCommandContext } from "../context.ts";
-
 // Mirrors OPENSCOUT_PORTS.roomListening in @openscout/runtime/local-config so
 // standalone `dist/chat.mjs` stays free of runtime config/instance modules.
 const DEFAULT_ROOM_LISTENING_PORT = 43112;
 
 /** One request, no poll/watch loop and no service bootstrap. Explicit --agent
  * selects a durable identity; cwd and harness session never choose custody. */
-export async function chatListeningRequest(context: Pick<ScoutCommandContext, "env">, command: string, body: Record<string, unknown>, fetcher: typeof fetch = fetch) {
+export async function chatListeningRequest(
+  context: { env: NodeJS.ProcessEnv },
+  command: string,
+  body: Record<string, unknown>,
+  fetcher: typeof fetch = fetch,
+) {
   let origin: URL;
   try { origin = new URL(context.env.OPENSCOUT_LISTENING_URL || `http://127.0.0.1:${context.env.OPENSCOUT_LISTENING_PORT ?? DEFAULT_ROOM_LISTENING_PORT}`); }
   catch { throw new Error("Chat listening requires a valid local listening service URL."); }

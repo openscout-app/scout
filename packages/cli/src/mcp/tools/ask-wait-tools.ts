@@ -55,7 +55,9 @@ import {
   SCOUT_RESERVED_RUNTIME_PROFILE_IDS,
 } from "@openscout/protocol";
 import { requestScoutBrokerJson } from "@openscout/runtime/client";
-import { readTaskImage, prepareDecision, readDecisionFile, readTaskCallbackFile, resolveMcpPromptBody } from "../cli-adapters.ts";
+import { prepareDecision, readDecisionFile } from "../../lib/core/decision-file.ts";
+import { readTaskCallbackFile, resolveMcpPromptBody } from "../../lib/core/input-file.ts";
+import { readTaskImage } from "../../lib/core/task-image.ts";
 import {
   BrokerTransientError,
   classifyAskReceiptErrorOrigin,

@@ -6,7 +6,7 @@ import {
   SCOUT_MCP_LOCAL_DEFAULT_TOOLS,
   SCOUT_MCP_LOCAL_LEAN_TOOLS,
 } from "@openscout/protocol";
-import { ScoutCliError } from "../cli/errors.ts";
+import { ScoutCliError } from "../lib/shared/errors.ts";
 
 /**
  * Canonical read-only metadata grant keys for `query` (and zero-arg brief).

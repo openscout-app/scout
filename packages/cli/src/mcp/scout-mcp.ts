@@ -7,7 +7,7 @@ import { resolveBrokerSocketPathForBaseUrl } from "@openscout/runtime/daemon";
 import { DEFINED_OPERATIONS } from "@openscout/runtime/operations";
 import { createScoutComputerClient, createScoutWindowManager } from "@openscout/runtime";
 
-import { chatListeningRequest } from "./cli-adapters.ts";
+import { chatListeningRequest } from "../lib/core/chat-listening.ts";
 import { cancelScoutFlight, readScoutBoard, resolveScoutBrokerUrl } from "../lib/core/broker/service.ts";
 import { routeContextDependencies } from "../lib/core/mesh/route-context.ts";
 import { MCP_FEEDBACK_GUIDE } from "../lib/shared/issue-feedback.ts";

@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { readCliInputFile, readTaskCallbackFile } from "./input-file.ts";
+import { readCliInputFile, readTaskCallbackFile } from "../lib/core/input-file.ts";
 
 const tempDirs = new Set<string>();
 

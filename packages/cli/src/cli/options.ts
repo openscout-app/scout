@@ -1,8 +1,10 @@
 import { renderScoutCommand } from "./removed-verbs.ts";
 import { parseTaskSubject, validateTaskAsk, type ObservedSessionWatchCondition, type ScoutTaskAsk } from "@openscout/protocol";
 import { parseSetupCommandOptions as parseLifecycleSetupOptions } from "../../bin/lifecycle-preflight.mjs";
-import { homedir } from "node:os";
+import { parseRadarSinceSeconds, resolveRadarProjectFilter } from "../lib/core/radar-filters.ts";
 import { resolve } from "node:path";
+
+export { parseRadarSinceSeconds, resolveRadarProjectFilter };
 
 import {
   epochMs,
@@ -1620,48 +1622,6 @@ export type ScoutPeekCommandOptions = ContextRootOptions & ScoutInterpretOptions
 };
 
 const WATCH_CONDITION_VALUES: readonly ObservedSessionWatchCondition[] = ["idle", "changed", "blocked"];
-
-export function resolveRadarProjectFilter(rawValue: string, currentDirectory: string, homeDir = homedir()): string {
-  const trimmed = rawValue.trim();
-  if (!trimmed) {
-    missingFlagValue("--project");
-  }
-  if (trimmed === "~") {
-    return resolve(homeDir);
-  }
-  if (trimmed.startsWith("~/")) {
-    return resolve(homeDir, trimmed.slice(2));
-  }
-  if (
-    trimmed === "."
-    || trimmed === ".."
-    || trimmed.startsWith("./")
-    || trimmed.startsWith("../")
-    || trimmed.startsWith("/")
-  ) {
-    return resolve(currentDirectory, trimmed);
-  }
-  return trimmed;
-}
-
-const RADAR_SINCE_DURATION_RE = /^(\d+(?:\.\d+)?)(s|m|h|d)$/i;
-const RADAR_MAX_AGE_SECONDS_CAP = 365 * 86_400;
-
-export function parseRadarSinceSeconds(rawValue: string): number {
-  const trimmed = rawValue.trim();
-  const match = RADAR_SINCE_DURATION_RE.exec(trimmed);
-  if (!match) {
-    throw new ScoutCliError(`invalid --since duration: ${rawValue} (expected e.g. 30m, 2h, 24h, 7d)`);
-  }
-  const amount = Number(match[1]);
-  const unit = match[2]!.toLowerCase();
-  const multiplier = unit === "s" ? 1 : unit === "m" ? 60 : unit === "h" ? 3_600 : 86_400;
-  const seconds = Math.round(amount * multiplier);
-  if (!Number.isFinite(seconds) || seconds < 1 || seconds > RADAR_MAX_AGE_SECONDS_CAP) {
-    throw new ScoutCliError(`invalid --since duration: ${rawValue} (must be between 1s and 365d)`);
-  }
-  return seconds;
-}
 
 export function parseRadarCommandOptions(
   args: string[],

@@ -14,7 +14,7 @@ import {
   parseAskCommandOptions,
   type ScoutAskCommandOptions,
 } from "../options.ts";
-import { readTaskCallbackFile, resolvePromptBody } from "../input-file.ts";
+import { readTaskCallbackFile, resolvePromptBody } from "../../lib/core/input-file.ts";
 import { askRuntimeWithRetry, type AskRuntimeRetryOptions } from "../../lib/core/broker/ask-runtime-retry.ts";
 import {
   recoverScoutAskRequestReceipt,
@@ -468,7 +468,7 @@ export async function runAskWithOptions(
   }
   const body = appendContextSpliceToBody(rawBody, contextSplice);
   const callback = options.callbackFile ? await readTaskCallbackFile(options.callbackFile) : undefined;
-  const decision = options.decisionFile ? await (await import("../decision-file.ts")).readDecisionFile(options.decisionFile) : undefined;
+  const decision = options.decisionFile ? await (await import("../../lib/core/decision-file.ts")).readDecisionFile(options.decisionFile) : undefined;
   const to = options.targetLabel;
   const replyMode = options.replyMode ?? "notify";
   const requestId = options.requestId ?? `ask-${randomUUID()}`;
@@ -543,7 +543,7 @@ export async function runAskWithOptions(
     requestId,
     task: { ...(options.task ?? { version: 1 }), ...(callback ? { callback } : {}), ...(decision ? { decision: decision.decision } : {}) },
     ...(decision?.images.length ? { decisionImages: decision.images } : {}),
-    ...(options.image ? { image: await (await import("../task-image.ts")).readTaskImage(options.image) } : {}),
+    ...(options.image ? { image: await (await import("../../lib/core/task-image.ts")).readTaskImage(options.image) } : {}),
     completion: options.completion,
     relation: options.relation,
     senderId,

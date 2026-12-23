@@ -10,7 +10,9 @@ import { SCOUT_RADAR_TOOL_META } from "../mcp-apps.ts";
 import { resolve } from "node:path";
 import { OBSERVED_SESSION_BRIEF_SCHEMA, OBSERVED_SESSION_FLEET_RADAR_SCHEMA, OBSERVED_SESSION_RADAR_SCHEMA } from "@openscout/protocol";
 import * as z from "zod/v4";
-import { readObservedSessionBrief, readObservedSessionFleetRadar, readObservedSessionRadar, renderObservedSessionFleetRadar, renderObservedSessionBrief, parseRadarSinceSeconds, resolveRadarProjectFilter } from "../cli-adapters.ts";
+import { renderObservedSessionFleetRadar, renderObservedSessionBrief } from "../cli-adapters.ts";
+import { parseRadarSinceSeconds, resolveRadarProjectFilter } from "../../lib/core/radar-filters.ts";
+import { readObservedSessionBrief, readObservedSessionFleetRadar, readObservedSessionRadar } from "../../lib/core/runtime-read.ts";
 import { renderSessionRadarText } from "../radar-text.ts";
 
 export function registerExternalSessionTools(ctx: McpServerContext): void {

@@ -16,7 +16,7 @@ import {
   buildObservedSessionBriefQuery,
   readObservedSessionBrief,
   readObservedSessionRadar,
-} from "../runtime-read.ts";
+} from "../../lib/core/runtime-read.ts";
 import { renderObservedSessionBrief, runPeekCommand, waitForTailStreamActivity } from "./peek.ts";
 import { renderObservedSessionFleetRadar, renderObservedSessionRadar, runRadarCommand } from "./radar.ts";
 
