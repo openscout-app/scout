@@ -65,7 +65,7 @@ A small set of constraints shape every design decision.
 
 **Local-first, not cloud-first.** The runtime, agent registry, and Scout-owned state live on your machine. Nothing phones home by default. Local files and databases are the source of truth, not a hosted API. The privileged web server is loopback-only by default; a non-loopback bind must be explicitly enabled with `OPENSCOUT_WEB_ALLOW_LAN=1`. Privileged HTTP and WebSocket routes require the per-process web credential in addition to host, origin, and socket-peer checks. Set `OPENSCOUT_WEB_AUTH_TOKEN` when an authenticated LAN client or reverse proxy needs a stable secret; otherwise the server generates an ephemeral credential and issues its HttpOnly session cookie only to direct loopback browser bootstrap requests. Trusted mDNS names and origins are defense-in-depth, never authorization credentials.
 
-**High-trust local environment, not hardened enterprise perimeter.** Scout assumes trusted local users, trusted local agents, and explicit pairing/mesh choices; it is not yet a multi-tenant, compliance-ready system.
+**Single-tenant by construction, with optional isolation.** Scout runs on hosts you control with explicit pairing/mesh choices, cryptographic operator attribution, and optional `apple-container` microVM or OCI sandboxes, a zero-secret egress sidecar, and per-agent Workload Authorization Grants (`sandboxes-and-workload-identity.md`).
 
 **Observe, don't absorb.** Harnesses own their primary transcripts and logs. Scout observes them through adapters and tail views, then stores links, metadata, and Scout-owned coordination records without importing external turns wholesale. This boundary is central enough to have its own section below; see [The Data Model](#the-data-model).
 

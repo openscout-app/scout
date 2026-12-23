@@ -6,8 +6,8 @@ import {writeSync,closeSync,fstatSync,mkdirSync,mkdtempSync,rmSync} from "node:f
 import {join} from "node:path";
 import {tmpdir} from "node:os";
 import {pathToFileURL} from "node:url";
-import {executeScoutExtensionContext} from "../../packages/cli/src/cli/extension-context-executor.ts";
-import {checkReclaimedDescriptors,type WitnessEvent} from "../../packages/cli/src/cli/extension-descriptor-witness.ts";
+import {executeScoutExtensionContext} from "../../packages/cli/src/cli/extensions/extension-context-executor.ts";
+import {checkReclaimedDescriptors,type WitnessEvent} from "../../packages/cli/src/cli/extensions/extension-descriptor-witness.ts";
 import {prefillForWriteAbort} from "./pressure.ts";
 import {flags,clearCloseOnExecForNegativeControl} from "./pair.ts";
 import type {allocateExtensionChannel} from "../../packages/runtime/src/extension-channel-host.ts";

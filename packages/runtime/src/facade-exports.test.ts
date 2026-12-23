@@ -16,6 +16,7 @@ const facadeSources = {
   daemon: [
     "broker-process-manager", "local-edge", "host-attention", "pairing-supervisor",
     "pairing-local-socket", "inherited-descriptors", "broker-core-service", "repo-watch",
+    "./systemd-user-service.js",
   ],
   config: [
     "support-paths", "scout-home", "home-migrate", "local-config", "user-config", "user-config-fields",
@@ -26,13 +27,14 @@ const facadeSources = {
     "harness-catalog", "harness-topology", "harness-model-preferences", "local-agents",
     "local-agent-harnesses", "control-plane-agents", "scoutbot-role", "agent-workspace", "agent-workspace-retirement",
     "./agent-workspace-gc.js", "live-terminal-session", "terminal-environment", "in-place", "tail", "pi-rpc",
-    "claude-stream-json", "claude-statusline", "./prompt.js", "tool-resolution", "broker-runtime-profiles",
+    "claude-stream-json", "claude-statusline", "./harness-hooks.js", "./lifecycle/install.js", "./prompt.js", "tool-resolution", "broker-runtime-profiles",
     "runtime-list-preferences",
   ],
   mesh: [
     "mesh-dial-order", "mesh-node-state", "mesh-peer-filter", "mesh-join", "mesh/tailscale",
     "mesh/iroh-bridge", "mesh-bridge-config", "mesh/node-identity", "mesh/access",
     "mesh/peer-auth", "mesh/local-auth", "mesh/client-wire", "open-scout-network", "relay-transport",
+    "./mesh-bridge-extension.js", "./mesh-bridge-supervisor.js", "./mesh-rendezvous.js",
     "./post-quantum-policy.js",
   ],
   "pairing-security": [

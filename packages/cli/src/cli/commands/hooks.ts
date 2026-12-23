@@ -1,7 +1,13 @@
 import { requestScoutBrokerJson, ScoutBrokerHttpError } from "@openscout/runtime/client";
 import { resolveBrokerControlUrl } from "@openscout/runtime/config";
-import type { HarnessHookStatus, HarnessHookTarget, HarnessHooksResult, HarnessHooksSkipReason } from "../../../../runtime/src/harness-hooks.js";
-import type { LifecycleChange, LifecyclePointStatus } from "../../../../runtime/src/lifecycle/install.js";
+import type {
+  HarnessHookStatus,
+  HarnessHookTarget,
+  HarnessHooksResult,
+  HarnessHooksSkipReason,
+  LifecycleChange,
+  LifecyclePointStatus,
+} from "@openscout/runtime/harnesses";
 import type { ScoutCommandContext } from "../context.ts";
 import { ScoutCliError } from "../errors.ts";
 

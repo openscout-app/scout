@@ -1,3 +1,4 @@
+import { workEvidence, formatWorkEvidence } from "./work-evidence.ts";
 import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 
@@ -39,7 +40,9 @@ export const WORK_COMMAND_HELP = [
   "  scout work start [options] \"<brief>\"",
   "  scout work --spec <plan.json> [--dry-run] [--json]",
   "  scout work list [--swarm] [--mode <mode>] [--state <state>] [--json]",
-  "  scout work status <workId|runId> [--json]",
+  "  scout work status <workId|runId> [--base <ref> [--deployed <ref>]] [--json]",
+  "    With --base, check Scout-Work: <workId> commit trailers in the current repository.",
+  "    --deployed identifies the deployed revision you observed. Only Git ancestry is verified.",
   "  scout work wait <workId|runId> [--timeout <sec>] [--json]",
   "  scout work cancel <workId|runId> [--reason <text>] [--json]",
   "  scout work retry <workId> [--attempt <number>]",
@@ -176,6 +179,8 @@ export interface ParsedWorkRunsListCommand {
 
 export interface ParsedWorkRunStatusCommand {
   action: "work_status";
+  base?: string;
+  deployed?: string;
   id: string;
 }
 
@@ -710,7 +715,16 @@ export function parseWorkCommandArgs(args: string[]): ParsedWorkCommand | null {
   }
   if (group === "status" || group === "show" || group === "get") {
     const positional: string[] = [];
-    for (const arg of args.slice(1)) {
+    const refs: { base?: string; deployed?: string } = {};
+    for (let i = 1; i < args.length; i++) {
+      const arg = args[i]!;
+      if (arg === "--base" || arg === "--deployed") {
+        const key = arg === "--base" ? "base" : "deployed";
+        const ref = args[++i];
+        if (refs[key] || !ref?.trim() || ref.startsWith("-")) throw new ScoutCliError(`Expected one revision for ${arg}.`);
+        refs[key] = ref;
+        continue;
+      }
       if (arg === "--json") continue;
       if (arg.startsWith("-")) {
         throw new ScoutCliError(`Unknown flag for scout work ${group}: ${arg}\n\n${WORK_COMMAND_HELP}`);
@@ -720,7 +734,8 @@ export function parseWorkCommandArgs(args: string[]): ParsedWorkCommand | null {
     if (positional.length !== 1 || !positional[0]?.trim()) {
       throw new ScoutCliError(`scout work ${group} requires one <workId|runId>.\n\n${WORK_COMMAND_HELP}`);
     }
-    return { action: "work_status", id: positional[0].trim() };
+    if (refs.deployed && !refs.base) throw new ScoutCliError("--deployed requires --base");
+    return { action: "work_status", id: positional[0].trim(), ...refs };
   }
   if (group === "wait") {
     let id: string | undefined;
@@ -1183,9 +1198,15 @@ export async function runWorkCommand(context: ScoutCommandContext, args: string[
         `/v1/work/runs/${encodeURIComponent(parsed.id)}`,
         { socketPath, signal: AbortSignal.timeout(5_000) },
       );
+      if (parsed.base) {
+        const evidence = await workEvidence(context.cwd, detail.workId, parsed.base, parsed.deployed);
+        context.output.writeValue({ ...detail, evidence }, () => formatWorkRunDetail(detail) + "\n" + formatWorkEvidence(evidence));
+        return;
+      }
       context.output.writeValue(detail, () => formatWorkRunDetail(detail));
       return;
     } catch (error) {
+      if (parsed.base) throw error;
       // Fall back to sweep status when the user passed a sweep runId directly.
       const sweepDetail = await requestScoutBrokerJson<BrokerWorkSweepDetail>(
         brokerUrl,

@@ -937,6 +937,7 @@ describe("createSessionRadarRead and HTTP router mounts", () => {
       nodeId: "node-1",
       now: () => nowMs,
       readCache: () => cached,
+      readClaudeDelivery: async id => id === "work-1" ? { via: "claude-attach", state: "busy" } : undefined,
       readWorkspaceFootprint: async () => ({
         ...STUB_WORKSPACE,
         repoRoot: dir,
@@ -962,6 +963,7 @@ describe("createSessionRadarRead and HTTP router mounts", () => {
 
     const workRow = radar.sessions.find((s) => s.identity.nativeSessionId === "work-1")!;
     expect(workRow.activity.state).toBe("working");
+    expect(workRow.delivery).toEqual({ via: "claude-attach", state: "busy" });
     expect(workRow.goal).toBe("Wire all-hosts radar");
     expect(workRow.files).toEqual(["src/radar.ts", "src/other.ts"]);
     expect(workRow.parentSessionId).toBeUndefined();

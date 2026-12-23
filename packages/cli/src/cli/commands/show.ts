@@ -4,9 +4,10 @@ import { requestScoutBrokerJson, ScoutBrokerHttpError } from "@openscout/runtime
 import { resolveBrokerSocketPathForBaseUrl } from "@openscout/runtime/daemon";
 import type { ScoutCommandContext } from "../context.ts";
 import { ScoutCliError } from "../errors.ts";
-import { resolveScoutBrokerUrl, resolveScoutSenderId } from "../../lib/core/broker/service.ts";
+import { resolveScoutSenderId } from "../../lib/core/broker/sender.ts";
+import { resolveScoutBrokerUrl } from "../../lib/core/broker/url.ts";
 import { setShowVisibility } from "../../lib/core/broker/show-visibility.ts";
-import { resolveShowInputs } from "./show-brief.ts";
+import { resolveShowInputs } from "../../lib/core/show-brief.ts";
 
 type ShowResult = {
   error?: string;
@@ -20,10 +21,11 @@ const USAGE = [
   "       scout show --remove <show-id> [--dry-run]",
   "       scout show --restore <show-id> [--dry-run]",
   "Publish workspace files, architecture diagrams (*.arc.json), studies, or a brief folder to a clickable Scout Show URL. Never show secrets.",
-  "Remove a card and its attachments from Shows. The files and direct link still work.",
+  "Remove a card and its attachments from Artifacts. The files and direct link still work.",
   "",
   "Conventions:",
   "  - *.arc.json with nodeData.<id>.source.path enables live diff badges and click-to-slice code diffs.",
+  "  - *.openapi.yaml or *.openapi.json shows an API contract. Include only the endpoints you add or change.",
   "  - Paired <stem>-before.png / <stem>-after.png (or before.png / after.png) enable Before / After wipe.",
   "  - Untracked .openscout/view.json curates focus, tools, pin, hide, pairs, spots, and slices.",
   "  - Live agent guide: GET http://127.0.0.1:43120/show/agent.md (or /api/view/guide).",

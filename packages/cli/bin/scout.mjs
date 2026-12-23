@@ -177,7 +177,7 @@ async function main() {
     console.error(
       "Scout was asked to use the Bun runtime, but Bun was not found.\n" +
       "Install Bun: curl -fsSL https://bun.sh/install | bash\n" +
-      "Or unset OPENSCOUT_RUNTIME_HOST to allow the Node headless runtime when it is packaged.\n\n" + QUICK_LINKS,
+      "Or unset OPENSCOUT_RUNTIME_HOST to allow the Node headless onboarding CLI when dist/node/main.mjs is built.\n\n" + QUICK_LINKS,
     );
     process.exit(1);
   }
@@ -188,10 +188,9 @@ async function main() {
   }
 
   console.error(
-    "Scout could not find a runnable headless runtime.\n" +
-    "This package version still needs Bun for the full CLI because the Node headless entrypoint is not packaged yet.\n" +
-    "Install Bun: curl -fsSL https://bun.sh/install | bash\n" +
-    "Future @openscout/scout packages should run the headless broker through Node when Bun is unavailable.\n\n" + QUICK_LINKS,
+    "Scout could not find Bun or a built Node headless entrypoint (dist/node/main.mjs).\n" +
+    "Install Bun for the full CLI: curl -fsSL https://bun.sh/install | bash\n" +
+    "Or build/reinstall @openscout/scout so the Node headless onboarding commands (init, config, setup, doctor, runtimes, service status) are available.\n\n" + QUICK_LINKS,
   );
   process.exit(1);
 
@@ -312,14 +311,30 @@ function buildVersionInfo() {
   const manifestCommit = typeof manifest?.commit === "string" && manifest.commit.trim()
     ? manifest.commit.trim()
     : null;
+  const manifestBuiltAt = typeof manifest?.builtAt === "string" && manifest.builtAt.trim()
+    ? manifest.builtAt.trim()
+    : null;
+  const version = packageVersion ?? manifestVersion ?? "0.0.0";
   const commit = isCheckout ? (readGitHeadCommit(packageDir) ?? manifestCommit) : manifestCommit;
+  const build = manifest
+    ? {
+        version: manifestVersion,
+        commit: manifestCommit,
+        builtAt: manifestBuiltAt,
+        stale: isCheckout && (
+          (manifestVersion !== null && manifestVersion !== version)
+          || (manifestCommit !== null && commit !== null && manifestCommit !== commit)
+        ),
+      }
+    : undefined;
   return {
     ok: true,
     schema: "scout.version/v1",
-    version: packageVersion ?? manifestVersion ?? "0.0.0",
+    version,
     commit,
     source: isCheckout ? "checkout" : "package",
     executable: process.argv[1] ?? process.execPath,
+    ...(build ? { build } : {}),
   };
 }
 
@@ -385,10 +400,9 @@ function describeNodeEntrypointFailure(error) {
   const reason = error instanceof Error && error.message
     ? `\nNode entrypoint failure: ${error.message}`
     : "";
-  return "Scout could not start the Node headless entrypoint.\n" +
-    "The Node headless entrypoint is not packaged yet or is incomplete, so this package version still needs Bun for the full CLI.\n" +
-    "Install Bun: curl -fsSL https://bun.sh/install | bash\n" +
-    "Future @openscout/scout packages should run the headless broker through Node when Bun is unavailable." +
+  return "Scout could not start the Node headless entrypoint (dist/node/main.mjs).\n" +
+    "The Node headless bundle is missing or failed to load; install Bun for the full CLI, or rebuild/reinstall @openscout/scout.\n" +
+    "Install Bun: curl -fsSL https://bun.sh/install | bash" +
     reason + "\n\n" + QUICK_LINKS;
 }
 
@@ -411,8 +425,8 @@ Full CLI commands:
   scout ask
   scout reply
 
-This package can be installed with npm, but the full CLI currently needs Bun
-until the Node headless entrypoint is packaged. Install Bun with:
+This package includes a Node headless onboarding CLI (init, config, setup, doctor,
+runtimes, service status) when dist/node/main.mjs is built. Install Bun for the full CLI:
   curl -fsSL https://bun.sh/install | bash
 
 ${QUICK_LINKS}

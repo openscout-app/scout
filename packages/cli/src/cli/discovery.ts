@@ -2,7 +2,7 @@ import { extractInstanceFlag } from "../../bin/lifecycle-preflight.mjs";
 import { scoutDiscoveryEnv } from "./discovery-env.ts";
 import { scoutBuiltinValueFlags, scoutCommandHelp } from "./command-help.ts";
 import { renderScoutHelp } from "./help.ts";
-import { listScoutExtensions } from "./extensions.ts";
+import { listScoutExtensions } from "./extensions/extensions.ts";
 import { renderScoutCompletion, scoutCompletionCandidates } from "./completion.ts";
 import { hasFlagBeforeSeparator, hasHelpFlagBeforeSeparator } from "./help-flag.ts";
 

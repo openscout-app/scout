@@ -14,7 +14,13 @@ import {
   defaultCodexAppServerControlSocketPath,
 } from "./codex-app-server-connection.ts";
 import { inspectLoadedCodexThread, sendToLoadedCodexThread, sendToLoadedCodexThreadDetailed } from "./codex-loaded-thread.ts";
-import { CodexAppServerClient, CodexAppServerTransport, type CodexAppServerSessionOptions } from "./codex-app-server.ts";
+import {
+  CodexAppServerClient,
+  CodexAppServerTransport,
+  DEFAULT_CODEX_STARTUP_TIMEOUT_MS,
+  resolveCodexStartupTimeoutMs,
+  type CodexAppServerSessionOptions,
+} from "./codex-app-server.ts";
 
 const cleanups: Array<() => Promise<void> | void> = [];
 afterEach(async () => {
@@ -682,4 +688,37 @@ test("a continuation keeps existing thread configuration without discovery or ov
     expect(fake.received.find((request) => request.method === "turn/start")!.params).not.toHaveProperty("model");
     expect(fake.received.find((request) => request.method === "turn/start")!.params).not.toHaveProperty("effort");
   } finally { await client.shutdown(); }
+});
+
+test("startup timeout defaults to 60s, honors OPENSCOUT_CODEX_STARTUP_TIMEOUT_MS, and reports stalled phase in error and stderr.log", async () => {
+  expect(DEFAULT_CODEX_STARTUP_TIMEOUT_MS).toBe(60_000);
+  expect(resolveCodexStartupTimeoutMs(undefined, {})).toBe(60_000);
+  expect(resolveCodexStartupTimeoutMs(undefined, { OPENSCOUT_CODEX_STARTUP_TIMEOUT_MS: "90000" })).toBe(90_000);
+  expect(resolveCodexStartupTimeoutMs(15_000, { OPENSCOUT_CODEX_STARTUP_TIMEOUT_MS: "90000" })).toBe(15_000);
+
+  const dir = await tempDir();
+  await startFakeAppServer(join(dir, "deadline.sock"), (request, reply) => {
+    if (request.method === "initialize") reply({ id: request.id, result: {} });
+    // Stall on thread/start.
+  });
+  const client = new CodexAppServerClient(clientOptions(dir, {
+    startupTimeoutMs: 120,
+    controlRequestTimeoutMs: undefined,
+  }));
+  let caught: unknown;
+  try {
+    await client.ensureOnline();
+  } catch (error) {
+    caught = error;
+  }
+  expect(caught).toMatchObject({
+    code: "CODEX_APP_SERVER_CONTROL_TIMEOUT",
+    method: "startup",
+    phase: "thread/start",
+    timeoutMs: 120,
+    submissionUnknown: false,
+  });
+  expect(caught instanceof Error ? caught.message : "").toContain("(during thread/start)");
+  const stderr = await readFile(join(dir, "logs", "stderr.log"), "utf8");
+  expect(stderr).toContain("Timed out after 120ms waiting for Codex app-server startup (during thread/start).");
 });

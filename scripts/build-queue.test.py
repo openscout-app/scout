@@ -1,0 +1,66 @@
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+SCRIPT = Path(__file__).with_name("build-queue.py")
+
+
+class QueueTest(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.env = dict(os.environ, SCOUT_BUILD_QUEUE_DIR=str(self.root / "queue"))
+        self.env.pop("SCOUT_BUILD_QUEUE_ACTIVE", None)
+
+    def launch(self, name, *flags, hold=False):
+        writer = "import sys,time; open('order','a').write(sys.argv[1]+'\\n'); time.sleep(int(sys.argv[2]))"
+        child = subprocess.Popen([sys.executable, SCRIPT, *flags, "--", sys.executable, "-c", writer, name,
+                                  "30" if hold else "0"], cwd=self.root, env=self.env)
+        self.addCleanup(self.stop, child)
+        return child
+
+    def stop(self, child):
+        if child.poll() is None:
+            child.kill()
+        child.wait(timeout=5)
+
+    def until(self, predicate):
+        deadline = time.monotonic() + 8
+        while not predicate():
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.02)
+
+    def test_priority_timeout_and_dead_waiter(self):
+        active = self.launch("active", hold=True)
+        order = self.root / "order"
+        self.until(order.exists)
+        pending = lambda: len(list((self.root / "queue").glob("*.wait")))
+        stale = self.launch("stale")
+        self.until(lambda: pending() == 1)
+        self.stop(stale)
+        build = self.launch("ordinary")
+        self.until(lambda: pending() == 2)
+        land = self.launch("final", "--land")
+        self.until(lambda: pending() == 3)
+        self.assertEqual(self.launch("late", "--timeout", "0").wait(timeout=5), 124)
+        self.stop(active)
+        self.assertEqual(land.wait(timeout=8), 0)
+        self.assertEqual(build.wait(timeout=8), 0)
+        self.assertEqual(order.read_text().splitlines(), ["active", "final", "ordinary"])
+        self.assertEqual(pending(), 0)
+
+    def test_dry_run_and_exit_status(self):
+        self.assertEqual(self.launch("skip", "--dry-run").wait(timeout=5), 0)
+        self.assertFalse((self.root / "queue").exists())
+        self.assertFalse((self.root / "order").exists())
+        result = subprocess.run([sys.executable, SCRIPT, "--", sys.executable, "-c", "exit(17)"], env=self.env)
+        self.assertEqual(result.returncode, 17)
+
+
+if __name__ == "__main__":
+    unittest.main()

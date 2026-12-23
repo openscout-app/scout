@@ -157,6 +157,17 @@ describe("invokeSessionInPlace", () => {
     expect(session.progress).toEqual(["Delivered to app:0199aaaa in Herdr work · w1:p2. Waiting for its reply."]);
   });
 
+  test("a borrowed terminal takes the compact ask and keeps transcript replies", async () => {
+    const place = { via: "claude-attach", location: "Claude background job abcdef01" } as const;
+    const session = harness({
+      probes: [{ live: true, ...place, activity: "idle" }],
+      input: { backgroundPrompt: "Short task inv-1" },
+      deliveries: [{ ok: true, ...place }], replies: [{ state: "answered", text: "done" }],
+    });
+    expect(await session.run()).toMatchObject({ output: "done", delivery: { method: "claude-attach", replySource: "transcript" } });
+    expect(session.typed).toEqual(["Short task inv-1"]);
+  });
+
   test("an ask through a Claude channel skips the transcript and is answered through Scout", async () => {
     const CHANNEL = { via: "claude-channel", location: "Claude channel 0199aaaa" } as const;
     const session = harness({

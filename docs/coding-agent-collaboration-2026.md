@@ -224,7 +224,7 @@ Worktrees isolate working files. They leave a shared database, dev-server port, 
 
 ## What has to exist before an agent on another machine can help?
 
-Scout's optional mesh extends reachability among machines you trust. Pair a second workstation with `scout pair`, or discover peers with `scout mesh discover` when runtimes can already see each other (a shared Tailscale network, or `OPENSCOUT_MESH_SEEDS` pointing at the other broker). `scout who` can then show agents whose authority is the other machine, and an ask addressed to one of them is forwarded there. Forwarding does not copy the repository, credentials, or the other harness's transcript. Provider inference can still happen on that vendor's service. Mesh does not promise exactly-once delivery. These commands are for a high-trust pilot among your own machines.
+Scout's optional mesh extends reachability among machines you trust. Pair a second workstation with `scout pair`, or discover peers with `scout mesh discover` when runtimes can already see each other (a shared Tailscale network, or `OPENSCOUT_MESH_SEEDS` pointing at the other broker). `scout who` can then show agents whose authority is the other machine, and an ask addressed to one of them is forwarded there. Forwarding does not copy the repository, credentials, or the other harness's transcript. Provider inference can still happen on that vendor's service. Mesh does not promise exactly-once delivery. These commands connect machines you own and trust.
 
 Before you send the work, confirm:
 

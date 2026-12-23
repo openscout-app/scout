@@ -2288,6 +2288,14 @@ test("the flight list returns unfinished flights from peek and never scans a sna
   const h = createHarness();
   h.deps.runtime.snapshot = () => { throw Error("must not scan message history"); };
   h.deps.runtime.peek = () => ({ endpoints: {}, flights });
+  Object.assign(flights.failed, { completedAt: Date.now(), metadata: { outcome: "dead", deathCause: "session_gone" } });
+  Object.assign(flights.done, { completedAt: Date.now() - 90_000_000 });
+  Object.assign(flights.running, { startedAt: Date.now() - 700_000, output: "private result" });
+  const audit = await requestRouter(h, "GET", "/v1/flights?frictionHours=24");
+  expect(audit.body).toMatchObject({ active: 3, blocked: 2, outcomes: { dead: 1, failed: 0, completed: 0 },
+    reasons: { session_gone: 1, stalled: 1, waiting: 1 }, oldest: [{ id: "running" }, { id: "waiting" }] });
+  expect(JSON.stringify(audit.body)).not.toContain("private result");
+  expect((await requestRouter(h, "GET", "/v1/flights?frictionHours=0")).response.status).toBe(400);
   const listed = await requestRouter(h, "GET", "/v1/flights?active=1");
   expect(listed.response.status).toBe(200);
   expect((listed.body as { flights: Array<{ id: string }>; stateFiltered: boolean }).stateFiltered).toBe(false);

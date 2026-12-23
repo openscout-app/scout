@@ -89,6 +89,13 @@ async function http(store: BrokerShowStore | undefined, path: string, options: {
   await pending;
   return { status, headers, bytes: Buffer.concat(chunks) };
 }
+test("YAML files, including OpenAPI contracts, are stored as text documents", async () => {
+  const { workspace, store, input } = await fixture();
+  for (const path of ["shows.openapi.yaml", "config.yml"]) {
+    await writeFile(join(workspace, path), "openapi: 3.1.0\n");
+    expect(await store.show({ ...input, path })).toMatchObject({ kind: "document", mediaType: "text/yaml" });
+  }
+});
 test("local create/list/capability and byte GET, remote refusal, range 206 and 416", async () => {
   const { workspace, store, input } = await fixture(); await writeFile(join(workspace, input.path), "abcdef");
   const created = await http(store, "/v1/shows", { method: "POST", body: { path: input.path, caption: "Look", caller: { actorId: input.agentId, currentDirectory: workspace } } });

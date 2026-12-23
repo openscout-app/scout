@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 
-import type { TailEvent } from "../../lib/core/tail/service.ts";
+import type { TailEvent } from "../../lib/core/tail.ts";
 import { createScoutCommandContext } from "../context.ts";
 import {
   parseTailCommandOptions,

@@ -2,7 +2,7 @@ import type { ScoutCommandContext } from "../context.ts";
 import { defaultScoutContextDirectory } from "../context.ts";
 import { parseContextRootCommandOptions } from "../options.ts";
 import { hasHelpFlagBeforeSeparator } from "../help-flag.ts";
-import { loadScoutAgentStatuses } from "../../lib/core/agents/service.ts";
+import { loadScoutAgentStatuses } from "../../lib/core/agents.ts";
 import { renderScoutAgentStatusList } from "../../lib/ui/terminal/agents.ts";
 
 export const PS_HELP = [

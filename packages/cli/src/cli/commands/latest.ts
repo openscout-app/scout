@@ -5,7 +5,7 @@ import {
   loadScoutActivityItems,
   loadScoutMessages,
   scoutConversationIdForChannel,
-} from "../../lib/core/broker/service.ts";
+} from "../../lib/core/broker/messages.ts";
 import {
   renderScoutActivityList,
   renderScoutMessageList,

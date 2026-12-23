@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, mock, test } from "bun:test";
 import * as harnesses from "@openscout/runtime/harnesses";
-import * as brokerService from "../../lib/core/broker/service.ts";
+import * as brokerHarnesses from "../../lib/core/broker/harnesses.ts";
 import type { ScoutOutput } from "../output.ts";
 
 const SUPPORTED_LOCAL_AGENT_HARNESSES = ["claude", "codex", "grok", "grok-acp", "kimi", "pi", "cursor", "opencode"];
@@ -60,7 +60,7 @@ describe("runCardCommand", () => {
       }),
       SUPPORTED_LOCAL_AGENT_HARNESSES,
     }));
-    mock.module("../../lib/core/agents/service.ts", () => ({
+    mock.module("../../lib/core/agents.ts", () => ({
       cleanupScoutAgentCards: mock(async () => ({ inspected: 0, remaining: 0, retired: [] })),
       createScoutAgentCard: mock(async () => {
         throw new Error("not used");
@@ -68,10 +68,9 @@ describe("runCardCommand", () => {
       retireScoutAgentCard: mock(async () => null),
       updateScoutAgentCard,
     }));
-    mock.module("../../lib/core/broker/service.ts", () => ({
-      ...brokerService,
+    mock.module("../../lib/core/broker/harnesses.ts", () => ({
+      ...brokerHarnesses,
       parseScoutLocalHarness: (value?: string) => value,
-      resolveScoutAgentName: (value?: string) => value ?? "operator",
     }));
     mock.module("../../lib/ui/terminal/cards.ts", () => ({
       renderScoutAgentCard: mock(() => ""),
@@ -136,7 +135,7 @@ describe("runCardCommand", () => {
       }),
       SUPPORTED_LOCAL_AGENT_HARNESSES,
     }));
-    mock.module("../../lib/core/agents/service.ts", () => ({
+    mock.module("../../lib/core/agents.ts", () => ({
       cleanupScoutAgentCards: mock(async () => ({ inspected: 0, remaining: 0, retired: [] })),
       createScoutAgentCard: mock(async () => {
         throw new Error("not used");
@@ -144,10 +143,9 @@ describe("runCardCommand", () => {
       retireScoutAgentCard,
       updateScoutAgentCard: mock(async () => null),
     }));
-    mock.module("../../lib/core/broker/service.ts", () => ({
-      ...brokerService,
+    mock.module("../../lib/core/broker/harnesses.ts", () => ({
+      ...brokerHarnesses,
       parseScoutLocalHarness: (value?: string) => value,
-      resolveScoutAgentName: (value?: string) => value ?? "operator",
     }));
     mock.module("../../lib/ui/terminal/cards.ts", () => ({
       renderScoutAgentCard: mock(() => ""),

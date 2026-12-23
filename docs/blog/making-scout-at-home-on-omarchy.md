@@ -114,7 +114,7 @@ The sequence worked because each request came from the desktop in front of me. L
 
 Agents could inspect the existing pieces, implement a bounded change, and bring back a render or a test result. My part was to keep trying it and say when the result still felt wrong. The best corrections were often small and quite literal.
 
-Scout on Omarchy is a local developer pilot today. The launcher and menu are useful here; the notification observer and polished cards are running here; the compact usage direction is ready for an implementation pass. We still have packaging, updates, and wider Linux verification to do.
+Scout on Omarchy is in active local use today. The launcher and menu are useful here; the notification observer and polished cards are running here; the compact usage direction is ready for an implementation pass. We still have packaging, updates, and wider Linux verification to do.
 
 I already want the little Scout mark in my bar when I sit down to work. That feels like a good place to build from.
 

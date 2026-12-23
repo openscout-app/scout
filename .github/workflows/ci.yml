@@ -46,7 +46,7 @@ jobs:
       - name: Set up Node for CLI launcher tests
         uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
-          node-version: "24.x"
+          node-version: "26.x"
           package-manager-cache: false
 
       - name: Set up Bun
@@ -128,7 +128,7 @@ jobs:
           bun-version: ${{ matrix.bun }}
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
         with:
-          node-version: "24.x"
+          node-version: "26.x"
           package-manager-cache: false
       - run: bun install --frozen-lockfile
       # This is refusal evidence, not positive transport qualification. Preserve

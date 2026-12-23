@@ -4,6 +4,7 @@ import type { ProcessRecord } from "../app-lifecycle.ts";
 import {
   classifyMenuProcesses,
   findRepoDeskBuildScript,
+  findRepoLegacyMenuHelper,
   isDeskWorkerArgs,
   isDisallowedMenuBundlePath,
   parseMenuCommand,
@@ -378,6 +379,20 @@ describe("runMenuCommand lifecycle", () => {
 
     expect(values[0]?.value).toMatchObject({ action: "launch", running: false });
     expect(values[0]?.rendered).toContain("no matching process was observed yet");
+  });
+
+  test("Desk and legacy helpers cannot escape the owning checkout", () => {
+    for (const [find, suffix] of [
+      [findRepoDeskBuildScript, "apps/companion/app/scripts/build-desk.sh"],
+      [findRepoLegacyMenuHelper, "apps/macos/bin/openscout-menu.ts"],
+    ] as const) {
+      const files = new Set(["/outer/.git", "/outer/project/.git", `/outer/${suffix}`]);
+      const exists = (path: string) => files.has(path);
+      expect(find("/outer/project/src", exists, {})).toBeNull();
+      files.add(`/outer/project/${suffix}`);
+      expect(find("/outer/project/src", exists, {})).toBe(`/outer/project/${suffix}`);
+      expect(find("/outer/project/src", exists, { OPENSCOUT_APP_REPO_DIR: "/missing" })).toBeNull();
+    }
   });
 
   test("build ignores unrelated sibling scripts and fails when the expected bundle is not produced", async () => {

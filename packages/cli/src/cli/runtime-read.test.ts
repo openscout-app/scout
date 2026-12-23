@@ -6,7 +6,7 @@ import type { ObservedSessionMaterials } from "@openscout/protocol";
 import { createScoutCommandContext } from "./context.ts";
 import { parseScoutArgv } from "./argv.ts";
 import { runScoutDiscovery } from "./discovery.ts";
-import { parseObservedSessionSelector, readScoutRuntimeJson } from "./runtime-read.ts";
+import { parseObservedSessionSelector, readScoutRuntimeJson } from "../lib/core/runtime-read.ts";
 import { runDiffCommand } from "./commands/diff.ts";
 import { runSessionCommand } from "./commands/session.ts";
 

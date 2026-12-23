@@ -2,7 +2,6 @@ import { spawnSync } from "node:child_process";
 import { existsSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
 
 import { ensureProviderTelemetryBootstrap } from "@openscout/runtime";
 import {
@@ -309,32 +308,19 @@ function immediateChildDirs(dir: string): string[] {
   }
 }
 
-/**
- * Ancestor roots for the owning checkout (plus explicit OPENSCOUT_APP_REPO_DIR when set).
- * Never scans unrelated sibling directories when locating executable build scripts.
- */
-function owningRepoRoots(startDirectory: string, env: NodeJS.ProcessEnv = process.env): string[] {
-  const roots: string[] = [];
-  const seen = new Set<string>();
-  const add = (dir: string) => {
-    const normalized = resolve(dir);
-    if (!seen.has(normalized)) {
-      seen.add(normalized);
-      roots.push(normalized);
-    }
-  };
-
+// Executable helpers belong only to the explicitly selected or nearest Git checkout.
+// A linked worktree has a .git file rather than a directory.
+function owningRepoRoot(startDirectory: string, env: NodeJS.ProcessEnv, exists: (path: string) => boolean): string | null {
   const explicit = env.OPENSCOUT_APP_REPO_DIR?.trim();
-  if (explicit) add(explicit);
+  if (explicit) return resolve(explicit);
 
   let current = resolve(startDirectory);
-  while (true) {
-    add(current);
+  while (!exists(join(current, ".git"))) {
     const parent = dirname(current);
-    if (parent === current) break;
+    if (parent === current) return null;
     current = parent;
   }
-  return roots;
+  return current;
 }
 
 function candidateAppBundleRoots(
@@ -493,26 +479,21 @@ export function findRepoDeskBuildScript(
   exists: (path: string) => boolean = existsSync,
   env: NodeJS.ProcessEnv = process.env,
 ): string | null {
-  for (const root of owningRepoRoots(startDirectory, env)) {
-    const script = join(root, "apps", "companion", "app", "scripts", "build-desk.sh");
-    if (exists(script)) return script;
-  }
-  return null;
+  const root = owningRepoRoot(startDirectory, env, exists);
+  if (!root) return null;
+  const script = join(root, "apps", "companion", "app", "scripts", "build-desk.sh");
+  return exists(script) ? script : null;
 }
 
-function findRepoLegacyMenuHelper(
+export function findRepoLegacyMenuHelper(
   startDirectory: string,
   exists: (path: string) => boolean = existsSync,
   env: NodeJS.ProcessEnv = process.env,
 ): string | null {
-  for (const root of owningRepoRoots(startDirectory, env)) {
-    const candidate = join(root, "apps", "macos", "bin", "openscout-menu.ts");
-    if (exists(candidate)) return candidate;
-  }
-  const sourceRelativeCandidate = fileURLToPath(
-    new URL("../../../../macos/bin/openscout-menu.ts", import.meta.url).toString(),
-  );
-  return exists(sourceRelativeCandidate) ? sourceRelativeCandidate : null;
+  const root = owningRepoRoot(startDirectory, env, exists);
+  if (!root) return null;
+  const candidate = join(root, "apps", "macos", "bin", "openscout-menu.ts");
+  return exists(candidate) ? candidate : null;
 }
 
 export function renderMenuCommandHelp(): string {

@@ -1,5 +1,5 @@
 import { ScoutCliError } from "./errors.ts";
-import { findScoutExtension, type ScoutExtension, type ScoutExtensionRefusalReason } from "./extensions.ts";
+import { findScoutExtension, type ScoutExtension, type ScoutExtensionRefusalReason } from "./extensions/extensions.ts";
 import type { ScoutCommandRegistration } from "./registry.ts";
 
 export const SCOUT_COMMAND_UNAVAILABLE_EXIT_CODE = 69;

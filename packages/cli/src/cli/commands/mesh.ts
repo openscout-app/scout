@@ -26,7 +26,7 @@ import {
   runMeshTrustCommand,
 } from "./mesh-trust.ts";
 
-import { resolveScoutBrokerUrl } from "../../lib/core/broker/service.ts";
+import { resolveScoutBrokerUrl } from "../../lib/core/broker/url.ts";
 import { runMeshGuestsCommand } from "./mesh-guests.ts";
 
 const MESH_HELP = `scout mesh — Mesh status and diagnostics

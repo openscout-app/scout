@@ -5,7 +5,7 @@ import {
   loadMachine,
   loadMachines,
   runMachineScan,
-} from "../../lib/core/machines/service.ts";
+} from "../../lib/core/machines.ts";
 import {
   renderMachineDetail,
   renderMachineForget,

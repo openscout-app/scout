@@ -4841,6 +4841,7 @@ const taskReadyService = new BrokerTaskReadyService({
   },
   recordWorkItem: async (record) => { await recordCollaborationDurably(record); },
   appendWorkEvent: async (event) => { await appendCollaborationEventDurably(event); },
+  settleWorkItem: ({ invocation, flight }, input) => workItemStore.settleDoneWorkItem(flight, invocation, input),
   deliverContinue: async ({ invocation }, input) => {
     const response = await taskService.continueReady({ invocationId: invocation.id, requestId: input.requestId,
       actorId: input.actorId, notify: input.notify, workId: workItemStore.workIdForInvocation(invocation) });

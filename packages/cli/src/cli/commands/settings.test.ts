@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -50,16 +50,17 @@ async function settings(args: string[], json = false): Promise<string> {
   return lines.join("\n");
 }
 
-async function config(args: string[]): Promise<string> {
+async function config(args: string[], json = false): Promise<string> {
   const lines: string[] = [];
-  const log = spyOn(console, "log").mockImplementation((...parts: unknown[]) => {
-    lines.push(parts.map(String).join(" "));
-  });
-  try {
-    await runConfigCommand(createScoutCommandContext({ cwd: home, env: { ...process.env, OPENSCOUT_SETUP_CWD: home } }), args);
-  } finally {
-    log.mockRestore();
-  }
+  await runConfigCommand(
+    createScoutCommandContext({
+      cwd: home,
+      env: { ...process.env, OPENSCOUT_SETUP_CWD: home },
+      stdout: (line) => lines.push(line),
+      outputMode: json ? "json" : "plain",
+    }),
+    args,
+  );
   return lines.join("\n");
 }
 

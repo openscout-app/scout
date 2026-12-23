@@ -37,7 +37,7 @@ const SESSION_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{7,127}$/u;
 
 export type ClaudeChannelRequest =
   | { op: "ping"; sessionId: string }
-  | { op: "deliver"; sessionId: string; body: string };
+  | { op: "deliver"; sessionId: string; body: string; expectedHostPid?: number };
 
 export type ClaudeChannelReply =
   /** `hostPid` is the Claude Code process the channel runs in, when it knows. */
@@ -88,6 +88,13 @@ function socketPathFits(path: string): boolean {
   return Buffer.byteLength(path) <= MAX_SOCKET_PATH_BYTES;
 }
 
+/** Only a missing listener permits borrowing a terminal. A reply for a
+ * different owner, a timeout, or an invalid reply cannot establish absence. */
+export function claudeChannelState(reply: ClaudeChannelReply | null, sessionId: string, pid: number) {
+  if (reply?.ok) return reply.hostPid === pid && reply.sessionId === sessionId ? "verified" : "conflict";
+  return reply?.code === "channel_unavailable" ? "absent" : "conflict";
+}
+
 /** Resolves with the channel's reply; never rejects. */
 export function askClaudeChannel(
   request: ClaudeChannelRequest,
@@ -96,7 +103,7 @@ export function askClaudeChannel(
   const fail = (code: ClaudeChannelFailure, message: string): ClaudeChannelReply => ({ ok: false, code, message });
   const path = options.socketPath ?? claudeChannelSocketPath(request.sessionId, options.env);
   if (!path) return Promise.resolve(fail("channel_refused", "That is not a session id a channel can be named by."));
-  if (!socketPathFits(path)) return Promise.resolve(fail("channel_unavailable", `The channel socket path is too long: ${path}`));
+  if (!socketPathFits(path)) return Promise.resolve(fail("channel_refused", `The channel socket path is too long: ${path}`));
   return new Promise((resolve) => {
     const socket = createConnection(path);
     let written = false;
@@ -112,42 +119,53 @@ export function askClaudeChannel(
     // Once the words are written, silence does not mean they were not delivered.
     const silent = () => written && request.op === "deliver"
       ? fail("channel_no_answer", "The channel took the words and did not confirm them.")
-      : fail("channel_unavailable", "The session's Scout channel did not answer.");
+      : fail("channel_refused", "The session's Scout channel did not answer. Its identity could not be verified.");
     const timer = setTimeout(() => finish(silent()), options.timeoutMs ?? DEFAULT_TIMEOUT_MS);
     socket.setEncoding("utf8");
     socket.on("connect", () => {
-      socket.write(`${JSON.stringify({ schema: REQUEST_SCHEMA, ...request })}\n`, () => { written = true; });
+      written = true;
+      socket.write(`${JSON.stringify({ schema: REQUEST_SCHEMA, ...request })}\n`);
     });
     socket.on("data", (chunk: string) => {
       buffer += chunk;
       const newline = buffer.indexOf("\n");
       if (newline < 0) return;
-      finish(readReply(buffer.slice(0, newline), request.sessionId));
+      finish(readReply(buffer.slice(0, newline), request));
     });
-    socket.on("error", () => finish(written ? silent() : fail("channel_unavailable", "No Scout channel is listening for this session.")));
+    socket.on("error", (error: NodeJS.ErrnoException) => {
+      const absent = !written && (error.code === "ENOENT" || error.code === "ECONNREFUSED" || error.code === "ENOTSOCK");
+      finish(absent ? fail("channel_unavailable", "No Scout channel is listening for this session.") : silent());
+    });
     socket.on("close", () => finish(silent()));
   });
 }
 
-function readReply(line: string, sessionId: string): ClaudeChannelReply {
+function readReply(line: string, request: ClaudeChannelRequest): ClaudeChannelReply {
+  const invalid = (message: string): ClaudeChannelReply => ({
+    ok: false, code: request.op === "deliver" ? "channel_no_answer" : "channel_refused", message,
+  });
   let reply: unknown;
   try {
     reply = JSON.parse(line);
   } catch {
-    return { ok: false, code: "channel_refused", message: "The channel sent an unreadable reply." };
+    return invalid("The channel sent an unreadable reply.");
   }
   const record = (reply ?? {}) as Record<string, unknown>;
   if (record.ok === true) {
     // A channel for another session must never be taken for this one.
-    if (record.sessionId !== sessionId) {
-      return { ok: false, code: "channel_refused", message: "A channel answered for a different session." };
+    if (record.sessionId !== request.sessionId) {
+      return invalid("A channel answered for a different session.");
     }
     const hostPid = typeof record.hostPid === "number" && Number.isInteger(record.hostPid) && record.hostPid > 1 ? record.hostPid : null;
-    return { ok: true, sessionId, hostPid };
+    if (request.op === "deliver" && request.expectedHostPid !== undefined && request.expectedHostPid !== hostPid) {
+      return invalid("The Claude process changed during delivery.");
+    }
+    return { ok: true, sessionId: request.sessionId, hostPid };
   }
-  const code = typeof record.code === "string" && ["channel_refused", "channel_not_accepted"].includes(record.code)
-    ? record.code as ClaudeChannelFailure
-    : "channel_refused";
+  const code = record.code;
+  if (record.ok !== false || (code !== "channel_refused" && code !== "channel_not_accepted")) {
+    return invalid("The channel sent an unrecognized response.");
+  }
   return { ok: false, code, message: typeof record.message === "string" ? record.message : "The channel refused." };
 }
 
@@ -287,6 +305,9 @@ async function respond(
   }
   if (request.op === "ping") return { ok: true, sessionId, hostPid };
   if (request.op !== "deliver") return { ok: false, code: "channel_refused", message: "Unknown operation." };
+  if (request.expectedHostPid !== undefined && request.expectedHostPid !== hostPid) {
+    return { ok: false, code: "channel_refused", message: "The Claude process changed before delivery." };
+  }
   const body = typeof request.body === "string" ? request.body : "";
   if (!body.trim()) return { ok: false, code: "channel_refused", message: "Nothing to deliver." };
   const accepted = await deliver(body).catch(() => false);

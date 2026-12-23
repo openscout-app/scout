@@ -2,7 +2,7 @@ import { resolve } from "node:path";
 
 import type { ScoutCommandContext } from "../context.ts";
 import { ScoutCliError } from "../errors.ts";
-import { readScoutRuntimeJson, parseObservedSessionSelector, readObservedSessionMaterials } from "../runtime-read.ts";
+import { readScoutRuntimeJson, parseObservedSessionSelector, readObservedSessionMaterials } from "../../lib/core/runtime-read.ts";
 
 type DiffLayer = {
   kind: string;

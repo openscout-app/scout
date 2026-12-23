@@ -625,3 +625,27 @@ describe("scout work --swarm / start / list / status / wait / cancel CLI", () =>
     });
   });
 });
+
+test("work status separates exact trailer matches from landing and deployment ancestry", async () => {
+  const { workEvidence } = await import("./work-evidence.ts");
+  const dir = mkdtempSync(join(tmpdir(), "work-evidence-"));
+  const git = async (...args: string[]) => {
+    const child = Bun.spawn(["git", "-c", "core.hooksPath=/dev/null", "-c", "commit.gpgSign=false",
+      "-c", "user.name=Test", "-c", "user.email=test@example.invalid", ...args], { cwd: dir, stdout: "pipe" });
+    expect(await child.exited).toBe(0);
+  };
+  try {
+    await git("init", "-q", "-b", "main");
+    await git("commit", "--allow-empty", "-m", "work-1 in ordinary prose");
+    await git("commit", "--allow-empty", "-m", "Implement", "-m", "Scout-Work: work-1");
+    await git("switch", "-qc", "topic");
+    await git("commit", "--allow-empty", "-m", "Follow up", "-m", "Scout-Work: work-1");
+    await git("commit", "--allow-empty", "-m", "Other", "-m", "Scout-Work: work-10");
+    const report = await workEvidence(dir, "work-1", "main", "main~1");
+    expect(report.commits.map(c => [c.inBase, c.inDeployment])).toEqual([[false, false], [true, false]]);
+    expect((await workEvidence(dir, "work-1", "main", "main")).commits[1]?.inDeployment).toBe(true);
+    expect((await workEvidence(dir, "work-1", "main")).commits[1]?.inDeployment).toBeNull();
+    expect(() => parseWorkCommandArgs(["status", "work-1", "--deployed", "main"])).toThrow("--base");
+    expect(parseWorkCommandArgs(["status", "work-1", "--base", "main"])).toMatchObject({ base: "main" });
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});

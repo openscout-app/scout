@@ -7,6 +7,7 @@
 #
 # Linux builds are static musl, so they run regardless of the host's libc.
 name: Release scout-tui
+run-name: Release scout-tui ${{ inputs.tag || github.event.workflow_run.head_sha }}
 
 on:
   workflow_run:
@@ -73,25 +74,24 @@ jobs:
   build:
     needs: resolve
     strategy:
-      fail-fast: true
+      fail-fast: false
       matrix:
         include:
-          - target: darwin-arm64
-            rust: aarch64-apple-darwin
-            runner: macos-15
-            run: true
-          - target: darwin-x64
-            rust: x86_64-apple-darwin
-            runner: macos-15
-            run: false
-          - target: linux-x64
-            rust: x86_64-unknown-linux-musl
+          # Build both macOS architectures on one Intel macOS runner to avoid
+          # GitHub's capacity-constrained macOS arm64 pool and double runner
+          # acquisition risk. Xcode links arm64 with an ad-hoc signature.
+          - name: darwin
+            runner: macos-15-intel
+            targets: "darwin-x64:x86_64-apple-darwin:true darwin-arm64:aarch64-apple-darwin:false"
+            rust_targets: "x86_64-apple-darwin,aarch64-apple-darwin"
+          - name: linux-x64
             runner: ubuntu-24.04
-            run: true
-          - target: linux-arm64
-            rust: aarch64-unknown-linux-musl
+            targets: "linux-x64:x86_64-unknown-linux-musl:true"
+            rust_targets: "x86_64-unknown-linux-musl"
+          - name: linux-arm64
             runner: ubuntu-24.04-arm
-            run: true
+            targets: "linux-arm64:aarch64-unknown-linux-musl:true"
+            rust_targets: "aarch64-unknown-linux-musl"
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     env:
@@ -107,41 +107,47 @@ jobs:
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # stable
         with:
-          targets: ${{ matrix.rust }}
+          targets: ${{ matrix.rust_targets }}
 
       - name: Install musl tools
-        if: ${{ startsWith(matrix.target, 'linux-') }}
+        if: ${{ startsWith(matrix.name, 'linux-') }}
         run: sudo apt-get update && sudo apt-get install -y musl-tools
 
-      - name: Build
-        run: cargo build --release --locked --target ${{ matrix.rust }} --manifest-path crates/scout-tui/Cargo.toml
-
-      - name: Check and pack
+      - name: Build, check, and pack
         shell: bash
         env:
           VERSION: ${{ needs.resolve.outputs.version }}
-          TARGET: ${{ matrix.target }}
-          RUST_TARGET: ${{ matrix.rust }}
-          RUN_SMOKE: ${{ matrix.run }}
+          TARGETS: ${{ matrix.targets }}
         run: |
           set -euo pipefail
-          bin="target/$RUST_TARGET/release/scout-tui"
-          file "$bin"
-          if [[ "$TARGET" == linux-* ]] && ! file "$bin" | grep -Eq 'statically linked|static-pie linked'; then
-            echo "::error::$bin is not statically linked" >&2
-            exit 1
-          fi
-          if [[ "$RUN_SMOKE" == "true" ]]; then
-            "$bin" --help > /dev/null
-          fi
           mkdir -p dist
-          archive="dist/scout-tui-$VERSION-$TARGET.tar.gz"
-          tar -czf "$archive" -C "$(dirname "$bin")" scout-tui
-          ls -l "$bin" "$archive"
+          for spec in $TARGETS; do
+            IFS=: read -r target rust_target run_smoke <<< "$spec"
+            cargo build --release --locked --target "$rust_target" --manifest-path crates/scout-tui/Cargo.toml
+            bin="target/$rust_target/release/scout-tui"
+            file "$bin"
+            if [[ "$target" == linux-* ]] && ! file "$bin" | grep -Eq 'statically linked|static-pie linked'; then
+              echo "::error::$bin is not statically linked" >&2
+              exit 1
+            fi
+            if [[ "$target" == darwin-arm64 ]]; then
+              file "$bin" | grep -q 'arm64' || { echo "::error::$bin is not arm64 Mach-O" >&2; exit 1; }
+              codesign --verify --strict "$bin"
+            fi
+            if [[ "$target" == darwin-x64 ]]; then
+              file "$bin" | grep -q 'x86_64' || { echo "::error::$bin is not x86_64 Mach-O" >&2; exit 1; }
+            fi
+            if [[ "$run_smoke" == "true" ]]; then
+              "$bin" --help > /dev/null
+            fi
+            archive="dist/scout-tui-$VERSION-$target.tar.gz"
+            tar -czf "$archive" -C "$(dirname "$bin")" scout-tui
+            ls -l "$bin" "$archive"
+          done
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: scout-tui-${{ matrix.target }}
+          name: scout-tui-${{ matrix.name }}
           path: dist/*.tar.gz
           if-no-files-found: error
           retention-days: 30

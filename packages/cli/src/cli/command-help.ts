@@ -2,7 +2,7 @@ import { resolveReservedScoutExtension } from "./command-unavailable.ts";
 import { INSTALL_HELP, SETUP_HELP, UP_HELP, renderAppCommandHelp } from "../../bin/lifecycle-preflight.mjs";
 import { findScoutCommandRegistration, SCOUT_COMMANDS, SCOUT_GLOBAL_FLAGS, SCOUT_COMMAND_GLOBAL_FLAGS, unknownScoutCommandMessage } from "./registry.ts";
 import type { ScoutCommandGrammar } from "./registry-grammar.ts";
-import { findScoutExtension, listScoutExtensions, readScoutExtensionDocs } from "./extensions.ts";
+import { findScoutExtension, listScoutExtensions, readScoutExtensionDocs } from "./extensions/extensions.ts";
 
 export type ScoutHelpFlag = { name: string; takesValue: boolean };
 export function scoutGrammarFlags(spec: string): ScoutHelpFlag[] {
