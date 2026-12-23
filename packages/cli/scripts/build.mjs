@@ -20,6 +20,7 @@ import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { stageExtensionChannel } from "../../runtime/scripts/stage-extension-channel.mjs";
 import { stageScoutd } from "./stage-scoutd.mjs";
+import { checkBundleClosures } from "./check-bundle-closures.mjs";
 
 import {
   getOpenScoutRepoRoot,
@@ -557,6 +558,20 @@ for (const built of builtModules) {
   if (!verifyBundleStaticChecks(built)) {
     process.exit(1);
   }
+}
+
+const closureReport = checkBundleClosures(outputDirectory);
+for (const entry of closureReport.results) {
+  const kb = (entry.totalBytes / 1024).toFixed(1);
+  const budgetKb = (entry.maxBytes / 1024).toFixed(1);
+  console.log(`  closure ${entry.id}: ${kb} KB / ${budgetKb} KB (${entry.chunks} chunks)`);
+}
+if (!closureReport.ok) {
+  console.error("Bundle closure budget check failed:");
+  for (const failure of closureReport.failures) {
+    console.error(`  - ${failure}`);
+  }
+  process.exit(1);
 }
 
 writeFileSync(buildManifestOutput, `${JSON.stringify(buildManifest, null, 2)}\n`);

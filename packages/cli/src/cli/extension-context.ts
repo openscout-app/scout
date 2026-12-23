@@ -1,7 +1,7 @@
 import type { ExtensionInputMetadata } from "./extension-input-session.ts";
 import { resolve, join, isAbsolute } from "node:path";
-import type { OpenScoutInstanceLayout } from "@openscout/runtime/config";
-import { resolveScoutHome } from "@openscout/runtime/config";
+import type { OpenScoutInstanceLayout } from "@openscout/runtime/instance";
+import { resolveScoutHome } from "@openscout/runtime/scout-home";
 import { SCOUT_EXTENSION_CONTEXT_SCHEMA, type ScoutExtensionContextFeature, type ScoutExtensionInvocation } from "@openscout/runtime/extensions";
 import { ScoutCommandUnavailableError } from "./command-unavailable.ts";
 

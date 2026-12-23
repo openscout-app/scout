@@ -1,4 +1,3 @@
-import { runScoutExtensionWithContext } from "./extension-context-runner.ts";
 import { contextRefusal, type ScoutExtensionContext } from "./extension-context.ts";
 import { spawn } from "node:child_process";
 import { constants as osConstants } from "node:os";
@@ -16,6 +15,7 @@ export async function runScoutExtension(extension: ScoutExtension, args: readonl
   invocation?: { frame: ScoutExtensionContext; selectionEnv: Env }): Promise<number> {
   if (extension.api === 2) {
     if (!invocation) contextRefusal(extension.name);
+    const { runScoutExtensionWithContext } = await import("./extension-context-runner.ts");
     return runScoutExtensionWithContext(extension, args, env, invocation.frame, invocation.selectionEnv);
   }
   return runScoutApi1Extension(extension, args, env);
