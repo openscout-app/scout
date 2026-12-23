@@ -184,3 +184,18 @@ test("reads only the steps the current prompt added", async () => {
   database.close();
   expect(await antigravityTurnOutcome("../escape", 0, home)).toEqual({ kind: "ok" });
 });
+
+test("reads turn outcome errors from desktop antigravity conversation logs", async () => {
+  const home = tempDir("scout-agy-desktop-outcome-");
+  const dir = join(home, ".gemini", "antigravity", "conversations");
+  mkdirSync(dir, { recursive: true });
+  const database = new DatabaseSync(join(dir, "desktop-session.db"));
+  database.exec("PRAGMA journal_mode = WAL; CREATE TABLE steps (idx INTEGER, step_type INTEGER, status INTEGER, step_payload BLOB)");
+  const insert = database.prepare("INSERT INTO steps VALUES (?, ?, 3, ?)");
+  insert.run(0, 15, new TextEncoder().encode("reply"));
+  insert.run(1, 17, new TextEncoder().encode("Error 429, Message: quota, Status: RESOURCE_EXHAUSTED"));
+  expect(await antigravityTurnOutcome("desktop-session", 0, home)).toMatchObject({ reason: "usage_limit" });
+  expect(await antigravityTurnOutcome("desktop-session", 0, home, "antigravity")).toMatchObject({ reason: "usage_limit" });
+  expect(await antigravityTurnOutcome("desktop-session", 0, home, "../escape")).toEqual({ kind: "ok" });
+  database.close();
+});
