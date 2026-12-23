@@ -17,7 +17,7 @@ export function parseAppCommand(args: string[]): ScoutAppLifecycleCommand {
   return command;
 }
 import { spawnSync } from "node:child_process";
-import { accessSync, constants as fsConstants, existsSync } from "node:fs";
+import { accessSync, constants as fsConstants, existsSync, readdirSync, realpathSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join, resolve, sep } from "node:path";
 
@@ -111,21 +111,93 @@ type ScoutAppResult = {
   message: string;
 };
 
-function findRepoDistDirectory(startDirectory: string): string | null {
-  let current = resolve(startDirectory);
-  while (true) {
-    const candidate = join(current, "apps", "macos", "dist", "Scout.app");
-    if (existsSync(candidate)) return candidate;
-    const parent = dirname(current);
-    if (parent === current) return null;
-    current = parent;
+function immediateChildDirs(dir: string): string[] {
+  try {
+    return readdirSync(dir, { withFileTypes: true })
+      .filter((entry) => (entry.isDirectory() || entry.isSymbolicLink()) && !entry.name.startsWith("."))
+      .map((entry) => join(dir, entry.name));
+  } catch {
+    return [];
   }
 }
 
-/** `<checkout>/apps/macos/dist/Scout.app` — a build, not an install. */
+function safeRealpath(targetPath: string): string {
+  try {
+    return realpathSync(targetPath);
+  } catch {
+    return resolve(targetPath);
+  }
+}
+
+function isDisallowedRepoCandidate(
+  candidate: string,
+  realPathOf: (path: string) => string,
+): boolean {
+  const canonical = realPathOf(resolve(candidate));
+  return canonical.includes(".openscout-previous")
+    || isElectronRollbackBackup(canonical)
+    || canonical.startsWith("/Volumes/")
+    || canonical.startsWith("/tmp/")
+    || canonical.startsWith("/private/tmp/")
+    || canonical.includes("/AppTranslocation/")
+    || canonical.includes("/.Trash/");
+}
+
+export function findRepoDistDirectory(
+  startDirectory: string,
+  pathExists: (path: string) => boolean = existsSync,
+  listChildDirs: (dir: string) => string[] = pathExists === existsSync ? immediateChildDirs : () => [],
+  realPathOf: (path: string) => string = pathExists === existsSync ? safeRealpath : resolve,
+): string | null {
+  const start = resolve(startDirectory);
+  const candidates = (root: string): string[] => [
+    join(root, "apps", "electron", "dist", "release", "mac-arm64", "Scout.app"),
+    join(root, "apps", "macos", "dist", "Scout.app"),
+  ];
+
+  const roots: string[] = [];
+  const seen = new Set<string>();
+  const add = (dir: string) => {
+    const normalized = resolve(dir);
+    if (!seen.has(normalized)) {
+      seen.add(normalized);
+      roots.push(normalized);
+    }
+  };
+  add(start);
+  for (const child of listChildDirs(start)) add(child);
+  let current = dirname(start);
+  while (true) {
+    add(current);
+    const parent = dirname(current);
+    if (parent === current) break;
+    current = parent;
+  }
+
+  for (const root of roots) {
+    for (const candidate of candidates(root)) {
+      if (pathExists(candidate) && !isDisallowedRepoCandidate(candidate, realPathOf)) {
+        return candidate;
+      }
+    }
+  }
+  return null;
+}
+
+/** A repo checkout build (`apps/macos/dist/Scout.app` or `apps/electron/dist/release/.../Scout.app`), not an install. */
 function isRepoBuildOutput(bundlePath: string): boolean {
-  const distDir = dirname(bundlePath);
-  return basename(distDir) === "dist" && basename(dirname(distDir)) === "macos";
+  const normalized = resolve(bundlePath);
+  const distDir = dirname(normalized);
+  if (basename(distDir) === "dist" && basename(dirname(distDir)) === "macos") {
+    return true;
+  }
+  return normalized.includes("/apps/electron/dist/release/");
+}
+
+function isElectronRollbackBackup(bundlePath: string): boolean {
+  const normalized = resolve(bundlePath);
+  return normalized.includes("/apps/electron/dist/previous/")
+    || normalized.includes("/apps/electron/dist/release.prev/");
 }
 
 export type InstalledAppSelectionOptions = {
@@ -166,7 +238,7 @@ export function excludedAppLocation(
   options: InstalledAppSelectionOptions = {},
 ): string | null {
   if (isRepoBuildOutput(candidate)) return "a checkout build";
-  if (candidate.includes(".openscout-previous")) return "an install backup";
+  if (candidate.includes(".openscout-previous") || isElectronRollbackBackup(candidate)) return "an install backup";
   if (isUnder(candidate, join(home, "Downloads"))) return "Downloads";
   if (isUnder(candidate, join(home, ".Trash")) || /\/\.Trash(?:es)?(?:\/|$)/.test(candidate)) return "the Trash";
   const temporary = ["/tmp", "/private/tmp", "/var/folders", "/private/var/folders", options.tmpdir ?? tmpdir()];

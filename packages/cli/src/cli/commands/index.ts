@@ -161,8 +161,13 @@ export async function loadScoutCommandHandler(name: ScoutCommandName): Promise<S
       return (await import("./post.ts")).runPostCommand;
     case "track":
       return (await import("./track.ts")).runTrackCommand;
-    case "desk":
-      return (await import("./desk.ts")).runDeskCommand;
+    case "desk": {
+      const { runDeskCommand } = await import("./desk.ts");
+      return (context, args) => runDeskCommand(context, args, async (ctx, argv) => {
+        const { runMenuCommand } = await import("./menu.ts");
+        await runMenuCommand(ctx, argv);
+      });
+    }
     case "workspace":
       return (await import("./workspace.ts")).runWorkspaceCommand;
     case "agent":
