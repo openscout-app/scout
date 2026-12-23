@@ -19,7 +19,7 @@ import {
 } from "@openscout/protocol";
 import { isLoopbackProofOrigin, requestScoutBrokerJson } from "@openscout/runtime/client";
 import { resolveBrokerSocketPathForBaseUrl } from "@openscout/runtime/daemon";
-import { readBrokerDecisions } from "../cli-adapters.ts";
+import { readBrokerDecisions } from "../../lib/core/decisions.ts";
 import { readBoardForTool } from "../board-tools.ts";
 import {
   cancelScoutFlight,
@@ -41,10 +41,10 @@ import {
   type ScoutMcpAppWorkSnapshot,
 } from "../mcp-apps.ts";
 import { loadScoutMeshOverview } from "../../lib/core/mesh/overview.ts";
-import { chatListeningRequest } from "../cli-adapters.ts";
+import { chatListeningRequest } from "../../lib/core/chat-listening.ts";
 import { basename, resolve } from "node:path";
 import { createScoutComputerClient, createScoutWindowManager } from "@openscout/runtime";
-import { readObservedSessionBrief, readObservedSessionFleetRadar, readObservedSessionRadar } from "../cli-adapters.ts";
+import { readObservedSessionBrief, readObservedSessionFleetRadar, readObservedSessionRadar } from "../../lib/core/runtime-read.ts";
 
 export function registerScoutMcpAppSurfaces(
   ctx: McpServerContext,

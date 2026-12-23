@@ -41,7 +41,7 @@ import { detectCurrentLiveTerminalSession } from "@openscout/runtime/harnesses";
 import { createScoutAgentCard, upScoutAgent } from "../lib/core/agents/service.ts";
 import { readScoutTailEvents } from "../lib/core/tail/service.ts";
 import { scoutAskHandler as defaultScoutAskHandler } from "../lib/core/broker/ask.ts";
-import { readObservedSessionBrief, readObservedSessionFleetRadar, readObservedSessionRadar } from "./cli-adapters.ts";
+import { readObservedSessionBrief, readObservedSessionFleetRadar, readObservedSessionRadar } from "../lib/core/runtime-read.ts";
 
 export function defaultScoutMcpDependencies(
   env: NodeJS.ProcessEnv,

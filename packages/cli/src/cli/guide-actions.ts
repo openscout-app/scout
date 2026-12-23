@@ -18,7 +18,7 @@ import { readGuideSignIns } from "./guide-auth.ts";
 import type { GuideIO } from "./guide-commands.ts";
 import { line, t, type Line, type Tone } from "./guide-frame.ts";
 import { parseAskCommandOptions, parseRadarCommandOptions } from "./options.ts";
-import { readObservedSessionRadar } from "./runtime-read.ts";
+import { readObservedSessionRadar } from "../lib/core/runtime-read.ts";
 
 const MAX_ROWS = 8;
 const width = Bun.stringWidth;

@@ -27,7 +27,7 @@ import {
   type DirectHarnessRunOutput,
 } from "../lib/core/broker/direct-fallback.ts";
 import { ScoutFlightWaitError } from "../lib/core/broker/service.ts";
-import { MAX_MCP_PROMPT_FILE_BYTES, readMcpPromptFile, resolveMcpPromptBody } from "../cli/input-file.ts";
+import { MAX_MCP_PROMPT_FILE_BYTES, readMcpPromptFile, resolveMcpPromptBody } from "../lib/core/input-file.ts";
 import { parseAskCommandOptions } from "../cli/options.ts";
 import { runAskWithOptions } from "../cli/commands/ask.ts";
 import { parseWaitCommandOptions } from "../cli/commands/wait.ts";

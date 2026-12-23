@@ -2,8 +2,8 @@ import { lstat, readFile, stat } from "node:fs/promises";
 import { isAbsolute } from "node:path";
 import { SCOUT_TASK_CALLBACK_MAX_CODE_LENGTH, type ScoutTaskCallback } from "@openscout/protocol";
 
-import { ScoutCliError } from "./errors.ts";
-import { formatCallerInputError } from "../lib/core/broker/broker-capability.ts";
+import { ScoutCliError } from "../shared/errors.ts";
+import { formatCallerInputError } from "./broker/broker-capability.ts";
 
 /** Hard ceiling for MCP `promptFile` brief files (512 KiB). */
 export const MAX_MCP_PROMPT_FILE_BYTES = 512 * 1024;

@@ -35,7 +35,7 @@ import { requestScoutBrokerJson } from "@openscout/runtime/client";
 import { loadScoutMeshOverview, type ScoutMeshMachine, type ScoutMeshOverview } from "../../lib/core/mesh/overview.ts";
 import { basename, resolve } from "node:path";
 import * as z from "zod/v4";
-import { readObservedSessionRadar } from "../cli-adapters.ts";
+import { readObservedSessionRadar } from "../../lib/core/runtime-read.ts";
 import { sessionRadarRef } from "../radar-text.ts";
 
 export function registerAgentDiscoveryTools(ctx: McpServerContext): void {

@@ -40,8 +40,8 @@ import type {
 import type { ScoutCommandContext } from "../context.ts";
 import { defaultScoutContextDirectory } from "../context.ts";
 import { ScoutCliError } from "../errors.ts";
-import { readCliInputFile } from "../input-file.ts";
-import { parseObservedSessionSelector, readObservedSessionMaterials } from "../runtime-read.ts";
+import { readCliInputFile } from "../../lib/core/input-file.ts";
+import { parseObservedSessionSelector, readObservedSessionMaterials } from "../../lib/core/runtime-read.ts";
 import type { ObservedSessionMaterials } from "@openscout/protocol";
 import { scoutBrokerPaths } from "@openscout/protocol";
 import {

@@ -21,7 +21,7 @@ import {
   type ObservedSessionRadar,
   type ProviderExecutionIdentity,
 } from "@openscout/protocol";
-import { readBrokerDecisions } from "./cli-adapters.ts";
+import { readBrokerDecisions } from "../lib/core/decisions.ts";
 import { SCOUT_ERROR_ORIGINS } from "../lib/core/broker/broker-capability.ts";
 import type { DirectHarnessRunner, FallbackRunReporter } from "../lib/core/broker/direct-fallback.ts";
 import type { AskRuntimeRetryOptions } from "../lib/core/broker/ask-runtime-retry.ts";
@@ -78,7 +78,7 @@ import type {
   ReadObservedSessionBriefOptions,
   ReadObservedSessionFleetRadarOptions,
   ReadObservedSessionRadarOptions,
-} from "./cli-adapters.ts";
+} from "../lib/core/runtime-read.ts";
 import type { ProviderUsageReport } from "../lib/core/providers/usage-report.ts";
 import type { FleetProviderUsageReport, MachineProviderUsageResult } from "../lib/core/mesh/provider-quotas.ts";
 import type { AddressQueryServiceDeps } from "./address-service.ts";

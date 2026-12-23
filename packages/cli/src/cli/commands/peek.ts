@@ -12,7 +12,7 @@ import { defaultScoutContextDirectory, type ScoutCommandContext } from "../conte
 import { ScoutCliError } from "../errors.ts";
 import { INTERPRET_HELP, INTERPRET_USAGE, writeFacts, type Interpreter, type InterpretTarget } from "../interpret.ts";
 import { parsePeekCommandOptions } from "../options.ts";
-import { normalizeObservedSessionBriefOptions, readObservedSessionBrief, type ReadObservedSessionBriefOptions } from "../runtime-read.ts";
+import { normalizeObservedSessionBriefOptions, readObservedSessionBrief, type ReadObservedSessionBriefOptions } from "../../lib/core/runtime-read.ts";
 import { formatCompactAgeSeconds } from "./radar.ts";
 
 export const PEEK_WATCH_INTERVAL_MS = 2_000;

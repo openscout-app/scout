@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "description": "Shrink-only boundary ratchet for packages/cli/src (workspace escapes, layer inversions, sibling command edges, hot-path O(N) scans, cold-start heavy imports, command process.exit, bare service.ts files, uncurated @openscout/runtime imports, and broker/service.ts value fan-in). Counts may only decrease toward 0.",
-  "totalHits": 304,
+  "totalHits": 295,
   "rules": {
     "workspace_escape": {
       "packages/cli/src/cli/doctor-checks.ts": 2,
@@ -13,9 +13,8 @@
       "packages/cli/src/lib/host/reconcile.ts": 1
     },
     "mcp_imports_cli": {
-      "packages/cli/src/mcp/cli-adapters.ts": 11,
+      "packages/cli/src/mcp/cli-adapters.ts": 4,
       "packages/cli/src/mcp/computer-tools.ts": 1,
-      "packages/cli/src/mcp/local-tool-profile.ts": 1,
       "packages/cli/src/mcp/radar-text.ts": 1,
       "packages/cli/src/mcp/session-send.ts": 1
     },
@@ -29,7 +28,6 @@
       "packages/cli/src/cli/commands/app.ts": 1,
       "packages/cli/src/cli/commands/ask.ts": 2,
       "packages/cli/src/cli/commands/board.ts": 1,
-      "packages/cli/src/cli/commands/chat-client.ts": 1,
       "packages/cli/src/cli/commands/chat-connect.ts": 2,
       "packages/cli/src/cli/commands/chat.ts": 4,
       "packages/cli/src/cli/commands/computer.ts": 7,

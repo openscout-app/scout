@@ -19,7 +19,7 @@ import {
   readObservedSessionRadar,
   type ReadObservedSessionFleetRadarOptions,
   type ReadObservedSessionRadarOptions,
-} from "../runtime-read.ts";
+} from "../../lib/core/runtime-read.ts";
 
 export const RADAR_HELP = `scout radar — live read-only fleet brief of observed sessions
 

@@ -16,15 +16,18 @@ import {
   type ObservedSessionMaterials,
   type ObservedSessionRadar,
 } from "@openscout/protocol";
-import type { ScoutCommandContext } from "./context.ts";
-import { ScoutCliError } from "./errors.ts";
+import { ScoutCliError } from "../shared/errors.ts";
 import {
   findRemoteMachineForNodeId,
   parseCanonicalSessionRef,
   readObservedSessionBriefOnMachine,
   readObservedSessionRadarAllHosts,
   readObservedSessionRadarOnMachine,
-} from "../lib/core/mesh/session-brief.ts";
+} from "./mesh/session-brief.ts";
+
+export type ScoutRuntimeEnvContext = {
+  env: NodeJS.ProcessEnv;
+};
 
 export type ReadObservedSessionRadarOptions = {
   on?: string;
@@ -53,7 +56,7 @@ function isValidSelectorPart(value: string | undefined): value is string {
 
 /** Read the selected broker only. No web cookie, app startup, or local fallback. */
 export async function readScoutRuntimeJson<T>(
-  context: Pick<ScoutCommandContext, "env">,
+  context: ScoutRuntimeEnvContext,
   path: string,
   options: { signal?: AbortSignal } = {},
 ): Promise<T> {
@@ -128,7 +131,7 @@ export function parseObservedSessionSelector(args: string[]): ObservedSessionIde
   return { nodeId, harness, nativeSessionId };
 }
 
-export async function readObservedSessionMaterials(context: ScoutCommandContext, identity: ObservedSessionIdentity): Promise<ObservedSessionMaterials> {
+export async function readObservedSessionMaterials(context: ScoutRuntimeEnvContext, identity: ObservedSessionIdentity): Promise<ObservedSessionMaterials> {
   const params = new URLSearchParams(identity);
   const result = await readScoutRuntimeJson<ObservedSessionMaterials>(context, `/v1/observed-sessions/materials?${params}`);
   if (result.schema !== "scout.session-materials/v1" || result.identity?.nodeId !== identity.nodeId || result.identity?.harness !== identity.harness || result.identity?.nativeSessionId !== identity.nativeSessionId) throw new ScoutCliError("session_materials_identity_mismatch");
@@ -182,7 +185,7 @@ export function buildObservedSessionRadarQuery(opts: ReadObservedSessionRadarOpt
 }
 
 export async function readObservedSessionRadar(
-  context: Pick<ScoutCommandContext, "env">,
+  context: ScoutRuntimeEnvContext,
   opts: ReadObservedSessionRadarOptions & { signal?: AbortSignal } = {},
 ): Promise<ObservedSessionRadar> {
   const params = buildObservedSessionRadarQuery(opts);
@@ -213,7 +216,7 @@ export async function readObservedSessionRadar(
 }
 
 export async function readObservedSessionFleetRadar(
-  context: Pick<ScoutCommandContext, "env">,
+  context: ScoutRuntimeEnvContext,
   opts: ReadObservedSessionFleetRadarOptions = {},
 ): Promise<ObservedSessionFleetRadar> {
   const params = buildObservedSessionRadarQuery(opts);
@@ -292,7 +295,7 @@ export function buildObservedSessionBriefQuery(opts: ReadObservedSessionBriefOpt
 }
 
 export async function readObservedSessionBrief(
-  context: Pick<ScoutCommandContext, "env">,
+  context: ScoutRuntimeEnvContext,
   opts: ReadObservedSessionBriefOptions,
 ): Promise<ObservedSessionBrief> {
   const normalized = normalizeObservedSessionBriefOptions(opts);
@@ -357,7 +360,7 @@ export type ReadNormalizedSessionOptions = Omit<ReadObservedSessionBriefOptions,
  * protocol's Zod contract, so a drifting runtime fails loudly here.
  */
 export async function readNormalizedSession(
-  context: Pick<ScoutCommandContext, "env">,
+  context: ScoutRuntimeEnvContext,
   opts: ReadNormalizedSessionOptions,
   options: { signal?: AbortSignal } = {},
 ): Promise<NormalizedSession> {
@@ -377,7 +380,7 @@ export async function readNormalizedSession(
 
 /** The bounded, redacted original records behind one normalized item's `rawRef`. */
 export async function readSessionRawSlice(
-  context: Pick<ScoutCommandContext, "env">,
+  context: ScoutRuntimeEnvContext,
   opts: { rawRef: SessionRawRef; nodeId?: string },
   options: { signal?: AbortSignal } = {},
 ): Promise<SessionRawSlice> {

@@ -28,7 +28,9 @@ import {
   validateTaskReply,
   flightCompletion,
 } from "@openscout/protocol";
-import { readTaskImage, readBrokerDecisions, renderDecisionView, resolveMcpPromptBody } from "../cli-adapters.ts";
+import { readBrokerDecisions, renderDecisionView } from "../../lib/core/decisions.ts";
+import { resolveMcpPromptBody } from "../../lib/core/input-file.ts";
+import { readTaskImage } from "../../lib/core/task-image.ts";
 import { assertBrokerNodeCapability } from "../../lib/core/broker/broker-capability.ts";
 import { SCOUT_DECISION_TOOL_META, SCOUT_RADAR_TOOL_META, SCOUT_ROOMS_TOOL_META } from "../mcp-apps.ts";
 import { loadScoutMeshOverview, renderScoutMeshOverviewLines } from "../../lib/core/mesh/overview.ts";

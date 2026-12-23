@@ -18,14 +18,14 @@ import { resolveBrokerSocketPathForBaseUrl } from "@openscout/runtime/daemon";
 import { detectCodingAgentHost, detectRexBlockHarness } from "@openscout/runtime";
 import * as z from "zod/v4";
 import type { ScoutFlightRecord } from "../../lib/core/broker/service.ts";
+import { readProviderUsage } from "../cli-adapters.ts";
+import { resolveRadarProjectFilter } from "../../lib/core/radar-filters.ts";
 import {
   readNormalizedSession,
   readObservedSessionRadar,
-  readProviderUsage,
   readSessionRawSlice,
-  resolveRadarProjectFilter,
   type ReadObservedSessionRadarOptions,
-} from "../cli-adapters.ts";
+} from "../../lib/core/runtime-read.ts";
 import { readProvidersAdvice, readProvidersSnapshot, resolveExplicitSessionId } from "../../lib/core/providers/providers-service.ts";
 import {
   addressListQueryInputSchema,
