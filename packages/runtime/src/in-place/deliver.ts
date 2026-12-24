@@ -1,3 +1,4 @@
+import { ownsCodexThreadProcess } from "@openscout/agent-sessions/local";
 import { findClaudeBackground } from "./claude-attach.js";
 import { resolveSessionDeliveryLadder } from "./ladder.js";
 import { COMPOSER_METHODS, TERMINAL_METHODS, computerAgentCan, submitComputerAgentComposer, typeIntoTtyWithComputerAgent } from "./computer-agent-composer.js";
@@ -1196,16 +1197,23 @@ export async function codexThreadLockHolders(sessionId: string): Promise<Array<{
   return holders;
 }
 
+/** A Scout-owned writer belongs to normal broker delivery. Classify each
+ * holder separately so a different process can still own a visible surface. */
+export function codexLockHost(sessionId: string, holder: { pid: number; command: string }): "scout" | "desktop" | "terminal" {
+  if (ownsCodexThreadProcess(sessionId, holder.pid)) return "scout";
+  return CODEX_DESKTOP_PROCESS.test(holder.command) ? "desktop" : "terminal";
+}
+
 /** Codex processes with the thread open in a terminal, not in the ChatGPT app. */
 export async function codexThreadHolderPids(sessionId: string): Promise<number[]> {
   return (await codexThreadLockHolders(sessionId))
-    .filter((holder) => !CODEX_DESKTOP_PROCESS.test(holder.command) && Number.isInteger(holder.pid))
+    .filter((holder) => codexLockHost(sessionId, holder) === "terminal" && Number.isInteger(holder.pid))
     .map((holder) => holder.pid);
 }
 
 /** ChatGPT.app and Codex.app are both desktop holders; the export keeps its old name. */
 export async function codexThreadHeldByChatGPTApp(sessionId: string): Promise<boolean> {
-  return (await codexThreadLockHolders(sessionId)).some((holder) => CODEX_DESKTOP_PROCESS.test(holder.command));
+  return (await codexThreadLockHolders(sessionId)).some((holder) => codexLockHost(sessionId, holder) === "desktop");
 }
 
 /** The URL handler fills the composer; no Accessibility grant or Return key. */
