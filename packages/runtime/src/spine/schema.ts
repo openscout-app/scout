@@ -436,6 +436,40 @@ CREATE INDEX IF NOT EXISTS idx_peer_mirror_origin_gen ON peer_mirror(origin_node
 CREATE INDEX IF NOT EXISTS idx_peer_mirror_conversation ON peer_mirror(conversation_id, coll, created_at, origin_node_id, id) WHERE conversation_id IS NOT NULL;
 `;
 
+/** The first non-empty string of the work links `invocationWorkId()` reads, in the same order. */
+export const SPINE_INVOCATION_WORK_ID_SQL = "COALESCE(" + [
+  "$.collaborationRecordId", "$.metadata.collaborationRecordId", "$.metadata.workId",
+  "$.context.collaborationRecordId", "$.context.collaboration.recordId",
+].map(path => `CASE WHEN json_type(data_json,'${path}') = 'text' THEN NULLIF(trim(json_extract(data_json,'${path}')),'') END`)
+  .join(", ") + ")";
+
+/** The Ready flag `taskReadyOf()` reads. Coordination queries repeat this predicate verbatim. */
+export const SPINE_FLIGHT_READY_SQL = "json_extract(data_json,'$.metadata.ready.state') = 'ready'";
+
+/** A chat's activity time: its last message, else its creation. */
+export const SPINE_CONVERSATION_ACTIVITY_SQL = "(CASE WHEN last_message_at > 0 THEN last_message_at ELSE created_at END)";
+
+/** Mirrored rows carry no columns for these times, so the index reads them from the record. */
+export const SPINE_MIRROR_CHAT_ACTIVITY_SQL = "(CASE"
+  + " WHEN json_type(data_json,'$.lastMessageAt') = 'integer' AND json_extract(data_json,'$.lastMessageAt') > 0 THEN json_extract(data_json,'$.lastMessageAt')"
+  + " WHEN json_type(data_json,'$.createdAt') = 'integer' AND json_extract(data_json,'$.createdAt') > 0 THEN json_extract(data_json,'$.createdAt')"
+  + " ELSE 0 END)";
+export const SPINE_MIRROR_WORK_ACTIVITY_SQL = "(CASE"
+  + " WHEN json_type(data_json,'$.updatedAt') = 'integer' AND json_extract(data_json,'$.updatedAt') >= 0 THEN json_extract(data_json,'$.updatedAt')"
+  + " ELSE created_at END)";
+
+const SPINE_COORDINATION_INDEX_DDL = `
+CREATE INDEX IF NOT EXISTS idx_invocation_work ON invocation(work_id, created_at DESC, id DESC) WHERE work_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_invocation_unlinked ON invocation(created_at DESC, id DESC) WHERE work_id IS NULL;
+CREATE INDEX IF NOT EXISTS idx_invocation_message ON invocation(message_id) WHERE message_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_flight_ready ON flight(updated_at DESC, id DESC) WHERE ${SPINE_FLIGHT_READY_SQL};
+CREATE INDEX IF NOT EXISTS idx_conversation_activity ON conversation(${SPINE_CONVERSATION_ACTIVITY_SQL} DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_peer_mirror_chat_activity ON peer_mirror(${SPINE_MIRROR_CHAT_ACTIVITY_SQL} DESC, origin_node_id DESC, id DESC)
+  WHERE deleted = 0 AND coll = 'conversation';
+CREATE INDEX IF NOT EXISTS idx_peer_mirror_work_activity ON peer_mirror(${SPINE_MIRROR_WORK_ACTIVITY_SQL} DESC, origin_node_id DESC, id DESC)
+  WHERE deleted = 0 AND coll = 'work';
+`;
+
 type StoreMetaRow = {
   node_id: string;
   store_id: string;
@@ -514,6 +548,12 @@ export function initializeSpineSchema(
     }
     db.exec(`CREATE INDEX IF NOT EXISTS work_project ON work(project_id,updated_at DESC,id DESC) WHERE project_id IS NOT NULL;
       CREATE INDEX IF NOT EXISTS idx_peer_mirror_work ON peer_mirror(work_id,created_at DESC,origin_node_id,id,coll) WHERE work_id IS NOT NULL;`);
+    // Coordination reads join an ask to its work item without scanning every ask.
+    const invocationColumns = db.query<{ name: string }>("PRAGMA table_xinfo(invocation)").all();
+    if (!invocationColumns.some(c => c.name === "work_id")) {
+      db.exec(`ALTER TABLE invocation ADD COLUMN work_id TEXT GENERATED ALWAYS AS (${SPINE_INVOCATION_WORK_ID_SQL}) VIRTUAL`);
+    }
+    db.exec(SPINE_COORDINATION_INDEX_DDL);
     // Domain writes follow their log insert in the same transaction. Parent
     // arrival also invalidates snapshots: children may have arrived first.
     const parentFields = ["authorityNodeId", "shareMode"];

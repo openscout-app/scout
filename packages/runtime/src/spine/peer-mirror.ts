@@ -6,6 +6,7 @@ import {
   type SpineCollection,
   type SpineRecordObject,
 } from "./types.js";
+import { SPINE_MIRROR_CHAT_ACTIVITY_SQL, SPINE_MIRROR_WORK_ACTIVITY_SQL } from "./schema.js";
 import type { SpineWriter } from "./writer.js";
 
 /**
@@ -110,6 +111,25 @@ const MIRROR_UPSERT_SQL = MIRROR_INSERT_SQL + `
     received_at = excluded.received_at, data_json = excluded.data_json`;
 
 const SHARED = new Set<string>(PEER_SHARED_COLLECTIONS);
+
+function mirrorActivity(coll: "conversation" | "work") {
+  const at = coll === "work" ? SPINE_MIRROR_WORK_ACTIVITY_SQL : SPINE_MIRROR_CHAT_ACTIVITY_SQL;
+  const where = `deleted = 0 AND coll = '${coll}'`;
+  const order = `ORDER BY ${at} DESC, origin_node_id DESC, id DESC`;
+  return {
+    page: `SELECT *, ${at} AS at FROM peer_mirror WHERE ${where} AND ${at} < ?1 ${order} LIMIT ?2`,
+    ties: `SELECT * FROM peer_mirror WHERE ${where} AND ${at} = ?1 ${order}`,
+  };
+}
+/** Coordination reads of the mirror. Exported so the query-plan test reads the same text. */
+export const MIRROR_COORDINATION_SQL = {
+  conversation: mirrorActivity("conversation"),
+  work: mirrorActivity("work"),
+  byId: "SELECT * FROM peer_mirror WHERE id = ?1 AND coll = ?2 AND deleted = 0",
+  // Reads the live-work partial index only: one entry per mirrored work item.
+  workStates: `SELECT origin_node_id AS origin, json_extract(data_json,'$.status') AS status, COUNT(*) AS n
+    FROM peer_mirror WHERE deleted = 0 AND coll = 'work' GROUP BY 1, 2`,
+};
 
 function toCursor(row: CursorRow): PeerCursor {
   return {
@@ -429,18 +449,28 @@ export class SpinePeerMirror {
     });
   }
 
-  /** Inspect only projection inputs; never copy mirrored bodies into the read model. */
-  *coordinationRows(): Generator<PeerMirrorRow> {
-    let key = ["", "", ""];
-    for (;;) {
-      const rows = this.db.query<MirrorRow>(`SELECT * FROM peer_mirror
-        WHERE (origin_node_id,coll,id) > (?1,?2,?3) AND deleted=0 AND coll IN ('conversation','work')
-        ORDER BY origin_node_id,coll,id LIMIT 128`).all(...key);
-      if (!rows.length) return;
-      for (const row of rows) yield toRow(row);
-      const last = rows.at(-1)!;
-      key = [last.origin_node_id, last.coll, last.id];
-    }
+  /**
+   * Mirrored chats or work newest first by activity time, through an index.
+   * Returns every row of the last time it reads, so `before` can be that time.
+   */
+  coordinationRecent(coll: "conversation" | "work", before: number, limit: number): { rows: PeerMirrorRow[]; at: number; more: boolean } {
+    const sql = MIRROR_COORDINATION_SQL[coll];
+    const rows = this.db.query<MirrorRow & { at: number }>(sql.page).all(before, limit);
+    if (rows.length < limit) return { rows: rows.map(toRow), at: -Infinity, more: false };
+    const last = rows.at(-1)!.at;
+    const seen = new Set(rows.map(r => r.origin_node_id + "\0" + r.id));
+    const ties = this.db.query<MirrorRow>(sql.ties).all(last).filter(r => !seen.has(r.origin_node_id + "\0" + r.id));
+    return { rows: [...rows, ...ties].map(toRow), at: last, more: true };
+  }
+
+  /** One mirrored chat or work item by ID, from each origin that holds it. */
+  coordinationById(coll: "conversation" | "work", id: string): PeerMirrorRow[] {
+    return this.db.query<MirrorRow>(MIRROR_COORDINATION_SQL.byId).all(id, coll).map(toRow);
+  }
+
+  /** Mirrored work counts by origin and status, for the Work header. */
+  coordinationWorkStates(): Array<{ origin: string; status: string | null; n: number }> {
+    return this.db.query<{ origin: string; status: string | null; n: number }>(MIRROR_COORDINATION_SQL.workStates).all();
   }
 
   /** Invalidations need continuity and reset boundaries, not the rows themselves. */
