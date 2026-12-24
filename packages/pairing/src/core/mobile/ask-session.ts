@@ -122,6 +122,7 @@ const REFUSAL_MESSAGES: Record<string, string> = {
   session_blocked: "This session is waiting on a prompt in its terminal. Answer that first, then send again.",
   busy: "This session is busy right now, so nothing was sent. Send again when it finishes.",
   activity_unknown: "Scout couldn't tell whether this session is idle right now, so nothing was sent. Send again in a moment.",
+  sandbox_reuse_refused: "This session’s sandbox policy prevents Scout from reopening it. Nothing was sent.",
   sandbox_session_input_denied: "This session runs under a sandbox policy, so direct host input was refused and nothing was sent.",
   in_place_failed: "Scout could not confirm whether input reached this session. Keep this reply; do not send a new copy.",
   scout_app_unavailable: "This session is open in the ChatGPT app. Send the reply there, or use Scout's draft mode on this Mac; nothing was sent.",
@@ -152,7 +153,7 @@ function sessionReplyResultFromAsk(
     const code = diagnostic && "sessionWakeReason" in diagnostic && diagnostic.sessionWakeReason
       ? diagnostic.sessionWakeReason
       : "delivery_failed";
-    return mobileAskSessionRefusal(code);
+    return mobileAskSessionRefusal(code, { requestProvenUnaccepted: result.requestProvenUnaccepted });
   }
 
   let submission;

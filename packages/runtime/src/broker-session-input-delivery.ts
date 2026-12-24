@@ -1,4 +1,5 @@
 import type { ActorIdentity, MessageRecord, ScoutDeliverRequest, ScoutDeliverResponse, ScoutSessionInputReceipt } from "@openscout/protocol";
+import { blocksHostSessionReuse } from "./permission-policy.js";
 import type { BrokerDeliveryAcceptanceServiceOptions } from "./broker-delivery-acceptance-service.js";
 import { deliveryRequestMessageId } from "./broker-delivery-receipt-recovery.js";
 import { dispatchRequest } from "./broker-delivery-routing.js";
@@ -99,7 +100,7 @@ export async function acceptSessionInput(
   const targetAgentId = [...matchingActors][0] ?? flatDispatchSessionId(harness, sessionId);
   // Enforce actor-level sandbox policy BEFORE submitting input to any live host session.
   const targetActor = snapshot.actors[targetAgentId] ?? snapshot.agents[targetAgentId];
-  if (targetActor?.metadata?.sandbox !== undefined) {
+  if (blocksHostSessionReuse(harness, targetActor?.metadata)) {
     return reject(
       "sandbox_session_input_denied",
       "Direct host session input is refused for an agent governed by a sandbox policy.",

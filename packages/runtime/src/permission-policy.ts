@@ -4,7 +4,21 @@ import {
   type ScoutPermissionProfile,
 } from "@openscout/protocol";
 
-export type CodexSandboxMode = "read-only" | "workspace-write" | "danger-full-access";
+const CODEX_SANDBOX_MODES = ["read-only", "workspace-write", "danger-full-access"] as const;
+export type CodexSandboxMode = typeof CODEX_SANDBOX_MODES[number];
+
+/** Codex cards store their CLI permission mode in the same field as Scout sandbox requests. */
+export function isCodexSandboxMode(value: unknown): value is CodexSandboxMode {
+  return CODEX_SANDBOX_MODES.some(mode => mode === value);
+}
+
+/** Only known native Codex modes permit host input. Unknown policies fail closed. */
+export function blocksHostSessionReuse(harness: string, metadata?: Record<string, unknown>): boolean {
+  const profile = metadata?.permissionProfile;
+  if (typeof profile === "string" && normalizeScoutPermissionProfile(profile) === "external_sandbox") return true;
+  return metadata?.sandbox !== undefined && !(harness === "codex" && isCodexSandboxMode(metadata.sandbox));
+}
+
 export type CodexApprovalPolicy = "untrusted" | "on-request" | "on-failure" | "never";
 export type PermissionEnforcementLevel = "native" | "advisory" | "unsupported";
 
