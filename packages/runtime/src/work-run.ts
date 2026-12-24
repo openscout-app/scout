@@ -8,7 +8,7 @@ import {
 /** Only the checkpoint, acceptance and tracker writers populate this ledger. */
 export type RunState = Partial<Pick<RunObservedState,
   "acceptedById" | "probeResults" | "turns" | "zeroDeltaTurns" | "retriesByDigest" | "writerLost" | "quotaNoRung"
->> & { handoff?: ScoutHandoff; handoffSeq?: number; lastSeenProbeDigest?: string };
+>> & { handoff?: ScoutHandoff; handoffSeq?: number; lastSeenProbeDigest?: string; operatorPostTimestamps?: number[] };
 
 export function runStateOf(record: WorkItemRecord): RunState {
   return (record.metadata?.runState ?? {}) as RunState;

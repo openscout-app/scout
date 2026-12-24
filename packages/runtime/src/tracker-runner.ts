@@ -1,6 +1,7 @@
-import { initialWakeMetadata, linkedRun, planCheckbackWake, type CheckbackWorkReader } from "./checkback-wake.js";
+import { appendDailyOfferLedger, initialWakeMetadata, linkedRun, planCheckbackWake, recordContractOperatorPosts, type CheckbackWorkReader } from "./checkback-wake.js";
 import { createHash, randomUUID } from "node:crypto";
 import {
+  readScoutRoutineOfferLedger,
   SCOUT_TRACKER_LIMITS,
   type DurableAction,
   type WorkItemRecord,
@@ -390,6 +391,7 @@ export class TrackerRunner {
       };
 
       let postId = meta.postId;
+      let postedAt: number | undefined;
       let wakeInvocationId = meta.wakeInvocationId;
       let wakeError = meta.wakeError;
       let firedStateKey = meta.firedStateKey;
@@ -429,12 +431,13 @@ export class TrackerRunner {
             try {
               const posted = await this.deps.post({ tracker: leased, text, links });
               postId = posted.id;
+              postedAt = this.now();
             } catch (error) {
               this.deps.log?.(`[openscout-runtime] tracker ${leased.id} post failed: ${error instanceof Error ? error.message : String(error)}`);
             }
           }
           const deferred = callback?.wakeOn === "defer_success" && outcome === "succeeded";
-          if (!deferred && callback?.notifyDesk !== false && this.deps.desk) {
+          if (!deferred && callback?.notifyDesk !== false && this.deps.desk && (!gate || gate.allowOperatorPost)) {
             const isBad = outcome === "failed" || outcome === "timed_out";
             try {
               await this.deps.desk.callout({
@@ -515,6 +518,9 @@ export class TrackerRunner {
         const nextDue = outcome === "pending"
           ? Math.min(currentMeta.timeoutAt, completedAt + currentMeta.intervalMs)
           : currentMeta.dueAt;
+        const nextOfferLedger = postedAt !== undefined && currentMeta.recordId
+          ? appendDailyOfferLedger(readScoutRoutineOfferLedger(currentMeta.offerLedger) ?? undefined, [postedAt], completedAt)
+          : undefined;
         const next: DurableAction = {
           ...current,
           state: stopped ? "completed" : terminalActionState,
@@ -526,6 +532,7 @@ export class TrackerRunner {
             checks: checkNumber,
             dueAt: nextDue,
             lastCheck,
+            ...(nextOfferLedger ? { offerLedger: nextOfferLedger } : {}),
             ...(firedStateKey ? { firedStateKey } : {}),
             ...(postId ? { postId } : {}),
             ...(wakeInvocationId ? { wakeInvocationId } : {}),
@@ -533,6 +540,13 @@ export class TrackerRunner {
           },
         };
         const entries: BrokerJournalEntry[] = [{ kind: "durable.action.record", action: next }];
+        const postedWork = postedAt !== undefined && currentMeta.recordId
+          ? linkedRun(currentMeta.recordId, this.deps.getWorkItem)
+          : undefined;
+        const nextPostedWork = postedWork && postedAt !== undefined
+          ? recordContractOperatorPosts(postedWork, [postedAt], completedAt)
+          : undefined;
+        if (nextPostedWork) entries.push({ kind: "collaboration.record", record: nextPostedWork });
         // Record the handoff with the settling action. A failed wake leaves receipts available.
         if (wakeInvocationId) {
           for (const id of receipts) {
@@ -557,7 +571,9 @@ export class TrackerRunner {
           };
           entries.unshift({ kind: "durable.attempt.record", attempt });
         }
-        await this.deps.commitEntries(entries, async () => {});
+        await this.deps.commitEntries(entries, async () => {
+          if (nextPostedWork) await this.deps.applyWorkItem?.(nextPostedWork);
+        });
       });
 
       if (outcome !== "pending") {

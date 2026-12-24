@@ -397,4 +397,27 @@ describe("contracted tracker dispatch", () => {
     expect(h.actions.get(action.id)?.metadata?.wakeGate).toMatchObject({ reason: "awaiting_acceptance", verdict: "review" });
     expect(h.wakes).toHaveLength(0);
   });
+
+  test("enforces runContract operatorPostsPerDay across separate trackers and suppresses desk alerts when capped", async () => {
+    const work = contractedWork();
+    work.runContract.budgets.maxTurns = 3;
+    work.runContract.budgets.operatorPostsPerDay = 1;
+    let digest = "failure-1";
+    const h = createTestHarness({ work, probe: async () => ({ state: "failed", summary: "Still red", digest }) });
+    h.runner.start();
+    await h.runner.create({ probe, recordId: work.id, callback: { wakeAgent: "agent-a" } });
+    await h.runner.checkDue();
+    expect(h.posts).toHaveLength(1);
+    expect(h.callouts).toHaveLength(1);
+    expect(h.looseEnds).toHaveLength(1);
+    expect(h.wakes).toHaveLength(1);
+    expect((work.metadata?.runState as { operatorPostTimestamps?: number[] })?.operatorPostTimestamps).toHaveLength(1);
+    digest = "failure-2";
+    await h.runner.create({ probe, recordId: work.id, callback: { wakeAgent: "agent-a" } });
+    await h.runner.checkDue();
+    expect(h.posts).toHaveLength(1);
+    expect(h.callouts).toHaveLength(1);
+    expect(h.looseEnds).toHaveLength(1);
+    expect(h.wakes).toHaveLength(2);
+  });
 });

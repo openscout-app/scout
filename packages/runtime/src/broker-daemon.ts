@@ -5342,6 +5342,7 @@ const workspaceSuggestionService = new WorkspaceSuggestionService({
 const routineRunner = new RoutineRunner({
   nodeId,
   getWorkItem: id => journal.getCollaborationRecord(id),
+  applyWorkItem: record => runtime.upsertCollaboration(record),
   listActions: () => journal.listDurableActions(),
   getAction: actionId => journal.getDurableAction(actionId),
   runDurableWrite,

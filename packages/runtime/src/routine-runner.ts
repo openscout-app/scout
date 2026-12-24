@@ -1,4 +1,4 @@
-import { initialWakeMetadata, linkedRun, planCheckbackWake, type CheckbackWorkReader } from "./checkback-wake.js";
+import { appendDailyOfferLedger, initialWakeMetadata, linkedRun, planCheckbackWake, recordContractOperatorPosts, type CheckbackWorkReader } from "./checkback-wake.js";
 import { randomUUID } from "node:crypto";
 import {
   readScoutRoutineOfferLedger,
@@ -14,6 +14,7 @@ import {
   type ScoutRoutineOfferLedger,
   type ScoutRoutineRun,
   type ScoutRoutineSuppressionReason,
+  type WorkItemRecord,
 } from "@openscout/protocol";
 import type { BrokerJournalEntry } from "./broker-mutations.js";
 import { runSandboxedFunction, type SandboxFunction, type SandboxRun } from "./task-callback-sandbox.js";
@@ -54,6 +55,7 @@ export interface RoutineDeskHooks {
 export interface RoutineRunnerDeps {
   nodeId: string;
   getWorkItem?: CheckbackWorkReader;
+  applyWorkItem?: (record: WorkItemRecord) => Promise<void>;
   listActions(): Iterable<DurableAction>;
   getAction(actionId: string): DurableAction | null;
   runDurableWrite: <T>(work: () => Promise<T>) => Promise<T>;
@@ -261,7 +263,7 @@ export class RoutineRunner {
     this.inFlight.add(actionId);
     try {
       const firedAt = this.now();
-      const leased = await this.deps.runDurableWrite(async () => {
+      const leaseResult = await this.deps.runDurableWrite(async () => {
         const current = this.deps.getAction(actionId);
         if (!isRoutine(current) || (wakeAt(current) ?? Infinity) > firedAt) return null;
         const meta = metadataOf(current);
@@ -286,12 +288,23 @@ export class RoutineRunner {
           leaseGeneration: current.leaseGeneration + 1, leaseExpiresAt: firedAt + LEASE_MS, updatedAt: firedAt,
         };
         await this.deps.commitEntries({ kind: "durable.action.record", action: next }, async () => {});
-        return next;
+        return {
+          leased: next,
+          contractBudget: gate && work ? {
+            workId: work.id,
+            allowOperatorPost: gate.decision.allowOperatorPost,
+            dailyOperatorPostsUsed: gate.dailyOperatorPostsUsed,
+            operatorPostsPerDayCap: gate.operatorPostsPerDayCap,
+          } : undefined,
+        };
       });
-      if (!leased) return;
+      if (!leaseResult) return;
+      const { leased, contractBudget } = leaseResult;
       const metadata = metadataOf(leased);
       const run = Number(metadata.runs ?? 0) + 1;
       const posts: string[] = [];
+      const postTimestamps: number[] = [];
+      let pendingContractPosts = 0;
       const lastFingerprint = typeof metadata.lastFingerprint === "string" ? metadata.lastFingerprint : undefined;
       let fingerprint: string | undefined;
       let suppressedPosts = 0;
@@ -299,7 +312,13 @@ export class RoutineRunner {
       // Held back for want of attention, not for want of news: the state is still unoffered.
       let heldForAttention = false;
       const attention = readAttentionState(metadata, firedAt);
-      let ledger: ScoutRoutineOfferLedger | undefined = attention.kind === "budget" ? attention.ledger : attention.kind === "held" ? attention.ledger : undefined;
+      let ledger: ScoutRoutineOfferLedger | undefined = attention.kind === "budget"
+        ? attention.ledger
+        : attention.kind === "held"
+          ? attention.ledger
+          : contractBudget
+            ? (readScoutRoutineOfferLedger(metadata.offerLedger) ?? undefined)
+            : undefined;
       const hold = (reason: ScoutRoutineSuppressionReason) => {
         suppressedPosts += 1;
         suppressionReason ??= reason;
@@ -316,10 +335,25 @@ export class RoutineRunner {
           const reason = scoutRoutineAttentionDecision(attention.budget, ledger!, this.now());
           if (reason) return hold(reason);
         }
+        if (contractBudget) {
+          if (!contractBudget.allowOperatorPost || contractBudget.dailyOperatorPostsUsed + pendingContractPosts >= contractBudget.operatorPostsPerDayCap) {
+            return hold("attention_budget");
+          }
+          pendingContractPosts += 1;
+        }
         const links = Array.isArray(input.links) ? input.links as ScoutPostLink[] : undefined;
-        const created = await this.deps.post({ routine: leased, text: input.text, links });
+        let created: { id: string };
+        try {
+          created = await this.deps.post({ routine: leased, text: input.text, links });
+        } catch (error) {
+          if (contractBudget) pendingContractPosts = Math.max(0, pendingContractPosts - 1);
+          throw error;
+        }
+        const postedAt = this.now();
         posts.push(created.id);
-        if (attention.kind === "budget") ledger = { ...ledger!, posts: [...ledger!.posts, this.now()] };
+        postTimestamps.push(postedAt);
+        if (attention.kind === "budget") ledger = { ...ledger!, posts: [...ledger!.posts, postedAt] };
+        else if (contractBudget) ledger = appendDailyOfferLedger(ledger, [postedAt], postedAt);
         return { id: created.id };
       };
       const fingerprintFn: SandboxFunction = async (arg) => {
@@ -370,7 +404,11 @@ export class RoutineRunner {
       };
       // Remember the fingerprint unless news was held back for attention: that state is still owed.
       const nextFingerprint = fingerprint !== undefined && result.ok && !heldForAttention ? fingerprint : lastFingerprint;
-      const nextLedger = ledger && attention.kind === "budget" ? pruneLedger(attention.budget, ledger, completedAt) : ledger;
+      const nextLedger = ledger && attention.kind === "budget"
+        ? pruneLedger(attention.budget, ledger, completedAt)
+        : ledger && contractBudget
+          ? appendDailyOfferLedger(ledger, [], completedAt)
+          : ledger;
       await this.deps.runDurableWrite(async () => {
         const current = this.deps.getAction(actionId);
         // Cancelled, or taken over after the lease ran out: this run's outcome is not the routine's.
@@ -398,10 +436,18 @@ export class RoutineRunner {
             ...(suppressedPosts ? { suppressedPosts, suppressionReason } : {}),
           },
         };
-        await this.deps.commitEntries([
+        const entries: BrokerJournalEntry[] = [
           { kind: "durable.attempt.record", attempt },
           { kind: "durable.action.record", action: next },
-        ], async () => {});
+        ];
+        const work = contractBudget && postTimestamps.length > 0
+          ? linkedRun(contractBudget.workId, this.deps.getWorkItem)
+          : undefined;
+        const nextWork = work ? recordContractOperatorPosts(work, postTimestamps, completedAt) : undefined;
+        if (nextWork) entries.push({ kind: "collaboration.record", record: nextWork });
+        await this.deps.commitEntries(entries, async () => {
+          if (nextWork) await this.deps.applyWorkItem?.(nextWork);
+        });
       });
       this.deps.log?.(`[openscout-runtime] routine ${actionId} (${metadata.title ?? ""}) run ${run} ${result.ok ? "ran" : `failed: ${result.error}`}; posts ${posts.join(", ") || "none"}${suppressedPosts ? `; held back ${suppressedPosts} (${suppressionReason})` : ""}`);
     } catch (error) {

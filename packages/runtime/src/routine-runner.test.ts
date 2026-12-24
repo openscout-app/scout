@@ -25,14 +25,17 @@ function harness(facts: () => Record<string, unknown> = () => ({ agents: 2 }), w
   const runner = new RoutineRunner({
     nodeId: "node-a",
     getWorkItem: id => work?.id === id ? work : undefined,
+    applyWorkItem: async record => { if (work) Object.assign(work, record); },
     listActions: () => actions.values(),
     getAction: id => actions.get(id) ?? null,
     runDurableWrite: work => work(),
-    commitEntries: async (entries: BrokerJournalEntry | BrokerJournalEntry[]) => {
-      for (const entry of Array.isArray(entries) ? entries : [entries]) {
+    commitEntries: async (entries: BrokerJournalEntry | BrokerJournalEntry[], apply) => {
+      const list = Array.isArray(entries) ? entries : [entries];
+      for (const entry of list) {
         if (entry.kind === "durable.action.record") actions.set(entry.action.id, entry.action);
         if (entry.kind === "durable.attempt.record") attempts.push(entry.attempt);
       }
+      await apply(list);
       return [];
     },
     post: async ({ routine, text }) => {
@@ -314,4 +317,25 @@ describe("contracted routine timers", () => {
       expect(h.attempts).toHaveLength(0);
     });
   }
+
+  test("enforces runContract operatorPostsPerDay without an explicit attentionBudget", async () => {
+    const work = contractedWork();
+    work.runContract.budgets.operatorPostsPerDay = 1;
+    const h = harness(undefined, work);
+    h.runner.start();
+    const { id } = await h.runner.create({ title: "Check", recordId: work.id, everyMs: MINUTE, code: CODE });
+    const key = runContractProbeKey(probe);
+    work.metadata = { runState: { probeResults: { [key]: { state: "failed", digest: "first-change" } } } };
+    await h.advance(0);
+    expect(h.posts).toHaveLength(1);
+    expect((work.metadata?.runState as { operatorPostTimestamps?: number[] })?.operatorPostTimestamps).toHaveLength(1);
+    expect(readScoutRoutineOfferLedger(h.actions.get(id)?.metadata?.offerLedger)?.posts).toHaveLength(1);
+    work.metadata = {
+      ...work.metadata,
+      runState: { ...(work.metadata?.runState as Record<string, unknown>), probeResults: { [key]: { state: "failed", digest: "second-change" } } },
+    };
+    await h.advance(MINUTE);
+    expect(h.posts).toHaveLength(1);
+    expect(h.actions.get(id)?.metadata?.lastRun).toMatchObject({ quiet: true, suppressedPosts: 1, suppressionReason: "attention_budget" });
+  });
 });
