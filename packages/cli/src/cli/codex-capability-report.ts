@@ -1,5 +1,6 @@
 import { resolveCodexExecutableInventoryAsync } from "@openscout/agent-sessions/codex-executable";
 import { CodexPolicyMismatch, CODEX_RUN_NO_MCP, inspectRestrictedCodexLaunch, normalizeCodexAppServerLaunchArgs } from "@openscout/agent-sessions/local";
+import { inspectCodexHooksTrust } from "@openscout/runtime/harnesses";
 import { scoutbotCodexLaunchArgs, scoutbotMcpConfig } from "@openscout/runtime/scoutbot-role";
 import { GUIDE_CODEX_LOCKDOWN } from "./guide/guide-agent.ts";
 
@@ -42,11 +43,12 @@ export async function codexCapabilityReport(currentDirectory: string, env: NodeJ
         findings: [blocked ? error.message : "Could not verify this launch. Check Codex version, MCP configuration and structured debug support."] };
     }
   }));
+  const hooksTrust = inspectCodexHooksTrust(env.CODEX_HOME?.trim() || undefined);
   const exitCode = checks.some(c => c.state === "impaired") ? 1 : checks.some(c => c.state === "inconclusive") ? 2 : 0;
   return { schema: "scout.doctor.capabilities/v1", harness: "codex", version: inventory.selected?.version ?? null,
     source: inventory.selected?.source ?? null, scope: "Selected directory · resolved settings and native tool declarations only. No live thread, tool execution or model turn.",
     evidence: { configuration: "codex mcp list/get and features list", nativeTools: "codex debug prompt-input with MCP disabled",
-      runtimeVerified: false }, checks, exitCode };
+      runtimeVerified: false }, hooksTrust, checks, exitCode };
 }
 
 export function renderCodexCapabilityReport(report: Awaited<ReturnType<typeof codexCapabilityReport>>) {
@@ -70,6 +72,12 @@ export function renderCodexCapabilityReport(report: Awaited<ReturnType<typeof co
   if (shared.length) {
     lines.push("Declared with MCP off in all inspected roles", "    " + compact(shared));
     lines.push("Tool declarations alone do not establish permission to write or run commands.");
+  }
+  if (report.hooksTrust?.hooksPresent) {
+    lines.push(
+      `Codex hooks: ${report.hooksTrust.entries.length} hook(s) in ${report.hooksTrust.hooksPath}`,
+      ...report.hooksTrust.warnings.map((w) => `  ! ${w}`),
+    );
   }
   return lines.join("\n");
 }

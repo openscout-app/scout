@@ -81,6 +81,7 @@ import {
   type SessionControlIntent,
   type SessionControlOperationRecord,
 } from "./session-control-ledger.js";
+import { syncControlSignalMarker } from "./session-control-hooks.js";
 import type { SessionControlAuthorityTier } from "./session-control-authority.js";
 import { endpointMatchesTargetSession } from "./broker-endpoint-selection.js";
 import {
@@ -3005,7 +3006,11 @@ const followupQueueService = routeAliasDatabase ? new SessionFollowupQueueServic
   currentAuthGeneration: () => shareCustodyService?.currentAuthGeneration() ?? 1,
 }) : undefined;
 
-const sessionControlLedger = routeAliasDatabase ? new SessionControlLedger(routeAliasDatabase) : undefined;
+const sessionControlLedger = routeAliasDatabase
+  ? new SessionControlLedger(routeAliasDatabase, {
+      onPendingChange: (sessionId, hasPending) => syncControlSignalMarker(sessionId, hasPending),
+    })
+  : undefined;
 if (sessionControlLedger) {
   const reconciled = sessionControlLedger.reconcileAfterRestart();
   if (reconciled.markedUncertain > 0 || reconciled.releasedClaims > 0) {

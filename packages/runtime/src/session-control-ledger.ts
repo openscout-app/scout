@@ -187,13 +187,23 @@ const DEFAULT_CLAIM_LEASE_MS = 30_000;
  */
 export class SessionControlLedger {
   private readonly now: () => number;
+  private readonly onPendingChange?: (sessionId: string, hasPending: boolean) => void;
 
   constructor(
     private readonly db: ControlPlaneSqliteTransactionalDatabase,
-    options: { now?: () => number } = {},
+    options: {
+      now?: () => number;
+      onPendingChange?: (sessionId: string, hasPending: boolean) => void;
+    } = {},
   ) {
     this.now = options.now ?? (() => Date.now());
+    this.onPendingChange = options.onPendingChange;
     this.db.exec(SESSION_CONTROL_OPERATIONS_SQL);
+  }
+
+  private notifyPending(sessionId: string): void {
+    if (!this.onPendingChange) return;
+    this.onPendingChange(sessionId, this.hasPending(sessionId, ["steer", "interrupt"]));
   }
 
   get(id: string): SessionControlOperationRecord | undefined {
@@ -216,7 +226,7 @@ export class SessionControlLedger {
     const prompt = typeof input.prompt === "string" ? input.prompt : null;
     const promptDigest = digestPrompt(prompt);
 
-    return this.db.transaction(() => {
+    const result = this.db.transaction(() => {
       const existing = this.getByRequestId(sessionId, requestId);
       if (existing) {
         if (
@@ -261,8 +271,11 @@ export class SessionControlLedger {
           ts,
           ts,
         );
-      return { inserted: true, record: this.get(id)! };
+      const record = this.get(id)!;
+      return { inserted: true, record };
     })();
+    if (result.inserted) this.notifyPending(sessionId);
+    return result;
   }
 
   /**
@@ -416,7 +429,7 @@ export class SessionControlLedger {
     },
   ): SessionControlOperationRecord | null {
     const ts = this.now();
-    return this.db.transaction(() => {
+    const updated = this.db.transaction(() => {
       const current = this.get(id);
       if (!current || current.leaseId !== leaseId) return null;
       if (current.status !== "claimed" && current.status !== "submitted") return null;
@@ -440,6 +453,8 @@ export class SessionControlLedger {
         .run(nextStatus, patch.method ?? null, patch.transport ?? null, patch.detail ?? null, ts, id);
       return this.get(id) ?? null;
     })();
+    if (updated) this.notifyPending(updated.sessionId);
+    return updated;
   }
 
   /**

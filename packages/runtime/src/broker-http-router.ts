@@ -12,6 +12,10 @@ import {
   type SessionControlOperationRecord,
 } from "./session-control-ledger.js";
 import {
+  formatHookControlResponse,
+  isSubagentHookPayload,
+} from "./session-control-hooks.js";
+import {
   intakeTerminalSession,
   parseTerminalSessionIntakeInput,
   terminalSessionUpsertedEvent,
@@ -6142,12 +6146,23 @@ export function createBrokerHttpRouter(
       const event = rawEvent === "post_tool_use" || rawEvent === "stop" || rawEvent === "interrupt"
         ? rawEvent
         : "post_tool_use";
+      const isSubagent = body.isSubagent === true || isSubagentHookPayload(body);
       const result = await deps.claimSessionHookControl(id, {
         event,
         ...(typeof body.harness === "string" ? { harness: body.harness } : {}),
         ...(typeof body.toolName === "string" ? { toolName: body.toolName } : {}),
-        isSubagent: body.isSubagent === true,
+        isSubagent,
       });
+      if (url.searchParams.get("format") === "hook") {
+        const formatted = formatHookControlResponse(result);
+        if (!formatted) {
+          response.writeHead(204);
+          response.end();
+        } else {
+          json(response, 200, formatted);
+        }
+        return;
+      }
       json(response, 200, result);
     } catch (error) {
       json(response, 500, { action: "none", detail: error instanceof Error ? error.message : String(error) });

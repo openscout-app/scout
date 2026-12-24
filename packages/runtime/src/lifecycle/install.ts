@@ -115,7 +115,10 @@ export class LifecycleHooks {
   /** Where the hook keeps events the runtime did not take, beside the hook script. */
   get spoolPath(): string { return join(dirname(this.options.wrapperPath), "spool"); }
 
-  private wrapperText(): string { return lifecycleWrapper(this.options.socketPath, this.spoolPath); }
+  /** Lightweight signal markers checked in <0.2ms before making synchronous control claims. */
+  get controlSignalsPath(): string { return join(dirname(dirname(this.options.wrapperPath)), "control-signals"); }
+
+  private wrapperText(): string { return lifecycleWrapper(this.options.socketPath, this.spoolPath, this.controlSignalsPath); }
 
   private desiredCommand(hook: string): string { return lifecycleHookCommand(this.options.wrapperPath, "claude", hook); }
 
