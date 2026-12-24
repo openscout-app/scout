@@ -1,3 +1,6 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { expect, test } from "bun:test";
 import { InMemoryLinearCommentLedger, LinearAdapter, linearCommentFingerprint, linearRef, type LinearAdapterOptions } from "./linear-adapter.js";
 
@@ -26,7 +29,7 @@ function fixture(replies: Reply[] = [], options: Partial<LinearAdapterOptions> =
     if (reply instanceof Error) throw reply;
     return typeof reply === "function" ? reply() : reply;
   }) as unknown as typeof fetch;
-  const adapter = new LinearAdapter({ authorization: () => "lin_api_test", instance: "acme", fetch: fetchImpl, now: () => now, cacheTtlMs: 1_000, ...options });
+  const adapter = new LinearAdapter({ authorization: () => "lin_api_test", instance: "acme", fetch: fetchImpl, now: () => now, cacheTtlMs: 1_000, ledger: new InMemoryLinearCommentLedger(), ...options });
   return { adapter, calls, replies, advance: (ms: number) => { now += ms; } };
 }
 const issuesReply = (nodes = [issueNode()]) => json({ data: { issues: { nodes, pageInfo: { hasNextPage: false, endCursor: null } } } });
@@ -197,3 +200,40 @@ function issueFromNode(node: ReturnType<typeof issueNode>) {
     team: node.team, parentId: (node.parent as { id: string } | null)?.id ?? null,
   };
 }
+
+test("credential failures never send or poison retries; external diagnostics stay private", async () => {
+  const secret = "Authorization: Bearer raw-secret token=lin_api_private";
+  let credential = "";
+  const f = fixture([new Error(secret), json({ errors: [{ message: secret }] })], {
+    authorization: () => { if (!credential) throw new Error(secret); return credential; },
+  });
+  const input = { operationKey: "event", issueId: "i", body: "hello" };
+  for (credential of ["", " ", "Bearer ", "Bearer token\nextra", "not-a-key"]) {
+    expect(await f.adapter.postLinearComment(input)).toMatchObject({ outcome: "failed", reason: "Linear credentials are missing or invalid." });
+  }
+  expect(f.calls).toHaveLength(0);
+  credential = "Bearer valid";
+  expect(await f.adapter.postLinearComment(input)).toMatchObject({ outcome: "unknown", reason: "Linear request failed." });
+  await expect(f.adapter.listIssues()).rejects.toMatchObject({ message: "Linear refused the query." });
+  expect(f.adapter.bridge().reason).toBe("Linear refused the query.");
+});
+
+test("SQLite claims survive restart and prevent key reuse even with edited text", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "linear-ledger-"));
+  try {
+    const options = { ledger: undefined, ledgerPath: join(dir, "ledger.db") };
+    const input = { operationKey: "event", issueId: "i", body: "hello" };
+    const first = fixture([json({}, 401), json({ data: { commentCreate: { success: true, comment: { id: "r" } } } }), new Error("reset")], options);
+    const pending = first.adapter.postLinearComment(input);
+    expect((await fixture([], options).adapter.postLinearComment(input)).outcome).toBe("in_flight");
+    expect((await pending).outcome).toBe("failed");
+    expect((await first.adapter.postLinearComment(input)).outcome).toBe("confirmed");
+    const ambiguous = { ...input, operationKey: "other" };
+    expect((await first.adapter.postLinearComment(ambiguous)).outcome).toBe("unknown");
+    const restarted = fixture([], options);
+    expect(await restarted.adapter.postLinearComment(input)).toMatchObject({ outcome: "confirmed", replayed: true, remoteId: "r" });
+    expect(await restarted.adapter.postLinearComment(ambiguous)).toMatchObject({ outcome: "unknown", replayed: true });
+    await expect(restarted.adapter.postLinearComment({ ...input, body: "changed" })).rejects.toMatchObject({ code: "linear_comment_conflict" });
+    expect(restarted.calls).toHaveLength(0);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});

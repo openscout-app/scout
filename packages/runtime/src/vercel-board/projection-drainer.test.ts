@@ -1,10 +1,10 @@
 import { afterEach, expect, test } from "bun:test";
 import { openSpineKernel } from "../spine/index.js";
-import { SpinePeerMirror } from "../spine/peer-mirror.js";
+import type { SpinePeerMirror } from "../spine/peer-mirror.js";
 import { openControlPlaneSqliteDatabase, type ControlPlaneSqliteTransactionalDatabase } from "../sqlite-adapter.js";
 import { VercelBoardMirror, type VercelBoardTaskEventRow } from "./mirror.js";
 import {
-  drainVercelProjectionQueue, ProjectingVercelBoardMirror, retireVercelProjectionGeneration, seedVercelProjectionSnapshot,
+  VercelProjectionPeer, drainVercelProjectionQueue, ProjectingVercelBoardMirror, retireVercelProjectionGeneration, seedVercelProjectionSnapshot,
 } from "./projection-drainer.js";
 import { VERCEL_BOARD_SQLITE_SCHEMA } from "./schema.js";
 import { VercelBoardStore } from "./store.js";
@@ -31,7 +31,7 @@ function setup() {
   db.exec(VERCEL_BOARD_SQLITE_SCHEMA);
   const kernel = openSpineKernel({ dbPath: ":memory:", nodeId: "local", heartbeatMs: 0 });
   cleanup.push(() => db.close?.(), () => kernel.close());
-  const peer = new SpinePeerMirror(kernel.writer);
+  const peer = new VercelProjectionPeer(kernel.writer);
   const queue = () => db.query<{ page_no: number; payload_json: string }>(
     "SELECT page_no,payload_json FROM vercel_board_projection_queue ORDER BY page_no").all();
   const drain = (limit?: number) => drainVercelProjectionQueue(db, binding, peer, limit);
@@ -108,7 +108,12 @@ test("no-sync and credentials stay out of both the queue and Spine, including la
   expect(peer.list({ coll: "work_event" })).toHaveLength(1);
   mirror.upsert("board", { ...root, noSync: true, version: 100 }, "board");
   drain();
-  expect(peer.list().map(row => row.coll)).toEqual(["message"]);
+  expect(peer.list({ includeDeleted: true }).map(row => row.coll)).toEqual(["message"]);
+  mirror.upsert("board", { ...root, version: 101 }, "board");
+  drain();
+  expect(peer.list({ coll: "message" })).toHaveLength(2);
+  expect(peer.list({ coll: "work" })).toHaveLength(1);
+  expect(peer.list({ coll: "work_event" })).toHaveLength(1);
 });
 
 test("crash after Spine commit and CAS misses only acknowledge covered pages", () => {
@@ -117,9 +122,16 @@ test("crash after Spine commit and CAS misses only acknowledge covered pages", (
   mirror.upsert("board", root, "board");
   mirror.recordEvents([handoff]);
   const adapter = {
+    withdrawAdapterPage: peer.withdrawAdapterPage.bind(peer),
     readAdapterCursor: peer.readAdapterCursor.bind(peer), forgetPeer: peer.forgetPeer.bind(peer),
     applyAdapterPage(page: Parameters<SpinePeerMirror["applyAdapterPage"]>[0]): never {
+      // Both sides of Spine apply must be outside even a deferred aux transaction.
+      db.exec("BEGIN IMMEDIATE");
+      db.exec("ROLLBACK");
       peer.applyAdapterPage(page);
+      db.exec("BEGIN IMMEDIATE");
+      db.exec("ROLLBACK");
+      expect(queue()).toHaveLength(2);
       throw new Error("crash");
     },
   };

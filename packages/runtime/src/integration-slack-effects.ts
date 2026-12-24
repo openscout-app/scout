@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import { IntegrationSetupError } from "./broker-integration-setup.js";
 import type { ControlPlaneSqliteTransactionalDatabase } from "./sqlite-adapter.js";
@@ -29,6 +30,7 @@ CREATE TABLE IF NOT EXISTS slack_effect (
   state TEXT NOT NULL CHECK (state IN ('reserved', 'unknown', 'confirmed', 'failed')),
   response_ts TEXT,
   updated_at INTEGER NOT NULL,
+  attempt_nonce TEXT NOT NULL,
   PRIMARY KEY (operation_id, event_id, step),
   CHECK ((state = 'confirmed') = (response_ts IS NOT NULL))
 );
@@ -41,7 +43,7 @@ export type SlackEffectState = "reserved" | "unknown" | "confirmed" | "failed";
 export type SlackEffectKey = { operationId: string; eventId: string; step: string };
 export type SlackEffect = SlackEffectKey & {
   channelId: string; threadTs: string; bindingRevision: number;
-  state: SlackEffectState; responseTs: string | null; updatedAt: number;
+  attemptNonce: string; state: SlackEffectState; responseTs: string | null; updatedAt: number;
 };
 export type SlackEffectReservation =
   /** The caller holds the reservation and may post exactly once. */
@@ -70,17 +72,17 @@ const revision = z.number().int().positive();
 const reserveSchema = keySchema.extend({
   channelId: z.string().regex(/^[CGD][A-Z0-9]+$/), threadTs: stamp, bindingRevision: revision,
 }).strict();
-const transitionSchema = keySchema.extend({ bindingRevision: revision }).strict();
+const transitionSchema = keySchema.extend({ bindingRevision: revision, attemptNonce: z.string().min(1) }).strict();
 const confirmSchema = transitionSchema.extend({ responseTs: stamp }).strict();
 const reconcileSchema = transitionSchema.extend({
   resolution: z.union([z.object({ posted: z.literal(true), responseTs: stamp }).strict(), z.object({ posted: z.literal(false) }).strict()]),
 }).strict();
 
 type Row = { operation_id: string; event_id: string; step: string; channel_id: string; thread_ts: string;
-  binding_revision: number; state: SlackEffectState; response_ts: string | null; updated_at: number };
+  binding_revision: number; attempt_nonce: string; state: SlackEffectState; response_ts: string | null; updated_at: number };
 const effect = (row: Row): SlackEffect => ({
   operationId: row.operation_id, eventId: row.event_id, step: row.step, channelId: row.channel_id, threadTs: row.thread_ts,
-  bindingRevision: row.binding_revision, state: row.state, responseTs: row.response_ts, updatedAt: row.updated_at,
+  bindingRevision: row.binding_revision, attemptNonce: row.attempt_nonce, state: row.state, responseTs: row.response_ts, updatedAt: row.updated_at,
 });
 function parse<T>(schema: z.ZodType<T>, input: unknown): T {
   const parsed = schema.safeParse(input);
@@ -92,7 +94,13 @@ export class IntegrationSlackEffectStore {
   private readonly now: () => number;
   constructor(private readonly database: ControlPlaneSqliteTransactionalDatabase, private readonly options: SlackEffectStoreOptions) {
     this.now = options.now ?? Date.now;
-    database.exec(INTEGRATION_SLACK_EFFECTS_SCHEMA);
+    database.transaction(() => {
+      database.exec(INTEGRATION_SLACK_EFFECTS_SCHEMA);
+      if (!database.query("SELECT 1 FROM pragma_table_info('slack_effect') WHERE name='attempt_nonce'").get()) {
+        database.exec("ALTER TABLE slack_effect ADD COLUMN attempt_nonce TEXT");
+        database.exec("UPDATE slack_effect SET attempt_nonce = lower(hex(randomblob(16)))");
+      }
+    })();
   }
 
   get(key: SlackEffectKey): SlackEffect | undefined {
@@ -119,6 +127,9 @@ export class IntegrationSlackEffectStore {
     return this.database.transaction((): SlackEffectReservation => {
       this.requireCurrent(value.operationId, value.bindingRevision);
       const existing = this.row(value.operationId, value.eventId, value.step);
+      if (existing && existing.bindingRevision !== value.bindingRevision) {
+        throw new IntegrationSetupError("binding_changed", "This Slack event belongs to an earlier binding. Do not replay it.");
+      }
       if (existing && (existing.channelId !== value.channelId || existing.threadTs !== value.threadTs)) {
         throw new IntegrationSetupError("slack_effect_conflict", "This Slack effect is reserved for a different thread.");
       }
@@ -128,11 +139,11 @@ export class IntegrationSlackEffectStore {
       const open = this.openInThread(value.operationId, value.channelId, value.threadTs);
       if (open) return { outcome: "blocked", effect: null, blockedBy: open };
       // A definite failure posted nothing, so it may be reserved again.
-      this.database.query(`INSERT INTO slack_effect (operation_id,event_id,step,channel_id,thread_ts,binding_revision,state,response_ts,updated_at)
-        VALUES (?1,?2,?3,?4,?5,?6,'reserved',NULL,?7)
+      this.database.query(`INSERT INTO slack_effect (operation_id,event_id,step,channel_id,thread_ts,binding_revision,state,response_ts,updated_at,attempt_nonce)
+        VALUES (?1,?2,?3,?4,?5,?6,'reserved',NULL,?7,?8)
         ON CONFLICT (operation_id,event_id,step) DO UPDATE SET state = 'reserved', response_ts = NULL,
-          binding_revision = excluded.binding_revision, updated_at = excluded.updated_at WHERE slack_effect.state = 'failed'`)
-        .run(value.operationId, value.eventId, value.step, value.channelId, value.threadTs, value.bindingRevision, this.now());
+          attempt_nonce = excluded.attempt_nonce, updated_at = excluded.updated_at WHERE slack_effect.state = 'failed'`)
+        .run(value.operationId, value.eventId, value.step, value.channelId, value.threadTs, value.bindingRevision, this.now(), randomUUID());
       return { outcome: "reserved", effect: this.row(value.operationId, value.eventId, value.step)! };
     })();
   }
@@ -193,14 +204,14 @@ export class IntegrationSlackEffectStore {
     })();
   }
 
-  /** Drop closed effects older than the cutoff. Open effects are kept. */
+  /** Closed rows contain no payload. Keep them as replay fences for at least 30 days. */
   prune(operationId: string, before: number): number {
     const result = this.database.query("DELETE FROM slack_effect WHERE operation_id = ?1 AND state IN ('confirmed', 'failed') AND updated_at < ?2")
-      .run(operationId, before) as { changes?: number } | undefined;
+      .run(operationId, Math.min(before, this.now() - 30 * 86_400_000)) as { changes?: number } | undefined;
     return Number(result?.changes ?? 0);
   }
 
-  private transition(value: SlackEffectKey & { bindingRevision: number }, apply: (row: SlackEffect) => SlackEffect): SlackEffect {
+  private transition(value: SlackEffectKey & { bindingRevision: number; attemptNonce: string }, apply: (row: SlackEffect) => SlackEffect): SlackEffect {
     return this.database.transaction(() => {
       this.requireCurrent(value.operationId, value.bindingRevision);
       const row = this.require(value);
@@ -217,9 +228,12 @@ export class IntegrationSlackEffectStore {
     }
   }
 
-  private require(key: SlackEffectKey): SlackEffect {
+  private require(key: SlackEffectKey & { attemptNonce: string }): SlackEffect {
     const row = this.row(key.operationId, key.eventId, key.step);
     if (!row) throw new IntegrationSetupError("slack_effect_not_reserved", "No reservation exists for this Slack effect.", 404);
+    if (row.attemptNonce !== key.attemptNonce) {
+      throw new IntegrationSetupError("slack_effect_stale_attempt", "This Slack attempt has been superseded.");
+    }
     return row;
   }
 
