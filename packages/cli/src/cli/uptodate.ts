@@ -22,6 +22,8 @@ export function shouldEnsureBrokerUptodateForCommand(command: string | null, arg
   if (command === "prompt") return false;
   // Editing personal files, reading catalogs and previewing a run never dispatch work.
   if (command === "skills" || (command === "run" && args.includes("--dry-run"))) return false;
+  // The work cutover reads the stores directly; restarting the broker would move the snapshot it inspects.
+  if (command === "work" && args[0] === "cutover") return false;
   // The Linux updater owns the stop/migrate/restart sequence, including inactive services.
   if (process.platform === "linux" && (command === "update" || command === "install")) return false;
   // Opening or checking the desktop app and read-only update/install checks must never auto-restart the broker.
