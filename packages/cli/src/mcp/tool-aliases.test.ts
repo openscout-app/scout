@@ -43,6 +43,8 @@ function stubbedServer(profile: string, calls: string[]) {
     dependencies: {
       resolveBrokerUrl: () => "http://127.0.0.1:9",
       resolveSenderId: async () => "agent.caller",
+      // Without this, agent_search asks the runtime on the machine that runs the test.
+      loadMeshOverview: async () => ({ machines: [] }) as never,
       searchAgents: async () => { calls.push("agent_search"); return []; },
       waitForFlight: async () => { calls.push("wait"); return flight as never; },
       getFlight: async () => { calls.push("flight_get"); return flight as never; },
