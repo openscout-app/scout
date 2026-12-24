@@ -7,6 +7,8 @@
  * to `discard`, so nothing is promoted silently.
  */
 
+import { isMemoryRadarScope } from "./memory-radar.js";
+
 export const MEMORY_PROPOSAL_SCHEMA = "scout.memory-proposal/v1" as const;
 
 export const MEMORY_PROPOSAL_LIMITS = Object.freeze({
@@ -15,6 +17,12 @@ export const MEMORY_PROPOSAL_LIMITS = Object.freeze({
   maxEvidenceRefs: 8,
   defaultKeepDays: 14,
 });
+
+const MAX_EVIDENCE_REF_CHARS = 512;
+const MAX_TARGET_FILE_CHARS = 260;
+const MAX_PATCH_BYTES = 65_536;
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f-\x9f]/;
+const WINDOWS_DRIVE_RE = /^[A-Za-z]:/;
 
 export const MEMORY_PROPOSAL_KINDS = ["promote_concept", "keep_clue", "update_guidance"] as const;
 export type MemoryProposalKind = (typeof MEMORY_PROPOSAL_KINDS)[number];
@@ -82,8 +90,20 @@ export function memoryProposalBodyBytes(body: string): number {
 }
 
 export function isMemoryProposalScope(value: unknown): value is MemoryProposalScope {
-  return typeof value === "string"
-    && MEMORY_PROPOSAL_SCOPE_PREFIXES.some((prefix) => value.startsWith(prefix) && value.slice(prefix.length).trim().length > 0);
+  return isMemoryRadarScope(value);
+}
+
+function isSafeEpochMs(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+
+function isCanonicalTargetFile(value: unknown): value is string {
+  if (typeof value !== "string" || !value || value !== value.trim() || value.length > MAX_TARGET_FILE_CHARS) return false;
+  if (CONTROL_CHAR_RE.test(value) || value.includes("\\") || value.startsWith("/") || value.startsWith("~") || WINDOWS_DRIVE_RE.test(value)) {
+    return false;
+  }
+  const segments = value.split("/");
+  return segments.every((segment) => segment.length > 0 && segment !== "." && segment !== "..");
 }
 
 export function isMemoryProposalKind(value: unknown): value is MemoryProposalKind {
@@ -118,12 +138,17 @@ export function validateMemoryProposal(
   }
   if (!Array.isArray(p.evidence) || p.evidence.length === 0) {
     errors.push("evidence must contain at least one ref");
+  } else if (p.evidence.length > MEMORY_PROPOSAL_LIMITS.maxEvidenceRefs) {
+    errors.push(`evidence exceeds ${MEMORY_PROPOSAL_LIMITS.maxEvidenceRefs} refs`);
   } else {
-    if (p.evidence.length > MEMORY_PROPOSAL_LIMITS.maxEvidenceRefs) {
-      errors.push(`evidence exceeds ${MEMORY_PROPOSAL_LIMITS.maxEvidenceRefs} refs`);
-    }
     p.evidence.forEach((ref, index) => {
-      if (!ref || !(MEMORY_EVIDENCE_KINDS as readonly unknown[]).includes(ref.kind) || !isNonEmptyString(ref.ref)) {
+      if (
+        !ref
+        || !(MEMORY_EVIDENCE_KINDS as readonly unknown[]).includes(ref.kind)
+        || !isNonEmptyString(ref.ref)
+        || ref.ref.length > MAX_EVIDENCE_REF_CHARS
+        || CONTROL_CHAR_RE.test(ref.ref)
+      ) {
         errors.push(`evidence[${index}] must be a session, pr, commit, or record ref`);
       } else if (options.resolveEvidence && !options.resolveEvidence(ref)) {
         errors.push(`evidence[${index}] does not resolve: ${ref.kind}:${ref.ref}`);
@@ -133,15 +158,19 @@ export function validateMemoryProposal(
   if (p.kind === "update_guidance" && !isNonEmptyString(p.targetFile)) {
     errors.push("update_guidance requires targetFile");
   }
-  if (p.patch !== undefined && !isNonEmptyString(p.targetFile)) errors.push("patch requires targetFile");
-  if (p.targetFile !== undefined && (!isNonEmptyString(p.targetFile)
-    || /^(?:[\\/]|[A-Za-z]:)/.test(p.targetFile) || p.targetFile.includes("\0") || p.targetFile.split(/[\\/]/).includes(".."))) {
+  if (p.patch !== undefined) {
+    if (!isNonEmptyString(p.targetFile)) errors.push("patch requires targetFile");
+    if (typeof p.patch !== "string" || p.patch.trim().length === 0 || p.patch.includes("\0") || memoryProposalBodyBytes(p.patch) > MAX_PATCH_BYTES) {
+      errors.push(`patch must be a non-empty UTF-8 string up to ${MAX_PATCH_BYTES} bytes`);
+    }
+  }
+  if (p.targetFile !== undefined && !isCanonicalTargetFile(p.targetFile)) {
     errors.push("targetFile must be a repository-relative path");
   }
-  if (typeof p.generatedAt !== "number" || !Number.isFinite(p.generatedAt)) errors.push("generatedAt must be a finite number");
-  if (typeof p.expiresAt !== "number" || !Number.isFinite(p.expiresAt)) {
+  if (!isSafeEpochMs(p.generatedAt)) errors.push("generatedAt must be a finite number");
+  if (!isSafeEpochMs(p.expiresAt)) {
     errors.push("expiresAt must be a finite number");
-  } else if (typeof p.generatedAt === "number" && p.expiresAt <= p.generatedAt) {
+  } else if (isSafeEpochMs(p.generatedAt) && p.expiresAt <= p.generatedAt) {
     errors.push("expiresAt must be after generatedAt");
   }
   return errors.length === 0 ? { ok: true } : { ok: false, errors };
@@ -156,16 +185,18 @@ export function validateProposalBatch(
   if (!b || typeof b !== "object") return { ok: false, errors: ["batch must be an object"] };
   if (b.schema !== MEMORY_PROPOSAL_SCHEMA) errors.push(`schema must be ${MEMORY_PROPOSAL_SCHEMA}`);
   if (!isNonEmptyString(b.runId)) errors.push("runId is required");
-  if (typeof b.generatedAt !== "number" || !Number.isFinite(b.generatedAt)) errors.push("generatedAt must be a finite number");
+  if (!isSafeEpochMs(b.generatedAt)) errors.push("generatedAt must be a finite number");
   if (!Array.isArray(b.proposals)) {
     errors.push("proposals must be an array");
   } else {
-    if (b.proposals.length > MEMORY_PROPOSAL_LIMITS.maxProposalsPerRun) {
+    const overLimit = b.proposals.length > MEMORY_PROPOSAL_LIMITS.maxProposalsPerRun;
+    if (overLimit) {
       errors.push(`batch exceeds ${MEMORY_PROPOSAL_LIMITS.maxProposalsPerRun} proposals per run`);
     }
+    const proposalOptions = overLimit ? {} : options;
     const seen = new Set<string>();
     b.proposals.forEach((proposal, index) => {
-      const result = validateMemoryProposal(proposal, options);
+      const result = validateMemoryProposal(proposal, proposalOptions);
       if (!result.ok) errors.push(...result.errors.map((error) => `proposals[${index}]: ${error}`));
       if (proposal && isNonEmptyString(proposal.id)) {
         if (seen.has(proposal.id)) errors.push(`proposals[${index}]: duplicate id ${proposal.id}`);
@@ -191,9 +222,13 @@ export function resolveProposalVerdict(
   proposal: Pick<MemoryProposal, "expiresAt">,
   input: ResolveProposalVerdictInput,
 ): MemoryProposalResolution {
+  if (!proposal || typeof proposal.expiresAt !== "number" || !Number.isFinite(proposal.expiresAt)
+    || !input || typeof input.now !== "number" || !Number.isFinite(input.now)) {
+    return { status: "refused", reason: "invalid timestamp for memory proposal resolution" };
+  }
   const expired = input.now >= proposal.expiresAt;
   if (input.operatorDecision !== undefined) {
-    if (!input.actorIsOperator) return { status: "refused", reason: "only the operator can resolve a memory proposal" };
+    if (input.actorIsOperator !== true) return { status: "refused", reason: "only the operator can resolve a memory proposal" };
     if (!isMemoryProposalVerdict(input.operatorDecision)) {
       return { status: "refused", reason: `unknown verdict: ${String(input.operatorDecision)}` };
     }
