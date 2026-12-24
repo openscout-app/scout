@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -61,9 +61,67 @@ describe("scout memory", () => {
   test("help lists every subcommand", async () => {
     const help = await run(["--help"], "plain");
     expect(help).toContain("repo:<owner>/<name>");
-    for (const sub of ["put", "search", "list", "get", "supersede", "forget", "hot-block", "sync", "migrate", "rebuild"]) {
+    for (const sub of ["put", "search", "list", "get", "supersede", "forget", "hot-block", "sync", "migrate", "rebuild", "dream", "proposals"]) {
       expect(help).toContain(`scout memory ${sub}`);
     }
+  });
+
+  test("dream previews by default, accepts all draft shapes and queues only on --write", async () => {
+    const scope = "repo:team/demo";
+    const args = ["dream", "--scope", scope, "--days", "2", "--max", "1"];
+    const input = join(dir, "draft.json");
+    const from = [...args, "--from", "draft.json"];
+    const draft = {
+      schema: "scout.memory-proposal/v1", scope, id: "id\x1b[31m", title: "Note\n\x1b[2J", kind: "keep_clue",
+      body: "Remember this", generatedAt: Date.now(), expiresAt: Date.now() + 60_000,
+      evidence: [{ kind: "session", ref: "abc" }],
+    };
+    writeFileSync(input, JSON.stringify(draft));
+    const preview = await json([...from, "--json"]);
+    expect(preview).toMatchObject({ dryRun: true, written: false, outputPath: null });
+    expect(preview.batch.proposals[0].id).toBe(draft.id);
+    writeFileSync(input, JSON.stringify([draft, { ...draft, id: "extra" }]));
+    const plain = await run([...from, "--dry-run"], "plain");
+    expect(plain).toContain("1 proposal, 1 skipped");
+    expect(plain).toContain("Dry run: nothing written. Run with --write to queue for operator review.");
+    expect(plain).not.toContain("\x1b");
+    expect(readdirSync(dir)).toEqual(["draft.json"]);
+    writeFileSync(input, JSON.stringify(preview.batch));
+    const result = await json([...from, "--write", "--json"]);
+    expect(result.written).toBe(true);
+    expect(JSON.parse(readFileSync(result.outputPath, "utf8"))).toEqual(result.batch);
+    expect((await json(["proposals", "--scope", scope, "--json"])).proposals).toEqual(result.batch.proposals);
+    expect((await json(["proposals", "--scope", "role:test"])).proposals).toEqual([]);
+    const list = await run(["proposals"], "plain");
+    expect(list).toMatch(/id.*keep_clue.*Note.*evidence: 1.*expires:/);
+    expect(list).not.toContain("\x1b");
+    expect(list).not.toContain("Note\n");
+    expect(await json([...from, "--write"])).toMatchObject({ written: false, skipped: 1 });
+    expect(existsSync(join(dir, "cache"))).toBe(false);
+  });
+
+  test("dream without --from mines local entries and reports the queued path", async () => {
+    await json(["put", "--scope", "room:demo", "--title", "Note", "--body", "Text", "--ttl-hours", "1"]);
+    const output = await run(["dream", "--scope", "room:demo", "--write"], "plain");
+    expect(output).toContain("promote_concept");
+    expect(output).toContain(join(dir, "memory", "proposals", "dream-"));
+  });
+
+  test("reject conflicting flags, unsafe files and invalid drafts before queuing", async () => {
+    const args = ["dream", "--scope", "repo:demo", "--write"];
+    await expect(run([...args, "--dry-run"])).rejects.toThrow(/mutually exclusive/);
+    await expect(run(["dream"])).rejects.toThrow(/requires --scope/);
+    await expect(run(["proposals", "--write"])).rejects.toThrow(/unknown flag/);
+    await expect(run(["proposals", "--scope", "operator"])).rejects.toThrow(/scope/);
+    const path = join(dir, "draft");
+    symlinkSync(path, join(dir, "link"));
+    writeFileSync(path, "[]");
+    for (const file of ["link", "."]) await expect(run([...args, "--from", file])).rejects.toThrow(/regular file/);
+    writeFileSync(path, " ".repeat(262145));
+    await expect(run([...args, "--from", "draft"])).rejects.toThrow(/262144/);
+    writeFileSync(path, JSON.stringify([{ id: "bad" }]));
+    await expect(run([...args, "--from", "draft"])).rejects.toThrow(/evidence/);
+    expect(existsSync(join(dir, "memory"))).toBe(false);
   });
 
   test("migrate previews only exportable rows without creating files or opening the cache", async () => {

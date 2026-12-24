@@ -1167,8 +1167,17 @@ export class MemoryStore {
 
   /** Complete enumeration of active entries in a workspace without silent 500-row clipping. */
   listAllActive(options: { workspaceId?: string } = {}): MemoryEntry[] {
+    return this.allActive({ workspaceId: options.workspaceId ?? "default" });
+  }
+
+  /** Like list({ scope }), but without the 500-entry limit. */
+  listActiveInScope(scope: string): MemoryEntry[] {
+    return this.allActive({ scope: parseMemoryScope(scope) });
+  }
+
+  private allActive(options: MemoryListOptions): MemoryEntry[] {
     this.refresh();
-    const { where, params } = this.filters({ workspaceId: options.workspaceId ?? "default" });
+    const { where, params } = this.filters(options);
     return (this.db
       .query(
         `SELECT e.* FROM memory_entries e WHERE ${where.join(" AND ")}
