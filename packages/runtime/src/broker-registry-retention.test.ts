@@ -18,6 +18,7 @@ import type { RuntimeActorIdentity } from "./registry.js";
 import {
   applyRegistryRetentionPlan,
   createRegistryRetentionEvaluator,
+  DEFAULT_STALE_REGISTRATION_RETENTION_MS,
   registryRetentionPlan,
   type RegistryRetentionPlan,
 } from "./broker-registry-retention.js";
@@ -627,5 +628,125 @@ describe("createRegistryRetentionEvaluator", () => {
     delete (runtime.peek().actors["sess-ageless"] as RuntimeActorIdentity).createdAt;
     expect(evaluator().actorEligible(runtime.snapshot(), "sess-ageless"))
       .toEqual({ ok: false, reason: "unknown-age" });
+  });
+});
+
+describe("stale local registration grace window", () => {
+  const staleCutoff = NOW - DEFAULT_STALE_REGISTRATION_RETENTION_MS;
+  const planWithGrace = (runtime: ReturnType<typeof createRuntime>) =>
+    registryRetentionPlan(runtime.snapshot(), { nodeId: LOCAL, now: NOW, staleCutoff });
+
+  /** A registration local agent sync superseded `ageMs` ago, on this node. */
+  async function seedSuperseded(
+    runtime: ReturnType<typeof createRuntime>,
+    agentId: string,
+    ageMs: number,
+    options: { stale?: boolean; nodeId?: string } = {},
+  ) {
+    const nodeId = options.nodeId ?? LOCAL;
+    const stamp = options.stale === false
+      ? { lastSeenAt: NOW - ageMs }
+      : { staleLocalRegistration: true, staleAt: NOW - ageMs };
+    await runtime.upsertActor(actor(agentId));
+    await runtime.upsertAgent(agent(agentId, { homeNodeId: nodeId, authorityNodeId: nodeId, metadata: stamp }));
+    await runtime.upsertEndpoint(endpoint(`ep-${agentId}`, agentId, nodeId, "offline", stamp));
+  }
+
+  test("defaults to one day", () => {
+    expect(DEFAULT_STALE_REGISTRATION_RETENTION_MS).toBe(DAY);
+  });
+
+  test("plans a superseded local registration after one day instead of the week clock", async () => {
+    const runtime = createRuntime();
+    await seedSuperseded(runtime, "agent-stale", 2 * DAY);
+
+    expect(plan(runtime)).toEqual({ endpointIds: [], agentIds: [], actorIds: [] });
+    expect(planWithGrace(runtime)).toEqual({
+      endpointIds: ["ep-agent-stale"],
+      agentIds: ["agent-stale"],
+      actorIds: ["agent-stale"],
+    });
+  });
+
+  test("keeps a superseded registration inside the grace window and a current one on the week clock", async () => {
+    const runtime = createRuntime();
+    await seedSuperseded(runtime, "agent-fresh-stale", 12 * 60 * 60 * 1_000);
+    await seedSuperseded(runtime, "agent-current", 2 * DAY, { stale: false });
+
+    expect(planWithGrace(runtime)).toEqual({ endpointIds: [], agentIds: [], actorIds: [] });
+  });
+
+  test("keeps every existing veto for a superseded registration", async () => {
+    const runtime = createRuntime();
+    // Open work on the target.
+    await seedSuperseded(runtime, "agent-1", 2 * DAY);
+    await runtime.commitInvocation(invocation("agent-1"), flight("inv-1", "agent-1", "running"));
+    // History authored by the actor keeps the actor row.
+    await seedSuperseded(runtime, "agent-author", 2 * DAY);
+    await runtime.commitMessage(message("agent-author"), []);
+    // A live endpoint keeps the agent.
+    await seedSuperseded(runtime, "agent-live", 2 * DAY);
+    await runtime.upsertEndpoint(endpoint("ep-agent-live-2", "agent-live", LOCAL, "idle"));
+    // Homed on a live peer: never ours, and the grace window does not apply.
+    await runtime.upsertNode(node("node-peer", NOW - 60 * 60 * 1_000));
+    await seedSuperseded(runtime, "agent-peer", 2 * DAY, { nodeId: "node-peer" });
+
+    expect(planWithGrace(runtime)).toEqual({
+      endpointIds: ["ep-agent-1", "ep-agent-author", "ep-agent-live"],
+      agentIds: ["agent-author"],
+      actorIds: [],
+    });
+  });
+
+  test("the write-time evaluator applies the same grace window", async () => {
+    const runtime = createRuntime();
+    await seedSuperseded(runtime, "agent-stale", 2 * DAY);
+    const weekClock = createRegistryRetentionEvaluator({ nodeId: LOCAL, now: NOW });
+    const withGrace = createRegistryRetentionEvaluator({ nodeId: LOCAL, now: NOW, staleCutoff });
+
+    expect(weekClock.endpointEligible(runtime.snapshot(), "ep-agent-stale"))
+      .toEqual({ ok: false, reason: "recent-activity" });
+    expect(weekClock.agentEligible(runtime.snapshot(), "agent-stale"))
+      .toEqual({ ok: false, reason: "endpoint-ep-agent-stale:recent-activity" });
+    expect(withGrace.endpointEligible(runtime.snapshot(), "ep-agent-stale").ok).toBe(true);
+    expect(withGrace.agentEligible(runtime.snapshot(), "agent-stale").ok).toBe(true);
+  });
+});
+
+describe("registryRetentionPlan open-work index", () => {
+  test("vetoes open work by flight or flightless invocation without a per-agent scan", async () => {
+    const runtime = createRuntime();
+    const agentCount = 2_000;
+    for (let i = 0; i < agentCount; i++) {
+      await seedStaleRegistration(runtime, { agentId: `agent-${String(i).padStart(4, "0")}` });
+    }
+    const snapshot = runtime.snapshot();
+    // Every agent but the first two has a terminal flight: history only.
+    for (let i = 0; i < agentCount; i++) {
+      const target = `agent-${String(i).padStart(4, "0")}`;
+      const inv = { ...invocation(target), id: `inv-${i}` };
+      snapshot.invocations[inv.id] = inv;
+      if (i === 1) continue; // invocation that never produced a flight
+      const state = i === 0 ? "running" : "completed";
+      snapshot.flights[`flt-${i}`] = { ...flight(inv.id, target, state), id: `flt-${i}` };
+    }
+
+    // Count full enumerations of the work maps: a per-agent scan would walk
+    // them once per agent (~8M visits here); the index walks them a fixed
+    // number of times whatever the registry size.
+    let enumerations = 0;
+    const counted = <T extends object>(target: T): T => new Proxy(target, {
+      ownKeys(inner) { enumerations += 1; return Reflect.ownKeys(inner); },
+    });
+    const result = registryRetentionPlan(
+      { ...snapshot, flights: counted(snapshot.flights), invocations: counted(snapshot.invocations) },
+      { nodeId: LOCAL, now: NOW },
+    );
+
+    expect(result.agentIds).toHaveLength(agentCount - 2);
+    expect(result.agentIds).not.toContain("agent-0000");
+    expect(result.agentIds).not.toContain("agent-0001");
+    expect(result.agentIds).toContain("agent-0002");
+    expect(enumerations).toBeLessThanOrEqual(4);
   });
 });

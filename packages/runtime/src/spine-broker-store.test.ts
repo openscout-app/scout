@@ -725,3 +725,157 @@ describe("SpineBrokerStore restart hydration and durable health counts", () => {
     ]);
   });
 });
+
+describe("SpineBrokerStore cached durable counts for /health", () => {
+  function conversationEntry(id: string) {
+    return {
+      kind: "conversation.upsert" as const,
+      conversation: {
+        id,
+        kind: "direct" as const,
+        title: id,
+        visibility: "private" as const,
+        shareMode: "local" as const,
+        authorityNodeId: "node_health_cache",
+        participantIds: ["operator"],
+        createdAt: 1_000,
+      },
+    };
+  }
+  function messageEntry(id: string, conversationId: string) {
+    return {
+      kind: "message.record" as const,
+      message: {
+        id,
+        conversationId,
+        actorId: "operator",
+        originNodeId: "node_health_cache",
+        class: "agent" as const,
+        body: id,
+        visibility: "private" as const,
+        policy: "durable" as const,
+        createdAt: 1_010,
+      },
+    };
+  }
+  const nextTimerTurn = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
+
+  test("readHealth serves cached durable counts off the probe's turn and a write invalidates them", async () => {
+    const dir = makeTempDir("scout-spine-health-cache-");
+    const bridge = await createSpineDaemonBridge({
+      controlHome: dir,
+      nodeId: "node_health_cache",
+      auxStore: null,
+      endpointGcIntervalMs: 0,
+    });
+    openBridges.push(bridge);
+
+    const reader = bridge.kernel.reader;
+    const countCoreCollections = reader.countCoreCollections.bind(reader);
+    let countPasses = 0;
+    reader.countCoreCollections = () => {
+      countPasses += 1;
+      return countCoreCollections();
+    };
+
+    const store = new SpineBrokerStore({ kernel: bridge.kernel, aux: null });
+    await store.commitEntries([conversationEntry("conv_hc"), messageEntry("msg_hc_1", "conv_hc")], async () => {});
+
+    const working = store.hydrateWorkingSnapshot();
+    const runtime = createInMemoryControlRuntime(working, { localNodeId: "node_health_cache" });
+    const service = createBrokerCoreService({
+      baseUrl: "http://127.0.0.1:43997",
+      nodeId: "node_health_cache",
+      meshId: "mesh_1",
+      localNode: {
+        id: "node_health_cache",
+        meshId: "mesh_1",
+        name: "node_health_cache",
+        advertiseScope: "local",
+        registeredAt: 1,
+        lastSeenAt: 1,
+      },
+      runtime,
+      projection: store,
+      journal: store,
+      // As the daemon wires it, minus the one-second write debounce.
+      readDurableCounts: () => store.peekDurableCounts({ minRefreshMs: 0 }),
+      threadEvents: {
+        replay: async () => [],
+        snapshot: async (conversationId) => ({
+          conversation: working.conversations[conversationId]!,
+          latestSeq: 0,
+          messages: [],
+          collaboration: [],
+          activeFlights: [],
+        }),
+        openWatch: async (req) => ({
+          watchId: `${req.watcherId}-w`,
+          conversationId: req.conversationId,
+          authorityNodeId: "node_health_cache",
+          acceptedAfterSeq: 0,
+          latestSeq: 0,
+          leaseExpiresAt: 9_999,
+          mode: "snapshot_then_stream",
+        }),
+        renewWatch: async (req) => ({ watchId: req.watchId, leaseExpiresAt: 9_999 }),
+        closeWatch: async () => {},
+      },
+      isReconciledStaleFlightActivityItem: () => false,
+      executeCommand: async () => ({ ok: true }),
+    });
+
+    // The first probe never counts on its own turn; it schedules one pass.
+    await service.readHealth();
+    expect(countPasses).toBe(0);
+    await nextTimerTurn();
+    expect(countPasses).toBe(1);
+
+    // A burst of probes with no write reuses that pass.
+    for (let i = 0; i < 20; i++) {
+      expect((await service.readHealth()).counts?.messages).toBe(1);
+    }
+    await nextTimerTurn();
+    expect(countPasses).toBe(1);
+
+    // A write through the store invalidates the counts: the next probe
+    // still answers from the cache, and the pass it schedules sees the write.
+    await store.commitEntries(messageEntry("msg_hc_2", "conv_hc"), async () => {});
+    expect((await service.readHealth()).counts?.messages).toBe(1);
+    expect(countPasses).toBe(1);
+    await nextTimerTurn();
+    expect(countPasses).toBe(2);
+    expect((await service.readHealth()).counts?.messages).toBe(2);
+    await nextTimerTurn();
+    expect(countPasses).toBe(2);
+  });
+
+  test("readDurableCounts recounts only when the head or the write epoch moved", async () => {
+    const dir = makeTempDir("scout-spine-count-cache-");
+    const bridge = await createSpineDaemonBridge({
+      controlHome: dir,
+      nodeId: "node_health_cache",
+      auxStore: null,
+      endpointGcIntervalMs: 0,
+    });
+    openBridges.push(bridge);
+
+    const reader = bridge.kernel.reader;
+    const countCoreCollections = reader.countCoreCollections.bind(reader);
+    let countPasses = 0;
+    reader.countCoreCollections = () => {
+      countPasses += 1;
+      return countCoreCollections();
+    };
+
+    const store = new SpineBrokerStore({ kernel: bridge.kernel, aux: null });
+    await store.commitEntries(conversationEntry("conv_cc"), async () => {});
+    expect(store.readDurableCounts().conversations).toBe(1);
+    expect(store.readDurableCounts().conversations).toBe(1);
+    expect(countPasses).toBe(1);
+
+    await store.commitEntries(conversationEntry("conv_cc_2"), async () => {});
+    expect(store.readDurableCounts().conversations).toBe(2);
+    expect(countPasses).toBe(2);
+  });
+});

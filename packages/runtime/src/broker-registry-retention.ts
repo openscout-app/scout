@@ -51,6 +51,9 @@ const ACTIVITY_METADATA_KEYS = [
   // The cardless-session reaper's evidence keys.
   "startedAt",
   "lastCompletedAt",
+  // Local agent sync's supersede stamp: a stale registration is at least
+  // this old, even when it carries no other timestamp.
+  "staleAt",
 ] as const;
 
 function metadataTimestamp(record: { metadata?: Record<string, unknown> }, key: string): number {
@@ -72,6 +75,30 @@ function nodeLastSeen(node: { lastSeenAt?: number; registeredAt?: number }): num
   return node.lastSeenAt ?? node.registeredAt ?? 0;
 }
 
+/** Superseded local registrations default to one day before they may go. */
+export const DEFAULT_STALE_REGISTRATION_RETENTION_MS = 24 * 60 * 60 * 1_000;
+
+function staleRegistration(record: { metadata?: Record<string, unknown> } | undefined): boolean {
+  return record?.metadata?.staleLocalRegistration === true;
+}
+
+/**
+ * Local agent sync marks a registration stale once the current setup has
+ * replaced it. Such a record, homed on this node, ages out on the shorter
+ * `staleCutoff` instead of the week clock. Every other veto still applies:
+ * live endpoints, open work, live peers and SQLite references.
+ */
+function registrationCutoff(input: {
+  cutoff: number;
+  staleCutoff?: number;
+  nodeId: string;
+  recordNodeIds: ReadonlyArray<string | undefined | null>;
+  stale: boolean;
+}): number {
+  if (!input.stale || input.staleCutoff === undefined || input.staleCutoff <= input.cutoff) return input.cutoff;
+  return input.recordNodeIds.some((recordNodeId) => recordNodeId === input.nodeId) ? input.staleCutoff : input.cutoff;
+}
+
 export function registryRetentionPlan(
   snapshot: RuntimeRegistrySnapshot,
   input: {
@@ -89,11 +116,22 @@ export function registryRetentionPlan(
      * map covers rows journaled before the stamp existed.
      */
     actorCreatedAtById?: ReadonlyMap<string, number>;
+    /** Later boundary for superseded local registrations; see `registrationCutoff`. */
+    staleCutoff?: number;
   },
 ): RegistryRetentionPlan {
   const now = input.now ?? Date.now();
   const retentionMs = Math.max(60 * 60_000, input.retentionMs ?? DEFAULT_REGISTRY_RETENTION_MS);
   const cutoff = input.cutoff ?? now - retentionMs;
+  const agentCutoff = (agent: RuntimeRegistrySnapshot["agents"][string]): number => registrationCutoff({
+    cutoff, staleCutoff: input.staleCutoff, nodeId: input.nodeId,
+    recordNodeIds: [agent.homeNodeId, agent.authorityNodeId], stale: staleRegistration(agent),
+  });
+  const endpointCutoff = (endpoint: AgentEndpoint): number => registrationCutoff({
+    cutoff, staleCutoff: input.staleCutoff, nodeId: input.nodeId,
+    recordNodeIds: [endpoint.nodeId],
+    stale: staleRegistration(endpoint) || staleRegistration(snapshot.agents[endpoint.agentId]),
+  });
   const actorCreatedAt = (actorId: string): number =>
     snapshot.actors[actorId]?.createdAt ?? input.actorCreatedAtById?.get(actorId) ?? 0;
 
@@ -124,18 +162,27 @@ export function registryRetentionPlan(
     if (endpoint.state !== "offline" && endpoint.state !== "stopped") continue;
     const lastActivity = lastRegistryActivity(endpoint);
     // Unknown age is kept: a record with no timestamp at all never expires.
-    if (lastActivity <= 0 || lastActivity > cutoff) continue;
+    if (lastActivity <= 0 || lastActivity > endpointCutoff(endpoint)) continue;
     endpointCandidateIds.add(endpoint.id);
     endpointLastActivity.set(endpoint.id, lastActivity);
   }
 
+  // Agents with open work, indexed once: a per-agent scan of every flight and
+  // invocation made the plan O(agents × flights) on a large registry.
   const terminalFlightByInvocationId = new Map<string, boolean>();
+  const agentIdsWithOpenWork = new Set<string>();
   for (const flight of Object.values(snapshot.flights)) {
     terminalFlightByInvocationId.set(
       flight.invocationId,
       isTerminalFlightState(flight.state)
         && (terminalFlightByInvocationId.get(flight.invocationId) ?? true),
     );
+    if (!isTerminalFlightState(flight.state)) agentIdsWithOpenWork.add(flight.targetAgentId);
+  }
+  for (const invocation of Object.values(snapshot.invocations)) {
+    if (terminalFlightByInvocationId.get(invocation.id) !== true) {
+      agentIdsWithOpenWork.add(invocation.targetAgentId);
+    }
   }
 
   // Conversation membership is deliberately NOT a veto: channels auto-enrol
@@ -157,13 +204,7 @@ export function registryRetentionPlan(
 
     // Not the target of in-flight work: a non-terminal flight, or an
     // invocation that never produced a terminal flight.
-    if (Object.values(snapshot.flights).some(
-      (flight) => flight.targetAgentId === agent.id && !isTerminalFlightState(flight.state),
-    )) continue;
-    if (Object.values(snapshot.invocations).some((invocation) => {
-      if (invocation.targetAgentId !== agent.id) return false;
-      return terminalFlightByInvocationId.get(invocation.id) !== true;
-    })) continue;
+    if (agentIdsWithOpenWork.has(agent.id)) continue;
 
     // Age gate: the newest evidence across the agent's own metadata, its
     // endpoints' activity, and — last resort — the actor's first-registration
@@ -176,7 +217,7 @@ export function registryRetentionPlan(
         endpointLastActivity.get(endpoint.id) ?? lastRegistryActivity(endpoint),
       );
     }
-    if (lastActivity <= 0 || lastActivity > cutoff) continue;
+    if (lastActivity <= 0 || lastActivity > agentCutoff(agent)) continue;
 
     // homeNodeId/authorityNodeId on a live peer means the record belongs to
     // another node — never ours to delete.
@@ -292,6 +333,8 @@ export function createRegistryRetentionEvaluator(input: {
   cutoff?: number;
   retentionMs?: number;
   actorCreatedAtById?: ReadonlyMap<string, number>;
+  /** Later boundary for superseded local registrations, as in the planner. */
+  staleCutoff?: number;
 }): RegistryRetentionEvaluator {
   const now = input.now ?? Date.now();
   const retentionMs = Math.max(60 * 60_000, input.retentionMs ?? DEFAULT_REGISTRY_RETENTION_MS);
@@ -328,7 +371,12 @@ export function createRegistryRetentionEvaluator(input: {
     }
     const lastActivity = lastRegistryActivity(endpoint);
     if (lastActivity <= 0) return { ok: false, reason: "unknown-age" };
-    if (lastActivity > cutoff) return { ok: false, reason: "recent-activity" };
+    const endpointCutoff = registrationCutoff({
+      cutoff, staleCutoff: input.staleCutoff, nodeId: input.nodeId,
+      recordNodeIds: [endpoint.nodeId],
+      stale: staleRegistration(endpoint) || staleRegistration(snapshot.agents[endpoint.agentId]),
+    });
+    if (lastActivity > endpointCutoff) return { ok: false, reason: "recent-activity" };
     return { ok: true };
   };
 
@@ -371,7 +419,11 @@ export function createRegistryRetentionEvaluator(input: {
       lastActivity = Math.max(lastActivity, lastRegistryActivity(endpoint));
     }
     if (lastActivity <= 0) return { ok: false, reason: "unknown-age" };
-    if (lastActivity > cutoff) return { ok: false, reason: "recent-activity" };
+    const agentCutoff = registrationCutoff({
+      cutoff, staleCutoff: input.staleCutoff, nodeId: input.nodeId,
+      recordNodeIds: [agent.homeNodeId, agent.authorityNodeId], stale: staleRegistration(agent),
+    });
+    if (lastActivity > agentCutoff) return { ok: false, reason: "recent-activity" };
 
     const { inNodeSet } = nodeSet(snapshot);
     if (!inNodeSet(agent.homeNodeId) || !inNodeSet(agent.authorityNodeId)) {
