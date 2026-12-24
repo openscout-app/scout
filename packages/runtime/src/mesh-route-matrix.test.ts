@@ -121,6 +121,7 @@ describe("mesh route matrix", () => {
   });
 
   test("runtime lookup resolves parameterized routes and denies unknown routes by default", () => {
+    expect(meshRouteTierFor("GET", "/v1/deputy/leases")).toBe("local");
     expect(meshRouteTierFor("GET", "/v1/memory/radar")).toBe("local");
     expect(meshRouteTierFor("GET", "/v1/mesh/memory/radar")).toBe("control");
     expect(meshRouteTierFor("GET", "/v1/mesh/memory/fetch")).toBe("control");

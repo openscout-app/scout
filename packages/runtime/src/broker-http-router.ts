@@ -93,8 +93,8 @@ import { PermissionDeliveryUnconfirmedError, PermissionRequestEndedError, permis
 import { parsePermissionDesktopReport, type PermissionDesktopReport } from "./permission-alerts.js";
 import { DecisionAnswerError, type BrokerDecisionCardService } from "./broker-decision-cards.js";
 import { radarQuery, type MemoryRadarService } from "./memory/radar-service.js";
-import { isMemoryRadarScope, isMemoryRadarPointer, DeputyRequestSchema } from "@openscout/protocol";
-import { DeputyEvaluator } from "./deputy-evaluator.js";
+import { isMemoryRadarScope, isMemoryRadarPointer, DeputyRequestSchema, type DeputyRequest } from "@openscout/protocol";
+import type { DeputyEvaluator } from "./deputy-evaluator.js";
 import { DEPUTY_LEDGER_KINDS, DeputyAckSchema, DeputyLedgerError, type DeputyLedger, type DeputyLedgerKind } from "./deputy-ledger.js";
 import { NativePermissionAskError, type NativePermissionAsk, type NativePermissionRequests } from "./native-permission.js";
 import { HarnessHooksError, type HarnessHooks } from "./harness-hooks.js";
@@ -587,7 +587,7 @@ export type BrokerHttpRouterDeps = {
   memoryRadar?: Pick<MemoryRadarService, "localRadar" | "localFetch" | "fleetRadar">;
   /** "Decided without you": read and acknowledge only; nothing here acts. */
   deputyLedger?: DeputyLedger;
-  deputyEvaluator?: Pick<DeputyEvaluator, "preview">;
+  deputyEvaluator?: Pick<DeputyEvaluator, "preview" | "listLeases">;
   /** Ready: set notify on a running task, and the operator's Continue or Hold. */
   taskReady?: Pick<BrokerTaskReadyService, "setNotify" | "decide">;
   /** Permission dialogs of native Claude Code sessions, opened and waited on by their hook. */
@@ -1871,19 +1871,35 @@ export function createBrokerHttpRouter(
     } catch { send(503, { error: "memory_radar_failed" }); }
     return;
   }
-  if (method === "POST" && url.pathname === "/v1/deputy/evaluate") {
-    if (!isLocalReviewOperator(request)) { json(response, 403, { error: "operator_attribution_required" }); return; }
-    if (!deps.deputyEvaluator) { json(response, 404, { error: "deputy_evaluator_unavailable" }); return; }
-    let body: unknown;
-    try { body = await readRequestBody(request, { maxBytes: 8192 }); }
-    catch (error) { badRequest(response, error); return; }
-    const parsed = DeputyRequestSchema.safeParse(body);
-    if (!parsed.success) { json(response, 400, { error: "invalid_deputy_request" }); return; }
+  if ((method === "GET" && url.pathname === "/v1/deputy/leases")
+    || (method === "POST" && url.pathname === "/v1/deputy/evaluate")) {
+    const send = (status: number, body: unknown) => jsonWithHeaders(response, status, body, { "cache-control": "no-store" });
+    const site = request.headers["sec-fetch-site"];
+    if (!isLocalReviewOperator(request) || (site !== undefined && site !== "none")) {
+      send(403, { error: "operator_attribution_required" }); return;
+    }
+    const evaluator = deps.deputyEvaluator;
+    if (!evaluator) { send(404, { error: "deputy_evaluator_unavailable" }); return; }
+    let preview: DeputyRequest | undefined;
+    if (method === "POST") {
+      let body: unknown;
+      try { body = await readRequestBody(request, { maxBytes: 8192 }); }
+      catch (error) {
+        response.setHeader?.("Cache-Control", "no-store");
+        badRequest(response, error);
+        return;
+      }
+      const parsed = DeputyRequestSchema.safeParse(body);
+      if (!parsed.success) { send(400, { error: "invalid_deputy_request" }); return; }
+      preview = parsed.data;
+    } else if (url.searchParams.size) {
+      send(400, { error: "invalid_deputy_leases_query" }); return;
+    }
     try {
-      json(response, 200, deps.deputyEvaluator.preview(parsed.data));
+      send(200, preview ? evaluator.preview(preview) : evaluator.listLeases());
     } catch (error) {
       console.warn(`[openscout-runtime] deputy policy read failed: ${error instanceof Error ? error.message : String(error)}`);
-      json(response, 503, { error: "deputy_rules_unavailable" });
+      send(503, { error: "deputy_rules_unavailable" });
     }
     return;
   }
