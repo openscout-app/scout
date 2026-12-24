@@ -31,7 +31,7 @@ import { createHash } from "node:crypto";
 import { canonicalRequest } from "./broker-request-receipts.js";
 import { BrokerDeliveryAcceptanceService, defaultTaskWorkItemTitle, validateTaskDelivery, type BrokerDeliveryAcceptanceServiceOptions } from "./broker-delivery-acceptance-service.js";
 import { workRetryFreshCardlessCompletion } from "./broker-work-retry.js";
-import type { InvocationResolution } from "./broker-delivery-routing.js";
+import { BrokerDeliveryRouter, type InvocationResolution } from "./broker-delivery-routing.js";
 import type { RuntimeSnapshot } from "./scout-dispatcher.js";
 
 function testAgent(input: Partial<AgentDefinition> = {}): AgentDefinition {
@@ -327,6 +327,32 @@ describe("broker session input receipts", () => {
   const payload: ScoutDeliverRequest = { requestId: "mobile-reply-1", requesterId: "operator", requesterNodeId: "node-1",
     intent: "consult", body: "continue with this", sessionDelivery: "in_place_or_resume",
     target: { kind: "session_id", sessionId: "native-1", harness: "claude" }, execution: { session: "existing" } };
+
+  test("native Codex replies preserve the managed thread and its CLI permissions", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "scout-session-mode-"));
+    try {
+      for (const sandbox of ["read-only", "workspace-write", "danger-full-access"]) {
+        const agent = testAgent({ metadata: { sandbox } });
+        const endpoint = testEndpoint({ transport: "codex_app_server", metadata: { threadId: "native-1", externalSessionId: "native-1" } });
+        const snapshot = testSnapshot({ agents: { [agent.id]: agent }, endpoints: { [endpoint.id]: endpoint } });
+        const router = new BrokerDeliveryRouter({
+          runtimeSnapshot: () => snapshot, nodeId: "node-1", isInactiveLocalAgent: () => false,
+        });
+        let probes = 0;
+        const harness = createHarness({ snapshot, requestReceipts: new BrokerRequestReceipts(directory),
+          resolveDeliveryTarget: (request, options) => router.resolveWithImplicitProjectAgent(request, options),
+          submitSessionInput: async () => { probes++; return { ok: false, code: "not_live" }; } });
+        const command: ScoutDeliverRequest = { ...payload, requestId: sandbox,
+          target: { kind: "session_id", sessionId: "native-1", harness: "codex" } };
+        const result = await harness.service.accept(command);
+        expect(result).toMatchObject({ kind: "delivery", targetAgentId: agent.id, targetSessionId: "native-1" });
+        expect(await harness.service.accept(command)).toEqual(result);
+        expect(probes).toBe(1);
+        expect(harness.acceptedInvocations).toHaveLength(1);
+        expect(agent.metadata?.sandbox).toBe(sandbox);
+      }
+    } finally { await rm(directory, { recursive: true, force: true }); }
+  });
 
   for (const flag of [true, false, undefined]) {
     test(`native Codex reply guards a concurrent writer and replays refusal (forkIfLive=${flag})`, async () => {

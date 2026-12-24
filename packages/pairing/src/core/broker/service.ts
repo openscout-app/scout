@@ -357,6 +357,8 @@ export type ScoutFlightRecord = {
 
 export type ScoutAskResult = {
   usedBroker: boolean;
+  /** The durable receipt matches this exact session refusal, including on replay. */
+  requestProvenUnaccepted?: true;
   inputSubmitted?: ScoutSessionInputReceipt;
   flight?: ScoutFlightRecord;
   conversationId?: string;
@@ -3877,7 +3879,27 @@ export async function askScoutQuestion(input: {
     },
   }));
 
-  return scoutAskResultFromDelivery(delivery, renderedTarget);
+  const result = scoutAskResultFromDelivery(delivery, renderedTarget);
+  // Older clients may still hold a refused request. A diagnostic alone cannot
+  // release their retry key after a lost response. Verify the stored refusal.
+  if (input.sessionDelivery && input.clientMessageId && delivery.kind === "rejected"
+    && delivery.accepted === false && delivery.rejection?.id
+    && ["sandbox_session_input_denied", "sandbox_reuse_refused", "busy", "activity_unknown"].includes(delivery.rejection.sessionWakeReason ?? "")) {
+    const requestId = scoutDeliveryRequestId(input.clientMessageId);
+    const query = new URLSearchParams({ requesterId: senderId, operation: "deliver" });
+    const proof = await brokerReadJson<{ receipt?: {
+      requesterId: string; operation: string; requestId: string; state: string; result?: ScoutDeliverResponse;
+    } }>(broker.baseUrl, `/v1/request-receipts/${encodeURIComponent(requestId)}?${query}`,
+      { signal: AbortSignal.timeout(2_000) }).catch(() => undefined);
+    const receipt = proof?.receipt;
+    if (receipt?.state === "done" && receipt.requesterId === senderId && receipt.requestId === requestId
+      && receipt.operation === "deliver" && receipt.result?.kind === "rejected" && receipt.result.accepted === false
+      && receipt.result.rejection?.id === delivery.rejection.id
+      && receipt.result.rejection.sessionWakeReason === delivery.rejection.sessionWakeReason) {
+      result.requestProvenUnaccepted = true;
+    }
+  }
+  return result;
 }
 
 function scoutAskResultFromDelivery(
