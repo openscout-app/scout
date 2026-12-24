@@ -4,6 +4,7 @@ import {
   type CoordinationBase, type CoordinationHead, type CoordinationMapNode, type CoordinationPage, type WorkCounts,
 } from "@openscout/protocol";
 import type { RuntimeHttpRequestLike, RuntimeHttpResponseLike } from "../portable-types.js";
+import { workMigrationPhase } from "../sqlite-store.js";
 import { transportPrincipal } from "../transport-principal.js";
 import {
   chatSurface, digest, inboxSurface, rowBase, versioned, workSurface,
@@ -12,6 +13,7 @@ import {
 
 const MAX_PAGE = 256 * 1024;
 const MAX_CACHE = 32 * 1024 * 1024;
+const MAX_ROWS = 16_384;
 const TTL = 60_000;
 const scopes = ["compartmentId", "missionId", "conversationId", "reach"];
 const enums: Record<string, readonly string[]> = {
@@ -23,8 +25,9 @@ type Row = CoordinationBase | CoordinationMapNode;
 type Snapshot = Omit<CoordinationPage<Row>, "items" | "next"> & { counts?: WorkCounts; total?: number; partial?: boolean };
 type Checkpoint = { head: CoordinationHead; scope: string; fingerprint?: string };
 /** One reader's view of one surface at one head. Pages slice it; deeper pages extend it. */
-type Stored = { key: string; snapshot: Snapshot; surface: Surface; list: boolean; bytes: number };
+type Stored = { key: string; snapshot: Snapshot; surface: Surface; list: boolean };
 const DEFAULT_LIMIT = 40;
+type PageToken = { id: string; offset: number; head: string; expires: number };
 type Frame = { event: "invalidate" | "origin_reset" | "cursor"; data: object; checkpoint: Checkpoint };
 
 class ReadError extends Error {
@@ -70,12 +73,12 @@ export class CoordinationReads {
   private readonly epoch = randomUUID();
   private readonly key = randomBytes(32);
   private readonly cache = new Map<string, Stored>();
-  private bytes = 0;
+  private readonly costs = new Map<Surface, number>();
   private volatileSeq = 0;
   private volatileDigest = "";
   private expires = Infinity;
   /** Surface models for the current head only, shared by every reader and page size. */
-  private surfaces = new Map<string, Surface>();
+  private readonly surfaces = new Map<string, Surface>();
   private surfacesAt = "";
   /** The newest stored view per reader, filter and head: repeat reads slice it. */
   private readonly hot = new Map<string, string>();
@@ -96,15 +99,55 @@ export class CoordinationReads {
       this.expires = Infinity;
       this.volatileSeq++;
     }
-    const viewEpoch = digest([this.epoch, reader.visibilityEpoch(), this.input.operator, peers]);
+    const viewEpoch = digest([this.epoch, reader.visibilityEpoch(), this.input.operator, peers,
+      reader.readInternal(workMigrationPhase) === "spine_authoritative"]);
     return { ...spine, mirrorSeq: mirror.mirrorHead(), auxSeq, viewEpoch, volatileSeq: this.volatileSeq };
+  }
+
+  private evict(surface: Surface) {
+    this.costs.delete(surface);
+    for (const [key, cached] of this.surfaces) if (cached === surface) this.surfaces.delete(key);
+    for (const [id, entry] of this.cache) if (entry.surface === surface) this.cache.delete(id);
+  }
+
+  /** Charge a shared surface once, including growth on continuation and
+   * fingerprint reads. Never leave a partially extended model cached. */
+  private ensure(surface: Surface, count: number) {
+    const { lazy, model } = surface;
+    try {
+      lazy.ensure(count);
+      const bytes = lazy.bytes + model.src.payloadBytes;
+      if (bytes > MAX_CACHE || lazy.size > MAX_ROWS) throw new ReadError(413, "narrow_filters");
+      this.costs.delete(surface);
+      this.costs.set(surface, bytes);
+      let total = 0, rows = 0;
+      for (const [item, cost] of this.costs) {
+        total += cost;
+        rows += item.lazy.size;
+      }
+      for (const [item, cost] of this.costs) {
+        if (total <= MAX_CACHE && rows <= MAX_ROWS && this.costs.size <= 64) break;
+        total -= cost;
+        rows -= item.lazy.size;
+        this.evict(item);
+      }
+      this.expires = Math.min(this.expires, model.expires);
+    } catch (error) {
+      this.evict(surface);
+      throw error;
+    }
   }
 
   /** Build each surface at most once per head. A surface reads only what its first pages need. */
   private surface(path: string, filters: Filters, head: CoordinationHead, limit = DEFAULT_LIMIT): Surface {
     const at = digest(head);
     if (at !== this.surfacesAt) {
-      this.surfaces = new Map();
+      // Old pages cannot extend across a head change. Their signed tokens
+      // retain enough information to distinguish drift from expiry.
+      this.surfaces.clear();
+      this.costs.clear();
+      this.cache.clear();
+      this.hot.clear();
       this.surfacesAt = at;
     }
     const kind = path === "chats" || path === "inbox" ? path : "work";
@@ -115,11 +158,9 @@ export class CoordinationReads {
       const chunk = Math.max(limit + 1, 16);
       surface = kind === "chats" ? chatSurface(this.input, now, filters, chunk)
         : kind === "inbox" ? inboxSurface(this.input, now, filters) : workSurface(this.input, now, filters, chunk);
-      if (this.surfaces.size >= 64) this.surfaces.clear();
       this.surfaces.set(key, surface);
     }
-    surface.lazy.ensure(limit + 1);
-    this.expires = Math.min(this.expires, surface.model.expires);
+    this.ensure(surface, limit + 1);
     return surface;
   }
 
@@ -172,22 +213,19 @@ export class CoordinationReads {
     const { before, limit, ...filters } = params;
     const key = digest([principal, path, filters]);
     const now = this.now();
-    const prune = (required: number) => {
-      for (const [id, entry] of this.cache) {
-        if (entry.snapshot.asOf + TTL > now && this.bytes + required <= MAX_CACHE && this.cache.size + Number(required > 0) <= 128) break;
-        this.bytes -= entry.bytes;
-        this.cache.delete(id);
-      }
-    };
-    prune(0);
+    for (const [id, entry] of this.cache) {
+      if (entry.snapshot.asOf + TTL > now) break;
+      this.cache.delete(id);
+    }
     let entry: Stored | undefined, offset = 0, id: string;
     if (before) {
-      ({ id, offset } = this.open<{ id: string; offset: number }>("page", before));
+      const token = this.open<PageToken>("page", before);
+      if (token.expires <= now) throw new ReadError(410, "page_expired");
+      if (token.head !== digest(checkpoint.head)) throw new ReadError(409, "head_drift");
+      ({ id, offset } = token);
       entry = this.cache.get(id);
       if (!entry) throw new ReadError(410, "page_expired");
       if (key !== entry.key) throw new ReadError(409, "scope_mismatch");
-      const window = this.validate(entry.snapshot.head, checkpoint.head);
-      if (window?.reset) throw new ReadError(410, "origin_reset");
     } else {
       const { head } = checkpoint;
       const hot = digest([key, head, checkpoint.fingerprint ?? null]);
@@ -197,9 +235,8 @@ export class CoordinationReads {
         // Never reuse an expired ID: its old page tokens must keep failing.
         id = randomUUID();
         entry = this.store(path, filters, key, checkpoint, Number(limit ?? DEFAULT_LIMIT), now);
-        prune(entry.bytes);
+        if (this.cache.size >= 128) this.cache.delete(this.cache.keys().next().value!);
         this.cache.set(id, entry);
-        this.bytes += entry.bytes;
         if (this.hot.size >= 256) this.hot.clear();
         this.hot.set(hot, id);
       }
@@ -207,10 +244,12 @@ export class CoordinationReads {
     const { snapshot, surface, list } = entry;
     const { lazy } = surface;
     let end = offset + Number(limit ?? DEFAULT_LIMIT);
-    lazy.ensure(end + 1);
+    this.ensure(surface, end + 1);
     end = Math.min(end, lazy.sorted.length);
     for (;;) {
-      const next = end < lazy.sorted.length ? this.seal("page", { id, offset: end }) : null;
+      const next = end < lazy.sorted.length ? this.seal("page", {
+        id, offset: end, head: digest(snapshot.head), expires: snapshot.asOf + TTL,
+      } satisfies PageToken) : null;
       const slice = lazy.sorted.slice(offset, end);
       const visible = new Set(slice.map(r => rowBase(r).ref));
       const items = slice.map(r => {
@@ -230,7 +269,6 @@ export class CoordinationReads {
     const { head } = checkpoint;
     const surface = this.surface(path, filters, head, limit);
     const { lazy, model } = surface;
-    if (lazy.bytes > MAX_CACHE) throw new ReadError(413, "narrow_filters");
     const unsupported = filters.source && filters.source !== "scout" && !(path === "inbox" && filters.source === "a2a");
     const partial = model.partial || Boolean(unsupported);
     const sources: Snapshot["sources"] = [
@@ -252,7 +290,7 @@ export class CoordinationReads {
     const snapshot: Snapshot = { schema: "scout.coordination/v1", head, resume: this.seal("resume", checkpoint), asOf: now, sources,
       ...(path === "inbox" ? { total: surface.total } : {}), ...(path === "work" ? { counts: surface.counts, partial } : {}) };
     const list = path !== "chats" && path !== "inbox" && (filters.lens ?? "list") === "list";
-    return { key, snapshot, surface, list, bytes: lazy.bytes };
+    return { key, snapshot, surface, list };
   }
 
   handle(req: RuntimeHttpRequestLike, res: RuntimeHttpResponseLike, url: URL, restricted = () => false) {
