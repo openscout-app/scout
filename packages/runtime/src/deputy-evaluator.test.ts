@@ -1,0 +1,77 @@
+import { afterEach, expect, test } from "bun:test";
+import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import { OPERATOR_ONLY_EFFECTS } from "@openscout/protocol";
+import { DeputyEvaluator } from "./deputy-evaluator.js";
+
+const request = { effect: "retry_harness_start", scope: "flight:1" };
+const rule = {
+  ...request, id: "retry-once", authoredBy: "operator", createdAt: 1_000,
+  dryRunOnly: false, undo: { reversible: true, undoAction: "cancel_retry" },
+};
+const homes: string[] = [];
+afterEach(() => {
+  for (const home of homes.splice(0)) rmSync(home, { recursive: true, force: true });
+});
+
+function fixture() {
+  const home = mkdtempSync(join(tmpdir(), "deputy-"));
+  homes.push(home);
+  const path = join(home, "deputy.json");
+  const configure = (...rules: unknown[]) => writeFileSync(path, JSON.stringify({ version: 1, rules }));
+  const evaluator = new DeputyEvaluator({ home, now: () => 2_000 });
+  return { home, path, configure, evaluator };
+}
+
+test("preview reloads host policy, forces dry run and leaves no side effects", () => {
+  const { home, path, configure, evaluator } = fixture();
+  expect(evaluator.preview(request).verdict).toBe("deny_no_rule");
+  configure({ ...rule, undo: { reversible: true, undoCommand: `touch ${join(home, "unexpected")}` } });
+  expect(evaluator.preview(request)).toEqual({
+    verdict: "dry_run_allow", tier: 2, requiresOperator: true, matchedRuleId: "retry-once",
+    reason: "Rule retry-once matches retry_harness_start in flight:1. Dry run only.",
+  });
+  expect(evaluator.lease(rule.id)).toMatchObject({ fireCount: 0, undoCount: 0 });
+  expect(readdirSync(home)).toEqual(["deputy.json"]);
+  configure({ ...rule, expiresAt: 2_000 });
+  expect(evaluator.recordApproved(request, "stale").verdict).toBe("deny_expired_lease");
+  configure({ ...rule, undo: undefined });
+  expect(evaluator.preview(request).verdict).toBe("deny_missing_undo");
+  configure();
+  expect(evaluator.preview(request).verdict).toBe("deny_no_rule");
+  writeFileSync(path, "{");
+  expect(() => evaluator.preview(request)).toThrow();
+});
+
+test("only approved evaluations count, undo is idempotent and renewal starts fresh", () => {
+  const { home, configure, evaluator } = fixture();
+  configure({ ...rule, dryRunOnly: true });
+  expect(evaluator.recordApproved(request, "eval-1").verdict).toBe("dry_run_allow");
+  configure(rule);
+  expect(evaluator.recordPreview(request).verdict).toBe("dry_run_allow");
+  expect(evaluator.lease(rule.id).fireCount).toBe(0);
+  expect(evaluator.recordApproved(request, "eval-1").verdict).toBe("allow");
+  expect(() => evaluator.recordApproved(request, "eval-1")).toThrow();
+  expect(evaluator.lease(rule.id)).toMatchObject({ fireCount: 1, undoCount: 0 });
+  expect(() => evaluator.recordUndo("not-approved")).toThrow();
+  evaluator.recordUndo("eval-1");
+  evaluator.recordUndo("eval-1");
+  expect(new DeputyEvaluator({ home }).lease(rule.id)).toMatchObject({ fireCount: 1, undoCount: 1 });
+  const log = readFileSync(join(home, "logs", "deputy-evaluations.jsonl"), "utf8");
+  expect(log.trim().split("\n").map(line => JSON.parse(line).kind)).toEqual(["preview", "approved", "undo"]);
+  expect(log).not.toContain("cancel_retry");
+  configure({ ...rule, createdAt: 2_000 });
+  expect(evaluator.lease(rule.id)).toMatchObject({ fireCount: 0, undoCount: 0 });
+});
+
+test("even explicit recording cannot approve forbidden effects", () => {
+  const { home, configure, evaluator } = fixture();
+  for (const effect of OPERATOR_ONLY_EFFECTS) {
+    configure(rule, { ...rule, id: "forged", effect });
+    expect(evaluator.recordApproved({ ...request, effect }, effect).verdict).toBe("deny_operator_only");
+    expect(evaluator.recordApproved({ ...request, effects: [effect] }, effect).verdict).toBe("deny_operator_only");
+  }
+  expect(readdirSync(home)).toEqual(["deputy.json"]);
+});

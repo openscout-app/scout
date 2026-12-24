@@ -28,6 +28,7 @@ import { PermissionDeliveryUnconfirmedError, PermissionRequestEndedError } from 
 import { NativePermissionAskError } from "./native-permission.js";
 import { HarnessHooksError } from "./harness-hooks.js";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { DeputyEvaluator } from "./deputy-evaluator.js";
 import { DeputyLedger } from "./deputy-ledger.js";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -2571,6 +2572,41 @@ test("answering an operator ask requires operator proof", async () => {
   expect(proven.response.status).toBe(200);
   expect(proven.body).toEqual({ ok: true, decision: { id: "ask-1", state: "answered" } });
   expect(answers).toEqual([body]);
+});
+
+test("deputy evaluation: only a local operator can preview host rules, never supply or fire them", async () => {
+  const home = mkdtempSync(join(tmpdir(), "deputy-route-"));
+  try {
+    const body = { effect: "snooze_notice", scope: "notice:1" };
+    const rule = { ...body, id: "quiet", authoredBy: "operator", createdAt: 100, dryRunOnly: false,
+      undo: { reversible: true, undoAction: "unsnooze" } };
+    const path = join(home, "deputy.json");
+    writeFileSync(path, JSON.stringify({ version: 1, rules: [rule] }));
+    const deputyEvaluator = new DeputyEvaluator({ home, now: () => 200 });
+    const harness = createHarness({ deputyEvaluator });
+    const route = "/v1/deputy/evaluate";
+    for (const transportContext of [
+      { transport: "remote", operator: true }, { transport: "loopback" },
+      { ...verifiedOperator, guest: true }, { ...verifiedOperator, peer: true }, { ...verifiedOperator, scoped: true },
+    ] as const) {
+      expect((await requestRouter(harness, "POST", route, { body, transportContext })).response.status).toBe(403);
+    }
+    const post = (payload: unknown) => requestRouter(harness, "POST", route, { body: payload, transportContext: verifiedOperator });
+    for (const invalid of [null, {}, { ...body, rules: [rule] }, { ...body, approved: true }, { ...body, now: 100 },
+      { ...body, dryRun: false }, { ...body, scope: " " }]) {
+      expect((await post(invalid)).response.status).toBe(400);
+    }
+    const result = await post(body);
+    expect(result.response.status).toBe(200);
+    expect(result.body).toEqual({ verdict: "dry_run_allow", tier: 2, requiresOperator: true, matchedRuleId: "quiet",
+      reason: "Rule quiet matches snooze_notice in notice:1. Dry run only." });
+    expect((await post({ ...body, effects: ["git_push"] })).body).toMatchObject({ verdict: "deny_operator_only" });
+    expect(deputyEvaluator.lease(rule.id).fireCount).toBe(0);
+    writeFileSync(path, "invalid");
+    expect((await post(body)).response.status).toBe(503);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
 });
 
 test("deputy ledger: operator reads and acknowledges; nothing else is served", async () => {

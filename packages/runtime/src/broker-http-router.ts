@@ -91,6 +91,8 @@ import { SessionNameTargetError, type SessionNameService } from "./session-names
 import { PermissionDeliveryUnconfirmedError, PermissionRequestEndedError, permissionAnswerVia, type BrokerPermissionService } from "./broker-permission-service.js";
 import { parsePermissionDesktopReport, type PermissionDesktopReport } from "./permission-alerts.js";
 import { DecisionAnswerError, type BrokerDecisionCardService } from "./broker-decision-cards.js";
+import { DeputyRequestSchema } from "@openscout/protocol";
+import { DeputyEvaluator } from "./deputy-evaluator.js";
 import { DEPUTY_LEDGER_KINDS, DeputyLedgerError, type DeputyLedger, type DeputyLedgerKind } from "./deputy-ledger.js";
 import { NativePermissionAskError, type NativePermissionAsk, type NativePermissionRequests } from "./native-permission.js";
 import { HarnessHooksError, type HarnessHooks } from "./harness-hooks.js";
@@ -581,6 +583,7 @@ export type BrokerHttpRouterDeps = {
   decisionCards?: BrokerDecisionCardService;
   /** "Decided without you": read and acknowledge only; nothing here acts. */
   deputyLedger?: DeputyLedger;
+  deputyEvaluator?: Pick<DeputyEvaluator, "preview">;
   /** Ready: set notify on a running task, and the operator's Continue or Hold. */
   taskReady?: Pick<BrokerTaskReadyService, "setNotify" | "decide">;
   /** Permission dialogs of native Claude Code sessions, opened and waited on by their hook. */
@@ -1811,6 +1814,20 @@ export function createBrokerHttpRouter(
       if (error instanceof DecisionAnswerError) json(response, error.status, { error: message });
       else if (error instanceof PermissionRequestEndedError) json(response, 410, { error: message, outcome: "ended", sessionOpen: error.sessionOpen });
       else json(response, error instanceof PermissionDeliveryUnconfirmedError ? 502 : 409, { error: message });
+    }
+    return;
+  }
+  if (method === "POST" && url.pathname === "/v1/deputy/evaluate") {
+    if (!isLocalReviewOperator(request)) { json(response, 403, { error: "operator_attribution_required" }); return; }
+    let body: unknown;
+    try { body = await readRequestBody(request, { maxBytes: 4096 }); }
+    catch (error) { badRequest(response, error); return; }
+    const parsed = DeputyRequestSchema.safeParse(body);
+    if (!parsed.success) { json(response, 400, { error: "invalid_deputy_request" }); return; }
+    try {
+      json(response, 200, (deps.deputyEvaluator ?? new DeputyEvaluator()).preview(parsed.data));
+    } catch {
+      json(response, 503, { error: "deputy_rules_unavailable" });
     }
     return;
   }
