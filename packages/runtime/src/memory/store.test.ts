@@ -1,14 +1,22 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+
+import { Database } from "bun:sqlite";
 
 import {
   MemoryStore,
   MemoryValidationError,
+  memoryEntryFilePath,
   memoryFtsQuery,
+  migrateLegacyMemorySqlite,
+  parseMemoryEntryMarkdown,
   parseMemoryScope,
+  renderMemoryEntryMarkdown,
+  resolveLegacyMemoryDbPath,
   resolveMemoryDbPath,
+  resolveMemoryDir,
 } from "./store.ts";
 
 let dir: string;
@@ -37,6 +45,15 @@ describe("scopes", () => {
     expect(parseMemoryScope("role:release-manager")).toBe("role:release-manager");
   });
 
+  test("accepts repo, workspace and room scopes", () => {
+    expect(parseMemoryScope("repo:scout")).toBe("repo:scout");
+    expect(parseMemoryScope("workspace:default")).toBe("workspace:default");
+    expect(parseMemoryScope("room:release-42")).toBe("room:release-42");
+    const entry = store.put({ scope: "room:release-42", title: "Room note", body: "freeze at noon" });
+    expect(store.list({ scope: "room:release-42" }).map((e) => e.id)).toEqual([entry.id]);
+    expect(store.buildHotBlock({ scopes: ["room:release-42"] }).maxBytes).toBe(3072);
+  });
+
   test.each(["", "global", "project:", "project:Scout", "role:a/b", "project:..", "operator:x", "team:x"])(
     "rejects %p",
     (scope) => {
@@ -54,8 +71,25 @@ describe("db path", () => {
     expect(resolveMemoryDbPath({ OPENSCOUT_MEMORY_DB: "/x/m.sqlite" })).toBe("/x/m.sqlite");
   });
 
-  test("defaults under the OpenScout home", () => {
-    expect(resolveMemoryDbPath({ OPENSCOUT_HOME: "/h/.openscout" })).toBe("/h/.openscout/memory/memory.sqlite");
+  test("defaults to a cache under the OpenScout home, with the truth in memory/", () => {
+    const env = { OPENSCOUT_HOME: "/h/.openscout" };
+    expect(resolveMemoryDbPath(env)).toBe("/h/.openscout/cache/memory/index.sqlite");
+    expect(resolveMemoryDir(env)).toBe("/h/.openscout/memory");
+    expect(resolveLegacyMemoryDbPath(env)).toBe("/h/.openscout/memory/memory.sqlite");
+  });
+
+  test("a store opened from the home keeps files and cache apart", () => {
+    const home = join(dir, "home");
+    const homeStore = new MemoryStore({ env: { OPENSCOUT_HOME: home }, now: () => clock });
+    try {
+      const entry = homeStore.put({ scope: "operator", title: "t", body: "b" });
+      expect(homeStore.path).toBe(join(home, "cache", "memory", "index.sqlite"));
+      expect(homeStore.dir).toBe(join(home, "memory"));
+      expect(existsSync(join(home, "memory", "entries", "operator", `${entry.id}.md`))).toBe(true);
+      expect(existsSync(join(home, "memory", "index.sqlite"))).toBe(false);
+    } finally {
+      homeStore.close();
+    }
   });
 
   test("the store reads the env override", () => {
@@ -253,5 +287,310 @@ describe("markdown mirror", () => {
   test("defaults the mirror next to the database", () => {
     store.put({ scope: "role:reviewer", title: "t", body: "b" });
     expect(store.syncMarkdownMirror().files).toEqual([join(dir, "roles", "reviewer.md")]);
+  });
+});
+
+function reopen(): void {
+  store.close();
+  store = new MemoryStore({ path: join(dir, "memory.sqlite"), now: () => clock });
+}
+
+function deleteCache(): void {
+  store.close();
+  for (const suffix of ["", "-wal", "-shm"]) rmSync(join(dir, `memory.sqlite${suffix}`), { force: true });
+  store = new MemoryStore({ path: join(dir, "memory.sqlite"), now: () => clock });
+}
+
+function seed(): void {
+  store.put({ scope: "operator", title: "Prefers bun", body: "Use bun, not npm.", tags: ["tooling"], pinned: true });
+  tick();
+  const port = store.put({ scope: "project:scout", title: "Port", body: "Broker on 43110", trust: "receipt", sourceRef: "commit abc123" });
+  tick();
+  store.supersede(port.id, { title: "Port", body: "Broker on 24400 in dev" });
+  tick();
+  store.put({ scope: "project:scout", title: "SQLite migration", body: "Uses user_version.", idempotencyKey: "k1" });
+  tick();
+  const gone = store.put({ scope: "role:reviewer", title: "Old rule", body: "forget me" });
+  store.put({ scope: "role:reviewer", title: "Checks", body: "Look at tests\n\n---\n\nand a rule line", tags: ["hygiene"], trust: "inferred", ttlAt: clock + 60_000 });
+  store.put({ scope: "repo:scout", title: "Repo note", body: "bun test runs sqlite suites" });
+  tick();
+  store.forget(gone.id);
+  tick();
+}
+
+function snapshot() {
+  return {
+    all: store.list({ includeSuperseded: true, includeExpired: true }),
+    active: store.list(),
+    sqlite: store.search("sqlite"),
+    broker: store.search("broker", { includeSuperseded: true }),
+    forgotten: store.search("forget", { includeSuperseded: true }),
+    hot: store.buildHotBlock({ scopes: ["operator", "project:scout", "role:reviewer", "repo:scout"] }),
+    tiny: store.buildHotBlock({ scopes: ["operator", "project:scout"], maxBytes: 120 }),
+  };
+}
+
+describe("markdown truth", () => {
+  test("put writes a front-matter file and indexes it in the cache", () => {
+    const entry = store.put({
+      scope: "project:scout", title: "Ports: dev", body: "24400 in dev\nsecond line", tags: ["ports"],
+      trust: "receipt", sourceRef: "commit abc123", ttlAt: clock + 5000,
+    });
+    const file = memoryEntryFilePath(dir, entry.scope, entry.id);
+    expect(file).toBe(join(dir, "entries", "projects", "scout", `${entry.id}.md`));
+    const text = readFileSync(file, "utf8");
+    expect(text).toBe([
+      "---",
+      `id: ${entry.id}`,
+      "scope: project:scout",
+      "workspace: default",
+      "owner: operator",
+      'title: "Ports: dev"',
+      'tags: ["ports"]',
+      "facets: []",
+      "pinned: false",
+      "trust: receipt",
+      'sourceRef: "commit abc123"',
+      "idempotencyKey: null",
+      "verifiedAt: 2023-11-14T22:13:20.000Z",
+      "writtenAt: 2023-11-14T22:13:20.000Z",
+      "updatedAt: 2023-11-14T22:13:20.000Z",
+      "expiresAt: 2023-11-14T22:13:25.000Z",
+      "supersededBy: null",
+      "forgottenAt: null",
+      "---",
+      "",
+      "24400 in dev\nsecond line",
+      "",
+    ].join("\n"));
+    expect(parseMemoryEntryMarkdown(text).entry).toEqual(entry);
+    expect(renderMemoryEntryMarkdown(parseMemoryEntryMarkdown(text).entry)).toBe(text);
+    expect(store.search("24400").map((h) => h.id)).toEqual([entry.id]);
+  });
+
+  test("supersede and forget are recorded in the files", () => {
+    const old = store.put({ scope: "operator", title: "A", body: "a" });
+    tick();
+    const { entry } = store.supersede(old.id, { title: "A2", body: "a2" });
+    tick();
+    store.forget(entry.id);
+    const oldFile = parseMemoryEntryMarkdown(readFileSync(memoryEntryFilePath(dir, "operator", old.id), "utf8")).entry;
+    const newFile = parseMemoryEntryMarkdown(readFileSync(memoryEntryFilePath(dir, "operator", entry.id), "utf8")).entry;
+    expect(oldFile.supersededBy).toBe(entry.id);
+    expect(newFile.forgottenAt).toBe(clock);
+    expect(oldFile).toEqual(store.get(old.id)!);
+    expect(newFile).toEqual(store.get(entry.id)!);
+  });
+
+  test("deleting the cache and reopening reproduces search and hot block results", () => {
+    seed();
+    const before = snapshot();
+    expect(before.all.length).toBe(6);
+    expect(before.sqlite.length).toBeGreaterThan(0);
+    deleteCache();
+    expect(snapshot()).toEqual(before);
+    // The idempotency key comes back with the entry.
+    const again = store.put({ scope: "project:scout", title: "other", body: "other", idempotencyKey: "k1" });
+    expect(again.title).toBe("SQLite migration");
+  });
+
+  test("rebuildIndexFromFiles reproduces the same results in place and reports counts", () => {
+    seed();
+    const before = snapshot();
+    const result = store.rebuildIndexFromFiles();
+    expect(result).toEqual({ dir, indexed: 7, skipped: [] });
+    expect(snapshot()).toEqual(before);
+  });
+
+  test("an edited file wins after a rebuild, and after a reopen", () => {
+    const entry = store.put({ scope: "operator", title: "Editor", body: "Uses vim." });
+    const file = memoryEntryFilePath(dir, "operator", entry.id);
+    writeFileSync(file, readFileSync(file, "utf8").replace("Uses vim.", "Uses helix now.").replace('title: "Editor"', "title: Preferred editor"));
+    store.rebuildIndexFromFiles();
+    expect(store.get(entry.id)).toMatchObject({ title: "Preferred editor", body: "Uses helix now." });
+    expect(store.search("helix").map((h) => h.id)).toEqual([entry.id]);
+    expect(store.search("vim")).toEqual([]);
+    expect(store.buildHotBlock({ scopes: ["operator"] }).text).toContain("**Preferred editor**: Uses helix now.");
+
+    writeFileSync(file, readFileSync(file, "utf8").replace("Uses helix now.", "Uses zed these days."));
+    const later = new Date(statSync(file).mtimeMs + 5000);
+    utimesSync(file, later, later);
+    reopen();
+    expect(store.search("zed").map((h) => h.id)).toEqual([entry.id]);
+  });
+
+  test("a hand-written file is indexed and a deleted file is dropped", () => {
+    const kept = store.put({ scope: "operator", title: "Kept", body: "stays" });
+    const removed = store.put({ scope: "operator", title: "Removed", body: "goes away" });
+    rmSync(memoryEntryFilePath(dir, "operator", removed.id));
+    mkdirSync(join(dir, "entries", "rooms", "launch"), { recursive: true });
+    writeFileSync(
+      join(dir, "entries", "rooms", "launch", "note.md"),
+      "---\nid: mem_handwritten1\nscope: room:launch\ntitle: Launch window\ntags: launch, dates\npinned: true\nwrittenAt: 2024-01-02T03:04:05.000Z\n---\n\nShip on Tuesday.\n",
+    );
+    writeFileSync(join(dir, "entries", "broken.md"), "no front matter here\n");
+    const result = store.rebuildIndexFromFiles();
+    expect(result.indexed).toBe(2);
+    expect(result.skipped).toEqual([{ file: join("entries", "broken.md"), reason: expect.stringContaining("front-matter") }]);
+    expect(existsSync(join(dir, "entries", "broken.md"))).toBe(true);
+    expect(store.get(removed.id)).toBeNull();
+    expect(store.get(kept.id)).not.toBeNull();
+    expect(store.get("mem_handwritten1")).toMatchObject({
+      scope: "room:launch", title: "Launch window", body: "Ship on Tuesday.", tags: ["launch", "dates"],
+      pinned: true, trust: "explicit", createdAt: Date.parse("2024-01-02T03:04:05.000Z"),
+    });
+    expect(store.search("tuesday").map((h) => h.id)).toEqual(["mem_handwritten1"]);
+    // A later API write keeps the hand-written file where the operator put it.
+    store.forget("mem_handwritten1");
+    expect(readFileSync(join(dir, "entries", "rooms", "launch", "note.md"), "utf8")).toContain("forgottenAt: 2023-");
+    expect(existsSync(join(dir, "entries", "rooms", "launch", "mem_handwritten1.md"))).toBe(false);
+  });
+
+  test("a store with no files still works", () => {
+    const mem = new MemoryStore({ path: ":memory:", now: () => clock });
+    try {
+      const entry = mem.put({ scope: "operator", title: "t", body: "b" });
+      expect(mem.dir).toBeNull();
+      expect(mem.get(entry.id)).toEqual(entry);
+      expect(mem.rebuildIndexFromFiles()).toEqual({ dir: null, indexed: 0, skipped: [] });
+      expect(mem.get(entry.id)).toEqual(entry);
+    } finally {
+      mem.close();
+    }
+  });
+});
+
+const LEGACY_SCHEMA = `
+CREATE TABLE memory_entries (
+  id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL DEFAULT 'default', owner_id TEXT NOT NULL DEFAULT 'operator',
+  idempotency_key TEXT, scope TEXT NOT NULL, title TEXT NOT NULL, body TEXT NOT NULL,
+  tags TEXT NOT NULL DEFAULT '[]', facets TEXT NOT NULL DEFAULT '[]', pinned INTEGER NOT NULL DEFAULT 0,
+  trust TEXT NOT NULL DEFAULT 'explicit', source_ref TEXT, verified_at INTEGER NOT NULL, created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL, ttl_at INTEGER, superseded_by TEXT, forgotten_at INTEGER
+);
+CREATE VIRTUAL TABLE memory_entries_fts USING fts5(entry_id UNINDEXED, title, body, tags, scope, tokenize = 'porter unicode61');
+PRAGMA user_version = 3;
+`;
+
+type LegacyRow = [string, string | null, string, string, string, string, number, string, string | null, number, number | null, string | null, number | null];
+
+const LEGACY_ROWS: LegacyRow[] = [
+  ["mem_legacy1", null, "operator", "Prefers bun", "Use bun, not npm.", '["tooling"]', 1, "explicit", null, 1_700_000_000_000, null, null, null],
+  ["mem_legacy2", "idem-2", "project:scout", "Port", "Broker on 43110", "[]", 0, "receipt", "commit abc123", 1_700_000_001_000, null, "mem_legacy3", null],
+  ["mem_legacy3", null, "project:scout", "Port", "Broker on 24400 in dev", "[]", 0, "receipt", null, 1_700_000_002_000, null, null, null],
+  ["mem_legacy4", null, "role:reviewer", "Old rule", "forget me", "[]", 0, "inferred", null, 1_700_000_003_000, 1_700_000_900_000, null, 1_700_000_004_000],
+];
+
+function writeLegacyDb(path: string): void {
+  mkdirSync(join(path, ".."), { recursive: true });
+  const db = new Database(path, { create: true });
+  db.exec(LEGACY_SCHEMA);
+  for (const [id, key, scope, title, body, tags, pinned, trust, source, at, ttl, superseded, forgotten] of LEGACY_ROWS) {
+    db.query(`INSERT INTO memory_entries
+      (id, idempotency_key, scope, title, body, tags, pinned, trust, source_ref, verified_at, created_at, updated_at, ttl_at, superseded_by, forgotten_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      .run(id, key, scope, title, body, tags, pinned, trust, source, at, at, forgotten ?? at, ttl, superseded, forgotten);
+  }
+  db.close();
+}
+
+function legacyEntries(path: string) {
+  // Read through a copy so the legacy database itself is never opened for writing.
+  const copy = join(dir, "legacy-copy.sqlite");
+  copyFileSync(path, copy);
+  const legacy = new MemoryStore({ path: copy, memoryDir: null });
+  try {
+    return LEGACY_ROWS.map(([id]) => legacy.get(id)!);
+  } finally {
+    legacy.close();
+  }
+}
+
+describe("legacy sqlite migration", () => {
+  let home: string;
+  let memoryDir: string;
+  let legacyPath: string;
+
+  beforeEach(() => {
+    home = join(dir, "home");
+    memoryDir = join(home, "memory");
+    legacyPath = join(memoryDir, "memory.sqlite");
+    writeLegacyDb(legacyPath);
+  });
+
+  test("dry run previews every row and writes nothing", () => {
+    const bytes = readFileSync(legacyPath);
+    const result = migrateLegacyMemorySqlite({ memoryDir });
+    expect(result).toMatchObject({ dryRun: true, found: true, total: 4, written: 4, skipped: 0, markerPath: null });
+    expect(result.items.map((i) => [i.id, i.action, i.file])).toEqual([
+      ["mem_legacy1", "write", join("entries", "operator", "mem_legacy1.md")],
+      ["mem_legacy2", "write", join("entries", "projects", "scout", "mem_legacy2.md")],
+      ["mem_legacy3", "write", join("entries", "projects", "scout", "mem_legacy3.md")],
+      ["mem_legacy4", "write", join("entries", "roles", "reviewer", "mem_legacy4.md")],
+    ]);
+    expect(readdirSync(memoryDir)).toEqual(["memory.sqlite"]);
+    expect(readFileSync(legacyPath).equals(bytes)).toBe(true);
+  });
+
+  test("apply exports every row, keeps the legacy database and is safe to repeat", () => {
+    const bytes = readFileSync(legacyPath);
+    const result = migrateLegacyMemorySqlite({ memoryDir, dryRun: false, now: () => clock });
+    expect(result).toMatchObject({ dryRun: false, total: 4, written: 4, skipped: 0, markerPath: join(memoryDir, "legacy-migration.json") });
+    expect(readFileSync(legacyPath).equals(bytes)).toBe(true);
+    expect(JSON.parse(readFileSync(result.markerPath!, "utf8"))).toMatchObject({ source: "memory.sqlite", total: 4, written: 4, skipped: 0 });
+    const exported = readFileSync(join(memoryDir, "entries", "projects", "scout", "mem_legacy2.md"), "utf8");
+    expect(exported).toContain("migratedFrom: legacy-sqlite");
+    expect(exported).toContain('sourceRef: "commit abc123"');
+    expect(exported).toContain('idempotencyKey: "idem-2"');
+
+    const again = migrateLegacyMemorySqlite({ memoryDir, dryRun: false, now: () => clock });
+    expect(again).toMatchObject({ total: 4, written: 0, skipped: 4 });
+    expect(again.items.every((i) => i.reason === "file already exists")).toBe(true);
+
+    const migrated = new MemoryStore({ env: { OPENSCOUT_HOME: home }, now: () => clock });
+    try {
+      expect(LEGACY_ROWS.map(([id]) => migrated.get(id)!)).toEqual(legacyEntries(legacyPath));
+      expect(migrated.list().map((e) => e.id)).toEqual(["mem_legacy1", "mem_legacy3"]);
+      expect(migrated.search("43110", { includeSuperseded: true }).map((h) => h.id)).toEqual(["mem_legacy2"]);
+      expect(migrated.search("forget", { includeSuperseded: true, includeExpired: true })).toEqual([]);
+      // Provenance survives a later rewrite of the file.
+      migrated.forget("mem_legacy1");
+      expect(readFileSync(join(memoryDir, "entries", "operator", "mem_legacy1.md"), "utf8")).toContain("migratedFrom: legacy-sqlite");
+    } finally {
+      migrated.close();
+    }
+  });
+
+  test("the first open from the home exports a legacy ledger once and leaves it in place", () => {
+    const bytes = readFileSync(legacyPath);
+    const expected = legacyEntries(legacyPath);
+    const opened = new MemoryStore({ env: { OPENSCOUT_HOME: home }, now: () => clock });
+    try {
+      expect(LEGACY_ROWS.map(([id]) => opened.get(id)!)).toEqual(expected);
+      expect(existsSync(join(memoryDir, "legacy-migration.json"))).toBe(true);
+      expect(readFileSync(legacyPath).equals(bytes)).toBe(true);
+    } finally {
+      opened.close();
+    }
+    const manual = new MemoryStore({ env: { OPENSCOUT_HOME: join(dir, "home2") }, autoMigrateLegacy: false });
+    manual.close();
+  });
+
+  test("a legacy database opened in place gets a file for every row", () => {
+    const expected = legacyEntries(legacyPath);
+    const inPlace = new MemoryStore({ path: legacyPath, now: () => clock });
+    try {
+      expect(LEGACY_ROWS.map(([id]) => inPlace.get(id)!)).toEqual(expected);
+      expect(existsSync(join(memoryDir, "entries", "roles", "reviewer", "mem_legacy4.md"))).toBe(true);
+      expect(inPlace.rebuildIndexFromFiles().indexed).toBe(4);
+      expect(LEGACY_ROWS.map(([id]) => inPlace.get(id)!)).toEqual(expected);
+    } finally {
+      inPlace.close();
+    }
+  });
+
+  test("reports a missing legacy database without failing", () => {
+    expect(migrateLegacyMemorySqlite({ memoryDir: join(dir, "nowhere"), dryRun: false })).toMatchObject({ found: false, total: 0, markerPath: null });
+    expect(existsSync(join(dir, "nowhere"))).toBe(false);
   });
 });
