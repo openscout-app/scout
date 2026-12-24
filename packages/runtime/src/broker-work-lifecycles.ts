@@ -9,6 +9,7 @@
  * `metadata.workReview`, so the ledger is append-only and replays with the
  * journal.
  */
+import { enforceRunTransition, RunDoneRefused } from "./work-run.js";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -238,7 +239,7 @@ function placeRecord(
     : undefined;
   const reopened = isWorkItemTerminalState(record.state) && !terminal;
   const requester = record.requestedById;
-  const acceptanceState = input.reviewPending && requester
+  const acceptanceState = input.reviewPending && requester && !(record.runContract && state === "done")
     ? "pending"
     : reopened && record.acceptanceState !== "none" ? "reopened" : record.acceptanceState;
   const next: WorkItemRecord = {
@@ -287,6 +288,9 @@ export function planWorkMove(
     waitingOn: request.waitingOn,
     children: context.children,
   });
+  if (record.runContract && decision.verdict === "allow" && machine.stations.get(request.to)?.state === "done") {
+    enforceRunTransition(record, { ...record, state: "done" }, context.now);
+  }
   if (request.dryRun) return { decision };
   // A move outside the graph is a mistake, not an event worth keeping.
   if (decision.verdict === "deny" && decision.reasons.some((r) => r.scope === "graph")) return { decision };
@@ -413,7 +417,7 @@ export function planWorkReview(
         [WORK_REVISION_METADATA_KEY]: workRevisionOf(record) + 1,
       },
     };
-    return { status: "confirmed", record: next, event: { ...base, kind: "accepted", summary: `Review confirmed the move to ${stationName(machine, move.to)}.${request.note ? ` ${request.note}` : ""}`, metadata: { workReview: review("confirmed") } } };
+    return { status: "confirmed", record: enforceRunTransition(record, next, context.now, request.actorId), event: { ...base, kind: "accepted", summary: `Review confirmed the move to ${stationName(machine, move.to)}.${request.note ? ` ${request.note}` : ""}`, metadata: { workReview: review("confirmed") } } };
   }
   // Reopen: back to where the move came from, or to working when that station cannot hold it.
   let target = move.from;
@@ -806,7 +810,8 @@ export class BrokerWorkLifecycleService {
             return await runUnderWriter();
           } catch (error) {
             if (
-              error instanceof WorkUpdateConflictError
+              error instanceof RunDoneRefused
+              || error instanceof WorkUpdateConflictError
               || error instanceof WorkClaimConflictError
               || error instanceof WorkLifecycleError
             ) {

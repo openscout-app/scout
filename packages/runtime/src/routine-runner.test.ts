@@ -1,9 +1,11 @@
+import { contractedWork, probe } from "./test-helpers/contracted-work.js";
 import { describe, expect, test } from "bun:test";
 
 import {
   readScoutRoutineOfferLedger,
   scoutRoutineAttentionDecision,
   validateScoutRoutineAttentionBudget,
+  runContractProbeKey,
   type DurableAction,
   type DurableAttempt,
   type ScoutRoutineRun,
@@ -14,7 +16,7 @@ import { nextDueAt, RoutineRunner } from "./routine-runner.js";
 
 const MINUTE = 60_000;
 
-function harness(facts: () => Record<string, unknown> = () => ({ agents: 2 })) {
+function harness(facts: () => Record<string, unknown> = () => ({ agents: 2 }), work?: ReturnType<typeof contractedWork>) {
   let now = 1_000_000;
   const actions = new Map<string, DurableAction>();
   const attempts: DurableAttempt[] = [];
@@ -22,14 +24,18 @@ function harness(facts: () => Record<string, unknown> = () => ({ agents: 2 })) {
   const timers: Array<{ at: number; run: () => void }> = [];
   const runner = new RoutineRunner({
     nodeId: "node-a",
+    getWorkItem: id => work?.id === id ? work : undefined,
+    applyWorkItem: async record => { if (work) Object.assign(work, record); },
     listActions: () => actions.values(),
     getAction: id => actions.get(id) ?? null,
     runDurableWrite: work => work(),
-    commitEntries: async (entries: BrokerJournalEntry | BrokerJournalEntry[]) => {
-      for (const entry of Array.isArray(entries) ? entries : [entries]) {
+    commitEntries: async (entries: BrokerJournalEntry | BrokerJournalEntry[], apply) => {
+      const list = Array.isArray(entries) ? entries : [entries];
+      for (const entry of list) {
         if (entry.kind === "durable.action.record") actions.set(entry.action.id, entry.action);
         if (entry.kind === "durable.attempt.record") attempts.push(entry.attempt);
       }
+      await apply(list);
       return [];
     },
     post: async ({ routine, text }) => {
@@ -261,5 +267,75 @@ describe("RoutineRunner", () => {
     expect(readScoutRoutineOfferLedger({ posts: [3, 1] })).toEqual({ posts: [1, 3] });
     expect(scoutRoutineAttentionDecision({ maxPostsPerWindow: 1, windowMs: 10 }, { posts: [5] }, 14)).toBe("attention_budget");
     expect(scoutRoutineAttentionDecision({ maxPostsPerWindow: 1, windowMs: 10 }, { posts: [5] }, 15)).toBeNull();
+  });
+});
+
+describe("contracted routine timers", () => {
+  test("silences survive recurrence, unknown history fails quiet, and only a changed digest runs code", async () => {
+    const work = contractedWork();
+    const h = harness(undefined, work);
+    h.runner.start();
+    const { id } = await h.runner.create({ title: "Check", recordId: work.id, everyMs: MINUTE, code: CODE });
+    const action = () => h.actions.get(id)!;
+    await h.advance(0);
+    await h.advance(MINUTE);
+    expect(action().metadata).toMatchObject({ silenceCount: 2, runs: 0, wakeGate: { reason: "unchanged_digest" } });
+    const key = runContractProbeKey(probe);
+    work.metadata = { runState: { probeResults: { [key]: { state: "failed", digest: "new" } } } };
+    delete action().metadata!.offerLedger;
+    await h.advance(MINUTE);
+    expect(action().metadata).toMatchObject({ silenceCount: 3, wakeGate: { reason: "offer_state_unknown" } });
+    expect(h.attempts).toHaveLength(0);
+    expect(h.posts).toHaveLength(0);
+    action().metadata!.offerLedger = { posts: [] };
+    await h.advance(MINUTE);
+    expect(action().metadata).toMatchObject({ silenceCount: 0, runs: 1, lastSeenProbeDigest: "new" });
+    await h.advance(MINUTE);
+    expect(h.posts).toHaveLength(1);
+    expect(action().metadata?.silenceCount).toBe(1);
+  });
+
+  for (const reason of ["deadline", "turns_spent", "accepted"] as const) {
+    test(reason + " permanently disarms the recurrence", async () => {
+      const work = contractedWork();
+      const h = harness(undefined, work);
+      h.runner.start();
+      const { id } = await h.runner.create({ title: "Check", recordId: work.id, everyMs: MINUTE, code: CODE });
+      if (reason === "deadline") work.runContract.budgets.deadlineAt = h.now;
+      if (reason === "turns_spent") work.metadata = { runState: { turns: 1 } };
+      if (reason === "accepted") {
+        work.state = "done";
+        work.acceptanceState = "accepted";
+        work.metadata = { runState: {
+          acceptedById: "operator", probeResults: { [runContractProbeKey(probe)]: { state: "succeeded", digest: "green" } },
+        } };
+      }
+      await h.advance(0);
+      expect(h.actions.get(id)).toMatchObject({ state: "completed", metadata: { wakeGate: { action: "stop", reason } } });
+      expect(h.nextTimerAt()).toBe(Infinity);
+      await h.advance(MINUTE * 2);
+      expect(h.attempts).toHaveLength(0);
+    });
+  }
+
+  test("enforces runContract operatorPostsPerDay without an explicit attentionBudget", async () => {
+    const work = contractedWork();
+    work.runContract.budgets.operatorPostsPerDay = 1;
+    const h = harness(undefined, work);
+    h.runner.start();
+    const { id } = await h.runner.create({ title: "Check", recordId: work.id, everyMs: MINUTE, code: CODE });
+    const key = runContractProbeKey(probe);
+    work.metadata = { runState: { probeResults: { [key]: { state: "failed", digest: "first-change" } } } };
+    await h.advance(0);
+    expect(h.posts).toHaveLength(1);
+    expect((work.metadata?.runState as { operatorPostTimestamps?: number[] })?.operatorPostTimestamps).toHaveLength(1);
+    expect(readScoutRoutineOfferLedger(h.actions.get(id)?.metadata?.offerLedger)?.posts).toHaveLength(1);
+    work.metadata = {
+      ...work.metadata,
+      runState: { ...(work.metadata?.runState as Record<string, unknown>), probeResults: { [key]: { state: "failed", digest: "second-change" } } },
+    };
+    await h.advance(MINUTE);
+    expect(h.posts).toHaveLength(1);
+    expect(h.actions.get(id)?.metadata?.lastRun).toMatchObject({ quiet: true, suppressedPosts: 1, suppressionReason: "attention_budget" });
   });
 });

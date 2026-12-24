@@ -1175,6 +1175,7 @@ const runDurableWrite = durableStore.runWrite;
 const commitDurableEntries = durableStore.commitEntries;
 const applyProjectedEntries = durableStore.applyProjectedEntries;
 const meshBundleService = new BrokerMeshBundleService({
+  durableWorkItem: id => journal.getCollaborationRecord(id),
   nodeId,
   runtime,
   commitEntries: commitDurableEntries,
@@ -5340,6 +5341,8 @@ const workspaceSuggestionService = new WorkspaceSuggestionService({
 // Routines post as their owner, under the routine's title.
 const routineRunner = new RoutineRunner({
   nodeId,
+  getWorkItem: id => journal.getCollaborationRecord(id),
+  applyWorkItem: record => runtime.upsertCollaboration(record),
   listActions: () => journal.listDurableActions(),
   getAction: actionId => journal.getDurableAction(actionId),
   runDurableWrite,
@@ -5413,7 +5416,9 @@ const routineRunner = new RoutineRunner({
 });
 
 const trackerRunner = new TrackerRunner({
+  applyWorkItem: record => runtime.upsertCollaboration(record),
   nodeId,
+  getWorkItem: id => journal.getCollaborationRecord(id),
   listActions: () => journal.listDurableActions(),
   getAction: actionId => journal.getDurableAction(actionId),
   runDurableWrite,

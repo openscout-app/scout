@@ -1,3 +1,4 @@
+import { RunDoneRefused } from "./work-run.js";
 import type { SteerOptions, SteerReceipt } from "./broker-steer.js";
 import {
   intakeTerminalSession,
@@ -2211,6 +2212,7 @@ export function createBrokerHttpRouter(
       json(response, 200, await deps.taskReady.decide({ ref: body.ref.trim(), decision: body.decision, actorId: "operator",
         ...(typeof body.requestId === "string" && body.requestId.trim() ? { requestId: body.requestId.trim() } : {}) }));
     } catch (error) {
+      if (error instanceof RunDoneRefused) return badRequest(response, error);
       json(response, error instanceof TaskReadyError ? error.status : 409, { error: error instanceof Error ? error.message : String(error) });
     }
     return;

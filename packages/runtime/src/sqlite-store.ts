@@ -40,6 +40,7 @@ import type {
   CollaborationWaitingOn,
   CollaborationProgress,
   ExternalWorkContext,
+  RunContract,
   WorkItemState,
   QuestionState,
   ControlEvent,
@@ -1584,6 +1585,7 @@ function buildCollaborationRecord(row: CollaborationRecordRow): CollaborationRec
     reviewRequestedAt: detail.reviewRequestedAt as number | undefined,
     completedAt: detail.completedAt as number | undefined,
     externalContext: detail.externalContext as ExternalWorkContext | undefined,
+    runContract: detail.runContract as RunContract | undefined,
   };
 }
 
@@ -4529,6 +4531,7 @@ export class SQLiteControlPlaneStore {
       detail.reviewRequestedAt = record.reviewRequestedAt;
       detail.completedAt = record.completedAt;
       detail.externalContext = record.externalContext;
+      detail.runContract = record.runContract;
     }
 
     this.db.query(

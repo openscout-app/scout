@@ -1,6 +1,7 @@
+import { contractedWork, probe } from "./test-helpers/contracted-work.js";
 import { createHarnessLoginManager } from "./broker-harness-login.js";
 import { createSteerRecorder, type SteerOptions } from "./broker-steer.js";
-import { cloneDefaultComputerPolicy, type ControlEvent, type MessageRecord } from "@openscout/protocol";
+import { runContractProbeKey, cloneDefaultComputerPolicy, type ControlEvent, type MessageRecord } from "@openscout/protocol";
 import { SQLiteControlPlaneStore } from "./sqlite-store.js";
 import { normalizeBrokerJournalEntries, type BrokerDurableStoreLike, type BrokerJournalEntry } from "./broker-mutations.js";
 import { OperatorHubStore } from "./operator-hub.js";
@@ -3784,6 +3785,21 @@ test("POST /v1/work/update applies atomic updates, enforces revision/task/claim 
       requestReceipts: new BrokerRequestReceipts(dir),
       attributionSnapshot: () => runtime.peek(),
     });
+
+    const contracted = contractedWork();
+    await runtime.upsertCollaboration(contracted);
+    const refused = await requestRouter(h, "POST", "/v1/work/update", {
+      body: { workId: contracted.id, actorId: "agent-a", state: "done" },
+    });
+    expect(refused.response.status).toBe(409);
+    expect(refused.body).toEqual({
+      error: "run_done_refused", code: "run_done_refused", workId: contracted.id,
+      refusals: [
+        { code: "probe_not_succeeded", probeKey: runContractProbeKey(probe), state: "failed" },
+        { code: "acceptance_not_granted", acceptanceState: "pending" },
+      ],
+    });
+    expect(events).toHaveLength(0);
 
     // 1. Atomic update succeeds with requestId and returns revision 1.
     const first = await requestRouter(h, "POST", "/v1/work/update", {

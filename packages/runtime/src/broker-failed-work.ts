@@ -44,7 +44,7 @@ export function projectWorkFlight(record: WorkItemRecord, flight: FlightRecord, 
   // Once they said Done, there is nothing left for them to review.
   const readiness = taskReadyOf(flight);
   const ready = flight.state === "completed" && Boolean(readiness) && readiness!.state !== "done" && Boolean(options.operatorActorId);
-  const review = flight.state === "completed" && (record.acceptanceState !== "none" || ready);
+  const review = flight.state === "completed" && (Boolean(record.runContract) || record.acceptanceState !== "none" || ready);
   const state = flight.state === "completed" ? review ? "review" : "done"
     : flight.state === "failed" || flight.state === "cancelled" ? "cancelled" : "working";
   const cause = failedRunCause(flight);

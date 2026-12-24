@@ -6,6 +6,7 @@
  * lifecycle fences, reconciles claims, and returns both the next record and
  * its collaboration event for one atomic journal batch.
  */
+import { enforceRunTransition } from "./work-run.js";
 import { createHash } from "node:crypto";
 
 import {
@@ -363,7 +364,11 @@ export function planWorkUpdate(
     && current.waitingOn?.kind === "failed_run"
     && request.waitingOn !== undefined;
 
-  if (ownership.taskOwned && (changesState || changesAcceptance || changesFailedRunWaiting)) {
+  // For contracted tasks the default lifecycle cannot enter Done first and
+  // review afterwards. The requester may accept in Review; moves still own state.
+  const acceptsReview = current.runContract && current.state === "review"
+    && request.acceptanceState === "accepted" && request.actorId === current.requestedById;
+  if (ownership.taskOwned && (changesState || (changesAcceptance && !acceptsReview) || changesFailedRunWaiting)) {
     const taskRef = ownership.invocationId ?? ownership.flightId;
     throw conflict(
       "work_update_task_owned",
@@ -473,7 +478,7 @@ export function planWorkUpdate(
   const mergedMetadata: Record<string, unknown> = { ...(workingBase.metadata ?? {}) };
   if (request.metadata) {
     for (const [key, value] of Object.entries(request.metadata)) {
-      if (RUNTIME_OWNED_METADATA_KEYS.has(key)) continue;
+      if (RUNTIME_OWNED_METADATA_KEYS.has(key) || (current.runContract && key === "runState")) continue;
       mergedMetadata[key] = value;
     }
   }
@@ -507,10 +512,11 @@ export function planWorkUpdate(
     metadata: mergedMetadata,
   });
 
-  const reconciled = keepDerivedRecords(
+  const projected = keepDerivedRecords(
     current,
     dropClaimWhenTerminal(reconcileWorkClaimOnWrite(workingBase, candidate, now)),
   ) as WorkItemRecord;
+  const reconciled = enforceRunTransition(current, projected, context.now, request.actorId);
 
   try {
     assertValidCollaborationRecord(reconciled);

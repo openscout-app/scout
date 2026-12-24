@@ -7,6 +7,7 @@
  * {@link BrokerTaskReadyService} sets the mark on a running task and carries
  * out the operator's three moves: Done, Continue and Hold.
  */
+import { enforceRunTransition } from "./work-run.js";
 import {
   TASK_READY_KEY,
   TASK_READY_NOTIFY_KEY,
@@ -122,19 +123,20 @@ export function planContinuedWorkItem(record: WorkItemRecord, input: { now: numb
 }
 
 /** Done: the operator finished it. A review it was in counts as accepted. */
-export function planDoneWorkItem(record: WorkItemRecord, input: { now: number }): WorkItemRecord | undefined {
-  if (isWorkItemSettled(record)) return undefined;
+export function planDoneWorkItem(record: WorkItemRecord, input: { now: number; actorId?: string }): WorkItemRecord | undefined {
+  if (record.state === "done" || record.state === "cancelled"
+    || (!record.runContract && record.acceptanceState === "accepted")) return undefined;
   const { [TASK_READY_PRIOR_ACCEPTANCE_KEY]: _prior, ...metadata } = record.metadata ?? {};
-  return {
+  return enforceRunTransition(record, {
     ...record,
     state: "done",
-    acceptanceState: record.acceptanceState === "none" ? "none" : "accepted",
+    acceptanceState: !record.runContract && record.acceptanceState === "none" ? "none" : "accepted",
     nextMoveOwnerId: undefined,
     waitingOn: undefined,
     completedAt: record.completedAt ?? input.now,
     updatedAt: Math.max(input.now, record.updatedAt),
     metadata,
-  };
+  }, input.now, input.actorId);
 }
 
 function isWorkItemSettled(record: WorkItemRecord): boolean {
