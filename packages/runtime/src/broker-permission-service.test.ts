@@ -6,7 +6,8 @@ import { parseTmuxPermission, tmuxPermissionPrompt, waitForTmuxPermission } from
 import { waitForReadyComposer } from "./local-agents.js";
 import { decideNativeToolSupervisor as superviseNative, type PermissionSupervisorVerdict } from "./permission-supervisor.js";
 import { acpPermissionTool as mapAcp } from "./acp-permission-tool.js";
-import { consultLiveDeputy, withSwarmDeputy } from "./broker-permission-deputy.js";
+import { consultLiveDeputy, deputyLedgerEntryForPermission, withSwarmDeputy } from "./broker-permission-deputy.js";
+import { DeputyLedger } from "./deputy-ledger.js";
 import { createInMemoryControlRuntime } from "./broker.js";
 import { planNativeWorkSwarm } from "./broker-board-swarm.js";
 import * as fs from "node:fs";
@@ -962,6 +963,23 @@ describe("the decision record", () => {
         await h.service.decide("permission-1", "v", "deny");
       }
       await waiting;
+      // "Decided without you": only the swarm lead's own answer lands in the ledger.
+      const dir = fs.mkdtempSync(join(os.tmpdir(), "scout-deputy-ledger-"));
+      try {
+        const ledger = new DeputyLedger({ path: join(dir, "deputy-ledger.jsonl") });
+        for (const entry of h.logs) {
+          const input = deputyLedgerEntryForPermission(entry, id => id === "inv" ? "work-1" : undefined);
+          if (input) ledger.record(input);
+        }
+        if (output === "once" || output === "deny") {
+          expect(ledger.list()).toMatchObject([{ id: "dwy-permission-permission-1", kind: "permission_deputy", actorId: "lead",
+            subjectId: "permission-1", decision: output, reversible: false }]);
+        } else {
+          expect(ledger.list()).toEqual([]);
+        }
+      } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
     }
   });
 

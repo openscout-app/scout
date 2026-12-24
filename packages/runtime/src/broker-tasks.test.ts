@@ -160,6 +160,21 @@ test("only recipient may answer; FYI handles reject task operations", async () =
   await h.records.recordMessage({ ...reply(), id: "msg-fyi", replyToMessageId: undefined, metadata: {}, body: "FYI" });
   await expect(tasks.resolve("msg-fyi")).rejects.toThrow("FYI has no task");
 });
+test("a lapsed default is told once, with its flight and action; an open window is not", async () => {
+  const applied: Array<{ invocation: string; flight: string; action: string }> = [];
+  const { h, tasks, setNow } = await taskFixture("running", { humanOwned: true, defaultAction: "staging", operatorAnswerDeadline: 200 }, undefined, {},
+    () => ({ onDefaultApplied: (invocation, flight, action) => { applied.push({ invocation: invocation.id, flight: flight.id, action }); } }));
+  await tasks.expireOperatorTasks(); expect(applied).toEqual([]);
+  setNow(201); await tasks.expireOperatorTasks();
+  expect(applied).toEqual([{ invocation: "parent", flight: h.runtime.flightForInvocation("parent")!.id, action: "staging" }]);
+  await tasks.expireOperatorTasks(); expect(applied).toHaveLength(1);
+});
+test("a ledger failure never blocks a lapsed default", async () => {
+  const { h, tasks, setNow } = await taskFixture("running", { humanOwned: true, defaultAction: "staging", operatorAnswerDeadline: 200 }, undefined, {},
+    () => ({ onDefaultApplied: () => { throw new Error("disk full"); } }));
+  setNow(201); await tasks.expireOperatorTasks();
+  expect(h.runtime.flightForInvocation("parent")).toMatchObject({ state: "completed", metadata: { operatorOutcome: "proceeded_with_default" } });
+});
 test("operator default deadlines recover after restart and later answers are marked late", async () => {
   const { h, tasks, answer, setNow } = await taskFixture("running", { humanOwned: true, defaultAction: "staging", operatorAnswerDeadline: 200 });
   await tasks.expireOperatorTasks(); expect(h.runtime.flightForInvocation("parent")?.state).toBe("running");

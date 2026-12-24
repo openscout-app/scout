@@ -4,7 +4,8 @@ import type { InMemoryControlRuntime } from "./broker.js";
 import { admissionEndpointForAgent, endpointMatchesTargetSession } from "./broker-endpoint-selection.js";
 import { invocationWorkId } from "./broker-failed-work.js";
 import { isTerminalFlightState } from "./broker-local-invocation-helpers.js";
-import type { DeputyConsultationInput, DeputyPermissionDecision } from "./broker-permission-service.js";
+import type { DeputyConsultationInput, DeputyPermissionDecision, PermissionDecisionLog } from "./broker-permission-service.js";
+import type { DeputyLedgerInput } from "./deputy-ledger.js";
 
 /** Resolve the plan at permission time; never infer delegation from a task's owner or text. */
 export function withSwarmDeputy(
@@ -88,4 +89,34 @@ export async function consultLiveDeputy(
     signal.addEventListener("abort", abort, { once: true });
     check();
   });
+}
+
+/**
+ * The "Decided without you" entry for a permission prompt the swarm lead settled.
+ * Only a deputy's `once` or `deny` that reached the harness counts; anything the
+ * operator or the watcher answered is already theirs and is not recorded here.
+ */
+export function deputyLedgerEntryForPermission(
+  entry: PermissionDecisionLog,
+  workIdFor?: (invocationId: string) => string | undefined,
+): DeputyLedgerInput | null {
+  if (entry.via !== "deputy" || !entry.deputyId || entry.delivered === false) return null;
+  if (entry.answer !== "once" && entry.answer !== "deny") return null;
+  const request = entry.record.metadata?.permissionRequest as { flightId?: unknown; invocationId?: unknown } | undefined;
+  const flightId = typeof request?.flightId === "string" ? request.flightId : undefined;
+  const invocationId = typeof request?.invocationId === "string" ? request.invocationId : undefined;
+  const workId = invocationId ? workIdFor?.(invocationId) : undefined;
+  const verb = entry.answer === "once" ? "approved once" : "denied";
+  return {
+    id: `dwy-permission-${entry.requestId}`,
+    kind: "permission_deputy",
+    actorId: entry.deputyId,
+    subjectId: entry.requestId,
+    ...(flightId ? { flightId } : {}),
+    ...(workId ? { workId } : {}),
+    decision: entry.answer,
+    rationale: `Swarm lead ${entry.deputyId} ${verb} this permission request: ${redactSecrets(entry.reason).slice(0, 280)}`,
+    // Keys reached the harness; a permission answer cannot be taken back.
+    reversible: false,
+  };
 }

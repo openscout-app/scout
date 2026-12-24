@@ -374,6 +374,8 @@ export type BrokerTaskServiceOptions = {
   forward?: (nodeId: string, kind: "ask" | "reply", payload: unknown) => Promise<unknown>;
   /** Cancel a superseded flight without moving the invocation's current flight. */
   cancelSupersededFlight?: (flight: FlightRecord, summary: string) => Promise<FlightRecord | null>;
+  /** Told once a lapsed operator ask's window applied its `defaultAction`: a decision made without the operator. */
+  onDefaultApplied?: (invocation: InvocationRequest, flight: FlightRecord, defaultAction: string) => void;
   now?: () => number;
 };
 
@@ -709,6 +711,11 @@ export class BrokerTaskService {
         summary: typeof action === "string" ? "Proceeded with default." : "Operator task expired.",
         metadata: { ...flight.metadata, operatorOutcome: typeof action === "string" ? "proceeded_with_default" : "expired" } },
         () => { const current = this.options.currentFlight(invocation.id); return Boolean(current && !taskTerminal(current) && !current.metadata?.taskFinalReplyMessageId); });
+      const applied = this.options.currentFlight(invocation.id);
+      if (typeof action === "string" && applied?.id === flight.id && applied.metadata?.operatorOutcome === "proceeded_with_default") {
+        // A ledger failure never undoes the default: the flight already carries the outcome.
+        try { this.options.onDefaultApplied?.(invocation, applied, action); } catch { /* recorded on the flight */ }
+      }
     }
   }
 }

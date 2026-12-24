@@ -264,11 +264,33 @@ function parseRoutineConfig(raw: Record<string, unknown> | undefined): RoleRouti
   };
 }
 
+/**
+ * Role templates have written descriptive autonomy names. Each maps to the runtime mode that
+ * grants no more than it says: watching and briefing is `read`, proposing and waiting is `propose`.
+ */
+const ROLE_AUTONOMY_ALIASES: Readonly<Record<string, NonNullable<RoleLimitsConfig["autonomy"]>>> = {
+  read: "read",
+  observe: "read",
+  "observe-and-brief": "read",
+  "read-only": "read",
+  propose: "propose",
+  "propose-and-wait": "propose",
+  act: "act",
+};
+
+/**
+ * A declared autonomy is never dropped. A known name maps to its mode; an unknown one fails
+ * closed to `read`, the least a role may do, rather than leaving the role with no limit at all.
+ */
+export function parseRoleAutonomy(value: unknown): RoleLimitsConfig["autonomy"] {
+  const raw = asString(value)?.trim().toLowerCase();
+  if (!raw) return undefined;
+  return ROLE_AUTONOMY_ALIASES[raw.replaceAll("_", "-")] ?? "read";
+}
+
 function parseLimitsConfig(raw: Record<string, unknown> | undefined): RoleLimitsConfig | undefined {
   if (!raw) return undefined;
-  const autonomyRaw = asString(raw.autonomy);
-  const autonomy =
-    autonomyRaw === "read" || autonomyRaw === "propose" || autonomyRaw === "act" ? autonomyRaw : undefined;
+  const autonomy = parseRoleAutonomy(raw.autonomy);
   return {
     autonomy,
     maxRunning: asNumber(raw.maxRunning),
