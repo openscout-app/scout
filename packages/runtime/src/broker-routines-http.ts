@@ -11,6 +11,12 @@ const createSchema = z.object({
   everyMs: z.number().int().min(SCOUT_ROUTINE_LIMITS.minEveryMs).optional(),
   ownerId: z.string().min(1).max(256).optional(),
   currentDirectory: z.string().min(1).max(4096).optional(),
+  // Shape only; the runner validates the rules (window with posts, spans) and names the error.
+  attentionBudget: z.object({
+    maxPostsPerWindow: z.number().int().optional(),
+    windowMs: z.number().int().optional(),
+    cooldownMs: z.number().int().optional(),
+  }).strict().optional(),
 }).strict();
 
 export type RoutineHttpDeps = { runner?: RoutineRunner };

@@ -1,11 +1,18 @@
 import { randomUUID } from "node:crypto";
 import {
+  readScoutRoutineOfferLedger,
   SCOUT_ROUTINE_LIMITS,
+  scoutRoutineAttentionDecision,
+  scoutRoutineAttentionHorizonMs,
+  validateScoutRoutineAttentionBudget,
   type DurableAction,
   type DurableAttempt,
   type DurableCheckbackMetadata,
   type ScoutPostLink,
+  type ScoutRoutineAttentionBudget,
+  type ScoutRoutineOfferLedger,
   type ScoutRoutineRun,
+  type ScoutRoutineSuppressionReason,
 } from "@openscout/protocol";
 import type { BrokerJournalEntry } from "./broker-mutations.js";
 import { runSandboxedFunction, type SandboxFunction, type SandboxRun } from "./task-callback-sandbox.js";
@@ -20,6 +27,13 @@ import { runSandboxedFunction, type SandboxFunction, type SandboxRun } from "./t
  * records a lease, so a runtime that stops mid-run fires that routine again
  * once the lease runs out (at least once, never in parallel). A runtime that
  * was down across several due times fires once and skips to the next slot.
+ *
+ * Quiet by default. A run that posts nothing is recorded as quiet. A module
+ * may report a state fingerprint with `scout.fingerprint(value)`; when it
+ * matches the last offered run's, every later `scout.post` in that run is held
+ * back. A routine with an `attentionBudget` has each post checked against its
+ * offer ledger first, and stays quiet when that ledger is missing or unreadable.
+ * A held-back post resolves `{ suppressed: true, reason }`; it does not throw.
  */
 const LEASE_MS = 60_000;
 /** setTimeout's ceiling; a later due time re-arms when this one fires. */
@@ -65,7 +79,34 @@ export type RoutineCreateInput = {
   everyMs?: number;
   ownerId?: string;
   currentDirectory?: string;
+  attentionBudget?: ScoutRoutineAttentionBudget;
 };
+
+/** A budgeted routine's attention state for one run, read at the start of the run. */
+type AttentionState =
+  | { kind: "none" }
+  | { kind: "held"; reason: ScoutRoutineSuppressionReason; ledger?: ScoutRoutineOfferLedger }
+  | { kind: "budget"; budget: ScoutRoutineAttentionBudget; ledger: ScoutRoutineOfferLedger };
+
+function readAttentionState(metadata: DurableCheckbackMetadata, firedAt: number): AttentionState {
+  if (metadata.attentionBudget === undefined) return { kind: "none" };
+  const checked = validateScoutRoutineAttentionBudget(metadata.attentionBudget);
+  if (!checked.ok) return { kind: "held", reason: "invalid_budget" };
+  const ledger = readScoutRoutineOfferLedger(metadata.offerLedger);
+  if (!ledger) {
+    // Cannot prove what was last offered: stay quiet for one full horizon, then start over.
+    return { kind: "held", reason: "unknown_history", ledger: { posts: [], heldUntil: firedAt + scoutRoutineAttentionHorizonMs(checked.budget) } };
+  }
+  return { kind: "budget", budget: checked.budget, ledger };
+}
+
+/** Drop ledger entries no rule can still see. */
+function pruneLedger(budget: ScoutRoutineAttentionBudget, ledger: ScoutRoutineOfferLedger, now: number): ScoutRoutineOfferLedger {
+  const horizon = scoutRoutineAttentionHorizonMs(budget);
+  const keep = Math.max(SCOUT_ROUTINE_LIMITS.maxPostsPerWindow, 1);
+  const posts = ledger.posts.filter(at => now - at < horizon).slice(-keep);
+  return { posts, ...(ledger.heldUntil !== undefined && ledger.heldUntil > now ? { heldUntil: ledger.heldUntil } : {}) };
+}
 
 function metadataOf(action: DurableAction): DurableCheckbackMetadata {
   return (action.metadata ?? {}) as DurableCheckbackMetadata;
@@ -143,6 +184,12 @@ export class RoutineRunner {
     const now = this.now();
     const dueAt = input.dueAt ?? now;
     if (!Number.isSafeInteger(dueAt)) throw new RoutineError("routine_due_invalid");
+    let attentionBudget: ScoutRoutineAttentionBudget | undefined;
+    if (input.attentionBudget !== undefined) {
+      const checked = validateScoutRoutineAttentionBudget(input.attentionBudget);
+      if (!checked.ok) throw new RoutineError(checked.error);
+      attentionBudget = checked.budget;
+    }
     const id = `routine-${randomUUID()}`;
     const action = await this.deps.runDurableWrite(async () => {
       const live = this.list().filter(routine => LIVE.has(routine.state)).length;
@@ -152,6 +199,7 @@ export class RoutineRunner {
         ...(input.everyMs ? { recurrence: { everyMs: input.everyMs } } : {}),
         ...(input.ownerId ? { ownerId: input.ownerId } : {}),
         ...(input.currentDirectory ? { currentDirectory: input.currentDirectory } : {}),
+        ...(attentionBudget ? { attentionBudget, offerLedger: { posts: [] } } : {}),
       };
       const created: DurableAction = {
         id, kind: "checkback", subjectId: id, authorityCellId: this.deps.nodeId, state: "pending",
@@ -221,16 +269,44 @@ export class RoutineRunner {
       const metadata = metadataOf(leased);
       const run = Number(metadata.runs ?? 0) + 1;
       const posts: string[] = [];
+      const lastFingerprint = typeof metadata.lastFingerprint === "string" ? metadata.lastFingerprint : undefined;
+      let fingerprint: string | undefined;
+      let suppressedPosts = 0;
+      let suppressionReason: ScoutRoutineSuppressionReason | undefined;
+      // Held back for want of attention, not for want of news: the state is still unoffered.
+      let heldForAttention = false;
+      const attention = readAttentionState(metadata, firedAt);
+      let ledger: ScoutRoutineOfferLedger | undefined = attention.kind === "budget" ? attention.ledger : attention.kind === "held" ? attention.ledger : undefined;
+      const hold = (reason: ScoutRoutineSuppressionReason) => {
+        suppressedPosts += 1;
+        suppressionReason ??= reason;
+        if (reason !== "unchanged_fingerprint") heldForAttention = true;
+        return { suppressed: true, reason };
+      };
       const post: SandboxFunction = async (arg) => {
         const input = (typeof arg === "string" ? { text: arg } : arg) as { text?: unknown; links?: unknown } | null;
         if (!input || typeof input.text !== "string") throw new Error("scout.post takes a string or { text, links }");
-        if (posts.length >= SCOUT_ROUTINE_LIMITS.postsPerRun) throw new Error(`a routine posts at most ${SCOUT_ROUTINE_LIMITS.postsPerRun} times per run`);
+        if (posts.length + suppressedPosts >= SCOUT_ROUTINE_LIMITS.postsPerRun) throw new Error(`a routine posts at most ${SCOUT_ROUTINE_LIMITS.postsPerRun} times per run`);
+        if (fingerprint !== undefined && fingerprint === lastFingerprint) return hold("unchanged_fingerprint");
+        if (attention.kind === "held") return hold(attention.reason);
+        if (attention.kind === "budget") {
+          const reason = scoutRoutineAttentionDecision(attention.budget, ledger!, this.now());
+          if (reason) return hold(reason);
+        }
         const links = Array.isArray(input.links) ? input.links as ScoutPostLink[] : undefined;
         const created = await this.deps.post({ routine: leased, text: input.text, links });
         posts.push(created.id);
+        if (attention.kind === "budget") ledger = { ...ledger!, posts: [...ledger!.posts, this.now()] };
         return { id: created.id };
       };
-      const scoutFunctions: Record<string, SandboxFunction> = { post };
+      const fingerprintFn: SandboxFunction = async (arg) => {
+        if (typeof arg !== "string" || !arg || arg.length > SCOUT_ROUTINE_LIMITS.fingerprintCharacters) {
+          throw new Error(`scout.fingerprint takes a string of 1 to ${SCOUT_ROUTINE_LIMITS.fingerprintCharacters} characters`);
+        }
+        fingerprint = arg;
+        return { unchanged: arg === lastFingerprint };
+      };
+      const scoutFunctions: Record<string, SandboxFunction> = { post, fingerprint: fingerprintFn };
       if (this.deps.desk) {
         const deskHooks = this.deps.desk;
         scoutFunctions["desk.callout"] = async (arg) => {
@@ -252,6 +328,8 @@ export class RoutineRunner {
           routine: {
             id: leased.id, title: metadata.title ?? "", run, firedAt, dueAt: metadata.dueAt,
             ...(lastFired ? { lastFiredAt: lastFired.at } : {}),
+            ...(lastFingerprint !== undefined ? { lastFingerprint } : {}),
+            ...(attention.kind !== "none" ? { attentionBudget: metadata.attentionBudget } : {}),
             ...(routineEveryMs(leased) ? { everyMs: routineEveryMs(leased) } : {}),
           },
           runtime: this.deps.facts?.() ?? {},
@@ -263,7 +341,13 @@ export class RoutineRunner {
         at: firedAt, ok: result.ok, posts,
         ...(result.ok ? {} : { error: result.error }),
         ...(result.logs.length ? { logs: result.logs.slice(0, 5) } : {}),
+        ...(posts.length === 0 ? { quiet: true } : {}),
+        ...(suppressedPosts ? { suppressedPosts, suppressionReason } : {}),
+        ...(fingerprint !== undefined ? { fingerprint } : {}),
       };
+      // Remember the fingerprint unless news was held back for attention: that state is still owed.
+      const nextFingerprint = fingerprint !== undefined && result.ok && !heldForAttention ? fingerprint : lastFingerprint;
+      const nextLedger = ledger && attention.kind === "budget" ? pruneLedger(attention.budget, ledger, completedAt) : ledger;
       await this.deps.runDurableWrite(async () => {
         const current = this.deps.getAction(actionId);
         // Cancelled, or taken over after the lease ran out: this run's outcome is not the routine's.
@@ -276,6 +360,8 @@ export class RoutineRunner {
           leaseOwner: undefined, leaseExpiresAt: undefined, updatedAt: completedAt,
           metadata: {
             ...currentMetadata, runs: run, lastRun,
+            ...(nextFingerprint !== undefined ? { lastFingerprint: nextFingerprint } : {}),
+            ...(nextLedger ? { offerLedger: nextLedger } : {}),
             dueAt: everyMs ? nextDueAt(currentMetadata.dueAt, everyMs, completedAt) : currentMetadata.dueAt,
           },
         };
@@ -283,14 +369,18 @@ export class RoutineRunner {
           id: `${actionId}:run:${run}`, actionId, attempt: run, state: result.ok ? "completed" : "failed",
           leaseGeneration: leased.leaseGeneration, startedAt: firedAt, completedAt,
           ...(result.ok ? {} : { error: result.error }),
-          metadata: { posts, ...(result.logs.length ? { logs: result.logs.slice(0, 5) } : {}) },
+          metadata: {
+            posts, ...(result.logs.length ? { logs: result.logs.slice(0, 5) } : {}),
+            ...(posts.length === 0 ? { quiet: true } : {}),
+            ...(suppressedPosts ? { suppressedPosts, suppressionReason } : {}),
+          },
         };
         await this.deps.commitEntries([
           { kind: "durable.attempt.record", attempt },
           { kind: "durable.action.record", action: next },
         ], async () => {});
       });
-      this.deps.log?.(`[openscout-runtime] routine ${actionId} (${metadata.title ?? ""}) run ${run} ${result.ok ? "ran" : `failed: ${result.error}`}; posts ${posts.join(", ") || "none"}`);
+      this.deps.log?.(`[openscout-runtime] routine ${actionId} (${metadata.title ?? ""}) run ${run} ${result.ok ? "ran" : `failed: ${result.error}`}; posts ${posts.join(", ") || "none"}${suppressedPosts ? `; held back ${suppressedPosts} (${suppressionReason})` : ""}`);
     } catch (error) {
       this.deps.log?.(`[openscout-runtime] routine ${actionId} did not run: ${error instanceof Error ? error.message : String(error)}`);
     } finally {

@@ -1,13 +1,20 @@
 import { describe, expect, test } from "bun:test";
 
-import type { DurableAction, DurableAttempt } from "@openscout/protocol";
+import {
+  readScoutRoutineOfferLedger,
+  scoutRoutineAttentionDecision,
+  validateScoutRoutineAttentionBudget,
+  type DurableAction,
+  type DurableAttempt,
+  type ScoutRoutineRun,
+} from "@openscout/protocol";
 
 import type { BrokerJournalEntry } from "./broker-mutations.js";
 import { nextDueAt, RoutineRunner } from "./routine-runner.js";
 
 const MINUTE = 60_000;
 
-function harness() {
+function harness(facts: () => Record<string, unknown> = () => ({ agents: 2 })) {
   let now = 1_000_000;
   const actions = new Map<string, DurableAction>();
   const attempts: DurableAttempt[] = [];
@@ -29,7 +36,7 @@ function harness() {
       posts.push({ text, title: routine.metadata?.title });
       return { id: `post-${posts.length}` };
     },
-    facts: () => ({ agents: 2 }),
+    facts,
     now: () => now,
     setTimer: (run, ms) => { const timer = { at: now + ms, run }; timers.push(timer); return timer; },
     clearTimer: handle => { const index = timers.indexOf(handle as never); if (index >= 0) timers.splice(index, 1); },
@@ -108,5 +115,151 @@ describe("RoutineRunner", () => {
     expect(nextDueAt(0, 10, 35)).toBe(40);
     expect(nextDueAt(0, 10, 40)).toBe(50);
     expect(nextDueAt(100, 10, 35)).toBe(100);
+  });
+
+  test("a routine without a budget or fingerprint records the same run as before, plus quiet on a run with no post", async () => {
+    const h = harness();
+    h.runner.start();
+    const routine = await h.runner.create({ title: "Plain", code: CODE, everyMs: 15 * MINUTE });
+    expect(routine.metadata).not.toHaveProperty("attentionBudget");
+    expect(routine.metadata).not.toHaveProperty("offerLedger");
+    for (let i = 0; i < 3; i += 1) await h.advance(15 * MINUTE);
+    expect(h.posts.map(post => post.text)).toEqual([
+      "Run 1 of Plain; agents 2", "Run 2 of Plain; agents 2", "Run 3 of Plain; agents 2",
+    ]);
+    const lastRun = h.actions.get(routine.id)!.metadata!.lastRun as ScoutRoutineRun;
+    expect(Object.keys(lastRun).sort()).toEqual(["at", "ok", "posts"]);
+    expect(h.actions.get(routine.id)!.metadata).not.toHaveProperty("lastFingerprint");
+
+    const silent = await h.runner.create({ title: "Silent", code: "export default () => {};" });
+    await h.advance(0);
+    expect(h.actions.get(silent.id)!.metadata!.lastRun).toMatchObject({ ok: true, posts: [], quiet: true });
+    expect(h.actions.get(silent.id)!.metadata!.lastRun).not.toHaveProperty("suppressedPosts");
+  });
+
+  test("an unchanged state fingerprint holds back the post and records a quiet run", async () => {
+    // The state is whatever the runtime reports; the module posts whenever it is woken.
+    let agents = 2;
+    const h = harness(() => ({ agents }));
+    h.runner.start();
+    const code = `export default async ({ runtime, routine, scout }) => {
+      const { unchanged } = await scout.fingerprint("agents:" + runtime.agents);
+      const result = await scout.post("Agents now " + runtime.agents + " (unchanged " + unchanged + ")");
+      return result;
+    };`;
+    const routine = await h.runner.create({ title: "Watch", code, everyMs: 15 * MINUTE });
+    const fire = (ms: number) => h.advance(ms);
+    await fire(0);
+    expect(h.posts.map(post => post.text)).toEqual(["Agents now 2 (unchanged false)"]);
+    expect(h.actions.get(routine.id)!.metadata!.lastFingerprint).toBe("agents:2");
+
+    await fire(15 * MINUTE);
+    expect(h.posts).toHaveLength(1);
+    expect(h.actions.get(routine.id)!.metadata!.lastRun).toMatchObject({
+      ok: true, posts: [], quiet: true, suppressedPosts: 1, suppressionReason: "unchanged_fingerprint", fingerprint: "agents:2",
+    });
+    expect(h.attempts.at(-1)!.metadata).toMatchObject({ quiet: true, suppressedPosts: 1, suppressionReason: "unchanged_fingerprint" });
+
+    agents = 3;
+    await fire(15 * MINUTE);
+    expect(h.posts.map(post => post.text)).toEqual(["Agents now 2 (unchanged false)", "Agents now 3 (unchanged false)"]);
+    expect(h.actions.get(routine.id)!.metadata!.lastFingerprint).toBe("agents:3");
+    expect(h.actions.get(routine.id)!.metadata!.lastRun).not.toHaveProperty("quiet");
+  });
+
+  test("a rolling attention budget caps unsolicited posts across firings and opens again when the window passes", async () => {
+    const h = harness();
+    h.runner.start();
+    const routine = await h.runner.create({
+      title: "Budgeted", code: CODE, everyMs: 15 * MINUTE,
+      attentionBudget: { maxPostsPerWindow: 2, windowMs: 60 * MINUTE },
+    });
+    expect(routine.metadata).toMatchObject({ attentionBudget: { maxPostsPerWindow: 2, windowMs: 60 * MINUTE }, offerLedger: { posts: [] } });
+    await h.advance(0); // run 1 at t0: posts
+    await h.advance(15 * MINUTE); // run 2 at t0+15: posts
+    await h.advance(15 * MINUTE); // run 3 at t0+30: held
+    await h.advance(15 * MINUTE); // run 4 at t0+45: held
+    expect(h.posts.map(post => post.text)).toEqual(["Run 1 of Budgeted; agents 2", "Run 2 of Budgeted; agents 2"]);
+    expect(h.actions.get(routine.id)!.metadata!.lastRun).toMatchObject({
+      ok: true, posts: [], quiet: true, suppressedPosts: 1, suppressionReason: "attention_budget",
+    });
+    await h.advance(15 * MINUTE); // run 5 at t0+60: run 1's post has left the window
+    expect(h.posts.map(post => post.text).at(-1)).toBe("Run 5 of Budgeted; agents 2");
+    await h.advance(15 * MINUTE); // run 6 at t0+75: run 2's post has left the window
+    expect(h.posts).toHaveLength(4);
+    await h.advance(15 * MINUTE); // run 7 at t0+90: runs 5 and 6 fill the window
+    expect(h.posts).toHaveLength(4);
+    const ledger = readScoutRoutineOfferLedger(h.actions.get(routine.id)!.metadata!.offerLedger)!;
+    expect(ledger.posts).toHaveLength(2);
+  });
+
+  test("a cooldown holds back a post until it has passed", async () => {
+    const h = harness();
+    h.runner.start();
+    const routine = await h.runner.create({ title: "Cool", code: CODE, everyMs: 10 * MINUTE, attentionBudget: { cooldownMs: 25 * MINUTE } });
+    await h.advance(0);
+    await h.advance(10 * MINUTE);
+    await h.advance(10 * MINUTE);
+    expect(h.posts).toHaveLength(1);
+    expect(h.actions.get(routine.id)!.metadata!.lastRun).toMatchObject({ suppressionReason: "cooldown" });
+    await h.advance(10 * MINUTE);
+    expect(h.posts).toHaveLength(2);
+  });
+
+  test("a budgeted routine with a missing or unreadable offer ledger stays quiet for one window, then starts over", async () => {
+    for (const offerLedger of [undefined, { posts: "corrupt" }]) {
+      const h = harness();
+      const routine = await h.runner.create({
+        title: "Unknown", code: CODE, everyMs: 15 * MINUTE,
+        attentionBudget: { maxPostsPerWindow: 1, windowMs: 30 * MINUTE },
+      });
+      const metadata = { ...routine.metadata! } as Record<string, unknown>;
+      if (offerLedger === undefined) delete metadata.offerLedger; else metadata.offerLedger = offerLedger;
+      h.actions.set(routine.id, { ...routine, metadata: metadata as DurableAction["metadata"] });
+      h.runner.start();
+      await h.advance(0);
+      expect(h.posts).toHaveLength(0);
+      expect(h.actions.get(routine.id)!.metadata!.lastRun).toMatchObject({
+        ok: true, posts: [], quiet: true, suppressedPosts: 1, suppressionReason: "unknown_history",
+      });
+      expect(h.actions.get(routine.id)!.metadata!.offerLedger).toEqual({ posts: [], heldUntil: h.now + 30 * MINUTE });
+      await h.advance(15 * MINUTE);
+      expect(h.posts).toHaveLength(0);
+      await h.advance(15 * MINUTE);
+      expect(h.posts).toHaveLength(1);
+      expect(readScoutRoutineOfferLedger(h.actions.get(routine.id)!.metadata!.offerLedger)).toEqual({ posts: [h.now] });
+    }
+  });
+
+  test("news held back for attention is offered once the budget allows, even with the same fingerprint", async () => {
+    const h = harness();
+    h.runner.start();
+    const code = `export default async ({ routine, scout }) => {
+      await scout.fingerprint(routine.run < 2 ? "a" : "b");
+      await scout.post("state " + (routine.run < 2 ? "a" : "b"));
+    };`;
+    const routine = await h.runner.create({ title: "Owed", code, everyMs: 15 * MINUTE, attentionBudget: { cooldownMs: 30 * MINUTE } });
+    await h.advance(0); // run 1: "a" posts
+    await h.advance(15 * MINUTE); // run 2: "b" is new but cooling down
+    expect(h.actions.get(routine.id)!.metadata!.lastFingerprint).toBe("a");
+    await h.advance(15 * MINUTE); // run 3: "b" is still owed and the cooldown has passed
+    expect(h.posts.map(post => post.text)).toEqual(["state a", "state b"]);
+    await h.advance(15 * MINUTE); // run 4: "b" again, nothing new
+    expect(h.posts).toHaveLength(2);
+    expect(h.actions.get(routine.id)!.metadata!.lastRun).toMatchObject({ suppressionReason: "unchanged_fingerprint" });
+  });
+
+  test("attention budgets are validated", async () => {
+    const h = harness();
+    await expect(h.runner.create({ title: "Bad", code: CODE, attentionBudget: { maxPostsPerWindow: 2 } })).rejects.toThrow("attention_budget_window_invalid");
+    await expect(h.runner.create({ title: "Bad", code: CODE, attentionBudget: {} })).rejects.toThrow("attention_budget_empty");
+    await expect(h.runner.create({ title: "Bad", code: CODE, attentionBudget: { cooldownMs: 1_000 } })).rejects.toThrow("attention_budget_cooldown_invalid");
+    expect(validateScoutRoutineAttentionBudget({ maxPostsPerWindow: 1, windowMs: MINUTE, extra: 1 })).toEqual({ ok: false, error: "attention_budget_invalid" });
+    expect(validateScoutRoutineAttentionBudget({ maxPostsPerWindow: 1, windowMs: MINUTE, cooldownMs: 2 * MINUTE }))
+      .toEqual({ ok: true, budget: { maxPostsPerWindow: 1, windowMs: MINUTE, cooldownMs: 2 * MINUTE } });
+    expect(readScoutRoutineOfferLedger(null)).toBeNull();
+    expect(readScoutRoutineOfferLedger({ posts: [3, 1] })).toEqual({ posts: [1, 3] });
+    expect(scoutRoutineAttentionDecision({ maxPostsPerWindow: 1, windowMs: 10 }, { posts: [5] }, 14)).toBe("attention_budget");
+    expect(scoutRoutineAttentionDecision({ maxPostsPerWindow: 1, windowMs: 10 }, { posts: [5] }, 15)).toBeNull();
   });
 });
