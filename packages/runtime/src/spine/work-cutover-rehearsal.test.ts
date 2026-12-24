@@ -195,7 +195,7 @@ async function cleanFixture(): Promise<Fixture> {
 }
 
 const rehearse = (fixture: Fixture, extra: Partial<Parameters<typeof rehearseWorkCutover>[0]> = {}): CutoverRehearsalReport =>
-  rehearseWorkCutover({ ...fixture, nodeId: STAGE_NODE, now: NOW, ...extra });
+  rehearseWorkCutover({ ...fixture, nodeId: SPINE_NODE, now: NOW, ...extra });
 
 describe("inventoryCutoverSources", () => {
   test("counts work, questions, events, claims, parents, edges, preview rows and board tables", async () => {
@@ -236,7 +236,7 @@ describe("inventoryCutoverSources", () => {
       events: expect.any(Number),
     });
     expect(inventory.board.events).toBeGreaterThan(0);
-    expect(inventory.blockers).toEqual([]);
+    expect(inventory.blockers).toEqual([expect.stringContaining("1 active work claim")]);
     expect(fingerprint(fixture)).toEqual(before);
   });
 
@@ -255,8 +255,9 @@ describe("rehearseWorkCutover", () => {
     const report = rehearse(fixture, { batchSize: 2 });
     expect(fingerprint(fixture)).toEqual(before);
 
-    expect(report.blockers).toEqual([]);
-    expect(report.ready).toBe(true);
+    expect(report.blockers).toEqual([expect.stringContaining("1 active work claim")]);
+    expect(report.ready).toBe(false);
+    expect(rehearse(fixture, { now: NOW + 600_001 }).ready).toBe(true);
     expect(report.quarantine).toEqual([]);
     expect(report.truncated).toBe(false);
     expect(report.source).toEqual({ workItemsRead: 5, eventsRead: 10, questions: 2 });
@@ -285,6 +286,45 @@ describe("rehearseWorkCutover", () => {
     expect(report.parity.graph.sourceBlocked).toBe(report.parity.graph.stagedBlocked);
     // The report is plain JSON.
     expect(JSON.parse(JSON.stringify(report))).toEqual(report);
+  });
+
+  test("rehearses against the live revision, node identity and immutable event ids", () => {
+    const fixture = makeDirs();
+    const record = work("existing");
+    writeAux(fixture.auxPath, [record], [event("collision", record.id, 2000)]);
+    writeSpine(fixture.spinePath, db => {
+      executeWorkCommit(db, {
+        requesterId: "preview", idem: "create", intent: "create",
+        changes: [{ record: work(record.id, { title: "old" }), expectedRev: 0, shareMode: "shared" }],
+      });
+      executeWorkCommit(db, {
+        requesterId: "preview", idem: "update", intent: "update",
+        changes: [{ record, expectedRev: 1, events: [event("collision", record.id, 1000)] }],
+      });
+    });
+    const report = rehearse(fixture);
+    expect(report.ready).toBe(false);
+    expect(report.staged.previewMatches).toBe(1);
+    expect(report.quarantine).toMatchObject([{ scope: "event", id: "collision", reason: "stage_failed" }]);
+    expect(report.parity.events.mismatched.count).toBe(1);
+    const wrong = rehearse(fixture, { nodeId: STAGE_NODE });
+    expect(wrong.ready).toBe(false);
+    expect(wrong.blockers).toContainEqual(expect.stringContaining("nodeId mismatch"));
+    expect(rehearse(fixture, { spinePath: ":memory:" }).ready).toBe(true);
+  });
+
+  test("preflight sees legacy nested edges already in the live Spine", () => {
+    const fixture = makeDirs();
+    writeAux(fixture.auxPath, [], []);
+    writeSpine(fixture.spinePath, db => {
+      db.query(`INSERT INTO work (id, authority_node_id, share_mode, status, updated_at, rev, data_json)
+        VALUES ('legacy', ?, 'local', 'open', 1, 1, ?)`).run(SPINE_NODE, JSON.stringify({
+          id: "legacy", authorityNodeId: SPINE_NODE, shareMode: "local", metadata: swarmNode("r", "k", ["x"]),
+        }));
+    });
+    const report = rehearse(fixture);
+    expect(report.staged.preflightReady).toBe(false);
+    expect(report.ready).toBe(false);
   });
 
   test("the aux decode matches what SQLiteControlPlaneStore reads, and questions stay put", async () => {
@@ -402,7 +442,7 @@ describe("rehearseWorkCutover", () => {
 
   test("a limited run is truncated and never ready, and answers unreached prerequisites from the source", async () => {
     const fixture = await cleanFixture();
-    const report = rehearse(fixture, { limit: 2, batchSize: 1 });
+    const report = rehearse(fixture, { limit: 2, batchSize: 1, now: NOW + 600_001 });
     expect(report.truncated).toBe(true);
     expect(report.source.workItemsRead).toBe(2);
     expect(report.staged.workItems).toBe(2);

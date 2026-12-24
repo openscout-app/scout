@@ -1,8 +1,12 @@
 import { createHash } from "node:crypto";
+import { mkdirSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { openControlPlaneSqliteDatabase, type ControlPlaneSqliteDatabase } from "../sqlite-adapter.js";
+import { resolveOpenScoutStateDirectory } from "../support-paths.js";
 import { z } from "zod";
 
 /**
- * Stateless Linear pull adapter for the core runtime.
+ * Linear pull adapter for the core runtime.
  *
  * Linear stays the authority for its issues and comments. This adapter reads
  * them over GraphQL on demand and projects them into `scout.coordination/v1`
@@ -12,7 +16,7 @@ import { z } from "zod";
  *   import, and no invented sequence numbers;
  * - one volatile in-memory TTL cache, bounded in size. A failed read leaves
  *   the cache at once, and `refresh: true` bypasses it;
- * - for direct comments, a bounded ledger of the operation fingerprint, the
+ * - for direct comments, a durable ledger of the operation fingerprint, the
  *   target, the outcome and the confirmed remote ID. Never the body. An
  *   ambiguous post is never retried automatically.
  *
@@ -75,11 +79,11 @@ export type LinearCommentLedgerEntry = {
   operationFingerprint: string; targetIssueId: string; parentCommentId?: string;
   outcome: LinearCommentOutcome; confirmedRemoteId?: string;
 };
-/** Where comment outcomes are tracked. The default keeps them in memory. */
+/** Where comment outcomes are tracked. The default uses instance-local SQLite. */
 export type LinearCommentLedger = {
   get(fingerprint: string): LinearCommentLedgerEntry | undefined;
   /** Store or replace an entry. Return false when the ledger cannot hold it. */
-  put(entry: LinearCommentLedgerEntry): boolean;
+  put(entry: LinearCommentLedgerEntry, keyDigest?: string, expected?: "pending" | "unknown"): boolean;
 };
 export type LinearCommentResult =
   | { outcome: "confirmed"; remoteId: string; replayed: boolean; entry: LinearCommentLedgerEntry }
@@ -101,6 +105,7 @@ export type LinearAdapterOptions = {
   cacheMaxEntries?: number;
   requestTimeoutMs?: number;
   ledger?: LinearCommentLedger;
+  ledgerPath?: string;
 };
 
 export class LinearAdapterError extends Error {
@@ -161,7 +166,49 @@ class VolatileCache {
   clear() { this.entries.clear(); }
 }
 
-/** Default bounded ledger. Settled entries make room; open ones never do. */
+// A crash after the claim leaves a blocking pending row. Never expire a claim
+// based on age: the remote mutation might already have landed.
+class SqliteLinearCommentLedger implements LinearCommentLedger {
+  constructor(private readonly workspace: string, private readonly path?: string) {}
+
+  private use<T>(fn: (db: ControlPlaneSqliteDatabase) => T): T {
+    const path = this.path ?? join(resolveOpenScoutStateDirectory(), "linear-comments.sqlite");
+    mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+    const db = openControlPlaneSqliteDatabase(path, { create: true });
+    try {
+      db.exec(`CREATE TABLE IF NOT EXISTS linear_comments (
+        workspace TEXT NOT NULL, key_digest TEXT NOT NULL, fingerprint TEXT NOT NULL,
+        outcome TEXT NOT NULL, entry TEXT NOT NULL,
+        PRIMARY KEY(workspace,key_digest), UNIQUE(workspace,fingerprint))`);
+      return fn(db);
+    } finally { db.close?.(); }
+  }
+
+  get(fingerprint: string): LinearCommentLedgerEntry | undefined {
+    return this.use(db => {
+      const row = db.query<{ entry: string }>("SELECT entry FROM linear_comments WHERE workspace=?1 AND fingerprint=?2")
+        .get(this.workspace, fingerprint);
+      return row ? JSON.parse(row.entry) : undefined;
+    });
+  }
+
+  put(entry: LinearCommentLedgerEntry, keyDigest?: string, expected?: "pending" | "unknown"): boolean {
+    return this.use(db => {
+      const args = [this.workspace, entry.operationFingerprint, entry.outcome, JSON.stringify(entry)];
+      const changed = entry.outcome === "pending"
+        ? db.query(`INSERT INTO linear_comments (workspace,fingerprint,outcome,entry,key_digest)
+            VALUES (?1,?2,?3,?4,?5) ON CONFLICT(workspace,key_digest) DO UPDATE SET
+            outcome='pending',entry=excluded.entry WHERE fingerprint=excluded.fingerprint AND outcome='failed'
+            RETURNING fingerprint`).get(...args, keyDigest)
+        : db.query(`UPDATE linear_comments SET outcome=?3,entry=?4 WHERE workspace=?1 AND fingerprint=?2
+            AND outcome=?5 RETURNING fingerprint`).get(...args, expected ?? "pending");
+      if (!changed) throw new LinearAdapterError("linear_comment_conflict", "Linear comment key already claimed or settled.", 409);
+      return true;
+    });
+  }
+}
+
+/** Explicit volatile ledger for isolated callers. Settled entries make room; open ones never do. */
 export class InMemoryLinearCommentLedger implements LinearCommentLedger {
   private readonly entries = new Map<string, LinearCommentLedgerEntry>();
   constructor(private readonly maxEntries = 1000) {}
@@ -241,7 +288,7 @@ export class LinearAdapter {
     this.now = options.now ?? Date.now;
     this.timeoutMs = options.requestTimeoutMs ?? 15_000;
     this.cache = new VolatileCache(options.cacheTtlMs ?? 30_000, Math.max(1, options.cacheMaxEntries ?? 256), this.now);
-    this.ledger = options.ledger ?? new InMemoryLinearCommentLedger();
+    this.ledger = options.ledger ?? new SqliteLinearCommentLedger(this.instance, options.ledgerPath);
   }
 
   get cacheSize() { return this.cache.size; }
@@ -325,7 +372,8 @@ export class LinearAdapter {
    * `reconcileComment`; only a definite failure may be posted again.
    */
   async postLinearComment(input: { operationKey: string; issueId: string; body: string; parentCommentId?: string }): Promise<LinearCommentResult> {
-    if (!input.operationKey || !input.issueId || !input.body.trim()) {
+    input = { ...input };
+    if (!input.operationKey?.trim() || !input.issueId || !input.body.trim()) {
       throw new LinearAdapterError("invalid_linear_comment", "A Linear comment needs an operation key, an issue ID and a body.", 400);
     }
     const operationFingerprint = linearCommentFingerprint(input);
@@ -336,16 +384,22 @@ export class LinearAdapter {
 
     const base = { operationFingerprint, targetIssueId: input.issueId, ...(input.parentCommentId ? { parentCommentId: input.parentCommentId } : {}) };
     const pending: LinearCommentLedgerEntry = { ...base, outcome: "pending" };
-    if (!this.ledger.put(pending)) {
+    if (!this.ledger.put(pending, digest(input.operationKey))) {
       throw new LinearAdapterError("linear_comment_ledger_full", "Too many Linear comments are unresolved. Reconcile them before posting more.", 503);
     }
     const settle = (entry: LinearCommentLedgerEntry) => { this.ledger.put(entry); return entry; };
+    let authorization: string;
+    try {
+      authorization = await this.credentials();
+    } catch {
+      return { outcome: "failed", reason: "Linear credentials are missing or invalid.", entry: settle({ ...base, outcome: "failed" }) };
+    }
     let response: Response;
     try {
-      response = await this.send(COMMENT_CREATE, { input: { issueId: input.issueId, body: input.body, ...(input.parentCommentId ? { parentId: input.parentCommentId } : {}) } });
-    } catch (error) {
+      response = await this.send(authorization, COMMENT_CREATE, { input: { issueId: input.issueId, body: input.body, ...(input.parentCommentId ? { parentId: input.parentCommentId } : {}) } });
+    } catch {
       // Linear may have received the request; a retry could post twice.
-      return { outcome: "unknown", replayed: false, reason: error instanceof Error ? error.message : "Linear request failed.", entry: settle({ ...base, outcome: "unknown" }) };
+      return { outcome: "unknown", replayed: false, reason: "Linear request failed.", entry: settle({ ...base, outcome: "unknown" }) };
     }
     if (!response.ok) {
       // 4xx is a definite refusal. 5xx and anything else may have taken effect.
@@ -389,7 +443,7 @@ export class LinearAdapter {
     const next: LinearCommentLedgerEntry = resolution.posted
       ? { ...entry, outcome: "confirmed", confirmedRemoteId: resolution.remoteId }
       : { ...entry, outcome: "failed" };
-    this.ledger.put(next);
+    this.ledger.put(next, undefined, "unknown");
     return next;
   }
 
@@ -407,8 +461,15 @@ export class LinearAdapter {
     return view;
   }
 
-  private async send(query: string, variables: Record<string, unknown>): Promise<Response> {
-    const authorization = await this.options.authorization();
+  private async credentials(): Promise<string> {
+    try {
+      const value = await this.options.authorization();
+      if (typeof value === "string" && /^(?:lin_api_[a-z0-9_-]+|Bearer [a-z0-9._~+/-]+=*)$/i.test(value)) return value;
+    } catch { /* provider errors can contain the credential itself */ }
+    throw new LinearAdapterError("linear_auth", "Linear credentials are missing or invalid.", 401);
+  }
+
+  private async send(authorization: string, query: string, variables: Record<string, unknown>): Promise<Response> {
     return this.fetchImpl(this.endpoint, {
       method: "POST", headers: { "content-type": "application/json", authorization },
       body: JSON.stringify({ query, variables }), signal: AbortSignal.timeout(this.timeoutMs),
@@ -417,10 +478,17 @@ export class LinearAdapter {
 
   private async graphql(query: string, variables: Record<string, unknown>): Promise<unknown> {
     try {
-      const response = await this.send(query, variables);
+      const authorization = await this.credentials();
+      const response = await this.send(authorization, query, variables).catch(() => {
+        throw new LinearAdapterError("linear_unreachable", "Linear could not be read.");
+      });
       if (!response.ok) throw new LinearAdapterError("linear_http_error", `Linear answered HTTP ${response.status}.`, response.status);
-      const body = z.object({ data: z.unknown().optional(), errors: z.array(z.object({ message: z.string() }).passthrough()).optional() }).parse(await response.json());
-      if (body.errors?.length) throw new LinearAdapterError("linear_graphql_error", `Linear refused the query: ${cap(body.errors[0]!.message, 200)}`);
+      let payload: unknown;
+      try { payload = await response.json(); } catch {
+        throw new LinearAdapterError("linear_unexpected_reply", "Linear's reply was unreadable.");
+      }
+      const body = z.object({ data: z.unknown().optional(), errors: z.array(z.unknown()).optional() }).parse(payload);
+      if (body.errors?.length) throw new LinearAdapterError("linear_graphql_error", "Linear refused the query.");
       this.lastObservedAt = this.now();
       this.lastError = undefined;
       return body.data;

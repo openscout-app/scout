@@ -646,6 +646,40 @@ export function validateSpineCommand(cmd: unknown): asserts cmd is SpineCommand 
   }
 }
 
+/** Cover work reads without advancing the cutover phase. Seed the count
+ * once under the same lock as its triggers, never on the request path. */
+function initializeWorkReadIndexes(db: ControlPlaneSqliteDatabase) {
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    db.exec(`
+      CREATE INDEX IF NOT EXISTS work_parent_lookup ON work(json_extract(data_json,'$.parentId'),updated_at DESC,id DESC);
+      CREATE INDEX IF NOT EXISTS work_acceptance_lookup ON work(json_extract(data_json,'$.acceptanceState'),updated_at DESC,id DESC);
+      CREATE INDEX IF NOT EXISTS work_created_lookup ON work(json_extract(data_json,'$.createdAt'),id);
+      CREATE INDEX IF NOT EXISTS work_finished_lookup ON work(updated_at DESC,id DESC)
+        WHERE status IN ('done','cancelled');
+    `);
+    for (const field of ["createdById", "ownerId", "nextMoveOwnerId", "requestedById", "waitingOn.targetId"]) {
+      db.exec(`CREATE INDEX IF NOT EXISTS work_open_${field.replace(".", "_")} ON work(json_extract(data_json,'$.${field}'))
+        WHERE status NOT IN ('done','cancelled')`);
+    }
+    const columns = db.query<{ name: string }>("PRAGMA table_info(store_meta)").all();
+    if (!columns.some(column => column.name === "work_count")) {
+      db.exec(`ALTER TABLE store_meta ADD COLUMN work_count INTEGER NOT NULL DEFAULT 0;
+        UPDATE store_meta SET work_count = (SELECT COUNT(*) FROM work) WHERE singleton = 1;`);
+    }
+    db.exec(`CREATE TRIGGER IF NOT EXISTS work_count_insert AFTER INSERT ON work BEGIN
+        UPDATE store_meta SET work_count = work_count + 1 WHERE singleton = 1;
+      END;
+      CREATE TRIGGER IF NOT EXISTS work_count_delete AFTER DELETE ON work BEGIN
+        UPDATE store_meta SET work_count = work_count - 1 WHERE singleton = 1;
+      END;
+      COMMIT;`);
+  } catch (error) {
+    db.exec("ROLLBACK");
+    throw error;
+  }
+}
+
 function makePreview(body: string): string {
   const collapsed = body.replace(/\s+/g, " ").trim();
   return collapsed.length <= SPINE_DEFAULT_PREVIEW_CHARS ? collapsed : collapsed.slice(0, SPINE_DEFAULT_PREVIEW_CHARS);
@@ -700,6 +734,7 @@ export class SpineWriter {
       preflightSpineSchemaVersion(db);
       applySpineWriterPragmas(db, options.synchronous ?? "NORMAL");
       head = initializeSpineSchema(db, { nodeId: options.nodeId });
+      initializeWorkReadIndexes(db);
     } catch (error) {
       try { db.close?.(); } catch {}
       throw error;
@@ -1091,13 +1126,26 @@ export class SpineWriter {
     return { deleted, cutoff, hasMore: deleted >= limit };
   }
 
-  /** One bounded pass, even after the receipt backlog has drained. Do not
-   * block on WAL readers: a later checkpoint can finish the truncation. */
-  reclaimFreePages(): void {
-    if (this.closed) throw new Error("SpineWriter is closed.");
-    if (this.db.query<{ auto_vacuum: number }>("PRAGMA auto_vacuum").get()?.auto_vacuum !== 2) return;
-    if (!this.db.query<{ freelist_count: number }>("PRAGMA freelist_count").get()?.freelist_count) return;
-    this.db.exec("PRAGMA incremental_vacuum(512); PRAGMA wal_checkpoint(PASSIVE);");
+  /** One non-waiting slice. WAL auto-checkpoint handles the reclaimed pages. */
+  reclaimFreePages(): number {
+    if (this.closed) return 0;
+    try {
+      const timeout = this.db.query<{ timeout: number }>("PRAGMA busy_timeout").get()!.timeout;
+      this.db.exec("PRAGMA busy_timeout = 0");
+      try {
+        if (this.db.query<{ auto_vacuum: number }>("PRAGMA auto_vacuum").get()?.auto_vacuum !== 2) return 0;
+        const free = () => this.db.query<{ freelist_count: number }>("PRAGMA freelist_count").get()!.freelist_count;
+        const before = free();
+        if (!before) return 0;
+        this.db.exec("PRAGMA incremental_vacuum(64)");
+        return Math.min(64, Math.max(0, before - free()));
+      } finally {
+        this.db.exec(`PRAGMA busy_timeout = ${timeout}`);
+      }
+    } catch (error) {
+      if (/busy|locked/i.test(String(error))) return 0;
+      throw error;
+    }
   }
 
   /**

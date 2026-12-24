@@ -247,6 +247,10 @@ export function registryRetentionPlan(
     // Ownership counts for every record, terminal or not — the actor is the
     // display identity behind history, and SQLite's SET NULL would otherwise
     // silently erase the owner of an open work item.
+    if (record.kind === "work_item" && record.state !== "done" && record.state !== "cancelled") {
+      if (record.requestedById) referencedActorIds.add(record.requestedById);
+      if (record.waitingOn?.kind === "actor" && record.waitingOn.targetId) referencedActorIds.add(record.waitingOn.targetId);
+    }
     referencedActorIds.add(record.createdById);
     if (record.ownerId) referencedActorIds.add(record.ownerId);
     if (record.nextMoveOwnerId) referencedActorIds.add(record.nextMoveOwnerId);
@@ -327,6 +331,8 @@ export type RegistryRetentionEvaluator = {
  * them) so a check is a map lookup instead of a scan. No optimization now.
  */
 export function createRegistryRetentionEvaluator(input: {
+  /** Fresh durable veto including open Spine work not in the working snapshot. */
+  durableActorReferenced?: (actorId: string) => boolean;
   nodeId: string;
   now?: number;
   /** Explicit week-clock boundary; a rolling `now − retentionMs` cutoff is derived when absent. */
@@ -473,7 +479,9 @@ export function createRegistryRetentionEvaluator(input: {
     for (const record of Object.values(snapshot.collaborationRecords)) {
       if (record.createdById === actorId
         || record.ownerId === actorId
-        || record.nextMoveOwnerId === actorId) {
+        || record.nextMoveOwnerId === actorId
+        || (record.kind === "work_item" && record.state !== "done" && record.state !== "cancelled"
+          && (record.requestedById === actorId || (record.waitingOn?.kind === "actor" && record.waitingOn.targetId === actorId)))) {
         return { ok: false, reason: "collaboration-reference" };
       }
     }
@@ -487,6 +495,7 @@ export function createRegistryRetentionEvaluator(input: {
     const createdAt = actorCreatedAt(snapshot, actorId);
     if (createdAt <= 0) return { ok: false, reason: "unknown-age" };
     if (createdAt > cutoff) return { ok: false, reason: "recent-activity" };
+    if (input.durableActorReferenced?.(actorId)) return { ok: false, reason: "sqlite-reference" };
     return { ok: true };
   };
 

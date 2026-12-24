@@ -7,6 +7,8 @@ import { LocalBoardStoreTransport } from "../board-store/local-transport.js";
 import { openControlPlaneSqliteDatabase, type ControlPlaneSqliteTransactionalDatabase } from "../sqlite-adapter.js";
 import { SpineWriter } from "./writer.js";
 import { readWorkRow } from "./work-codec.js";
+import { executeWorkCommit, applyWorkMigrationPreflight } from "./work-commit.js";
+import { classifyWorkGraph } from "./work-graph.js";
 import { checkLocalBoardDrainReady, executeLocalBoardDrain, planLocalBoardDrain } from "./local-board-drain.js";
 
 const cleanups: Array<() => void> = [];
@@ -45,7 +47,7 @@ test("unsettled grants and claimed JSON independently block before target writes
 test("all settled states validate; identical titles never drive promotion or ownership", async () => {
   const { board, db, opts } = fixture();
   for (const id of ["ready", "waiting", "blocked", "completed", "failed", "canceled"]) {
-    await board.createTask({ id, channel: "c", text: "Same", labels: { for: "reviewer" } });
+    await board.createTask({ id, channel: "c", text: "Same" });
   }
   db.exec(`UPDATE local_board_messages SET task_json=json_set(task_json,'$.state',client_id,
     '$.epoch',4,'$.reason','failure','$.blocked',json_object('reason','condition'),'$.result','output');
@@ -57,7 +59,7 @@ test("all settled states validate; identical titles never drive promotion or own
   for (const r of first.records) {
     expect(validateCollaborationRecord(r)).toEqual([]);
     expect(r).toMatchObject({ createdById: "owner", ownerId: "owner", nextMoveOwnerId: "owner", acceptanceState: "none",
-      metadata: { localBoard: { epoch: 4, for: "reviewer", claimBlocked: true, result: "output" } } });
+      metadata: { localBoard: { epoch: 4, for: null, claimBlocked: false, result: "output" } } });
   }
   expect(first.records[2]?.waitingOn?.label).toBe("condition");
   expect(first.records[4]?.waitingOn?.label).toBe("failure");
@@ -113,4 +115,66 @@ test("staged replay preserves private channels, redacted threads, ordered batch 
     message: 4, flight: 0, delivery: 0, invocation: 0 })) {
     expect(writer.db.query(`SELECT count(*) n FROM ${table}`).get()).toEqual({ n });
   }
+});
+
+test("cycle exemptions stop at both the root boundary and its task list", () => {
+  const node = (id: string, rootWorkId: string, needs: string[]) =>
+    ({ id, state: "open", rootWorkId, needs, feedsBackTo: [] });
+  const graph = classifyWorkGraph([
+    node("a", "r", ["b", "outside", "other"]), node("b", "r", ["a"]),
+    node("outside", "r", ["a"]), node("other", "s", ["a"]),
+  ], { rootOrders: new Map([["r", ["a", "b", "other"]], ["s", ["other", "a"]]]) });
+  expect([...graph.backEdges]).toEqual(["b->a"]);
+  expect(graph.nodes.get("a")?.unmetNeeds).toEqual(["outside", "other"]);
+  expect(graph.nodes.get("outside")?.blocked).toBe(true);
+  expect(graph.nodes.get("other")?.blocked).toBe(true);
+});
+
+test("verified promotion merges native metadata and replays without another revision", async () => {
+  const { db, board, opts } = fixture();
+  const task = await board.createTask({ channel: "c", id: "client", text: "Build" });
+  const writer = stage();
+  const metadata = { annotations: ["keep"], custom: { priority: 2 }, provenance: { source: "native" } };
+  executeWorkCommit(writer.db, {
+    requesterId: "native", idem: "create", intent: "create",
+    changes: [{ expectedRev: 0, record: {
+      id: "canonical", kind: "work_item", title: "Original", createdById: "owner", state: "open",
+      acceptanceState: "none", createdAt: 1, updatedAt: 1, metadata,
+    } }],
+  });
+  const verifiedPromotions = new Map([[task.id, { sourceInstance: "one", workId: "canonical", expectedRev: 1 }]]);
+  const plan = executeLocalBoardDrain(db, { ...opts, verifiedPromotions }, writer);
+  expect(plan.records[0]?.metadata).toMatchObject(metadata);
+  executeLocalBoardDrain(db, { ...opts, verifiedPromotions }, writer);
+  expect(readWorkRow(writer.db, "canonical")).toMatchObject({
+    rev: 2, title: "Build", metadata: { ...metadata, localBoard: { originalKey: task.id } },
+  });
+});
+
+test("role-restricted tasks are quarantined rather than becoming claimable work", async () => {
+  const { db, board, opts } = fixture();
+  const task = await board.createTask({ channel: "c", id: "client", text: "Review", labels: { for: "reviewer" } });
+  const plan = planLocalBoardDrain(db, opts);
+  expect(plan.quarantine).toEqual([task.id]);
+  expect(plan.records).toHaveLength(0);
+  expect(plan.events).toHaveLength(0);
+  const writer = stage();
+  expect(() => executeLocalBoardDrain(db, opts, writer)).toThrow("quarantined");
+  expect(writer.head().seq).toBe(0);
+});
+
+test("a late manifest failure rolls back messages, work, events, mappings and receipts", async () => {
+  const { db, board, opts } = fixture();
+  await board.createTask({ channel: "c", id: "client", text: "Build" });
+  const writer = stage();
+  applyWorkMigrationPreflight(writer.db);
+  writer.db.exec(`CREATE TABLE local_board_drain (source TEXT PRIMARY KEY, manifest TEXT NOT NULL);
+    CREATE TRIGGER fail_manifest BEFORE INSERT ON local_board_drain
+    BEGIN SELECT RAISE(ABORT, 'manifest failure'); END;`);
+  expect(() => executeLocalBoardDrain(db, opts, writer)).toThrow("manifest failure");
+  for (const table of ["work", "work_event", "work_legacy_map", "message", "conversation", "request_receipt", "local_board_drain", "log"]) {
+    expect(writer.db.query(`SELECT count(*) n FROM ${table}`).get()).toEqual({ n: 0 });
+  }
+  writer.db.exec("DROP TRIGGER fail_manifest");
+  expect(executeLocalBoardDrain(db, opts, writer).records).toHaveLength(1);
 });

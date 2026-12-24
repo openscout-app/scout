@@ -559,7 +559,7 @@ import {
   createMeshIngressGate,
   resolveMeshGateMode,
 } from "./mesh-ingress-gate.js";
-import { SQLiteControlPlaneStore } from "./sqlite-store.js";
+import { SQLiteControlPlaneStore, spineWorkReferencesActor } from "./sqlite-store.js";
 import { loadOpenScoutRuntimeBuildIdentity } from "./build-info.js";
 import {
   describeOpenScoutInstance,
@@ -2435,8 +2435,10 @@ async function sweepRegistryRetention(): Promise<void> {
   if (total === 0) return;
 
   const referenceCount = (kind: "agent" | "actor", id: string): number => {
-    if (!sharedControlPlaneStore) return 0;
     try {
+      if (!sharedControlPlaneStore) {
+        return Number(kind === "actor" && spineWorkReferencesActor(spineBridge.kernel.reader, id));
+      }
       return kind === "agent"
         ? sharedControlPlaneStore.agentReferenceCount(id)
         : sharedControlPlaneStore.actorReferenceCount(id);
@@ -2452,6 +2454,7 @@ async function sweepRegistryRetention(): Promise<void> {
   // write (the projection can lag the journal, so it is a veto, not the sole
   // live-reference authority).
   const evaluator = createRegistryRetentionEvaluator({
+    durableActorReferenced: id => referenceCount("actor", id) > 0,
     nodeId,
     cutoff,
     staleCutoff,
@@ -2476,13 +2479,7 @@ async function sweepRegistryRetention(): Promise<void> {
       }),
     deleteActor: (actorId) =>
       deleteActorDurably(actorId, {
-        eligible: (snapshot) => {
-          const verdict = evaluator.actorEligible(snapshot, actorId);
-          if (!verdict.ok) return verdict;
-          return referenceCount("actor", actorId) > 0
-            ? { ok: false, reason: "sqlite-reference" }
-            : { ok: true };
-        },
+        eligible: (snapshot) => evaluator.actorEligible(snapshot, actorId),
       }),
   }, {
     onProgress: (completed, totalCount) => {
@@ -2553,7 +2550,15 @@ const storageMaintenance = new BrokerStorageMaintenance({
       },
     });
     await slice();
-    spineBridge.kernel.writer.reclaimFreePages();
+    try {
+      await runStorageSlices({
+        total: 512, chunk: 64, slice,
+        step: () => spineBridge.kernel.writer.reclaimFreePages(),
+      });
+    } catch (error) {
+      if (signal.aborted) throw error;
+      console.warn("[openscout-runtime] Spine page reclamation skipped:", error);
+    }
     await slice();
     try {
       const supportPaths = resolveOpenScoutSupportPaths();
