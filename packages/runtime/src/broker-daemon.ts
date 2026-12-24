@@ -535,6 +535,8 @@ import {
   trustedPeerPqSigningKey,
 } from "./mesh-peer-auth.js";
 import { postQuantumStatus } from "./post-quantum-policy.js";
+import { MemoryRadarService } from "./memory/radar-service.js";
+import { httpMeshUrlsForNode } from "./mesh-dial-order.js";
 import { createMeshPeerFetch, holdStaleMeshPeers, meshKeyHeldNotice, trustedMeshPeersForBrokerUrl } from "./mesh-peer-client.js";
 import {
   TrustEndpointRateLimiter,
@@ -6778,6 +6780,25 @@ const telemetrySessionsService = new TelemetrySessionsService({
   },
 });
 
+const memoryRadar = new MemoryRadarService({
+  hostId: nodeId,
+  fleet: () => {
+    // Include offline enrollments in the report. Recheck the URL-to-key join
+    // at dial time: discovery alone, or a URL shared by two nodes, is not trust.
+    const peers = [...activeTrustedPeerNodeIds()].map(id => ({
+      nodeId: id,
+      get: async (path: string, signal: AbortSignal) => {
+        const node = runtime.node(id);
+        const url = node?.meshId === meshId && httpMeshUrlsForNode(node).find(base =>
+          base.startsWith("https://") && brokerUrlTrustedOnlyFor(id, base));
+        if (!url) throw new Error("No authenticated memory radar route");
+        return daemonMeshPeerFetch(url, path, { method: "GET", signal });
+      },
+    }));
+    return { peers };
+  },
+});
+
 const harnessLogin = createHarnessLoginManager();
 const routeRequest = createBrokerHttpRouter({
   telemetry: { service: telemetrySessionsService },
@@ -6865,6 +6886,7 @@ const routeRequest = createBrokerHttpRouter({
   permissionClassifier,
   permissionChains: { view: chainView, resolveAgent: resolveChainAgent, stop: stopPermissionChain },
   decisionCards: decisionCardService,
+  memoryRadar,
   deputyLedger,
   deputyEvaluator,
   taskReady: taskReadyService,
@@ -7849,6 +7871,7 @@ async function shutdownBroker(exitCode = 0, detail = "broker shutdown"): Promise
   meshApprovalWatch.stop();
   meshApprovalShare.stop();
   meshPeerLinks?.stop();
+  memoryRadar.close();
   await nativePermissions.close().catch(() => undefined);
   await slackWorkerSupervisor?.stop();
   await observerSupervisor.stop();

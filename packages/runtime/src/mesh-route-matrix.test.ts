@@ -121,6 +121,9 @@ describe("mesh route matrix", () => {
   });
 
   test("runtime lookup resolves parameterized routes and denies unknown routes by default", () => {
+    expect(meshRouteTierFor("GET", "/v1/memory/radar")).toBe("local");
+    expect(meshRouteTierFor("GET", "/v1/mesh/memory/radar")).toBe("observe");
+    expect(meshRouteTierFor("GET", "/v1/mesh/memory/fetch")).toBe("observe");
     expect(meshRouteTierFor("GET", "/v1/mesh/nodes")).toBe("observe");
     expect(meshRouteTierFor("GET", "/v1/mesh/snapshot")).toBe("observe");
     expect(meshRouteTierFor("GET", "/v1/mesh/invocations/inv-123/stream")).toBe("observe");
@@ -179,10 +182,10 @@ describe("mesh route matrix", () => {
       counts.set(tier, (counts.get(tier) ?? 0) + 1);
     }
     expect(counts.get("public")).toBe(4);
-    expect(counts.get("observe")).toBe(4); // nodes, node-state, snapshot and invocation-stream
+    expect(counts.get("observe")).toBe(6); // nodes, node-state, snapshot, invocation stream and two memory reads
     expect(counts.get("control")).toBe(32);
     expect(counts.get("guest")).toBe(9); // discovery, asks, and five mailbox routes
     expect(counts.get("scoped")).toBe(1);
-    expect(counts.get("local")).toBe(Object.keys(meshRouteMatrixEntries()).length - 50);
+    expect(counts.get("local")).toBe(Object.keys(meshRouteMatrixEntries()).length - 52);
   });
 });
