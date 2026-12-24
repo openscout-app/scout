@@ -525,6 +525,14 @@ export class SpineReaderPool {
     this.ownsHandles = true;
   }
 
+  /**
+   * @internal One read transaction on a `query_only` handle, for in-process
+   * read models that own their indexed SQL (coordination reads).
+   */
+  readInternal<T>(fn: (db: ControlPlaneSqliteDatabase) => T): T {
+    return this.withReadTx(fn);
+  }
+
   visibilityEpoch(): number {
     return this.withReadTx(db => db.query<{ visibility_epoch: number }>(
       "SELECT visibility_epoch FROM store_meta WHERE singleton = 1",

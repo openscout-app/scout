@@ -6957,7 +6957,7 @@ const routeRequest = createBrokerHttpRouter({
   permissionClassifier,
   permissionChains: { view: chainView, resolveAgent: resolveChainAgent, stop: stopPermissionChain },
   coordination: routeAliasDatabase ? new CoordinationReads({
-    reader: spineBridge.kernel.reader, mirror: spinePeerMirror, db: routeAliasDatabase, store: durableStore,
+    reader: spineBridge.kernel.reader, mirror: spinePeerMirror, db: routeAliasDatabase,
     peers: activeTrustedPeerNodeIds, approvals: () => a2aApprovalStore.pendingSnapshot(), operator: operatorActorId,
   }) : undefined,
   decisionCards: decisionCardService,

@@ -620,7 +620,25 @@ WHERE latest.invocation_id = inv.id
       database.exec("CREATE INDEX IF NOT EXISTS idx_thread_retention ON thread_events(ts, conversation_id, seq, id)");
     },
   },
+  {
+    // Additive indexes, so no CONTROL_PLANE_SCHEMA_VERSION bump. Coordination
+    // reads walk open work and recent history without reading every record.
+    id: "coordination-bounded-reads",
+    description: "Index open, pending-acceptance and finished work items by recency for bounded coordination reads.",
+    apply(database) {
+      database.exec(COORDINATION_COLLABORATION_INDEX_SQL);
+    },
+  },
 ];
+
+export const COORDINATION_COLLABORATION_INDEX_SQL = `
+CREATE INDEX IF NOT EXISTS idx_collaboration_records_open_recent ON collaboration_records (kind, updated_at DESC, id DESC)
+  WHERE state NOT IN ('done', 'cancelled');
+CREATE INDEX IF NOT EXISTS idx_collaboration_records_finished_recent ON collaboration_records (kind, updated_at DESC, id DESC)
+  WHERE state IN ('done', 'cancelled');
+CREATE INDEX IF NOT EXISTS idx_collaboration_records_acceptance_pending ON collaboration_records (kind, updated_at DESC, id DESC)
+  WHERE acceptance_state = 'pending';
+`;
 
 export function configureControlPlaneDatabase(database: ControlPlaneSqliteDatabase): void {
   // busy_timeout must be set before WAL, because journal_mode can need a write lock.

@@ -5,7 +5,10 @@ import {
 } from "@openscout/protocol";
 import type { RuntimeHttpRequestLike, RuntimeHttpResponseLike } from "../portable-types.js";
 import { transportPrincipal } from "../transport-principal.js";
-import { digest, project, type Inputs, type Projection } from "./projection.js";
+import {
+  chatSurface, digest, inboxSurface, rowBase, versioned, workSurface,
+  type Filters, type Inputs, type Surface,
+} from "./projection.js";
 
 const MAX_PAGE = 256 * 1024;
 const MAX_CACHE = 32 * 1024 * 1024;
@@ -17,9 +20,11 @@ const enums: Record<string, readonly string[]> = {
 };
 
 type Row = CoordinationBase | CoordinationMapNode;
-type Snapshot = CoordinationPage<Row> & { counts?: WorkCounts; total?: number; partial?: boolean };
+type Snapshot = Omit<CoordinationPage<Row>, "items" | "next"> & { counts?: WorkCounts; total?: number; partial?: boolean };
 type Checkpoint = { head: CoordinationHead; scope: string; fingerprint?: string };
-type Stored = { key: string; snapshot: Snapshot; bytes: number };
+/** One reader's view of one surface at one head. Pages slice it; deeper pages extend it. */
+type Stored = { key: string; snapshot: Snapshot; surface: Surface; list: boolean; bytes: number };
+const DEFAULT_LIMIT = 40;
 type Frame = { event: "invalidate" | "origin_reset" | "cursor"; data: object; checkpoint: Checkpoint };
 
 class ReadError extends Error {
@@ -37,29 +42,6 @@ function query(path: string, params: URLSearchParams) {
   }
   params.sort();
   return Object.fromEntries(params);
-}
-
-function select(view: Projection, filters: Record<string, string>) {
-  const matches = (row: CoordinationBase) => {
-    const context = view.scopes.get(row.ref);
-    return Object.entries(filters).every(([key, value]) => {
-      switch (key) {
-        case "reach": case "authority": case "source": case "executionMode": return row[key] === value;
-        case "compartmentId": case "missionId": case "conversationId": case "projectId": case "chatRef":
-          return context?.[key] === value;
-        case "rootRef": return row.ref === value || context?.rootRef === value || ("workRef" in row && row.workRef === value);
-        default: return true;
-      }
-    });
-  };
-  return { nodes: view.nodes.filter(n => matches(n.item)), flights: view.flights.filter(matches),
-    inbox: view.inbox.filter(matches), chats: view.chats.filter(matches) };
-}
-
-function base(row: Row) { return "item" in row ? row.item : row; }
-function ordered(a: Row, b: Row) {
-  const x = base(a), y = base(b);
-  return y.updatedAt - x.updatedAt || (x.ref < y.ref ? 1 : x.ref > y.ref ? -1 : 0);
 }
 
 function reply(res: RuntimeHttpResponseLike, status: number, body: unknown) {
@@ -92,7 +74,11 @@ export class CoordinationReads {
   private volatileSeq = 0;
   private volatileDigest = "";
   private expires = Infinity;
-  private memo?: { key: string; view: Projection };
+  /** Surface models for the current head only, shared by every reader and page size. */
+  private surfaces = new Map<string, Surface>();
+  private surfacesAt = "";
+  /** The newest stored view per reader, filter and head: repeat reads slice it. */
+  private readonly hot = new Map<string, string>();
 
   constructor(private readonly input: Inputs, private readonly now = Date.now) {
     installJournal(input);
@@ -114,15 +100,37 @@ export class CoordinationReads {
     return { ...spine, mirrorSeq: mirror.mirrorHead(), auxSeq, viewEpoch, volatileSeq: this.volatileSeq };
   }
 
-  private projection(head: CoordinationHead) {
-    const key = digest(head);
-    if (this.memo?.key === key) return this.memo.view;
-    const view = project(this.input, this.now());
-    this.expires = view.expires;
-    // A single shared read model per head. Never retain unbounded history between requests.
-    const size = view.nodes.length + view.chats.length + view.flights.length + view.inbox.length;
-    this.memo = size <= 10_000 ? { key, view } : undefined;
-    return view;
+  /** Build each surface at most once per head. A surface reads only what its first pages need. */
+  private surface(path: string, filters: Filters, head: CoordinationHead, limit = DEFAULT_LIMIT): Surface {
+    const at = digest(head);
+    if (at !== this.surfacesAt) {
+      this.surfaces = new Map();
+      this.surfacesAt = at;
+    }
+    const kind = path === "chats" || path === "inbox" ? path : "work";
+    const key = digest([kind, filters]);
+    let surface = this.surfaces.get(key);
+    if (!surface) {
+      const now = this.now();
+      const chunk = Math.max(limit + 1, 16);
+      surface = kind === "chats" ? chatSurface(this.input, now, filters, chunk)
+        : kind === "inbox" ? inboxSurface(this.input, now, filters) : workSurface(this.input, now, filters, chunk);
+      if (this.surfaces.size >= 64) this.surfaces.clear();
+      this.surfaces.set(key, surface);
+    }
+    surface.lazy.ensure(limit + 1);
+    this.expires = Math.min(this.expires, surface.model.expires);
+    return surface;
+  }
+
+  /** A digest of the scoped first pages: an unrelated write leaves it unchanged. */
+  private fingerprint(head: CoordinationHead, filters: Filters) {
+    const rows = (surface: Surface, limit: number) =>
+      surface.lazy.sorted.slice(0, limit).map(row => { const base = versioned(rowBase(row)); return [base.ref, base.version]; });
+    const inbox = this.surface("inbox", filters, head);
+    const chats = this.surface("chats", filters, head);
+    const work = this.surface("work", filters, head);
+    return digest([rows(inbox, inbox.lazy.size), inbox.total, rows(chats, DEFAULT_LIMIT), rows(work, DEFAULT_LIMIT), work.counts]);
   }
 
   private seal(type: string, data: object) {
@@ -172,66 +180,79 @@ export class CoordinationReads {
       }
     };
     prune(0);
-    let snapshot: Snapshot, offset = 0, id: string = randomUUID();
+    let entry: Stored | undefined, offset = 0, id: string;
     if (before) {
       ({ id, offset } = this.open<{ id: string; offset: number }>("page", before));
-      const entry = this.cache.get(id);
+      entry = this.cache.get(id);
       if (!entry) throw new ReadError(410, "page_expired");
       if (key !== entry.key) throw new ReadError(409, "scope_mismatch");
-      snapshot = entry.snapshot;
-      const window = this.validate(snapshot.head, checkpoint.head);
+      const window = this.validate(entry.snapshot.head, checkpoint.head);
       if (window?.reset) throw new ReadError(410, "origin_reset");
     } else {
       const { head } = checkpoint;
-      const view = this.projection(head);
-      const { chats, nodes, flights, inbox } = select(view, filters);
-      const counts: WorkCounts = { yours: 0, working: 0, blocked: 0, done: 0 };
-      for (const { item } of nodes) counts[item.group]++;
-      const items: Row[] = path === "chats" ? chats : path === "inbox" ? inbox
-        : filters.lens === "map" ? nodes : filters.lens === "flights" ? flights : nodes.map(n => n.item);
-      const unsupported = filters.source && filters.source !== "scout" && !(path === "inbox" && filters.source === "a2a");
-      const partial = view.partial || Boolean(unsupported);
-      const sources: Snapshot["sources"] = [
-        { source: "scout", instance: head.nodeId, state: view.partial ? "partial" : "current", observedAt: now },
-      ];
-      const origins = new Map<string, boolean>();
-      for (const entry of items) {
-        const row = base(entry);
-        if (row.authorityNodeId && row.authorityNodeId !== head.nodeId) origins.set(row.authorityNodeId, row.stale);
+      const hot = digest([key, head, checkpoint.fingerprint ?? null]);
+      id = this.hot.get(hot) ?? "";
+      entry = this.cache.get(id);
+      if (!entry) {
+        // Never reuse an expired ID: its old page tokens must keep failing.
+        id = randomUUID();
+        entry = this.store(path, filters, key, checkpoint, Number(limit ?? DEFAULT_LIMIT), now);
+        prune(entry.bytes);
+        this.cache.set(id, entry);
+        this.bytes += entry.bytes;
+        if (this.hot.size >= 256) this.hot.clear();
+        this.hot.set(hot, id);
       }
-      for (const [instance, stale] of origins) {
-        sources.push({ source: "scout", instance, state: stale ? "stale" : "current", observedAt: now });
-      }
-      if (path === "inbox" && inbox.some(d => d.source === "a2a")) {
-        sources.push({ source: "a2a", instance: head.nodeId, state: "current", observedAt: now });
-      }
-      if (unsupported) sources.push({ source: filters.source as CoordinationBase["source"],
-        instance: head.nodeId, state: "partial", observedAt: null, reason: "source_not_projected" });
-      snapshot = { schema: "scout.coordination/v1", head, resume: this.seal("resume", checkpoint),
-        items: items.sort(ordered), next: null, asOf: now,
-        sources,
-        ...(path === "inbox" ? { total: inbox.length } : {}), ...(path === "work" ? { counts, partial } : {}) };
     }
-    let end = Math.min(offset + Number(limit ?? 40), snapshot.items.length);
+    const { snapshot, surface, list } = entry;
+    const { lazy } = surface;
+    let end = offset + Number(limit ?? DEFAULT_LIMIT);
+    lazy.ensure(end + 1);
+    end = Math.min(end, lazy.sorted.length);
     for (;;) {
-      const next = end < snapshot.items.length ? this.seal("page", { id, offset: end }) : null;
-      const slice = snapshot.items.slice(offset, end);
-      const visible = new Set(slice.map(r => base(r).ref));
-      const items = slice.map(r => "item" in r ? { ...r, edges: r.edges.map(e => ({ ...e, boundary: !visible.has(e.target) })) } : r);
+      const next = end < lazy.sorted.length ? this.seal("page", { id, offset: end }) : null;
+      const slice = lazy.sorted.slice(offset, end);
+      const visible = new Set(slice.map(r => rowBase(r).ref));
+      const items = slice.map(r => {
+        versioned(rowBase(r));
+        if (!("item" in r)) return r;
+        return list ? r.item : { ...r, edges: r.edges.map(e => ({ ...e, boundary: !visible.has(e.target) })) };
+      });
       const result = { ...snapshot, items, next };
-      if (Buffer.byteLength(JSON.stringify(result)) <= MAX_PAGE) {
-        if (!before && next) {
-          const bytes = Buffer.byteLength(JSON.stringify(snapshot));
-          if (bytes > MAX_CACHE) throw new ReadError(413, "narrow_filters");
-          prune(bytes);
-          this.cache.set(id, { snapshot, key, bytes });
-          this.bytes += bytes;
-        }
-        return result;
-      }
+      if (Buffer.byteLength(JSON.stringify(result)) <= MAX_PAGE) return result;
       if (end <= offset + 1) throw new ReadError(413, "item_too_large");
       end = offset + Math.floor((end - offset) / 2);
     }
+  }
+
+  /** The first read of a view: its surface at this head, its sources and its counts. */
+  private store(path: string, filters: Record<string, string>, key: string, checkpoint: Checkpoint, limit: number, now: number): Stored {
+    const { head } = checkpoint;
+    const surface = this.surface(path, filters, head, limit);
+    const { lazy, model } = surface;
+    if (lazy.bytes > MAX_CACHE) throw new ReadError(413, "narrow_filters");
+    const unsupported = filters.source && filters.source !== "scout" && !(path === "inbox" && filters.source === "a2a");
+    const partial = model.partial || Boolean(unsupported);
+    const sources: Snapshot["sources"] = [
+      { source: "scout", instance: head.nodeId, state: model.partial ? "partial" : "current", observedAt: now },
+    ];
+    const origins = new Map<string, boolean>();
+    for (const entry of lazy.sorted.slice(0, lazy.safe)) {
+      const row = rowBase(entry);
+      if (row.authorityNodeId && row.authorityNodeId !== head.nodeId) origins.set(row.authorityNodeId, row.stale);
+    }
+    for (const [instance, stale] of origins) {
+      sources.push({ source: "scout", instance, state: stale ? "stale" : "current", observedAt: now });
+    }
+    if (path === "inbox" && lazy.sorted.some(d => rowBase(d).source === "a2a")) {
+      sources.push({ source: "a2a", instance: head.nodeId, state: "current", observedAt: now });
+    }
+    if (unsupported) sources.push({ source: filters.source as CoordinationBase["source"],
+      instance: head.nodeId, state: "partial", observedAt: null, reason: "source_not_projected" });
+    const snapshot: Snapshot = { schema: "scout.coordination/v1", head, resume: this.seal("resume", checkpoint), asOf: now, sources,
+      ...(path === "inbox" ? { total: surface.total } : {}), ...(path === "work" ? { counts: surface.counts, partial } : {}) };
+    const list = path !== "chats" && path !== "inbox" && (filters.lens ?? "list") === "list";
+    return { key, snapshot, surface, list, bytes: lazy.bytes };
   }
 
   handle(req: RuntimeHttpRequestLike, res: RuntimeHttpResponseLike, url: URL, restricted = () => false) {
@@ -251,7 +272,7 @@ export class CoordinationReads {
       const checkpoint = (current: CoordinationHead): Checkpoint => ({
         head: current, scope,
         // A digest of the scoped, joined view catches removals and old memberships too.
-        fingerprint: Object.keys(scopeFilters).length ? digest(select(this.projection(current), scopeFilters)) : undefined,
+        fingerprint: Object.keys(scopeFilters).length ? this.fingerprint(current, scopeFilters) : undefined,
       });
       if (path.endsWith("stream")) {
         const token = String(req.headers["last-event-id"] ?? "").trim() || params.after;

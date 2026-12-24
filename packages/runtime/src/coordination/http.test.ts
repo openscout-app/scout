@@ -3,11 +3,14 @@ import { EventEmitter } from "node:events";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { WorkItemRecord } from "@openscout/protocol";
+import type { CollaborationRecord, WorkItemRecord } from "@openscout/protocol";
 import { SQLiteControlPlaneStore } from "../sqlite-store.js";
 import { openSpineKernel } from "../spine/index.js";
-import { SpinePeerMirror } from "../spine/peer-mirror.js";
+import { MIRROR_COORDINATION_SQL, SpinePeerMirror } from "../spine/peer-mirror.js";
+import type { SpineCommand } from "../spine/types.js";
 import { CoordinationReads } from "./http.js";
+import { chatSurface, inboxSurface, workSurface } from "./projection.js";
+import { SQL } from "./sources.js";
 
 const cleanups: (() => void)[] = [];
 afterEach(() => { for (const fn of cleanups.splice(0)) fn(); });
@@ -19,7 +22,7 @@ function setup() {
   cleanups.push(() => { kernel.close(); store.close(); rmSync(dir, { recursive: true, force: true }); });
   const mirror = new SpinePeerMirror(kernel.writer);
   let now = 1000;
-  const reads = new CoordinationReads({ reader: kernel.reader, mirror, store, db: store.writerDb,
+  const reads = new CoordinationReads({ reader: kernel.reader, mirror, db: store.writerDb,
     peers: () => new Set(["peer"]), approvals: () => [], operator: "operator" }, () => now);
   function get(path: string, last?: string, operator = true) {
     let status = 0, raw = "";
@@ -38,7 +41,7 @@ function setup() {
     store.recordCollaborationRecord({ id, kind: "work_item", createdAt: 10, updatedAt: now++, title: id,
       createdById: "operator", nextMoveOwnerId: "worker", acceptanceState: "none", state: "working", ...extra });
   }
-  return { get, work, store, mirror, reads, writer: kernel.writer, advance: (ms: number) => { now += ms; } };
+  return { get, work, store, mirror, reads, kernel, writer: kernel.writer, advance: (ms: number) => { now += ms; } };
 }
 
 test("joins durable aux work to all flight generations, preserves unlinked asks and reduces the Inbox", () => {
@@ -174,3 +177,152 @@ test("the projection refuses browser, forwarded, remote and restricted principal
     expect(code).toBe(403);
   }
 });
+
+// History is mostly finished work. Reads must cost the same at 500 or 50,000 rows.
+const ROWS = 5_000;
+const OPEN = 25;
+const RUNNING = 10;
+const READY = 2;
+const UNLINKED = 20;
+const QUESTIONS = 5;
+
+function seed({ writer, store }: ReturnType<typeof setup>, ROWS = 5_000) {
+  const commands: SpineCommand[] = [];
+  for (let i = 0; i < ROWS; i++) {
+    commands.push({ op: "conversation.put", idem: "c" + i, record: { id: "c" + i, title: "Chat " + i, kind: "direct",
+      visibility: "private", shareMode: "local", authorityNodeId: "local", createdAt: 10_000 + i * 10 } });
+    commands.push({ op: "member.put", idem: "m" + i, record: { conversationId: "c" + i, actorId: "operator", readSeq: 0, lastReadAt: 0 } });
+    const linked = i >= UNLINKED;
+    commands.push({ op: "invocation.create", idem: "i" + i, record: { id: "i" + i, requesterId: "operator", requesterNodeId: "local",
+      targetActorId: "worker", action: "execute", task: "ask " + i, createdAt: 20_000 + i * 10, conversationId: "c" + i,
+      ...(linked ? { collaborationRecordId: "w" + i } : {}) } });
+    const running = i >= ROWS - RUNNING;
+    // Ready sits on finished work: it must still reach the operator from deep history.
+    const ready = i >= ROWS - OPEN - READY && i < ROWS - OPEN;
+    commands.push({ op: "flight.put", idem: "f" + i, record: { id: "f" + i, generation: 1, requesterId: "operator",
+      targetActorId: "worker", invocationId: "i" + i, state: running ? "running" : "completed",
+      startedAt: 20_000 + i * 10, updatedAt: 20_001 + i * 10, ...(running ? {} : { completedAt: 20_001 + i * 10 }),
+      ...(ready ? { metadata: { ready: { state: "ready", at: 20_001 + i * 10, summary: "Review " + i, nodeId: "local" } } } : {}) } });
+  }
+  for (let i = 0; i < commands.length; i += 500) writer.commitBatch(commands.slice(i, i + 500));
+  const records: CollaborationRecord[] = [];
+  for (let i = 0; i < ROWS; i++) {
+    const open = i >= ROWS - OPEN;
+    records.push({ id: "w" + i, kind: "work_item", title: "Work " + i, createdById: "operator", acceptanceState: "none",
+      nextMoveOwnerId: "worker", conversationId: "c" + i, createdAt: 10, updatedAt: 20_002 + i * 10,
+      state: open ? (i % 2 ? "working" : "waiting") : i % 7 ? "done" : "cancelled" });
+  }
+  for (let i = 0; i < 100 + QUESTIONS; i++) {
+    const open = i < QUESTIONS;
+    records.push({ id: "q" + i, kind: "question", title: "Question " + i, createdById: "worker", acceptanceState: "none",
+      nextMoveOwnerId: "operator", createdAt: 1, updatedAt: 30_000 + i, state: open ? "open" : "answered",
+      metadata: { permissionRequest: { version: "v1", decisions: ["once", "deny"] } } } as CollaborationRecord);
+  }
+  (store.writerDb as unknown as { transaction(fn: () => void): () => void }).transaction(() => {
+    for (const record of records) store.recordCollaborationRecord(record);
+  })();
+}
+
+function timed<T>(fn: () => T): [number, T] {
+  const start = performance.now();
+  const value = fn();
+  return [performance.now() - start, value];
+}
+
+test("every coordination read uses an index, never a table scan", () => {
+  const { kernel, store } = setup();
+  const spine = kernel.writer.db, aux = store.writerDb;
+  const ids = ["a", "b", "c"], m = "?1,?2,?3";
+  // A partial index holds only the rows its predicate admits: reading it whole is bounded by that predicate.
+  const bounded = /USING (COVERING )?INDEX (idx_flight_ready|idx_invocation_unlinked|idx_peer_mirror_work_activity)\b/;
+  const plans: [string, unknown[], typeof spine][] = [
+    [SQL.conversations.page, [2 ** 53, 21], spine], [SQL.conversations.ties, [5], spine],
+    [SQL.conversationsById(m), ids, spine], [SQL.readSeqs(m), ["operator", ...ids], spine],
+    [SQL.messages(m), ids, spine], [SQL.shows(m), ids, spine], [SQL.invocations(m), ids, spine],
+    [SQL.invocationsByWork(m), ids, spine], [SQL.invocationsByMessage(m), ids, spine],
+    [SQL.invocationsRecent.page, [2 ** 53, 21], spine], [SQL.invocationsRecent.ties, [5], spine],
+    [SQL.unlinkedCount, [], spine], [SQL.flightsByInvocation(m), ids, spine], [SQL.flightsActive, [], spine],
+    [SQL.flightsReady, [], spine], [SQL.flightsRecent.page, [2 ** 53, 21], spine], [SQL.flightsRecent.ties, [5], spine],
+    [SQL.deliveries(m), ids, spine], [SQL.attempts(m), ids, aux], [SQL.records(m), ids, aux], [SQL.children(m), ids, aux],
+    [SQL.openWork, [], aux], [SQL.pendingAcceptance, [], aux], [SQL.finishedWork.page, [2 ** 53, 21], aux],
+    [SQL.finishedWork.ties, [5], aux], [SQL.workCount, [], aux], [SQL.openQuestions, ["operator"], aux],
+    [MIRROR_COORDINATION_SQL.conversation.page, [2 ** 53, 21], spine], [MIRROR_COORDINATION_SQL.conversation.ties, [5], spine],
+    [MIRROR_COORDINATION_SQL.work.page, [2 ** 53, 21], spine], [MIRROR_COORDINATION_SQL.work.ties, [5], spine],
+    [MIRROR_COORDINATION_SQL.byId, ["a", "work"], spine], [MIRROR_COORDINATION_SQL.workStates, [], spine],
+  ];
+  for (const [sql, params, db] of plans) {
+    const plan = db.query<{ detail: string }>("EXPLAIN QUERY PLAN " + sql).all(...params as never[]).map(r => r.detail);
+    const scans = plan.filter(detail => /\bSCAN\b/.test(detail) && !bounded.test(detail));
+    expect({ sql, scans }).toEqual({ sql, scans: [] });
+    expect(plan.some(detail => /\bSEARCH\b|USING (COVERING )?INDEX/.test(detail))).toBe(true);
+  }
+});
+
+test("reads stay constant-time at 5,000 rows: head, cold and warm pages, and deep pagination", () => {
+  const ctx = setup();
+  seed(ctx);
+  const { get } = ctx;
+  const paths = ["inbox?limit=20", "chats?limit=20", "work?lens=list&limit=20", "work?lens=map&limit=20", "work?lens=flights&limit=20"];
+  const [head] = timed(() => get("head"));
+  expect(head).toBeLessThan(10);
+  const cold: Record<string, number> = {}, warm: Record<string, number> = {};
+  for (const path of paths) {
+    const [ms, result] = timed(() => get(path));
+    expect(result.status).toBe(200);
+    cold[path] = ms;
+    expect(ms).toBeLessThan(100);
+  }
+  for (const path of paths) {
+    const [ms, result] = timed(() => get(path));
+    expect(result.status).toBe(200);
+    warm[path] = ms;
+    expect(ms).toBeLessThan(5);
+  }
+  console.log(JSON.stringify({ rows: ROWS, headMs: +head.toFixed(2),
+    coldMs: Object.fromEntries(Object.entries(cold).map(([k, v]) => [k, +v.toFixed(2)])),
+    warmMs: Object.fromEntries(Object.entries(warm).map(([k, v]) => [k, +v.toFixed(2)])) }));
+
+  const inbox = get("inbox?limit=20").body;
+  expect(inbox.total).toBe(QUESTIONS + READY);
+  expect(inbox.items.filter((d: { kind: string }) => d.kind === "ready")).toHaveLength(READY);
+  const list = get("work?lens=list&limit=20").body;
+  let working = 0;
+  for (let i = ROWS - OPEN; i < ROWS; i++) working += i % 2;
+  expect(list.counts).toEqual({ yours: READY, working, blocked: OPEN - working, done: ROWS - OPEN - READY + UNLINKED });
+  expect(get("work?lens=flights&limit=20").body.counts).toEqual(list.counts);
+  expect(list.items[0]).toMatchObject({ workId: "w" + (ROWS - 1), state: "working" });
+
+  // `before` walks the whole history in order, with no row twice.
+  for (const [path, total] of [["chats", ROWS], ["work?lens=flights", ROWS], ["work?lens=list", ROWS + UNLINKED]] as const) {
+    const seen = new Set<string>();
+    let last = Infinity, page = get(path + (path.includes("?") ? "&" : "?") + "limit=100").body;
+    for (;;) {
+      for (const row of page.items) {
+        expect(row.updatedAt).toBeLessThanOrEqual(last);
+        last = row.updatedAt;
+        seen.add(row.ref);
+      }
+      if (!page.next) break;
+      page = get(path + (path.includes("?") ? "&" : "?") + "limit=100&before=" + page.next).body;
+    }
+    expect(seen.size).toBe(total);
+  }
+}, 60_000);
+
+test("a cold read reads the same rows at 500 and at 5,000 rows of history", () => {
+  const read = (rows: number) => {
+    const ctx = setup();
+    seed(ctx, rows);
+    const input = { reader: ctx.kernel.reader, mirror: ctx.mirror, db: ctx.store.writerDb,
+      peers: () => new Set(["peer"]), approvals: () => [], operator: "operator" };
+    const surfaces = {
+      inbox: inboxSurface(input, 1000, {}), chats: chatSurface(input, 1000, {}, 21),
+      list: workSurface(input, 1000, { lens: "list" }, 21), map: workSurface(input, 1000, { lens: "map" }, 21),
+      flights: workSurface(input, 1000, { lens: "flights" }, 21),
+    };
+    return Object.fromEntries(Object.entries(surfaces).map(([name, s]) => [name, s.lazy.ensure(21).model.src.rows]));
+  };
+  const small = read(500), large = read(ROWS);
+  console.log(JSON.stringify({ rowsRead: { 500: small, [ROWS]: large } }));
+  expect(large).toEqual(small);
+}, 60_000);

@@ -1261,7 +1261,7 @@ function durableSignalFromRow(row: DurableSignalRow): DurableSignal {
   };
 }
 
-interface CollaborationRecordRow {
+export interface CollaborationRecordRow {
   id: string;
   kind: CollaborationRecord["kind"];
   state: string;
@@ -1535,7 +1535,7 @@ function collaborationEventFromRow(row: CollaborationEventRow): CollaborationEve
   }) as CollaborationEvent;
 }
 
-function buildCollaborationRecord(row: CollaborationRecordRow): CollaborationRecord {
+export function buildCollaborationRecord(row: CollaborationRecordRow): CollaborationRecord {
   const detail = parseJson<Record<string, unknown>>(row.detail_json, {});
   const base = {
     id: row.id,
