@@ -14,7 +14,7 @@ import { guestGrantStatus } from "./guest-access.js";
 import type { MeshBindState } from "./mesh-bind-controller.js";
 import { meshEnrollmentAttention } from "./broker-operator-attention-service.js";
 import { applyPrincipalPolicy, computerPolicyPreview, principalPolicyChange, principalPolicyPreview, hubChange, hubObject, notificationPatch, OperatorHubStore } from "./operator-hub.js";
-import { flightFriction, applyComputerPolicyChange, evaluateComputerPolicy, evaluatePrincipalAccess, normalizeComputerPolicyAgent, parseComputerPolicyCapability, parseComputerPolicyChange, parsePrincipalAccessTarget, parsePolicyPrincipal, projectFlightRecord, type FlightState, type HubChange, type HubProposal } from "@openscout/protocol";
+import { flightFriction, applyComputerPolicyChange, evaluateComputerPolicy, evaluatePrincipalAccess, normalizeComputerPolicyAgent, parseComputerPolicyCapability, parseComputerPolicyChange, parsePrincipalAccessTarget, parsePolicyPrincipal, projectFlightRecord, type FlightState, type HubChange, type HubProposal, type ScoutAttribution } from "@openscout/protocol";
 import { TRUSTED_PEER_PQ_KEY_METADATA, trustedPeerPqSigningKey } from "./mesh-peer-auth.js";
 import { postQuantumStatusWithPairing } from "./post-quantum-refusal-log.js";
 import { onLifecycle, lifecycleTail, lifecycleErrors } from "./lifecycle/index.js";
@@ -467,7 +467,7 @@ export type BrokerHttpRouterDeps = {
   readFlight?: (id: string) => Promise<FlightRecord | undefined>;
   cancelFlight?: (
     id: string,
-    options: { reason?: string; force?: boolean; invocationId?: string; allowRemoteForward: boolean },
+    options: { reason?: string; force?: boolean; invocationId?: string; attribution?: ScoutAttribution; allowRemoteForward: boolean },
   ) => Promise<
     | {
         ok: true;
@@ -508,7 +508,7 @@ export type BrokerHttpRouterDeps = {
   >;
   interruptSession?: (
     id: string,
-    options: { force?: boolean; reason?: string; host?: string; allowRemoteForward: boolean },
+    options: { force?: boolean; reason?: string; host?: string; attribution?: ScoutAttribution; allowRemoteForward: boolean },
   ) => Promise<
     | {
         ok: true;
@@ -2718,6 +2718,20 @@ export function createBrokerHttpRouter(
   const sessionQueueDrainMatch = method === "POST" ? url.pathname.match(/^\/v1\/sessions\/([^/]+)\/queue-followup\/drain$/) : null;
   const sessionQueueDeleteMatch = method === "DELETE" ? url.pathname.match(/^\/v1\/sessions\/([^/]+)\/queue-followup\/([^/]+)$/) : null;
   if (sessionQueueGetMatch || sessionQueuePostMatch || sessionQueueDrainMatch || sessionQueueDeleteMatch) {
+    const denyQueueMutation = (): boolean => {
+      if (denyRemoteMutation()) return true;
+      const ctx = request.transportContext;
+      if (ctx?.guest || ctx?.scoped || ctx?.peer || access.restricted()) {
+        json(response, 403, { error: "forbidden" });
+        return true;
+      }
+      if (forwardedNodeId) {
+        json(response, 403, { error: "followup_queue_local_only" });
+        return true;
+      }
+      return false;
+    };
+    if (!sessionQueueGetMatch && denyQueueMutation()) return;
     if (!deps.followupQueueService) { json(response, 503, { error: "followup_queue_unavailable" }); return; }
     const sessionId = decodeURIComponent((sessionQueueGetMatch ?? sessionQueuePostMatch ?? sessionQueueDrainMatch ?? sessionQueueDeleteMatch)![1]!);
     try {
@@ -2731,8 +2745,6 @@ export function createBrokerHttpRouter(
         return;
       }
       if (sessionQueueDeleteMatch) {
-        if (denyRemoteMutation()) return;
-        if (forwardedNodeId) { json(response, 403, { error: "followup_queue_local_only" }); return; }
         const itemId = decodeURIComponent(sessionQueueDeleteMatch[2]!);
         const cancelled = deps.followupQueueService.cancel(sessionId, itemId, "operator_cancelled");
         if (!cancelled) {
@@ -2743,8 +2755,6 @@ export function createBrokerHttpRouter(
         return;
       }
       if (sessionQueueDrainMatch) {
-        if (denyRemoteMutation()) return;
-        if (forwardedNodeId) { json(response, 403, { error: "followup_queue_local_only" }); return; }
         if (!deps.drainSessionFollowupQueue) {
           json(response, 503, { error: "followup_dispatch_unavailable", message: "Follow-up dispatcher is unavailable on this runtime." });
           return;
@@ -2754,15 +2764,24 @@ export function createBrokerHttpRouter(
         return;
       }
       if (sessionQueuePostMatch) {
-        if (denyRemoteMutation()) return;
-        if (forwardedNodeId) { json(response, 403, { error: "followup_queue_local_only" }); return; }
         const input = await readRequestBody<Record<string, any>>(request, { maxBytes: 128 * 1024 });
+        const isOperator = brokerAttributionRequiresOperator(request.transportContext);
+        const requestedActorId = typeof input.actorId === "string" ? input.actorId.trim() : "";
+        const personActorIds = brokerPersonActorIds(currentAttributionSnapshot());
+        const claimsPersonActor = requestedActorId === "operator"
+          || requestedActorId === operatorActorId
+          || personActorIds.has(requestedActorId);
+        if (!isOperator && (claimsPersonActor || !requestedActorId)) {
+          json(response, 403, { error: "forbidden", message: "Verified local operator credentials are required to queue follow-ups as the operator." });
+          return;
+        }
+        const actorId = isOperator ? (requestedActorId || operatorActorId) : requestedActorId;
         const result = deps.followupQueueService.enqueue({
           sessionId,
           hostNodeId: typeof input.hostNodeId === "string" ? input.hostNodeId : nodeId,
           requestId: typeof input.requestId === "string" ? input.requestId : "",
           body: typeof input.body === "string" ? input.body : "",
-          actorId: typeof input.actorId === "string" ? input.actorId : operatorActorId,
+          actorId,
           shareId: typeof input.shareId === "string" ? input.shareId : undefined,
         });
         let drainOutcome: import("./presence-fleet/followup-queue.js").DispatchFollowupResult | undefined;
@@ -5752,11 +5771,27 @@ export function createBrokerHttpRouter(
     return;
   }
 
+  const steerAttribution = (mesh: boolean): SteerOptions["attribution"] | undefined => {
+    if (!mayUseControlRoute(mesh) || access.restricted()) return;
+    const context = request.transportContext;
+    if (mesh) {
+      if (!context?.peer?.keyId) return;
+      return brokerAttributionFor({ context, unverifiedPeer: true });
+    }
+    if (!brokerAttributionRequiresOperator(context)) return;
+    return { actorId: operatorActorId, rootActorId: operatorActorId, source: "local-admin" };
+  };
+
   const flightCancelMatch = method === "POST" ? url.pathname.match(/^\/v1\/flights\/([^/]+)\/cancel$/) : null;
   const meshFlightCancelMatch = method === "POST" ? url.pathname.match(/^\/v1\/mesh\/flights\/([^/]+)\/cancel$/) : null;
   const activeFlightCancelMatch = flightCancelMatch ?? meshFlightCancelMatch;
   if (activeFlightCancelMatch) {
     try {
+      const attribution = steerAttribution(Boolean(meshFlightCancelMatch));
+      if (!attribution) {
+        json(response, 403, { ok: false, flightId: activeFlightCancelMatch[1] ?? "", code: "forbidden" });
+        return;
+      }
       const id = decodeURIComponent(activeFlightCancelMatch[1]!);
       if (!id || id.length > 1024) throw new TypeError("invalid flight id");
       if (!deps.cancelFlight) {
@@ -5776,6 +5811,7 @@ export function createBrokerHttpRouter(
         ...(reason ? { reason } : {}),
         ...(force ? { force } : {}),
         ...(invocationId ? { invocationId } : {}),
+        attribution,
         allowRemoteForward: Boolean(flightCancelMatch),
       });
       const status = result.ok ? 200 : result.code === "not_found" ? 404 : result.code === "remote_unreachable" ? 502 : 409;
@@ -5791,16 +5827,6 @@ export function createBrokerHttpRouter(
     return;
   }
 
-  const steerAttribution = (mesh: boolean): SteerOptions["attribution"] | undefined => {
-    if (!mayUseControlRoute(mesh) || access.restricted()) return;
-    const context = request.transportContext;
-    if (mesh) {
-      if (!context?.peer?.keyId) return;
-      return brokerAttributionFor({ context, unverifiedPeer: true });
-    }
-    if (!brokerAttributionRequiresOperator(context)) return;
-    return { actorId: operatorActorId, rootActorId: operatorActorId, source: "local-admin" };
-  };
   const flightSteerMatch = method === "POST" ? url.pathname.match(/^\/v1\/flights\/([^/]+)\/steer$/) : null;
   const meshFlightSteerMatch = method === "POST" ? url.pathname.match(/^\/v1\/mesh\/flights\/([^/]+)\/steer$/) : null;
   const activeFlightSteerMatch = flightSteerMatch ?? meshFlightSteerMatch;
@@ -5879,6 +5905,11 @@ export function createBrokerHttpRouter(
   const activeSessionInterruptMatch = sessionInterruptMatch ?? meshSessionInterruptMatch;
   if (activeSessionInterruptMatch) {
     try {
+      const attribution = steerAttribution(Boolean(meshSessionInterruptMatch));
+      if (!attribution) {
+        json(response, 403, { ok: false, interrupted: false, sessionId: activeSessionInterruptMatch[1] ?? "", code: "forbidden" });
+        return;
+      }
       const id = decodeURIComponent(activeSessionInterruptMatch[1]!);
       if (!id || id.length > 1024) throw new TypeError("invalid session id");
       if (!deps.interruptSession) {
@@ -5904,6 +5935,7 @@ export function createBrokerHttpRouter(
         ...(force ? { force } : {}),
         ...(reason ? { reason } : {}),
         ...(host ? { host } : {}),
+        attribution,
         allowRemoteForward: Boolean(sessionInterruptMatch),
       });
       const status = result.ok

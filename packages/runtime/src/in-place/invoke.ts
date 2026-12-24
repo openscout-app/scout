@@ -192,6 +192,7 @@ export async function invokeSessionInPlace(
   let unknownSince: number | null = null;
   let unverifiedSince: number | null = null;
   let notOpenReadings = 0;
+  let seenLive = false;
   // A reading that could not establish where the session is open. It is
   // looked at again for a short while; it is never a reason to resume it.
   const unverified = (summary: string, message: string): void => {
@@ -258,12 +259,16 @@ export async function invokeSessionInPlace(
         );
       }
       notOpenReadings += 1;
-      if (harness === "claude" && notOpenReadings < NOT_OPEN_READINGS) {
+      // Claude always requires 2 readings (no second-writer lock). A Codex
+      // session already observed live during this hold also requires 2 clean
+      // readings so one transient probe glitch cannot flip it to handOff.
+      if ((harness === "claude" || seenLive) && notOpenReadings < NOT_OPEN_READINGS) {
         await sleep(NOT_OPEN_CONFIRM_MS);
         continue;
       }
       return handOff();
     }
+    seenLive = true;
     notOpenReadings = 0;
     if (probe.activity !== "idle") unverifiedSince = null;
     place = { via: probe.via, location: probe.location };
@@ -343,10 +348,15 @@ export async function invokeSessionInPlace(
       const nothingSent = delivery.code === "scout_app_unavailable"
         || delivery.code === "scout_app_accessibility"
         || (delivery.code === "in_place_failed" && delivery.nothingSent === true);
-      // The app that holds this thread cannot be typed into right now. Codex
-      // keeps the thread locked, so the caller's own path parks the ask until
-      // the app lets go.
-      if (nothingSent && harness === "codex") return handOff();
+      // The app that holds this thread cannot be typed into right now. Preserve
+      // the actual delivery failure reason before parking on Codex's lock so
+      // callers see why desktop submission could not run instead of only
+      // "open in another app".
+      if (nothingSent && harness === "codex") {
+        const detail = "detail" in delivery ? delivery.detail : delivery.code;
+        await progress(`Could not deliver into ${place.location} (${delivery.code}: ${detail}). Waiting for thread release.`);
+        return handOff();
+      }
       if (delivery.code === "in_place_failed" || delivery.code === "draft_unsupported" || nothingSent) {
         const detail = "detail" in delivery ? delivery.detail : delivery.code;
         throw blocked(

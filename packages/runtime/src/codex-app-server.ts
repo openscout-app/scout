@@ -1233,8 +1233,8 @@ export async function steerCodexAppServerAgent(options: SteerOptions): Promise<v
   await steerCodexAppServerLocalAgent(await withPreparedManagedCodexEnvironment(options));
 }
 
-export async function interruptCodexAppServerAgent(options: InterruptOptions): Promise<void> {
-  await interruptCodexAppServerLocalAgent(await withPreparedManagedCodexEnvironment(options));
+export async function interruptCodexAppServerAgent(options: InterruptOptions): Promise<boolean> {
+  return interruptCodexAppServerLocalAgent(await withPreparedManagedCodexEnvironment(options));
 }
 
 export function isCodexAppServerAgentAlive(options: SessionRequestOptions): boolean {

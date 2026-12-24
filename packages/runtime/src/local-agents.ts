@@ -7026,7 +7026,11 @@ async function invokeFlatSessionInPlace(
       return null;
     }
   }
-  if (invocation.requesterId === agentRuntimeId) {
+  const requesterOwnSessionIds = [
+    invocation.metadata?.requesterSessionId,
+    invocation.metadata?.replyToSessionId,
+  ].filter((value): value is string => typeof value === "string" && value.trim().length > 0).map((value) => value.trim());
+  if (invocation.requesterId === agentRuntimeId || requesterOwnSessionIds.includes(session.sessionId)) {
     throw new DeliveryBlockedError({
       stage: "in_place_self",
       summary: "the ask names the session that sent it.",
@@ -7050,8 +7054,8 @@ async function invokeFlatSessionInPlace(
     holdMs: inPlaceBudgetMs("OPENSCOUT_IN_PLACE_HOLD_MS", IN_PLACE_HOLD_MS),
     replyWaitMs: inPlaceBudgetMs("OPENSCOUT_IN_PLACE_REPLY_WAIT_MS", IN_PLACE_REPLY_WAIT_MS),
   }, {
-    probe: (input) => probeInPlace(input),
-    deliver: (input) => deliverInPlace(input),
+    probe: (input) => probeInPlace(input, { ownSessionIds: requesterOwnSessionIds }),
+    deliver: (input) => deliverInPlace(input, { ownSessionIds: requesterOwnSessionIds }),
     openReplyReader: openSessionReplyReader,
     // The ask is typed where a person has the session open. A copy Scout runs
     // on the same session says nothing about a turn in their pane.

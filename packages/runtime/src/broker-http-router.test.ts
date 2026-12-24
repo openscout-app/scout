@@ -5036,3 +5036,76 @@ test("harness login requires direct local or control access and forwards only on
   expect((await requestRouter(h, "POST", "/v1/harnesses/login/start", { body, transportContext: local })).response.status).toBe(200);
   expect(calls).toEqual([["worker", path, { harness: "codex", force: true }]]);
 });
+
+test("Phase 0: cancel, interrupt, and queue-followup reject unauthenticated, restricted, and person-spoofing callers", async () => {
+  const queued: Array<{ sessionId: string; body: string; actorId?: string }> = [];
+  const h = createHarness({
+    cancelFlight: async (flightId) => ({ ok: true, flightId, state: "cancelled", interrupted: true }),
+    interruptSession: async (sessionId) => ({ ok: true, interrupted: true, sessionId, nodeId: "node-1", method: null, transport: null }),
+    followupQueueService: {
+      list: () => [],
+      cancel: () => null,
+      enqueue: (input) => {
+        queued.push({ sessionId: input.sessionId, body: input.body, actorId: input.actorId });
+        return {
+          replayed: false,
+          item: {
+            id: "fu-1",
+            sessionId: input.sessionId,
+            hostNodeId: input.hostNodeId,
+            requestId: input.requestId || "req-1",
+            body: input.body,
+            actorId: input.actorId,
+            createdAt: Date.now(),
+            status: "queued",
+          },
+        };
+      },
+    } as unknown as Parameters<typeof createHarness>[0]["followupQueueService"],
+  });
+
+  // Anonymous loopback and observe-tier mesh peers are rejected on cancel & interrupt.
+  for (const path of ["/v1/flights/flt-1/cancel", "/v1/sessions/sess-1/interrupt"]) {
+    expect((await requestRouter(h, "POST", path, { body: {}, transportContext: { transport: "loopback" } })).response.status).toBe(403);
+    expect((await requestRouter(h, "POST", path, { body: {}, transportContext: verifiedOperator })).response.status).toBe(200);
+  }
+  for (const path of ["/v1/mesh/flights/flt-1/cancel", "/v1/mesh/sessions/sess-1/interrupt"]) {
+    expect((await requestRouter(h, "POST", path, {
+      body: {},
+      transportContext: { transport: "remote", peer: { keyId: "k", tier: "observe" } },
+    })).response.status).toBe(403);
+    expect((await requestRouter(h, "POST", path, {
+      body: {},
+      transportContext: { transport: "remote", peer: { keyId: "k", tier: "control" } },
+    })).response.status).toBe(200);
+  }
+
+  // Restricted principals (guest / scoped) cannot queue followups.
+  for (const transportContext of [
+    { transport: "remote" as const, guest: true },
+    { transport: "loopback" as const, scoped: true },
+  ]) {
+    expect((await requestRouter(h, "POST", "/v1/sessions/sess-1/queue-followup", {
+      body: { body: "sneak in", actorId: "agent-a" },
+      transportContext,
+    })).response.status).toBe(403);
+  }
+
+  // Non-operator loopback cannot spoof "operator" on queue-followup, while verified operator can.
+  expect((await requestRouter(h, "POST", "/v1/sessions/sess-1/queue-followup", {
+    body: { body: "pretend operator", actorId: "operator" },
+    transportContext: { transport: "loopback" },
+  })).response.status).toBe(403);
+  expect((await requestRouter(h, "POST", "/v1/sessions/sess-1/queue-followup", {
+    body: { body: "real operator", actorId: "operator" },
+    transportContext: verifiedOperator,
+  })).response.status).toBe(200);
+  expect((await requestRouter(h, "POST", "/v1/sessions/sess-1/queue-followup", {
+    body: { body: "agent followup", actorId: "worker-1" },
+    transportContext: { transport: "loopback" },
+  })).response.status).toBe(200);
+  expect(queued).toEqual([
+    { sessionId: "sess-1", body: "real operator", actorId: "operator" },
+    { sessionId: "sess-1", body: "agent followup", actorId: "worker-1" },
+  ]);
+});

@@ -17,7 +17,9 @@ import { callComputerAgent, type ComputerAgentCall } from "./computer-use/index.
 import { SUPPORTED_LOCAL_AGENT_HARNESS_IDS } from "./harness-adapter/catalog-descriptors.js";
 import type { AcpAdapterType } from "./harness-adapter/runtime-descriptors.js";
 import { inPlaceReceipt, sameOwner, surfaceReceipt, type SessionSurfaceKind } from "./in-place/ladder.js";
-import { deliverInPlace, probeInPlace } from "./in-place/deliver.js";
+import { deliverInPlace, probeInPlace, readTmuxComposerDraft } from "./in-place/deliver.js";
+import { CODEX_APP_BUNDLE_ID } from "./in-place/computer-agent-composer.js";
+import { CLAUDE_APP_BUNDLE_ID } from "./in-place/claude-desktop.js";
 import { canResumeOneOffTmuxWorker } from "./broker-cardless-session-reaper.js";
 import { inPlaceSessionForEndpoint } from "./in-place/invoke.js";
 import {
@@ -181,7 +183,7 @@ export type BrokerTurnActuatorDeps = {
   tracker?: ActiveTurnTracker;
   readRegistry?: () => Promise<Record<string, LocalAgentRecord>>;
   isCodexAlive?: typeof isCodexAppServerAgentAlive;
-  interruptCodex?: typeof interruptCodexAppServerAgent;
+  interruptCodex?: (options: Parameters<typeof interruptCodexAppServerAgent>[0]) => Promise<boolean | void>;
   steerCodex?: typeof steerCodexAppServerAgent;
   isClaudeAlive?: typeof isClaudeStreamJsonAgentAlive;
   interruptClaude?: typeof interruptClaudeStreamJsonAgent;
@@ -190,6 +192,7 @@ export type BrokerTurnActuatorDeps = {
   interruptPiRpc?: typeof interruptPiRpcAgent;
   sendTmuxCtrlC?: (sessionTarget: string) => Promise<boolean>;
   sendTmuxSteer?: (sessionTarget: string, prompt: string) => Promise<void>;
+  readTmuxComposerDraft?: (sessionTarget: string) => Promise<string | null | undefined>;
   /** Return a stable identity for a verified live agent child, or null to deny. */
   verifyProcess?: (pid: number, endpoint: AgentEndpoint) => Promise<string | null>;
   signalProcess?: (pid: number, signal: NodeJS.Signals | 0) => void;
@@ -385,12 +388,12 @@ async function defaultSleep(ms: number): Promise<void> {
 async function actuateObserved(
   endpoint: AgentEndpoint,
   deps: BrokerTurnActuatorDeps,
-  options: SteerEndpointTurnOptions,
+  options: InterruptEndpointTurnOptions | SteerEndpointTurnOptions,
   prompt?: string,
 ): Promise<TurnActuationResult | null> {
   const resumable = canResumeOneOffTmuxWorker(endpoint);
   if (!resumable && !isInPlaceEndpoint(endpoint)) return null;
-  const target = inPlaceSessionForEndpoint(resumable
+  const target = inPlaceSessionForEndpoint(resumable || endpoint.metadata?.inPlace === true
     ? { ...endpoint, metadata: { ...endpoint.metadata, flatDispatch: true } } : endpoint);
   if (endpoint.transport === "tmux" && await (deps.isManagedAlive ?? isLocalAgentEndpointAliveAsync)(endpoint)) return null;
   const probe = target ? await (deps.probeSession ?? probeInPlace)(
@@ -414,8 +417,20 @@ async function actuateObserved(
   try {
     if (live?.via === "tmux" && live.tmuxTarget) {
       if (prompt !== undefined) {
+        if (live.activity === "composing") {
+          return fail("user_draft_present", "The tmux composer holds unsent text. Nothing was typed.");
+        }
+        if (deps.readTmuxComposerDraft || !deps.sendTmuxSteer) {
+          const draft = await (deps.readTmuxComposerDraft ?? readTmuxComposerDraft)(live.tmuxTarget).catch(() => undefined);
+          if (draft) {
+            return fail("user_draft_present", "The tmux composer holds unsent text. Nothing was typed.");
+          }
+        }
         await (deps.sendTmuxSteer ?? sendTmuxPrompt)(live.tmuxTarget, prompt);
         return success("tmux:send_keys");
+      }
+      if (live.activity === "idle" && !("force" in options && options.force)) {
+        return fail("no_active_turn", "The tmux session is idle; refusing to send Ctrl-C to avoid exiting it.");
       }
       return await (deps.sendTmuxCtrlC ?? defaultSendTmuxCtrlC)(live.tmuxTarget)
         ? success("tmux:ctrl_c") : fail("interrupt_failed");
@@ -426,13 +441,22 @@ async function actuateObserved(
     if (custom) return custom.ok ? success(method, custom.detail) : fail(custom.reason ?? "no_live_surface", custom.detail);
     if (!target || !live) return fail("no_live_surface", "No verified live surface for this session.");
     if (prompt === undefined) {
-      if (surface !== "gui") return fail("interrupt_unsupported", "This session surface cannot accept Escape.");
+      if (surface !== "gui") return fail("interrupt_unsupported", "This session surface cannot accept a GUI interrupt.");
+      if (live.activity === "blocked") {
+        return fail("session_blocked", "The session is waiting on a permission prompt or question; refusing GUI interrupt.");
+      }
       const call = deps.computerAgentCall ?? callComputerAgent;
-      const reply = await call("key.press", { key: "escape", surface: live.location });
+      const bundleId = target.harness === "codex" ? CODEX_APP_BUNDLE_ID : CLAUDE_APP_BUNDLE_ID;
+      const reply = await call("composer.interrupt", {
+        bundleId,
+        sessionId: target.sessionId,
+        harness: target.harness,
+        surface: live.location,
+      });
       return reply.ok ? success(method) : fail("interrupt_failed", reply.error);
     }
     const delivered = await deliverInPlace({
-      ...target, body: prompt, requireExactHarness: true,
+      ...target, body: prompt, requireExactHarness: true, mode: "steer",
       beforeKeystroke(at) {
         if (conflict() || !sameOwner(live, at)) {
           throw new Error("Session owner changed before steering.");
@@ -521,7 +545,8 @@ export async function interruptEndpointTurn(
       if (tracker?.hasConflict(endpoint, options)) return conflictResult();
       try {
         if (!isCodexAlive(candidate)) continue;
-        await interruptCodex(candidate);
+        const interrupted = await interruptCodex(candidate);
+        if (interrupted === false) continue;
         return {
           ok: true,
           acted: true,

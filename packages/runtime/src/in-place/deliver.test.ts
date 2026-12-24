@@ -852,3 +852,9 @@ describe("a Claude session the desktop app runs", () => {
     }))).toEqual({ live: false, code: "not_live", held: true });
   });
 });
+
+test("Phase 0: probeInPlace returns session_runtime_unobserved when Codex app lock probe throws", async () => {
+  expect(await probeInPlace({ sessionId: SESSION, harness: "codex" }, noHosts({
+    codexHeldByApp: async () => { throw new Error("lsof timed out"); },
+  }))).toEqual({ live: false, code: "session_runtime_unobserved" });
+});

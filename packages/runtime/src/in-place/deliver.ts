@@ -406,7 +406,12 @@ export async function probeInPlace(
   }
 
   if (harness === "codex") {
-    const held = await (deps.codexHeldByApp ?? codexThreadHeldByChatGPTApp)(sessionId).catch(() => false);
+    let held: boolean;
+    try {
+      held = await (deps.codexHeldByApp ?? codexThreadHeldByChatGPTApp)(sessionId);
+    } catch {
+      return { live: false, code: "session_runtime_unobserved" };
+    }
     if (held) return { live: true, via: "scout-app", location: "the ChatGPT app’s Codex", activity: await activity() };
   } else if (order.includes("terminal")) {
     const terminal = await probeInPlaceHost("terminal", sessionId, candidates, deps, activity);
@@ -759,7 +764,7 @@ export async function deliverInPlace(
     harness?: string | null;
     body: string;
     requireExactHarness?: boolean;
-    mode?: "submit" | "draft";
+    mode?: "submit" | "steer" | "draft";
     /** An explicit Codex submit may open a stopped thread in the desktop app. */
     openAppIfNeeded?: boolean;
     beforeKeystroke?: BeforeKeystroke;
@@ -1086,7 +1091,7 @@ async function tmuxDraft(target: string, deps: InPlaceReadDeps): Promise<string 
   return await (deps.tmuxComposerDraft ?? readTmuxComposerDraft)(target).catch(() => undefined);
 }
 
-async function readTmuxComposerDraft(target: string): Promise<string | null | undefined> {
+export async function readTmuxComposerDraft(target: string): Promise<string | null | undefined> {
   return tmuxPaneTailComposerState(await captureTmuxComposerTail(target));
 }
 
@@ -1161,9 +1166,10 @@ export async function codexThreadLockHolders(sessionId: string): Promise<Array<{
   }
 
   // Scope lsof to Codex/ChatGPT processes: scanning every open descriptor on macOS takes ~2s per call.
+  // Electron/Chromium renderer command lines easily exceed 512 KiB in aggregate, so budget 4 MiB.
   let candidates: Map<number, string> | null = null;
   try {
-    const { stdout } = await execSystemFile("ps", ["-Ao", "pid=,command="], { timeoutMs: 2_000, maxStdoutBytes: 512 * 1024 });
+    const { stdout } = await execSystemFile("ps", ["-Ao", "pid=,command="], { timeoutMs: 4_000, maxStdoutBytes: 4 * 1024 * 1024 });
     candidates = parseCodexLockCandidates(stdout);
     if (candidates.size === 0) return [];
   } catch {
@@ -1190,17 +1196,21 @@ export async function codexThreadLockHolders(sessionId: string): Promise<Array<{
       holders.push({ pid, command: knownCommand });
       continue;
     }
-    const { stdout } = await execSystemFile("ps", ["-p", pidStr, "-o", "command="], { timeoutMs: 2_000, maxStdoutBytes: 8 * 1024 })
-      .catch(() => ({ stdout: "" }));
-    holders.push({ pid, command: stdout });
+    const { stdout } = await execSystemFile("ps", ["-p", pidStr, "-o", "command="], { timeoutMs: 2_000, maxStdoutBytes: 16 * 1024 });
+    const command = stdout.trim();
+    if (!command) {
+      throw new Error(`Could not observe command line for Codex lock holder pid ${pidStr}.`);
+    }
+    holders.push({ pid, command });
   }
   return holders;
 }
 
 /** A Scout-owned writer belongs to normal broker delivery. Classify each
  * holder separately so a different process can still own a visible surface. */
-export function codexLockHost(sessionId: string, holder: { pid: number; command: string }): "scout" | "desktop" | "terminal" {
+export function codexLockHost(sessionId: string, holder: { pid: number; command: string }): "scout" | "desktop" | "terminal" | "unknown" {
   if (ownsCodexThreadProcess(sessionId, holder.pid)) return "scout";
+  if (!holder.command.trim()) return "unknown";
   return CODEX_DESKTOP_PROCESS.test(holder.command) ? "desktop" : "terminal";
 }
 

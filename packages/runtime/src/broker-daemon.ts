@@ -1,5 +1,6 @@
 // Must stay the first import: materializes OPENSCOUT_INSTANCE before any module reads paths/ports.
 import { openScoutCheckoutInstanceDefault, openScoutInstanceBootstrap } from "./instance-checkout-bootstrap.js";
+import type { ScoutAttribution } from "@openscout/protocol";
 import { createSteerRecorder, forwardedSteerReceipt, SqliteSteerIdempotencyStore, type SteerOptions, type SteerReceipt, type SteerResult } from "./broker-steer.js";
 import { LineageProjectionService } from "./lineage/index.js";
 import { createHarnessLoginManager } from "./broker-harness-login.js";
@@ -1212,13 +1213,22 @@ function recordFlightInterruptReceipt(flightId: string, receipt: TurnActuationRe
   }
 }
 
-function brokerTurnActuatorDeps(): Required<Pick<BrokerTurnActuatorDeps, "tracker" | "isUiFallbackAllowed">> {
+function brokerTurnActuatorDeps(
+  attribution?: ScoutAttribution,
+): Required<Pick<BrokerTurnActuatorDeps, "tracker" | "isUiFallbackAllowed">> {
   return {
     tracker: activeTurnTracker,
     isUiFallbackAllowed: () => {
+      // Never allow remote mesh peers, scoped shares, turn-restricted callers,
+      // or unattributed callers to actuate the local live desktop.
+      if (!attribution) return false;
+      if (attribution.peerKeyId || attribution.rootPeerKeyId) return false;
+      if (attribution.source === "scoped" || attribution.source === "turn") return false;
+      const localVerified = attribution.source === "local-admin";
+      if (!localVerified) return false;
       try {
         return operatorHub.evaluateComputer(
-          { agent: "scout", local: true, identityVerified: true },
+          { agent: attribution.actorId || "scout", local: true, identityVerified: true },
           "live_desktop",
         ).effect === "allow";
       } catch {
@@ -2813,7 +2823,7 @@ function resolveLocalEndpointForFlight(
 async function interruptFlightSessionDetailed(
   invocation: InvocationRequest,
   flight: FlightRecord,
-  options: { force?: boolean; reason?: string } = {},
+  options: { force?: boolean; reason?: string; attribution?: ScoutAttribution } = {},
 ): Promise<TurnActuationResult> {
   const endpoint = resolveLocalEndpointForFlight(invocation, flight);
   const hasTrackedController = activeTurnTracker.hasActive({
@@ -2871,7 +2881,7 @@ async function interruptFlightSessionDetailed(
       ...(options.force ? { force: true } : {}),
       ...(options.reason ? { reason: options.reason } : {}),
     },
-    brokerTurnActuatorDeps(),
+    brokerTurnActuatorDeps(options.attribution),
   );
   recordFlightInterruptReceipt(flight.id, result);
   return result;
@@ -2880,7 +2890,7 @@ async function interruptFlightSessionDetailed(
 async function interruptFlightSession(
   invocation: InvocationRequest,
   flight: FlightRecord,
-  options: { force?: boolean; reason?: string } = {},
+  options: { force?: boolean; reason?: string; attribution?: ScoutAttribution } = {},
 ): Promise<boolean> {
   const result = await interruptFlightSessionDetailed(invocation, flight, options);
   return result.ok && result.acted;
@@ -3022,7 +3032,7 @@ async function drainSessionFollowupQueue(
           attribution: {
             actorId: item.actorId,
             rootActorId: item.actorId,
-            source: item.shareId ? "scoped" : "local-admin",
+            source: item.shareId ? "scoped" : item.actorId === operatorActorId ? "local-admin" : "unverified",
             ...(item.shareId ? { via: { shareId: item.shareId } } : {}),
           },
           allowRemoteForward: true,
@@ -3030,6 +3040,22 @@ async function drainSessionFollowupQueue(
         });
         if (steered.ok && steered.steered) {
           return { ok: true, detail: steered.detail ?? "Steered active session.", receipt: steered };
+        }
+        // Only fall through to next-turn delivery after a proven no-write
+        // refusal. Uncertain or failed writes must never be replayed onto
+        // another surface.
+        const provenNoWrite = !("uncertain" in steered && steered.uncertain === true) && (
+          steered.code === "no_active_turn"
+          || steered.code === "steer_unsupported"
+          || steered.code === "not_found"
+          || steered.code === "no_live_surface"
+        );
+        if (!provenNoWrite) {
+          return {
+            ok: false,
+            detail: steered.detail ?? `Steer did not confirm no-write (${steered.code}); refusing duplicate fallback.`,
+            receipt: steered,
+          };
         }
         const conversation = runtime.conversation(item.sessionId);
         if (conversation) {
@@ -5942,7 +5968,7 @@ const cancelWorkPlanFlight = createDaemonWorkFlightCanceller({
 
 async function cancelBrokerFlight(
   id: string,
-  options: { reason?: string; force?: boolean; invocationId?: string; allowRemoteForward: boolean },
+  options: { reason?: string; force?: boolean; invocationId?: string; attribution?: ScoutAttribution; allowRemoteForward: boolean },
 ): Promise<
   | {
       ok: true;
@@ -5996,7 +6022,10 @@ async function cancelBrokerFlight(
 
   lastFlightInterruptReceipts.delete(flight.id);
   const reason = options.reason ?? "Cancelled by operator.";
-  const confirmed = await cancelWorkPlanFlight(flight.id, reason, { ...(options.force ? { force: true } : {}) }).catch(() => false);
+  const confirmed = await cancelWorkPlanFlight(flight.id, reason, {
+    ...(options.force ? { force: true } : {}),
+    ...(options.attribution ? { attribution: options.attribution } : {}),
+  }).catch(() => false);
   const latest = journal.getCurrentFlightForInvocation(flight.invocationId)
     ?? journal.getFlight(flight.id)
     ?? flight;
@@ -6230,7 +6259,7 @@ async function steerBrokerFlight(
     endpoint,
     prompt,
     { flightId: flight.id, invocationId: flight.invocationId },
-    brokerTurnActuatorDeps(),
+    brokerTurnActuatorDeps("attribution" in options ? options.attribution : undefined),
   );
   const steered: SteerResult = "taskFollowup" in options ? await actuate() : await recordSteer({
     target: "flight", sessionId: endpoint.sessionId ?? endpoint.id, flight,
@@ -6368,7 +6397,7 @@ function findActiveFlightForLocalEndpoint(endpoint: AgentEndpoint, matchSession 
 
 async function interruptBrokerSession(
   id: string,
-  options: { force?: boolean; reason?: string; host?: string; allowRemoteForward: boolean },
+  options: { force?: boolean; reason?: string; host?: string; attribution?: ScoutAttribution; allowRemoteForward: boolean },
 ): Promise<
   | {
       ok: true;
@@ -6484,13 +6513,14 @@ async function interruptBrokerSession(
   }
 
   const endpoint = target.endpoint;
-  const activeFlight = findActiveFlightForLocalEndpoint(endpoint);
+  const activeFlight = findActiveFlightForLocalEndpoint(endpoint, true);
   let cancelledFlightId: string | undefined;
   let flightReceipt: { interrupted: boolean; method: string | null; transport: string | null; detail?: string } | null = null;
   if (activeFlight) {
     const cancelRes = await cancelBrokerFlight(activeFlight.id, {
       reason: options.reason ?? "Session interrupted by operator.",
       ...(options.force ? { force: true } : {}),
+      ...(options.attribution ? { attribution: options.attribution } : {}),
       allowRemoteForward: false,
     });
     if (cancelRes.ok && cancelRes.state === "cancelled") {
@@ -6524,7 +6554,7 @@ async function interruptBrokerSession(
       ...(options.force ? { force: true } : {}),
       ...(options.reason ? { reason: options.reason } : {}),
     },
-    brokerTurnActuatorDeps(),
+    brokerTurnActuatorDeps(options.attribution),
   );
   if (direct.ok && direct.acted) {
     return {
@@ -6701,7 +6731,7 @@ async function steerBrokerSession(
     endpoint,
     prompt,
     { ...(activeFlight ? { flightId: activeFlight.id, invocationId: activeFlight.invocationId } : {}) },
-    brokerTurnActuatorDeps(),
+    brokerTurnActuatorDeps(options.attribution),
   );
   const invocation = activeFlight
     ? knownInvocations.get(activeFlight.invocationId) ?? journal.getInvocation(activeFlight.invocationId)
