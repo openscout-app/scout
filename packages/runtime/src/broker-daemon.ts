@@ -128,7 +128,9 @@ import { NO_PERMISSION_VERDICT, readContinuationAudit } from "./continuation/per
 import { PermissionSignals, signalCallFor } from "./continuation/signals.js";
 import { configureAcpPermissionSignals } from "./acp-agent-invocation.js";
 import { permissionWaitPatch } from "./broker-blocked-reply.js";
-import { consultLiveDeputy, withSwarmDeputy } from "./broker-permission-deputy.js";
+import { consultLiveDeputy, deputyLedgerEntryForPermission, withSwarmDeputy } from "./broker-permission-deputy.js";
+import { DeputyLedger, deputyLedgerEntryForDefaultAction } from "./deputy-ledger.js";
+import { invocationWorkId } from "./broker-failed-work.js";
 import { BrokerPermissionService, type PermissionDecisionLog } from "./broker-permission-service.js";
 import { configureManagedPermissionHandler, configureNativePermissionWaitChecker } from "./managed-permission.js";
 import { requireProtectedAccessState, protectAccessDirectories, removeLocalAdminEnvironment } from "./mesh-access-startup.js";
@@ -4207,6 +4209,17 @@ function withSignalLine(view: AgentNotificationView, verdict: Record<string, unk
   return view;
 }
 
+/** "Decided without you": what a deputy or a lapsed window settled in the operator's place. */
+const deputyLedger = new DeputyLedger();
+function recordDeputyDecision(build: () => Parameters<DeputyLedger["record"]>[0] | null): void {
+  try {
+    const entry = build();
+    if (entry) deputyLedger.record(entry);
+  } catch (error) {
+    console.warn(`[openscout-runtime] deputy ledger write failed: ${error instanceof Error ? error.message : String(error)}`);
+  }
+}
+
 const permissionService = new BrokerPermissionService({
   conversationForSession: sessionId => conversationIdForSession(runtime.snapshot(), sessionId),
   operatorId: operatorActorId,
@@ -4222,7 +4235,13 @@ const permissionService = new BrokerPermissionService({
     isLive: endpoint => localEndpointCanReceive(endpoint, isLocalAgentEndpointAlive),
     dispatch: invocationDispatchService.acceptAndDispatch,
   }),
-  log: (entry) => auditPermissionDecision(entry),
+  log: (entry) => {
+    auditPermissionDecision(entry);
+    recordDeputyDecision(() => deputyLedgerEntryForPermission(entry, id => {
+      const invocation = knownInvocations.get(id);
+      return invocation ? invocationWorkId(invocation) : undefined;
+    }));
+  },
   warn: (message) => console.warn(message),
   record: recordCollaborationDurably,
   read: id => { const record = runtime.collaborationRecord(id); return record?.kind === "question" ? record : undefined; },
@@ -4749,6 +4768,14 @@ const taskService = new BrokerTaskService({
   invocation: id => knownInvocations.get(id) ?? journal.getInvocation(id),
   flight: id => journal.getFlight(id), currentFlight: id => journal.getCurrentFlightForInvocation(id),
   postMessage: postConversationMessage, recordFlight: persistFlight,
+  onDefaultApplied: (invocation, flight, defaultAction) => recordDeputyDecision(() => {
+    const workId = invocationWorkId(invocation);
+    const deadline = invocation.metadata?.operatorAnswerDeadline;
+    return deputyLedgerEntryForDefaultAction({
+      invocationId: invocation.id, flightId: flight.id, defaultAction, actorId: invocation.requesterId,
+      ...(workId ? { workId } : {}), ...(typeof deadline === "number" ? { deadline } : {}),
+    });
+  }),
   withTaskImage: (message, image, commit) => {
     if (!attachmentService) throw new Error("task images unavailable");
     return attachmentService.withTaskImage(message, image, commit);
@@ -6831,6 +6858,7 @@ const routeRequest = createBrokerHttpRouter({
   permissionClassifier,
   permissionChains: { view: chainView, resolveAgent: resolveChainAgent, stop: stopPermissionChain },
   decisionCards: decisionCardService,
+  deputyLedger,
   taskReady: taskReadyService,
   nativePermissions,
   toolOutput: ({ harness, sessionId, cwd, toolName, output }) => ({

@@ -91,6 +91,7 @@ import { SessionNameTargetError, type SessionNameService } from "./session-names
 import { PermissionDeliveryUnconfirmedError, PermissionRequestEndedError, permissionAnswerVia, type BrokerPermissionService } from "./broker-permission-service.js";
 import { parsePermissionDesktopReport, type PermissionDesktopReport } from "./permission-alerts.js";
 import { DecisionAnswerError, type BrokerDecisionCardService } from "./broker-decision-cards.js";
+import { DEPUTY_LEDGER_KINDS, DeputyLedgerError, type DeputyLedger, type DeputyLedgerKind } from "./deputy-ledger.js";
 import { NativePermissionAskError, type NativePermissionAsk, type NativePermissionRequests } from "./native-permission.js";
 import { HarnessHooksError, type HarnessHooks } from "./harness-hooks.js";
 import { BrokerBusyError } from "./broker-storage-pressure.js";
@@ -578,6 +579,8 @@ export type BrokerHttpRouterDeps = {
   };
   /** Decision cards on operator asks: reads and answers. */
   decisionCards?: BrokerDecisionCardService;
+  /** "Decided without you": read and acknowledge only; nothing here acts. */
+  deputyLedger?: DeputyLedger;
   /** Ready: set notify on a running task, and the operator's Continue or Hold. */
   taskReady?: Pick<BrokerTaskReadyService, "setNotify" | "decide">;
   /** Permission dialogs of native Claude Code sessions, opened and waited on by their hook. */
@@ -1808,6 +1811,41 @@ export function createBrokerHttpRouter(
       if (error instanceof DecisionAnswerError) json(response, error.status, { error: message });
       else if (error instanceof PermissionRequestEndedError) json(response, 410, { error: message, outcome: "ended", sessionOpen: error.sessionOpen });
       else json(response, error instanceof PermissionDeliveryUnconfirmedError ? 502 : 409, { error: message });
+    }
+    return;
+  }
+  const deputyLedgerAckMatch = method === "POST" ? url.pathname.match(/^\/v1\/deputy\/ledger\/([^/]+)\/ack$/) : null;
+  if (url.pathname === "/v1/deputy/ledger" || url.pathname.startsWith("/v1/deputy/ledger/")) {
+    // What was decided in the operator's place is the operator's to read: machine-local, operator only.
+    if (request.transportContext?.transport === "remote" || request.transportContext?.guest) {
+      json(response, 403, { error: "forbidden", detail: "route is machine-local" }); return;
+    }
+    if (!brokerAttributionRequiresOperator(request.transportContext)) { json(response, 403, { error: "operator_attribution_required" }); return; }
+    const ledger = deps.deputyLedger;
+    if (!ledger) { json(response, 404, { error: "deputy_ledger_unavailable" }); return; }
+    try {
+      if (method === "GET" && url.pathname === "/v1/deputy/ledger") {
+        const kind = url.searchParams.get("kind");
+        if (kind && !(DEPUTY_LEDGER_KINDS as readonly string[]).includes(kind)) throw new DeputyLedgerError(`unknown kind ${kind}`, 400);
+        const limit = Number.parseInt(url.searchParams.get("limit") ?? "", 10);
+        const since = Number.parseInt(url.searchParams.get("since") ?? "", 10);
+        json(response, 200, { entries: ledger.list({
+          ...(kind ? { kind: kind as DeputyLedgerKind } : {}),
+          ...(Number.isFinite(limit) ? { limit } : {}),
+          ...(Number.isFinite(since) ? { since } : {}),
+          ...(url.searchParams.get("unreviewed") === "true" ? { unreviewed: true } : {}),
+        }) });
+        return;
+      }
+      if (deputyLedgerAckMatch) {
+        const id = decodeURIComponent(deputyLedgerAckMatch[1]!);
+        json(response, 200, { ok: true, entry: ledger.ack(id, operatorActorId) });
+        return;
+      }
+      json(response, 405, { error: "method_not_allowed" });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      json(response, error instanceof DeputyLedgerError ? error.status : 500, { error: message });
     }
     return;
   }

@@ -28,6 +28,7 @@ import { PermissionDeliveryUnconfirmedError, PermissionRequestEndedError } from 
 import { NativePermissionAskError } from "./native-permission.js";
 import { HarnessHooksError } from "./harness-hooks.js";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { DeputyLedger } from "./deputy-ledger.js";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BrokerRequestReceipts, canonicalRequest } from "./broker-request-receipts.js";
@@ -2570,6 +2571,46 @@ test("answering an operator ask requires operator proof", async () => {
   expect(proven.response.status).toBe(200);
   expect(proven.body).toEqual({ ok: true, decision: { id: "ask-1", state: "answered" } });
   expect(answers).toEqual([body]);
+});
+
+test("deputy ledger: operator reads and acknowledges; nothing else is served", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "scout-deputy-ledger-routes-"));
+  try {
+    let now = 1_000;
+    const deputyLedger = new DeputyLedger({ path: join(dir, "deputy-ledger.jsonl"), now: () => now });
+    const permission = deputyLedger.record({ id: "dwy-permission-p1", kind: "permission_deputy", actorId: "lead", subjectId: "p1",
+      decision: "once", rationale: "Swarm lead lead approved once this permission request: build", reversible: false });
+    now = 2_000;
+    deputyLedger.record({ id: "dwy-default-inv-1", kind: "default_action", actorId: "agent", subjectId: "inv-1", flightId: "flt-1",
+      decision: "staging", rationale: "The answer window closed with no answer, so the ask went ahead with its default.", reversible: false });
+    const harness = createHarness({ deputyLedger });
+    const operator = { transport: "loopback", operator: true } as never;
+
+    for (const transportContext of [{ transport: "loopback" }, { transport: "remote", operator: true }]) {
+      const refused = await requestRouter(harness, "GET", "/v1/deputy/ledger", { transportContext: transportContext as never });
+      expect(refused.response.status).toBe(403);
+    }
+    const listed = await requestRouter(harness, "GET", "/v1/deputy/ledger", { transportContext: operator });
+    expect(listed.response.status).toBe(200);
+    expect(listed.body.entries.map((entry: { id: string }) => entry.id)).toEqual(["dwy-default-inv-1", "dwy-permission-p1"]);
+    const filtered = await requestRouter(harness, "GET", "/v1/deputy/ledger?kind=permission_deputy", { transportContext: operator });
+    expect(filtered.body.entries).toEqual([permission]);
+    expect((await requestRouter(harness, "GET", "/v1/deputy/ledger?kind=spend", { transportContext: operator })).response.status).toBe(400);
+
+    const unproven = await requestRouter(harness, "POST", "/v1/deputy/ledger/dwy-permission-p1/ack", { transportContext: { transport: "loopback" } as never });
+    expect(unproven.response.status).toBe(403);
+    now = 3_000;
+    const acked = await requestRouter(harness, "POST", "/v1/deputy/ledger/dwy-permission-p1/ack", { transportContext: operator });
+    expect(acked.response.status).toBe(200);
+    expect(acked.body.entry).toMatchObject({ id: "dwy-permission-p1", reviewedAt: 3_000, decision: "once" });
+    const unreviewed = await requestRouter(harness, "GET", "/v1/deputy/ledger?unreviewed=true", { transportContext: operator });
+    expect(unreviewed.body.entries.map((entry: { id: string }) => entry.id)).toEqual(["dwy-default-inv-1"]);
+    expect((await requestRouter(harness, "POST", "/v1/deputy/ledger/missing/ack", { transportContext: operator })).response.status).toBe(404);
+    expect((await requestRouter(harness, "DELETE", "/v1/deputy/ledger", { transportContext: operator })).response.status).toBe(405);
+    expect((await requestRouter(createHarness(), "GET", "/v1/deputy/ledger", { transportContext: operator })).response.status).toBe(404);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("permission rules: only the operator reads the record or writes a rule", async () => {
