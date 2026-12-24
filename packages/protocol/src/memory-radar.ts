@@ -14,24 +14,51 @@
  * Everything here is pure: no I/O, no clock, no platform crypto.
  */
 
+import type { ClueTrust } from "./clue.js";
+import type { MemoryProposalScope } from "./memory-proposal.js";
+
 export const MEMORY_RADAR_SCHEMA = "scout.memory-radar/v1" as const;
 
 export const MEMORY_RADAR_LIMITS = {
   defaultMaxHeaders: 20,
   maxHeadersCap: 100,
   defaultMaxBytes: 4096,
+  maxHeaderBytes: 4096,
+  clockSkewMs: 5 * 60 * 1000,
   defaultFanoutTimeoutMs: 400,
+  maxFanoutTimeoutMs: 30_000,
   /** Upper bound on a phase 2 payload, whatever the header claims. */
   maxFetchPayloadBytes: 1024 * 1024,
 } as const;
 
 export const MEMORY_RADAR_SCOPE_KINDS = ["repo", "workspace", "role", "room"] as const;
 export type MemoryRadarScopeKind = (typeof MEMORY_RADAR_SCOPE_KINDS)[number];
-export type MemoryRadarScope = `${MemoryRadarScopeKind}:${string}`;
+/** Operator memory is local. A legacy project is not necessarily a repository. */
+export type MemoryRadarScope = MemoryProposalScope;
 
 export type MemoryRadarHostStatus = "live" | "cloud_fallback" | "unreachable";
 export type MemoryRadarKind = "concept" | "clue" | "decision" | "summary";
-export type MemoryRadarTrust = "operator" | "receipt" | "agent";
+export type MemoryRadarTrust = ClueTrust;
+export type MemoryRadarStoreTrust = "explicit" | "receipt" | "inferred";
+
+/** Label conversion only. Neither direction verifies authorship or grants authority. */
+export function memoryRadarTrustFromStore(trust: MemoryRadarStoreTrust): MemoryRadarTrust {
+  switch (trust) {
+    case "explicit": return "operator";
+    case "receipt": return "receipt";
+    case "inferred": return "agent";
+    default: throw new Error("Invalid stored memory trust");
+  }
+}
+
+export function memoryRadarTrustToStore(trust: MemoryRadarTrust): MemoryRadarStoreTrust {
+  switch (trust) {
+    case "operator": return "explicit";
+    case "receipt": return "receipt";
+    case "agent": return "inferred";
+    default: throw new Error("Invalid radar trust");
+  }
+}
 
 export interface MemoryRadarQuery {
   scope: MemoryRadarScope;
@@ -80,11 +107,11 @@ export interface MemoryRadarHeader {
   writtenAt: number;
   /** Epoch milliseconds. The entry is dropped once `expiresAt <= now`. */
   expiresAt?: number;
-  /** Lowercase hex SHA-256 of the payload behind `pointer`. */
+  /** Lowercase hex SHA-256 of memoryRadarPayloadBytes(body), never the entry file. */
   contentSha256: string;
   /** Byte length of the payload behind `pointer`. */
   bytes: number;
-  /** Opaque locator for the phase 2 fetch. */
+  /** Opaque host-local token for phase 2, never a path or URL. */
   pointer: string;
 }
 
@@ -96,6 +123,8 @@ export interface MemoryRadarResponse {
 }
 
 export interface MemoryRadarMergeOptions {
+  /** Exact scope from the authenticated request, never inferred from a peer. */
+  scope: MemoryRadarScope;
   /** Epoch milliseconds. Supplied by the caller so the merge stays pure. */
   now: number;
   maxHeaders?: number;
@@ -107,11 +136,14 @@ export interface MemoryRadarMergeResult {
   headers: MemoryRadarHeader[];
   /** One report per host, sorted by host id. */
   hosts: MemoryRadarHostReport[];
-  /** Serialized size of `headers`, as counted against `maxBytes`. */
+  /** Sum of UTF-8 JSON header sizes, excluding array framing and host reports. */
   totalBytes: number;
   /** True when a limit cut headers that would otherwise have been returned. */
   truncated: boolean;
   dropped: {
+    /** Invalid or ambiguous envelopes, counted separately from individual headers. */
+    invalidResponses: number;
+    invalidHeaders: number;
     expired: number;
     duplicate: number;
     unreachable: number;
@@ -120,6 +152,7 @@ export interface MemoryRadarMergeResult {
 }
 
 export type MemoryRadarFetchFailure =
+  | "invalid_payload"
   | "invalid_header"
   | "payload_too_large"
   | "size_mismatch"
@@ -138,15 +171,60 @@ const STATUS_RANK: Record<MemoryRadarHostStatus, number> = {
 const SHA256_HEX = /^[0-9a-f]{64}$/;
 const utf8 = new TextEncoder();
 
+const SLUG = /^[a-z0-9][a-z0-9._-]{0,99}$/;
+const TOKEN = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/;
+const RESERVED = new Set(["__proto__", "prototype", "constructor"]);
+
 export function isMemoryRadarScope(value: unknown): value is MemoryRadarScope {
-  if (typeof value !== "string") return false;
+  if (typeof value !== "string" || value.length > "repo:".length + 100 + 1 + 100 || value.includes("..")) return false;
   const separator = value.indexOf(":");
-  if (separator <= 0 || separator === value.length - 1) return false;
-  return (MEMORY_RADAR_SCOPE_KINDS as readonly string[]).includes(value.slice(0, separator));
+  if (separator < 1) return false;
+  const kind = value.slice(0, separator);
+  if (!(MEMORY_RADAR_SCOPE_KINDS as readonly string[]).includes(kind)) return false;
+  const parts = value.slice(separator + 1).split("/");
+  return parts.length <= (kind === "repo" ? 2 : 1) && parts.every((part) => SLUG.test(part));
+}
+
+function isToken(value: unknown): value is string {
+  return typeof value === "string" && TOKEN.test(value) && !value.includes("..") && !RESERVED.has(value);
+}
+
+/** Post this token to the authenticated host in the header; never resolve it as a URL. */
+export function isMemoryRadarPointer(value: unknown): value is string {
+  return isToken(value);
+}
+
+/**
+ * Phase 1 hashes and counts these bytes; phase 2 serves them unchanged, live
+ * or checkpointed. Use the parsed Markdown body only, UTF-8 with CRLF folded
+ * to LF. Preserve all other whitespace (including final LF) and Unicode.
+ * Do not hash front matter, title, id, host, timestamps or file delimiters.
+ * Equal bodies in one scope collapse regardless of metadata. This digest
+ * authenticates neither the peer nor the claims in its header.
+ */
+export function memoryRadarPayloadBytes(body: string): Uint8Array {
+  return utf8.encode(body.replace(/\r\n/g, "\n"));
+}
+
+function isCount(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+
+function isTime(value: unknown): value is number {
+  return isCount(value) && value <= 8_640_000_000_000_000;
+}
+
+function isText(value: unknown, limit: number): value is string {
+  return typeof value === "string" && value.length <= limit && !/[\x00-\x1f\x7f-\x9f]/.test(value);
+}
+
+function isCursor(value: unknown): value is string {
+  return isText(value, 512) && value.trim().length > 0;
 }
 
 function clampLimit(value: number | undefined, fallback: number, cap: number): number {
-  if (value === undefined || !Number.isFinite(value)) return fallback;
+  if (value === undefined) return fallback;
+  if (!Number.isFinite(value)) return 0;
   return Math.min(cap, Math.max(0, Math.floor(value)));
 }
 
@@ -154,8 +232,11 @@ function clampLimit(value: number | undefined, fallback: number, cap: number): n
 export function normalizeMemoryRadarQuery(query: MemoryRadarQuery): NormalizedMemoryRadarQuery {
   if (!isMemoryRadarScope(query.scope)) {
     throw new Error(
-      `Memory radar scope must be one of ${MEMORY_RADAR_SCOPE_KINDS.map((kind) => `${kind}:*`).join(", ")}; got ${JSON.stringify(query.scope)}`,
+      `Memory radar scope must be one of ${MEMORY_RADAR_SCOPE_KINDS.map((kind) => `${kind}:*`).join(", ")}`,
     );
+  }
+  if (query.sinceCursor !== undefined && !isCursor(query.sinceCursor)) {
+    throw new Error("Invalid memory radar cursor");
   }
   return {
     schema: MEMORY_RADAR_SCHEMA,
@@ -166,11 +247,15 @@ export function normalizeMemoryRadarQuery(query: MemoryRadarQuery): NormalizedMe
       MEMORY_RADAR_LIMITS.defaultMaxHeaders,
       MEMORY_RADAR_LIMITS.maxHeadersCap,
     ),
-    maxBytes: clampLimit(query.maxBytes, MEMORY_RADAR_LIMITS.defaultMaxBytes, Number.MAX_SAFE_INTEGER),
+    maxBytes: clampLimit(
+      query.maxBytes,
+      MEMORY_RADAR_LIMITS.defaultMaxBytes,
+      MEMORY_RADAR_LIMITS.maxHeaderBytes * MEMORY_RADAR_LIMITS.maxHeadersCap,
+    ),
     fanoutTimeoutMs: clampLimit(
       query.fanoutTimeoutMs,
       MEMORY_RADAR_LIMITS.defaultFanoutTimeoutMs,
-      Number.MAX_SAFE_INTEGER,
+      MEMORY_RADAR_LIMITS.maxFanoutTimeoutMs,
     ),
   };
 }
@@ -219,6 +304,51 @@ export function describeMemoryRadarHost(input: {
   };
 }
 
+// Reject unknown fields before serializing or forwarding decoded JSON. This
+// bounds per-header work and prevents prototype keys or nested payloads leaking.
+function hasOnlyFields(value: unknown, fields: readonly string[]): boolean {
+  if (!value || typeof value !== "object") return false;
+  const proto = Object.getPrototypeOf(value);
+  return (proto === Object.prototype || proto === null) && Object.keys(value).every((key) => fields.includes(key));
+}
+
+const HEADER_FIELDS = [
+  "id", "scope", "kind", "title", "summary", "hostId", "revision", "trust",
+  "writtenAt", "expiresAt", "contentSha256", "bytes", "pointer",
+] as const satisfies readonly (keyof MemoryRadarHeader)[];
+const HOST_FIELDS = ["hostId", "status", "lastSeenAt", "ageMs", "digestCount", "error"];
+const RESPONSE_FIELDS = ["schema", "host", "headers", "nextCursor"];
+
+function validHeader(header: MemoryRadarHeader): boolean {
+  return hasOnlyFields(header, HEADER_FIELDS)
+    && isToken(header.id) && isToken(header.hostId) && isMemoryRadarScope(header.scope)
+    && isMemoryRadarPointer(header.pointer)
+    && ["concept", "clue", "decision", "summary"].includes(header.kind)
+    && typeof header.trust === "string" && Object.hasOwn(TRUST_RANK, header.trust)
+    && isText(header.title, 512) && header.title.trim().length > 0
+    && isText(header.summary, 2048)
+    && (header.revision === undefined || isCount(header.revision))
+    && isTime(header.writtenAt)
+    && (header.expiresAt === undefined || (isTime(header.expiresAt) && header.expiresAt > header.writtenAt))
+    && isCount(header.bytes)
+    && typeof header.contentSha256 === "string" && SHA256_HEX.test(header.contentSha256)
+    && memoryRadarHeaderByteLength(header) <= MEMORY_RADAR_LIMITS.maxHeaderBytes;
+}
+
+function validResponse(response: MemoryRadarResponse, now: number): boolean {
+  if (!hasOnlyFields(response, RESPONSE_FIELDS) || response.schema !== MEMORY_RADAR_SCHEMA
+    || !Array.isArray(response.headers) || response.headers.length > MEMORY_RADAR_LIMITS.maxHeadersCap
+    || (response.nextCursor !== undefined && !isCursor(response.nextCursor))) return false;
+  const host = response.host;
+  return hasOnlyFields(host, HOST_FIELDS) && isToken(host.hostId)
+    && typeof host.status === "string" && Object.hasOwn(STATUS_RANK, host.status)
+    && isCount(host.digestCount)
+    && (host.lastSeenAt === undefined || (isTime(host.lastSeenAt) && host.lastSeenAt <= now + MEMORY_RADAR_LIMITS.clockSkewMs))
+    && (host.ageMs === undefined || isCount(host.ageMs))
+    && (host.status !== "cloud_fallback" || host.ageMs !== undefined)
+    && (host.error === undefined || isText(host.error, 512));
+}
+
 interface Candidate {
   header: MemoryRadarHeader;
   status: MemoryRadarHostStatus;
@@ -231,7 +361,8 @@ function compareDuplicates(a: Candidate, b: Candidate): number {
     TRUST_RANK[b.header.trust] - TRUST_RANK[a.header.trust] ||
     b.header.writtenAt - a.header.writtenAt ||
     compareText(a.header.hostId, b.header.hostId) ||
-    compareText(a.header.id, b.header.id)
+    compareText(a.header.id, b.header.id) ||
+    compareText(JSON.stringify(a.header), JSON.stringify(b.header))
   );
 }
 
@@ -242,7 +373,8 @@ function compareRank(a: Candidate, b: Candidate): number {
     b.header.writtenAt - a.header.writtenAt ||
     STATUS_RANK[b.status] - STATUS_RANK[a.status] ||
     compareText(a.header.id, b.header.id) ||
-    compareText(a.header.hostId, b.header.hostId)
+    compareText(a.header.hostId, b.header.hostId) ||
+    compareText(a.header.contentSha256, b.header.contentSha256)
   );
 }
 
@@ -253,6 +385,10 @@ function compareText(a: string, b: string): number {
 /**
  * Merges phase 1 responses into one ranked list.
  *
+ * - Supply one authenticated report per host (choose live or checkpoint
+ *   before merging). Ambiguous host IDs are quarantined, not combined.
+ *   Transport must bind identity, scope and trust to verified provenance,
+ *   and bound the response size before decoding JSON.
  * - Headers from `unreachable` reports are dropped: there is nothing behind them.
  * - Entries with `expiresAt <= now` are dropped.
  * - Entries sharing a `contentSha256` collapse to one. A live copy beats a
@@ -269,38 +405,47 @@ export function mergeMemoryRadarResponses(
   responses: readonly MemoryRadarResponse[],
   options: MemoryRadarMergeOptions,
 ): MemoryRadarMergeResult {
-  const maxHeaders = clampLimit(
-    options.maxHeaders,
-    MEMORY_RADAR_LIMITS.defaultMaxHeaders,
-    MEMORY_RADAR_LIMITS.maxHeadersCap,
-  );
-  const maxBytes = clampLimit(
-    options.maxBytes,
-    MEMORY_RADAR_LIMITS.defaultMaxBytes,
-    Number.MAX_SAFE_INTEGER,
-  );
-  const dropped = { expired: 0, duplicate: 0, unreachable: 0, overBudget: 0 };
-
-  const hosts = new Map<string, MemoryRadarHostReport>();
-  const byContent = new Map<string, Candidate>();
-
+  if (!isTime(options.now)) throw new Error("Invalid memory radar clock");
+  const { scope, maxHeaders, maxBytes } = normalizeMemoryRadarQuery(options);
+  const dropped = { invalidResponses: 0, invalidHeaders: 0, expired: 0, duplicate: 0, unreachable: 0, overBudget: 0 };
+  const byHost = new Map<string, MemoryRadarResponse | null>();
   for (const response of responses) {
-    const report = response.host;
-    const known = hosts.get(report.hostId);
-    if (!known || STATUS_RANK[report.status] > STATUS_RANK[known.status]) {
-      hosts.set(report.hostId, report);
+    if (!validResponse(response, options.now)) {
+      dropped.invalidResponses++;
+      continue;
     }
+    const id = response.host.hostId;
+    if (byHost.has(id)) {
+      dropped.invalidResponses += byHost.get(id) === null ? 1 : 2;
+      byHost.set(id, null);
+    } else {
+      byHost.set(id, response);
+    }
+  }
+
+  const hosts: MemoryRadarHostReport[] = [];
+  const byContent = new Map<string, Candidate>();
+  for (const response of byHost.values()) {
+    if (!response) continue;
+    const report = response.host;
+    hosts.push(report);
     if (report.status === "unreachable") {
       dropped.unreachable += response.headers.length;
       continue;
     }
     for (const header of response.headers) {
+      if (!validHeader(header) || header.hostId !== report.hostId || header.scope !== scope
+        || header.writtenAt > options.now + MEMORY_RADAR_LIMITS.clockSkewMs
+        || header.bytes > MEMORY_RADAR_LIMITS.maxFetchPayloadBytes) {
+        dropped.invalidHeaders++;
+        continue;
+      }
       if (header.expiresAt !== undefined && header.expiresAt <= options.now) {
         dropped.expired += 1;
         continue;
       }
       const candidate: Candidate = { header, status: report.status };
-      const key = header.contentSha256.toLowerCase();
+      const key = header.contentSha256;
       const existing = byContent.get(key);
       if (!existing) {
         byContent.set(key, candidate);
@@ -328,7 +473,7 @@ export function mergeMemoryRadarResponses(
   return {
     schema: MEMORY_RADAR_SCHEMA,
     headers,
-    hosts: [...hosts.values()].sort((a, b) => compareText(a.hostId, b.hostId)),
+    hosts: hosts.sort((a, b) => compareText(a.hostId, b.hostId)),
     totalBytes,
     truncated: dropped.overBudget > 0,
     dropped,
@@ -343,16 +488,16 @@ export function mergeMemoryRadarResponses(
  * on since the header was written; the caller must not use it.
  */
 export function verifyRadarFetchPayload(
-  header: Pick<MemoryRadarHeader, "contentSha256" | "bytes">,
+  header: MemoryRadarHeader,
   payloadBytes: Uint8Array,
 ): MemoryRadarFetchVerification {
-  const expected = typeof header.contentSha256 === "string" ? header.contentSha256.toLowerCase() : "";
-  if (!SHA256_HEX.test(expected)) {
-    return { ok: false, reason: "invalid_header", detail: "contentSha256 is not a hex SHA-256 digest" };
+  if (!validHeader(header)) {
+    return { ok: false, reason: "invalid_header", detail: "Invalid radar header" };
   }
-  if (!Number.isSafeInteger(header.bytes) || header.bytes < 0) {
-    return { ok: false, reason: "invalid_header", detail: "bytes is not a non-negative integer" };
+  if (!(payloadBytes instanceof Uint8Array)) {
+    return { ok: false, reason: "invalid_payload", detail: "Expected a byte array" };
   }
+  const expected = header.contentSha256;
   const limit = MEMORY_RADAR_LIMITS.maxFetchPayloadBytes;
   if (header.bytes > limit || payloadBytes.length > limit) {
     return {
