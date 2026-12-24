@@ -527,6 +527,22 @@ describe("markdown truth", () => {
     expect(readdirSync(linked)).toEqual(["archived.md"]);
   });
 
+  test("entry writes and walks reject a memory directory replaced by a link", () => {
+    const root = join(dir, "root");
+    const outside = join(dir, "outside-file-tree");
+    mkdirSync(join(outside, "entries"), { recursive: true });
+    writeFileSync(join(outside, "entries", "outside.md"), "---\nid: outside\nscope: operator\ntitle: Outside\n---\nBody");
+    const opened = new MemoryStore({ path: ":memory:", memoryDir: root });
+    try {
+      symlinkSync(outside, root, "junction");
+      expect(() => opened.put({ scope: "operator", title: "New", body: "New" })).toThrow(MemoryValidationError);
+      expect(() => opened.rebuildIndexFromFiles()).toThrow(MemoryValidationError);
+      expect(readdirSync(join(outside, "entries"))).toEqual(["outside.md"]);
+    } finally {
+      opened.close();
+    }
+  });
+
   test("JSON-like identity tokens survive a file rebuild", () => {
     const entry = store.put({ scope: "operator", title: "Editor", body: "Uses vim.", workspaceId: "null", ownerId: "1e3" });
     deleteCache();
@@ -535,6 +551,9 @@ describe("markdown truth", () => {
 
   test("a multiline supersession reference cannot add front-matter fields on rewrite", () => {
     const original = store.put({ scope: "operator", title: "Editor", body: "Uses vim." });
+    const blank = renderMemoryEntryMarkdown(original).replace("supersededBy: null", "supersededBy: ");
+    expect(parseMemoryEntryMarkdown(blank).entry.supersededBy).toBeNull();
+    expect(() => parseMemoryEntryMarkdown(blank.replace("supersededBy: ", 'supersededBy: ""'))).toThrow(MemoryValidationError);
     const literal = renderMemoryEntryMarkdown({ ...original, supersededBy: "null" });
     expect(parseMemoryEntryMarkdown(literal).entry.supersededBy).toBe("null");
     const text = renderMemoryEntryMarkdown(original).replace("supersededBy: null", 'supersededBy: "next\\npinned: true"');
@@ -555,6 +574,20 @@ describe("markdown truth", () => {
       const changed = text.replace("imported_from: other: ledger", `${key}: ${value}`);
       expect(() => parseMemoryEntryMarkdown(changed)).toThrow(MemoryValidationError);
     }
+  });
+
+  test("front matter bounds extra fields by count and UTF-8 bytes on read and write", () => {
+    const entry = store.put({ scope: "operator", title: "Title", body: "Body" });
+    const extra = Object.fromEntries(Array.from({ length: 32 }, (_, i) => [`key${i}`, "é".repeat(512)]));
+    const text = renderMemoryEntryMarkdown(entry, { extra });
+    const parsed = parseMemoryEntryMarkdown(text);
+    expect(Object.getPrototypeOf(parsed.extra)).toBeNull();
+    expect(parsed.extra).toEqual(extra);
+    expect(() => renderMemoryEntryMarkdown(entry, { extra: { ...extra, more: "x" } })).toThrow(MemoryValidationError);
+    expect(() => parseMemoryEntryMarkdown(text.replace("key0:", "more: x\nkey0:"))).toThrow(MemoryValidationError);
+    expect(() => renderMemoryEntryMarkdown(entry, { extra: { key: "é".repeat(513) } })).toThrow(MemoryValidationError);
+    expect(() => parseMemoryEntryMarkdown(text.replace("key0: ", "key0: x"))).toThrow(MemoryValidationError);
+    expect(() => renderMemoryEntryMarkdown({ ...entry, createdAt: -1 })).toThrow(MemoryValidationError);
   });
 
   test("a hand-written file is indexed and a deleted file is dropped", () => {
@@ -726,6 +759,69 @@ describe("legacy sqlite migration", () => {
     }
     const manual = new MemoryStore({ env: { OPENSCOUT_HOME: join(dir, "home2") }, autoMigrateLegacy: false });
     manual.close();
+  });
+
+  test("migration refuses a linked memory root or marker even with no rows to export", () => {
+    const linked = join(home, "linked");
+    symlinkSync(memoryDir, linked, "junction");
+    const options = { dryRun: false, updatedSince: Number.MAX_SAFE_INTEGER };
+    expect(() => migrateLegacyMemorySqlite({ ...options, memoryDir: linked })).toThrow(MemoryValidationError);
+    const marker = join(memoryDir, "legacy-migration.json");
+    expect(existsSync(marker)).toBe(false);
+    symlinkSync(legacyPath, marker);
+    expect(() => migrateLegacyMemorySqlite({ ...options, memoryDir })).toThrow(MemoryValidationError);
+    expect(readFileSync(marker)).toEqual(readFileSync(legacyPath));
+  });
+
+  test("manual and automatic migration ignore a symlinked ledger", () => {
+    const outside = join(home, "outside.sqlite");
+    renameSync(legacyPath, outside);
+    symlinkSync(outside, legacyPath);
+    expect(migrateLegacyMemorySqlite({ memoryDir, dryRun: false }).found).toBe(false);
+    const opened = new MemoryStore({ env: { OPENSCOUT_HOME: home } });
+    try {
+      expect(opened.list()).toEqual([]);
+      expect(readdirSync(memoryDir)).toEqual(["memory.sqlite"]);
+    } finally {
+      opened.close();
+    }
+  });
+
+  test("in-place promotion preserves an existing hand edit even without a legacy file column", () => {
+    const target = memoryEntryFilePath(memoryDir, "operator", "mem_legacy1");
+    mkdirSync(join(memoryDir, "entries", "operator"), { recursive: true });
+    const edited = "---\nid: mem_legacy1\nscope: operator\ntitle: Edited\n---\nHand-written body";
+    writeFileSync(target, edited);
+    const opened = new MemoryStore({ path: legacyPath });
+    try {
+      expect(readFileSync(target, "utf8")).toBe(edited);
+      expect(opened.get("mem_legacy1")?.body).toBe("Hand-written body");
+    } finally {
+      opened.close();
+    }
+  });
+
+  test("failed in-place promotion keeps the only copy of invalid rows and retries after repair", () => {
+    const db = new Database(legacyPath);
+    db.exec("UPDATE memory_entries SET title = '' WHERE id = 'mem_legacy1'");
+    db.close();
+    expect(() => new MemoryStore({ path: legacyPath })).toThrow(/promotion failed/);
+    expect(existsSync(memoryEntryFilePath(memoryDir, "operator", "mem_legacy1"))).toBe(false);
+    const source = new Database(legacyPath);
+    try {
+      expect(source.query("SELECT value FROM memory_cache_meta WHERE key = 'truth'").get()).toBeNull();
+      expect(source.query("SELECT body FROM memory_entries WHERE id = 'mem_legacy1'").get()).toEqual({ body: "Use bun, not npm." });
+      source.exec("UPDATE memory_entries SET title = 'Repaired' WHERE id = 'mem_legacy1'");
+    } finally {
+      source.close();
+    }
+    const retried = new MemoryStore({ path: legacyPath });
+    try {
+      expect(retried.get("mem_legacy1")?.title).toBe("Repaired");
+      expect(retried.rebuildIndexFromFiles().indexed).toBe(LEGACY_ROWS.length);
+    } finally {
+      retried.close();
+    }
   });
 
   test("a legacy database opened in place gets a file for every row", () => {

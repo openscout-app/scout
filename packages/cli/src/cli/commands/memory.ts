@@ -185,12 +185,14 @@ export async function runMemoryCommand(context: ScoutCommandContext, args: strin
     const { items, ...report } = migrateLegacyMemorySqlite({ env: context.env, memoryDir, dryRun: !apply });
     const entriesDir = join(report.memoryDir, MEMORY_ENTRIES_DIRNAME);
     const sample = items.filter((item) => item.action === "write").slice(0, 5);
+    const failures = items.filter((item) => item.action === "fail");
     const backupPath = report.found ? report.legacyPath : null;
-    context.output.writeValue({ ...report, entriesDir, sample, backupPath }, (value) => {
+    context.output.writeValue({ ...report, entriesDir, sample, failures, backupPath }, (value) => {
       if (!value.found) return `No legacy database at ${value.legacyPath}. Nothing to export.`;
       return [
         `${value.dryRun ? "Dry run: would export" : "Exported"} ${value.written} of ${value.total} rows to ${value.entriesDir} (${value.skipped} skipped, ${value.failed} failed).`,
         ...value.sample.map((item) => `  ${item.id}  ${item.scope}  ${item.title}`),
+        ...value.failures.map(({ id, scope, reason }) => `  ${id}  ${scope}: ${reason}`),
         value.dryRun
           ? "Nothing written. Run scout memory migrate --apply to export."
           : `Legacy database kept untouched as backup: ${value.backupPath}`,

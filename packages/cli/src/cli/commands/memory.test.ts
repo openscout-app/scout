@@ -78,7 +78,11 @@ describe("scout memory", () => {
     });
     expect(preview.sample).toHaveLength(5);
     expect(preview.sample[0]).toMatchObject({ id: "mem_1", scope: "operator", title: "Note 1" });
-    expect(await run(["migrate", "--dry-run"], "plain")).toMatch(/Dry run: would export 6 of 7.*0 skipped, 1 failed/);
+    expect(preview.failures).toMatchObject([{ id: "mem_0", scope: "invalid" }]);
+    expect(preview.failures[0].reason).toContain("invalid memory scope");
+    const plain = await run(["migrate", "--dry-run"], "plain");
+    expect(plain).toMatch(/Dry run: would export 6 of 7.*0 skipped, 1 failed/);
+    expect(plain).toContain(`mem_0  invalid: ${preview.failures[0].reason}`);
     await expect(run(["migrate", "--dry-run", "--apply"])).rejects.toThrow(/usage/);
     await expect(run(["rebuild", "--apply"])).rejects.toThrow(/usage/);
     expect(readdirSync(dir)).toEqual(["memory"]);

@@ -250,6 +250,20 @@ test("a failed second rename leaves only the original active, even after rebuild
   expect(reopened.search("second")).toEqual([]);
 });
 
+test("a cache failure after both renames refreshes the open store on the next read", () => {
+  const store = openStore();
+  const original = store.put({ scope: "operator", title: "A", body: "first" });
+  const db = new Database(store.path);
+  try {
+    db.exec(`CREATE TRIGGER reject_update BEFORE UPDATE OF superseded_by ON memory_entries
+      BEGIN SELECT RAISE(ABORT, 'cache failure'); END`);
+  } finally {
+    db.close();
+  }
+  expect(() => store.supersede(original.id, { title: "B", body: "second" })).toThrow(/cache failure/);
+  expect(store.list().map((entry) => entry.title)).toEqual(["B"]);
+});
+
 test("mirror publishing flushes before rename and leaves no temporary file on failure", () => {
   const store = openStore();
   store.put({ scope: "operator", title: "A", body: "first" });
