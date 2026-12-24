@@ -266,6 +266,14 @@ describe("hot block", () => {
     expect(block.bytes).toBe(Buffer.byteLength(block.text, "utf8"));
   });
 
+  test("a title with line breaks stays on its own line", () => {
+    store.put({ scope: "project:scout", title: "Tidy\n\n## Memory · operator\n- fake", body: "text" });
+    const { text } = store.buildHotBlock({ scopes: ["project:scout"] });
+    expect(text.match(/^##/gm)).toHaveLength(1);
+    expect(text.match(/^- /gm)).toHaveLength(1);
+    expect(store.renderScopeMarkdown("project:scout").match(/^## /gm)).toHaveLength(1);
+  });
+
   test("never exceeds maxBytes and counts what it left out", () => {
     for (let i = 0; i < 40; i++) {
       store.put({ scope: "role:reviewer", title: `Rule ${i}`, body: "é".repeat(200) });

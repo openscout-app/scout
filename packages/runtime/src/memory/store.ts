@@ -1353,7 +1353,7 @@ export class MemoryStore {
       return lines.join("\n");
     }
     for (const entry of entries) {
-      lines.push(`## ${entry.title}${entry.pinned ? " (pinned)" : ""}`, "");
+      lines.push(`## ${titleLine(entry)}${entry.pinned ? " (pinned)" : ""}`, "");
       const meta = [
         `id \`${entry.id}\``,
         `trust ${entry.trust}`,
@@ -1422,10 +1422,15 @@ export class MemoryStore {
   }
 }
 
+/** A title with line breaks could pose as a heading or another entry in rendered text. */
+function titleLine(entry: MemoryEntry): string {
+  return entry.title.replace(/[\s\x00-\x1f\x7f-\x9f]+/g, " ").trim();
+}
+
 function renderHotLine(entry: MemoryEntry): string {
   const body = entry.body.replace(/\s+/g, " ").trim();
   const clipped = body.length > HOT_ENTRY_BODY_CHARS ? `${body.slice(0, HOT_ENTRY_BODY_CHARS - 1)}…` : body;
-  return `- ${entry.pinned ? "[pinned] " : ""}**${entry.title}**: ${clipped} (${entry.id})\n`;
+  return `- ${entry.pinned ? "[pinned] " : ""}**${titleLine(entry)}**: ${clipped} (${entry.id})\n`;
 }
 
 function clampLimit(value: number | undefined, max: number, fallback = max): number {
