@@ -94,7 +94,7 @@ import { parsePermissionDesktopReport, type PermissionDesktopReport } from "./pe
 import { DecisionAnswerError, type BrokerDecisionCardService } from "./broker-decision-cards.js";
 import { DeputyRequestSchema } from "@openscout/protocol";
 import { DeputyEvaluator } from "./deputy-evaluator.js";
-import { DEPUTY_LEDGER_KINDS, DeputyLedgerError, type DeputyLedger, type DeputyLedgerKind } from "./deputy-ledger.js";
+import { DEPUTY_LEDGER_KINDS, DeputyAckSchema, DeputyLedgerError, type DeputyLedger, type DeputyLedgerKind } from "./deputy-ledger.js";
 import { NativePermissionAskError, type NativePermissionAsk, type NativePermissionRequests } from "./native-permission.js";
 import { HarnessHooksError, type HarnessHooks } from "./harness-hooks.js";
 import { BrokerBusyError } from "./broker-storage-pressure.js";
@@ -1859,7 +1859,11 @@ export function createBrokerHttpRouter(
       }
       if (deputyLedgerAckMatch) {
         const id = decodeURIComponent(deputyLedgerAckMatch[1]!);
-        json(response, 200, { ok: true, entry: ledger.ack(id, operatorActorId) });
+        let note: string | undefined;
+        try {
+          ({ note } = await readValidatedRequestBody(request, DeputyAckSchema, { maxBytes: 8192 }));
+        } catch (error) { badRequest(response, error); return; }
+        json(response, 200, { ok: true, entry: ledger.ack(id, operatorActorId, note) });
         return;
       }
       json(response, 405, { error: "method_not_allowed" });

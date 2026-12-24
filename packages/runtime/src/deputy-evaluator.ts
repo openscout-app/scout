@@ -16,7 +16,7 @@ const EVAL_ID = /^[^\x00-\x1f]{1,256}$/;
 function readRegularOptional(path: string, maxBytes?: number): string | undefined {
   let fd: number;
   try {
-    fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+    fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
     throw error;
@@ -30,6 +30,11 @@ function readRegularOptional(path: string, maxBytes?: number): string | undefine
     closeSync(fd);
   }
 }
+
+export type DeputyLeaseList = {
+  leases: (DeputyRuleLease & { expired: boolean; remainingMs: number; pending: boolean })[];
+  invalid: { index: number; reason: string }[];
+};
 
 type EvaluationRecord =
   | { kind: "preview"; at: number; request: DeputyRequest; result: DeputyEvaluation }
@@ -76,7 +81,12 @@ export class DeputyEvaluator {
 
   private rules(): unknown[] {
     const raw = readRegularOptional(join(this.home, "deputy.json"), MAX_POLICY_BYTES);
-    return raw === undefined ? [] : config.parse(JSON.parse(raw)).rules;
+    if (raw === undefined) return [];
+    try {
+      return config.parse(JSON.parse(raw)).rules;
+    } catch {
+      throw new Error("Invalid deputy.json: expected a version 1 policy with a rules array.");
+    }
   }
 
   preview(request: DeputyRequest): DeputyEvaluation {
@@ -112,20 +122,70 @@ export class DeputyEvaluator {
 
   lease(id: string): DeputyRuleLease {
     const rule = this.matched(this.rules(), id);
-    rule.fireCount = 0;
-    rule.undoCount = 0;
+    this.foldUsage(new Map([[id, rule]]));
+    return rule;
+  }
+
+  /** Report every policy slot, including ambiguous matches the evaluator would refuse. */
+  listLeases(): DeputyLeaseList {
+    const rules = this.rules();
+    const now = this.now();
+    if (!Number.isSafeInteger(now)) throw new Error("Invalid deputy lease clock.");
+    const ids = new Map<string, number>();
+    const targets = new Map<string, number>();
+    const target = (effect: string, scope: string) => JSON.stringify([effect, scope]);
+    // Even a malformed sibling can make an otherwise valid rule ambiguous.
+    for (const raw of rules) {
+      if (!raw || typeof raw !== "object") continue;
+      const slot = raw as Record<string, unknown>;
+      const id = Object.hasOwn(slot, "id") ? slot.id : undefined;
+      const effect = Object.hasOwn(slot, "effect") ? slot.effect : undefined;
+      const scope = Object.hasOwn(slot, "scope") ? slot.scope : undefined;
+      if (typeof id === "string") ids.set(id, (ids.get(id) ?? 0) + 1);
+      if (typeof effect === "string" && typeof scope === "string") {
+        const key = target(effect, scope);
+        targets.set(key, (targets.get(key) ?? 0) + 1);
+      }
+    }
+
+    const valid = new Map<string, DeputyRuleLease>();
+    const invalid: DeputyLeaseList["invalid"] = [];
+    rules.forEach((raw, index) => {
+      const parsed = DeputyRuleLeaseSchema.safeParse(raw);
+      if (!parsed.success) {
+        const issue = parsed.error.issues[0]!;
+        invalid.push({ index, reason: [issue.path.join("."), issue.message].filter(Boolean).join(": ") });
+        return;
+      }
+      const rule = parsed.data;
+      if (ids.get(rule.id) !== 1) invalid.push({ index, reason: "Ambiguous deputy rule id." });
+      else if (targets.get(target(rule.effect, rule.scope)) !== 1) invalid.push({ index, reason: "Ambiguous effect and scope." });
+      else valid.set(rule.id, rule);
+    });
+    if (valid.size) this.foldUsage(valid);
+    const leases = [...valid.values()].map(rule => ({
+      ...rule, expired: now >= rule.expiresAt, pending: now < rule.createdAt, remainingMs: Math.max(0, rule.expiresAt - now),
+    }));
+    return { leases, invalid };
+  }
+
+  private foldUsage(rules: Map<string, DeputyRuleLease>): void {
+    for (const rule of rules.values()) {
+      rule.fireCount = 0;
+      rule.undoCount = 0;
+    }
     const history = this.history();
     const undone = new Set(history.flatMap(entry => entry.kind === "undo" ? [entry.supersedes] : []));
     const seenApproved = new Set<string>();
     for (const entry of history) {
-      if (entry.kind !== "approved" || seenApproved.has(entry.id)
-        || entry.result.matchedRuleId !== id || entry.createdAt !== rule.createdAt
+      if (entry.kind !== "approved" || seenApproved.has(entry.id)) continue;
+      const rule = rules.get(entry.result.matchedRuleId!);
+      if (!rule || entry.createdAt !== rule.createdAt
         || entry.request.effect !== rule.effect || entry.request.scope !== rule.scope) continue;
       seenApproved.add(entry.id);
       rule.fireCount++;
       if (undone.has(entry.id)) rule.undoCount++;
     }
-    return rule;
   }
 
   private matched(rules: unknown[], id: string): DeputyRuleLease {

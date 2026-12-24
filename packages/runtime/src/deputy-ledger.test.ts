@@ -43,15 +43,15 @@ describe("deputy ledger", () => {
     const entry = ledger.record({ ...base, id: "dwy-permission-permission-1" });
     const before = readFileSync(path, "utf8");
     tick(5);
-    const reviewed = ledger.ack(entry.id, "operator");
+    const reviewed = ledger.ack(entry.id, "operator", "Checked");
     expect(reviewed).toMatchObject({ id: entry.id, reviewedAt: 1_005, reviewedBy: "operator", decision: "once" });
     const after = readFileSync(path, "utf8");
     expect(after.startsWith(before)).toBe(true);
     expect(after.trim().split("\n").map(line => JSON.parse(line).type)).toEqual(["entry", "review"]);
     // A second ack keeps the first review; a reopened ledger reads the same state.
     tick(5);
-    expect(ledger.ack(entry.id, "someone-else").reviewedAt).toBe(1_005);
-    expect(new DeputyLedger({ path }).get(entry.id)).toMatchObject({ reviewedAt: 1_005, reviewedBy: "operator" });
+    expect(ledger.ack(entry.id, "someone-else", "Replacement").reviewedAt).toBe(1_005);
+    expect(new DeputyLedger({ path }).get(entry.id)).toMatchObject({ reviewedAt: 1_005, reviewedBy: "operator", reviewNote: "Checked" });
     expect(readFileSync(path, "utf8").trim().split("\n")).toHaveLength(2);
   }));
 
@@ -63,6 +63,22 @@ describe("deputy ledger", () => {
     expect(() => ledger.ack("missing", "operator")).toThrow(DeputyLedgerError);
     expect(() => ledger.record({ ...base, kind: "spend" as never })).toThrow("unknown ledger kind");
     expect(() => ledger.record({ ...base, rationale: " " })).toThrow("rationale is required");
+  }));
+
+  test("invalid direct ack notes never consume the immutable review", () => withLedger((ledger, path) => {
+    const entry = ledger.record(base);
+    const before = readFileSync(path, "utf8");
+    for (const note of ["\x00", "\x1b[31m", "\u009b2J", "bad\x7f", "bad\n", "\tbad", " ", "a".repeat(1025)]) {
+      try {
+        ledger.ack(entry.id, "operator", note);
+        throw new Error("Invalid note accepted");
+      } catch (error) {
+        expect(error).toBeInstanceOf(DeputyLedgerError);
+        expect(error).toMatchObject({ status: 400 });
+      }
+    }
+    expect(readFileSync(path, "utf8")).toBe(before);
+    expect(ledger.ack(entry.id, "operator", "  Checked  ").reviewNote).toBe("Checked");
   }));
 
   test("a malformed review cannot consume the first real acknowledgement", () => withLedger((ledger, path) => {

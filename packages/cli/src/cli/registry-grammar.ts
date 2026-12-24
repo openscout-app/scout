@@ -41,6 +41,12 @@ export const SCOUT_COMMAND_GRAMMAR: Record<string, ScoutCommandGrammar> = {
     "ack": node("--action= --note= --status="),
   }),
   "decision": node("--all --note= --request-id=", { "list": node(), "show": node(), "answer": node() }),
+  "deputy": node("", {
+    "preview": node("--effect= --scope= --effects="),
+    "leases": node(),
+    "ledger": node("--kind= --unreviewed --limit="),
+    "ack": node("--note="),
+  }),
   "permissions": node("--agent= --decision= --limit= --project= --rule= --signal= --since= --tool= --until= --via=", { "log": node(), "stats": node(), "rules": node(), "dry-run": node() }),
   "diff": node("--all --changed --file= --raw --touched", { "worktree": node(), "session": node() }),
   "checkpoint": node("--attach= --audience= --base= --check= --cwd= --harness= --model= --note= --out= --session= --show --title=", { "verify": node("--strict") }),

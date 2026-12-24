@@ -1,5 +1,6 @@
 import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { z } from "zod";
 
 import { resolveOpenScoutHome } from "./support-paths.js";
 
@@ -34,17 +35,26 @@ export type DeputyLedgerEntry = Readonly<{
   /** Set on read when the operator has acknowledged the entry. */
   reviewedAt?: number;
   reviewedBy?: string;
+  reviewNote?: string;
 }>;
 
-export type DeputyLedgerInput = Omit<DeputyLedgerEntry, "id" | "at" | "reviewedAt" | "reviewedBy"> & {
+export type DeputyLedgerInput = Omit<DeputyLedgerEntry, "id" | "at" | "reviewedAt" | "reviewedBy" | "reviewNote"> & {
   /** A stable id makes recording idempotent: a second record with the same id is ignored. */
   id?: string;
   at?: number;
 };
 
+const CONTROL_CHARS = /[\x00-\x1f\x7f-\x9f]/;
+export const DeputyAckSchema = z.strictObject({
+  // Validate before trimming so a leading or trailing control cannot disappear.
+  note: z.string().refine(value => !CONTROL_CHARS.test(value)).trim().min(1).max(1024).optional(),
+});
+
+type Review = { at: number; by: string; note?: string };
+
 type LedgerLine =
   | { type: "entry"; entry: DeputyLedgerEntry }
-  | { type: "review"; id: string; at: number; by: string };
+  | ({ type: "review"; id: string } & Review);
 
 export type DeputyLedgerQuery = {
   since?: number;
@@ -123,13 +133,15 @@ export class DeputyLedger {
   }
 
   /** Marks an entry reviewed by appending a review line. A second ack keeps the first. */
-  ack(id: string, by: string): DeputyLedgerEntry {
+  ack(id: string, by: string, note?: string): DeputyLedgerEntry {
+    const parsed = DeputyAckSchema.safeParse({ note });
+    if (!parsed.success) throw new DeputyLedgerError("A review note must contain 1 to 1024 printable characters.", 400);
     const { entries, reviews, needsNewline } = this.read();
     const entry = entries.get(id);
     if (!entry) throw new DeputyLedgerError(`no ledger entry ${id}`, 404);
     const earlier = reviews.get(id);
     if (earlier) return withReview(entry, earlier);
-    const review = { type: "review" as const, id, at: this.now(), by };
+    const review = { type: "review" as const, id, at: this.now(), by, ...parsed.data };
     this.append(review, needsNewline);
     return withReview(entry, review);
   }
@@ -139,9 +151,9 @@ export class DeputyLedger {
     appendFileSync(this.path, `${needsNewline ? "\n" : ""}${JSON.stringify(line)}\n`, { encoding: "utf8", mode: 0o600 });
   }
 
-  private read(): { needsNewline: boolean; entries: Map<string, DeputyLedgerEntry>; reviews: Map<string, { at: number; by: string }> } {
+  private read(): { needsNewline: boolean; entries: Map<string, DeputyLedgerEntry>; reviews: Map<string, Review> } {
     const entries = new Map<string, DeputyLedgerEntry>();
-    const reviews = new Map<string, { at: number; by: string }>();
+    const reviews = new Map<string, Review>();
     const text = existsSync(this.path) ? readFileSync(this.path, "utf8") : "";
     for (const raw of text.split("\n")) {
       if (!raw.trim()) continue;
@@ -151,15 +163,18 @@ export class DeputyLedger {
         entries.set(line.entry.id, Object.freeze(line.entry));
       } else if (line?.type === "review" && entries.has(line.id) && !reviews.has(line.id)
         && Number.isFinite(line.at) && typeof line.by === "string") {
-        reviews.set(line.id, { at: line.at, by: line.by });
+        reviews.set(line.id, line);
       }
     }
     return { entries, reviews, needsNewline: text.length > 0 && !text.endsWith("\n") };
   }
 }
 
-function withReview(entry: DeputyLedgerEntry, review: { at: number; by: string } | undefined): DeputyLedgerEntry {
-  return review ? Object.freeze({ ...entry, reviewedAt: review.at, reviewedBy: review.by }) : entry;
+function withReview(entry: DeputyLedgerEntry, review: Review | undefined): DeputyLedgerEntry {
+  return review ? Object.freeze({
+    ...entry, reviewedAt: review.at, reviewedBy: review.by,
+    ...(typeof review.note === "string" ? { reviewNote: review.note } : {}),
+  }) : entry;
 }
 
 /** A lapsed operator ask whose window applied its `defaultAction`. */
