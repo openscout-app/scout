@@ -1,0 +1,7 @@
+{
+  "path": "packages/runtime/src/memory/store-durability.test.ts",
+  "symbol": "Bun.spawn",
+  "category": "test",
+  "reason": "spawns real processes that write one shared memory directory together; in-process stores cannot interleave a file write with another process's lock",
+  "owner": "runtime"
+}
