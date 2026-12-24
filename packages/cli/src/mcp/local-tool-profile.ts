@@ -98,7 +98,7 @@ export const LOCAL_MCP_TOOL_GROUPS = {
   chat: ["chat_status", "chat_catch_up", "chat_ack", "chat_post", "chat_react"],
   terminals: ["herdr_workspaces", "rex_start_agent", "rex_status", "session_send"],
   git: ["worktree_changes", "diff_read"],
-  memory: ["memory_search", "memory_get", "memory_put", "memory_supersede", "memory_forget"],
+  memory: ["memory_radar", "memory_search", "memory_get", "memory_put", "memory_supersede", "memory_forget"],
   work: ["skill_list", "skill_run", "flight_cancel", "label_brief", "label_feed", "label_cancel", "work_update", "work_retry", "work_move",
     "work_review", "work_lifecycle", "derived_read", "derived_write", "derived_pending"],
   // Scout's own board: what `/board` opens in the generated plugins.
@@ -274,7 +274,7 @@ export const LOCAL_MCP_TOOL_GROUP_DESCRIPTIONS: Record<keyof typeof LOCAL_MCP_TO
   chat: "Join and participate in Scout Chat channels",
   terminals: "Inspect Herdr/Rex terminals and send direct session input",
   git: "Read worktree changes and diffs",
-  memory: "Search, store, supersede, and forget durable scoped memory",
+  memory: "Catch up on, search, store, supersede, and forget scoped memory",
   work: "Skills, work runs, labels, retries, reviews, and derived views",
   tasks: "Plan swarms, claim, checkpoint, renew and release Scout board tasks",
   integrations: "Connect and manage Slack, Vercel Board, and external bridges",

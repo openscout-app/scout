@@ -1,10 +1,10 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import * as z from "zod/v4";
-import { MemoryStore, MemoryValidationError } from "@openscout/runtime/memory";
+import { MemoryStore, MemoryValidationError, type MemoryEntry } from "@openscout/runtime/memory";
 
-export const SCOUT_MEMORY_TOOLS = ["memory_search", "memory_get", "memory_put", "memory_supersede", "memory_forget"] as const;
+export const SCOUT_MEMORY_TOOLS = ["memory_radar", "memory_search", "memory_get", "memory_put", "memory_supersede", "memory_forget"] as const;
 
-const SCOPE_TEXT = 'A scope is "operator", "project:<slug>" or "role:<name>" (lowercase letters, digits, ".", "_" or "-").';
+const SCOPE_TEXT = 'A scope is "operator", "project:<slug>", "role:<name>", "repo:<slug>", "workspace:<slug>" or "room:<slug>" (lowercase letters, digits, ".", "_" or "-").';
 
 const scope = z.string().min(1).max(160).describe(SCOPE_TEXT);
 const trust = z.enum(["explicit", "receipt", "inferred"])
@@ -12,15 +12,44 @@ const trust = z.enum(["explicit", "receipt", "inferred"])
 const tags = z.array(z.string().min(1).max(64)).max(32);
 
 export type MemoryToolDependencies = {
-  /** Environment for the default ledger path (OPENSCOUT_MEMORY_DB, OPENSCOUT_HOME). */
+  /** Environment for the memory files and index. */
   env?: Record<string, string | undefined>;
-  /** Open the ledger for one call. Overrides env. */
+  /** Open the store for one call. Overrides env. */
   openStore?: () => MemoryStore;
   now?: () => number;
 };
 
-function result(value: unknown) {
-  return { content: [{ type: "text" as const, text: JSON.stringify(value, null, 2) }] };
+function result(value: unknown, compact = false) {
+  return { content: [{ type: "text" as const, text: JSON.stringify(value, null, compact ? 0 : 2) }] };
+}
+
+const radarInput = z.strictObject({
+  scopes: z.array(scope).min(1).max(16).describe(`Catch up only on these scopes. ${SCOPE_TEXT}`),
+  limit: z.number().int().min(1).max(100).default(20),
+  maxBytes: z.number().int().min(1).max(16_384).default(4096)
+    .describe("UTF-8 budget for the compact JSON headers array. An empty pack costs zero bytes."),
+});
+
+function radarHeader(entry: MemoryEntry) {
+  const { id, scope, title, pinned, workspaceId, ownerId, trust, sourceRef, verifiedAt, updatedAt, ttlAt } = entry;
+  return { id, scope, title, pinned, workspaceId, ownerId, trust, sourceRef, verifiedAt, updatedAt, ttlAt,
+    bodyBytes: Buffer.byteLength(entry.body) };
+}
+
+function memoryRadar(store: MemoryStore, { scopes, limit, maxBytes }: z.infer<typeof radarInput>) {
+  // Look ahead one row to signal truncation without reading the whole store.
+  const entries = store.list({ scopes, limit: limit + 1 });
+  const headers: ReturnType<typeof radarHeader>[] = [];
+  let bytes = 0;
+  for (const entry of entries) {
+    if (headers.length === limit) break;
+    const header = radarHeader(entry);
+    const size = Buffer.byteLength(JSON.stringify(header)) + (headers.length ? 1 : 2); // comma or brackets
+    if (bytes + size > maxBytes) continue;
+    bytes += size;
+    headers.push(header);
+  }
+  return { headers, bytes, maxBytes, truncated: headers.length < entries.length };
 }
 
 function failure(code: string, message: string) {
@@ -28,17 +57,16 @@ function failure(code: string, message: string) {
 }
 
 /**
- * Register the scoped memory tools. Each call opens the local ledger, does one
+ * Register the scoped memory tools. Each call opens the local store, does one
  * thing and closes it, so the tools need no broker and no daemon.
  */
 export function registerMemoryTools(server: McpServer, deps: MemoryToolDependencies = {}): void {
-  const openStore = deps.openStore ?? (() => new MemoryStore(deps.env ? { env: deps.env } : {}));
   const now = deps.now ?? Date.now;
-  const withStore = async (run: (store: MemoryStore) => unknown) => {
+  const withStore = async (run: (store: MemoryStore) => unknown, options: { autoMigrateLegacy?: boolean; compact?: boolean } = {}) => {
     let store: MemoryStore | undefined;
     try {
-      store = openStore();
-      return result(run(store));
+      store = deps.openStore?.() ?? new MemoryStore({ env: deps.env, autoMigrateLegacy: options.autoMigrateLegacy });
+      return result(run(store), options.compact);
     } catch (error) {
       if (error instanceof MemoryValidationError) return failure(error.code, error.message);
       throw error;
@@ -48,11 +76,24 @@ export function registerMemoryTools(server: McpServer, deps: MemoryToolDependenc
   };
 
   server.registerTool(
+    "memory_radar",
+    {
+      title: "Memory · Radar",
+      description:
+        "Catch up on active local Markdown memory in explicit scopes. Returns pinned-first headers with provenance, " +
+        "not bodies. Use memory_get with a header id to read the full entry.",
+      inputSchema: radarInput,
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
+    },
+    async (args) => withStore((store) => memoryRadar(store, args), { autoMigrateLegacy: false, compact: true }),
+  );
+
+  server.registerTool(
     "memory_search",
     {
       title: "Memory · Search",
       description:
-        "Full-text search of scoped Scout memory: durable notes the operator, projects and roles keep across sessions and harnesses. " +
+        "Full-text search of scoped Scout memory: durable notes shared across sessions and harnesses. " +
         "Results are ranked, newest first among equals, and leave out superseded, forgotten and expired entries unless includeSuperseded is set. " +
         "Read a hit in full with memory_get.",
       inputSchema: z.strictObject({

@@ -1,9 +1,12 @@
-import { resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 
 import {
+  MEMORY_ENTRIES_DIRNAME,
   MemoryStore,
   MemoryValidationError,
+  migrateLegacyMemorySqlite,
   type MemoryEntry,
+  type MemoryStoreOptions,
   type MemorySearchHit,
   type MemoryTrust,
 } from "@openscout/runtime/memory";
@@ -26,13 +29,18 @@ export function renderMemoryCommandHelp(): string {
     "  scout memory forget <id>",
     "  scout memory hot-block [--scope <scope>]... [--max-bytes <n>]",
     "  scout memory sync [--dir <path>]",
+    "  scout memory migrate [--dry-run | --apply] [--json]",
+    "  scout memory rebuild [--json]",
     "",
-    "Scoped, durable memory shared by every harness on this machine. A scope is",
-    "operator, project:<slug> or role:<name>. Entries are never edited in place:",
-    "supersede replaces one, forget hides one. Every subcommand takes --json.",
+    "Scopes: operator, project:<slug>, role:<name>, repo:<slug>, workspace:<slug>, room:<slug>.",
+    "Supersede replaces an entry; forget hides it. Every subcommand takes --json.",
     "",
-    "The ledger is a local SQLite file (OPENSCOUT_MEMORY_DB overrides its path).",
-    "sync writes a read-only Markdown mirror of each scope next to it.",
+    "Memory lives in Markdown under $OPENSCOUT_HOME/memory/entries/.",
+    "migrate previews legacy memory.sqlite rows by default. --apply exports missing",
+    "files and keeps the database as a backup. Run the preview before opening the",
+    "store with other commands, which can migrate automatically on first use.",
+    "rebuild indexes the files in $OPENSCOUT_HOME/cache/memory/index.sqlite.",
+    "sync writes a separate Markdown summary per scope.",
     "",
     "Examples:",
     "  scout memory put --scope operator --title \"Prefers bun\" --body \"Use bun, not npm.\" --pinned",
@@ -140,10 +148,14 @@ function renderList(entries: MemoryEntry[] | MemorySearchHit[], empty: string): 
   return entries.length ? entries.map(renderEntry).join("\n\n") : empty;
 }
 
-async function withStore<T>(context: ScoutCommandContext, run: (store: MemoryStore) => T): Promise<T> {
+async function withStore<T>(
+  context: ScoutCommandContext,
+  run: (store: MemoryStore) => T,
+  options: Pick<MemoryStoreOptions, "autoMigrateLegacy"> = {},
+): Promise<T> {
   let store: MemoryStore | undefined;
   try {
-    store = new MemoryStore({ env: context.env });
+    store = new MemoryStore({ env: context.env, ...options });
     return run(store);
   } catch (error) {
     if (error instanceof MemoryValidationError) throw new ScoutCliError(error.message);
@@ -159,6 +171,46 @@ export async function runMemoryCommand(context: ScoutCommandContext, args: strin
     context.output.writeText(renderMemoryCommandHelp());
     return;
   }
+  if (command === "migrate") {
+    const flags = args.slice(1);
+    const apply = flags.includes("--apply");
+    if (flags.some((flag) => !["--apply", "--dry-run", "--json"].includes(flag)) || (apply && flags.includes("--dry-run"))) {
+      throw new ScoutCliError("usage: scout memory migrate [--dry-run | --apply] [--json]");
+    }
+
+    // Opening MemoryStore would create the cache and could auto-export before the preview.
+    // Match the store's directory fallback when only a cache path is configured.
+    const db = context.env.OPENSCOUT_MEMORY_DB?.trim();
+    const memoryDir = context.env.OPENSCOUT_MEMORY_DIR?.trim() || (db && db !== ":memory:" ? dirname(db) : undefined);
+    const { items, ...report } = migrateLegacyMemorySqlite({ env: context.env, memoryDir, dryRun: !apply });
+    const entriesDir = join(report.memoryDir, MEMORY_ENTRIES_DIRNAME);
+    const sample = items.filter((item) => item.action === "write").slice(0, 5);
+    const backupPath = report.found ? report.legacyPath : null;
+    context.output.writeValue({ ...report, entriesDir, sample, backupPath }, (value) => {
+      if (!value.found) return `No legacy database at ${value.legacyPath}. Nothing to export.`;
+      return [
+        `${value.dryRun ? "Dry run: would export" : "Exported"} ${value.written} of ${value.total} rows to ${value.entriesDir} (${value.skipped} skipped).`,
+        ...value.sample.map((item) => `  ${item.id}  ${item.scope}  ${item.title}`),
+        value.dryRun
+          ? "Nothing written. Run scout memory migrate --apply to export."
+          : `Legacy database kept untouched as backup: ${value.backupPath}`,
+      ].join("\n");
+    });
+    return;
+  }
+  if (command === "rebuild") {
+    if (args.slice(1).some((flag) => flag !== "--json")) throw new ScoutCliError("usage: scout memory rebuild [--json]");
+    const result = await withStore(context, (store) => ({
+      cachePath: store.path,
+      ...store.rebuildIndexFromFiles(),
+    }), { autoMigrateLegacy: false });
+    context.output.writeValue(result, (value) => [
+      `Indexed ${value.indexed} entries in ${value.cachePath} (${value.skipped.length} skipped).`,
+      ...value.skipped.map(({ file, reason }) => `  ${file}: ${reason}`),
+    ].join("\n"));
+    return;
+  }
+
   const parsed = parseArgs(args.slice(1));
 
   switch (command) {
