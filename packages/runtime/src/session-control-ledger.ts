@@ -34,6 +34,7 @@ export interface SessionControlOperationRecord {
   sessionId: string;
   intent: SessionControlIntent;
   urgent: boolean;
+  allowUiFallback: boolean;
   prompt: string | null;
   promptDigest: string;
   reason: string | null;
@@ -60,6 +61,7 @@ export interface EnqueueSessionControlInput {
   sessionId: string;
   intent: SessionControlIntent;
   urgent?: boolean;
+  allowUiFallback?: boolean;
   prompt?: string | null;
   reason?: string | null;
   expectedTurnId?: string | null;
@@ -86,6 +88,7 @@ CREATE TABLE IF NOT EXISTS session_control_operations (
   session_id           TEXT NOT NULL,
   intent               TEXT NOT NULL,
   urgent               INTEGER NOT NULL DEFAULT 0,
+  allow_ui_fallback    INTEGER NOT NULL DEFAULT 1,
   prompt               TEXT,
   prompt_digest        TEXT NOT NULL,
   reason               TEXT,
@@ -119,6 +122,7 @@ type SqlRow = {
   session_id: string;
   intent: SessionControlIntent;
   urgent: number;
+  allow_ui_fallback: number;
   prompt: string | null;
   prompt_digest: string;
   reason: string | null;
@@ -147,6 +151,7 @@ function rowToRecord(row: SqlRow): SessionControlOperationRecord {
     sessionId: row.session_id,
     intent: row.intent,
     urgent: row.urgent === 1,
+    allowUiFallback: row.allow_ui_fallback !== 0,
     prompt: row.prompt,
     promptDigest: row.prompt_digest,
     reason: row.reason,
@@ -199,6 +204,12 @@ export class SessionControlLedger {
     this.now = options.now ?? (() => Date.now());
     this.onPendingChange = options.onPendingChange;
     this.db.exec(SESSION_CONTROL_OPERATIONS_SQL);
+    const columns = this.db
+      .query<{ name: string }>("PRAGMA table_info(session_control_operations)")
+      .all();
+    if (!columns.some((col) => col.name === "allow_ui_fallback")) {
+      this.db.exec("ALTER TABLE session_control_operations ADD COLUMN allow_ui_fallback INTEGER NOT NULL DEFAULT 1");
+    }
   }
 
   private notifyPending(sessionId: string): void {
@@ -246,11 +257,11 @@ export class SessionControlLedger {
       this.db
         .query(
           `INSERT INTO session_control_operations (
-            id, request_id, session_id, intent, urgent, prompt, prompt_digest, reason,
+            id, request_id, session_id, intent, urgent, allow_ui_fallback, prompt, prompt_digest, reason,
             expected_turn_id, authority_tier, actor_id, requester_session_id,
             attribution_json, target_harness, target_holder, status, rung, lease_id,
             lease_expires_at, method, transport, detail, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', NULL, NULL, NULL, NULL, NULL, NULL, ?, ?)`,
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', NULL, NULL, NULL, NULL, NULL, NULL, ?, ?)`,
         )
         .run(
           id,
@@ -258,6 +269,7 @@ export class SessionControlLedger {
           sessionId,
           input.intent,
           input.urgent ? 1 : 0,
+          input.allowUiFallback === false ? 0 : 1,
           prompt,
           promptDigest,
           input.reason ?? null,
@@ -426,6 +438,12 @@ export class SessionControlLedger {
       method?: string | null;
       transport?: string | null;
       detail?: string | null;
+      /**
+       * Set true only when the actuator explicitly proved no external write
+       * occurred prior to refusal (for example `no_active_turn`, `turn_changed`,
+       * `ui_policy_denied`, or `nothingSent: true`).
+       */
+      provedNothingSent?: boolean;
     },
   ): SessionControlOperationRecord | null {
     const ts = this.now();
@@ -435,7 +453,9 @@ export class SessionControlLedger {
       if (current.status !== "claimed" && current.status !== "submitted") return null;
       // Once submitted, an operation can never downgrade to refused_nothing_sent
       // unless the caller explicitly proved nothing was sent before the write.
-      const nextStatus = current.status === "submitted" && patch.status === "refused_nothing_sent"
+      const nextStatus = current.status === "submitted"
+        && patch.status === "refused_nothing_sent"
+        && patch.provedNothingSent !== true
         ? "uncertain"
         : patch.status;
       this.db

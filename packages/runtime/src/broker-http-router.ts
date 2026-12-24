@@ -542,7 +542,7 @@ export type BrokerHttpRouterDeps = {
         interrupted: false;
         sessionId: string;
         nodeId?: string;
-        code: "not_found" | "remote_unreachable" | "ui_policy_denied" | "no_live_surface" | "no_active_turn" | "unconfirmed";
+        code: "not_found" | "remote_unreachable" | "ui_policy_denied" | "no_live_surface" | "no_active_turn" | "turn_changed" | "unconfirmed";
         method: string | null;
         transport: string | null;
         reason?: string;
@@ -568,7 +568,7 @@ export type BrokerHttpRouterDeps = {
         steered: false;
         sessionId: string;
         nodeId?: string;
-        code: "not_found" | "remote_unreachable" | "steer_unsupported" | "no_active_turn" | "steer_failed" | "ui_policy_denied" | "no_live_surface" | "invalid_prompt";
+        code: "not_found" | "remote_unreachable" | "steer_unsupported" | "no_active_turn" | "turn_changed" | "steer_failed" | "ui_policy_denied" | "no_live_surface" | "invalid_prompt";
         method: string | null;
         transport: string | null;
         reason?: string;

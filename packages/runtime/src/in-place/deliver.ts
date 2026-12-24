@@ -803,6 +803,8 @@ export async function deliverInPlace(
     mode?: "submit" | "steer" | "draft";
     /** An explicit Codex submit may open a stopped thread in the desktop app. */
     openAppIfNeeded?: boolean;
+    /** When false (e.g. protocol-only mesh peers), refuse desktop GUI and Scout Computer fallback. */
+    allowGuiFallback?: boolean;
     beforeKeystroke?: BeforeKeystroke;
   },
   deps: DeliverInPlaceDeps = {},
@@ -906,6 +908,16 @@ export async function deliverInPlace(
     if (!held && (!openCodex || candidates.held)) return { ok: false, code: "not_live" };
     const location = CODEX_APP_LOCATION;
     const via = "scout-computer" as const;
+    if (input.allowGuiFallback === false) {
+      return {
+        ok: false,
+        code: "in_place_failed",
+        via,
+        location,
+        nothingSent: true,
+        detail: "ui_policy_denied: In-place desktop GUI fallback is forbidden for this authority tier. Nothing was sent.",
+      };
+    }
     const activity = await (deps.codexActivity ?? codexActivity)(sessionId).catch(() => "unknown" as const);
     const isSteer = input.mode === "steer";
     if (activity === "unknown") {
@@ -1018,9 +1030,29 @@ export async function deliverInPlace(
   }
   const desktopSessionId = order.includes("terminal") ? claudeDesktopSessionId(candidates.claude) : null;
   if (desktopSessionId && candidates.claude) {
+    if (input.allowGuiFallback === false) {
+      return {
+        ok: false,
+        code: "in_place_failed",
+        via: "scout-computer",
+        location: CLAUDE_APP_LOCATION,
+        nothingSent: true,
+        detail: "ui_policy_denied: In-place desktop GUI fallback is forbidden for this authority tier. Nothing was sent.",
+      };
+    }
     return deliverToClaudeApp(desktopSessionId, candidates.claude, body, deps, before, input.mode === "steer");
   }
   if (!order.includes("terminal") || candidates.terminalPid === null) return { ok: false, code: "not_live" };
+  if (input.allowGuiFallback === false) {
+    return {
+      ok: false,
+      code: "in_place_failed",
+      via: "scout-computer",
+      location: "terminal",
+      nothingSent: true,
+      detail: "ui_policy_denied: In-place desktop GUI fallback is forbidden for this authority tier. Nothing was sent.",
+    };
+  }
   const tty = await (deps.ttyForPid ?? ttyForPid)(candidates.terminalPid).catch(() => null);
   if (!tty) return { ok: false, code: "not_live" };
   // The sender's own tab: typing there would feed it its own words.

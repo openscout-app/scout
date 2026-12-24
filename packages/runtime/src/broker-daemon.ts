@@ -82,7 +82,7 @@ import {
   type SessionControlOperationRecord,
 } from "./session-control-ledger.js";
 import { syncControlSignalMarker } from "./session-control-hooks.js";
-import type { SessionControlAuthorityTier } from "./session-control-authority.js";
+import { isSelfTargetedControl, type SessionControlAuthorityTier } from "./session-control-authority.js";
 import { endpointMatchesTargetSession } from "./broker-endpoint-selection.js";
 import {
   endpointMatchesTargetSessionAddress,
@@ -6540,6 +6540,7 @@ async function drainSessionControlQueue(sessionId: string): Promise<boolean> {
           body,
           requireExactHarness: true,
           mode: "submit",
+          allowGuiFallback: record.allowUiFallback,
         });
         if (delivered.ok) {
           sessionControlLedger.settle(record.id, leaseId, {
@@ -6551,11 +6552,18 @@ async function drainSessionControlQueue(sessionId: string): Promise<boolean> {
           return true;
         }
         if (delivered.code === "busy" || delivered.code === "session_blocked") {
-          // Prove nothing was sent before requeueing cleanly: cannot downgrade
-          // post-submit automatically, so record blocked/uncertain honestly.
           sessionControlLedger.settle(record.id, leaseId, {
             status: "blocked",
             detail: "detail" in delivered ? delivered.detail : delivered.code,
+          });
+          return false;
+        }
+        if ("nothingSent" in delivered && delivered.nothingSent === true) {
+          const policyDenied = delivered.detail.includes("ui_policy_denied");
+          sessionControlLedger.settle(record.id, leaseId, {
+            status: policyDenied ? "blocked" : "refused_nothing_sent",
+            provedNothingSent: true,
+            detail: delivered.detail,
           });
           return false;
         }
@@ -6784,11 +6792,41 @@ async function controlBrokerSession(
   }
 
   const resolvedSessionId = target.endpoint.sessionId ?? id;
+  const knownTargetSessionIds = [
+    id,
+    target.endpoint.id,
+    target.endpoint.sessionId,
+    typeof target.endpoint.metadata?.externalSessionId === "string" ? target.endpoint.metadata.externalSessionId : undefined,
+    typeof target.endpoint.metadata?.threadId === "string" ? target.endpoint.metadata.threadId : undefined,
+    typeof target.endpoint.metadata?.sessionId === "string" ? target.endpoint.metadata.sessionId : undefined,
+  ].filter((value): value is string => typeof value === "string" && value.trim().length > 0);
+  if (isSelfTargetedControl({
+    targetSessionId: resolvedSessionId,
+    targetAgentId: target.endpoint.agentId,
+    requesterSessionId: options.requesterSessionId,
+    actorId: options.attribution.actorId,
+    rootActorId: options.attribution.rootActorId,
+    knownTargetSessionIds,
+  })) {
+    return {
+      ok: false,
+      status: "refused_nothing_sent",
+      sessionId: resolvedSessionId,
+      nodeId,
+      intent: options.intent,
+      authorityTier: options.authorityTier,
+      method: null,
+      transport: null,
+      code: "self_target_forbidden",
+      detail: "A session cannot issue control commands to itself.",
+    };
+  }
   const enqueued = sessionControlLedger?.enqueueOrGet({
     requestId: options.requestId,
     sessionId: resolvedSessionId,
     intent: options.intent,
     urgent: options.urgent,
+    allowUiFallback: options.allowUiFallback,
     prompt: options.prompt ?? null,
     reason: options.reason ?? null,
     expectedTurnId: options.expectedTurnId ?? null,
@@ -6816,6 +6854,22 @@ async function controlBrokerSession(
         record: prev,
       };
     }
+    if (prev.status === "claimed") {
+      return {
+        ok: false,
+        status: "claimed",
+        operationId: prev.id,
+        sessionId: resolvedSessionId,
+        nodeId,
+        intent: options.intent,
+        authorityTier: prev.authorityTier,
+        method: prev.method,
+        transport: prev.transport,
+        code: "operation_in_flight",
+        detail: prev.detail ?? "Control operation is already in flight on another rung.",
+        record: prev,
+      };
+    }
     if (prev.status === "submitted" || prev.status === "uncertain") {
       return {
         ok: false,
@@ -6838,9 +6892,12 @@ async function controlBrokerSession(
   if (options.intent === "queue") {
     const drained = await drainSessionControlQueue(resolvedSessionId).catch(() => false);
     const updated = record ? sessionControlLedger?.get(record.id) ?? record : undefined;
+    const uiDenied = !drained
+      && (updated?.status === "blocked" || updated?.status === "refused_nothing_sent")
+      && typeof updated.detail === "string" && updated.detail.includes("ui_policy_denied");
     return {
-      ok: true,
-      status: drained ? (updated?.status ?? "accepted") : "queued",
+      ok: !uiDenied,
+      status: drained ? (updated?.status ?? "accepted") : (updated?.status ?? "queued"),
       ...(updated ? { operationId: updated.id, record: updated } : {}),
       sessionId: resolvedSessionId,
       nodeId,
@@ -6848,9 +6905,10 @@ async function controlBrokerSession(
       authorityTier: options.authorityTier,
       method: updated?.method ?? null,
       transport: updated?.transport ?? null,
+      ...(uiDenied ? { code: "ui_policy_denied" } : {}),
       detail: drained
         ? (updated?.detail ?? "Delivered immediately because session was idle.")
-        : "Durably queued until the active turn completes.",
+        : (updated?.detail ?? "Durably queued until the active turn completes."),
     };
   }
 
@@ -6881,6 +6939,23 @@ async function controlBrokerSession(
       };
     }
     const claim = record ? sessionControlLedger?.claimForRung(record.id, { rung: "managed_protocol" }) : null;
+    if (record && !claim) {
+      const current = sessionControlLedger?.get(record.id) ?? record;
+      return {
+        ok: false,
+        status: current.status,
+        operationId: current.id,
+        sessionId: resolvedSessionId,
+        nodeId,
+        intent: "cancel",
+        authorityTier: options.authorityTier,
+        method: current.method,
+        transport: current.transport,
+        code: "operation_in_flight",
+        detail: "Control operation is already claimed or settled by another rung.",
+        record: current,
+      };
+    }
     if (record && claim) sessionControlLedger?.markSubmitted(record.id, claim.leaseId, { method: "flight:cancel", transport: target.endpoint.transport ?? null });
     const cancelled = await cancelBrokerFlight(activeFlight.id, {
       reason: options.reason ?? "Cancelled via session control.",
@@ -6913,22 +6988,64 @@ async function controlBrokerSession(
 
   if (options.intent === "interrupt") {
     const claim = record ? sessionControlLedger?.claimForRung(record.id, { rung: "managed_protocol" }) : null;
-    const res = await interruptBrokerSession(resolvedSessionId, {
-      ...(options.force ? { force: true } : {}),
-      ...(options.reason ? { reason: options.reason } : {}),
-      attribution: options.attribution,
-      allowUiFallback: options.allowUiFallback,
-      allowRemoteForward: false,
-    });
+    if (record && !claim) {
+      const current = sessionControlLedger?.get(record.id) ?? record;
+      return {
+        ok: false,
+        status: current.status,
+        operationId: current.id,
+        sessionId: resolvedSessionId,
+        nodeId,
+        intent: "interrupt",
+        authorityTier: options.authorityTier,
+        method: current.method,
+        transport: current.transport,
+        code: "operation_in_flight",
+        detail: "Control operation is already claimed or settled by another rung.",
+        record: current,
+      };
+    }
     if (record && claim) {
+      sessionControlLedger?.markSubmitted(record.id, claim.leaseId, {
+        method: "session:interrupt",
+        transport: target.endpoint.transport ?? null,
+      });
+    }
+    let res: Awaited<ReturnType<typeof interruptBrokerSession>>;
+    try {
+      res = await interruptBrokerSession(resolvedSessionId, {
+        ...(options.force ? { force: true } : {}),
+        ...(options.reason ? { reason: options.reason } : {}),
+        ...(options.expectedTurnId ? { expectedTurnId: options.expectedTurnId } : {}),
+        attribution: options.attribution,
+        allowUiFallback: options.allowUiFallback,
+        allowRemoteForward: false,
+      });
+    } catch (error) {
+      if (record && claim) {
+        sessionControlLedger?.settle(record.id, claim.leaseId, {
+          status: "uncertain",
+          detail: error instanceof Error ? error.message : String(error),
+        });
+      }
+      throw error;
+    }
+    if (record && claim) {
+      const provedNothingSent = !res.ok && (
+        res.code === "no_active_turn"
+        || res.code === "turn_changed"
+        || res.code === "ui_policy_denied"
+        || res.code === "no_live_surface"
+      );
       sessionControlLedger?.settle(record.id, claim.leaseId, {
         status: res.ok
           ? "confirmed"
           : res.reason === "session_blocked"
             ? "blocked"
-            : res.code === "no_active_turn" || res.code === "ui_policy_denied" || res.code === "no_live_surface"
+            : provedNothingSent
               ? "refused_nothing_sent"
               : "uncertain",
+        provedNothingSent,
         method: res.method,
         transport: res.transport,
         detail: res.detail ?? null,
@@ -6952,22 +7069,65 @@ async function controlBrokerSession(
 
   // intent === "steer"
   const claim = record ? sessionControlLedger?.claimForRung(record.id, { rung: "managed_protocol" }) : null;
-  const res = await steerBrokerSession(resolvedSessionId, {
-    prompt: options.prompt ?? "",
-    requestId: options.requestId,
-    attribution: options.attribution,
-    allowUiFallback: options.allowUiFallback,
-    allowRemoteForward: false,
-  });
+  if (record && !claim) {
+    const current = sessionControlLedger?.get(record.id) ?? record;
+    return {
+      ok: false,
+      status: current.status,
+      operationId: current.id,
+      sessionId: resolvedSessionId,
+      nodeId,
+      intent: "steer",
+      authorityTier: options.authorityTier,
+      method: current.method,
+      transport: current.transport,
+      code: "operation_in_flight",
+      detail: "Control operation is already claimed or settled by another rung.",
+      record: current,
+    };
+  }
   if (record && claim) {
+    sessionControlLedger?.markSubmitted(record.id, claim.leaseId, {
+      method: "session:steer",
+      transport: target.endpoint.transport ?? null,
+    });
+  }
+  let res: Awaited<ReturnType<typeof steerBrokerSession>>;
+  try {
+    res = await steerBrokerSession(resolvedSessionId, {
+      prompt: options.prompt ?? "",
+      requestId: options.requestId,
+      ...(options.expectedTurnId ? { expectedTurnId: options.expectedTurnId } : {}),
+      attribution: options.attribution,
+      allowUiFallback: options.allowUiFallback,
+      allowRemoteForward: false,
+    });
+  } catch (error) {
+    if (record && claim) {
+      sessionControlLedger?.settle(record.id, claim.leaseId, {
+        status: "uncertain",
+        detail: error instanceof Error ? error.message : String(error),
+      });
+    }
+    throw error;
+  }
+  if (record && claim) {
+    const provedNothingSent = !res.ok && (
+      res.code === "no_active_turn"
+      || res.code === "turn_changed"
+      || res.code === "steer_unsupported"
+      || res.code === "ui_policy_denied"
+      || res.code === "no_live_surface"
+    );
     sessionControlLedger?.settle(record.id, claim.leaseId, {
       status: res.ok
         ? "accepted"
         : res.reason === "session_blocked" || res.reason === "user_draft_present"
           ? "blocked"
-          : res.code === "no_active_turn" || res.code === "steer_unsupported" || res.code === "ui_policy_denied" || res.code === "no_live_surface"
+          : provedNothingSent
             ? "refused_nothing_sent"
             : "uncertain",
+      provedNothingSent,
       method: res.method,
       transport: res.transport,
       detail: res.detail ?? null,
@@ -7011,7 +7171,7 @@ function findActiveFlightForLocalEndpoint(endpoint: AgentEndpoint, matchSession 
 
 async function interruptBrokerSession(
   id: string,
-  options: { force?: boolean; reason?: string; host?: string; attribution?: ScoutAttribution; allowUiFallback?: boolean; allowRemoteForward: boolean },
+  options: { force?: boolean; reason?: string; expectedTurnId?: string; host?: string; attribution?: ScoutAttribution; allowUiFallback?: boolean; allowRemoteForward: boolean },
 ): Promise<
   | {
       ok: true;
@@ -7030,7 +7190,7 @@ async function interruptBrokerSession(
       interrupted: false;
       sessionId: string;
       nodeId?: string;
-      code: "not_found" | "remote_unreachable" | "ui_policy_denied" | "no_live_surface" | "no_active_turn" | "unconfirmed";
+      code: "not_found" | "remote_unreachable" | "ui_policy_denied" | "no_live_surface" | "no_active_turn" | "turn_changed" | "unconfirmed";
       method: string | null;
       transport: string | null;
       reason?: string;
@@ -7167,6 +7327,7 @@ async function interruptBrokerSession(
       ...(cancelledFlightId ? { flightId: cancelledFlightId } : {}),
       ...(options.force ? { force: true } : {}),
       ...(options.reason ? { reason: options.reason } : {}),
+      ...(options.expectedTurnId ? { expectedTurnId: options.expectedTurnId } : {}),
     },
     brokerTurnActuatorDeps(options.attribution, options.allowUiFallback === true),
   );
@@ -7199,6 +7360,7 @@ async function interruptBrokerSession(
     direct.reason === "ui_policy_denied"
     || direct.reason === "no_live_surface"
     || direct.reason === "no_active_turn"
+    || direct.reason === "turn_changed"
   ) ? direct.reason : "unconfirmed";
   return {
     ok: false,
@@ -7215,7 +7377,7 @@ async function interruptBrokerSession(
 
 async function steerBrokerSession(
   id: string,
-  options: SteerOptions & { host?: string; allowUiFallback?: boolean },
+  options: SteerOptions & { host?: string; expectedTurnId?: string; allowUiFallback?: boolean },
 ): Promise<
   | SteerReceipt & {
       ok: true;
@@ -7232,7 +7394,7 @@ async function steerBrokerSession(
       steered: false;
       sessionId: string;
       nodeId?: string;
-      code: "not_found" | "remote_unreachable" | "steer_unsupported" | "no_active_turn" | "steer_failed" | "ui_policy_denied" | "no_live_surface" | "invalid_prompt";
+      code: "not_found" | "remote_unreachable" | "steer_unsupported" | "no_active_turn" | "turn_changed" | "steer_failed" | "ui_policy_denied" | "no_live_surface" | "invalid_prompt";
       method: string | null;
       transport: string | null;
       reason?: string;
@@ -7344,7 +7506,10 @@ async function steerBrokerSession(
   const actuate = () => steerEndpointTurn(
     endpoint,
     prompt,
-    { ...(activeFlight ? { flightId: activeFlight.id, invocationId: activeFlight.invocationId } : {}) },
+    {
+      ...(activeFlight ? { flightId: activeFlight.id, invocationId: activeFlight.invocationId } : {}),
+      ...(options.expectedTurnId ? { expectedTurnId: options.expectedTurnId } : {}),
+    },
     brokerTurnActuatorDeps(options.attribution, options.allowUiFallback === true),
   );
   const invocation = activeFlight
@@ -7370,6 +7535,7 @@ async function steerBrokerSession(
   const code = (
     steered.reason === "steer_unsupported"
     || steered.reason === "no_active_turn"
+    || steered.reason === "turn_changed"
     || steered.reason === "ui_policy_denied"
     || steered.reason === "no_live_surface"
     || steered.reason === "invalid_prompt"

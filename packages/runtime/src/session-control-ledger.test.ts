@@ -120,4 +120,29 @@ describe("SessionControlLedger", () => {
     const second = ledger.claimNextPendingForSession("sess-1", { rung: "hook_post_tool", intents: ["queue", "steer"] });
     expect(second?.record.id).toBe(normal.id);
   });
+
+  test("persists allowUiFallback and allows provedNothingSent downgrade after submission checkpoint", () => {
+    const ledger = makeLedger(() => 2_000);
+    const { record } = ledger.enqueueOrGet({
+      requestId: "req-mesh-1",
+      sessionId: "sess-desktop",
+      intent: "queue",
+      allowUiFallback: false,
+      prompt: "protocol only",
+      authorityTier: "guest",
+      attribution: opAttr,
+    });
+    expect(record.allowUiFallback).toBe(false);
+    expect(ledger.get(record.id)?.allowUiFallback).toBe(false);
+
+    const claim = ledger.claimForRung(record.id, { rung: "managed_protocol", leaseId: "l-proto" });
+    expect(claim).not.toBeNull();
+    expect(ledger.markSubmitted(record.id, "l-proto")).toBe(true);
+    const settled = ledger.settle(record.id, "l-proto", {
+      status: "refused_nothing_sent",
+      provedNothingSent: true,
+      detail: "turn_changed",
+    });
+    expect(settled?.status).toBe("refused_nothing_sent");
+  });
 });

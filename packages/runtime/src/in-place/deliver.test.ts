@@ -934,6 +934,22 @@ describe("Phase 1: Codex managed daemon and mid-turn desktop steering", () => {
       expect(await deliverInPlace({ sessionId: SESSION, harness: "codex", body: "steer now", mode: "steer" }, base))
         .toEqual({ ok: true, via: "scout-computer", location: "the Codex desktop app" });
       expect(calls.filter((m) => m === "composer.send")).toHaveLength(1);
+
+      // Protocol-only authority (`allowGuiFallback: false`) refuses desktop GUI before touching Scout Computer.
+      const beforeDeniedCalls = calls.length;
+      expect(await deliverInPlace({
+        sessionId: SESSION,
+        harness: "codex",
+        body: "remote queue",
+        mode: "submit",
+        allowGuiFallback: false,
+      }, base)).toMatchObject({
+        ok: false,
+        code: "in_place_failed",
+        nothingSent: true,
+        detail: expect.stringContaining("ui_policy_denied"),
+      });
+      expect(calls.length).toBe(beforeDeniedCalls);
     } finally {
       await rm(folder, { recursive: true, force: true });
     }
