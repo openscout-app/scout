@@ -18,6 +18,7 @@ import { SUPPORTED_LOCAL_AGENT_HARNESSES } from "./local-agent-harnesses.js";
 import { claudeCredentialShellDirectives } from "@openscout/agent-sessions/claude-credential";
 import { boundedLogPipeCommand } from "@openscout/agent-sessions/local/bounded-log";
 import { randomUUID } from "node:crypto";
+import { homedir } from "node:os";
 import { existsSync, readFileSync } from "node:fs";
 import { mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
@@ -1241,29 +1242,73 @@ function hasClaudePermissionModeArg(launchArgs: string[]): boolean {
   );
 }
 
+/** Read-only tools: an `ask` rule on them never governs edits or commands. */
+const CLAUDE_READ_ONLY_TOOLS = new Set(["Read", "Glob", "Grep", "LS"]);
+
+function pathsOverlap(a: string, b: string): boolean {
+  const down = relative(a, b);
+  const up = relative(b, a);
+  const inside = (rel: string) => rel === "" || (!rel.startsWith(`..${sep}`) && rel !== ".." && !isAbsolute(rel));
+  return inside(down) || inside(up);
+}
+
+/**
+ * Whether a rule's path specifier can reach anything under `projectRoot`.
+ * Only absolute forms (`//abs`, `~/home`) point somewhere fixed; relative and
+ * unscoped rules, and non-path specifiers such as Bash commands, apply in
+ * every project.
+ */
+function ruleReachesProject(tool: string, pattern: string | null, projectRoot: string): boolean {
+  if (pattern === null || tool === "Bash") return true;
+  let absolute: string;
+  if (pattern.startsWith("//")) absolute = pattern.slice(1);
+  else if (pattern.startsWith("~/")) absolute = `${homedir()}/${pattern.slice(2)}`;
+  else return true;
+  const glob = absolute.search(/[*?[{]/);
+  const literal = glob === -1 ? absolute : absolute.slice(0, glob);
+  const prefix = glob === -1 ? literal : literal.slice(0, literal.lastIndexOf("/") + 1) || "/";
+  return pathsOverlap(resolve(projectRoot), resolve(prefix));
+}
+
+/**
+ * Whether one explicit operator deny/ask rule rules out `floor` for a launch in
+ * `projectRoot`. `acceptEdits` skips Claude's PermissionRequest hook for Edit,
+ * Write, and filesystem Bash commands (mv, cp, mkdir, rm, ...), so only those
+ * tools count for it. `auto` lets Claude approve any tool, so every rule counts
+ * except an `ask` on a read-only tool. A path-scoped rule that points at a
+ * folder outside `projectRoot` (a sibling worktree) never counts.
+ */
+function ruleBlocksFloor(raw: string, list: "deny" | "ask", floor: "acceptEdits" | "auto", projectRoot: string): boolean {
+  const parsed = parsePermissionRule(raw);
+  if (!parsed) return false;
+  if (floor === "acceptEdits") {
+    if (parsed.tool !== "Edit" && parsed.tool !== "Write" && parsed.tool !== "Bash") return false;
+  } else if (list === "ask" && CLAUDE_READ_ONLY_TOOLS.has(parsed.tool)) {
+    return false;
+  }
+  return ruleReachesProject(parsed.tool, parsed.pattern, projectRoot);
+}
+
+function rulesBlockFloor(
+  rules: Partial<{ deny: string[]; ask: string[] }> | undefined,
+  floor: "acceptEdits" | "auto",
+  projectRoot: string,
+): boolean {
+  return (rules?.deny ?? []).some((raw) => ruleBlocksFloor(raw, "deny", floor, projectRoot))
+    || (rules?.ask ?? []).some((raw) => ruleBlocksFloor(raw, "ask", floor, projectRoot));
+}
+
 function hasStricterOperatorRulesForFloor(
   policy: ContinuationPolicyFile,
   grantSource: string,
   floor: "acceptEdits" | "auto",
+  projectRoot: string,
 ): boolean {
   const projectGrant = grantSource.startsWith("project:")
     ? policy.grants.find((entry) => entry.scope === "project" && `project:${entry.path}` === grantSource)
     : undefined;
-  const rules = [
-    ...(policy.permissions?.deny ?? []),
-    ...(policy.permissions?.ask ?? []),
-    ...(projectGrant?.scope === "project" ? projectGrant.permissions?.deny ?? [] : []),
-    ...(projectGrant?.scope === "project" ? projectGrant.permissions?.ask ?? [] : []),
-  ];
-  if (rules.length === 0) return false;
-  if (floor === "auto") return true;
-  // `acceptEdits` skips Claude's PermissionRequest hook for Edit, Write, and
-  // filesystem Bash commands (mv, cp, mkdir, rm, ...): never enable it when
-  // explicit operator deny/ask rules govern Edit, Write, or Bash.
-  return rules.some((raw) => {
-    const parsed = parsePermissionRule(raw);
-    return parsed?.tool === "Edit" || parsed?.tool === "Write" || parsed?.tool === "Bash";
-  });
+  return rulesBlockFloor(policy.permissions, floor, projectRoot)
+    || (projectGrant?.scope === "project" && rulesBlockFloor(projectGrant.permissions, floor, projectRoot));
 }
 
 function continuationLevelRank(level: ContinuationLevel): number {
@@ -1273,6 +1318,10 @@ function continuationLevelRank(level: ContinuationLevel): number {
   return 0;
 }
 
+/**
+ * A stricter grant counts only inside the launch root itself. A grant on a
+ * sibling worktree under the same ancestor grant never governs this launch.
+ */
 function hasStricterChildGrantForFloor(
   policy: ContinuationPolicyFile,
   projectPath: string,
@@ -1287,27 +1336,27 @@ function hasStricterChildGrantForFloor(
     const rel = relative(root, childPath);
     if (!rel || rel === "." || rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) continue;
     if (continuationLevelRank(entry.level) < parentRank) return true;
-    const childRules = [
-      ...(entry.permissions?.deny ?? []),
-      ...(entry.permissions?.ask ?? []),
-    ];
-    if (childRules.length === 0) continue;
-    if (floor === "auto") return true;
-    if (childRules.some((raw) => {
-      const parsed = parsePermissionRule(raw);
-      return parsed?.tool === "Edit" || parsed?.tool === "Write" || parsed?.tool === "Bash";
-    })) {
-      return true;
-    }
+    if (rulesBlockFloor(entry.permissions, floor, root)) return true;
   }
   return false;
+}
+
+/**
+ * The Claude floor for a resolved grant. Turbo (`defaultMode: "auto"`) lifts a
+ * `workspace` grant to Claude's own `auto` mode; it never lifts `ask`, and
+ * `silent` stays `bypassPermissions`, which the caller never injects.
+ */
+function claudeLaunchFloor(policy: ContinuationPolicyFile, level: ContinuationLevel) {
+  if (policy.defaultMode === "auto" && level === "workspace") return "auto" as const;
+  return claudePermissionFloor(level);
 }
 
 /**
  * Compiles an explicit project continuation grant into Claude Code's native
  * `--permission-mode` floor so routine in-workspace edits never stop at the TUI.
  * Never overrides an explicit caller flag, never bypasses explicit operator
- * deny/ask rules or stricter child project grants, and never auto-enables `bypassPermissions`.
+ * deny/ask rules or stricter child project grants that reach `projectPath`,
+ * and never auto-enables `bypassPermissions`.
  */
 export function claudePermissionModeArgsForProject(
   projectPath: string,
@@ -1321,10 +1370,10 @@ export function claudePermissionModeArgsForProject(
     cwd: projectPath,
     foregroundCwd: projectPath,
   });
-  const floor = claudePermissionFloor(grant.level);
+  const floor = claudeLaunchFloor(policy, grant.level);
   if (
     (floor === "acceptEdits" || floor === "auto")
-    && !hasStricterOperatorRulesForFloor(policy, grant.source, floor)
+    && !hasStricterOperatorRulesForFloor(policy, grant.source, floor, projectPath)
     && !hasStricterChildGrantForFloor(policy, projectPath, grant.level, floor)
   ) {
     return ["--permission-mode", floor];
