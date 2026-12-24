@@ -49,6 +49,8 @@ export const CLUE_LIMITS = {
   taskExpiryMs: 72 * HOUR_MS,
   projectExpiryMs: 7 * DAY_MS,
   maxExpiryMs: 30 * DAY_MS,
+  /** How far ahead of the reader's clock `written` may be. */
+  clockSkewMs: 5 * 60 * 1000,
 } as const;
 
 export type ClueScope =
@@ -521,6 +523,7 @@ export const CLUE_VERDICT_REASONS = [
   "repository_unavailable",
   "revision_not_in_history",
   "drift_not_checked",
+  "written_in_future",
 ] as const;
 export type ClueVerdictReason = (typeof CLUE_VERDICT_REASONS)[number];
 
@@ -576,12 +579,17 @@ export function clueChangedPaths(clue: Pick<ScoutClue, "paths">, changedFiles: r
  * Decides whether a clue is still safe to offer. Pure: the same clue and the
  * same observations always give the same verdict.
  *
- * Order: expiry needs no repository, so it comes first. A clue whose
+ * Order: a clue dated in the future is refused first, because its expiry is
+ * counted from that date and would otherwise outlive the 30-day cap. Expiry
+ * needs no repository, so it comes next. A clue whose
  * repository is not here is `unverifiable`. Then the branch, then drift on the
  * named paths. A clue that names no paths cannot drift; it lives until it
  * expires or its revision leaves the history.
  */
 export function clueVerdict(clue: ScoutClue, input: ClueVerdictInput): ClueVerdict {
+  if (clue.writtenAt > input.now + CLUE_LIMITS.clockSkewMs) {
+    return verdict("unverifiable", "written_in_future", `written ${new Date(clue.writtenAt).toISOString()}, which is in the future`);
+  }
   if (input.now >= clue.expiresAt) {
     return verdict("expired", "past_expiry", `expired ${new Date(clue.expiresAt).toISOString()}`);
   }
