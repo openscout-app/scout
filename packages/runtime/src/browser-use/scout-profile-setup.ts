@@ -60,8 +60,9 @@ export async function setupScoutChromeProfile(args: {
     if (paired() && defaultRole && profile?.status !== "failed") {
       if (access) access.status = "optional";
       if (!profile || profile.status === "would_create") {
-        if (profile) steps.splice(steps.indexOf(profile), 1);
-        steps.push({ id: "profile", status: "ok", detail: "Scout profile identified by Companion role (folder unknown)." });
+        // Keep the profile step in its usual place: replace it, or follow the access step.
+        const at = profile ? steps.indexOf(profile) : access ? steps.indexOf(access) + 1 : steps.length;
+        steps.splice(at, profile ? 1 : 0, { id: "profile", status: "ok", detail: "Scout profile identified by Companion role (folder unknown)." });
       }
     }
     const blocking = steps.find(s => ["failed", "missing", "not_set_up"].includes(s.status));

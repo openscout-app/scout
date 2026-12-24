@@ -3,6 +3,7 @@ import { copyFile, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { NATIVE_CANDIDATE_SOURCE_REPOSITORIES } from "../native-source.ts";
 import {
   BROWSER_ADAPTER_IDS,
   validateBrowserTabId,
@@ -307,7 +308,6 @@ export async function companionFolder(dryRun: boolean, guide?: (text: string) =>
   if (!override && companionBuilt(output)) return output;
   let root = cli;
   while (dirname(root) !== root && !existsSync(join(root, ".git"))) root = dirname(root);
-  const { NATIVE_CANDIDATE_SOURCE_REPOSITORIES } = await import("./install.ts");
   const repository = NATIVE_CANDIDATE_SOURCE_REPOSITORIES[0]!;
   const sibling = resolve(root, "..", repository.split("/").at(-1)!, "packages/browser-companion");
   let source = override ? resolve(override) : dirname(root) !== root && existsSync(sibling) ? sibling : "";

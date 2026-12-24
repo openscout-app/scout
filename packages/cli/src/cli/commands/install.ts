@@ -29,6 +29,7 @@ import {
 import { managedAppInstall, recordManagedInstall, type ManagedInstallInput } from "@openscout/runtime/managed-installs";
 import type { ScoutCommandContext } from "../context.ts";
 import { ScoutCliError } from "../errors.ts";
+import { NATIVE_CANDIDATE_SOURCE_REPOSITORIES } from "../native-source.ts";
 import { runInstallAll, type InstallAllDependencies } from "./install-all.ts";
 
 export const OPENSCOUT_RELEASE_OWNER = "openscout-app";
@@ -325,10 +326,7 @@ export function parseInstallArgs(args: string[]): ScoutInstallOptions {
   return options;
 }
 
-/** The private native source repository. Its builds still write the former
- * name, arach/openscout, which released CLIs require; both names are accepted
- * so the builds can switch to the current one. */
-export const NATIVE_CANDIDATE_SOURCE_REPOSITORIES: readonly string[] = ["openscout-app/scout-apps", "arach/openscout"];
+export { NATIVE_CANDIDATE_SOURCE_REPOSITORIES };
 
 /** A local candidate remains unpublished. Receipt integrity supplements, never
  * replaces, the installer's pinned Apple identity and Gatekeeper checks. */
