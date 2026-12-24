@@ -78,5 +78,5 @@ test("--source records reports a missing store without failing", async () => {
 test("--source records rejects session-only options and unknown sources are named", async () => {
   await expect(run(["query", "orchard", "--source", "records", "--harness", "codex"])).rejects.toThrow("--harness does not apply to --source records");
   await expect(run(["query", "orchard", "--source", "records", "--on", "other-host"])).rejects.toThrow("--on does not apply to --source records");
-  await expect(run(["query", "orchard", "--source", "nope"])).rejects.toThrow("unsupported search source: nope (try: sessions|records)");
+  await expect(run(["query", "orchard", "--source", "nope"])).rejects.toThrow("unsupported search source: nope (try: sessions|records|clues)");
 });
