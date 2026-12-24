@@ -204,6 +204,7 @@ function runProposalCommand(context: ScoutCommandContext, command: "dream" | "pr
     const write = parsed.booleans.has("--write");
     if (write && parsed.booleans.has("--dry-run")) throw new ScoutCliError("--dry-run and --write are mutually exclusive");
     const from = one(parsed, "--from");
+    if (from !== undefined && !from.trim()) throw new ScoutCliError("--from requires a non-empty path");
     const result = runSupervisedDream({
       env: context.env,
       scope: required(parsed, "--scope", usage),

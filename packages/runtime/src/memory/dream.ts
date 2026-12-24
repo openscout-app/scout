@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import {
-  closeSync, constants, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readdirSync,
-  readSync, renameSync, unlinkSync, writeFileSync,
+  closeSync, constants, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync,
+  readSync, unlinkSync, writeFileSync,
 } from "node:fs";
 import { join, resolve } from "node:path";
 
@@ -17,6 +17,7 @@ import { resolveOpenScoutHomeForEnv } from "../support-paths.js";
 import { MemoryStore, MemoryValidationError, type MemoryEntry } from "./store.js";
 
 const MAX_JSON_BYTES = 256 * 1024;
+const MAX_TITLE_BYTES = 512;
 const MAX_CLUE_FILES = 2000;
 const DAY = 86_400_000;
 
@@ -56,7 +57,13 @@ function sha256(value: string): string {
 }
 
 function directory(path: string, create = false): boolean {
-  if (create && !lstatSync(path, { throwIfNoEntry: false })) mkdirSync(path, { mode: 0o700 });
+  if (create && !lstatSync(path, { throwIfNoEntry: false })) {
+    try {
+      mkdirSync(path, { mode: 0o700 });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    }
+  }
   const stat = lstatSync(path, { throwIfNoEntry: false });
   if (stat && !stat.isDirectory()) invalid(`Expected a directory, not a link or file: ${path}`);
   return !!stat;
@@ -100,18 +107,46 @@ function readText(path: string, limit: number): string {
   }
 }
 
-function readProposals(path: string, allowArray: boolean): MemoryProposal[] {
-  const data = JSON.parse(readText(path, MAX_JSON_BYTES));
-  if (allowArray && Array.isArray(data)) return data;
-  if (data && typeof data === "object" && "proposals" in data) {
-    check(validateProposalBatch(data));
-    return data.proposals;
+const BATCH_FIELDS = ["schema", "runId", "generatedAt", "proposals"];
+const PROPOSAL_FIELDS = [
+  "schema", "id", "scope", "kind", "title", "body", "evidence", "targetFile", "patch", "generatedAt", "expiresAt",
+];
+const EVIDENCE_FIELDS = ["kind", "ref"];
+
+function requireOnlyFields(value: unknown, fields: readonly string[], label: string): void {
+  if (!value || typeof value !== "object") invalid(`Expected an object for ${label}.`);
+  const proto = Object.getPrototypeOf(value);
+  if ((proto !== Object.prototype && proto !== null)
+    || !Reflect.ownKeys(value).every((key) => typeof key === "string" && fields.includes(key))) {
+    invalid(`Expected a plain object with no unknown fields for ${label}.`);
   }
-  check(validateMemoryProposal(data));
-  return [data];
 }
 
-/** Read --from input; runSupervisedDream validates all candidates, including arrays. */
+function canonicalProposal(candidate: MemoryProposal): MemoryProposal {
+  requireOnlyFields(candidate, PROPOSAL_FIELDS, "proposal");
+  check(validateMemoryProposal(candidate));
+  const { schema, id, scope, kind, title, body, evidence, targetFile, patch, generatedAt, expiresAt } = candidate;
+  for (const item of evidence) requireOnlyFields(item, EVIDENCE_FIELDS, "evidence");
+  return {
+    schema, id, scope, kind, title, body, evidence: evidence.map(({ kind, ref }) => ({ kind, ref })),
+    ...(targetFile === undefined ? {} : { targetFile }),
+    ...(patch === undefined ? {} : { patch }),
+    generatedAt, expiresAt,
+  };
+}
+
+function readProposals(path: string, allowArray: boolean): MemoryProposal[] {
+  const data = JSON.parse(readText(path, MAX_JSON_BYTES));
+  if (allowArray && Array.isArray(data)) return data.map(canonicalProposal);
+  if (Array.isArray(data?.proposals)) {
+    requireOnlyFields(data, BATCH_FIELDS, "batch");
+    check(validateProposalBatch(data));
+    return data.proposals.map(canonicalProposal);
+  }
+  return [canonicalProposal(data)];
+}
+
+/** Read and validate --from input, including candidates beyond the run limit. */
 export function readMemoryProposalCandidates(path: string): MemoryProposal[] {
   return readProposals(path, true);
 }
@@ -165,13 +200,16 @@ function contentKey({ title, body }: Pick<MemoryProposal, "title" | "body">): st
   return JSON.stringify([title, body].map((s) => s.trim().replace(/\s+/g, " ").toLowerCase()));
 }
 
-function boundedBody(text: string): string {
-  const limit = MEMORY_PROPOSAL_LIMITS.maxBodyBytes;
-  const body = text.trim();
-  if (Buffer.byteLength(body) <= limit) return body;
+function boundedText(text: string, limit: number): string {
+  const trimmed = text.trim();
+  if (Buffer.byteLength(trimmed) <= limit) return trimmed;
   const bytes = Buffer.alloc(limit);
-  const written = bytes.write(body); // Buffer.write never splits a UTF-8 character.
+  const written = bytes.write(trimmed); // Buffer.write never splits a UTF-8 character.
   return bytes.toString("utf8", 0, written);
+}
+
+function boundedBody(text: string): string {
+  return boundedText(text, MEMORY_PROPOSAL_LIMITS.maxBodyBytes);
 }
 
 function validRef(ref: string): boolean {
@@ -192,10 +230,11 @@ function evidenceFrom(source: string[]): MemoryEvidenceRef[] {
 }
 
 function draft(scope: MemoryProposalScope, generatedAt: number, kind: "keep_clue" | "promote_concept",
-  title: string, body: string, evidence: MemoryEvidenceRef[]): MemoryProposal {
+  rawTitle: string, body: string, evidence: MemoryEvidenceRef[]): MemoryProposal {
+  const title = boundedText(rawTitle, MAX_TITLE_BYTES);
   const id = sha256(JSON.stringify([scope, kind, contentKey({ title, body })])).slice(0, 32);
   return {
-    schema: MEMORY_PROPOSAL_SCHEMA, id, scope, kind, title, body: boundedBody(body), evidence,
+    schema: MEMORY_PROPOSAL_SCHEMA, id, scope, kind, title, body, evidence,
     generatedAt, expiresAt: defaultMemoryProposalExpiry(generatedAt),
   };
 }
@@ -211,7 +250,13 @@ function matchesClue(scope: MemoryProposalScope, clue: ScoutClue): boolean {
 function clueFiles(root: string): string[] {
   const files: string[] = [];
   function visit(dir: string, prefix: string, depth: number) {
-    for (const name of readdirSync(dir).sort()) {
+    let names: string[];
+    try {
+      names = readdirSync(dir);
+    } catch {
+      return; // A missing or unreadable clue directory does not invalidate its siblings.
+    }
+    for (const name of names.sort()) {
       if (files.length >= MAX_CLUE_FILES) break;
       if (name.startsWith(".")) continue;
       const path = join(dir, name);
@@ -246,14 +291,16 @@ function mine(paths: Locations, scope: MemoryProposalScope, days: number, entrie
       evidence.push({ kind: "record", ref });
     }
     const title = Array.from(clue.body.split(/\r?\n/, 1)[0]).slice(0, 120).join("");
-    candidates.push(draft(scope, now, "keep_clue", title, clue.body, evidence));
+    candidates.push(draft(scope, now, "keep_clue", title, boundedBody(clue.body), evidence));
   }
   for (const entry of entries) {
     if (!recent(entry.updatedAt) && !recent(entry.verifiedAt)) continue;
     const expiring = entry.ttlAt !== null && entry.ttlAt - now <= 2 * DAY;
     const sourced = !entry.pinned && (entry.trust === "receipt" || entry.trust === "inferred") && entry.sourceRef;
     if (!expiring && !sourced) continue;
-    candidates.push(draft(scope, now, "promote_concept", entry.title, entry.body, [
+    const body = boundedBody(entry.body);
+    if (!body) continue;
+    candidates.push(draft(scope, now, "promote_concept", entry.title, body, [
       { kind: "record", ref: `memory:${entry.id}` },
       ...evidenceFrom(entry.sourceRef ? [entry.sourceRef] : []),
     ]));
@@ -304,12 +351,17 @@ function publish(paths: Locations, batch: MemoryProposalBatch, text: string): st
     if (batch.proposals.some(({ id }) => pending.has(id) || hasReceipt(paths, id))) {
       invalid("Proposal inbox changed; retry the preview.");
     }
-    if (lstatSync(target, { throwIfNoEntry: false })) invalid("Proposal run already exists; choose another runId.");
-    renameSync(temp, target);
+    try {
+      linkSync(temp, target);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "EEXIST") {
+        invalid("Proposal run already exists; choose another runId.");
+      }
+      throw error;
+    }
     return target;
-  } catch (error) {
-    unlinkSync(temp);
-    throw error;
+  } finally {
+    try { unlinkSync(temp); } catch { /* Preserve the publication result. */ }
   }
 }
 
@@ -325,18 +377,20 @@ export function runSupervisedDream(options: SupervisedDreamOptions) {
   if (options.candidates !== undefined && !Array.isArray(options.candidates)) invalid("candidates must be an array.");
   const entries = activeEntries(paths, scope);
   const pinned = new Set(entries.filter((e) => e.pinned && e.ttlAt === null)
-    .map((e) => contentKey({ title: e.title, body: boundedBody(e.body) })));
+    .map((e) => contentKey({ title: boundedText(e.title, MAX_TITLE_BYTES), body: boundedBody(e.body) })));
   const candidates = options.candidates ?? mine(paths, scope, windowDays, entries);
   const { pending } = scanInbox(paths);
   const proposals: MemoryProposal[] = [];
-  for (const candidate of candidates) {
-    check(validateMemoryProposal(candidate));
+  for (const input of candidates) {
+    const candidate = canonicalProposal(input);
     if (candidate.scope !== scope) invalid("Candidate scope does not match the requested scope.");
     if (proposals.length >= maxProposals || candidate.expiresAt <= now
       || pending.has(candidate.id) || hasReceipt(paths, candidate.id)
       || (candidate.kind === "promote_concept" && pinned.has(contentKey(candidate)))) continue;
     pending.set(candidate.id, candidate);
-    proposals.push({ ...candidate, generatedAt: now, expiresAt: Math.min(candidate.expiresAt, defaultMemoryProposalExpiry(now)) });
+    candidate.generatedAt = now;
+    candidate.expiresAt = Math.min(candidate.expiresAt, defaultMemoryProposalExpiry(now));
+    proposals.push(candidate);
   }
 
   const stamp = new Date(now).toJSON()?.replace(/[^0-9TZ]/g, "") ?? String(now);

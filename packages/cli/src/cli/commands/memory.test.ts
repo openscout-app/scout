@@ -72,10 +72,12 @@ describe("scout memory", () => {
     const input = join(dir, "draft.json");
     const from = [...args, "--from", "draft.json"];
     const draft = {
-      schema: "scout.memory-proposal/v1", scope, id: "id\x1b[31m", title: "Note\n\x1b[2J", kind: "keep_clue",
+      schema: "scout.memory-proposal/v1", scope, id: "id\u202e\x1b[31m", title: "Note\u2066\n\x1b[2J", kind: "keep_clue",
       body: "Remember this", generatedAt: Date.now(), expiresAt: Date.now() + 60_000,
       evidence: [{ kind: "session", ref: "abc" }],
     };
+    writeFileSync(input, JSON.stringify([{ ...draft, ["__proto__"]: {} }]));
+    await expect(run([...from, "--write"])).rejects.toThrow(/unknown fields/);
     writeFileSync(input, JSON.stringify(draft));
     const preview = await json([...from, "--json"]);
     expect(preview).toMatchObject({ dryRun: true, written: false, outputPath: null });
@@ -84,7 +86,7 @@ describe("scout memory", () => {
     const plain = await run([...from, "--dry-run"], "plain");
     expect(plain).toContain("1 proposal, 1 skipped");
     expect(plain).toContain("Dry run: nothing written. Run with --write to queue for operator review.");
-    expect(plain).not.toContain("\x1b");
+    expect(plain).not.toMatch(/[\x1b\u202e\u2066]/);
     expect(readdirSync(dir)).toEqual(["draft.json"]);
     writeFileSync(input, JSON.stringify(preview.batch));
     const result = await json([...from, "--write", "--json"]);
@@ -94,8 +96,8 @@ describe("scout memory", () => {
     expect((await json(["proposals", "--scope", "role:test"])).proposals).toEqual([]);
     const list = await run(["proposals"], "plain");
     expect(list).toMatch(/id.*keep_clue.*Note.*evidence: 1.*expires:/);
-    expect(list).not.toContain("\x1b");
-    expect(list).not.toContain("Note\n");
+    expect(list).not.toMatch(/[\x1b\u202e\u2066]/);
+    expect(list).toContain("Note���[2J");
     expect(await json([...from, "--write"])).toMatchObject({ written: false, skipped: 1 });
     expect(existsSync(join(dir, "cache"))).toBe(false);
   });
@@ -113,6 +115,7 @@ describe("scout memory", () => {
     await expect(run(["dream"])).rejects.toThrow(/requires --scope/);
     await expect(run(["proposals", "--write"])).rejects.toThrow(/unknown flag/);
     await expect(run(["proposals", "--scope", "operator"])).rejects.toThrow(/scope/);
+    await expect(run([...args, "--from="])).rejects.toThrow(/--from requires a non-empty path/);
     const path = join(dir, "draft");
     symlinkSync(path, join(dir, "link"));
     writeFileSync(path, "[]");

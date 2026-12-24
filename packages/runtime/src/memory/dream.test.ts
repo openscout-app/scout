@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import {
-  existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync,
+  existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -10,7 +10,7 @@ import {
   MEMORY_PROPOSAL_SCHEMA, defaultMemoryProposalExpiry, validateProposalBatch, type MemoryProposal,
 } from "@openscout/protocol";
 import {
-  MemoryStore, MemoryValidationError, listPendingMemoryProposals, memoryEntryFilePath, runSupervisedDream,
+  MemoryStore, MemoryValidationError, listPendingMemoryProposals, memoryEntryFilePath, readMemoryProposalCandidates, runSupervisedDream,
 } from "./index.js";
 
 const now = Date.UTC(2026, 4, 20);
@@ -117,6 +117,45 @@ test("mine active signals without touching Markdown, legacy files or the on-disk
   expect(JSON.parse(readFileSync(outputPath!, "utf8"))).toEqual(batch);
 });
 
+test("hand-edited entries skip blank bodies and deduplicate on the emitted UTF-8 prefix", () => {
+  const store = new MemoryStore({ memoryDir: join(home, "memory"), now: () => now });
+  const note = { scope, title: "Guide", body: "Read first", ttlAt: now + day };
+  const blank = store.put(note);
+  const long = store.put({ ...note, title: "Long" });
+  store.close();
+  const file = (id: string) => memoryEntryFilePath(store.dir!, scope, id);
+  writeFileSync(file(blank.id), readFileSync(file(blank.id), "utf8").replace(note.body, "   "));
+  const title = "x" + "🌏".repeat(127);
+  const body = "b".repeat(2048);
+  const text = readFileSync(file(long.id), "utf8").replace('"Long"', JSON.stringify(title + "🌏"));
+  writeFileSync(file(long.id), text.replace(note.body, body + "first"));
+  const options = { home, scope, now, dryRun: false };
+  expect(runSupervisedDream(options).batch.proposals).toMatchObject([{ title, body }]);
+  writeFileSync(file(long.id), text.replace(note.body, body + "second"));
+  expect(runSupervisedDream(options)).toMatchObject({ skipped: 1, written: false });
+});
+
+test("reject unknown own keys in supplied drafts and skip the entire affected inbox file", () => {
+  mkdirSync(inbox, { recursive: true });
+  const path = join(inbox, "input.json");
+  const item = candidate("draft");
+  const batch = { schema: MEMORY_PROPOSAL_SCHEMA, runId: "test", generatedAt: now, proposals: [item] };
+  const polluted = { ...item, ["__proto__"]: { verdict: "promote" } };
+  for (const input of [
+    polluted, { ...item, verdict: "discard" }, { ...item, proposals: null },
+    { ...batch, extra: true }, { ...batch, ["__proto__"]: {} },
+    { ...batch, proposals: [item, { ...candidate("second"), constructor: "bad" }] },
+    { ...item, evidence: [{ ...item.evidence[0], extra: true }] },
+    { ...item, evidence: [{ ...item.evidence[0], ["__proto__"]: {} }] },
+  ]) {
+    writeFileSync(path, JSON.stringify(input));
+    expect(() => readMemoryProposalCandidates(path)).toThrow(/unknown fields/);
+    expect(listPendingMemoryProposals({ home, now })).toMatchObject({ proposals: [], skipped: 1 });
+  }
+  writeFileSync(path, JSON.stringify([item, polluted]));
+  expect(() => readMemoryProposalCandidates(path)).toThrow(/unknown fields/);
+});
+
 test("pending, ambiguous and decided IDs stay reserved across all scopes", () => {
   const options = { home, now, scope, dryRun: false, runId: "first" };
   const candidates = [candidate("z"), candidate("b"), candidate("a"), candidate("soon", { expiresAt: now + 1 })];
@@ -142,6 +181,8 @@ test("pending, ambiguous and decided IDs stay reserved across all scopes", () =>
     .toMatchObject({ skipped: 5, written: false, outputPath: null });
   const before = readFileSync(file("first"));
   expect(() => runSupervisedDream({ ...options, candidates: [candidate("new")] })).toThrow(/already exists/);
+  expect(() => runSupervisedDream({ ...options, runId: "link", candidates: [candidate("new")] })).toThrow(/already exists/);
+  expect(lstatSync(file("link")).isSymbolicLink()).toBe(true);
   expect(readFileSync(file("first"))).toEqual(before);
   expect(existsSync(join(inbox, ".dream.tmp"))).toBe(false);
 });
@@ -155,6 +196,9 @@ test("validate all inputs before writing, even beyond the limit", () => {
   expect(skipped).toBe(5);
   expect(validateProposalBatch(batch).ok).toBe(true);
   for (const bad of [
+    { ...candidate("x"), prototype: {} }, Object.create(candidate("x")),
+    Object.defineProperty(candidate("x"), "extra", { value: true }),
+    { ...candidate("x"), [Symbol("extra")]: true },
     candidate("x", { targetFile: "../escape" }), candidate("x", { patch: "a".repeat(65537), targetFile: "guide.md" }),
     candidate("x", { evidence: [] }), candidate("x", { scope: "role:other" }), candidate("x", { body: "é".repeat(1025) }),
   ]) {

@@ -212,6 +212,23 @@ test("builtin help has identical human Markdown and JSON data without handler im
   expect(() => scoutCommandHelp(["search", "missing-verb"], "test", f.env)).toThrow("unknown subcommand");
 });
 
+test("memory proposal help and completion exclude unrelated memory flags", async () => {
+  const f = fixture();
+  const memory = scoutCommandHelp(["memory"], "test", f.env);
+  for (const [action, spec] of Object.entries({
+    dream: "--days= --dry-run --from= --max= --scope= --write",
+    proposals: "--scope=",
+  })) {
+    const expected = scoutGrammarFlags(spec);
+    expect(memory.subcommands![action]!.flags).toEqual(expected);
+    const help = scoutCommandHelp(["memory", action], "test", f.env);
+    expect(help.flags).toEqual([...scoutGrammarFlags(SCOUT_COMMAND_GLOBAL_FLAGS), ...expected]);
+    expect(await f.query(["memory", action, "--"])).toEqual(
+      help.flags!.map(flag => flag.name).filter(name => name.startsWith("--")).sort(),
+    );
+  }
+});
+
 test("shell generators use the same live token query, never eval output", () => {
   for (const shell of ["bash", "zsh", "fish"]) {
     const script = renderScoutCompletion(shell);
