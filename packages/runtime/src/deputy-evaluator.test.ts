@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -74,4 +74,28 @@ test("even explicit recording cannot approve forbidden effects", () => {
     expect(evaluator.recordApproved({ ...request, effects: [effect] }, effect).verdict).toBe("deny_operator_only");
   }
   expect(readdirSync(home)).toEqual(["deputy.json"]);
+});
+
+test("rejects symlinked policy or log, tolerates torn JSONL lines and never double-counts", () => {
+  const { home, path, configure, evaluator } = fixture();
+  const outside = mkdtempSync(join(tmpdir(), "deputy-outside-"));
+  homes.push(outside);
+  const externalPolicy = join(outside, "deputy.json");
+  writeFileSync(externalPolicy, JSON.stringify({ version: 1, rules: [rule] }));
+  symlinkSync(externalPolicy, path);
+  expect(() => evaluator.preview(request)).toThrow();
+  rmSync(path);
+
+  configure({ ...rule, fireCount: 7, undoCount: 3 });
+  expect(evaluator.recordApproved(request, "eval-1").verdict).toBe("allow");
+  const logPath = join(home, "logs", "deputy-evaluations.jsonl");
+  const firstLine = readFileSync(logPath, "utf8").trim();
+  writeFileSync(logPath, [firstLine, firstLine, '{"kind":"approved","broken', "", "null"].join("\n"));
+  expect(evaluator.lease(rule.id)).toMatchObject({ fireCount: 1, undoCount: 0 });
+  evaluator.recordUndo("eval-1");
+  expect(evaluator.lease(rule.id)).toMatchObject({ fireCount: 1, undoCount: 1 });
+
+  rmSync(logPath);
+  symlinkSync(join(outside, "stolen.jsonl"), logPath);
+  expect(() => evaluator.recordPreview(request)).toThrow();
 });

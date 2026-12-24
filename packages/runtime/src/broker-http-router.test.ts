@@ -2604,6 +2604,8 @@ test("deputy evaluation: only a local operator can preview host rules, never sup
     expect(deputyEvaluator.lease(rule.id).fireCount).toBe(0);
     writeFileSync(path, "invalid");
     expect((await post(body)).response.status).toBe(503);
+    const unmounted = createHarness();
+    expect((await requestRouter(unmounted, "POST", route, { body, transportContext: verifiedOperator })).response.status).toBe(404);
   } finally {
     rmSync(home, { recursive: true, force: true });
   }

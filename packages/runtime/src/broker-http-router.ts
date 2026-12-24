@@ -1819,14 +1819,16 @@ export function createBrokerHttpRouter(
   }
   if (method === "POST" && url.pathname === "/v1/deputy/evaluate") {
     if (!isLocalReviewOperator(request)) { json(response, 403, { error: "operator_attribution_required" }); return; }
+    if (!deps.deputyEvaluator) { json(response, 404, { error: "deputy_evaluator_unavailable" }); return; }
     let body: unknown;
-    try { body = await readRequestBody(request, { maxBytes: 4096 }); }
+    try { body = await readRequestBody(request, { maxBytes: 8192 }); }
     catch (error) { badRequest(response, error); return; }
     const parsed = DeputyRequestSchema.safeParse(body);
     if (!parsed.success) { json(response, 400, { error: "invalid_deputy_request" }); return; }
     try {
-      json(response, 200, (deps.deputyEvaluator ?? new DeputyEvaluator()).preview(parsed.data));
-    } catch {
+      json(response, 200, deps.deputyEvaluator.preview(parsed.data));
+    } catch (error) {
+      console.warn(`[openscout-runtime] deputy policy read failed: ${error instanceof Error ? error.message : String(error)}`);
       json(response, 503, { error: "deputy_rules_unavailable" });
     }
     return;

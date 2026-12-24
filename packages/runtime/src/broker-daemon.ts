@@ -129,6 +129,7 @@ import { PermissionSignals, signalCallFor } from "./continuation/signals.js";
 import { configureAcpPermissionSignals } from "./acp-agent-invocation.js";
 import { permissionWaitPatch } from "./broker-blocked-reply.js";
 import { consultLiveDeputy, deputyLedgerEntryForPermission, withSwarmDeputy } from "./broker-permission-deputy.js";
+import { DeputyEvaluator } from "./deputy-evaluator.js";
 import { DeputyLedger, deputyLedgerEntryForDefaultAction } from "./deputy-ledger.js";
 import { invocationWorkId } from "./broker-failed-work.js";
 import { BrokerPermissionService, type PermissionDecisionLog } from "./broker-permission-service.js";
@@ -4211,6 +4212,7 @@ function withSignalLine(view: AgentNotificationView, verdict: Record<string, unk
 
 /** "Decided without you": what a deputy or a lapsed window settled in the operator's place. */
 const deputyLedger = new DeputyLedger();
+const deputyEvaluator = new DeputyEvaluator();
 function recordDeputyDecision(build: () => Parameters<DeputyLedger["record"]>[0] | null): void {
   try {
     const entry = build();
@@ -6859,6 +6861,7 @@ const routeRequest = createBrokerHttpRouter({
   permissionChains: { view: chainView, resolveAgent: resolveChainAgent, stop: stopPermissionChain },
   decisionCards: decisionCardService,
   deputyLedger,
+  deputyEvaluator,
   taskReady: taskReadyService,
   nativePermissions,
   toolOutput: ({ harness, sessionId, cwd, toolName, output }) => ({

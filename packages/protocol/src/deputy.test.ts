@@ -20,10 +20,13 @@ test("the operator ceiling wins over forged leases and secondary effects", () =>
     const forged = { ...lease, effect, dryRunOnly: false };
     expect(DeputyRuleLeaseSchema.safeParse(forged).success).toBe(false);
     expect(DeputyRuleLeaseSchema.safeParse({ ...lease, undo: { reversible: true, undoAction: effect } }).success).toBe(false);
+    expect(DeputyRuleLeaseSchema.safeParse({ ...lease, undo: { reversible: true, undoCommand: effect } }).success).toBe(false);
     const deny = { verdict: "deny_operator_only", tier: 3, requiresOperator: true };
     expect(evaluateDeputyRule({ ...request, effect }, [forged], { now })).toMatchObject(deny);
     expect(evaluateDeputyRule({ ...request, effects: ["notification.state", effect] }, [lease], { now })).toMatchObject(deny);
     expect(evaluateDeputyRule(request, [{ ...lease, effects: [effect] }], { now })).toMatchObject(deny);
+    expect(evaluateDeputyRule(request, [{ ...lease, dryRunOnly: false, undo: { reversible: true, undoAction: effect } }], { now })).toMatchObject(deny);
+    expect(evaluateDeputyRule(request, [{ ...lease, dryRunOnly: false, undo: { reversible: true, undoCommand: effect } }], { now })).toMatchObject(deny);
   }
 });
 
@@ -70,7 +73,9 @@ test("unknown, out-of-scope, ambiguous and non-operator leases fail closed", () 
     expect(evaluateDeputyRule({ ...request, effect }, [{ ...lease, effect }], { now }).verdict).toBe("deny_no_rule");
   }
   for (const rules of [[], [null], [lease, { ...lease, id: "other" }], [lease, { ...lease, scope: "other" }],
-    [{ ...lease, scope: "notice:*" }], [{ ...lease, authoredBy: "agent" }], [{ ...lease, dryRunOnly: null }],
+    [{ ...lease, scope: "notice:*" }], [{ ...lease, authoredBy: "agent" }],
+    [{ ...lease, authoredBy: "agent", undo: { reversible: false, undoAction: "x" } }],
+    [{ ...lease, dryRunOnly: null }],
     [{ ...lease, undoCount: 1 }], [{ ...lease, when: { unsupported: true } }]]) {
     expect(evaluateDeputyRule(request, rules, { now }).verdict).toBe("deny_no_rule");
   }

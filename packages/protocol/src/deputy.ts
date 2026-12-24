@@ -44,7 +44,7 @@ export const MAX_DEPUTY_LEASE_MS = 30 * 86_400_000;
 
 const undo = z.union([
   z.strictObject({ reversible: z.literal(true), undoAction: identifier.refine(name => !operatorOnly(name)) }),
-  z.strictObject({ reversible: z.literal(true), undoCommand: identifier }),
+  z.strictObject({ reversible: z.literal(true), undoCommand: identifier.refine(name => !operatorOnly(name)) }),
 ]);
 
 function registered(effect: string): effect is DeputyActionEffect {
@@ -99,6 +99,23 @@ function operatorOnly(effect: string): boolean {
   return OPERATOR_ONLY_EFFECTS.some(name => name === effect);
 }
 
+function operatorOnlyInRule(rule: Record<string, unknown>): string | undefined {
+  const declared = Object.hasOwn(rule, "effects") ? rule.effects : undefined;
+  if (Array.isArray(declared)) {
+    const blocked = declared.find((item): item is string => typeof item === "string" && operatorOnly(item));
+    if (blocked) return blocked;
+  }
+  const ruleUndo = Object.hasOwn(rule, "undo") ? rule.undo : undefined;
+  if (ruleUndo && typeof ruleUndo === "object") {
+    const candidate = ruleUndo as Record<string, unknown>;
+    for (const key of ["undoAction", "undoCommand"] as const) {
+      const value = Object.hasOwn(candidate, key) ? candidate[key] : undefined;
+      if (typeof value === "string" && operatorOnly(value)) return value;
+    }
+  }
+  return undefined;
+}
+
 /** Evaluate untrusted JSON as well as normalized leases. The caller supplies
  * time in epoch milliseconds; an omitted expiry is anchored to creation. */
 export function evaluateDeputyRule(
@@ -125,21 +142,22 @@ export function evaluateDeputyRule(
   }
 
   const matches = rules.filter((rule): rule is Record<string, unknown> =>
-    !!rule && typeof rule === "object" && "effect" in rule && rule.effect === effect && "scope" in rule && rule.scope === scope);
-  if (matches.length !== 1) return noRule("Expected one lease for this effect and scope.", ceiling);
-  const declared = matches[0].effects;
-  if (Array.isArray(declared) && declared.some(operatorOnly)) {
+    !!rule && typeof rule === "object"
+    && Object.hasOwn(rule, "effect") && (rule as Record<string, unknown>).effect === effect
+    && Object.hasOwn(rule, "scope") && (rule as Record<string, unknown>).scope === scope);
+  if (matches.some(rule => operatorOnlyInRule(rule) !== undefined)) {
     return { verdict: "deny_operator_only", reason: "Rule declares an operator-only effect.", tier: 3, requiresOperator: true };
   }
+  if (matches.length !== 1) return noRule("Expected one lease for this effect and scope.", ceiling);
   const parsed = DeputyRuleLeaseSchema.safeParse(matches[0]);
   if (!parsed.success) {
-    if (parsed.error.issues.some(issue => issue.path[0] === "undo")) {
+    if (parsed.error.issues.length > 0 && parsed.error.issues.every(issue => issue.path[0] === "undo")) {
       return { verdict: "deny_missing_undo", reason: "A concrete reversible undo is required.", tier: ceiling, requiresOperator: true };
     }
     return noRule("Invalid deputy lease.", ceiling);
   }
   const rule = parsed.data;
-  if (rules.some(other => other !== matches[0] && other && typeof other === "object" && "id" in other && other.id === rule.id)) {
+  if (rules.some(other => other !== matches[0] && other && typeof other === "object" && Object.hasOwn(other, "id") && (other as Record<string, unknown>).id === rule.id)) {
     return noRule("Ambiguous deputy rule id.", ceiling);
   }
   const match = { matchedRuleId: rule.id, tier: rule.tier };
