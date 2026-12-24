@@ -89,7 +89,8 @@ describe("Top 10 CLI gates (G2, G7, G8)", () => {
         port: 0,
         fetch(request, srv) {
           if (new URL(request.url).pathname === "/bridge") {
-            attempts += 1;
+            // After a 401 the bridge reads the reason with a plain GET; only an upgrade is a connection attempt.
+            if (request.headers.get("upgrade") === "websocket") attempts += 1;
             if (code !== 401 && srv.upgrade(request)) return undefined;
             return new Response("unauthorized", { status: 401 });
           }

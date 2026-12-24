@@ -389,6 +389,10 @@ async function installBridge(context: ScoutCommandContext, args: string[]): Prom
   mkdirSync(supportDirectory(), { recursive: true });
   writeFileSync(configPath, `${JSON.stringify({ ...config, enabled: true }, null, 2)}\n`);
   chmodSync(configPath, 0o600);
+  // The installed token may not be the linked one, so what is stored about that one no longer applies.
+  rmSync(meshBridgeHostAuthPath(supportDirectory()), { force: true });
+  rmSync(meshBridgeRefusalPath(supportDirectory()), { force: true });
+  rmSync(`${configPath}.host-auth`, { force: true });
 
   context.stdout("Enabled the mesh bridge under the Scout service (scout-base starts it within a few seconds).");
   context.stdout(`  config: ${configPath}`);

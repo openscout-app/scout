@@ -71,6 +71,8 @@ test("all core SDK tools retain authenticated identity across HTTP and relay-con
       dependencies: {
         resolveSenderId: async () => actor, resolveBrokerUrl: () => origin,
         loadMessages: record([]), readBrokerFeed: record(null), readTailEvents: record({ events: [], limit: 80, cursor: null, generatedAt: 1 }),
+        // Without this, agent_search asks the runtime on the machine that runs the test.
+        loadMeshOverview: async () => ({ machines: [] }),
         searchAgents: record([]), resolveAgent: record({ kind: "unresolved", candidate: null, candidates: [] }),
         submitFeedback: record({ id: "r", status: "saved", localPath: "/fixture/report" }),
         sendMessage: record({ usedBroker: true, invokedTargets: [], unresolvedTargets: [], messageId: "m", conversationId: "c" }),

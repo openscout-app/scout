@@ -3,7 +3,7 @@ import { isLoopbackProofOrigin } from "@openscout/runtime/loopback-proof";
 import {
   BRIDGE_CLOSE_CREDENTIAL_EXPIRED, BRIDGE_CLOSE_CREDENTIAL_REVOKED, BRIDGE_CLOSE_REPLACED,
   BRIDGE_INVENTORY_PATH, BridgeInventoryWindow, MAX_BRIDGE_FRAME_BYTES, MAX_BRIDGE_INVENTORY_BYTES,
-  classifyTerminalBridgeClose, mcpCatalogStamp, readBridgeAuthFailure, readHostInventorySummary,
+  classifyTerminalBridgeClose, mcpCatalogStamp, readNamedBridgeAuthFailure, readHostInventorySummary,
   refineHandshakeAuthClose, terminalBridgeCloseFromAuthFailure, type TerminalBridgeClose,
 } from "@openscout/protocol";
 import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
@@ -414,7 +414,7 @@ export async function startScoutMeshMcpBridge(
       if (pingCount % 3 === 0 && Date.now() - openedAt > 45_000) {
         void fetchHealth().then(async (res) => {
           if (closed || abandoned || socket !== ws) return;
-          const failure = await readBridgeAuthFailure(res);
+          const failure = await readNamedBridgeAuthFailure(res);
           if (failure) {
             // The relay no longer accepts this credential; its body says which way.
             abandoned = true;
