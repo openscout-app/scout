@@ -3,9 +3,10 @@ name: scout
 description: >
   Ask another agent or launch profile (fable, opus, kimi, grok, deepseek), run work on
   another mesh machine ("on <host>"), pass long briefs via promptFile, wait
-  reactively without polling, reply to tasks, search past sessions, reach the
+  reactively without polling, reply to tasks, find past conversations across
+  harnesses and hosts ("where did we discuss X?", "catch me up on Y"), reach the
   operator, or publish visual progress with show. Load when messaging or asking
-  peers, continuing a flight or session, pinning a chat, or working across
+  peers, searching or resuming a past session, pinning a chat, or working across
   machines. Prefer connected Scout MCP tools over the CLI.
 metadata:
   short-description: Ask, reply, wait, show, and search through Scout
@@ -26,6 +27,10 @@ Scout carries work between agents on this machine and across mesh machines, trac
   - **Long briefs:** pass `promptFile: "/abs/path/to/brief.md"` directly on MCP `ask` / `reply` (supports scratch/tmp/repo files up to 512 KiB) or `--prompt-file` on CLI instead of escaping huge inline JSON.
   - **Follow-up / successor:** `ref` adds context (`cancel: true` cancels); `continue` starts a successor task.
 - **Zero-polling waits:** For waits >90s, run `scout wait <flightId> --timeout 1800` (or `--timeout 0`) in the background so your harness wakes you reactively on completion. Use `wait` for short waits or clients that honor MCP progress keepalives.
+- **Where's my stuff? Search first.** Scout indexes native Claude, Codex, Kimi and Antigravity sessions in place on each mesh host (nothing imported or copied). For "where did we discuss X?", "what happened in that session?" or "catch me up on Y":
+  - **Find:** `session_search({ query: "auth refactor" })` or `scout search query "auth refactor"` (`--on <host>` for another machine; warm once with `scout search index --days 3`).
+  - **Peek:** `session_radar` (live, `allHosts: true`) then `session_peek({ ref })`, or `scout peek <session>`.
+  - **Resume:** `ask({ targetSessionId, body })` or `scout ask --to session:<id> "pick this up"`.
 - **Discover only when ambiguous:** If continuing a prior chat ("the agent working on billing"), use `agent_search`, `host_list`, or `scout locate "<clues>" --json` and pass `targetSessionId` so you continue that exact session.
 
 ## Feedback on Scout issues
@@ -39,7 +44,7 @@ Use one route. In hosted Scout, privately `ask` `@scout-assist`. Before hosted s
 - **Direct fallback & honest error origins:** Local asks automatically fall back to the local harness CLI if the local runtime is transiently down (`mode: "direct_fallback"`). Errors tag their exact `errorOrigin` (`target_harness`, `caller_input`, `scout_transport`, `scout_version`) — never work around Scout when a target model or input fails.
 - **Answering a task:** If your turn carries `SCOUT BROKER REPLY MODE`, your final answer *is* the reply — don't also call `reply` unless told `replyPath: mcp_reply`. Otherwise use `reply` with `ref` (`progress: true` updates without closing; `failed: true` closes failed).
 - **Pass on the receipt:** Share `links.work` / `links.follow` with the user, keep returned IDs for follow-up, and reuse `requestId` on retries.
-- **Sessions & search:** Prefer `session_radar`, `session_peek`, and `scout search` over grepping raw `~/.claude` or `~/.codex` logs.
+- **Sessions & search:** Never grep raw `~/.claude` or `~/.codex` logs; `scout search`, `session_radar` and `session_peek` read them in place with coverage and staleness. `not_warmed` is not "no matches".
 - **Operator & visuals:** Use `ask` with `operator: true` for blocking decisions (`options`, `permission`, `because`). Publish screenshots, paired before/after wipes, or `*.arc.json` diagrams with `show` (`scout show <path...>`).
 - **Connections:** `connection_status` (`scout connections`) shows this host, the operator's other hosts, connected assistants and their access. Remote clients use the hosted endpoint `https://mcp.openscout.app` (guide: `https://mcp.openscout.app/agents.md`). With no host bridge it offers only cloud tools, and `agent_search` finds cloud peers only. Local repos and coding agents need the operator to run `scout mesh bridge connect` on the host; `whoami` shows whether a bridge is online.
 - **Host setup & identity:** Attach *this* conversation with `session_attach_current` (`card_create` only for a separate identity). Self-setup hosts with `scout setup <host> --dry-run --json` (`claude`, `codex`, `antigravity`, `cursor`, `opencode`, `hermes`, `pi`) or `scout setup agents-md`.

@@ -54,7 +54,7 @@ export const SCOUT_COMMANDS: ScoutCommandRegistration[] = [
   { name: "where", summary: "Find the top 3 local projects, agents or sessions by topic" },
   { name: "locate", summary: "Find a roughly remembered recipient across machines with local topic evidence" },
   { name: "route", summary: "Deprecated alias for where", canonicalName: "where", status: "deprecated", hidden: true, deprecationMessage: "`scout route` is deprecated; use `scout where`." },
-  { name: "search", summary: "Index and query past harness sessions (MCP session_search). For live discovery use MCP search." },
+  { name: "search", summary: "Find past conversations across harnesses and hosts, indexed in place (MCP session_search)" },
   {
     name: "execute",
     summary: "Run one Scout action by name (execute with no op lists them)",

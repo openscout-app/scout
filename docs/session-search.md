@@ -1,5 +1,16 @@
 # Session search
 
+Scout indexes the native sessions your harnesses already write, in place, on
+each host. Nothing is imported or copied. When someone asks "where did we
+discuss X?", "what happened in that session?" or "catch me up on project Y",
+reach for search first:
+
+```bash
+scout search query "auth refactor"            # find the conversation (MCP session_search)
+scout peek <session>                          # read what happened (MCP session_peek)
+scout ask --to session:<id> "pick this up"    # resume it (MCP ask with targetSessionId)
+```
+
 Search **observed harness sessions** (Codex, Claude Code, and Kimi) after an
 **opt-in and warm-up**. The index is off by default, including on existing
 installs. This is not broker chat history and does not import

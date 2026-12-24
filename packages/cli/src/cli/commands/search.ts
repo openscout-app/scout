@@ -19,10 +19,19 @@ const HELP_FLAGS = new Set(["--help", "-h"]);
 // it prints continues the same ranking where the page stopped.
 const SEARCH_PAGE_LIMIT = 500;
 
-const SEARCH_HELP = `scout search — index and query harness session history, and read clue files
+const SEARCH_HELP = `scout search — find past conversations, records and clue files across harnesses and hosts
 
-Indexing is explicit (not ambient). Warm a span, then query it here or with MCP session_search.
-For live discovery of agents, hosts, observed sessions and rooms, use MCP search.
+"Where did we discuss X?" "What happened in that session?" Start here.
+Scout indexes your native Claude, Codex, Kimi and Antigravity sessions in place
+(nothing is imported or copied). Indexing is explicit: warm a span once, then
+query it here or with MCP session_search. Add --on <host> for another machine.
+
+  scout search index --days 3                 # warm once
+  scout search query "auth refactor"          # find the conversation
+  scout peek <session>                        # read what happened (read-only)
+  scout ask --to session:<id> "pick this up"  # resume that exact session
+
+For live sessions use scout radar (MCP session_radar); for agents, hosts and rooms, MCP search.
 
 Usage:
   scout search status
