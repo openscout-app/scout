@@ -124,6 +124,13 @@ export type CodexAppServerSessionOptions = {
   clientInfo?: CodexAppServerClientInfo;
   /** Called with each agent-message delta as the active turn streams. */
   onDelta?: (delta: string) => void;
+  /** Local functions for a dedicated spawned client. Only the schema travels over the wire. */
+  dynamicTools?: readonly {
+    name: string;
+    description: string;
+    inputSchema: Record<string, unknown>;
+    execute: (args: unknown) => Promise<string>;
+  }[];
   /** Owner callback for native requests; never resumes or forks a thread. */
   onPermissionRequest?: (request: { id: string | number; method: string; params?: Record<string, unknown> }, controls: {
     isCurrent: () => boolean; respond: (result: Record<string, unknown>) => void;
@@ -1084,6 +1091,7 @@ export class CodexAppServerTransport {
   }
 
   matches(options: CodexAppServerSessionOptions): boolean {
+    if (this.options.dynamicTools !== options.dynamicTools) return false;
     if (this.lastConfigSignature === this.configSignature(options)) return true;
     // A generated provider ID promoted onto the broker endpoint names this
     // same live session. Only normalize identity; runtime/launch settings
@@ -1098,6 +1106,7 @@ export class CodexAppServerTransport {
   }
 
   update(options: CodexAppServerSessionOptions): void {
+    if (this.options.dynamicTools !== options.dynamicTools) throw new Error("Dynamic tools require a dedicated Codex client.");
     this.options = options;
     this.lastConfigSignature = this.configSignature(options);
   }
@@ -1584,6 +1593,10 @@ export class CodexAppServerTransport {
       cwd: this.options.cwd,
       ...this.threadPermissions(),
       baseInstructions: this.options.systemPrompt,
+      ...(this.options.dynamicTools?.length && this.connectionConfig.mode === "spawn" ? {
+        dynamicTools: this.options.dynamicTools.map(({ name, description, inputSchema }) =>
+          ({ type: "function", name, description, inputSchema })),
+      } : {}),
       ephemeral: this.options.ephemeral === true,
       experimentalRawEvents: false,
       persistExtendedHistory: true,
@@ -1717,9 +1730,37 @@ export class CodexAppServerTransport {
     pending.resolve(message.result);
   }
 
+  private toolTurn: { id: string; connection: CodexAppServerConnection } | null = null;
+
+  private async handleToolCall(message: CodexAppServerServerRequest): Promise<void> {
+    const params = message.params;
+    const turn = this.toolTurn;
+    const tool = this.options.dynamicTools?.find(entry => entry.name === params?.tool);
+    const connection = this.connection;
+    const signal = this.options.signal;
+    const valid = turn && turn.connection === connection && params?.turnId === turn.id
+      && params.threadId === this.threadId && params.namespace == null && !signal?.aborted;
+    let success = false;
+    let text = "Tool unavailable for this turn.";
+    if (valid && tool) {
+      try {
+        text = await tool.execute(params.arguments);
+        success = true;
+      } catch {
+        text = "Tool execution failed.";
+      }
+    }
+    if (this.connection !== connection || !this.isAlive() || signal?.aborted || turn !== this.toolTurn) return;
+    this.writeMessage({ id: message.id, result: { success, contentItems: [{ type: "inputText", text }] } });
+  }
+
   private readonly pendingPermissions = new Map<string | number, string>();
 
   private handleServerRequest(message: CodexAppServerServerRequest): void {
+    if (message.method === "item/tool/call" && this.options.dynamicTools?.length && this.connection?.mode === "spawned") {
+      void this.handleToolCall(message).catch(() => { /* The connection closed during the reply. */ });
+      return;
+    }
     const callback = this.options.onPermissionRequest;
     if (callback && this.connection?.mode !== "attached"
       && (message.method === "item/commandExecution/requestApproval" || message.method === "item/fileChange/requestApproval")
@@ -1756,6 +1797,11 @@ export class CodexAppServerTransport {
 
   private handleNotification(message: CodexAppServerNotification): void {
     const method = message.method;
+    if (this.options.dynamicTools?.length && this.connection && message.params?.threadId === this.threadId) {
+      const id = (message.params?.turn as { id?: string } | undefined)?.id;
+      if (method === "turn/started" && typeof id === "string") this.toolTurn = { id, connection: this.connection };
+      if (method === "turn/completed" && id === this.toolTurn?.id) this.toolTurn = null;
+    }
     if (method === "turn/completed" && message.params?.threadId === this.threadId) {
       const params = message.params ?? {};
       const turn = params.turn as { id?: string } | undefined;
@@ -2095,8 +2141,8 @@ export class CodexAppServerClient {
   }
 
   update(options: CodexAppServerSessionOptions): void {
-    this.options = options;
     this.transport.update(options);
+    this.options = options;
   }
 
   isAlive(): boolean {

@@ -72,3 +72,41 @@ test("abort while ensureOnline is pending never starts a turn", async () => {
   await expect(pending).rejects.toMatchObject({ name: "AbortError" });
   expect(started).toBe(false);
 });
+
+test("a spawned dynamic tool serves only its live thread and turn, including across late completion", async () => {
+  const seen: unknown[] = [];
+  const replies: any[] = [];
+  let finish!: (text: string) => void;
+  const client = new CodexAppServerClient({
+    agentName: "mock", sessionId: "mock", cwd: "/tmp", systemPrompt: "test",
+    runtimeDirectory: "/tmp/not-created", logsDirectory: "/tmp/not-created",
+    dynamicTools: [{ name: "lookup", description: "Look up a record", inputSchema: { type: "object" },
+      execute: async args => {
+        seen.push(args);
+        return seen.length === 1 ? "record" : new Promise(resolve => { finish = resolve; });
+      } }],
+  });
+  const transport = (client as any).transport;
+  transport.connection = { mode: "spawned", isOpen: () => true };
+  transport.threadId = "thread";
+  transport.writeMessage = (message: unknown) => replies.push(message);
+  const params = { threadId: "thread", turn: { id: "t" } };
+  transport.handleNotification({ method: "turn/started", params });
+  const call = (extra = {}) => transport.handleServerRequest({
+    method: "item/tool/call", id: replies.length,
+    params: { threadId: "thread", turnId: "t", tool: "lookup", arguments: { id: "one" }, ...extra },
+  });
+  call({ threadId: "other" });
+  call({ turnId: "old" });
+  call({ tool: "unknown" });
+  call();
+  await Bun.sleep(0);
+  expect(seen).toEqual([{ id: "one" }]);
+  expect(replies.map(r => r.result.success)).toEqual([false, false, false, true]);
+  expect(replies[3].result.contentItems).toEqual([{ type: "inputText", text: "record" }]);
+  call();
+  transport.handleNotification({ method: "turn/completed", params });
+  finish("stale");
+  await Bun.sleep(0);
+  expect(replies).toHaveLength(4);
+});
