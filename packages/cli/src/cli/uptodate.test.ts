@@ -30,6 +30,8 @@ describe("CLI broker update check", () => {
     expect(shouldEnsureBrokerUptodateForCommand("settings", ["set", "tone", "warm"])).toBe(false);
     expect(shouldEnsureBrokerUptodateForCommand("home", ["migrate"])).toBe(false);
     expect(shouldEnsureBrokerUptodateForCommand("home", ["status"])).toBe(false);
+    expect(shouldEnsureBrokerUptodateForCommand("memory", ["dream", "--scope", "repo:demo"])).toBe(false);
+    expect(shouldEnsureBrokerUptodateForCommand("memory", ["proposals"])).toBe(false);
     expect(shouldEnsureBrokerUptodateForCommand("storage", ["status"])).toBe(false);
     expect(shouldEnsureBrokerUptodateForCommand("storage", ["prune", "--dry-run"])).toBe(false);
     expect(shouldEnsureBrokerUptodateForCommand("storage", ["compact", "--dry-run"])).toBe(false);
