@@ -16,7 +16,9 @@ import { createMeshPeerFetch, isMeshPeerTrustError, type MeshPeerFetch } from "@
 import { resolveScoutBrokerUrl } from "../broker/url.ts";
 import { resolveScoutMachines } from "./machine-selector.ts";
 
-export const RECENT_TIMEOUT_MS = 1_500;
+export const RECENT_TIMEOUT_MS = 3_000;
+export const SINGLE_HOST_PROBE_TIMEOUT_MS = 5_000;
+export const LOCAL_INVENTORY_TIMEOUT_MS = 5_000;
 const STALE_PEER_SKIP_MS = 60 * 60_000;
 export const RECENT_SCOPE = "Node-state only: sessions and work must belong to a home agent; sessions without an agent are out of scope. Sessions have no timestamp.";
 const NODE_STATE_PATH = "/v1/mesh/node-state";
@@ -263,10 +265,20 @@ export function recentReader(deps: ScoutRecentDeps) {
 export async function loadScoutMachineInventory(deps: ScoutRecentDeps = {}): Promise<ScoutMachineInventory> {
   if (deps.inventory) return deps.inventory;
   const readLocal = recentReader(deps);
-  const [localNode, knownNodes] = await withinDeadline(deps.timeoutMs ?? RECENT_TIMEOUT_MS, (signal) => Promise.all([
-    readLocal("/v1/node", signal) as Promise<NodeDefinition>,
-    readLocal("/v1/mesh/nodes", signal) as Promise<Record<string, NodeDefinition>>,
-  ]));
+  const inventoryTimeoutMs = deps.timeoutMs ?? LOCAL_INVENTORY_TIMEOUT_MS;
+  let localNode: NodeDefinition;
+  let knownNodes: Record<string, NodeDefinition>;
+  try {
+    [localNode, knownNodes] = await withinDeadline(inventoryTimeoutMs, (signal) => Promise.all([
+      readLocal("/v1/node", signal) as Promise<NodeDefinition>,
+      readLocal("/v1/mesh/nodes", signal) as Promise<Record<string, NodeDefinition>>,
+    ]));
+  } catch (error) {
+    if (isTimeoutError(error)) {
+      throw new Error(`Local runtime inventory did not answer in ${inventoryTimeoutMs / 1_000}s; it may be busy or starting.`);
+    }
+    throw error;
+  }
   if (!localNode?.id || !knownNodes || typeof knownNodes !== "object") {
     throw new Error("Local broker returned no machine inventory; check coverage is unknown.");
   }
@@ -303,7 +315,7 @@ export async function loadMachineNodeStates(
   options: ScoutMachineNodeStateOptions = {},
   deps: ScoutRecentDeps = {},
 ): Promise<{ localNodeId: string; nodes: NodeDefinition[]; machines: ScoutMachineNodeState[] }> {
-  const timeoutMs = deps.timeoutMs ?? RECENT_TIMEOUT_MS;
+  const timeoutMs = deps.timeoutMs ?? (options.machine ? SINGLE_HOST_PROBE_TIMEOUT_MS : RECENT_TIMEOUT_MS);
   const readLocal = recentReader(deps);
   const peerFetch = deps.peerFetch ?? createMeshPeerFetch({ log: () => {} });
   const { localNode, knownNodes } = await loadScoutMachineInventory(deps);

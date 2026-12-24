@@ -499,4 +499,31 @@ describe("withNodeCoverage", () => {
       },
     ]);
   });
+
+  test("only reads git remotes for projects returned within projectLimit", () => {
+    const agents = Object.fromEntries(
+      ["alpha", "beta", "gamma", "delta"].map((name) => [
+        `a-${name}`,
+        agent(`a-${name}`, "arc-server-openscout", { metadata: { projectRoot: `/srv/code/${name}` } }),
+      ]),
+    );
+    const snapshot = snapshotWith(agents, {});
+    const seenRoots: string[] = [];
+    const report = readMeshNodeState({
+      snapshot: () => snapshot,
+      nodeId: "arc-server-openscout",
+      meshId: "openscout",
+      actorDisplayName: displayName,
+      projectLimit: 2,
+      readGitRemote: (root) => {
+        seenRoots.push(root);
+        return `github.com/example-org/${root.split("/").pop()}`;
+      },
+      now: () => 1000,
+    });
+    expect(report.projects?.total).toBe(4);
+    expect(report.projects?.truncated).toBe(true);
+    expect(report.projects?.items).toHaveLength(2);
+    expect(seenRoots).toEqual(["/srv/code/alpha", "/srv/code/beta"]);
+  });
 });
