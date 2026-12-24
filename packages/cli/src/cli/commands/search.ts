@@ -9,6 +9,7 @@ import {
 } from "@openscout/runtime";
 
 import { searchSessionsOnMachine } from "../../lib/core/mesh/session-search.ts";
+import { formatRecordSearch, queryLocalRecords, RECORD_SEARCH_HELP } from "../../lib/core/search-records.ts";
 import type { ScoutCommandContext } from "../context.ts";
 import { ScoutCliError } from "../errors.ts";
 
@@ -48,7 +49,7 @@ Examples:
   scout search query xcodebuild --harness kimi --project openscout --json
   scout search query "release notes" --on build-host-openscout --days 7
   scout search query xcodebuild --limit 30 --after <page token from the previous run>
-`;
+${RECORD_SEARCH_HELP}`;
 
 function takeFlagValue(args: string[], index: number, flag: string): { value: string; nextIndex: number } {
   const current = args[index]!;
@@ -367,9 +368,16 @@ async function runQuery(context: ScoutCommandContext, args: string[]): Promise<v
   let days: number | undefined;
   let on: string | undefined;
   let after: string | undefined;
+  let source = "sessions";
 
   for (let i = 0; i < rest.length; i += 1) {
     const current = rest[i]!;
+    if (current === "--source" || current.startsWith("--source=")) {
+      const taken = takeFlagValue(rest, i, "--source");
+      source = taken.value;
+      i = taken.nextIndex;
+      continue;
+    }
     if (current === "--on" || current.startsWith("--on=")) {
       const taken = takeFlagValue(rest, i, "--on");
       on = taken.value;
@@ -418,6 +426,15 @@ async function runQuery(context: ScoutCommandContext, args: string[]): Promise<v
   }
 
   const windowHours = hours ?? (days != null ? days * 24 : undefined);
+  if (source === "records") {
+    const unsupported = [on && "--on", after && "--after", harness.length > 0 && "--harness", project && "--project"].filter(Boolean);
+    if (unsupported.length > 0) throw new ScoutCliError(`${unsupported.join(", ")} does not apply to --source records`);
+    context.output.writeValue(queryLocalRecords(q, { limit, windowHours }), formatRecordSearch);
+    return;
+  }
+  if (source !== "sessions") {
+    throw new ScoutCliError(`unsupported search source: ${source} (try: sessions|records)`);
+  }
   let offset = 0;
   let ftsMode: "and" | "or" | undefined;
   if (after != null) {

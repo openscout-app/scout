@@ -2,6 +2,7 @@ export * from "../schema.js";
 export * from "../sqlite-adapter.js";
 export * from "../attachments.js";
 export * from "../state-storage-budget.js";
+export * from "../search-records.js";
 
 // Both modules expose the same table with different types. Keep the schema's
 // inferred type and give the narrower Drizzle bridge view its own name.
