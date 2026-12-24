@@ -2371,13 +2371,52 @@ function providerSessionIdFromMetadata(
   return undefined;
 }
 
+// Registered Codex workers run under the qualified agent id. The display
+// alias can name several workers and must never open a second writer.
+function registeredCodexThread(endpoint: AgentEndpoint): string | undefined {
+  if (endpoint.transport !== "codex_app_server" || endpoint.metadata?.source !== "relay-agent-registry"
+    || endpoint.metadata.isolatedExecution === true || endpoint.metadata.placement === "attached"
+    || endpoint.metadata.codexConnection === "attach") return undefined;
+  return codexEndpointResumeThreadId(endpoint);
+}
+
+async function registeredCodexReplyOptions(endpoint: AgentEndpoint, selected: LocalAgentRecord, threadId: string) {
+  if (selected.transport !== "codex_app_server" || selected.tmuxSession !== endpointRuntimeInstanceId(endpoint)) {
+    throw new Error("session_identity_mismatch: registered Codex runtime changed");
+  }
+  const owner = existingCodexNativeSession(endpoint.agentId, selected.tmuxSession)?.observe();
+  if (owner && owner.state !== "gone" && owner.sessionId !== threadId) {
+    throw new Error("session_identity_mismatch: registered Codex worker has another thread");
+  }
+  assertLocalPlacement(selected.permissionProfile);
+  if (!owner || owner.state === "gone") await warmWorkerContinuation.getStore()?.reserve();
+  return {
+    ...registeredCodexOptions(endpoint, selected),
+    threadId,
+    requireExistingThread: true,
+  };
+}
+
+function registeredCodexOptions(endpoint: AgentEndpoint, record: LocalAgentRecord) {
+  const definitionId = String(endpoint.metadata?.definitionId ?? endpoint.metadata?.agentName ?? endpoint.agentId);
+  return buildCodexAgentSessionOptions(endpoint.agentId, record, renderLocalAgentSystemPromptTemplate(
+    record.systemPrompt || buildLocalAgentSystemPromptTemplate(),
+    buildLocalAgentTemplateContext(definitionId, record.project, record.cwd),
+    { transport: "codex_app_server" },
+  ));
+}
+
 export async function ensureLocalSessionEndpointOnline(endpoint: AgentEndpoint): Promise<{
   externalSessionId?: string | null;
   metadata?: Record<string, unknown>;
 }> {
   assertLocalPlacement(endpoint.metadata?.permissionProfile);
   if (endpoint.transport === "codex_app_server") {
-    const result = await ensureCodexAppServerAgentOnline(buildCodexEndpointSessionOptions(endpoint));
+    const threadId = registeredCodexThread(endpoint);
+    const record = threadId && (await readLocalAgentRegistry())[endpoint.agentId];
+    const result = await ensureCodexAppServerAgentOnline(threadId && record
+      ? await registeredCodexReplyOptions(endpoint, recordForHarness(record, "codex"), threadId)
+      : buildCodexEndpointSessionOptions(endpoint));
     // thread/start returns an in-memory id before Codex creates its rollout.
     // Keep that provisional id private to the live app-server client so the
     // first real turn reuses the client instead of rebuilding it and trying
@@ -3433,6 +3472,11 @@ export function isLocalAgentEndpointAlive(endpoint: AgentEndpoint): boolean {
   }
 
   if (endpoint.transport === "codex_app_server") {
+    const threadId = registeredCodexThread(endpoint);
+    if (threadId) {
+      const owner = existingCodexNativeSession(endpoint.agentId, endpointRuntimeInstanceId(endpoint))?.observe();
+      if (owner && owner.state !== "gone") return owner.sessionId === threadId;
+    }
     return isCodexAppServerAgentAlive(buildCodexEndpointSessionOptions(endpoint));
   }
 
@@ -7423,25 +7467,26 @@ export async function invokeLocalAgentEndpoint(
     throw new Error(`Agent ${agentRuntimeId} is not registered and has no project root.`);
   }
 
-  const selectedRecord = recordForHarness(record, requestedHarness);
+  const replyThread = existing && (invocation.execution?.targetSessionId || invocation.metadata?.targetSessionId)
+    ? registeredCodexThread(endpoint) : undefined;
+  const selectedRecord = recordForHarness(record, requestedHarness ?? (replyThread ? "codex" : undefined));
+  if (replyThread && selectedRecord.transport !== "codex_app_server") {
+    throw new Error("session_identity_mismatch: registered Codex transport changed");
+  }
   if ((endpoint.metadata?.flatDispatch === true || canResumeOneOffTmuxWorker(endpoint))
     && endpoint.transport === "tmux" && endpoint.harness === "claude") {
     selectedRecord.launchArgs = flatSessionEndpointLaunchArgs(endpoint);
     const profile = selectedRecord.harnessProfiles?.claude;
     if (profile) profile.launchArgs = selectedRecord.launchArgs;
   }
-  const onlineRecord = await ensureLocalAgentOnline(agentRuntimeId, selectedRecord);
+  // A cold exact reply must resume the selected thread before any generic
+  // warmup, which may otherwise start a new thread for the card.
+  const onlineRecord = replyThread ? selectedRecord : await ensureLocalAgentOnline(agentRuntimeId, selectedRecord);
   if (onlineRecord.transport === "codex_app_server") {
     const result = await invokeCodexAppServerAgentForBroker({
-      ...buildCodexAgentSessionOptions(
-        agentRuntimeId,
-        onlineRecord,
-        renderLocalAgentSystemPromptTemplate(
-          onlineRecord.systemPrompt || buildLocalAgentSystemPromptTemplate(),
-          buildLocalAgentTemplateContext(definitionId, onlineRecord.project, onlineRecord.cwd),
-          { transport: "codex_app_server" },
-        ),
-      ),
+      ...(replyThread
+        ? await registeredCodexReplyOptions(endpoint, onlineRecord, replyThread)
+        : registeredCodexOptions(endpoint, onlineRecord)),
       prompt,
       replyContext,
       onSubmission: hooks.onCodexSubmission,
