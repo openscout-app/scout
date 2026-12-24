@@ -48,6 +48,8 @@ function fixture() {
     launchdJob: () => ({ loaded: true, pid: 72, state: "running" }),
     ledger: () => readManagedInstallsAt(ledgerPath, true), ledgerPath,
     runtimeHealth: async () => { throw new Error("offline"); },
+    // Without this the fixture reads the extension installed on the real host.
+    meshBridge: undefined,
     cli: () => ({ version: "1", checkout: true, executable: "/bin/scout", realPath: null, commit: null }),
   };
   const run: RepairActions = {
