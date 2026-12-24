@@ -285,15 +285,20 @@ test("`~/` agrees with the expanded home path for reads only", async () => {
       const call = (kind, path, extra = {}) => ({ kind, offersAllowOnce: true, rawInput: { Path: path }, locations: [{ path: extra.location ?? path }], ...extra });
       const turbo = { allowModel: false, defaultMode: "auto", grants: [{ scope: "project", path: project, level: "workspace" }] };
       const read = call("read", "~/dev/lib/packages/cli/src/mcp/instructions.ts", { location: file, title: "File packages/cli/src/mcp/instructions.ts" });
+      const readTildeTitle = call("read", "~/dev/lib/packages/cli/src/mcp/instructions.ts", { location: file, title: "File ~/dev/lib/packages/cli/src/mcp/instructions.ts" });
       const tool = await acpPermissionTool(project, read);
+      const toolTildeTitle = await acpPermissionTool(project, readTildeTitle);
       const secret = await acpPermissionTool(project, call("read", "~/.ssh/id_rsa"));
       console.log(JSON.stringify({
-        tool, shown: acpPermissionPresentation(project, "Antigravity", read),
+        tool, toolTildeTitle, shown: acpPermissionPresentation(project, "Antigravity", read),
+        shownTildeTitle: acpPermissionPresentation(project, "Antigravity", readTildeTitle),
         turbo: tool && decideNativeToolSupervisor(tool, turbo).act,
         secret: secret && decideNativeToolSupervisor(secret, turbo),
         alias: await acpPermissionTool(project, call("read", "~/dev/notes.txt")) ?? null,
         edit: await acpPermissionTool(project, call("edit", "~/dev/app/new.ts", { location: join(project, "new.ts") })) ?? null,
+        editTildeTitle: await acpPermissionTool(project, call("edit", join(project, "new.ts"), { title: "File ~/dev/app/new.ts" })) ?? null,
         mismatch: await acpPermissionTool(project, call("read", "~/dev/lib/x.ts", { location: file })) ?? null,
+        mismatchTildeTitle: await acpPermissionTool(project, call("read", "~/dev/lib/packages/cli/src/mcp/instructions.ts", { location: file, title: "File ~/dev/lib/other.ts" })) ?? null,
       }));
     `);
     const child = Bun.spawn([process.execPath, script, project, file], {
@@ -310,16 +315,20 @@ test("`~/` agrees with the expanded home path for reads only", async () => {
     expect(code).toBe(0);
     const result = JSON.parse(out);
     expect(result.tool).toEqual({ projectRoot: project, toolName: "read_file", toolInput: { Path: file } });
+    expect(result.toolTildeTitle).toEqual({ projectRoot: project, toolName: "read_file", toolInput: { Path: file } });
     expect(result.shown).toEqual({
       display: { action: "Read a file", target: "~/dev/lib/packages/cli/src/mcp/instructions.ts", note: "The file is outside the workspace." },
       view: { view: "turn.approve.tool", tool: "file read",
         summary: "Antigravity · ~/dev/lib/packages/cli/src/mcp/instructions.ts (outside the workspace)" },
     });
+    expect(result.shownTildeTitle).toEqual(result.shown);
     expect(result.turbo).toBe("continue");
     expect(result.secret).toMatchObject({ act: "notify", risk: "secrets" });
     expect(result.alias).toBeNull();
     expect(result.edit).toBeNull();
+    expect(result.editTildeTitle).toBeNull();
     expect(result.mismatch).toBeNull();
+    expect(result.mismatchTildeTitle).toBeNull();
   } finally {
     rmSync(tempRoot, { recursive: true, force: true });
   }

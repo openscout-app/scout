@@ -15,7 +15,7 @@ const fileTools = new Map([
 const commandTools = new Set(["run_command", "bash", "shell_exec"]);
 const pathFields = ["Path", "file_path", "TargetFile", "path", "filePath"];
 const cwdFields = ["Cwd", "cwd", "workdir", "WorkingDirectory", "workingDirectory", "working_directory"];
-const namedFileTitlePattern = /^File ([\p{L}\p{N}_./@+\[\]()-]+)$/u;
+const namedFileTitlePattern = /^File ((?:~\/)?[\p{L}\p{N}_./@+\[\]()-]+)$/u;
 
 function record(value: unknown): Record<string, unknown> | undefined {
   return value && typeof value === "object" && !Array.isArray(value)
@@ -48,7 +48,10 @@ function insideRoot(root: string, target: string): boolean {
  * root, so for a target outside the project it may be the target's trailing
  * segments. A title never chooses the target: it can only fail to agree.
  */
-function titleNames(root: string, title: string, target: string): boolean {
+function titleNames(root: string, title: string, target: string, read: boolean): boolean {
+  if (title.startsWith("~/")) {
+    return read && candidatePath(root, title, true) === target;
+  }
   const segments = title.split("/");
   if (segments.includes("..")) return false;
   if (resolve(root, title) === target) return true;
@@ -74,7 +77,7 @@ async function singleProjectPath(
   if (!target) return;
   const outside = !insideRoot(resolvedRoot, target);
   if (outside && !options.read) return;
-  if (options.title !== undefined && !titleNames(resolvedRoot, options.title, target)) return;
+  if (options.title !== undefined && !titleNames(resolvedRoot, options.title, target, options.read === true)) return;
   try {
     if (await realpath(resolvedRoot) !== resolvedRoot) return;
     if (outside) {
@@ -235,7 +238,7 @@ export function acpPermissionPresentation(
   let target: string | undefined = targets.size === 1 ? targets.values().next().value : undefined;
   if (namedPath !== undefined) {
     if (paths.length === 0) target = displayCandidate(resolvedRoot, namedPath);
-    else if (target !== undefined && !titleNames(resolvedRoot, namedPath, target)) target = undefined;
+    else if (target !== undefined && !titleNames(resolvedRoot, namedPath, target, true)) target = undefined;
   }
   const outside = target !== undefined && !insideRoot(resolvedRoot, target);
   const shown = target !== undefined ? redactSecrets(shownPath(resolvedRoot, target)) : undefined;
