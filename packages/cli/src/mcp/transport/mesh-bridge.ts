@@ -1,7 +1,7 @@
 import { SCOUT_APP_VERSION } from "../../lib/shared/product.ts";
 import {
   BRIDGE_INVENTORY_PATH, BridgeInventoryWindow, MAX_BRIDGE_FRAME_BYTES, MAX_BRIDGE_INVENTORY_BYTES,
-  classifyTerminalBridgeClose, mcpCatalogStamp, readBridgeAuthFailure, readHostInventorySummary,
+  classifyTerminalBridgeClose, mcpCatalogStamp, readNamedBridgeAuthFailure, readHostInventorySummary,
   refineHandshakeAuthClose, terminalBridgeCloseFromAuthFailure, type TerminalBridgeClose,
 } from "@openscout/protocol";
 import { resolveOpenScoutStateDirectory } from "@openscout/runtime/config";
@@ -421,7 +421,7 @@ export async function startScoutMeshMcpBridge(
       if (pingCount % 3 === 0 && Date.now() - openedAt > 45_000) {
         void fetchHealth().then(async (res) => {
           if (closed || abandoned || socket !== ws) return;
-          const failure = await readBridgeAuthFailure(res);
+          const failure = await readNamedBridgeAuthFailure(res);
           if (failure) {
             // The relay no longer accepts this credential; its body says which way.
             abandoned = true;

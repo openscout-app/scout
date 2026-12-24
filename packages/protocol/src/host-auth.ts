@@ -135,6 +135,16 @@ export async function readBridgeAuthFailure(response: Response): Promise<BridgeA
   return parseBridgeAuthFailure(text.length > MAX_AUTH_FAILURE_BYTES ? "" : text);
 }
 
+/**
+ * The refusal a health check gives a bridge that is already connected, or null.
+ * A plain 401 says nothing about the credential: some relay hosts do not serve
+ * `/healthz`. Only a named refusal may end a live bridge.
+ */
+export async function readNamedBridgeAuthFailure(response: Response): Promise<BridgeAuthFailure | null> {
+  const failure = await readBridgeAuthFailure(response);
+  return failure?.error ? failure : null;
+}
+
 function credentialMessage(status: BridgeCredentialStatus, via: string, nextAction?: string | null): string {
   const step = readNextAction(nextAction)
     ?? (status === "credential_expired"

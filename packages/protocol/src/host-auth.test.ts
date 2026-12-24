@@ -9,6 +9,7 @@ import {
   hostAuthRefusalRecord,
   parseBridgeAuthFailure,
   readBridgeAuthFailure,
+  readNamedBridgeAuthFailure,
   readHostAuth,
   readHostAuthRefusalRecord,
   refineHandshakeAuthClose,
@@ -66,6 +67,13 @@ describe("401 bodies", () => {
       .toBe("bridge: credential_revoked (HTTP 401); stopping reconnect. Re-link this host with `scout mesh bridge connect`.");
     expect(parseBridgeAuthFailure(null).status).toBe("credential_revoked");
     expect(parseBridgeAuthFailure("[1]").nextAction).toBeNull();
+  });
+
+  test("a health check ends a live bridge only on a named refusal", async () => {
+    expect(await readNamedBridgeAuthFailure(Response.json({ error: "unauthorized" }, { status: 401 }))).toBeNull();
+    expect(await readNamedBridgeAuthFailure(new Response("<html>Unauthorized</html>", { status: 401 }))).toBeNull();
+    expect((await readNamedBridgeAuthFailure(Response.json({ error: "token_expired" }, { status: 401 })))?.status).toBe("credential_expired");
+    expect((await readNamedBridgeAuthFailure(Response.json({ error: "token_revoked" }, { status: 401 })))?.status).toBe("credential_revoked");
   });
 
   test("other statuses are not auth failures, and control characters never reach the terminal", async () => {
