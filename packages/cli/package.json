@@ -1,6 +1,6 @@
 {
   "name": "@openscout/scout",
-  "version": "0.11.2",
+  "version": "0.11.3",
   "mcpName": "io.github.openscout-app/scout",
   "description": "A local-first runtime for coding agents. Coordinate Claude Code, Codex, Cursor and more across projects and machines from your terminal or through MCP.",
   "keywords": [
