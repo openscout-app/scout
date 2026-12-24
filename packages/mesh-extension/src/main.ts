@@ -1,5 +1,6 @@
 #!/usr/bin/env bun
-import { writeFileSync, renameSync } from 'node:fs';
+import { writeFileSync, renameSync, rmSync } from 'node:fs';
+import { hostAuthRefusalRecord } from '@openscout/protocol';
 import { RuntimeHttpClient } from './http-client.ts';
 import { selectRuntimeClient, runtimeClient, resolveScoutBrokerUrl, type ScoutCommandContext } from './cli-context.ts';
 import { loadLaunchConfig, bridgeLaunch } from './bridge-config.ts';
@@ -42,7 +43,19 @@ export async function run(args: string[], env: NodeJS.ProcessEnv = process.env) 
       let tools:'core'|string[]|undefined;
       if(rest.length){if(rest[0]!=='--tools'||!rest[1]||rest.length!==2)throw new Error('bridge accepts only --config and --tools');tools=rest[1]==='core'?'core':rest[1].split(',');}
       const launch=await bridgeLaunch(configFile,tools);
+      // Status reads this to tell an expired credential from a revoked one. No secret is written.
+      const refusalFile = configFile + '.host-auth';
+      if (launch.config.supervisor) rmSync(refusalFile, {force:true});
       const handle=await startScoutMeshMcpBridge({client:launch.client,
+        onTerminalClose: terminal => {
+          const record = hostAuthRefusalRecord(terminal);
+          if (!record || !launch.config.supervisor) return;
+          const temp = refusalFile + '.' + crypto.randomUUID();
+          try {
+            writeFileSync(temp, JSON.stringify(record), {flag:'wx',mode:0o600});
+            renameSync(temp,refusalFile);
+          } catch { console.error('bridge: could not record the credential refusal'); }
+        },
         onGeneration: generation => {
           if (!launch.config.supervisor) return;
           const file = configFile + '.generation';

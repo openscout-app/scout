@@ -54,7 +54,8 @@ test("connect trades the loopback code and verifier for a bridge credential", as
     openUrl: gateway.openUrl,
     fetch: gateway.fetch,
   });
-  expect(result).toEqual({ credential: `osbr_${"f".repeat(64)}`, credentialId: "cred-1", node: "default", account: "someone" });
+  // A gateway that issues no expiry (a legacy credential) stores none.
+  expect(result).toEqual({ credential: `osbr_${"f".repeat(64)}`, credentialId: "cred-1", node: "default", account: "someone", expiresAt: null });
 
   const opened = new URL(gateway.opened[0]!);
   expect(opened.origin + opened.pathname).toBe("https://mcp.example/v1/mcp/bridge/connect");
@@ -95,4 +96,22 @@ test("revoke only touches self-serve credentials", async () => {
   expect(await revokeMeshBridgeCredential("https://mcp.example", "shared-operator-token", doFetch)).toBe(false);
   expect(await revokeMeshBridgeCredential("https://mcp.example", "osbr_abc", doFetch)).toBe(true);
   expect(calls).toEqual(["DELETE https://mcp.example/v1/mcp/bridge/credential"]);
+});
+
+test("connect keeps the credential's expiresAt from the exchange", async () => {
+  const gateway = fakeGateway({ decision: "approve" });
+  const withExpiry = (async (input: URL | RequestInfo, init?: RequestInit) => {
+    const response = await gateway.fetch(input, init);
+    const body = await response.json() as Record<string, unknown>;
+    return Response.json({ ...body, expiresAt: "2026-09-01T00:00:00.000Z" }, { status: response.status });
+  }) as typeof fetch;
+  const result = await connectMeshBridge({ relayUrl: "https://mcp.example", node: "default", label: null, openUrl: gateway.openUrl, fetch: withExpiry });
+  expect(result.expiresAt).toBe("2026-09-01T00:00:00.000Z");
+
+  const malformed = fakeGateway({ decision: "approve" });
+  const badExpiry = (async (input: URL | RequestInfo, init?: RequestInit) => {
+    const response = await malformed.fetch(input, init);
+    return Response.json({ ...(await response.json() as Record<string, unknown>), expiresAt: "soon" }, { status: response.status });
+  }) as typeof fetch;
+  expect((await connectMeshBridge({ relayUrl: "https://mcp.example", node: "default", label: null, openUrl: malformed.openUrl, fetch: badExpiry })).expiresAt).toBeNull();
 });

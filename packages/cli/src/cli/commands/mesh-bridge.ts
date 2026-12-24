@@ -1,6 +1,10 @@
-import { DEFAULT_OPENSCOUT_MESH_RELAY_URL, OPENSCOUT_HOSTED_MCP_URL } from "@openscout/protocol";
+import {
+  DEFAULT_OPENSCOUT_MESH_RELAY_URL, OPENSCOUT_HOSTED_MCP_URL,
+  deriveHostAuth, hostAuthDaysLeft, hostAuthRefusalRecord, readHostAuthRefusalRecord,
+  type HostAuthReadout, type HostAuthRefusalRecord,
+} from "@openscout/protocol";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync, chmodSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync, chmodSync } from "node:fs";
 import { homedir, hostname } from "node:os";
 import { join } from "node:path";
 
@@ -54,7 +58,7 @@ Usage:
   scout mesh bridge [--config <path>] [options]   Run in the foreground
   scout mesh bridge install [options]             Enable it under the Scout service
   scout mesh bridge uninstall                     Disable it (config kept)
-  scout mesh bridge status                        Show service state
+  scout mesh bridge status [--json]               Show service state and host auth
 
 \`connect\` opens the browser, you sign in with GitHub and approve, and the
 bridge gets its own credential for your account. Then add
@@ -66,6 +70,9 @@ bridge itself connects out to the relay (--relay).
 assistant) its own Scout identity on this node. The token goes to the clipboard,
 never to the terminal, for the agent's secure credential prompt. Agents can
 also sign themselves in with \`scout login\` and a code you approve.
+
+The host credential lasts 90 days. \`status\` shows when it ends and warns for
+the last 14 days; run \`connect\` again to renew it. Nothing else changes.
 
 The installed bridge is a child of scout-base: it restarts, upgrades and stops
 with the rest of the Scout service.
@@ -99,6 +106,59 @@ function defaultConfigPath(): string {
 
 function launchAgentPlistPath(): string {
   return legacyMeshBridgeLaunchAgentPath(homedir());
+}
+
+/** Host auth metadata for the self-serve credential: when it ends, never the credential itself. */
+export function meshBridgeHostAuthPath(directory: string): string {
+  return join(directory, "mcp-bridge.host-auth.json");
+}
+
+/** Where a supervised bridge records that the relay refused its credential. */
+export function meshBridgeRefusalPath(directory: string): string {
+  return join(directory, "runtime", "mesh-bridge.launch.json.host-auth");
+}
+
+function writePrivateJson(path: string, value: unknown): void {
+  const temp = `${path}.${process.pid}.tmp`;
+  writeFileSync(temp, `${JSON.stringify(value, null, 2)}\n`, { mode: 0o600 });
+  renameSync(temp, path);
+}
+
+function readJsonFile(path: string): unknown {
+  try {
+    return JSON.parse(readFileSync(path, "utf8"));
+  } catch {
+    return null;
+  }
+}
+
+export type MeshBridgeHostAuthFile = { credentialId: string | null; expiresAt: string | null; linkedAt: string };
+
+/** Null when this host has no self-serve credential on record. */
+export function readMeshBridgeHostAuthFile(directory: string): MeshBridgeHostAuthFile | null {
+  const raw = readJsonFile(meshBridgeHostAuthPath(directory));
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const record = raw as Record<string, unknown>;
+  if (typeof record.linkedAt !== "string" || !Number.isFinite(Date.parse(record.linkedAt))) return null;
+  return {
+    credentialId: typeof record.credentialId === "string" && record.credentialId ? record.credentialId : null,
+    expiresAt: typeof record.expiresAt === "string" && Number.isFinite(Date.parse(record.expiresAt)) ? record.expiresAt : null,
+    linkedAt: record.linkedAt,
+  };
+}
+
+/**
+ * The newest refusal a bridge recorded: the supervised one beside its launch
+ * config, or a foreground one beside the bridge config. A refusal from before
+ * the current credential was linked says nothing about it.
+ */
+export function readMeshBridgeRefusal(directory: string, linkedAt?: string | null): HostAuthRefusalRecord | null {
+  const record = [meshBridgeRefusalPath(directory), `${meshBridgeConfigPath(directory)}.host-auth`]
+    .map((path) => readHostAuthRefusalRecord(readJsonFile(path)))
+    .filter((entry): entry is HostAuthRefusalRecord => entry !== null)
+    .sort((left, right) => right.at - left.at)[0] ?? null;
+  if (!record) return null;
+  return linkedAt && record.at < Date.parse(linkedAt) ? null : record;
 }
 
 function readFlag(args: string[], name: string): string | undefined {
@@ -214,6 +274,7 @@ async function runBridge(context: ScoutCommandContext, args: string[]): Promise<
     return;
   }
   const { config } = resolved;
+  rmSync(`${resolved.configPath}.host-auth`, { force: true });
 
   const token = resolveBridgeTokenFromConfig(config, { supportDirectory: supportDirectory() })
     ?? context.env.OPENSCOUT_MCP_RELAY_TOKEN?.trim()
@@ -241,6 +302,15 @@ async function runBridge(context: ScoutCommandContext, args: string[]): Promise<
     toolNames,
     env: context.env,
     log: (line) => context.stderr(line),
+    onTerminalClose: (terminal) => {
+      const record = hostAuthRefusalRecord(terminal);
+      if (!record) return;
+      try {
+        writePrivateJson(`${resolved.configPath}.host-auth`, record);
+      } catch {
+        context.stderr("bridge: could not record the credential refusal");
+      }
+    },
   });
 
   context.stderr(`bridge: node=${config.node} relay=${config.relayUrl}`);
@@ -380,15 +450,92 @@ type BaseMeshBridgeState = {
   updatedAt?: number;
 };
 
-async function bridgeStatus(context: ScoutCommandContext): Promise<void> {
+export type MeshBridgeStatusReport = {
+  state: string;
+  pid: number | null;
+  reason: string | null;
+  generation: { node: string; version: string; digest: string; connectedSince: number; bridgeEpoch: number } | null;
+  entrypoint: string | null;
+  logs: string | null;
+  /** Null when the host has no bridge credential to describe. */
+  hostAuth: HostAuthReadout | null;
+};
+
+/** The `host auth:` lines of `scout mesh bridge status`. */
+export function renderHostAuthLines(hostAuth: HostAuthReadout | null, now = Date.now()): string[] {
+  if (!hostAuth) return [];
+  const days = hostAuthDaysLeft(hostAuth.expiresAt, now);
+  const until = hostAuth.expiresAt ? `expires ${hostAuth.expiresAt}` : "no expiry recorded";
+  const lines: string[] = [];
+  if (hostAuth.state === "expiring") {
+    lines.push(`  host auth: expiring — ${until} (${days === 1 ? "1 day" : `${days} days`} left)`);
+    lines.push(`  warning: this host's credential ends soon. ${hostAuth.nextAction ?? ""}`.trimEnd());
+    return lines;
+  }
+  if (hostAuth.state === "expired") {
+    lines.push(`  host auth: expired${hostAuth.expiresAt ? ` — ended ${hostAuth.expiresAt}` : ""}`);
+  } else if (hostAuth.state === "revoked") {
+    lines.push("  host auth: revoked");
+  } else {
+    lines.push(`  host auth: ${hostAuth.state} — ${until}${hostAuth.expiresAt && days !== null ? ` (${days} days left)` : ""}`);
+  }
+  if (hostAuth.nextAction) lines.push(`  next: ${hostAuth.nextAction}`);
+  return lines;
+}
+
+export function renderMeshBridgeStatus(report: MeshBridgeStatusReport, now = Date.now()): string[] {
+  const lines = [`mesh bridge: ${report.state}${report.pid ? ` (pid ${report.pid})` : ""}${report.reason ? ` — ${report.reason}` : ""}`];
+  const generation = report.generation;
+  if (generation) lines.push(`  node=${generation.node} version=${generation.version} digest=${generation.digest} connectedSince=${new Date(generation.connectedSince).toISOString()} bridgeEpoch=${generation.bridgeEpoch}`);
+  else if (report.pid) lines.push("  relay generation unconfirmed");
+  lines.push(...renderHostAuthLines(report.hostAuth, now));
+  if (report.entrypoint) lines.push(`  entrypoint: ${report.entrypoint}`);
+  if (report.logs) lines.push(`  logs: ${report.logs}`);
+  return lines;
+}
+
+/**
+ * Host auth as this host knows it: the expiry stored at `connect`, overridden
+ * by a refusal the relay gave the running bridge. A credential linked before
+ * expiries existed has no `expiresAt` and reads as active with no warning.
+ */
+export function resolveMeshBridgeHostAuth(input: {
+  directory: string;
+  hasCredential: boolean;
+  bridgeConnected: boolean;
+  now?: number;
+}): HostAuthReadout | null {
+  const stored = readMeshBridgeHostAuthFile(input.directory);
+  const refusal = readMeshBridgeRefusal(input.directory, stored?.linkedAt);
+  if (!stored && !refusal && !input.hasCredential) return null;
+  return deriveHostAuth({
+    expiresAt: stored?.expiresAt ?? null,
+    refusal,
+    bridgeConnected: input.bridgeConnected,
+    now: input.now,
+  });
+}
+
+async function bridgeStatus(context: ScoutCommandContext, args: string[] = []): Promise<void> {
+  const json = args.includes("--json") || context.output?.mode === "json";
+  const emit = (report: MeshBridgeStatusReport, extra: string[] = []) => {
+    if (json) context.stdout(JSON.stringify(report, null, 2));
+    else for (const line of [...renderMeshBridgeStatus(report), ...extra]) context.stdout(line);
+  };
+  const directory = supportDirectory();
+  const config = loadConfigFile(defaultConfigPath());
+  const hasCredential = Boolean(config && (config.token || config.tokenKeychainService || config.tokenFile));
+  const hostAuth = (bridgeConnected: boolean) => resolveMeshBridgeHostAuth({ directory, hasCredential, bridgeConnected });
+  const empty = { pid: null, reason: null, generation: null, entrypoint: null, logs: null };
+
   if (process.platform === "darwin" && (existsSync(launchAgentPlistPath()) || inspectLaunchdJob(legacyMeshBridgeLaunchdTarget()) === "loaded")) {
     const result = launchctl(context, ["print", legacyMeshBridgeLaunchdTarget()]);
-    const pid = result.output.match(/pid = (\d+)/)?.[1];
-    context.stdout(`mesh bridge: legacy LaunchAgent ${LAUNCH_AGENT_LABEL}${pid ? ` (pid ${pid})` : ""}`);
-    context.stdout("  run `scout mesh bridge install` to hand it to scout-base");
+    const pid = Number(result.output.match(/pid = (\d+)/)?.[1]) || null;
+    emit({ ...empty, state: `legacy LaunchAgent ${LAUNCH_AGENT_LABEL}`, pid, hostAuth: hostAuth(pid !== null) },
+      ["  run `scout mesh bridge install` to hand it to scout-base"]);
     return;
   }
-  const statePath = meshBridgeStatePath(supportDirectory());
+  const statePath = meshBridgeStatePath(directory);
   let state: BaseMeshBridgeState | null = null;
   try {
     state = JSON.parse(readFileSync(statePath, "utf8")) as BaseMeshBridgeState;
@@ -396,17 +543,20 @@ async function bridgeStatus(context: ScoutCommandContext): Promise<void> {
     state = null;
   }
   if (!state) {
-    context.stdout(loadConfigFile(defaultConfigPath()) ? "mesh bridge: configured; scout-base has not reported it yet" : "mesh bridge: not configured");
+    emit({ ...empty, state: config ? "configured; scout-base has not reported it yet" : "not configured", hostAuth: hostAuth(false) });
     return;
   }
-  const live = readLiveMeshBridge(supportDirectory(), state);
-  const label = state.state === "running" && !live ? "stale (scout-base not running?)" : state.state ?? "unknown";
-  context.stdout(`mesh bridge: ${label}${live ? ` (pid ${state.pid})` : ""}${state.reason ? ` — ${state.reason}` : ""}`);
-  const generation = live?.generation;
-  if (generation) context.stdout(`  node=${generation.node} version=${generation.version} digest=${generation.digest} connectedSince=${new Date(generation.connectedSince).toISOString()} bridgeEpoch=${generation.bridgeEpoch}`);
-  else if (live) context.stdout("  relay generation unconfirmed");
-  if (state.entrypoint) context.stdout(`  entrypoint: ${state.entrypoint}`);
-  context.stdout(`  logs: ${join(supportDirectory(), "logs", "base", "mesh-bridge.stderr.log")}`);
+  const live = readLiveMeshBridge(directory, state);
+  emit({
+    state: state.state === "running" && !live ? "stale (scout-base not running?)" : state.state ?? "unknown",
+    pid: live ? state.pid ?? null : null,
+    reason: state.reason ?? null,
+    generation: live?.generation ?? null,
+    entrypoint: state.entrypoint ?? null,
+    logs: join(directory, "logs", "base", "mesh-bridge.stderr.log"),
+    // A live process that the relay has not acknowledged is not yet connected.
+    hostAuth: hostAuth(Boolean(live?.generation)),
+  });
 }
 
 /** Public relay origins whose clients connect at the hosted MCP endpoint. */
@@ -485,6 +635,15 @@ async function connectBridge(context: ScoutCommandContext, args: string[]): Prom
     process.exitCode = 1;
     return;
   }
+  mkdirSync(supportDirectory(), { recursive: true });
+  // The expiry rides beside the config, which the runtime rewrites from a strict schema.
+  writePrivateJson(meshBridgeHostAuthPath(supportDirectory()), {
+    credentialId: result.credentialId || null,
+    expiresAt: result.expiresAt,
+    linkedAt: new Date().toISOString(),
+  } satisfies MeshBridgeHostAuthFile);
+  rmSync(meshBridgeRefusalPath(supportDirectory()), { force: true });
+  rmSync(`${defaultConfigPath()}.host-auth`, { force: true });
   const { token: _dropped, ...kept } = existing ?? { relayUrl };
   const config: ScoutMeshBridgeConfigFile & { enabled: true } = {
     ...kept,
@@ -500,6 +659,9 @@ async function connectBridge(context: ScoutCommandContext, args: string[]): Prom
   chmodSync(defaultConfigPath(), 0o600);
 
   context.stdout(`Connected ${label} to ${result.account || "your account"} (node ${result.node}).`);
+  if (result.expiresAt) {
+    context.stdout(`This host's credential lasts until ${result.expiresAt}; run \`scout mesh bridge connect\` again to renew it.`);
+  }
   context.stdout("The Scout service starts the bridge within a few seconds; check with `scout mesh bridge status`.");
   context.stdout(`Next: add ${meshBridgeConnectorUrl(relayUrl)} as a connector in Claude, ChatGPT, or any MCP client.`);
 }
@@ -516,6 +678,9 @@ async function disconnectBridge(context: ScoutCommandContext): Promise<void> {
       return;
     }
     deleteKeychainSecret(MESH_BRIDGE_CREDENTIAL_KEYCHAIN_SERVICE);
+    rmSync(meshBridgeHostAuthPath(supportDirectory()), { force: true });
+    rmSync(meshBridgeRefusalPath(supportDirectory()), { force: true });
+    rmSync(`${configPath}.host-auth`, { force: true });
   }
   if (config && config.tokenKeychainService === MESH_BRIDGE_CREDENTIAL_KEYCHAIN_SERVICE) {
     writeFileSync(configPath, `${JSON.stringify({ ...config, enabled: false }, null, 2)}\n`);
@@ -654,7 +819,7 @@ export async function runMeshBridgeCommand(context: ScoutCommandContext, args: s
     return uninstallBridge(context);
   }
   if (subcommand === "status") {
-    return bridgeStatus(context);
+    return bridgeStatus(context, args.slice(1));
   }
   return runBridge(context, args);
 }
