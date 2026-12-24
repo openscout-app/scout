@@ -1,11 +1,15 @@
 import { dirname, join, resolve } from "node:path";
 
+import type { MemoryProposal } from "@openscout/protocol";
 import {
   MEMORY_ENTRIES_DIRNAME,
   MemoryStore,
   MemoryValidationError,
   isMemoryScope,
+  listPendingMemoryProposals,
   migrateLegacyMemorySqlite,
+  readMemoryProposalCandidates,
+  runSupervisedDream,
   type MemoryEntry,
   type MemoryStoreOptions,
   type MemorySearchHit,
@@ -13,6 +17,7 @@ import {
 } from "@openscout/runtime/memory";
 
 import { fetchLocalFleetMemoryRadar, localMemoryRadar, renderMemoryRadar, validateRadarOptions } from "../../lib/core/memory-radar.ts";
+import { printable } from "../../lib/core/printable.ts";
 import type { ScoutCommandContext } from "../context.ts";
 import { ScoutCliError } from "../errors.ts";
 
@@ -37,6 +42,8 @@ export function renderMemoryCommandHelp(): string {
     "  scout memory sync [--dir <path>]",
     "  scout memory migrate [--dry-run | --apply] [--json]",
     "  scout memory rebuild [--json]",
+    "  scout memory dream --scope <scope> [--days <n>] [--max <n>] [--from <path>] [--dry-run | --write] [--json]",
+    "  scout memory proposals [--scope <scope>] [--json]",
     "",
     "Scopes: operator, project:<slug>, role:<name>, repo:<slug>, repo:<owner>/<name>, workspace:<slug>, room:<slug>.",
     "radar reads local headers. --fleet queries enrolled hosts for repo:*, workspace:*, role:* or room:* only.",
@@ -49,6 +56,12 @@ export function renderMemoryCommandHelp(): string {
     "store with other commands, which can migrate automatically on first use.",
     "rebuild indexes the files in $OPENSCOUT_HOME/cache/memory/index.sqlite.",
     "sync writes a separate Markdown summary per scope.",
+    "",
+    "dream previews up to 7 proposals from recent clues and memory (default 7 days,",
+    "range 1–90). --from uses a JSON batch, array or single proposal instead.",
+    "--write queues proposals for operator review. It never applies them.",
+    "proposals lists pending items. Both commands accept repo, workspace, role",
+    "and room scopes only.",
     "",
     "Examples:",
     "  scout memory put --scope operator --title \"Prefers bun\" --body \"Use bun, not npm.\" --pinned",
@@ -173,12 +186,58 @@ async function withStore<T>(
   }
 }
 
+function renderProposals(items: MemoryProposal[], skipped: number): string {
+  return [
+    `${items.length} proposal${items.length === 1 ? "" : "s"}, ${skipped} skipped.`,
+    ...items.map((p) => {
+      const expires = new Date(p.expiresAt).toJSON() ?? String(p.expiresAt);
+      return `  ${printable(p.id)}  ${p.kind}  ${p.scope}  ${printable(p.title)}  evidence: ${p.evidence.length}  expires: ${expires}`;
+    }),
+  ].join("\n");
+}
+
+function runProposalCommand(context: ScoutCommandContext, command: "dream" | "proposals", args: string[]) {
+  const usage = `scout memory ${command}`;
+  const parsed = command === "dream"
+    ? parseArgs(args, new Set(["--scope", "--from", "--days", "--max"]), new Set(["--write", "--dry-run", "--json"]))
+    : parseArgs(args, new Set(["--scope"]), new Set(["--json"]));
+  noPositionals(parsed, usage);
+  try {
+    if (command === "proposals") {
+      const inbox = listPendingMemoryProposals({ env: context.env, scope: one(parsed, "--scope") });
+      context.output.writeValue(inbox, ({ proposals, skipped }) => renderProposals(proposals, skipped));
+      return;
+    }
+
+    const write = parsed.booleans.has("--write");
+    if (write && parsed.booleans.has("--dry-run")) throw new ScoutCliError("--dry-run and --write are mutually exclusive");
+    const from = one(parsed, "--from");
+    if (from !== undefined && !from.trim()) throw new ScoutCliError("--from requires a non-empty path");
+    const result = runSupervisedDream({
+      env: context.env,
+      scope: required(parsed, "--scope", usage),
+      windowDays: positiveInt(parsed, "--days"),
+      maxProposals: positiveInt(parsed, "--max"),
+      candidates: from === undefined ? undefined : readMemoryProposalCandidates(resolve(context.cwd, from)),
+      dryRun: !write,
+    });
+    context.output.writeValue(result, ({ batch, skipped, dryRun, outputPath }) => [
+      renderProposals(batch.proposals, skipped),
+      dryRun ? "Dry run: nothing written. Run with --write to queue for operator review."
+        : outputPath ? `Queued for operator review: ${printable(outputPath)}` : "Nothing to queue. Nothing written.",
+    ].join("\n"));
+  } catch (error) {
+    throw new ScoutCliError(printable(error instanceof Error ? error.message : String(error)));
+  }
+}
+
 export async function runMemoryCommand(context: ScoutCommandContext, args: string[]): Promise<void> {
   const command = args[0] ?? "";
   if (!command || HELP_FLAGS.has(command) || args.includes("--help") || args.includes("-h")) {
     context.output.writeText(renderMemoryCommandHelp());
     return;
   }
+  if (command === "dream" || command === "proposals") return runProposalCommand(context, command, args.slice(1));
   if (command === "migrate") {
     const flags = args.slice(1);
     const apply = flags.includes("--apply");
