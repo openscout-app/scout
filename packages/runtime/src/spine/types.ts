@@ -379,6 +379,7 @@ export type SpineErrorCode =
   | "immutable_record"
   | "immutable_conversation"
   | "idempotency_conflict"
+  | "idempotency_expired"
   | "shadow_watermark_gap"
   | "stale_batch"
   | "missing_blob"

@@ -309,6 +309,7 @@ CREATE TABLE IF NOT EXISTS request_receipt (
   PRIMARY KEY (requester_id, operation, request_id)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS idx_request_receipt_seq ON request_receipt(seq);
+CREATE INDEX IF NOT EXISTS idx_request_receipt_created ON request_receipt(created_at);
 
 CREATE TABLE IF NOT EXISTS show (
   id TEXT PRIMARY KEY,

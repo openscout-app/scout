@@ -54,6 +54,20 @@ export const SPINE_INSERT_LOG_CMD_SQL = "INSERT INTO log (ts, coll, id, rev, op,
 export const SPINE_INSERT_LOG_GC_SQL = "INSERT INTO log (ts, coll, id, rev, op, idem) VALUES (?1, 'endpoint', ?2, ?3, 'del', NULL)";
 export const SPINE_INSERT_RECEIPT_SQL =
   "INSERT INTO request_receipt (requester_id, operation, request_id, payload_hash, seq, coll, record_id, rev, result_json, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)";
+/** Default lifetime of an idempotency receipt: retries older than this are new requests. */
+export const SPINE_RECEIPT_RETENTION_DEFAULT_MS = 7 * 24 * 60 * 60 * 1000;
+/** Largest number of receipts one prune transaction may delete. */
+export const SPINE_RECEIPT_PRUNE_MAX_BATCH = 5000;
+export const SPINE_RECEIPT_PRUNE_DEFAULT_BATCH = 1000;
+/**
+ * Deletes at most ?3 receipts written before ?1, oldest first. Shadow watermarks
+ * (operation ?2) live in this table too but are durable replay state, so they are
+ * never pruned. Uses idx_request_receipt_created, so each batch is a bounded
+ * index range scan rather than a scan of the whole table.
+ */
+export const SPINE_PRUNE_RECEIPTS_SQL =
+  "DELETE FROM request_receipt WHERE (requester_id, operation, request_id) IN (SELECT requester_id, operation, request_id FROM request_receipt WHERE created_at < ?1 AND operation <> ?2 ORDER BY created_at ASC LIMIT ?3)";
+export const SPINE_CHANGES_SQL = "SELECT changes() AS n";
 export const SPINE_SHADOW_WATERMARK_WRITE_SQL =
   "INSERT INTO request_receipt (requester_id, operation, request_id, payload_hash, seq, coll, record_id, rev, result_json, created_at) VALUES (?1, ?2, ?3, '', ?4, 'shadow_watermark', ?3, 1, NULL, ?5) ON CONFLICT(requester_id, operation, request_id) DO UPDATE SET seq = CASE WHEN excluded.seq > request_receipt.seq THEN excluded.seq ELSE request_receipt.seq END, created_at = excluded.created_at";
 export const SPINE_DELETE_NODE_SQL = "DELETE FROM node WHERE id = ?1";
@@ -172,6 +186,8 @@ export function buildSpineWriterAuditQueries(): SpineAuditQueryEntry[] {
     { name: "writer.journal_sync_write", sql: SPINE_JOURNAL_SYNC_WRITE_SQL, params: ["{}"] },
     { name: "writer.insert_log_cmd", sql: SPINE_INSERT_LOG_CMD_SQL, params: [100, "node", "n1", 1, "put", '["a","node.put","k"]'] },
     { name: "writer.insert_log_gc", sql: SPINE_INSERT_LOG_GC_SQL, params: [100, "e1", 2] },
+    { name: "writer.prune_receipts", sql: SPINE_PRUNE_RECEIPTS_SQL, params: [1000, SPINE_SHADOW_WATERMARK_OP, SPINE_RECEIPT_PRUNE_DEFAULT_BATCH] },
+    { name: "writer.changes", sql: SPINE_CHANGES_SQL, params: [] },
     { name: "writer.insert_receipt", sql: SPINE_INSERT_RECEIPT_SQL, params: ["anon", "node.put", "k", "h", 1, "node", "n1", 1, "{}", 100] },
     { name: "writer.shadow_watermark_write", sql: SPINE_SHADOW_WATERMARK_WRITE_SQL, params: [SPINE_SHADOW_WATERMARK_REQUESTER, SPINE_SHADOW_WATERMARK_OP, "idem_probe", 1, 100] },
     { name: "writer.delete_node", sql: SPINE_DELETE_NODE_SQL, params: ["n1"] },
@@ -226,6 +242,28 @@ type PrePreparedMessage = {
 export type SpineHeadListener = (seq: number) => void;
 export type SpineEndpointGcResult = { deleted: number; deletedIds: string[]; seq: number | null };
 export type SpineLogCompactResult = { deleted: number; minRetainedSeq: number };
+export type SpineReceiptPruneOptions = {
+  /** Wall-clock time to measure age from. Defaults to Date.now(). */
+  now?: number;
+  /** Receipts younger than this are always kept. Defaults to SPINE_RECEIPT_RETENTION_DEFAULT_MS. */
+  retentionMs?: number;
+  /** Most receipts to delete in this one transaction (1..SPINE_RECEIPT_PRUNE_MAX_BATCH). */
+  limit?: number;
+};
+export type SpineReceiptPruneResult = {
+  deleted: number;
+  /** Receipts with created_at strictly below this were eligible. */
+  cutoff: number;
+  /** True when the batch was full, so more expired receipts may remain. */
+  hasMore: boolean;
+};
+export type SpineReclaimSpaceResult = {
+  pageSize: number;
+  pagesBefore: number;
+  pagesAfter: number;
+  freePagesBefore: number;
+  bytesReclaimed: number;
+};
 
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
 
@@ -1025,6 +1063,61 @@ export class SpineWriter {
   }
 
   /**
+   * Deletes idempotency receipts older than the retention window, in one bounded
+   * write transaction. Receipts inside the window are never touched, so a retry of
+   * any recent request still replays its original result. Shadow watermarks are
+   * exempt. Call repeatedly (yielding between calls) while `hasMore` is true.
+   */
+  pruneExpiredReceipts(options: SpineReceiptPruneOptions = {}): SpineReceiptPruneResult {
+    if (this.closed) throw new Error("SpineWriter is closed.");
+    const now = options.now ?? Date.now();
+    const retentionMs = options.retentionMs ?? SPINE_RECEIPT_RETENTION_DEFAULT_MS;
+    if (!Number.isFinite(now)) {
+      throw new SpineError(400, "invalid_command", "now must be a finite number.");
+    }
+    if (!Number.isFinite(retentionMs) || retentionMs <= 0) {
+      throw new SpineError(400, "invalid_command", "retentionMs must be a positive finite number.");
+    }
+    const rawLimit = options.limit ?? SPINE_RECEIPT_PRUNE_DEFAULT_BATCH;
+    if (!Number.isFinite(rawLimit)) {
+      throw new SpineError(400, "invalid_command", "limit must be a finite number.");
+    }
+    const limit = Math.max(1, Math.min(Math.floor(rawLimit), SPINE_RECEIPT_PRUNE_MAX_BATCH));
+    const cutoff = Math.floor(now - retentionMs);
+    const deleted = this.inImmediateTx(() => {
+      this.db.query(SPINE_PRUNE_RECEIPTS_SQL).run(cutoff, SPINE_SHADOW_WATERMARK_OP, limit);
+      return this.db.query<{ n: number }>(SPINE_CHANGES_SQL).get()?.n ?? 0;
+    });
+    return { deleted, cutoff, hasMore: deleted >= limit };
+  }
+
+  /**
+   * Explicit maintenance only: rewrites the database file to return free pages
+   * (for example after pruning a large receipt backlog) to the filesystem.
+   * VACUUM holds the write lock for the whole rewrite and needs free disk space
+   * about the size of the database, so the runtime never calls this on its own.
+   */
+  reclaimSpace(): SpineReclaimSpaceResult {
+    if (this.closed) throw new Error("SpineWriter is closed.");
+    const pragma = (name: string): number =>
+      Number((this.db.query<Record<string, number>>(`PRAGMA ${name}`).get() ?? {})[name] ?? 0);
+    const pageSize = pragma("page_size");
+    const pagesBefore = pragma("page_count");
+    const freePagesBefore = pragma("freelist_count");
+    this.db.exec("PRAGMA wal_checkpoint(TRUNCATE);");
+    this.db.exec("VACUUM;");
+    this.db.exec("PRAGMA wal_checkpoint(TRUNCATE);");
+    const pagesAfter = pragma("page_count");
+    return {
+      pageSize,
+      pagesBefore,
+      pagesAfter,
+      freePagesBefore,
+      bytesReclaimed: Math.max(0, pagesBefore - pagesAfter) * pageSize,
+    };
+  }
+
+  /**
    * Runs `fn` in one write transaction on tables outside the sequenced log
    * (peer cursors and the peer mirror). It appends nothing to `log` and does
    * not advance the head, so nothing written here reaches the change stream.
@@ -1181,14 +1274,34 @@ export class SpineWriter {
     }
 
     const nextRev = currentRev + 1;
-    this.db.query(SPINE_INSERT_LOG_CMD_SQL).run(now, coll, id, nextRev, logOp, scopedIdem);
+    try {
+      this.db.query(SPINE_INSERT_LOG_CMD_SQL).run(now, coll, id, nextRev, logOp, scopedIdem);
+    } catch (error) {
+      // log.idem is UNIQUE, so a key whose receipt was pruned by retention can never
+      // be applied a second time while its log row exists. Say so instead of
+      // surfacing a raw constraint error; the original result is no longer stored.
+      if (error instanceof Error && /UNIQUE constraint failed: log\.idem/.test(error.message)) {
+        throw new SpineError(
+          409,
+          "idempotency_expired",
+          `Idempotency key "${idemKey}" was already committed for (${rawRequester ?? "<anonymous>"}, ${cmd.op}); its receipt has expired, so the original result can no longer be replayed.`,
+          { requesterId: rawRequester, operation: cmd.op, idem: idemKey },
+        );
+      }
+      throw error;
+    }
     const seq = this.db.query<{ seq: number }>(SPINE_LAST_INSERT_ROWID_SQL).get()!.seq;
 
     const committedRecord = this.applyDomainInTx(cmd, seq, nextRev, now, preparedMessage, plannedDelivery);
     const resultJson = committedRecord ? JSON.stringify(committedRecord) : null;
 
+    // Receipt age is wall-clock time of the write, not the command's `ts`: replayed
+    // and migrated commands carry their original (possibly old) timestamps, and
+    // dating their receipts by those would let pruning drop a receipt written
+    // seconds ago. Retention must count from when the key became replayable.
+    const receiptCreatedAt = Math.max(Date.now(), Number.isFinite(now) ? now : 0);
     this.db.query(SPINE_INSERT_RECEIPT_SQL)
-      .run(receiptRequester, cmd.op, idemKey, payloadHash, seq, coll, id, nextRev, resultJson, now);
+      .run(receiptRequester, cmd.op, idemKey, payloadHash, seq, coll, id, nextRev, resultJson, receiptCreatedAt);
 
     return { seq, storeId: this.storeId, storeEpoch: this.storeEpoch, replayed: false, coll, id, rev: nextRev, record: committedRecord };
   }
