@@ -259,6 +259,7 @@ const MESH_ROUTE_MATRIX: Record<string, MeshRouteTier> = {
   "GET /v1/conversations/:id/thread-snapshot": "local",
   "GET /v1/decisions": "local",
   "GET /v1/decisions/:id": "local",
+  "GET /v1/deputy/leases": "local",
   "GET /v1/deputy/ledger": "local",
   "GET /v1/deliveries": "local",
   "GET /v1/delivery-attempts": "local",
