@@ -597,6 +597,57 @@ describe("Permission v1 invariants (storm prevention, structured hooks, and clea
     expect(claudePermissionModeArgsForProject("/workspace/ws", ["--permission-mode", "plan"], policy)).toEqual([]);
   });
 
+  test("Claude auto floor ignores stricter grants and path-scoped rules on sibling worktrees", () => {
+    const siblingGrant: ContinuationPolicyFile = {
+      allowModel: false,
+      defaultMode: "auto",
+      grants: [
+        { scope: "project", path: "/workspace", level: "workspace" },
+        { scope: "project", path: "/workspace/other-worktree", level: "ask" },
+      ],
+    };
+    expect(claudePermissionModeArgsForProject("/workspace/my-worktree", [], siblingGrant)).toEqual(["--permission-mode", "auto"]);
+    // The stricter grant still governs launches that contain it or sit inside it.
+    expect(claudePermissionModeArgsForProject("/workspace", [], siblingGrant)).toEqual([]);
+    expect(claudePermissionModeArgsForProject("/workspace/other-worktree", [], siblingGrant)).toEqual([]);
+
+    const siblingReadAsk: ContinuationPolicyFile = {
+      allowModel: false,
+      defaultMode: "auto",
+      grants: [{ scope: "project", path: "/workspace", level: "workspace" }],
+      permissions: { ask: ["Read(//workspace/other-worktree/foo.ts)"] },
+    };
+    expect(claudePermissionModeArgsForProject("/workspace/my-worktree", [], siblingReadAsk)).toEqual(["--permission-mode", "auto"]);
+
+    const siblingEditDeny: ContinuationPolicyFile = {
+      ...siblingReadAsk,
+      permissions: { deny: ["Edit(//workspace/other-worktree/**)"] },
+    };
+    expect(claudePermissionModeArgsForProject("/workspace/my-worktree", [], siblingEditDeny)).toEqual(["--permission-mode", "auto"]);
+    expect(claudePermissionModeArgsForProject("/workspace/other-worktree", [], siblingEditDeny)).toEqual([]);
+
+    // Rules that reach the launch root (unscoped, root-relative, an ancestor path, or Bash) still block auto.
+    for (const rules of [
+      { ask: ["Edit"] },
+      { deny: ["Write(secret.txt)"] },
+      { ask: ["Bash(mv:*)"] },
+      { deny: ["Edit(//workspace/**)"] },
+      { deny: ["Edit(//workspace/my-worktree/src/a.ts)"] },
+      { deny: ["Read(//workspace/my-worktree/.env)"] },
+      { ask: ["WebFetch"] },
+    ]) {
+      expect(claudePermissionModeArgsForProject("/workspace/my-worktree", [], { ...siblingReadAsk, permissions: rules })).toEqual([]);
+    }
+
+    // Turbo never lifts an ungranted folder or a silent grant, and never overrides a caller flag.
+    expect(claudePermissionModeArgsForProject("/elsewhere", [], siblingGrant)).toEqual([]);
+    expect(claudePermissionModeArgsForProject("/workspace/my-worktree", ["--permission-mode", "default"], siblingGrant)).toEqual([]);
+    expect(claudePermissionModeArgsForProject("/workspace/silent", [], {
+      ...siblingGrant,
+      grants: [{ scope: "project", path: "/workspace/silent", level: "silent" }],
+    })).toEqual([]);
+  });
+
   test("unspecified Codex posture defaults to workspace-write + on-request, keeping trusted_local opt-in", () => {
     expect(compileCodexPermissionProfile(undefined)).toMatchObject({
       profile: "workspace_write",
