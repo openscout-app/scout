@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import type { CollaborationEvent, CollaborationRecord, WorkItemRecord } from "@openscout/protocol";
-import { openRuntimeSqliteDatabase } from "@openscout/runtime/storage";
+import { openRuntimeSqliteDatabase, readWorkMigrationState } from "@openscout/runtime/storage";
 import { openSpineKernel } from "@openscout/runtime/spine";
 import { SQLiteControlPlaneStore } from "../../../runtime/src/sqlite-store.ts";
 import { applyWorkMigrationPreflight } from "../../../runtime/src/spine/work-commit.ts";
@@ -134,6 +134,9 @@ describe("scout work cutover argument parsing", () => {
       .toEqual({ mode: "dry_run", confirm: false, spinePath: "a.sqlite", auxPath: "b.sqlite", nodeId: "n1", limit: 5, batchSize: 10 });
     expect(parseWorkCutoverArgs(["--apply", "--confirm"])).toEqual({ mode: "apply", confirm: true });
     expect(parseWorkCutoverArgs(["--rollback", "--confirm", "--spine", "s.sqlite"])).toEqual({ mode: "rollback", confirm: true, spinePath: "s.sqlite" });
+    expect(parseWorkCutoverArgs(["--rollback", "--aux", "a.sqlite"])).toEqual({ mode: "rollback", confirm: false, auxPath: "a.sqlite" });
+    expect(parseWorkCutoverArgs(["--apply", "--confirm", "--acknowledge-reverse-watermark", "0"]))
+      .toEqual({ mode: "apply", confirm: true, acknowledgeReverseWatermark: 0 });
     expect(parseWorkCutoverArgs(["--help"])).toBeNull();
   });
 
@@ -150,6 +153,10 @@ describe("scout work cutover argument parsing", () => {
       ["--dry-run", "--spine"],
       ["--dry-run", "--spine", "--json"],
       ["--dry-run", "extra"],
+      ["--dry-run", "--acknowledge-reverse-watermark", "3"],
+      ["--rollback", "--acknowledge-reverse-watermark", "3"],
+      ["--apply", "--acknowledge-reverse-watermark", "-1"],
+      ["--apply", "--acknowledge-reverse-watermark", "x"],
     ]) {
       expect(() => parseWorkCutoverArgs(args)).toThrow(ScoutCliError);
     }
@@ -158,7 +165,8 @@ describe("scout work cutover argument parsing", () => {
   test("scout work routes cutover, including its help, and skips the broker restart check", () => {
     expect(parseWorkCommandArgs(["cutover", "--dry-run"])).toEqual({ action: "work_cutover", args: ["--dry-run"] });
     expect(parseWorkCommandArgs(["cutover", "--help"])).toEqual({ action: "work_cutover", args: ["--help"] });
-    expect(WORK_CUTOVER_HELP).toContain("writer_unavailable");
+    expect(WORK_CUTOVER_HELP).toContain("--acknowledge-reverse-watermark");
+    expect(WORK_CUTOVER_HELP).not.toContain("writer_unavailable");
     expect(shouldEnsureBrokerUptodateForCommand("work", ["cutover", "--status"])).toBe(false);
   });
 });
@@ -276,15 +284,53 @@ describe("scout work cutover --apply and --rollback", () => {
     expect(fingerprint(fixture)).toEqual(before);
   });
 
-  test("--apply --confirm on a READY pair still refuses: there is no apply writer", async () => {
+  test("--apply --confirm cuts over, a second apply is a no-op, and --rollback --confirm hands work back", async () => {
     const fixture = makeFixture();
-    const before = fingerprint(fixture);
-    const result = await run(fixture, ["--apply", "--confirm"]);
-    expect(result).toMatchObject({ verdict: "READY", changed: false, exitCode: 1, refusal: { code: "writer_unavailable" } });
-    expect(fingerprint(fixture)).toEqual(before);
+    const { value, exitCode } = await runJson(fixture, ["--apply", "--confirm"]);
+    expect(exitCode).toBe(0);
+    expect(value).toMatchObject({
+      action: "apply",
+      verdict: "READY",
+      confirmed: true,
+      changed: true,
+      refusal: null,
+      apply: { outcome: "applied", commit: { legacyMappings: { work: 2, events: 2 } }, verification: { ok: true } },
+    });
+    expect(value.status.migration).toEqual({ phase: "spine_authoritative", sourceWatermark: 3_000, reverseWatermark: 0 });
+    expect(value.rehearsal?.report.ready).toBe(true);
+
+    const plain = renderWorkCutoverResult(await run(fixture, ["--status"]));
+    expect(plain).toContain("phase              spine_authoritative");
+
+    const again = await run(fixture, ["--apply", "--confirm"]);
+    expect(again).toMatchObject({ changed: false, exitCode: 0, refusal: null, apply: { outcome: "already_applied" } });
+    expect(renderWorkCutoverResult(again)).toContain("already authoritative");
+
+    const rolled = await run(fixture, ["--rollback", "--confirm"]);
+    expect(rolled).toMatchObject({ changed: true, exitCode: 0, refusal: null, rollback: { outcome: "rolled_back" } });
+    const reverse = rolled.status.migration!.reverseWatermark;
+    expect(rolled.status.migration).toEqual({ phase: "rolled_back", sourceWatermark: 3_000, reverseWatermark: reverse });
+    expect(reverse).toBeGreaterThan(0);
+    const rolledText = renderWorkCutoverResult(rolled);
+    expect(rolledText).toContain("Rolled back:");
+    expect(rolledText).toContain(`reverse watermark  ${reverse}`);
+    expect(rolledText).not.toContain("Read-only");
+
+    expect(await run(fixture, ["--rollback", "--confirm"])).toMatchObject({ changed: false, exitCode: 0, rollback: { outcome: "already_rolled_back" } });
+
+    // Re-entering authority needs the stored reverse watermark.
+    expect(await run(fixture, ["--apply", "--confirm"])).toMatchObject({ changed: false, exitCode: 1, refusal: { code: "reverse_watermark_unacknowledged" } });
+    const reapplied = await run(fixture, ["--apply", "--confirm", "--acknowledge-reverse-watermark", String(reverse)]);
+    expect(reapplied).toMatchObject({ changed: true, exitCode: 0, apply: { outcome: "applied" } });
+    const spine = openRuntimeSqliteDatabase(fixture.spinePath, { readonly: true });
+    try {
+      expect(readWorkMigrationState(spine)).toEqual({ phase: "spine_authoritative", sourceWatermark: 3_000, reverseWatermark: reverse });
+    } finally {
+      spine.close?.();
+    }
   });
 
-  test("--rollback is guarded and never writes", async () => {
+  test("--rollback is guarded and refuses outside spine_authoritative", async () => {
     const fixture = makeFixture({ preflight: true });
     expect(await run(fixture, ["--rollback"])).toMatchObject({ exitCode: 1, refusal: { code: "confirm_required" }, rehearsal: null });
     expect(await run(fixture, ["--rollback", "--confirm"])).toMatchObject({ exitCode: 1, refusal: { code: "nothing_to_roll_back" } });
@@ -292,7 +338,7 @@ describe("scout work cutover --apply and --rollback", () => {
     withDb(fixture.spinePath, "UPDATE work_migration SET phase = 'shadow' WHERE singleton = 1");
     const before = fingerprint(fixture);
     const result = await run(fixture, ["--rollback", "--confirm"]);
-    expect(result).toMatchObject({ exitCode: 1, changed: false, refusal: { code: "writer_unavailable" } });
+    expect(result).toMatchObject({ exitCode: 1, changed: false, refusal: { code: "nothing_to_roll_back" } });
     expect(renderWorkCutoverResult(result)).toContain("Work cutover rollback");
     expect(fingerprint(fixture)).toEqual(before);
   });

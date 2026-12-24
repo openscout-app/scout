@@ -294,11 +294,11 @@ describe("rehearseWorkCutover", () => {
     writeAux(fixture.auxPath, [record], [event("collision", record.id, 2000)]);
     writeSpine(fixture.spinePath, db => {
       executeWorkCommit(db, {
-        requesterId: "preview", idem: "create", intent: "create",
+        allowPhase: [null], requesterId: "preview", idem: "create", intent: "create",
         changes: [{ record: work(record.id, { title: "old" }), expectedRev: 0, shareMode: "shared" }],
       });
       executeWorkCommit(db, {
-        requesterId: "preview", idem: "update", intent: "update",
+        allowPhase: [null], requesterId: "preview", idem: "update", intent: "update",
         changes: [{ record, expectedRev: 1, events: [event("collision", record.id, 1000)] }],
       });
     });
