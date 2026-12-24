@@ -1,16 +1,8 @@
 import {
-  type ActorIdentity,
   type AgentBrokerFeed,
-  type AgentDefinition,
   type AgentEndpoint,
-  type CollaborationRecord,
-  type ConversationBinding,
-  type ConversationDefinition,
-  type ConversationReadCursor,
   type FlightRecord,
   type InvocationRequest,
-  type MessageRecord,
-  type NodeDefinition,
   isScoutRendezvousFailureResponse,
   SCOUT_RENDEZVOUS_MAX_WAIT_MS,
   type ScoutCapabilityMatrixSnapshot,
@@ -35,7 +27,6 @@ import {
   type ScoutBrokerJsonRequestTrace,
 } from "@openscout/runtime/client";
 import { resolveBrokerSocketPathForBaseUrl } from "@openscout/runtime/daemon";
-import type { RuntimeRegistrySnapshot } from "@openscout/runtime/routing";
 
 import { scoutBrokerInvocationPath, scoutBrokerPaths } from "./paths.ts";
 import {
@@ -45,19 +36,24 @@ import {
   loadSpineTargetedWorkSnapshot,
 } from "./spine-client.ts";
 import { resolveScoutBrokerUrl } from "./url.ts";
-
-export type ScoutBrokerActorRecord = ActorIdentity;
-export type ScoutBrokerAgentRecord = AgentDefinition;
-export type ScoutBrokerEndpointRecord = AgentEndpoint;
-export type ScoutBrokerConversationRecord = ConversationDefinition;
-export type ScoutBrokerMessageRecord = MessageRecord;
-export type ScoutBrokerReadCursorRecord = ConversationReadCursor;
-export type ScoutBrokerNodeRecord = NodeDefinition;
-export type ScoutBrokerFlightRecord = FlightRecord;
+import {
+  type ScoutBrokerNodeRecord,
+  type ScoutBrokerSnapshot,
+} from "@openscout/runtime/client";
+export {
+  type ScoutBrokerActorRecord,
+  type ScoutBrokerAgentRecord,
+  type ScoutBrokerCollaborationRecord,
+  type ScoutBrokerConversationBindingRecord,
+  type ScoutBrokerConversationRecord,
+  type ScoutBrokerEndpointRecord,
+  type ScoutBrokerFlightRecord,
+  type ScoutBrokerMessageRecord,
+  type ScoutBrokerNodeRecord,
+  type ScoutBrokerReadCursorRecord,
+  type ScoutBrokerSnapshot,
+} from "@openscout/runtime/client";
 export type ScoutBrokerInvocationRecord = InvocationRequest;
-export type ScoutBrokerConversationBindingRecord = ConversationBinding;
-export type ScoutBrokerCollaborationRecord = CollaborationRecord;
-export type ScoutBrokerSnapshot = RuntimeRegistrySnapshot;
 export type ScoutAgentBrokerFeed = AgentBrokerFeed;
 export type ScoutCapabilitySnapshot = ScoutCapabilityMatrixSnapshot;
 

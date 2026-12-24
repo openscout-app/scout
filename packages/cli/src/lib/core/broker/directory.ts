@@ -1,9 +1,7 @@
-import { basename } from "node:path";
 import {
   BUILT_IN_AGENT_DEFINITION_IDS,
   EMPTY_SESSION_TASK_LINK,
   agentRosterTag,
-  epochMs,
   resolveSessionTaskLink,
   type AgentRosterListResult,
   type AgentRosterTag,
@@ -27,10 +25,23 @@ import {
   type ScoutBrokerSnapshot,
 } from "./transport.ts";
 import { resolveScoutBrokerUrl } from "./url.ts";
-
-const OPERATOR_ID = "operator";
-
-export type ScoutWhoRegistrationKind = "broker" | "configured" | "discovered";
+import {
+  SCOUT_BROKER_OPERATOR_ID as OPERATOR_ID,
+  type ScoutWhoRegistrationKind,
+  isSupersededBrokerAgent,
+  maxDefinedBrokerValue as maxDefined,
+  brokerMetadataString as metadataString,
+  normalizeUnixTimestamp,
+  whoEndpointActivity,
+  whoEntryState,
+  whoStateRank,
+} from "@openscout/runtime/client";
+export {
+  type ScoutWhoRegistrationKind,
+  defaultScoutAgentNameForPath,
+  whoEntryState,
+  whoStateRank,
+} from "@openscout/runtime/client";
 
 export type ScoutWhoEntry = {
   agentId: string;
@@ -52,51 +63,6 @@ export type ScoutWhoEntry = {
   /** First line of that ask's task, as plain text. */
   currentTask?: string | null;
 };
-
-function normalizeUnixTimestamp(value: unknown): number | null {
-  const ms = epochMs(value);
-  return ms === null ? null : Math.floor(ms / 1000);
-}
-
-function maxDefined(values: Array<number | null | undefined>): number | null {
-  let maxValue: number | null = null;
-  for (const value of values) {
-    if (typeof value !== "number" || !Number.isFinite(value)) {
-      continue;
-    }
-    maxValue = maxValue === null ? value : Math.max(maxValue, value);
-  }
-  return maxValue;
-}
-
-function metadataString(
-  metadata: Record<string, unknown> | undefined,
-  key: string,
-): string | undefined {
-  const value = metadata?.[key];
-  return typeof value === "string" && value.trim().length > 0
-    ? value.trim()
-    : undefined;
-}
-
-function metadataBoolean(
-  metadata: Record<string, unknown> | undefined,
-  key: string,
-): boolean {
-  return metadata?.[key] === true;
-}
-
-function isSupersededBrokerAgent(
-  snapshot: ScoutBrokerSnapshot,
-  agentId: string,
-): boolean {
-  const agent = snapshot.agents[agentId];
-  if (!agent) {
-    return false;
-  }
-  return metadataBoolean(agent.metadata, "retiredFromFleet")
-    || metadataBoolean(agent.metadata, "staleLocalRegistration");
-}
 
 function isBuiltInBrokerAgent(
   snapshot: ScoutBrokerSnapshot,
@@ -134,47 +100,6 @@ export function scoutWhoTaskLinks(
     if (link.workItemId || link.currentTask) links.set(agentId, link);
   }
   return links;
-}
-
-export function whoStateRank(state: AgentState | "discovered"): number {
-  switch (state) {
-    case "active":
-      return 5;
-    case "waiting":
-      return 4;
-    case "idle":
-      return 2;
-    case "offline":
-      return 1;
-    case "discovered":
-    default:
-      return 0;
-  }
-}
-
-function whoEndpointActivity(
-  endpoint: ScoutBrokerEndpointRecord,
-): number | null {
-  return maxDefined([
-    normalizeUnixTimestamp(endpoint.metadata?.lastCompletedAt),
-    normalizeUnixTimestamp(endpoint.metadata?.lastStartedAt),
-    normalizeUnixTimestamp(endpoint.metadata?.lastFailedAt),
-    normalizeUnixTimestamp(endpoint.metadata?.startedAt),
-  ]);
-}
-
-export function whoEntryState(
-  endpoints: ScoutBrokerEndpointRecord[],
-  registrationKind: ScoutWhoRegistrationKind,
-): AgentState | "discovered" {
-  if (endpoints.length === 0)
-    return registrationKind === "discovered" ? "discovered" : "offline";
-  return endpoints.reduce<AgentState>((bestState, endpoint) => {
-    const nextState = endpoint.state ?? "offline";
-    return whoStateRank(nextState) > whoStateRank(bestState)
-      ? nextState
-      : bestState;
-  }, "offline");
 }
 
 async function loadConfiguredAgentMap(): Promise<Map<string, { projectRoot: string }>> {
@@ -371,8 +296,4 @@ export async function listScoutAgents(
       if (lastSeenDelta !== 0) return lastSeenDelta;
       return lhs.agentId.localeCompare(rhs.agentId);
     });
-}
-
-export function defaultScoutAgentNameForPath(projectPath: string): string {
-  return basename(projectPath);
 }

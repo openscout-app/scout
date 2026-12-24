@@ -1,6 +1,7 @@
 export * from "../announcement.js";
 export * from "../broker-api.js";
 export * from "../broker-flight-wait.js";
+export * from "../broker-client-records.js";
 export type {
   BrokerBriefAgentItem,
   BrokerBriefCoverage,
