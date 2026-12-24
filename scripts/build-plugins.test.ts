@@ -66,13 +66,15 @@ describe("build-plugins multi-ADE generator", () => {
 
     const shared = JSON.parse(readFileSync(join(REPO_ROOT, "plugins/shared/manifest.json"), "utf8"));
 
-    // Antigravity (thin companion: hosted chat + hooks + scout-listener; core `scout` MCP handles local tools)
+    // Antigravity (thin companion: hosted chat + hooks + listener + liaison; core `scout` MCP handles local tools)
     const agyMcp = JSON.parse(readFileSync(join(REPO_ROOT, "plugins/antigravity/mcp_config.json"), "utf8"));
     expect(agyMcp.mcpServers["scout-local"]).toBeUndefined();
     expect(agyMcp.mcpServers["scout-chat-hosted"].url).toBe(shared.hostedChatUrl);
     const agyRules = readFileSync(join(REPO_ROOT, "plugins/antigravity/rules/AGENTS.md"), "utf8");
     expect(agyRules).toContain("core **`scout`** MCP");
     expect(agyRules).not.toContain("scout-local");
+    expect(agyRules).toContain("/swarm");
+    expect(agyRules).toContain("swarm-liaison");
 
     // Claude Code
     const claudePlugin = JSON.parse(readFileSync(join(REPO_ROOT, "plugins/claude-code/.claude-plugin/plugin.json"), "utf8"));
@@ -139,7 +141,7 @@ describe("build-plugins multi-ADE generator", () => {
 
     // Antigravity stays thin (Antigravity-only companion skills; core skills come from core `scout`)
     const agySkillIds = ANTIGRAVITY_PLUGIN_SKILLS.map((skill) => skill.id);
-    expect(agySkillIds).toEqual(["scout-listener"]);
+    expect(agySkillIds).toEqual(["scout-listener", "swarm-liaison"]);
     expect(existsSync(join(REPO_ROOT, "plugins/antigravity/skills/scout-listener/SKILL.md"))).toBe(true);
     for (const retired of ["scout", "scout-computer", "scout-skills", "board", "vercel-board"]) {
       expect(existsSync(join(REPO_ROOT, "plugins/antigravity/skills", retired))).toBe(false);
@@ -158,6 +160,7 @@ describe("build-plugins multi-ADE generator", () => {
       join(REPO_ROOT, "plugins/hermes/skills"),
     ];
     for (const root of targetSkillRoots) {
+      expect(existsSync(join(root, "swarm-liaison"))).toBe(false);
       for (const skillId of expectedSkills) {
         const guide = readFileSync(join(root, skillId, "SKILL.md"), "utf8");
         expect(guide, `${root}/${skillId}`).toContain("automatically report each verified Scout");
@@ -212,9 +215,15 @@ describe("build-plugins multi-ADE generator", () => {
       });
 
       expect(actions.every((a) => a.status === "installed")).toBe(true);
-      expect(existsSync(join(fakeHome, ".gemini", "config", "plugins", "scout-antigravity", "plugin.json"))).toBe(true);
-      expect(existsSync(join(fakeHome, ".gemini", "config", "plugins", "scout-antigravity", "skills", "scout-listener", "SKILL.md"))).toBe(true);
-      expect(existsSync(join(fakeHome, ".gemini", "config", "plugins", "scout-antigravity", "skills", "scout-computer"))).toBe(false);
+      const agy = join(fakeHome, ".gemini", "config", "plugins", "scout-antigravity");
+      expect(existsSync(join(agy, "plugin.json"))).toBe(true);
+      expect(existsSync(join(agy, "skills/scout-listener/SKILL.md"))).toBe(true);
+      expect(existsSync(join(agy, "skills/scout-computer"))).toBe(false);
+      const liaison = readFileSync(join(agy, "skills/swarm-liaison/SKILL.md"), "utf8");
+      expect(liaison).toContain("name: swarm-liaison");
+      expect(liaison).toContain("scout ask --continue <last-ref> --prompt-file <abs-path>");
+      expect(liaison).toContain("scout wait <flightId> --timeout 600");
+      expect(liaison).toContain("mentions_only: true");
       for (const skillId of ["scout", "scout-computer", "scout-skills", "scout-listener"]) {
         expect(existsSync(join(fakeHome, ".t3", "skills", skillId, "SKILL.md"))).toBe(true);
         expect(existsSync(join(fakeHome, ".config", "opencode", "skills", skillId, "SKILL.md"))).toBe(true);

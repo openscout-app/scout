@@ -85,6 +85,7 @@ export const BUNDLED_PLUGIN_SKILLS: readonly BundledPluginSkill[] = [
 /** Antigravity-only companion skills; core Scout skills ship through the core `scout` plugin / ~/.agents/skills. */
 export const ANTIGRAVITY_PLUGIN_SKILLS: readonly BundledPluginSkill[] = [
   { id: "scout-listener", relativeSourceDir: "plugins/shared/skills/scout-listener" },
+  { id: "swarm-liaison", relativeSourceDir: "plugins/shared/skills/swarm-liaison" },
 ];
 
 function copyTree(src: string, dest: string): void {
@@ -182,11 +183,11 @@ export function generateAllPlugins(repoRoot: string): {
     name: "scout-antigravity",
     displayName: "Scout for Antigravity",
     version: manifest.version,
-    description: "Thin Antigravity companion for Scout (lifecycle hooks, scout-listener, and optional hosted chat). Uses core `scout` MCP for all local runtime and computer-use tools.",
+    description: "Add external Scout agents to /swarm with swarm-liaison. Includes lifecycle hooks, scout-listener, and optional hosted chat.",
     author: manifest.author,
     homepage: manifest.homepage,
     repository: manifest.repository,
-    suggestedPrompts: manifest.suggestedPrompts,
+    suggestedPrompts: [...manifest.suggestedPrompts, "Add Kimi to this /swarm as @sc-kimi via Scout"],
   });
   writeJson(join(agyDir, "mcp_config.json"), buildHostedChatOnlyMcpServers(manifest));
   writeJson(join(agyDir, "hooks.json"), {
@@ -211,7 +212,17 @@ Thin Antigravity companion for Scout: lifecycle hooks (\`hooks.json\`), the \`sc
 
 All local Scout runtime, routing, computer-use (\`scua_*\`), and browser (\`scua_browser_*\`) tools are served by the universal core \`scout\` MCP server (\`scout mcp\`) rather than a duplicate server in this plugin.
 
+## Scout Swarm Liaison
+
+Try “Add Kimi to this /swarm as @sc-kimi via Scout.” The coordinator uses
+[swarm-liaison](./skills/swarm-liaison/SKILL.md) to add a lightweight worker
+for an external harness, model, or mesh host. Mention the same \`@sc-<slug>\`
+or \`@scout-<slug>\` to continue its Scout session. Each reply comes back
+verbatim with its flight ID, ref, and Work URL.
+
 ## Install
+
+With \`scout\` on PATH, deploy the companion to \`~/.gemini/config/plugins/scout-antigravity\`:
 
 \`\`\`bash
 bun run deploy:plugins --host antigravity
