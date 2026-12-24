@@ -1,4 +1,4 @@
-import { appendDailyOfferLedger, initialWakeMetadata, linkedRun, planCheckbackWake, recordContractOperatorPosts, type CheckbackWorkReader } from "./checkback-wake.js";
+import { appendDailyOfferLedger, initialWakeMetadata, linkedRun, planCheckbackWake, recordContractOperatorPosts, resumeReservedDelivery, type CheckbackWorkReader } from "./checkback-wake.js";
 import { createHash, randomUUID } from "node:crypto";
 import {
   readScoutRoutineOfferLedger,
@@ -64,6 +64,21 @@ export interface TrackerWakeInput {
   postId?: string;
   /** Pointer-only wake prompt — tells the agent where to read the durable outcome. */
   prompt: string;
+  /** Stable across a restart. A wake that already started under this id must not start again. */
+  invocationId?: string;
+}
+
+/** Effects a contracted check reserved. Stored with the turn, cleared when the check settles. */
+interface ReservedDelivery {
+  check: ScoutTrackerCheck;
+  digest?: string;
+  wake: boolean;
+  allowOperatorPost: boolean;
+  dispatch: boolean;
+  notice?: string;
+  invocationId: string;
+  postId?: string;
+  postedAt?: number;
 }
 
 export interface TrackerRunnerDeps {
@@ -80,6 +95,8 @@ export interface TrackerRunnerDeps {
   post(input: { tracker: DurableAction; text: string; links?: ScoutPostLink[] }): Promise<{ id: string }>;
   desk?: TrackerDeskHooks;
   wake?: (input: TrackerWakeInput) => Promise<{ invocationId?: string }>;
+  /** Tells an agent requester, who is woken, from a person, who gets a post. */
+  isAgent?: (actorId: string) => boolean;
   probe?: (probe: ScoutTrackerProbe) => Promise<ScoutTrackerProbeResult>;
   probeDeps?: TrackerProbeDeps;
   now?: () => number;
@@ -254,7 +271,7 @@ export class TrackerRunner {
         checks: 0,
         ...(input.ownerId ? { ownerId: input.ownerId } : {}),
         ...(input.recordId ? { recordId: input.recordId } : {}),
-        ...(work ? initialWakeMetadata(work, now) : {}),
+        ...(work ? initialWakeMetadata(work, now, input.probe) : {}),
         ...(input.currentDirectory ? { currentDirectory: input.currentDirectory } : {}),
       };
       const created: DurableAction = {
@@ -356,7 +373,11 @@ export class TrackerRunner {
       let digest: string | undefined;
       let probeError: string | undefined;
 
-      try {
+      const reserved = meta.recordId ? meta.reservedDelivery as ReservedDelivery | undefined : undefined;
+      if (reserved) {
+        ({ state: outcome, summary, url, detail } = reserved.check);
+        digest = reserved.digest;
+      } else try {
         const result = await probeFn(meta.probe);
         url = result.url;
         detail = result.detail;
@@ -390,8 +411,8 @@ export class TrackerRunner {
         ...(probeError ? { error: probeError } : {}),
       };
 
-      let postId = meta.postId;
-      let postedAt: number | undefined;
+      let postId = reserved?.postId ?? meta.postId;
+      let postedAt = reserved?.postedAt;
       let wakeInvocationId = meta.wakeInvocationId;
       let wakeError = meta.wakeError;
       let firedStateKey = meta.firedStateKey;
@@ -406,38 +427,92 @@ export class TrackerRunner {
         if (!current || current.leaseOwner !== this.owner || current.leaseGeneration !== leased.leaseGeneration) return null;
         const work = linkedRun(meta.recordId, this.deps.getWorkItem);
         if (!work) return undefined;
-        const { decision, nextWork, nextMetadata } = planCheckbackWake(work, metadataOf(current), this.now(), {
-          probe: meta.probe, dispatch,
+        const requester = work.requestedById && work.requestedById !== work.runContract.writer.ownerId
+          && this.deps.isAgent?.(work.requestedById) ? work.requestedById : undefined;
+        if (reserved) return { requester, ended: false, delivery: resumeReservedDelivery(work, reserved, this.now()) };
+        const settled = outcome !== "pending";
+        const plan = planCheckbackWake(work, metadataOf(current), this.now(), { tracker: {
+          probe: meta.probe, dispatch, settled, createdAt: leased.createdAt,
           observation: { state: outcome === "succeeded" || outcome === "pending" ? outcome : "failed", digest },
-        });
+        } });
+        const { decision, nextWork, nextMetadata } = plan;
+        const wake = settled && decision.action === "wake";
+        const delivery: ReservedDelivery | undefined = wake || plan.notice ? {
+          check: lastCheck, ...(digest ? { digest } : {}), wake, allowOperatorPost: decision.allowOperatorPost,
+          dispatch: plan.dispatch, ...(plan.notice ? { notice: plan.notice } : {}), invocationId: `inv-${randomUUID()}`,
+        } : undefined;
         const entries: BrokerJournalEntry[] = [{ kind: "durable.action.record", action: {
-          ...current, metadata: { ...current.metadata, ...nextMetadata },
+          ...current, metadata: { ...current.metadata, ...nextMetadata, ...(delivery ? { reservedDelivery: delivery } : {}) },
         } }];
         if (nextWork) entries.push({ kind: "collaboration.record", record: nextWork });
         await this.deps.commitEntries(entries, async () => {
           if (nextWork) await this.deps.applyWorkItem?.(nextWork);
         });
-        return decision;
+        // With a budget spent, a pending probe is still watched: green can settle the work.
+        const ended = decision.action === "stop"
+          && (settled || decision.reason === "accepted" || decision.reason === "cancelled");
+        return { requester, ended, delivery };
       }) : undefined;
       if (gate === null) return;
-      const stopped = gate?.action === "stop";
-      if (outcome !== "pending" && (!gate || gate.action === "wake")) {
+      const delivery = gate?.delivery;
+      const keepPost = async () => {
+        if (!delivery) return;
+        await this.deps.runDurableWrite(async () => {
+          const current = this.deps.getAction(actionId);
+          if (!current || current.leaseOwner !== this.owner || current.leaseGeneration !== leased.leaseGeneration) return;
+          await this.deps.commitEntries({ kind: "durable.action.record", action: {
+            ...current, metadata: { ...current.metadata, reservedDelivery: { ...delivery, postId, postedAt } },
+          } }, async () => {});
+        });
+      };
+      if (delivery?.notice) {
+        const text = delivery.notice;
+        let told = false;
+        if (gate?.requester && this.deps.wake && outcome !== "pending") {
+          try {
+            const woken = await this.deps.wake({
+              tracker: leased, targetAgent: gate.requester, outcome, summary, url, prompt: text,
+              invocationId: `${delivery.invocationId}-requester`,
+            });
+            wakeInvocationId = woken.invocationId;
+            told = true;
+          } catch (error) {
+            this.deps.log?.(`[openscout-runtime] tracker ${leased.id} requester wake failed: ${error instanceof Error ? error.message : String(error)}`);
+          }
+        }
+        if (!told && postedAt === undefined) {
+          try {
+            if (meta.callback?.notifyDesk !== false) await this.deps.desk?.callout({ tracker: leased, payload: { text, tone: "info" } });
+          } catch (error) {
+            this.deps.log?.(`[openscout-runtime] tracker ${leased.id} desk hook failed: ${error instanceof Error ? error.message : String(error)}`);
+          }
+          try {
+            postId = (await this.deps.post({ tracker: leased, text, links: url ? [{ url }] : undefined })).id;
+            postedAt = this.now();
+            await keepPost();
+          } catch (error) {
+            this.deps.log?.(`[openscout-runtime] tracker ${leased.id} post failed: ${error instanceof Error ? error.message : String(error)}`);
+          }
+        }
+      }
+      if (outcome !== "pending" && (!gate || (delivery?.wake && !delivery.notice))) {
         if (meta.firedStateKey !== stateKey) {
           firedStateKey = stateKey;
           const callback = meta.callback;
-          if (callback?.post !== false && (!gate || gate.allowOperatorPost)) {
+          if (callback?.post !== false && (!delivery || delivery.allowOperatorPost) && postedAt === undefined) {
             const text = [summary, detail].filter(Boolean).join("\n");
             const links = url ? [{ url, label: meta.title ?? leased.id }] : undefined;
             try {
               const posted = await this.deps.post({ tracker: leased, text, links });
               postId = posted.id;
               postedAt = this.now();
+              await keepPost();
             } catch (error) {
               this.deps.log?.(`[openscout-runtime] tracker ${leased.id} post failed: ${error instanceof Error ? error.message : String(error)}`);
             }
           }
           const deferred = callback?.wakeOn === "defer_success" && outcome === "succeeded";
-          if (!deferred && callback?.notifyDesk !== false && this.deps.desk && (!gate || gate.allowOperatorPost)) {
+          if (!deferred && callback?.notifyDesk !== false && this.deps.desk && (!delivery || delivery.allowOperatorPost)) {
             const isBad = outcome === "failed" || outcome === "timed_out";
             try {
               await this.deps.desk.callout({
@@ -463,7 +538,7 @@ export class TrackerRunner {
               this.deps.log?.(`[openscout-runtime] tracker ${leased.id} desk hook failed: ${error instanceof Error ? error.message : String(error)}`);
             }
           }
-          if (dispatch && this.deps.wake) {
+          if ((delivery ? delivery.dispatch : dispatch) && this.deps.wake) {
             for (const item of this.list().reverse()) {
               if (item.state !== "completed" || this.reservedReceipts.has(item.id)) continue;
               const prior = metadataOf(item);
@@ -491,6 +566,7 @@ export class TrackerRunner {
                 url,
                 postId,
                 prompt,
+                ...(delivery ? { invocationId: delivery.invocationId } : {}),
               });
               wakeInvocationId = wakeRes.invocationId;
               wakeError = undefined;
@@ -514,7 +590,7 @@ export class TrackerRunner {
       await this.deps.runDurableWrite(async () => {
         const current = this.deps.getAction(actionId);
         if (!current || current.leaseOwner !== this.owner || current.leaseGeneration !== leased.leaseGeneration) return;
-        const currentMeta = metadataOf(current);
+        const { reservedDelivery: _settled, ...currentMeta } = metadataOf(current);
         const nextDue = outcome === "pending"
           ? Math.min(currentMeta.timeoutAt, completedAt + currentMeta.intervalMs)
           : currentMeta.dueAt;
@@ -523,7 +599,7 @@ export class TrackerRunner {
           : undefined;
         const next: DurableAction = {
           ...current,
-          state: stopped ? "completed" : terminalActionState,
+          state: gate?.ended ? "completed" : terminalActionState,
           leaseOwner: undefined,
           leaseExpiresAt: undefined,
           updatedAt: completedAt,

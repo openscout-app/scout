@@ -410,7 +410,8 @@ export function planWorkReview(
     const next: WorkItemRecord = {
       ...record,
       updatedAt: Math.max(context.now, record.updatedAt),
-      acceptanceState: record.requestedById ? "accepted" : record.acceptanceState,
+      // Confirming a station short of Done settles that move, not the contract.
+      acceptanceState: record.requestedById && (!record.runContract || record.state === "done") ? "accepted" : record.acceptanceState,
       metadata: {
         ...(record.metadata ?? {}),
         workPlacement: settled,

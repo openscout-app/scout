@@ -1,3 +1,4 @@
+import { contractedWork } from "./test-helpers/contracted-work.js";
 import { describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -97,6 +98,22 @@ describe("work lifecycle service", () => {
     expect(workPlacementOf(item())?.reviewPending).toBeUndefined();
     expect(service.moves({ workId: "work-1" })[0]).toMatchObject({ review: "confirmed", reviewedById: "reviewer" });
     await expect(service.review({ workId: "work-1", moveId: done.move!.id, verdict: "confirm", revision: 1 })).rejects.toBeInstanceOf(WorkLifecycleError);
+  });
+
+  test("confirming an intermediate judged station of contracted work is not acceptance", async () => {
+    const judge = DEFAULT_WORK_LIFECYCLE.stations.find((s) => s.judges?.length)!.judges;
+    for (const actorId of ["reviewer", "operator"]) {
+      const directory = mkdtempSync(join(tmpdir(), "scout-lifecycles-"));
+      const { service, item, registry } = await setup([{ ...contractedWork(), id: "work-1", ownerId: "agent-1", nextMoveOwnerId: "agent-1" }], directory);
+      registry.save({ ...DEFAULT_WORK_LIFECYCLE, version: DEFAULT_WORK_LIFECYCLE.version + 1, stations: DEFAULT_WORK_LIFECYCLE.stations.map((s) => s.id === "review" ? { ...s, judges: judge } : s) });
+      rmSync(directory, { recursive: true, force: true });
+      const { move } = await service.move({ workId: "work-1", to: "review", actorId: "agent-1" });
+      const reviewed = await service.review({ workId: "work-1", moveId: move!.id, verdict: "confirm", revision: move!.revision!, actorId });
+      expect(reviewed.status).toBe("confirmed");
+      expect(workPlacementOf(item())?.reviewPending).toBeUndefined();
+      expect(item().acceptanceState).toBe("pending");
+      await expect(service.move({ workId: "work-1", to: "done", actorId: "agent-1" })).rejects.toMatchObject({ code: "run_done_refused" });
+    }
   });
 
   test("reopen sends the item back to where it came from", async () => {
