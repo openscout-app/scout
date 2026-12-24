@@ -60,6 +60,7 @@ function seedLegacy() {
 describe("scout memory", () => {
   test("help lists every subcommand", async () => {
     const help = await run(["--help"], "plain");
+    expect(help).toContain("repo:<owner>/<name>");
     for (const sub of ["put", "search", "list", "get", "supersede", "forget", "hot-block", "sync", "migrate", "rebuild"]) {
       expect(help).toContain(`scout memory ${sub}`);
     }
@@ -72,12 +73,12 @@ describe("scout memory", () => {
     const original = readFileSync(legacy);
     const preview = await json(["migrate", "--json"]);
     expect(preview).toMatchObject({
-      found: true, dryRun: true, total: 7, written: 6, skipped: 1, markerPath: null,
+      found: true, dryRun: true, total: 7, written: 6, skipped: 0, failed: 1, markerPath: null,
       entriesDir: join(dir, "memory", "entries"),
     });
     expect(preview.sample).toHaveLength(5);
     expect(preview.sample[0]).toMatchObject({ id: "mem_1", scope: "operator", title: "Note 1" });
-    expect(await run(["migrate", "--dry-run"], "plain")).toContain("Dry run: would export 6 of 7");
+    expect(await run(["migrate", "--dry-run"], "plain")).toMatch(/Dry run: would export 6 of 7.*0 skipped, 1 failed/);
     await expect(run(["migrate", "--dry-run", "--apply"])).rejects.toThrow(/usage/);
     await expect(run(["rebuild", "--apply"])).rejects.toThrow(/usage/);
     expect(readdirSync(dir)).toEqual(["memory"]);
@@ -89,12 +90,12 @@ describe("scout memory", () => {
     const legacy = seedLegacy();
     const original = readFileSync(legacy);
     const report = await json(["migrate", "--apply", "--json"]);
-    expect(report).toMatchObject({ dryRun: false, written: 6, skipped: 1, backupPath: legacy });
+    expect(report).toMatchObject({ dryRun: false, written: 6, skipped: 0, failed: 1, markerPath: null, backupPath: legacy });
     const file = join(report.entriesDir, "operator", "mem_1.md");
     const text = readFileSync(file, "utf8");
     expect(text).toContain("migratedFrom: legacy-sqlite");
     writeFileSync(file, text.replace("Legacy text", "Edited text"));
-    expect(await json(["migrate", "--apply"])).toMatchObject({ written: 0, skipped: 7, sample: [] });
+    expect(await json(["migrate", "--apply"])).toMatchObject({ written: 0, skipped: 6, failed: 1, sample: [] });
     expect(await run(["migrate", "--apply"], "plain")).toContain("kept untouched as backup");
     expect(readFileSync(legacy)).toEqual(original);
     expect(await json(["get", "mem_1"])).toMatchObject({ body: "Edited text", sourceRef: "commit abc" });
@@ -120,7 +121,7 @@ describe("scout memory", () => {
   });
 
   test("put, list and search distinguish repo, workspace and room scopes with the same slug", async () => {
-    const scopes = ["repo:demo", "workspace:demo", "room:demo"];
+    const scopes = ["repo:demo", "repo:demo/scout", "workspace:demo", "room:demo"];
     for (const scope of scopes) await json(["put", "--scope", scope, "--title", "Shared", "--body", "Note"]);
     for (const scope of scopes) {
       expect((await json(["list", "--scope", scope])).entries).toMatchObject([{ scope }]);
@@ -190,6 +191,7 @@ describe("scout memory", () => {
     await expect(run(["put", "--scope", "operator", "--title", "t"])).rejects.toThrow(/requires --body/);
     await expect(run(["put", "--scope", "operator", "--title", "t", "--body", "b", "--trust", "guess"])).rejects.toThrow(/invalid trust/);
     await expect(run(["get", "mem_missing"])).rejects.toThrow(/no memory entry/);
+    await expect(run(["list", "--scope", "repo:a/b "])).rejects.toThrow(/invalid memory scope/);
     await expect(run(["list", "--bogus"])).rejects.toThrow(/unknown flag/);
     await expect(run(["search", "x", "--limit", "0"])).rejects.toThrow(/positive integer/);
     await expect(run(["teleport"])).rejects.toThrow(/unknown memory subcommand/);

@@ -6,10 +6,12 @@ import { join } from "node:path";
 import { Database } from "bun:sqlite";
 
 import {
+  type MemoryScope,
   MemoryStore,
   MemoryValidationError,
   memoryEntryFilePath,
   memoryFtsQuery,
+  memoryMirrorPath,
   migrateLegacyMemorySqlite,
   parseMemoryEntryMarkdown,
   parseMemoryScope,
@@ -54,15 +56,49 @@ describe("scopes", () => {
     expect(store.buildHotBlock({ scopes: ["room:release-42"] }).maxBytes).toBe(3072);
   });
 
-  test.each(["", "global", "project:", "project:Scout", "role:a/b", "project:..", "operator:x", "team:x"])(
-    "rejects %p",
-    (scope) => {
+  test("rejects noncanonical and unsafe scopes across both path builders", () => {
+    for (const scope of [
+      "", "global", "project:", "project:Scout", "role:a/b", "project:..", "operator:x", "team:x",
+      "repo:a/b/c", "repo:a/", "repo:/b", "repo:a/-b", "repo:a/.b", "repo:../b", "repo:a/b..c",
+      "repo:a/b ", " repo:a/b", "repo:a/b\n", "repo:a/\0b", "repo:a\\b", "project:a..b", "room:a..b",
+      "workspace:a/b", "project:a/b", "repo:" + "a".repeat(101) + "/b",
+    ]) {
       expect(() => parseMemoryScope(scope)).toThrow(MemoryValidationError);
-    },
-  );
+      expect(() => memoryEntryFilePath(dir, scope as MemoryScope, "valid")).toThrow(MemoryValidationError);
+      expect(() => memoryMirrorPath(dir, scope as MemoryScope)).toThrow(MemoryValidationError);
+    }
+    expect(() => memoryEntryFilePath(dir, "repo:a/b", "../invalid")).toThrow(MemoryValidationError);
+    expect(() => store.list({ scope: "" })).toThrow(MemoryValidationError);
+  });
+
+  test("nested repos round-trip independently of flat entries and mirrors", () => {
+    const scope = "repo:openscout-app/scout";
+    const flat = store.put({ scope: "repo:openscout-app", title: "Flat", body: "Shared term" });
+    const old = store.put({ scope, title: "Nested", body: "Shared term" });
+    expect(memoryEntryFilePath(dir, scope, old.id)).toBe(join(dir, "entries", "repos", "_nested", "openscout-app", "scout", `${old.id}.md`));
+    deleteCache();
+    expect(store.list({ scope })).toEqual([old]);
+    expect(store.get(old.id)).toEqual(old);
+    expect(store.search("Shared", { scope }).map((e) => e.id)).toEqual([old.id]);
+    const { entry } = store.supersede(old.id, { title: "Updated", body: "Replacement" });
+    expect(entry.scope).toBe(scope);
+    expect(store.get(old.id)?.supersededBy).toBe(entry.id);
+    store.forget(entry.id);
+    // Both of these names would clash with flat files in a shared namespace.
+    store.put({ scope: "repo:openscout-app.md/scout", title: "Other", body: "Other" });
+    store.put({ scope: `repo:openscout-app/${flat.id}.md`, title: "Other", body: "Other" });
+    store.syncMarkdownMirror();
+    expect(readFileSync(memoryMirrorPath(dir, scope), "utf8")).toContain("_No active entries._");
+    expect(readFileSync(memoryMirrorPath(dir, flat.scope), "utf8")).toContain(flat.id);
+    deleteCache();
+    expect(store.list({ scope })).toEqual([]);
+    expect(store.get(flat.id)).toEqual(flat);
+  });
 
   test("put refuses an invalid scope", () => {
-    expect(() => store.put({ scope: "everyone", title: "t", body: "b" })).toThrow(/invalid memory scope/);
+    const input = { title: "t", body: "b", idempotencyKey: "same" };
+    store.put({ ...input, scope: "operator" });
+    expect(() => store.put({ ...input, scope: "everyone" })).toThrow(/invalid memory scope/);
   });
 });
 
@@ -284,6 +320,28 @@ describe("markdown mirror", () => {
     expect(readFileSync(join(mirror, "projects", "scout.md"), "utf8")).toContain("_No active entries._");
   });
 
+  test("sync refuses linked roots, intermediate directories and non-regular destinations", () => {
+    const scope = "repo:org/name";
+    store.put({ scope, title: "Nested", body: "Private" });
+    const mirror = join(dir, "mirror");
+    const outside = join(dir, "outside");
+    mkdirSync(outside);
+    symlinkSync(outside, mirror, "junction");
+    expect(() => store.syncMarkdownMirror(mirror)).toThrow(MemoryValidationError);
+    rmSync(mirror);
+    mkdirSync(mirror);
+    symlinkSync(outside, join(mirror, "repos"), "junction");
+    expect(() => store.syncMarkdownMirror(mirror)).toThrow(MemoryValidationError);
+    expect(readdirSync(outside)).toEqual([]);
+    rmSync(join(mirror, "repos"));
+    const target = memoryMirrorPath(mirror, scope);
+    mkdirSync(target, { recursive: true });
+    expect(() => store.syncMarkdownMirror(mirror)).toThrow(/regular/);
+    rmSync(target, { recursive: true });
+    symlinkSync(outside, target, "junction");
+    expect(() => store.syncMarkdownMirror(mirror)).toThrow(MemoryValidationError);
+  });
+
   test("defaults the mirror next to the database", () => {
     store.put({ scope: "role:reviewer", title: "t", body: "b" });
     expect(store.syncMarkdownMirror().files).toEqual([join(dir, "roles", "reviewer.md")]);
@@ -445,11 +503,6 @@ describe("markdown truth", () => {
     expect(store.get(first.id)?.body).toBe("zed");
   });
 
-  test("relative entry paths require a valid id and scope", () => {
-    expect(() => memoryEntryFilePath(dir, "operator", "../invalid")).toThrow(MemoryValidationError);
-    expect(() => memoryEntryFilePath(dir, "role:../invalid", "valid")).toThrow(MemoryValidationError);
-  });
-
   test("a renamed entry stays authoritative when forgotten after reopen", () => {
     const entry = store.put({ scope: "operator", title: "Editor", body: "Uses vim." });
     const file = memoryEntryFilePath(dir, entry.scope, entry.id);
@@ -482,8 +535,26 @@ describe("markdown truth", () => {
 
   test("a multiline supersession reference cannot add front-matter fields on rewrite", () => {
     const original = store.put({ scope: "operator", title: "Editor", body: "Uses vim." });
+    const literal = renderMemoryEntryMarkdown({ ...original, supersededBy: "null" });
+    expect(parseMemoryEntryMarkdown(literal).entry.supersededBy).toBe("null");
     const text = renderMemoryEntryMarkdown(original).replace("supersededBy: null", 'supersededBy: "next\\npinned: true"');
     expect(() => parseMemoryEntryMarkdown(text)).toThrow(MemoryValidationError);
+    expect(() => renderMemoryEntryMarkdown({ ...original, supersededBy: "next\npinned: true" })).toThrow(MemoryValidationError);
+  });
+
+  test("front matter rejects duplicate core fields and unsafe extensions without changing the body", () => {
+    const entry = store.put({ scope: "operator", title: "Title", body: "pinned: true\n---\nid: other" });
+    const extra = { imported_from: "other: ledger" };
+    const text = renderMemoryEntryMarkdown(entry, { extra });
+    expect(parseMemoryEntryMarkdown(text)).toMatchObject({ entry, extra });
+    for (const [key, value] of [
+      ["id", "other"], ["scope", "repo:a"], ["pinned", "true"], ["bad key", "x"], ["__proto__", "x"],
+      ["source", "x\0"], ["source", "bad\rvalue"], ["source", "a\u2028b"], ["source", "x\npinned: true"],
+    ] as const) {
+      expect(() => renderMemoryEntryMarkdown(entry, { extra: { [key]: value } })).toThrow(MemoryValidationError);
+      const changed = text.replace("imported_from: other: ledger", `${key}: ${value}`);
+      expect(() => parseMemoryEntryMarkdown(changed)).toThrow(MemoryValidationError);
+    }
   });
 
   test("a hand-written file is indexed and a deleted file is dropped", () => {

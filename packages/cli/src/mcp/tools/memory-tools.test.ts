@@ -45,6 +45,9 @@ describe("memory MCP tools", () => {
     });
     expect(byName.get("memory_search")!.annotations?.readOnlyHint).toBe(true);
     expect(byName.get("memory_get")!.annotations?.readOnlyHint).toBe(true);
+    expect(byName.get("memory_put")!.inputSchema.properties?.scope).toMatchObject({
+      description: expect.stringContaining("repo:<owner>/<name>"),
+    });
     expect(byName.get("memory_put")!.annotations?.readOnlyHint).toBe(false);
     expect(byName.get("memory_forget")!.annotations?.destructiveHint).toBe(true);
   });
@@ -77,10 +80,11 @@ describe("memory MCP tools", () => {
   });
 
   test("radar returns only active scoped headers and provenance, bounded by count and UTF-8 bytes", async () => {
-    const scopes = ["repo:demo", "room:demo"];
+    const repo = "repo:" + "a".repeat(100) + "/" + "b".repeat(100);
+    const scopes = [repo, "room:demo"];
     const body = "Private body · π";
     const pinned = (await call("memory_put", {
-      scope: "repo:demo", title: 'Résultat "✓"', body, pinned: true, trust: "receipt", sourceRef: "commit abc",
+      scope: repo, title: 'Résultat "✓"', body, pinned: true, trust: "receipt", sourceRef: "commit abc",
     })).value;
     const room = (await call("memory_put", { scope: "room:demo", title: "Room", body })).value;
     await call("memory_put", { scope: "workspace:demo", title: "Other scope", body });
@@ -102,7 +106,7 @@ describe("memory MCP tools", () => {
     expect(limited).toMatchObject({ truncated: true, headers: [{ id: pinned.id }] });
     const exact = (await call("memory_radar", { scopes, maxBytes: limited.bytes })).value;
     expect(exact.headers).toEqual(limited.headers);
-    const small = await call("memory_radar", { scopes: ["repo:demo"], maxBytes: limited.bytes - 1 });
+    const small = await call("memory_radar", { scopes: [repo], maxBytes: limited.bytes - 1 });
     expect(small.value).toMatchObject({ headers: [], bytes: 0, truncated: true });
     // Strict prefix monotonicity: never skip an oversized pinned entry to pack a smaller unpinned one behind it.
     const prefixCheck = await call("memory_radar", { scopes, maxBytes: limited.bytes - 1 });
