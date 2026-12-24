@@ -10,6 +10,7 @@ import {
 
 import { searchSessionsOnMachine } from "../../lib/core/mesh/session-search.ts";
 import { formatRecordSearch, queryLocalRecords, RECORD_SEARCH_HELP } from "../../lib/core/search-records.ts";
+import { formatClueSearch, searchClues } from "../clue-search.ts";
 import type { ScoutCommandContext } from "../context.ts";
 import { ScoutCliError } from "../errors.ts";
 
@@ -18,7 +19,7 @@ const HELP_FLAGS = new Set(["--help", "-h"]);
 // it prints continues the same ranking where the page stopped.
 const SEARCH_PAGE_LIMIT = 500;
 
-const SEARCH_HELP = `scout search — index and query harness session history
+const SEARCH_HELP = `scout search — index and query harness session history, and read clue files
 
 Indexing is explicit (not ambient). Warm a span, then query it here or with MCP session_search.
 For live discovery of agents, hosts, observed sessions and rooms, use MCP search.
@@ -27,9 +28,17 @@ Usage:
   scout search status
   scout search index [--source sessions] [--days N | --hours N] [--harness <id>] [--limit N] [--force]
   scout search query <text> [--harness <id>] [--project <name>] [--limit N] [--hours N | --days N] [--after <page>] [--on <host>]
+  scout search query [<text>] --source clues [--stale] [--project <name>] [--harness <id>] [--limit N] [--hours N | --days N]
 
 Options:
-  --source sessions     Only sessions is implemented for the first product slice
+  --source sessions     Session history (default). index accepts only sessions
+  --source clues        query only: read the scout.clue/v1 files under
+                        $OPENSCOUT_HOME/clues (default ~/.openscout/clues). No
+                        index. Each hit names its author and revision and has a
+                        verdict computed now against the repository you are in:
+                        fresh, unverified, moved, orphaned or expired
+  --stale               With --source clues: also list moved, orphaned and
+                        expired clues
   --days N              Lookback window in days (default 3 for index)
   --hours N             Lookback window in hours (overrides --days)
   --harness <id>        Filter by harness (codex, claude, kimi, antigravity). Repeatable.
@@ -49,6 +58,8 @@ Examples:
   scout search query xcodebuild --harness kimi --project openscout --json
   scout search query "release notes" --on build-host-openscout --days 7
   scout search query xcodebuild --limit 30 --after <page token from the previous run>
+  scout search query "return transport" --source clues
+  scout search query --source clues --stale
 ${RECORD_SEARCH_HELP}`;
 
 function takeFlagValue(args: string[], index: number, flag: string): { value: string; nextIndex: number } {
@@ -369,6 +380,7 @@ async function runQuery(context: ScoutCommandContext, args: string[]): Promise<v
   let on: string | undefined;
   let after: string | undefined;
   let source = "sessions";
+  let stale = false;
 
   for (let i = 0; i < rest.length; i += 1) {
     const current = rest[i]!;
@@ -376,6 +388,10 @@ async function runQuery(context: ScoutCommandContext, args: string[]): Promise<v
       const taken = takeFlagValue(rest, i, "--source");
       source = taken.value;
       i = taken.nextIndex;
+      continue;
+    }
+    if (current === "--stale") {
+      stale = true;
       continue;
     }
     if (current === "--on" || current.startsWith("--on=")) {
@@ -421,6 +437,26 @@ async function runQuery(context: ScoutCommandContext, args: string[]): Promise<v
   }
 
   const q = queryParts.join(" ").trim();
+  if (source !== "sessions" && source !== "records" && source !== "clues") {
+    throw new ScoutCliError(`unsupported search source: ${source} (try: sessions|records|clues)`);
+  }
+  if (stale && source !== "clues") throw new ScoutCliError("--stale applies to --source clues");
+  if (source === "clues") {
+    if (on) throw new ScoutCliError("--source clues reads this host only; --on is not supported yet");
+    if (after != null) throw new ScoutCliError("--after does not apply to --source clues");
+    const result = await searchClues({
+      q,
+      env: context.env,
+      cwd: context.cwd,
+      includeStale: stale,
+      limit,
+      project,
+      harness,
+      windowHours: hours ?? (days != null ? days * 24 : undefined),
+    });
+    context.output.writeValue(result, formatClueSearch);
+    return;
+  }
   if (!q) {
     throw new ScoutCliError("search query requires text (try: scout search query \"…\")");
   }
@@ -431,9 +467,6 @@ async function runQuery(context: ScoutCommandContext, args: string[]): Promise<v
     if (unsupported.length > 0) throw new ScoutCliError(`${unsupported.join(", ")} does not apply to --source records`);
     context.output.writeValue(queryLocalRecords(q, { limit, windowHours }), formatRecordSearch);
     return;
-  }
-  if (source !== "sessions") {
-    throw new ScoutCliError(`unsupported search source: ${source} (try: sessions|records)`);
   }
   let offset = 0;
   let ftsMode: "and" | "or" | undefined;
