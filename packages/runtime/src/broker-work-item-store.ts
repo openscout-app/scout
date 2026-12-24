@@ -220,9 +220,9 @@ function workRecordHash(record: CollaborationRecord): string {
   return createHash("sha256").update(JSON.stringify(normalizeComparableDeliveryValue(record))).digest("hex");
 }
 
-function workItemProtected(record: CollaborationRecord): boolean {
+function workItemProtected(record: CollaborationRecord, settling = false): boolean {
   return record.kind !== "work_item" || record.state === "done" || record.state === "cancelled"
-    || record.acceptanceState === "accepted"
+    || (record.acceptanceState === "accepted" && !(settling && record.runContract))
     // Board owns a Board item's state: its custodian settles the task, and the result returns as an event.
     || record.externalContext?.source.adapterId === "vercel-board";
 }
@@ -530,10 +530,10 @@ export class BrokerWorkItemStore {
     if (!workId) return;
     const entries = await this.options.durableStore.runWrite(async () => {
       const record = this.options.durableWorkItem?.(workId) ?? this.options.runtime.collaborationRecord(workId);
-      if (!record || record.kind !== "work_item" || workItemProtected(record)) return [];
+      if (!record || record.kind !== "work_item" || workItemProtected(record, true)) return [];
       const newest = this.options.newestFlightForWork?.(workId);
       if (newest && newest.id !== flight.id && !isTerminalFlightState(newest.state)) return [];
-      const planned = planDoneWorkItem(record, { now: input.now });
+      const planned = planDoneWorkItem(record, input);
       if (!planned) return [];
       const eventId = `work-done-${flight.id}`;
       const placed = this.options.placeWorkChange?.(record, planned, { now: input.now, actorId: input.actorId, moveId: `${eventId}:move` });

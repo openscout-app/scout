@@ -1,3 +1,4 @@
+import { RunDoneRefused } from "./work-run.js";
 import { AssistantClaimError } from "./broker-assistant-claims.js";
 import { SenderUnverifiedError } from "./broker-attribution.js";
 import { BrokerRecordCacheUnavailable } from "./broker-record-reader.js";
@@ -241,6 +242,7 @@ export function senderUnverified(response: RuntimeHttpResponseLike, error: unkno
 
 export function badRequest(response: RuntimeHttpResponseLike, error: unknown): void {
   if (senderUnverified(response, error)) return;
+  if (error instanceof RunDoneRefused) return json(response, error.status, error.toJSON());
   if (error instanceof AssistantClaimError) {
     json(response, error.status, { error: error.code, ...(error.retryAfterMs !== undefined ? { retryAfterMs: error.retryAfterMs } : {}) });
     return;

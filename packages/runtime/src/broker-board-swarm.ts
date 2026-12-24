@@ -2,6 +2,7 @@
  * Native swarm DAG planning, epoch-fenced checkpoint publication, CAS lane
  * head guards, downstream unblocking, and iterative feedback-loop reopening.
  */
+import { checkpointRunState, enforceRunTransition } from "./work-run.js";
 import { createHash, randomUUID } from "node:crypto";
 
 import {
@@ -823,6 +824,7 @@ export function planWorkTaskCheckpoint(
   const nextMetadata: Record<string, unknown> = {
     ...(record.metadata ?? {}),
     [WORK_SWARM_CHECKPOINTS_METADATA_KEY]: nextCheckpoints,
+    ...(record.runContract ? { runState: checkpointRunState(record, checkpoint) } : {}),
     [WORK_REVISION_METADATA_KEY]: workRevisionOf(record) + 1,
   };
   if (nextAttempts.length > 0) {
@@ -874,6 +876,8 @@ export function planWorkTaskCheckpoint(
   };
   if (!waitingOn) delete updatedRecord.waitingOn;
   if (completedAt === undefined) delete updatedRecord.completedAt;
+
+  enforceRunTransition(record, updatedRecord, context.now);
 
   const checkpointEvent: CollaborationEvent = {
     id: makeId("evt"),

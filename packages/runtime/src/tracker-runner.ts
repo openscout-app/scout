@@ -1,7 +1,9 @@
+import { initialWakeMetadata, linkedRun, planCheckbackWake, type CheckbackWorkReader } from "./checkback-wake.js";
 import { createHash, randomUUID } from "node:crypto";
 import {
   SCOUT_TRACKER_LIMITS,
   type DurableAction,
+  type WorkItemRecord,
   type DurableAttempt,
   type DurableTrackerMetadata,
   type ScoutPostLink,
@@ -65,6 +67,8 @@ export interface TrackerWakeInput {
 
 export interface TrackerRunnerDeps {
   nodeId: string;
+  getWorkItem?: CheckbackWorkReader;
+  applyWorkItem?: (record: WorkItemRecord) => Promise<void>;
   listActions(): Iterable<DurableAction>;
   getAction(actionId: string): DurableAction | null;
   runDurableWrite: <T>(work: () => Promise<T>) => Promise<T>;
@@ -91,6 +95,7 @@ export interface TrackerCreateInput {
   timeoutMs?: number;
   graceMs?: number;
   ownerId?: string;
+  recordId?: string;
   currentDirectory?: string;
 }
 
@@ -235,6 +240,7 @@ export class TrackerRunner {
       if (liveCount >= SCOUT_TRACKER_LIMITS.maxTrackers) {
         throw new TrackerError("tracker_limit_reached", 409);
       }
+      const work = linkedRun(input.recordId, this.deps.getWorkItem);
       const metadata: DurableTrackerMetadata = {
         mode: "tracker",
         title,
@@ -246,6 +252,8 @@ export class TrackerRunner {
         graceUntil: now + graceMs,
         checks: 0,
         ...(input.ownerId ? { ownerId: input.ownerId } : {}),
+        ...(input.recordId ? { recordId: input.recordId } : {}),
+        ...(work ? initialWakeMetadata(work, now) : {}),
         ...(input.currentDirectory ? { currentDirectory: input.currentDirectory } : {}),
       };
       const created: DurableAction = {
@@ -386,12 +394,36 @@ export class TrackerRunner {
       let wakeError = meta.wakeError;
       let firedStateKey = meta.firedStateKey;
 
-      if (outcome !== "pending") {
-        const stateKey = buildTrackerStateKey(leased.id, outcome, digest);
+      const stateKey = outcome !== "pending" ? buildTrackerStateKey(leased.id, outcome, digest) : undefined;
+      const dispatch = outcome !== "pending" && meta.firedStateKey !== stateKey
+        && shouldWakeTrackerAgent(meta.callback, outcome) && Boolean(this.deps.wake);
+      // Probe I/O ran outside the writer. Re-read both the lease and the contract,
+      // then reserve the turn and record the evidence before any external effect.
+      const gate = meta.recordId ? await this.deps.runDurableWrite(async () => {
+        const current = this.deps.getAction(actionId);
+        if (!current || current.leaseOwner !== this.owner || current.leaseGeneration !== leased.leaseGeneration) return null;
+        const work = linkedRun(meta.recordId, this.deps.getWorkItem);
+        if (!work) return undefined;
+        const { decision, nextWork, nextMetadata } = planCheckbackWake(work, metadataOf(current), this.now(), {
+          probe: meta.probe, dispatch,
+          observation: { state: outcome === "succeeded" || outcome === "pending" ? outcome : "failed", digest },
+        });
+        const entries: BrokerJournalEntry[] = [{ kind: "durable.action.record", action: {
+          ...current, metadata: { ...current.metadata, ...nextMetadata },
+        } }];
+        if (nextWork) entries.push({ kind: "collaboration.record", record: nextWork });
+        await this.deps.commitEntries(entries, async () => {
+          if (nextWork) await this.deps.applyWorkItem?.(nextWork);
+        });
+        return decision;
+      }) : undefined;
+      if (gate === null) return;
+      const stopped = gate?.action === "stop";
+      if (outcome !== "pending" && (!gate || gate.action === "wake")) {
         if (meta.firedStateKey !== stateKey) {
           firedStateKey = stateKey;
           const callback = meta.callback;
-          if (callback?.post !== false) {
+          if (callback?.post !== false && (!gate || gate.allowOperatorPost)) {
             const text = [summary, detail].filter(Boolean).join("\n");
             const links = url ? [{ url, label: meta.title ?? leased.id }] : undefined;
             try {
@@ -428,7 +460,7 @@ export class TrackerRunner {
               this.deps.log?.(`[openscout-runtime] tracker ${leased.id} desk hook failed: ${error instanceof Error ? error.message : String(error)}`);
             }
           }
-          if (shouldWakeTrackerAgent(callback, outcome) && this.deps.wake) {
+          if (dispatch && this.deps.wake) {
             for (const item of this.list().reverse()) {
               if (item.state !== "completed" || this.reservedReceipts.has(item.id)) continue;
               const prior = metadataOf(item);
@@ -485,7 +517,7 @@ export class TrackerRunner {
           : currentMeta.dueAt;
         const next: DurableAction = {
           ...current,
-          state: terminalActionState,
+          state: stopped ? "completed" : terminalActionState,
           leaseOwner: undefined,
           leaseExpiresAt: undefined,
           updatedAt: completedAt,

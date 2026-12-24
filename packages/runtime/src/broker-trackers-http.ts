@@ -47,6 +47,7 @@ const createSchema = z.object({
   timeoutMs: z.number().int().positive().max(SCOUT_TRACKER_LIMITS.maxTimeoutMs).optional(),
   graceMs: z.number().int().nonnegative().optional(),
   ownerId: z.string().min(1).max(256).optional(),
+  recordId: z.string().trim().min(1).max(256).optional(),
   currentDirectory: z.string().min(1).max(4096).optional(),
 }).strict();
 

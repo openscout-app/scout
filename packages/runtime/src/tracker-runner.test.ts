@@ -1,3 +1,4 @@
+import { contractedWork, probe } from "./test-helpers/contracted-work.js";
 import { describe, expect, test } from "bun:test";
 import { Readable } from "node:stream";
 import type { DurableAction, DurableTrackerMetadata, ScoutTrackerProbeResult } from "@openscout/protocol";
@@ -10,6 +11,7 @@ function createTestHarness(options?: {
   probe?: (probe: unknown) => Promise<ScoutTrackerProbeResult>;
   nowStart?: number;
   rejectFirstWake?: boolean;
+  work?: ReturnType<typeof contractedWork>;
 }) {
   let clock = options?.nowStart ?? 1_000_000;
   const actions = new Map<string, DurableAction>();
@@ -22,16 +24,19 @@ function createTestHarness(options?: {
 
   const runner = new TrackerRunner({
     nodeId: "node-test",
+    getWorkItem: id => options?.work?.id === id ? options.work : undefined,
+    applyWorkItem: async record => { if (options?.work) Object.assign(options.work, record); },
     listActions: () => actions.values(),
     getAction: (id) => actions.get(id) ?? null,
     runDurableWrite: async (work) => work(),
-    commitEntries: async (entries) => {
+    commitEntries: async (entries, apply) => {
       const list = Array.isArray(entries) ? entries : [entries];
       for (const entry of list) {
         if (entry.kind === "durable.action.record") {
           actions.set(entry.action.id, entry.action);
         }
       }
+      await apply(list);
     },
     post: async ({ tracker, text, links }) => {
       const id = `post-${posts.length + 1}`;
@@ -340,5 +345,56 @@ describe("TrackerRunner", () => {
 
     const prompt = formatTrackerWakePrompt({ trackerId: id, title: "npm", outcome: "failed", postId: "post-1" });
     expect(prompt).toContain("post-1");
+  });
+});
+
+describe("contracted tracker dispatch", () => {
+  test("reserves only one turn across checkbacks and persists the stop before another wake", async () => {
+    const work = contractedWork();
+    let digest = "red";
+    const h = createTestHarness({ work, probe: async () => ({ state: "failed", summary: "Not ready", digest }) });
+    h.runner.start();
+    const fire = async () => {
+      const action = await h.runner.create({ probe, recordId: work.id, callback: { wakeAgent: "agent-a" } });
+      await h.runner.checkDue();
+      return h.actions.get(action.id)!;
+    };
+    expect((await fire()).metadata).toMatchObject({ silenceCount: 1, wakeGate: { reason: "unchanged_digest" } });
+    expect(h.wakes).toHaveLength(0);
+    expect(h.posts).toHaveLength(0);
+    digest = "another-failure";
+    expect((await fire()).metadata).toMatchObject({ silenceCount: 0, wakeGate: { reason: "digest_changed" } });
+    expect(h.wakes).toHaveLength(1);
+    expect(work.metadata?.runState).toMatchObject({ turns: 1, lastSeenProbeDigest: digest });
+    digest = "third-failure";
+    const stop = await fire();
+    expect(stop.metadata?.wakeGate).toMatchObject({ action: "stop", reason: "turns_spent" });
+    h.advance(60_000);
+    await h.runner.checkDue();
+    expect(h.wakes).toHaveLength(1);
+    expect(h.timers).toHaveLength(0);
+  });
+
+  test("a missing offer ledger suppresses a changed failure before the agent callback", async () => {
+    const work = contractedWork();
+    const h = createTestHarness({ work, probe: async () => ({ state: "failed", summary: "Failed", digest: "new" }) });
+    h.runner.start();
+    const action = await h.runner.create({ probe, recordId: work.id, callback: { wakeAgent: "agent-a" } });
+    delete action.metadata!.offerLedger;
+    await h.runner.checkDue();
+    expect(h.actions.get(action.id)?.metadata).toMatchObject({ silenceCount: 1, wakeGate: { reason: "offer_state_unknown" } });
+    expect(h.wakes).toHaveLength(0);
+    expect(h.posts).toHaveLength(0);
+    expect(work.metadata?.runState).not.toHaveProperty("turns");
+  });
+
+  test("a changed green probe updates the work but waits for requester acceptance", async () => {
+    const work = contractedWork();
+    const h = createTestHarness({ work, probe: async () => ({ state: "succeeded", summary: "OK", digest: "green" }) });
+    h.runner.start();
+    const action = await h.runner.create({ probe, recordId: work.id, callback: { wakeAgent: "agent-a", wakeOn: "always" } });
+    await h.runner.checkDue();
+    expect(h.actions.get(action.id)?.metadata?.wakeGate).toMatchObject({ reason: "awaiting_acceptance", verdict: "review" });
+    expect(h.wakes).toHaveLength(0);
   });
 });

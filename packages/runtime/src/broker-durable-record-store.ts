@@ -1,3 +1,4 @@
+import { reconcileRunWrite } from "./work-run.js";
 import { manualReviewDeliveryGuard } from "./manual-review-dispatch.js";
 import { AGENT_THREADING_METADATA_KEY, agentOwnerId, completionReply, flightCompletion, flightSessionTrace, parseAgentThreading, threadArchivedAt, THREAD_ARCHIVED_AT_METADATA_KEY, type AgentThreading } from "@openscout/protocol";
 import { taskTerminal, finishedTaskError, followupAudience, taskCompletionMessage, isRequesterSession, type FollowupSession } from "./broker-tasks.js";
@@ -59,6 +60,7 @@ export type CollaborationWriteOptions = DurableCommitOptions & {
 
 type DurableStore = {
   getMessage?: (id: string) => MessageRecord | undefined;
+  getCollaborationRecord?: (id: string) => CollaborationRecord | undefined;
   runWrite<T>(work: () => Promise<T>): Promise<T>;
   commitEntries(
     entries: BrokerJournalEntry | BrokerJournalEntry[],
@@ -706,9 +708,10 @@ export class BrokerDurableRecordStore {
     assertValidCollaborationRecord(record);
     const { reconcile, project, ...commitOptions } = options;
     return this.options.durableStore.runWrite(async () => {
-      const existing = this.options.runtime.collaborationRecord(record.id);
+      const existing = this.options.durableStore.getCollaborationRecord?.(record.id) ?? this.options.runtime.collaborationRecord(record.id);
       const reconciled = reconcile ? reconcile(existing, record) : record;
-      const { record: next, event } = project ? project(existing, reconciled) : { record: reconciled };
+      const { record: projected, event } = project ? project(existing, reconciled) : { record: reconciled };
+      const next = reconcileRunWrite(existing, projected);
       const entries: BrokerJournalEntry[] = [{ kind: "collaboration.record", record: next }];
       if (event) {
         assertValidCollaborationRecord(next);

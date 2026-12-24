@@ -1,3 +1,4 @@
+import { reconcileRunWrite } from "./work-run.js";
 import {
   assertValidCollaborationEvent,
   assertValidCollaborationRecord,
@@ -39,6 +40,7 @@ export type BrokerMeshBundleRuntime = {
 export type BrokerMeshBundleServiceDeps = {
   nodeId: string;
   runtime: BrokerMeshBundleRuntime;
+  durableWorkItem?: (id: string) => CollaborationRecord | undefined;
   commitEntries: (
     entries: BrokerJournalEntry | BrokerJournalEntry[],
     applyRuntime: (entries: BrokerJournalEntry[]) => Promise<void>,
@@ -118,7 +120,13 @@ export class BrokerMeshBundleService {
         }
       : bundle;
     this.validateBundle(routedBundle);
-    const entries = buildMeshBundleEntries(routedBundle);
+    const record = routedBundle.collaborationRecord;
+    const entries = buildMeshBundleEntries(record ? {
+      ...routedBundle,
+      collaborationRecord: reconcileRunWrite(
+        this.deps.durableWorkItem?.(record.id) ?? this.deps.runtime.collaborationRecord(record.id), record,
+      ),
+    } : routedBundle);
     return this.deps.commitEntries(
       entries,
       async (retainedEntries) => {

@@ -10,6 +10,7 @@ const createSchema = z.object({
   dueAt: z.number().int().nonnegative().optional(),
   everyMs: z.number().int().min(SCOUT_ROUTINE_LIMITS.minEveryMs).optional(),
   ownerId: z.string().min(1).max(256).optional(),
+  recordId: z.string().trim().min(1).max(256).optional(),
   currentDirectory: z.string().min(1).max(4096).optional(),
   // Shape only; the runner validates the rules (window with posts, spans) and names the error.
   attentionBudget: z.object({

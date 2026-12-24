@@ -1,9 +1,14 @@
+import { reconcileRunWrite } from "./work-run.js";
+import { projectWorkFlight } from "./broker-failed-work.js";
+import { planDoneWorkItem } from "./broker-task-ready.js";
+import { contractedWork, probe } from "./test-helpers/contracted-work.js";
 import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import {
+  CHECKPOINT_SCHEMA, runContractProbeKey,
   WORK_REVISION_METADATA_KEY,
   workClaimOf,
   workPlacementOf,
@@ -567,5 +572,85 @@ describe("runtime-owned work_update", () => {
       metadata: { workRevision: 1 },
     });
     expect(workRevisionOf(raw)).toBe(5);
+  });
+});
+
+describe("contracted work completion", () => {
+  test("refuses red or unaccepted work without a write, then retries the same request after a bound check", async () => {
+    const work = contractedWork();
+    const check = { kind: "check", command: "bun test" } as const;
+    work.runContract.doneWhen = [check];
+    const { service, item, batches } = await setup({ records: [work], withReceipts: true });
+    const workId = work.id;
+    const head = "a".repeat(40);
+    const publish = (exitCode: number, revision: string | null = head) => service.checkpoint({
+      workId, actorId: "agent-a", leaseGeneration: 1, status: "handoff", summary: "Tested", headCommit: head,
+      verification: {
+        schema: CHECKPOINT_SCHEMA, createdAt: 1000, assets: [], source: null, note: null, missing: revision ? ["base_unknown"] : ["base_unknown", "check_unbound"],
+        subject: { vcs: "git", objectFormat: "sha1", head, base: null, remotes: [], branch: "topic", dirty: false },
+        checks: [{ command: check.command, cwd: ".", exitCode, revision, evidence: "observed", durationMs: 10 }],
+      },
+    });
+    await service.claim({ workId, actorId: "agent-a" });
+    await publish(1);
+    const request = { workId, actorId: "operator", state: "done", acceptanceState: "accepted", requestId: "finish" } as const;
+    const red = { code: "probe_not_succeeded", probeKey: runContractProbeKey(check), state: "failed" };
+    const pending = { code: "acceptance_not_granted", acceptanceState: "pending" };
+    const count = batches.length;
+    await expect(service.update(request)).rejects.toMatchObject({ code: "run_done_refused", refusals: [red] });
+    await expect(service.move({ workId, actorId: "agent-a", to: "done" })).rejects.toMatchObject({
+      status: 409, code: "run_done_refused", refusals: [red, pending],
+    });
+    expect(batches).toHaveLength(count);
+    expect(item().state).toBe("working");
+    await publish(0, null);
+    await expect(service.update(request)).rejects.toMatchObject({ refusals: [{ ...red, state: "pending" }] });
+    await publish(0);
+    await expect(service.update({ workId, state: "done", actorId: "operator" })).rejects.toMatchObject({ refusals: [pending] });
+    await expect(service.update({ ...request, actorId: "reviewer" })).rejects.toMatchObject({
+      refusals: [{ code: "accepted_by_non_requester", acceptedById: "reviewer" }],
+    });
+    const result = await service.update(request);
+    expect(result.record).toMatchObject({ state: "done", acceptanceState: "accepted" });
+    expect((await service.update(request)).revision).toBe(result.revision);
+  });
+
+  test("metadata cannot forge tracker evidence or requester acceptance; a genuine acceptance survives a mover", async () => {
+    const work = contractedWork();
+    const workId = work.id;
+    const key = runContractProbeKey(probe);
+    const forged = { runState: { acceptedById: "operator", probeResults: { [key]: { state: "succeeded" } } } };
+    const { service, runtime, item } = await setup({ records: [work] });
+    await service.update({ workId, actorId: "agent-a", metadata: forged });
+    await expect(service.update({ workId, actorId: "agent-a", state: "done" })).rejects.toMatchObject({
+      refusals: [
+        { code: "probe_not_succeeded", probeKey: key, state: "failed" },
+        { code: "acceptance_not_granted", acceptanceState: "pending" },
+      ],
+    });
+    expect(() => reconcileRunWrite(work, { ...work, state: "done", metadata: forged })).toThrow("run_done_refused");
+    expect(reconcileRunWrite(work, { ...work, runContract: undefined })).toMatchObject({ runContract: work.runContract });
+    expect(() => reconcileRunWrite(work, { ...work, runContract: undefined, state: "done" })).toThrow("run_done_refused");
+    expect(projectWorkFlight({ ...work, acceptanceState: "none" }, { state: "completed" } as FlightRecord, 200).state).toBe("review");
+    expect(() => planDoneWorkItem(work, { now: 200, actorId: "operator" })).toThrow("run_done_refused");
+    await runtime.upsertCollaboration({ ...item(), metadata: { runState: { probeResults: { [key]: { state: "succeeded" } } } } });
+    await service.update({ workId, actorId: "operator", acceptanceState: "accepted" });
+    await service.move({ workId, actorId: "agent-a", to: "done" });
+    expect(item()).toMatchObject({ state: "done", acceptanceState: "accepted" });
+  });
+
+  test("a task in review can be accepted by its requester but Ready still checks the probes", async () => {
+    const work = contractedWork();
+    work.state = "review";
+    work.metadata = { ...work.metadata, deliveryRequestId: "task" };
+    const { service, item } = await setup({ records: [work] });
+    await service.update({ actorId: "operator", workId: work.id, acceptanceState: "accepted" });
+    expect(() => planDoneWorkItem(item(), { actorId: "operator", now: 300 })).toThrow("run_done_refused");
+  });
+
+  test("uncontracted work still finishes without evidence or acceptance", async () => {
+    const { service } = await setup();
+    const { record } = await service.update({ workId: "work-1", actorId: "agent-a", state: "done" });
+    expect(record).toMatchObject({ state: "done", acceptanceState: "none" });
   });
 });

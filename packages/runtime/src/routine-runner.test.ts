@@ -1,9 +1,11 @@
+import { contractedWork, probe } from "./test-helpers/contracted-work.js";
 import { describe, expect, test } from "bun:test";
 
 import {
   readScoutRoutineOfferLedger,
   scoutRoutineAttentionDecision,
   validateScoutRoutineAttentionBudget,
+  runContractProbeKey,
   type DurableAction,
   type DurableAttempt,
   type ScoutRoutineRun,
@@ -14,7 +16,7 @@ import { nextDueAt, RoutineRunner } from "./routine-runner.js";
 
 const MINUTE = 60_000;
 
-function harness(facts: () => Record<string, unknown> = () => ({ agents: 2 })) {
+function harness(facts: () => Record<string, unknown> = () => ({ agents: 2 }), work?: ReturnType<typeof contractedWork>) {
   let now = 1_000_000;
   const actions = new Map<string, DurableAction>();
   const attempts: DurableAttempt[] = [];
@@ -22,6 +24,7 @@ function harness(facts: () => Record<string, unknown> = () => ({ agents: 2 })) {
   const timers: Array<{ at: number; run: () => void }> = [];
   const runner = new RoutineRunner({
     nodeId: "node-a",
+    getWorkItem: id => work?.id === id ? work : undefined,
     listActions: () => actions.values(),
     getAction: id => actions.get(id) ?? null,
     runDurableWrite: work => work(),
@@ -262,4 +265,53 @@ describe("RoutineRunner", () => {
     expect(scoutRoutineAttentionDecision({ maxPostsPerWindow: 1, windowMs: 10 }, { posts: [5] }, 14)).toBe("attention_budget");
     expect(scoutRoutineAttentionDecision({ maxPostsPerWindow: 1, windowMs: 10 }, { posts: [5] }, 15)).toBeNull();
   });
+});
+
+describe("contracted routine timers", () => {
+  test("silences survive recurrence, unknown history fails quiet, and only a changed digest runs code", async () => {
+    const work = contractedWork();
+    const h = harness(undefined, work);
+    h.runner.start();
+    const { id } = await h.runner.create({ title: "Check", recordId: work.id, everyMs: MINUTE, code: CODE });
+    const action = () => h.actions.get(id)!;
+    await h.advance(0);
+    await h.advance(MINUTE);
+    expect(action().metadata).toMatchObject({ silenceCount: 2, runs: 0, wakeGate: { reason: "unchanged_digest" } });
+    const key = runContractProbeKey(probe);
+    work.metadata = { runState: { probeResults: { [key]: { state: "failed", digest: "new" } } } };
+    delete action().metadata!.offerLedger;
+    await h.advance(MINUTE);
+    expect(action().metadata).toMatchObject({ silenceCount: 3, wakeGate: { reason: "offer_state_unknown" } });
+    expect(h.attempts).toHaveLength(0);
+    expect(h.posts).toHaveLength(0);
+    action().metadata!.offerLedger = { posts: [] };
+    await h.advance(MINUTE);
+    expect(action().metadata).toMatchObject({ silenceCount: 0, runs: 1, lastSeenProbeDigest: "new" });
+    await h.advance(MINUTE);
+    expect(h.posts).toHaveLength(1);
+    expect(action().metadata?.silenceCount).toBe(1);
+  });
+
+  for (const reason of ["deadline", "turns_spent", "accepted"] as const) {
+    test(reason + " permanently disarms the recurrence", async () => {
+      const work = contractedWork();
+      const h = harness(undefined, work);
+      h.runner.start();
+      const { id } = await h.runner.create({ title: "Check", recordId: work.id, everyMs: MINUTE, code: CODE });
+      if (reason === "deadline") work.runContract.budgets.deadlineAt = h.now;
+      if (reason === "turns_spent") work.metadata = { runState: { turns: 1 } };
+      if (reason === "accepted") {
+        work.state = "done";
+        work.acceptanceState = "accepted";
+        work.metadata = { runState: {
+          acceptedById: "operator", probeResults: { [runContractProbeKey(probe)]: { state: "succeeded", digest: "green" } },
+        } };
+      }
+      await h.advance(0);
+      expect(h.actions.get(id)).toMatchObject({ state: "completed", metadata: { wakeGate: { action: "stop", reason } } });
+      expect(h.nextTimerAt()).toBe(Infinity);
+      await h.advance(MINUTE * 2);
+      expect(h.attempts).toHaveLength(0);
+    });
+  }
 });

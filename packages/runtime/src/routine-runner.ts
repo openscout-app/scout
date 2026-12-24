@@ -1,3 +1,4 @@
+import { initialWakeMetadata, linkedRun, planCheckbackWake, type CheckbackWorkReader } from "./checkback-wake.js";
 import { randomUUID } from "node:crypto";
 import {
   readScoutRoutineOfferLedger,
@@ -52,6 +53,7 @@ export interface RoutineDeskHooks {
 
 export interface RoutineRunnerDeps {
   nodeId: string;
+  getWorkItem?: CheckbackWorkReader;
   listActions(): Iterable<DurableAction>;
   getAction(actionId: string): DurableAction | null;
   runDurableWrite: <T>(work: () => Promise<T>) => Promise<T>;
@@ -78,6 +80,7 @@ export type RoutineCreateInput = {
   dueAt?: number;
   everyMs?: number;
   ownerId?: string;
+  recordId?: string;
   currentDirectory?: string;
   attentionBudget?: ScoutRoutineAttentionBudget;
 };
@@ -194,10 +197,13 @@ export class RoutineRunner {
     const action = await this.deps.runDurableWrite(async () => {
       const live = this.list().filter(routine => LIVE.has(routine.state)).length;
       if (live >= SCOUT_ROUTINE_LIMITS.maxRoutines) throw new RoutineError("routine_limit_reached", 409);
+      const work = linkedRun(input.recordId, this.deps.getWorkItem);
       const metadata: DurableCheckbackMetadata = {
         dueAt, mode: "routine", title, code, runs: 0,
         ...(input.everyMs ? { recurrence: { everyMs: input.everyMs } } : {}),
         ...(input.ownerId ? { ownerId: input.ownerId } : {}),
+        ...(input.recordId ? { recordId: input.recordId } : {}),
+        ...(work ? initialWakeMetadata(work, now) : {}),
         ...(input.currentDirectory ? { currentDirectory: input.currentDirectory } : {}),
         ...(attentionBudget ? { attentionBudget, offerLedger: { posts: [] } } : {}),
       };
@@ -258,8 +264,25 @@ export class RoutineRunner {
       const leased = await this.deps.runDurableWrite(async () => {
         const current = this.deps.getAction(actionId);
         if (!isRoutine(current) || (wakeAt(current) ?? Infinity) > firedAt) return null;
+        const meta = metadataOf(current);
+        const work = linkedRun(meta.recordId, this.deps.getWorkItem);
+        const gate = work && planCheckbackWake(work, meta, firedAt);
+        if (gate && gate.decision.action !== "wake") {
+          const everyMs = gate.decision.action === "stay_silent" && routineEveryMs(current);
+          const quiet: DurableAction = {
+            ...current, state: everyMs ? "pending" : "completed", updatedAt: firedAt,
+            leaseOwner: undefined, leaseExpiresAt: undefined,
+            metadata: {
+              ...meta, ...gate.nextMetadata,
+              dueAt: everyMs ? nextDueAt(meta.dueAt, everyMs, firedAt) : meta.dueAt,
+            },
+          };
+          await this.deps.commitEntries({ kind: "durable.action.record", action: quiet }, async () => {});
+          return null;
+        }
         const next: DurableAction = {
           ...current, state: "running", leaseOwner: this.owner,
+          ...(gate ? { metadata: { ...meta, ...gate.nextMetadata } } : {}),
           leaseGeneration: current.leaseGeneration + 1, leaseExpiresAt: firedAt + LEASE_MS, updatedAt: firedAt,
         };
         await this.deps.commitEntries({ kind: "durable.action.record", action: next }, async () => {});

@@ -1,3 +1,4 @@
+import { contractedWork } from "./test-helpers/contracted-work.js";
 import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -134,11 +135,14 @@ describe("SQLiteControlPlaneStore", () => {
     };
     seedAgent(fixture.store);
     fixture.store.upsertActor({ id: "operator", kind: "person", displayName: "Operator" });
+    const contracted = { ...contractedWork(), ownerId: "agent-1", nextMoveOwnerId: "agent-1" };
+    fixture.store.recordCollaborationRecord(contracted);
     fixture.store.recordCollaborationRecord(work);
     fixture.store.recordCollaborationRecord({ ...work, id: "local-work", externalContext: undefined });
     fixture.store.close();
     const reopened = new SQLiteControlPlaneStore(fixture.dbPath);
     try {
+      expect(reopened.getCollaborationRecord(contracted.id)).toMatchObject(contracted);
       const observed = reopened.listCollaborationRecords().find(record => record.id === work.id);
       expect(observed).toMatchObject(work);
       expect(observed?.kind === "work_item" && observed.externalContext).toEqual(work.externalContext);
