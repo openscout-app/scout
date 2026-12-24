@@ -36,29 +36,16 @@ import {
 } from "./transport.ts";
 import { resolveScoutBrokerUrl } from "./url.ts";
 import { WatchFrameAccumulator, WatchReferenceCache } from "./watch-retention.ts";
-
-export type ScoutBrokerConversationLifecycleState =
-  | "queued"
-  | "dispatching"
-  | "acknowledged"
-  | "working"
-  | "waiting"
-  | "completed"
-  | "failed"
-  | "cancelled"
-  | "expired";
-
-export type ScoutBrokerConversationLifecycleRecord = {
-  conversationId: string;
-  messageId?: string | null;
-  clientMessageId?: string | null;
-  invocationId?: string | null;
-  flightId?: string | null;
-  targetAgentId?: string | null;
-  state: ScoutBrokerConversationLifecycleState;
-  summary?: string | null;
-  error?: string | null;
-};
+import {
+  type ScoutActivityItem,
+  type ScoutBrokerConversationLifecycleRecord,
+  type ScoutBrokerConversationLifecycleState,
+} from "@openscout/runtime/client";
+export {
+  type ScoutActivityItem,
+  type ScoutBrokerConversationLifecycleRecord,
+  type ScoutBrokerConversationLifecycleState,
+} from "@openscout/runtime/client";
 
 export type ScoutWatchOptions = {
   channel?: string;
@@ -67,25 +54,6 @@ export type ScoutWatchOptions = {
   signal?: AbortSignal;
   onMessage: (message: ScoutBrokerMessageRecord) => void;
   onLifecycle?: (lifecycle: ScoutBrokerConversationLifecycleRecord) => void;
-};
-
-export type ScoutActivityItem = {
-  id: string;
-  kind: string;
-  ts: number;
-  conversationId?: string;
-  messageId?: string;
-  invocationId?: string;
-  flightId?: string;
-  recordId?: string;
-  actorId?: string;
-  counterpartId?: string;
-  agentId?: string;
-  workspaceRoot?: string;
-  sessionId?: string;
-  title?: string;
-  summary?: string;
-  payload?: Record<string, unknown>;
 };
 
 export function sanitizeConversationSegment(value: string): string {
