@@ -261,6 +261,17 @@ export class RoutineRunner {
     await Promise.all(runs);
   }
 
+  private async reportNotRun(routine: DurableAction, error: string, posts: string[], postedAts: number[]): Promise<SandboxRun> {
+    try {
+      const { id } = await this.deps.post({ routine, text: `${metadataOf(routine).title ?? "Routine"} ${error}.` });
+      posts.push(id);
+      postedAts.push(this.now());
+    } catch (cause) {
+      error += `; the report failed: ${cause instanceof Error ? cause.message : String(cause)}`;
+    }
+    return { ok: false, error, logs: [] };
+  }
+
   private async fire(actionId: string): Promise<void> {
     this.inFlight.add(actionId);
     try {
@@ -270,8 +281,17 @@ export class RoutineRunner {
         if (!isRoutine(current) || (wakeAt(current) ?? Infinity) > firedAt) return null;
         const meta = metadataOf(current);
         const work = linkedRun(meta.recordId, this.deps.getWorkItem);
-        const gate = work && planCheckbackWake(work, meta, firedAt);
-        if (gate && gate.decision.action !== "wake") {
+        const recurs = routineEveryMs(current) !== undefined;
+        // Someone asked for a single run by its time, and an interrupted run is still owed. Neither waits for news.
+        const owed = !recurs || current.state === "running" || current.state === "leased";
+        const gate = work && planCheckbackWake(work, meta, firedAt, { trigger: owed ? "manual" : "timer" });
+        const reason = gate?.decision.reason;
+        const outOfBudget = gate?.decision.action === "stop" && reason !== "accepted" && reason !== "cancelled";
+        // A routine that ends here without its run says so, unless the requester ended a recurring one.
+        const notRun = work && gate && gate.decision.action !== "wake" && (!recurs || outOfBudget)
+          ? `did not run: "${work.title}" is ${outOfBudget ? "stopped, " : ""}${gate.decision.reason.replaceAll("_", " ")}`
+          : undefined;
+        if (gate && gate.decision.action !== "wake" && !notRun) {
           const everyMs = gate.decision.action === "stay_silent" && routineEveryMs(current);
           const quiet: DurableAction = {
             ...current, state: everyMs ? "pending" : "completed", updatedAt: firedAt,
@@ -291,7 +311,7 @@ export class RoutineRunner {
         };
         await this.deps.commitEntries({ kind: "durable.action.record", action: next }, async () => {});
         return {
-          leased: next,
+          leased: next, notRun,
           contractBudget: gate && work ? {
             workId: work.id,
             allowOperatorPost: gate.decision.allowOperatorPost,
@@ -301,9 +321,9 @@ export class RoutineRunner {
         };
       });
       if (!leaseResult) return;
-      const { leased, contractBudget } = leaseResult;
+      const { leased, notRun, contractBudget } = leaseResult;
       const metadata = metadataOf(leased);
-      const run = Number(metadata.runs ?? 0) + 1;
+      const run = Number(metadata.runs ?? 0) + (notRun ? 0 : 1);
       const posts: string[] = [];
       const postTimestamps: number[] = [];
       let pendingContractPosts = 0;
@@ -391,7 +411,7 @@ export class RoutineRunner {
       }
       const lastFired = metadata.lastRun as ScoutRoutineRun | undefined;
       const runCode = this.deps.runCode ?? runSandboxedFunction;
-      const result = await runCode({
+      const result = notRun ? await this.reportNotRun(leased, notRun, posts, postTimestamps) : await runCode({
         code: String(metadata.code ?? ""),
         data: {
           routine: {
@@ -431,7 +451,7 @@ export class RoutineRunner {
         const currentMetadata = metadataOf(current);
         const next: DurableAction = {
           ...current,
-          state: everyMs ? "pending" : result.ok ? "completed" : "failed",
+          state: notRun ? (posts.length ? "completed" : "failed") : everyMs ? "pending" : result.ok ? "completed" : "failed",
           leaseOwner: undefined, leaseExpiresAt: undefined, updatedAt: completedAt,
           metadata: {
             ...currentMetadata, runs: run, lastRun,
@@ -451,7 +471,7 @@ export class RoutineRunner {
           },
         };
         const entries: BrokerJournalEntry[] = [
-          { kind: "durable.attempt.record", attempt },
+          ...(notRun ? [] : [{ kind: "durable.attempt.record" as const, attempt }]),
           { kind: "durable.action.record", action: next },
         ];
         const work = contractBudget && postTimestamps.length > 0

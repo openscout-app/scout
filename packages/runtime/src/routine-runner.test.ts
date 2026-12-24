@@ -309,7 +309,7 @@ describe("RoutineRunner", () => {
 });
 
 describe("contracted routine timers", () => {
-  test("silences survive recurrence, unknown history fails quiet, and only a changed digest runs code", async () => {
+  test("silences survive recurrence, a missing ledger is rebuilt, and only a changed digest runs code", async () => {
     const work = contractedWork();
     const h = harness(undefined, work);
     h.runner.start();
@@ -321,11 +321,6 @@ describe("contracted routine timers", () => {
     const key = runContractProbeKey(probe);
     work.metadata = { runState: { probeResults: { [key]: { state: "failed", digest: "new" } } } };
     delete action().metadata!.offerLedger;
-    await h.advance(MINUTE);
-    expect(action().metadata).toMatchObject({ silenceCount: 3, wakeGate: { reason: "offer_state_unknown" } });
-    expect(h.attempts).toHaveLength(0);
-    expect(h.posts).toHaveLength(0);
-    action().metadata!.offerLedger = { posts: [] };
     await h.advance(MINUTE);
     expect(action().metadata).toMatchObject({ silenceCount: 0, runs: 1, lastSeenProbeDigest: "new" });
     await h.advance(MINUTE);
@@ -355,6 +350,62 @@ describe("contracted routine timers", () => {
       expect(h.attempts).toHaveLength(0);
     });
   }
+
+  test("a one-shot routine runs without news, and reports when the contract keeps it from running", async () => {
+    const work = contractedWork();
+    const h = harness(undefined, work);
+    h.runner.start();
+    const once = async () => {
+      const { id } = await h.runner.create({ title: "Once", recordId: work.id, code: CODE });
+      await h.advance(0);
+      return h.actions.get(id)!;
+    };
+    expect(await once()).toMatchObject({ state: "completed", metadata: { runs: 1, lastRun: { ok: true } } });
+    expect(h.posts).toHaveLength(1);
+    work.metadata = { runState: { probeResults: { [runContractProbeKey(probe)]: { state: "succeeded", digest: "green" } } } };
+    expect(await once()).toMatchObject({ metadata: { runs: 0, lastRun: { ok: false, posts: ["post-2"] } } });
+    expect(h.posts[1]!.text).toBe('Once did not run: "Verify the change" is awaiting acceptance.');
+    work.metadata = { runState: { turns: 1 } };
+    await once();
+    expect(h.posts[2]!.text).toContain("stopped, turns spent");
+    expect(h.attempts).toHaveLength(1);
+  });
+
+  test("a restart in the middle of a run runs it again", async () => {
+    const work = contractedWork();
+    let runs = 0;
+    const h = harness(undefined, work);
+    const deps = (h.runner as unknown as { deps: RoutineRunnerDeps }).deps;
+    deps.runCode = () => { runs += 1; return new Promise(() => {}); };
+    h.runner.start();
+    const { id } = await h.runner.create({ title: "Check", recordId: work.id, everyMs: MINUTE, code: CODE });
+    work.metadata = { runState: { probeResults: { [runContractProbeKey(probe)]: { state: "failed", digest: "new" } } } };
+    void h.advance(0);
+    while (!runs) await Bun.sleep(1);
+    let now = h.now + MINUTE * 2;
+    const restarted = new RoutineRunner({ ...deps, now: () => now, runCode: async () => { runs += 1; return { ok: true, logs: [] }; } });
+    restarted.start();
+    await restarted.fireDue();
+    expect(h.actions.get(id)).toMatchObject({ state: "pending", metadata: { runs: 1 } });
+    now += MINUTE;
+    await restarted.fireDue();
+    expect(runs).toBe(2);
+  });
+
+  test("a routine that predates its contract rebuilds its ledger and hears an unrun probe change", async () => {
+    const work = contractedWork();
+    const contract = { ...work.runContract, doneWhen: [{ kind: "check", command: "bun test" } as const, probe] };
+    delete (work as { runContract?: unknown }).runContract;
+    const h = harness(undefined, work);
+    h.runner.start();
+    const { id } = await h.runner.create({ title: "Check", recordId: work.id, dueAt: h.now + MINUTE, everyMs: MINUTE, code: CODE });
+    work.runContract = contract;
+    await h.advance(MINUTE);
+    expect(h.actions.get(id)!.metadata).toMatchObject({ offerLedger: { posts: [] }, runs: 0 });
+    work.metadata = { runState: { probeResults: { [runContractProbeKey(probe)]: { state: "failed", digest: "new" } } } };
+    await h.advance(MINUTE);
+    expect(h.posts).toHaveLength(1);
+  });
 
   test("enforces runContract operatorPostsPerDay without an explicit attentionBudget", async () => {
     const work = contractedWork();

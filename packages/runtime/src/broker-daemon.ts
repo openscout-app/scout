@@ -5468,9 +5468,11 @@ const trackerRunner = new TrackerRunner({
       return { ok: true, ...result };
     },
   },
-  wake: async ({ tracker, targetAgent, outcome, summary, url, postId, prompt }) => {
+  isAgent: id => Boolean(runtime.agent(id)),
+  wake: async ({ tracker, targetAgent, outcome, summary, url, postId, prompt, invocationId = `inv-${randomUUID()}` }) => {
     const metadata = (tracker.metadata ?? {}) as DurableCheckbackMetadata;
-    const invocationId = `inv-${randomUUID()}`;
+    // Accepted before a restart: its dispatch job already owns the run.
+    if (journal.getInvocation(invocationId)) return { invocationId };
     const result = await handleInvocationRequest({
       id: invocationId,
       origin: { source: "verified" },

@@ -8,7 +8,12 @@ import {
 /** Only the checkpoint, acceptance and tracker writers populate this ledger. */
 export type RunState = Partial<Pick<RunObservedState,
   "acceptedById" | "probeResults" | "turns" | "zeroDeltaTurns" | "retriesByDigest" | "writerLost" | "quotaNoRung"
->> & { handoff?: ScoutHandoff; handoffSeq?: number; lastSeenProbeDigest?: string; operatorPostTimestamps?: number[] };
+>> & { handoff?: ScoutHandoff; handoffSeq?: number; operatorPostTimestamps?: number[];
+  /** The observation that last started a turn, per probe. */
+  turnByProbe?: Record<string, { id: string; at: number }>;
+  /** The last ending the requester was told about. */
+  notified?: { text: string; at: number };
+};
 
 export function runStateOf(record: WorkItemRecord): RunState {
   return (record.metadata?.runState ?? {}) as RunState;
