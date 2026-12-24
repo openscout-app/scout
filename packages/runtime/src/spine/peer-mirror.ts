@@ -429,6 +429,30 @@ export class SpinePeerMirror {
     });
   }
 
+  /** Inspect only projection inputs; never copy mirrored bodies into the read model. */
+  *coordinationRows(): Generator<PeerMirrorRow> {
+    let key = ["", "", ""];
+    for (;;) {
+      const rows = this.db.query<MirrorRow>(`SELECT * FROM peer_mirror
+        WHERE (origin_node_id,coll,id) > (?1,?2,?3) AND deleted=0 AND coll IN ('conversation','work')
+        ORDER BY origin_node_id,coll,id LIMIT 128`).all(...key);
+      if (!rows.length) return;
+      for (const row of rows) yield toRow(row);
+      const last = rows.at(-1)!;
+      key = [last.origin_node_id, last.coll, last.id];
+    }
+  }
+
+  /** Invalidations need continuity and reset boundaries, not the rows themselves. */
+  coordinationWindow(after: number, through: number) {
+    return this.db.query<{ count: number; reset: number | null; origin: string | null }>(`
+      SELECT COUNT(*) AS count, MIN(CASE WHEN op='origin_reset' THEN mirror_seq END) AS reset,
+        (SELECT origin_node_id FROM peer_mirror_log WHERE mirror_seq > ?1 AND mirror_seq <= ?2
+         AND op='origin_reset' ORDER BY mirror_seq LIMIT 1) AS origin
+      FROM peer_mirror_log WHERE mirror_seq > ?1 AND mirror_seq <= ?2
+    `).get(after, through)!;
+  }
+
   mirrorHead(): number {
     return readMirrorHead(this.db);
   }

@@ -81,6 +81,7 @@ import {
 import {
   REPLY_POINTS_CAPABILITY,
   SCOUT_TASKS_CAPABILITY,
+  SCOUT_COORDINATION_CAPABILITY,
   VERCEL_BOARD_ADAPTER_ID,
   flightSessionTrace,
   isValidCrewKey,
@@ -427,6 +428,7 @@ import { BrokerControlStreamService } from "./broker-control-stream-service.js";
 import { json } from "./broker-http-helpers.js";
 import { targetSkills } from "./broker-skills.js";
 import { handleSpineNodeRequest } from "./spine/http.js";
+import { CoordinationReads } from "./coordination/http.js";
 import { CHANNEL_INVITE_COMMAND_KINDS, createBrokerHttpRouter, type BrokerHttpRouterDeps } from "./broker-http-router.js";
 import { createSpineDaemonBridge } from "./spine/daemon-bridge.js";
 import { SpinePeerMirror } from "./spine/peer-mirror.js";
@@ -1906,7 +1908,7 @@ const localNode: NodeDefinition = {
   webHost: localWebHost,
   ...(localIrohEntrypoint ? { meshEntrypoints: [localIrohEntrypoint] } : {}),
   tailnetName,
-  capabilities: [SCOUT_TASKS_CAPABILITY, SCOUT_COMPLETION_CAPABILITY, REPLY_POINTS_CAPABILITY, "broker", "mesh", "local_runtime", SCOUT_SESSION_INPUT_RECEIPTS_CAPABILITY, SCOUT_SESSION_SEARCH_CAPABILITY],
+  capabilities: [...(routeAliasDatabase ? [SCOUT_COORDINATION_CAPABILITY] : []), SCOUT_TASKS_CAPABILITY, SCOUT_COMPLETION_CAPABILITY, REPLY_POINTS_CAPABILITY, "broker", "mesh", "local_runtime", SCOUT_SESSION_INPUT_RECEIPTS_CAPABILITY, SCOUT_SESSION_SEARCH_CAPABILITY],
   registeredAt: Date.now(),
   lastSeenAt: Date.now(),
 };
@@ -6896,6 +6898,10 @@ const routeRequest = createBrokerHttpRouter({
   reportPermissionDesktop: (report) => operatorAttentionService.reportPermissionDesktop(report),
   permissionClassifier,
   permissionChains: { view: chainView, resolveAgent: resolveChainAgent, stop: stopPermissionChain },
+  coordination: routeAliasDatabase ? new CoordinationReads({
+    reader: spineBridge.kernel.reader, mirror: spinePeerMirror, db: routeAliasDatabase, store: durableStore,
+    peers: activeTrustedPeerNodeIds, approvals: () => a2aApprovalStore.pendingSnapshot(), operator: operatorActorId,
+  }) : undefined,
   decisionCards: decisionCardService,
   memoryRadar,
   deputyLedger,

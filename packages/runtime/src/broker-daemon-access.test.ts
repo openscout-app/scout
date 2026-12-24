@@ -14,6 +14,9 @@ test("scoped signed daemon roundtrip: no discovery leaks, no message wake, owned
   await broker.seedBasicConversation(h);
   const node = await broker.getJson<{ card: { keyId: string; capabilities: string[] } }>(h.baseUrl, "/v1/node");
   expect(node.card.capabilities).toContain("scout-access/1");
+  expect(node.card.capabilities).toContain("coordination-read/1");
+  const chats = await broker.getJson<{ items: { conversationId: string }[] }>(h.baseUrl, "/v1/coordination/chats");
+  expect(chats.items.map(c => c.conversationId)).toContain("channel.shared");
   const relayed = await fetch(h.baseUrl + "/v1/head", { headers: { "x-forwarded-for": "127.0.0.1", "x-openscout-local-admin": "wrong" } });
   expect(relayed.status).toBe(403);
   expect(await relayed.json()).toMatchObject({ error: "loopback_proxy_refused" });
@@ -65,7 +68,7 @@ test("scoped signed daemon roundtrip: no discovery leaks, no message wake, owned
   const result = await rpc({ operation: "result", requestId: "request-01" });
   expect(result.status).toBe(200); expect(result.body.output).toBe("Result from allowed work");
   expect((await rpc({ operation: "result", requestId: "unowned-01" })).status).toBe(404);
-  for (const path of ["/v1/head", "/v1/mesh/snapshot", "/v1/mesh/web-request", "/v1/mesh/sessions/wake", "/v1/guest/agents", "/trpc"]) {
+  for (const path of ["/v1/head", "/v1/coordination/chats", "/v1/coordination/stream", "/v1/mesh/snapshot", "/v1/mesh/web-request", "/v1/mesh/sessions/wake", "/v1/guest/agents", "/trpc"]) {
     const method = path.endsWith("web-request") || path.endsWith("wake") ? "POST" : "GET";
     const response = await fetch(h.baseUrl + path, { method, headers: signPeerRequest(f.device, { method, path, destinationKeyId: node.card.keyId }) });
     expect(response.status).toBe(403);

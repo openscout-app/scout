@@ -1,0 +1,759 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'none'; frame-src 'none'; base-uri 'none'; form-action 'none'" />
+<style>
+.card{--scout-divider:var(--c-line);--scout-count:var(--c-ink)}
+.card .c-row{border-top-color:var(--scout-divider)}
+.card .c-age{color:var(--scout-count);font-variant-numeric:tabular-nums}
+</style>
+<title>Scout Work</title>
+<style>
+:root{--c-bg:var(--color-background-primary, oklch(0.998 0.001 286));--c-ink:var(--color-text-primary, oklch(0.22 0.004 286));--c-muted:var(--color-text-secondary, oklch(0.475 0.0138 285.9));--c-faint:var(--color-text-tertiary, color-mix(in srgb, oklch(0.475 0.0138 285.9) 62%, oklch(0.975 0.002 286)));--c-line:var(--color-border-tertiary, color-mix(in srgb, oklch(0.82 0.008 286) 48%, transparent));--c-line2:var(--color-border-secondary, color-mix(in srgb, oklch(0.82 0.008 286) 85%, transparent));--c-inset:var(--color-background-secondary, color-mix(in srgb, oklch(0.22 0.004 286) 3.5%, oklch(0.998 0.001 286)));--c-ok:var(--color-text-success, oklch(0.54 0.13 155));--c-warn:var(--color-text-warning, oklch(0.72 0.15 85));--c-bad:var(--color-text-danger, oklch(0.62 0.19 25));color-scheme:light;
+--sans:var(--font-sans,"Geist",-apple-system,BlinkMacSystemFont,"Inter",system-ui,sans-serif);
+--mono:var(--font-mono,"Geist Mono",ui-monospace,"SF Mono",Menlo,monospace);
+--c-hover:color-mix(in srgb,var(--c-ink) 5%,transparent);
+--fs:13px;--rh:34px;--bh:30px;--br:var(--border-radius-md,8px)}
+:root[data-theme="dark"]{--c-bg:var(--color-background-primary, oklch(0.235 0.0039 286.1));--c-ink:var(--color-text-primary, oklch(0.96 0.0013 286.4));--c-muted:var(--color-text-secondary, oklch(0.79 0.0129 286.1));--c-faint:var(--color-text-tertiary, color-mix(in srgb, oklch(0.79 0.0129 286.1) 55%, oklch(0.14 0.0021 286.1)));--c-line:var(--color-border-tertiary, color-mix(in srgb, oklch(0.43 0.0119 285.8) 55%, transparent));--c-line2:var(--color-border-secondary, color-mix(in srgb, oklch(0.43 0.0119 285.8) 90%, transparent));--c-inset:var(--color-background-secondary, color-mix(in srgb, oklch(0.96 0.0013 286.4) 5%, oklch(0.235 0.0039 286.1)));--c-ok:var(--color-text-success, oklch(0.76 0.115 155));--c-warn:var(--color-text-warning, oklch(0.82 0.15 85));--c-bad:var(--color-text-danger, oklch(0.72 0.18 25));color-scheme:dark}
+*,*::before,*::after{box-sizing:border-box}
+html,body{margin:0;padding:0;background:transparent}
+html{scrollbar-width:none}
+html::-webkit-scrollbar{display:none}
+body{font:var(--fs)/1.45 var(--sans);font-feature-settings:"ss01","cv11";color:var(--c-ink);-webkit-font-smoothing:antialiased}
+[hidden]{display:none!important}
+.card{padding:2px 4px 6px;min-width:0}
+.c-hd{display:flex;align-items:center;gap:7px;min-height:24px;min-width:0}
+.scout-mark{width:14px;height:14px;flex:none;color:var(--c-ink)}
+.c-name{font-weight:500;white-space:nowrap}
+.c-scope{color:var(--c-muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
+.c-fresh{margin-left:auto;padding-left:8px;font:11px var(--mono);color:var(--c-faint);white-space:nowrap}
+.c-row{display:grid;grid-template-columns:12px minmax(0,1fr) auto;column-gap:9px;align-items:center;min-height:var(--rh);border-top:1px solid var(--c-line);padding:5px 4px;margin:0 -4px;border-radius:6px}
+.c-tall{align-items:start}
+.c-tall .c-dot{margin-top:calc((var(--fs) * 1.45 - 7px) / 2)}
+.c-pick{cursor:pointer}
+.c-pick:hover,.c-row.sel{background:var(--c-hover)}
+.c-dot{width:7px;height:7px;border-radius:50%;justify-self:center;background:var(--c-faint)}
+.c-dot.need{background:var(--c-warn)}
+.c-dot.work{background:var(--c-ok)}
+.c-dot.bad{background:var(--c-bad)}
+.c-dot.done{background:var(--c-muted)}
+.c-dot.off{background:transparent;box-shadow:inset 0 0 0 1.5px var(--c-faint)}
+.c-main{min-width:0}
+.c-t{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.c-m{color:var(--c-muted);font-size:calc(var(--fs) - 1px);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.c-ask{font:calc(var(--fs) - 1.5px)/1.45 var(--mono);background:var(--c-inset);border-radius:6px;padding:3px 7px;margin-top:3px;overflow-wrap:anywhere;white-space:pre-wrap}
+.c-age{font:11px var(--mono);color:var(--c-faint);white-space:nowrap;align-self:start;padding-top:2px}
+.c-ft{display:flex;align-items:center;gap:8px;margin-top:12px;flex-wrap:wrap}
+.c-note{font-size:11px;color:var(--c-faint);margin-right:auto;display:flex;gap:8px;align-items:center;flex-wrap:wrap;min-width:0}
+.c-acts{display:flex;gap:8px;margin-left:auto}
+.c-build{font:10.5px var(--mono);border:1px solid var(--c-line2);border-radius:4px;padding:0 4px;line-height:16px}
+.c-build.stale{border-color:var(--c-warn);color:var(--c-warn)}
+.c-btn{font:inherit;font-size:calc(var(--fs) - .5px);min-height:var(--bh);padding:0 12px;border-radius:var(--br);border:1px solid var(--c-line2);background:transparent;color:var(--c-ink);cursor:pointer;white-space:nowrap}
+.c-btn:hover:not([disabled]){background:var(--c-hover)}
+.c-btn.pri{background:var(--c-ink);color:var(--c-bg);border-color:transparent}
+.c-btn.pri:hover:not([disabled]){opacity:.88;background:var(--c-ink)}
+.c-btn[disabled]{opacity:.45;cursor:default}
+.c-btn:focus-visible,.c-pick:focus-visible,.c-tab:focus-visible{outline:2px solid var(--c-muted);outline-offset:1px}
+.c-tabs{display:flex;flex-wrap:wrap;gap:2px;margin:10px 0 2px;background:var(--c-inset);border-radius:var(--br);padding:2px;width:max-content;max-width:100%}
+.c-tab{font:inherit;font-size:12px;border:0;background:transparent;color:var(--c-muted);padding:3px 9px;border-radius:6px;cursor:pointer;white-space:nowrap}
+.c-tab[aria-pressed="true"]{background:var(--c-bg);color:var(--c-ink);box-shadow:0 0 0 1px var(--c-line2)}
+.c-tab b{font-weight:500;font-family:var(--mono);font-size:11px;margin-left:4px}
+.c-empty{color:var(--c-muted);padding:12px 0 4px;border-top:1px solid var(--c-line);margin-top:10px;overflow-wrap:anywhere}
+.c-empty b{color:var(--c-ink);font-weight:500;display:block;margin-bottom:2px}
+.c-cmd{font:calc(var(--fs) - 1px) var(--mono);background:var(--c-inset);border-radius:var(--br);padding:7px 10px;margin:8px 0 0;overflow-wrap:anywhere}
+.c-sel{user-select:all;-webkit-user-select:all}
+.c-link-fallback{font-size:12px;color:var(--c-muted);margin-top:8px;overflow-wrap:anywhere}
+.c-link-fallback .c-sel{font:11px var(--mono);color:var(--c-ink)}
+.c-skel{margin-top:6px}
+.c-skrow{display:grid;grid-template-columns:12px minmax(0,1fr) 36px;gap:9px;align-items:center;min-height:var(--rh);border-top:1px solid var(--c-line)}
+.c-sk{height:10px;border-radius:5px;background:var(--c-line2);opacity:.6}
+.c-sk.s{width:40%}.c-sk.m{width:68%}.c-sk.l{width:86%}
+.c-skdot{width:7px;height:7px;border-radius:50%}
+.c-skage{width:28px}
+@media (prefers-reduced-motion:no-preference){.c-sk{animation:c-pulse 1.6s ease-in-out infinite}@keyframes c-pulse{50%{opacity:.3}}}
+@media (pointer:coarse){:root{--rh:44px;--bh:44px}}
+</style>
+</head>
+<body>
+<div id="app"></div>
+<script type="module">// packages/cli/src/mcp/apps/host-bridge.ts
+var PROTOCOL_VERSION = "2026-01-26";
+var DEFAULT_REQUEST_TIMEOUT_MS = 60000;
+var METHOD_NOT_FOUND = -32601;
+
+class ProtocolError extends Error {
+  code;
+  data;
+  constructor(code, message, data) {
+    super(message);
+    this.name = "ProtocolError";
+    this.code = code;
+    this.data = data;
+  }
+}
+
+class BridgeError extends Error {
+  code;
+  constructor(code, message) {
+    super(message);
+    this.name = "SdkError";
+    this.code = code;
+  }
+}
+function isObject(value) {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+function normalizeResult(method, result) {
+  if (!isObject(result))
+    return result;
+  const next = { ...result };
+  delete next.resultType;
+  if (method === "tools/call" && next.content === undefined)
+    next.content = [];
+  return next;
+}
+function normalizeToolResult(params) {
+  const result = isObject(params) ? { ...params } : {};
+  if (result.content === undefined)
+    result.content = [];
+  return result;
+}
+
+class App {
+  appInfo;
+  appCapabilities;
+  options;
+  hostCapabilities;
+  hostInfo;
+  hostContext;
+  connected = false;
+  nextRequestId = 0;
+  pending = new Map;
+  listener = (event) => this.receive(event);
+  ontoolinput;
+  ontoolinputpartial;
+  ontoolresult;
+  ontoolcancelled;
+  onhostcontextchanged;
+  constructor(appInfo, appCapabilities = {}, options = { autoResize: true }) {
+    this.appInfo = appInfo;
+    this.appCapabilities = appCapabilities;
+    this.options = options;
+  }
+  getHostCapabilities() {
+    return this.hostCapabilities;
+  }
+  getHostVersion() {
+    return this.hostInfo;
+  }
+  getHostContext() {
+    return this.hostContext;
+  }
+  async connect() {
+    if (this.connected)
+      throw new Error("App is already connected. Call close() before connecting again.");
+    this.connected = true;
+    window.addEventListener("message", this.listener);
+    try {
+      const result = await this.request({
+        method: "ui/initialize",
+        params: {
+          appCapabilities: this.appCapabilities,
+          appInfo: this.appInfo,
+          protocolVersion: PROTOCOL_VERSION
+        }
+      });
+      if (result === undefined)
+        throw new Error(`Server sent invalid initialize result: ${result}`);
+      this.hostCapabilities = result.hostCapabilities;
+      this.hostInfo = result.hostInfo;
+      this.hostContext = result.hostContext;
+      this.notify("ui/notifications/initialized");
+      if (this.options.autoResize)
+        this.watchSize();
+    } catch (error) {
+      this.close();
+      throw error;
+    }
+  }
+  close() {
+    if (!this.connected)
+      return;
+    this.connected = false;
+    window.removeEventListener("message", this.listener);
+    for (const request of [...this.pending.values()]) {
+      request.reject(new BridgeError("CONNECTION_CLOSED", "Connection closed"));
+    }
+  }
+  callServerTool(params, options) {
+    if (typeof params === "string") {
+      throw new Error(`callServerTool() expects an object as its first argument, but received a string ("${params}"). Did you mean: callServerTool({ name: "${params}", arguments: { ... } })?`);
+    }
+    return this.request({ method: "tools/call", params }, undefined, { onprogress: () => {}, resetTimeoutOnProgress: true, ...options });
+  }
+  sendMessage(params, options) {
+    return this.request({ method: "ui/message", params }, undefined, options);
+  }
+  updateModelContext(params, options) {
+    return this.request({ method: "ui/update-model-context", params }, undefined, options);
+  }
+  openLink(params, options) {
+    return this.request({ method: "ui/open-link", params }, undefined, options);
+  }
+  sendSizeChanged(params) {
+    this.notify("ui/notifications/size-changed", params);
+    return Promise.resolve();
+  }
+  request(request, _resultSchema, options = {}) {
+    return new Promise((resolve, reject) => {
+      if (!this.connected) {
+        reject(new Error("Not connected"));
+        return;
+      }
+      const { signal } = options;
+      if (signal?.aborted) {
+        reject(new BridgeError("REQUEST_TIMEOUT", String(signal.reason)));
+        return;
+      }
+      const id = this.nextRequestId++;
+      let params = request.params;
+      if (options.onprogress) {
+        params = { ...params, _meta: { ...params?._meta, progressToken: id } };
+      }
+      const timeout = options.timeout ?? DEFAULT_REQUEST_TIMEOUT_MS;
+      const onAbort = () => entry.cancel(new BridgeError("REQUEST_TIMEOUT", String(signal?.reason)));
+      const settle = () => {
+        this.pending.delete(id);
+        clearTimeout(entry.timer);
+        signal?.removeEventListener("abort", onAbort);
+      };
+      const entry = {
+        method: request.method,
+        resolve: (result) => {
+          settle();
+          resolve(result);
+        },
+        reject: (error) => {
+          settle();
+          reject(error);
+        },
+        cancel: (error) => {
+          if (!this.pending.has(id))
+            return;
+          settle();
+          this.post({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: id, reason: String(error) } });
+          reject(error);
+        },
+        timeout,
+        timer: setTimeout(() => entry.cancel(new BridgeError("REQUEST_TIMEOUT", "Request timed out")), timeout),
+        resetTimeoutOnProgress: options.resetTimeoutOnProgress ?? false,
+        onprogress: options.onprogress
+      };
+      this.pending.set(id, entry);
+      signal?.addEventListener("abort", onAbort, { once: true });
+      this.post({ jsonrpc: "2.0", id, method: request.method, ...params !== undefined && { params } });
+    });
+  }
+  notify(method, params) {
+    if (!this.connected)
+      throw new BridgeError("NOT_CONNECTED", "Not connected");
+    this.post({ jsonrpc: "2.0", method, ...params !== undefined && { params } });
+  }
+  post(message) {
+    window.parent.postMessage(message, "*");
+  }
+  receive(event) {
+    if (event.source !== window.parent)
+      return;
+    const message = event.data;
+    if (!isObject(message) || message.jsonrpc !== "2.0")
+      return;
+    const id = message.id;
+    const hasId = typeof id === "string" || typeof id === "number";
+    if (hasId && (("result" in message) || ("error" in message))) {
+      this.receiveResponse(message);
+    } else if (typeof message.method === "string" && hasId) {
+      this.receiveRequest(id, message.method, message.params);
+    } else if (typeof message.method === "string" && !("id" in message)) {
+      this.receiveNotification(message.method, message.params);
+    } else {
+      console.error("Failed to parse message", message);
+    }
+  }
+  receiveResponse(message) {
+    const id = Number(message.id);
+    const request = this.pending.get(id);
+    if (!request) {
+      console.error(`Received a response for an unknown message ID: ${JSON.stringify(message)}`);
+      return;
+    }
+    if ("result" in message) {
+      request.resolve(normalizeResult(request.method, message.result));
+      return;
+    }
+    const error = isObject(message.error) ? message.error : {};
+    request.reject(new ProtocolError(typeof error.code === "number" ? error.code : 0, typeof error.message === "string" ? error.message : "Unknown error", error.data));
+  }
+  receiveRequest(id, method, _params) {
+    if (method === "ping") {
+      this.post({ jsonrpc: "2.0", id, result: {} });
+      return;
+    }
+    this.post({ jsonrpc: "2.0", id, error: { code: METHOD_NOT_FOUND, message: "Method not found" } });
+  }
+  receiveNotification(method, params) {
+    if (method === "notifications/progress") {
+      this.receiveProgress(params);
+      return;
+    }
+    queueMicrotask(() => {
+      try {
+        this.dispatch(method, params);
+      } catch (error) {
+        console.error(`Uncaught error in notification handler: ${error}`);
+      }
+    });
+  }
+  dispatch(method, params) {
+    switch (method) {
+      case "ui/notifications/tool-input":
+        this.ontoolinput?.(params ?? {});
+        return;
+      case "ui/notifications/tool-input-partial":
+        this.ontoolinputpartial?.(params ?? {});
+        return;
+      case "ui/notifications/tool-result":
+        this.ontoolresult?.(normalizeToolResult(params));
+        return;
+      case "ui/notifications/tool-cancelled":
+        this.ontoolcancelled?.(params ?? {});
+        return;
+      case "ui/notifications/host-context-changed": {
+        const changed = isObject(params) ? params : {};
+        this.hostContext = { ...this.hostContext, ...changed };
+        this.onhostcontextchanged?.(changed);
+        return;
+      }
+      default:
+        return;
+    }
+  }
+  receiveProgress(params) {
+    if (!isObject(params))
+      return;
+    const { progressToken, ...progress } = params;
+    const id = Number(progressToken);
+    const request = this.pending.get(id);
+    if (!request?.onprogress) {
+      console.error(`Received a progress notification for an unknown token: ${JSON.stringify(params)}`);
+      return;
+    }
+    if (request.resetTimeoutOnProgress) {
+      clearTimeout(request.timer);
+      request.timer = setTimeout(() => request.cancel(new BridgeError("REQUEST_TIMEOUT", "Request timed out")), request.timeout);
+    }
+    request.onprogress(progress);
+  }
+  watchSize() {
+    let scheduled = false;
+    let lastWidth = 0;
+    let lastHeight = 0;
+    const measure = () => {
+      if (scheduled)
+        return;
+      scheduled = true;
+      requestAnimationFrame(() => {
+        scheduled = false;
+        const root = document.documentElement;
+        const previousHeight = root.style.height;
+        root.style.height = "max-content";
+        const height = Math.ceil(root.getBoundingClientRect().height);
+        root.style.height = previousHeight;
+        const width = Math.ceil(window.innerWidth);
+        if (width !== lastWidth || height !== lastHeight) {
+          lastWidth = width;
+          lastHeight = height;
+          this.sendSizeChanged({ width, height });
+        }
+      });
+    };
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(document.documentElement);
+    observer.observe(document.body);
+  }
+}
+function applyDocumentTheme(theme) {
+  const root = document.documentElement;
+  root.setAttribute("data-theme", theme);
+  root.style.colorScheme = theme;
+}
+function applyHostStyleVariables(variables, root = document.documentElement) {
+  for (const [name, value] of Object.entries(variables)) {
+    if (value !== undefined)
+      root.style.setProperty(name, value);
+  }
+}
+
+// packages/cli/src/mcp/apps/ui-kit.ts
+function esc(text) {
+  return String(text ?? "").replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;");
+}
+function scoutMark() {
+  return `<svg class="scout-mark" viewBox="0 0 18 18" fill="none" aria-hidden="true"><path d="M9 1 16 5v8l-7 4-7-4V5Z" stroke="currentColor" stroke-width="1.65" stroke-linejoin="round"/><path d="M9 4.43 13 6.71v4.58L9 13.57 5 11.29V6.71Z" fill="currentColor"/></svg>`;
+}
+
+// packages/cli/src/mcp/apps/work-link.ts
+async function openWorkLink(app, url) {
+  const caps = app.getHostCapabilities();
+  const local = ["127.0.0.1", "localhost", "[::1]"].includes(url.hostname);
+  const workId = /^\/work\/([a-zA-Z0-9_-][a-zA-Z0-9_.-]*)$/.exec(url.pathname)?.[1];
+  const openAIHost = /codex|chatgpt|openai/i.test(app.getHostVersion()?.name ?? "") || "openai" in globalThis;
+  const preferLocal = local && (openAIHost || !caps?.openLinks);
+  if (preferLocal && workId && !url.search && !url.hash && caps?.serverTools) {
+    try {
+      const result = await app.callServerTool({
+        name: "scout_work_open",
+        arguments: { workId, origin: url.origin }
+      });
+      const receipt = result.structuredContent;
+      if (!result.isError && receipt?.opened === true)
+        return "opened";
+    } catch {}
+  }
+  if (!caps?.openLinks)
+    return "failed";
+  try {
+    const result = await app.openLink({ url: url.href });
+    if (result.isError)
+      return "failed";
+    return preferLocal ? "unconfirmed" : "opened";
+  } catch {
+    return "failed";
+  }
+}
+
+// packages/cli/src/mcp/apps/card.ts
+var ACTION_CAP = 2;
+var BUILD_META_KEY = "openscout/build";
+var WEB_META_KEY = "openscout/web";
+function header(name, scope, fresh) {
+  return `<header class="c-hd">${scoutMark()}<span class="c-name">${esc(name)}</span>${scope ? `<span class="c-scope">· ${esc(scope)}</span>` : ""}${fresh ? `<span class="c-fresh">${esc(fresh)}</span>` : ""}</header>`;
+}
+function rows(list, selected = null) {
+  return list.map((row) => {
+    const meta = (row.meta ?? []).filter((part) => typeof part === "string" && part.trim() !== "");
+    const selectable = typeof row.key === "string" && row.key !== "";
+    const attrs = selectable ? ` data-key="${esc(row.key)}" tabindex="0" role="button" aria-pressed="${row.key === selected}"` : "";
+    return `<div class="c-row${row.detail ? " c-tall" : ""}${selectable ? " c-pick" : ""}${selectable && row.key === selected ? " sel" : ""}"${attrs}>` + `<span class="c-dot${row.tone ? ` ${row.tone}` : ""}"></span>` + `<div class="c-main"><div class="c-t">${esc(row.title)}</div>` + (meta.length ? `<div class="c-m">${meta.map(esc).join(" · ")}</div>` : "") + (row.detail ? `<div class="c-ask">${esc(row.detail)}</div>` : "") + `</div><span class="c-age">${esc(row.age ?? "")}</span></div>`;
+  }).join("");
+}
+function empty(title, detail) {
+  return `<div class="c-empty"><b>${esc(title)}</b>${detail ? esc(detail) : ""}</div>`;
+}
+function skeleton(count = 3) {
+  let out = "";
+  for (let i = 0;i < count; i += 1) {
+    out += `<div class="c-skrow"><span class="c-sk c-skdot"></span><span class="c-sk ${["l", "m", "s"][i % 3]}"></span><span class="c-sk c-skage"></span></div>`;
+  }
+  return `<div class="c-skel" aria-busy="true" aria-label="Loading">${out}</div>`;
+}
+function resultText(result, max = 400) {
+  const text = result?.content?.find((block) => block?.type === "text")?.text;
+  return typeof text === "string" ? text.trim().slice(0, max) : "";
+}
+function readBuild(result) {
+  const raw = result?._meta?.[BUILD_META_KEY];
+  if (!raw || raw.channel !== "live" && raw.channel !== "dev" || typeof raw.version !== "string")
+    return null;
+  const diskVersion = typeof raw.diskVersion === "string" && raw.diskVersion.trim() ? raw.diskVersion.trim().slice(0, 40) : undefined;
+  const stale = raw.stale === true && Boolean(diskVersion && diskVersion !== raw.version);
+  return {
+    channel: raw.channel,
+    version: raw.version.slice(0, 40),
+    ...stale ? { diskVersion, stale: true } : {}
+  };
+}
+function readWeb(result) {
+  const raw = result?._meta?.[WEB_META_KEY];
+  if (typeof raw !== "string")
+    return null;
+  try {
+    const url = new URL(raw);
+    return url.protocol === "http:" || url.protocol === "https:" ? url.origin : null;
+  } catch {
+    return null;
+  }
+}
+var INSTALL_COMMANDS = "bun add -g @openscout/scout && scout setup";
+
+class Card {
+  name;
+  draw;
+  app;
+  selected = null;
+  build = null;
+  web = null;
+  displayMode = "inline";
+  root;
+  actions = new Map;
+  linkFallback = null;
+  hostTheme = false;
+  onSelect = null;
+  constructor(name, draw) {
+    this.name = name;
+    this.draw = draw;
+    this.app = new App({ name: `Scout ${name}`, version: "1.0.0" }, {});
+    this.root = document.getElementById("app") ?? document.body;
+    this.root.addEventListener("click", (event) => this.click(event));
+    this.root.addEventListener("keydown", (event) => this.key(event));
+  }
+  start(handlers) {
+    this.app.ontoolinput = (input) => handlers.input?.(input);
+    this.app.ontoolresult = (result) => {
+      this.build = readBuild(result) ?? this.build;
+      this.web = readWeb(result) ?? this.web;
+      handlers.result?.(result);
+    };
+    this.app.onhostcontextchanged = (context) => this.applyContext(context);
+    const scheme = window.matchMedia?.("(prefers-color-scheme: dark)");
+    const follow = () => {
+      if (!this.hostTheme)
+        applyDocumentTheme(scheme?.matches ? "dark" : "light");
+    };
+    follow();
+    scheme?.addEventListener?.("change", follow);
+    this.render();
+    this.app.connect().then(() => {
+      const context = this.app.getHostContext();
+      if (context)
+        this.applyContext(context);
+      this.render();
+    }).catch(() => this.render());
+  }
+  applyContext(context) {
+    if (context.theme) {
+      this.hostTheme = true;
+      applyDocumentTheme(context.theme);
+    }
+    if (context.styles?.variables)
+      applyHostStyleVariables(context.styles.variables);
+    if (context.displayMode && context.displayMode !== this.displayMode) {
+      this.displayMode = context.displayMode;
+      this.render();
+    }
+  }
+  render() {
+    this.actions.clear();
+    this.root.innerHTML = `<div class="card">${this.draw(this)}</div>`;
+  }
+  can(capability) {
+    const caps = this.app.getHostCapabilities();
+    if (capability === "links")
+      return Boolean(caps?.openLinks);
+    if (capability === "tools")
+      return Boolean(caps?.serverTools);
+    return Boolean(caps?.message);
+  }
+  footer(note, actions) {
+    const shown = actions.filter((action) => Boolean(action)).slice(0, ACTION_CAP);
+    for (const action of shown)
+      this.actions.set(action.id, action);
+    const buildLabelText = this.build ? this.build.stale && this.build.diskVersion ? `${this.build.channel} · ${this.build.version} → ${this.build.diskVersion}` : `${this.build.channel} · ${this.build.version}` : "";
+    const buildTitle = this.build?.stale && this.build.diskVersion ? `Scout MCP server is on ${this.build.version}; ${this.build.diskVersion} is installed on disk` : "Scout build";
+    const label = this.build ? `<span class="c-build${this.build.stale ? " stale" : ""}" title="${esc(buildTitle)}">${esc(buildLabelText)}</span>` : "";
+    const buttons = shown.map((action) => {
+      const off = action.disabled || action.needsSelection && !this.selected;
+      return `<button type="button" class="c-btn${action.primary ? " pri" : ""}" data-act="${esc(action.id)}"${off ? " disabled" : ""}>${esc(action.label)}</button>`;
+    }).join("");
+    const fallback = this.linkFallback ? `<div class="c-link-fallback">Open this link in a browser: <span class="c-sel">${esc(this.linkFallback)}</span></div>` : "";
+    return `<footer class="c-ft"><span class="c-note">${note ? `<span>${esc(note)}</span>` : ""}${label}</span>${buttons ? `<span class="c-acts">${buttons}</span>` : ""}</footer>${fallback}`;
+  }
+  noRuntime(what) {
+    return header(this.name, "this machine") + `<div class="c-empty"><b>Scout isn't running on this machine.</b>${esc(what)} needs the Scout runtime. Install it once, then start it:</div>` + `<div class="c-cmd c-sel">${esc(INSTALL_COMMANDS)}</div>` + this.footer(null, [
+      { id: "copy-install", label: "Copy commands", run: () => this.copy(INSTALL_COMMANDS) },
+      { id: "setup", label: "Set up Scout", primary: true, run: () => this.say("Help me set up Scout on this machine.") }
+    ]);
+  }
+  page(path) {
+    return this.web ? `${this.web}${path.startsWith("/") ? path : `/${path}`}` : null;
+  }
+  linkable(url) {
+    return typeof url === "string" && url !== "";
+  }
+  async open(url) {
+    if (!url)
+      return;
+    const href = typeof url === "string" ? url : url.href;
+    let parsed = null;
+    try {
+      parsed = new URL(href);
+    } catch {
+      parsed = null;
+    }
+    if (parsed && /^\/work\/[^/]+$/u.test(parsed.pathname)) {
+      if (await openWorkLink(this.app, parsed) === "opened")
+        return;
+    } else if (this.can("links")) {
+      try {
+        const result = await this.app.openLink({ url: href });
+        if (!result?.isError)
+          return;
+      } catch {}
+    }
+    this.linkFallback = href;
+    this.render();
+  }
+  async say(text) {
+    if (!this.can("message"))
+      return false;
+    try {
+      const result = await this.app.sendMessage({ role: "user", content: [{ type: "text", text }] });
+      return !result?.isError;
+    } catch {
+      return false;
+    }
+  }
+  async call(params) {
+    return this.app.callServerTool(params);
+  }
+  async copy(text) {
+    try {
+      await navigator.clipboard.writeText(text);
+    } catch {}
+  }
+  select(key) {
+    this.selected = key;
+    this.onSelect?.(key);
+    this.render();
+  }
+  click(event) {
+    const target = event.target;
+    const button = target?.closest("[data-act]");
+    if (button) {
+      const action = this.actions.get(button.dataset.act ?? "");
+      if (action && !button.disabled)
+        action.run();
+      return;
+    }
+    const row = target?.closest("[data-key]");
+    if (row)
+      this.select(row.dataset.key === this.selected ? null : row.dataset.key ?? null);
+  }
+  key(event) {
+    if (event.key !== "Enter" && event.key !== " ")
+      return;
+    const row = event.target?.closest("[data-key]");
+    if (!row)
+      return;
+    event.preventDefault();
+    this.select(row.dataset.key === this.selected ? null : row.dataset.key ?? null);
+    this.root.querySelector(`[data-key="${CSS.escape(row.dataset.key ?? "")}"]`)?.focus();
+  }
+}
+
+// packages/cli/src/mcp/apps/work-client.ts
+var groups = ["yours", "working", "blocked", "done"];
+var lenses = ["list", "map", "flights"];
+var labels = { yours: "Yours", working: "Working", blocked: "Blocked", done: "Done" };
+var tones = { yours: "need", working: "work", blocked: "bad", done: "done" };
+function pane(page) {
+  if (page.lens === "flights")
+    return page.items.map((f) => ({
+      title: f.flightId,
+      meta: [f.state, f.reach, f.executionMode],
+      age: "Run " + f.generation,
+      detail: f.hops.map((h) => (h.submission ?? h.status) + " · " + h.attempts + " attempts").join(" → ")
+    }));
+  const names = new Map(page.lens === "map" ? page.items.map((n) => [n.item.ref, n.item.title]) : []);
+  return page.items.map((node) => {
+    const item = "item" in node ? node.item : node;
+    const links = "edges" in node && node.edges.map((e) => {
+      const kind = e.kind === "parent" ? "Part of" : e.kind === "feedsBackTo" ? "Feedback to" : "Needs";
+      return kind + " " + (names.get(e.target) ?? "another page") + (e.loop ? " (loop)" : "");
+    }).join(" · ");
+    return {
+      title: item.title,
+      tone: tones[item.group],
+      age: labels[item.group],
+      meta: [item.state ?? item.sourceState, item.ownerId, item.rollup && item.rollup.childCount + " children"],
+      detail: links || item.waitingOn?.label
+    };
+  });
+}
+function mountWorkView() {
+  let query;
+  let page;
+  let fallback = "";
+  let busy = false;
+  let generation = 0;
+  const card = new Card("Work", () => {
+    if (!page)
+      return fallback ? empty(fallback) + card.footer(null, [
+        query && card.can("tools") && { id: "retry", label: "Retry", disabled: busy, run: () => refresh() }
+      ]) : skeleton(4);
+    if (page.surface === "digest")
+      return `<div class="c-note">${esc(fallback)}</div>`;
+    const tools = card.can("tools");
+    const inline = page.surface === "inline";
+    const tabs = !inline && tools ? '<div class="c-tabs" role="group" aria-label="Work lens">' + lenses.map((l) => `<button class="c-tab" data-lens="${l}" aria-pressed="${l === page.lens}">${l[0].toUpperCase() + l.slice(1)}</button>`).join("") + "</div>" : "";
+    const entries = inline ? groups.map((g) => ({ title: labels[g], tone: tones[g], age: String(page.counts[g]) })) : pane(page);
+    const next = page.next;
+    return header("Work", page.partial ? "Partial" : null) + tabs + (entries.length ? rows(entries) : empty("No matching work.")) + card.footer(busy ? "Loading…" : inline ? null : fallback, [
+      tools && { id: "refresh", label: "Refresh", disabled: busy, run: () => refresh() },
+      tools && inline ? { id: "pane", label: "List", disabled: busy, run: () => refresh("list") } : tools && next ? { id: "next", label: "Next", disabled: busy, run: () => refresh(undefined, next) } : null
+    ]);
+  });
+  function receive(result) {
+    generation++;
+    busy = false;
+    const data = result.structuredContent;
+    page = !result.isError && data?.schema === "scout.work/v1" ? data : undefined;
+    fallback = resultText(result, 240) || "Work is unavailable.";
+    card.render();
+  }
+  async function refresh(lens, before) {
+    if (!query || busy || !card.can("tools"))
+      return;
+    const ticket = ++generation;
+    busy = true;
+    card.render();
+    const args = {
+      ...query,
+      surface: lens ? "pane" : page?.surface ?? query.surface,
+      lens: lens ?? page?.lens ?? query.lens,
+      before
+    };
+    try {
+      const result = await card.call({ name: "scout_work_snapshot", arguments: args });
+      if (generation === ticket)
+        receive(result);
+    } catch {
+      if (generation === ticket)
+        receive({ isError: true, content: [] });
+    }
+  }
+  document.addEventListener("click", (event) => {
+    const lens = event.target.closest("[data-lens]")?.dataset.lens;
+    if (lens && lenses.some((l) => l === lens))
+      refresh(lens);
+  });
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden && page)
+      refresh();
+  });
+  card.start({
+    input: ({ arguments: args }) => {
+      generation++;
+      busy = false;
+      query = args?.schema === "scout.work/v1" ? args : undefined;
+    },
+    result: receive
+  });
+}
+mountWorkView();
+</script>
+</body>
+</html>

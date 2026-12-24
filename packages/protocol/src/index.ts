@@ -22,6 +22,7 @@ export * from "./channel-invites.js";
 export * from "./channel-membership.js";
 export * from "./channel-reception.js";
 export * from "./collaboration.js";
+export * from "./coordination.js";
 export * from "./work-lifecycle.js";
 export * from "./work-plan.js";
 export * from "./work-topology.js";

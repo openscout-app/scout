@@ -1,7 +1,7 @@
 #!/usr/bin/env bun
 /**
  * Bundles the Scout MCP App cards (`flight-tail`, `artifacts`, `show-preview`,
- * `radar`, `rooms`, `viewport`, `decision`, `board`) into self-contained
+ * `radar`, `rooms`, `viewport`, `decision`, `board`, `work`) into self-contained
  * single-file HTML pages in `html/*.html` for the `ui://scout/*` resources
  * (loaded lazily on `resources/read`). Every page shares the card frame
  * (`card.ts`) and the card stylesheet (`card-css.ts`).
@@ -34,13 +34,20 @@ async function bundleScript(entry: string): Promise<string> {
 }
 
 /** A card page: the card stylesheet, pruned to what the client uses, and one bundled client. */
-function wrapCard(title: string, scriptCode: string): string {
+function wrapCard(title: string, scriptCode: string, work = false): string {
+  const constraints = work ? `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'none'; frame-src 'none'; base-uri 'none'; form-action 'none'" />
+<style>
+.card{--scout-divider:var(--c-line);--scout-count:var(--c-ink)}
+.card .c-row{border-top-color:var(--scout-divider)}
+.card .c-age{color:var(--scout-count);font-variant-numeric:tabular-nums}
+</style>
+` : "";
   return `<!doctype html>
 <html lang="en">
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>${title}</title>
+${constraints}<title>${title}</title>
 <style>${pruneCss(cardCss(), scriptCode)}</style>
 </head>
 <body>
@@ -58,6 +65,7 @@ const pages = [
   ["rooms.html", "Scout Messages", "rooms-client.ts"],
   ["viewport.html", "Scout Computer", "viewport-client.ts"],
   ["decision.html", "Scout Decision", "decision-client.ts"],
+  ["work.html", "Scout Work", "work-client.ts"],
   ["board.html", "Scout Board", "board-client.ts"],
 ] as const;
 
@@ -67,7 +75,7 @@ mkdirSync(htmlDir, { recursive: true });
 const manifest: Record<string, string> = {};
 const sizes: string[] = [];
 for (const [fileName, title, entry] of pages) {
-  const html = wrapCard(title, await bundleScript(entry));
+  const html = wrapCard(title, await bundleScript(entry), fileName === "work.html");
   writeFileSync(resolve(htmlDir, fileName), html, "utf8");
   manifest[fileName] = createHash("sha256").update(html, "utf8").digest("hex");
   sizes.push(`${fileName}=${Buffer.byteLength(html)}B`);

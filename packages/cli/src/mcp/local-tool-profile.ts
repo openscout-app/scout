@@ -99,7 +99,7 @@ export const LOCAL_MCP_TOOL_GROUPS = {
   terminals: ["herdr_workspaces", "rex_start_agent", "rex_status", "session_send"],
   git: ["worktree_changes", "diff_read"],
   memory: ["memory_radar", "memory_search", "memory_get", "memory_put", "memory_supersede", "memory_forget"],
-  work: ["skill_list", "skill_run", "flight_cancel", "label_brief", "label_feed", "label_cancel", "work_update", "work_retry", "work_move",
+  work: ["skill_list", "skill_run", "flight_cancel", "work_read", "label_brief", "label_feed", "label_cancel", "work_update", "work_retry", "work_move",
     "work_review", "work_lifecycle", "derived_read", "derived_write", "derived_pending"],
   // Scout's own board: what `/board` opens in the generated plugins.
   tasks: ["board_read", "board_plan", "task_claim", "task_checkpoint", "task_renew", "task_release"],
@@ -124,6 +124,7 @@ export const LOCAL_MCP_TOOL_GROUPS = {
 const LOCAL_MCP_GROUP_APP_BACKING_TOOLS: Partial<
   Record<keyof typeof LOCAL_MCP_TOOL_GROUPS, readonly string[]>
 > = {
+  work: ["scout_work_snapshot"],
   tasks: ["scout_board_snapshot"],
 };
 

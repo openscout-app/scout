@@ -1,3 +1,5 @@
+import { snapshotQuery, workQuery, workResult } from "./work-read.ts";
+import type { CoordinationWorkPage, WorkQuery } from "@openscout/protocol";
 import { createHash } from "node:crypto";
 import { brotliDecompressSync, gunzipSync } from "node:zlib";
 import { closeSync, constants, fstatSync, openSync, readSync, realpathSync } from "node:fs";
@@ -147,6 +149,7 @@ export const SCOUT_RADAR_APP_URI = "ui://scout/radar.html";
 export const SCOUT_ROOMS_APP_URI = "ui://scout/rooms.html";
 export const SCOUT_VIEWPORT_APP_URI = "ui://scout/viewport.html";
 export const SCOUT_DECISION_APP_URI = "ui://scout/decision.html";
+export const SCOUT_WORK_APP_URI = "ui://scout/work.html";
 export const SCOUT_BOARD_APP_URI = "ui://scout/board.html";
 
 export const DEFAULT_SCOUT_MCP_APP_FRAME_DOMAINS = [
@@ -399,6 +402,7 @@ export interface ScoutMcpAppsDependencies {
   getFlight: (flightId: string) => Promise<ScoutMcpAppFlightSummary | null>;
   readFlightTail: (input: { sessionId?: string | null; flightId: string; nodeId?: string; limit: number }) => Promise<ScoutMcpAppTailEvent[]>;
   openWork?: (workId: string, origin: string) => Promise<boolean>;
+  readCoordinationWork?: (input: WorkQuery) => Promise<CoordinationWorkPage>;
   readWorkSnapshot?: (input: {
     workId?: string | null;
     flightId?: string | null;
@@ -1236,6 +1240,21 @@ export function registerScoutMcpApps(
     }),
   );
 
+  if (!deps.codex) {
+    const meta = { ui: { prefersBorder: false, csp: { frameDomains: [], connectDomains: [], resourceDomains: [] } } };
+    server.registerResource("scout-work-app", SCOUT_WORK_APP_URI, {
+      title: "Scout Work", description: "Read work, dependencies and flights.",
+      mimeType: SCOUT_MCP_APP_MIME_TYPE, _meta: meta,
+    }, async () => ({ contents: [{ uri: SCOUT_WORK_APP_URI, mimeType: SCOUT_MCP_APP_MIME_TYPE,
+      text: await readScoutMcpAppHtml("work.html"), _meta: meta }] }));
+    if (deps.readCoordinationWork) server.registerTool("work_read", {
+      title: "Read Scout Work", description: "Read a work list, dependency map or flights with filtered counts.",
+      inputSchema: workQuery,
+      annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false, openWorldHint: false },
+      _meta: { ui: { resourceUri: SCOUT_WORK_APP_URI } },
+    }, input => workResult(input, deps.readCoordinationWork));
+  }
+
   // 2. App-only polling tool for live inline flight tails (zero LLM token cost)
   server.registerTool(
     "scout_flight_tail",
@@ -1322,12 +1341,7 @@ export function registerScoutMcpApps(
       title: "Scout Work Snapshot (App)",
       description:
         "App-only Work-centric snapshot with broker-computed swarm topology, member runs, artifacts/evidence, and live tail for Scout MCP Apps.",
-      inputSchema: z.object({
-        workId: z.string().trim().min(1).max(200).optional(),
-        flightId: z.string().trim().min(1).max(200).optional(),
-        selectedFlightId: z.string().trim().min(1).max(200).optional(),
-        limit: z.number().int().min(1).max(60).optional(),
-      }),
+      inputSchema: snapshotQuery,
       annotations: {
         readOnlyHint: true,
         idempotentHint: true,
@@ -1336,7 +1350,9 @@ export function registerScoutMcpApps(
       },
       _meta: SCOUT_APP_ONLY_TOOL_META,
     },
-    async ({ workId, flightId, selectedFlightId, limit }) => {
+    async input => {
+      if (input.schema) return workResult(workQuery.parse(input), deps.readCoordinationWork);
+      const { workId, flightId, selectedFlightId, limit } = input;
       if (deps.readWorkSnapshot) {
         const snapshot = await deps.readWorkSnapshot({
           workId: workId ?? null,
