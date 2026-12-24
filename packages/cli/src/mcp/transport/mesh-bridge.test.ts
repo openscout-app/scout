@@ -5,6 +5,7 @@ import { join } from "node:path";
 
 import {
   MeshRelayServerTransport,
+  classifyTerminalCliBridgeClose,
   shouldUseModernMcpRoute,
   startScoutMeshMcpBridge,
   meshBridgeTokenFilePath,
@@ -377,4 +378,52 @@ test("bridge limits in-flight reads, drops duplicates and rejects oversized stre
     }
     expect(reads).toBe(7);
   } finally { release(); await bridge.close(); relay.stop(true); }
+});
+
+test("CLI bridge treats 4006 as an expired credential and 4003 as a revoked one", () => {
+  const expired = classifyTerminalCliBridgeClose(4006, "Credential expired");
+  const revoked = classifyTerminalCliBridgeClose(4003, "Credential revoked");
+  expect(expired?.status).toBe("credential_expired");
+  expect(expired?.message).toContain("stopping reconnect");
+  expect(expired?.message).toContain("Renew it with `scout mesh bridge connect`");
+  expect(revoked?.status).toBe("credential_revoked");
+  expect(revoked?.message).toContain("Re-link this host with `scout mesh bridge connect`");
+  expect(classifyTerminalCliBridgeClose(1006, "")).toBeNull();
+});
+
+test("CLI bridge stops on 4006, reports credential_expired once and does not reconnect", async () => {
+  const sockets: Array<{ listeners: Map<string, (event: unknown) => void> }> = [];
+  class FakeSocket {
+    static OPEN = 1;
+    readyState = 1;
+    listeners = new Map<string, (event: unknown) => void>();
+    constructor() { sockets.push(this); }
+    addEventListener(name: string, listener: (event: unknown) => void) { this.listeners.set(name, listener); }
+    send() {}
+    close() {}
+  }
+  const realSocket = globalThis.WebSocket;
+  const realFetch = globalThis.fetch;
+  globalThis.WebSocket = FakeSocket as unknown as typeof WebSocket;
+  // The mailbox watcher and any probe stay off the network.
+  globalThis.fetch = (async () => new Response("unavailable", { status: 503 })) as unknown as typeof fetch;
+  const lines: string[] = [];
+  const closes: Array<{ status: string; code: number }> = [];
+  try {
+    const handle = await startScoutMeshMcpBridge({
+      relayUrl: "https://relay.invalid", token: "fixture-secret", senderId: "fixture", currentDirectory: tmpdir(),
+      toolNames: [], env: { OPENSCOUT_BROKER_URL: "http://127.0.0.1:9" }, log: (line) => lines.push(line),
+      onTerminalClose: (info) => closes.push({ status: info.status, code: info.code }),
+    });
+    sockets[0]!.listeners.get("close")!({ code: 4006, reason: "Credential expired" });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(closes).toEqual([{ status: "credential_expired", code: 4006 }]);
+    expect(lines.filter((line) => line.includes("credential_expired (4006)"))).toHaveLength(1);
+    expect(lines.some((line) => line.includes("reconnecting"))).toBe(false);
+    expect(sockets).toHaveLength(1);
+    await handle.close();
+  } finally {
+    globalThis.WebSocket = realSocket;
+    globalThis.fetch = realFetch;
+  }
 });

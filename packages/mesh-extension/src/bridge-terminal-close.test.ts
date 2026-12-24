@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import {
+  BRIDGE_CLOSE_CREDENTIAL_EXPIRED,
   BRIDGE_CLOSE_CREDENTIAL_REVOKED,
   BRIDGE_CLOSE_REPLACED,
   classifyTerminalBridgeClose,
@@ -19,6 +20,13 @@ describe("classifyTerminalBridgeClose (G2)", () => {
 
     const http401 = classifyTerminalBridgeClose(1006, "", "Unexpected server response: 401");
     expect(http401?.status).toBe("credential_revoked");
+  });
+
+  test("treats 4006 expired as terminal and distinct from 4003, with the renewal step", () => {
+    const expired = classifyTerminalBridgeClose(BRIDGE_CLOSE_CREDENTIAL_EXPIRED, "Credential expired");
+    expect(expired?.status).toBe("credential_expired");
+    expect(expired?.message).toContain("Renew it with `scout mesh bridge connect`");
+    expect(classifyTerminalBridgeClose(BRIDGE_CLOSE_CREDENTIAL_REVOKED, "Credential revoked")?.message).toContain("Re-link");
   });
 
   test("keeps transient disconnects (1006, 4002) reconnectable", () => {

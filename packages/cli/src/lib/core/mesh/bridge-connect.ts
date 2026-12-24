@@ -15,6 +15,8 @@ export interface MeshBridgeConnectResult {
   credentialId: string;
   node: string;
   account: string;
+  /** When the credential stops working (ISO 8601); null from a gateway that issues no expiry. */
+  expiresAt: string | null;
 }
 
 export interface MeshBridgeConnectOptions {
@@ -102,6 +104,7 @@ export async function connectMeshBridge(options: MeshBridgeConnectOptions): Prom
       id?: string;
       node?: string;
       account?: string;
+      expiresAt?: unknown;
       error?: string;
       detail?: string;
     };
@@ -113,6 +116,8 @@ export async function connectMeshBridge(options: MeshBridgeConnectOptions): Prom
       credentialId: body.id ?? "",
       node: body.node ?? options.node,
       account: body.account ?? "",
+      expiresAt: typeof body.expiresAt === "string" && Number.isFinite(Date.parse(body.expiresAt))
+        ? new Date(Date.parse(body.expiresAt)).toISOString() : null,
     };
   } finally {
     server.stop(true);

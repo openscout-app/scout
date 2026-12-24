@@ -1,7 +1,8 @@
 import { SCOUT_APP_VERSION } from "../../lib/shared/product.ts";
 import {
   BRIDGE_INVENTORY_PATH, BridgeInventoryWindow, MAX_BRIDGE_FRAME_BYTES, MAX_BRIDGE_INVENTORY_BYTES,
-  mcpCatalogStamp, readHostInventorySummary,
+  classifyTerminalBridgeClose, mcpCatalogStamp, readBridgeAuthFailure, readHostInventorySummary,
+  refineHandshakeAuthClose, terminalBridgeCloseFromAuthFailure, type TerminalBridgeClose,
 } from "@openscout/protocol";
 import { resolveOpenScoutStateDirectory } from "@openscout/runtime/config";
 import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
@@ -190,56 +191,16 @@ export interface ScoutMeshMcpBridgeOptions {
   toolNames: string[];
   env?: NodeJS.ProcessEnv;
   log?: (line: string) => void;
+  /** Called once when the relay closes the bridge for good (4001 replaced, 4003 revoked, 4006 expired, or a 401). */
+  onTerminalClose?: (info: TerminalBridgeClose) => void;
 }
 
 export interface ScoutMeshMcpBridgeHandle {
   close(): Promise<void>;
 }
 
-const BRIDGE_CLOSE_REPLACED = 4001;
-const BRIDGE_CLOSE_CREDENTIAL_REVOKED = 4003;
-
-type TerminalCliBridgeClose = {
-  code: number;
-  reason: string;
-  status: "replaced" | "credential_revoked";
-  message: string;
-};
-
-function classifyTerminalCliBridgeClose(
-  code: number,
-  reason: string,
-  lastErrorMessage?: string,
-): TerminalCliBridgeClose | null {
-  if (code === BRIDGE_CLOSE_REPLACED) {
-    return {
-      code,
-      reason,
-      status: "replaced",
-      message:
-        "bridge: relay replaced this connection (4001); stopping reconnect. Run `scout mesh bridge connect --node <unique-name>` if two hosts share one node name.",
-    };
-  }
-  if (code === BRIDGE_CLOSE_CREDENTIAL_REVOKED) {
-    return {
-      code,
-      reason,
-      status: "credential_revoked",
-      message:
-        "bridge: credential_revoked (4003); stopping reconnect. Re-link this host with `scout mesh bridge connect`.",
-    };
-  }
-  if (/\b401\b|unauthorized|credential_revoked/iu.test(`${reason} ${lastErrorMessage ?? ""}`)) {
-    return {
-      code,
-      reason,
-      status: "credential_revoked",
-      message:
-        "bridge: credential_revoked (HTTP 401); stopping reconnect. Re-link this host with `scout mesh bridge connect`.",
-    };
-  }
-  return null;
-}
+/** Kept under its CLI name; the classification is shared with every bridge client. */
+export const classifyTerminalCliBridgeClose = classifyTerminalBridgeClose;
 
 const RECONNECT_MAX_DELAY_MS = 30_000;
 const MAX_IDENTITY_INSTANCES = 16;
@@ -385,6 +346,20 @@ export async function startScoutMeshMcpBridge(
   };
 
   const wsUrl = resolveBridgeWebSocketUrl(options.relayUrl);
+  const healthUrl = `${new URL(options.relayUrl).origin}/healthz`;
+  const fetchHealth = () => fetch(healthUrl, {
+    headers: { authorization: `Bearer ${options.token}` }, redirect: "error", signal: AbortSignal.timeout(10_000),
+  });
+  const stopForGood = (terminal: TerminalBridgeClose) => {
+    if (closed) return;
+    closed = true;
+    mailboxAbort.abort();
+    if (mailboxReconnect) clearTimeout(mailboxReconnect);
+    if (reconnectTimer) clearTimeout(reconnectTimer);
+    void deliveryWorker?.close();
+    log(terminal.message);
+    options.onTerminalClose?.(terminal);
+  };
 
   const scheduleReconnect = () => {
     const delay = Math.min(RECONNECT_MAX_DELAY_MS, 1_000 * 2 ** attempt)
@@ -441,10 +416,19 @@ export async function startScoutMeshMcpBridge(
       // while new requests route to a fresh instance with no bridge. Ask the
       // routable instance over HTTPS whether it actually sees a bridge.
       if (pingCount % 3 === 0 && Date.now() - openedAt > 45_000) {
-        void fetch(`${new URL(options.relayUrl).origin}/healthz`, {
-          headers: { authorization: `Bearer ${options.token}` },
-        }).then(async (res) => {
-          if (!res.ok || closed || abandoned || socket !== ws) return;
+        void fetchHealth().then(async (res) => {
+          if (closed || abandoned || socket !== ws) return;
+          const failure = await readBridgeAuthFailure(res);
+          if (failure) {
+            // The relay no longer accepts this credential; its body says which way.
+            abandoned = true;
+            clearInterval(heartbeat);
+            socket = null;
+            try { ws.close(1000, "credential refused"); } catch { /* already closed */ }
+            stopForGood(terminalBridgeCloseFromAuthFailure(failure));
+            return;
+          }
+          if (!res.ok) return;
           const health = await res.json() as { bridgeConnected?: boolean };
           if (health.bridgeConnected === false) {
             forceReconnect("relay no longer routes to this bridge socket");
@@ -540,12 +524,9 @@ export async function startScoutMeshMcpBridge(
       if (closed) return;
       const terminal = classifyTerminalCliBridgeClose(event.code, event.reason ?? "", lastErrorMessage);
       if (terminal) {
-        closed = true;
-        mailboxAbort.abort();
-        if (mailboxReconnect) clearTimeout(mailboxReconnect);
-        if (reconnectTimer) clearTimeout(reconnectTimer);
-        void deliveryWorker?.close();
-        log(terminal.message);
+        // Stop reconnecting now; the 401 body, when there is one, only refines the message.
+        abandoned = true;
+        void refineHandshakeAuthClose(terminal, fetchHealth).then(stopForGood);
         return;
       }
       const delay = scheduleReconnect();
