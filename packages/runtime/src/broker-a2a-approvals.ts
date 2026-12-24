@@ -49,6 +49,7 @@ export interface BrokerA2AApprovalStore {
   enqueueOrGet(input: EnqueueA2AApprovalInput): A2APendingApprovalRecord;
   get(approvalId: string): A2APendingApprovalRecord | null;
   getByEdgeTaskId(edgeTaskId: string): A2APendingApprovalRecord | null;
+  pendingSnapshot(): A2APendingApprovalRecord[];
   list(options?: { status?: A2AApprovalStatus | "all"; limit?: number }): A2APendingApprovalRecord[];
   decide(
     approvalId: string,
@@ -262,6 +263,11 @@ export function createBrokerA2AApprovalStore(
       if (!id) return null;
       const found = records.get(id);
       return found ? toPublicRecord(found) : null;
+    },
+
+    pendingSnapshot() {
+      const at = now();
+      return [...records.values()].filter(r => r.status === "pending" && !isExpiredRecord(r, at)).map(toPublicRecord);
     },
 
     list(opts = {}) {

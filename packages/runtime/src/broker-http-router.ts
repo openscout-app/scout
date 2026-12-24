@@ -582,6 +582,7 @@ export type BrokerHttpRouterDeps = {
     stop: (grant: ChainGrant) => Promise<{ cancelled: string[]; failed: string[] }>;
   };
   /** Decision cards on operator asks: reads and answers. */
+  coordination?: import("./coordination/http.js").CoordinationReads;
   decisionCards?: BrokerDecisionCardService;
   /** Peer reads cover only this host. Fleet discovery is a separate local route. */
   memoryRadar?: Pick<MemoryRadarService, "localRadar" | "localFetch" | "fleetRadar">;
@@ -1677,6 +1678,13 @@ export function createBrokerHttpRouter(
     json(response, 503, { error: "access_unavailable" }); return;
   }
   if (request.transportContext?.scoped) { json(response, 403, { error: "access_denied" }); return; }
+  if (method === "GET" && (url.pathname === "/v1/coordination/head" || url.pathname === "/v1/coordination/inbox"
+    || url.pathname === "/v1/coordination/chats" || url.pathname === "/v1/coordination/work"
+    || url.pathname === "/v1/coordination/stream" || url.pathname === "/v1/coordination/changes/stream")) {
+    if (!deps.coordination) { json(response, 503, { error: "coordination_unavailable" }); return; }
+    deps.coordination.handle(request, response, url, access.restricted);
+    return;
+  }
   if (method === "POST" && url.pathname === "/v1/access/turn") {
     const context = request.transportContext;
     if (context && (!["unix-socket", "loopback"].includes(context.transport) || context.guest || context.peer)) {

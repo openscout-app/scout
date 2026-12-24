@@ -17,6 +17,7 @@ describe("BrokerStartupTrafficGate", () => {
     expect(gate.admits("POST", "/v1/web/start")).toBe(true);
     expect(gate.admits("OPTIONS", "/v1/messages")).toBe(true);
     expect(gate.admits("HEAD", "/v1/snapshot?since=1")).toBe(false);
+    expect(gate.admits("GET", "/v1/coordination/work")).toBe(false);
     expect(gate.admits("GET", "/v1/snapshot")).toBe(false);
     expect(gate.admits("GET", "/v1/activity")).toBe(false);
     expect(gate.admits("GET", "/v1/thread-events")).toBe(false);
