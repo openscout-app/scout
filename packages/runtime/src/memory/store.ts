@@ -1132,7 +1132,7 @@ export class MemoryStore {
     return row ? rowToEntry(row) : null;
   }
 
-  private filters(options: MemoryListOptions, alias = "e"): { where: string[]; params: (string | number)[] } {
+  private filters(options: MemoryListOptions, alias = "e", now?: number): { where: string[]; params: (string | number)[] } {
     const where = [`${alias}.forgotten_at IS NULL`];
     const params: (string | number)[] = [];
     if (options.workspaceId) {
@@ -1150,7 +1150,7 @@ export class MemoryStore {
     if (!options.includeSuperseded) where.push(`${alias}.superseded_by IS NULL`);
     if (!options.includeExpired) {
       where.push(`(${alias}.ttl_at IS NULL OR ${alias}.ttl_at > ?)`);
-      params.push(this.now());
+      params.push(now ?? this.now());
     }
     if (options.pinned) where.push(`${alias}.pinned = 1`);
     return { where, params };
@@ -1170,9 +1170,9 @@ export class MemoryStore {
 
   /** One scope in radar rank order, without list()'s pin bias or 500-row cutoff.
    * Recheck the Markdown even for a fetch immediately following a header read. */
-  *activeRadarEntries(scope: string, since: number, pointer?: string): Generator<MemoryEntry> {
+  *activeRadarEntries(scope: string, since: number, now: number, pointer?: string): Generator<MemoryEntry> {
     this.refresh(true);
-    const { where, params } = this.filters({ scope });
+    const { where, params } = this.filters({ scope }, "e", now);
     where.push("e.updated_at > ?");
     params.push(since);
     if (pointer !== undefined) {
@@ -1182,7 +1182,13 @@ export class MemoryStore {
     const rows = this.db.query(`SELECT e.* FROM memory_entries e WHERE ${where.join(" AND ")}
       ORDER BY CASE e.trust WHEN 'explicit' THEN 0 WHEN 'receipt' THEN 1 ELSE 2 END,
                e.updated_at DESC, e.id ASC`).iterate(...params);
-    for (const row of rows) yield rowToEntry(row as EntryRow);
+    for (const row of rows) {
+      // A same-size edit within one mtime tick can leave the index digest
+      // unchanged. For phase 2 re-read just the scoped file and recheck it.
+      const fresh = pointer === undefined ? row as EntryRow : this.freshRow(pointer);
+      if (fresh && fresh.scope === scope && fresh.forgotten_at === null && fresh.superseded_by === null
+        && (fresh.ttl_at === null || fresh.ttl_at > now)) yield rowToEntry(fresh);
+    }
   }
 
   /** Complete enumeration of active entries in a workspace without silent 500-row clipping. */

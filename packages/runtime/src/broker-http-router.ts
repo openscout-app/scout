@@ -1824,20 +1824,24 @@ export function createBrokerHttpRouter(
   if (method === "GET" && (url.pathname === "/v1/memory/radar"
     || url.pathname === "/v1/mesh/memory/radar" || url.pathname === "/v1/mesh/memory/fetch")) {
     const send = (status: number, body: unknown) => jsonWithHeaders(response, status, body, { "cache-control": "no-store" });
-    const radar = deps.memoryRadar;
-    if (!radar) { send(404, { error: "memory_radar_unavailable" }); return; }
     // Verify-warn may admit unsigned requests. Only a direct local caller may
     // fan out; neither a query flag nor a forwarded identity can opt a peer in.
     const fleet = url.pathname === "/v1/memory/radar";
     const context = request.transportContext;
     const local = context && ["loopback", "unix-socket"].includes(context.transport) && !context.peer;
-    const peer = context?.transport === "remote" && context.peer?.keyId
-      && (context.peer.tier === "observe" || context.peer.tier === "control");
+    const peer = context?.transport === "remote" && context.peer?.keyId && context.peer.tier === "control";
+    const site = request.headers["sec-fetch-site"];
     if ((!local && (fleet || !peer)) || context?.guest || context?.scoped
+      || (fleet && site !== undefined && site !== "none")
       || request.headers.origin !== undefined || request.headers["x-openscout-forwarded-node-id"] !== undefined) {
       send(403, { error: fleet ? "local_only" : "access_denied" }); return;
     }
+    const radar = deps.memoryRadar;
+    if (!radar) { send(404, { error: "memory_radar_unavailable" }); return; }
     const params = url.searchParams;
+    if (["sinceCursor", "maxHeaders", "maxBytes", "fanoutTimeoutMs"].some(key => params.getAll(key).length > 1)) {
+      send(400, { error: "invalid_memory_radar_query" }); return;
+    }
     const scope = params.get("scope");
     if (!isMemoryRadarScope(scope) || params.getAll("scope").length !== 1) {
       send(400, { error: "invalid_memory_radar_scope" }); return;

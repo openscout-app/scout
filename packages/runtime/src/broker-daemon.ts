@@ -6789,8 +6789,13 @@ const memoryRadar = new MemoryRadarService({
       nodeId: id,
       get: async (path: string, signal: AbortSignal) => {
         const node = runtime.node(id);
-        const url = node?.meshId === meshId && httpMeshUrlsForNode(node).find(base =>
-          base.startsWith("https://") && brokerUrlTrustedOnlyFor(id, base));
+        const url = node?.meshId === meshId && httpMeshUrlsForNode(node).find(base => {
+          let origin: URL;
+          try { origin = new URL(base); } catch { return false; }
+          return origin.protocol === "https:" && origin.pathname === "/" && !origin.search && !origin.hash
+            && !origin.username && !origin.password && origin.href === origin.origin + "/"
+            && brokerUrlTrustedOnlyFor(id, base);
+        });
         if (!url) throw new Error("No authenticated memory radar route");
         return daemonMeshPeerFetch(url, path, { method: "GET", signal });
       },

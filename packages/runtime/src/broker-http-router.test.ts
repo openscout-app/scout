@@ -520,7 +520,9 @@ describe("createBrokerHttpRouter", () => {
     const fetch = "/v1/mesh/memory/fetch?scope=room:notes";
     const fleet = "/v1/memory/radar?scope=room:notes";
     const observe = { transport: "remote", peer: { keyId: "peer", tier: "observe" } } as const;
+    const control = { transport: "remote", peer: { keyId: "peer", tier: "control" } } as const;
     for (const path of [mesh, fetch, fleet]) {
+      expect((await requestRouter(createHarness(), "GET", path, { transportContext: { transport: "remote" } })).response.status).toBe(403);
       const absent = await requestRouter(createHarness(), "GET", path, { transportContext: verifiedOperator });
       expect(absent.response.status).toBe(404);
       expect(absent.body).toEqual({ error: "memory_radar_unavailable" });
@@ -533,7 +535,17 @@ describe("createBrokerHttpRouter", () => {
     const harness = createHarness({ memoryRadar });
     try {
       const entry = store.put({ scope: "room:notes", title: "Note", body: "private body" });
-      const get = (path: string) => requestRouter(harness, "GET", path, { transportContext: observe });
+      const get = (path: string) => requestRouter(harness, "GET", path, { transportContext: control });
+      for (const path of [mesh, fetch + "&pointer=" + entry.id]) {
+        expect((await requestRouter(harness, "GET", path, { transportContext: observe })).response.status).toBe(403);
+      }
+      for (const param of ["sinceCursor", "maxHeaders", "maxBytes", "fanoutTimeoutMs"]) {
+        expect((await get(mesh + `&${param}=1&${param}=2`)).response.status).toBe(400);
+      }
+      for (const site of ["same-origin", "same-site", "cross-site"]) {
+        expect((await requestRouter(harness, "GET", fleet, { transportContext: verifiedOperator,
+          headers: { "sec-fetch-site": site } })).response.status).toBe(403);
+      }
       const result = await get(mesh + "&fleet=1&localOnly=0");
       expect(result.response.status).toBe(200);
       expect(result.body).toMatchObject({ host: { hostId: "local" }, headers: [{ pointer: entry.id }] });
@@ -556,7 +568,8 @@ describe("createBrokerHttpRouter", () => {
       expect((await requestRouter(harness, "GET", fleet, { transportContext: verifiedOperator,
         headers: { "x-openscout-forwarded-node-id": "other" } })).response.status).toBe(403);
       expect(fanouts).toBe(0);
-      const merged = await requestRouter(harness, "GET", fleet, { transportContext: verifiedOperator });
+      const merged = await requestRouter(harness, "GET", fleet, { transportContext: verifiedOperator,
+        headers: { "sec-fetch-site": "none" } });
       expect(merged.body).toMatchObject({ hosts: [{ hostId: "local" }] });
       expect(fanouts).toBe(1);
     } finally {

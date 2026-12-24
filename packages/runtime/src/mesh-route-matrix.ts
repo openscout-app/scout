@@ -113,8 +113,6 @@ const MESH_ROUTE_MATRIX: Record<string, MeshRouteTier> = {
   "POST /v1/trust/enroll/reveal": "public",
 
   // ── observe: read-only mesh surface for enrolled peers ──────────────────
-  "GET /v1/mesh/memory/fetch": "observe",
-  "GET /v1/mesh/memory/radar": "observe",
   "GET /v1/mesh/nodes": "observe",
   // Remote-tier twins of local read routes (mesh trust cone §4): narrow
   // mounts for peer-needed reads so signed peers work in enforce mode. The
@@ -156,6 +154,9 @@ const MESH_ROUTE_MATRIX: Record<string, MeshRouteTier> = {
   // Cross-host session search: one bounded query over the answering host's
   // own index. Hits carry transcript snippets, so control, not observe.
   "GET /v1/mesh/knowledge/search": "control",
+  // Both titles and full Markdown bodies are content, not topology.
+  "GET /v1/mesh/memory/fetch": "control",
+  "GET /v1/mesh/memory/radar": "control",
   // Fleet replication: this node's Spine change stream filtered to shared
   // records (shared conversations, their members and this node's messages,
   // its node and actor cards). It carries message bodies, so control, never
