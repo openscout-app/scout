@@ -162,7 +162,7 @@ test("bridge doctor follows publisher env auth, anonymous mode and disable selec
     tokenKeychainService: "NeverResolveThisService", tokenFile: join(support, "mcp-bridge.token") });
   // Exercise publisher selection independently of whether this host has the bridge extension.
   const inspect = (env: NodeJS.ProcessEnv) => collectDoctorCheck("mesh-bridge", createScoutCommandContext({
-    cwd: support, env: { ...env, OPENSCOUT_BASE_MESH_BRIDGE_ENABLED: "0" },
+    cwd: support, env: { ...env, OPENSCOUT_BASE_MESH_BRIDGE_ENABLED: "0", OPENSCOUT_HOME: support },
   }));
   try {
     writeFileSync(configPath, original);
