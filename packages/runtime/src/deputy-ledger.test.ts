@@ -65,6 +65,22 @@ describe("deputy ledger", () => {
     expect(() => ledger.record({ ...base, rationale: " " })).toThrow("rationale is required");
   }));
 
+  test("invalid direct ack notes never consume the immutable review", () => withLedger((ledger, path) => {
+    const entry = ledger.record(base);
+    const before = readFileSync(path, "utf8");
+    for (const note of ["\x00", "\x1b[31m", "\u009b2J", "bad\x7f", "bad\n", "\tbad", " ", "a".repeat(1025)]) {
+      try {
+        ledger.ack(entry.id, "operator", note);
+        throw new Error("Invalid note accepted");
+      } catch (error) {
+        expect(error).toBeInstanceOf(DeputyLedgerError);
+        expect(error).toMatchObject({ status: 400 });
+      }
+    }
+    expect(readFileSync(path, "utf8")).toBe(before);
+    expect(ledger.ack(entry.id, "operator", "  Checked  ").reviewNote).toBe("Checked");
+  }));
+
   test("a malformed review cannot consume the first real acknowledgement", () => withLedger((ledger, path) => {
     const entry = ledger.record(base);
     const bad = JSON.stringify({ type: "review", id: entry.id, at: null });

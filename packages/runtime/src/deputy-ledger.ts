@@ -44,7 +44,11 @@ export type DeputyLedgerInput = Omit<DeputyLedgerEntry, "id" | "at" | "reviewedA
   at?: number;
 };
 
-export const DeputyAckSchema = z.strictObject({ note: z.string().trim().min(1).max(1024).optional() });
+const CONTROL_CHARS = /[\x00-\x1f\x7f-\x9f]/;
+export const DeputyAckSchema = z.strictObject({
+  // Validate before trimming so a leading or trailing control cannot disappear.
+  note: z.string().refine(value => !CONTROL_CHARS.test(value)).trim().min(1).max(1024).optional(),
+});
 
 type Review = { at: number; by: string; note?: string };
 
@@ -130,12 +134,14 @@ export class DeputyLedger {
 
   /** Marks an entry reviewed by appending a review line. A second ack keeps the first. */
   ack(id: string, by: string, note?: string): DeputyLedgerEntry {
+    const parsed = DeputyAckSchema.safeParse({ note });
+    if (!parsed.success) throw new DeputyLedgerError("A review note must contain 1 to 1024 printable characters.", 400);
     const { entries, reviews, needsNewline } = this.read();
     const entry = entries.get(id);
     if (!entry) throw new DeputyLedgerError(`no ledger entry ${id}`, 404);
     const earlier = reviews.get(id);
     if (earlier) return withReview(entry, earlier);
-    const review = { type: "review" as const, id, at: this.now(), by, ...(note !== undefined ? { note } : {}) };
+    const review = { type: "review" as const, id, at: this.now(), by, ...parsed.data };
     this.append(review, needsNewline);
     return withReview(entry, review);
   }

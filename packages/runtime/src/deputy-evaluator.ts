@@ -130,13 +130,17 @@ export class DeputyEvaluator {
   listLeases(): DeputyLeaseList {
     const rules = this.rules();
     const now = this.now();
+    if (!Number.isSafeInteger(now)) throw new Error("Invalid deputy lease clock.");
     const ids = new Map<string, number>();
     const targets = new Map<string, number>();
     const target = (effect: string, scope: string) => JSON.stringify([effect, scope]);
     // Even a malformed sibling can make an otherwise valid rule ambiguous.
     for (const raw of rules) {
       if (!raw || typeof raw !== "object") continue;
-      const { id, effect, scope } = raw as Record<string, unknown>;
+      const slot = raw as Record<string, unknown>;
+      const id = Object.hasOwn(slot, "id") ? slot.id : undefined;
+      const effect = Object.hasOwn(slot, "effect") ? slot.effect : undefined;
+      const scope = Object.hasOwn(slot, "scope") ? slot.scope : undefined;
       if (typeof id === "string") ids.set(id, (ids.get(id) ?? 0) + 1);
       if (typeof effect === "string" && typeof scope === "string") {
         const key = target(effect, scope);

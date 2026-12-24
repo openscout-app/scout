@@ -7,6 +7,8 @@ import {
   type DeputyLeaseList, type DeputyLedgerEntry,
 } from "@openscout/runtime/storage";
 import { stripTerminalControls } from "../../lib/ui/terminal/plain.ts";
+import { scoutBuiltinValueFlags } from "../command-help.ts";
+import { hasHelpFlagBeforeSeparator } from "../help-flag.ts";
 import type { ScoutCommandContext } from "../context.ts";
 import { ScoutCliError } from "../errors.ts";
 
@@ -33,12 +35,12 @@ function timestamp(ms: number): string {
 
 function renderLeases({ leases, invalid }: DeputyLeaseList): string {
   const lines = leases.map(rule => {
-    const state = rule.expired ? "expired" : rule.pending ? "pending" : "active";
+    const state = rule.expired ? "expired" : rule.pending ? `pending startsAt=${timestamp(rule.createdAt)}` : "active";
     const left = rule.expired ? "" : ` (${Math.ceil(rule.remainingMs / 1000)}s remaining)`;
     return `${rule.id}  ${state}  ${rule.effect}  ${rule.scope}  tier=${rule.tier}  dryRunOnly=${rule.dryRunOnly}`
       + `  fireCount=${rule.fireCount}  undoCount=${rule.undoCount}  expiresAt=${timestamp(rule.expiresAt)}${left}`;
   });
-  for (const { index, reason } of invalid) lines.push(`Skipped invalid rules[${index}]: ${reason}`);
+  for (const { index, reason } of invalid) lines.push(`Skipped invalid rules[${index}]: ${reason.replaceAll("\n", " ")}`);
   return stripTerminalControls(lines.join("\n") || "No deputy leases configured.");
 }
 
@@ -52,14 +54,14 @@ function renderEntry(entry: DeputyLedgerEntry): string {
 // back to appending as the operator from an unauthenticated CLI process.
 async function ledgerRequest<T>(env: NodeJS.ProcessEnv, suffix: string, body?: { note?: string }): Promise<T> {
   const url = env.OPENSCOUT_BROKER_URL?.trim() || resolveBrokerControlUrl();
-  if (!isLocalBrokerOrigin(new URL(url))) throw new ScoutCliError("The deputy ledger requires a local runtime.");
+  if (!URL.canParse(url) || !isLocalBrokerOrigin(new URL(url))) throw new ScoutCliError("The deputy ledger requires a local runtime.");
   try {
     return await requestScoutBrokerJson<T>(url, `/v1/deputy/ledger${suffix}`, {
       env, socketPath: env.OPENSCOUT_BROKER_SOCKET_PATH?.trim() || undefined,
       method: body ? "POST" : "GET", body, signal: AbortSignal.timeout(15_000), redirect: "error",
     });
   } catch (error) {
-    if (error instanceof ScoutBrokerHttpError && error.status === 403) {
+    if (error instanceof ScoutBrokerHttpError && (error.status === 401 || error.status === 403)) {
       throw new ScoutCliError("The deputy ledger requires verified local operator access.");
     }
     if (error instanceof ScoutBrokerHttpError && error.status === 404) {
@@ -71,7 +73,16 @@ async function ledgerRequest<T>(env: NodeJS.ProcessEnv, suffix: string, body?: {
 
 export async function runDeputyCommand(context: ScoutCommandContext, args: string[]): Promise<void> {
   const [command, ...rest] = args;
-  if (!command || command === "help" || args.includes("--help") || args.includes("-h")) {
+  // parseArgs requires the equals form for values beginning with a dash.
+  // Preserve a literal help flag as data, including after the option terminator.
+  const valueFlags = scoutBuiltinValueFlags(["deputy", command]);
+  for (let i = 0; i < rest.length && rest[i] !== "--"; i++) {
+    if (!valueFlags.has(rest[i]!)) continue;
+    if (rest[i + 1] === "--help" || rest[i + 1] === "-h") {
+      rest.splice(i, 2, `${rest[i]}=${rest[i + 1]}`);
+    } else if (rest[i + 1] !== "--") i++;
+  }
+  if (!command || command === "help" || hasHelpFlagBeforeSeparator([command, ...rest])) {
     context.output.writeText(HELP);
     return;
   }
@@ -122,7 +133,7 @@ export async function runDeputyCommand(context: ScoutCommandContext, args: strin
     const [id] = positionals;
     if (positionals.length !== 1 || !id?.trim() || id === "." || id === "..") throw new ScoutCliError("scout deputy ack requires one ledger id");
     const body = DeputyAckSchema.safeParse(values);
-    if (!body.success) throw new ScoutCliError("--note must contain 1 to 1024 characters");
+    if (!body.success) throw new ScoutCliError("--note must contain 1 to 1024 printable characters");
     const result = await ledgerRequest<{ ok: true; entry: DeputyLedgerEntry }>(context.env, `/${encodeURIComponent(id)}/ack`, body.data);
     if (body.data.note && result.entry.reviewNote !== body.data.note) {
       context.stderr("The entry was acknowledged, but this note was not saved. The first review is kept.");

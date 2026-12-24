@@ -129,6 +129,14 @@ test("listing folds each lease's history once, reports invalid slots and observe
   }
 });
 
+test("listing cannot present leases as active with an invalid clock", () => {
+  const { home, configure } = fixture();
+  configure(rule);
+  for (const now of [NaN, Infinity, 1234.5]) {
+    expect(() => new DeputyEvaluator({ home, now: () => now }).listLeases()).toThrow("clock");
+  }
+});
+
 test("listing fails closed on a corrupt, oversized or non-regular policy", () => {
   const { path, evaluator } = fixture();
   for (const text of ["{", '{"version":2,"rules":[]}', " ".repeat(1024 * 1024) + '{"version":1,"rules":[]}']) {

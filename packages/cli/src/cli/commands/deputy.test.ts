@@ -55,15 +55,20 @@ test("preview is always a dry run, including explicit opt-in and declared operat
 test("leases distinguishes an empty home, active, expired and invalid leases without writing", async () => {
   expect(await run("leases")).toContain("No deputy leases");
   expect(readdirSync(home)).toEqual([]);
+  const future = Date.now() + 60_000;
   writeFileSync(join(home, "deputy.json"), JSON.stringify({ version: 1, rules: [
     { ...rule, createdAt: Date.now() }, { ...rule, id: "old", scope: "team:2", createdAt: 1 }, null,
+    { ...rule, id: "later", scope: "team:3", createdAt: future },
+    { ...rule, id: "bad", scope: "team:4", createdAt: 1, ["extra\nline"]: true },
   ] }));
   expect(JSON.parse(await run("leases", "--json"))).toMatchObject({
     leases: [{ id: "brief", expired: false, tier: 0, dryRunOnly: false, fireCount: 0, undoCount: 0 },
-      { id: "old", expired: true, remainingMs: 0 }],
-    invalid: [{ index: 2 }],
+      { id: "old", expired: true, remainingMs: 0 }, { id: "later", pending: true }],
+    invalid: [{ index: 2 }, { index: 4 }],
   });
   const text = await run("leases");
+  expect(text).toContain(`pending startsAt=${new Date(future).toISOString()}`);
+  expect(text.split("\n")).toHaveLength(5);
   for (const field of ["active", "expired", "remaining", "expiresAt=", "Skipped invalid rules[2]"]) expect(text).toContain(field);
   expect(readdirSync(home)).toEqual(["deputy.json"]);
 });
@@ -76,6 +81,35 @@ test("invalid arguments never reach the ledger or create policy", async () => {
     ["ack"], ["ack", "one", "two"], ["ack", ".."], ["ack", "id", "--by=other"], ["ack", "id", "--note", " "],
   ]) await expect(run(...args)).rejects.toThrow(/deputy|option|argument|--/i);
   expect(readdirSync(home)).toEqual([]);
+});
+
+test("ack rejects terminal controls before sending a review, even in JSON mode", async () => {
+  for (const note of ["\x00", "\x1b[31m", "\u009b2J", "ok\n"]) {
+    await expect(run("ack", "dwy-1", "--note", note, "--json")).rejects.toThrow("printable characters");
+  }
+});
+
+test("help flags can be literal option values or an id after --", async () => {
+  const requests: string[] = [];
+  const server = Bun.serve({ unix: join(home, "r.sock"), async fetch(request) {
+    requests.push(new URL(request.url).pathname, await request.text());
+    return Response.json({ error: "unauthorized" }, { status: 401 });
+  } });
+  try {
+    expect(await run("ack", "--help")).toContain("Usage:");
+    await expect(run("ack", "dwy-1", "--note", "--help")).rejects.toThrow("operator access");
+    await expect(run("ack", "--", "-h")).rejects.toThrow("operator access");
+    expect(requests).toEqual(["/v1/deputy/ledger/dwy-1/ack", '{"note":"--help"}', "/v1/deputy/ledger/-h/ack", "{}"]);
+    expect(await run("preview", "--effect", "-h", "--scope", "--help")).toContain("deny_no_rule");
+    await expect(run("ledger", "--limit", "--help")).rejects.toThrow("--limit must");
+  } finally { server.stop(true); }
+});
+
+test("ledger rejects malformed and remote URLs with a local runtime diagnostic", async () => {
+  for (const url of ["not a URL", "https://example.test"]) {
+    const context = createScoutCommandContext({ env: { OPENSCOUT_BROKER_URL: url } });
+    await expect(runDeputyCommand(context, ["ledger"])).rejects.toThrow("The deputy ledger requires a local runtime.");
+  }
 });
 
 test("ledger passes filters and ack sends only the note to the operator-gated runtime", async () => {

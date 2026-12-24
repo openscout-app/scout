@@ -2640,7 +2640,10 @@ test("deputy ledger: operator reads and acknowledges; nothing else is served", a
     expect(unproven.response.status).toBe(403);
     now = 3_000;
     const ackRoute = "/v1/deputy/ledger/dwy-permission-p1/ack";
-    for (const body of [{ by: "other" }, { note: " " }, { note: "a".repeat(1025) }]) {
+    for (const body of [
+      { by: "other" }, { note: " " }, { note: "a".repeat(1025) },
+      { note: "\x00" }, { note: "\x1b[31m" }, { note: "\u009b2J" },
+    ]) {
       expect((await requestRouter(harness, "POST", ackRoute, { transportContext: operator, body })).response.status).toBe(400);
     }
     const acked = await requestRouter(harness, "POST", ackRoute, { transportContext: operator, body: { note: "Checked" } });
@@ -2648,6 +2651,10 @@ test("deputy ledger: operator reads and acknowledges; nothing else is served", a
     expect(acked.body.entry).toMatchObject({ id: "dwy-permission-p1", reviewedAt: 3_000, reviewedBy: "operator", reviewNote: "Checked", decision: "once" });
     const unreviewed = await requestRouter(harness, "GET", "/v1/deputy/ledger?unreviewed=true", { transportContext: operator });
     expect(unreviewed.body.entries.map((entry: { id: string }) => entry.id)).toEqual(["dwy-default-inv-1"]);
+    const emptyAck = await requestRouter(harness, "POST", "/v1/deputy/ledger/dwy-default-inv-1/ack", { transportContext: operator });
+    expect(emptyAck.response.status).toBe(200);
+    expect(emptyAck.body.entry).toMatchObject({ id: "dwy-default-inv-1", reviewedAt: 3_000, reviewedBy: "operator" });
+    expect(emptyAck.body.entry).not.toHaveProperty("reviewNote");
     expect((await requestRouter(harness, "POST", "/v1/deputy/ledger/missing/ack", { transportContext: operator })).response.status).toBe(404);
     expect((await requestRouter(harness, "DELETE", "/v1/deputy/ledger", { transportContext: operator })).response.status).toBe(405);
     expect((await requestRouter(createHarness(), "GET", "/v1/deputy/ledger", { transportContext: operator })).response.status).toBe(404);
