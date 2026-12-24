@@ -5,7 +5,7 @@ import type { SpineCommand, SpineConversationRecord, SpineMessageRecord } from "
 import type { SpineWriter } from "./writer.js";
 import { decodeWorkRead, computeWorkIntentHash as digest, readWorkRow, readWorkEventRow, decodeWorkEvent } from "./work-codec.js";
 import { classifyWorkGraph } from "./work-graph.js";
-import { applyWorkMigrationPreflight, executeWorkCommit, recordWorkLegacyMapping, type WorkLegacyMapping } from "./work-commit.js";
+import { applyWorkMigrationPreflight, executeWorkCommit, recordWorkLegacyMapping, WORK_COMMIT_STAGING_PHASES, type WorkLegacyMapping } from "./work-commit.js";
 
 export interface LocalBoardDrainOptions {
   sourceInstance: string;
@@ -264,7 +264,7 @@ export function executeLocalBoardDrain(auxDb: Aux, opts: LocalBoardDrainOptions,
   // separately so interleaved source tasks retain their global log order.
   const revisions = new Map<string, number>();
   if (changes.length) {
-    const result = executeWorkCommit(db, { requesterId, idem: "drain", intent: changes, changes });
+    const result = executeWorkCommit(db, { requesterId, idem: "drain", intent: changes, changes, allowPhase: WORK_COMMIT_STAGING_PHASES });
     for (const row of result.works) revisions.set(row.id, row.rev);
   }
   const runs: CollaborationEvent[][] = [];
@@ -276,7 +276,7 @@ export function executeLocalBoardDrain(auxDb: Aux, opts: LocalBoardDrainOptions,
   for (const events of runs) {
     const { recordId, id } = events[0]!;
     executeWorkCommit(db, {
-      requesterId, idem: id, intent: events,
+      requesterId, idem: id, intent: events, allowPhase: WORK_COMMIT_STAGING_PHASES,
       changes: [{ record: records.get(recordId)!, expectedRev: revisions.get(recordId)!, events }],
     });
   }

@@ -50,7 +50,7 @@ import {
   type StoredEventData,
   type WorkEdgeSets,
 } from "./work-codec.js";
-import { applyWorkMigrationPreflight, executeWorkCommit, type WorkCommitChange } from "./work-commit.js";
+import { applyWorkMigrationPreflight, executeWorkCommit, WORK_COMMIT_STAGING_PHASES, type WorkCommitChange } from "./work-commit.js";
 import { classifyWorkGraph, type WorkGraphNode, type WorkNodeClassification } from "./work-graph.js";
 
 export const CUTOVER_REHEARSAL_REPORT_VERSION = 1;
@@ -1050,6 +1050,7 @@ export function rehearseWorkCutover(options: CutoverRehearsalOptions): CutoverRe
       const commitChanges = (changes: WorkCommitChange[], label: string): void => {
         const result = executeWorkCommit(staged!, {
           requesterId: REHEARSAL_REQUESTER,
+          allowPhase: WORK_COMMIT_STAGING_PHASES,
           idem: `${label}:${++commitSerial}`,
           intent: { op: "cutover.rehearsal", label, ids: changes.map((change) => change.record.id) },
           ts: now,
