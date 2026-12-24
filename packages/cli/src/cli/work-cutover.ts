@@ -17,10 +17,10 @@ import { resolveOpenScoutSupportPaths } from "@openscout/runtime/config";
 import { openRuntimeSqliteDatabase, type ControlPlaneSqliteDatabase } from "@openscout/runtime/storage";
 // The rehearsal is not exported from `@openscout/runtime/spine` yet. The CLI
 // bundles runtime source, so a source import resolves in both bun and the build.
-import type { CutoverRehearsalReport } from "../../../../runtime/src/spine/work-cutover-rehearsal.ts";
+import type { CutoverRehearsalReport } from "../../../runtime/src/spine/work-cutover-rehearsal.ts";
 
-import type { ScoutCommandContext } from "../context.ts";
-import { ScoutCliError } from "../errors.ts";
+import type { ScoutCommandContext } from "./context.ts";
+import { ScoutCliError } from "./errors.ts";
 
 export const WORK_CUTOVER_HELP = [
   "Usage:",
@@ -236,7 +236,7 @@ async function rehearse(
   paths: { spine: string; aux: string },
   status: WorkCutoverStatus,
 ): Promise<NonNullable<WorkCutoverResult["rehearsal"]>> {
-  const { rehearseWorkCutover, CutoverRehearsalError } = await import("../../../../runtime/src/spine/work-cutover-rehearsal.ts");
+  const { rehearseWorkCutover, CutoverRehearsalError } = await import("../../../runtime/src/spine/work-cutover-rehearsal.ts");
   const nodeId = parsed.nodeId || status.nodeId;
   if (!nodeId) {
     throw new ScoutCliError(`The Spine store ${paths.spine} has no node id; pass --node-id for the rehearsal.`);

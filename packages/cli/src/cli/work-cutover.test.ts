@@ -7,13 +7,13 @@ import { join } from "node:path";
 import type { CollaborationEvent, CollaborationRecord, WorkItemRecord } from "@openscout/protocol";
 import { openRuntimeSqliteDatabase } from "@openscout/runtime/storage";
 import { openSpineKernel } from "@openscout/runtime/spine";
-import { SQLiteControlPlaneStore } from "../../../../runtime/src/sqlite-store.ts";
-import { applyWorkMigrationPreflight } from "../../../../runtime/src/spine/work-commit.ts";
+import { SQLiteControlPlaneStore } from "../../../runtime/src/sqlite-store.ts";
+import { applyWorkMigrationPreflight } from "../../../runtime/src/spine/work-commit.ts";
 
-import { createScoutCommandContext } from "../context.ts";
-import { ScoutCliError } from "../errors.ts";
-import { shouldEnsureBrokerUptodateForCommand } from "../uptodate.ts";
-import { parseWorkCommandArgs } from "./work.ts";
+import { createScoutCommandContext } from "./context.ts";
+import { ScoutCliError } from "./errors.ts";
+import { shouldEnsureBrokerUptodateForCommand } from "./uptodate.ts";
+import { parseWorkCommandArgs } from "./commands/work.ts";
 import {
   executeWorkCutover,
   parseWorkCutoverArgs,

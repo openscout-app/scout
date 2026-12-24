@@ -1122,7 +1122,7 @@ export async function runWorkCommand(context: ScoutCommandContext, args: string[
   }
 
   if (parsed.action === "work_cutover") {
-    const { runWorkCutoverCommand } = await import("./work-cutover.ts");
+    const { runWorkCutoverCommand } = await import("../work-cutover.ts");
     await runWorkCutoverCommand(context, parsed.args);
     return;
   }
