@@ -4,9 +4,9 @@ import { MemoryStore, MemoryValidationError, type MemoryEntry } from "@openscout
 
 export const SCOUT_MEMORY_TOOLS = ["memory_radar", "memory_search", "memory_get", "memory_put", "memory_supersede", "memory_forget"] as const;
 
-const SCOPE_TEXT = 'A scope is "operator", "project:<slug>", "role:<name>", "repo:<slug>", "workspace:<slug>" or "room:<slug>" (lowercase letters, digits, ".", "_" or "-").';
+const SCOPE_TEXT = 'A scope is "operator", "project:<slug>", "role:<name>", "repo:<slug>", "repo:<owner>/<name>", "workspace:<slug>" or "room:<slug>" (lowercase letters, digits, ".", "_" or "-").';
 
-const scope = z.string().min(1).max(160).describe(SCOPE_TEXT);
+const scope = z.string().min(1).max(206).describe(SCOPE_TEXT);
 const trust = z.enum(["explicit", "receipt", "inferred"])
   .describe("explicit: the operator said it. receipt: backed by a PR, commit or flight. inferred: the agent concluded it.");
 const tags = z.array(z.string().min(1).max(64)).max(32);

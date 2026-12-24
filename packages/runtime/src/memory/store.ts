@@ -1,13 +1,14 @@
-import { copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import fs, { closeSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { createHash, randomBytes } from "node:crypto";
 import { tmpdir } from "node:os";
-import { basename, dirname, join, relative, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
 import { Database } from "bun:sqlite";
 
 import {
   DEFAULT_SCOPE_TAXONOMY,
   canonicalizeFacets,
+  isMemoryRadarScope,
   matchScope,
   normalizeRepoFacet,
   normalizeSlugSegment,
@@ -167,7 +168,7 @@ export class MemoryValidationError extends Error {
   }
 }
 
-const SCOPE_NAME = /^[a-z0-9][a-z0-9._-]{0,99}$/;
+const PROJECT_SCOPE = /^project:[a-z0-9][a-z0-9._-]{0,99}$/;
 const MAX_TITLE_BYTES = 512;
 const MAX_BODY_BYTES = 64 * 1024;
 const MAX_TAGS = 32;
@@ -175,13 +176,11 @@ const MAX_TAG_LENGTH = 64;
 const HOT_ENTRY_BODY_CHARS = 280;
 
 export function parseMemoryScope(value: string): MemoryScope {
-  const scope = typeof value === "string" ? value.trim() : "";
-  if (scope === "operator") return scope;
-  const match = scope.match(/^(project|role|repo|workspace|room):(.+)$/);
-  if (match && SCOPE_NAME.test(match[2]!)) return scope as MemoryScope;
+  if (value === "operator" || isMemoryRadarScope(value)) return value;
+  if (typeof value === "string" && PROJECT_SCOPE.test(value) && !value.includes("..")) return value as MemoryScope;
   throw new MemoryValidationError(
     "invalid_scope",
-    `invalid memory scope ${JSON.stringify(value)}: use "operator", "project:<slug>", "role:<name>", "repo:<slug>", "workspace:<slug>" or "room:<slug>", where the slug or name is lowercase letters, digits, ".", "_" or "-".`,
+    `invalid memory scope ${JSON.stringify(value)}: use "operator", "project:<slug>", "role:<name>", "repo:<slug>", "repo:<owner>/<name>", "workspace:<slug>" or "room:<slug>", where the slug or name is lowercase letters, digits, ".", "_" or "-".`,
   );
 }
 
@@ -436,17 +435,48 @@ const FRONT_MATTER_KEYS = new Set([
 const FRONT_MATTER_TEXT_KEYS = new Set(["id", "scope", "workspace", "owner", "trust", "supersededBy"]);
 const ENTRY_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
 
+function validateEntryId(id: unknown, field = "id"): asserts id is string {
+  if (typeof id !== "string" || !ENTRY_ID.test(id)) {
+    throw new MemoryValidationError("invalid_entry_file", `${field} must name a memory entry.`);
+  }
+}
+
+function memoryScopePath(scope: MemoryScope): string {
+  scope = parseMemoryScope(scope);
+  if (scope === "operator") return scope;
+  const at = scope.indexOf(":");
+  const name = scope.slice(at + 1);
+  // No flat slug starts with "_". Even owner.md or a repo named <entry-id>.md
+  // cannot collide with a flat mirror or entry file.
+  if (name.includes("/")) return join("repos", "_nested", ...name.split("/"));
+  return join(`${scope.slice(0, at)}s`, name);
+}
+
 /** Path of an entry's Markdown file, inside the memory directory. */
 export function memoryEntryFilePath(dir: string, scope: MemoryScope, id: string): string {
-  scope = parseMemoryScope(scope);
-  if (!ENTRY_ID.test(id)) throw new MemoryValidationError("invalid_entry_file", "Invalid memory entry id.");
-  if (scope === "operator") return join(dir, MEMORY_ENTRIES_DIRNAME, "operator", `${id}.md`);
-  const at = scope.indexOf(":");
-  return join(dir, MEMORY_ENTRIES_DIRNAME, `${scope.slice(0, at)}s`, scope.slice(at + 1), `${id}.md`);
+  validateEntryId(id);
+  return join(dir, MEMORY_ENTRIES_DIRNAME, memoryScopePath(scope), `${id}.md`);
+}
+
+export function memoryMirrorPath(dir: string, scope: MemoryScope): string {
+  return join(dir, `${memoryScopePath(scope)}.md`);
+}
+
+function validateExtra(key: string, value: string, count: number): void {
+  if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key) || key === "__proto__" || FRONT_MATTER_KEYS.has(key)
+    || typeof value !== "string" || /[\p{Cc}\u2028\u2029]/u.test(value)) {
+    throw new MemoryValidationError("invalid_entry_file", "Expected a non-core identifier and single-line front-matter value.");
+  }
+  if (count > 32 || Buffer.byteLength(value, "utf8") > 1024) {
+    throw new MemoryValidationError("invalid_entry_file", "Expected at most 32 extra fields of up to 1024 bytes each.");
+  }
 }
 
 function isoOrNull(value: number | null): string {
   if (value === null) return "null";
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 0) {
+    throw new MemoryValidationError("invalid_time", "Expected a non-negative memory timestamp.");
+  }
   const date = new Date(value);
   // Legacy ledgers allow epoch milliseconds beyond the ISO date range.
   return Number.isFinite(date.getTime()) ? date.toISOString() : String(value);
@@ -457,28 +487,34 @@ export function renderMemoryEntryMarkdown(
   entry: MemoryEntry,
   options: { idempotencyKey?: string | null; extra?: Record<string, string> } = {},
 ): string {
+  validateEntryId(entry.id);
+  if (entry.supersededBy !== null) validateEntryId(entry.supersededBy, "supersededBy");
   const lines = [
     "---",
     `id: ${entry.id}`,
-    `scope: ${entry.scope}`,
-    `workspace: ${entry.workspaceId}`,
-    `owner: ${entry.ownerId}`,
+    `scope: ${parseMemoryScope(entry.scope)}`,
+    `workspace: ${validateIdToken("workspaceId", entry.workspaceId, "default")}`,
+    `owner: ${validateIdToken("ownerId", entry.ownerId, "operator")}`,
     `title: ${JSON.stringify(entry.title)}`,
     `tags: ${JSON.stringify(entry.tags)}`,
     `facets: ${JSON.stringify(entry.facets)}`,
     `pinned: ${entry.pinned ? "true" : "false"}`,
-    `trust: ${entry.trust}`,
+    `trust: ${validateTrust(entry.trust)}`,
     `sourceRef: ${entry.sourceRef === null ? "null" : JSON.stringify(entry.sourceRef)}`,
     `idempotencyKey: ${options.idempotencyKey ? JSON.stringify(options.idempotencyKey) : "null"}`,
     `verifiedAt: ${isoOrNull(entry.verifiedAt)}`,
     `writtenAt: ${isoOrNull(entry.createdAt)}`,
     `updatedAt: ${isoOrNull(entry.updatedAt)}`,
     `expiresAt: ${isoOrNull(entry.ttlAt)}`,
-    `supersededBy: ${entry.supersededBy ?? "null"}`,
+    `supersededBy: ${entry.supersededBy === "null" ? '"null"' : entry.supersededBy ?? "null"}`,
     `forgottenAt: ${isoOrNull(entry.forgottenAt)}`,
   ];
-  for (const key of Object.keys(options.extra ?? {}).sort()) {
-    if (!FRONT_MATTER_KEYS.has(key)) lines.push(`${key}: ${options.extra![key]}`);
+  const extra = options.extra ?? {};
+  const keys = Object.keys(extra).sort();
+  for (const key of keys) {
+    const value = extra[key]!;
+    validateExtra(key, value, keys.length);
+    lines.push(`${key}: ${value}`);
   }
   lines.push("---", "", entry.body, "");
   return lines.join("\n");
@@ -535,29 +571,35 @@ export function parseMemoryEntryMarkdown(text: string, fallbackTime = 0): Memory
     throw new MemoryValidationError("invalid_entry_file", "memory entry file has no closing --- line.");
   }
   const fields = new Map<string, unknown>();
-  const extra: Record<string, string> = {};
+  const extra: Record<string, string> = Object.create(null);
+  let extraCount = 0;
   for (const line of source.slice(4, end).split("\n")) {
+    if (!line.trim() || line.trimStart().startsWith("#")) continue;
     const at = line.indexOf(":");
-    if (at <= 0 || line.trimStart().startsWith("#")) continue;
+    if (at <= 0) throw new MemoryValidationError("invalid_entry_file", "Expected a front-matter key and value.");
     const key = line.slice(0, at).trim();
+    if (!FRONT_MATTER_KEYS.has(key)) {
+      // Exclude the single separator space emitted by the renderer.
+      const value = line.slice(at + 1).replace(/^ /, "");
+      validateExtra(line.slice(0, at), value, ++extraCount);
+      extra[key] = value.trim();
+      continue;
+    }
+    if (fields.has(key)) throw new MemoryValidationError("invalid_entry_file", `Duplicate front-matter key: ${key}.`);
     const raw = line.slice(at + 1).trim();
     // Bare identity tokens are strings even when they look like JSON (null, 1e3).
     if (["id", "workspace", "owner"].includes(key) && !raw.startsWith('"')) fields.set(key, raw);
-    else if (FRONT_MATTER_KEYS.has(key)) fields.set(key, frontMatterValue(key, raw));
-    else extra[key] = raw;
+    else if (key === "supersededBy" && raw === "") fields.set(key, null);
+    else fields.set(key, frontMatterValue(key, raw));
   }
   let body = source.slice(bodyStart);
   if (body.startsWith("\n")) body = body.slice(1);
   if (body.endsWith("\n")) body = body.slice(0, -1);
 
-  const id = fileText(fields.get("id"));
-  if (!id || !ENTRY_ID.test(id)) {
-    throw new MemoryValidationError("invalid_entry_file", "memory entry file needs an id of letters, digits, _ or -.");
-  }
-  const supersededBy = fileText(fields.get("supersededBy"));
-  if (supersededBy !== null && !ENTRY_ID.test(supersededBy)) {
-    throw new MemoryValidationError("invalid_entry_file", "supersededBy must name a memory entry.");
-  }
+  const id = fileText(fields.get("id")) ?? "";
+  validateEntryId(id);
+  const supersededBy = fields.get("supersededBy") ?? null;
+  if (supersededBy !== null) validateEntryId(supersededBy, "supersededBy");
   const title = fileText(fields.get("title"));
   if (!title) throw new MemoryValidationError("missing_title", "memory entry file needs a title.");
   const createdAt = fileTime("writtenAt", fields.get("writtenAt"), fallbackTime)!;
@@ -584,22 +626,40 @@ export function parseMemoryEntryMarkdown(text: string, fallbackTime = 0): Memory
 }
 
 type EntryFileStat = { file: string; size: number; mtimeMs: number };
+
+function checkMemoryDir(dir: string) {
+  const stat = lstatSync(resolve(dir), { throwIfNoEntry: false });
+  if (stat && !stat.isDirectory()) throw new MemoryValidationError("invalid_entry_file", "Expected a directory, not a link or file.");
+  return stat;
+}
+
 // A cached filename must stay inside entries, including after a directory
 // is replaced by a link between indexing and a later rewrite.
-function checkEntryPath(dir: string, file: string): void {
-  const parts = relative(dir, file).split(sep);
-  let current = dir;
-  if (parts[0] !== MEMORY_ENTRIES_DIRNAME) {
-    throw new MemoryValidationError("invalid_entry_file", "Entry path is outside the entries directory.");
-  }
-  for (const part of parts) {
-    current = join(current, part);
-    if (lstatSync(current, { throwIfNoEntry: false })?.isSymbolicLink()) {
-      throw new MemoryValidationError("invalid_entry_file", "Entry paths cannot contain symbolic links.");
-    }
-  }
+function checkEntryPath(dir: string, file: string) {
+  checkMemoryDir(dir);
+  return checkMemoryPath(join(dir, MEMORY_ENTRIES_DIRNAME), file);
 }
-function walkEntryFiles(root: string): EntryFileStat[] {
+
+/** Check the root and every existing component, including dangling links and special files. */
+function checkMemoryPath(root: string, file: string) {
+  const rel = relative(root, file);
+  const parts = rel.split(sep);
+  if (!rel || isAbsolute(rel) || parts[0] === "..") {
+    throw new MemoryValidationError("invalid_entry_file", "Path is outside the memory directory.");
+  }
+  let current = resolve(root);
+  for (const part of parts) {
+    if (!checkMemoryDir(current)) return undefined;
+    current = join(current, part);
+  }
+  const stat = lstatSync(current, { throwIfNoEntry: false });
+  if (stat && !stat.isFile()) throw new MemoryValidationError("invalid_entry_file", "Expected a regular memory file.");
+  return stat;
+}
+
+function walkEntryFiles(memoryDir: string): EntryFileStat[] {
+  checkMemoryDir(memoryDir);
+  const root = join(memoryDir, MEMORY_ENTRIES_DIRNAME);
   const out: EntryFileStat[] = [];
   const visit = (dir: string): void => {
     let names: string[];
@@ -643,8 +703,19 @@ function warnMemory(message: string): void {
 function writeFileAtomic(file: string, text: string): void {
   mkdirSync(dirname(file), { recursive: true });
   const tmp = `${file}.${randomBytes(8).toString("hex")}.tmp`;
-  writeFileSync(tmp, text, { encoding: "utf8", flag: "wx" });
-  renameSync(tmp, file);
+  const fd = openSync(tmp, "wx");
+  try {
+    try {
+      writeFileSync(fd, text, "utf8");
+      fs.fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+    fs.renameSync(tmp, file);
+  } catch (error) {
+    rmSync(tmp, { force: true });
+    throw error;
+  }
 }
 
 type SqliteDatabase = Database & {
@@ -690,6 +761,7 @@ export class MemoryStore {
             ? dirname(this.path)
             : resolveMemoryDir(env);
     this.now = options.now ?? Date.now;
+    if (this.dir !== null) checkMemoryDir(this.dir);
     if (this.path !== ":memory:") mkdirSync(dirname(this.path), { recursive: true });
     this.db = new Database(this.path, { create: true }) as SqliteDatabase;
     this.db.exec("PRAGMA busy_timeout = 5000;");
@@ -697,8 +769,13 @@ export class MemoryStore {
       enableWal(this.db);
       this.db.exec("PRAGMA synchronous = NORMAL;");
     }
-    this.migrate();
-    if (this.dir !== null) this.reconcileWithFiles(options.autoMigrateLegacy !== false);
+    try {
+      this.migrate();
+      if (this.dir !== null) this.reconcileWithFiles(options.autoMigrateLegacy !== false);
+    } catch (error) {
+      this.db.close();
+      throw error;
+    }
   }
 
   private meta(key: string): string | null {
@@ -732,20 +809,38 @@ export class MemoryStore {
       this.write(() => {
         if (this.meta("truth") === "markdown") return;
         const rows = this.db.query("SELECT * FROM memory_entries").all() as EntryRow[];
+        let failed = 0;
         for (const row of rows) {
-          if (row.file && existsSync(join(dir, row.file))) continue;
           try {
-            const file = this.writeEntryFile(rowToEntry(row), row.idempotency_key ?? null, null);
-            this.db.query("UPDATE memory_entries SET file = ? WHERE id = ?").run(file, row.id);
-          } catch {
-            // Skip legacy rows whose scope or id cannot be represented safely as an entry file.
+            const entry = rowToEntry(row);
+            const target = memoryEntryFilePath(dir, entry.scope, entry.id);
+            const rel = relative(dir, target);
+            const existing = checkEntryPath(dir, target);
+            // A previous attempt may already have published this file. Never
+            // replace it, but make sure reindexing can recover the same id.
+            const text = existing
+              ? readFileSync(target, "utf8")
+              : renderMemoryEntryMarkdown(entry, { idempotencyKey: row.idempotency_key ?? null });
+            if (parseMemoryEntryMarkdown(text).entry.id !== row.id) {
+              throw new MemoryValidationError("invalid_entry_file", `${rel} holds a different memory entry.`);
+            }
+            if (!existing) writeFileAtomic(target, text);
+            this.db.query("UPDATE memory_entries SET file = ? WHERE id = ?").run(rel, row.id);
+          } catch (error) {
+            failed++;
+            warnMemory(`could not promote ${row.id} (${row.scope}): ${error instanceof Error ? error.message : String(error)}`);
           }
+        }
+        // This database is the only copy of any failed row. Abort the open
+        // before refresh or an explicit rebuild can replace it with the files.
+        if (failed) {
+          throw new MemoryValidationError("invalid_entry_file", `Memory promotion failed for ${failed} row(s). Repair the reported entries and reopen the store.`);
         }
         this.setMeta("truth", "markdown");
       });
     }
     const legacy = join(dir, MEMORY_LEGACY_DB_FILENAME);
-    if (autoMigrateLegacy && legacy !== this.path && existsSync(legacy)) {
+    if (autoMigrateLegacy && legacy !== this.path && lstatSync(legacy, { throwIfNoEntry: false })?.isFile()) {
       try {
         // An older Scout that is still running keeps writing to the legacy
         // ledger, so read it again whenever it changed since the last run.
@@ -753,10 +848,11 @@ export class MemoryStore {
           this.write(() => {
             const marker = readLegacyMarker(dir);
             if (marker?.signature === legacySignature(legacy)) return;
-            migrateLegacyMemorySqlite({
+            const result = migrateLegacyMemorySqlite({
               legacyPath: legacy, memoryDir: dir, dryRun: false, now: this.now,
               ...(marker ? { updatedSince: marker.migratedAt - LEGACY_CLOCK_MARGIN_MS } : {}),
             });
+            if (result.failed) warnMemory(`Legacy memory export failures: ${result.failed}. Will retry on next open.`);
           });
         }
       } catch (error) {
@@ -774,10 +870,9 @@ export class MemoryStore {
   private refresh(force = false): void {
     if (this.dir === null) return;
     const at = performance.now();
-    if (!force && at - this.refreshedAt < REFRESH_INTERVAL_MS) return;
+    if (!force && this.refreshedAt !== 0 && at - this.refreshedAt < REFRESH_INTERVAL_MS) return;
     const dir = this.dir;
-    const root = join(dir, MEMORY_ENTRIES_DIRNAME);
-    const stale = (): boolean => digestOf(dir, walkEntryFiles(root)) !== (this.meta("files_digest") ?? "0");
+    const stale = (): boolean => digestOf(dir, walkEntryFiles(dir)) !== (this.meta("files_digest") ?? "0");
     if (stale()) {
       this.write(() => {
         // Another writer may have been between its file and its commit.
@@ -796,8 +891,7 @@ export class MemoryStore {
     const row = this.row(id);
     if (!row || this.dir === null || !row.file) return row;
     const file = join(this.dir, row.file);
-    checkEntryPath(this.dir, file);
-    if (!existsSync(file)) return null;
+    if (!checkEntryPath(this.dir, file)) return null;
     const { entry, idempotencyKey } = parseMemoryEntryMarkdown(readFileSync(file, "utf8"), row.created_at);
     if (entry.id !== id) throw new MemoryValidationError("invalid_entry_file", `${row.file} now holds the id ${entry.id}, not ${id}.`);
     return {
@@ -827,17 +921,22 @@ export class MemoryStore {
    * Returns the path inside the memory directory, or null for a store with
    * no files.
    */
-  private writeEntryFile(entry: MemoryEntry, idempotencyKey: string | null, knownFile: string | null): string | null {
+  private writeEntryFile(
+    entry: MemoryEntry,
+    idempotencyKey: string | null,
+    knownFile: string | null,
+    onPublished?: (file: string) => void,
+  ): string | null {
     if (this.dir === null) return null;
     const rel = knownFile ?? relative(this.dir, memoryEntryFilePath(this.dir, entry.scope, entry.id));
     const file = join(this.dir, rel);
-    checkEntryPath(this.dir, file);
+    const stat = checkEntryPath(this.dir, file);
     let extra: Record<string, string> = {};
     let digest = BigInt(`0x${this.meta("files_digest") ?? "0"}`);
-    if (existsSync(file)) {
+    if (stat) {
       // If the file was edited since it was indexed this token is not the one
       // in the digest, which leaves the digest stale and forces a rebuild.
-      digest ^= fileToken(rel, statSync(file));
+      digest ^= fileToken(rel, stat);
       try {
         extra = parseMemoryEntryMarkdown(readFileSync(file, "utf8")).extra;
       } catch {
@@ -845,6 +944,7 @@ export class MemoryStore {
       }
     }
     writeFileAtomic(file, renderMemoryEntryMarkdown(entry, { idempotencyKey, extra }));
+    onPublished?.(file);
     this.setMeta("files_digest", (digest ^ fileToken(rel, statSync(file))).toString(16));
     return rel;
   }
@@ -861,7 +961,7 @@ export class MemoryStore {
   }
 
   private reindex(dir: string): MemoryRebuildResult {
-    const files = walkEntryFiles(join(dir, MEMORY_ENTRIES_DIRNAME));
+    const files = walkEntryFiles(dir);
     const skipped: MemoryRebuildResult["skipped"] = [];
     const parsed: { file: string; value: MemoryEntryFile }[] = [];
     const ids = new Set<string>();
@@ -952,11 +1052,6 @@ export class MemoryStore {
       .run(entry.id, entry.title, entry.body, searchableTags, entry.scope);
   }
 
-  /** Write the file, then the cache row. */
-  private persist(entry: MemoryEntry, idempotencyKey: string | null = null): void {
-    this.insert(entry, idempotencyKey, this.writeEntryFile(entry, idempotencyKey, null));
-  }
-
   private insert(entry: MemoryEntry, idempotencyKey: string | null, file: string | null): void {
     this.db
       .query(`INSERT INTO memory_entries
@@ -987,6 +1082,7 @@ export class MemoryStore {
   }
 
   put(input: MemoryPutInput): MemoryEntry {
+    const scope = parseMemoryScope(input.scope);
     const workspaceId = validateIdToken("workspaceId", input.workspaceId, "default");
     const idempotencyKey = input.idempotencyKey?.trim() || null;
     const stored = (): MemoryEntry | null => {
@@ -1003,7 +1099,7 @@ export class MemoryStore {
       id: newMemoryId(now),
       workspaceId,
       ownerId: validateIdToken("ownerId", input.ownerId, "operator"),
-      scope: parseMemoryScope(input.scope),
+      scope,
       title: validateText("title", input.title, MAX_TITLE_BYTES),
       body: validateText("body", input.body, MAX_BODY_BYTES),
       tags: validateTags(input.tags),
@@ -1022,7 +1118,7 @@ export class MemoryStore {
       // Another process may have stored this key while we waited for the lock.
       const other = stored();
       if (other) return other;
-      this.persist(entry, idempotencyKey);
+      this.insert(entry, idempotencyKey, this.writeEntryFile(entry, idempotencyKey, null));
       return entry;
     });
   }
@@ -1041,7 +1137,7 @@ export class MemoryStore {
       params.push(validateIdToken("workspaceId", options.workspaceId, "default"));
     }
     const scopes = [
-      ...(options.scope ? [options.scope] : []),
+      ...(options.scope !== undefined ? [options.scope] : []),
       ...(options.scopes ?? []),
     ].map(parseMemoryScope);
     if (scopes.length > 0) {
@@ -1171,10 +1267,28 @@ export class MemoryStore {
         supersededBy: null,
         forgottenAt: null,
       };
-      this.persist(entry);
       const superseded: MemoryEntry = { ...old, supersededBy: entry.id, updatedAt: now };
-      const file = this.writeEntryFile(superseded, oldRow.idempotency_key ?? null, oldRow.file ?? null);
-      this.db.query("UPDATE memory_entries SET superseded_by = ?, updated_at = ?, file = ? WHERE id = ?").run(entry.id, now, file, oldId);
+      // SQLite rolls back its own writes, not a published replacement. Undo
+      // only until the old file points at it, even if cache bookkeeping fails.
+      let pending: string | null = null;
+      try {
+        const replacement = this.writeEntryFile(entry, null, null, (path) => { pending = path; });
+        this.insert(entry, null, replacement);
+        const file = this.writeEntryFile(superseded, oldRow.idempotency_key ?? null, oldRow.file ?? null, () => { pending = null; });
+        this.db.query("UPDATE memory_entries SET superseded_by = ?, updated_at = ?, file = ? WHERE id = ?").run(entry.id, now, file, oldId);
+      } catch (error) {
+        if (pending === null) {
+          // Both files may have changed while SQLite is rolling back.
+          this.refreshedAt = 0;
+        } else {
+          try {
+            if (checkEntryPath(this.dir!, pending)) unlinkSync(pending);
+          } catch (cleanup) {
+            throw new AggregateError([error, cleanup], `Could not roll back replacement ${entry.id} for ${oldId}; check both entries.`);
+          }
+        }
+        throw error;
+      }
       return { superseded, entry };
     });
   }
@@ -1231,10 +1345,8 @@ export class MemoryStore {
     const files: string[] = [];
     for (const scope of this.scopes()) {
       const file = memoryMirrorPath(dir, scope);
-      mkdirSync(dirname(file), { recursive: true });
-      const tmp = `${file}.${process.pid}.tmp`;
-      writeFileSync(tmp, this.renderScopeMarkdown(scope), "utf8");
-      renameSync(tmp, file);
+      checkMemoryPath(dir, file);
+      writeFileAtomic(file, this.renderScopeMarkdown(scope));
       files.push(file);
     }
     return { dir, files };
@@ -1290,12 +1402,6 @@ function renderHotLine(entry: MemoryEntry): string {
   return `- ${entry.pinned ? "[pinned] " : ""}**${entry.title}**: ${clipped} (${entry.id})\n`;
 }
 
-export function memoryMirrorPath(dir: string, scope: MemoryScope): string {
-  if (scope === "operator") return join(dir, "operator.md");
-  const at = scope.indexOf(":");
-  return join(dir, `${scope.slice(0, at)}s`, `${scope.slice(at + 1)}.md`);
-}
-
 function clampLimit(value: number | undefined, max: number, fallback = max): number {
   if (value === undefined) return fallback;
   if (!Number.isInteger(value) || value < 1) throw new MemoryValidationError("invalid_limit", "limit must be a positive integer.");
@@ -1316,7 +1422,9 @@ type LegacyMarker = { migratedAt: number; signature: string | null };
 function readLegacyMarker(dir: string): LegacyMarker | null {
   let text: string;
   try {
-    text = readFileSync(join(dir, MEMORY_LEGACY_MIGRATION_MARKER), "utf8");
+    const file = join(dir, MEMORY_LEGACY_MIGRATION_MARKER);
+    if (!lstatSync(file, { throwIfNoEntry: false })?.isFile()) return null;
+    text = readFileSync(file, "utf8");
   } catch {
     return null;
   }
@@ -1394,9 +1502,9 @@ export type LegacyMemoryMigrationItem = {
   id: string;
   scope: string;
   title: string;
-  /** Path inside the memory directory, or null when the row cannot be exported. */
+  /** Path inside the memory directory, or null when the row has no safe path. */
   file: string | null;
-  action: "write" | "skip";
+  action: "write" | "skip" | "fail";
   reason?: string;
 };
 
@@ -1409,6 +1517,7 @@ export type LegacyMemoryMigrationResult = {
   total: number;
   written: number;
   skipped: number;
+  failed: number;
   items: LegacyMemoryMigrationItem[];
   /** The marker written on apply, or null. */
   markerPath: string | null;
@@ -1416,12 +1525,8 @@ export type LegacyMemoryMigrationResult = {
 
 /** The legacy API never edits text: it only forgets or supersedes. Keep the file's own text. */
 function carryLegacyRemoval(file: string, row: MemoryEntry): boolean {
-  let current: MemoryEntryFile;
-  try {
-    current = parseMemoryEntryMarkdown(readFileSync(file, "utf8"));
-  } catch {
-    return false;
-  }
+  if (row.forgottenAt === null && row.supersededBy === null) return false;
+  const current = parseMemoryEntryMarkdown(readFileSync(file, "utf8"));
   const { entry } = current;
   const forgottenAt = entry.forgottenAt ?? row.forgottenAt;
   const supersededBy = entry.supersededBy ?? row.supersededBy;
@@ -1449,9 +1554,10 @@ export function migrateLegacyMemorySqlite(options: LegacyMemoryMigrationOptions 
   const memoryDir = options.memoryDir ?? resolveMemoryDir(env);
   const legacyPath = options.legacyPath ?? join(memoryDir, MEMORY_LEGACY_DB_FILENAME);
   const result: LegacyMemoryMigrationResult = {
-    dryRun, legacyPath, memoryDir, found: false, total: 0, written: 0, skipped: 0, items: [], markerPath: null,
+    dryRun, legacyPath, memoryDir, found: false, total: 0, written: 0, skipped: 0, failed: 0, items: [], markerPath: null,
   };
-  if (!existsSync(legacyPath)) return result;
+  checkMemoryDir(memoryDir);
+  if (!lstatSync(legacyPath, { throwIfNoEntry: false })?.isFile()) return result;
   result.found = true;
 
   const startedAt = (options.now ?? Date.now)();
@@ -1463,40 +1569,38 @@ export function migrateLegacyMemorySqlite(options: LegacyMemoryMigrationOptions 
   for (const row of rows) {
     const item: LegacyMemoryMigrationItem = { id: row.id, scope: row.scope, title: row.title, file: null, action: "skip" };
     result.items.push(item);
-    let entry: MemoryEntry;
     try {
-      entry = rowToEntry(row);
-      parseMemoryScope(entry.scope);
-      if (!ENTRY_ID.test(entry.id)) throw new MemoryValidationError("invalid_entry_file", `id ${JSON.stringify(entry.id)} cannot name a file.`);
-    } catch (error) {
-      item.reason = error instanceof Error ? error.message : String(error);
-      result.skipped += 1;
-      continue;
-    }
-    const file = memoryEntryFilePath(memoryDir, entry.scope, entry.id);
-    checkEntryPath(memoryDir, file);
-    item.file = relative(memoryDir, file);
-    if (existsSync(file)) {
-      if (since !== undefined && !dryRun && carryLegacyRemoval(file, entry)) {
-        item.action = "write";
-        result.written += 1;
-        continue;
+      const entry = rowToEntry(row);
+      const file = memoryEntryFilePath(memoryDir, entry.scope, entry.id);
+      item.file = relative(memoryDir, file);
+      if (checkEntryPath(memoryDir, file)) {
+        if (since === undefined || dryRun || !carryLegacyRemoval(file, entry)) {
+          item.reason = "file already exists";
+          result.skipped += 1;
+          continue;
+        }
+      } else {
+        const text = renderMemoryEntryMarkdown(entry, {
+          idempotencyKey: row.idempotency_key ?? null,
+          extra: { migratedFrom: "legacy-sqlite" },
+        });
+        // A successful export must also survive reindexing.
+        parseMemoryEntryMarkdown(text);
+        if (!dryRun) writeFileAtomic(file, text);
       }
-      item.reason = "file already exists";
-      result.skipped += 1;
-      continue;
+      item.action = "write";
+      result.written += 1;
+    } catch (error) {
+      item.action = "fail";
+      item.reason = error instanceof Error ? error.message : String(error);
+      result.failed += 1;
     }
-    item.action = "write";
-    result.written += 1;
-    if (dryRun) continue;
-    writeFileAtomic(file, renderMemoryEntryMarkdown(entry, {
-      idempotencyKey: row.idempotency_key ?? null,
-      extra: { migratedFrom: "legacy-sqlite" },
-    }));
   }
 
-  if (!dryRun) {
+  // Keep the last successful watermark so the next open retries failed rows.
+  if (!dryRun && result.failed === 0) {
     const markerPath = join(memoryDir, MEMORY_LEGACY_MIGRATION_MARKER);
+    checkMemoryPath(memoryDir, markerPath);
     writeFileAtomic(markerPath, `${JSON.stringify({
       migratedAt: new Date(startedAt).toISOString(),
       source: basename(legacyPath),

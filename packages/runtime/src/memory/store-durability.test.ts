@@ -1,11 +1,11 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import fs, { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { Database } from "bun:sqlite";
 
-import { MemoryStore, memoryEntryFilePath, parseMemoryEntryMarkdown, type MemoryEntry } from "./store.ts";
+import { MemoryStore, memoryEntryFilePath, migrateLegacyMemorySqlite, parseMemoryEntryMarkdown, type MemoryEntry } from "./store.ts";
 
 let home: string;
 let env: Record<string, string>;
@@ -102,6 +102,38 @@ describe("legacy ledger", () => {
     expect(forgotten.body).toBe("edited by hand");
   });
 
+  test("partial exports count invalid rows and write errors separately and retry without a completion marker", () => {
+    const db = legacyLedger();
+    for (const id of ["bad", "blocked", "good", "timestamp"]) legacyPut(db, id, Date.now());
+    db.query("UPDATE memory_entries SET superseded_by = ? WHERE id = 'bad'").run("next\npinned: true");
+    db.query("UPDATE memory_entries SET ttl_at = ? WHERE id = 'timestamp'").run("bad\\nother: value");
+    const blocked = memoryEntryFilePath(memoryDir, "operator", "blocked");
+    mkdirSync(blocked, { recursive: true });
+    const marker = join(memoryDir, "legacy-migration.json");
+    try {
+      expect(migrateLegacyMemorySqlite({ memoryDir })).toMatchObject({ written: 1, failed: 3, skipped: 0 });
+      const first = migrateLegacyMemorySqlite({ memoryDir, dryRun: false });
+      expect(first).toMatchObject({ written: 1, failed: 3, skipped: 0, markerPath: null });
+      expect(first.items.filter((i) => i.action === "fail").map((i) => i.id)).toEqual(["bad", "blocked", "timestamp"]);
+      expect(existsSync(marker)).toBe(false);
+      expect(existsSync(memoryEntryFilePath(memoryDir, "operator", "bad"))).toBe(false);
+      db.exec("UPDATE memory_entries SET superseded_by = NULL, ttl_at = NULL");
+      rmSync(blocked, { recursive: true });
+      const rename = spyOn(fs, "renameSync").mockImplementationOnce(() => { throw new Error("rename failed"); });
+      try {
+        const retry = migrateLegacyMemorySqlite({ memoryDir, dryRun: false });
+        expect(retry).toMatchObject({ written: 2, failed: 1, skipped: 1, markerPath: null });
+        expect(retry.items.find((i) => i.action === "fail")?.reason).toContain("rename failed");
+      } finally {
+        rename.mockRestore();
+      }
+    } finally {
+      db.close();
+    }
+    expect(openStore().list()).toHaveLength(4);
+    expect(existsSync(marker)).toBe(true);
+  });
+
   test("an expiry too large for a date does not stop the import", () => {
     const db = legacyLedger();
     legacyPut(db, "mem_a", Date.now() - DAY, 9e15);
@@ -164,6 +196,97 @@ describe("hand edits while a store is open", () => {
     first.rebuildIndexFromFiles();
     expect(first.get(a.id)?.workspaceId).toBe("1.10");
   });
+});
+
+test("a cached path naming a directory is never read or rewritten as an entry", () => {
+  const store = openStore();
+  const entry = store.put({ scope: "operator", title: "A", body: "first" });
+  const db = new Database(store.path);
+  try {
+    db.query("UPDATE memory_entries SET file = ? WHERE id = ?").run(join("entries", "operator"), entry.id);
+  } finally {
+    db.close();
+  }
+  expect(() => store.forget(entry.id)).toThrow(/regular/);
+  expect(() => store.supersede(entry.id, { title: "B", body: "second" })).toThrow(/regular/);
+  expect(parseMemoryEntryMarkdown(readFileSync(fileOf(entry), "utf8")).entry).toEqual(entry);
+});
+
+test("a rewrite rechecks the file type after reading the original", () => {
+  let target: string | undefined;
+  const store = new MemoryStore({ env, now: () => {
+    if (target) {
+      rmSync(target);
+      mkdirSync(target);
+    }
+    return Date.now();
+  } });
+  open.push(store);
+  const entry = store.put({ scope: "operator", title: "Old", body: "body" });
+  target = fileOf(entry);
+  expect(() => store.forget(entry.id)).toThrow(/regular/);
+  expect(statSync(target).isDirectory()).toBe(true);
+});
+
+test("a failed second rename leaves only the original active, even after rebuilding", () => {
+  const store = openStore();
+  const original = store.put({ scope: "operator", title: "A", body: "first" });
+  const rename = fs.renameSync;
+  const spy = spyOn(fs, "renameSync").mockImplementation((from, to) => {
+    if (to === fileOf(original)) throw new Error("cannot mark original");
+    rename(from, to);
+  });
+  try {
+    expect(() => store.supersede(original.id, { title: "B", body: "second" })).toThrow(/cannot mark original/);
+    expect(spy).toHaveBeenCalledTimes(2);
+  } finally {
+    spy.mockRestore();
+  }
+  expect(readdirSync(join(memoryDir, "entries", "operator"))).toEqual([`${original.id}.md`]);
+  closeStore(store);
+  const reopened = openStore();
+  expect(reopened.rebuildIndexFromFiles().indexed).toBe(1);
+  expect(reopened.list()).toEqual([original]);
+  expect(reopened.search("second")).toEqual([]);
+});
+
+test("a cache failure after both renames refreshes the open store on the next read", () => {
+  const store = openStore();
+  const original = store.put({ scope: "operator", title: "A", body: "first" });
+  const db = new Database(store.path);
+  try {
+    db.exec(`CREATE TRIGGER reject_update BEFORE UPDATE OF superseded_by ON memory_entries
+      BEGIN SELECT RAISE(ABORT, 'cache failure'); END`);
+  } finally {
+    db.close();
+  }
+  expect(() => store.supersede(original.id, { title: "B", body: "second" })).toThrow(/cache failure/);
+  expect(store.list().map((entry) => entry.title)).toEqual(["B"]);
+});
+
+test("mirror publishing flushes before rename and leaves no temporary file on failure", () => {
+  const store = openStore();
+  store.put({ scope: "operator", title: "A", body: "first" });
+  const mirror = join(home, "mirror");
+  mkdirSync(mirror);
+  const file = join(mirror, "operator.md");
+  writeFileSync(file, "previous");
+  const sync = spyOn(fs, "fsyncSync");
+  const rename = spyOn(fs, "renameSync").mockImplementation(() => {
+    expect(sync).toHaveBeenCalledTimes(1);
+    throw new Error("cannot publish");
+  });
+  try {
+    expect(() => store.syncMarkdownMirror(mirror)).toThrow(/cannot publish/);
+    sync.mockImplementationOnce(() => { throw new Error("cannot flush"); });
+    expect(() => store.syncMarkdownMirror(mirror)).toThrow(/cannot flush/);
+    expect(rename).toHaveBeenCalledTimes(1);
+  } finally {
+    rename.mockRestore();
+    sync.mockRestore();
+  }
+  expect(readdirSync(mirror)).toEqual(["operator.md"]);
+  expect(readFileSync(file, "utf8")).toBe("previous");
 });
 
 test("processes that write together lose nothing and share idempotency keys", async () => {
