@@ -4,6 +4,7 @@ import {
   MEMORY_ENTRIES_DIRNAME,
   MemoryStore,
   MemoryValidationError,
+  isMemoryScope,
   migrateLegacyMemorySqlite,
   type MemoryEntry,
   type MemoryStoreOptions,
@@ -11,12 +12,16 @@ import {
   type MemoryTrust,
 } from "@openscout/runtime/memory";
 
+import { fetchLocalFleetMemoryRadar, localMemoryRadar, renderMemoryRadar, validateRadarOptions } from "../../lib/core/memory-radar.ts";
 import type { ScoutCommandContext } from "../context.ts";
 import { ScoutCliError } from "../errors.ts";
 
 const HELP_FLAGS = new Set(["help", "--help", "-h"]);
 const VALUE_FLAGS = new Set(["--scope", "--title", "--body", "--tags", "--source", "--trust", "--ttl-hours", "--limit", "--max-bytes", "--dir"]);
 const BOOLEAN_FLAGS = new Set(["--pinned", "--include-superseded", "--json"]);
+
+const RADAR_VALUES = new Set(["--scope", "--since", "--max-headers", "--max-bytes", "--timeout"]);
+const RADAR_BOOLEANS = new Set(["--fleet", "--json"]);
 
 export function renderMemoryCommandHelp(): string {
   return [
@@ -28,11 +33,14 @@ export function renderMemoryCommandHelp(): string {
     "  scout memory supersede <oldId> --title <t> --body <b> [--source <ref>] [--pinned]",
     "  scout memory forget <id>",
     "  scout memory hot-block [--scope <scope>]... [--max-bytes <n>]",
+    "  scout memory radar --scope <scope> [--fleet] [--since <cursor>] [--max-headers <n>] [--max-bytes <n>] [--timeout <ms>] [--json]",
     "  scout memory sync [--dir <path>]",
     "  scout memory migrate [--dry-run | --apply] [--json]",
     "  scout memory rebuild [--json]",
     "",
     "Scopes: operator, project:<slug>, role:<name>, repo:<slug>, repo:<owner>/<name>, workspace:<slug>, room:<slug>.",
+    "radar reads local headers. --fleet queries enrolled hosts for repo:*, workspace:*, role:* or room:* only.",
+    "--since is an exclusive updatedAt watermark in milliseconds. --timeout sets the fleet wait (1–5000 ms).",
     "Supersede replaces an entry; forget hides it. Every subcommand takes --json.",
     "",
     "Memory lives in Markdown under $OPENSCOUT_HOME/memory/entries/.",
@@ -55,7 +63,7 @@ type ParsedArgs = {
   booleans: Set<string>;
 };
 
-function parseArgs(args: string[]): ParsedArgs {
+function parseArgs(args: string[], values = VALUE_FLAGS, booleans = BOOLEAN_FLAGS): ParsedArgs {
   const parsed: ParsedArgs = { positionals: [], values: new Map(), booleans: new Set() };
   for (let index = 0; index < args.length; index++) {
     const arg = args[index]!;
@@ -65,12 +73,12 @@ function parseArgs(args: string[]): ParsedArgs {
     }
     const equals = arg.indexOf("=");
     const name = equals > 0 ? arg.slice(0, equals) : arg;
-    if (BOOLEAN_FLAGS.has(name)) {
+    if (booleans.has(name)) {
       if (equals > 0) throw new ScoutCliError(`${name} does not take a value`);
       parsed.booleans.add(name);
       continue;
     }
-    if (!VALUE_FLAGS.has(name)) throw new ScoutCliError(`unknown flag for scout memory: ${name}`);
+    if (!values.has(name)) throw new ScoutCliError(`unknown flag for scout memory: ${name}`);
     let value: string | undefined;
     if (equals > 0) {
       value = arg.slice(equals + 1);
@@ -101,7 +109,7 @@ function positiveInt(parsed: ParsedArgs, name: string): number | undefined {
   const raw = one(parsed, name);
   if (raw === undefined) return undefined;
   const value = Number(raw);
-  if (!Number.isInteger(value) || value < 1) throw new ScoutCliError(`${name} must be a positive integer`);
+  if (!/^\d+$/.test(raw) || !Number.isSafeInteger(value) || value < 1) throw new ScoutCliError(`${name} must be a positive integer`);
   return value;
 }
 
@@ -151,7 +159,7 @@ function renderList(entries: MemoryEntry[] | MemorySearchHit[], empty: string): 
 async function withStore<T>(
   context: ScoutCommandContext,
   run: (store: MemoryStore) => T,
-  options: Pick<MemoryStoreOptions, "autoMigrateLegacy"> = {},
+  options: Pick<MemoryStoreOptions, "autoMigrateLegacy" | "ephemeralIndex"> = {},
 ): Promise<T> {
   let store: MemoryStore | undefined;
   try {
@@ -210,6 +218,29 @@ export async function runMemoryCommand(context: ScoutCommandContext, args: strin
       `Indexed ${value.indexed} entries in ${value.cachePath} (${value.skipped.length} skipped).`,
       ...value.skipped.map(({ file, reason }) => `  ${file}: ${reason}`),
     ].join("\n"));
+    return;
+  }
+
+  if (command === "radar") {
+    const flags = parseArgs(args.slice(1), RADAR_VALUES, RADAR_BOOLEANS);
+    noPositionals(flags, "scout memory radar --scope <scope> [--fleet]");
+    const query = {
+      scope: required(flags, "--scope", "scout memory radar"),
+      sinceCursor: one(flags, "--since"),
+      maxHeaders: positiveInt(flags, "--max-headers"),
+      maxBytes: positiveInt(flags, "--max-bytes"),
+      fanoutTimeoutMs: positiveInt(flags, "--timeout"),
+    };
+    const fleet = flags.booleans.has("--fleet");
+    if (!fleet) {
+      if (!isMemoryScope(query.scope)) throw new ScoutCliError("Invalid memory scope. See scout memory --help.");
+      if (query.fanoutTimeoutMs !== undefined) throw new ScoutCliError("--timeout requires --fleet");
+      validateRadarOptions(query);
+    }
+    const page = fleet
+      ? await fetchLocalFleetMemoryRadar(query, { env: context.env })
+      : await withStore(context, store => localMemoryRadar(query, store), { autoMigrateLegacy: false, ephemeralIndex: true });
+    context.output.writeValue({ mode: fleet ? "fleet" : "local", ...page }, renderMemoryRadar);
     return;
   }
 

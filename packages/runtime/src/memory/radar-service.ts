@@ -104,10 +104,10 @@ export class MemoryRadarService {
   }
 
   localRadar(input: MemoryRadarQuery): MemoryRadarResponse {
-    return this.readLocal(radarQuery(input), this.now());
+    return this.readLocal(radarQuery(input), this.now()).report;
   }
 
-  private readLocal(query: NormalizedMemoryRadarQuery, now: number): MemoryRadarResponse {
+  private readLocal(query: NormalizedMemoryRadarQuery, now: number) {
     const { scope } = query;
     const { hostId } = this.options;
     const headers: MemoryRadarHeader[] = [];
@@ -140,10 +140,11 @@ export class MemoryRadarService {
     }
     const host = describeMemoryRadarHost({ hostId, now, live: { digestCount: headers.length } });
     const ranked = mergeMemoryRadarResponses([{ schema, host, headers }], { ...query, now });
-    return {
+    const report: MemoryRadarResponse = {
       schema, host: { ...host, digestCount: ranked.headers.length }, headers: ranked.headers,
       ...(!clipped && watermark >= 0 ? { nextCursor: String(watermark) } : {}),
     };
+    return { report, clipped };
   }
 
   localFetch({ scope, pointer }: { scope: string; pointer: string }): FetchEnvelope | null {
@@ -202,7 +203,10 @@ export class MemoryRadarService {
       } catch { /* An unreadable checkpoint cannot stand in for a live answer. */ }
       return { schema, host: describeMemoryRadarHost({ hostId, now }), headers: [] };
     });
-    return mergeMemoryRadarResponses([local, ...reports], { ...query, now });
+    const merged = mergeMemoryRadarResponses([local.report, ...reports], { ...query, now });
+    // Echo the exact scope even for empty results. The merge cannot see a
+    // budget cut already applied by the local read.
+    return { ...merged, scope: query.scope, truncated: local.clipped || merged.truncated };
   }
 
   async fetchRadarHeader(header: MemoryRadarHeader, fleet?: Fleet): Promise<Uint8Array> {
