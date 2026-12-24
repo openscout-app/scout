@@ -608,6 +608,16 @@ const REQUIRED_V2_TABLES = ["store_meta", "log", "request_receipt", "work", "wor
  * repair. Idempotent. Leaves `store_meta.schema_version` alone.
  */
 export function applyWorkMigrationPreflight(db: ControlPlaneSqliteDatabase): WorkMigrationPreflightReport {
+  return inImmediateTx(db, () => applyWorkMigrationPreflightInTx(db));
+}
+
+/**
+ * `applyWorkMigrationPreflight` inside a transaction the caller began with
+ * `BEGIN IMMEDIATE`. The DDL and the initial `work_migration` row commit or
+ * roll back with the caller's transaction.
+ */
+export function applyWorkMigrationPreflightInTx(db: ControlPlaneSqliteDatabase): WorkMigrationPreflightReport {
+  assertCallerTransaction(db, "applyWorkMigrationPreflightInTx");
   const tables = new Set(
     db.query<{ name: string }>("SELECT name FROM sqlite_master WHERE type = 'table'").all().map((row) => row.name),
   );
@@ -624,31 +634,29 @@ export function applyWorkMigrationPreflight(db: ControlPlaneSqliteDatabase): Wor
       { found: schemaVersion ?? null },
     );
   }
-  return inImmediateTx(db, () => {
-    db.exec(WORK_MIGRATION_DDL);
-    db.query("INSERT INTO work_migration (singleton, phase) VALUES (1, ?1) ON CONFLICT(singleton) DO NOTHING")
-      .run(WORK_MIGRATION_INITIAL_PHASE);
-    const state = readWorkMigrationState(db);
-    const workRows = db.query<{ n: number }>("SELECT COUNT(*) AS n FROM work").get()!.n;
-    const nestedEdgeWorkIds = db.query<{ id: string }>(
-      `SELECT id FROM work WHERE json_type(data_json,'$.metadata.workSwarmNode.needs') IS NOT NULL
-        OR json_type(data_json,'$.metadata.workSwarmNode.feedsBackTo') IS NOT NULL ORDER BY id`,
-    ).all().map((row) => row.id);
-    const danglingEdgeSourceIds = db.query<{ id: string }>(
-      "SELECT DISTINCT source_id AS id FROM work_edge WHERE source_id NOT IN (SELECT id FROM work) ORDER BY source_id",
-    ).all().map((row) => row.id);
-    const legacyMapRows = db.query<{ n: number }>("SELECT COUNT(*) AS n FROM work_legacy_map").get()!.n;
-    return {
-      ...state,
-      schemaVersion,
-      targetSchemaVersion: WORK_SPINE_SCHEMA_VERSION,
-      workRows,
-      nestedEdgeWorkIds,
-      danglingEdgeSourceIds,
-      legacyMapRows,
-      ready: nestedEdgeWorkIds.length === 0 && danglingEdgeSourceIds.length === 0,
-    };
-  });
+  db.exec(WORK_MIGRATION_DDL);
+  db.query("INSERT INTO work_migration (singleton, phase) VALUES (1, ?1) ON CONFLICT(singleton) DO NOTHING")
+    .run(WORK_MIGRATION_INITIAL_PHASE);
+  const state = readWorkMigrationState(db);
+  const workRows = db.query<{ n: number }>("SELECT COUNT(*) AS n FROM work").get()!.n;
+  const nestedEdgeWorkIds = db.query<{ id: string }>(
+    `SELECT id FROM work WHERE json_type(data_json,'$.metadata.workSwarmNode.needs') IS NOT NULL
+      OR json_type(data_json,'$.metadata.workSwarmNode.feedsBackTo') IS NOT NULL ORDER BY id`,
+  ).all().map((row) => row.id);
+  const danglingEdgeSourceIds = db.query<{ id: string }>(
+    "SELECT DISTINCT source_id AS id FROM work_edge WHERE source_id NOT IN (SELECT id FROM work) ORDER BY source_id",
+  ).all().map((row) => row.id);
+  const legacyMapRows = db.query<{ n: number }>("SELECT COUNT(*) AS n FROM work_legacy_map").get()!.n;
+  return {
+    ...state,
+    schemaVersion,
+    targetSchemaVersion: WORK_SPINE_SCHEMA_VERSION,
+    workRows,
+    nestedEdgeWorkIds,
+    danglingEdgeSourceIds,
+    legacyMapRows,
+    ready: nestedEdgeWorkIds.length === 0 && danglingEdgeSourceIds.length === 0,
+  };
 }
 
 /**

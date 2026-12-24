@@ -50,7 +50,16 @@ import {
   type StoredEventData,
   type WorkEdgeSets,
 } from "./work-codec.js";
-import { applyWorkMigrationPreflight, executeWorkCommit, WORK_COMMIT_STAGING_PHASES, type WorkCommitChange } from "./work-commit.js";
+import {
+  applyWorkMigrationPreflight,
+  executeWorkCommit,
+  setWorkMigrationPhase,
+  WORK_COMMIT_STAGING_PHASES,
+  type WorkCommit,
+  type WorkCommitChange,
+  type WorkCommitResult,
+  type WorkMigrationPreflightReport,
+} from "./work-commit.js";
 import { classifyWorkGraph, type WorkGraphNode, type WorkNodeClassification } from "./work-graph.js";
 
 export const CUTOVER_REHEARSAL_REPORT_VERSION = 1;
@@ -61,6 +70,8 @@ export const CUTOVER_REHEARSAL_DEFAULT_SAMPLE_LIMIT = 50;
 export const CUTOVER_REHEARSAL_DEFAULT_QUARANTINE_LIMIT = 1_000;
 /** Claim generation key the broker keeps beside `workClaim` (see `broker-work-claims.ts`). */
 export const WORK_CLAIM_GENERATION_KEY = "workClaimGeneration";
+/** `work_legacy_map.source` of everything the cutover took in from the aux store. */
+export const WORK_CUTOVER_LEGACY_SOURCE = "control-plane";
 const REHEARSAL_REQUESTER = "scout.cutover-rehearsal";
 const CLAIM_GENERATION_SQL_PATH = `$.metadata.${WORK_CLAIM_GENERATION_KEY}`;
 const CLAIM_SQL_PATH = `$.metadata.${WORK_CLAIM_METADATA_KEY}`;
@@ -174,6 +185,11 @@ export type CutoverRehearsalReport = {
     commits: number;
     /** Preview rows identical to the source record; staged as usual. */
     previewMatches: number;
+    /**
+     * Rows an earlier cutover took in, unchanged on the Spine since (their
+     * `work_legacy_map` digest still matches), restaged from the newer aux record.
+     */
+    previewRefreshes: number;
     preflightReady: boolean;
   };
   parity: {
@@ -268,7 +284,7 @@ function tableNames(db: Db): Set<string> {
 const count = (db: Db, sql: string, ...params: unknown[]): number =>
   Number(db.query<{ n: number }>(sql).get(...params)?.n ?? 0);
 
-function boundedBatch(value: number | undefined, fallback: number, field: string, max = Number.MAX_SAFE_INTEGER): number {
+export function boundedBatch(value: number | undefined, fallback: number, field: string, max = Number.MAX_SAFE_INTEGER): number {
   if (value === undefined) return fallback;
   if (!Number.isSafeInteger(value) || value < 1 || value > max) {
     throw new CutoverRehearsalError("invalid_options", `${field} must be an integer from 1 to ${max}.`, { field, value });
@@ -507,7 +523,8 @@ function inventoryBlockers(inventory: Omit<CutoverInventory, "blockers">): strin
   return blockers;
 }
 
-function buildInventory(aux: Db, spine: Db, paths: CutoverSourcePaths, now: number, batchSize: number, sampleLimit: number): CutoverInventory {
+/** Inventory over two open handles (the apply reads them inside its locks). */
+export function buildInventory(aux: Db, spine: Db, paths: CutoverSourcePaths, now: number, batchSize: number, sampleLimit: number): CutoverInventory {
   const auxInventory = inventoryAux(aux, paths.auxPath, now);
   const partial = {
     version: CUTOVER_REHEARSAL_REPORT_VERSION,
@@ -822,6 +839,525 @@ function sameClassification(a: WorkNodeClassification | undefined, b: WorkNodeCl
     && canonicalWorkJson([...a.loopTargets].sort()) === canonicalWorkJson([...b.loopTargets].sort());
 }
 
+/** What the staging core needs; the rehearsal and the apply differ only here. */
+export type WorkCutoverStageContext = {
+  /** Aux connection holding one read snapshot (or the write lock) for the whole run. */
+  aux: Db;
+  /** Spine the work is staged into; also the store preview rows are compared against. */
+  staged: Db;
+  inventory: CutoverInventory;
+  preflight: WorkMigrationPreflightReport;
+  nodeId: string;
+  now: number;
+  batchSize: number;
+  sampleLimit: number;
+  quarantineLimit: number;
+  limit: number | null;
+  commit: (commit: WorkCommit) => WorkCommitResult;
+  /**
+   * True: a failed batch commit is retried item by item and failures are
+   * quarantined (each commit owns its transaction). False: any failed commit
+   * throws, because inside one outer transaction it may have half-written.
+   */
+  isolateFailures: boolean;
+  requesterId: string;
+  /** Prefix of every commit's idempotency key; unique per apply run. */
+  idemPrefix: string;
+  intentOp: string;
+  /** Called once per staged work record with its normalized source hash. */
+  onStagedWork?: (id: string, hash: string) => void;
+  /** Called once per source event a commit took in (new or already present). */
+  onStagedEvent?: (event: CollaborationEvent) => void;
+};
+
+/**
+ * Stages every aux work item into `ctx.staged` through the real codec and
+ * `work.commit`, then proves record, event, claim, revision, edge and
+ * readiness parity against the source. Shared by the rehearsal (a disposable
+ * snapshot) and the apply (the live Spine inside one transaction).
+ */
+export function stageWorkCutover(ctx: WorkCutoverStageContext): CutoverRehearsalReport {
+  const { aux, staged, inventory, preflight, nodeId, now, batchSize, sampleLimit, quarantineLimit, limit } = ctx;
+  const spine = staged;
+  const quarantine = new Quarantine(quarantineLimit);
+  const spineTables = tableNames(spine);
+  const spineHasWork = spineTables.has("work") && spineTables.has("work_edge");
+  const spineHasMirror = spineTables.has("peer_mirror");
+  const spineHasLegacyMap = spineTables.has("work_legacy_map");
+
+  const counters = {
+    workItemsRead: 0,
+    eventsRead: 0,
+    stagedWork: 0,
+    stagedEvents: 0,
+    commits: 0,
+    previewMatches: 0,
+    previewRefreshes: 0,
+  };
+  const records = { checked: 0, matched: 0, mismatched: new Sampler(sampleLimit) };
+  const edgeParity = { checked: 0, matched: 0, mismatched: new Sampler(sampleLimit) };
+  const eventParity = { works: 0, sourceEvents: 0, stagedEvents: 0, mismatched: new Sampler(sampleLimit) };
+  const claims = { checked: 0, active: 0, matched: 0, mismatched: new Sampler(sampleLimit) };
+  const revisions = { checked: 0, matched: 0, mismatched: new Sampler(sampleLimit) };
+
+  // Unsettled board claims block the cutover whatever happens to work items.
+  if (inventory.board.present && tableNames(aux).has("local_board_claims")) {
+    let claimCursor = "";
+    for (;;) {
+      const rows = aux.query<{ task_id: string; epoch: number; actor: string; until: number }>(
+        "SELECT task_id, epoch, actor, until FROM local_board_claims WHERE task_id > ? ORDER BY task_id LIMIT ?",
+      ).all(claimCursor, batchSize);
+      for (const row of rows) {
+        // The claim token is a live grant: it never enters the report.
+        quarantine.add({
+          reason: "unsettled_board_claim",
+          scope: "board_claim",
+          id: row.task_id,
+          staged: false,
+          message: `Board task ${row.task_id} has an unsettled claim by ${row.actor}; settle or release it before the cutover.`,
+          details: { actor: row.actor, epoch: row.epoch, until: row.until, active: row.until > now },
+        });
+      }
+      if (rows.length < batchSize) break;
+      claimCursor = rows[rows.length - 1]!.task_id;
+    }
+  }
+
+  if (!inventory.aux.hasCollaborationTables) {
+    return finish();
+  }
+
+  // Pass 1: the compact graph index of the ids this run covers.
+  let limitIds: Set<string> | null = null;
+  let truncated = false;
+  if (limit !== null) {
+    const ids = aux.query<{ id: string }>("SELECT id FROM collaboration_records WHERE kind = 'work_item' ORDER BY id LIMIT ?").all(limit + 1).map((row) => row.id);
+    truncated = ids.length > limit;
+    limitIds = new Set(ids.slice(0, limit));
+  }
+  const fullSourceIndex = buildSourceGraphIndex(aux, batchSize);
+  const sourceIndex = limitIds ? new Map([...fullSourceIndex].filter(([id]) => limitIds!.has(id))) : fullSourceIndex;
+
+  const cycleMembers = findParentCycleMembers(fullSourceIndex);
+  for (const id of [...cycleMembers].filter((id) => sourceIndex.has(id)).sort()) {
+    quarantine.add({
+      reason: "parent_cycle",
+      scope: "work",
+      id,
+      staged: false,
+      message: `Work ${id} is on a parent cycle; work.commit would refuse it. Break the cycle in the broker first.`,
+      details: { parentId: fullSourceIndex.get(id)!.parentId },
+    });
+  }
+
+  // Parents that resolve to neither a work item nor a question.
+  const missingParents = [...sourceIndex.entries()].filter(([, entry]) => entry.parentId && !fullSourceIndex.has(entry.parentId));
+  for (let offset = 0; offset < missingParents.length; offset += batchSize) {
+    const slice = missingParents.slice(offset, offset + batchSize);
+    const parentIds = [...new Set(slice.map(([, entry]) => entry.parentId!))];
+    const found = new Set(aux.query<{ id: string }>(`SELECT id FROM collaboration_records WHERE id IN (${placeholders(parentIds.length)})`).all(...parentIds).map((row) => row.id));
+    for (const [id, entry] of slice) {
+      if (found.has(entry.parentId!)) continue;
+      quarantine.add({
+        reason: "dangling_parent",
+        scope: "work",
+        id,
+        staged: true,
+        message: `Work ${id} names parent ${entry.parentId}, which does not exist in the aux store.`,
+        details: { parentId: entry.parentId },
+      });
+    }
+  }
+
+  // Edge targets that are not aux work items.
+  for (const [id, entry] of sourceIndex) {
+    for (const kind of WORK_EDGE_KINDS) {
+      for (const target of entry[kind]) {
+        if (target === id || fullSourceIndex.has(target)) continue;
+        quarantine.add({
+          reason: "dangling_edge_target",
+          scope: "edge",
+          id,
+          staged: true,
+          message: `Work ${id} ${kind} ${target}, which is not a work item in the aux store.`,
+          details: { kind, target },
+        });
+      }
+    }
+  }
+
+  // Pass 2: stage page by page.
+  let cursor = "";
+  let processed = 0;
+  let commitSerial = 0;
+  for (;;) {
+    const take = limit === null ? batchSize : Math.min(batchSize, limit - processed);
+    if (take <= 0) break;
+    const rows = aux.query<AuxRecordRow>(
+      "SELECT * FROM collaboration_records WHERE kind = 'work_item' AND id > ? ORDER BY id LIMIT ?",
+    ).all(cursor, take);
+    if (rows.length === 0) break;
+    cursor = rows[rows.length - 1]!.id;
+    processed += rows.length;
+    counters.workItemsRead += rows.length;
+
+    const batch = new Map<string, { record: WorkItemRecord; hash: string }>();
+    for (const row of rows) {
+      if (quarantine.excluded.has(row.id)) continue;
+      let record: WorkItemRecord;
+      try {
+        record = decodeAuxWorkItemRow(row);
+        const encoded = encodeWorkRecord(record, { authorityNodeId: nodeId });
+        for (const kind of WORK_EDGE_KINDS) {
+          if (encoded.edges[kind]?.includes(record.id)) {
+            throw new WorkCommitError(400, "invalid_graph", `Work ${record.id} lists itself in ${kind}.`, { id: record.id, kind });
+          }
+        }
+        batch.set(row.id, { record, hash: normalizedWorkRecordHash(record) });
+      } catch (error) {
+        const graph = error instanceof WorkCommitError && error.code === "invalid_graph";
+        quarantine.add({
+          reason: graph ? "invalid_graph" : "invalid_record",
+          scope: "work",
+          id: row.id,
+          staged: false,
+          message: (error as Error).message,
+          details: errorDetails(error),
+        });
+      }
+    }
+
+    const previewRevs = new Map<string, number>();
+    if (batch.size > 0 && spineHasWork) {
+      const ids = [...batch.keys()];
+      for (const row of spine.query<{ id: string }>(`SELECT id FROM work WHERE id IN (${placeholders(ids.length)}) ORDER BY id`).all(...ids)) {
+        const preview = readWorkRow(spine, row.id);
+        const source = batch.get(row.id)!;
+        let previewHash: string | null = null;
+        try { previewHash = preview ? normalizedWorkRecordHash(decodeWorkRead(preview).record) : null; } catch {}
+        const sameAuthority = preview?.authorityNodeId === inventory.spine.nodeId;
+        if (preview && previewHash === source.hash && sameAuthority) {
+          previewRevs.set(row.id, preview.rev);
+          counters.previewMatches += 1;
+          continue;
+        }
+        // A row an earlier cutover took in and the Spine never changed since
+        // (a rollback handed work back to the aux store): the aux record is newer.
+        const legacyDigest = spineHasLegacyMap
+          ? spine.query<{ digest: string }>(
+            "SELECT digest FROM work_legacy_map WHERE source = ?1 AND kind = 'work' AND old_id = ?2",
+          ).get(WORK_CUTOVER_LEGACY_SOURCE, row.id)?.digest ?? null
+          : null;
+        if (preview && sameAuthority && previewHash !== null && legacyDigest === previewHash) {
+          previewRevs.set(row.id, preview.rev);
+          counters.previewRefreshes += 1;
+          continue;
+        }
+        batch.delete(row.id);
+        quarantine.add({
+          reason: "conflicting_preview_id",
+          scope: "work",
+          id: row.id,
+          staged: false,
+          message: `The live Spine already holds a preview work row ${row.id} that differs from the aux record.`,
+          details: { previewRev: preview?.rev ?? null, previewAuthorityNodeId: preview?.authorityNodeId ?? null, contentMatches: previewHash === source.hash },
+        });
+      }
+    }
+    if (batch.size > 0 && spineHasMirror) {
+      const ids = [...batch.keys()];
+      for (const row of spine.query<{ id: string; origin_node_id: string }>(
+        `SELECT id, MIN(origin_node_id) AS origin_node_id FROM peer_mirror
+         WHERE coll = 'work' AND deleted = 0 AND id IN (${placeholders(ids.length)}) GROUP BY id ORDER BY id`,
+      ).all(...ids)) {
+        batch.delete(row.id);
+        quarantine.add({
+          reason: "foreign_copy",
+          scope: "work",
+          id: row.id,
+          staged: false,
+          message: `Peer ${row.origin_node_id} mirrors work ${row.id} as its own; two nodes would claim authority.`,
+          details: { originNodeId: row.origin_node_id },
+        });
+      }
+    }
+
+    // Create every surviving record in one commit; isolate failures one by one.
+    const revs = new Map<string, number>();
+    const commitChanges = (changes: WorkCommitChange[], label: string): void => {
+      const result = ctx.commit({
+        requesterId: ctx.requesterId,
+        allowPhase: WORK_COMMIT_STAGING_PHASES,
+        idem: `${ctx.idemPrefix}${label}:${++commitSerial}`,
+        intent: { op: ctx.intentOp, label, ids: changes.map((change) => change.record.id) },
+        ts: now,
+        changes,
+      });
+      counters.commits += 1;
+      for (const work of result.works) revs.set(work.id, work.rev);
+      counters.stagedEvents += result.eventIds.length;
+    };
+    if (batch.size > 0) {
+      const changes = [...batch.values()].map(({ record }) => ({ record, expectedRev: previewRevs.get(record.id) ?? 0 }));
+      try {
+        commitChanges(changes, "stage");
+      } catch (error) {
+        // In one outer transaction a failed commit may have written part of itself: abort everything.
+        if (!ctx.isolateFailures) throw error;
+        for (const change of changes) {
+          try {
+            commitChanges([change], "stage-one");
+          } catch (error) {
+            batch.delete(change.record.id);
+            quarantine.add({
+              reason: error instanceof WorkCommitError && error.code === "invalid_graph" ? "invalid_graph" : "stage_failed",
+              scope: "work",
+              id: change.record.id,
+              staged: false,
+              message: (error as Error).message,
+              details: errorDetails(error),
+            });
+          }
+        }
+      }
+      counters.stagedWork += batch.size;
+      for (const [id, { hash }] of batch) ctx.onStagedWork?.(id, hash);
+    }
+
+    // Events of this page, themselves keyset-paged.
+    const sourceEventDigest = new Map<string, { n: number; hash: ReturnType<typeof createHash> }>();
+    const pageIds = rows.map((row) => row.id);
+    let eventCursor: [string, number, string] = ["", 0, ""];
+    for (;;) {
+      const eventRows = aux.query<AuxEventRow>(
+        `SELECT * FROM collaboration_events
+         WHERE record_id IN (${placeholders(pageIds.length)}) AND (record_id, created_at, id) > (?, ?, ?)
+         ORDER BY record_id, created_at, id LIMIT ?`,
+      ).all(...pageIds, ...eventCursor, batchSize);
+      if (eventRows.length === 0) break;
+      const last = eventRows[eventRows.length - 1]!;
+      eventCursor = [last.record_id, last.created_at, last.id];
+      counters.eventsRead += eventRows.length;
+      const byWork = new Map<string, CollaborationEvent[]>();
+      for (const row of eventRows) {
+        if (!batch.has(row.record_id)) continue;
+        let event: CollaborationEvent;
+        try {
+          event = decodeAuxEventRow(row);
+          encodeWorkEvent(event);
+        } catch (error) {
+          quarantine.add({
+            reason: "invalid_event",
+            scope: "event",
+            id: row.id,
+            staged: false,
+            message: (error as Error).message,
+            details: { workId: row.record_id, recordKind: row.record_kind, ...errorDetails(error) },
+          });
+          continue;
+        }
+        const digest = sourceEventDigest.get(row.record_id) ?? { n: 0, hash: createHash("sha256") };
+        digest.n += 1;
+        digest.hash.update(normalizedWorkEventHash(event));
+        sourceEventDigest.set(row.record_id, digest);
+        const list = byWork.get(row.record_id) ?? [];
+        list.push(event);
+        byWork.set(row.record_id, list);
+      }
+      if (byWork.size > 0) {
+        const changes = [...byWork.entries()].map(([id, events]) => ({
+          record: batch.get(id)!.record,
+          expectedRev: revs.get(id) ?? 1,
+          events,
+        }));
+        try {
+          commitChanges(changes, "events");
+          for (const change of changes) for (const item of change.events) ctx.onStagedEvent?.(item);
+        } catch (error) {
+          if (!ctx.isolateFailures) throw error;
+          for (const change of changes) {
+            for (const event of change.events) {
+              quarantine.add({
+                reason: "stage_failed",
+                scope: "event",
+                id: event.id,
+                staged: false,
+                message: (error as Error).message,
+                details: { workId: change.record.id, ...errorDetails(error) },
+              });
+            }
+          }
+        }
+      }
+      if (eventRows.length < batchSize) break;
+    }
+
+    // Per-id parity for the staged part of this page.
+    for (const [id, source] of batch) {
+      const read = readWorkRow(staged, id);
+      records.checked += 1;
+      if (!read) {
+        records.mismatched.add(id);
+        continue;
+      }
+      const decoded = decodeWorkRead(read).record;
+      if (normalizedWorkRecordHash(decoded) === source.hash) records.matched += 1;
+      else records.mismatched.add(id);
+
+      const sourceEntry = sourceIndex.get(id);
+      edgeParity.checked += 1;
+      if (sourceEntry && canonicalWorkJson([read.needs, read.feedsBackTo]) === canonicalWorkJson([sourceEntry.needs, sourceEntry.feedsBackTo])) {
+        edgeParity.matched += 1;
+      } else {
+        edgeParity.mismatched.add(id);
+      }
+
+      const sourceClaim = source.record.metadata?.[WORK_CLAIM_METADATA_KEY];
+      const sourceGeneration = source.record.metadata?.[WORK_CLAIM_GENERATION_KEY];
+      if (sourceClaim !== undefined || sourceGeneration !== undefined) {
+        claims.checked += 1;
+        const leaseExpiresAt = isPlainObject(sourceClaim) ? sourceClaim.leaseExpiresAt : undefined;
+        if (typeof leaseExpiresAt === "number" && leaseExpiresAt > now) claims.active += 1;
+        const stagedMetadata = decoded.metadata ?? {};
+        const same = canonicalWorkJson([sourceClaim ?? null, sourceGeneration ?? null])
+          === canonicalWorkJson([stagedMetadata[WORK_CLAIM_METADATA_KEY] ?? null, stagedMetadata[WORK_CLAIM_GENERATION_KEY] ?? null]);
+        if (same) claims.matched += 1;
+        else claims.mismatched.add(id);
+      }
+      if (source.record.metadata?.[WORK_REVISION_METADATA_KEY] !== undefined) {
+        revisions.checked += 1;
+        if (decoded.metadata?.[WORK_REVISION_METADATA_KEY] === source.record.metadata[WORK_REVISION_METADATA_KEY]) revisions.matched += 1;
+        else revisions.mismatched.add(id);
+      }
+    }
+
+    // Staged events read back in the same order, compared digest to digest.
+    const stagedIds = [...batch.keys()];
+    const stagedEventDigest = new Map<string, { n: number; hash: ReturnType<typeof createHash> }>();
+    if (stagedIds.length > 0) {
+      let stagedCursor: [string, number, string] = ["", 0, ""];
+      for (;;) {
+        const eventRows = staged.query<{ id: string; work_id: string; created_at: number; data_json: string }>(
+          `SELECT id, work_id, created_at, data_json FROM work_event
+           WHERE work_id IN (${placeholders(stagedIds.length)}) AND (work_id, created_at, id) > (?, ?, ?)
+           ORDER BY work_id, created_at, id LIMIT ?`,
+        ).all(...stagedIds, ...stagedCursor, batchSize);
+        if (eventRows.length === 0) break;
+        const last = eventRows[eventRows.length - 1]!;
+        stagedCursor = [last.work_id, last.created_at, last.id];
+        for (const row of eventRows) {
+          const digest = stagedEventDigest.get(row.work_id) ?? { n: 0, hash: createHash("sha256") };
+          digest.n += 1;
+          digest.hash.update(normalizedWorkEventHash(decodeWorkEvent(JSON.parse(row.data_json) as StoredEventData)));
+          stagedEventDigest.set(row.work_id, digest);
+        }
+        if (eventRows.length < batchSize) break;
+      }
+    }
+    for (const id of stagedIds) {
+      const source = sourceEventDigest.get(id);
+      const target = stagedEventDigest.get(id);
+      eventParity.works += 1;
+      eventParity.sourceEvents += source?.n ?? 0;
+      eventParity.stagedEvents += target?.n ?? 0;
+      const sourceKey = source ? `${source.n}:${source.hash.digest("hex")}` : "0";
+      const targetKey = target ? `${target.n}:${target.hash.digest("hex")}` : "0";
+      if (sourceKey !== targetKey) eventParity.mismatched.add(id);
+    }
+
+    if (rows.length < take) break;
+  }
+
+  // Graph parity over the staged ids.
+  const sourceStates = new Map([...fullSourceIndex].map(([id, entry]) => [id, entry.state]));
+  const sourceGraph = classifyIndex(sourceIndex, sourceStates);
+  const stagedIndex = buildStagedGraphIndex(staged);
+  const stagedStates = new Map([...stagedIndex].map(([id, entry]) => [id, entry.state]));
+  // Work beyond `limit` is not lost, only not reached: answer for it from the source.
+  if (truncated) {
+    for (const [id, state] of sourceStates) if (!sourceIndex.has(id) && !stagedStates.has(id)) stagedStates.set(id, state);
+  }
+  const stagedGraph = classifyIndex(stagedIndex, stagedStates);
+  const graph = {
+    checked: 0,
+    matched: 0,
+    mismatched: { count: 0, sample: [] as GraphParityMismatch[] },
+    sourceBlocked: [...sourceGraph.nodes.values()].filter((node) => node.blocked).length,
+    stagedBlocked: [...stagedGraph.nodes.values()].filter((node) => node.blocked).length,
+    sourceBackEdges: sourceGraph.backEdges,
+    stagedBackEdges: stagedGraph.backEdges,
+  };
+  for (const id of [...new Set([...sourceGraph.nodes.keys(), ...stagedGraph.nodes.keys()])].sort()) {
+    if (quarantine.excluded.has(id)) continue;
+    graph.checked += 1;
+    const source = sourceGraph.nodes.get(id);
+    const target = stagedGraph.nodes.get(id);
+    if (sameClassification(source, target)) {
+      graph.matched += 1;
+      continue;
+    }
+    graph.mismatched.count += 1;
+    if (graph.mismatched.sample.length < sampleLimit) graph.mismatched.sample.push({ id, source: source ?? null, staged: target ?? null });
+  }
+
+  return finish({ truncated, graph });
+
+  function finish(extra?: { truncated: boolean; graph: CutoverRehearsalReport["parity"]["graph"] }): CutoverRehearsalReport {
+    const graphParity = extra?.graph ?? {
+      checked: 0, matched: 0, mismatched: { count: 0, sample: [] }, sourceBlocked: 0, stagedBlocked: 0, sourceBackEdges: 0, stagedBackEdges: 0,
+    };
+    const edgeCounts = { needs: 0, feedsBackTo: 0 };
+    for (const row of staged.query<{ kind: "needs" | "feedsBackTo"; n: number }>("SELECT kind, COUNT(*) AS n FROM work_edge GROUP BY kind").all()) {
+      edgeCounts[row.kind] = Number(row.n);
+    }
+    const parity: CutoverRehearsalReport["parity"] = {
+      records: { checked: records.checked, matched: records.matched, mismatched: records.mismatched.toJSON() },
+      edges: { checked: edgeParity.checked, matched: edgeParity.matched, mismatched: edgeParity.mismatched.toJSON() },
+      events: { works: eventParity.works, sourceEvents: eventParity.sourceEvents, stagedEvents: eventParity.stagedEvents, mismatched: eventParity.mismatched.toJSON() },
+      claims: { checked: claims.checked, active: claims.active, matched: claims.matched, mismatched: claims.mismatched.toJSON() },
+      revisions: { checked: revisions.checked, matched: revisions.matched, mismatched: revisions.mismatched.toJSON() },
+      graph: graphParity,
+    };
+    const blockers = [...inventory.blockers.filter((blocker) => !/^\d+ local_board_claims/.test(blocker))];
+    const truncatedRun = extra?.truncated ?? false;
+    if (truncatedRun) blockers.push(`The rehearsal stopped at limit ${limit}; rehearse every work item before the cutover.`);
+    if (quarantine.size > 0) {
+      const summary = Object.entries(quarantine.counts).map(([reason, n]) => `${reason}=${n}`).join(", ");
+      blockers.push(`${quarantine.size} item(s) quarantined (${summary}).`);
+    }
+    for (const [name, value] of Object.entries(parity)) {
+      const mismatches = (value as { mismatched: { count: number } }).mismatched.count;
+      if (mismatches > 0) blockers.push(`${mismatches} ${name} parity mismatch(es).`);
+    }
+    if (!preflight.ready) blockers.push("The staged Spine preflight reported rows that need repair.");
+    return {
+      version: CUTOVER_REHEARSAL_REPORT_VERSION,
+      generatedAt: Date.now(),
+      nodeId,
+      batchSize,
+      limit,
+      truncated: truncatedRun,
+      inventory,
+      source: { workItemsRead: counters.workItemsRead, eventsRead: counters.eventsRead, questions: inventory.aux.questions },
+      staged: {
+        workItems: counters.stagedWork,
+        events: counters.stagedEvents,
+        edges: edgeCounts,
+        commits: counters.commits,
+        previewMatches: counters.previewMatches,
+        previewRefreshes: counters.previewRefreshes,
+        preflightReady: preflight.ready,
+      },
+      parity,
+      quarantine: quarantine.entries,
+      quarantineCounts: { ...quarantine.counts },
+      quarantineTruncated: quarantine.truncated,
+      blockers,
+      ready: blockers.length === 0,
+    };
+  }
+}
+
 /**
  * Stages every aux work item into a disposable Spine snapshot through the
  * real codec and `work.commit`, then proves record, event, claim, revision,
@@ -868,471 +1404,35 @@ export function rehearseWorkCutover(options: CutoverRehearsalOptions): CutoverRe
         throw new CutoverRehearsalError("source_unreadable", `Cannot snapshot Spine ${path}: ${(error as Error).message}`);
       }
     }
-    const spine = staged;
-    const inventory = buildInventory(aux, spine, options, now, batchSize, sampleLimit);
+    const inventory = buildInventory(aux, staged, options, now, batchSize, sampleLimit);
     if (inventory.spine.nodeId !== null && inventory.spine.nodeId !== nodeId) {
       inventory.blockers.push(`nodeId mismatch: requested ${nodeId}, live Spine belongs to ${inventory.spine.nodeId}.`);
     }
+    if (inventory.spine.migrationPhase === "spine_authoritative") {
+      inventory.blockers.push("The Spine is already authoritative for work; there is nothing to cut over.");
+    }
     if (!inventory.spine.initialized) initializeSpineSchema(staged, { nodeId });
     const preflight = applyWorkMigrationPreflight(staged);
-
-    const quarantine = new Quarantine(quarantineLimit);
-    const spineTables = tableNames(spine);
-    const spineHasWork = spineTables.has("work") && spineTables.has("work_edge");
-    const spineHasMirror = spineTables.has("peer_mirror");
-
-    const counters = {
-      workItemsRead: 0,
-      eventsRead: 0,
-      stagedWork: 0,
-      stagedEvents: 0,
-      commits: 0,
-      previewMatches: 0,
-    };
-    const records = { checked: 0, matched: 0, mismatched: new Sampler(sampleLimit) };
-    const edgeParity = { checked: 0, matched: 0, mismatched: new Sampler(sampleLimit) };
-    const eventParity = { works: 0, sourceEvents: 0, stagedEvents: 0, mismatched: new Sampler(sampleLimit) };
-    const claims = { checked: 0, active: 0, matched: 0, mismatched: new Sampler(sampleLimit) };
-    const revisions = { checked: 0, matched: 0, mismatched: new Sampler(sampleLimit) };
-
-    // Unsettled board claims block the cutover whatever happens to work items.
-    if (inventory.board.present && tableNames(aux).has("local_board_claims")) {
-      let claimCursor = "";
-      for (;;) {
-        const rows = aux.query<{ task_id: string; epoch: number; actor: string; until: number }>(
-          "SELECT task_id, epoch, actor, until FROM local_board_claims WHERE task_id > ? ORDER BY task_id LIMIT ?",
-        ).all(claimCursor, batchSize);
-        for (const row of rows) {
-          // The claim token is a live grant: it never enters the report.
-          quarantine.add({
-            reason: "unsettled_board_claim",
-            scope: "board_claim",
-            id: row.task_id,
-            staged: false,
-            message: `Board task ${row.task_id} has an unsettled claim by ${row.actor}; settle or release it before the cutover.`,
-            details: { actor: row.actor, epoch: row.epoch, until: row.until, active: row.until > now },
-          });
-        }
-        if (rows.length < batchSize) break;
-        claimCursor = rows[rows.length - 1]!.task_id;
-      }
-    }
-
-    if (!inventory.aux.hasCollaborationTables) {
-      return finish();
-    }
-
-    // Pass 1: the compact graph index of the ids this run covers.
-    let limitIds: Set<string> | null = null;
-    let truncated = false;
-    if (limit !== null) {
-      const ids = aux.query<{ id: string }>("SELECT id FROM collaboration_records WHERE kind = 'work_item' ORDER BY id LIMIT ?").all(limit + 1).map((row) => row.id);
-      truncated = ids.length > limit;
-      limitIds = new Set(ids.slice(0, limit));
-    }
-    const fullSourceIndex = buildSourceGraphIndex(aux, batchSize);
-    const sourceIndex = limitIds ? new Map([...fullSourceIndex].filter(([id]) => limitIds!.has(id))) : fullSourceIndex;
-
-    const cycleMembers = findParentCycleMembers(fullSourceIndex);
-    for (const id of [...cycleMembers].filter((id) => sourceIndex.has(id)).sort()) {
-      quarantine.add({
-        reason: "parent_cycle",
-        scope: "work",
-        id,
-        staged: false,
-        message: `Work ${id} is on a parent cycle; work.commit would refuse it. Break the cycle in the broker first.`,
-        details: { parentId: fullSourceIndex.get(id)!.parentId },
-      });
-    }
-
-    // Parents that resolve to neither a work item nor a question.
-    const missingParents = [...sourceIndex.entries()].filter(([, entry]) => entry.parentId && !fullSourceIndex.has(entry.parentId));
-    for (let offset = 0; offset < missingParents.length; offset += batchSize) {
-      const slice = missingParents.slice(offset, offset + batchSize);
-      const parentIds = [...new Set(slice.map(([, entry]) => entry.parentId!))];
-      const found = new Set(aux.query<{ id: string }>(`SELECT id FROM collaboration_records WHERE id IN (${placeholders(parentIds.length)})`).all(...parentIds).map((row) => row.id));
-      for (const [id, entry] of slice) {
-        if (found.has(entry.parentId!)) continue;
-        quarantine.add({
-          reason: "dangling_parent",
-          scope: "work",
-          id,
-          staged: true,
-          message: `Work ${id} names parent ${entry.parentId}, which does not exist in the aux store.`,
-          details: { parentId: entry.parentId },
-        });
-      }
-    }
-
-    // Edge targets that are not aux work items.
-    for (const [id, entry] of sourceIndex) {
-      for (const kind of WORK_EDGE_KINDS) {
-        for (const target of entry[kind]) {
-          if (target === id || fullSourceIndex.has(target)) continue;
-          quarantine.add({
-            reason: "dangling_edge_target",
-            scope: "edge",
-            id,
-            staged: true,
-            message: `Work ${id} ${kind} ${target}, which is not a work item in the aux store.`,
-            details: { kind, target },
-          });
-        }
-      }
-    }
-
-    // Pass 2: stage page by page.
-    let cursor = "";
-    let processed = 0;
-    let commitSerial = 0;
-    for (;;) {
-      const take = limit === null ? batchSize : Math.min(batchSize, limit - processed);
-      if (take <= 0) break;
-      const rows = aux.query<AuxRecordRow>(
-        "SELECT * FROM collaboration_records WHERE kind = 'work_item' AND id > ? ORDER BY id LIMIT ?",
-      ).all(cursor, take);
-      if (rows.length === 0) break;
-      cursor = rows[rows.length - 1]!.id;
-      processed += rows.length;
-      counters.workItemsRead += rows.length;
-
-      const batch = new Map<string, { record: WorkItemRecord; hash: string }>();
-      for (const row of rows) {
-        if (quarantine.excluded.has(row.id)) continue;
-        let record: WorkItemRecord;
-        try {
-          record = decodeAuxWorkItemRow(row);
-          const encoded = encodeWorkRecord(record, { authorityNodeId: nodeId });
-          for (const kind of WORK_EDGE_KINDS) {
-            if (encoded.edges[kind]?.includes(record.id)) {
-              throw new WorkCommitError(400, "invalid_graph", `Work ${record.id} lists itself in ${kind}.`, { id: record.id, kind });
-            }
-          }
-          batch.set(row.id, { record, hash: normalizedWorkRecordHash(record) });
-        } catch (error) {
-          const graph = error instanceof WorkCommitError && error.code === "invalid_graph";
-          quarantine.add({
-            reason: graph ? "invalid_graph" : "invalid_record",
-            scope: "work",
-            id: row.id,
-            staged: false,
-            message: (error as Error).message,
-            details: errorDetails(error),
-          });
-        }
-      }
-
-      const previewRevs = new Map<string, number>();
-      if (batch.size > 0 && spineHasWork) {
-        const ids = [...batch.keys()];
-        for (const row of spine.query<{ id: string }>(`SELECT id FROM work WHERE id IN (${placeholders(ids.length)}) ORDER BY id`).all(...ids)) {
-          const preview = readWorkRow(spine, row.id);
-          const source = batch.get(row.id)!;
-          let previewHash: string | null = null;
-          try { previewHash = preview ? normalizedWorkRecordHash(decodeWorkRead(preview).record) : null; } catch {}
-          const sameAuthority = preview?.authorityNodeId === inventory.spine.nodeId;
-          if (preview && previewHash === source.hash && sameAuthority) {
-            previewRevs.set(row.id, preview.rev);
-            counters.previewMatches += 1;
-            continue;
-          }
-          batch.delete(row.id);
-          quarantine.add({
-            reason: "conflicting_preview_id",
-            scope: "work",
-            id: row.id,
-            staged: false,
-            message: `The live Spine already holds a preview work row ${row.id} that differs from the aux record.`,
-            details: { previewRev: preview?.rev ?? null, previewAuthorityNodeId: preview?.authorityNodeId ?? null, contentMatches: previewHash === source.hash },
-          });
-        }
-      }
-      if (batch.size > 0 && spineHasMirror) {
-        const ids = [...batch.keys()];
-        for (const row of spine.query<{ id: string; origin_node_id: string }>(
-          `SELECT id, MIN(origin_node_id) AS origin_node_id FROM peer_mirror
-           WHERE coll = 'work' AND deleted = 0 AND id IN (${placeholders(ids.length)}) GROUP BY id ORDER BY id`,
-        ).all(...ids)) {
-          batch.delete(row.id);
-          quarantine.add({
-            reason: "foreign_copy",
-            scope: "work",
-            id: row.id,
-            staged: false,
-            message: `Peer ${row.origin_node_id} mirrors work ${row.id} as its own; two nodes would claim authority.`,
-            details: { originNodeId: row.origin_node_id },
-          });
-        }
-      }
-
-      // Create every surviving record in one commit; isolate failures one by one.
-      const revs = new Map<string, number>();
-      const commitChanges = (changes: WorkCommitChange[], label: string): void => {
-        const result = executeWorkCommit(staged!, {
-          requesterId: REHEARSAL_REQUESTER,
-          allowPhase: WORK_COMMIT_STAGING_PHASES,
-          idem: `${label}:${++commitSerial}`,
-          intent: { op: "cutover.rehearsal", label, ids: changes.map((change) => change.record.id) },
-          ts: now,
-          changes,
-        });
-        counters.commits += 1;
-        for (const work of result.works) revs.set(work.id, work.rev);
-        counters.stagedEvents += result.eventIds.length;
-      };
-      if (batch.size > 0) {
-        const changes = [...batch.values()].map(({ record }) => ({ record, expectedRev: previewRevs.get(record.id) ?? 0 }));
-        try {
-          commitChanges(changes, "stage");
-        } catch {
-          for (const change of changes) {
-            try {
-              commitChanges([change], "stage-one");
-            } catch (error) {
-              batch.delete(change.record.id);
-              quarantine.add({
-                reason: error instanceof WorkCommitError && error.code === "invalid_graph" ? "invalid_graph" : "stage_failed",
-                scope: "work",
-                id: change.record.id,
-                staged: false,
-                message: (error as Error).message,
-                details: errorDetails(error),
-              });
-            }
-          }
-        }
-        counters.stagedWork += batch.size;
-      }
-
-      // Events of this page, themselves keyset-paged.
-      const sourceEventDigest = new Map<string, { n: number; hash: ReturnType<typeof createHash> }>();
-      const pageIds = rows.map((row) => row.id);
-      let eventCursor: [string, number, string] = ["", 0, ""];
-      for (;;) {
-        const eventRows = aux.query<AuxEventRow>(
-          `SELECT * FROM collaboration_events
-           WHERE record_id IN (${placeholders(pageIds.length)}) AND (record_id, created_at, id) > (?, ?, ?)
-           ORDER BY record_id, created_at, id LIMIT ?`,
-        ).all(...pageIds, ...eventCursor, batchSize);
-        if (eventRows.length === 0) break;
-        const last = eventRows[eventRows.length - 1]!;
-        eventCursor = [last.record_id, last.created_at, last.id];
-        counters.eventsRead += eventRows.length;
-        const byWork = new Map<string, CollaborationEvent[]>();
-        for (const row of eventRows) {
-          if (!batch.has(row.record_id)) continue;
-          let event: CollaborationEvent;
-          try {
-            event = decodeAuxEventRow(row);
-            encodeWorkEvent(event);
-          } catch (error) {
-            quarantine.add({
-              reason: "invalid_event",
-              scope: "event",
-              id: row.id,
-              staged: false,
-              message: (error as Error).message,
-              details: { workId: row.record_id, recordKind: row.record_kind, ...errorDetails(error) },
-            });
-            continue;
-          }
-          const digest = sourceEventDigest.get(row.record_id) ?? { n: 0, hash: createHash("sha256") };
-          digest.n += 1;
-          digest.hash.update(normalizedWorkEventHash(event));
-          sourceEventDigest.set(row.record_id, digest);
-          const list = byWork.get(row.record_id) ?? [];
-          list.push(event);
-          byWork.set(row.record_id, list);
-        }
-        if (byWork.size > 0) {
-          const changes = [...byWork.entries()].map(([id, events]) => ({
-            record: batch.get(id)!.record,
-            expectedRev: revs.get(id) ?? 1,
-            events,
-          }));
-          try {
-            commitChanges(changes, "events");
-          } catch (error) {
-            for (const change of changes) {
-              for (const event of change.events) {
-                quarantine.add({
-                  reason: "stage_failed",
-                  scope: "event",
-                  id: event.id,
-                  staged: false,
-                  message: (error as Error).message,
-                  details: { workId: change.record.id, ...errorDetails(error) },
-                });
-              }
-            }
-          }
-        }
-        if (eventRows.length < batchSize) break;
-      }
-
-      // Per-id parity for the staged part of this page.
-      for (const [id, source] of batch) {
-        const read = readWorkRow(staged, id);
-        records.checked += 1;
-        if (!read) {
-          records.mismatched.add(id);
-          continue;
-        }
-        const decoded = decodeWorkRead(read).record;
-        if (normalizedWorkRecordHash(decoded) === source.hash) records.matched += 1;
-        else records.mismatched.add(id);
-
-        const sourceEntry = sourceIndex.get(id);
-        edgeParity.checked += 1;
-        if (sourceEntry && canonicalWorkJson([read.needs, read.feedsBackTo]) === canonicalWorkJson([sourceEntry.needs, sourceEntry.feedsBackTo])) {
-          edgeParity.matched += 1;
-        } else {
-          edgeParity.mismatched.add(id);
-        }
-
-        const sourceClaim = source.record.metadata?.[WORK_CLAIM_METADATA_KEY];
-        const sourceGeneration = source.record.metadata?.[WORK_CLAIM_GENERATION_KEY];
-        if (sourceClaim !== undefined || sourceGeneration !== undefined) {
-          claims.checked += 1;
-          const leaseExpiresAt = isPlainObject(sourceClaim) ? sourceClaim.leaseExpiresAt : undefined;
-          if (typeof leaseExpiresAt === "number" && leaseExpiresAt > now) claims.active += 1;
-          const stagedMetadata = decoded.metadata ?? {};
-          const same = canonicalWorkJson([sourceClaim ?? null, sourceGeneration ?? null])
-            === canonicalWorkJson([stagedMetadata[WORK_CLAIM_METADATA_KEY] ?? null, stagedMetadata[WORK_CLAIM_GENERATION_KEY] ?? null]);
-          if (same) claims.matched += 1;
-          else claims.mismatched.add(id);
-        }
-        if (source.record.metadata?.[WORK_REVISION_METADATA_KEY] !== undefined) {
-          revisions.checked += 1;
-          if (decoded.metadata?.[WORK_REVISION_METADATA_KEY] === source.record.metadata[WORK_REVISION_METADATA_KEY]) revisions.matched += 1;
-          else revisions.mismatched.add(id);
-        }
-      }
-
-      // Staged events read back in the same order, compared digest to digest.
-      const stagedIds = [...batch.keys()];
-      const stagedEventDigest = new Map<string, { n: number; hash: ReturnType<typeof createHash> }>();
-      if (stagedIds.length > 0) {
-        let stagedCursor: [string, number, string] = ["", 0, ""];
-        for (;;) {
-          const eventRows = staged.query<{ id: string; work_id: string; created_at: number; data_json: string }>(
-            `SELECT id, work_id, created_at, data_json FROM work_event
-             WHERE work_id IN (${placeholders(stagedIds.length)}) AND (work_id, created_at, id) > (?, ?, ?)
-             ORDER BY work_id, created_at, id LIMIT ?`,
-          ).all(...stagedIds, ...stagedCursor, batchSize);
-          if (eventRows.length === 0) break;
-          const last = eventRows[eventRows.length - 1]!;
-          stagedCursor = [last.work_id, last.created_at, last.id];
-          for (const row of eventRows) {
-            const digest = stagedEventDigest.get(row.work_id) ?? { n: 0, hash: createHash("sha256") };
-            digest.n += 1;
-            digest.hash.update(normalizedWorkEventHash(decodeWorkEvent(JSON.parse(row.data_json) as StoredEventData)));
-            stagedEventDigest.set(row.work_id, digest);
-          }
-          if (eventRows.length < batchSize) break;
-        }
-      }
-      for (const id of stagedIds) {
-        const source = sourceEventDigest.get(id);
-        const target = stagedEventDigest.get(id);
-        eventParity.works += 1;
-        eventParity.sourceEvents += source?.n ?? 0;
-        eventParity.stagedEvents += target?.n ?? 0;
-        const sourceKey = source ? `${source.n}:${source.hash.digest("hex")}` : "0";
-        const targetKey = target ? `${target.n}:${target.hash.digest("hex")}` : "0";
-        if (sourceKey !== targetKey) eventParity.mismatched.add(id);
-      }
-
-      if (rows.length < take) break;
-    }
-
-    // Graph parity over the staged ids.
-    const sourceStates = new Map([...fullSourceIndex].map(([id, entry]) => [id, entry.state]));
-    const sourceGraph = classifyIndex(sourceIndex, sourceStates);
-    const stagedIndex = buildStagedGraphIndex(staged);
-    const stagedStates = new Map([...stagedIndex].map(([id, entry]) => [id, entry.state]));
-    // Work beyond `limit` is not lost, only not reached: answer for it from the source.
-    if (truncated) {
-      for (const [id, state] of sourceStates) if (!sourceIndex.has(id) && !stagedStates.has(id)) stagedStates.set(id, state);
-    }
-    const stagedGraph = classifyIndex(stagedIndex, stagedStates);
-    const graph = {
-      checked: 0,
-      matched: 0,
-      mismatched: { count: 0, sample: [] as GraphParityMismatch[] },
-      sourceBlocked: [...sourceGraph.nodes.values()].filter((node) => node.blocked).length,
-      stagedBlocked: [...stagedGraph.nodes.values()].filter((node) => node.blocked).length,
-      sourceBackEdges: sourceGraph.backEdges,
-      stagedBackEdges: stagedGraph.backEdges,
-    };
-    for (const id of [...new Set([...sourceGraph.nodes.keys(), ...stagedGraph.nodes.keys()])].sort()) {
-      if (quarantine.excluded.has(id)) continue;
-      graph.checked += 1;
-      const source = sourceGraph.nodes.get(id);
-      const target = stagedGraph.nodes.get(id);
-      if (sameClassification(source, target)) {
-        graph.matched += 1;
-        continue;
-      }
-      graph.mismatched.count += 1;
-      if (graph.mismatched.sample.length < sampleLimit) graph.mismatched.sample.push({ id, source: source ?? null, staged: target ?? null });
-    }
-
-    return finish({ truncated, graph });
-
-    function finish(extra?: { truncated: boolean; graph: CutoverRehearsalReport["parity"]["graph"] }): CutoverRehearsalReport {
-      const graphParity = extra?.graph ?? {
-        checked: 0, matched: 0, mismatched: { count: 0, sample: [] }, sourceBlocked: 0, stagedBlocked: 0, sourceBackEdges: 0, stagedBackEdges: 0,
-      };
-      const edgeCounts = { needs: 0, feedsBackTo: 0 };
-      for (const row of staged!.query<{ kind: "needs" | "feedsBackTo"; n: number }>("SELECT kind, COUNT(*) AS n FROM work_edge GROUP BY kind").all()) {
-        edgeCounts[row.kind] = Number(row.n);
-      }
-      const parity: CutoverRehearsalReport["parity"] = {
-        records: { checked: records.checked, matched: records.matched, mismatched: records.mismatched.toJSON() },
-        edges: { checked: edgeParity.checked, matched: edgeParity.matched, mismatched: edgeParity.mismatched.toJSON() },
-        events: { works: eventParity.works, sourceEvents: eventParity.sourceEvents, stagedEvents: eventParity.stagedEvents, mismatched: eventParity.mismatched.toJSON() },
-        claims: { checked: claims.checked, active: claims.active, matched: claims.matched, mismatched: claims.mismatched.toJSON() },
-        revisions: { checked: revisions.checked, matched: revisions.matched, mismatched: revisions.mismatched.toJSON() },
-        graph: graphParity,
-      };
-      const blockers = [...inventory.blockers.filter((blocker) => !/^\d+ local_board_claims/.test(blocker))];
-      const truncatedRun = extra?.truncated ?? false;
-      if (truncatedRun) blockers.push(`The rehearsal stopped at limit ${limit}; rehearse every work item before the cutover.`);
-      if (quarantine.size > 0) {
-        const summary = Object.entries(quarantine.counts).map(([reason, n]) => `${reason}=${n}`).join(", ");
-        blockers.push(`${quarantine.size} item(s) quarantined (${summary}).`);
-      }
-      for (const [name, value] of Object.entries(parity)) {
-        const mismatches = (value as { mismatched: { count: number } }).mismatched.count;
-        if (mismatches > 0) blockers.push(`${mismatches} ${name} parity mismatch(es).`);
-      }
-      if (!preflight.ready) blockers.push("The staged Spine preflight reported rows that need repair.");
-      return {
-        version: CUTOVER_REHEARSAL_REPORT_VERSION,
-        generatedAt: Date.now(),
-        nodeId,
-        batchSize,
-        limit,
-        truncated: truncatedRun,
-        inventory,
-        source: { workItemsRead: counters.workItemsRead, eventsRead: counters.eventsRead, questions: inventory.aux.questions },
-        staged: {
-          workItems: counters.stagedWork,
-          events: counters.stagedEvents,
-          edges: edgeCounts,
-          commits: counters.commits,
-          previewMatches: counters.previewMatches,
-          preflightReady: preflight.ready,
-        },
-        parity,
-        quarantine: quarantine.entries,
-        quarantineCounts: { ...quarantine.counts },
-        quarantineTruncated: quarantine.truncated,
-        blockers,
-        ready: blockers.length === 0,
-      };
-    }
+    // A rolled-back store re-enters through shadow, as the apply does.
+    if (preflight.phase === "rolled_back") setWorkMigrationPhase(staged, "shadow", { expectedPhase: "rolled_back" });
+    const target = staged;
+    return stageWorkCutover({
+      aux,
+      staged: target,
+      inventory,
+      preflight,
+      nodeId,
+      now,
+      batchSize,
+      sampleLimit,
+      quarantineLimit,
+      limit,
+      commit: (commit) => executeWorkCommit(target, commit),
+      isolateFailures: true,
+      requesterId: REHEARSAL_REQUESTER,
+      idemPrefix: "",
+      intentOp: "cutover.rehearsal",
+    });
   } finally {
     try { staged?.close?.(); } catch {}
     closeSnapshot(aux);

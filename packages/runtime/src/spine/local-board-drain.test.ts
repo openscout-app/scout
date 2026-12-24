@@ -136,7 +136,7 @@ test("verified promotion merges native metadata and replays without another revi
   const writer = stage();
   const metadata = { annotations: ["keep"], custom: { priority: 2 }, provenance: { source: "native" } };
   executeWorkCommit(writer.db, {
-    requesterId: "native", idem: "create", intent: "create",
+    allowPhase: [null], requesterId: "native", idem: "create", intent: "create",
     changes: [{ expectedRev: 0, record: {
       id: "canonical", kind: "work_item", title: "Original", createdById: "owner", state: "open",
       acceptanceState: "none", createdAt: 1, updatedAt: 1, metadata,
