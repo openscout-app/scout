@@ -26,7 +26,7 @@ import { SUPPORTED_LOCAL_AGENT_HARNESS_IDS } from "./harness-adapter/catalog-des
 import type { AcpAdapterType } from "./harness-adapter/runtime-descriptors.js";
 import { inPlaceReceipt, sameOwner, surfaceReceipt, type SessionSurfaceKind } from "./in-place/ladder.js";
 import { deliverInPlace, probeInPlace, readTmuxComposerDraft } from "./in-place/deliver.js";
-import { CODEX_APP_BUNDLE_ID } from "./in-place/computer-agent-composer.js";
+import { CODEX_APP_BUNDLE_ID, interruptComputerAgentComposer } from "./in-place/computer-agent-composer.js";
 import { CLAUDE_APP_BUNDLE_ID } from "./in-place/claude-desktop.js";
 import { canResumeOneOffTmuxWorker } from "./broker-cardless-session-reaper.js";
 import { inPlaceSessionForEndpoint } from "./in-place/invoke.js";
@@ -546,15 +546,14 @@ async function actuateObserved(
       if (live.activity === "blocked") {
         return fail("session_blocked", "The session is waiting on a permission prompt or question; refusing GUI interrupt.");
       }
-      const call = deps.computerAgentCall ?? callComputerAgent;
       const bundleId = target.harness === "codex" ? CODEX_APP_BUNDLE_ID : CLAUDE_APP_BUNDLE_ID;
-      const reply = await call("composer.interrupt", {
+      const reply = await interruptComputerAgentComposer({
         bundleId,
         sessionId: target.sessionId,
         harness: target.harness,
         surface: live.location,
-      });
-      return reply.ok ? success(method) : fail("interrupt_failed", reply.error);
+      }, deps.computerAgentCall);
+      return reply.ok ? success(method, reply.detail) : fail("interrupt_failed", reply.detail);
     }
     const delivered = await deliverInPlace({
       ...target, body: prompt, requireExactHarness: true, mode: "steer",
