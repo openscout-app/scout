@@ -82,6 +82,17 @@ describe("401 bodies", () => {
     expect(refined.nextAction).toBe(EXPIRED_ACTION);
     expect(refined.message).toContain(EXPIRED_ACTION);
 
+    // The upgrade route may not answer; the next probe still can.
+    const second = await refineHandshakeAuthClose(guessed,
+      async () => { throw new Error("offline"); },
+      async () => Response.json({ error: "token_revoked", nextAction: REVOKED_ACTION }, { status: 401 }));
+    expect(second.status).toBe("credential_revoked");
+    expect(second.nextAction).toBe(REVOKED_ACTION);
+
+    const healthy = Response.json({ bridgeConnected: false });
+    expect(await readBridgeAuthFailure(healthy)).toBeNull();
+    expect(await healthy.json()).toEqual({ bridgeConnected: false });
+
     expect(await refineHandshakeAuthClose(guessed, async () => { throw new Error("offline"); })).toBe(guessed);
     expect(await refineHandshakeAuthClose(guessed, async () => Response.json({ bridgeConnected: false }))).toBe(guessed);
 

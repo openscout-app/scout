@@ -347,9 +347,12 @@ export async function startScoutMeshMcpBridge(
 
   const wsUrl = resolveBridgeWebSocketUrl(options.relayUrl);
   const healthUrl = `${new URL(options.relayUrl).origin}/healthz`;
-  const fetchHealth = () => fetch(healthUrl, {
+  const fetchWithCredential = (url: string) => fetch(url, {
     headers: { authorization: `Bearer ${options.token}` }, redirect: "error", signal: AbortSignal.timeout(10_000),
   });
+  const fetchHealth = () => fetchWithCredential(healthUrl);
+  // The upgrade route answers a plain GET with the same 401 body it gave the handshake.
+  const fetchUpgrade = () => fetchWithCredential(wsUrl.replace(/^ws/u, "http"));
   const stopForGood = (terminal: TerminalBridgeClose) => {
     if (closed) return;
     closed = true;
@@ -526,7 +529,7 @@ export async function startScoutMeshMcpBridge(
       if (terminal) {
         // Stop reconnecting now; the 401 body, when there is one, only refines the message.
         abandoned = true;
-        void refineHandshakeAuthClose(terminal, fetchHealth).then(stopForGood);
+        void refineHandshakeAuthClose(terminal, fetchUpgrade, fetchHealth).then(stopForGood);
         return;
       }
       const delay = scheduleReconnect();

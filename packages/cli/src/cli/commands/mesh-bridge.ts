@@ -147,9 +147,16 @@ export function readMeshBridgeHostAuthFile(directory: string): MeshBridgeHostAut
   };
 }
 
-/** A refusal recorded before the current credential was linked says nothing about it. */
+/**
+ * The newest refusal a bridge recorded: the supervised one beside its launch
+ * config, or a foreground one beside the bridge config. A refusal from before
+ * the current credential was linked says nothing about it.
+ */
 export function readMeshBridgeRefusal(directory: string, linkedAt?: string | null): HostAuthRefusalRecord | null {
-  const record = readHostAuthRefusalRecord(readJsonFile(meshBridgeRefusalPath(directory)));
+  const record = [meshBridgeRefusalPath(directory), `${meshBridgeConfigPath(directory)}.host-auth`]
+    .map((path) => readHostAuthRefusalRecord(readJsonFile(path)))
+    .filter((entry): entry is HostAuthRefusalRecord => entry !== null)
+    .sort((left, right) => right.at - left.at)[0] ?? null;
   if (!record) return null;
   return linkedAt && record.at < Date.parse(linkedAt) ? null : record;
 }
@@ -636,6 +643,7 @@ async function connectBridge(context: ScoutCommandContext, args: string[]): Prom
     linkedAt: new Date().toISOString(),
   } satisfies MeshBridgeHostAuthFile);
   rmSync(meshBridgeRefusalPath(supportDirectory()), { force: true });
+  rmSync(`${defaultConfigPath()}.host-auth`, { force: true });
   const { token: _dropped, ...kept } = existing ?? { relayUrl };
   const config: ScoutMeshBridgeConfigFile & { enabled: true } = {
     ...kept,
@@ -672,6 +680,7 @@ async function disconnectBridge(context: ScoutCommandContext): Promise<void> {
     deleteKeychainSecret(MESH_BRIDGE_CREDENTIAL_KEYCHAIN_SERVICE);
     rmSync(meshBridgeHostAuthPath(supportDirectory()), { force: true });
     rmSync(meshBridgeRefusalPath(supportDirectory()), { force: true });
+    rmSync(`${configPath}.host-auth`, { force: true });
   }
   if (config && config.tokenKeychainService === MESH_BRIDGE_CREDENTIAL_KEYCHAIN_SERVICE) {
     writeFileSync(configPath, `${JSON.stringify({ ...config, enabled: false }, null, 2)}\n`);

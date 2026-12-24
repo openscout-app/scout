@@ -129,10 +129,8 @@ const MAX_AUTH_FAILURE_BYTES = 16 * 1024;
 
 /** The auth failure a relay response carries, or null when it is not a 401. */
 export async function readBridgeAuthFailure(response: Response): Promise<BridgeAuthFailure | null> {
-  if (response.status !== 401) {
-    void response.body?.cancel().catch(() => {});
-    return null;
-  }
+  // Any other response is left unread for the caller.
+  if (response.status !== 401) return null;
   const text = await response.text().catch(() => "");
   return parseBridgeAuthFailure(text.length > MAX_AUTH_FAILURE_BYTES ? "" : text);
 }
@@ -199,20 +197,25 @@ export function isHandshakeAuthClose(terminal: TerminalBridgeClose): boolean {
 
 /**
  * A WebSocket client never sees the body of a refused upgrade. Ask the relay
- * over HTTPS with the same credential and use its answer when it is a 401;
- * otherwise keep what the close itself said.
+ * over HTTPS with the same credential, each probe in turn, and use the first
+ * 401 it answers; otherwise keep what the close itself said.
  */
 export async function refineHandshakeAuthClose(
   terminal: TerminalBridgeClose,
-  probe: () => Promise<Response>,
+  ...probes: Array<() => Promise<Response>>
 ): Promise<TerminalBridgeClose> {
   if (!isHandshakeAuthClose(terminal)) return terminal;
-  try {
-    const failure = await readBridgeAuthFailure(await probe());
-    return failure ? terminalBridgeCloseFromAuthFailure(failure, terminal.code, terminal.reason) : terminal;
-  } catch {
-    return terminal;
+  for (const probe of probes) {
+    try {
+      const response = await probe();
+      const failure = await readBridgeAuthFailure(response);
+      if (failure) return terminalBridgeCloseFromAuthFailure(failure, terminal.code, terminal.reason);
+      void response.body?.cancel().catch(() => {});
+    } catch {
+      // An unreachable relay says nothing about the credential.
+    }
   }
+  return terminal;
 }
 
 /** What a bridge process leaves behind for `scout mesh bridge status` when the relay refuses its credential. */
