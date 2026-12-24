@@ -80,7 +80,7 @@ export const SCOUT_MCP_LOCAL_OPTIONAL_TOOLS = [
   "herdr_workspaces", "rex_start_agent", "rex_status", "session_send",
   "worktree_changes", "diff_read",
   "memory_radar", "memory_search", "memory_get", "memory_put", "memory_supersede", "memory_forget",
-  "skill_list", "skill_run", "flight_cancel", "label_brief", "label_feed", "label_cancel",
+  "skill_list", "skill_run", "flight_cancel", "work_read", "label_brief", "label_feed", "label_cancel",
   "work_update", "work_retry", "work_move", "work_review", "work_lifecycle",
   "derived_read", "derived_write", "derived_pending",
   "board_read", "board_plan", "task_claim", "task_checkpoint", "task_renew", "task_release",

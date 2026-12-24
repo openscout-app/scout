@@ -23,6 +23,7 @@ import {
   readSafeArtifactPreview,
   SCOUT_ARTIFACTS_APP_URI,
   SCOUT_BOARD_APP_URI,
+  SCOUT_WORK_APP_URI,
   SCOUT_DECISION_APP_URI,
   SCOUT_FLIGHT_TAIL_APP_URI,
   SCOUT_MCP_APP_MIME_TYPE,
@@ -448,14 +449,14 @@ describe("Scout MCP Apps (previews, task lifecycle, persistent panel)", () => {
     expect(await openWorkLink({ ...host, getHostCapabilities: () => ({}) }, url)).toBe("failed");
   });
 
-  test("registers all eight ui:// apps, inline tool bindings, and app-only snapshot/control tools", async () => {
+  test("registers Scout ui:// apps, inline tool bindings, and app-only snapshot/control tools", async () => {
     const tempDir = mkdtempSync(join(tmpdir(), "scout-mcp-apps-"));
     const sampleFile = join(tempDir, "scene1.html");
     writeFileSync(sampleFile, "<div>Scout preview</div>", "utf8");
 
     const server = createScoutMcpServer({
       defaultCurrentDirectory: tempDir,
-      env: { ...offlineBroker, OPENSCOUT_MCP_PROFILE: "default,chat,operator,apps" },
+      env: { ...offlineBroker, OPENSCOUT_MCP_PROFILE: "default,chat,operator,apps,work" },
       dependencies: {
         resolveSenderId: async () => "operator",
         readSessionRadar: async () => { throw new Error("unavailable"); },
@@ -509,10 +510,15 @@ describe("Scout MCP Apps (previews, task lifecycle, persistent panel)", () => {
         SCOUT_ROOMS_APP_URI,
         SCOUT_SHOW_PREVIEW_APP_URI,
         SCOUT_VIEWPORT_APP_URI,
+        SCOUT_WORK_APP_URI,
       ]);
       for (const r of resources.resources) {
         expect(r.mimeType).toBe(SCOUT_MCP_APP_MIME_TYPE);
         const csp = (r._meta as any)?.ui?.csp;
+        if (r.uri === SCOUT_WORK_APP_URI) {
+          expect(csp).toEqual({ frameDomains: [], connectDomains: [], resourceDomains: [] });
+          continue;
+        }
         expect(Array.isArray(csp?.frameDomains)).toBe(true);
         expect(csp.frameDomains).toContain("http://127.0.0.1:43120");
         expect(csp.frameDomains).toContain("http://localhost:43120");
@@ -530,6 +536,7 @@ describe("Scout MCP Apps (previews, task lifecycle, persistent panel)", () => {
         SCOUT_ROOMS_APP_URI,
         SCOUT_SHOW_PREVIEW_APP_URI,
         SCOUT_VIEWPORT_APP_URI,
+        SCOUT_WORK_APP_URI,
       ]) {
         const html = await page(uri);
         expect(html).toContain('<div id="app"></div>');
@@ -578,6 +585,10 @@ describe("Scout MCP Apps (previews, task lifecycle, persistent panel)", () => {
       // decision_read is read-only, so the card never records an answer.
       expect(decisionHtml).not.toContain("Answer Scout decision");
 
+      const workHtml = await page(SCOUT_WORK_APP_URI);
+      expect(workHtml).toContain("scout_work_snapshot");
+      expect(workHtml).toContain("connect-src 'none'; frame-src 'none'");
+      expect(workHtml).not.toMatch(/fetch\s*\(|new (WebSocket|EventSource)|XMLHttpRequest|<script[^>]*src=/);
       const boardHtml = await page(SCOUT_BOARD_APP_URI);
       expect(boardHtml).toContain("<title>Scout Board</title>");
       expect(boardHtml).toContain("scout_board_snapshot");
@@ -587,6 +598,7 @@ describe("Scout MCP Apps (previews, task lifecycle, persistent panel)", () => {
       const byName = new Map(tools.tools.map((t) => [t.name, t]));
 
       expect((byName.get("ask")?._meta as any)?.ui?.resourceUri).toBe(SCOUT_FLIGHT_TAIL_APP_URI);
+      expect((byName.get("work_read")?._meta as any)?.ui?.resourceUri).toBe(SCOUT_WORK_APP_URI);
       expect((byName.get("work_start")?._meta as any)?.ui?.resourceUri).toBe(SCOUT_FLIGHT_TAIL_APP_URI);
       expect((byName.get("flight_get")?._meta as any)?.ui?.resourceUri).toBe(SCOUT_FLIGHT_TAIL_APP_URI);
       expect((byName.get("wait")?._meta as any)?.ui?.resourceUri).toBe(SCOUT_FLIGHT_TAIL_APP_URI);
@@ -1087,4 +1099,40 @@ describe("Scout MCP Apps (previews, task lifecycle, persistent panel)", () => {
       await Promise.all([client.close(), server.close()]);
     }
   });
+});
+
+test("Work launch and app-only refresh share filtered pages, drop expired next once and never forward resume", async () => {
+  const reads: string[] = [];
+  const broker = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(request) {
+    const url = new URL(request.url);
+    reads.push(url.pathname + url.search);
+    if (url.searchParams.get("before")) return Response.json({ error: "page_expired" }, { status: 410 });
+    return Response.json({ schema: "scout.coordination/v1", head: {}, resume: "private", sources: [], asOf: 12,
+      counts: { yours: 0, working: 5, blocked: 1, done: 0 }, partial: true, items: [], next: null });
+  } });
+  const server = createScoutMcpServer({ defaultCurrentDirectory: tmpdir(), env: { OPENSCOUT_MCP_PROFILE: "lean,work" },
+    dependencies: { resolveBrokerUrl: () => broker.url.origin } });
+  const client = new Client({ name: "test", version: "1" });
+  const [a, b] = InMemoryTransport.createLinkedPair();
+  try {
+    await Promise.all([server.connect(a), client.connect(b)]);
+    const args = { schema: "scout.work/v1", lens: "flights", reach: "my_hosts", surface: "pane" };
+    const snapshot = await client.callTool({ name: "scout_work_snapshot", arguments: { ...args, before: "expired" } });
+    expect(snapshot.structuredContent).toMatchObject({ schema: args.schema, surface: "pane", lens: "flights", asOf: 12, next: null });
+    expect(snapshot.structuredContent).not.toHaveProperty("resume");
+    expect(snapshot.structuredContent).not.toHaveProperty("head");
+    const result = await client.callTool({ name: "work_read", arguments: { ...args, surface: "digest" } });
+    expect(result.content).toEqual([{ type: "text", text: "Yours 0 · Working 5 · Blocked 1 · Done 0 · partial" }]);
+    for (const invalid of [{ ...args, flightId: "mixed" }, { ...args, schema: "scout.work/v2" }, { lens: "map" }]) {
+      expect((await client.callTool({ name: "scout_work_snapshot", arguments: invalid })).isError).toBe(true);
+    }
+    expect(reads).toHaveLength(3);
+    expect(reads[0]).toContain("before=expired");
+    expect(reads[1]).toBe("/v1/coordination/work?lens=flights&reach=my_hosts");
+    expect(reads[2]).toBe(reads[1]);
+  } finally {
+    await client.close();
+    await server.close();
+    broker.stop(true);
+  }
 });

@@ -1,3 +1,4 @@
+import { readWorkPage } from "../work-read.ts";
 import { channelReadFailure } from "../schemas.ts";
 import {
   mcpSessionAgentId,
@@ -231,6 +232,12 @@ export function registerScoutMcpAppSurfaces(
 
   registerScoutMcpApps(ctx.server, {
     codex: ctx.codex,
+    readCoordinationWork: ctx.remotePrincipal ? undefined : async input => {
+      if (ctx.call().scope || !isLoopbackProofOrigin(new URL(ctx.deps.resolveBrokerUrl()))) {
+        throw new Error("Work requires a local runtime.");
+      }
+      return readWorkPage(ctx.brokerRequest, input);
+    },
     frameDomains: extraFrameDomains,
     openWork: async (workId, origin) => {
       // Never pass an iframe-supplied URL to the OS or silently switch instances.
