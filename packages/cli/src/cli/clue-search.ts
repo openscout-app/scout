@@ -25,6 +25,7 @@ import { resolveOpenScoutHomeForEnv } from "@openscout/runtime/support-paths";
 const MAX_CLUE_FILES = 2000;
 const MAX_CLUE_DEPTH = 6;
 const GIT_TIMEOUT_MS = 5000;
+const GIT_CONCURRENCY = 8;
 
 export type ClueSearchHit = {
   /** Path of the clue file inside the clues folder, with `/` separators. */
@@ -41,7 +42,9 @@ export type ClueSearchHit = {
   revision: string;
   paths: string[];
   author: ScoutClue["author"];
+  /** What the file says about itself. Nothing checks it against a signed record. */
   trust: ScoutClue["trust"];
+  trustVerified: false;
   source: string[];
   written: string;
   expires: string;
@@ -57,6 +60,8 @@ export type ClueSearchResult = {
   hidden: { moved: number; expired: number; orphaned: number };
   /** Files that are not valid clues. Never offered. */
   malformed: Array<{ file: string; errors: string[] }>;
+  /** True when the folder holds more files than one search reads. */
+  truncated: boolean;
 };
 
 export type ClueSearchInput = {
@@ -76,8 +81,9 @@ export function resolveCluesDirectory(env: NodeJS.ProcessEnv): string {
   return join(resolveOpenScoutHomeForEnv(env), "clues");
 }
 
-function listClueFiles(root: string): string[] {
+function listClueFiles(root: string): { files: string[]; truncated: boolean } {
   const files: string[] = [];
+  let truncated = false;
   const walk = (directory: string, prefix: string, depth: number): void => {
     let entries;
     try {
@@ -87,19 +93,23 @@ function listClueFiles(root: string): string[] {
     }
     entries.sort((a, b) => a.name.localeCompare(b.name));
     for (const entry of entries) {
-      if (files.length >= MAX_CLUE_FILES) return;
+      if (truncated) return;
       if (entry.name.startsWith(".")) continue;
       const relativePath = prefix ? `${prefix}/${entry.name}` : entry.name;
       // Symbolic links are skipped: the folder holds plain files only.
       if (entry.isDirectory()) {
         if (depth < MAX_CLUE_DEPTH) walk(join(directory, entry.name), relativePath, depth + 1);
       } else if (entry.isFile() && entry.name.endsWith(".md")) {
+        if (files.length >= MAX_CLUE_FILES) {
+          truncated = true;
+          return;
+        }
         files.push(relativePath);
       }
     }
   };
   walk(root, "", 0);
-  return files;
+  return { files, truncated };
 }
 
 type GitResult = { ok: boolean; stdout: string };
@@ -116,6 +126,8 @@ function git(cwd: string, args: string[]): Promise<GitResult> {
 }
 
 type Repository = {
+  /** Top level of the work tree. Every later Git call runs here, so pathspecs mean repository paths. */
+  root: string;
   head: string;
   branch: string | null;
   projects: Set<string>;
@@ -126,6 +138,9 @@ type Repository = {
 async function observeRepository(cwd: string): Promise<Repository | null> {
   const head = await git(cwd, ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]);
   if (!head.ok || !head.stdout.trim()) return null;
+  const top = await git(cwd, ["rev-parse", "--show-toplevel"]);
+  const root = top.ok ? top.stdout.replace(/\r?\n$/, "") : "";
+  if (!root) return null;
   const remotes = await git(cwd, ["config", "--get-regexp", "^remote\\..*\\.url$"]);
   const projects = new Set<string>();
   for (const line of remotes.stdout.split("\n")) {
@@ -136,6 +151,7 @@ async function observeRepository(cwd: string): Promise<Repository | null> {
   const branch = await git(cwd, ["symbolic-ref", "--quiet", "--short", "HEAD"]);
   const defaultBranch = await git(cwd, ["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"]);
   return {
+    root,
     head: head.stdout.trim(),
     branch: branch.ok ? branch.stdout.trim() || null : null,
     projects,
@@ -143,7 +159,8 @@ async function observeRepository(cwd: string): Promise<Repository | null> {
   };
 }
 
-async function observeBranch(cwd: string, repository: Repository, branch: string): Promise<ClueVerdictInput["branch"]> {
+async function observeBranch(repository: Repository, branch: string): Promise<ClueVerdictInput["branch"]> {
+  const cwd = repository.root;
   if (repository.branch === branch) return "present";
   let ref: string | null = null;
   for (const candidate of [`refs/heads/${branch}`, `refs/remotes/origin/${branch}`]) {
@@ -163,14 +180,14 @@ async function observeBranch(cwd: string, repository: Repository, branch: string
 /** Observes the facts `clueVerdict` needs. Decides nothing itself. */
 async function observeClue(
   clue: ScoutClue,
-  cwd: string,
   repository: Repository | null,
   now: number,
 ): Promise<ClueVerdictInput> {
   // An expired clue needs no repository, and a clue for another project has none here.
   if (now >= clue.expiresAt || !repository || !repository.projects.has(clue.project)) return { now };
+  const cwd = repository.root;
   const input: ClueVerdictInput = { now, currentRev: repository.head };
-  if (clue.branch) input.branch = await observeBranch(cwd, repository, clue.branch);
+  if (clue.branch) input.branch = await observeBranch(repository, clue.branch);
   if (repository.head === clue.revision) return input;
   const known = await git(cwd, ["cat-file", "-e", `${clue.revision}^{commit}`]);
   if (!known.ok) {
@@ -179,8 +196,12 @@ async function observeClue(
   }
   input.revisionIsAncestor = (await git(cwd, ["merge-base", "--is-ancestor", clue.revision, repository.head])).ok;
   if (clue.paths.length > 0) {
-    const diff = await git(cwd, ["diff", "--name-only", clue.revision, repository.head, "--", ...clue.paths]);
-    if (diff.ok) input.changedFiles = diff.stdout.split("\n").map((line) => line.trim()).filter(Boolean);
+    // Literal pathspecs: a clue path is a path, never pathspec magic. NUL-separated
+    // output keeps names Git would otherwise quote, and they are not trimmed.
+    const diff = await git(cwd, [
+      "--literal-pathspecs", "diff", "--name-only", "-z", "--no-renames", clue.revision, repository.head, "--", ...clue.paths,
+    ]);
+    if (diff.ok) input.changedFiles = diff.stdout.split("\0").filter((name) => name.length > 0);
   } else {
     input.changedFiles = [];
   }
@@ -216,10 +237,13 @@ export async function searchClues(input: ClueSearchInput): Promise<ClueSearchRes
     hits: [],
     hidden: { moved: 0, expired: 0, orphaned: 0 },
     malformed: [],
+    truncated: false,
   };
 
   const matched: Array<{ file: string; clue: ScoutClue }> = [];
-  for (const file of listClueFiles(root)) {
+  const listing = listClueFiles(root);
+  result.truncated = listing.truncated;
+  for (const file of listing.files) {
     const path = join(root, file);
     let parsed: ReturnType<typeof parseClue>;
     try {
@@ -245,8 +269,18 @@ export async function searchClues(input: ClueSearchInput): Promise<ClueSearchRes
 
   const repository = await observeRepository(input.cwd);
   const hits: ClueSearchHit[] = [];
-  for (const { file, clue } of matched) {
-    const outcome = clueVerdict(clue, await observeClue(clue, input.cwd, repository, now));
+  // Git is the slow part. Observe a few clues at a time; the verdicts stay in file order.
+  const observed: ClueVerdictInput[] = new Array(matched.length);
+  let cursor = 0;
+  await Promise.all(Array.from({ length: Math.min(GIT_CONCURRENCY, matched.length) }, async () => {
+    while (cursor < matched.length) {
+      const index = cursor;
+      cursor += 1;
+      observed[index] = await observeClue(matched[index]!.clue, repository, now);
+    }
+  }));
+  for (const [index, { file, clue }] of matched.entries()) {
+    const outcome = clueVerdict(clue, observed[index]!);
     if (outcome.stale && !input.includeStale) {
       result.hidden[outcome.verdict as keyof ClueSearchResult["hidden"]] += 1;
       continue;
@@ -266,6 +300,7 @@ export async function searchClues(input: ClueSearchInput): Promise<ClueSearchRes
       paths: clue.paths,
       author: clue.author,
       trust: clue.trust,
+      trustVerified: false,
       source: clue.source,
       written: new Date(clue.writtenAt).toISOString(),
       expires: new Date(clue.expiresAt).toISOString(),
@@ -282,19 +317,29 @@ function verdictLabel(hit: ClueSearchHit): string {
   return hit.verdict === "unverifiable" ? "unverified" : hit.verdict;
 }
 
+/**
+ * Clue files are untrusted text. Nothing from one reaches a terminal with its
+ * C0 or C1 control characters (escape sequences, carriage returns, bells).
+ */
+export function printable(value: string): string {
+  return value.replace(/\t/g, " ").replace(/[\x00-\x1f\x7f-\x9f\u2028\u2029]/g, "\uFFFD");
+}
+
 function formatClueHit(hit: ClueSearchHit, index: number): string {
   const author = [hit.author.harness, hit.author.agent].filter(Boolean).join("/");
   const lines = [
     `${index + 1}. [${verdictLabel(hit)}] ${hit.file}`,
     `   ${hit.detail}`,
     `   project=${hit.project} scope=${hit.scope}${hit.branch ? ` branch=${hit.branch}` : ""} revision=${hit.revision.slice(0, 12)}`,
-    `   author=${author} trust=${hit.trust} written=${hit.written} expires=${hit.expires}`,
+    `   author=${author} trust=${hit.trust} (self-declared) written=${hit.written} expires=${hit.expires}`,
   ];
   if (hit.paths.length > 0) lines.push(`   paths=${hit.paths.join(", ")}`);
   if (hit.changedPaths.length > 0) lines.push(`   changed=${hit.changedPaths.join(", ")}`);
   if (hit.source.length > 0) lines.push(`   source=${hit.source.join(", ")}`);
-  lines.push(...hit.body.split("\n").map((line) => `   | ${line}`));
-  return lines.join("\n");
+  return [
+    ...lines.map(printable),
+    ...hit.body.split(/\r?\n/).map((line) => `   | ${printable(line)}`),
+  ].join("\n");
 }
 
 export function formatClueSearch(result: ClueSearchResult): string {
@@ -307,7 +352,10 @@ export function formatClueSearch(result: ClueSearchResult): string {
   }
   if (result.malformed.length > 0) {
     lines.push("", `${result.malformed.length} file(s) are not valid clues and were skipped:`);
-    lines.push(...result.malformed.map((entry) => `   ${entry.file}: ${entry.errors[0] ?? "invalid"}`));
+    lines.push(...result.malformed.map((entry) => printable(`   ${entry.file}: ${entry.errors[0] ?? "invalid"}`)));
+  }
+  if (result.truncated) {
+    lines.push("", `Only the first ${MAX_CLUE_FILES} clue files were read; the folder holds more.`);
   }
   return lines.join("\n");
 }

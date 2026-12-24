@@ -295,6 +295,16 @@ describe("clueVerdict", () => {
     expect(clueVerdict(subject, { now: subject.expiresAt }).verdict).toBe("expired");
   });
 
+  test("a clue dated in the future is unverifiable, whatever the repository says", () => {
+    const skew = CLUE_LIMITS.clockSkewMs;
+    expect(clueVerdict(subject, { now: WRITTEN - skew, currentRev: REVISION }).verdict).toBe("fresh");
+    expect(clueVerdict(subject, { now: WRITTEN - skew - 1, currentRev: REVISION })).toMatchObject({
+      verdict: "unverifiable", reason: "written_in_future", offered: false, stale: false,
+    });
+    // Without the check this clue would stay fresh for 50 days from now.
+    expect(clueVerdict(subject, { now: WRITTEN - 20 * DAY, currentRev: REVISION }).verdict).toBe("unverifiable");
+  });
+
   test("unverifiable when the repository is not on this host", () => {
     for (const currentRev of [undefined, null, ""]) {
       expect(clueVerdict(subject, { now, currentRev })).toMatchObject({

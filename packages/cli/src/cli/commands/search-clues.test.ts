@@ -109,7 +109,7 @@ afterEach(() => {
 
 test("a missing clues directory returns nothing and is not created", async () => {
   expect(await search(["query", "needle", "--source", "clues"])).toEqual({
-    q: "needle", source: "clues", hitCount: 0, hits: [], hidden: { moved: 0, expired: 0, orphaned: 0 }, malformed: [],
+    q: "needle", source: "clues", hitCount: 0, hits: [], hidden: { moved: 0, expired: 0, orphaned: 0 }, malformed: [], truncated: false,
   });
   expect(await run(["query", "--source", "clues", "--stale"], { json: false })).toBe("0 clue(s)");
   expect(existsSync(join(home, "clues"))).toBe(false);
@@ -133,6 +133,7 @@ test("a fresh clue is returned with its provenance and verdict", async () => {
     paths: ["src/route.ts"],
     author: { harness: "claude", agent: "lead", session: null },
     trust: "agent",
+    trustVerified: false,
     source: ["task:inv-4821"],
     body: "**Cut:** the return transport needle.",
   });
@@ -142,7 +143,7 @@ test("a fresh clue is returned with its provenance and verdict", async () => {
   expect(text).toContain('1 clue(s) for "needle"');
   expect(text).toContain("1. [fresh] widgets/route--origin.md");
   expect(text).toContain(`project=${PROJECT} scope=project branch=main revision=${firstRevision.slice(0, 12)}`);
-  expect(text).toContain("author=claude/lead trust=agent written=");
+  expect(text).toContain("author=claude/lead trust=agent (self-declared) written=");
   expect(text).toContain("| **Cut:** the return transport needle.");
 });
 
@@ -279,4 +280,72 @@ test("flags that do not apply are refused", async () => {
   await expect(run(["query", "needle", "--source", "clues", "--after", "x"])).rejects.toThrow("--after does not apply to --source clues");
   await expect(run(["query", "needle", "--source", "nope"])).rejects.toThrow("unsupported search source: nope (try: sessions|records|clues)");
   await expect(run(["query", "--source", "sessions"])).rejects.toThrow("search query requires text");
+});
+
+test("drift is found from a subdirectory of the repository", async () => {
+  writeClue("route.md");
+  await commit("src/route.ts", "export const route = 2;\n");
+  mkdirSync(join(repo, "src", "deep"), { recursive: true });
+  for (const cwd of [join(repo, "src"), join(repo, "src", "deep")]) {
+    const result = await search(["query", "needle", "--source", "clues", "--stale"], { cwd });
+    expect(result.hits.map((hit) => [hit.verdict, hit.changedPaths])).toEqual([["moved", ["src/route.ts"]]]);
+  }
+});
+
+test("drift is found on a path Git would quote", async () => {
+  const name = "src/h\u00e9llo w\u00f6rld.ts";
+  firstRevision = await commit(name, "export const a = 1;\n");
+  writeClue("unicode.md", { paths: JSON.stringify([name]) });
+  expect((await search(["query", "needle", "--source", "clues"])).hits.map((hit) => hit.verdict)).toEqual(["fresh"]);
+  await commit(name, "export const a = 2;\n");
+  const result = await search(["query", "needle", "--source", "clues", "--stale"]);
+  expect(result.hits.map((hit) => [hit.verdict, hit.changedPaths])).toEqual([["moved", [name]]]);
+});
+
+test("a clue path is a literal path, never pathspec magic", async () => {
+  writeClue("magic.md", { paths: JSON.stringify(["src", ":(exclude)src/route.ts"]) });
+  writeClue("glob.md", { paths: JSON.stringify(["src/*.md"]) });
+  await commit("src/route.ts", "export const route = 2;\n");
+  await commit("src/notes.md", "notes\n");
+  const result = await search(["query", "needle", "--source", "clues", "--stale"]);
+  expect(result.hits.map((hit) => [hit.file, hit.verdict, hit.changedPaths])).toEqual([
+    ["glob.md", "fresh", []],
+    ["magic.md", "moved", ["src/notes.md", "src/route.ts"]],
+  ]);
+});
+
+test("a clue dated in the future is unverified, not fresh", async () => {
+  writeClue("future.md", { written: new Date(Date.now() + 20 * DAY).toISOString() });
+  writeClue("skew.md", { written: new Date(Date.now() + 60 * 1000).toISOString() });
+  const result = await search(["query", "needle", "--source", "clues"]);
+  expect(result.hits.map((hit) => [hit.file, hit.verdict, hit.reason, hit.offered])).toEqual([
+    ["skew.md", "fresh", "current", true],
+    ["future.md", "unverifiable", "written_in_future", false],
+  ]);
+});
+
+test("control characters from clue files never reach the terminal", async () => {
+  const escape = "\u001b";
+  writeClue(`evil${escape}[2Jname.md`, {}, `needle ${escape}]0;title\u0007 one\rtwo\u009b31m\nsecond line`);
+  writeClue("bad.md", { author: `{ harness: claude, "${escape}[31mkey": value }` });
+  const text = await run(["query", "needle", "--source", "clues"], { json: false });
+  expect(text).not.toMatch(/[\u0000-\u0009\u000b-\u001f\u007f-\u009f]/);
+  expect(text).toContain("evil\uFFFD[2Jname.md");
+  expect(text).toContain("| needle \uFFFD]0;title\uFFFD one\uFFFDtwo\uFFFD31m");
+  expect(text).toContain("| second line");
+  expect(text).toContain("bad.md: unexpected author field: \"\uFFFD[31mkey\"");
+  // JSON output escapes them itself.
+  expect(await run(["query", "needle", "--source", "clues"])).not.toContain(escape);
+});
+
+test("a folder with more files than one search reads says so", async () => {
+  mkdirSync(join(home, "clues"), { recursive: true });
+  for (let index = 0; index <= 2000; index += 1) {
+    writeFileSync(join(home, "clues", `${String(index).padStart(4, "0")}.md`), "x\n");
+  }
+  const result = await search(["query", "needle", "--source", "clues"]);
+  expect(result.truncated).toBe(true);
+  expect(result.malformed.length).toBe(2000);
+  expect(await run(["query", "needle", "--source", "clues"], { json: false }))
+    .toContain("Only the first 2000 clue files were read; the folder holds more.");
 });
