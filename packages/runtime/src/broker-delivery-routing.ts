@@ -14,6 +14,7 @@ import {
   type ScoutCallerContext,
   type ScoutRouteTarget,
 } from "@openscout/protocol";
+import { blocksHostSessionReuse } from "./permission-policy.js";
 
 import { SUPPORTED_SCOUT_HARNESSES } from "./local-agents.js";
 import { executionForBrokerRuntimeProfile } from "./broker-runtime-profiles.js";
@@ -486,7 +487,7 @@ export class BrokerDeliveryRouter {
           .includes(exactSession.nativeSessionId);
         if (!matchesId) return false;
         const owner = snapshot.actors[ep.agentId] ?? snapshot.agents[ep.agentId];
-        return owner?.metadata?.sandbox !== undefined;
+        return blocksHostSessionReuse(ep.harness, owner?.metadata);
       });
       if (ownsSandboxedActor) {
         return {

@@ -455,6 +455,35 @@ describe("broker delivery routing", () => {
     }
   });
 
+  test("exact wake distinguishes Codex modes from Scout policies before touching the host", async () => {
+    for (const [harness, sandbox, allowed, permissionProfile] of [
+      ["codex", "workspace-write", true],
+      ["codex", "workspace-write", false, "external_sandbox"],
+      ["codex", "linux-clean", false],
+      ["codex", { profile: "linux-clean" }, false],
+      ["claude", "workspace-write", false],
+    ] as const) {
+      const runtime = createInMemoryControlRuntime({}, { localNodeId: "node-1" });
+      const sessionId = "4fad8bb9-b4d3-4432-be75-8cfd636e78c0";
+      await runtime.upsertActor({ id: "parent", kind: "session", displayName: "parent", metadata: { sandbox, permissionProfile } });
+      await runtime.upsertEndpoint({ id: "ep", agentId: "parent", nodeId: "node-1", harness, transport: "tmux",
+        state: "idle", sessionId });
+      let wakes = 0;
+      const router = new BrokerDeliveryRouter({
+        runtimeSnapshot: () => runtime.snapshot(), nodeId: "node-1", isInactiveLocalAgent: () => false,
+        wakeExactHarnessSession: async () => {
+          wakes++;
+          return { ok: false, reason: "session_blocked", detail: "waiting" };
+        },
+      });
+      const result = await router.resolveWithImplicitProjectAgent({
+        target: { kind: "session_id", sessionId, harness, forkKey: "thread" },
+      }, { requesterId: "operator", reason: "test" });
+      expect(result).toMatchObject({ sessionWakeReason: allowed ? "session_blocked" : "sandbox_reuse_refused" });
+      expect(wakes).toBe(allowed ? 1 : 0);
+    }
+  });
+
   test("a thread fork key wakes and forks even when the source resolves", async () => {
     const runtime = createInMemoryControlRuntime({}, { localNodeId: "node-1" });
     const sourceId = "4fad8bb9-b4d3-4432-be75-8cfd636e78c0";

@@ -1,3 +1,4 @@
+import { askMobileHarnessSession } from "../mobile/ask-session.ts";
 import { respondSpineSnapshot } from "./spine-fixture.ts";
 import { afterEach, describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
@@ -2935,6 +2936,36 @@ describe("broker-owned live session replies", () => {
       body: "preserve these words", currentDirectory: home, clientMessageId: "retained-reply", sessionDelivery: "in_place_or_resume" };
     return { posts, input, executions: () => executions, downgrade: () => { capabilities = []; } };
   }
+
+  test("a retained mobile reply can release its key only for a matching recorded refusal", async () => {
+    const broker = brokerWithCapability();
+    const original = globalThis.fetch;
+    const rejection = { kind: "rejected", accepted: false, reason: "invalid_target",
+      rejection: { id: "dispatch-1", kind: "unknown", askedLabel: "native-session", sessionWakeReason: "sandbox_session_input_denied" } };
+    let requestId: string | undefined;
+    let matches = false;
+    globalThis.fetch = (async (input, init) => {
+      const request = input instanceof Request ? input : new Request(input, init);
+      const url = new URL(request.url);
+      if (url.pathname === "/v1/deliver") {
+        requestId = (await request.json() as ScoutDeliverRequest).requestId;
+        return jsonResponse(rejection, 422);
+      }
+      if (url.pathname === `/v1/request-receipts/${requestId}`) {
+        return jsonResponse({ receipt: { state: "done", requestId, requesterId: url.searchParams.get("requesterId"),
+          operation: url.searchParams.get("operation"), result: matches ? rejection
+            : { ...rejection, rejection: { ...rejection.rejection, id: "other" } } } });
+      }
+      return original(input, init);
+    }) as typeof fetch;
+    const send = () => askMobileHarnessSession({ sessionId: "native-session", harness: "codex",
+      body: broker.input.body, clientMessageId: broker.input.clientMessageId }, { senderId: "operator", ask: askScoutQuestion });
+    const unproven = await send();
+    expect(unproven).toMatchObject({ ok: false, code: "sandbox_session_input_denied" });
+    expect(unproven).not.toHaveProperty("requestProvenUnaccepted");
+    matches = true;
+    expect(await send()).toMatchObject({ ok: false, code: "sandbox_session_input_denied", requestProvenUnaccepted: true });
+  });
 
   test("requires broker support before submitting and does not trust stale cached capabilities", async () => {
     const unsupported = brokerWithCapability(false);
