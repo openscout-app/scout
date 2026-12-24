@@ -45,6 +45,7 @@ export * from "./agent-runs.js";
 export * from "./budget.js";
 export * from "./agent-broker-feed.js";
 export * from "./durable-actions.js";
+export * from "./deputy.js";
 export * from "./manual-review-occurrences.js";
 export * from "./manual-review-board.js";
 export * from "./observed-status.js";
