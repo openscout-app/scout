@@ -539,6 +539,36 @@ describe("broker local invocation helpers", () => {
     expect(reasonFor("tmux")).toBeNull();
   });
 
+  test("a delivery parked while another app holds the Codex thread waits for its retry", () => {
+    const reasonFor = (state: FlightRecord["state"], dispatchOutcome: Record<string, unknown>) => {
+      const flight = testFlight({
+        id: "held",
+        invocationId: "invocation-1",
+        targetAgentId: "agent-1",
+        state,
+        startedAt: 900,
+        metadata: { dispatchAck: { endpointId: "held-endpoint" }, dispatchOutcome },
+      });
+      const snapshot = createInMemoryControlRuntime({
+        agents: { "agent-1": testAgent() },
+        endpoints: {
+          "held-endpoint": testEndpoint({
+            id: "held-endpoint",
+            transport: "codex_app_server",
+            state: "active",
+            metadata: { lastInvocationId: "invocation-1", lastStartedAt: 1_000 },
+          }),
+        },
+        flights: { held: flight },
+      }, { localNodeId: "node-1" }).snapshot();
+      return staleWorkingFlightReason(snapshot, flight, { isInvocationActive: () => false, bootedAt: 500 });
+    };
+
+    expect(reasonFor("queued", { status: "queued_until_online", reason: "thread_held_externally", checkedAt: 1_100 })).toBeNull();
+    // Without evidence that nothing was submitted, a lost turn is still reported.
+    expect(reasonFor("running", { status: "submitted", checkedAt: 1_100 })).toContain("without a live broker task");
+  });
+
   test("a dead flight reads as what happened to the agent, not as endpoint internals", () => {
     const working = testFlight({
       id: "working",
