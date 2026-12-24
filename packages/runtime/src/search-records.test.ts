@@ -112,6 +112,19 @@ test("requires every term, ignores case, and searches decision answers", () => {
   expect(searchScoutRecords("no-such-term").hits).toEqual([]);
 });
 
+test("case folding and JSON escaping do not hide literal record text", () => {
+  withStore((db) => addInvocation(db, "inv", 'CAFÉ "50%_off" today', 1));
+  expect(searchScoutRecords("50%_off").hitCount).toBe(1);
+  expect(searchScoutRecords("50%_of_").hitCount).toBe(0);
+  expect(["café", '"50%_off"'].map(q => searchScoutRecords(q).hitCount)).toEqual([1, 1]);
+});
+
+test("a long pasted query does not overflow the SQLite expression tree", () => {
+  const query = Array.from({ length: 1100 }, (_, i) => "word" + i).join(" ");
+  withStore((db) => addInvocation(db, "inv", query, 1));
+  expect(searchScoutRecords(query).hitCount).toBe(1);
+});
+
 test("matches record text, not record structure", () => {
   withStore(seedMixed);
 

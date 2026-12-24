@@ -285,7 +285,8 @@ const ROLE_AUTONOMY_ALIASES: Readonly<Record<string, NonNullable<RoleLimitsConfi
 export function parseRoleAutonomy(value: unknown): RoleLimitsConfig["autonomy"] {
   const raw = asString(value)?.trim().toLowerCase();
   if (!raw) return undefined;
-  return ROLE_AUTONOMY_ALIASES[raw.replaceAll("_", "-")] ?? "read";
+  const key = raw.replaceAll("_", "-");
+  return Object.hasOwn(ROLE_AUTONOMY_ALIASES, key) ? ROLE_AUTONOMY_ALIASES[key] : "read";
 }
 
 function parseLimitsConfig(raw: Record<string, unknown> | undefined): RoleLimitsConfig | undefined {

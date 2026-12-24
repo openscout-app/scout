@@ -14,6 +14,7 @@ import {
   type ScoutClue,
 } from "@openscout/protocol";
 import { resolveOpenScoutHomeForEnv } from "@openscout/runtime/support-paths";
+import { printable } from "../lib/core/printable.ts";
 
 /**
  * Read-only search over the operator's clue files (`scout.clue/v1`) under
@@ -315,14 +316,6 @@ export async function searchClues(input: ClueSearchInput): Promise<ClueSearchRes
 
 function verdictLabel(hit: ClueSearchHit): string {
   return hit.verdict === "unverifiable" ? "unverified" : hit.verdict;
-}
-
-/**
- * Clue files are untrusted text. Nothing from one reaches a terminal with its
- * C0 or C1 control characters (escape sequences, carriage returns, bells).
- */
-export function printable(value: string): string {
-  return value.replace(/\t/g, " ").replace(/[\x00-\x1f\x7f-\x9f\u2028\u2029]/g, "\uFFFD");
 }
 
 function formatClueHit(hit: ClueSearchHit, index: number): string {

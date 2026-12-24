@@ -98,9 +98,11 @@ function readAttentionState(metadata: DurableCheckbackMetadata, firedAt: number)
   const checked = validateScoutRoutineAttentionBudget(metadata.attentionBudget);
   if (!checked.ok) return { kind: "held", reason: "invalid_budget" };
   const ledger = readScoutRoutineOfferLedger(metadata.offerLedger);
-  if (!ledger) {
+  const recoveryEnd = firedAt + scoutRoutineAttentionHorizonMs(checked.budget);
+  // A clock rollback or a corrupt future timestamp must not silence a routine indefinitely.
+  if (!ledger || ledger.posts.some(at => at > firedAt) || (ledger.heldUntil ?? 0) > recoveryEnd) {
     // Cannot prove what was last offered: stay quiet for one full horizon, then start over.
-    return { kind: "held", reason: "unknown_history", ledger: { posts: [], heldUntil: firedAt + scoutRoutineAttentionHorizonMs(checked.budget) } };
+    return { kind: "held", reason: "unknown_history", ledger: { posts: [], heldUntil: recoveryEnd } };
   }
   return { kind: "budget", budget: checked.budget, ledger };
 }
@@ -307,6 +309,8 @@ export class RoutineRunner {
       let pendingContractPosts = 0;
       const lastFingerprint = typeof metadata.lastFingerprint === "string" ? metadata.lastFingerprint : undefined;
       let fingerprint: string | undefined;
+      const offeredFingerprints = new Set<string>();
+      let pendingPosts = 0;
       let suppressedPosts = 0;
       let suppressionReason: ScoutRoutineSuppressionReason | undefined;
       // Held back for want of attention, not for want of news: the state is still unoffered.
@@ -328,11 +332,14 @@ export class RoutineRunner {
       const post: SandboxFunction = async (arg) => {
         const input = (typeof arg === "string" ? { text: arg } : arg) as { text?: unknown; links?: unknown } | null;
         if (!input || typeof input.text !== "string") throw new Error("scout.post takes a string or { text, links }");
-        if (posts.length + suppressedPosts >= SCOUT_ROUTINE_LIMITS.postsPerRun) throw new Error(`a routine posts at most ${SCOUT_ROUTINE_LIMITS.postsPerRun} times per run`);
+        if (posts.length + pendingPosts + suppressedPosts >= SCOUT_ROUTINE_LIMITS.postsPerRun) throw new Error(`a routine posts at most ${SCOUT_ROUTINE_LIMITS.postsPerRun} times per run`);
         if (fingerprint !== undefined && fingerprint === lastFingerprint) return hold("unchanged_fingerprint");
         if (attention.kind === "held") return hold(attention.reason);
         if (attention.kind === "budget") {
-          const reason = scoutRoutineAttentionDecision(attention.budget, ledger!, this.now());
+          // Parallel calls reserve capacity until the post succeeds or fails.
+          const now = this.now();
+          const offers = pendingPosts ? { ...ledger!, posts: [...ledger!.posts, ...Array<number>(pendingPosts).fill(now)] } : ledger!;
+          const reason = scoutRoutineAttentionDecision(attention.budget, offers, now);
           if (reason) return hold(reason);
         }
         if (contractBudget) {
@@ -342,13 +349,18 @@ export class RoutineRunner {
           pendingContractPosts += 1;
         }
         const links = Array.isArray(input.links) ? input.links as ScoutPostLink[] : undefined;
+        const postingFingerprint = fingerprint;
+        pendingPosts += 1;
         let created: { id: string };
         try {
           created = await this.deps.post({ routine: leased, text: input.text, links });
         } catch (error) {
           if (contractBudget) pendingContractPosts = Math.max(0, pendingContractPosts - 1);
           throw error;
+        } finally {
+          pendingPosts -= 1;
         }
+        if (postingFingerprint !== undefined) offeredFingerprints.add(postingFingerprint);
         const postedAt = this.now();
         posts.push(created.id);
         postTimestamps.push(postedAt);
@@ -402,8 +414,10 @@ export class RoutineRunner {
         ...(suppressedPosts ? { suppressedPosts, suppressionReason } : {}),
         ...(fingerprint !== undefined ? { fingerprint } : {}),
       };
-      // Remember the fingerprint unless news was held back for attention: that state is still owed.
-      const nextFingerprint = fingerprint !== undefined && result.ok && !heldForAttention ? fingerprint : lastFingerprint;
+      // The fingerprint identifies the state, not a post. Only a wholly
+      // withheld state is still owed when the next window opens.
+      const nextFingerprint = fingerprint !== undefined && result.ok && (!heldForAttention || offeredFingerprints.has(fingerprint))
+        ? fingerprint : lastFingerprint;
       const nextLedger = ledger && attention.kind === "budget"
         ? pruneLedger(attention.budget, ledger, completedAt)
         : ledger && contractBudget

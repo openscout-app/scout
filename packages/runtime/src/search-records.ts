@@ -236,8 +236,11 @@ function searchTable(
   sinceMs: number | undefined,
   limit: number,
 ): ScoutRecordSearchHit[] {
-  const where = terms.map(() => `instr(lower(${spec.haystack}), ?) > 0`);
-  const params: Array<string | number> = [...terms];
+  // SQLite lower() only folds ASCII; a quoted term can also be escaped in
+  // data_json. Use a bounded prefilter and verify every term on decoded values.
+  const candidates = terms.filter(term => /^[\x21-\x7e]+$/.test(term) && !/["\\]/.test(term)).slice(0, 16);
+  const where = candidates.map(() => `instr(lower(${spec.haystack}), ?) > 0`);
+  const params: Array<string | number> = [...candidates];
   if (sinceMs !== undefined) {
     where.push(`${spec.at} >= ?`);
     params.push(sinceMs);
@@ -248,7 +251,7 @@ function searchTable(
   for (let offset = 0; hits.length < limit; offset += pageSize) {
     const rows = db
       .query<Record<string, unknown>>(
-        `SELECT ${spec.columns} FROM ${spec.table} WHERE ${where.join(" AND ")} ORDER BY ${spec.at} DESC, id DESC LIMIT ? OFFSET ?`,
+        `SELECT ${spec.columns} FROM ${spec.table} WHERE ${where.join(" AND ") || "1"} ORDER BY ${spec.at} DESC, id DESC LIMIT ? OFFSET ?`,
       )
       .all(...params, pageSize, offset);
     for (const row of rows) {

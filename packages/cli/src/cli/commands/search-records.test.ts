@@ -56,6 +56,36 @@ test("--source records prints record hits with their pointers, newest first", as
   expect(stdout).toContain("conversation=conv-1 flight=flight-9");
 });
 
+test("--source records prints control-free lines without changing JSON values", async () => {
+  seedStore();
+  const db = openRuntimeSqliteDatabase(resolveScoutRecordStorePath());
+  const task = "orchard\x1b[31m note\x07";
+  try {
+    db.query("UPDATE invocation SET requester_id = ?, conversation_id = ?, data_json = ? WHERE id = 'inv-1'")
+      .run("operator\x9b", "conv\r1", JSON.stringify({ task }));
+  } finally {
+    db.close?.();
+  }
+  const args = ["query", "orchard", "--source", "records"];
+  const { stdout } = await run(args);
+  expect(stdout).toContain("note");
+  expect(stdout).not.toMatch(/[\x07\x1b\x9b\r]/);
+  expect(JSON.parse((await run(args, "json")).stdout).hits[1].snippet).toBe(task);
+});
+
+test("--source records keeps the other hits when an impossible record date is stored", async () => {
+  seedStore();
+  const db = openRuntimeSqliteDatabase(resolveScoutRecordStorePath());
+  try {
+    db.exec("UPDATE invocation SET created_at = 9000000000000000 WHERE id = 'inv-1'");
+  } finally {
+    db.close?.();
+  }
+  const { stdout } = await run(["query", "orchard", "--source", "records"]);
+  expect(stdout).toContain("ask inv-1  unknown time");
+  expect(stdout).toContain("decision dec-1");
+});
+
 test("--source records honors --days, --limit and JSON output", async () => {
   seedStore();
 

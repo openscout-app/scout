@@ -1,7 +1,7 @@
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createHash, randomBytes } from "node:crypto";
 import { tmpdir } from "node:os";
-import { basename, dirname, join, relative } from "node:path";
+import { basename, dirname, join, relative, sep } from "node:path";
 
 import { Database } from "bun:sqlite";
 
@@ -438,14 +438,18 @@ const ENTRY_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
 
 /** Path of an entry's Markdown file, inside the memory directory. */
 export function memoryEntryFilePath(dir: string, scope: MemoryScope, id: string): string {
+  scope = parseMemoryScope(scope);
+  if (!ENTRY_ID.test(id)) throw new MemoryValidationError("invalid_entry_file", "Invalid memory entry id.");
   if (scope === "operator") return join(dir, MEMORY_ENTRIES_DIRNAME, "operator", `${id}.md`);
   const at = scope.indexOf(":");
   return join(dir, MEMORY_ENTRIES_DIRNAME, `${scope.slice(0, at)}s`, scope.slice(at + 1), `${id}.md`);
 }
 
 function isoOrNull(value: number | null): string {
-  // A Date holds at most 8.64e15 ms; a later expiry means "never" either way.
-  return value === null ? "null" : new Date(Math.min(value, 8.64e15)).toISOString();
+  if (value === null) return "null";
+  const date = new Date(value);
+  // Legacy ledgers allow epoch milliseconds beyond the ISO date range.
+  return Number.isFinite(date.getTime()) ? date.toISOString() : String(value);
 }
 
 /** Deterministic front-matter Markdown for one entry: the same entry always renders the same bytes. */
@@ -537,7 +541,9 @@ export function parseMemoryEntryMarkdown(text: string, fallbackTime = 0): Memory
     if (at <= 0 || line.trimStart().startsWith("#")) continue;
     const key = line.slice(0, at).trim();
     const raw = line.slice(at + 1).trim();
-    if (FRONT_MATTER_KEYS.has(key)) fields.set(key, frontMatterValue(key, raw));
+    // Bare identity tokens are strings even when they look like JSON (null, 1e3).
+    if (["id", "workspace", "owner"].includes(key) && !raw.startsWith('"')) fields.set(key, raw);
+    else if (FRONT_MATTER_KEYS.has(key)) fields.set(key, frontMatterValue(key, raw));
     else extra[key] = raw;
   }
   let body = source.slice(bodyStart);
@@ -547,6 +553,10 @@ export function parseMemoryEntryMarkdown(text: string, fallbackTime = 0): Memory
   const id = fileText(fields.get("id"));
   if (!id || !ENTRY_ID.test(id)) {
     throw new MemoryValidationError("invalid_entry_file", "memory entry file needs an id of letters, digits, _ or -.");
+  }
+  const supersededBy = fileText(fields.get("supersededBy"));
+  if (supersededBy !== null && !ENTRY_ID.test(supersededBy)) {
+    throw new MemoryValidationError("invalid_entry_file", "supersededBy must name a memory entry.");
   }
   const title = fileText(fields.get("title"));
   if (!title) throw new MemoryValidationError("missing_title", "memory entry file needs a title.");
@@ -567,13 +577,28 @@ export function parseMemoryEntryMarkdown(text: string, fallbackTime = 0): Memory
     createdAt,
     updatedAt: fileTime("updatedAt", fields.get("updatedAt"), createdAt)!,
     ttlAt: fileTime("expiresAt", fields.get("expiresAt"), null),
-    supersededBy: fileText(fields.get("supersededBy")),
+    supersededBy,
     forgottenAt: fileTime("forgottenAt", fields.get("forgottenAt"), null),
   };
   return { entry, idempotencyKey: fileText(fields.get("idempotencyKey")), extra };
 }
 
 type EntryFileStat = { file: string; size: number; mtimeMs: number };
+// A cached filename must stay inside entries, including after a directory
+// is replaced by a link between indexing and a later rewrite.
+function checkEntryPath(dir: string, file: string): void {
+  const parts = relative(dir, file).split(sep);
+  let current = dir;
+  if (parts[0] !== MEMORY_ENTRIES_DIRNAME) {
+    throw new MemoryValidationError("invalid_entry_file", "Entry path is outside the entries directory.");
+  }
+  for (const part of parts) {
+    current = join(current, part);
+    if (lstatSync(current, { throwIfNoEntry: false })?.isSymbolicLink()) {
+      throw new MemoryValidationError("invalid_entry_file", "Entry paths cannot contain symbolic links.");
+    }
+  }
+}
 function walkEntryFiles(root: string): EntryFileStat[] {
   const out: EntryFileStat[] = [];
   const visit = (dir: string): void => {
@@ -588,15 +613,15 @@ function walkEntryFiles(root: string): EntryFileStat[] {
       const file = join(dir, name);
       let stat;
       try {
-        stat = statSync(file);
+        stat = lstatSync(file);
       } catch {
         continue;
       }
       if (stat.isDirectory()) visit(file);
-      else if (name.endsWith(".md")) out.push({ file, size: stat.size, mtimeMs: stat.mtimeMs });
+      else if (stat.isFile() && name.endsWith(".md")) out.push({ file, size: stat.size, mtimeMs: stat.mtimeMs });
     }
   };
-  visit(root);
+  if (lstatSync(root, { throwIfNoEntry: false })?.isDirectory()) visit(root);
   return out;
 }
 
@@ -617,8 +642,8 @@ function warnMemory(message: string): void {
 
 function writeFileAtomic(file: string, text: string): void {
   mkdirSync(dirname(file), { recursive: true });
-  const tmp = `${file}.${process.pid}.tmp`;
-  writeFileSync(tmp, text, "utf8");
+  const tmp = `${file}.${randomBytes(8).toString("hex")}.tmp`;
+  writeFileSync(tmp, text, { encoding: "utf8", flag: "wx" });
   renameSync(tmp, file);
 }
 
@@ -709,8 +734,12 @@ export class MemoryStore {
         const rows = this.db.query("SELECT * FROM memory_entries").all() as EntryRow[];
         for (const row of rows) {
           if (row.file && existsSync(join(dir, row.file))) continue;
-          const file = this.writeEntryFile(rowToEntry(row), row.idempotency_key ?? null, null);
-          this.db.query("UPDATE memory_entries SET file = ? WHERE id = ?").run(file, row.id);
+          try {
+            const file = this.writeEntryFile(rowToEntry(row), row.idempotency_key ?? null, null);
+            this.db.query("UPDATE memory_entries SET file = ? WHERE id = ?").run(file, row.id);
+          } catch {
+            // Skip legacy rows whose scope or id cannot be represented safely as an entry file.
+          }
         }
         this.setMeta("truth", "markdown");
       });
@@ -767,6 +796,7 @@ export class MemoryStore {
     const row = this.row(id);
     if (!row || this.dir === null || !row.file) return row;
     const file = join(this.dir, row.file);
+    checkEntryPath(this.dir, file);
     if (!existsSync(file)) return null;
     const { entry, idempotencyKey } = parseMemoryEntryMarkdown(readFileSync(file, "utf8"), row.created_at);
     if (entry.id !== id) throw new MemoryValidationError("invalid_entry_file", `${row.file} now holds the id ${entry.id}, not ${id}.`);
@@ -801,6 +831,7 @@ export class MemoryStore {
     if (this.dir === null) return null;
     const rel = knownFile ?? relative(this.dir, memoryEntryFilePath(this.dir, entry.scope, entry.id));
     const file = join(this.dir, rel);
+    checkEntryPath(this.dir, file);
     let extra: Record<string, string> = {};
     let digest = BigInt(`0x${this.meta("files_digest") ?? "0"}`);
     if (existsSync(file)) {
@@ -1186,10 +1217,10 @@ export class MemoryStore {
       const meta = [
         `id \`${entry.id}\``,
         `trust ${entry.trust}`,
-        `verified ${new Date(entry.verifiedAt).toISOString()}`,
+        `verified ${isoOrNull(entry.verifiedAt)}`,
         ...(entry.sourceRef ? [`source ${entry.sourceRef}`] : []),
         ...(entry.tags.length ? [`tags ${entry.tags.join(", ")}`] : []),
-        ...(entry.ttlAt !== null ? [`expires ${new Date(entry.ttlAt).toISOString()}`] : []),
+        ...(entry.ttlAt !== null ? [`expires ${isoOrNull(entry.ttlAt)}`] : []),
       ];
       lines.push(meta.join(" · "), "", entry.body.trimEnd(), "");
     }
@@ -1443,6 +1474,7 @@ export function migrateLegacyMemorySqlite(options: LegacyMemoryMigrationOptions 
       continue;
     }
     const file = memoryEntryFilePath(memoryDir, entry.scope, entry.id);
+    checkEntryPath(memoryDir, file);
     item.file = relative(memoryDir, file);
     if (existsSync(file)) {
       if (since !== undefined && !dryRun && carryLegacyRemoval(file, entry)) {

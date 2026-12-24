@@ -1104,9 +1104,14 @@ export class SpineWriter {
     const pageSize = pragma("page_size");
     const pagesBefore = pragma("page_count");
     const freePagesBefore = pragma("freelist_count");
-    this.db.exec("PRAGMA wal_checkpoint(TRUNCATE);");
+    const checkpoint = () => {
+      // SQLite reports a pinned WAL in the result row, not as an exception.
+      const result = this.db.query<{ busy: number }>("PRAGMA wal_checkpoint(TRUNCATE)").get();
+      if (result?.busy) throw new Error("WAL checkpoint busy; retry reclaimSpace after active readers finish.");
+    };
+    checkpoint();
     this.db.exec("VACUUM;");
-    this.db.exec("PRAGMA wal_checkpoint(TRUNCATE);");
+    checkpoint();
     const pagesAfter = pragma("page_count");
     return {
       pageSize,
@@ -1245,34 +1250,8 @@ export class SpineWriter {
 
     const { coll, id, logOp } = commandMeta(cmd);
     const currentRev = this.readCurrentRevInTx(coll, id);
-    if (cmd.op === "invocation.create" && currentRev > 0 && !cmd.allowExistingId) {
-      throw new SpineError(409, "immutable_record", `Invocation ${id} is immutable and already exists.`, { id });
-    }
-
-    const plannedDelivery = cmd.op === "delivery.claim"
-      ? this.planDeliveryClaimInTx(cmd, now)
-      : cmd.op === "delivery.settle"
-        ? this.planDeliverySettleInTx(cmd, now)
-        : null;
-
-    // Validate message immutability BEFORE inserting into log so rejected writes never advance seq.
-    if (cmd.op === "message.post") {
-      const existingMsg = this.db.query<{ conversation_id: string }>(SPINE_MESSAGE_EXISTING_SQL).get(cmd.record.id);
-      if (existingMsg) {
-        if (existingMsg.conversation_id !== cmd.record.conversationId) {
-          throw new SpineError(
-            409,
-            "immutable_conversation",
-            `Message ${cmd.record.id} belongs to conversation ${existingMsg.conversation_id} and cannot move to ${cmd.record.conversationId}.`,
-            { id: cmd.record.id, existingConversationId: existingMsg.conversation_id, requestedConversationId: cmd.record.conversationId },
-          );
-        }
-        if (!cmd.allowExistingId) {
-          throw new SpineError(409, "immutable_record", `Message ${cmd.record.id} already exists.`, { id: cmd.record.id });
-        }
-      }
-    }
-
+    // Reserve the key before state-dependent checks so even immutable retries
+    // report expiry. A rejected command rolls back the log insert with the batch.
     const nextRev = currentRev + 1;
     try {
       this.db.query(SPINE_INSERT_LOG_CMD_SQL).run(now, coll, id, nextRev, logOp, scopedIdem);
@@ -1292,6 +1271,33 @@ export class SpineWriter {
     }
     const seq = this.db.query<{ seq: number }>(SPINE_LAST_INSERT_ROWID_SQL).get()!.seq;
 
+    if (cmd.op === "invocation.create" && currentRev > 0 && !cmd.allowExistingId) {
+      throw new SpineError(409, "immutable_record", `Invocation ${id} is immutable and already exists.`, { id });
+    }
+
+    const plannedDelivery = cmd.op === "delivery.claim"
+      ? this.planDeliveryClaimInTx(cmd, now)
+      : cmd.op === "delivery.settle"
+        ? this.planDeliverySettleInTx(cmd, now)
+        : null;
+
+    if (cmd.op === "message.post") {
+      const existingMsg = this.db.query<{ conversation_id: string }>(SPINE_MESSAGE_EXISTING_SQL).get(cmd.record.id);
+      if (existingMsg) {
+        if (existingMsg.conversation_id !== cmd.record.conversationId) {
+          throw new SpineError(
+            409,
+            "immutable_conversation",
+            `Message ${cmd.record.id} belongs to conversation ${existingMsg.conversation_id} and cannot move to ${cmd.record.conversationId}.`,
+            { id: cmd.record.id, existingConversationId: existingMsg.conversation_id, requestedConversationId: cmd.record.conversationId },
+          );
+        }
+        if (!cmd.allowExistingId) {
+          throw new SpineError(409, "immutable_record", `Message ${cmd.record.id} already exists.`, { id: cmd.record.id });
+        }
+      }
+    }
+
     const committedRecord = this.applyDomainInTx(cmd, seq, nextRev, now, preparedMessage, plannedDelivery);
     const resultJson = committedRecord ? JSON.stringify(committedRecord) : null;
 
@@ -1299,7 +1305,7 @@ export class SpineWriter {
     // and migrated commands carry their original (possibly old) timestamps, and
     // dating their receipts by those would let pruning drop a receipt written
     // seconds ago. Retention must count from when the key became replayable.
-    const receiptCreatedAt = Math.max(Date.now(), Number.isFinite(now) ? now : 0);
+    const receiptCreatedAt = Date.now();
     this.db.query(SPINE_INSERT_RECEIPT_SQL)
       .run(receiptRequester, cmd.op, idemKey, payloadHash, seq, coll, id, nextRev, resultJson, receiptCreatedAt);
 

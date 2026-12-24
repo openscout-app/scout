@@ -152,8 +152,10 @@ export function readMeshBridgeHostAuthFile(directory: string): MeshBridgeHostAut
  * config, or a foreground one beside the bridge config. A refusal from before
  * the current credential was linked says nothing about it.
  */
-export function readMeshBridgeRefusal(directory: string, linkedAt?: string | null): HostAuthRefusalRecord | null {
-  const record = [meshBridgeRefusalPath(directory), `${meshBridgeConfigPath(directory)}.host-auth`]
+export function readMeshBridgeRefusal(directory: string, linkedAt?: string | null, includeForeground = true): HostAuthRefusalRecord | null {
+  const paths = [meshBridgeRefusalPath(directory)];
+  if (includeForeground) paths.push(`${meshBridgeConfigPath(directory)}.host-auth`);
+  const record = paths
     .map((path) => readHostAuthRefusalRecord(readJsonFile(path)))
     .filter((entry): entry is HostAuthRefusalRecord => entry !== null)
     .sort((left, right) => right.at - left.at)[0] ?? null;
@@ -510,7 +512,9 @@ export function resolveMeshBridgeHostAuth(input: {
   now?: number;
 }): HostAuthReadout | null {
   const stored = readMeshBridgeHostAuthFile(input.directory);
-  const refusal = readMeshBridgeRefusal(input.directory, stored?.linkedAt);
+  // A separate foreground run can use its own token. Its failure is not
+  // evidence against the credential of a running service.
+  const refusal = readMeshBridgeRefusal(input.directory, stored?.linkedAt, !input.bridgeConnected);
   if (!stored && !refusal && !input.hasCredential) return null;
   return deriveHostAuth({
     expiresAt: stored?.expiresAt ?? null,

@@ -60,6 +60,11 @@ describe("401 bodies", () => {
       .toBe(`bridge: credential_revoked (HTTP 401); stopping reconnect. ${REVOKED_ACTION}`);
   });
 
+  test("the 401 body limit counts UTF-8 bytes, not code units", async () => {
+    const response = Response.json({ error: "token_expired", nextAction: "界".repeat(6000) }, { status: 401 });
+    expect(await readBridgeAuthFailure(response)).toEqual({ status: "credential_revoked", error: null, nextAction: null });
+  });
+
   test("a body that is not JSON falls back to the re-link message", async () => {
     const failure = await readBridgeAuthFailure(new Response("<html>Unauthorized</html>", { status: 401 }));
     expect(failure).toEqual({ status: "credential_revoked", error: null, nextAction: null });
