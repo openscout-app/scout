@@ -1136,6 +1136,7 @@ describe("Spine Hard Kernel — schema, writer, reader & invariants", () => {
 
       kernel.writer.gcExpiredEndpoints(200);
       kernel.writer.compactLog(2);
+      kernel.writer.pruneExpiredReceipts({ now: Date.now() });
       kernel.writer.getJournalSyncJson();
       kernel.writer.setJournalSyncJson(null);
       const auditMirror = kernel.createShadowMirror();

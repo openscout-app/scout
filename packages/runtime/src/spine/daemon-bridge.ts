@@ -12,6 +12,11 @@ import {
 } from "./legacy-migrator.js";
 import { assertSafeJournalPath, assertSafeSpineStoragePaths } from "./path-safety.js";
 import type { SpineHead, SpineSynchronousMode } from "./types.js";
+import {
+  SPINE_RECEIPT_PRUNE_DEFAULT_BATCH,
+  SPINE_RECEIPT_PRUNE_MAX_BATCH,
+  SPINE_RECEIPT_RETENTION_DEFAULT_MS,
+} from "./writer.js";
 
 export type SpineEndpointGcStats = {
   enabled: boolean;
@@ -30,7 +35,23 @@ export type SpineDaemonStatus = {
   migrationReport: LegacyJournalMigrationReport;
   migrationError: string | null;
   endpointGc: SpineEndpointGcStats;
+  receiptPrune: SpineReceiptPruneStats;
 };
+
+export type SpineReceiptPruneStats = {
+  enabled: boolean;
+  intervalMs: number;
+  retentionMs: number;
+  batchSize: number;
+  maxBatchesPerRun: number;
+  runs: number;
+  deletedTotal: number;
+  lastRunAt: number | null;
+  lastDeleted: number;
+  lastError: string | null;
+};
+
+export type SpineReceiptPruneRunResult = { deleted: number; batches: number; hasMore: boolean };
 
 export type SpineStartupGateLike = {
   admits(method: string | undefined, requestTarget?: string): boolean;
@@ -46,6 +67,16 @@ export type SpineDaemonBridgeOptions = {
   blobsDir?: string;
   synchronous?: SpineSynchronousMode;
   endpointGcIntervalMs?: number;
+  /** How often to prune expired idempotency receipts; 0 disables. Env: OPENSCOUT_SPINE_RECEIPT_PRUNE_INTERVAL_MS. */
+  receiptPruneIntervalMs?: number;
+  /** Delay before the first prune after startup; defaults to min(interval, 30s). */
+  receiptPruneStartupDelayMs?: number;
+  /** Receipt lifetime; 0 keeps receipts forever. Env: OPENSCOUT_SPINE_RECEIPT_RETENTION_MS. */
+  receiptRetentionMs?: number;
+  /** Receipts deleted per write transaction. */
+  receiptPruneBatchSize?: number;
+  /** Transactions per prune run; the event loop is yielded between them. */
+  receiptPruneMaxBatchesPerRun?: number;
   startupGate?: SpineStartupGateLike;
   env?: Record<string, string | undefined>;
   log?: (message: string) => void;
@@ -61,11 +92,30 @@ export type SpineDaemonBridge = BrokerCommittedEntryPublisher & {
   canonicalizeGateTarget: (rawUrl: string) => string;
   handleNodeRequest: (req: RuntimeHttpRequestLike, res: RuntimeHttpResponseLike) => Promise<boolean>;
   runEndpointGc: (now?: number) => { deleted: number; deletedIds: string[]; seq: number | null };
+  /** Prunes expired receipts in bounded batches, yielding to the event loop between batches. */
+  runReceiptPrune: (now?: number) => Promise<SpineReceiptPruneRunResult>;
   status: () => SpineDaemonStatus;
   close: () => void;
 };
 
 const DEFAULT_ENDPOINT_GC_INTERVAL_MS = 60_000;
+const DEFAULT_RECEIPT_PRUNE_INTERVAL_MS = 10 * 60_000;
+const DEFAULT_RECEIPT_PRUNE_STARTUP_DELAY_MS = 30_000;
+const DEFAULT_RECEIPT_PRUNE_MAX_BATCHES_PER_RUN = 50;
+
+function resolveNonNegativeMs(
+  explicit: number | undefined,
+  raw: string | undefined,
+  fallback: number,
+): number {
+  if (explicit !== undefined) return Number.isFinite(explicit) ? Math.max(0, Math.floor(explicit)) : fallback;
+  const trimmed = raw?.trim();
+  if (!trimmed) return fallback;
+  const parsed = Number.parseInt(trimmed, 10);
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : fallback;
+}
+
+const yieldToEventLoop = (): Promise<void> => new Promise((resolve) => setImmediate(resolve));
 
 function resolveGcIntervalMs(
   explicit: number | undefined,
@@ -154,6 +204,18 @@ export async function createSpineDaemonBridge(
   });
 
   let gcTimer: ReturnType<typeof setInterval> | null = null;
+  let receiptPruneTimer: ReturnType<typeof setInterval> | null = null;
+  let receiptPruneStartupTimer: ReturnType<typeof setTimeout> | null = null;
+  const clearReceiptPruneTimers = () => {
+    if (receiptPruneTimer) {
+      clearInterval(receiptPruneTimer);
+      receiptPruneTimer = null;
+    }
+    if (receiptPruneStartupTimer) {
+      clearTimeout(receiptPruneStartupTimer);
+      receiptPruneStartupTimer = null;
+    }
+  };
   try {
     let migration: LegacyJournalMigrationReport;
     if (safeJournalPath) {
@@ -233,6 +295,95 @@ export async function createSpineDaemonBridge(
       gcTimer.unref?.();
     }
 
+    const receiptRetentionMs = resolveNonNegativeMs(
+      options.receiptRetentionMs,
+      env.OPENSCOUT_SPINE_RECEIPT_RETENTION_MS,
+      SPINE_RECEIPT_RETENTION_DEFAULT_MS,
+    );
+    const receiptPruneIntervalMs = resolveNonNegativeMs(
+      options.receiptPruneIntervalMs,
+      env.OPENSCOUT_SPINE_RECEIPT_PRUNE_INTERVAL_MS,
+      DEFAULT_RECEIPT_PRUNE_INTERVAL_MS,
+    );
+    const receiptPruneStats: SpineReceiptPruneStats = {
+      enabled: receiptPruneIntervalMs > 0 && receiptRetentionMs > 0,
+      intervalMs: receiptPruneIntervalMs,
+      retentionMs: receiptRetentionMs,
+      batchSize: Math.max(1, Math.min(
+        Math.floor(options.receiptPruneBatchSize ?? SPINE_RECEIPT_PRUNE_DEFAULT_BATCH),
+        SPINE_RECEIPT_PRUNE_MAX_BATCH,
+      )),
+      maxBatchesPerRun: Math.max(1, Math.floor(options.receiptPruneMaxBatchesPerRun ?? DEFAULT_RECEIPT_PRUNE_MAX_BATCHES_PER_RUN)),
+      runs: 0,
+      deletedTotal: 0,
+      lastRunAt: null,
+      lastDeleted: 0,
+      lastError: null,
+    };
+    let receiptPruneInFlight: Promise<SpineReceiptPruneRunResult> | null = null;
+
+    const drainExpiredReceipts = async (now: number): Promise<SpineReceiptPruneRunResult> => {
+      let deleted = 0;
+      let batches = 0;
+      let hasMore = false;
+      try {
+        while (!closed && batches < receiptPruneStats.maxBatchesPerRun) {
+          const result = kernel.writer.pruneExpiredReceipts({
+            now,
+            retentionMs: receiptRetentionMs,
+            limit: receiptPruneStats.batchSize,
+          });
+          batches += 1;
+          deleted += result.deleted;
+          hasMore = result.hasMore;
+          if (!result.hasMore) break;
+          // One short transaction per batch; let queued commits and reads run between them.
+          await yieldToEventLoop();
+        }
+        receiptPruneStats.lastError = null;
+      } catch (error) {
+        receiptPruneStats.lastError = error instanceof Error ? error.message : String(error);
+        throw error;
+      } finally {
+        receiptPruneStats.runs += 1;
+        receiptPruneStats.deletedTotal += deleted;
+        receiptPruneStats.lastRunAt = now;
+        receiptPruneStats.lastDeleted = deleted;
+      }
+      return { deleted, batches, hasMore };
+    };
+
+    const runReceiptPrune = (now: number = Date.now()): Promise<SpineReceiptPruneRunResult> => {
+      if (closed || receiptRetentionMs <= 0) return Promise.resolve({ deleted: 0, batches: 0, hasMore: false });
+      // Never run two drains at once; a second caller shares the run in flight.
+      if (receiptPruneInFlight) return receiptPruneInFlight;
+      receiptPruneInFlight = drainExpiredReceipts(now).finally(() => {
+        receiptPruneInFlight = null;
+      });
+      return receiptPruneInFlight;
+    };
+
+    const scheduledReceiptPrune = () => {
+      runReceiptPrune(Date.now()).catch((error) => {
+        options.log?.(`[openscout-runtime] spine receipt prune failed: ${error instanceof Error ? error.message : String(error)}`);
+      });
+    };
+
+    if (receiptPruneStats.enabled) {
+      const startupDelayMs = resolveNonNegativeMs(
+        options.receiptPruneStartupDelayMs,
+        undefined,
+        Math.min(receiptPruneIntervalMs, DEFAULT_RECEIPT_PRUNE_STARTUP_DELAY_MS),
+      );
+      receiptPruneStartupTimer = setTimeout(() => {
+        receiptPruneStartupTimer = null;
+        scheduledReceiptPrune();
+      }, startupDelayMs);
+      receiptPruneStartupTimer.unref?.();
+      receiptPruneTimer = setInterval(scheduledReceiptPrune, receiptPruneIntervalMs);
+      receiptPruneTimer.unref?.();
+    }
+
     const status = (): SpineDaemonStatus => ({
       mode: "primary",
       dbName: basename(safeStorage.dbPath),
@@ -241,6 +392,7 @@ export async function createSpineDaemonBridge(
       migrationReport: { ...migration },
       migrationError: migration.error,
       endpointGc: { ...gcStats },
+      receiptPrune: { ...receiptPruneStats },
     });
 
     const handleNodeRequest = async (
@@ -334,6 +486,7 @@ export async function createSpineDaemonBridge(
       },
       handleNodeRequest,
       runEndpointGc,
+      runReceiptPrune,
       status,
       close() {
         if (closed) return;
@@ -342,6 +495,7 @@ export async function createSpineDaemonBridge(
           clearInterval(gcTimer);
           gcTimer = null;
         }
+        clearReceiptPruneTimers();
         kernel.close();
       },
     };
@@ -350,6 +504,7 @@ export async function createSpineDaemonBridge(
       clearInterval(gcTimer);
       gcTimer = null;
     }
+    clearReceiptPruneTimers();
     kernel.close();
     throw error;
   }
