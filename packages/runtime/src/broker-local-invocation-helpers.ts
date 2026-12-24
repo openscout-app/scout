@@ -20,6 +20,7 @@ import {
   isStaleLocalEndpoint,
   latestEndpointForAgent,
 } from "./broker-endpoint-selection.js";
+import { isSafelyDeferredDispatchFlight } from "./broker-dispatch-recovery-service.js";
 import { isResumableInPlaceFlight } from "./in-place/checkpoint.js";
 import { isDirectLocalAgentTransport } from "./local-agent-transports.js";
 
@@ -638,6 +639,14 @@ export function staleWorkingFlightFailure(
   const terminalAt = endpointTerminalAt(endpoint);
   if (endpoint.state !== "active" && terminalAt > startedAt) {
     return { cause: "session_gone", detail: `endpoint ${endpoint.id} moved to ${endpoint.state} at ${terminalAt}` };
+  }
+
+  // Dispatch recorded that it submitted nothing and parked this delivery, for
+  // example while another app holds the Codex thread. No broker task runs
+  // between retries, so the endpoint checks below would misread it as a turn
+  // lost in a restart. Dispatch recovery owns the retry and its expiry.
+  if (isSafelyDeferredDispatchFlight(flight)) {
+    return null;
   }
 
   const startedEndpointAt = endpointStartedAt(endpoint);
