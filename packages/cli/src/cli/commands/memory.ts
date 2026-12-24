@@ -4,6 +4,7 @@ import {
   MEMORY_ENTRIES_DIRNAME,
   MemoryStore,
   MemoryValidationError,
+  isMemoryScope,
   migrateLegacyMemorySqlite,
   type MemoryEntry,
   type MemoryStoreOptions,
@@ -11,7 +12,7 @@ import {
   type MemoryTrust,
 } from "@openscout/runtime/memory";
 
-import { fetchLocalFleetMemoryRadar, localMemoryRadar, renderMemoryRadar } from "../../lib/core/memory-radar.ts";
+import { fetchLocalFleetMemoryRadar, localMemoryRadar, renderMemoryRadar, validateRadarOptions } from "../../lib/core/memory-radar.ts";
 import type { ScoutCommandContext } from "../context.ts";
 import { ScoutCliError } from "../errors.ts";
 
@@ -108,7 +109,7 @@ function positiveInt(parsed: ParsedArgs, name: string): number | undefined {
   const raw = one(parsed, name);
   if (raw === undefined) return undefined;
   const value = Number(raw);
-  if (!Number.isInteger(value) || value < 1) throw new ScoutCliError(`${name} must be a positive integer`);
+  if (!/^\d+$/.test(raw) || !Number.isSafeInteger(value) || value < 1) throw new ScoutCliError(`${name} must be a positive integer`);
   return value;
 }
 
@@ -231,7 +232,11 @@ export async function runMemoryCommand(context: ScoutCommandContext, args: strin
       fanoutTimeoutMs: positiveInt(flags, "--timeout"),
     };
     const fleet = flags.booleans.has("--fleet");
-    if (!fleet && query.fanoutTimeoutMs !== undefined) throw new ScoutCliError("--timeout requires --fleet");
+    if (!fleet) {
+      if (!isMemoryScope(query.scope)) throw new ScoutCliError("Invalid memory scope. See scout memory --help.");
+      if (query.fanoutTimeoutMs !== undefined) throw new ScoutCliError("--timeout requires --fleet");
+      validateRadarOptions(query);
+    }
     const page = fleet
       ? await fetchLocalFleetMemoryRadar(query, { env: context.env })
       : await withStore(context, store => localMemoryRadar(query, store), { autoMigrateLegacy: false, ephemeralIndex: true });

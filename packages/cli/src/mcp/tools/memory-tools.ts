@@ -19,6 +19,7 @@ export type MemoryToolDependencies = {
   env?: Record<string, string | undefined>;
   /** Open the store for one call. Overrides env. */
   openStore?: () => MemoryStore;
+  remotePrincipal?: boolean;
   fetchFleetRadar?: (query: MemoryRadarQuery) => ReturnType<typeof fetchLocalFleetMemoryRadar>;
   now?: () => number;
 };
@@ -65,9 +66,10 @@ function failure(code: string, message: string) {
 }
 
 async function fleetRadar(args: z.infer<typeof radarInput>, deps: MemoryToolDependencies) {
+  if (deps.remotePrincipal) return failure("local_only", "Fleet memory radar requires a local caller.");
   const scopes = [...new Set(args.scopes)];
   if (!scopes.every(isMemoryRadarScope)) return failure("invalid_scope", FLEET_SCOPE_ERROR);
-  if (args.sinceCursor !== undefined && (args.scopes.length !== 1 || !isRadarCursor(args.sinceCursor))) {
+  if (args.sinceCursor !== undefined && (scopes.length !== 1 || !isRadarCursor(args.sinceCursor))) {
     return failure("invalid_cursor", "sinceCursor requires a numeric watermark and exactly one fleet scope.");
   }
   const fetchRadar = deps.fetchFleetRadar ?? (query => fetchLocalFleetMemoryRadar(query, { env: deps.env }));

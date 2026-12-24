@@ -226,7 +226,7 @@ export function createScoutMcpServer(options: {
   const computerClient = createScoutComputerClient();
   const windowManager = createScoutWindowManager();
   registerComputerTools(server, computerClient);
-  registerMemoryTools(server, { env });
+  registerMemoryTools(server, { env, remotePrincipal: Boolean(options.remotePrincipal) });
   registerWindowTools(server, windowManager);
 
   const configuredWebPort = (env.OPENSCOUT_WEB_PORT ?? env.SCOUT_WEB_PORT ?? "").trim();

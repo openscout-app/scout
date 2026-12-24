@@ -1,5 +1,7 @@
+import { stripVTControlCharacters } from "node:util";
 import {
-  MEMORY_RADAR_LIMITS as limits, MEMORY_RADAR_SCHEMA, isMemoryRadarScope,
+  MEMORY_RADAR_LIMITS as limits, MEMORY_RADAR_SCHEMA,
+  isMemoryRadarPointer, isMemoryRadarScope, memoryRadarHeaderByteLength,
   type MemoryRadarHeader, type MemoryRadarHostReport, type MemoryRadarMergeResult,
   type MemoryRadarQuery, type MemoryRadarScope,
 } from "@openscout/protocol";
@@ -12,7 +14,7 @@ export const FLEET_SCOPE_ERROR = "Fleet memory radar requires a repo:*, workspac
 type RadarQuery = Omit<MemoryRadarQuery, "scope"> & { scope: string };
 
 // The fleet route returns a merge, not the single-host MemoryRadarResponse.
-type FleetResponse = Omit<MemoryRadarMergeResult, "dropped"> & {
+type FleetResponse = MemoryRadarMergeResult & {
   scope: MemoryRadarScope;
   nextCursor?: string;
 };
@@ -21,7 +23,7 @@ export function isRadarCursor(value: string) {
   return typeof value === "string" && /^\d{1,64}$/.test(value) && Number.isSafeInteger(Number(value));
 }
 
-function validateRadarOptions(query: RadarQuery) {
+export function validateRadarOptions(query: RadarQuery) {
   if (query.sinceCursor !== undefined && !isRadarCursor(query.sinceCursor)) {
     throw new ScoutCliError("Invalid memory radar cursor. Use a numeric updatedAt watermark.");
   }
@@ -40,16 +42,54 @@ function isCount(value: number) {
   return Number.isSafeInteger(value) && value >= 0;
 }
 
+const RESPONSE_FIELDS = ["schema", "scope", "headers", "hosts", "totalBytes", "truncated", "dropped", "nextCursor"];
+const HOST_FIELDS = ["hostId", "status", "lastSeenAt", "ageMs", "digestCount", "error"] as const;
+const HEADER_FIELDS = [
+  "id", "scope", "kind", "title", "summary", "hostId", "revision", "trust",
+  "writtenAt", "expiresAt", "contentSha256", "bytes", "pointer",
+] as const;
+
+function onlyFields(value: unknown, fields: readonly string[]) {
+  if (!value || typeof value !== "object") return false;
+  const proto = Object.getPrototypeOf(value);
+  return (proto === Object.prototype || proto === null)
+    && Reflect.ownKeys(value).every(key => typeof key === "string" && fields.includes(key));
+}
+
+// Rebuild decoded JSON from the named fields, never spread a received object.
+function pickFields<T extends object>(value: T, fields: readonly (keyof T)[]): T {
+  return Object.fromEntries(fields.filter(key => Object.hasOwn(value, key)).map(key => [key, value[key]])) as T;
+}
+
+function isTime(value: number) {
+  return isCount(value) && value <= 8_640_000_000_000_000;
+}
+
+function isText(value: string, limit: number) {
+  return typeof value === "string" && value.length <= limit && !/[\x00-\x1f\x7f-\x9f]/.test(value);
+}
+
 function validHost(host: MemoryRadarHostReport) {
-  return typeof host?.hostId === "string" && host.hostId.length > 0 && isCount(host.digestCount)
-    && (host.status === "live" || host.status === "unreachable"
-      || (host.status === "cloud_fallback" && host.ageMs !== undefined && isCount(host.ageMs)));
+  return onlyFields(host, HOST_FIELDS) && isMemoryRadarPointer(host.hostId)
+    && ["live", "cloud_fallback", "unreachable"].includes(host.status) && isCount(host.digestCount)
+    && (host.lastSeenAt === undefined || isTime(host.lastSeenAt))
+    && (host.ageMs === undefined || isCount(host.ageMs))
+    && (host.status !== "cloud_fallback" || host.ageMs !== undefined)
+    && (host.error === undefined || isText(host.error, 512));
 }
 
 function validHeader(header: MemoryRadarHeader, scope: string) {
-  return header?.scope === scope && !("body" in header) && typeof header.pointer === "string" && typeof header.hostId === "string"
-    && typeof header.title === "string" && typeof header.trust === "string" && isCount(header.bytes)
-    && isCount(header.writtenAt) && (header.expiresAt === undefined || isCount(header.expiresAt));
+  return onlyFields(header, HEADER_FIELDS) && header.scope === scope
+    && isMemoryRadarPointer(header.id) && isMemoryRadarPointer(header.hostId) && isMemoryRadarPointer(header.pointer)
+    && ["concept", "clue", "decision", "summary"].includes(header.kind)
+    && ["operator", "receipt", "agent"].includes(header.trust)
+    && isText(header.title, 512) && header.title.trim().length > 0 && isText(header.summary, 2048)
+    && (header.revision === undefined || isCount(header.revision))
+    && isTime(header.writtenAt)
+    && (header.expiresAt === undefined || (isTime(header.expiresAt) && header.expiresAt > header.writtenAt))
+    && isCount(header.bytes) && header.bytes <= limits.maxFetchPayloadBytes
+    && typeof header.contentSha256 === "string" && /^[0-9a-f]{64}$/.test(header.contentSha256)
+    && memoryRadarHeaderByteLength(header) <= limits.maxHeaderBytes;
 }
 
 type FleetPage = Pick<FleetResponse, "scope" | "headers" | "hosts" | "truncated" | "nextCursor"> & {
@@ -89,18 +129,32 @@ export async function fetchLocalFleetMemoryRadar(
     }
     throw new ScoutCliError("Local runtime unreachable for fleet memory radar. Check it with scout doctor.");
   }
+  return fleetPage(response, query);
+}
+
+function fleetPage(response: FleetResponse, query: RadarQuery): FleetPage {
+  const invalid = "Invalid fleet memory radar response. Check the local runtime version.";
   const maxBytes = query.maxBytes ?? limits.defaultMaxBytes;
-  if (response?.schema !== MEMORY_RADAR_SCHEMA || response.scope !== query.scope
-    || !Array.isArray(response.hosts) || !response.hosts.length || !response.hosts.every(validHost)
+  if (!onlyFields(response, RESPONSE_FIELDS) || response.schema !== MEMORY_RADAR_SCHEMA || response.scope !== query.scope
+    || !Array.isArray(response.hosts) || !response.hosts.length || response.hosts.length > 65
+    || !response.hosts.every(validHost)
     || !Array.isArray(response.headers) || response.headers.length > (query.maxHeaders ?? limits.defaultMaxHeaders)
-    || !response.headers.every(header => validHeader(header, query.scope)
-      && response.hosts.some(host => host.hostId === header.hostId && host.status !== "unreachable"))
-    || !isCount(response.totalBytes) || response.totalBytes > maxBytes || typeof response.truncated !== "boolean"
-    || (response.nextCursor !== undefined && !isRadarCursor(response.nextCursor))) {
-    throw new ScoutCliError("Invalid fleet memory radar response. Check the local runtime version.");
+    || typeof response.truncated !== "boolean"
+    || (response.nextCursor !== undefined && (response.truncated || !isRadarCursor(response.nextCursor)))) {
+    throw new ScoutCliError(invalid);
   }
-  const { scope, hosts, headers, totalBytes: bytes, truncated, nextCursor } = response;
-  return { scope, headers, hosts, bytes, maxBytes, truncated, nextCursor };
+  const hosts = response.hosts.map(host => pickFields(host, HOST_FIELDS));
+  const byHost = new Map(hosts.map(host => [host.hostId, host.status]));
+  if (byHost.size !== hosts.length) throw new ScoutCliError(invalid);
+  const headers = response.headers.map(header => {
+    if (!validHeader(header, query.scope) || !byHost.has(header.hostId) || byHost.get(header.hostId) === "unreachable") {
+      throw new ScoutCliError(invalid);
+    }
+    return pickFields(header, HEADER_FIELDS);
+  });
+  const bytes = headers.reduce((sum, header) => sum + memoryRadarHeaderByteLength(header), 0);
+  if (bytes !== response.totalBytes || bytes > maxBytes) throw new ScoutCliError(invalid);
+  return { scope: response.scope, headers, hosts, bytes, maxBytes, truncated: response.truncated, nextCursor: response.nextCursor };
 }
 
 type LocalHeader = {
@@ -114,7 +168,6 @@ type LocalRadarStore = {
 };
 
 export function localMemoryRadar(query: RadarQuery, store: LocalRadarStore) {
-  validateRadarOptions(query);
   const { scope, maxHeaders = limits.defaultMaxHeaders, maxBytes = limits.defaultMaxBytes } = query;
   const headers: LocalHeader[] = [];
   let bytes = 0;
@@ -137,7 +190,8 @@ export function localMemoryRadar(query: RadarQuery, store: LocalRadarStore) {
 }
 
 function printable(value: string) {
-  return stripTerminalControls(value).replace(/[\n\u2028\u2029]/g, " ");
+  return stripTerminalControls(stripVTControlCharacters(value))
+    .replace(/[\n\u2028\u2029]/g, " ").replace(/[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, "");
 }
 
 export function renderMemoryRadar(page: ReturnType<typeof localMemoryRadar> | FleetPage) {

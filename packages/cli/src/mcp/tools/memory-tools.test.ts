@@ -8,11 +8,12 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 
 import { type MemoryRadarQuery, type MemoryRadarHostReport } from "@openscout/protocol";
 import { LOCAL_MCP_TOOL_GROUPS } from "../local-tool-profile.ts";
-import { registerMemoryTools, SCOUT_MEMORY_TOOLS } from "./memory-tools.ts";
+import { registerMemoryTools, SCOUT_MEMORY_TOOLS, type MemoryToolDependencies } from "./memory-tools.ts";
 
 let dir: string;
 let client: Client;
 let server: McpServer;
+let deps: MemoryToolDependencies;
 const queries: MemoryRadarQuery[] = [];
 const hosts: MemoryRadarHostReport[] = [
   { hostId: "one", status: "live", digestCount: 1 },
@@ -24,7 +25,7 @@ beforeEach(async () => {
   dir = mkdtempSync(join(tmpdir(), "scout-memory-mcp-"));
   server = new McpServer({ name: "memory-test", version: "1" });
   queries.length = 0;
-  registerMemoryTools(server, {
+  deps = {
     env: { OPENSCOUT_HOME: dir },
     fetchFleetRadar: async query => {
       queries.push(query);
@@ -35,7 +36,8 @@ beforeEach(async () => {
           kind: "concept", summary: "", bytes: 9, writtenAt: 123, contentSha256: "a".repeat(64) }],
       };
     },
-  });
+  };
+  registerMemoryTools(server, deps);
   client = new Client({ name: "memory-test-client", version: "1" });
   const [a, b] = InMemoryTransport.createLinkedPair();
   await Promise.all([server.connect(b), client.connect(a)]);
@@ -144,8 +146,18 @@ describe("memory MCP tools", () => {
       scope, hosts, bytes: 300, truncated: false, nextCursor: "123", headers: [{ scope, pointer: "note", hostId: "one" }],
     })) });
     expect(queries).toMatchObject(scopes.map(scope => ({ scope, maxHeaders: 3, maxBytes: 800, fanoutTimeoutMs: 250 })));
-    await call("memory_radar", { ...options, scopes: [scopes[0]], sinceCursor: "123" });
+    const resumed = await call("memory_radar", { ...options, scopes: [scopes[0], scopes[0]], sinceCursor: "123" });
+    expect(resumed.isError).toBe(false);
+    expect(queries).toHaveLength(3);
     expect(queries[2]).toMatchObject({ scope: scopes[0], sinceCursor: "123" });
+  });
+
+  test("a remote principal cannot trigger fleet fan-out even with the tool registered", async () => {
+    deps.remotePrincipal = true;
+    const response = await call("memory_radar", { fleet: true, scopes: ["repo:demo"] });
+    expect(response.isError).toBe(true);
+    expect(response.text).toContain("(local_only)");
+    expect(queries).toEqual([]);
   });
 
   test("fleet radar validates every scope and rejects shared cursors before making any request", async () => {
@@ -158,7 +170,8 @@ describe("memory MCP tools", () => {
     expect(response.isError).toBe(true);
     expect(response.text).toContain("exactly one");
     for (const options of [{ scopes: Array(17).fill("role:a") }, { fanoutTimeoutMs: 49 }, { fanoutTimeoutMs: 5001 },
-      { sinceCursor: "" }, { sinceCursor: "abc" }, { sinceCursor: "1".repeat(65) }, { fleet: false, sinceCursor: "0" }]) {
+      { sinceCursor: "" }, { sinceCursor: "abc" }, { sinceCursor: "1".repeat(65) }, { fleet: false, sinceCursor: "0" },
+      { fleet: false, fanoutTimeoutMs: 200 }]) {
       expect((await call("memory_radar", { fleet: true, scopes: ["room:a"], ...options })).isError).toBe(true);
     }
     expect(queries).toEqual([]);

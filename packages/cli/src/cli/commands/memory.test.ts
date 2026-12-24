@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { MEMORY_RADAR_SCHEMA } from "@openscout/protocol";
+import { MEMORY_RADAR_SCHEMA, memoryRadarHeaderByteLength, type MemoryRadarHeader } from "@openscout/protocol";
 import { scoutBuiltinValueFlags } from "../command-help.ts";
 import { shouldEnsureBrokerUptodateForCommand } from "../uptodate.ts";
 import type { ScoutCommandContext } from "../context.ts";
@@ -104,25 +104,29 @@ describe("scout memory", () => {
     const scope = "room:notes";
     const hosts = [
       { hostId: "one", status: "live", digestCount: 1 },
-      { hostId: "two\x1b[2J", status: "cloud_fallback", ageMs: 3210, digestCount: 0 },
+      { hostId: "two", status: "cloud_fallback", ageMs: 3210, digestCount: 0 },
       { hostId: "three", status: "unreachable", digestCount: 0 },
     ];
-    const headers = [{ scope, hostId: "one", pointer: "mem_1", title: "Note\x1b[31m\nnext", trust: "receipt",
-      writtenAt: 123, bytes: 9, expiresAt: 456 }];
+    const header: MemoryRadarHeader = {
+      scope, id: "mem_1", hostId: "one", pointer: "mem_1", kind: "concept", title: "Note\u202e", summary: "",
+      trust: "receipt", writtenAt: 123, bytes: 9, expiresAt: 456, contentSha256: "a".repeat(64),
+    };
+    const headers = [header];
+    const totalBytes = memoryRadarHeaderByteLength(header);
     const server = Bun.serve({ unix: join(dir, "r.sock"), fetch: () => Response.json({
-      schema: MEMORY_RADAR_SCHEMA, scope, hosts, headers, totalBytes: 200, truncated: false, nextCursor: "123",
+      schema: MEMORY_RADAR_SCHEMA, scope, hosts, headers, totalBytes, truncated: false, nextCursor: "123",
     }) });
     try {
       const args = ["radar", "--fleet", "--scope", scope, "--since", "0", "--max-bytes", "500", "--timeout", "300"];
-      expect(await json([...args, "--json"])).toMatchObject({ mode: "fleet", scope, hosts, headers, bytes: 200 });
+      expect(await json([...args, "--json"])).toMatchObject({ mode: "fleet", scope, hosts, headers, bytes: totalBytes });
       const output = await run(args, "plain");
-      expect(output).toContain("scope=room:notes headers=1 bytes=200/500 truncated=false nextCursor=123");
+      expect(output).toContain(`scope=room:notes headers=1 bytes=${totalBytes}/500 truncated=false nextCursor=123`);
       expect(output).toContain("host=one live");
       expect(output).toContain("cloud_fallback stale age=3210ms");
       expect(output).toContain("host=three unreachable");
       expect(output).toContain("pointer=mem_1 hostId=one  Note");
       expect(output).toContain("trust=receipt updatedAt=123 bytes=9 expiresAt=456");
-      expect(output).not.toContain("\x1b");
+      expect(output).not.toContain("\u202e");
       expect(output.split("\n")).toHaveLength(5);
     } finally { server.stop(true); }
   });
@@ -134,6 +138,7 @@ describe("scout memory", () => {
     await expect(run(["radar"])).rejects.toThrow("requires --scope");
     for (const args of [
       ["--scope", "room:other"], ["--since", "oops"], ["--max-headers", "101"], ["--max-bytes", "0"],
+      ["--max-headers", "1e1"], ["--max-bytes", "0x100"], ["--timeout", "+50", "--fleet"],
       ["--fleet", "--timeout", "5001"], ["--timeout", "200"], ["--limit", "1"],
     ]) await expect(run(["radar", "--scope", "room:notes", ...args])).rejects.toThrow(/--|cursor/);
     await expect(run(["radar", "--scope", "room:notes", "--fleet"])).rejects.toThrow("unreachable");
