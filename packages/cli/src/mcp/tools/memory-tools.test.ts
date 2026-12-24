@@ -104,6 +104,9 @@ describe("memory MCP tools", () => {
     expect(exact.headers).toEqual(limited.headers);
     const small = await call("memory_radar", { scopes: ["repo:demo"], maxBytes: limited.bytes - 1 });
     expect(small.value).toMatchObject({ headers: [], bytes: 0, truncated: true });
+    // Strict prefix monotonicity: never skip an oversized pinned entry to pack a smaller unpinned one behind it.
+    const prefixCheck = await call("memory_radar", { scopes, maxBytes: limited.bytes - 1 });
+    expect(prefixCheck.value).toMatchObject({ headers: [], bytes: 0, truncated: true });
   });
 
   test("radar rejects empty or invalid scopes and excessive budgets", async () => {

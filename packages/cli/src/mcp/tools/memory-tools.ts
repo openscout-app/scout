@@ -45,7 +45,7 @@ function memoryRadar(store: MemoryStore, { scopes, limit, maxBytes }: z.infer<ty
     if (headers.length === limit) break;
     const header = radarHeader(entry);
     const size = Buffer.byteLength(JSON.stringify(header)) + (headers.length ? 1 : 2); // comma or brackets
-    if (bytes + size > maxBytes) continue;
+    if (bytes + size > maxBytes) break;
     bytes += size;
     headers.push(header);
   }
