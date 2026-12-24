@@ -4,7 +4,15 @@ import { PeerCardVerificationError, PeerTlsPinError } from "@openscout/runtime/m
 import type { MeshNodeStateReport } from "@openscout/runtime/mesh";
 import { createScoutCommandContext } from "../../../cli/context.ts";
 import { renderScoutRecent } from "../../ui/terminal/recent.ts";
-import { loadScoutRecent, projectScoutRecentEntries, type ScoutRecentDeps } from "./recent.ts";
+import {
+  LOCAL_INVENTORY_TIMEOUT_MS,
+  RECENT_TIMEOUT_MS,
+  SINGLE_HOST_PROBE_TIMEOUT_MS,
+  loadScoutMachineInventory,
+  loadScoutRecent,
+  projectScoutRecentEntries,
+  type ScoutRecentDeps,
+} from "./recent.ts";
 
 const now = 1_800_000_000_000;
 const mini = { id: "mini-id", name: "arts-mini", hostName: "arts-mini.local", brokerUrl: "http://advertised-mini:43110" } as NodeDefinition;
@@ -288,4 +296,14 @@ test("dormant nodes are hidden and --all never probes them; explicit names still
   expect(calls.some(call => call.startsWith(dormant.brokerUrl!))).toBe(false);
   await loadMachineNodeStates({ machine: dormant.id }, deps);
   expect(calls.some(call => call.startsWith(dormant.brokerUrl!))).toBe(true);
+});
+
+test("single-host probes and local inventory get more headroom than multi-host fan-out and label local timeouts clearly", async () => {
+  expect(RECENT_TIMEOUT_MS).toBeGreaterThanOrEqual(3_000);
+  expect(SINGLE_HOST_PROBE_TIMEOUT_MS).toBeGreaterThan(RECENT_TIMEOUT_MS);
+  expect(LOCAL_INVENTORY_TIMEOUT_MS).toBeGreaterThan(RECENT_TIMEOUT_MS);
+  await expect(loadScoutMachineInventory({
+    timeoutMs: 20,
+    readLocal: () => new Promise(() => {}),
+  })).rejects.toThrow("Local runtime inventory did not answer in 0.02s; it may be busy or starting.");
 });

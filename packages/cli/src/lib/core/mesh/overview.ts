@@ -2,7 +2,7 @@ import { scoutSessionHostForNode, type TrustedPeerRecord } from "@openscout/prot
 import type { MeshNodeStateProject } from "@openscout/runtime/mesh";
 import { meshKeyRef } from "@openscout/runtime/mesh-peer-client";
 import { checkAskAccess, diagnosePostQuantumRefusal, diagnoseRefusal, type ScoutMeshAskAccess } from "./access.ts";
-import { RECENT_TIMEOUT_MS, loadMachineNodeStates, recentReader, withinDeadline, type ScoutRecentDeps } from "./recent.ts";
+import { RECENT_TIMEOUT_MS, SINGLE_HOST_PROBE_TIMEOUT_MS, loadMachineNodeStates, recentReader, withinDeadline, type ScoutRecentDeps } from "./recent.ts";
 
 /**
  * The mesh at a glance, for agents first: which machines answer, what they are
@@ -68,7 +68,7 @@ export function startWorkCommand(host: string, projectRoot?: string): string {
 }
 
 /** On top of the state read, so it stays short. A slow check is untested. */
-const ASK_CHECK_TIMEOUT_MS = 1_500;
+const ASK_CHECK_TIMEOUT_MS = 3_000;
 
 /** The keys this machine trusts, or null when the runtime cannot say. */
 export async function loadTrustedPeers(deps: ScoutRecentDeps, timeoutMs: number): Promise<TrustedPeerRecord[] | null> {
@@ -123,7 +123,7 @@ export async function loadScoutMeshOverview(
   options: { machine?: string; requireUnique?: boolean; skipStale?: boolean; all?: boolean; askCheck?: boolean } = {},
   deps: ScoutRecentDeps = {},
 ): Promise<ScoutMeshOverview> {
-  const timeoutMs = deps.timeoutMs ?? RECENT_TIMEOUT_MS;
+  const timeoutMs = deps.timeoutMs ?? (options.machine ? SINGLE_HOST_PROBE_TIMEOUT_MS : RECENT_TIMEOUT_MS);
   let states: Awaited<ReturnType<typeof loadMachineNodeStates>>["machines"];
   let nodes: Awaited<ReturnType<typeof loadMachineNodeStates>>["nodes"];
   let trust: Awaited<ReturnType<typeof loadTrustListing>> = null;

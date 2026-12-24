@@ -185,12 +185,15 @@ export function readMeshNodeState(deps: MeshNodeStateDeps, query: MeshNodeStateQ
 
   const nodeSessions = Object.values(snapshot.endpoints ?? {})
     .filter((endpoint) => endpoint.nodeId === deps.nodeId)
-    .sort((a, b) => sessionRank(snapshot, b) - sessionRank(snapshot, a));
+    .map((endpoint) => ({ endpoint, rank: sessionRank(snapshot, endpoint) }))
+    .sort((a, b) => b.rank - a.rank)
+    .map((entry) => entry.endpoint);
+  const firstSessionProjectRoot = indexSessionProjectRoots(nodeSessions);
   const own = projectHomeAgents(snapshot, deps.actorDisplayName)
     .filter((agent) => agent.homeNodeId === deps.nodeId)
     .filter((agent) => !query.agentId || agent.id === query.agentId)
     // Do not use the home projection's cwd fallback, even for filtering.
-    .filter((agent) => !query.projectRoot || repoRoot(snapshot, agent.id, nodeSessions) === query.projectRoot);
+    .filter((agent) => !query.projectRoot || repoRoot(snapshot, agent.id, firstSessionProjectRoot) === query.projectRoot);
 
   const ownAgentIds = new Set(own.map((agent) => agent.id));
   const workingAgentIds = new Set(
@@ -241,8 +244,12 @@ export function readMeshNodeState(deps: MeshNodeStateDeps, query: MeshNodeStateQ
   }
 
   const readGitRemote = deps.readGitRemote ?? ((root: string) => readGitOriginRemoteSlugCached(root, observedAt));
-  const projects = projectList(snapshot, own.map((agent) => agent.id), sessions, nodeSessions, observedAt, runningFlightAgentIds, readGitRemote);
   const projectLimit = deps.projectLimit ?? MESH_NODE_STATE_PROJECT_LIMIT;
+  const allProjects = projectList(snapshot, own.map((agent) => agent.id), sessions, firstSessionProjectRoot, observedAt, runningFlightAgentIds);
+  const projects = allProjects.slice(0, projectLimit).map((project) => {
+    const gitRemote = readGitRemote(project.root);
+    return gitRemote ? { ...project, gitRemote } : project;
+  });
 
   return {
     kind: "mesh-node-state",
@@ -261,7 +268,7 @@ export function readMeshNodeState(deps: MeshNodeStateDeps, query: MeshNodeStateQ
       // The repo an agent belongs to, never a pane's working directory: the
       // home projection falls back to `endpoint.cwd`, and this route promises
       // not to carry that.
-      projectRoot: repoRoot(snapshot, agent.id, nodeSessions),
+      projectRoot: repoRoot(snapshot, agent.id, firstSessionProjectRoot),
       state: agent.state,
       statusLabel: agent.statusLabel,
       lastSeenAt: agent.lastSeenAt,
@@ -298,9 +305,9 @@ export function readMeshNodeState(deps: MeshNodeStateDeps, query: MeshNodeStateQ
       })),
     },
     projects: {
-      total: projects.length,
-      truncated: projects.length > projectLimit,
-      items: projects.slice(0, projectLimit),
+      total: allProjects.length,
+      truncated: allProjects.length > projectLimit,
+      items: projects,
     },
   };
 }
@@ -339,20 +346,17 @@ function projectList(
   snapshot: RuntimeRegistrySnapshot,
   agentIds: readonly string[],
   sessions: readonly AgentEndpoint[],
-  allNodeSessions: readonly AgentEndpoint[],
+  firstSessionProjectRoot: ReadonlyMap<string, string>,
   nowMs: number,
   runningFlightAgentIds: ReadonlySet<string>,
-  readGitRemote?: (root: string) => string | null,
 ): MeshNodeStateProject[] {
   const rows = new Map<string, MeshNodeStateProject>();
   const row = (root: string) => {
     let existing = rows.get(root);
     if (!existing) {
-      const gitRemote = readGitRemote?.(root) ?? null;
       existing = {
         root,
         name: root.split("/").filter(Boolean).pop() ?? root,
-        ...(gitRemote ? { gitRemote } : {}),
         agents: 0,
         liveSessions: 0,
       };
@@ -361,7 +365,7 @@ function projectList(
     return existing;
   };
   for (const agentId of agentIds) {
-    const root = repoRoot(snapshot, agentId, allNodeSessions);
+    const root = repoRoot(snapshot, agentId, firstSessionProjectRoot);
     if (root) row(root).agents += 1;
   }
   for (const endpoint of sessions) {
@@ -406,15 +410,24 @@ function flightRank(flight: FlightRecord): number {
  * declared `projectRoot`. Never `cwd` — a pane's working directory is a local
  * detail, and this route promises not to carry it.
  */
+function indexSessionProjectRoots(sessions: readonly AgentEndpoint[]): Map<string, string> {
+  const byAgent = new Map<string, string>();
+  for (const endpoint of sessions) {
+    if (endpoint.projectRoot && !byAgent.has(endpoint.agentId)) {
+      byAgent.set(endpoint.agentId, endpoint.projectRoot);
+    }
+  }
+  return byAgent;
+}
+
 function repoRoot(
   snapshot: RuntimeRegistrySnapshot,
   agentId: string,
-  sessions: readonly AgentEndpoint[],
+  firstSessionProjectRoot: ReadonlyMap<string, string>,
 ): string | null {
   const declared = snapshot.agents?.[agentId]?.metadata?.projectRoot;
   if (typeof declared === "string" && declared.trim()) return declared;
-  const session = sessions.find((endpoint) => endpoint.agentId === agentId && endpoint.projectRoot);
-  return session?.projectRoot ?? null;
+  return firstSessionProjectRoot.get(agentId) ?? null;
 }
 
 /** Status lines cross the mesh; logs and transcripts do not. */
