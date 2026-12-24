@@ -83,6 +83,7 @@ test("rejects symlinked policy or log, tolerates torn JSONL lines and never doub
   const externalPolicy = join(outside, "deputy.json");
   writeFileSync(externalPolicy, JSON.stringify({ version: 1, rules: [rule] }));
   symlinkSync(externalPolicy, path);
+  expect(() => evaluator.listLeases()).toThrow();
   expect(() => evaluator.preview(request)).toThrow();
   rmSync(path);
 
@@ -98,4 +99,43 @@ test("rejects symlinked policy or log, tolerates torn JSONL lines and never doub
   rmSync(logPath);
   symlinkSync(join(outside, "stolen.jsonl"), logPath);
   expect(() => evaluator.recordPreview(request)).toThrow();
+});
+
+test("listing folds each lease's history once, reports invalid slots and observes exact expiry", () => {
+  const { path, configure, evaluator } = fixture();
+  expect(evaluator.listLeases()).toEqual({ leases: [], invalid: [] });
+  configure(rule);
+  evaluator.recordApproved(request, "eval-1");
+  evaluator.recordUndo("eval-1");
+  configure(
+    { ...rule, expiresAt: 2_000 }, null,
+    { ...rule, id: "next", scope: "flight:2", expiresAt: 2_001, fireCount: 5, undoCount: 1 },
+    { ...rule, id: "later", scope: "flight:3", createdAt: 2_001 },
+    { ...rule, id: "missing-undo", scope: "flight:4", undo: undefined },
+  );
+  const before = readFileSync(path, "utf8");
+  const { leases, invalid } = evaluator.listLeases();
+  expect(leases).toMatchObject([
+    { id: rule.id, expired: true, remainingMs: 0, fireCount: 1, undoCount: 1 },
+    { id: "next", expired: false, pending: false, remainingMs: 1, fireCount: 0, undoCount: 0 },
+    { id: "later", expired: false, pending: true, fireCount: 0, undoCount: 0 },
+  ]);
+  expect(invalid.map(item => item.index)).toEqual([1, 4]);
+  expect(invalid[1]!.reason).toContain("undo");
+  expect(readFileSync(path, "utf8")).toBe(before);
+  for (const duplicate of [{ id: rule.id }, { ...rule, id: "other" }]) {
+    configure(rule, duplicate);
+    expect(evaluator.listLeases()).toMatchObject({ leases: [], invalid: [{ index: 0 }, { index: 1 }] });
+  }
+});
+
+test("listing fails closed on a corrupt, oversized or non-regular policy", () => {
+  const { path, evaluator } = fixture();
+  for (const text of ["{", '{"version":2,"rules":[]}', " ".repeat(1024 * 1024) + '{"version":1,"rules":[]}']) {
+    writeFileSync(path, text);
+    expect(() => evaluator.listLeases()).toThrow();
+  }
+  rmSync(path);
+  mkdirSync(path);
+  expect(() => evaluator.listLeases()).toThrow("regular file");
 });

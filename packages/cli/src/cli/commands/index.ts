@@ -40,6 +40,7 @@ export type ScoutCommandName =
   | "crew"
   | "settings"
   | "decision"
+  | "deputy"
   | "permissions"
   | "diff"
   | "checkpoint"
@@ -195,6 +196,8 @@ export async function loadScoutCommandHandler(name: ScoutCommandName): Promise<S
       return async (context, args) => (await import("./settings.ts")).runSettingsCommand(context, args);
     case "decision":
       return (await import("./decision.ts")).runDecisionCommand;
+    case "deputy":
+      return (await import("./deputy.ts")).runDeputyCommand;
     case "permissions":
       return (await import("./permissions.ts")).runPermissionsCommand;
     case "diff":

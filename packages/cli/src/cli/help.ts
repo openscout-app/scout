@@ -26,7 +26,7 @@ const DETAIL_COMMAND_GROUPS: ReadonlyArray<{ title: string; commands: readonly s
   },
   {
     title: "Observe & Inspect",
-    commands: ["brief", "status", "radar", "peek", "latest", "check", "who", "hosts", "machines", "search", "query", "tail", "watch", "label", "diff", "traces", "lifecycle", "quarantine"],
+    commands: ["brief", "status", "radar", "peek", "latest", "check", "who", "hosts", "machines", "search", "query", "tail", "watch", "label", "diff", "traces", "lifecycle", "quarantine", "deputy"],
   },
   {
     title: "Communication & Artifacts",
