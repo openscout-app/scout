@@ -19,10 +19,23 @@
  * `created_at`). Compatibility reads restore `recordId` and `at`.
  *
  * Edge sets are sets: they are stored and read back sorted and unique.
+ *
+ * Two revision counters exist and they are not the same number:
+ *
+ * - The legacy revision (`workRevisionOf(record)`: `metadata.workRevision`,
+ *   or `metadata.workPlacement.revision`) is domain data. It starts at 0,
+ *   the broker bumps it, and the Spine stores it untouched in `data_json`.
+ *   Legacy callers send it as `expectedRevision`.
+ * - The Spine `rev` column is the storage compare-and-swap token. A create
+ *   writes `rev = 1`, and every changed commit adds 1.
+ *
+ * `resolveExpectedSpineRev` is the only conversion: it checks a legacy
+ * `expectedRevision` against the stored record and returns the row's `rev`.
  */
 import { createHash } from "node:crypto";
 import {
   WORK_SWARM_NODE_METADATA_KEY,
+  workRevisionOf,
   type CollaborationEvent,
   type WorkItemRecord,
   type WorkItemState,
@@ -42,7 +55,9 @@ export type WorkCommitErrorCode =
   | "idempotency_expired"
   | "rev_conflict"
   | "authority_mismatch"
-  | "immutable_event";
+  | "immutable_event"
+  | "authority_fence"
+  | "invalid_phase_transition";
 
 /** Typed failure of the work codec, graph validator or `work.commit`. */
 export class WorkCommitError extends Error {
@@ -276,6 +291,60 @@ export function canonicalWorkJson(value: unknown): string {
     throw invalid(`${path} is not plain JSON.`, { path });
   };
   return JSON.stringify(walk(value, "$"));
+}
+
+/**
+ * Canonical form of a broker work record for digests and comparisons:
+ * a top-level `rev` is dropped, and a `metadata.workSwarmNode` carries both
+ * edge sets sorted and unique (an absent or `undefined` set becomes `[]`).
+ * It equals what `decodeWorkRead` serves for the row the record encodes to.
+ */
+export function canonicalizeWorkRecord(record: WorkItemRecord): WorkItemRecord {
+  if (!isPlainObject(record)) throw invalid("record must be an object.");
+  const { rev: _rev, ...rest } = record as unknown as Record<string, unknown>;
+  const metadata = rest.metadata as Record<string, unknown> | undefined;
+  const node = metadata?.[WORK_SWARM_NODE_METADATA_KEY];
+  if (!metadata || !isPlainObject(node)) return rest as unknown as WorkItemRecord;
+  const field = (kind: WorkEdgeKind) => `metadata.${WORK_SWARM_NODE_METADATA_KEY}.${kind}`;
+  const edges: WorkEdgeSets = {
+    needs: normalizeWorkEdgeSet(node.needs ?? [], field("needs")),
+    feedsBackTo: normalizeWorkEdgeSet(node.feedsBackTo ?? [], field("feedsBackTo")),
+  };
+  return { ...rest, metadata: restoreWorkSwarmEdges(metadata, edges) } as unknown as WorkItemRecord;
+}
+
+/**
+ * SHA-256 (hex) of `canonicalizeWorkRecord(record)` as canonical JSON. Two
+ * records that differ only in key order, `undefined` members, or the order
+ * and duplicates of their node edge sets digest equal, and a record digests
+ * equal to its Spine compatibility read. Pending-promotion hashes compare
+ * with this so the broker and the Spine agree byte for byte.
+ */
+export function computeWorkRecordDigest(record: WorkItemRecord): string {
+  return createHash("sha256").update(canonicalWorkJson(["work.record", canonicalizeWorkRecord(record)])).digest("hex");
+}
+
+/**
+ * Maps a legacy `expectedRevision` (compared with `workRevisionOf` of the
+ * stored record) to the Spine `rev` to compare-and-swap on. A missing row
+ * accepts only `expectedRevision === 0` and maps to `0` (create). Any other
+ * mismatch is a 409 `rev_conflict` naming both counters, so a cutover caller
+ * never passes a legacy revision where a Spine `rev` belongs.
+ */
+export function resolveExpectedSpineRev(current: WorkRead | null, expectedRevision: number, id: string = current?.id ?? ""): number {
+  if (!Number.isSafeInteger(expectedRevision) || expectedRevision < 0) {
+    throw invalid("expectedRevision must be a non-negative integer.", { id, expectedRevision });
+  }
+  const currentRevision = current ? workRevisionOf({ metadata: current.metadata as Record<string, unknown> | undefined }) : 0;
+  if (current ? currentRevision === expectedRevision : expectedRevision === 0) return current?.rev ?? 0;
+  throw new WorkCommitError(
+    409,
+    "rev_conflict",
+    current
+      ? `Work ${id} is at revision ${currentRevision} (Spine rev ${current.rev}), not the expected revision ${expectedRevision}.`
+      : `Work ${id} does not exist, so expected revision ${expectedRevision} cannot match.`,
+    { id, expectedRevision, currentRevision: current ? currentRevision : null, currentRev: current?.rev ?? 0 },
+  );
 }
 
 /**
