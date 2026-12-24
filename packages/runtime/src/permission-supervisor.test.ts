@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { homedir } from "node:os";
 import type { ContinuationPolicyFile } from "./continuation/grants.js";
 import { CODEX_COMMAND_LIMIT, decideNativeToolSupervisor, decidePermissionSupervisor, permissionPromptCommand } from "./permission-supervisor.js";
 
@@ -456,3 +457,43 @@ describe("permission supervisor", () => {
   });
 });
 
+describe("native file reads outside the project", () => {
+  const read = (Path: string, policy: ContinuationPolicyFile) =>
+    decideNativeToolSupervisor({ projectRoot: project, toolName: "read_file", toolInput: { Path } }, policy);
+  const turbo: ContinuationPolicyFile = { ...grants(), defaultMode: "auto" };
+
+  test("Turbo or an operator Read allow passes a plain read; otherwise the operator is asked", () => {
+    expect(read("/work/other/src/a.ts", turbo)).toMatchObject({ act: "continue", reason: "turbo continues unknown" });
+    expect(read("/work/other/src/a.ts", { ...grants(), permissions: { allow: ["Read(//work/other/**)"] } }))
+      .toMatchObject({ act: "continue", list: "allow", rule: "Read(//work/other/**)" });
+    expect(read("/work/other/src/a.ts", grants())).toMatchObject({ act: "notify", reason: "file path leaves the granted project" });
+    expect(read("/work/other/src/a.ts", { ...turbo, permissions: { deny: ["Read(//work/other/**)"] } }))
+      .toMatchObject({ act: "deny", rule: "Read(//work/other/**)" });
+  });
+
+  test("a secret is never read without the operator, even under Turbo or a broad allow", () => {
+    for (const path of ["~/.ssh/id_rsa", `${homedir()}/.ssh/id_ed25519`, "/work/other/.ssh/id_rsa", "/work/other/.env"]) {
+      expect(read(path, turbo).act, path).not.toBe("continue");
+      expect(read(path, turbo).risk, path).toBe("secrets");
+    }
+    expect(read(`${homedir()}/.aws/credentials`, { ...turbo, permissions: { allow: ["Read(~/.aws/**)"] } }))
+      .toMatchObject({ act: "notify", risk: "secrets" });
+  });
+
+  test("`~/` names the home folder, so a grant there keeps its say", () => {
+    // Read as `<cwd>/~/locked/a.md`, this would pass under the project's own grant.
+    const policy: ContinuationPolicyFile = {
+      ...turbo, grants: [...grants().grants, { scope: "project", path: `${homedir()}/locked`, level: "ask" }],
+    };
+    expect(read("~/locked/a.md", policy)).toMatchObject({ act: "notify", grant: "conflict" });
+  });
+
+  test("a read in another granted project asks unless an operator rule names it", () => {
+    const policy: ContinuationPolicyFile = {
+      ...turbo, grants: [...grants().grants, { scope: "project", path: "/work/sibling", level: "workspace" }],
+    };
+    expect(read("/work/sibling/a.md", policy)).toMatchObject({ act: "notify", grant: "conflict" });
+    expect(read("/work/sibling/a.md", { ...policy, permissions: { allow: ["Read(//work/sibling/**)"] } }))
+      .toMatchObject({ act: "continue", rule: "Read(//work/sibling/**)" });
+  });
+});

@@ -502,7 +502,8 @@ export function decideNativeToolSupervisor(
   // the rule lookup root before `withRules()` runs so neither parent grant
   // `permissions.allow` nor `policy.projectAllows[parent]` can bypass it.
   if ((ruleTool === "Read" || ruleTool === "Edit" || ruleTool === "Write") && call.path) {
-    const resolvedTarget = isAbsolute(call.path) ? resolve(call.path) : resolve(effectiveCwd, call.path);
+    // `~/` names the home folder, as the guards read it, never `<cwd>/~`.
+    const resolvedTarget = absolutePath(call.path, effectiveCwd);
     const targetGrant = resolveContinuationGrant(policy, {
       herdrSession: "",
       paneId: "",
@@ -557,7 +558,7 @@ export function decideNativeToolSupervisor(
       if (!rawPath) return notify("file path is missing");
       if (ENV_SECRET_PATH.test(rawPath) || SECRET_PATH.test(rawPath)) return notify("path matches secret pattern", "secrets");
       const effectiveCwd = input.cwd ?? input.projectRoot;
-      const resolvedTarget = isAbsolute(rawPath) ? resolve(rawPath) : resolve(effectiveCwd, rawPath);
+      const resolvedTarget = absolutePath(rawPath, effectiveCwd);
       const inSameGrant = projectPathScope(input.projectRoot, policy, grant.source)(resolvedTarget) !== null;
       if (!inSameGrant) {
         if (!withinProject(input.projectRoot, resolvedTarget)) {

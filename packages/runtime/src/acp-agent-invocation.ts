@@ -35,7 +35,7 @@ export function acpSupervisorVerdict(
     return { act: "notify", reason: "watcher error", risk: "unknown", grant: "error" };
   }
 }
-import { acpPermissionPresentation, acpPermissionTool } from "./acp-permission-tool.js";
+import { acpPermissionDescription, acpPermissionPresentation, acpPermissionTool } from "./acp-permission-tool.js";
 import {
   ANTIGRAVITY_ACP_DESCRIPTOR,
   acpHarnessForAdapter,
@@ -373,9 +373,11 @@ export async function invokeAcpAgent(
     onPermission: async (request) => {
       const tool = await acpPermissionTool(options.cwd, request.acpToolCall);
       const verdict = tool ? acpSupervisorVerdict(tool, options.sessionId) : null;
-      const description = verdict?.act === "continue" && tool
-        ? describeNativePermission(tool)
-        : request.description;
+      const presentation = acpPermissionPresentation(options.cwd, options.label, request.acpToolCall);
+      // Say what the call does and to which file whether or not the supervisor
+      // settled it; the harness's own description is often a bare path.
+      const description = acpPermissionDescription(presentation.display, verdict)
+        ?? (tool ? describeNativePermission(tool) : request.description);
       let open = true;
       let decision: "approve" | "approve_always" | "deny" = "deny";
       const offersAlways = request.acpToolCall?.offersAllowAlways === true;
@@ -383,7 +385,7 @@ export async function invokeAcpAgent(
         sessionId: options.sessionId,
         harness: tailSource,
         ...(entry.nativeSessionId ? { harnessSessionId: entry.nativeSessionId } : {}),
-        ...acpPermissionPresentation(options.cwd, options.label, request.acpToolCall),
+        ...presentation,
         projectRoot: options.cwd,
         text: `${options.label} asks permission: ${description}`,
         supervisorVerdict: verdict,
