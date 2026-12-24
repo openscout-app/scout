@@ -1,9 +1,9 @@
 import { describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createScoutCompanionAdapter } from "./scout-companion.ts";
-import { createScoutNativeBrowserAdapter } from "./scout-native.ts";
+import { chromeAccessHint, createScoutNativeBrowserAdapter, readRegularChromeProfiles } from "./scout-native.ts";
 import { setupScoutChromeProfile } from "./scout-profile-setup.ts";
 
 function fixture() {
@@ -30,7 +30,12 @@ function fixture() {
     fetchImpl: (async () => { throw new Error("ECONNREFUSED"); }) as typeof fetch,
     openRegularUrl: async (url, opts) => { opened.push({ url, ...opts }); },
   });
-  return { dir, chromeDir, localState, opened, native, cleanup: () => rmSync(dir, { recursive: true, force: true }) };
+  const extensionDir = join(dir, "extension");
+  mkdirSync(extensionDir);
+  for (const file of ["manifest.json", "service-worker.js", "setup.html", "setup-page.js", "bridge.html", "bridge-page.js"]) {
+    writeFileSync(join(extensionDir, file), "{}");
+  }
+  return { extensionDir, dir, chromeDir, localState, opened, native, cleanup: () => rmSync(dir, { recursive: true, force: true }) };
 }
 
 function companionWith(health: unknown) {
@@ -45,6 +50,112 @@ function companionWith(health: unknown) {
 }
 
 describe("Scout profile setup", () => {
+  test("macOS Chrome directory denial directs the host to TCC settings or Companion", async () => {
+    for (const code of ["EPERM", "EACCES"]) {
+      const hint = chromeAccessHint({ code }, "darwin", { TERM_PROGRAM: "iTerm.app" });
+      expect(hint).toContain("iTerm.app");
+      expect(hint).toContain("Companion without Full Disk Access");
+      expect(chromeAccessHint({ code }, "linux")).toBeUndefined();
+    }
+    expect(chromeAccessHint({ code: "ENOENT" }, "darwin")).toBeUndefined();
+
+    const f = fixture();
+    try {
+      const native = { ...f.native, prepareScoutProfile: async () => ({
+        profileDirectory: "Scout", steps: [{ id: "access" as const, status: "failed" as const,
+          detail: "TCC", next: chromeAccessHint({ code: "EPERM" }, "darwin") }],
+      }) };
+      const result = await setupScoutChromeProfile({ native, companion: companionWith({ browsers: ["chrome-scout"] }) });
+      expect(result.ok).toBe(true);
+      expect(f.opened).toHaveLength(0);
+    } finally { f.cleanup(); }
+  });
+
+  test.skipIf(process.platform === "win32" || process.getuid?.() === 0)("an unreadable Local State reports the same next step without creating a profile", async () => {
+    const f = fixture();
+    try {
+      chmodSync(join(f.chromeDir, "Local State"), 0);
+      const report = await setupScoutChromeProfile({ native: f.native, companion: companionWith(null), dryRun: true });
+      expect(report.next).toContain("TCC");
+      const options = { native: f.native, companion: companionWith({ browsers: [] }), timeoutMs: 10 };
+      const missing = await setupScoutChromeProfile(options);
+      expect(missing.steps.at(-1)?.detail).not.toContain("Timed out");
+      const expired = await setupScoutChromeProfile({ ...options, extensionDir: f.extensionDir });
+      expect(expired.steps.at(-1)?.detail).toContain("Timed out");
+      for (const action of ["open", "profiles"] as const) {
+        const receipt = await f.native.execute({ action, mode: "regular", driverId: "agent", url: "https://example.com" });
+        expect(receipt.data).toMatchObject({ code: "chrome_access_denied", next: report.next });
+      }
+      expect(f.opened).toHaveLength(0);
+      expect(existsSync(join(f.chromeDir, "Scout"))).toBe(false);
+    } finally { f.cleanup(); }
+  });
+
+  test("setup and regular open reuse the unique Scout display name and wait for the role", async () => {
+    const f = fixture();
+    try {
+      const state = JSON.stringify({ profile: { info_cache: { "Profile 7": { name: "Scout" } } } });
+      writeFileSync(join(f.chromeDir, "Local State"), state);
+      mkdirSync(join(f.chromeDir, "Profile 7"));
+      const companion = companionWith({ browsers: [] });
+      const initial = companion.bridgeState;
+      let checks = 0;
+      companion.bridgeState = () => ++checks === 1 ? initial() : companionWith({ browsers: ["chrome-scout"] }).bridgeState();
+      const report = await setupScoutChromeProfile({ native: f.native, companion, extensionDir: f.extensionDir, timeoutMs: 50 });
+      expect(report).toMatchObject({ ok: true, profileDirectory: "Profile 7", openedWindow: true });
+      for (const profile of [undefined, "Scout"]) {
+        const receipt = await f.native.execute({ action: "open", mode: "regular", driverId: "agent", profile, url: "https://example.com" });
+        expect(receipt.ok).toBe(true);
+      }
+      expect(f.opened.map(o => o.profileDirectory)).toEqual(["Profile 7", "Profile 7", "Profile 7"]);
+      expect(existsSync(join(f.chromeDir, "Scout"))).toBe(false);
+      expect(readFileSync(join(f.chromeDir, "Local State"), "utf8")).toBe(state);
+    } finally { f.cleanup(); }
+  });
+
+  test("the access hint names the launching host", () => {
+    expect(chromeAccessHint({ code: "EPERM" }, "darwin", { TERM_PROGRAM: "Apple_Terminal" })).toContain("(Terminal)");
+    expect(chromeAccessHint({ code: "EPERM" }, "darwin", { __CFBundleIdentifier: "com.example.host" })).toContain("(com.example.host)");
+    expect(chromeAccessHint({ code: "EPERM" }, "darwin", {})).toMatch(/\(\S+\) Full Disk Access/);
+  });
+
+  test("the Scout display name is reused only when unique and no Scout folder exists", async () => {
+    const f = fixture();
+    try {
+      const write = (cache: Record<string, { name: string }>) => {
+        writeFileSync(join(f.chromeDir, "Local State"), JSON.stringify({ profile: { info_cache: cache } }));
+        for (const dir of Object.keys(cache)) mkdirSync(join(f.chromeDir, dir), { recursive: true });
+      };
+      const scoped = async () => (await readRegularChromeProfiles(f.chromeDir, { platform: "darwin" }))
+        .filter(p => p.profileScope === "scout-scoped").map(p => p.directory);
+      write({ "Profile 2": { name: "Scout" }, "Profile 3": { name: "Scout" } });
+      expect(await scoped()).toEqual([]);
+      write({ "Profile 2": { name: "Scout" } });
+      expect(await scoped()).toEqual(["Profile 2"]);
+      write({ "Profile 2": { name: "Scout" }, Scout: { name: "Scout" } });
+      expect(await scoped()).toEqual(["Scout"]);
+    } finally { f.cleanup(); }
+  });
+
+  test.skipIf(process.platform === "win32" || process.getuid?.() === 0)("a paired Companion role is accepted when Local State is unreadable", async () => {
+    const f = fixture();
+    try {
+      chmodSync(join(f.chromeDir, "Local State"), 0);
+      const companion = companionWith({ browsers: ["chrome-scout"] });
+      const report = await setupScoutChromeProfile({ native: f.native, companion });
+      expect(report.ok).toBe(true);
+      expect(report.steps.find(s => s.id === "access")?.status).toBe("optional");
+      expect(report.steps.find(s => s.id === "profile")?.detail).toContain("folder unknown");
+      expect(report.steps.at(-1)).toMatchObject({ id: "extension", status: "ok" });
+      expect(f.opened).toHaveLength(0);
+      expect(existsSync(join(f.chromeDir, "Scout"))).toBe(false);
+
+      const named = await setupScoutChromeProfile({ native: f.native, companion, profile: "Scout-work" });
+      expect(named.ok).toBe(false);
+      expect(named.steps.at(-1)).toMatchObject({ id: "extension", status: "failed" });
+    } finally { f.cleanup(); }
+  });
+
   test("a dry run changes nothing and names the next step", async () => {
     const f = fixture();
     try {
@@ -52,7 +163,7 @@ describe("Scout profile setup", () => {
         native: f.native,
         companion: companionWith({ ok: true, connected: false, browsers: [] }),
         dryRun: true,
-        extensionDir: "/opt/scout/browser-companion/dist",
+        extensionDir: f.extensionDir,
       });
       expect(report.ok).toBe(false);
       expect(report.dryRun).toBe(true);
@@ -60,10 +171,11 @@ describe("Scout profile setup", () => {
         ["chrome", "ok"],
         ["profile", "would_create"],
         ["bridge", "ok"],
+        ["files", "ok"],
         ["extension", "missing"],
       ]);
       expect(report.next).toContain("Load unpacked");
-      expect(report.next).toContain("/opt/scout/browser-companion/dist");
+      expect(report.next).toContain(f.extensionDir);
       expect(existsSync(join(f.chromeDir, "Scout"))).toBe(false);
       expect(readFileSync(join(f.chromeDir, "Local State"), "utf8")).toBe(f.localState);
       expect(f.opened).toEqual([]);
@@ -75,7 +187,7 @@ describe("Scout profile setup", () => {
   test("a real run creates the profile once, opens a Scout window while the extension is missing, and is idempotent", async () => {
     const f = fixture();
     try {
-      const first = await setupScoutChromeProfile({ native: f.native, companion: companionWith({ ok: true, browsers: [] }) });
+      const first = await setupScoutChromeProfile({ native: f.native, extensionDir: f.extensionDir, companion: companionWith({ ok: true, browsers: [] }) });
       expect(first.steps.find((s) => s.id === "profile")?.status).toBe("created");
       expect(first.openedWindow).toBe(true);
       expect(f.opened).toEqual([{ url: "about:blank", profileDirectory: "Scout", profileScope: "scout-scoped" }]);

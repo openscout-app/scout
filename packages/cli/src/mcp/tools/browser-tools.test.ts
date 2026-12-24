@@ -29,6 +29,29 @@ function fakeAdapter(id: BrowserAdapter["id"]): BrowserAdapter {
 }
 
 describe("MCP browser tools", () => {
+  test("open receipts surface the adapter's next action at top level", async () => {
+    const server = new McpServer({ name: "scout-test", version: "0.0.1" });
+    const denied: BrowserAdapter = {
+      ...fakeAdapter("scout-native"),
+      async execute(request) {
+        return { ok: false, action: request.action, adapter: "scout-native", mode: "regular", controlAvailable: false,
+          error: "denied", data: { code: "chrome_access_denied", next: "Run `scout browser setup`." }, at: 1000 };
+      },
+    };
+    registerBrowserTools(server, new BrowserRouter([denied]));
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: "test-client", version: "0.0.1" });
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+    try {
+      const res = await client.callTool({ name: "scua_browser_open", arguments: { url: "https://example.com", adapter: "scout-native" } });
+      expect(res.isError).toBe(true);
+      const payload = JSON.parse((res.content as Array<{ text: string }>)[0]!.text);
+      expect(payload).toMatchObject({ next: "Run `scout browser setup`.", data: { code: "chrome_access_denied" } });
+    } finally {
+      await Promise.all([client.close(), server.close()]);
+    }
+  });
+
   test("registers and executes all 10 Scout scua_browser_* tools cleanly", async () => {
     const server = new McpServer({ name: "scout-test", version: "0.0.1" });
     const router = new BrowserRouter([fakeAdapter("scout-companion"), fakeAdapter("scout-native")]);
