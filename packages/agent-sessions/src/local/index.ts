@@ -34,8 +34,12 @@ import { buildLocalCodexLaunchArgs, codexAdapterOptions } from "./codex-launch-a
 
 export {
   inspectLoadedCodexThread,
+  interruptLoadedCodexThread,
   sendToLoadedCodexThread,
   sendToLoadedCodexThreadDetailed,
+  steerLoadedCodexThread,
+  type LoadedCodexInterruptDetail,
+  type LoadedCodexInterruptStatus,
   type LoadedCodexSendDetail,
   type LoadedCodexSendOutcome,
   type LoadedCodexSendStatus,

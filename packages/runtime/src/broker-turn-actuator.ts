@@ -1,3 +1,11 @@
+import {
+  inspectLoadedCodexThread,
+  interruptLoadedCodexThread,
+  steerLoadedCodexThread,
+  type LoadedCodexInterruptDetail,
+  type LoadedCodexSendDetail,
+  type LoadedCodexThread,
+} from "@openscout/agent-sessions/local";
 import type { AgentEndpoint, FlightRecord, InvocationRequest } from "@openscout/protocol";
 
 import {
@@ -185,6 +193,9 @@ export type BrokerTurnActuatorDeps = {
   isCodexAlive?: typeof isCodexAppServerAgentAlive;
   interruptCodex?: (options: Parameters<typeof interruptCodexAppServerAgent>[0]) => Promise<boolean | void>;
   steerCodex?: typeof steerCodexAppServerAgent;
+  inspectLoadedCodex?: (threadId: string) => Promise<LoadedCodexThread | null>;
+  steerLoadedCodex?: (threadId: string, expectedTurnId: string, text: string) => Promise<LoadedCodexSendDetail>;
+  interruptLoadedCodex?: (threadId: string, expectedTurnId?: string) => Promise<LoadedCodexInterruptDetail>;
   isClaudeAlive?: typeof isClaudeStreamJsonAgentAlive;
   interruptClaude?: typeof interruptClaudeStreamJsonAgent;
   interruptAcp?: typeof interruptAcpAgentSession;
@@ -216,6 +227,7 @@ export type BrokerTurnActuatorDeps = {
 export type InterruptEndpointTurnOptions = {
   flightId?: string;
   invocationId?: string;
+  expectedTurnId?: string;
   force?: boolean;
   reason?: string;
 };
@@ -223,7 +235,38 @@ export type InterruptEndpointTurnOptions = {
 export type SteerEndpointTurnOptions = {
   flightId?: string;
   invocationId?: string;
+  expectedTurnId?: string;
 };
+
+/**
+ * Synthesize an in-place `AgentEndpoint` facade for an observed external
+ * session (for example Codex Desktop or Claude Desktop started outside Scout)
+ * so universal control routes share one actuation spine without inventing a
+ * parallel actuator.
+ */
+export function makeObservedSessionEndpoint(input: {
+  sessionId: string;
+  harness: "claude" | "codex";
+  nodeId: string;
+  cwd?: string;
+}): AgentEndpoint {
+  return {
+    id: `observed:${input.harness}:${input.sessionId}`,
+    agentId: `observed:${input.sessionId}`,
+    nodeId: input.nodeId,
+    harness: input.harness,
+    transport: "in_place" as AgentEndpoint["transport"],
+    state: "active",
+    sessionId: input.sessionId,
+    ...(input.cwd ? { cwd: input.cwd, projectRoot: input.cwd } : {}),
+    metadata: {
+      inPlace: true,
+      flatDispatch: true,
+      observedExternal: true,
+      nativeSessionId: input.sessionId,
+    },
+  };
+}
 
 const ACP_ADAPTER_BY_TRANSPORT: Record<string, AcpAdapterType> = {
   antigravity_acp: "antigravity-acp",
@@ -409,6 +452,64 @@ async function actuateObserved(
     ({ ok: true, acted: true, ...receipt, method, transport, detail });
   const conflict = () => deps.tracker?.hasConflict(endpoint, options);
   if (conflict()) return turnConflict(transport);
+
+  // Rung 2 (structured local daemon): if the thread is loaded in the local
+  // Codex managed daemon (`app-server-control.sock`), steer/interrupt via
+  // native JSON-RPC before ever touching GUI or tmux fallbacks.
+  if (target?.harness === "codex" && (live?.via === "codex-daemon" || deps.inspectLoadedCodex)) {
+    const loaded = await (deps.inspectLoadedCodex ?? inspectLoadedCodexThread)(target.sessionId).catch(() => null);
+    if (loaded) {
+      const daemonReceipt = surfaceReceipt("protocol");
+      const daemonFail = (reason: string, detail?: string): TurnActuationResult =>
+        ({ ok: false, acted: false, method: null, transport: "codex-daemon", reason, detail });
+      if (loaded.state === "blocked") {
+        return daemonFail("session_blocked", `Codex managed daemon thread is blocked (${loaded.reason}).`);
+      }
+      if (prompt === undefined) {
+        if (loaded.state !== "active") {
+          return daemonFail("no_active_turn", "Codex managed daemon thread has no active turn to interrupt.");
+        }
+        const expectedTurnId = "expectedTurnId" in options ? options.expectedTurnId : undefined;
+        const res = await (deps.interruptLoadedCodex ?? interruptLoadedCodexThread)(target.sessionId, expectedTurnId);
+        if (res.status === "accepted") {
+          return {
+            ok: true,
+            acted: true,
+            ...daemonReceipt,
+            method: "protocol:codex_turn_interrupt",
+            transport: "codex-daemon",
+            detail: res.turnId ? `Interrupted turn ${res.turnId} via Codex managed daemon.` : "Interrupted turn via Codex managed daemon.",
+          };
+        }
+        if (res.status === "not_active") return daemonFail("no_active_turn", res.detail);
+        if (res.status === "changed") return daemonFail("turn_changed", res.detail ?? "Active turn changed before interrupt.");
+        if (res.status === "refused") return daemonFail(res.detail?.startsWith("session_blocked") ? "session_blocked" : "interrupt_failed", res.detail);
+        return daemonFail("interrupt_unconfirmed", res.detail ?? "Codex managed daemon did not confirm turn/interrupt.");
+      }
+      if (loaded.state !== "active") {
+        return daemonFail("no_active_turn", "Codex managed daemon thread has no active turn to steer.");
+      }
+      const expectedTurnId = options.expectedTurnId ?? loaded.turnId;
+      if (expectedTurnId !== loaded.turnId) {
+        return daemonFail("turn_changed", "Active turn changed before steer.");
+      }
+      const res = await (deps.steerLoadedCodex ?? steerLoadedCodexThread)(target.sessionId, expectedTurnId, prompt);
+      if (res.status === "accepted") {
+        return {
+          ok: true,
+          acted: true,
+          ...daemonReceipt,
+          method: "protocol:codex_turn_steer",
+          transport: "codex-daemon",
+          detail: `Steered turn ${expectedTurnId} via Codex managed daemon.`,
+        };
+      }
+      if (res.status === "changed") return daemonFail("no_active_turn", res.detail ?? "Active turn ended before steer.");
+      if (res.status === "refused") return daemonFail(res.detail?.startsWith("session_blocked") ? "session_blocked" : "steer_failed", res.detail);
+      return daemonFail("steer_unconfirmed", res.detail ?? "Codex managed daemon did not confirm turn/steer.");
+    }
+  }
+
   if ((surface === "gui" || transport === "scout-computer") && deps.isUiFallbackAllowed?.() !== true) {
     return fail("ui_policy_denied", "In-place UI fallback is disabled by computer policy.");
   }

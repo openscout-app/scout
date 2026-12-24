@@ -1,6 +1,17 @@
 import { RunDoneRefused } from "./work-run.js";
 import type { SteerOptions, SteerReceipt } from "./broker-steer.js";
 import {
+  isSelfTargetedControl,
+  resolveSessionControlAuthority,
+  type SessionControlAuthorityTier,
+  type SuperuserProofVerifier,
+} from "./session-control-authority.js";
+import {
+  SessionControlConflictError,
+  type SessionControlIntent,
+  type SessionControlOperationRecord,
+} from "./session-control-ledger.js";
+import {
   intakeTerminalSession,
   parseTerminalSessionIntakeInput,
   terminalSessionUpsertedEvent,
@@ -560,6 +571,59 @@ export type BrokerHttpRouterDeps = {
         detail: string;
       }
   >;
+  controlSession?: (
+    id: string,
+    options: {
+      intent: SessionControlIntent;
+      prompt?: string;
+      urgent?: boolean;
+      force?: boolean;
+      reason?: string;
+      requestId?: string;
+      expectedTurnId?: string;
+      host?: string;
+      authorityTier: SessionControlAuthorityTier;
+      attribution: ScoutAttribution;
+      requesterSessionId?: string;
+      allowUiFallback: boolean;
+      allowRemoteForward: boolean;
+    },
+  ) => Promise<{
+    ok: boolean;
+    status: string;
+    operationId?: string;
+    sessionId: string;
+    nodeId?: string;
+    intent: SessionControlIntent;
+    authorityTier: SessionControlAuthorityTier;
+    method: string | null;
+    transport: string | null;
+    code?: string;
+    detail?: string;
+    record?: SessionControlOperationRecord;
+    remoteForwarded?: boolean;
+  }>;
+  listSessionControl?: (
+    id: string,
+    options?: { includeSettled?: boolean; limit?: number },
+  ) => SessionControlOperationRecord[];
+  claimSessionHookControl?: (
+    id: string,
+    options: {
+      event: "post_tool_use" | "stop" | "interrupt";
+      harness?: string;
+      toolName?: string;
+      isSubagent?: boolean;
+    },
+  ) => Promise<{
+    action: "none" | "inject_context" | "stop_turn";
+    operationId?: string;
+    text?: string;
+    stopReason?: string;
+    drained?: boolean;
+  }>;
+  isVerifiedLocalSession?: (sessionId: string) => boolean;
+  verifySuperuserProof?: SuperuserProofVerifier;
   readMessage?: (id: string) => Promise<MessageRecord | undefined>;
   readHistoricalInvocationSnapshot?: (id: string) => Promise<{ invocation: InvocationRequest | null; flight: FlightRecord | null; deliveries: DeliveryIntent[] }>;
   deliveryReceiptsOwnedByService?: boolean;
@@ -6031,6 +6095,186 @@ export function createBrokerHttpRouter(
         code: "steer_failed",
         method: null,
         transport: null,
+        detail: error instanceof Error ? error.message : String(error),
+      });
+    }
+    return;
+  }
+
+  const sessionControlGetMatch = method === "GET" ? url.pathname.match(/^\/v1\/sessions\/([^/]+)\/control$/) : null;
+  if (sessionControlGetMatch) {
+    if (!mayUseControlRoute(false) || access.restricted()) {
+      json(response, 403, { ok: false, code: "forbidden" });
+      return;
+    }
+    const id = decodeURIComponent(sessionControlGetMatch[1]!);
+    if (!deps.listSessionControl) {
+      json(response, 503, { ok: false, code: "session_control_unavailable" });
+      return;
+    }
+    const includeSettled = url.searchParams.get("includeSettled") === "1";
+    const rawLimit = Number.parseInt(url.searchParams.get("limit") ?? "50", 10);
+    const items = deps.listSessionControl(id, {
+      includeSettled,
+      ...(Number.isFinite(rawLimit) && rawLimit > 0 ? { limit: rawLimit } : {}),
+    });
+    json(response, 200, { ok: true, sessionId: id, items });
+    return;
+  }
+
+  const sessionHookClaimMatch = method === "POST" ? url.pathname.match(/^\/v1\/sessions\/([^/]+)\/control\/hook-claim$/) : null;
+  if (sessionHookClaimMatch) {
+    if (!mayUseControlRoute(false) || access.restricted()) {
+      json(response, 403, { action: "none", code: "forbidden" });
+      return;
+    }
+    const id = decodeURIComponent(sessionHookClaimMatch[1]!);
+    if (!deps.claimSessionHookControl) {
+      json(response, 200, { action: "none" });
+      return;
+    }
+    try {
+      const rawBody = await readRequestBody<unknown>(request, { maxBytes: 16 * 1024 }).catch(() => ({}));
+      const body: Record<string, unknown> = rawBody && typeof rawBody === "object" && !Array.isArray(rawBody)
+        ? (rawBody as Record<string, unknown>)
+        : {};
+      const rawEvent = body.event;
+      const event = rawEvent === "post_tool_use" || rawEvent === "stop" || rawEvent === "interrupt"
+        ? rawEvent
+        : "post_tool_use";
+      const result = await deps.claimSessionHookControl(id, {
+        event,
+        ...(typeof body.harness === "string" ? { harness: body.harness } : {}),
+        ...(typeof body.toolName === "string" ? { toolName: body.toolName } : {}),
+        isSubagent: body.isSubagent === true,
+      });
+      json(response, 200, result);
+    } catch (error) {
+      json(response, 500, { action: "none", detail: error instanceof Error ? error.message : String(error) });
+    }
+    return;
+  }
+
+  const sessionControlMatch = method === "POST" ? url.pathname.match(/^\/v1\/sessions\/([^/]+)\/control$/) : null;
+  const meshSessionControlMatch = method === "POST" ? url.pathname.match(/^\/v1\/mesh\/sessions\/([^/]+)\/control$/) : null;
+  const activeSessionControlMatch = sessionControlMatch ?? meshSessionControlMatch;
+  if (activeSessionControlMatch) {
+    try {
+      const id = decodeURIComponent(activeSessionControlMatch[1]!);
+      if (!id || id.length > 1024) throw new TypeError("invalid session id");
+      const rawBody = await readRequestBody<unknown>(request, { maxBytes: 64 * 1024 }).catch(() => ({}));
+      const body: Record<string, unknown> = rawBody && typeof rawBody === "object" && !Array.isArray(rawBody)
+        ? (rawBody as Record<string, unknown>)
+        : {};
+      const callerSessionId = typeof body.callerSessionId === "string" && body.callerSessionId.trim()
+        ? body.callerSessionId.trim()
+        : undefined;
+      const claimedActorId = typeof body.actorId === "string" && body.actorId.trim()
+        ? body.actorId.trim()
+        : undefined;
+      const authority = await resolveSessionControlAuthority({
+        request,
+        operatorActorId,
+        personActorIds: brokerPersonActorIds(currentAttributionSnapshot()),
+        restricted: access.restricted(),
+        mesh: Boolean(meshSessionControlMatch),
+        forwardedNodeId,
+        callerSessionId,
+        claimedActorId,
+        isVerifiedLocalSession: deps.isVerifiedLocalSession,
+        verifySuperuserProof: deps.verifySuperuserProof,
+      });
+      if (!authority.allowed || !authority.attribution) {
+        json(response, 403, {
+          ok: false,
+          sessionId: id,
+          code: authority.denialCode ?? "forbidden",
+          authorityTier: authority.tier,
+          detail: authority.denialDetail ?? "Forbidden.",
+        });
+        return;
+      }
+      if (isSelfTargetedControl({
+        targetSessionId: id,
+        requesterSessionId: authority.requesterSessionId,
+        actorId: authority.attribution.actorId,
+        rootActorId: authority.attribution.rootActorId,
+      })) {
+        json(response, 409, {
+          ok: false,
+          sessionId: id,
+          code: "self_target_forbidden",
+          authorityTier: authority.tier,
+          detail: "A session cannot issue control commands to itself.",
+        });
+        return;
+      }
+      const rawIntent = body.intent;
+      if (rawIntent !== "queue" && rawIntent !== "steer" && rawIntent !== "interrupt" && rawIntent !== "cancel") {
+        json(response, 400, {
+          ok: false,
+          sessionId: id,
+          code: "invalid_intent",
+          detail: "intent must be one of queue, steer, interrupt, or cancel.",
+        });
+        return;
+      }
+      const prompt = typeof body.prompt === "string" ? body.prompt.trim() : undefined;
+      if ((rawIntent === "queue" || rawIntent === "steer") && !prompt) {
+        json(response, 400, {
+          ok: false,
+          sessionId: id,
+          code: "invalid_prompt",
+          detail: `A non-empty prompt is required for intent "${rawIntent}".`,
+        });
+        return;
+      }
+      if (!deps.controlSession) {
+        json(response, 503, {
+          ok: false,
+          sessionId: id,
+          intent: rawIntent,
+          code: "session_control_unavailable",
+          detail: "Universal session control is unavailable on this runtime.",
+        });
+        return;
+      }
+      const result = await deps.controlSession(id, {
+        intent: rawIntent,
+        ...(prompt ? { prompt } : {}),
+        ...(body.urgent === true ? { urgent: true } : {}),
+        ...(body.force === true ? { force: true } : {}),
+        ...(typeof body.reason === "string" && body.reason.trim() ? { reason: body.reason.trim() } : {}),
+        ...(typeof body.requestId === "string" && body.requestId.trim() ? { requestId: body.requestId.trim() } : {}),
+        ...(typeof body.expectedTurnId === "string" && body.expectedTurnId.trim() ? { expectedTurnId: body.expectedTurnId.trim() } : {}),
+        ...(typeof body.host === "string" && body.host.trim() ? { host: body.host.trim() } : {}),
+        authorityTier: authority.tier,
+        attribution: authority.attribution,
+        ...(authority.requesterSessionId ? { requesterSessionId: authority.requesterSessionId } : {}),
+        allowUiFallback: authority.allowUiFallback,
+        allowRemoteForward: Boolean(sessionControlMatch),
+      });
+      const status = result.ok
+        ? (result.status === "queued" ? 202 : 200)
+        : result.code === "not_found"
+          ? 404
+          : result.code === "remote_unreachable"
+            ? 502
+            : result.code === "invalid_prompt" || result.code === "invalid_intent"
+              ? 400
+              : result.code === "ui_policy_denied" || result.code === "forbidden"
+                ? 403
+                : 409;
+      json(response, status, result);
+    } catch (error) {
+      if (error instanceof SessionControlConflictError) {
+        json(response, 409, { ok: false, code: error.code, detail: error.message });
+        return;
+      }
+      json(response, error instanceof TypeError || error instanceof URIError ? 400 : 500, {
+        ok: false,
+        sessionId: activeSessionControlMatch[1] ?? "",
+        code: "control_failed",
         detail: error instanceof Error ? error.message : String(error),
       });
     }

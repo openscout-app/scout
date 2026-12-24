@@ -7,6 +7,7 @@ import {
   interruptEndpointTurn,
   isInterruptibleLocalEndpoint,
   isSafeTargetPid,
+  makeObservedSessionEndpoint,
   resolveRemoteFlightExecutionNodeId,
   resolveTmuxSessionTarget,
   steerEndpointTurn,
@@ -772,5 +773,60 @@ describe("broker turn actuator", () => {
       method: "tmux:ctrl_c",
     });
     expect(ctrlCCount).toBe(1);
+  });
+
+  test("Phase 1: observed Codex managed daemon steers strictly and interrupts via protocol before GUI fallback", async () => {
+    const endpoint = makeObservedSessionEndpoint({
+      sessionId: "01a2a7df-cfa6-7ab3-af12-3e5a4d1c6ddc",
+      harness: "codex",
+      nodeId: "node-local",
+    });
+    const guiCalls: string[] = [];
+    const deps: BrokerTurnActuatorDeps = {
+      readRegistry: async () => ({}),
+      isCodexAlive: () => false,
+      // Even with UI fallback disabled (e.g. remote control peer), protocol rung succeeds!
+      isUiFallbackAllowed: () => false,
+      probeSession: async () => ({
+        live: true,
+        via: "codex-daemon",
+        location: "Codex managed daemon",
+        activity: "busy",
+      }),
+      inspectLoadedCodex: async () => ({ state: "active", turnId: "turn-88" }),
+      steerLoadedCodex: async (_id, expectedTurnId, _text) => ({
+        status: "accepted",
+        outcome: "steered",
+        turnId: expectedTurnId,
+      }),
+      interruptLoadedCodex: async (_id, expectedTurnId) => ({
+        status: "accepted",
+        turnId: expectedTurnId ?? "turn-88",
+      }),
+      computerAgentCall: async (method) => {
+        guiCalls.push(method);
+        return { ok: true };
+      },
+    };
+
+    expect(await steerEndpointTurn(endpoint, "Focus on iPad layout", { expectedTurnId: "turn-88" }, deps)).toMatchObject({
+      ok: true,
+      acted: true,
+      method: "protocol:codex_turn_steer",
+      transport: "codex-daemon",
+    });
+    expect(await steerEndpointTurn(endpoint, "Stale turn", { expectedTurnId: "turn-old" }, deps)).toMatchObject({
+      ok: false,
+      acted: false,
+      reason: "turn_changed",
+      transport: "codex-daemon",
+    });
+    expect(await interruptEndpointTurn(endpoint, { expectedTurnId: "turn-88" }, deps)).toMatchObject({
+      ok: true,
+      acted: true,
+      method: "protocol:codex_turn_interrupt",
+      transport: "codex-daemon",
+    });
+    expect(guiCalls).toEqual([]);
   });
 });

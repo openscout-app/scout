@@ -15,6 +15,14 @@ export type LoadedCodexSendOutcome = "steered" | "started";
 export interface LoadedCodexSendDetail {
   status: LoadedCodexSendStatus;
   outcome?: LoadedCodexSendOutcome;
+  turnId?: string;
+  detail?: string;
+}
+export type LoadedCodexInterruptStatus = "accepted" | "not_active" | "changed" | "refused" | "unconfirmed";
+export interface LoadedCodexInterruptDetail {
+  status: LoadedCodexInterruptStatus;
+  turnId?: string;
+  detail?: string;
 }
 
 function localSocket(): string {
@@ -163,4 +171,100 @@ export async function sendToLoadedCodexThread(
 ): Promise<LoadedCodexSendStatus> {
   const detail = await sendToLoadedCodexThreadDetailed(threadId, expected, text, socketPath);
   return detail.status;
+}
+
+/**
+ * Strictly steer an active turn on a thread loaded in the local Codex managed
+ * daemon. Never promotes to `turn/start` if the turn ended between inspection
+ * and actuation — callers receive `{ status: "changed" }` instead.
+ */
+export async function steerLoadedCodexThread(
+  threadId: string,
+  expectedTurnId: string,
+  text: string,
+  socketPath = localSocket(),
+): Promise<LoadedCodexSendDetail> {
+  let submitting = false;
+  try {
+    return await withDaemon(socketPath, async request => {
+      const current = await readThread(request, threadId);
+      if (!current || current.state !== "active" || current.turnId !== expectedTurnId) {
+        return {
+          status: current?.state === "blocked" ? "refused" : "changed",
+          ...(current?.state === "blocked" ? { detail: `session_blocked:${current.reason}` } : {}),
+        };
+      }
+      const input = [{ type: "text", text, text_elements: [] }];
+      submitting = true;
+      try {
+        const result = await request<{ turnId?: string }>("turn/steer", {
+          threadId,
+          expectedTurnId,
+          input,
+        });
+        return result?.turnId === expectedTurnId
+          ? { status: "accepted", outcome: "steered", turnId: expectedTurnId }
+          : { status: "unconfirmed", turnId: expectedTurnId };
+      } catch (error) {
+        if (isProvenTurnEndedRefusal(error)) {
+          return { status: "changed", detail: error.message };
+        }
+        throw error;
+      }
+    });
+  } catch (error) {
+    if (!submitting) return { status: "changed", detail: error instanceof Error ? error.message : String(error) };
+    return {
+      status: error instanceof RpcRefusal ? "refused" : "unconfirmed",
+      detail: error instanceof Error ? error.message : String(error),
+    };
+  }
+}
+
+/**
+ * Request interruption of the active turn on a thread loaded in the local
+ * Codex managed daemon. Never returns `"accepted"` for idle, unloaded, or
+ * blocked threads.
+ */
+export async function interruptLoadedCodexThread(
+  threadId: string,
+  expectedTurnId?: string,
+  socketPath = localSocket(),
+): Promise<LoadedCodexInterruptDetail> {
+  let submitting = false;
+  let activeTurnId: string | undefined;
+  try {
+    return await withDaemon(socketPath, async request => {
+      const current = await readThread(request, threadId);
+      if (!current || current.state === "idle") {
+        return { status: "not_active" };
+      }
+      if (current.state === "blocked") {
+        return { status: "refused", detail: `session_blocked:${current.reason}` };
+      }
+      if (expectedTurnId && current.turnId !== expectedTurnId) {
+        return { status: "changed", turnId: current.turnId };
+      }
+      activeTurnId = current.turnId;
+      submitting = true;
+      try {
+        await request<unknown>("turn/interrupt", { threadId, turnId: current.turnId });
+        return { status: "accepted", turnId: current.turnId };
+      } catch (error) {
+        if (isProvenTurnEndedRefusal(error)) {
+          return { status: "changed", turnId: current.turnId, detail: error.message };
+        }
+        throw error;
+      }
+    });
+  } catch (error) {
+    if (!submitting) {
+      return { status: "changed", detail: error instanceof Error ? error.message : String(error) };
+    }
+    return {
+      status: error instanceof RpcRefusal ? "refused" : "unconfirmed",
+      ...(activeTurnId ? { turnId: activeTurnId } : {}),
+      detail: error instanceof Error ? error.message : String(error),
+    };
+  }
 }

@@ -709,4 +709,25 @@ describe("a delivery picked up after the runtime restarted", () => {
     expect(await session.run()).toBeNull();
     expect(session.progress.some((line) => line.includes("in_place_failed") && line.includes("Accessibility permission denied"))).toBe(true);
   });
+
+  test("Phase 1: mid-turn steer delivers immediately while busy, skips transcript reader, and requires explicit scout reply", async () => {
+    const daemon = { via: "codex-daemon", location: "Codex managed daemon" } as const;
+    const session = harness({
+      probes: [{ live: true, ...daemon, activity: "busy" }],
+      deliveries: [{ ok: true, ...daemon }],
+      replies: [{ state: "answered", text: "UNRELATED TURN OUTPUT MUST NOT LEAK" }],
+      explicit: [null, "explicit correlated reply"],
+      input: {
+        harness: "codex",
+        mode: "steer",
+        prompt: "plain prompt",
+        explicitReplyPrompt: "explicit reply prompt with ref",
+      },
+    });
+    const res = await session.run();
+    expect(res?.output).toBe("explicit correlated reply");
+    expect(res?.delivery).toMatchObject({ via: "codex-daemon", replySource: "scout_reply", heldMs: 0 });
+    expect(session.typed).toEqual(["explicit reply prompt with ref"]);
+    expect(session.readFrom).toEqual([]);
+  });
 });

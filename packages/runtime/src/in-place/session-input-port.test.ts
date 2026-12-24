@@ -39,11 +39,20 @@ describe("capabilitiesFromInputRoute", () => {
       via: "codex-daemon",
     });
 
-    // Claude static ceiling is "queue": a channel claiming canSteerWhileBusy narrows to "queue".
+    // Claude static stream-json runtime narrows to "queue".
+    const claudeRuntime: SessionInputRoute = { ...codexRuntime, via: "runtime" };
+    expect(capabilitiesFromInputRoute("claude", claudeRuntime)).toMatchObject({
+      accept: true,
+      steering: "queue",
+      correlation: "id",
+      turn: "busy",
+    });
+
+    // A live Claude Channel MCP socket supports native mid-turn injection.
     const claudeChannel: SessionInputRoute = { ...codexRuntime, via: "claude-channel" };
     expect(capabilitiesFromInputRoute("claude", claudeChannel)).toMatchObject({
       accept: true,
-      steering: "queue",
+      steering: "inject",
       correlation: "text",
       turn: "busy",
     });

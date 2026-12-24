@@ -73,7 +73,15 @@ import {
   steerEndpointTurn,
   type BrokerTurnActuatorDeps,
   type TurnActuationResult,
+  makeObservedSessionEndpoint,
 } from "./broker-turn-actuator.js";
+import { findLiveClaudeSession } from "./claude-session-records.js";
+import {
+  SessionControlLedger,
+  type SessionControlIntent,
+  type SessionControlOperationRecord,
+} from "./session-control-ledger.js";
+import type { SessionControlAuthorityTier } from "./session-control-authority.js";
 import { endpointMatchesTargetSession } from "./broker-endpoint-selection.js";
 import {
   endpointMatchesTargetSessionAddress,
@@ -112,7 +120,7 @@ import { createMeshPing } from "./mesh-ping.js";
 import { DEFAULT_SUPERVISOR_DEADLINES, flightCompletion, nativeActorName, readAgentThreadPin, SCOUT_COMPLETION_CAPABILITY, threadArchivedAt } from "@openscout/protocol";
 import { SCOUT_SESSION_INPUT_RECEIPTS_CAPABILITY, SCOUT_SESSION_SEARCH_CAPABILITY } from "@openscout/protocol";
 import type { WorkItemRecord } from "@openscout/protocol";
-import { deliverInPlace, probeInPlaceConfirmed } from "./in-place/deliver.js";
+import { deliverInPlace, findCodexTranscript, probeInPlace, probeInPlaceConfirmed } from "./in-place/deliver.js";
 import { NativePermissionRequests } from "./native-permission.js";
 import { isolatedCodexPermissionMetadata } from "./permission-policy.js";
 import {
@@ -1215,6 +1223,7 @@ function recordFlightInterruptReceipt(flightId: string, receipt: TurnActuationRe
 
 function brokerTurnActuatorDeps(
   attribution?: ScoutAttribution,
+  allowVerifiedLocalFleetUi = false,
 ): Required<Pick<BrokerTurnActuatorDeps, "tracker" | "isUiFallbackAllowed">> {
   return {
     tracker: activeTurnTracker,
@@ -1223,8 +1232,9 @@ function brokerTurnActuatorDeps(
       // or unattributed callers to actuate the local live desktop.
       if (!attribution) return false;
       if (attribution.peerKeyId || attribution.rootPeerKeyId) return false;
+      if (attribution.via?.shareId || attribution.via?.grantId || attribution.via?.deviceId) return false;
       if (attribution.source === "scoped" || attribution.source === "turn") return false;
-      const localVerified = attribution.source === "local-admin";
+      const localVerified = attribution.source === "local-admin" || allowVerifiedLocalFleetUi;
       if (!localVerified) return false;
       try {
         return operatorHub.evaluateComputer(
@@ -2191,6 +2201,10 @@ const flightLifecycleService = new BrokerFlightLifecycleService({
           .filter((value): value is string => typeof value === "string" && value.trim().length > 0),
       );
       for (const candidate of candidates) {
+        if (sessionControlLedger?.hasPending(candidate, ["queue"])) {
+          void drainSessionControlQueue(candidate)
+            .catch((error) => console.error("[openscout-runtime] session control queue drain failed", error));
+        }
         if (!followupQueueService.hasQueued(candidate)) continue;
         void drainSessionFollowupQueue(candidate, { onlyIfIdle: false })
           .catch((error) => console.error("[openscout-runtime] followup queue drain failed", error));
@@ -2991,7 +3005,32 @@ const followupQueueService = routeAliasDatabase ? new SessionFollowupQueueServic
   currentAuthGeneration: () => shareCustodyService?.currentAuthGeneration() ?? 1,
 }) : undefined;
 
+const sessionControlLedger = routeAliasDatabase ? new SessionControlLedger(routeAliasDatabase) : undefined;
+if (sessionControlLedger) {
+  const reconciled = sessionControlLedger.reconcileAfterRestart();
+  if (reconciled.markedUncertain > 0 || reconciled.releasedClaims > 0) {
+    console.log(
+      `[openscout-runtime] session control ledger reconciled: uncertain=${reconciled.markedUncertain} releasedClaims=${reconciled.releasedClaims}`,
+    );
+  }
+}
+
 const drainingFollowupSessions = new Set<string>();
+const drainingControlSessions = new Set<string>();
+
+observeLifecycle((event) => {
+  const observation = lifecycleObservation(event);
+  if (!observation || observation.state !== "idle") return;
+  const sid = observation.sessionId;
+  if (sessionControlLedger?.hasPending(sid, ["queue"])) {
+    void drainSessionControlQueue(sid)
+      .catch((error) => console.error("[openscout-runtime] lifecycle session control drain failed", error));
+  }
+  if (followupQueueService?.hasQueued(sid)) {
+    void drainSessionFollowupQueue(sid, { onlyIfIdle: false })
+      .catch((error) => console.error("[openscout-runtime] lifecycle followup drain failed", error));
+  }
+});
 
 function isFollowupItemAllowed(item: import("@openscout/protocol").QueuedSessionFollowup): boolean {
   if (!item.shareId) return true;
@@ -6375,6 +6414,576 @@ function resolveSessionActuationTarget(
   };
 }
 
+/**
+ * Resolve a session actuation target across both registered `AgentEndpoint`s
+ * and purely observed external sessions (for example Codex Desktop or Claude
+ * Desktop threads started directly outside Scout).
+ */
+async function resolveObservedSessionActuationTarget(
+  rawSelector: string,
+  options: { host?: string },
+): Promise<
+  | { kind: "local"; endpoint: AgentEndpoint; observedExternal?: boolean }
+  | { kind: "remote"; targetNodeId: string; peerNode: NodeDefinition; selector: string }
+  | { kind: "not_found"; detail: string }
+  | { kind: "remote_unreachable"; detail: string }
+> {
+  const direct = resolveSessionActuationTarget(rawSelector, options);
+  if (direct.kind !== "not_found") return direct;
+  const selector = rawSelector.trim();
+  if (!selector || options.host?.trim() || parseScoutSessionHostAddress(selector)?.host) {
+    return direct;
+  }
+
+  for (const harness of ["codex", "claude"] as const) {
+    const probed = await probeInPlace({ sessionId: selector, harness, requireExactHarness: true }).catch(() => null);
+    if (probed?.live) {
+      return {
+        kind: "local",
+        endpoint: makeObservedSessionEndpoint({ sessionId: selector, harness, nodeId }),
+        observedExternal: true,
+      };
+    }
+  }
+  const codexTranscript = await findCodexTranscript(selector).catch(() => null);
+  if (codexTranscript) {
+    return {
+      kind: "local",
+      endpoint: makeObservedSessionEndpoint({ sessionId: selector, harness: "codex", nodeId }),
+      observedExternal: true,
+    };
+  }
+  const claudeRecord = await findLiveClaudeSession(selector).catch(() => null);
+  if (claudeRecord) {
+    return {
+      kind: "local",
+      endpoint: makeObservedSessionEndpoint({
+        sessionId: selector,
+        harness: "claude",
+        nodeId,
+        cwd: claudeRecord.cwd ?? undefined,
+      }),
+      observedExternal: true,
+    };
+  }
+  return direct;
+}
+
+function isVerifiedLocalSessionId(sessionId: string): boolean {
+  const trimmed = sessionId.trim();
+  if (!trimmed) return false;
+  const snap = runtime.peek();
+  for (const ep of Object.values(snap.endpoints)) {
+    if (ep.nodeId !== nodeId) continue;
+    if (ep.state === "offline" || ep.state === "stopped" || ep.state === "superseded") continue;
+    if (
+      ep.sessionId === trimmed
+      || ep.id === trimmed
+      || ep.metadata?.nativeSessionId === trimmed
+      || ep.metadata?.externalSessionId === trimmed
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+async function drainSessionControlQueue(sessionId: string): Promise<boolean> {
+  if (!sessionControlLedger) return false;
+  const key = sessionId.trim();
+  if (!key || drainingControlSessions.has(key) || !sessionControlLedger.hasPending(key, ["queue"])) {
+    return false;
+  }
+  drainingControlSessions.add(key);
+  try {
+    const target = await resolveObservedSessionActuationTarget(key, {});
+    if (target.kind === "local") {
+      if (findActiveFlightForLocalEndpoint(target.endpoint, true)) return false;
+      const harness = target.endpoint.harness === "codex" || target.endpoint.harness === "claude"
+        ? target.endpoint.harness
+        : null;
+      if (harness) {
+        const probe = await probeInPlace({
+          sessionId: target.endpoint.sessionId ?? key,
+          harness,
+          requireExactHarness: true,
+        }).catch(() => null);
+        if (probe?.live && probe.activity !== "idle") return false;
+      }
+    }
+    const claimed = sessionControlLedger.claimNextPendingForSession(key, {
+      rung: "managed_protocol",
+      intents: ["queue"],
+    });
+    if (!claimed) return false;
+    const { record, leaseId } = claimed;
+    const body = record.prompt ?? "";
+    if (!body.trim()) {
+      sessionControlLedger.settle(record.id, leaseId, { status: "cancelled", detail: "Empty prompt." });
+      return false;
+    }
+    try {
+      sessionControlLedger.markSubmitted(record.id, leaseId, {
+        method: "queue:drain",
+        transport: target.kind === "local" ? (target.endpoint.transport ?? "in_place") : "broker",
+      });
+      if (target.kind === "local" && target.observedExternal) {
+        const harness = target.endpoint.harness === "codex" ? "codex" : "claude";
+        const delivered = await deliverInPlace({
+          sessionId: key,
+          harness,
+          body,
+          requireExactHarness: true,
+          mode: "submit",
+        });
+        if (delivered.ok) {
+          sessionControlLedger.settle(record.id, leaseId, {
+            status: "confirmed",
+            method: delivered.via,
+            transport: delivered.via,
+            detail: `Delivered queued follow-up to ${delivered.location}.`,
+          });
+          return true;
+        }
+        if (delivered.code === "busy" || delivered.code === "session_blocked") {
+          // Prove nothing was sent before requeueing cleanly: cannot downgrade
+          // post-submit automatically, so record blocked/uncertain honestly.
+          sessionControlLedger.settle(record.id, leaseId, {
+            status: "blocked",
+            detail: "detail" in delivered ? delivered.detail : delivered.code,
+          });
+          return false;
+        }
+        sessionControlLedger.settle(record.id, leaseId, {
+          status: "uncertain",
+          detail: "detail" in delivered ? delivered.detail : delivered.code,
+        });
+        return false;
+      }
+      await deliveryAcceptanceService.accept({
+        requestId: record.requestId,
+        requesterId: record.actorId,
+        requesterNodeId: nodeId,
+        intent: "consult",
+        body,
+        target: { kind: "session_id", sessionId: key },
+        targetSessionId: key,
+        ensureAwake: true,
+        labels: ["session-control-queue"],
+      });
+      sessionControlLedger.settle(record.id, leaseId, {
+        status: "accepted",
+        method: "broker:deliver",
+        transport: "broker",
+        detail: `Dispatched queued control item ${record.id}.`,
+      });
+      return true;
+    } catch (error) {
+      sessionControlLedger.settle(record.id, leaseId, {
+        status: "uncertain",
+        detail: error instanceof Error ? error.message : String(error),
+      });
+      return false;
+    }
+  } finally {
+    drainingControlSessions.delete(key);
+  }
+}
+
+async function claimSessionHookControl(
+  sessionId: string,
+  options: {
+    event: "post_tool_use" | "stop" | "interrupt";
+    harness?: string;
+    toolName?: string;
+    isSubagent?: boolean;
+  },
+): Promise<{
+  action: "none" | "inject_context" | "stop_turn";
+  operationId?: string;
+  text?: string;
+  stopReason?: string;
+  drained?: boolean;
+}> {
+  // Never deliver main-session steers/stops into subagent tool calls.
+  if (options.isSubagent) return { action: "none" };
+  const sid = sessionId.trim();
+  if (!sid || !sessionControlLedger) return { action: "none" };
+
+  if (options.event === "stop") {
+    // Stop is strictly an idle/drain trigger — never `decision: "block"`.
+    const drained = await drainSessionControlQueue(sid).catch(() => false);
+    if (followupQueueService?.hasQueued(sid)) {
+      void drainSessionFollowupQueue(sid, { onlyIfIdle: false }).catch(() => undefined);
+    }
+    return { action: "none", drained };
+  }
+
+  // PostToolUse / Interrupt: atomically claim an urgent interrupt first, else a steer.
+  const interruptClaim = sessionControlLedger.claimNextPendingForSession(sid, {
+    rung: "hook_post_tool",
+    intents: ["interrupt"],
+  });
+  if (interruptClaim) {
+    sessionControlLedger.markSubmitted(interruptClaim.record.id, interruptClaim.leaseId, {
+      method: "hook:post_tool_stop",
+      transport: "hook",
+    });
+    sessionControlLedger.settle(interruptClaim.record.id, interruptClaim.leaseId, {
+      status: "accepted",
+      method: "hook:post_tool_stop",
+      transport: "hook",
+      detail: "Delivered stop_turn via PostToolUse hook.",
+    });
+    return {
+      action: "stop_turn",
+      operationId: interruptClaim.record.id,
+      stopReason: interruptClaim.record.reason || "Interrupted via Scout session control.",
+    };
+  }
+
+  const steerClaim = sessionControlLedger.claimNextPendingForSession(sid, {
+    rung: "hook_post_tool",
+    intents: ["steer"],
+  });
+  if (steerClaim && steerClaim.record.prompt) {
+    sessionControlLedger.markSubmitted(steerClaim.record.id, steerClaim.leaseId, {
+      method: "hook:post_tool_context",
+      transport: "hook",
+    });
+    sessionControlLedger.settle(steerClaim.record.id, steerClaim.leaseId, {
+      status: "accepted",
+      method: "hook:post_tool_context",
+      transport: "hook",
+      detail: "Injected additionalContext via PostToolUse hook.",
+    });
+    return {
+      action: "inject_context",
+      operationId: steerClaim.record.id,
+      text: steerClaim.record.prompt,
+    };
+  }
+
+  return { action: "none" };
+}
+
+async function controlBrokerSession(
+  id: string,
+  options: {
+    intent: SessionControlIntent;
+    prompt?: string;
+    urgent?: boolean;
+    force?: boolean;
+    reason?: string;
+    requestId?: string;
+    expectedTurnId?: string;
+    host?: string;
+    authorityTier: SessionControlAuthorityTier;
+    attribution: ScoutAttribution;
+    requesterSessionId?: string;
+    allowUiFallback: boolean;
+    allowRemoteForward: boolean;
+  },
+): Promise<{
+  ok: boolean;
+  status: string;
+  operationId?: string;
+  sessionId: string;
+  nodeId?: string;
+  intent: SessionControlIntent;
+  authorityTier: SessionControlAuthorityTier;
+  method: string | null;
+  transport: string | null;
+  code?: string;
+  detail?: string;
+  record?: SessionControlOperationRecord;
+  remoteForwarded?: boolean;
+}> {
+  const target = await resolveObservedSessionActuationTarget(id, { host: options.host });
+  if (target.kind === "not_found" || target.kind === "remote_unreachable") {
+    return {
+      ok: false,
+      status: "refused_nothing_sent",
+      sessionId: id,
+      intent: options.intent,
+      authorityTier: options.authorityTier,
+      method: null,
+      transport: null,
+      code: target.kind,
+      detail: target.detail,
+    };
+  }
+  if (target.kind === "remote") {
+    if (!options.allowRemoteForward) {
+      return {
+        ok: false,
+        status: "refused_nothing_sent",
+        sessionId: id,
+        intent: options.intent,
+        authorityTier: options.authorityTier,
+        method: null,
+        transport: null,
+        code: "not_found",
+        detail: `Session ${id} is owned by ${target.targetNodeId}, not this broker.`,
+      };
+    }
+    try {
+      const response = await daemonMeshPeerFetch(
+        target.peerNode.brokerUrl!,
+        `/v1/mesh/sessions/${encodeURIComponent(target.selector)}/control`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            intent: options.intent,
+            ...(options.prompt ? { prompt: options.prompt } : {}),
+            ...(options.urgent ? { urgent: true } : {}),
+            ...(options.force ? { force: true } : {}),
+            ...(options.reason ? { reason: options.reason } : {}),
+            ...(options.requestId ? { requestId: options.requestId } : {}),
+            ...(options.expectedTurnId ? { expectedTurnId: options.expectedTurnId } : {}),
+          }),
+          signal: AbortSignal.timeout(15_000),
+          responseTimeoutMs: 15_000,
+        },
+      );
+      const payload = await response.json().catch(() => null) as Record<string, unknown> | null;
+      return {
+        ok: response.ok && payload?.ok === true,
+        status: typeof payload?.status === "string" ? payload.status : (response.ok ? "accepted" : "refused_nothing_sent"),
+        ...(typeof payload?.operationId === "string" ? { operationId: payload.operationId } : {}),
+        sessionId: typeof payload?.sessionId === "string" ? payload.sessionId : id,
+        nodeId: target.targetNodeId,
+        intent: options.intent,
+        authorityTier: options.authorityTier,
+        method: typeof payload?.method === "string" ? payload.method : null,
+        transport: typeof payload?.transport === "string" ? payload.transport : null,
+        ...(typeof payload?.code === "string" ? { code: payload.code } : {}),
+        ...(typeof payload?.detail === "string" ? { detail: payload.detail } : {}),
+        remoteForwarded: true,
+      };
+    } catch (error) {
+      return {
+        ok: false,
+        status: "refused_nothing_sent",
+        sessionId: id,
+        nodeId: target.targetNodeId,
+        intent: options.intent,
+        authorityTier: options.authorityTier,
+        method: null,
+        transport: null,
+        code: "remote_unreachable",
+        detail: `Could not reach remote host ${target.targetNodeId}: ${error instanceof Error ? error.message : String(error)}`,
+      };
+    }
+  }
+
+  const resolvedSessionId = target.endpoint.sessionId ?? id;
+  const enqueued = sessionControlLedger?.enqueueOrGet({
+    requestId: options.requestId,
+    sessionId: resolvedSessionId,
+    intent: options.intent,
+    urgent: options.urgent,
+    prompt: options.prompt ?? null,
+    reason: options.reason ?? null,
+    expectedTurnId: options.expectedTurnId ?? null,
+    authorityTier: options.authorityTier,
+    attribution: options.attribution,
+    requesterSessionId: options.requesterSessionId ?? null,
+    targetHarness: target.endpoint.harness ?? null,
+    targetHolder: target.observedExternal ? "observed_external" : (target.endpoint.transport ?? null),
+  });
+
+  if (enqueued && !enqueued.inserted) {
+    const prev = enqueued.record;
+    if (prev.status === "accepted" || prev.status === "confirmed") {
+      return {
+        ok: true,
+        status: prev.status,
+        operationId: prev.id,
+        sessionId: resolvedSessionId,
+        nodeId,
+        intent: options.intent,
+        authorityTier: prev.authorityTier,
+        method: prev.method,
+        transport: prev.transport,
+        ...(prev.detail ? { detail: prev.detail } : {}),
+        record: prev,
+      };
+    }
+    if (prev.status === "submitted" || prev.status === "uncertain") {
+      return {
+        ok: false,
+        status: "uncertain",
+        operationId: prev.id,
+        sessionId: resolvedSessionId,
+        nodeId,
+        intent: options.intent,
+        authorityTier: prev.authorityTier,
+        method: prev.method,
+        transport: prev.transport,
+        code: "control_delivery_uncertain",
+        detail: prev.detail ?? "Prior control operation is uncertain; refusing blind replay.",
+        record: prev,
+      };
+    }
+  }
+
+  const record = enqueued?.record;
+  if (options.intent === "queue") {
+    const drained = await drainSessionControlQueue(resolvedSessionId).catch(() => false);
+    const updated = record ? sessionControlLedger?.get(record.id) ?? record : undefined;
+    return {
+      ok: true,
+      status: drained ? (updated?.status ?? "accepted") : "queued",
+      ...(updated ? { operationId: updated.id, record: updated } : {}),
+      sessionId: resolvedSessionId,
+      nodeId,
+      intent: "queue",
+      authorityTier: options.authorityTier,
+      method: updated?.method ?? null,
+      transport: updated?.transport ?? null,
+      detail: drained
+        ? (updated?.detail ?? "Delivered immediately because session was idle.")
+        : "Durably queued until the active turn completes.",
+    };
+  }
+
+  if (options.intent === "cancel") {
+    const activeFlight = findActiveFlightForLocalEndpoint(target.endpoint, true);
+    if (!activeFlight) {
+      if (record) {
+        const claim = sessionControlLedger?.claimForRung(record.id, { rung: "managed_protocol" });
+        if (claim) {
+          sessionControlLedger?.settle(record.id, claim.leaseId, {
+            status: "refused_nothing_sent",
+            detail: "No Scout flight is active for this session; use interrupt for observed external turns.",
+          });
+        }
+      }
+      return {
+        ok: false,
+        status: "refused_nothing_sent",
+        ...(record ? { operationId: record.id } : {}),
+        sessionId: resolvedSessionId,
+        nodeId,
+        intent: "cancel",
+        authorityTier: options.authorityTier,
+        method: null,
+        transport: target.endpoint.transport ?? null,
+        code: "no_active_flight",
+        detail: "No Scout flight is active for this session; use intent \"interrupt\" to stop an external turn.",
+      };
+    }
+    const claim = record ? sessionControlLedger?.claimForRung(record.id, { rung: "managed_protocol" }) : null;
+    if (record && claim) sessionControlLedger?.markSubmitted(record.id, claim.leaseId, { method: "flight:cancel", transport: target.endpoint.transport ?? null });
+    const cancelled = await cancelBrokerFlight(activeFlight.id, {
+      reason: options.reason ?? "Cancelled via session control.",
+      ...(options.force ? { force: true } : {}),
+      attribution: options.attribution,
+      allowRemoteForward: false,
+    });
+    if (record && claim) {
+      sessionControlLedger?.settle(record.id, claim.leaseId, {
+        status: cancelled.ok ? "confirmed" : "uncertain",
+        method: cancelled.ok ? (cancelled.method ?? "flight:cancel") : null,
+        transport: cancelled.ok ? (cancelled.transport ?? null) : null,
+        detail: cancelled.detail ?? null,
+      });
+    }
+    return {
+      ok: cancelled.ok,
+      status: cancelled.ok ? "confirmed" : "uncertain",
+      ...(record ? { operationId: record.id, record: sessionControlLedger?.get(record.id) } : {}),
+      sessionId: resolvedSessionId,
+      nodeId,
+      intent: "cancel",
+      authorityTier: options.authorityTier,
+      method: cancelled.ok ? (cancelled.method ?? "flight:cancel") : null,
+      transport: cancelled.ok ? (cancelled.transport ?? null) : null,
+      ...(!cancelled.ok ? { code: cancelled.code } : {}),
+      ...(cancelled.detail ? { detail: cancelled.detail } : {}),
+    };
+  }
+
+  if (options.intent === "interrupt") {
+    const claim = record ? sessionControlLedger?.claimForRung(record.id, { rung: "managed_protocol" }) : null;
+    const res = await interruptBrokerSession(resolvedSessionId, {
+      ...(options.force ? { force: true } : {}),
+      ...(options.reason ? { reason: options.reason } : {}),
+      attribution: options.attribution,
+      allowUiFallback: options.allowUiFallback,
+      allowRemoteForward: false,
+    });
+    if (record && claim) {
+      sessionControlLedger?.settle(record.id, claim.leaseId, {
+        status: res.ok
+          ? "confirmed"
+          : res.reason === "session_blocked"
+            ? "blocked"
+            : res.code === "no_active_turn" || res.code === "ui_policy_denied" || res.code === "no_live_surface"
+              ? "refused_nothing_sent"
+              : "uncertain",
+        method: res.method,
+        transport: res.transport,
+        detail: res.detail ?? null,
+      });
+    }
+    const updated = record ? sessionControlLedger?.get(record.id) : undefined;
+    return {
+      ok: res.ok,
+      status: updated?.status ?? (res.ok ? "confirmed" : "refused_nothing_sent"),
+      ...(updated ? { operationId: updated.id, record: updated } : {}),
+      sessionId: resolvedSessionId,
+      nodeId,
+      intent: "interrupt",
+      authorityTier: options.authorityTier,
+      method: res.method,
+      transport: res.transport,
+      ...(!res.ok ? { code: res.code } : {}),
+      ...(res.detail ? { detail: res.detail } : {}),
+    };
+  }
+
+  // intent === "steer"
+  const claim = record ? sessionControlLedger?.claimForRung(record.id, { rung: "managed_protocol" }) : null;
+  const res = await steerBrokerSession(resolvedSessionId, {
+    prompt: options.prompt ?? "",
+    requestId: options.requestId,
+    attribution: options.attribution,
+    allowUiFallback: options.allowUiFallback,
+    allowRemoteForward: false,
+  });
+  if (record && claim) {
+    sessionControlLedger?.settle(record.id, claim.leaseId, {
+      status: res.ok
+        ? "accepted"
+        : res.reason === "session_blocked" || res.reason === "user_draft_present"
+          ? "blocked"
+          : res.code === "no_active_turn" || res.code === "steer_unsupported" || res.code === "ui_policy_denied" || res.code === "no_live_surface"
+            ? "refused_nothing_sent"
+            : "uncertain",
+      method: res.method,
+      transport: res.transport,
+      detail: res.detail ?? null,
+    });
+  }
+  const updated = record ? sessionControlLedger?.get(record.id) : undefined;
+  return {
+    ok: res.ok,
+    status: updated?.status ?? (res.ok ? "accepted" : "refused_nothing_sent"),
+    ...(updated ? { operationId: updated.id, record: updated } : {}),
+    sessionId: resolvedSessionId,
+    nodeId,
+    intent: "steer",
+    authorityTier: options.authorityTier,
+    method: res.method,
+    transport: res.transport,
+    ...(!res.ok ? { code: res.code } : {}),
+    ...(res.detail ? { detail: res.detail } : {}),
+  };
+}
+
 function findActiveFlightForLocalEndpoint(endpoint: AgentEndpoint, matchSession = false): FlightRecord | undefined {
   const snapshot = runtime.peek();
   const candidates = Object.values(snapshot.flights)
@@ -6397,7 +7006,7 @@ function findActiveFlightForLocalEndpoint(endpoint: AgentEndpoint, matchSession 
 
 async function interruptBrokerSession(
   id: string,
-  options: { force?: boolean; reason?: string; host?: string; attribution?: ScoutAttribution; allowRemoteForward: boolean },
+  options: { force?: boolean; reason?: string; host?: string; attribution?: ScoutAttribution; allowUiFallback?: boolean; allowRemoteForward: boolean },
 ): Promise<
   | {
       ok: true;
@@ -6423,7 +7032,7 @@ async function interruptBrokerSession(
       detail: string;
     }
 > {
-  const target = resolveSessionActuationTarget(id, { host: options.host });
+  const target = await resolveObservedSessionActuationTarget(id, { host: options.host });
   if (target.kind === "not_found" || target.kind === "remote_unreachable") {
     return {
       ok: false,
@@ -6554,7 +7163,7 @@ async function interruptBrokerSession(
       ...(options.force ? { force: true } : {}),
       ...(options.reason ? { reason: options.reason } : {}),
     },
-    brokerTurnActuatorDeps(options.attribution),
+    brokerTurnActuatorDeps(options.attribution, options.allowUiFallback === true),
   );
   if (direct.ok && direct.acted) {
     return {
@@ -6601,7 +7210,7 @@ async function interruptBrokerSession(
 
 async function steerBrokerSession(
   id: string,
-  options: SteerOptions & { host?: string },
+  options: SteerOptions & { host?: string; allowUiFallback?: boolean },
 ): Promise<
   | SteerReceipt & {
       ok: true;
@@ -6638,7 +7247,7 @@ async function steerBrokerSession(
       detail: "A non-empty steer prompt is required.",
     };
   }
-  const target = resolveSessionActuationTarget(id, { host: options.host });
+  const target = await resolveObservedSessionActuationTarget(id, { host: options.host });
   if (target.kind === "not_found" || target.kind === "remote_unreachable") {
     return {
       ok: false,
@@ -6731,7 +7340,7 @@ async function steerBrokerSession(
     endpoint,
     prompt,
     { ...(activeFlight ? { flightId: activeFlight.id, invocationId: activeFlight.invocationId } : {}) },
-    brokerTurnActuatorDeps(options.attribution),
+    brokerTurnActuatorDeps(options.attribution, options.allowUiFallback === true),
   );
   const invocation = activeFlight
     ? knownInvocations.get(activeFlight.invocationId) ?? journal.getInvocation(activeFlight.invocationId)
@@ -6924,6 +7533,10 @@ const routeRequest = createBrokerHttpRouter({
   steerFlight: steerBrokerFlight,
   interruptSession: interruptBrokerSession,
   steerSession: steerBrokerSession,
+  controlSession: controlBrokerSession,
+  listSessionControl: (sessionId, options) => sessionControlLedger?.listForSession(sessionId, options) ?? [],
+  claimSessionHookControl,
+  isVerifiedLocalSession: isVerifiedLocalSessionId,
   boards,
   workRetry,
   derivedRecords,

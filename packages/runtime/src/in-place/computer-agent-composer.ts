@@ -1,3 +1,6 @@
+import { readFile } from "node:fs/promises";
+import { homedir } from "node:os";
+import { join } from "node:path";
 import { callComputerAgent, type ComputerAgentCall } from "../computer-use/index.js";
 
 // In-place delivery through the Scout Computer agent, which holds the
@@ -7,7 +10,112 @@ import { callComputerAgent, type ComputerAgentCall } from "../computer-use/index
 
 export const CODEX_APP_BUNDLE_ID = "com.openai.codex";
 export const COMPOSER_METHODS = ["composer.focus", "composer.submit"] as const;
+export const COMPOSER_SEND_METHODS = ["composer.inspect", "composer.send"] as const;
+export const COMPOSER_V2_METHODS = ["composer.inspect", "composer.send", "composer.interrupt"] as const;
 export const TERMINAL_METHODS = ["terminal.typeText"] as const;
+
+export interface CodexDesktopConfig {
+  followUpQueueMode: "steer" | "queue" | "unknown";
+  composerEnterBehavior: "enter" | "cmdIfMultiline" | "cmdAlways" | "unknown";
+}
+
+/**
+ * Read Codex desktop composer settings from `~/.codex/config.toml` so
+ * mid-turn GUI sends honor `composerEnterBehavior` and accurately report
+ * whether Codex Desktop steers or queues follow-ups.
+ */
+export async function readCodexDesktopConfig(
+  codexHomeDir = process.env.CODEX_HOME?.trim() || join(homedir(), ".codex"),
+): Promise<CodexDesktopConfig> {
+  const raw = await readFile(join(codexHomeDir, "config.toml"), "utf8").catch(() => "");
+  const followMatch = /^\s*followUpQueueMode\s*=\s*"([^"]+)"/mu.exec(raw);
+  const enterMatch = /^\s*composerEnterBehavior\s*=\s*"([^"]+)"/mu.exec(raw);
+  const follow = followMatch?.[1];
+  const enter = enterMatch?.[1];
+  return {
+    followUpQueueMode: follow === "steer" || follow === "queue" ? follow : "unknown",
+    composerEnterBehavior: enter === "enter" || enter === "cmdIfMultiline" || enter === "cmdAlways" ? enter : "unknown",
+  };
+}
+
+export interface ComputerComposerInspection {
+  ok: boolean;
+  empty?: boolean;
+  draftLength?: number;
+  hasStopButton?: boolean;
+  hasSendButton?: boolean;
+  modalBlocked?: boolean;
+  windowCount?: number;
+  activeWindowTitle?: string;
+  pid?: string;
+  error?: string;
+}
+
+export async function inspectComputerAgentComposer(
+  params: { bundleId: string; sessionId?: string },
+  call: ComputerAgentCall = callComputerAgent,
+): Promise<ComputerComposerInspection> {
+  const reply = await call("composer.inspect", {
+    bundleId: params.bundleId,
+    ...(params.sessionId ? { sessionId: params.sessionId } : {}),
+  }, { timeoutMs: 8_000 }).catch((error): { ok: false; error: string; result?: Record<string, string> } => ({
+    ok: false,
+    error: error instanceof Error ? error.message : String(error),
+  }));
+  if (!reply.ok) return { ok: false, error: reply.error ?? "composer.inspect failed" };
+  const result = reply.result ?? {};
+  const draftLength = result.draftLength !== undefined ? Number.parseInt(result.draftLength, 10) : undefined;
+  const windowCount = result.windowCount !== undefined ? Number.parseInt(result.windowCount, 10) : undefined;
+  return {
+    ok: true,
+    empty: result.empty === "true",
+    ...(Number.isFinite(draftLength) ? { draftLength } : {}),
+    hasStopButton: result.hasStopButton === "true",
+    hasSendButton: result.hasSendButton === "true",
+    modalBlocked: result.modalBlocked === "true",
+    ...(Number.isFinite(windowCount) ? { windowCount } : {}),
+    ...(result.activeWindowTitle ? { activeWindowTitle: result.activeWindowTitle } : {}),
+    ...(result.pid ? { pid: result.pid } : {}),
+  };
+}
+
+export async function sendComputerAgentComposer(
+  params: {
+    bundleId: string;
+    sessionId: string;
+    text: string;
+    mode: "submit" | "steer";
+    expectedThreadTitle?: string;
+    enterBehavior?: CodexDesktopConfig["composerEnterBehavior"];
+    followUpQueueMode?: CodexDesktopConfig["followUpQueueMode"];
+  },
+  call: ComputerAgentCall = callComputerAgent,
+): Promise<{ ok: boolean; status?: string; detail?: string; nothingSent?: boolean }> {
+  const reply = await call("composer.send", {
+    bundleId: params.bundleId,
+    sessionId: params.sessionId,
+    text: params.text,
+    mode: params.mode,
+    allowBusy: params.mode === "steer" ? "true" : "false",
+    ...(params.expectedThreadTitle ? { expectedThreadTitle: params.expectedThreadTitle } : {}),
+    ...(params.enterBehavior && params.enterBehavior !== "unknown" ? { enterBehavior: params.enterBehavior } : {}),
+    ...(params.followUpQueueMode && params.followUpQueueMode !== "unknown" ? { followUpQueueMode: params.followUpQueueMode } : {}),
+  }, { timeoutMs: 15_000 }).catch((error): { ok: false; error: string; result?: Record<string, string> } => ({
+    ok: false,
+    error: error instanceof Error ? error.message : String(error),
+  }));
+  if (!reply.ok) {
+    const err = reply.error ?? "composer.send failed";
+    const nothingSent = reply.result?.nothingSent === "true"
+      || /nothing was (sent|submitted)|user_draft_present|ambiguous_window|session_blocked|wrong_thread/iu.test(err);
+    return { ok: false, detail: err, ...(nothingSent ? { nothingSent: true } : {}) };
+  }
+  return {
+    ok: true,
+    status: reply.result?.status ?? "submitted",
+    ...(reply.result?.detail ? { detail: reply.result.detail } : {}),
+  };
+}
 
 /**
  * The methods the running agent says it has, from `ping` (which needs no

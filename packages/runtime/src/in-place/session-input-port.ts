@@ -70,7 +70,7 @@ function routeTurnState(route: SessionInputRoute): SessionInputTurnState {
 }
 
 function routePortSteering(route: SessionInputRoute): SessionSteeringCapability {
-  if (route.kind !== "live_direct") return "none";
+  if (route.kind !== "live_direct" && route.kind !== "gui_app") return "none";
   if (route.canSteerWhileBusy) return "inject";
   if (route.canQueue) return "queue";
   return "none";
@@ -87,7 +87,9 @@ function routeCorrelation(route: SessionInputRoute): SessionInputCorrelation {
 
 /**
  * Project a probed `SessionInputRoute` into the uniform `SessionInputCapabilities`
- * contract, strictly narrowing steering against the harness's static ceiling.
+ * contract, narrowing steering against the harness's static ceiling while
+ * honoring verified mid-turn injection transports (such as a live Claude
+ * Channel MCP connection).
  * `via` is included strictly for operator display; consumers never branch on it.
  */
 export function capabilitiesFromInputRoute(
@@ -96,7 +98,15 @@ export function capabilitiesFromInputRoute(
 ): SessionInputCapabilities {
   const turn = routeTurnState(route);
   const accept = route.kind !== "handoff_only" && route.kind !== "answer_gate";
-  const ceiling = sessionSteeringCeilingFor(harness);
+  const normalizedHarness = harness.trim().toLowerCase();
+  const baseCeiling = sessionSteeringCeilingFor(normalizedHarness);
+  // A live Claude Channel MCP socket delivers mid-turn notifications natively
+  // even though Claude's static stream-json ceiling is "queue".
+  const ceiling = normalizedHarness === "claude"
+    && route.kind === "live_direct"
+    && route.via === "claude-channel"
+    ? "inject"
+    : baseCeiling;
   const rawSteering = routePortSteering(route);
   const steering = accept ? narrowSessionSteering(rawSteering, ceiling) : "none";
   return {

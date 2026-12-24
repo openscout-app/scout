@@ -66,6 +66,8 @@ export type InPlaceInvokeInput = {
   marker: string;
   /** A message that expects no reply. */
   wake: boolean;
+  /** Optional explicit mid-turn steer mode; defaults to waiting for idle ("submit"). */
+  mode?: "submit" | "steer";
   holdMs?: number;
   replyWaitMs?: number;
 };
@@ -77,6 +79,7 @@ export type InPlaceInvokeDeps = {
     harness: string;
     body: string;
     requireExactHarness: true;
+    mode?: "submit" | "steer" | "draft";
     beforeKeystroke?: BeforeKeystroke;
   }) => Promise<InPlaceDelivery>;
   openReplyReader: (input: {
@@ -275,13 +278,16 @@ export async function invokeSessionInPlace(
     // From here a restart finds the task and delivers it again from the start.
     if (probe.activity !== "idle" && !saved) await save({ phase: "held", since: startedAt }).catch(() => undefined);
 
-    if (probe.activity === "idle") {
+    const deliverNow = probe.activity === "idle"
+      || (input.mode === "steer" && probe.activity === "busy" && probe.via !== "claude-attach");
+    if (deliverNow) {
       unknownSince = null;
-      // A channel notification is not a typed user turn, so the transcript
-      // reader's marker match is not evidence for it: the session is asked to
-      // answer through Scout instead.
+      const midTurn = probe.activity === "busy";
+      // Mid-turn deliveries (channel notifications, Codex daemon/GUI steers,
+      // or busy terminal steers) must NEVER bind to an unrelated in-progress
+      // turn's `task_complete` in the transcript: require explicit `scout reply`.
       const viaChannel = probe.via === "claude-channel";
-      reader = input.wake || viaChannel ? null : await deps.openReplyReader({ sessionId, harness, marker: input.marker, cwds: input.cwds });
+      reader = input.wake || viaChannel || midTurn ? null : await deps.openReplyReader({ sessionId, harness, marker: input.marker, cwds: input.cwds });
       const words = input.wake || reader
         ? (probe.via === "claude-attach" ? input.backgroundPrompt ?? input.prompt : input.prompt)
         : input.explicitReplyPrompt;
@@ -298,6 +304,7 @@ export async function invokeSessionInPlace(
           harness,
           body,
           requireExactHarness: true,
+          ...(midTurn ? { mode: "steer" as const } : {}),
           // Written before the first keystroke: once the words may be in the
           // session, no restart types them a second time.
           beforeKeystroke: async (at) => {

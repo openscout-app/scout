@@ -31,7 +31,7 @@ export type InPlaceCheckpoint =
   };
 
 // "lattices" is the old name of "scout-computer"; old checkpoints keep reading.
-const VIAS: readonly string[] = ["herdr", "orca", "tmux", "t3", "claude-channel", "claude-attach", "scout-computer", "lattices", "scout-app"];
+const VIAS: readonly string[] = ["codex-daemon", "herdr", "orca", "tmux", "rex", "t3", "claude-channel", "claude-attach", "scout-computer", "lattices", "scout-app"];
 
 function time(value: unknown): number | null {
   return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : null;
