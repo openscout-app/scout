@@ -282,6 +282,7 @@ export const SCOUT_COMMAND_GRAMMAR: Record<string, ScoutCommandGrammar> = {
   "workspace": node("--account= --allow= --disable --enable --engine= --file= --jev --labels= --lane= --limit= --no-jev --note= --spaces= --status= --version=", { "init": node(), "doctor": node(), "status": node(), "list": node(), "ls": node(), "ingest": node(), "copy": node(), "steer": node(), "dismiss": node() }),
   "memory": node("--body= --dir= --include-superseded --limit= --max-bytes= --pinned --scope= --source= --tags= --title= --trust= --ttl-hours=", {
     "put": node(), "search": node(), "list": node(), "get": node(), "supersede": node(), "forget": node(), "hot-block": node(), "sync": node(),
+    "radar": node("--fleet --max-bytes= --max-headers= --scope= --since= --timeout=", undefined, { inheritFlags: false }),
     "dream": node("--days= --dry-run --from= --max= --scope= --write", undefined, { inheritFlags: false }),
     "proposals": node("--scope=", undefined, { inheritFlags: false }),
     "migrate": node("--apply --dry-run", undefined, { inheritFlags: false }),

@@ -130,7 +130,7 @@ export const SCOUT_COMMANDS: ScoutCommandRegistration[] = [
   },
   { name: "observers", summary: "Alias for observer", canonicalName: "observer", hidden: true },
   { name: "alias", summary: "Manage scoped broker-owned route aliases" },
-  { name: "memory", summary: "Scoped Markdown memory: put, search, supersede, forget, dream, proposals, migrate, rebuild" },
+  { name: "memory", summary: "Scoped Markdown memory: put, search, radar, supersede, forget, dream, proposals, migrate, rebuild" },
   { name: "roster", summary: "Roster codes (OS-003): list, set project codes, import, resolve" },
   { name: "wait", summary: "Wait for a task by invocation, flight, message, or ref" },
   { name: "flight", summary: "Follow an existing task" },

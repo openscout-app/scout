@@ -1,6 +1,9 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import * as z from "zod/v4";
+import { isMemoryRadarScope, type MemoryRadarQuery } from "@openscout/protocol";
 import { MemoryStore, MemoryValidationError, type MemoryEntry } from "@openscout/runtime/memory";
+import { FLEET_SCOPE_ERROR, fetchLocalFleetMemoryRadar, isRadarCursor } from "../../lib/core/memory-radar.ts";
+import { ScoutCliError } from "../../lib/shared/errors.ts";
 
 export const SCOUT_MEMORY_TOOLS = ["memory_radar", "memory_search", "memory_get", "memory_put", "memory_supersede", "memory_forget"] as const;
 
@@ -16,6 +19,8 @@ export type MemoryToolDependencies = {
   env?: Record<string, string | undefined>;
   /** Open the store for one call. Overrides env. */
   openStore?: () => MemoryStore;
+  remotePrincipal?: boolean;
+  fetchFleetRadar?: (query: MemoryRadarQuery) => ReturnType<typeof fetchLocalFleetMemoryRadar>;
   now?: () => number;
 };
 
@@ -25,9 +30,13 @@ function result(value: unknown, compact = false) {
 
 const radarInput = z.strictObject({
   scopes: z.array(scope).min(1).max(16).describe(`Catch up only on these scopes. ${SCOPE_TEXT}`),
-  limit: z.number().int().min(1).max(100).default(20),
+  fleet: z.boolean().optional().default(false)
+    .describe("Query enrolled hosts through the local runtime (repo:*, workspace:*, role:*, room:* only). Reports live, cloud_fallback and unreachable hosts."),
+  sinceCursor: z.string().min(1).max(64).optional().describe("Exclusive updatedAt watermark for one fleet scope."),
+  fanoutTimeoutMs: z.number().int().min(50).max(5000).optional().describe("Per-host wait in fleet mode."),
+  limit: z.number().int().min(1).max(100).default(20).describe("Maximum headers (per scope in fleet mode)."),
   maxBytes: z.number().int().min(1).max(16_384).default(4096)
-    .describe("UTF-8 budget for the compact JSON headers array. An empty pack costs zero bytes."),
+    .describe("UTF-8 budget for the local headers array or per scope for fleet headers (excluding array framing)."),
 });
 
 function radarHeader(entry: MemoryEntry) {
@@ -56,10 +65,27 @@ function failure(code: string, message: string) {
   return { content: [{ type: "text" as const, text: `${message} (${code})` }], isError: true };
 }
 
-/**
- * Register the scoped memory tools. Each call opens the local store, does one
- * thing and closes it, so the tools need no broker and no daemon.
- */
+async function fleetRadar(args: z.infer<typeof radarInput>, deps: MemoryToolDependencies) {
+  if (deps.remotePrincipal) return failure("local_only", "Fleet memory radar requires a local caller.");
+  const scopes = [...new Set(args.scopes)];
+  if (!scopes.every(isMemoryRadarScope)) return failure("invalid_scope", FLEET_SCOPE_ERROR);
+  if (args.sinceCursor !== undefined && (scopes.length !== 1 || !isRadarCursor(args.sinceCursor))) {
+    return failure("invalid_cursor", "sinceCursor requires a numeric watermark and exactly one fleet scope.");
+  }
+  const fetchRadar = deps.fetchFleetRadar ?? (query => fetchLocalFleetMemoryRadar(query, { env: deps.env }));
+  try {
+    const results = await Promise.all(scopes.map(scope => fetchRadar({
+      scope, maxHeaders: args.limit, maxBytes: args.maxBytes,
+      sinceCursor: args.sinceCursor, fanoutTimeoutMs: args.fanoutTimeoutMs,
+    })));
+    return result({ mode: "fleet", scopes, results }, true);
+  } catch (error) {
+    const message = error instanceof ScoutCliError ? error.message : "Local runtime unavailable for fleet memory radar.";
+    return failure("fleet_radar_failed", message + " Retry without fleet=true for local-only Markdown memory.");
+  }
+}
+
+/** Local tools open a store per call. Only explicit fleet radar needs the runtime. */
 export function registerMemoryTools(server: McpServer, deps: MemoryToolDependencies = {}): void {
   const now = deps.now ?? Date.now;
   const withStore = async (run: (store: MemoryStore) => unknown, options: { autoMigrateLegacy?: boolean; compact?: boolean } = {}) => {
@@ -80,12 +106,18 @@ export function registerMemoryTools(server: McpServer, deps: MemoryToolDependenc
     {
       title: "Memory · Radar",
       description:
-        "Catch up on active local Markdown memory in explicit scopes. Returns pinned-first headers with provenance, " +
-        "not bodies. Use memory_get with a header id to read the full entry.",
+        "Catch up on scoped Markdown memory headers, not bodies. Local by default, pinned first; " +
+        "use memory_get for local ids. Set fleet=true for ranked headers and per-host freshness across enrolled hosts.",
       inputSchema: radarInput,
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
     },
-    async (args) => withStore((store) => memoryRadar(store, args), { autoMigrateLegacy: false, compact: true }),
+    async (args) => {
+      if (args.fleet) return fleetRadar(args, deps);
+      if (args.sinceCursor !== undefined || args.fanoutTimeoutMs !== undefined) {
+        return failure("invalid_query", "sinceCursor and fanoutTimeoutMs require fleet=true.");
+      }
+      return withStore((store) => memoryRadar(store, args), { autoMigrateLegacy: false, compact: true });
+    },
   );
 
   server.registerTool(
