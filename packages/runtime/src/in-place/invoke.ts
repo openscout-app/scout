@@ -66,6 +66,8 @@ export type InPlaceInvokeInput = {
   marker: string;
   /** A message that expects no reply. */
   wake: boolean;
+  /** Optional explicit mid-turn steer mode; defaults to waiting for idle ("submit"). */
+  mode?: "submit" | "steer";
   holdMs?: number;
   replyWaitMs?: number;
 };
@@ -77,6 +79,7 @@ export type InPlaceInvokeDeps = {
     harness: string;
     body: string;
     requireExactHarness: true;
+    mode?: "submit" | "steer" | "draft";
     beforeKeystroke?: BeforeKeystroke;
   }) => Promise<InPlaceDelivery>;
   openReplyReader: (input: {
@@ -192,6 +195,7 @@ export async function invokeSessionInPlace(
   let unknownSince: number | null = null;
   let unverifiedSince: number | null = null;
   let notOpenReadings = 0;
+  let seenLive = false;
   // A reading that could not establish where the session is open. It is
   // looked at again for a short while; it is never a reason to resume it.
   const unverified = (summary: string, message: string): void => {
@@ -258,25 +262,32 @@ export async function invokeSessionInPlace(
         );
       }
       notOpenReadings += 1;
-      if (harness === "claude" && notOpenReadings < NOT_OPEN_READINGS) {
+      // Claude always requires 2 readings (no second-writer lock). A Codex
+      // session already observed live during this hold also requires 2 clean
+      // readings so one transient probe glitch cannot flip it to handOff.
+      if ((harness === "claude" || seenLive) && notOpenReadings < NOT_OPEN_READINGS) {
         await sleep(NOT_OPEN_CONFIRM_MS);
         continue;
       }
       return handOff();
     }
+    seenLive = true;
     notOpenReadings = 0;
     if (probe.activity !== "idle") unverifiedSince = null;
     place = { via: probe.via, location: probe.location };
     // From here a restart finds the task and delivers it again from the start.
     if (probe.activity !== "idle" && !saved) await save({ phase: "held", since: startedAt }).catch(() => undefined);
 
-    if (probe.activity === "idle") {
+    const deliverNow = probe.activity === "idle"
+      || (input.mode === "steer" && probe.activity === "busy" && probe.via !== "claude-attach");
+    if (deliverNow) {
       unknownSince = null;
-      // A channel notification is not a typed user turn, so the transcript
-      // reader's marker match is not evidence for it: the session is asked to
-      // answer through Scout instead.
+      const midTurn = probe.activity === "busy";
+      // Mid-turn deliveries (channel notifications, Codex daemon/GUI steers,
+      // or busy terminal steers) must NEVER bind to an unrelated in-progress
+      // turn's `task_complete` in the transcript: require explicit `scout reply`.
       const viaChannel = probe.via === "claude-channel";
-      reader = input.wake || viaChannel ? null : await deps.openReplyReader({ sessionId, harness, marker: input.marker, cwds: input.cwds });
+      reader = input.wake || viaChannel || midTurn ? null : await deps.openReplyReader({ sessionId, harness, marker: input.marker, cwds: input.cwds });
       const words = input.wake || reader
         ? (probe.via === "claude-attach" ? input.backgroundPrompt ?? input.prompt : input.prompt)
         : input.explicitReplyPrompt;
@@ -293,6 +304,7 @@ export async function invokeSessionInPlace(
           harness,
           body,
           requireExactHarness: true,
+          ...(midTurn ? { mode: "steer" as const } : {}),
           // Written before the first keystroke: once the words may be in the
           // session, no restart types them a second time.
           beforeKeystroke: async (at) => {
@@ -343,10 +355,15 @@ export async function invokeSessionInPlace(
       const nothingSent = delivery.code === "scout_app_unavailable"
         || delivery.code === "scout_app_accessibility"
         || (delivery.code === "in_place_failed" && delivery.nothingSent === true);
-      // The app that holds this thread cannot be typed into right now. Codex
-      // keeps the thread locked, so the caller's own path parks the ask until
-      // the app lets go.
-      if (nothingSent && harness === "codex") return handOff();
+      // The app that holds this thread cannot be typed into right now. Preserve
+      // the actual delivery failure reason before parking on Codex's lock so
+      // callers see why desktop submission could not run instead of only
+      // "open in another app".
+      if (nothingSent && harness === "codex") {
+        const detail = "detail" in delivery ? delivery.detail : delivery.code;
+        await progress(`Could not deliver into ${place.location} (${delivery.code}: ${detail}). Waiting for thread release.`);
+        return handOff();
+      }
       if (delivery.code === "in_place_failed" || delivery.code === "draft_unsupported" || nothingSent) {
         const detail = "detail" in delivery ? delivery.detail : delivery.code;
         throw blocked(

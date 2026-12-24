@@ -1,7 +1,26 @@
-import { ownsCodexThreadProcess } from "@openscout/agent-sessions/local";
+import {
+  inspectLoadedCodexThread,
+  ownsCodexThreadProcess,
+  sendToLoadedCodexThreadDetailed,
+  steerLoadedCodexThread,
+  type LoadedCodexSendDetail,
+  type LoadedCodexThread,
+} from "@openscout/agent-sessions/local";
 import { findClaudeBackground } from "./claude-attach.js";
 import { resolveSessionDeliveryLadder } from "./ladder.js";
-import { COMPOSER_METHODS, TERMINAL_METHODS, computerAgentCan, submitComputerAgentComposer, typeIntoTtyWithComputerAgent } from "./computer-agent-composer.js";
+import {
+  CODEX_APP_BUNDLE_ID,
+  COMPOSER_METHODS,
+  COMPOSER_SEND_METHODS,
+  TERMINAL_METHODS,
+  computerAgentCan,
+  computerAgentMethods,
+  inspectComputerAgentComposer,
+  readCodexDesktopConfig,
+  sendComputerAgentComposer,
+  submitComputerAgentComposer,
+  typeIntoTtyWithComputerAgent,
+} from "./computer-agent-composer.js";
 import { waitForBlindUserMessage } from "./session-input-port.js";
 import { CLAUDE_APP_LOCATION, ClaudeDesktopDeliveryError, claudeDesktopRouteAvailable, claudeDesktopSessionId, deliverToClaudeDesktop, type ClaudeDesktopDeps } from "./claude-desktop.js";
 import type { ComputerAgentCall } from "../computer-use/index.js";
@@ -75,7 +94,7 @@ import { resolveRexBlockSurface, sendRexPrompt, type RexSurface } from "../rex-t
 import { askClaudeChannel, claudeChannelState, isClaudeChannelSessionId, type ClaudeChannelReply } from "./claude-channel-socket.js";
 
 export type InPlaceHost = "herdr" | "orca" | "rex" | "tmux" | "t3" | "channel" | "terminal";
-export type InPlaceVia = "herdr" | "orca" | "rex" | "tmux" | "t3" | "claude-channel" | "claude-attach" | "scout-computer" | "scout-app";
+export type InPlaceVia = "codex-daemon" | "herdr" | "orca" | "rex" | "tmux" | "t3" | "claude-channel" | "claude-attach" | "scout-computer" | "scout-app";
 
 /**
  * The preferred order when more than one host holds a session. A T3 Code
@@ -146,6 +165,12 @@ export type DeliverInPlaceDeps = {
   typeIntoTty?: (tty: string, body: string) => Promise<void>;
   /** Whether the Codex desktop app holds this thread's writer lock. */
   codexHeldByApp?: (sessionId: string) => Promise<boolean>;
+  /** Local Codex managed daemon inspection (strictly when loaded in app-server-control.sock). */
+  inspectLoadedCodexThread?: (threadId: string) => Promise<LoadedCodexThread | null>;
+  /** Strict turn/steer on the local Codex managed daemon (never promotes to turn/start). */
+  steerLoadedCodexThread?: (threadId: string, expectedTurnId: string, text: string) => Promise<LoadedCodexSendDetail>;
+  /** Send/start on the local Codex managed daemon. */
+  sendToLoadedCodexThreadDetailed?: (threadId: string, expected: Exclude<LoadedCodexThread, { state: "blocked" }>, text: string) => Promise<LoadedCodexSendDetail>;
   /** Opens only the exact thread link; never submits. */
   draftCodexApp?: (sessionId: string, body: string) => Promise<void>;
   findCodexTranscript?: (sessionId: string) => Promise<string | null>;
@@ -155,7 +180,7 @@ export type DeliverInPlaceDeps = {
   /** Codex submission override for tests; only used once the agent can submit. */
   typeIntoCodexApp?: (sessionId: string, body: string) => Promise<void>;
   /** Claude desktop submission override for tests. */
-  typeIntoClaudeApp?: (input: { desktopSessionId: string; transcriptPath: string | null; body: string }) => Promise<void>;
+  typeIntoClaudeApp?: (input: { desktopSessionId: string; transcriptPath: string | null; body: string; allowBusy?: boolean }) => Promise<void>;
   /** Seams for the Claude desktop route. */
   claudeDesktop?: ClaudeDesktopDeps;
   /** Asks the session's Scout channel; injectable for tests. Never rejects. */
@@ -167,7 +192,7 @@ export type DeliverInPlaceDeps = {
 export type InPlaceReadDeps = Pick<DeliverInPlaceDeps,
   "ownSessionIds" | "findHerdrPane" | "findClaudeRecord" | "findClaudeBackground" | "scoutLaunchedTmuxSessions" |
   "codexThreadPids" | "locateProcess" | "self" | "selfTty" | "readOrcaAgents" |
-  "tmuxComposerDraft" | "ttyForPid" | "codexHeldByApp" | "findCodexTranscript" | "codexActivity" |
+  "tmuxComposerDraft" | "ttyForPid" | "codexHeldByApp" | "inspectLoadedCodexThread" | "findCodexTranscript" | "codexActivity" |
   "managedTmuxContext" | "ownTmuxPane" | "managedTmuxPane" | "readTmuxTail" | "computerAgentCall"
 > & {
   askClaudeChannel?: (request: { op: "ping"; sessionId: string }) => Promise<ClaudeChannelReply>;
@@ -398,6 +423,17 @@ export async function probeInPlace(
   const { candidates } = gathered;
 
   const activity = inPlaceHarnessActivity(sessionId, harness, candidates, deps);
+  if (harness === "codex" && !(deps.ownSessionIds ?? []).includes(sessionId)) {
+    const loaded = await (deps.inspectLoadedCodexThread ?? inspectLoadedCodexThread)(sessionId).catch(() => null);
+    if (loaded) {
+      return {
+        live: true,
+        via: "codex-daemon",
+        location: "Codex managed daemon",
+        activity: loaded.state === "idle" ? "idle" : loaded.state === "active" ? "busy" : "blocked",
+      };
+    }
+  }
   const order = deps.order ?? resolveInPlaceOrder();
   for (const host of order) {
     if (host === "terminal") continue;
@@ -406,7 +442,12 @@ export async function probeInPlace(
   }
 
   if (harness === "codex") {
-    const held = await (deps.codexHeldByApp ?? codexThreadHeldByChatGPTApp)(sessionId).catch(() => false);
+    let held: boolean;
+    try {
+      held = await (deps.codexHeldByApp ?? codexThreadHeldByChatGPTApp)(sessionId);
+    } catch {
+      return { live: false, code: "session_runtime_unobserved" };
+    }
     if (held) return { live: true, via: "scout-app", location: "the ChatGPT app’s Codex", activity: await activity() };
   } else if (order.includes("terminal")) {
     const terminal = await probeInPlaceHost("terminal", sessionId, candidates, deps, activity);
@@ -759,9 +800,11 @@ export async function deliverInPlace(
     harness?: string | null;
     body: string;
     requireExactHarness?: boolean;
-    mode?: "submit" | "draft";
+    mode?: "submit" | "steer" | "draft";
     /** An explicit Codex submit may open a stopped thread in the desktop app. */
     openAppIfNeeded?: boolean;
+    /** When false (e.g. protocol-only mesh peers), refuse desktop GUI and Scout Computer fallback. */
+    allowGuiFallback?: boolean;
     beforeKeystroke?: BeforeKeystroke;
   },
   deps: DeliverInPlaceDeps = {},
@@ -785,6 +828,46 @@ export async function deliverInPlace(
   }
 
   const openCodex = input.openAppIfNeeded === true && harness === "codex";
+  if (harness === "codex" && !(deps.ownSessionIds ?? []).includes(sessionId)) {
+    const loaded = await (deps.inspectLoadedCodexThread ?? inspectLoadedCodexThread)(sessionId).catch(() => null);
+    if (loaded) {
+      const place = { via: "codex-daemon" as const, location: "Codex managed daemon" };
+      if (loaded.state === "blocked") return { ok: false, code: "session_blocked", ...place };
+      if (input.mode === "steer") {
+        if (loaded.state !== "active") {
+          return { ok: false, code: "in_place_failed", ...place, nothingSent: true, detail: "No active turn to steer in Codex managed daemon." };
+        }
+        try {
+          await before?.(place);
+        } catch (error) {
+          return { ok: false, code: "in_place_failed", ...place, nothingSent: true, detail: errorText(error) };
+        }
+        const steered = await (deps.steerLoadedCodexThread ?? steerLoadedCodexThread)(sessionId, loaded.turnId, body);
+        if (steered.status === "accepted") return { ok: true, ...place };
+        return {
+          ok: false,
+          code: "in_place_failed",
+          ...place,
+          detail: steered.detail ?? `Codex managed daemon steer returned ${steered.status}.`,
+          ...(steered.status === "changed" || steered.status === "refused" ? { nothingSent: true as const } : {}),
+        };
+      }
+      try {
+        await before?.(place);
+      } catch (error) {
+        return { ok: false, code: "in_place_failed", ...place, nothingSent: true, detail: errorText(error) };
+      }
+      const sent = await (deps.sendToLoadedCodexThreadDetailed ?? sendToLoadedCodexThreadDetailed)(sessionId, loaded, body);
+      if (sent.status === "accepted") return { ok: true, ...place };
+      return {
+        ok: false,
+        code: "in_place_failed",
+        ...place,
+        detail: sent.detail ?? `Codex managed daemon send returned ${sent.status}.`,
+        ...(sent.status === "changed" || sent.status === "refused" ? { nothingSent: true as const } : {}),
+      };
+    }
+  }
   const gathered = await gatherInPlaceCandidates({
     sessionId, harness, requireExactHarness: input.requireExactHarness || openCodex,
   }, deps);
@@ -816,17 +899,120 @@ export async function deliverInPlace(
   const managed = await deliverToManagedTmux({ sessionId, harness, body }, deps, before);
   if (managed) return managed;
 
-  // The Codex desktop app: only the Scout Computer agent's guarded composer
-  // submission. Scout.app's composer.submit has no activity recheck.
+  // The Codex desktop app: prefer leased composer.inspect + composer.send
+  // (which supports mid-turn steer without clobbering user drafts), falling
+  // back to the guarded composer.focus + composer.submit flow for idle submits.
   if (harness === "codex") {
     const held = await (deps.codexHeldByApp ?? codexThreadHeldByChatGPTApp)(sessionId).catch(() => null);
     if (held === null && (input.requireExactHarness || openCodex)) return { ok: false, code: "session_runtime_unobserved" };
     if (!held && (!openCodex || candidates.held)) return { ok: false, code: "not_live" };
     const location = CODEX_APP_LOCATION;
     const via = "scout-computer" as const;
+    if (input.allowGuiFallback === false) {
+      return {
+        ok: false,
+        code: "in_place_failed",
+        via,
+        location,
+        nothingSent: true,
+        detail: "ui_policy_denied: In-place desktop GUI fallback is forbidden for this authority tier. Nothing was sent.",
+      };
+    }
     const activity = await (deps.codexActivity ?? codexActivity)(sessionId).catch(() => "unknown" as const);
-    if (activity !== "idle") return { ok: false, code: activity === "busy" ? "busy" : "activity_unknown", via, location, detail: "Nothing submitted. Open the thread to reply manually, or queue with ask." };
-    if (await computerAgentCan(COMPOSER_METHODS, deps.computerAgentCall)) return typeAt({ via, location }, before, () =>
+    const isSteer = input.mode === "steer";
+    if (activity === "unknown") {
+      return { ok: false, code: "activity_unknown", via, location, detail: "Nothing submitted. Open the thread to reply manually, or queue with ask." };
+    }
+    if (!isSteer && activity !== "idle") {
+      return { ok: false, code: "busy", via, location, detail: "Nothing submitted. Open the thread to reply manually, or queue with ask." };
+    }
+    const agentMethods = await computerAgentMethods(deps.computerAgentCall);
+    const hasComposerSend = agentMethods !== null && COMPOSER_SEND_METHODS.every((m) => agentMethods.has(m));
+    const hasComposerLegacy = agentMethods !== null && COMPOSER_METHODS.every((m) => agentMethods.has(m));
+    if (hasComposerSend) {
+      const inspected = await inspectComputerAgentComposer({ bundleId: CODEX_APP_BUNDLE_ID, sessionId }, deps.computerAgentCall);
+      if (inspected.ok) {
+        if (inspected.modalBlocked) return { ok: false, code: "session_blocked", via, location };
+        if (inspected.windowCount !== undefined && inspected.windowCount > 1) {
+          return {
+            ok: false,
+            code: "in_place_failed",
+            via,
+            location,
+            nothingSent: true,
+            detail: "Multiple Codex desktop windows are open (ambiguous_window). Nothing was sent.",
+          };
+        }
+        if (inspected.empty === false) {
+          return {
+            ok: false,
+            code: "busy",
+            via,
+            location,
+            detail: "The Codex composer holds unsent text (user_draft_present). Nothing was sent.",
+          };
+        }
+      }
+      const config = await readCodexDesktopConfig();
+      const transcript = await (deps.findCodexTranscript ?? findCodexTranscript)(sessionId).catch(() => null);
+      const offset = transcript ? (await stat(transcript).catch(() => null))?.size ?? null : null;
+      try {
+        await before?.({ via, location });
+      } catch (error) {
+        return { ok: false, code: "in_place_failed", via, location, nothingSent: true, detail: errorText(error) };
+      }
+      const sent = await sendComputerAgentComposer({
+        bundleId: CODEX_APP_BUNDLE_ID,
+        sessionId,
+        text: body,
+        mode: isSteer ? "steer" : "submit",
+        enterBehavior: config.composerEnterBehavior,
+        followUpQueueMode: config.followUpQueueMode,
+      }, deps.computerAgentCall);
+      if (!sent.ok) {
+        return {
+          ok: false,
+          code: "in_place_failed",
+          via,
+          location,
+          detail: sent.detail ?? "Scout Computer refused composer.send.",
+          ...(sent.nothingSent ? { nothingSent: true as const } : {}),
+        };
+      }
+      if (transcript && offset !== null) {
+        const confirmed = await waitForBlindUserMessage({
+          transcriptPath: transcript,
+          afterByteOffset: offset,
+          expectedBody: body,
+          adapterType: "codex",
+          timeoutMs: TRANSCRIPT_CONFIRM_MS,
+        });
+        if (!confirmed) {
+          return {
+            ok: false,
+            code: "in_place_failed",
+            via,
+            location,
+            detail: "Composer send did not appear in the Codex rollout; inspect the thread before retrying.",
+          };
+        }
+      }
+      return { ok: true, via, location };
+    }
+    if (isSteer) {
+      if (deps.typeIntoCodexApp) {
+        return typeAt({ via, location }, before, () => deps.typeIntoCodexApp!(sessionId, body));
+      }
+      return {
+        ok: false,
+        code: "in_place_failed",
+        via,
+        location,
+        nothingSent: true,
+        detail: "Mid-turn Codex desktop steering requires Scout Computer composer.inspect and composer.send. Nothing was sent.",
+      };
+    }
+    if (hasComposerLegacy) return typeAt({ via, location }, before, () =>
       (deps.typeIntoCodexApp ?? ((id, words) => typeIntoCodexAppWithComputerAgent(id, words, deps, !held)))(sessionId, body));
     return { ok: false, code: "in_place_failed", via, location, nothingSent: true, detail: "Scout Computer isn't running, or this build can't submit a Codex composer. Nothing opened or submitted. Use draft mode, or send manually." };
   }
@@ -843,8 +1029,30 @@ export async function deliverInPlace(
     return job.submit(body, before);
   }
   const desktopSessionId = order.includes("terminal") ? claudeDesktopSessionId(candidates.claude) : null;
-  if (desktopSessionId && candidates.claude) return deliverToClaudeApp(desktopSessionId, candidates.claude, body, deps, before);
+  if (desktopSessionId && candidates.claude) {
+    if (input.allowGuiFallback === false) {
+      return {
+        ok: false,
+        code: "in_place_failed",
+        via: "scout-computer",
+        location: CLAUDE_APP_LOCATION,
+        nothingSent: true,
+        detail: "ui_policy_denied: In-place desktop GUI fallback is forbidden for this authority tier. Nothing was sent.",
+      };
+    }
+    return deliverToClaudeApp(desktopSessionId, candidates.claude, body, deps, before, input.mode === "steer");
+  }
   if (!order.includes("terminal") || candidates.terminalPid === null) return { ok: false, code: "not_live" };
+  if (input.allowGuiFallback === false) {
+    return {
+      ok: false,
+      code: "in_place_failed",
+      via: "scout-computer",
+      location: "terminal",
+      nothingSent: true,
+      detail: "ui_policy_denied: In-place desktop GUI fallback is forbidden for this authority tier. Nothing was sent.",
+    };
+  }
   const tty = await (deps.ttyForPid ?? ttyForPid)(candidates.terminalPid).catch(() => null);
   if (!tty) return { ok: false, code: "not_live" };
   // The sender's own tab: typing there would feed it its own words.
@@ -866,10 +1074,11 @@ async function deliverToClaudeApp(
   body: string,
   deps: DeliverInPlaceDeps,
   before?: BeforeKeystroke,
+  allowBusy = false,
 ): Promise<InPlaceDelivery> {
   const place = { via: "scout-computer" as const, location: CLAUDE_APP_LOCATION };
   if (record.status === "waiting") return { ok: false, code: "session_blocked", ...place };
-  if (record.status === "busy") return { ok: false, code: "busy", ...place, detail: "The session is in a turn. Nothing was typed; send again when it finishes." };
+  if (!allowBusy && record.status === "busy") return { ok: false, code: "busy", ...place, detail: "The session is in a turn. Nothing was typed; send again when it finishes." };
   if (!deps.typeIntoClaudeApp && !await claudeDesktopRouteAvailable(deps.computerAgentCall)) {
     return { ok: false, code: "in_place_failed", ...place, nothingSent: true,
       detail: "Scout Computer isn't running, or this build can't drive the Claude app. Nothing was typed. Start Scout Computer, or send from the app." };
@@ -881,7 +1090,7 @@ async function deliverToClaudeApp(
     return { ok: false, code: "in_place_failed", ...place, nothingSent: true, detail: errorText(error) };
   }
   try {
-    const input = { desktopSessionId, transcriptPath, body };
+    const input = { desktopSessionId, transcriptPath, body, ...(allowBusy ? { allowBusy: true } : {}) };
     if (deps.typeIntoClaudeApp) await deps.typeIntoClaudeApp(input);
     else await deliverToClaudeDesktop(input, {
       computerAgentCall: deps.computerAgentCall,
@@ -1086,7 +1295,7 @@ async function tmuxDraft(target: string, deps: InPlaceReadDeps): Promise<string 
   return await (deps.tmuxComposerDraft ?? readTmuxComposerDraft)(target).catch(() => undefined);
 }
 
-async function readTmuxComposerDraft(target: string): Promise<string | null | undefined> {
+export async function readTmuxComposerDraft(target: string): Promise<string | null | undefined> {
   return tmuxPaneTailComposerState(await captureTmuxComposerTail(target));
 }
 
@@ -1161,9 +1370,10 @@ export async function codexThreadLockHolders(sessionId: string): Promise<Array<{
   }
 
   // Scope lsof to Codex/ChatGPT processes: scanning every open descriptor on macOS takes ~2s per call.
+  // Electron/Chromium renderer command lines easily exceed 512 KiB in aggregate, so budget 4 MiB.
   let candidates: Map<number, string> | null = null;
   try {
-    const { stdout } = await execSystemFile("ps", ["-Ao", "pid=,command="], { timeoutMs: 2_000, maxStdoutBytes: 512 * 1024 });
+    const { stdout } = await execSystemFile("ps", ["-Ao", "pid=,command="], { timeoutMs: 4_000, maxStdoutBytes: 4 * 1024 * 1024 });
     candidates = parseCodexLockCandidates(stdout);
     if (candidates.size === 0) return [];
   } catch {
@@ -1190,17 +1400,21 @@ export async function codexThreadLockHolders(sessionId: string): Promise<Array<{
       holders.push({ pid, command: knownCommand });
       continue;
     }
-    const { stdout } = await execSystemFile("ps", ["-p", pidStr, "-o", "command="], { timeoutMs: 2_000, maxStdoutBytes: 8 * 1024 })
-      .catch(() => ({ stdout: "" }));
-    holders.push({ pid, command: stdout });
+    const { stdout } = await execSystemFile("ps", ["-p", pidStr, "-o", "command="], { timeoutMs: 2_000, maxStdoutBytes: 16 * 1024 });
+    const command = stdout.trim();
+    if (!command) {
+      throw new Error(`Could not observe command line for Codex lock holder pid ${pidStr}.`);
+    }
+    holders.push({ pid, command });
   }
   return holders;
 }
 
 /** A Scout-owned writer belongs to normal broker delivery. Classify each
  * holder separately so a different process can still own a visible surface. */
-export function codexLockHost(sessionId: string, holder: { pid: number; command: string }): "scout" | "desktop" | "terminal" {
+export function codexLockHost(sessionId: string, holder: { pid: number; command: string }): "scout" | "desktop" | "terminal" | "unknown" {
   if (ownsCodexThreadProcess(sessionId, holder.pid)) return "scout";
+  if (!holder.command.trim()) return "unknown";
   return CODEX_DESKTOP_PROCESS.test(holder.command) ? "desktop" : "terminal";
 }
 

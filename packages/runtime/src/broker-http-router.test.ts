@@ -5036,3 +5036,162 @@ test("harness login requires direct local or control access and forwards only on
   expect((await requestRouter(h, "POST", "/v1/harnesses/login/start", { body, transportContext: local })).response.status).toBe(200);
   expect(calls).toEqual([["worker", path, { harness: "codex", force: true }]]);
 });
+
+test("Phase 0: cancel, interrupt, and queue-followup reject unauthenticated, restricted, and person-spoofing callers", async () => {
+  const queued: Array<{ sessionId: string; body: string; actorId?: string }> = [];
+  const h = createHarness({
+    cancelFlight: async (flightId) => ({ ok: true, flightId, state: "cancelled", interrupted: true }),
+    interruptSession: async (sessionId) => ({ ok: true, interrupted: true, sessionId, nodeId: "node-1", method: null, transport: null }),
+    followupQueueService: {
+      list: () => [],
+      cancel: () => null,
+      enqueue: (input) => {
+        queued.push({ sessionId: input.sessionId, body: input.body, actorId: input.actorId });
+        return {
+          replayed: false,
+          item: {
+            id: "fu-1",
+            sessionId: input.sessionId,
+            hostNodeId: input.hostNodeId,
+            requestId: input.requestId || "req-1",
+            body: input.body,
+            actorId: input.actorId,
+            createdAt: Date.now(),
+            status: "queued",
+          },
+        };
+      },
+    } as unknown as Parameters<typeof createHarness>[0]["followupQueueService"],
+  });
+
+  // Anonymous loopback and observe-tier mesh peers are rejected on cancel & interrupt.
+  for (const path of ["/v1/flights/flt-1/cancel", "/v1/sessions/sess-1/interrupt"]) {
+    expect((await requestRouter(h, "POST", path, { body: {}, transportContext: { transport: "loopback" } })).response.status).toBe(403);
+    expect((await requestRouter(h, "POST", path, { body: {}, transportContext: verifiedOperator })).response.status).toBe(200);
+  }
+  for (const path of ["/v1/mesh/flights/flt-1/cancel", "/v1/mesh/sessions/sess-1/interrupt"]) {
+    expect((await requestRouter(h, "POST", path, {
+      body: {},
+      transportContext: { transport: "remote", peer: { keyId: "k", tier: "observe" } },
+    })).response.status).toBe(403);
+    expect((await requestRouter(h, "POST", path, {
+      body: {},
+      transportContext: { transport: "remote", peer: { keyId: "k", tier: "control" } },
+    })).response.status).toBe(200);
+  }
+
+  // Restricted principals (guest / scoped) cannot queue followups.
+  for (const transportContext of [
+    { transport: "remote" as const, guest: true },
+    { transport: "loopback" as const, scoped: true },
+  ]) {
+    expect((await requestRouter(h, "POST", "/v1/sessions/sess-1/queue-followup", {
+      body: { body: "sneak in", actorId: "agent-a" },
+      transportContext,
+    })).response.status).toBe(403);
+  }
+
+  // Non-operator loopback cannot spoof "operator" on queue-followup, while verified operator can.
+  expect((await requestRouter(h, "POST", "/v1/sessions/sess-1/queue-followup", {
+    body: { body: "pretend operator", actorId: "operator" },
+    transportContext: { transport: "loopback" },
+  })).response.status).toBe(403);
+  expect((await requestRouter(h, "POST", "/v1/sessions/sess-1/queue-followup", {
+    body: { body: "real operator", actorId: "operator" },
+    transportContext: verifiedOperator,
+  })).response.status).toBe(200);
+  expect((await requestRouter(h, "POST", "/v1/sessions/sess-1/queue-followup", {
+    body: { body: "agent followup", actorId: "worker-1" },
+    transportContext: { transport: "loopback" },
+  })).response.status).toBe(200);
+  expect(queued).toEqual([
+    { sessionId: "sess-1", body: "real operator", actorId: "operator" },
+    { sessionId: "sess-1", body: "agent followup", actorId: "worker-1" },
+  ]);
+});
+
+test("Phase 1: /v1/sessions/:id/control enforces 3-tier authority, self-target blocking, and hook-claim", async () => {
+  const seen: Array<{ id: string; intent: string; authorityTier: string; allowUiFallback: boolean; urgent?: boolean }> = [];
+  const h = createHarness({
+    isVerifiedLocalSession: (sid) => sid === "sess-caller",
+    verifySuperuserProof: (proof) => proof.kind === "keychain_acl" && proof.token === "kc-ok"
+      ? { valid: true, subject: "local-op", kind: "keychain_acl" }
+      : { valid: false, reason: "invalid" },
+    controlSession: async (id, opts) => {
+      seen.push({
+        id,
+        intent: opts.intent,
+        authorityTier: opts.authorityTier,
+        allowUiFallback: opts.allowUiFallback,
+        ...(opts.urgent ? { urgent: true } : {}),
+      });
+      return {
+        ok: true,
+        status: opts.intent === "queue" ? "queued" : "accepted",
+        operationId: "ctl-1",
+        sessionId: id,
+        intent: opts.intent,
+        authorityTier: opts.authorityTier,
+        method: "protocol:codex_turn_steer",
+        transport: "codex-daemon",
+      };
+    },
+    claimSessionHookControl: async (id, opts) => opts.isSubagent
+      ? { action: "none" }
+      : { action: "inject_context", operationId: "ctl-1", text: `steer:${id}` },
+  });
+
+  // Anonymous loopback & guest are forbidden.
+  expect((await requestRouter(h, "POST", "/v1/sessions/sess-astra/control", {
+    body: { intent: "steer", prompt: "hi" },
+    transportContext: { transport: "loopback" },
+  })).response.status).toBe(403);
+  expect((await requestRouter(h, "POST", "/v1/sessions/sess-astra/control", {
+    body: { intent: "steer", prompt: "hi" },
+    transportContext: { transport: "remote", guest: true },
+  })).response.status).toBe(403);
+
+  // Verified local fleet session cannot target itself (409 self_target_forbidden).
+  expect((await requestRouter(h, "POST", "/v1/sessions/sess-caller/control", {
+    body: { intent: "steer", prompt: "loop", callerSessionId: "sess-caller", actorId: "caller-agent" },
+    transportContext: { transport: "loopback" },
+  })).response.status).toBe(409);
+
+  // Verified local fleet session gets Tier 2 local_operator parity on sibling sessions.
+  const fleetRes = await requestRouter(h, "POST", "/v1/sessions/sess-astra/control", {
+    body: { intent: "steer", prompt: "Check iPad UI", urgent: true, callerSessionId: "sess-caller", actorId: "studio-list-study" },
+    transportContext: { transport: "loopback" },
+  });
+  expect(fleetRes.response.status).toBe(200);
+
+  // Control-tier mesh peer gets protocol-only access (allowUiFallback === false).
+  const meshRes = await requestRouter(h, "POST", "/v1/mesh/sessions/sess-astra/control", {
+    body: { intent: "queue", prompt: "After turn" },
+    transportContext: { transport: "remote", peer: { keyId: "peer-1", tier: "control" } },
+  });
+  expect(meshRes.response.status).toBe(202);
+
+  // Tier 3 superuser proof upgrades authorityTier to superuser.
+  const superRes = await requestRouter(h, "POST", "/v1/sessions/sess-astra/control", {
+    body: { intent: "interrupt", reason: "Stop now" },
+    headers: { "x-openscout-superuser-proof-kind": "keychain_acl", "x-openscout-superuser-proof": "kc-ok" },
+    transportContext: verifiedOperator,
+  });
+  expect(superRes.response.status).toBe(200);
+
+  // Hook claim skips subagents and returns pending steer for main session.
+  expect((await requestRouter(h, "POST", "/v1/sessions/sess-astra/control/hook-claim", {
+    body: { event: "post_tool_use", isSubagent: true },
+    transportContext: { transport: "loopback" },
+  })).body).toEqual({ action: "none" });
+  expect((await requestRouter(h, "POST", "/v1/sessions/sess-astra/control/hook-claim", {
+    body: { event: "post_tool_use", isSubagent: false },
+    transportContext: { transport: "loopback" },
+  })).body).toEqual({ action: "inject_context", operationId: "ctl-1", text: "steer:sess-astra" });
+
+  expect(seen).toEqual([
+    { id: "sess-astra", intent: "steer", authorityTier: "local_operator", allowUiFallback: true, urgent: true },
+    { id: "sess-astra", intent: "queue", authorityTier: "guest", allowUiFallback: false },
+    { id: "sess-astra", intent: "interrupt", authorityTier: "superuser", allowUiFallback: true },
+  ]);
+});

@@ -186,10 +186,10 @@ async function openClaudeLink(url: string): Promise<void> {
  * Throws `ClaudeDesktopDeliveryError`; `nothingSent` says Return was never pressed.
  */
 export async function deliverToClaudeDesktop(
-  input: { desktopSessionId: string; transcriptPath: string | null; body: string },
+  input: { desktopSessionId: string; transcriptPath: string | null; body: string; allowBusy?: boolean },
   deps: ClaudeDesktopDeps = {},
 ): Promise<void> {
-  const { desktopSessionId, body } = input;
+  const { desktopSessionId, body, allowBusy } = input;
   const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
   const now = deps.now ?? Date.now;
   if (!DESKTOP_SESSION_ID.test(desktopSessionId)) throw refuse(`${desktopSessionId} is not a Claude desktop session id; nothing was typed.`);
@@ -210,8 +210,8 @@ export async function deliverToClaudeDesktop(
 
   const requireIdle = async () => {
     const status = await deps.claudeStatus?.();
-    if (status === "busy") throw refuse("The session started a turn; nothing was sent.");
     if (status === "waiting") throw refuse("The session is waiting on a question or permission; nothing was sent.");
+    if (!allowBusy && status === "busy") throw refuse("The session started a turn; nothing was sent.");
   };
   await requireIdle();
 

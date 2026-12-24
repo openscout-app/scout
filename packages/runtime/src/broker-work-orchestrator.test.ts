@@ -2851,12 +2851,12 @@ describe("Swarm run commands: pause, resume, add, remove, hand off", () => {
     expect(meshRouteTierFor("POST", "/v1/flights/flt-1/cancel")).toBe("local");
     expect(meshRouteTierFor("POST", "/v1/mesh/flights/flt-1/cancel")).toBe("control");
 
-    const seen: Array<{ id: string; reason?: string; invocationId?: string; allowRemoteForward: boolean }> = [];
+    const seen: Array<{ id: string; reason?: string; invocationId?: string; attribution?: unknown; allowRemoteForward: boolean }> = [];
     const { orchestrator } = harness();
     const router = createTestRouter(orchestrator, undefined, {
       cancelFlight: async (
         id: string,
-        options: { reason?: string; invocationId?: string; allowRemoteForward: boolean },
+        options: { reason?: string; invocationId?: string; attribution?: unknown; allowRemoteForward: boolean },
       ) => {
         seen.push({ id, ...options });
         if (id === "missing") return { ok: false, flightId: id, code: "not_found", detail: "not found" };
@@ -2891,10 +2891,12 @@ describe("Swarm run commands: pause, resume, add, remove, hand off", () => {
     expect(missingRes.status).toBe(404);
     expect(missingRes.body.code).toBe("not_found");
 
+    const operatorAttr = { actorId: "operator", rootActorId: "operator", source: "local-admin" };
+    const peerAttr = { actorId: "peer-key", rootActorId: "peer-key", peerKeyId: "peer-key", rootPeerKeyId: "peer-key", source: "unverified" };
     expect(seen).toEqual([
-      { id: "flt-remote", reason: "Operator stop", allowRemoteForward: true },
-      { id: "flt-remote", reason: "Peer forwarded", invocationId: "inv-remote", allowRemoteForward: false },
-      { id: "missing", allowRemoteForward: true },
+      { id: "flt-remote", reason: "Operator stop", attribution: operatorAttr, allowRemoteForward: true },
+      { id: "flt-remote", reason: "Peer forwarded", invocationId: "inv-remote", attribution: peerAttr, allowRemoteForward: false },
+      { id: "missing", attribution: operatorAttr, allowRemoteForward: true },
     ]);
   });
 
@@ -3014,12 +3016,13 @@ describe("Swarm run commands: pause, resume, add, remove, hand off", () => {
     expect(sessSteerUnsupported.status).toBe(409);
     expect(sessSteerUnsupported.body).toMatchObject({ ok: false, code: "steer_unsupported", reason: "steer_unsupported" });
 
+    const op = { actorId: "operator", rootActorId: "operator", source: "local-admin" };
     const peer = { actorId: "peer-key", rootActorId: "peer-key", peerKeyId: "peer-key", rootPeerKeyId: "peer-key", source: "unverified" };
     expect(calls).toEqual([
-      { kind: "cancelFlight", id: "flt-9", reason: "Hard stop", force: true, allowRemoteForward: true },
-      { kind: "steerFlight", id: "flt-9", prompt: "Run unit tests", attribution: { actorId: "operator", rootActorId: "operator", source: "local-admin" }, allowRemoteForward: true },
+      { kind: "cancelFlight", id: "flt-9", reason: "Hard stop", force: true, attribution: op, allowRemoteForward: true },
+      { kind: "steerFlight", id: "flt-9", prompt: "Run unit tests", attribution: op, allowRemoteForward: true },
       { kind: "steerFlight", id: "flt-9", prompt: "Remote steer", attribution: peer, allowRemoteForward: false },
-      { kind: "interruptSession", id: "sess.abc@peer-a", force: true, reason: "Stop runaway turn", host: "peer-a", allowRemoteForward: true },
+      { kind: "interruptSession", id: "sess.abc@peer-a", force: true, reason: "Stop runaway turn", host: "peer-a", attribution: op, allowRemoteForward: true },
       { kind: "steerSession", id: "sess-claude", prompt: "Switch tack", attribution: peer, allowRemoteForward: false },
     ]);
   });

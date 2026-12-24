@@ -11,6 +11,7 @@ import {
   type CollaborationRecord,
   type FlightRecord,
   type InvocationRequest,
+  type ScoutAttribution,
   type ScoutDeliverRequest,
   type ScoutDeliverResponse,
   type ScoutRouteTarget,
@@ -118,7 +119,7 @@ export interface DaemonWorkFlightCancellerDeps {
   interruptFlightSession: (
     invocation: InvocationRequest,
     flight: FlightRecord,
-    options?: { force?: boolean },
+    options?: { force?: boolean; attribution?: ScoutAttribution },
   ) => Promise<boolean>;
   /**
    * Forwards cancellation of a remote-owned flight to its home peer broker.
@@ -157,10 +158,10 @@ function isTerminalFlightStateName(state: string): boolean {
  */
 export function createDaemonWorkFlightCanceller(
   deps: DaemonWorkFlightCancellerDeps,
-): (flightId: string, reason: string, options?: { force?: boolean }) => Promise<boolean> {
+): (flightId: string, reason: string, options?: { force?: boolean; attribution?: ScoutAttribution }) => Promise<boolean> {
   const now = deps.now ?? (() => Date.now());
 
-  return async (flightId: string, reason: string, options?: { force?: boolean }): Promise<boolean> => {
+  return async (flightId: string, reason: string, options?: { force?: boolean; attribution?: ScoutAttribution }): Promise<boolean> => {
     const rawFlight = deps.getFlight(flightId);
     if (!rawFlight) return false;
     const currentForInvocation = deps.getCurrentFlightForInvocation(rawFlight.invocationId);

@@ -1,6 +1,21 @@
 import { RunDoneRefused } from "./work-run.js";
 import type { SteerOptions, SteerReceipt } from "./broker-steer.js";
 import {
+  isSelfTargetedControl,
+  resolveSessionControlAuthority,
+  type SessionControlAuthorityTier,
+  type SuperuserProofVerifier,
+} from "./session-control-authority.js";
+import {
+  SessionControlConflictError,
+  type SessionControlIntent,
+  type SessionControlOperationRecord,
+} from "./session-control-ledger.js";
+import {
+  formatHookControlResponse,
+  isSubagentHookPayload,
+} from "./session-control-hooks.js";
+import {
   intakeTerminalSession,
   parseTerminalSessionIntakeInput,
   terminalSessionUpsertedEvent,
@@ -14,7 +29,7 @@ import { guestGrantStatus } from "./guest-access.js";
 import type { MeshBindState } from "./mesh-bind-controller.js";
 import { meshEnrollmentAttention } from "./broker-operator-attention-service.js";
 import { applyPrincipalPolicy, computerPolicyPreview, principalPolicyChange, principalPolicyPreview, hubChange, hubObject, notificationPatch, OperatorHubStore } from "./operator-hub.js";
-import { flightFriction, applyComputerPolicyChange, evaluateComputerPolicy, evaluatePrincipalAccess, normalizeComputerPolicyAgent, parseComputerPolicyCapability, parseComputerPolicyChange, parsePrincipalAccessTarget, parsePolicyPrincipal, projectFlightRecord, type FlightState, type HubChange, type HubProposal } from "@openscout/protocol";
+import { flightFriction, applyComputerPolicyChange, evaluateComputerPolicy, evaluatePrincipalAccess, normalizeComputerPolicyAgent, parseComputerPolicyCapability, parseComputerPolicyChange, parsePrincipalAccessTarget, parsePolicyPrincipal, projectFlightRecord, type FlightState, type HubChange, type HubProposal, type ScoutAttribution } from "@openscout/protocol";
 import { TRUSTED_PEER_PQ_KEY_METADATA, trustedPeerPqSigningKey } from "./mesh-peer-auth.js";
 import { postQuantumStatusWithPairing } from "./post-quantum-refusal-log.js";
 import { onLifecycle, lifecycleTail, lifecycleErrors } from "./lifecycle/index.js";
@@ -467,7 +482,7 @@ export type BrokerHttpRouterDeps = {
   readFlight?: (id: string) => Promise<FlightRecord | undefined>;
   cancelFlight?: (
     id: string,
-    options: { reason?: string; force?: boolean; invocationId?: string; allowRemoteForward: boolean },
+    options: { reason?: string; force?: boolean; invocationId?: string; attribution?: ScoutAttribution; allowRemoteForward: boolean },
   ) => Promise<
     | {
         ok: true;
@@ -508,7 +523,7 @@ export type BrokerHttpRouterDeps = {
   >;
   interruptSession?: (
     id: string,
-    options: { force?: boolean; reason?: string; host?: string; allowRemoteForward: boolean },
+    options: { force?: boolean; reason?: string; host?: string; attribution?: ScoutAttribution; allowRemoteForward: boolean },
   ) => Promise<
     | {
         ok: true;
@@ -527,7 +542,7 @@ export type BrokerHttpRouterDeps = {
         interrupted: false;
         sessionId: string;
         nodeId?: string;
-        code: "not_found" | "remote_unreachable" | "ui_policy_denied" | "no_live_surface" | "no_active_turn" | "unconfirmed";
+        code: "not_found" | "remote_unreachable" | "ui_policy_denied" | "no_live_surface" | "no_active_turn" | "turn_changed" | "unconfirmed";
         method: string | null;
         transport: string | null;
         reason?: string;
@@ -553,13 +568,66 @@ export type BrokerHttpRouterDeps = {
         steered: false;
         sessionId: string;
         nodeId?: string;
-        code: "not_found" | "remote_unreachable" | "steer_unsupported" | "no_active_turn" | "steer_failed" | "ui_policy_denied" | "no_live_surface" | "invalid_prompt";
+        code: "not_found" | "remote_unreachable" | "steer_unsupported" | "no_active_turn" | "turn_changed" | "steer_failed" | "ui_policy_denied" | "no_live_surface" | "invalid_prompt";
         method: string | null;
         transport: string | null;
         reason?: string;
         detail: string;
       }
   >;
+  controlSession?: (
+    id: string,
+    options: {
+      intent: SessionControlIntent;
+      prompt?: string;
+      urgent?: boolean;
+      force?: boolean;
+      reason?: string;
+      requestId?: string;
+      expectedTurnId?: string;
+      host?: string;
+      authorityTier: SessionControlAuthorityTier;
+      attribution: ScoutAttribution;
+      requesterSessionId?: string;
+      allowUiFallback: boolean;
+      allowRemoteForward: boolean;
+    },
+  ) => Promise<{
+    ok: boolean;
+    status: string;
+    operationId?: string;
+    sessionId: string;
+    nodeId?: string;
+    intent: SessionControlIntent;
+    authorityTier: SessionControlAuthorityTier;
+    method: string | null;
+    transport: string | null;
+    code?: string;
+    detail?: string;
+    record?: SessionControlOperationRecord;
+    remoteForwarded?: boolean;
+  }>;
+  listSessionControl?: (
+    id: string,
+    options?: { includeSettled?: boolean; limit?: number },
+  ) => SessionControlOperationRecord[];
+  claimSessionHookControl?: (
+    id: string,
+    options: {
+      event: "post_tool_use" | "stop" | "interrupt";
+      harness?: string;
+      toolName?: string;
+      isSubagent?: boolean;
+    },
+  ) => Promise<{
+    action: "none" | "inject_context" | "stop_turn";
+    operationId?: string;
+    text?: string;
+    stopReason?: string;
+    drained?: boolean;
+  }>;
+  isVerifiedLocalSession?: (sessionId: string) => boolean;
+  verifySuperuserProof?: SuperuserProofVerifier;
   readMessage?: (id: string) => Promise<MessageRecord | undefined>;
   readHistoricalInvocationSnapshot?: (id: string) => Promise<{ invocation: InvocationRequest | null; flight: FlightRecord | null; deliveries: DeliveryIntent[] }>;
   deliveryReceiptsOwnedByService?: boolean;
@@ -2718,6 +2786,20 @@ export function createBrokerHttpRouter(
   const sessionQueueDrainMatch = method === "POST" ? url.pathname.match(/^\/v1\/sessions\/([^/]+)\/queue-followup\/drain$/) : null;
   const sessionQueueDeleteMatch = method === "DELETE" ? url.pathname.match(/^\/v1\/sessions\/([^/]+)\/queue-followup\/([^/]+)$/) : null;
   if (sessionQueueGetMatch || sessionQueuePostMatch || sessionQueueDrainMatch || sessionQueueDeleteMatch) {
+    const denyQueueMutation = (): boolean => {
+      if (denyRemoteMutation()) return true;
+      const ctx = request.transportContext;
+      if (ctx?.guest || ctx?.scoped || ctx?.peer || access.restricted()) {
+        json(response, 403, { error: "forbidden" });
+        return true;
+      }
+      if (forwardedNodeId) {
+        json(response, 403, { error: "followup_queue_local_only" });
+        return true;
+      }
+      return false;
+    };
+    if (!sessionQueueGetMatch && denyQueueMutation()) return;
     if (!deps.followupQueueService) { json(response, 503, { error: "followup_queue_unavailable" }); return; }
     const sessionId = decodeURIComponent((sessionQueueGetMatch ?? sessionQueuePostMatch ?? sessionQueueDrainMatch ?? sessionQueueDeleteMatch)![1]!);
     try {
@@ -2731,8 +2813,6 @@ export function createBrokerHttpRouter(
         return;
       }
       if (sessionQueueDeleteMatch) {
-        if (denyRemoteMutation()) return;
-        if (forwardedNodeId) { json(response, 403, { error: "followup_queue_local_only" }); return; }
         const itemId = decodeURIComponent(sessionQueueDeleteMatch[2]!);
         const cancelled = deps.followupQueueService.cancel(sessionId, itemId, "operator_cancelled");
         if (!cancelled) {
@@ -2743,8 +2823,6 @@ export function createBrokerHttpRouter(
         return;
       }
       if (sessionQueueDrainMatch) {
-        if (denyRemoteMutation()) return;
-        if (forwardedNodeId) { json(response, 403, { error: "followup_queue_local_only" }); return; }
         if (!deps.drainSessionFollowupQueue) {
           json(response, 503, { error: "followup_dispatch_unavailable", message: "Follow-up dispatcher is unavailable on this runtime." });
           return;
@@ -2754,15 +2832,24 @@ export function createBrokerHttpRouter(
         return;
       }
       if (sessionQueuePostMatch) {
-        if (denyRemoteMutation()) return;
-        if (forwardedNodeId) { json(response, 403, { error: "followup_queue_local_only" }); return; }
         const input = await readRequestBody<Record<string, any>>(request, { maxBytes: 128 * 1024 });
+        const isOperator = brokerAttributionRequiresOperator(request.transportContext);
+        const requestedActorId = typeof input.actorId === "string" ? input.actorId.trim() : "";
+        const personActorIds = brokerPersonActorIds(currentAttributionSnapshot());
+        const claimsPersonActor = requestedActorId === "operator"
+          || requestedActorId === operatorActorId
+          || personActorIds.has(requestedActorId);
+        if (!isOperator && (claimsPersonActor || !requestedActorId)) {
+          json(response, 403, { error: "forbidden", message: "Verified local operator credentials are required to queue follow-ups as the operator." });
+          return;
+        }
+        const actorId = isOperator ? (requestedActorId || operatorActorId) : requestedActorId;
         const result = deps.followupQueueService.enqueue({
           sessionId,
           hostNodeId: typeof input.hostNodeId === "string" ? input.hostNodeId : nodeId,
           requestId: typeof input.requestId === "string" ? input.requestId : "",
           body: typeof input.body === "string" ? input.body : "",
-          actorId: typeof input.actorId === "string" ? input.actorId : operatorActorId,
+          actorId,
           shareId: typeof input.shareId === "string" ? input.shareId : undefined,
         });
         let drainOutcome: import("./presence-fleet/followup-queue.js").DispatchFollowupResult | undefined;
@@ -5752,11 +5839,27 @@ export function createBrokerHttpRouter(
     return;
   }
 
+  const steerAttribution = (mesh: boolean): SteerOptions["attribution"] | undefined => {
+    if (!mayUseControlRoute(mesh) || access.restricted()) return;
+    const context = request.transportContext;
+    if (mesh) {
+      if (!context?.peer?.keyId) return;
+      return brokerAttributionFor({ context, unverifiedPeer: true });
+    }
+    if (!brokerAttributionRequiresOperator(context)) return;
+    return { actorId: operatorActorId, rootActorId: operatorActorId, source: "local-admin" };
+  };
+
   const flightCancelMatch = method === "POST" ? url.pathname.match(/^\/v1\/flights\/([^/]+)\/cancel$/) : null;
   const meshFlightCancelMatch = method === "POST" ? url.pathname.match(/^\/v1\/mesh\/flights\/([^/]+)\/cancel$/) : null;
   const activeFlightCancelMatch = flightCancelMatch ?? meshFlightCancelMatch;
   if (activeFlightCancelMatch) {
     try {
+      const attribution = steerAttribution(Boolean(meshFlightCancelMatch));
+      if (!attribution) {
+        json(response, 403, { ok: false, flightId: activeFlightCancelMatch[1] ?? "", code: "forbidden" });
+        return;
+      }
       const id = decodeURIComponent(activeFlightCancelMatch[1]!);
       if (!id || id.length > 1024) throw new TypeError("invalid flight id");
       if (!deps.cancelFlight) {
@@ -5776,6 +5879,7 @@ export function createBrokerHttpRouter(
         ...(reason ? { reason } : {}),
         ...(force ? { force } : {}),
         ...(invocationId ? { invocationId } : {}),
+        attribution,
         allowRemoteForward: Boolean(flightCancelMatch),
       });
       const status = result.ok ? 200 : result.code === "not_found" ? 404 : result.code === "remote_unreachable" ? 502 : 409;
@@ -5791,16 +5895,6 @@ export function createBrokerHttpRouter(
     return;
   }
 
-  const steerAttribution = (mesh: boolean): SteerOptions["attribution"] | undefined => {
-    if (!mayUseControlRoute(mesh) || access.restricted()) return;
-    const context = request.transportContext;
-    if (mesh) {
-      if (!context?.peer?.keyId) return;
-      return brokerAttributionFor({ context, unverifiedPeer: true });
-    }
-    if (!brokerAttributionRequiresOperator(context)) return;
-    return { actorId: operatorActorId, rootActorId: operatorActorId, source: "local-admin" };
-  };
   const flightSteerMatch = method === "POST" ? url.pathname.match(/^\/v1\/flights\/([^/]+)\/steer$/) : null;
   const meshFlightSteerMatch = method === "POST" ? url.pathname.match(/^\/v1\/mesh\/flights\/([^/]+)\/steer$/) : null;
   const activeFlightSteerMatch = flightSteerMatch ?? meshFlightSteerMatch;
@@ -5879,6 +5973,11 @@ export function createBrokerHttpRouter(
   const activeSessionInterruptMatch = sessionInterruptMatch ?? meshSessionInterruptMatch;
   if (activeSessionInterruptMatch) {
     try {
+      const attribution = steerAttribution(Boolean(meshSessionInterruptMatch));
+      if (!attribution) {
+        json(response, 403, { ok: false, interrupted: false, sessionId: activeSessionInterruptMatch[1] ?? "", code: "forbidden" });
+        return;
+      }
       const id = decodeURIComponent(activeSessionInterruptMatch[1]!);
       if (!id || id.length > 1024) throw new TypeError("invalid session id");
       if (!deps.interruptSession) {
@@ -5904,6 +6003,7 @@ export function createBrokerHttpRouter(
         ...(force ? { force } : {}),
         ...(reason ? { reason } : {}),
         ...(host ? { host } : {}),
+        attribution,
         allowRemoteForward: Boolean(sessionInterruptMatch),
       });
       const status = result.ok
@@ -5999,6 +6099,197 @@ export function createBrokerHttpRouter(
         code: "steer_failed",
         method: null,
         transport: null,
+        detail: error instanceof Error ? error.message : String(error),
+      });
+    }
+    return;
+  }
+
+  const sessionControlGetMatch = method === "GET" ? url.pathname.match(/^\/v1\/sessions\/([^/]+)\/control$/) : null;
+  if (sessionControlGetMatch) {
+    if (!mayUseControlRoute(false) || access.restricted()) {
+      json(response, 403, { ok: false, code: "forbidden" });
+      return;
+    }
+    const id = decodeURIComponent(sessionControlGetMatch[1]!);
+    if (!deps.listSessionControl) {
+      json(response, 503, { ok: false, code: "session_control_unavailable" });
+      return;
+    }
+    const includeSettled = url.searchParams.get("includeSettled") === "1";
+    const rawLimit = Number.parseInt(url.searchParams.get("limit") ?? "50", 10);
+    const items = deps.listSessionControl(id, {
+      includeSettled,
+      ...(Number.isFinite(rawLimit) && rawLimit > 0 ? { limit: rawLimit } : {}),
+    });
+    json(response, 200, { ok: true, sessionId: id, items });
+    return;
+  }
+
+  const sessionHookClaimMatch = method === "POST" ? url.pathname.match(/^\/v1\/sessions\/([^/]+)\/control\/hook-claim$/) : null;
+  if (sessionHookClaimMatch) {
+    if (!mayUseControlRoute(false) || access.restricted()) {
+      json(response, 403, { action: "none", code: "forbidden" });
+      return;
+    }
+    const id = decodeURIComponent(sessionHookClaimMatch[1]!);
+    if (!deps.claimSessionHookControl) {
+      json(response, 200, { action: "none" });
+      return;
+    }
+    try {
+      const rawBody = await readRequestBody<unknown>(request, { maxBytes: 16 * 1024 }).catch(() => ({}));
+      const body: Record<string, unknown> = rawBody && typeof rawBody === "object" && !Array.isArray(rawBody)
+        ? (rawBody as Record<string, unknown>)
+        : {};
+      const rawEvent = body.event;
+      const event = rawEvent === "post_tool_use" || rawEvent === "stop" || rawEvent === "interrupt"
+        ? rawEvent
+        : "post_tool_use";
+      const isSubagent = body.isSubagent === true || isSubagentHookPayload(body);
+      const result = await deps.claimSessionHookControl(id, {
+        event,
+        ...(typeof body.harness === "string" ? { harness: body.harness } : {}),
+        ...(typeof body.toolName === "string" ? { toolName: body.toolName } : {}),
+        isSubagent,
+      });
+      if (url.searchParams.get("format") === "hook") {
+        const formatted = formatHookControlResponse(result);
+        if (!formatted) {
+          response.writeHead(204);
+          response.end();
+        } else {
+          json(response, 200, formatted);
+        }
+        return;
+      }
+      json(response, 200, result);
+    } catch (error) {
+      json(response, 500, { action: "none", detail: error instanceof Error ? error.message : String(error) });
+    }
+    return;
+  }
+
+  const sessionControlMatch = method === "POST" ? url.pathname.match(/^\/v1\/sessions\/([^/]+)\/control$/) : null;
+  const meshSessionControlMatch = method === "POST" ? url.pathname.match(/^\/v1\/mesh\/sessions\/([^/]+)\/control$/) : null;
+  const activeSessionControlMatch = sessionControlMatch ?? meshSessionControlMatch;
+  if (activeSessionControlMatch) {
+    try {
+      const id = decodeURIComponent(activeSessionControlMatch[1]!);
+      if (!id || id.length > 1024) throw new TypeError("invalid session id");
+      const rawBody = await readRequestBody<unknown>(request, { maxBytes: 64 * 1024 }).catch(() => ({}));
+      const body: Record<string, unknown> = rawBody && typeof rawBody === "object" && !Array.isArray(rawBody)
+        ? (rawBody as Record<string, unknown>)
+        : {};
+      const callerSessionId = typeof body.callerSessionId === "string" && body.callerSessionId.trim()
+        ? body.callerSessionId.trim()
+        : undefined;
+      const claimedActorId = typeof body.actorId === "string" && body.actorId.trim()
+        ? body.actorId.trim()
+        : undefined;
+      const authority = await resolveSessionControlAuthority({
+        request,
+        operatorActorId,
+        personActorIds: brokerPersonActorIds(currentAttributionSnapshot()),
+        restricted: access.restricted(),
+        mesh: Boolean(meshSessionControlMatch),
+        forwardedNodeId,
+        callerSessionId,
+        claimedActorId,
+        isVerifiedLocalSession: deps.isVerifiedLocalSession,
+        verifySuperuserProof: deps.verifySuperuserProof,
+      });
+      if (!authority.allowed || !authority.attribution) {
+        json(response, 403, {
+          ok: false,
+          sessionId: id,
+          code: authority.denialCode ?? "forbidden",
+          authorityTier: authority.tier,
+          detail: authority.denialDetail ?? "Forbidden.",
+        });
+        return;
+      }
+      if (isSelfTargetedControl({
+        targetSessionId: id,
+        requesterSessionId: authority.requesterSessionId,
+        actorId: authority.attribution.actorId,
+        rootActorId: authority.attribution.rootActorId,
+      })) {
+        json(response, 409, {
+          ok: false,
+          sessionId: id,
+          code: "self_target_forbidden",
+          authorityTier: authority.tier,
+          detail: "A session cannot issue control commands to itself.",
+        });
+        return;
+      }
+      const rawIntent = body.intent;
+      if (rawIntent !== "queue" && rawIntent !== "steer" && rawIntent !== "interrupt" && rawIntent !== "cancel") {
+        json(response, 400, {
+          ok: false,
+          sessionId: id,
+          code: "invalid_intent",
+          detail: "intent must be one of queue, steer, interrupt, or cancel.",
+        });
+        return;
+      }
+      const prompt = typeof body.prompt === "string" ? body.prompt.trim() : undefined;
+      if ((rawIntent === "queue" || rawIntent === "steer") && !prompt) {
+        json(response, 400, {
+          ok: false,
+          sessionId: id,
+          code: "invalid_prompt",
+          detail: `A non-empty prompt is required for intent "${rawIntent}".`,
+        });
+        return;
+      }
+      if (!deps.controlSession) {
+        json(response, 503, {
+          ok: false,
+          sessionId: id,
+          intent: rawIntent,
+          code: "session_control_unavailable",
+          detail: "Universal session control is unavailable on this runtime.",
+        });
+        return;
+      }
+      const result = await deps.controlSession(id, {
+        intent: rawIntent,
+        ...(prompt ? { prompt } : {}),
+        ...(body.urgent === true ? { urgent: true } : {}),
+        ...(body.force === true ? { force: true } : {}),
+        ...(typeof body.reason === "string" && body.reason.trim() ? { reason: body.reason.trim() } : {}),
+        ...(typeof body.requestId === "string" && body.requestId.trim() ? { requestId: body.requestId.trim() } : {}),
+        ...(typeof body.expectedTurnId === "string" && body.expectedTurnId.trim() ? { expectedTurnId: body.expectedTurnId.trim() } : {}),
+        ...(typeof body.host === "string" && body.host.trim() ? { host: body.host.trim() } : {}),
+        authorityTier: authority.tier,
+        attribution: authority.attribution,
+        ...(authority.requesterSessionId ? { requesterSessionId: authority.requesterSessionId } : {}),
+        allowUiFallback: authority.allowUiFallback,
+        allowRemoteForward: Boolean(sessionControlMatch),
+      });
+      const status = result.ok
+        ? (result.status === "queued" ? 202 : 200)
+        : result.code === "not_found"
+          ? 404
+          : result.code === "remote_unreachable"
+            ? 502
+            : result.code === "invalid_prompt" || result.code === "invalid_intent"
+              ? 400
+              : result.code === "ui_policy_denied" || result.code === "forbidden"
+                ? 403
+                : 409;
+      json(response, status, result);
+    } catch (error) {
+      if (error instanceof SessionControlConflictError) {
+        json(response, 409, { ok: false, code: error.code, detail: error.message });
+        return;
+      }
+      json(response, error instanceof TypeError || error instanceof URIError ? 400 : 500, {
+        ok: false,
+        sessionId: activeSessionControlMatch[1] ?? "",
+        code: "control_failed",
         detail: error instanceof Error ? error.message : String(error),
       });
     }

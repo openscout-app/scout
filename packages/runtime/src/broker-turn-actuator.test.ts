@@ -7,6 +7,7 @@ import {
   interruptEndpointTurn,
   isInterruptibleLocalEndpoint,
   isSafeTargetPid,
+  makeObservedSessionEndpoint,
   resolveRemoteFlightExecutionNodeId,
   resolveTmuxSessionTarget,
   steerEndpointTurn,
@@ -620,5 +621,212 @@ describe("broker turn actuator", () => {
       flight: { targetAgentId: "sess-local", metadata: { taskHomeNodeId: "node-other" } },
       traceNodeId: "node-a",
     })).toBeNull();
+  });
+
+  test("Phase 0: parked/idle codex_app_server interrupt returns no_active_turn instead of false acted:true", async () => {
+    const endpoint = makeEndpoint({ transport: "codex_app_server" });
+    const res = await interruptEndpointTurn(endpoint, {}, {
+      readRegistry: async () => ({ "worker-a": makeRegistryRecord() }),
+      isCodexAlive: () => true,
+      interruptCodex: async () => false,
+    });
+    expect(res).toMatchObject({
+      ok: false,
+      acted: false,
+      method: null,
+      transport: "codex_app_server",
+      reason: "no_active_turn",
+    });
+  });
+
+  test("Phase 0: observed GUI interrupt calls composer.interrupt and refuses when blocked on a modal", async () => {
+    const endpoint = makeEndpoint({
+      id: "ep-codex-app",
+      agentId: "codex-app-1",
+      harness: "codex",
+      transport: "codex_app_server",
+      sessionId: "01a2a7df-cfa6-7ab3-af12-3e5a4d1c6ddc",
+      metadata: { inPlace: true, nativeSessionId: "01a2a7df-cfa6-7ab3-af12-3e5a4d1c6ddc" },
+    });
+    const calls: Array<{ method: string; params?: Record<string, string> }> = [];
+    const blocked = await interruptEndpointTurn(endpoint, {}, {
+      readRegistry: async () => ({}),
+      isCodexAlive: () => false,
+      isUiFallbackAllowed: () => true,
+      probeSession: async () => ({
+        live: true,
+        via: "scout-computer",
+        location: "the ChatGPT app’s Codex",
+        activity: "blocked",
+      }),
+      computerAgentCall: async (method, params) => {
+        calls.push({ method, params });
+        return { ok: true };
+      },
+    });
+    expect(blocked).toMatchObject({
+      ok: false,
+      acted: false,
+      reason: "session_blocked",
+    });
+    expect(calls).toEqual([]);
+
+    const busy = await interruptEndpointTurn(endpoint, {}, {
+      readRegistry: async () => ({}),
+      isCodexAlive: () => false,
+      isUiFallbackAllowed: () => true,
+      probeSession: async () => ({
+        live: true,
+        via: "scout-computer",
+        location: "the ChatGPT app’s Codex",
+        activity: "busy",
+      }),
+      computerAgentCall: async (method, params) => {
+        calls.push({ method, params });
+        return { ok: true };
+      },
+    });
+    expect(busy).toMatchObject({
+      ok: true,
+      acted: true,
+      method: "ui:escape",
+    });
+    expect(calls).toEqual([{
+      method: "composer.interrupt",
+      params: {
+        bundleId: "com.openai.codex",
+        sessionId: "01a2a7df-cfa6-7ab3-af12-3e5a4d1c6ddc",
+        harness: "codex",
+        surface: "the ChatGPT app’s Codex",
+      },
+    }]);
+  });
+
+  test("Phase 0: observed tmux guards half-typed drafts on steer and idle panes on interrupt", async () => {
+    const endpoint = makeEndpoint({
+      id: "ep-claude-tmux",
+      agentId: "claude-tmux-1",
+      harness: "claude",
+      transport: "claude_stream_json",
+      sessionId: "claude-tmux-sess",
+      metadata: { inPlace: true, nativeSessionId: "claude-tmux-sess" },
+    });
+    const sent: string[] = [];
+    const draftSteer = await steerEndpointTurn(endpoint, "Focus on auth", {}, {
+      readRegistry: async () => ({}),
+      isClaudeAlive: () => false,
+      isUiFallbackAllowed: () => true,
+      probeSession: async () => ({
+        live: true,
+        via: "tmux",
+        location: "tmux work:%3",
+        tmuxTarget: "%3",
+        activity: "busy",
+      }),
+      readTmuxComposerDraft: async () => "half typed prompt",
+      sendTmuxSteer: async (_target, prompt) => { sent.push(prompt); },
+    });
+    expect(draftSteer).toMatchObject({
+      ok: false,
+      acted: false,
+      reason: "user_draft_present",
+    });
+    expect(sent).toEqual([]);
+
+    let ctrlCCount = 0;
+    const idleInterrupt = await interruptEndpointTurn(endpoint, {}, {
+      readRegistry: async () => ({}),
+      isClaudeAlive: () => false,
+      isUiFallbackAllowed: () => true,
+      probeSession: async () => ({
+        live: true,
+        via: "tmux",
+        location: "tmux work:%3",
+        tmuxTarget: "%3",
+        activity: "idle",
+      }),
+      sendTmuxCtrlC: async () => { ctrlCCount += 1; return true; },
+    });
+    expect(idleInterrupt).toMatchObject({
+      ok: false,
+      acted: false,
+      reason: "no_active_turn",
+    });
+    expect(ctrlCCount).toBe(0);
+
+    const forcedInterrupt = await interruptEndpointTurn(endpoint, { force: true }, {
+      readRegistry: async () => ({}),
+      isClaudeAlive: () => false,
+      isUiFallbackAllowed: () => true,
+      probeSession: async () => ({
+        live: true,
+        via: "tmux",
+        location: "tmux work:%3",
+        tmuxTarget: "%3",
+        activity: "idle",
+      }),
+      sendTmuxCtrlC: async () => { ctrlCCount += 1; return true; },
+    });
+    expect(forcedInterrupt).toMatchObject({
+      ok: true,
+      acted: true,
+      method: "tmux:ctrl_c",
+    });
+    expect(ctrlCCount).toBe(1);
+  });
+
+  test("Phase 1: observed Codex managed daemon steers strictly and interrupts via protocol before GUI fallback", async () => {
+    const endpoint = makeObservedSessionEndpoint({
+      sessionId: "01a2a7df-cfa6-7ab3-af12-3e5a4d1c6ddc",
+      harness: "codex",
+      nodeId: "node-local",
+    });
+    const guiCalls: string[] = [];
+    const deps: BrokerTurnActuatorDeps = {
+      readRegistry: async () => ({}),
+      isCodexAlive: () => false,
+      // Even with UI fallback disabled (e.g. remote control peer), protocol rung succeeds!
+      isUiFallbackAllowed: () => false,
+      probeSession: async () => ({
+        live: true,
+        via: "codex-daemon",
+        location: "Codex managed daemon",
+        activity: "busy",
+      }),
+      inspectLoadedCodex: async () => ({ state: "active", turnId: "turn-88" }),
+      steerLoadedCodex: async (_id, expectedTurnId, _text) => ({
+        status: "accepted",
+        outcome: "steered",
+        turnId: expectedTurnId,
+      }),
+      interruptLoadedCodex: async (_id, expectedTurnId) => ({
+        status: "accepted",
+        turnId: expectedTurnId ?? "turn-88",
+      }),
+      computerAgentCall: async (method) => {
+        guiCalls.push(method);
+        return { ok: true };
+      },
+    };
+
+    expect(await steerEndpointTurn(endpoint, "Focus on iPad layout", { expectedTurnId: "turn-88" }, deps)).toMatchObject({
+      ok: true,
+      acted: true,
+      method: "protocol:codex_turn_steer",
+      transport: "codex-daemon",
+    });
+    expect(await steerEndpointTurn(endpoint, "Stale turn", { expectedTurnId: "turn-old" }, deps)).toMatchObject({
+      ok: false,
+      acted: false,
+      reason: "turn_changed",
+      transport: "codex-daemon",
+    });
+    expect(await interruptEndpointTurn(endpoint, { expectedTurnId: "turn-88" }, deps)).toMatchObject({
+      ok: true,
+      acted: true,
+      method: "protocol:codex_turn_interrupt",
+      transport: "codex-daemon",
+    });
+    expect(guiCalls).toEqual([]);
   });
 });

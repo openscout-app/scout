@@ -126,3 +126,76 @@ test("hook measures the size limit in bytes and leaves nothing behind", async ()
     expect(await spooled(0, 100)).toEqual([]);
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
+
+test("Phase 2: PostToolUse fast-path claims synchronous steer/stop only when signal marker exists and never on subagents", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "scout-lifecycle-ctrl-"));
+  const socket = join(dir, "broker.sock");
+  const script = join(dir, "hook.sh");
+  const spool = join(dir, "spool");
+  const signals = join(dir, "control-signals");
+  await writeFile(script, lifecycleWrapper(socket, spool, signals));
+  await chmod(script, 0o755);
+
+  const claimCalls: string[] = [];
+  let claimPayload: Record<string, unknown> = {
+    hookSpecificOutput: { hookEventName: "PostToolUse", additionalContext: "Steer to iPad fix" },
+  };
+  const server = createServer((req, res) => {
+    let body = "";
+    req.on("data", (c) => { body += c; });
+    req.on("end", () => {
+      if (req.url?.includes("/control/hook-claim")) {
+        claimCalls.push(`${req.url} ${body}`);
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify(claimPayload));
+        return;
+      }
+      res.statusCode = 204;
+      res.end();
+    });
+  });
+
+  const runPoint = (point: string, input: string) => new Promise<{ code: number | null; out: string; err: string }>((resolve) => {
+    const child = spawn(script, ["claude", point], { env: { PATH: process.env.PATH ?? "/usr/bin:/bin" } });
+    let out = "", err = "";
+    child.stdout.on("data", (c) => { out += c; });
+    child.stderr.on("data", (c) => { err += c; });
+    child.on("close", (code) => resolve({ code, out, err }));
+    child.stdin.end(input);
+  });
+
+  try {
+    await new Promise<void>((resolve) => server.listen(socket, resolve));
+
+    // No signal marker -> zero claim calls and empty stdout (<1ms fast path).
+    expect(await runPoint("PostToolUse", '{"session_id":"sess-42","tool_name":"Bash"}')).toEqual({ code: 0, out: "", err: "" });
+    expect(claimCalls).toEqual([]);
+
+    // Create signal marker -> subagent call is STILL filtered out.
+    const { mkdirSync, writeFileSync } = await import("node:fs");
+    mkdirSync(signals, { recursive: true });
+    writeFileSync(join(signals, "sess-42.pending"), "1\n");
+
+    expect(await runPoint("PostToolUse", '{"session_id":"sess-42","agent_id":"sub-1","tool_name":"Bash"}')).toEqual({ code: 0, out: "", err: "" });
+    expect(claimCalls).toEqual([]);
+
+    // Main session PostToolUse -> emits additionalContext synchronously.
+    const steered = await runPoint("PostToolUse", '{"session_id":"sess-42","tool_name":"Bash"}');
+    expect(steered.code).toBe(0);
+    expect(JSON.parse(steered.out)).toEqual(claimPayload);
+    expect(claimCalls).toHaveLength(1);
+
+    // Stop interrupt -> emits { continue: false, stopReason }.
+    claimPayload = { continue: false, stopReason: "Operator stop" };
+    const stopped = await runPoint("PostToolUse", '{"session_id":"sess-42","tool_name":"Bash"}');
+    expect(stopped.code).toBe(0);
+    expect(JSON.parse(stopped.out)).toEqual(claimPayload);
+
+    // Stop hook event NEVER blocks or claims control.
+    expect(await runPoint("Stop", '{"session_id":"sess-42"}')).toEqual({ code: 0, out: "", err: "" });
+    expect(claimCalls).toHaveLength(2);
+  } finally {
+    server.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});

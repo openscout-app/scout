@@ -1,3 +1,7 @@
+import { readFile } from "node:fs/promises";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { HeldComputerAgentConnection, type HeldAgentCall } from "../computer-use/agent-connection.js";
 import { callComputerAgent, type ComputerAgentCall } from "../computer-use/index.js";
 
 // In-place delivery through the Scout Computer agent, which holds the
@@ -7,7 +11,236 @@ import { callComputerAgent, type ComputerAgentCall } from "../computer-use/index
 
 export const CODEX_APP_BUNDLE_ID = "com.openai.codex";
 export const COMPOSER_METHODS = ["composer.focus", "composer.submit"] as const;
+export const COMPOSER_SEND_METHODS = ["composer.inspect", "composer.send"] as const;
+export const COMPOSER_V2_METHODS = ["composer.inspect", "composer.send", "composer.interrupt"] as const;
 export const TERMINAL_METHODS = ["terminal.typeText"] as const;
+
+export interface CodexDesktopConfig {
+  followUpQueueMode: "steer" | "queue" | "unknown";
+  composerEnterBehavior: "enter" | "cmdIfMultiline" | "cmdAlways" | "unknown";
+}
+
+/**
+ * Read Codex desktop composer settings from `~/.codex/config.toml` so
+ * mid-turn GUI sends honor `composerEnterBehavior` and accurately report
+ * whether Codex Desktop steers or queues follow-ups.
+ */
+export async function readCodexDesktopConfig(
+  codexHomeDir = process.env.CODEX_HOME?.trim() || join(homedir(), ".codex"),
+): Promise<CodexDesktopConfig> {
+  const raw = await readFile(join(codexHomeDir, "config.toml"), "utf8").catch(() => "");
+  const followMatch = /^\s*followUpQueueMode\s*=\s*"([^"]+)"/mu.exec(raw);
+  const enterMatch = /^\s*composerEnterBehavior\s*=\s*"([^"]+)"/mu.exec(raw);
+  const follow = followMatch?.[1];
+  const enter = enterMatch?.[1];
+  return {
+    followUpQueueMode: follow === "steer" || follow === "queue" ? follow : "unknown",
+    composerEnterBehavior: enter === "enter" || enter === "cmdIfMultiline" || enter === "cmdAlways" ? enter : "unknown",
+  };
+}
+
+export interface ComputerComposerInspection {
+  ok: boolean;
+  empty?: boolean;
+  draftLength?: number;
+  hasStopButton?: boolean;
+  hasSendButton?: boolean;
+  modalBlocked?: boolean;
+  windowCount?: number;
+  activeWindowTitle?: string;
+  pid?: string;
+  error?: string;
+}
+
+function parseLeaseId(raw: string | undefined): string | null {
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as { leaseId?: unknown; id?: unknown };
+    const candidate = typeof parsed?.leaseId === "string"
+      ? parsed.leaseId
+      : typeof parsed?.id === "string"
+        ? parsed.id
+        : null;
+    return candidate && candidate.trim() ? candidate.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Execute one or more `.leased` composer calls (`composer.inspect`,
+ * `composer.send`, `composer.interrupt`) against Scout Computer.
+ *
+ * When a custom `call` override is injected (unit tests), invokes it directly.
+ * Against the real host agent, acquires a scoped `drive.begin` lease on a held
+ * socket connection (auto-approved when the operator has a persistent
+ * allowance for `com.openai.codex` / `com.anthropic.claudefordesktop`) and
+ * releases it cleanly in `finally`.
+ */
+export async function withLeasedComposerCall<T>(
+  options: {
+    bundleId: string;
+    tiers: "read" | "read,act";
+    task: string;
+    call?: ComputerAgentCall;
+    openAgentConnection?: () => { call: HeldAgentCall; close(): void };
+  },
+  run: (call: ComputerAgentCall) => Promise<T>,
+): Promise<T> {
+  if (options.call && !options.openAgentConnection) {
+    return run(options.call);
+  }
+  const connection = options.openAgentConnection?.() ?? new HeldComputerAgentConnection();
+  let leaseIdToRelease: string | null = null;
+  let outcome: "done" | "failed" | "cancelled" = "failed";
+  try {
+    const begun = await connection.call("drive.begin", {
+      task: options.task,
+      agent: "scout-delivery",
+      mode: "background",
+      targets: options.bundleId,
+      tiers: options.tiers,
+      screen: "live",
+    }, { timeoutMs: 10_000 });
+    const leaseId = begun.ok ? parseLeaseId(begun.result?.lease) : null;
+    const leaseSecret = begun.ok ? begun.result?.leaseSecret : undefined;
+    if (leaseId) {
+      leaseIdToRelease = leaseId;
+    }
+    if (!begun.ok || !leaseId || !leaseSecret) {
+      throw new Error(begun.error ?? `Scout Computer refused drive lease for ${options.bundleId}.`);
+    }
+    if (begun.result?.consent !== "active") {
+      outcome = "cancelled";
+      throw new Error(`Operator consent or allowance is required to drive ${options.bundleId}; nothing was sent.`);
+    }
+    const lease = { leaseId, leaseSecret };
+    const leasedCall: ComputerAgentCall = (method, params = {}, callOpts) =>
+      connection.call(method, { ...params, ...lease }, callOpts);
+    const result = await run(leasedCall);
+    outcome = "done";
+    return result;
+  } finally {
+    if (leaseIdToRelease) {
+      await connection.call("drive.release", {
+        leaseId: leaseIdToRelease,
+        outcome,
+      }, { timeoutMs: 3_000 }).catch(() => undefined);
+    }
+    connection.close();
+  }
+}
+
+export async function inspectComputerAgentComposer(
+  params: { bundleId: string; sessionId?: string },
+  call?: ComputerAgentCall,
+): Promise<ComputerComposerInspection> {
+  const reply = await withLeasedComposerCall({
+    bundleId: params.bundleId,
+    tiers: "read",
+    task: `Inspect composer state in ${params.bundleId}`,
+    call,
+  }, (invoke) => invoke("composer.inspect", {
+    bundleId: params.bundleId,
+    ...(params.sessionId ? { sessionId: params.sessionId } : {}),
+  }, { timeoutMs: 8_000 })).catch((error): { ok: false; error: string; result?: Record<string, string> } => ({
+    ok: false,
+    error: error instanceof Error ? error.message : String(error),
+  }));
+  if (!reply.ok) return { ok: false, error: reply.error ?? "composer.inspect failed" };
+  const result = reply.result ?? {};
+  const draftLength = result.draftLength !== undefined ? Number.parseInt(result.draftLength, 10) : undefined;
+  const windowCount = result.windowCount !== undefined ? Number.parseInt(result.windowCount, 10) : undefined;
+  return {
+    ok: true,
+    empty: result.empty === "true",
+    ...(Number.isFinite(draftLength) ? { draftLength } : {}),
+    hasStopButton: result.hasStopButton === "true",
+    hasSendButton: result.hasSendButton === "true",
+    modalBlocked: result.modalBlocked === "true",
+    ...(Number.isFinite(windowCount) ? { windowCount } : {}),
+    ...(result.activeWindowTitle ? { activeWindowTitle: result.activeWindowTitle } : {}),
+    ...(result.pid ? { pid: result.pid } : {}),
+  };
+}
+
+export async function sendComputerAgentComposer(
+  params: {
+    bundleId: string;
+    sessionId: string;
+    text: string;
+    mode: "submit" | "steer";
+    expectedThreadTitle?: string;
+    enterBehavior?: CodexDesktopConfig["composerEnterBehavior"];
+    followUpQueueMode?: CodexDesktopConfig["followUpQueueMode"];
+  },
+  call?: ComputerAgentCall,
+): Promise<{ ok: boolean; status?: string; detail?: string; nothingSent?: boolean }> {
+  const reply = await withLeasedComposerCall({
+    bundleId: params.bundleId,
+    tiers: "read,act",
+    task: `Send Scout ${params.mode} message to ${params.bundleId}`,
+    call,
+  }, (invoke) => invoke("composer.send", {
+    bundleId: params.bundleId,
+    sessionId: params.sessionId,
+    text: params.text,
+    mode: params.mode,
+    allowBusy: params.mode === "steer" ? "true" : "false",
+    ...(params.expectedThreadTitle ? { expectedThreadTitle: params.expectedThreadTitle } : {}),
+    ...(params.enterBehavior && params.enterBehavior !== "unknown" ? { enterBehavior: params.enterBehavior } : {}),
+    ...(params.followUpQueueMode && params.followUpQueueMode !== "unknown" ? { followUpQueueMode: params.followUpQueueMode } : {}),
+  }, { timeoutMs: 15_000 })).catch((error): { ok: false; error: string; result?: Record<string, string> } => ({
+    ok: false,
+    error: error instanceof Error ? error.message : String(error),
+  }));
+  if (!reply.ok) {
+    const err = reply.error ?? "composer.send failed";
+    const nothingSent = reply.result?.nothingSent === "true"
+      || /nothing was (sent|submitted)|user_draft_present|ambiguous_window|session_blocked|wrong_thread|consent|allowance/iu.test(err);
+    return { ok: false, detail: err, ...(nothingSent ? { nothingSent: true } : {}) };
+  }
+  return {
+    ok: true,
+    status: reply.result?.status ?? "submitted",
+    ...(reply.result?.detail ? { detail: reply.result.detail } : {}),
+  };
+}
+
+export async function interruptComputerAgentComposer(
+  params: {
+    bundleId: string;
+    sessionId: string;
+    harness: string;
+    surface: string;
+    expectedThreadTitle?: string;
+  },
+  call?: ComputerAgentCall,
+): Promise<{ ok: boolean; method?: string; detail?: string }> {
+  const reply = await withLeasedComposerCall({
+    bundleId: params.bundleId,
+    tiers: "read,act",
+    task: `Interrupt active turn in ${params.bundleId}`,
+    call,
+  }, (invoke) => invoke("composer.interrupt", {
+    bundleId: params.bundleId,
+    sessionId: params.sessionId,
+    harness: params.harness,
+    surface: params.surface,
+    ...(params.expectedThreadTitle ? { expectedThreadTitle: params.expectedThreadTitle } : {}),
+  }, { timeoutMs: 10_000 })).catch((error): { ok: false; error: string; result?: Record<string, string> } => ({
+    ok: false,
+    error: error instanceof Error ? error.message : String(error),
+  }));
+  if (!reply.ok) {
+    return { ok: false, detail: reply.error ?? "composer.interrupt failed" };
+  }
+  return {
+    ok: true,
+    method: reply.result?.method,
+    ...(reply.result?.detail ? { detail: reply.result.detail } : {}),
+  };
+}
 
 /**
  * The methods the running agent says it has, from `ping` (which needs no

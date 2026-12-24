@@ -2343,14 +2343,15 @@ export class CodexAppServerClient {
     await this.transport.steerTurn(prompt, this.activeTurn.turnId);
   }
 
-  async interrupt(): Promise<void> {
-    if (this.transport.isParked) return;
+  async interrupt(): Promise<boolean> {
+    if (this.transport.isParked) return false;
     await this.transport.ensureOnline();
     if (!this.transport.currentThreadId || !this.activeTurn?.turnId) {
-      return;
+      return false;
     }
 
     await this.transport.interruptTurn(this.activeTurn.turnId);
+    return true;
   }
 
   async shutdown(options: CodexAppServerShutdownOptions = {}): Promise<void> {
@@ -2808,15 +2809,15 @@ export async function steerCodexAppServerLocalAgent(options: CodexAppServerSteer
   await session.steer(options.prompt);
 }
 
-export async function interruptCodexAppServerLocalAgent(options: CodexAppServerInterruptOptions): Promise<void> {
+export async function interruptCodexAppServerLocalAgent(options: CodexAppServerInterruptOptions): Promise<boolean> {
   const key = codexAppServerSessionKey(options);
   const session = codexAppServerClients.get(key);
   if (!session) {
-    return;
+    return false;
   }
 
   session.update(options);
-  await session.interrupt();
+  return session.interrupt();
 }
 
 export function isCodexAppServerLocalAgentAlive(options: CodexAppServerSessionOptions): boolean {

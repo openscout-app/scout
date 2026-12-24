@@ -184,9 +184,13 @@ describe("mesh route matrix", () => {
     }
     expect(counts.get("public")).toBe(4);
     expect(counts.get("observe")).toBe(4); // nodes, node-state, snapshot and invocation-stream
-    expect(counts.get("control")).toBe(34);
+    expect(counts.get("control")).toBe(35);
     expect(counts.get("guest")).toBe(9); // discovery, asks, and five mailbox routes
     expect(counts.get("scoped")).toBe(1);
-    expect(counts.get("local")).toBe(Object.keys(meshRouteMatrixEntries()).length - 52);
+    expect(counts.get("local")).toBe(Object.keys(meshRouteMatrixEntries()).length - 53);
+    expect(meshRouteTierFor("GET", "/v1/sessions/s1/control")).toBe("local");
+    expect(meshRouteTierFor("POST", "/v1/sessions/s1/control")).toBe("local");
+    expect(meshRouteTierFor("POST", "/v1/sessions/s1/control/hook-claim")).toBe("local");
+    expect(meshRouteTierFor("POST", "/v1/mesh/sessions/s1/control")).toBe("control");
   });
 });

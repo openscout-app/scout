@@ -148,6 +148,7 @@ const MESH_ROUTE_MATRIX: Record<string, MeshRouteTier> = {
   // New-session twin: a peer asks this node to start a cardless session in a
   // project that exists here. Same trust as forwarding an invocation.
   "POST /v1/mesh/sessions/start": "control",
+  "POST /v1/mesh/sessions/:id/control": "control",
   "POST /v1/mesh/sessions/:id/interrupt": "control",
   "POST /v1/mesh/sessions/:id/steer": "control",
   "POST /v1/mesh/web-request": "control",
@@ -486,6 +487,9 @@ const MESH_ROUTE_MATRIX: Record<string, MeshRouteTier> = {
   "POST /v1/flights": "local",
   "POST /v1/flights/:id/cancel": "local",
   "POST /v1/flights/:id/steer": "local",
+  "GET /v1/sessions/:id/control": "local",
+  "POST /v1/sessions/:id/control": "local",
+  "POST /v1/sessions/:id/control/hook-claim": "local",
   "POST /v1/sessions/:id/interrupt": "local",
   "POST /v1/sessions/:id/steer": "local",
   "POST /v1/inbox/ack": "local",

@@ -15,7 +15,7 @@ export function resolveSessionDeliveryLadder(
 }
 
 export function inPlaceReceipt(place: { via: InPlaceVia; location: string }) {
-  const surface: SessionSurfaceKind = place.via === "t3" || place.via === "claude-channel"
+  const surface: SessionSurfaceKind = place.via === "t3" || place.via === "claude-channel" || place.via === "codex-daemon"
     ? "protocol"
     : place.via === "scout-app" || (place.via === "scout-computer" && !place.location.startsWith("terminal "))
       ? "gui" : "terminal";

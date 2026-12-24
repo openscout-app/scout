@@ -671,4 +671,63 @@ describe("a delivery picked up after the runtime restarted", () => {
     expect(refused.message).toContain("may have reached the composer");
     expect(interrupted.typed).toEqual([]);
   });
+
+  test("Phase 0: Codex previously observed live requires two not_live readings before handing off", async () => {
+    const app = { via: "scout-computer", location: "the ChatGPT app’s Codex" } as const;
+    const recovered = harness({
+      probes: [
+        { live: true, ...app, activity: "busy" },
+        { live: false, code: "not_live", held: false },
+        { live: true, ...app, activity: "idle" },
+      ],
+      deliveries: [{ ok: true, ...app }],
+      replies: [{ state: "answered", text: "delivered after blip" }],
+      input: { harness: "codex" },
+    });
+    expect((await recovered.run())?.output).toBe("delivered after blip");
+    expect(recovered.typed).toHaveLength(1);
+
+    const reallyClosed = harness({
+      probes: [
+        { live: true, ...app, activity: "busy" },
+        { live: false, code: "not_live", held: false },
+        { live: false, code: "not_live", held: false },
+      ],
+      input: { harness: "codex" },
+    });
+    expect(await reallyClosed.run()).toBeNull();
+    expect(reallyClosed.probeCount()).toBe(3);
+  });
+
+  test("Phase 0: Codex nothingSent handoff emits diagnostic progress preserving the failure detail", async () => {
+    const app = { via: "scout-computer", location: "the ChatGPT app’s Codex" } as const;
+    const session = harness({
+      probes: [{ live: true, ...app, activity: "idle" }],
+      deliveries: [{ ok: false, code: "in_place_failed", ...app, detail: "Accessibility permission denied", nothingSent: true }],
+      input: { harness: "codex" },
+    });
+    expect(await session.run()).toBeNull();
+    expect(session.progress.some((line) => line.includes("in_place_failed") && line.includes("Accessibility permission denied"))).toBe(true);
+  });
+
+  test("Phase 1: mid-turn steer delivers immediately while busy, skips transcript reader, and requires explicit scout reply", async () => {
+    const daemon = { via: "codex-daemon", location: "Codex managed daemon" } as const;
+    const session = harness({
+      probes: [{ live: true, ...daemon, activity: "busy" }],
+      deliveries: [{ ok: true, ...daemon }],
+      replies: [{ state: "answered", text: "UNRELATED TURN OUTPUT MUST NOT LEAK" }],
+      explicit: [null, "explicit correlated reply"],
+      input: {
+        harness: "codex",
+        mode: "steer",
+        prompt: "plain prompt",
+        explicitReplyPrompt: "explicit reply prompt with ref",
+      },
+    });
+    const res = await session.run();
+    expect(res?.output).toBe("explicit correlated reply");
+    expect(res?.delivery).toMatchObject({ via: "codex-daemon", replySource: "scout_reply", heldMs: 0 });
+    expect(session.typed).toEqual(["explicit reply prompt with ref"]);
+    expect(session.readFrom).toEqual([]);
+  });
 });

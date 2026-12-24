@@ -5,7 +5,7 @@ import {
   CODEX_APP_LOCATION, codexActivity, codexThreadHeldByChatGPTApp,
   findCodexTranscript, probeSessionInputHosts, type InPlaceActivity, type InPlaceReadDeps,
 } from "./deliver.js";
-import { COMPOSER_METHODS, computerAgentCan } from "./computer-agent-composer.js";
+import { COMPOSER_METHODS, COMPOSER_SEND_METHODS, computerAgentCan, computerAgentMethods } from "./computer-agent-composer.js";
 import { CLAUDE_APP_LOCATION } from "./claude-desktop.js";
 import type { ComputerAgentCall } from "../computer-use/index.js";
 
@@ -123,8 +123,10 @@ export async function inspectSessionInputRoute(
       : null;
     if (desktop?.activity === "waiting") return answerGate("harness", desktop.location);
 
-    const desktopReachable = desktop !== null && await computerAgentCan(COMPOSER_METHODS, deps.computerAgentCall);
-    const alternatives: SessionInputAlternative[] = desktopReachable ? ["gui_app", "draft"] : desktop ? ["draft"] : [];
+    const desktopMethods = desktop !== null ? await computerAgentMethods(deps.computerAgentCall) : null;
+    const desktopReachable = desktopMethods !== null && COMPOSER_METHODS.every((m) => desktopMethods.has(m));
+    const desktopCanSteer = desktopMethods !== null && COMPOSER_SEND_METHODS.every((m) => desktopMethods.has(m));
+    const alternatives: SessionInputAlternative[] = (desktopReachable || desktopCanSteer) ? ["gui_app", "draft"] : desktop ? ["draft"] : [];
     const host = places.ok ? places.host : null;
     const channel = places.ok ? places.channel : null;
     // A T3 Code thread takes a message as its next turn: no composer, and a busy turn queues it.
@@ -158,10 +160,11 @@ export async function inspectSessionInputRoute(
         });
     }
     if (desktop) {
-      return route({ kind: "gui_app", via: desktopReachable ? "scout-computer" : "codex-app" }, desktopReachable ? "Reply in Codex" : "Draft in Codex",
-        desktopReachable ? "The desktop app holds this thread. Scout Computer can check the composer before sending."
+      const reachable = desktopCanSteer || desktopReachable;
+      return route({ kind: "gui_app", via: reachable ? "scout-computer" : "codex-app" }, reachable ? "Reply in Codex" : "Draft in Codex",
+        reachable ? "The desktop app holds this thread. Scout Computer can check the composer before sending."
           : "The desktop app holds this thread, but guarded submission is unavailable.", {
-          location: desktop.location, activity: desktop.activity, alternatives: ["draft"],
+          location: desktop.location, activity: desktop.activity, canSteerWhileBusy: desktopCanSteer, alternatives: ["draft"],
         });
     }
     if (places.ok && places.held) return handoff("The session is running, but no verified input surface is reachable.", true);

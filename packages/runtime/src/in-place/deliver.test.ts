@@ -155,6 +155,7 @@ function noHosts(overrides: Partial<DeliverInPlaceDeps> = {}): DeliverInPlaceDep
     ttyForPid: async () => null,
     typeIntoTty: never,
     codexHeldByApp: async () => false,
+    inspectLoadedCodexThread: async () => null,
     askClaudeChannel: async () => ({ ok: false, code: "channel_unavailable", message: "no channel" }),
     computerAgentCall: computerAgent(),
     order: ["herdr", "orca", "rex", "tmux", "terminal"],
@@ -850,5 +851,107 @@ describe("a Claude session the desktop app runs", () => {
       findClaudeRecord: async () => claudeRecord({ entrypoint: "cli", hostSessionId: DESKTOP }),
       computerAgentCall: computerAgent(undefined, DESKTOP_METHODS),
     }))).toEqual({ live: false, code: "not_live", held: true });
+  });
+});
+
+test("Phase 0: probeInPlace returns session_runtime_unobserved when Codex app lock probe throws", async () => {
+  expect(await probeInPlace({ sessionId: SESSION, harness: "codex" }, noHosts({
+    codexHeldByApp: async () => { throw new Error("lsof timed out"); },
+  }))).toEqual({ live: false, code: "session_runtime_unobserved" });
+});
+
+describe("Phase 1: Codex managed daemon and mid-turn desktop steering", () => {
+  test("probeInPlace and deliverInPlace route Codex managed daemon threads before desktop GUI", async () => {
+    const steered: Array<{ threadId: string; turnId: string; text: string }> = [];
+    const probe = await probeInPlace({ sessionId: SESSION, harness: "codex", requireExactHarness: true }, noHosts({
+      inspectLoadedCodexThread: async () => ({ state: "active", turnId: "turn-9" }),
+    }));
+    expect(probe).toEqual({
+      live: true,
+      via: "codex-daemon",
+      location: "Codex managed daemon",
+      activity: "busy",
+    });
+
+    const delivered = await deliverInPlace({
+      sessionId: SESSION,
+      harness: "codex",
+      body: "Focus on unit tests",
+      mode: "steer",
+      requireExactHarness: true,
+    }, noHosts({
+      inspectLoadedCodexThread: async () => ({ state: "active", turnId: "turn-9" }),
+      steerLoadedCodexThread: async (threadId, turnId, text) => {
+        steered.push({ threadId, turnId, text });
+        return { status: "accepted", outcome: "steered", turnId };
+      },
+    }));
+    expect(delivered).toEqual({ ok: true, via: "codex-daemon", location: "Codex managed daemon" });
+    expect(steered).toEqual([{ threadId: SESSION, turnId: "turn-9", text: "Focus on unit tests" }]);
+  });
+
+  test("Codex desktop mid-turn steer uses composer.inspect + composer.send and refuses drafts/modals/multi-window", async () => {
+    const folder = await mkdtemp(join(tmpdir(), "codex-midturn-"));
+    try {
+      const transcript = join(folder, "rollout.jsonl");
+      await writeFile(transcript, "");
+      const calls: string[] = [];
+      let inspectState: Record<string, string> = { empty: "false", draftLength: "12", windowCount: "1" };
+      const call: ComputerAgentCall = async (method, params) => {
+        calls.push(method);
+        if (method === "ping") return { ok: true, result: { methods: "ping,composer.inspect,composer.send" } };
+        if (method === "composer.inspect") return { ok: true, result: inspectState };
+        if (method === "composer.send") {
+          expect(params).toMatchObject({ bundleId: "com.openai.codex", sessionId: SESSION, mode: "steer", allowBusy: "true" });
+          await appendFile(transcript, JSON.stringify({ payload: { type: "user_message", message: params?.text ?? "" } }) + "\n");
+          return { ok: true, result: { status: "submitted" } };
+        }
+        return { ok: false, error: "unexpected" };
+      };
+      const base = noHosts({
+        codexHeldByApp: async () => true,
+        codexActivity: async () => "busy",
+        findCodexTranscript: async () => transcript,
+        computerAgentCall: call,
+      });
+
+      // Half-typed user draft -> refused with busy (nothing sent).
+      expect(await deliverInPlace({ sessionId: SESSION, harness: "codex", body: "steer now", mode: "steer" }, base))
+        .toMatchObject({ ok: false, code: "busy", detail: expect.stringContaining("user_draft_present") });
+
+      // Permission/question modal -> session_blocked.
+      inspectState = { empty: "true", modalBlocked: "true", windowCount: "1" };
+      expect(await deliverInPlace({ sessionId: SESSION, harness: "codex", body: "steer now", mode: "steer" }, base))
+        .toMatchObject({ ok: false, code: "session_blocked" });
+
+      // Multiple windows -> ambiguous_window nothingSent.
+      inspectState = { empty: "true", modalBlocked: "false", windowCount: "2" };
+      expect(await deliverInPlace({ sessionId: SESSION, harness: "codex", body: "steer now", mode: "steer" }, base))
+        .toMatchObject({ ok: false, code: "in_place_failed", nothingSent: true, detail: expect.stringContaining("ambiguous_window") });
+
+      // Clean empty composer during busy turn -> submits and confirms in rollout.
+      inspectState = { empty: "true", modalBlocked: "false", windowCount: "1" };
+      expect(await deliverInPlace({ sessionId: SESSION, harness: "codex", body: "steer now", mode: "steer" }, base))
+        .toEqual({ ok: true, via: "scout-computer", location: "the Codex desktop app" });
+      expect(calls.filter((m) => m === "composer.send")).toHaveLength(1);
+
+      // Protocol-only authority (`allowGuiFallback: false`) refuses desktop GUI before touching Scout Computer.
+      const beforeDeniedCalls = calls.length;
+      expect(await deliverInPlace({
+        sessionId: SESSION,
+        harness: "codex",
+        body: "remote queue",
+        mode: "submit",
+        allowGuiFallback: false,
+      }, base)).toMatchObject({
+        ok: false,
+        code: "in_place_failed",
+        nothingSent: true,
+        detail: expect.stringContaining("ui_policy_denied"),
+      });
+      expect(calls.length).toBe(beforeDeniedCalls);
+    } finally {
+      await rm(folder, { recursive: true, force: true });
+    }
   });
 });
