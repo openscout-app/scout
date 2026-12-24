@@ -30,6 +30,8 @@ import {
   readBrokerReplySnapshot,
   getLocalAgentConfig,
   invokeLocalAgentEndpoint,
+  ensureLocalSessionEndpointOnline,
+  isLocalAgentEndpointAlive,
   listArchivedLocalAgentIds,
   loadRegisteredLocalAgentBindings,
   normalizeClaudeRuntimeLaunchArgs,
@@ -209,6 +211,7 @@ const rl = readline.createInterface({
 });
 
 let activeThreadId = "thread-unknown";
+let resumedSandbox;
 
 for await (const line of rl) {
   const trimmed = line.trim();
@@ -224,6 +227,7 @@ for await (const line of rl) {
   }
 
   if (method === "thread/resume") {
+    resumedSandbox = params.sandbox;
     activeThreadId = String(params.threadId ?? "thread-unknown");
     const thread = { id: activeThreadId, path: \`/tmp/\${activeThreadId}.jsonl\` };
     console.log(JSON.stringify({ id, result: { thread } }));
@@ -234,6 +238,7 @@ for await (const line of rl) {
   if (method === "turn/start") {
     const contextPath = process.env.OPENSCOUT_REPLY_CONTEXT_FILE ?? "";
     const observed = {
+      resumedSandbox, pid: process.pid,
       contextPath,
       exists: contextPath ? existsSync(contextPath) : false,
       context: contextPath && existsSync(contextPath) ? JSON.parse(readFileSync(contextPath, "utf8")) : null,
@@ -1196,6 +1201,57 @@ describe("local agent prompts", () => {
     expect(prompt).not.toContain("OpenScout invocation for");
     expect(prompt).not.toContain("Requester:");
     expect(prompt).not.toContain("Action:");
+  });
+
+  test("registered Codex replies resume and reuse the qualified worker even when its display alias differs", async () => {
+    const root = mkdtempSync(join(tmpdir(), "registered-codex-reply-"));
+    process.env.OPENSCOUT_NODE_QUALIFIER = "test-node";
+    tempPaths.add(root);
+    const support = join(root, "support");
+    mkdirSync(support);
+    process.env.OPENSCOUT_SUPPORT_DIRECTORY = support;
+    const fixture = writeReplyContextAwareCodexExecutable(root);
+    process.env.OPENSCOUT_CODEX_BIN = fixture.executablePath;
+    const agentId = "writer.test-node", sessionId = "relay-writer-test-node-codex", threadId = "thread-reply-context-1";
+    const runtime = { cwd: root, harness: "codex", transport: "codex_app_server", sessionId,
+      permissionProfile: "workspace_write", wakePolicy: "on_demand" };
+    writeFileSync(join(support, "relay-agents.json"), JSON.stringify({ version: 1, agents: {
+      [agentId]: { agentId, definitionId: "writer", projectName: "example", projectRoot: root,
+        defaultHarness: "codex", runtime, harnessProfiles: { codex: runtime } },
+    } }));
+    const endpoint: AgentEndpoint = {
+      id: "endpoint.writer", nodeId: "test-node", agentId, sessionId, state: "idle", harness: "codex",
+      transport: "codex_app_server", cwd: root, projectRoot: root,
+      metadata: { source: "relay-agent-registry", agentName: "writer", runtimeInstanceId: sessionId,
+        threadId, externalSessionId: threadId, permissionProfile: "workspace_write", sandbox: "workspace-write" },
+    };
+    const stop = async () => {
+      for (const agentName of [agentId, "writer"]) {
+        await shutdownCodexAppServerAgent({ ...buildCodexEndpointSessionOptions(endpoint), agentName });
+      }
+    };
+    try {
+      const first = await ensureLocalSessionEndpointOnline(endpoint);
+      const pid = (first.metadata?.codexAppServer as { pid: number }).pid;
+      expect(pid).toBeGreaterThan(0);
+      expect(isLocalAgentEndpointAlive(endpoint)).toBe(true);
+      const other = { ...endpoint, metadata: { ...endpoint.metadata, threadId: "other" } };
+      expect(isLocalAgentEndpointAlive(other)).toBe(false);
+      await expect(ensureLocalSessionEndpointOnline(other)).rejects.toThrow("session_identity_mismatch");
+      const result = await invokeLocalAgentEndpoint(endpoint, {
+        id: "inv-qualified", origin: { source: "unknown" }, requesterId: "sender", requesterNodeId: "test-node", targetAgentId: agentId,
+        action: "consult", task: "check", conversationId: "dm.sender.writer", messageId: "msg-check",
+        ensureAwake: true, stream: false, createdAt: 1, timeoutMs: 5000,
+        execution: { harness: "codex", targetSessionId: threadId, session: "existing" },
+      });
+      expect(result.externalSessionId).toBe(threadId);
+      expect(result.output).toBe("Reply context observed");
+      expect(JSON.parse(readFileSync(fixture.observedContextPath, "utf8"))).toMatchObject({ pid, resumedSandbox: "workspace-write" });
+      expect((await ensureLocalSessionEndpointOnline(endpoint)).metadata?.codexAppServer).toMatchObject({ pid });
+      await stop();
+      expect(isLocalAgentEndpointAlive(endpoint)).toBe(false);
+      expect((await ensureLocalSessionEndpointOnline(endpoint)).externalSessionId).toBe(threadId);
+    } finally { await stop(); }
   });
 
   test("Codex broker invocation writes reply context outside the app-server driver", async () => {
