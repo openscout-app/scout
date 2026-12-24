@@ -46,7 +46,7 @@ import {
   type SpineCollection,
   type SpineRecordObject,
 } from "./spine/types.js";
-import type { ActivityItem, SQLiteControlPlaneStore } from "./sqlite-store.js";
+import { type ActivityItem, SQLiteControlPlaneStore, spineWorkRecord, workMigrationPhase, SPINE_WORK_COUNT } from "./sqlite-store.js";
 
 const ACTIVE_FLIGHT_STATES = ["queued", "waking", "running", "waiting"] as const;
 const ACTIVE_WORK_ITEM_STATES = ["open", "working", "waiting", "review"] as const;
@@ -216,6 +216,7 @@ export class SpineBrokerStore {
   private durableWriteEpoch = 0;
   private durableCounts: {
     value: SpineBrokerDurableCounts;
+    spineWork: boolean;
     seq: number;
     epoch: number;
     /** Last full `COUNT(*)` pass. */
@@ -227,6 +228,7 @@ export class SpineBrokerStore {
 
   constructor(private readonly options: SpineBrokerStoreOptions) {
     this.options.aux?.enableAuxMode();
+    this.options.aux?.bindWorkAuthority(options.kernel.reader);
     this.mirror = options.kernel.createShadowMirror();
   }
 
@@ -346,13 +348,12 @@ export class SpineBrokerStore {
       }
     }
 
-    if (this.options.aux) {
-      const aux = this.options.aux;
+    if (this.options.aux || this.kernel.reader.readInternal(workMigrationPhase) === "spine_authoritative") {
       const hydrateCollaborationState = (kind: CollaborationRecord["kind"], state: string): void => {
         let afterUpdatedAt: number | undefined;
         let afterId: string | undefined;
         while (true) {
-          const page = aux.listCollaborationRecords({
+          const page = this.listCollaborationRecords({
             kind,
             state,
             orderByUpdatedAt: true,
@@ -377,7 +378,7 @@ export class SpineBrokerStore {
       for (const state of ACTIVE_QUESTION_STATES) {
         hydrateCollaborationState("question", state);
       }
-      for (const record of aux.listCollaborationRecords({ limit: MAX_HYDRATED_RECENT_COLLABORATION_RECORDS })) {
+      for (const record of this.listCollaborationRecords({ limit: MAX_HYDRATED_RECENT_COLLABORATION_RECORDS })) {
         if (record.id && !snapshot.collaborationRecords[record.id]) {
           snapshot.collaborationRecords[record.id] = record;
         }
@@ -394,7 +395,7 @@ export class SpineBrokerStore {
         pendingParentIds.clear();
         for (const parentId of nextBatch) {
           if (snapshot.collaborationRecords[parentId]) continue;
-          const parent = aux.getCollaborationRecord(parentId);
+          const parent = this.getCollaborationRecord(parentId);
           if (!parent?.id) continue;
           snapshot.collaborationRecords[parent.id] = parent;
           if (parent.parentId && !snapshot.collaborationRecords[parent.parentId]) {
@@ -418,21 +419,23 @@ export class SpineBrokerStore {
     const seq = this.options.kernel.reader.head().seq;
     const now = Date.now();
     const cached = this.durableCounts;
-    if (cached && cached.seq === seq && cached.epoch === this.durableWriteEpoch
+    const spineWork = this.kernel.reader.readInternal(workMigrationPhase) === "spine_authoritative";
+    if (cached && cached.spineWork === spineWork && cached.seq === seq && cached.epoch === this.durableWriteEpoch
       && now - cached.countedAt < DURABLE_COUNTS_MAX_AGE_MS) {
       cached.checkedAt = now;
       return { ...cached.value };
     }
     const epoch = this.durableWriteEpoch;
     const spineCounts = this.options.kernel.reader.countCoreCollections();
-    const collaborationRecords = this.options.aux?.countCollaborationRecords() ?? 0;
+    const collaborationRecords = (this.options.aux?.countCollaborationRecords(spineWork) ?? 0)
+      + (spineWork ? this.kernel.reader.readInternal(db => db.query<{ n: number }>(SPINE_WORK_COUNT).get()!.n) : 0);
     const value: SpineBrokerDurableCounts = {
       conversations: spineCounts.conversations,
       messages: spineCounts.messages,
       flights: spineCounts.flights,
       collaborationRecords,
     };
-    this.durableCounts = { value, seq, epoch, countedAt: now, checkedAt: now };
+    this.durableCounts = { value, seq, epoch, spineWork, countedAt: now, checkedAt: now };
     return { ...value };
   }
 
@@ -492,6 +495,11 @@ export class SpineBrokerStore {
       }
     }
 
+    // Reject mixed batches before their Spine half commits.
+    if (auxEntries.some(entry => (entry.kind === "collaboration.record" && entry.record.kind === "work_item")
+      || (entry.kind === "collaboration.event.record" && entry.event.recordKind === "work_item"))) {
+      this.aux?.assertAuxWorkWritable();
+    }
     if (spineEntries.length > 0) {
       this.mirror.mirrorEntries(spineEntries);
     }
@@ -1158,26 +1166,43 @@ export class SpineBrokerStore {
     return items.slice(0, limit);
   }
 
-  // ── Direct Aux SQLite Reads ───────────────────────────────────────────────
+  // Questions stay in aux. Work reads follow the canonical migration phase.
 
   getCollaborationRecord(recordId: string): CollaborationRecord | undefined {
-    return this.options.aux?.getCollaborationRecord(recordId);
+    return this.kernel.reader.readInternal(db => {
+      const aux = this.aux?.getCollaborationRecord(recordId);
+      if (workMigrationPhase(db) !== "spine_authoritative") return aux;
+      return spineWorkRecord(db, recordId) ?? (aux?.kind === "question" ? aux : undefined);
+    });
   }
 
   listCollaborationRecords(
     options?: Parameters<SQLiteControlPlaneStore["listCollaborationRecords"]>[0],
   ): CollaborationRecord[] {
-    return this.options.aux?.listCollaborationRecords(options) ?? [];
+    return this.kernel.reader.readInternal(db => workMigrationPhase(db) === "spine_authoritative"
+      ? SQLiteControlPlaneStore.readCollaborationRecordsPage(this.aux?.readerDb, options, db)
+      : this.aux?.listCollaborationRecords(options) ?? []);
   }
 
   listCollaborationEvents(
     options?: Parameters<SQLiteControlPlaneStore["listCollaborationEvents"]>[0],
   ): CollaborationEvent[] {
-    return this.options.aux?.listCollaborationEvents(options) ?? [];
+    return this.kernel.reader.readInternal(db => workMigrationPhase(db) === "spine_authoritative"
+      ? SQLiteControlPlaneStore.readCollaborationEventsPage(this.aux?.readerDb, options, db)
+      : this.aux?.listCollaborationEvents(options) ?? []);
   }
 
   latestCollaborationEvents(recordIds: Iterable<string>): Map<string, CollaborationEvent> {
-    return this.options.aux?.latestCollaborationEvents([...recordIds]) ?? new Map();
+    return this.kernel.reader.readInternal(db => {
+      if (workMigrationPhase(db) !== "spine_authoritative") return this.aux?.latestCollaborationEvents([...recordIds]) ?? new Map();
+      const latest = new Map<string, CollaborationEvent>();
+      for (const recordId of new Set(recordIds)) {
+        if (!recordId) continue;
+        const [event] = SQLiteControlPlaneStore.readCollaborationEventsPage(this.aux?.readerDb, { recordId, limit: 1 }, db);
+        if (event) latest.set(recordId, event);
+      }
+      return latest;
+    });
   }
 
   listDeliveryAttempts(deliveryId: string): DeliveryAttempt[] {

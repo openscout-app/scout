@@ -1,3 +1,5 @@
+import type { SpineReaderPool } from "./spine/reader.js";
+import { decodeWorkEvent, decodeWorkRead, readWorkRow } from "./spine/work-codec.js";
 import { projectFlightRecord } from "@openscout/protocol";
 import { canonicalMessageRecord } from "./message-record-canonical.js";
 import type { BrokerInvocationDispatchJob } from "./broker-dispatch-job.js";
@@ -1281,7 +1283,7 @@ export interface CollaborationRecordRow {
   updated_at: number;
 }
 
-interface CollaborationEventRow {
+export interface CollaborationEventRow {
   id: string;
   record_id: string;
   record_kind: string;
@@ -1522,7 +1524,7 @@ function deliveryAttemptFromRow(row: DeliveryAttemptProjectionRow): DeliveryAtte
   }) as DeliveryAttempt;
 }
 
-function collaborationEventFromRow(row: CollaborationEventRow): CollaborationEvent {
+export function collaborationEventFromRow(row: CollaborationEventRow): CollaborationEvent {
   return canonicalRecord("collaborationEvent", {
     id: row.id,
     recordId: row.record_id,
@@ -1591,6 +1593,56 @@ export function buildCollaborationRecord(row: CollaborationRecordRow): Collabora
 
 class ControlEventSerializationError extends Error {}
 
+export const PRUNE_THREAD_EVENTS_SQL = `DELETE FROM thread_events
+       WHERE id IN (
+         SELECT t.id
+         FROM thread_events t INDEXED BY idx_thread_events_ts
+         WHERE t.ts < ?1
+           AND t.seq < (
+             SELECT MAX(t2.seq)
+             FROM thread_events t2
+             WHERE t2.conversation_id = t.conversation_id
+           )
+         ORDER BY t.ts ASC
+         LIMIT ?2
+       )`;
+
+/** Only absence is legacy. An unreadable migration state must fail closed. */
+export function workMigrationPhase(db: ControlPlaneSqliteDatabase): string | null {
+  try {
+    return db.query<{ phase: string }>("SELECT phase FROM work_migration WHERE singleton = 1").get()?.phase ?? null;
+  } catch (error) {
+    if (/no such table: (?:main\.)?work_migration\b/i.test(String(error))) return null;
+    throw error;
+  }
+}
+
+export function spineWorkRecord(db: ControlPlaneSqliteDatabase, id: string) {
+  const work = readWorkRow(db, id);
+  return work ? decodeWorkRead(work).record : undefined;
+}
+
+export const SPINE_WORK_COUNT = "SELECT work_count AS n FROM store_meta WHERE singleton = 1";
+// Separate seeks: a single OR can make SQLite walk an entire partial index.
+export const OPEN_WORK_REFERENCE = ["createdById", "ownerId", "nextMoveOwnerId", "requestedById", "waitingOn.targetId"]
+  .map(field => `SELECT 1 FROM work WHERE status NOT IN ('done','cancelled')
+    AND json_extract(data_json,'$.${field}') = ?1`
+    + (field === "waitingOn.targetId" ? " AND json_extract(data_json,'$.waitingOn.kind') = 'actor'" : ""))
+  .join(" UNION ALL ") + " LIMIT 1";
+
+export function spineWorkReferencesActor(reader: SpineReaderPool, id: string): boolean {
+  return reader.readInternal(db => workMigrationPhase(db) === "spine_authoritative"
+    && Boolean(db.query(OPEN_WORK_REFERENCE).get(id)));
+}
+
+type WorkWritePurpose = "reverse-mirror" | "rollback";
+
+function mergePage<T extends { id: string }>(rows: T[], time: (row: T) => number, ascending: boolean, limit: number): T[] {
+  const direction = ascending ? 1 : -1;
+  rows.sort((a, b) => direction * (time(a) - time(b) || Buffer.compare(Buffer.from(a.id), Buffer.from(b.id))));
+  return limit < 0 ? rows : rows.slice(0, limit);
+}
+
 export class SQLiteControlPlaneStore {
   private readonly db: ControlPlaneSqliteDatabase;
   private readDb: ControlPlaneSqliteDatabase;
@@ -1603,11 +1655,29 @@ export class SQLiteControlPlaneStore {
   private closed = false;
   private lastQuotaHistoryPruneAt = 0;
 
+  private workReader?: SpineReaderPool;
+
+  bindWorkAuthority(reader: SpineReaderPool): void {
+    this.workReader = reader;
+  }
+
+  assertAuxWorkWritable(purpose?: WorkWritePurpose): void {
+    if (purpose === "reverse-mirror" || purpose === "rollback") return;
+    if (this.workReader?.readInternal(workMigrationPhase) === "spine_authoritative") {
+      throw new Error("Spine is authoritative for work; use work.commit instead of writing aux.");
+    }
+  }
+
   constructor(dbPath: string, options?: { auxOnly?: boolean }) {
     mkdirSync(dirname(dbPath), { recursive: true });
     this.db = openControlPlaneSqliteDatabase(dbPath, { create: true });
     configureControlPlaneDatabase(this.db);
     migrateControlPlaneDatabaseSchema(this.db);
+    this.db.exec(`CREATE INDEX IF NOT EXISTS idx_thread_events_ts ON thread_events(ts);
+      CREATE INDEX IF NOT EXISTS idx_question_event_recent ON collaboration_events(created_at DESC, id DESC)
+        WHERE record_kind = 'question';
+      CREATE INDEX IF NOT EXISTS idx_question_event_history ON collaboration_events(record_id, created_at DESC, id DESC)
+        WHERE record_kind = 'question';`);
     if (options?.auxOnly) {
       this.db.exec("PRAGMA foreign_keys = OFF;");
     }
@@ -3325,7 +3395,7 @@ export class SQLiteControlPlaneStore {
       "SELECT count(*) AS n FROM collaboration_records WHERE created_by_id = ?1 OR owner_id = ?1 OR next_move_owner_id = ?1",
       "SELECT count(*) AS n FROM collaboration_events WHERE actor_id = ?1",
     ];
-    let total = 0;
+    let total = this.workReader && spineWorkReferencesActor(this.workReader, actorId) ? 1 : 0;
     for (const sql of queries) {
       const row = this.db.query(sql).get(actorId) as { n: number } | null;
       total += row?.n ?? 0;
@@ -4512,7 +4582,8 @@ export class SQLiteControlPlaneStore {
     return rows.map((row) => durableActionFromRow(row));
   }
 
-  recordCollaborationRecord(record: CollaborationRecord): ThreadEventEnvelope[] {
+  recordCollaborationRecord(record: CollaborationRecord, purpose?: WorkWritePurpose): ThreadEventEnvelope[] {
+    if (record.kind === "work_item") this.assertAuxWorkWritable(purpose);
     const detail: Record<string, unknown> = {
       metadata: record.metadata,
     };
@@ -4579,7 +4650,8 @@ export class SQLiteControlPlaneStore {
     return this.recordThreadCollaborationEvent(record);
   }
 
-  recordCollaborationEvent(event: CollaborationEvent): ThreadEventEnvelope[] {
+  recordCollaborationEvent(event: CollaborationEvent, purpose?: WorkWritePurpose): ThreadEventEnvelope[] {
+    if (event.recordKind === "work_item") this.assertAuxWorkWritable(purpose);
     this.db.query(
       `INSERT OR REPLACE INTO collaboration_events (
         id, record_id, record_kind, kind, actor_id, summary, metadata_json, created_at
@@ -4677,6 +4749,14 @@ export class SQLiteControlPlaneStore {
     ownerId?: string;
     nextMoveOwnerId?: string;
   } = {}): CollaborationRecord[] {
+    return SQLiteControlPlaneStore.readCollaborationRecordsPage(this.readDb, options);
+  }
+
+  static readCollaborationRecordsPage(
+    aux: ControlPlaneSqliteDatabase | undefined,
+    options: Parameters<SQLiteControlPlaneStore["listCollaborationRecords"]>[0] = {},
+    spine?: ControlPlaneSqliteDatabase,
+  ): CollaborationRecord[] {
     const isValidTs = (value: unknown): value is number => (
       typeof value === "number" && Number.isSafeInteger(value)
     );
@@ -4716,7 +4796,7 @@ export class SQLiteControlPlaneStore {
     }
     if (options.afterCreatedAt != null) {
       values.push(options.afterCreatedAt, options.afterId!);
-      filters.push(`(created_at > ?${values.length - 1} OR (created_at = ?${values.length - 1} AND id > ?${values.length}))`);
+      filters.push(`(created_at, id) > (?${values.length - 1}, ?${values.length})`);
     }
     if (options.afterUpdatedAt != null && (options.updatedAfter == null || options.afterUpdatedAt >= options.updatedAfter)) {
       values.push(options.afterUpdatedAt, options.afterId!);
@@ -4748,21 +4828,31 @@ export class SQLiteControlPlaneStore {
       ? "ORDER BY created_at ASC, id ASC"
       : options.orderByUpdatedAt
         ? "ORDER BY updated_at ASC, id ASC"
-        : "ORDER BY updated_at DESC";
-    const sql = [
-      "SELECT * FROM collaboration_records",
-      filters.length ? `WHERE ${filters.join(" AND ")}` : "",
-      orderBy,
-      `LIMIT ?${values.length + 1}`,
-    ].filter(Boolean).join(" ");
-    const rows = queryAll<CollaborationRecordRow, Array<string | number>>(this.readDb, sql, ...values, limit);
-    return rows.map(buildCollaborationRecord);
+        : "ORDER BY updated_at DESC, id DESC";
+    const page = (select: string, extra: string[] = []) => {
+      const where = [...filters, ...extra];
+      return [select, where.length ? "WHERE " + where.join(" AND ") : "", orderBy, `LIMIT ?${values.length + 1}`].join(" ");
+    };
+    const records = aux && !(spine && options.kind === "work_item")
+      ? queryAllDynamic<CollaborationRecordRow>(aux, page("SELECT * FROM collaboration_records",
+        spine ? ["kind = 'question'"] : []), [...values, limit]).map(buildCollaborationRecord) : [];
+    if (!spine || options.kind === "question") return records;
+    const sql = page(`SELECT id FROM (SELECT id, 'work_item' AS kind, status AS state, updated_at,
+      json_extract(data_json,'$.createdAt') AS created_at, conversation_id,
+      json_extract(data_json,'$.ownerId') AS owner_id, json_extract(data_json,'$.nextMoveOwnerId') AS next_move_owner_id
+      FROM work)`).replace("FROM conversations WHERE kind", "FROM conversation WHERE kind")
+      .replace("parent_conversation_id", "json_extract(data_json,'$.parentConversationId')");
+    for (const { id } of queryAllDynamic<{ id: string }>(spine, sql, [...values, limit])) {
+      records.push(spineWorkRecord(spine, id)!);
+    }
+    const key = options.orderByCreatedAt ? "createdAt" : "updatedAt";
+    return mergePage(records, r => r[key], Boolean(options.orderByCreatedAt || options.orderByUpdatedAt), limit);
   }
 
-  countCollaborationRecords(): number {
+  countCollaborationRecords(questionsOnly = false): number {
     const row = queryGet<{ count: number }>(
       this.readDb,
-      "SELECT COUNT(*) AS count FROM collaboration_records",
+      "SELECT COUNT(*) AS count FROM collaboration_records" + (questionsOnly ? " WHERE kind = 'question'" : ""),
     );
     return row?.count ?? 0;
   }
@@ -4776,6 +4866,14 @@ export class SQLiteControlPlaneStore {
     beforeCreatedAt?: number;
     beforeId?: string;
   } = {}): CollaborationEvent[] {
+    return SQLiteControlPlaneStore.readCollaborationEventsPage(this.readDb, options);
+  }
+
+  static readCollaborationEventsPage(
+    aux: ControlPlaneSqliteDatabase | undefined,
+    options: Parameters<SQLiteControlPlaneStore["listCollaborationEvents"]>[0] = {},
+    spine?: ControlPlaneSqliteDatabase,
+  ): CollaborationEvent[] {
     const isValidTs = (value: unknown): value is number => (
       typeof value === "number" && Number.isFinite(value) && (!Number.isInteger(value) || Number.isSafeInteger(value))
     );
@@ -4803,22 +4901,28 @@ export class SQLiteControlPlaneStore {
     }
     if (options.afterCreatedAt != null) {
       values.push(options.afterCreatedAt, options.afterId!);
-      filters.push(`(created_at > ?${values.length - 1} OR (created_at = ?${values.length - 1} AND id > ?${values.length}))`);
+      filters.push(`(created_at, id) > (?${values.length - 1}, ?${values.length})`);
     }
     if (options.beforeCreatedAt != null) {
       values.push(options.beforeCreatedAt, options.beforeId!);
-      filters.push(`(created_at < ?${values.length - 1} OR (created_at = ?${values.length - 1} AND id < ?${values.length}))`);
+      filters.push(`(created_at, id) < (?${values.length - 1}, ?${values.length})`);
     }
 
     const limit = options.limit ?? 200;
-    const sql = [
-      "SELECT * FROM collaboration_events",
-      filters.length ? `WHERE ${filters.join(" AND ")}` : "",
-      options.orderByCreatedAt ? "ORDER BY created_at ASC, id ASC" : "ORDER BY created_at DESC, id DESC",
-      `LIMIT ?${values.length + 1}`,
-    ].filter(Boolean).join(" ");
-    const rows = queryAll<CollaborationEventRow, Array<string | number>>(this.readDb, sql, ...values, limit);
-    return rows.map(collaborationEventFromRow);
+    const page = (select: string, extra: string[] = []) => {
+      const where = [...filters, ...extra];
+      return [select, where.length ? "WHERE " + where.join(" AND ") : "",
+        options.orderByCreatedAt ? "ORDER BY created_at ASC, id ASC" : "ORDER BY created_at DESC, id DESC",
+        `LIMIT ?${values.length + 1}`].join(" ");
+    };
+    const events = aux ? queryAllDynamic<CollaborationEventRow>(aux, page("SELECT * FROM collaboration_events",
+      spine ? ["record_kind = 'question'"] : []), [...values, limit]).map(collaborationEventFromRow) : [];
+    if (!spine) return events;
+    const sql = page("SELECT data_json FROM work_event").replace("record_id", "work_id");
+    for (const row of queryAllDynamic<{ data_json: string }>(spine, sql, [...values, limit])) {
+      events.push(decodeWorkEvent(JSON.parse(row.data_json)));
+    }
+    return mergePage(events, e => e.at, Boolean(options.orderByCreatedAt), limit);
   }
 
   recordDeliveries(deliveries: DeliveryIntent[]): void {
@@ -6280,19 +6384,7 @@ export class SQLiteControlPlaneStore {
     if (!Number.isFinite(options.cutoff) || options.cutoff <= 0) return 0;
     const maxRows = Math.max(1, Math.min(25_000, Math.floor(options.maxRows ?? 5_000)));
     const result = this.db.query(
-      `DELETE FROM thread_events
-       WHERE id IN (
-         SELECT t.id
-         FROM thread_events t
-         WHERE t.ts < ?1
-           AND t.seq < (
-             SELECT MAX(t2.seq)
-             FROM thread_events t2
-             WHERE t2.conversation_id = t.conversation_id
-           )
-         ORDER BY t.ts ASC
-         LIMIT ?2
-       )`,
+      PRUNE_THREAD_EVENTS_SQL,
     ).run(options.cutoff, maxRows);
     return Number((result as { changes?: number } | undefined)?.changes ?? 0);
   }

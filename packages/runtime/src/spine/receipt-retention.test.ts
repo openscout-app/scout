@@ -119,11 +119,21 @@ describe("request_receipt retention", () => {
     const free = () => db.query<{ freelist_count: number }>("PRAGMA freelist_count").get()!.freelist_count;
     const initial = free();
     expect(initial).toBeGreaterThan(512);
-    writer.reclaimFreePages();
-    expect(initial - free()).toBe(512);
-    expect(statSync(writer.dbPath).size).toBeLessThan(before);
-    writer.reclaimFreePages();
+    const lock = openRuntimeSqliteDatabase(writer.dbPath, { create: false });
+    const timeout = db.query("PRAGMA busy_timeout").get();
+    try {
+      lock.exec("BEGIN IMMEDIATE");
+      expect(writer.reclaimFreePages()).toBe(0);
+      expect(db.query("PRAGMA busy_timeout").get()).toEqual(timeout);
+    } finally {
+      lock.close?.();
+    }
+    expect(writer.reclaimFreePages()).toBe(64);
+    expect(initial - free()).toBe(64);
+    for (let i = 64; i < initial; i += 64) expect(writer.reclaimFreePages()).toBeGreaterThan(0);
     expect(free()).toBe(0);
+    db.exec("PRAGMA wal_checkpoint(PASSIVE)");
+    expect(statSync(writer.dbPath).size).toBeLessThan(before);
   });
 
   test("offline compact upgrades a legacy standalone Spine only with disk headroom", async () => {

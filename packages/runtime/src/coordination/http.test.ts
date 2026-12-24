@@ -4,13 +4,17 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { CollaborationRecord, WorkItemRecord } from "@openscout/protocol";
-import { SQLiteControlPlaneStore } from "../sqlite-store.js";
+import { OPEN_WORK_REFERENCE, SPINE_WORK_COUNT, SQLiteControlPlaneStore } from "../sqlite-store.js";
+import { createRegistryRetentionEvaluator } from "../broker-registry-retention.js";
+import { createRuntimeRegistrySnapshot } from "../registry.js";
+import { SpineBrokerStore } from "../spine-broker-store.js";
+import { applyWorkMigrationPreflight, executeWorkCommit } from "../spine/work-commit.js";
 import { openSpineKernel } from "../spine/index.js";
 import { MIRROR_COORDINATION_SQL, SpinePeerMirror } from "../spine/peer-mirror.js";
 import type { SpineCommand } from "../spine/types.js";
 import { CoordinationReads } from "./http.js";
 import { chatSurface, inboxSurface, workSurface } from "./projection.js";
-import { SQL } from "./sources.js";
+import { SQL, Sources } from "./sources.js";
 
 const cleanups: (() => void)[] = [];
 afterEach(() => { for (const fn of cleanups.splice(0)) fn(); });
@@ -43,6 +47,54 @@ function setup() {
   }
   return { get, work, store, mirror, reads, kernel, writer: kernel.writer, advance: (ms: number) => { now += ms; } };
 }
+
+test("only the canonical authority phase switches work, preserving questions and fencing aux writes", () => {
+  const { kernel, store, mirror, work, get } = setup();
+  const broker = new SpineBrokerStore({ kernel, aux: store });
+  const db = kernel.writer.db;
+  work("legacy");
+  store.recordCollaborationRecord({ kind: "question", id: "q", title: "Question", createdById: "operator",
+    createdAt: 10, updatedAt: 10, state: "open", acceptanceState: "none" });
+  const event = { id: "created", recordKind: "work_item", recordId: "live", kind: "created", actorId: "operator", at: 50 } as const;
+  const live: WorkItemRecord = { kind: "work_item", id: "live", title: "Live", createdById: "creator",
+    createdAt: 30, updatedAt: 50, state: "working", acceptanceState: "none", ownerId: "owner",
+    requestedById: "requester", nextMoveOwnerId: "next", waitingOn: { kind: "actor", targetId: "target", label: "reply" } };
+  executeWorkCommit(db, { requesterId: "operator", idem: "seed", intent: "seed", changes: [
+    { record: live, expectedRev: 0, events: [event] },
+    { record: { ...live, id: "finished", state: "done", parentId: "live" }, expectedRev: 0 },
+  ] });
+  expect(get("work").body.items.map((r: WorkItemRecord) => r.title)).toEqual(["legacy"]);
+  applyWorkMigrationPreflight(db);
+  expect(broker.readDurableCounts().collaborationRecords).toBe(2);
+  expect(broker.getCollaborationRecord("live")).toBeUndefined();
+  const stale = createRuntimeRegistrySnapshot();
+  stale.actors.owner = { id: "owner", kind: "agent", displayName: "Owner", createdAt: 1 };
+  const guard = createRegistryRetentionEvaluator({ nodeId: "local", cutoff: 100,
+    durableActorReferenced: id => store.actorReferenceCount(id) > 0 });
+  expect(guard.actorEligible(stale, "owner").ok).toBe(true);
+  work("legacy");
+  expect(get("work").body.items).toHaveLength(1);
+  db.exec("UPDATE work_migration SET phase='spine_authoritative' WHERE singleton=1");
+  expect(broker.readDurableCounts().collaborationRecords).toBe(3);
+  expect(guard.actorEligible(stale, "owner")).toEqual({ ok: false, reason: "sqlite-reference" });
+  expect(Object.keys(broker.hydrateWorkingSnapshot().collaborationRecords).sort()).toEqual(["finished", "live", "q"]);
+  expect(broker.getCollaborationRecord("legacy")).toBeUndefined();
+  expect(broker.getCollaborationRecord("live")).toMatchObject(live);
+  expect(broker.listCollaborationEvents({ recordId: "live" })).toEqual([event]);
+  expect(broker.latestCollaborationEvents(["live"]).get("live")).toEqual(event);
+  const src = new Sources(kernel.reader, store.readerDb, mirror);
+  expect(src.workCount()).toBe(2);
+  expect(src.workEvents("live", 1)).toEqual([event]);
+  expect(src.children(["live"]).map(w => w.id)).toEqual(["finished"]);
+  expect(get("work").body.items.map((r: { workId: string }) => r.workId).sort()).toEqual(["finished", "live"]);
+  for (const id of ["creator", "owner", "requester", "next", "target"]) expect(store.actorReferenceCount(id)).toBeGreaterThan(0);
+  expect(() => work("stale")).toThrow("work.commit");
+  expect(() => store.recordCollaborationEvent(event)).toThrow("work.commit");
+  store.recordCollaborationRecord(live, "reverse-mirror");
+  store.recordCollaborationEvent(event, "rollback");
+  expect(broker.listCollaborationEvents()).toEqual([event]);
+  expect(broker.readDurableCounts().collaborationRecords).toBe(3);
+});
 
 test("joins durable aux work to all flight generations, preserves unlinked asks and reduces the Inbox", () => {
   const { writer, get, work, store } = setup();
@@ -95,16 +147,46 @@ test("pages pin the cursor, filters, principal and cross-page edges; expire afte
   work("child", { parentId: "parent" });
   const first = get("work?limit=1&lens=map").body;
   expect(first.items[0].edges[0].boundary).toBe(true);
-  work("parent", { title: "changed" });
   const next = "work?lens=map&before=" + first.next;
   expect(get(next).body).toMatchObject({ resume: first.resume, items: [{ item: { title: "parent" } }] });
   expect(get(next, undefined, false).status).toBe(409);
   expect(get(next + "&source=scout").status).toBe(409);
   expect(get("work?scope=everything").status).toBe(400);
   expect(get("work?limit=1&limit=2").status).toBe(400);
+  work("parent", { title: "changed" });
+  expect(get("work").body.items[0].title).toBe("changed");
+  expect(get(next)).toMatchObject({ status: 409, body: { error: "head_drift" } });
   advance(60_000);
   expect(get(next).status).toBe(410);
-  expect(get("work").body.items[0].title).toBe("changed");
+});
+
+test("a timestamp tie larger than a chunk uses bounded keysets and delivers every item once", () => {
+  const { kernel, store, mirror, work, get } = setup();
+  const ids = Array.from({ length: 53 }, (_, n) => "same-" + n);
+  for (const id of ids) work(id, { updatedAt: 100, state: "done" });
+  const src = new Sources(kernel.reader, store.readerDb, mirror);
+  const first = src.finishedWork(2 ** 53, 7);
+  expect(first.rows).toHaveLength(7);
+  expect(src.finishedWork(first.at, 7).rows.map(w => w.id)).toEqual([...ids].sort().reverse().slice(7, 14));
+  const seen: string[] = [];
+  let next = "";
+  do {
+    const page = get("work?limit=7" + (next ? "&before=" + next : "")).body;
+    for (const row of page.items) seen.push(row.workId);
+    next = page.next;
+  } while (next);
+  expect(seen.sort()).toEqual(ids.sort());
+});
+
+test("fingerprints and page continuations share the bounded surface cache", () => {
+  const { work, get } = setup();
+  work("a");
+  work("b");
+  const next = get("work?limit=1").body.next;
+  // Each scoped head builds three models without creating a page entry.
+  for (let i = 0; i < 22; i++) expect(get("head?missionId=m" + i).status).toBe(200);
+  expect(get("work?before=" + next)).toMatchObject({ status: 410, body: { error: "page_expired" } });
+  expect(get("work").body.items).toHaveLength(2);
 });
 
 test("scoped replay advances filtered windows, invalidates on leaving scope and handles mirror resets independently", () => {
@@ -236,16 +318,21 @@ test("every coordination read uses an index, never a table scan", () => {
   // A partial index holds only the rows its predicate admits: reading it whole is bounded by that predicate.
   const bounded = /USING (COVERING )?INDEX (idx_flight_ready|idx_invocation_unlinked|idx_peer_mirror_work_activity)\b/;
   const plans: [string, unknown[], typeof spine][] = [
-    [SQL.conversations.page, [2 ** 53, 21], spine], [SQL.conversations.ties, [5], spine],
+    [SQL.spineChildren, ["a", 100, "b", 21], spine], [SQL.spinePending, ["pending", 100, "b", 21], spine],
+    [SQL.spineOpen, ["open", 100, "b", 21], spine],
+    [SQL.spineFinished.page, [100, 21], spine], [SQL.spineFinished.next, [5, "b", 21], spine],
+    [SQL.spineEvents, ["a", 21], spine], [SQL.auxEvents, ["a", 21], aux],
+    [SPINE_WORK_COUNT, [], spine], [OPEN_WORK_REFERENCE, ["a"], spine],
+    [SQL.conversations.page, [2 ** 53, 21], spine], [SQL.conversations.next, [5, "b", 21], spine],
     [SQL.conversationsById(m), ids, spine], [SQL.readSeqs(m), ["operator", ...ids], spine],
     [SQL.messages(m), ids, spine], [SQL.shows(m), ids, spine], [SQL.invocations(m), ids, spine],
     [SQL.invocationsByWork(m), ids, spine], [SQL.invocationsByMessage(m), ids, spine],
-    [SQL.invocationsRecent.page, [2 ** 53, 21], spine], [SQL.invocationsRecent.ties, [5], spine],
+    [SQL.invocationsRecent.page, [2 ** 53, 21], spine], [SQL.invocationsRecent.next, [5, "b", 21], spine],
     [SQL.unlinkedCount, [], spine], [SQL.flightsByInvocation(m), ids, spine], [SQL.flightsActive, [], spine],
-    [SQL.flightsReady, [], spine], [SQL.flightsRecent.page, [2 ** 53, 21], spine], [SQL.flightsRecent.ties, [5], spine],
+    [SQL.flightsReady, [], spine], [SQL.flightsRecent.page, [2 ** 53, 21], spine], [SQL.flightsRecent.next, [5, "b", 21], spine],
     [SQL.deliveries(m), ids, spine], [SQL.attempts(m), ids, aux], [SQL.records(m), ids, aux], [SQL.children(m), ids, aux],
     [SQL.openWork, [], aux], [SQL.pendingAcceptance, [], aux], [SQL.finishedWork.page, [2 ** 53, 21], aux],
-    [SQL.finishedWork.ties, [5], aux], [SQL.workCount, [], aux], [SQL.openQuestions, ["operator"], aux],
+    [SQL.finishedWork.next, [5, "b", 21], aux], [SQL.workCount, [], aux], [SQL.openQuestions, ["operator"], aux],
     [MIRROR_COORDINATION_SQL.conversation.page, [2 ** 53, 21], spine], [MIRROR_COORDINATION_SQL.conversation.ties, [5], spine],
     [MIRROR_COORDINATION_SQL.work.page, [2 ** 53, 21], spine], [MIRROR_COORDINATION_SQL.work.ties, [5], spine],
     [MIRROR_COORDINATION_SQL.byId, ["a", "work"], spine], [MIRROR_COORDINATION_SQL.workStates, [], spine],
