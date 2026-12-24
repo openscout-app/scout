@@ -1,20 +1,34 @@
 import { setTimeout as pause } from "node:timers/promises";
 
+/**
+ * Gives the event loop a turn between maintenance slices. While `busy` says
+ * live commands wait for durable acceptance, it defers (bounded by
+ * `maxBusyDeferMs` per slice) so maintenance never competes with them.
+ */
+export type BrokerStorageMaintenanceSlice = () => Promise<void>;
+
 export type BrokerStorageMaintenanceOptions = {
   page: (signal: AbortSignal) => Promise<number>;
-  compact: (signal: AbortSignal) => Promise<void>;
+  compact: (signal: AbortSignal, slice: BrokerStorageMaintenanceSlice) => Promise<void>;
   onError?: (error: unknown) => void;
+  /** True while live traffic should go first, such as pending commands. */
+  busy?: () => boolean;
   idleIntervalMs?: number;
   catchUpDelayMs?: number;
   retryDelayMs?: number;
   pageYieldMs?: number;
   maxPagesPerTurn?: number;
   maxTurnMs?: number;
+  /** Poll interval while `busy` holds a slice back. */
+  busyPollMs?: number;
+  /** Longest a single slice waits on `busy` before it goes ahead anyway. */
+  maxBusyDeferMs?: number;
 };
 
 /** A single bounded maintenance turn, with a scalar wakeup instead of an
  * interval-created promise backlog. Accepted commands get a timer turn between
- * pages, and shutdown cancels future pages without waiting for a storage drain. */
+ * pages and between compaction slices, and shutdown cancels future pages
+ * without waiting for a storage drain. */
 export class BrokerStorageMaintenance {
   private enabled = false;
   private running = false;
@@ -27,11 +41,14 @@ export class BrokerStorageMaintenance {
   private lastCompletedAt: number | null = null;
   private pages = 0;
   private relocated = 0;
+  private slices = 0;
+  private deferredMs = 0;
 
   constructor(private readonly options: BrokerStorageMaintenanceOptions) {}
   status() { return { phase: this.phase, running: this.running, requested: this.requested,
     lastStartedAt: this.lastStartedAt, lastCompletedAt: this.lastCompletedAt,
-    pages: this.pages, relocated: this.relocated, lastError: this.lastError }; }
+    pages: this.pages, relocated: this.relocated, slices: this.slices, deferredMs: this.deferredMs,
+    lastError: this.lastError }; }
 
   start(): void {
     if (this.enabled) return;
@@ -53,6 +70,24 @@ export class BrokerStorageMaintenance {
     this.timer = setTimeout(() => { this.timer = null; void this.turn(); }, delay);
     this.timer.unref();
   }
+  /** One event-loop turn (timers and I/O run), then wait out live traffic.
+   * A 1 ms timer, not setImmediate or a 0 ms timer: in Bun, chains of either
+   * can run back to back while timers that are already due keep waiting. */
+  private async slice(signal: AbortSignal): Promise<void> {
+    signal.throwIfAborted();
+    await pause(1, undefined, { signal });
+    signal.throwIfAborted();
+    const busy = this.options.busy;
+    if (busy) {
+      const startedAt = Date.now();
+      const limit = this.options.maxBusyDeferMs ?? 2_000;
+      while (busy() && Date.now() - startedAt < limit) {
+        await pause(this.options.busyPollMs ?? 25, undefined, { signal });
+      }
+      this.deferredMs += Date.now() - startedAt;
+    }
+    this.slices++;
+  }
   private async turn(): Promise<void> {
     if (!this.enabled || this.running) return;
     this.running = true; this.requested = false; this.lastStartedAt = Date.now();
@@ -69,7 +104,8 @@ export class BrokerStorageMaintenance {
         await pause(this.options.pageYieldMs ?? 25, undefined, { signal });
       }
       signal.throwIfAborted(); this.phase = "compacting";
-      await this.options.compact(signal);
+      await this.slice(signal);
+      await this.options.compact(signal, () => this.slice(signal));
       signal.throwIfAborted(); this.lastError = null; this.phase = "idle";
     } catch (error) {
       if (!signal.aborted) {
@@ -82,4 +118,29 @@ export class BrokerStorageMaintenance {
         : this.requested || progress ? (this.options.catchUpDelayMs ?? 250) : (this.options.idleIntervalMs ?? 60_000));
     }
   }
+}
+
+/**
+ * Runs a bounded synchronous storage step in small chunks with a slice
+ * between chunks, so no single call holds the main thread or the SQLite write
+ * lock for long. `step(limit)` returns how much it did; a short step ends the
+ * loop. Returns the total done, at most `total`.
+ */
+export async function runStorageSlices(input: {
+  total: number;
+  chunk: number;
+  step: (limit: number) => number;
+  slice: BrokerStorageMaintenanceSlice;
+}): Promise<number> {
+  const total = Math.max(0, Math.floor(input.total));
+  const chunk = Math.max(1, Math.floor(input.chunk));
+  let done = 0;
+  while (done < total) {
+    const limit = Math.min(chunk, total - done);
+    const count = Math.max(0, input.step(limit));
+    done += count;
+    if (count < limit) break;
+    if (done < total) await input.slice();
+  }
+  return done;
 }

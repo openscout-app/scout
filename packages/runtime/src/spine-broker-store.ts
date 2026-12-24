@@ -189,6 +189,8 @@ export type SpineBrokerStoreOptions = {
  * Eliminates `FileBackedBrokerJournal` full-history RAM loading and
  * `WorkerSQLiteProjection` background replay.
  */
+const DURABLE_COUNTS_MAX_AGE_MS = 60_000;
+
 export class SpineBrokerStore {
   eventRecoveryPage(after: number) {
     const { changes, lastSeq, hasMore } = this.options.kernel.reader.changes({ after });
@@ -210,6 +212,18 @@ export class SpineBrokerStore {
 
   private readonly mirror;
   private durableWriteQueue = Promise.resolve();
+  /** Bumped by every write through this store; part of the durable-count key. */
+  private durableWriteEpoch = 0;
+  private durableCounts: {
+    value: SpineBrokerDurableCounts;
+    seq: number;
+    epoch: number;
+    /** Last full `COUNT(*)` pass. */
+    countedAt: number;
+    /** Last time the key was checked against the Spine head. */
+    checkedAt: number;
+  } | null = null;
+  private durableCountsRefresh: ReturnType<typeof setTimeout> | null = null;
 
   constructor(private readonly options: SpineBrokerStoreOptions) {
     this.options.aux?.enableAuxMode();
@@ -394,18 +408,61 @@ export class SpineBrokerStore {
   }
 
   /**
-   * Fast durable record counts across Spine and aux SQLite for `/health`,
-   * avoiding historical message hydration into RAM.
+   * Exact durable record counts across Spine and aux SQLite, without
+   * hydrating historical messages into RAM. The `COUNT(*)` scans run only
+   * when the Spine head or this store's write epoch moved since the last
+   * pass, or a minute has gone by (a delete outside the log still shows);
+   * otherwise the previous counts are returned.
    */
   readDurableCounts(): SpineBrokerDurableCounts {
+    const seq = this.options.kernel.reader.head().seq;
+    const now = Date.now();
+    const cached = this.durableCounts;
+    if (cached && cached.seq === seq && cached.epoch === this.durableWriteEpoch
+      && now - cached.countedAt < DURABLE_COUNTS_MAX_AGE_MS) {
+      cached.checkedAt = now;
+      return { ...cached.value };
+    }
+    const epoch = this.durableWriteEpoch;
     const spineCounts = this.options.kernel.reader.countCoreCollections();
     const collaborationRecords = this.options.aux?.countCollaborationRecords() ?? 0;
-    return {
+    const value: SpineBrokerDurableCounts = {
       conversations: spineCounts.conversations,
       messages: spineCounts.messages,
       flights: spineCounts.flights,
       collaborationRecords,
     };
+    this.durableCounts = { value, seq, epoch, countedAt: now, checkedAt: now };
+    return { ...value };
+  }
+
+  /**
+   * Durable counts for a latency-bound probe such as `/health`: never touches
+   * SQLite on the caller's turn. Returns the last counts (undefined before the
+   * first refresh) and schedules one background refresh when they are older
+   * than `refreshMs`, or when this store has written since they were taken
+   * and `minRefreshMs` has passed (so a write burst costs one recount).
+   */
+  peekDurableCounts(options: { refreshMs?: number; minRefreshMs?: number } = {}): SpineBrokerDurableCounts | undefined {
+    const cached = this.durableCounts;
+    const now = Date.now();
+    const refreshMs = Math.max(0, options.refreshMs ?? 10_000);
+    const minRefreshMs = Math.max(0, options.minRefreshMs ?? 1_000);
+    const due = !cached
+      || now - cached.checkedAt >= refreshMs
+      || (cached.epoch !== this.durableWriteEpoch && now - cached.checkedAt >= minRefreshMs);
+    if (due && !this.durableCountsRefresh) {
+      this.durableCountsRefresh = setTimeout(() => {
+        this.durableCountsRefresh = null;
+        try {
+          this.readDurableCounts();
+        } catch {
+          // Keep the last counts; the next probe schedules another attempt.
+        }
+      }, 0);
+      this.durableCountsRefresh.unref?.();
+    }
+    return cached ? { ...cached.value } : undefined;
   }
 
   readonly runWrite = <T>(work: () => Promise<T>): Promise<T> => {
@@ -423,6 +480,7 @@ export class SpineBrokerStore {
     if (entries.length === 0) {
       return [];
     }
+    this.durableWriteEpoch += 1;
 
     const spineEntries: BrokerJournalEntry[] = [];
     const auxEntries: BrokerJournalEntry[] = [];

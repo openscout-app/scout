@@ -60,6 +60,7 @@ import {
   queryRuntimeRegistrySnapshot,
   queryRuntimeRegistrySnapshotAsync,
   queryRuntimeNotificationRouting,
+  routingRegistryVersion,
   type RuntimeRegistrySnapshot,
 } from "./registry.js";
 import type { ActivityItem } from "./sqlite-store.js";
@@ -156,7 +157,8 @@ export type BrokerCoreServiceDeps = {
   readStartupStatus?: () => ScoutBrokerStartupStatus;
   readStorageStatus?: () => ScoutBrokerStorageStatus;
   readMemoryStatus?: () => unknown;
-  readDurableCounts?: () => BrokerCoreDurableCounts;
+  /** Health-probe counts; may return undefined until a cached read lands. */
+  readDurableCounts?: () => BrokerCoreDurableCounts | undefined;
   budget?: ActiveScoutBrokerService["budget"];
   readHome?: () => Promise<unknown>;
   readMeshNodeState?: (query?: import("./mesh-node-state.js").MeshNodeStateQuery) => Promise<unknown> | unknown;
@@ -339,7 +341,24 @@ function currentLocalAgentRecords(
   )));
 }
 
+// The broker replaces a snapshot's routing version at every agent or endpoint
+// mutation, so a health probe reuses the last scan until the registry changes.
+const agentCountsByVersion = new WeakMap<object, { nodeId: string; counts: BrokerAgentCounts }>();
+
 function summarizeBrokerAgentCounts(
+  snapshot: RuntimeRegistrySnapshot,
+  localNodeId: string,
+): BrokerAgentCounts {
+  const version = routingRegistryVersion(snapshot);
+  if (!version) return scanBrokerAgentCounts(snapshot, localNodeId);
+  const cached = agentCountsByVersion.get(version);
+  if (cached && cached.nodeId === localNodeId) return { ...cached.counts };
+  const counts = scanBrokerAgentCounts(snapshot, localNodeId);
+  agentCountsByVersion.set(version, { nodeId: localNodeId, counts: { ...counts } });
+  return counts;
+}
+
+function scanBrokerAgentCounts(
   snapshot: RuntimeRegistrySnapshot,
   localNodeId: string,
 ): BrokerAgentCounts {
@@ -930,7 +949,11 @@ export function createBrokerCoreService(
       // Synchronous summary only: no detached copy of every historical map.
       const snapshot = deps.runtime.peek();
       const agentCounts = summarizeBrokerAgentCounts(snapshot, deps.nodeId);
-      const durableCounts = deps.readDurableCounts?.() ?? deps.journal.readDurableCounts?.();
+      // A dedicated reader owns freshness (the daemon's never blocks on SQLite);
+      // only without one does the journal count synchronously.
+      const durableCounts = deps.readDurableCounts
+        ? deps.readDurableCounts()
+        : deps.journal.readDurableCounts?.();
       const startup = deps.readStartupStatus?.();
       const storage = deps.readStorageStatus?.();
       const spineMigration = (

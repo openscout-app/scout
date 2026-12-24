@@ -157,7 +157,7 @@ import { scoutbotIsolationMetadata } from "./scoutbot-isolation.js";
 import { createHash, randomUUID } from "node:crypto";
 import { BrokerCommandAdmission, BrokerStorageMonitor } from "./broker-storage-pressure.js";
 import { BrokerHealthResponder, brokerHealthSocketPath } from "./broker-health-responder.js";
-import { BrokerStorageMaintenance } from "./broker-storage-maintenance.js";
+import { BrokerStorageMaintenance, runStorageSlices } from "./broker-storage-maintenance.js";
 import {
   StateStorageBudgetController,
   describeStateStorageBudgetHealth,
@@ -251,6 +251,7 @@ import { DEFAULT_MAX_IDLE_WORKERS, idleStdioWorkers } from "./broker-stdio-sessi
 import {
   applyRegistryRetentionPlan,
   createRegistryRetentionEvaluator,
+  DEFAULT_STALE_REGISTRATION_RETENTION_MS,
   registryRetentionPlan,
 } from "./broker-registry-retention.js";
 import {
@@ -713,6 +714,17 @@ const registryRetentionOverrideMs = (() => {
   if (!Number.isFinite(parsed) || parsed < 0) return undefined;
   return Math.max(60 * 60_000, parsed);
 })();
+// Superseded local registrations (staleLocalRegistration) age out sooner than
+// the week clock: one day by default, OPENSCOUT_STALE_REGISTRATION_RETENTION_MS
+// to change it (one-hour floor), 0 to keep them on the week clock.
+const staleRegistrationRetentionMs = (() => {
+  const raw = process.env.OPENSCOUT_STALE_REGISTRATION_RETENTION_MS;
+  if (raw === undefined || raw.trim() === "") return DEFAULT_STALE_REGISTRATION_RETENTION_MS;
+  const parsed = Number.parseInt(raw, 10);
+  if (parsed === 0) return undefined;
+  if (!Number.isFinite(parsed) || parsed < 0) return DEFAULT_STALE_REGISTRATION_RETENTION_MS;
+  return Math.max(60 * 60_000, parsed);
+})();
 if (registryRetentionOverrideMs !== undefined) {
   console.log(`[openscout-runtime] OPENSCOUT_REGISTRY_RETENTION_MS=${registryRetentionOverrideMs} overrides the day-based retention clock (OPENSCOUT_RETENTION_DAYS=${retentionDays})`);
 }
@@ -864,6 +876,8 @@ const durableStore = new SpineBrokerStore({
 const journal = durableStore;
 const projection = durableStore;
 const initialSnapshot = durableStore.hydrateWorkingSnapshot();
+// Schedule the first durable count now so early `/health` probes find one.
+durableStore.peekDurableCounts();
 assertNoReservedStoredAgentNames(initialSnapshot.agents, { localNodeId: nodeId });
 
 const runtime = createInMemoryControlRuntime(initialSnapshot, {
@@ -2383,9 +2397,13 @@ async function sweepRegistryRetention(): Promise<void> {
   } catch {
     actorCreatedAtById = undefined;
   }
+  const staleCutoff = staleRegistrationRetentionMs === undefined
+    ? undefined
+    : Date.now() - staleRegistrationRetentionMs;
   const plan = registryRetentionPlan(runtime.snapshot(), {
     nodeId,
     cutoff,
+    staleCutoff,
     actorCreatedAtById,
   });
   const total = plan.endpointIds.length + plan.agentIds.length + plan.actorIds.length;
@@ -2411,6 +2429,7 @@ async function sweepRegistryRetention(): Promise<void> {
   const evaluator = createRegistryRetentionEvaluator({
     nodeId,
     cutoff,
+    staleCutoff,
     actorCreatedAtById,
   });
 
@@ -2463,17 +2482,31 @@ async function sweepRegistryRetention(): Promise<void> {
 
 const storageMaintenance = new BrokerStorageMaintenance({
   page: async () => 0,
-  compact: async signal => {
+  // Live commands waiting on durable acceptance go first; each slice defers
+  // to them for a bounded time.
+  busy: () => commandAdmission.status().pendingCommands > 0,
+  compact: async (signal, slice) => {
     signal.throwIfAborted();
     if (shuttingDown) return;
     await attachmentBlobStore?.collect(signal);
-    signal.throwIfAborted();
+    await slice();
     if (retentionDays > 0 && sharedControlPlaneStore) {
       try {
         const now = Date.now();
         const store = sharedControlPlaneStore.get();
-        const threadEventsPruned = store.pruneThreadEvents({ cutoff: retentionCutoff(now, retentionDays), maxRows: 5_000 });
-        const activityItemsPruned = store.pruneActivityItems({ cutoff: retentionCutoff(now, Math.max(retentionDays, 14)), maxRows: 5_000 });
+        // 5,000 rows a pass, deleted 500 at a time with a slice between, so a
+        // big aux table never holds the write lock for one long DELETE.
+        const threadEventsCutoff = retentionCutoff(now, retentionDays);
+        const threadEventsPruned = await runStorageSlices({
+          total: 5_000, chunk: 500, slice,
+          step: (limit) => store.pruneThreadEvents({ cutoff: threadEventsCutoff, maxRows: limit }),
+        });
+        await slice();
+        const activityItemsCutoff = retentionCutoff(now, Math.max(retentionDays, 14));
+        const activityItemsPruned = await runStorageSlices({
+          total: 5_000, chunk: 500, slice,
+          step: (limit) => store.pruneActivityItems({ cutoff: activityItemsCutoff, maxRows: limit }),
+        });
         if (threadEventsPruned > 0 || activityItemsPruned > 0) {
           console.log(`[openscout-runtime] pruned aux tables: ${threadEventsPruned} thread_events, ${activityItemsPruned} activity_items`);
         }
@@ -2483,18 +2516,30 @@ const storageMaintenance = new BrokerStorageMaintenance({
         }
       }
     }
-    signal.throwIfAborted();
-    sharedControlPlaneStore?.reclaimFreelistIfOpen({ maxPages: 512 });
+    await slice();
+    // Up to 512 freelist pages a pass, 64 at a time. The chunks skip the
+    // PASSIVE checkpoint; SQLite's WAL auto-checkpoint folds the pages back.
+    await runStorageSlices({
+      total: 512, chunk: 64, slice,
+      step: (limit) => {
+        const reclaimed = sharedControlPlaneStore?.reclaimFreelistIfOpen({ maxPages: limit, checkpointWal: false });
+        if (!reclaimed || reclaimed.freelistAfter <= 0) return 0;
+        return reclaimed.reclaimedPages;
+      },
+    });
+    await slice();
     spineBridge.kernel.writer.reclaimFreePages();
-    signal.throwIfAborted();
+    await slice();
     try {
       const supportPaths = resolveOpenScoutSupportPaths();
       rotateLogsInDirectory(join(supportPaths.logsDirectory, "web"), { copyTruncate: true });
+      await slice();
       rotateLogsInDirectory(join(supportPaths.logsDirectory, "scoutbot"), { copyTruncate: true });
     } catch (error) {
+      if (signal.aborted) throw error;
       console.warn("[openscout-runtime] log rotation skipped:", error);
     }
-    signal.throwIfAborted();
+    await slice();
     try {
       const activeAgentIds = new Set<string>();
       for (const endpoint of Object.values(runtime.peek().endpoints)) {
@@ -5073,6 +5118,17 @@ const homeService = new BrokerHomeService({
   operatorActorId,
 });
 
+// Spine status reads the log head from SQLite; one health response asks for it
+// twice and probes can arrive in bursts, so a read serves for one second.
+let spineStatusForHealth: { at: number; value: ReturnType<typeof spineBridge.status> } | null = null;
+function readSpineStatusForHealth(): ReturnType<typeof spineBridge.status> {
+  const now = Date.now();
+  if (!spineStatusForHealth || now - spineStatusForHealth.at >= 1_000) {
+    spineStatusForHealth = { at: now, value: spineBridge.status() };
+  }
+  return spineStatusForHealth.value;
+}
+
 const brokerService = createBrokerCoreService({
   baseUrl: brokerUrl,
   nodeId,
@@ -5084,16 +5140,18 @@ const brokerService = createBrokerCoreService({
   threadEvents,
   readMessage: readDurableMessage,
   readMessages: (query) => journal.listMessages(query, runtime.peek().conversations),
-  readDurableCounts: () => journal.readDurableCounts(),
+  // `/health` must not wait on COUNT(*) over a large spine.sqlite: it reads the
+  // last counts and the store refreshes them on a later timer turn.
+  readDurableCounts: () => journal.peekDurableCounts(),
   isReconciledStaleFlightActivityItem,
   readChildServices: () => ({
     ...webControl.readChildServiceSnapshots(),
   }),
   readProjectionStatus: () => projection.statusSnapshot(),
-  readMemoryStatus: () => ({ storage: storageMonitor.status(), stateBudget: stateStorageBudget.status(), admission: commandAdmission.status(), requestReceipts: requestReceipts.status(), storageMaintenance: storageMaintenance.status(), spine: spineBridge.status() }),
+  readMemoryStatus: () => ({ storage: storageMonitor.status(), stateBudget: stateStorageBudget.status(), admission: commandAdmission.status(), requestReceipts: requestReceipts.status(), storageMaintenance: storageMaintenance.status(), spine: readSpineStatusForHealth() }),
   readStartupStatus: () => startupTrafficGate.snapshot(),
   readStorageStatus: () => {
-    const spine = spineBridge.status();
+    const spine = readSpineStatusForHealth();
     return {
       spine,
       legacyMigration: {
