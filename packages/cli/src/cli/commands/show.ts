@@ -8,19 +8,27 @@ import { resolveScoutSenderId } from "../../lib/core/broker/sender.ts";
 import { resolveScoutBrokerUrl } from "../../lib/core/broker/url.ts";
 import { setShowVisibility } from "../../lib/core/broker/show-visibility.ts";
 import { resolveShowInputs } from "../../lib/core/show-brief.ts";
+import { answerTeamComment, describeThreads, parseShareDays, readTeamComments, shareShowWithTeam, type TeamShare } from "../../lib/core/team-share.ts";
 
 type ShowResult = {
   error?: string;
   show?: { id: string; title?: string };
   shows?: Array<{ id: string }>;
   url?: string;
+  /** The one link for everything shown, when --share was given. */
+  shared?: TeamShare;
 };
 
 const USAGE = [
   "Usage: scout show <path> [more-paths...] [--title <text>] [--caption <text>] [--question <text>]... [--audience pair|review|social]",
+  "       scout show <path> --share everyone|me|<name> [--expires 7d|never] [--space <name>]",
+  "       scout show --comments <link>",
+  "       scout show --reply <link> <text>",
   "       scout show --remove <show-id> [--dry-run]",
   "       scout show --restore <show-id> [--dry-run]",
   "Publish workspace files, architecture diagrams (*.arc.json), studies, or a brief folder to a clickable Scout Show URL. Never show secrets.",
+  "With --share, also give teammates a link they sign in to open. Sharing the same file again updates the same link.",
+  "With --comments, read what teammates said about shared work. --reply answers a thread by its link.",
   "Remove a card and its attachments from Artifacts. The files and direct link still work.",
   "",
   "Conventions:",
@@ -37,12 +45,18 @@ function parseShowArgs(args: string[]): {
   caption?: string;
   questions: string[];
   audience?: ShowAudience;
+  share?: string;
+  space?: string;
+  days?: number | null;
 } {
   const paths: string[] = [];
   const questions: string[] = [];
   let title: string | undefined;
   let caption: string | undefined;
   let audience: ShowAudience | undefined;
+  let share: string | undefined;
+  let space: string | undefined;
+  let days: number | null | undefined;
 
   for (let i = 0; i < args.length; i++) {
     const arg = args[i]!;
@@ -64,6 +78,14 @@ function parseShowArgs(args: string[]): {
         throw new ScoutCliError(`Invalid --audience "${value ?? ""}". Expected one of: ${SHOW_AUDIENCES.join(", ")}`);
       }
       audience = value as ShowAudience;
+    } else if (arg === "--expires") {
+      days = parseShareDays(args[++i] ?? "");
+      if (days === undefined) throw new ScoutCliError("--expires takes a number of days up to 365, such as 7d, or never.");
+    } else if (arg === "--share" || arg === "--space") {
+      const value = args[++i]?.trim();
+      if (!value || value.startsWith("--")) throw new ScoutCliError(USAGE);
+      if (arg === "--share") share = value;
+      else space = value;
     } else if (arg.startsWith("--")) {
       throw new ScoutCliError(USAGE);
     } else {
@@ -71,8 +93,8 @@ function parseShowArgs(args: string[]): {
     }
   }
 
-  if (paths.length === 0) throw new ScoutCliError(USAGE);
-  return { paths, title, caption, questions, audience };
+  if (paths.length === 0 || ((space || days !== undefined) && !share)) throw new ScoutCliError(USAGE);
+  return { paths, title, caption, questions, audience, share, space, days };
 }
 
 export async function runShowCommand(context: ScoutCommandContext, args: string[]): Promise<void> {
@@ -96,6 +118,14 @@ export async function runShowCommand(context: ScoutCommandContext, args: string[
       return `${verb} ${value.id} (${value.count} ${value.count === 1 ? "item" : "items"})${undo}`;
     });
     return;
+  }
+  if (args[0] === "--comments" || args[0] === "--reply") {
+    const [action, link, text] = args;
+    if (!link || args.length !== (action === "--reply" ? 3 : 2)) throw new ScoutCliError(USAGE);
+    if (action === "--comments") return context.output.writeValue(await readTeamComments(context.env, link), describeThreads);
+    if (!text?.trim()) throw new ScoutCliError("Say something in the reply.");
+    const via = (await resolveScoutSenderId(null, context.cwd, context.env)).slice(0, 80);
+    return context.output.writeValue(await answerTeamComment(context.env, { link, text, via }), answer => `Replied\n${answer.link}`);
   }
   const parsed = parseShowArgs(args);
   const resolved = await resolveShowInputs({
@@ -152,7 +182,26 @@ export async function runShowCommand(context: ScoutCommandContext, args: string[
     if (error instanceof ScoutBrokerHttpError) throw new ScoutCliError(showErrorMessage(error));
     throw error;
   }
+  if (parsed.share) {
+    // Files shown together share one link, so the first one stands for them all.
+    const showId = result.show?.id ?? result.shows?.[0]?.id;
+    if (!showId) throw new ScoutCliError("Nothing was shown, so nothing was shared.");
+    try {
+      result.shared = await shareShowWithTeam(context.env, {
+        showId, reader: parsed.share, ...(parsed.space ? { space: parsed.space } : {}), ...(parsed.days === undefined ? {} : { days: parsed.days }),
+      });
+    } catch (error) {
+      throw new ScoutCliError([error instanceof Error ? error.message : String(error),
+        ...(result.url ? [`It is still in your own Artifacts: ${result.url}`] : [])].join("\n"));
+    }
+  }
   context.output.writeValue(result, (value) => {
+    if (value.shared) {
+      const { reader, spaceTitle, expires, link } = value.shared;
+      const who = reader === "everyone" ? `everyone in ${spaceTitle}` : reader === "me" ? "nobody else yet" : parsed.share;
+      const until = expires && reader !== "me" ? ` until ${new Date(expires).toLocaleDateString()}` : "";
+      return [`Shared with ${who}${until}`, link].join("\n");
+    }
     const id = value.show?.id ?? "";
     const count = value.shows && value.shows.length > 1 ? ` (${value.shows.length} files)` : "";
     return value.url ? `Shown ${id}${count}\n${value.url}` : `Shown ${id}${count}`;

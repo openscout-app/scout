@@ -3700,6 +3700,30 @@ test("show MCP is discoverable and sends local path, caption and resolved caller
   } finally { globalThis.fetch = originalFetch; }
 });
 
+test("show MCP shares with the team through the Scout app, and a refusal never hides the work", async () => {
+  const originalFetch = globalThis.fetch;
+  const shares: unknown[] = [];
+  let refuse = false;
+  try {
+    globalThis.fetch = (async (input, init) => {
+      if (new URL(String(input)).pathname === "/v1/shows") return Response.json({ show: { id: "show-test" }, url: "http://127.0.0.1/show" }, { status: 201 });
+      shares.push(JSON.parse(String(init?.body)));
+      return refuse ? Response.json({ error: "person_not_found", people: ["Ben"] }, { status: 400 })
+        : Response.json({ link: "https://openscout.app/shared/x/y", reader: "everyone", spaceTitle: "Design", expires: null });
+    }) as typeof fetch;
+    const { client } = await connectTestServer({ resolveBrokerUrl: () => "http://127.0.0.1:43997", resolveSenderId: async () => "agent-test" });
+    const shared = await client.callTool({ name: "show", arguments: { path: "preview.mp4", share: "everyone", shareDays: 7 } });
+    expect(shares).toEqual([{ showId: "show-test", reader: "everyone", days: 7 }]);
+    expect(shared.structuredContent).toMatchObject({ id: "show-test", shared: { link: "https://openscout.app/shared/x/y", with: "everyone in Design" } });
+    refuse = true;
+    const refused = await client.callTool({ name: "show", arguments: { path: "preview.mp4", share: "Bne" } });
+    expect(refused.isError).not.toBe(true);
+    expect(refused.structuredContent).toMatchObject({ id: "show-test", shareError: expect.stringContaining("Choose one of: Ben.") });
+    expect((await client.callTool({ name: "show", arguments: { path: "preview.mp4", shareDays: 7 } })).isError).toBe(true);
+    expect(shares).toHaveLength(2);
+  } finally { globalThis.fetch = originalFetch; }
+});
+
 test("show MCP keeps removal and restoration distinct from publishing", async () => {
   const requests: unknown[] = [];
   const id = "16c752aa-0060-42f5-911b-b5ca75b63bb5";
