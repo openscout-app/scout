@@ -46,6 +46,8 @@ export const WORK_COMMAND_HELP = [
   "  scout work wait <workId|runId> [--timeout <sec>] [--json]",
   "  scout work cancel <workId|runId> [--reason <text>] [--json]",
   "  scout work retry <workId> [--attempt <number>]",
+  "  scout work cutover [--status|--dry-run|--apply|--rollback] [--confirm] [--json]",
+  "    Move work_item authority to the Spine. Read-only unless --confirm; see scout work cutover --help.",
   "  scout work approve|revision <runId> --page <route> --round <n> --proof <sha256> [options]",
   "  scout work lifecycle <list|put> [options]",
   "  scout work sweep <list|status|start|approve|revision> [options]",
@@ -170,6 +172,11 @@ export interface ParsedWorkRetryCommand {
   args: string[];
 }
 
+export interface ParsedWorkCutoverCommand {
+  action: "work_cutover";
+  args: string[];
+}
+
 export interface ParsedWorkRunsListCommand {
   action: "work_list";
   swarmOnly: boolean;
@@ -208,7 +215,8 @@ export type ParsedWorkCommand =
   | ParsedWorkRunStatusCommand
   | ParsedWorkRunWaitCommand
   | ParsedWorkRunCancelCommand
-  | ParsedWorkRetryCommand;
+  | ParsedWorkRetryCommand
+  | ParsedWorkCutoverCommand;
 
 const VALID_RUN_STATES = new Set<WorkRunState>(["active", "paused", "completed", "cancelled"]);
 const VALID_PROOF_KINDS = new Set<WorkEvidenceKind>([
@@ -665,6 +673,10 @@ function parseWorkStartArgs(args: string[]): ParsedWorkStartCommand {
 }
 
 export function parseWorkCommandArgs(args: string[]): ParsedWorkCommand | null {
+  // The cutover owns its help, so it is routed before the generic help check.
+  if (args[0] === "cutover") {
+    return { action: "work_cutover", args: args.slice(1) };
+  }
   if (!args.length || args.includes("--help") || args.includes("-h") || args[0] === "help") {
     return null;
   }
@@ -1106,6 +1118,12 @@ export async function runWorkCommand(context: ScoutCommandContext, args: string[
 
   if (parsed.action === "work_retry") {
     await runWorkRetryCommand(context, parsed.args);
+    return;
+  }
+
+  if (parsed.action === "work_cutover") {
+    const { runWorkCutoverCommand } = await import("./work-cutover.ts");
+    await runWorkCutoverCommand(context, parsed.args);
     return;
   }
 

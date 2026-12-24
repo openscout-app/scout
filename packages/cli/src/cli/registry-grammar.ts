@@ -223,6 +223,7 @@ export const SCOUT_COMMAND_GRAMMAR: Record<string, ScoutCommandGrammar> = {
     "wait": node("--timeout="),
     "cancel": node("--reason="),
     "retry": node("--attempt="),
+    "cutover": node("--apply --aux= --batch-size= --confirm --dry-run --json --limit= --node-id= --rollback --spine= --status"),
     "approve": node("--by= --direction= --note= --page= --proof-kind= --proof= --round="),
     "revision": node("--by= --note= --page= --proof-kind= --proof= --round="),
     "lifecycle": node("--dry-run --local", {
