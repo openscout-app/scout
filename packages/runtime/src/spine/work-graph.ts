@@ -29,6 +29,7 @@ export type WorkGraphNode = {
   needs: readonly string[];
   feedsBackTo: readonly string[];
   parentId?: string | null;
+  rootWorkId?: string;
 };
 
 export type WorkGraphArrow = {
@@ -126,7 +127,7 @@ export function computeWorkBackEdges(
   for (const id of order) outgoing.set(id, []);
   for (const source of order) {
     for (const dep of nodes.get(source)?.needs ?? []) {
-      if (dep !== source && nodes.has(dep)) outgoing.get(dep)!.push(source);
+      if (dep !== source && nodes.has(dep)) outgoing.get(dep)?.push(source);
     }
   }
   const backEdges = new Set<string>();
@@ -157,35 +158,48 @@ export function computeWorkBackEdges(
 }
 
 /**
- * Classifies every node of one group. `externalStates` answers for
+ * Classifies every node, isolating cycle detection by swarm root. `externalStates` answers for
  * prerequisites outside the group; a prerequisite neither in the group nor
  * there counts as missing, and blocks.
  */
 export function classifyWorkGraph(
   nodes: readonly WorkGraphNode[],
-  options: { rootOrder?: readonly string[]; externalStates?: ReadonlyMap<string, string> } = {},
+  options: { rootOrder?: readonly string[]; rootOrders?: ReadonlyMap<string, readonly string[]>; externalStates?: ReadonlyMap<string, string> } = {},
 ): WorkGraphClassification {
   validateWorkGraph(nodes);
   const byId = new Map(nodes.map((node) => [node.id, node]));
-  const order = workGraphOrder(byId.keys(), options.rootOrder);
-  const backEdges = computeWorkBackEdges(byId, order);
+  const groups = new Map<string | undefined, string[]>();
+  for (const { id, rootWorkId } of nodes) {
+    const group = groups.get(rootWorkId) ?? [];
+    group.push(id);
+    groups.set(rootWorkId, group);
+  }
+  const order: string[] = [];
+  const backEdges = new Set<string>();
+  for (const [root, ids] of groups) {
+    const tasks = (root && options.rootOrders?.get(root)) || options.rootOrder;
+    const ordered = workGraphOrder(ids, tasks);
+    order.push(...ordered);
+    // collectSiblingNodes limits DFS to listed siblings, but unlisted nodes
+    // still need a classification and can satisfy ordinary prerequisites.
+    const listed = tasks?.length ? new Set(tasks) : null;
+    const candidates = listed ? ordered.filter(id => listed.has(id)) : ordered;
+    for (const edge of computeWorkBackEdges(byId, candidates)) backEdges.add(edge);
+  }
   const classified = new Map<string, WorkNodeClassification>();
   for (const id of order) {
     const node = byId.get(id)!;
     const unmetNeeds: string[] = [];
-    const loopTargets: string[] = [];
+    const loopTargets = new Set(node.feedsBackTo);
     for (const dep of node.needs) {
       if (backEdges.has(`${dep}->${id}`)) {
-        loopTargets.push(dep);
+        loopTargets.add(dep);
         continue;
       }
       const state = byId.get(dep)?.state ?? options.externalStates?.get(dep);
       if (state !== "done") unmetNeeds.push(dep);
     }
-    for (const target of node.feedsBackTo) {
-      if (!loopTargets.includes(target)) loopTargets.push(target);
-    }
-    classified.set(id, { unmetNeeds, loopTargets, blocked: unmetNeeds.length > 0 });
+    classified.set(id, { unmetNeeds, loopTargets: [...loopTargets], blocked: unmetNeeds.length > 0 });
   }
   return { order, backEdges, nodes: classified };
 }

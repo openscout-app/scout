@@ -3,12 +3,10 @@
  * authority from the broker store (`control-plane.sqlite`, the "aux" store)
  * to the Spine (`spine.sqlite`, `work.commit`).
  *
- * Nothing here writes to either live file. Both are opened with the SQLite
- * read-only flag and `PRAGMA query_only = ON`, and every read of one run
- * happens inside one deferred read transaction per file, so a live broker
- * that keeps writing cannot tear the snapshot between pages. The rehearsal
- * stages into a fresh in-memory Spine (`initializeSpineSchema` +
- * `applyWorkMigrationPreflight`) through the real `work-codec` and
+ * Live handles are read-only. Aux paging uses a pinned read transaction;
+ * VACUUM INTO snapshots the Spine (including WAL) before inventory and
+ * staging, so preview checks and writes see the same starting state.
+ * The disposable copy goes through the real work-codec and
  * `executeWorkCommit` path, verifies parity, and throws the staged copy away.
  * It never calls the broker, so it emits no flights, wakes or notifications.
  *
@@ -27,7 +25,9 @@
  * decode against `SQLiteControlPlaneStore` itself.
  */
 import { createHash } from "node:crypto";
-import { existsSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import {
   WORK_CLAIM_METADATA_KEY,
   WORK_REVISION_METADATA_KEY,
@@ -498,6 +498,7 @@ function inventoryBlockers(inventory: Omit<CutoverInventory, "blockers">): strin
   const { aux, spine, board } = inventory;
   if (!aux.hasCollaborationTables) blockers.push("The aux store has no collaboration_records/collaboration_events tables.");
   if (!spine.initialized) blockers.push("The Spine store is not initialized (no store_meta row).");
+  if (aux.claims.active > 0) blockers.push(`Settle ${aux.claims.active} active work claim(s) in aux before cutover.`);
   if (aux.malformedJsonRecords > 0) blockers.push(`${aux.malformedJsonRecords} aux record(s) hold malformed JSON.`);
   if (aux.events.orphan > 0) blockers.push(`${aux.events.orphan} aux collaboration event(s) name a missing record.`);
   if (spine.foreignAuthorityWork > 0) blockers.push(`${spine.foreignAuthorityWork} preview work row(s) carry a foreign authority node.`);
@@ -666,7 +667,6 @@ type GraphEntry = {
   parentId: string | null;
   /** Null when the record has no `metadata.workSwarmNode`. */
   rootWorkId: string | null;
-  swarmNode: boolean;
   needs: string[];
   feedsBackTo: string[];
   rootOrder?: string[];
@@ -690,7 +690,8 @@ function buildSourceGraphIndex(aux: Db, batchSize: number): Map<string, GraphEnt
       `SELECT id, state, parent_id,
          CASE WHEN json_valid(detail_json) AND json_type(detail_json, '${NODE_SQL_PATH}') = 'object'
               THEN json_extract(detail_json, '${NODE_SQL_PATH}') END AS node_json,
-         CASE WHEN json_valid(detail_json) AND json_type(detail_json, '$.metadata.workSwarm.taskWorkIds') = 'array'
+         CASE WHEN json_valid(detail_json) AND json_extract(detail_json, '$.metadata.workSwarm.version') = 1
+              AND json_type(detail_json, '$.metadata.workSwarm.taskWorkIds') = 'array'
               THEN json_extract(detail_json, '$.metadata.workSwarm.taskWorkIds') END AS order_json
        FROM collaboration_records WHERE kind = 'work_item' AND id > ? ORDER BY id LIMIT ?`,
     ).all(cursor, batchSize);
@@ -701,7 +702,6 @@ function buildSourceGraphIndex(aux: Db, batchSize: number): Map<string, GraphEnt
       index.set(row.id, {
         state: row.state,
         parentId: row.parent_id,
-        swarmNode: isPlainObject(node),
         rootWorkId: isPlainObject(node) && typeof node.rootWorkId === "string" ? node.rootWorkId : null,
         needs: isPlainObject(node) ? [...new Set(stringArray(node.needs))].sort() : [],
         feedsBackTo: isPlainObject(node) ? [...new Set(stringArray(node.feedsBackTo))].sort() : [],
@@ -733,11 +733,10 @@ function buildStagedGraphIndex(staged: Db): Map<string, GraphEntry> {
     index.set(row.id, {
       state: row.status,
       parentId: typeof data.parentId === "string" ? data.parentId : null,
-      swarmNode: isPlainObject(node),
       rootWorkId: isPlainObject(node) && typeof node.rootWorkId === "string" ? node.rootWorkId : null,
       needs: sets.needs,
       feedsBackTo: sets.feedsBackTo,
-      ...(isPlainObject(swarm) && Array.isArray(swarm.taskWorkIds) ? { rootOrder: stringArray(swarm.taskWorkIds) } : {}),
+      ...(isPlainObject(swarm) && swarm.version === 1 && Array.isArray(swarm.taskWorkIds) ? { rootOrder: stringArray(swarm.taskWorkIds) } : {}),
     });
   }
   return index;
@@ -752,28 +751,21 @@ function classifyIndex(
   index: ReadonlyMap<string, GraphEntry>,
   externalStates: ReadonlyMap<string, string>,
 ): { nodes: Map<string, WorkNodeClassification>; backEdges: number } {
-  const groups = new Map<string, WorkGraphNode[]>();
+  const nodes: WorkGraphNode[] = [];
+  const rootOrders = new Map<string, readonly string[]>();
   for (const [id, entry] of index) {
-    if (!entry.swarmNode) continue;
-    const key = entry.rootWorkId ?? "";
-    const group = groups.get(key) ?? [];
-    group.push({
+    if (entry.rootOrder) rootOrders.set(id, entry.rootOrder);
+    if (entry.rootWorkId === null) continue;
+    nodes.push({
       id,
+      rootWorkId: entry.rootWorkId,
       state: entry.state,
       needs: entry.needs.filter((target) => target !== id),
       feedsBackTo: entry.feedsBackTo.filter((target) => target !== id),
-      parentId: null,
     });
-    groups.set(key, group);
   }
-  const nodes = new Map<string, WorkNodeClassification>();
-  let backEdges = 0;
-  for (const [rootId, group] of [...groups.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) {
-    const result = classifyWorkGraph(group, { rootOrder: index.get(rootId)?.rootOrder, externalStates });
-    backEdges += result.backEdges.size;
-    for (const [id, classification] of result.nodes) nodes.set(id, classification);
-  }
-  return { nodes, backEdges };
+  const result = classifyWorkGraph(nodes, { rootOrders, externalStates });
+  return { nodes: result.nodes, backEdges: result.backEdges.size };
 }
 
 /** Ids on a parent cycle among work items (descendants of a cycle are not on it). */
@@ -831,7 +823,7 @@ function sameClassification(a: WorkNodeClassification | undefined, b: WorkNodeCl
 }
 
 /**
- * Stages every aux work item into a disposable in-memory Spine through the
+ * Stages every aux work item into a disposable Spine snapshot through the
  * real codec and `work.commit`, then proves record, event, claim, revision,
  * edge and readiness parity. Both live stores stay untouched.
  */
@@ -847,15 +839,41 @@ export function rehearseWorkCutover(options: CutoverRehearsalOptions): CutoverRe
   const nodeId = options.nodeId;
 
   let aux: Db | undefined;
-  let spine: Db | undefined;
+  let tempDir: string | undefined;
   let staged: Db | undefined;
   try {
     aux = openReadOnlySnapshot(options.auxPath, "aux");
-    spine = openReadOnlySnapshot(options.spinePath, "spine");
+    const path = options.spinePath;
+    if (path === ":memory:") {
+      // Explicit synthetic fixture only. Missing files never fall back here.
+      staged = openRuntimeSqliteDatabase(path, { create: true });
+      initializeSpineSchema(staged, { nodeId });
+    } else {
+      if (!path || !existsSync(path)) {
+        throw new CutoverRehearsalError("source_missing", `Spine store ${path} does not exist.`);
+      }
+      tempDir = mkdtempSync(join(tmpdir(), "scout-rehearsal-"));
+      const copy = join(tempDir, "spine-rehearsal.sqlite");
+      try {
+        // VACUUM owns its transaction and must be allowed to write the destination.
+        const live = openRuntimeSqliteDatabase(path, { readonly: true });
+        try {
+          live.exec("PRAGMA busy_timeout = 5000;");
+          live.query("VACUUM INTO ?").run(copy);
+        } finally {
+          live.close?.();
+        }
+        staged = openRuntimeSqliteDatabase(copy, { create: false });
+      } catch (error) {
+        throw new CutoverRehearsalError("source_unreadable", `Cannot snapshot Spine ${path}: ${(error as Error).message}`);
+      }
+    }
+    const spine = staged;
     const inventory = buildInventory(aux, spine, options, now, batchSize, sampleLimit);
-
-    staged = openRuntimeSqliteDatabase(":memory:", { create: true });
-    initializeSpineSchema(staged, { nodeId });
+    if (inventory.spine.nodeId !== null && inventory.spine.nodeId !== nodeId) {
+      inventory.blockers.push(`nodeId mismatch: requested ${nodeId}, live Spine belongs to ${inventory.spine.nodeId}.`);
+    }
+    if (!inventory.spine.initialized) initializeSpineSchema(staged, { nodeId });
     const preflight = applyWorkMigrationPreflight(staged);
 
     const quarantine = new Quarantine(quarantineLimit);
@@ -1004,6 +1022,7 @@ export function rehearseWorkCutover(options: CutoverRehearsalOptions): CutoverRe
         }
       }
 
+      const previewRevs = new Map<string, number>();
       if (batch.size > 0 && spineHasWork) {
         const ids = [...batch.keys()];
         for (const row of spine.query<{ id: string }>(`SELECT id FROM work WHERE id IN (${placeholders(ids.length)}) ORDER BY id`).all(...ids)) {
@@ -1012,7 +1031,8 @@ export function rehearseWorkCutover(options: CutoverRehearsalOptions): CutoverRe
           let previewHash: string | null = null;
           try { previewHash = preview ? normalizedWorkRecordHash(decodeWorkRead(preview).record) : null; } catch {}
           const sameAuthority = preview?.authorityNodeId === inventory.spine.nodeId;
-          if (previewHash === source.hash && sameAuthority) {
+          if (preview && previewHash === source.hash && sameAuthority) {
+            previewRevs.set(row.id, preview.rev);
             counters.previewMatches += 1;
             continue;
           }
@@ -1060,7 +1080,7 @@ export function rehearseWorkCutover(options: CutoverRehearsalOptions): CutoverRe
         counters.stagedEvents += result.eventIds.length;
       };
       if (batch.size > 0) {
-        const changes = [...batch.values()].map(({ record }) => ({ record, expectedRev: 0 }));
+        const changes = [...batch.values()].map(({ record }) => ({ record, expectedRev: previewRevs.get(record.id) ?? 0 }));
         try {
           commitChanges(changes, "stage");
         } catch {
@@ -1275,7 +1295,7 @@ export function rehearseWorkCutover(options: CutoverRehearsalOptions): CutoverRe
         revisions: { checked: revisions.checked, matched: revisions.matched, mismatched: revisions.mismatched.toJSON() },
         graph: graphParity,
       };
-      const blockers = [...inventory.blockers.filter((blocker) => !/local_board_claims/.test(blocker))];
+      const blockers = [...inventory.blockers.filter((blocker) => !/^\d+ local_board_claims/.test(blocker))];
       const truncatedRun = extra?.truncated ?? false;
       if (truncatedRun) blockers.push(`The rehearsal stopped at limit ${limit}; rehearse every work item before the cutover.`);
       if (quarantine.size > 0) {
@@ -1297,8 +1317,8 @@ export function rehearseWorkCutover(options: CutoverRehearsalOptions): CutoverRe
         inventory,
         source: { workItemsRead: counters.workItemsRead, eventsRead: counters.eventsRead, questions: inventory.aux.questions },
         staged: {
-          workItems: count(staged!, "SELECT COUNT(*) AS n FROM work"),
-          events: count(staged!, "SELECT COUNT(*) AS n FROM work_event"),
+          workItems: counters.stagedWork,
+          events: counters.stagedEvents,
           edges: edgeCounts,
           commits: counters.commits,
           previewMatches: counters.previewMatches,
@@ -1314,7 +1334,7 @@ export function rehearseWorkCutover(options: CutoverRehearsalOptions): CutoverRe
     }
   } finally {
     try { staged?.close?.(); } catch {}
-    closeSnapshot(spine);
     closeSnapshot(aux);
+    if (tempDir) rmSync(tempDir, { recursive: true, force: true });
   }
 }

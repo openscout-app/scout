@@ -1,4 +1,4 @@
-import { validateCollaborationRecord, type CollaborationEvent, type WorkItemRecord } from "@openscout/protocol";
+import { workSwarmNodeOf, workSwarmRootOf, validateCollaborationRecord, type CollaborationEvent, type WorkItemRecord } from "@openscout/protocol";
 import type { ControlPlaneSqliteDatabase as Db, ControlPlaneSqliteTransactionalDatabase as Aux } from "../sqlite-adapter.js";
 import type { VercelBoardWireTask as Task } from "../vercel-board/wire.js";
 import type { SpineCommand, SpineConversationRecord, SpineMessageRecord } from "./types.js";
@@ -89,16 +89,14 @@ export function planLocalBoardDrain(auxDb: Aux, opts: LocalBoardDrainOptions) {
   const quarantine: string[] = [];
   const mappings: WorkLegacyMapping[] = [];
   const revisions = new Map<string, number>();
-  const nodes: Array<{ id: string; state: string; needs: string[]; feedsBackTo: string[] }> = [];
   const byId = new Map(posts.map(p => [p.id, p]));
   const parent = new Map<string, string>();
   const rootOrder: string[] = [];
-  function add(oldId: string, record: WorkItemRecord, needs: string[], rev = 0) {
+  function add(oldId: string, record: WorkItemRecord, rev = 0) {
     const errors = validateCollaborationRecord(record);
     if (errors.length) throw new Error(oldId + ": " + errors.join("; "));
     records.push(record);
     revisions.set(record.id, rev);
-    nodes.push({ id: record.id, state: record.state, needs, feedsBackTo: [] });
     mappings.push({ source, oldId, kind: "work", newId: record.id, digest: digest(record) });
   }
 
@@ -120,7 +118,7 @@ export function planLocalBoardDrain(auxDb: Aux, opts: LocalBoardDrainOptions) {
       createdById, ownerId: createdById, nextMoveOwnerId: createdById, state: "open", acceptanceState: "none",
       createdAt: batch.created_at, updatedAt: batch.created_at,
       metadata: { localBoard: { sourceInstance, batchId: batch.batch_id }, workSwarm: { version: 1, leadActorId: createdById, deputizeLead: false, parentWorkId: null, taskWorkIds } },
-    }, []);
+    });
   }
 
   const tasks = new Map<string, string>();
@@ -158,6 +156,11 @@ export function planLocalBoardDrain(auxDb: Aux, opts: LocalBoardDrainOptions) {
     if (task.state === "claimed" || !Object.hasOwn(states, task.state)) throw new Error("Unsupported task: " + p.id);
     const needs = [...new Set(task.needs.map(work))].sort();
     const role = task.for ?? labels.for ?? null;
+    // The canonical claim path cannot yet enforce local role restrictions.
+    if (role || (task as Task & { claimBlocked?: boolean }).claimBlocked) {
+      quarantine.push(p.id);
+      continue;
+    }
     const parentId = parent.get(p.id);
     tasks.set(p.id, workId);
     add(p.id, {
@@ -169,7 +172,7 @@ export function planLocalBoardDrain(auxDb: Aux, opts: LocalBoardDrainOptions) {
           claimBlocked: !!role, result: task.result, reason: task.reason, blocked: task.blocked },
         workSwarmNode: { key: p.id, rootWorkId: parentId ?? workId, needs, feedsBackTo: [] },
       },
-    }, needs, promotion(p.id)?.expectedRev);
+    }, promotion(p.id)?.expectedRev);
   }
 
   for (const { payload_json, ...row } of history) {
@@ -191,12 +194,24 @@ export function planLocalBoardDrain(auxDb: Aux, opts: LocalBoardDrainOptions) {
     events.push(event);
     mappings.push({ source, oldId, kind: "work_event", newId: event.id, digest: digest(event) });
   }
-  const readiness = classifyWorkGraph(nodes, { rootOrder }).nodes;
+  const readiness = drainReadiness(records);
   return { source, nodeId, conversations, messages, records, events, archive, tombstones, clients, quarantine,
     mappings, revisions, readiness, rootOrder };
 }
 
 type Plan = ReturnType<typeof planLocalBoardDrain>;
+
+function drainReadiness(records: WorkItemRecord[]) {
+  const rootOrders = new Map<string, readonly string[]>();
+  const nodes = records.map(record => {
+    const root = workSwarmRootOf(record);
+    if (root) rootOrders.set(record.id, root.taskWorkIds);
+    const node = workSwarmNodeOf(record);
+    return { id: record.id, state: record.state, rootWorkId: node?.rootWorkId,
+      needs: node?.needs ?? [], feedsBackTo: node?.feedsBackTo ?? [] };
+  });
+  return classifyWorkGraph(nodes, { rootOrders }).nodes;
+}
 
 function verifyDrain(db: Db, plan: Plan) {
   const counts = new Map<string, number>();
@@ -214,14 +229,14 @@ function verifyDrain(db: Db, plan: Plan) {
     const row = db.query<{ message_count: number }>("SELECT message_count FROM conversation WHERE id = ?").get(c.id);
     if (row?.message_count !== (counts.get(c.id) ?? 0)) throw new Error("Drain count mismatch: " + c.id);
   }
-  const nodes = plan.records.map(record => {
+  const storedRecords = plan.records.map(record => {
     const row = readWorkRow(db, record.id);
     if (!row || digest(decodeWorkRead(row).record) !== digest(record)) throw new Error("Drain work mismatch: " + record.id);
-    return { id: record.id, state: row.status, needs: row.needs, feedsBackTo: row.feedsBackTo };
+    return decodeWorkRead(row).record;
   });
-  const actual = classifyWorkGraph(nodes, { rootOrder: plan.rootOrder });
+  const actual = drainReadiness(storedRecords);
   for (const [id, expected] of plan.readiness) {
-    if (digest(actual.nodes.get(id)) !== digest(expected)) throw new Error("Drain readiness mismatch: " + id);
+    if (digest(actual.get(id)) !== digest(expected)) throw new Error("Drain readiness mismatch: " + id);
   }
   for (const event of plan.events) {
     const stored = readWorkEventRow(db, event.id);
@@ -233,17 +248,71 @@ function verifyDrain(db: Db, plan: Plan) {
 
 /**
  * Omit target for a read-only rehearsal. Supply only an offline, disposable
- * writer with the source frozen. Work and native commands own separate
- * transactions: discard a failed stage or retry the identical snapshot.
+ * writer with the source frozen. Native commands and work share the
+ * writer transaction, including verification and replay bookkeeping.
  * The outer cutover owns schema_version and publication.
  */
 export function executeLocalBoardDrain(auxDb: Aux, opts: LocalBoardDrainOptions, target?: SpineWriter) {
   const plan = planLocalBoardDrain(auxDb, opts);
   if (!target) return plan;
-  if (plan.quarantine.length) throw new Error("Resolve quarantined identities: " + plan.quarantine.join(", "));
+  if (plan.quarantine.length) throw new Error("Resolve quarantined board entries: " + plan.quarantine.join(", "));
   if (target.head().nodeId !== plan.nodeId) throw new Error("Wrong drain target node");
-  const db = target.db;
+  const requesterId = plan.source;
+  const commands: SpineCommand[] = [
+    ...plan.conversations.map(record => ({
+      op: "conversation.put" as const, requesterId, idem: record.id, record, ts: record.createdAt,
+    })),
+    ...plan.messages.map(record => ({
+      op: "message.post" as const, requesterId, idem: record.id, record, ts: record.createdAt,
+    })),
+  ];
+  target.commitBatch(commands, { beforeCommitInTx() {
+    writeDrain(target.db, plan, opts);
+  } });
+  return plan;
+}
+
+// work.commit and preflight each own BEGIN IMMEDIATE. Within the writer's
+// transaction scope those boundaries to a savepoint on the same connection.
+function writeDrain(connection: Db, plan: Plan, opts: LocalBoardDrainOptions) {
+  const db: Db = {
+    query: connection.query.bind(connection),
+    exec(sql) {
+      switch (sql) {
+        case "BEGIN IMMEDIATE;": return connection.exec("SAVEPOINT drain_work");
+        case "COMMIT;": return connection.exec("RELEASE drain_work");
+        case "ROLLBACK;": return connection.exec("ROLLBACK TO drain_work; RELEASE drain_work");
+        default: return connection.exec(sql);
+      }
+    },
+  };
   if (!applyWorkMigrationPreflight(db).ready) throw new Error("Work migration preflight failed");
+  const requesterId = plan.source;
+  const records = new Map(plan.records.map(record => [record.id, record]));
+  for (const mapping of plan.mappings) {
+    if (mapping.kind !== "work") continue;
+    const link = opts.verifiedPromotions?.get(mapping.oldId);
+    if (link?.sourceInstance !== opts.sourceInstance || link.workId !== mapping.newId) continue;
+    const current = readWorkRow(db, link.workId);
+    if (!current) continue;
+    const native = decodeWorkRead(current).record;
+    const record = records.get(link.workId)!;
+    // Board state and edges win; retain native creation provenance and
+    // extensions, including annotations inside the two imported namespaces.
+    const metadata = { ...native.metadata, ...record.metadata };
+    for (const key of ["localBoard", "workSwarmNode"]) {
+      const prior = native.metadata?.[key];
+      const incoming = record.metadata?.[key];
+      if (prior && typeof prior === "object" && incoming && typeof incoming === "object") {
+        metadata[key] = { ...prior, ...incoming };
+      }
+    }
+    Object.assign(record, {
+      ...native, ...record, metadata, createdById: native.createdById, createdAt: native.createdAt,
+      updatedAt: Math.max(native.updatedAt, record.updatedAt),
+    });
+    mapping.digest = digest(record);
+  }
   // v3 work_legacy_map only admits work and work_event. Keep the remaining
   // replay keys and inert history together, scoped to this source snapshot.
   db.exec("CREATE TABLE IF NOT EXISTS local_board_drain (source TEXT PRIMARY KEY, manifest TEXT NOT NULL)");
@@ -257,9 +326,7 @@ export function executeLocalBoardDrain(auxDb: Aux, opts: LocalBoardDrainOptions,
       throw new Error("Stage contains deleted board content: " + tombstone.oldId);
     }
   }
-  const requesterId = plan.source;
   const changes = plan.records.map(record => ({ record, expectedRev: plan.revisions.get(record.id)! }));
-  const records = new Map(plan.records.map(record => [record.id, record]));
   // A single work commit groups events by work. Append contiguous runs
   // separately so interleaved source tasks retain their global log order.
   const revisions = new Map<string, number>();
@@ -280,18 +347,7 @@ export function executeLocalBoardDrain(auxDb: Aux, opts: LocalBoardDrainOptions,
       changes: [{ record: records.get(recordId)!, expectedRev: revisions.get(recordId)!, events }],
     });
   }
-  const commands: SpineCommand[] = [
-    ...plan.conversations.map(record => ({
-      op: "conversation.put" as const, requesterId, idem: record.id, record, ts: record.createdAt,
-    })),
-    ...plan.messages.map(record => ({
-      op: "message.post" as const, requesterId, idem: record.id, record, ts: record.createdAt,
-    })),
-  ];
-  target.commitBatch(commands, { beforeCommitInTx() {
-    for (const mapping of plan.mappings) recordWorkLegacyMapping(db, mapping);
-    db.query("INSERT OR IGNORE INTO local_board_drain VALUES (?, ?)").run(plan.source, manifest);
-    verifyDrain(db, plan);
-  } });
-  return plan;
+  for (const mapping of plan.mappings) recordWorkLegacyMapping(db, mapping);
+  db.query("INSERT OR IGNORE INTO local_board_drain VALUES (?, ?)").run(plan.source, manifest);
+  verifyDrain(db, plan);
 }
