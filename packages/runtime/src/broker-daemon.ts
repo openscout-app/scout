@@ -2483,6 +2483,7 @@ const storageMaintenance = new BrokerStorageMaintenance({
     }
     signal.throwIfAborted();
     sharedControlPlaneStore?.reclaimFreelistIfOpen({ maxPages: 512 });
+    spineBridge.kernel.writer.reclaimFreePages();
     signal.throwIfAborted();
     try {
       const supportPaths = resolveOpenScoutSupportPaths();
@@ -2498,6 +2499,9 @@ const storageMaintenance = new BrokerStorageMaintenance({
         if (endpoint.state === "offline" || endpoint.metadata?.staleLocalRegistration === true) continue;
         activeAgentIds.add(endpoint.agentId);
         if (endpoint.sessionId) activeAgentIds.add(endpoint.sessionId);
+        for (const id of [endpoint.metadata?.threadId, endpoint.metadata?.externalSessionId]) {
+          if (typeof id === "string" && id) activeAgentIds.add(id);
+        }
       }
       const pullback = await stateStorageBudget.enforce({
         signal,

@@ -1,8 +1,9 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+import { compactControlPlaneSqlite } from "../state-storage-budget.js";
 import { openRuntimeSqliteDatabase } from "../sqlite-adapter.js";
 import { createSpineDaemonBridge, type SpineDaemonBridge } from "./daemon-bridge.js";
 import {
@@ -91,6 +92,50 @@ describe("request_receipt retention", () => {
     expect(replay.seq).toBe(first.seq);
     expect(replay.rev).toBe(first.rev);
     expect(replay.record).toEqual(first.record);
+  });
+
+  test("compact echoes replay the original after an update and never accept a changed payload", () => {
+    const { writer } = createKernel();
+    const cmd = { op: "actor.put", idem: "first", record: { id: "a", kind: "agent", displayName: "A".repeat(5000) } } as const;
+    const first = writer.commit(cmd);
+    expect(writer.db.query("SELECT result_json FROM request_receipt").get()).toEqual({ result_json: null });
+    const changed = { ...cmd, record: { ...cmd.record, displayName: "B" } };
+    writer.commit({ ...changed, idem: "second" });
+    expect(writer.commit(cmd)).toEqual({ ...first, replayed: true });
+    expect(() => writer.commit(changed)).toThrow(expect.objectContaining({ code: "idempotency_conflict" }));
+    expect(SPINE_RECEIPT_RETENTION_DEFAULT_MS).toBe(DAY_MS);
+  });
+
+  test("incremental maintenance returns bounded batches of receipt pages to disk", () => {
+    const { writer } = createKernel();
+    const db = writer.db;
+    expect(db.query("PRAGMA auto_vacuum").get()).toEqual({ auto_vacuum: 2 });
+    for (let i = 0; i < 100; i++) {
+      writer.commit({ ...conversationPut("same", "x".repeat(32_000)), idem: String(i) });
+    }
+    db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+    const before = statSync(writer.dbPath).size;
+    expect(writer.pruneExpiredReceipts({ now: Date.now() + 2 * DAY_MS }).deleted).toBe(100);
+    const free = () => db.query<{ freelist_count: number }>("PRAGMA freelist_count").get()!.freelist_count;
+    const initial = free();
+    expect(initial).toBeGreaterThan(512);
+    writer.reclaimFreePages();
+    expect(initial - free()).toBe(512);
+    expect(statSync(writer.dbPath).size).toBeLessThan(before);
+    writer.reclaimFreePages();
+    expect(free()).toBe(0);
+  });
+
+  test("offline compact upgrades a legacy standalone Spine only with disk headroom", async () => {
+    const root = tempDir();
+    const path = join(root, "spine.sqlite");
+    const legacy = openRuntimeSqliteDatabase(path, { create: true });
+    legacy.exec("PRAGMA auto_vacuum=NONE; CREATE TABLE store_meta(singleton INTEGER PRIMARY KEY, schema_version INTEGER); INSERT INTO store_meta VALUES(1,2);");
+    legacy.close?.();
+    const dbPath = join(root, "control-plane.sqlite");
+    expect((await compactControlPlaneSqlite({ dbPath, dryRun: true })).spine).toMatchObject({ autoVacuumBefore: 0, vacuumed: false });
+    expect((await compactControlPlaneSqlite({ dbPath, freeDiskBytes: 1 })).spine?.blockedReason).toContain("free disk");
+    expect((await compactControlPlaneSqlite({ dbPath })).spine).toMatchObject({ autoVacuumBefore: 0, autoVacuumAfter: 2, vacuumed: true });
   });
 
   test("a future event time does not extend receipt retention", () => {
@@ -400,13 +445,14 @@ describe("daemon bridge receipt pruning", () => {
     expect(receiptCount(keepForever.kernel)).toBe(1);
 
     const fromEnv = await createBridge({
-      env: { OPENSCOUT_SPINE_RECEIPT_RETENTION_MS: String(DAY_MS), OPENSCOUT_SPINE_RECEIPT_PRUNE_INTERVAL_MS: "0" },
+      env: { OPENSCOUT_SPINE_RECEIPT_RETENTION_MS: String(3 * DAY_MS), OPENSCOUT_SPINE_RECEIPT_PRUNE_INTERVAL_MS: "0" },
     });
-    expect(fromEnv.status().receiptPrune).toMatchObject({ enabled: false, retentionMs: DAY_MS, intervalMs: 0 });
+    expect(fromEnv.status().receiptPrune).toMatchObject({ enabled: false, retentionMs: 3 * DAY_MS, intervalMs: 0 });
     const now = Date.now();
     fromEnv.kernel.writer.commit(conversationPut("conv_env_old"));
     fromEnv.kernel.writer.commit(conversationPut("conv_env_new"));
-    backdateReceipts(fromEnv.kernel, now - 2 * DAY_MS, "request_id = 'idem_conv_env_old'");
+    backdateReceipts(fromEnv.kernel, now - 4 * DAY_MS, "request_id = 'idem_conv_env_old'");
+    backdateReceipts(fromEnv.kernel, now - 2 * DAY_MS, "request_id = 'idem_conv_env_new'");
     expect((await fromEnv.runReceiptPrune(now)).deleted).toBe(1);
     expect(fromEnv.kernel.reader.hasReceipt("conversation.put", "idem_conv_env_new")).toBe(true);
   });

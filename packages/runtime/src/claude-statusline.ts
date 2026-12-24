@@ -3,6 +3,7 @@ import { appendFile, mkdir, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative } from "node:path";
 
+import { trimStatuslineHistory } from "./statusline-history.js";
 import { readBoundedClaudeFile } from "./claude-session-records.js";
 
 import { resolveOpenScoutSupportPaths } from "./support-paths.js";
@@ -145,6 +146,8 @@ export async function captureClaudeStatuslineSnapshot(
     appendFile(historyPath, `${line}\n`, "utf8"),
     ...(sessionSnapshotPath ? [writeFile(sessionSnapshotPath, `${line}\n`, "utf8")] : []),
   ]);
+
+  trimStatuslineHistory(historyPath);
 
   return {
     captured: true,

@@ -54,8 +54,8 @@ export const SPINE_INSERT_LOG_CMD_SQL = "INSERT INTO log (ts, coll, id, rev, op,
 export const SPINE_INSERT_LOG_GC_SQL = "INSERT INTO log (ts, coll, id, rev, op, idem) VALUES (?1, 'endpoint', ?2, ?3, 'del', NULL)";
 export const SPINE_INSERT_RECEIPT_SQL =
   "INSERT INTO request_receipt (requester_id, operation, request_id, payload_hash, seq, coll, record_id, rev, result_json, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)";
-/** Default lifetime of an idempotency receipt: retries older than this are new requests. */
-export const SPINE_RECEIPT_RETENTION_DEFAULT_MS = 7 * 24 * 60 * 60 * 1000;
+/** Replay window. After expiry log.idem still rejects duplicate writes. */
+export const SPINE_RECEIPT_RETENTION_DEFAULT_MS = 24 * 60 * 60 * 1000;
 /** Largest number of receipts one prune transaction may delete. */
 export const SPINE_RECEIPT_PRUNE_MAX_BATCH = 5000;
 export const SPINE_RECEIPT_PRUNE_DEFAULT_BATCH = 1000;
@@ -1091,6 +1091,15 @@ export class SpineWriter {
     return { deleted, cutoff, hasMore: deleted >= limit };
   }
 
+  /** One bounded pass, even after the receipt backlog has drained. Do not
+   * block on WAL readers: a later checkpoint can finish the truncation. */
+  reclaimFreePages(): void {
+    if (this.closed) throw new Error("SpineWriter is closed.");
+    if (this.db.query<{ auto_vacuum: number }>("PRAGMA auto_vacuum").get()?.auto_vacuum !== 2) return;
+    if (!this.db.query<{ freelist_count: number }>("PRAGMA freelist_count").get()?.freelist_count) return;
+    this.db.exec("PRAGMA incremental_vacuum(512); PRAGMA wal_checkpoint(PASSIVE);");
+  }
+
   /**
    * Explicit maintenance only: rewrites the database file to return free pages
    * (for example after pruning a large receipt backlog) to the filesystem.
@@ -1110,7 +1119,7 @@ export class SpineWriter {
       if (result?.busy) throw new Error("WAL checkpoint busy; retry reclaimSpace after active readers finish.");
     };
     checkpoint();
-    this.db.exec("VACUUM;");
+    this.db.exec("PRAGMA auto_vacuum = INCREMENTAL; VACUUM;");
     checkpoint();
     const pagesAfter = pragma("page_count");
     return {
@@ -1244,7 +1253,10 @@ export class SpineWriter {
         coll: receipt.coll,
         id: receipt.record_id,
         rev: receipt.rev,
-        record: receipt.result_json ? (JSON.parse(receipt.result_json) as SpineRecordObject) : null,
+        // A NULL snapshot on a record write means the command itself was
+        // the exact result. Only reconstruct after verifying its semantic hash.
+        record: receipt.result_json ? JSON.parse(receipt.result_json)
+          : "record" in cmd && commandMeta(cmd).logOp === "put" ? JSON.parse(JSON.stringify(cmd.record)) : null,
       };
     }
 
@@ -1299,7 +1311,10 @@ export class SpineWriter {
     }
 
     const committedRecord = this.applyDomainInTx(cmd, seq, nextRev, now, preparedMessage, plannedDelivery);
-    const resultJson = committedRecord ? JSON.stringify(committedRecord) : null;
+    // Never re-read mutable state on retry. Omit only verbatim echoes; keep
+    // generated fields (sequence, generation, conversation head, claims, etc.).
+    const echo = "record" in cmd && committedRecord === cmd.record;
+    const resultJson = committedRecord && !echo ? JSON.stringify(committedRecord) : null;
 
     // Receipt age is wall-clock time of the write, not the command's `ts`: replayed
     // and migrated commands carry their original (possibly old) timestamps, and

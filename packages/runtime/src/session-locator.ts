@@ -9,6 +9,7 @@ import { Database } from "bun:sqlite";
 import { closeSync, existsSync, openSync, readdirSync, readSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, join, resolve } from "node:path";
+import * as zlib from "node:zlib";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { isCodexGuardianReview } from "@openscout/agent-sessions/adapters/codex/topology";
@@ -128,7 +129,11 @@ function readFirstJsonlRecords(path: string, maxLines = 8): unknown[] {
     const fd = openSync(path, "r");
     try {
       const head = Buffer.allocUnsafe(SESSION_HEAD_BYTES);
-      text = head.toString("utf8", 0, readSync(fd, head, 0, head.length, 0));
+      const data = head.subarray(0, readSync(fd, head, 0, head.length, 0));
+      text = path.endsWith(".zst")
+        ? zlib.zstdDecompressSync(data, { finishFlush: zlib.constants.ZSTD_e_flush, maxOutputLength: 4 * 1024 * 1024 })
+            .toString("utf8", 0, SESSION_HEAD_BYTES)
+        : data.toString("utf8");
     } finally {
       closeSync(fd);
     }
@@ -216,7 +221,8 @@ function locateCodexSessions(root: string, nativeSessionId: string, codexBackgro
   // Managed Codex rollouts use the thread id as their suffix. Never read
   // every background transcript just to resolve a single reply.
   const suffix = codexBackgroundHome ? `-${needle}.jsonl` : ".jsonl";
-  const files = walkFiles(root, (name) => name.startsWith("rollout-") && name.toLowerCase().endsWith(suffix));
+  const files = walkFiles(root, (name) => name.startsWith("rollout-")
+    && (name.toLowerCase().endsWith(suffix) || (!!codexBackgroundHome && name.toLowerCase().endsWith(suffix + ".zst"))));
   const hits: LocatedHarnessSession[] = [];
   for (const path of files) {
     const meta = extractCodexMeta(path);

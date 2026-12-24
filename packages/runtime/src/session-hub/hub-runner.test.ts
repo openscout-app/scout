@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -10,6 +10,7 @@ import type {
   HubRunnerOutboundFrame,
 } from "@openscout/protocol";
 
+import { pruneStateStorageBudget } from "../state-storage-budget.js";
 import {
   deliverHookToLocalRunner,
   isLocalHubIngestSocketReady,
@@ -406,6 +407,11 @@ describe("SessionHubRunner end-to-end", () => {
     );
     expect(delivery.delivered).toBe("spool");
     expect(existsSync(delivery.path)).toBe(true);
+    utimesSync(delivery.path, 1, 1);
+    const report = await pruneStateStorageBudget({ supportDirectory: stateDir, controlHome: join(stateDir, "control") },
+      { idleProbe: async () => true });
+    expect(report.compressedItems[0]?.sourcePath).toBe(delivery.path);
+    expect(existsSync(delivery.path)).toBe(false);
 
     const runner = new SessionHubRunner({
       hubUrl: mock.hubUrl,
@@ -428,7 +434,7 @@ describe("SessionHubRunner end-to-end", () => {
       4_000,
       "spooled events drained and pushed",
     );
-    expect(existsSync(delivery.path)).toBe(false);
+    expect(existsSync(report.compressedItems[0]!.archivePath)).toBe(false);
 
     // Also prove HTTP batch fallback endpoint works cleanly.
     const flushed = await (async () => {
