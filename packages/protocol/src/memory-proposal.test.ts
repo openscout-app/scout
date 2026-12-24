@@ -115,6 +115,27 @@ describe("validateMemoryProposal", () => {
     }
   });
 
+  test("short-circuits evidence resolution on excess refs and caps ref length", () => {
+    let calls = 0;
+    const hundred = Array.from({ length: 100 }, (_, i) => ({ kind: "pr" as const, ref: `pr-${i}` }));
+    expect(validateMemoryProposal(proposal({ evidence: hundred }), { resolveEvidence: () => { calls += 1; return true; } }).ok).toBe(false);
+    expect(calls).toBe(0);
+    expect(validateMemoryProposal(proposal({ evidence: [{ kind: "pr", ref: "x".repeat(513) }] })).ok).toBe(false);
+  });
+
+  test("enforces canonical scopes, target files, typed patches and safe timestamps", () => {
+    expect(validateMemoryProposal(proposal({ scope: "repo:openscout-app/scout" })).ok).toBe(true);
+    for (const badScope of ["repo:../x", "room:a\n", "room:c:d", "repo:a/b/c", "room: ", "operator"]) {
+      expect(validateMemoryProposal(proposal({ scope: badScope as never })).ok).toBe(false);
+    }
+    for (const badTarget of ["./x", "a//b", "a\\b.md", "C:\\x", "..\\x", "x\u0000y"]) {
+      expect(validateMemoryProposal(proposal({ kind: "update_guidance", targetFile: badTarget })).ok).toBe(false);
+    }
+    expect(validateMemoryProposal(proposal({ kind: "update_guidance", targetFile: "AGENTS.md", patch: 42 as never })).ok).toBe(false);
+    expect(validateMemoryProposal(proposal({ generatedAt: -1 })).ok).toBe(false);
+    expect(validateMemoryProposal(proposal({ generatedAt: 0.5 })).ok).toBe(false);
+  });
+
   test("guidance edits need a repository-relative target file", () => {
     expect(errorsOf(validateMemoryProposal(proposal({ kind: "update_guidance" }))))
       .toContain("update_guidance requires targetFile");
@@ -197,5 +218,14 @@ describe("resolveProposalVerdict", () => {
   test("a late operator promote cannot override the lapse", () => {
     expect(resolveProposalVerdict(p, { now: after, operatorDecision: "promote", actorIsOperator: true }))
       .toEqual({ status: "lapsed", verdict: "discard", source: "expiry" });
+  });
+
+  test("refuses malformed clocks and non-boolean truthy operator flags", () => {
+    expect(resolveProposalVerdict(p, { now: Number.NaN, operatorDecision: "promote", actorIsOperator: true }).status)
+      .toBe("refused");
+    expect(resolveProposalVerdict({ expiresAt: Number.NaN }, { now: before, operatorDecision: "promote", actorIsOperator: true }).status)
+      .toBe("refused");
+    expect(resolveProposalVerdict(p, { now: before, operatorDecision: "promote", actorIsOperator: "false" as never }).status)
+      .toBe("refused");
   });
 });

@@ -285,6 +285,18 @@ describe("clueVerdict", () => {
       .toBe("moved");
   });
 
+  test("detects drift for newline-bearing and overlong observed Git paths, and marks uncheckable paths unverifiable", () => {
+    const directory = clue({ paths: ["src"] });
+    const deep = `src/${"a/".repeat(260)}file.ts`;
+    expect(deep.length).toBeGreaterThan(500);
+    expect(clueVerdict(directory, { now, currentRev: OTHER_REVISION, revisionIsAncestor: true, changedFiles: ["src/a\nb"] }).verdict)
+      .toBe("moved");
+    expect(clueVerdict(directory, { now, currentRev: OTHER_REVISION, revisionIsAncestor: true, changedFiles: [deep] }).verdict)
+      .toBe("moved");
+    expect(clueVerdict(directory, { now, currentRev: OTHER_REVISION, revisionIsAncestor: true, changedFiles: ["../outside"] }))
+      .toMatchObject({ verdict: "unverifiable", reason: "drift_not_checked", offered: false });
+  });
+
   test("expired at and after the expiry instant, whatever the repository says", () => {
     expect(clueVerdict(subject, { now: subject.expiresAt - 1, currentRev: REVISION }).verdict).toBe("fresh");
     for (const at of [subject.expiresAt, subject.expiresAt + DAY]) {

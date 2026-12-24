@@ -564,11 +564,29 @@ function verdict(kind: ClueVerdictKind, reason: ClueVerdictReason, detail: strin
   };
 }
 
+/**
+ * Normalizes a repository-relative Git path observed from `git diff -z`.
+ * Unlike `normalizeCluePath` for authored clue targets, real Git trees can hold
+ * deeply nested (>260 char) or newline-bearing filenames; discarding them would
+ * falsely report an unchanged clue as fresh.
+ */
+function normalizeObservedGitPath(raw: string): string | null {
+  if (typeof raw !== "string" || !raw || raw.includes("\0") || raw.includes("\\")) return null;
+  if (raw.startsWith("/") || raw.startsWith("~") || WINDOWS_DRIVE_PATTERN.test(raw)) return null;
+  let value = raw;
+  while (value.startsWith("./")) value = value.slice(2);
+  value = value.replace(/\/+$/, "");
+  if (!value || value === ".") return null;
+  const segments = value.split("/");
+  if (segments.some((segment) => segment === "" || segment === "." || segment === "..")) return null;
+  return value;
+}
+
 /** Changed files at or under one of the clue's named paths. */
 export function clueChangedPaths(clue: Pick<ScoutClue, "paths">, changedFiles: readonly string[]): string[] {
   const hits = new Set<string>();
   for (const raw of changedFiles) {
-    const file = normalizeCluePath(raw);
+    const file = normalizeObservedGitPath(raw);
     if (!file) continue;
     if (clue.paths.some((path) => file === path || file.startsWith(`${path}/`))) hits.add(file);
   }
@@ -608,6 +626,9 @@ export function clueVerdict(clue: ScoutClue, input: ClueVerdictInput): ClueVerdi
   const changedPaths = input.changedFiles ? clueChangedPaths(clue, input.changedFiles) : [];
   if (changedPaths.length > 0) {
     return verdict("moved", "paths_changed", `${changedPaths.length} named path(s) changed since the clue's revision`, changedPaths);
+  }
+  if (clue.paths.length > 0 && input.changedFiles?.some((raw) => normalizeObservedGitPath(raw) === null)) {
+    return verdict("unverifiable", "drift_not_checked", "observed changed files included an uncheckable path");
   }
   if (input.revisionIsAncestor === false) {
     return verdict("unverifiable", "revision_not_in_history", "the clue's revision is not an ancestor of the current head");
