@@ -13,7 +13,10 @@ function fixture() {
   const store = new IntegrationSlackEffectStore(database, { currentBindingRevision: () => revision, now: () => now });
   const effect = (eventId = "Ev1", step = "result", threadTs = "100.1") =>
     ({ operationId: "op", eventId, step, channelId: "C1", threadTs, bindingRevision: revision });
-  const key = (eventId = "Ev1", step = "result") => ({ operationId: "op", eventId, step, bindingRevision: revision });
+  const key = (eventId = "Ev1", step = "result") => {
+    const id = { operationId: "op", eventId, step };
+    return { ...id, bindingRevision: revision, attemptNonce: store.get(id)?.attemptNonce ?? "missing" };
+  };
   return { database, store, effect, key, advance: (ms: number) => { now += ms; }, rebind: () => { revision += 1; } };
 }
 
@@ -54,7 +57,7 @@ test("serializes outbound effects per thread until the earlier step closes", () 
 test("the database refuses two open effects in one thread", () => {
   const f = fixture();
   f.store.reserve(f.effect("Ev1"));
-  expect(() => f.database.query("INSERT INTO slack_effect VALUES ('op','Ev9','result','C1','100.1',1,'reserved',NULL,1)").run()).toThrow();
+  expect(() => f.database.query("INSERT INTO slack_effect VALUES ('op','Ev9','result','C1','100.1',1,'reserved',NULL,1,'nonce')").run()).toThrow();
 });
 
 test("an unknown post is never replaced automatically and binds a response only by reconcile", () => {
@@ -75,10 +78,14 @@ test("an unknown post is never replaced automatically and binds a response only 
 test("a definite failure, or an unknown post reconciled as not posted, may be reserved again", () => {
   const f = fixture();
   f.store.reserve(f.effect());
-  f.store.fail(f.key());
+  const first = f.key();
+  f.store.fail(first);
   expect(() => f.store.confirm({ ...f.key(), responseTs: "200.1" })).toThrow(expect.objectContaining({ code: "slack_effect_failed" }));
   expect(f.store.reserve(f.effect()).outcome).toBe("reserved");
 
+  expect(f.key().attemptNonce).not.toBe(first.attemptNonce);
+  expect(() => f.store.confirm({ ...first, responseTs: "200.2" })).toThrow(expect.objectContaining({ code: "slack_effect_stale_attempt" }));
+  expect(() => f.store.reconcile({ ...first, resolution: { posted: false } })).toThrow(/superseded/);
   f.store.markUnknown(f.key());
   f.store.reconcile({ ...f.key(), resolution: { posted: false } });
   expect(f.store.get(f.key())?.state).toBe("failed");
@@ -99,6 +106,7 @@ test("a stale binding cannot reserve, confirm or fail, and only reconcile releas
 
   expect(() => f.store.reconcile({ ...f.key(), bindingRevision: 1, resolution: { posted: false } })).toThrow(expect.objectContaining({ code: "binding_changed" }));
   f.store.reconcile({ ...f.key(), resolution: { posted: false } });
+  expect(() => f.store.reserve(f.effect())).toThrow(expect.objectContaining({ code: "binding_changed" }));
   expect(f.store.reserve(f.effect("Ev2"))).toMatchObject({ outcome: "reserved", effect: { bindingRevision: 2 } });
 });
 
@@ -118,13 +126,20 @@ test("lists open effects for recovery and prunes only closed ones", () => {
   f.store.confirm({ ...f.key("Ev3"), responseTs: "301.1" });
   expect(f.store.listOpen("op").map(e => [e.eventId, e.state])).toEqual([["Ev1", "reserved"], ["Ev2", "unknown"]]);
   f.advance(10_000);
+  expect(f.store.prune("op", 5_000)).toBe(0);
+  expect(f.store.reserve(f.effect("Ev3", "result", "300.1"))).toMatchObject({ outcome: "confirmed", responseTs: "301.1" });
+  f.advance(31 * 86_400_000);
   expect(f.store.prune("op", 5_000)).toBe(1);
   expect(f.database.query("SELECT event_id FROM slack_effect ORDER BY event_id").all()).toEqual([{ event_id: "Ev1" }, { event_id: "Ev2" }]);
 });
 
-test("the schema is idempotent across store instances", () => {
+test("migrates legacy attempts once and preserves their nonce on reopen", () => {
   const f = fixture();
   f.store.reserve(f.effect());
+  f.database.exec("ALTER TABLE slack_effect DROP COLUMN attempt_nonce");
+  const migrated = new IntegrationSlackEffectStore(f.database, { currentBindingRevision: () => 1 });
+  const nonce = migrated.get(f.key())!.attemptNonce;
+  expect(nonce.length).toBeGreaterThan(0);
   const again = new IntegrationSlackEffectStore(f.database, { currentBindingRevision: () => 1 });
-  expect(again.get(f.key())?.state).toBe("reserved");
+  expect(again.get(f.key())).toMatchObject({ state: "reserved", attemptNonce: nonce });
 });

@@ -1,6 +1,7 @@
 import type { VercelBoardTaskState } from "@openscout/protocol";
 import { redactSecrets } from "../continuation/redact.js";
-import type { SpinePeerMirror } from "../spine/peer-mirror.js";
+import type { SpineWriter } from "../spine/writer.js";
+import { SpinePeerMirror } from "../spine/peer-mirror.js";
 import type { SpineChangeEntry } from "../spine/types.js";
 import type { ControlPlaneSqliteTransactionalDatabase as Database } from "../sqlite-adapter.js";
 import { VercelBoardMirror, type VercelBoardTaskEventRow } from "./mirror.js";
@@ -9,8 +10,35 @@ import type { VercelBoardWireMessage } from "./wire.js";
 
 const SCOPE = "coordination/v1";
 export type VercelProjectionBinding = Readonly<{ connectionId: string; generation: string }>;
-type Adapter = Pick<SpinePeerMirror, "readAdapterCursor" | "applyAdapterPage" | "forgetPeer">;
+type Adapter = Pick<VercelProjectionPeer, "readAdapterCursor" | "applyAdapterPage" | "forgetPeer" | "withdrawAdapterPage">;
 type Mutation = Pick<SpineChangeEntry, "id" | "op" | "record"> & { coll: "message" | "work" | "work_event" };
+
+// Spine's ordinary del is irreversible. A withdrawal instead removes only live
+// rows and their handoff dedup markers, atomically with the same page CAS.
+// The mirror DELETE trigger publishes invalidations for existing readers.
+export class VercelProjectionPeer extends SpinePeerMirror {
+  constructor(private readonly projectionWriter: SpineWriter) { super(projectionWriter); }
+
+  withdrawAdapterPage(origin: string, from: string | null, to: string, entries: Mutation[]) {
+    if (!/^vercel:[A-Za-z0-9_-]+$/.test(origin)) throw new Error("Invalid Vercel origin");
+    return this.projectionWriter.writeUnlogged(db => {
+      if (this.readAdapterCursor(origin, SCOPE) !== from) return false;
+      for (const { coll, id } of entries) {
+        if (coll === "work_event") {
+          db.query(`DELETE FROM adapter_handoff WHERE origin_node_id=?1 AND cursor=(
+            SELECT json_extract(data_json,'$.cursor') FROM peer_mirror
+            WHERE origin_node_id=?1 AND coll='work_event' AND id=?2 AND deleted=0)`).run(origin, id);
+        }
+        db.query("DELETE FROM peer_mirror WHERE origin_node_id=?1 AND coll=?2 AND id=?3 AND deleted=0")
+          .run(origin, coll, id);
+      }
+      db.query(`INSERT INTO adapter_cursor(origin_node_id,scope,cursor,updated_at) VALUES (?1,?2,?3,?4)
+        ON CONFLICT(origin_node_id,scope) DO UPDATE SET cursor=excluded.cursor,updated_at=excluded.updated_at`)
+        .run(origin, SCOPE, to, Date.now());
+      return true;
+    });
+  }
+}
 
 export const VERCEL_PROJECTION_SQL = `
 CREATE TABLE IF NOT EXISTS vercel_board_projection_queue (
@@ -114,7 +142,7 @@ export function enqueueVercelProjectionDelta(db: Database, binding: VercelProjec
   }
   if (entries.length) db.query(`INSERT INTO vercel_board_projection_queue
     (connection_id,generation,scope,payload_json,created_at) VALUES (?1,?2,?3,?4,?5)`)
-    .run(connectionId, generation, SCOPE, JSON.stringify(entries), Date.now());
+    .run(connectionId, generation, SCOPE, JSON.stringify(row.no_sync && !row.deleted ? { withdraw: entries } : entries), Date.now());
 }
 
 /** The active generation row and the whole snapshot become visible together. */
@@ -190,8 +218,8 @@ function bookmark(adapter: Adapter, origin: string) {
 
 // A savepoint here would let Spine observe uncommitted producer rows, or
 // forget an origin whose retirement could still roll back. Reject nesting.
-function standalone<T>(db: Database, fn: () => T): T {
-  db.exec("BEGIN IMMEDIATE");
+function standalone<T>(db: Database, fn: () => T, readOnly = false): T {
+  db.exec(readOnly ? "BEGIN" : "BEGIN IMMEDIATE");
   try {
     const value = fn();
     db.exec("COMMIT");
@@ -202,39 +230,51 @@ function standalone<T>(db: Database, fn: () => T): T {
   }
 }
 
-/**
- * Run outside producer transactions. BEGIN IMMEDIATE serializes each page
- * with other drainers and retirement, including across processes. Spine commits
- * independently; a crash before aux commit leaves a covered row for recovery.
- */
+/** Read committed pages only. Spine CAS serializes concurrent drainers;
+ * a crash before the short aux acknowledgement leaves a covered page. */
 export function drainVercelProjectionQueue(db: Database, binding: VercelProjectionBinding, adapter: Adapter, limit = 128) {
   const { connectionId, generation } = binding;
   const origin = `vercel:${generation}`;
-  const step = () => standalone(db, () => {
-    active(db, binding);
-    const page = db.query<Page>(`SELECT page_no,payload_json,created_at FROM vercel_board_projection_queue
-      WHERE connection_id=?1 AND generation=?2 AND scope=?3 ORDER BY page_no LIMIT 1`).get(connectionId, generation, SCOPE);
+  const step = () => {
+    const page = standalone(db, () => {
+      active(db, binding);
+      return db.query<Page>(`SELECT page_no,payload_json,created_at FROM vercel_board_projection_queue
+        WHERE connection_id=?1 AND generation=?2 AND scope=?3 ORDER BY page_no LIMIT 1`).get(connectionId, generation, SCOPE);
+    }, true);
     if (!page) return false;
     const seq = page.page_no;
     const from = bookmark(adapter, origin);
     if (Number(from) < seq) {
-      const mutations: Mutation[] = JSON.parse(page.payload_json);
-      const entries = mutations.map(m => ({ ...m, ts: page.created_at, seq, rev: seq }));
-      adapter.applyAdapterPage({ origin, scope: SCOPE, from, to: String(seq), entries });
-      // Even a CAS miss may mean this page committed. Never trust a local high-water mark.
+      const payload: Mutation[] | { withdraw: Mutation[] } = JSON.parse(page.payload_json);
+      active(db, binding);
+      if (Array.isArray(payload)) {
+        const entries = payload.map(m => ({ ...m, ts: page.created_at, seq, rev: seq }));
+        adapter.applyAdapterPage({ origin, scope: SCOPE, from, to: String(seq), entries });
+      } else {
+        adapter.withdrawAdapterPage(origin, from, String(seq), payload.withdraw);
+      }
+      // A concurrent retirement can clear a null starting cursor before the CAS.
+      // Never leave a late first page enrolled under a retired origin.
+      if (!db.query("SELECT 1 FROM vercel_board_projection_generations WHERE generation=?1 AND state='active'").get(generation)) {
+        adapter.forgetPeer(origin);
+        return false;
+      }
       if (Number(bookmark(adapter, origin)) < seq) return false;
     }
-    db.query(`DELETE FROM vercel_board_projection_queue WHERE connection_id=?1 AND generation=?2 AND scope=?3 AND page_no=?4`)
-      .run(connectionId, generation, SCOPE, seq);
-    return true;
-  });
+    return standalone(db, () => {
+      active(db, binding);
+      return Boolean(db.query(`DELETE FROM vercel_board_projection_queue
+        WHERE connection_id=?1 AND generation=?2 AND scope=?3 AND page_no=?4 RETURNING page_no`)
+        .get(connectionId, generation, SCOPE, seq));
+    });
+  };
   let acknowledged = 0;
   while (acknowledged < limit && step()) acknowledged++;
   return acknowledged;
 }
 
 /** Retryable across the two databases: retiring fences all writes until forgetPeer succeeds. */
-export function retireVercelProjectionGeneration(db: Database, binding: VercelProjectionBinding, adapter: Adapter) {
+export function retireVercelProjectionGeneration(db: Database, binding: VercelProjectionBinding, adapter: Pick<SpinePeerMirror, "readAdapterCursor" | "applyAdapterPage" | "forgetPeer">) {
   const { connectionId, generation } = binding;
   db.exec(VERCEL_PROJECTION_SQL);
   const pending = standalone(db, () => {
