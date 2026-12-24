@@ -1,5 +1,6 @@
+import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -22,7 +23,7 @@ async function run(args: string[], mode: ScoutOutputMode = "json"): Promise<stri
   const stdout = (line: string) => lines.push(line);
   const context: ScoutCommandContext = {
     cwd: dir,
-    env: { OPENSCOUT_MEMORY_DB: join(dir, "memory.sqlite") },
+    env: { OPENSCOUT_HOME: dir },
     stdout,
     stderr: () => {},
     output: createScoutOutput(mode, stdout),
@@ -36,15 +37,98 @@ async function json<T = any>(args: string[]): Promise<T> {
   return JSON.parse(await run(args)) as T;
 }
 
+function seedLegacy() {
+  const memory = join(dir, "memory");
+  mkdirSync(memory);
+  const path = join(memory, "memory.sqlite");
+  const db = new Database(path, { create: true });
+  try {
+    db.exec(`CREATE TABLE memory_entries (
+      id TEXT PRIMARY KEY, scope TEXT, title TEXT, body TEXT, tags TEXT, pinned INTEGER,
+      trust TEXT, source_ref TEXT, verified_at INTEGER, created_at INTEGER, updated_at INTEGER,
+      ttl_at INTEGER, superseded_by TEXT, forgotten_at INTEGER
+    )`);
+    const insert = db.query(`INSERT INTO memory_entries VALUES
+      (?, ?, ?, 'Legacy text', '[]', 0, 'receipt', 'commit abc', 1000, 1000, 1000, NULL, NULL, NULL)`);
+    for (let i = 0; i <= 6; i++) insert.run(`mem_${i}`, i === 0 ? "invalid" : "operator", `Note ${i}`);
+  } finally {
+    db.close();
+  }
+  return path;
+}
+
 describe("scout memory", () => {
   test("help lists every subcommand", async () => {
     const help = await run(["--help"], "plain");
-    for (const sub of ["put", "search", "list", "get", "supersede", "forget", "hot-block", "sync"]) {
+    for (const sub of ["put", "search", "list", "get", "supersede", "forget", "hot-block", "sync", "migrate", "rebuild"]) {
       expect(help).toContain(`scout memory ${sub}`);
     }
   });
 
-  test("put, get, list and search round-trip through the ledger", async () => {
+  test("migrate previews only exportable rows without creating files or opening the cache", async () => {
+    expect(await json(["migrate"])).toMatchObject({ found: false, dryRun: true, total: 0, sample: [] });
+    expect(readdirSync(dir)).toEqual([]);
+    const legacy = seedLegacy();
+    const original = readFileSync(legacy);
+    const preview = await json(["migrate", "--json"]);
+    expect(preview).toMatchObject({
+      found: true, dryRun: true, total: 7, written: 6, skipped: 1, markerPath: null,
+      entriesDir: join(dir, "memory", "entries"),
+    });
+    expect(preview.sample).toHaveLength(5);
+    expect(preview.sample[0]).toMatchObject({ id: "mem_1", scope: "operator", title: "Note 1" });
+    expect(await run(["migrate", "--dry-run"], "plain")).toContain("Dry run: would export 6 of 7");
+    await expect(run(["migrate", "--dry-run", "--apply"])).rejects.toThrow(/usage/);
+    await expect(run(["rebuild", "--apply"])).rejects.toThrow(/usage/);
+    expect(readdirSync(dir)).toEqual(["memory"]);
+    expect(readdirSync(join(dir, "memory"))).toEqual(["memory.sqlite"]);
+    expect(readFileSync(legacy)).toEqual(original);
+  });
+
+  test("migrate --apply keeps the backup and never overwrites an exported entry", async () => {
+    const legacy = seedLegacy();
+    const original = readFileSync(legacy);
+    const report = await json(["migrate", "--apply", "--json"]);
+    expect(report).toMatchObject({ dryRun: false, written: 6, skipped: 1, backupPath: legacy });
+    const file = join(report.entriesDir, "operator", "mem_1.md");
+    const text = readFileSync(file, "utf8");
+    expect(text).toContain("migratedFrom: legacy-sqlite");
+    writeFileSync(file, text.replace("Legacy text", "Edited text"));
+    expect(await json(["migrate", "--apply"])).toMatchObject({ written: 0, skipped: 7, sample: [] });
+    expect(await run(["migrate", "--apply"], "plain")).toContain("kept untouched as backup");
+    expect(readFileSync(legacy)).toEqual(original);
+    expect(await json(["get", "mem_1"])).toMatchObject({ body: "Edited text", sourceRef: "commit abc" });
+  });
+
+  test("rebuild only indexes Markdown, restores a deleted cache and reports malformed files", async () => {
+    seedLegacy();
+    expect(await json(["rebuild"])).toMatchObject({ indexed: 0, skipped: [] });
+    expect(readdirSync(join(dir, "memory"))).toEqual(["memory.sqlite"]);
+    await json(["migrate", "--apply"]);
+    await json(["list"]);
+    const cachePath = join(dir, "cache", "memory", "index.sqlite");
+    expect(existsSync(cachePath)).toBe(true);
+    rmSync(join(dir, "cache"), { recursive: true });
+    const file = join("entries", "bad.md");
+    writeFileSync(join(dir, "memory", file), "not an entry");
+    expect(await json(["rebuild", "--json"])).toMatchObject({
+      indexed: 6, cachePath, skipped: [{ file, reason: expect.any(String) }],
+    });
+    expect(existsSync(cachePath)).toBe(true);
+    expect((await json(["search", "Legacy"])).hits).toHaveLength(6);
+    expect(await run(["rebuild"], "plain")).toContain(`${file}: `);
+  });
+
+  test("put, list and search distinguish repo, workspace and room scopes with the same slug", async () => {
+    const scopes = ["repo:demo", "workspace:demo", "room:demo"];
+    for (const scope of scopes) await json(["put", "--scope", scope, "--title", "Shared", "--body", "Note"]);
+    for (const scope of scopes) {
+      expect((await json(["list", "--scope", scope])).entries).toMatchObject([{ scope }]);
+      expect((await json(["search", "Shared", "--scope", scope])).hits).toMatchObject([{ scope }]);
+    }
+  });
+
+  test("put, get, list and search round-trip through Markdown and the index", async () => {
     const entry = await json(["put", "--scope", "project:scout", "--title", "Dev ports", "--body", "Runtime on 24400.",
       "--tags", "ports,dev", "--pinned", "--source", "commit abc123", "--trust", "receipt"]);
     expect(entry).toMatchObject({ scope: "project:scout", title: "Dev ports", tags: ["ports", "dev"], pinned: true, trust: "receipt", sourceRef: "commit abc123" });
