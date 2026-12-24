@@ -2641,6 +2641,66 @@ test("answering an operator ask requires operator proof", async () => {
   expect(answers).toEqual([body]);
 });
 
+test("deputy policy routes require a direct local operator before revealing evaluator availability", async () => {
+  const harness = createHarness();
+  for (const [method, route] of [["GET", "/v1/deputy/leases"], ["POST", "/v1/deputy/evaluate"]] as const) {
+    for (const transportContext of [
+      undefined, { transport: "remote", operator: true }, { transport: "loopback" },
+      { ...verifiedOperator, guest: true }, { ...verifiedOperator, peer: true },
+    ] as const) {
+      const denied = await requestRouter(harness, method, route, { transportContext });
+      expect(denied.response.status).toBe(403);
+      expect(denied.body).toEqual({ error: "operator_attribution_required" });
+    }
+    const scoped = await requestRouter(harness, method, route, { transportContext: { ...verifiedOperator, scoped: true } });
+    expect(scoped.response.status).toBe(403);
+    for (const headers of [
+      { origin: "null" }, { "x-openscout-forwarded-node-id": "other" },
+      ...["same-origin", "same-site", "cross-site"].map(site => ({ "sec-fetch-site": site })),
+    ]) {
+      const denied = await requestRouter(harness, method, route, { transportContext: verifiedOperator, headers });
+      expect(denied.response.status).toBe(403);
+    }
+    const absent = await requestRouter(harness, method, route, { transportContext: verifiedOperator });
+    expect(absent.response.status).toBe(404);
+    expect(absent.body).toEqual({ error: "deputy_evaluator_unavailable" });
+  }
+});
+
+test("deputy leases report host policy status and invalid slots without accepting query overrides", async () => {
+  const home = mkdtempSync(join(tmpdir(), "deputy-leases-"));
+  try {
+    const path = join(home, "deputy.json");
+    const rule = { effect: "snooze_notice", scope: "notice:1", id: "active", authoredBy: "operator", createdAt: 100,
+      dryRunOnly: false, undo: { reversible: true, undoAction: "unsnooze" } };
+    writeFileSync(path, JSON.stringify({ version: 1, rules: [
+      rule, { ...rule, id: "pending", scope: "notice:2", createdAt: 300 },
+      { ...rule, id: "expired", scope: "notice:3", expiresAt: 200 }, null,
+    ] }));
+    const harness = createHarness({ deputyEvaluator: new DeputyEvaluator({ home, now: () => 200 }) });
+    const route = "/v1/deputy/leases";
+    const operator = { transportContext: verifiedOperator };
+    const listed = await requestRouter(harness, "GET", route, operator);
+    expect(listed.response.status).toBe(200);
+    expect(listed.response.headers?.["cache-control"]).toBe("no-store");
+    expect(listed.body).toMatchObject({
+      leases: [
+        { id: "active", expired: false, pending: false },
+        { id: "pending", expired: false, pending: true },
+        { id: "expired", expired: true, pending: false, remainingMs: 0 },
+      ],
+      invalid: [{ index: 3, reason: expect.any(String) }],
+    });
+    expect((await requestRouter(harness, "GET", route + "?now=0", operator)).response.status).toBe(400);
+    writeFileSync(path, "{");
+    const corrupt = await requestRouter(harness, "GET", route, { ...operator, headers: { "sec-fetch-site": "none" } });
+    expect(corrupt.response.status).toBe(503);
+    expect(corrupt.body).toEqual({ error: "deputy_rules_unavailable" });
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
 test("deputy evaluation: only a local operator can preview host rules, never supply or fire them", async () => {
   const home = mkdtempSync(join(tmpdir(), "deputy-route-"));
   try {
@@ -2652,12 +2712,6 @@ test("deputy evaluation: only a local operator can preview host rules, never sup
     const deputyEvaluator = new DeputyEvaluator({ home, now: () => 200 });
     const harness = createHarness({ deputyEvaluator });
     const route = "/v1/deputy/evaluate";
-    for (const transportContext of [
-      { transport: "remote", operator: true }, { transport: "loopback" },
-      { ...verifiedOperator, guest: true }, { ...verifiedOperator, peer: true }, { ...verifiedOperator, scoped: true },
-    ] as const) {
-      expect((await requestRouter(harness, "POST", route, { body, transportContext })).response.status).toBe(403);
-    }
     const post = (payload: unknown) => requestRouter(harness, "POST", route, { body: payload, transportContext: verifiedOperator });
     for (const invalid of [null, {}, { ...body, rules: [rule] }, { ...body, approved: true }, { ...body, now: 100 },
       { ...body, dryRun: false }, { ...body, scope: " " }]) {
@@ -2665,14 +2719,13 @@ test("deputy evaluation: only a local operator can preview host rules, never sup
     }
     const result = await post(body);
     expect(result.response.status).toBe(200);
+    expect(result.response.headers?.["cache-control"]).toBe("no-store");
     expect(result.body).toEqual({ verdict: "dry_run_allow", tier: 2, requiresOperator: true, matchedRuleId: "quiet",
       reason: "Rule quiet matches snooze_notice in notice:1. Dry run only." });
     expect((await post({ ...body, effects: ["git_push"] })).body).toMatchObject({ verdict: "deny_operator_only" });
     expect(deputyEvaluator.lease(rule.id).fireCount).toBe(0);
     writeFileSync(path, "invalid");
     expect((await post(body)).response.status).toBe(503);
-    const unmounted = createHarness();
-    expect((await requestRouter(unmounted, "POST", route, { body, transportContext: verifiedOperator })).response.status).toBe(404);
   } finally {
     rmSync(home, { recursive: true, force: true });
   }
