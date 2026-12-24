@@ -2,6 +2,7 @@ import { appendFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFile
 import { chmod, rm } from "node:fs/promises";
 import { createConnection, createServer, type Server as NetServer } from "node:net";
 import { basename, dirname, join } from "node:path";
+import { gunzipSync } from "node:zlib";
 import WebSocket from "ws";
 
 import type {
@@ -21,6 +22,7 @@ import {
   toSessionHubWsUrl,
 } from "./config.js";
 import { normalizeHookPayload } from "./hook-normalizer.js";
+import { spoolSessionKey } from "./spool.js";
 import { TranscriptTailer } from "./transcript-tailer.js";
 
 export interface HubCommandExecutionResult {
@@ -89,11 +91,6 @@ const DEFAULT_INITIAL_RECONNECT_MS = 250;
 const DEFAULT_MAX_RECONNECT_MS = 30_000;
 const DEFAULT_SPOOL_POLL_MS = 2_000;
 const MAX_ACKED_COMMAND_IDS = 1_000;
-
-function sanitizeFilenameSegment(value: string): string {
-  const cleaned = value.trim().replace(/[^a-zA-Z0-9._-]+/g, "_");
-  return cleaned.slice(0, 96) || "default";
-}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
@@ -839,7 +836,8 @@ export class SessionHubRunner {
     if (!existsSync(this.spoolDir)) return 0;
     let files: string[];
     try {
-      files = readdirSync(this.spoolDir).filter((name) => name.endsWith(".ndjson")).sort();
+      files = readdirSync(this.spoolDir).filter((name) =>
+        name.endsWith(".ndjson") || /^\.(?:cold|draining)-.+\.ndjson\.gz$/u.test(name)).sort();
     } catch (error) {
       if (waitForDelivery) throw error;
       return 0;
@@ -850,13 +848,15 @@ export class SessionHubRunner {
       let fullPath = join(this.spoolDir, file);
       let content: string;
       try {
-        if (waitForDelivery && !file.startsWith(".draining-")) {
+        const packed = file.endsWith(".gz");
+        if (!lstatSync(fullPath).isFile()) continue;
+        if (!file.startsWith(".draining-")) {
           // Claim the file so new hooks can spool separately while delivery is pending.
-          const claimed = join(this.spoolDir, `.draining-${crypto.randomUUID()}.ndjson`);
+          const claimed = join(this.spoolDir, `.draining-${crypto.randomUUID()}.ndjson${packed ? ".gz" : ""}`);
           renameSync(fullPath, claimed);
           fullPath = claimed;
         }
-        content = readFileSync(fullPath, "utf8");
+        content = packed ? gunzipSync(readFileSync(fullPath)).toString("utf8") : readFileSync(fullPath, "utf8");
         if (!waitForDelivery) rmSync(fullPath, { force: true });
       } catch (error) {
         if (waitForDelivery) throw error;
@@ -985,7 +985,7 @@ export async function deliverHookToLocalRunner(
 
   try {
     mkdirSync(spoolDir, { recursive: true });
-    const sessionKey = sanitizeFilenameSegment(
+    const sessionKey = spoolSessionKey(
       envelope.sessionId
         ?? (typeof envelope.payload.session_id === "string" ? envelope.payload.session_id : undefined)
         ?? (typeof envelope.payload["thread-id"] === "string" ? envelope.payload["thread-id"] : undefined)

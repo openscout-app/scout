@@ -14,6 +14,11 @@ export function applySpineWriterPragmas(
   db: ControlPlaneSqliteDatabase,
   synchronous: SpineSynchronousMode = "NORMAL",
 ): void {
+  // NONE -> INCREMENTAL requires a full rewrite on existing stores. Only
+  // initialize virgin files here; storage compact handles the offline upgrade.
+  if (!db.query("SELECT 1 FROM sqlite_master LIMIT 1").get()) {
+    db.exec("PRAGMA auto_vacuum = INCREMENTAL;");
+  }
   db.exec(`PRAGMA journal_mode = WAL;`);
   db.exec(`PRAGMA synchronous = ${synchronous};`);
   db.exec(`PRAGMA foreign_keys = ON;`);

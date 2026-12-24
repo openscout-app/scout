@@ -7,12 +7,14 @@ import {
   readFileSync,
   rmSync,
   statSync,
+  symlinkSync,
   utimesSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { zstdDecompressSync } from "node:zlib";
 
 import { openControlPlaneSqliteDatabase } from "./sqlite-adapter.js";
 import {
@@ -356,7 +358,71 @@ describe("StateStorageBudget measurement and pullback", () => {
     expect(existsSync(oldReleaseArtifact)).toBe(false);
   });
 
-  test("surfaces the largest non-prunable file in warnings when codex-background-home exceeds cap", async () => {
+  test("dedicated caps skip active, claimed, open and symlinked queues and age out heap snapshots", async () => {
+    const supportDirectory = makeTempDir("scout-ephemeral-");
+    const paths = { supportDirectory, controlHome: join(supportDirectory, "control") };
+    const now = Date.now();
+    const hour = 3_600_000;
+    const spool = join(supportDirectory, "session-hub", "spool");
+    const memory = join(supportDirectory, "logs", "broker", "memory");
+    for (const name of ["active", "open", ".draining-abc"]) writeSizedFile(join(spool, name + ".ndjson"), 8192, now - 48 * hour);
+    writeSizedFile(join(spool, "recent.ndjson"), 17 * 1024 * 1024, now);
+    writeSizedFile(join(spool, "idle.ndjson"), 8192, now - 3 * hour);
+    symlinkSync(join(spool, "active.ndjson"), join(spool, "link.ndjson"));
+    for (const age of [1, 2, 25]) writeSizedFile(join(memory, age + ".heapsnapshot"), 100, now - age * hour);
+    const options = { now, activeAgentIds: new Set(["active"]), idleProbe: async (files: string[]) => !files.includes(join(spool, "open.ndjson")) };
+    const dry = await pruneStateStorageBudget(paths, { ...options, dryRun: true });
+    expect(dry.removedItems).toHaveLength(2);
+    expect(readdirSync(memory)).toHaveLength(3);
+    const report = await pruneStateStorageBudget(paths, options);
+    expect(report.compressedItems.map(c => c.sourcePath)).toEqual([join(spool, "idle.ndjson")]);
+    expect(readdirSync(memory)).toEqual(["1.heapsnapshot"]);
+    expect(readdirSync(spool).filter(name => name.endsWith(".ndjson")).sort())
+      .toEqual([".draining-abc.ndjson", "active.ndjson", "link.ndjson", "open.ndjson", "recent.ndjson"]);
+    await pruneStateStorageBudget(paths, { ...options, now: now + 25 * hour });
+    expect(readdirSync(memory)).toHaveLength(0);
+  });
+
+  test("idle background homes compact oversized stores without losing rows and rotate only stale rollouts", async () => {
+    const supportDirectory = makeTempDir("scout-idle-codex-");
+    const paths = { supportDirectory, controlHome: join(supportDirectory, "control") };
+    const home = join(supportDirectory, "runtime", "codex-background-home.noindex");
+    const stale = join(home, "sessions", "2026", "rollout-old.jsonl");
+    const recent = join(home, "sessions", "rollout-recent.jsonl");
+    writeSizedFile(stale, 8192, 1000);
+    writeSizedFile(recent, 8192);
+    const dbs = ["logs_2.sqlite", "thread_history_1.sqlite"].map(name => join(home, name));
+    for (const path of dbs) {
+      const db = openControlPlaneSqliteDatabase(path, { create: true });
+      db.exec("PRAGMA auto_vacuum=NONE; CREATE TABLE data(k INTEGER PRIMARY KEY, v BLOB); INSERT INTO data VALUES(1, zeroblob(35000000)),(2, 'keep'); DELETE FROM data WHERE k=1;");
+      db.close?.();
+      utimesSync(path, 1, 1);
+    }
+    const idleProbe = async () => true;
+    const lock = join(home, "thread-writer-locks", "busy.lock");
+    writeSizedFile(lock, 1);
+    await pruneStateStorageBudget(paths, { idleProbe: async files => !files.includes(lock) });
+    expect(existsSync(stale)).toBe(true);
+    const wal = dbs[0] + "-wal";
+    writeSizedFile(wal, 4096);
+    const pinned = await pruneStateStorageBudget(paths, { idleProbe, dryRun: true });
+    expect(pinned.reclaimedByCompactionBytes).toBeLessThan(36_000_000);
+    rmSync(wal);
+    expect((await pruneStateStorageBudget(paths, { idleProbe, dryRun: true })).reclaimedByCompactionBytes).toBeGreaterThan(60_000_000);
+    expect(statSync(dbs[0]!).size).toBeGreaterThan(34_000_000);
+    const report = await pruneStateStorageBudget(paths, { idleProbe });
+    expect(report.reclaimedByCompactionBytes).toBeGreaterThan(60_000_000);
+    expect(existsSync(recent)).toBe(true);
+    expect(existsSync(stale)).toBe(false);
+    expect(zstdDecompressSync(readFileSync(stale + ".zst")).toString()).toBe("a".repeat(8192));
+    for (const path of dbs) {
+      const db = openControlPlaneSqliteDatabase(path, { readonly: true });
+      expect(db.query("SELECT v FROM data").get()).toEqual({ v: "keep" });
+      db.close?.();
+    }
+  });
+
+  test("surfaces the largest file in warnings when codex-background-home exceeds cap", async () => {
     const root = makeTempDir("scout-codex-diag-");
     const supportDirectory = join(root, "state");
     const controlHome = join(supportDirectory, "control-plane");

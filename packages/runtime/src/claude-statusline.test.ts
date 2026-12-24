@@ -62,6 +62,17 @@ describe("Claude statusline delegate", () => {
 });
 
 describe("Claude statusline capture", () => {
+  test("bounds oversized legacy history at whole lines without losing the newest samples", async () => {
+    const directory = join(tmpdir(), `scout-history-${crypto.randomUUID()}`);
+    testDirectories.add(directory);
+    mkdirSync(directory);
+    const history = join(directory, "claude-history.jsonl");
+    writeFileSync(history, JSON.stringify({ text: "x".repeat(5 * 1024 * 1024) }) + '\n{"previous":true}\n');
+    await captureClaudeStatuslineSnapshot({ session_id: "new" }, { directory, capturedAt: 42 });
+    expect(readFileSync(history, "utf8").trim().split("\n").map(line => JSON.parse(line)))
+      .toEqual([{ previous: true }, { session_id: "new", openscoutCapturedAt: 42 }]);
+  });
+
   test("keeps the newest payload per session id so a session's model and effort can be observed", async () => {
     const home = join(tmpdir(), `openscout-claude-statusline-session-${Date.now()}-${Math.random().toString(16).slice(2)}`);
     testDirectories.add(home);

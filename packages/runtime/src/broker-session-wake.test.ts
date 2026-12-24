@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
+import { zstdCompressSync } from "node:zlib";
 import { join } from "node:path";
 
 import type { ActorIdentity, AgentEndpoint, NodeDefinition } from "@openscout/protocol";
@@ -149,8 +150,9 @@ describe("wakeLocalHarnessSession", () => {
       mkdirSync(day, { recursive: true });
       // A migration may leave the older rollout outside the current default.
       mkdirSync(home + ".noindex");
-      writeFileSync(join(day, `rollout-${NATIVE_SESSION_ID}.jsonl`),
-        JSON.stringify({ type: "session_meta", payload: { id: NATIVE_SESSION_ID, cwd: root } }));
+      const rollout = join(day, `rollout-${NATIVE_SESSION_ID}.jsonl`);
+      const meta = JSON.stringify({ type: "session_meta", payload: { id: NATIVE_SESSION_ID, cwd: root } });
+      writeFileSync(rollout, meta);
       const input = { nativeSessionId: NATIVE_SESSION_ID, harness: "codex" as const, forkIfLive: true };
       expect(locateHarnessSession({ ...input, codexSessionsRoot: join(root, "other") }).ok).toBe(false);
       const { deps, upsertedEndpoints } = createLocalDeps();
@@ -162,6 +164,8 @@ describe("wakeLocalHarnessSession", () => {
       expect(checked).toBe(home);
       expect(upsertedEndpoints).toHaveLength(0);
       live = false;
+      writeFileSync(rollout + ".zst", zstdCompressSync(Buffer.from(meta)));
+      rmSync(rollout);
       expect((await wakeLocalHarnessSession(deps, input)).ok).toBe(true);
       expect(buildCodexEndpointSessionOptions(upsertedEndpoints[0]!)).toMatchObject({
         env: { CODEX_HOME: home }, threadId: NATIVE_SESSION_ID, requireExistingThread: true,

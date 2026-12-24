@@ -36,12 +36,17 @@ const USAGE = [
   "",
   "Subcommands:",
   "  status            Show current state footprint vs. configured caps (default)",
-  "  prune             Pull back over-budget cold/ephemeral state buckets",
-  "  compact           Upgrade control-plane.sqlite to auto_vacuum=INCREMENTAL and VACUUM",
+  "  prune             Rotate idle files and prune over-budget cold/ephemeral state",
+  "  compact           Upgrade Spine and control-plane SQLite to incremental vacuum",
   "",
   "Flags:",
   "  --dry-run         Preview prune or compact without modifying files",
   "  --json            Print structured JSON output",
+  "",
+  "Receipt replay: OPENSCOUT_SPINE_RECEIPT_RETENTION_MS defaults to 86400000",
+  "(24 hours); 0 retains indefinitely. Filesystem recovery receipts are separate.",
+  "Prune keeps pending hooks drainable and never deletes Codex database rows.",
+  "Idle checks require lsof; Codex database compaction also requires sqlite3.",
   "",
   "Environment overrides (MiB):",
   "  OPENSCOUT_STORAGE_MAX_STATE_MB           Total state budget (default 1536)",
@@ -96,7 +101,7 @@ function renderPruneLines(report: StateStoragePruneReport): string[] {
   lines.push(
     `${verb} ${formatStorageBytes(report.reclaimedBytes)} `
     + `(zipped ${report.compressedItems.length} file(s) saving ${formatStorageBytes(report.savedByCompressionBytes)}; `
-    + `evicted ${report.removedItems.length} item(s) reclaiming ${formatStorageBytes(report.reclaimedByEvictionBytes)}) `
+    + `compacted ${formatStorageBytes(report.reclaimedByCompactionBytes)}; evicted ${report.removedItems.length} item(s) reclaiming ${formatStorageBytes(report.reclaimedByEvictionBytes)}) `
     + `[${formatStorageBytes(report.beforeTotalBytes)} -> ${formatStorageBytes(report.afterTotalBytes)}].`,
   );
   for (const [name, summary] of Object.entries(report.buckets)) {
@@ -104,13 +109,14 @@ function renderPruneLines(report: StateStoragePruneReport): string[] {
     const actions: string[] = [];
     if (summary.compressedCount > 0) actions.push(`${summary.compressedCount} zipped`);
     if (summary.removedCount > 0) actions.push(`${summary.removedCount} evicted`);
+    if (actions.length === 0) actions.push("compacted");
     lines.push(
       `  ${name}: ${formatStorageBytes(summary.beforeBytes)} -> ${formatStorageBytes(summary.afterBytes)} `
       + `(${actions.join(", ")}, -${formatStorageBytes(summary.reclaimedBytes)})`,
     );
   }
-  if (report.removedItems.length === 0 && report.compressedItems.length === 0) {
-    lines.push("All auto-prunable state buckets are within their configured caps.");
+  if (report.reclaimedBytes === 0) {
+    lines.push("No eligible storage to reclaim.");
   }
   return lines;
 }
@@ -134,6 +140,11 @@ function resolveStoragePathsForEnv(env: NodeJS.ProcessEnv) {
 
 function renderCompactLines(report: ControlPlaneCompactReport): string[] {
   const lines: string[] = [];
+  if (report.spine) {
+    const db = report.spine;
+    const action = db.blockedReason ?? (db.vacuumed ? "compacted" : db.vacuumNeeded ? "would compact" : "already compact");
+    lines.push(`spine.sqlite: ${action}; ${formatStorageBytes(db.beforeBytes)} -> ${formatStorageBytes(db.afterBytes)} (free pages: ${formatStorageBytes(db.freelistBytesBefore)})`);
+  }
   if (!report.exists) {
     lines.push(`No control-plane database found at ${report.dbPath}.`);
     return lines;
@@ -156,7 +167,7 @@ function renderCompactLines(report: ControlPlaneCompactReport): string[] {
         lines.push(`  Blocked:            ${report.catalog.blockedReason}`);
       }
     }
-    const anyNeeded = report.vacuumNeeded || Boolean(report.catalog?.vacuumNeeded);
+    const anyNeeded = report.vacuumNeeded || report.spine?.vacuumNeeded || report.catalog?.vacuumNeeded;
     if (report.blockedReason) {
       lines.push(`  Blocked:            ${report.blockedReason}`);
     } else if (!anyNeeded) {

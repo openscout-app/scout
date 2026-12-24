@@ -36,7 +36,6 @@ describe("scout storage command", () => {
     writeSizedFile(rotatedLog, 2 * 1024 * 1024, oldMtime);
 
     const env: NodeJS.ProcessEnv = {
-      ...process.env,
       HOME: root,
       OPENSCOUT_INSTANCE: "prod",
       OPENSCOUT_STATE_DIR: stateDir,
@@ -75,7 +74,7 @@ describe("scout storage command", () => {
 
   test("rejects --dry-run with status and unknown args", async () => {
     const root = makeTempDir("scout-cli-storage-err-");
-    const env: NodeJS.ProcessEnv = { ...process.env, HOME: root, OPENSCOUT_STATE_DIR: join(root, "state") };
+    const env: NodeJS.ProcessEnv = { HOME: root, OPENSCOUT_STATE_DIR: join(root, "state") };
     await expect(
       runStorageCommand(createScoutCommandContext({ env, stdout: () => {} }), ["status", "--dry-run"]),
     ).rejects.toThrow(/only supported with/i);
@@ -87,7 +86,7 @@ describe("scout storage command", () => {
   test("supports compact --dry-run and gates live compact on stopped writers", async () => {
     const root = makeTempDir("scout-cli-storage-compact-");
     const stateDir = join(root, "state");
-    const env: NodeJS.ProcessEnv = { ...process.env, HOME: root, OPENSCOUT_INSTANCE: "prod", OPENSCOUT_STATE_DIR: stateDir };
+    const env: NodeJS.ProcessEnv = { HOME: root, OPENSCOUT_INSTANCE: "prod", OPENSCOUT_STATE_DIR: stateDir };
 
     const dryLines: string[] = [];
     await runStorageCommand(
