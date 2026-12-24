@@ -1,6 +1,6 @@
 import type { HubHookEnvelope, HubHookHarness } from "@openscout/protocol";
 import { hasControlSignalMarker, isSubagentHookPayload } from "@openscout/runtime/harnesses";
-import { resolveBrokerSocketPathForBaseUrl } from "@openscout/runtime/broker-process-manager";
+import { resolveBrokerSocketPathForBaseUrl } from "@openscout/runtime/daemon";
 import { resolveBrokerControlUrl } from "@openscout/runtime/config";
 import { deliverHookToLocalRunner } from "@openscout/runtime/session-hub";
 import { request as httpRequest } from "node:http";
