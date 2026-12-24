@@ -2751,6 +2751,15 @@ export function getOrCreateCodexAppServerClient(options: CodexAppServerSessionOp
   return session;
 }
 
+/* A bundled CLI can have the same executable path as a desktop app's server. */
+export function ownsCodexThreadProcess(threadId: string, pid: number): boolean {
+  for (const client of codexAppServerClients.values()) {
+    if (client.threadId === threadId && client.identity?.connection === "spawned"
+      && client.identity.pid === pid && client.isAlive()) return true;
+  }
+  return false;
+}
+
 /** Transport-owner access only; absence is unknown after owner restart, not a launch request. */
 export function existingCodexNativeSession(agentName: string, sessionId: string) {
   const client = codexAppServerClients.get(`${agentName}:${sessionId}`);
