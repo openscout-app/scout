@@ -20,6 +20,8 @@ export const WORK_PLAN_LAUNCH_PROFILES = new Set([
   "opus",
   "oc",
   "opencode",
+  "deepseek",
+  "dsf",
 ]);
 
 export const WORK_PLAN_KNOWN_HARNESSES = new Set([

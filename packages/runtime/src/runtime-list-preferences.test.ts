@@ -1,7 +1,8 @@
 import { describe, expect, test } from "bun:test";
-import type { ScoutOwnedRuntimeCatalog } from "@openscout/protocol";
+import { SCOUT_RUNTIME_CATALOG, type ScoutOwnedRuntimeCatalog } from "@openscout/protocol";
 
 import type { BrokerRuntimeProfile } from "./broker-runtime-profiles.js";
+import { BROKER_RUNTIME_PROFILES } from "./harness-adapter/catalog-descriptors.js";
 import { resolveRuntimeListPreferences } from "./runtime-list-preferences.js";
 
 function model(id: string) {
@@ -233,4 +234,14 @@ test("disabled published choices cannot return through supported aliases or case
     ["six-sol", "gpt-6-sol"], ["custom", "My-Custom-Model"],
   ]);
   expect(JSON.stringify({ project, user })).toBe(stored);
+});
+
+test("the real profile set lists DeepSeek once, under its full name", () => {
+  const resolved = resolveRuntimeListPreferences({
+    catalog: SCOUT_RUNTIME_CATALOG,
+    brokerProfiles: Object.values(BROKER_RUNTIME_PROFILES),
+  });
+  expect(resolved.presets.filter((preset) => preset.label === "DeepSeek Flash")).toEqual([
+    { id: "deepseek", label: "DeepSeek Flash", harness: "opencode", model: "opencode-go/deepseek-v4.1-flash", origin: "broker-profile" },
+  ]);
 });

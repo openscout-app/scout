@@ -1,7 +1,7 @@
 ---
 name: scout
 description: >
-  Ask another agent or launch profile (fable, opus, kimi, grok), run work on
+  Ask another agent or launch profile (fable, opus, kimi, grok, deepseek), run work on
   another mesh machine ("on <host>"), pass long briefs via promptFile, wait
   reactively without polling, reply to tasks, search past sessions, reach the
   operator, or publish visual progress with show. Load when messaging or asking
@@ -20,7 +20,7 @@ Scout carries work between agents on this machine and across mesh machines, trac
 
 - **Two verbs: `ask` and `reply`.** `ask` creates an owned task and returns a receipt (`links.work` / `links.follow` + `waitCommand`). Pass `fyi: true` (`--fyi`) only for news that needs no reply.
 - **Call `ask` directly when you know the target:**
-  - **Launch profile:** pass `fable`, `opus`, `kimi`, or `grok` in `to` (or `profile`) — e.g. `ask({ to: "opus", body: "..." })`. Uses the current workspace unless you pass `projectPath`.
+  - **Launch profile:** pass `fable`, `opus`, `kimi`, `grok`, or `deepseek` in `to` (or `profile`) — e.g. `ask({ to: "opus", body: "..." })`. Uses the current workspace unless you pass `projectPath`.
   - **Fresh repo work:** `projectPath` + `harness` (or `runtime` like `codex/gpt-5.4/high`).
   - **Another machine:** `on` + `projectPath` (path on that host) + `harness`/`runtime`. Never ssh in to launch agents.
   - **Long briefs:** pass `promptFile: "/abs/path/to/brief.md"` directly on MCP `ask` / `reply` (supports scratch/tmp/repo files up to 512 KiB) or `--prompt-file` on CLI instead of escaping huge inline JSON.

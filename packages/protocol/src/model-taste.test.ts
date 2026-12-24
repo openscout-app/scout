@@ -26,6 +26,13 @@ test("published preferences and catalog affect advisory picks without changing c
   expect(SCOUT_RUNTIME_CATALOG.harnesses.find(h => h.id === "codex")!.models.find(m => m.default)?.id).toBe("gpt-6.3-astra");
 });
 
+test("review picks stay on DeepSeek Pro while Flash is in the catalog", () => {
+  const catalog = SCOUT_RUNTIME_CATALOG;
+  const models = catalog.harnesses.find(h => h.id === "opencode")!.models.map(m => m.id);
+  expect(models).toContain("opencode-go/deepseek-v4.1-flash");
+  expect(resolveScoutModelTaste(SCOUT_MODEL_TASTE, catalog).deepseek?.route.model).toBe("opencode-go/deepseek-v4-pro");
+});
+
 test("malformed remote opinions cannot enter the routing map", () => {
   for (const mutate of [
     (t: any) => { t.runtimes.sol.selector = { tier: 12 }; },

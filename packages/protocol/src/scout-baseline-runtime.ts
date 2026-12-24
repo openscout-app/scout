@@ -39,7 +39,7 @@ export const SCOUT_BASELINE_CANDIDATES: readonly BaselineCandidate[] = [
   },
   {
     harness: "opencode",
-    model: "deepseek-v4-flash",
+    model: "opencode-go/deepseek-v4.1-flash",
     effort: null,
     label: "DeepSeek Flash",
   },

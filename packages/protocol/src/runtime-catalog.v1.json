@@ -1,6 +1,6 @@
 {
   "schemaVersion": "openscout.runtime-catalog.v1",
-  "revision": "2026-12-11.1",
+  "revision": "2026-12-23.1",
   "harnesses": [
     {
       "id": "claude",
@@ -94,6 +94,7 @@
         { "id": "opencode-go/qwen3.8-max", "label": "Qwen3.8 Max", "enabled": true, "family": "Qwen", "version": "3.8 Max" },
         { "id": "opencode-go/minimax-m3", "label": "MiniMax M3", "enabled": true, "family": "MiniMax", "version": "M3" },
         { "id": "opencode-go/deepseek-v4-pro", "label": "DeepSeek V4 Pro", "enabled": true, "family": "DeepSeek", "version": "V4 Pro" },
+        { "id": "opencode-go/deepseek-v4.1-flash", "label": "DeepSeek V4.1 Flash", "enabled": true, "family": "DeepSeek", "version": "V4.1 Flash", "contextWindowTokens": 1000000 },
         { "id": "opencode-go/grok-4.5", "label": "Grok 4.5", "enabled": true, "family": "Grok", "version": "4.5" },
         { "id": "opencode/nemotron-3-ultra-free", "label": "Nemotron 3 Ultra (free)", "enabled": true, "family": "Nemotron", "version": "3 Ultra Free" },
         { "id": "opencode/laguna-s-2.1-free", "label": "Laguna S 2.1 (free)", "enabled": true, "family": "Laguna", "version": "S 2.1 Free" }
