@@ -147,6 +147,8 @@ export type { ScoutSkillSummary, ScoutSkillTarget, ScoutSkillRunRequest, ScoutSk
 export * from "./session-hub.js";
 export * from "./checkpoint.js";
 export * from "./checkpoint-review.js";
+export * from "./handoff.js";
+export * from "./run-contract.js";
 export * from "./scope-taxonomy.js";
 export * from "./scope.js";
 export * from "./role-stage.js";
