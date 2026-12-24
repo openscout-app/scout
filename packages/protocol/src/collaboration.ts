@@ -1,5 +1,6 @@
 import { FAILED_RUN_CAUSES, failedRunRetryable } from "./failed-runs.js";
 import type { MetadataMap, ScoutId } from "./common.js";
+import { validateRunContract, type RunContract } from "./run-contract.js";
 
 export type CollaborationKind = "work_item" | "question";
 
@@ -147,6 +148,11 @@ export interface WorkItemRecord extends CollaborationRecordBase {
   reviewRequestedAt?: number;
   completedAt?: number;
   externalContext?: ExternalWorkContext;
+  /**
+   * The stop, budgets and single writer of a long-running work item
+   * (`scout.run-contract/v1`). A work item without one behaves as before.
+   */
+  runContract?: RunContract;
 }
 
 function isExternalContextObject(value: unknown): value is Record<string, unknown> {
@@ -419,6 +425,16 @@ export function validateCollaborationRecord(record: CollaborationRecord): string
 
   if (record.kind === "work_item" && record.externalContext !== undefined) {
     errors.push(...validateExternalWorkContext(record.externalContext));
+  }
+
+  if (record.kind === "work_item" && record.runContract !== undefined) {
+    if (!record.requestedById) {
+      errors.push("runContract requires requestedById; only the requester can accept");
+    }
+    const contract = validateRunContract(record.runContract, { requestedById: record.requestedById });
+    if (!contract.ok) {
+      errors.push(...contract.errors.map((error) => `runContract: ${error}`));
+    }
   }
 
   return errors;
