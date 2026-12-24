@@ -367,7 +367,7 @@ export function registerSessionRadarTools(ctx: McpServerContext): void {
     {
       title: "Read Live Session Radar",
       description:
-        "Non-interrupting live radar of observed harness sessions on this host, another mesh host (`on`), or all hosts (`allHosts: true`). Default window: active + last 2h. Pass any returned session id to `session_peek`.",
+        "Non-interrupting live radar of observed harness sessions on this host, another mesh host (`on`), or all hosts (`allHosts: true`): answers \"what is going on with X?\" / \"catch me up on project Y\". Default window: active + last 2h. Pass any returned session id to `session_peek`; continue one via ask with targetSessionId. For older conversation content, run `scout search query \"<topic>\"`.",
       inputSchema: z.object({
         on: z.string().trim().min(1).max(256).optional().describe("Mesh host name/node id (mutually exclusive with allHosts)."),
         allHosts: z.boolean().optional().describe("Scan all visible mesh hosts live (mutually exclusive with on)."),
@@ -436,7 +436,7 @@ export function registerSessionRadarTools(ctx: McpServerContext): void {
     {
       title: "Peek Live Session Brief",
       description:
-        "Read a bounded, redacted brief for one observed session without interrupting it (state, git footprint, goal, recent actions, blockers). Pass `ref` or exact (`nodeId`, `harness`, `nativeSessionId`).",
+        "Read a bounded, redacted brief for one observed session without interrupting it (state, git footprint, goal, recent actions, blockers). Use it on a radar or search hit to answer \"what happened in that session?\"; continue the session via ask with targetSessionId. Pass `ref` or exact (`nodeId`, `harness`, `nativeSessionId`).",
       inputSchema: z.object({
         on: z.string().trim().min(1).max(256).optional().describe("Mesh host name/node id (canonical refs auto-route)."),
         ref: z.string().trim().min(1).max(1024).optional().describe("Observed session id, linked agent id, or <nodeId>/<harness>/<nativeSessionId>."),

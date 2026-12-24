@@ -12,8 +12,8 @@ export const SCOUT_MCP_INSTRUCTIONS = [
   "- Ask another agent: `ask` (owned work, returns a receipt). Target a launch profile (`to: \"fable\"`, `\"opus\"`, `\"kimi\"`, `\"grok\"`, or `profile`), fresh repo work (`projectPath` + `harness`), or an existing agent/session. Pass `promptFile` for long briefs instead of escaping huge inline JSON; use fyi=true for news only.",
   "- Only look up recipients (`agent_search`, `host_list`) when the target is ambiguous or you are continuing prior work; if you already know the target or launch profile, call `ask` directly.",
   "- Work on another machine: `ask` with `on` (e.g. build-host), `projectPath` (folder on that machine), and `runtime` or `harness`. Do not ssh in to launch agents.",
+  "- Where's my stuff (\"where did we discuss X?\", \"what happened in that session?\", \"catch me up on Y\"): search first. Scout indexes native Claude, Codex, Kimi and Antigravity sessions in place on each mesh host (nothing is imported or copied). Find: `scout search query \"<topic>\"` (`--on <host>` for another machine; warm once with `scout search index --days 3`). Peek: `session_radar` then `session_peek`. Resume: `ask` with `targetSessionId`. Never grep raw `~/.claude` or `~/.codex` logs.",
   "- Long waits (>90s): run `scout wait <flightId> --timeout 1800` in the background for zero-polling reactive wakeup (or use `wait` / `flight_get` for short waits and progress keepalives). Reach the operator with `ask` (operator=true). Answer an assigned task with `reply` by task ref (the harness final turn is already an answer).",
-  "- Past sessions & live work: use `session_radar`, `session_peek`, and `scout search` instead of grepping raw `~/.claude` or `~/.codex` logs.",
   "- Web pages (real browsers first, never headless Playwright/Puppeteer): `scua_browser_open` (`mode: \"regular\"` drives the Scout profile in normal Chrome; set up once with `scout browser setup`) then `scua_browser_snapshot` / `scua_browser_click` / `scua_browser_fill` / `scua_browser_screenshot`. No `scua_drive_begin` needed.",
   "- Native macOS apps on the off-screen Agent Screen: `scua_drive_begin` (`targets: [\"agent-screen\", \"<bundleId>\"]`, `tiers: [\"read\", \"act\"]`) then `scua_layer_open` / `scua_layer_snapshot` / `scua_act` / `scua_drive_release`. Scout Computer starts automatically on demand; errors return `retryable` and `next`.",
   "- Window layout: `scua_wm_*` (`scua_wm_windows`, `scua_wm_place`, `scua_wm_stage`, `scua_wm_distribute`, `scua_wm_undo`) needs no lease.",
@@ -42,6 +42,25 @@ export const SCOUT_QUERY_MCP_INSTRUCTIONS = [
   "- When Scout cannot do what you need, say which call failed and how, instead of working around it silently.",
 ].join("\n");
 
+/**
+ * The "where's my stuff" line: native sessions are indexed in place, and
+ * search comes before grepping logs. Names only the tools this profile serves.
+ */
+function sessionSearchLine(options: { radarTools: string[]; hasHistory: boolean; hasAsk: boolean }): string {
+  const find = options.hasHistory
+    ? "`session_search` (CLI `scout search query \"<topic>\"`; `on` for another machine)"
+    : "`scout search query \"<topic>\"` (`--on <host>` for another machine)";
+  const parts = [
+    "- Where's my stuff (\"where did we discuss X?\", \"what happened in that session?\", \"catch me up on Y\"): search first.",
+    "Scout indexes native Claude, Codex, Kimi and Antigravity sessions in place on each mesh host (nothing is imported or copied).",
+    `Find: ${find}; warm once with \`scout search index --days 3\`.`,
+  ];
+  if (options.radarTools.length > 0) parts.push(`Peek: ${options.radarTools.map((t) => `\`${t}\``).join(" then ")}.`);
+  if (options.hasAsk) parts.push("Resume: `ask` with `targetSessionId`.");
+  parts.push("Never grep raw `~/.claude` or `~/.codex` logs.");
+  return parts.join(" ");
+}
+
 /** Build server instructions by independently composing only the tools enabled by `toolFilter`. */
 export function buildScoutMcpInstructions(
   toolFilter: (toolName: string) => boolean,
@@ -54,6 +73,7 @@ export function buildScoutMcpInstructions(
   const hasWait = toolFilter("wait");
   const lookupTools = ["agent_search", "host_list"].filter(toolFilter);
   const radarTools = ["session_radar", "session_peek"].filter(toolFilter);
+  const hasHistory = toolFilter("session_search");
   const hasShow = toolFilter("show");
   const hasBrowser = toolFilter("scua_browser_open");
   const browserFollow = [
@@ -113,6 +133,9 @@ export function buildScoutMcpInstructions(
       "- Work on another machine: `ask` with `on` (e.g. build-host), `projectPath` (folder on that machine), and `runtime` or `harness`. Do not ssh in to launch agents.",
     );
   }
+  if (radarTools.length > 0 || hasHistory) {
+    lines.push(sessionSearchLine({ radarTools, hasHistory, hasAsk }));
+  }
   if (waitTools.length > 0 || hasAsk || hasReply) {
     const followParts: string[] = [];
     if (hasWait) {
@@ -125,11 +148,6 @@ export function buildScoutMcpInstructions(
     if (hasAsk) followParts.push("Reach the operator with `ask` (operator=true).");
     if (hasReply) followParts.push("Answer an assigned task with `reply` by task ref (the harness final turn is already an answer).");
     if (followParts.length > 0) lines.push(`- ${followParts.join(" ")}`);
-  }
-  if (radarTools.length > 0) {
-    lines.push(
-      `- Past sessions & live work: use ${radarTools.map((t) => `\`${t}\``).join(", ")}, and \`scout search\` instead of grepping raw \`~/.claude\` or \`~/.codex\` logs.`,
-    );
   }
   if (hasBrowser) {
     const followSuffix = browserFollow.length > 0

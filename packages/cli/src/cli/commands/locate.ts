@@ -9,7 +9,8 @@ This is the CLI discovery primitive behind MCP route_context and the /scout skil
 It does not send. In an agent host, /scout interprets your full request, uses this
 evidence, sends clear matches through ask, and asks you about competing matches.
 Missing or capped coverage is not proof of uniqueness. Remote history is not searched.
-Use -- before query text that begins with a dash.`;
+Use -- before query text that begins with a dash.
+To find a past conversation by topic rather than a recipient: scout search query "<topic>".`;
 
 export function parseLocateOptions(args: string[]): RouteContextInput {
   const input: RouteContextInput = { query: "" };

@@ -133,6 +133,25 @@ work; wait on the same handle again. To use Codex instead, set
 `--harness codex` in the first request. Other execution routes include
 `grok-acp`, `opencode`, `kimi`, and `pi`; inspect `scout runtimes` for readiness.
 
+### Find past conversations
+
+Scout indexes your native Claude Code, Codex, Kimi, and Antigravity sessions in
+place, on each host, without importing or copying them. When you or your agent
+ask "where did we discuss X?" or "catch me up on project Y", search first:
+
+```bash
+scout search index --days 3                  # warm the index once (opt-in)
+scout search query "auth refactor"           # find the conversation
+scout search query "release notes" --on <host>   # search another host's index
+scout radar --all-hosts                      # live sessions on every host
+scout peek <session>                         # read what happened, read-only
+scout ask --to session:<id> "pick this up"   # resume that exact session
+```
+
+Agents get the same through MCP: `session_search`, `session_radar`,
+`session_peek`, and `ask` with `targetSessionId`. See
+[Session search](./docs/session-search.md).
+
 ### Choose the right route
 
 | Intent | Command |
@@ -143,6 +162,8 @@ work; wait on the same handle again. To use Codex instead, set
 | Start work by crew role | `scout ask --role worker "<request>"` |
 | Answer a task | `scout reply --ref <task> "<answer>"` |
 | Add context to unfinished work | `scout ask --ref <task> "<context>"` |
+| Find a past conversation ("where did we discuss X?") | `scout search query "<topic>"` |
+| See what happened in a session | `scout peek <session>` |
 | Continue an exact session | `scout ask --to session:<id> "<request>"` |
 | Post to a named group | `scout ask --channel <name> --fyi "<update>"` |
 

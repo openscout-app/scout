@@ -311,7 +311,7 @@ export function registerAgentDiscoveryTools(ctx: McpServerContext): void {
     {
       title: "Search Scout",
       description:
-        "Live discovery of agents, hosts, observed sessions, and rooms. For indexed session history, run scout search query in the CLI. Call with {} for a default overview, or pass a query string/array and optional filters (product, tags, capabilities, wake, transport, harness, node, project, state, since). Omit scope to search the default scopes for this connection. Each hit returns its exact routable address (ready for ask or follow-up tools), matchedOn fields, and self-declared profile when available.",
+        "Live discovery of agents, hosts, observed sessions, and rooms. For \"where did we discuss X?\" / past conversation content, run CLI `scout search query \"<topic>\"` (native sessions indexed in place). Call with {} for a default overview, or pass a query string/array and optional filters (product, tags, capabilities, wake, transport, harness, node, project, state, since). Omit scope to search the default scopes for this connection. Each hit returns its exact routable address (ready for ask or follow-up tools), matchedOn fields, and self-declared profile when available.",
       inputSchema: unifiedSearchInputSchema,
       annotations: {
         readOnlyHint: true,
@@ -726,7 +726,7 @@ export function registerAgentDiscoveryTools(ctx: McpServerContext): void {
     {
       title: "Search Scout Agents",
       description:
-        "Search the live Scout broker and discovered agent inventory for routing candidates. Use this when the target is unknown or ambiguous, not as a required preflight for every send. When the query names a machine (e.g. build-host), the result also says whether that machine answers, its projects, and the `ask` with `on` that starts fresh work there; offline agent cards do not mean the machine is down.",
+        "Search the live Scout broker and discovered agent inventory for routing candidates. Use this when the target is unknown or ambiguous, not as a required preflight for every send. When the query names a machine (e.g. build-host), the result also says whether that machine answers, its projects, and the `ask` with `on` that starts fresh work there; offline agent cards do not mean the machine is down. To find a past conversation by topic, run `scout search query \"<topic>\"` instead.",
       inputSchema: agentsSearchInputSchema,
       outputSchema: searchResultSchema,
       annotations: {
