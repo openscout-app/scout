@@ -1,3 +1,4 @@
+import { meshBridgeConfigPath } from "@openscout/runtime";
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -90,6 +91,14 @@ test("a recorded 4006 reads as expired and a 4003 as revoked, each with its own 
   const lines = renderMeshBridgeStatus(report(revoked), NOW);
   expect(lines).toContain("  host auth: revoked");
   expect(lines.find((line) => line.startsWith("  next:"))).toContain("Re-link");
+});
+
+test("a foreground refusal does not override a live supervised bridge", () => {
+  link(iso(80 * DAY));
+  writeFileSync(`${meshBridgeConfigPath(directory)}.host-auth`, JSON.stringify({ status: "credential_revoked", code: 4003, at: NOW }));
+  const input = { directory, hasCredential: true, now: NOW };
+  expect(resolveMeshBridgeHostAuth({ ...input, bridgeConnected: true })?.state).toBe("active");
+  expect(resolveMeshBridgeHostAuth({ ...input, bridgeConnected: false })?.state).toBe("revoked");
 });
 
 test("a refusal from before the current link is ignored", () => {

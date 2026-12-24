@@ -83,7 +83,7 @@ export function memoryProposalBodyBytes(body: string): number {
 
 export function isMemoryProposalScope(value: unknown): value is MemoryProposalScope {
   return typeof value === "string"
-    && MEMORY_PROPOSAL_SCOPE_PREFIXES.some((prefix) => value.startsWith(prefix) && value.length > prefix.length);
+    && MEMORY_PROPOSAL_SCOPE_PREFIXES.some((prefix) => value.startsWith(prefix) && value.slice(prefix.length).trim().length > 0);
 }
 
 export function isMemoryProposalKind(value: unknown): value is MemoryProposalKind {
@@ -134,7 +134,8 @@ export function validateMemoryProposal(
     errors.push("update_guidance requires targetFile");
   }
   if (p.patch !== undefined && !isNonEmptyString(p.targetFile)) errors.push("patch requires targetFile");
-  if (p.targetFile !== undefined && (!isNonEmptyString(p.targetFile) || p.targetFile.startsWith("/") || p.targetFile.split("/").includes(".."))) {
+  if (p.targetFile !== undefined && (!isNonEmptyString(p.targetFile)
+    || /^(?:[\\/]|[A-Za-z]:)/.test(p.targetFile) || p.targetFile.includes("\0") || p.targetFile.split(/[\\/]/).includes(".."))) {
     errors.push("targetFile must be a repository-relative path");
   }
   if (typeof p.generatedAt !== "number" || !Number.isFinite(p.generatedAt)) errors.push("generatedAt must be a finite number");

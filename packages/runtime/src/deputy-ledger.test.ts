@@ -65,9 +65,17 @@ describe("deputy ledger", () => {
     expect(() => ledger.record({ ...base, rationale: " " })).toThrow("rationale is required");
   }));
 
+  test("a malformed review cannot consume the first real acknowledgement", () => withLedger((ledger, path) => {
+    const entry = ledger.record(base);
+    const bad = JSON.stringify({ type: "review", id: entry.id, at: null });
+    writeFileSync(path, `${readFileSync(path, "utf8")}${bad}\n`);
+    ledger.ack(entry.id, "operator");
+    expect(new DeputyLedger({ path }).get(entry.id)).toMatchObject({ reviewedAt: 1_000, reviewedBy: "operator" });
+  }));
+
   test("skips a torn line instead of losing the rest of the record", () => withLedger((ledger, path) => {
     ledger.record({ ...base, id: "dwy-a" });
-    writeFileSync(path, `${readFileSync(path, "utf8")}{"type":"entry","entry":{"id"\n`, "utf8");
+    writeFileSync(path, `${readFileSync(path, "utf8")}{"type":"entry","entry":{"id"`, "utf8");
     ledger.record({ ...base, id: "dwy-b" });
     expect(ledger.list().map(entry => entry.id).sort()).toEqual(["dwy-a", "dwy-b"]);
   }));
@@ -110,6 +118,7 @@ describe("role autonomy", () => {
     expect(parseRoleAutonomy("observe-and-brief")).toBe("read");
     expect(parseRoleAutonomy("propose-and-wait")).toBe("propose");
     expect(parseRoleAutonomy("Propose_And_Wait")).toBe("propose");
+    expect(parseRoleAutonomy("constructor")).toBe("read");
     expect(parseRoleAutonomy("act-freely")).toBe("read");
     expect(parseRoleAutonomy(undefined)).toBeUndefined();
     expect(parseRoleAutonomy("  ")).toBeUndefined();

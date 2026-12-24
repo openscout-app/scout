@@ -101,6 +101,7 @@ describe("validateMemoryProposal", () => {
 
   test("rejects bad scope, kind, schema, title, and timestamps", () => {
     expect(validateMemoryProposal(proposal({ scope: "global:x" as never })).ok).toBe(false);
+    expect(validateMemoryProposal(proposal({ scope: "repo:   " })).ok).toBe(false);
     expect(validateMemoryProposal(proposal({ scope: "repo:" as never })).ok).toBe(false);
     expect(validateMemoryProposal(proposal({ kind: "rewrite" as never })).ok).toBe(false);
     expect(validateMemoryProposal(proposal({ schema: "scout.memory-proposal/v2" as never })).ok).toBe(false);
@@ -118,6 +119,9 @@ describe("validateMemoryProposal", () => {
     expect(errorsOf(validateMemoryProposal(proposal({ kind: "update_guidance" }))))
       .toContain("update_guidance requires targetFile");
     expect(errorsOf(validateMemoryProposal(proposal({ patch: "+x" })))).toContain("patch requires targetFile");
+    for (const targetFile of ["..\\outside.md", "C:\\docs\\note.md", "\\\\share\\note.md", "docs/notes\0.md"]) {
+      expect(validateMemoryProposal(proposal({ targetFile })).ok).toBe(false);
+    }
     expect(validateMemoryProposal(proposal({ targetFile: "/etc/passwd" })).ok).toBe(false);
     expect(validateMemoryProposal(proposal({ targetFile: "../outside.md" })).ok).toBe(false);
   });

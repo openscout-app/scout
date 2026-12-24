@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -419,6 +419,73 @@ describe("markdown truth", () => {
     expect(store.search("zed").map((h) => h.id)).toEqual([entry.id]);
   });
 
+  test("an open store preserves intervening Markdown edits when superseding or forgetting", () => {
+    const first = store.put({ scope: "operator", title: "Editor", body: "vim" });
+    const file = memoryEntryFilePath(dir, first.scope, first.id);
+    writeFileSync(file, readFileSync(file, "utf8").replace("vim", "helix"));
+    const { superseded, entry } = store.supersede(first.id, { title: "Editor", body: "zed" });
+    expect(superseded.body).toBe("helix");
+    expect(parseMemoryEntryMarkdown(readFileSync(file, "utf8")).entry.body).toBe("helix");
+    const next = memoryEntryFilePath(dir, entry.scope, entry.id);
+    writeFileSync(next, readFileSync(next, "utf8").replace("zed", "emacs"));
+    expect(store.forget(entry.id).body).toBe("emacs");
+    expect(parseMemoryEntryMarkdown(readFileSync(next, "utf8")).entry.body).toBe("emacs");
+  });
+
+  test("a same-size edit to an older entry is visible even with a newer file", () => {
+    const first = store.put({ scope: "operator", title: "Editor", body: "vim" });
+    const later = store.put({ scope: "operator", title: "Shell", body: "zsh" });
+    const file = memoryEntryFilePath(dir, first.scope, first.id);
+    const newest = memoryEntryFilePath(dir, later.scope, later.id);
+    utimesSync(newest, 2_000_000_000, 2_000_000_000);
+    store.rebuildIndexFromFiles();
+    writeFileSync(file, readFileSync(file, "utf8").replace("vim", "zed"));
+    utimesSync(file, 1_900_000_000, 1_900_000_000);
+    reopen();
+    expect(store.get(first.id)?.body).toBe("zed");
+  });
+
+  test("relative entry paths require a valid id and scope", () => {
+    expect(() => memoryEntryFilePath(dir, "operator", "../invalid")).toThrow(MemoryValidationError);
+    expect(() => memoryEntryFilePath(dir, "role:../invalid", "valid")).toThrow(MemoryValidationError);
+  });
+
+  test("a renamed entry stays authoritative when forgotten after reopen", () => {
+    const entry = store.put({ scope: "operator", title: "Editor", body: "Uses vim." });
+    const file = memoryEntryFilePath(dir, entry.scope, entry.id);
+    const moved = join(dir, "entries", "renamed.md");
+    renameSync(file, moved);
+    reopen();
+    store.forget(entry.id);
+    expect(existsSync(file)).toBe(false);
+    expect(parseMemoryEntryMarkdown(readFileSync(moved, "utf8")).entry.forgottenAt).toBe(clock);
+    deleteCache();
+    expect(store.list()).toEqual([]);
+  });
+
+  test("entry discovery skips linked directories and writes refuse a linked scope", () => {
+    const linked = join(dir, "archive");
+    mkdirSync(linked);
+    mkdirSync(join(dir, "entries"));
+    writeFileSync(join(linked, "archived.md"), "---\nid: archived\nscope: operator\ntitle: Archived\n---\nBody");
+    symlinkSync(linked, join(dir, "entries", "operator"), "junction");
+    expect(store.rebuildIndexFromFiles().indexed).toBe(0);
+    expect(() => store.put({ scope: "operator", title: "New", body: "New" })).toThrow();
+    expect(readdirSync(linked)).toEqual(["archived.md"]);
+  });
+
+  test("JSON-like identity tokens survive a file rebuild", () => {
+    const entry = store.put({ scope: "operator", title: "Editor", body: "Uses vim.", workspaceId: "null", ownerId: "1e3" });
+    deleteCache();
+    expect(store.get(entry.id)).toEqual(entry);
+  });
+
+  test("a multiline supersession reference cannot add front-matter fields on rewrite", () => {
+    const original = store.put({ scope: "operator", title: "Editor", body: "Uses vim." });
+    const text = renderMemoryEntryMarkdown(original).replace("supersededBy: null", 'supersededBy: "next\\npinned: true"');
+    expect(() => parseMemoryEntryMarkdown(text)).toThrow(MemoryValidationError);
+  });
+
   test("a hand-written file is indexed and a deleted file is dropped", () => {
     const kept = store.put({ scope: "operator", title: "Kept", body: "stays" });
     const removed = store.put({ scope: "operator", title: "Removed", body: "goes away" });
@@ -516,6 +583,20 @@ describe("legacy sqlite migration", () => {
     memoryDir = join(home, "memory");
     legacyPath = join(memoryDir, "memory.sqlite");
     writeLegacyDb(legacyPath);
+  });
+
+  test("a legacy expiry beyond the ISO date range does not interrupt migration", () => {
+    const db = new Database(legacyPath);
+    db.query("UPDATE memory_entries SET ttl_at = ? WHERE id = 'mem_legacy1'").run(Number.MAX_SAFE_INTEGER);
+    db.close();
+    const migrated = new MemoryStore({ env: { OPENSCOUT_HOME: home }, now: () => clock });
+    try {
+      expect(migrated.get("mem_legacy3")?.title).toBe("Port");
+      expect(migrated.get("mem_legacy1")?.ttlAt).toBe(Number.MAX_SAFE_INTEGER);
+      expect(migrated.renderScopeMarkdown("operator")).toContain(String(Number.MAX_SAFE_INTEGER));
+    } finally {
+      migrated.close();
+    }
   });
 
   test("dry run previews every row and writes nothing", () => {

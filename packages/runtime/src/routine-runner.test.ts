@@ -12,11 +12,16 @@ import {
 } from "@openscout/protocol";
 
 import type { BrokerJournalEntry } from "./broker-mutations.js";
-import { nextDueAt, RoutineRunner } from "./routine-runner.js";
+import { nextDueAt, RoutineRunner, type RoutineRunnerDeps } from "./routine-runner.js";
 
 const MINUTE = 60_000;
 
-function harness(facts: () => Record<string, unknown> = () => ({ agents: 2 }), work?: ReturnType<typeof contractedWork>) {
+function harness(
+  facts: () => Record<string, unknown> = () => ({ agents: 2 }),
+  second?: ReturnType<typeof contractedWork> | RoutineRunnerDeps["runCode"],
+) {
+  const runCode = typeof second === "function" ? second : undefined;
+  const work = typeof second === "function" ? undefined : second;
   let now = 1_000_000;
   const actions = new Map<string, DurableAction>();
   const attempts: DurableAttempt[] = [];
@@ -42,7 +47,7 @@ function harness(facts: () => Record<string, unknown> = () => ({ agents: 2 }), w
       posts.push({ text, title: routine.metadata?.title });
       return { id: `post-${posts.length}` };
     },
-    facts,
+    facts, runCode,
     now: () => now,
     setTimer: (run, ms) => { const timer = { at: now + ms, run }; timers.push(timer); return timer; },
     clearTimer: handle => { const index = timers.indexOf(handle as never); if (index >= 0) timers.splice(index, 1); },
@@ -173,6 +178,36 @@ describe("RoutineRunner", () => {
     expect(h.actions.get(routine.id)!.metadata!.lastRun).not.toHaveProperty("quiet");
   });
 
+  test("a partly offered fingerprint does not repeat its first post every window", async () => {
+    const h = harness(undefined, async ({ scout }) => {
+      await scout.fingerprint!("same");
+      await scout.post!("a");
+      await scout.post!("b");
+      return { ok: true, logs: [] };
+    });
+    h.runner.start();
+    await h.runner.create({
+      title: "Partial", code: CODE, everyMs: MINUTE, attentionBudget: { maxPostsPerWindow: 1, windowMs: MINUTE },
+    });
+    await h.advance(0);
+    await h.advance(MINUTE);
+    expect(h.posts.map(post => post.text)).toEqual(["a"]);
+  });
+
+  test("parallel posts share one attention budget within a run", async () => {
+    const h = harness(undefined, async ({ scout }) => {
+      await Promise.all([scout.post!("a"), scout.post!("b")]);
+      return { ok: true, logs: [] };
+    });
+    h.runner.start();
+    const routine = await h.runner.create({
+      title: "Parallel", code: CODE, attentionBudget: { maxPostsPerWindow: 1, windowMs: MINUTE },
+    });
+    await h.advance(0);
+    expect(h.posts).toHaveLength(1);
+    expect(h.actions.get(routine.id)!.metadata!.lastRun).toMatchObject({ ok: true, suppressedPosts: 1 });
+  });
+
   test("a rolling attention budget caps unsolicited posts across firings and opens again when the window passes", async () => {
     const h = harness();
     h.runner.start();
@@ -213,8 +248,11 @@ describe("RoutineRunner", () => {
   });
 
   test("a budgeted routine with a missing or unreadable offer ledger stays quiet for one window, then starts over", async () => {
-    for (const offerLedger of [undefined, { posts: "corrupt" }]) {
-      const h = harness();
+    for (const offerLedger of [undefined, { posts: "corrupt" }, { posts: [1e15] }, { posts: [], heldUntil: 1e15 }]) {
+      const h = harness(undefined, async ({ scout }) => {
+        await scout.post!("news");
+        return { ok: true, logs: [] };
+      });
       const routine = await h.runner.create({
         title: "Unknown", code: CODE, everyMs: 15 * MINUTE,
         attentionBudget: { maxPostsPerWindow: 1, windowMs: 30 * MINUTE },

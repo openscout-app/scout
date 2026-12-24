@@ -83,7 +83,8 @@ export class DeputyLedger {
       if (typeof input[field] !== "string" || !input[field].trim()) throw new DeputyLedgerError(`${field} is required`, 400);
     }
     const id = input.id?.trim() || this.createId();
-    const existing = this.read().entries.get(id);
+    const { entries, needsNewline } = this.read();
+    const existing = entries.get(id);
     if (existing) return existing;
     const entry: DeputyLedgerEntry = Object.freeze({
       id,
@@ -98,7 +99,7 @@ export class DeputyLedger {
       reversible: input.reversible,
       ...(input.undoRef ? { undoRef: input.undoRef } : {}),
     });
-    this.append({ type: "entry", entry });
+    this.append({ type: "entry", entry }, needsNewline);
     return entry;
   }
 
@@ -123,36 +124,37 @@ export class DeputyLedger {
 
   /** Marks an entry reviewed by appending a review line. A second ack keeps the first. */
   ack(id: string, by: string): DeputyLedgerEntry {
-    const { entries, reviews } = this.read();
+    const { entries, reviews, needsNewline } = this.read();
     const entry = entries.get(id);
     if (!entry) throw new DeputyLedgerError(`no ledger entry ${id}`, 404);
     const earlier = reviews.get(id);
     if (earlier) return withReview(entry, earlier);
     const review = { type: "review" as const, id, at: this.now(), by };
-    this.append(review);
+    this.append(review, needsNewline);
     return withReview(entry, review);
   }
 
-  private append(line: LedgerLine): void {
+  private append(line: LedgerLine, needsNewline: boolean): void {
     mkdirSync(dirname(this.path), { recursive: true });
-    appendFileSync(this.path, `${JSON.stringify(line)}\n`, { encoding: "utf8", mode: 0o600 });
+    appendFileSync(this.path, `${needsNewline ? "\n" : ""}${JSON.stringify(line)}\n`, { encoding: "utf8", mode: 0o600 });
   }
 
-  private read(): { entries: Map<string, DeputyLedgerEntry>; reviews: Map<string, { at: number; by: string }> } {
+  private read(): { needsNewline: boolean; entries: Map<string, DeputyLedgerEntry>; reviews: Map<string, { at: number; by: string }> } {
     const entries = new Map<string, DeputyLedgerEntry>();
     const reviews = new Map<string, { at: number; by: string }>();
-    if (!existsSync(this.path)) return { entries, reviews };
-    for (const raw of readFileSync(this.path, "utf8").split("\n")) {
+    const text = existsSync(this.path) ? readFileSync(this.path, "utf8") : "";
+    for (const raw of text.split("\n")) {
       if (!raw.trim()) continue;
       let line: LedgerLine;
       try { line = JSON.parse(raw) as LedgerLine; } catch { continue; }
       if (line?.type === "entry" && line.entry && typeof line.entry.id === "string" && !entries.has(line.entry.id)) {
         entries.set(line.entry.id, Object.freeze(line.entry));
-      } else if (line?.type === "review" && typeof line.id === "string" && !reviews.has(line.id)) {
+      } else if (line?.type === "review" && entries.has(line.id) && !reviews.has(line.id)
+        && Number.isFinite(line.at) && typeof line.by === "string") {
         reviews.set(line.id, { at: line.at, by: line.by });
       }
     }
-    return { entries, reviews };
+    return { entries, reviews, needsNewline: text.length > 0 && !text.endsWith("\n") };
   }
 }
 

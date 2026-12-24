@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+import { openRuntimeSqliteDatabase } from "../sqlite-adapter.js";
 import { createSpineDaemonBridge, type SpineDaemonBridge } from "./daemon-bridge.js";
 import {
   auditExplainPlan,
@@ -90,6 +91,29 @@ describe("request_receipt retention", () => {
     expect(replay.seq).toBe(first.seq);
     expect(replay.rev).toBe(first.rev);
     expect(replay.record).toEqual(first.record);
+  });
+
+  test("a future event time does not extend receipt retention", () => {
+    const kernel = createKernel();
+    kernel.writer.commit(conversationPut("conv_future", "Future", Date.now() + 30 * DAY_MS));
+    expect(kernel.writer.pruneExpiredReceipts({ now: Date.now() + SPINE_RECEIPT_RETENTION_DEFAULT_MS + 1 }).deleted).toBe(1);
+  });
+
+  test("an expired retry of an immutable message reports the lost receipt before checking immutability", () => {
+    const kernel = createKernel();
+    kernel.writer.commit(conversationPut("conv_msg"));
+    const message: SpineCommand = {
+      op: "message.post", idem: "idem_msg",
+      record: { id: "msg", conversationId: "conv_msg", actorId: "actor", originNodeId: "node_1",
+        class: "agent", body: "hello", visibility: "private", policy: "best_effort", createdAt: 100 },
+    };
+    kernel.writer.commit(message);
+    backdateReceipts(kernel, 0);
+    kernel.writer.pruneExpiredReceipts();
+    const head = kernel.reader.head();
+    expect(() => kernel.writer.commit(message)).toThrow(expect.objectContaining({ code: "idempotency_expired", status: 409 }));
+    expect(() => kernel.writer.commit({ ...message, idem: "new" })).toThrow(expect.objectContaining({ code: "immutable_record" }));
+    expect(kernel.reader.head()).toEqual(head);
   });
 
   test("every receipt inside the window survives pruning and keeps deduplicating", () => {
@@ -249,6 +273,24 @@ describe("request_receipt retention", () => {
     const audit = auditExplainPlan(plan);
     expect(audit.passed).toBe(true);
     expect(audit.details.some((d) => /idx_request_receipt_created/.test(d))).toBe(true);
+  });
+
+  test("reclaimSpace reports a pinned WAL rather than claiming a completed rewrite", () => {
+    const kernel = createKernel();
+    const writer = kernel.writer;
+    writer.db.exec("PRAGMA busy_timeout = 1");
+    writer.commit(conversationPut("conv_pinned", "x".repeat(32_000)));
+    const reader = openRuntimeSqliteDatabase(writer.dbPath, { readonly: true });
+    try {
+      reader.exec("BEGIN");
+      reader.query("SELECT COUNT(*) FROM request_receipt").get();
+      backdateReceipts(kernel, 0);
+      writer.pruneExpiredReceipts();
+      expect(() => writer.reclaimSpace()).toThrow(/checkpoint.*busy/i);
+    } finally {
+      reader.close?.();
+    }
+    expect(writer.reclaimSpace().bytesReclaimed).toBeGreaterThan(0);
   });
 
   test("reclaimSpace returns pruned pages to the filesystem", () => {

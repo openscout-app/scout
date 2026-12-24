@@ -131,8 +131,26 @@ const MAX_AUTH_FAILURE_BYTES = 16 * 1024;
 export async function readBridgeAuthFailure(response: Response): Promise<BridgeAuthFailure | null> {
   // Any other response is left unread for the caller.
   if (response.status !== 401) return null;
-  const text = await response.text().catch(() => "");
-  return parseBridgeAuthFailure(text.length > MAX_AUTH_FAILURE_BYTES ? "" : text);
+  if (!response.body || response.body.locked) return parseBridgeAuthFailure(null);
+  const reader = response.body.getReader();
+  const bytes = new Uint8Array(MAX_AUTH_FAILURE_BYTES);
+  let length = 0;
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) return parseBridgeAuthFailure(new TextDecoder().decode(bytes.subarray(0, length)));
+      if (length + value.byteLength > bytes.length) {
+        void reader.cancel().catch(() => {});
+        return parseBridgeAuthFailure(null);
+      }
+      bytes.set(value, length);
+      length += value.byteLength;
+    }
+  } catch {
+    return parseBridgeAuthFailure(null);
+  } finally {
+    reader.releaseLock();
+  }
 }
 
 /**
