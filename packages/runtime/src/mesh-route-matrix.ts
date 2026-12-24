@@ -45,6 +45,7 @@ const MESH_ROUTE_MATRIX: Record<string, MeshRouteTier> = {
   "GET /v1/board/tasks": "local",
   "GET /v1/fleet/provider-quotas": "local",
   "GET /v1/lineage": "local",
+  "GET /v1/memory/radar": "local",
   "GET /v1/presence/state": "local",
   "GET /v1/sessions/:id/queue-followup": "local",
   "GET /v1/shares": "local",
@@ -153,6 +154,9 @@ const MESH_ROUTE_MATRIX: Record<string, MeshRouteTier> = {
   // Cross-host session search: one bounded query over the answering host's
   // own index. Hits carry transcript snippets, so control, not observe.
   "GET /v1/mesh/knowledge/search": "control",
+  // Both titles and full Markdown bodies are content, not topology.
+  "GET /v1/mesh/memory/fetch": "control",
+  "GET /v1/mesh/memory/radar": "control",
   // Fleet replication: this node's Spine change stream filtered to shared
   // records (shared conversations, their members and this node's messages,
   // its node and actor cards). It carries message bodies, so control, never

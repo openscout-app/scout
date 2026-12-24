@@ -92,7 +92,8 @@ import { SessionNameTargetError, type SessionNameService } from "./session-names
 import { PermissionDeliveryUnconfirmedError, PermissionRequestEndedError, permissionAnswerVia, type BrokerPermissionService } from "./broker-permission-service.js";
 import { parsePermissionDesktopReport, type PermissionDesktopReport } from "./permission-alerts.js";
 import { DecisionAnswerError, type BrokerDecisionCardService } from "./broker-decision-cards.js";
-import { DeputyRequestSchema } from "@openscout/protocol";
+import { radarQuery, type MemoryRadarService } from "./memory/radar-service.js";
+import { isMemoryRadarScope, isMemoryRadarPointer, DeputyRequestSchema } from "@openscout/protocol";
 import { DeputyEvaluator } from "./deputy-evaluator.js";
 import { DEPUTY_LEDGER_KINDS, DeputyAckSchema, DeputyLedgerError, type DeputyLedger, type DeputyLedgerKind } from "./deputy-ledger.js";
 import { NativePermissionAskError, type NativePermissionAsk, type NativePermissionRequests } from "./native-permission.js";
@@ -582,6 +583,8 @@ export type BrokerHttpRouterDeps = {
   };
   /** Decision cards on operator asks: reads and answers. */
   decisionCards?: BrokerDecisionCardService;
+  /** Peer reads cover only this host. Fleet discovery is a separate local route. */
+  memoryRadar?: Pick<MemoryRadarService, "localRadar" | "localFetch" | "fleetRadar">;
   /** "Decided without you": read and acknowledge only; nothing here acts. */
   deputyLedger?: DeputyLedger;
   deputyEvaluator?: Pick<DeputyEvaluator, "preview">;
@@ -1816,6 +1819,56 @@ export function createBrokerHttpRouter(
       else if (error instanceof PermissionRequestEndedError) json(response, 410, { error: message, outcome: "ended", sessionOpen: error.sessionOpen });
       else json(response, error instanceof PermissionDeliveryUnconfirmedError ? 502 : 409, { error: message });
     }
+    return;
+  }
+  if (method === "GET" && (url.pathname === "/v1/memory/radar"
+    || url.pathname === "/v1/mesh/memory/radar" || url.pathname === "/v1/mesh/memory/fetch")) {
+    const send = (status: number, body: unknown) => jsonWithHeaders(response, status, body, { "cache-control": "no-store" });
+    // Verify-warn may admit unsigned requests. Only a direct local caller may
+    // fan out; neither a query flag nor a forwarded identity can opt a peer in.
+    const fleet = url.pathname === "/v1/memory/radar";
+    const context = request.transportContext;
+    const local = context && ["loopback", "unix-socket"].includes(context.transport) && !context.peer;
+    const peer = context?.transport === "remote" && context.peer?.keyId && context.peer.tier === "control";
+    const site = request.headers["sec-fetch-site"];
+    if ((!local && (fleet || !peer)) || context?.guest || context?.scoped
+      || (fleet && site !== undefined && site !== "none")
+      || request.headers.origin !== undefined || request.headers["x-openscout-forwarded-node-id"] !== undefined) {
+      send(403, { error: fleet ? "local_only" : "access_denied" }); return;
+    }
+    const radar = deps.memoryRadar;
+    if (!radar) { send(404, { error: "memory_radar_unavailable" }); return; }
+    const params = url.searchParams;
+    if (["sinceCursor", "maxHeaders", "maxBytes", "fanoutTimeoutMs"].some(key => params.getAll(key).length > 1)) {
+      send(400, { error: "invalid_memory_radar_query" }); return;
+    }
+    const scope = params.get("scope");
+    if (!isMemoryRadarScope(scope) || params.getAll("scope").length !== 1) {
+      send(400, { error: "invalid_memory_radar_scope" }); return;
+    }
+    try {
+      if (url.pathname === "/v1/mesh/memory/fetch") {
+        const pointer = params.get("pointer");
+        if (!isMemoryRadarPointer(pointer) || params.getAll("pointer").length !== 1) {
+          send(400, { error: "invalid_memory_radar_pointer" }); return;
+        }
+        const payload = radar.localFetch({ scope, pointer });
+        send(payload ? 200 : 404, payload ?? { error: "memory_not_found" });
+        return;
+      }
+      let query;
+      try {
+        const limit = (key: string) => {
+          const value = params.get(key);
+          if (value === null) return undefined;
+          if (!/^\d+$/.test(value) || !Number.isSafeInteger(Number(value))) throw new Error("Invalid limit");
+          return Number(value);
+        };
+        query = radarQuery({ scope, sinceCursor: params.get("sinceCursor") ?? undefined,
+          maxHeaders: limit("maxHeaders"), maxBytes: limit("maxBytes"), fanoutTimeoutMs: limit("fanoutTimeoutMs") });
+      } catch { send(400, { error: "invalid_memory_radar_query" }); return; }
+      send(200, fleet ? await radar.fleetRadar(query) : radar.localRadar(query));
+    } catch { send(503, { error: "memory_radar_failed" }); }
     return;
   }
   if (method === "POST" && url.pathname === "/v1/deputy/evaluate") {
