@@ -6,17 +6,36 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 
+import { type MemoryRadarQuery, type MemoryRadarHostReport } from "@openscout/protocol";
 import { LOCAL_MCP_TOOL_GROUPS } from "../local-tool-profile.ts";
 import { registerMemoryTools, SCOUT_MEMORY_TOOLS } from "./memory-tools.ts";
 
 let dir: string;
 let client: Client;
 let server: McpServer;
+const queries: MemoryRadarQuery[] = [];
+const hosts: MemoryRadarHostReport[] = [
+  { hostId: "one", status: "live", digestCount: 1 },
+  { hostId: "two", status: "cloud_fallback", ageMs: 3500, digestCount: 0 },
+  { hostId: "three", status: "unreachable", digestCount: 0 },
+];
 
 beforeEach(async () => {
   dir = mkdtempSync(join(tmpdir(), "scout-memory-mcp-"));
   server = new McpServer({ name: "memory-test", version: "1" });
-  registerMemoryTools(server, { env: { OPENSCOUT_HOME: dir } });
+  queries.length = 0;
+  registerMemoryTools(server, {
+    env: { OPENSCOUT_HOME: dir },
+    fetchFleetRadar: async query => {
+      queries.push(query);
+      if (query.scope === "room:offline") throw new Error("private transport detail");
+      return {
+        scope: query.scope, hosts, bytes: 300, maxBytes: query.maxBytes!, nextCursor: "123", truncated: false,
+        headers: [{ scope: query.scope, hostId: "one", id: "note", pointer: "note", title: "Note", trust: "receipt",
+          kind: "concept", summary: "", bytes: 9, writtenAt: 123, contentSha256: "a".repeat(64) }],
+      };
+    },
+  });
   client = new Client({ name: "memory-test-client", version: "1" });
   const [a, b] = InMemoryTransport.createLinkedPair();
   await Promise.all([server.connect(b), client.connect(a)]);
@@ -92,6 +111,8 @@ describe("memory MCP tools", () => {
     await call("memory_forget", { id: old.id });
 
     const pack = await call("memory_radar", { scopes });
+    expect((await call("memory_radar", { scopes, fleet: false })).text).toBe(pack.text);
+    expect(queries).toEqual([]);
     expect(pack.text).not.toContain(body);
     expect(pack.value).toMatchObject({
       maxBytes: 4096, truncated: false,
@@ -111,6 +132,45 @@ describe("memory MCP tools", () => {
     // Strict prefix monotonicity: never skip an oversized pinned entry to pack a smaller unpinned one behind it.
     const prefixCheck = await call("memory_radar", { scopes, maxBytes: limited.bytes - 1 });
     expect(prefixCheck.value).toMatchObject({ headers: [], bytes: 0, truncated: true });
+  });
+
+  test("fleet radar deduplicates scopes, keeps budgets per scope and preserves host freshness", async () => {
+    const scopes = ["repo:org/demo", "room:demo"];
+    const options = { fleet: true, limit: 3, maxBytes: 800, fanoutTimeoutMs: 250 };
+    const pack = await call("memory_radar", { ...options, scopes: [...scopes, scopes[0]] });
+    expect(pack.isError).toBe(false);
+    expect(pack.text).not.toContain("\n");
+    expect(pack.value).toMatchObject({ mode: "fleet", scopes, results: scopes.map(scope => ({
+      scope, hosts, bytes: 300, truncated: false, nextCursor: "123", headers: [{ scope, pointer: "note", hostId: "one" }],
+    })) });
+    expect(queries).toMatchObject(scopes.map(scope => ({ scope, maxHeaders: 3, maxBytes: 800, fanoutTimeoutMs: 250 })));
+    await call("memory_radar", { ...options, scopes: [scopes[0]], sinceCursor: "123" });
+    expect(queries[2]).toMatchObject({ scope: scopes[0], sinceCursor: "123" });
+  });
+
+  test("fleet radar validates every scope and rejects shared cursors before making any request", async () => {
+    for (const scope of ["operator", "project:demo", "room:../other"]) {
+      const response = await call("memory_radar", { fleet: true, scopes: ["repo:demo", scope] });
+      expect(response.isError).toBe(true);
+      expect(response.text).toContain("(invalid_scope)");
+    }
+    const response = await call("memory_radar", { fleet: true, scopes: ["room:a", "room:b"], sinceCursor: "1" });
+    expect(response.isError).toBe(true);
+    expect(response.text).toContain("exactly one");
+    for (const options of [{ scopes: Array(17).fill("role:a") }, { fanoutTimeoutMs: 49 }, { fanoutTimeoutMs: 5001 },
+      { sinceCursor: "" }, { sinceCursor: "abc" }, { sinceCursor: "1".repeat(65) }, { fleet: false, sinceCursor: "0" }]) {
+      expect((await call("memory_radar", { fleet: true, scopes: ["room:a"], ...options })).isError).toBe(true);
+    }
+    expect(queries).toEqual([]);
+  });
+
+  test("a failed fleet scope fails the call rather than serving partial or local results", async () => {
+    await call("memory_put", { scope: "room:offline", title: "Local note", body: "private" });
+    const response = await call("memory_radar", { fleet: true, scopes: ["room:demo", "room:offline"] });
+    expect(response.isError).toBe(true);
+    expect(response.text).toContain("Local runtime unavailable");
+    expect(response.text).toContain("without fleet=true");
+    expect(response.text).not.toMatch(/private|Local note|"mode"/);
   });
 
   test("radar rejects empty or invalid scopes and excessive budgets", async () => {

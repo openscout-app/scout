@@ -4,6 +4,9 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+import { MEMORY_RADAR_SCHEMA } from "@openscout/protocol";
+import { scoutBuiltinValueFlags } from "../command-help.ts";
+import { shouldEnsureBrokerUptodateForCommand } from "../uptodate.ts";
 import type { ScoutCommandContext } from "../context.ts";
 import { createScoutOutput, type ScoutOutputMode } from "../output.ts";
 import { runMemoryCommand } from "./memory.ts";
@@ -23,7 +26,7 @@ async function run(args: string[], mode: ScoutOutputMode = "json"): Promise<stri
   const stdout = (line: string) => lines.push(line);
   const context: ScoutCommandContext = {
     cwd: dir,
-    env: { OPENSCOUT_HOME: dir },
+    env: { OPENSCOUT_HOME: dir, OPENSCOUT_BROKER_URL: "http://127.0.0.1:1", OPENSCOUT_BROKER_SOCKET_PATH: join(dir, "r.sock") },
     stdout,
     stderr: () => {},
     output: createScoutOutput(mode, stdout),
@@ -61,9 +64,80 @@ describe("scout memory", () => {
   test("help lists every subcommand", async () => {
     const help = await run(["--help"], "plain");
     expect(help).toContain("repo:<owner>/<name>");
-    for (const sub of ["put", "search", "list", "get", "supersede", "forget", "hot-block", "sync", "migrate", "rebuild"]) {
+    expect(scoutBuiltinValueFlags(["memory", "radar"]).has("--max-headers")).toBe(true);
+    expect(shouldEnsureBrokerUptodateForCommand("memory", ["radar", "--fleet"])).toBe(false);
+    for (const sub of ["put", "search", "list", "get", "supersede", "forget", "hot-block", "radar", "sync", "migrate", "rebuild"]) {
       expect(help).toContain(`scout memory ${sub}`);
     }
+  });
+
+  test("local radar reads all store scopes without migration and never advances past clipped headers", async () => {
+    const legacy = seedLegacy();
+    const args = ["radar", "--scope", "operator"];
+    expect(await json(args)).toMatchObject({ mode: "local", headers: [], truncated: false });
+    expect(readdirSync(join(dir, "memory"))).toEqual(["memory.sqlite"]);
+    expect(existsSync(join(dir, "cache"))).toBe(false);
+    rmSync(legacy);
+    const project = ["radar", "--scope", "project:demo"];
+    const entry = await json(["put", "--scope", "project:demo", "--title", "Note", "--body", "private π", "--ttl-hours", "1"]);
+    const page = await json([...project, "--json"]);
+    expect(page).toMatchObject({ scope: entry.scope, nextCursor: String(entry.updatedAt), truncated: false,
+      headers: [{ pointer: entry.id, title: entry.title, trust: entry.trust, updatedAt: entry.updatedAt,
+        bytes: Buffer.byteLength(entry.body), expiresAt: entry.ttlAt }] });
+    expect(JSON.stringify(page)).not.toContain(entry.body);
+    expect((await json([...project, "--since", page.nextCursor])).headers).toEqual([]);
+    const clipped = await json([...project, "--max-bytes", String(page.bytes - 1)]);
+    expect(clipped).toMatchObject({ headers: [], bytes: 0, truncated: true });
+    expect(clipped.nextCursor).toBeUndefined();
+    const plain = await run(project, "plain");
+    expect(plain).toContain(`nextCursor=${entry.updatedAt}`);
+    expect(plain).toContain(`pointer=${entry.id}`);
+    expect(plain).not.toContain("hostId=");
+    await json(["put", "--scope", "project:demo", "--title", "Another", "--body", "another"]);
+    const limited = await json([...project, "--max-headers=1"]);
+    expect(limited.headers).toHaveLength(1);
+    expect(limited.truncated).toBe(true);
+    expect(limited.nextCursor).toBeUndefined();
+  });
+
+  test("fleet radar reports every host even without headers and prints only safe single-line fields", async () => {
+    const scope = "room:notes";
+    const hosts = [
+      { hostId: "one", status: "live", digestCount: 1 },
+      { hostId: "two\x1b[2J", status: "cloud_fallback", ageMs: 3210, digestCount: 0 },
+      { hostId: "three", status: "unreachable", digestCount: 0 },
+    ];
+    const headers = [{ scope, hostId: "one", pointer: "mem_1", title: "Note\x1b[31m\nnext", trust: "receipt",
+      writtenAt: 123, bytes: 9, expiresAt: 456 }];
+    const server = Bun.serve({ unix: join(dir, "r.sock"), fetch: () => Response.json({
+      schema: MEMORY_RADAR_SCHEMA, scope, hosts, headers, totalBytes: 200, truncated: false, nextCursor: "123",
+    }) });
+    try {
+      const args = ["radar", "--fleet", "--scope", scope, "--since", "0", "--max-bytes", "500", "--timeout", "300"];
+      expect(await json([...args, "--json"])).toMatchObject({ mode: "fleet", scope, hosts, headers, bytes: 200 });
+      const output = await run(args, "plain");
+      expect(output).toContain("scope=room:notes headers=1 bytes=200/500 truncated=false nextCursor=123");
+      expect(output).toContain("host=one live");
+      expect(output).toContain("cloud_fallback stale age=3210ms");
+      expect(output).toContain("host=three unreachable");
+      expect(output).toContain("pointer=mem_1 hostId=one  Note");
+      expect(output).toContain("trust=receipt updatedAt=123 bytes=9 expiresAt=456");
+      expect(output).not.toContain("\x1b");
+      expect(output.split("\n")).toHaveLength(5);
+    } finally { server.stop(true); }
+  });
+
+  test("radar requires one scope, refuses private fleet scopes and rejects ambiguous flags", async () => {
+    for (const scope of ["operator", "project:demo", "repo:demo,room:notes"]) {
+      await expect(run(["radar", "--fleet", "--scope", scope])).rejects.toThrow("Fleet memory radar requires");
+    }
+    await expect(run(["radar"])).rejects.toThrow("requires --scope");
+    for (const args of [
+      ["--scope", "room:other"], ["--since", "oops"], ["--max-headers", "101"], ["--max-bytes", "0"],
+      ["--fleet", "--timeout", "5001"], ["--timeout", "200"], ["--limit", "1"],
+    ]) await expect(run(["radar", "--scope", "room:notes", ...args])).rejects.toThrow(/--|cursor/);
+    await expect(run(["radar", "--scope", "room:notes", "--fleet"])).rejects.toThrow("unreachable");
+    await expect(run(["list", "--fleet"])).rejects.toThrow("unknown flag");
   });
 
   test("migrate previews only exportable rows without creating files or opening the cache", async () => {

@@ -280,7 +280,7 @@ export const SCOUT_COMMAND_GRAMMAR: Record<string, ScoutCommandGrammar> = {
     "stop": node("--json"),
   }),
   "workspace": node("--account= --allow= --disable --enable --engine= --file= --jev --labels= --lane= --limit= --no-jev --note= --spaces= --status= --version=", { "init": node(), "doctor": node(), "status": node(), "list": node(), "ls": node(), "ingest": node(), "copy": node(), "steer": node(), "dismiss": node() }),
-  "memory": node("--body= --dir= --include-superseded --limit= --max-bytes= --pinned --scope= --source= --tags= --title= --trust= --ttl-hours=", { "put": node(), "search": node(), "list": node(), "get": node(), "supersede": node(), "forget": node(), "hot-block": node(), "sync": node(), "migrate": node("--apply --dry-run", undefined, { inheritFlags: false }), "rebuild": node("", undefined, { inheritFlags: false }) }),
+  "memory": node("--body= --dir= --include-superseded --limit= --max-bytes= --pinned --scope= --source= --tags= --title= --trust= --ttl-hours=", { "put": node(), "search": node(), "list": node(), "get": node(), "supersede": node(), "forget": node(), "hot-block": node(), "radar": node("--fleet --max-bytes= --max-headers= --scope= --since= --timeout=", undefined, { inheritFlags: false }), "sync": node(), "migrate": node("--apply --dry-run", undefined, { inheritFlags: false }), "rebuild": node("", undefined, { inheritFlags: false }) }),
   "alias": node("--expires-at= --expires-in= --host= --if-revision= --include-inactive --project= --replace --self --self-agent --target= --to=", { "set": node(), "list": node(), "resolve": node(), "repoint": node(), "unset": node() }),
   "wait": node("--timeout="),
   "flight": node("--timeout=", { "audit": node("--hours="), "get": node(), "wait": node(), "cancel": node() }),

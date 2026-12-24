@@ -55,6 +55,9 @@ test("local radar ranks only active, shareable headers and serves the exact scop
   const budget = memoryRadarHeaderByteLength(first);
   expect(radar.localRadar({ scope, maxBytes: budget }).headers).toEqual([first]);
   expect(radar.localRadar({ scope, maxBytes: budget - 1 }).headers).toEqual([]);
+  expect(await radar.fleetRadar({ scope, maxBytes: budget - 1 })).toMatchObject({
+    scope, headers: [], totalBytes: 0, truncated: true,
+  });
   expect(radar.localRadar({ scope, sinceCursor: String(now) }).headers).toEqual([report.headers[1]!]);
   expect(radar.localRadar({ scope, sinceCursor: report.nextCursor }).headers).toEqual([]);
   for (const pointer of [expired.id, forgotten.id, old.id, "../entry", "https://example.test"]) {
