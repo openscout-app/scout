@@ -153,6 +153,8 @@ export type MemoryStoreOptions = {
    * <home>/memory. Pass null for a store with no files.
    */
   memoryDir?: string | null;
+  /** Build a private, disposable index of the same Markdown directory. */
+  ephemeralIndex?: boolean;
   /** Export a legacy memory.sqlite found in the memory directory on first open. Default true. */
   autoMigrateLegacy?: boolean;
   env?: Record<string, string | undefined>;
@@ -749,16 +751,17 @@ export class MemoryStore {
   constructor(options: MemoryStoreOptions = {}) {
     const env = options.env ?? process.env;
     const explicitDb = options.path ?? (env[MEMORY_DB_ENV]?.trim() || undefined);
-    this.path = explicitDb ?? resolveMemoryDbPath(env);
+    const cachePath = explicitDb ?? resolveMemoryDbPath(env);
+    this.path = options.ephemeralIndex ? ":memory:" : cachePath;
     const envDir = env[MEMORY_DIR_ENV]?.trim();
     this.dir = options.memoryDir !== undefined
       ? options.memoryDir
       : envDir
         ? envDir
-        : this.path === ":memory:"
+        : cachePath === ":memory:"
           ? null
           : explicitDb
-            ? dirname(this.path)
+            ? dirname(cachePath)
             : resolveMemoryDir(env);
     this.now = options.now ?? Date.now;
     if (this.dir !== null) checkMemoryDir(this.dir);
@@ -771,7 +774,7 @@ export class MemoryStore {
     }
     try {
       this.migrate();
-      if (this.dir !== null) this.reconcileWithFiles(options.autoMigrateLegacy !== false);
+      if (this.dir !== null) this.reconcileWithFiles(!options.ephemeralIndex && options.autoMigrateLegacy !== false);
     } catch (error) {
       this.db.close();
       throw error;
@@ -1129,7 +1132,7 @@ export class MemoryStore {
     return row ? rowToEntry(row) : null;
   }
 
-  private filters(options: MemoryListOptions, alias = "e"): { where: string[]; params: (string | number)[] } {
+  private filters(options: MemoryListOptions, alias = "e", now?: number): { where: string[]; params: (string | number)[] } {
     const where = [`${alias}.forgotten_at IS NULL`];
     const params: (string | number)[] = [];
     if (options.workspaceId) {
@@ -1147,7 +1150,7 @@ export class MemoryStore {
     if (!options.includeSuperseded) where.push(`${alias}.superseded_by IS NULL`);
     if (!options.includeExpired) {
       where.push(`(${alias}.ttl_at IS NULL OR ${alias}.ttl_at > ?)`);
-      params.push(this.now());
+      params.push(now ?? this.now());
     }
     if (options.pinned) where.push(`${alias}.pinned = 1`);
     return { where, params };
@@ -1165,19 +1168,33 @@ export class MemoryStore {
       .all(...params, limit) as EntryRow[]).map(rowToEntry);
   }
 
+  /** One scope in radar rank order, without list()'s pin bias or 500-row cutoff.
+   * Recheck the Markdown even for a fetch immediately following a header read. */
+  *activeRadarEntries(scope: string, since: number, now: number, pointer?: string): Generator<MemoryEntry> {
+    this.refresh(true);
+    const { where, params } = this.filters({ scope }, "e", now);
+    where.push("e.updated_at > ?");
+    params.push(since);
+    if (pointer !== undefined) {
+      where.push("e.id = ?");
+      params.push(pointer);
+    }
+    const rows = this.db.query(`SELECT e.* FROM memory_entries e WHERE ${where.join(" AND ")}
+      ORDER BY CASE e.trust WHEN 'explicit' THEN 0 WHEN 'receipt' THEN 1 ELSE 2 END,
+               e.updated_at DESC, e.id ASC`).iterate(...params);
+    for (const row of rows) {
+      // A same-size edit within one mtime tick can leave the index digest
+      // unchanged. For phase 2 re-read just the scoped file and recheck it.
+      const fresh = pointer === undefined ? row as EntryRow : this.freshRow(pointer);
+      if (fresh && fresh.scope === scope && fresh.forgotten_at === null && fresh.superseded_by === null
+        && (fresh.ttl_at === null || fresh.ttl_at > now)) yield rowToEntry(fresh);
+    }
+  }
+
   /** Complete enumeration of active entries in a workspace without silent 500-row clipping. */
   listAllActive(options: { workspaceId?: string } = {}): MemoryEntry[] {
-    return this.allActive({ workspaceId: options.workspaceId ?? "default" });
-  }
-
-  /** Like list({ scope }), but without the 500-entry limit. */
-  listActiveInScope(scope: string): MemoryEntry[] {
-    return this.allActive({ scope: parseMemoryScope(scope) });
-  }
-
-  private allActive(options: MemoryListOptions): MemoryEntry[] {
     this.refresh();
-    const { where, params } = this.filters(options);
+    const { where, params } = this.filters({ workspaceId: options.workspaceId ?? "default" });
     return (this.db
       .query(
         `SELECT e.* FROM memory_entries e WHERE ${where.join(" AND ")}

@@ -29,6 +29,8 @@ import { PermissionDeliveryUnconfirmedError, PermissionRequestEndedError } from 
 import { NativePermissionAskError } from "./native-permission.js";
 import { HarnessHooksError } from "./harness-hooks.js";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { MemoryRadarService } from "./memory/radar-service.js";
+import { MemoryStore } from "./memory/store.js";
 import { DeputyEvaluator } from "./deputy-evaluator.js";
 import { DeputyLedger } from "./deputy-ledger.js";
 import { tmpdir } from "node:os";
@@ -511,6 +513,70 @@ describe("createBrokerHttpRouter", () => {
     const unscoped = await requestRouter(harness, "GET", "/v1/mesh/node-state");
     expect(unscoped.response.status).toBe(200);
     expect(queries[1]).toEqual({});
+  });
+
+  test("memory radar is unmounted by default, and only direct local callers can fan out", async () => {
+    const mesh = "/v1/mesh/memory/radar?scope=room:notes";
+    const fetch = "/v1/mesh/memory/fetch?scope=room:notes";
+    const fleet = "/v1/memory/radar?scope=room:notes";
+    const observe = { transport: "remote", peer: { keyId: "peer", tier: "observe" } } as const;
+    const control = { transport: "remote", peer: { keyId: "peer", tier: "control" } } as const;
+    for (const path of [mesh, fetch, fleet]) {
+      expect((await requestRouter(createHarness(), "GET", path, { transportContext: { transport: "remote" } })).response.status).toBe(403);
+      const absent = await requestRouter(createHarness(), "GET", path, { transportContext: verifiedOperator });
+      expect(absent.response.status).toBe(404);
+      expect(absent.body).toEqual({ error: "memory_radar_unavailable" });
+    }
+    const dir = mkdtempSync(join(tmpdir(), "router-radar-"));
+    const store = new MemoryStore({ path: ":memory:", memoryDir: dir });
+    let fanouts = 0;
+    const memoryRadar = new MemoryRadarService({ hostId: "local", env: { OPENSCOUT_MEMORY_DIR: dir },
+      fleet: () => { fanouts++; return { peers: [] }; } });
+    const harness = createHarness({ memoryRadar });
+    try {
+      const entry = store.put({ scope: "room:notes", title: "Note", body: "private body" });
+      const get = (path: string) => requestRouter(harness, "GET", path, { transportContext: control });
+      for (const path of [mesh, fetch + "&pointer=" + entry.id]) {
+        expect((await requestRouter(harness, "GET", path, { transportContext: observe })).response.status).toBe(403);
+      }
+      for (const param of ["sinceCursor", "maxHeaders", "maxBytes", "fanoutTimeoutMs"]) {
+        expect((await get(mesh + `&${param}=1&${param}=2`)).response.status).toBe(400);
+      }
+      for (const site of ["same-origin", "same-site", "cross-site"]) {
+        expect((await requestRouter(harness, "GET", fleet, { transportContext: verifiedOperator,
+          headers: { "sec-fetch-site": site } })).response.status).toBe(403);
+      }
+      const result = await get(mesh + "&fleet=1&localOnly=0");
+      expect(result.response.status).toBe(200);
+      expect(result.body).toMatchObject({ host: { hostId: "local" }, headers: [{ pointer: entry.id }] });
+      expect(result.rawBody).not.toContain("private body");
+      expect((await get(mesh + "&maxBytes=0")).body).toMatchObject({ headers: [] });
+      const body = await get(fetch + "&pointer=" + entry.id);
+      expect(body.response.headers?.["cache-control"]).toBe("no-store");
+      expect(body.body).toMatchObject({ scope: entry.scope, pointer: entry.id, body: "private body" });
+      expect((await get(fetch.replace("room:notes", "room:other") + "&pointer=" + entry.id)).response.status).toBe(404);
+      expect((await get(fetch + "&pointer=../file")).response.status).toBe(400);
+      expect((await get(mesh.replace("room:notes", "operator"))).response.status).toBe(400);
+      expect((await get(mesh + "&maxHeaders=bad")).response.status).toBe(400);
+      for (const path of [mesh, fetch, fleet]) {
+        for (const context of [{ transport: "remote" }, { transport: "loopback", guest: true },
+          { transport: "loopback", scoped: true }] as const) {
+          expect((await requestRouter(harness, "GET", path, { transportContext: context })).response.status).toBe(403);
+        }
+      }
+      expect((await get(fleet)).response.status).toBe(403);
+      expect((await requestRouter(harness, "GET", fleet, { transportContext: verifiedOperator,
+        headers: { "x-openscout-forwarded-node-id": "other" } })).response.status).toBe(403);
+      expect(fanouts).toBe(0);
+      const merged = await requestRouter(harness, "GET", fleet, { transportContext: verifiedOperator,
+        headers: { "sec-fetch-site": "none" } });
+      expect(merged.body).toMatchObject({ hosts: [{ hostId: "local" }] });
+      expect(fanouts).toBe(1);
+    } finally {
+      memoryRadar.close();
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   test("mesh session search answers one bounded query over this host's index and refuses guests", async () => {

@@ -265,10 +265,11 @@ function activeEntries(paths: Locations, scope: MemoryProposalScope): MemoryEntr
   // Index the Markdown truth in a private, disposable database. Even opening
   // the ordinary cache with legacy migration disabled can write to disk.
   const store = new MemoryStore({
-    path: ":memory:", memoryDir: paths.memory, autoMigrateLegacy: false, now: () => paths.now,
+    memoryDir: paths.memory, ephemeralIndex: true, autoMigrateLegacy: false, now: () => paths.now,
   });
   try {
-    return store.listActiveInScope(scope);
+    // Include older updates for pin checks and entries verified more recently.
+    return [...store.activeRadarEntries(scope, -1, paths.now)];
   } finally {
     store.close();
   }
