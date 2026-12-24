@@ -44,6 +44,7 @@ export {
 
 export {
   existingCodexNativeSession,
+  ownsCodexThreadProcess,
   CODEX_ATTACHED_CAPABILITY_GAPS,
   CodexAppServerClient,
   CodexAppServerControlError,

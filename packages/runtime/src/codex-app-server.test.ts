@@ -1,3 +1,4 @@
+import { codexLockHost } from "./in-place/deliver.js";
 import { backgroundCodexMcpOverrides } from "./codex-app-server.js";
 
 import { configureManagedPermissionHandler, withManagedPermissionContext } from "./managed-permission.js";
@@ -1417,6 +1418,25 @@ describe("ensureCodexAppServerAgentOnline", () => {
       } finally { await shutdownCodexAppServerAgent(options); }
     });
   }
+
+  test("a bundled CLI owned by Scout has no desktop composer or terminal for its thread", async () => {
+    const root = mkdtempSync(join(tmpdir(), "codex-lock-owner-")); tempPaths.add(root);
+    process.env.OPENSCOUT_CODEX_BIN = writeFakeCodexExecutable(root);
+    const options = { agentName: "lock-owner", sessionId: "lock-owner", cwd: root, systemPrompt: "Fixture",
+      threadId: "thread-owner", requireExistingThread: true, runtimeDirectory: join(root, "runtime"), logsDirectory: join(root, "logs") };
+    const holder = { pid: 0, command: "/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex app-server" };
+    try {
+      const online = await ensureCodexAppServerAgentOnline(options);
+      holder.pid = online.codexAppServer!.pid!;
+      expect(holder.pid).toBeGreaterThan(0);
+      expect(codexLockHost(options.threadId, holder)).toBe("scout");
+      expect(codexLockHost(options.threadId, { ...holder, command: "codex app-server" })).toBe("scout");
+      expect(codexLockHost(options.threadId, { ...holder, pid: holder.pid + 1 })).toBe("desktop");
+      expect(codexLockHost("other-thread", holder)).toBe("desktop");
+      expect(codexLockHost("other-thread", { ...holder, command: "codex" })).toBe("terminal");
+    } finally { await shutdownCodexAppServerAgent(options); }
+    expect(codexLockHost(options.threadId, holder)).toBe("desktop");
+  });
 
   test("keeps a new thread provisional until its first rollout-backed turn", async () => {
     const tempRoot = mkdtempSync(join(tmpdir(), "openscout-codex-provisional-thread-test-"));
