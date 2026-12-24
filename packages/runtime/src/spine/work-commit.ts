@@ -7,12 +7,34 @@
  * and neither changes `store_meta.schema_version`: the v3 tables are
  * additive, so a v2 binary still opens the store.
  *
- * One commit runs in one `BEGIN IMMEDIATE` transaction:
+ * Authority fence. `work_migration.phase` says who owns work:
  *
+ *   preflight ──> shadow ──> spine_authoritative ──> rolled_back
+ *       ^           │                                     │
+ *       └───────────┘<────────────────────────────────────┘
+ *
+ * Only `spine_authoritative` lets a default `work.commit` write. Staging,
+ * rehearsal and drain writers name the phases they accept in `allowPhase`
+ * (`WORK_COMMIT_STAGING_PHASES`, or `null` for a store that never ran the
+ * preflight). A rollback records `reverse_watermark`, the Spine seq through
+ * which reverse sync must cover; both watermarks only grow. Re-entering
+ * `spine_authoritative` after a rollback needs the path back through
+ * preflight or shadow and an explicit acknowledgement of that watermark.
+ * The fence reads the phase inside the commit's own transaction.
+ *
+ * `executeWorkCommit` owns one `BEGIN IMMEDIATE` transaction.
+ * `executeWorkCommitInTx` runs the same steps inside a transaction the caller
+ * already holds, so one Spine transaction can also carry flights, legacy
+ * mappings and manifests; it never begins, commits or rolls back.
+ *
+ * One commit, inside its transaction:
+ *
+ * 0. Check the authority fence.
  * 1. Look up the receipt for `(requester, 'work.commit', idem)`. A receipt
  *    whose intent hash matches replays its compact result; any other intent
  *    hash is a 409 `idempotency_conflict`.
- * 2. Check every `expectedRev` (`0` creates) and that this node is the
+ * 2. Check every `expectedRev` (`0` creates), or map a legacy
+ *    `expectedRevision` to the row's `rev` (`resolveExpectedSpineRev`), and that this node is the
  *    authority of every work it writes.
  * 3. Plan feedback reopens for `handoff | review` transitions that ask for
  *    them, and reject self-links and parent loops.
@@ -34,6 +56,7 @@ import type { ControlPlaneSqliteDatabase } from "../sqlite-adapter.js";
 import { SpineError } from "./types.js";
 import {
   canonicalWorkJson,
+  resolveExpectedSpineRev,
   computeWorkIntentHash,
   decodeWorkRead,
   encodeWorkEvent,
@@ -56,7 +79,28 @@ import { assertNoParentLoop, planFeedbackReopen, reopensFeedbackTargets } from "
 export const WORK_COMMIT_OPERATION = "work.commit";
 /** Schema version the work cutover targets. `SPINE_SCHEMA_VERSION` stays 2 until then. */
 export const WORK_SPINE_SCHEMA_VERSION = 3;
-export const WORK_MIGRATION_INITIAL_PHASE = "preflight";
+export const WORK_MIGRATION_PHASES = ["preflight", "shadow", "spine_authoritative", "rolled_back"] as const;
+export type WorkMigrationPhase = (typeof WORK_MIGRATION_PHASES)[number];
+export const WORK_MIGRATION_INITIAL_PHASE: WorkMigrationPhase = "preflight";
+export const WORK_MIGRATION_AUTHORITATIVE_PHASE: WorkMigrationPhase = "spine_authoritative";
+/** Phases a default `work.commit` accepts. */
+export const WORK_COMMIT_DEFAULT_PHASES: readonly WorkMigrationPhase[] = [WORK_MIGRATION_AUTHORITATIVE_PHASE];
+/** Phases staging, rehearsal and drain writers pass as `allowPhase`. */
+export const WORK_COMMIT_STAGING_PHASES: readonly WorkMigrationPhase[] = ["preflight", "shadow"];
+/** Allowed `work_migration.phase` moves. Staying in a phase is always allowed (it may advance watermarks). */
+export const WORK_MIGRATION_TRANSITIONS: Readonly<Record<WorkMigrationPhase, readonly WorkMigrationPhase[]>> = {
+  preflight: ["shadow"],
+  shadow: ["preflight", "spine_authoritative"],
+  spine_authoritative: ["rolled_back"],
+  rolled_back: ["preflight", "shadow"],
+};
+
+/** A phase `allowPhase` may name; `null` is a store without `work_migration`. */
+export type WorkCommitPhaseAllowance = WorkMigrationPhase | null;
+
+export function isWorkMigrationPhase(value: unknown): value is WorkMigrationPhase {
+  return typeof value === "string" && (WORK_MIGRATION_PHASES as readonly string[]).includes(value);
+}
 
 export const WORK_MIGRATION_DDL = `
 CREATE TABLE IF NOT EXISTS work_migration (
@@ -89,8 +133,13 @@ CREATE TRIGGER IF NOT EXISTS work_v3_nested_edges_update BEFORE UPDATE OF data_j
 export type WorkCommitChange = {
   /** The full next record. Its `metadata.workSwarmNode` edge arrays, when present, supply edge sets. */
   record: WorkItemRecord;
-  /** Current `rev` the caller read; `0` creates. */
-  expectedRev: number;
+  /** Current Spine `rev` the caller read; `0` creates. Give this, `expectedRevision`, or both. */
+  expectedRev?: number;
+  /**
+   * Legacy revision (`workRevisionOf`) the caller read. Mapped to the row's
+   * Spine `rev` inside the transaction; `0` on a missing row creates.
+   */
+  expectedRevision?: number;
   /** Defaults to the stored share mode, or `local` on create. */
   shareMode?: WorkShareMode;
   /** Explicit edge sets. Must agree with the record's node arrays when both are given. */
@@ -114,6 +163,11 @@ export type WorkCommit = {
   changes: WorkCommitChange[];
   /** Log timestamp and reopen clock; defaults to now. */
   ts?: number;
+  /**
+   * Phases this commit may write in. Defaults to `WORK_COMMIT_DEFAULT_PHASES`
+   * (`spine_authoritative`). Not part of the intent.
+   */
+  allowPhase?: readonly WorkCommitPhaseAllowance[];
 };
 
 export type WorkCommitWorkResult = { id: string; rev: number; changed: boolean; created: boolean };
@@ -177,6 +231,16 @@ function inImmediateTx<T>(db: ControlPlaneSqliteDatabase, fn: () => T): T {
   }
 }
 
+/**
+ * Best-effort check that the caller holds a transaction: Bun exposes
+ * `inTransaction`, node:sqlite `isTransaction`. Adapters without either pass.
+ */
+function assertCallerTransaction(db: ControlPlaneSqliteDatabase, fn: string): void {
+  const loose = db as { inTransaction?: unknown; isTransaction?: unknown };
+  const flag = typeof loose.inTransaction === "boolean" ? loose.inTransaction : loose.isTransaction;
+  if (flag === false) throw invalid(`${fn} must run inside the caller's BEGIN IMMEDIATE transaction.`);
+}
+
 function storedDataOf(read: WorkRead): Record<string, unknown> {
   const { rev: _rev, needs: _needs, feedsBackTo: _feedsBackTo, ...data } = read;
   return data;
@@ -190,7 +254,19 @@ export function workFeedbackReopenEventId(requesterId: string, idem: string, sou
   return `evt_reopen_${digest.slice(0, 32)}`;
 }
 
+/** One `work.commit` in its own `BEGIN IMMEDIATE` transaction. */
 export function executeWorkCommit(db: ControlPlaneSqliteDatabase, commit: WorkCommit): WorkCommitResult {
+  return inImmediateTx(db, () => executeWorkCommitInTx(db, commit));
+}
+
+/**
+ * One `work.commit` inside a transaction the caller began with
+ * `BEGIN IMMEDIATE` and will commit or roll back. Throws on any failure and
+ * leaves the rollback to the caller; until the caller commits, nothing it
+ * wrote is visible. The caller notifies Spine head listeners with
+ * `result.seq` after its commit.
+ */
+export function executeWorkCommitInTx(db: ControlPlaneSqliteDatabase, commit: WorkCommit): WorkCommitResult {
   const requesterId = assertKey(commit?.requesterId, "requesterId");
   const idem = assertKey(commit.idem, "idem");
   const intentHash = computeWorkIntentHash(commit.intent);
@@ -204,58 +280,100 @@ export function executeWorkCommit(db: ControlPlaneSqliteDatabase, commit: WorkCo
     const id = assertKey(change?.record?.id, `changes[${index}].record.id`);
     if (seenIds.has(id)) throw invalid(`Work ${id} appears twice in one commit.`, { id });
     seenIds.add(id);
-    if (!Number.isSafeInteger(change.expectedRev) || change.expectedRev < 0) {
-      throw invalid(`changes[${index}].expectedRev must be a non-negative integer (0 creates).`, { id });
+    if (change.expectedRev === undefined && change.expectedRevision === undefined) {
+      throw invalid(`changes[${index}] needs expectedRev or expectedRevision.`, { id });
+    }
+    for (const field of ["expectedRev", "expectedRevision"] as const) {
+      const value = change[field];
+      if (value !== undefined && (!Number.isSafeInteger(value) || value < 0)) {
+        throw invalid(`changes[${index}].${field} must be a non-negative integer (0 creates).`, { id });
+      }
     }
   }
+  const allowPhase = normalizeAllowPhase(commit.allowPhase);
   const receiptRequester = `r:${requesterId}`;
   const scopedIdem = JSON.stringify([requesterId, WORK_COMMIT_OPERATION, idem]);
 
-  return inImmediateTx(db, () => {
-    const receipt = db.query<{ payload_hash: string; result_json: string | null }>(RECEIPT_LOOKUP_SQL)
-      .get(receiptRequester, WORK_COMMIT_OPERATION, idem);
-    if (receipt) {
-      if (receipt.payload_hash !== intentHash) {
-        throw new WorkCommitError(
-          409,
-          "idempotency_conflict",
-          `Idempotency key "${idem}" was already committed for (${requesterId}, ${WORK_COMMIT_OPERATION}) with a different intent.`,
-          { requesterId, operation: WORK_COMMIT_OPERATION, idem },
-        );
-      }
-      return { ...(JSON.parse(receipt.result_json ?? "{}") as WorkCommitResult), replayed: true };
+  assertCallerTransaction(db, "executeWorkCommitInTx");
+  assertWorkCommitAuthority(db, allowPhase);
+
+  const receipt = db.query<{ payload_hash: string; result_json: string | null }>(RECEIPT_LOOKUP_SQL)
+    .get(receiptRequester, WORK_COMMIT_OPERATION, idem);
+  if (receipt) {
+    if (receipt.payload_hash !== intentHash) {
+      throw new WorkCommitError(
+        409,
+        "idempotency_conflict",
+        `Idempotency key "${idem}" was already committed for (${requesterId}, ${WORK_COMMIT_OPERATION}) with a different intent.`,
+        { requesterId, operation: WORK_COMMIT_OPERATION, idem },
+      );
     }
+    return { ...(JSON.parse(receipt.result_json ?? "{}") as WorkCommitResult), replayed: true };
+  }
 
-    const nodeId = db.query<{ node_id: string }>(NODE_ID_SQL).get()?.node_id;
-    if (!nodeId) throw new SpineError(503, "schema_version_unsupported", "Spine store_meta row is missing.");
+  const nodeId = db.query<{ node_id: string }>(NODE_ID_SQL).get()?.node_id;
+  if (!nodeId) throw new SpineError(503, "schema_version_unsupported", "Spine store_meta row is missing.");
 
-    const planned = new Map<string, PlannedWork>();
-    for (const change of commit.changes) {
-      planned.set(change.record.id, planChange(db, nodeId, change));
+  const planned = new Map<string, PlannedWork>();
+  for (const change of commit.changes) {
+    planned.set(change.record.id, planChange(db, nodeId, change));
+  }
+  planReopens(db, nodeId, commit, requesterId, idem, now, planned);
+
+  const parentOf = (id: string): string | null => {
+    const plan = planned.get(id);
+    if (plan) return (plan.work.data.parentId as string | undefined) ?? null;
+    return (readWorkRow(db, id)?.parentId as string | undefined) ?? null;
+  };
+  for (const id of planned.keys()) assertNoParentLoop(id, parentOf);
+
+  return writePlan(db, planned, { requesterId, idem, intentHash, now, receiptRequester, scopedIdem });
+}
+
+function normalizeAllowPhase(raw: WorkCommit["allowPhase"]): readonly WorkCommitPhaseAllowance[] {
+  if (raw === undefined) return WORK_COMMIT_DEFAULT_PHASES;
+  if (!Array.isArray(raw)) throw invalid("allowPhase must be an array of work migration phases.");
+  for (const phase of raw) {
+    if (phase !== null && !isWorkMigrationPhase(phase)) {
+      throw invalid(`allowPhase names unknown phase ${JSON.stringify(phase)}.`, { phase });
     }
-    planReopens(db, nodeId, commit, requesterId, idem, now, planned);
+  }
+  return raw;
+}
 
-    const parentOf = (id: string): string | null => {
-      const plan = planned.get(id);
-      if (plan) return (plan.work.data.parentId as string | undefined) ?? null;
-      return (readWorkRow(db, id)?.parentId as string | undefined) ?? null;
-    };
-    for (const id of planned.keys()) assertNoParentLoop(id, parentOf);
-
-    return writePlan(db, planned, { requesterId, idem, intentHash, now, receiptRequester, scopedIdem });
-  });
+/**
+ * The authority fence: throws 409 `authority_fence` unless the live
+ * `work_migration.phase` is one of `allowPhase` (default
+ * `spine_authoritative`). Call inside the transaction that writes.
+ */
+export function assertWorkCommitAuthority(
+  db: ControlPlaneSqliteDatabase,
+  allowPhase: readonly WorkCommitPhaseAllowance[] = WORK_COMMIT_DEFAULT_PHASES,
+): WorkMigrationState {
+  const state = readWorkMigrationState(db);
+  if (allowPhase.includes(state.phase)) return state;
+  throw new WorkCommitError(
+    409,
+    "authority_fence",
+    state.phase === null
+      ? "This Spine store never ran the work migration preflight; the broker store owns work."
+      : `Work migration phase is ${state.phase}; this commit may write only in ${allowPhase.map(String).join(", ") || "no phase"}.`,
+    { phase: state.phase, allowPhase: [...allowPhase] },
+  );
 }
 
 function planChange(db: ControlPlaneSqliteDatabase, nodeId: string, change: WorkCommitChange): PlannedWork {
   const id = change.record.id;
   const current = readWorkRow(db, id);
   const currentRev = current?.rev ?? 0;
-  if (change.expectedRev !== currentRev) {
+  const mappedRev = change.expectedRevision === undefined ? undefined : resolveExpectedSpineRev(current, change.expectedRevision, id);
+  const expectedRev = change.expectedRev ?? mappedRev!;
+  if (expectedRev !== currentRev) {
     throw new WorkCommitError(
       409,
       "rev_conflict",
-      `Work ${id} is at rev ${currentRev}, not the expected ${change.expectedRev}.`,
-      { id, expectedRev: change.expectedRev, currentRev },
+      `Work ${id} is at rev ${currentRev}, not the expected ${expectedRev}.`,
+      { id, expectedRev, currentRev },
     );
   }
   if (current && current.authorityNodeId !== nodeId) {
@@ -291,7 +409,7 @@ function planChange(db: ControlPlaneSqliteDatabase, nodeId: string, change: Work
     }
     return stored;
   });
-  return { id, expectedRev: change.expectedRev, current, work: encoded.work, edges, events, reopened: false };
+  return { id, expectedRev, current, work: encoded.work, edges, events, reopened: false };
 }
 
 function nextEdges(plan: PlannedWork): WorkEdgeSets {
@@ -460,8 +578,11 @@ function writePlan(
 }
 
 export type WorkMigrationState = {
-  phase: string;
+  /** Null when the store has no `work_migration` row: the broker store owns work. */
+  phase: WorkMigrationPhase | null;
+  /** Highest legacy source position the Spine has taken in. Never decreases. */
   sourceWatermark: number;
+  /** Spine log seq through which reverse sync must cover after a rollback. Never decreases. */
   reverseWatermark: number;
 };
 
@@ -507,7 +628,7 @@ export function applyWorkMigrationPreflight(db: ControlPlaneSqliteDatabase): Wor
     db.exec(WORK_MIGRATION_DDL);
     db.query("INSERT INTO work_migration (singleton, phase) VALUES (1, ?1) ON CONFLICT(singleton) DO NOTHING")
       .run(WORK_MIGRATION_INITIAL_PHASE);
-    const state = readWorkMigrationState(db)!;
+    const state = readWorkMigrationState(db);
     const workRows = db.query<{ n: number }>("SELECT COUNT(*) AS n FROM work").get()!.n;
     const nestedEdgeWorkIds = db.query<{ id: string }>(
       `SELECT id FROM work WHERE json_type(data_json,'$.metadata.workSwarmNode.needs') IS NOT NULL
@@ -530,11 +651,149 @@ export function applyWorkMigrationPreflight(db: ControlPlaneSqliteDatabase): Wor
   });
 }
 
-export function readWorkMigrationState(db: ControlPlaneSqliteDatabase): WorkMigrationState | null {
+/**
+ * Reads `work_migration`. Safe on a store that never ran the preflight:
+ * returns `{ phase: null, sourceWatermark: 0, reverseWatermark: 0 }`. A phase
+ * this binary does not know is a 503, so an older binary never guesses.
+ */
+export function readWorkMigrationState(db: ControlPlaneSqliteDatabase): WorkMigrationState {
+  const table = db.query<{ name: string }>("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'work_migration'").get();
+  if (!table) return { phase: null, sourceWatermark: 0, reverseWatermark: 0 };
   const row = db.query<{ phase: string; source_watermark: number; reverse_watermark: number }>(
     "SELECT phase, source_watermark, reverse_watermark FROM work_migration WHERE singleton = 1",
   ).get();
-  return row ? { phase: row.phase, sourceWatermark: row.source_watermark, reverseWatermark: row.reverse_watermark } : null;
+  if (!row) return { phase: null, sourceWatermark: 0, reverseWatermark: 0 };
+  if (!isWorkMigrationPhase(row.phase)) {
+    throw new SpineError(503, "schema_version_unsupported", `Unknown work migration phase ${JSON.stringify(row.phase)}.`, { phase: row.phase });
+  }
+  return { phase: row.phase, sourceWatermark: row.source_watermark, reverseWatermark: row.reverse_watermark };
+}
+
+export function isSpineWorkAuthoritative(db: ControlPlaneSqliteDatabase): boolean {
+  return readWorkMigrationState(db).phase === WORK_MIGRATION_AUTHORITATIVE_PHASE;
+}
+
+export type WorkMigrationPhaseOptions = {
+  /** Compare-and-set: the phase the caller read. A different live phase is a 409. */
+  expectedPhase?: WorkMigrationPhase;
+  /**
+   * New legacy source watermark; never below the stored one. Required to
+   * enter `spine_authoritative`: the caller names the source position it
+   * verified the Spine holds.
+   */
+  sourceWatermark?: number;
+  /**
+   * Only with `rolled_back`: the Spine seq reverse sync must cover. Defaults
+   * to the Spine head; never below the stored one or above the head.
+   */
+  reverseWatermark?: number;
+  /**
+   * To enter `spine_authoritative` after any rollback: must equal the stored
+   * `reverse_watermark`, confirming reverse sync covered every Spine write
+   * before authority went back to the broker store.
+   */
+  acknowledgeReverseWatermark?: number;
+};
+
+export type WorkMigrationTransition = {
+  from: WorkMigrationPhase;
+  to: WorkMigrationPhase;
+  /** False when the call left phase and watermarks as they were. */
+  changed: boolean;
+  state: WorkMigrationState & { phase: WorkMigrationPhase };
+};
+
+const phaseError = (message: string, details: Record<string, unknown>) =>
+  new WorkCommitError(409, "invalid_phase_transition", message, details);
+
+function assertWatermark(value: unknown, field: string): number {
+  if (!Number.isSafeInteger(value) || (value as number) < 0) throw invalid(`${field} must be a non-negative integer.`, { field });
+  return value as number;
+}
+
+/** Moves `work_migration.phase` in its own `BEGIN IMMEDIATE` transaction. */
+export function setWorkMigrationPhase(
+  db: ControlPlaneSqliteDatabase,
+  nextPhase: WorkMigrationPhase,
+  opts: WorkMigrationPhaseOptions = {},
+): WorkMigrationTransition {
+  return inImmediateTx(db, () => setWorkMigrationPhaseInTx(db, nextPhase, opts));
+}
+
+/**
+ * Moves `work_migration.phase` inside the caller's transaction, along
+ * `WORK_MIGRATION_TRANSITIONS`. Watermarks never decrease. Entering
+ * `spine_authoritative` needs an explicit `sourceWatermark` and, after any
+ * rollback, `acknowledgeReverseWatermark` equal to the stored one. Entering
+ * `rolled_back` records `reverse_watermark` (default: the Spine head).
+ */
+export function setWorkMigrationPhaseInTx(
+  db: ControlPlaneSqliteDatabase,
+  nextPhase: WorkMigrationPhase,
+  opts: WorkMigrationPhaseOptions = {},
+): WorkMigrationTransition {
+  assertCallerTransaction(db, "setWorkMigrationPhaseInTx");
+  if (!isWorkMigrationPhase(nextPhase)) throw invalid(`Unknown work migration phase ${JSON.stringify(nextPhase)}.`, { phase: nextPhase });
+  if (opts.expectedPhase !== undefined && !isWorkMigrationPhase(opts.expectedPhase)) {
+    throw invalid(`Unknown expectedPhase ${JSON.stringify(opts.expectedPhase)}.`, { expectedPhase: opts.expectedPhase });
+  }
+  const current = readWorkMigrationState(db);
+  const from = current.phase;
+  if (from === null) {
+    throw phaseError("Run applyWorkMigrationPreflight before moving the work migration phase.", { phase: null, nextPhase });
+  }
+  if (opts.expectedPhase !== undefined && opts.expectedPhase !== from) {
+    throw phaseError(`Work migration phase is ${from}, not the expected ${opts.expectedPhase}.`, { phase: from, expectedPhase: opts.expectedPhase, nextPhase });
+  }
+  if (nextPhase !== from && !WORK_MIGRATION_TRANSITIONS[from].includes(nextPhase)) {
+    throw phaseError(`Work migration cannot move from ${from} to ${nextPhase}.`, { phase: from, nextPhase, allowed: [...WORK_MIGRATION_TRANSITIONS[from]] });
+  }
+
+  let sourceWatermark = current.sourceWatermark;
+  if (opts.sourceWatermark !== undefined) {
+    const next = assertWatermark(opts.sourceWatermark, "sourceWatermark");
+    if (next < current.sourceWatermark) {
+      throw phaseError(`sourceWatermark cannot move back from ${current.sourceWatermark} to ${next}.`, { phase: from, sourceWatermark: current.sourceWatermark, requested: next });
+    }
+    sourceWatermark = next;
+  }
+
+  let reverseWatermark = current.reverseWatermark;
+  if (opts.reverseWatermark !== undefined && nextPhase !== "rolled_back") {
+    throw invalid("reverseWatermark is recorded only when entering or staying in rolled_back.", { nextPhase });
+  }
+  if (nextPhase === "rolled_back") {
+    const head = db.query<{ seq: number }>(HEAD_SEQ_SQL).get()!.seq;
+    const next = opts.reverseWatermark === undefined
+      ? (from === "rolled_back" ? current.reverseWatermark : head)
+      : assertWatermark(opts.reverseWatermark, "reverseWatermark");
+    if (next < current.reverseWatermark) {
+      throw phaseError(`reverseWatermark cannot move back from ${current.reverseWatermark} to ${next}.`, { phase: from, reverseWatermark: current.reverseWatermark, requested: next });
+    }
+    if (next > head) {
+      throw phaseError(`reverseWatermark ${next} is past the Spine head ${head}.`, { phase: from, requested: next, head });
+    }
+    reverseWatermark = next;
+  }
+
+  if (nextPhase === WORK_MIGRATION_AUTHORITATIVE_PHASE && from !== WORK_MIGRATION_AUTHORITATIVE_PHASE) {
+    if (opts.sourceWatermark === undefined) {
+      throw phaseError("Entering spine_authoritative needs an explicit sourceWatermark.", { phase: from, nextPhase });
+    }
+    if (current.reverseWatermark > 0 && opts.acknowledgeReverseWatermark !== current.reverseWatermark) {
+      throw phaseError(
+        `Work authority was rolled back at Spine seq ${current.reverseWatermark}; acknowledge that reverseWatermark to re-enter spine_authoritative.`,
+        { phase: from, nextPhase, reverseWatermark: current.reverseWatermark, acknowledged: opts.acknowledgeReverseWatermark ?? null },
+      );
+    }
+  }
+
+  const changed = nextPhase !== from || sourceWatermark !== current.sourceWatermark || reverseWatermark !== current.reverseWatermark;
+  if (changed) {
+    db.query("UPDATE work_migration SET phase = ?1, source_watermark = ?2, reverse_watermark = ?3 WHERE singleton = 1")
+      .run(nextPhase, sourceWatermark, reverseWatermark);
+  }
+  return { from, to: nextPhase, changed, state: { phase: nextPhase, sourceWatermark, reverseWatermark } };
 }
 
 export type WorkLegacyMapping = { source: string; kind: "work" | "work_event"; oldId: string; newId: string; digest: string };

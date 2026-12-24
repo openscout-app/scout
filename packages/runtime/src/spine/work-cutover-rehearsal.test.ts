@@ -187,7 +187,7 @@ async function cleanFixture(): Promise<Fixture> {
   // The live preview already holds w_plain, identical to the aux record.
   writeSpine(fixture.spinePath, (db) => {
     executeWorkCommit(db, {
-      requesterId: "preview", idem: "preview-1", intent: "preview",
+      allowPhase: [null], requesterId: "preview", idem: "preview-1", intent: "preview",
       changes: [{ record: records.find((r) => r.id === "w_plain") as WorkItemRecord, expectedRev: 0 }],
     });
   });
@@ -369,7 +369,7 @@ describe("rehearseWorkCutover", () => {
     });
     writeSpine(fixture.spinePath, (db) => {
       executeWorkCommit(db, {
-        requesterId: "preview", idem: "preview-1", intent: "preview",
+        allowPhase: [null], requesterId: "preview", idem: "preview-1", intent: "preview",
         changes: [{ record: work("w_conflict", { title: "Preview title" }), expectedRev: 0 }],
       });
       db.query(`INSERT INTO peer_mirror (origin_node_id, coll, id, store_id, store_epoch, seq, rev, deleted, sync_gen, conversation_id, created_at, received_at, data_json)
@@ -426,7 +426,7 @@ describe("rehearseWorkCutover", () => {
     ], []);
     writeSpine(fixture.spinePath, (db) => {
       executeWorkCommit(db, {
-        requesterId: "preview", idem: "p", intent: "p",
+        allowPhase: [null], requesterId: "preview", idem: "p", intent: "p",
         changes: [{ record: work("w_x", { state: "open", metadata: swarmNode("w_root", "x") }), expectedRev: 0 }],
       });
     });
