@@ -629,7 +629,44 @@ WHERE latest.invocation_id = inv.id
       database.exec(COORDINATION_COLLABORATION_INDEX_SQL);
     },
   },
+  {
+    // Additive indexes, so no CONTROL_PLANE_SCHEMA_VERSION bump. Older builds
+    // ignore them, and recreate idx_thread_events_ts if they still want it.
+    id: "hot-path-page-indexes",
+    description: "Index collaboration pages, per-conversation thread reads and thread retention so no page sorts its whole table.",
+    apply(database) {
+      for (const { table, columns, sql } of HOT_PATH_PAGE_INDEXES) {
+        // A legacy table that predates a column skips its index until it has it.
+        if (hasTable(database, table) && columns.every((column) => hasColumn(database, table, column))) database.exec(sql);
+      }
+      database.exec("DROP INDEX IF EXISTS idx_thread_events_ts");
+    },
+  },
 ];
+
+/**
+ * Every collaboration page orders by (created_at, id) or (updated_at, id),
+ * optionally after an equality on kind, kind + state, conversation or record.
+ * Each shape gets an index in that order, so a 200-row page reads 200 index
+ * entries instead of sorting the table in a temp B-tree.
+ * idx_thread_retention (ts, conversation_id, seq, id) covers the retention walk,
+ * which makes the narrower idx_thread_events_ts redundant.
+ */
+export const HOT_PATH_PAGE_INDEXES: ReadonlyArray<{ table: string; columns: readonly string[]; sql: string }> = [
+  ["collaboration_records", "idx_collaboration_records_created_at_id", ["created_at", "id"]],
+  ["collaboration_records", "idx_collaboration_records_kind_updated_at_id", ["kind", "updated_at DESC", "id DESC"]],
+  ["collaboration_records", "idx_collaboration_records_kind_state_created_at_id", ["kind", "state", "created_at", "id"]],
+  ["collaboration_records", "idx_collaboration_records_kind_state_updated_at_id", ["kind", "state", "updated_at DESC", "id DESC"]],
+  ["collaboration_records", "idx_collaboration_records_conversation_updated_at_id", ["conversation_id", "updated_at DESC", "id DESC"]],
+  ["collaboration_events", "idx_collaboration_events_created_at_id", ["created_at", "id"]],
+  ["collaboration_events", "idx_collaboration_events_record_created_at_id", ["record_id", "created_at", "id"]],
+  ["conversations", "idx_conversations_parent_kind", ["parent_conversation_id", "kind"]],
+  ["thread_events", "idx_thread_retention", ["ts", "conversation_id", "seq", "id"]],
+].map(([table, name, keys]) => ({
+  table: table as string,
+  columns: (keys as string[]).map((key) => key.split(" ")[0]!),
+  sql: `CREATE INDEX IF NOT EXISTS ${name} ON ${table} (${(keys as string[]).join(", ")})`,
+}));
 
 export const COORDINATION_COLLABORATION_INDEX_SQL = `
 CREATE INDEX IF NOT EXISTS idx_collaboration_records_open_recent ON collaboration_records (kind, updated_at DESC, id DESC)

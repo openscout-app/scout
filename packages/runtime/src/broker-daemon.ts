@@ -2564,6 +2564,9 @@ async function sweepRegistryRetention(): Promise<void> {
   }
 }
 
+// PRAGMA optimize runs on writer open and close; maintenance refreshes it hourly.
+const STATISTICS_REFRESH_INTERVAL_MS = 60 * 60_000;
+let lastStatisticsRefreshAt = Date.now();
 const storageMaintenance = new BrokerStorageMaintenance({
   page: async () => 0,
   // Live commands waiting on durable acceptance go first; each slice defers
@@ -2598,6 +2601,33 @@ const storageMaintenance = new BrokerStorageMaintenance({
         if (!signal.aborted) {
           console.warn("[openscout-runtime] aux table pruning skipped:", error);
         }
+      }
+    }
+    await slice();
+    if (sharedControlPlaneStore) {
+      try {
+        // Nonce claims no longer delete expired rows inline; replays older than
+        // the skew window are refused by timestamp before the nonce is checked.
+        const store = sharedControlPlaneStore.get();
+        const nonceCutoff = Date.now() - PEER_AUTH_MAX_SKEW_MS;
+        await runStorageSlices({
+          total: 20_000, chunk: 1_000, slice,
+          step: (limit) => store.sweepExpiredPeerNonces({ cutoff: nonceCutoff, maxRows: limit }),
+        });
+      } catch (error) {
+        if (!signal.aborted) console.warn("[openscout-runtime] peer nonce sweep skipped:", error);
+      }
+    }
+    await slice();
+    if (Date.now() - lastStatisticsRefreshAt >= STATISTICS_REFRESH_INTERVAL_MS) {
+      lastStatisticsRefreshAt = Date.now();
+      try {
+        sharedControlPlaneStore?.get().optimizeStatistics();
+        await slice();
+        spineBridge.kernel.writer.optimizeStatistics();
+      } catch (error) {
+        if (signal.aborted) throw error;
+        console.warn("[openscout-runtime] planner statistics refresh skipped:", error);
       }
     }
     await slice();

@@ -108,6 +108,32 @@ export function openRuntimeSqliteDatabase(
   ), { database: "runtime" });
 }
 
+/**
+ * Keep planner statistics (sqlite_stat1) current on a writer connection.
+ * Without them the planner guesses row counts and can pick a full-table index
+ * walk over a selective one. `open` checks every table (0x10000) and analyzes
+ * the ones that need it (0x02); `maintenance` and `close` re-check the tables
+ * this connection queried. analysis_limit caps each ANALYZE to a sample, so
+ * the cost stays in milliseconds on large tables.
+ *
+ * Writers only: a read-only or query_only connection is left alone. Statistics
+ * are advisory, so a busy, locked or read-only database skips the pass instead
+ * of failing the open, the maintenance slice or the close.
+ */
+export function optimizeSqliteStatistics(
+  database: ControlPlaneSqliteDatabase,
+  phase: "open" | "maintenance" | "close",
+): boolean {
+  try {
+    if (database.query<{ query_only: number }>("PRAGMA query_only").get()?.query_only) return false;
+    database.exec("PRAGMA analysis_limit = 400;");
+    database.exec(phase === "open" ? "PRAGMA optimize = 0x10002;" : "PRAGMA optimize;");
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /** Match the Node adapter's writer transaction contract without replacing
  * Bun's native savepoints. A deferred SELECT followed by INSERT can otherwise
  * fail with SQLITE_BUSY_SNAPSHOT when the projection worker commits between
