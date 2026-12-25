@@ -1,6 +1,7 @@
 // Generated automatically from the Scout runtime catalog. Do not edit.
 
 export const RUNTIME_MODEL_CONTEXT_WINDOWS: Readonly<Record<string, number>> = {
+  "claude-opus-5-6": 1000000,
   "claude-opus-5-5": 1000000,
   "claude-fable-5-2": 1000000,
   "claude-fable-5-1": 1000000,
