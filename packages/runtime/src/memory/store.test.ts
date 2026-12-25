@@ -20,6 +20,7 @@ import {
   resolveMemoryDbPath,
   resolveMemoryDir,
 } from "./store.ts";
+import { assertPlan, counted } from "../sql-gate.ts";
 
 let dir: string;
 let clock: number;
@@ -636,6 +637,66 @@ describe("markdown truth", () => {
     } finally {
       mem.close();
     }
+  });
+});
+
+describe("cache reads", () => {
+  const dbOf = (owner: MemoryStore): Database => (owner as unknown as { db: Database }).db;
+
+  test("lists, scope pages and radar read an index in order", () => {
+    const cache = new MemoryStore({ path: ":memory:", now: () => clock });
+    try {
+      // One page is 500 rows. The oldest entry, on the second page, is the match.
+      dbOf(cache).transaction(() => {
+        cache.put({ scope: "project:scout", title: "Oldest", body: "text", facets: ["platform.ios"] });
+        tick();
+        for (let index = 0; index < 500; index += 1) {
+          cache.put({ scope: "project:scout", title: `Note ${index}`, body: "text", pinned: index % 100 === 0 });
+        }
+      })();
+      const reads = (work: () => unknown) => [...counted(dbOf(cache), work).tally.sql];
+      const seen = [
+        ...reads(() => cache.list({ scope: "project:scout" })),
+        ...reads(() => cache.listAllActive()),
+        ...reads(() => [...cache.activeRadarEntries("project:scout", -1, clock)]),
+        ...reads(() => {
+          const matches = cache.queryByScope({ workspaceId: "default", scopeExpr: "platform.ios" });
+          expect(matches.map((entry) => entry.title)).toEqual(["Oldest"]);
+        }),
+      ];
+      expect(seen).toHaveLength(5);
+      for (const [sql, { params }] of seen) assertPlan(dbOf(cache), sql, { params });
+    } finally {
+      cache.close();
+    }
+  });
+
+  test("an older Scout's cache gets the page indexes, and forget clears a search row it wrote", () => {
+    const kept = store.put({ scope: "operator", title: "Keep", body: "orchard" });
+    const gone = store.put({ scope: "operator", title: "Drop", body: "orchard" });
+    const db = dbOf(store);
+    const indexes = () => (db.query("SELECT name FROM sqlite_master WHERE type = 'index' AND sql IS NOT NULL ORDER BY name").all() as { name: string }[]).map((row) => row.name);
+    const current = indexes();
+    db.exec(`DROP INDEX memory_entries_radar_idx; DROP INDEX memory_entries_workspace_order_idx;
+      CREATE INDEX memory_entries_workspace_idx ON memory_entries (workspace_id, pinned DESC, updated_at DESC);
+      DELETE FROM memory_entries_fts WHERE entry_id = '${gone.id}';
+      INSERT INTO memory_entries_fts (entry_id, title, body, tags, scope) VALUES ('${gone.id}', 'Drop', 'orchard', '', 'operator');`);
+
+    new MemoryStore({ path: store.path, now: () => clock }).close();
+    expect(indexes()).toEqual(current);
+
+    store.forget(gone.id);
+    expect(store.search("orchard").map((hit) => hit.id)).toEqual([kept.id]);
+    store.forget(kept.id);
+    expect(db.query("SELECT COUNT(*) AS n FROM memory_entries_fts").get()).toEqual({ n: 0 });
+  });
+
+  test("a rebuild never deletes search rows one entry at a time", () => {
+    for (const title of ["One", "Two", "Three"]) store.put({ scope: "operator", title, body: "orchard" });
+    const { result, tally } = counted(dbOf(store), () => store.rebuildIndexFromFiles());
+    expect(result.indexed).toBe(3);
+    expect([...tally.sql.keys()].filter((sql) => /DELETE FROM memory_entries_fts WHERE/.test(sql))).toEqual([]);
+    expect(store.search("orchard")).toHaveLength(3);
   });
 });
 

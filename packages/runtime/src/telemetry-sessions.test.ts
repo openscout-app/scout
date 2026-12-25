@@ -373,6 +373,24 @@ describe("TelemetrySessionsService & /v1/telemetry/* HTTP routes", () => {
     });
   });
 
+  test("reports a live Pi RPC session as steerable, and an offline one as not", async () => {
+    const endpoint = (id: string, state: string) => ({
+      id, agentId: id, nodeId: "node-local", harness: "pi", transport: "pi_rpc", state, sessionId: id,
+    });
+    const service = new TelemetrySessionsService({
+      nodeId: "node-local",
+      env: { OPENSCOUT_OTLP_DISABLED: "1" },
+      readRepoDiff: null,
+      snapshot: () => ({
+        endpoints: { live: endpoint("pi-live", "active"), gone: endpoint("pi-gone", "offline") },
+      }) as any,
+    });
+    const http = createMockHttp("/v1/telemetry/sessions");
+    await handleBrokerTelemetryHttp(http.request, http.response, http.url, { service });
+    const steerable = Object.fromEntries(http.result().body.sessions.map((s: any) => [s.id, s.canSteer]));
+    expect(steerable).toEqual({ "pi-live": true, "pi-gone": false });
+  });
+
   test("refuses to ever read .jsonl files even if passed as ptyLogPath", async () => {
     const dir = makeDir("scout-jsonl-guard-");
     const jsonlFile = join(dir, "rollout-secret.jsonl");

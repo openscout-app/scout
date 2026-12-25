@@ -1,5 +1,5 @@
-import { newestWorkFlight } from "./broker-failed-work.js";
 import { afterEach, describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -53,7 +53,8 @@ async function fixture(followNewest = false) {
     });
     work = new BrokerWorkItemStore({ runtime, durableStore: durable, durableFlight: id => journal.getFlight(id),
       durableWorkItem: id => journal.getCollaborationRecord(id),
-      ...(followNewest ? { newestFlightForWork: (id: string) => newestWorkFlight(id, Object.values(runtime.peek().invocations), Object.values(runtime.peek().flights)) } : {}),
+      // The broker's own lookup: the indexed Spine read, not the in-memory registry.
+      ...(followNewest ? { newestFlightForWork: (id: string) => journal.newestFlightForWork(id) } : {}),
       createId: prefix => `${prefix}-created`, warn: (_message, error) => warnings.push(error),
     });
     lifecycle = new BrokerFlightLifecycleService({
@@ -200,6 +201,57 @@ describe("durable terminal work promotion", () => {
       expect(second).toHaveLength(256);
       expect(second[0]?.id).toBe("pending-256");
       expect(new Set([...first, ...second].map(flight => flight.id)).size).toBe(300);
+    } finally { await f.close(); }
+  });
+
+  test("held intents without a baseline settle once and leave the recovery queue", async () => {
+    const f = await fixture();
+    try {
+      // The live broker held 66 of these; each 60 s sweep retried every one and logged a stack trace (1,188 lines in 18 sweeps).
+      const held = Array.from({ length: 66 }, (_, index) => {
+        const flight = terminal({ id: `held-${index}`, invocationId: `held-invocation-${index}` });
+        const workId = `missing-work-${index}`;
+        const eventId = `work-flight-${createHash("sha256").update(JSON.stringify([workId, flight.invocationId, flight.id])).digest("hex").slice(0, 32)}`;
+        return { kind: "flight.record" as const, flight: { ...flight, metadata: { workPromotion: {
+          version: 1, status: "pending", workId, invocationId: flight.invocationId, flightId: flight.id,
+          flightState: "completed", eventId, expectedRecordHash: null, at: flight.completedAt,
+        } } } };
+      });
+      await f.journal().appendEntries(held);
+      await f.reopen();
+      expect(f.journal().listPendingWorkPromotionFlights(1000)).toHaveLength(66);
+
+      const commitsBefore = f.commits.length;
+      expect(await f.recover()).toEqual({ attempted: 66, pending: 0 });
+      expect(f.warnings).toEqual([]);
+      expect(f.commits.length - commitsBefore).toBe(66);
+      expect(f.journal().listPendingWorkPromotionFlights(1000)).toEqual([]);
+      expect(f.journal().getFlight("held-0")?.metadata?.workPromotion)
+        .toMatchObject({ status: "superseded", settledReason: "baseline_unavailable" });
+
+      // The next sweep finds nothing to retry and writes nothing.
+      const settledCommits = f.commits.length;
+      expect(await f.recover()).toEqual({ attempted: 0, pending: 0 });
+      expect(f.commits.length).toBe(settledCommits);
+    } finally { await f.close(); }
+  });
+
+  test("a sweep of failing promotions warns once and yields to the event loop", async () => {
+    const f = await fixture();
+    try {
+      const broken = Array.from({ length: 300 }, (_, index) => terminal({ id: `broken-${index}`, invocationId: `broken-invocation-${index}`,
+        metadata: { workPromotion: { status: "pending", version: 99 } } }));
+      await f.journal().appendEntries(broken.map(flight => ({ kind: "flight.record" as const, flight })));
+      await f.reopen();
+      let turns = 0;
+      let ticking = true;
+      const tick = () => { if (!ticking) return; turns += 1; setImmediate(tick); };
+      setImmediate(tick);
+      const result = await f.work().recoverTerminalWorkPromotions(broken);
+      ticking = false;
+      expect(result).toEqual({ attempted: 300, pending: 300 });
+      expect(f.warnings).toHaveLength(1);
+      expect(turns).toBeGreaterThanOrEqual(Math.floor(300 / 16) - 1);
     } finally { await f.close(); }
   });
 

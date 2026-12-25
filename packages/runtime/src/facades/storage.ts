@@ -3,6 +3,7 @@ export * from "../sqlite-adapter.js";
 export * from "../attachments.js";
 export * from "../state-storage-budget.js";
 export * from "../search-records.js";
+export { queryToolUseIndex, summarizeToolUseIndex, type ToolUseQueryExecutionOptions } from "../tool-use-index/store.js";
 export * from "../deputy-evaluator.js";
 export * from "../deputy-ledger.js";
 
@@ -23,3 +24,4 @@ export {
 } from "../drizzle.js";
 
 export * from "../spine/work-cutover-surface.js";
+export * from "../sqlite-table-sizes.js";

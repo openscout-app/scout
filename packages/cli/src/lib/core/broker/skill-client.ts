@@ -1,6 +1,6 @@
 import { scoutBrokerPaths, type ScoutSkillRunRequest, type ScoutSkillRunResult, type ScoutSkillSummary } from "@openscout/protocol";
 import { requestScoutBrokerJson } from "@openscout/runtime/client";
-import { resolveBrokerSocketPathForBaseUrl } from "@openscout/runtime/daemon";
+import { resolveBrokerSocketPathForBaseUrl } from "@openscout/runtime/client";
 import type { ScoutAskReceipt } from "./ask-types.ts";
 
 export function skillClient(url: string) {

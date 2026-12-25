@@ -123,7 +123,7 @@ function createService(input: {
     }),
     actorDisplayName: (snapshot, actorId) => brokerActorDisplayName(snapshot, actorId, {
       operatorActorId: "operator",
-      operatorDisplayName: input.operatorDisplayName ?? "Operator",
+      operatorDisplayName: () => input.operatorDisplayName ?? "Operator",
     }),
     operatorActorId: "operator",
     now: () => input.now ?? 10_000,

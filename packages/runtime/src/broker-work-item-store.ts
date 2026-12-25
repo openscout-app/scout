@@ -74,6 +74,9 @@ export type RecordDeliveryWorkItemInput = {
   createdAt: number;
 };
 
+/** Let timers, health probes and I/O run before the next recovery item. */
+const yieldTurn = (): Promise<void> => new Promise(resolve => setImmediate(resolve));
+
 function metadataStringValue(metadata: Record<string, unknown> | undefined, key: string): string | null {
   const value = metadata?.[key];
   return typeof value === "string" && value.trim() ? value.trim() : null;
@@ -210,7 +213,12 @@ export type WorkPromotionIntent = {
   expectedRecordHash: string | null;
   at: number;
   settledAt?: number;
+  /** Why a superseded intent was settled without a promotion, when it was not a newer change. */
+  settledReason?: "baseline_unavailable";
 };
+
+/** How many recovery promotions run between yields to the event loop. */
+export const WORK_PROMOTION_RECOVERY_CHUNK = 16;
 
 function workPromotionEventId(flight: FlightRecord, workId: string): string {
   return `work-flight-${createHash("sha256").update(JSON.stringify([workId, flight.invocationId, flight.id])).digest("hex").slice(0, 32)}`;
@@ -261,12 +269,34 @@ export class BrokerWorkItemStore {
     return { ...flight, metadata: { ...metadata, workPromotion: intent } };
   };
 
-  /** Bounded caller-owned pages; one failed record cannot block another. */
-  readonly recoverTerminalWorkPromotions = async (flights: Iterable<FlightRecord>): Promise<void> => {
+  /**
+   * Bounded caller-owned pages; one failed record cannot block another. The
+   * sweep yields to the event loop every WORK_PROMOTION_RECOVERY_CHUNK flights
+   * and reports what stays pending in one line, not one stack trace per flight.
+   */
+  readonly recoverTerminalWorkPromotions = async (flights: Iterable<FlightRecord>): Promise<{ attempted: number; pending: number }> => {
+    let attempted = 0;
+    let pending = 0;
+    let first: { flightId: string; error: unknown } | undefined;
     for (const flight of flights) {
+      if (attempted > 0 && attempted % WORK_PROMOTION_RECOVERY_CHUNK === 0) {
+        await yieldTurn();
+      }
+      attempted += 1;
       try { await this.applyTerminalWorkPromotion(flight.id); }
-      catch (error) { this.options.warn?.(`[openscout-runtime] work promotion ${flight.id} remains pending:`, error); }
+      catch (error) {
+        pending += 1;
+        first ??= { flightId: flight.id, error };
+      }
     }
+    if (first) {
+      const reason = first.error instanceof Error ? first.error.message : String(first.error);
+      this.options.warn?.(
+        `[openscout-runtime] work promotion recovery: ${pending} of ${attempted} flight(s) remain pending (first ${first.flightId}: ${reason})`,
+        undefined,
+      );
+    }
+    return { attempted, pending };
   };
 
   /** Prepare canonical data; the acceptance writer rechecks and commits it with the ask. */
@@ -366,7 +396,10 @@ export class BrokerWorkItemStore {
         || !Number.isFinite(intent.at) || (flight.completedAt !== undefined && intent.at !== flight.completedAt)) {
         throw new Error("Malformed work promotion intent; automatic recovery held");
       }
-      if (intent.expectedRecordHash === null) throw new Error("Work item baseline unavailable; automatic promotion held");
+      // No work item existed when the flight ended, so no baseline can prove the
+      // record unchanged. That never changes: settle the intent once instead of
+      // retrying it on every sweep.
+      if (intent.expectedRecordHash === null) return this.settleSuperseded(flight, intent, "baseline_unavailable");
       const record = this.options.durableWorkItem ? this.options.durableWorkItem(intent.workId) : this.options.runtime.collaborationRecord(intent.workId);
       if (!record) throw new Error(`Work item ${intent.workId} is unavailable; promotion remains pending`);
       const latest = this.options.newestFlightForWork?.(intent.workId) ?? flight;
@@ -375,12 +408,7 @@ export class BrokerWorkItemStore {
         || (latest.state === "failed" && record.state === "waiting" && record.waitingOn && !isFailedWork(record))
         || (latest.id !== flight.id && record.metadata?.lastFlightId === latest.id && record.metadata?.lastFlightState === latest.state)
         || record.updatedAt > intent.at || workRecordHash(record) !== intent.expectedRecordHash) {
-        const acknowledged = { ...flight, metadata: { ...flight.metadata,
-          workPromotion: { ...intent, status: "superseded", settledAt: Date.now() },
-        } };
-        return this.options.durableStore.commitEntries({ kind: "flight.record", flight: acknowledged, preserveCurrent: true },
-          async () => { await this.options.runtime.upsertFlight(acknowledged, { preserveCurrent: true }); },
-          { enqueueProjection: false });
+        return this.settleSuperseded(flight, intent);
       }
       // Reconstruct only from durable identifiers; no execution or network work.
       const invocation = { id: flight.invocationId, conversationId: intent.conversationId, messageId: intent.messageId };
@@ -447,6 +475,21 @@ export class BrokerWorkItemStore {
     await this.options.durableStore.applyProjectedEntries(entries);
   };
 
+  /** Called inside the canonical writer: mark the intent superseded so recovery stops listing it. */
+  private settleSuperseded(
+    flight: FlightRecord,
+    intent: WorkPromotionIntent,
+    settledReason?: WorkPromotionIntent["settledReason"],
+  ): Promise<BrokerJournalEntry[]> {
+    const workPromotion: WorkPromotionIntent = {
+      ...intent, status: "superseded", settledAt: Date.now(), ...(settledReason ? { settledReason } : {}),
+    };
+    const acknowledged = { ...flight, metadata: { ...flight.metadata, workPromotion } };
+    return this.options.durableStore.commitEntries({ kind: "flight.record", flight: acknowledged, preserveCurrent: true },
+      async () => { await this.options.runtime.upsertFlight(acknowledged, { preserveCurrent: true }); },
+      { enqueueProjection: false });
+  }
+
   /** Startup uses stable caller-owned pages. No timer and no text inference. */
   readonly reconcileFailedWorkItems = async (records: Iterable<CollaborationRecord>): Promise<void> => {
     for (const candidate of records) {
@@ -475,6 +518,7 @@ export class BrokerWorkItemStore {
       } catch (error) {
         this.options.warn?.(`[openscout-runtime] failed-work repair ${candidate.id} skipped:`, error);
       }
+      await yieldTurn();
     }
   };
 

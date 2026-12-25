@@ -26,6 +26,7 @@ const {
   getScoutMobileRuntimeCapabilities,
   getScoutMobileActivity,
   getScoutMobileConversations,
+  getScoutMobileConversationMessages,
   getScoutMobileServiceBudgets,
   getScoutMobileSessionSnapshot,
   getScoutMobileTerminals,
@@ -86,6 +87,18 @@ test("mobile runtime capabilities hide the duplicate Grok harness", async () => 
   const catalog = await getScoutMobileRuntimeCapabilities(undefined, async () => null);
   expect(catalog.harnesses.map((harness) => harness.id)).not.toContain("grok");
   expect(catalog.harnesses.map((harness) => harness.id)).toContain("grok-acp");
+});
+
+test("mobile Comms reports a failed runtime read instead of clearing saved rows", async () => {
+  installBrokerSnapshot(null);
+  await expect(getScoutMobileConversations()).rejects.toThrow("unavailable");
+  await expect(getScoutMobileConversationMessages("empty")).rejects.toThrow("unavailable");
+});
+
+test("mobile Comms accepts an empty directory and history from a successful read", async () => {
+  installBrokerSnapshot({ conversations: {}, messages: {} });
+  expect(await getScoutMobileConversations()).toEqual([]);
+  expect(await getScoutMobileConversationMessages("empty")).toEqual([]);
 });
 
 describe("getScoutMobileSessionSnapshot", () => {
@@ -400,7 +413,10 @@ function installBrokerSnapshot(snapshot: unknown) {
       switch (new URL(request.url).pathname) {
         case "/health": return Response.json(await service.readHealth());
         case "/v1/node": return Response.json(await service.readNode());
-        case "/v1/head": snapshotRequests++; break;
+        case "/v1/head":
+          snapshotRequests++;
+          if (snapshot === null) return new Response("unavailable", { status: 503 });
+          break;
         }
       return respondSpineSnapshot(new URL(request.url), await service.readSnapshot(), await service.readNode())
         ?? new Response("unexpected broker route", { status: 404 });

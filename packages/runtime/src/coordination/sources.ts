@@ -1,19 +1,22 @@
 import type {
   CollaborationEvent, CollaborationRecord, DeliveryIntent, FlightRecord, InvocationRequest, QuestionRecord, WorkItemRecord,
 } from "@openscout/protocol";
-import { decodeWorkEvent } from "../spine/work-codec.js";
+import { decodeWorkEvent, decodeWorkRead, readWorkRows } from "../spine/work-codec.js";
 import {
-  type CollaborationEventRow, collaborationEventFromRow, SPINE_WORK_COUNT, spineWorkRecord, workMigrationPhase,
+  type CollaborationEventRow, collaborationEventFromRow, SPINE_WORK_COUNT, workMigrationPhase,
   buildCollaborationRecord, type CollaborationRecordRow,
 } from "../sqlite-store.js";
 import type { ControlPlaneSqliteDatabase } from "../sqlite-adapter.js";
 import type { SpineReaderPool } from "../spine/reader.js";
 import type { PeerMirrorRow, SpinePeerMirror } from "../spine/peer-mirror.js";
-import { SPINE_CONVERSATION_ACTIVITY_SQL, SPINE_FLIGHT_READY_SQL } from "../spine/schema.js";
+import { SPINE_CONVERSATION_ACTIVITY_SQL, SPINE_FLIGHT_READY_SQL, SPINE_UNLINKED_INVOCATION_COUNT } from "../spine/schema.js";
 
 /**
  * Every read here is an indexed point, batch or keyset read. None of them
- * walks a whole table: `http.test` checks each statement's query plan.
+ * walks a whole table: `http.test` checks each statement's query plan, and
+ * `counted-work.test` holds each surface to the same work in a larger store.
+ * The live-set reads (open work, active flights, open questions) have no limit:
+ * only `LiveSet` calls them, once per process. Pages use the keyset reads.
  */
 export type Run = FlightRecord & { generation?: number; nextMoveOwner?: string; updatedAt?: number };
 export type Delivery = DeliveryIntent & { nextAttemptAt?: number };
@@ -38,7 +41,16 @@ function batched<T>(ids: Iterable<string>, read: (batch: string[], marks: string
   }
   return out;
 }
-const parse = <T>(row: { data_json: string }) => JSON.parse(row.data_json) as T;
+type Stored = { data_json: string };
+const parse = <T>(row: Stored) => JSON.parse(row.data_json) as T;
+/** A page of Spine work records in two statements (rows, then edges), in the page's order. */
+function workRecords(db: ControlPlaneSqliteDatabase, ids: readonly string[]): WorkItemRecord[] {
+  const rows = readWorkRows(db, ids);
+  return ids.flatMap(id => {
+    const row = rows.get(id);
+    return row ? [decodeWorkRead(row).record as WorkItemRecord] : [];
+  });
+}
 
 function keyset(select: string, table: string, at: string, where = "") {
   const prefix = `SELECT ${select}, ${at} AS at, id AS cursor_id FROM ${table} WHERE ${where}`;
@@ -56,8 +68,8 @@ function workGroup(field: string) {
 }
 
 const CONVERSATION_COLUMNS = "id, last_seq, last_message_id, last_message_at, message_count, preview_text, data_json";
-function conversation(row: Row): Row {
-  return { ...parse<Row>(row as { data_json: string }), lastSeq: row.last_seq, lastMessageId: row.last_message_id ?? null,
+function conversation(row: Row & Stored): Row {
+  return { ...parse<Row>(row), lastSeq: row.last_seq, lastMessageId: row.last_message_id ?? null,
     lastMessageAt: row.last_message_at, messageCount: row.message_count, previewText: row.preview_text ?? null };
 }
 
@@ -72,7 +84,8 @@ export const SQL = {
   invocationsByWork: (m: string) => `SELECT data_json FROM invocation WHERE work_id IN (${m})`,
   invocationsByMessage: (m: string) => `SELECT data_json FROM invocation WHERE message_id IN (${m})`,
   invocationsRecent: keyset("data_json", "invocation", "created_at"),
-  unlinkedCount: "SELECT COUNT(*) AS n FROM invocation WHERE work_id IS NULL",
+  /** Kept by triggers on invocation (see spine/writer.ts), so a build reads one row, not the unlinked index. */
+  unlinkedCount: SPINE_UNLINKED_INVOCATION_COUNT,
   flightsByInvocation: (m: string) => `SELECT data_json FROM flight WHERE invocation_id IN (${m})`,
   flightsActive: `SELECT data_json FROM flight WHERE state IN (${ACTIVE_FLIGHT_STATES.map(s => `'${s}'`).join(",")})`,
   flightsReady: `SELECT data_json FROM flight WHERE ${SPINE_FLIGHT_READY_SQL}`,
@@ -83,15 +96,26 @@ export const SQL = {
   children: (m: string) => `SELECT * FROM collaboration_records WHERE parent_id IN (${m}) AND kind = 'work_item'`,
   openWork: "SELECT * FROM collaboration_records WHERE kind = 'work_item' AND state NOT IN ('done', 'cancelled')",
   pendingAcceptance: "SELECT * FROM collaboration_records WHERE kind = 'work_item' AND acceptance_state = 'pending'",
-  finishedWork: keyset("*", "collaboration_records", "updated_at", "kind = 'work_item' AND state IN ('done', 'cancelled') AND"),
+  recentWork: keyset("*", "collaboration_records", "updated_at", "kind = 'work_item' AND"),
   spineChildren: workGroup("json_extract(data_json,'$.parentId')"),
   spineOpen: workGroup("status"),
   spinePending: workGroup("json_extract(data_json,'$.acceptanceState')"),
-  spineFinished: keyset("id", "work INDEXED BY work_finished_lookup", "updated_at", "status IN ('done','cancelled') AND"),
+  spineRecent: keyset("id", "work", "updated_at"),
   spineEvents: "SELECT data_json FROM work_event WHERE work_id = ?1 ORDER BY created_at DESC,id DESC LIMIT ?2",
   auxEvents: "SELECT * FROM collaboration_events WHERE record_id = ?1 ORDER BY created_at DESC,id DESC LIMIT ?2",
-  workCount: "SELECT COUNT(*) AS n FROM collaboration_records WHERE kind = 'work_item'",
+  /** Kept by triggers on collaboration_records (see `installJournal`). */
+  workCount: "SELECT n FROM coord_work_count WHERE singleton = 1",
   openQuestions: "SELECT * FROM collaboration_records WHERE next_move_owner_id = ?1 AND kind = 'question' AND state = 'open'",
+  /** What moved since a head: the live set reads only these again. `+coll` keeps SQLite on
+   * the sequence range: by its collection index it walks the whole log. */
+  spineChanges: `SELECT coll, id FROM log WHERE seq > ?1
+    AND +coll IN ('invocation','flight','delivery','message','show','work') ORDER BY seq LIMIT ?2`,
+  auxChanges: "SELECT subject_ref AS id FROM coord_change WHERE aux_seq > ?1 AND topic = 'collaboration_records' ORDER BY aux_seq LIMIT ?2",
+  auxFloor: "SELECT aux_seq AS n FROM coord_change WHERE aux_seq > 0 ORDER BY aux_seq LIMIT 1",
+  recentAsks: "SELECT id FROM invocation WHERE created_at > 0 ORDER BY created_at DESC, id DESC LIMIT ?1",
+  flightAsks: `SELECT id, invocation_id AS ask, state IN (${ACTIVE_FLIGHT_STATES.map(s => `'${s}'`).join(",")}) AS active,
+      ${SPINE_FLIGHT_READY_SQL} AS ready FROM flight WHERE id IN (SELECT value FROM json_each(?1))`,
+  deliveryAsks: "SELECT invocation_id AS ask FROM delivery WHERE id IN (SELECT value FROM json_each(?1)) AND invocation_id IS NOT NULL",
 };
 
 /** Indexed reads over Spine, the aux store and the peer mirror for one coordination build. */
@@ -140,12 +164,19 @@ export class Sources {
     return value;
   }
 
+  /** Rows read from stored JSON. That text already has the size to charge, so nothing is serialized again. */
+  private decode<R extends Stored, T>(rows: R[], read: (row: R) => T): T[] {
+    for (const row of rows) this.payloadBytes += Buffer.byteLength(row.data_json) + 1;
+    this.rows += rows.length;
+    return rows.map(row => read(row));
+  }
+
   conversations(before: number, limit: number): Chunk<Row> {
-    const chunk = this.spine(db => this.recent<Row & { at: number }>(db, SQL.conversations, before, limit));
-    return this.tally({ ...chunk, rows: chunk.rows.map(conversation) });
+    const chunk = this.spine(db => this.recent<Row & Stored & { at: number }>(db, SQL.conversations, before, limit));
+    return { ...chunk, rows: this.decode(chunk.rows, conversation) };
   }
   conversationsById(ids: Iterable<string>): Row[] {
-    return this.tally(this.spine(db => batched(ids, (b, m) => db.query<Row>(SQL.conversationsById(m)).all(...b)).map(conversation)));
+    return this.decode(this.spine(db => batched(ids, (b, m) => db.query<Row & Stored>(SQL.conversationsById(m)).all(...b))), conversation);
   }
   readSeqs(actorId: string, conversationIds: Iterable<string>): Map<string, number> {
     return this.tally(new Map(this.spine(db => batched(conversationIds, (b, m) =>
@@ -153,45 +184,43 @@ export class Sources {
       .map(r => [r.conversation_id, r.read_seq])));
   }
   messages(ids: Iterable<string>): Map<string, Row> {
-    return this.tally(new Map(this.spine(db => batched(ids, (b, m) => db.query<{ data_json: string }>(SQL.messages(m)).all(...b)))
-      .map(r => parse<Row>(r)).map(r => [String(r.id), r])));
+    return new Map(this.decode(this.spine(db => batched(ids, (b, m) => db.query<Stored>(SQL.messages(m)).all(...b))), r => parse<Row>(r))
+      .map(r => [String(r.id), r]));
   }
   shows(ids: Iterable<string>): Set<string> {
     return this.tally(new Set(this.spine(db => batched(ids, (b, m) => db.query<{ id: string }>(SQL.shows(m)).all(...b))).map(r => r.id)));
   }
   invocations(ids: Iterable<string>): InvocationRequest[] {
-    return this.asks(db => batched(ids, (b, m) => db.query<{ data_json: string }>(SQL.invocations(m)).all(...b)));
+    return this.asks(db => batched(ids, (b, m) => db.query<Stored>(SQL.invocations(m)).all(...b)));
   }
   invocationsByWork(workIds: Iterable<string>): InvocationRequest[] {
-    return this.asks(db => batched(workIds, (b, m) => db.query<{ data_json: string }>(SQL.invocationsByWork(m)).all(...b)));
+    return this.asks(db => batched(workIds, (b, m) => db.query<Stored>(SQL.invocationsByWork(m)).all(...b)));
   }
   invocationsByMessage(messageIds: Iterable<string>): InvocationRequest[] {
-    return this.asks(db => batched(messageIds, (b, m) => db.query<{ data_json: string }>(SQL.invocationsByMessage(m)).all(...b)));
+    return this.asks(db => batched(messageIds, (b, m) => db.query<Stored>(SQL.invocationsByMessage(m)).all(...b)));
   }
   recentInvocations(before: number, limit: number): Chunk<InvocationRequest> {
-    const chunk = this.spine(db => this.recent<{ data_json: string; at: number }>(db, SQL.invocationsRecent, before, limit));
-    return this.tally({ ...chunk, rows: chunk.rows.map(r => ask(parse<InvocationRequest>(r))) });
+    const chunk = this.spine(db => this.recent<Stored & { at: number }>(db, SQL.invocationsRecent, before, limit));
+    return { ...chunk, rows: this.decode(chunk.rows, r => ask(parse<InvocationRequest>(r))) };
   }
   unlinkedCount(): number {
     return this.tally(this.spine(db => db.query<{ n: number }>(SQL.unlinkedCount).get()!.n));
   }
   flightsByInvocation(ids: Iterable<string>): Run[] {
-    return this.tally(this.spine(db => batched(ids, (b, m) => db.query<{ data_json: string }>(SQL.flightsByInvocation(m)).all(...b)))
-      .map(r => parse<Run>(r)));
+    return this.decode(this.spine(db => batched(ids, (b, m) => db.query<Stored>(SQL.flightsByInvocation(m)).all(...b))), r => parse<Run>(r));
   }
   activeFlights(): Run[] {
-    return this.tally(this.spine(db => db.query<{ data_json: string }>(SQL.flightsActive).all()).map(r => parse<Run>(r)));
+    return this.decode(this.spine(db => db.query<Stored>(SQL.flightsActive).all()), r => parse<Run>(r));
   }
   readyFlights(): Run[] {
-    return this.tally(this.spine(db => db.query<{ data_json: string }>(SQL.flightsReady).all()).map(r => parse<Run>(r)));
+    return this.decode(this.spine(db => db.query<Stored>(SQL.flightsReady).all()), r => parse<Run>(r));
   }
   recentFlights(before: number, limit: number): Chunk<Run> {
-    const chunk = this.spine(db => this.recent<{ data_json: string; at: number }>(db, SQL.flightsRecent, before, limit));
-    return this.tally({ ...chunk, rows: chunk.rows.map(r => parse<Run>(r)) });
+    const chunk = this.spine(db => this.recent<Stored & { at: number }>(db, SQL.flightsRecent, before, limit));
+    return { ...chunk, rows: this.decode(chunk.rows, r => parse<Run>(r)) };
   }
   deliveries(invocationIds: Iterable<string>): Delivery[] {
-    return this.tally(this.spine(db => batched(invocationIds, (b, m) => db.query<{ data_json: string }>(SQL.deliveries(m)).all(...b)))
-      .map(r => parse<Delivery>(r)));
+    return this.decode(this.spine(db => batched(invocationIds, (b, m) => db.query<Stored>(SQL.deliveries(m)).all(...b))), r => parse<Delivery>(r));
   }
 
   attempts(deliveryIds: Iterable<string>): Map<string, number> {
@@ -202,12 +231,11 @@ export class Sources {
     return this.tally(batched<CollaborationRecord>(ids, (b, m) => {
       const aux = this.db.query<CollaborationRecordRow>(SQL.records(m)).all(...b);
       if (!this.authoritative) return aux.map(buildCollaborationRecord);
-      const work = this.spine(db => b.flatMap(id => spineWorkRecord(db, id) ?? []));
+      const work = this.spine(db => workRecords(db, b));
       return [...work, ...aux.filter(row => row.kind === "question").map(buildCollaborationRecord)];
     }));
   }
-  /** Active counts and rollups need all matches, never finished history.
-   * Seek each group in bounded pages rather than truncating the active set. */
+  /** A group is read whole, but in bounded pages: the live set and a swarm's siblings are never truncated. */
   private workRows(sql: string, groups: Iterable<string>) {
     return this.spine(db => {
       const records: WorkItemRecord[] = [];
@@ -216,7 +244,7 @@ export class Sources {
         let at = TOP, id = "";
         for (;;) {
           const page = query.all(group, at, id, BATCH);
-          for (const row of page) records.push(spineWorkRecord(db, row.id)!);
+          records.push(...workRecords(db, page.map(row => row.id)));
           if (page.length < BATCH) break;
           const last = page.at(-1)!;
           at = last.updated_at;
@@ -239,18 +267,18 @@ export class Sources {
     if (this.authoritative) return this.tally(this.workRows(SQL.spinePending, ["pending"]));
     return this.tally(this.db.query<CollaborationRecordRow>(SQL.pendingAcceptance).all().map(buildCollaborationRecord) as WorkItemRecord[]);
   }
-  finishedWork(before: number, limit: number): Chunk<WorkItemRecord> {
+  recentWork(before: number, limit: number): Chunk<WorkItemRecord> {
     if (this.authoritative) return this.tally(this.spine(db => {
-      const chunk = this.recent<{ id: string }>(db, SQL.spineFinished, before, limit);
-      return { ...chunk, rows: chunk.rows.map(row => spineWorkRecord(db, row.id)!) };
+      const chunk = this.recent<{ id: string }>(db, SQL.spineRecent, before, limit);
+      return { ...chunk, rows: workRecords(db, chunk.rows.map(row => row.id)) };
     }));
-    const chunk = this.recent<CollaborationRecordRow & { at: number }>(this.db, SQL.finishedWork, before, limit);
+    const chunk = this.recent<CollaborationRecordRow & { at: number }>(this.db, SQL.recentWork, before, limit);
     return this.tally({ ...chunk, rows: chunk.rows.map(buildCollaborationRecord) as WorkItemRecord[] });
   }
   workEvents(id: string, limit: number): CollaborationEvent[] {
     const count = Number.isFinite(limit) ? Math.max(1, Math.min(BATCH, Math.floor(limit))) : BATCH;
-    if (this.authoritative) return this.tally(this.spine(db => db.query<{ data_json: string }>(SQL.spineEvents)
-      .all(id, count).map(row => decodeWorkEvent(JSON.parse(row.data_json)))));
+    if (this.authoritative) return this.decode(this.spine(db => db.query<Stored>(SQL.spineEvents).all(id, count)),
+      row => decodeWorkEvent(JSON.parse(row.data_json)));
     return this.tally(this.db.query<CollaborationEventRow>(SQL.auxEvents).all(id, count).map(collaborationEventFromRow));
   }
   workCount(): number {
@@ -261,12 +289,32 @@ export class Sources {
     return this.tally(this.db.query<CollaborationRecordRow>(SQL.openQuestions).all(operator).map(buildCollaborationRecord) as QuestionRecord[]);
   }
 
+  /** Up to `limit` changes on each side since these heads, or undefined past it or past what the journals keep. */
+  changes(seq: number, auxSeq: number, limit: number): { spine: { coll: string; id: string }[]; records: string[] } | undefined {
+    const spine = this.spine(db => db.query<{ coll: string; id: string }>(SQL.spineChanges).all(seq, limit + 1));
+    const records = this.db.query<{ id: string }>(SQL.auxChanges).all(auxSeq, limit + 1).map(r => r.id);
+    const floor = this.db.query<{ n: number }>(SQL.auxFloor).get()?.n ?? 0;
+    if (spine.length > limit || records.length > limit || floor > auxSeq + 1) return;
+    return { spine, records };
+  }
+  recentAsks(limit: number): string[] {
+    return this.spine(db => db.query<{ id: string }>(SQL.recentAsks).all(limit)).map(r => r.id);
+  }
+  flightAsks(ids: readonly string[]): { id: string; ask: string; active: number; ready: number | null }[] {
+    if (!ids.length) return [];
+    return this.spine(db => db.query<{ id: string; ask: string; active: number; ready: number | null }>(SQL.flightAsks).all(JSON.stringify(ids)));
+  }
+  deliveryAsks(ids: readonly string[]): string[] {
+    if (!ids.length) return [];
+    return this.spine(db => db.query<{ ask: string }>(SQL.deliveryAsks).all(JSON.stringify(ids))).map(r => r.ask);
+  }
+
   mirrorRecent(coll: "conversation" | "work", before: number, limit: number): Chunk<PeerMirrorRow> {
     return this.tally(this.mirror.coordinationRecent(coll, before, limit));
   }
 
-  private asks(read: (db: ControlPlaneSqliteDatabase) => { data_json: string }[]) {
-    return this.tally(this.spine(read).map(r => ask(parse<InvocationRequest>(r))));
+  private asks(read: (db: ControlPlaneSqliteDatabase) => Stored[]) {
+    return this.decode(this.spine(read), r => ask(parse<InvocationRequest>(r)));
   }
 }
 

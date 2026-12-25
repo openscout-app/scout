@@ -2,10 +2,12 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { appendFileSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { assertAction } from "../sql-gate.js";
 import {
   extractSessionAttribution,
   SessionAttributionStore,
   tokenizeQueryTerms,
+  type SessionAttributionRecord,
 } from "./index.js";
 
 describe("SessionAttributionStore and incremental extractor", () => {
@@ -291,5 +293,28 @@ describe("SessionAttributionStore and incremental extractor", () => {
       repoName: "talkie-rune",
     });
     expect(extracted.record.model).toBe("gpt-6.3-astra");
+  });
+
+  test("getMany is one indexed statement whatever the size of the list or the index", () => {
+    const at = 1_000_000_000_000;
+    const base: SessionAttributionRecord = {
+      sessionKey: "", nodeId: "n", harness: "claude", nativeSessionId: "s", parentSessionId: null, subagentId: null, agentNickname: null,
+      model: "opus", title: "Title", links: [{ kind: "agent", id: "a1" }], cwd: "/repo", repoName: "repo", branch: null, headCommit: null,
+      touchedRepos: ["repo"], touchedPaths: [{ path: "src/a.ts", repo: "repo", state: "modified", touches: 2, lastTouchedAt: at }],
+      goal: "Goal", latestIntent: "Intent", milestones: [{ kind: "user", text: "Goal", at }], commands: ["bun test"], blockers: [],
+      activityState: "idle", lastActivityAt: at, transcriptPath: "/t.jsonl", mtimeMs: at, sizeBytes: 10, lastByteOffset: 10,
+      headTailTruncated: false, updatedAt: at,
+    };
+    for (const size of [40, 400]) {
+      const sized = new SessionAttributionStore(join(root, `many-${size}.sqlite`));
+      const records = Array.from({ length: size }, (_, i) => ({ ...base, sessionKey: `key-${i}`, nativeSessionId: `s${i}` }));
+      for (const record of records) sized.upsert(record);
+      const keys = records.slice(0, 20).map((record) => record.sessionKey);
+      const found = assertAction(sized.db as never, () => sized.getMany([...keys, "key-none"]), { statements: 1, rows: 20 });
+      expect([...found.values()].sort((a, b) => a.sessionKey.localeCompare(b.sessionKey)))
+        .toEqual(records.slice(0, 20).sort((a, b) => a.sessionKey.localeCompare(b.sessionKey)));
+      expect(found.get("key-3")).toEqual(sized.get("key-3")!);
+      sized.close();
+    }
   });
 });

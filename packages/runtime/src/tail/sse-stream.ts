@@ -1,13 +1,33 @@
 import { StreamResyncRequired } from "../bounded-event-iterable.js";
 import { writeSseFrame } from "../broker-control-stream-service.js";
 import type { RuntimeHttpRequestLike, RuntimeHttpResponseLike } from "../portable-types.js";
+import { encodeSseFrame, waitForDrain } from "../sse-wire.js";
 import { tailEventMatchesSessionRef } from "./recent-filter.js";
 import { attachTailReplay } from "./service.js";
+import type { TailEvent } from "./types.js";
 import { tailReplaySelection } from "./wire-contract.js";
 
 const DEFAULT_TAIL_SSE_LIMIT = 200;
 const MAX_TAIL_SSE_LIMIT = 500;
 const TAIL_SSE_KEEPALIVE_MS = 15_000;
+const TAIL_SSE_DRAIN_TIMEOUT_MS = 30_000;
+const SHARED_TAIL_FRAMES = 16;
+
+/**
+ * Frames of the newest live events. Subscribers send an event within the turn
+ * that published it, so a few frames cover them all. The event ring holds
+ * thousands of events, so a frame must not live as long as its event does.
+ */
+const liveFrames = new Map<TailEvent, Uint8Array>();
+function liveTailFrame(event: TailEvent): Uint8Array {
+  let frame = liveFrames.get(event);
+  if (!frame) {
+    frame = encodeSseFrame("tail.event", event, event.id);
+    if (liveFrames.size >= SHARED_TAIL_FRAMES) liveFrames.delete(liveFrames.keys().next().value!);
+    liveFrames.set(event, frame);
+  }
+  return frame;
+}
 
 function parseCsvList(url: URL, ...keys: string[]): string[] | undefined {
   const values = keys
@@ -32,31 +52,22 @@ function headerLastEventId(request: RuntimeHttpRequestLike): string | undefined 
   return typeof raw === "string" ? raw.trim() || undefined : undefined;
 }
 
-function writeSseTailEvent(
-  response: RuntimeHttpResponseLike,
-  eventId: string,
-  payload: unknown,
-): boolean {
-  if (response.destroyed || response.writableEnded) return false;
-  try {
-    const frame = `id: ${eventId}\nevent: tail.event\ndata: ${JSON.stringify(payload)}\n\n`;
-    return response.write(frame) !== false;
-  } catch {
-    return false;
-  }
-}
-
 /**
  * Scoped HTTP SSE stream over the runtime's live tail firehose.
  * Supports filtering by `sessionId`, `sources`, and `kinds` plus cursor resume
  * via `?since=` / `Last-Event-ID` and `?sinceEpoch=`.
+ *
+ * A full socket buffer pauses this stream until the client reads. Live events
+ * wait in the capture queue meanwhile; past its bounds the client gets a
+ * `resync` frame. A client that reads nothing in time is disconnected.
  */
 export function serveTailSseStream(input: {
   request: RuntimeHttpRequestLike;
   response: RuntimeHttpResponseLike;
   url: URL;
+  drainTimeoutMs?: number;
 }): void {
-  const { request, response, url } = input;
+  const { request, response, url, drainTimeoutMs = TAIL_SSE_DRAIN_TIMEOUT_MS } = input;
   const sources = parseCsvList(url, "sources", "source");
   const kinds = parseCsvList(url, "kinds", "kind");
   const sessionId = url.searchParams.get("sessionId")?.trim() || undefined;
@@ -104,42 +115,29 @@ export function serveTailSseStream(input: {
     tailProtocol: 1,
   });
 
-  if (!writeSseFrame(response, "ready", {
-    epoch: capture.image.epoch,
-    cursorStatus: status.cursorStatus,
-    ...(sessionId ? { sessionId } : {}),
-    ...(sources ? { sources } : {}),
-    ...(kinds ? { kinds } : {}),
-  })) {
-    capture.close();
-    cleanup();
-    return;
-  }
-
-  let lastDeliveredId: string | undefined;
-  for (let i = startIndex; i < capture.image.entries.length; i += 1) {
-    if (closed || !capture.check()) {
-      capture.close();
-      cleanup();
-      return;
+  let blocked = false;
+  /** False, or a promise of it, once the client is gone or has stopped reading. */
+  const send = (frame: Uint8Array): boolean | Promise<boolean> => {
+    if (closed || response.destroyed || response.writableEnded) return false;
+    try {
+      if (response.write(frame) !== false) return true;
+    } catch {
+      return false;
     }
-    const event = capture.image.entries[i]!.event;
-    if (sourceFilter && !sourceFilter.has(event.source)) continue;
-    if (kindFilter && !kindFilter.has(event.kind)) continue;
-    if (sessionId && !tailEventMatchesSessionRef(event.sessionId, sessionId)) continue;
-    if (!writeSseTailEvent(response, event.id, event)) {
-      capture.close();
-      cleanup();
-      return;
-    }
-    lastDeliveredId = event.id;
-  }
+    blocked = true;
+    return waitForDrain(response, drainTimeoutMs).then((outcome) => {
+      blocked = false;
+      if (outcome === "timeout") response.destroy?.();
+      return outcome === "drained" && !closed;
+    });
+  };
 
   keepalive = setInterval(() => {
     if (closed || response.destroyed || response.writableEnded) {
       cleanup();
       return;
     }
+    if (blocked) return;
     try {
       response.write(": keepalive\n\n");
     } catch {
@@ -149,12 +147,35 @@ export function serveTailSseStream(input: {
   keepalive.unref?.();
 
   void (async () => {
+    let lastDeliveredId: string | undefined;
     try {
+      // Await only a blocked write: the replay otherwise goes out in this turn.
+      let sent = send(encodeSseFrame("ready", {
+        epoch: capture.image.epoch,
+        cursorStatus: status.cursorStatus,
+        ...(sessionId ? { sessionId } : {}),
+        ...(sources ? { sources } : {}),
+        ...(kinds ? { kinds } : {}),
+      }));
+      if (sent !== true && !await sent) return;
+
+      for (let i = startIndex; i < capture.image.entries.length; i += 1) {
+        if (closed || !capture.check()) return;
+        const event = capture.image.entries[i]!.event;
+        if (sourceFilter && !sourceFilter.has(event.source)) continue;
+        if (kindFilter && !kindFilter.has(event.kind)) continue;
+        if (sessionId && !tailEventMatchesSessionRef(event.sessionId, sessionId)) continue;
+        sent = send(encodeSseFrame("tail.event", event, event.id));
+        if (sent !== true && !await sent) return;
+        lastDeliveredId = event.id;
+      }
+
       for (;;) {
         const item = await capture.live.next();
         if (item.done || closed || !capture.check()) break;
         const event = item.value.event;
-        if (!writeSseTailEvent(response, event.id, event)) break;
+        sent = send(liveTailFrame(event));
+        if (sent !== true && !await sent) break;
         lastDeliveredId = event.id;
       }
     } catch (error) {

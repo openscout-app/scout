@@ -14,27 +14,21 @@ import {
   ScoutBrokerHttpError,
   type BrokerBriefPayload,
 } from "@openscout/runtime/client";
-import { resolveBrokerSocketPathForBaseUrl } from "@openscout/runtime/daemon";
-import { detectCodingAgentHost, detectRexBlockHarness } from "@openscout/runtime";
+import { resolveBrokerSocketPathForBaseUrl } from "@openscout/runtime/client";
+import { detectCodingAgentHost } from "@openscout/runtime/coding-agent-host";
 import * as z from "zod/v4";
 import type { ScoutFlightRecord } from "../../lib/core/broker/transport.ts";
-import { readProviderUsage } from "../../lib/core/providers/read-usage.ts";
 import { resolveRadarProjectFilter } from "../../lib/core/radar-filters.ts";
-import {
-  readNormalizedSession,
-  readObservedSessionRadar,
-  readSessionRawSlice,
-  type ReadObservedSessionRadarOptions,
-} from "../../lib/core/runtime-read.ts";
-import { readProvidersAdvice, readProvidersSnapshot, resolveExplicitSessionId } from "../../lib/core/providers/providers-service.ts";
+import type { ReadObservedSessionRadarOptions } from "../../lib/core/runtime-read.ts";
+import { resolveExplicitSessionId } from "../../lib/session-env.ts";
+import { deferred, lazyCall, lazyClient } from "../lazy.ts";
 import {
   addressListQueryInputSchema,
   addressPreviewGrantQueryInputSchema,
   addressPreviewSetQueryInputSchema,
   addressPreviewUngrantQueryInputSchema,
   addressPreviewUnlistQueryInputSchema,
-  createAddressQueryService,
-} from "../address-service.ts";
+} from "../address-inputs.ts";
 import {
   createToolUseQueryOperations,
   describeScoutQueryApi,
@@ -43,6 +37,17 @@ import {
   ScoutQueryOperationError,
   type ScoutQueryOperation,
 } from "../code-mode.ts";
+
+const addressServiceModule = deferred(() => import("../address-service.ts"));
+const runtimeRead = deferred(() => import("../../lib/core/runtime-read.ts"));
+const providersService = deferred(() => import("../../lib/core/providers/providers-service.ts"));
+const detectRexBlockHarness = lazyCall(() => import("../runtime-tools.ts"), "detectRexBlockHarness");
+const readNormalizedSession = lazyCall(runtimeRead, "readNormalizedSession");
+const readObservedSessionRadar = lazyCall(runtimeRead, "readObservedSessionRadar");
+const readSessionRawSlice = lazyCall(runtimeRead, "readSessionRawSlice");
+const readProvidersAdvice = lazyCall(providersService, "readProvidersAdvice");
+const readProvidersSnapshot = lazyCall(providersService, "readProvidersSnapshot");
+const readProviderUsage = lazyCall(() => import("../../lib/core/providers/read-usage.ts"), "readProviderUsage");
 
 export function registerQueryTool(serverCtx: McpServerContext): void {
   if (!serverCtx.toolFilter("query")) return;
@@ -88,7 +93,8 @@ export function registerQueryTool(serverCtx: McpServerContext): void {
         },
       )
     );
-    const addressService = createAddressQueryService(serverCtx.deps.addressServiceDeps);
+    const addressService = lazyClient(async () =>
+      (await addressServiceModule()).createAddressQueryService(serverCtx.deps.addressServiceDeps));
 
     if (!serverCtx.remotePrincipal && serverCtx.queryGrantFilter("whoami")) {
       ops.push({

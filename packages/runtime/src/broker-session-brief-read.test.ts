@@ -1,6 +1,6 @@
 import { afterAll, afterEach, describe, expect, test } from "bun:test";
 import { EventEmitter } from "node:events";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import {
@@ -18,14 +18,16 @@ import {
 } from "@openscout/protocol";
 import { createBrokerHttpRouter, type BrokerHttpRouterDeps } from "./broker-http-router.js";
 import {
+  classifyToolAction,
   createSessionBriefRead,
   createSessionRadarRead,
-  readWorkspaceFootprint,
   SESSION_BRIEF_FULL_READ_MAX_BYTES,
   SESSION_BRIEF_HEAD_READ_BYTES,
   SESSION_BRIEF_TAIL_READ_BYTES,
 } from "./broker-session-brief-read.js";
+import { SessionAttributionStore } from "./attribution/index.js";
 import { meshRouteTierFor } from "./mesh-route-matrix.js";
+import { readWorkspaceFootprint } from "./session-workspace.js";
 import { execSystemFile } from "./system-probes/exec.js";
 import type { DiscoveredTranscript, DiscoverySnapshot } from "./tail/types.js";
 
@@ -526,6 +528,22 @@ describe("createSessionBriefRead", () => {
     expect((await read(new URL("http://local/v1/observed-sessions/brief?harness=codex"))).status).toBe(400);
     expect((await read(new URL("http://local/v1/observed-sessions/brief?ref=shared-id&extra=1"))).status).toBe(400);
   });
+});
+
+test("a tool path is shown relative to the session directory however it is written", () => {
+  const cwd = "/work/repo";
+  const shown = (path: string) => {
+    const { target, touchedPaths } = classifyToolAction("Read", { file_path: path }, cwd);
+    return [target, touchedPaths[0]?.path ?? null];
+  };
+  for (const [path, rel] of [
+    ["/work/repo/src/a.ts", "src/a.ts"], ["/work/repo/..hidden/a.ts", "..hidden/a.ts"], ["/work/repo/.env", ".env"],
+    ["/work/repo/src/../a.ts", "a.ts"], ["/work/repo/./a.ts", "a.ts"], ["/work/repo//src//a.ts", "src/a.ts"],
+    ["/work/repo/src/", "src"], ["src/a.ts", "src/a.ts"], ["./src/a.ts", "src/a.ts"],
+  ] as const) expect(shown(path)).toEqual([rel, rel]);
+  for (const path of ["/work/repo/../other/a.ts", "/work/repository/a.ts", "/work/repo", "/work/repo/", "/work/repo/.."]) {
+    expect(shown(path)).toEqual([path, null]);
+  }
 });
 
 describe("readWorkspaceFootprint", () => {
@@ -1090,6 +1108,84 @@ describe("createSessionRadarRead and HTTP router mounts", () => {
     const radar = res.body as ObservedSessionRadar;
     expect(radar.sessions.map((s) => s.identity.nativeSessionId)).toEqual(["active-0"]);
     expect(probedCwds).toEqual([activeCwd]);
+  });
+
+  test("radar reads an unchanged active transcript once, until time or its prompt changes what it means", async () => {
+    const at = Date.parse("2026-11-29T12:00:00.000Z");
+    const line = (text: string) => JSON.stringify({ type: "assistant", timestamp: new Date(at).toISOString(), session_id: "held-1",
+      message: { role: "assistant", content: [{ type: "text", text }, { type: "tool_use", id: "t1", name: "Bash", input: { command: "bun test" } }] } });
+    const transcriptPath = writeJsonl([line("First words")]);
+    const { atime, mtime } = statSync(transcriptPath);
+    const entry = transcriptEntry({ source: "claude", sessionId: "held-1", transcriptPath, cwd: root, mtimeMs: at });
+    let cached = makeCache([entry]);
+    let nowMs = at + 5_000;
+    const radarRead = createSessionRadarRead({
+      nodeId: "node-1", now: () => nowMs, readCache: () => cached, readWorkspaceFootprint: async () => STUB_WORKSPACE,
+    });
+    const read = async () => {
+      const [row] = ((await radarRead(new URL("http://local/v1/observed-sessions/radar?all=1"))).body as ObservedSessionRadar).sessions;
+      return { state: row!.activity.state, age: row!.activity.ageSeconds, headline: row!.headline };
+    };
+    expect(await read()).toEqual({ state: "working", age: 5, headline: "First words" });
+
+    // Same size and time, other words: only a second file read could show them.
+    writeFileSync(transcriptPath, `${line("Other words")}\n`);
+    utimesSync(transcriptPath, atime, mtime);
+    nowMs = at + 60_000;
+    expect(await read()).toEqual({ state: "working", age: 60, headline: "First words" });
+
+    // A prompt that only discovery sees changes the state without a file change.
+    cached = makeCache([{ ...entry, status: "waiting", waitingFor: "permission" }]);
+    expect((await read()).state).toBe("waiting_for_approval");
+    cached = makeCache([entry]);
+    expect((await read()).state).toBe("working");
+
+    // The open tool call is abandoned at 15 minutes, with no write to say so.
+    nowMs = at + 15 * 60_000 - 1;
+    expect((await read()).state).toBe("working");
+    nowMs = at + 15 * 60_000;
+    expect((await read()).state).toBe("idle");
+  });
+
+  test("radar asks the attribution index once for all new sessions, and not at all for unchanged ones", async () => {
+    const at = Date.parse("2026-11-29T12:00:00.000Z");
+    const line = (id: string, text: string) => ({ type: "assistant", timestamp: new Date(at).toISOString(), session_id: id,
+      message: { role: "assistant", stop_reason: "end_turn", content: [{ type: "text", text }] } });
+    const entries = Array.from({ length: 30 }, (_, i) => transcriptEntry({
+      source: "claude", sessionId: `attr-${i}`, transcriptPath: writeJsonl([line(`attr-${i}`, `Topic ${i}`)]), cwd: root, mtimeMs: at,
+    }));
+    const store = new SessionAttributionStore(join(root, "attr-once.sqlite"));
+    const calls = { read: 0, write: 0 };
+    const counted = new Proxy(store, { get(target, key) {
+      const value = Reflect.get(target, key, target);
+      if (typeof value !== "function") return value;
+      return (...args: unknown[]) => {
+        if (key === "get" || key === "getMany") calls.read += 1;
+        if (key === "upsert") calls.write += 1;
+        return value.apply(target, args);
+      };
+    } });
+    const open = () => createSessionRadarRead({ nodeId: "node-1", now: () => at + 1_000, readCache: () => makeCache(entries),
+      readWorkspaceFootprint: async () => STUB_WORKSPACE, readClaudeDelivery: async () => undefined, attributionStore: counted });
+    const url = new URL("http://local/v1/observed-sessions/radar?query=topic&limit=100");
+
+    const radarRead = open();
+    const first = (await radarRead(url)).body as ObservedSessionRadar;
+    expect(first.totalMatched).toBe(30);
+    expect(calls).toEqual({ read: 1, write: 30 });
+    expect((await radarRead(url)).body).toEqual(first);
+    expect(calls).toEqual({ read: 1, write: 30 });
+
+    // One transcript grows: its held record is continued without a read.
+    writeFileSync(entries[0]!.transcriptPath, `${JSON.stringify(line("attr-0", "Topic 0"))}\n${JSON.stringify(line("attr-0", "Zebra crossing"))}\n`);
+    const grown = (await radarRead(new URL("http://local/v1/observed-sessions/radar?query=zebra"))).body as ObservedSessionRadar;
+    expect(grown.sessions.map((row) => row.identity.nativeSessionId)).toEqual(["attr-0"]);
+    expect(calls).toEqual({ read: 1, write: 31 });
+
+    // A new process starts from the index and writes nothing back.
+    expect((await open()(url)).status).toBe(200);
+    expect(calls).toEqual({ read: 2, write: 31 });
+    store.close();
   });
 
   test("radar does not permanently cache a synchronous readCache failure", async () => {

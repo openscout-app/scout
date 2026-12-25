@@ -1,6 +1,7 @@
 import type { VercelBoardConnectionConfig, VercelBoardPlanTask } from "@openscout/protocol";
 import { VercelBoardHttpError, VercelBoardUnknownOutcomeError, type VercelBoardTransport } from "./client.js";
 import { vercelBoardScopedId } from "./projection.js";
+import { VercelBoardReadOnlyError } from "./read-only.js";
 import type { PlanFollow, VercelBoardOutboxRow, VercelBoardStore } from "./store.js";
 import type { VercelBoardWireMessage } from "./wire.js";
 
@@ -24,10 +25,12 @@ export class VercelBoardOutboxError extends Error {
  */
 export class VercelBoardOutbox {
   private readonly lanes = new Map<string, Promise<unknown>>();
-  constructor(private readonly deps: { connection: Pick<VercelBoardConnectionConfig, "id">; transport: VercelBoardTransport; store: VercelBoardStore }) {}
+  constructor(private readonly deps: { connection: Pick<VercelBoardConnectionConfig, "id" | "readOnly">; transport: VercelBoardTransport; store: VercelBoardStore }) {}
 
   /** Queue a post and send its lane up to and including it. */
   async post(input: { scoutId: string; lane: string; request: VercelBoardPostRequest }): Promise<VercelBoardWireMessage> {
+    // A read-only connection queues nothing: a refused write leaves no row to resend.
+    if (this.deps.connection.readOnly === true) throw new VercelBoardReadOnlyError(this.deps.connection.id, "post");
     const clientId = vercelBoardClientId(this.deps.connection.id, input.scoutId);
     this.deps.store.enqueue({ connectionId: this.deps.connection.id, clientId, lane: input.lane, kind: "post", request: input.request });
     return this.waitFor<VercelBoardWireMessage>(input.lane, clientId);
@@ -35,6 +38,7 @@ export class VercelBoardOutbox {
 
   /** Queue a plan (one task batch) and send it. */
   async plan(input: { scoutId: string; lane: string; request: VercelBoardPlanBatchRequest; follow: PlanFollow }): Promise<VercelBoardWireMessage[]> {
+    if (this.deps.connection.readOnly === true) throw new VercelBoardReadOnlyError(this.deps.connection.id, "createBatch");
     const clientId = vercelBoardClientId(this.deps.connection.id, input.scoutId);
     const row = this.deps.store.enqueue({ connectionId: this.deps.connection.id, clientId, lane: input.lane,
       kind: "plan", request: { ...input.request, follow: input.follow } });

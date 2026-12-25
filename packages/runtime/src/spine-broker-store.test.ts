@@ -6,6 +6,7 @@ import { join } from "node:path";
 import type { CollaborationRecord, FlightRecord, InvocationRequest, QuestionRecord, WorkItemRecord } from "@openscout/protocol";
 
 import { createInMemoryControlRuntime } from "./broker.js";
+import { newestWorkFlight } from "./broker-failed-work.js";
 import { createBrokerCoreService } from "./broker-core-service.js";
 import { createSpineDaemonBridge, type SpineDaemonBridge } from "./spine/daemon-bridge.js";
 import { SpineBrokerStore } from "./spine-broker-store.js";
@@ -573,6 +574,57 @@ describe("SpineBrokerStore restart hydration and durable health counts", () => {
       { kind: "flight.record", flight: flight("flt_other", "inv_other", 3_000) },
     ]);
     expect(store.newestFlightForWork("work_1")?.id).toBe("flt_next");
+  });
+
+  test("newestFlightForWork orders exactly as newestWorkFlight over every link shape and tie", async () => {
+    const bridge = await createSpineDaemonBridge({
+      controlHome: makeTempDir("scout-spine-newest-ties-"), nodeId: "node_work", auxStore: null, endpointGcIntervalMs: 0,
+    });
+    openBridges.push(bridge);
+    const store = new SpineBrokerStore({ kernel: bridge.kernel, aux: null });
+    const links: Array<(workId: string) => Partial<InvocationRequest>> = [
+      workId => ({ collaborationRecordId: workId }),
+      workId => ({ metadata: { collaborationRecordId: workId } }),
+      workId => ({ metadata: { workId } }),
+      workId => ({ context: { collaborationRecordId: workId } as InvocationRequest["context"] }),
+      workId => ({ context: { collaboration: { recordId: workId } } as unknown as InvocationRequest["context"] }),
+      workId => ({ collaborationRecordId: "  ", metadata: { workId: ` ${workId} ` } }),
+    ];
+    const invocations: InvocationRequest[] = [];
+    const flights: FlightRecord[] = [];
+    let seed = 7;
+    const next = (n: number) => {
+      seed = (seed + 0x6d2b79f5) | 0;
+      let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) % n;
+    };
+    for (let index = 0; index < 120; index += 1) {
+      const workId = `work_${next(6)}`;
+      // Few distinct times, so asks tie on creation and flights tie on start.
+      const invocation: InvocationRequest = {
+        id: `inv_${String(index).padStart(3, "0")}`, requesterId: "operator", requesterNodeId: "node_work",
+        targetAgentId: "agent_a", action: "consult", task: "t", ensureAwake: true, stream: false,
+        createdAt: 1_000 + next(5) * 100, ...links[next(links.length)]!(workId),
+      };
+      invocations.push(invocation);
+      for (let run = 0, runs = next(3); run < runs; run += 1) {
+        const startedAt = next(4) === 0 ? undefined : 1_000 + next(3) * 10;
+        flights.push({
+          id: `flt_${String(next(1_000)).padStart(3, "0")}_${index}_${run}`, invocationId: invocation.id, requesterId: "operator",
+          targetAgentId: "agent_a", state: "completed", ...(startedAt === undefined ? {} : { startedAt }),
+        });
+      }
+    }
+    await store.commitEntries([
+      ...invocations.map(invocation => ({ kind: "invocation.record" as const, invocation })),
+      ...flights.map(flight => ({ kind: "flight.record" as const, flight })),
+    ]);
+    for (const workId of ["work_0", "work_1", "work_2", "work_3", "work_4", "work_5", "work_none", " work_1"]) {
+      expect(store.newestFlightForWork(workId)?.id).toBe(newestWorkFlight(workId, invocations, flights)?.id);
+    }
+    const resolved = ["work_0", "work_1", "work_2", "work_3", "work_4", "work_5"].filter(workId => store.newestFlightForWork(workId));
+    expect(resolved).toHaveLength(6);
   });
 
   test("listMessages returns exact top-N across multiple conversations and out-of-order timestamps", async () => {

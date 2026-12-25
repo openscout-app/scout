@@ -47,6 +47,12 @@ export const SPINE_SHADOW_WATERMARK_READ_SQL =
   "SELECT seq FROM request_receipt WHERE requester_id = ?1 AND operation = ?2 AND request_id = ?3 LIMIT 1";
 export const SPINE_HEAD_LOG_SQL = "SELECT seq FROM log WHERE seq >= 0 ORDER BY seq DESC LIMIT 1";
 
+/** When a flight finished, else when it last moved. Record search orders by it verbatim. */
+export const SPINE_FLIGHT_TIME_SQL = "coalesce(completed_at, updated_at)";
+
+/** When a decision was made, else when it was asked. Record search orders by it verbatim. */
+export const SPINE_DECISION_TIME_SQL = "coalesce(decided_at, created_at)";
+
 export const SPINE_SCHEMA_DDL = `
 CREATE TABLE IF NOT EXISTS store_meta (
   singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
@@ -185,9 +191,11 @@ CREATE TABLE IF NOT EXISTS message (
   PRIMARY KEY (conversation_id, seq)
 ) WITHOUT ROWID;
 CREATE UNIQUE INDEX IF NOT EXISTS idx_message_id ON message(id);
+CREATE INDEX IF NOT EXISTS idx_message_created ON message(created_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_message_actor_seq ON message(actor_id, seq DESC);
 CREATE INDEX IF NOT EXISTS idx_message_conv_created ON message(conversation_id, created_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_message_actor_created ON message(actor_id, created_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_message_reply ON message(reply_to_message_id, created_at DESC, id) WHERE reply_to_message_id IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS invocation (
   id TEXT PRIMARY KEY,
@@ -226,6 +234,7 @@ CREATE TABLE IF NOT EXISTS flight (
 );
 CREATE INDEX IF NOT EXISTS idx_flight_invocation_gen ON flight(invocation_id, generation DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_flight_updated ON flight(updated_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_flight_time ON flight(${SPINE_FLIGHT_TIME_SQL} DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_flight_state_updated ON flight(state, updated_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_flight_target_updated ON flight(target_actor_id, updated_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_flight_target_state ON flight(target_actor_id, state, updated_at DESC, id DESC);
@@ -277,6 +286,7 @@ CREATE TABLE IF NOT EXISTS decision (
   data_json TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_decision_created ON decision(created_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_decision_time ON decision(${SPINE_DECISION_TIME_SQL} DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_decision_status_created ON decision(status, created_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_decision_flight ON decision(flight_id, created_at DESC, id DESC) WHERE flight_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_decision_without_op ON decision(decided_without_operator, decided_at DESC, id DESC);
@@ -457,6 +467,15 @@ export const SPINE_MIRROR_CHAT_ACTIVITY_SQL = "(CASE"
 export const SPINE_MIRROR_WORK_ACTIVITY_SQL = "(CASE"
   + " WHEN json_type(data_json,'$.updatedAt') = 'integer' AND json_extract(data_json,'$.updatedAt') >= 0 THEN json_extract(data_json,'$.updatedAt')"
   + " ELSE created_at END)";
+
+/** The Work group of a mirrored item, from the only field a peer shares about its state. */
+export const spineMirrorWorkGroupSql = (row: string) =>
+  `CASE json_extract(${row}.data_json,'$.status') WHEN 'done' THEN 'done' WHEN 'cancelled' THEN 'done'
+    WHEN 'waiting' THEN 'blocked' ELSE 'working' END`;
+
+/** Asks not linked to a work item, kept by the writer's triggers on `invocation`. */
+export const SPINE_UNLINKED_INVOCATION_COUNT =
+  "SELECT unlinked_invocation_count AS n FROM store_meta WHERE singleton = 1";
 
 const SPINE_COORDINATION_INDEX_DDL = `
 CREATE INDEX IF NOT EXISTS idx_invocation_work ON invocation(work_id, created_at DESC, id DESC) WHERE work_id IS NOT NULL;

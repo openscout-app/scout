@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import type { ObservedSessionRadar, ObservedSessionRadarRow } from "@openscout/protocol";
-import { renderSessionRadarText, sessionRadarRef } from "./radar-text.ts";
+import { renderSessionRadarText } from "./radar-text.ts";
+import { sessionRadarRef } from "./target-text.ts";
 
 function row(
   id: string,

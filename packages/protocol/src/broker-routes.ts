@@ -16,6 +16,7 @@ export const scoutBrokerPaths = {
     coordinationStream: "/v1/coordination/stream",
     node: "/v1/node",
     notificationRouting: "/v1/notification-routing",
+    agentDirectory: "/v1/agent-directory",
     capabilities: "/v1/capabilities",
     runtimeCatalog: "/v1/runtime-catalog",
     topologySnapshot: "/v1/topology/snapshot",
@@ -24,6 +25,9 @@ export const scoutBrokerPaths = {
     // through the signed/pinned mesh client; the local home feed is never
     // widened for remote callers (mesh trust cone §4).
     meshNodeState: "/v1/mesh/node-state",
+    // Local only: one fixed read of a known peer, sent by the local runtime
+    // through its own signed/pinned mesh client.
+    meshPeerRead: "/v1/mesh/peer-read",
     tailDiscover: "/v1/tail/discover",
     tailRecent: "/v1/tail/recent",
     tailUsage: "/v1/tail/usage",

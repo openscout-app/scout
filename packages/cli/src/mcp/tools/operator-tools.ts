@@ -3,11 +3,14 @@ import type { McpServerContext } from "../context.ts";
 import { resolveShowInputs } from "../../lib/core/show-brief.ts";
 import { setShowVisibility, showVisibilityId } from "../../lib/core/broker/show-visibility.ts";
 import { detectBeforeAfterPairs, readSafeArtifactPreview, SCOUT_SHOW_PREVIEW_TOOL_META } from "../mcp-apps.ts";
-import { reporterHarness } from "@openscout/runtime/setup";
 import { announcementInput, announcementResult } from "@openscout/runtime/client";
 import { sendAnnouncement } from "../../lib/announce.ts";
 import { sendOperatorNotification } from "../../lib/notify.ts";
+import { shareShowWithTeam } from "../../lib/core/team-share.ts";
+import { lazyCall } from "../lazy.ts";
 import * as z from "zod/v4";
+
+const reporterHarness = lazyCall(() => import("../runtime-tools.ts"), "reporterHarness");
 
 export function registerOperatorTools(ctx: McpServerContext): void {
   ctx.registerTool("announce", {
@@ -90,12 +93,15 @@ export function registerOperatorTools(ctx: McpServerContext): void {
   if (!ctx.codex) ctx.registerTool("show", {
     title: "Show Your Work",
     description: "Publish a local screenshot, document, `*.arc.json`, `*.openapi.yaml` contract, paired `*-before.png`/`*-after.png`, HTML, or brief directory to a clickable Scout discussion URL. Re-showing creates a new version. Never show secrets or transcripts."
-      + (ctx.remotePrincipal ? "" : " Use remove or restore with the returned id to change a card's visibility. Files and direct links stay intact."),
+      + (ctx.remotePrincipal ? "" : " Use remove or restore with the returned id to change a card's visibility. Files and direct links stay intact. Use share only when the person asked to share with their team."),
     inputSchema: z.strictObject({
       ...(ctx.remotePrincipal ? {} : {
         remove: showVisibilityId.optional().describe("Show ID to remove from the gallery, including its attachments."),
         restore: showVisibilityId.optional().describe("Show ID to return to the gallery."),
         dryRun: z.boolean().optional().describe("Preview a removal or restoration."),
+        share: z.string().min(1).max(200).optional().describe("Also give teammates a sign-in link: `everyone`, or one person's name. Several files share one link."),
+        shareDays: z.number().int().min(1).max(365).nullable().optional().describe("Days until the link stops working for them. Null never expires. Omit to keep what it has."),
+        shareSpace: z.string().min(1).max(200).optional().describe("Team space, when the person is in more than one."),
       }),
       path: z.string().min(1).optional().describe("Single workspace file or brief directory path."),
       paths: z.array(z.string().min(1)).max(12).optional().describe("Multiple file paths bundled into one packet."),
@@ -118,6 +124,8 @@ export function registerOperatorTools(ctx: McpServerContext): void {
       return { content: createTextContent(result), structuredContent: { ...result } };
     }
     if (input.dryRun !== undefined) throw new Error("dryRun requires remove or restore.");
+    const { share, shareDays, shareSpace } = input as { share?: string; shareDays?: number | null; shareSpace?: string };
+    if (!share && (shareDays !== undefined || shareSpace)) throw new Error("shareDays and shareSpace require share.");
     if (!input.path && (!input.paths || input.paths.length === 0)) {
       throw new Error("show requires either `path` or `paths`");
     }
@@ -152,7 +160,14 @@ export function registerOperatorTools(ctx: McpServerContext): void {
     const initialPreview = firstPath ? readSafeArtifactPreview(firstPath, initialCap, { homeDir: ctx.call().env.HOME }) : null;
     const beforeAfterPairs = detectBeforeAfterPairs(resolved.paths);
     const publishedId = (result?.show as { id?: string } | undefined)?.id ?? result?.id ?? result?.showId;
+    const shownId = publishedId ?? (result?.shows as { id?: string }[] | undefined)?.[0]?.id;
+    // The work is already shown, so a refused share is reported beside it and never hides it.
+    const shared = !share ? {} : await shareShowWithTeam(ctx.call().env, {
+      showId: String(shownId), reader: share, ...(shareSpace ? { space: shareSpace } : {}), ...(shareDays === undefined ? {} : { days: shareDays }),
+    }).then(({ link, spaceTitle, expires, reader }) => ({ shared: { link, with: reader === "everyone" ? `everyone in ${spaceTitle}` : share, expires: expires ?? null } }),
+      error => ({ shareError: error instanceof Error ? error.message : String(error) }));
     const structuredContent = {
+      ...shared,
       id: typeof publishedId === "string" ? publishedId : "show",
       url: typeof result?.url === "string" ? result.url : undefined,
       title: resolved.title ?? (typeof result?.title === "string" ? result.title : undefined),
@@ -164,7 +179,7 @@ export function registerOperatorTools(ctx: McpServerContext): void {
       initialPreview: initialPreview?.ok ? initialPreview : undefined,
       ...(beforeAfterPairs.length > 0 ? { beforeAfterPairs } : {}),
     };
-    return { content: createTextContent(result), structuredContent };
+    return { content: createTextContent({ ...result, ...shared }), structuredContent };
   });
 
   ctx.registerTool("post", {
@@ -187,7 +202,7 @@ export function registerOperatorTools(ctx: McpServerContext): void {
     const caller = await ctx.aliasToolCaller(undefined, currentDirectory);
     const result = await ctx.brokerRequest("/v1/posts", { method: "POST", body: JSON.stringify({
       ...input, caller: { ...caller, metadata: { ...caller.metadata,
-        harness: reporterHarness(ctx.call().env),
+        harness: await reporterHarness(ctx.call().env),
       } },
     }) });
     return { content: createTextContent(result) };

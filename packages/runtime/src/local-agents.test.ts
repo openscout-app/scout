@@ -188,13 +188,6 @@ afterEach(() => {
   tempPaths.clear();
 });
 
-function writeFakeCodexExecutable(directory: string): string {
-  const executablePath = join(directory, "codex");
-  writeFileSync(executablePath, "#!/bin/sh\necho codex-cli 0.999.0\n", "utf8");
-  chmodSync(executablePath, 0o755);
-  return executablePath;
-}
-
 function writeReplyContextAwareCodexExecutable(directory: string): {
   executablePath: string;
   observedContextPath: string;
@@ -501,10 +494,16 @@ describe("local agent prompts", () => {
     });
   });
 
-  test("accepts an explicit Codex executable for app-server warmup even when PATH is empty", () => {
+  test("accepts an explicit Codex executable for app-server warmup without starting it, even when PATH is empty", () => {
     const tempRoot = mkdtempSync(join(tmpdir(), "openscout-codex-warmup-"));
     tempPaths.add(tempRoot);
-    process.env.OPENSCOUT_CODEX_BIN = writeFakeCodexExecutable(tempRoot);
+    // The runtime asks this on timers and requests: running Codex here would
+    // hold its main thread for every candidate.
+    const started = join(tempRoot, "started");
+    const executable = join(tempRoot, "codex");
+    writeFileSync(executable, `#!/bin/sh\n: > '${started}'\necho codex-cli 0.999.0\n`, "utf8");
+    chmodSync(executable, 0o755);
+    process.env.OPENSCOUT_CODEX_BIN = executable;
     delete process.env.CODEX_BIN;
     process.env.PATH = "";
 
@@ -512,6 +511,7 @@ describe("local agent prompts", () => {
       harness: "codex",
       transport: "codex_app_server",
     })).toBe(true);
+    expect(existsSync(started)).toBe(false);
   });
 
   test("clears stale endpoint failure metadata after successful session warmup", () => {

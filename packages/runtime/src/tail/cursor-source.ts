@@ -1,4 +1,4 @@
-import { closeSync, openSync, readSync, statSync } from "node:fs";
+import { statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
 
@@ -20,6 +20,7 @@ import type {
   TailEvent,
   TranscriptSource,
 } from "./types.js";
+import { visitHeadLines, type TranscriptFileStat } from "./transcript-files.js";
 
 const SOURCE_NAME = "cursor";
 const MAX_SUMMARY_LEN = 200;
@@ -31,7 +32,6 @@ const DEFAULT_SHALLOW_DISCOVERY_LIMIT = 80;
 const DEFAULT_DEEP_DISCOVERY_LIMIT = 80;
 const HEAD_READ_BYTES = 512 * 1024;
 
-type TranscriptFileStat = { path: string; mtimeMs: number; size: number };
 
 function readPositiveIntEnv(names: string[], fallback: number): number {
   for (const name of names) {
@@ -103,26 +103,6 @@ export async function discoverCursorProcesses(): Promise<DiscoveredProcess[]> {
   return out;
 }
 
-function readFileHead(filePath: string): string {
-  let fd: number | null = null;
-  try {
-    fd = openSync(filePath, "r");
-    const buffer = new Uint8Array(HEAD_READ_BYTES);
-    const bytesRead = readSync(fd, buffer, 0, buffer.length, 0);
-    return Buffer.from(buffer.subarray(0, bytesRead)).toString("utf8");
-  } catch {
-    return "";
-  } finally {
-    if (fd != null) {
-      try {
-        closeSync(fd);
-      } catch {
-        /* ignore */
-      }
-    }
-  }
-}
-
 function parseJsonRecord(line: string): Record<string, unknown> | null {
   try {
     const value = JSON.parse(line) as unknown;
@@ -148,12 +128,12 @@ function cursorWorkspaceNames(record: Record<string, unknown>): string[] {
 }
 
 function firstCursorMonitorRecord(filePath: string): Record<string, unknown> | null {
-  const head = readFileHead(filePath);
-  for (const line of head.split(/\r?\n/)) {
-    const record = parseJsonRecord(line.trim());
-    if (record) return record;
-  }
-  return null;
+  let first: Record<string, unknown> | null = null;
+  visitHeadLines(filePath, HEAD_READ_BYTES, (line) => {
+    first = parseJsonRecord(line.trim());
+    return first !== null;
+  });
+  return first;
 }
 
 function walkRecentMonitorLogs(root: string, scope: TailDiscoveryScope): TranscriptFileStat[] {

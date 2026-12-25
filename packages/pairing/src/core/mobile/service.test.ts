@@ -9,7 +9,7 @@ test("mobile capabilities use the bundled published catalog while offline", asyn
   expect(catalog.catalogVersion).toBe("openscout.runtime-catalog.v1");
   expect(catalog.defaults).toEqual({
     harness: "claude",
-    model: "claude-opus-5-5",
+    model: "claude-opus-5-6",
     reasoningEffort: "medium",
   });
   expect(catalog.harnesses.map((harness) => harness.id)).toContain("codex");

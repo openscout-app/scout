@@ -9,6 +9,8 @@ import { db } from "./internal/db.ts";
 import { conversationIdAliases } from "./internal/conversation-ids.ts";
 import { isOpaqueChannelId } from "@openscout/protocol";
 import {
+  prepareWithIndexHint,
+  sqlEpochSeek,
   sqlJoinClauses,
   sqlPlaceholders,
   sqlTimestampMsExpression,
@@ -61,7 +63,13 @@ export function queryRecentMessages(
     ? [...new Set(opts.conversationIds.flatMap(id => conversationIdAliases(id)))]
     : opts?.conversationId ? conversationIdAliases(opts.conversationId) : [];
   const actorId = opts?.actorId?.trim() || null;
-  const messageCreatedAtExpression = sqlTimestampMsExpression("m.created_at");
+  // With no conversation, agent or message to look up, time is the only way in:
+  // seek and walk the epoch index. A scoped read seeks its scope instead and
+  // sorts only that.
+  const byTime = conversationIds.length === 0 && !actorId && !opts?.messageId
+    ? sqlEpochSeek("messages", "m")
+    : null;
+  const messageCreatedAtExpression = byTime?.ms ?? sqlTimestampMsExpression("m.created_at");
   const pageLimit = clampMessagePageLimit(limit);
   const beforeMessage = resolveBeforeMessage(
     opts?.beforeMessageId,
@@ -80,8 +88,9 @@ export function queryRecentMessages(
     actorId ? AGENT_NEIGHBOURHOOD_PREDICATE : null,
     opts?.messageId ? "m.id = ?" : null,
     opts?.search ? "instr(lower(m.body), lower(?)) > 0" : null,
+    // The leading bound is the range seek; the OR only breaks ties.
     beforeMessage
-      ? `(
+      ? `${messageCreatedAtExpression} <= ? AND (
           ${messageCreatedAtExpression} < ?
           OR (${messageCreatedAtExpression} = ? AND m.id < ?)
         )`
@@ -91,12 +100,10 @@ export function queryRecentMessages(
   // neighbourhood actor, then the page cursor.
   const actorParams = actorId ? [actorId, actorId] : [];
   const beforeParams = beforeMessage
-    ? [beforeMessage.createdAt, beforeMessage.createdAt, beforeMessage.id]
+    ? [beforeMessage.createdAt, beforeMessage.createdAt, beforeMessage.createdAt, beforeMessage.id]
     : [];
 
-  const rows = db()
-    .prepare(
-      `SELECT
+  const sql = `SELECT
          m.id,
          m.conversation_id,
          m.actor_id,
@@ -107,12 +114,12 @@ export function queryRecentMessages(
          m.metadata_json,
          m.reply_to_message_id,
          m.thread_conversation_id
-       FROM messages m
+       FROM messages m${byTime ? ` INDEXED BY ${byTime.index}` : ""}
        JOIN actors ac ON ac.id = m.actor_id
        WHERE ${where}
        ORDER BY ${messageCreatedAtExpression} DESC, m.id DESC
-       LIMIT ?`,
-    )
+       LIMIT ?`;
+  const rows = (byTime ? prepareWithIndexHint(db(), sql, byTime.index) : db().prepare(sql))
     .all(...conversationIds, ...actorParams, ...(opts?.messageId ? [opts.messageId] : []), ...(opts?.search ? [opts.search] : []), ...beforeParams, pageLimit) as Array<{
     id: string;
     conversation_id: string;

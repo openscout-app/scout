@@ -21,23 +21,24 @@ import { createHash } from "node:crypto";
 import { registerVercelBoardDispatcherTool, registerVercelBoardPlanTool } from "../vercel-board-plan.ts";
 import { registerBoardTools } from "./board-tools.ts";
 import * as z from "zod/v4";
-import { readScoutLabelCancelTargets } from "../../lib/core/broker/labels.ts";
-import {
-  moveScoutWorkItem,
-  claimScoutWorkItem,
-  planScoutWorkSwarm,
-  checkpointScoutWorkItem,
-  retryScoutWorkItem,
-  planScoutBoardTasks,
-  readScoutBoardDispatcher,
-  explainScoutBoardDispatch,
-  reviewScoutWorkMove,
-  readScoutWorkLifecycles,
-  readScoutDerivedRecord,
-  writeScoutDerivedRecord,
-  readScoutDerivedPending,
-} from "../../lib/core/broker/board.ts";
+import { deferred, lazyCall } from "../lazy.ts";
 import type { ScoutAskReceipt } from "../../lib/core/broker/ask-types.ts";
+
+const board = deferred(() => import("../../lib/core/broker/board.ts"));
+const moveScoutWorkItem = lazyCall(board, "moveScoutWorkItem");
+const claimScoutWorkItem = lazyCall(board, "claimScoutWorkItem");
+const planScoutWorkSwarm = lazyCall(board, "planScoutWorkSwarm");
+const checkpointScoutWorkItem = lazyCall(board, "checkpointScoutWorkItem");
+const retryScoutWorkItem = lazyCall(board, "retryScoutWorkItem");
+const planScoutBoardTasks = lazyCall(board, "planScoutBoardTasks");
+const readScoutBoardDispatcher = lazyCall(board, "readScoutBoardDispatcher");
+const explainScoutBoardDispatch = lazyCall(board, "explainScoutBoardDispatch");
+const reviewScoutWorkMove = lazyCall(board, "reviewScoutWorkMove");
+const readScoutWorkLifecycles = lazyCall(board, "readScoutWorkLifecycles");
+const readScoutDerivedRecord = lazyCall(board, "readScoutDerivedRecord");
+const writeScoutDerivedRecord = lazyCall(board, "writeScoutDerivedRecord");
+const readScoutDerivedPending = lazyCall(board, "readScoutDerivedPending");
+const readScoutLabelCancelTargets = lazyCall(() => import("../../lib/core/broker/labels.ts"), "readScoutLabelCancelTargets");
 
 export function registerWorkAndLabelTools(ctx: McpServerContext): void {
   ctx.registerTool(

@@ -1354,7 +1354,7 @@ describe("BrokerDeliveryAcceptanceService", () => {
       profile: "opus",
       execution: {
         harness: "claude",
-        model: "claude-opus-5-5",
+        model: "claude-opus-5-6",
         reasoningEffort: "high",
         session: "new",
       },
@@ -1364,7 +1364,7 @@ describe("BrokerDeliveryAcceptanceService", () => {
     }]);
     expect(harness.acceptedInvocations[0]?.execution).toEqual({
       harness: "claude",
-      model: "claude-opus-5-5",
+      model: "claude-opus-5-6",
       reasoningEffort: "high",
       session: "existing",
       targetSessionId: "session-cardless",
@@ -1373,7 +1373,7 @@ describe("BrokerDeliveryAcceptanceService", () => {
       schemaVersion: "openscout.execution-resolution.v1",
       // A profile chose these values; the ask requested none, so there is no drift to compute.
       harness: expect.objectContaining({ resolved: "claude", source: "profile", drift: "not_requested" }),
-      model: expect.objectContaining({ resolved: "claude-opus-5-5", source: "profile", drift: "not_requested" }),
+      model: expect.objectContaining({ resolved: "claude-opus-5-6", source: "profile", drift: "not_requested" }),
       reasoningEffort: expect.objectContaining({ resolved: "high", source: "profile", drift: "not_requested" }),
     }));
   });

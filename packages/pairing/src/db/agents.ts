@@ -19,6 +19,7 @@ import {
 import { resolveTerminalSurface } from "../core/terminal-surfaces.ts";
 import {
   LATEST_AGENT_ENDPOINT_JOIN,
+  latestAgentEndpointIdSql,
   activeAgentMetadataPredicate,
   queryAgentFlightPhases,
   sqlTimestampMsCoalesceExpression,
@@ -28,6 +29,12 @@ import {
 } from "./internal/sql-helpers.ts";
 import type { WebAgent } from "../shared/api/web.ts";
 
+export const DIRECT_CONVERSATIONS_BY_NATURAL_KEY_SQL = `SELECT id, json_extract(metadata_json, '$.naturalKey') AS natural_key
+     FROM conversations
+     WHERE kind = 'direct'
+       AND json_extract(metadata_json, '$.naturalKey') IN (SELECT value FROM json_each(?))
+     ORDER BY created_at ASC`;
+
 function existingDirectConversationIdsForAgents(agentIds: string[]): Map<string, string> {
   const agentIdByNaturalKey = new Map(
     agentIds.map((agentId) => [directChannelNaturalKey(["operator", agentId]), agentId]),
@@ -35,15 +42,12 @@ function existingDirectConversationIdsForAgents(agentIds: string[]): Map<string,
   const conversationIdByAgentId = new Map<string, string>();
   if (agentIdByNaturalKey.size === 0) return conversationIdByAgentId;
 
-  // Agent lists contain hundreds of rows on long-lived pilots. Reading direct
-  // conversations once avoids the former N+1 path (one prepared SQLite query
-  // per agent) while preserving the oldest-canonical-conversation rule.
-  const rows = db().prepare(
-    `SELECT id, json_extract(metadata_json, '$.naturalKey') AS natural_key
-     FROM conversations
-     WHERE kind = 'direct'
-     ORDER BY created_at ASC`,
-  ).all() as Array<{ id: string; natural_key: string | null }>;
+  // One query for the whole page, bounded to the requested agents' natural
+  // keys, oldest first so the canonical (oldest) conversation wins. It seeks
+  // idx_conversations_direct_natural_key instead of reading every direct
+  // conversation.
+  const rows = db().prepare(DIRECT_CONVERSATIONS_BY_NATURAL_KEY_SQL)
+    .all(JSON.stringify([...agentIdByNaturalKey.keys()])) as Array<{ id: string; natural_key: string | null }>;
   for (const row of rows) {
     if (!row.natural_key) continue;
     const agentId = agentIdByNaturalKey.get(row.natural_key);
@@ -124,55 +128,38 @@ LEFT JOIN actors oa ON oa.id = a.owner_id
 ${LATEST_AGENT_ENDPOINT_JOIN}`;
 
 /**
- * The bounded roster starts with endpoint-backed agents because every valid
- * endpoint timestamp sorts ahead of the no-endpoint fallback. The matching
- * expression index lets SQLite stop after the requested page instead of
- * evaluating the latest-endpoint subquery for every historical agent.
+ * Live agents ordered by their latest endpoint time, newest first. The roster
+ * starts from agents, not endpoints: most registrations are retired or stale,
+ * and `idx_agents_active_fleet` holds only the live ones, so each live agent
+ * costs one covering MAX seek on `idx_agent_endpoints_agent_updated_at`. The
+ * former statement walked every endpoint through a CASE-expression index and
+ * sorted each agent's endpoints in a correlated subquery, once per endpoint.
  *
- * Exported only so the query-plan regression test can explain the exact SQL
- * used in production.
+ * MAX of the normalized time is the latest endpoint's time, so legacy-second
+ * endpoints still order with millisecond ones. Agents whose latest endpoint is
+ * not positive, or who have none, come from the fallback query below.
+ *
+ * Exported so the query-plan regression test explains the production SQL.
  */
-const RECENT_ENDPOINT_AGENT_IDS_WITHOUT_INDEX_SQL = (() => {
-  const endpointUpdatedAtExpression = sqlTimestampMsExpression("ep.updated_at");
-  const latestEndpointUpdatedAtExpression = sqlTimestampMsCoalesceExpression("ep2.updated_at");
-  return `SELECT a.id
-    FROM agent_endpoints ep
-    JOIN agents a ON a.id = ep.agent_id
-    JOIN actors ac ON ac.id = a.id
-    WHERE ep.id = (
-      SELECT ep2.id
+export const RECENT_ENDPOINT_AGENT_IDS_SQL = `WITH latest AS MATERIALIZED (
+    SELECT a.id, (
+      SELECT MAX(${sqlTimestampMsExpression("ep2.updated_at")})
       FROM agent_endpoints ep2
       WHERE ep2.agent_id = a.id
-      ORDER BY ${latestEndpointUpdatedAtExpression} DESC
-      LIMIT 1
-    )
-      AND ${endpointUpdatedAtExpression} > 0
-      AND ${activeAgentMetadataPredicate("a")}
-    ORDER BY ${endpointUpdatedAtExpression} DESC, ac.display_name ASC
-    LIMIT ?`;
-})();
-
-export const RECENT_ENDPOINT_AGENT_IDS_SQL = RECENT_ENDPOINT_AGENT_IDS_WITHOUT_INDEX_SQL.replace(
-  "FROM agent_endpoints ep",
-  "FROM agent_endpoints ep INDEXED BY idx_agent_endpoints_roster_recency",
-);
+    ) AS ts
+    FROM agents a
+    WHERE ${activeAgentMetadataPredicate("a")}
+  )
+  SELECT latest.id
+  FROM latest
+  JOIN actors ac ON ac.id = latest.id
+  WHERE latest.ts > 0
+  ORDER BY latest.ts DESC, ac.display_name ASC
+  LIMIT ?`;
 
 function queryAgentIdsForBoundedRoster(limit: number): string[] {
   const database = db();
-  let recentIds: Array<{ id: string }>;
-  try {
-    recentIds = database.prepare(RECENT_ENDPOINT_AGENT_IDS_SQL).all(limit) as Array<{ id: string }>;
-  } catch (error) {
-    // The web listener can become available while a lazily warmed broker is
-    // still applying this additive index. Stay correct during that brief
-    // mixed-version window; the next request takes the indexed path.
-    if (!(error instanceof Error) || !error.message.includes("idx_agent_endpoints_roster_recency")) {
-      throw error;
-    }
-    recentIds = database
-      .prepare(RECENT_ENDPOINT_AGENT_IDS_WITHOUT_INDEX_SQL)
-      .all(limit) as Array<{ id: string }>;
-  }
+  const recentIds = database.prepare(RECENT_ENDPOINT_AGENT_IDS_SQL).all(limit) as Array<{ id: string }>;
   if (recentIds.length >= limit) {
     return recentIds.map((row) => row.id);
   }
@@ -212,28 +199,47 @@ function queryAgentRowsByIds(agentIds: string[]): AgentQueryRow[] {
 
 /**
  * Latest endpoint session id → agent id, for joining pairing-session
- * attention items (which only know their session) to fleet agents.
+ * attention items (which only know their session) to fleet agents. Bounded to
+ * the requested session ids: only endpoints that claim one of them are read,
+ * then each is kept only if it is its live agent's latest endpoint.
  *
  * Session ids are not unique across agents (a re-registered agent can leave a
  * stale row claiming the same session), so rows are ordered oldest-first and
  * the most recently updated endpoint wins the map slot.
  */
-export function queryAgentIdsByEndpointSessionId(): Map<string, string> {
-  const endpointUpdatedAtExpression = sqlTimestampMsExpression("ep.updated_at");
-  const rows = db()
-    .prepare(
-      `SELECT a.id, ep.session_id
-       FROM agents a
-       ${LATEST_AGENT_ENDPOINT_JOIN}
-       WHERE ep.session_id IS NOT NULL
-         AND ${activeAgentMetadataPredicate("a")}
-       ORDER BY COALESCE(${endpointUpdatedAtExpression}, 0) ASC`,
-    )
-    .all() as Array<{ id: string; session_id: string }>;
+export const AGENT_IDS_BY_ENDPOINT_SESSION_ID_SQL = (() => {
+  // Each requested id seeks idx_agent_endpoints_session_updated, then its
+  // agent by primary key; CROSS JOIN keeps that order, so the live-agent
+  // index never drives the walk. The ids are trimmed before binding; the
+  // column is compared raw so the seek can use the index. Where several
+  // agents' latest endpoints share a session, the caller keeps the newest:
+  // the rows are bounded by the request, so that pick needs no sort.
+  return `SELECT a.id, ep.session_id, ${sqlTimestampMsCoalesceExpression("ep.updated_at")} AS updated_at_ms
+     FROM json_each(?) requested
+     CROSS JOIN agent_endpoints ep ON ep.session_id = requested.value
+     CROSS JOIN agents a ON a.id = ep.agent_id
+     WHERE ${activeAgentMetadataPredicate("a")}
+       AND ep.session_id IS NOT NULL
+       AND ep.id = (
+         ${latestAgentEndpointIdSql("a.id")}
+       )`;
+})();
+
+export function queryAgentIdsByEndpointSessionId(sessionIds: Iterable<string>): Map<string, string> {
   const map = new Map<string, string>();
+  const requested = [...new Set([...sessionIds].map((sessionId) => sessionId.trim()).filter(Boolean))];
+  if (requested.length === 0) return map;
+  const rows = db()
+    .prepare(AGENT_IDS_BY_ENDPOINT_SESSION_ID_SQL)
+    .all(JSON.stringify(requested)) as Array<{ id: string; session_id: string; updated_at_ms: number }>;
+  const newest = new Map<string, number>();
   for (const row of rows) {
     const sessionId = row.session_id.trim();
-    if (sessionId) {
+    if (!sessionId) continue;
+    const seen = newest.get(sessionId);
+    // The former ORDER BY ... ASC let the last (newest) row win, ties included.
+    if (seen === undefined || row.updated_at_ms >= seen) {
+      newest.set(sessionId, row.updated_at_ms);
       map.set(sessionId, row.id);
     }
   }

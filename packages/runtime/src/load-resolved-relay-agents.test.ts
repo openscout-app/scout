@@ -333,6 +333,12 @@ describe("loadResolvedRelayAgents (dev-like fixtures)", () => {
 
     const row = setup.projectInventory[0];
     expect(row.relativePath).toBe("api-service");
+
+    const withoutInventory = await loadResolvedRelayAgents({ includeProjectInventory: false });
+    expect(withoutInventory.projectInventory).toEqual([]);
+    expect(withoutInventory.discoveredAgents.map(({ startedAt: _, ...agent }) => agent))
+      .toEqual(setup.discoveredAgents.map(({ startedAt: _, ...agent }) => agent));
+
     expect(row.definitionId).toBe("api-service");
     expect(row.displayName).toBe("API Service Agent");
     expect(row.source).toBe("manifest");

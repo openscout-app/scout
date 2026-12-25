@@ -1,14 +1,15 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 
+import { applySpineReaderPragmas, SPINE_DECISION_TIME_SQL, SPINE_FLIGHT_TIME_SQL } from "./spine/schema.js";
 import { openRuntimeSqliteDatabase, type ControlPlaneSqliteDatabase } from "./sqlite-adapter.js";
 import { resolveOpenScoutSupportPaths } from "./support-paths.js";
 
 /**
  * Text search over Scout records where they already live.
  *
- * This reads the runtime's own store on a read-only connection. It builds no
- * index and copies nothing: every hit is a pointer back to the record.
+ * This reads the runtime's own store on a read-only connection. It keeps no
+ * text index and copies nothing: every hit is a pointer back to the record.
  */
 export type ScoutRecordSearchKind = "ask" | "reply" | "message" | "decision" | "flight" | "show";
 
@@ -49,6 +50,9 @@ export type ScoutRecordSearchResult = {
 
 export const SCOUT_RECORD_SEARCH_MAX_LIMIT = 200;
 const SNIPPET_LENGTH = 200;
+const MAX_PAGE_ROWS = 2_000;
+/** SQLite refuses a LIKE pattern over 50,000 bytes. A prefix still finds every match. */
+const MAX_PREFILTER_LENGTH = 200;
 
 type TableSpec = {
   table: string;
@@ -90,8 +94,8 @@ function pointers(data: Record<string, unknown>) {
 const TABLES: readonly TableSpec[] = [
   {
     table: "message",
-    columns: "id, conversation_id, actor_id, body, reply_to_message_id, created_at AS at, data_json",
-    haystack: "coalesce(body, '') || ' ' || data_json",
+    columns: "id, conversation_id, actor_id, reply_to_message_id, created_at AS at, data_json",
+    haystack: "data_json",
     at: "created_at",
     kinds: ["message", "reply"],
     toHit: (row, data) => ({
@@ -101,7 +105,7 @@ const TABLES: readonly TableSpec[] = [
       actor: text(row.actor_id) ?? null,
       conversationId: text(row.conversation_id),
       ...pointers(data),
-      text: [row.body],
+      text: [data.body],
     }),
   },
   {
@@ -123,9 +127,9 @@ const TABLES: readonly TableSpec[] = [
   },
   {
     table: "flight",
-    columns: "id, invocation_id, target_actor_id, coalesce(completed_at, updated_at) AS at, data_json",
+    columns: `id, invocation_id, target_actor_id, ${SPINE_FLIGHT_TIME_SQL} AS at, data_json`,
     haystack: "data_json",
-    at: "coalesce(completed_at, updated_at)",
+    at: SPINE_FLIGHT_TIME_SQL,
     kinds: ["flight"],
     toHit: (row, data) => ({
       kind: "flight",
@@ -141,9 +145,9 @@ const TABLES: readonly TableSpec[] = [
   },
   {
     table: "decision",
-    columns: "id, conversation_id, flight_id, coalesce(decided_by, actor_id) AS actor, coalesce(decided_at, created_at) AS at, data_json",
+    columns: `id, conversation_id, flight_id, coalesce(decided_by, actor_id) AS actor, ${SPINE_DECISION_TIME_SQL} AS at, data_json`,
     haystack: "data_json",
-    at: "coalesce(decided_at, created_at)",
+    at: SPINE_DECISION_TIME_SQL,
     kinds: ["decision"],
     toHit: (row, data) => ({
       kind: "decision",
@@ -209,6 +213,28 @@ function matchSnippet(values: readonly string[], terms: readonly string[]): stri
   return snippetAround(best, terms);
 }
 
+/**
+ * False when every place `term` occurs in this stored JSON is inside a key.
+ * Keys are not searched, so such a row needs no parse. The next unescaped quote
+ * after an occurrence ends its string, and only a key is followed by a colon.
+ */
+function occursOutsideKeys(json: string, term: string): boolean {
+  let at = json.indexOf(term);
+  while (at >= 0) {
+    let end = json.indexOf('"', at + term.length);
+    while (end >= 0 && isEscaped(json, end)) end = json.indexOf('"', end + 1);
+    if (end < 0 || json[end + 1] !== ":") return true;
+    at = json.indexOf(term, end);
+  }
+  return false;
+}
+
+function isEscaped(json: string, index: number): boolean {
+  let slashes = 0;
+  while (json[index - 1 - slashes] === "\\") slashes += 1;
+  return slashes % 2 === 1;
+}
+
 function parseData(raw: unknown): Record<string, unknown> {
   if (typeof raw !== "string") return {};
   try {
@@ -233,28 +259,33 @@ function searchTable(
   spec: TableSpec,
   terms: readonly string[],
   kinds: ReadonlySet<ScoutRecordSearchKind>,
-  sinceMs: number | undefined,
+  sinceMs: number,
   limit: number,
 ): ScoutRecordSearchHit[] {
-  // SQLite lower() only folds ASCII; a quoted term can also be escaped in
-  // data_json. Use a bounded prefilter and verify every term on decoded values.
-  const candidates = terms.filter(term => /^[\x21-\x7e]+$/.test(term) && !/["\\]/.test(term)).slice(0, 16);
-  const where = candidates.map(() => `instr(lower(${spec.haystack}), ?) > 0`);
-  const params: Array<string | number> = [...candidates];
-  if (sinceMs !== undefined) {
-    where.push(`${spec.at} >= ?`);
-    params.push(sinceMs);
-  }
+  // LIKE folds ASCII case only, and a quoted term can be escaped in data_json.
+  // Use a bounded prefilter and verify every term on decoded values.
+  const candidates = terms.filter(term => /^[\x21-\x7e]+$/.test(term) && !/["\\]/.test(term)).slice(0, 16)
+    .map((term) => term.slice(0, MAX_PREFILTER_LENGTH));
+  const patterns = candidates.map((term) => `%${term.replace(/[%_]/g, "\\$&")}%`);
+  // The time bounds let SQLite seek: it does not seek a row value on an
+  // expression index. They also give the first page the shape of the others.
+  const statement = db.query<Record<string, unknown>>(
+    `SELECT ${spec.columns} FROM ${spec.table}
+     WHERE ${spec.at} >= ? AND ${spec.at} <= ? AND (${spec.at}, id) < (?, ?)
+     ${patterns.map(() => `AND ${spec.haystack} LIKE ? ESCAPE '\\'`).join(" ")}
+     ORDER BY ${spec.at} DESC, id DESC LIMIT ?`,
+  );
   const hits: ScoutRecordSearchHit[] = [];
-  const pageSize = Math.max(limit * 2, 50);
+  let pageSize = Math.max(limit * 2, 50);
+  let after: [at: number, id: string] = [Number.MAX_SAFE_INTEGER, ""];
   // Page newest first until this table has `limit` verified hits or runs out.
-  for (let offset = 0; hits.length < limit; offset += pageSize) {
-    const rows = db
-      .query<Record<string, unknown>>(
-        `SELECT ${spec.columns} FROM ${spec.table} WHERE ${where.join(" AND ") || "1"} ORDER BY ${spec.at} DESC, id DESC LIMIT ? OFFSET ?`,
-      )
-      .all(...params, pageSize, offset);
+  // Each page seeks past the last row, so the pages together read the table once.
+  while (hits.length < limit) {
+    const rows = statement.all(sinceMs, after[0], ...after, ...patterns, pageSize);
     for (const row of rows) {
+      const json = typeof row.data_json === "string" ? row.data_json.toLowerCase() : "";
+      const title = text(row.title)?.toLowerCase() ?? "";
+      if (!candidates.every((term) => title.includes(term) || occursOutsideKeys(json, term))) continue;
       const data = parseData(row.data_json);
       const { text: preferred = [], ...hit } = spec.toHit(row, data);
       if (!kinds.has(hit.kind)) continue;
@@ -265,6 +296,9 @@ function searchTable(
       if (hits.length >= limit) break;
     }
     if (rows.length < pageSize) break;
+    const last = rows[rows.length - 1]!;
+    after = [Number(last.at), String(last.id)];
+    pageSize = Math.min(pageSize * 2, MAX_PAGE_ROWS);
   }
   return hits;
 }
@@ -284,15 +318,19 @@ export function searchScoutRecords(q: string, options: ScoutRecordSearchOptions 
   const kinds = new Set(options.kinds?.length ? options.kinds : SCOUT_RECORD_SEARCH_KINDS);
   const db = openRuntimeSqliteDatabase(storePath, { readonly: true });
   try {
-    const hits: ScoutRecordSearchHit[] = [];
+    applySpineReaderPragmas(db);
+    const present = new Set(db.query<{ name: string }>("SELECT name FROM sqlite_master WHERE type = 'table'").all().map(({ name }) => name));
+    let hits: ScoutRecordSearchHit[] = [];
+    let sinceMs = options.sinceMs ?? Number.MIN_SAFE_INTEGER;
     for (const spec of TABLES) {
-      if (!spec.kinds.some((kind) => kinds.has(kind))) continue;
-      const present = db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(spec.table);
-      if (!present) continue;
-      hits.push(...searchTable(db, spec, terms, kinds, options.sinceMs, limit));
+      if (!present.has(spec.table) || !spec.kinds.some((kind) => kinds.has(kind))) continue;
+      hits = [...hits, ...searchTable(db, spec, terms, kinds, sinceMs, limit)]
+        .sort((a, b) => b.at - a.at || (a.id < b.id ? 1 : a.id > b.id ? -1 : 0))
+        .slice(0, limit);
+      // A full page needs nothing older than its last hit from the other tables.
+      if (hits.length === limit) sinceMs = Math.max(sinceMs, hits[limit - 1]!.at);
     }
-    hits.sort((a, b) => b.at - a.at || (a.id < b.id ? 1 : a.id > b.id ? -1 : 0));
-    const page = hits.slice(0, limit).map((hit) => {
+    const page = hits.map((hit) => {
       const compact = { ...hit };
       for (const key of Object.keys(compact) as Array<keyof ScoutRecordSearchHit>) {
         if (compact[key] === undefined) delete compact[key];

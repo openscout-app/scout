@@ -55,6 +55,12 @@
       "import": "./dist/facades/storage.js",
       "default": "./dist/facades/storage.js"
     },
+    "./sql-gate": {
+      "bun": "./src/sql-gate.ts",
+      "types": "./dist/sql-gate.d.ts",
+      "import": "./dist/sql-gate.js",
+      "default": "./dist/sql-gate.js"
+    },
     "./extensions": {
       "bun": "./src/facades/extensions.ts",
       "types": "./dist/facades/extensions.d.ts",
@@ -740,6 +746,18 @@
       "import": "./dist/continuation.js",
       "default": "./dist/continuation.js"
     },
+    "./browser-use": {
+      "bun": "./src/browser-use/index.ts",
+      "types": "./dist/browser-use/index.d.ts",
+      "import": "./dist/browser-use/index.js",
+      "default": "./dist/browser-use/index.js"
+    },
+    "./computer-use": {
+      "bun": "./src/computer-use/index.ts",
+      "types": "./dist/computer-use/index.d.ts",
+      "import": "./dist/computer-use/index.js",
+      "default": "./dist/computer-use/index.js"
+    },
     "./computer-use/window-manager": {
       "bun": "./src/computer-use/window-manager.ts",
       "types": "./dist/computer-use/window-manager.d.ts",
@@ -766,6 +784,40 @@
     }
   },
   "types": "./dist/index.d.ts",
+  "sideEffects": [
+    "./src/bun-bootstrap.ts",
+    "./dist/bun-bootstrap.js",
+    "./src/instance-bootstrap.ts",
+    "./dist/instance-bootstrap.js",
+    "./src/instance-checkout-bootstrap.ts",
+    "./dist/instance-checkout-bootstrap.js",
+    "./src/inherited-descriptors.ts",
+    "./dist/inherited-descriptors.js",
+    "./src/x509.ts",
+    "./dist/x509.js",
+    "./src/broker-process-manager.ts",
+    "./dist/broker-process-manager.js",
+    "./src/broker-daemon.ts",
+    "./dist/broker-daemon.js",
+    "./src/base-daemon.ts",
+    "./dist/base-daemon.js",
+    "./src/mesh-discover.ts",
+    "./dist/mesh-discover.js",
+    "./src/room-listening-daemon.ts",
+    "./dist/room-listening-daemon.js",
+    "./src/system-probes/net-listeners.ts",
+    "./dist/system-probes/net-listeners.js",
+    "./src/knowledge-index-child.ts",
+    "./dist/knowledge-index-child.js",
+    "./src/broker-health-responder-worker-entry.ts",
+    "./dist/broker-health-responder-worker-entry.js",
+    "./src/sqlite-wal-checkpointer-worker-entry.ts",
+    "./dist/sqlite-wal-checkpointer-worker-entry.js",
+    "./src/task-callback-sandbox-worker-entry.ts",
+    "./dist/task-callback-sandbox-worker-entry.js",
+    "./src/otlp/entry.ts",
+    "./dist/otlp/entry.js"
+  ],
   "files": [
     "bin",
     "dist",
@@ -788,6 +840,7 @@
     "discover": "node ./bin/openscout-runtime.mjs discover",
     "db:generate": "bunx drizzle-kit generate --config drizzle.config.ts",
     "db:migrate": "bun ./src/drizzle-migrate.ts",
+    "db:index-ddl": "bun ./scripts/generate-control-plane-index-ddl.ts",
     "check": "bun ../../scripts/typecheck.mjs",
     "test": "bun test --parallel=4 ./src --path-ignore-patterns='**/*live.test.ts' && bun run test:mesh-facade:node",
     "test:mesh-facade:node": "bun run --cwd ../protocol build && bun run build && node --test scripts/mesh-facade-import.test.mjs",

@@ -1,7 +1,12 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import * as z from "zod/v4";
 import { BROWSER_ADAPTER_IDS, type BrowserReceipt } from "@openscout/protocol";
-import { createDefaultBrowserRouter, type BrowserRouter } from "@openscout/runtime";
+import { deferred, lazyClient, type LazyClient } from "../lazy.ts";
+
+const browserUse = deferred(() => import("@openscout/runtime/browser-use"));
+
+type BrowserRouter = InstanceType<Awaited<ReturnType<typeof browserUse>>["BrowserRouter"]>;
+type BrowserToolRouter = Pick<BrowserRouter, "health" | "execute" | "currentLease">;
 
 const adapterSchema = z.enum(BROWSER_ADAPTER_IDS).optional();
 const modeSchema = z.enum(["companion", "managed", "regular", "remote"]).optional();
@@ -33,7 +38,7 @@ function formatReceipt(receipt: BrowserReceipt) {
  */
 export function registerBrowserTools(
   server: McpServer,
-  router: BrowserRouter = createDefaultBrowserRouter(),
+  router: BrowserToolRouter | LazyClient<BrowserToolRouter> = lazyClient<BrowserToolRouter>(async () => (await browserUse()).createDefaultBrowserRouter()),
   defaultDriverId = "scout-mcp",
 ): void {
   server.registerTool(
@@ -44,7 +49,7 @@ export function registerBrowserTools(
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
     },
     async () => {
-      const [adapters, lease] = [await router.health(), router.currentLease()];
+      const [adapters, lease] = [await router.health(), await router.currentLease()];
       return {
         content: [{ type: "text" as const, text: JSON.stringify({ adapters, lease }, null, 2) }],
       };

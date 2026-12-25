@@ -2,10 +2,16 @@ import { existsSync, readFileSync, statSync } from "node:fs";
 import { basename, dirname, relative, resolve } from "node:path";
 import ts from "typescript";
 
+const COMMAND_DISPATCH = [/^chunk-main-/, /^chunk-main-dispatch-/];
+
 export const DEFAULT_CLOSURE_BUDGETS = [
   { id: "main-entry", entry: "main.mjs", maxBytes: 32 * 1024 },
-  { id: "cli-main", entry: "main.mjs", dynamicMatch: /^chunk-main-/, maxBytes: 450 * 1024 },
-  { id: "cli-main-dispatch", entry: "main.mjs", dynamicChain: [/^chunk-main-/, /^chunk-main-dispatch-/], maxBytes: 480 * 1024 },
+  { id: "cli-main", entry: "main.mjs", dynamicMatch: /^chunk-main-/, maxBytes: 170 * 1024 },
+  { id: "cli-main-dispatch", entry: "main.mjs", dynamicChain: COMMAND_DISPATCH, maxBytes: 210 * 1024 },
+  { id: "who-read", entry: "main.mjs", dynamicChain: [...COMMAND_DISPATCH, /^chunk-who-/, /^chunk-directory-/], maxBytes: 490 * 1024 },
+  { id: "hosts-read", entry: "main.mjs", dynamicChain: [...COMMAND_DISPATCH, /^chunk-hosts-/, /^chunk-overview-/], maxBytes: 420 * 1024 },
+  { id: "mcp-bridge", entry: "main.mjs", dynamicChain: [...COMMAND_DISPATCH, /^chunk-mcp-/, /^chunk-launch-/, /^chunk-stdio-http-bridge-/], maxBytes: 150 * 1024 },
+  { id: "mcp-server", entry: "main.mjs", dynamicChain: [...COMMAND_DISPATCH, /^chunk-mcp-/, /^chunk-launch-/, /^chunk-scout-mcp-/], maxBytes: 1400 * 1024 },
   { id: "statusline-entry", entry: "statusline.mjs", maxBytes: 45 * 1024 },
   { id: "statusline-total", entry: "statusline.mjs", includeDynamicMatch: /^chunk-statusline-/, maxBytes: 95 * 1024 },
   { id: "chat-entry", entry: "chat.mjs", maxBytes: 60 * 1024 },

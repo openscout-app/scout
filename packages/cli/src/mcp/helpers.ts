@@ -10,7 +10,7 @@ import {
   sendRoutingAdviceSchema,
   type ScoutMcpSessionScope,
 } from "./schemas.ts";
-import { type ScoutMcpStartSuggestion, renderUnroutedTargetSummary, metadataStringValue } from "./agent-directory.ts";
+import { type ScoutMcpStartSuggestion, renderUnroutedTargetSummary, metadataStringValue } from "./target-text.ts";
 import { claimedSessionId, directoryAgentSenderId, isOperatorSenderId } from "../lib/core/broker/sender.js";
 import { classifyAskReceiptErrorOrigin, formatTargetHarnessError } from "../lib/core/broker/broker-capability.ts";
 import { setTimeout as delay } from "node:timers/promises";

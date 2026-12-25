@@ -1,3 +1,16 @@
+import {
+  runAuxPayloadStep,
+  threadFlightSummary,
+  type AuxPayloadCursors,
+  type AuxPayloadStep,
+  type AuxPayloadStepOptions,
+} from "./aux-payload-compaction.js";
+import {
+  runAuxRegistryStep,
+  type AuxRegistryCursors,
+  type AuxRegistryStep,
+  type AuxRegistryStepOptions,
+} from "./aux-registry-retention.js";
 import type { SpineReaderPool } from "./spine/reader.js";
 import { decodeWorkEvent, decodeWorkRead, readWorkRow } from "./spine/work-codec.js";
 import { projectFlightRecord } from "@openscout/protocol";
@@ -16,6 +29,7 @@ import {
   stripBonjourCollisionSuffix,
 } from "./bonjour-hostname.js";
 
+import { withWriteTimestampsMs, writeTimestampMs } from "./write-timestamp.js";
 import {
   readChatMessageCorrection,
   EPOCH_MILLISECONDS_FLOOR,
@@ -94,12 +108,14 @@ import {
 import { openControlPlaneDrizzle } from "./drizzle-client.js";
 import {
   openControlPlaneSqliteDatabase,
+  optimizeSqliteStatistics,
   type ControlPlaneSqliteBinding,
   type ControlPlaneSqliteDatabase,
   type ControlPlaneSqliteTransactionalDatabase,
 } from "./sqlite-adapter.js";
 import {
   configureControlPlaneDatabase,
+  INVOCATION_DISPATCH_JOBS_SQLITE_SCHEMA,
   migrateControlPlaneDatabaseSchema,
 } from "./control-plane-migrations.js";
 import { Conversations, type ConversationsApi } from "./conversations/api.js";
@@ -194,7 +210,8 @@ function jsonCanonical<T>(value: T | null | undefined): T | undefined {
 /**
  * Cross-record inputs the write path had when it normalized a record, so the
  * expected (in-memory) side of a persisted-parity comparison can apply the
- * same normalization. Stored rows already embody write-path normalization —
+ * same normalization. Timestamps go through `writeTimestampMs` on both
+ * sides, as every store write does. Stored rows already embody write-path normalization —
  * callers pass context only for the expected side.
  */
 export interface CanonicalRecordContext {
@@ -242,7 +259,7 @@ export function canonicalRecord<T>(
         timeoutMs: r.timeoutMs ?? undefined,
         labels: jsonCanonical(r.labels),
         metadata: jsonCanonical(r.metadata),
-        createdAt: r.createdAt,
+        createdAt: writeTimestampMs(r.createdAt),
       } as T;
     case "flight": {
       // recordFlight rewrites a divergent requester/target to the parent
@@ -262,8 +279,8 @@ export function canonicalRecord<T>(
         error: r.error ?? undefined,
         labels: jsonCanonical(r.labels),
         metadata: jsonCanonical(r.metadata),
-        startedAt: r.startedAt ?? undefined,
-        completedAt: r.completedAt ?? undefined,
+        startedAt: writeTimestampMs(r.startedAt) ?? undefined,
+        completedAt: writeTimestampMs(r.completedAt) ?? undefined,
       } as T;
     }
     case "delivery":
@@ -280,7 +297,7 @@ export function canonicalRecord<T>(
         status: r.status,
         bindingId: r.bindingId ?? undefined,
         leaseOwner: r.leaseOwner ?? undefined,
-        leaseExpiresAt: r.leaseExpiresAt ?? undefined,
+        leaseExpiresAt: writeTimestampMs(r.leaseExpiresAt) ?? undefined,
         metadata: jsonCanonical(r.metadata),
       } as T;
     case "deliveryAttempt":
@@ -291,7 +308,7 @@ export function canonicalRecord<T>(
         status: r.status,
         error: r.error ?? undefined,
         externalRef: r.externalRef ?? undefined,
-        createdAt: r.createdAt,
+        createdAt: writeTimestampMs(r.createdAt),
         metadata: jsonCanonical(r.metadata),
       } as T;
     case "collaborationEvent":
@@ -303,7 +320,7 @@ export function canonicalRecord<T>(
         actorId: r.actorId,
         summary: r.summary ?? undefined,
         metadata: jsonCanonical(r.metadata),
-        at: r.at,
+        at: writeTimestampMs(r.at),
       } as T;
   }
 }
@@ -1593,19 +1610,181 @@ export function buildCollaborationRecord(row: CollaborationRecordRow): Collabora
 
 class ControlEventSerializationError extends Error {}
 
-export const PRUNE_THREAD_EVENTS_SQL = `DELETE FROM thread_events
-       WHERE id IN (
-         SELECT t.id
-         FROM thread_events t INDEXED BY idx_thread_events_ts
-         WHERE t.ts < ?1
-           AND t.seq < (
-             SELECT MAX(t2.seq)
-             FROM thread_events t2
-             WHERE t2.conversation_id = t.conversation_id
-           )
-         ORDER BY t.ts ASC
-         LIMIT ?2
-       )`;
+/**
+ * One retention step walks the covering idx_thread_retention (ts,
+ * conversation_id, seq, id) in index order from a resume cursor, so the
+ * newest row of each conversation, which is always kept, is read once a cycle
+ * instead of on every step. `deletable` is false for that kept row.
+ */
+const PRUNE_THREAD_EVENTS_SCAN = `SELECT t.ts, t.conversation_id, t.seq, t.id,
+         t.seq < (SELECT MAX(t2.seq) FROM thread_events t2 WHERE t2.conversation_id = t.conversation_id) AS deletable
+       FROM thread_events t INDEXED BY idx_thread_retention
+       WHERE t.ts < ?1 %CURSOR%
+       ORDER BY t.ts ASC, t.conversation_id ASC, t.seq ASC
+       LIMIT ?2`;
+export const PRUNE_THREAD_EVENTS_SCAN_SQL = PRUNE_THREAD_EVENTS_SCAN.replace("%CURSOR%", "");
+export const PRUNE_THREAD_EVENTS_RESUME_SQL = PRUNE_THREAD_EVENTS_SCAN
+  .replace("%CURSOR%", "AND (t.ts, t.conversation_id, t.seq) > (?3, ?4, ?5)");
+type ThreadRetentionCursor = { ts: number; conversationId: string; seq: number };
+
+/**
+ * Legacy aux retention. Since Spine became the primary store, the aux
+ * `deliveries`, `invocations`, `runtime_sessions` and
+ * `runtime_session_aliases` tables are no longer written, so their aged rows
+ * are dead weight. Each step walks
+ * one table by rowid from a resume cursor: it reads at most `?2` rowids after
+ * `?1`, then deletes only the eligible rows in that range. A row that is kept
+ * is passed once a cycle, and every statement seeks an index.
+ */
+export const LEGACY_TERMINAL_DELIVERY_STATUSES = ["completed", "failed", "cancelled", "acknowledged"] as const;
+export const LEGACY_TERMINAL_FLIGHT_STATES = ["completed", "failed", "cancelled"] as const;
+const quotedList = (values: readonly string[]) => values.map((value) => `'${value}'`).join(", ");
+const TERMINAL_DELIVERY = quotedList(LEGACY_TERMINAL_DELIVERY_STATUSES);
+const TERMINAL_FLIGHT = quotedList(LEGACY_TERMINAL_FLIGHT_STATES);
+export type LegacyRetentionTable = "deliveries" | "invocations" | "runtime_session_aliases" | "runtime_sessions";
+/** Walk order: a session goes after its aliases, an invocation after its deliveries. */
+export const LEGACY_RETENTION_TABLES: readonly LegacyRetentionTable[] = [
+  "deliveries", "invocations", "runtime_session_aliases", "runtime_sessions",
+];
+/** The last rowid and row count of the next page of up to ?2 rowids after ?1. */
+export function legacyRetentionPageSql(table: LegacyRetentionTable): string {
+  return `SELECT MAX(rid) AS last, COUNT(*) AS n FROM (SELECT rowid AS rid FROM ${table} WHERE rowid > ?1 ORDER BY rowid ASC LIMIT ?2)`;
+}
+/** Attempts of the terminal deliveries in (?1, ?2] created before ?3. */
+export const PRUNE_LEGACY_DELIVERY_ATTEMPTS_SQL = `DELETE FROM delivery_attempts WHERE delivery_id IN (
+  SELECT id FROM deliveries NOT INDEXED WHERE rowid > ?1 AND rowid <= ?2 AND created_at < ?3 AND status IN (${TERMINAL_DELIVERY}))`;
+/**
+ * Terminal deliveries in (?1, ?2] created before ?3. Open deliveries always
+ * stay. NOT INDEXED keeps the planner on the rowid range: the status index
+ * would visit every failed delivery in the table.
+ */
+export const PRUNE_LEGACY_DELIVERIES_SQL = `DELETE FROM deliveries NOT INDEXED
+  WHERE rowid > ?1 AND rowid <= ?2 AND created_at < ?3 AND status IN (${TERMINAL_DELIVERY})`;
+/**
+ * With Spine primary, nothing reads or settles an aux delivery again, so an
+ * aged one still `pending` can never be delivered. It goes too, unless it is
+ * leased or a flight of its invocation is open. The message it named stays.
+ */
+const SUPERSEDED_DELIVERY = `rowid > ?1 AND rowid <= ?2 AND created_at < ?3 AND (status IN (${TERMINAL_DELIVERY})
+    OR (status = 'pending' AND lease_owner IS NULL AND NOT EXISTS (SELECT 1 FROM flights AS f
+      WHERE f.invocation_id = deliveries.invocation_id AND f.state NOT IN (${TERMINAL_FLIGHT}))))`;
+export const PRUNE_SUPERSEDED_DELIVERY_ATTEMPTS_SQL =
+  `DELETE FROM delivery_attempts WHERE delivery_id IN (SELECT id FROM deliveries NOT INDEXED WHERE ${SUPERSEDED_DELIVERY})`;
+export const PRUNE_SUPERSEDED_DELIVERIES_SQL = `DELETE FROM deliveries NOT INDEXED WHERE ${SUPERSEDED_DELIVERY}`;
+/**
+ * Terminal invocations in (?1, ?2] created before ?3. An invocation stays
+ * while any of its flights, deliveries or dispatch jobs is still open, while
+ * its work record is open or unknown, and while a history anchor names it.
+ */
+export const PRUNE_LEGACY_INVOCATIONS_SQL = `DELETE FROM invocations
+  WHERE rowid > ?1 AND rowid <= ?2 AND created_at < ?3 AND state IN (${TERMINAL_FLIGHT})
+    AND NOT EXISTS (SELECT 1 FROM flights AS f WHERE f.invocation_id = invocations.id AND f.state NOT IN (${TERMINAL_FLIGHT}))
+    AND NOT EXISTS (SELECT 1 FROM deliveries AS d WHERE d.invocation_id = invocations.id AND d.status NOT IN (${TERMINAL_DELIVERY}))
+    AND NOT EXISTS (SELECT 1 FROM invocation_dispatch_jobs AS j WHERE j.invocation_id = invocations.id
+      AND j.status NOT IN ('completed', 'failed', 'cancelled', 'abandoned'))
+    AND NOT EXISTS (SELECT 1 FROM broker_history_anchors AS h WHERE h.kind = 'invocation' AND h.id = invocations.id)
+    AND (collaboration_record_id IS NULL OR EXISTS (SELECT 1 FROM collaboration_records AS c
+      WHERE c.id = invocations.collaboration_record_id AND c.state IN ('done', 'cancelled')))`;
+/** Runtime session aliases in (?1, ?2] that expired at or before ?3. */
+export const PRUNE_EXPIRED_SESSION_ALIASES_SQL = `DELETE FROM runtime_session_aliases
+  WHERE rowid > ?1 AND rowid <= ?2 AND expires_at IS NOT NULL AND expires_at <= ?3`;
+/** Runtime sessions in (?1, ?2] that expired at or before ?3 and have no alias left. */
+export const PRUNE_EXPIRED_RUNTIME_SESSIONS_SQL = `DELETE FROM runtime_sessions
+  WHERE rowid > ?1 AND rowid <= ?2 AND expires_at IS NOT NULL AND expires_at <= ?3
+    AND NOT EXISTS (SELECT 1 FROM runtime_session_aliases AS a WHERE a.session_id = runtime_sessions.id)`;
+/**
+ * The same, and with Spine primary also those that never got an expiry and
+ * were last seen at or before ?4. Only the endpoint projection sets an expiry,
+ * and it no longer runs, so these would otherwise stay for good.
+ */
+export const PRUNE_SUPERSEDED_SESSION_ALIASES_SQL = `DELETE FROM runtime_session_aliases
+  WHERE rowid > ?1 AND rowid <= ?2 AND (expires_at <= ?3 OR (expires_at IS NULL AND last_seen_at <= ?4))`;
+export const PRUNE_SUPERSEDED_RUNTIME_SESSIONS_SQL = `DELETE FROM runtime_sessions
+  WHERE rowid > ?1 AND rowid <= ?2 AND (expires_at <= ?3 OR (expires_at IS NULL AND last_seen_at <= ?4))
+    AND NOT EXISTS (SELECT 1 FROM runtime_session_aliases AS a WHERE a.session_id = runtime_sessions.id)`;
+/** Most rowids one legacy retention step reads. */
+export const LEGACY_RETENTION_MAX_BATCH = 2_000;
+/** After a table's walk reaches its end, the next walk waits this long. */
+export const LEGACY_RETENTION_CYCLE_MS = 60 * 60_000;
+export type LegacyRetentionStep = {
+  table: LegacyRetentionTable;
+  /** Rows read in this step; the caller's slice budget. */
+  examined: number;
+  deleted: number;
+  /** True when the walk reached the end of the table. */
+  cycleComplete: boolean;
+};
+
+export type LegacyRetentionStepOptions = {
+  table: LegacyRetentionTable;
+  /** Deliveries and invocations created before this are aged. */
+  cutoff: number;
+  /** Sessions and aliases expire by their own `expires_at`, compared with this. */
+  now?: number;
+  maxRows?: number;
+  /** True when Spine is primary, so rows no writer can settle or expire also age out. */
+  superseded?: boolean;
+};
+export type LegacyRetentionCursors = Map<LegacyRetentionTable, { after: number; restartAt: number }>;
+
+/**
+ * One bounded step of legacy aux retention for `table`. It reads at most
+ * `maxRows` rowids from the table's resume cursor and deletes the eligible
+ * rows among them, in one transaction of a page read and at most two
+ * deletes. When a walk reaches the end of the table, the next one starts
+ * after LEGACY_RETENTION_CYCLE_MS.
+ */
+export function runLegacyRetentionStep(
+  db: ControlPlaneSqliteDatabase,
+  cursors: LegacyRetentionCursors,
+  options: LegacyRetentionStepOptions,
+): LegacyRetentionStep {
+  const { table } = options;
+  const now = options.now ?? currentTimestampMs();
+  const idle: LegacyRetentionStep = { table, examined: 0, deleted: 0, cycleComplete: true };
+  if (!Number.isFinite(options.cutoff) || options.cutoff <= 0) return idle;
+  const cursor = cursors.get(table) ?? { after: 0, restartAt: 0 };
+  if (cursor.after === 0 && now < cursor.restartAt) return idle;
+  const maxRows = Math.max(1, Math.min(LEGACY_RETENTION_MAX_BATCH, Math.floor(options.maxRows ?? 500)));
+  const { superseded = false } = options;
+  const unexpiredCutoff = now - RUNTIME_SESSION_RETENTION_MS;
+  const [statements, ages] = ({
+    deliveries: [superseded
+      ? [PRUNE_SUPERSEDED_DELIVERY_ATTEMPTS_SQL, PRUNE_SUPERSEDED_DELIVERIES_SQL]
+      : [PRUNE_LEGACY_DELIVERY_ATTEMPTS_SQL, PRUNE_LEGACY_DELIVERIES_SQL], [options.cutoff]],
+    invocations: [[PRUNE_LEGACY_INVOCATIONS_SQL], [options.cutoff]],
+    runtime_session_aliases: superseded
+      ? [[PRUNE_SUPERSEDED_SESSION_ALIASES_SQL], [now, unexpiredCutoff]]
+      : [[PRUNE_EXPIRED_SESSION_ALIASES_SQL], [now]],
+    runtime_sessions: superseded
+      ? [[PRUNE_SUPERSEDED_RUNTIME_SESSIONS_SQL], [now, unexpiredCutoff]]
+      : [[PRUNE_EXPIRED_RUNTIME_SESSIONS_SQL], [now]],
+  } satisfies Record<LegacyRetentionTable, [string[], number[]]>)[table];
+  return (db as SQLiteTransactionalDatabase).transaction((): LegacyRetentionStep => {
+    // all(), not get(): the aggregate is one row either way.
+    const [page] = db.query<{ last: number | null; n: number }>(legacyRetentionPageSql(table)).all(cursor.after, maxRows);
+    const examined = page?.n ?? 0;
+    let deleted = 0;
+    if (examined > 0 && page?.last != null) {
+      for (const sql of statements) {
+        const result = db.query(sql).run(cursor.after, page.last, ...ages) as { changes?: number };
+        // The last statement deletes the table's own rows; earlier ones clear their children.
+        if (sql === statements.at(-1)) deleted = Number(result.changes ?? 0);
+      }
+    }
+    const cycleComplete = examined < maxRows || page?.last == null;
+    cursors.set(table, cycleComplete
+      ? { after: 0, restartAt: now + LEGACY_RETENTION_CYCLE_MS }
+      : { after: page!.last!, restartAt: 0 });
+    return { table, examined, deleted, cycleComplete };
+  })();
+}
+
+/** Thread snapshots read one conversation through its indexes, never whole tables. */
+export const THREAD_SNAPSHOT_MESSAGES_SQL = `SELECT * FROM messages
+  WHERE conversation_id = ?1 ORDER BY created_at ASC, rowid ASC`;
+export const THREAD_SNAPSHOT_COLLABORATION_SQL = `SELECT * FROM collaboration_records
+  WHERE conversation_id = ?1 ORDER BY updated_at ASC, id ASC`;
 
 /** Only absence is legacy. An unreadable migration state must fail closed. */
 export function workMigrationPhase(db: ControlPlaneSqliteDatabase): string | null {
@@ -1622,6 +1801,17 @@ export function spineWorkRecord(db: ControlPlaneSqliteDatabase, id: string) {
   return work ? decodeWorkRead(work).record : undefined;
 }
 
+const DISPATCH_JOB_TERMINAL = "status IN ('completed', 'failed', 'cancelled', 'abandoned')";
+/** Aged terminal dispatch jobs, oldest first, on idx_invocation_dispatch_jobs_terminal. */
+/** Live dispatch jobs, oldest first, on the partial idx_invocation_dispatch_jobs_recoverable. */
+export const RECOVERABLE_DISPATCH_JOBS_SQL = `SELECT payload_json FROM invocation_dispatch_jobs
+  WHERE status NOT IN ('completed', 'failed', 'cancelled', 'abandoned')
+  ORDER BY updated_at ASC, id ASC LIMIT ?1`;
+export const PRUNE_DISPATCH_JOBS_SCAN_SQL = `SELECT id, updated_at, payload_json FROM invocation_dispatch_jobs
+  WHERE ${DISPATCH_JOB_TERMINAL} AND updated_at < ?1 ORDER BY updated_at, id LIMIT ?2`;
+export const PRUNE_DISPATCH_JOBS_RESUME_SQL = `SELECT id, updated_at, payload_json FROM invocation_dispatch_jobs
+  WHERE ${DISPATCH_JOB_TERMINAL} AND updated_at < ?1 AND updated_at >= ?2 AND (updated_at, id) > (?2, ?3)
+  ORDER BY updated_at, id LIMIT ?4`;
 export const SPINE_WORK_COUNT = "SELECT work_count AS n FROM store_meta WHERE singleton = 1";
 // Separate seeks: a single OR can make SQLite walk an entire partial index.
 export const OPEN_WORK_REFERENCE = ["createdById", "ownerId", "nextMoveOwnerId", "requestedById", "waitingOn.targetId"]
@@ -1654,6 +1844,13 @@ export class SQLiteControlPlaneStore {
   private conversationsApi: ConversationsApi | null = null;
   private closed = false;
   private lastQuotaHistoryPruneAt = 0;
+  private threadRetentionCursor: ThreadRetentionCursor | null = null;
+  private dispatchJobRetentionCursor: { updatedAt: number; id: string } | null = null;
+  private readonly legacyRetentionCursors: LegacyRetentionCursors = new Map();
+  private readonly auxPayloadCursors: AuxPayloadCursors = new Map();
+  private readonly auxRegistryCursors: AuxRegistryCursors = new Map();
+  /** True when core entities live in Spine and this file is auxiliary. */
+  private spinePrimary = false;
 
   private workReader?: SpineReaderPool;
 
@@ -1673,23 +1870,19 @@ export class SQLiteControlPlaneStore {
     this.db = openControlPlaneSqliteDatabase(dbPath, { create: true });
     configureControlPlaneDatabase(this.db);
     migrateControlPlaneDatabaseSchema(this.db);
-    this.db.exec(`CREATE INDEX IF NOT EXISTS idx_thread_events_ts ON thread_events(ts);
+    // PRUNE_THREAD_EVENTS_* name this index with INDEXED BY, so it must exist
+    // even when an older build's database skipped the migration.
+    this.db.exec(`CREATE INDEX IF NOT EXISTS idx_thread_retention ON thread_events(ts, conversation_id, seq, id);
       CREATE INDEX IF NOT EXISTS idx_question_event_recent ON collaboration_events(created_at DESC, id DESC)
         WHERE record_kind = 'question';
       CREATE INDEX IF NOT EXISTS idx_question_event_history ON collaboration_events(record_id, created_at DESC, id DESC)
         WHERE record_kind = 'question';`);
     if (options?.auxOnly) {
+      this.spinePrimary = true;
       this.db.exec("PRAGMA foreign_keys = OFF;");
     }
-    this.db.exec(
-      `CREATE TABLE IF NOT EXISTS invocation_dispatch_jobs (
-        id TEXT PRIMARY KEY,
-        invocation_id TEXT NOT NULL,
-        status TEXT NOT NULL,
-        updated_at INTEGER NOT NULL,
-        payload_json TEXT NOT NULL
-      );`,
-    );
+    // Also a managed migration; kept here so an aux-only store gets the indexes too.
+    this.db.exec(INVOCATION_DISPATCH_JOBS_SQLITE_SCHEMA);
     this.readDb = openControlPlaneSqliteDatabase(dbPath, { readonly: true });
     this.readDb.exec("PRAGMA busy_timeout = 5000;");
     this.readDb.exec("PRAGMA query_only = ON;");
@@ -1698,6 +1891,12 @@ export class SQLiteControlPlaneStore {
     this.persistEventsBatch = (this.db as SQLiteTransactionalDatabase).transaction((events: ControlEvent[]) => {
       for (const event of events) this.recordEventDurably(event);
     });
+    optimizeSqliteStatistics(this.db, "open");
+  }
+
+  /** Refresh planner statistics from periodic storage maintenance. */
+  optimizeStatistics(): boolean {
+    return !this.closed && optimizeSqliteStatistics(this.db, "maintenance");
   }
 
   /**
@@ -1707,6 +1906,7 @@ export class SQLiteControlPlaneStore {
    */
   enableAuxMode(): void {
     if (!this.closed) {
+      this.spinePrimary = true;
       this.db.exec("PRAGMA foreign_keys = OFF;");
     }
   }
@@ -1785,8 +1985,10 @@ export class SQLiteControlPlaneStore {
         );
         if (existing) {
           const owned = isOwned(key);
-          if (!owned && existing.updated_at >= entry.record.updatedAt) return false;
-          if (owned && existing.updated_at > entry.record.updatedAt) return false;
+          const incomingUpdatedAt = writeTimestampMs(entry.record.updatedAt);
+          const existingUpdatedAt = writeTimestampMs(existing.updated_at);
+          if (!owned && existingUpdatedAt >= incomingUpdatedAt) return false;
+          if (owned && existingUpdatedAt > incomingUpdatedAt) return false;
         }
         this.recordCollaborationRecord(entry.record);
         markOwned(key);
@@ -1828,8 +2030,10 @@ export class SQLiteControlPlaneStore {
           if (TERMINAL_ACTION_STATES.has(existing.state) && !TERMINAL_ACTION_STATES.has(entry.action.state)) {
             return false;
           }
-          if (!owned && existing.updated_at >= entry.action.updatedAt) return false;
-          if (owned && existing.updated_at > entry.action.updatedAt) return false;
+          const incomingUpdatedAt = writeTimestampMs(entry.action.updatedAt);
+          const existingUpdatedAt = writeTimestampMs(existing.updated_at);
+          if (!owned && existingUpdatedAt >= incomingUpdatedAt) return false;
+          if (owned && existingUpdatedAt > incomingUpdatedAt) return false;
         }
         this.recordDurableAction(entry.action);
         markOwned(key);
@@ -1846,14 +2050,17 @@ export class SQLiteControlPlaneStore {
           entry.input.actionId,
         );
         if (!existing) return false;
-        const incomingExpiresAt = entry.input.heartbeatAt + entry.input.leaseMs;
+        const heartbeatAt = writeTimestampMs(entry.input.heartbeatAt);
+        const incomingExpiresAt = heartbeatAt + entry.input.leaseMs;
+        const existingUpdatedAt = writeTimestampMs(existing.updated_at);
+        const existingExpiresAt = writeTimestampMs(existing.lease_expires_at);
         if (TERMINAL_ACTION_STATES.has(existing.state)) return false;
         if (existing.lease_generation > entry.input.generation) return false;
         const owned = isOwned(key);
-        if (existing.updated_at > entry.input.heartbeatAt) return false;
-        if (!owned && existing.updated_at === entry.input.heartbeatAt) return false;
-        if (existing.lease_expires_at !== null && existing.lease_expires_at > incomingExpiresAt) return false;
-        if (!owned && existing.lease_expires_at !== null && existing.lease_expires_at >= incomingExpiresAt) return false;
+        if (existingUpdatedAt > heartbeatAt) return false;
+        if (!owned && existingUpdatedAt === heartbeatAt) return false;
+        if (existingExpiresAt !== null && existingExpiresAt > incomingExpiresAt) return false;
+        if (!owned && existingExpiresAt !== null && existingExpiresAt >= incomingExpiresAt) return false;
         const updated = this.heartbeatDurableAction(entry.input) !== null;
         if (updated) markOwned(key);
         return updated;
@@ -1903,14 +2110,15 @@ export class SQLiteControlPlaneStore {
           "SELECT status, updated_at FROM invocation_dispatch_jobs WHERE id = ?1",
           entry.job.id,
         );
-        const incomingUpdatedAt = entry.job.updatedAt ?? entry.job.createdAt ?? 0;
+        const incomingUpdatedAt = writeTimestampMs(entry.job.updatedAt ?? entry.job.createdAt ?? 0);
         if (existing) {
           const owned = isOwned(key);
           if (TERMINAL_DISPATCH_STATES.has(existing.status) && !TERMINAL_DISPATCH_STATES.has(entry.job.state)) {
             return false;
           }
-          if (!owned && existing.updated_at >= incomingUpdatedAt) return false;
-          if (owned && existing.updated_at > incomingUpdatedAt) return false;
+          const existingUpdatedAt = writeTimestampMs(existing.updated_at);
+          if (!owned && existingUpdatedAt >= incomingUpdatedAt) return false;
+          if (owned && existingUpdatedAt > incomingUpdatedAt) return false;
         }
         this.upsertInvocationDispatchJob(entry.job);
         markOwned(key);
@@ -2346,6 +2554,7 @@ export class SQLiteControlPlaneStore {
       this.flushPendingEventsTimer = null;
     }
     this.readDb.close?.();
+    optimizeSqliteStatistics(this.db, "close");
     this.db.close?.();
   }
 
@@ -2447,6 +2656,8 @@ export class SQLiteControlPlaneStore {
     for (const row of agents) {
       const actor = snapshot.actors[row.id];
       if (!actor) continue;
+      // Registry retention keeps an agent's metadata on its agent row only.
+      actor.metadata ??= parseJson<Record<string, unknown> | undefined>(row.metadata_json, undefined);
 
       snapshot.agents[row.id] = {
         ...actor,
@@ -2768,7 +2979,7 @@ export class SQLiteControlPlaneStore {
       conversationId,
       authorityNodeId,
       lastAppliedSeq,
-      updatedAt,
+      writeTimestampMs(updatedAt),
     );
   }
 
@@ -2829,8 +3040,8 @@ export class SQLiteControlPlaneStore {
       stringify(node.capabilities),
       stringify(node.labels),
       stringify(node.metadata),
-      node.lastSeenAt ?? null,
-      node.registeredAt,
+      writeTimestampMs(node.lastSeenAt) ?? null,
+      writeTimestampMs(node.registeredAt),
     );
   }
 
@@ -2887,8 +3098,8 @@ export class SQLiteControlPlaneStore {
       machine.pinned ? 1 : 0,
       machine.notes ?? null,
       stringify(machine.metadata),
-      machine.firstSeenAt,
-      machine.lastSeenAt,
+      writeTimestampMs(machine.firstSeenAt),
+      writeTimestampMs(machine.lastSeenAt),
     );
   }
 
@@ -3167,24 +3378,31 @@ export class SQLiteControlPlaneStore {
   }
 
   // Durable replay protection (mesh-trust-cone §6): insert-before-execute.
-  // The (peer_key_id, nonce) PK is the claim; a conflict means the nonce was
-  // already seen. The expiry sweep rides the same transaction so a claimed
-  // nonce can never race its own cleanup.
+  // The (peer_key_id, nonce) PK is the claim. One statement decides it: a new
+  // nonce inserts, an expired one is reclaimed in place, and a live one is a
+  // replay (no change). Expired rows of other nonces no longer ride the claim,
+  // which kept a per-key DELETE on every authenticated request;
+  // sweepExpiredPeerNonces removes them from storage maintenance instead.
   claimPeerNonce(keyId: string, nonce: string, now: number, maxAgeMs: number): boolean {
-    const claim = (this.db as SQLiteTransactionalDatabase).transaction(
-      (): boolean => {
-        this.db.query(
-          `DELETE FROM peer_nonces
-          WHERE peer_key_id = ?1 AND seen_at < ?2`,
-        ).run(keyId, now - maxAgeMs);
-        const result = this.db.query(
-          `INSERT OR IGNORE INTO peer_nonces (peer_key_id, nonce, seen_at)
-          VALUES (?1, ?2, ?3)`,
-        ).run(keyId, nonce, now) as { changes?: number };
-        return (result.changes ?? 0) > 0;
-      },
-    );
-    return claim();
+    const result = this.db.query(
+      `INSERT INTO peer_nonces (peer_key_id, nonce, seen_at)
+      VALUES (?1, ?2, ?3)
+      ON CONFLICT (peer_key_id, nonce) DO UPDATE SET seen_at = excluded.seen_at
+      WHERE peer_nonces.seen_at < ?4`,
+    ).run(keyId, nonce, now, now - maxAgeMs) as { changes?: number };
+    return (result.changes ?? 0) > 0;
+  }
+
+  /** Delete up to `maxRows` nonces last seen before `cutoff` (idx_peer_nonces_seen_at). */
+  sweepExpiredPeerNonces(options: { cutoff: number; maxRows?: number }): number {
+    if (this.closed || !Number.isFinite(options.cutoff)) return 0;
+    const maxRows = Math.max(1, Math.min(25_000, Math.floor(options.maxRows ?? 5_000)));
+    const result = this.db.query(
+      `DELETE FROM peer_nonces WHERE rowid IN (
+        SELECT rowid FROM peer_nonces WHERE seen_at < ?1 ORDER BY seen_at LIMIT ?2
+      )`,
+    ).run(options.cutoff, maxRows) as { changes?: number };
+    return Number(result.changes ?? 0);
   }
 
   upsertActor(actor: RuntimeActorIdentity): void {
@@ -3207,7 +3425,7 @@ export class SQLiteControlPlaneStore {
       stringify(actor.metadata),
       // First insert wins — the ON CONFLICT clause deliberately omits
       // created_at so re-upserts and replays keep the original stamp.
-      actor.createdAt ?? currentTimestampMs(),
+      writeTimestampMs(actor.createdAt) ?? currentTimestampMs(),
     );
   }
 
@@ -3317,7 +3535,8 @@ export class SQLiteControlPlaneStore {
       observedAt,
       insertedAt,
     ) as { updated_at: number } | null;
-    const persistedAt = persisted?.updated_at ?? (observedAt || insertedAt);
+    // The upsert may keep a legacy epoch-second row time; the session rows take milliseconds.
+    const persistedAt = writeTimestampMs(persisted?.updated_at ?? (observedAt || insertedAt));
 
     this.projectRuntimeSessionForEndpoint(endpoint, persistedAt);
     this.recordEndpointBudgetObservations(endpoint);
@@ -3375,6 +3594,71 @@ export class SQLiteControlPlaneStore {
     return total;
   }
 
+  /** Fast short-circuiting equivalent of `agentReferenceCount(agentId) > 0`. */
+  hasAgentReference(agentId: string): boolean {
+    const terminal = "('completed','failed','cancelled')";
+    const queries = [
+      "SELECT 1 AS hit FROM agent_endpoints WHERE agent_id = ?1 LIMIT 1",
+      `SELECT 1 AS hit FROM flights WHERE target_agent_id = ?1 AND state NOT IN ${terminal} LIMIT 1`,
+      `SELECT 1 AS hit
+         FROM invocations i
+        WHERE i.target_agent_id = ?1
+          AND COALESCE(i.state, '') NOT IN ${terminal}
+          AND NOT EXISTS (SELECT 1 FROM flights f WHERE f.invocation_id = i.id AND f.state IN ${terminal})
+        LIMIT 1`,
+    ];
+    for (const sql of queries) {
+      if (this.db.query(sql).get(agentId)) return true;
+    }
+    return false;
+  }
+
+  /**
+   * Bulk plan-time check matching `agentReferenceCount(id) > 0` across a
+   * candidate set, so retention sweeps do not queue thousands of deletes that
+   * SQLite is guaranteed to veto at write time.
+   */
+  referencedAgentIds(
+    candidateIds: ReadonlyArray<string>,
+    options: { excludeEndpointRows?: ReadonlySet<string> } = {},
+  ): Set<string> {
+    const referenced = new Set<string>();
+    if (candidateIds.length === 0) return referenced;
+    const terminal = "('completed','failed','cancelled')";
+    const checks = [
+      `SELECT c.value AS id FROM json_each(?1) c WHERE EXISTS (SELECT 1 FROM flights f WHERE f.target_agent_id = c.value AND f.state NOT IN ${terminal})`,
+      `SELECT c.value AS id FROM json_each(?1) c WHERE EXISTS (
+         SELECT 1 FROM invocations i
+          WHERE i.target_agent_id = c.value
+            AND COALESCE(i.state, '') NOT IN ${terminal}
+            AND NOT EXISTS (SELECT 1 FROM flights f WHERE f.invocation_id = i.id AND f.state IN ${terminal})
+       )`,
+    ];
+    if (!options.excludeEndpointRows || options.excludeEndpointRows.size === 0) {
+      checks.unshift(
+        "SELECT c.value AS id FROM json_each(?1) c WHERE EXISTS (SELECT 1 FROM agent_endpoints e WHERE e.agent_id = c.value)",
+      );
+      this.collectReferencedIds(candidateIds, checks, referenced);
+      return referenced;
+    }
+    const remaining = this.collectReferencedIds(candidateIds, checks, referenced);
+    if (remaining.length > 0) {
+      const endpointStmt = this.db.query(
+        `SELECT e.agent_id AS agent_id, e.id AS id
+           FROM json_each(?1) c
+           JOIN agent_endpoints e ON e.agent_id = c.value`,
+      );
+      for (let offset = 0; offset < remaining.length; offset += 500) {
+        const chunk = remaining.slice(offset, offset + 500);
+        const rows = endpointStmt.all(JSON.stringify(chunk)) as Array<{ agent_id: string; id: string }>;
+        for (const row of rows) {
+          if (!options.excludeEndpointRows.has(row.id)) referenced.add(row.agent_id);
+        }
+      }
+    }
+    return referenced;
+  }
+
   /**
    * Authoritative references to an actor id: every ON DELETE RESTRICT foreign
    * key into actors, the collaboration ownership columns (SET NULL — silent
@@ -3401,6 +3685,130 @@ export class SQLiteControlPlaneStore {
       total += row?.n ?? 0;
     }
     return total;
+  }
+
+  /** Fast short-circuiting equivalent of `actorReferenceCount(actorId) > 0`. */
+  hasActorReference(actorId: string): boolean {
+    if (this.workReader && spineWorkReferencesActor(this.workReader, actorId)) return true;
+    const queries = [
+      "SELECT 1 AS hit FROM agents WHERE id = ?1 LIMIT 1",
+      "SELECT 1 AS hit FROM agent_endpoints WHERE agent_id = ?1 LIMIT 1",
+      "SELECT 1 AS hit FROM messages WHERE actor_id = ?1 LIMIT 1",
+      "SELECT 1 AS hit FROM message_reactions WHERE actor_id = ?1 LIMIT 1",
+      "SELECT 1 AS hit FROM invocations WHERE requester_id = ?1 LIMIT 1",
+      "SELECT 1 AS hit FROM invocations WHERE target_agent_id = ?1 LIMIT 1",
+      "SELECT 1 AS hit FROM flights WHERE requester_id = ?1 LIMIT 1",
+      "SELECT 1 AS hit FROM flights WHERE target_agent_id = ?1 LIMIT 1",
+      "SELECT 1 AS hit FROM collaboration_records WHERE created_by_id = ?1 LIMIT 1",
+      "SELECT 1 AS hit FROM collaboration_records WHERE owner_id = ?1 LIMIT 1",
+      "SELECT 1 AS hit FROM collaboration_records WHERE next_move_owner_id = ?1 LIMIT 1",
+      "SELECT 1 AS hit FROM collaboration_events WHERE actor_id = ?1 LIMIT 1",
+    ];
+    for (const sql of queries) {
+      if (this.db.query(sql).get(actorId)) return true;
+    }
+    return false;
+  }
+
+  /**
+   * Bulk plan-time check matching `actorReferenceCount(id) > 0` across a
+   * candidate set, checking cheap/high-hit tables first and narrowing the
+   * remaining ids before each subsequent probe.
+   */
+  referencedActorIds(
+    candidateIds: ReadonlyArray<string>,
+    options: { excludeAgentRows?: ReadonlySet<string>; excludeEndpointRows?: ReadonlySet<string> } = {},
+  ): Set<string> {
+    const referenced = new Set<string>();
+    if (candidateIds.length === 0) return referenced;
+    const checks = [
+      "SELECT c.value AS id FROM json_each(?1) c WHERE EXISTS (SELECT 1 FROM collaboration_events e WHERE e.actor_id = c.value)",
+      "SELECT c.value AS id FROM json_each(?1) c WHERE EXISTS (SELECT 1 FROM messages m WHERE m.actor_id = c.value)",
+      "SELECT c.value AS id FROM json_each(?1) c WHERE EXISTS (SELECT 1 FROM invocations i WHERE i.target_agent_id = c.value)",
+      "SELECT c.value AS id FROM json_each(?1) c WHERE EXISTS (SELECT 1 FROM invocations i WHERE i.requester_id = c.value)",
+      "SELECT c.value AS id FROM json_each(?1) c WHERE EXISTS (SELECT 1 FROM flights f WHERE f.target_agent_id = c.value)",
+      "SELECT c.value AS id FROM json_each(?1) c WHERE EXISTS (SELECT 1 FROM flights f WHERE f.requester_id = c.value)",
+      "SELECT c.value AS id FROM json_each(?1) c WHERE EXISTS (SELECT 1 FROM collaboration_records r WHERE r.created_by_id = c.value)",
+      "SELECT c.value AS id FROM json_each(?1) c WHERE EXISTS (SELECT 1 FROM collaboration_records r WHERE r.owner_id = c.value)",
+      "SELECT c.value AS id FROM json_each(?1) c WHERE EXISTS (SELECT 1 FROM collaboration_records r WHERE r.next_move_owner_id = c.value)",
+      "SELECT c.value AS id FROM json_each(?1) c WHERE EXISTS (SELECT 1 FROM message_reactions mr WHERE mr.actor_id = c.value)",
+    ];
+    // Agents and endpoints scheduled to be deleted earlier in this same sweep
+    // will be gone before actor deletes run; only surviving ones veto at plan time.
+    const survivingAgentCheck = options.excludeAgentRows
+      ? null
+      : "SELECT c.value AS id FROM json_each(?1) c WHERE EXISTS (SELECT 1 FROM agents a WHERE a.id = c.value)";
+    const survivingEndpointCheck = options.excludeEndpointRows
+      ? null
+      : "SELECT c.value AS id FROM json_each(?1) c WHERE EXISTS (SELECT 1 FROM agent_endpoints e WHERE e.agent_id = c.value)";
+    if (survivingAgentCheck) checks.push(survivingAgentCheck);
+    if (survivingEndpointCheck) checks.push(survivingEndpointCheck);
+
+    let remaining = this.collectReferencedIds(candidateIds, checks, referenced);
+    if (options.excludeAgentRows && remaining.length > 0) {
+      const checkAgents = remaining.filter((id) => !options.excludeAgentRows!.has(id));
+      if (checkAgents.length > 0) {
+        this.collectReferencedIds(
+          checkAgents,
+          ["SELECT c.value AS id FROM json_each(?1) c WHERE EXISTS (SELECT 1 FROM agents a WHERE a.id = c.value)"],
+          referenced,
+        );
+        remaining = remaining.filter((id) => !referenced.has(id));
+      }
+    }
+    if (options.excludeEndpointRows && remaining.length > 0) {
+      // Only a surviving endpoint (not in excludeEndpointRows) keeps the actor.
+      const endpointStmt = this.db.query(
+        `SELECT e.agent_id AS agent_id, e.id AS id
+           FROM json_each(?1) c
+           JOIN agent_endpoints e ON e.agent_id = c.value`,
+      );
+      for (let offset = 0; offset < remaining.length; offset += 500) {
+        const chunk = remaining.slice(offset, offset + 500);
+        const rows = endpointStmt.all(JSON.stringify(chunk)) as Array<{ agent_id: string; id: string }>;
+        for (const row of rows) {
+          if (!options.excludeEndpointRows.has(row.id)) referenced.add(row.agent_id);
+        }
+      }
+      remaining = remaining.filter((id) => !referenced.has(id));
+    }
+    if (this.workReader && remaining.length > 0) {
+      for (const id of remaining) {
+        if (spineWorkReferencesActor(this.workReader, id)) referenced.add(id);
+      }
+    }
+    return referenced;
+  }
+
+  private collectReferencedIds(
+    candidateIds: ReadonlyArray<string>,
+    checks: ReadonlyArray<string>,
+    referenced: Set<string>,
+  ): string[] {
+    let remaining = [...candidateIds];
+    for (const sql of checks) {
+      if (remaining.length === 0) break;
+      const stmt = this.db.query(sql);
+      const nextRemaining: string[] = [];
+      for (let offset = 0; offset < remaining.length; offset += 500) {
+        const chunk = remaining.slice(offset, offset + 500);
+        const rows = stmt.all(JSON.stringify(chunk)) as Array<{ id: string }>;
+        if (rows.length === 0) {
+          nextRemaining.push(...chunk);
+          continue;
+        }
+        const matched = new Set<string>();
+        for (const row of rows) {
+          referenced.add(row.id);
+          matched.add(row.id);
+        }
+        for (const id of chunk) {
+          if (!matched.has(id)) nextRemaining.push(id);
+        }
+      }
+      remaining = nextRemaining;
+    }
+    return remaining;
   }
 
   private markRuntimeSessionsForEndpointEnded(
@@ -3593,7 +4001,8 @@ export class SQLiteControlPlaneStore {
   // A lifetime snapshot and provider turns are overlapping views. Keep
   // attributed turns intact and store only the unallocated snapshot balance.
   // Recompute that balance for late turns as well as for transcript rescans.
-  private recordHarnessUsage(record: BudgetUsageRecord): void {
+  private recordHarnessUsage(input: BudgetUsageRecord): void {
+    const record = withWriteTimestampsMs(input);
     if (!record.sessionId) return this.recordBudgetUsageEvent(record);
     (this.db as SQLiteTransactionalDatabase).transaction(() => {
       const turn = record.source === "provider_reported";
@@ -3669,7 +4078,7 @@ export class SQLiteControlPlaneStore {
     // resetting its counters. On first write, absent buckets start at zero.
     const total = record.totalTokens ?? (record.inputTokens != null || record.outputTokens != null || input || output
       ? input + output : null);
-    const createdAt = record.createdAt ?? currentTimestampMs();
+    const createdAt = writeTimestampMs(record.createdAt) ?? currentTimestampMs();
     this.db.query(
       `INSERT INTO budget_usage_events (
         id, scope, source, provider, harness, transport, model, agent_id, endpoint_id,
@@ -3736,7 +4145,7 @@ export class SQLiteControlPlaneStore {
       record.invocationId ?? null,
       record.flightId ?? null,
       record.workId ?? null,
-      record.occurredAt,
+      writeTimestampMs(record.occurredAt),
       input,
       output,
       record.reasoningOutputTokens ?? 0,
@@ -3847,7 +4256,7 @@ export class SQLiteControlPlaneStore {
   }
 
   recordBudgetQuotaWindowSnapshot(snapshot: BudgetQuotaWindowSnapshot): void {
-    const createdAt = snapshot.createdAt ?? currentTimestampMs();
+    const createdAt = writeTimestampMs(snapshot.createdAt) ?? currentTimestampMs();
     this.db.query(
       `INSERT INTO budget_quota_window_snapshots (
         id, source, provider, harness, transport, model, agent_id, endpoint_id,
@@ -3900,9 +4309,9 @@ export class SQLiteControlPlaneStore {
       snapshot.percentRemaining ?? null,
       snapshot.used ?? null,
       snapshot.limit ?? null,
-      snapshot.resetAt ?? null,
+      writeTimestampMs(snapshot.resetAt) ?? null,
       snapshot.windowMs ?? null,
-      snapshot.capturedAt,
+      writeTimestampMs(snapshot.capturedAt),
       stringify(snapshot.metadata),
       createdAt,
     );
@@ -4042,7 +4451,7 @@ export class SQLiteControlPlaneStore {
         nextMessage.visibility,
         nextMessage.policy,
         stringify(nextMessage.metadata),
-        nextMessage.createdAt,
+        writeTimestampMs(nextMessage.createdAt),
       );
       this.db.query("DELETE FROM message_mentions WHERE message_id = ?1").run(nextMessage.id);
       for (const mention of nextMessage.mentions ?? []) {
@@ -4113,7 +4522,7 @@ export class SQLiteControlPlaneStore {
     const result = this.db.query(
       `INSERT OR IGNORE INTO message_reactions (message_id, actor_id, emoji, created_at)
        VALUES (?1, ?2, ?3, ?4)`,
-    ).run(input.messageId, input.actorId, input.emoji, input.createdAt) as { changes: number | bigint };
+    ).run(input.messageId, input.actorId, input.emoji, writeTimestampMs(input.createdAt)) as { changes: number | bigint };
     return { replayed: Number(result.changes) === 0 };
   }
 
@@ -4197,8 +4606,8 @@ export class SQLiteControlPlaneStore {
       cursor.readerNodeId ?? null,
       cursor.lastReadMessageId ?? null,
       cursor.lastReadSeq ?? null,
-      cursor.lastReadAt,
-      cursor.updatedAt,
+      writeTimestampMs(cursor.lastReadAt),
+      writeTimestampMs(cursor.updatedAt),
       stringify(cursor.metadata),
     );
   }
@@ -4281,7 +4690,7 @@ export class SQLiteControlPlaneStore {
       invocation.timeoutMs ?? null,
       stringify(invocation.labels),
       stringify(invocation.metadata),
-      invocation.createdAt,
+      writeTimestampMs(invocation.createdAt),
       stringify(invocation.origin ?? { source: "unknown" }),
       stringify(invocation.trace),
     );
@@ -4356,8 +4765,8 @@ export class SQLiteControlPlaneStore {
         recorded.error ?? null,
         stringify(recorded.labels),
         stringify(recorded.metadata),
-        recorded.startedAt ?? null,
-        recorded.completedAt ?? null,
+        writeTimestampMs(recorded.startedAt) ?? null,
+        writeTimestampMs(recorded.completedAt) ?? null,
         options.preserveCurrent ? 1 : 0,
       );
 
@@ -4402,8 +4811,8 @@ export class SQLiteControlPlaneStore {
         recorded.summary ?? null,
         recorded.output ?? null,
         recorded.error ?? null,
-        recorded.startedAt ?? null,
-        recorded.completedAt ?? null,
+        writeTimestampMs(recorded.startedAt) ?? null,
+        writeTimestampMs(recorded.completedAt) ?? null,
         stringify(recorded.metadata),
         options.preserveCurrent ? 1 : 0,
       );
@@ -4430,8 +4839,8 @@ export class SQLiteControlPlaneStore {
       dispatch.conversationId ?? null,
       dispatch.requesterId ?? null,
       dispatch.dispatcherNodeId,
-      dispatch.dispatchedAt,
-      JSON.stringify(dispatch),
+      writeTimestampMs(dispatch.dispatchedAt),
+      JSON.stringify(withWriteTimestampsMs(dispatch)),
     );
   }
 
@@ -4524,8 +4933,8 @@ export class SQLiteControlPlaneStore {
       job.id,
       job.invocationId,
       job.state,
-      job.updatedAt ?? job.createdAt ?? currentTimestampMs(),
-      JSON.stringify(job),
+      writeTimestampMs(job.updatedAt ?? job.createdAt) ?? currentTimestampMs(),
+      JSON.stringify(withWriteTimestampsMs(job)),
     );
   }
 
@@ -4551,10 +4960,7 @@ export class SQLiteControlPlaneStore {
     const limit = Math.max(1, Math.min(5_000, Math.floor(options.limit ?? 500)));
     const rows = queryAll<{ payload_json: string }, [number]>(
       this.readDb,
-      `SELECT payload_json FROM invocation_dispatch_jobs
-       WHERE status NOT IN ('completed', 'failed', 'cancelled', 'abandoned')
-       ORDER BY updated_at ASC, id ASC
-       LIMIT ?1`,
+      RECOVERABLE_DISPATCH_JOBS_SQL,
       limit,
     );
     const out: BrokerInvocationDispatchJob[] = [];
@@ -4563,6 +4969,41 @@ export class SQLiteControlPlaneStore {
       if (parsed) out.push(parsed);
     }
     return out;
+  }
+
+  /**
+   * Deletes up to `maxRows` terminal dispatch jobs last updated before
+   * `cutoff`, walking idx_invocation_dispatch_jobs_terminal from where the
+   * previous call stopped. A completed job can still own a parked or deferred
+   * flight (BrokerDispatchRecoveryService), so `keep` names the jobs that must
+   * stay; they are passed over once per cycle, and the cursor resets when a
+   * walk reaches the cutoff. Two statements a batch: one page, one delete.
+   */
+  pruneTerminalInvocationDispatchJobs(options: {
+    cutoff: number;
+    maxRows?: number;
+    keep: (job: BrokerInvocationDispatchJob) => boolean;
+  }): number {
+    if (this.closed || !Number.isFinite(options.cutoff) || options.cutoff <= 0) return 0;
+    const maxRows = Math.max(1, Math.min(5_000, Math.floor(options.maxRows ?? 500)));
+    type Row = { id: string; updated_at: number; payload_json: string };
+    const cursor = this.dispatchJobRetentionCursor;
+    const rows = cursor
+      ? this.db.query<Row>(PRUNE_DISPATCH_JOBS_RESUME_SQL).all(options.cutoff, cursor.updatedAt, cursor.id, maxRows)
+      : this.db.query<Row>(PRUNE_DISPATCH_JOBS_SCAN_SQL).all(options.cutoff, maxRows);
+    const last = rows.at(-1);
+    this.dispatchJobRetentionCursor = rows.length < maxRows || !last ? null : { updatedAt: last.updated_at, id: last.id };
+    const doomed = rows.filter((row) => {
+      const job = parseJson<BrokerInvocationDispatchJob | undefined>(row.payload_json, undefined);
+      return !job || !options.keep(job);
+    }).map((row) => row.id);
+    if (doomed.length === 0) return 0;
+    const result = this.db.query(
+      `DELETE FROM invocation_dispatch_jobs
+       WHERE id IN (SELECT value FROM json_each(?1))
+         AND status IN ('completed', 'failed', 'cancelled', 'abandoned')`,
+    ).run(JSON.stringify(doomed)) as { changes?: number };
+    return Number(result.changes ?? 0);
   }
 
   listDurableActions(): DurableAction[] {
@@ -4644,8 +5085,8 @@ export class SQLiteControlPlaneStore {
       stringify(record.labels),
       stringify(record.relations),
       stringify(detail),
-      record.createdAt,
-      record.updatedAt,
+      writeTimestampMs(record.createdAt),
+      writeTimestampMs(record.updatedAt),
     );
     return this.recordThreadCollaborationEvent(record);
   }
@@ -4664,7 +5105,7 @@ export class SQLiteControlPlaneStore {
       event.actorId,
       event.summary ?? null,
       stringify(event.metadata),
-      event.at,
+      writeTimestampMs(event.at),
     );
 
     this.recordActivityItem({
@@ -4981,7 +5422,7 @@ export class SQLiteControlPlaneStore {
           delivery.status,
           delivery.bindingId ?? null,
           delivery.leaseOwner ?? null,
-          delivery.leaseExpiresAt ?? null,
+          writeTimestampMs(delivery.leaseExpiresAt) ?? null,
           stringify(delivery.metadata),
           createdAt,
         );
@@ -5095,6 +5536,18 @@ export class SQLiteControlPlaneStore {
         `SELECT * FROM messages WHERE id IN (${marks})`,
         [...chunk],
       );
+      for (const message of this.hydrateMessageRows(rows)) found.set(message.id, message);
+    }
+    return found;
+  }
+
+  /** Attach mentions and attachments to message rows, keeping row order. */
+  private hydrateMessageRows(messageRows: readonly MessageRow[]): MessageRecord[] {
+    const out: MessageRecord[] = [];
+    for (let start = 0; start < messageRows.length; start += 400) {
+      const rows = messageRows.slice(start, start + 400);
+      const chunk = rows.map(row => row.id);
+      const marks = chunk.map(() => "?").join(", ");
       const mentionsByMessage = new Map<string, MessageMention[]>();
       const attachmentsByMessage = new Map<string, MessageAttachment[]>();
       for (const row of queryAllDynamic<MentionRow>(
@@ -5124,14 +5577,14 @@ export class SQLiteControlPlaneStore {
         attachmentsByMessage.set(row.message_id, list);
       }
       for (const row of rows) {
-        found.set(row.id, messageRecordFromRow(
+        out.push(messageRecordFromRow(
           row,
           mentionsByMessage.get(row.id),
           attachmentsByMessage.get(row.id),
         ));
       }
     }
-    return found;
+    return out;
   }
 
   readInvocations(ids: readonly string[]): Map<string, InvocationRequest> {
@@ -5237,7 +5690,7 @@ export class SQLiteControlPlaneStore {
       .set({
         status,
         leaseOwner: options.leaseOwner ?? null,
-        leaseExpiresAt: options.leaseExpiresAt ?? null,
+        leaseExpiresAt: writeTimestampMs(options.leaseExpiresAt) ?? null,
         metadataJson: stringify(mergedMetadata),
       })
       .where(eq(deliveriesTable.id, deliveryId))
@@ -5266,7 +5719,7 @@ export class SQLiteControlPlaneStore {
         error: attempt.error ?? null,
         externalRef: attempt.externalRef ?? null,
         metadataJson: stringify(attempt.metadata),
-        createdAt: attempt.createdAt,
+        createdAt: writeTimestampMs(attempt.createdAt),
       })
       .onConflictDoUpdate({
         target: deliveryAttemptsTable.id,
@@ -5277,7 +5730,7 @@ export class SQLiteControlPlaneStore {
           error: attempt.error ?? null,
           externalRef: attempt.externalRef ?? null,
           metadataJson: stringify(attempt.metadata),
-          createdAt: attempt.createdAt,
+          createdAt: writeTimestampMs(attempt.createdAt),
         },
       })
       .run();
@@ -5348,10 +5801,10 @@ export class SQLiteControlPlaneStore {
       action.idempotencyKey ?? null,
       action.leaseOwner ?? null,
       action.leaseGeneration,
-      action.leaseExpiresAt ?? null,
+      writeTimestampMs(action.leaseExpiresAt) ?? null,
       stringify(action.metadata),
-      action.createdAt,
-      action.updatedAt,
+      writeTimestampMs(action.createdAt),
+      writeTimestampMs(action.updatedAt),
     );
   }
 
@@ -5388,7 +5841,7 @@ export class SQLiteControlPlaneStore {
     limit?: number;
   }): DurableAction[] {
     const limit = Math.max(1, Math.min(500, Math.floor(input.limit ?? 50)));
-    const claimableAt = input.claimableAt ?? input.dueAtLte;
+    const claimableAt = writeTimestampMs(input.claimableAt ?? input.dueAtLte);
     const where: string[] = [
       `(
         state IN ('pending', 'waiting')
@@ -5438,7 +5891,7 @@ export class SQLiteControlPlaneStore {
     if (!current) {
       return null;
     }
-    const now = input.claimedAt;
+    const now = writeTimestampMs(input.claimedAt);
     const terminal = current.state === "completed"
       || current.state === "failed"
       || current.state === "cancelled";
@@ -5489,7 +5942,8 @@ export class SQLiteControlPlaneStore {
   }
 
   heartbeatDurableAction(input: DurableActionHeartbeatInput): DurableAction | null {
-    const leaseExpiresAt = input.heartbeatAt + input.leaseMs;
+    const heartbeatAt = writeTimestampMs(input.heartbeatAt);
+    const leaseExpiresAt = heartbeatAt + input.leaseMs;
     const result = this.db.query(
       `UPDATE durable_actions
        SET lease_expires_at = MAX(COALESCE(lease_expires_at, 0), ?4),
@@ -5503,7 +5957,7 @@ export class SQLiteControlPlaneStore {
       input.owner,
       input.generation,
       leaseExpiresAt,
-      input.heartbeatAt,
+      heartbeatAt,
     ) as { changes?: number };
 
     return (result.changes ?? 0) > 0
@@ -5539,7 +5993,7 @@ export class SQLiteControlPlaneStore {
            metadata_json = ?3,
            updated_at = ?4
        WHERE id = ?1`,
-    ).run(input.actionId, input.nextState, stringify(metadata), input.transitionedAt);
+    ).run(input.actionId, input.nextState, stringify(metadata), writeTimestampMs(input.transitionedAt));
     return this.getDurableAction(input.actionId);
   }
 
@@ -5611,8 +6065,8 @@ export class SQLiteControlPlaneStore {
       attempt.state,
       attempt.leaseGeneration,
       attempt.error ?? null,
-      attempt.startedAt ?? null,
-      attempt.completedAt ?? null,
+      writeTimestampMs(attempt.startedAt) ?? null,
+      writeTimestampMs(attempt.completedAt) ?? null,
       stringify(attempt.metadata),
     );
   }
@@ -5660,7 +6114,7 @@ export class SQLiteControlPlaneStore {
       checkpoint.name,
       stringify(checkpoint.payload),
       checkpoint.ownerAttemptId ?? null,
-      checkpoint.createdAt,
+      writeTimestampMs(checkpoint.createdAt),
     );
     return { checkpoint, duplicate: false };
   }
@@ -5687,7 +6141,7 @@ export class SQLiteControlPlaneStore {
     }
     this.db.query(
       "INSERT INTO durable_signals (action_id, name, payload_json, emitted_at) VALUES (?1, ?2, ?3, ?4)",
-    ).run(signal.actionId, signal.name, stringify(signal.payload), signal.emittedAt);
+    ).run(signal.actionId, signal.name, stringify(signal.payload), writeTimestampMs(signal.emittedAt));
     return { signal, duplicate: false };
   }
 
@@ -5755,7 +6209,7 @@ export class SQLiteControlPlaneStore {
     ).run(
       item.id,
       item.kind,
-      item.ts,
+      writeTimestampMs(item.ts),
       item.conversationId ?? null,
       item.messageId ?? null,
       item.invocationId ?? null,
@@ -6231,7 +6685,7 @@ export class SQLiteControlPlaneStore {
       seq,
       input.kind,
       input.actorId ?? null,
-      input.ts,
+      writeTimestampMs(input.ts),
       JSON.stringify(input.storagePayload ?? input.payload),
       stringify(input.notification),
     );
@@ -6243,7 +6697,7 @@ export class SQLiteControlPlaneStore {
       seq,
       kind: input.kind,
       actorId: input.actorId,
-      ts: input.ts,
+      ts: writeTimestampMs(input.ts),
       payload: input.payload,
       notification: input.notification,
     };
@@ -6380,13 +6834,60 @@ export class SQLiteControlPlaneStore {
    * row per conversation so `latestThreadSeq` / `MAX(seq)` and read-cursor
    * frontiers never regress.
    */
+  /**
+   * Deletes up to `maxRows` aged rows, walking the retention index from where
+   * the previous call stopped. Kept rows (the newest per conversation) are
+   * passed over once per cycle instead of on every call, and one call examines
+   * at most four batches of index entries. The cursor resets when a walk
+   * reaches the cutoff, so a kept row that a newer event has since superseded
+   * is deleted on the next cycle.
+   */
   pruneThreadEvents(options: { cutoff: number; maxRows?: number }): number {
     if (!Number.isFinite(options.cutoff) || options.cutoff <= 0) return 0;
     const maxRows = Math.max(1, Math.min(25_000, Math.floor(options.maxRows ?? 5_000)));
-    const result = this.db.query(
-      PRUNE_THREAD_EVENTS_SQL,
-    ).run(options.cutoff, maxRows);
-    return Number((result as { changes?: number } | undefined)?.changes ?? 0);
+    type Row = { ts: number; conversation_id: string; seq: number; id: string; deletable: number };
+    const scan = this.db.query<Row>(PRUNE_THREAD_EVENTS_SCAN_SQL);
+    const resume = this.db.query<Row>(PRUNE_THREAD_EVENTS_RESUME_SQL);
+    const remove = this.db.query("DELETE FROM thread_events WHERE id = ?1");
+    return (this.db as SQLiteTransactionalDatabase).transaction((): number => {
+      let deleted = 0;
+      let examined = 0;
+      while (deleted < maxRows && examined < maxRows * 4) {
+        const cursor = this.threadRetentionCursor;
+        const limit = maxRows - deleted;
+        const rows = cursor
+          ? resume.all(options.cutoff, limit, cursor.ts, cursor.conversationId, cursor.seq)
+          : scan.all(options.cutoff, limit);
+        examined += rows.length;
+        for (const row of rows) {
+          if (row.deletable) deleted += Number((remove.run(row.id) as { changes?: number } | undefined)?.changes ?? 0);
+        }
+        const last = rows.at(-1);
+        if (rows.length < limit || !last) {
+          this.threadRetentionCursor = null;
+          break;
+        }
+        this.threadRetentionCursor = { ts: last.ts, conversationId: last.conversation_id, seq: last.seq };
+      }
+      return deleted;
+    })();
+  }
+
+  /** One bounded step of legacy aux retention; see `runLegacyRetentionStep`. */
+  pruneLegacyRetentionStep(options: Omit<LegacyRetentionStepOptions, "superseded">): LegacyRetentionStep {
+    return runLegacyRetentionStep(this.db, this.legacyRetentionCursors, { ...options, superseded: this.spinePrimary });
+  }
+
+  /** One bounded step that shrinks duplicated payloads; see `runAuxPayloadStep`. */
+  compactPayloadStep(options: AuxPayloadStepOptions): AuxPayloadStep {
+    if (!this.spinePrimary) return { examined: 0, deleted: 0, cycleComplete: true };
+    return runAuxPayloadStep(this.db, this.auxPayloadCursors, options);
+  }
+
+  /** One bounded step that retires registry rows Spine no longer has; see `runAuxRegistryStep`. */
+  pruneRegistryStep(options: AuxRegistryStepOptions): AuxRegistryStep {
+    if (!this.spinePrimary) return { examined: 0, deleted: 0, cycleComplete: true };
+    return runAuxRegistryStep(this.db, this.auxRegistryCursors, options);
   }
 
   /** Prune aged `activity_items` rows beyond the rolling retention horizon. */
@@ -6420,17 +6921,7 @@ export class SQLiteControlPlaneStore {
   }
 
   private buildThreadFlightSummary(flight: FlightRecord): ThreadFlightSummary {
-    return {
-      id: flight.id,
-      invocationId: flight.invocationId,
-      requesterId: flight.requesterId,
-      targetAgentId: flight.targetAgentId,
-      state: flight.state,
-      summary: flight.summary,
-      error: flight.error,
-      startedAt: flight.startedAt,
-      completedAt: flight.completedAt,
-    };
+    return threadFlightSummary(flight);
   }
 
   private buildThreadCollaborationSummary(record: CollaborationRecord): ThreadCollaborationSummary {
@@ -6533,10 +7024,12 @@ export class SQLiteControlPlaneStore {
   private listConversationThreadMessages(
     conversation: ConversationDefinition,
   ): ThreadSnapshot["messages"] {
-    const snapshot = this.loadSnapshot();
-    const messages = Object.values(snapshot.messages)
-      .filter((message) => message.conversationId === conversation.id)
-      .sort((lhs, rhs) => lhs.createdAt - rhs.createdAt);
+    // Rowid breaks created_at ties in insertion order, as the whole-table read did.
+    const messages = this.hydrateMessageRows(queryAll<MessageRow, [string]>(
+      this.readDb,
+      THREAD_SNAPSHOT_MESSAGES_SQL,
+      conversation.id,
+    ));
 
     return messages.map((message) => (
       this.threadModeForConversation(conversation) === "summary"
@@ -6548,10 +7041,11 @@ export class SQLiteControlPlaneStore {
   private listConversationThreadCollaboration(
     conversation: ConversationDefinition,
   ): ThreadSnapshot["collaboration"] {
-    const snapshot = this.loadSnapshot();
-    const records = Object.values(snapshot.collaborationRecords)
-      .filter((record) => record.conversationId === conversation.id)
-      .sort((lhs, rhs) => lhs.updatedAt - rhs.updatedAt);
+    const records = queryAll<CollaborationRecordRow, [string]>(
+      this.readDb,
+      THREAD_SNAPSHOT_COLLABORATION_SQL,
+      conversation.id,
+    ).map(buildCollaborationRecord);
 
     return records.map((record) => (
       this.threadModeForConversation(conversation) === "summary"
@@ -6607,13 +7101,18 @@ export class SQLiteControlPlaneStore {
     }
     this.db.query(`INSERT OR REPLACE INTO events (id, kind, actor_id, node_id, ts, payload_json)
       VALUES (?1, ?2, ?3, ?4, ?5, ?6)`).run(
-      event.id, event.kind, event.actorId, event.nodeId ?? null, event.ts, payload,
+      event.id, event.kind, event.actorId, event.nodeId ?? null, writeTimestampMs(event.ts), payload,
     );
   }
 
   recordEvent(event: ControlEvent): void {
     this.pendingEvents.push(event);
     this.schedulePendingEventFlush();
+  }
+
+  /** WAL pages a commit may leave before it checkpoints inline; see SqliteWalCheckpointer. */
+  setWalAutoCheckpoint(pages: number): void {
+    if (!this.closed) this.db.exec(`PRAGMA wal_autocheckpoint = ${Math.max(1, Math.floor(pages))}`);
   }
 
   storageStats(): {

@@ -17,6 +17,7 @@ import {
   SPINE_POINT_MEMBER_SQL,
   SPINE_POINT_MESSAGE_SQL,
   SpineError,
+  SpineRequestLedger,
   splitMemberCompositeId,
   type SpineCollection,
   type SpineKernel,
@@ -82,6 +83,7 @@ describe("Spine Hard Kernel — schema, writer, reader & invariants", () => {
         "peer_enrollment",
         "peer_mirror",
         "peer_mirror_log",
+        "peer_mirror_work_count",
         "quota_observation",
         "request_receipt",
         "show",
@@ -1137,6 +1139,10 @@ describe("Spine Hard Kernel — schema, writer, reader & invariants", () => {
       kernel.writer.gcExpiredEndpoints(200);
       kernel.writer.compactLog(2);
       kernel.writer.pruneExpiredReceipts({ now: Date.now() });
+      const requestLedger = new SpineRequestLedger(kernel.writer);
+      const requestKey = { requesterId: "a1", requestId: "req_audit", operation: "deliver" };
+      void requestLedger.save(requestKey, { fingerprint: "f", body: "{}" });
+      requestLedger.read(requestKey);
       kernel.writer.getJournalSyncJson();
       kernel.writer.setJournalSyncJson(null);
       const auditMirror = kernel.createShadowMirror();
@@ -1194,6 +1200,16 @@ describe("Spine Hard Kernel — schema, writer, reader & invariants", () => {
         if (beforeCur) kernel.reader.list(coll, filter, { before: beforeCur, limit: 10 });
       }
       kernel.reader.changes({ after: 2, limit: 50 });
+      // After the change read: one retention step moves min_retained_seq past it.
+      expect(kernel.writer.compactLogRetention({ cutoff: Number.MAX_SAFE_INTEGER, limit: 1 }).examined).toBe(1);
+      // One delivery retention walk: a finished delivery goes, with its tombstone.
+      kernel.writer.commit({ op: "delivery.put", idem: "p_d_done", record: { id: "d_done", targetId: "a1", transport: "structured", status: "completed", updatedAt: 100 } });
+      expect(kernel.writer.pruneTerminalDeliveries({ cutoff: 200, now: 200 }).deleted).toBeGreaterThanOrEqual(1);
+      // One receipt compaction walk. No receipt copy is stored here, so it only pages.
+      expect(kernel.writer.compactInvocationReceipts({ now: 200 }).deleted).toBe(0);
+      // New rows hold one body copy and a short key, so these walks only page too.
+      expect(kernel.writer.compactMessageBodies({ now: 200 }).deleted).toBe(0);
+      expect(kernel.writer.compactLogKeys().deleted).toBe(0);
 
       // Non-vacuous check: outer Proxy MUST have captured all live statements (> 100 distinct SQL strings).
       expect(capturedSql.size).toBeGreaterThanOrEqual(100);

@@ -18,7 +18,7 @@ import {
 } from "@openscout/protocol";
 import { ScoutCliError } from "../shared/errors.ts";
 import {
-  findRemoteMachineForNodeId,
+  locateNodeId,
   parseCanonicalSessionRef,
   readObservedSessionBriefOnMachine,
   readObservedSessionRadarAllHosts,
@@ -294,6 +294,13 @@ export function buildObservedSessionBriefQuery(opts: ReadObservedSessionBriefOpt
   return params;
 }
 
+/**
+ * The node id last reported at each broker URL. A peek at this machine needs no
+ * inventory once it is known. The broker can restart as another node, so a
+ * failed local read looks the id up again.
+ */
+const localNodeIds = new Map<string, string>();
+
 export async function readObservedSessionBrief(
   context: ScoutRuntimeEnvContext,
   opts: ReadObservedSessionBriefOptions,
@@ -324,10 +331,20 @@ export async function readObservedSessionBrief(
   const brokerUrl = context.env.OPENSCOUT_BROKER_URL?.trim() || undefined;
   let targetMachine = normalized.on?.trim() || undefined;
   if (!targetMachine && normalized.nodeId) {
-    const remoteNode = await findRemoteMachineForNodeId(normalized.nodeId, { brokerUrl });
-    if (remoteNode) {
-      targetMachine = remoteNode.id;
+    const broker = brokerUrl ?? resolveBrokerControlUrl();
+    let localError: unknown;
+    if (localNodeIds.get(broker) === normalized.nodeId) {
+      try {
+        return await readLocalBrief();
+      } catch (error) {
+        localError = error;
+      }
     }
+    const { localNodeId, remote } = await locateNodeId(normalized.nodeId, { brokerUrl });
+    if (localNodeId) localNodeIds.set(broker, localNodeId);
+    else localNodeIds.delete(broker);
+    if (localError !== undefined && !remote) throw localError;
+    targetMachine = remote?.id;
   }
   if (targetMachine) {
     try {

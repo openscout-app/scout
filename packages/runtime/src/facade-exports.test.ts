@@ -12,6 +12,7 @@ const facadeSources = {
   client: [
     "./announcement.js", "broker-api", "./broker-flight-wait.js", "delivery-client", "web-full-client", "broker-trpc-router",
     "mcp-events", "mcp-event-webhook", "remote-tail", "./loopback-proof.js", "./loopback-key-file.js", "./broker-client-records.js",
+    "./agent-directory.js",
   ],
   daemon: [
     "broker-process-manager", "local-edge", "host-attention", "pairing-supervisor",
@@ -45,7 +46,7 @@ const facadeSources = {
     "registry", "./routing/index.js", "provisional-agent-names", "scout-bridge-command",
     "dist-access", "./account-record.js", "conversations", "conversations/legacy-ids",
   ],
-  storage: ["schema", "sqlite-adapter", "drizzle", "attachments", "./state-storage-budget.js", "./search-records.js", "./deputy-evaluator.js", "./deputy-ledger.js", "./spine/work-cutover-surface.js"],
+  storage: ["schema", "sqlite-adapter", "drizzle", "attachments", "./state-storage-budget.js", "./search-records.js", "./deputy-evaluator.js", "./deputy-ledger.js", "./spine/work-cutover-surface.js", "./sqlite-table-sizes.js"],
   extensions: ["scout-extensions", "extension-channel-host", "shared-mcp"],
 };
 

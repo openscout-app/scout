@@ -7,6 +7,7 @@
  * row helpers belong here.
  */
 
+import type { Database, Statement } from "bun:sqlite";
 import type { AgentSummaryState } from "../../shared/api/common.ts";
 import type { WebActivityItem } from "../../shared/api/web.ts";
 
@@ -31,6 +32,20 @@ export function sqlJoinClauses(clauses: SqlClause[], operator: "AND" | "OR" = "A
 export function sqlWhereClause(clauses: SqlClause[], operator: "AND" | "OR" = "AND"): string {
   const joined = sqlJoinClauses(clauses, operator);
   return joined ? `WHERE ${joined}` : "";
+}
+
+/**
+ * Prepare `sql`, whose `INDEXED BY ${indexName}` pins a read to its index, or
+ * the same SQL without the hint while a lazily warmed broker has not installed
+ * that index yet (mixed-version startup).
+ */
+export function prepareWithIndexHint(database: Database, sql: string, indexName: string): Statement {
+  try {
+    return database.prepare(sql);
+  } catch (error) {
+    if (!(error instanceof Error) || !error.message.includes(indexName)) throw error;
+    return database.prepare(sql.replaceAll(` INDEXED BY ${indexName}`, ""));
+  }
 }
 
 export function sqlPlaceholders(count: number): string {
@@ -58,14 +73,186 @@ export function sqlTimestampMsCoalesceExpression(valueExpression: string, fallba
   return `COALESCE(${sqlTimestampMsExpression(valueExpression)}, ${fallback})`;
 }
 
+/* ── Epoch seek indexes ── */
+
+/**
+ * The NOT NULL timestamp columns the runtime indexes by epoch ms for range
+ * seeks, and the index of each: `(<epoch ms> DESC, id)`.
+ */
+const EPOCH_SEEK_INDEXES = {
+  messages: { column: "created_at", index: "idx_messages_epoch_seek_id" },
+  delivery_attempts: { column: "created_at", index: "idx_delivery_attempts_epoch_seek_id" },
+  scout_dispatches: { column: "dispatched_at", index: "idx_dispatches_epoch_seek_id" },
+} as const;
+
+/** A table's time in epoch ms, and the index that seeks and orders by it. */
+export type EpochSeek = { ms: string; index: string };
+
+/**
+ * `table`'s timestamp normalized to epoch ms, written as its
+ * `idx_*_epoch_seek_id` index stores it, so a range on it seeks and
+ * `ORDER BY <ms> DESC, id` walks. The value is the one
+ * `sqlTimestampMsExpression` gives, legacy seconds included; only the
+ * `IS NULL` arm, which never fires on a NOT NULL column, is left out.
+ */
+export function sqlEpochSeek(table: keyof typeof EPOCH_SEEK_INDEXES, alias: string): EpochSeek {
+  const { column, index } = EPOCH_SEEK_INDEXES[table];
+  const value = `${alias}.${column}`;
+  return {
+    index,
+    ms: `CASE
+    WHEN CAST(${value} AS REAL) < ${EPOCH_MILLISECONDS_FLOOR}
+      THEN CAST(CAST(${value} AS REAL) * 1000 AS INTEGER)
+    ELSE CAST(${value} AS INTEGER)
+  END`,
+  };
+}
+
+/* ── Seekable epoch arms ──
+ *
+ * For columns without an epoch seek index. A filter or ORDER BY on
+ * `sqlTimestampMsExpression` cannot range-seek: SQLite folds the `IS NULL` arm
+ * out of the query on NOT NULL columns, and the folded form matches no index
+ * that stores the arm. Splitting the column into two raw
+ * ranges keeps the normalization exact and lets each range seek a plain
+ * column index: values at or above the floor are already milliseconds, values
+ * below it are legacy seconds. Every caller's column is NOT NULL, so the two
+ * ranges cover every row.
+ */
+
+export const EPOCH_MS_ARMS = ["ms", "seconds"] as const;
+export type EpochMsArm = typeof EPOCH_MS_ARMS[number];
+
+/** The raw range of `column` that holds this arm's values. */
+export function sqlEpochArmRange(column: string, arm: EpochMsArm): string {
+  return arm === "ms"
+    ? `${column} >= ${EPOCH_MILLISECONDS_FLOOR}`
+    : `${column} < ${EPOCH_MILLISECONDS_FLOOR}`;
+}
+
+/** `column` in epoch milliseconds, within this arm's range. Matches `sqlTimestampMsExpression`. */
+export function sqlEpochArmMs(column: string, arm: EpochMsArm): string {
+  return arm === "ms"
+    ? `CAST(${column} AS INTEGER)`
+    : `CAST(CAST(${column} AS REAL) * 1000 AS INTEGER)`;
+}
+
+/**
+ * This arm's range of `column`, at or after a millisecond bound. The
+ * millisecond arm folds the floor into its one lower bound: given
+ * `col >= floor AND col >= ?`, SQLite seeks only one of the two bounds and
+ * may pick the constant, so a newest-first walk with an empty window would
+ * read down through all history.
+ */
+export function sqlEpochArmSince(column: string, arm: EpochMsArm, placeholder = "?"): string {
+  return arm === "ms"
+    ? `${column} >= max(${placeholder}, ${EPOCH_MILLISECONDS_FLOOR})`
+    : `${column} < ${EPOCH_MILLISECONDS_FLOOR} AND ${sqlEpochArmMs(column, arm)} >= ${placeholder}`;
+}
+
+/**
+ * A comparison of `column` in milliseconds against one bound parameter.
+ * Combine it with `sqlEpochArmRange` only for upper bounds and equality; for
+ * a lower bound use `sqlEpochArmSince`. The
+ * millisecond arm compares the raw column, so the bound narrows its range
+ * seek; the seconds arm is already bounded by `column < floor`.
+ */
+export function sqlEpochArmCompare(column: string, arm: EpochMsArm, operator: ">=" | ">" | "<" | "<=" | "="): string {
+  return arm === "ms"
+    ? `${column} ${operator} ?`
+    : `${sqlEpochArmMs(column, arm)} ${operator} ?`;
+}
+
+/**
+ * For each element of `json_each(?1)`, the rows of `table` in one
+ * conversation that hold its newest `created_at` passing `filter`, once per
+ * epoch arm. Ties come back whole, so the caller picks the winner (newest
+ * normalized time, then its own tie-break) from at most a few rows per
+ * element. Each arm finds its newest time with one reverse walk of a
+ * `(conversation_id, created_at)` index that stops at the first match, then
+ * seeks the rows at that time: no sort and no per-element statement.
+ *
+ * Rows carry `request_key`, the element's index in the bound array.
+ */
+export function latestPerConversationArmsSql(options: {
+  table: string;
+  alias: string;
+  /** Select list over `alias` (and `joins`), without `request_key`. */
+  columns: string;
+  /** The conversation id of the current element, such as `j.value`. */
+  conversationIdExpression: string;
+  /** Extra predicate over the given alias; it may read the element `j`. */
+  filter?: (alias: string) => string;
+  joins?: string;
+}): string {
+  const { alias } = options;
+  const pick = `${alias}_pick`;
+  const filter = (target: string): string => (options.filter ? ` AND ${options.filter(target)}` : "");
+  return EPOCH_MS_ARMS.map((arm) => `SELECT j.key AS request_key, ${options.columns}
+       FROM json_each(?1) j
+       JOIN ${options.table} ${alias}
+         ON ${alias}.conversation_id = ${options.conversationIdExpression}
+        AND ${alias}.created_at = (
+          SELECT ${pick}.created_at
+          FROM ${options.table} ${pick}
+          WHERE ${pick}.conversation_id = ${options.conversationIdExpression}
+            AND ${sqlEpochArmRange(`${pick}.created_at`, arm)}${filter(pick)}
+          ORDER BY ${pick}.created_at DESC
+          LIMIT 1
+        )${filter(alias)}
+       ${options.joins ?? ""}`).join("\n       UNION ALL\n       ");
+}
+
+/** The newest row per request from `latestPerConversationArmsSql` rows: newest time, then the larger id. */
+export function pickLatestPerRequest<T extends { request_key: number; created_at_ms: number | null }>(
+  rows: readonly T[],
+  id: (row: T) => string,
+): Map<number, T> {
+  const picked = new Map<number, T>();
+  for (const row of rows) {
+    const current = picked.get(row.request_key);
+    if (
+      !current
+      || (row.created_at_ms ?? 0) > (current.created_at_ms ?? 0)
+      || ((row.created_at_ms ?? 0) === (current.created_at_ms ?? 0) && id(row) > id(current))
+    ) {
+      picked.set(row.request_key, row);
+    }
+  }
+  return picked;
+}
+
 /* ── Agent endpoint join + flight predicates ── */
 
-export const LATEST_AGENT_ENDPOINT_JOIN = `LEFT JOIN agent_endpoints ep ON ep.id = (
-  SELECT ep2.id
+/**
+ * Each agent's latest endpoint by normalized `updated_at`. One covering MAX
+ * seek per epoch arm on `idx_agent_endpoints_agent_updated_at` finds the raw
+ * time of the newest endpoint in each arm; the larger of the two, compared in
+ * milliseconds, is the latest time, and one equality seek reads its id. The
+ * former subquery sorted every endpoint of the agent by the normalizing CASE
+ * expression, which no index can serve. On a tie across arms the millisecond
+ * row wins; within one time the index order decides, as the sort did.
+ */
+export function latestAgentEndpointIdSql(agentIdExpression: string): string {
+  const arm = (alias: string, range: "ms" | "seconds") => `SELECT MAX(${alias}.updated_at) FROM agent_endpoints ${alias}
+        WHERE ${alias}.agent_id = ${agentIdExpression} AND ${sqlEpochArmRange(`${alias}.updated_at`, range)}`;
+  return `SELECT ep2.id
   FROM agent_endpoints ep2
-  WHERE ep2.agent_id = a.id
-  ORDER BY ${sqlTimestampMsCoalesceExpression("ep2.updated_at")} DESC
-  LIMIT 1
+  WHERE ep2.agent_id = ${agentIdExpression}
+    AND ep2.updated_at = (
+      SELECT CASE
+        WHEN arms.ms IS NULL THEN arms.seconds
+        WHEN arms.seconds IS NULL THEN arms.ms
+        WHEN arms.ms >= ${sqlEpochArmMs("arms.seconds", "seconds")} THEN arms.ms
+        ELSE arms.seconds
+      END
+      FROM (SELECT (${arm("ep3", "ms")}) AS ms, (${arm("ep4", "seconds")}) AS seconds) arms
+    )
+  LIMIT 1`;
+}
+
+export const LATEST_AGENT_ENDPOINT_JOIN = `LEFT JOIN agent_endpoints ep ON ep.id = (
+  ${latestAgentEndpointIdSql("a.id")}
 )`;
 
 export type AgentFlightPhase = "in_turn" | "in_flight";

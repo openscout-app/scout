@@ -141,12 +141,24 @@ export function deriveSessionWorkTitles(input: {
   endpoints: Record<string, AgentEndpoint>;
   collaborationRecords: Record<string, CollaborationRecord>;
 }): Map<string, { name: string; from: SessionNameDerivation }> {
+  const workByAgent = new Map<string, WorkItemRecord>();
+  for (const id in input.collaborationRecords) {
+    if (!Object.hasOwn(input.collaborationRecords, id)) continue;
+    const record = input.collaborationRecords[id]!;
+    if (record.kind !== "work_item" || !record.ownerId || isWorkItemTerminalState(record.state)) continue;
+    if (!CURRENT_WORK_STATES.has(record.state) || !record.title?.trim()) continue;
+    const prior = workByAgent.get(record.ownerId);
+    if (!prior || record.updatedAt > prior.updatedAt) workByAgent.set(record.ownerId, record);
+  }
+  if (workByAgent.size === 0) return new Map();
+  // Few agents hold current work, so most endpoints are passed over by id alone.
   const sessionsByAgent = new Map<string, Set<string>>();
   const endpointsByAgent = new Map<string, AgentEndpoint[]>();
   for (const id in input.endpoints) {
     if (!Object.hasOwn(input.endpoints, id)) continue;
     const endpoint = input.endpoints[id]!;
-    if (endpoint.nodeId !== input.nodeId || !validId(endpoint.agentId) || !validId(endpoint.harness)) continue;
+    if (!workByAgent.has(endpoint.agentId) || endpoint.nodeId !== input.nodeId) continue;
+    if (!validId(endpoint.agentId) || !validId(endpoint.harness)) continue;
     const harness = observedHarness(endpoint.harness);
     // All ids of one endpoint name the same session; the harness's own id counts it once.
     const nativeIds = endpointNativeIds(endpoint);
@@ -157,15 +169,6 @@ export function deriveSessionWorkTitles(input: {
     const list = endpointsByAgent.get(endpoint.agentId);
     if (list) list.push(endpoint);
     else endpointsByAgent.set(endpoint.agentId, [endpoint]);
-  }
-  const workByAgent = new Map<string, WorkItemRecord>();
-  for (const id in input.collaborationRecords) {
-    if (!Object.hasOwn(input.collaborationRecords, id)) continue;
-    const record = input.collaborationRecords[id]!;
-    if (record.kind !== "work_item" || !record.ownerId || isWorkItemTerminalState(record.state)) continue;
-    if (!CURRENT_WORK_STATES.has(record.state) || !record.title?.trim()) continue;
-    const prior = workByAgent.get(record.ownerId);
-    if (!prior || record.updatedAt > prior.updatedAt) workByAgent.set(record.ownerId, record);
   }
   const titles = new Map<string, { name: string; from: SessionNameDerivation; updatedAt: number }>();
   for (const [agentId, work] of workByAgent) {

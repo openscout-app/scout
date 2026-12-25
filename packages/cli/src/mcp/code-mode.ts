@@ -1,18 +1,7 @@
 import { homedir } from "node:os";
 import { z, ZodError } from "zod";
-import {
-  DEFAULT_SANDBOX_RETURN_BYTES,
-  queryToolUseIndex,
-  runSandboxedFunction,
-  summarizeToolUseIndex,
-  TOOL_USE_GROUP_BY_VALUES,
-  type SandboxFailureReason,
-  type SandboxFunction,
-  type ToolUseQueryExecutionOptions,
-  type ToolUseQueryInput,
-  type ToolUseQueryResult,
-  type ToolUseSummaryResult,
-} from "@openscout/runtime";
+import { TOOL_USE_GROUP_BY_VALUES, type ToolUseQueryInput, type ToolUseQueryResult, type ToolUseSummaryResult } from "@openscout/runtime/client";
+import type { ToolUseQueryExecutionOptions } from "@openscout/runtime/storage";
 import {
   A2A_GRANT_ACTIONS,
   NormalizedBlockerKindSchema,
@@ -21,6 +10,15 @@ import {
   NormalizedToolCallStatusSchema,
   ORCHESTRATION_ROLE_IDS,
 } from "@openscout/protocol";
+import { deferred, lazyCall } from "./lazy.ts";
+
+const callbackSandbox = deferred(() => import("@openscout/runtime/task-callback-sandbox"));
+type SandboxedFunction = Awaited<ReturnType<typeof callbackSandbox>>["runSandboxedFunction"];
+type SandboxFunction = Parameters<SandboxedFunction>[0]["scout"][string];
+type SandboxFailureReason = NonNullable<Extract<Awaited<ReturnType<SandboxedFunction>>, { ok: false }>["failureReason"]>;
+const queryRuntime = deferred(() => import("./query-runtime.ts"));
+const queryToolUseIndex = lazyCall(queryRuntime, "queryToolUseIndex");
+const summarizeToolUseIndex = lazyCall(queryRuntime, "summarizeToolUseIndex");
 
 export const SCOUT_QUERY_DESCRIBE_SECTIONS = ["all", "core", "session", "providers", "address", "tools"] as const;
 export type ScoutQueryDescribeSection = (typeof SCOUT_QUERY_DESCRIBE_SECTIONS)[number];
@@ -312,6 +310,7 @@ export async function runScoutQuery(input: {
     Math.max(MIN_QUERY_TIMEOUT_MS, Math.round(requestedTimeout)),
   );
   const bindings = buildScoutQueryBindings(input.operations);
+  const { DEFAULT_SANDBOX_RETURN_BYTES, runSandboxedFunction } = await callbackSandbox();
   const run = await runSandboxedFunction({
     code: wrapped,
     data: input.data ?? {},
@@ -447,7 +446,7 @@ export function createToolUseQueryOperations(
         "/** Query the local incremental 30-day cross-session tool-use index with aggregated groups, revealed-preference stats, and rawRef deep links. */\n  query(opts?: { since?: string | number; until?: string | number; harness?: string | string[]; tool?: string; mcpServer?: string; commandBin?: string; sessionId?: string; project?: string; groupBy?: ToolUseGroupBy; limit?: number; samples?: number; includeCalls?: boolean }): Promise<{ schema: \"scout.tool-use-query/v1\"; window: { sinceMs: number; untilMs: number; sinceIso: string; untilIso: string }; totals: { calls: number; distinctSessions: number; distinctTools: number; distinctHarnesses: number }; groupBy: ToolUseGroupBy; groups: Array<{ key: string; count: number; distinctSessions: number; sharePct: number; samples: Array<{ id: string; ts: number; harness: string; sessionId: string; toolName: string; commandBin: string | null; summary: string | null; rawRef: ToolCallRawRef }> }>; revealedPreference: { scoutMcpCalls: number; scoutCliCalls: number; scoutTotalCalls: number; rawHarnessCliCalls: number; scoutSharePct: number | null; scoutMcpByTool: Array<{ toolName: string; count: number; distinctSessions: number }>; rawHarnessCliByBin: Array<{ commandBin: string; count: number; distinctSessions: number }> }; calls: Array<{ id: string; sessionId: string; harness: string; ts: number; toolName: string; toolCategory: string; mcpServer: string | null; commandBin: string | null; status: string; summary: string | null; rawRef: ToolCallRawRef }> }>;",
       inputSchema: toolUseQueryCodeModeInputSchema,
       execute: async (opts) => {
-        const result = runQuery(
+        const result = await runQuery(
           {
             ...(opts ?? {}),
             ...(deps.indexPath ? { indexPath: deps.indexPath } : {}),
@@ -468,7 +467,7 @@ export function createToolUseQueryOperations(
         "/** Compact 30-day cross-session tool-use summary: top tools, per-harness totals, and Scout-vs-raw-CLI revealed preference. */\n  summary(opts?: { since?: string | number; until?: string | number; harness?: string | string[]; project?: string; limit?: number }): Promise<{ schema: \"scout.tool-use-summary/v1\"; window: { sinceMs: number; untilMs: number; sinceIso: string; untilIso: string }; totals: { calls: number; distinctSessions: number; distinctTools: number; distinctHarnesses: number }; topTools: Array<{ toolName: string; count: number; distinctSessions: number; sharePct: number }>; byHarness: Array<{ harness: string; count: number; distinctSessions: number; sharePct: number }>; revealedPreference: { scoutMcpCalls: number; scoutCliCalls: number; scoutTotalCalls: number; rawHarnessCliCalls: number; scoutSharePct: number | null } }>;",
       inputSchema: toolUseSummaryCodeModeInputSchema,
       execute: async (opts) => {
-        const result = runSummary(
+        const result = await runSummary(
           {
             ...(opts ?? {}),
             ...(deps.indexPath ? { indexPath: deps.indexPath } : {}),

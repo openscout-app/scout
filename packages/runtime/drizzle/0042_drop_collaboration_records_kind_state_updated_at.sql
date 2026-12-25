@@ -1,0 +1,1 @@
+DROP INDEX IF EXISTS `idx_collaboration_records_kind_state_updated_at`;

@@ -1,0 +1,8 @@
+{
+  "path": "packages/runtime/src/test-helpers/counted-work.ts",
+  "symbol": "dlopen",
+  "category": "dlopen",
+  "libraryPaths": ["/usr/lib/libsqlite3.dylib"],
+  "reason": "Test only: read sqlite3_stmt_status(VM_STEP), which bun:sqlite does not expose, by replaying counted reads on a temporary copy of the test database; fixed macOS system library, no soname or env lookup.",
+  "owner": "runtime"
+}

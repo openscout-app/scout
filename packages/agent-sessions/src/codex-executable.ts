@@ -135,6 +135,17 @@ export function resolveCodexExecutableCandidates(
   return resolveCodexExecutableCandidateInputs(env).map((candidate) => candidate.path);
 }
 
+/**
+ * Candidates that exist and may run, in search order. It never starts Codex,
+ * so an availability check on a request or timer path costs a few `access`
+ * calls instead of one blocking `codex --version` per candidate.
+ */
+export function listExecutableCodexCandidates(
+  env: Record<string, string | undefined> = process.env,
+): string[] {
+  return resolveCodexExecutableCandidates(env).filter(isExecutable);
+}
+
 function parseVersion(value: string | null): { major: number; minor: number; patch: number; prerelease: string | null } | null {
   if (!value) return null;
   const match = value.match(/^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$/);

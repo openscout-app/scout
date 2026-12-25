@@ -3,7 +3,10 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import * as z from "zod/v4";
 import { type InPlaceDelivery } from "@openscout/runtime/harnesses";
 
-import { deliverDirectSessionInput, renderInPlaceDelivery } from "../../lib/core/session-delivery.ts";
+import { lazyCall } from "../lazy.ts";
+
+const deliverDirectSessionInput = lazyCall(() => import("../../lib/core/session-delivery.ts"), "deliverDirectSessionInput");
+const renderInPlaceDelivery = lazyCall(() => import("../../lib/core/session-delivery.ts"), "renderInPlaceDelivery");
 
 /**
  * `session_send` — the write side next to `herdr_workspaces`.
@@ -71,7 +74,7 @@ export function registerSessionSendTool(server: McpServer, deps: SessionSendDepe
     const result = await deps.deliver({ sessionId, harness: harness ?? null, body, ...(mode ? { mode } : {}) });
     const structuredContent = { sessionId, ...result };
     return {
-      content: [{ type: "text" as const, text: renderInPlaceDelivery(sessionId, result) }],
+      content: [{ type: "text" as const, text: await renderInPlaceDelivery(sessionId, result) }],
       structuredContent,
       ...(result.ok ? {} : { isError: true }),
     };

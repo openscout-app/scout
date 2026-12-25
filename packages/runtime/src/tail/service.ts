@@ -5,7 +5,7 @@ import { open, stat, type FileHandle } from "node:fs/promises";
 import type { Stats } from "node:fs";
 import { StringDecoder } from "node:string_decoder";
 
-import { redactSecrets, redactSecretsDeep } from "@openscout/agent-sessions/secret-redaction";
+import { redactSecrets, redactSecretsDeep, registeredSecretCount } from "@openscout/agent-sessions/secret-redaction";
 
 import {
   findAntigravityPendingToolCall,
@@ -39,6 +39,7 @@ import { ManagedAgentsSource } from "./managed-agents-source.js";
 import { PiSource } from "./pi-source.js";
 import { compareTailTimes, normalizedFilterSet, tailEventMatchesSessionRef, tailLineKey } from "./recent-filter.js";
 import { sessionRegistryKey } from "./registry.js";
+import { replayTranscript, type KeptReplay, type TranscriptReplay } from "./transcript-replay.js";
 import { parsedEventsToArray } from "./types.js";
 import { joinSessionModels, withSessionModels } from "./session-model.js";
 import type {
@@ -86,6 +87,10 @@ const DISCOVERY_CACHE_MAX_AGE_MS = readPositiveIntEnv(
 const SHALLOW_DISCOVERY_INTERVAL_MS = readPositiveIntEnv("OPENSCOUT_TAIL_SHALLOW_DISCOVERY_INTERVAL_MS", 10 * 60_000);
 const DEEP_DISCOVERY_INTERVAL_MS = readPositiveIntEnv("OPENSCOUT_TAIL_DEEP_DISCOVERY_INTERVAL_MS", 60 * 60_000);
 const PER_SESSION_BUFFER_LIMIT = 2_000;
+/** Sessions that keep a buffer of their own. A quieter one has its transcript and the aggregate buffer. */
+const SESSION_BUFFER_COUNT_LIMIT = readPositiveIntEnv("OPENSCOUT_TAIL_SESSION_BUFFER_LIMIT", 512);
+/** Event ids one line watcher remembers. It reads each line once, so only a harness's own repeats matter. */
+const WATCHER_EMITTED_ID_LIMIT = 20_000;
 const AGGREGATE_BUFFER_LIMIT = 10_000;
 // Assistant output drives the operator inbox. Keep it in an independent ring
 // so a tool-heavy fleet cannot evict a completed reply from the generic tail.
@@ -118,7 +123,6 @@ const SESSION_TRANSCRIPT_READ_BYTES = 8 * 1024 * 1024;
 // Keep the cold inbox scan bounded, but large enough for 12k ~1 KiB records.
 const RECENT_TRANSCRIPT_KIND_SCAN_READ_BYTES = 32 * 1024 * 1024;
 const RECENT_TRANSCRIPT_LINES_PER_FILE = 200;
-const RECENT_TRANSCRIPT_KIND_SCAN_MAX_LINES = 65_536;
 const RECENT_TRANSCRIPT_MAX_FILES = readPositiveIntEnv("OPENSCOUT_TAIL_RECENT_TRANSCRIPT_MAX_FILES", 24);
 // The broker's projection reducer needs a bounded catch-up after restart, but
 // the public firehose must retain its live-only startup semantics. Reconcile a
@@ -163,12 +167,16 @@ const INTERNAL_PERSISTED_OBSERVED_SEED_LIMIT = readPositiveIntEnv(
 );
 const NATIVE_TAIL_SOURCES = new Set<TranscriptSource["name"]>(["grok", "kimi", "opencode", "cursor", "antigravity"]);
 const TRANSCRIPT_REPLAY_MEMO_MAX_ENTRIES = readPositiveIntEnv("OPENSCOUT_TAIL_REPLAY_MEMO_MAX_ENTRIES", 256);
+/** What all replay entries may hold together, in events; the entry count alone does not bound memory. */
+const TRANSCRIPT_REPLAY_MEMO_MAX_EVENTS = readPositiveIntEnv("OPENSCOUT_TAIL_REPLAY_MEMO_MAX_EVENTS", 100_000);
 const TRANSCRIPT_REPLAY_ACTIVE_GRACE_MS = readPositiveIntEnv("OPENSCOUT_TAIL_REPLAY_MEMO_ACTIVE_GRACE_MS", 2_000);
 
 type TranscriptReplayMemo = {
   events: TailEvent[];
   fingerprint: string;
   staleSinceMs?: number;
+  /** Parsed lines the next replay continues from, for a source that allows it. */
+  kept: KeptReplay | null;
 };
 type TranscriptReplayDependencyFingerprint = {
   size: number;
@@ -177,8 +185,40 @@ type TranscriptReplayDependencyFingerprint = {
 const transcriptReplayMemo = new Map<string, TranscriptReplayMemo>();
 const transcriptReplayInFlight = new Map<string, Promise<TailEvent[]>>();
 
+let transcriptReplayMemoEvents = 0;
+
+/** A kept line without an event is a few numbers, so it counts for a small part of one. */
+const KEPT_LINES_PER_EVENT = 16;
+
+function transcriptReplayWeight(memo: TranscriptReplayMemo): number {
+  return memo.events.length + Math.ceil((memo.kept?.lines.length ?? 0) / KEPT_LINES_PER_EVENT);
+}
+
+function forgetTranscriptReplay(cacheKey: string): void {
+  const memo = transcriptReplayMemo.get(cacheKey);
+  if (!memo) return;
+  transcriptReplayMemoEvents -= transcriptReplayWeight(memo);
+  transcriptReplayMemo.delete(cacheKey);
+}
+
+/** Keep a replay, dropping the oldest ones past either bound. The newest always stays. */
+function rememberTranscriptReplay(cacheKey: string, memo: TranscriptReplayMemo): void {
+  forgetTranscriptReplay(cacheKey);
+  transcriptReplayMemo.set(cacheKey, memo);
+  transcriptReplayMemoEvents += transcriptReplayWeight(memo);
+  for (const oldest of transcriptReplayMemo.keys()) {
+    if (
+      transcriptReplayMemo.size <= TRANSCRIPT_REPLAY_MEMO_MAX_ENTRIES
+      && transcriptReplayMemoEvents <= TRANSCRIPT_REPLAY_MEMO_MAX_EVENTS
+    ) break;
+    if (oldest === cacheKey) break;
+    forgetTranscriptReplay(oldest);
+  }
+}
+
 function resetTranscriptReplayMemo(): void {
   transcriptReplayMemo.clear();
+  transcriptReplayMemoEvents = 0;
   transcriptReplayInFlight.clear();
 }
 
@@ -444,10 +484,8 @@ function compactRawValue(value: unknown, depth = 0): unknown {
   return out;
 }
 
-function compactEvent(event: TailEvent): TailEvent {
-  const summary = redactSecrets(event.summary);
-  const base = event.prompt ? { ...event, prompt: redactSecretsDeep(event.prompt) } : event;
-  if (!event.raw) return summary === event.summary ? base : { ...base, summary };
+function compactEventRaw(event: TailEvent): unknown {
+  if (!event.raw) return event.raw;
   const raw = compactRawValue(event.raw);
   if (
     (event.kind === "assistant" || event.kind === "user") &&
@@ -460,11 +498,34 @@ function compactEvent(event: TailEvent): TailEvent {
       RAW_MAX_MESSAGE_CONTENT_LEN,
     );
   }
+  return raw;
+}
+
+function compactEvent(event: TailEvent, compactRaw: (event: TailEvent) => unknown = compactEventRaw): TailEvent {
+  const summary = redactSecrets(event.summary);
+  const base = event.prompt ? { ...event, prompt: redactSecretsDeep(event.prompt) } : event;
+  if (!event.raw) return summary === event.summary ? base : { ...base, summary };
   return {
     ...base,
     summary,
-    raw,
+    raw: compactRaw(event),
   };
+}
+
+const replayedRaws = new WeakMap<object, { kind: TailEventKind; secrets: number; raw: unknown }>();
+
+/**
+ * compactEventRaw for an event a replay keeps between reads, whose `raw` is
+ * the same object each time. A credential registered since is still scrubbed.
+ */
+function compactReplayedRaw(event: TailEvent): unknown {
+  if (!event.raw || typeof event.raw !== "object") return compactEventRaw(event);
+  const secrets = registeredSecretCount();
+  const known = replayedRaws.get(event.raw);
+  if (known && known.kind === event.kind && known.secrets === secrets) return known.raw;
+  const raw = compactEventRaw(event);
+  replayedRaws.set(event.raw, { kind: event.kind, secrets, raw });
+  return raw;
 }
 
 /**
@@ -576,10 +637,14 @@ function pushEvent(rawEvent: TailEvent): TailEvent {
       assistantBuffer.splice(0, assistantBuffer.length - ASSISTANT_BUFFER_LIMIT);
     }
   }
-  let bucket = perSessionBuffer.get(event.sessionId);
-  if (!bucket) {
-    bucket = [];
-    perSessionBuffer.set(event.sessionId, bucket);
+  const bucket = perSessionBuffer.get(event.sessionId) ?? [];
+  // Set again on every event, so the first key is the session quiet the longest.
+  perSessionBuffer.delete(event.sessionId);
+  perSessionBuffer.set(event.sessionId, bucket);
+  while (perSessionBuffer.size > SESSION_BUFFER_COUNT_LIMIT) {
+    const quietest = perSessionBuffer.keys().next().value;
+    if (quietest === undefined) break;
+    perSessionBuffer.delete(quietest);
   }
   bucket.push(event);
   if (bucket.length > PER_SESSION_BUFFER_LIMIT) {
@@ -602,6 +667,13 @@ function rememberWatcherEvent(
 ): void {
   if (watcher.emittedEventIds.has(rawEvent.id)) return;
   watcher.emittedEventIds.add(rawEvent.id);
+  // A whole-file source parses every event again on each change and needs them all.
+  if (!watcher.source.parseFile && watcher.emittedEventIds.size > WATCHER_EMITTED_ID_LIMIT) {
+    for (const oldest of watcher.emittedEventIds) {
+      watcher.emittedEventIds.delete(oldest);
+      break;
+    }
+  }
   const event = delivery === "all"
     ? pushEvent(rawEvent)
     : pushInternalEvent(rawEvent);
@@ -2019,67 +2091,13 @@ async function readRecentTranscriptLines(
   }
 }
 
-async function parseRecentTranscriptLineEvents(input: {
-  source: TranscriptSource;
-  transcriptPath: string;
-  context: TailContext;
-  lineLimit: number;
-  initialReadBytes: number;
-  maxReadBytes: number;
-  kinds?: Set<TailEventKind> | null;
-  kindQuota?: number;
-}): Promise<TailEvent[]> {
-  let fileSize = 0;
-  try {
-    fileSize = (await stat(input.transcriptPath)).size;
-  } catch {
-    return [];
-  }
-  let lineLimit = Math.max(1, input.lineLimit);
-  let readBytes = Math.max(1, Math.min(input.initialReadBytes, input.maxReadBytes));
-  const kindQuota = input.kinds?.size
-    ? Math.max(1, input.kindQuota ?? 1)
-    : null;
-  const maxLines = kindQuota
-    ? Math.max(lineLimit, RECENT_TRANSCRIPT_KIND_SCAN_MAX_LINES)
-    : lineLimit;
-
-  while (true) {
-    const lines = await readRecentTranscriptLines(input.transcriptPath, lineLimit, readBytes);
-    const parseState: Record<string, unknown> = {};
-    const parsed: TailEvent[] = [];
-    let index = 0;
-    for (const line of lines) {
-      const lineEvents = input.source.parseLine(line, {
-        ...input.context,
-        lineOffset: index,
-        state: parseState,
-      });
-      index++;
-      for (const event of parsedEventsToArray(lineEvents)) parsed.push(compactEvent(event));
-    }
-
-    const matchingCount = kindQuota
-      ? parsed.reduce((count, event) => count + (input.kinds!.has(event.kind) ? 1 : 0), 0)
-      : 0;
-    const exhaustedFile = readBytes >= fileSize && lines.length < lineLimit;
-    if (!kindQuota || matchingCount >= kindQuota || exhaustedFile) return parsed;
-
-    const nextLineLimit = Math.min(maxLines, lineLimit * 2);
-    const nextReadBytes = Math.min(input.maxReadBytes, readBytes * 2);
-    if (nextLineLimit === lineLimit && nextReadBytes === readBytes) return parsed;
-    lineLimit = nextLineLimit;
-    readBytes = nextReadBytes;
-  }
-}
-
 function rememberTranscriptEvent(
   events: TailEvent[],
   seenEvents: Set<string>,
   event: TailEvent,
   dedupeKey?: string,
 ): void {
-  const compacted = compactEvent(event);
+  const compacted = compactEvent(event, compactReplayedRaw);
   const key = dedupeKey ?? compacted.id;
   if (seenEvents.has(key)) return;
   seenEvents.add(key);
@@ -2093,13 +2111,13 @@ function rememberTranscriptEvent(
  * the larger session replay (and their line budgets), so a cheap list read can
  * never truncate a later detail view. Files touched within the active-grace
  * window fall back to the prior memo so a hot file does not trigger a re-read
- * on every poll; concurrent callers share one load. The replay path is the bulk
- * cost of `/v1/tail/recent` and used to repeat the whole read+parse per request.
+ * on every poll; concurrent callers share one load. When the file did change,
+ * `load` gets what the last replay kept, so it can parse only the new lines.
  */
 async function memoizedTranscriptReplay(
   transcriptPath: string,
   variant: string,
-  load: () => Promise<TailEvent[] | null>,
+  load: (kept: KeptReplay | null) => Promise<TailEvent[] | TranscriptReplay | null>,
   dependency?: TranscriptReplayDependencyFingerprint,
 ): Promise<TailEvent[]> {
   const cacheKey = `${transcriptPath}\u0000${variant}`;
@@ -2109,7 +2127,7 @@ async function memoizedTranscriptReplay(
   try {
     stats = await stat(transcriptPath);
   } catch {
-    transcriptReplayMemo.delete(cacheKey);
+    forgetTranscriptReplay(cacheKey);
     return [];
   }
   const fingerprint = [
@@ -2133,22 +2151,14 @@ async function memoizedTranscriptReplay(
     }
   }
   const promise = (async () => {
-    const events = await load();
-    if (events === null) {
+    const loaded = await load(cached?.kept ?? null);
+    if (loaded === null) {
       // Never cache an unavailable read against this fingerprint; serve prior
       // cached events if available so a transient store lock self-heals next read.
       return cached ? [...cached.events] : [];
     }
-    transcriptReplayMemo.delete(cacheKey);
-    transcriptReplayMemo.set(cacheKey, {
-      events: [...events],
-      fingerprint,
-    });
-    while (transcriptReplayMemo.size > TRANSCRIPT_REPLAY_MEMO_MAX_ENTRIES) {
-      const oldest = transcriptReplayMemo.keys().next().value;
-      if (typeof oldest !== "string") break;
-      transcriptReplayMemo.delete(oldest);
-    }
+    const { events, kept } = Array.isArray(loaded) ? { events: loaded, kept: null } : loaded;
+    rememberTranscriptReplay(cacheKey, { events: [...events], fingerprint, kept });
     return events;
   })().finally(() => transcriptReplayInFlight.delete(cacheKey));
   transcriptReplayInFlight.set(cacheKey, promise);
@@ -2211,7 +2221,7 @@ async function appendWatcherTranscriptEvents(
   const parsed = await memoizedTranscriptReplay(
     transcriptPath,
     `recent:lines:${source.name}:${replayContextKey(transcript, process)}:${lineLimit}:${RECENT_TRANSCRIPT_READ_BYTES}:${kindKey}:${options?.kindQuota ?? ""}`,
-    () => parseRecentTranscriptLineEvents({
+    (kept) => replayTranscript({
       source,
       transcriptPath,
       context: {
@@ -2228,7 +2238,8 @@ async function appendWatcherTranscriptEvents(
         : RECENT_TRANSCRIPT_READ_BYTES,
       kinds: options?.kinds,
       kindQuota: options?.kindQuota,
-    }),
+      compact: (event) => compactEvent(event),
+    }, kept),
   );
   for (const event of parsed) {
     if (options?.kinds?.size && !options.kinds.has(event.kind)) continue;
@@ -2408,7 +2419,7 @@ async function parseTranscriptSessionEvents(
 
   const store = source.parseFile ? source.readStoreState?.(transcript) : undefined;
   if (store === null) return [];
-  const parsed = await memoizedTranscriptReplay(transcript.transcriptPath, replayVariant, async () => {
+  const parsed = await memoizedTranscriptReplay(transcript.transcriptPath, replayVariant, async (kept) => {
     if (source.parseFile) {
       const text = store !== undefined
         ? ""
@@ -2419,7 +2430,7 @@ async function parseTranscriptSessionEvents(
       return parsedEventsToArray(raw)
         .map(redactTailEvent);
     }
-    return parseRecentTranscriptLineEvents({
+    return replayTranscript({
       source,
       transcriptPath: transcript.transcriptPath,
       context: ctxBase,
@@ -2428,7 +2439,8 @@ async function parseTranscriptSessionEvents(
       maxReadBytes,
       kinds: options?.kinds,
       kindQuota: options?.kindQuota,
-    });
+      compact: (event) => compactEvent(event),
+    }, kept);
   }, source.parseFile ? store ?? { size: transcript.size, mtimeMs: transcript.mtimeMs } : undefined);
 
   return parsed

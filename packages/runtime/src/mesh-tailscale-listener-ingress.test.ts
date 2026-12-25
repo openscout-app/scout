@@ -69,6 +69,7 @@ const meshManagementRoutes = [
   ["POST", "/v1/mesh/approvals/config"],
   ["GET", "/v1/mesh/diagnostics"],
   ["POST", "/v1/mesh/ping"],
+  ["GET", "/v1/mesh/peer-read"],
   ["GET", "/v1/mesh/bridge"],
   ["POST", "/v1/mesh/bridge/config"],
   ["POST", "/v1/mesh/bridge/control"],

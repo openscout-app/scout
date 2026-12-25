@@ -12,7 +12,7 @@ import {
   openScoutBrokerEventStream,
   requestScoutBrokerJson,
 } from "./broker-api.js";
-import { resolveBrokerSocketPathForBaseUrl } from "./broker-process-manager.js";
+import { resolveBrokerSocketPathForBaseUrl } from "./broker-socket-path.js";
 
 export type BrokerFlightWaitRecord = {
   id: string;

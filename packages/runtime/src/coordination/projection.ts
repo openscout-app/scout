@@ -4,13 +4,14 @@ import {
   isValidWorkloadId, sessionTaskHeadline, taskReadyOf, taskSubjectOf, workClaimOf, workRevisionOf, workSwarmNodeOf, workSwarmRootOf,
   type A2APendingApprovalRecord, type CoordinationBase, type CoordinationChat,
   type CoordinationDecision, type CoordinationFlight, type CoordinationItem, type CoordinationMapNode,
-  type CoordinationScope, type CoordinationWorkload, type InvocationRequest, type OperatorCardView,
+  type CoordinationScope, type CoordinationWorkload, type InvocationRequest, type OperatorCardView, type QuestionRecord,
   type WorkCounts, type WorkItemRecord, type WorkRollup,
 } from "@openscout/protocol";
 import { invocationWorkId, newestWorkFlight } from "../broker-failed-work.js";
 import type { ControlPlaneSqliteDatabase } from "../sqlite-adapter.js";
 import type { SpineReaderPool } from "../spine/reader.js";
 import type { PeerMirrorRow, SpinePeerMirror } from "../spine/peer-mirror.js";
+import type { LiveSet } from "./live-set.js";
 import { Sources, TOP, type Chunk, type Row, type Run } from "./sources.js";
 
 export type Inputs = {
@@ -67,32 +68,40 @@ export function versioned(row: CoordinationBase) {
   return row;
 }
 
+/** What a rollup counts of one item. */
+export type Branch = Matched & Pick<CoordinationItem, "group" | "parentRef"> & { failed: boolean };
+export function branch({ ref, reach, authority, source, executionMode, group, parentRef, sourceState, waitingOn }: CoordinationItem): Branch {
+  return { ref, reach, authority, source, executionMode, group, parentRef,
+    failed: sourceState === "failed" || waitingOn?.kind === "failed_run" };
+}
+
 /** Count each descendant once, bottom-up. Cyclic legacy parents cannot recurse forever. */
-function rollups(nodes: CoordinationMapNode[]) {
-  const byRef = new Map(nodes.map(n => [n.item.ref, n]));
+function rollups(nodes: Branch[]) {
+  const byRef = new Map(nodes.map(n => [n.ref, n]));
   const totals = new Map<string, WorkRollup>();
   const pending = new Map<string, number>();
-  for (const { item } of nodes) if (item.parentRef) pending.set(item.parentRef, (pending.get(item.parentRef) ?? 0) + 1);
-  const queue = nodes.filter(n => !pending.has(n.item.ref));
-  for (const { item } of queue) {
-    const parent = item.parentRef && byRef.get(item.parentRef);
+  for (const { parentRef } of nodes) if (parentRef) pending.set(parentRef, (pending.get(parentRef) ?? 0) + 1);
+  const queue = nodes.filter(n => !pending.has(n.ref));
+  for (const node of queue) {
+    const parent = node.parentRef && byRef.get(node.parentRef);
     if (!parent) continue;
-    const own = totals.get(item.ref);
-    const total = totals.get(parent.item.ref) ?? { childCount: 0, activeCount: 0, blockedCount: 0, failedCount: 0 };
+    const own = totals.get(node.ref);
+    const total = totals.get(parent.ref) ?? { childCount: 0, activeCount: 0, blockedCount: 0, failedCount: 0 };
     total.childCount += 1 + (own?.childCount ?? 0);
-    total.activeCount += Number(item.group === "working" || item.group === "yours") + (own?.activeCount ?? 0);
-    total.blockedCount += Number(item.group === "blocked") + (own?.blockedCount ?? 0);
-    total.failedCount += Number(item.sourceState === "failed" || item.waitingOn?.kind === "failed_run") + (own?.failedCount ?? 0);
-    totals.set(parent.item.ref, total);
-    const left = pending.get(parent.item.ref)! - 1;
-    pending.set(parent.item.ref, left);
+    total.activeCount += Number(node.group === "working" || node.group === "yours") + (own?.activeCount ?? 0);
+    total.blockedCount += Number(node.group === "blocked") + (own?.blockedCount ?? 0);
+    total.failedCount += Number(node.failed) + (own?.failedCount ?? 0);
+    totals.set(parent.ref, total);
+    const left = pending.get(parent.ref)! - 1;
+    pending.set(parent.ref, left);
     if (!left) queue.push(parent);
   }
   return { totals, complete: queue.length === nodes.length };
 }
 
-export function matches(scopes: Map<string, Scope>, filters: Filters, row: CoordinationBase) {
-  const context = scopes.get(row.ref);
+/** The fields of a row that a filter reads beyond its scope. */
+export type Matched = Pick<CoordinationBase, "ref" | "reach" | "authority" | "source" | "executionMode">;
+export function matches(context: Scope | undefined, filters: Filters, row: Matched) {
   return Object.entries(filters).every(([key, value]) => {
     switch (key) {
       case "reach": case "authority": case "source": case "executionMode": return row[key] === value;
@@ -108,7 +117,7 @@ export function matches(scopes: Map<string, Scope>, filters: Filters, row: Coord
  * Shared joins for one build. It loads only the records a surface asks for,
  * plus the records those reference, in batches. It never reads a table whole.
  */
-class Model {
+export class Model {
   readonly src: Sources;
   readonly local: string;
   readonly peers: Set<string>;
@@ -116,6 +125,8 @@ class Model {
   readonly scopes = new Map<string, Scope>();
   readonly decisions: CoordinationDecision[] = [];
   partial = false;
+  /** Refs of the items, and ids of the asks, that made this view partial. */
+  readonly doubts = new Set<string>();
   expires = Infinity;
   private readonly work: Record<string, WorkItemRecord> = Object.create(null);
   private readonly absent = new Set<string>();
@@ -129,6 +140,8 @@ class Model {
   private readonly shows = new Set<string>();
   private readonly showsChecked = new Set<string>();
   private readonly loops = new Map<string, Set<string>>();
+  /** Every member of the swarms read so far, finished ones too, by its root. */
+  readonly swarmOf = new Map<string, string>();
   private readonly synced = new Map<string, boolean>();
   /** Items already built, by work item or ask: a second feed that reaches one reuses it. */
   private readonly built = new Map<string, CoordinationMapNode>();
@@ -166,6 +179,11 @@ class Model {
     const stale = !this.synced.get(node);
     if (stale) this.partial = true;
     return stale;
+  }
+
+  private doubt(id: string) {
+    this.partial = true;
+    this.doubts.add(id);
   }
 
   private showRefs(meta: Row) {
@@ -215,7 +233,7 @@ class Model {
     if (!wanted.length) return;
     for (const id of wanted) { this.runs.set(id, []); this.hops.set(id, []); }
     for (const run of this.src.flightsByInvocation(wanted)) {
-      if (!VALID_RUN.has(run.state)) { this.partial = true; continue; }
+      if (!VALID_RUN.has(run.state)) { this.doubt(run.invocationId); continue; }
       this.runs.get(run.invocationId)?.push(run);
     }
     // One order for every reader: generation, then ID, newest first.
@@ -229,27 +247,32 @@ class Model {
         nextAttemptAt: number(d.nextAttemptAt ?? d.metadata?.nextAttemptAt) });
     }
   }
+  /** Every ask that names this work item, as loaded with it. */
+  asksOf(workId: string) { return this.linked.get(workId) ?? []; }
   runsOf(askId: string) { return this.runs.get(askId) ?? []; }
   hopsOf(askId: string) { return this.hops.get(askId) ?? []; }
 
-  /** Swarm loops need the complete sibling set of each root: its task list and its children. */
+  /**
+   * Swarm loops need the complete sibling set of each root: its task list and
+   * its children. Never whatever else is loaded, or a loop would depend on
+   * which page read it.
+   */
   private loadLoops(roots: string[]) {
     const wanted = roots.filter(root => !this.loops.has(root));
     if (!wanted.length) return;
     this.loadWork(wanted);
-    this.addWork(this.src.children(wanted));
+    const children = this.src.children(wanted);
+    this.addWork(children);
     this.loadWork(wanted.flatMap(root => workSwarmRootOf(this.work[root])?.taskWorkIds ?? []));
     const siblings = new Map<string, string[]>(wanted.map(root => [root, []]));
-    for (const w of Object.values(this.work)) {
-      const node = workSwarmNodeOf(w);
-      if (node && siblings.has(node.rootWorkId)) siblings.get(node.rootWorkId)!.push(w.id);
-    }
+    for (const { id, parentId } of children) siblings.get(parentId!)?.push(id);
     for (const [root, ids] of siblings) {
-      const ordered = new Set([...(workSwarmRootOf(this.work[root])?.taskWorkIds ?? []), ...ids.sort()]);
       const graph = new Map<string, { needs: string[] }>();
-      for (const id of ordered) {
+      for (const id of [...workSwarmRootOf(this.work[root])?.taskWorkIds ?? [], ...ids.sort()]) {
         const node = workSwarmNodeOf(this.work[id]);
-        if (node?.rootWorkId === root) graph.set(id, node);
+        if (node?.rootWorkId !== root || graph.has(id)) continue;
+        graph.set(id, node);
+        this.swarmOf.set(id, root);
       }
       this.loops.set(root, computeSwarmBackEdges(graph));
     }
@@ -271,7 +294,7 @@ class Model {
       const id = invocationWorkId(ask);
       if (id && this.work[id]) want.add(id);
       else {
-        if (id) this.partial = true;
+        if (id) this.doubt(ask.id);
         unlinked.push(ask);
       }
     }
@@ -320,7 +343,8 @@ class Model {
     const group = !held && owner === operator && (!terminal || acceptance || pending) ? "yours"
       : held || unmetNeeds.length || w?.waitingOn || w?.state === "waiting" || run?.state === "waiting" || uncertain
         || (!terminal && run?.state === "failed") ? "blocked" : terminal && !acceptance ? "done" : "working";
-    if (!owner && !terminal) this.partial = true;
+    const ref = this.ref(w ? "work" : "invocation", w?.id ?? ask!.id);
+    if (!owner && !terminal) this.doubt(ref);
     const conversation = w?.conversationId ?? ask?.conversationId;
     const parent = w && this.rootOf(w);
     const waiting = w?.waitingOn;
@@ -348,7 +372,7 @@ class Model {
     const edges: CoordinationMapNode["edges"] = [];
     if (item.parentRef) edges.push({ source: item.ref, target: item.parentRef, kind: "parent", loop: false, boundary: false });
     for (const kind of ["needs","feedsBackTo"] as const) for (const id of new Set(node?.[kind])) {
-      if (!work[id]) { this.partial = true; continue; }
+      if (!work[id]) { this.doubt(ref); continue; }
       edges.push({ source: item.ref, kind, target: this.workRef(id), boundary: false,
         loop: kind === "feedsBackTo" || !!back?.has(id + "->" + w!.id) });
     }
@@ -378,6 +402,49 @@ class Model {
       clusterKey: text(meta.clusterKey), policyKey: text(meta.policyKey) };
     this.scopes.set(row.ref, scope);
     this.decisions.push(row);
+  }
+
+  /** The decisions these open questions ask for. A question that needs no answer from the operator makes none. */
+  questions(questions: QuestionRecord[]) {
+    const { src, local } = this;
+    const messageIds = questions.flatMap(q => text(q.metadata?.operatorNeedMessageId) ?? []);
+    const messages = src.messages(messageIds);
+    const byMessage = new Map(src.invocationsByMessage(messageIds).filter(a => a.messageId).map(a => [a.messageId!, a]));
+    this.addAsks([...byMessage.values()]);
+    this.loadRuns([...byMessage.values()].map(a => a.id));
+    return questions.map(q => {
+      const messageId = text(q.metadata?.operatorNeedMessageId);
+      const ask = messageId ? byMessage.get(messageId) : undefined;
+      const made = this.decisions.length;
+      this.question(q, messageId, messageId ? messages.get(messageId) : undefined, ask, local);
+      return { question: q, messageId, ask, decision: this.decisions.length > made ? this.decisions.at(-1) : undefined };
+    });
+  }
+  private question(q: QuestionRecord, messageId: string | undefined, msg: Row | undefined, ask: InvocationRequest | undefined, local: string) {
+    const meta = q.metadata ?? {};
+    if (q.answer || meta.decisionAnswer || (Array.isArray(meta.decisionRequests) && meta.decisionRequests.length)) return;
+    const signal = object(object(msg?.metadata).operatorSignal ?? meta.operatorSignal);
+    if ((messageId || signal.kind) && (signal.kind !== "need" || signal.blocking !== true)) return;
+    if (ask && this.runsOf(ask.id).some(f => f.metadata?.operatorOutcome === "proceeded_with_default")) return;
+    const p = object(meta.permissionRequest);
+    if ((p.nodeId && p.nodeId !== local) || object(meta.permissionActuation).status === "attempt") return;
+    const card = object(meta.operatorCard);
+    const permission = Boolean(text(p.version));
+    const choices = permission ? strings(p.decisions).filter(v => ["once","project","user","deny"].includes(v))
+      : card.kind === "decision" ? ["pick","something_else","show_more"]
+      : card.kind === "permission" && Array.isArray(card.answers)
+        ? card.answers.map(a => object(a).kind).filter((v): v is string => v === "allow_once" || v === "allow_always" || v === "deny") : [];
+    const kind = !choices.length ? "thread" : permission ? "permission" : "card";
+    const subject = this.base("question", q.id, q.updatedAt, local, ask, meta);
+    const deadline = number(p.expiresAt ?? meta.expiresAt ?? ask?.metadata?.operatorAnswerDeadline);
+    const options = Array.isArray(card.options)
+      ? card.options.slice(0, 16).flatMap(o => text(object(o).label) ?? []) : choices;
+    const context = { ...ask?.metadata, ...meta };
+    this.index(subject, context, q.conversationId);
+    this.decision(subject, kind, text(q.title) ?? "Question", text(q.summary) ?? "Open thread",
+      choices.length ? choices : ["open"], context, this.scopes.get(subject.ref)!, deadline ?? null,
+      kind === "thread" ? undefined : { id: q.id, createdAt: q.createdAt, state: "open",
+        plain: { question: text(card.question ?? q.summary ?? q.title) ?? "Question", options, answerDeadline: deadline } });
   }
 
   /** A shared work item mirrored from a peer. */
@@ -454,17 +521,21 @@ export class Lazy {
   sorted: Item[] = [];
   safe = 0;
   bytes = 0;
+  /** Loaded items by the parent they name. */
+  private readonly children = new Map<string, Branch[]>();
 
+  /** A surface of work items passes the live set: a rollup counts open descendants no page has read. */
   constructor(private readonly chunk: number, readonly model: Model, private readonly filters: Filters,
-    private readonly nodes = false) {}
+    private readonly live?: LiveSet) {}
 
   get size() { return this.known.size; }
   add(rows: Item[]) {
     for (const row of rows) {
       const base = rowBase(row);
-      if (this.known.has(base.ref) || !matches(this.model.scopes, this.filters, base)) continue;
+      if (this.known.has(base.ref) || !matches(this.model.scopes.get(base.ref), this.filters, base)) continue;
       this.known.add(base.ref);
       this.fresh.push(row);
+      if (this.live && "item" in row && row.item.parentRef) append(this.children, row.item.parentRef, branch(row.item));
       this.bytes += 512 + JSON.stringify(row).length;
     }
   }
@@ -478,15 +549,22 @@ export class Lazy {
     }
     let safe = this.safe;
     while (safe < this.sorted.length && rowBase(this.sorted[safe]!).updatedAt >= floor) safe++;
-    if (this.nodes && safe > this.safe) this.rollup(safe);
+    if (this.live && safe > this.safe) this.rollup(this.live, safe);
     this.safe = safe;
   }
-  /** Rollups over every known node; rows already final keep theirs. */
-  private rollup(safe: number) {
-    const nodes = this.sorted as CoordinationMapNode[];
-    const { totals, complete } = rollups(nodes);
+  /** Rollups of the rows about to become final, over their loaded and live descendants only. */
+  private rollup(live: LiveSet, safe: number) {
+    const rows = (this.sorted as CoordinationMapNode[]).slice(this.safe, safe);
+    const tree = new Map<string, Branch>();
+    const queue = rows.map(row => branch(row.item));
+    for (const node of queue) {
+      if (tree.has(node.ref)) continue;
+      tree.set(node.ref, node);
+      queue.push(...this.children.get(node.ref) ?? [], ...live.children(node.ref, this.filters));
+    }
+    const { totals, complete } = rollups([...tree.values()]);
     if (!complete) this.model.partial = true;
-    for (const node of nodes.slice(this.safe, safe)) {
+    for (const node of rows) {
       const total = totals.get(node.item.ref);
       if (total) node.rollup = node.item.rollup = total;
     }
@@ -515,47 +593,26 @@ function feed<T>(read: (before: number, limit: number) => Chunk<T>, take: (rows:
 
 export type Surface = { lazy: Lazy; model: Model; counts?: WorkCounts; total?: number };
 
-/** Open work and everything the operator must act on: the set every Work read starts from. */
-function active(model: Model) {
-  const open = model.src.openWork();
-  const accepting = model.src.pendingAcceptance();
-  model.addWork([...open, ...accepting]);
-  const runs = [...model.src.activeFlights(), ...model.src.readyFlights()];
-  const owners = model.owners(runs);
-  // An ask has no flight only until dispatch writes one, so new asks cover it.
-  const fresh = model.src.recentInvocations(TOP, RECENT_ASKS).rows;
-  model.addAsks(fresh);
-  return model.materialize([...open, ...accepting].map(w => w.id).concat(owners.work), [...owners.asks, ...fresh.map(a => a.id)]);
-}
-const RECENT_ASKS = 64;
-
-/** Work counts: exact over open work; finished history is counted, not read. */
-function counts(model: Model, nodes: CoordinationMapNode[], filters: Filters) {
-  const counts: WorkCounts = { yours: 0, working: 0, blocked: 0, done: 0 };
-  const rows = nodes.filter(n => matches(model.scopes, filters, n.item));
-  for (const { item } of rows) counts[item.group]++;
-  const scoped = Object.keys(filters).some(key => key !== "lens");
-  if (scoped) return counts;
-  // Every work item and every ask without one is an item. Those not read are finished.
-  let read = 0;
-  for (const { item } of rows) {
-    const ask = item.invocationId ? model.getAsk(item.invocationId) : undefined;
-    if (item.workId || (ask && !invocationWorkId(ask))) read++;
-  }
-  counts.done += Math.max(0, model.src.workCount() + model.src.unlinkedCount() - read);
-  for (const { origin, status, n } of model.src.mirror.coordinationWorkStates()) {
-    if (!model.peers.has(origin)) continue;
-    counts[status === "done" || status === "cancelled" ? "done" : status === "waiting" ? "blocked" : "working"] += n;
-  }
+/** Work counts: exact over the live set; finished history is counted, not read. */
+function counts(model: Model, live: LiveSet, filters: Filters) {
+  const { groups: counts, listed } = live.counts(filters);
+  if (Object.keys(filters).length) return counts;
+  // Every work item and every ask without one is an item. Those not live are finished.
+  counts.done += Math.max(0, model.src.workCount() + model.src.unlinkedCount() - listed);
+  for (const { group, n } of model.src.mirror.coordinationWorkCounts(model.peers)) counts[group] += n;
   return counts;
 }
 
-export function workSurface(input: Inputs, now: number, filters: Filters, chunk: number): Surface {
+/**
+ * Work, asks and flights newest first. A page reads only its own rows: the
+ * live set answers the counts and rollups, so open work is never loaded whole.
+ */
+export function workSurface(input: Inputs, now: number, filters: Filters, chunk: number, live: LiveSet): Surface {
   const model = new Model(input, now);
   const { lens = "list", ...rows } = filters;
-  const open = active(model);
-  const totals = counts(model, open, rows);
-  const lazy = new Lazy(chunk, model, rows, lens !== "flights");
+  model.partial = live.partial;
+  const totals = counts(model, live, rows);
+  const lazy = new Lazy(chunk, model, rows, lens === "flights" ? undefined : live);
   if (lens === "flights") {
     lazy.feeds.push(feed(model.src.recentFlights.bind(model.src), runs => {
       const owners = model.owners(runs);
@@ -565,8 +622,9 @@ export function workSurface(input: Inputs, now: number, filters: Filters, chunk:
     }));
     return { lazy, model, counts: totals };
   }
+  // An item's time is the newest of its record, its ask and its flight, so one of these reaches it in order.
   lazy.feeds.push(
-    feed(model.src.finishedWork.bind(model.src), work => { model.addWork(work); lazy.add(model.materialize(work.map(w => w.id))); }),
+    feed(model.src.recentWork.bind(model.src), work => { model.addWork(work); lazy.add(model.materialize(work.map(w => w.id))); }),
     feed(model.src.recentFlights.bind(model.src), runs => { const o = model.owners(runs); lazy.add(model.materialize(o.work, o.asks)); }),
     feed(model.src.recentInvocations.bind(model.src), asks => {
       model.addAsks(asks);
@@ -577,7 +635,6 @@ export function workSurface(input: Inputs, now: number, filters: Filters, chunk:
     lazy.feeds.push(feed((before, limit) => model.src.mirrorRecent("work", before, limit),
       mirrored => lazy.add(mirrored.flatMap(m => model.mirrorItem(m) ?? []))));
   }
-  lazy.add(open);
   return { lazy, model, counts: totals };
 }
 
@@ -606,44 +663,18 @@ export function chatSurface(input: Inputs, now: number, filters: Filters, chunk:
   return { lazy, model };
 }
 
-/** Every open decision: open questions, pending Ready, pending acceptance and A2A approvals. All are bounded sets. */
-export function inboxSurface(input: Inputs, now: number, filters: Filters): Surface {
+/** Every open decision. The live set holds those of questions and items; A2A approvals are held by their own store. */
+export function inboxSurface(input: Inputs, now: number, filters: Filters, live: LiveSet): Surface {
   const model = new Model(input, now);
-  const { src, local, operator } = model;
-  const questions = src.openQuestions(operator);
-  const messageIds = questions.flatMap(q => text(q.metadata?.operatorNeedMessageId) ?? []);
-  const messages = src.messages(messageIds);
-  const byMessage = new Map(src.invocationsByMessage(messageIds).filter(a => a.messageId).map(a => [a.messageId!, a]));
-  model.addAsks([...byMessage.values()]);
-  model.loadRuns([...byMessage.values()].map(a => a.id));
-  for (const q of questions) {
-    const meta = q.metadata ?? {};
-    if (q.answer || meta.decisionAnswer || (Array.isArray(meta.decisionRequests) && meta.decisionRequests.length)) continue;
-    const messageId = text(meta.operatorNeedMessageId);
-    const msg = messageId ? messages.get(messageId) : null;
-    const signal = object(object(msg?.metadata).operatorSignal ?? meta.operatorSignal);
-    if ((messageId || signal.kind) && (signal.kind !== "need" || signal.blocking !== true)) continue;
-    const ask = messageId ? byMessage.get(messageId) : undefined;
-    if (ask && model.runsOf(ask.id).some(f => f.metadata?.operatorOutcome === "proceeded_with_default")) continue;
-    const p = object(meta.permissionRequest);
-    if ((p.nodeId && p.nodeId !== local) || object(meta.permissionActuation).status === "attempt") continue;
-    const card = object(meta.operatorCard);
-    const permission = Boolean(text(p.version));
-    const choices = permission ? strings(p.decisions).filter(v => ["once","project","user","deny"].includes(v))
-      : card.kind === "decision" ? ["pick","something_else","show_more"]
-      : card.kind === "permission" && Array.isArray(card.answers)
-        ? card.answers.map(a => object(a).kind).filter((v): v is string => v === "allow_once" || v === "allow_always" || v === "deny") : [];
-    const kind = !choices.length ? "thread" : permission ? "permission" : "card";
-    const subject = model.base("question", q.id, q.updatedAt, local, ask, meta);
-    const deadline = number(p.expiresAt ?? meta.expiresAt ?? ask?.metadata?.operatorAnswerDeadline);
-    const options = Array.isArray(card.options)
-      ? card.options.slice(0, 16).flatMap(o => text(object(o).label) ?? []) : choices;
-    const context = { ...ask?.metadata, ...meta };
-    model.index(subject, context, q.conversationId);
-    model.decision(subject, kind, text(q.title) ?? "Question", text(q.summary) ?? "Open thread",
-      choices.length ? choices : ["open"], context, model.scopes.get(subject.ref)!, deadline ?? null,
-      kind === "thread" ? undefined : { id: q.id, createdAt: q.createdAt, state: "open",
-        plain: { question: text(card.question ?? q.summary ?? q.title) ?? "Question", options, answerDeadline: deadline } });
+  const { local } = model;
+  model.partial = live.partialInbox;
+  for (const { row, scope } of live.decisions()) {
+    if (row.expiresAt !== null) {
+      if (row.expiresAt <= now) continue;
+      model.expires = Math.min(model.expires, row.expiresAt);
+    }
+    model.scopes.set(row.ref, scope);
+    model.decisions.push(row);
   }
   for (const a of input.approvals()) {
     const subject = model.base("effect", a.approvalId, Date.parse(a.createdAt), local, undefined, { workloadId: a.workloadId });
@@ -653,11 +684,6 @@ export function inboxSurface(input: Inputs, now: number, filters: Filters): Surf
     model.decision(subject, "effect", "Approve external task", text(a.text) ?? "External request",
       ["approve", "deny"], {}, { reach: "outside" }, Date.parse(a.expiresAt));
   }
-  // Ready and acceptance decisions come from their items, which need the full join.
-  const accepting = src.pendingAcceptance();
-  model.addWork(accepting);
-  const owners = model.owners(src.readyFlights());
-  model.materialize(accepting.map(w => w.id).concat(owners.work), owners.asks);
   const lazy = new Lazy(0, model, filters);
   lazy.add(model.decisions);
   return { lazy, model, total: lazy.size };

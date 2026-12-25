@@ -79,6 +79,18 @@ function rememberSessionModel(key: string, model: string): void {
   }
 }
 
+/** Record that a session's transcript names this model. */
+export function rememberTranscriptModel(
+  source: string,
+  sessionId: string,
+  model: string,
+  transcript?: DiscoveredTranscript,
+): void {
+  const key = sessionKey(source, sessionId);
+  if (key) rememberSessionModel(key, model);
+  if (transcript) transcript.model = model;
+}
+
 /** The latest model seen for a session, if any event named one. */
 export function latestTailSessionModel(source: string, sessionId: string | null | undefined): string | null {
   const key = sessionKey(source, sessionId);
@@ -99,8 +111,7 @@ export function stampSessionModels(
     const named = modelFromTailRaw(event.raw) ?? modelString(event.model);
     if (named) {
       if (state) state[STATE_KEY] = named;
-      if (key) rememberSessionModel(key, named);
-      if (ctx?.transcript) ctx.transcript.model = named;
+      rememberTranscriptModel(event.source, event.sessionId, named, ctx?.transcript);
       return event.model === named ? event : { ...event, model: named };
     }
     const inherited = (typeof state?.[STATE_KEY] === "string" ? state[STATE_KEY] as string : null)

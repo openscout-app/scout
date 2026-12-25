@@ -123,9 +123,12 @@ for (const signal of ["SIGTERM", "SIGKILL"] as const) {
       await broker.postJson(runtime.baseUrl, "/v1/deliveries/status", { deliveryId: delivery.id, status: "acknowledged", leaseOwner: "requester-test" });
       // Retry the accepted ask and restart again after completion/consumption.
       const retry = await broker.postJson<Receipt>(runtime.baseUrl, "/v1/deliver", request);
-      expect(retry.flight?.id).toBe(before.id);
+      expect(retry).toEqual(ask);
       await stop();
       runtime = await start();
+      // Spine alone remembers the request: same receipt, and no receipt files.
+      expect(await broker.postJson<Receipt>(runtime.baseUrl, "/v1/deliver", request)).toEqual(ask);
+      expect(existsSync(join(runtime.controlHome, "request-receipts"))).toBe(false);
       expect((await current()).flight).toMatchObject({ state: "completed", completedAt: completed.flight.completedAt, output: completed.flight.output });
       await broker.postJson(runtime.baseUrl, "/v1/deliver", reply);
       await assertOnce();

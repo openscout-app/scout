@@ -102,6 +102,42 @@ describe("mesh overview", () => {
     );
   });
 
+  test("the ask check runs beside the state read, and only for machines that are read", async () => {
+    const archieOnly = deps({ [archie.brokerUrl!]: report(archie) });
+    const started: string[] = [];
+    let askStarted!: () => void;
+    const asked = new Promise<void>((resolve) => { askStarted = resolve; });
+    const overview = await loadScoutMeshOverview({}, {
+      ...archieOnly,
+      timeoutMs: 1_000,
+      peerFetch: async (url, path) => {
+        started.push(`${url}${path}`);
+        if (url !== archie.brokerUrl) throw new Error("refused");
+        if (path === "/v1/mesh/observers") { askStarted(); return Response.json({}); }
+        // Answers only once the ask check has been sent, so checks after reads would time out here.
+        await asked;
+        return Response.json(report(archie));
+      },
+      readLocal: async (path, signal) => path === "/v1/trust/peers"
+        ? { peers: [], held: [] }
+        : archieOnly.readLocal!(path, signal),
+    });
+    expect(overview.machines.map((machine) => [machine.host, machine.reach, "ask" in machine ? machine.ask : undefined])).toEqual([
+      [mini.name, "answering", undefined],
+      [archie.name, "answering", { status: "ready" }],
+      [hutch.name, "no_answer", undefined],
+    ]);
+    expect(started.filter((url) => url.endsWith("/v1/mesh/observers")).sort())
+      .toEqual([archie, hutch].map((node) => `${node.brokerUrl}/v1/mesh/observers`));
+
+    started.length = 0;
+    await loadScoutMeshOverview({ askCheck: false }, { ...archieOnly, peerFetch: async (url, path) => {
+      started.push(path);
+      return archieOnly.peerFetch!(url, path);
+    } });
+    expect(started).not.toContain("/v1/mesh/observers");
+  });
+
   test("an older peer without a project list says unknown, not empty", async () => {
     const overview = await loadScoutMeshOverview({ machine: "archie" }, deps({ "http://archie:43110": report(archie) }));
     const row = overview.machines[0]!;

@@ -209,6 +209,41 @@ describe("Wave 0 spine torture fixture and gate:spine harness", () => {
         expect(badSort.passed).toBe(false);
         expect(badSort.violations.some((v) => v.kind === "temp_btree_sort")).toBe(true);
 
+        // An ordered walk of a whole index is its own violation: refused by
+        // default, and allowed only when the query asks for it and has a LIMIT.
+        const walkSql = "SELECT id FROM conversation ORDER BY last_seq DESC, id ASC";
+        const walk = inspectQueryPlan(db, { name: "walk_with_limit", sql: `${walkSql} LIMIT 20`, params: [] });
+        expect(walk.details.some((detail) => /^SCAN conversation USING (COVERING )?INDEX/.test(detail))).toBe(true);
+        expect(walk.passed).toBe(false);
+        expect(walk.violations.map((v) => v.kind)).toEqual(["index_walk"]);
+
+        const allowedWalk = inspectQueryPlan(db, {
+          name: "allowed_walk_with_limit",
+          sql: `${walkSql} LIMIT 20`,
+          params: [],
+          allowWalk: true,
+        });
+        expect(allowedWalk.passed).toBe(true);
+
+        const unboundedWalk = inspectQueryPlan(db, {
+          name: "allowed_walk_without_limit",
+          sql: `${walkSql} -- LIMIT 20`,
+          params: [],
+          allowWalk: true,
+        });
+        expect(unboundedWalk.passed).toBe(false);
+        expect(unboundedWalk.violations.map((v) => v.kind)).toEqual(["index_walk"]);
+        expect(unboundedWalk.violations[0]!.detail).toContain("an allowed walk still needs a LIMIT");
+
+        // allowWalk does not excuse a bare scan.
+        const allowedWalkBareScan = inspectQueryPlan(db, {
+          name: "allowed_walk_bare_scan",
+          sql: "SELECT id, body FROM message WHERE actor_id = ? LIMIT 50",
+          params: ["actor-operator"],
+          allowWalk: true,
+        });
+        expect(allowedWalkBareScan.violations.some((v) => v.kind === "full_table_scan")).toBe(true);
+
         // assertZeroFullScans throws when given bad queries
         expect(() =>
           assertZeroFullScans(db, [

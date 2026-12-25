@@ -1483,7 +1483,7 @@ describe("providers and query MCP tools", () => {
     process.env.OPENSCOUT_CONTROL_HOME = join(isolatedDir, "control");
 
     try {
-      const { searchScoutAgentsForMcp } = await import("./scout-mcp.ts");
+      const { searchScoutAgentsForMcp } = await import("./agent-directory.ts");
       const results = await searchScoutAgentsForMcp({
         currentDirectory: isolatedDir,
         brokerUrl: brokerB.url.toString().replace(/\/$/, ""),

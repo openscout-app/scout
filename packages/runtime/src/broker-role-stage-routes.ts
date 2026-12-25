@@ -538,7 +538,7 @@ export function createBrokerRoleStageRoutes(deps: RoleStageRoutesDeps = {}) {
       const loadedTax = loadScopeTaxonomy({ env });
       const roleStore = getRoleStore();
       const role =
-        roleStore.getCachedRole(slug, workspaceId, contextDir) ??
+        (await roleStore.getCachedRole(slug, workspaceId, contextDir)) ??
         (await roleStore.activateRole(slug, workspaceId, { taxonomy: loadedTax.taxonomy, contextDir }));
       if (!role) {
         return { status: 404, body: { error: "role_not_found", slug } };

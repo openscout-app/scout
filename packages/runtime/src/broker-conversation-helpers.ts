@@ -27,11 +27,12 @@ export function brokerActorDisplayName(
   actorId: string,
   options: {
     operatorActorId?: string;
-    operatorDisplayName?: string;
+    /** Called for the operator only: resolving the name can read a settings file, and lists ask for every agent. */
+    operatorDisplayName?: () => string;
   } = {},
 ): string {
   if (actorId === options.operatorActorId) {
-    return options.operatorDisplayName?.trim() || actorId;
+    return options.operatorDisplayName?.().trim() || actorId;
   }
 
   const agent = snapshot.agents[actorId];

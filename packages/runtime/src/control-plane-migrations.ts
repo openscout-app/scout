@@ -1,4 +1,10 @@
-import { WEB_READ_INDEXES_SQL } from "./web-read-indexes.js";
+import {
+  AGENT_ENDPOINT_SESSION_INDEX_SQL,
+  INVOCATION_FLIGHT_ACTIVITY_INDEX_SQL,
+  NOT_NULL_EPOCH_INDEXES,
+  PAIRING_ROSTER_READ_INDEXES_SQL,
+  WEB_READ_INDEXES_SQL,
+} from "./web-read-indexes.js";
 import { VERCEL_BOARD_CUSTODY_ROLES_SQL, VERCEL_BOARD_LEADS_SQL, VERCEL_BOARD_ROLES_SQL, VERCEL_BOARD_ROOM_ROUTER_SQL, VERCEL_BOARD_SQLITE_SCHEMA } from "./vercel-board/schema.js";
 import { INTEGRATION_SETUP_SQLITE_SCHEMA } from "./integration-setup-schema.js";
 import { GUEST_GRANTS_SQLITE_SCHEMA } from "./guest-access.js";
@@ -546,6 +552,18 @@ WHERE latest.invocation_id = inv.id
     apply(database) { database.exec(WEB_READ_INDEXES_SQL); },
   },
   {
+    // Additive partial indexes, so no CONTROL_PLANE_SCHEMA_VERSION bump.
+    // Readers work without them, through slower plans.
+    id: "pairing-roster-read-indexes",
+    description: "Indexes live (not retired or stale) agents and direct conversations by natural key for the pairing roster reads.",
+    apply(database) {
+      if (hasTable(database, "agents") && hasColumn(database, "agents", "metadata_json")
+        && hasTable(database, "conversations") && hasColumn(database, "conversations", "metadata_json")) {
+        database.exec(PAIRING_ROSTER_READ_INDEXES_SQL);
+      }
+    },
+  },
+  {
     id: "vercel-board-custodian-state",
     description: "Adds custodian-local Vercel Board cursors, versions, claim custody, outbox and lease.",
     apply(database) { database.exec(VERCEL_BOARD_SQLITE_SCHEMA); },
@@ -629,7 +647,138 @@ WHERE latest.invocation_id = inv.id
       database.exec(COORDINATION_COLLABORATION_INDEX_SQL);
     },
   },
+  {
+    // Additive indexes, so no CONTROL_PLANE_SCHEMA_VERSION bump. Older builds
+    // ignore them, and recreate idx_thread_events_ts if they still want it.
+    id: "hot-path-page-indexes",
+    description: "Index collaboration pages, per-conversation thread reads and thread retention so no page sorts its whole table.",
+    apply(database) {
+      for (const { table, columns, sql } of HOT_PATH_PAGE_INDEXES) {
+        // A legacy table that predates a column skips its index until it has it.
+        if (hasTable(database, table) && columns.every((column) => hasColumn(database, table, column))) database.exec(sql);
+      }
+      database.exec("DROP INDEX IF EXISTS idx_thread_events_ts");
+    },
+  },
+  {
+    // Additive table and indexes, so no CONTROL_PLANE_SCHEMA_VERSION bump.
+    // The store also creates invocation_dispatch_jobs on open; an older build
+    // ignores the indexes.
+    id: "dispatch-job-and-activity-invocation-indexes",
+    description: "Index dispatch jobs by invocation, live state and retention age, and activity items by invocation.",
+    apply(database) {
+      database.exec(INVOCATION_DISPATCH_JOBS_SQLITE_SCHEMA);
+      if (hasTable(database, "activity_items") && hasColumn(database, "activity_items", "invocation_id")) {
+        database.exec(ACTIVITY_ITEMS_INVOCATION_INDEX_SQL);
+      }
+    },
+  },
+  {
+    // Additive partial index, so no CONTROL_PLANE_SCHEMA_VERSION bump. Older
+    // builds ignore it; the read works without it through a slower plan.
+    id: "agent-endpoint-session-index",
+    description: "Index agent endpoints by harness session id so the attention index seeks the sessions it asks for.",
+    apply(database) {
+      // A legacy table that predates either column skips the index until it has both.
+      if (hasTable(database, "agent_endpoints") && hasColumn(database, "agent_endpoints", "session_id")
+        && hasColumn(database, "agent_endpoints", "updated_at")) {
+        database.exec(AGENT_ENDPOINT_SESSION_INDEX_SQL);
+      }
+    },
+  },
+  {
+    // Additive partial index, so no CONTROL_PLANE_SCHEMA_VERSION bump. Few
+    // deliveries carry an invocation id, so the index stays small.
+    id: "delivery-invocation-index",
+    description: "Index deliveries by invocation so legacy retention can see an ask's open deliveries without a scan.",
+    apply(database) {
+      if (hasTable(database, "deliveries") && hasColumn(database, "deliveries", "invocation_id")) {
+        database.exec(DELIVERY_INVOCATION_INDEX_SQL);
+      }
+    },
+  },
+  {
+    // Additive partial index, so no CONTROL_PLANE_SCHEMA_VERSION bump. The feed asks
+    // which items one conversation opened in a short gap, once per item it lists.
+    id: "collaboration-conversation-created-index",
+    description: "Index work items by conversation and creation time so the feed seeks the tasks a message opened.",
+    apply(database) {
+      if (hasTable(database, "collaboration_records") && hasColumn(database, "collaboration_records", "conversation_id")
+        && hasColumn(database, "collaboration_records", "created_at")) {
+        database.exec(COLLABORATION_CONVERSATION_CREATED_INDEX_SQL);
+      }
+    },
+  },
+  {
+    // Additive indexes, so no CONTROL_PLANE_SCHEMA_VERSION bump. Older builds
+    // ignore them; reads work without them through slower plans.
+    id: "not-null-epoch-and-flight-activity-indexes",
+    description: "Index NOT NULL epoch timestamps in the form a range filter seeks, and flights in their activity order.",
+    apply(database) {
+      // A legacy table that predates a column skips its index until it has it.
+      for (const { table, column, sql } of NOT_NULL_EPOCH_INDEXES) {
+        if (hasTable(database, table) && hasColumn(database, table, column)) database.exec(sql);
+      }
+      if (hasTable(database, "invocations")
+        && ["flight_id", "started_at", "created_at"].every((column) => hasColumn(database, "invocations", column))) {
+        database.exec(INVOCATION_FLIGHT_ACTIVITY_INDEX_SQL);
+      }
+    },
+  },
 ];
+
+/** Deliveries that belong to an invocation; legacy invocation retention seeks it. */
+export const DELIVERY_INVOCATION_INDEX_SQL =
+  "CREATE INDEX IF NOT EXISTS idx_deliveries_invocation ON deliveries (invocation_id, status) WHERE invocation_id IS NOT NULL";
+
+/** Dispatch jobs: one row per job, read by job id, by invocation, and as the live (recoverable) or aged terminal set. */
+export const INVOCATION_DISPATCH_JOBS_SQLITE_SCHEMA = `
+CREATE TABLE IF NOT EXISTS invocation_dispatch_jobs (
+  id TEXT PRIMARY KEY,
+  invocation_id TEXT NOT NULL,
+  status TEXT NOT NULL,
+  updated_at INTEGER NOT NULL,
+  payload_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_invocation_dispatch_jobs_invocation
+  ON invocation_dispatch_jobs (invocation_id, updated_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_invocation_dispatch_jobs_recoverable
+  ON invocation_dispatch_jobs (updated_at, id) WHERE status NOT IN ('completed', 'failed', 'cancelled', 'abandoned');
+CREATE INDEX IF NOT EXISTS idx_invocation_dispatch_jobs_terminal
+  ON invocation_dispatch_jobs (updated_at, id) WHERE status IN ('completed', 'failed', 'cancelled', 'abandoned');
+`;
+
+/** An ask's activity, newest first; also the lookup the invocations ON DELETE CASCADE runs. */
+export const ACTIVITY_ITEMS_INVOCATION_INDEX_SQL =
+  "CREATE INDEX IF NOT EXISTS idx_activity_items_invocation_ts ON activity_items (invocation_id, ts DESC)";
+
+/**
+ * Every collaboration page orders by (created_at, id) or (updated_at, id),
+ * optionally after an equality on kind, kind + state, conversation or record.
+ * Each shape gets an index in that order, so a 200-row page reads 200 index
+ * entries instead of sorting the table in a temp B-tree.
+ * idx_thread_retention (ts, conversation_id, seq, id) covers the retention walk,
+ * which makes the narrower idx_thread_events_ts redundant.
+ */
+export const HOT_PATH_PAGE_INDEXES: ReadonlyArray<{ table: string; columns: readonly string[]; sql: string }> = [
+  ["collaboration_records", "idx_collaboration_records_created_at_id", ["created_at", "id"]],
+  ["collaboration_records", "idx_collaboration_records_kind_updated_at_id", ["kind", "updated_at DESC", "id DESC"]],
+  ["collaboration_records", "idx_collaboration_records_kind_state_created_at_id", ["kind", "state", "created_at", "id"]],
+  ["collaboration_records", "idx_collaboration_records_kind_state_updated_at_id", ["kind", "state", "updated_at DESC", "id DESC"]],
+  ["collaboration_records", "idx_collaboration_records_conversation_updated_at_id", ["conversation_id", "updated_at DESC", "id DESC"]],
+  ["collaboration_events", "idx_collaboration_events_created_at_id", ["created_at", "id"]],
+  ["collaboration_events", "idx_collaboration_events_record_created_at_id", ["record_id", "created_at", "id"]],
+  ["conversations", "idx_conversations_parent_kind", ["parent_conversation_id", "kind"]],
+  ["thread_events", "idx_thread_retention", ["ts", "conversation_id", "seq", "id"]],
+].map(([table, name, keys]) => ({
+  table: table as string,
+  columns: (keys as string[]).map((key) => key.split(" ")[0]!),
+  sql: `CREATE INDEX IF NOT EXISTS ${name} ON ${table} (${(keys as string[]).join(", ")})`,
+}));
+
+/** Partial, so page reads of a conversation, which name no kind, keep the updated_at index. */
+export const COLLABORATION_CONVERSATION_CREATED_INDEX_SQL =
+  "CREATE INDEX IF NOT EXISTS idx_collaboration_records_conversation_work_created ON collaboration_records (conversation_id, created_at, id) WHERE kind = 'work_item'";
 
 export const COORDINATION_COLLABORATION_INDEX_SQL = `
 CREATE INDEX IF NOT EXISTS idx_collaboration_records_open_recent ON collaboration_records (kind, updated_at DESC, id DESC)

@@ -5,7 +5,8 @@
  *   ?since=<ms>&until=<ms>    a slice of the window: changed before `until` too
  *   ?since=<ms>&mark=<ms>     changed: items changed since the mark, and those
  *                             whose conversation got a message since it
- *   &limit=<n>                at most n items, newest change first; default all
+ *   &limit=<n>                at most n items, newest change first; default and
+ *                             cap FEED_WORK_LIMITS.listLimit, so no read walks all history
  *
  * Answers { tasks, gone }. Local callers only, like the post list: the
  * replies it carries are the operator's own conversations.
@@ -39,7 +40,7 @@ export function feedWorkRead(url: URL): ScoutFeedWorkRead {
   const until = time(url, "until");
   if (until !== undefined && mark !== undefined) throw new FeedWorkError("invalid_feed_work_until");
   const rawLimit = url.searchParams.get("limit");
-  const limit = rawLimit === null ? -1 : Number(rawLimit);
+  const limit = rawLimit === null ? FEED_WORK_LIMITS.listLimit : Number(rawLimit);
   if (rawLimit !== null && (!Number.isSafeInteger(limit) || limit < 1 || limit > FEED_WORK_LIMITS.listLimit)) {
     throw new FeedWorkError("invalid_feed_work_limit");
   }

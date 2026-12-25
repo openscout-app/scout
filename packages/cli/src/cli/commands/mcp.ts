@@ -199,7 +199,7 @@ export async function runMcpCommand(
   if (options.enableNotifications) {
     context.env.OPENSCOUT_MCP_ENABLE_NOTIFICATIONS = "1";
   }
-  const { runScoutMcpServer } = await import("../../mcp/scout-mcp.ts");
+  const { runScoutMcpServer } = await import("../../mcp/launch.ts");
   await runScoutMcpServer({
     defaultCurrentDirectory: options.currentDirectory,
     explicitContextRoot: options.explicitContextRoot,

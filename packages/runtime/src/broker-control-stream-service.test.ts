@@ -150,6 +150,28 @@ describe("broker control stream service", () => {
     expect(enqueuedEvents).toHaveLength(1000); expect(fast.chunks).toHaveLength(1001);
   });
 
+  test("one event is serialized once and every subscriber gets the same bytes", () => {
+    const { service } = createService();
+    let serialized = 0;
+    const posted = { ...message(), body: "héllo\n— two lines", toJSON() { serialized++; const { toJSON: _, ...rest } = posted; return rest; } };
+    const event = { id: "event-1", kind: "scout.dispatched", ts: 1, actorId: "operator",
+      payload: { dispatch: { invocationId: "invocation-1" }, message: posted } } as unknown as ControlEvent;
+    service.streamEvent(event);
+    expect(serialized).toBe(0); // Nobody listens, so nothing is encoded.
+
+    const clients = Array.from({ length: 20 }, () => new FakeResponse());
+    for (const [index, response] of clients.entries()) {
+      const request = new FakeRequest() as never;
+      if (index < 15) service.addEventStream({ request, response: response as never, hello: {} });
+      else service.addInvocationStream({ request, response: response as never, invocationId: "invocation-1", snapshot: {} });
+    }
+    service.streamEvent(event);
+    expect(serialized).toBe(1);
+    const frames = clients.map((client) => client.chunks[1] as unknown as Buffer);
+    expect(new Set(frames).size).toBe(1);
+    expect(frames[0]!.toString("utf8")).toBe(`event: scout.dispatched\ndata: ${JSON.stringify(event)}\n\n`);
+  });
+
   test("frames above the configured singleton limit close before writing", () => {
     const response = new FakeResponse();
     expect(writeSseFrame(response as never, "snapshot", "x".repeat(1024), { maxFrameBytes: 1024 })).toBe(false);

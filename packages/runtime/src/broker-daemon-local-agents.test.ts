@@ -358,9 +358,9 @@ describe("broker daemon local agent routing", () => {
         harness: "claude",
         projectRoot,
         metadata: expect.objectContaining({
-          model: "claude-opus-5-5",
+          model: "claude-opus-5-6",
           reasoningEffort: "high",
-          launchArgs: ["--model", "claude-opus-5-5", "--effort", "high"],
+          launchArgs: ["--model", "claude-opus-5-6", "--effort", "high"],
         }),
       }),
     ]));

@@ -1,6 +1,7 @@
 import { BrokerAssistantClaims, protectAssistantService } from "./broker-assistant-claims.js";
 import { readMessageRecord } from "./broker-message-records.js";
 import { messageRecordCount, withMessageCapture, materializeMessageRecords } from "./broker-message-records.js";
+import { withRosterTags } from "./agent-roster-service.js";
 import { evaluateScoutCapabilityAvailability } from "@openscout/protocol";
 import type {
   AgentBrokerFeed,
@@ -50,6 +51,7 @@ import {
   ScoutBrokerStartupStatus,
   ScoutBrokerStorageStatus,
 } from "./broker-api.js";
+import { summarizeAgentDirectory } from "./agent-directory.js";
 import { loadOpenScoutRuntimeBuildIdentity } from "./build-info.js";
 import { readInvocationLifecycle as readInvocationLifecycleModel } from "./invocation-lifecycle-read-model.js";
 import { listBrokerMessagesAsync } from "./broker-core-message-read-model.js";
@@ -339,6 +341,41 @@ function currentLocalAgentRecords(
     && !metadataBoolean(agent.metadata, "staleLocalRegistration")
     && !metadataBoolean(agent.metadata, "retiredFromFleet")
   )));
+}
+
+// Peer discovery polls `/v1/mesh/snapshot` for this view. The filter walks every
+// registration (about 9,400, most of them stale or remote), so it runs once per
+// registry version, and the frozen result is shared by every read of that version.
+const localAgentRecordsByVersion = new WeakMap<object, { nodeId: string; agents: Readonly<Record<string, AgentDefinition>> }>();
+
+export function readLocalAgentRecords(
+  snapshot: Readonly<RuntimeRegistrySnapshot>,
+  localNodeId: string,
+): Readonly<Record<string, AgentDefinition>> {
+  const version = routingRegistryVersion(snapshot as RuntimeRegistrySnapshot);
+  if (!version) return currentLocalAgentRecords(snapshot.agents, localNodeId);
+  const cached = localAgentRecordsByVersion.get(version);
+  if (cached && cached.nodeId === localNodeId) return cached.agents;
+  const agents = Object.freeze(currentLocalAgentRecords(snapshot.agents, localNodeId));
+  localAgentRecordsByVersion.set(version, { nodeId: localNodeId, agents });
+  return agents;
+}
+
+// The mesh snapshot body is a pure function of the local-agent view: the
+// `agents` scope carries no other collection, and the route strips roster tags.
+// Keyed on the frozen view, which `readLocalAgentRecords` replaces at every
+// registry version, every peer poll of one version reuses one encoded body
+// instead of running JSON.stringify over the whole view.
+const meshSnapshotBodyByAgents = new WeakMap<object, Buffer>();
+
+export function encodeMeshSnapshotBody(agents: Readonly<Record<string, AgentDefinition>>): Buffer {
+  const cached = meshSnapshotBodyByAgents.get(agents);
+  if (cached) return cached;
+  const snapshot = createRuntimeRegistrySnapshot({ agents: agents as Record<string, AgentDefinition> });
+  const body = Buffer.from(JSON.stringify(withRosterTags(snapshot, new Map())));
+  // An unversioned snapshot yields a fresh, unfrozen view per read: no reuse.
+  if (Object.isFrozen(agents)) meshSnapshotBodyByAgents.set(agents, body);
+  return body;
 }
 
 // The broker replaces a snapshot's routing version at every agent or endpoint
@@ -939,7 +976,7 @@ export function createBrokerCoreService(
   const readCapabilities = deps.readCapabilities;
   const readRuntimeCatalog = deps.readRuntimeCatalog;
   const withSnapshot:NonNullable<ActiveScoutBrokerService['withSnapshot']>=async(query,consume,options)=>{
-    if(query.scope==='agents')return consume(createRuntimeRegistrySnapshot({agents:currentLocalAgentRecords(deps.runtime.peek().agents,deps.nodeId)}));
+    if(query.scope==='agents')return consume(createRuntimeRegistrySnapshot({agents:readLocalAgentRecords(deps.runtime.peek(),deps.nodeId) as Record<string, AgentDefinition>}));
     if(query.scope==='identity')return consume(queryRuntimeIdentitySnapshot(deps.runtime.peek()));
     return withMessageCapture(deps.runtime.peek().messages,async messages=>{const snapshot=deps.runtime.snapshot();snapshot.messages=messages;return consume(await queryRuntimeRegistrySnapshotAsync(snapshot,query,options));},{...options,stream:true});
   };
@@ -1034,8 +1071,10 @@ export function createBrokerCoreService(
     readMeshNodeState: deps.readMeshNodeState,
     readNode: async () => deps.localNode,
     withSnapshot,
+    readMeshSnapshotBody: () => encodeMeshSnapshotBody(readLocalAgentRecords(deps.runtime.peek(), deps.nodeId)),
     readSnapshot: async(query)=>withSnapshot(query??{},async snapshot=>({...snapshot,messages:await materializeMessageRecords(snapshot.messages)})),
     readNotificationRouting: async () => queryRuntimeNotificationRouting(deps.runtime.peek()),
+    readAgentDirectory: async () => summarizeAgentDirectory(deps.runtime.peek(), deps.nodeId),
     readConversations: async (query) => {
       const peek = deps.runtime.peek();
       const kind = query?.kind?.trim() || undefined;

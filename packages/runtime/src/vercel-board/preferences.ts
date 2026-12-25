@@ -151,6 +151,8 @@ export class BoardPreferences {
     }
     this.rules = rules;
     this.lastReadAt = this.now();
+    // A read-only connection reads its preferences and writes no host check-in.
+    if (this.config.readOnly === true) return;
     // Existing host cards from other clients (especially v2) own their payload.
     // Never overwrite their specs or impersonate a different profile.
     if (this.now() < this.retryAfter) return;

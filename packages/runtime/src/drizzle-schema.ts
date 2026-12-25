@@ -399,7 +399,6 @@ export const messagesTable = sqliteTable("messages", {
     sql`CASE WHEN created_at > 0 AND created_at < 1000000000000 THEN created_at * 1000 ELSE created_at END DESC`,
     desc(table.id),
   ),
-  index("idx_messages_epoch_id").on(sql`CASE WHEN created_at IS NULL THEN NULL WHEN CAST(created_at AS REAL) < 1000000000000 THEN CAST(CAST(created_at AS REAL) * 1000 AS INTEGER) ELSE CAST(created_at AS INTEGER) END DESC`, table.id),
   index("idx_messages_created_at").on(desc(table.createdAt)),
   index("idx_messages_actor_created_at").on(table.actorId, desc(table.createdAt)),
   index("idx_messages_origin_node_id").on(table.originNodeId),
@@ -727,7 +726,6 @@ export const deliveryAttemptsTable = sqliteTable("delivery_attempts", {
   metadataJson: text("metadata_json"),
   createdAt: integer("created_at").notNull(),
 }, (table) => [
-  index("idx_delivery_attempts_epoch_id").on(sql`CASE WHEN created_at IS NULL THEN NULL WHEN CAST(created_at AS REAL) < 1000000000000 THEN CAST(CAST(created_at AS REAL) * 1000 AS INTEGER) ELSE CAST(created_at AS INTEGER) END DESC`, table.id),
   index("idx_delivery_attempts_created_at").on(desc(table.createdAt)),
   index("idx_delivery_attempts_delivery_id").on(table.deliveryId, table.createdAt),
 ]);
@@ -840,7 +838,6 @@ export const collaborationRecordsTable = sqliteTable("collaboration_records", {
   index("idx_collaboration_records_state").on(table.state),
   index("idx_collaboration_records_updated_at").on(table.updatedAt),
   index("idx_collaboration_records_updated_at_id").on(table.updatedAt, table.id),
-  index("idx_collaboration_records_kind_state_updated_at").on(table.kind, table.state, desc(table.updatedAt)),
   index("idx_collaboration_records_parent_kind_state_updated_at").on(table.parentId, table.kind, table.state, desc(table.updatedAt)),
   index("idx_collaboration_records_owner_kind_state_updated_at").on(table.ownerId, table.kind, table.state, desc(table.updatedAt)),
   index("idx_collaboration_records_next_move_owner_kind_state_updated_at").on(table.nextMoveOwnerId, table.kind, table.state, desc(table.updatedAt)),
@@ -856,9 +853,7 @@ export const collaborationEventsTable = sqliteTable("collaboration_events", {
   summary: text("summary"),
   metadataJson: text("metadata_json"),
   createdAt: integer("created_at").notNull(),
-}, (table) => [
-  index("idx_collaboration_events_record_created_at").on(table.recordId, table.createdAt),
-]);
+});
 
 // -- events ------------------------------------------------------------------
 export const eventsTable = sqliteTable("events", {
@@ -914,7 +909,6 @@ export const scoutDispatchesTable = sqliteTable("scout_dispatches", {
   dispatchedAt: integer("dispatched_at").notNull(),
   payloadJson: text("payload_json").notNull(),
 }, (table) => [
-  index("idx_dispatches_epoch_id").on(sql`CASE WHEN dispatched_at IS NULL THEN NULL WHEN CAST(dispatched_at AS REAL) < 1000000000000 THEN CAST(CAST(dispatched_at AS REAL) * 1000 AS INTEGER) ELSE CAST(dispatched_at AS INTEGER) END DESC`, table.id),
   index("idx_scout_dispatches_dispatched_at").on(desc(table.dispatchedAt)),
   index("idx_scout_dispatches_conversation_ts").on(table.conversationId, desc(table.dispatchedAt)),
 ]);

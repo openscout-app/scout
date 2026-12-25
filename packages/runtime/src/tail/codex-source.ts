@@ -1,8 +1,7 @@
-import { closeSync, lstatSync, openSync, readdirSync, readFileSync, readSync, statSync, type Dirent } from "node:fs";
+import { readdirSync, statSync, type Dirent } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 
-import { discoveryDirectoryEntries } from "./discovery-directory.js";
 import { isCodexGuardianReview } from "@openscout/agent-sessions/adapters/codex/topology";
 import { classifyCodexPrompt } from "@openscout/agent-sessions/adapters/codex/prompt-markup";
 import { codexTaskCompleteError, compactClassifiedPrompt, type ClassifiedPrompt } from "@openscout/agent-sessions";
@@ -18,6 +17,14 @@ import {
   type RawProcess,
 } from "./discover.js";
 import { formatToolCall, formatToolResult, parseMaybeJson } from "./tool-format.js";
+import {
+  readHeadBytes,
+  visitAppendedLines,
+  visitHeadLines,
+  walkRecentFiles,
+  type FollowPoint,
+  type TranscriptFileStat,
+} from "./transcript-files.js";
 import type {
   DiscoveredProcess,
   DiscoveredTranscript,
@@ -41,15 +48,24 @@ const DEFAULT_DEEP_DISCOVERY_LIMIT = 160;
 const HEAD_READ_BYTES = 512 * 1024;
 const METADATA_CACHE_LIMIT = 512;
 
-type TranscriptFileStat = { path: string; mtimeMs: number; size: number };
 type TranscriptMetadata = { cwd: string | null; sessionId: string | null; parentSessionId?: string | null; agentNickname?: string | null };
 
-// Cache excluded rollouts too, so repeated scans do not reread their headers.
-const metadataCache = new Map<string, TranscriptFileStat & { metadata: TranscriptMetadata | null }>();
+type CachedMetadata = TranscriptFileStat & {
+  metadata: TranscriptMetadata | null;
+  /** The rollout's first bytes, once its header has said everything it will. */
+  settledHead: Buffer | null;
+};
 
-function rememberMetadata(file: TranscriptFileStat, metadata: TranscriptMetadata | null): TranscriptMetadata | null {
+// Cache excluded rollouts too, so repeated scans do not reread their headers.
+const metadataCache = new Map<string, CachedMetadata>();
+
+function rememberMetadata(
+  file: TranscriptFileStat,
+  metadata: TranscriptMetadata | null,
+  settledHead: Buffer | null,
+): TranscriptMetadata | null {
   metadataCache.delete(file.path);
-  metadataCache.set(file.path, { ...file, metadata });
+  metadataCache.set(file.path, { ...file, metadata, settledHead });
   while (metadataCache.size > METADATA_CACHE_LIMIT) {
     const oldest = metadataCache.keys().next().value;
     if (!oldest) break;
@@ -138,26 +154,6 @@ export async function discoverCodexProcesses(): Promise<DiscoveredProcess[]> {
   return out;
 }
 
-function readFileHead(filePath: string): string {
-  let fd: number | null = null;
-  try {
-    fd = openSync(filePath, "r");
-    const buffer = new Uint8Array(HEAD_READ_BYTES);
-    const bytesRead = readSync(fd, buffer, 0, buffer.length, 0);
-    return Buffer.from(buffer.subarray(0, bytesRead)).toString("utf8");
-  } catch {
-    return "";
-  } finally {
-    if (fd != null) {
-      try {
-        closeSync(fd);
-      } catch {
-        /* ignore */
-      }
-    }
-  }
-}
-
 function parseJsonRecord(line: string): Record<string, unknown> | null {
   try {
     const value = JSON.parse(line) as unknown;
@@ -181,90 +177,104 @@ function readCodexMetadata(file: TranscriptFileStat): TranscriptMetadata | null 
     return cached.metadata;
   }
 
-  const head = readFileHead(file.path);
+  const head = readHeadBytes(file.path);
+  // A rollout only gains lines. Its header is done once it names a thread and
+  // folder, so a grown rollout needs only a look that it is still that one.
+  if (cached?.settledHead && file.size >= cached.size && head?.equals(cached.settledHead)) {
+    return rememberMetadata(file, cached.metadata, cached.settledHead);
+  }
+
   let cwd: string | null = null;
   let sessionId: string | null = null;
   let parentSessionId: string | null = null;
   let agentNickname: string | null = null;
-  for (const line of head.split(/\r?\n/)) {
+  let excluded = false;
+  let settled = false;
+  visitHeadLines(file.path, HEAD_READ_BYTES, (line) => {
     const record = parseJsonRecord(line.trim());
-    if (!record) continue;
-    const payload = metadataRecord(record.payload);
-    if (!payload) continue;
-    if (record.type === "session_meta" || record.type === "turn_context") {
-      cwd ??= typeof payload.cwd === "string" && payload.cwd.trim()
-        ? payload.cwd
-        : null;
-      sessionId ??= typeof payload.id === "string" && payload.id.trim()
-        ? payload.id
-        : null;
-      if (record.type === "session_meta") {
-        if (isCodexGuardianReview(payload)) return rememberMetadata(file, null);
-        const source = metadataRecord(payload.source);
-        const spawn = metadataRecord(metadataRecord(source?.sub_agent)?.thread_spawn);
-        const parent = payload.parent_thread_id ?? spawn?.parent_thread_id;
-        parentSessionId = typeof parent === "string" && parent.trim() && parent.trim() !== sessionId ? parent.trim() : null;
-        const nickname = payload.agent_nickname ?? spawn?.agent_nickname;
-        agentNickname = parentSessionId && typeof nickname === "string" && nickname.trim() ? nickname.trim() : null;
+    const payload = metadataRecord(record?.payload);
+    if (!record || !payload) return false;
+    if (record.type !== "session_meta" && record.type !== "turn_context") return false;
+    cwd ??= typeof payload.cwd === "string" && payload.cwd.trim()
+      ? payload.cwd
+      : null;
+    sessionId ??= typeof payload.id === "string" && payload.id.trim()
+      ? payload.id
+      : null;
+    if (record.type === "session_meta") {
+      if (isCodexGuardianReview(payload)) {
+        excluded = true;
+        settled = true;
+        return true;
       }
-      if (cwd && sessionId) return rememberMetadata(file, { cwd, sessionId, parentSessionId, agentNickname });
+      const source = metadataRecord(payload.source);
+      const spawn = metadataRecord(metadataRecord(source?.sub_agent)?.thread_spawn);
+      const parent = payload.parent_thread_id ?? spawn?.parent_thread_id;
+      parentSessionId = typeof parent === "string" && parent.trim() && parent.trim() !== sessionId ? parent.trim() : null;
+      const nickname = payload.agent_nickname ?? spawn?.agent_nickname;
+      agentNickname = parentSessionId && typeof nickname === "string" && nickname.trim() ? nickname.trim() : null;
     }
-  }
-  return rememberMetadata(file, { cwd, sessionId, parentSessionId, agentNickname });
+    settled = Boolean(cwd && sessionId);
+    return settled;
+  });
+  return rememberMetadata(
+    file,
+    excluded ? null : { cwd, sessionId, parentSessionId, agentNickname },
+    settled ? head : null,
+  );
 }
 
-function walkRecentJsonlFiles(
-  root: string,
-  scope: TailDiscoveryScope,
-  transcriptsOnly: boolean,
-): TranscriptFileStat[] {
-  const cutoff = Date.now() - discoveryWindowMs(scope);
-  const found: Array<{ path: string; mtimeMs: number; size: number }> = [];
-  const stack = [root];
-  while (stack.length > 0) {
-    const dir = stack.pop()!;
-    const entries = discoveryDirectoryEntries(dir);
-    for (const entry of entries) {
-      const path = join(dir, entry);
-      let stats;
-      try {
-        stats = transcriptsOnly ? lstatSync(path) : statSync(path);
-      } catch {
-        continue;
-      }
-      if (stats.isDirectory()) {
-        stack.push(path);
-        continue;
-      }
-      if (transcriptsOnly && !stats.isFile()) continue;
-      if (!entry.endsWith(".jsonl") || stats.mtimeMs < cutoff) continue;
-      found.push({ path, mtimeMs: stats.mtimeMs, size: stats.size });
-    }
-  }
-  return found;
-}
+type CodexTitleIndex = { titles: Map<string, string | null>; resume: FollowPoint | null; size: number; mtimeMs: number };
+
+/** One index per store. A lookup reads only the entries added since the last. */
+const titleIndexes = new Map<string, CodexTitleIndex>();
 
 /** The index is append-only: the last entry for an id wins. */
-function readCodexTitles(): Map<string, string | null> {
-  const titles = new Map<string, string | null>();
-  for (const root of codexSessionRoots()) {
-    try {
-      for (const line of readFileSync(join(dirname(root), "session_index.jsonl"), "utf8").split("\n")) {
-        const entry = parseJsonRecord(line);
-        if (typeof entry?.id !== "string") continue;
+function readCodexTitleIndex(path: string): Map<string, string | null> {
+  let index = titleIndexes.get(path);
+  try {
+    const stats = statSync(path);
+    if (index && index.size === stats.size && index.mtimeMs === stats.mtimeMs) return index.titles;
+    if (!index) {
+      index = { titles: new Map(), resume: null, size: 0, mtimeMs: 0 };
+      titleIndexes.set(path, index);
+    }
+    const { titles } = index;
+    // Only growth is an append; the same size written again is a new index.
+    const resume = stats.size > index.size ? index.resume : null;
+    index.resume = visitAppendedLines(path, resume, () => titles.clear(), (line) => {
+      const entry = parseJsonRecord(line);
+      if (!entry) return false;
+      if (typeof entry.id === "string") {
         titles.set(entry.id, typeof entry.thread_name === "string" ? entry.thread_name.trim() || null : null);
       }
-    } catch { /* Index absent or being replaced; transcripts still discoverable. */ }
+      return true;
+    });
+    index.size = stats.size;
+    index.mtimeMs = stats.mtimeMs;
+    return titles;
+  } catch {
+    // Index absent or being replaced; transcripts still discoverable.
+    titleIndexes.delete(path);
+    return new Map();
   }
-  return titles;
+}
+
+/** Titles from every store; a later store's entry for the same thread wins. */
+function readCodexTitles(): { get(sessionId: string): string | null | undefined } {
+  const indexes = codexSessionRoots()
+    .map((root) => readCodexTitleIndex(join(dirname(root), "session_index.jsonl")))
+    .reverse();
+  return { get: (sessionId) => indexes.find((titles) => titles.has(sessionId))?.get(sessionId) };
 }
 
 function discoverCodexTranscripts(scope: TailDiscoveryScope, transcriptsOnly: boolean): DiscoveredTranscript[] {
   // Bounded transcript readers must not load the entire append-only title index.
   const titles = transcriptsOnly ? new Map<string, string | null>() : readCodexTitles();
+  const cutoff = Date.now() - discoveryWindowMs(scope);
   const byPath = new Map<string, TranscriptFileStat>();
   for (const root of codexSessionRoots()) {
-    for (const file of walkRecentJsonlFiles(root, scope, transcriptsOnly)) {
+    for (const file of walkRecentFiles(root, cutoff, (name) => name.endsWith(".jsonl"), { followLinks: !transcriptsOnly })) {
       const existing = byPath.get(file.path);
       if (!existing || file.mtimeMs > existing.mtimeMs) byPath.set(file.path, file);
     }
@@ -280,7 +290,7 @@ function discoverCodexTranscripts(scope: TailDiscoveryScope, transcriptsOnly: bo
   return transcripts;
 }
 
-function codexTranscriptForFile(file: TranscriptFileStat, titles?: Map<string, string | null>): DiscoveredTranscript | null {
+function codexTranscriptForFile(file: TranscriptFileStat, titles?: ReturnType<typeof readCodexTitles>): DiscoveredTranscript | null {
   const meta = readCodexMetadata(file);
   if (!meta) return null;
   const sessionId = meta.sessionId
@@ -404,11 +414,13 @@ function stringifyValue(value: unknown, max = MAX_SUMMARY_LEN): string {
   }
 }
 
-function toolCallSummaries(ctx: TailContext): Map<string, string> | null {
+type RememberedToolCall = { summary: string; lineOffset: number };
+
+function toolCallSummaries(ctx: TailContext): Map<string, RememberedToolCall> | null {
   if (!ctx.state) return null;
   const existing = ctx.state[TOOL_CALL_STATE_KEY];
-  if (existing instanceof Map) return existing as Map<string, string>;
-  const next = new Map<string, string>();
+  if (existing instanceof Map) return existing as Map<string, RememberedToolCall>;
+  const next = new Map<string, RememberedToolCall>();
   ctx.state[TOOL_CALL_STATE_KEY] = next;
   return next;
 }
@@ -421,7 +433,7 @@ function rememberToolCall(ctx: TailContext, payload: Record<string, unknown>, su
   const calls = toolCallSummaries(ctx);
   if (!calls) return;
   calls.delete(callId);
-  calls.set(callId, summary);
+  calls.set(callId, { summary, lineOffset: ctx.lineOffset });
   while (calls.size > TOOL_CALL_STATE_LIMIT) {
     const oldest = calls.keys().next().value;
     if (!oldest) break;
@@ -434,7 +446,10 @@ function rememberedToolCall(ctx: TailContext, payload: Record<string, unknown>):
     ? payload.call_id
     : null;
   if (!callId) return null;
-  return toolCallSummaries(ctx)?.get(callId) ?? null;
+  const call = toolCallSummaries(ctx)?.get(callId);
+  if (!call) return null;
+  ctx.usesLine?.(call.lineOffset);
+  return call.summary;
 }
 
 function parseTimestamp(value: unknown): number | null {
@@ -649,6 +664,13 @@ function parseCodexLine(line: string, ctx: TailContext): TailEvent | null {
   };
 }
 
+/** Only events without an id of their own are numbered by their line. */
+function codexEventAtLineOffset(event: TailEvent, lineOffset: number): TailEvent {
+  const numbered = `${SOURCE_NAME}:${event.sessionId}:line:`;
+  const id = `${numbered}${lineOffset}`;
+  return !event.id.startsWith(numbered) || event.id === id ? event : { ...event, id };
+}
+
 export const CodexSource = {
   name: SOURCE_NAME,
   discoverProcesses(): Promise<DiscoveredProcess[]> {
@@ -660,6 +682,7 @@ export const CodexSource = {
   parseLine(line: string, ctx: TailContext): TailEvent | null {
     return parseCodexLine(line, ctx);
   },
+  atLineOffset: codexEventAtLineOffset,
   findTranscript(sessionRef: string): DiscoveredTranscript | null {
     return findCodexTranscript(sessionRef);
   },

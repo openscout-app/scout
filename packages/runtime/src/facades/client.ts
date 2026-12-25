@@ -1,3 +1,4 @@
+export * from "../agent-directory.js";
 export * from "../announcement.js";
 export * from "../broker-api.js";
 export * from "../broker-flight-wait.js";
@@ -18,3 +19,4 @@ export * from "../mcp-event-webhook.js";
 export * from "../remote-tail.js";
 export * from "../loopback-proof.js";
 export * from "../loopback-key-file.js";
+export * from "../tool-use-index/schema.js";

@@ -12,7 +12,8 @@ import { createSharedScoutTools } from "./shared-tools.ts";
 import { codexThreadIdFromMeta, codexTurnIdFromMeta, findCodexRollout, readCodexRolloutCwd, uuidV7Time } from "./codex-threads.ts";
 import { parseLinuxPeerEnvironment, parseLsofPeer, parseProcArgs2, readProcessEnvironment, resolvePeerIdentity, withoutInheritedSession, type PeerIdentity } from "./peer-process.ts";
 import { directoryAgentSenderId } from "../../lib/core/broker/sender.ts";
-import { openEventStream, RUNTIME_KEYS, runtimeMismatch, sessionEnvironment, startSharedScoutMcpServer, type SharedMcpServerHandle } from "./shared-http.ts";
+import { runtimeMismatch } from "./runtime-match.ts";
+import { openEventStream, RUNTIME_KEYS, sessionEnvironment, startSharedScoutMcpServer, type SharedMcpServerHandle } from "./shared-http.ts";
 
 const THREAD = "01a1de30-0d85-7523-91ab-a55828c0e4ac";
 const OTHER_THREAD = "01a1de30-2422-7520-8aaa-30d696b4c9ea";

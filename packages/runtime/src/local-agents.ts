@@ -29,7 +29,7 @@ import type { SessionState } from "@openscout/agent-sessions";
 import { redactSecrets } from "@openscout/agent-sessions/secret-redaction";
 import { isRexSurface, sendRexPrompt } from "./rex-terminal.js";
 import { resolveExecutableFromSearch } from "./tool-resolution.js";
-import { resolveCodexExecutableInventory } from "@openscout/agent-sessions/codex-executable";
+import { listExecutableCodexCandidates } from "@openscout/agent-sessions/codex-executable";
 import type {
   AgentCapability,
   ActorIdentity,
@@ -5486,13 +5486,10 @@ function isShellCommandAvailable(binary: string): boolean {
   return false;
 }
 
+/** Presence only: ranking versions would start every Codex candidate synchronously. */
 function isCodexExecutableAvailable(): boolean {
-  const inventory = resolveCodexExecutableInventory();
-  return inventory.candidates.some((candidate) => {
-    if (!candidate.executable) return false;
-    if (candidate.path === "codex") return isShellCommandAvailable("codex");
-    return true;
-  });
+  return listExecutableCodexCandidates()
+    .some((path) => path !== "codex" || isShellCommandAvailable("codex"));
 }
 
 export function areHarnessBinariesAvailable(record: Pick<LocalAgentRecord, "harness" | "transport">): boolean {

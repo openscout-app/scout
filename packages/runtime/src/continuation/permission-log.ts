@@ -16,7 +16,7 @@ import {
   parseChainGrants,
   type ChainGrant,
 } from "./chain-grants.js";
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { gunzipSync } from "node:zlib";
 import { dirname, isAbsolute, resolve, sep } from "node:path";
 
@@ -138,34 +138,164 @@ export type PermissionStats = {
 
 const DAY_MS = 24 * 60 * 60_000;
 
-/** Reads every line still kept, oldest first. Unreadable lines are skipped. */
-export function readContinuationAudit(path = continuationAuditPath(), since = 0): ContinuationAuditEntry[] {
-  const texts: string[] = [];
-  for (const file of rolledContinuationAuditFiles(path)) {
+type AuditSegmentCache = { size: number; mtimeMs: number; entries: ContinuationAuditEntry[] };
+type AuditLiveCache = {
+  ino: number;
+  size: number;
+  mtimeMs: number;
+  /** Bytes up to and including the last newline: whole lines, parsed into `entries`. */
+  offset: number;
+  entries: ContinuationAuditEntry[];
+};
+type AuditMergedCache = { signature: string; entries: ContinuationAuditEntry[] };
+
+/**
+ * Parsed audit lines, kept between reads. Turbo's stream asks for the record
+ * every 2s from each open panel, and the record spans rolled segments of
+ * ~50k lines: re-reading and gunzipping all of it on every call held the
+ * runtime's event loop for ~80ms a call. Rolled segments never change once
+ * written, so each is parsed once (keyed by path, size and mtime). The live
+ * file only grows by appended lines, so only new bytes are read; a roll (new
+ * inode) or a shorter file reads it again from the start.
+ */
+const auditSegmentCache = new Map<string, AuditSegmentCache>();
+const auditLiveCache = new Map<string, AuditLiveCache>();
+const auditMergedCache = new Map<string, AuditMergedCache>();
+
+function parseAuditLines(text: string, into: ContinuationAuditEntry[]): void {
+  for (const line of text.split("\n")) {
+    if (!line.trim()) continue;
     try {
-      texts.push(gunzipSync(readFileSync(file)).toString("utf8"));
+      const entry = JSON.parse(line) as ContinuationAuditEntry;
+      if (typeof entry?.at === "number") into.push(entry);
     } catch {
-      // A damaged segment loses its own lines, not the rest.
+      // A torn line from a crash; skip it.
     }
   }
+}
+
+function readAuditSegment(file: string): ContinuationAuditEntry[] {
+  let stat: { size: number; mtimeMs: number };
   try {
-    if (existsSync(path)) texts.push(readFileSync(path, "utf8"));
+    stat = statSync(file);
+  } catch {
+    auditSegmentCache.delete(file);
+    return [];
+  }
+  const cached = auditSegmentCache.get(file);
+  if (cached && cached.size === stat.size && cached.mtimeMs === stat.mtimeMs) return cached.entries;
+  const entries: ContinuationAuditEntry[] = [];
+  try {
+    parseAuditLines(gunzipSync(readFileSync(file)).toString("utf8"), entries);
+  } catch {
+    // A damaged segment loses its own lines, not the rest.
+  }
+  auditSegmentCache.set(file, { size: stat.size, mtimeMs: stat.mtimeMs, entries });
+  return entries;
+}
+
+/** The live file's whole lines (cached, read incrementally) and its unterminated tail, if any. */
+function readAuditLive(path: string): { entries: ContinuationAuditEntry[]; tail: ContinuationAuditEntry[]; signature: string } {
+  let stat: { ino: number; size: number; mtimeMs: number };
+  try {
+    stat = statSync(path);
   } catch {
     // Nothing live yet.
+    auditLiveCache.delete(path);
+    return { entries: [], tail: [], signature: "none" };
   }
-  const entries: ContinuationAuditEntry[] = [];
-  for (const text of texts) {
-    for (const line of text.split("\n")) {
-      if (!line.trim()) continue;
+  let cached = auditLiveCache.get(path);
+  if (cached && (cached.ino !== stat.ino || stat.size < cached.offset)) cached = undefined;
+  if (cached && cached.size === stat.size && cached.mtimeMs === stat.mtimeMs) {
+    return { entries: cached.entries, tail: [], signature: `${stat.ino}:${cached.offset}:${stat.size}` };
+  }
+  const start = cached?.offset ?? 0;
+  let text = "";
+  try {
+    const length = stat.size - start;
+    if (length > 0) {
+      const buffer = Buffer.allocUnsafe(length);
+      const fd = openSync(path, "r");
       try {
-        const entry = JSON.parse(line) as ContinuationAuditEntry;
-        if (typeof entry?.at === "number" && entry.at >= since) entries.push(entry);
-      } catch {
-        // A torn line from a crash; skip it.
+        let read = 0;
+        while (read < length) {
+          const n = readSync(fd, buffer, read, length - read, start + read);
+          if (n <= 0) break;
+          read += n;
+        }
+        text = buffer.subarray(0, read).toString("utf8");
+      } finally {
+        closeSync(fd);
       }
     }
+  } catch {
+    auditLiveCache.delete(path);
+    return { entries: [], tail: [], signature: "unreadable" };
   }
-  return entries.sort((left, right) => left.at - right.at);
+  const lastNewline = text.lastIndexOf("\n");
+  const whole = lastNewline >= 0 ? text.slice(0, lastNewline + 1) : "";
+  const rest = lastNewline >= 0 ? text.slice(lastNewline + 1) : text;
+  // Appended lines extend a copy, so an array already handed out never changes under its reader.
+  const entries = cached ? cached.entries.slice() : [];
+  parseAuditLines(whole, entries);
+  const offset = start + Buffer.byteLength(whole, "utf8");
+  auditLiveCache.set(path, { ino: stat.ino, size: stat.size, mtimeMs: stat.mtimeMs, offset, entries });
+  // A line still being written (no newline yet) counts if it parses, and is read again once whole.
+  const tail: ContinuationAuditEntry[] = [];
+  if (rest.trim()) parseAuditLines(rest, tail);
+  return { entries, tail, signature: `${stat.ino}:${offset}:${stat.size}` };
+}
+
+function firstAtOrAfter(entries: readonly ContinuationAuditEntry[], since: number): number {
+  let low = 0;
+  let high = entries.length;
+  while (low < high) {
+    const mid = (low + high) >>> 1;
+    if (entries[mid]!.at < since) low = mid + 1;
+    else high = mid;
+  }
+  return low;
+}
+
+/**
+ * Reads every line still kept, oldest first. Unreadable lines are skipped.
+ * Entries are shared between reads: treat them as read-only.
+ */
+export function readContinuationAudit(path = continuationAuditPath(), since = 0): ContinuationAuditEntry[] {
+  const files = rolledContinuationAuditFiles(path);
+  const segments = files.map((file) => readAuditSegment(file));
+  // Drop parsed segments that retention has since removed from this log's folder.
+  const kept = new Set(files);
+  const folder = dirname(path);
+  for (const file of auditSegmentCache.keys()) {
+    if (dirname(file) === folder && !kept.has(file)) auditSegmentCache.delete(file);
+  }
+  const live = readAuditLive(path);
+  const signature = [...files.map((file) => {
+    const cached = auditSegmentCache.get(file);
+    return `${file}:${cached?.size ?? 0}:${cached?.mtimeMs ?? 0}`;
+  }), live.signature].join("\u0000");
+  let merged = auditMergedCache.get(path);
+  if (!merged || merged.signature !== signature) {
+    const all: ContinuationAuditEntry[] = [];
+    for (const entries of segments) for (const entry of entries) all.push(entry);
+    for (const entry of live.entries) all.push(entry);
+    merged = { signature, entries: all.sort((left, right) => left.at - right.at) };
+    auditMergedCache.set(path, merged);
+  }
+  let result = merged.entries.slice(firstAtOrAfter(merged.entries, since));
+  if (live.tail.length) {
+    const tail = live.tail.filter((entry) => entry.at >= since);
+    if (tail.length) result = [...result, ...tail].sort((left, right) => left.at - right.at);
+  }
+  return result;
+}
+
+/** Forget parsed audit lines (tests, or a caller that rewrote the log in place). */
+export function resetContinuationAuditCache(): void {
+  auditSegmentCache.clear();
+  auditLiveCache.clear();
+  auditMergedCache.clear();
 }
 
 export const NO_PERMISSION_VERDICT = { rule: "no verdict", list: "unassessed" } as const;

@@ -1,8 +1,7 @@
-import { closeSync, existsSync, openSync, readFileSync, readSync, statSync } from "node:fs";
+import { readFileSync, statSync, type Stats } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 
-import { discoveryDirectoryEntries } from "./discovery-directory.js";
 import {
   buildParentChain,
   classifyAttribution,
@@ -23,6 +22,13 @@ import type {
   ParsedTailEvents,
 } from "./types.js";
 import { oneLine } from "./tool-format.js";
+import {
+  visitAppendedLines,
+  visitHeadLines,
+  walkRecentFiles,
+  type FollowPoint,
+  type TranscriptFileStat,
+} from "./transcript-files.js";
 
 const SOURCE_NAME = "grok";
 const MAX_SUMMARY_LEN = 200;
@@ -56,19 +62,27 @@ type GrokTurnRecord = {
   replies: string[];
 };
 
-type GrokToolCallMatcher = {
+/** What `updates.jsonl` says so far. It gains a line per streamed chunk, so it is followed, never reread. */
+type GrokUpdatesIndex = {
+  /** In time order. */
   records: GrokToolCallRecord[];
   turns: Map<number, GrokTurnRecord>;
+  currentTurn: GrokTurnRecord | null;
+  previousUpdate: string;
+  resume: FollowPoint | null;
+};
+
+type GrokToolCallMatcher = GrokUpdatesIndex & {
   paired: Set<string>;
   pendingByTool: Map<string, GrokToolCallRecord>;
   updatesMtimeMs: number;
+  updatesSize: number;
 };
 
 const grokToolCallMatchers = new Map<string, GrokToolCallMatcher>();
 /** Turn in progress per session dir, advanced by `turn_started` as lines parse in order. */
 const grokCurrentTurns = new Map<string, number>();
 
-type TranscriptFileStat = { path: string; mtimeMs: number; size: number };
 type TranscriptMetadata = {
   cwd: string | null;
   sessionId: string | null;
@@ -156,26 +170,6 @@ export async function discoverGrokProcesses(): Promise<DiscoveredProcess[]> {
   return out;
 }
 
-function readFileHead(filePath: string): string {
-  let fd: number | null = null;
-  try {
-    fd = openSync(filePath, "r");
-    const buffer = new Uint8Array(HEAD_READ_BYTES);
-    const bytesRead = readSync(fd, buffer, 0, buffer.length, 0);
-    return Buffer.from(buffer.subarray(0, bytesRead)).toString("utf8");
-  } catch {
-    return "";
-  } finally {
-    if (fd != null) {
-      try {
-        closeSync(fd);
-      } catch {
-        /* ignore */
-      }
-    }
-  }
-}
-
 function parseJsonRecord(line: string): Record<string, unknown> | null {
   try {
     const value = JSON.parse(line) as unknown;
@@ -235,10 +229,9 @@ function readGrokMetadata(file: TranscriptFileStat): TranscriptMetadata {
       ? summary.session_summary
       : null;
 
-  const head = readFileHead(file.path);
-  for (const line of head.split(/\r?\n/)) {
+  visitHeadLines(file.path, HEAD_READ_BYTES, (line) => {
     const record = parseJsonRecord(line.trim());
-    if (!record) continue;
+    if (!record) return false;
     cwd ??= typeof record.cwd === "string" && record.cwd.trim()
       ? record.cwd
       : null;
@@ -248,8 +241,8 @@ function readGrokMetadata(file: TranscriptFileStat): TranscriptMetadata {
     modelId ??= typeof record.model_id === "string" && record.model_id.trim()
       ? record.model_id
       : null;
-    if (cwd && sessionId && modelId) break;
-  }
+    return Boolean(cwd && sessionId && modelId);
+  });
 
   cwd ??= decodeGrokCwdFromProjectDir(dirname(sessionDir));
   return rememberMetadata(file, { cwd, sessionId, modelId, title });
@@ -260,28 +253,7 @@ function walkRecentGrokEventFiles(
   scope: TailDiscoveryScope,
 ): TranscriptFileStat[] {
   const cutoff = Date.now() - discoveryWindowMs(scope);
-  const found: TranscriptFileStat[] = [];
-  const stack = [root];
-  while (stack.length > 0) {
-    const dir = stack.pop()!;
-    const entries = discoveryDirectoryEntries(dir);
-    for (const entry of entries) {
-      const path = join(dir, entry);
-      let stats;
-      try {
-        stats = statSync(path);
-      } catch {
-        continue;
-      }
-      if (stats.isDirectory()) {
-        stack.push(path);
-        continue;
-      }
-      if (entry !== "events.jsonl" || stats.mtimeMs < cutoff) continue;
-      found.push({ path, mtimeMs: stats.mtimeMs, size: stats.size });
-    }
-  }
-  return found;
+  return walkRecentFiles(root, cutoff, (name) => name === "events.jsonl");
 }
 
 function discoverGrokTranscripts(scope: TailDiscoveryScope): DiscoveredTranscript[] {
@@ -362,96 +334,99 @@ function grokContentText(content: unknown): string {
   return typeof record?.text === "string" ? record.text : "";
 }
 
-function loadGrokUpdatesIndex(sessionDir: string): {
-  records: GrokToolCallRecord[];
-  turns: Map<number, GrokTurnRecord>;
-} {
-  const updatesPath = join(sessionDir, "updates.jsonl");
-  const records: GrokToolCallRecord[] = [];
-  const turns = new Map<number, GrokTurnRecord>();
-  if (!existsSync(updatesPath)) return { records, turns };
+function applyGrokUpdate(index: GrokUpdatesIndex, envelope: Record<string, unknown>): void {
+  const params = metadataRecord(envelope.params);
+  const update = metadataRecord(params?.update);
+  const kind = typeof update?.sessionUpdate === "string" ? update.sessionUpdate : "";
+  if (!update || !kind) return;
 
-  let currentTurn: GrokTurnRecord | null = null;
-  let previousUpdate = "";
-  try {
-    const text = readFileSync(updatesPath, "utf8");
-    for (const line of text.split(/\r?\n/)) {
-      const envelope = parseJsonRecord(line.trim());
-      const params = metadataRecord(envelope?.params);
-      const update = metadataRecord(params?.update);
-      const kind = typeof update?.sessionUpdate === "string" ? update.sessionUpdate : "";
-      if (!update || !kind) continue;
-
-      if (kind === "user_message_chunk") {
-        const promptIndex = metadataRecord(update._meta)?.promptIndex;
-        const index = typeof promptIndex === "number" ? promptIndex : turns.size;
-        currentTurn = turns.get(index) ?? { prompt: "", replies: [] };
-        turns.set(index, currentTurn);
-        currentTurn.prompt += grokContentText(update.content);
-      } else if (kind === "agent_message_chunk" && currentTurn) {
-        // Consecutive chunks stream one message; anything in between (a tool
-        // call, a thought) starts the next one.
-        const chunk = grokContentText(update.content);
-        if (previousUpdate === "agent_message_chunk" && currentTurn.replies.length > 0) {
-          currentTurn.replies[currentTurn.replies.length - 1] += chunk;
-        } else {
-          currentTurn.replies.push(chunk);
-        }
-      }
-      previousUpdate = kind;
-      if (kind !== "tool_call") continue;
-
-      const toolName = typeof update.title === "string" && update.title.trim()
-        ? update.title.trim()
-        : "tool";
-      const rawInput = metadataRecord(update.rawInput) ?? {};
-      const toolCallId = typeof update.toolCallId === "string" && update.toolCallId.trim()
-        ? update.toolCallId.trim()
-        : `${toolName}:${records.length}`;
-      const tsMs = parseTimestamp(envelope?.timestamp) ?? Date.now();
-      const arg = grokToolArgSummary(toolName, rawInput);
-      if (!arg) continue;
-
-      records.push({
-        toolCallId,
-        tsMs,
-        toolName,
-        arg,
-        rawInput,
-      });
+  if (kind === "user_message_chunk") {
+    const promptIndex = metadataRecord(update._meta)?.promptIndex;
+    const turn = typeof promptIndex === "number" ? promptIndex : index.turns.size;
+    index.currentTurn = index.turns.get(turn) ?? { prompt: "", replies: [] };
+    index.turns.set(turn, index.currentTurn);
+    index.currentTurn.prompt += grokContentText(update.content);
+  } else if (kind === "agent_message_chunk" && index.currentTurn) {
+    // Consecutive chunks stream one message; anything in between (a tool
+    // call, a thought) starts the next one.
+    const chunk = grokContentText(update.content);
+    const { replies } = index.currentTurn;
+    if (index.previousUpdate === "agent_message_chunk" && replies.length > 0) {
+      replies[replies.length - 1] += chunk;
+    } else {
+      replies.push(chunk);
     }
-  } catch {
-    return { records: [], turns: new Map() };
   }
+  index.previousUpdate = kind;
+  if (kind !== "tool_call") return;
 
-  return { records: records.sort((left, right) => left.tsMs - right.tsMs), turns };
+  const toolName = typeof update.title === "string" && update.title.trim()
+    ? update.title.trim()
+    : "tool";
+  const rawInput = metadataRecord(update.rawInput) ?? {};
+  const toolCallId = typeof update.toolCallId === "string" && update.toolCallId.trim()
+    ? update.toolCallId.trim()
+    : `${toolName}:${index.records.length}`;
+  const tsMs = parseTimestamp(envelope.timestamp) ?? Date.now();
+  const arg = grokToolArgSummary(toolName, rawInput);
+  if (!arg) return;
+
+  // Calls arrive in time order but for the odd late one; equal times keep file order.
+  let at = index.records.length;
+  while (at > 0 && index.records[at - 1]!.tsMs > tsMs) at -= 1;
+  index.records.splice(at, 0, { toolCallId, tsMs, toolName, arg, rawInput });
+}
+
+function clearGrokUpdatesIndex(index: GrokUpdatesIndex): void {
+  index.records.length = 0;
+  index.turns.clear();
+  index.currentTurn = null;
+  index.previousUpdate = "";
+  index.resume = null;
 }
 
 function grokMatcherForTranscript(transcriptPath: string): GrokToolCallMatcher | null {
   const sessionDir = dirname(transcriptPath);
   const updatesPath = join(sessionDir, "updates.jsonl");
-  if (!existsSync(updatesPath)) return null;
-
-  let updatesMtimeMs = 0;
+  let updates: Stats | undefined;
   try {
-    updatesMtimeMs = statSync(updatesPath).mtimeMs;
+    updates = statSync(updatesPath, { throwIfNoEntry: false });
   } catch {
     return null;
   }
+  if (!updates) return null;
 
   const existing = grokToolCallMatchers.get(sessionDir);
-  if (existing && existing.updatesMtimeMs === updatesMtimeMs) {
+  if (existing && existing.updatesMtimeMs === updates.mtimeMs && existing.updatesSize === updates.size) {
     return existing;
   }
 
-  const { records, turns } = loadGrokUpdatesIndex(sessionDir);
-  const matcher: GrokToolCallMatcher = {
-    records,
-    turns,
+  const matcher: GrokToolCallMatcher = existing ?? {
+    records: [],
+    turns: new Map(),
+    currentTurn: null,
+    previousUpdate: "",
+    resume: null,
     paired: new Set(),
     pendingByTool: new Map(),
-    updatesMtimeMs,
+    updatesMtimeMs: 0,
+    updatesSize: 0,
   };
+  // Only growth is an append; the same size written again is a new file.
+  const resume = updates.size > matcher.updatesSize ? matcher.resume : null;
+  matcher.paired.clear();
+  matcher.pendingByTool.clear();
+  matcher.updatesMtimeMs = updates.mtimeMs;
+  matcher.updatesSize = updates.size;
+  try {
+    matcher.resume = visitAppendedLines(updatesPath, resume, () => clearGrokUpdatesIndex(matcher), (line) => {
+      const envelope = parseJsonRecord(line.trim());
+      if (envelope) applyGrokUpdate(matcher, envelope);
+      return envelope !== null;
+    });
+  } catch {
+    clearGrokUpdatesIndex(matcher);
+  }
   grokToolCallMatchers.delete(sessionDir);
   grokToolCallMatchers.set(sessionDir, matcher);
   while (grokToolCallMatchers.size > TOOL_CALL_INDEX_CACHE_LIMIT) {
@@ -476,6 +451,17 @@ function resetGrokToolCallMatcher(transcriptPath: string): void {
   matcher.pendingByTool.clear();
 }
 
+function firstRecordAtOrAfter(records: readonly GrokToolCallRecord[], tsMs: number): number {
+  let low = 0;
+  let high = records.length;
+  while (low < high) {
+    const middle = (low + high) >> 1;
+    if (records[middle]!.tsMs >= tsMs) high = middle;
+    else low = middle + 1;
+  }
+  return low;
+}
+
 function matchGrokToolCall(
   matcher: GrokToolCallMatcher,
   toolName: string,
@@ -493,11 +479,14 @@ function matchGrokToolCall(
 
   let best: GrokToolCallRecord | null = null;
   let bestDelta = Number.POSITIVE_INFINITY;
-  for (const record of matcher.records) {
+  const { records } = matcher;
+  for (let index = firstRecordAtOrAfter(records, eventTs - TOOL_CALL_MATCH_WINDOW_MS); index < records.length; index += 1) {
+    const record = records[index]!;
+    if (record.tsMs > eventTs + TOOL_CALL_MATCH_WINDOW_MS) break;
     if (record.toolName !== toolName) continue;
     if (matcher.paired.has(record.toolCallId)) continue;
     const delta = Math.abs(record.tsMs - eventTs);
-    if (delta > TOOL_CALL_MATCH_WINDOW_MS || delta >= bestDelta) continue;
+    if (delta >= bestDelta) continue;
     best = record;
     bestDelta = delta;
   }

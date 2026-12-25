@@ -83,19 +83,31 @@ function metadataString(metadata: MetadataMap | undefined, key: string): string 
   return typeof value === "string" && value.trim() ? value.trim() : undefined;
 }
 
-function projectRootForAgent(snapshot: RuntimeSnapshot, agent: AgentDefinition): string | undefined {
-  const endpoints = Object.values(snapshot.endpoints)
-    .filter((endpoint) => endpoint.agentId === agent.id)
-    .sort((a, b) => b.id.localeCompare(a.id));
-  return endpoints[0]?.projectRoot?.trim()
-    || endpoints[0]?.cwd?.trim()
+/** The endpoint that names each agent's project: the one with the greatest id. */
+function projectEndpointsByAgent(snapshot: RuntimeSnapshot): Map<string, AgentEndpoint> {
+  const byAgent = new Map<string, AgentEndpoint>();
+  for (const endpoint of Object.values(snapshot.endpoints)) {
+    const current = byAgent.get(endpoint.agentId);
+    if (!current || endpoint.id.localeCompare(current.id) > 0) byAgent.set(endpoint.agentId, endpoint);
+  }
+  return byAgent;
+}
+
+function projectRootForAgent(
+  projectEndpoints: ReadonlyMap<string, AgentEndpoint>,
+  agent: AgentDefinition,
+): string | undefined {
+  const endpoint = projectEndpoints.get(agent.id);
+  return endpoint?.projectRoot?.trim()
+    || endpoint?.cwd?.trim()
     || metadataString(agent.metadata, "projectRoot");
 }
 
 function projectRoots(snapshot: RuntimeSnapshot): string[] {
+  const projectEndpoints = projectEndpointsByAgent(snapshot);
   return [...new Set(
     Object.values(snapshot.agents)
-      .map((agent) => projectRootForAgent(snapshot, agent))
+      .map((agent) => projectRootForAgent(projectEndpoints, agent))
       .filter((value): value is string => Boolean(value))
       .map(normalizePath),
   )];
@@ -103,14 +115,15 @@ function projectRoots(snapshot: RuntimeSnapshot): string[] {
 
 function inferProjectRoot(snapshot: RuntimeSnapshot, directory: string): string {
   const cwd = normalizePath(directory);
-  const matches = projectRoots(snapshot)
+  const roots = projectRoots(snapshot);
+  const matches = roots
     .filter((root) => cwd === root || cwd.startsWith(`${root}/`))
     .sort((a, b) => b.length - a.length);
   if (matches.length === 0) {
     throw new BrokerRouteAliasError(
       "ambiguous_alias_scope",
       `cannot infer a Scout project from ${cwd}; retry with --project <root>`,
-      { candidates: projectRoots(snapshot) },
+      { candidates: roots },
     );
   }
   const longest = matches[0]!;
@@ -528,13 +541,15 @@ export class BrokerRouteAliasService {
   }
 
   private nativeCollision(alias: string, scope: RouteAliasScopeKey): AgentDefinition | undefined {
-    return buildAgentLabelCandidates(this.options.runtimeSnapshot(), {
+    const snapshot = this.options.runtimeSnapshot();
+    const projectEndpoints = projectEndpointsByAgent(snapshot);
+    return buildAgentLabelCandidates(snapshot, {
       isStale: (agent) => !agent || agent.metadata?.retired === true,
     }).find((candidate) => {
       const names = [candidate.definitionId, candidate.agent.handle, candidate.agent.selector, candidate.agent.defaultSelector, ...(candidate.aliases ?? [])]
         .filter((value): value is string => Boolean(value))
         .map((value) => value.replace(/^@/, "").trim().toLowerCase());
-      const root = projectRootForAgent(this.options.runtimeSnapshot(), candidate.agent);
+      const root = projectRootForAgent(projectEndpoints, candidate.agent);
       return names.includes(alias)
         && candidate.agent.authorityNodeId === scope.nodeId
         && Boolean(root)

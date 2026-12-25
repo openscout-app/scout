@@ -274,7 +274,7 @@ describe("broker turn actuator", () => {
     });
   });
 
-  test("Rung 1: pi_rpc aborts via protocol and honestly rejects mid-turn steer", async () => {
+  test("Rung 1: pi_rpc aborts and steers via protocol", async () => {
     const aborted: string[] = [];
     const endpoint = makeEndpoint({
       id: "ep-pi",
@@ -301,14 +301,58 @@ describe("broker turn actuator", () => {
     });
     expect(aborted).toEqual(["pi-sess-7"]);
 
-    const resSteer = await steerEndpointTurn(endpoint, "Try again", {}, deps);
-    expect(resSteer).toMatchObject({
-      ok: false,
-      acted: false,
-      method: null,
-      transport: "pi_rpc",
-      reason: "steer_unsupported",
+    const steers: Array<{ sessionId: string; prompt: string }> = [];
+    const resSteer = await steerEndpointTurn(endpoint, "  Try again  ", {}, {
+      ...deps,
+      steerPiRpc: async (input) => {
+        steers.push(input);
+        return { ok: true, detail: "Pi accepted the steer." };
+      },
     });
+    expect(resSteer).toMatchObject({
+      ok: true,
+      acted: true,
+      method: "protocol:pi_rpc_steer",
+      transport: "pi_rpc",
+      surface: "protocol",
+      detail: "Pi accepted the steer.",
+    });
+    expect(steers).toEqual([{ sessionId: "pi-sess-7", prompt: "Try again" }]);
+  });
+
+  test("pi_rpc steer tries the endpoint session only after the registry session took nothing", async () => {
+    const endpoint = makeEndpoint({
+      harness: "pi",
+      transport: "pi_rpc",
+      sessionId: "pi-endpoint",
+      metadata: { runtimeInstanceId: "pi-endpoint" },
+    });
+    const steer = async (first: "no_active_turn" | "refused" | "unconfirmed" | "turn_changed") => {
+      const tried: string[] = [];
+      const result = await steerEndpointTurn(endpoint, "Try again", {}, {
+        readRegistry: async () => ({
+          "worker-a": makeRegistryRecord({ harness: "pi", transport: "pi_rpc", tmuxSession: "pi-registry" }),
+        }),
+        steerPiRpc: async ({ sessionId }) => {
+          tried.push(sessionId);
+          return sessionId === "pi-registry" ? { ok: false, reason: first, detail: first } : { ok: true };
+        },
+      });
+      return { tried, ok: result.ok, reason: result.reason };
+    };
+
+    expect(await steer("no_active_turn")).toEqual({ tried: ["pi-registry", "pi-endpoint"], ok: true, reason: undefined });
+    expect(await steer("refused")).toEqual({ tried: ["pi-registry"], ok: false, reason: "steer_failed" });
+    expect(await steer("unconfirmed")).toEqual({ tried: ["pi-registry"], ok: false, reason: "steer_unconfirmed" });
+    expect(await steer("turn_changed")).toEqual({ tried: ["pi-registry"], ok: false, reason: "turn_changed" });
+  });
+
+  test("pi_rpc steer reports no_active_turn when no Pi session is running", async () => {
+    const result = await steerEndpointTurn(
+      makeEndpoint({ harness: "pi", transport: "pi_rpc", sessionId: "pi-not-running" }),
+      "Try again", {}, { readRegistry: async () => ({}) },
+    );
+    expect(result).toMatchObject({ ok: false, acted: false, method: null, transport: "pi_rpc", reason: "no_active_turn" });
   });
 
   test("Rung 2: tmux interrupts with Ctrl-C and steers via send_keys for cardless endpoints", async () => {

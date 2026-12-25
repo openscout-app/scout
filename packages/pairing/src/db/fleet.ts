@@ -12,6 +12,8 @@
  * the runs domain (queryRuns) needs the same logic.
  */
 
+import type { SQLQueryBindings } from "bun:sqlite";
+
 import { resolveOperatorName } from "@openscout/runtime/config";
 
 import { db } from "./internal/db.ts";
@@ -22,6 +24,8 @@ import {
   isStaleActiveFlight,
   sqlJoinClauses,
   sqlPlaceholders,
+  sqlQuoteLiteral,
+  sqlStringList,
   sqlTimestampMsExpression,
   sqlWhereClause,
   staleFlightActivityPredicate,
@@ -275,19 +279,37 @@ function fleetStatusLabel(status: WebFleetAskStatus): string {
   }
 }
 
+// One arm per requester walks idx_invocations_requester_recency in order and
+// stops at the page size, so the page costs at most `limit` rows per
+// requester. The former CTE matched every invocation of every requester and
+// sorted them all before taking the page.
+//
 // Keep recovery expressions aligned with idx_invocations_completed_recovery:
 // a state-only index scans all completed history once per recent ask.
+/** Activity kinds that report an ask's status. */
+const FLEET_STATUS_ACTIVITY_KINDS = sqlStringList(["ask_replied", "ask_failed", "ask_working", "status_message"]);
+
 export function queryFleetAskRows(requesterIds: string[], limit: number): FleetAskRow[] {
-  const requesterClause = sqlPlaceholders(requesterIds.length);
+  const requesters = [...new Set(requesterIds)];
+  if (requesters.length === 0) return [];
+  const limitParam = `?${requesters.length + 1}`;
+  const requesterArms = requesters.map((_, index) => `SELECT id, activity_at FROM (
+         SELECT id, COALESCE(completed_at, started_at, created_at) AS activity_at
+         FROM invocations
+         WHERE requester_id = ?${index + 1}
+           AND NOT (COALESCE(state, '') = 'failed'
+             AND (COALESCE(error, '') LIKE 'Stale running flight reconciled:%'
+               OR COALESCE(error, '') LIKE 'Didn''t finish:%'))
+         ORDER BY COALESCE(completed_at, started_at, created_at) DESC
+         LIMIT ${limitParam}
+       )`).join("\n       UNION ALL\n       ");
   return db().prepare(
     `WITH recent_invocations AS MATERIALIZED (
-       SELECT id FROM invocations
-       WHERE requester_id IN (${requesterClause})
-         AND NOT (COALESCE(state, '') = 'failed'
-           AND (COALESCE(error, '') LIKE 'Stale running flight reconciled:%'
-             OR COALESCE(error, '') LIKE 'Didn''t finish:%'))
-       ORDER BY COALESCE(completed_at, started_at, created_at) DESC
-       LIMIT ?
+       SELECT id FROM (
+       ${requesterArms}
+       )
+       ORDER BY activity_at DESC
+       LIMIT ${limitParam}
      )
      SELECT
        inv.id AS invocation_id,
@@ -335,20 +357,36 @@ export function queryFleetAskRows(requesterIds: string[], limit: number): FleetA
      FROM recent_invocations recent
      JOIN invocations inv ON inv.id = recent.id
      LEFT JOIN actors ac ON ac.id = inv.target_agent_id
+     -- The newest status for the ask: an item filed under the invocation, or a
+     -- reply to its message. One arm each, so the first seeks
+     -- idx_activity_items_invocation_ts and the second the agent's
+     -- idx_activity_items_agent_ts; an OR of the two scans the agent's items.
      LEFT JOIN activity_items latest_ai ON latest_ai.id = (
-       SELECT ai.id
-       FROM activity_items ai
-       WHERE (
-           ai.invocation_id = inv.id
-           OR (
-             inv.message_id IS NOT NULL
-             AND json_extract(ai.payload_json, '$.replyToMessageId') = inv.message_id
-           )
+       SELECT id FROM (
+         SELECT id, ts FROM (
+           SELECT ai.id, ai.ts
+           FROM activity_items ai
+           WHERE ai.invocation_id = inv.id
+             AND ai.ts >= inv.created_at
+             AND ai.agent_id = inv.target_agent_id
+             AND ai.kind IN ${FLEET_STATUS_ACTIVITY_KINDS}
+           ORDER BY ai.ts DESC
+           LIMIT 1
          )
-         AND ai.agent_id = inv.target_agent_id
-         AND ai.kind IN ('ask_replied', 'ask_failed', 'ask_working', 'status_message')
-         AND ai.ts >= inv.created_at
-       ORDER BY ai.ts DESC
+         UNION ALL
+         SELECT id, ts FROM (
+           SELECT ai.id, ai.ts
+           FROM activity_items ai
+           WHERE inv.message_id IS NOT NULL
+             AND ai.agent_id = inv.target_agent_id
+             AND ai.ts >= inv.created_at
+             AND ai.kind IN ${FLEET_STATUS_ACTIVITY_KINDS}
+             AND json_extract(ai.payload_json, '$.replyToMessageId') = inv.message_id
+           ORDER BY ai.ts DESC
+           LIMIT 1
+         )
+       )
+       ORDER BY ts DESC
        LIMIT 1
      )
      LEFT JOIN agent_endpoints ep ON ep.id = (
@@ -360,7 +398,7 @@ export function queryFleetAskRows(requesterIds: string[], limit: number): FleetA
      )
      LEFT JOIN collaboration_records cr ON cr.id = inv.collaboration_record_id
      ORDER BY COALESCE(inv.completed_at, inv.started_at, inv.created_at) DESC`,
-  ).all(...requesterIds, limit) as Array<FleetAskRow>;
+  ).all(...requesters, limit) as Array<FleetAskRow>;
 }
 
 function isRecoverableDeliveryFailure(row: FleetAskRow): boolean {
@@ -482,14 +520,23 @@ function projectFleetAsk(row: FleetAskRow): WebFleetAsk {
   };
 }
 
+/**
+ * The kinds and states that can ask the operator for something. Each pair is
+ * its own arm: an `OR` across kinds makes SQLite scan collaboration_records,
+ * while one kind with its states seeks
+ * idx_collaboration_records_next_move_owner_kind_state_updated_at
+ * (next_move_owner_id, kind, state, updated_at) from the staleness bound.
+ */
+const LIVE_ATTENTION_ARMS = [
+  { kind: "work_item", states: ["open", "working", "waiting", "review"] },
+  { kind: "question", states: ["open", "answered"] },
+] as const;
+
 export function queryFleetAttentionRows(requesterIds: string[], limit: number): FleetAttentionRow[] {
   const requesterClause = sqlPlaceholders(requesterIds.length);
   const staleBefore = Date.now() - ATTENTION_STALE_AFTER_MS;
-  return db().prepare(
-    // Retirement and dismissal are projection filters. Rank duplicates only
-    // after both so an ineligible historical row cannot hide a live handback.
-    `WITH live_attention AS (
-       SELECT
+  const ownedAgentRecord = `(json_extract(cr.detail_json, '$.metadata.permissionRequest') IS NOT NULL OR json_extract(cr.detail_json, '$.metadata.operatorNeedMessageId') IS NOT NULL)`;
+  const arm = (kind: string, states: readonly string[]) => `SELECT
          cr.kind AS record_kind,
          cr.id AS record_id,
          CASE WHEN cr.kind = 'question' AND json_type(cr.detail_json, '$.metadata.permissionRequest') = 'object'
@@ -500,19 +547,14 @@ export function queryFleetAttentionRows(requesterIds: string[], limit: number): 
          cr.state,
          cr.acceptance_state,
          cr.updated_at,
-         CASE WHEN (json_extract(cr.detail_json, '$.metadata.permissionRequest') IS NOT NULL OR json_extract(cr.detail_json, '$.metadata.operatorNeedMessageId') IS NOT NULL)
-           THEN cr.created_by_id ELSE cr.owner_id END AS agent_id,
-         ROW_NUMBER() OVER (
-           PARTITION BY CASE WHEN (json_extract(cr.detail_json, '$.metadata.permissionRequest') IS NOT NULL OR json_extract(cr.detail_json, '$.metadata.operatorNeedMessageId') IS NOT NULL)
-             THEN cr.id ELSE cr.title END, cr.owner_id
-           ORDER BY cr.updated_at DESC, cr.id DESC
-         ) AS duplicate_rank
+         CASE WHEN ${ownedAgentRecord} THEN cr.created_by_id ELSE cr.owner_id END AS agent_id,
+         CASE WHEN ${ownedAgentRecord} THEN cr.id ELSE cr.title END AS duplicate_key,
+         cr.owner_id
        FROM collaboration_records cr
-       WHERE (
-           (cr.kind = 'work_item' AND cr.state IN ('open', 'working', 'waiting', 'review'))
-           OR (cr.kind = 'question' AND cr.state IN ('open', 'answered'))
-         )
-         AND cr.next_move_owner_id IN (${requesterClause})
+       WHERE cr.next_move_owner_id IN (${requesterClause})
+         AND cr.kind = ${sqlQuoteLiteral(kind)}
+         AND cr.state IN ${sqlStringList(states)}
+         AND cr.updated_at >= ?
          -- Match the mobile permission inbox while the supervisor is answering.
          AND json_type(cr.detail_json, '$.metadata.permissionRequest.autoApplyAt') IS NULL
          AND NOT (
@@ -528,7 +570,6 @@ export function queryFleetAttentionRows(requesterIds: string[], limit: number): 
            json_extract(cr.detail_json, '$.askedById'),
            cr.created_by_id
          ) NOT IN (${requesterClause})
-         AND cr.updated_at >= ?
          AND NOT EXISTS (
            SELECT 1
            FROM collaboration_events dismissed
@@ -536,26 +577,51 @@ export function queryFleetAttentionRows(requesterIds: string[], limit: number): 
              AND dismissed.kind = 'dismissed'
              AND dismissed.actor_id IN (${requesterClause})
              AND dismissed.created_at >= cr.updated_at
-         )
+         )`;
+  const params: SQLQueryBindings[] = [];
+  for (const _arm of LIVE_ATTENTION_ARMS) params.push(...requesterIds, staleBefore, ...requesterIds, ...requesterIds);
+  return db().prepare(
+    // Retirement and dismissal are projection filters. Rank duplicates only
+    // after both so an ineligible historical row cannot hide a live handback.
+    `WITH attention_candidates AS (
+       ${LIVE_ATTENTION_ARMS.map(({ kind, states }) => arm(kind, states)).join("\n       UNION ALL\n       ")}
+     ),
+     live_attention AS (
+       SELECT
+         record_kind,
+         record_id,
+         permission_request_id,
+         title,
+         summary,
+         conversation_id,
+         state,
+         acceptance_state,
+         updated_at,
+         agent_id,
+         ROW_NUMBER() OVER (
+           PARTITION BY duplicate_key, owner_id
+           ORDER BY updated_at DESC, record_id DESC
+         ) AS duplicate_rank
+       FROM attention_candidates
      )
      SELECT
-       cr.record_kind,
-       cr.record_id,
-       cr.permission_request_id,
-       cr.title,
-       cr.summary,
-       cr.conversation_id,
-       cr.state,
-       cr.acceptance_state,
-       cr.updated_at,
-       cr.agent_id,
+       live.record_kind,
+       live.record_id,
+       live.permission_request_id,
+       live.title,
+       live.summary,
+       live.conversation_id,
+       live.state,
+       live.acceptance_state,
+       live.updated_at,
+       live.agent_id,
        owner.display_name AS agent_name
-     FROM live_attention cr
-     LEFT JOIN actors owner ON owner.id = cr.agent_id
-     WHERE cr.duplicate_rank = 1
-     ORDER BY cr.updated_at DESC
+     FROM live_attention live
+     LEFT JOIN actors owner ON owner.id = live.agent_id
+     WHERE live.duplicate_rank = 1
+     ORDER BY live.updated_at DESC
      LIMIT ?`,
-  ).all(...requesterIds, ...requesterIds, staleBefore, ...requesterIds, limit) as Array<FleetAttentionRow>;
+  ).all(...params, limit) as Array<FleetAttentionRow>;
 }
 
 /**

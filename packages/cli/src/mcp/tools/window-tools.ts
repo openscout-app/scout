@@ -1,7 +1,10 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import * as z from "zod/v4";
-import { createScoutWindowManager, matchWindows, WINDOW_SLOTS, WindowManagerError, type ScoutWindowManager } from "@openscout/runtime";
+import { createScoutWindowManager, matchWindows, WINDOW_SLOTS, WindowManagerError, type ScoutWindowManager } from "@openscout/runtime/computer-use/window-manager";
 import { SCOUT_VIEWPORT_TOOL_META } from "../mcp-apps.ts";
+
+export { createScoutWindowManager };
+export type WindowToolManager = Pick<ScoutWindowManager, "desktop" | "arrange" | "stage" | "place" | "distribute" | "undo">;
 
 const NAMED = "A window is named by its number, app name or bundle id. Titles are not read.";
 const query = z.string().min(1).max(256);
@@ -26,7 +29,7 @@ async function answer(run: () => Promise<unknown>, includeStructured = false) {
 }
 
 /** Register the window tools (`scua_wm_*`). They need no lease and ask the operator nothing. */
-export function registerWindowTools(server: McpServer, manager: ScoutWindowManager = createScoutWindowManager()): void {
+export function registerWindowTools(server: McpServer, manager: WindowToolManager): void {
   server.registerTool("scua_wm_windows", {
     title: "Scout · Windows",
     description: "List the windows on this host's displays, front to back: number, app, bundle id, display and frame. No titles and no content. Pass query to keep the matching ones. Needs no lease.",

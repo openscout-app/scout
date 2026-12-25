@@ -2109,7 +2109,7 @@ describe("web db query agents", () => {
     }
   });
 
-  test("walks the normalized endpoint-recency index for a bounded roster", () => {
+  test("reads a bounded roster from live agents without walking every endpoint", () => {
     const store = createSeededStore();
 
     try {
@@ -2131,10 +2131,12 @@ describe("web db query agents", () => {
         ).all(20) as Array<{ detail?: string }>;
         const details = plan.map((row) => String(row.detail ?? ""));
 
-        expect(details.some((detail) => (
-          detail.includes("SCAN ep USING INDEX idx_agent_endpoints_roster_recency")
-        ))).toBe(true);
-        expect(details.some((detail) => detail === "SCAN a")).toBe(false);
+        // Only live agents are visited, each with one covering MAX seek and
+        // no per-agent sort; the old plan walked every endpoint.
+        expect(details).toContain("SCAN a USING INDEX idx_agents_active_fleet");
+        expect(details).toContain("SEARCH ep2 USING COVERING INDEX idx_agent_endpoints_agent_updated_at (agent_id=?)");
+        expect(details.filter((detail) => detail.includes("TEMP B-TREE"))).toEqual(["USE TEMP B-TREE FOR ORDER BY"]);
+        expect(details.some((detail) => detail.startsWith("SCAN ep"))).toBe(false);
       } finally {
         rawDb.close();
       }
@@ -2143,7 +2145,7 @@ describe("web db query agents", () => {
     }
   });
 
-  test("serves a bounded roster while the recency-index migration is still warming", () => {
+  test("serves a bounded roster while the live-agent index migration is still warming", () => {
     const store = createSeededStore();
 
     try {
@@ -2157,7 +2159,8 @@ describe("web db query agents", () => {
       });
       const rawDb = new Database(join(process.env.OPENSCOUT_CONTROL_HOME!, "control-plane.sqlite"));
       try {
-        rawDb.exec("DROP INDEX idx_agent_endpoints_roster_recency");
+        rawDb.exec("DROP INDEX idx_agents_active_fleet");
+        rawDb.exec("DROP INDEX idx_conversations_direct_natural_key");
       } finally {
         rawDb.close();
       }
@@ -5000,11 +5003,22 @@ describe("web polling query plans", () => {
       expect(queries.some(({ sql }) => /COUNT\(|delivery_attempts/.test(sql))).toBe(false);
       const plans = queries.map(({ sql, params }) => prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...params as any[])
         .map((row: any) => row.detail).join("\n"));
-      expect(plans[0]).toContain("idx_dispatches_epoch_id");
-      expect(plans[1]).toContain("idx_deliveries_failure_epoch_id");
-      expect(plans[2]).toContain("idx_messages_epoch_id");
+      // Dispatches and messages range-seek their folded NOT NULL epoch-seek
+      // indexes in a single seek; deliveries still uses two raw-timestamp arms.
+      for (const [plan, alias, index] of [
+        [plans[0]!, "sd", "idx_dispatches_epoch_seek_id"],
+        [plans[2]!, "m", "idx_messages_epoch_seek_id"],
+      ] as const) {
+        expect(plan).toContain(`SEARCH ${alias} USING INDEX ${index} (<expr>>?)`);
+        expect(plan).not.toMatch(new RegExp(`\\bSCAN ${alias}\\b`));
+        expect(plan).not.toContain("TEMP B-TREE");
+      }
+      expect(plans[1]!).toContain("SEARCH d USING INDEX idx_deliveries_created_at (created_at>?)");
+      expect(plans[1]!).toContain("SEARCH d USING INDEX idx_deliveries_created_at (created_at<?)");
+      expect(plans[1]!).not.toMatch(/\bSCAN d\b/);
+      expect(plans[1]!).not.toContain("_epoch");
       expect(plans[3]).toContain("idx_invocations_state");
-      for (const plan of plans) expect(plan).not.toContain("TEMP B-TREE");
+      expect(plans[3]).not.toContain("TEMP B-TREE");
       queries.length = 0;
       queryFleet({ limit: 2, activityLimit: 0 });
       expect(queries[0]!.sql).toContain("AS MATERIALIZED");
@@ -5022,7 +5036,7 @@ describe("web polling query plans", () => {
   test("attention still reads during mixed-version startup before the failure index exists", () => {
     const store = createSeededStore();
     try {
-      store.writerDb.exec("DROP INDEX idx_deliveries_failure_epoch_id");
+      store.writerDb.exec("DROP INDEX idx_deliveries_created_at");
       expect(() => queryBrokerAttentionHints()).not.toThrow();
     } finally { store.close(); }
   });

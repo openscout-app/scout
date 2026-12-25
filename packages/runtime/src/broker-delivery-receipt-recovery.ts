@@ -21,9 +21,31 @@ export function deliveryRequestInvocationId(requesterId: string, requestId: stri
 export function failedAskDispatchId(requesterId: string, requestId: string): string {
   return `scout-dispatch-request-${createHash("sha256").update(JSON.stringify([requesterId, requestId, "deliver"])).digest("hex")}`;
 }
-export function recoverAcceptedInvocation(invocation: InvocationRequest | undefined, requesterId: string, requestId: string): DeliveryResponse | null {
+/**
+ * Stands in for an invocation's receipt copy when the message record of the
+ * same atomic frame already holds the whole receipt, envelope included.
+ */
+export type AcceptedReceiptRef = { $ref: "message"; id: string };
+export function acceptedReceiptRef(messageId: string): AcceptedReceiptRef {
+  return { $ref: "message", id: messageId };
+}
+/** The message to load before recovery, or null when the invocation holds its own copy. */
+export function acceptedReceiptMessageId(invocation: InvocationRequest | undefined): string | null {
+  const stored = invocation?.metadata?.acceptedDeliveryReceipt as Partial<AcceptedReceiptRef> | null | undefined;
+  return stored?.$ref === "message" && typeof stored.id === "string" && stored.id ? stored.id : null;
+}
+/** Without the size and blob fields Spine adds, so a replay equals the first reply. */
+function asPosted(message: MessageRecord): MessageRecord {
+  const { bodyBytes: _bytes, bodyRef: _ref, ...posted } = message as MessageRecord & { bodyBytes?: number; bodyRef?: unknown };
+  return posted;
+}
+/** `referenced` is the record of `acceptedReceiptMessageId`; it must be exactly that message. */
+export function recoverAcceptedInvocation(invocation: InvocationRequest | undefined, requesterId: string, requestId: string,
+  referenced?: MessageRecord | null): DeliveryResponse | null {
   if (!invocation || invocation.id !== deliveryRequestInvocationId(requesterId, requestId) || invocation.requesterId !== requesterId) return null;
-  const message = invocation.metadata?.acceptedDeliveryReceipt as MessageRecord | undefined;
+  const referencedId = acceptedReceiptMessageId(invocation);
+  if (referencedId && referenced?.id !== referencedId) return null;
+  const message = referencedId ? asPosted(referenced!) : invocation.metadata?.acceptedDeliveryReceipt as MessageRecord | undefined;
   const recovered = recoverAcceptanceEnvelope(message, requesterId, requestId);
   if (!recovered || recovered.flight?.invocationId !== invocation.id || recovered.message.id !== invocation.messageId
     || recovered.message.conversationId !== invocation.conversationId || recovered.targetAgentId !== invocation.targetAgentId
@@ -42,6 +64,12 @@ export function messageWithAcceptedFlight(message: MessageRecord, flight: Flight
     return message;
   }
   return { ...message, metadata: { ...message.metadata, scoutAcceptance: { ...envelope, flight } } };
+}
+/** The message without the acceptance envelope, which only receipt recovery reads. */
+export function withoutAcceptanceEnvelope(message: MessageRecord): MessageRecord {
+  if (!message.metadata || !Object.hasOwn(message.metadata, "scoutAcceptance")) return message;
+  const { scoutAcceptance: _, ...metadata } = message.metadata;
+  return { ...message, metadata };
 }
 export function acceptedDeliveryResponse(message: MessageRecord, envelope: DeliveryAcceptanceEnvelope, flight: FlightRecord): DeliveryResponse {
   const { scoutAcceptance: _, ...metadata } = message.metadata ?? {};

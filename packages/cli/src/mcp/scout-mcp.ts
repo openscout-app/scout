@@ -1,19 +1,12 @@
-import { randomUUID } from "node:crypto";
-
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { requestScoutBrokerJson } from "@openscout/runtime/client";
-import { resolveBrokerSocketPathForBaseUrl } from "@openscout/runtime/daemon";
+import { resolveBrokerSocketPathForBaseUrl } from "@openscout/runtime/client";
 import { DEFINED_OPERATIONS } from "@openscout/runtime/operations";
-import { createScoutComputerClient, createScoutWindowManager } from "@openscout/runtime";
 
 import { chatListeningRequest } from "../lib/core/chat-listening.ts";
 import { createBrokerJsonRequest } from "../lib/core/broker/request.ts";
-import { cancelScoutFlight } from "../lib/core/broker/flights.ts";
-import { readScoutBoard } from "../lib/core/broker/board.ts";
-import { resolveScoutBrokerUrl } from "../lib/core/broker/url.ts";
 import { resolveExplicitSessionId } from "../lib/session-env.ts";
-import { routeContextDependencies } from "../lib/core/mesh/route-context.ts";
 import { MCP_FEEDBACK_GUIDE } from "../lib/shared/issue-feedback.ts";
 import { SCOUT_APP_VERSION } from "../lib/shared/product.ts";
 import { installScoutMcpAppResultMeta, resolveScoutBuildChannel } from "./app-result-meta.ts";
@@ -24,12 +17,13 @@ import type { BoardToolDeps } from "./tools/board-tools.ts";
 import { registerBrowserTools } from "./tools/browser-tools.ts";
 import { registerChatListeningTools } from "./tools/chat-listening-tools.ts";
 import { registerCodexCanvas } from "./tools/codex-canvas.ts";
-import { registerComputerTools } from "./tools/computer-tools.ts";
+import { createLocalComputerClient, registerComputerTools } from "./tools/computer-tools.ts";
 import type { McpAliasCaller, McpCallScope, McpServerContext } from "./context.ts";
 import { defaultScoutMcpDependencies } from "./default-dependencies.ts";
 import { registerDiffTools } from "./tools/diff-tools.ts";
 import { registerExecuteTool } from "./tools/execute-tool.ts";
 import { registerFlightCancelTool } from "./flight-cancel.ts";
+import { deferred, lazyCall, lazyClient, scheduleDeferredModules } from "./lazy.ts";
 import {
   buildScoutPath,
   notificationLifetimes,
@@ -73,7 +67,7 @@ import {
   registerSessionRadarTools,
 } from "./tools/session-tools.ts";
 import { registerWorkAndLabelTools } from "./tools/work-label-tools.ts";
-import { registerWindowTools } from "./tools/window-tools.ts";
+import { createScoutWindowManager, registerWindowTools } from "./tools/window-tools.ts";
 
 export {
   SCOUT_MCP_UI_META_KEY,
@@ -85,11 +79,6 @@ export {
 } from "./schemas.ts";
 export { resolveAskSwarmId } from "./helpers.ts";
 export {
-  clearMcpDirectoryReadCaches,
-  resolveScoutAgentForMcp,
-  searchScoutAgentsForMcp,
-} from "./agent-directory.ts";
-export {
   buildScoutMcpInstructions,
   SCOUT_BOARD_MCP_INSTRUCTIONS,
   SCOUT_COMPUTER_MCP_INSTRUCTIONS,
@@ -97,6 +86,10 @@ export {
   SCOUT_QUERY_MCP_INSTRUCTIONS,
 } from "./instructions.ts";
 export type { McpAliasCaller, McpCallScope, McpServerContext } from "./context.ts";
+
+const routeContext = deferred(() => import("../lib/core/mesh/route-context.ts"));
+const cancelScoutFlight = lazyCall(() => import("../lib/core/broker/flights.ts"), "cancelScoutFlight");
+const readScoutBoard = lazyCall(() => import("../lib/core/broker/board.ts"), "readScoutBoard");
 
 export function createScoutMcpServer(options: {
   remotePrincipal?: boolean;
@@ -171,7 +164,7 @@ export function createScoutMcpServer(options: {
   registerRoutingTools(server, routingToolDependencies(deps.resolveBrokerUrl()));
   registerRouteContext(
     server,
-    routeContextDependencies({ brokerUrl: deps.resolveBrokerUrl() }),
+    lazyClient(async () => (await routeContext()).routeContextDependencies({ brokerUrl: deps.resolveBrokerUrl() })),
     toolFilter("route_context") && toolFilter("ask"),
   );
   registerSessionDiscoveryTools(server, sessionDiscoveryDependencies(resolveScoutWebOrigin(env), { env }));
@@ -223,7 +216,7 @@ export function createScoutMcpServer(options: {
   });
   registerDiffTools(server, brokerRequest);
   registerBrowserTools(server);
-  const computerClient = createScoutComputerClient();
+  const computerClient = createLocalComputerClient();
   const windowManager = createScoutWindowManager();
   registerComputerTools(server, computerClient);
   registerMemoryTools(server, { env, remotePrincipal: Boolean(options.remotePrincipal) });
@@ -339,46 +332,11 @@ export async function localEventReader(env: NodeJS.ProcessEnv, directory: string
   return { kind: "local_process" as const, transport: "loopback" as const, agentId, sessionId };
 }
 
-export async function runScoutMcpServer(options: {
-  profile?: LocalMcpProfile;
-  defaultCurrentDirectory: string;
-  explicitContextRoot?: string | null;
-  directStdio?: boolean;
-  forceBridge?: boolean;
-  env?: NodeJS.ProcessEnv;
-}): Promise<void> {
-  const env = options.env ?? process.env;
-  if (env.CLAUDE_CODE_EXPERIMENTAL_MCP_EVENTS === "1" && env.OPENSCOUT_MCP_EVENTS !== "0") {
-    const { eventBrokerClient, serveEventStdio } = await import("./transport/mcp-events.ts");
-    const { resolveOpenScoutStateDirectory } = await import("@openscout/runtime/config");
-    const sessionId = env.CLAUDE_CODE_SESSION_ID || env.CLAUDE_SESSION_ID || randomUUID();
-    const reader = await localEventReader(env, options.defaultCurrentDirectory, sessionId);
-    const broker = eventBrokerClient(env.OPENSCOUT_BROKER_URL?.trim() || resolveScoutBrokerUrl(), resolveOpenScoutStateDirectory(env));
-    // The compatibility client cannot forward asynchronous Scout replies.
-    // Keep the original notification setting for the direct stdio fallback.
-    if (await serveEventStdio(reader, () => createScoutMcpServer({
-      ...options, env: { ...env, OPENSCOUT_MCP_ENABLE_NOTIFICATIONS: "0" },
-    }), broker)) return;
-  }
-  const effectiveProfile = options.profile ?? resolveLocalMcpProfile(env.OPENSCOUT_MCP_PROFILE);
-  const { resolveSharedMcpBridgeTarget, runStdioToSharedHttpBridge } = await import("./transport/stdio-http-bridge.ts");
-  const bridgeTarget = await resolveSharedMcpBridgeTarget({
-    profile: effectiveProfile,
-    env,
-    cwd: options.defaultCurrentDirectory,
-    explicitContextRoot: options.explicitContextRoot,
-    directStdio: options.directStdio,
-    forceBridge: options.forceBridge,
-  });
-  if (bridgeTarget) {
-    await runStdioToSharedHttpBridge({
-      url: bridgeTarget.url,
-      healthUrl: bridgeTarget.healthUrl,
-    });
-    return;
-  }
+/** Serve one session over stdio in this process. */
+export async function serveScoutMcpStdio(options: Parameters<typeof createScoutMcpServer>[0]): Promise<void> {
   const server = createScoutMcpServer(options);
   const transport = new StdioServerTransport();
   await server.connect(transport);
+  scheduleDeferredModules();
   await waitForStdioServerClosure({ server, transport });
 }

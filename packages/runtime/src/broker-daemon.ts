@@ -118,8 +118,10 @@ import { MeshBridgeManagement } from "./mesh-bridge-management.js";
 import { meshDiagnostics } from "./mesh-diagnostics.js";
 import { tailscaleStatusProbe } from "./system-probes/tailscale-status.js";
 import { createMeshPing } from "./mesh-ping.js";
+import { createMeshPeerRead } from "./mesh-peer-read.js";
+import { createSignedNodeCardCache } from "./signed-node-card-cache.js";
 import { DEFAULT_SUPERVISOR_DEADLINES, flightCompletion, nativeActorName, readAgentThreadPin, SCOUT_COMPLETION_CAPABILITY, threadArchivedAt } from "@openscout/protocol";
-import { SCOUT_SESSION_INPUT_RECEIPTS_CAPABILITY, SCOUT_SESSION_SEARCH_CAPABILITY } from "@openscout/protocol";
+import { SCOUT_NODE_STATE_CALLER_TIER_CAPABILITY, SCOUT_SESSION_INPUT_RECEIPTS_CAPABILITY, SCOUT_SESSION_SEARCH_CAPABILITY } from "@openscout/protocol";
 import type { WorkItemRecord } from "@openscout/protocol";
 import { deliverInPlace, findCodexTranscript, probeInPlace, probeInPlaceConfirmed } from "./in-place/deliver.js";
 import { NativePermissionRequests } from "./native-permission.js";
@@ -167,7 +169,7 @@ import { scoutbotIsolationMetadata } from "./scoutbot-isolation.js";
 import { createHash, randomUUID } from "node:crypto";
 import { BrokerCommandAdmission, BrokerStorageMonitor } from "./broker-storage-pressure.js";
 import { BrokerHealthResponder, brokerHealthSocketPath } from "./broker-health-responder.js";
-import { BrokerStorageMaintenance, runStorageSlices } from "./broker-storage-maintenance.js";
+import { BrokerStorageMaintenance, StorageChunkPace, StorageRetentionTelemetry, runBudgetedStorageSlices, runStorageSlices } from "./broker-storage-maintenance.js";
 import {
   StateStorageBudgetController,
   describeStateStorageBudgetHealth,
@@ -267,6 +269,7 @@ import {
 import {
   resolveArchiveDays,
   resolveRetentionDays,
+  resolveSpineLogRetentionDays,
   retentionCutoff,
 } from "./retention-clock.js";
 import {
@@ -397,6 +400,7 @@ import {
   repoWatchHintsFromBrokerSnapshot,
   repoWatchHintsFromTailDiscovery,
 } from "./repo-watch/index.js";
+import { SqliteWalCheckpointer } from "./sqlite-wal-checkpointer.js";
 import { readTailscaleSelfWebHostsSync } from "./tailscale.js";
 import {
   resolveConfiguredScoutWebHostname,
@@ -443,6 +447,7 @@ import { CoordinationReads } from "./coordination/http.js";
 import { CHANNEL_INVITE_COMMAND_KINDS, createBrokerHttpRouter, type BrokerHttpRouterDeps } from "./broker-http-router.js";
 import { createSpineDaemonBridge } from "./spine/daemon-bridge.js";
 import { SpinePeerMirror } from "./spine/peer-mirror.js";
+import { SpineRequestLedger } from "./spine/request-ledger.js";
 import { createMeshPeerLinks } from "./mesh-peer-link.js";
 import { assertSafeJournalPath } from "./spine/path-safety.js";
 import { BrokerRequestReceipts, ProvenRequestFailure, RetryablePreEffectFailure } from "./broker-request-receipts.js";
@@ -525,7 +530,6 @@ import { AgentRosterService } from "./agent-roster-service.js";
 import { AgentRosterStore } from "./agent-roster-store.js";
 import { LazyControlPlaneStore } from "./lazy-control-plane-store.js";
 import {
-  buildSignedNodeCard,
   type SignedNodeCard,
   ensureNodeIdentityPqSigning,
   inspectNodeIdentityStatus,
@@ -560,7 +564,13 @@ import {
   createMeshIngressGate,
   resolveMeshGateMode,
 } from "./mesh-ingress-gate.js";
-import { SQLiteControlPlaneStore, spineWorkReferencesActor } from "./sqlite-store.js";
+import { LEGACY_RETENTION_TABLES, SQLiteControlPlaneStore, spineWorkReferencesActor } from "./sqlite-store.js";
+import { AUX_PAYLOAD_MAX_BATCH, AUX_PAYLOAD_TARGETS } from "./aux-payload-compaction.js";
+import { AUX_REGISTRY_MAX_BATCH, AUX_REGISTRY_TABLES } from "./aux-registry-retention.js";
+import { SPINE_BODY_COMPACTION_MAX_BATCH } from "./spine/body-compaction.js";
+import { SPINE_LOG_KEY_MAX_BATCH } from "./spine/log-keys.js";
+import { SPINE_RECEIPT_COMPACTION_MAX_BATCH } from "./spine/receipt-compaction.js";
+import { SPINE_DELIVERY_RETENTION_DEFAULT_BATCH, SPINE_LOG_RETENTION_DEFAULT_BATCH } from "./spine/writer.js";
 import { loadOpenScoutRuntimeBuildIdentity } from "./build-info.js";
 import {
   describeOpenScoutInstance,
@@ -716,6 +726,7 @@ const relayAgentIdleTtlMs = Number.parseInt(
 // override — 0 disables the sweep entirely, any positive value is clamped to
 // a one-hour floor.
 const retentionDays = resolveRetentionDays(process.env);
+const spineLogRetentionDays = resolveSpineLogRetentionDays(process.env);
 const archiveDays = resolveArchiveDays(process.env);
 const registryRetentionOverrideMs = (() => {
   const raw = process.env.OPENSCOUT_REGISTRY_RETENTION_MS;
@@ -1056,10 +1067,11 @@ function scopedAccessAvailable(): boolean {
   if (!meshAccessStore || !localAdminKey || effectiveGateMode() !== "enforce") return false;
   return meshAccessStore.healthy();
 }
+const signedNodeCard = createSignedNodeCardCache(() => nodeIdentity);
 function currentSignedNodeCard() {
   const bind = meshBindController?.getState();
   const endpoints = bind && bind.endpoints.length > 0 ? bind.endpoints : [brokerUrl];
-  return buildSignedNodeCard(nodeIdentity, {
+  return signedNodeCard({
     nodeId,
     label: nodeName,
     version: loadOpenScoutRuntimeBuildIdentity().version ?? "dev",
@@ -1086,7 +1098,7 @@ function effectiveGateMode() {
 function trustedPeersForBrokerBaseUrl(baseUrl: string) {
   return trustedPeerStore ? trustedMeshPeersForBrokerUrl(
     baseUrl,
-    Object.values(runtime.snapshot().nodes),
+    Object.values(runtime.peek().nodes),
     trustedPeerStore.listTrustedPeers(),
   ) : [];
 }
@@ -1275,7 +1287,7 @@ const meshHttpService = new BrokerMeshHttpService({
   },
   completeInvocationsForBrokerReply: (message) => messageService.completeInvocationsForBrokerReply(message),
   trackOperatorQuestion: trackMeshOperatorQuestion,
-  localEndpointForActor: (actorId) => Object.values(runtime.snapshot().endpoints).find((endpoint) =>
+  localEndpointForActor: (actorId) => Object.values(runtime.peek().endpoints).find((endpoint) =>
     endpoint.agentId === actorId
     && endpoint.nodeId === nodeId
     && endpoint.state !== "offline"
@@ -1289,7 +1301,7 @@ const meshForwardingService = new BrokerMeshForwardingService({
   runtime,
   currentLocalNode,
   invocationFor: (invocationId) => knownInvocations.get(invocationId),
-  endpointForAgent: (agentId) => homeEndpointForAgent(runtime.snapshot(), agentId),
+  endpointForAgent: (agentId) => homeEndpointForAgent(runtime.peek(), agentId),
   projectRootForTarget: brokerTargetProjectRoot,
   peerFetch: daemonMeshPeerFetch,
 });
@@ -1516,13 +1528,13 @@ const workItemStore = new BrokerWorkItemStore({
   newestFlightForWork: workId => journal.newestFlightForWork(workId),
   durableCurrentFlight: id => journal.getCurrentFlightForInvocation(id),
   createId: createRuntimeId,
-  warn: (message, error) => console.warn(message, error),
+  warn: (message, error) => (error === undefined ? console.warn(message) : console.warn(message, error)),
   operatorActorId,
 });
 const recordDeliveryWorkItemIfNeeded = workItemStore.recordDeliveryWorkItemIfNeeded;
 const deliveryWorkItemResolutionForTell = workItemStore.deliveryWorkItemResolutionForTell;
 const promoteInvocationFlightToWork = workItemStore.promoteInvocationFlightToWork;
-let workPromotionRecovery: Promise<void> | undefined;
+let workPromotionRecovery: Promise<unknown> | undefined;
 function recoverTerminalWorkPromotions(): void {
   if (workPromotionRecovery) return;
   workPromotionRecovery = workItemStore.recoverTerminalWorkPromotions(journal.listPendingWorkPromotionFlights())
@@ -1613,7 +1625,7 @@ const deliveryRouter = new BrokerDeliveryRouter({
   resolveRemoteRouteAlias: async (target, caller) => {
     const selector = target.scope?.nodeId?.trim();
     if (!selector) return null;
-    const matches = Object.values(runtime.snapshot().nodes).filter((candidate) =>
+    const matches = Object.values(runtime.peek().nodes).filter((candidate) =>
       candidate.id === selector || candidate.name === selector || candidate.hostName === selector
     );
     if (matches.length !== 1) {
@@ -1668,7 +1680,7 @@ const deliveryRouter = new BrokerDeliveryRouter({
         result.diagnostic?.detail ?? result.detail ?? `alias ${target.alias} did not resolve at ${authority.id}`,
       );
     }
-    const targetAgent = runtime.snapshot().agents[result.binding.target.agentId];
+    const targetAgent = runtime.peek().agents[result.binding.target.agentId];
     if (!targetAgent) {
       throw new BrokerRouteAliasError(
         "alias_target_unavailable",
@@ -1737,7 +1749,7 @@ const a2aService = new BrokerA2AService({
   recordFlight: recordFlightDurably,
   exposurePolicyForAgent: (agentId) => a2aExposureReader.forAgent(agentId),
   resolvePostureExecution: (posture, agentId, context) => {
-    const snapshot = runtime.snapshot();
+    const snapshot = runtime.peek();
     const agent = snapshot.agents[agentId];
     const endpoints = Object.values(snapshot.endpoints).filter((endpoint) => endpoint.agentId === agentId);
     const capabilities = inspectAgentA2APostureCapabilities({
@@ -1753,7 +1765,7 @@ const a2aService = new BrokerA2AService({
     });
   },
   canEnforcePosture: (posture, agentId) => {
-    const snapshot = runtime.snapshot();
+    const snapshot = runtime.peek();
     const agent = snapshot.agents[agentId];
     const endpoints = Object.values(snapshot.endpoints).filter((endpoint) => endpoint.agentId === agentId);
     const capabilities = inspectAgentA2APostureCapabilities({
@@ -1847,7 +1859,7 @@ const rolePasses = sqliteDisabled ? null : new RolePassService({
   openDb: () => openRolesControlPlaneDb(),
   work: workLifecycles,
   runtime,
-  invocations: () => Object.values(runtime.snapshot().invocations),
+  invocations: () => Object.values(runtime.peek().invocations),
   deliver: (request) => deliveryAcceptanceService.accept(request),
   publish: publishEphemeralRuntimeEvent,
   warn: (message, error) => console.warn(message, error ?? ""),
@@ -1879,7 +1891,8 @@ runtime.subscribe((event) => {
 // every event, and presence must create none. Transitions go straight to the
 // in-memory bus and the live SSE clients.
 const presenceService = new BrokerPresenceService({
-  snapshot: () => runtime.snapshot(),
+  // Each sample reads this once, in one synchronous pass.
+  snapshot: () => runtime.peek(),
   publish: (event) => {
     controlStreams.streamEphemeralEvent(event);
     publishEphemeralControlEvent(event);
@@ -1909,7 +1922,7 @@ function samplePresenceSafely(): void {
     const now = Date.now();
     hostKeepAwake.update(countWorkingLocalAgents(
       presenceService.snapshot(now).beats,
-      runtime.snapshot().endpoints,
+      runtime.peek().endpoints,
       nodeId,
       now,
     ));
@@ -1960,7 +1973,7 @@ const localNode: NodeDefinition = {
   webHost: localWebHost,
   ...(localIrohEntrypoint ? { meshEntrypoints: [localIrohEntrypoint] } : {}),
   tailnetName,
-  capabilities: [...(routeAliasDatabase ? [SCOUT_COORDINATION_CAPABILITY] : []), SCOUT_TASKS_CAPABILITY, SCOUT_COMPLETION_CAPABILITY, REPLY_POINTS_CAPABILITY, "broker", "mesh", "local_runtime", SCOUT_SESSION_INPUT_RECEIPTS_CAPABILITY, SCOUT_SESSION_SEARCH_CAPABILITY],
+  capabilities: [...(routeAliasDatabase ? [SCOUT_COORDINATION_CAPABILITY] : []), SCOUT_TASKS_CAPABILITY, SCOUT_COMPLETION_CAPABILITY, REPLY_POINTS_CAPABILITY, "broker", "mesh", "local_runtime", SCOUT_SESSION_INPUT_RECEIPTS_CAPABILITY, SCOUT_SESSION_SEARCH_CAPABILITY, SCOUT_NODE_STATE_CALLER_TIER_CAPABILITY],
   registeredAt: Date.now(),
   lastSeenAt: Date.now(),
 };
@@ -2167,9 +2180,9 @@ const flightLifecycleService = new BrokerFlightLifecycleService({
     } catch { /* lifecycle must not touch the flight path */ }
     const threadReceipt = agentThreadReceipt({
       previous, flight, invocation, nodeId, now: Date.now(),
-      thread: invocation?.conversationId ? runtime.snapshot().conversations[invocation.conversationId] : undefined,
+      thread: invocation?.conversationId ? runtime.peek().conversations[invocation.conversationId] : undefined,
     });
-    if (threadReceipt && !runtime.snapshot().messages[threadReceipt.id]) {
+    if (threadReceipt && !runtime.peek().messages[threadReceipt.id]) {
       void postConversationMessage(threadReceipt)
         .catch(error => console.error("[openscout-runtime] agent thread receipt failed", error));
     }
@@ -2204,7 +2217,7 @@ const flightLifecycleService = new BrokerFlightLifecycleService({
       invocation,
       nodeId,
       targetAgent: runtime.agent(invocation.targetAgentId),
-      targetEndpointNodeId: homeEndpointForAgent(runtime.snapshot(), invocation.targetAgentId)?.nodeId,
+      targetEndpointNodeId: homeEndpointForAgent(runtime.peek(), invocation.targetAgentId)?.nodeId,
     })
       .then((run) => { if (run) for (const line of describeTaskCallbackRun(invocation.id, run)) console.log(line); })
       .catch((error) => console.error("[openscout-runtime] task callback failed", error));
@@ -2442,36 +2455,83 @@ async function sweepRegistryRetention(): Promise<void> {
   const staleCutoff = staleRegistrationRetentionMs === undefined
     ? undefined
     : Date.now() - staleRegistrationRetentionMs;
-  const plan = registryRetentionPlan(runtime.snapshot(), {
+  const hasReference = (kind: "agent" | "actor", id: string): boolean => {
+    try {
+      if (!sharedControlPlaneStore) {
+        return kind === "actor" && spineWorkReferencesActor(spineBridge.kernel.reader, id);
+      }
+      return kind === "agent"
+        ? sharedControlPlaneStore.hasAgentReference(id)
+        : sharedControlPlaneStore.hasActorReference(id);
+    } catch {
+      // An unreadable store must fail closed: keep the record.
+      return true;
+    }
+  };
+
+  // Pre-filter durable SQLite references at plan time so historical rows
+  // outside the bounded in-memory snapshot never queue thousands of doomed
+  // write-time vetoes inside the serialized writer on every sweep.
+  const durableReferencedAgentIds = (
+    candidateIds: ReadonlyArray<string>,
+    { excludeEndpointIds }: { excludeEndpointIds: ReadonlySet<string> },
+  ): ReadonlySet<string> => {
+    if (!sharedControlPlaneStore || candidateIds.length === 0) return new Set();
+    try {
+      return sharedControlPlaneStore.referencedAgentIds(candidateIds, {
+        excludeEndpointRows: excludeEndpointIds,
+      });
+    } catch {
+      return new Set(candidateIds);
+    }
+  };
+
+  const durableReferencedActorIds = (
+    candidateIds: ReadonlyArray<string>,
+    { excludeAgentIds, excludeEndpointIds }: {
+      excludeAgentIds: ReadonlySet<string>;
+      excludeEndpointIds: ReadonlySet<string>;
+    },
+  ): ReadonlySet<string> => {
+    if (candidateIds.length === 0) return new Set();
+    try {
+      if (!sharedControlPlaneStore) {
+        const out = new Set<string>();
+        for (const id of candidateIds) {
+          if (spineWorkReferencesActor(spineBridge.kernel.reader, id)) out.add(id);
+        }
+        return out;
+      }
+      return sharedControlPlaneStore.referencedActorIds(candidateIds, {
+        excludeAgentRows: excludeAgentIds,
+        excludeEndpointRows: excludeEndpointIds,
+      });
+    } catch {
+      return new Set(candidateIds);
+    }
+  };
+
+  // The created-at read above and the plan each scan the registry once, so
+  // they take separate turns.
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  const plan = registryRetentionPlan(runtime.peek(), {
     nodeId,
     cutoff,
     staleCutoff,
     actorCreatedAtById,
+    durableReferencedAgentIds,
+    durableReferencedActorIds,
   });
   const total = plan.endpointIds.length + plan.agentIds.length + plan.actorIds.length;
   if (total === 0) return;
 
-  const referenceCount = (kind: "agent" | "actor", id: string): number => {
-    try {
-      if (!sharedControlPlaneStore) {
-        return Number(kind === "actor" && spineWorkReferencesActor(spineBridge.kernel.reader, id));
-      }
-      return kind === "agent"
-        ? sharedControlPlaneStore.agentReferenceCount(id)
-        : sharedControlPlaneStore.actorReferenceCount(id);
-    } catch {
-      // An unreadable store must fail closed: keep the record.
-      return Number.MAX_SAFE_INTEGER;
-    }
-  };
-
   // Guards run inside the serialized durable writer against fresh canonical
   // state — a revival or reference queued ahead of the delete wins, and the
-  // SQLite reference count stays an additional veto evaluated in the same
+  // SQLite reference check stays an additional veto evaluated in the same
   // write (the projection can lag the journal, so it is a veto, not the sole
   // live-reference authority).
   const evaluator = createRegistryRetentionEvaluator({
-    durableActorReferenced: id => referenceCount("actor", id) > 0,
+    durableActorReferenced: id => hasReference("actor", id),
     nodeId,
     cutoff,
     staleCutoff,
@@ -2489,7 +2549,7 @@ async function sweepRegistryRetention(): Promise<void> {
         eligible: (snapshot) => {
           const verdict = evaluator.agentEligible(snapshot, agentId);
           if (!verdict.ok) return verdict;
-          return referenceCount("agent", agentId) > 0
+          return hasReference("agent", agentId)
             ? { ok: false, reason: "sqlite-reference" }
             : { ok: true };
         },
@@ -2499,6 +2559,7 @@ async function sweepRegistryRetention(): Promise<void> {
         eligible: (snapshot) => evaluator.actorEligible(snapshot, actorId),
       }),
   }, {
+    batchSize: 50,
     onProgress: (completed, totalCount) => {
       console.log(`[openscout-runtime] registry retention ${completed}/${totalCount}`);
     },
@@ -2519,6 +2580,32 @@ async function sweepRegistryRetention(): Promise<void> {
   }
 }
 
+// PRAGMA optimize runs on writer open and close; maintenance refreshes it hourly.
+const STATISTICS_REFRESH_INTERVAL_MS = 60 * 60_000;
+let lastStatisticsRefreshAt = Date.now();
+// Retention steps hold the main thread and the write lock; a step slower than
+// this halves its next batch.
+// A cold page can double a step, so the budget sits well under a 25 ms pause.
+const RETENTION_STEP_BUDGET_MS = 10;
+// Most main-thread time one target takes per turn; the next turn continues.
+const RETENTION_RUN_BUDGET_MS = 250;
+const retentionPaces = new Map<string, StorageChunkPace>();
+/** Shared pacing for every budgeted retention target; see StorageChunkPace. */
+function retentionPacing(target: string) {
+  let pace = retentionPaces.get(target);
+  if (!pace) retentionPaces.set(target, pace = new StorageChunkPace());
+  return { pace, budgetMs: RETENTION_STEP_BUDGET_MS, maxRunMs: RETENTION_RUN_BUDGET_MS };
+}
+const storageRetention = new StorageRetentionTelemetry();
+// Request-path commits (nonce claims, Spine writes) never pay for a checkpoint.
+const walCheckpointer = new SqliteWalCheckpointer({
+  paths: [spineDbPath, ...(sharedControlPlaneStore ? [dbPath] : [])],
+  setAutoCheckpoint: (pages) => {
+    spineBridge.kernel.writer.setWalAutoCheckpoint(pages);
+    sharedControlPlaneStore?.setWalAutoCheckpointIfOpen(pages);
+  },
+  log: (message) => console.warn(`[openscout-runtime] ${message}`),
+});
 const storageMaintenance = new BrokerStorageMaintenance({
   page: async () => 0,
   // Live commands waiting on durable acceptance go first; each slice defers
@@ -2546,13 +2633,188 @@ const storageMaintenance = new BrokerStorageMaintenance({
           total: 5_000, chunk: 500, slice,
           step: (limit) => store.pruneActivityItems({ cutoff: activityItemsCutoff, maxRows: limit }),
         });
-        if (threadEventsPruned > 0 || activityItemsPruned > 0) {
-          console.log(`[openscout-runtime] pruned aux tables: ${threadEventsPruned} thread_events, ${activityItemsPruned} activity_items`);
+        await slice();
+        // A terminal job still owns a flight that is parked or deferred
+        // (BrokerDispatchRecoveryService), so only a job whose flight is gone
+        // or finished is deleted.
+        const flights = runtime.peek().flights;
+        const dispatchJobsCutoff = retentionCutoff(now, Math.max(retentionDays, 14));
+        const dispatchJobsPruned = await runStorageSlices({
+          total: 5_000, chunk: 500, slice,
+          step: (limit) => store.pruneTerminalInvocationDispatchJobs({
+            cutoff: dispatchJobsCutoff,
+            maxRows: limit,
+            keep: (job) => {
+              const flight = flights[job.flightId];
+              return Boolean(flight && !isTerminalFlightState(flight.state));
+            },
+          }),
+        });
+        if (threadEventsPruned > 0 || activityItemsPruned > 0 || dispatchJobsPruned > 0) {
+          console.log(`[openscout-runtime] pruned aux tables: ${threadEventsPruned} thread_events, ${activityItemsPruned} activity_items, ${dispatchJobsPruned} invocation_dispatch_jobs`);
+        }
+        storageRetention.record("thread_events", { examined: threadEventsPruned, deleted: threadEventsPruned });
+        storageRetention.record("activity_items", { examined: activityItemsPruned, deleted: activityItemsPruned });
+        storageRetention.record("invocation_dispatch_jobs", { examined: dispatchJobsPruned, deleted: dispatchJobsPruned });
+        // Legacy aux tables Spine replaced: aged terminal or undeliverable
+        // deliveries, aged terminal invocations, and expired or abandoned
+        // session aliases and sessions. Leased and open rows stay.
+        const legacyCutoff = retentionCutoff(now, Math.max(retentionDays, 14));
+        const legacyPruned: string[] = [];
+        for (const table of LEGACY_RETENTION_TABLES) {
+          await slice();
+          const run = await runBudgetedStorageSlices({
+            total: 5_000, chunk: 100, ...retentionPacing(table), slice,
+            step: (limit) => store.pruneLegacyRetentionStep({ table, cutoff: legacyCutoff, now, maxRows: limit }),
+          });
+          storageRetention.record(table, run);
+          if (run.deleted > 0) legacyPruned.push(`${run.deleted} ${table}`);
+        }
+        // The registry copy here. A failed journal import leaves Spine's own
+        // registry incomplete, so nothing may be judged missing from it then.
+        for (const table of spineBridge.migration.status === "failed" ? [] : AUX_REGISTRY_TABLES) {
+          await slice();
+          const run = await runBudgetedStorageSlices({
+            total: 5_000, chunk: AUX_REGISTRY_MAX_BATCH, ...retentionPacing(table), slice,
+            step: (limit) => store.pruneRegistryStep({
+              table, cutoff: legacyCutoff, now, maxRows: limit,
+              held: (collection, ids) => spineBridge.kernel.reader.presentIds(collection, ids),
+            }),
+          });
+          storageRetention.record(table, run);
+          if (run.deleted > 0) legacyPruned.push(`${run.deleted} ${table}`);
+        }
+        if (legacyPruned.length > 0) {
+          console.log(`[openscout-runtime] pruned legacy aux rows: ${legacyPruned.join(", ")}`);
+        }
+        // Payloads this store duplicates: no row goes, only the second copy.
+        for (const target of AUX_PAYLOAD_TARGETS) {
+          await slice();
+          const run = await runBudgetedStorageSlices({
+            total: 5_000, chunk: AUX_PAYLOAD_MAX_BATCH, ...retentionPacing(`${target}.payload`), slice,
+            step: (limit) => store.compactPayloadStep({
+              target, cutoff: threadEventsCutoff, now, maxRows: limit,
+              envelopeHeld: (ids) => spineBridge.kernel.reader.acceptanceHolders(ids),
+            }),
+          });
+          storageRetention.record(`${target}.payload`, run);
+          if (run.deleted > 0) console.log(`[openscout-runtime] compacted ${run.deleted} duplicated ${target} payloads`);
         }
       } catch (error) {
         if (!signal.aborted) {
           console.warn("[openscout-runtime] aux table pruning skipped:", error);
         }
+      }
+    }
+    await slice();
+    if (sharedControlPlaneStore) {
+      try {
+        // Nonce claims no longer delete expired rows inline; replays older than
+        // the skew window are refused by timestamp before the nonce is checked.
+        const store = sharedControlPlaneStore.get();
+        const nonceCutoff = Date.now() - PEER_AUTH_MAX_SKEW_MS;
+        const run = await runBudgetedStorageSlices({
+          total: 20_000, chunk: 500, ...retentionPacing("peer_nonces"), slice,
+          step: (limit) => {
+            const deleted = store.sweepExpiredPeerNonces({ cutoff: nonceCutoff, maxRows: limit });
+            return { examined: deleted, deleted };
+          },
+        });
+        storageRetention.record("peer_nonces", run);
+      } catch (error) {
+        if (!signal.aborted) console.warn("[openscout-runtime] peer nonce sweep skipped:", error);
+      }
+    }
+    await slice();
+    if (retentionDays > 0) {
+      try {
+        // Aged terminal Spine deliveries. Open ones, and ones an open flight
+        // or work item still holds, stay. Each gets a `del` log row.
+        const cutoff = retentionCutoff(Date.now(), Math.max(retentionDays, 14));
+        const run = await runBudgetedStorageSlices({
+          total: 5_000, chunk: SPINE_DELIVERY_RETENTION_DEFAULT_BATCH, ...retentionPacing("spine.delivery"), slice,
+          step: (limit) => spineBridge.kernel.writer.pruneTerminalDeliveries({ cutoff, limit }),
+        });
+        storageRetention.record("spine.delivery", run);
+        if (run.deleted > 0) console.log(`[openscout-runtime] pruned ${run.deleted} of ${run.examined} aged terminal Spine deliveries`);
+      } catch (error) {
+        if (signal.aborted) throw error;
+        console.warn("[openscout-runtime] Spine delivery retention skipped:", error);
+      }
+    }
+    await slice();
+    try {
+      // Lossless, so it does not wait for the retention window.
+      const run = await runBudgetedStorageSlices({
+        total: 5_000, chunk: SPINE_RECEIPT_COMPACTION_MAX_BATCH, ...retentionPacing("spine.invocation.receipt"), slice,
+        step: (limit) => spineBridge.kernel.writer.compactInvocationReceipts({ limit }),
+      });
+      storageRetention.record("spine.invocation.receipt", run);
+      if (run.deleted > 0) console.log(`[openscout-runtime] replaced ${run.deleted} duplicated Spine invocation receipts with references`);
+    } catch (error) {
+      if (signal.aborted) throw error;
+      console.warn("[openscout-runtime] Spine receipt compaction skipped:", error);
+    }
+    await slice();
+    try {
+      // Also lossless: the record keeps the text, and a digest refuses the same key.
+      const { writer } = spineBridge.kernel;
+      const bodies = await runBudgetedStorageSlices({
+        total: 5_000, chunk: SPINE_BODY_COMPACTION_MAX_BATCH, ...retentionPacing("spine.message.body"), slice,
+        step: (limit) => writer.compactMessageBodies({ limit }),
+      });
+      storageRetention.record("spine.message.body", bodies);
+      await slice();
+      const keys = await runBudgetedStorageSlices({
+        total: 5_000, chunk: SPINE_LOG_KEY_MAX_BATCH, ...retentionPacing("spine.log.key"), slice,
+        step: (limit) => writer.compactLogKeys({ limit }),
+      });
+      storageRetention.record("spine.log.key", keys);
+      if (bodies.deleted + keys.deleted > 0) {
+        console.log(`[openscout-runtime] removed ${bodies.deleted} second message bodies and shortened ${keys.deleted} log keys in Spine`);
+      }
+    } catch (error) {
+      if (signal.aborted) throw error;
+      console.warn("[openscout-runtime] Spine body and key compaction skipped:", error);
+    }
+    await slice();
+    const { requestLedgerRetentionMs } = readSpineStatusForHealth().receiptPrune;
+    if (requestLedgerRetentionMs > 0) {
+      try {
+        const run = await requestReceipts.sweepFiles({ cutoff: Date.now() - requestLedgerRetentionMs, limit: 500 });
+        storageRetention.record("request-receipts.files", run);
+        if (run.deleted > 0) console.log(`[openscout-runtime] deleted ${run.deleted} of ${run.examined} request receipt files past retention`);
+      } catch (error) {
+        if (signal.aborted) throw error;
+        console.warn("[openscout-runtime] request receipt file sweep skipped:", error);
+      }
+    }
+    await slice();
+    if (spineLogRetentionDays > 0) {
+      try {
+        // A change cursor behind the new minimum re-pages from a snapshot.
+        const cutoff = retentionCutoff(Date.now(), spineLogRetentionDays);
+        const run = await runBudgetedStorageSlices({
+          total: 5_000, chunk: SPINE_LOG_RETENTION_DEFAULT_BATCH, ...retentionPacing("spine.log"), slice,
+          step: (limit) => spineBridge.kernel.writer.compactLogRetention({ cutoff, limit }),
+        });
+        storageRetention.record("spine.log", run);
+        if (run.deleted > 0) console.log(`[openscout-runtime] compacted ${run.deleted} of ${run.examined} aged Spine log rows`);
+      } catch (error) {
+        if (signal.aborted) throw error;
+        console.warn("[openscout-runtime] Spine log retention skipped:", error);
+      }
+    }
+    await slice();
+    if (Date.now() - lastStatisticsRefreshAt >= STATISTICS_REFRESH_INTERVAL_MS) {
+      lastStatisticsRefreshAt = Date.now();
+      try {
+        sharedControlPlaneStore?.get().optimizeStatistics();
+        await slice();
+        spineBridge.kernel.writer.optimizeStatistics();
+      } catch (error) {
+        if (signal.aborted) throw error;
+        console.warn("[openscout-runtime] planner statistics refresh skipped:", error);
       }
     }
     await slice();
@@ -2572,6 +2834,9 @@ const storageMaintenance = new BrokerStorageMaintenance({
         total: 512, chunk: 64, slice,
         step: () => spineBridge.kernel.writer.reclaimFreePages(),
       });
+      storageRetention.recordDatabase("spine.sqlite", spineBridge.kernel.writer.storageStats());
+      const controlPlaneStats = sharedControlPlaneStore?.storageStatsIfOpen();
+      if (controlPlaneStats) storageRetention.recordDatabase("control-plane.sqlite", controlPlaneStats);
     } catch (error) {
       if (signal.aborted) throw error;
       console.warn("[openscout-runtime] Spine page reclamation skipped:", error);
@@ -2638,7 +2903,7 @@ const relayAgentReaper = new RelayAgentSessionReaper({
     snapshot: () => runtime.peek(), nodeId, now: Date.now(),
     oneOffTtlMs: oneOffWorkerTtlMs, relayTtlMs: namedWorkerTtlMs, owner: idleLocalStdioWorker,
   }),
-  snapshot: () => runtime.snapshot(),
+  snapshot: () => runtime.peek(),
   listTmuxSessions: async () => {
     const [probe, launched] = await Promise.all([
       tmuxSessionsProbe.for({}).fresh({ maxAgeMs: 0 }),
@@ -2769,7 +3034,7 @@ if (process.env.OPENSCOUT_ATTACHMENTS_DISABLED !== "1" && !sqliteDisabled) {
     attachmentBlobStore = store;
     attachmentService = new BrokerAttachmentService({
       nodeId, store, operatorActorId,
-      operatorReturnAddress: message => buildBrokerReturnAddressForActor(runtime.snapshot(), message.actorId, { conversationId: message.conversationId, replyToMessageId: message.id }),
+      operatorReturnAddress: message => buildBrokerReturnAddressForActor(runtime.peek(), message.actorId, { conversationId: message.conversationId, replyToMessageId: message.id }),
       conversation: id => runtime.conversation(id),
       authorizeActor: principal => {
         // Mesh host reads never inherit this broker's local operator privileges.
@@ -2811,7 +3076,7 @@ const externalSessionService = new BrokerExternalSessionService({
   warn: (message) => console.warn(message),
   connections: () => externalSessionConnections(process.env),
   transport: (connection) => devinSessionTransport(connection),
-  endpoints: () => Object.values(runtime.snapshot().endpoints),
+  endpoints: () => Object.values(runtime.peek().endpoints),
   agent: (id) => runtime.agent(id),
   actor: (id) => runtime.actor(id),
   persistActor: upsertActorDurably,
@@ -2841,7 +3106,7 @@ function resolveLocalEndpointForFlight(
   invocation: InvocationRequest,
   flight: FlightRecord,
 ): AgentEndpoint | undefined {
-  const endpoints = Object.values(runtime.snapshot().endpoints).filter((item) => item.nodeId === nodeId);
+  const endpoints = Object.values(runtime.peek().endpoints).filter((item) => item.nodeId === nodeId);
   const sessionId = flightSessionTrace(flight).at(-1)?.sessionId ?? invocation.execution?.targetSessionId;
   if (sessionId) {
     const exact = endpoints.find((item) => item.agentId === invocation.targetAgentId && item.sessionId === sessionId);
@@ -3502,7 +3767,7 @@ function operatorActorDisplayName(): string {
 function brokerActorDisplayName(snapshot: ReturnType<typeof runtime.snapshot>, actorId: string): string {
   return resolveBrokerActorDisplayName(snapshot, actorId, {
     operatorActorId,
-    operatorDisplayName: operatorActorDisplayName(),
+    operatorDisplayName: operatorActorDisplayName,
   });
 }
 
@@ -3588,7 +3853,7 @@ async function createCardlessProjectSessionForDelivery(input: {
     ...(launchArgs.length > 0 ? { launchArgs } : {}),
     ...(input.crewRole?.trim() ? { crewRole: input.crewRole.trim() } : {}),
   });
-  const endpoint = runtime.snapshot().endpoints[registered.endpointId];
+  const endpoint = runtime.peek().endpoints[registered.endpointId];
   if (!endpoint) {
     throw new Error(`cardless session endpoint ${registered.endpointId} was not registered`);
   }
@@ -3609,7 +3874,7 @@ function trustedReachableMeshPeers() {
   const trustedNodeIds = new Set(
     trustedPeerStore?.listTrustedPeers().flatMap((peer) => peer.nodeId ? [peer.nodeId] : []) ?? [],
   );
-  return Object.values(runtime.snapshot().nodes).filter((node) =>
+  return Object.values(runtime.peek().nodes).filter((node) =>
     node.id !== nodeId
     && node.meshId === meshId
     && trustedNodeIds.has(node.id)
@@ -3763,13 +4028,13 @@ async function createProjectSessionForDelivery(
         + ".",
       );
     }
-    const peerRootsNow = (peerNodeId: string) => Object.values(runtime.snapshot().agents).flatMap((agent) => {
+    const peerRootsNow = (peerNodeId: string) => Object.values(runtime.peek().agents).flatMap((agent) => {
       const root = agent.homeNodeId === peerNodeId ? agent.metadata?.projectRoot : undefined;
       return typeof root === "string" && root.trim() ? [root.trim()] : [];
     });
     const suggestion = suggestHostForProjectPath(
       input.projectPath,
-      Object.values(runtime.snapshot().nodes).filter((node) => node.id !== nodeId),
+      Object.values(runtime.peek().nodes).filter((node) => node.id !== nodeId),
       peerRootsNow,
     );
     const peerNotes = started.failures
@@ -3786,7 +4051,7 @@ async function createProjectSessionForDelivery(
         : ". To name the machine, add `--on <host>` (machines and their projects: `scout hosts`)."),
     );
   }
-  const endpoint = runtime.snapshot().endpoints[started.endpoint.id] ?? started.endpoint;
+  const endpoint = runtime.peek().endpoints[started.endpoint.id] ?? started.endpoint;
   const projectName = basename(input.projectPath.trim()) || input.projectPath;
   return {
     kind: "resolved_session" as const,
@@ -3882,7 +4147,7 @@ async function startMeshProjectSessionForPeer(input: MeshProjectSessionStartInpu
       requesterId: input.requesterId?.trim() || "mesh-peer",
       createdAt: Date.now(),
     });
-    const actor = runtime.snapshot().actors[resolved.session.actorId];
+    const actor = runtime.peek().actors[resolved.session.actorId];
     return await recordMeshSessionPeer({
       ok: true as const,
       endpoint: resolved.session.endpoint,
@@ -4298,7 +4563,7 @@ const commandService = new BrokerCommandService({
 });
 
 function agentDisplayNameFor(actorId: string): string | undefined {
-  const snapshot = runtime.snapshot();
+  const snapshot = runtime.peek();
   const name = brokerActorDisplayName(snapshot, actorId);
   return name !== actorId ? name : snapshot.agents[actorId]?.handle ?? snapshot.actors[actorId]?.handle;
 }
@@ -4322,7 +4587,7 @@ const operatorAttentionService = new BrokerOperatorAttentionService({
     return entry ? rosterNumberText(entry.number) : null;
   },
   agentHarness: (actorId) => {
-    const endpoints = Object.values(runtime.snapshot().endpoints).filter((endpoint) => endpoint.agentId === actorId);
+    const endpoints = Object.values(runtime.peek().endpoints).filter((endpoint) => endpoint.agentId === actorId);
     return (endpoints.find((endpoint) => endpoint.preferred) ?? endpoints[0])?.harness ?? null;
   },
   warn: (message) => console.warn(message),
@@ -4369,7 +4634,7 @@ function recordDeputyDecision(build: () => Parameters<DeputyLedger["record"]>[0]
 }
 
 const permissionService = new BrokerPermissionService({
-  conversationForSession: sessionId => conversationIdForSession(runtime.snapshot(), sessionId),
+  conversationForSession: sessionId => conversationIdForSession(runtime.peek(), sessionId),
   operatorId: operatorActorId,
   nodeId,
   createId: () => createRuntimeId("permission"),
@@ -4393,7 +4658,7 @@ const permissionService = new BrokerPermissionService({
   warn: (message) => console.warn(message),
   record: recordCollaborationDurably,
   read: id => { const record = runtime.collaborationRecord(id); return record?.kind === "question" ? record : undefined; },
-  requests: () => Object.values(runtime.snapshot().collaborationRecords)
+  requests: () => Object.values(runtime.peek().collaborationRecords)
     .filter((record): record is QuestionRecord => record.kind === "question" && record.state === "open"),
   flight: id => runtime.flightForInvocation(id),
   localInvocation: id => {
@@ -4908,7 +5173,11 @@ const unavailableTargetService = new BrokerUnavailableTargetService({
     meshForwardingService.describeRemoteAuthorityIssue(agent, authorityNode),
 });
 
-const requestReceipts = new BrokerRequestReceipts();
+// Spine is the one ledger. The receipt files older builds wrote are only read,
+// until storage maintenance sweeps the last of them.
+const requestReceipts = new BrokerRequestReceipts(join(controlHome, "request-receipts"), {
+  ledger: new SpineRequestLedger(spineBridge.kernel.writer),
+});
 const taskService = new BrokerTaskService({
   nodeId, operatorActorId, snapshot: () => runtime.peek(),
   durableMessage: id => journal.getMessage(id),
@@ -4947,7 +5216,7 @@ const taskService = new BrokerTaskService({
   },
   cancelSupersededFlight: (flight, summary) => cancelSupersededFlight(flight.id, summary),
   forward: async (home, kind, payload) => {
-    const node = runtime.snapshot().nodes[home];
+    const node = runtime.peek().nodes[home];
     if (!node?.capabilities?.includes(SCOUT_TASKS_CAPABILITY) || !node.brokerUrl) throw new Error(`task home ${home} requires ${SCOUT_TASKS_CAPABILITY} and a reachable broker`);
     const wirePayload = kind === "ask" ? { ...(payload as ScoutDeliverRequest), intent: "task_ask" } : payload;
     const response = await daemonMeshPeerFetch(node.brokerUrl, `/v1/mesh/tasks/${kind}`, {
@@ -5240,7 +5509,7 @@ const brokerService = createBrokerCoreService({
     ...webControl.readChildServiceSnapshots(),
   }),
   readProjectionStatus: () => projection.statusSnapshot(),
-  readMemoryStatus: () => ({ storage: storageMonitor.status(), stateBudget: stateStorageBudget.status(), admission: commandAdmission.status(), requestReceipts: requestReceipts.status(), storageMaintenance: storageMaintenance.status(), spine: readSpineStatusForHealth() }),
+  readMemoryStatus: () => ({ storage: storageMonitor.status(), stateBudget: stateStorageBudget.status(), admission: commandAdmission.status(), requestReceipts: requestReceipts.status(), storageMaintenance: storageMaintenance.status(), storageRetention: storageRetention.status(), spine: readSpineStatusForHealth() }),
   readStartupStatus: () => startupTrafficGate.snapshot(),
   readStorageStatus: () => {
     const spine = readSpineStatusForHealth();
@@ -5312,7 +5581,7 @@ const rendezvousService = new BrokerRendezvousService();
 // itself unavailable and its routes answer 503 rather than an empty roster.
 const machineService = new BrokerMachineService({
   store: sharedControlPlaneStore,
-  nodes: () => runtime.snapshot().nodes,
+  nodes: () => ({ ...runtime.peek().nodes }),
   localNodeId: nodeId,
   localHostName: hostname(),
   directDiscoveryEnabled: () => directNetworkingEnabled(),
@@ -5564,7 +5833,7 @@ const routineRunner = new RoutineRunner({
     },
   },
   facts: () => {
-    const snapshot = runtime.snapshot();
+    const snapshot = runtime.peek();
     const flights = Object.values(snapshot.flights ?? {});
     return {
       nodeId,
@@ -5886,7 +6155,7 @@ function remoteFlightHomeNodeId(
   invocation: InvocationRequest | undefined,
   flight: FlightRecord,
 ): string | null {
-  const snapshot = runtime.snapshot();
+  const snapshot = runtime.peek();
   return resolveRemoteFlightExecutionNodeId({
     localNodeId: nodeId,
     flight,
@@ -5934,6 +6203,7 @@ function classifyFlightSessionInterrupt(
           || delivery.status === "peer_acked"
           || delivery.status === "acknowledged"
           || delivery.status === "running"),
+      { invocationId: invocation.id },
     );
     if (flight.state === "queued" && !forwardedDelivery) {
       return "not_needed";
@@ -5958,7 +6228,7 @@ async function forwardRemoteFlightCancel(
 ): Promise<boolean> {
   const remoteHome = remoteFlightHomeNodeId(invocation, flight);
   if (!remoteHome) return false;
-  const peerNode = runtime.snapshot().nodes[remoteHome];
+  const peerNode = runtime.peek().nodes[remoteHome];
   if (!peerNode?.brokerUrl) return false;
   try {
     const response = await daemonMeshPeerFetch(
@@ -6235,7 +6505,7 @@ async function steerBrokerFlight(
         detail: `Flight ${flight.id} is owned by ${remoteHome}, not this broker.`,
       };
     }
-    const peerNode = runtime.snapshot().nodes[remoteHome];
+    const peerNode = runtime.peek().nodes[remoteHome];
     if (!peerNode?.brokerUrl) {
       return {
         ok: false,
@@ -7758,7 +8028,7 @@ const routeRequest = createBrokerHttpRouter({
       ensureOperator: () => ensureBrokerActorForDelivery(operatorActorId),
       conversation: (requesterId, targetAgentId) => ensureBrokerDeliveryConversation({ requesterId, targetAgentId }),
       requester: actorId => {
-        const snapshot = runtime.snapshot();
+        const snapshot = runtime.peek();
         const endpoint = Object.values(snapshot.endpoints).find(e => e.agentId === actorId && (e.projectRoot || e.cwd));
         return { requesterName: brokerActorDisplayName(snapshot, actorId), projectRoot: endpoint?.projectRoot ?? endpoint?.cwd };
       },
@@ -8059,6 +8329,11 @@ const routeRequest = createBrokerHttpRouter({
     existingInvocation: (invocationId) => runtime.peek().invocations[invocationId],
     flightForInvocation: (invocationId) => runtime.flightForInvocation(invocationId),
   },
+  meshPeerRead: createMeshPeerRead({
+    nodes: () => Object.values(runtime.peek().nodes),
+    localNodeId: nodeId,
+    peerFetch: daemonMeshPeerFetch,
+  }),
   meshPing: createMeshPing({
     nodes: () => Object.values(runtime.peek().nodes),
     peers: () => trustedPeerStore?.listTrustedPeers() ?? [],
@@ -8117,7 +8392,7 @@ const routeRequest = createBrokerHttpRouter({
   forwardHostWebRequest: forwardAttachmentHostRead,
   hostComputerProxy: {
     resolveHost: (hostName) => {
-      const snapshot = runtime.snapshot();
+      const snapshot = runtime.peek();
       const trustedNodeIds = new Set(
         (trustedPeerStore?.listTrustedPeers() ?? [])
           .filter((peer) => !peer.revokedAt && (!peer.expiresAt || peer.expiresAt > Date.now()))
@@ -8340,6 +8615,8 @@ try {
     () => healthResponder.markReady({ nodeId, brokerUrl }),
     (error) => console.warn("[openscout-runtime] health responder did not start; /health stays on the runtime sockets:", error),
   );
+  // Not awaited: until it is ready, commits checkpoint inline as SQLite does by default.
+  void walCheckpointer.start();
   tailscaleListenerGuard.start();
   startupTrafficGate.markListening();
 
@@ -8431,9 +8708,9 @@ try {
       listEdgeExposures: () => a2aExposureReader.listEdgeRoutable(),
       a2aService,
       approvalStore: a2aApprovalStore,
-      getFlight: (flightId) => runtime.snapshot().flights[flightId],
+      getFlight: (flightId) => runtime.peek().flights[flightId],
       findFlightByEdgeTaskId: (edgeTaskId, workloadId, callerPrincipalId) =>
-        Object.values(runtime.snapshot().flights).find(
+        Object.values(runtime.peek().flights).find(
           (flight) =>
             flight.metadata?.a2aEdgeTaskId === edgeTaskId
             && flight.metadata?.a2aWorkloadId === workloadId
@@ -8827,6 +9104,7 @@ async function shutdownBroker(exitCode = 0, detail = "broker shutdown"): Promise
   irohBridgeService?.stop();
   controlStreams.closeAll();
   trpcHandler.broadcastReconnectNotification();
+  await walCheckpointer.stop();
   sharedControlPlaneStore?.close();
   await Promise.all([closeServer(socketServer), closeServer(server)]);
   spineBridge.close();

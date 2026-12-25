@@ -21,8 +21,8 @@ import {
 
 import type { ScoutBrokerMessageQuery } from "./broker-api.js";
 import { isBrokerRequesterWaitTimeoutStatusMessage } from "./broker-core-message-read-model.js";
+import { withoutAcceptanceEnvelope } from "./broker-delivery-receipt-recovery.js";
 import type { BrokerInvocationDispatchJob } from "./broker-dispatch-job.js";
-import { invocationWorkId, newestWorkFlight } from "./broker-failed-work.js";
 import { matchesPendingInvocationResultReply, pendingInvocationResultReply } from "./broker-invocation-result-delivery-service.js";
 import { matchesPendingTerminalReport, pendingTerminalReport } from "./broker-terminal-report-delivery-service.js";
 import {
@@ -40,6 +40,7 @@ import {
 } from "./registry.js";
 import { applyAuxEntryToSqlite, isAuxBrokerEntry } from "./spine/legacy-migrator.js";
 import type { SpineKernel } from "./spine/index.js";
+import type { SpineRecoveryKey, SpineRecoveryQueue } from "./spine/reader.js";
 import {
   memberCompositeId,
   SPINE_MAX_LIMIT,
@@ -56,7 +57,37 @@ const MAX_HYDRATED_CONVERSATIONS = 2_000;
 const MAX_HYDRATED_RECENT_FLIGHTS = 200;
 const MAX_HYDRATED_RECENT_INVOCATIONS = 200;
 const COLLABORATION_HYDRATION_PAGE_SIZE = 500;
+const RECOVERY_PAGE_SIZE = 500;
 const MAX_HYDRATED_RECENT_COLLABORATION_RECORDS = 500;
+
+/** More flights than one work item's newest ask (and its same-instant siblings) ever has. */
+export const NEWEST_WORK_FLIGHTS_LIMIT = 256;
+/**
+ * The flights of the asks linked to one work item that were created last,
+ * among asks that have a flight. Both reads seek `idx_invocation_work`; each
+ * flight lookup seeks `idx_flight_invocation_gen`.
+ */
+export const NEWEST_WORK_FLIGHTS_SQL = `SELECT f.data_json
+FROM invocation AS i JOIN flight AS f ON f.invocation_id = i.id
+WHERE i.work_id = ?1 AND i.created_at = (
+  SELECT o.created_at FROM invocation AS o
+  WHERE o.work_id = ?1 AND EXISTS (SELECT 1 FROM flight AS g WHERE g.invocation_id = o.id)
+  ORDER BY o.created_at DESC, o.id DESC LIMIT 1
+)
+LIMIT ?2`;
+
+/** More deliveries than one ask fans out to. */
+export const DELIVERIES_FOR_INVOCATION_LIMIT = 1_000;
+/** One ask's deliveries through `idx_delivery_invocation`. */
+export const DELIVERIES_FOR_INVOCATION_SQL =
+  "SELECT id, status, updated_at, data_json FROM delivery WHERE invocation_id = ?1 LIMIT ?2";
+type DeliverySearchRow = { id: string; status: string; updated_at: number; data_json: string };
+
+/**
+ * Where `findDelivery()` looks: one ask's deliveries, or one target's active
+ * deliveries. There is no whole-collection search.
+ */
+export type SpineDeliverySearch = { invocationId: string } | { targetId: string; activeOnly: true };
 
 export type SpineBrokerDurableCounts = {
   conversations: number;
@@ -240,26 +271,24 @@ export class SpineBrokerStore {
     return this.options.aux;
   }
 
+  /** Every indexed page up to `maxItems`, read in one Spine read transaction. */
   private listCollectionPages(
     collection: SpineCollection,
     filter: Record<string, unknown> = {},
     maxItems = Number.POSITIVE_INFINITY,
   ): SpineRecordObject[] {
-    const out: SpineRecordObject[] = [];
+    return this.options.kernel.reader.listAllInternal(collection, filter, maxItems);
+  }
+
+  /** The same pages, read one at a time as the caller advances, so a search stops at its match. */
+  private *collectionPages(collection: SpineCollection, filter: Record<string, unknown> = {}): Generator<SpineRecordObject> {
     let before: string | undefined;
-    while (out.length < maxItems) {
-      const remaining = maxItems - out.length;
-      const limit = Number.isFinite(remaining) ? Math.min(SPINE_MAX_LIMIT, remaining) : SPINE_MAX_LIMIT;
-      const page = this.options.kernel.reader.listInternal(collection, filter, {
-        limit,
-        before,
-      });
-      if (page.items.length === 0) break;
-      out.push(...page.items);
-      if (!page.hasMore || !page.nextCursor) break;
+    for (;;) {
+      const page = this.options.kernel.reader.listInternal(collection, filter, { limit: SPINE_MAX_LIMIT, before });
+      yield* page.items;
+      if (!page.hasMore || !page.nextCursor) return;
       before = page.nextCursor;
     }
-    return out;
   }
 
   /**
@@ -293,14 +322,12 @@ export class SpineBrokerStore {
 
     for (const row of this.listCollectionPages("conversation", {}, MAX_HYDRATED_CONVERSATIONS)) {
       const conv = spineRecordToConversation(row);
-      if (conv.id) {
-        snapshot.conversations[conv.id] = conv;
-        for (const memberRow of this.listCollectionPages("member", { conversationId: conv.id })) {
-          const cursor = spineRecordToReadCursor(memberRow);
-          if (cursor) {
-            snapshot.readCursors[`${cursor.conversationId}\u0000${cursor.actorId}`] = cursor;
-          }
-        }
+      if (conv.id) snapshot.conversations[conv.id] = conv;
+    }
+    for (const memberRow of this.options.kernel.reader.listMembersInternal(Object.keys(snapshot.conversations))) {
+      const cursor = spineRecordToReadCursor(memberRow);
+      if (cursor) {
+        snapshot.readCursors[`${cursor.conversationId}\u0000${cursor.actorId}`] = cursor;
       }
     }
 
@@ -337,9 +364,12 @@ export class SpineBrokerStore {
       snapshot.flights[current.id] = current;
     }
 
+    const hydratedInvocations = this.options.kernel.reader.getManyInternal("invocation", hydratedInvocationIds);
     for (const invId of hydratedInvocationIds) {
-      const inv = this.getInvocation(invId);
-      if (inv) snapshot.invocations[inv.id] = inv;
+      const row = hydratedInvocations.get(invId);
+      if (!row) continue;
+      const inv = spineRecordToInvocation(row);
+      snapshot.invocations[inv.id] = inv;
     }
     for (const row of this.listCollectionPages("invocation", {}, MAX_HYDRATED_RECENT_INVOCATIONS)) {
       const inv = spineRecordToInvocation(row);
@@ -527,7 +557,8 @@ export class SpineBrokerStore {
         if (entry.kind === "conversation.upsert") {
           try { aux.upsertConversation(entry.conversation); } catch {}
         } else if (entry.kind === "message.record") {
-          try { threadEvents.push(...aux.recordMessage(entry.message)); } catch {}
+          // Spine keeps the acceptance envelope; no aux reader uses it.
+          try { threadEvents.push(...aux.recordMessage(withoutAcceptanceEnvelope(entry.message))); } catch {}
         } else if (entry.kind === "flight.record") {
           try {
             threadEvents.push(...aux.recordFlight(entry.flight, { preserveCurrent: entry.preserveCurrent }));
@@ -649,20 +680,24 @@ export class SpineBrokerStore {
     return { invocation, flight, deliveries };
   }
 
+  /**
+   * The newest flight of the newest ask linked to `workId`, with the order of
+   * `newestWorkFlight()`: ask creation, then flight start, then flight id. One
+   * statement through `idx_invocation_work`, whose `work_id` column reads the
+   * same links as `invocationWorkId()`, so a Continue successor linked only in
+   * its metadata is found, and no other ask is parsed.
+   */
   newestFlightForWork(workId: string): FlightRecord | undefined {
-    const recentFlights = this.listCollectionPages("flight", {}, 500).map(spineRecordToFlight);
-    const invocations: InvocationRequest[] = [];
-    const seen = new Set<string>();
-    for (const flight of recentFlights) {
-      if (seen.has(flight.invocationId)) continue;
-      seen.add(flight.invocationId);
-      const inv = this.getInvocation(flight.invocationId);
-      // A Continue successor carries its work item only in metadata.
-      if (inv && invocationWorkId(inv) === workId) {
-        invocations.push(inv);
-      }
+    const rows = this.options.kernel.reader.readInternal(db => db.query<{ data_json: string }>(NEWEST_WORK_FLIGHTS_SQL)
+      .all(workId, NEWEST_WORK_FLIGHTS_LIMIT));
+    let newest: FlightRecord | undefined;
+    for (const row of rows) {
+      // Every row shares the newest ask creation time; break ties as newestWorkFlight() does.
+      const flight = spineRecordToFlight(JSON.parse(row.data_json) as SpineRecordObject);
+      if (!newest || (flight.startedAt ?? 0) > (newest.startedAt ?? 0)
+        || ((flight.startedAt ?? 0) === (newest.startedAt ?? 0) && flight.id > newest.id)) newest = flight;
     }
-    return newestWorkFlight(workId, invocations, recentFlights);
+    return newest;
   }
 
   getDelivery(deliveryId: string): DeliveryIntent | undefined {
@@ -670,16 +705,32 @@ export class SpineBrokerStore {
     return res.record ? spineRecordToDelivery(res.record) : undefined;
   }
 
-  findDelivery(predicate: (delivery: DeliveryIntent) => boolean): DeliveryIntent | undefined {
+  /**
+   * The first delivery `predicate` accepts, read through the index the caller
+   * names instead of the whole collection. Active deliveries come first, in
+   * `PENDING_DELIVERY_STATUSES` order, each newest first; with `invocationId`,
+   * the rest of that ask's deliveries follow, newest first.
+   */
+  findDelivery(predicate: (delivery: DeliveryIntent) => boolean, scope: SpineDeliverySearch): DeliveryIntent | undefined {
+    if ("invocationId" in scope) {
+      const rows = this.options.kernel.reader.readInternal(db => db.query<DeliverySearchRow>(DELIVERIES_FOR_INVOCATION_SQL)
+        .all(scope.invocationId, DELIVERIES_FOR_INVOCATION_LIMIT));
+      const rank = (status: string) => {
+        const index = (PENDING_DELIVERY_STATUSES as readonly string[]).indexOf(status);
+        return index < 0 ? PENDING_DELIVERY_STATUSES.length : index;
+      };
+      rows.sort((a, b) => rank(a.status) - rank(b.status) || b.updated_at - a.updated_at || (a.id < b.id ? 1 : a.id > b.id ? -1 : 0));
+      for (const row of rows) {
+        const delivery = spineRecordToDelivery(JSON.parse(row.data_json) as SpineRecordObject);
+        if (predicate(delivery)) return delivery;
+      }
+      return undefined;
+    }
     for (const status of PENDING_DELIVERY_STATUSES) {
-      for (const row of this.listCollectionPages("delivery", { status })) {
+      for (const row of this.collectionPages("delivery", { targetId: scope.targetId, status })) {
         const delivery = spineRecordToDelivery(row);
         if (predicate(delivery)) return delivery;
       }
-    }
-    for (const row of this.listCollectionPages("delivery", {})) {
-      const delivery = spineRecordToDelivery(row);
-      if (predicate(delivery)) return delivery;
     }
     return undefined;
   }
@@ -728,7 +779,7 @@ export class SpineBrokerStore {
     }
     for (const status of PENDING_DELIVERY_STATUSES) {
       const candidates = options?.agentsOnly
-        ? this.options.kernel.reader.recoveryRows("agent", status)
+        ? this.recoveryQueue("agent", status)
         : this.listCollectionPages("delivery", { status });
       for (const row of candidates) {
         const result = await visitor(spineRecordToDelivery(row));
@@ -737,46 +788,98 @@ export class SpineBrokerStore {
     }
   }
 
-  // Retain one id per queue, never the historical results. Rotate even when
-  // the first page consists entirely of leased or repeatedly failing work.
-  private readonly lastVisited = new Map<string, string>();
-  private recoveryPage<T extends { id: string }>(key: string, rows: T[], requested: number, max: number): T[] {
-    const count = Math.min(rows.length, max, Math.max(0, Math.floor(requested)));
-    if (!count) return [];
-    const last = this.lastVisited.get(key);
-    const start = last ? rows.findIndex(row => row.id === last) + 1 : 0;
-    const page = Array.from({ length: count }, (_, i) => rows[(start + i) % rows.length]!);
-    this.lastVisited.set(key, page[page.length - 1]!.id);
-    return page;
+  /** Every row of one recovery queue, newest first, read 500 at a time. */
+  private *recoveryQueue(queue: SpineRecoveryQueue, state: string): Generator<SpineRecordObject> {
+    let after: SpineRecoveryKey | undefined;
+    for (;;) {
+      const page = this.options.kernel.reader.recoveryPage(queue, state, { order: "desc", after, limit: RECOVERY_PAGE_SIZE });
+      for (const row of page) yield row.record;
+      if (page.length < RECOVERY_PAGE_SIZE) return;
+      after = page.at(-1)!;
+    }
+  }
+
+  // Retain one position per queue, never the historical results. Rotate even
+  // when the first page consists entirely of leased or repeatedly failing work.
+  private readonly recoveryCursors = new Map<string, { source: number; key: SpineRecoveryKey }>();
+
+  /**
+   * A page of up to `requested` (at most `max`) accepted rows from `sources`,
+   * taken in order, each oldest first by (updated_at, id). The page starts
+   * after the last row the previous call returned and wraps around once, so
+   * every queued row gets its turn. Rows are read in keyset pages, never the
+   * whole queue, and reading stops as soon as the page is full.
+   */
+  private rotateRecovery<T>(
+    key: string,
+    sources: ReadonlyArray<{ queue: SpineRecoveryQueue; state: string }>,
+    requested: number,
+    max: number,
+    accept: (record: SpineRecordObject, state: string) => T | undefined,
+  ): T[] {
+    const count = Math.min(max, Math.max(0, Math.floor(requested)));
+    if (!count || sources.length === 0) return [];
+    const start = this.recoveryCursors.get(key);
+    const legs: Array<{ source: number; after?: SpineRecoveryKey; through?: SpineRecoveryKey }> = [];
+    if (!start || start.source >= sources.length) {
+      sources.forEach((_, source) => legs.push({ source }));
+    } else {
+      legs.push({ source: start.source, after: start.key });
+      for (let source = start.source + 1; source < sources.length; source++) legs.push({ source });
+      for (let source = 0; source < start.source; source++) legs.push({ source });
+      legs.push({ source: start.source, through: start.key });
+    }
+    const out: T[] = [];
+    let last: { source: number; key: SpineRecoveryKey } | undefined;
+    for (const leg of legs) {
+      const { queue, state } = sources[leg.source]!;
+      let after = leg.after;
+      for (;;) {
+        const limit = Math.min(RECOVERY_PAGE_SIZE * 2, Math.max(count - out.length, 64));
+        const page = this.options.kernel.reader.recoveryPage(queue, state, { order: "asc", after, through: leg.through, limit });
+        for (const row of page) {
+          const value = accept(row.record, state);
+          if (value === undefined) continue;
+          out.push(value);
+          last = { source: leg.source, key: { updatedAt: row.updatedAt, id: row.id } };
+          if (out.length >= count) {
+            this.recoveryCursors.set(key, last);
+            return out;
+          }
+        }
+        if (page.length < limit) break;
+        after = page.at(-1)!;
+      }
+    }
+    if (last) this.recoveryCursors.set(key, last);
+    return out;
   }
 
   listPendingPeerForwardDeliveries(options?: { limit?: number }): DeliveryIntent[] {
-    const rows = ["accepted", "deferred"].flatMap(status =>
-      this.options.kernel.reader.recoveryRows("peer", status).reverse().map(spineRecordToDelivery)
-        .filter(d => d.transport === "peer_broker"));
-    return this.recoveryPage("forward", rows, options?.limit ?? 500, 5000);
+    return this.rotateRecovery("forward", [{ queue: "peer", state: "accepted" }, { queue: "peer", state: "deferred" }],
+      options?.limit ?? 500, 5000, (row) => {
+        const delivery = spineRecordToDelivery(row);
+        return delivery.transport === "peer_broker" ? delivery : undefined;
+      });
   }
 
   listPendingPeerMirrorDeliveries(options?: { limit?: number }): DeliveryIntent[] {
-    const rows: DeliveryIntent[] = [];
-    for (const status of ["peer_acked", "sent"]) {
-      for (const row of this.options.kernel.reader.recoveryRows("peer", status).reverse()) {
+    return this.rotateRecovery("mirror", [{ queue: "peer", state: "peer_acked" }, { queue: "peer", state: "sent" }],
+      options?.limit ?? 500, 5000, (row, status) => {
         const delivery = spineRecordToDelivery(row);
-        if (delivery.transport !== "peer_broker" || !delivery.invocationId) continue;
+        if (delivery.transport !== "peer_broker" || !delivery.invocationId) return undefined;
         const submission = delivery.metadata?.peerSubmission;
-        if (status === "sent" && !(isRecordObject(submission) && submission.version === 1 && submission.status === "unknown")) continue;
+        if (status === "sent" && !(isRecordObject(submission) && submission.version === 1 && submission.status === "unknown")) return undefined;
         const id = delivery.metadata?.peerFlightId;
         const flight = typeof id === "string" ? this.getFlight(id) : undefined;
         if (flight && flight.invocationId === delivery.invocationId && flight.targetAgentId === delivery.targetId
           && ["completed", "failed", "cancelled"].includes(flight.state)
           && !(status === "peer_acked" && delivery.metadata?.peerAcknowledgement)) {
           const invocation = this.getInvocation(delivery.invocationId);
-          if (!invocation || invocation.requesterId === flight.requesterId) continue;
+          if (!invocation || invocation.requesterId === flight.requesterId) return undefined;
         }
-        rows.push(delivery);
-      }
-    }
-    return this.recoveryPage("mirror", rows, options?.limit ?? 500, 5000);
+        return delivery;
+      });
   }
 
   *repliesTo(conversationId: string, requestId: string): IterableIterator<MessageRecord> {
@@ -791,45 +894,35 @@ export class SpineBrokerStore {
   }
 
   listPendingWorkPromotionFlights(limit = 256): FlightRecord[] {
-    const out: FlightRecord[] = [];
-    for (const state of ["completed", "failed", "cancelled"] as const) {
-      for (const row of this.options.kernel.reader.recoveryRows("promotion", state)) {
+    // Oldest first, cancelled before failed before completed.
+    return this.rotateRecovery("promotion", (["cancelled", "failed", "completed"] as const).map(state => ({ queue: "promotion" as const, state })),
+      limit, 256, (row) => {
         const flight = spineRecordToFlight(row);
         const promotion = isRecordObject(flight.metadata?.workPromotion)
           ? flight.metadata.workPromotion
           : undefined;
-        if (promotion?.status === "pending" || flight.metadata?.workPromotionPending === true) {
-          out.push(flight);
-        }
-      }
-    }
-    return this.recoveryPage("promotion", out.reverse(), limit, 256);
+        return promotion?.status === "pending" || flight.metadata?.workPromotionPending === true ? flight : undefined;
+      });
   }
 
-  pendingTerminalReports(): IterableIterator<FlightRecord> {
-    const out: FlightRecord[] = [];
+  /** Read lazily, a keyset page at a time, as the caller advances. */
+  *pendingTerminalReports(): IterableIterator<FlightRecord> {
     for (const state of ["completed", "failed", "cancelled"] as const) {
-      for (const row of this.options.kernel.reader.recoveryRows("terminalReport", state)) {
+      for (const row of this.recoveryQueue("terminalReport", state)) {
         const flight = spineRecordToFlight(row);
         const intent = pendingTerminalReport(flight);
-        if (intent && matchesPendingTerminalReport(flight, intent)) {
-          out.push(flight);
-        }
+        if (intent && matchesPendingTerminalReport(flight, intent)) yield flight;
       }
     }
-    return out.values();
   }
 
-  pendingInvocationResultFlights(): IterableIterator<FlightRecord> {
-    const out: FlightRecord[] = [];
-    for (const row of this.options.kernel.reader.recoveryRows("resultReply", "completed")) {
+  /** Read lazily, a keyset page at a time, as the caller advances. */
+  *pendingInvocationResultFlights(): IterableIterator<FlightRecord> {
+    for (const row of this.recoveryQueue("resultReply", "completed")) {
       const flight = spineRecordToFlight(row);
       const intent = pendingInvocationResultReply(flight);
-      if (intent && matchesPendingInvocationResultReply(flight, intent)) {
-        out.push(flight);
-      }
+      if (intent && matchesPendingInvocationResultReply(flight, intent)) yield flight;
     }
-    return out.values();
   }
 
   async pendingTaskFollowups(invocationId: string): Promise<MessageRecord[]> {

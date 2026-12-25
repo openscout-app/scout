@@ -10,6 +10,7 @@ import { StateTracker } from "@openscout/agent-sessions/state";
 import { createAdapter as createPiAdapter } from "@openscout/agent-sessions/adapters/pi";
 import type {
   Adapter,
+  AdapterLiveInputReceipt,
   AgentSessionStreamEvent,
   SessionState,
 } from "@openscout/agent-sessions";
@@ -498,6 +499,13 @@ class PiRpcAgentSession {
     return run;
   }
 
+  async steer(prompt: string): Promise<AdapterLiveInputReceipt> {
+    if (!this.adapter?.steer || !this.alive) {
+      return { ok: false, reason: "no_active_turn", detail: "The Pi RPC session is not running." };
+    }
+    return this.adapter.steer({ sessionId: this.options.sessionId, text: prompt });
+  }
+
   interrupt(): boolean {
     if (!this.adapter || !this.alive) {
       return false;
@@ -635,6 +643,13 @@ export function getPiRpcAgentSnapshot(options: Pick<PiRpcSessionRequestOptions, 
 
 export function isPiRpcAgentAlive(options: Pick<PiRpcSessionRequestOptions, "sessionId">): boolean {
   return sessions.get(sessionKey(options))?.alive ?? false;
+}
+
+export async function steerPiRpcAgent(
+  options: Pick<PiRpcSessionRequestOptions, "sessionId"> & { prompt: string },
+): Promise<AdapterLiveInputReceipt> {
+  return sessions.get(sessionKey(options))?.steer(options.prompt)
+    ?? { ok: false, reason: "no_active_turn", detail: "No Pi RPC session is running for this endpoint." };
 }
 
 export function interruptPiRpcAgent(options: Pick<PiRpcSessionRequestOptions, "sessionId">): boolean {

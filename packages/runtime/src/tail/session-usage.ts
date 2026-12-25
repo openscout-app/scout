@@ -1,9 +1,17 @@
-import { open } from "node:fs/promises";
+import { open, type FileHandle } from "node:fs/promises";
 import { StringDecoder } from "node:string_decoder";
 import { resolveBillingMode } from "@openscout/agent-sessions/protocol/cost";
 import type { BudgetBillingMode } from "@openscout/protocol";
 import { redactSecrets } from "@openscout/agent-sessions/secret-redaction";
 
+import {
+  advanceResumePoint,
+  offsetPastLastNewline,
+  readAppended,
+  readRange,
+  resumePointAt,
+  type ResumePoint,
+} from "./transcript-files.js";
 import { parsedEventsToArray, type AnyTranscriptSource as TranscriptSource, type DiscoveredTranscript, type TailContext, type TailEvent } from "./types.js";
 
 /**
@@ -89,6 +97,9 @@ type ScanState = {
   path: string;
   source: string;
   offset: number;
+  /** The file scanned and the end of what was read, to tell a grown file from a replaced one. */
+  file: { dev: number; ino: number } | null;
+  scanned: ResumePoint | null;
   mtimeMs: number;
   carry: string;
   /** True while `carry` is the middle of an over-long line being skipped. */
@@ -103,8 +114,8 @@ type ScanState = {
   /** Set once a Codex scan that began at the tail has fallen back to the start. */
   codexFromStart: boolean;
   lastTurn: TailSessionLastTurn | null;
-  /** The file size and mtime the newest turn was read at. */
-  turnReadAt: { size: number; mtimeMs: number } | null;
+  /** The file size and mtime the newest turn was read at, and where the next look for one starts. */
+  turnReadAt: { size: number; mtimeMs: number; resume: ResumePoint | null } | null;
   /** Bytes the latest scan read, for the caller's request budget. */
   lastReadBytes: number;
 };
@@ -121,6 +132,8 @@ function newState(transcript: DiscoveredTranscript): ScanState {
     path: transcript.transcriptPath,
     source: transcript.source,
     offset: 0,
+    file: null,
+    scanned: null,
     mtimeMs: transcript.mtimeMs,
     carry: "",
     skippingLine: false,
@@ -310,9 +323,10 @@ function syntheticContext(transcript: DiscoveredTranscript, lineOffset: number):
 function newestTurn(source: TranscriptSource, transcript: DiscoveredTranscript, lines: string[]): TailSessionLastTurn | null {
   const stop = Math.max(0, lines.length - TURN_TAIL_MAX_EVENTS);
   for (let index = lines.length - 1; index >= stop; index -= 1) {
-    if (!lines[index]) continue;
+    const line = lines[index]!.trim();
+    if (!line) continue;
     try {
-      const events = parsedEventsToArray(source.parseLine(lines[index]!, syntheticContext(transcript, index)));
+      const events = parsedEventsToArray(source.parseLine(line, syntheticContext(transcript, index)));
       for (let i = events.length - 1; i >= 0; i--) {
         const turn = turnFromEvent(events[i]!);
         if (turn) return turn;
@@ -322,18 +336,54 @@ function newestTurn(source: TranscriptSource, transcript: DiscoveredTranscript, 
   return null;
 }
 
-/** The newest turn in the file's last TURN_TAIL_BYTES, whatever the scan has reached. */
+/**
+ * The newest turn in the file's last TURN_TAIL_BYTES, whatever the scan has
+ * reached. When an earlier read already covered the start of that range, only
+ * the lines after it are read, and null means its answer still stands.
+ */
 async function readNewestTurn(
-  handle: Awaited<ReturnType<typeof open>>,
+  handle: FileHandle,
   source: TranscriptSource,
   transcript: DiscoveredTranscript,
-): Promise<TailSessionLastTurn | null> {
-  const start = Math.max(0, transcript.size - TURN_TAIL_BYTES);
-  const buffer = Buffer.alloc(transcript.size - start);
-  const { bytesRead } = await handle.read(buffer, 0, buffer.length, start);
-  const lines = buffer.subarray(0, bytesRead).toString("utf8").split("\n").map((line) => line.trim());
-  if (start > 0) lines.shift();
-  return newestTurn(source, transcript, lines);
+  resume: ResumePoint | null,
+): Promise<{ turn: TailSessionLastTurn | null; resume: ResumePoint | null }> {
+  let bytesStart = Math.max(0, transcript.size - TURN_TAIL_BYTES);
+  const appended = resume && resume.offset > bytesStart
+    ? await readAppended(handle, resume, transcript.size)
+    : null;
+  let bytes: Buffer;
+  let from = 0;
+  if (appended) {
+    ({ bytes, bytesStart } = appended);
+    from = resume!.anchor.length;
+  } else {
+    bytes = await readRange(handle, bytesStart, transcript.size);
+    // A range that starts mid-file starts mid-line.
+    if (bytesStart > 0) from = bytes.includes(10) ? bytes.indexOf(10) + 1 : bytes.length;
+  }
+  const turn = newestTurn(source, transcript, bytes.toString("utf8", from).split("\n"));
+  // An untimed child-agent turn is timed by the file and by its place in the
+  // whole range, so it is always looked for there.
+  const timedByFile = Boolean(transcript.subagentId && turn?.at && turn.at >= transcript.mtimeMs);
+  if (timedByFile && appended) return await readNewestTurn(handle, source, transcript, null);
+  const offset = offsetPastLastNewline(bytes, bytesStart);
+  return {
+    turn,
+    resume: timedByFile ? null : offset === null ? resume : resumePointAt(bytes, bytesStart, offset),
+  };
+}
+
+/** False when the file no longer holds what the scan read before `state.offset`. */
+async function scanStillApplies(
+  handle: FileHandle,
+  state: ScanState,
+  transcript: DiscoveredTranscript,
+  file: { dev: number; ino: number },
+): Promise<boolean> {
+  if (state.file && (state.file.dev !== file.dev || state.file.ino !== file.ino)) return false;
+  if (transcript.size < state.offset || transcript.mtimeMs < state.mtimeMs) return false;
+  if (!state.scanned || transcript.mtimeMs === state.mtimeMs) return true;
+  return await readAppended(handle, state.scanned, state.scanned.offset) !== null;
 }
 
 async function advanceScan(
@@ -342,28 +392,32 @@ async function advanceScan(
   transcript: DiscoveredTranscript,
   maxBytes: number,
 ): Promise<ScanState> {
-  if (transcript.size < state.offset || transcript.mtimeMs < state.mtimeMs) {
-    // Truncated or replaced: start over.
-    Object.assign(state, newState(transcript));
-  }
-  if (state.source === "codex" && state.offset === 0 && !state.codexFromStart && transcript.size > CODEX_TAIL_START_BYTES) {
-    state.offset = transcript.size - CODEX_TAIL_START_BYTES;
-    state.skippingLine = true;
-  }
   const handle = await open(state.path, "r");
   try {
+    const { dev, ino } = await handle.stat();
+    if (!await scanStillApplies(handle, state, transcript, { dev, ino })) {
+      // Truncated or replaced: start over.
+      Object.assign(state, newState(transcript));
+    }
+    state.file = { dev, ino };
+    if (state.source === "codex" && state.offset === 0 && !state.codexFromStart && transcript.size > CODEX_TAIL_START_BYTES) {
+      state.offset = transcript.size - CODEX_TAIL_START_BYTES;
+      state.skippingLine = true;
+    }
     if (!state.turnReadAt || state.turnReadAt.size !== transcript.size || state.turnReadAt.mtimeMs !== transcript.mtimeMs) {
-      const turn = await readNewestTurn(handle, source, transcript);
+      const grew = state.turnReadAt && transcript.size > state.turnReadAt.size;
+      const { turn, resume } = await readNewestTurn(handle, source, transcript, grew ? state.turnReadAt!.resume : null);
       if (turn) state.lastTurn = turn;
-      state.turnReadAt = { size: transcript.size, mtimeMs: transcript.mtimeMs };
+      state.turnReadAt = { size: transcript.size, mtimeMs: transcript.mtimeMs, resume };
     }
     const end = Math.min(transcript.size, state.offset + Math.max(0, maxBytes));
     const startedAt = state.offset;
-    const buffer = Buffer.allocUnsafe(READ_CHUNK_BYTES);
+    const buffer = Buffer.allocUnsafe(Math.min(READ_CHUNK_BYTES, Math.max(0, end - state.offset)));
     while (state.offset < end) {
-      const { bytesRead } = await handle.read(buffer, 0, Math.min(READ_CHUNK_BYTES, end - state.offset), state.offset);
+      const { bytesRead } = await handle.read(buffer, 0, Math.min(buffer.length, end - state.offset), state.offset);
       if (bytesRead <= 0) break;
       state.offset += bytesRead;
+      state.scanned = advanceResumePoint(state.scanned, state.offset - bytesRead, buffer.subarray(0, bytesRead));
       const text = state.carry + state.decoder.write(buffer.subarray(0, bytesRead));
       const lines = text.split("\n");
       state.carry = lines.pop() ?? "";

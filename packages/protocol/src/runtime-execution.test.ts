@@ -29,7 +29,7 @@ describe("runtime execution contracts", () => {
   test("uses the Scout-owned catalog for product defaults and display labels", () => {
     expect(SCOUT_RUNTIME_CATALOG.schemaVersion).toBe("openscout.runtime-catalog.v1");
     expect(scoutRuntimeDefaultHarness()).toBe("claude");
-    expect(scoutRuntimeDefaultModel("claude")).toBe("claude-opus-5-5");
+    expect(scoutRuntimeDefaultModel("claude")).toBe("claude-opus-5-6");
     expect(scoutRuntimeDefaultModel("codex")).toBe("gpt-6.3-astra");
     expect(scoutRuntimeDefaultModel("grok")).toBe("grok-4.7");
     expect(scoutRuntimeDefaultModel("grok-acp")).toBe("grok-4.7");
@@ -194,8 +194,9 @@ describe("runtime execution contracts", () => {
     expect(normalizeScoutRuntimeModel("claude", "opus")).toEqual({
       ok: true,
       requested: "opus",
-      resolved: "claude-opus-5-5",
+      resolved: "claude-opus-5-6",
     });
+    expect(normalizeScoutRuntimeModel("claude", "claude-opus-5-5")).toMatchObject({ resolved: "claude-opus-5-5" });
     expect(normalizeScoutRuntimeModel("claude", "claude-opus-5")).toEqual({
       ok: true,
       requested: "claude-opus-5",

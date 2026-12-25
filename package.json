@@ -37,6 +37,7 @@
     "diagram:readme": "node scripts/render-readme-diagram.mjs",
     "docs:generate": "dewey generate --llms-txt --docs-json",
     "sync-exec:fence": "bun scripts/check-sync-exec-fence.ts",
+    "sql:explain": "bun scripts/sql-explain.ts",
     "test": "bun run test:unit",
     "test:pairing:stress": "OPENSCOUT_PAIRING_STRESS=1 bun test --isolate ./packages/pairing/src/pairing-pair-requests.test.ts -t 'pending pair request store under multi-process contention'",
     "test:unit": "bun run test:cli && bun run test:unit:source",

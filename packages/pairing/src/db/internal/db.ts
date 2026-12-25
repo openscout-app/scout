@@ -21,9 +21,21 @@ export function resolveDbPath(): string {
 let _db: Database | null = null;
 const DB_BUSY_TIMEOUT_MS = 250; // keep UI reads short under broker write contention
 
+/**
+ * Page cache for each read connection: 32 MiB (negative cache_size is KiB).
+ * The default 2 MiB cache evicted the hot indexes between polls, so primary-key
+ * lookups paid cold page reads. Sorts and GROUP BY temp b-trees stay in memory,
+ * and up to 256 MiB of the database is memory-mapped instead of copied.
+ */
+export const READONLY_DB_CACHE_SIZE_KIB = 32_768;
+export const READONLY_DB_MMAP_SIZE_BYTES = 268_435_456;
+
 export function configureReadonlyDb(db: Database, busyTimeoutMs = DB_BUSY_TIMEOUT_MS): void {
   db.exec(`PRAGMA busy_timeout = ${busyTimeoutMs}`);
   db.exec("PRAGMA query_only = ON");
+  db.exec(`PRAGMA cache_size = -${READONLY_DB_CACHE_SIZE_KIB}`);
+  db.exec("PRAGMA temp_store = MEMORY");
+  db.exec(`PRAGMA mmap_size = ${READONLY_DB_MMAP_SIZE_BYTES}`);
 }
 
 /** A caller-owned read connection; close it after use. Zero timeout permits async retries. */

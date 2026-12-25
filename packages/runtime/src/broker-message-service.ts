@@ -32,8 +32,8 @@ import {
 } from "./broker-local-invocation-helpers.js";
 
 export type BrokerMessageRuntime = {
-  peek(): { messages: Record<string, MessageRecord> };
-  snapshot(): { invocations: Record<string, InvocationRequest>; flights?: Record<string, FlightRecord> };
+  /** The live registry, read-only. There is no `snapshot()`: every message post would copy all 11 collections, some of them several times. */
+  peek(): { messages: Record<string, MessageRecord>; invocations: Record<string, InvocationRequest>; flights?: Record<string, FlightRecord> };
   conversation(conversationId: string): ConversationDefinition | undefined;
   agent(agentId: string): AgentDefinition | undefined;
   flightForInvocation(invocationId: string): FlightRecord | undefined;
@@ -107,7 +107,7 @@ export class BrokerMessageService {
   }> => {
     // Only the conversation authority may add task completion semantics. A
     // worker's automatic result must cross the mesh as an ordinary reply.
-    const completionMessage = taskCompletionMessage(message, this.deps.runtime.snapshot().invocations,
+    const completionMessage = taskCompletionMessage(message, this.deps.runtime.peek().invocations,
       id => this.deps.completionCurrentFlight?.(id) ?? this.deps.runtime.flightForInvocation(id));
     const existing = await readMessageRecord(this.deps.runtime.peek().messages,message.id);
     if (existing) {
@@ -125,7 +125,7 @@ export class BrokerMessageService {
 
     // An authority-owned reply is intentionally absent from local messages.
     // Its acknowledged receipt repairs completion without contacting that peer.
-    for (const invocation of Object.values(this.deps.runtime.snapshot().invocations)) {
+    for (const invocation of Object.values(this.deps.runtime.peek().invocations)) {
       if (!isFinalReplyForInvocation(message, invocation)) continue;
       const receipt = acceptedInvocationReply(this.deps.runtime.flightForInvocation(invocation.id), invocation);
       if (receipt?.message.id !== message.id) continue;
@@ -153,7 +153,7 @@ export class BrokerMessageService {
         }
         // A retry's timestamp/provenance is not proof of what the authority stored.
         await this.checkpointAndCompleteAcceptedReplies(accepted, forwarded.authorityNodeId);
-      } else if (Object.values(this.deps.runtime.snapshot().invocations)
+      } else if (Object.values(this.deps.runtime.peek().invocations)
         .some((invocation) => this.completionFlight(invocation, message))) {
         // Older peers can acknowledge delivery, but cannot prove final completion.
         throw new Error(`authority ${forwarded.authorityNodeId} acknowledged ${message.id} without a canonical message; completion recovery held`);
@@ -297,7 +297,7 @@ export class BrokerMessageService {
     const flight = hasExplicitCompletion(invocation) && this.deps.completionCurrentFlight
       ? this.deps.completionCurrentFlight(invocation.id) : this.deps.runtime.flightForInvocation(invocation.id);
     if (!flight || !isWorkingFlightState(flight.state)
-      || !explicitReplyMatchesFlight(reply, invocation, flight, this.deps.runtime.snapshot().flights ?? {}, this.deps.completionFlight)) return undefined;
+      || !explicitReplyMatchesFlight(reply, invocation, flight, this.deps.runtime.peek().flights ?? {}, this.deps.completionFlight)) return undefined;
     // A reply with no typed completion skips the writer's hold. While the
     // harness still shows a permission prompt, it cannot end the task either.
     if (completionReply(reply)?.outcome !== "failed" && this.deps.runtime.collaborationRecord
@@ -311,7 +311,7 @@ export class BrokerMessageService {
   }
 
   private async checkpointAndCompleteAcceptedReplies(message: MessageRecord, authorityNodeId: string): Promise<void> {
-    for (const invocation of Object.values(this.deps.runtime.snapshot().invocations)) {
+    for (const invocation of Object.values(this.deps.runtime.peek().invocations)) {
       const flight = this.completionFlight(invocation, message);
       if (!flight) continue;
       await this.deps.persistAcceptedReply(invocation, { version: 1, authorityNodeId, message },
@@ -325,7 +325,7 @@ export class BrokerMessageService {
       return;
     }
 
-    const invocations = Object.values(this.deps.runtime.snapshot().invocations)
+    const invocations = Object.values(this.deps.runtime.peek().invocations)
       .filter((invocation) => isFinalReplyForInvocation(message, invocation));
     for (const invocation of invocations) {
       await this.completeInvocationForBrokerReply(invocation, message);

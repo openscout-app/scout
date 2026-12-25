@@ -1071,8 +1071,31 @@ export type OpenScoutInstanceLayoutOptions = {
 
 let cachedDarwinUserTempDir: string | null | undefined;
 
+/**
+ * TMPDIR, when it is still the directory macOS assigned to this user. macOS
+ * gives each user one `/var/folders/<xx>/<id>/T`, so the shape and the owner
+ * identify it. Null when TMPDIR was redirected or belongs to another user.
+ */
+export function assignedDarwinTempDir(
+  tempDir: string | undefined,
+  ownerUid: (path: string) => number,
+  uid: number | undefined = process.geteuid?.(),
+): string | null {
+  const path = tempDir?.replace(/\/+$/, "") ?? "";
+  if (uid === undefined || !/^\/var\/folders\/[^/]+\/[^/]+\/T$/.test(path)) return null;
+  try {
+    return ownerUid(path) === uid ? path : null;
+  } catch {
+    return null;
+  }
+}
+
 function darwinUserTempDir(): string {
   if (cachedDarwinUserTempDir !== undefined) return cachedDarwinUserTempDir || tmpdir();
+  // Every command that reaches the runtime needs this, and asking `getconf`
+  // starts a process, so ask only when the environment does not answer.
+  const assigned = assignedDarwinTempDir(process.env.TMPDIR, (path) => statSync(path).uid);
+  if (assigned) return cachedDarwinUserTempDir = assigned;
   try {
     const out = execFileSync("/usr/bin/getconf", ["DARWIN_USER_TEMP_DIR"], {
       encoding: "utf8",

@@ -572,6 +572,10 @@ class ClaudeCodeHistoryParser {
     this.assignObserveString(runtime, "gitBranch", record.gitBranch);
     this.assignObserveString(runtime, "permissionMode", record.permissionMode);
     this.assignObserveString(runtime, "userType", record.userType);
+    // Each reply names the effort it ran at, so the last one is the session's.
+    if (record.type === "assistant") {
+      this.assignObserveString(runtime, "effort", record.effort);
+    }
 
     const recordCwd = maybeString(record.cwd);
     if (recordCwd && !this.session.cwd) {

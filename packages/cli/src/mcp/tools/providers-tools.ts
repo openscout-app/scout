@@ -2,9 +2,17 @@ import { createPlainTextContent } from "../helpers.ts";
 import type { McpServerContext } from "../context.ts";
 import { ORCHESTRATION_ROLE_IDS } from "@openscout/protocol";
 import * as z from "zod/v4";
-import { readProviderUsage } from "../../lib/core/providers/read-usage.ts";
-import { readProviderUsageAllHosts, readProviderUsageOnMachine, renderFleetProviderUsageText } from "../../lib/core/mesh/provider-quotas.ts";
-import { executeProvidersAction, renderProvidersActionText, type ProvidersActionInput } from "../../lib/core/providers/providers-service.ts";
+import type { ProvidersActionInput } from "../../lib/core/providers/providers-service.ts";
+import { deferred, lazyCall } from "../lazy.ts";
+
+const quotas = deferred(() => import("../../lib/core/mesh/provider-quotas.ts"));
+const service = deferred(() => import("../../lib/core/providers/providers-service.ts"));
+const readProviderUsage = lazyCall(() => import("../../lib/core/providers/read-usage.ts"), "readProviderUsage");
+const readProviderUsageAllHosts = lazyCall(quotas, "readProviderUsageAllHosts");
+const readProviderUsageOnMachine = lazyCall(quotas, "readProviderUsageOnMachine");
+const renderFleetProviderUsageText = lazyCall(quotas, "renderFleetProviderUsageText");
+const executeProvidersAction = lazyCall(service, "executeProvidersAction");
+const renderProvidersActionText = lazyCall(service, "renderProvidersActionText");
 
 export function registerProvidersTools(ctx: McpServerContext): void {
   const providersWatchInputSchema = z.object({
@@ -140,7 +148,7 @@ export function registerProvidersTools(ctx: McpServerContext): void {
               readLocalUsage: () => readLocalUsage({ refresh: Boolean(localArgs.refresh) }),
             });
         return {
-          content: createPlainTextContent(renderFleetProviderUsageText(fleet)),
+          content: createPlainTextContent(await renderFleetProviderUsageText(fleet)),
           structuredContent: fleet as unknown as Record<string, unknown>,
         };
       }
@@ -171,13 +179,13 @@ export function registerProvidersTools(ctx: McpServerContext): void {
           ? `\nHarnesses: ${remote.harnesses.map((h) => `${h.harness} (${h.online}/${h.total} online${h.working ? `, ${h.working} working` : ""})`).join(", ")}`
           : "";
         return {
-          content: createPlainTextContent(`Host: ${remote.host} (${remote.nodeId})${harnessNote}\n\n${renderProvidersActionText(actionResult)}`),
+          content: createPlainTextContent(`Host: ${remote.host} (${remote.nodeId})${harnessNote}\n\n${await renderProvidersActionText(actionResult)}`),
           structuredContent: structured as unknown as Record<string, unknown>,
         };
       }
       const result = await runProvidersMcpAction(localArgs);
       return {
-        content: createPlainTextContent(renderProvidersActionText(result)),
+        content: createPlainTextContent(await renderProvidersActionText(result)),
         structuredContent: result as unknown as Record<string, unknown>,
       };
     },

@@ -3,10 +3,13 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import type { WorkItemRecord } from "@openscout/protocol";
+import { Database } from "bun:sqlite";
+import { FEED_WORK_LIMITS, type WorkItemRecord } from "@openscout/protocol";
 
 import { feedWorkRead, handleFeedWorkRoute } from "./broker-feed-work-http.js";
 import {
+  FEED_WORK_SQL,
+  feedWorkLimit,
   projectFeedWorkRow,
   queryFeedWork,
   queryFeedWorkFromSpine,
@@ -17,6 +20,7 @@ import { openSpineKernel } from "./spine/index.js";
 import { SpineBrokerStore } from "./spine-broker-store.js";
 import { openControlPlaneSqliteDatabase } from "./sqlite-adapter.js";
 import { SQLiteControlPlaneStore } from "./sqlite-store.js";
+import { assertPlan, counted, plan } from "./sql-gate.js";
 
 const roots: string[] = [];
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
@@ -176,9 +180,9 @@ describe("GET /v1/feed/work", () => {
   const local = { transport: "local" } as never;
 
   test("the query string names the read", () => {
-    expect(feedWorkRead(new URL("http://x/v1/feed/work?since=10"))).toEqual({ mode: "window", since: 10, limit: -1 });
+    expect(feedWorkRead(new URL("http://x/v1/feed/work?since=10"))).toEqual({ mode: "window", since: 10, limit: 5000 });
     expect(feedWorkRead(new URL("http://x/v1/feed/work?since=10&mark=20&limit=50"))).toEqual({ mode: "changed", mark: 20, since: 10, limit: 50 });
-    expect(feedWorkRead(new URL("http://x/v1/feed/work?since=10&until=30"))).toEqual({ mode: "window", since: 10, until: 30, limit: -1 });
+    expect(feedWorkRead(new URL("http://x/v1/feed/work?since=10&until=30"))).toEqual({ mode: "window", since: 10, until: 30, limit: 5000 });
     expect(() => feedWorkRead(new URL("http://x/v1/feed/work?since=10&until=30&mark=20"))).toThrow("invalid_feed_work_until");
     expect(() => feedWorkRead(new URL("http://x/v1/feed/work?since=-1"))).toThrow("invalid_feed_work_since");
     expect(() => feedWorkRead(new URL("http://x/v1/feed/work?limit=0"))).toThrow("invalid_feed_work_limit");
@@ -210,7 +214,8 @@ function spineControlPlane() {
   const root = mkdtempSync(join(tmpdir(), "openscout-feed-work-spine-"));
   roots.push(root);
   const auxPath = join(root, "control-plane.sqlite");
-  const kernel = openSpineKernel({ dbPath: join(root, "spine.sqlite"), nodeId: "node-1" });
+  const spinePath = join(root, "spine.sqlite");
+  const kernel = openSpineKernel({ dbPath: spinePath, nodeId: "node-1" });
   const aux = new SQLiteControlPlaneStore(auxPath, { auxOnly: true });
   const store = new SpineBrokerStore({ kernel, aux });
 
@@ -336,7 +341,7 @@ function spineControlPlane() {
     aux.close();
   };
 
-  return { seed, work, message, invocation, flight, read, close, commit };
+  return { seed, work, message, invocation, flight, read, close, commit, kernel, auxPath, spinePath };
 }
 
 describe("queryFeedWorkFromSpine", () => {
@@ -477,5 +482,127 @@ describe("queryFeedWorkFromSpine", () => {
     } finally {
       cp.close();
     }
+  });
+});
+
+describe("queryFeedWorkFromSpine bounded work", () => {
+  /** Seed `n` finished turns: each with an ask, an invocation, a flight, the owner's reply and an operator line. */
+  async function seedTurns(cp: ReturnType<typeof spineControlPlane>, n: number, from = 0) {
+    for (let i = from; i < from + n; i += 1) {
+      const at = 10_000 + i * 10_000;
+      await cp.message(`ask-${i}`, "operator", `Ask ${i}`, at, { metadata: { collaborationRecordId: `w${i}`, senderContext: { cwd: `/caller/${i}` } } });
+      await cp.work(`w${i}`, "done", at + 2_000, { metadata: { lastInvocationId: `inv-${i}` } });
+      await cp.invocation(`inv-${i}`, `w${i}`, `ask-${i}`, at);
+      await cp.flight(`flt-${i}`, `inv-${i}`, { sessionTrace: [{ sessionId: `s-${i}`, endpointId: "endpoint.session-abc-123.codex" }] });
+      await cp.message(`reply-${i}`, "session-abc-123", `Reply ${i}`, at + 1_000, { replyToMessageId: `ask-${i}` });
+      await cp.message(`op-${i}`, "operator", `Thanks ${i}`, at + 3_000);
+    }
+  }
+
+  /** Run one read with every statement on both databases counted, then plan each SELECT on its own database. */
+  function countedRead(cp: ReturnType<typeof spineControlPlane>, q: Parameters<typeof queryFeedWorkFromSpine>[2]) {
+    const auxDb = new Database(cp.auxPath, { readonly: true });
+    const spineDb = new Database(cp.spinePath, { readonly: true });
+    try {
+      const spine = { readInternal: <T>(fn: (db: never) => T) => fn(spineDb as never), readBlob: (sha: string) => cp.kernel.reader.readBlob(sha) };
+      let spineTally: ReturnType<typeof counted>["tally"] | undefined;
+      const { result, tally: auxTally } = counted(auxDb, () => {
+        const inner = counted(spineDb, () => queryFeedWorkFromSpine(auxDb as never, spine as never, q, OPERATORS));
+        spineTally = inner.tally;
+        return inner.result;
+      });
+      const plans: string[] = [];
+      for (const [db, tally] of [[auxDb, auxTally], [spineDb, spineTally!]] as const) {
+        for (const [sql, seen] of tally.sql) {
+          // Merging the moved conversations' pages and the per-key LIMIT 1 tie order
+          // sort only the matched rows, never a table.
+          const allow = sql === FEED_WORK_SQL.changedInConversations || sql === FEED_WORK_SQL.askedFrom || sql === FEED_WORK_SQL.latestEndpoints
+            ? (["sort"] as const) : [];
+          assertPlan(db, sql, { params: seen.params, allow });
+          plans.push(...plan(db, sql, seen.params).lines);
+        }
+      }
+      return { result, statements: auxTally.statements + spineTally!.statements, rows: auxTally.rows + spineTally!.rows, plans };
+    } finally {
+      auxDb.close();
+      spineDb.close();
+    }
+  }
+
+  test("a window read runs the same statements for 5 items as for 40, and every plan is a SEARCH", async () => {
+    const cp = spineControlPlane();
+    try {
+      await cp.seed();
+      await seedTurns(cp, 5);
+      const small = countedRead(cp, { mode: "window", since: 0, limit: -1 });
+      expect(small.result.tasks).toHaveLength(5);
+      expect(small.result.tasks[0]).toMatchObject({ id: "w4", replyId: "reply-4", sessionId: "s-4", askedFrom: "/caller/4", operator: { id: "op-4" } });
+      await seedTurns(cp, 35, 5);
+      const large = countedRead(cp, { mode: "window", since: 0, limit: -1 });
+      expect(large.result.tasks).toHaveLength(40);
+      expect(large.statements).toBe(small.statements);
+      expect(large.statements).toBeLessThanOrEqual(11);
+      // A page of 3 reads 3 items' rows, whatever the history holds.
+      const page = countedRead(cp, { mode: "window", since: 0, limit: 3 });
+      expect(page.result.tasks.map((t) => t.id)).toEqual(["w39", "w38", "w37"]);
+      expect(page.statements).toBe(small.statements);
+      expect(page.rows).toBeLessThanOrEqual(3 * 9);
+      expect(page.plans.some((line) => /^SCAN (cr|parent|collaboration_records|message|flight|invocation|actor|endpoint|conversation)\b/.test(line))).toBe(false);
+    } finally {
+      cp.close();
+    }
+  });
+
+  test("a changed read reads the moved conversations, not every work item since `since`", async () => {
+    const cp = spineControlPlane();
+    try {
+      await cp.seed();
+      await seedTurns(cp, 30);
+      const mark = 10_000 + 30 * 10_000;
+      expect(countedRead(cp, { mode: "changed", mark, since: 0, limit: -1 }).result.tasks).toEqual([]);
+      await cp.message("late", "operator", "One more thing.", mark + 5_000);
+      const changed = countedRead(cp, { mode: "changed", mark, since: 0, limit: -1 });
+      // Every item lives in conv-1, so all 30 come back; the bound is the page, never the table.
+      expect(changed.result.tasks).toHaveLength(30);
+      const limited = countedRead(cp, { mode: "changed", mark, since: 0, limit: 2 });
+      expect(limited.result.tasks.map((t) => t.id)).toEqual(["w29", "w28"]);
+      expect(limited.rows).toBeLessThan(changed.rows);
+      expect(limited.statements).toBe(changed.statements);
+    } finally {
+      cp.close();
+    }
+  });
+
+  test("a limited changed read follows the latest moved conversations, past those without work", async () => {
+    const cp = spineControlPlane();
+    try {
+      await cp.seed();
+      const chat = (id: string) => ({ kind: "conversation.upsert" as const, conversation: { id, kind: "direct" as const, title: id, visibility: "private" as const,
+        shareMode: "local" as const, authorityNodeId: "node-1", participantIds: ["session-abc-123", "operator"] } });
+      await cp.commit(Array.from({ length: 32 }, (_, i) => chat("chat-" + i)));
+      // Two items in each of the first six chats, then a mark, then a message in every chat.
+      for (let i = 0; i < 12; i += 1) await cp.work("w" + i, "done", 10_000 + i, { conversationId: "chat-" + (i % 6) });
+      const mark = 20_000;
+      for (let i = 0; i < 32; i += 1) await cp.message("late-" + i, "operator", "More.", mark + 1 + i, { conversationId: "chat-" + i });
+      const read = (limit: number) => countedRead(cp, { mode: "changed", mark, since: 0, limit });
+      const ids = (limit: number) => read(limit).result.tasks.map((task) => task.id);
+      const all = Array.from({ length: 12 }, (_, i) => "w" + (11 - i));
+      expect(ids(-1)).toEqual(all);
+      expect(ids(12)).toEqual(all);
+      // The 26 chats that moved last hold no work, so the read goes on to those that do.
+      expect(ids(2)).toEqual(all.slice(0, 2));
+      expect(ids(3)).toEqual(all.slice(0, 3));
+      // A chat gives at most one page of its own items, the newest.
+      await cp.message("last", "operator", "And more.", mark + 100, { conversationId: "chat-0" });
+      expect(ids(1)).toEqual(["w6"]);
+    } finally {
+      cp.close();
+    }
+  });
+
+  test("a read without a limit is held to FEED_WORK_LIMITS.listLimit", () => {
+    expect(feedWorkLimit(-1)).toBe(FEED_WORK_LIMITS.listLimit);
+    expect(feedWorkLimit(10)).toBe(10);
+    expect(feedWorkLimit(FEED_WORK_LIMITS.listLimit + 1)).toBe(FEED_WORK_LIMITS.listLimit);
   });
 });
