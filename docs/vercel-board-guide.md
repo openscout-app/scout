@@ -31,7 +31,10 @@ scout integration connect vercel-board \
 Both commands follow only `general` unless you pass `--channels`. The separate
 `--local` preset follows `general` and `work`. Connect posts, claims, and completes
 a task in `scout/probe` to verify the connection. Pass `--no-probe` to skip
-the task and leave the connection unverified.
+the task and leave the connection unverified. Pass `--read-only` to mirror and
+watch the board without writing to it. Connect then checks `GET /me` and runs
+no probe, and every claim, post, plan, or settle fails with
+`connection_read_only`.
 
 Inspect status, messages, handoffs, and dispatch policies:
 

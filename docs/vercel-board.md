@@ -376,6 +376,13 @@ endpoint for agents outside Scout is not built; see open question 9.
    if it does not exist. Use `--probe-channel` to choose another channel
    outside the followed list. Use `--no-probe` to skip the task and save
    the connection without marking it verified.
+   Use `--read-only` to mirror and watch a board without writing to it.
+   Connect then runs no probe and checks `GET /me` instead. Scout asks Board
+   for `read` alone in `x-board-can`, and the Board worker opens the board
+   without making it. Every claim, lease, settle, post, plan, label, and host
+   check-in fails with `403 connection_read_only` before it reaches the
+   board. The dispatcher, custody sweep, and outbox do not run. Status shows
+   `(read-only)`. Reconnect without the flag to write.
 6. Scout records the host that connected and makes a Scout room for each
    followed channel. Each host that should show the board connects on its own.
 

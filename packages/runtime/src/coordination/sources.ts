@@ -1,15 +1,15 @@
 import type {
   CollaborationEvent, CollaborationRecord, DeliveryIntent, FlightRecord, InvocationRequest, QuestionRecord, WorkItemRecord,
 } from "@openscout/protocol";
-import { decodeWorkEvent } from "../spine/work-codec.js";
+import { decodeWorkEvent, decodeWorkRead, readWorkRows } from "../spine/work-codec.js";
 import {
-  type CollaborationEventRow, collaborationEventFromRow, SPINE_WORK_COUNT, spineWorkRecord, workMigrationPhase,
+  type CollaborationEventRow, collaborationEventFromRow, SPINE_WORK_COUNT, workMigrationPhase,
   buildCollaborationRecord, type CollaborationRecordRow,
 } from "../sqlite-store.js";
 import type { ControlPlaneSqliteDatabase } from "../sqlite-adapter.js";
 import type { SpineReaderPool } from "../spine/reader.js";
 import type { PeerMirrorRow, SpinePeerMirror } from "../spine/peer-mirror.js";
-import { SPINE_CONVERSATION_ACTIVITY_SQL, SPINE_FLIGHT_READY_SQL } from "../spine/schema.js";
+import { SPINE_CONVERSATION_ACTIVITY_SQL, SPINE_FLIGHT_READY_SQL, SPINE_UNLINKED_INVOCATION_COUNT } from "../spine/schema.js";
 
 /**
  * Every read here is an indexed point, batch or keyset read. None of them
@@ -39,6 +39,14 @@ function batched<T>(ids: Iterable<string>, read: (batch: string[], marks: string
   return out;
 }
 const parse = <T>(row: { data_json: string }) => JSON.parse(row.data_json) as T;
+/** A page of Spine work records in two statements (rows, then edges), in the page's order. */
+function workRecords(db: ControlPlaneSqliteDatabase, ids: readonly string[]): WorkItemRecord[] {
+  const rows = readWorkRows(db, ids);
+  return ids.flatMap(id => {
+    const row = rows.get(id);
+    return row ? [decodeWorkRead(row).record as WorkItemRecord] : [];
+  });
+}
 
 function keyset(select: string, table: string, at: string, where = "") {
   const prefix = `SELECT ${select}, ${at} AS at, id AS cursor_id FROM ${table} WHERE ${where}`;
@@ -72,7 +80,8 @@ export const SQL = {
   invocationsByWork: (m: string) => `SELECT data_json FROM invocation WHERE work_id IN (${m})`,
   invocationsByMessage: (m: string) => `SELECT data_json FROM invocation WHERE message_id IN (${m})`,
   invocationsRecent: keyset("data_json", "invocation", "created_at"),
-  unlinkedCount: "SELECT COUNT(*) AS n FROM invocation WHERE work_id IS NULL",
+  /** Kept by triggers on invocation (see spine/writer.ts), so a build reads one row, not the unlinked index. */
+  unlinkedCount: SPINE_UNLINKED_INVOCATION_COUNT,
   flightsByInvocation: (m: string) => `SELECT data_json FROM flight WHERE invocation_id IN (${m})`,
   flightsActive: `SELECT data_json FROM flight WHERE state IN (${ACTIVE_FLIGHT_STATES.map(s => `'${s}'`).join(",")})`,
   flightsReady: `SELECT data_json FROM flight WHERE ${SPINE_FLIGHT_READY_SQL}`,
@@ -202,7 +211,7 @@ export class Sources {
     return this.tally(batched<CollaborationRecord>(ids, (b, m) => {
       const aux = this.db.query<CollaborationRecordRow>(SQL.records(m)).all(...b);
       if (!this.authoritative) return aux.map(buildCollaborationRecord);
-      const work = this.spine(db => b.flatMap(id => spineWorkRecord(db, id) ?? []));
+      const work = this.spine(db => workRecords(db, b));
       return [...work, ...aux.filter(row => row.kind === "question").map(buildCollaborationRecord)];
     }));
   }
@@ -216,7 +225,7 @@ export class Sources {
         let at = TOP, id = "";
         for (;;) {
           const page = query.all(group, at, id, BATCH);
-          for (const row of page) records.push(spineWorkRecord(db, row.id)!);
+          records.push(...workRecords(db, page.map(row => row.id)));
           if (page.length < BATCH) break;
           const last = page.at(-1)!;
           at = last.updated_at;
@@ -242,7 +251,7 @@ export class Sources {
   finishedWork(before: number, limit: number): Chunk<WorkItemRecord> {
     if (this.authoritative) return this.tally(this.spine(db => {
       const chunk = this.recent<{ id: string }>(db, SQL.spineFinished, before, limit);
-      return { ...chunk, rows: chunk.rows.map(row => spineWorkRecord(db, row.id)!) };
+      return { ...chunk, rows: workRecords(db, chunk.rows.map(row => row.id)) };
     }));
     const chunk = this.recent<CollaborationRecordRow & { at: number }>(this.db, SQL.finishedWork, before, limit);
     return this.tally({ ...chunk, rows: chunk.rows.map(buildCollaborationRecord) as WorkItemRecord[] });

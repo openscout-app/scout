@@ -43,7 +43,9 @@ import type { AgentRosterStore, RosterAgentRow, RosterProjectRow } from "./agent
  * once it is deleted or retired (no longer listed) for `goneGraceMs`, so a
  * re-registration inside that window keeps it. It also gives the number up
  * after `idleFreeMs` with no activity; if it comes back after that, it takes
- * a new number like any newcomer.
+ * a new number like any newcomer. When the roster is full, an active newcomer
+ * takes the number of an agent idle past `activeWindowMs` instead of waiting
+ * for `idleFreeMs`.
  */
 
 /** How long an agent stays deleted or retired before its number is freed: the apps' ROSTER_GONE_MS. */
@@ -91,8 +93,12 @@ export type AgentRosterServiceOptions = {
 
 export type AgentRosterReconcileResult = {
   assigned: Array<{ agentId: string; number: number }>;
-  /** `gone`: deleted or retired past the grace. `idle`: no activity for `idleFreeMs`. */
-  freed: Array<{ agentId: string; number: number; reason: "gone" | "idle" }>;
+  /**
+   * `gone`: deleted or retired past the grace. `idle`: no activity for `idleFreeMs`.
+   * `reclaimed`: the roster was full, and an active newcomer took the number of an
+   * agent with no activity inside `activeWindowMs`.
+   */
+  freed: Array<{ agentId: string; number: number; reason: "gone" | "idle" | "reclaimed" }>;
   /** Agents seen active that found no free number. */
   unnumbered: number;
 };
@@ -262,6 +268,8 @@ export class AgentRosterService {
     return this.options.store.transaction(() => {
       const state = this.load();
       const result: AgentRosterReconcileResult = { assigned: [], freed: [], unnumbered: 0 };
+      /** Listed agents outside the active window: what a full roster may take back. */
+      const reclaimable: Array<{ agentId: string; number: number; activeAt: number; stale: boolean }> = [];
 
       for (const row of [...state.agents.values()]) {
         const agent = registry.agents[row.agentId];
@@ -275,6 +283,9 @@ export class AgentRosterService {
             continue;
           }
           this.seenActivity.set(row.agentId, activeAt);
+          if (row.source === "auto" && now - Math.max(activeAt, row.assignedAt) >= this.activeWindowMs) {
+            reclaimable.push({ agentId: row.agentId, number: row.number, activeAt, stale: agent.metadata?.["staleLocalRegistration"] === true });
+          }
           const project = rosterProjectNameForAgent(agent);
           const projectKey = project ? rosterProjectKey(project) : null;
           if (project) this.ensureProject(state, project, now);
@@ -303,6 +314,7 @@ export class AgentRosterService {
       }
 
       const newcomers = this.activeNewcomers(registry, state, now, endpointActivity);
+      this.reclaimForNewcomers(state, newcomers.length, reclaimable, result);
       for (const { agentId, agent, activeAt } of newcomers) {
         const number = this.lowestFreeNumber(state);
         if (number === null) {
@@ -692,6 +704,30 @@ export class AgentRosterService {
       if (!holder || holder === key) return candidate;
     }
     return null;
+  }
+
+  /**
+   * When newcomers outnumber the free numbers, free the numbers of listed
+   * agents idle past the active window: stale registrations first, then the
+   * longest idle. Only as many as the newcomers need, so a roster with room
+   * keeps every number until `idleFreeMs`. A reclaimed agent is not a
+   * newcomer: it is outside the window that numbers one.
+   */
+  private reclaimForNewcomers(
+    state: RosterState,
+    newcomers: number,
+    reclaimable: Array<{ agentId: string; number: number; activeAt: number; stale: boolean }>,
+    result: AgentRosterReconcileResult,
+  ): void {
+    const short = newcomers - (ROSTER_NUMBER_MAX - state.byNumber.size);
+    if (short <= 0 || reclaimable.length === 0) return;
+    reclaimable.sort((a, b) => Number(b.stale) - Number(a.stale) || a.activeAt - b.activeAt || a.number - b.number);
+    for (const candidate of reclaimable.slice(0, short)) {
+      if (state.agents.get(candidate.agentId)?.number !== candidate.number) continue;
+      this.removeAgent(state, candidate.agentId);
+      this.seenActivity.delete(candidate.agentId);
+      result.freed.push({ agentId: candidate.agentId, number: candidate.number, reason: "reclaimed" });
+    }
   }
 
   private lowestFreeNumber(state: RosterState): number | null {

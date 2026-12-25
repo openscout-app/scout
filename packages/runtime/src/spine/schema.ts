@@ -458,6 +458,10 @@ export const SPINE_MIRROR_WORK_ACTIVITY_SQL = "(CASE"
   + " WHEN json_type(data_json,'$.updatedAt') = 'integer' AND json_extract(data_json,'$.updatedAt') >= 0 THEN json_extract(data_json,'$.updatedAt')"
   + " ELSE created_at END)";
 
+/** Asks not linked to a work item, kept by the writer's triggers on `invocation`. */
+export const SPINE_UNLINKED_INVOCATION_COUNT =
+  "SELECT unlinked_invocation_count AS n FROM store_meta WHERE singleton = 1";
+
 const SPINE_COORDINATION_INDEX_DDL = `
 CREATE INDEX IF NOT EXISTS idx_invocation_work ON invocation(work_id, created_at DESC, id DESC) WHERE work_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_invocation_unlinked ON invocation(created_at DESC, id DESC) WHERE work_id IS NULL;

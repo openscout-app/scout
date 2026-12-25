@@ -141,6 +141,8 @@ export interface VercelBoardWorkerInput {
   agentProfiles?: boolean;
   /** The `x-board-can` text. The worker applies it to every call. */
   can: string;
+  /** Read-only: the worker never makes the board and refuses every write. */
+  readOnly?: boolean;
   /** Null only for the in-memory test board. */
   credential: VercelBoardCredentialReference | null;
   /** Reads an `env` or `file` credential, which the runtime then hands to the worker's environment. */
@@ -291,7 +293,7 @@ export class VercelBoardWorkerSupervisor {
       this.end(running, reason);
       if (!this.stopped) this.failed(reason);
     });
-    child.stdin!.write(`${JSON.stringify({ protocol: WORKER_PROTOCOL, generation, profile: this.input.profile, profiles: [...new Set([this.input.profile, ...(this.input.profiles ?? [])])], ...(this.input.agentProfiles ? { agentProfiles: true } : {}), can: this.input.can, target: this.input.target })}\n`);
+    child.stdin!.write(`${JSON.stringify({ protocol: WORKER_PROTOCOL, generation, profile: this.input.profile, profiles: [...new Set([this.input.profile, ...(this.input.profiles ?? [])])], ...(this.input.agentProfiles ? { agentProfiles: true } : {}), ...(this.input.readOnly ? { readOnly: true } : {}), can: this.input.can, target: this.input.target })}\n`);
 
     await ready;
     if (this.stopped) { this.end(running, "The Board worker was stopped."); throw new VercelBoardHttpError(503, "worker_stopped", "The Board worker is stopped."); }

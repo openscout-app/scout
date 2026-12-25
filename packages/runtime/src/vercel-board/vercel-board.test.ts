@@ -2,6 +2,8 @@ import { formatControlBlock } from "./control.js";
 import { afterEach, expect, test } from "bun:test";
 import type { CollaborationEvent, CollaborationRecord, ConversationDefinition, FlightRecord, ScoutDeliverRequest, ScoutDeliverResponse, VercelBoardAgentRoute, VercelBoardHandoffEvent, WorkItemRecord } from "@openscout/protocol";
 import { agentOwnerId, vercelBoardAgentProfile, vercelBoardCanHeader, validateVercelBoardConnectionConfig } from "@openscout/protocol";
+import { VERCEL_BOARD_WRITE_OPERATIONS, VercelBoardReadOnlyError, VercelBoardReadOnlyTransport } from "./read-only.js";
+import type { VercelBoardTransport } from "./client.js";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -2048,4 +2050,167 @@ test("machine rules narrow live room delivery and automatic role claims without 
   expect(h.deliveries.at(-1)?.target).toEqual({ kind: "agent_id", agentId: "dev" });
   expect(h.board.task(task)?.state).toBe("claimed");
   expect((await h.service.status("c1"))[0]?.channels).toEqual(channels);
+});
+
+// ---- read-only connections ---------------------------------------------------
+
+/** Every request Scout sent that is not a read. */
+const writesOf = (board: FakeVercelBoard) => board.requests.filter(request => request.method !== "GET");
+
+test("a read-only connection asks Board for read alone, and its config says so", () => {
+  expect(vercelBoardCanHeader({ channels: ["work", "decisions"], probeChannel: "scout-probe", readOnly: true })).toBe("work=read;decisions=read");
+  const base = { id: "c1", url: URL_, transport: "protocol", principal: "local:user:operator", profile: "scout", channels: ["work"], probeChannel: "scout-probe",
+    ownerAllowlist: ["local:user:operator"], custodianNodeId: "node-a", credential: { backend: "env", key: "T" }, connectedAt: 1 };
+  expect(validateVercelBoardConnectionConfig({ ...base, readOnly: true })).toEqual([]);
+  expect(validateVercelBoardConnectionConfig({ ...base, readOnly: "yes" })).toContain("readOnly must be true or false");
+});
+
+test("a read-only connect runs no probe, checks GET /me, and writes nothing to the board", async () => {
+  const h = serviceHarness();
+  const response = await h.connect({ readOnly: true });
+  expect(response.probe).toBeUndefined();
+  expect(response.readCheck).toEqual({ principal: "local:user:operator", at: h.time.now() });
+  expect(response.connection.readOnly).toBe(true);
+  expect(response.connection.verifiedAt).toBeUndefined();
+  expect(response.status).toMatchObject({ readOnly: true, verified: false });
+  expect(h.board.count("GET", "/me")).toBe(1);
+  expect(writesOf(h.board)).toEqual([]);
+  expect(h.board.taskIds()).toEqual([]);
+  // The saved connection keeps the flag, so a restart is read-only too.
+  expect(JSON.parse(readFileSync(join(h.dir, "connections.json"), "utf8")).connections[0]).toMatchObject({ id: "c1", readOnly: true });
+  for (const request of h.board.requests) expect(request.headers["x-board-can"]).toBe("work=read");
+});
+
+test("a read-only connect refuses an explicit probe and a readOnly that is not a boolean", async () => {
+  const h = serviceHarness();
+  await expect(h.connect({ readOnly: true, probe: true })).rejects.toMatchObject({ status: 400, code: "invalid_request" });
+  await expect(h.connect({ readOnly: "true" })).rejects.toMatchObject({ status: 400, code: "invalid_request" });
+  expect(h.board.requests).toEqual([]);
+  expect(await h.service.status()).toEqual([]);
+});
+
+test("a read-only connection mirrors and reads its channels as before", async () => {
+  const h = serviceHarness();
+  await h.connect({ readOnly: true });
+  const id = h.board.createTask({ channel: "work", text: "Ship the fix", owner: "local:user:teammate" });
+  await h.service.pump("c1");
+  const page = await h.service.messages({ connectionId: "c1", channel: "work" });
+  expect(page.messages.map(message => message.id)).toContain(id);
+  const status = (await h.service.status("c1"))[0]!;
+  expect(status).toMatchObject({ state: "following", readOnly: true });
+  expect(status.mirror.find(entry => entry.channel === "work")?.state).toBe("mirrored");
+  expect((await h.service.handoffs({ connectionId: "c1" })).handoffs.length).toBeGreaterThanOrEqual(0);
+  // A dispatcher explanation is a read and still answers.
+  expect((await h.service.runDispatcher({ connectionId: "c1", actorId: "", explain: id })).decisions).toHaveLength(1);
+  expect(writesOf(h.board)).toEqual([]);
+  expect(h.board.task(id)).toMatchObject({ state: "ready", claim: null });
+});
+
+test("every write on a read-only connection fails closed with connection_read_only, and nothing reaches the board", async () => {
+  const h = serviceHarness();
+  await h.connect({ readOnly: true });
+  const id = h.board.createTask({ channel: "work", text: "Fix the build" });
+  await h.service.pump("c1");
+  const before = h.board.requests.length;
+  const refused = { status: 403, code: "connection_read_only" };
+  await expect(h.service.claim({ connectionId: "c1", taskId: id, agentId: "agent-1", actorId: "operator" })).rejects.toMatchObject(refused);
+  await expect(h.service.plan({ connectionId: "c1", channel: "work", planningTaskId: "p", requestId: "r", actorId: "operator", tasks: [{ text: "Build it" }] }))
+    .rejects.toMatchObject(refused);
+  await expect(h.service.postRoomMessage({ connectionId: "c1", channel: "work", text: "hello", actorId: "operator" })).rejects.toMatchObject(refused);
+  await expect(h.service.runDispatcher({ connectionId: "c1", actorId: "operator" })).rejects.toMatchObject(refused);
+  await expect(h.service.claim({ connectionId: "c1", taskId: id, agentId: "agent-1", actorId: "operator" })).rejects.toBeInstanceOf(VercelBoardServiceError);
+
+  // The transport every other caller (custody, the outbox, the board data store) holds refuses each write itself.
+  const transport = h.service.transportFor("c1")!;
+  const grant = { epoch: 1, token: "t" };
+  const writes: Record<(typeof VERCEL_BOARD_WRITE_OPERATIONS)[number], (t: VercelBoardTransport) => Promise<unknown>> = {
+    ensureChannel: t => t.ensureChannel("work"),
+    post: t => t.post({ channel: "work", text: "x", id: "p1" }),
+    edit: t => t.edit!(id, "x"),
+    createSchema: t => t.createSchema!({ name: "s", version: 1, schema: {} }),
+    createTask: t => t.createTask({ channel: "work", text: "x", id: "t1" }),
+    createBatch: t => t.createBatch({ channel: "work", tasks: [{ text: "x" }], id: "b1" }),
+    claim: t => t.claim(id, 60),
+    renew: t => t.renew(id, grant, 60),
+    complete: t => t.complete(id, grant, "done"),
+    fail: t => t.fail(id, grant, "no"),
+    release: t => t.release(id, grant),
+    block: t => t.block(id, grant, "wait", "needs_input"),
+    unblock: t => t.unblock(id),
+    labels: t => t.labels(id, { set: { a: "b" } }),
+  };
+  for (const [operation, write] of Object.entries(writes)) {
+    for (const t of [transport, transport.as("builder"), transport.as(null)]) {
+      const error = await write(t).then(() => undefined, caught => caught);
+      expect(error).toBeInstanceOf(VercelBoardReadOnlyError);
+      expect(error).toMatchObject({ status: 403, code: "connection_read_only", operation });
+    }
+  }
+  expect(h.board.requests.length).toBe(before);
+  expect(writesOf(h.board)).toEqual([]);
+  expect(h.board.task(id)).toMatchObject({ state: "ready", claim: null });
+  expect((await h.service.status("c1"))[0]!).toMatchObject({ state: "following", custody: { held: 0 }, outbox: { pending: 0, failed: 0 } });
+});
+
+test("a read-only connection stays read-only after a restart from its saved config", async () => {
+  const h = serviceHarness();
+  await h.connect({ readOnly: true });
+  await h.service.stop();
+  await h.service.start();
+  const id = h.board.createTask({ channel: "work", text: "after restart" });
+  await h.service.pump("c1");
+  expect((await h.service.status("c1"))[0]).toMatchObject({ readOnly: true });
+  await expect(h.service.claim({ connectionId: "c1", taskId: id, agentId: "agent-1", actorId: "operator" })).rejects.toMatchObject({ code: "connection_read_only" });
+  await expect(h.service.transportFor("c1")!.claim(id, 60)).rejects.toBeInstanceOf(VercelBoardReadOnlyError);
+  expect(writesOf(h.board)).toEqual([]);
+});
+
+test("the read-only transport passes reads through and lists every write the transport has", async () => {
+  const reads: string[] = [];
+  const inner = new Proxy({} as VercelBoardTransport, {
+    get: (_target, name) => name === "as" ? () => inner : async () => { reads.push(String(name)); return name === "schemas" ? [] : { ok: true }; },
+  });
+  const t = new VercelBoardReadOnlyTransport(inner, "c1");
+  await t.me(); await t.events({}); await t.tasks({ channel: "work" }); await t.channelMessages({ channel: "work" }); await t.message("1");
+  await t.postById("1"); await t.batch("1"); await t.boards(); await t.channels({ board: "b" }); await t.boardMessages({ board: "b", channel: "work" }); await t.schemas();
+  expect(reads).toEqual(["me", "events", "tasks", "channelMessages", "message", "postById", "batch", "boards", "channels", "boardMessages", "schemas"]);
+  for (const operation of VERCEL_BOARD_WRITE_OPERATIONS) {
+    expect(typeof (t as unknown as Record<string, unknown>)[operation]).toBe("function");
+  }
+});
+
+test("a read-only outbox queues nothing", async () => {
+  const h = harness();
+  const outbox = new VercelBoardOutbox({ connection: { id: "c1", readOnly: true }, transport: h.transport, store: h.store });
+  await expect(outbox.post({ scoutId: "s1", lane: "thread:1", request: { channel: "work", text: "x" } })).rejects.toMatchObject({ code: "connection_read_only" });
+  expect(h.store.outboxCounts("c1")).toMatchObject({ pending: 0, failed: 0 });
+  expect(writesOf(h.board)).toEqual([]);
+});
+
+test("a connection's loops and sleeps hold only their pending timers, not one per pass", async () => {
+  const h = serviceHarness();
+  await h.connect();
+  type Internals = {
+    live: Map<string, { timers: Iterable<unknown>; abort: AbortController }>;
+    every(live: unknown, ms: number, work: () => Promise<void>): void;
+    sleep(live: unknown, ms: number): Promise<void>;
+  };
+  const internals = h.service as unknown as Internals;
+  const live = internals.live.get("c1")!;
+  const pending = () => [...live.timers].length;
+  const before = pending();
+  let passes = 0;
+  internals.every(live, 0, async () => { passes += 1; });
+  for (let i = 0; i < 20; i += 1) await internals.sleep(live, 1);
+  // The broker held 2,909 live Timeouts after 21 minutes: every pass of every loop kept its spent timer here.
+  expect(passes).toBeGreaterThan(5);
+  expect(pending()).toBeLessThanOrEqual(before + 1);
+  const listeners: string[] = [];
+  const signal = live.abort.signal;
+  const add = signal.addEventListener.bind(signal);
+  const remove = signal.removeEventListener.bind(signal);
+  signal.addEventListener = ((type: string, ...rest: never[]) => { listeners.push(type); return add(type, ...rest); }) as typeof signal.addEventListener;
+  signal.removeEventListener = ((type: string, ...rest: never[]) => { listeners.splice(listeners.indexOf(type), 1); return remove(type, ...rest); }) as typeof signal.removeEventListener;
+  for (let i = 0; i < 10; i += 1) await internals.sleep(live, 1);
+  expect(listeners).toEqual([]);
 });

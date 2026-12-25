@@ -101,6 +101,7 @@ import {
 } from "./sqlite-adapter.js";
 import {
   configureControlPlaneDatabase,
+  INVOCATION_DISPATCH_JOBS_SQLITE_SCHEMA,
   migrateControlPlaneDatabaseSchema,
 } from "./control-plane-migrations.js";
 import { Conversations, type ConversationsApi } from "./conversations/api.js";
@@ -1632,6 +1633,17 @@ export function spineWorkRecord(db: ControlPlaneSqliteDatabase, id: string) {
   return work ? decodeWorkRead(work).record : undefined;
 }
 
+const DISPATCH_JOB_TERMINAL = "status IN ('completed', 'failed', 'cancelled', 'abandoned')";
+/** Aged terminal dispatch jobs, oldest first, on idx_invocation_dispatch_jobs_terminal. */
+/** Live dispatch jobs, oldest first, on the partial idx_invocation_dispatch_jobs_recoverable. */
+export const RECOVERABLE_DISPATCH_JOBS_SQL = `SELECT payload_json FROM invocation_dispatch_jobs
+  WHERE status NOT IN ('completed', 'failed', 'cancelled', 'abandoned')
+  ORDER BY updated_at ASC, id ASC LIMIT ?1`;
+export const PRUNE_DISPATCH_JOBS_SCAN_SQL = `SELECT id, updated_at, payload_json FROM invocation_dispatch_jobs
+  WHERE ${DISPATCH_JOB_TERMINAL} AND updated_at < ?1 ORDER BY updated_at, id LIMIT ?2`;
+export const PRUNE_DISPATCH_JOBS_RESUME_SQL = `SELECT id, updated_at, payload_json FROM invocation_dispatch_jobs
+  WHERE ${DISPATCH_JOB_TERMINAL} AND updated_at < ?1 AND updated_at >= ?2 AND (updated_at, id) > (?2, ?3)
+  ORDER BY updated_at, id LIMIT ?4`;
 export const SPINE_WORK_COUNT = "SELECT work_count AS n FROM store_meta WHERE singleton = 1";
 // Separate seeks: a single OR can make SQLite walk an entire partial index.
 export const OPEN_WORK_REFERENCE = ["createdById", "ownerId", "nextMoveOwnerId", "requestedById", "waitingOn.targetId"]
@@ -1665,6 +1677,7 @@ export class SQLiteControlPlaneStore {
   private closed = false;
   private lastQuotaHistoryPruneAt = 0;
   private threadRetentionCursor: ThreadRetentionCursor | null = null;
+  private dispatchJobRetentionCursor: { updatedAt: number; id: string } | null = null;
 
   private workReader?: SpineReaderPool;
 
@@ -1694,15 +1707,8 @@ export class SQLiteControlPlaneStore {
     if (options?.auxOnly) {
       this.db.exec("PRAGMA foreign_keys = OFF;");
     }
-    this.db.exec(
-      `CREATE TABLE IF NOT EXISTS invocation_dispatch_jobs (
-        id TEXT PRIMARY KEY,
-        invocation_id TEXT NOT NULL,
-        status TEXT NOT NULL,
-        updated_at INTEGER NOT NULL,
-        payload_json TEXT NOT NULL
-      );`,
-    );
+    // Also a managed migration; kept here so an aux-only store gets the indexes too.
+    this.db.exec(INVOCATION_DISPATCH_JOBS_SQLITE_SCHEMA);
     this.readDb = openControlPlaneSqliteDatabase(dbPath, { readonly: true });
     this.readDb.exec("PRAGMA busy_timeout = 5000;");
     this.readDb.exec("PRAGMA query_only = ON;");
@@ -4767,10 +4773,7 @@ export class SQLiteControlPlaneStore {
     const limit = Math.max(1, Math.min(5_000, Math.floor(options.limit ?? 500)));
     const rows = queryAll<{ payload_json: string }, [number]>(
       this.readDb,
-      `SELECT payload_json FROM invocation_dispatch_jobs
-       WHERE status NOT IN ('completed', 'failed', 'cancelled', 'abandoned')
-       ORDER BY updated_at ASC, id ASC
-       LIMIT ?1`,
+      RECOVERABLE_DISPATCH_JOBS_SQL,
       limit,
     );
     const out: BrokerInvocationDispatchJob[] = [];
@@ -4779,6 +4782,41 @@ export class SQLiteControlPlaneStore {
       if (parsed) out.push(parsed);
     }
     return out;
+  }
+
+  /**
+   * Deletes up to `maxRows` terminal dispatch jobs last updated before
+   * `cutoff`, walking idx_invocation_dispatch_jobs_terminal from where the
+   * previous call stopped. A completed job can still own a parked or deferred
+   * flight (BrokerDispatchRecoveryService), so `keep` names the jobs that must
+   * stay; they are passed over once per cycle, and the cursor resets when a
+   * walk reaches the cutoff. Two statements a batch: one page, one delete.
+   */
+  pruneTerminalInvocationDispatchJobs(options: {
+    cutoff: number;
+    maxRows?: number;
+    keep: (job: BrokerInvocationDispatchJob) => boolean;
+  }): number {
+    if (this.closed || !Number.isFinite(options.cutoff) || options.cutoff <= 0) return 0;
+    const maxRows = Math.max(1, Math.min(5_000, Math.floor(options.maxRows ?? 500)));
+    type Row = { id: string; updated_at: number; payload_json: string };
+    const cursor = this.dispatchJobRetentionCursor;
+    const rows = cursor
+      ? this.db.query<Row>(PRUNE_DISPATCH_JOBS_RESUME_SQL).all(options.cutoff, cursor.updatedAt, cursor.id, maxRows)
+      : this.db.query<Row>(PRUNE_DISPATCH_JOBS_SCAN_SQL).all(options.cutoff, maxRows);
+    const last = rows.at(-1);
+    this.dispatchJobRetentionCursor = rows.length < maxRows || !last ? null : { updatedAt: last.updated_at, id: last.id };
+    const doomed = rows.filter((row) => {
+      const job = parseJson<BrokerInvocationDispatchJob | undefined>(row.payload_json, undefined);
+      return !job || !options.keep(job);
+    }).map((row) => row.id);
+    if (doomed.length === 0) return 0;
+    const result = this.db.query(
+      `DELETE FROM invocation_dispatch_jobs
+       WHERE id IN (SELECT value FROM json_each(?1))
+         AND status IN ('completed', 'failed', 'cancelled', 'abandoned')`,
+    ).run(JSON.stringify(doomed)) as { changes?: number };
+    return Number(result.changes ?? 0);
   }
 
   listDurableActions(): DurableAction[] {

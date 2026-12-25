@@ -493,6 +493,30 @@ type BuiltWhereClause = {
   params: SQLiteBinding[];
 };
 
+/**
+ * Every name `--project <name>` matches a root by: the root itself, and each
+ * tail after one of its slashes, so `scout`, `openscout/scout` and the full
+ * path all name `/Users/me/dev/openscout/scout`. This is the old
+ * `project_root = ? OR project_root LIKE '%/' || ?` match, made exact.
+ */
+export function projectRootSuffixes(projectRoot: string): string[] {
+  const suffixes = new Set<string>([projectRoot]);
+  for (let at = projectRoot.indexOf("/"); at !== -1; at = projectRoot.indexOf("/", at + 1)) {
+    const tail = projectRoot.slice(at + 1);
+    if (tail) suffixes.add(tail);
+  }
+  return [...suffixes];
+}
+
+export const TOOL_USE_PROJECT_SQL = {
+  /** The roots one `--project` name matches, by primary key. */
+  resolve: "SELECT project_root FROM tool_call_project_suffixes WHERE suffix = ?1 LIMIT 10000",
+  record: "INSERT OR IGNORE INTO tool_call_project_suffixes (suffix, project_root) VALUES (?1, ?2)",
+  /** A readonly index from an older build has no suffix table: match on the column, case-sensitively. */
+  legacyResolve: `SELECT DISTINCT project_root FROM tool_calls
+    WHERE project_root IS NOT NULL AND (project_root = ?1 OR substr(project_root, -length(?2)) = ?2) LIMIT 10000`,
+} as const;
+
 function buildBaseWhereClause(filters: {
   sinceMs: number;
   untilMs: number;
@@ -501,7 +525,8 @@ function buildBaseWhereClause(filters: {
   mcpServer: string | null;
   commandBin: string | null;
   sessionId: string | null;
-  project: string | null;
+  /** The project roots `project` names, from `tool_call_project_suffixes`; null when no project filter. */
+  projectRoots: readonly string[] | null;
 }): BuiltWhereClause {
   const clauses: string[] = [];
   const params: SQLiteBinding[] = [];
@@ -537,10 +562,11 @@ function buildBaseWhereClause(filters: {
   clauses.push("ts >= ? AND ts <= ?");
   params.push(filters.sinceMs, filters.untilMs);
 
-  if (filters.project) {
-    const cleanProject = filters.project.replace(/[%_\\]/gu, "\\$&");
-    clauses.push("(project_root = ? OR project_root LIKE ? ESCAPE '\\')");
-    params.push(filters.project, `%/${cleanProject}`);
+  // Exact, case-sensitive roots, resolved by primary key first: a suffix
+  // LIKE cannot use an index and folds ASCII case.
+  if (filters.projectRoots) {
+    clauses.push("project_root IN (SELECT value FROM json_each(?))");
+    params.push(JSON.stringify(filters.projectRoots));
   }
 
   return {
@@ -625,7 +651,44 @@ export class SQLiteToolUseIndex {
         ON tool_calls (command_bin, ts DESC, session_id);
       CREATE INDEX IF NOT EXISTS idx_tool_calls_raw_ref_path
         ON tool_calls (raw_ref_path);
+      CREATE INDEX IF NOT EXISTS idx_tool_calls_project_root_ts
+        ON tool_calls (project_root, ts DESC, session_id, tool_name, harness);
+
+      CREATE TABLE IF NOT EXISTS tool_call_project_suffixes (
+        suffix TEXT NOT NULL,
+        project_root TEXT NOT NULL,
+        PRIMARY KEY (suffix, project_root)
+      ) WITHOUT ROWID;
     `);
+    // An index written before the suffix table: one walk of the distinct roots.
+    if (!this.db.query("SELECT 1 FROM tool_call_project_suffixes LIMIT 1").get()) {
+      const roots = this.db.query(
+        "SELECT DISTINCT project_root FROM tool_calls WHERE project_root IS NOT NULL",
+      ).all() as Array<{ project_root: string }>;
+      this.recordProjectRoots(roots.map((row) => row.project_root));
+    }
+  }
+
+  private recordProjectRoots(projectRoots: Iterable<string | null>): void {
+    const record = this.db.query(TOOL_USE_PROJECT_SQL.record);
+    this.db.transaction(() => {
+      for (const root of new Set(projectRoots)) {
+        if (!root) continue;
+        for (const suffix of projectRootSuffixes(root)) record.run(suffix, root);
+      }
+    })();
+  }
+
+  /** The exact roots `project` names; null when there is no project filter. */
+  private resolveProjectRoots(project: string | null): string[] | null {
+    if (!project) return null;
+    const hasSuffixTable = Boolean(this.db.query(
+      "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'tool_call_project_suffixes'",
+    ).get());
+    const rows = hasSuffixTable
+      ? this.db.query(TOOL_USE_PROJECT_SQL.resolve).all(project)
+      : this.db.query(TOOL_USE_PROJECT_SQL.legacyResolve).all(project, `/${project}`);
+    return (rows as Array<{ project_root: string }>).map((row) => row.project_root);
   }
 
   close(): void {
@@ -679,6 +742,9 @@ export class SQLiteToolUseIndex {
         last_model = excluded.last_model
     `);
 
+    // Roots whose suffixes are already recorded in this sync, so each is written once.
+    const recordedRoots = new Set<string>();
+    const recordRootStmt = this.db.query(TOOL_USE_PROJECT_SQL.record);
     const applyFileTransaction = this.db.transaction((
       mode: "replace" | "append",
       file: DiscoveredToolUseFile,
@@ -691,6 +757,14 @@ export class SQLiteToolUseIndex {
     ) => {
       if (mode === "replace") {
         deleteFileCallsStmt.run(file.path);
+      }
+      const newRoots = new Set<string>();
+      for (const call of calls) {
+        if (call.projectRoot && !recordedRoots.has(call.projectRoot)) newRoots.add(call.projectRoot);
+      }
+      for (const root of newRoots) {
+        recordedRoots.add(root);
+        for (const suffix of projectRootSuffixes(root)) recordRootStmt.run(suffix, root);
       }
       for (const call of calls) {
         insertCallStmt.run(
@@ -980,6 +1054,7 @@ export class SQLiteToolUseIndex {
       commandBin: parsedInput.commandBin ? parsedInput.commandBin.toLowerCase() : null,
       sessionId: parsedInput.sessionId ?? null,
       project: parsedInput.project ?? null,
+      projectRoots: this.resolveProjectRoots(parsedInput.project ?? null),
     };
 
     const where = buildBaseWhereClause(filters);
@@ -1192,8 +1267,23 @@ export class SQLiteToolUseIndex {
     mcpServer: string;
     commandBin: string;
     sessionId: string;
+    /** A `--project` name; defaults to "repo". */
+    project?: string;
   }): ToolUseExplainPlanEntry[] {
+    const project = sample.project ?? "repo";
+    const projectRoots = JSON.stringify(this.resolveProjectRoots(project) ?? []);
     const queries: Array<{ name: string; sql: string; params: SQLiteBinding[] }> = [
+      {
+        name: "resolve_project_suffix",
+        sql: TOOL_USE_PROJECT_SQL.resolve,
+        params: [project],
+      },
+      {
+        name: "filter_project_window_totals",
+        sql: `SELECT COUNT(*), COUNT(DISTINCT session_id), COUNT(DISTINCT tool_name), COUNT(DISTINCT harness) FROM tool_calls
+          WHERE ts >= ? AND ts <= ? AND project_root IN (SELECT value FROM json_each(?))`,
+        params: [sample.sinceMs, sample.untilMs, projectRoots],
+      },
       {
         name: "window_recent_calls",
         sql: "SELECT * FROM tool_calls WHERE ts >= ? AND ts <= ? ORDER BY ts DESC LIMIT 50",
