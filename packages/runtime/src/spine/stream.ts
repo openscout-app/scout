@@ -3,8 +3,10 @@ import type { SpineHeadListener } from "./writer.js";
 import {
   SpineError,
   type SpineChangeEntry,
+  type SpineCollection,
   type SpineHead,
 } from "./types.js";
+import { sseChangeText } from "./wire-change.js";
 
 const DEFAULT_BATCH_LIMIT = 100;
 const DEFAULT_HEARTBEAT_MS = 15_000;
@@ -60,7 +62,7 @@ export function parseStreamCursor(raw: string): ParsedStreamCursor {
 }
 
 export function formatSseChangeFrame(storeEpoch: number, entry: SpineChangeEntry): string {
-  return `id: ${storeEpoch}:${entry.seq}\nevent: change\ndata: ${JSON.stringify(entry)}\n\n`;
+  return sseChangeText(storeEpoch, entry.seq, JSON.stringify(entry));
 }
 
 /**
@@ -72,7 +74,10 @@ export function formatSseCursorFrame(storeEpoch: number, seq: number): string {
   return `id: ${storeEpoch}:${seq}\nevent: cursor\ndata: ${JSON.stringify({ seq })}\n\n`;
 }
 
-/** Keeps, rewrites or drops one change entry. Return null to drop it. */
+/**
+ * Keeps, rewrites or drops one change entry. Return null to drop it. Streams
+ * share the entry: return it as it is or return a new one, never change it.
+ */
 export type SpineChangeFilter = (entry: SpineChangeEntry) => SpineChangeEntry | null;
 
 export type SpineChangeStreamOptions = {
@@ -93,6 +98,8 @@ export type SpineChangeStreamOptions = {
    * was dropped.
    */
   filter?: SpineChangeFilter;
+  /** Send only these collections. Works like `filter`, without parsing any entry. */
+  collections?: readonly SpineCollection[];
   resyncRequired?: () => boolean;
 };
 
@@ -122,10 +129,12 @@ export function openSpineChangeStream(options: SpineChangeStreamOptions): SpineC
     signal,
     onShed,
     filter,
+    collections,
   } = options;
+  const selective = Boolean(filter || collections);
 
   // Validate cursor/epoch synchronously BEFORE opening the stream so 409 / 410 return HTTP errors.
-  const initial = reader.changes({
+  const initial = reader.changesWire({
     after: options.after,
     limit: batchLimit,
     storeEpoch,
@@ -134,7 +143,7 @@ export function openSpineChangeStream(options: SpineChangeStreamOptions): SpineC
 
   const encoder = new TextEncoder();
   let cursor = options.after;
-  let pendingChanges: SpineChangeEntry[] = initial.changes;
+  let pendingChanges = initial.changes;
   let pendingIndex = 0;
   let pendingLastSeq = initial.lastSeq;
   let pendingHasMore = initial.hasMore;
@@ -213,7 +222,7 @@ export function openSpineChangeStream(options: SpineChangeStreamOptions): SpineC
   };
 
   const fetchNextBatch = () => {
-    const batch = reader.changes({
+    const batch = reader.changesWire({
       after: cursor,
       limit: batchLimit,
       storeEpoch: initial.head.storeEpoch,
@@ -270,21 +279,25 @@ export function openSpineChangeStream(options: SpineChangeStreamOptions): SpineC
               return;
             }
             if (pendingIndex < pendingChanges.length) {
-              const entry = pendingChanges[pendingIndex++]!;
+              const change = pendingChanges[pendingIndex++]!;
               if (pendingIndex === pendingChanges.length) {
                 cursor = pendingLastSeq;
               }
-              const out = filter ? filter(entry) : entry;
-              if (!out) continue;
-              sentSeq = Math.max(sentSeq, out.seq);
-              controller.enqueue(encoder.encode(formatSseChangeFrame(pendingEpoch, out)));
+              if (collections && !collections.includes(change.coll)) continue;
+              const out = filter ? filter(change.entry) : null;
+              if (filter && !out) continue;
+              sentSeq = Math.max(sentSeq, change.seq);
+              // Only a rewritten entry needs its own frame.
+              controller.enqueue(!out || out === change.entry
+                ? change.frame
+                : encoder.encode(formatSseChangeFrame(pendingEpoch, out)));
               return;
             }
 
             // Current batch is drained; finalize cursor advancement.
             cursor = pendingLastSeq;
 
-            if (filter && cursor > sentSeq) {
+            if (selective && cursor > sentSeq) {
               sentSeq = cursor;
               controller.enqueue(encoder.encode(formatSseCursorFrame(pendingEpoch, cursor)));
               return;

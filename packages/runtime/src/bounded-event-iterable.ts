@@ -1,3 +1,5 @@
+import { sharedJsonBytes } from "./sse-wire.js";
+
 /** A slow subscriber must resnapshot instead of retaining unbounded history. */
 export class StreamResyncRequired extends Error {
   readonly code = "resync_required";
@@ -49,7 +51,7 @@ export function boundedEventIterable<T>(options: {
       };
       unsubscribe = options.subscribe(event => {
         if (done || (options.accepts && !options.accepts(event))) return;
-        const size = Buffer.byteLength(JSON.stringify(event));
+        const size = sharedJsonBytes(event);
         if (queue.length >= maxCount || bytes + size > maxBytes
           || (queue[0] && Date.now() - queue[0].at >= maxAgeMs)) { overflow(); return; }
         queue.push({ event, bytes: size, at: Date.now() });

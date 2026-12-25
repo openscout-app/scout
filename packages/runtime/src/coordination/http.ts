@@ -5,6 +5,7 @@ import {
 } from "@openscout/protocol";
 import type { RuntimeHttpRequestLike, RuntimeHttpResponseLike } from "../portable-types.js";
 import { workMigrationPhase } from "../sqlite-store.js";
+import { writeSsePayload } from "../sse-wire.js";
 import { transportPrincipal } from "../transport-principal.js";
 import {
   chatSurface, digest, inboxSurface, rowBase, versioned, workSurface,
@@ -29,6 +30,17 @@ type Stored = { key: string; snapshot: Snapshot; surface: Surface; list: boolean
 const DEFAULT_LIMIT = 40;
 type PageToken = { id: string; offset: number; head: string; expires: number };
 type Frame = { event: "invalidate" | "origin_reset" | "cursor"; data: object; checkpoint: Checkpoint };
+/** An encoded frame and the cursor it leaves its streams at. */
+type Sent = { text: string; token: string; checkpoint: Checkpoint };
+/**
+ * One pass over the open streams. It reads the head once. Streams with equal
+ * resume tokens have the same scope, view and cursor, so they share a frame.
+ */
+type Pulse = { head: () => CoordinationHead; frames: Map<string, Sent | null> };
+type Beat = (pulse: Pulse) => void;
+const PULSE_MS = 500;
+/** A pass that runs longer than this yields to other work, then goes on with a fresh head. */
+const PULSE_SLICE_MS = 8;
 
 class ReadError extends Error {
   constructor(readonly status: number, code: string) { super(code); }
@@ -48,8 +60,11 @@ function query(path: string, params: URLSearchParams) {
 }
 
 function reply(res: RuntimeHttpResponseLike, status: number, body: unknown) {
+  replyText(res, status, JSON.stringify(body));
+}
+function replyText(res: RuntimeHttpResponseLike, status: number, text: string) {
   res.writeHead(status, { "Content-Type": "application/json", "Cache-Control": "no-store" });
-  res.end(JSON.stringify(body));
+  res.end(text);
 }
 
 /** A bounded invalidation journal only. The original tables still own all records. */
@@ -82,6 +97,9 @@ export class CoordinationReads {
   private surfacesAt = "";
   /** The newest stored view per reader, filter and head: repeat reads slice it. */
   private readonly hot = new Map<string, string>();
+  private readonly beats = new Set<Beat>();
+  private timer: ReturnType<typeof setInterval> | undefined;
+  private pulsing = false;
 
   constructor(private readonly input: Inputs, private readonly now = Date.now) {
     installJournal(input);
@@ -209,7 +227,8 @@ export class CoordinationReads {
     }
   }
 
-  private page(path: string, params: Record<string, string>, principal: string, checkpoint: Checkpoint) {
+  /** The page's JSON. Sizing it takes the whole text, so that text is also the response. */
+  private page(path: string, params: Record<string, string>, principal: string, checkpoint: Checkpoint): string {
     const { before, limit, ...filters } = params;
     const key = digest([principal, path, filters]);
     const now = this.now();
@@ -257,8 +276,8 @@ export class CoordinationReads {
         if (!("item" in r)) return r;
         return list ? r.item : { ...r, edges: r.edges.map(e => ({ ...e, boundary: !visible.has(e.target) })) };
       });
-      const result = { ...snapshot, items, next };
-      if (Buffer.byteLength(JSON.stringify(result)) <= MAX_PAGE) return result;
+      const text = JSON.stringify({ ...snapshot, items, next });
+      if (Buffer.byteLength(text) <= MAX_PAGE) return text;
       if (end <= offset + 1) throw new ReadError(413, "item_too_large");
       end = offset + Math.floor((end - offset) / 2);
     }
@@ -317,19 +336,18 @@ export class CoordinationReads {
         const start = token ? this.open<Checkpoint>("resume", token) : undefined;
         if (start && start.scope !== scope) throw new ReadError(409, "scope_mismatch");
         if (start) this.validate(start.head, head);
-        return this.stream(res, start, checkpoint, restricted);
+        return this.stream(res, start && { token: token!, checkpoint: start }, checkpoint, restricted);
       }
       const point = params.before ? { head, scope } : checkpoint(head);
-      reply(res, 200, path === "head" ? { head, resume: this.seal("resume", point) }
-        : this.page(path, params, digest(principal), point));
+      if (path === "head") reply(res, 200, { head, resume: this.seal("resume", point) });
+      else replyText(res, 200, this.page(path, params, digest(principal), point));
     } catch (error) {
       if (error instanceof ReadError) return reply(res, error.status, { error: error.message, detail: "Reload from coordination head." });
       return reply(res, 503, { error: "coordination_unavailable" });
     }
   }
 
-  private advance(previous: Checkpoint, checkpoint: (head: CoordinationHead) => Checkpoint): Frame | undefined {
-    const head = this.head();
+  private advance(previous: Checkpoint, head: CoordinationHead, checkpoint: (head: CoordinationHead) => Checkpoint): Frame | undefined {
     const old = previous.head;
     const window = this.validate(old, head);
     // Drain resets independently. Do not consume unrelated changes in this ID.
@@ -362,33 +380,62 @@ export class CoordinationReads {
     return { event: "invalidate", data: { topics: ["inbox","chats","work"], refs: [], head }, checkpoint: next };
   }
 
-  private stream(res: RuntimeHttpResponseLike, start: Checkpoint | undefined, checkpoint: (h: CoordinationHead) => Checkpoint, restricted: () => boolean) {
+  /** Serve these streams from as few head reads as possible, yielding between them when the pass runs long. */
+  private pulse(beats: Beat[]) {
+    const yieldAt = performance.now() + PULSE_SLICE_MS;
+    let head: CoordinationHead | undefined;
+    const pulse: Pulse = { head: () => head ??= this.head(), frames: new Map() };
+    while (beats.length) {
+      beats.shift()!(pulse);
+      if (beats.length && performance.now() >= yieldAt) return void setImmediate(() => this.pulse(beats));
+    }
+    this.pulsing = false;
+  }
+
+  private stream(res: RuntimeHttpResponseLike, start: { token: string; checkpoint: Checkpoint } | undefined, checkpoint: (h: CoordinationHead) => Checkpoint, restricted: () => boolean) {
     res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-store", "X-Accel-Buffering": "no" });
     const reset = (reason: string) => res.end("event: reset\ndata: " + JSON.stringify({ reason }) + "\n\n");
     if (!start) return reset("bootstrap");
     let cursor = start;
     let heartbeat = this.now() + 15_000;
-    let timer: ReturnType<typeof setInterval>;
-    const stop = () => clearInterval(timer);
-    const tick = () => {
+    const stop = () => {
+      this.beats.delete(beat);
+      if (this.beats.size) return;
+      clearInterval(this.timer);
+      this.timer = undefined;
+    };
+    const beat: Beat = pulse => {
+      if (!this.beats.has(beat)) return;
       if (res.destroyed || res.writableEnded) return stop();
       try {
         if (restricted()) throw new ReadError(403, "access_revoked");
-        const frame = this.advance(cursor, checkpoint);
-        if (!frame && this.now() < heartbeat) return;
-        const data = frame ? `id: ${this.seal("resume", frame.checkpoint)}\nevent: ${frame.event}\ndata: ${JSON.stringify(frame.data)}\n\n` : ": heartbeat\n\n";
-        if (res.write(data) === false) { stop(); res.end(); return; }
-        if (frame) cursor = frame.checkpoint;
+        let sent = pulse.frames.get(cursor.token);
+        if (sent === undefined) {
+          const frame = this.advance(cursor.checkpoint, pulse.head(), checkpoint);
+          const token = frame && this.seal("resume", frame.checkpoint);
+          sent = frame && token ? { token, checkpoint: frame.checkpoint,
+            text: `id: ${token}\nevent: ${frame.event}\ndata: ${JSON.stringify(frame.data)}\n\n` } : null;
+          pulse.frames.set(cursor.token, sent);
+        }
+        if (!sent && this.now() < heartbeat) return;
+        if (!writeSsePayload(res, sent?.text ?? ": heartbeat\n\n")) return stop();
+        if (sent) cursor = sent;
         heartbeat = this.now() + 15_000;
       } catch (error) {
         stop();
-        reset(error instanceof ReadError ? error.message : "unavailable");
+        // One broken response must not end the pass for the others.
+        try { reset(error instanceof ReadError ? error.message : "unavailable"); } catch { res.destroy?.(); }
       }
     };
-    timer = setInterval(tick, 500);
+    this.beats.add(beat);
+    this.timer ??= setInterval(() => {
+      if (this.pulsing) return;
+      this.pulsing = true;
+      this.pulse([...this.beats]);
+    }, PULSE_MS);
     res.on("close", stop);
     res.on("error", stop);
     res.write(": connected\n\n");
-    tick();
+    beat({ head: () => this.head(), frames: new Map() });
   }
 }

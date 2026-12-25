@@ -11,6 +11,7 @@ import type {
   ThreadWatchRenewRequest,
   ThreadWatchRenewResponse,
 } from "@openscout/protocol";
+import { encodeSseFrame } from "./sse-wire.js";
 
 export type ThreadEventProjectionStore = {
   oldestThreadSeq(conversationId: string): Promise<number>;
@@ -35,7 +36,7 @@ type LiveWatch = {
   acceptedAfterSeq: number;
   leaseExpiresAt: number;
   mode: "summary" | "shared";
-  clients: Set<RuntimeHttpResponseLike>;
+  clients: Set<WatchClient>;
 };
 
 export class ThreadWatchProtocolError extends Error {
@@ -51,8 +52,70 @@ function watchKey(conversationId: string, watcherNodeId: string, watcherId: stri
   return `${conversationId}:${watcherNodeId}:${watcherId}`;
 }
 
-function writeSse(response: RuntimeHttpResponseLike, eventName: string, payload: unknown): void {
-  response.write(`event: ${eventName}\ndata: ${JSON.stringify(payload)}\n\n`);
+/** Live bytes one watcher may leave unread, and how long it may take to read what it has. */
+const MAX_UNREAD_LIVE_BYTES = 4 * 1024 * 1024;
+const WATCH_DRAIN_TIMEOUT_MS = 30_000;
+
+/**
+ * One open watch stream. A watcher has no reconnect of its own, so a short
+ * burst past the socket's high-water mark must not cut it off. It is dropped
+ * when the unread live bytes pass the limit, or when it reads nothing in time.
+ * Neither ever holds up `publish()` or another watcher.
+ */
+class WatchClient {
+  private unread = 0;
+  private closed = false;
+  private deadline: ReturnType<typeof setTimeout> | undefined;
+
+  constructor(
+    private readonly response: RuntimeHttpResponseLike,
+    private readonly release: (client: WatchClient) => void,
+    private readonly limits: { maxUnreadBytes: number; drainTimeoutMs: number },
+  ) {
+    response.on("drain", () => this.settle());
+    response.on("close", () => this.gone());
+    response.on("error", () => this.gone());
+  }
+
+  /** The replay is bounded by its row limit, so only live frames count against the byte limit. */
+  write(frame: Uint8Array, live = true): void {
+    if (this.closed) return;
+    if (this.response.destroyed || this.response.writableEnded) return this.gone();
+    try {
+      if (this.response.write(frame) !== false) return;
+    } catch {
+      return this.drop();
+    }
+    this.deadline ??= setTimeout(() => this.drop(), this.limits.drainTimeoutMs);
+    this.deadline.unref?.();
+    if (live && (this.unread += frame.byteLength) > this.limits.maxUnreadBytes) this.drop();
+  }
+
+  /** End the stream. What the socket already holds still has until the deadline to go out. */
+  end(): void {
+    if (this.closed) return;
+    this.closed = true;
+    this.release(this);
+    try { this.response.end(); } catch { this.response.destroy?.(); }
+  }
+
+  private drop(): void {
+    this.gone();
+    if (this.response.destroy) this.response.destroy(); else this.response.end();
+  }
+
+  private gone(): void {
+    this.settle();
+    if (this.closed) return;
+    this.closed = true;
+    this.release(this);
+  }
+
+  private settle(): void {
+    clearTimeout(this.deadline);
+    this.deadline = undefined;
+    this.unread = 0;
+  }
 }
 
 export class ThreadEventPlane {
@@ -68,6 +131,8 @@ export class ThreadEventPlane {
       defaultLeaseMs?: number;
       maxLeaseMs?: number;
       maxReplayLimit?: number;
+      maxUnreadBytes?: number;
+      drainTimeoutMs?: number;
     },
   ) {}
 
@@ -176,31 +241,37 @@ export class ThreadEventPlane {
     response: RuntimeHttpResponseLike,
   ): Promise<void> {
     const watch = this.requireLiveWatch(watchId);
+    let connected = true;
+    const client = new WatchClient(response, (gone) => {
+      connected = false;
+      watch.clients.delete(gone);
+    }, {
+      maxUnreadBytes: this.options.maxUnreadBytes ?? MAX_UNREAD_LIVE_BYTES,
+      drainTimeoutMs: this.options.drainTimeoutMs ?? WATCH_DRAIN_TIMEOUT_MS,
+    });
     const backlog = await this.options.projection.listThreadEvents({
       conversationId: watch.conversationId,
       afterSeq: watch.acceptedAfterSeq,
       limit: this.options.maxReplayLimit ?? 2_000,
     });
+    // The watcher can leave during the read. Added now, it would never be removed.
+    if (!connected) return;
 
     response.writeHead(200, {
       "content-type": "text/event-stream",
       "cache-control": "no-cache, no-transform",
       connection: "keep-alive",
     });
-    writeSse(response, "hello", {
+    client.write(encodeSseFrame("hello", {
       watchId: watch.watchId,
       conversationId: watch.conversationId,
       leaseExpiresAt: watch.leaseExpiresAt,
-    });
+    }), false);
     for (const event of backlog) {
-      writeSse(response, "thread.event", event);
+      client.write(encodeSseFrame("thread.event", event), false);
     }
-
-    watch.clients.add(response);
-    request.on("close", () => {
-      watch.clients.delete(response);
-      response.end();
-    });
+    if (connected) watch.clients.add(client);
+    request.on("close", () => client.end());
   }
 
   publish(events: ThreadEventEnvelope[]): void {
@@ -210,6 +281,8 @@ export class ThreadEventPlane {
         continue;
       }
 
+      // Encoded for the first watcher and shared by the rest.
+      let frame: Uint8Array | undefined;
       for (const watchId of [...watchIds]) {
         const watch = this.watches.get(watchId);
         if (!watch) {
@@ -221,7 +294,7 @@ export class ThreadEventPlane {
           continue;
         }
         for (const client of watch.clients) {
-          writeSse(client, "thread.event", event);
+          client.write(frame ??= encodeSseFrame("thread.event", event));
         }
       }
     }
@@ -306,6 +379,5 @@ export class ThreadEventPlane {
     for (const client of watch.clients) {
       client.end();
     }
-    watch.clients.clear();
   }
 }

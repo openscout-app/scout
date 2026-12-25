@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
 import { EventEmitter } from "node:events";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -217,6 +217,54 @@ test("scoped replay advances filtered windows, invalidates on leaving scope and 
   expect(get("stream", reset.id).raw).toContain("event: invalidate");
   writer.db.exec("DELETE FROM peer_mirror_log");
   expect(get("stream", before.resume).status).toBe(410);
+});
+
+test("open streams share one timer, one head read and one frame per scope; a failing one leaves alone", async () => {
+  const { kernel, store, mirror, work } = setup();
+  let heads = 0;
+  const reads = new CoordinationReads({ reader: kernel.reader, mirror, db: store.writerDb,
+    peers: () => { heads++; return new Set(["peer"]); }, approvals: () => [], operator: "operator" });
+  const ask = (path: string) => {
+    const response = Object.assign(new EventEmitter(), {
+      raw: "", full: false, writableEnded: false, destroyed: false,
+      writeHead() {},
+      write(chunk: string) { response.raw += chunk; return !response.full; },
+      end(chunk?: string) { response.raw += chunk ?? ""; response.writableEnded = true; },
+    });
+    reads.handle({ transportContext: { transport: "loopback", operator: true }, headers: {} } as never,
+      response as never, new URL("/v1/coordination/" + path, "http://localhost"));
+    return response;
+  };
+  const resume = (scope: string) => JSON.parse(ask("head?" + scope).raw).resume;
+  const [all, scoped] = [resume(""), resume("missionId=m")];
+  const timers = spyOn(globalThis, "setInterval");
+  const streams = Array.from({ length: 10 }, () => ask("stream?after=" + all));
+  const other = ask("stream?missionId=m&after=" + scoped);
+  const broken = ask("stream?after=" + all), slow = ask("stream?after=" + all);
+  expect(timers).toHaveBeenCalledTimes(1);
+  timers.mockRestore();
+  broken.write = () => { throw new Error("EPIPE"); };
+  slow.full = true;
+
+  work("unrelated");
+  heads = 0;
+  for (let i = 0; i < 100 && ![...streams, other].every(stream => stream.raw.includes("event: ")); i++) await Bun.sleep(50);
+  // One head and the scoped view's three models. A slow pass may read the head again for its next slice.
+  expect(heads).toBeLessThan(streams.length);
+  const frame = streams[0]!.raw.slice(": connected\n\n".length);
+  expect(frame).toMatch(/^id: \S+\nevent: invalidate\ndata: \{"topics":\["inbox","chats","work"\],"refs":\[\],"head":\{.+\}\}\n\n$/);
+  for (const stream of streams) expect(stream.raw).toBe(": connected\n\n" + frame);
+  // The scoped view did not change, so it only learns the new cursor, under its own token.
+  expect(other.raw).toContain("event: cursor");
+  expect(other.raw.match(/^id: (.+)$/m)![1]).not.toBe(frame.match(/^id: (.+)$/m)![1]);
+  // The frame a full socket accepted is whole, and that stream is over.
+  expect(slow.raw).toBe(": connected\n\n" + frame);
+  expect([slow.writableEnded, broken.writableEnded]).toEqual([true, true]);
+
+  for (const stream of [...streams, other]) stream.emit("close");
+  heads = 0;
+  await Bun.sleep(600);
+  expect(heads).toBe(0);
 });
 
 test("mirror resets do not acknowledge a preceding change and public reads reload survivors", () => {

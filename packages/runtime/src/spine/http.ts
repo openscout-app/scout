@@ -1,4 +1,5 @@
 import type { RuntimeHttpRequestLike, RuntimeHttpResponseLike } from "../portable-types.js";
+import { waitForDrain } from "../sse-wire.js";
 import type { SpineReaderPool } from "./reader.js";
 import { openSpineChangeStream, parseStreamCursor } from "./stream.js";
 import {
@@ -8,6 +9,7 @@ import {
   type SpineCommand,
   type SpineHead,
 } from "./types.js";
+import { changesPageJson } from "./wire-change.js";
 import type { SpineHeadListener, SpineWriter } from "./writer.js";
 
 export const SPINE_MAX_COMMAND_BYTES = 16 * 1024 * 1024;
@@ -34,7 +36,11 @@ export function spineResponseHeaders(head: SpineHead): Record<string, string> {
 }
 
 function jsonResponse(status: number, body: unknown, head: SpineHead): Response {
-  return new Response(JSON.stringify(body), {
+  return jsonTextResponse(status, JSON.stringify(body), head);
+}
+
+function jsonTextResponse(status: number, text: string, head: SpineHead): Response {
+  return new Response(text, {
     status,
     headers: {
       "Content-Type": "application/json; charset=utf-8",
@@ -144,15 +150,10 @@ export function createSpineHttpHandler(deps: SpineHttpDeps): (request: Request) 
         const storeEpoch = parseOptionalInt(url.searchParams.get("storeEpoch"), "storeEpoch") ?? headerStore.storeEpoch;
         const storeId = url.searchParams.get("storeId") ?? headerStore.storeId;
 
-        const result = deps.reader.changes({ after, limit, maxBytes, storeEpoch, storeId,
+        const page = deps.reader.changesWire({ after, limit, maxBytes, storeEpoch, storeId,
           collections: allowV2 ? undefined : SPINE_V1_COLLECTIONS,
         });
-        return jsonResponse(200, {
-          changes: result.changes,
-          lastSeq: result.lastSeq,
-          hasMore: result.hasMore,
-          head: result.head,
-        }, result.head);
+        return jsonTextResponse(200, changesPageJson(page), page.head);
       }
 
       // 5. GET /v1/changes/stream
@@ -185,7 +186,7 @@ export function createSpineHttpHandler(deps: SpineHttpDeps): (request: Request) 
           storeEpoch,
           storeId,
           batchLimit,
-          filter: allowV2 ? undefined : entry => SPINE_V1_COLLECTIONS.some(c => c === entry.coll) ? entry : null,
+          collections: allowV2 ? undefined : SPINE_V1_COLLECTIONS,
           heartbeatMs: deps.heartbeatMs,
           maxPendingFrames: deps.maxPendingFrames,
           signal: request.signal,
@@ -401,33 +402,6 @@ function readNodeRequestBody(req: RuntimeHttpRequestLike, maxBytes: number): Pro
   });
 }
 
-function waitForNodeDrain(
-  res: RuntimeHttpResponseLike,
-  timeoutMs: number,
-): Promise<"drained" | "closed" | "timeout"> {
-  if (res.writableEnded || res.destroyed) return Promise.resolve("closed");
-  return new Promise((resolve) => {
-    let done = false;
-    let timer: ReturnType<typeof setTimeout> | null = null;
-    const finish = (result: "drained" | "closed" | "timeout") => {
-      if (done) return;
-      done = true;
-      if (timer) clearTimeout(timer);
-      res.off?.("drain", onDrain);
-      res.off?.("close", onClose);
-      res.off?.("error", onClose);
-      resolve(result);
-    };
-    const onDrain = () => finish("drained");
-    const onClose = () => finish("closed");
-    res.on("drain", onDrain);
-    res.on("close", onClose);
-    res.on("error", onClose);
-    timer = setTimeout(() => finish("timeout"), timeoutMs);
-    timer.unref?.();
-  });
-}
-
 /**
  * Thin Node IncomingMessage/ServerResponse mount adapter for Wave 2 broker HTTP/UDS integration.
  * Enforces bounded writable backpressure via drain waits and slow-consumer shedding.
@@ -515,7 +489,7 @@ export async function pipeWebResponseToNode(
       }
       const writableReady = res.write(value);
       if (writableReady === false) {
-        const outcome = await waitForNodeDrain(res, drainTimeoutMs);
+        const outcome = await waitForDrain(res, drainTimeoutMs);
         if (outcome === "timeout") {
           shed = true;
           options.onShed?.("node_writable_backpressure");
