@@ -40,7 +40,8 @@ const USAGE = [
   "  status            Show current state footprint vs. configured caps (default)",
   "  prune             Rotate idle files and prune over-budget cold/ephemeral state",
   "  compact           Upgrade Spine and control-plane SQLite to incremental vacuum",
-  "  tables            Show the largest tables and indexes in Spine and control-plane SQLite",
+  "  tables            Show size against target, free pages and the largest tables of",
+  "                    Spine and control-plane SQLite",
   "",
   "Flags:",
   "  --dry-run         Preview prune or compact without modifying files",
@@ -127,6 +128,14 @@ function renderPruneLines(report: StateStoragePruneReport): string[] {
 /** Read-only: each file's largest tables (indexes included) and largest b-trees. */
 export const STORAGE_TABLE_FILES = ["spine.sqlite", "control-plane.sqlite"] as const;
 
+/** What, if anything, a vacuum would do for this file. */
+function vacuumAdvice(report: SqliteTableSizeReport): string {
+  if (report.autoVacuum !== "incremental") return "Stop Scout, then run `scout storage compact` to return free pages.";
+  return report.freelistBytes > 0
+    ? "The running runtime returns free pages in small steps."
+    : "No free pages: the size is live rows, so a vacuum would not shrink it much.";
+}
+
 function renderTableLines(reports: SqliteTableSizeReport[]): string[] {
   const lines: string[] = [];
   for (const report of reports) {
@@ -139,7 +148,8 @@ function renderTableLines(reports: SqliteTableSizeReport[]): string[] {
       lines.push(`${report.path}: unreadable (${report.error})`);
       continue;
     }
-    lines.push(`${report.path}: ${formatStorageBytes(report.totalBytes)} (free pages ${formatStorageBytes(report.freelistBytes)})`);
+    lines.push(`${report.path}: ${formatStorageBytes(report.totalBytes)}, ${report.withinTarget ? "within" : "OVER"} the ${formatStorageBytes(report.targetBytes)} target`);
+    lines.push(`WAL ${formatStorageBytes(report.walBytes)}, free pages ${formatStorageBytes(report.freelistBytes)}, auto_vacuum ${report.autoVacuum}. ${vacuumAdvice(report)}`);
     lines.push("TABLE                                     TOTAL    INDEXES");
     for (const table of report.tables) {
       lines.push(`${table.table.padEnd(38)} ${formatStorageBytes(table.bytes).padStart(9)} ${formatStorageBytes(table.indexBytes).padStart(10)}`);

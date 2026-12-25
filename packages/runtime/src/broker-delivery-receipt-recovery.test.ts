@@ -1,9 +1,15 @@
 import { describe, expect, test } from "bun:test";
-import type { FlightRecord, InvocationRequest, MessageRecord } from "@openscout/protocol";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { ConversationDefinition, FlightRecord, InvocationRequest, MessageRecord } from "@openscout/protocol";
 import {
-  deliveryRequestInvocationId, deliveryRequestMessageId, messageWithAcceptedFlight,
+  acceptedReceiptMessageId, acceptedReceiptRef, deliveryRequestInvocationId, deliveryRequestMessageId, messageWithAcceptedFlight,
   recoverAcceptedDelivery, recoverAcceptedInvocation, type DeliveryAcceptanceEnvelope,
 } from "./broker-delivery-receipt-recovery.js";
+import { createInMemoryControlRuntime } from "./broker.js";
+import { BrokerDurableRecordStore } from "./broker-durable-record-store.js";
+import { SpineFixture } from "./test-helpers/spine-fixture.js";
 
 function fixture(messageId = deliveryRequestMessageId("operator", "request")) {
   const invocation: InvocationRequest = {
@@ -41,6 +47,20 @@ describe("canonical acceptance receipt recovery", () => {
     expect(response?.receipt.targetLabel).toBe("Original label");
     expect(response?.conversation.authorityNodeId).toBe("remote-authority");
     expect(response?.message.metadata?.scoutAcceptance).toBeUndefined();
+  });
+
+  test("a referenced receipt replays exactly what the full copy did, and only from its own message", () => {
+    const { invocation, message } = fixture();
+    const copied = recoverAcceptedInvocation(invocation, "operator", "request");
+    const referencing = { ...invocation, metadata: { acceptedDeliveryReceipt: acceptedReceiptRef(message.id) } };
+    expect(acceptedReceiptMessageId(invocation)).toBeNull();
+    expect(acceptedReceiptMessageId(referencing)).toBe(message.id);
+    // Spine adds the size and blob fields to the row it returns.
+    const stored = { ...message, bodyBytes: 7, bodyRef: { refOnly: true, bytes: 7 } } as MessageRecord;
+    expect(copied).not.toBeNull();
+    expect(recoverAcceptedInvocation(referencing, "operator", "request", stored)).toStrictEqual(copied);
+    expect(recoverAcceptedInvocation(referencing, "operator", "request")).toBeNull();
+    expect(recoverAcceptedInvocation(referencing, "operator", "request", { ...message, id: "another" })).toBeNull();
   });
 
   test("standalone canonical message recovery validates the original invocation identity", () => {
@@ -102,5 +122,50 @@ describe("canonical acceptance receipt recovery", () => {
     expect(response?.flight?.state).toBe("queued");
     expect(response?.flight?.output).toBeUndefined();
     expect(() => messageWithAcceptedFlight(message, { ...flight, id: "different-flight" })).toThrow("different flight");
+  });
+});
+
+describe("recorded acceptance receipts", () => {
+  async function record(input: { receiptOnly?: boolean; reused?: boolean }) {
+    const directory = mkdtempSync(join(tmpdir(), "scout-receipt-ref-"));
+    try {
+      const journal = new SpineFixture(join(directory, "journal"));
+      const runtime = createInMemoryControlRuntime({}, { localNodeId: "caller-node" });
+      const conversation: ConversationDefinition = { id: "conversation", kind: "direct", title: "Work", participantIds: ["operator", "agent"],
+        visibility: "workspace", shareMode: "local", authorityNodeId: "caller-node" };
+      await runtime.upsertConversation(conversation);
+      await journal.appendEntries({ kind: "conversation.upsert", conversation });
+      const records = new BrokerDurableRecordStore({ localNodeId: "caller-node", runtime, durableStore: journal, knownInvocations: new Map() });
+      const { invocation, message: accepted, flight, envelope } = fixture(input.reused ? "older-client-message" : undefined);
+      const { flight: _, ...unaccepted } = envelope;
+      const posted: MessageRecord = { ...accepted, metadata: { clientMessageId: "client", scoutAcceptance: unaccepted } };
+      const copy = { ...accepted, metadata: { clientMessageId: "client", scoutAcceptance: envelope } };
+      delete invocation.metadata;
+      if (input.reused) {
+        await records.recordMessage({ ...posted, metadata: { clientMessageId: "client" } });
+      }
+      await records.recordInvocation(invocation, { flight, ...(input.receiptOnly ? { receiptMessage: posted } : { message: posted }) });
+      const stored = journal.getInvocation(invocation.id)!;
+      const referencedId = acceptedReceiptMessageId(stored);
+      return { receipt: stored.metadata?.acceptedDeliveryReceipt, copy,
+        replay: recoverAcceptedInvocation(stored, "operator", "request", referencedId ? journal.getMessage(referencedId) : undefined),
+        expected: recoverAcceptedInvocation({ ...stored, metadata: { acceptedDeliveryReceipt: copy } }, "operator", "request") };
+    } finally { rmSync(directory, { recursive: true, force: true }); }
+  }
+
+  test("an ask that commits its own message names it instead of copying it", async () => {
+    const { receipt, copy, replay, expected } = await record({});
+    expect(receipt).toEqual(acceptedReceiptRef(copy.id));
+    expect(expected).not.toBeNull();
+    expect(replay).toEqual(expected);
+  });
+
+  test("a reused message and one held by a remote authority keep the full copy", async () => {
+    for (const input of [{ reused: true }, { receiptOnly: true }]) {
+      const { receipt, copy, replay, expected } = await record(input);
+      expect(receipt).toEqual(copy);
+      expect(expected).not.toBeNull();
+      expect(replay).toEqual(expected);
+    }
   });
 });

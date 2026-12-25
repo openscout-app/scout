@@ -13,6 +13,10 @@ import {
   PRUNE_LEGACY_DELIVERIES_SQL,
   PRUNE_LEGACY_DELIVERY_ATTEMPTS_SQL,
   PRUNE_LEGACY_INVOCATIONS_SQL,
+  PRUNE_SUPERSEDED_DELIVERIES_SQL,
+  PRUNE_SUPERSEDED_DELIVERY_ATTEMPTS_SQL,
+  PRUNE_SUPERSEDED_RUNTIME_SESSIONS_SQL,
+  PRUNE_SUPERSEDED_SESSION_ALIASES_SQL,
   SQLiteControlPlaneStore,
   legacyRetentionPageSql,
   runLegacyRetentionStep,
@@ -79,21 +83,44 @@ function pruneAll(store: SQLiteControlPlaneStore, maxRows = 500): Record<LegacyR
 }
 
 describe("legacy aux retention", () => {
-  test("deletes aged terminal deliveries and their attempts, and keeps open or recent ones", () => {
+  test("with Spine primary, deletes aged terminal and undeliverable deliveries, and keeps leased, open and recent ones", () => {
     const { store, db } = openStore();
     for (const status of ["completed", "failed", "cancelled", "acknowledged"]) {
       insert(db, "deliveries", { id: `old-${status}`, status, created_at: OLD });
     }
-    insert(db, "deliveries", { id: "old-pending", status: "pending", created_at: OLD });
+    insert(db, "messages", { id: "msg-old", body: "still here", created_at: OLD });
+    insert(db, "deliveries", { id: "old-pending", message_id: "msg-old", status: "pending", created_at: OLD });
+    insert(db, "deliveries", { id: "old-pending-leased", status: "pending", lease_owner: "worker", created_at: OLD });
+    insert(db, "flights", { id: "flt-open", invocation_id: "inv-open", state: "waiting" });
+    insert(db, "deliveries", { id: "old-pending-open-flight", invocation_id: "inv-open", status: "pending", created_at: OLD });
+    insert(db, "flights", { id: "flt-done", invocation_id: "inv-done", state: "completed" });
+    insert(db, "deliveries", { id: "old-pending-done-flight", invocation_id: "inv-done", status: "pending", created_at: OLD });
     insert(db, "deliveries", { id: "old-running", status: "running", created_at: OLD });
     insert(db, "deliveries", { id: "old-deferred", status: "deferred", created_at: OLD });
     insert(db, "deliveries", { id: "recent-failed", status: "failed", created_at: RECENT });
+    insert(db, "deliveries", { id: "recent-pending", status: "pending", created_at: RECENT });
     insert(db, "delivery_attempts", { id: "att-failed", delivery_id: "old-failed", attempt: 1, status: "failed", created_at: OLD });
     insert(db, "delivery_attempts", { id: "att-pending", delivery_id: "old-pending", attempt: 1, status: "sent", created_at: OLD });
+    insert(db, "delivery_attempts", { id: "att-leased", delivery_id: "old-pending-leased", attempt: 1, status: "sent", created_at: OLD });
 
-    expect(pruneAll(store).deliveries).toBe(4);
-    expect(ids(db, "deliveries")).toEqual(["old-deferred", "old-pending", "old-running", "recent-failed"]);
-    expect(ids(db, "delivery_attempts")).toEqual(["att-pending"]);
+    expect(pruneAll(store).deliveries).toBe(6);
+    expect(ids(db, "deliveries")).toEqual([
+      "old-deferred", "old-pending-leased", "old-pending-open-flight", "old-running", "recent-failed", "recent-pending",
+    ]);
+    expect(ids(db, "delivery_attempts")).toEqual(["att-leased"]);
+    expect(ids(db, "messages")).toEqual(["msg-old"]);
+  });
+
+  test("without Spine as primary, an aged pending delivery and an unexpired session stay", () => {
+    const { db } = openStore();
+    insert(db, "deliveries", { id: "old-failed", status: "failed", created_at: OLD });
+    insert(db, "deliveries", { id: "old-pending", status: "pending", created_at: OLD });
+    insert(db, "runtime_sessions", { id: "ses-idle", expires_at: null, last_seen_at: NOW - 90 * DAY });
+    const step = (table: LegacyRetentionTable) =>
+      runLegacyRetentionStep(db, new Map(), { table, cutoff: CUTOFF, now: NOW, maxRows: 250 }).deleted;
+    expect(step("deliveries")).toBe(1);
+    expect(step("runtime_sessions")).toBe(0);
+    expect(ids(db, "deliveries")).toEqual(["old-pending"]);
   });
 
   test("keeps an invocation while anything still holds it open", () => {
@@ -113,7 +140,7 @@ describe("legacy aux retention", () => {
     invocation("inv-unknown-work", { collaboration_record_id: "work-missing" });
     insert(db, "flights", { id: "flt-done", invocation_id: "inv-plain", state: "completed" });
     insert(db, "flights", { id: "flt-running", invocation_id: "inv-running-flight", state: "running" });
-    insert(db, "deliveries", { id: "dlv-pending", invocation_id: "inv-pending-delivery", status: "pending", created_at: OLD });
+    insert(db, "deliveries", { id: "dlv-running", invocation_id: "inv-pending-delivery", status: "running", created_at: OLD });
     insert(db, "invocation_dispatch_jobs", { id: "job-pending", invocation_id: "inv-pending-job", status: "pending", updated_at: OLD, payload_json: "{}" });
     insert(db, "broker_history_anchors", { kind: "invocation", id: "inv-anchored", location_json: "{}" });
     insert(db, "collaboration_records", { id: "work-done", kind: "work_item", state: "done", created_at: OLD, updated_at: OLD });
@@ -128,10 +155,10 @@ describe("legacy aux retention", () => {
 
   test("deletes expired session aliases, then expired sessions with no alias left", () => {
     const { store, db } = openStore();
-    const alias = (aliasName: string, sessionId: string, expiresAt: number | null) =>
-      insert(db, "runtime_session_aliases", { alias: aliasName, session_id: sessionId, expires_at: expiresAt, last_seen_at: OLD });
-    const session = (id: string, expiresAt: number | null) =>
-      insert(db, "runtime_sessions", { id, expires_at: expiresAt, last_seen_at: OLD, updated_at: OLD });
+    const alias = (aliasName: string, sessionId: string, expiresAt: number | null, lastSeenAt = OLD) =>
+      insert(db, "runtime_session_aliases", { alias: aliasName, session_id: sessionId, expires_at: expiresAt, last_seen_at: lastSeenAt });
+    const session = (id: string, expiresAt: number | null, lastSeenAt = OLD) =>
+      insert(db, "runtime_sessions", { id, expires_at: expiresAt, last_seen_at: lastSeenAt, updated_at: lastSeenAt });
     session("ses-expired", NOW - 1);
     session("ses-expired-live-alias", NOW - 1);
     session("ses-live", NOW + DAY);
@@ -139,12 +166,17 @@ describe("legacy aux retention", () => {
     alias("a-expired", "ses-expired", NOW - 1);
     alias("a-live", "ses-expired-live-alias", NOW + DAY);
     alias("a-forever", "ses-forever", null);
+    // Never expired, and last seen 31 days ago: an ended session keeps 30.
+    session("ses-abandoned", null, NOW - 31 * DAY);
+    alias("a-abandoned", "ses-abandoned", null, NOW - 31 * DAY);
+    session("ses-abandoned-live-alias", null, NOW - 31 * DAY);
+    alias("a-seen", "ses-abandoned-live-alias", null, OLD);
 
     const deleted = pruneAll(store);
-    expect(deleted.runtime_session_aliases).toBe(1);
-    expect(deleted.runtime_sessions).toBe(1);
-    expect(ids(db, "runtime_session_aliases", "alias")).toEqual(["a-forever", "a-live"]);
-    expect(ids(db, "runtime_sessions")).toEqual(["ses-expired-live-alias", "ses-forever", "ses-live"]);
+    expect(deleted.runtime_session_aliases).toBe(2);
+    expect(deleted.runtime_sessions).toBe(2);
+    expect(ids(db, "runtime_session_aliases", "alias")).toEqual(["a-forever", "a-live", "a-seen"]);
+    expect(ids(db, "runtime_sessions")).toEqual(["ses-abandoned-live-alias", "ses-expired-live-alias", "ses-forever", "ses-live"]);
   });
 
   test("each step reads one bounded page, seeks its indexes and resumes where it stopped", () => {
@@ -154,7 +186,7 @@ describe("legacy aux retention", () => {
     closers.push(() => db.close());
     const cursors: LegacyRetentionCursors = new Map();
     for (let n = 0; n < 1_200; n += 1) {
-      insert(db, "deliveries", { id: `dlv-${String(n).padStart(4, "0")}`, status: n % 3 === 0 ? "pending" : "failed", created_at: OLD });
+      insert(db, "deliveries", { id: `dlv-${String(n).padStart(4, "0")}`, status: n % 3 === 0 ? "running" : "failed", created_at: OLD });
     }
     // Plans are checked on their own connection: EXPLAIN of a DELETE leaves
     // its statement open, which would block the next commit on `db`.
@@ -167,6 +199,12 @@ describe("legacy aux retention", () => {
       PRUNE_EXPIRED_SESSION_ALIASES_SQL, PRUNE_EXPIRED_RUNTIME_SESSIONS_SQL,
     ]) {
       assertPlan(planner, sql, { params: [0, 250, CUTOFF] });
+    }
+    for (const sql of [PRUNE_SUPERSEDED_DELIVERY_ATTEMPTS_SQL, PRUNE_SUPERSEDED_DELIVERIES_SQL]) {
+      assertPlan(planner, sql, { params: [0, 250, CUTOFF] });
+    }
+    for (const sql of [PRUNE_SUPERSEDED_SESSION_ALIASES_SQL, PRUNE_SUPERSEDED_RUNTIME_SESSIONS_SQL]) {
+      assertPlan(planner, sql, { params: [0, 250, NOW, CUTOFF] });
     }
     planner.close();
 

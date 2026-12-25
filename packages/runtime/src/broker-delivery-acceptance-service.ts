@@ -17,7 +17,7 @@ import { bindDecisionCard, decisionPictureAttachmentId } from "./decision-card-b
 import { isExternalSessionEndpoint } from "./external-session-transport.js";
 import { acceptSessionInput, recoverSessionInputDelivery, validateSessionInputRequest, type SessionInputDeliveryOptions } from "./broker-session-input-delivery.js";
 import { BrokerBusyError, BrokerCommandAdmission } from "./broker-storage-pressure.js";
-import { acceptedDeliveryResponse, deliveryRequestMessageId, deliveryRequestInvocationId, failedAskDispatchId, recoverAcceptedInvocation, recoverAcceptedDelivery, type DeliveryAcceptanceEnvelope } from "./broker-delivery-receipt-recovery.js";
+import { acceptedDeliveryResponse, acceptedReceiptMessageId, deliveryRequestMessageId, deliveryRequestInvocationId, failedAskDispatchId, recoverAcceptedInvocation, recoverAcceptedDelivery, type DeliveryAcceptanceEnvelope } from "./broker-delivery-receipt-recovery.js";
 import { readMessageRecord } from "./broker-message-records.js";
 import { iterateMessageRecordsAsync } from "./broker-message-records.js";
 import {
@@ -477,14 +477,16 @@ export class BrokerDeliveryAcceptanceService {
     const invocation = this.options.readAcceptedInvocation
       ? await this.options.readAcceptedInvocation(invocationId)
       : this.options.runtimeSnapshot().invocations[invocationId];
-    const recovered = recoverAcceptedInvocation(invocation, requesterId, requestId);
+    const readMessage = async (id: string) => this.options.readAcceptedMessage
+      ? await this.options.readAcceptedMessage(id)
+      : await readMessageRecord(this.options.runtimeSnapshot().messages, id);
+    const receiptMessageId = acceptedReceiptMessageId(invocation);
+    const recovered = recoverAcceptedInvocation(invocation, requesterId, requestId,
+      receiptMessageId ? await readMessage(receiptMessageId) : undefined);
     if (recovered) return recovered;
     const followup = await this.options.recoverTaskFollowup?.(requesterId, requestId);
     if (followup) return followup;
-    const id = deliveryRequestMessageId(requesterId, requestId);
-    const message = this.options.readAcceptedMessage
-      ? await this.options.readAcceptedMessage(id)
-      : await readMessageRecord(this.options.runtimeSnapshot().messages, id);
+    const message = await readMessage(deliveryRequestMessageId(requesterId, requestId));
     if (message?.actorId === requesterId && message.metadata?.requestId === requestId
       && message.metadata?.taskVersion === 1 && message.metadata?.taskFyiReceipt) {
       const stored = message.metadata.taskFyiReceipt as {

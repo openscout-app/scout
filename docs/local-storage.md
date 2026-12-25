@@ -181,6 +181,34 @@ through `.3.gz`).
   databases created with `auto_vacuum = 0` remain untouched until an offline
   `VACUUM` enables incremental mode.
 
+## Spine and control-plane rows
+
+Spine (`spine.sqlite`) is the primary store. `control-plane.sqlite` beside it
+holds thread events, activity and work items. The runtime trims both in short
+steps on its maintenance turns. A step that takes longer than 10 ms halves the
+next one, and each target stops after 250 ms of work per turn.
+
+- **Ask receipts:** An accepted ask stores its message once. The invocation
+  names it with `{ "$ref": "message", "id": ... }`. A reused message, or one a
+  remote authority holds, keeps a full copy on the invocation. Older copies
+  become references only when the stored message is the same record.
+- **Acceptance envelopes:** `metadata.scoutAcceptance` stays on the Spine
+  message. The control-plane copy of that message does not carry it.
+- **Control-plane deliveries:** After at least 14 days, a finished delivery
+  goes. So does one still `pending`, unless it is leased or its invocation has
+  an open flight. Nothing delivers from this table since Spine became primary.
+  The message stays.
+- **Control-plane sessions and aliases:** A row goes when it expires. A row
+  that never got an expiry goes 30 days after it was last seen.
+- **Thread events:** Past the retention window (7 days by default), a full
+  message or flight payload becomes a reference to the stored record. Readers
+  get the same event.
+
+`scout storage tables` reports each store read-only: its size against a
+200 MiB target, WAL size, free pages, `auto_vacuum` mode and largest tables.
+When there are no free pages, the size is live rows and a `VACUUM` will not
+shrink the file much.
+
 ## macOS Spotlight and Time Machine hygiene
 
 On macOS, `applyScoutStorageHygiene` (`packages/runtime/src/macos-storage-hygiene.ts`)

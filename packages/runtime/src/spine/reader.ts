@@ -1,3 +1,4 @@
+import { SPINE_ACCEPTANCE_HOLDERS_SQL } from "./receipt-compaction.js";
 import { openRuntimeSqliteDatabase, type ControlPlaneSqliteDatabase } from "../sqlite-adapter.js";
 import type { SpineBlobStore } from "./blobs.js";
 import {
@@ -856,6 +857,13 @@ export class SpineReaderPool {
       }
       return out;
     });
+  }
+
+  /** @internal Of these messages, the ones whose row here carries the acceptance envelope. */
+  acceptanceHolders(messageIds: readonly string[]): Set<string> {
+    if (messageIds.length === 0) return new Set();
+    return this.withReadTx((db) => new Set(db.query<{ id: string }>(SPINE_ACCEPTANCE_HOLDERS_SQL)
+      .all(JSON.stringify(messageIds)).map((row) => row.id)));
   }
 
   /** @internal Every member row of the given conversations, through the member primary key, in one statement. */
