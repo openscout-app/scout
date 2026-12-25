@@ -928,7 +928,9 @@ async function loadMobileRelayState(): Promise<{
 }> {
   const broker = await loadScoutBrokerContext();
   if (!broker) {
-    return { agents: [], sessions: [] };
+    // Unavailable is not empty: a last-known-good snapshot is already returned
+    // by the context cache, so null means there is nothing to show truthfully.
+    throw new Error("Agents and sessions are unavailable. Try again when the runtime is reachable.");
   }
 
   // Build the SAME per-agent attention index the web /api/agents path uses, so

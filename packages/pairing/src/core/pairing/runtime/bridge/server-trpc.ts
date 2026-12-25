@@ -246,7 +246,7 @@ function startLiveActivityWatcher(bridge: Bridge): LiveActivityWatcher {
       const [fleet, inbox, agents] = await Promise.all([
         getScoutFleet({ limit: 100 }),
         queryLiveActivityInboxItems(bridge),
-        getScoutMobileAgents({ limit: 500 }).catch(() => []),
+        getScoutMobileAgents({ limit: 500 }),
       ]);
       const projects = new Map(agents.map((agent) => [agent.id, projectNameFromWorkspaceRoot(agent.workspaceRoot)]));
       return computeLiveActivityState({
