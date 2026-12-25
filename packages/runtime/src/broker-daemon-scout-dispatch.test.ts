@@ -124,6 +124,30 @@ describe("broker daemon Scout dispatch", () => {
     expect(JSON.stringify(unknown.body)).not.toContain("Review no-agent.");
   }, 15_000);
 
+  test("keeps the text of each unroutable ask, bounded, once per request", async () => {
+    const harness = await broker.startBroker();
+    const asks = {
+      "bad-harness": { target: { kind: "project_path", projectPath: harness.controlHome }, execution: { harness: "nope" } },
+      "no-host": { target: { kind: "session_id", sessionId: "sess.abcdefgh", host: "nohost" } },
+      "long-body": { target: { kind: "agent_label", label: "@ghost-target" }, body: "x".repeat(9_000) },
+    };
+    for (const [requestId, rest] of Object.entries(asks)) {
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        const { status } = await broker.postJsonStatus(harness.baseUrl, "/v1/deliver", {
+          requestId, requesterId: "grok.reviewer", body: `Review ${requestId}.`, intent: "consult", ...rest,
+        });
+        expect(status).toBeGreaterThanOrEqual(400);
+      }
+    }
+
+    const { dispatches } = await broker.getJson<{ dispatches: ScoutDispatchRecord[] }>(harness.baseUrl, "/v1/dispatches");
+    expect(dispatches.map((dispatch) => [dispatch.request?.requestId, dispatch.request?.body]).reverse()).toEqual([
+      ["bad-harness", "Review bad-harness."],
+      ["no-host", "Review no-host."],
+      ["long-body", `${"x".repeat(8_000)}…`],
+    ]);
+  }, 15_000);
+
   test("emits scout dispatch without a message when the invocation carries no conversation", async () => {
     const harness = await broker.startBroker();
 
