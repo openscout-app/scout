@@ -96,6 +96,12 @@ function copyTree(src: string, dest: string): void {
 /** `/board` is Scout's board and needs the `tasks` profile group. `/vercel-board` is the Vercel Board integration. */
 export const BOARD_PLUGIN_SKILL: BundledPluginSkill = { id: "board", relativeSourceDir: "plugins/shared/skills/board" };
 
+/**
+ * Codex keeps one marketplace per name and refuses a second one. `openscout` is the
+ * published marketplace in openscout-app/codex-scout, so this checkout uses its own name.
+ */
+export const CODEX_SOURCE_MARKETPLACE = "openscout-source";
+
 export function copyBundledSkills(
   repoRoot: string,
   destSkillsDir: string,
@@ -172,6 +178,8 @@ export function generateAllPlugins(repoRoot: string): {
   const lifecycleHookSrc = join(sharedDir, "hooks", "scout-lifecycle.mjs");
   const listenerAgentSrc = join(sharedDir, "agents", "scout-listener.md");
   const logoSrc = join(sharedDir, "assets", "logo.svg");
+  // Claude Desktop's .mcpb validator accepts only PNG icons. Rendered from logo.svg at 512x512.
+  const logoPngSrc = join(sharedDir, "assets", "logo.png");
 
   const descriptors: PluginTargetDescriptor[] = [];
 
@@ -294,7 +302,7 @@ bun run deploy:plugins --host antigravity
     homepage: manifest.homepage,
     repository: { type: "git", url: manifest.repository },
     license: manifest.license,
-    icon: "assets/logo.svg",
+    icon: "assets/logo.png",
     server: {
       type: "binary",
       entry_point: "scout",
@@ -316,7 +324,8 @@ bun run deploy:plugins --host antigravity
     },
   });
   writeJson(join(claudeDesktopDir, "claude_desktop_config.json"), buildMcpServers(manifest, manifest.profiles.ui));
-  copyTree(logoSrc, join(claudeDesktopDir, "assets", "logo.svg"));
+  rmSync(join(claudeDesktopDir, "assets"), { recursive: true, force: true });
+  copyTree(logoPngSrc, join(claudeDesktopDir, "assets", "logo.png"));
   copyBundledSkills(repoRoot, join(claudeDesktopDir, "skills"));
   writeText(
     join(claudeDesktopDir, "README.md"),
@@ -449,7 +458,7 @@ OPENSCOUT_MCP_PROFILE = "${manifest.profiles.codex}"
   copyBundledSkills(repoRoot, join(codexDir, "skills"));
   copyTree(logoSrc, join(codexDir, "assets", "logo.svg"));
   writeJson(join(repoRoot, ".agents", "plugins", "marketplace.json"), {
-    name: "openscout",
+    name: CODEX_SOURCE_MARKETPLACE,
     interface: { displayName: manifest.displayName },
     plugins: [
       {
@@ -467,7 +476,7 @@ OPENSCOUT_MCP_PROFILE = "${manifest.profiles.codex}"
       "scout mcp install --host codex --profile " + manifest.profiles.codex + " --force",
       manifest,
       manifest.profiles.codex,
-      "As a Codex plugin, with `/board` and suggested prompts:\n\n```bash\ncodex plugin marketplace add <path to this repository>\ncodex plugin add openscout@openscout\n```",
+      "As a Codex plugin, with `/board` and suggested prompts:\n\n```bash\ncodex plugin marketplace add <path to this repository>\ncodex plugin add openscout@" + CODEX_SOURCE_MARKETPLACE + "\n```",
     ),
   );
   descriptors.push({

@@ -86,6 +86,10 @@ describe("build-plugins multi-ADE generator", () => {
     const desktopManifest = JSON.parse(readFileSync(join(REPO_ROOT, "plugins/claude-desktop/manifest.json"), "utf8"));
     expect(desktopManifest.manifest_version).toBe("0.3");
     expect(desktopManifest.server.mcp_config.env.OPENSCOUT_MCP_PROFILE).toBe(shared.profiles.ui);
+    // The .mcpb validator rejects any icon that is not a PNG.
+    expect(desktopManifest.icon).toBe("assets/logo.png");
+    const icon = readFileSync(join(REPO_ROOT, "plugins/claude-desktop", desktopManifest.icon));
+    expect(icon.subarray(0, 8)).toEqual(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
     const desktopConfig = JSON.parse(readFileSync(join(REPO_ROOT, "plugins/claude-desktop/claude_desktop_config.json"), "utf8"));
     expect(desktopConfig.mcpServers["scout-local"].command).toBe("scout");
 
@@ -124,6 +128,9 @@ describe("build-plugins multi-ADE generator", () => {
     expect(codexBoardSkill).not.toContain("vb_task_");
     const marketplace = JSON.parse(readFileSync(join(REPO_ROOT, ".agents/plugins/marketplace.json"), "utf8"));
     expect(marketplace.plugins[0].source).toEqual({ source: "local", path: "./plugins/codex" });
+    // Codex refuses a second marketplace with the same name. `openscout` is the published one, from codex-scout.
+    expect(marketplace.name).toBe("openscout-source");
+    expect(readFileSync(join(REPO_ROOT, "plugins/codex/README.md"), "utf8")).toContain("codex plugin add openscout@openscout-source");
 
     // OpenCode
     const opencodeJson = JSON.parse(readFileSync(join(REPO_ROOT, "plugins/opencode/opencode.json"), "utf8"));

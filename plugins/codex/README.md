@@ -17,5 +17,5 @@ As a Codex plugin, with `/board` and suggested prompts:
 
 ```bash
 codex plugin marketplace add <path to this repository>
-codex plugin add openscout@openscout
+codex plugin add openscout@openscout-source
 ```
