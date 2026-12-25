@@ -1,0 +1,1 @@
+DROP INDEX IF EXISTS `idx_dispatches_epoch_id`;

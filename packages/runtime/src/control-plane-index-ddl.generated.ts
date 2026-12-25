@@ -74,7 +74,6 @@ export const CONTROL_PLANE_INDEX_DDL: readonly string[] = [
   "CREATE INDEX IF NOT EXISTS `idx_delivery_attempts_created_at` ON `delivery_attempts` (\"created_at\" desc)",
   "CREATE INDEX IF NOT EXISTS `idx_delivery_attempts_delivery_id` ON `delivery_attempts` (`delivery_id`,`created_at`)",
   "CREATE INDEX IF NOT EXISTS idx_delivery_attempts_epoch_seek_id ON delivery_attempts (CASE WHEN CAST(created_at AS REAL) < 1000000000000 THEN CAST(CAST(created_at AS REAL) * 1000 AS INTEGER) ELSE CAST(created_at AS INTEGER) END DESC, id)",
-  "CREATE INDEX IF NOT EXISTS `idx_dispatches_epoch_id` ON `scout_dispatches` (CASE WHEN dispatched_at IS NULL THEN NULL WHEN CAST(dispatched_at AS REAL) < 1000000000000 THEN CAST(CAST(dispatched_at AS REAL) * 1000 AS INTEGER) ELSE CAST(dispatched_at AS INTEGER) END DESC,`id`)",
   "CREATE INDEX IF NOT EXISTS idx_dispatches_epoch_seek_id ON scout_dispatches (CASE WHEN CAST(dispatched_at AS REAL) < 1000000000000 THEN CAST(CAST(dispatched_at AS REAL) * 1000 AS INTEGER) ELSE CAST(dispatched_at AS INTEGER) END DESC, id)",
   "CREATE INDEX IF NOT EXISTS `idx_durable_actions_authority_state_lease` ON `durable_actions` (`authority_cell_id`,`state`,`lease_expires_at`)",
   "CREATE UNIQUE INDEX IF NOT EXISTS `idx_durable_actions_idempotency_key` ON `durable_actions` (`authority_cell_id`,`kind`,`idempotency_key`) WHERE idempotency_key IS NOT NULL",
