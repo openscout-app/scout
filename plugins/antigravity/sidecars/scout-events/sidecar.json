@@ -1,0 +1,10 @@
+{
+  "display_name": "Scout Events",
+  "description": "Bridges live Scout broker events (completed flights and directed replies) back into the originating Antigravity conversation via agentapi.",
+  "command": "node",
+  "args": ["main.mjs"],
+  "restart_policy": "always",
+  "env": {
+    "OPENSCOUT_BROKER_URL": "http://127.0.0.1:43110"
+  }
+}

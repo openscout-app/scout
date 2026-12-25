@@ -54,6 +54,7 @@ type ScoutAskCommandBase = {
   requesterSessionId?: string;
   replyToSessionId?: string;
   replyToSessionHarness?: AgentHarness;
+  replyToRootSessionId?: string;
   traceparent?: string;
   replyMode?: ScoutAskReplyMode;
   channel?: string;

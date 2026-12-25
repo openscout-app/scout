@@ -25,6 +25,8 @@ import {
   resolveAskReplyMode,
   areMcpReplyNotificationsEnabled,
   resolveMcpReplyToSessionId,
+  resolveMcpReplyToSessionHarness,
+  resolveMcpReplyToRootSessionId,
   workUrlFor,
   resolveAskSwarmId,
   buildScoutFollowArtifacts,
@@ -42,7 +44,6 @@ import { lazyCall } from "../lazy.ts";
 import type { McpServerContext } from "../context.ts";
 import { appendContextSpliceToBody, buildCallerContextSplice, ContextSpliceError } from "../../lib/core/broker/context-splice.ts";
 import { isRemoteA2AUrl } from "../../lib/core/a2a/url.ts";
-import { claimedSessionHarness } from "../../lib/core/broker/sender.js";
 import { randomUUID } from "node:crypto";
 import {
   resolveRuntimeProfileFromTo,
@@ -263,7 +264,8 @@ export function registerAskAndWaitTools(ctx: McpServerContext): void {
       workspace,
       session,
       wait,
-    }: z.infer<typeof askConfig.inputSchema>) => {
+    }: z.infer<typeof askConfig.inputSchema>,
+    extra?: { _meta?: Record<string, unknown> }) => {
       if (inputExecutionMode === "work" && inputWorkload) {
         throw new Error("executionMode='work' cannot be combined with a workload slug.");
       }
@@ -281,9 +283,25 @@ export function registerAskAndWaitTools(ctx: McpServerContext): void {
         resolvedCurrentDirectory,
         ctx.call().env,
       );
+      const allowMetaSession = !ctx.remotePrincipal;
       const resolvedReplyToSessionId = resolveMcpReplyToSessionId(
         replyToSessionId,
         ctx.call().env,
+        extra?._meta,
+        { allowMeta: allowMetaSession },
+      );
+      const resolvedReplyToSessionHarness = resolveMcpReplyToSessionHarness(
+        resolvedReplyToSessionId,
+        ctx.call().env,
+        extra?._meta,
+        { allowMeta: allowMetaSession },
+      );
+      const resolvedReplyToRootSessionId = resolveMcpReplyToRootSessionId(
+        resolvedReplyToSessionId,
+        resolvedReplyToSessionHarness,
+        ctx.call().env,
+        extra?._meta,
+        { allowMeta: allowMetaSession },
       );
       const resolvedReplyMode = resolveAskReplyMode({
         awaitReply: wait,
@@ -542,7 +560,8 @@ export function registerAskAndWaitTools(ctx: McpServerContext): void {
           ...(channel ? { channel } : {}),
           ...(resolveExplicitSessionId(ctx.call().env) ? { requesterSessionId: resolveExplicitSessionId(ctx.call().env)! } : {}),
           ...(resolvedReplyToSessionId ? { replyToSessionId: resolvedReplyToSessionId } : {}),
-          ...(claimedSessionHarness(resolvedReplyToSessionId, ctx.call().env) ? { replyToSessionHarness: claimedSessionHarness(resolvedReplyToSessionId, ctx.call().env) } : {}),
+          ...(resolvedReplyToSessionHarness ? { replyToSessionHarness: resolvedReplyToSessionHarness } : {}),
+          ...(resolvedReplyToRootSessionId ? { replyToRootSessionId: resolvedReplyToRootSessionId } : {}),
           ...((traceparent ?? ctx.call().env.TRACEPARENT) ? { traceparent: traceparent ?? ctx.call().env.TRACEPARENT } : {}),
           replyMode: resolvedReplyMode,
           currentDirectory: resolvedCurrentDirectory,
@@ -814,14 +833,19 @@ export function registerAskAndWaitTools(ctx: McpServerContext): void {
       on: askConfig.inputSchema.shape.on, requestId: askConfig.inputSchema.shape.requestId }).strict(),
     outputSchema: askReceiptSchema,
     annotations: { readOnlyHint: false, idempotentHint: false, destructiveHint: false },
-  }, async ({ name, brief, projectPath, harness, on, requestId }) => {
+  }, async ({ name, brief, projectPath, harness, on, requestId }, extra) => {
     const resolvedCurrentDirectory = ctx.call().defaultCurrentDirectory;
     const resolvedSenderId = await resolveMcpSenderId(ctx.deps, undefined, resolvedCurrentDirectory, ctx.call().env);
-    const replyToSessionId = resolveMcpReplyToSessionId(undefined, ctx.call().env);
+    const allowMetaSession = !ctx.remotePrincipal;
+    const replyToSessionId = resolveMcpReplyToSessionId(undefined, ctx.call().env, extra?._meta, { allowMeta: allowMetaSession });
+    const replyToSessionHarness = resolveMcpReplyToSessionHarness(replyToSessionId, ctx.call().env, extra?._meta, { allowMeta: allowMetaSession });
+    const replyToRootSessionId = resolveMcpReplyToRootSessionId(replyToSessionId, replyToSessionHarness, ctx.call().env, extra?._meta, { allowMeta: allowMetaSession });
     const result = await skillClient(ctx.deps.resolveBrokerUrl()).run({
       name, brief, target: { project: projectPath, harness, host: on }, currentDirectory: resolvedCurrentDirectory,
       requestId: requestId ?? `ask-${randomUUID()}`, senderId: resolvedSenderId, replyToSessionId,
-      replyToSessionHarness: claimedSessionHarness(replyToSessionId, ctx.call().env), source: "scout-mcp",
+      replyToSessionHarness,
+      ...(replyToRootSessionId ? { replyToRootSessionId } : {}),
+      source: "scout-mcp",
     });
     return presentAskReceipt(skillAskReceipt(result), { resolvedReplyMode: "notify", resolvedCurrentDirectory,
       resolvedSenderId, targetLabel: result.receipt.targetLabel, followUrl: result.followUrl });
@@ -916,7 +940,7 @@ export function registerAskAndWaitTools(ctx: McpServerContext): void {
       awaitReply,
       replyMode,
       timeoutSeconds,
-    }) => {
+    }, extra) => {
       const resolvedCurrentDirectory = resolveToolCurrentDirectory(
         currentDirectory,
         ctx.call().defaultCurrentDirectory,
@@ -930,9 +954,25 @@ export function registerAskAndWaitTools(ctx: McpServerContext): void {
       const resolvedReplyMode = resolveAskReplyMode({ awaitReply, replyMode });
       const shouldAwait = resolvedReplyMode === "inline";
       const replyNotificationsEnabled = areMcpReplyNotificationsEnabled(ctx.call().env);
+      const allowMetaSession = !ctx.remotePrincipal;
       const resolvedReplyToSessionId = resolveMcpReplyToSessionId(
         replyToSessionId,
         ctx.call().env,
+        extra?._meta,
+        { allowMeta: allowMetaSession },
+      );
+      const resolvedReplyToSessionHarness = resolveMcpReplyToSessionHarness(
+        resolvedReplyToSessionId,
+        ctx.call().env,
+        extra?._meta,
+        { allowMeta: allowMetaSession },
+      );
+      const resolvedReplyToRootSessionId = resolveMcpReplyToRootSessionId(
+        resolvedReplyToSessionId,
+        resolvedReplyToSessionHarness,
+        ctx.call().env,
+        extra?._meta,
+        { allowMeta: allowMetaSession },
       );
 
       if (targetSessionId?.trim()) {
@@ -946,7 +986,8 @@ export function registerAskAndWaitTools(ctx: McpServerContext): void {
           shouldSpeak,
           labels,
           replyToSessionId: resolvedReplyToSessionId,
-          ...(claimedSessionHarness(resolvedReplyToSessionId, ctx.call().env) ? { replyToSessionHarness: claimedSessionHarness(resolvedReplyToSessionId, ctx.call().env) } : {}),
+          ...(resolvedReplyToSessionHarness ? { replyToSessionHarness: resolvedReplyToSessionHarness } : {}),
+          ...(resolvedReplyToRootSessionId ? { replyToRootSessionId: resolvedReplyToRootSessionId } : {}),
           ...(ctx.call().env.TRACEPARENT ? { traceparent: ctx.call().env.TRACEPARENT } : {}),
           replyMode: resolvedReplyMode,
           currentDirectory: resolvedCurrentDirectory,
@@ -1061,7 +1102,8 @@ export function registerAskAndWaitTools(ctx: McpServerContext): void {
           shouldSpeak,
           labels,
           replyToSessionId: resolvedReplyToSessionId,
-          ...(claimedSessionHarness(resolvedReplyToSessionId, ctx.call().env) ? { replyToSessionHarness: claimedSessionHarness(resolvedReplyToSessionId, ctx.call().env) } : {}),
+          ...(resolvedReplyToSessionHarness ? { replyToSessionHarness: resolvedReplyToSessionHarness } : {}),
+          ...(resolvedReplyToRootSessionId ? { replyToRootSessionId: resolvedReplyToRootSessionId } : {}),
           ...(ctx.call().env.TRACEPARENT ? { traceparent: ctx.call().env.TRACEPARENT } : {}),
           replyMode: resolvedReplyMode,
           currentDirectory: resolvedCurrentDirectory,
@@ -1214,7 +1256,8 @@ export function registerAskAndWaitTools(ctx: McpServerContext): void {
         shouldSpeak,
         labels,
         replyToSessionId: resolvedReplyToSessionId,
-        ...(claimedSessionHarness(resolvedReplyToSessionId, ctx.call().env) ? { replyToSessionHarness: claimedSessionHarness(resolvedReplyToSessionId, ctx.call().env) } : {}),
+        ...(resolvedReplyToSessionHarness ? { replyToSessionHarness: resolvedReplyToSessionHarness } : {}),
+        ...(resolvedReplyToRootSessionId ? { replyToRootSessionId: resolvedReplyToRootSessionId } : {}),
         ...(ctx.call().env.TRACEPARENT ? { traceparent: ctx.call().env.TRACEPARENT } : {}),
         replyMode: resolvedReplyMode,
         currentDirectory: resolvedCurrentDirectory,

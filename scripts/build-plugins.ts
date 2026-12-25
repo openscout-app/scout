@@ -172,6 +172,7 @@ export function generateAllPlugins(repoRoot: string): {
   const lifecycleHookSrc = join(sharedDir, "hooks", "scout-lifecycle.mjs");
   const listenerAgentSrc = join(sharedDir, "agents", "scout-listener.md");
   const logoSrc = join(sharedDir, "assets", "logo.svg");
+  const eventsSidecarSrc = join(sharedDir, "sidecars", "scout-events");
 
   const descriptors: PluginTargetDescriptor[] = [];
 
@@ -198,6 +199,11 @@ export function generateAllPlugins(repoRoot: string): {
   });
   copyTree(lifecycleHookSrc, join(agyDir, "hooks", "scout-lifecycle.mjs"));
   copyTree(listenerAgentSrc, join(agyDir, "agents", "scout-listener.md"));
+  const agySidecarDir = join(agyDir, "sidecars", "scout-events");
+  rmSync(agySidecarDir, { recursive: true, force: true });
+  for (const file of ["sidecar.json", "main.mjs", "bridge.mjs"]) {
+    copyTree(join(eventsSidecarSrc, file), join(agySidecarDir, file));
+  }
   rmSync(join(agyDir, "skills"), { recursive: true, force: true });
   copyBundledSkills(repoRoot, join(agyDir, "skills"), ANTIGRAVITY_PLUGIN_SKILLS);
   copyTree(logoSrc, join(agyDir, "assets", "logo.svg"));
@@ -208,7 +214,7 @@ export function generateAllPlugins(repoRoot: string): {
 
 > Generated from \`plugins/shared/\` via \`bun run build:plugins\`. Do not edit generated files by hand.
 
-Thin Antigravity companion for Scout: lifecycle hooks (\`hooks.json\`), the \`scout-listener\` subagent, and optional Hosted Chat (\`scout-chat-hosted\` at \`${manifest.hostedChatUrl}\`).
+Thin Antigravity companion for Scout: lifecycle hooks (\`hooks.json\`), the \`Scout Events\` background sidecar (\`sidecars/scout-events/\`), the \`scout-listener\` subagent, and optional Hosted Chat (\`scout-chat-hosted\` at \`${manifest.hostedChatUrl}\`).
 
 All local Scout runtime, routing, computer-use (\`scua_*\`), and browser (\`scua_browser_*\`) tools are served by the universal core \`scout\` MCP server (\`scout mcp\`) rather than a duplicate server in this plugin.
 
@@ -236,7 +242,7 @@ bun run deploy:plugins --host antigravity
     profileKind: "ui",
     profile: manifest.profiles.ui,
     mcpApps: "native",
-    configFormat: "plugin.json + mcp_config.json + hooks.json",
+    configFormat: "plugin.json + mcp_config.json + hooks.json + sidecars/scout-events",
     defaultUserConfig: "~/.gemini/config/plugins/scout-antigravity",
     installCommand: "bun run deploy:plugins --host antigravity",
     mcpInstallHost: "antigravity",

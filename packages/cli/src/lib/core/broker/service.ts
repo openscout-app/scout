@@ -2532,6 +2532,7 @@ export async function askScoutAgentById(input: {
   requesterSessionId?: string;
   replyToSessionId?: string;
   replyToSessionHarness?: AgentHarness;
+  replyToRootSessionId?: string;
   traceparent?: string;
   replyMode?: ScoutAskReplyMode;
   currentDirectory?: string;
@@ -2564,6 +2565,7 @@ export async function askScoutAgentById(input: {
     requesterSessionId: input.requesterSessionId,
     replyToSessionId: input.replyToSessionId,
     replyToSessionHarness: input.replyToSessionHarness,
+    replyToRootSessionId: input.replyToRootSessionId,
     traceparent: input.traceparent,
     replyMode: input.replyMode,
     currentDirectory: input.currentDirectory,
@@ -2595,6 +2597,7 @@ export async function askScoutSessionById(input: {
   requesterSessionId?: string;
   replyToSessionId?: string;
   replyToSessionHarness?: AgentHarness;
+  replyToRootSessionId?: string;
   traceparent?: string;
   replyMode?: ScoutAskReplyMode;
   currentDirectory?: string;
@@ -2622,6 +2625,7 @@ export async function askScoutSessionById(input: {
     requesterSessionId: input.requesterSessionId,
     replyToSessionId: input.replyToSessionId,
     replyToSessionHarness: input.replyToSessionHarness,
+    replyToRootSessionId: input.replyToRootSessionId,
     traceparent: input.traceparent,
     replyMode: input.replyMode,
     currentDirectory: input.currentDirectory,
@@ -2689,6 +2693,7 @@ export async function deliverScoutAsk(input: {
   requesterSessionId?: string;
   replyToSessionId?: string;
   replyToSessionHarness?: AgentHarness;
+  replyToRootSessionId?: string;
   traceparent?: string;
   replyMode?: ScoutAskReplyMode;
   currentDirectory?: string;
@@ -2770,6 +2775,11 @@ export async function deliverScoutAsk(input: {
     ...(requesterSessionId ? { requesterSessionId } : {}),
     ...(replyToSessionId ? { replyToSessionId } : {}),
     ...(input.replyToSessionHarness ? { replyToSessionHarness: input.replyToSessionHarness } : {}),
+    ...(input.replyToRootSessionId && input.replyToSessionHarness === "antigravity"
+      && input.replyToRootSessionId.trim()
+      && input.replyToRootSessionId.trim() !== replyToSessionId
+      ? { antigravityRootConversationId: input.replyToRootSessionId.trim() }
+      : {}),
     ...(input.replyMode ? { replyMode: input.replyMode } : {}),
     ...(input.crewRole ? { crewRole: input.crewRole } : {}),
   };
@@ -2882,6 +2892,7 @@ export async function askScoutQuestion(input: {
   requesterSessionId?: string;
   replyToSessionId?: string;
   replyToSessionHarness?: AgentHarness;
+  replyToRootSessionId?: string;
   traceparent?: string;
   replyMode?: ScoutAskReplyMode;
   currentDirectory?: string;
@@ -2911,6 +2922,7 @@ export async function askScoutQuestion(input: {
     requesterSessionId: input.requesterSessionId,
     replyToSessionId: input.replyToSessionId,
     replyToSessionHarness: input.replyToSessionHarness,
+    replyToRootSessionId: input.replyToRootSessionId,
     traceparent: input.traceparent,
     replyMode: input.replyMode,
     currentDirectory: input.currentDirectory,

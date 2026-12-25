@@ -18,6 +18,7 @@ export const skillRunSchema = z.object({
   senderId: text.optional(),
   replyToSessionId: text.optional(),
   replyToSessionHarness: text.optional(),
+  replyToRootSessionId: text.optional(),
   source: text.optional(),
 }).strict() satisfies z.ZodType<ScoutSkillRunRequest>;
 
@@ -62,6 +63,10 @@ export function skillAsk(input: ScoutSkillRunRequest): ScoutDeliverHttpRequest {
     replyMode: "notify",
     ...(input.replyToSessionId && { replyToSessionId: input.replyToSessionId }),
     ...(input.replyToSessionHarness && { replyToSessionHarness: input.replyToSessionHarness }),
+    ...(input.replyToRootSessionId && input.replyToSessionHarness === "antigravity"
+      && input.replyToRootSessionId !== input.replyToSessionId
+      ? { antigravityRootConversationId: input.replyToRootSessionId }
+      : {}),
   };
   return {
     requestId: input.requestId ?? `ask-${randomUUID()}`,

@@ -502,6 +502,7 @@ export type ScoutMcpDependencies = {
     labels?: string[];
     replyToSessionId?: string;
     replyToSessionHarness?: AgentHarness;
+    replyToRootSessionId?: string;
     traceparent?: string;
     replyMode?: ScoutAskReplyMode;
     currentDirectory: string;
@@ -518,6 +519,7 @@ export type ScoutMcpDependencies = {
     labels?: string[];
     replyToSessionId?: string;
     replyToSessionHarness?: AgentHarness;
+    replyToRootSessionId?: string;
     traceparent?: string;
     replyMode?: ScoutAskReplyMode;
     currentDirectory: string;
@@ -533,6 +535,7 @@ export type ScoutMcpDependencies = {
     labels?: string[];
     replyToSessionId?: string;
     replyToSessionHarness?: AgentHarness;
+    replyToRootSessionId?: string;
     traceparent?: string;
     replyMode?: ScoutAskReplyMode;
     currentDirectory: string;
