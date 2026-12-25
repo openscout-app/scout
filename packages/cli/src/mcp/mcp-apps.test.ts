@@ -489,6 +489,7 @@ describe("Scout MCP Apps (previews, task lifecycle, persistent panel)", () => {
               sessionId: "sess-1",
               summary: "edit_file scene1.html",
             } as any,
+            { ts: 1700000002000, kind: "system", source: "codex", sessionId: "sess-1", summary: "tokens · 465368" } as any,
           ],
         }),
       },
@@ -655,6 +656,7 @@ describe("Scout MCP Apps (previews, task lifecycle, persistent panel)", () => {
       expect(tailSc.phase).toBe("running");
       expect(tailSc.host).toBe("air-local");
       expect(tailSc.events.some((e: any) => e.summary === "edit_file scene1.html")).toBe(true);
+      expect(tailSc.events.some((e: any) => String(e.summary).startsWith("tokens"))).toBe(false);
       expect(tailSc.topology?.kind).toBe("solo");
       expect(tailSc.topology?.isSwarm).toBe(false);
       expect(tailSc.files).toEqual([sampleFile]);
@@ -1099,6 +1101,45 @@ describe("Scout MCP Apps (previews, task lifecycle, persistent panel)", () => {
       await Promise.all([client.close(), server.close()]);
     }
   });
+});
+
+test("the Work card gets one chat's titled tasks, and a guest or a failed read only its own", async () => {
+  const flights = [["flt-a", "waiting"], ["flt-b", "running"]].map(([id, state]) => ({
+    id, invocationId: `inv-${id}`, requesterId: "builder.host", targetAgentId: "worker.host", state, startedAt: Date.now(),
+    metadata: { workId: `work-${id}`, title: "Flight title", harness: "codex", conversationId: "c1", waitingOn: { kind: "permission", summary: "Approve the push", since: 5 } },
+  }) as any);
+  const invocations = flights.map((flight, i) => ({ id: flight.invocationId, requesterId: "builder.host", createdAt: Date.now() - 1_000 + i, metadata: { requesterSessionId: "ledger-chat" } }) as any);
+  const titleReads: unknown[] = [];
+  const ledgerReads = () => ({
+    invocation: async (id: string) => invocations.find((invocation) => invocation.id === id) ?? null,
+    asksFrom: async () => invocations,
+    latestFlight: async (id: string) => flights.find((flight) => flight.invocationId === id) ?? null,
+    workTitle: async (workId: string, conversationId: string | null) => { titleReads.push([workId, conversationId]); return `**Task:** ${workId}`; },
+    openQuestions: async () => [], run: async () => null, nativeSession: async () => null, steps: async () => [],
+  });
+  for (const guest of [false, true]) {
+    const server = createScoutMcpServer({ defaultCurrentDirectory: tmpdir(), env: { OPENSCOUT_BROKER_URL: "http://127.0.0.1:9" }, remotePrincipal: guest, dependencies: {
+      getFlight: async (_url, id) => flights.find((flight) => flight.id === id) ?? null,
+      getInvocationContext: async () => null, getLocalNode: async () => null, ledgerReads,
+      readTailEvents: async () => ({ generatedAt: 1, limit: 1, cursor: null, events: [] }),
+    } });
+    const client = new Client({ name: "test", version: "1" });
+    const [a, b] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(a), client.connect(b)]);
+    try {
+      const ledger = async (card: object) => ((await client.callTool({ name: "scout_flight_tail", arguments: { flightId: "flt-b", card } })).structuredContent as any).ledger;
+      const { rows } = await ledger({ at: 10 });
+      expect(rows.map((row: any) => row.title)).toEqual(guest ? ["work-flt-b"] : ["work-flt-a", "work-flt-b"]);
+      if (!guest) expect(rows[0]).toMatchObject({ status: "Waiting for approval", wait: { text: "Approve the push", since: 5 } });
+      // Without a card the tool answers as before, with the work record's title.
+      const plain = (await client.callTool({ name: "scout_flight_tail", arguments: { flightId: "flt-a" } })).structuredContent as any;
+      expect(plain).toMatchObject({ title: "work-flt-a", waitingOn: "Approve the push", phase: "waiting" });
+      expect(plain).not.toHaveProperty("ledger");
+    } finally {
+      await Promise.all([client.close(), server.close()]);
+    }
+  }
+  expect(titleReads).toContainEqual(["work-flt-a", "c1"]);
 });
 
 test("Work launch and app-only refresh share filtered pages, drop expired next once and never forward resume", async () => {

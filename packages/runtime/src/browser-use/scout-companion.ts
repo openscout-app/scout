@@ -67,7 +67,7 @@ export const COMPANION_NOT_SET_UP_MESSAGE =
 export const NAMED_SCOUT_PROFILE_MESSAGE =
   "The extension cannot verify a named Chrome folder. Omit profile to use the paired Scout profile.";
 
-const NOT_RUNNING = "Scout Browser Companion bridge is not running. Start Scout Computer (127.0.0.1:4321) and run `scout browser setup`.";
+const NOT_RUNNING = "Scout Browser Companion bridge is not responding.";
 
 export function readCompanionBridgeState(payload: unknown): CompanionBridgeState {
   const raw = (payload as { browsers?: unknown } | null)?.browsers;
@@ -103,8 +103,11 @@ export function createScoutCompanionAdapter(options: CompanionAdapterOptions = {
   async function bridgeState(): Promise<CompanionBridgeState> {
     try {
       const response = await fetchImpl(`${bridgeUrl}/health`, { signal: AbortSignal.timeout(1_500) });
-      if (!response.ok) return { running: false, connections: [], roles: [], unassigned: [] };
-      return readCompanionBridgeState(await response.json().catch(() => ({})));
+      const payload = response.ok ? await response.json() : null;
+      if (!Array.isArray(payload?.browsers) || payload.ok === false) {
+        return { running: false, connections: [], roles: [], unassigned: [] };
+      }
+      return readCompanionBridgeState(payload);
     } catch {
       return { running: false, connections: [], roles: [], unassigned: [] };
     }

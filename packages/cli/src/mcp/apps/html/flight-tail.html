@@ -23,25 +23,6 @@ body{font:var(--fs)/1.45 var(--sans);font-feature-settings:"ss01","cv11";color:v
 .c-name{font-weight:500;white-space:nowrap}
 .c-scope{color:var(--c-muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
 .c-fresh{margin-left:auto;padding-left:8px;font:11px var(--mono);color:var(--c-faint);white-space:nowrap}
-.c-grp{font-size:11px;color:var(--c-muted);margin:10px 0 0;display:flex;gap:6px}
-.c-grp span{color:var(--c-faint)}
-.c-row{display:grid;grid-template-columns:12px minmax(0,1fr) auto;column-gap:9px;align-items:center;min-height:var(--rh);border-top:1px solid var(--c-line);padding:5px 4px;margin:0 -4px;border-radius:6px}
-.c-grp+.c-row{border-top-color:transparent}
-.c-tall{align-items:start}
-.c-tall .c-dot{margin-top:calc((var(--fs) * 1.45 - 7px) / 2)}
-.c-pick{cursor:pointer}
-.c-pick:hover,.c-row.sel{background:var(--c-hover)}
-.c-dot{width:7px;height:7px;border-radius:50%;justify-self:center;background:var(--c-faint)}
-.c-dot.need{background:var(--c-warn)}
-.c-dot.work{background:var(--c-ok)}
-.c-dot.bad{background:var(--c-bad)}
-.c-dot.done{background:var(--c-muted)}
-.c-dot.off{background:transparent;box-shadow:inset 0 0 0 1.5px var(--c-faint)}
-.c-main{min-width:0}
-.c-t{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.c-m{color:var(--c-muted);font-size:calc(var(--fs) - 1px);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.c-ask{font:calc(var(--fs) - 1.5px)/1.45 var(--mono);background:var(--c-inset);border-radius:6px;padding:3px 7px;margin-top:3px;overflow-wrap:anywhere;white-space:pre-wrap}
-.c-age{font:11px var(--mono);color:var(--c-faint);white-space:nowrap;align-self:start;padding-top:2px}
 .c-ft{display:flex;align-items:center;gap:8px;margin-top:12px;flex-wrap:wrap}
 .c-note{font-size:11px;color:var(--c-faint);margin-right:auto;display:flex;gap:8px;align-items:center;flex-wrap:wrap;min-width:0}
 .c-acts{display:flex;gap:8px;margin-left:auto}
@@ -52,29 +33,85 @@ body{font:var(--fs)/1.45 var(--sans);font-feature-settings:"ss01","cv11";color:v
 .c-btn.pri{background:var(--c-ink);color:var(--c-bg);border-color:transparent}
 .c-btn.pri:hover:not([disabled]){opacity:.88;background:var(--c-ink)}
 .c-btn[disabled]{opacity:.45;cursor:default}
-.c-btn:focus-visible, .c-pick:focus-visible {outline:2px solid var(--c-muted);outline-offset:1px}
-.c-title{font-size:calc(var(--fs) + 1px);font-weight:500;margin:8px 0 2px;overflow-wrap:anywhere}
-.c-steps{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:4px;margin:10px 0 4px}
-.c-step{font-size:11px;color:var(--c-faint);padding-top:6px;border-top:2px solid var(--c-line2);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.c-step.done{color:var(--c-muted);border-top-color:var(--c-muted)}
-.c-step.now{color:var(--c-ink);border-top-color:var(--c-ink)}
-.c-step.bad{color:var(--c-bad);border-top-color:var(--c-bad)}
-.c-ctx{color:var(--c-muted);margin:4px 0 0;font-size:calc(var(--fs) - .5px);overflow-wrap:anywhere}
-.c-code{font:calc(var(--fs) - 1.5px)/1.55 var(--mono);background:var(--c-inset);border-radius:var(--br);padding:8px 10px;margin:8px 0 0;white-space:pre-wrap;overflow-wrap:anywhere;max-height:9.5em;overflow:hidden}
+.c-btn:focus-visible {outline:2px solid var(--c-muted);outline-offset:1px}
 .c-empty{color:var(--c-muted);padding:12px 0 4px;border-top:1px solid var(--c-line);margin-top:10px;overflow-wrap:anywhere}
 .c-empty b{color:var(--c-ink);font-weight:500;display:block;margin-bottom:2px}
 .c-cmd{font:calc(var(--fs) - 1px) var(--mono);background:var(--c-inset);border-radius:var(--br);padding:7px 10px;margin:8px 0 0;overflow-wrap:anywhere}
 .c-sel{user-select:all;-webkit-user-select:all}
 .c-link-fallback{font-size:12px;color:var(--c-muted);margin-top:8px;overflow-wrap:anywhere}
 .c-link-fallback .c-sel{font:11px var(--mono);color:var(--c-ink)}
-.c-skel{margin-top:6px}
-.c-skrow{display:grid;grid-template-columns:12px minmax(0,1fr) 36px;gap:9px;align-items:center;min-height:var(--rh);border-top:1px solid var(--c-line)}
-.c-sk{height:10px;border-radius:5px;background:var(--c-line2);opacity:.6}
-.c-sk.s{width:40%}.c-sk.m{width:68%}.c-sk.l{width:86%}
-.c-skdot{width:7px;height:7px;border-radius:50%}
-.c-skage{width:28px}
-@media (prefers-reduced-motion:no-preference){.c-sk{animation:c-pulse 1.6s ease-in-out infinite}@keyframes c-pulse{50%{opacity:.3}}}
+@media (prefers-reduced-motion:no-preference){@keyframes c-pulse{50%{opacity:.3}}}
 @media (pointer:coarse){:root{--rh:44px;--bh:44px}}
+
+@property --sweep{syntax:"<angle>";inherits:false;initial-value:0deg}
+.card{padding-bottom:4px}
+.card:empty{display:none}
+.ledger{--l-pad:6px;container:ledger / inline-size;max-width:760px;margin:0 -4px;line-height:20px;font-variant-numeric:tabular-nums}
+.ledger :is(ul,p,h4){margin:0;padding:0;list-style:none;font:inherit}
+.ledger [data-key]{cursor:pointer}
+.ledger [data-key]:focus-visible{outline:2px solid var(--c-muted);outline-offset:-1px;border-radius:6px}
+.l-sum,.l-t>span,.l-quiet,.l-part>span,.l-pill>span,.l-lists li>:first-child,.l-who{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.l-sum,.l-link,.l-t small,.l-quiet,.l-row time,.l-dim,.l-more,.l-note{font-size:12px;color:var(--c-muted)}
+.l-hd{display:flex;align-items:center;height:26px;padding:0 var(--l-pad);border-bottom:1px solid var(--c-line)}
+.l-hd .scout-mark{width:16px;height:16px;margin-right:10px}
+.l-hd b{font-weight:500}
+.l-sum{flex:1;margin:0 12px 0 10px;padding-left:10px;line-height:12px;border-left:1px solid var(--c-line2)}
+.l-link{flex:none;white-space:nowrap}
+.l-link:hover{color:var(--c-ink)}
+.l-main{color:var(--c-ink);font-weight:500}
+.l-main:hover{text-decoration:underline;text-underline-offset:3px}
+.l-go{width:7px;height:7px;margin-left:1px;fill:none;stroke:currentColor;stroke-width:1.2}
+.l-hd+.l-rows{padding-top:3px}
+.l-item{position:relative}
+.l-row{display:grid;grid-template-columns:16px minmax(0,1.3fr) minmax(0,1fr) 48px;align-items:center;column-gap:10px;height:28px;padding:0 var(--l-pad);border-radius:6px;transition:background-color 120ms linear}
+.l-row:hover,.l-open>.l-row{background:var(--c-hover)}
+.l-t{display:flex;gap:8px;min-width:0}
+.l-t small{flex:none;display:none}
+:is(.m-done,.m-cancelled) .l-t{color:var(--c-muted)}
+.l-now{display:flex;min-width:0;font-size:12px}
+.m-failed .l-quiet{color:var(--c-bad)}
+.l-part,.l-pill{display:inline-flex;align-items:center;gap:6px;min-width:0}
+.l-pill{height:18px;padding:0 8px 0 7px;border-radius:9px;background:color-mix(in srgb,var(--c-warn) 18%,transparent);font-weight:500}
+.l-wait{flex:none;width:6px;height:6px;border-radius:50%;background:var(--c-warn)}
+.l-row time{text-align:right;white-space:nowrap}
+.l-jump{position:absolute;top:0;right:0;display:grid;place-items:center end;width:28px;height:28px;padding-right:var(--l-pad);opacity:0}
+.l-jump .l-go{width:8px;height:8px}
+.l-row:hover+.l-jump,.l-jump:hover,.l-jump:focus-visible{opacity:1}
+.l-item:has(.l-row:hover,.l-jump:hover,.l-jump:focus-visible)>.l-row:has(+.l-jump) time{opacity:0}
+.l-coin{position:relative;display:block;width:16px;height:16px;color:var(--tint,var(--c-ink))}
+.l-coin>span{display:grid;place-items:center;height:100%;border-radius:30%;background:linear-gradient(180deg,color-mix(in srgb,var(--c-ink) 10%,var(--c-bg)),color-mix(in srgb,var(--c-ink) 3%,var(--c-bg)));box-shadow:0 0 0 1px var(--c-line2)}
+.l-coin>span svg{display:block;width:9px;height:9px;fill:currentColor}
+.l-coin b{font:600 9px/1 var(--mono)}
+.l-coin::before,.l-coin::after{content:"";position:absolute;inset:-2.5px;border:1px solid transparent;border-radius:7px;pointer-events:none}
+:is(.m-working,.m-part) .l-coin::before{border-color:color-mix(in srgb,currentColor 40%,transparent)}
+:is(.m-working,.m-part) .l-coin::after{inset:-3px;border:0;padding:1.5px;border-radius:7.5px;background:conic-gradient(from var(--sweep),transparent 0deg 240deg,currentColor 345deg,transparent 360deg);mask:linear-gradient(#000 0 0) content-box exclude,linear-gradient(#000 0 0);animation:l-orbit 2400ms linear var(--l-phase,0ms) infinite}
+.m-waiting .l-coin::before{border:1.5px solid var(--c-warn)}
+.m-failed .l-coin::before{border:1.5px solid var(--c-bad)}
+:is(.m-starting,.m-cancelled) .l-coin>span{opacity:.5}
+.l-notch,.l-tick{position:absolute;right:-4px;bottom:-4px;border:1.5px solid var(--c-bg);border-radius:50%}
+.l-notch{width:9px;height:9px;background:var(--c-warn)}
+.l-tick{width:11px;height:11px;background:var(--c-ok);fill:none;stroke:var(--c-bg);stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
+@keyframes l-orbit{to{--sweep:360deg}}
+.l-detail{display:grid;gap:10px;padding:6px var(--l-pad) 12px 32px;font-size:12px;line-height:18px;overflow-wrap:anywhere}
+.l-q{font-size:13px;max-width:68ch}
+.l-said{max-width:68ch;white-space:pre-wrap;display:-webkit-box;-webkit-line-clamp:6;-webkit-box-orient:vertical;overflow:hidden}
+.l-lists{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,220px),1fr));gap:10px 28px}
+.l-lists h4{font-size:11px;color:var(--c-muted)}
+.l-lists li{display:flex;align-items:center;justify-content:space-between;gap:12px;min-height:20px}
+.l-lists li>:last-child{flex:none;color:var(--c-muted)}
+.l-lists li>b{display:inline-flex;align-items:center;gap:6px;max-width:60%;color:var(--c-ink);font-weight:500}
+.l-detail footer{display:flex;align-items:center;gap:14px;color:var(--c-muted)}
+.l-who{flex:1}
+.l-more{padding:2px var(--l-pad) 0 32px}
+.l-note{display:flex;gap:10px;margin:0;line-height:16px}
+@container ledger (min-width:640px){.l-t small{display:block}.l-name{display:none}}
+@container ledger (max-width:480px){
+.l-row{grid-template-columns:16px minmax(0,1fr) 48px}
+:is(.m-waiting,.m-part,.m-failed)>.l-row{grid-template-columns:16px minmax(0,1fr) fit-content(46%) 48px}
+:is(.m-working,.m-starting,.m-done,.m-cancelled) .l-now,.l-lead{display:none}
+}
+@media (hover:none){.l-jump{display:none}.l-row{height:40px}}
+@media (prefers-reduced-motion:reduce){.l-item .l-coin::after{animation:none}.l-row{transition:none}}
 </style>
 </head>
 <body>
@@ -501,42 +538,6 @@ var RUNTIME_META_KEY = "openscout/runtime";
 function header(name, scope, fresh) {
   return `<header class="c-hd">${scoutMark()}<span class="c-name">${esc(name)}</span>${scope ? `<span class="c-scope">· ${esc(scope)}</span>` : ""}${fresh ? `<span class="c-fresh">${esc(fresh)}</span>` : ""}</header>`;
 }
-function group(label, count) {
-  return `<div class="c-grp">${esc(label)}${count !== undefined ? ` <span>${count}</span>` : ""}</div>`;
-}
-function rows(list, selected = null) {
-  return list.map((row) => {
-    const meta = (row.meta ?? []).filter((part) => typeof part === "string" && part.trim() !== "");
-    const selectable = typeof row.key === "string" && row.key !== "";
-    const attrs = selectable ? ` data-key="${esc(row.key)}" tabindex="0" role="button" aria-pressed="${row.key === selected}"` : "";
-    return `<div class="c-row${row.detail ? " c-tall" : ""}${selectable ? " c-pick" : ""}${selectable && row.key === selected ? " sel" : ""}"${attrs}>` + `<span class="c-dot${row.tone ? ` ${row.tone}` : ""}"></span>` + `<div class="c-main"><div class="c-t">${esc(row.title)}</div>` + (meta.length ? `<div class="c-m">${meta.map(esc).join(" · ")}</div>` : "") + (row.detail ? `<div class="c-ask">${esc(row.detail)}</div>` : "") + `</div><span class="c-age">${esc(row.age ?? "")}</span></div>`;
-  }).join("");
-}
-function empty(title, detail) {
-  return `<div class="c-empty"><b>${esc(title)}</b>${detail ? esc(detail) : ""}</div>`;
-}
-function skeleton(count = 3) {
-  let out = "";
-  for (let i = 0;i < count; i += 1) {
-    out += `<div class="c-skrow"><span class="c-sk c-skdot"></span><span class="c-sk ${["l", "m", "s"][i % 3]}"></span><span class="c-sk c-skage"></span></div>`;
-  }
-  return `<div class="c-skel" aria-busy="true" aria-label="Loading">${out}</div>`;
-}
-function age(ms, now = Date.now()) {
-  if (typeof ms !== "number" || !Number.isFinite(ms) || ms <= 0)
-    return "";
-  const seconds = Math.max(0, Math.round((now - ms) / 1000));
-  if (seconds < 45)
-    return "now";
-  if (seconds < 3600)
-    return `${Math.max(1, Math.round(seconds / 60))}m`;
-  if (seconds < 86400)
-    return `${Math.round(seconds / 3600)}h`;
-  return `${Math.round(seconds / 86400)}d`;
-}
-function plural(count, one, many = `${one}s`) {
-  return `${count} ${count === 1 ? one : many}`;
-}
 function resultText(result, max = 400) {
   const text = result?.content?.find((block) => block?.type === "text")?.text;
   return typeof text === "string" ? text.trim().slice(0, max) : "";
@@ -734,103 +735,121 @@ class Card {
   }
 }
 
-// packages/cli/src/mcp/apps/flight-tail-inline.ts
-var STEER_ACK_RE = /^(?:alias\s+\S+\s*(?:→|->)\s*)?session-[a-z0-9-]+(?:\s*\([^)]*\))?\s*acknowledged(?:\s+via\s+\w+)?\.?$/i;
-function isConciseInlineMode(expanded, displayMode) {
-  return displayMode !== "fullscreen" && !expanded;
+// packages/cli/src/mcp/apps/ledger-row.ts
+var isEnded = (mark) => mark === "done" || mark === "failed" || mark === "cancelled";
+function span(since, now = Date.now()) {
+  if (!since || since <= 0)
+    return "";
+  const minutes = Math.max(0, Math.round((now - since) / 60000));
+  if (minutes < 1)
+    return "now";
+  if (minutes < 60)
+    return `${minutes}m`;
+  return minutes < 2880 ? `${Math.round(minutes / 60)}h` : `${Math.round(minutes / 1440)}d`;
 }
-function cleanInlineStatus(raw, phase) {
-  const text = (raw ?? "").replace(/\s+/g, " ").trim();
-  if (!text)
-    return null;
-  if (STEER_ACK_RE.test(text)) {
-    return phase === "queued" ? "Queued for session" : "Delivered to session";
-  }
-  return text;
+function timeOf(row, now = Date.now()) {
+  const time = span(row.since, now);
+  return time && time !== "now" && isEnded(row.mark) ? `${time} ago` : time;
 }
-function phaseTone(phase) {
-  if (phase === "waiting")
-    return "need";
-  if (phase === "failed")
-    return "bad";
-  if (phase === "completed")
-    return "done";
-  if (phase === "cancelled")
-    return "off";
-  if (phase === "running" || phase === "waking")
-    return "work";
-  return "idle";
-}
-function pickConciseStatus(work) {
-  const tone = phaseTone(work.phase);
-  const latest = work.events[work.events.length - 1];
-  if (work.phase === "waiting" && work.waitingOn) {
-    return { tone: "need", summary: "Waiting on input", detail: work.waitingOn, latestTs: latest?.ts };
-  }
-  if (work.phase === "failed") {
-    const err = cleanInlineStatus(work.error ?? work.answer, work.phase);
-    return { tone: "bad", summary: err ?? "Ask failed", detail: null, latestTs: latest?.ts };
-  }
-  if (work.phase === "completed" || work.phase === "cancelled") {
-    const out = cleanInlineStatus(work.answer ?? work.error, work.phase);
-    return {
-      tone,
-      summary: out ?? (work.phase === "cancelled" ? "Cancelled" : "Completed"),
-      detail: null,
-      latestTs: latest?.ts
-    };
-  }
-  for (let i = work.events.length - 1;i >= 0; i -= 1) {
-    const ev = work.events[i];
-    const raw = (ev.summary ?? "").replace(/\s+/g, " ").trim();
-    if (!raw || STEER_ACK_RE.test(raw))
-      continue;
-    return { tone, summary: raw, detail: null, latestTs: ev.ts };
-  }
-  const fallback = cleanInlineStatus(work.answer, work.phase);
-  if (fallback) {
-    return { tone, summary: fallback, detail: null, latestTs: latest?.ts };
-  }
-  const label = work.phase === "queued" ? "Queued" : work.phase === "waking" ? "Waking session" : "Working";
-  return { tone, summary: label, detail: null, latestTs: latest?.ts };
+function countWords(rows) {
+  const is = (...marks) => rows.filter((row) => marks.includes(row.mark));
+  const waiting = is("waiting");
+  const counts = [
+    [waiting.length, waiting.every((row) => row.onYou) ? "waiting on you" : "waiting"],
+    [is("working", "part", "starting").length, "working"],
+    [is("done").length, "done"],
+    [is("failed", "cancelled").length, "stopped"]
+  ];
+  return counts.filter(([count]) => count).map(([count, word]) => `${count} ${word}`).join(" · ");
 }
 
-// packages/cli/src/mcp/apps/work-context.ts
-function text(...values) {
-  for (const value of values) {
-    if (typeof value === "string" && value.trim())
-      return value.trim();
-  }
-  return null;
+// packages/cli/src/mcp/apps/harness-marks.ts
+var HARNESS_MARKS = {
+  claude: { tint: "#d97757", svg: "<svg viewBox='0 0 24 24'><path d='m4.7 16l4.7-2.7 .1-.2-.1-.1h-.2l-.8-.1-2.7-.1-2.3-.1-2.3-.1-.6-.1-.5-.7 .1-.4 .4-.3 .7 .1 1.5 .1 2.3 .1 1.7 .1 2.4 .3h.4l.1-.2-.2-.1-.1-.1-2.3-1.6-2.6-1.7-1.3-.9-.7-.5-.4-.5-.2-1 .7-.7 .9 .1h.2l.9 .7 1.9 1.5 2.5 1.8 .4 .3 .1-.1v-.1l-.1-.2-1.4-2.5-1.4-2.5-.7-1-.2-.6c0-.3-.1-.5-.1-.8l.8-1 .4-.1 1 .1 .4 .4 .6 1.4 1 2.2 1.6 3.1 .4 .9 .3 .8 .1 .3h.1v-.2l.2-1.7 .2-2.1 .2-2.7 .1-.7 .4-1 .7-.4 .6 .2 .5 .7-.1 .5-.3 1.8-.5 2.9-.4 2h.2l.3-.3 1-1.3 1.6-2.1 .7-.8 .9-.9 .5-.4h1.1l.7 1.1-.3 1.2-1.1 1.3-.9 1.2-1.2 1.7-.8 1.3 .1 .1h.2l2.8-.6 1.5-.3 1.9-.3 .8 .4 .1 .4-.3 .8-2 .5-2.3 .5-3.4 .8h-.1l.1 .1 1.5 .1h.7 1.6l3 .3 .8 .5 .5 .6-.1 .5-1.2 .6-1.6-.4-3.9-.9-1.3-.3h-.2v.1l1.1 1.1 2 1.8 2.5 2.3 .2 .6-.4 .5-.3-.1-2.2-1.6-.8-.8-2-1.6h-.1v.2l.4 .6 2.4 3.5 .1 1.1-.2 .4-.6 .2-.6-.1-1.4-2-1.4-2.1-1.2-2-.1 .1-.7 7.3-.3 .3-.7 .3-.6-.5-.3-.7 .3-1.5 .4-1.9 .3-1.5 .3-1.9 .1-.7h-.1l-1.5 2-2.1 2.9-1.8 1.9-.4 .1-.7-.3 .1-.7 .4-.6 2.4-3 1.4-1.9 .9-1.1v-.2l-6.4 4.2-1.1 .1-.5-.4 .1-.8 .2-.2 1.9-1.4z'/></svg>" },
+  codex: { tint: "#4c6ef5", svg: "<svg viewBox='0 0 24 24'><path fill-rule='evenodd' d='m8.1 .5a6.1 6.1 0 0 1 3-.5c1.4 .2 2.6 .8 3.6 1.7a.1 .1 0 0 0 .1 .1c1.4-.4 2.8-.3 4.1 .3v.1h.2c1.3 .7 2.3 1.8 2.9 3.2 .3 .7 .4 1.4 .4 2.2a5.7 5.7 0 0 1-.2 1.6 .2 .2 0 0 0 .1 .2 6 6 0 0 1 1.6 2.8c.3 1.9-.1 3.7-1.2 5.2l-.2 .2a6.1 6.1 0 0 1-2.9 1.9 .2 .2 0 0 0-.1 .1c-.3 .7-.6 1.3-1 1.9-1.2 1.6-3 2.5-5 2.5-1.6 0-3-.6-4.2-1.7a.1 .1 0 0 0-.1-.1c-.6 .2-1.1 .2-1.6 .2a5.9 5.9 0 0 1-2.6-.6 6.1 6.1 0 0 1-2.2-1.8c-.2-.3-.4-.5-.5-.8a7.7 7.7 0 0 1-.5-1.3 6.1 6.1 0 0 1 0-3.1 .2 .2 0 0 0 0 0 .1 .1 0 0 0-.1-.1 6 6 0 0 1-1.4-2.2 5.2 5.2 0 0 1-.3-1.6 6.9 6.9 0 0 1 .2-2.1c.5-1.5 1.3-2.7 2.6-3.5 .3-.2 .5-.3 .8-.4 .3-.2 .6-.3 .8-.4a.1 .1 0 0 0 .1 0 6 6 0 0 1 1.1-2.2c.7-.8 1.5-1.5 2.5-1.8zm-.8 7.8a.8 .8 0 0 0-1.5 .8l1.7 3-1.7 2.9a.8 .8 0 0 0 1.5 .8l1.9-3.2a.8 .8 0 0 0 0-.9l-1.9-3.4zm5.4 6.2a.8 .8 0 0 0 0 1.7h4.9a.8 .8 0 0 0 0-1.7h-4.9z'/></svg>" },
+  cursor: { svg: "<svg viewBox='0 0 24 24'><path d='m11.5 .1l-9.6 5.6a.8 .8 0 0 0-.4 .7v11.2c0 .3 .1 .6 .4 .7l9.6 5.6a1 1 0 0 0 1 0l9.6-5.6a.8 .8 0 0 0 .4-.7v-11.2a.8 .8 0 0 0-.4-.7l-9.6-5.6a1 1 0 0 0-1 0m-8.8 6.2h18.5c.3 0 .4 .3 .3 .6l-9.3 16c0 .1-.2 .1-.2 0v-10.6a.6 .6 0 0 0-.3-.5l-9.1-5.2c-.1-.1-.1-.3 .1-.3'/></svg>" },
+  grok: { svg: "<svg viewBox='0 0 34 33'><path d='m13.2 21l11.1-8.1c.6-.5 1.3-.3 1.6 .3 1.4 3.3 .8 7.3-2 10-2.7 2.7-6.4 3.3-9.9 1.9l-3.8 1.8c5.4 3.7 12 2.8 16.1-1.3 3.3-3.3 4.3-7.7 3.3-11.7-1.3-5.9 .4-8.3 3.8-13.1 .1-.1 .2-.2 .3-.3l-4.6 4.6-15.9 15.9'/><path d='m11 23c-3.9-3.7-3.3-9.4 0-12.7 2.5-2.5 6.5-3.5 10-2l3.8-1.7c-.7-.5-1.6-1.1-2.6-1.4-4.5-1.9-9.9-1-13.5 2.7-3.5 3.5-4.7 8.9-2.8 13.6 1.5 3.4-.9 5.9-3.2 8.3-.8 .9-1.7 1.8-2.3 2.7l10.5-9.5'/></svg>" },
+  pi: { svg: "<svg viewBox='165 165 470 470'><path fill-rule='evenodd' d='m165 165h352v235h-117v117h-117v118h-118zm118 118v117h117v-117z'/><path d='m517 400h118v235h-118z'/></svg>" },
+  antigravity: { tint: "#4285f4", svg: "<svg viewBox='0 0 180 180'><path d='m144 149c8 6 19 2 9-8-31-30-25-113-63-113-39 0-32 83-63 113-11 11 1 14 8 8 30-20 28-54 55-54 27 0 25 34 54 54z'/></svg>" },
+  gemini: { tint: "#4285f4", svg: "<svg viewBox='0 0 24 24'><path d='m11 19.3q1 2.2 1 4.7 0-2.5 .9-4.7 1-2.2 2.6-3.8t3.8-2.5q2.2-1 4.7-1-2.5 0-4.7-.9a12.3 12.3 0 0 1-3.8-2.6 12.3 12.3 0 0 1-2.6-3.8q-.9-2.2-.9-4.7 0 2.5-1 4.7-.9 2.2-2.5 3.8a12.3 12.3 0 0 1-3.8 2.6q-2.2 .9-4.7 .9 2.5 0 4.7 1 2.2 .9 3.8 2.5t2.5 3.8'/></svg>" },
+  kimi: { tint: "#2f80ed", svg: "<svg viewBox='0 0 24 24'><g><path d='m4.5 3h3.4v7.4l6.8-7.4h4.5l-7.9 8.5 8.5 9.5h-4.6l-7.3-8.2v8.2h-3.4z'/><circle cx='20.2' cy='3.8' r='1.8'/></g></svg>" },
+  opencode: { tint: "#ea8c3b", svg: "<svg viewBox='0 0 24 24'><g transform='translate(-7.2 -7.2) scale(0.075)'><path d='m320 224v128h-128v-128h128z' opacity='0.4'/><path fill-rule='evenodd' d='m384 416h-256v-320h256v320zm-64-256h-128v192h128v-192z'/></g></svg>" },
+  amp: { tint: "#f2543a", svg: "<svg viewBox='0.6 1.4 8.8 8.8'><path d='m2.38 9.23l1.97-1.99 .71 2.72 1.05-.29-1.04-3.95-3.89-1.05-.28 1.06 2.68 .73-1.96 1.99 .76 .78z'/><path d='m8.06 6.92l1.04-.29-1.04-3.95-3.89-1.05-.27 1.06 3.28 .9 .88 3.33z'/><path d='m6.56 8.44l1.04-.29-1.03-3.95-3.89-1.05-.28 1.06 3.28 .89 .88 3.34z'/></svg>" }
+};
+
+// packages/cli/src/mcp/apps/ledger-view.ts
+var ARROW = `<svg class="l-go" viewBox="0 0 8 8" aria-hidden="true"><path d="M1 7 7.4.6M2.4.6h5v5"/></svg>`;
+function control(key, label, cls, content, attrs = "") {
+  const role = /^(?:open:|scout$|answer$)/.test(key) ? "link" : "button";
+  return `<div class="${cls}" data-key="${esc(key)}" role="${role}" tabindex="0" aria-label="${esc(label)}"${attrs}>${content}</div>`;
 }
-function workContext(sc, previous) {
-  const flight = sc.flight;
-  const meta = flight?.metadata;
-  return {
-    title: text(sc.title, flight?.title, meta?.title, previous?.title),
-    targetDisplayName: text(sc.targetDisplayName, meta?.targetDisplayName, previous?.targetDisplayName),
-    harness: text(sc.harness, meta?.dispatchAck?.harness, meta?.harness, previous?.harness)
-  };
+function coin(row) {
+  const glyph = HARNESS_MARKS[harnessKey(row.harness) ?? ""];
+  const badge = row.mark === "part" ? `<i class="l-notch"></i>` : row.mark === "done" ? `<svg class="l-tick" viewBox="0 0 10 10"><path d="M2.4 5.3 4.3 7.1 7.7 3.2"/></svg>` : "";
+  return `<span class="l-coin"${glyph?.tint ? ` style="--tint:${glyph.tint}"` : ""}><span>${glyph?.svg ?? `<b>${esc((row.harness ?? row.name ?? "").slice(0, 1).toUpperCase())}</b>`}</span>${badge}</span>`;
+}
+function status(row) {
+  const text = `<span>${row.lead ? `<span class="l-lead">${esc(row.lead)}</span>` : ""}${esc(row.status)}</span>`;
+  if (row.mark !== "waiting" && row.mark !== "part")
+    return `<span class="l-quiet">${esc(row.status)}</span>`;
+  return `<span class="${row.mark === "part" ? "l-part" : "l-pill"}" title="${esc((row.lead ?? "") + row.status)}"><i class="l-wait"></i>${text}</span>`;
+}
+function harnessLabel(row) {
+  const key = harnessKey(row.harness);
+  return key ? harnessName(key) : row.harness;
+}
+function openWork(row, cls, content) {
+  return row.workUrl || row.followUrl ? control(`open:${row.key}`, `Open work: ${row.title}`, cls, content) : "";
+}
+function detail(row, view, now) {
+  const asks = row.questions.map((question) => `<div class="l-q"><p>${esc(question.text)}</p>` + `<p class="l-dim">${esc([question.options.join(" / "), question.since && `waiting ${span(question.since, now)}`].filter(Boolean).join(" · "))}</p>` + (view.web ? control("answer", "Answer in Scout", "l-link l-main", `Answer in Scout ${ARROW}`) : "") + "</div>").join("");
+  const list = (name, items) => items.length ? `<section><h4>${name}</h4><ul>${items.join("")}</ul></section>` : "";
+  const lists = list("Parts", row.parts.map((part) => `<li><span>${esc(part.label)}</span>${part.waits ? `<b><i class="l-wait"></i>${esc([part.state, span(part.since, now)].filter(Boolean).join(" · "))}</b>` : `<span>${esc(part.state)}</span>`}</li>`)) + list("Latest", row.latest.map((step) => `<li><span>${esc(step.text)}</span><time>${span(step.ts, now)}</time></li>`));
+  const who = [harnessLabel(row), row.host, row.flightId?.split("-").at(-1)?.slice(-6), view.build];
+  return `<div class="l-detail">${asks}` + (row.wait ? `<p class="l-q">${esc(row.wait.text)}${row.wait.since ? ` <span class="l-dim">· ${span(row.wait.since, now)}</span>` : ""}</p>` : "") + (row.said ? `<p class="l-said">${esc(row.said)}</p>` : "") + (lists ? `<div class="l-lists">${lists}</div>` : "") + (view.notice ? `<p class="l-dim" role="status">${esc(view.notice)}</p>` : "") + `<footer><span class="l-who">${row.name ? `<span class="l-name">${esc(row.name)} · </span>` : ""}${esc(who.filter(Boolean).join(" · "))}</span>` + (row.canCancel && row.flightId && view.canCall ? control(`cancel:${row.flightId}`, `Cancel ${row.title}`, "l-link", view.cancelling ? "Cancelling…" : "Cancel") : "") + openWork(row, "l-link l-main", `Open work ${ARROW}`) + "</footer></div>";
+}
+function line(row, view, now) {
+  const open = view.open === row.key;
+  const label = [row.title, harnessLabel(row), `${row.lead ?? ""}${row.status}`, !isEnded(row.mark) && row.mark !== "waiting" ? "in progress" : row.mark];
+  return `<li class="l-item m-${row.mark}${open ? " l-open" : ""}">` + control(`row:${row.key}`, label.filter(Boolean).join(", "), "l-row", coin(row) + `<span class="l-t"><span title="${esc(row.title)}">${esc(row.title)}</span>${row.name ? `<small>${esc(row.name)}</small>` : ""}</span>` + `<span class="l-now">${status(row)}</span><time>${timeOf(row, now)}</time>`, ` aria-expanded="${open}"`) + openWork(row, "l-jump", ARROW) + (open ? detail(row, view, now) : "") + "</li>";
+}
+function ledgerHtml(view) {
+  const now = view.now ?? Date.now();
+  const head = view.rows.length > 1 ? `<header class="l-hd">${scoutMark()}<b>Work</b><span class="l-sum">${esc(countWords(view.rows))}</span>` + (view.web ? control("scout", "Open Scout", "l-link", `Scout ${ARROW}`) : "") + "</header>" : "";
+  return `<section class="ledger" aria-label="Scout work">${head}<ul class="l-rows">${view.rows.map((row) => line(row, view, now)).join("")}</ul>` + (view.more ? `<p class="l-more">${view.more} more in Scout</p>` : "") + "</section>";
+}
+function noteHtml(text, action = "") {
+  return `<section class="ledger l-note"><span>${esc(text)}</span>${action}</section>`;
+}
+function stubHtml() {
+  return noteHtml("Moved to the newer Work card", control("show", "Show this task here", "l-link", "Show"));
 }
 
 // packages/cli/src/mcp/apps/flight-tail-client.ts
-var TERMINAL = ["completed", "failed", "cancelled"];
-var work = null;
+var CARD_AT_META_KEY = "openscout/card-at";
+var FOLD_CHECK_MS = 700;
+var rows = [];
+var more = 0;
+var flightId = null;
+var at;
+var place = "listed";
+var pinned = false;
+var open = null;
 var failure = null;
 var notice = null;
+var link = null;
 var cancelling = false;
-var expanded = false;
 var timer = null;
 var quiet = 0;
 var errors = 0;
-var followStarted = 0;
+var changedAt = Date.now();
+var painted = null;
 var card = new Card("Work", draw);
 card.onSelect = (key) => {
-  if (key === "toggle") {
-    expanded = !expanded;
-    card.selected = null;
-    card.render();
-  }
+  card.selected = null;
+  if (key)
+    act(key);
+  painted = draw();
 };
 function str(value) {
   return typeof value === "string" && value.trim() ? value.trim() : null;
@@ -841,211 +860,220 @@ function num(value) {
 function obj(value) {
   return value && typeof value === "object" ? value : {};
 }
-function phaseOf(raw, state) {
-  const value = String(raw ?? state ?? "").toLowerCase();
-  if (["queued", "waking", "running", "waiting", "completed", "failed", "cancelled"].includes(value))
-    return value;
-  if (value === "done" || value === "succeeded")
-    return "completed";
-  if (value === "error" || value === "timed_out")
-    return "failed";
-  if (value === "canceled")
-    return "cancelled";
-  if (value === "active" || value === "working" || value === "streaming")
-    return "running";
-  return "queued";
-}
-function merge(sc, prev) {
+var MARKS = {
+  running: ["working", "Working"],
+  waiting: ["waiting", "Waiting"],
+  completed: ["done", "Done"],
+  failed: ["failed", "Failed"],
+  cancelled: ["cancelled", "Cancelled"]
+};
+function ownRow(sc) {
   const ids = obj(sc.ids);
   const flight = obj(sc.flight);
   const meta = obj(flight.metadata);
   const links = obj(sc.links);
-  const phase = phaseOf(sc.phase ?? flight.phase, sc.state ?? flight.state);
-  const terminal = TERMINAL.includes(phase) || sc.terminal === true;
-  const topology = obj(sc.topology);
-  const events = Array.isArray(sc.events) ? sc.events : prev?.events ?? [];
+  const [mark, status] = MARKS[String(sc.phase ?? flight.phase ?? sc.state ?? flight.state)] ?? ["starting", "Sent"];
+  const target = str(sc.targetAgentId) ?? str(ids.targetAgentId) ?? str(flight.targetAgentId);
+  const name = (target?.startsWith("session-") ? str(sc.targetDisplayName) ?? str(meta.targetDisplayName) : target)?.split(".")[0] ?? null;
+  const title = str(sc.title) ?? str(flight.title) ?? str(meta.title);
+  const id = str(sc.flightId) ?? str(ids.flightId) ?? str(flight.id) ?? str(obj(sc.topology).members?.[0]?.flightId);
   return {
-    flightId: str(sc.flightId) ?? str(ids.flightId) ?? str(flight.id) ?? prev?.flightId ?? null,
-    workId: str(sc.workId) ?? str(ids.workId) ?? str(meta.workId) ?? prev?.workId ?? null,
-    phase: terminal && !TERMINAL.includes(phase) ? "completed" : phase,
-    canCancel: typeof sc.canCancel === "boolean" ? sc.canCancel && !terminal : phase === "queued" || phase === "waking",
-    ...workContext(sc, prev),
-    target: str(sc.targetAgentId) ?? str(ids.targetAgentId) ?? str(flight.targetAgentId) ?? prev?.target ?? null,
-    host: str(sc.hostName) ?? str(sc.host) ?? prev?.host ?? null,
-    answer: str(sc.output) ?? str(sc.summary) ?? str(flight.output) ?? str(flight.summary) ?? prev?.answer ?? null,
-    error: str(sc.error) ?? str(flight.error) ?? null,
-    waitingOn: str(sc.waitingOn) ?? null,
-    startedAt: num(sc.startedAt) ?? num(flight.startedAt) ?? prev?.startedAt ?? null,
-    completedAt: num(sc.completedAt) ?? num(flight.completedAt) ?? prev?.completedAt ?? null,
-    workUrl: str(sc.workUrl) ?? str(links.work) ?? prev?.workUrl ?? null,
-    followUrl: str(sc.followUrl) ?? str(links.follow) ?? prev?.followUrl ?? null,
-    members: typeof topology.memberCount === "number" ? topology.memberCount : prev?.members ?? 0,
-    events
+    key: id ?? "task",
+    flightId: id,
+    title: title ?? name ?? "Scout task",
+    name: title ? name : null,
+    harness: str(sc.harness) ?? str(obj(meta.dispatchAck).harness) ?? str(meta.harness),
+    host: null,
+    mark,
+    status,
+    lead: null,
+    onYou: false,
+    since: num(sc.completedAt) ?? num(flight.completedAt) ?? num(sc.startedAt) ?? num(flight.startedAt),
+    canCancel: false,
+    wait: null,
+    said: isEnded(mark) ? str(sc.output) ?? str(flight.output) ?? str(sc.error) ?? str(flight.error) : null,
+    parts: [],
+    questions: [],
+    latest: [],
+    workUrl: str(sc.workUrl) ?? str(links.work),
+    followUrl: str(sc.followUrl) ?? str(links.follow)
   };
 }
-function steps(w) {
-  const index = { queued: 0, waking: 1, running: 2, waiting: 2, completed: 4, failed: 3, cancelled: 3 }[w.phase];
-  const labels = ["Sent", "Picked up", w.phase === "waiting" ? "Waiting" : "Working", w.phase === "failed" ? "Failed" : w.phase === "cancelled" ? "Cancelled" : "Done"];
-  return `<div class="c-steps">${labels.map((label, i) => {
-    const cls = i < index ? "done" : i === index ? w.phase === "failed" && i === 3 ? "bad" : "now" : "";
-    return `<div class="c-step ${cls}">${esc(label)}</div>`;
-  }).join("")}</div>`;
-}
-function eventTone(e) {
-  const kind = String(e.kind ?? "").toLowerCase();
-  if (kind.includes("fail") || kind.includes("error"))
-    return "bad";
-  if (kind.includes("wait") || kind.includes("approval"))
-    return "need";
-  return "done";
-}
-function who(w) {
-  const key = harnessKey(w.harness);
-  const label = !w.target || /^session-/i.test(w.target) ? w.targetDisplayName ?? w.target : w.target;
-  return [label, key ? harnessName(key) : w.harness, w.host].filter(Boolean).join(" · ") || null;
-}
-function toggleDetails() {
-  expanded = !expanded;
-  card.selected = null;
-  card.render();
-}
-function shortId(id) {
-  if (!id)
-    return null;
-  const parts = id.split("-");
-  return parts.length >= 2 ? parts[parts.length - 1] ?? id : id.slice(-6);
-}
 function draw() {
+  document.documentElement.style.setProperty("--l-phase", `${-(Math.round(performance.now()) % 2400)}ms`);
   if (failure) {
     if (failure.down)
       return card.noRuntime("Following an ask");
-    return header("Work") + empty("Scout could not read this ask.", failure.text) + card.footer(null, [openWork()]);
+    return noteHtml(`Scout could not read this task. ${failure.text}`);
   }
-  if (!work)
-    return header("Work", null, "sending…") + skeleton(1);
-  const w = work;
-  const terminal = TERMINAL.includes(w.phase);
-  const by = who(w);
-  const elapsed = w.startedAt ? age(w.startedAt) : "";
-  const fresh = terminal ? w.completedAt ? `${w.phase} ${age(w.completedAt)} ago` : w.phase : elapsed ? `${w.phase} · ${elapsed}` : w.phase;
-  const cancelAction = w.canCancel && !terminal && w.flightId && card.can("tools") ? { id: "cancel", label: cancelling ? "Cancelling…" : "Cancel", disabled: cancelling, run: cancel } : null;
-  if (isConciseInlineMode(expanded, card.displayMode)) {
-    const concise = pickConciseStatus(w);
-    const meta = [
-      concise.summary,
-      w.members > 1 ? plural(w.members, "worker") : null,
-      w.events.length > 0 ? plural(w.events.length, "step") : null
-    ].filter((part) => Boolean(part));
-    const row = {
-      key: "toggle",
-      tone: concise.tone,
-      title: w.title ?? by ?? "Ask",
-      meta,
-      detail: concise.detail,
-      age: age(concise.latestTs ?? (terminal ? w.completedAt : w.startedAt))
-    };
-    const footerNote = notice ?? (w.flightId ? `id ${shortId(w.flightId)}` : null);
-    return header("Work", by ?? shortId(w.flightId), fresh) + rows([row]) + card.footer(footerNote, [
-      cancelAction ?? { id: "details", label: "Details", run: toggleDetails },
-      openWork()
-    ]);
+  if (place !== "listed")
+    return place === "stub" ? stubHtml() : "";
+  if (!rows.length)
+    return noteHtml("Sending…");
+  const build = card.build;
+  return ledgerHtml({
+    rows,
+    more,
+    open,
+    notice,
+    cancelling,
+    canCall: card.can("tools"),
+    web: Boolean(card.web),
+    build: build?.stale ? `Scout ${build.version}, ${build.diskVersion} is installed` : build?.channel === "dev" ? `dev ${build.version}` : null
+  }) + (link ? `<div class="c-link-fallback">Open this link in a browser: <span class="c-sel">${esc(link)}</span></div>` : "");
+}
+function paint() {
+  const html = draw();
+  if (html === painted)
+    return;
+  painted = html;
+  const focused = document.activeElement?.dataset?.key;
+  card.render();
+  if (focused)
+    document.querySelector(`[data-key="${CSS.escape(focused)}"]`)?.focus();
+}
+function sendHeight() {
+  const root = document.documentElement;
+  root.style.height = "max-content";
+  const height = Math.ceil(root.getBoundingClientRect().height);
+  root.style.height = "";
+  card.app.sendSizeChanged({ width: Math.ceil(window.innerWidth), height });
+}
+function move(to) {
+  if (place === to)
+    return;
+  place = to;
+  paint();
+  sendHeight();
+}
+function fold() {
+  if (place !== "listed")
+    return;
+  move("folded");
+  setTimeout(() => {
+    if (place === "folded" && window.innerHeight > 1)
+      move("stub");
+  }, FOLD_CHECK_MS);
+}
+function act(key) {
+  const [verb, id] = [key.split(":", 1)[0], key.slice(key.indexOf(":") + 1)];
+  if (verb === "row") {
+    open = open === id ? null : id;
+    notice = link = null;
+    requestAnimationFrame(() => document.querySelector(".l-detail")?.animate({ opacity: [0, 1] }, 150));
+  } else if (verb === "cancel") {
+    cancel(id);
+  } else if (verb === "show") {
+    pinned = true;
+    move("listed");
+    schedule(0);
+  } else {
+    const row = rows.find((entry) => entry.key === id);
+    const url = verb === "open" ? row && workLink(row) : card.page(verb === "answer" ? "/inbox" : "/work");
+    if (url)
+      openLink(new URL(url));
   }
-  const recent = w.events.slice(-3).reverse().map((e) => ({
-    tone: eventTone(e),
-    title: cleanInlineStatus(str(e.summary), w.phase) ?? str(e.kind) ?? "Event",
-    meta: [str(e.source)],
-    age: age(e.ts)
-  }));
-  let body = `<div class="c-title">${esc(w.title ?? "Ask")}</div>`;
-  if (by)
-    body += `<div class="c-ctx" title="${esc(w.target ?? "")}">${esc(by)}${w.members > 1 ? ` · ${esc(plural(w.members, "worker"))}` : ""}</div>`;
-  body += steps(w);
-  if (w.phase === "waiting" && w.waitingOn)
-    body += `<div class="c-ask">${esc(w.waitingOn)}</div>`;
-  if (terminal && (w.error || w.answer))
-    body += `<div class="c-code">${esc((w.phase === "failed" ? w.error ?? w.answer : w.answer ?? w.error) ?? "")}</div>`;
-  if (recent.length)
-    body += group("Latest") + rows(recent);
-  return header("Work", w.flightId, fresh) + body + card.footer(notice, [
-    cancelAction ?? (card.displayMode !== "fullscreen" ? { id: "compact", label: "Compact", run: toggleDetails } : null),
-    openWork()
-  ]);
 }
-function openWork() {
-  const url = work ? workLink(work) : null;
-  return url ? { id: "open", label: "Open work", primary: true, run: () => card.open(url) } : null;
+async function openLink(url) {
+  link = await openWorkLink(card.app, url) === "opened" ? null : url.href;
+  paint();
 }
-async function cancel() {
-  if (!work?.flightId)
+async function cancel(id) {
+  if (cancelling)
     return;
   cancelling = true;
-  card.render();
+  paint();
   try {
-    const result = await card.call({ name: "scout_flight_cancel", arguments: { flightId: work.flightId } });
+    const result = await card.call({ name: "scout_flight_cancel", arguments: { flightId: id } });
     const sc = obj(result.structuredContent);
-    notice = str(sc.detail) ?? (sc.ok ? "Cancel requested." : resultText(result, 160) || "Scout could not cancel this ask.");
+    notice = sc.ok ? "Cancel requested." : str(sc.detail) ?? (resultText(result, 160) || "Scout could not cancel this task.");
   } catch {
-    notice = "Scout could not cancel this ask.";
+    notice = "Scout could not cancel this task.";
   }
   cancelling = false;
-  card.render();
+  paint();
   schedule(0);
 }
+var isLive = () => place === "listed" && rows.some((row) => !isEnded(row.mark));
 function delay() {
   if (errors)
-    return [5000, 1e4, 20000][Math.min(errors - 1, 2)];
-  if (quiet >= 2)
-    return [4000, 7000, 12000][Math.min(quiet - 2, 2)];
-  return 2500;
+    return [5000, 1e4, 20000, 60000][Math.min(errors - 1, 3)];
+  if (place !== "listed")
+    return 5 * 60000;
+  if (!isLive())
+    return Date.now() - changedAt < 10 * 60000 ? 15000 : 60000;
+  return quiet < 2 ? 2500 : quiet > 300 ? 60000 : [4000, 7000, 12000][Math.min(quiet - 2, 2)];
 }
 function schedule(ms = delay()) {
   if (timer)
     clearTimeout(timer);
-  timer = null;
-  if (!work?.flightId || TERMINAL.includes(work.phase) || !card.can("tools"))
-    return;
-  if (Date.now() - followStarted > 60 * 60000)
-    return;
-  timer = setTimeout(poll, ms);
+  timer = flightId && card.can("tools") ? setTimeout(() => void poll(), ms) : null;
 }
+var started = false;
 async function poll() {
   timer = null;
-  if (!work?.flightId)
+  if (document.hidden)
     return;
-  if (document.hidden) {
-    schedule(2500);
-    return;
-  }
+  const idle = started && !isLive();
   try {
-    const result = await card.call({ name: "scout_flight_tail", arguments: { flightId: work.flightId, limit: 15 } });
+    const result = await card.call({
+      name: "scout_flight_tail",
+      arguments: { flightId, card: { ...at ? { at } : {}, ...idle ? { idle } : {}, ...pinned ? { pinned } : {} } }
+    });
     if (result.isError)
       throw new Error("tail");
-    const before = JSON.stringify([work.phase, work.events.length, work.answer]);
-    work = merge(obj(result.structuredContent), work);
-    const after = JSON.stringify([work.phase, work.events.length, work.answer]);
-    quiet = before === after ? quiet + 1 : 0;
+    const ledger = obj(result.structuredContent).ledger;
     errors = 0;
-    card.render();
+    if (ledger?.superseded) {
+      fold();
+    } else if (ledger?.rows?.length) {
+      show(ledger.rows, ledger.more);
+    } else if (idle && place !== "listed") {
+      started = false;
+      return schedule(0);
+    } else {
+      paint();
+    }
+    started = true;
   } catch {
     errors += 1;
   }
   schedule();
 }
+function show(next, hidden) {
+  const same = JSON.stringify(next) === JSON.stringify(rows);
+  quiet = same ? quiet + 1 : 0;
+  if (!same)
+    changedAt = Date.now();
+  if (open && !next.some((row) => row.key === open))
+    open = next.find((row) => row.flightId === open)?.key ?? null;
+  rows = next;
+  more = hidden;
+  if (place === "listed")
+    paint();
+  else
+    move("listed");
+}
 function hydrate(result) {
+  at = num(obj(result._meta)[CARD_AT_META_KEY]) ?? at;
   if (result.isError) {
     failure = { text: resultText(result, 240) || "Scout did not answer.", down: runtimeUnavailable(result) };
-    card.render();
+    paint();
     return;
   }
   failure = null;
-  work = merge(obj(result.structuredContent), work);
-  followStarted = followStarted || Date.now();
-  card.render();
+  const own = ownRow(obj(result.structuredContent));
+  flightId = own.flightId ?? flightId;
+  if (!rows.length)
+    rows = [own];
+  paint();
   schedule(0);
 }
 document.addEventListener("visibilitychange", () => {
-  if (!document.hidden && work && !TERMINAL.includes(work.phase))
-    schedule(0);
+  if (document.hidden)
+    return;
+  changedAt = Date.now();
+  schedule(place === "listed" ? 0 : 3000);
 });
 card.start({ result: hydrate });
 </script>

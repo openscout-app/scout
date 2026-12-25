@@ -87,6 +87,7 @@ import type {
 } from "../lib/core/runtime-read.ts";
 import type { ProviderUsageReport } from "../lib/core/providers/usage-report.ts";
 import type { FleetProviderUsageReport, MachineProviderUsageResult } from "../lib/core/mesh/provider-quotas.ts";
+import type { LedgerReads } from "./apps/ledger-source.ts";
 import type { AddressQueryServiceDeps } from "./address-service.ts";
 import type { ToolUseCodeModeDeps } from "./code-mode.ts";
 
@@ -587,6 +588,8 @@ export type ScoutMcpDependencies = {
   getLocalNode?: (
     baseUrl: string,
   ) => Promise<{ id: string | null; name: string | null; hostName: string | null } | null>;
+  /** The runtime reads behind the Work card: one chat's tasks, their titles and what they wait on. */
+  ledgerReads?: (baseUrl: string) => LedgerReads;
   readLabelBrief: (
     label: string,
     baseUrl: string,

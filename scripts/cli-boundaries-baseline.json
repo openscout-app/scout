@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "description": "Shrink-only boundary ratchet for packages/cli/src (workspace escapes, layer inversions, sibling command edges, hot-path O(N) scans, cold-start heavy imports, command process.exit, bare service.ts files, uncurated @openscout/runtime imports, and broker/service.ts value fan-in). Counts may only decrease toward 0.",
-  "totalHits": 203,
+  "totalHits": 201,
   "rules": {
     "workspace_escape": {
       "packages/cli/src/cli/extensions/extension-descriptor-witness.ts": 1
@@ -63,7 +63,6 @@
       "packages/cli/src/cli/commands/auth.ts": 1,
       "packages/cli/src/cli/commands/board.ts": 2,
       "packages/cli/src/cli/commands/brief.ts": 1,
-      "packages/cli/src/cli/commands/browser.ts": 1,
       "packages/cli/src/cli/commands/computer-doctor.ts": 1,
       "packages/cli/src/cli/commands/computer-policy.ts": 1,
       "packages/cli/src/cli/commands/computer-start.ts": 1,
@@ -147,7 +146,6 @@
       "packages/cli/src/mcp/scout-mcp.ts": 1,
       "packages/cli/src/mcp/session-inventory-runtime.ts": 1,
       "packages/cli/src/mcp/tools/attachment-reader.ts": 1,
-      "packages/cli/src/mcp/tools/browser-tools.ts": 1,
       "packages/cli/src/mcp/tools/computer-tools.ts": 1,
       "packages/cli/src/mcp/tools/execute-tool.ts": 1,
       "packages/cli/src/mcp/tools/identity-messages-tools.ts": 1,

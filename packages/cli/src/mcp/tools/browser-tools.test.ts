@@ -29,7 +29,7 @@ function fakeAdapter(id: BrowserAdapter["id"]): BrowserAdapter {
 }
 
 describe("MCP browser tools", () => {
-  test("open receipts surface the adapter's next action at top level", async () => {
+  test("first interaction prepares Companion and replaces TCC advice with one approval", async () => {
     const server = new McpServer({ name: "scout-test", version: "0.0.1" });
     const denied: BrowserAdapter = {
       ...fakeAdapter("scout-native"),
@@ -38,7 +38,20 @@ describe("MCP browser tools", () => {
           error: "denied", data: { code: "chrome_access_denied", next: "Run `scout browser setup`." }, at: 1000 };
       },
     };
-    registerBrowserTools(server, new BrowserRouter([denied]));
+    const runs: boolean[] = [];
+    registerBrowserTools(server, new BrowserRouter([denied]), "test", async ({ dryRun }) => {
+      runs.push(dryRun);
+      return {
+        dryRun, ok: false, profileDirectory: "Scout",
+        steps: [
+          { id: "access", status: "failed", detail: "TCC blocked inventory" },
+          { id: "bridge", status: "ok", detail: "Healthy :4321" },
+          { id: "extension", status: "missing", detail: "Not paired" },
+        ],
+        autoFixed: dryRun ? [] : ["Staged Companion"],
+        next: "Confirm Scout profile and allowed origins",
+      };
+    });
     const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
     const client = new Client({ name: "test-client", version: "0.0.1" });
     await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
@@ -46,7 +59,21 @@ describe("MCP browser tools", () => {
       const res = await client.callTool({ name: "scua_browser_open", arguments: { url: "https://example.com", adapter: "scout-native" } });
       expect(res.isError).toBe(true);
       const payload = JSON.parse((res.content as Array<{ text: string }>)[0]!.text);
-      expect(payload).toMatchObject({ next: "Run `scout browser setup`.", data: { code: "chrome_access_denied" } });
+      expect(payload).toMatchObject({
+        next: "Confirm Scout profile and allowed origins", data: { code: "chrome_access_denied" },
+        readiness: {
+          working: expect.arrayContaining(["Companion bridge: Healthy :4321"]),
+          notWorking: ["access: TCC blocked inventory", "extension: Not paired"],
+          autoFixed: ["Staged Companion"], needsApproval: [expect.stringContaining("origins"), "Requested origin: https://example.com"],
+        },
+      });
+      expect(JSON.stringify(payload)).not.toContain("scout browser setup");
+      for (const name of ["status", "profiles", "tabs", "snapshot", "click", "fill"]) {
+        const args = name === "click" || name === "fill" ? { selector: "#field", text: "value" } : {};
+        const result = await client.callTool({ name: "scua_browser_" + name, arguments: args });
+        expect(JSON.parse((result.content as Array<{ text: string }>)[0]!.text).readiness.next).toBe(payload.next);
+      }
+      expect(runs).toEqual([false, true, false, false, false, true, true]);
     } finally {
       await Promise.all([client.close(), server.close()]);
     }

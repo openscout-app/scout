@@ -14,6 +14,9 @@ export const SCOUT_BUILD_META_KEY = "openscout/build";
 export const SCOUT_WEB_META_KEY = "openscout/web";
 /** Set to "unavailable" when a card's tool failed because the Scout runtime did not answer. */
 export const SCOUT_RUNTIME_META_KEY = "openscout/runtime";
+/** When the result that opens a Work card was made. It orders the cards of a chat, also after a reload. */
+export const SCOUT_CARD_AT_META_KEY = "openscout/card-at";
+const WORK_CARD_URI = "ui://scout/flight-tail.html";
 
 /** Errors that mean no runtime answered, as opposed to a runtime that answered with a refusal. */
 const RUNTIME_DOWN = /ECONNREFUSED|ENOENT|fetch failed|Unable to connect|socket connection was closed|connection refused|broker is not running|runtime is not running/iu;
@@ -103,6 +106,7 @@ export function installScoutMcpAppResultMeta(
     const added: Record<string, unknown> = {
       [SCOUT_BUILD_META_KEY]: buildMeta,
     };
+    if (ui?.resourceUri === WORK_CARD_URI) added[SCOUT_CARD_AT_META_KEY] = Date.now();
     const web = options.webOrigin?.();
     if (web) added[SCOUT_WEB_META_KEY] = web;
     if (typed.isError) {

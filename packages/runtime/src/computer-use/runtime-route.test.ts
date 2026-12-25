@@ -347,6 +347,30 @@ test("remote capture paths never create local folders or copies", async () => {
   expect(existsSync(folder)).toBe(false);
 });
 
+test("Agent Screen forwards app focus and child panel input for the helper to resolve under the lease", async () => {
+  const h = harness({
+    capabilities: { status: 200, body: { reachable: true, leased: true, methods: [...LEASED, ...SCREEN, "screen.focus"] } },
+    routes: {
+      "/drive/begin": begun("active"),
+      "/screen/open": () => ({ status: 200, body: { status: "open", screenId: "screen-1" } }),
+    },
+  });
+  const bundleId = "com.google.Chrome";
+  const panel = { bundleId: "com.apple.appkit.xpc.openAndSavePanelService", pid: 123 };
+  await h.client.driveBegin({ task: "Open file", targets: ["agent-screen", bundleId], tiers: ["read", "act"] });
+  await h.client.layerOpen({ apps: [bundleId] });
+  await h.client.focus({ bundleId });
+  const point = { x: 12, y: 34, windowId: 7, coordinateSpace: "windowLocal" as const, clickCount: 2 as const, button: "right" as const };
+  await h.client.act({ kind: "click", ...point });
+  await h.client.act({ kind: "key", target: panel, windowId: 7, key: "return" });
+  const lease = { leaseId: LEASE, driveToken: TOKEN };
+  expect(h.sent().slice(-3)).toEqual([
+    { method: "POST", path: "/screen/focus", body: { ...lease, screenId: "screen-1", bundleId } },
+    { method: "POST", path: "/click", body: { ...lease, ...point } },
+    { method: "POST", path: "/key", body: { ...lease, ...panel, windowId: 7, key: "return" } },
+  ]);
+});
+
 test("under a lease each agent screen tool goes to its screen route with the lease and token", async () => {
   const shot = join(dir, "agent-own", "snap.png");
   mkdirSync(join(dir, "agent-own"), { recursive: true });

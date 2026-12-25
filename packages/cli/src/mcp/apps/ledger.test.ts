@@ -1,0 +1,132 @@
+import { describe, expect, test } from "bun:test";
+import { countWords, timeOf } from "./ledger-row.ts";
+import { cleanTitle, compactTarget, isUsageEvent, latestStep, ledgerTitle, toLedgerRow, type LedgerTask } from "./ledger.ts";
+import { ledgerHtml } from "./ledger-view.ts";
+
+const NOW = 1_800_000_000_000;
+const ago = (minutes: number) => NOW - minutes * 60_000;
+
+function task(over: Partial<LedgerTask> = {}): LedgerTask {
+  return {
+    key: "inv-1", flightId: "flt-1-abc123", title: "Fix the login page", name: "builder", harness: "claude", host: "build-host",
+    phase: "running", canCancel: false, startedAt: ago(20), completedAt: null, operator: false, wait: null, output: null, error: null,
+    parts: [], questions: [], steps: [], workUrl: "http://127.0.0.1:1/work/w1", followUrl: null, ...over,
+  };
+}
+const part = (label: string, phase: LedgerTask["phase"], waitingOn: string | null = null) => ({ label, phase, waitingOn, since: waitingOn ? ago(8) : null });
+const question = { id: "q1", text: "Cover Android?", options: ["Yes", "No"], since: ago(4) };
+
+describe("title", () => {
+  test("comes from the work record, then the flight, then the short target", () => {
+    expect(ledgerTitle("Task: Ship the **docs**", "Flight title", "builder", "claude")).toBe("Ship the docs");
+    expect(ledgerTitle(null, " Flight title ", "builder", "claude")).toBe("Flight title");
+    expect(ledgerTitle(" ", undefined, compactTarget("builder.build-host"), "claude")).toBe("builder");
+    expect(ledgerTitle(null, null, compactTarget("session-abc123-def456"), "codex")).toBe("Codex session");
+    expect(ledgerTitle(null, null, null, null)).toBe("Scout task");
+  });
+
+  test("drops the markup an ask's first line carries, and never shows a session id as a name", () => {
+    expect(cleanTitle("\n## Task: `Fix` the build\nMore detail")).toBe("Fix the build");
+    expect(compactTarget("session-abc123-def456.build-host", "reviewer.build-host")).toBe("reviewer");
+    expect(compactTarget("session-abc123-def456", "session-abc123-def456")).toBeNull();
+    expect(compactTarget("operator")).toBe("you");
+  });
+});
+
+describe("status", () => {
+  test("never shows a token count, an acknowledgement or a marker as the latest step", () => {
+    const noise = [
+      { kind: "system", summary: "tokens · 465368" }, { kind: "usage", summary: "465368" }, { kind: "assistant", summary: "tokens" },
+      { kind: "assistant", summary: "[assistant]" }, { kind: "tool-result", summary: "res: ok" }, { kind: "running", summary: "builder is still working." },
+      { kind: "assistant", summary: "session-abc123-def456 acknowledged via steer." },
+    ];
+    expect(noise.slice(0, 3).every(isUsageEvent)).toBe(true);
+    expect(isUsageEvent({ kind: "assistant", summary: "Tokens now refresh on login" })).toBe(false);
+    expect(latestStep([{ kind: "assistant", summary: "Running the tests" }, ...noise])).toBe("Running the tests");
+    expect(toLedgerRow(task({ steps: noise })).status).toBe("Working");
+    expect(toLedgerRow(task({ steps: [{ kind: "lifecycle", summary: "Dispatched to builder" }, { kind: "session", summary: "Session attached" }] }))).toMatchObject({
+      status: "Working", latest: [{ text: "Picked up" }, { text: "Sent" }],
+    });
+  });
+
+  test("prefers what the agent said to the command it ran", () => {
+    expect(latestStep([{ kind: "assistant", summary: "Running the tests. Then the docs." }, { kind: "tool", summary: "cd /repo && bun test" }])).toBe("Running the tests.");
+    expect(latestStep([{ kind: "tool", summary: "cd /repo && bun test" }])).toBe("bun test");
+  });
+
+  test("says what a stuck part waits on while the task still reads as working", () => {
+    const row = toLedgerRow(task({ parts: [part("Claude listing", "completed"), part("Codex listing", "running"), part("Cursor listing", "running"), part("Store listing", "waiting", "Chrome")] }));
+    expect(row).toMatchObject({ mark: "part", lead: "1 of 4 waiting on ", status: "Chrome", onYou: false });
+    expect(row.parts[3]).toEqual({ label: "Store listing", state: "Chrome", waits: true, since: ago(8) });
+    expect(row.parts[0]).toMatchObject({ state: "Done", waits: false });
+    expect(countWords([row])).toBe("1 working");
+  });
+
+  test("counts the open questions of a task that goes on, and says who a stopped one waits on", () => {
+    expect(toLedgerRow(task({ questions: [question] }))).toMatchObject({ mark: "part", status: "1 question waiting", onYou: true });
+    expect(toLedgerRow(task({ questions: [question, { ...question, id: "q2" }] })).status).toBe("2 questions waiting");
+    expect(toLedgerRow(task({ phase: "waiting", questions: [question] }))).toMatchObject({ mark: "waiting", status: "Waiting on you" });
+    expect(toLedgerRow(task({ operator: true, phase: "queued" }))).toMatchObject({ mark: "waiting", status: "Waiting on you" });
+    const waits = (kind: "permission" | "question" | "review" | null, text = "The API key") => toLedgerRow(task({ phase: "waiting", wait: { kind, text, since: ago(3) } }));
+    expect([waits("permission").status, waits("question").status, waits("review").status, waits(null).status, waits(null, "Waiting for a turn").status])
+      .toEqual(["Waiting for approval", "1 question waiting", "Waiting for review", "Waiting on The API key", "Waiting for a turn"]);
+    expect(waits(null)).toMatchObject({ since: ago(3), wait: { text: "The API key", since: ago(3) }, onYou: false });
+  });
+
+  test("ends with the first sentence of the answer or the error", () => {
+    const done = toLedgerRow(task({ phase: "completed", completedAt: ago(3), output: "The page lists stuck parts. All checks pass." }));
+    expect(done).toMatchObject({ mark: "done", status: "The page lists stuck parts.", said: "The page lists stuck parts. All checks pass." });
+    expect(timeOf(done, NOW)).toBe("3m ago");
+    expect(toLedgerRow(task({ phase: "completed", output: "builder replied." })).status).toBe("Done");
+    expect(toLedgerRow(task({ phase: "failed", error: "Didn't finish: session-abc123-def456 moved on." })).status).toBe("Didn't finish: the session moved on.");
+    expect(timeOf(toLedgerRow(task()), NOW)).toBe("20m");
+  });
+
+  test("counts say waiting on you only when every waiting task is the operator's", () => {
+    const you = { mark: "waiting", onYou: true } as const;
+    const other = { mark: "waiting", onYou: false } as const;
+    const rest = [{ mark: "part", onYou: false }, { mark: "starting", onYou: false }, { mark: "done", onYou: false }, { mark: "failed", onYou: false }] as const;
+    expect(countWords([you, ...rest])).toBe("1 waiting on you · 2 working · 1 done · 1 stopped");
+    expect(countWords([you, other])).toBe("2 waiting");
+  });
+});
+
+describe("markup", () => {
+  const draw = (rows = [toLedgerRow(task())], over = {}) => ledgerHtml({ rows, more: 0, open: null, canCall: true, web: true, now: NOW, ...over });
+
+  test("one task has no header; several share one header with counts and one link out", () => {
+    expect(draw()).not.toContain("<header");
+    const html = draw([toLedgerRow(task()), toLedgerRow(task({ key: "inv-2", phase: "completed" }))]);
+    expect(html).toContain("<b>Work</b>");
+    expect(html).toContain("1 working · 1 done");
+    expect(html).toMatch(/data-key="scout"[^>]*role="link"[^>]*aria-label="Open Scout"[^>]*>Scout <svg/u);
+    expect(draw([toLedgerRow(task()), toLedgerRow(task({ key: "inv-2" }))], { web: false })).not.toContain('data-key="scout"');
+  });
+
+  test("names the agent once, and not beside a title that already is its name", () => {
+    expect(draw()).toContain("<small>builder</small>");
+    expect(draw([toLedgerRow(task({ title: "builder" }))])).not.toContain("<small>");
+  });
+
+  test("a row opens under itself with the question, its options as text and links to Scout", () => {
+    const html = draw([toLedgerRow(task({ questions: [question], canCancel: true }))], { open: "inv-1" });
+    expect(html).toContain('aria-expanded="true"');
+    expect(html).toContain("Cover Android?");
+    expect(html).toContain("Yes / No · waiting 4m");
+    expect(html).toContain('data-key="answer"');
+    expect(html).toContain('data-key="cancel:flt-1-abc123"');
+    expect(html).toContain("Open work");
+    expect(html).toContain("Claude Code · build-host · abc123");
+    expect(html).not.toMatch(/<button|<input|<form/u);
+    expect(draw([toLedgerRow(task({ canCancel: true }))], { open: "inv-1", canCall: false })).not.toContain("cancel:");
+  });
+
+  test("escapes every string an agent can write", () => {
+    const evil = `<img src=x onerror="a()">`;
+    const row = toLedgerRow(task({
+      title: evil, name: evil, harness: evil, host: evil, questions: [{ ...question, text: evil, options: [evil] }], parts: [part(evil, "waiting", evil), part(evil, "running")],
+      steps: [{ kind: "assistant", summary: evil, ts: NOW }], key: evil,
+    }));
+    expect(draw([row, { ...row, mark: "done", said: evil }], { open: evil, notice: evil })).not.toContain("<img");
+  });
+});
