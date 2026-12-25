@@ -116,32 +116,39 @@ Until Antigravity implements native SEP-3415 turn wakeups, the
   `GET /v1/events` against the persisted watermark on reconnect.
 - **Thread mapping:**
   1. **Direct flight ownership:** `scout mcp` captures Antigravity's per-call
-     `_meta["antigravity.google/conversation_id"]` (validated UUID, gated to
-     trusted local callers — never remote mesh principals) and CLI calls read
-     `ANTIGRAVITY_CONVERSATION_ID`, stamping `replyToSessionId` and
-     `replyToSessionHarness: "antigravity"` on every Scout ask/flight.
+     `_meta["antigravity.google/conversation_id"]` and
+     `_meta["antigravity.google/root_conversation_id"]` (validated UUIDs, gated
+     to trusted local callers — never remote mesh principals) and CLI calls read
+     `ANTIGRAVITY_CONVERSATION_ID`, stamping `replyToSessionId`,
+     `replyToSessionHarness: "antigravity"`, and (when distinct)
+     `antigravityRootConversationId` on every Scout ask/flight.
   2. **Immutable origin-message bindings:** Whenever an Antigravity thread
      sends a Scout ask, the sidecar records an immutable
      `originMessageId -> { antigravityConversationId, requesterActorId }`
-     binding in `${ANTIGRAVITY_EXECUTABLE_DATA_DIR}/state.json`. Outbound ask
-     envelopes and `scout-reply` task replies never self-echo or double-deliver,
-     while genuine `scout-conversation-reply` messages (`reply({ to })`) route
-     unambiguously by `replyToMessageId` even across concurrent sessions sharing
-     one Scout DM.
-  3. **Per-child subagent-to-root fallback:** While looking up a target thread
-     via `agentapi get-conversation-metadata`, the sidecar records
-     `conversationRoots[childId] = rootConversationId` (strictly per-child,
-     never inherited across distinct sessions). If a short-lived Antigravity
-     subagent exits before its Scout flight finishes, delivery falls back
-     cleanly to its own parent root thread.
+     binding in `${ANTIGRAVITY_EXECUTABLE_DATA_DIR}/state.json`. Client-supplied
+     message metadata cannot redirect delivery; outbound ask envelopes and
+     `scout-reply` task replies never self-echo or double-deliver, while genuine
+     `scout-conversation-reply` messages (`reply({ to })`) route unambiguously
+     by `replyToMessageId` even across concurrent sessions sharing one Scout DM.
+  3. **Per-child subagent-to-root fallback:** The sidecar preserves
+     `antigravityRootConversationId` from flight metadata and also records
+     `conversationRoots[childId] = rootConversationId` from
+     `agentapi get-conversation-metadata` (strictly per-child, never inherited
+     across distinct sessions). If a short-lived Antigravity subagent exits
+     before its Scout flight finishes, delivery falls back cleanly to its own
+     parent root thread.
   4. **Explicit subscriptions:** Optional hot-reloaded
      `${ANTIGRAVITY_EXECUTABLE_DATA_DIR}/subscriptions.json` for watching rooms,
-     channels, work items, or specific flights.
+     channels (including peer `tell` FYIs), work items, or specific flights.
 - **Delivery & safety:** Wakes the originating thread via
-  `agentapi send-message --title=...` with bounded transient retries, sanitized
-  error logging (never echoing command args/payloads), durable dedupe in
-  `state.json`, `replyMode: "none"` opt-out, inline-wait suppression unless
-  `requesterTimedOut: true`, and explicit untrusted-data framing.
+  `agentapi send-message --title=...` with bounded transient retries, a
+  persisted pending-delivery retry queue (independent of the SSE observation
+  watermark), sanitized error logging (never echoing command args/payloads),
+  durable dedupe in `state.json` (with protocol `waitingOn` blocker keys), and
+  explicit untrusted-data framing. `replyMode: "notify"` (the default for
+  `ask`) wakes automatically; `replyMode: "none"` opts out; `replyMode: "inline"`
+  (`wait: true`) returns synchronously to the tool call and only wakes via the
+  sidecar if the broker marks `requesterTimedOut: true`.
 
 ### Integration plan when Antigravity ships SEP-3415 MCP Events
 

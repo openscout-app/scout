@@ -14,6 +14,7 @@ import {
   DeliveredStateStore,
   SseParser,
   SubscriptionRegistry,
+  flushPendingDeliveries,
   processControlEvent,
   resolveAgentApiBin,
 } from "./bridge.mjs";
@@ -99,6 +100,7 @@ async function streamLoop(signal, deps) {
 
       log("connected to Scout broker event stream");
       backoffMs = INITIAL_BACKOFF_MS;
+      await flushPendingDeliveries(deps);
       await reconcileMissedEvents(signal, deps);
 
       const parser = new SseParser();
@@ -157,12 +159,28 @@ async function main() {
   });
 
   log(`started (broker=${BROKER_URL}, dataDir=${DATA_DIR}, agentapi=${agentapiBin}, dryRun=${DRY_RUN})`);
-  await streamLoop(controller.signal, {
+  const deps = {
     stateStore,
     subscriptionRegistry,
     deliverer,
     log,
-  });
+  };
+  let flushing = false;
+  const retryTimer = setInterval(() => {
+    if (controller.signal.aborted || flushing || stateStore.pendingCount === 0) return;
+    flushing = true;
+    flushPendingDeliveries(deps)
+      .catch(() => {})
+      .finally(() => {
+        flushing = false;
+      });
+  }, 5000);
+  retryTimer.unref?.();
+  try {
+    await streamLoop(controller.signal, deps);
+  } finally {
+    clearInterval(retryTimer);
+  }
 }
 
 main().catch((error) => {

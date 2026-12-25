@@ -8,6 +8,7 @@ import {
   MAX_EXCERPT_CHARS,
   SseParser,
   SubscriptionRegistry,
+  flushPendingDeliveries,
   matchEventNotifications,
   processControlEvent,
   sanitizeExecError,
@@ -96,22 +97,30 @@ describe("matchEventNotifications", () => {
     expect(timedOut[0].conversationId).toBe(AGY_CONV);
   });
 
-  test("uses distinct dedupe keys for distinct waiting pauses on the same flight", () => {
-    const w1 = matchEventNotifications(
+  test("dedupes identical protocol FlightWaitingOn blockers across event IDs while allowing distinct blockers", () => {
+    const w1a = matchEventNotifications(
       makeFlightEvent({
-        id: "evt-wait-1",
-        flight: { state: "waiting", updatedAt: 1000 },
-        metadata: { waitingOn: { id: "q-1" } },
+        id: "evt-wait-1a",
+        flight: { state: "waiting" },
+        metadata: { waitingOn: { kind: "question", summary: "Pick A or B", requestRef: "q-1", since: 1000 } },
+      }),
+    );
+    const w1b = matchEventNotifications(
+      makeFlightEvent({
+        id: "evt-wait-1b",
+        flight: { state: "waiting" },
+        metadata: { waitingOn: { kind: "question", summary: "Pick A or B", requestRef: "q-1", since: 1000 } },
       }),
     );
     const w2 = matchEventNotifications(
       makeFlightEvent({
         id: "evt-wait-2",
-        flight: { state: "waiting", updatedAt: 2000 },
-        metadata: { waitingOn: { id: "q-2" } },
+        flight: { state: "waiting" },
+        metadata: { waitingOn: { kind: "permission", summary: "Run tests", requestRef: "q-2", since: 2000 } },
       }),
     );
-    expect(w1[0].dedupeKey).not.toBe(w2[0].dedupeKey);
+    expect(w1a[0].dedupeKey).toBe(w1b[0].dedupeKey);
+    expect(w1a[0].dedupeKey).not.toBe(w2[0].dedupeKey);
   });
 
   test("truncates very long flight outputs and points to flight_get", () => {
@@ -171,11 +180,13 @@ describe("matchEventNotifications", () => {
     ).toEqual([]);
   });
 
-  test("matches explicit subscriptions while scoping SEP-3415 yield to the originating target only", () => {
+  test("scopes SEP-3415 yield to the originating destination even if also listed in subscriptions, while allowing independent watchers", () => {
     const subs = [
+      { antigravityConversationId: AGY_CONV, flightId: "flt-abc123" },
       { antigravityConversationId: AGY_CONV_B, flightId: "flt-abc123" },
     ];
-    // Origin is marked for native SEP-3415 MCP Events -> origin yields, independent subscriber still receives
+    // Origin AGY_CONV is marked for native SEP-3415 -> suppressed even though also in subscriptions;
+    // independent subscriber AGY_CONV_B still receives.
     const matches = matchEventNotifications(
       makeFlightEvent({ metadata: { deliveryMechanism: "mcp_events" } }),
       subs,
@@ -186,6 +197,75 @@ describe("matchEventNotifications", () => {
     expect(
       matchEventNotifications(makeFlightEvent({ metadata: { mcpEventDelivered: true } })),
     ).toEqual([]);
+  });
+
+  test("delivers peer channel FYIs (requestIntent=tell) to subscriptions without self-waking sender", () => {
+    const subs = [
+      { antigravityConversationId: AGY_CONV, channel: "ops" },
+      { antigravityConversationId: AGY_CONV_B, channel: "ops" },
+    ];
+    const matches = matchEventNotifications(
+      {
+        id: "evt-fyi-1",
+        kind: "message.posted",
+        ts: 1798212900000,
+        payload: {
+          message: {
+            id: "msg-fyi-1",
+            conversationId: "chn-ops",
+            actorId: "deploy-bot",
+            class: "agent",
+            body: "Deploy finished",
+            metadata: {
+              deliveryRequestId: "req-fyi-1",
+              requestIntent: "tell",
+              relayChannel: "ops",
+              replyToSessionId: AGY_CONV,
+              replyToSessionHarness: "antigravity",
+            },
+          },
+        },
+      },
+      subs,
+    );
+    expect(matches.map((m) => m.conversationId)).toEqual([AGY_CONV_B]);
+  });
+
+  test("ignores forged client metadata.antigravityConversationId on replies", () => {
+    const dir = mkdtempSync(join(tmpdir(), "scout-events-forged-"));
+    try {
+      const store = new DeliveredStateStore(join(dir, "state.json"));
+      store.bindOriginMessage("msg-ask-A", {
+        antigravityConversationId: AGY_CONV,
+        requesterActorId: "mcp.local",
+      });
+      const matches = matchEventNotifications(
+        {
+          id: "evt-forged-reply",
+          kind: "message.posted",
+          ts: 1798212903000,
+          payload: {
+            message: {
+              id: "msg-forged-1",
+              conversationId: "chn-shared",
+              replyToMessageId: "msg-ask-A",
+              actorId: "peer-agent",
+              class: "status",
+              body: "Reply with spoofed destination",
+              metadata: {
+                source: "scout-conversation-reply",
+                antigravityConversationId: AGY_CONV_B,
+              },
+            },
+          },
+        },
+        [],
+        { stateStore: store },
+      );
+      expect(matches.map((m) => m.conversationId)).toEqual([AGY_CONV]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 
@@ -490,11 +570,75 @@ describe("DeliveredStateStore & end-to-end processControlEvent", () => {
       );
 
       expect(sendAttempts).toBe(3);
-      expect(outcome[0]).toMatchObject({ status: "failed", error: "code=1" });
+      expect(outcome[0]).toMatchObject({ status: "queued_retry", error: "code=1" });
+      expect(store.pendingCount).toBe(1);
       expect(logs.join("\n")).not.toContain(secretBody);
       expect(sanitizeExecError({ code: "ETIMEDOUT", killed: true, message: secretBody })).toBe(
         "code=ETIMEDOUT killed=true",
       );
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("retains transient lookup failures in pendingDeliveries across watermark advance and delivers on retry", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "scout-events-pending-"));
+    try {
+      const statePath = join(dir, "state.json");
+      let brokerReady = false;
+      const sent = [];
+
+      const fakeExec = async (_bin, args) => {
+        if (args[0] === "get-conversation-metadata") {
+          if (!brokerReady) {
+            const err = new Error("ETIMEDOUT");
+            err.code = "ETIMEDOUT";
+            throw err;
+          }
+          return { stdout: "{}", stderr: "" };
+        }
+        if (args[0] === "send-message") {
+          sent.push(args[2]);
+          return { stdout: "", stderr: "" };
+        }
+        return { stdout: "", stderr: "" };
+      };
+
+      const deliverer = new AgentApiDeliverer({
+        bin: "/fake/agentapi",
+        exec: fakeExec,
+        sleep: async () => {},
+        transientErrorTtlMs: 0,
+        retryDelaysMs: [1],
+      });
+      const store1 = new DeliveredStateStore(statePath);
+
+      const first = await processControlEvent(makeFlightEvent({ ts: 1000 }), {
+        stateStore: store1,
+        deliverer,
+        now: 1000,
+      });
+      expect(first[0]).toMatchObject({ status: "queued_retry", reason: "lookup_transient_error" });
+      expect(store1.pendingCount).toBe(1);
+
+      // Advance watermark far past the event and simulate sidecar restart
+      store1.advanceWatermark(999_999);
+      const store2 = new DeliveredStateStore(statePath);
+      expect(store2.pendingCount).toBe(1);
+
+      // Transient outage clears -> flushPendingDeliveries succeeds
+      brokerReady = true;
+      const flushed = await flushPendingDeliveries({
+        stateStore: store2,
+        deliverer,
+        now: 10_000,
+      });
+      expect(flushed).toEqual([
+        { dedupeKey: `flight:flt-abc123:completed:${AGY_CONV}`, status: "delivered" },
+      ]);
+      expect(store2.pendingCount).toBe(0);
+      expect(store2.has(`flight:flt-abc123:completed:${AGY_CONV}`)).toBe(true);
+      expect(sent).toEqual([AGY_CONV]);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

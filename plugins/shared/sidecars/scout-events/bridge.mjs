@@ -27,6 +27,8 @@ export const MAX_EXCERPT_CHARS = 3500;
 export const MAX_DELIVERED_KEYS = 1000;
 export const MAX_MESSAGE_BINDINGS = 400;
 export const MAX_CONVERSATION_ROOTS = 200;
+export const MAX_PENDING_DELIVERIES = 100;
+export const PENDING_RETRY_BACKOFF_MS = [5_000, 15_000, 45_000, 120_000, 300_000];
 
 const ANTIGRAVITY_UUID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -133,10 +135,12 @@ export class DeliveredStateStore {
   #maxKeys;
   #maxMessageBindings;
   #maxConversationRoots;
+  #maxPending;
   #keys = [];
   #keySet = new Set();
   #messageBindings = new Map();
   #conversationRoots = new Map();
+  #pendingDeliveries = new Map();
   #lastEventTs = 0;
 
   constructor(
@@ -145,12 +149,14 @@ export class DeliveredStateStore {
       maxKeys = MAX_DELIVERED_KEYS,
       maxMessageBindings = MAX_MESSAGE_BINDINGS,
       maxConversationRoots = MAX_CONVERSATION_ROOTS,
+      maxPending = MAX_PENDING_DELIVERIES,
     } = {},
   ) {
     this.#filePath = filePath;
     this.#maxKeys = maxKeys;
     this.#maxMessageBindings = maxMessageBindings;
     this.#maxConversationRoots = maxConversationRoots;
+    this.#maxPending = maxPending;
     this.#load();
   }
 
@@ -203,6 +209,29 @@ export class DeliveredStateStore {
           .slice(-this.#maxConversationRoots);
         for (const [childId, rootId] of entries) {
           this.#conversationRoots.set(childId, rootId);
+        }
+      }
+      if (raw?.pendingDeliveries && typeof raw.pendingDeliveries === "object") {
+        const entries = Object.entries(raw.pendingDeliveries)
+          .filter(
+            ([key, value]) =>
+              typeof key === "string"
+              && key.length > 0
+              && !this.#keySet.has(key)
+              && value
+              && typeof value === "object"
+              && value.notification
+              && typeof value.notification === "object"
+              && Boolean(validAntigravityConversationId(value.notification.conversationId)),
+          )
+          .slice(-this.#maxPending);
+        for (const [key, value] of entries) {
+          this.#pendingDeliveries.set(key, {
+            notification: value.notification,
+            eventTs: Number(value.eventTs) || 0,
+            attempts: Number(value.attempts) || 0,
+            nextRetryAt: Number(value.nextRetryAt) || 0,
+          });
         }
       }
       if (typeof raw?.lastEventTs === "number" && Number.isFinite(raw.lastEventTs)) {
@@ -277,8 +306,61 @@ export class DeliveredStateStore {
     }
   }
 
+  enqueuePending(notification, eventTs = Date.now(), now = Date.now()) {
+    const key = trimmedString(notification?.dedupeKey);
+    if (!key || this.#keySet.has(key)) return null;
+    const prev = this.#pendingDeliveries.get(key);
+    const attempts = (prev?.attempts ?? 0) + 1;
+    if (attempts > PENDING_RETRY_BACKOFF_MS.length) {
+      this.#pendingDeliveries.delete(key);
+      this.#persist();
+      return null;
+    }
+    const delayMs = PENDING_RETRY_BACKOFF_MS[attempts - 1];
+    const entry = {
+      notification,
+      eventTs: Number(eventTs) || prev?.eventTs || now,
+      attempts,
+      nextRetryAt: now + delayMs,
+    };
+    this.#pendingDeliveries.delete(key);
+    this.#pendingDeliveries.set(key, entry);
+    while (this.#pendingDeliveries.size > this.#maxPending) {
+      const oldestKey = this.#pendingDeliveries.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.#pendingDeliveries.delete(oldestKey);
+    }
+    this.#persist();
+    return entry;
+  }
+
+  removePending(key) {
+    if (!key || !this.#pendingDeliveries.has(key)) return;
+    this.#pendingDeliveries.delete(key);
+    this.#persist();
+  }
+
+  duePending(now = Date.now()) {
+    const due = [];
+    for (const [key, entry] of this.#pendingDeliveries.entries()) {
+      if (this.#keySet.has(key)) {
+        this.#pendingDeliveries.delete(key);
+        continue;
+      }
+      if (entry.nextRetryAt <= now) {
+        due.push(entry);
+      }
+    }
+    return due;
+  }
+
+  get pendingCount() {
+    return this.#pendingDeliveries.size;
+  }
+
   markDelivered(key, eventTs = Date.now()) {
     if (!key) return;
+    this.#pendingDeliveries.delete(key);
     if (!this.#keySet.has(key)) {
       this.#keys.push(key);
       this.#keySet.add(key);
@@ -316,11 +398,12 @@ export class DeliveredStateStore {
         tmpPath,
         JSON.stringify(
           {
-            version: 3,
+            version: 4,
             lastEventTs: this.#lastEventTs,
             deliveredKeys: this.#keys,
             messageBindings: Object.fromEntries(this.#messageBindings.entries()),
             conversationRoots: Object.fromEntries(this.#conversationRoots.entries()),
+            pendingDeliveries: Object.fromEntries(this.#pendingDeliveries.entries()),
           },
           null,
           2,
@@ -562,16 +645,20 @@ function subscriptionMatchesMessage(sub, message) {
   return true;
 }
 
-function buildFlightDedupeKey(flight, state, targetConversationId, eventId = "") {
+function buildFlightDedupeKey(flight, state, targetConversationId) {
   if (state === "waiting") {
     const meta = flight.metadata ?? {};
+    const waitingOn = meta.waitingOn && typeof meta.waitingOn === "object"
+      ? meta.waitingOn
+      : (flight.waitingOn && typeof flight.waitingOn === "object" ? flight.waitingOn : null);
     const blockerToken =
-      trimmedString(meta.waitingOn?.id)
-      || trimmedString(meta.waitingOn?.requestId)
+      trimmedString(waitingOn?.requestRef)
+      || trimmedString(waitingOn?.replyMessageId)
+      || (typeof waitingOn?.since === "number" && Number.isFinite(waitingOn.since)
+        ? `since-${waitingOn.since}`
+        : "")
       || trimmedString(meta.replyMessageId)
       || (meta.taskFinalReplyRevision !== undefined ? `rev-${meta.taskFinalReplyRevision}` : "")
-      || (flight.updatedAt ? `ts-${flight.updatedAt}` : "")
-      || trimmedString(eventId)
       || "waiting";
     return `flight:${flight.id}:waiting:${blockerToken}:${targetConversationId}`;
   }
@@ -581,7 +668,7 @@ function buildFlightDedupeKey(flight, state, targetConversationId, eventId = "")
 function formatFlightNotification(
   flight,
   targetConversationId,
-  { fallbackConversationId = "", eventId = "" } = {},
+  { fallbackConversationId = "" } = {},
 ) {
   const meta = flight.metadata ?? {};
   const state = trimmedString(flight.state).toLowerCase() || "updated";
@@ -615,7 +702,7 @@ function formatFlightNotification(
   }
 
   return {
-    dedupeKey: buildFlightDedupeKey(flight, state, targetConversationId, eventId),
+    dedupeKey: buildFlightDedupeKey(flight, state, targetConversationId),
     conversationId: targetConversationId,
     ...(fallbackConversationId && fallbackConversationId !== targetConversationId
       ? { fallbackConversationId }
@@ -705,18 +792,23 @@ export function matchEventNotifications(event, subscriptions = [], { stateStore 
       || (replyMode === "inline" && meta.requesterTimedOut !== true);
     const suppressedByNativeMcp = isHandledByNativeMcpEventsForOrigin(meta);
 
-    if (directConversationId && !suppressedByReplyMode && !suppressedByNativeMcp) {
-      const fallbackConversationId =
-        resolveRootAntigravityId(meta)
-        || stateStore?.getRootConversationId?.(directConversationId)
-        || "";
-      seenTargets.add(directConversationId);
-      notifications.push(
-        formatFlightNotification(flight, directConversationId, {
-          fallbackConversationId,
-          eventId: event.id,
-        }),
-      );
+    if (directConversationId) {
+      if (suppressedByNativeMcp) {
+        // Reserve the originating destination so a matching subscription for the
+        // same thread cannot re-enable duplicate delivery; independent watchers still fire.
+        seenTargets.add(directConversationId);
+      } else if (!suppressedByReplyMode) {
+        const fallbackConversationId =
+          resolveRootAntigravityId(meta)
+          || stateStore?.getRootConversationId?.(directConversationId)
+          || "";
+        seenTargets.add(directConversationId);
+        notifications.push(
+          formatFlightNotification(flight, directConversationId, {
+            fallbackConversationId,
+          }),
+        );
+      }
     }
 
     for (const sub of subscriptions) {
@@ -725,7 +817,7 @@ export function matchEventNotifications(event, subscriptions = [], { stateStore 
       if (subscriptionMatchesFlight(sub, flight)) {
         seenTargets.add(targetId);
         notifications.push(
-          formatFlightNotification(flight, targetId, { eventId: event.id }),
+          formatFlightNotification(flight, targetId),
         );
       }
     }
@@ -740,11 +832,8 @@ export function matchEventNotifications(event, subscriptions = [], { stateStore 
     const meta = message.metadata ?? {};
     const msgClass = trimmedString(message.class).toLowerCase();
     const isConversationReply = trimmedString(meta.source) === "scout-conversation-reply";
+    const outboundRequest = isOutboundRequestEnvelope(meta);
 
-    // Outbound asks carry the caller's return address, never an inbound destination.
-    if (isOutboundRequestEnvelope(meta)) {
-      return [];
-    }
     // Keep genuine conversation replies (which the broker posts with class="status"),
     // while ignoring generic status noise.
     if (msgClass === "status" && !isConversationReply) {
@@ -757,41 +846,40 @@ export function matchEventNotifications(event, subscriptions = [], { stateStore 
 
     const suppressedByNativeMcp = isHandledByNativeMcpEventsForOrigin(meta);
 
-    // 1. Explicit direct target (never using replyToSessionId return addresses).
-    const explicitTarget = validAntigravityConversationId(meta.antigravityConversationId);
-    if (explicitTarget && !suppressedByNativeMcp) {
-      const fallbackConversationId =
-        resolveRootAntigravityId(meta)
-        || stateStore?.getRootConversationId?.(explicitTarget)
-        || "";
-      seenTargets.add(explicitTarget);
-      notifications.push(
-        formatMessageNotification(message, explicitTarget, { fallbackConversationId }),
-      );
+    if (outboundRequest) {
+      // Never wake the outbound sender's own thread, but allow independent
+      // subscriptions (e.g. a peer channel FYI with requestIntent="tell") to match.
+      const senderAgyId = resolveFlightOwnerAntigravityId(meta);
+      if (senderAgyId) {
+        seenTargets.add(senderAgyId);
+      }
+    } else {
+      // Unambiguous reply routing via immutable origin-message binding (`replyToMessageId`).
+      // Client-supplied `metadata.antigravityConversationId` is intentionally NOT trusted here.
+      const replyToMessageId = trimmedString(message.replyToMessageId);
+      const originBinding = replyToMessageId && stateStore?.getMessageBinding
+        ? stateStore.getMessageBinding(replyToMessageId)
+        : null;
+      if (
+        originBinding
+        && trimmedString(message.actorId) !== trimmedString(originBinding.requesterActorId)
+      ) {
+        if (suppressedByNativeMcp) {
+          seenTargets.add(originBinding.antigravityConversationId);
+        } else if (!seenTargets.has(originBinding.antigravityConversationId)) {
+          const fallbackConversationId =
+            stateStore?.getRootConversationId?.(originBinding.antigravityConversationId) || "";
+          seenTargets.add(originBinding.antigravityConversationId);
+          notifications.push(
+            formatMessageNotification(message, originBinding.antigravityConversationId, {
+              fallbackConversationId,
+            }),
+          );
+        }
+      }
     }
 
-    // 2. Unambiguous reply routing via immutable origin-message binding (`replyToMessageId`).
-    const replyToMessageId = trimmedString(message.replyToMessageId);
-    const originBinding = replyToMessageId && stateStore?.getMessageBinding
-      ? stateStore.getMessageBinding(replyToMessageId)
-      : null;
-    if (
-      originBinding
-      && !suppressedByNativeMcp
-      && !seenTargets.has(originBinding.antigravityConversationId)
-      && trimmedString(message.actorId) !== trimmedString(originBinding.requesterActorId)
-    ) {
-      const fallbackConversationId =
-        stateStore?.getRootConversationId?.(originBinding.antigravityConversationId) || "";
-      seenTargets.add(originBinding.antigravityConversationId);
-      notifications.push(
-        formatMessageNotification(message, originBinding.antigravityConversationId, {
-          fallbackConversationId,
-        }),
-      );
-    }
-
-    // 3. Explicit user-configured subscriptions (unaffected by origin-scoped SEP-3415 yield).
+    // Explicit local subscriptions (unaffected by origin-scoped SEP-3415 yield).
     for (const sub of subscriptions) {
       const targetId = validAntigravityConversationId(sub.antigravityConversationId);
       if (!targetId || seenTargets.has(targetId)) continue;
@@ -874,41 +962,50 @@ export class AgentApiDeliverer {
     if (cached && cached.expiresAt > now) {
       return cached;
     }
-    try {
-      const res = await this.#exec(this.#bin, ["get-conversation-metadata", conversationId], {
-        timeout: 10_000,
-      });
-      let rootConversationId = "";
+    let lastError;
+    const maxLookupAttempts = this.#retryDelaysMs.length > 0 ? 2 : 1;
+    for (let attempt = 0; attempt < maxLookupAttempts; attempt++) {
       try {
-        const parsed = JSON.parse(String(res?.stdout ?? "{}"));
-        const meta = parsed?.response?.conversationMetadata?.metadata;
-        rootConversationId = validAntigravityConversationId(meta?.rootConversationId);
-      } catch {
-        // Non-JSON or minimal output still confirms the conversation exists.
+        const res = await this.#exec(this.#bin, ["get-conversation-metadata", conversationId], {
+          timeout: 10_000,
+        });
+        let rootConversationId = "";
+        try {
+          const parsed = JSON.parse(String(res?.stdout ?? "{}"));
+          const meta = parsed?.response?.conversationMetadata?.metadata;
+          rootConversationId = validAntigravityConversationId(meta?.rootConversationId);
+        } catch {
+          // Non-JSON or minimal output still confirms the conversation exists.
+        }
+        const entry = {
+          exists: true,
+          transientError: false,
+          rootConversationId: rootConversationId && rootConversationId !== conversationId ? rootConversationId : "",
+          expiresAt: Date.now() + this.#validTtlMs,
+        };
+        this.#conversationCache.set(conversationId, entry);
+        return entry;
+      } catch (error) {
+        lastError = error;
+        if (isPermanentNotFoundError(error) || attempt + 1 >= maxLookupAttempts) {
+          break;
+        }
+        await this.#sleep(this.#retryDelaysMs[0]);
       }
-      const entry = {
-        exists: true,
-        transientError: false,
-        rootConversationId: rootConversationId && rootConversationId !== conversationId ? rootConversationId : "",
-        expiresAt: now + this.#validTtlMs,
-      };
-      this.#conversationCache.set(conversationId, entry);
-      return entry;
-    } catch (error) {
-      const permanent = isPermanentNotFoundError(error);
-      const previousRoot = cached?.rootConversationId || "";
-      const entry = {
-        exists: false,
-        transientError: !permanent,
-        rootConversationId: previousRoot,
-        expiresAt: now + (permanent ? this.#notFoundTtlMs : this.#transientErrorTtlMs),
-      };
-      this.#conversationCache.set(conversationId, entry);
-      this.#log(
-        `lookup conversation ${conversationId} failed (${permanent ? "not_found" : "transient"}; ${sanitizeExecError(error)})`,
-      );
-      return entry;
     }
+    const permanent = isPermanentNotFoundError(lastError);
+    const previousRoot = cached?.rootConversationId || "";
+    const entry = {
+      exists: false,
+      transientError: !permanent,
+      rootConversationId: previousRoot,
+      expiresAt: Date.now() + (permanent ? this.#notFoundTtlMs : this.#transientErrorTtlMs),
+    };
+    this.#conversationCache.set(conversationId, entry);
+    this.#log(
+      `lookup conversation ${conversationId} failed (${permanent ? "not_found" : "transient"}; ${sanitizeExecError(lastError)})`,
+    );
+    return entry;
   }
 
   async conversationExists(conversationId) {
@@ -980,14 +1077,76 @@ export class AgentApiDeliverer {
   }
 }
 
+async function attemptDelivery(notification, eventTs, { stateStore, deliverer, log = () => {}, now = Date.now() }) {
+  try {
+    const outcome = await deliverer.deliver(notification);
+    if (outcome.delivered) {
+      if (!outcome.dryRun) {
+        stateStore.markDelivered(notification.dedupeKey, eventTs);
+      }
+      const dest = outcome.deliveredTo || notification.conversationId;
+      log(
+        `${outcome.dryRun ? "[dry-run] " : ""}delivered ${notification.dedupeKey} -> ${dest}${outcome.routedToFallback ? " (root fallback)" : ""}`,
+      );
+      return {
+        dedupeKey: notification.dedupeKey,
+        status: outcome.dryRun ? "dry_run" : "delivered",
+        ...(outcome.routedToFallback ? { routedToFallback: true, deliveredTo: dest } : {}),
+      };
+    }
+    if (outcome.reason === "lookup_transient_error") {
+      const queued = stateStore.enqueuePending?.(notification, eventTs, now);
+      return {
+        dedupeKey: notification.dedupeKey,
+        status: queued ? "queued_retry" : "skipped",
+        reason: outcome.reason,
+      };
+    }
+    stateStore.removePending?.(notification.dedupeKey);
+    return {
+      dedupeKey: notification.dedupeKey,
+      status: "skipped",
+      reason: outcome.reason,
+    };
+  } catch (error) {
+    const errText = sanitizeExecError(error);
+    log(`delivery failed for ${notification.dedupeKey} (${errText})`);
+    const permanent = isPermanentNotFoundError(error);
+    const queued = !permanent ? stateStore.enqueuePending?.(notification, eventTs, now) : null;
+    if (permanent) {
+      stateStore.removePending?.(notification.dedupeKey);
+    }
+    return {
+      dedupeKey: notification.dedupeKey,
+      status: queued ? "queued_retry" : "failed",
+      error: errText,
+    };
+  }
+}
+
+/**
+ * Retries due notifications that previously hit transient lookup/send failures,
+ * independent of the SSE observation watermark.
+ */
+export async function flushPendingDeliveries({ stateStore, deliverer, log = () => {}, now = Date.now() }) {
+  if (!stateStore?.duePending) return [];
+  const due = stateStore.duePending(now);
+  const results = [];
+  for (const entry of due) {
+    results.push(await attemptDelivery(entry.notification, entry.eventTs, { stateStore, deliverer, log, now }));
+  }
+  return results;
+}
+
 /**
  * Processes one parsed Scout ControlEvent end-to-end: learns immutable
  * origin-message bindings and per-child root mappings, matches notifications,
- * skips already-delivered keys, sends via deliverer, and persists delivery state.
+ * skips already-delivered keys, sends via deliverer (queueing transient failures
+ * for bounded retry), and persists delivery state.
  */
 export async function processControlEvent(
   event,
-  { stateStore, subscriptionRegistry, deliverer, log = () => {} },
+  { stateStore, subscriptionRegistry, deliverer, log = () => {}, now = Date.now() },
 ) {
   const originBinding = extractOriginMessageBindingFromEvent(event);
   if (originBinding && stateStore) {
@@ -1013,36 +1172,7 @@ export async function processControlEvent(
       results.push({ dedupeKey: notification.dedupeKey, status: "duplicate" });
       continue;
     }
-    try {
-      const outcome = await deliverer.deliver(notification);
-      if (outcome.delivered) {
-        if (!outcome.dryRun) {
-          stateStore.markDelivered(notification.dedupeKey, event.ts);
-        }
-        const dest = outcome.deliveredTo || notification.conversationId;
-        log(
-          `${outcome.dryRun ? "[dry-run] " : ""}delivered ${notification.dedupeKey} -> ${dest}${outcome.routedToFallback ? " (root fallback)" : ""}`,
-        );
-        results.push({
-          dedupeKey: notification.dedupeKey,
-          status: outcome.dryRun ? "dry_run" : "delivered",
-          ...(outcome.routedToFallback ? { routedToFallback: true, deliveredTo: dest } : {}),
-        });
-      } else {
-        results.push({
-          dedupeKey: notification.dedupeKey,
-          status: "skipped",
-          reason: outcome.reason,
-        });
-      }
-    } catch (error) {
-      log(`delivery failed for ${notification.dedupeKey} (${sanitizeExecError(error)})`);
-      results.push({
-        dedupeKey: notification.dedupeKey,
-        status: "failed",
-        error: sanitizeExecError(error),
-      });
-    }
+    results.push(await attemptDelivery(notification, event.ts, { stateStore, deliverer, log, now }));
   }
 
   if (typeof event?.ts === "number" && Number.isFinite(event.ts)) {

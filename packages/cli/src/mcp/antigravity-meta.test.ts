@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import {
   extractAntigravityConversationIdFromMeta,
   extractAntigravityRootConversationIdFromMeta,
+  resolveMcpReplyToRootSessionId,
   resolveMcpReplyToSessionHarness,
   resolveMcpReplyToSessionId,
 } from "./helpers.ts";
@@ -66,5 +67,25 @@ describe("Antigravity MCP _meta conversation id extraction", () => {
     const sessionId = resolveMcpReplyToSessionId("custom-session-id", {}, meta, { allowMeta: true });
     expect(sessionId).toBe("custom-session-id");
     expect(resolveMcpReplyToSessionHarness(sessionId, {}, meta, { allowMeta: true })).toBeUndefined();
+  });
+
+  test("resolves distinct root conversation id for local antigravity callers only", () => {
+    const meta = {
+      "antigravity.google/conversation_id": CHILD_UUID,
+      "antigravity.google/root_conversation_id": ROOT_UUID,
+    };
+    expect(resolveMcpReplyToRootSessionId(CHILD_UUID, "antigravity", {}, meta, { allowMeta: true })).toBe(ROOT_UUID);
+    expect(resolveMcpReplyToRootSessionId(ROOT_UUID, "antigravity", {}, meta, { allowMeta: true })).toBeUndefined();
+    expect(resolveMcpReplyToRootSessionId(CHILD_UUID, "codex", {}, meta, { allowMeta: true })).toBeUndefined();
+    expect(resolveMcpReplyToRootSessionId(CHILD_UUID, "antigravity", {}, meta, { allowMeta: false })).toBeUndefined();
+    expect(
+      resolveMcpReplyToRootSessionId(
+        CHILD_UUID,
+        "antigravity",
+        { ANTIGRAVITY_ROOT_CONVERSATION_ID: ROOT_UUID },
+        undefined,
+        { allowMeta: false },
+      ),
+    ).toBe(ROOT_UUID);
   });
 });

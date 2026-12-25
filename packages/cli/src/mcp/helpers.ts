@@ -503,6 +503,23 @@ export function resolveMcpReplyToSessionHarness(
   return undefined;
 }
 
+export function resolveMcpReplyToRootSessionId(
+  sessionId: string | undefined,
+  harness: "codex" | "claude" | "antigravity" | undefined,
+  env: NodeJS.ProcessEnv,
+  meta?: Record<string, unknown>,
+  options?: { allowMeta?: boolean },
+): string | undefined {
+  if (!sessionId || harness !== "antigravity") return undefined;
+  const envRoot = validAntigravityConversationId(env.ANTIGRAVITY_ROOT_CONVERSATION_ID);
+  const metaRoot = options?.allowMeta === false
+    ? undefined
+    : extractAntigravityRootConversationIdFromMeta(meta);
+  const root = envRoot || metaRoot;
+  if (!root || root === sessionId) return undefined;
+  return root;
+}
+
 export function workUrlFor(
   workItem: ScoutTrackedWorkItem | null | undefined,
   env: NodeJS.ProcessEnv,
