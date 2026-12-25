@@ -43,8 +43,14 @@ class QueueTest(unittest.TestCase):
         stale = self.launch("stale")
         self.until(lambda: pending() == 1)
         self.stop(stale)
+        before = time.clock_gettime_ns(time.CLOCK_MONOTONIC)
         build = self.launch("ordinary")
         self.until(lambda: pending() == 2)
+        # The new ticket must be comparable with a timestamp taken by this
+        # independent process. A process-relative clock can invert FIFO.
+        stamps = [int(ticket.name.split("-", 1)[0]) for ticket in (self.root / "queue").glob("*.wait")]
+        self.assertGreaterEqual(max(stamps), before)
+        self.assertLessEqual(max(stamps), time.clock_gettime_ns(time.CLOCK_MONOTONIC))
         land = self.launch("final", "--land")
         self.until(lambda: pending() == 3)
         self.assertEqual(self.launch("late", "--timeout", "0").wait(timeout=5), 124)

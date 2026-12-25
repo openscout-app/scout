@@ -13,6 +13,12 @@ ROOT = Path(os.environ.get("SCOUT_BUILD_QUEUE_DIR", Path.home() / ".cache" / "sc
 AGE_NS = 10 * 60 * 1_000_000_000
 
 
+def queue_time_ns():
+    # Older macOS Python versions give monotonic_ns() a process-local epoch.
+    # Tickets from different agents need a common clock for FIFO and aging.
+    return time.clock_gettime_ns(time.CLOCK_MONOTONIC)
+
+
 def try_lock(file):
     try:
         fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -62,7 +68,7 @@ def main():
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
         parser.error("queue directory must be private and owned by this user")
     start = time.monotonic()
-    key = f"{time.monotonic_ns()}-{priority}-{uuid.uuid4().hex}"
+    key = f"{queue_time_ns()}-{priority}-{uuid.uuid4().hex}"
     temp = ROOT / (key + ".new")
     ticket = ROOT / (key + ".wait")
     with (ROOT / "slot").open("a+") as slot, temp.open("xb") as marker:
@@ -71,7 +77,7 @@ def main():
             temp.rename(ticket)
             while True:
                 if try_lock(slot):
-                    if first_waiter(time.monotonic_ns()) == ticket:
+                    if first_waiter(queue_time_ns()) == ticket:
                         ticket.unlink()
                         # Replace this wrapper. The kernel releases the inherited
                         # lock when the foreground build exits, even on SIGKILL.

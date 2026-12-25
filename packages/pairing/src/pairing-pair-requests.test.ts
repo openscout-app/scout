@@ -510,7 +510,9 @@ describe("pending pair request store shared across instances", () => {
 // processes and count what the race costs. Against the unserialized store they
 // lose roughly half the decisions; the bar here is zero.
 describe("pending pair request store under multi-process contention", () => {
-  const RACE_ROUNDS = 2_000;
+  // Keep every two-process race in the development loop. The full unit gate
+  // and test:pairing:stress repeat the five long scenarios at their original depth.
+  const RACE_ROUNDS = process.env.OPENSCOUT_PAIRING_STRESS === "1" ? 2_000 : 100;
   const DOUBLE_FULFIL_ROUNDS = 100;
   const RACE_TIMEOUT_MS = 120_000;
 
