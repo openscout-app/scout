@@ -294,6 +294,7 @@ function isSteerableTransport(transport: string | undefined, state: string | und
   if (state === "offline" || state === "ended" || state === "closed") return false;
   return transport === "codex_app_server"
     || transport === "claude_stream_json"
+    || transport === "pi_rpc"
     || transport === "acp"
     || transport === "tmux"
     || transport === "pty"

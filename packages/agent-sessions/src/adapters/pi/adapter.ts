@@ -7,12 +7,19 @@
 //
 // Pi RPC commands:
 //   prompt       — send a user message (starts a turn)
-//   steer        — inject mid-turn guidance (maps to Proposal 002)
-//   follow_up    — queue a follow-up after current turn
+//   steer        — add guidance to the running turn, before its next model call
+//   follow_up    — queue a message for when the running turn's work is done
 //   abort        — interrupt the current turn
+//   clear_queue  — drop steers and follow-ups Pi has not consumed (upstream only)
 //   get_state    — get session state
-//   new_session  — start a fresh session
-//   switch_session / fork — session management
+//
+// Two CLIs answer to `pi`: upstream pi-coding-agent and the omp fork. Both take
+// every command above except clear_queue, which is sent only after a
+// queue_update event, and the fork does not emit those.
+//
+// steer and follow_up are only safe during a run. With no run, upstream holds
+// the message silently until the next prompt, and the fork starts a run that no
+// caller is waiting on. The adapter refuses them itself in that case.
 //
 // Faithful harness: Pi's extensions, skills, and prompt templates are loaded
 // from the project's config unless explicitly disabled. The adapter deliberately
@@ -20,7 +27,7 @@
 // credentials for the selected provider.
 
 import { BaseAdapter } from "../../protocol/adapter.js";
-import type { AdapterConfig } from "../../protocol/adapter.js";
+import type { AdapterConfig, AdapterLiveInputReceipt } from "../../protocol/adapter.js";
 import type {
   Action,
   Block,
@@ -178,6 +185,13 @@ function isLikelySessionFilePath(value: string | undefined): value is string {
 }
 
 const MAX_PI_STDERR_CHARS = 4_096;
+const PI_LIVE_INPUT_TIMEOUT_MS = 10_000;
+
+type PiResponse = { success?: boolean; error?: unknown; data?: { disposition?: unknown } };
+
+function piImages(prompt: Prompt): Array<{ type: "image"; mimeType: string; data: string }> | undefined {
+  return prompt.images?.map((img) => ({ type: "image", mimeType: img.mimeType, data: img.data }));
+}
 
 function appendBoundedStderr(current: string, line: string): string {
   const next = current ? `${current}\n${line}` : line;
@@ -206,10 +220,14 @@ export function buildPiLaunchArgs(options: AdapterConfig["options"] = {}): strin
   if (resume) args.push("--continue");
 
   // Pi owns its native session ids. Scout's AdapterConfig.sessionId is a
-  // control-plane id and must never be forwarded as a Pi CLI flag. An explicit
-  // native session reference is the only value that belongs on --resume.
+  // control-plane id and must never be forwarded as a Pi CLI flag.
+  //
+  // An explicit native session reference (id or file) goes on --session, which
+  // upstream and the omp fork both read as a value. --resume takes a value only
+  // in the fork. Upstream reads it as a bare flag and opens its interactive
+  // session picker, even in RPC mode, so the adapter would wait forever.
   const session = options?.["session"] as string | undefined;
-  if (session) args.push("--resume", session);
+  if (session) args.push("--session", session);
 
   const sessionDir = options?.["sessionDir"] as string | undefined;
   if (sessionDir) args.push("--session-dir", sessionDir);
@@ -284,6 +302,14 @@ export class PiAdapter extends BaseAdapter {
   private sawStreamingTextInTurn = false;
   private recoveryActivities = new Set<string>();
 
+  // True from agent_start until the run's terminal agent_end.
+  private runActive = false;
+  // Steers and follow-ups Pi says it holds but has not consumed.
+  private queuedInputCount = 0;
+  private liveInputTimeoutMs = PI_LIVE_INPUT_TIMEOUT_MS;
+  // Commands awaiting their own response. A null reply means the process ended.
+  private pendingResponses = new Map<string, (response: PiResponse | null) => void>();
+
   constructor(config: AdapterConfig) {
     super(config);
   }
@@ -345,6 +371,7 @@ export class PiAdapter extends BaseAdapter {
       }
     });
     child.onExit((code, signal) => {
+      if (this.process === child) this.endRun();
       void stderrEnded.then(() => {
         if (this.process !== child || this.session.status === "closed") {
           return;
@@ -376,23 +403,34 @@ export class PiAdapter extends BaseAdapter {
     this.sendRPC({
       type: "prompt",
       message: prompt.text,
-      images: prompt.images?.map((img) => ({
-        mimeType: img.mimeType,
-        data: img.data,
-      })),
+      images: piImages(prompt),
     });
   }
 
+  steer(prompt: Prompt): Promise<AdapterLiveInputReceipt> {
+    return this.sendLiveInput("steer", prompt);
+  }
+
+  followUp(prompt: Prompt): Promise<AdapterLiveInputReceipt> {
+    return this.sendLiveInput("follow_up", prompt);
+  }
+
   interrupt(): void {
+    // An abort leaves the queue in place, and Pi would add it to the next prompt.
+    this.clearQueuedInput();
     this.sendRPC({ type: "abort" });
+    this.runActive = false;
     if (this.currentTurn) {
       this.endTurn(this.currentTurn, "stopped");
     }
+    // Between runs (a retry backoff, say) no agent_end follows the abort.
+    if (this.session.providerMeta?.turnPhase === "continuing") this.settleRun();
   }
 
   async shutdown(): Promise<void> {
     const child = this.process;
     this.process = null;
+    this.endRun();
     this.setStatus("closed");
     await child?.stopOwnedGroup?.();
   }
@@ -401,10 +439,66 @@ export class PiAdapter extends BaseAdapter {
   // RPC send
   // ---------------------------------------------------------------------------
 
-  private sendRPC(command: Record<string, unknown>): void {
+  private sendRPC(command: Record<string, unknown>): boolean {
     const stdin = this.process?.stdin;
-    if (!stdin?.writable) return;
+    if (!stdin?.writable) return false;
     stdin.write(JSON.stringify(command) + "\n");
+    return true;
+  }
+
+  private async sendLiveInput(type: "steer" | "follow_up", prompt: Prompt): Promise<AdapterLiveInputReceipt> {
+    const id = `${type}-${crypto.randomUUID()}`;
+    if (!this.runActive || !this.sendRPC({ id, type, message: prompt.text, images: piImages(prompt) })) {
+      return { ok: false, reason: "no_active_turn", detail: `Pi has no active turn to take a ${type}.` };
+    }
+
+    return new Promise((resolve) => {
+      const settle = (receipt: AdapterLiveInputReceipt) => {
+        clearTimeout(timer);
+        this.pendingResponses.delete(id);
+        resolve(receipt);
+      };
+      const timer = setTimeout(() => settle({
+        ok: false,
+        reason: "unconfirmed",
+        detail: `Pi did not confirm the ${type} within ${this.liveInputTimeoutMs}ms.`,
+      }), this.liveInputTimeoutMs);
+      this.pendingResponses.set(id, (response) => settle(this.liveInputReceipt(type, response)));
+    });
+  }
+
+  // Runs as the response is read, so runActive still describes that moment.
+  private liveInputReceipt(type: "steer" | "follow_up", response: PiResponse | null): AdapterLiveInputReceipt {
+    if (!response) {
+      return { ok: false, reason: "unconfirmed", detail: `The Pi process ended before it confirmed the ${type}.` };
+    }
+    if (!response.success) {
+      return { ok: false, reason: "refused", detail: `Pi refused the ${type}: ${String(response.error ?? "no reason given")}` };
+    }
+    if (response.data?.disposition === "handled") {
+      return { ok: true, detail: `A Pi extension handled the ${type}.` };
+    }
+    if (!this.runActive) {
+      this.clearQueuedInput();
+      return { ok: false, reason: "turn_changed", detail: `The Pi turn ended before it could take the ${type}.` };
+    }
+    return { ok: true, detail: `Pi accepted the ${type}.` };
+  }
+
+  private clearQueuedInput(): void {
+    if (this.queuedInputCount === 0) return;
+    this.queuedInputCount = 0;
+    const id = `clear-queue-${crypto.randomUUID()}`;
+    // Consume the response: an older Pi without this command must not turn the
+    // refusal into a session error.
+    this.pendingResponses.set(id, () => this.pendingResponses.delete(id));
+    this.sendRPC({ id, type: "clear_queue" });
+  }
+
+  private endRun(): void {
+    this.runActive = false;
+    this.queuedInputCount = 0;
+    for (const settle of [...this.pendingResponses.values()]) settle(null);
   }
 
   private requestState(): void {
@@ -531,6 +625,12 @@ export class PiAdapter extends BaseAdapter {
       }
 
       case "response": {
+        // A refused steer is the steer's result, not a failure of the task.
+        const settle = typeof event.id === "string" ? this.pendingResponses.get(event.id) : undefined;
+        if (settle) {
+          settle(event);
+          break;
+        }
         if (event.command === "get_state" && event.success && event.data) {
           this.updateSessionMetadataFromState(event.data);
           break;
@@ -546,6 +646,7 @@ export class PiAdapter extends BaseAdapter {
       }
 
       case "agent_start": {
+        this.runActive = true;
         this.promptUsage = {};
         this.usageTurnId = crypto.randomUUID();
         this.updateSessionProviderMeta({ turnPhase: "agent_start", usage: undefined, observeUsage: undefined, usageTurnId: undefined });
@@ -565,24 +666,33 @@ export class PiAdapter extends BaseAdapter {
         break;
       }
       case "agent_end": {
-        if (event.isTerminal === false || (event.isTerminal !== true && this.recoveryActivities.size > 0)) {
+        // The fork marks a run it will continue with isTerminal. Upstream marks
+        // only retries, but also goes on while input is queued unless aborted.
+        const continues = event.willRetry === true
+          || this.recoveryActivities.size > 0
+          || (this.runActive && this.queuedInputCount > 0);
+        if (event.isTerminal === false || (event.isTerminal !== true && continues)) {
           this.updateSessionProviderMeta({ turnPhase: "continuing" });
           break;
         }
-        this.recoveryActivities.clear();
-        this.updateSessionProviderMeta({ turnPhase: "idle", lastCompletedAt: new Date().toISOString() });
-        this.requestState();
-        this.setStatus("idle");
+        this.settleRun();
+        break;
+      }
+      case "agent_settled": {
+        // Upstream's last word on a run. It matters only if the agent_end above
+        // expected Pi to go on and Pi did not.
+        if (this.session.providerMeta?.turnPhase === "continuing") this.settleRun();
         break;
       }
 
       case "queue_update": {
-        const pendingMessageCount = typeof event.pendingMessageCount === "number"
-          ? event.pendingMessageCount
-          : undefined;
-        this.updateSessionProviderMeta({
-          ...(pendingMessageCount !== undefined ? { pendingMessageCount } : {}),
-        });
+        const queued = [event.steering, event.followUp].filter(Array.isArray);
+        const pendingMessageCount = queued.length > 0
+          ? queued.reduce((total, messages) => total + messages.length, 0)
+          : typeof event.pendingMessageCount === "number" ? event.pendingMessageCount : undefined;
+        if (pendingMessageCount === undefined) break;
+        this.queuedInputCount = pendingMessageCount;
+        this.updateSessionProviderMeta({ pendingMessageCount });
         break;
       }
 
@@ -616,6 +726,14 @@ export class PiAdapter extends BaseAdapter {
       // Compaction/retry and non-interactive UI notifications are session-level
       // details; they remain owned by Pi.
     }
+  }
+
+  private settleRun(): void {
+    this.recoveryActivities.clear();
+    this.runActive = false;
+    this.updateSessionProviderMeta({ turnPhase: "idle", lastCompletedAt: new Date().toISOString() });
+    this.requestState();
+    this.setStatus("idle");
   }
 
   // ---------------------------------------------------------------------------

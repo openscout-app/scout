@@ -574,7 +574,7 @@ export const BUILT_IN_HARNESS_CATALOG: HarnessCatalogEntry[] = [
     },
     resume: {
       command: "pi",
-      sessionFlag: "--resume",
+      sessionFlag: "--session",
     },
     capabilities: ["chat", "invoke", "deliver", "review", "execute"],
   },

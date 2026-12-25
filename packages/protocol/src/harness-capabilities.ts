@@ -117,7 +117,7 @@ export const HARNESS_CAPABILITIES: Readonly<Record<AgentHarness, HarnessCapabili
     elicitation: "none",
     resume: "session_id",
     fork: "none",
-    steer: "queued",
+    steer: "live_turn",
     effortFamily: "generic",
     launchable: true,
     supportsHooks: false,

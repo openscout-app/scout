@@ -46,7 +46,7 @@ import {
   sendTmuxPrompt,
   type LocalAgentRecord,
 } from "./local-agents.js";
-import { interruptPiRpcAgent } from "./pi-rpc.js";
+import { interruptPiRpcAgent, steerPiRpcAgent } from "./pi-rpc.js";
 import { execSystemFile } from "./system-probes/exec.js";
 
 export type TurnActuationMethod =
@@ -201,6 +201,7 @@ export type BrokerTurnActuatorDeps = {
   interruptAcp?: typeof interruptAcpAgentSession;
   steerAcp?: typeof steerAcpAgentSession;
   interruptPiRpc?: typeof interruptPiRpcAgent;
+  steerPiRpc?: typeof steerPiRpcAgent;
   sendTmuxCtrlC?: (sessionTarget: string) => Promise<boolean>;
   sendTmuxSteer?: (sessionTarget: string, prompt: string) => Promise<void>;
   readTmuxComposerDraft?: (sessionTarget: string) => Promise<string | null | undefined>;
@@ -585,6 +586,13 @@ function acpPoolKeysForEndpoint(
   return { poolKeys, adapterType, sessionId };
 }
 
+function piSessionIdsForEndpoint(endpoint: AgentEndpoint, record: LocalAgentRecord | null): Set<string> {
+  return new Set([
+    ...(record ? [buildPiAgentSessionOptions(endpoint.agentId, record).sessionId] : []),
+    buildPiEndpointSessionOptions(endpoint).sessionId,
+  ]);
+}
+
 function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
@@ -702,10 +710,7 @@ export async function interruptEndpointTurn(
       }
     }
   } else if (transport === "pi_rpc") {
-    const sessionIds = new Set<string>();
-    if (record) sessionIds.add(buildPiAgentSessionOptions(endpoint.agentId, record).sessionId);
-    sessionIds.add(buildPiEndpointSessionOptions(endpoint).sessionId);
-    for (const sessionId of sessionIds) {
+    for (const sessionId of piSessionIdsForEndpoint(endpoint, record)) {
       try {
         if (interruptPi({ sessionId })) {
           return {
@@ -813,7 +818,7 @@ export async function interruptEndpointTurn(
 /**
  * Steer an active turn on a local endpoint using the deterministic 3-rung
  * ladder:
- * - Rung 1: Structured protocol (codex_app_server turn/steer, native ACP steer, honest unsupported on claude_stream_json / pi_rpc)
+ * - Rung 1: Structured protocol (codex_app_server turn/steer, native ACP steer, pi_rpc steer, honest unsupported on claude_stream_json)
  * - Rung 2: Terminal input (tmux send-keys)
  * - Rung 3: In-place UI fallback (when allowed by computer policy)
  */
@@ -843,6 +848,7 @@ export async function steerEndpointTurn(
   const steerCodex = deps.steerCodex ?? steerCodexAppServerAgent;
   const isClaudeAlive = deps.isClaudeAlive ?? isClaudeStreamJsonAgentAlive;
   const steerAcp = deps.steerAcp ?? steerAcpAgentSession;
+  const steerPi = deps.steerPiRpc ?? steerPiRpcAgent;
   const sendTmuxSteer = deps.sendTmuxSteer ?? sendTmuxPrompt;
 
   // ── Rung 1: Structured protocol ─────────────────────────────────────────
@@ -935,14 +941,34 @@ export async function steerEndpointTurn(
   }
 
   if (transport === "pi_rpc") {
-    return {
-      ok: false,
-      acted: false,
-      method: null,
-      transport,
-      reason: "steer_unsupported",
-      detail: "Pi RPC does not support mid-turn steering; interrupt the turn or send a new prompt instead.",
-    };
+    const fail = (reason: string, detail: string): TurnActuationResult =>
+      ({ ok: false, acted: false, method: null, transport, reason, detail });
+    for (const sessionId of piSessionIdsForEndpoint(endpoint, record)) {
+      if (deps.tracker?.hasConflict(endpoint, options)) return turnConflict(transport);
+      try {
+        const receipt = await steerPi({ sessionId, prompt: text });
+        if (receipt.ok) {
+          return {
+            ok: true,
+            acted: true,
+            method: "protocol:pi_rpc_steer",
+            ...surfaceReceipt("protocol"),
+            transport,
+            ...(receipt.detail ? { detail: receipt.detail } : {}),
+          };
+        }
+        // Try the other session id only when this one took nothing.
+        if (receipt.reason === "no_active_turn") continue;
+        return fail(
+          receipt.reason === "refused" ? "steer_failed"
+            : receipt.reason === "unconfirmed" ? "steer_unconfirmed" : receipt.reason,
+          receipt.detail,
+        );
+      } catch (error) {
+        return fail("steer_failed", errorText(error));
+      }
+    }
+    return fail("no_active_turn", `No active Pi turn could be steered for ${endpoint.id}.`);
   }
 
   const observed = await actuateObserved(endpoint, deps, options, text);

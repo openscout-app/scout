@@ -33,6 +33,23 @@ export interface AdapterConfig {
 }
 
 // ---------------------------------------------------------------------------
+// Live input — what happened to a message sent while a turn was running
+// ---------------------------------------------------------------------------
+
+/**
+ * `no_active_turn` and `refused` prove the agent took nothing. After
+ * `turn_changed` or `unconfirmed` it may have, so callers must not replay the
+ * message on another surface.
+ */
+export type AdapterLiveInputReceipt =
+  | { ok: true; detail?: string }
+  | {
+      ok: false;
+      reason: "no_active_turn" | "refused" | "turn_changed" | "unconfirmed";
+      detail: string;
+    };
+
+// ---------------------------------------------------------------------------
 // Adapter interface
 // ---------------------------------------------------------------------------
 
@@ -55,6 +72,19 @@ export interface Adapter {
    * deltas as the response streams in.
    */
   send(prompt: Prompt): void;
+
+  /**
+   * Give the running turn new guidance without stopping it. Resolves when the
+   * agent acknowledges the message. Adapters whose backend has no native
+   * mid-turn input omit this.
+   */
+  steer?(prompt: Prompt): Promise<AdapterLiveInputReceipt>;
+
+  /**
+   * Queue a message for the agent to take up once its current work is done.
+   * Same receipt contract as `steer`; use `send` when no turn is running.
+   */
+  followUp?(prompt: Prompt): Promise<AdapterLiveInputReceipt>;
 
   /**
    * Route an answer for a QuestionBlock back to the underlying agent.

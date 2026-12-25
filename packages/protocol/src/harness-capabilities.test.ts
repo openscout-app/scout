@@ -60,6 +60,7 @@ describe("protocol harness capability matrix", () => {
 
     expect(harnessSupports("codex", "liveSteer")).toBe(true);
     expect(harnessSupports("antigravity", "liveSteer")).toBe(true);
+    expect(harnessSupports("pi", "liveSteer")).toBe(true);
     expect(harnessSupports("claude", "hooks")).toBe(true);
     expect(harnessSupports("agy", "hooks")).toBe(true);
     expect(harnessSupports("http", "elicitation")).toBe(false);

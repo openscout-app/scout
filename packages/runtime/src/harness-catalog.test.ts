@@ -364,7 +364,7 @@ describe("harness catalog", () => {
       "'~/dev/amplink'",
     );
     expect(buildHarnessResumeCommand(pi!, "pi-session", "/Users/me/dev/app")).toBe(
-      "pi --resume pi-session",
+      "pi --session pi-session",
     );
   });
 
