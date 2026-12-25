@@ -171,8 +171,7 @@ function createHarness(input: {
     nodeId: "node-local",
     systemActorId: "system",
     runtime: {
-      peek: () => ({ messages }),
-      snapshot: () => ({ invocations }),
+      peek: () => ({ messages, invocations }),
       conversation: (conversationId) => conversations[conversationId],
       agent: (agentId) => agents[agentId],
       flightForInvocation: (invocationId) => flights[invocationId],

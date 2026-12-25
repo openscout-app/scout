@@ -105,6 +105,13 @@ Write raw SQL. Do not add an ORM, a query builder, or generated queries.
    `assertAction(db, () => read(...), { statements, rows, bytes })`.
 9. Before you add a mirror read, check `/v1/coordination/*`. Most lists are
    already served there.
+10. A hot read is `O(limit)`: ten times the rows must not cost more statements,
+    rows or SQLite steps for the same page. A clean plan does not prove it. Add
+    the read to `packages/runtime/src/coordination/counted-work.test.ts`, which
+    runs it at 40 and at 400.
+11. Do not count or load an active set on each read. Keep it with a trigger or
+    from the change log, as `peer_mirror_work_count` and `live-set.ts` do. In
+    the runtime, read `runtime.peek()`; `snapshot()` copies every collection.
 
 ## Commits and pull requests
 

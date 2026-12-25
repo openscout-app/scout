@@ -322,10 +322,15 @@ function flightSessionId(flight: FlightRecord): string | null {
 export class BrokerFlightLifecycleService {
   constructor(private readonly options: BrokerFlightLifecycleServiceOptions) {}
 
+  /** The registry as it is now, read-only. Do not hold it across an await. */
+  private live(): Readonly<RuntimeSnapshot> {
+    return this.options.runtime.peek?.() ?? this.options.runtime.snapshot();
+  }
+
   /** Resolves true when a record was written. */
   readonly recordFlight = async (flight: FlightRecord, eligible?: () => boolean): Promise<boolean> => {
     const invocation = this.options.invocationFor(flight.invocationId)
-      ?? this.options.runtime.snapshot().invocations[flight.invocationId];
+      ?? this.live().invocations[flight.invocationId];
     // Single chokepoint before journal/sqlite persistence, work-item promotion,
     // and mesh forwarding: scrub registered credentials from free-text fields.
     let flightToRecord = redactFlightRecordSecrets(
@@ -333,11 +338,11 @@ export class BrokerFlightLifecycleService {
     );
     let didRecordFlight = false;
     let previousFlight: FlightRecord | undefined;
-    const twinCopy = isSupersededTwinCopy(this.options.runtime.peek?.() ?? this.options.runtime.snapshot(), flightToRecord);
+    const twinCopy = isSupersededTwinCopy(this.live(), flightToRecord);
     await this.options.durableStore.runWrite(async () => {
       // Recheck the caller's observation after acquiring the canonical writer.
       if (eligible && !eligible()) return;
-      const previous = this.options.journal.getFlight?.(flightToRecord.id) ?? this.options.runtime.snapshot().flights[flightToRecord.id];
+      const previous = this.options.journal.getFlight?.(flightToRecord.id) ?? this.live().flights[flightToRecord.id];
       previousFlight = previous;
       if (previous?.metadata?.taskFinalReplyMessageId && flightToRecord.metadata?.replyMessageId !== previous.metadata.taskFinalReplyMessageId) return;
       if (previous?.metadata?.completion !== undefined && (!invocation || !hasExplicitCompletion(invocation)
@@ -360,10 +365,10 @@ export class BrokerFlightLifecycleService {
           && ["empty_reply", "empty_completed_output"].includes(String(flightToRecord.metadata?.failureStage))))) {
           const replyId = flightToRecord.metadata?.replyMessageId;
           const reply = typeof replyId === "string"
-            ? await readMessageRecord(this.options.runtime.snapshot().messages, replyId) ?? this.options.journal.getMessage?.(replyId)
+            ? await readMessageRecord(this.live().messages, replyId) ?? this.options.journal.getMessage?.(replyId)
             : undefined;
           if (!reply || !isFinalReplyForInvocation(reply, invocation)
-            || !explicitReplyMatchesFlight(reply, invocation, previous, this.options.runtime.snapshot().flights, this.options.journal.getFlight?.bind(this.options.journal))) {
+            || !explicitReplyMatchesFlight(reply, invocation, previous, this.live().flights, this.options.journal.getFlight?.bind(this.options.journal))) {
             if (flightToRecord.metadata?.completedByBrokerReply === true) return;
             const { resultReply: _result, failureStage: _failure, ...metadata } = flightToRecord.metadata ?? {};
             // Keep the turn's own output: if no task reply ever arrives, the
@@ -656,7 +661,7 @@ export class BrokerFlightLifecycleService {
       if (interrupted && !this.options.isInvocationActive(flight.invocationId)) {
         await this.recordFlight(interrupted, () => {
           const current = this.options.journal.getFlight?.(flight.id)
-            ?? this.options.runtime.snapshot().flights[flight.id];
+            ?? this.live().flights[flight.id];
           return !this.options.isInvocationActive(flight.invocationId) && isDeepStrictEqual(current, flight);
         });
         continue;
@@ -693,7 +698,7 @@ export class BrokerFlightLifecycleService {
         metadata: { ...(flight.metadata ?? {}), liveness, lastEvidenceAt },
       }, () => {
         const current = this.options.journal.getFlight?.(flight.id)
-          ?? this.options.runtime.snapshot().flights[flight.id];
+          ?? this.live().flights[flight.id];
         return current?.state === "running" && recordedFlightLiveness(current) !== liveness;
       });
     }
@@ -704,8 +709,7 @@ export class BrokerFlightLifecycleService {
     failure: StaleWorkingFlightFailure,
     now: number,
   ): Promise<void> {
-    const snapshot = this.options.runtime.snapshot();
-    const agent = snapshot.agents[flight.targetAgentId] as AgentDefinition | undefined;
+    const agent = this.live().agents[flight.targetAgentId] as AgentDefinition | undefined;
     const unrepliedOutput = flight.metadata?.awaitingFinalOutput;
     const local = this.options.localNodeId?.()?.trim();
     const deadFlight: FlightRecord = {

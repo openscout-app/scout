@@ -82,6 +82,7 @@ describe("Spine Hard Kernel — schema, writer, reader & invariants", () => {
         "peer_enrollment",
         "peer_mirror",
         "peer_mirror_log",
+        "peer_mirror_work_count",
         "quota_observation",
         "request_receipt",
         "show",

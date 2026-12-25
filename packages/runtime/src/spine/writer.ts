@@ -15,6 +15,7 @@ import {
   initializeSpineSchema,
   preflightSpineSchemaVersion,
   readSpineHead,
+  spineMirrorWorkGroupSql,
   SPINE_JOURNAL_SYNC_READ_SQL,
   SPINE_JOURNAL_SYNC_WRITE_SQL,
   SPINE_SHADOW_WATERMARK_OP,
@@ -869,6 +870,32 @@ function initializeWorkReadIndexes(db: ControlPlaneSqliteDatabase) {
       END;
       CREATE TRIGGER IF NOT EXISTS work_count_delete AFTER DELETE ON work BEGIN
         UPDATE store_meta SET work_count = work_count - 1 WHERE singleton = 1;
+      END;`);
+    // Coordination totals count peers' mirrored work by group. Same rule: the seed lands with the triggers.
+    const live = (row: string) => `${row}.coll = 'work' AND ${row}.deleted = 0`;
+    const group = spineMirrorWorkGroupSql;
+    const add = `INSERT INTO peer_mirror_work_count VALUES (NEW.origin_node_id, ${group("NEW")}, 1)
+          ON CONFLICT(origin_node_id, work_group) DO UPDATE SET n = n + 1;`;
+    const drop = `UPDATE peer_mirror_work_count SET n = n - 1
+          WHERE origin_node_id = OLD.origin_node_id AND work_group = ${group("OLD")};`;
+    if (!db.query("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'peer_mirror_work_count'").get()) {
+      db.exec(`CREATE TABLE peer_mirror_work_count (
+          origin_node_id TEXT NOT NULL, work_group TEXT NOT NULL, n INTEGER NOT NULL, PRIMARY KEY (origin_node_id, work_group)
+        ) WITHOUT ROWID;
+        INSERT INTO peer_mirror_work_count
+          SELECT m.origin_node_id, ${group("m")}, COUNT(*) FROM peer_mirror m WHERE ${live("m")} GROUP BY 1, 2;`);
+    }
+    db.exec(`CREATE TRIGGER IF NOT EXISTS mirror_work_count_insert AFTER INSERT ON peer_mirror WHEN ${live("NEW")} BEGIN
+          ${add}
+      END;
+      CREATE TRIGGER IF NOT EXISTS mirror_work_count_delete AFTER DELETE ON peer_mirror WHEN ${live("OLD")} BEGIN
+          ${drop}
+      END;
+      CREATE TRIGGER IF NOT EXISTS mirror_work_count_leave AFTER UPDATE ON peer_mirror WHEN ${live("OLD")} BEGIN
+          ${drop}
+      END;
+      CREATE TRIGGER IF NOT EXISTS mirror_work_count_enter AFTER UPDATE ON peer_mirror WHEN ${live("NEW")} BEGIN
+          ${add}
       END;
       COMMIT;`);
   } catch (error) {

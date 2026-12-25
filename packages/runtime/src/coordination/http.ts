@@ -7,6 +7,7 @@ import type { RuntimeHttpRequestLike, RuntimeHttpResponseLike } from "../portabl
 import { workMigrationPhase } from "../sqlite-store.js";
 import { writeSsePayload } from "../sse-wire.js";
 import { transportPrincipal } from "../transport-principal.js";
+import { LiveSet } from "./live-set.js";
 import {
   chatSurface, digest, inboxSurface, rowBase, versioned, workSurface,
   type Filters, type Inputs, type Surface,
@@ -67,7 +68,7 @@ function replyText(res: RuntimeHttpResponseLike, status: number, text: string) {
   res.end(text);
 }
 
-/** A bounded invalidation journal only. The original tables still own all records. */
+/** A bounded invalidation journal and one row count. The original tables still own all records. */
 function installJournal({ db }: Inputs) {
   db.exec(`CREATE TABLE IF NOT EXISTS coord_change (
     aux_seq INTEGER PRIMARY KEY AUTOINCREMENT, topic TEXT NOT NULL, subject_ref TEXT NOT NULL, op TEXT NOT NULL
@@ -82,6 +83,15 @@ function installJournal({ db }: Inputs) {
       END;`);
     }
   }
+  // Work totals read one row. The count is taken again at each start, after
+  // the triggers exist, so a rebuilt table cannot leave it wrong.
+  const add = (by: string) => `UPDATE coord_work_count SET n = n + ${by} WHERE singleton = 1;`;
+  db.exec(`CREATE TABLE IF NOT EXISTS coord_work_count (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), n INTEGER NOT NULL);
+  CREATE TRIGGER IF NOT EXISTS coord_work_count_insert AFTER INSERT ON collaboration_records WHEN NEW.kind = 'work_item' BEGIN ${add("1")} END;
+  CREATE TRIGGER IF NOT EXISTS coord_work_count_delete AFTER DELETE ON collaboration_records WHEN OLD.kind = 'work_item' BEGIN ${add("-1")} END;
+  CREATE TRIGGER IF NOT EXISTS coord_work_count_update AFTER UPDATE OF kind ON collaboration_records
+    WHEN (OLD.kind = 'work_item') <> (NEW.kind = 'work_item') BEGIN ${add("(NEW.kind = 'work_item') - (OLD.kind = 'work_item')")} END;
+  INSERT OR REPLACE INTO coord_work_count SELECT 1, COUNT(*) FROM collaboration_records WHERE kind = 'work_item';`);
 }
 
 export class CoordinationReads {
@@ -97,12 +107,15 @@ export class CoordinationReads {
   private surfacesAt = "";
   /** The newest stored view per reader, filter and head: repeat reads slice it. */
   private readonly hot = new Map<string, string>();
+  /** Open work, live flights and open questions, brought to each head from what changed. */
+  private readonly live: LiveSet;
   private readonly beats = new Set<Beat>();
   private timer: ReturnType<typeof setInterval> | undefined;
   private pulsing = false;
 
   constructor(private readonly input: Inputs, private readonly now = Date.now) {
     installJournal(input);
+    this.live = new LiveSet(input);
   }
 
   private head(): CoordinationHead {
@@ -174,8 +187,10 @@ export class CoordinationReads {
     if (!surface) {
       const now = this.now();
       const chunk = Math.max(limit + 1, 16);
+      if (kind !== "chats") this.live.refresh(head, now);
       surface = kind === "chats" ? chatSurface(this.input, now, filters, chunk)
-        : kind === "inbox" ? inboxSurface(this.input, now, filters) : workSurface(this.input, now, filters, chunk);
+        : kind === "inbox" ? inboxSurface(this.input, now, filters, this.live)
+        : workSurface(this.input, now, filters, chunk, this.live);
       this.surfaces.set(key, surface);
     }
     this.ensure(surface, limit + 1);
