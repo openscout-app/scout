@@ -1,3 +1,4 @@
+import fcntl
 import os
 from pathlib import Path
 import subprocess
@@ -43,8 +44,14 @@ class QueueTest(unittest.TestCase):
         stale = self.launch("stale")
         self.until(lambda: pending() == 1)
         self.stop(stale)
+        before = time.clock_gettime_ns(time.CLOCK_MONOTONIC)
         build = self.launch("ordinary")
         self.until(lambda: pending() == 2)
+        # The new ticket must be comparable with a timestamp taken by this
+        # independent process. A process-relative clock can invert FIFO.
+        stamps = [int(ticket.name.split("-", 1)[0]) for ticket in (self.root / "queue").glob("*.wait")]
+        self.assertGreaterEqual(max(stamps), before)
+        self.assertLessEqual(max(stamps), time.clock_gettime_ns(time.CLOCK_MONOTONIC))
         land = self.launch("final", "--land")
         self.until(lambda: pending() == 3)
         self.assertEqual(self.launch("late", "--timeout", "0").wait(timeout=5), 124)
@@ -53,6 +60,16 @@ class QueueTest(unittest.TestCase):
         self.assertEqual(build.wait(timeout=8), 0)
         self.assertEqual(order.read_text().splitlines(), ["active", "final", "ordinary"])
         self.assertEqual(pending(), 0)
+
+    def test_final_can_pass_a_legacy_waiter_with_a_process_local_timestamp(self):
+        queue = self.root / "queue"
+        queue.mkdir(mode=0o700)
+        # A live old waiter with a fresh, process-relative ticket sees the
+        # final as first. Hold its ticket as it would while yielding the slot.
+        with (queue / "1-build-legacy.wait").open("xb") as legacy:
+            fcntl.flock(legacy, fcntl.LOCK_EX)
+            self.assertEqual(self.launch("final", "--land", "--timeout", "0").wait(timeout=5), 0)
+            self.assertEqual((self.root / "order").read_text(), "final\n")
 
     def test_dry_run_and_exit_status(self):
         self.assertEqual(self.launch("skip", "--dry-run").wait(timeout=5), 0)

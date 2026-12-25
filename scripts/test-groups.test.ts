@@ -18,6 +18,7 @@ describe("suite parity", () => {
     expect(scripts["test:unit"]).toBe("bun run test:cli && bun run test:unit:source");
     const steps = allGroups().flatMap((group) => group.steps.map((step) => step.join(" ")));
     expect(steps[0]).toBe("bun run test:cli");
+    expect(scripts["test:unit:source"]).toContain("OPENSCOUT_PAIRING_STRESS=1 bun run --cwd packages/pairing test");
     expect(scripts["test:unit:source"]!.split(" && ").map(stripEnvPrefix)).toEqual(steps.slice(1));
     expect(scripts["test:unit"]!.split(" && ").flatMap((step) => step === "bun run test:unit:source" ? scripts["test:unit:source"]!.split(" && ") : [step]).map(stripEnvPrefix)).toEqual(steps);
     expect(new Set(GROUPS.map((group) => group.name)).size).toBe(GROUPS.length);

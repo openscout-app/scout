@@ -135,6 +135,14 @@ in the foreground and preserve inherited file descriptors. A program that closes
 them or detaches can release the slot early. Use a private local directory for
 `SCOUT_BUILD_QUEUE_DIR` to isolate a different resource.
 
+### Repeat the pairing races
+
+Routine checks exercise all six two-process scenarios at 100 rounds each.
+Run `bun run test:pairing:stress` to repeat the five longer scenarios at
+2,000 rounds each while keeping the simultaneous delivery check at 100.
+The full `bun run test:unit` gate uses that same stress profile. To use it
+with a focused pairing command, set `OPENSCOUT_PAIRING_STRESS=1`.
+
 ### Run test groups by name
 
 ```bash
@@ -145,7 +153,7 @@ bun run test:changed --base origin/main --plan
 ```
 
 `test:groups` lists the registry. `test:group` runs named groups once, in suite
-order; `all` runs the full unit suite. `--with-dependents` adds tests for
+order. `all` runs every unit group at routine pairing depth. `--with-dependents` adds tests for
 packages that depend on the named packages.
 
 `test:changed` uses the merge base of `origin/main` (or `--base <ref>`) and
