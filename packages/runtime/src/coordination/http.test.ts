@@ -10,6 +10,7 @@ import { createRuntimeRegistrySnapshot } from "../registry.js";
 import { SpineBrokerStore } from "../spine-broker-store.js";
 import { applyWorkMigrationPreflight, executeWorkCommit } from "../spine/work-commit.js";
 import { openSpineKernel } from "../spine/index.js";
+import { WORK_EDGES_BATCH_SQL, WORK_ROWS_SQL } from "../spine/work-codec.js";
 import { MIRROR_COORDINATION_SQL, SpinePeerMirror } from "../spine/peer-mirror.js";
 import type { SpineCommand } from "../spine/types.js";
 import { CoordinationReads } from "./http.js";
@@ -317,12 +318,14 @@ test("every coordination read uses an index, never a table scan", () => {
   const spine = kernel.writer.db, aux = store.writerDb;
   const ids = ["a", "b", "c"], m = "?1,?2,?3";
   // A partial index holds only the rows its predicate admits: reading it whole is bounded by that predicate.
-  const bounded = /USING (COVERING )?INDEX (idx_flight_ready|idx_invocation_unlinked|idx_peer_mirror_work_activity)\b/;
+  // A json_each list is bounded by the ids the caller passes.
+  const bounded = /USING (COVERING )?INDEX (idx_flight_ready|idx_invocation_unlinked|idx_peer_mirror_work_activity)\b|^SCAN json_each VIRTUAL TABLE\b/;
   const plans: [string, unknown[], typeof spine][] = [
     [SQL.spineChildren, ["a", 100, "b", 21], spine], [SQL.spinePending, ["pending", 100, "b", 21], spine],
     [SQL.spineOpen, ["open", 100, "b", 21], spine],
     [SQL.spineFinished.page, [100, 21], spine], [SQL.spineFinished.next, [5, "b", 21], spine],
     [SQL.spineEvents, ["a", 21], spine], [SQL.auxEvents, ["a", 21], aux],
+    [WORK_ROWS_SQL, ['["a","b"]'], spine], [WORK_EDGES_BATCH_SQL, ['["a","b"]'], spine],
     [SPINE_WORK_COUNT, [], spine], [OPEN_WORK_REFERENCE, ["a"], spine],
     [SQL.conversations.page, [2 ** 53, 21], spine], [SQL.conversations.next, [5, "b", 21], spine],
     [SQL.conversationsById(m), ids, spine], [SQL.readSeqs(m), ["operator", ...ids], spine],
@@ -414,3 +417,26 @@ test("a cold read reads the same rows at 500 and at 5,000 rows of history", () =
   console.log(JSON.stringify({ rowsRead: { 500: small, [ROWS]: large } }));
   expect(large).toEqual(small);
 }, 60_000);
+
+test("the unlinked-ask count follows every insert, link, unlink and delete without counting the index", () => {
+  const { kernel } = setup();
+  const db = kernel.writer.db;
+  const count = () => db.query<{ n: number }>(SQL.unlinkedCount).get()!.n;
+  const exact = () => db.query<{ n: number }>("SELECT COUNT(*) AS n FROM invocation WHERE work_id IS NULL").get()!.n;
+  const put = db.query(`INSERT INTO invocation (id, requester_id, requester_node_id, target_actor_id, action, created_at, rev, data_json)
+    VALUES (?1, 'operator', 'local', 'agent', 'consult', 1, 1, ?2)
+    ON CONFLICT(id) DO UPDATE SET data_json = excluded.data_json, rev = invocation.rev + 1`);
+  const before = count();
+  expect(before).toBe(exact());
+  put.run("ask-1", JSON.stringify({ id: "ask-1" }));
+  put.run("ask-2", JSON.stringify({ id: "ask-2", collaborationRecordId: "w1" }));
+  expect(count()).toBe(before + 1);
+  put.run("ask-1", JSON.stringify({ id: "ask-1", metadata: { workId: "w2" } }));
+  expect(count()).toBe(before);
+  put.run("ask-2", JSON.stringify({ id: "ask-2", collaborationRecordId: " " }));
+  expect(count()).toBe(before + 1);
+  db.query("DELETE FROM invocation WHERE id = 'ask-2'").run();
+  expect([count(), exact()]).toEqual([before, before]);
+  const plan = db.query<{ detail: string }>("EXPLAIN QUERY PLAN " + SQL.unlinkedCount).all().map(r => r.detail);
+  expect(plan.join(" | ")).not.toContain("idx_invocation_unlinked");
+});

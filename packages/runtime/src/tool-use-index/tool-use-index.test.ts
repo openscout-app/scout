@@ -1,3 +1,4 @@
+import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
 import { appendFileSync, mkdtempSync, mkdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -6,12 +7,14 @@ import { join } from "node:path";
 import {
   extractCommandBin,
   normalizeToolName,
+  projectRootSuffixes,
   queryToolUseIndex,
   SQLiteToolUseIndex,
   ToolUseQueryResultSchema,
   ToolUseSummaryResultSchema,
   type ToolUseSessionRoot,
 } from "./index.js";
+import { TOOL_USE_PROJECT_SQL } from "./store.js";
 
 function withTempWorkspace(run: (dir: string) => void): void {
   const dir = mkdtempSync(join(tmpdir(), "scout-tool-use-index-test-"));
@@ -462,5 +465,81 @@ describe("SQLiteToolUseIndex", () => {
         index.close();
       }
     });
+  });
+
+  test("--project matches a root or a tail after one of its slashes, exactly and case-sensitively, by index", () => {
+    withTempWorkspace((dir) => {
+      const nowMs = Date.parse("2026-12-14T18:00:00.000Z");
+      const claudeRoot = join(dir, "claude");
+      const indexPath = join(dir, "tool-use-index.sqlite");
+      mkdirSync(join(claudeRoot, "repo"), { recursive: true });
+      const cwds = ["/w/openscout/scout", "/w/Sources/Scout", "/w/openscout/scout-apps", "/w/my_scout"];
+      cwds.forEach((cwd, i) => {
+        const filePath = join(claudeRoot, "repo", `sess-${i}.jsonl`);
+        writeFileSync(filePath, `${JSON.stringify({
+          type: "assistant",
+          timestamp: new Date(nowMs - (i + 1) * 60_000).toISOString(),
+          sessionId: `sess-${i}`,
+          cwd,
+          message: { content: [{ type: "tool_use", id: `t${i}`, name: "Read", input: { file_path: "a.ts" } }] },
+        })}\n`, "utf8");
+        const t = new Date(nowMs - 120_000);
+        utimesSync(filePath, t, t);
+      });
+      const roots: ToolUseSessionRoot[] = [{ harness: "claude", root: claudeRoot }];
+      const projectsFor = (project: string) => queryToolUseIndex({ since: "30d", includeCalls: true, project, indexPath }, { roots, nowMs })
+        .calls.map((call) => call.projectRoot).sort();
+
+      // LIKE folded case (Scout matched scout) and treated _ as a wildcard.
+      expect(projectsFor("scout")).toEqual(["/w/openscout/scout"]);
+      expect(projectsFor("Scout")).toEqual(["/w/Sources/Scout"]);
+      expect(projectsFor("openscout/scout")).toEqual(["/w/openscout/scout"]);
+      expect(projectsFor("/w/openscout/scout-apps")).toEqual(["/w/openscout/scout-apps"]);
+      expect(projectsFor("my_scout")).toEqual(["/w/my_scout"]);
+      expect(projectsFor("myxscout")).toEqual([]);
+      expect(projectsFor("cout")).toEqual([]);
+
+      const index = new SQLiteToolUseIndex({ indexPath });
+      try {
+        const plans = new Map(index.explainHotQueryPlans({
+          sinceMs: nowMs - 30 * 86_400_000, untilMs: nowMs, toolName: "Read", harness: "claude",
+          mcpServer: "scout", commandBin: "git", sessionId: "sess-1", project: "scout",
+        }).map((plan) => [plan.name, plan.details.join(" | ")]));
+        expect(plans.get("resolve_project_suffix")).toContain("SEARCH tool_call_project_suffixes USING PRIMARY KEY (suffix=?)");
+        expect(plans.get("filter_project_window_totals")).toContain(
+          "SEARCH tool_calls USING COVERING INDEX idx_tool_calls_project_root_ts (project_root=? AND ts>? AND ts<?)",
+        );
+        expect(plans.get("filter_project_window_totals")).not.toMatch(/\bSCAN tool_calls\b/u);
+      } finally {
+        index.close();
+      }
+    });
+  });
+
+  test("an index written before the suffix table is backfilled once on open", () => {
+    withTempWorkspace((dir) => {
+      const indexPath = join(dir, "tool-use-index.sqlite");
+      new SQLiteToolUseIndex({ indexPath }).close();
+      const legacy = new Database(indexPath);
+      legacy.exec("DROP TABLE tool_call_project_suffixes");
+      legacy.query(`INSERT INTO tool_calls (id, session_id, harness, project_root, ts, tool_name, tool_category, status,
+        raw_ref_path, raw_ref_line, raw_ref_offset, raw_ref_bytes) VALUES ('c1', 's1', 'claude', '/w/openscout/scout', 1, 'Read', 'file_read', 'ok', '/x.jsonl', 1, 0, 1)`).run();
+      legacy.close();
+
+      new SQLiteToolUseIndex({ indexPath }).close();
+      const reopened = new Database(indexPath, { readonly: true });
+      try {
+        expect((reopened.query(TOOL_USE_PROJECT_SQL.resolve).all("openscout/scout") as Array<{ project_root: string }>)
+          .map((row) => row.project_root)).toEqual(["/w/openscout/scout"]);
+      } finally {
+        reopened.close();
+      }
+    });
+  });
+
+  test("projectRootSuffixes names the root and every tail after a slash", () => {
+    expect(projectRootSuffixes("/a/b/c")).toEqual(["/a/b/c", "a/b/c", "b/c", "c"]);
+    expect(projectRootSuffixes("/a/b/")).toEqual(["/a/b/", "a/b/", "b/"]);
+    expect(projectRootSuffixes("plain")).toEqual(["plain"]);
   });
 });

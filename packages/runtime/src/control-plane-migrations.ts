@@ -642,7 +642,41 @@ WHERE latest.invocation_id = inv.id
       database.exec("DROP INDEX IF EXISTS idx_thread_events_ts");
     },
   },
+  {
+    // Additive table and indexes, so no CONTROL_PLANE_SCHEMA_VERSION bump.
+    // The store also creates invocation_dispatch_jobs on open; an older build
+    // ignores the indexes.
+    id: "dispatch-job-and-activity-invocation-indexes",
+    description: "Index dispatch jobs by invocation, live state and retention age, and activity items by invocation.",
+    apply(database) {
+      database.exec(INVOCATION_DISPATCH_JOBS_SQLITE_SCHEMA);
+      if (hasTable(database, "activity_items") && hasColumn(database, "activity_items", "invocation_id")) {
+        database.exec(ACTIVITY_ITEMS_INVOCATION_INDEX_SQL);
+      }
+    },
+  },
 ];
+
+/** Dispatch jobs: one row per job, read by job id, by invocation, and as the live (recoverable) or aged terminal set. */
+export const INVOCATION_DISPATCH_JOBS_SQLITE_SCHEMA = `
+CREATE TABLE IF NOT EXISTS invocation_dispatch_jobs (
+  id TEXT PRIMARY KEY,
+  invocation_id TEXT NOT NULL,
+  status TEXT NOT NULL,
+  updated_at INTEGER NOT NULL,
+  payload_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_invocation_dispatch_jobs_invocation
+  ON invocation_dispatch_jobs (invocation_id, updated_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_invocation_dispatch_jobs_recoverable
+  ON invocation_dispatch_jobs (updated_at, id) WHERE status NOT IN ('completed', 'failed', 'cancelled', 'abandoned');
+CREATE INDEX IF NOT EXISTS idx_invocation_dispatch_jobs_terminal
+  ON invocation_dispatch_jobs (updated_at, id) WHERE status IN ('completed', 'failed', 'cancelled', 'abandoned');
+`;
+
+/** An ask's activity, newest first; also the lookup the invocations ON DELETE CASCADE runs. */
+export const ACTIVITY_ITEMS_INVOCATION_INDEX_SQL =
+  "CREATE INDEX IF NOT EXISTS idx_activity_items_invocation_ts ON activity_items (invocation_id, ts DESC)";
 
 /**
  * Every collaboration page orders by (created_at, id) or (updated_at, id),
