@@ -31,8 +31,8 @@ import {
   type ObservedSessionReadDeps,
 } from "./broker-observed-sessions-read.js";
 import { claudeRadarReader } from "./in-place/claude-radar.js";
-import { execSystemFile } from "./system-probes/exec.js";
 import { redactSessionText } from "./session-text-redaction.js";
+import { readRadarWorkspace, readWorkspaceFootprint } from "./session-workspace.js";
 import { detectEndOfTurnAsk, formatEndOfTurnAsk, type EndOfTurnAsk } from "./session-turn-ask.js";
 import { getCachedTailDiscovery } from "./tail/index.js";
 import { CodexSource } from "./tail/codex-source.js";
@@ -56,7 +56,6 @@ export const SESSION_BRIEF_ACTIVE_WINDOW_MS = 30_000;
  * short enough that crashed sessions from hours ago never show as `working`.
  */
 export const SESSION_BRIEF_OPEN_ACTION_WINDOW_MS = 15 * 60_000;
-export const SESSION_BRIEF_GIT_TIMEOUT_MS = 1_500;
 
 const MAX_CONCURRENT_BRIEF_READS = 8;
 const MAX_CONCURRENT_RADAR_READS = 4;
@@ -86,22 +85,6 @@ export class SessionBriefError extends Error {
   }
 }
 
-const UNAVAILABLE_WORKSPACE: ObservedSessionWorkspaceFootprint = Object.freeze({
-  available: false,
-  repoRoot: null,
-  repoName: null,
-  branch: null,
-  headCommit: null,
-  dirtyFiles: [],
-  changedCount: 0,
-  ahead: null,
-  behind: null,
-});
-
-function unavailableWorkspace(): ObservedSessionWorkspaceFootprint {
-  return { ...UNAVAILABLE_WORKSPACE, dirtyFiles: [] };
-}
-
 const validParam = (value: unknown, maxLength = 1024): value is string =>
   typeof value === "string" && value.length > 0 && value.length <= maxLength && !/[\x00-\x1f]/u.test(value);
 
@@ -123,131 +106,6 @@ export function redactAndClip(text: string | null | undefined, maxChars: number)
   if (!scrubbed) return null;
   if (scrubbed.length <= maxChars) return scrubbed;
   return maxChars <= 1 ? scrubbed.slice(0, maxChars) : `${scrubbed.slice(0, maxChars - 1)}…`;
-}
-
-function sanitizedGitEnv(): NodeJS.ProcessEnv {
-  const env = Object.fromEntries(
-    Object.entries(process.env).filter(([key]) => !key.startsWith("GIT_")),
-  );
-  return {
-    ...env,
-    GIT_NO_LAZY_FETCH: "1",
-    GIT_TERMINAL_PROMPT: "0",
-  };
-}
-
-async function runBoundedGit(cwd: string, args: readonly string[]): Promise<string | null> {
-  try {
-    const result = await execSystemFile(
-      "git",
-      ["--no-optional-locks", "--no-replace-objects", "-c", "core.fsmonitor=false", ...args],
-      {
-        cwd,
-        env: sanitizedGitEnv(),
-        timeoutMs: SESSION_BRIEF_GIT_TIMEOUT_MS,
-        maxStdoutBytes: 256 * 1024,
-        maxStderrBytes: 32 * 1024,
-      },
-    );
-    return result.stdout;
-  } catch {
-    return null;
-  }
-}
-
-function unquoteGitPath(rawPath: string): string {
-  const trimmed = rawPath.trim();
-  if (trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"')) {
-    try {
-      const parsed = JSON.parse(trimmed) as unknown;
-      if (typeof parsed === "string") return parsed;
-    } catch {
-      return trimmed.slice(1, -1);
-    }
-  }
-  return trimmed;
-}
-
-function parsePorcelainDirtyFiles(stdout: string): { dirtyFiles: string[]; changedCount: number } {
-  const seen = new Set<string>();
-  for (const line of stdout.split(/\r?\n/u)) {
-    // Porcelain v1 lines are `XY PATH` or `XY ORIG -> PATH` (leading space is significant).
-    if (line.length < 4) continue;
-    const rawEntry = line.slice(3);
-    const arrowIndex = rawEntry.indexOf(" -> ");
-    const candidate = unquoteGitPath(arrowIndex >= 0 ? rawEntry.slice(arrowIndex + 4) : rawEntry);
-    if (!candidate || /[\x00-\x1f]/u.test(candidate)) continue;
-    seen.add(candidate);
-  }
-  const all = [...seen];
-  return {
-    dirtyFiles: all.slice(0, OBSERVED_SESSION_BRIEF_LIMITS.dirtyFiles),
-    changedCount: all.length,
-  };
-}
-
-function parseAheadBehind(stdout: string | null): { ahead: number | null; behind: number | null } {
-  if (!stdout) return { ahead: null, behind: null };
-  const match = /^\s*(\d+)\s+(\d+)\s*$/u.exec(stdout);
-  if (!match) return { ahead: null, behind: null };
-  // For `@{u}...HEAD`, left is commits only in @{u} (behind), right is commits only in HEAD (ahead).
-  const behind = Number.parseInt(match[1]!, 10);
-  const ahead = Number.parseInt(match[2]!, 10);
-  if (!Number.isSafeInteger(ahead) || !Number.isSafeInteger(behind)) {
-    return { ahead: null, behind: null };
-  }
-  return { ahead, behind };
-}
-
-/** Deterministic, read-only git workspace probe; never throws. */
-export async function readWorkspaceFootprint(cwd: string | null): Promise<ObservedSessionWorkspaceFootprint> {
-  if (!cwd || !isAbsolute(cwd) || cwd.length > 4096 || /[\x00-\x1f]/u.test(cwd)) {
-    return unavailableWorkspace();
-  }
-  const resolvedCwd = resolve(cwd);
-  try {
-    const info = await stat(resolvedCwd);
-    if (!info.isDirectory()) return unavailableWorkspace();
-  } catch {
-    return unavailableWorkspace();
-  }
-
-  const topLevelRaw = await runBoundedGit(resolvedCwd, ["rev-parse", "--show-toplevel"]);
-  const topLevel = topLevelRaw?.trim();
-  if (!topLevel || !isAbsolute(topLevel)) {
-    return unavailableWorkspace();
-  }
-  const repoRoot = resolve(topLevel);
-  const repoName = basename(repoRoot) || null;
-
-  const [abbrevBranchRaw, symbolicBranchRaw, headCommitRaw, porcelainRaw, revListRaw] = await Promise.all([
-    runBoundedGit(repoRoot, ["rev-parse", "--abbrev-ref", "HEAD"]),
-    runBoundedGit(repoRoot, ["symbolic-ref", "--quiet", "--short", "HEAD"]),
-    runBoundedGit(repoRoot, ["rev-parse", "--short", "HEAD"]),
-    runBoundedGit(repoRoot, ["status", "--porcelain"]),
-    runBoundedGit(repoRoot, ["rev-list", "--left-right", "--count", "@{u}...HEAD"]),
-  ]);
-
-  const abbrevBranch = abbrevBranchRaw?.trim() || null;
-  const symbolicBranch = symbolicBranchRaw?.trim() || null;
-  const branch = symbolicBranch ?? abbrevBranch;
-  const headCommit = headCommitRaw?.trim() || null;
-  const { dirtyFiles, changedCount } = porcelainRaw !== null
-    ? parsePorcelainDirtyFiles(porcelainRaw)
-    : { dirtyFiles: [], changedCount: 0 };
-  const { ahead, behind } = parseAheadBehind(revListRaw);
-
-  return {
-    available: true,
-    repoRoot,
-    repoName,
-    branch,
-    headCommit,
-    dirtyFiles,
-    changedCount,
-    ahead,
-    behind,
-  };
 }
 
 export type BoundedTranscriptWindow = {
@@ -450,6 +308,12 @@ function scopePathToCwd(rawPath: string, cwd: string | null): { display: string;
     return { display: foldHomePrefix(cleaned), withinCwd: null };
   }
   const worktreeRoot = resolve(cwd);
+  // Nearly every tool names a plain absolute path under the root, and a
+  // transcript names hundreds. `relative` would return this same slice.
+  if (sep === "/" && cleaned.startsWith(`${worktreeRoot}/`) && !/\/\.{0,2}(?:\/|$)/u.test(cleaned)) {
+    const rel = cleaned.slice(worktreeRoot.length + 1);
+    return { display: rel, withinCwd: rel };
+  }
   const resolved = resolve(worktreeRoot, cleaned);
   const rel = relative(worktreeRoot, resolved);
   if (rel && rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel)) {
@@ -761,6 +625,12 @@ export type ProjectedTranscript = {
   blockerDetails: ProjectedBriefBlocker[];
   /** What the final reply of a finished turn left for the operator, if anything. */
   endOfTurnAsk: EndOfTurnAsk | null;
+  /**
+   * When the passing of time alone changes this projection: a turn or an open
+   * tool call that is `working` now stops counting then. Null when only the
+   * transcript or its discovery row can change it. `ageSeconds` always moves.
+   */
+  changesAt: number | null;
 };
 
 function verifyObservedIdentity(
@@ -1409,6 +1279,7 @@ export function projectTranscriptBrief(input: {
 
   let state: ObservedSessionActivityState;
   let activeTool: string | null = null;
+  let changesAt: number | null = null;
 
   if (totalParsedLines === 0 && !externalAsk) {
     state = "unknown";
@@ -1422,6 +1293,7 @@ export function projectTranscriptBrief(input: {
   } else if (openActionFresh) {
     state = "working";
     activeTool = newestOpenAction.tool;
+    changesAt = lastActivityAt === null ? null : lastActivityAt + SESSION_BRIEF_OPEN_ACTION_WINDOW_MS;
   } else if (lastFatalErrorText !== null || lastStepFailed) {
     state = "errored";
     if (lastFatalErrorText) {
@@ -1435,6 +1307,7 @@ export function projectTranscriptBrief(input: {
     }
   } else if (turnOpen && lastActivityAt !== null && (nowMs - lastActivityAt) < SESSION_BRIEF_ACTIVE_WINDOW_MS) {
     state = "working";
+    changesAt = lastActivityAt + SESSION_BRIEF_ACTIVE_WINDOW_MS;
   } else {
     state = "idle";
   }
@@ -1499,6 +1372,7 @@ export function projectTranscriptBrief(input: {
     blockers,
     blockerDetails,
     endOfTurnAsk,
+    changesAt,
   };
 }
 
@@ -1718,11 +1592,34 @@ function matchesProjectFilter(
 const RADAR_PROJECTION_CACHE_MAX = 512;
 
 type CachedRadarProjection = {
-  transcriptPath: string;
+  transcript: DiscoveredTranscript;
+  cwd: string | null;
   mtimeMs: number;
   sizeBytes: number;
   projected: ProjectedTranscript;
 };
+
+/** Every discovery field a projection reads, so a new prompt is seen before the file moves. */
+function sameProjectionInput(left: DiscoveredTranscript, right: DiscoveredTranscript): boolean {
+  if (left === right) return true;
+  return left.transcriptPath === right.transcriptPath
+    && left.subagentId === right.subagentId
+    && left.model === right.model
+    && left.lastEventAt === right.lastEventAt
+    && left.status === right.status
+    && left.waitingFor === right.waitingFor
+    && JSON.stringify(left.attention) === JSON.stringify(right.attention);
+}
+
+/** Keep the newest entries: a read holds at most {@link RADAR_PROJECTION_CACHE_MAX}. */
+function holdRadarEntry<T>(cache: Map<string, T>, key: string, value: T): void {
+  cache.delete(key);
+  if (cache.size >= RADAR_PROJECTION_CACHE_MAX) {
+    const oldest = cache.keys().next().value;
+    if (oldest !== undefined) cache.delete(oldest);
+  }
+  cache.set(key, value);
+}
 
 function scoreRadarQueryCandidate(
   terms: readonly string[],
@@ -1860,7 +1757,7 @@ export function createSessionRadarRead(deps: SessionBriefReadDeps) {
   const inFlight = new Map<string, Promise<{ status: number; body: unknown }>>();
   const projectionCache = new Map<string, CachedRadarProjection>();
   const attributionCache = new Map<string, SessionAttributionRecord>();
-  const readWorkspace = deps.readWorkspaceFootprint ?? readWorkspaceFootprint;
+  const readWorkspace = deps.readWorkspaceFootprint ?? readRadarWorkspace;
   const clock = deps.now ?? Date.now;
 
   return async (url: URL): Promise<{ status: number; body: unknown }> => {
@@ -1977,12 +1874,11 @@ export function createSessionRadarRead(deps: SessionBriefReadDeps) {
           }
         }
 
-        const candidatesOrdered = [...inventory.sessions].sort((a, b) => {
-          const ta = transcriptByKey.get(observedSessionKey(a.identity))?.mtimeMs ?? 0;
-          const tb = transcriptByKey.get(observedSessionKey(b.identity))?.mtimeMs ?? 0;
-          if (tb !== ta) return tb - ta;
-          return observedSessionKey(a.identity).localeCompare(observedSessionKey(b.identity));
-        });
+        // The inventory is in key order and the sort is stable, so sessions with one time keep it.
+        const candidatesOrdered = inventory.sessions.map((row) => {
+          const sessionKey = observedSessionKey(row.identity);
+          return { row, sessionKey, transcript: transcriptByKey.get(sessionKey) };
+        }).sort((a, b) => (b.transcript?.mtimeMs ?? 0) - (a.transcript?.mtimeMs ?? 0));
         const candidateTruncated = candidatesOrdered.length > RADAR_MAX_CANDIDATE_SCANS;
         const candidates = candidatesOrdered.slice(0, RADAR_MAX_CANDIDATE_SCANS);
 
@@ -2004,8 +1900,11 @@ export function createSessionRadarRead(deps: SessionBriefReadDeps) {
         const needsAttribution = Boolean(deps.attributionStore || queryTerms.length > 0 || rawProject !== null);
 
         type PendingRadarCandidate = {
-          row: (typeof candidates)[number];
+          row: ObservedSessionRead;
+          sessionKey: string;
           transcript: DiscoveredTranscript | undefined;
+          /** Null when the transcript could not be read. */
+          file: { mtimeMs: number; sizeBytes: number } | null;
           cwd: string | null;
           model: string | null;
           activity: ObservedSessionActivity;
@@ -2019,9 +1918,7 @@ export function createSessionRadarRead(deps: SessionBriefReadDeps) {
           queryScore: number;
         };
 
-        const filteredCandidates = await mapWithConcurrency(candidates, RADAR_SCAN_CONCURRENCY, async (row): Promise<PendingRadarCandidate | null> => {
-          const sessionKey = observedSessionKey(row.identity);
-          const transcript = transcriptByKey.get(sessionKey);
+        const scanned = await mapWithConcurrency(candidates, RADAR_SCAN_CONCURRENCY, async ({ row, sessionKey, transcript }): Promise<PendingRadarCandidate | null> => {
           let cwd = row.cwd;
           let model: string | null = redactAndClip(transcript?.model, OBSERVED_SESSION_BRIEF_LIMITS.modelChars);
           let activity: ObservedSessionActivity = {
@@ -2035,19 +1932,21 @@ export function createSessionRadarRead(deps: SessionBriefReadDeps) {
           let blockers: string[] = [];
           let touchedFiles: ObservedSessionMaterialFile[] = [];
           let hasBlocker = false;
-          let attribution: SessionAttributionRecord | null = null;
+          let file: PendingRadarCandidate["file"] = null;
 
           if (transcript && !row.identityConflict && row.availability === "available") {
             try {
               const fileStat = await stat(transcript.transcriptPath);
+              file = { mtimeMs: Math.trunc(fileStat.mtimeMs), sizeBytes: fileStat.size };
               const cachedProj = projectionCache.get(sessionKey);
               let projected: ProjectedTranscript;
               if (
                 cachedProj
-                && cachedProj.transcriptPath === transcript.transcriptPath
-                && cachedProj.mtimeMs === Math.trunc(fileStat.mtimeMs)
-                && cachedProj.sizeBytes === fileStat.size
-                && !isRadarActiveState(cachedProj.projected.activity.state)
+                && cachedProj.mtimeMs === file.mtimeMs
+                && cachedProj.sizeBytes === file.sizeBytes
+                && cachedProj.cwd === row.cwd
+                && sameProjectionInput(cachedProj.transcript, transcript)
+                && (cachedProj.projected.changesAt === null || nowMs < cachedProj.projected.changesAt)
               ) {
                 const lastActivityAt = cachedProj.projected.activity.lastActivityAt;
                 projected = {
@@ -2066,16 +1965,7 @@ export function createSessionRadarRead(deps: SessionBriefReadDeps) {
                   fallbackCwd: row.cwd,
                   nowMs,
                 });
-                if (projectionCache.size >= RADAR_PROJECTION_CACHE_MAX) {
-                  const oldest = projectionCache.keys().next().value;
-                  if (oldest !== undefined) projectionCache.delete(oldest);
-                }
-                projectionCache.set(sessionKey, {
-                  transcriptPath: transcript.transcriptPath,
-                  mtimeMs: Math.trunc(fileStat.mtimeMs),
-                  sizeBytes: fileStat.size,
-                  projected,
-                });
+                holdRadarEntry(projectionCache, sessionKey, { transcript, cwd: row.cwd, ...file, projected });
               }
               cwd = projected.cwd;
               model = projected.model ?? model;
@@ -2107,9 +1997,37 @@ export function createSessionRadarRead(deps: SessionBriefReadDeps) {
             return null;
           }
 
-          if (needsAttribution && transcript && !row.identityConflict && row.availability === "available") {
+          return {
+            row, sessionKey, transcript, file, cwd, model, activity, goal, latestIntent, blockers, touchedFiles, hasBlocker,
+            attribution: null,
+            queryScore: 0,
+          };
+        });
+        const inWindow = scanned.filter((entry): entry is PendingRadarCandidate => entry !== null);
+
+        // One read for every session this process has not attributed yet.
+        const unattributed = needsAttribution && deps.attributionStore
+          ? inWindow.filter((entry) => !attributionCache.has(entry.sessionKey)).map((entry) => entry.sessionKey)
+          : [];
+        let storedAttribution = new Map<string, SessionAttributionRecord>();
+        try {
+          if (unattributed.length > 0) storedAttribution = deps.attributionStore!.getMany(unattributed);
+        } catch { /* Best-effort attribution; the transcript is read again instead. */ }
+
+        const filteredCandidates = await mapWithConcurrency(inWindow, RADAR_SCAN_CONCURRENCY, async (candidate): Promise<PendingRadarCandidate | null> => {
+          const { row, sessionKey, transcript, file, cwd, model, activity, goal, latestIntent, blockers, touchedFiles } = candidate;
+          const held = attributionCache.get(sessionKey);
+          let attribution: SessionAttributionRecord | null = null;
+
+          if (
+            held && file
+            && held.transcriptPath === transcript?.transcriptPath
+            && held.mtimeMs === file.mtimeMs
+            && held.sizeBytes === file.sizeBytes
+          ) {
+            attribution = held;
+          } else if (needsAttribution && transcript && !row.identityConflict && row.availability === "available") {
             try {
-              const existingAttr = deps.attributionStore?.get(sessionKey) ?? attributionCache.get(sessionKey) ?? null;
               const rawParent = transcript.parentSessionId?.trim() || null;
               const parentSessionId = rawParent && rawParent !== row.identity.nativeSessionId ? rawParent : null;
               const extracted = await extractSessionAttribution({
@@ -2127,15 +2045,11 @@ export function createSessionRadarRead(deps: SessionBriefReadDeps) {
                 modelHint: model,
                 activityState: activity.state,
                 lastActivityAt: activity.lastActivityAt,
-                existing: existingAttr,
+                existing: held ?? storedAttribution.get(sessionKey) ?? null,
                 now: nowMs,
               });
               attribution = extracted.record;
-              if (attributionCache.size >= RADAR_PROJECTION_CACHE_MAX) {
-                const oldest = attributionCache.keys().next().value;
-                if (oldest !== undefined) attributionCache.delete(oldest);
-              }
-              attributionCache.set(sessionKey, attribution);
+              holdRadarEntry(attributionCache, sessionKey, attribution);
               if (deps.attributionStore && extracted.mode !== "cache_hit") {
                 try { deps.attributionStore.upsert(attribution); } catch { /* Best-effort attribution sync. */ }
               }
@@ -2178,21 +2092,7 @@ export function createSessionRadarRead(deps: SessionBriefReadDeps) {
             }
           }
 
-          return {
-            row,
-            transcript,
-            cwd,
-            model,
-            activity,
-            goal,
-            latestIntent,
-            blockers,
-            touchedFiles,
-            hasBlocker,
-            workspace,
-            attribution,
-            queryScore,
-          };
+          return { ...candidate, workspace, attribution, queryScore };
         });
 
         const matched = filteredCandidates

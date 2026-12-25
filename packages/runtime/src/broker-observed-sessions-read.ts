@@ -27,13 +27,14 @@ export function buildObservedSessionInventory(deps: ObservedSessionReadDeps, lim
   const states = new Map(sourceStates.map(source => [observedHarness(source.harness), source]));
   const sessions = new Map<string, ObservedSessionRead>();
   const paths = new Map<string, string>();
+  const collisions = new Set(cached.issues?.filter(issue => issue.kind === "transcript_path_collision").map(issue => issue.sessionKey));
   let truncated = cached.transcripts.length > 2_000 || (cached.readStatus?.sources.length ?? 0) > 32;
   for (const transcript of cached.transcripts.slice(0, 2_000)) {
     if (!valid(transcript.sessionId) || !valid(transcript.source)) continue; // Never invent identity from a filename.
     const identity = { nodeId: deps.nodeId, harness: observedHarness(transcript.source), nativeSessionId: transcript.sessionId };
     const key = observedSessionKey(identity), prior = sessions.get(key);
     if (prior) { if (paths.get(key) !== transcript.transcriptPath) prior.identityConflict = true; continue; }
-    const conflict = cached.issues?.some(issue => issue.kind === "transcript_path_collision" && issue.sessionKey === `${transcript.source}:${transcript.sessionId}`) ?? false;
+    const conflict = collisions.has(`${transcript.source}:${transcript.sessionId}`);
     sessions.set(key, { identity, links: [], cwd: transcript.cwd && transcript.cwd.length <= 4096 ? transcript.cwd : null,
       title: transcript.title?.slice(0, 512) ?? null, titleSource: transcript.title ? "harness" : null,
       harnessTitle: transcript.title?.slice(0, 512) ?? null, observedAt: cached.generatedAt,
@@ -62,7 +63,7 @@ export function buildObservedSessionInventory(deps: ObservedSessionReadDeps, lim
       }
     }
   }
-  const ordered = [...sessions.values()].sort((a, b) => observedSessionKey(a.identity).localeCompare(observedSessionKey(b.identity)));
+  const ordered = [...sessions].sort(([a], [b]) => a.localeCompare(b)).map(([, row]) => row);
   const availability = !initialized ? "not_scanned" : sourceStates.every(s => s.availability === "available") ? "available"
     : sourceStates.every(s => s.availability === "unavailable") ? "unavailable" : "partial";
   return { schema: "scout.observed-sessions/v1", nodeId: deps.nodeId, scannedAt: initialized ? cached.generatedAt : null,

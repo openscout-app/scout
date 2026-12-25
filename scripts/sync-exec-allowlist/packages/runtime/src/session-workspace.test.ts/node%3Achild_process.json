@@ -1,0 +1,7 @@
+{
+  "path": "packages/runtime/src/session-workspace.test.ts",
+  "symbol": "node:child_process",
+  "category": "test",
+  "reason": "counts the git processes a radar workspace read starts by wrapping the real spawn",
+  "owner": "runtime"
+}

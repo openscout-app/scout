@@ -100,6 +100,15 @@ CREATE TRIGGER IF NOT EXISTS session_attribution_au AFTER UPDATE ON session_attr
 END;
 `;
 
+export const SESSION_ATTRIBUTION_BY_KEYS_SQL = `
+  SELECT session_key, node_id, harness, native_session_id, parent_session_id, subagent_id, agent_nickname, model, title,
+    links_json, cwd, repo_name, branch, head_commit, touched_repos_json, touched_paths_json, goal, latest_intent,
+    milestones_json, commands_json, blockers_json, activity_state, last_activity_at, transcript_path, mtime_ms,
+    size_bytes, last_byte_offset, head_tail_truncated, updated_at
+  FROM session_attribution
+  WHERE session_key IN (SELECT value FROM json_each(?))
+`;
+
 type AttributionRow = {
   session_key: string;
   node_id: string;
@@ -197,7 +206,9 @@ function buildSearchColumns(record: SessionAttributionRecord) {
   return { identityText, workspaceText, pathsText, summaryText, milestonesText };
 }
 
-function rowToRecord(row: AttributionRow): SessionAttributionRecord {
+type AttributionSearchText = "identity_text" | "workspace_text" | "paths_text" | "summary_text" | "milestones_text" | "rank";
+
+function rowToRecord(row: Omit<AttributionRow, AttributionSearchText>): SessionAttributionRecord {
   return {
     sessionKey: row.session_key,
     nodeId: row.node_id,
@@ -388,15 +399,11 @@ export class SessionAttributionStore {
     return row ? rowToRecord(row) : null;
   }
 
+  /** One statement for the whole list. The search text columns stay on disk. */
   getMany(sessionKeys: readonly string[]): Map<string, SessionAttributionRecord> {
-    const map = new Map<string, SessionAttributionRecord>();
-    if (!this.db || sessionKeys.length === 0) return map;
-    const stmt = this.db.query<AttributionRow>("SELECT * FROM session_attribution WHERE session_key = ?");
-    for (const key of sessionKeys) {
-      const row = stmt.get(key);
-      if (row) map.set(key, rowToRecord(row));
-    }
-    return map;
+    if (!this.db || sessionKeys.length === 0) return new Map();
+    const rows = this.db.query<Omit<AttributionRow, AttributionSearchText>>(SESSION_ATTRIBUTION_BY_KEYS_SQL).all(JSON.stringify(sessionKeys));
+    return new Map(rows.map((row) => [row.session_key, rowToRecord(row)]));
   }
 
   upsert(record: SessionAttributionRecord): void {
