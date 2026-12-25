@@ -242,8 +242,8 @@ describe("runtime execution contracts", () => {
     for (const [model, effort] of [
       ["gemini-4-neon", "high"], ["gemini-4-neon", "xhigh"], ["gemini-4-carbon", "high"],
       ["gemini-4-hydrogen", "medium"], ["custom-model", "low"], ["custom-model", "max"],
-    ]) {
-      const tuple = { harness: "antigravity", model, reasoningEffort: effort };
+    ] as const) {
+      const tuple = { harness: "antigravity" as const, model, reasoningEffort: effort };
       expect(parseScoutRuntimeSpec(`antigravity/${model}/${effort}`)).toEqual({ ok: true, value: tuple });
       expect(validateScoutRuntimeTuple(tuple)).toEqual([]);
     }

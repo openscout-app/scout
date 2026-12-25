@@ -21,7 +21,7 @@ test('discovery excludes large history, exposes bounded machine compatibility, a
     });
     if (url.pathname === '/v1/endpoint') return Response.json({ items: [], hasMore: false });
     return Response.json({ agents: {}, history: 'x'.repeat(9 * 1024 * 1024) });
-  }) as typeof fetch });
+  }) as unknown as typeof fetch });
   const adapter = new CoreHttpAdapter({ client, principal });
   const result = await adapter.call('agent_search', { limit: 1 });
   expect(paths.sort()).toEqual(['/v1/actor', '/v1/endpoint', '/v1/nodes']);
@@ -42,7 +42,7 @@ test('task polling uses exact flight reads and returns the terminal reply withou
     if (path === '/v1/flights/task%2Fone') return Response.json({ flight: { id: 'task/one', invocationId: 'invocation', state: ++reads > 1 ? 'completed' : 'running', output: reads > 1 ? 'PONG fixture' : null } });
     if (path === '/v1/invocations/invocation/lifecycle') return Response.json({ state: 'completed' });
     return Response.json({ history: 'x'.repeat(9 * 1024 * 1024) });
-  }) as typeof fetch });
+  }) as unknown as typeof fetch });
   const result = await new CoreHttpAdapter({ client, principal }).call('wait', { flightId: 'task/one', timeoutSeconds: 2 });
   expect(result).toMatchObject({ found: true, terminal: true, output: 'PONG fixture', waitStatus: 'completed' });
   expect(paths).toEqual(['/v1/flights/task%2Fone', '/v1/flights/task%2Fone', '/v1/invocations/invocation/lifecycle']);
@@ -50,7 +50,7 @@ test('task polling uses exact flight reads and returns the terminal reply withou
 
 test('only an exact-read 404 is absence; unavailable state fails without exposing response details', async () => {
   let status = 404;
-  const client = new RuntimeHttpClient({ brokerUrl: 'http://localhost', fetch: (async () => Response.json({ detail: 'private-runtime-detail' }, { status })) as typeof fetch });
+  const client = new RuntimeHttpClient({ brokerUrl: 'http://localhost', fetch: (async () => Response.json({ detail: 'private-runtime-detail' }, { status })) as unknown as typeof fetch });
   const adapter = new CoreHttpAdapter({ client, principal });
   expect(await adapter.call('flight_get', { flightId: 'missing' })).toMatchObject({ found: false, terminal: false, flight: null });
   status = 503;

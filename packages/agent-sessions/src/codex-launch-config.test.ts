@@ -1,5 +1,5 @@
 import { CodexAppServerTransport } from "./local/transports/codex-app-server.js";
-import { renderedCodexTools, verifyRestrictedCodexConfig } from "./codex-capabilities";
+import { renderedCodexTools, verifyRestrictedCodexConfig } from "./codex-capabilities.js";
 import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -10,7 +10,7 @@ import {
   codexHomeScoutMcpEntry,
   registerSharedScoutMcpClient,
   resolveScoutMcpCodexLaunch,
-} from "./codex-launch-config";
+} from "./codex-launch-config.js";
 
 const homes: string[] = [];
 function codexHome(config?: string): string {
@@ -200,7 +200,7 @@ describe("codexHomeScoutMcpEntry with the real Codex CLI", () => {
       expect(launch.args).toContain("mcp_servers.scout_role.required=true");
       const get = async (name: string) => {
         const proc = Bun.spawn([codex!, ...launch.args, "mcp", "get", name, "--json"], { env, cwd: home, stderr: "pipe" });
-        const [status, stdout, stderr] = await Promise.all([proc.exited, proc.stdout.text(), proc.stderr.text()]);
+        const [status, stdout, stderr] = await Promise.all([proc.exited, new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
         expect({ status, stderr }).toMatchObject({ status: 0 });
         return JSON.parse(stdout);
       };

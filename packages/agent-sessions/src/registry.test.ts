@@ -293,7 +293,7 @@ describe("SessionRegistry", () => {
     expect(() => registry.interruptTurn("interrupt-session", "turn-2")).toThrow("Uncertain delivery");
     expect(() => registry.interruptTurn("interrupt-session", "turn-2")).toThrow("already submitted");
     expect(calls).toBe(2);
-    adapter.emit({ event: "turn:end", sessionId: "interrupt-session", turnId: "turn-2", status: "interrupted" });
+    adapter.emit({ event: "turn:end", sessionId: "interrupt-session", turnId: "turn-2", status: "interrupted" as never });
     expect(() => registry.interruptTurn("interrupt-session", "turn-2")).toThrow("no longer active");
     await registry.closeSession("interrupt-session");
     await registry.createSession("test", { sessionId: "interrupt-session" });

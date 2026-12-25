@@ -34,7 +34,7 @@ async function keyPair() {
 }
 
 async function issue(value: TurnCredentialClaims, privateKey: CryptoKey): Promise<string> {
-  const signature = new Uint8Array(await crypto.subtle.sign({ name: "Ed25519" }, privateKey, turnCredentialSigningInput(value)));
+  const signature = new Uint8Array(await crypto.subtle.sign({ name: "Ed25519" }, privateKey, turnCredentialSigningInput(value) as BufferSource));
   return encodeTurnCredential(value, signature);
 }
 

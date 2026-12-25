@@ -12,8 +12,8 @@ test("inventory and bridge_hello report the same public catalog", () => {
 
 test("bridge inventory never carries arbitrary commands, identifiers or host fields", async () => {
   const catalog = await mcpCatalogStamp();
-  const bridge = { bridgeKind: "cli", bridgeVersion: "1.2.3", catalog };
-  const inventory = { schema: "scout.host.inventory/v2", summary: { identity: "consistent", catalog }, nextAction: null };
+  const bridge = { bridgeKind: "cli" as const, bridgeVersion: "1.2.3", catalog };
+  const inventory = { schema: "scout.host.inventory/v2", summary: { identity: "consistent", catalog }, nextAction: null } as const;
   expect(readBridgeInventory({ ...bridge, path: "private", inventory: { ...inventory, login: "private" } })).toEqual({ ...bridge, inventory });
   expect(readBridgeInventory({ ...bridge, inventory: { ...inventory, nextAction: "run arbitrary code" } })?.inventory).toBeNull();
   expect(readBridgeInventory({ ...bridge, bridgeVersion: "1.2.3-private" })).toBeNull();

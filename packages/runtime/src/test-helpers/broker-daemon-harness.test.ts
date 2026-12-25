@@ -16,7 +16,6 @@ import {
   type FlightRecord,
   type MessageRecord,
   type NodeDefinition,
-  type RuntimeSnapshot,
   directChannelNaturalKey,
   isOpaqueChannelId,
   namedChannelNaturalKey,
@@ -25,6 +24,7 @@ import {
 import { DEFAULT_BROKER_HOST, buildDefaultBrokerUrl } from "../broker-process-manager";
 import { OPENSCOUT_INSTANCE_PORT_BLOCK_SIZE, OPENSCOUT_PROD_PORTS } from "../instance.js";
 import type { RuntimeActorIdentity, RuntimeRegistrySnapshot } from "../registry.js";
+import type { RuntimeSnapshot } from "../scout-dispatcher.js";
 
 const runtimeDir = join(import.meta.dir, "..", "..");
 
@@ -119,7 +119,7 @@ function freePort(): number {
   const probe = Bun.serve({ hostname: DEFAULT_BROKER_HOST, port: 0, fetch: () => new Response() });
   const { port } = probe;
   probe.stop(true);
-  return port;
+  return port!;
 }
 
 type TestSnapshotFetchJson = <R>(path: string) => Promise<R>;
@@ -814,8 +814,8 @@ export function createBrokerDaemonTestHarness() {
       session.id,
       {
         session,
-        turns: [],
-        currentTurnId: undefined,
+        turns: [] as unknown[],
+        currentTurnId: undefined as string | undefined,
       },
     ]));
 
@@ -837,7 +837,7 @@ export function createBrokerDaemonTestHarness() {
           const requestId = payload.id ?? null;
           const path = payload.params?.path;
 
-          const respond = (body: unknown) => {
+          const respond = (body: Record<string, unknown>) => {
             ws.send(JSON.stringify({
               id: requestId,
               jsonrpc: "2.0",
@@ -957,7 +957,7 @@ export function createBrokerDaemonTestHarness() {
       },
     });
     hangingServers.add(server);
-    return { port: server.port };
+    return { port: server.port! };
   }
 
   function configurePairingHome(port: number): string {

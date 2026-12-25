@@ -3,9 +3,9 @@ import { readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
-import type { Adapter, AdapterConfig, AgentSessionStreamEvent } from "./protocol/index";
-import { SessionRegistry } from "./registry";
-import { completeLocalAgentTurn, createLocalAgentClient, waitForTurnEnd } from "./local/index";
+import type { Adapter, AdapterConfig, AgentSessionStreamEvent, Session } from "./protocol/index.js";
+import { SessionRegistry } from "./registry.js";
+import { completeLocalAgentTurn, createLocalAgentClient, waitForTurnEnd } from "./local/index.js";
 
 function readFiles(directory: string): string[] {
   const files: string[] = [];
@@ -79,7 +79,7 @@ describe("agent-sessions local embed API", () => {
 // decides which error reaches the caller.
 class InterruptStopsTurnAdapter implements Adapter {
   readonly type = "test";
-  readonly session;
+  readonly session: Session;
   interruptCount = 0;
   /** Runs after the synchronous turn:end("stopped") emit — lets a test abort
    * reentrantly from inside interrupt(). */
@@ -123,7 +123,7 @@ class InterruptStopsTurnAdapter implements Adapter {
       this.emit({
         event: "turn:start",
         sessionId: this.session.id,
-        turn: { id: "turn-1", status: "streaming", blocks: [], startedAt: Date.now() },
+        turn: { id: "turn-1", sessionId: this.session.id, status: "streaming", blocks: [], startedAt: new Date().toISOString() },
       });
       this.emit({
         event: "block:start",

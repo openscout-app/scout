@@ -75,6 +75,14 @@ function assertExhaustiveControlEvent(event: ControlEvent): string {
       return event.payload.beat.agentId;
     case "mobile.signal":
       return event.payload.signal;
+    case "message.corrected":
+      return event.payload.message.id;
+    case "role.slot.written":
+      return event.payload.assignmentId;
+    case "terminal_session.upserted":
+      return event.payload.id;
+    case "vercel_board.handoff":
+      return event.kind;
     default: {
       const _exhaustive: never = event;
       return _exhaustive;
@@ -103,13 +111,13 @@ describe("ControlEvent variants", () => {
           harness: "codex",
           projectPath: "/dev/app",
           createdAt: 1_700_000_000_000,
-        } as AgentRegisteredEvent["payload"]["agent"],
+        } as unknown as AgentRegisteredEvent["payload"]["agent"],
       },
     };
 
     expect(event.kind).toBe("agent.registered");
     expect(event.payload.agent.id).toBe("agent-1");
-    expect(event.payload.agent.label).toBe("hudson");
+    expect(event.payload.agent).toHaveProperty("label", "hudson");
   });
 
   test("message.posted carries message payload", () => {
@@ -125,7 +133,7 @@ describe("ControlEvent variants", () => {
           role: "user",
           text: "hello",
           createdAt: 1_700_000_001_000,
-        } as MessagePostedEvent["payload"]["message"],
+        } as unknown as MessagePostedEvent["payload"]["message"],
       },
     };
 
@@ -147,7 +155,7 @@ describe("ControlEvent variants", () => {
           kind: "sse",
           url: "http://localhost:8080/events",
           createdAt: 1_700_000_002_000,
-        } as AgentEndpointUpsertedEvent["payload"]["endpoint"],
+        } as unknown as AgentEndpointUpsertedEvent["payload"]["endpoint"],
       },
     };
 
@@ -231,14 +239,14 @@ describe("ControlEvent variants", () => {
           targetId: "agent-1",
           status: "delivered",
           createdAt: 1_700_000_000_000,
-        } as DeliveryStateChangedEvent["payload"]["delivery"],
+        } as unknown as DeliveryStateChangedEvent["payload"]["delivery"],
         previousStatus: "pending",
       },
     };
 
     expect(event.kind).toBe("delivery.state.changed");
     expect(event.payload.previousStatus).toBe("pending");
-    expect(event.payload.delivery.status).toBe("delivered");
+    expect<string>(event.payload.delivery.status).toBe("delivered");
   });
 
   test("nodeId is optional on ControlEventBase", () => {
@@ -255,7 +263,7 @@ describe("ControlEvent variants", () => {
           harness: "claude",
           projectPath: "/dev/scout",
           createdAt: 1_700_000_007_000,
-        } as AgentRegisteredEvent["payload"]["agent"],
+        } as unknown as AgentRegisteredEvent["payload"]["agent"],
       },
     };
     const withoutNode: AgentRegisteredEvent = {
@@ -270,7 +278,7 @@ describe("ControlEvent variants", () => {
           harness: "claude",
           projectPath: "/dev/runner",
           createdAt: 1_700_000_008_000,
-        } as AgentRegisteredEvent["payload"]["agent"],
+        } as unknown as AgentRegisteredEvent["payload"]["agent"],
       },
     };
 

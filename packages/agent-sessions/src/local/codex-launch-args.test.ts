@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 
-import { buildLocalCodexLaunchArgs, codexAdapterOptions } from "./codex-launch-args";
+import { buildLocalCodexLaunchArgs, codexAdapterOptions } from "./codex-launch-args.js";
 
 describe("buildLocalCodexLaunchArgs", () => {
   test("normalizes GPT-6 and Astra aliases", () => {

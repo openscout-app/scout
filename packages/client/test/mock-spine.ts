@@ -351,7 +351,7 @@ export function createMockSpineServer(opts?: {
   const socketPath = join(dir, "s.sock");
 
   const httpServer = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: handleRequest, idleTimeout: 60 });
-  const udsServer = Bun.serve({ unix: socketPath, fetch: handleRequest, idleTimeout: 60 });
+  const udsServer = Bun.serve({ unix: socketPath, fetch: handleRequest, idleTimeout: 60 } as unknown as Bun.Serve.Options<undefined>);
 
   return {
     baseUrl: `http://127.0.0.1:${httpServer.port}`,
@@ -386,7 +386,7 @@ export function createMockSpineServer(opts?: {
       collections.clear();
       log.length = 0;
       idemMap.clear();
-      for (const item of seed) commit({ collection: item.collection, id: item.record.id, record: item.record });
+      for (const item of seed) commit({ collection: item.collection, id: item.record.id as string, record: item.record });
       for (const sub of [...subscribers]) sub.close();
     },
     disconnectAllStreams(mode: "close" | "error" = "close") {

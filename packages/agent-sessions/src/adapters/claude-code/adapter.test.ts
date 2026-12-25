@@ -303,7 +303,7 @@ console.log(JSON.stringify({ type: "result", subtype: "success", is_error: false
       throw new Error("Expected question block.");
     }
 
-    adapter.answerQuestion({ blockId: questionStart.block.id, answer: ["Yes"] });
+    adapter.answerQuestion({ sessionId: adapter.session.id, blockId: questionStart.block.id, answer: ["Yes"] });
     await collector.waitFor((events) => events.some((event) => event.event === "turn:end"));
 
     expect(collector.events).toContainEqual(expect.objectContaining({

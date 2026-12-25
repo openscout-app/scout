@@ -83,7 +83,7 @@ describe("decision-pack mapping", () => {
 
   test("passes our own shape through", () => {
     const { pick, ...rest } = card();
-    expect(decisionDraftFromInput({ ...rest, pick })).toEqual(card());
+    expect<unknown>(decisionDraftFromInput({ ...rest, pick })).toEqual(card());
   });
 });
 
@@ -160,7 +160,7 @@ describe("card validation", () => {
   });
 
   test("a task's options and default follow the card", () => {
-    expect(applyDecisionToTask({ operator: true }, card({ defaultKey: "B" }))).toEqual({ operator: true, options: ["All plans", "Pro only"], defaultAction: "Pro only" });
+    expect(applyDecisionToTask<Partial<ScoutTaskAsk>>({ operator: true }, card({ defaultKey: "B" }))).toEqual({ operator: true, options: ["All plans", "Pro only"], defaultAction: "Pro only" });
     expect(() => applyDecisionToTask({ options: ["Yes", "No"] }, card())).toThrow(/--option must match/);
     expect(() => applyDecisionToTask({ defaultAction: "Ship" }, card({ door: "one_way" }))).toThrow(/needs a two-way door/);
     expect(() => applyDecisionToTask({ permission: true }, card())).toThrow(/permission/);
