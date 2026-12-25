@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 
 import type { ScoutBrokerProjectionStatus, ScoutBrokerStorageStatus } from "./broker-api.js";
 import { createBrokerCoreService, readLocalAgentRecords } from "./broker-core-service.js";
+import { withRosterTags } from "./agent-roster-service.js";
 import type { ConversationDefinition } from "@openscout/protocol";
 import { createRuntimeRegistrySnapshot, markRoutingRegistryVersion, type RuntimeRegistrySnapshot } from "./registry.js";
 import type { ActivityItem } from "./sqlite-store.js";
@@ -235,6 +236,56 @@ describe("createBrokerCoreService", () => {
     // An unversioned view is filtered on every read.
     const unversioned = createRuntimeRegistrySnapshot({ agents: { ...registry.agents } });
     expect(readLocalAgentRecords(unversioned, "node-1")).not.toBe(readLocalAgentRecords(unversioned, "node-1"));
+  });
+
+  test("encodes the mesh snapshot body once per registry version", async () => {
+    const local = (id: string, homeNodeId: string, metadata?: Record<string, unknown>) => ({
+      id, kind: "agent" as const, definitionId: id, displayName: id, agentClass: "general" as const,
+      capabilities: ["chat" as const], wakePolicy: "on_demand" as const, homeNodeId, authorityNodeId: homeNodeId,
+      advertiseScope: "local" as const, ...(metadata ? { metadata } : {}),
+    });
+    const registry = createRuntimeRegistrySnapshot({
+      agents: {
+        "agent-1": { ...local("agent-1", "node-1"), roster: { number: 1, projectCode: "OS" } } as never,
+        "agent-stale": local("agent-stale", "node-1", { staleLocalRegistration: true }),
+        "agent-remote": local("agent-remote", "node-2"),
+      },
+    });
+    markRoutingRegistryVersion(registry);
+    const service = createReadOnlyBrokerCoreService(registry);
+
+    const stringify = JSON.stringify;
+    let encodes = 0;
+    JSON.stringify = ((...args: Parameters<typeof stringify>) => { encodes += 1; return stringify(...args); }) as typeof stringify;
+    let first: Buffer;
+    let repeats: Buffer[];
+    try {
+      first = service.readMeshSnapshotBody!();
+      repeats = [service.readMeshSnapshotBody!(), service.readMeshSnapshotBody!(), service.readMeshSnapshotBody!()];
+    } finally {
+      JSON.stringify = stringify;
+    }
+    // One encode for the version; every repeat poll is the same bytes.
+    expect(encodes).toBe(1);
+    for (const body of repeats) expect(body).toBe(first);
+
+    // The bytes are what the route sent before: the agents scope, roster tags stripped.
+    const legacy = withRosterTags(await service.readSnapshot({ scope: "agents" }), new Map());
+    expect(first.toString("utf8")).toBe(JSON.stringify(legacy));
+    expect(Object.keys(JSON.parse(first.toString("utf8")).agents)).toEqual(["agent-1"]);
+    expect(JSON.parse(first.toString("utf8")).agents["agent-1"].roster).toBeUndefined();
+
+    // A registry mutation advances the version and the body.
+    registry.agents["agent-2"] = local("agent-2", "node-1");
+    markRoutingRegistryVersion(registry);
+    const next = service.readMeshSnapshotBody!();
+    expect(next).not.toBe(first);
+    expect(Object.keys(JSON.parse(next.toString("utf8")).agents)).toEqual(["agent-1", "agent-2"]);
+    expect(service.readMeshSnapshotBody!()).toBe(next);
+
+    // An unversioned registry is encoded on every read.
+    const unversioned = createReadOnlyBrokerCoreService(createRuntimeRegistrySnapshot({ agents: { ...registry.agents } }));
+    expect(unversioned.readMeshSnapshotBody!()).not.toBe(unversioned.readMeshSnapshotBody!());
   });
 
   test("includes projection status in broker health without changing broker readiness", async () => {

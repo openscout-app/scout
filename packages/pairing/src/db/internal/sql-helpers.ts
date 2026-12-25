@@ -174,12 +174,35 @@ export function pickLatestPerRequest<T extends { request_key: number; created_at
 
 /* ── Agent endpoint join + flight predicates ── */
 
-export const LATEST_AGENT_ENDPOINT_JOIN = `LEFT JOIN agent_endpoints ep ON ep.id = (
-  SELECT ep2.id
+/**
+ * Each agent's latest endpoint by normalized `updated_at`. One covering MAX
+ * seek per epoch arm on `idx_agent_endpoints_agent_updated_at` finds the raw
+ * time of the newest endpoint in each arm; the larger of the two, compared in
+ * milliseconds, is the latest time, and one equality seek reads its id. The
+ * former subquery sorted every endpoint of the agent by the normalizing CASE
+ * expression, which no index can serve. On a tie across arms the millisecond
+ * row wins; within one time the index order decides, as the sort did.
+ */
+export function latestAgentEndpointIdSql(agentIdExpression: string): string {
+  const arm = (alias: string, range: "ms" | "seconds") => `SELECT MAX(${alias}.updated_at) FROM agent_endpoints ${alias}
+        WHERE ${alias}.agent_id = ${agentIdExpression} AND ${sqlEpochArmRange(`${alias}.updated_at`, range)}`;
+  return `SELECT ep2.id
   FROM agent_endpoints ep2
-  WHERE ep2.agent_id = a.id
-  ORDER BY ${sqlTimestampMsCoalesceExpression("ep2.updated_at")} DESC
-  LIMIT 1
+  WHERE ep2.agent_id = ${agentIdExpression}
+    AND ep2.updated_at = (
+      SELECT CASE
+        WHEN arms.ms IS NULL THEN arms.seconds
+        WHEN arms.seconds IS NULL THEN arms.ms
+        WHEN arms.ms >= ${sqlEpochArmMs("arms.seconds", "seconds")} THEN arms.ms
+        ELSE arms.seconds
+      END
+      FROM (SELECT (${arm("ep3", "ms")}) AS ms, (${arm("ep4", "seconds")}) AS seconds) arms
+    )
+  LIMIT 1`;
+}
+
+export const LATEST_AGENT_ENDPOINT_JOIN = `LEFT JOIN agent_endpoints ep ON ep.id = (
+  ${latestAgentEndpointIdSql("a.id")}
 )`;
 
 export type AgentFlightPhase = "in_turn" | "in_flight";

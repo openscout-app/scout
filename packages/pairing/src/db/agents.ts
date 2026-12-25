@@ -19,6 +19,7 @@ import {
 import { resolveTerminalSurface } from "../core/terminal-surfaces.ts";
 import {
   LATEST_AGENT_ENDPOINT_JOIN,
+  latestAgentEndpointIdSql,
   activeAgentMetadataPredicate,
   queryAgentFlightPhases,
   sqlTimestampMsCoalesceExpression,
@@ -207,26 +208,21 @@ function queryAgentRowsByIds(agentIds: string[]): AgentQueryRow[] {
  * the most recently updated endpoint wins the map slot.
  */
 export const AGENT_IDS_BY_ENDPOINT_SESSION_ID_SQL = (() => {
-  const endpointUpdatedAtExpression = sqlTimestampMsExpression("ep.updated_at");
-  const latestEndpointUpdatedAtExpression = sqlTimestampMsCoalesceExpression("ep2.updated_at");
   // Each requested id seeks idx_agent_endpoints_session_updated, then its
   // agent by primary key; CROSS JOIN keeps that order, so the live-agent
   // index never drives the walk. The ids are trimmed before binding; the
-  // column is compared raw so the seek can use the index.
-  return `SELECT a.id, ep.session_id
+  // column is compared raw so the seek can use the index. Where several
+  // agents' latest endpoints share a session, the caller keeps the newest:
+  // the rows are bounded by the request, so that pick needs no sort.
+  return `SELECT a.id, ep.session_id, ${sqlTimestampMsCoalesceExpression("ep.updated_at")} AS updated_at_ms
      FROM json_each(?) requested
      CROSS JOIN agent_endpoints ep ON ep.session_id = requested.value
      CROSS JOIN agents a ON a.id = ep.agent_id
      WHERE ${activeAgentMetadataPredicate("a")}
        AND ep.session_id IS NOT NULL
        AND ep.id = (
-         SELECT ep2.id
-         FROM agent_endpoints ep2
-         WHERE ep2.agent_id = a.id
-         ORDER BY ${latestEndpointUpdatedAtExpression} DESC
-         LIMIT 1
-       )
-     ORDER BY COALESCE(${endpointUpdatedAtExpression}, 0) ASC`;
+         ${latestAgentEndpointIdSql("a.id")}
+       )`;
 })();
 
 export function queryAgentIdsByEndpointSessionId(sessionIds: Iterable<string>): Map<string, string> {
@@ -235,10 +231,15 @@ export function queryAgentIdsByEndpointSessionId(sessionIds: Iterable<string>): 
   if (requested.length === 0) return map;
   const rows = db()
     .prepare(AGENT_IDS_BY_ENDPOINT_SESSION_ID_SQL)
-    .all(JSON.stringify(requested)) as Array<{ id: string; session_id: string }>;
+    .all(JSON.stringify(requested)) as Array<{ id: string; session_id: string; updated_at_ms: number }>;
+  const newest = new Map<string, number>();
   for (const row of rows) {
     const sessionId = row.session_id.trim();
-    if (sessionId) {
+    if (!sessionId) continue;
+    const seen = newest.get(sessionId);
+    // The former ORDER BY ... ASC let the last (newest) row win, ties included.
+    if (seen === undefined || row.updated_at_ms >= seen) {
+      newest.set(sessionId, row.updated_at_ms);
       map.set(sessionId, row.id);
     }
   }

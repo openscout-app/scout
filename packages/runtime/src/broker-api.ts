@@ -462,6 +462,11 @@ export type ActiveScoutBrokerService = {
   readMeshNodeState?: (query?: import("./mesh-node-state.js").MeshNodeStateQuery) => Promise<unknown> | unknown;
   readNode: () => Promise<NodeDefinition>;
   readSnapshot: (query?: RuntimeRegistrySnapshotQuery) => Promise<RuntimeRegistrySnapshot>;
+  /**
+   * The serialized `/v1/mesh/snapshot` body (the `agents` scope, without roster
+   * tags). The same bytes are returned for every read of one registry version.
+   */
+  readMeshSnapshotBody?: () => Buffer;
   readNotificationRouting?: () => Promise<RuntimeNotificationRoutingSnapshot>;
   withSnapshot?: <T>(query:RuntimeRegistrySnapshotQuery,consume:(snapshot:RuntimeRegistrySnapshot)=>Promise<T>,options?:{signal?:AbortSignal})=>Promise<T>;
   readConversations?: (query?: ScoutBrokerConversationsQuery) => Promise<ScoutBrokerConversationsResponse>;

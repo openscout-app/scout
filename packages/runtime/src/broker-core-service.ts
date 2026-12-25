@@ -1,6 +1,7 @@
 import { BrokerAssistantClaims, protectAssistantService } from "./broker-assistant-claims.js";
 import { readMessageRecord } from "./broker-message-records.js";
 import { messageRecordCount, withMessageCapture, materializeMessageRecords } from "./broker-message-records.js";
+import { withRosterTags } from "./agent-roster-service.js";
 import { evaluateScoutCapabilityAvailability } from "@openscout/protocol";
 import type {
   AgentBrokerFeed,
@@ -357,6 +358,23 @@ export function readLocalAgentRecords(
   const agents = Object.freeze(currentLocalAgentRecords(snapshot.agents, localNodeId));
   localAgentRecordsByVersion.set(version, { nodeId: localNodeId, agents });
   return agents;
+}
+
+// The mesh snapshot body is a pure function of the local-agent view: the
+// `agents` scope carries no other collection, and the route strips roster tags.
+// Keyed on the frozen view, which `readLocalAgentRecords` replaces at every
+// registry version, every peer poll of one version reuses one encoded body
+// instead of running JSON.stringify over the whole view.
+const meshSnapshotBodyByAgents = new WeakMap<object, Buffer>();
+
+export function encodeMeshSnapshotBody(agents: Readonly<Record<string, AgentDefinition>>): Buffer {
+  const cached = meshSnapshotBodyByAgents.get(agents);
+  if (cached) return cached;
+  const snapshot = createRuntimeRegistrySnapshot({ agents: agents as Record<string, AgentDefinition> });
+  const body = Buffer.from(JSON.stringify(withRosterTags(snapshot, new Map())));
+  // An unversioned snapshot yields a fresh, unfrozen view per read: no reuse.
+  if (Object.isFrozen(agents)) meshSnapshotBodyByAgents.set(agents, body);
+  return body;
 }
 
 // The broker replaces a snapshot's routing version at every agent or endpoint
@@ -1052,6 +1070,7 @@ export function createBrokerCoreService(
     readMeshNodeState: deps.readMeshNodeState,
     readNode: async () => deps.localNode,
     withSnapshot,
+    readMeshSnapshotBody: () => encodeMeshSnapshotBody(readLocalAgentRecords(deps.runtime.peek(), deps.nodeId)),
     readSnapshot: async(query)=>withSnapshot(query??{},async snapshot=>({...snapshot,messages:await materializeMessageRecords(snapshot.messages)})),
     readNotificationRouting: async () => queryRuntimeNotificationRouting(deps.runtime.peek()),
     readConversations: async (query) => {

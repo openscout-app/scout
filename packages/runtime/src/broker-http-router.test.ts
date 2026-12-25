@@ -916,6 +916,24 @@ describe("createBrokerHttpRouter", () => {
     expect(mesh.body).toEqual({ agents: { "agent-a": { id: "agent-a" }, "agent-b": { id: "agent-b" } } });
   });
 
+  test("mesh snapshot sends the service's pre-encoded body without reading the snapshot", async () => {
+    const body = Buffer.from(JSON.stringify({ agents: { "agent-a": { id: "agent-a" } } }));
+    let snapshotReads = 0;
+    const brokerService = {
+      ...createHarness().deps.brokerService,
+      readMeshSnapshotBody: () => body,
+      readSnapshot: async () => { snapshotReads += 1; return { agents: {} } as never; },
+    };
+    const harness = createHarness({ brokerService });
+
+    const [first, second] = [await requestRouter(harness, "GET", "/v1/mesh/snapshot"), await requestRouter(harness, "GET", "/v1/mesh/snapshot?since=12")];
+    for (const mesh of [first, second]) {
+      expect(mesh.response.status).toBe(200);
+      expect(mesh.body).toEqual({ agents: { "agent-a": { id: "agent-a" } } });
+    }
+    expect(snapshotReads).toBe(0);
+  });
+
   test("terminal session registry: intake announces the row, list filters it, and only this machine reaches either", async () => {
     const dir = mkdtempSync(join(tmpdir(), "broker-terminal-sessions-"));
     const store = new SQLiteControlPlaneStore(join(dir, "control-plane.sqlite"));

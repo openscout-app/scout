@@ -3927,6 +3927,13 @@ export function createBrokerHttpRouter(
   // cone §4): peer discovery (fetchPeerAgents) reads agents & endpoints only.
   // Unbounded local /v1/snapshot is retired; local callers read Spine collections.
   if (method === "GET" && url.pathname === "/v1/mesh/snapshot") {
+    if (brokerService.readMeshSnapshotBody) {
+      // Encoded once per registry version; `since` does not narrow this scope.
+      const body = brokerService.readMeshSnapshotBody();
+      response.writeHead(200, { "content-type": "application/json; charset=utf-8", "content-length": body.byteLength });
+      response.end(body);
+      return;
+    }
     const since = parseSince(url);
     const snapshot = await brokerService.readSnapshot({ since, scope: "agents" });
     json(response, 200, withRosterTags(snapshot, new Map()));

@@ -4,6 +4,7 @@ import { performance } from "node:perf_hooks";
 
 import type { BrokerJournalEntry } from "../broker-mutations.js";
 import type { SQLiteControlPlaneStore } from "../sqlite-store.js";
+import { writeTimestampMs } from "../write-timestamp.js";
 import type { SpineKernel } from "./index.js";
 import { assertSafeJournalPath, openRegularFileNoFollow } from "./path-safety.js";
 import { memberCompositeId } from "./types.js";
@@ -358,6 +359,11 @@ function numericField(record: Record<string, unknown> | null, key: string): numb
   return typeof value === "number" && Number.isFinite(value) ? value : 0;
 }
 
+/** The newest of several times, compared in milliseconds: a journal may hold epoch seconds, Spine rows do not. */
+function newestMs(...values: (number | null | undefined)[]): number {
+  return Math.max(0, ...values.map((value) => writeTimestampMs(value ?? 0)));
+}
+
 /**
  * When migrating into a pre-populated Spine DB (`baselineSeq > 0`) without a
  * completed checkpoint, never allow an older journal record or historical delete
@@ -379,8 +385,8 @@ function filterCoreEntryOverExistingSpine(
         migratedSpineKeys.add(key);
         return entry;
       }
-      const incomingAt = Math.max(entry.node.lastSeenAt ?? 0, entry.node.registeredAt ?? 0);
-      const existingAt = Math.max(numericField(existing, "lastSeenAt"), numericField(existing, "registeredAt"), numericField(existing, "updatedAt"));
+      const incomingAt = newestMs(entry.node.lastSeenAt ?? 0, entry.node.registeredAt ?? 0);
+      const existingAt = newestMs(numericField(existing, "lastSeenAt"), numericField(existing, "registeredAt"), numericField(existing, "updatedAt"));
       return existingAt > 0 && existingAt >= incomingAt ? null : entry;
     }
     case "actor.upsert": {
@@ -391,8 +397,8 @@ function filterCoreEntryOverExistingSpine(
         migratedSpineKeys.add(key);
         return entry;
       }
-      const incomingAt = entry.actor.createdAt ?? 0;
-      const existingAt = Math.max(numericField(existing, "updatedAt"), numericField(existing, "createdAt"));
+      const incomingAt = newestMs(entry.actor.createdAt);
+      const existingAt = newestMs(numericField(existing, "updatedAt"), numericField(existing, "createdAt"));
       return existingAt > 0 && existingAt >= incomingAt ? null : entry;
     }
     case "agent.upsert": {
@@ -403,8 +409,8 @@ function filterCoreEntryOverExistingSpine(
         migratedSpineKeys.add(key);
         return entry;
       }
-      const incomingAt = entry.agent.createdAt ?? 0;
-      const existingAt = Math.max(numericField(existing, "updatedAt"), numericField(existing, "createdAt"));
+      const incomingAt = newestMs(entry.agent.createdAt);
+      const existingAt = newestMs(numericField(existing, "updatedAt"), numericField(existing, "createdAt"));
       return existingAt > 0 && existingAt >= incomingAt ? null : entry;
     }
     case "agent.endpoint.upsert": {
@@ -415,8 +421,8 @@ function filterCoreEntryOverExistingSpine(
         migratedSpineKeys.add(key);
         return entry;
       }
-      const incomingAt = typeof entry.endpoint.metadata?.leaseUntil === "number" ? entry.endpoint.metadata.leaseUntil : 0;
-      const existingAt = Math.max(numericField(existing, "leaseUntil"), numericField(existing, "updatedAt"));
+      const incomingAt = newestMs(typeof entry.endpoint.metadata?.leaseUntil === "number" ? entry.endpoint.metadata.leaseUntil : 0);
+      const existingAt = newestMs(numericField(existing, "leaseUntil"), numericField(existing, "updatedAt"));
       return existingAt > 0 && existingAt >= incomingAt ? null : entry;
     }
     case "agent.delete": {
@@ -450,8 +456,8 @@ function filterCoreEntryOverExistingSpine(
         migratedSpineKeys.add(key);
         return entry;
       }
-      const incomingAt = entry.conversation.createdAt ?? 0;
-      const existingAt = Math.max(numericField(existing, "updatedAt"), numericField(existing, "createdAt"));
+      const incomingAt = newestMs(entry.conversation.createdAt);
+      const existingAt = newestMs(numericField(existing, "updatedAt"), numericField(existing, "createdAt"));
       return existingAt > 0 && existingAt >= incomingAt ? null : entry;
     }
     case "conversation.read_cursor.upsert": {
@@ -466,8 +472,8 @@ function filterCoreEntryOverExistingSpine(
       const existingReadSeq = numericField(existing, "readSeq");
       const incomingReadSeq = entry.cursor.lastReadSeq ?? 0;
       if (existingReadSeq > incomingReadSeq) return null;
-      const existingAt = Math.max(numericField(existing, "lastReadAt"), numericField(existing, "updatedAt"));
-      const incomingAt = Math.max(entry.cursor.lastReadAt ?? 0, entry.cursor.updatedAt ?? 0);
+      const existingAt = newestMs(numericField(existing, "lastReadAt"), numericField(existing, "updatedAt"));
+      const incomingAt = newestMs(entry.cursor.lastReadAt ?? 0, entry.cursor.updatedAt ?? 0);
       return existingAt > 0 && existingAt >= incomingAt ? null : entry;
     }
     case "message.record": {
@@ -496,8 +502,8 @@ function filterCoreEntryOverExistingSpine(
       if (TERMINAL_SPINE_FLIGHT_STATES.has(existingState)) {
         return null;
       }
-      const existingAt = Math.max(numericField(existing, "completedAt"), numericField(existing, "startedAt"), numericField(existing, "updatedAt"));
-      const incomingAt = Math.max(entry.flight.completedAt ?? 0, entry.flight.startedAt ?? 0);
+      const existingAt = newestMs(numericField(existing, "completedAt"), numericField(existing, "startedAt"), numericField(existing, "updatedAt"));
+      const incomingAt = newestMs(entry.flight.completedAt ?? 0, entry.flight.startedAt ?? 0);
       return existingAt > 0 && existingAt >= incomingAt ? null : entry;
     }
     case "delivery.status.update": {
