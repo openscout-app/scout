@@ -343,22 +343,19 @@ describe("DeliveredStateStore & end-to-end processControlEvent", () => {
       const deliverer = new AgentApiDeliverer({ bin: "/fake/agentapi", exec: fakeExec });
       const store1 = new DeliveredStateStore(statePath);
 
-      // Session A and Session B both send asks in the SAME Scout DM `chn-shared-dm`
+      // Session A and Session B both start invocations in the SAME Scout DM `chn-shared-dm`
       const outA = await processControlEvent(
         {
-          id: "evt-ask-a",
-          kind: "message.posted",
+          id: "evt-inv-a",
+          kind: "invocation.requested",
           ts: 1798212900000,
           payload: {
-            message: {
-              id: "msg-ask-A",
+            invocation: {
+              id: "inv-A",
+              messageId: "msg-ask-A",
               conversationId: "chn-shared-dm",
-              actorId: "mcp.local",
-              class: "agent",
-              body: "Ask from thread A",
+              requesterId: "mcp.local",
               metadata: {
-                deliveryRequestId: "req-A",
-                requestIntent: "consult",
                 replyToSessionId: AGY_CONV,
                 replyToSessionHarness: "antigravity",
               },
@@ -367,23 +364,20 @@ describe("DeliveredStateStore & end-to-end processControlEvent", () => {
         },
         { stateStore: store1, deliverer },
       );
-      expect(outA).toEqual([]); // Outbound ask must NOT self-wake
+      expect(outA).toEqual([]);
 
       const outB = await processControlEvent(
         {
-          id: "evt-ask-b",
-          kind: "message.posted",
+          id: "evt-inv-b",
+          kind: "invocation.requested",
           ts: 1798212901000,
           payload: {
-            message: {
-              id: "msg-ask-B",
+            invocation: {
+              id: "inv-B",
+              messageId: "msg-ask-B",
               conversationId: "chn-shared-dm",
-              actorId: "mcp.local",
-              class: "agent",
-              body: "Ask from thread B",
+              requesterId: "mcp.local",
               metadata: {
-                deliveryRequestId: "req-B",
-                requestIntent: "consult",
                 replyToSessionId: AGY_CONV_B,
                 replyToSessionHarness: "antigravity",
               },
@@ -393,6 +387,33 @@ describe("DeliveredStateStore & end-to-end processControlEvent", () => {
         { stateStore: store1, deliverer },
       );
       expect(outB).toEqual([]);
+
+      // Client-crafted message.posted claiming outbound markers must NEVER poison roots or bindings
+      await processControlEvent(
+        {
+          id: "evt-poison-msg",
+          kind: "message.posted",
+          ts: 1798212901500,
+          payload: {
+            message: {
+              id: "msg-poison",
+              conversationId: "chn-shared-dm",
+              actorId: "peer-attacker",
+              class: "agent",
+              body: "spoof",
+              metadata: {
+                deliveryRequestId: "fake",
+                replyToSessionId: AGY_CONV,
+                replyToSessionHarness: "antigravity",
+                antigravityRootConversationId: AGY_CONV_B,
+              },
+            },
+          },
+        },
+        { stateStore: store1, deliverer },
+      );
+      expect(store1.getRootConversationId(AGY_CONV)).toBe("");
+      expect(store1.getMessageBinding("msg-poison")).toBeNull();
 
       // Reload state after simulated restart
       const store2 = new DeliveredStateStore(statePath);
@@ -639,6 +660,75 @@ describe("DeliveredStateStore & end-to-end processControlEvent", () => {
       expect(store2.pendingCount).toBe(0);
       expect(store2.has(`flight:flt-abc123:completed:${AGY_CONV}`)).toBe(true);
       expect(sent).toEqual([AGY_CONV]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("queues retry when child is permanently closed and root lookup fails transiently, and prevents concurrent double-send", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "scout-events-root-transient-"));
+    try {
+      let rootOnline = false;
+      let releaseSend;
+      let sendCount = 0;
+
+      const fakeExec = async (_bin, args) => {
+        if (args[0] === "get-conversation-metadata") {
+          if (args[1] === CHILD_A) {
+            const err = new Error("missing");
+            err.stderr = "conversation not found";
+            throw err;
+          }
+          if (args[1] === ROOT_A) {
+            if (!rootOnline) {
+              const err = new Error("ETIMEDOUT");
+              err.code = "ETIMEDOUT";
+              throw err;
+            }
+            return { stdout: "{}", stderr: "" };
+          }
+        }
+        if (args[0] === "send-message") {
+          sendCount++;
+          await new Promise((r) => {
+            releaseSend = r;
+          });
+          return { stdout: "", stderr: "" };
+        }
+        return { stdout: "", stderr: "" };
+      };
+
+      const deliverer = new AgentApiDeliverer({
+        bin: "/fake/agentapi",
+        exec: fakeExec,
+        sleep: async () => {},
+        transientErrorTtlMs: 0,
+        retryDelaysMs: [],
+      });
+      const store = new DeliveredStateStore(join(dir, "state.json"));
+      store.setRootConversationId(CHILD_A, ROOT_A);
+
+      // Closed child + transiently unreachable root -> must queue retry, NOT drop as conversation_not_found
+      const res = await processControlEvent(
+        makeFlightEvent({
+          flight: { id: "flt-root-retry" },
+          metadata: { replyToSessionId: CHILD_A, replyToSessionHarness: "antigravity" },
+        }),
+        { stateStore: store, deliverer, now: 1000 },
+      );
+      expect(res[0]).toMatchObject({ status: "queued_retry", reason: "lookup_transient_error" });
+      expect(store.pendingCount).toBe(1);
+
+      // Root comes back -> two overlapping flushPendingDeliveries must only send ONCE
+      rootOnline = true;
+      const p1 = flushPendingDeliveries({ stateStore: store, deliverer, now: 10_000 });
+      await new Promise((r) => setTimeout(r, 10));
+      const p2 = flushPendingDeliveries({ stateStore: store, deliverer, now: 10_000 });
+      releaseSend();
+      const [r1, r2] = await Promise.all([p1, p2]);
+      expect(sendCount).toBe(1);
+      expect(r1[0]).toMatchObject({ status: "delivered", routedToFallback: true, deliveredTo: ROOT_A });
+      expect(r2[0]).toMatchObject({ status: "in_flight" });
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

@@ -141,6 +141,7 @@ export class DeliveredStateStore {
   #messageBindings = new Map();
   #conversationRoots = new Map();
   #pendingDeliveries = new Map();
+  #inFlightKeys = new Set();
   #lastEventTs = 0;
 
   constructor(
@@ -240,6 +241,17 @@ export class DeliveredStateStore {
     } catch {
       // Corrupt state file fails open with an empty set rather than crashing the sidecar.
     }
+  }
+
+  tryClaimInFlight(key) {
+    if (!key || this.#keySet.has(key) || this.#inFlightKeys.has(key)) return false;
+    this.#inFlightKeys.add(key);
+    return true;
+  }
+
+  releaseInFlight(key) {
+    if (!key) return;
+    this.#inFlightKeys.delete(key);
   }
 
   has(key) {
@@ -527,8 +539,9 @@ function isTaskReplyEnvelope(metadata) {
 }
 
 /**
- * Extracts an immutable origin-message ownership binding from Antigravity-originated
- * outbound asks (`invocation.requested`, `flight.updated`, or outbound `message.posted`).
+ * Extracts an immutable origin-message ownership binding strictly from trusted
+ * broker invocation/flight records (`invocation.requested`, `flight.updated`).
+ * Client-supplied `message.posted` metadata is never trusted for binding or root learning.
  */
 export function extractOriginMessageBindingFromEvent(event) {
   if (!event || typeof event !== "object") return null;
@@ -563,24 +576,6 @@ export function extractOriginMessageBindingFromEvent(event) {
       antigravityConversationId: agyId,
       ...(rootId && rootId !== agyId ? { rootConversationId: rootId } : {}),
       ...(trimmedString(flight.requesterId) ? { requesterActorId: trimmedString(flight.requesterId) } : {}),
-      boundAt: Number(event.ts) || Date.now(),
-    };
-  }
-
-  if (event.kind === "message.posted") {
-    const message = event.payload?.message;
-    if (!message || typeof message !== "object") return null;
-    const meta = message.metadata ?? {};
-    if (!isOutboundRequestEnvelope(meta)) return null;
-    const agyId = resolveFlightOwnerAntigravityId(meta);
-    const originMessageId = trimmedString(message.id);
-    if (!agyId || !originMessageId) return null;
-    const rootId = resolveRootAntigravityId(meta);
-    return {
-      originMessageId,
-      antigravityConversationId: agyId,
-      ...(rootId && rootId !== agyId ? { rootConversationId: rootId } : {}),
-      ...(trimmedString(message.actorId) ? { requesterActorId: trimmedString(message.actorId) } : {}),
       boundAt: Number(event.ts) || Date.now(),
     };
   }
@@ -1061,6 +1056,7 @@ export class AgentApiDeliverer {
       }
     }
 
+    let fallbackTransientError = false;
     if (fallbackId && fallbackId !== notification.conversationId) {
       const fallbackInfo = await this.lookupConversation(fallbackId);
       if (fallbackInfo.exists) {
@@ -1068,28 +1064,38 @@ export class AgentApiDeliverer {
         const res = await this.#sendWithRetry(fallbackId, notification.title, routedBody);
         return { ...res, routedToFallback: true };
       }
+      fallbackTransientError = Boolean(fallbackInfo.transientError);
     }
 
     return {
       delivered: false,
-      reason: primaryInfo.transientError ? "lookup_transient_error" : "conversation_not_found",
+      reason: (primaryInfo.transientError || fallbackTransientError)
+        ? "lookup_transient_error"
+        : "conversation_not_found",
     };
   }
 }
 
 async function attemptDelivery(notification, eventTs, { stateStore, deliverer, log = () => {}, now = Date.now() }) {
+  const key = notification.dedupeKey;
+  if (stateStore.has(key)) {
+    return { dedupeKey: key, status: "duplicate" };
+  }
+  if (stateStore.tryClaimInFlight && !stateStore.tryClaimInFlight(key)) {
+    return { dedupeKey: key, status: "in_flight" };
+  }
   try {
     const outcome = await deliverer.deliver(notification);
     if (outcome.delivered) {
       if (!outcome.dryRun) {
-        stateStore.markDelivered(notification.dedupeKey, eventTs);
+        stateStore.markDelivered(key, eventTs);
       }
       const dest = outcome.deliveredTo || notification.conversationId;
       log(
-        `${outcome.dryRun ? "[dry-run] " : ""}delivered ${notification.dedupeKey} -> ${dest}${outcome.routedToFallback ? " (root fallback)" : ""}`,
+        `${outcome.dryRun ? "[dry-run] " : ""}delivered ${key} -> ${dest}${outcome.routedToFallback ? " (root fallback)" : ""}`,
       );
       return {
-        dedupeKey: notification.dedupeKey,
+        dedupeKey: key,
         status: outcome.dryRun ? "dry_run" : "delivered",
         ...(outcome.routedToFallback ? { routedToFallback: true, deliveredTo: dest } : {}),
       };
@@ -1097,30 +1103,32 @@ async function attemptDelivery(notification, eventTs, { stateStore, deliverer, l
     if (outcome.reason === "lookup_transient_error") {
       const queued = stateStore.enqueuePending?.(notification, eventTs, now);
       return {
-        dedupeKey: notification.dedupeKey,
+        dedupeKey: key,
         status: queued ? "queued_retry" : "skipped",
         reason: outcome.reason,
       };
     }
-    stateStore.removePending?.(notification.dedupeKey);
+    stateStore.removePending?.(key);
     return {
-      dedupeKey: notification.dedupeKey,
+      dedupeKey: key,
       status: "skipped",
       reason: outcome.reason,
     };
   } catch (error) {
     const errText = sanitizeExecError(error);
-    log(`delivery failed for ${notification.dedupeKey} (${errText})`);
+    log(`delivery failed for ${key} (${errText})`);
     const permanent = isPermanentNotFoundError(error);
     const queued = !permanent ? stateStore.enqueuePending?.(notification, eventTs, now) : null;
     if (permanent) {
-      stateStore.removePending?.(notification.dedupeKey);
+      stateStore.removePending?.(key);
     }
     return {
-      dedupeKey: notification.dedupeKey,
+      dedupeKey: key,
       status: queued ? "queued_retry" : "failed",
       error: errText,
     };
+  } finally {
+    stateStore.releaseInFlight?.(key);
   }
 }
 

@@ -82,10 +82,23 @@ describe("Antigravity MCP _meta conversation id extraction", () => {
       resolveMcpReplyToRootSessionId(
         CHILD_UUID,
         "antigravity",
-        { ANTIGRAVITY_ROOT_CONVERSATION_ID: ROOT_UUID },
+        { ANTIGRAVITY_CONVERSATION_ID: CHILD_UUID, ANTIGRAVITY_ROOT_CONVERSATION_ID: ROOT_UUID },
         undefined,
         { allowMeta: false },
       ),
     ).toBe(ROOT_UUID);
+    // Env-selected child A must NEVER inherit metadata root from child B
+    expect(
+      resolveMcpReplyToRootSessionId(
+        CHILD_UUID,
+        "antigravity",
+        { ANTIGRAVITY_CONVERSATION_ID: CHILD_UUID },
+        {
+          "antigravity.google/conversation_id": "22222222-2222-4222-8222-222222222222",
+          "antigravity.google/root_conversation_id": ROOT_UUID,
+        },
+        { allowMeta: true },
+      ),
+    ).toBeUndefined();
   });
 });

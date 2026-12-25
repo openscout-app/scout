@@ -511,11 +511,12 @@ export function resolveMcpReplyToRootSessionId(
   options?: { allowMeta?: boolean },
 ): string | undefined {
   if (!sessionId || harness !== "antigravity") return undefined;
-  const envRoot = validAntigravityConversationId(env.ANTIGRAVITY_ROOT_CONVERSATION_ID);
-  const metaRoot = options?.allowMeta === false
-    ? undefined
-    : extractAntigravityRootConversationIdFromMeta(meta);
-  const root = envRoot || metaRoot;
+  let root: string | undefined;
+  if (env.ANTIGRAVITY_CONVERSATION_ID?.trim() === sessionId) {
+    root = validAntigravityConversationId(env.ANTIGRAVITY_ROOT_CONVERSATION_ID);
+  } else if (options?.allowMeta !== false && extractAntigravityConversationIdFromMeta(meta) === sessionId) {
+    root = extractAntigravityRootConversationIdFromMeta(meta);
+  }
   if (!root || root === sessionId) return undefined;
   return root;
 }
