@@ -12,7 +12,7 @@ const facadeSources = {
   client: [
     "./announcement.js", "broker-api", "./broker-flight-wait.js", "delivery-client", "web-full-client", "broker-trpc-router",
     "mcp-events", "mcp-event-webhook", "remote-tail", "./loopback-proof.js", "./loopback-key-file.js", "./broker-client-records.js",
-    "./agent-directory.js",
+    "./agent-directory.js", "./tool-use-index/schema.js",
   ],
   daemon: [
     "broker-process-manager", "local-edge", "host-attention", "pairing-supervisor",
@@ -50,12 +50,24 @@ const facadeSources = {
   extensions: ["scout-extensions", "extension-channel-host", "shared-mcp"],
 };
 
+// Only these named bindings are public from their source modules.
+const namedSources: Record<string, () => Promise<Record<string, unknown>>> = {
+  harnesses: async () => {
+    const { detectRexBlockHarness } = await import("./rex-terminal.js");
+    return { detectRexBlockHarness };
+  },
+  storage: async () => {
+    const { queryToolUseIndex, summarizeToolUseIndex } = await import("./tool-use-index/store.js");
+    return { queryToolUseIndex, summarizeToolUseIndex };
+  },
+};
+
 for (const [facade, sources] of Object.entries(facadeSources)) {
   test(`${facade} exposes exactly its declared runtime bindings`, async () => {
     const instanceBeforeImport = instanceEnvironment();
     const actual = await import(prefix + facade);
     expect(instanceEnvironment()).toEqual(instanceBeforeImport);
-    const expected = new Map<string, unknown>();
+    const expected = new Map<string, unknown>(Object.entries(await namedSources[facade]?.() ?? {}));
 
     for (const source of sources) {
       // Read old entrypoints that now resolve to a facade, and facade-only modules, directly.
