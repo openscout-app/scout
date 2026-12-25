@@ -123,6 +123,17 @@ export interface CodexHooksTrustReport {
 }
 
 /**
+ * Convert a Codex `hooks.json` PascalCase event name (e.g. `PostToolUse`) to
+ * the snake_case key Codex writes in `[hooks.state."<path>:<event>:<g>:<h>"]`.
+ */
+export function codexHookStateEventName(event: string): string {
+  return event
+    .replace(/([a-z0-9])([A-Z])/gu, "$1_$2")
+    .replace(/([A-Z]+)([A-Z][a-z])/gu, "$1_$2")
+    .toLowerCase();
+}
+
+/**
  * Audit `~/.codex/hooks.json` against `[hooks.state."..."] trusted_hash`
  * entries in `~/.codex/config.toml` so `scout doctor` catches untrusted or
  * shifted Codex hooks and long-running Stop hooks (such as multi-day timeouts).
@@ -207,8 +218,9 @@ export function inspectCodexHooksTrust(
             ? record.timeoutSec
             : undefined;
         const isScoutHook = /openscout|scout\s+hook|^scout:/iu.test(commandOrTool);
-        const stateKey = `${hooksPath}:${event.toLowerCase()}:${groupIndex}:${hookIndex}`;
+        const stateKey = `${hooksPath}:${codexHookStateEventName(event)}:${groupIndex}:${hookIndex}`;
         const trustedHashPresent = trustedKeys.has(stateKey)
+          || trustedKeys.has(`${hooksPath}:${event.toLowerCase()}:${groupIndex}:${hookIndex}`)
           || trustedKeys.has(`${hooksPath}:${event}:${groupIndex}:${hookIndex}`);
         entries.push({
           event,
