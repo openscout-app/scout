@@ -405,6 +405,7 @@ const MESH_ROUTE_MATRIX: Record<string, MeshRouteTier> = {
   "GET /v1/session-names": "local",
   "GET /v1/sessions/:id/graph": "local",
   "GET /v1/notification-routing": "local",
+  "GET /v1/agent-directory": "local",
   "GET /v1/tail/discover": "local",
   "GET /v1/tail/recent": "local",
   "GET /v1/tail/stream": "local",

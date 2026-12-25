@@ -1237,6 +1237,20 @@ describe("createBrokerHttpRouter", () => {
     expect(older.response.status).toBe(404);
   });
 
+  test("the agent directory is machine-local, and absent on older services", async () => {
+    const directory = { nodeId: "node-1", nodes: [], agents: [], hiddenAgentIds: ["retired"] };
+    const harness = createHarness({ brokerService: {
+      ...createHarness().deps.brokerService,
+      readAgentDirectory: async () => directory,
+    } });
+    const local = await requestRouter(harness, "GET", "/v1/agent-directory");
+    expect(local.response.status).toBe(200);
+    expect(local.body).toEqual(directory);
+    const remote = await requestRouter(harness, "GET", "/v1/agent-directory", { transportContext: { transport: "remote" } as never });
+    expect(remote.response.status).toBe(403);
+    expect((await requestRouter(createHarness(), "GET", "/v1/agent-directory")).response.status).toBe(404);
+  });
+
   test("retires GET /v1/conversation-projection with 404", async () => {
     const result = await requestRouter(
       createHarness(),

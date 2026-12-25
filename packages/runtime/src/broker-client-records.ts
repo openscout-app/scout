@@ -162,7 +162,10 @@ export function brokerMetadataBoolean(metadata: Record<string, unknown> | undefi
   return metadata?.[key] === true;
 }
 
-export function isSupersededBrokerAgent(snapshot: ScoutBrokerSnapshot, agentId: string): boolean {
+export function isSupersededBrokerAgent(
+  snapshot: { agents: Readonly<Record<string, ScoutBrokerAgentRecord>> },
+  agentId: string,
+): boolean {
   const agent = snapshot.agents[agentId];
   if (!agent) {
     return false;

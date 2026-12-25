@@ -43,6 +43,7 @@ import {
   waitForScoutFlight,
 } from "./flights.ts";
 import { listScoutAgents } from "./directory.ts";
+import { summarizeAgentDirectory } from "@openscout/runtime/client";
 import { parseScoutHarness, parseScoutLocalHarness } from "./harnesses.ts";
 import { replyToScoutTask } from "./messages.ts";
 import {
@@ -374,6 +375,70 @@ describe("listScoutAgents", () => {
     expect((await listScoutAgents({ currentDirectory: home, machine: mini.id })).map((entry) => entry.agentId).sort()).toEqual([configured!.agentId, "local-agent"].sort());
     expect((await listScoutAgents({ currentDirectory: home, machine: "archie.local" })).map((entry) => entry.agentId)).toEqual(["remote-agent"]);
     await expect(listScoutAgents({ currentDirectory: home, machine: "missing" })).rejects.toThrow("Unknown machine");
+  });
+
+  test("reads one directory route, and gives the same answer from an older runtime's Spine pages", async () => {
+    const home = useIsolatedOpenScoutHome();
+    await writeOpenScoutSettings({ discovery: { workspaceRoots: [], includeCurrentRepo: false } });
+    await writeRelayAgentOverrides({
+      "configured.main": { agentId: "configured.main", projectRoot: "/configured/project" },
+    });
+    const node = { id: "node-1", name: "one" };
+    const at = (seconds: number) => (1_800_000_000 + seconds) * 1_000;
+    const snapshot = {
+      nodes: { [node.id]: node },
+      agents: {
+        "working": { id: "working", kind: "agent", homeNodeId: node.id, metadata: { projectRoot: "/work" } },
+        "retired": { id: "retired", kind: "agent", homeNodeId: node.id, metadata: { retiredFromFleet: true } },
+      },
+      endpoints: { "ep-1": { id: "ep-1", agentId: "working", nodeId: node.id, state: "active", metadata: { startedAt: at(1) } } },
+      messages: {
+        "m-1": { id: "m-1", conversationId: "c-1", actorId: "working", createdAt: at(5) },
+        "m-2": { id: "m-2", conversationId: "c-1", actorId: "sender-only", createdAt: at(4) },
+      },
+      invocations: { "i-1": { id: "i-1", targetAgentId: "working", requesterId: "operator", action: "consult", task: "Fix it", createdAt: at(2) } },
+      collaborationRecords: {},
+    };
+    const seen: string[] = [];
+    let mode: "current" | "older" | "older-large" = "current";
+    globalThis.fetch = (async (input, init) => {
+      const url = new URL((input instanceof Request ? input : new Request(input, init)).url);
+      seen.push(url.pathname);
+      if (url.pathname === "/v1/agent-directory" && mode === "current") {
+        return jsonResponse(summarizeAgentDirectory(snapshot as never, node.id));
+      }
+      if (url.pathname === "/health") {
+        return jsonResponse({ ok: true, nodeId: node.id, counts: { messages: mode === "older-large" ? 20_000 : 2 } });
+      }
+      if (url.pathname === "/v1/aliases") return jsonResponse({ bindings: [] });
+      return respondSpineSnapshot(url, snapshot, node) ?? jsonResponse({ error: "not_found" }, 404);
+    }) as typeof fetch;
+
+    const current = await listScoutAgents({ currentDirectory: home });
+    expect(seen.sort()).toEqual(["/v1/agent-directory", "/v1/aliases", "/v1/roster"]);
+    expect(current.map((entry) => entry.agentId)).toEqual(["working", "sender-only", expect.stringContaining("configured")]);
+    expect(current[0]).toMatchObject({
+      nodeName: "one", projectRoot: "/work", state: "active", messages: 1, lastSeen: 1_800_000_005,
+      registrationKind: "broker", workItemId: null, workItemTitle: null, currentTask: "Fix it",
+    });
+
+    mode = "older";
+    expect(await listScoutAgents({ currentDirectory: home })).toEqual(current);
+
+    // Too much history to page inside the budget: the directory answers at once, without it.
+    mode = "older-large";
+    seen.length = 0;
+    const withoutHistory = await listScoutAgents({ currentDirectory: home });
+    expect(seen).not.toContain("/v1/spine/message");
+    expect(withoutHistory.map((entry) => [entry.agentId, entry.messages])).toEqual([
+      ["working", 0], [expect.stringContaining("configured"), 0],
+    ]);
+  });
+
+  test("an unreachable runtime reports the directory error, not the route that was tried first", async () => {
+    const home = useIsolatedOpenScoutHome();
+    globalThis.fetch = (async () => { throw new TypeError("connection refused"); }) as unknown as typeof fetch;
+    await expect(listScoutAgents({ currentDirectory: home })).rejects.toThrow("Scout directory read failed (health_failed)");
   });
 
   test("hides stale broker registrations and includes discovered local projects", async () => {

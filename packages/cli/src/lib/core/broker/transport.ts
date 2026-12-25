@@ -31,6 +31,7 @@ import { resolveBrokerSocketPathForBaseUrl } from "@openscout/runtime/daemon";
 import { scoutBrokerInvocationPath, scoutBrokerPaths } from "./paths.ts";
 import {
   createCliSpineClient,
+  loadSpineAgentHistory,
   loadSpineLiveSessionContext,
   loadSpineScopedContext,
   loadSpineTargetedWorkSnapshot,
@@ -433,6 +434,23 @@ export async function loadScoutBrokerContext(
 ): Promise<ScoutBrokerContext | null> {
   const result = await loadScoutBrokerContextResult(baseUrl, options);
   return result.ok ? result.context : null;
+}
+
+/** Above this many messages the paged history read cannot finish in a command's budget. */
+const MAX_PAGED_AGENT_HISTORY_MESSAGES = 10_000;
+
+/** Messages and asks for a directory, or null when they cannot be read in time. */
+export async function loadScoutAgentHistory(
+  baseUrl: string,
+  signal: AbortSignal,
+): Promise<Pick<ScoutBrokerSnapshot, "messages" | "invocations"> | null> {
+  try {
+    const { counts } = await readScoutBrokerHealth(baseUrl, { signal });
+    if (counts && counts.messages > MAX_PAGED_AGENT_HISTORY_MESSAGES) return null;
+    return await loadSpineAgentHistory(createCliSpineClient(baseUrl), { signal });
+  } catch {
+    return null;
+  }
 }
 
 /**

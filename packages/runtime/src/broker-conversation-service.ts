@@ -393,7 +393,7 @@ export class BrokerConversationService {
   private actorDisplayName(snapshot: RuntimeSnapshot, actorId: string): string {
     return brokerActorDisplayName(snapshot, actorId, {
       operatorActorId: this.deps.operatorActorId,
-      operatorDisplayName: this.deps.operatorDisplayName(),
+      operatorDisplayName: this.deps.operatorDisplayName,
     });
   }
 }

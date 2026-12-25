@@ -27,6 +27,7 @@ import {
   listOpenScoutInstances,
   OPENSCOUT_USER_SPAWN_STRIPPED_ENV_KEYS,
   releaseOpenScoutInstance,
+  assignedDarwinTempDir,
   resolveOpenScoutSocketDirectory,
   selectCliOpenScoutInstance,
   buildMultiplexerServerEnvironment,
@@ -95,6 +96,17 @@ describe("derivation table", () => {
       .toBe("/tmp/scout-1000/dev");
     expect(resolveOpenScoutSocketDirectory({ platform: "darwin", name: "dev", env: { OPENSCOUT_SOCKET_DIR: "/tmp/custom-sock" } }))
       .toBe("/tmp/custom-sock");
+  });
+
+  test("TMPDIR stands in for confstr only while it is this user's assigned directory", () => {
+    const assigned = "/var/folders/ab/cd1234/T";
+    const ownedBy = (uid: number) => () => uid;
+    expect(assignedDarwinTempDir(`${assigned}/`, ownedBy(501), 501)).toBe(assigned);
+    expect(assignedDarwinTempDir(assigned, ownedBy(501), 0)).toBeNull();
+    expect(assignedDarwinTempDir(assigned, () => { throw new Error("ENOENT"); }, 501)).toBeNull();
+    for (const redirected of [undefined, "", "/tmp", `${assigned}/nested`, "/private/var/folders/ab/cd1234/T", "/var/folders/ab/cd1234/C"]) {
+      expect(assignedDarwinTempDir(redirected, ownedBy(501), 501)).toBeNull();
+    }
   });
 
   test("prod uses ~/.openscout/state on both macOS and Linux regardless of XDG_DATA_HOME", () => {

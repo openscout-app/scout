@@ -302,6 +302,8 @@ export type ScoutMachineNodeStateOptions = {
   nodeIds?: string[];
   projectRoot?: string;
   agentId?: string;
+  /** Called as the read of another machine starts, for work that can run beside it. */
+  onPeerRead?: (node: NodeDefinition, nodes: NodeDefinition[]) => void;
 };
 
 /**
@@ -364,6 +366,7 @@ export async function loadMachineNodeStates(
       const hours = Math.max(1, Math.floor((Date.now() - node.lastSeenAt) / 3_600_000));
       return { ...identity, status: "unavailable", error: `stale: last seen ${hours}h ago; probe it with scout hosts ${node.name ?? node.id}` };
     }
+    if (!identity.local) options.onPeerRead?.(node, nodes);
     try {
       const report = await withinDeadline(timeoutMs, async (signal) => {
         if (identity.local) return requireNodeState(await readLocal(path, signal), node.id);

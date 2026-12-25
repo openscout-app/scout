@@ -3683,7 +3683,7 @@ function operatorActorDisplayName(): string {
 function brokerActorDisplayName(snapshot: ReturnType<typeof runtime.snapshot>, actorId: string): string {
   return resolveBrokerActorDisplayName(snapshot, actorId, {
     operatorActorId,
-    operatorDisplayName: operatorActorDisplayName(),
+    operatorDisplayName: operatorActorDisplayName,
   });
 }
 

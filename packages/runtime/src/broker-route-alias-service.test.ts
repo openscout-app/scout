@@ -103,6 +103,27 @@ function setup() {
 }
 
 describe("BrokerRouteAliasService", () => {
+  test("infers the project from each agent's endpoint with the greatest id, in one pass over endpoints", () => {
+    const { snapshot, service } = setup();
+    const endpoints = {
+      ...snapshot.endpoints,
+      "ep-alpha-1": endpoint("ep-alpha-1", "agent-alpha", "session-alpha-1", "/work/alpha-old"),
+      "ep-alpha-9": endpoint("ep-alpha-9", "agent-alpha", "session-alpha-9", "/work/alpha-new"),
+    };
+    for (let index = 0; index < 50; index += 1) {
+      snapshot.agents[`agent-${index}`] = agent(`agent-${index}`, `extra-${index}`, `/work/extra-${index}`);
+    }
+    let passes = 0;
+    Object.defineProperty(snapshot, "endpoints", { get: () => { passes += 1; return endpoints; } });
+    const list = (currentDirectory: string) => service.list({ caller: { actorId: "operator", currentDirectory } });
+
+    expect(list("/work/alpha-new/src")).toEqual([]);
+    expect(passes).toBe(1);
+    // An agent without an endpoint is placed by its own metadata.
+    expect(list("/work/extra-7")).toEqual([]);
+    expect(() => list("/work/alpha-old")).toThrow("cannot infer a Scout project");
+  });
+
   test("creates an agent pointer without changing inventory and records immutable history", () => {
     const { snapshot, service } = setup();
     const beforeAgents = Object.keys(snapshot.agents);

@@ -51,6 +51,7 @@ import {
   ScoutBrokerStartupStatus,
   ScoutBrokerStorageStatus,
 } from "./broker-api.js";
+import { summarizeAgentDirectory } from "./agent-directory.js";
 import { loadOpenScoutRuntimeBuildIdentity } from "./build-info.js";
 import { readInvocationLifecycle as readInvocationLifecycleModel } from "./invocation-lifecycle-read-model.js";
 import { listBrokerMessagesAsync } from "./broker-core-message-read-model.js";
@@ -1073,6 +1074,7 @@ export function createBrokerCoreService(
     readMeshSnapshotBody: () => encodeMeshSnapshotBody(readLocalAgentRecords(deps.runtime.peek(), deps.nodeId)),
     readSnapshot: async(query)=>withSnapshot(query??{},async snapshot=>({...snapshot,messages:await materializeMessageRecords(snapshot.messages)})),
     readNotificationRouting: async () => queryRuntimeNotificationRouting(deps.runtime.peek()),
+    readAgentDirectory: async () => summarizeAgentDirectory(deps.runtime.peek(), deps.nodeId),
     readConversations: async (query) => {
       const peek = deps.runtime.peek();
       const kind = query?.kind?.trim() || undefined;

@@ -1,6 +1,6 @@
 import { isLocalBrokerOrigin, requireBrokerNetworkTransport } from "./broker-transport.js";
 export { isLocalBrokerOrigin, requireBrokerNetworkTransport } from "./broker-transport.js";
-import { budgetRead, budgetWrite, type BudgetQuery } from "./broker-budget.js";
+import type { BudgetQuery } from "./broker-budget.js";
 import { existsSync } from "node:fs";
 import { request as httpRequest } from "node:http";
 import { join } from "node:path";
@@ -468,6 +468,8 @@ export type ActiveScoutBrokerService = {
    */
   readMeshSnapshotBody?: () => Buffer;
   readNotificationRouting?: () => Promise<RuntimeNotificationRoutingSnapshot>;
+  /** One row per known agent; absent on brokers that predate it. */
+  readAgentDirectory?: () => Promise<import("./agent-directory.js").AgentDirectorySummary>;
   withSnapshot?: <T>(query:RuntimeRegistrySnapshotQuery,consume:(snapshot:RuntimeRegistrySnapshot)=>Promise<T>,options?:{signal?:AbortSignal})=>Promise<T>;
   readConversations?: (query?: ScoutBrokerConversationsQuery) => Promise<ScoutBrokerConversationsResponse>;
   readConversationById?: (id: string) => Promise<ConversationDefinition | null>;
@@ -1567,6 +1569,8 @@ export async function maybeReadJsonFromActiveScoutBrokerService<T>(
 
   const budgetSession = url.pathname.match(/^\/v1\/budget\/sessions\/([^/]+)$/);
   if (service.budget && (budgetSession || url.pathname === "/v1/budget/usage" || url.pathname === "/v1/budget/summary")) {
+    // Only the runtime process gets here. Its schemas stay out of the client commands that share this module.
+    const { budgetRead } = await import("./broker-budget.js");
     return handled(await service.budget(budgetRead(url, budgetSession?.[1])) as T);
   }
 
@@ -1588,6 +1592,11 @@ export async function maybeReadJsonFromActiveScoutBrokerService<T>(
   if (url.pathname === "/v1/notification-routing") {
     if (!service.readNotificationRouting) return unhandled();
     return handled(await service.readNotificationRouting() as T);
+  }
+
+  if (url.pathname === "/v1/agent-directory") {
+    if (!service.readAgentDirectory) return unhandled();
+    return handled(await service.readAgentDirectory() as T);
   }
 
   if (url.pathname === "/v1/conversations") {
@@ -1761,6 +1770,7 @@ export async function maybePostJsonToActiveScoutBrokerService<T>(
   const url = new URL(path, normalizeBaseUrl(baseUrl));
 
   if (service.budget && url.pathname === "/v1/budget/usage") {
+    const { budgetWrite } = await import("./broker-budget.js");
     return handled(await service.budget(budgetWrite(body)) as T);
   }
 

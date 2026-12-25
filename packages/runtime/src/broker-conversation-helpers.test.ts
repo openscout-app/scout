@@ -159,10 +159,12 @@ describe("broker conversation helpers", () => {
       },
     });
 
-    expect(brokerActorDisplayName(snapshot, "operator", {
-      operatorActorId: "operator",
-      operatorDisplayName: "Arach",
-    })).toBe("Arach");
+    let operatorNameReads = 0;
+    const operator = { operatorActorId: "operator", operatorDisplayName: () => { operatorNameReads += 1; return "Arach"; } };
+    expect(brokerActorDisplayName(snapshot, "agent-1", operator)).toBe("Agent One");
+    expect(operatorNameReads).toBe(0);
+    expect(brokerActorDisplayName(snapshot, "operator", operator)).toBe("Arach");
+    expect(operatorNameReads).toBe(1);
     expect(brokerActorDisplayName(snapshot, "agent-1")).toBe("Agent One");
     expect(brokerActorDisplayName(snapshot, "human")).toBe("Human Sender");
     expect(brokerActorDisplayName(snapshot, "missing")).toBe("missing");

@@ -3062,6 +3062,7 @@ function mergeResolvedAgentConfig(
   base: ResolvedRelayAgentConfig,
   override: RelayAgentOverride | undefined,
   settings: OpenScoutSettings,
+  nodeQualifier: string,
 ): ResolvedRelayAgentConfig {
   if (!override) {
     return base;
@@ -3086,7 +3087,7 @@ function mergeResolvedAgentConfig(
   const projectRoot = manifestOwnsResolvedConfig
     ? base.projectRoot
     : (override.projectRoot ? normalizePath(override.projectRoot) : base.projectRoot);
-  const instance = buildRelayAgentInstance(definitionId, projectRoot);
+  const instance = buildRelayAgentInstance(definitionId, projectRoot, nodeQualifier);
   const defaultHarness = normalizeManagedHarness(
     manifestOwnsResolvedConfig
       ? base.defaultHarness
@@ -3228,6 +3229,7 @@ async function resolveManifestBackedAgent(
   config: OpenScoutProjectConfig,
   settings: OpenScoutSettings,
   override: RelayAgentOverride | undefined,
+  nodeQualifier: string,
 ): Promise<ResolvedRelayAgentConfig> {
   const resolvedProjectRoot = resolveProjectRootFromConfig(projectRoot, config);
   const projectName = config.project.name?.trim() || titleCase(config.project.id || basename(resolvedProjectRoot));
@@ -3244,7 +3246,7 @@ async function resolveManifestBackedAgent(
       : runtimeDefaults?.harness,
     normalizeManagedHarness(detectedHarness, "claude"),
   );
-  const instance = buildRelayAgentInstance(definitionId, resolvedProjectRoot);
+  const instance = buildRelayAgentInstance(definitionId, resolvedProjectRoot, nodeQualifier);
   const harnessProfiles = buildHarnessProfiles({
     projectRoot: resolvedProjectRoot,
     sessionKey: instance.id,
@@ -3275,13 +3277,14 @@ async function resolveManifestBackedAgent(
     runtime: view.runtime,
   };
 
-  return mergeResolvedAgentConfig(base, override, settings);
+  return mergeResolvedAgentConfig(base, override, settings, nodeQualifier);
 }
 
 async function resolveInferredAgent(
   projectRoot: string,
   settings: OpenScoutSettings,
   override: RelayAgentOverride | undefined,
+  nodeQualifier: string,
 ): Promise<ResolvedRelayAgentConfig> {
   const projectName = basename(projectRoot);
   const definitionId = override?.definitionId?.trim()
@@ -3292,7 +3295,7 @@ async function resolveInferredAgent(
     override?.defaultHarness ?? override?.runtime?.harness,
     normalizeManagedHarness(detectedHarness, "claude"),
   );
-  const instance = buildRelayAgentInstance(definitionId, projectRoot);
+  const instance = buildRelayAgentInstance(definitionId, projectRoot, nodeQualifier);
   const harnessProfiles = buildHarnessProfiles({
     projectRoot,
     sessionKey: instance.id,
@@ -3322,7 +3325,7 @@ async function resolveInferredAgent(
     runtime: view.runtime,
   };
 
-  return mergeResolvedAgentConfig(base, override, settings);
+  return mergeResolvedAgentConfig(base, override, settings, nodeQualifier);
 }
 
 async function buildProjectInventoryEntry(
@@ -3427,6 +3430,8 @@ export async function loadResolvedRelayAgents(options: {
   onProjectInventoryError?: (error: ProjectInventoryError) => void | Promise<void>;
   /** Home used for ~/.claude/projects, Cursor workspaceStorage, ~/.codex hints. Defaults to os.homedir(). */
   userLevelHintsHome?: string;
+  /** False when the caller does not read `projectInventory`: skips its marker and manifest reads. */
+  includeProjectInventory?: boolean;
 } = {}): Promise<SetupResult> {
   if (!options.readOnly) ensureOpenScoutCleanSlateSync();
   const supportPaths = resolveOpenScoutSupportPaths();
@@ -3482,7 +3487,10 @@ export async function loadResolvedRelayAgents(options: {
   if (process.env.OPENSCOUT_SKIP_USER_PROJECT_HINTS !== "1") {
     try {
       const hintHome = options.userLevelHintsHome ?? homedir();
-      const userHints = await collectUserLevelProjectRootHints({ home: hintHome });
+      const userHints = await collectUserLevelProjectRootHints({
+        home: hintHome,
+        ...(options.readOnly ? {} : { cachePath: join(supportPaths.catalogDirectory, "project-root-hints.json") }),
+      });
       for (const hint of userHints) {
         const normalized = normalizePath(hint);
         if (hiddenProjectRoots.has(normalized)) {
@@ -3529,6 +3537,8 @@ export async function loadResolvedRelayAgents(options: {
 
   const resolvedAgents: ResolvedRelayAgentConfig[] = [];
   const projectErrors: ProjectInventoryError[] = [];
+  // One load is one machine: read its name once, not once for each agent.
+  const nodeQualifier = resolveNodeQualifier();
   const currentProjectRoot = currentProjectConfig.projectRoot
     ? normalizePath(currentProjectConfig.projectRoot)
     : null;
@@ -3541,8 +3551,8 @@ export async function loadResolvedRelayAgents(options: {
     let resolvedAgent: ResolvedRelayAgentConfig;
     try {
       resolvedAgent = manifest
-        ? await resolveManifestBackedAgent(projectRoot, manifest, settings, override)
-        : await resolveInferredAgent(projectRoot, settings, override);
+        ? await resolveManifestBackedAgent(projectRoot, manifest, settings, override, nodeQualifier)
+        : await resolveInferredAgent(projectRoot, settings, override, nodeQualifier);
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       if (!message.startsWith("reserved_name_existing:")) {
@@ -3615,7 +3625,8 @@ export async function loadResolvedRelayAgents(options: {
     await syncRelayAgentMirror(configuredAgents);
   }
 
-  const sortedForInventory = dedupedResolvedAgents.slice().sort((lhs, rhs) => {
+  const inventoryAgents = options.includeProjectInventory === false ? [] : dedupedResolvedAgents;
+  const sortedForInventory = inventoryAgents.slice().sort((lhs, rhs) => {
     const sourceRootL = sourceRootByProject.get(lhs.projectRoot)
       ?? sourceRootForProject(lhs.projectRoot, settings.discovery.workspaceRoots);
     const sourceRootR = sourceRootByProject.get(rhs.projectRoot)

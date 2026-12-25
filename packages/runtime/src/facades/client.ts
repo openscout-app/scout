@@ -1,3 +1,4 @@
+export * from "../agent-directory.js";
 export * from "../announcement.js";
 export * from "../broker-api.js";
 export * from "../broker-flight-wait.js";
