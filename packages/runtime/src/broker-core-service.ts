@@ -341,6 +341,24 @@ function currentLocalAgentRecords(
   )));
 }
 
+// Peer discovery polls `/v1/mesh/snapshot` for this view. The filter walks every
+// registration (about 9,400, most of them stale or remote), so it runs once per
+// registry version, and the frozen result is shared by every read of that version.
+const localAgentRecordsByVersion = new WeakMap<object, { nodeId: string; agents: Readonly<Record<string, AgentDefinition>> }>();
+
+export function readLocalAgentRecords(
+  snapshot: Readonly<RuntimeRegistrySnapshot>,
+  localNodeId: string,
+): Readonly<Record<string, AgentDefinition>> {
+  const version = routingRegistryVersion(snapshot as RuntimeRegistrySnapshot);
+  if (!version) return currentLocalAgentRecords(snapshot.agents, localNodeId);
+  const cached = localAgentRecordsByVersion.get(version);
+  if (cached && cached.nodeId === localNodeId) return cached.agents;
+  const agents = Object.freeze(currentLocalAgentRecords(snapshot.agents, localNodeId));
+  localAgentRecordsByVersion.set(version, { nodeId: localNodeId, agents });
+  return agents;
+}
+
 // The broker replaces a snapshot's routing version at every agent or endpoint
 // mutation, so a health probe reuses the last scan until the registry changes.
 const agentCountsByVersion = new WeakMap<object, { nodeId: string; counts: BrokerAgentCounts }>();
@@ -939,7 +957,7 @@ export function createBrokerCoreService(
   const readCapabilities = deps.readCapabilities;
   const readRuntimeCatalog = deps.readRuntimeCatalog;
   const withSnapshot:NonNullable<ActiveScoutBrokerService['withSnapshot']>=async(query,consume,options)=>{
-    if(query.scope==='agents')return consume(createRuntimeRegistrySnapshot({agents:currentLocalAgentRecords(deps.runtime.peek().agents,deps.nodeId)}));
+    if(query.scope==='agents')return consume(createRuntimeRegistrySnapshot({agents:readLocalAgentRecords(deps.runtime.peek(),deps.nodeId) as Record<string, AgentDefinition>}));
     if(query.scope==='identity')return consume(queryRuntimeIdentitySnapshot(deps.runtime.peek()));
     return withMessageCapture(deps.runtime.peek().messages,async messages=>{const snapshot=deps.runtime.snapshot();snapshot.messages=messages;return consume(await queryRuntimeRegistrySnapshotAsync(snapshot,query,options));},{...options,stream:true});
   };

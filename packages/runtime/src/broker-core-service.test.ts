@@ -1,9 +1,9 @@
 import { describe, expect, test } from "bun:test";
 
 import type { ScoutBrokerProjectionStatus, ScoutBrokerStorageStatus } from "./broker-api.js";
-import { createBrokerCoreService } from "./broker-core-service.js";
+import { createBrokerCoreService, readLocalAgentRecords } from "./broker-core-service.js";
 import type { ConversationDefinition } from "@openscout/protocol";
-import { createRuntimeRegistrySnapshot, type RuntimeRegistrySnapshot } from "./registry.js";
+import { createRuntimeRegistrySnapshot, markRoutingRegistryVersion, type RuntimeRegistrySnapshot } from "./registry.js";
 import type { ActivityItem } from "./sqlite-store.js";
 
 test("notification routing uses metadata peek without creating a history snapshot", async () => {
@@ -202,6 +202,39 @@ describe("createBrokerCoreService", () => {
     expect(calls).toEqual(["peek"]);
     expect(Object.keys(result.agents)).toEqual(["agent-1"]);
     expect(result.messages).toEqual({});
+  });
+
+  test("filters local agent records once per registry version and shares the frozen view", () => {
+    const local = (id: string, homeNodeId: string, metadata?: Record<string, unknown>) => ({
+      id, kind: "agent" as const, definitionId: id, displayName: id, agentClass: "general" as const,
+      capabilities: ["chat" as const], wakePolicy: "on_demand" as const, homeNodeId, authorityNodeId: homeNodeId,
+      advertiseScope: "local" as const, ...(metadata ? { metadata } : {}),
+    });
+    const registry = createRuntimeRegistrySnapshot({
+      agents: {
+        "agent-1": local("agent-1", "node-1"),
+        "agent-stale": local("agent-stale", "node-1", { staleLocalRegistration: true }),
+        "agent-remote": local("agent-remote", "node-2"),
+      },
+    });
+    markRoutingRegistryVersion(registry);
+
+    const first = readLocalAgentRecords(registry, "node-1");
+    expect(Object.keys(first)).toEqual(["agent-1"]);
+    expect(Object.isFrozen(first)).toBe(true);
+    expect(first["agent-1"]).toBe(registry.agents["agent-1"]);
+    expect(readLocalAgentRecords(registry, "node-1")).toBe(first);
+    expect(Object.keys(readLocalAgentRecords(registry, "node-2"))).toEqual(["agent-remote"]);
+
+    registry.agents["agent-2"] = local("agent-2", "node-1");
+    markRoutingRegistryVersion(registry);
+    const next = readLocalAgentRecords(registry, "node-1");
+    expect(next).not.toBe(first);
+    expect(Object.keys(next)).toEqual(["agent-1", "agent-2"]);
+
+    // An unversioned view is filtered on every read.
+    const unversioned = createRuntimeRegistrySnapshot({ agents: { ...registry.agents } });
+    expect(readLocalAgentRecords(unversioned, "node-1")).not.toBe(readLocalAgentRecords(unversioned, "node-1"));
   });
 
   test("includes projection status in broker health without changing broker readiness", async () => {
