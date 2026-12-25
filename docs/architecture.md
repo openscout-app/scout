@@ -468,12 +468,20 @@ Callers retry an uncertain ask with the same `--request-id`; they do not create 
 new command to infer whether the old one ran. `--notify` returns the persisted
 acceptance receipt without waiting for native session startup.
 
-Request receipts use asynchronous filesystem reads, writes, and flushes, with
-at most 256 pending operations and 32 MiB of retained request/receipt payloads.
+Request receipts live in one ledger, Spine's `request_receipt` table, with at
+most 256 pending operations and 32 MiB of retained request/receipt payloads.
 An in-flight key is reserved before the first asynchronous step, so identical
 concurrent retries share one operation and conflicting content is rejected.
 Execution starts only after the reservation is durable; success returns only
-after the completed receipt is durable.
+after the completed receipt is durable. The disk flush behind both runs off the
+event loop, and receipts that wait together share one.
+
+A request ID replays for 30 days after its receipt last changed, or for
+`OPENSCOUT_SPINE_RECEIPT_RETENTION_MS` when that is longer. After that the ID is
+forgotten, and sending it again is a new request. Older builds kept one file per
+request under `request-receipts/`. The runtime still reads those files, plain or
+compressed, when the ledger has no entry. It never writes there, and storage
+maintenance deletes each file once it passes the same age.
 
 ### Scoped fault containment
 

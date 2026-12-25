@@ -1,7 +1,10 @@
 import { createHash, randomUUID } from "node:crypto";
-import { mkdir, open, rename, unlink, type FileHandle } from "node:fs/promises";
+import { lstat, mkdir, open, opendir, readdir, rename, rmdir, unlink, type FileHandle } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
+import { promisify } from "node:util";
+import { gunzip } from "node:zlib";
 import { BrokerBusyError } from "./broker-storage-pressure.js";
+import type { SpineRequestLedger, SpineRequestLedgerKey } from "./spine/request-ledger.js";
 import { resolveOpenScoutSupportPaths } from "./support-paths.js";
 
 export function canonicalRequest(value: unknown): string {
@@ -42,17 +45,56 @@ export class ProvenRequestFailure extends Error {
   }
 }
 export type RequestReceipt = { requesterId: string; requestId: string; operation: string; fingerprint: string; state: "unknown" | "done" | "retryable" | "failed"; result?: unknown; failure?: { message: string; code: string; evidence: string } };
+const gunzipAsync = promisify(gunzip);
+/** A receipt file, its compressed form, or a temporary file left by either writer. */
+const RECEIPT_FILE = /^[0-9a-f]{64}\.json(?:$|\.)/;
+/** Receipt files never change once Spine holds the ledger, so one look a day is enough. */
+const FILE_SWEEP_CYCLE_MS = 24 * 60 * 60 * 1000;
 type ReceiptLease = { resize: (bytes: number) => void; release: () => void };
 export type BrokerRequestReceiptOptions = {
+  /**
+   * The Spine ledger. With it, every receipt is written there and the directory
+   * is only read, for receipts an older build wrote. Without it, the directory
+   * is the ledger.
+   */
+  ledger?: Pick<SpineRequestLedger, "read" | "save">;
   maxOperations?: number;
   maxBytes?: number;
   /** Persistence seam for deterministic storage delay/failure checks. */
   sync?: (file: FileHandle, kind: "file" | "directory" | "parent_directory", record: Readonly<RequestReceipt>) => Promise<void>;
 };
 
+function corruptReceipt(): Error {
+  return new Error("request_outcome_unknown: corrupt request receipt; source preserved for inspection");
+}
+function parsedObject(payload: string): Record<string, unknown> {
+  let parsed: unknown;
+  try { parsed = JSON.parse(payload); } catch { throw corruptReceipt(); }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw corruptReceipt();
+  return parsed as Record<string, unknown>;
+}
+/** Only an absent receipt means no reservation. Invalid data must never authorize fresh execution. */
+function checkedReceipt(record: Record<string, unknown>): RequestReceipt {
+  if (typeof record.requesterId !== "string" || !record.requesterId.trim()
+    || typeof record.requestId !== "string" || !record.requestId.trim()
+    || typeof record.operation !== "string" || !record.operation.trim()
+    || typeof record.fingerprint !== "string" || !/^[a-f0-9]{64}$/.test(record.fingerprint)
+    || (!["unknown", "done", "retryable", "failed"].includes(record.state as string))) throw corruptReceipt();
+  if (record.state === "failed") {
+    const failure = record.failure as RequestReceipt["failure"];
+    if (!failure || typeof failure.message !== "string" || typeof failure.code !== "string" || !failure.code.trim()
+      || typeof failure.evidence !== "string" || !failure.evidence.trim()) throw corruptReceipt();
+  }
+  return record as RequestReceipt;
+}
+async function openIfPresent(path: string): Promise<FileHandle | null> {
+  try { return await open(path, "r"); }
+  catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return null; throw error; }
+}
+
 /** Broker-owned intent/receipt ledger. Never re-execute a reserved but unsettled mutation.
  * A lost response is recoverable; a broker crash during acceptance stays explicitly unknown.
- * Filesystem waits never occupy the broker event loop. Per-key work is registered
+ * Disk flushes and filesystem waits never occupy the broker event loop. Per-key work is registered
  * synchronously, before the first read, so concurrent retries cannot both execute.
  */
 export class BrokerRequestReceipts {
@@ -61,6 +103,8 @@ export class BrokerRequestReceipts {
   private pendingBytes = 0;
   private directoryReady?: Promise<void>;
   private directoryParents = new Set<string>();
+  private filesRemain?: Promise<boolean>;
+  private fileSweep: { names: string[] | null; restartAt: number } = { names: null, restartAt: 0 };
   constructor(
     private readonly directory = join(resolveOpenScoutSupportPaths().controlHome, "request-receipts"),
     private readonly options: BrokerRequestReceiptOptions = {},
@@ -88,37 +132,79 @@ export class BrokerRequestReceipts {
   private path(requesterId: string, requestId: string, operation: string) {
     return join(this.directory, `${createHash("sha256").update(canonicalRequest([requesterId, requestId, operation])).digest("hex")}.json`);
   }
-  private async read(path: string, lease: ReceiptLease): Promise<RequestReceipt | null> {
-    let file: FileHandle;
-    try { file = await open(path, "r"); }
-    catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return null; throw error; }
+  private async read(id: SpineRequestLedgerKey, lease: ReceiptLease): Promise<RequestReceipt | null> {
+    const row = this.options.ledger?.read(id);
+    if (!row) return this.readFile(id, lease);
+    lease.resize(Buffer.byteLength(row.body));
+    return checkedReceipt({ ...parsedObject(row.body), ...id, fingerprint: row.fingerprint });
+  }
+  private async readFile(id: SpineRequestLedgerKey, lease: ReceiptLease): Promise<RequestReceipt | null> {
+    if (this.options.ledger && !await this.receiptFilesRemain()) return null;
+    const path = this.path(id.requesterId, id.requestId, id.operation);
+    // Older builds compressed aged receipts in place: the archive appears
+    // before the plain file goes, so this order cannot miss both.
+    let compressed = false;
+    let file = await openIfPresent(path);
+    if (!file) { file = await openIfPresent(`${path}.gz`); compressed = true; }
+    if (!file) return null;
+    let payload: string;
     try {
       lease.resize((await file.stat()).size);
-      const payload = await file.readFile("utf8");
-      const corrupt = () => new Error("request_outcome_unknown: corrupt request receipt; source preserved for inspection");
-      let parsed: unknown;
-      try { parsed = JSON.parse(payload); } catch { throw corrupt(); }
-      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw corrupt();
-      const record = parsed as Record<string, unknown>;
-      if (typeof record.requesterId !== "string" || !record.requesterId.trim()
-        || typeof record.requestId !== "string" || !record.requestId.trim()
-        || typeof record.operation !== "string" || !record.operation.trim()
-        || typeof record.fingerprint !== "string" || !/^[a-f0-9]{64}$/.test(record.fingerprint)
-        || (!["unknown", "done", "retryable", "failed"].includes(record.state as string))
-        || this.path(record.requesterId, record.requestId, record.operation) !== path) throw corrupt();
-      if (record.state === "failed") {
-        const failure = record.failure as RequestReceipt["failure"];
-        if (!failure || typeof failure.message !== "string" || typeof failure.code !== "string" || !failure.code.trim()
-          || typeof failure.evidence !== "string" || !failure.evidence.trim()) throw corrupt();
-      }
-      // Only an absent file means no reservation. Invalid data or a receipt
-      // copied from another key must never authorize fresh execution.
-      return record as RequestReceipt;
+      if (compressed) {
+        const packed = await file.readFile();
+        const plain = await gunzipAsync(packed, { maxOutputLength: this.options.maxBytes ?? 32 * 1024 * 1024 })
+          .catch(() => { throw corruptReceipt(); });
+        lease.resize(plain.byteLength);
+        payload = plain.toString("utf8");
+      } else payload = await file.readFile("utf8");
     } finally { await file.close(); }
+    const record = checkedReceipt(parsedObject(payload));
+    if (this.path(record.requesterId, record.requestId, record.operation) !== path) throw corruptReceipt();
+    return record;
+  }
+  /** Nothing adds files while Spine holds the ledger, so an empty directory stays empty. */
+  private receiptFilesRemain(): Promise<boolean> {
+    return this.filesRemain ??= (async () => {
+      let directory;
+      try { directory = await opendir(this.directory); }
+      catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return false; throw error; }
+      try { return await directory.read() !== null; } finally { await directory.close(); }
+    })().catch(error => {
+      // An unreadable directory is not proof that a request is new.
+      this.filesRemain = undefined;
+      throw error;
+    });
+  }
+  /**
+   * Deletes receipt files last written before `cutoff`, looking at no more than
+   * `limit` a call. Calls continue one listing until it ends, then rest for a
+   * day. Does nothing without a Spine ledger: the files are then the ledger.
+   */
+  async sweepFiles(options: { cutoff: number; limit: number; now?: number }): Promise<{ examined: number; deleted: number }> {
+    const now = options.now ?? Date.now();
+    const run = { examined: 0, deleted: 0 };
+    if (!this.options.ledger || now < this.fileSweep.restartAt) return run;
+    const names = this.fileSweep.names ??= (await readdir(this.directory).catch(error => {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+      throw error;
+    })).filter(name => RECEIPT_FILE.test(name));
+    for (const name of names.splice(-Math.max(1, Math.floor(options.limit)))) {
+      run.examined++;
+      const path = join(this.directory, name);
+      const info = await lstat(path).catch(() => null);
+      if (!info?.isFile() || info.mtimeMs >= options.cutoff) continue;
+      if (await unlink(path).then(() => true, () => false)) run.deleted++;
+    }
+    if (names.length === 0) {
+      this.fileSweep = { names: null, restartAt: now + FILE_SWEEP_CYCLE_MS };
+      // Refused while anything is left in it.
+      if (await rmdir(this.directory).then(() => true, () => false)) this.filesRemain = Promise.resolve(false);
+    }
+    return run;
   }
   async get(requesterId: string, requestId: string, operation: string): Promise<RequestReceipt | null> {
     const lease = this.reserve(0);
-    try { return await this.read(this.path(requesterId, requestId, operation), lease); }
+    try { return await this.read({ requesterId, requestId, operation }, lease); }
     finally { lease.release(); }
   }
   /**
@@ -148,14 +234,17 @@ export class BrokerRequestReceipts {
     }
     const lease = this.reserve(0);
     const pending = Promise.resolve().then(async (): Promise<RequestReceipt> => {
-      const prior = await this.read(key, lease);
+      const prior = await this.read({ requesterId, requestId, operation }, lease);
       if (prior) {
         if (prior.state === "done") return prior;
         if (prior.state === "failed") {
-          // A prior save() may have renamed the failed receipt before failing its
-          // directory sync. Re-confirm directory durability before certifying the fence.
-          await this.ensureDirectory(prior);
-          await this.syncDirectory(prior);
+          // A prior save() may have written the failed receipt before its flush
+          // failed. Confirm durability again before certifying the fence.
+          if (this.options.ledger) await this.save(prior, lease);
+          else {
+            await this.ensureDirectory(prior);
+            await this.syncDirectory(prior);
+          }
           return prior;
         }
         if (prior.state === "unknown") {
@@ -218,6 +307,13 @@ export class BrokerRequestReceipts {
     } finally { await directory.close(); }
   }
   private async save(record: RequestReceipt, lease: ReceiptLease): Promise<void> {
+    const { ledger } = this.options;
+    if (ledger) {
+      const { requesterId, requestId, operation, fingerprint, ...body } = record;
+      const row = { fingerprint, body: JSON.stringify(body) };
+      lease.resize(Buffer.byteLength(row.body));
+      return ledger.save({ requesterId, requestId, operation }, row);
+    }
     const payload = JSON.stringify(record);
     lease.resize(Buffer.byteLength(payload));
     await this.ensureDirectory(record);
@@ -247,7 +343,7 @@ export class BrokerRequestReceipts {
     }
     const lease = this.reserve(Buffer.byteLength(JSON.stringify(result) ?? "null"));
     const pending = Promise.resolve().then(async () => {
-      const record = await this.read(key, lease);
+      const record = await this.read({ requesterId, requestId, operation }, lease);
       if (!record) throw new Error("cannot recover an unreserved request");
       if (record.state === "done" || record.state === "failed") return record;
       if (record.state === "retryable") throw new Error("cannot reconcile a released pre-effect reservation");
@@ -296,7 +392,7 @@ export class BrokerRequestReceipts {
     }
     const ownedLease = lease!;
     const pending = Promise.resolve().then(async (): Promise<RequestReceipt> => {
-      const prior = await this.read(key, ownedLease);
+      const prior = await this.read({ requesterId, requestId, operation }, ownedLease);
       if (prior) {
         checkFingerprint(prior.fingerprint);
         if (prior.state === "done" || prior.state === "failed") return prior;

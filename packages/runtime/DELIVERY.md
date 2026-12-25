@@ -45,8 +45,11 @@ refuses when receipts or input hooks are unavailable. Never construct a second
 client-side receipt writer for broker-owned records.
 
 Concurrent retries share the same acceptance operation. Completed receipts
-replay after a restart. The broker can recover a lost receipt acknowledgement
-from canonical acceptance evidence. The existing observation endpoint is:
+replay after a restart, for 30 days by default. They are stored in Spine; an
+embedded service that passes no Spine ledger to `BrokerRequestReceipts` keeps
+one file per request instead. The broker can recover a lost receipt
+acknowledgement from canonical acceptance evidence. The existing observation
+endpoint is:
 
 ```text
 GET /v1/request-receipts/<requestId>?requesterId=<requesterId>&operation=deliver
