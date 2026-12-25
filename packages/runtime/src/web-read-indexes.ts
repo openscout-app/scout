@@ -2,10 +2,8 @@
  * mirrored in drizzle-schema and the managed SQL migration. Invocation status
  * columns are added by earlier repairs, so install these after those repairs. */
 export const WEB_READ_INDEXES_SQL = `
-CREATE INDEX IF NOT EXISTS idx_messages_epoch_id ON messages (CASE WHEN created_at IS NULL THEN NULL WHEN CAST(created_at AS REAL) < 1000000000000 THEN CAST(CAST(created_at AS REAL) * 1000 AS INTEGER) ELSE CAST(created_at AS INTEGER) END DESC, id);
 CREATE INDEX IF NOT EXISTS idx_deliveries_failure_epoch_id ON deliveries (CASE WHEN created_at IS NULL THEN NULL WHEN CAST(created_at AS REAL) < 1000000000000 THEN CAST(CAST(created_at AS REAL) * 1000 AS INTEGER) ELSE CAST(created_at AS INTEGER) END DESC, id) WHERE status IN ('failed', 'cancelled');
 CREATE INDEX IF NOT EXISTS idx_dispatches_epoch_id ON scout_dispatches (CASE WHEN dispatched_at IS NULL THEN NULL WHEN CAST(dispatched_at AS REAL) < 1000000000000 THEN CAST(CAST(dispatched_at AS REAL) * 1000 AS INTEGER) ELSE CAST(dispatched_at AS INTEGER) END DESC, id);
-CREATE INDEX IF NOT EXISTS idx_delivery_attempts_epoch_id ON delivery_attempts (CASE WHEN created_at IS NULL THEN NULL WHEN CAST(created_at AS REAL) < 1000000000000 THEN CAST(CAST(created_at AS REAL) * 1000 AS INTEGER) ELSE CAST(created_at AS INTEGER) END DESC, id);
 CREATE INDEX IF NOT EXISTS idx_activity_items_epoch ON activity_items (CASE WHEN ts IS NULL THEN NULL WHEN CAST(ts AS REAL) < 1000000000000 THEN CAST(CAST(ts AS REAL) * 1000 AS INTEGER) ELSE CAST(ts AS INTEGER) END DESC);
 CREATE INDEX IF NOT EXISTS idx_invocations_state ON invocations (state);
 CREATE INDEX IF NOT EXISTS idx_invocations_requester_recency ON invocations (requester_id, COALESCE(completed_at, started_at, created_at) DESC);
@@ -25,14 +23,16 @@ const nullableEpochMs = (column: string): string =>
  * declare them, so the parity test does not see them.
  *
  * On a NOT NULL column SQLite folds `col IS NULL` to false in a `WHERE` term,
- * so a range filter written with the `IS NULL` arm never matches the
- * `idx_*_epoch_id` expressions above and cannot seek them. These indexes store
+ * so a range filter written with the `IS NULL` arm matches no index that
+ * stores the arm, and cannot seek. These indexes store
  * the folded expression, so `WHERE <expr> >= ? ORDER BY <expr> DESC, id`
  * seeks. The ordering is the same: the dropped arm never fires on a NOT NULL
  * column, and legacy seconds still normalize to milliseconds.
  *
- * The `idx_*_epoch_id` indexes stay: an `ORDER BY` is not folded, so reads that
- * order by the `IS NULL` form (pairing's recent messages) still walk them.
+ * An `ORDER BY` is not folded, so a read has to order by this form too: the
+ * `IS NULL` form sorts the table. `idx_dispatches_epoch_id` above still stores
+ * the `IS NULL` form for the one read that orders by it, the web task list's
+ * undelivered asks; drop it once that read orders by this form.
  */
 export const NOT_NULL_EPOCH_INDEXES = [
   {

@@ -302,6 +302,13 @@
       "when": 1798173772639,
       "tag": "0043_drop_collaboration_events_record_created_at",
       "breakpoints": true
+    },
+    {
+      "idx": 43,
+      "version": "6",
+      "when": 1798176218011,
+      "tag": "0044_drop_messages_delivery_attempts_epoch_id",
+      "breakpoints": true
     }
   ]
 }

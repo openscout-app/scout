@@ -399,7 +399,6 @@ export const messagesTable = sqliteTable("messages", {
     sql`CASE WHEN created_at > 0 AND created_at < 1000000000000 THEN created_at * 1000 ELSE created_at END DESC`,
     desc(table.id),
   ),
-  index("idx_messages_epoch_id").on(sql`CASE WHEN created_at IS NULL THEN NULL WHEN CAST(created_at AS REAL) < 1000000000000 THEN CAST(CAST(created_at AS REAL) * 1000 AS INTEGER) ELSE CAST(created_at AS INTEGER) END DESC`, table.id),
   index("idx_messages_created_at").on(desc(table.createdAt)),
   index("idx_messages_actor_created_at").on(table.actorId, desc(table.createdAt)),
   index("idx_messages_origin_node_id").on(table.originNodeId),
@@ -727,7 +726,6 @@ export const deliveryAttemptsTable = sqliteTable("delivery_attempts", {
   metadataJson: text("metadata_json"),
   createdAt: integer("created_at").notNull(),
 }, (table) => [
-  index("idx_delivery_attempts_epoch_id").on(sql`CASE WHEN created_at IS NULL THEN NULL WHEN CAST(created_at AS REAL) < 1000000000000 THEN CAST(CAST(created_at AS REAL) * 1000 AS INTEGER) ELSE CAST(created_at AS INTEGER) END DESC`, table.id),
   index("idx_delivery_attempts_created_at").on(desc(table.createdAt)),
   index("idx_delivery_attempts_delivery_id").on(table.deliveryId, table.createdAt),
 ]);

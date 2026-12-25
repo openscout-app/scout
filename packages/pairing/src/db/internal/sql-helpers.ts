@@ -7,6 +7,7 @@
  * row helpers belong here.
  */
 
+import type { Database, Statement } from "bun:sqlite";
 import type { AgentSummaryState } from "../../shared/api/common.ts";
 import type { WebActivityItem } from "../../shared/api/web.ts";
 
@@ -31,6 +32,20 @@ export function sqlJoinClauses(clauses: SqlClause[], operator: "AND" | "OR" = "A
 export function sqlWhereClause(clauses: SqlClause[], operator: "AND" | "OR" = "AND"): string {
   const joined = sqlJoinClauses(clauses, operator);
   return joined ? `WHERE ${joined}` : "";
+}
+
+/**
+ * Prepare `sql`, whose `INDEXED BY ${indexName}` pins a read to its index, or
+ * the same SQL without the hint while a lazily warmed broker has not installed
+ * that index yet (mixed-version startup).
+ */
+export function prepareWithIndexHint(database: Database, sql: string, indexName: string): Statement {
+  try {
+    return database.prepare(sql);
+  } catch (error) {
+    if (!(error instanceof Error) || !error.message.includes(indexName)) throw error;
+    return database.prepare(sql.replaceAll(` INDEXED BY ${indexName}`, ""));
+  }
 }
 
 export function sqlPlaceholders(count: number): string {
@@ -58,12 +73,47 @@ export function sqlTimestampMsCoalesceExpression(valueExpression: string, fallba
   return `COALESCE(${sqlTimestampMsExpression(valueExpression)}, ${fallback})`;
 }
 
+/* ── Epoch seek indexes ── */
+
+/**
+ * The NOT NULL timestamp columns the runtime indexes by epoch ms for range
+ * seeks, and the index of each: `(<epoch ms> DESC, id)`.
+ */
+const EPOCH_SEEK_INDEXES = {
+  messages: { column: "created_at", index: "idx_messages_epoch_seek_id" },
+  delivery_attempts: { column: "created_at", index: "idx_delivery_attempts_epoch_seek_id" },
+  scout_dispatches: { column: "dispatched_at", index: "idx_dispatches_epoch_seek_id" },
+} as const;
+
+/** A table's time in epoch ms, and the index that seeks and orders by it. */
+export type EpochSeek = { ms: string; index: string };
+
+/**
+ * `table`'s timestamp normalized to epoch ms, written as its
+ * `idx_*_epoch_seek_id` index stores it, so a range on it seeks and
+ * `ORDER BY <ms> DESC, id` walks. The value is the one
+ * `sqlTimestampMsExpression` gives, legacy seconds included; only the
+ * `IS NULL` arm, which never fires on a NOT NULL column, is left out.
+ */
+export function sqlEpochSeek(table: keyof typeof EPOCH_SEEK_INDEXES, alias: string): EpochSeek {
+  const { column, index } = EPOCH_SEEK_INDEXES[table];
+  const value = `${alias}.${column}`;
+  return {
+    index,
+    ms: `CASE
+    WHEN CAST(${value} AS REAL) < ${EPOCH_MILLISECONDS_FLOOR}
+      THEN CAST(CAST(${value} AS REAL) * 1000 AS INTEGER)
+    ELSE CAST(${value} AS INTEGER)
+  END`,
+  };
+}
+
 /* ── Seekable epoch arms ──
  *
- * `sqlTimestampMsExpression` normalizes legacy epoch seconds, but a filter or
- * ORDER BY on that CASE expression cannot range-seek any index: SQLite folds
- * the `IS NULL` arm out of the query on NOT NULL columns and so never matches
- * the stored `idx_*_epoch*` expressions. Splitting the column into two raw
+ * For columns without an epoch seek index. A filter or ORDER BY on
+ * `sqlTimestampMsExpression` cannot range-seek: SQLite folds the `IS NULL` arm
+ * out of the query on NOT NULL columns, and the folded form matches no index
+ * that stores the arm. Splitting the column into two raw
  * ranges keeps the normalization exact and lets each range seek a plain
  * column index: values at or above the floor are already milliseconds, values
  * below it are legacy seconds. Every caller's column is NOT NULL, so the two
