@@ -1612,6 +1612,128 @@ export const PRUNE_THREAD_EVENTS_RESUME_SQL = PRUNE_THREAD_EVENTS_SCAN
   .replace("%CURSOR%", "AND (t.ts, t.conversation_id, t.seq) > (?3, ?4, ?5)");
 type ThreadRetentionCursor = { ts: number; conversationId: string; seq: number };
 
+/**
+ * Legacy aux retention. Since Spine became the primary store, the aux
+ * `deliveries`, `invocations` and `runtime_session_aliases` tables are no
+ * longer written, so their aged terminal rows are dead weight. Each step walks
+ * one table by rowid from a resume cursor: it reads at most `?2` rowids after
+ * `?1`, then deletes only the eligible rows in that range. A row that is kept
+ * is passed once a cycle, and every statement seeks an index.
+ */
+export const LEGACY_TERMINAL_DELIVERY_STATUSES = ["completed", "failed", "cancelled", "acknowledged"] as const;
+export const LEGACY_TERMINAL_FLIGHT_STATES = ["completed", "failed", "cancelled"] as const;
+const quotedList = (values: readonly string[]) => values.map((value) => `'${value}'`).join(", ");
+const TERMINAL_DELIVERY = quotedList(LEGACY_TERMINAL_DELIVERY_STATUSES);
+const TERMINAL_FLIGHT = quotedList(LEGACY_TERMINAL_FLIGHT_STATES);
+export type LegacyRetentionTable = "deliveries" | "invocations" | "runtime_session_aliases" | "runtime_sessions";
+/** Walk order: a session goes after its aliases, an invocation after its deliveries. */
+export const LEGACY_RETENTION_TABLES: readonly LegacyRetentionTable[] = [
+  "deliveries", "invocations", "runtime_session_aliases", "runtime_sessions",
+];
+/** The last rowid and row count of the next page of up to ?2 rowids after ?1. */
+export function legacyRetentionPageSql(table: LegacyRetentionTable): string {
+  return `SELECT MAX(rid) AS last, COUNT(*) AS n FROM (SELECT rowid AS rid FROM ${table} WHERE rowid > ?1 ORDER BY rowid ASC LIMIT ?2)`;
+}
+/** Attempts of the terminal deliveries in (?1, ?2] created before ?3. */
+export const PRUNE_LEGACY_DELIVERY_ATTEMPTS_SQL = `DELETE FROM delivery_attempts WHERE delivery_id IN (
+  SELECT id FROM deliveries NOT INDEXED WHERE rowid > ?1 AND rowid <= ?2 AND created_at < ?3 AND status IN (${TERMINAL_DELIVERY}))`;
+/**
+ * Terminal deliveries in (?1, ?2] created before ?3. Open deliveries always
+ * stay. NOT INDEXED keeps the planner on the rowid range: the status index
+ * would visit every failed delivery in the table.
+ */
+export const PRUNE_LEGACY_DELIVERIES_SQL = `DELETE FROM deliveries NOT INDEXED
+  WHERE rowid > ?1 AND rowid <= ?2 AND created_at < ?3 AND status IN (${TERMINAL_DELIVERY})`;
+/**
+ * Terminal invocations in (?1, ?2] created before ?3. An invocation stays
+ * while any of its flights, deliveries or dispatch jobs is still open, while
+ * its work record is open or unknown, and while a history anchor names it.
+ */
+export const PRUNE_LEGACY_INVOCATIONS_SQL = `DELETE FROM invocations
+  WHERE rowid > ?1 AND rowid <= ?2 AND created_at < ?3 AND state IN (${TERMINAL_FLIGHT})
+    AND NOT EXISTS (SELECT 1 FROM flights AS f WHERE f.invocation_id = invocations.id AND f.state NOT IN (${TERMINAL_FLIGHT}))
+    AND NOT EXISTS (SELECT 1 FROM deliveries AS d WHERE d.invocation_id = invocations.id AND d.status NOT IN (${TERMINAL_DELIVERY}))
+    AND NOT EXISTS (SELECT 1 FROM invocation_dispatch_jobs AS j WHERE j.invocation_id = invocations.id
+      AND j.status NOT IN ('completed', 'failed', 'cancelled', 'abandoned'))
+    AND NOT EXISTS (SELECT 1 FROM broker_history_anchors AS h WHERE h.kind = 'invocation' AND h.id = invocations.id)
+    AND (collaboration_record_id IS NULL OR EXISTS (SELECT 1 FROM collaboration_records AS c
+      WHERE c.id = invocations.collaboration_record_id AND c.state IN ('done', 'cancelled')))`;
+/** Runtime session aliases in (?1, ?2] that expired at or before ?3. */
+export const PRUNE_EXPIRED_SESSION_ALIASES_SQL = `DELETE FROM runtime_session_aliases
+  WHERE rowid > ?1 AND rowid <= ?2 AND expires_at IS NOT NULL AND expires_at <= ?3`;
+/** Runtime sessions in (?1, ?2] that expired at or before ?3 and have no alias left. */
+export const PRUNE_EXPIRED_RUNTIME_SESSIONS_SQL = `DELETE FROM runtime_sessions
+  WHERE rowid > ?1 AND rowid <= ?2 AND expires_at IS NOT NULL AND expires_at <= ?3
+    AND NOT EXISTS (SELECT 1 FROM runtime_session_aliases AS a WHERE a.session_id = runtime_sessions.id)`;
+/** Most rowids one legacy retention step reads. */
+export const LEGACY_RETENTION_MAX_BATCH = 2_000;
+/** After a table's walk reaches its end, the next walk waits this long. */
+export const LEGACY_RETENTION_CYCLE_MS = 60 * 60_000;
+export type LegacyRetentionStep = {
+  table: LegacyRetentionTable;
+  /** Rows read in this step; the caller's slice budget. */
+  examined: number;
+  deleted: number;
+  /** True when the walk reached the end of the table. */
+  cycleComplete: boolean;
+};
+
+export type LegacyRetentionStepOptions = {
+  table: LegacyRetentionTable;
+  /** Deliveries and invocations created before this are aged. */
+  cutoff: number;
+  /** Sessions and aliases expire by their own `expires_at`, compared with this. */
+  now?: number;
+  maxRows?: number;
+};
+export type LegacyRetentionCursors = Map<LegacyRetentionTable, { after: number; restartAt: number }>;
+
+/**
+ * One bounded step of legacy aux retention for `table`. It reads at most
+ * `maxRows` rowids from the table's resume cursor and deletes the eligible
+ * rows among them, in one transaction of a page read and at most two
+ * deletes. When a walk reaches the end of the table, the next one starts
+ * after LEGACY_RETENTION_CYCLE_MS.
+ */
+export function runLegacyRetentionStep(
+  db: ControlPlaneSqliteDatabase,
+  cursors: LegacyRetentionCursors,
+  options: LegacyRetentionStepOptions,
+): LegacyRetentionStep {
+  const { table } = options;
+  const now = options.now ?? currentTimestampMs();
+  const idle: LegacyRetentionStep = { table, examined: 0, deleted: 0, cycleComplete: true };
+  if (!Number.isFinite(options.cutoff) || options.cutoff <= 0) return idle;
+  const cursor = cursors.get(table) ?? { after: 0, restartAt: 0 };
+  if (cursor.after === 0 && now < cursor.restartAt) return idle;
+  const maxRows = Math.max(1, Math.min(LEGACY_RETENTION_MAX_BATCH, Math.floor(options.maxRows ?? 500)));
+  const statements = {
+    deliveries: [PRUNE_LEGACY_DELIVERY_ATTEMPTS_SQL, PRUNE_LEGACY_DELIVERIES_SQL],
+    invocations: [PRUNE_LEGACY_INVOCATIONS_SQL],
+    runtime_session_aliases: [PRUNE_EXPIRED_SESSION_ALIASES_SQL],
+    runtime_sessions: [PRUNE_EXPIRED_RUNTIME_SESSIONS_SQL],
+  }[table];
+  const age = table === "deliveries" || table === "invocations" ? options.cutoff : now;
+  return (db as SQLiteTransactionalDatabase).transaction((): LegacyRetentionStep => {
+    // all(), not get(): the aggregate is one row either way.
+    const [page] = db.query<{ last: number | null; n: number }>(legacyRetentionPageSql(table)).all(cursor.after, maxRows);
+    const examined = page?.n ?? 0;
+    let deleted = 0;
+    if (examined > 0 && page?.last != null) {
+      for (const sql of statements) {
+        const result = db.query(sql).run(cursor.after, page.last, age) as { changes?: number };
+        // The last statement deletes the table's own rows; earlier ones clear their children.
+        if (sql === statements.at(-1)) deleted = Number(result.changes ?? 0);
+      }
+    }
+    const cycleComplete = examined < maxRows || page?.last == null;
+    cursors.set(table, cycleComplete
+      ? { after: 0, restartAt: now + LEGACY_RETENTION_CYCLE_MS }
+      : { after: page!.last!, restartAt: 0 });
+    return { table, examined, deleted, cycleComplete };
+  })();
+}
+
 /** Thread snapshots read one conversation through its indexes, never whole tables. */
 export const THREAD_SNAPSHOT_MESSAGES_SQL = `SELECT * FROM messages
   WHERE conversation_id = ?1 ORDER BY created_at ASC, rowid ASC`;
@@ -1678,6 +1800,7 @@ export class SQLiteControlPlaneStore {
   private lastQuotaHistoryPruneAt = 0;
   private threadRetentionCursor: ThreadRetentionCursor | null = null;
   private dispatchJobRetentionCursor: { updatedAt: number; id: string } | null = null;
+  private readonly legacyRetentionCursors: LegacyRetentionCursors = new Map();
 
   private workReader?: SpineReaderPool;
 
@@ -6683,6 +6806,11 @@ export class SQLiteControlPlaneStore {
       }
       return deleted;
     })();
+  }
+
+  /** One bounded step of legacy aux retention; see `runLegacyRetentionStep`. */
+  pruneLegacyRetentionStep(options: LegacyRetentionStepOptions): LegacyRetentionStep {
+    return runLegacyRetentionStep(this.db, this.legacyRetentionCursors, options);
   }
 
   /** Prune aged `activity_items` rows beyond the rolling retention horizon. */

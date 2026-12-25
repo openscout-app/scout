@@ -4,6 +4,7 @@ import {
   isoWeekKey,
   resolveArchiveDays,
   resolveRetentionDays,
+  resolveSpineLogRetentionDays,
   retentionCutoff,
   startOfLocalDay,
 } from "./retention-clock.ts";
@@ -91,5 +92,12 @@ describe("resolveRetentionDays / resolveArchiveDays", () => {
     expect(resolveRetentionDays({ OPENSCOUT_RETENTION_DAYS: "-3" })).toBe(7);
     expect(resolveRetentionDays({ OPENSCOUT_RETENTION_DAYS: "bogus" })).toBe(7);
     expect(resolveRetentionDays({ OPENSCOUT_RETENTION_DAYS: "  " })).toBe(7);
+  });
+
+  test("Spine log retention follows the retention window unless set on its own", () => {
+    expect(resolveSpineLogRetentionDays({})).toBe(7);
+    expect(resolveSpineLogRetentionDays({ OPENSCOUT_RETENTION_DAYS: "3" })).toBe(3);
+    expect(resolveSpineLogRetentionDays({ OPENSCOUT_RETENTION_DAYS: "3", OPENSCOUT_SPINE_LOG_RETENTION_DAYS: "30" })).toBe(30);
+    expect(resolveSpineLogRetentionDays({ OPENSCOUT_SPINE_LOG_RETENTION_DAYS: "0" })).toBe(0);
   });
 });

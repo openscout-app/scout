@@ -51,6 +51,27 @@ export const SPINE_LAST_INSERT_ROWID_SQL = "SELECT last_insert_rowid() AS seq";
 export const SPINE_COMPACT_LOG_COUNT_SQL = "SELECT COUNT(*) AS count FROM log WHERE seq < ?1";
 export const SPINE_COMPACT_LOG_DELETE_SQL = "DELETE FROM log WHERE seq < ?1";
 export const SPINE_UPDATE_MIN_RETAINED_SEQ_SQL = "UPDATE store_meta SET min_retained_seq = ?1 WHERE singleton = 1";
+/** Collections whose record row carries `id` and `rev`, so a live record is its own rev source. */
+export const SPINE_LOG_RETENTION_REV_COLLECTIONS = [
+  "node", "actor", "endpoint", "conversation", "message", "invocation", "flight", "delivery",
+] as const;
+/** The next retention page: seq and ts of up to ?2 log rows after ?1, oldest first. */
+export const SPINE_LOG_RETENTION_PAGE_SQL = "SELECT seq, ts FROM log WHERE seq > ?1 ORDER BY seq ASC LIMIT ?2";
+/**
+ * Deletes the log rows in (?1, ?2] that no reader needs once the cursor moves
+ * past them: a row another row of the same record supersedes, or a put whose
+ * live record row already holds its rev. The newest row of a deleted record
+ * stays, because the writer reads a missing record's next rev from it.
+ */
+export const SPINE_LOG_RETENTION_DELETE_SQL = `DELETE FROM log WHERE seq > ?1 AND seq <= ?2 AND (
+  EXISTS (SELECT 1 FROM log AS n WHERE n.coll = log.coll AND n.id = log.id AND n.seq > log.seq)
+  OR (log.op = 'put' AND (${SPINE_LOG_RETENTION_REV_COLLECTIONS
+    .map((coll) => `(log.coll = '${coll}' AND EXISTS (SELECT 1 FROM ${coll} AS r WHERE r.id = log.id AND r.rev >= log.rev))`)
+    .join("\n    OR ")}))
+)`;
+/** Most log rows one retention slice examines. */
+export const SPINE_LOG_RETENTION_MAX_BATCH = 2000;
+export const SPINE_LOG_RETENTION_DEFAULT_BATCH = 250;
 export const SPINE_INSERT_LOG_CMD_SQL = "INSERT INTO log (ts, coll, id, rev, op, idem) VALUES (?1, ?2, ?3, ?4, ?5, ?6)";
 export const SPINE_INSERT_LOG_GC_SQL = "INSERT INTO log (ts, coll, id, rev, op, idem) VALUES (?1, 'endpoint', ?2, ?3, 'del', NULL)";
 export const SPINE_INSERT_RECEIPT_SQL =
@@ -185,6 +206,8 @@ export function buildSpineWriterAuditQueries(): SpineAuditQueryEntry[] {
     { name: "writer.compact_log_count", sql: SPINE_COMPACT_LOG_COUNT_SQL, params: [10] },
     { name: "writer.compact_log_delete", sql: SPINE_COMPACT_LOG_DELETE_SQL, params: [10] },
     { name: "writer.update_min_retained_seq", sql: SPINE_UPDATE_MIN_RETAINED_SEQ_SQL, params: [10] },
+    { name: "writer.log_retention_page", sql: SPINE_LOG_RETENTION_PAGE_SQL, params: [0, SPINE_LOG_RETENTION_DEFAULT_BATCH] },
+    { name: "writer.log_retention_delete", sql: SPINE_LOG_RETENTION_DELETE_SQL, params: [0, 250] },
     { name: "writer.journal_sync_read", sql: SPINE_JOURNAL_SYNC_READ_SQL, params: [] },
     { name: "writer.journal_sync_write", sql: SPINE_JOURNAL_SYNC_WRITE_SQL, params: ["{}"] },
     { name: "writer.insert_log_cmd", sql: SPINE_INSERT_LOG_CMD_SQL, params: [100, "node", "n1", 1, "put", '["a","node.put","k"]'] },
@@ -245,6 +268,20 @@ type PrePreparedMessage = {
 export type SpineHeadListener = (seq: number) => void;
 export type SpineEndpointGcResult = { deleted: number; deletedIds: string[]; seq: number | null };
 export type SpineLogCompactResult = { deleted: number; minRetainedSeq: number };
+export type SpineLogRetentionOptions = {
+  /** Log rows written at or after this epoch-ms time are kept. */
+  cutoff: number;
+  /** Most log rows this slice examines (1..SPINE_LOG_RETENTION_MAX_BATCH). */
+  limit?: number;
+};
+export type SpineLogRetentionResult = {
+  /** Log rows the slice looked at; each is behind the new min_retained_seq. */
+  examined: number;
+  deleted: number;
+  minRetainedSeq: number;
+  /** True when the slice stopped at its row limit, so older rows may remain. */
+  hasMore: boolean;
+};
 export type SpineReceiptPruneOptions = {
   /** Wall-clock time to measure age from. Defaults to Date.now(). */
   now?: number;
@@ -1122,6 +1159,40 @@ export class SpineWriter {
   }
 
   /**
+   * One bounded step of log retention. It moves `min_retained_seq` forward
+   * over at most `limit` rows older than `cutoff`, and deletes the rows in
+   * that range that no reader needs (see SPINE_LOG_RETENTION_DELETE_SQL). A
+   * change cursor behind the new minimum gets 410 `cursor_compacted` and
+   * re-pages from a snapshot, as with `compactLog`. The head row always stays.
+   * `min_retained_seq` is the resume cursor, so kept rows are passed once.
+   */
+  compactLogRetention(options: SpineLogRetentionOptions): SpineLogRetentionResult {
+    if (this.closed) throw new Error("SpineWriter is closed.");
+    if (!Number.isFinite(options.cutoff) || options.cutoff <= 0) {
+      throw new SpineError(400, "invalid_command", "cutoff must be a positive finite epoch-ms time.");
+    }
+    const limit = Math.max(1, Math.min(SPINE_LOG_RETENTION_MAX_BATCH,
+      Math.floor(options.limit ?? SPINE_LOG_RETENTION_DEFAULT_BATCH)));
+    return this.inImmediateTx(() => {
+      const head = readSpineHead(this.db);
+      const rows = this.db.query<{ seq: number; ts: number }>(SPINE_LOG_RETENTION_PAGE_SQL).all(head.minSeq, limit);
+      let upTo = head.minSeq;
+      let examined = 0;
+      for (const row of rows) {
+        // Stop at the first young row, and never pass the head row.
+        if (row.ts >= options.cutoff || row.seq >= head.seq) break;
+        upTo = row.seq;
+        examined += 1;
+      }
+      if (examined === 0) return { examined: 0, deleted: 0, minRetainedSeq: head.minSeq, hasMore: false };
+      this.db.query(SPINE_LOG_RETENTION_DELETE_SQL).run(head.minSeq, upTo);
+      const deleted = this.db.query<{ n: number }>(SPINE_CHANGES_SQL).get()?.n ?? 0;
+      this.db.query(SPINE_UPDATE_MIN_RETAINED_SEQ_SQL).run(upTo);
+      return { examined, deleted, minRetainedSeq: upTo, hasMore: examined === limit };
+    });
+  }
+
+  /**
    * Deletes idempotency receipts older than the retention window, in one bounded
    * write transaction. Receipts inside the window are never touched, so a retry of
    * any recent request still replays its original result. Shadow watermarks are
@@ -1148,6 +1219,16 @@ export class SpineWriter {
       return this.db.query<{ n: number }>(SPINE_CHANGES_SQL).get()?.n ?? 0;
     });
     return { deleted, cutoff, hasMore: deleted >= limit };
+  }
+
+  /** Page counts from three pragmas; no table is read. */
+  storageStats(): { pageSize: number; pageCount: number; freelistCount: number } {
+    if (this.closed) return { pageSize: 0, pageCount: 0, freelistCount: 0 };
+    return {
+      pageSize: this.db.query<{ page_size: number }>("PRAGMA page_size").get()?.page_size ?? 0,
+      pageCount: this.db.query<{ page_count: number }>("PRAGMA page_count").get()?.page_count ?? 0,
+      freelistCount: this.db.query<{ freelist_count: number }>("PRAGMA freelist_count").get()?.freelist_count ?? 0,
+    };
   }
 
   /** One non-waiting slice. WAL auto-checkpoint handles the reclaimed pages. */

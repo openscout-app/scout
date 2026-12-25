@@ -167,7 +167,7 @@ import { scoutbotIsolationMetadata } from "./scoutbot-isolation.js";
 import { createHash, randomUUID } from "node:crypto";
 import { BrokerCommandAdmission, BrokerStorageMonitor } from "./broker-storage-pressure.js";
 import { BrokerHealthResponder, brokerHealthSocketPath } from "./broker-health-responder.js";
-import { BrokerStorageMaintenance, runStorageSlices } from "./broker-storage-maintenance.js";
+import { BrokerStorageMaintenance, StorageRetentionTelemetry, runBudgetedStorageSlices, runStorageSlices } from "./broker-storage-maintenance.js";
 import {
   StateStorageBudgetController,
   describeStateStorageBudgetHealth,
@@ -267,6 +267,7 @@ import {
 import {
   resolveArchiveDays,
   resolveRetentionDays,
+  resolveSpineLogRetentionDays,
   retentionCutoff,
 } from "./retention-clock.js";
 import {
@@ -560,7 +561,8 @@ import {
   createMeshIngressGate,
   resolveMeshGateMode,
 } from "./mesh-ingress-gate.js";
-import { SQLiteControlPlaneStore, spineWorkReferencesActor } from "./sqlite-store.js";
+import { LEGACY_RETENTION_TABLES, SQLiteControlPlaneStore, spineWorkReferencesActor } from "./sqlite-store.js";
+import { SPINE_LOG_RETENTION_DEFAULT_BATCH } from "./spine/writer.js";
 import { loadOpenScoutRuntimeBuildIdentity } from "./build-info.js";
 import {
   describeOpenScoutInstance,
@@ -716,6 +718,7 @@ const relayAgentIdleTtlMs = Number.parseInt(
 // override — 0 disables the sweep entirely, any positive value is clamped to
 // a one-hour floor.
 const retentionDays = resolveRetentionDays(process.env);
+const spineLogRetentionDays = resolveSpineLogRetentionDays(process.env);
 const archiveDays = resolveArchiveDays(process.env);
 const registryRetentionOverrideMs = (() => {
   const raw = process.env.OPENSCOUT_REGISTRY_RETENTION_MS;
@@ -2567,6 +2570,10 @@ async function sweepRegistryRetention(): Promise<void> {
 // PRAGMA optimize runs on writer open and close; maintenance refreshes it hourly.
 const STATISTICS_REFRESH_INTERVAL_MS = 60 * 60_000;
 let lastStatisticsRefreshAt = Date.now();
+// Retention steps hold the main thread and the write lock; a step slower than
+// this halves its next batch.
+const RETENTION_STEP_BUDGET_MS = 15;
+const storageRetention = new StorageRetentionTelemetry();
 const storageMaintenance = new BrokerStorageMaintenance({
   page: async () => 0,
   // Live commands waiting on durable acceptance go first; each slice defers
@@ -2614,6 +2621,25 @@ const storageMaintenance = new BrokerStorageMaintenance({
         if (threadEventsPruned > 0 || activityItemsPruned > 0 || dispatchJobsPruned > 0) {
           console.log(`[openscout-runtime] pruned aux tables: ${threadEventsPruned} thread_events, ${activityItemsPruned} activity_items, ${dispatchJobsPruned} invocation_dispatch_jobs`);
         }
+        storageRetention.record("thread_events", { examined: threadEventsPruned, deleted: threadEventsPruned });
+        storageRetention.record("activity_items", { examined: activityItemsPruned, deleted: activityItemsPruned });
+        storageRetention.record("invocation_dispatch_jobs", { examined: dispatchJobsPruned, deleted: dispatchJobsPruned });
+        // Legacy aux tables Spine replaced: aged terminal deliveries and
+        // invocations, and expired session aliases and sessions. Open rows stay.
+        const legacyCutoff = retentionCutoff(now, Math.max(retentionDays, 14));
+        const legacyPruned: string[] = [];
+        for (const table of LEGACY_RETENTION_TABLES) {
+          await slice();
+          const run = await runBudgetedStorageSlices({
+            total: 5_000, chunk: 250, budgetMs: RETENTION_STEP_BUDGET_MS, slice,
+            step: (limit) => store.pruneLegacyRetentionStep({ table, cutoff: legacyCutoff, now, maxRows: limit }),
+          });
+          storageRetention.record(table, run);
+          if (run.deleted > 0) legacyPruned.push(`${run.deleted} ${table}`);
+        }
+        if (legacyPruned.length > 0) {
+          console.log(`[openscout-runtime] pruned legacy aux rows: ${legacyPruned.join(", ")}`);
+        }
       } catch (error) {
         if (!signal.aborted) {
           console.warn("[openscout-runtime] aux table pruning skipped:", error);
@@ -2633,6 +2659,22 @@ const storageMaintenance = new BrokerStorageMaintenance({
         });
       } catch (error) {
         if (!signal.aborted) console.warn("[openscout-runtime] peer nonce sweep skipped:", error);
+      }
+    }
+    await slice();
+    if (spineLogRetentionDays > 0) {
+      try {
+        // A change cursor behind the new minimum re-pages from a snapshot.
+        const cutoff = retentionCutoff(Date.now(), spineLogRetentionDays);
+        const run = await runBudgetedStorageSlices({
+          total: 5_000, chunk: SPINE_LOG_RETENTION_DEFAULT_BATCH, budgetMs: RETENTION_STEP_BUDGET_MS, slice,
+          step: (limit) => spineBridge.kernel.writer.compactLogRetention({ cutoff, limit }),
+        });
+        storageRetention.record("spine.log", run);
+        if (run.deleted > 0) console.log(`[openscout-runtime] compacted ${run.deleted} of ${run.examined} aged Spine log rows`);
+      } catch (error) {
+        if (signal.aborted) throw error;
+        console.warn("[openscout-runtime] Spine log retention skipped:", error);
       }
     }
     await slice();
@@ -2664,6 +2706,9 @@ const storageMaintenance = new BrokerStorageMaintenance({
         total: 512, chunk: 64, slice,
         step: () => spineBridge.kernel.writer.reclaimFreePages(),
       });
+      storageRetention.recordDatabase("spine.sqlite", spineBridge.kernel.writer.storageStats());
+      const controlPlaneStats = sharedControlPlaneStore?.storageStatsIfOpen();
+      if (controlPlaneStats) storageRetention.recordDatabase("control-plane.sqlite", controlPlaneStats);
     } catch (error) {
       if (signal.aborted) throw error;
       console.warn("[openscout-runtime] Spine page reclamation skipped:", error);
@@ -5332,7 +5377,7 @@ const brokerService = createBrokerCoreService({
     ...webControl.readChildServiceSnapshots(),
   }),
   readProjectionStatus: () => projection.statusSnapshot(),
-  readMemoryStatus: () => ({ storage: storageMonitor.status(), stateBudget: stateStorageBudget.status(), admission: commandAdmission.status(), requestReceipts: requestReceipts.status(), storageMaintenance: storageMaintenance.status(), spine: readSpineStatusForHealth() }),
+  readMemoryStatus: () => ({ storage: storageMonitor.status(), stateBudget: stateStorageBudget.status(), admission: commandAdmission.status(), requestReceipts: requestReceipts.status(), storageMaintenance: storageMaintenance.status(), storageRetention: storageRetention.status(), spine: readSpineStatusForHealth() }),
   readStartupStatus: () => startupTrafficGate.snapshot(),
   readStorageStatus: () => {
     const spine = readSpineStatusForHealth();

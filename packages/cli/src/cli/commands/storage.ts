@@ -8,10 +8,12 @@ import {
 import {
   compactControlPlaneSqlite,
   formatStorageBytes,
+  measureSqliteTableSizes,
   measureStateStorageBudget,
   pruneStateStorageBudget,
   resolveStateStorageBudgetConfig,
   type ControlPlaneCompactReport,
+  type SqliteTableSizeReport,
   type StateStorageBudgetStatus,
   type StateStoragePruneReport,
 } from "@openscout/runtime/storage";
@@ -27,7 +29,7 @@ export type RunStorageCommandDeps = {
 const HELP_FLAGS = new Set(["help", "--help", "-h"]);
 
 const USAGE = [
-  "Usage: scout storage [status|prune|compact] [--dry-run] [--json]",
+  "Usage: scout storage [status|prune|compact|tables] [--dry-run] [--json]",
   "",
   "Inspect, pull back, or compact Scout's bounded operational state footprint",
   "(control-plane live files, history partitions, background harness runtimes,",
@@ -38,6 +40,7 @@ const USAGE = [
   "  status            Show current state footprint vs. configured caps (default)",
   "  prune             Rotate idle files and prune over-budget cold/ephemeral state",
   "  compact           Upgrade Spine and control-plane SQLite to incremental vacuum",
+  "  tables            Show the largest tables and indexes in Spine and control-plane SQLite",
   "",
   "Flags:",
   "  --dry-run         Preview prune or compact without modifying files",
@@ -118,6 +121,32 @@ function renderPruneLines(report: StateStoragePruneReport): string[] {
   if (report.reclaimedBytes === 0) {
     lines.push("No eligible storage to reclaim.");
   }
+  return lines;
+}
+
+/** Read-only: each file's largest tables (indexes included) and largest b-trees. */
+export const STORAGE_TABLE_FILES = ["spine.sqlite", "control-plane.sqlite"] as const;
+
+function renderTableLines(reports: SqliteTableSizeReport[]): string[] {
+  const lines: string[] = [];
+  for (const report of reports) {
+    if (lines.length > 0) lines.push("");
+    if (!report.exists) {
+      lines.push(`${report.path}: not found`);
+      continue;
+    }
+    if (report.error) {
+      lines.push(`${report.path}: unreadable (${report.error})`);
+      continue;
+    }
+    lines.push(`${report.path}: ${formatStorageBytes(report.totalBytes)} (free pages ${formatStorageBytes(report.freelistBytes)})`);
+    lines.push("TABLE                                     TOTAL    INDEXES");
+    for (const table of report.tables) {
+      lines.push(`${table.table.padEnd(38)} ${formatStorageBytes(table.bytes).padStart(9)} ${formatStorageBytes(table.indexBytes).padStart(10)}`);
+    }
+  }
+  lines.push("");
+  lines.push("Measured read-only with dbstat. Retention in the runtime prunes aged terminal rows.");
   return lines;
 }
 
@@ -222,7 +251,7 @@ export async function runStorageCommand(
     return;
   }
 
-  let subcommand: "status" | "prune" | "compact" = "status";
+  let subcommand: "status" | "prune" | "compact" | "tables" = "status";
   let dryRun = false;
   let explicitSubcommand = false;
 
@@ -236,7 +265,7 @@ export async function runStorageCommand(
       subcommand = "prune";
       continue;
     }
-    if (!explicitSubcommand && (arg === "status" || arg === "prune" || arg === "compact")) {
+    if (!explicitSubcommand && (arg === "status" || arg === "prune" || arg === "compact" || arg === "tables")) {
       subcommand = arg;
       explicitSubcommand = true;
       continue;
@@ -244,7 +273,7 @@ export async function runStorageCommand(
     throw new ScoutCliError(`Unknown argument for \`scout storage\`: ${arg}\n\n${USAGE}`);
   }
 
-  if (subcommand === "status" && dryRun) {
+  if ((subcommand === "status" || subcommand === "tables") && dryRun) {
     throw new ScoutCliError("`--dry-run` is only supported with `scout storage prune` or `scout storage compact`.");
   }
 
@@ -254,6 +283,12 @@ export async function runStorageCommand(
   if (subcommand === "status") {
     const status = await measureStateStorageBudget(paths, { config });
     context.output.writeValue(status, (value) => renderStatusLines(value).join("\n"));
+    return;
+  }
+
+  if (subcommand === "tables") {
+    const reports = STORAGE_TABLE_FILES.map((file) => measureSqliteTableSizes(join(paths.controlHome, file), { limit: 15 }));
+    context.output.writeValue({ databases: reports }, (value) => renderTableLines(value.databases).join("\n"));
     return;
   }
 

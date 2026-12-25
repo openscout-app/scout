@@ -69,6 +69,12 @@ export class LazyControlPlaneStore<TStore extends SharedStoreSurface = SQLiteCon
     return this.current;
   }
 
+  /** Page counts of the open store, or null when it is closed. Never opens it. */
+  storageStatsIfOpen(): ReturnType<SQLiteControlPlaneStore["storageStats"]> | null {
+    if (this.permanentlyClosed || !this.current || this.current.isClosed || !this.current.storageStats) return null;
+    return this.current.storageStats();
+  }
+
   reclaimFreelistIfOpen(options?: { maxPages?: number; checkpointWal?: boolean }): ReturnType<SQLiteControlPlaneStore["reclaimFreelist"]> | null {
     if (this.permanentlyClosed || !this.current || this.current.isClosed || !this.current.reclaimFreelist) {
       return null;
