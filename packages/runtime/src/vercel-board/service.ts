@@ -127,7 +127,8 @@ interface LiveConnection {
   /** A 429 holds reads and reconcile until then. Renewals go first and ignore it. */
   readsBlockedUntil: number;
   abort: AbortController;
-  timers: ReturnType<typeof setTimeout>[];
+  /** Pending timers only: each one leaves the set when it fires, so a long-lived connection holds a few, not one per pass. */
+  timers: Set<ReturnType<typeof setTimeout>>;
   /** Claims ready tasks by each channel's policy. One pass at a time. */
   dispatcher: VercelBoardDispatcher;
   lead: VercelBoardLead;
@@ -257,7 +258,7 @@ export class BrokerVercelBoardService {
         agents: this.presenceAgents(config.id, store),
       })), config);
     const live: LiveConnection = {
-      config, credential, transport, worker, store, mirror, phases: new Map(), state: "connecting", readsBlockedUntil: 0, abort: new AbortController(), timers: [],
+      config, credential, transport, worker, store, mirror, phases: new Map(), state: "connecting", readsBlockedUntil: 0, abort: new AbortController(), timers: new Set(),
       preferences: new BoardPreferences(config, transport, this.options.nodeId, this.now, this.options.warn),
       follower: undefined as never, custody: undefined as never, dispatcher: undefined as never, lead: undefined as never, roomRouter: undefined as never,
       outbox: new VercelBoardOutbox({ connection: config, transport, store }),
@@ -346,19 +347,23 @@ export class BrokerVercelBoardService {
     live.roomRouter.stop();
     live.worker?.stop();
     for (const timer of live.timers) clearTimeout(timer);
-    live.timers = [];
+    live.timers.clear();
     if (live.grant) this.lock.release(live.config.id, live.config.principal, live.grant);
     live.grant = undefined;
     live.state = state;
   }
 
   private every(live: LiveConnection, ms: number, work: () => Promise<void>): void {
+    const schedule = (delay: number) => {
+      const timer = setTimeout(() => { live.timers.delete(timer); void loop(); }, delay);
+      live.timers.add(timer);
+    };
     const loop = async () => {
       if (live.abort.signal.aborted) return;
       try { await work(); } catch (error) { this.classify(live, error); }
-      if (!live.abort.signal.aborted) live.timers.push(setTimeout(loop, ms));
+      if (!live.abort.signal.aborted) schedule(ms);
     };
-    live.timers.push(setTimeout(loop, 0));
+    schedule(0);
   }
 
   private run(live: LiveConnection): void {
@@ -458,9 +463,16 @@ export class BrokerVercelBoardService {
 
   private sleep(live: LiveConnection, ms: number): Promise<void> {
     return new Promise(resolve => {
-      const timer = setTimeout(resolve, ms);
-      live.timers.push(timer);
-      live.abort.signal.addEventListener("abort", () => { clearTimeout(timer); resolve(); }, { once: true });
+      const signal = live.abort.signal;
+      const settle = () => {
+        clearTimeout(timer);
+        live.timers.delete(timer);
+        signal.removeEventListener("abort", settle);
+        resolve();
+      };
+      const timer = setTimeout(settle, ms);
+      live.timers.add(timer);
+      signal.addEventListener("abort", settle, { once: true });
     });
   }
 
