@@ -1734,7 +1734,10 @@ export async function readScoutChatSummaries(
     if (page?.schema !== "scout.chat-summary/v1" || !Array.isArray(page.items)) throw new Error("Invalid chat summary page");
     return page;
   } catch (error) {
-    if (error instanceof ScoutBrokerHttpError && error.status >= 400 && error.status < 500) return null;
+    // Only the missing route or an unrecognized view indicates an older
+    // runtime. Never retry a denied, overloaded or failed read as a full one.
+    if (error instanceof ScoutBrokerHttpError &&
+        (error.status === 404 || (error.status === 400 && error.code === "invalid_filter"))) return null;
     throw error;
   }
 }

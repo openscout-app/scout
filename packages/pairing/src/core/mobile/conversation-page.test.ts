@@ -182,10 +182,12 @@ test("later reads follow new, edited and hidden messages, room changes and the r
 
 test("an empty host is an empty list, and a failing runtime is an error with no second read", async () => {
   expect(await getScoutMobileConversations()).toEqual([]);
-  host.state.failure = 503;
-  host.requests.length = 0;
-  for (const filters of [undefined, { kind: "other" }]) {
-    await expect(getScoutMobileConversations(filters)).rejects.toThrow("Conversations are unavailable");
+  for (const status of [400, 401, 403, 408, 413, 429, 503]) {
+    host.state.failure = status;
+    host.requests.length = 0;
+    for (const filters of [undefined, { kind: "other" }]) {
+      await expect(getScoutMobileConversations(filters)).rejects.toThrow("Conversations are unavailable");
+    }
+    expect({ status, paths: host.requests }).toEqual({ status, paths: ["/v1/coordination/chats", "/v1/coordination/chats"] });
   }
-  expect(host.requests).toEqual(["/v1/coordination/chats", "/v1/coordination/chats"]);
 });

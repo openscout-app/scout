@@ -628,14 +628,14 @@ function agentDisplayName(snapshot: ScoutBrokerSnapshot, agentId: string): strin
     ?? agentId;
 }
 
-function rawConversationTitle(conversation: ScoutBrokerConversationRecord): string | null {
+function rawConversationTitle(conversation: Pick<ScoutBrokerConversationRecord, "title">): string | null {
   const title = typeof conversation.title === "string" ? conversation.title.trim() : "";
   return title.length > 0 ? title : null;
 }
 
 function mobileConversationTitle(
   snapshot: ScoutBrokerSnapshot,
-  conversation: ScoutBrokerConversationRecord,
+  conversation: Pick<ScoutBrokerConversationRecord, "kind" | "title" | "id">,
   directAgentId: string | null = null,
 ): string {
   if (conversation.kind === "direct" && directAgentId) {
@@ -1842,7 +1842,7 @@ function commsConversationRow(
   return {
     id: conv.id,
     kind: commsMobileKind(conv.kind),
-    title: mobileConversationTitle(snapshot, conv as ScoutBrokerConversationRecord, directAgentId),
+    title: mobileConversationTitle(snapshot, conv, directAgentId),
     participants: conv.participantIds
       .filter((p) => !selfIds.has(p))
       .map((p) => commsActorLabel(snapshot, p, selfIds)),

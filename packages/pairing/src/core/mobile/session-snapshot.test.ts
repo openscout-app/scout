@@ -40,6 +40,7 @@ import { SQLiteControlPlaneStore } from "../../../../runtime/src/sqlite-store.ts
 
 let broker: ReturnType<typeof Bun.serve> | undefined;
 let snapshotRequests = 0;
+const originalPublicUrl = process.env.OPENSCOUT_BROKER_URL;
 const originalBrokerUrl = process.env.OPENSCOUT_BROKER_INTERNAL_URL;
 const originalSocketPath = process.env.OPENSCOUT_BROKER_SOCKET_PATH;
 let fixtureRoot = "";
@@ -57,6 +58,8 @@ afterEach(() => {
     broker.stop(true);
     broker = undefined;
   }
+  if (originalPublicUrl === undefined) delete process.env.OPENSCOUT_BROKER_URL;
+  else process.env.OPENSCOUT_BROKER_URL = originalPublicUrl;
   if (originalBrokerUrl === undefined) delete process.env.OPENSCOUT_BROKER_INTERNAL_URL;
   else process.env.OPENSCOUT_BROKER_INTERNAL_URL = originalBrokerUrl;
   if (originalSocketPath === undefined) delete process.env.OPENSCOUT_BROKER_SOCKET_PATH;
@@ -438,5 +441,5 @@ function installBrokerSnapshot(snapshot: unknown) {
         ?? new Response("unexpected broker route", { status: 404 });
     },
   });
-  process.env.OPENSCOUT_BROKER_INTERNAL_URL = broker.url.origin;
+  process.env.OPENSCOUT_BROKER_URL = process.env.OPENSCOUT_BROKER_INTERNAL_URL = broker.url.origin;
 }
