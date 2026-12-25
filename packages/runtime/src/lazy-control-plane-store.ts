@@ -34,6 +34,7 @@ type SharedStoreSurface = Pick<
   SQLiteControlPlaneStore,
   | "reclaimFreelist"
   | "storageStats"
+  | "setWalAutoCheckpoint"
   | "hasAgentReference"
   | "hasActorReference"
   | "referencedAgentIds"
@@ -73,6 +74,12 @@ export class LazyControlPlaneStore<TStore extends SharedStoreSurface = SQLiteCon
   storageStatsIfOpen(): ReturnType<SQLiteControlPlaneStore["storageStats"]> | null {
     if (this.permanentlyClosed || !this.current || this.current.isClosed || !this.current.storageStats) return null;
     return this.current.storageStats();
+  }
+
+  /** Applies to the open store only; a store opened later starts at SQLite's default. */
+  setWalAutoCheckpointIfOpen(pages: number): void {
+    if (this.permanentlyClosed || !this.current || this.current.isClosed) return;
+    this.current.setWalAutoCheckpoint?.(pages);
   }
 
   reclaimFreelistIfOpen(options?: { maxPages?: number; checkpointWal?: boolean }): ReturnType<SQLiteControlPlaneStore["reclaimFreelist"]> | null {

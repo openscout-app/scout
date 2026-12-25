@@ -97,6 +97,7 @@ import { SessionAttributionStore } from "./attribution/index.js";
 import { createNormalizedSessionRead, createSessionRawSliceRead } from "./broker-session-normalized-read.js";
 import { createBrokerBriefRead, queryExactOwnedFlights } from "./broker-brief-read.js";
 import { searchBrokerAgents } from "./broker-agent-search.js";
+import { createAgentRepoSlugResolver } from "./agent-repo-slugs.js";
 import { createBrokerRoleStageRoutes } from "./broker-role-stage-routes.js";
 import { readObservedSessions, type ObservedSessionReadDeps } from "./broker-observed-sessions-read.js";
 import { productionHandoffReadiness } from "./supervision-handoff/contracts.js";
@@ -1120,18 +1121,6 @@ export function createBrokerHttpRouter(
     flightForInvocation: (invocationId) => runtime.flightForInvocation(invocationId),
     readSessionRadar,
   });
-  const resolveAgentRepoSlug = (snap: RuntimeSnapshot, agentId: string | null | undefined): string | null => {
-    if (!agentId) return null;
-    for (const ep of Object.values(snap.endpoints ?? {})) {
-      if (ep.agentId !== agentId) continue;
-      const root = ep.projectRoot || ep.cwd;
-      if (typeof root === "string" && root.trim()) return basename(root.trim());
-    }
-    const agent = snap.agents?.[agentId];
-    if (agent?.workspaceQualifier?.trim()) return agent.workspaceQualifier.trim();
-    return null;
-  };
-
   const roleStageRoutes = createBrokerRoleStageRoutes({
     resolveContextDirs: () => {
       const snap = runtime.peek ? runtime.peek() : (runtime.snapshot() as RuntimeSnapshot);
@@ -1150,6 +1139,7 @@ export function createBrokerHttpRouter(
       const snap = (runtime.peek ? runtime.peek() : runtime.snapshot()) as RuntimeSnapshot;
       const records = Object.values(snap.collaborationRecords ?? {});
       const out: import("./scope-facets.js").RawWorkItemForFacets[] = [];
+      const resolveAgentRepoSlug = createAgentRepoSlugResolver(snap);
       for (const record of records) {
         if (record.kind !== "work_item") continue;
         const meta = (record.metadata ?? {}) as Record<string, unknown>;
@@ -1162,7 +1152,7 @@ export function createBrokerHttpRouter(
         const repoSlug =
           (projectRoot ? basename(projectRoot) : null) ??
           (typeof ext?.source?.projectId === "string" && ext.source.projectId.trim() ? ext.source.projectId.trim() : null) ??
-          resolveAgentRepoSlug(snap, record.ownerId ?? record.requestedById ?? null);
+          resolveAgentRepoSlug(record.ownerId ?? record.requestedById ?? null);
         const waitingOn = record.waitingOn
           ? record.waitingOn.label || record.waitingOn.kind || null
           : null;
@@ -1202,6 +1192,7 @@ export function createBrokerHttpRouter(
       const snap = (runtime.peek ? runtime.peek() : runtime.snapshot()) as RuntimeSnapshot;
       const flights = Object.values(snap.flights ?? {});
       const out: import("./scope-facets.js").RawFlightForFacets[] = [];
+      const resolveAgentRepoSlug = createAgentRepoSlugResolver(snap);
       for (const flight of flights) {
         const meta = (flight.metadata ?? {}) as Record<string, unknown>;
         const projectRoot = typeof meta.projectRoot === "string" && meta.projectRoot.trim()
@@ -1211,7 +1202,7 @@ export function createBrokerHttpRouter(
             : null;
         const repoSlug =
           (projectRoot ? basename(projectRoot) : null) ??
-          resolveAgentRepoSlug(snap, flight.targetAgentId);
+          resolveAgentRepoSlug(flight.targetAgentId);
         const waitingOn = flight.waitingOn?.summary ?? null;
         const updatedAt = flight.completedAt ?? flight.startedAt ?? 0;
         out.push({
@@ -1235,7 +1226,7 @@ export function createBrokerHttpRouter(
       return out;
     },
     readConversations: async () => {
-      const snap = runtime.snapshot() as RuntimeSnapshot;
+      const snap = (runtime.peek ? runtime.peek() : runtime.snapshot()) as RuntimeSnapshot;
       const conversations = Object.values(snap.conversations ?? {});
       const allMessages = Object.values(snap.messages ?? {});
       const byConversation = new Map<string, typeof allMessages>();
@@ -1246,6 +1237,7 @@ export function createBrokerHttpRouter(
       }
 
       const out: import("./scope-facets.js").RawConversationForFacets[] = [];
+      const resolveAgentRepoSlug = createAgentRepoSlugResolver(snap);
       const seenIds = new Set<string>();
       for (const conv of conversations) {
         const msgs = (byConversation.get(conv.id) ?? []).sort((a, b) => a.createdAt - b.createdAt);
@@ -1266,7 +1258,7 @@ export function createBrokerHttpRouter(
         const firstAgentParticipant = conv.participantIds.find((pid) => Boolean(snap.agents?.[pid]));
         const repoSlug =
           (projectRoot ? basename(projectRoot) : null) ??
-          resolveAgentRepoSlug(snap, firstAgentParticipant ?? last?.actorId ?? null);
+          resolveAgentRepoSlug(firstAgentParticipant ?? last?.actorId ?? null);
 
         seenIds.add(conv.id);
         out.push({

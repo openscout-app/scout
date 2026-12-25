@@ -229,6 +229,7 @@ mkdirSync(runtimeOutputDirectory, { recursive: true });
 for (const [label, source, output] of [
   ["read-only query sandbox", "task-callback-sandbox-worker-entry.ts", "task-callback-sandbox-worker-entry.js"],
   ["health responder worker", "broker-health-responder-worker-entry.ts", "broker-health-responder-worker-entry.js"],
+  ["WAL checkpointer worker", "sqlite-wal-checkpointer-worker-entry.ts", "sqlite-wal-checkpointer-worker-entry.js"],
 ]) {
   const workerEntry = resolve(repoRoot, "packages", "runtime", "src", source);
   const workerOut = resolve(runtimeOutputDirectory, output);

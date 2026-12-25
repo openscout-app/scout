@@ -156,38 +156,79 @@ export type StorageRetentionRun = StorageRetentionStepResult & {
 };
 
 /**
+ * The row limit one retention target opens its next run with. Pages go cold
+ * between maintenance turns, so the first step of a run costs the most per
+ * row and nothing in that run has measured it yet. Each run therefore opens
+ * small and grows while steps stay cheap; an opening step over budget makes
+ * the next run open smaller still. Keep one per target for the process
+ * lifetime.
+ */
+export class StorageChunkPace {
+  private opening: number;
+  private readonly smallest: number;
+  private readonly largest: number;
+
+  constructor(options: { opening?: number; smallest?: number } = {}) {
+    this.largest = Math.max(1, Math.floor(options.opening ?? 10));
+    this.smallest = Math.min(this.largest, Math.max(1, Math.floor(options.smallest ?? 2)));
+    this.opening = this.largest;
+  }
+
+  get openingChunk(): number { return this.opening; }
+
+  /** Reports the opening step of a run; later steps do not move the opening. */
+  opened(elapsedMs: number, budgetMs: number): void {
+    this.opening = elapsedMs > budgetMs
+      ? Math.max(this.smallest, Math.floor(this.opening / 2))
+      : Math.min(this.largest, this.opening * 2);
+  }
+}
+
+/**
  * Like `runStorageSlices`, for retention steps that report rows examined and
  * rows deleted. `total` caps rows examined. A step slower than `budgetMs`
  * halves the next step's row limit, down to `minChunk`, so a table with
- * heavy rows or indexes still yields to the event loop often.
+ * heavy rows or indexes still yields to the event loop often. With `pace`, the
+ * run opens at the pace's limit and doubles toward `chunk` while steps take
+ * less than half the budget. `maxRunMs` ends the run once its steps have held
+ * the thread that long in total; the next maintenance turn continues.
  */
 export async function runBudgetedStorageSlices(input: {
   total: number;
   chunk: number;
   minChunk?: number;
   budgetMs: number;
+  pace?: StorageChunkPace;
+  maxRunMs?: number;
   step: (limit: number) => StorageRetentionStepResult;
   slice: BrokerStorageMaintenanceSlice;
   now?: () => number;
 }): Promise<StorageRetentionRun> {
   const total = Math.max(0, Math.floor(input.total));
-  const minChunk = Math.max(1, Math.floor(input.minChunk ?? 25));
-  let chunk = Math.max(minChunk, Math.floor(input.chunk));
+  const maxChunk = Math.max(1, Math.floor(input.chunk));
+  const { pace } = input;
+  const minChunk = Math.max(1, Math.floor(input.minChunk ?? (pace ? 1 : 25)));
+  let chunk = Math.max(minChunk, pace ? Math.min(maxChunk, pace.openingChunk) : maxChunk);
   const now = input.now ?? (() => performance.now());
   const run: StorageRetentionRun = { examined: 0, deleted: 0, steps: 0, slowestStepMs: 0, finalChunk: chunk };
+  let heldMs = 0;
   while (run.examined < total) {
     const limit = Math.min(chunk, total - run.examined);
     const startedAt = now();
     const result = input.step(limit);
     const elapsed = now() - startedAt;
+    heldMs += elapsed;
     run.steps += 1;
     run.slowestStepMs = Math.max(run.slowestStepMs, elapsed);
     const examined = Math.max(0, result.examined);
     run.examined += examined;
     run.deleted += Math.max(0, result.deleted);
+    if (run.steps === 1 && examined > 0) pace?.opened(elapsed, input.budgetMs);
     if (elapsed > input.budgetMs) chunk = Math.max(minChunk, Math.floor(chunk / 2));
+    else if (pace && elapsed * 2 < input.budgetMs) chunk = Math.min(maxChunk, chunk * 2);
     run.finalChunk = chunk;
     if (examined < limit) break;
+    if (heldMs >= (input.maxRunMs ?? Infinity)) break;
     if (run.examined < total) await input.slice();
   }
   return run;

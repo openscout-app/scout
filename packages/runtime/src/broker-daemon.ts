@@ -167,7 +167,7 @@ import { scoutbotIsolationMetadata } from "./scoutbot-isolation.js";
 import { createHash, randomUUID } from "node:crypto";
 import { BrokerCommandAdmission, BrokerStorageMonitor } from "./broker-storage-pressure.js";
 import { BrokerHealthResponder, brokerHealthSocketPath } from "./broker-health-responder.js";
-import { BrokerStorageMaintenance, StorageRetentionTelemetry, runBudgetedStorageSlices, runStorageSlices } from "./broker-storage-maintenance.js";
+import { BrokerStorageMaintenance, StorageChunkPace, StorageRetentionTelemetry, runBudgetedStorageSlices, runStorageSlices } from "./broker-storage-maintenance.js";
 import {
   StateStorageBudgetController,
   describeStateStorageBudgetHealth,
@@ -398,6 +398,7 @@ import {
   repoWatchHintsFromBrokerSnapshot,
   repoWatchHintsFromTailDiscovery,
 } from "./repo-watch/index.js";
+import { SqliteWalCheckpointer } from "./sqlite-wal-checkpointer.js";
 import { readTailscaleSelfWebHostsSync } from "./tailscale.js";
 import {
   resolveConfiguredScoutWebHostname,
@@ -2501,7 +2502,10 @@ async function sweepRegistryRetention(): Promise<void> {
     }
   };
 
-  const plan = registryRetentionPlan(runtime.snapshot(), {
+  // The created-at read above and the plan each scan the registry once, so
+  // they take separate turns.
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  const plan = registryRetentionPlan(runtime.peek(), {
     nodeId,
     cutoff,
     staleCutoff,
@@ -2573,7 +2577,25 @@ let lastStatisticsRefreshAt = Date.now();
 // Retention steps hold the main thread and the write lock; a step slower than
 // this halves its next batch.
 const RETENTION_STEP_BUDGET_MS = 15;
+// Most main-thread time one target takes per turn; the next turn continues.
+const RETENTION_RUN_BUDGET_MS = 250;
+const retentionPaces = new Map<string, StorageChunkPace>();
+/** Shared pacing for every budgeted retention target; see StorageChunkPace. */
+function retentionPacing(target: string) {
+  let pace = retentionPaces.get(target);
+  if (!pace) retentionPaces.set(target, pace = new StorageChunkPace());
+  return { pace, budgetMs: RETENTION_STEP_BUDGET_MS, maxRunMs: RETENTION_RUN_BUDGET_MS };
+}
 const storageRetention = new StorageRetentionTelemetry();
+// Request-path commits (nonce claims, Spine writes) never pay for a checkpoint.
+const walCheckpointer = new SqliteWalCheckpointer({
+  paths: [spineDbPath, ...(sharedControlPlaneStore ? [dbPath] : [])],
+  setAutoCheckpoint: (pages) => {
+    spineBridge.kernel.writer.setWalAutoCheckpoint(pages);
+    sharedControlPlaneStore?.setWalAutoCheckpointIfOpen(pages);
+  },
+  log: (message) => console.warn(`[openscout-runtime] ${message}`),
+});
 const storageMaintenance = new BrokerStorageMaintenance({
   page: async () => 0,
   // Live commands waiting on durable acceptance go first; each slice defers
@@ -2631,7 +2653,7 @@ const storageMaintenance = new BrokerStorageMaintenance({
         for (const table of LEGACY_RETENTION_TABLES) {
           await slice();
           const run = await runBudgetedStorageSlices({
-            total: 5_000, chunk: 250, budgetMs: RETENTION_STEP_BUDGET_MS, slice,
+            total: 5_000, chunk: 250, ...retentionPacing(table), slice,
             step: (limit) => store.pruneLegacyRetentionStep({ table, cutoff: legacyCutoff, now, maxRows: limit }),
           });
           storageRetention.record(table, run);
@@ -2653,10 +2675,14 @@ const storageMaintenance = new BrokerStorageMaintenance({
         // the skew window are refused by timestamp before the nonce is checked.
         const store = sharedControlPlaneStore.get();
         const nonceCutoff = Date.now() - PEER_AUTH_MAX_SKEW_MS;
-        await runStorageSlices({
-          total: 20_000, chunk: 1_000, slice,
-          step: (limit) => store.sweepExpiredPeerNonces({ cutoff: nonceCutoff, maxRows: limit }),
+        const run = await runBudgetedStorageSlices({
+          total: 20_000, chunk: 500, ...retentionPacing("peer_nonces"), slice,
+          step: (limit) => {
+            const deleted = store.sweepExpiredPeerNonces({ cutoff: nonceCutoff, maxRows: limit });
+            return { examined: deleted, deleted };
+          },
         });
+        storageRetention.record("peer_nonces", run);
       } catch (error) {
         if (!signal.aborted) console.warn("[openscout-runtime] peer nonce sweep skipped:", error);
       }
@@ -2668,7 +2694,7 @@ const storageMaintenance = new BrokerStorageMaintenance({
         // or work item still holds, stay. Each gets a `del` log row.
         const cutoff = retentionCutoff(Date.now(), Math.max(retentionDays, 14));
         const run = await runBudgetedStorageSlices({
-          total: 5_000, chunk: SPINE_DELIVERY_RETENTION_DEFAULT_BATCH, budgetMs: RETENTION_STEP_BUDGET_MS, slice,
+          total: 5_000, chunk: SPINE_DELIVERY_RETENTION_DEFAULT_BATCH, ...retentionPacing("spine.delivery"), slice,
           step: (limit) => spineBridge.kernel.writer.pruneTerminalDeliveries({ cutoff, limit }),
         });
         storageRetention.record("spine.delivery", run);
@@ -2684,7 +2710,7 @@ const storageMaintenance = new BrokerStorageMaintenance({
         // A change cursor behind the new minimum re-pages from a snapshot.
         const cutoff = retentionCutoff(Date.now(), spineLogRetentionDays);
         const run = await runBudgetedStorageSlices({
-          total: 5_000, chunk: SPINE_LOG_RETENTION_DEFAULT_BATCH, budgetMs: RETENTION_STEP_BUDGET_MS, slice,
+          total: 5_000, chunk: SPINE_LOG_RETENTION_DEFAULT_BATCH, ...retentionPacing("spine.log"), slice,
           step: (limit) => spineBridge.kernel.writer.compactLogRetention({ cutoff, limit }),
         });
         storageRetention.record("spine.log", run);
@@ -2792,7 +2818,7 @@ const relayAgentReaper = new RelayAgentSessionReaper({
     snapshot: () => runtime.peek(), nodeId, now: Date.now(),
     oneOffTtlMs: oneOffWorkerTtlMs, relayTtlMs: namedWorkerTtlMs, owner: idleLocalStdioWorker,
   }),
-  snapshot: () => runtime.snapshot(),
+  snapshot: () => runtime.peek(),
   listTmuxSessions: async () => {
     const [probe, launched] = await Promise.all([
       tmuxSessionsProbe.for({}).fresh({ maxAgeMs: 0 }),
@@ -8495,6 +8521,8 @@ try {
     () => healthResponder.markReady({ nodeId, brokerUrl }),
     (error) => console.warn("[openscout-runtime] health responder did not start; /health stays on the runtime sockets:", error),
   );
+  // Not awaited: until it is ready, commits checkpoint inline as SQLite does by default.
+  void walCheckpointer.start();
   tailscaleListenerGuard.start();
   startupTrafficGate.markListening();
 
@@ -8982,6 +9010,7 @@ async function shutdownBroker(exitCode = 0, detail = "broker shutdown"): Promise
   irohBridgeService?.stop();
   controlStreams.closeAll();
   trpcHandler.broadcastReconnectNotification();
+  await walCheckpointer.stop();
   sharedControlPlaneStore?.close();
   await Promise.all([closeServer(socketServer), closeServer(server)]);
   spineBridge.close();

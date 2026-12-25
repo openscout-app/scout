@@ -1389,6 +1389,11 @@ export class SpineWriter {
     return { deleted, cutoff, hasMore: deleted >= limit };
   }
 
+  /** WAL pages a commit may leave before it checkpoints inline; see SqliteWalCheckpointer. */
+  setWalAutoCheckpoint(pages: number): void {
+    if (!this.closed) this.db.exec(`PRAGMA wal_autocheckpoint = ${Math.max(1, Math.floor(pages))}`);
+  }
+
   /** Page counts from three pragmas; no table is read. */
   storageStats(): { pageSize: number; pageCount: number; freelistCount: number } {
     if (this.closed) return { pageSize: 0, pageCount: 0, freelistCount: 0 };

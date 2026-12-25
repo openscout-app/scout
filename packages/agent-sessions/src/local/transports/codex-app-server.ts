@@ -5,7 +5,7 @@ import { join } from "node:path";
 
 import { registerSharedScoutMcpClient, resolveScoutMcpCodexLaunch, type ProfiledScoutMcp } from "../../codex-launch-config.js";
 import { verifyRestrictedCodexConfig } from "../../codex-capabilities.js";
-import { resolveCodexExecutable } from "../../codex-executable.js";
+import { resolveCodexExecutableAsync } from "../../codex-executable.js";
 import { redactSecrets } from "../../secret-redaction.js";
 import { writeCodexMetadata } from "./codex-metadata-file.js";
 import { CodexWireLog } from "./codex-wire-log.js";
@@ -1423,13 +1423,8 @@ export class CodexAppServerTransport {
       // `codex app-server daemon version` only describes the default control
       // socket, and it is read-only: it never starts or restarts the daemon.
       if (connectionConfig.socketPath === defaultCodexAppServerControlSocketPath()) {
-        const executable = (() => {
-          try {
-            return resolveCodexExecutable();
-          } catch {
-            return null;
-          }
-        })();
+        const executable = await resolveCodexExecutableAsync(process.env, { signal }).catch(() => null);
+        signal.throwIfAborted();
         daemonVersion = executable ? readCodexAppServerDaemonVersion({ executable, env }) : null;
       }
       setPhase("socket_connect");
@@ -1449,7 +1444,7 @@ export class CodexAppServerTransport {
       }
     } else {
       const launchArgs = normalizeCodexAppServerLaunchArgs(this.options.launchArgs);
-      const codexExecutable = resolveCodexExecutable(env);
+      const codexExecutable = await resolveCodexExecutableAsync(env, { signal });
       setPhase("mcp_launch_config");
       const scoutMcp = await resolveScoutMcpCodexLaunch({
         currentDirectory: this.options.cwd,
