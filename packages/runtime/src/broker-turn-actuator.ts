@@ -564,7 +564,7 @@ async function actuateObserved(
         }
       },
     }, { computerAgentCall: deps.computerAgentCall });
-    return delivered.ok ? success(method) : fail(delivered.code, "detail" in delivered ? delivered.detail : undefined);
+    return delivered.ok ? success(method) : fail("reason" in delivered && delivered.reason ? delivered.reason : delivered.code, "detail" in delivered ? delivered.detail : undefined);
   } catch (error) {
     return fail(prompt === undefined ? "interrupt_failed" : "steer_failed", errorText(error));
   }

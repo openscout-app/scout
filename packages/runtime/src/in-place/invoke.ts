@@ -294,7 +294,7 @@ export async function invokeSessionInPlace(
       // A plain terminal is typed key by key, where a newline submits.
       const body = probe.via === "scout-computer" && inPlaceReceipt(probe).surface === "terminal" ? words.split(/\s+/u).filter(Boolean).join(" ") : words;
       if (!proceed()) return stopped;
-      const transcriptOffset = reader?.offset ?? null;
+      let transcriptOffset = reader?.offset ?? null;
       const unrecorded: unknown[] = [];
       let cancelled = false;
       let delivery: InPlaceDelivery;
@@ -339,6 +339,12 @@ export async function invokeSessionInPlace(
         place = { via: delivery.via, location: delivery.location };
         const typing: InPlaceCheckpoint | null = saved;
         typedAt = typing && typing.phase === "typing" ? typing.at : now();
+        // The words were already recorded before this attempt, so their turn
+        // starts before the reader does. The marker still finds it.
+        if (reader && delivery.recordedAfter !== undefined) {
+          reader = await deps.openReplyReader({ sessionId, harness, marker: input.marker, cwds: input.cwds, fromOffset: delivery.recordedAfter }).catch(() => reader);
+          transcriptOffset = reader?.offset ?? transcriptOffset;
+        }
         // If this write is lost the task stays at "typing", which a restart
         // also treats as typed.
         await save({ phase: "typed", since: startedAt, at: typedAt, ...place, transcriptOffset }).catch(() => undefined);
@@ -400,8 +406,8 @@ export async function invokeSessionInPlace(
         "in_place_hold_expired",
         announced === "composing" ? `its composer held unsent text for ${minutes(holdMs)}.` : `it stayed busy for ${minutes(holdMs)}.`,
         announced === "composing"
-          ? `${label} had unsent text in its composer in ${place.location} for ${minutes(holdMs)}. Nothing was typed.`
-          : `${label} did not become idle in ${place.location} within ${minutes(holdMs)}. Nothing was typed.`,
+          ? `${label} had unsent text in its composer in ${place.location} for ${minutes(holdMs)}. Nothing was sent.`
+          : `${label} did not become idle in ${place.location} within ${minutes(holdMs)}. Nothing was sent.`,
       );
     }
     await sleep(HOLD_POLL_MS);

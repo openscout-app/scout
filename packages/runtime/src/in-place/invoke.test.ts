@@ -216,7 +216,7 @@ describe("invokeSessionInPlace", () => {
     const session = harness({ probes: [live("composing")], input: { holdMs: 10_000 } });
     const refused = await refusal(session.run);
     expect(refused.stage).toBe("in_place_hold_expired");
-    expect(refused.message).toBe("app:0199aaaa had unsent text in its composer in Herdr work · w1:p2 for 1 minute. Nothing was typed.");
+    expect(refused.message).toBe("app:0199aaaa had unsent text in its composer in Herdr work · w1:p2 for 1 minute. Nothing was sent.");
     expect(session.typed).toEqual([]);
   });
 
@@ -227,11 +227,22 @@ describe("invokeSessionInPlace", () => {
     expect(session.typed).toHaveLength(1);
   });
 
+  test("words a person already sent are answered from where they were recorded", async () => {
+    const h = harness({
+      probes: [live("idle")],
+      deliveries: [{ ...typedOk, recordedAfter: 512 }],
+      replies: [{ state: "answered", text: "done" }],
+    });
+    await h.run();
+    expect(h.readFrom).toEqual([undefined, 512]);
+    expect(h.saved.find((checkpoint) => checkpoint?.phase === "typed")).toMatchObject({ transcriptOffset: 512 });
+  });
+
   test("a session that never goes idle fails after the hold with nothing typed", async () => {
     const session = harness({ probes: [live("busy")], input: { holdMs: 60_000 } });
     const refused = await refusal(session.run);
     expect(refused.stage).toBe("in_place_hold_expired");
-    expect(refused.message).toContain("Nothing was typed");
+    expect(refused.message).toContain("Nothing was sent");
     expect(session.typed).toEqual([]);
     expect(session.elapsed()).toBeLessThanOrEqual(62_000);
   });
