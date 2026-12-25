@@ -4699,6 +4699,31 @@ test("GET /v1/collaboration/records paginates incrementally by updatedAt + id, f
 });
 
 describe("GET /v1/dispatches", () => {
+  test("serves the kept request text, and older records without it", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "openscout-dispatches-request-"));
+    const store = new SQLiteControlPlaneStore(join(dir, "control-plane.sqlite"));
+    try {
+      const failure = { kind: "unknown" as const, askedLabel: "@ghost", detail: "no agent matches @ghost", candidates: [],
+        dispatcherNodeId: "node-test", requesterId: "operator" };
+      const request = { requestId: "req-1", intent: "consult" as const, body: "Review the parser." };
+      store.recordScoutDispatch({ ...failure, id: "old", dispatchedAt: 1000 });
+      store.recordScoutDispatch({ ...failure, id: "kept", dispatchedAt: 2000, request });
+      // A retry under the same id keeps the first row.
+      store.recordScoutDispatch({ ...failure, id: "kept", dispatchedAt: 3000, detail: "request_outcome_unknown", request });
+      const harness = createHarness();
+      harness.deps.journal.listScoutDispatches = (options) => store.listScoutDispatches(options);
+      const result = await requestRouter(harness, "GET", "/v1/dispatches");
+      expect(result.response.status).toBe(200);
+      expect(result.body).toEqual({ dispatches: [
+        { ...failure, id: "kept", dispatchedAt: 2000, request },
+        { ...failure, id: "old", dispatchedAt: 1000 },
+      ] });
+    } finally {
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   test("lists undelivered asks newest first and pages through equal timestamps", async () => {
     const dir = mkdtempSync(join(tmpdir(), "openscout-dispatches-http-"));
     const store = new SQLiteControlPlaneStore(join(dir, "control-plane.sqlite"));
