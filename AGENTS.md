@@ -79,6 +79,33 @@ person whose machine it is.
 - `bun run docs:generate` regenerates `llms.txt` and `docs.json` from `docs/`.
   This file is written by hand. Dewey does not generate it.
 
+## SQL reads
+
+Write raw SQL. Do not add an ORM, a query builder, or generated queries.
+
+1. Every read is bounded: a `LIMIT`, or equality on a unique key. Page by keyset,
+   `(created_at, id) < (?, ?)`. Do not use `OFFSET`.
+2. Every table in the plan is a `SEARCH`. Check before you commit:
+   `bun run sql:explain "<sql>"` prints the plan and its verdicts against the
+   migrated core schema. Add `--db <path>` to plan with another database's
+   schema and statistics.
+3. Filter, join and sort on raw columns. No function, `CASE`, `CAST` or
+   `json_extract` around a column in `WHERE`, `ON` or `ORDER BY`. Timestamps are
+   integer milliseconds; compare them directly.
+4. One action runs a fixed number of statements. Pass a list of ids as
+   `json_each(?)`. Do not run a statement inside a loop over rows.
+5. Pick the page first, then hydrate it: select the ids with a `LIMIT`, then join
+   the rest to those ids. No window function or `GROUP BY` over a whole table.
+6. Name the columns. No `SELECT *`. Select a `*_json` column only when the caller
+   reads it; for one field, use `json_extract(col, '$.field') AS field`.
+7. An index is a core change. Add it to the core schema, then run
+   `bun run --cwd packages/runtime db:index-ddl`; mirrors take their indexes
+   from `CONTROL_PLANE_INDEX_DDL`. Land it before the query that needs it.
+8. A new exported read gets a counted test with `@openscout/runtime/sql-gate`:
+   `assertAction(db, () => read(...), { statements, rows, bytes })`.
+9. Before you add a mirror read, check `/v1/coordination/*`. Most lists are
+   already served there.
+
 ## Commits and pull requests
 
 - Do not create or comment on GitHub issues unless the operator explicitly

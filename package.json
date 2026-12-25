@@ -37,6 +37,7 @@
     "diagram:readme": "node scripts/render-readme-diagram.mjs",
     "docs:generate": "dewey generate --llms-txt --docs-json",
     "sync-exec:fence": "bun scripts/check-sync-exec-fence.ts",
+    "sql:explain": "bun scripts/sql-explain.ts",
     "test": "bun run test:unit",
     "test:unit": "bun run test:cli && bun run test:unit:source",
     "test:cli": "bun run --cwd packages/cli test:happy",

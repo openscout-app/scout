@@ -1188,6 +1188,9 @@ export class SpineBenchQueries {
         name: "conversation_list_recent_100",
         sql: SPINE_READ_SQL.conversationListRecent,
         params: [100],
+        // The newest page of every conversation: an ordered walk of
+        // idx_conversation_recent that stops at the LIMIT.
+        allowWalk: true,
       },
       {
         name: "changes_catchup_500",
