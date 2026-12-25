@@ -161,8 +161,9 @@ export function createLiveActivityWatcher(options: LiveActivityWatcherOptions): 
     }
     // A newly registered activity has not seen the summary yet.
     const newTarget = tokenCount > lastTokenCount;
-    lastTokenCount = tokenCount;
     const state = await options.read();
+    // A failed read leaves the new activity waiting for its first summary.
+    lastTokenCount = tokenCount;
     if (!newTarget && lastSent !== undefined && sameLiveActivityContent(lastSent, state)) return;
     const urgent = state !== null && state.asking > (lastSent?.asking ?? 0);
     const result = await send(state, urgent ? 10 : 5);

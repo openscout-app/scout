@@ -127,11 +127,14 @@ const delivered: MobilePushBroadcastResult = {
 };
 
 function harness(initial: ScoutWorkActivityState | null, tokens = 1) {
-  let current = initial;
+  let current: ScoutWorkActivityState | null | Error = initial;
   let tokenCount = tokens;
   const sent: Array<{ state: ScoutWorkActivityState | null; priority: number }> = [];
   const watcher = createLiveActivityWatcher({
-    read: async () => current,
+    read: async () => {
+      if (current instanceof Error) throw current;
+      return current;
+    },
     send: async (next, priority) => {
       sent.push({ state: next, priority });
       return delivered;
@@ -143,7 +146,7 @@ function harness(initial: ScoutWorkActivityState | null, tokens = 1) {
   return {
     watcher,
     sent,
-    set(next: ScoutWorkActivityState | null) { current = next; },
+    set(next: ScoutWorkActivityState | null | Error) { current = next; },
     tokens(next: number) { tokenCount = next; },
   };
 }
@@ -192,6 +195,19 @@ describe("createLiveActivityWatcher", () => {
     await h.watcher.flush();
     h.tokens(2);
     liveActivityTokenRegistered();
+    await h.watcher.flush();
+    h.watcher.stop();
+    expect(h.sent).toHaveLength(2);
+  });
+
+  test("a new activity still gets the unchanged summary after a failed roster read", async () => {
+    const h = harness(state());
+    await h.watcher.flush();
+    h.tokens(2);
+    h.set(new Error("unavailable"));
+    await h.watcher.flush();
+    expect(h.sent).toHaveLength(1);
+    h.set(state());
     await h.watcher.flush();
     h.watcher.stop();
     expect(h.sent).toHaveLength(2);

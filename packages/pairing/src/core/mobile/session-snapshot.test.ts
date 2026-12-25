@@ -23,6 +23,7 @@ afterAll(() => {
 
 const {
   getScoutMobileAgents,
+  getScoutMobileSessions,
   getScoutMobileRuntimeCapabilities,
   getScoutMobileActivity,
   getScoutMobileConversations,
@@ -87,6 +88,18 @@ test("mobile runtime capabilities hide the duplicate Grok harness", async () => 
   const catalog = await getScoutMobileRuntimeCapabilities(undefined, async () => null);
   expect(catalog.harnesses.map((harness) => harness.id)).not.toContain("grok");
   expect(catalog.harnesses.map((harness) => harness.id)).toContain("grok-acp");
+});
+
+test("mobile agent and session lists report an unavailable runtime", async () => {
+  installBrokerSnapshot(null);
+  await expect(getScoutMobileAgents()).rejects.toThrow("unavailable");
+  await expect(getScoutMobileSessions()).rejects.toThrow("unavailable");
+});
+
+test("mobile agent and session lists accept a successful empty snapshot", async () => {
+  installBrokerSnapshot({ agents: {}, conversations: {}, messages: {} });
+  expect(await getScoutMobileAgents()).toEqual([]);
+  expect(await getScoutMobileSessions()).toEqual([]);
 });
 
 test("mobile Comms reports a failed runtime read instead of clearing saved rows", async () => {
