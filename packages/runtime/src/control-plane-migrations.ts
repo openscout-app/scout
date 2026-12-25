@@ -1,4 +1,4 @@
-import { WEB_READ_INDEXES_SQL } from "./web-read-indexes.js";
+import { PAIRING_ROSTER_READ_INDEXES_SQL, WEB_READ_INDEXES_SQL } from "./web-read-indexes.js";
 import { VERCEL_BOARD_CUSTODY_ROLES_SQL, VERCEL_BOARD_LEADS_SQL, VERCEL_BOARD_ROLES_SQL, VERCEL_BOARD_ROOM_ROUTER_SQL, VERCEL_BOARD_SQLITE_SCHEMA } from "./vercel-board/schema.js";
 import { INTEGRATION_SETUP_SQLITE_SCHEMA } from "./integration-setup-schema.js";
 import { GUEST_GRANTS_SQLITE_SCHEMA } from "./guest-access.js";
@@ -544,6 +544,18 @@ WHERE latest.invocation_id = inv.id
     id: "web-read-ordering-indexes",
     description: "Indexes normalized history ordering and active invocation reads without scanning payload history.",
     apply(database) { database.exec(WEB_READ_INDEXES_SQL); },
+  },
+  {
+    // Additive partial indexes, so no CONTROL_PLANE_SCHEMA_VERSION bump.
+    // Readers work without them, through slower plans.
+    id: "pairing-roster-read-indexes",
+    description: "Indexes live (not retired or stale) agents and direct conversations by natural key for the pairing roster reads.",
+    apply(database) {
+      if (hasTable(database, "agents") && hasColumn(database, "agents", "metadata_json")
+        && hasTable(database, "conversations") && hasColumn(database, "conversations", "metadata_json")) {
+        database.exec(PAIRING_ROSTER_READ_INDEXES_SQL);
+      }
+    },
   },
   {
     id: "vercel-board-custodian-state",

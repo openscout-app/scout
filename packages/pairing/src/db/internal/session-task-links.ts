@@ -10,7 +10,11 @@ import {
   type SessionTaskLink,
 } from "@openscout/protocol";
 import { db } from "./db.ts";
-import { sqlTimestampMsExpression } from "./sql-helpers.ts";
+import {
+  latestPerConversationArmsSql,
+  pickLatestPerRequest,
+  sqlTimestampMsExpression,
+} from "./sql-helpers.ts";
 
 type TaskLinkRow = {
   target_agent_id: string;
@@ -72,6 +76,36 @@ export function querySessionTaskLinkForConversation(
     if (isMissingTable(error)) return { ...EMPTY_SESSION_TASK_LINK };
     throw error;
   }
+}
+
+/**
+ * `querySessionTaskLinkForConversation` for many conversations in one
+ * statement, in request order.
+ */
+export const SESSION_TASK_LINKS_FOR_CONVERSATIONS_SQL = latestPerConversationArmsSql({
+  table: "invocations",
+  alias: "i",
+  columns: `i.id AS invocation_id,${TASK_LINK_COLUMNS}`,
+  conversationIdExpression: "json_extract(j.value, '$.conversationId')",
+  filter: (alias) => `${alias}.action != 'wake'
+            AND (json_extract(j.value, '$.targetAgentId') IS NULL
+              OR ${alias}.target_agent_id = json_extract(j.value, '$.targetAgentId'))`,
+  joins: "LEFT JOIN collaboration_records cr ON cr.id = i.collaboration_record_id",
+});
+
+export function querySessionTaskLinksForConversations(
+  requests: ReadonlyArray<{ conversationId: string; targetAgentId: string | null }>,
+): SessionTaskLink[] {
+  if (requests.length === 0) return [];
+  let rows: Array<TaskLinkRow & { request_key: number; invocation_id: string }>;
+  try {
+    rows = db().prepare(SESSION_TASK_LINKS_FOR_CONVERSATIONS_SQL).all(JSON.stringify(requests)) as typeof rows;
+  } catch (error) {
+    if (isMissingTable(error)) return requests.map(() => ({ ...EMPTY_SESSION_TASK_LINK }));
+    throw error;
+  }
+  const latest = pickLatestPerRequest(rows, (row) => row.invocation_id);
+  return requests.map((_, index) => linkFromRow(latest.get(index)));
 }
 
 /** The latest ask to each agent, keyed by agent id. Agents with none are absent. */
