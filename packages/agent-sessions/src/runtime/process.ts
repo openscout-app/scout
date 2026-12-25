@@ -113,10 +113,7 @@ function wrapBunProcess(child: Subprocess<"pipe", "pipe", "pipe">): HarnessProce
       if (child.exitCode !== null || child.signalCode !== null) {
         return true;
       }
-      return await Promise.race([
-        child.exited.then(() => true, () => true),
-        new Promise<boolean>((resolve) => setTimeout(() => resolve(false), timeoutMs)),
-      ]);
+      return await exitedWithin(child.exited.then(() => true, () => true), timeoutMs);
     },
   };
 }
@@ -179,12 +176,35 @@ function wrapNodeProcess(child: ChildProcessWithoutNullStreams): HarnessProcess 
       if (child.exitCode !== null || child.signalCode !== null) {
         return true;
       }
-      return await Promise.race([
-        new Promise<boolean>((resolve) => child.once("exit", () => resolve(true))),
-        new Promise<boolean>((resolve) => setTimeout(() => resolve(false), timeoutMs)),
-      ]);
+      let onExit: (() => void) | undefined;
+      try {
+        return await exitedWithin(new Promise<boolean>((resolve) => {
+          onExit = () => resolve(true);
+          child.once("exit", onExit);
+        }), timeoutMs);
+      } finally {
+        // A timed-out wait leaves no exit listener behind on a long-lived child.
+        if (onExit) child.off("exit", onExit);
+      }
     },
   };
+}
+
+/**
+ * Whether `exited` settles within `timeoutMs`. The timer is cleared as soon as
+ * the race settles, so a process that exits promptly holds no timer for the
+ * rest of the delay.
+ */
+export async function exitedWithin(exited: Promise<boolean>, timeoutMs: number): Promise<boolean> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      exited,
+      new Promise<boolean>((resolve) => { timer = setTimeout(() => resolve(false), timeoutMs); }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
 
 function readNodeStreamLines(

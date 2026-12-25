@@ -188,6 +188,36 @@ describe("native session permission requests", () => {
     expect(h.records.get(id)?.state).toBe("declined");
   });
 
+  test("a delivered decision clears its delivery timer instead of holding it for the full delay", async () => {
+    const deliveryDelayMs = 7_777;
+    const realSetTimeout = globalThis.setTimeout;
+    const realClearTimeout = globalThis.clearTimeout;
+    const deliveryTimers = new Set<unknown>();
+    const cleared = new Set<unknown>();
+    globalThis.setTimeout = ((handler: (...args: unknown[]) => void, delay?: number, ...args: unknown[]) => {
+      const timer = realSetTimeout(handler, delay, ...args);
+      if (delay === deliveryDelayMs) deliveryTimers.add(timer);
+      return timer;
+    }) as typeof setTimeout;
+    globalThis.clearTimeout = ((timer?: Parameters<typeof clearTimeout>[0]) => {
+      cleared.add(timer);
+      realClearTimeout(timer);
+    }) as typeof clearTimeout;
+    try {
+      const h = harness({ deliveryTimeoutMs: deliveryDelayMs });
+      const id = await opened(h);
+      const version = (h.records.get(id)!.metadata!.permissionRequest as { version: string }).version;
+      const poll = h.native.wait(id, 5_000);
+      await h.service.decide(id, version, "once");
+      expect(await poll).toEqual({ state: "decided", decision: "allow" });
+      expect(deliveryTimers.size).toBe(1);
+      for (const timer of deliveryTimers) expect(cleared.has(timer)).toBe(true);
+    } finally {
+      globalThis.setTimeout = realSetTimeout;
+      globalThis.clearTimeout = realClearTimeout;
+    }
+  });
+
   test("a dialog answered in the session before the hook takes a board decision is never answered twice", async () => {
     const h = harness();
     const id = await opened(h);
