@@ -124,6 +124,9 @@ describe("AGENTS.md block", () => {
   test("the allow list is read-only tools only", () => {
     const allow = claudeAllowList();
     expect(allow).toContain("mcp__scout__host_list");
+    // The other browser reads can prepare Companion on first use.
+    expect(allow.filter((name) => name.startsWith("mcp__scout__scua_browser_")))
+      .toEqual(["mcp__scout__scua_browser_status"]);
     expect(allow.some((entry) => /__(ask|messages_send|agent_start)$/.test(entry))).toBe(false);
   });
 });

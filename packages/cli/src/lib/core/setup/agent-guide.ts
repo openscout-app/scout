@@ -163,9 +163,6 @@ export const SCOUT_READ_ONLY_TOOLS = [
   "scua_windows",
   "scua_wm_windows",
   "scua_browser_status",
-  "scua_browser_profiles",
-  "scua_browser_tabs",
-  "scua_browser_snapshot",
 ] as const;
 
 export function claudeAllowList(serverName = "scout"): string[] {
