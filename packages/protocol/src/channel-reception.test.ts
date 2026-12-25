@@ -5,6 +5,7 @@ import {
   channelReceptionRouteKind,
   deriveChannelReception,
   type ChannelReceptionEvidence,
+  type ChannelReceptionState,
 } from "./channel-reception.js";
 
 const NOW = 1_700_000_000_000;
@@ -58,7 +59,7 @@ describe("channel reception", () => {
   });
 
   test("maps endpoint lifecycle states to connecting, disconnected, or unavailable with explanations", () => {
-    const stateMatrix: Array<[NonNullable<ChannelReceptionEvidence["endpoint"]>["state"], string, string?]> = [
+    const stateMatrix: Array<[NonNullable<ChannelReceptionEvidence["endpoint"]>["state"], ChannelReceptionState, string?]> = [
       ["attaching", "connecting"],
       ["waking", "connecting"],
       ["offline", "disconnected"],

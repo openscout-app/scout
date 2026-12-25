@@ -10,6 +10,7 @@ import {
   readChannelInvites,
   type ChannelInviteRecord,
   type ChannelInviteRedemption,
+  type ChannelInviteRejectionReason,
 } from "./channel-invites.js";
 
 const NOW = 1_700_000_000_000;
@@ -88,7 +89,7 @@ describe("channel invitations", () => {
     });
     expect(revoked).toEqual({ ok: false, rejection: { reason: "revoked", message: "This invitation was revoked." } });
 
-    const refusalCases: Array<[ChannelInviteRecord, Parameters<typeof evaluateChannelInviteRedemption>[0]["request"], string]> = [
+    const refusalCases: Array<[ChannelInviteRecord, Parameters<typeof evaluateChannelInviteRedemption>[0]["request"], ChannelInviteRejectionReason]> = [
       [invite({ maxRedemptions: 1, redemptions: [redemption()] }), { actorId: "session-curie", sessionId: "sess.curie" }, "exhausted"],
       [invite({ expiresAt: NOW - 1 }), { actorId: "session-curie" }, "expired"],
       [invite(), { actorId: "session-curie", channelId: "chn-other" }, "channel_mismatch"],

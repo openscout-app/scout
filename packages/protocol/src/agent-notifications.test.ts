@@ -40,7 +40,7 @@ describe("agent notifications", () => {
       threadId: "scout.agent.agent.machiavelli",
       level: "active",
     });
-    expect(sealedAgentNotification(release).canAlwaysAllow).toBe(true);
+    expect(sealedAgentNotification(release)).toMatchObject({ canAlwaysAllow: true });
     expect(agentNotificationActions(release)).toEqual(["approve", "deny"]);
 
     const collapse = (command: string, why?: string) =>

@@ -27,7 +27,7 @@ describe("computeCoreToolCatalogDigest", () => {
       index === 0 ? { ...tool, summary: `${tool.summary} (updated)` } : tool,
     );
     const mutatedAccess = SCOUT_MCP_CORE_TOOL_CATALOG.map((tool, index) =>
-      index === 0 ? { ...tool, access: tool.access === "read" ? "write" : "read" } : tool,
+      index === 0 ? { ...tool, access: tool.access === "read" ? "write" as const : "read" as const } : tool,
     );
     expect(computeCoreToolCatalogDigest(mutatedSummary)).not.toBe(baseline);
     expect(computeCoreToolCatalogDigest(mutatedAccess)).not.toBe(baseline);
@@ -35,8 +35,8 @@ describe("computeCoreToolCatalogDigest", () => {
 
   test("matches node:crypto for UTF-8 and multi-byte inputs", () => {
     const sample = [
-      { name: "alpha", access: "read", summary: "Read — café 🚀" },
-      { name: "beta", access: "write", summary: "Write" },
+      { name: "alpha", access: "read" as const, summary: "Read — café 🚀" },
+      { name: "beta", access: "write" as const, summary: "Write" },
     ];
     const expected = createHash("sha256")
       .update(formatCoreToolCatalogCanonical(sample))

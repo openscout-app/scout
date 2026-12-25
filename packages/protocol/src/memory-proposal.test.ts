@@ -210,7 +210,7 @@ describe("resolveProposalVerdict", () => {
   });
 
   test("unanswered proposals lapse to discard at and after expiry", () => {
-    const lapsed = { status: "lapsed", verdict: "discard", source: "expiry" };
+    const lapsed = { status: "lapsed", verdict: "discard", source: "expiry" } as const;
     expect(resolveProposalVerdict(p, { now: p.expiresAt, actorIsOperator: false })).toEqual(lapsed);
     expect(resolveProposalVerdict(p, { now: after, actorIsOperator: true })).toEqual(lapsed);
   });

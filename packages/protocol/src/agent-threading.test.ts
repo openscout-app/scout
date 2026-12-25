@@ -24,7 +24,7 @@ describe("agent threading", () => {
   });
 
   test("reads a complete thread pin and refuses a partial one", () => {
-    const pin = { agentId: "a", parentSessionId: "s", harness: "claude", forkKey: "chn-1", parentConversationId: "dm", openedAt: 5 };
+    const pin = { agentId: "a", parentSessionId: "s", harness: "claude" as const, forkKey: "chn-1", parentConversationId: "dm", openedAt: 5 };
     expect(readAgentThreadPin({ agentThread: pin })).toEqual(pin);
     expect(readAgentThreadPin({ agentThread: { ...pin, harness: "codex" } })).toBeUndefined();
     expect(readAgentThreadPin({ agentThread: { ...pin, forkKey: " " } })).toBeUndefined();

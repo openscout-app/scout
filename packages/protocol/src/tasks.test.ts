@@ -54,7 +54,7 @@ test.each([
   [{ callback: { code: CALLBACK }, operator: true }, {}, "--callback belongs"],
   [{ callback: { code: CALLBACK }, fyi: true }, { channel: "shared" }, "--callback belongs"],
 ] as const)("invalid ask %# fails before effects", (patch, route, error) => {
-  expect(() => validateTaskAsk(task(patch), route)).toThrow(error);
+  expect(() => validateTaskAsk(task(patch as Partial<ScoutTaskAsk>), route)).toThrow(error);
 });
 test.each([
   [{}, { to: "worker" }],
@@ -79,7 +79,7 @@ test.each([
   [{ callback: { code: CALLBACK } }, { capability: true }],
   [{ callback: { code: CALLBACK }, continue: "task" }, { execution: true }],
 ] as const)("valid ask %#", (patch, route) => {
-  expect(() => validateTaskAsk(task(patch), route)).not.toThrow();
+  expect(() => validateTaskAsk(task(patch as Partial<ScoutTaskAsk>), route)).not.toThrow();
 });
 test.each([
   {},

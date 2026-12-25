@@ -24,8 +24,8 @@ export function renderRuntimeCatalogTs(catalog: unknown): string {
   return `// Generated automatically from runtime-catalog.v1.json. Do not edit.\n\nexport const SCOUT_RUNTIME_CATALOG_DATA = ${JSON.stringify(catalog, null, 2)} as const;\n`;
 }
 
-export function renderModelContextWindows(catalog: { harnesses?: unknown[] }): string {
-  const windows = Object.fromEntries((catalog.harnesses ?? []).flatMap((harness: { models?: unknown[] }) =>
+export function renderModelContextWindows(catalog: { harnesses?: { models?: unknown[] }[] }): string {
+  const windows = Object.fromEntries((catalog.harnesses ?? []).flatMap((harness) =>
     Array.isArray(harness.models) ? harness.models.flatMap((entry: unknown) => {
       const model = entry as { id?: unknown; contextWindowTokens?: unknown };
       return typeof model.id === "string"
@@ -103,7 +103,7 @@ export async function checkCatalogOutputs(root: string): Promise<CatalogCheckRes
 }
 
 /** Verify data publication independently of any app, CLI or package release. */
-export async function verifyPublishedRuntimeCatalog(root: string, fetchImpl: typeof fetch = fetch): Promise<string> {
+export async function verifyPublishedRuntimeCatalog(root: string, fetchImpl: (url: string, init?: RequestInit) => Promise<Response> = fetch): Promise<string> {
   const sourceData = JSON.parse(await readFile(resolve(root, RUNTIME_CATALOG_SOURCE), "utf8"));
   const source = parseScoutRuntimeCatalog(sourceData);
   if (!source.ok) throw new Error(`source catalog is invalid: ${source.errors.join("; ")}`);

@@ -11,6 +11,9 @@ import {
   type CodexAppServerSessionOptions,
 } from "./codex-app-server.ts";
 
+/** A live or parked session has an id, which submitExisting needs. */
+type ExistingSession = { state: string; sessionId: string; token: string };
+
 const cleanups: Array<() => Promise<void> | void> = [];
 afterEach(async () => {
   while (cleanups.length) await cleanups.pop()!();
@@ -125,7 +128,7 @@ test("broker parking keeps the session routable and the next send resumes the sa
 
   const again = await client.send("again");
   expect(again.output).toBe("reply to again");
-  expect(again.threadId).toBe(threadId);
+  expect(again.threadId).toBe(threadId!);
   expect(client.isParked).toBe(false);
   expect(launches(log)).toHaveLength(2);
   expect(resumes(log)).toEqual([`resume ${threadId}`]);
@@ -161,7 +164,7 @@ test("a room revive wakes a parked session and starts its turn", async () => {
   await client.send("hello");
   await eventually(() => settledParked(client));
 
-  const observed = client.observeExisting();
+  const observed = client.observeExisting() as ExistingSession;
   expect(observed.state).toBe("idle");
   expect((await client.submitExisting(observed, "revive", "room message")).accepted).toBe(true);
   expect(client.isAlive()).toBe(true);
@@ -201,7 +204,7 @@ const thread = { id: params.threadId ?? "forked-thread", path: rollout };`,
 
     // Once the thread can be resumed again, the next message lands on it.
     writeFileSync(executable, working);
-    expect((await client.send("later")).threadId).toBe(original);
+    expect((await client.send("later")).threadId).toBe(original!);
   });
 }
 
@@ -220,10 +223,10 @@ test("a second revive during a wake cannot write before the thread is resumed", 
     'if (resuming) appendFileSync(log, "premature turn/start\\n");\nconst threadId = params.threadId;');
   writeFileSync(executable, fake);
 
-  const first = client.submitExisting(client.observeExisting(), "revive", "first");
+  const first = client.submitExisting(client.observeExisting() as ExistingSession, "revive", "first");
   await eventually(() => resumes(log).length === 1);
   expect(client.observeExisting().state).toBe("unknown");
-  const second = await client.submitExisting(client.observeExisting(), "revive", "second");
+  const second = await client.submitExisting(client.observeExisting() as ExistingSession, "revive", "second");
   expect(second.accepted).toBe(false);
   expect((await first).accepted).toBe(true);
   expect(readFileSync(log, "utf8")).not.toContain("premature turn/start");

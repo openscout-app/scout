@@ -22,7 +22,7 @@ describe("mesh-extension workload_grant fail-closed boundary", () => {
       principal: workloadPrincipal,
       client: new RuntimeHttpClient({
         brokerUrl: "http://127.0.0.1:43110",
-        fetch: (async () => new Response("should not be called", { status: 500 })) as typeof fetch,
+        fetch: (async () => new Response("should not be called", { status: 500 })) as unknown as typeof fetch,
       }),
     })).toThrow();
   });

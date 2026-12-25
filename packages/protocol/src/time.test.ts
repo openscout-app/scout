@@ -14,24 +14,24 @@ describe("time primitives", () => {
   test("accepts epoch millisecond input", () => {
     const value: EpochMs | null = epochMs(1_712_345_678_901);
 
-    expect(value).toBe(1_712_345_678_901);
+    expect<number | null>(value).toBe(1_712_345_678_901);
   });
 
   test("converts legacy epoch second input", () => {
-    expect(epochMs(1_712_345_678)).toBe(1_712_345_678_000);
-    expect(epochMsFromSeconds(1_712_345_678)).toBe(1_712_345_678_000);
+    expect<number | null>(epochMs(1_712_345_678)).toBe(1_712_345_678_000);
+    expect<number | null>(epochMsFromSeconds(1_712_345_678)).toBe(1_712_345_678_000);
   });
 
   test("uses the shared millisecond floor instead of the old 10B cutoff", () => {
     const largeLegacySeconds = 99_999_999_999;
 
-    expect(epochMs(largeLegacySeconds)).toBe(99_999_999_999_000);
-    expect(epochMs(EPOCH_MILLISECONDS_FLOOR)).toBe(EPOCH_MILLISECONDS_FLOOR);
+    expect<number | null>(epochMs(largeLegacySeconds)).toBe(99_999_999_999_000);
+    expect<number | null>(epochMs(EPOCH_MILLISECONDS_FLOOR)).toBe(EPOCH_MILLISECONDS_FLOOR);
   });
 
   test("accepts numeric string input", () => {
-    expect(epochMs("1712345678901")).toBe(1_712_345_678_901);
-    expect(epochMs("1712345678")).toBe(1_712_345_678_000);
+    expect<number | null>(epochMs("1712345678901")).toBe(1_712_345_678_901);
+    expect<number | null>(epochMs("1712345678")).toBe(1_712_345_678_000);
   });
 
   test("rejects invalid values", () => {
@@ -54,6 +54,6 @@ describe("time primitives", () => {
   test("brands duration milliseconds", () => {
     const value: DurationMs = durationMs(5_000);
 
-    expect(value).toBe(5_000);
+    expect<number | null>(value).toBe(5_000);
   });
 });

@@ -49,7 +49,7 @@ describe("bridge_hello handshake and upgrade query params", () => {
     globalThis.WebSocket = FakeSocket as unknown as typeof WebSocket;
     const client = new RuntimeHttpClient({
       brokerUrl: "http://127.0.0.1:1",
-      fetch: (async () => new Response("refused", { status: 503 })) as typeof fetch,
+      fetch: (async () => new Response("refused", { status: 503 })) as unknown as typeof fetch,
     });
     let handle: Awaited<ReturnType<typeof startScoutMeshMcpBridge>> | undefined;
     try {
@@ -108,13 +108,13 @@ test("private inventory uses the negotiated catalog, bounds reads and checks con
   let reads = 0;
   const client = new RuntimeHttpClient({
     brokerUrl: "http://127.0.0.1:1",
-    fetch: (async url => {
+    fetch: (async (url: string) => {
       if (new URL(String(url)).pathname !== BRIDGE_INVENTORY_PATH) return new Response(null, { status: 503 });
       reads++;
       if (reads <= 4) return Response.json(valid);
       if (reads === 5) return new Response(null, { status: 403 });
       return Response.json({ ...valid, private: "x".repeat(5000) });
-    }) as typeof fetch,
+    }) as unknown as typeof fetch,
   });
   let handle: Awaited<ReturnType<typeof startScoutMeshMcpBridge>> | undefined;
   const until = async (n: number) => {
