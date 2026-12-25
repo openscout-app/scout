@@ -78,7 +78,7 @@ registry. The roll call failed in four places:
 - Mesh peers sign requests (`mesh-peer-auth.ts`), and each enrolled peer has a
   tier, `observe` or `control`.
 - The receiving broker attributes every request on a `/v1/mesh/` path as
-  `source: "unverified"` (`unverifiedPeer` in `broker-http-router.ts`), even
+  `source: "unverified"` (`unverifiedPeer` in `broker-http-route-context.ts`), even
   when the peer's signature checks out. The four attribution sources are
   `local-admin`, `scoped`, `system` and `unverified`
   (`broker-attribution.ts`).

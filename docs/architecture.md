@@ -133,14 +133,15 @@ scout watch                              # → SSE stream of all events
 The runtime implementation lives in `packages/runtime/src/`. `broker-daemon.ts` is the
 process composition root: it wires dependencies, starts TCP/Unix/WebSocket listeners,
 and runs background loops. Business workflows live in `broker-*` service modules;
-HTTP route dispatch lives in `broker-http-router.ts`.
+HTTP dispatch lives in `broker-http-router.ts`, which offers each request to the
+route families in `broker-*-http-routes.ts` in a fixed order.
 
 ```text
 broker-daemon.ts          composition root (~1.3k lines)
   ├─ broker-process-manager.ts / broker-server-lifecycle.ts
   ├─ broker-durable-store.ts + broker-durable-record-store.ts
   ├─ broker-core-service.ts (read facade + deliver/invoke delegates)
-  ├─ broker-http-router.ts (HTTP route table)
+  ├─ broker-http-router.ts (HTTP dispatch) → broker-*-http-routes.ts (route families)
   └─ broker-* services (write paths, mesh, streams, sessions)
 ```
 
@@ -152,7 +153,7 @@ broker-daemon.ts          composition root (~1.3k lines)
 | **Routing & dispatch** | `broker-delivery-routing.ts`, `broker-unavailable-target-service.ts`, `broker-delivery-acceptance-service.ts`, `broker-invocation-dispatch-service.ts`, `broker-local-endpoint-resolver.ts`, `broker-local-invocation-service.ts`, `broker-local-invocation-helpers.ts`, `broker-flight-lifecycle-service.ts` | target resolution, `/v1/deliver`, invocation accept/dispatch, endpoint selection, local execution, flight lifecycle |
 | **Conversations & messages** | `broker-conversation-service.ts`, `broker-conversation-helpers.ts`, `broker-message-service.ts`, `broker-command-service.ts` | actors/conversations, message posting, control commands |
 | **Mesh** | `broker-mesh-bundle-service.ts`, `broker-mesh-forwarding-service.ts`, `broker-mesh-discovery-service.ts`, `broker-mesh-http-service.ts` | peer bundles, authority forwarding, discovery, receiver routes |
-| **HTTP & streams** | `broker-http-router.ts`, `broker-http-helpers.ts`, `broker-http-entity-write-routes.ts`, `broker-delivery-http-service.ts`, `broker-durable-action-http-service.ts`, `broker-managed-session-http-service.ts`, `broker-a2a-service.ts`, `broker-control-stream-service.ts`, `broker-trpc-router.ts` | route table, inbox/delivery HTTP, durable actions, managed sessions, A2A JSON-RPC, SSE, WebSocket firehose |
+| **HTTP & streams** | `broker-http-router.ts`, `broker-http-route-context.ts`, `broker-*-http-routes.ts`, `broker-http-helpers.ts`, `broker-http-entity-write-routes.ts`, `broker-delivery-http-service.ts`, `broker-durable-action-http-service.ts`, `broker-managed-session-http-service.ts`, `broker-a2a-service.ts`, `broker-control-stream-service.ts`, `broker-trpc-router.ts` | route table, inbox/delivery HTTP, durable actions, managed sessions, A2A JSON-RPC, SSE, WebSocket firehose |
 | **Sessions & sync** | `broker-managed-session-service.ts`, `broker-managed-session-helpers.ts`, `broker-local-agent-sync-service.ts` | pairing/local-session attach, registry sync |
 | **Operator surfaces** | `broker-web-control-service.ts`, `broker-operator-attention-service.ts`, `broker-repo-tail-service.ts` | web child supervision, operator attention/mobile alerts, repo watch/tail reads |
 
