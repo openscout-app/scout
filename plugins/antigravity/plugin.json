@@ -9,6 +9,7 @@
   },
   "homepage": "https://openscout.app/agy",
   "repository": "https://github.com/openscout-app/scout",
+  "license": "Apache-2.0",
   "suggestedPrompts": [
     "Show me Scout Radar across all my mesh hosts and peek any active sessions",
     "Open my Scout Rooms & Inbox and check open operator decisions",

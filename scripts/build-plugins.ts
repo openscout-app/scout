@@ -201,6 +201,7 @@ export function generateAllPlugins(repoRoot: string): {
     author: manifest.author,
     homepage: productPage(manifest, "agy"),
     repository: manifest.repository,
+    license: manifest.license,
     suggestedPrompts: [...manifest.suggestedPrompts, "Add Kimi to this /swarm as @sc-kimi via Scout"],
   });
   writeJson(join(agyDir, "mcp_config.json"), buildHostedChatOnlyMcpServers(manifest));
