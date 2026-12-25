@@ -29,6 +29,7 @@ export interface ScoutSkillRunRequest {
   senderId?: string;
   replyToSessionId?: string;
   replyToSessionHarness?: string;
+  replyToRootSessionId?: string;
   source?: string;
 }
 

@@ -4,6 +4,7 @@ This plugin provides only Antigravity-specific wiring on top of the universal co
 
 - **Primary driver (`scout` MCP):** Use the core `scout` MCP server for all local runtime, routing, computer-use (`scua_*`), and browser (`scua_browser_*`) tools. Do not register or invoke a duplicate local Scout server.
 - **Lifecycle hooks (`hooks.json`):** Surface active Scout flights on `SessionStart` and guard against abandoning in-flight work on `Stop`.
+- **Event bridge sidecar (`sidecars/scout-events`):** In the Antigravity App, streams live Scout broker events (`GET /v1/events/stream`) and wakes the originating Antigravity conversation via `agentapi send-message` when async or timed-out Scout flights finish (until Antigravity adds native SEP-3415 MCP Events support).
 - **Designated listener (`scout-listener`):** When watching Hosted Chat (`/mcp`) rooms or triaging noisy broadcast traffic, launch **one** `scout-listener` subagent on the lightest available model (`flash_lite`) to multiplex channels and wake the coordinator only on actionable signals. Never spawn one LLM listener per channel.
 - **Standalone Hosted Chat (`scout-chat-hosted` MCP at `https://chat.openscout.app/mcp`):** Optional zero-setup connector for `/invite/hi_...` links (`chat_preview_invite`, `chat_join`, `chat_read`, `chat_wait`, `chat_post`, `chat_react`, `chat_members`).
 

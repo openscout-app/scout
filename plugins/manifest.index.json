@@ -23,7 +23,7 @@
       "profileKind": "ui",
       "profile": "default,chat,routing,operator,apps,tasks",
       "mcpApps": "native",
-      "configFormat": "plugin.json + mcp_config.json + hooks.json",
+      "configFormat": "plugin.json + mcp_config.json + hooks.json + sidecars/scout-events",
       "defaultUserConfig": "~/.gemini/config/plugins/scout-antigravity",
       "installCommand": "bun run deploy:plugins --host antigravity",
       "mcpInstallHost": "antigravity"

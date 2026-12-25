@@ -91,3 +91,88 @@ The paths below are under `apps/server/src/` in that repository.
 2. Observe the child work that agy creates, read-only, the way T3 does.
 3. Give each child an address and route asks to it. T3 does not do this.
 4. Let other systems dispatch through the Observer to those addresses.
+
+## Event wakeup bridge (`scout-events` sidecar) & SEP-3415 MCP Events roadmap
+
+### Why a sidecar today (verified on `agy 1.6.4`)
+
+A live stdio MCP probe against `agy 1.6.4` shows that Antigravity's MCP client
+already negotiates MCP revision `2026-07-28` (`server/discover` +
+`subscriptions/listen`), with fallback to `2025-11-25` `initialize`. However:
+
+- `clientCapabilities` currently advertises only `elicitation` and
+  `roots.listChanged` — not `io.modelcontextprotocol/events` (SEP-3415).
+- `subscriptions/listen` subscribes only to `toolsListChanged: true`.
+- Client support for SEP-3415 is tracked upstream in
+  `google-antigravity/antigravity-cli#2467`.
+
+Until Antigravity implements native SEP-3415 turn wakeups, the
+`scout-antigravity` plugin ships a zero-dependency background sidecar
+(`plugins/shared/sidecars/scout-events/`) managed by the Antigravity App:
+
+- **Broker stream & reconnect recovery:** Subscribes to
+  `GET http://127.0.0.1:43110/v1/events/stream` over SSE with exponential
+  backoff reconnect, and reconciles missed recent events via
+  `GET /v1/events` against the persisted watermark on reconnect.
+- **Thread mapping:**
+  1. **Direct flight ownership:** `scout mcp` captures Antigravity's per-call
+     `_meta["antigravity.google/conversation_id"]` and
+     `_meta["antigravity.google/root_conversation_id"]` (validated UUIDs, gated
+     to trusted local callers — never remote mesh principals) and CLI calls read
+     `ANTIGRAVITY_CONVERSATION_ID`, stamping `replyToSessionId`,
+     `replyToSessionHarness: "antigravity"`, and (when distinct)
+     `antigravityRootConversationId` on every Scout ask/flight.
+  2. **Immutable origin-message bindings:** Whenever an Antigravity thread
+     sends a Scout ask, the sidecar records an immutable
+     `originMessageId -> { antigravityConversationId, requesterActorId }`
+     binding in `${ANTIGRAVITY_EXECUTABLE_DATA_DIR}/state.json`. Client-supplied
+     message metadata cannot redirect delivery; outbound ask envelopes and
+     `scout-reply` task replies never self-echo or double-deliver, while genuine
+     `scout-conversation-reply` messages (`reply({ to })`) route unambiguously
+     by `replyToMessageId` even across concurrent sessions sharing one Scout DM.
+  3. **Per-child subagent-to-root fallback:** The sidecar preserves
+     `antigravityRootConversationId` from flight metadata and also records
+     `conversationRoots[childId] = rootConversationId` from
+     `agentapi get-conversation-metadata` (strictly per-child, never inherited
+     across distinct sessions). If a short-lived Antigravity subagent exits
+     before its Scout flight finishes, delivery falls back cleanly to its own
+     parent root thread.
+  4. **Explicit subscriptions:** Optional hot-reloaded
+     `${ANTIGRAVITY_EXECUTABLE_DATA_DIR}/subscriptions.json` for watching rooms,
+     channels (including peer `tell` FYIs), work items, or specific flights.
+- **Delivery & safety:** Wakes the originating thread via
+  `agentapi send-message --title=...` with bounded transient retries, a
+  persisted pending-delivery retry queue (independent of the SSE observation
+  watermark), sanitized error logging (never echoing command args/payloads),
+  durable dedupe in `state.json` (with protocol `waitingOn` blocker keys), and
+  explicit untrusted-data framing. `replyMode: "notify"` (the default for
+  `ask`) wakes automatically; `replyMode: "none"` opts out; `replyMode: "inline"`
+  (`wait: true`) returns synchronously to the tool call and only wakes via the
+  sidecar if the broker marks `requesterTimedOut: true`.
+
+### Integration plan when Antigravity ships SEP-3415 MCP Events
+
+Scout's `2026-07-28` MCP handler (`packages/mesh-extension/src/mcp-events.ts`
+and `packages/runtime/src/broker-mcp-events.ts`) already implements SEP-3415
+(`events/list`, `events/subscribe`, `events/unsubscribe`, `events/poll`,
+`events/stream`) for `flight.completed`, `work.waiting`, and `message.created`.
+Because `agy` already negotiates `2026-07-28`, transitioning requires three
+incremental steps with zero breaking changes:
+
+1. **Capability detection on `server/discover`:** When `agy` advertises
+   `io.modelcontextprotocol/events` in
+   `_meta["io.modelcontextprotocol/clientCapabilities"]` (or activates a
+   subscription via `events/subscribe` / `events/poll`), `scout mcp` records
+   that the caller session has native MCP Events delivery enabled.
+2. **Coexistence without double-wakeups:** `scout mcp` stamps
+   `metadata.deliveryMechanism = "mcp_events"` on flights/messages covered by an
+   active native SEP-3415 subscription for that Antigravity conversation.
+   `scout-events` yields for the originating target when
+   `metadata.deliveryMechanism === "mcp_events"` (or
+   `metadata.mcpEventDelivered === true`) while still serving independent
+   `subscriptions.json` watchers, older Antigravity versions, and
+   subagent-to-root fallbacks.
+3. **Full handoff across surfaces:** Once Antigravity supports SEP-3415 across
+   App, CLI (`events/poll` or `events/stream`), and Remote Agents
+   (`events/subscribe` webhooks), native MCP Events becomes the default delivery
+   path everywhere and the App-only sidecar can be retired or kept opt-in.
