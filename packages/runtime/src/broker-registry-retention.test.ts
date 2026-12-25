@@ -749,4 +749,41 @@ describe("registryRetentionPlan open-work index", () => {
     expect(result.agentIds).toContain("agent-0002");
     expect(enumerations).toBeLessThanOrEqual(4);
   });
+
+  test("excludes durably referenced agents and actors at plan time instead of churning write vetoes", async () => {
+    const runtime = createRuntime();
+    await runtime.upsertActor({ ...actor("owner-kept"), createdAt: NOW - 8 * DAY });
+    const kept = await seedStaleRegistration(runtime, { agentId: "agent-kept-durable" });
+    runtime.peek().agents["agent-kept-durable"]!.ownerId = "owner-kept";
+    await seedStaleRegistration(runtime, { agentId: "agent-actor-durable" });
+    await seedStaleRegistration(runtime, { agentId: "agent-free" });
+    await runtime.upsertActor({ ...actor("cardless-durable", "session"), createdAt: NOW - 8 * DAY });
+    await runtime.upsertActor({ ...actor("cardless-free", "session"), createdAt: NOW - 8 * DAY });
+
+    let seenAgentContext: ReadonlySet<string> | undefined;
+    let seenActorContext: { excludeAgentIds: ReadonlySet<string>; excludeEndpointIds: ReadonlySet<string> } | undefined;
+
+    const result = registryRetentionPlan(runtime.snapshot(), {
+      nodeId: LOCAL,
+      now: NOW,
+      durableReferencedAgentIds: (_candidates, ctx) => {
+        seenAgentContext = ctx.excludeEndpointIds;
+        return new Set(["agent-kept-durable"]);
+      },
+      durableReferencedActorIds: (_candidates, ctx) => {
+        seenActorContext = ctx;
+        return new Set(["agent-actor-durable", "cardless-durable"]);
+      },
+    });
+
+    expect(seenAgentContext?.has(kept.endpointId)).toBe(true);
+    // agent-kept-durable was dropped before actor planning, so it is excluded from excludeAgentIds
+    // and its ownerId ("owner-kept") is protected as a referenced actor.
+    expect(seenActorContext?.excludeAgentIds.has("agent-kept-durable")).toBe(false);
+    expect(seenActorContext?.excludeAgentIds.has("agent-actor-durable")).toBe(true);
+    expect(seenActorContext?.excludeAgentIds.has("agent-free")).toBe(true);
+
+    expect(result.agentIds).toEqual(["agent-actor-durable", "agent-free"]);
+    expect(result.actorIds).toEqual(["agent-free", "cardless-free"]);
+  });
 });
