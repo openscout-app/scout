@@ -670,6 +670,26 @@ function initializeWorkReadIndexes(db: ControlPlaneSqliteDatabase) {
       db.exec(`ALTER TABLE store_meta ADD COLUMN work_count INTEGER NOT NULL DEFAULT 0;
         UPDATE store_meta SET work_count = (SELECT COUNT(*) FROM work) WHERE singleton = 1;`);
     }
+    // Coordination totals count asks with no work item. The seed and the
+    // triggers land together, so the count never misses a write between them.
+    if (!columns.some(column => column.name === "unlinked_invocation_count")) {
+      db.exec(`ALTER TABLE store_meta ADD COLUMN unlinked_invocation_count INTEGER NOT NULL DEFAULT 0;
+        UPDATE store_meta SET unlinked_invocation_count = (SELECT COUNT(*) FROM invocation WHERE work_id IS NULL)
+          WHERE singleton = 1;`);
+    }
+    db.exec(`CREATE TRIGGER IF NOT EXISTS invocation_unlinked_insert AFTER INSERT ON invocation
+        WHEN NEW.work_id IS NULL BEGIN
+        UPDATE store_meta SET unlinked_invocation_count = unlinked_invocation_count + 1 WHERE singleton = 1;
+      END;
+      CREATE TRIGGER IF NOT EXISTS invocation_unlinked_delete AFTER DELETE ON invocation
+        WHEN OLD.work_id IS NULL BEGIN
+        UPDATE store_meta SET unlinked_invocation_count = unlinked_invocation_count - 1 WHERE singleton = 1;
+      END;
+      CREATE TRIGGER IF NOT EXISTS invocation_unlinked_update AFTER UPDATE ON invocation
+        WHEN (OLD.work_id IS NULL) <> (NEW.work_id IS NULL) BEGIN
+        UPDATE store_meta SET unlinked_invocation_count = unlinked_invocation_count
+          + CASE WHEN NEW.work_id IS NULL THEN 1 ELSE -1 END WHERE singleton = 1;
+      END;`);
     db.exec(`CREATE TRIGGER IF NOT EXISTS work_count_insert AFTER INSERT ON work BEGIN
         UPDATE store_meta SET work_count = work_count + 1 WHERE singleton = 1;
       END;

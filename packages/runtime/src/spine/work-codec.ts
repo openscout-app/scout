@@ -381,6 +381,27 @@ export function readWorkEdges(db: ControlPlaneSqliteDatabase, id: string): WorkE
   return edges;
 }
 
+export const WORK_ROWS_SQL = "SELECT id, rev, data_json FROM work WHERE id IN (SELECT value FROM json_each(?1))";
+export const WORK_EDGES_BATCH_SQL =
+  "SELECT source_id, kind, target_id FROM work_edge WHERE source_id IN (SELECT value FROM json_each(?1))";
+
+/**
+ * Reads a page of work rows and their edges in two statements, in the shape
+ * `readWorkRow` serves one, keyed by id. Missing ids are absent.
+ */
+export function readWorkRows(db: ControlPlaneSqliteDatabase, ids: readonly string[]): Map<string, WorkRead> {
+  const out = new Map<string, WorkRead>();
+  if (ids.length === 0) return out;
+  const list = JSON.stringify([...new Set(ids)]);
+  for (const row of db.query<{ id: string; rev: number; data_json: string }>(WORK_ROWS_SQL).all(list)) {
+    out.set(row.id, { ...(JSON.parse(row.data_json) as StoredWorkData), rev: row.rev, needs: [], feedsBackTo: [] });
+  }
+  const edges = db.query<{ source_id: string; kind: WorkEdgeKind; target_id: string }>(WORK_EDGES_BATCH_SQL).all(list);
+  edges.sort((a, b) => (a.kind < b.kind ? -1 : a.kind > b.kind ? 1 : a.target_id < b.target_id ? -1 : a.target_id > b.target_id ? 1 : 0));
+  for (const edge of edges) out.get(edge.source_id)?.[edge.kind].push(edge.target_id);
+  return out;
+}
+
 /** Reads one work row in the shape the Spine reader serves, or null. */
 export function readWorkRow(db: ControlPlaneSqliteDatabase, id: string): WorkRead | null {
   const row = db.query<WorkRow>(WORK_ROW_SQL).get(id);
