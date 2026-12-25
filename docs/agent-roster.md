@@ -35,7 +35,8 @@ display name or session:
 - **Freeing when gone.** A number frees when the runtime has not listed its
   agent for ten minutes, because the agent was deleted or retired. If the
   agent comes back inside the ten minutes, it keeps its number. A mesh agent
-  whose peer is offline is still listed, so it keeps its number.
+  whose peer is offline is still listed, so it keeps its number, unless a
+  full roster takes it back (see Capacity).
 - **Freeing when idle.** A number also frees after 30 days with no activity
   (`ROSTER_IDLE_FREE_MS`). The 30 days count from the agent's latest
   activity, or from when it took its number if that is later, so an imported
@@ -50,8 +51,13 @@ display name or session:
   agent active.
 - **Reuse.** A freed number goes to the next new agent only when every lower
   number is held.
-- **Capacity.** The roster holds 999 numbers. When all of them are held, a
-  new agent gets no number and the runtime logs that the roster is full.
+- **Capacity.** The roster holds 999 numbers. When all of them are held and
+  an active agent has no number, the runtime takes back numbers from listed
+  agents with no activity in the last seven days: stale registrations first
+  (superseded locally, or a mesh agent whose peer has gone quiet), then the
+  longest idle. It takes back only as many as the new agents need, and only
+  numbers it gave on its own. When no such number is left, a new agent gets
+  no number and the runtime logs that the roster is full.
 
 ## Project codes
 

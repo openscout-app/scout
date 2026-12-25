@@ -366,6 +366,40 @@ describe("AgentRosterService assignment", () => {
     expect(service.list().capacity).toEqual({ max: 999, held: 999 });
     expect(logs.some((line) => line.includes("roster is full"))).toBe(true);
   });
+
+  test("a full roster gives active newcomers the numbers of agents idle past the active window, stale registrations first", () => {
+    const { service, add, clock, registry } = setup();
+    for (let index = 0; index < 999; index++) add(`agent.${index}`, `a${index}`, null, START + index);
+    expect(service.reconcile().assigned).toHaveLength(999);
+
+    // Ten days on: every holder is outside the seven-day window but inside the 30-day idle clock.
+    clock.now = START + 10 * DAY;
+    for (const id of ["agent.700", "agent.800", "agent.900"]) {
+      registry.agents[id]!.metadata = { ...registry.agents[id]!.metadata, staleLocalRegistration: true, staleMeshRegistration: true };
+    }
+    registry.agents["agent.0"]!.metadata = { ...registry.agents["agent.0"]!.metadata, lastSeenAt: clock.now };
+    // With no one waiting, a full roster keeps every number.
+    expect(service.reconcile()).toMatchObject({ freed: [], assigned: [], unnumbered: 0 });
+
+    for (let index = 0; index < 5; index++) add(`new.${index}`, `n${index}`, null, clock.now + index);
+    const result = service.reconcile();
+    expect(result.freed).toEqual([
+      { agentId: "agent.700", number: 701, reason: "reclaimed" },
+      { agentId: "agent.800", number: 801, reason: "reclaimed" },
+      { agentId: "agent.900", number: 901, reason: "reclaimed" },
+      // agent.0 was seen today, so the longest idle after the stale ones are agent.1 and agent.2.
+      { agentId: "agent.1", number: 2, reason: "reclaimed" },
+      { agentId: "agent.2", number: 3, reason: "reclaimed" },
+    ]);
+    expect(result.assigned.map((entry) => [entry.agentId, entry.number])).toEqual([
+      ["new.0", 2], ["new.1", 3], ["new.2", 701], ["new.3", 801], ["new.4", 901],
+    ]);
+    expect(result.unnumbered).toBe(0);
+    expect(service.entry("agent.0")?.number).toBe(1);
+    expect(service.list().capacity).toEqual({ max: 999, held: 999 });
+    // The reclaimed agents are idle, so they do not come back as newcomers and take a number back.
+    expect(service.reconcile()).toMatchObject({ freed: [], assigned: [], unnumbered: 0 });
+  });
 });
 
 describe("AgentRosterService project codes", () => {

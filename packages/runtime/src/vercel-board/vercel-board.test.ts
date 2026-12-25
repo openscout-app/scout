@@ -2186,3 +2186,31 @@ test("a read-only outbox queues nothing", async () => {
   expect(h.store.outboxCounts("c1")).toMatchObject({ pending: 0, failed: 0 });
   expect(writesOf(h.board)).toEqual([]);
 });
+
+test("a connection's loops and sleeps hold only their pending timers, not one per pass", async () => {
+  const h = serviceHarness();
+  await h.connect();
+  type Internals = {
+    live: Map<string, { timers: Iterable<unknown>; abort: AbortController }>;
+    every(live: unknown, ms: number, work: () => Promise<void>): void;
+    sleep(live: unknown, ms: number): Promise<void>;
+  };
+  const internals = h.service as unknown as Internals;
+  const live = internals.live.get("c1")!;
+  const pending = () => [...live.timers].length;
+  const before = pending();
+  let passes = 0;
+  internals.every(live, 0, async () => { passes += 1; });
+  for (let i = 0; i < 20; i += 1) await internals.sleep(live, 1);
+  // The broker held 2,909 live Timeouts after 21 minutes: every pass of every loop kept its spent timer here.
+  expect(passes).toBeGreaterThan(5);
+  expect(pending()).toBeLessThanOrEqual(before + 1);
+  const listeners: string[] = [];
+  const signal = live.abort.signal;
+  const add = signal.addEventListener.bind(signal);
+  const remove = signal.removeEventListener.bind(signal);
+  signal.addEventListener = ((type: string, ...rest: never[]) => { listeners.push(type); return add(type, ...rest); }) as typeof signal.addEventListener;
+  signal.removeEventListener = ((type: string, ...rest: never[]) => { listeners.splice(listeners.indexOf(type), 1); return remove(type, ...rest); }) as typeof signal.removeEventListener;
+  for (let i = 0; i < 10; i += 1) await internals.sleep(live, 1);
+  expect(listeners).toEqual([]);
+});

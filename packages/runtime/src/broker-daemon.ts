@@ -1516,13 +1516,13 @@ const workItemStore = new BrokerWorkItemStore({
   newestFlightForWork: workId => journal.newestFlightForWork(workId),
   durableCurrentFlight: id => journal.getCurrentFlightForInvocation(id),
   createId: createRuntimeId,
-  warn: (message, error) => console.warn(message, error),
+  warn: (message, error) => (error === undefined ? console.warn(message) : console.warn(message, error)),
   operatorActorId,
 });
 const recordDeliveryWorkItemIfNeeded = workItemStore.recordDeliveryWorkItemIfNeeded;
 const deliveryWorkItemResolutionForTell = workItemStore.deliveryWorkItemResolutionForTell;
 const promoteInvocationFlightToWork = workItemStore.promoteInvocationFlightToWork;
-let workPromotionRecovery: Promise<void> | undefined;
+let workPromotionRecovery: Promise<unknown> | undefined;
 function recoverTerminalWorkPromotions(): void {
   if (workPromotionRecovery) return;
   workPromotionRecovery = workItemStore.recoverTerminalWorkPromotions(journal.listPendingWorkPromotionFlights())
