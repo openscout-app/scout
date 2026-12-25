@@ -13,7 +13,7 @@ export function stageExtensionChannel(output, bundled = false) {
   if (digest(resolve(source,'extension-channel-io.ts')) !== adapter || digest(resolve(source,'extension-channel-native.c')) !== shim) throw Error('extension channel qualification source changed');
   mkdirSync(output, {recursive:true});
   if (bundled) {
-    const result = spawnSync('bun', ['build',resolve(source,'extension-channel-host.ts'),'--target=bun','--format=esm','--outfile',resolve(output,'extension-channel-host.mjs')], {stdio:'inherit'});
+    const result = spawnSync('bun', ['build',resolve(source,'extension-channel-host.ts'),'--target=bun','--format=esm','--minify','--outfile',resolve(output,'extension-channel-host.mjs')], {stdio:'inherit'});
     if (result.status !== 0) throw Error('extension channel sidecar build failed');
   }
   copyFileSync(resolve(source,'extension-channel-native.c'),resolve(output,'extension-channel-native.c'));
