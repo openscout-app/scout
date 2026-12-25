@@ -14,7 +14,7 @@ import {
   createPlainTextContent,
   resolveToolCurrentDirectory,
 } from "../helpers.ts";
-import { parseStartTargetLabel, AGENT_CANDIDATE_LIMIT } from "../agent-directory.ts";
+import { parseStartTargetLabel, sessionRadarRef, AGENT_CANDIDATE_LIMIT } from "../target-text.ts";
 import type { McpServerContext } from "../context.ts";
 import {
   extractScoutSearchFilters,
@@ -32,11 +32,13 @@ import {
   type ObservedSessionRadar,
 } from "@openscout/protocol";
 import { requestScoutBrokerJson } from "@openscout/runtime/client";
-import { loadScoutMeshOverview, type ScoutMeshMachine, type ScoutMeshOverview } from "../../lib/core/mesh/overview.ts";
+import type { ScoutMeshMachine, ScoutMeshOverview } from "../../lib/core/mesh/overview.ts";
 import { basename, resolve } from "node:path";
 import * as z from "zod/v4";
-import { readObservedSessionRadar } from "../../lib/core/runtime-read.ts";
-import { sessionRadarRef } from "../radar-text.ts";
+import { lazyCall } from "../lazy.ts";
+
+const loadScoutMeshOverview = lazyCall(() => import("../../lib/core/mesh/overview.ts"), "loadScoutMeshOverview");
+const readObservedSessionRadar = lazyCall(() => import("../../lib/core/runtime-read.ts"), "readObservedSessionRadar");
 
 export function registerAgentDiscoveryTools(ctx: McpServerContext): void {
   ctx.registerTool(

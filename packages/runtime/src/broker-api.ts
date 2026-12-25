@@ -1,5 +1,6 @@
 import { isLocalBrokerOrigin, requireBrokerNetworkTransport } from "./broker-transport.js";
 export { isLocalBrokerOrigin, requireBrokerNetworkTransport } from "./broker-transport.js";
+export { resolveBrokerSocketPathForBaseUrl } from "./broker-socket-path.js";
 import type { BudgetQuery } from "./broker-budget.js";
 import { existsSync } from "node:fs";
 import { request as httpRequest } from "node:http";

@@ -3,7 +3,7 @@ import {
   ScoutBrokerHttpError,
   type ScoutBrokerJsonRequestOptions,
 } from "@openscout/runtime/client";
-import { resolveBrokerSocketPathForBaseUrl } from "@openscout/runtime/daemon";
+import { resolveBrokerSocketPathForBaseUrl } from "@openscout/runtime/client";
 
 import { ScoutCliError } from "../../shared/errors.ts";
 import { resolveScoutBrokerUrl } from "./url.ts";

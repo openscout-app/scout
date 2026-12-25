@@ -1,6 +1,6 @@
 import { SHOW_ID_PATTERN, type ScoutShowVisibilityResult } from "@openscout/protocol";
 import { requestScoutBrokerJson, ScoutBrokerHttpError } from "@openscout/runtime/client";
-import { resolveBrokerSocketPathForBaseUrl } from "@openscout/runtime/daemon";
+import { resolveBrokerSocketPathForBaseUrl } from "@openscout/runtime/client";
 import * as z from "zod/v4";
 
 export const showVisibilityId = z.string().regex(SHOW_ID_PATTERN);

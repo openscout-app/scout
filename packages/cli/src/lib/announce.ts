@@ -1,6 +1,6 @@
 import { scoutBrokerPaths } from "@openscout/protocol";
 import { announcementResult, requestScoutBrokerJson, type AnnouncementInput } from "@openscout/runtime/client";
-import { resolveBrokerSocketPathForBaseUrl } from "@openscout/runtime/daemon";
+import { resolveBrokerSocketPathForBaseUrl } from "@openscout/runtime/client";
 
 export async function sendAnnouncement(baseUrl: string, body: AnnouncementInput) {
   const result = await requestScoutBrokerJson<unknown>(baseUrl, scoutBrokerPaths.v1.announce, {

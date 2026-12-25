@@ -11,7 +11,7 @@ import {
 } from "@openscout/runtime/mesh";
 import { epochMs, type NodeDefinition } from "@openscout/protocol";
 import { requestScoutBrokerJson } from "@openscout/runtime/client";
-import { resolveBrokerSocketPathForBaseUrl } from "@openscout/runtime/daemon";
+import { resolveBrokerSocketPathForBaseUrl } from "@openscout/runtime/client";
 import { createMeshPeerFetch, isMeshPeerTrustError, type MeshPeerFetch } from "@openscout/runtime/mesh-peer-client";
 import { resolveScoutBrokerUrl } from "../broker/url.ts";
 import { resolveScoutMachines } from "./machine-selector.ts";

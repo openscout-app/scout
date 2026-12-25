@@ -8,7 +8,7 @@ import {
   buildScoutFollowArtifacts,
   resolveToolCurrentDirectory,
 } from "../helpers.ts";
-import { metadataStringValue } from "../agent-directory.ts";
+import { metadataStringValue } from "../target-text.ts";
 import type { McpServerContext } from "../context.ts";
 import {
   CHECKPOINT_SHOW_MEDIA_TYPE,
@@ -19,12 +19,11 @@ import {
   type WorkTopologyMember,
 } from "@openscout/protocol";
 import { isLoopbackProofOrigin, requestScoutBrokerJson } from "@openscout/runtime/client";
-import { resolveBrokerSocketPathForBaseUrl } from "@openscout/runtime/daemon";
+import { resolveBrokerSocketPathForBaseUrl } from "@openscout/runtime/client";
 import { readBrokerDecisions } from "../../lib/core/decisions.ts";
 import { readBoardForTool } from "../tools/board-tools.ts";
-import { cancelScoutFlight } from "../../lib/core/broker/flights.ts";
-import { describeScoutChannelRead } from "../../lib/core/broker/messages.ts";
-import { loadScoutBrokerContext, type ScoutFlightRecord } from "../../lib/core/broker/transport.ts";
+import { deferred, lazyCall } from "../lazy.ts";
+import type { ScoutFlightRecord } from "../../lib/core/broker/transport.ts";
 import {
   deriveFlightLifecycle,
   detectBeforeAfterPairs,
@@ -38,17 +37,25 @@ import {
   type ScoutMcpAppWorkArtifact,
   type ScoutMcpAppWorkSnapshot,
 } from "../mcp-apps.ts";
-import { loadScoutMeshOverview } from "../../lib/core/mesh/overview.ts";
 import { chatListeningRequest } from "../../lib/core/chat-listening.ts";
 import { basename, resolve } from "node:path";
-import { createScoutComputerClient, createScoutWindowManager } from "@openscout/runtime";
-import { readObservedSessionBrief, readObservedSessionFleetRadar, readObservedSessionRadar } from "../../lib/core/runtime-read.ts";
+import type { ScoutComputerClient } from "@openscout/runtime";
+import type { WindowToolManager } from "../tools/window-tools.ts";
+
+const runtimeRead = deferred(() => import("../../lib/core/runtime-read.ts"));
+const cancelScoutFlight = lazyCall(() => import("../../lib/core/broker/flights.ts"), "cancelScoutFlight");
+const describeScoutChannelRead = lazyCall(() => import("../../lib/core/broker/messages.ts"), "describeScoutChannelRead");
+const loadScoutBrokerContext = lazyCall(() => import("../../lib/core/broker/transport.ts"), "loadScoutBrokerContext");
+const loadScoutMeshOverview = lazyCall(() => import("../../lib/core/mesh/overview.ts"), "loadScoutMeshOverview");
+const readObservedSessionBrief = lazyCall(runtimeRead, "readObservedSessionBrief");
+const readObservedSessionFleetRadar = lazyCall(runtimeRead, "readObservedSessionFleetRadar");
+const readObservedSessionRadar = lazyCall(runtimeRead, "readObservedSessionRadar");
 
 export function registerScoutMcpAppSurfaces(
   ctx: McpServerContext,
   surfaces: {
-    computerClient: ReturnType<typeof createScoutComputerClient>;
-    windowManager: ReturnType<typeof createScoutWindowManager>;
+    computerClient: ScoutComputerClient;
+    windowManager: WindowToolManager;
   },
 ): void {
   const { computerClient, windowManager } = surfaces;
@@ -761,7 +768,7 @@ export function registerScoutMcpAppSurfaces(
         return { view: "room", roomId, senderId: resolvedSenderId, ...roomData };
       }
       if (view === "channel") {
-        const target = describeScoutChannelRead(channel);
+        const target = await describeScoutChannelRead(channel);
         const base = { view: "channel", ...target, senderId: resolvedSenderId };
         try {
           const messages = await ctx.deps.loadMessages({

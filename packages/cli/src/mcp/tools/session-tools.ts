@@ -10,11 +10,16 @@ import { SCOUT_RADAR_TOOL_META } from "../mcp-apps.ts";
 import { resolve } from "node:path";
 import { OBSERVED_SESSION_BRIEF_SCHEMA, OBSERVED_SESSION_FLEET_RADAR_SCHEMA, OBSERVED_SESSION_RADAR_SCHEMA } from "@openscout/protocol";
 import * as z from "zod/v4";
-import { renderObservedSessionFleetRadar } from "../../lib/ui/terminal/radar.ts";
-import { renderObservedSessionBrief } from "../../lib/ui/terminal/peek.ts";
+import { deferred, lazyCall } from "../lazy.ts";
 import { parseRadarSinceSeconds, resolveRadarProjectFilter } from "../../lib/core/radar-filters.ts";
-import { readObservedSessionBrief, readObservedSessionFleetRadar, readObservedSessionRadar } from "../../lib/core/runtime-read.ts";
-import { renderSessionRadarText } from "../radar-text.ts";
+
+const runtimeRead = deferred(() => import("../../lib/core/runtime-read.ts"));
+const readObservedSessionBrief = lazyCall(runtimeRead, "readObservedSessionBrief");
+const readObservedSessionFleetRadar = lazyCall(runtimeRead, "readObservedSessionFleetRadar");
+const readObservedSessionRadar = lazyCall(runtimeRead, "readObservedSessionRadar");
+const renderObservedSessionBrief = lazyCall(() => import("../../lib/ui/terminal/peek.ts"), "renderObservedSessionBrief");
+const renderObservedSessionFleetRadar = lazyCall(() => import("../../lib/ui/terminal/radar.ts"), "renderObservedSessionFleetRadar");
+const renderSessionRadarText = lazyCall(() => import("../radar-text.ts"), "renderSessionRadarText");
 
 export function registerExternalSessionTools(ctx: McpServerContext): void {
   const EXTERNAL_SESSION_TOOL_TITLES = {
@@ -410,7 +415,7 @@ export function registerSessionRadarTools(ctx: McpServerContext): void {
           ...(limit !== undefined ? { limit } : {}),
         });
         return {
-          content: createPlainTextContent(renderObservedSessionFleetRadar(fleet)),
+          content: createPlainTextContent(await renderObservedSessionFleetRadar(fleet)),
           structuredContent: fleet,
         };
       }
@@ -425,7 +430,7 @@ export function registerSessionRadarTools(ctx: McpServerContext): void {
         ...(limit !== undefined ? { limit } : {}),
       });
       return {
-        content: createPlainTextContent(renderSessionRadarText(radar)),
+        content: createPlainTextContent(await renderSessionRadarText(radar)),
         structuredContent: radar,
       };
     },
@@ -462,7 +467,7 @@ export function registerSessionRadarTools(ctx: McpServerContext): void {
         ...(nativeSessionId !== undefined ? { nativeSessionId } : {}),
       });
       return {
-        content: createPlainTextContent(renderObservedSessionBrief(brief)),
+        content: createPlainTextContent(await renderObservedSessionBrief(brief)),
         structuredContent: brief,
       };
     },

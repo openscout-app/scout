@@ -2,7 +2,7 @@ import "./bun-bootstrap.js";
 import type { RuntimeEnv, RuntimePlatform } from "./portable-types.js";
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
-import { homedir, networkInterfaces, tmpdir, type NetworkInterfaceInfo } from "node:os";
+import { homedir, networkInterfaces, type NetworkInterfaceInfo } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -13,7 +13,7 @@ import type {
   ScoutBrokerChildServiceSnapshots,
   ScoutBrokerJsonRequestTrace,
 } from "./broker-api.js";
-import { isLocalBrokerOrigin, requestScoutBrokerJsonWithTrace } from "./broker-api.js";
+import { requestScoutBrokerJsonWithTrace } from "./broker-api.js";
 import { CONTROL_PLANE_SCHEMA_VERSION } from "./schema-version.js";
 import { openControlPlaneSqliteDatabase } from "./sqlite-adapter.js";
 import {
@@ -69,7 +69,9 @@ export {
 };
 import { readTailscaleSelfWebHostsSync } from "./tailscale.js";
 import { managedInstallSourceForPath, managedLaunchAgentInstall, recordManagedInstall } from "./managed-installs.js";
-import { OPENSCOUT_PORTS, resolveBrokerControlUrl, resolveBrokerPort } from "./local-config.js";
+import { isTmpPath, resolveBrokerListenPort, resolveBrokerListenSocketPath } from "./broker-socket-path.js";
+export { buildDefaultBrokerSocketPath, resolveBrokerSocketPathForBaseUrl } from "./broker-socket-path.js";
+import { OPENSCOUT_PORTS, resolveBrokerControlUrl } from "./local-config.js";
 import {
   expandHomePath,
   isExecutablePath,
@@ -80,15 +82,6 @@ import {
   defaultServiceAdapterForPlatform,
   type RuntimeServiceAdapterKind,
 } from "./runtime-adapters.js";
-
-/** True for paths under /tmp, /private/tmp, or os.tmpdir() — transient dirs. */
-function isTmpPath(p: string): boolean {
-  if (/^\/(?:private\/)?tmp(?:\/|$)/.test(p)) return true;
-  const sysTmp = tmpdir().replace(/\/+$/, "");
-  if (!sysTmp) return false;
-  const privateSysTmp = sysTmp.startsWith("/private/") ? sysTmp.slice("/private".length) : `/private${sysTmp}`;
-  return p === sysTmp || p.startsWith(`${sysTmp}/`) || p === privateSysTmp || p.startsWith(`${privateSysTmp}/`);
-}
 
 export type BrokerServiceMode = "dev" | "prod" | "custom";
 export type BrokerHealthTransport = ScoutBrokerJsonRequestTrace["transport"] | "in_process";
@@ -357,10 +350,6 @@ export function buildLocalBrokerControlUrl(host = DEFAULT_BROKER_HOST, port = DE
   return buildDefaultBrokerUrl(localBrokerControlHost(host), port);
 }
 
-export function buildDefaultBrokerSocketPath(runtimeDirectory: string): string {
-  return join(runtimeDirectory, "broker.sock");
-}
-
 export const DEFAULT_BROKER_URL = buildDefaultBrokerUrl();
 
 /** Same-machine broker API URL — ~/.openscout/config.json (+ env overlays). */
@@ -368,16 +357,6 @@ export function resolveScoutBrokerControlUrl(
   _config: BrokerServiceConfig = resolveBrokerServiceConfig(),
 ): string {
   return resolveBrokerControlUrl();
-}
-
-/** Never infer a socket from an advertised peer URL, even our own. */
-export function resolveBrokerSocketPathForBaseUrl(
-  baseUrl: string,
-  config: BrokerServiceConfig = resolveBrokerServiceConfig(),
-): string | null {
-  const url = new URL(baseUrl);
-  return isLocalBrokerOrigin(url) && Number(url.port || 80) === config.brokerPort
-    ? config.brokerSocketPath : null;
 }
 
 function runtimePackageDir(): string {
@@ -563,12 +542,9 @@ export function resolveBrokerServiceConfig(): BrokerServiceConfig {
     () => readPersistedAdvertiseScope(supportDirectory),
   );
   const brokerHost = resolveBrokerHost(advertiseScope);
-  const brokerPort = Number.parseInt(process.env.OPENSCOUT_BROKER_PORT ?? String(resolveBrokerPort()), 10);
+  const brokerPort = resolveBrokerListenPort();
   const brokerUrl = resolveBrokerUrl(brokerHost, brokerPort, advertiseScope);
-  const brokerSocketPath = process.env.OPENSCOUT_BROKER_SOCKET_PATH?.trim()
-    || (process.env.OPENSCOUT_SUPPORT_DIRECTORY?.trim() && isTmpPath(supportDirectory)
-      ? buildDefaultBrokerSocketPath(runtimeDirectory)
-      : deriveOpenScoutInstanceLayout().brokerSocketPath);
+  const brokerSocketPath = resolveBrokerListenSocketPath();
   const launchAgentPath = join(homedir(), "Library", "LaunchAgents", `${label}.plist`);
 
   return {

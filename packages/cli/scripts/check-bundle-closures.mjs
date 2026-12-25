@@ -10,6 +10,8 @@ export const DEFAULT_CLOSURE_BUDGETS = [
   { id: "cli-main-dispatch", entry: "main.mjs", dynamicChain: COMMAND_DISPATCH, maxBytes: 210 * 1024 },
   { id: "who-read", entry: "main.mjs", dynamicChain: [...COMMAND_DISPATCH, /^chunk-who-/, /^chunk-directory-/], maxBytes: 490 * 1024 },
   { id: "hosts-read", entry: "main.mjs", dynamicChain: [...COMMAND_DISPATCH, /^chunk-hosts-/, /^chunk-overview-/], maxBytes: 420 * 1024 },
+  { id: "mcp-bridge", entry: "main.mjs", dynamicChain: [...COMMAND_DISPATCH, /^chunk-mcp-/, /^chunk-launch-/, /^chunk-stdio-http-bridge-/], maxBytes: 150 * 1024 },
+  { id: "mcp-server", entry: "main.mjs", dynamicChain: [...COMMAND_DISPATCH, /^chunk-mcp-/, /^chunk-launch-/, /^chunk-scout-mcp-/], maxBytes: 1400 * 1024 },
   { id: "statusline-entry", entry: "statusline.mjs", maxBytes: 45 * 1024 },
   { id: "statusline-total", entry: "statusline.mjs", includeDynamicMatch: /^chunk-statusline-/, maxBytes: 95 * 1024 },
   { id: "chat-entry", entry: "chat.mjs", maxBytes: 60 * 1024 },

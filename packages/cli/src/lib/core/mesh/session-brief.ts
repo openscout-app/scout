@@ -255,21 +255,20 @@ export async function readObservedSessionBriefOnMachine(
  * When a caller passes a remote nodeId (directly via `--node` or inside a
  * canonical `<nodeId>/<harness>/<nativeSessionId>` ref) without `--on`, check
  * whether that nodeId is a known remote mesh peer so `scout peek` routes there
- * automatically. Returns `null` when it is the local node or unknown.
+ * automatically. `remote` is `null` when it is the local node or unknown.
  */
-export async function findRemoteMachineForNodeId(
+export async function locateNodeId(
   nodeId: string,
   deps: ScoutRecentDeps = {},
-): Promise<NodeDefinition | null> {
+): Promise<{ localNodeId: string | null; remote: NodeDefinition | null }> {
   try {
     const { localNode, knownNodes } = await loadScoutMachineInventory({
       ...deps,
       timeoutMs: Math.min(deps.timeoutMs ?? MESH_SESSION_BRIEF_TIMEOUT_MS, 3_000),
     });
-    if (nodeId === localNode.id) return null;
-    return knownNodes[nodeId] ?? null;
+    return { localNodeId: localNode.id, remote: nodeId === localNode.id ? null : knownNodes[nodeId] ?? null };
   } catch {
-    return null;
+    return { localNodeId: null, remote: null };
   }
 }
 

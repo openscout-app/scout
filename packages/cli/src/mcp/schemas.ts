@@ -1,4 +1,4 @@
-import { searchScoutAgentsForMcp } from "./agent-directory.ts";
+import type { searchScoutAgentsForMcp } from "./agent-directory.ts";
 import {
   type AgentRosterTag,
   type ScoutTaskReply,
@@ -21,11 +21,11 @@ import {
   type ObservedSessionRadar,
   type ProviderExecutionIdentity,
 } from "@openscout/protocol";
-import { readBrokerDecisions } from "../lib/core/decisions.ts";
+import type { readBrokerDecisions } from "../lib/core/decisions.ts";
 import { SCOUT_ERROR_ORIGINS } from "../lib/core/broker/broker-capability.ts";
 import type { DirectHarnessRunner, FallbackRunReporter } from "../lib/core/broker/direct-fallback.ts";
 import type { AskRuntimeRetryOptions } from "../lib/core/broker/ask-runtime-retry.ts";
-import { lookupScoutAskRequestReceipt } from "../lib/core/broker/request-receipt.ts";
+import type { lookupScoutAskRequestReceipt } from "../lib/core/broker/request-receipt.ts";
 import type { ScoutMeshOverview } from "../lib/core/mesh/overview.ts";
 import type { CrewRoleAskResolution } from "@openscout/runtime/crew";
 import type { LiveTerminalDetection, LiveTerminalSession } from "@openscout/runtime/harnesses";
@@ -42,7 +42,7 @@ import type {
   ScoutStructuredMessagePostResult,
 } from "../lib/core/broker/service.ts";
 import type { ScoutInvocationLifecycleRecord } from "../lib/core/broker/flights.ts";
-import {
+import type {
   moveScoutWorkItem,
   claimScoutWorkItem,
   planScoutWorkSwarm,
@@ -55,9 +55,9 @@ import {
   readScoutDerivedRecord,
   writeScoutDerivedRecord,
   readScoutDerivedPending,
-  type ScoutTrackedWorkItem,
-  type ScoutWorkItemUpdate,
-  type ScoutWorkItemInput,
+  ScoutTrackedWorkItem,
+  ScoutWorkItemUpdate,
+  ScoutWorkItemInput,
 } from "../lib/core/broker/board.ts";
 import type {
   ScoutAgentBrokerFeed,
@@ -74,11 +74,11 @@ import type { ScoutTailRecentResult, TailEventKind } from "../lib/core/tail.ts";
 import type { ScoutAskHandler } from "../lib/core/broker/ask.ts";
 import {
   ASK_ERROR_CODES,
+  DEFAULT_INLINE_ASK_TIMEOUT_SECONDS,
   INLINE_ASK_WAIT_STATUSES,
   type ScoutAskReplyMode,
   type ScoutAskReceipt,
 } from "../lib/core/broker/ask-types.ts";
-import { DEFAULT_INLINE_ASK_TIMEOUT_SECONDS } from "../lib/core/broker/ask-inline.ts";
 import type {
   ReadNormalizedSessionOptions,
   ReadObservedSessionBriefOptions,
