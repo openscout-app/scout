@@ -996,6 +996,17 @@ describe("Phase 1: Codex managed daemon and mid-turn desktop steering", () => {
       expect(codex.app.calls).toEqual(["ping"]);
     });
 
+    test("a later steer with the same words is sent, not taken for the one that missed its turn", async () => {
+      let first = true;
+      await using codex = await codexApp({ onDraft: () => { if (first) codex.app.activity = "idle"; first = false; } });
+      expect(await codex.send()).toMatchObject({ ok: false, reason: "no_active_turn" });
+      codex.app.drafts[SESSION] = "";
+      await codex.recorded("steer now");
+      codex.app.activity = "busy";
+      expect(await codex.send()).toMatchObject({ ok: true });
+      expect(codex.app.sent).toEqual([{ thread: SESSION, text: "steer now" }]);
+    });
+
     test("a new message replaces text Scout left, which is not a person's draft", async () => {
       let first = true;
       await using codex = await codexApp({ onDraft: () => { if (first) codex.app.activity = "idle"; first = false; } });

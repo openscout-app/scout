@@ -1383,14 +1383,18 @@ async function openCodexThread(sessionId: string): Promise<void> {
   await execSystemFile("open", ["-u", `codex://threads/${encodeURIComponent(sessionId)}`], { timeoutMs: 5_000, maxStdoutBytes: 4 * 1024 });
 }
 
+/** How long a held ask is retried; `invoke.ts` gives up after the same time. */
+const CODEX_APP_RETRY_MS = 30 * 60_000;
+
 /** After a refusal on the opened thread, how long before Scout may bring it forward again. */
 const CODEX_APP_REOPEN_COOLDOWN_MS = 5 * 60_000;
 
 export type CodexAppState = {
   /** The last delivery's hold on the app. There is one window, so they take turns. */
   turn: Promise<unknown>;
-  /** Text Scout put in a thread's composer and did not submit, by thread, with the transcript's size at the time. */
-  unsent: Map<string, { body: string; offset: number }>;
+  /** Text Scout put in a thread's composer and did not submit, by thread, with the transcript's size at the time.
+   * `retryUntil` is set when the caller will try the same message again; only then does a copy a person sent count as it. */
+  unsent: Map<string, { body: string; offset: number; retryUntil: number }>;
   /** Threads that were opened and refused, with the refusal and when to try again. */
   refused: Map<string, { until: number; refusal: InPlaceDelivery }>;
 };
@@ -1492,7 +1496,7 @@ async function submitInCodexApp(
   // Someone in the thread may have sent the text Scout left there. That is the
   // delivery; typing it again would send it twice.
   const left = state.unsent.get(sessionId);
-  if (left?.body === body && await waitForBlindUserMessage({
+  if (left?.body === body && left.retryUntil > Date.now() && await waitForBlindUserMessage({
     transcriptPath: input.transcript, afterByteOffset: left.offset, expectedBody: body, adapterType: "codex", timeoutMs: 0,
   })) {
     state.unsent.delete(sessionId);
@@ -1534,7 +1538,7 @@ async function submitInCodexApp(
 
   let stopped: InPlaceDelivery | null = null;
   try {
-    state.unsent.set(sessionId, { body, offset: left?.body === body ? left.offset : offset });
+    state.unsent.set(sessionId, { body, offset: left?.body === body && left.retryUntil > Date.now() ? left.offset : offset, retryUntil: 0 });
     await (deps.draftCodexApp ?? draftCodexApp)(sessionId, body);
     await settle();
     await submitComputerAgentComposer(body, async () => {
@@ -1546,6 +1550,10 @@ async function submitInCodexApp(
     return { offset };
   } catch (error) {
     const refusal = stopped as InPlaceDelivery | null;
+    const kept = state.unsent.get(sessionId);
+    if (kept && !steer && refusal && !refusal.ok && (refusal.code === "busy" || refusal.code === "activity_unknown")) {
+      kept.retryUntil = Date.now() + CODEX_APP_RETRY_MS;
+    }
     if (refusal && "detail" in refusal) return { ...refusal, detail: `${refusal.detail} The text is still in the thread's composer.` };
     return { ok: false, code: "in_place_failed", ...place, detail: errorText(error) };
   }
