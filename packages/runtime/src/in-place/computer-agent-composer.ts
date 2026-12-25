@@ -11,7 +11,8 @@ import { callComputerAgent, type ComputerAgentCall } from "../computer-use/index
 
 export const CODEX_APP_BUNDLE_ID = "com.openai.codex";
 export const COMPOSER_METHODS = ["composer.focus", "composer.submit"] as const;
-export const COMPOSER_SEND_METHODS = ["composer.inspect", "composer.send"] as const;
+/** What a thread-bound Codex delivery needs: read the composer, then submit exact text. */
+export const COMPOSER_BOUND_METHODS = ["composer.inspect", ...COMPOSER_METHODS] as const;
 export const COMPOSER_V2_METHODS = ["composer.inspect", "composer.send", "composer.interrupt"] as const;
 export const TERMINAL_METHODS = ["terminal.typeText"] as const;
 
@@ -43,6 +44,8 @@ export interface ComputerComposerInspection {
   ok: boolean;
   empty?: boolean;
   draftLength?: number;
+  /** Text inputs that could be the composer; 0 means none was found. */
+  composerCount?: number;
   hasStopButton?: boolean;
   hasSendButton?: boolean;
   modalBlocked?: boolean;
@@ -150,60 +153,19 @@ export async function inspectComputerAgentComposer(
   if (!reply.ok) return { ok: false, error: reply.error ?? "composer.inspect failed" };
   const result = reply.result ?? {};
   const draftLength = result.draftLength !== undefined ? Number.parseInt(result.draftLength, 10) : undefined;
+  const composerCount = result.composerCount !== undefined ? Number.parseInt(result.composerCount, 10) : undefined;
   const windowCount = result.windowCount !== undefined ? Number.parseInt(result.windowCount, 10) : undefined;
   return {
     ok: true,
     empty: result.empty === "true",
     ...(Number.isFinite(draftLength) ? { draftLength } : {}),
+    ...(Number.isFinite(composerCount) ? { composerCount } : {}),
     hasStopButton: result.hasStopButton === "true",
     hasSendButton: result.hasSendButton === "true",
     modalBlocked: result.modalBlocked === "true",
     ...(Number.isFinite(windowCount) ? { windowCount } : {}),
     ...(result.activeWindowTitle ? { activeWindowTitle: result.activeWindowTitle } : {}),
     ...(result.pid ? { pid: result.pid } : {}),
-  };
-}
-
-export async function sendComputerAgentComposer(
-  params: {
-    bundleId: string;
-    sessionId: string;
-    text: string;
-    mode: "submit" | "steer";
-    expectedThreadTitle?: string;
-    enterBehavior?: CodexDesktopConfig["composerEnterBehavior"];
-    followUpQueueMode?: CodexDesktopConfig["followUpQueueMode"];
-  },
-  call?: ComputerAgentCall,
-): Promise<{ ok: boolean; status?: string; detail?: string; nothingSent?: boolean }> {
-  const reply = await withLeasedComposerCall({
-    bundleId: params.bundleId,
-    tiers: "read,act",
-    task: `Send Scout ${params.mode} message to ${params.bundleId}`,
-    call,
-  }, (invoke) => invoke("composer.send", {
-    bundleId: params.bundleId,
-    sessionId: params.sessionId,
-    text: params.text,
-    mode: params.mode,
-    allowBusy: params.mode === "steer" ? "true" : "false",
-    ...(params.expectedThreadTitle ? { expectedThreadTitle: params.expectedThreadTitle } : {}),
-    ...(params.enterBehavior && params.enterBehavior !== "unknown" ? { enterBehavior: params.enterBehavior } : {}),
-    ...(params.followUpQueueMode && params.followUpQueueMode !== "unknown" ? { followUpQueueMode: params.followUpQueueMode } : {}),
-  }, { timeoutMs: 15_000 })).catch((error): { ok: false; error: string; result?: Record<string, string> } => ({
-    ok: false,
-    error: error instanceof Error ? error.message : String(error),
-  }));
-  if (!reply.ok) {
-    const err = reply.error ?? "composer.send failed";
-    const nothingSent = reply.result?.nothingSent === "true"
-      || /nothing was (sent|submitted)|user_draft_present|ambiguous_window|session_blocked|wrong_thread|consent|allowance/iu.test(err);
-    return { ok: false, detail: err, ...(nothingSent ? { nothingSent: true } : {}) };
-  }
-  return {
-    ok: true,
-    status: reply.result?.status ?? "submitted",
-    ...(reply.result?.detail ? { detail: reply.result.detail } : {}),
   };
 }
 
