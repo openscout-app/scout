@@ -2,7 +2,7 @@
 
 export const SCOUT_RUNTIME_CATALOG_DATA = {
   "schemaVersion": "openscout.runtime-catalog.v1",
-  "revision": "2026-12-23.1",
+  "revision": "2026-12-24.1",
   "harnesses": [
     {
       "id": "claude",
@@ -23,16 +23,24 @@ export const SCOUT_RUNTIME_CATALOG_DATA = {
       },
       "models": [
         {
-          "id": "claude-opus-5-5",
-          "label": "Opus 5.5",
+          "id": "claude-opus-5-6",
+          "label": "Opus 5.6",
           "enabled": true,
           "default": true,
           "family": "Opus",
-          "version": "5.5",
+          "version": "5.6",
           "contextWindowTokens": 1000000,
           "presentation": {
             "detail": "Latest"
           }
+        },
+        {
+          "id": "claude-opus-5-5",
+          "label": "Opus 5.5",
+          "enabled": true,
+          "family": "Opus",
+          "version": "5.5",
+          "contextWindowTokens": 1000000
         },
         {
           "id": "claude-opus-5",

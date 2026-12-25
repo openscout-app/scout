@@ -1,6 +1,6 @@
 {
   "schemaVersion": "openscout.runtime-catalog.v1",
-  "revision": "2026-12-23.1",
+  "revision": "2026-12-24.1",
   "harnesses": [
     {
       "id": "claude",
@@ -11,7 +11,8 @@
       "defaultReasoningEffort": "medium",
       "presentation": { "short": "Claude", "monogram": "✳" },
       "models": [
-        { "id": "claude-opus-5-5", "label": "Opus 5.5", "enabled": true, "default": true, "family": "Opus", "version": "5.5", "contextWindowTokens": 1000000, "presentation": { "detail": "Latest" } },
+        { "id": "claude-opus-5-6", "label": "Opus 5.6", "enabled": true, "default": true, "family": "Opus", "version": "5.6", "contextWindowTokens": 1000000, "presentation": { "detail": "Latest" } },
+        { "id": "claude-opus-5-5", "label": "Opus 5.5", "enabled": true, "family": "Opus", "version": "5.5", "contextWindowTokens": 1000000 },
         { "id": "claude-opus-5", "label": "Opus 5", "enabled": true, "family": "Opus", "version": "5", "presentation": { "detail": "Deepest" } },
         { "id": "claude-fable-5-2", "label": "Fable 5.2", "enabled": true, "family": "Fable", "version": "5.2", "contextWindowTokens": 1000000 },
         { "id": "claude-fable-5-1", "label": "Fable 5.1", "enabled": true, "family": "Fable", "version": "5.1", "contextWindowTokens": 1000000 },
