@@ -76,7 +76,8 @@ describe("Scout profile setup", () => {
     try {
       chmodSync(join(f.chromeDir, "Local State"), 0);
       const report = await setupScoutChromeProfile({ native: f.native, companion: companionWith(null), dryRun: true });
-      expect(report.next).toContain("TCC");
+      expect(report.next).toContain("Start Scout Computer");
+      expect(report.steps.find(s => s.id === "access")?.detail).toContain("TCC");
       const options = { native: f.native, companion: companionWith({ browsers: [] }), timeoutMs: 10 };
       const missing = await setupScoutChromeProfile(options);
       expect(missing.steps.at(-1)?.detail).not.toContain("Timed out");
@@ -84,7 +85,7 @@ describe("Scout profile setup", () => {
       expect(expired.steps.at(-1)?.detail).toContain("Timed out");
       for (const action of ["open", "profiles"] as const) {
         const receipt = await f.native.execute({ action, mode: "regular", driverId: "agent", url: "https://example.com" });
-        expect(receipt.data).toMatchObject({ code: "chrome_access_denied", next: report.next });
+        expect(receipt.data).toMatchObject({ code: "chrome_access_denied", next: expect.stringContaining("TCC") });
       }
       expect(f.opened).toHaveLength(0);
       expect(existsSync(join(f.chromeDir, "Scout"))).toBe(false);
@@ -156,6 +157,37 @@ describe("Scout profile setup", () => {
     } finally { f.cleanup(); }
   });
 
+  test("implicit preparation verifies startup, stages once and leaves Chrome untouched", async () => {
+    const f = fixture();
+    try {
+      let starts = 0;
+      let stages = 0;
+      const companion = companionWith({ unrelated: true });
+      const args = {
+        native: f.native, companion, background: true,
+        startBridge: async () => {
+          starts++;
+          companion.bridgeState = companionWith({ browsers: ["safari"] }).bridgeState;
+        },
+        prepareExtension: async (dryRun: boolean) => {
+          if (dryRun) return {};
+          stages++;
+          return { folder: f.extensionDir, fixed: "Staged Companion." };
+        },
+      };
+      await setupScoutChromeProfile({ ...args, dryRun: true });
+      expect([starts, stages]).toEqual([0, 0]);
+      const report = await setupScoutChromeProfile(args);
+      expect(report.autoFixed).toEqual(["Started Companion bridge.", "Staged Companion."]);
+      expect(report.next).toContain("allowed origins");
+      companion.bridgeState = companionWith({ browsers: ["chrome-scout"] }).bridgeState;
+      expect((await setupScoutChromeProfile(args)).ok).toBe(true);
+      expect([starts, stages]).toEqual([1, 1]);
+      expect(f.opened).toEqual([]);
+      expect(existsSync(join(f.chromeDir, "Scout"))).toBe(false);
+    } finally { f.cleanup(); }
+  });
+
   test("a dry run changes nothing and names the next step", async () => {
     const f = fixture();
     try {
@@ -174,7 +206,7 @@ describe("Scout profile setup", () => {
         ["files", "ok"],
         ["extension", "missing"],
       ]);
-      expect(report.next).toContain("Load unpacked");
+      expect(report.next).toContain("allowed origins");
       expect(report.next).toContain(f.extensionDir);
       expect(existsSync(join(f.chromeDir, "Scout"))).toBe(false);
       expect(readFileSync(join(f.chromeDir, "Local State"), "utf8")).toBe(f.localState);
@@ -190,7 +222,7 @@ describe("Scout profile setup", () => {
       const first = await setupScoutChromeProfile({ native: f.native, extensionDir: f.extensionDir, companion: companionWith({ ok: true, browsers: [] }) });
       expect(first.steps.find((s) => s.id === "profile")?.status).toBe("created");
       expect(first.openedWindow).toBe(true);
-      expect(f.opened).toEqual([{ url: "about:blank", profileDirectory: "Scout", profileScope: "scout-scoped" }]);
+      expect(f.opened).toEqual([{ url: "chrome://extensions/", profileDirectory: "Scout", profileScope: "scout-scoped" }]);
       expect(readFileSync(join(f.chromeDir, "Local State"), "utf8")).toBe(f.localState);
 
       const ready = await setupScoutChromeProfile({

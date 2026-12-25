@@ -61,6 +61,7 @@ const COLD_START_FORBIDDEN_IMPORTS = new Set([
 ]);
 
 const CURATED_RUNTIME_FACADES = new Set([
+  "@openscout/runtime/browser-use",
   "@openscout/runtime/client",
   "@openscout/runtime/daemon",
   "@openscout/runtime/config",
