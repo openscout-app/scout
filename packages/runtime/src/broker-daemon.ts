@@ -1293,7 +1293,7 @@ const meshForwardingService = new BrokerMeshForwardingService({
   runtime,
   currentLocalNode,
   invocationFor: (invocationId) => knownInvocations.get(invocationId),
-  endpointForAgent: (agentId) => homeEndpointForAgent(runtime.snapshot(), agentId),
+  endpointForAgent: (agentId) => homeEndpointForAgent(runtime.peek(), agentId),
   projectRootForTarget: brokerTargetProjectRoot,
   peerFetch: daemonMeshPeerFetch,
 });
@@ -1741,7 +1741,7 @@ const a2aService = new BrokerA2AService({
   recordFlight: recordFlightDurably,
   exposurePolicyForAgent: (agentId) => a2aExposureReader.forAgent(agentId),
   resolvePostureExecution: (posture, agentId, context) => {
-    const snapshot = runtime.snapshot();
+    const snapshot = runtime.peek();
     const agent = snapshot.agents[agentId];
     const endpoints = Object.values(snapshot.endpoints).filter((endpoint) => endpoint.agentId === agentId);
     const capabilities = inspectAgentA2APostureCapabilities({
@@ -1757,7 +1757,7 @@ const a2aService = new BrokerA2AService({
     });
   },
   canEnforcePosture: (posture, agentId) => {
-    const snapshot = runtime.snapshot();
+    const snapshot = runtime.peek();
     const agent = snapshot.agents[agentId];
     const endpoints = Object.values(snapshot.endpoints).filter((endpoint) => endpoint.agentId === agentId);
     const capabilities = inspectAgentA2APostureCapabilities({
@@ -1883,7 +1883,8 @@ runtime.subscribe((event) => {
 // every event, and presence must create none. Transitions go straight to the
 // in-memory bus and the live SSE clients.
 const presenceService = new BrokerPresenceService({
-  snapshot: () => runtime.snapshot(),
+  // Each sample reads this once, in one synchronous pass.
+  snapshot: () => runtime.peek(),
   publish: (event) => {
     controlStreams.streamEphemeralEvent(event);
     publishEphemeralControlEvent(event);
@@ -1913,7 +1914,7 @@ function samplePresenceSafely(): void {
     const now = Date.now();
     hostKeepAwake.update(countWorkingLocalAgents(
       presenceService.snapshot(now).beats,
-      runtime.snapshot().endpoints,
+      runtime.peek().endpoints,
       nodeId,
       now,
     ));
@@ -2208,7 +2209,7 @@ const flightLifecycleService = new BrokerFlightLifecycleService({
       invocation,
       nodeId,
       targetAgent: runtime.agent(invocation.targetAgentId),
-      targetEndpointNodeId: homeEndpointForAgent(runtime.snapshot(), invocation.targetAgentId)?.nodeId,
+      targetEndpointNodeId: homeEndpointForAgent(runtime.peek(), invocation.targetAgentId)?.nodeId,
     })
       .then((run) => { if (run) for (const line of describeTaskCallbackRun(invocation.id, run)) console.log(line); })
       .catch((error) => console.error("[openscout-runtime] task callback failed", error));
@@ -2949,7 +2950,7 @@ if (process.env.OPENSCOUT_ATTACHMENTS_DISABLED !== "1" && !sqliteDisabled) {
     attachmentBlobStore = store;
     attachmentService = new BrokerAttachmentService({
       nodeId, store, operatorActorId,
-      operatorReturnAddress: message => buildBrokerReturnAddressForActor(runtime.snapshot(), message.actorId, { conversationId: message.conversationId, replyToMessageId: message.id }),
+      operatorReturnAddress: message => buildBrokerReturnAddressForActor(runtime.peek(), message.actorId, { conversationId: message.conversationId, replyToMessageId: message.id }),
       conversation: id => runtime.conversation(id),
       authorizeActor: principal => {
         // Mesh host reads never inherit this broker's local operator privileges.
@@ -4478,7 +4479,7 @@ const commandService = new BrokerCommandService({
 });
 
 function agentDisplayNameFor(actorId: string): string | undefined {
-  const snapshot = runtime.snapshot();
+  const snapshot = runtime.peek();
   const name = brokerActorDisplayName(snapshot, actorId);
   return name !== actorId ? name : snapshot.agents[actorId]?.handle ?? snapshot.actors[actorId]?.handle;
 }
@@ -4549,7 +4550,7 @@ function recordDeputyDecision(build: () => Parameters<DeputyLedger["record"]>[0]
 }
 
 const permissionService = new BrokerPermissionService({
-  conversationForSession: sessionId => conversationIdForSession(runtime.snapshot(), sessionId),
+  conversationForSession: sessionId => conversationIdForSession(runtime.peek(), sessionId),
   operatorId: operatorActorId,
   nodeId,
   createId: () => createRuntimeId("permission"),
@@ -5492,7 +5493,7 @@ const rendezvousService = new BrokerRendezvousService();
 // itself unavailable and its routes answer 503 rather than an empty roster.
 const machineService = new BrokerMachineService({
   store: sharedControlPlaneStore,
-  nodes: () => runtime.snapshot().nodes,
+  nodes: () => ({ ...runtime.peek().nodes }),
   localNodeId: nodeId,
   localHostName: hostname(),
   directDiscoveryEnabled: () => directNetworkingEnabled(),
@@ -5744,7 +5745,7 @@ const routineRunner = new RoutineRunner({
     },
   },
   facts: () => {
-    const snapshot = runtime.snapshot();
+    const snapshot = runtime.peek();
     const flights = Object.values(snapshot.flights ?? {});
     return {
       nodeId,
@@ -6066,7 +6067,7 @@ function remoteFlightHomeNodeId(
   invocation: InvocationRequest | undefined,
   flight: FlightRecord,
 ): string | null {
-  const snapshot = runtime.snapshot();
+  const snapshot = runtime.peek();
   return resolveRemoteFlightExecutionNodeId({
     localNodeId: nodeId,
     flight,
@@ -7939,7 +7940,7 @@ const routeRequest = createBrokerHttpRouter({
       ensureOperator: () => ensureBrokerActorForDelivery(operatorActorId),
       conversation: (requesterId, targetAgentId) => ensureBrokerDeliveryConversation({ requesterId, targetAgentId }),
       requester: actorId => {
-        const snapshot = runtime.snapshot();
+        const snapshot = runtime.peek();
         const endpoint = Object.values(snapshot.endpoints).find(e => e.agentId === actorId && (e.projectRoot || e.cwd));
         return { requesterName: brokerActorDisplayName(snapshot, actorId), projectRoot: endpoint?.projectRoot ?? endpoint?.cwd };
       },
@@ -8298,7 +8299,7 @@ const routeRequest = createBrokerHttpRouter({
   forwardHostWebRequest: forwardAttachmentHostRead,
   hostComputerProxy: {
     resolveHost: (hostName) => {
-      const snapshot = runtime.snapshot();
+      const snapshot = runtime.peek();
       const trustedNodeIds = new Set(
         (trustedPeerStore?.listTrustedPeers() ?? [])
           .filter((peer) => !peer.revokedAt && (!peer.expiresAt || peer.expiresAt > Date.now()))

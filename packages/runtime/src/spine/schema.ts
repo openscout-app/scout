@@ -188,6 +188,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_message_id ON message(id);
 CREATE INDEX IF NOT EXISTS idx_message_actor_seq ON message(actor_id, seq DESC);
 CREATE INDEX IF NOT EXISTS idx_message_conv_created ON message(conversation_id, created_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_message_actor_created ON message(actor_id, created_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_message_reply ON message(reply_to_message_id, created_at DESC, id) WHERE reply_to_message_id IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS invocation (
   id TEXT PRIMARY KEY,
@@ -457,6 +458,11 @@ export const SPINE_MIRROR_CHAT_ACTIVITY_SQL = "(CASE"
 export const SPINE_MIRROR_WORK_ACTIVITY_SQL = "(CASE"
   + " WHEN json_type(data_json,'$.updatedAt') = 'integer' AND json_extract(data_json,'$.updatedAt') >= 0 THEN json_extract(data_json,'$.updatedAt')"
   + " ELSE created_at END)";
+
+/** The Work group of a mirrored item, from the only field a peer shares about its state. */
+export const spineMirrorWorkGroupSql = (row: string) =>
+  `CASE json_extract(${row}.data_json,'$.status') WHEN 'done' THEN 'done' WHEN 'cancelled' THEN 'done'
+    WHEN 'waiting' THEN 'blocked' ELSE 'working' END`;
 
 /** Asks not linked to a work item, kept by the writer's triggers on `invocation`. */
 export const SPINE_UNLINKED_INVOCATION_COUNT =

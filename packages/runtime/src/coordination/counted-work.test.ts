@@ -1,0 +1,260 @@
+/**
+ * The O(limit) gate. Each hot read runs against a store of 40 and one of 400,
+ * with the same page size, and must ask SQLite for the same work. The store is
+ * all live: open work, running and Ready flights, open questions and moved
+ * chats, so a read that loads "every active row" fails here. The history tests
+ * in `http.test` cannot see that, because their active set never grows.
+ */
+import { afterAll, describe, expect, test } from "bun:test";
+import { EventEmitter } from "node:events";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { CollaborationRecord, WorkItemRecord } from "@openscout/protocol";
+
+import { FEED_WORK_SQL, queryFeedWorkFromSpine } from "../feed-work.js";
+import type { Verdict } from "../sql-gate.js";
+import { SQLiteControlPlaneStore } from "../sqlite-store.js";
+import { openSpineKernel } from "../spine/index.js";
+import { MIRROR_COORDINATION_SQL, SpinePeerMirror } from "../spine/peer-mirror.js";
+import type { SpineCommand } from "../spine/types.js";
+import { applyWorkMigrationPreflight, executeWorkCommit } from "../spine/work-commit.js";
+import { countWork, heaviest, planRefusals, type Work } from "../test-helpers/counted-work.js";
+import { CoordinationReads } from "./http.js";
+
+const SMALL = 40, LARGE = 400, LIMIT = 20;
+/** Ten times the store may cost at most this much more. Index depth and page alignment move it a little. */
+const FLAT = 1.25;
+const START = 1_000_000;
+
+const cleanups: (() => void)[] = [];
+afterAll(() => { for (const fn of cleanups.splice(0)) fn(); });
+
+type Phase = "aux" | "spine";
+
+function open(phase: Phase, n: number) {
+  const dir = mkdtempSync(join(tmpdir(), "counted-work-store-"));
+  const store = new SQLiteControlPlaneStore(join(dir, "aux.sqlite"), { auxOnly: true });
+  const kernel = openSpineKernel({ dbPath: join(dir, "spine.sqlite"), nodeId: "local" });
+  cleanups.push(() => { kernel.close(); store.close(); rmSync(dir, { recursive: true, force: true }); });
+  const { writer, reader } = kernel;
+  const mirror = new SpinePeerMirror(writer);
+  let clock = START, serial = 0;
+  const tick = () => ++clock;
+
+  const commands: SpineCommand[] = [];
+  const put = (command: Record<string, unknown>) => commands.push({ idem: "seed-" + commands.length, ...command } as SpineCommand);
+  const records: CollaborationRecord[] = [];
+  const item = (id: string, extra: Partial<WorkItemRecord>): WorkItemRecord => ({ id, kind: "work_item", title: "Work " + id,
+    createdById: "operator", requestedById: "operator", ownerId: "worker", nextMoveOwnerId: "worker", acceptanceState: "none",
+    state: "working", createdAt: START, updatedAt: tick(), ...extra });
+  const ask = (id: string, extra: Record<string, unknown>) => put({ op: "invocation.create", record: { id, requesterId: "operator",
+    requesterNodeId: "local", targetActorId: "worker", action: "execute", task: "Task " + id, createdAt: tick(), ...extra } });
+  const flight = (id: string, invocationId: string, state: string, metadata?: Record<string, unknown>) => put({ op: "flight.put",
+    record: { id, generation: 1, requesterId: "operator", targetActorId: "worker", invocationId, state,
+      startedAt: clock, updatedAt: tick(), ...(state === "completed" ? { completedAt: clock } : {}), ...(metadata ? { metadata } : {}) } });
+
+  put({ op: "actor.put", record: { id: "worker", kind: "agent", displayName: "Worker" } });
+  for (let i = 0; i < n; i++) {
+    put({ op: "conversation.put", record: { id: "c" + i, title: "Chat " + i, kind: "direct", visibility: "private",
+      shareMode: "local", authorityNodeId: "local", createdAt: tick() } });
+    put({ op: "member.put", record: { conversationId: "c" + i, actorId: "operator", readSeq: 0, lastReadAt: 0 } });
+    // Finished work: one in four has a result the operator has not reviewed.
+    records.push(item("done" + i, { state: "done", conversationId: "c" + i }));
+    ask("done-ask" + i, { conversationId: "c" + i, collaborationRecordId: "done" + i });
+    flight("done-run" + i, "done-ask" + i, "completed", i % 4 ? undefined
+      : { ready: { state: "ready", at: clock, summary: "Review " + i, nodeId: "local" } });
+    // Open work with a running flight, and one in four waiting for acceptance.
+    records.push(item("w" + i, { conversationId: "c" + i, metadata: { lastInvocationId: "ask" + i }, ...(i % 4 === 1 ? { state: "waiting" }
+      : i % 4 === 2 ? { state: "review", acceptanceState: "pending", nextMoveOwnerId: "operator" } : {}) }));
+    ask("ask" + i, { conversationId: "c" + i, collaborationRecordId: "w" + i });
+    flight("run" + i, "ask" + i, "running");
+    put({ op: "delivery.put", record: { id: "d" + i, invocationId: "ask" + i, targetId: "worker", transport: "local_socket", status: "completed" } });
+    // An ask with no work item.
+    ask("solo" + i, { conversationId: "c" + i });
+    flight("solo-run" + i, "solo" + i, "running");
+    records.push({ id: "q" + i, kind: "question", title: "Question " + i, createdById: "worker", acceptanceState: "none",
+      nextMoveOwnerId: "operator", createdAt: START, updatedAt: tick(), state: "open",
+      metadata: { permissionRequest: { version: "v1", decisions: ["once", "deny"] } } } as CollaborationRecord);
+  }
+  for (let i = 0; i < commands.length; i += 500) writer.commitBatch(commands.slice(i, i + 500));
+  const work = (record: WorkItemRecord) => {
+    if (phase === "aux") return store.recordCollaborationRecord(record);
+    executeWorkCommit(writer.db, { requesterId: "operator", idem: "work-" + serial++, intent: "write",
+      allowPhase: [null, "spine_authoritative"], changes: [{ record, expectedRev: revOf(record.id) }] });
+  };
+  const revOf = (id: string) => writer.db.query<{ rev: number }>("SELECT rev FROM work WHERE id = ?1").get(id)?.rev ?? 0;
+  for (const record of records) if (record.kind === "work_item") work(record); else store.recordCollaborationRecord(record);
+  if (phase === "spine") {
+    applyWorkMigrationPreflight(writer.db);
+    writer.db.exec("UPDATE work_migration SET phase='spine_authoritative' WHERE singleton=1");
+  }
+
+  // One trusted peer shares as many chats and work items again.
+  const remote = { storeId: "remote", storeEpoch: 1 };
+  const enrollmentToken = mirror.enrollmentToken("peer");
+  const fence = { enrollmentToken, syncGen: mirror.beginSnapshot("peer", remote, { enrollmentToken, previous: null })! };
+  let seq = 0;
+  const shared = (coll: "conversation" | "work", record: Record<string, unknown>) => ({ id: String(record.id), seq: ++seq, rev: 1,
+    op: "put" as const, ts: START, coll, record: { authorityNodeId: "peer", shareMode: "shared", ...record } });
+  mirror.applyEntries("peer", remote, Array.from({ length: n }, (_, i) => [
+    shared("conversation", { id: "pc" + i, title: "Peer chat", createdAt: tick() }),
+    shared("work", { id: "pw" + i, title: "Peer work", status: i % 2 ? "working" : "done", updatedAt: tick() }),
+  ]).flat() as never, { ...fence, snapshot: true });
+  mirror.finishSnapshot("peer", remote, seq, fence);
+
+  const reads = new CoordinationReads({ reader, mirror, db: store.writerDb, peers: () => new Set(["peer"]),
+    approvals: () => [], operator: "operator" }, () => clock);
+  const get = (path: string) => {
+    let status = 0, raw = "";
+    const response = Object.assign(new EventEmitter(), { writeHead(code: number) { status = code; }, end(chunk?: string) { raw += chunk ?? ""; } });
+    reads.handle({ transportContext: { transport: "loopback", operator: true }, headers: {} } as never, response as never,
+      new URL("/v1/coordination/" + path, "http://localhost"));
+    return { status, body: JSON.parse(raw) };
+  };
+  /** One unit of ordinary traffic: an item, its flight and its chat move, so every surface has a new head. */
+  const touch = () => {
+    const i = serial++ % n;
+    work(item("w" + i, { conversationId: "c" + i, title: "Touched " + serial, metadata: { lastInvocationId: "ask" + i } }));
+    writer.commitBatch([
+      { op: "flight.put", idem: "touch-run" + serial, record: { id: "run" + i, generation: 1, requesterId: "operator", targetActorId: "worker",
+        invocationId: "ask" + i, state: "running", startedAt: clock, updatedAt: tick() } },
+      { op: "message.post", idem: "touch-message" + serial, record: { id: "touch-message" + serial, conversationId: "c" + i, actorId: "worker",
+        originNodeId: "local", class: "agent", body: "Progress", visibility: "private", policy: "durable", createdAt: tick() } },
+    ] as SpineCommand[]);
+  };
+  return { n, store, kernel, get, touch, tick, now: () => clock };
+}
+
+type Sample = Work & { ms: number };
+const report: Record<string, string | number | null>[] = [];
+
+/** Run one read at both sizes and hold the larger to the smaller. */
+function compare(name: string, run: (n: number) => Sample, budget: { statements: number }) {
+  const small = run(SMALL), large = run(LARGE);
+  const ratio = (key: "statements" | "rows" | "steps") => small[key] === null ? null : +(large[key]! / Math.max(1, small[key]!)).toFixed(2);
+  report.push({ read: name, statements: `${small.statements} -> ${large.statements}`, rows: `${small.rows} -> ${large.rows}`,
+    steps: `${small.steps} -> ${large.steps}`, growth: ratio("steps"), ms: `${small.ms.toFixed(2)} -> ${large.ms.toFixed(2)}` });
+  if (process.env.COUNTED_WORK_REPORT === "statements") console.log([name, ...heaviest(large, 8)].join("\n  "));
+  // Fixed statements, whatever the store holds. Then rows, then the rows SQLite walked to find them.
+  expect({ name, statements: large.statements }).toEqual({ name, statements: small.statements });
+  expect(large.statements).toBeLessThanOrEqual(budget.statements);
+  expect({ name, rows: ratio("rows")! <= FLAT }).toEqual({ name, rows: true });
+  if (small.steps !== null) expect({ name, growth: ratio("steps"), flat: ratio("steps")! <= FLAT }).toEqual({ name, growth: ratio("steps"), flat: true });
+}
+
+afterAll(() => { if (process.env.COUNTED_WORK_REPORT) console.table(report); });
+
+function sampled(read: () => unknown): Sample {
+  const { work } = countWork(read);
+  return { ...work, ms: 0 };
+}
+
+/** The middle of several timed runs: counting replays statements, so time is measured apart from it. */
+function median(run: () => void) {
+  const times = Array.from({ length: 7 }, () => { const start = performance.now(); run(); return performance.now() - start; });
+  return times.sort((a, b) => a - b)[3]!;
+}
+
+/**
+ * What the plan gate refuses but cannot grow: reads of a one-row table or of
+ * a sequence head, and mirrored rows that share the last millisecond of a page.
+ */
+function allowed(sql: string): Verdict[] {
+  if (/FROM sqlite_sequence WHERE name='peer_mirror_log'/.test(sql)) return ["scan", "unbounded"];
+  if (/WHERE singleton = 1$/.test(sql) || sql === "SELECT COALESCE(MAX(aux_seq),0) AS n FROM coord_change") return ["unbounded"];
+  return sql === MIRROR_COORDINATION_SQL.work.ties || sql === MIRROR_COORDINATION_SQL.conversation.ties ? ["sort"] : [];
+}
+
+const COORDINATION: [name: string, path: string, statements: number][] = [
+  ["work list", "work?lens=list&limit=20", 50],
+  ["work map", "work?lens=map&limit=20", 60],
+  ["work flights", "work?lens=flights&limit=20", 42],
+  ["chats", "chats?limit=20", 15],
+  ["inbox", "inbox?limit=20", 28],
+];
+
+describe.each(["aux", "spine"] as const)("coordination reads with work in %s", (phase) => {
+  const stores = new Map<number, ReturnType<typeof open>>();
+  const at = (n: number) => {
+    if (!stores.has(n)) stores.set(n, open(phase, n));
+    return stores.get(n)!;
+  };
+
+  test.each(COORDINATION)("%s costs the same at 40 and at 400", (name, path, statements) => {
+    compare(`${name} (${phase})`, (n) => {
+      const ctx = at(n);
+      const before = ctx.get(path).body.head.seq;
+      ctx.touch();
+      const sample = sampled(() => {
+        const { items, head } = ctx.get(path).body;
+        expect(items).toHaveLength(LIMIT);
+        // A page served from the last head would cost the same at any size.
+        expect(head.seq).toBeGreaterThan(before);
+      });
+      expect(planRefusals(sample, allowed)).toEqual([]);
+      sample.ms = median(() => { ctx.touch(); ctx.get(path); });
+      return sample;
+    }, { statements });
+  }, 120_000);
+});
+
+/** Merging the moved chats' pages, and two per-key `LIMIT 1` lookups, sort only the rows they matched. */
+const FEED_SORTS = new Set<string>([FEED_WORK_SQL.changedInConversations, FEED_WORK_SQL.askedFrom, FEED_WORK_SQL.latestEndpoints]);
+
+describe("feed reads", () => {
+  /** Finished turns, then a mark, then one message in each of their chats. */
+  function feed(n: number, chats: (i: number) => string) {
+    const dir = mkdtempSync(join(tmpdir(), "counted-feed-"));
+    const store = new SQLiteControlPlaneStore(join(dir, "aux.sqlite"), { auxOnly: true });
+    const kernel = openSpineKernel({ dbPath: join(dir, "spine.sqlite"), nodeId: "local" });
+    cleanups.push(() => { kernel.close(); store.close(); rmSync(dir, { recursive: true, force: true }); });
+    const commands: SpineCommand[] = [];
+    const put = (command: Record<string, unknown>) => commands.push({ idem: "seed-" + commands.length, ...command } as SpineCommand);
+    const say = (id: string, conversationId: string, actorId: string, createdAt: number, extra: Record<string, unknown> = {}) =>
+      put({ op: "message.post", record: { id, conversationId, actorId, originNodeId: "local", class: "agent", body: "Text " + id,
+        visibility: "private", policy: "durable", createdAt, ...extra } });
+    put({ op: "actor.put", record: { id: "worker", kind: "agent", displayName: "Worker" } });
+    put({ op: "endpoint.put", record: { id: "e", actorId: "worker", nodeId: "local", transport: "codex_app_server", state: "idle", harness: "codex", cwd: "/repo" } });
+    const names = [...new Set(Array.from({ length: n }, (_, i) => chats(i)))];
+    for (const id of names) put({ op: "conversation.put", record: { id, title: id, kind: "direct", visibility: "private",
+      shareMode: "local", authorityNodeId: "local", createdAt: 1 } });
+    const turn = 600_000;
+    for (let i = 0; i < n; i++) {
+      const at = START + i * turn, c = chats(i);
+      say("ask" + i, c, "operator", at, { metadata: { collaborationRecordId: "w" + i, senderContext: { cwd: "/caller" } } });
+      put({ op: "invocation.create", record: { id: "inv" + i, requesterId: "operator", requesterNodeId: "local", targetActorId: "worker",
+        action: "consult", task: "Ask", collaborationRecordId: "w" + i, conversationId: c, messageId: "ask" + i, createdAt: at } });
+      put({ op: "flight.put", record: { id: "f" + i, generation: 1, requesterId: "operator", targetActorId: "worker", invocationId: "inv" + i,
+        state: "completed", startedAt: at, completedAt: at + 1_000, updatedAt: at + 1_000 } });
+      say("reply" + i, c, "worker", at + 1_000, { replyToMessageId: "ask" + i });
+      say("thanks" + i, c, "operator", at + 3_000);
+      store.recordCollaborationRecord({ id: "w" + i, kind: "work_item", title: "Work " + i, state: "done", acceptanceState: "none",
+        createdById: "operator", requestedById: "operator", ownerId: "worker", nextMoveOwnerId: "operator", conversationId: c,
+        createdAt: at, updatedAt: at + 2_000, metadata: { lastInvocationId: "inv" + i } } as WorkItemRecord);
+    }
+    const mark = START + n * turn;
+    names.forEach((id, i) => say("late" + i, id, "operator", mark + 1 + i));
+    for (let i = 0; i < commands.length; i += 500) kernel.writer.commitBatch(commands.slice(i, i + 500));
+    return { mark, read: (q: Parameters<typeof queryFeedWorkFromSpine>[2]) => queryFeedWorkFromSpine(store.readerDb, kernel.reader, q, ["operator"]) };
+  }
+
+  const own = (i: number) => "c" + i, one = () => "c";
+  test.each([
+    ["feed window", own, false], ["feed window, one chat", one, false],
+    ["feed changed, every chat moved", own, true], ["feed changed, one chat", one, true],
+  ] as const)("%s costs the same at 40 and at 400", (name, chats, changed) => {
+    compare(name, (n) => {
+      const ctx = feed(n, chats);
+      const query = changed ? { mode: "changed", mark: ctx.mark, since: 0, limit: LIMIT } as const : { mode: "window", since: 0, limit: LIMIT } as const;
+      const sample = sampled(() => {
+        const page = ctx.read(query);
+        expect(page.tasks.map(task => task.id)).toEqual(Array.from({ length: LIMIT }, (_, i) => "w" + (n - 1 - i)));
+        expect(page.tasks.every(task => task.reply && task.operator && task.askedFrom)).toBe(true);
+      });
+      expect(planRefusals(sample, sql => FEED_SORTS.has(sql) ? ["sort"] : [])).toEqual([]);
+      sample.ms = median(() => { ctx.read(query); });
+      return sample;
+    }, { statements: 12 });
+  }, 120_000);
+});

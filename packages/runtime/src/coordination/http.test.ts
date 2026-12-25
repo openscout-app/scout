@@ -14,6 +14,7 @@ import { WORK_EDGES_BATCH_SQL, WORK_ROWS_SQL } from "../spine/work-codec.js";
 import { MIRROR_COORDINATION_SQL, SpinePeerMirror } from "../spine/peer-mirror.js";
 import type { SpineCommand } from "../spine/types.js";
 import { CoordinationReads } from "./http.js";
+import { LiveSet } from "./live-set.js";
 import { chatSurface, inboxSurface, workSurface } from "./projection.js";
 import { SQL, Sources } from "./sources.js";
 
@@ -167,9 +168,9 @@ test("a timestamp tie larger than a chunk uses bounded keysets and delivers ever
   const ids = Array.from({ length: 53 }, (_, n) => "same-" + n);
   for (const id of ids) work(id, { updatedAt: 100, state: "done" });
   const src = new Sources(kernel.reader, store.readerDb, mirror);
-  const first = src.finishedWork(2 ** 53, 7);
+  const first = src.recentWork(2 ** 53, 7);
   expect(first.rows).toHaveLength(7);
-  expect(src.finishedWork(first.at, 7).rows.map(w => w.id)).toEqual([...ids].sort().reverse().slice(7, 14));
+  expect(src.recentWork(first.at, 7).rows.map(w => w.id)).toEqual([...ids].sort().reverse().slice(7, 14));
   const seen: string[] = [];
   let next = "";
   do {
@@ -371,7 +372,7 @@ test("every coordination read uses an index, never a table scan", () => {
   const plans: [string, unknown[], typeof spine][] = [
     [SQL.spineChildren, ["a", 100, "b", 21], spine], [SQL.spinePending, ["pending", 100, "b", 21], spine],
     [SQL.spineOpen, ["open", 100, "b", 21], spine],
-    [SQL.spineFinished.page, [100, 21], spine], [SQL.spineFinished.next, [5, "b", 21], spine],
+    [SQL.spineRecent.page, [100, 21], spine], [SQL.spineRecent.next, [5, "b", 21], spine],
     [SQL.spineEvents, ["a", 21], spine], [SQL.auxEvents, ["a", 21], aux],
     [WORK_ROWS_SQL, ['["a","b"]'], spine], [WORK_EDGES_BATCH_SQL, ['["a","b"]'], spine],
     [SPINE_WORK_COUNT, [], spine], [OPEN_WORK_REFERENCE, ["a"], spine],
@@ -383,11 +384,13 @@ test("every coordination read uses an index, never a table scan", () => {
     [SQL.unlinkedCount, [], spine], [SQL.flightsByInvocation(m), ids, spine], [SQL.flightsActive, [], spine],
     [SQL.flightsReady, [], spine], [SQL.flightsRecent.page, [2 ** 53, 21], spine], [SQL.flightsRecent.next, [5, "b", 21], spine],
     [SQL.deliveries(m), ids, spine], [SQL.attempts(m), ids, aux], [SQL.records(m), ids, aux], [SQL.children(m), ids, aux],
-    [SQL.openWork, [], aux], [SQL.pendingAcceptance, [], aux], [SQL.finishedWork.page, [2 ** 53, 21], aux],
-    [SQL.finishedWork.next, [5, "b", 21], aux], [SQL.workCount, [], aux], [SQL.openQuestions, ["operator"], aux],
+    [SQL.openWork, [], aux], [SQL.pendingAcceptance, [], aux], [SQL.recentWork.page, [2 ** 53, 21], aux],
+    [SQL.recentWork.next, [5, "b", 21], aux], [SQL.workCount, [], aux], [SQL.openQuestions, ["operator"], aux],
     [MIRROR_COORDINATION_SQL.conversation.page, [2 ** 53, 21], spine], [MIRROR_COORDINATION_SQL.conversation.ties, [5], spine],
     [MIRROR_COORDINATION_SQL.work.page, [2 ** 53, 21], spine], [MIRROR_COORDINATION_SQL.work.ties, [5], spine],
-    [MIRROR_COORDINATION_SQL.byId, ["a", "work"], spine], [MIRROR_COORDINATION_SQL.workStates, [], spine],
+    [MIRROR_COORDINATION_SQL.byId, ["a", "work"], spine], [MIRROR_COORDINATION_SQL.workCounts, ['["peer"]'], spine],
+    [SQL.spineChanges, [5, 21], spine], [SQL.auxChanges, [5, 21], aux], [SQL.auxFloor, [], aux], [SQL.recentAsks, [64], spine],
+    [SQL.flightAsks, ['["a","b"]'], spine], [SQL.deliveryAsks, ['["a","b"]'], spine],
   ];
   for (const [sql, params, db] of plans) {
     const plan = db.query<{ detail: string }>("EXPLAIN QUERY PLAN " + sql).all(...params as never[]).map(r => r.detail);
@@ -454,10 +457,12 @@ test("a cold read reads the same rows at 500 and at 5,000 rows of history", () =
     seed(ctx, rows);
     const input = { reader: ctx.kernel.reader, mirror: ctx.mirror, db: ctx.store.writerDb,
       peers: () => new Set(["peer"]), approvals: () => [], operator: "operator" };
+    const live = new LiveSet(input);
+    live.refresh(ctx.get("head").body.head, 1000);
     const surfaces = {
-      inbox: inboxSurface(input, 1000, {}), chats: chatSurface(input, 1000, {}, 21),
-      list: workSurface(input, 1000, { lens: "list" }, 21), map: workSurface(input, 1000, { lens: "map" }, 21),
-      flights: workSurface(input, 1000, { lens: "flights" }, 21),
+      inbox: inboxSurface(input, 1000, {}, live), chats: chatSurface(input, 1000, {}, 21),
+      list: workSurface(input, 1000, { lens: "list" }, 21, live), map: workSurface(input, 1000, { lens: "map" }, 21, live),
+      flights: workSurface(input, 1000, { lens: "flights" }, 21, live),
     };
     return Object.fromEntries(Object.entries(surfaces).map(([name, s]) => [name, s.lazy.ensure(21).model.src.rows]));
   };

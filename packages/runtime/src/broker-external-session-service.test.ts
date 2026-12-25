@@ -187,7 +187,7 @@ describe("external session attachment", () => {
     let writes = 0; let interrupt = true;
     const messageService = new BrokerMessageService({
       nodeId: "local", systemActorId: "system", createId: () => "unused",
-      runtime: { peek: () => ({ messages: Object.fromEntries(f.messages) }), snapshot: () => ({ invocations: Object.fromEntries(f.invocations) }),
+      runtime: { peek: () => ({ messages: Object.fromEntries(f.messages), invocations: Object.fromEntries(f.invocations) }),
         conversation: () => undefined, agent: f.options.agent, flightForInvocation: f.options.flight },
       mesh: { authorityNodeForConversation: () => null, forwardConversationMessageToAuthority: async () => ({ forwarded: true }), forwardPeerBrokerDeliveries: async () => ({ forwarded: [], failed: [] }) },
       recordMessage: async (message) => { writes++; f.messages.set(message.id, message); return { deliveries: [], entries: [] }; },

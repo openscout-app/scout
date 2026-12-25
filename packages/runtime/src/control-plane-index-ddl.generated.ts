@@ -35,6 +35,7 @@ export const CONTROL_PLANE_INDEX_DDL: readonly string[] = [
   "CREATE INDEX IF NOT EXISTS idx_collaboration_events_record_created_at_id ON collaboration_events (record_id, created_at, id)",
   "CREATE INDEX IF NOT EXISTS idx_collaboration_records_acceptance_pending ON collaboration_records (kind, updated_at DESC, id DESC) WHERE acceptance_state = 'pending'",
   "CREATE INDEX IF NOT EXISTS idx_collaboration_records_conversation_updated_at_id ON collaboration_records (conversation_id, updated_at DESC, id DESC)",
+  "CREATE INDEX IF NOT EXISTS idx_collaboration_records_conversation_work_created ON collaboration_records (conversation_id, created_at, id) WHERE kind = 'work_item'",
   "CREATE INDEX IF NOT EXISTS idx_collaboration_records_created_at_id ON collaboration_records (created_at, id)",
   "CREATE INDEX IF NOT EXISTS idx_collaboration_records_created_by ON collaboration_records (created_by_id)",
   "CREATE INDEX IF NOT EXISTS idx_collaboration_records_finished_recent ON collaboration_records (kind, updated_at DESC, id DESC) WHERE state IN ('done', 'cancelled')",

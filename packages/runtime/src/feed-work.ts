@@ -231,27 +231,39 @@ export const FEED_WORK_SQL = {
   changedSinceMark: `SELECT ${PICK_COLUMNS}
   WHERE cr.kind = 'work_item' AND cr.updated_at > ?1 AND cr.updated_at >= ?2
   ${PICK_ORDER} LIMIT ?3`,
-  /** Aux: older items whose conversation got a message since the mark, on (conversation_id, updated_at, id). */
+  /**
+   * Aux: older items whose conversation got a message since the mark. Each
+   * conversation gives at most one page, by seek on (conversation_id,
+   * updated_at, id), so a long one costs no more than a short one.
+   */
   changedInConversations: `SELECT ${PICK_COLUMNS}
-  WHERE cr.conversation_id IN (SELECT value FROM json_each(?1)) AND +cr.kind = 'work_item'
-    AND cr.updated_at >= ?2 AND cr.updated_at <= ?3
+  WHERE cr.id IN (
+    SELECT near.id FROM json_each(?1) j CROSS JOIN collaboration_records near ON near.id IN (
+      SELECT x.id FROM collaboration_records x
+      WHERE x.conversation_id = j.value AND +x.kind = 'work_item' AND x.updated_at >= ?2 AND x.updated_at <= ?3
+      ORDER BY x.updated_at DESC, x.id DESC LIMIT ?4
+    )
+    ORDER BY near.updated_at DESC, near.id DESC LIMIT ?4
+  )
   ${PICK_ORDER} LIMIT ?4`,
   /**
    * Aux: the items whose operator line opened another task, which then is not a
-   * word on this one. A sibling made after `after` was also updated after it.
+   * word on this one. On idx_collaboration_records_conversation_work_created: only
+   * siblings made in that gap are read, not every later one in a long conversation.
    */
   openedNextTask: `SELECT ${arg("k")} AS k FROM json_each(?1) j
   WHERE EXISTS (
     SELECT 1 FROM collaboration_records nx
-    WHERE nx.conversation_id = ${arg("c")} AND nx.updated_at > ${arg("after")}
-      AND +nx.kind = 'work_item' AND nx.id <> ${arg("id")}
+    WHERE nx.conversation_id = ${arg("c")}
       AND nx.created_at > ${arg("after")} AND nx.created_at <= ${arg("until")}
+      AND nx.kind = 'work_item' AND nx.id <> ${arg("id")}
   )
   LIMIT ?2`,
-  /** Spine: conversations with a message since the mark, on idx_conversation_activity. */
-  movedConversations: `SELECT id FROM conversation
-  WHERE ${SPINE_CONVERSATION_ACTIVITY_SQL} > ?1 AND last_message_at > ?1
-  ORDER BY ${SPINE_CONVERSATION_ACTIVITY_SQL} DESC, id DESC LIMIT ?2`,
+  /** Spine: conversations with a message since the mark, latest first, a page at a time on idx_conversation_activity. */
+  movedConversations: `SELECT id, ${SPINE_CONVERSATION_ACTIVITY_SQL} AS at FROM conversation
+  WHERE ${SPINE_CONVERSATION_ACTIVITY_SQL} > ?1 AND ${SPINE_CONVERSATION_ACTIVITY_SQL} <= ?2
+    AND (${SPINE_CONVERSATION_ACTIVITY_SQL}, id) < (?2, ?3) AND last_message_at > ?1
+  ORDER BY ${SPINE_CONVERSATION_ACTIVITY_SQL} DESC, id DESC LIMIT ?4`,
   invocations: `SELECT id,
     ${text("data_json", "$.collaborationRecordId")} AS record_id,
     ${text("data_json", "$.messageId")} AS message_id,
@@ -272,12 +284,12 @@ export const FEED_WORK_SQL = {
   )`,
   messages: `SELECT m.conversation_id, m.actor_id, ${MESSAGE_COLUMNS}
   FROM message m WHERE m.id IN (SELECT value FROM json_each(?1))`,
-  /** The owner's newest reply to each ask, by the conversation/time index (the actor index holds every line a busy agent wrote). */
+  /** The owner's newest reply to each ask, on idx_message_reply: it holds that ask's replies, not the conversation's messages. */
   replies: `SELECT ${arg("k")} AS k, ${MESSAGE_COLUMNS}
   FROM json_each(?1) j
   JOIN message m ON m.id = (
     SELECT r.id FROM message r
-    WHERE r.conversation_id = ${arg("c")} AND +r.actor_id = ${arg("a")} AND r.reply_to_message_id = ${arg("r")}
+    WHERE +r.conversation_id = ${arg("c")} AND +r.actor_id = ${arg("a")} AND r.reply_to_message_id = ${arg("r")}
       AND (${arg("final")} = 0 OR COALESCE(json_extract(r.data_json, '$.metadata.completionReply.kind'), 'final') = 'final')
     ORDER BY r.created_at DESC, r.id ASC LIMIT 1
   )`,
@@ -336,15 +348,32 @@ function pickFeedWork(auxDb: ControlPlaneSqliteDatabase, spine: FeedWorkSpineRea
   // Every item changed since the mark sorts before every older one, so the
   // older items whose conversation moved fill what is left of the page.
   if (since > read.mark) return recent;
-  const moved = spine.readInternal((db) => db.query<{ id: string }>(FEED_WORK_SQL.movedConversations)
-    .all(read.mark, FEED_WORK_MOVED_CONVERSATIONS + 1));
-  if (moved.length === 0) return recent;
-  // So many conversations moved that the mark is no delta: answer the window
-  // since `since` instead, a superset a feed merges like any other page.
-  if (moved.length > FEED_WORK_MOVED_CONVERSATIONS) return windowPage(since, NO_UNTIL);
-  const older = auxDb.query<PickedWorkRow>(FEED_WORK_SQL.changedInConversations)
-    .all(JSON.stringify(moved.map((row) => row.id)), since, read.mark, limit - recent.length);
-  return recent.concat(older);
+  const room = limit - recent.length;
+  const older: PickedWorkRow[] = [];
+  // Follow the latest moved conversations until the page is full. Each round
+  // takes four times the last, so few rounds reach the cap when most chats
+  // hold no work, and a full page never depends on how many moved.
+  let at = NO_UNTIL, id = "";
+  for (let followed = 0, take = room; older.length < room; take *= 4) {
+    if (followed >= FEED_WORK_MOVED_CONVERSATIONS) {
+      // So many conversations moved that the mark is no delta: answer the window
+      // since `since` instead, a superset a feed merges like any other page.
+      return windowPage(since, NO_UNTIL);
+    }
+    take = Math.min(take, FEED_WORK_MOVED_CONVERSATIONS - followed);
+    const moved = spine.readInternal((db) => db.query<{ id: string; at: number }>(FEED_WORK_SQL.movedConversations)
+      .all(read.mark, at, id, take + 1));
+    const page = moved.slice(0, take);
+    if (page.length === 0) break;
+    // An item has one conversation, so no round returns one again.
+    older.push(...auxDb.query<PickedWorkRow>(FEED_WORK_SQL.changedInConversations)
+      .all(JSON.stringify(page.map((row) => row.id)), since, read.mark, room));
+    if (moved.length <= take) break;
+    followed += take;
+    ({ at, id } = page.at(-1)!);
+  }
+  older.sort((a, b) => Number(b.updated_at) - Number(a.updated_at) || (a.id < b.id ? 1 : -1));
+  return recent.concat(older.slice(0, room));
 }
 
 /**

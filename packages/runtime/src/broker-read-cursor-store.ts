@@ -20,7 +20,8 @@ type DurableStore = {
 };
 
 type ReadCursorRuntime = {
-  snapshot(): {
+  /** The live registry, read-only: a cursor read must not copy all of it. */
+  peek(): {
     messages: Record<string, MessageRecord>;
     readCursors: Record<string, ConversationReadCursor>;
   };
@@ -103,7 +104,7 @@ export class BrokerReadCursorStore {
     for (const cursor of this.options.listCursorsFromStore?.(conversationId) ?? []) {
       byActor.set(cursor.actorId, cursor);
     }
-    for (const cursor of Object.values(this.options.runtime.snapshot().readCursors)) {
+    for (const cursor of Object.values(this.options.runtime.peek().readCursors)) {
       if (cursor.conversationId !== conversationId) continue;
       const existing = byActor.get(cursor.actorId);
       if (!existing || cursor.updatedAt >= existing.updatedAt) {
@@ -264,7 +265,7 @@ export class BrokerReadCursorStore {
       const fromStore = await this.options.readLatestMessage(conversationId);
       if (fromStore) return fromStore;
     }
-    return (await selectMessageRecordsAsync(this.options.runtime.snapshot().messages ?? {}, 1,
+    return (await selectMessageRecordsAsync(this.options.runtime.peek().messages ?? {}, 1,
       (left, right) => right.createdAt - left.createdAt,
       (message) => message.conversationId === conversationId,{selection:{conversationIds:[conversationId],newestFirst:true}}))[0];
   }

@@ -698,6 +698,18 @@ WHERE latest.invocation_id = inv.id
     },
   },
   {
+    // Additive partial index, so no CONTROL_PLANE_SCHEMA_VERSION bump. The feed asks
+    // which items one conversation opened in a short gap, once per item it lists.
+    id: "collaboration-conversation-created-index",
+    description: "Index work items by conversation and creation time so the feed seeks the tasks a message opened.",
+    apply(database) {
+      if (hasTable(database, "collaboration_records") && hasColumn(database, "collaboration_records", "conversation_id")
+        && hasColumn(database, "collaboration_records", "created_at")) {
+        database.exec(COLLABORATION_CONVERSATION_CREATED_INDEX_SQL);
+      }
+    },
+  },
+  {
     // Additive indexes, so no CONTROL_PLANE_SCHEMA_VERSION bump. Older builds
     // ignore them; reads work without them through slower plans.
     id: "not-null-epoch-and-flight-activity-indexes",
@@ -763,6 +775,10 @@ export const HOT_PATH_PAGE_INDEXES: ReadonlyArray<{ table: string; columns: read
   columns: (keys as string[]).map((key) => key.split(" ")[0]!),
   sql: `CREATE INDEX IF NOT EXISTS ${name} ON ${table} (${(keys as string[]).join(", ")})`,
 }));
+
+/** Partial, so page reads of a conversation, which name no kind, keep the updated_at index. */
+export const COLLABORATION_CONVERSATION_CREATED_INDEX_SQL =
+  "CREATE INDEX IF NOT EXISTS idx_collaboration_records_conversation_work_created ON collaboration_records (conversation_id, created_at, id) WHERE kind = 'work_item'";
 
 export const COORDINATION_COLLABORATION_INDEX_SQL = `
 CREATE INDEX IF NOT EXISTS idx_collaboration_records_open_recent ON collaboration_records (kind, updated_at DESC, id DESC)

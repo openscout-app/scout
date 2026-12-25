@@ -516,8 +516,7 @@ describe("queryFeedWorkFromSpine bounded work", () => {
         for (const [sql, seen] of tally.sql) {
           // Merging the moved conversations' pages and the per-key LIMIT 1 tie order
           // sort only the matched rows, never a table.
-          const allow = sql === FEED_WORK_SQL.changedInConversations || sql === FEED_WORK_SQL.replies
-            || sql === FEED_WORK_SQL.askedFrom || sql === FEED_WORK_SQL.operatorLines || sql === FEED_WORK_SQL.latestEndpoints
+          const allow = sql === FEED_WORK_SQL.changedInConversations || sql === FEED_WORK_SQL.askedFrom || sql === FEED_WORK_SQL.latestEndpoints
             ? (["sort"] as const) : [];
           assertPlan(db, sql, { params: seen.params, allow });
           plans.push(...plan(db, sql, seen.params).lines);
@@ -569,6 +568,33 @@ describe("queryFeedWorkFromSpine bounded work", () => {
       expect(limited.result.tasks.map((t) => t.id)).toEqual(["w29", "w28"]);
       expect(limited.rows).toBeLessThan(changed.rows);
       expect(limited.statements).toBe(changed.statements);
+    } finally {
+      cp.close();
+    }
+  });
+
+  test("a limited changed read follows the latest moved conversations, past those without work", async () => {
+    const cp = spineControlPlane();
+    try {
+      await cp.seed();
+      const chat = (id: string) => ({ kind: "conversation.upsert" as const, conversation: { id, kind: "direct" as const, title: id, visibility: "private" as const,
+        shareMode: "local" as const, authorityNodeId: "node-1", participantIds: ["session-abc-123", "operator"] } });
+      await cp.commit(Array.from({ length: 32 }, (_, i) => chat("chat-" + i)));
+      // Two items in each of the first six chats, then a mark, then a message in every chat.
+      for (let i = 0; i < 12; i += 1) await cp.work("w" + i, "done", 10_000 + i, { conversationId: "chat-" + (i % 6) });
+      const mark = 20_000;
+      for (let i = 0; i < 32; i += 1) await cp.message("late-" + i, "operator", "More.", mark + 1 + i, { conversationId: "chat-" + i });
+      const read = (limit: number) => countedRead(cp, { mode: "changed", mark, since: 0, limit });
+      const ids = (limit: number) => read(limit).result.tasks.map((task) => task.id);
+      const all = Array.from({ length: 12 }, (_, i) => "w" + (11 - i));
+      expect(ids(-1)).toEqual(all);
+      expect(ids(12)).toEqual(all);
+      // The 26 chats that moved last hold no work, so the read goes on to those that do.
+      expect(ids(2)).toEqual(all.slice(0, 2));
+      expect(ids(3)).toEqual(all.slice(0, 3));
+      // A chat gives at most one page of its own items, the newest.
+      await cp.message("last", "operator", "And more.", mark + 100, { conversationId: "chat-0" });
+      expect(ids(1)).toEqual(["w6"]);
     } finally {
       cp.close();
     }

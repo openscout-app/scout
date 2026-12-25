@@ -116,9 +116,12 @@ function mirrorActivity(coll: "conversation" | "work") {
   const at = coll === "work" ? SPINE_MIRROR_WORK_ACTIVITY_SQL : SPINE_MIRROR_CHAT_ACTIVITY_SQL;
   const where = `deleted = 0 AND coll = '${coll}'`;
   const order = `ORDER BY ${at} DESC, origin_node_id DESC, id DESC`;
+  // Named, because the planner prefers `coll = ?` on another index and then
+  // sorts every mirrored row of the collection to return one page.
+  const from = `FROM peer_mirror INDEXED BY idx_peer_mirror_${coll === "work" ? "work" : "chat"}_activity WHERE ${where}`;
   return {
-    page: `SELECT *, ${at} AS at FROM peer_mirror WHERE ${where} AND ${at} < ?1 ${order} LIMIT ?2`,
-    ties: `SELECT * FROM peer_mirror WHERE ${where} AND ${at} = ?1 ${order}`,
+    page: `SELECT *, ${at} AS at ${from} AND ${at} < ?1 ${order} LIMIT ?2`,
+    ties: `SELECT * ${from} AND ${at} = ?1 ${order}`,
   };
 }
 /** Coordination reads of the mirror. Exported so the query-plan test reads the same text. */
@@ -126,9 +129,9 @@ export const MIRROR_COORDINATION_SQL = {
   conversation: mirrorActivity("conversation"),
   work: mirrorActivity("work"),
   byId: "SELECT * FROM peer_mirror WHERE id = ?1 AND coll = ?2 AND deleted = 0",
-  // Reads the live-work partial index only: one entry per mirrored work item.
-  workStates: `SELECT origin_node_id AS origin, json_extract(data_json,'$.status') AS status, COUNT(*) AS n
-    FROM peer_mirror WHERE deleted = 0 AND coll = 'work' GROUP BY 1, 2`,
+  /** Kept by triggers on the mirror (see spine/writer.ts): at most three rows for each named origin. */
+  workCounts: `SELECT work_group AS "group", n FROM peer_mirror_work_count
+    WHERE origin_node_id IN (SELECT value FROM json_each(?1))`,
 };
 
 function toCursor(row: CursorRow): PeerCursor {
@@ -468,9 +471,10 @@ export class SpinePeerMirror {
     return this.db.query<MirrorRow>(MIRROR_COORDINATION_SQL.byId).all(id, coll).map(toRow);
   }
 
-  /** Mirrored work counts by origin and status, for the Work header. */
-  coordinationWorkStates(): Array<{ origin: string; status: string | null; n: number }> {
-    return this.db.query<{ origin: string; status: string | null; n: number }>(MIRROR_COORDINATION_SQL.workStates).all();
+  /** Live mirrored work of these origins by Work group, for the Work header. */
+  coordinationWorkCounts(origins: Iterable<string>): Array<{ group: "working" | "blocked" | "done"; n: number }> {
+    return this.db.query<{ group: "working" | "blocked" | "done"; n: number }>(MIRROR_COORDINATION_SQL.workCounts)
+      .all(JSON.stringify([...origins]));
   }
 
   /** Invalidations need continuity and reset boundaries, not the rows themselves. */
