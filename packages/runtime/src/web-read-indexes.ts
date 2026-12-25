@@ -32,3 +32,12 @@ CREATE INDEX IF NOT EXISTS idx_conversations_direct_natural_key
   ON conversations (json_extract(metadata_json, '$.naturalKey'), created_at)
   WHERE kind = 'direct';
 `;
+
+/**
+ * The attention index maps harness session ids to agents through their
+ * endpoints. Most endpoints carry no session, so the index is partial; the
+ * read seeks each requested id instead of walking every live agent.
+ * Migration-only, like the roster indexes above.
+ */
+export const AGENT_ENDPOINT_SESSION_INDEX_SQL =
+  "CREATE INDEX IF NOT EXISTS idx_agent_endpoints_session_updated ON agent_endpoints (session_id, updated_at DESC) WHERE session_id IS NOT NULL";

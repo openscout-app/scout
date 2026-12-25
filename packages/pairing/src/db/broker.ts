@@ -16,7 +16,6 @@ import {
   sqlEpochArmMs,
   sqlEpochArmRange,
   sqlEpochArmSince,
-  sqlTimestampMsExpression,
   type EpochMsArm,
 } from "./internal/sql-helpers.ts";
 import { normalizeTimestampMs, parseJson } from "./internal/parse.ts";
@@ -255,6 +254,15 @@ function epochArmsCountSince(options: {
   return { sql: `SELECT ${arms.join(" + ")} AS count`, params };
 }
 
+export function deliveryAttemptCountsSince(since: number, status?: string): EpochArmQuery {
+  return epochArmsCountSince({
+    from: "delivery_attempts da",
+    column: "da.created_at",
+    since,
+    ...(status ? { predicates: ["da.status = ?"], params: [status] } : {}),
+  });
+}
+
 /**
  * Prepare with an index hint, or without it while a lazily warmed broker has
  * not installed the index yet (mixed-version startup).
@@ -272,28 +280,37 @@ function whereClause(parts: string[]): string {
   return parts.length > 0 ? `WHERE ${parts.join(" AND ")}` : "";
 }
 
-function countSql(sql: string, ...params: SQLQueryBindings[]): number {
-  const row = db().prepare(sql).get(...params) as { count: number } | undefined;
-  return row?.count ?? 0;
-}
-
 function countQuery(query: { sql: string; params: SQLQueryBindings[] }, indexHint?: string): number {
   const statement = indexHint ? prepareWithOptionalIndex(query.sql, indexHint) : db().prepare(query.sql);
   const row = statement.get(...query.params) as { count: number } | undefined;
   return row?.count ?? 0;
 }
 
-function queryMessageProjectionWatermark(): { count: number; latestAt: number | null } {
-  const createdAtExpression = sqlTimestampMsExpression("m.created_at");
+/**
+ * The newest message time, from the first entry of idx_messages_created_at in
+ * each epoch arm instead of normalizing every row; the larger arm wins.
+ */
+export const MESSAGE_LATEST_AT_ARMS_SQL = EPOCH_MS_ARMS.map((arm) => `(SELECT ${sqlEpochArmMs("m.created_at", arm)}
+         FROM messages m WHERE ${sqlEpochArmRange("m.created_at", arm)}
+         ORDER BY m.created_at DESC LIMIT 1) AS latest_${arm}`).join(",\n       ");
+
+/**
+ * The watermark in one statement. The count is SQLite's b-tree count of the
+ * narrowest messages index: it decodes no row, but it is the one part that
+ * still reads the whole index (an exact count needs a counter kept on write).
+ */
+export const MESSAGE_PROJECTION_WATERMARK_SQL = `SELECT
+       (SELECT COUNT(*) FROM messages) AS count,
+       ${MESSAGE_LATEST_AT_ARMS_SQL}`;
+
+export function queryMessageProjectionWatermark(): { count: number; latestAt: number | null } {
   const row = db()
-    .prepare(
-      `SELECT COUNT(*) AS count, MAX(${createdAtExpression}) AS latest_at
-       FROM messages m`,
-    )
-    .get() as { count: number; latest_at: number | null } | undefined;
+    .prepare(MESSAGE_PROJECTION_WATERMARK_SQL)
+    .get() as { count: number; latest_ms: number | null; latest_seconds: number | null } | undefined;
+  const latest = Math.max(row?.latest_ms ?? -Infinity, row?.latest_seconds ?? -Infinity);
   return {
     count: row?.count ?? 0,
-    latestAt: normalizeTimestampMs(row?.latest_at) ?? null,
+    latestAt: Number.isFinite(latest) ? normalizeTimestampMs(latest) ?? null : null,
   };
 }
 
@@ -738,7 +755,6 @@ export function queryBrokerDiagnostics(opts?: {
   const now = Date.now();
   const since = now - windowMs;
   const rowSince = opts?.scopeRowsToWindow ? since : undefined;
-  const attemptCreatedAtExpression = sqlTimestampMsExpression("da.created_at");
   const projectionMessages = queryMessageProjectionWatermark();
 
   const dialoguePage = paginateHistory(
@@ -799,17 +815,9 @@ export function queryBrokerDiagnostics(opts?: {
     predicates: [`d.status IN (${FAILED_DELIVERY_STATUSES.map(() => "?").join(", ")})`],
     params: [...FAILED_DELIVERY_STATUSES],
   }), FAILED_DELIVERY_INDEX_HINT);
-  const deliveryAttemptsCount = countSql(
-    `SELECT COUNT(*) AS count FROM delivery_attempts da WHERE ${attemptCreatedAtExpression} >= ?`,
-    since,
-  );
-  const failedDeliveryAttempts = countSql(
-    `SELECT COUNT(*) AS count
-     FROM delivery_attempts da
-     WHERE ${attemptCreatedAtExpression} >= ?
-       AND da.status = 'failed'`,
-    since,
-  );
+  // One range seek of idx_delivery_attempts_created_at per epoch arm.
+  const deliveryAttemptsCount = countQuery(deliveryAttemptCountsSince(since));
+  const failedDeliveryAttempts = countQuery(deliveryAttemptCountsSince(since, "failed"));
   const dialogueCount = countQuery(epochArmsCountSince({
     from: "messages m",
     column: "m.created_at",

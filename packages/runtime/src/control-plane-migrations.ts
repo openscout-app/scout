@@ -1,4 +1,4 @@
-import { PAIRING_ROSTER_READ_INDEXES_SQL, WEB_READ_INDEXES_SQL } from "./web-read-indexes.js";
+import { AGENT_ENDPOINT_SESSION_INDEX_SQL, PAIRING_ROSTER_READ_INDEXES_SQL, WEB_READ_INDEXES_SQL } from "./web-read-indexes.js";
 import { VERCEL_BOARD_CUSTODY_ROLES_SQL, VERCEL_BOARD_LEADS_SQL, VERCEL_BOARD_ROLES_SQL, VERCEL_BOARD_ROOM_ROUTER_SQL, VERCEL_BOARD_SQLITE_SCHEMA } from "./vercel-board/schema.js";
 import { INTEGRATION_SETUP_SQLITE_SCHEMA } from "./integration-setup-schema.js";
 import { GUEST_GRANTS_SQLITE_SCHEMA } from "./guest-access.js";
@@ -664,6 +664,19 @@ WHERE latest.invocation_id = inv.id
       database.exec(INVOCATION_DISPATCH_JOBS_SQLITE_SCHEMA);
       if (hasTable(database, "activity_items") && hasColumn(database, "activity_items", "invocation_id")) {
         database.exec(ACTIVITY_ITEMS_INVOCATION_INDEX_SQL);
+      }
+    },
+  },
+  {
+    // Additive partial index, so no CONTROL_PLANE_SCHEMA_VERSION bump. Older
+    // builds ignore it; the read works without it through a slower plan.
+    id: "agent-endpoint-session-index",
+    description: "Index agent endpoints by harness session id so the attention index seeks the sessions it asks for.",
+    apply(database) {
+      // A legacy table that predates either column skips the index until it has both.
+      if (hasTable(database, "agent_endpoints") && hasColumn(database, "agent_endpoints", "session_id")
+        && hasColumn(database, "agent_endpoints", "updated_at")) {
+        database.exec(AGENT_ENDPOINT_SESSION_INDEX_SQL);
       }
     },
   },
