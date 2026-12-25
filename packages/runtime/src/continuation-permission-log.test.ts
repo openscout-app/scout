@@ -1,7 +1,7 @@
 import { decideNativeToolSupervisor } from "./permission-supervisor.js";
 import { permissionHistory, saveHistoricalRule } from "./continuation/permission-history.js";
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -19,7 +19,9 @@ import {
   permissionRecordRow,
   permissionRulesView,
   permissionStats,
+  readContinuationAudit,
   readPermissionLog,
+  resetContinuationAuditCache,
 } from "./continuation/permission-log.js";
 import { DEFAULT_PERMISSION_RULES } from "./continuation/rules.js";
 
@@ -245,4 +247,76 @@ test("history offers only rules the watcher can apply without overriding a prote
   expect(permissionHistory(files, () => undefined, offered.id).requests[0]?.rules).toEqual(["Bash(bun test)"]);
   appendPermissionRule({ list: "ask", rule: "Bash(bun test)" }, policy, audit);
   expect(() => saveHistoricalRule({ id: offered.id, project, rule: offered.rules[0]!, version: offered.version! }, files, () => undefined)).toThrow();
+});
+
+describe("incremental reads", () => {
+  const cold = (audit: string, since = 0) => { resetContinuationAuditCache(); return readContinuationAudit(audit, since); };
+  const ats = (entries: ContinuationAuditEntry[]) => entries.map((entry) => entry.at);
+
+  test("appended lines are read without re-reading the file, and match a cold read", () => {
+    const { audit } = scratch();
+    for (let index = 0; index < 5; index++) appendContinuationAudit(line({ at: index }), audit);
+    expect(ats(readContinuationAudit(audit))).toEqual([0, 1, 2, 3, 4]);
+    appendContinuationAudit(line({ at: 5 }), audit);
+    appendContinuationAudit(line({ at: 6 }), audit);
+    const warm = readContinuationAudit(audit);
+    expect(ats(warm)).toEqual([0, 1, 2, 3, 4, 5, 6]);
+    expect(warm).toEqual(cold(audit));
+    expect(ats(readContinuationAudit(audit, 4))).toEqual([4, 5, 6]);
+  });
+
+  test("an array handed out never changes when the file grows", () => {
+    const { audit } = scratch();
+    appendContinuationAudit(line({ at: 1 }), audit);
+    const first = readContinuationAudit(audit);
+    appendContinuationAudit(line({ at: 2 }), audit);
+    readContinuationAudit(audit);
+    expect(ats(first)).toEqual([1]);
+  });
+
+  test("a line still being written counts once it parses, and is never counted twice", () => {
+    const { audit } = scratch();
+    appendContinuationAudit(line({ at: 1 }), audit);
+    readContinuationAudit(audit);
+    const whole = JSON.stringify(line({ at: 2 }));
+    appendFileSync(audit, whole.slice(0, 20));
+    expect(ats(readContinuationAudit(audit))).toEqual([1]);
+    appendFileSync(audit, whole.slice(20));
+    // Complete but unterminated: read, not committed.
+    expect(ats(readContinuationAudit(audit))).toEqual([1, 2]);
+    appendFileSync(audit, "\n");
+    appendContinuationAudit(line({ at: 3 }), audit);
+    expect(ats(readContinuationAudit(audit))).toEqual([1, 2, 3]);
+    expect(ats(cold(audit))).toEqual([1, 2, 3]);
+  });
+
+  test("a roll, a pruned segment and a rewritten file read the same as a cold read", () => {
+    const { audit } = scratch();
+    for (let index = 0; index < 20; index++) appendContinuationAudit(line({ at: index }), audit);
+    readContinuationAudit(audit);
+    rotateContinuationAudit(audit, { maxBytes: 100, now: Date.UTC(2026, 10, 27) });
+    appendContinuationAudit(line({ at: 99 }), audit);
+    const rolled = readContinuationAudit(audit);
+    expect(rolled).toHaveLength(21);
+    expect(rolled).toEqual(cold(audit));
+
+    const [segment] = rolledContinuationAuditFiles(audit);
+    rmSync(segment!);
+    expect(ats(readContinuationAudit(audit))).toEqual([99]);
+
+    // Truncated and rewritten in place (shorter): read again from the start.
+    writeFileSync(audit, `${JSON.stringify(line({ at: 7 }))}\n`);
+    expect(ats(readContinuationAudit(audit))).toEqual([7]);
+    expect(ats(cold(audit))).toEqual([7]);
+  });
+
+  test("the record and its stats read the cached lines the same as cold ones", () => {
+    const { audit } = scratch();
+    for (let index = 0; index < 30; index++) appendContinuationAudit(line({ at: index, decision: index % 3 === 0 ? "asked" : "approved", outcome: index % 3 === 0 ? "asked" : "sent" }), audit);
+    const warm = readPermissionLog({ limit: 10, since: 5 }, audit);
+    const warmStats = permissionStats({ since: 0 }, audit, 100);
+    resetContinuationAuditCache();
+    expect(readPermissionLog({ limit: 10, since: 5 }, audit)).toEqual(warm);
+    expect(permissionStats({ since: 0 }, audit, 100)).toEqual(warmStats);
+  });
 });
