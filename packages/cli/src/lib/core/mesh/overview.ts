@@ -1,7 +1,7 @@
-import { scoutSessionHostForNode, type TrustedPeerRecord } from "@openscout/protocol";
+import { scoutSessionHostForNode, type NodeDefinition, type TrustedPeerRecord } from "@openscout/protocol";
 import type { MeshNodeStateProject } from "@openscout/runtime/mesh";
-import { meshKeyRef } from "@openscout/runtime/mesh-peer-client";
-import { checkAskAccess, diagnosePostQuantumRefusal, diagnoseRefusal, type ScoutMeshAskAccess } from "./access.ts";
+import { meshKeyRef, type MeshPeerFetch } from "@openscout/runtime/mesh-peer-client";
+import { checkAskAccess, createAskCheckFetch, diagnosePostQuantumRefusal, diagnoseRefusal, type ScoutMeshAskAccess } from "./access.ts";
 import { RECENT_TIMEOUT_MS, SINGLE_HOST_PROBE_TIMEOUT_MS, loadMachineNodeStates, recentReader, withinDeadline, type ScoutRecentDeps } from "./recent.ts";
 
 /**
@@ -124,29 +124,28 @@ export async function loadScoutMeshOverview(
   deps: ScoutRecentDeps = {},
 ): Promise<ScoutMeshOverview> {
   const timeoutMs = deps.timeoutMs ?? (options.machine ? SINGLE_HOST_PROBE_TIMEOUT_MS : RECENT_TIMEOUT_MS);
-  let states: Awaited<ReturnType<typeof loadMachineNodeStates>>["machines"];
-  let nodes: Awaited<ReturnType<typeof loadMachineNodeStates>>["nodes"];
-  let trust: Awaited<ReturnType<typeof loadTrustListing>> = null;
-  if (options.requireUnique) {
-    const loaded = await loadMachineNodeStates(options, deps);
-    states = loaded.machines;
-    nodes = loaded.nodes;
-    if (states.length === 0) {
-      return { machines: [], howTo: MESH_HOW_TO };
-    }
-    if (options.askCheck !== false && states.some((state) => !state.local && state.status === "ok")) {
-      trust = await loadTrustListing(deps, timeoutMs);
-    }
-  } else {
-    const [loaded, loadedTrust] = await Promise.all([
-      loadMachineNodeStates(options, deps),
-      options.askCheck === false ? null : loadTrustListing(deps, timeoutMs),
-    ]);
-    states = loaded.machines;
-    nodes = loaded.nodes;
-    trust = loadedTrust;
-  }
-  const peers = trust?.peers ?? null;
+  const checkAsks = options.askCheck !== false;
+  let trustListing: ReturnType<typeof loadTrustListing> | undefined;
+  const readTrust = () => trustListing ??= loadTrustListing(deps, timeoutMs);
+  // The ask check needs nothing from the state read, so the two run side by
+  // side. A machine that does not answer never has its check read.
+  const askChecks = new Map<string, Promise<ScoutMeshAskAccess>>();
+  let askFetch: MeshPeerFetch | undefined = deps.peerFetch;
+  const startAskCheck = async (node: NodeDefinition, nodes: NodeDefinition[]): Promise<ScoutMeshAskAccess> => {
+    const peers = (await readTrust())?.peers ?? null;
+    askFetch ??= createAskCheckFetch(nodes, peers);
+    return checkAskAccess(node, { nodes, peers, peerFetch: askFetch, timeoutMs: Math.min(timeoutMs, ASK_CHECK_TIMEOUT_MS) });
+  };
+  // A speculative lookup that matches no machine reads no trust records.
+  if (checkAsks && !options.requireUnique) void readTrust();
+  const { machines: states } = await loadMachineNodeStates({
+    ...options,
+    ...(checkAsks ? { onPeerRead: (node, nodes) => void askChecks.set(node.id, startAskCheck(node, nodes)) } : {}),
+  }, deps);
+  if (options.requireUnique && states.length === 0) return { machines: [], howTo: MESH_HOW_TO };
+  const trust = checkAsks && (!options.requireUnique || states.some((state) => !state.local && state.status === "ok"))
+    ? await readTrust()
+    : null;
   const machines = await Promise.all(states.map(async (state): Promise<ScoutMeshMachine> => {
     const host = scoutSessionHostForNode(state.node);
     const heldKeys = heldKeysFor(state.nodeId, trust?.held ?? []);
@@ -186,7 +185,7 @@ export async function loadScoutMeshOverview(
       },
       ...(projects ? { projects } : {}),
       startWork: startWorkCommand(host, projects?.items[0]?.root),
-      ...(state.local || options.askCheck === false ? {} : { ask: await checkAskAccess(state.node, { nodes, peers, peerFetch: deps.peerFetch, timeoutMs: Math.min(timeoutMs, ASK_CHECK_TIMEOUT_MS) }) }),
+      ...(askChecks.has(state.nodeId) ? { ask: await askChecks.get(state.nodeId)! } : {}),
     };
   }));
   // This machine first, then answering machines, then by name.

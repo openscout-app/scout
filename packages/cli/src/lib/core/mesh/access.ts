@@ -105,6 +105,18 @@ function controlGrantFix(): ScoutMeshFix {
   };
 }
 
+/** The runtime pins each trusted key when it sends; an ask check goes through the same pins. */
+export function createAskCheckFetch(
+  nodes: Iterable<NodeDefinition>,
+  peers: readonly TrustedPeerRecord[] | null,
+): MeshPeerFetch {
+  const known = Array.from(nodes);
+  return createMeshPeerFetch({
+    log: () => {},
+    trustedPeers: (url) => peers ? trustedMeshPeersForBrokerUrl(url, known, peers) : [],
+  });
+}
+
 /**
  * Would an ask to this machine be let through? Reads a control route through
  * the trust the runtime sends with. When several trusted keys claim the
@@ -121,13 +133,7 @@ export async function checkAskAccess(
     timeoutMs: number;
   },
 ): Promise<ScoutMeshAskAccess> {
-  // The runtime pins each trusted key when it sends; check through the same pins.
-  const nodes = Array.from(input.nodes);
-  const peers = input.peers;
-  const peerFetch = input.peerFetch ?? createMeshPeerFetch({
-    log: () => {},
-    trustedPeers: (url) => peers ? trustedMeshPeersForBrokerUrl(url, nodes, peers) : [],
-  });
+  const peerFetch = input.peerFetch ?? createAskCheckFetch(input.nodes, input.peers);
   try {
     await withinDeadline(input.timeoutMs, (signal) => readMeshPeerJson(node, CONTROL_PROBE_PATH, {
       peerFetch, signal, timeoutMs: input.timeoutMs, label: "ask check", errorDetail: true, parse: () => true,

@@ -3915,6 +3915,13 @@ export function createBrokerHttpRouter(
     return;
   }
 
+  if (method === "GET" && url.pathname === "/v1/agent-directory") {
+    if (denyRemoteMutation()) return;
+    if (!brokerService.readAgentDirectory) { notFound(response); return; }
+    json(response, 200, await brokerService.readAgentDirectory());
+    return;
+  }
+
   // /v1/mesh/snapshot is the narrow remote-tier discovery endpoint (mesh trust
   // cone §4): peer discovery (fetchPeerAgents) reads agents & endpoints only.
   // Unbounded local /v1/snapshot is retired; local callers read Spine collections.

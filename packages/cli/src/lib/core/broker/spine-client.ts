@@ -565,6 +565,8 @@ export async function loadSpineScopedContext(
         })
       : Promise.resolve([]),
     listSpineCollectionPaginated<Record<string, unknown>>(client, "actor", {
+      // People and devices are not in the directory, and can outnumber its agents.
+      ...(scope === "directory" ? { filter: { kind: "agent" } } : {}),
       pageSize,
       signal: options.signal,
     }),
@@ -1022,6 +1024,34 @@ export async function loadSpineScopedContext(
     snapshot,
     head,
   };
+}
+
+/** Who sent each message and when, and what each agent was asked. Message bodies are not read. */
+export async function loadSpineAgentHistory(
+  client: SpineClient,
+  options: { signal?: AbortSignal } = {},
+): Promise<Pick<RuntimeRegistrySnapshot, "messages" | "invocations">> {
+  const [rawMessages, rawInvocations] = await Promise.all([
+    listSpineCollectionPaginated<Record<string, unknown>>(client, "message", {
+      pageSize: SPINE_GLOBAL_LIST_PAGE_SIZE,
+      signal: options.signal,
+    }),
+    listSpineCollectionPaginated<Record<string, unknown>>(client, "invocation", {
+      pageSize: SPINE_GLOBAL_LIST_PAGE_SIZE,
+      signal: options.signal,
+    }),
+  ]);
+  const messages: Record<string, MessageRecord> = {};
+  for (const raw of rawMessages) {
+    const message = isPlainRecord(raw) ? normalizeMessageRecord(raw) : null;
+    if (message) messages[message.id] = message;
+  }
+  const invocations: Record<string, InvocationRequest> = {};
+  for (const raw of rawInvocations) {
+    const invocation = isPlainRecord(raw) ? normalizeInvocationRecord(raw) : null;
+    if (invocation) invocations[invocation.id] = invocation;
+  }
+  return { messages, invocations };
 }
 
 export async function loadSpineLiveSessionContext(

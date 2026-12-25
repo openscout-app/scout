@@ -1,7 +1,9 @@
 import type { ScoutCommandContext } from "../context.ts";
 import { ScoutCliError } from "../errors.ts";
 import { stripTerminalControls } from "../../lib/ui/terminal/plain.ts";
-import { loadScoutMeshOverview, renderHeldKey, renderMeshFix, renderScoutMeshOverviewLines, type ScoutMeshOverview } from "../../lib/core/mesh/overview.ts";
+import type { ScoutMeshOverview } from "../../lib/core/mesh/overview.ts";
+
+type MeshOverviewModule = typeof import("../../lib/core/mesh/overview.ts");
 
 export function renderHostsCommandHelp(): string {
   return [
@@ -20,7 +22,11 @@ export function renderHostsCommandHelp(): string {
   ].join("\n");
 }
 
-function renderHosts(overview: ScoutMeshOverview, single: boolean): string {
+function renderHosts(
+  overview: ScoutMeshOverview,
+  single: boolean,
+  { renderHeldKey, renderMeshFix, renderScoutMeshOverviewLines }: MeshOverviewModule,
+): string {
   if (overview.machines.length === 0) return "No machines answered. Check `scout mesh doctor`.";
   if (!single) return renderScoutMeshOverviewLines(overview).join("\n");
   const lines: string[] = [];
@@ -60,6 +66,7 @@ export async function runHostsCommand(context: ScoutCommandContext, args: string
   if (unknown.length > 0) throw new ScoutCliError(`unexpected flag for hosts: ${unknown[0]} (see scout hosts --help)`);
   if (positional.length > 1) throw new ScoutCliError("scout hosts takes at most one host name");
   const machine = positional[0];
-  const overview = await loadScoutMeshOverview({ machine, all: args.includes("--all") });
-  context.output.writeValue(overview, (value) => stripTerminalControls(renderHosts(value, Boolean(machine))));
+  const mesh = await import("../../lib/core/mesh/overview.ts");
+  const overview = await mesh.loadScoutMeshOverview({ machine, all: args.includes("--all") });
+  context.output.writeValue(overview, (value) => stripTerminalControls(renderHosts(value, Boolean(machine), mesh)));
 }

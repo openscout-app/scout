@@ -12,6 +12,7 @@ const facadeSources = {
   client: [
     "./announcement.js", "broker-api", "./broker-flight-wait.js", "delivery-client", "web-full-client", "broker-trpc-router",
     "mcp-events", "mcp-event-webhook", "remote-tail", "./loopback-proof.js", "./loopback-key-file.js", "./broker-client-records.js",
+    "./agent-directory.js",
   ],
   daemon: [
     "broker-process-manager", "local-edge", "host-attention", "pairing-supervisor",

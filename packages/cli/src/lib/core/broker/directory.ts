@@ -2,11 +2,9 @@ import {
   BUILT_IN_AGENT_DEFINITION_IDS,
   EMPTY_SESSION_TASK_LINK,
   agentRosterTag,
-  resolveSessionTaskLink,
   type AgentRosterListResult,
   type AgentRosterTag,
   type AgentState,
-  type InvocationRequest,
   type RouteAliasBinding,
   type SessionTaskLink,
 } from "@openscout/protocol";
@@ -17,22 +15,21 @@ import {
 } from "@openscout/runtime/setup";
 
 import { resolveScoutMachines } from "../mesh/machine-selector.ts";
+import { scoutBrokerPaths } from "./paths.ts";
 import {
   brokerReadJson,
+  loadScoutAgentHistory,
   loadScoutBrokerContextResult,
   type ScoutBrokerContext,
-  type ScoutBrokerEndpointRecord,
   type ScoutBrokerSnapshot,
 } from "./transport.ts";
 import { resolveScoutBrokerUrl } from "./url.ts";
 import {
   SCOUT_BROKER_OPERATOR_ID as OPERATOR_ID,
+  type AgentDirectorySummary,
   type ScoutWhoRegistrationKind,
-  isSupersededBrokerAgent,
-  maxDefinedBrokerValue as maxDefined,
-  brokerMetadataString as metadataString,
-  normalizeUnixTimestamp,
-  whoEndpointActivity,
+  agentTaskLinks,
+  summarizeAgentDirectory,
   whoEntryState,
   whoStateRank,
 } from "@openscout/runtime/client";
@@ -64,42 +61,14 @@ export type ScoutWhoEntry = {
   currentTask?: string | null;
 };
 
-function isBuiltInBrokerAgent(
-  snapshot: ScoutBrokerSnapshot,
-  agentId: string,
-): boolean {
-  const agent = snapshot.agents[agentId];
-  const definitionId = agent?.definitionId
-    ?? metadataString(agent?.metadata, "definitionId")
-    ?? agentId;
-  return BUILT_IN_AGENT_DEFINITION_IDS.has(definitionId);
-}
-
 /** The latest ask to each agent, reduced to its work item and task line. */
 export function scoutWhoTaskLinks(
   snapshot: Pick<ScoutBrokerSnapshot, "invocations" | "collaborationRecords">,
 ): Map<string, SessionTaskLink> {
-  const byAgent = new Map<string, InvocationRequest[]>();
-  for (const invocation of Object.values(snapshot.invocations ?? {})) {
-    if (!invocation?.targetAgentId) continue;
-    const entries = byAgent.get(invocation.targetAgentId) ?? [];
-    entries.push(invocation);
-    byAgent.set(invocation.targetAgentId, entries);
-  }
-  const links = new Map<string, SessionTaskLink>();
-  for (const [agentId, invocations] of byAgent) {
-    const link = resolveSessionTaskLink(
-      invocations.map((invocation) => ({
-        task: invocation.task,
-        collaborationRecordId: invocation.collaborationRecordId,
-        action: invocation.action,
-        createdAt: normalizeUnixTimestamp(invocation.createdAt),
-      })),
-      (workItemId) => snapshot.collaborationRecords?.[workItemId]?.title,
-    );
-    if (link.workItemId || link.currentTask) links.set(agentId, link);
-  }
-  return links;
+  return agentTaskLinks({
+    invocations: snapshot.invocations ?? {},
+    collaborationRecords: snapshot.collaborationRecords ?? {},
+  });
 }
 
 async function loadConfiguredAgentMap(): Promise<Map<string, { projectRoot: string }>> {
@@ -121,7 +90,7 @@ async function loadDiscoveredAgentMap(
   currentDirectory: string,
 ): Promise<Map<string, ResolvedRelayAgentConfig>> {
   try {
-    const setup = await loadResolvedRelayAgents({ currentDirectory });
+    const setup = await loadResolvedRelayAgents({ currentDirectory, includeProjectInventory: false });
     return new Map(setup.discoveredAgents.map((agent) => [agent.agentId, agent]));
   } catch {
     return new Map();
@@ -155,16 +124,42 @@ export async function requireScoutDirectory(baseUrl = resolveScoutBrokerUrl(), s
   return result.context;
 }
 
-// CLI who also shows historical senders, counts and task links. Give that
-// enrichment a short budget; MCP passes an already scoped directory instead.
-async function loadWhoContext(baseUrl?: string, signal?: AbortSignal) {
-  const budget = AbortSignal.timeout(1_000);
-  const history = await loadScoutBrokerContextResult(baseUrl, {
-    signal: signal ? AbortSignal.any([signal, budget]) : budget,
-  });
-  if (history.ok) return history.context;
+function summarizeSnapshot(snapshot: ScoutBrokerSnapshot, node: ScoutBrokerContext["node"]): AgentDirectorySummary {
+  return summarizeAgentDirectory({
+    nodes: { ...snapshot.nodes, [node.id]: node },
+    agents: snapshot.agents ?? {},
+    endpoints: snapshot.endpoints ?? {},
+    messages: snapshot.messages ?? {},
+    invocations: snapshot.invocations ?? {},
+    collaborationRecords: snapshot.collaborationRecords ?? {},
+  }, node.id);
+}
+
+/** Senders, counts and task links are enrichment: they get this long, then the directory answers alone. */
+const WHO_HISTORY_BUDGET_MS = 1_000;
+
+// Runtimes before `/v1/agent-directory` serve the records only as Spine pages.
+// Read the directory and its history side by side, so a history that misses its
+// budget costs nothing the directory has already read.
+async function readAgentDirectoryFromSpine(baseUrl: string, signal?: AbortSignal): Promise<AgentDirectorySummary> {
+  const budget = AbortSignal.timeout(WHO_HISTORY_BUDGET_MS);
+  const [context, history] = await Promise.all([
+    requireScoutDirectory(baseUrl, signal),
+    loadScoutAgentHistory(baseUrl, signal ? AbortSignal.any([signal, budget]) : budget),
+  ]);
   signal?.throwIfAborted();
-  return requireScoutDirectory(baseUrl, signal);
+  return summarizeSnapshot({ ...context.snapshot, ...(history ?? {}) }, context.node);
+}
+
+async function readAgentDirectory(baseUrl: string, signal?: AbortSignal): Promise<AgentDirectorySummary> {
+  try {
+    return await brokerReadJson<AgentDirectorySummary>(baseUrl, scoutBrokerPaths.v1.agentDirectory, signal);
+  } catch {
+    signal?.throwIfAborted();
+    // An older runtime has no such route. An unreachable one fails again here,
+    // with the directory error that callers already report.
+    return readAgentDirectoryFromSpine(baseUrl, signal);
+  }
 }
 
 export async function listScoutAgents(
@@ -181,34 +176,34 @@ export async function listScoutAgents(
   if (options.signal?.aborted) {
     throw options.signal.reason instanceof Error ? options.signal.reason : new Error("Aborted");
   }
-  const broker = options.broker ?? await loadWhoContext(options.brokerUrl, options.signal);
-  if (options.signal?.aborted) {
-    throw options.signal.reason instanceof Error ? options.signal.reason : new Error("Aborted");
-  }
-  const nodes = { ...broker.snapshot.nodes, [broker.node.id]: broker.node };
-  const selectedNodeIds = options.machine
-    ? new Set(resolveScoutMachines(Object.values(nodes), options.machine).map((node) => node.id))
-    : null;
+  const baseUrl = options.broker?.baseUrl ?? options.brokerUrl ?? resolveScoutBrokerUrl();
   const currentDirectory = options.currentDirectory ?? process.cwd();
   const aliasParams = new URLSearchParams({ currentDirectory });
-  const [configuredAgents, discoveredAgents, aliasResult, rosterByAgent] = await Promise.all([
+  const [directory, configuredAgents, discoveredAgents, aliasResult, rosterByAgent] = await Promise.all([
+    options.broker
+      ? summarizeSnapshot(options.broker.snapshot, options.broker.node)
+      : readAgentDirectory(baseUrl, options.signal),
     loadConfiguredAgentMap(),
     options.setup
-      ? Promise.resolve(new Map(options.setup.discoveredAgents.map((agent) => [agent.agentId, agent])))
+      ? new Map(options.setup.discoveredAgents.map((agent) => [agent.agentId, agent]))
       : loadDiscoveredAgentMap(currentDirectory),
     brokerReadJson<{ bindings: RouteAliasBinding[] }>(
-      broker.baseUrl,
+      baseUrl,
       `/v1/aliases?${aliasParams}`,
       options.signal,
     ).catch((error) => {
       if (options.signal?.aborted) throw error;
       return { bindings: [] };
     }),
-    options.rosterTags
-      ? Promise.resolve(options.rosterTags)
-      : loadScoutRosterTags(broker.baseUrl, options.signal ? { signal: options.signal } : {}),
+    options.rosterTags ?? loadScoutRosterTags(baseUrl, options.signal ? { signal: options.signal } : {}),
   ]);
-  const taskLinks = scoutWhoTaskLinks(broker.snapshot);
+  if (options.signal?.aborted) {
+    throw options.signal.reason instanceof Error ? options.signal.reason : new Error("Aborted");
+  }
+  const nodes = new Map(directory.nodes.map((node) => [node.id, node]));
+  const selectedNodeIds = options.machine
+    ? new Set(resolveScoutMachines(directory.nodes, options.machine).map((node) => node.id))
+    : null;
   const aliasesByAgent = new Map<string, RouteAliasBinding[]>();
   for (const binding of aliasResult.bindings) {
     if (binding.state !== "active") continue;
@@ -216,76 +211,42 @@ export async function listScoutAgents(
     entries.push(binding);
     aliasesByAgent.set(binding.target.agentId, entries);
   }
-  const endpointsByAgent = new Map<string, ScoutBrokerEndpointRecord[]>();
-  const messageStats = new Map<
-    string,
-    { messages: number; lastSeen: number | null }
-  >();
 
-  for (const endpoint of Object.values(broker.snapshot.endpoints ?? {})) {
-    if (!endpoint.agentId || endpoint.agentId === OPERATOR_ID) continue;
-    if (isBuiltInBrokerAgent(broker.snapshot, endpoint.agentId)) continue;
-    if (isSupersededBrokerAgent(broker.snapshot, endpoint.agentId)) continue;
-    const existing = endpointsByAgent.get(endpoint.agentId) ?? [];
-    existing.push(endpoint);
-    endpointsByAgent.set(endpoint.agentId, existing);
-  }
-  for (const message of Object.values(broker.snapshot.messages ?? {})) {
-    if (!message.actorId || message.actorId === OPERATOR_ID) continue;
-    if (isBuiltInBrokerAgent(broker.snapshot, message.actorId)) continue;
-    if (isSupersededBrokerAgent(broker.snapshot, message.actorId)) continue;
-    const current = messageStats.get(message.actorId) ?? {
-      messages: 0,
-      lastSeen: null,
-    };
-    current.messages += 1;
-    current.lastSeen = maxDefined([
-      current.lastSeen,
-      normalizeUnixTimestamp(message.createdAt),
-    ]);
-    messageStats.set(message.actorId, current);
+  const rows = new Map(directory.agents.map((row) => [row.agentId, row]));
+  const hidden = new Set(directory.hiddenAgentIds);
+  for (const agentId of [...configuredAgents.keys(), ...discoveredAgents.keys()]) {
+    if (!agentId || rows.has(agentId) || hidden.has(agentId)) continue;
+    if (agentId === OPERATOR_ID || BUILT_IN_AGENT_DEFINITION_IDS.has(agentId)) continue;
+    rows.set(agentId, {
+      agentId, nodeId: null, projectRoot: null, state: null, messages: 0, lastSeen: null,
+      ...EMPTY_SESSION_TASK_LINK,
+    });
   }
 
-  return [
-    ...new Set([
-      ...Object.keys(broker.snapshot.agents ?? {}),
-      ...Array.from(endpointsByAgent.keys()),
-      ...Array.from(messageStats.keys()),
-      ...Array.from(configuredAgents.keys()),
-      ...Array.from(discoveredAgents.keys()),
-    ]),
-  ]
-    .filter((agentId) => agentId && agentId !== OPERATOR_ID)
-    .filter((agentId) => !isBuiltInBrokerAgent(broker.snapshot, agentId))
-    .filter((agentId) => !isSupersededBrokerAgent(broker.snapshot, agentId))
-    .map((agentId): ScoutWhoEntry => {
-      const endpoints = endpointsByAgent.get(agentId) ?? [];
-      const brokerMessages = messageStats.get(agentId);
-      const registrationKind: ScoutWhoRegistrationKind =
-        discoveredAgents.get(agentId)?.registrationKind
-        ?? (configuredAgents.has(agentId) ? "configured" : "broker");
-      const state = whoEntryState(endpoints, registrationKind);
-      const lastSeen = maxDefined([
-        brokerMessages?.lastSeen,
-        ...endpoints.map((endpoint) => whoEndpointActivity(endpoint)),
-      ]);
-      const messages = brokerMessages?.messages ?? 0;
-      const aliases = aliasesByAgent.get(agentId);
-      const agent = broker.snapshot.agents?.[agentId];
+  return [...rows.values()]
+    .map((row): ScoutWhoEntry => {
+      const { agentId } = row;
       const discovered = discoveredAgents.get(agentId);
-      const endpoint = [...endpoints].sort((a, b) =>
-        (whoEndpointActivity(b) ?? 0) - (whoEndpointActivity(a) ?? 0))[0];
-      const nodeId = agent?.homeNodeId ?? agent?.authorityNodeId ?? endpoint?.nodeId
-        ?? (discovered || configuredAgents.has(agentId) ? broker.node.id : null);
-      const nodeName = nodeId ? nodes[nodeId]?.name ?? null : null;
-      const projectRoot = metadataString(agent?.metadata, "projectRoot")
-        ?? endpoint?.projectRoot ?? discovered?.projectRoot ?? configuredAgents.get(agentId)?.projectRoot ?? null;
+      const configured = configuredAgents.get(agentId);
+      const registrationKind: ScoutWhoRegistrationKind = discovered?.registrationKind
+        ?? (configured ? "configured" : "broker");
+      const nodeId = row.nodeId ?? (discovered || configured ? directory.nodeId : null);
       const roster = rosterByAgent.get(agentId);
+      const aliases = aliasesByAgent.get(agentId);
       return {
-        agentId, nodeId, nodeName, projectRoot, state, messages, lastSeen, registrationKind,
+        agentId,
+        nodeId,
+        nodeName: nodeId ? nodes.get(nodeId)?.name ?? null : null,
+        projectRoot: row.projectRoot ?? discovered?.projectRoot ?? configured?.projectRoot ?? null,
+        state: row.state ?? whoEntryState([], registrationKind),
+        messages: row.messages,
+        lastSeen: row.lastSeen,
+        registrationKind,
         ...(roster ? { roster } : {}),
         ...(aliases?.length ? { aliases } : {}),
-        ...(taskLinks.get(agentId) ?? EMPTY_SESSION_TASK_LINK),
+        workItemId: row.workItemId,
+        workItemTitle: row.workItemTitle,
+        currentTask: row.currentTask,
       };
     })
     .filter((entry) => !selectedNodeIds || (entry.nodeId !== null && selectedNodeIds.has(entry.nodeId)))

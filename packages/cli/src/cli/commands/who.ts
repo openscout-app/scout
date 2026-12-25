@@ -1,8 +1,7 @@
 import type { ScoutCommandContext } from "../context.ts";
 import { defaultScoutContextDirectory } from "../context.ts";
 import { parseWhoCommandOptions } from "../options.ts";
-import { listScoutAgents, type ScoutWhoEntry } from "../../lib/core/broker/directory.ts";
-import { renderScoutAgentList } from "../../lib/ui/terminal/broker.ts";
+import type { ScoutWhoEntry } from "../../lib/core/broker/directory.ts";
 
 const HELP_FLAGS = new Set(["--help", "-h"]);
 const DEFAULT_WHO_DISPLAY_LIMIT = 50;
@@ -58,6 +57,10 @@ export async function runWhoCommand(context: ScoutCommandContext, args: string[]
   }
 
   const options = parseWhoCommandOptions(args, defaultScoutContextDirectory(context));
+  const [{ listScoutAgents }, { renderScoutAgentList }] = await Promise.all([
+    import("../../lib/core/broker/directory.ts"),
+    import("../../lib/ui/terminal/broker.ts"),
+  ]);
   const entries = await listScoutAgents({ currentDirectory: options.currentDirectory, machine: options.machine });
   const jsonEntries = options.limit !== undefined ? entries.slice(0, options.limit) : entries;
   context.output.writeValue(jsonEntries, () => {

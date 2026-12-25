@@ -16,6 +16,7 @@ export const scoutBrokerPaths = {
     coordinationStream: "/v1/coordination/stream",
     node: "/v1/node",
     notificationRouting: "/v1/notification-routing",
+    agentDirectory: "/v1/agent-directory",
     capabilities: "/v1/capabilities",
     runtimeCatalog: "/v1/runtime-catalog",
     topologySnapshot: "/v1/topology/snapshot",
