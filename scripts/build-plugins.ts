@@ -498,7 +498,7 @@ OPENSCOUT_MCP_PROFILE = "${manifest.profiles.codex}"
       "scout mcp install --host codex --profile " + manifest.profiles.codex + " --force",
       manifest,
       manifest.profiles.codex,
-      "As a Codex plugin, with `/board` and suggested prompts:\n\n```bash\ncodex plugin marketplace add <path to this repository>\ncodex plugin add openscout@" + manifest.sourceMarketplace + "\n```",
+      "As a Codex plugin, with `/board` and suggested prompts:\n\n```bash\ncodex plugin marketplace add <path to this repository>\ncodex plugin add " + manifest.id + "@" + manifest.sourceMarketplace + "\n```",
     ),
   );
   descriptors.push({
