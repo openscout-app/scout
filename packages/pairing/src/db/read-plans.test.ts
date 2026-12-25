@@ -12,12 +12,17 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { assertAction, counted, loadStat1, type Stat1Row } from "@openscout/runtime/sql-gate";
+import { assertAction, assertPlan, counted, loadStat1, plan, type Stat1Row } from "@openscout/runtime/sql-gate";
 import { SQLiteControlPlaneStore } from "../../../runtime/src/sqlite-store.ts";
 import { queryHeartrate, HEARTRATE_BUCKETS_SQL } from "./activity.ts";
 import { queryAgentIdsByEndpointSessionId, queryAgents } from "./agents.ts";
-import { queryBrokerAttentionHints } from "./broker.ts";
-import { queryFleetAskRows } from "./fleet.ts";
+import {
+  MESSAGE_LATEST_AT_ARMS_SQL,
+  deliveryAttemptCountsSince,
+  queryBrokerAttentionHints,
+  queryMessageProjectionWatermark,
+} from "./broker.ts";
+import { queryFleetAskRows, queryFleetAttentionRows } from "./fleet.ts";
 import { closeDb, db } from "./internal/db.ts";
 import { sqlTimestampMsExpression } from "./internal/sql-helpers.ts";
 import {
@@ -400,4 +405,105 @@ describe("history and roster plans", () => {
     // and stops at its LIMIT.
     assertAction(db(), () => queryAgents(20), { statements: 7 }, ["walk", "sort"]);
   }, SEEDED_TEST_TIMEOUT_MS);
+});
+
+describe("attention and diagnostics plans", () => {
+  function plannedStore() {
+    const { store, raw } = createStore();
+    PRODUCTION_SHAPE.collaboration_events = 100_000;
+    PRODUCTION_SHAPE.delivery_attempts = 1_000_000;
+    try {
+      loadStat1(raw, productionShapedStats(raw));
+    } finally {
+      delete PRODUCTION_SHAPE.collaboration_events;
+      delete PRODUCTION_SHAPE.delivery_attempts;
+    }
+    closeDb();
+    return { store, raw };
+  }
+
+  test("the session-id map seeks each requested session, never the live agents", () => {
+    const { raw } = plannedStore();
+    const { lines } = plan(db(), "SELECT 1"); // warm the connection under the loaded stats
+    expect(lines.length).toBeGreaterThan(0);
+    // `sort`: the shared latest-endpoint pick sorts one agent's endpoints.
+    assertAction(db(), () => queryAgentIdsByEndpointSessionId(["session-a", "session-b"]), { statements: 1 }, ["sort"]);
+    const indexes = (raw.query("SELECT name FROM pragma_index_list('agent_endpoints')").all() as Array<{ name: string }>)
+      .map((row) => row.name);
+    expect(indexes).toContain("idx_agent_endpoints_session_updated");
+  });
+
+  test("live attention seeks each kind's next-move index instead of scanning collaboration records", () => {
+    plannedStore();
+    // `sort`: duplicates are ranked, and the page ordered, over the live rows only.
+    assertAction(db(), () => queryFleetAttentionRows(["operator", "agent-2"], 12), { statements: 1 }, ["sort"]);
+  });
+
+  test("the message watermark seeks the newest time per epoch arm", () => {
+    plannedStore();
+    assertPlan(db(), `SELECT ${MESSAGE_LATEST_AT_ARMS_SQL}`);
+    // The count is a b-tree count of one index, never a sort or a row decode.
+    const counted = plan(db(), "SELECT COUNT(*) FROM messages");
+    expect(counted.lines.some((line) => /USE TEMP B-TREE|AUTOMATIC/.test(line))).toBe(false);
+  });
+
+  test("delivery-attempt counts range-seek created_at per epoch arm", () => {
+    plannedStore();
+    for (const status of [undefined, "failed"]) {
+      const query = deliveryAttemptCountsSince(BASE_MS, status);
+      assertPlan(db(), query.sql, { params: query.params, allow: ["unbounded"] });
+    }
+  });
+});
+
+describe("attention and diagnostics results", () => {
+  test("the message watermark takes the newest time across millisecond and legacy-second rows", () => {
+    const { store, raw } = createStore();
+    expect(queryMessageProjectionWatermark()).toEqual({ count: 0, latestAt: null });
+    addConversation(store, "c.watermark", BASE_MS, raw);
+    addMessage(store, raw, "m-ms", "c.watermark", BASE_MS);
+    addMessage(store, raw, "m-legacy", "c.watermark", LEGACY_SECONDS);
+    expect(queryMessageProjectionWatermark()).toEqual({ count: 2, latestAt: BASE_MS });
+    // A legacy-second row newer than every millisecond row wins after scaling.
+    raw.query("UPDATE messages SET created_at = ?1 WHERE id = 'm-ms'").run(LEGACY_SECONDS * 1000 - 5);
+    expect(queryMessageProjectionWatermark()).toEqual({ count: 2, latestAt: LEGACY_SECONDS * 1000 });
+  });
+
+  test("delivery-attempt counts match the normalized-expression count", () => {
+    const { raw } = createStore();
+    const insert = raw.query(
+      `INSERT INTO delivery_attempts (id, delivery_id, attempt, status, created_at) VALUES (?1, 'delivery-1', ?2, ?3, ?4)`,
+    );
+    const rows: Array<[string, number]> = [
+      ["sent", BASE_MS - 10], ["failed", BASE_MS + 10], ["failed", LEGACY_SECONDS],
+      ["sent", BASE_MS / 1000 + 5], ["failed", BASE_MS / 1000 - 5],
+    ];
+    rows.forEach(([status, at], index) => insert.run(`attempt-${index}`, index + 1, status, at));
+    const expression = sqlTimestampMsExpression("created_at");
+    for (const status of [undefined, "failed"]) {
+      const expected = (raw.query(
+        `SELECT COUNT(*) AS count FROM delivery_attempts WHERE ${expression} >= ?1${status ? " AND status = ?2" : ""}`,
+      ).get(...(status ? [BASE_MS, status] : [BASE_MS])) as { count: number }).count;
+      const query = deliveryAttemptCountsSince(BASE_MS, status);
+      expect((db().prepare(query.sql).get(...query.params) as { count: number }).count).toBe(expected);
+    }
+  });
+
+  test("live attention returns each kind's open records and drops the operator's own", () => {
+    const { raw } = createStore();
+    const at = Date.now() - 1_000;
+    const insert = raw.query(
+      `INSERT INTO collaboration_records
+         (id, kind, state, acceptance_state, title, created_by_id, owner_id, next_move_owner_id, created_at, updated_at)
+       VALUES (?1, ?2, ?3, 'none', ?4, ?5, ?6, 'operator', ?7, ?7)`,
+    );
+    insert.run("work-1", "work_item", "working", "Build it", "agent-1", "agent-1", at);
+    insert.run("question-1", "question", "open", "Which branch?", "agent-2", "agent-2", at + 1);
+    insert.run("question-closed", "question", "closed", "Old", "agent-2", "agent-2", at + 2);
+    insert.run("work-answered", "work_item", "answered", "Not a work state", "agent-1", "agent-1", at + 3);
+    insert.run("work-mine", "work_item", "open", "Mine", "operator", "agent-1", at + 4);
+    insert.run("work-stale", "work_item", "open", "Stale", "agent-1", "agent-1", 1);
+    expect(queryFleetAttentionRows(["operator"], 10).map((row) => row.record_id)).toEqual(["question-1", "work-1"]);
+  });
+
 });

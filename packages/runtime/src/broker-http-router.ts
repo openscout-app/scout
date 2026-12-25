@@ -381,6 +381,9 @@ export type BrokerHttpRuntime = {
     conversations?: Record<string, ConversationDefinition>;
     readCursors?: Record<string, unknown>;
     flights?: Record<string, FlightRecord>;
+    bindings?: Record<string, ConversationBinding>;
+    invocations?: Record<string, InvocationRequest>;
+    collaborationRecords?: Record<string, CollaborationRecord>;
   };
   attributionSnapshot?: () => RuntimeSnapshot;
   snapshot: () => { nodes: Record<string, NodeDefinition>; conversations: Record<string, ConversationDefinition>; messages?: Record<string, MessageRecord>; invocations?: Record<string, InvocationRequest> };
@@ -1196,7 +1199,7 @@ export function createBrokerHttpRouter(
       return out;
     },
     readFlights: async () => {
-      const snap = runtime.snapshot() as RuntimeSnapshot;
+      const snap = (runtime.peek ? runtime.peek() : runtime.snapshot()) as RuntimeSnapshot;
       const flights = Object.values(snap.flights ?? {});
       const out: import("./scope-facets.js").RawFlightForFacets[] = [];
       for (const flight of flights) {
@@ -1334,7 +1337,7 @@ export function createBrokerHttpRouter(
       return out;
     },
     readApprovals: async () => {
-      const snap = runtime.snapshot() as RuntimeSnapshot;
+      const snap = (runtime.peek ? runtime.peek() : runtime.snapshot()) as RuntimeSnapshot;
       const records = Object.values(snap.collaborationRecords ?? {});
       const out: import("./scope-facets.js").RawApprovalForFacets[] = [];
       for (const record of records) {
@@ -1381,6 +1384,9 @@ export function createBrokerHttpRouter(
   deps.onRoleStageController?.(roleStageRoutes);
 
   const currentAttributionSnapshot = () => deps.attributionSnapshot?.() ?? (runtime.peek ? runtime.peek() : runtime.snapshot()) as RuntimeSnapshot;
+  // Node reads look up or iterate once, so they read the live map: `snapshot()`
+  // would copy all eleven collections to return one of them.
+  const currentNodes = (): Record<string, NodeDefinition> => runtime.peek?.()?.nodes ?? runtime.snapshot().nodes;
   const approvePeerEnrollment = (enrollmentId: string, tier: "observe" | "control") => {
     if (!meshTrust) throw new Error("Mesh trust is unavailable");
     const grant = meshTrust.enrollment.approve({ enrollmentId, tier });
@@ -1443,7 +1449,7 @@ export function createBrokerHttpRouter(
     const proposals = deps.operatorHub ? deps.operatorHub.read().proposals : [];
     const snapshot = projectConnectionsSnapshot({
       localNode,
-      nodes: Object.values(runtime.snapshot().nodes),
+      nodes: Object.values(currentNodes()),
       bindState,
       nodeCard,
       gateMode,
@@ -1541,7 +1547,7 @@ export function createBrokerHttpRouter(
           notifications: { prefs, routing, attention },
           hooks: hookHealth,
           hosts: {
-            localNodeId: nodeId, known: Object.keys(runtime.snapshot().nodes).length, trusted: peers(),
+            localNodeId: nodeId, known: Object.keys(currentNodes()).length, trusted: peers(),
             enrollments: attention.map(({ enrollmentId: id, remoteCard, expiresAt }) => ({ id, remoteCard, expiresAt })),
           },
           accessRules: permissionRulesView(loadContinuationPolicy(policyPath), policyPath),
@@ -1830,7 +1836,7 @@ export function createBrokerHttpRouter(
     resolveHost: deps.hostComputerProxy?.resolveHost ?? (
       typeof runtime.snapshot === "function"
         ? (hostName) => {
-            const snapshot = runtime.snapshot();
+            const nodes = currentNodes();
             const trustedNodeIds = new Set(
               (meshTrust?.peers?.listTrustedPeers() ?? [])
                 .filter((peer) => !peer.revokedAt && (!peer.expiresAt || peer.expiresAt > Date.now()))
@@ -1838,8 +1844,8 @@ export function createBrokerHttpRouter(
             );
             return resolveMeshHost({
               host: hostName,
-              localNode: snapshot.nodes[nodeId],
-              nodes: Object.values(snapshot.nodes).filter((node) => !meshId || node.meshId === meshId),
+              localNode: nodes[nodeId],
+              nodes: Object.values(nodes).filter((node) => !meshId || node.meshId === meshId),
               trustedNodeIds,
               isReachable: (node) => Boolean(node.brokerUrl),
             });
@@ -2507,7 +2513,7 @@ export function createBrokerHttpRouter(
   if (forwardedNodeId) {
     const forwardedMeshHeader = request.headers["x-openscout-mesh-id"];
     const forwardedMeshId = Array.isArray(forwardedMeshHeader) ? forwardedMeshHeader[0] : forwardedMeshHeader;
-    const origin = (runtime.peek ? runtime.peek() : runtime.snapshot()).nodes?.[forwardedNodeId];
+    const origin = currentNodes()[forwardedNodeId];
     if (forwardedMeshId !== meshId || !origin || origin.meshId !== meshId) {
       json(response, 403, { error: "not_authorized", detail: "forwarded broker request failed owner-realm authentication" });
       return;
@@ -3954,7 +3960,8 @@ export function createBrokerHttpRouter(
     if (denyRemoteMutation()) return;
     try {
       const param = (name: string) => url.searchParams.get(name)?.trim() || undefined;
-      const bindings = (runtime.snapshot() as { bindings?: Record<string, ConversationBinding> }).bindings ?? {};
+      const bindings = runtime.peek?.()?.bindings
+        ?? (runtime.snapshot() as { bindings?: Record<string, ConversationBinding> }).bindings ?? {};
       json(response, 200, {
         bindings: findConversationBindings(bindings, {
           conversationId: param("conversationId"),
@@ -3978,11 +3985,12 @@ export function createBrokerHttpRouter(
       const id = decodeURIComponent(conversationThreadsMatch[1]!);
       if (!id || id.length > 1024) throw new TypeError("invalid conversation id");
       const peek = runtime.peek?.();
-      const full = runtime.snapshot();
+      // listConversationThreads only reads; copy the registry only without a live view.
+      const full = peek?.conversations && peek.invocations && peek.flights ? undefined : runtime.snapshot();
       const snapshot = {
-        conversations: peek?.conversations ?? full.conversations,
-        invocations: full.invocations,
-        flights: peek?.flights ?? (full as { flights?: Record<string, FlightRecord> }).flights,
+        conversations: peek?.conversations ?? full!.conversations,
+        invocations: peek?.invocations ?? full?.invocations,
+        flights: peek?.flights ?? (full as { flights?: Record<string, FlightRecord> } | undefined)?.flights,
       };
       if (!Object.hasOwn(snapshot.conversations, id)) {
         json(response, 404, { error: "conversation_not_found" });
@@ -5520,7 +5528,7 @@ export function createBrokerHttpRouter(
   }
 
   if (method === "GET" && url.pathname === "/v1/mesh/nodes") {
-    json(response, 200, runtime.peek?.()?.nodes ?? runtime.snapshot().nodes);
+    json(response, 200, currentNodes());
     return;
   }
 

@@ -15,6 +15,7 @@ export const CONTROL_PLANE_INDEX_DDL: readonly string[] = [
   "CREATE INDEX IF NOT EXISTS idx_agent_endpoints_agent_updated_at ON agent_endpoints (agent_id, updated_at DESC)",
   "CREATE INDEX IF NOT EXISTS idx_agent_endpoints_node_id ON agent_endpoints (node_id)",
   "CREATE INDEX IF NOT EXISTS idx_agent_endpoints_roster_recency ON agent_endpoints ( CASE WHEN updated_at IS NULL THEN NULL WHEN CAST(updated_at AS REAL) < 1000000000000 THEN CAST(CAST(updated_at AS REAL) * 1000 AS INTEGER) ELSE CAST(updated_at AS INTEGER) END DESC, agent_id )",
+  "CREATE INDEX IF NOT EXISTS idx_agent_endpoints_session_updated ON agent_endpoints (session_id, updated_at DESC) WHERE session_id IS NOT NULL",
   "CREATE INDEX IF NOT EXISTS idx_agents_active_fleet ON agents (id) WHERE COALESCE(json_extract(metadata_json, '$.retiredFromFleet'), 0) != 1 AND COALESCE(json_extract(metadata_json, '$.staleLocalRegistration'), 0) != 1",
   "CREATE INDEX IF NOT EXISTS `idx_agents_authority_node_id` ON `agents` (`authority_node_id`)",
   "CREATE INDEX IF NOT EXISTS `idx_agents_home_node_id` ON `agents` (`home_node_id`)",

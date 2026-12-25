@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { spawnHarnessProcess } from "./process.ts";
+import { exitedWithin, spawnHarnessProcess } from "./process.ts";
 
 function uncoloredEnv(): Record<string, string> {
   const env: Record<string, string> = {};
@@ -63,6 +63,25 @@ for await (const line of rl) {
       expect(stderrLines).toEqual(["diagnostic from harness"]);
     } finally {
       rmSync(tempRoot, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("exitedWithin", () => {
+  test("clears its timeout once the process exits, and reports a timeout as false", async () => {
+    const realClearTimeout = globalThis.clearTimeout;
+    let cleared = 0;
+    globalThis.clearTimeout = ((timer?: Parameters<typeof clearTimeout>[0]) => {
+      cleared++;
+      realClearTimeout(timer);
+    }) as typeof clearTimeout;
+    try {
+      expect(await exitedWithin(Promise.resolve(true), 60_000)).toBe(true);
+      expect(cleared).toBe(1);
+      expect(await exitedWithin(new Promise<boolean>(() => {}), 5)).toBe(false);
+      expect(cleared).toBe(2);
+    } finally {
+      globalThis.clearTimeout = realClearTimeout;
     }
   });
 });

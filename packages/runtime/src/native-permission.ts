@@ -414,11 +414,20 @@ export class NativePermissionRequests {
           if (live.ended.settled) throw new Error("The session no longer waits on this request.");
           this.pauseLease(live);
           live.decision.resolve(decision);
-          const taken = await Promise.race([
-            live.delivered.promise.then(() => true),
-            live.ended.promise.then(() => false),
-            new Promise<boolean>((resolve) => setTimeout(() => resolve(false), this.deps.deliveryTimeoutMs ?? NATIVE_PERMISSION_DELIVERY_TIMEOUT_MS)),
-          ]);
+          let deliveryTimer: ReturnType<typeof setTimeout> | undefined;
+          let taken: boolean;
+          try {
+            taken = await Promise.race([
+              live.delivered.promise.then(() => true),
+              live.ended.promise.then(() => false),
+              new Promise<boolean>((resolve) => {
+                deliveryTimer = setTimeout(() => resolve(false), this.deps.deliveryTimeoutMs ?? NATIVE_PERMISSION_DELIVERY_TIMEOUT_MS);
+              }),
+            ]);
+          } finally {
+            // A delivered answer must not hold the delivery timer for its full delay.
+            if (deliveryTimer) clearTimeout(deliveryTimer);
+          }
           if (!taken) {
             // Once delivery timed out and we told the caller it failed, end the
             // live waiter so a late poll can never execute an already-failed decision.
@@ -485,12 +494,15 @@ export class NativePermissionRequests {
     this.renew(live);
     const ms = Math.max(0, Math.min(NATIVE_PERMISSION_MAX_WAIT_MS, Math.floor(waitMs)));
     let timer: ReturnType<typeof setTimeout> | undefined;
-    await Promise.race([
-      live.decision.promise,
-      live.ended.promise,
-      new Promise<void>((resolve) => { timer = setTimeout(resolve, ms); }),
-    ]);
-    if (timer) clearTimeout(timer);
+    try {
+      await Promise.race([
+        live.decision.promise,
+        live.ended.promise,
+        new Promise<void>((resolve) => { timer = setTimeout(resolve, ms); }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
     // An end wins over a decision not yet taken: the session already moved on, so it is never delivered late.
     if (live.ended.settled) return { state: "ended", reason: await live.ended.promise };
     if (live.decision.settled) {

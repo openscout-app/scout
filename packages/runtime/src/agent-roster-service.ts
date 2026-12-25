@@ -208,10 +208,12 @@ export function isRosterRetiredAgent(agent: AgentDefinition | undefined): boolea
 }
 
 /**
- * A snapshot whose agent records carry their roster tags, for `/v1/snapshot`.
- * The records are copied, never changed. A `roster` field that a record
+ * A snapshot whose agent records carry their roster tags, for the snapshot
+ * routes. The records are copied, never changed. A `roster` field that a record
  * carries without holding a number is dropped. Returns the snapshot itself
- * when there is nothing to add or drop.
+ * when there is nothing to add or drop, and allocates nothing until the first
+ * record that changes: a read with no tags walks the records once and copies
+ * none of them.
  */
 export function withRosterTags<T extends { agents?: Record<string, AgentDefinition> }>(
   snapshot: T,
@@ -219,22 +221,27 @@ export function withRosterTags<T extends { agents?: Record<string, AgentDefiniti
 ): T {
   const agents = snapshot.agents;
   if (!agents) return snapshot;
-  let changed = false;
-  const tagged: Record<string, AgentRecordWithRoster> = {};
-  for (const [agentId, record] of Object.entries(agents)) {
+  const ids = Object.keys(agents);
+  let tagged: Record<string, AgentRecordWithRoster> | undefined;
+  for (let index = 0; index < ids.length; index++) {
+    const agentId = ids[index]!;
+    const record = agents[agentId]!;
     const tag = tags.get(agentId);
+    let next: AgentRecordWithRoster | undefined;
     if (tag) {
-      tagged[agentId] = { ...record, roster: tag };
-      changed = true;
+      next = { ...record, roster: tag };
     } else if (record && "roster" in record) {
       const { roster: _stale, ...rest } = record as AgentRecordWithRoster;
-      tagged[agentId] = rest;
-      changed = true;
-    } else {
-      tagged[agentId] = record;
+      next = rest;
     }
+    if (next && !tagged) {
+      // The first change: carry over the unchanged records before it.
+      tagged = {};
+      for (let earlier = 0; earlier < index; earlier++) tagged[ids[earlier]!] = agents[ids[earlier]!]!;
+    }
+    if (tagged) tagged[agentId] = next ?? record;
   }
-  return changed ? { ...snapshot, agents: tagged } : snapshot;
+  return tagged ? { ...snapshot, agents: tagged } : snapshot;
 }
 
 type RosterState = {

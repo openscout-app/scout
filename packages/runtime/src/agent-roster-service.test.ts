@@ -699,6 +699,24 @@ describe("withRosterTags", () => {
     const plain = { agents: { "agent.a": a } };
     expect(withRosterTags(plain, new Map())).toBe(plain);
   });
+
+  test("reuses every unchanged record and keeps key order when a later record changes", () => {
+    const tag = agentRosterTag({ number: 4, projectCode: "OS" });
+    const records = Object.fromEntries(Array.from({ length: 50 }, (_, index) => {
+      const id = `agent.${index}`;
+      return [id, agent(id, `a${index}`, "openscout")];
+    }));
+    const snapshot = { agents: records };
+
+    const tagged = withRosterTags(snapshot, new Map([["agent.40", tag]]));
+    expect(Object.keys(tagged.agents)).toEqual(Object.keys(records));
+    expect(tagged.agents["agent.40"]).toEqual({ ...records["agent.40"]!, roster: tag });
+    for (const [id, record] of Object.entries(records)) {
+      if (id !== "agent.40") expect(tagged.agents[id]).toBe(record);
+    }
+    // A frozen (shared) view is read, never written.
+    expect(withRosterTags({ agents: Object.freeze({ ...records }) }, new Map()).agents).toBeDefined();
+  });
 });
 
 describe("BrokerDeliveryRouter roster codes", () => {

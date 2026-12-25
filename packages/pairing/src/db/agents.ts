@@ -209,11 +209,16 @@ function queryAgentRowsByIds(agentIds: string[]): AgentQueryRow[] {
 export const AGENT_IDS_BY_ENDPOINT_SESSION_ID_SQL = (() => {
   const endpointUpdatedAtExpression = sqlTimestampMsExpression("ep.updated_at");
   const latestEndpointUpdatedAtExpression = sqlTimestampMsCoalesceExpression("ep2.updated_at");
+  // Each requested id seeks idx_agent_endpoints_session_updated, then its
+  // agent by primary key; CROSS JOIN keeps that order, so the live-agent
+  // index never drives the walk. The ids are trimmed before binding; the
+  // column is compared raw so the seek can use the index.
   return `SELECT a.id, ep.session_id
-     FROM agents a
-     JOIN agent_endpoints ep ON ep.agent_id = a.id
+     FROM json_each(?) requested
+     CROSS JOIN agent_endpoints ep ON ep.session_id = requested.value
+     CROSS JOIN agents a ON a.id = ep.agent_id
      WHERE ${activeAgentMetadataPredicate("a")}
-       AND trim(ep.session_id) IN (SELECT value FROM json_each(?))
+       AND ep.session_id IS NOT NULL
        AND ep.id = (
          SELECT ep2.id
          FROM agent_endpoints ep2
