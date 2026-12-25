@@ -25,7 +25,7 @@ import { callComputerAgent, type ComputerAgentCall } from "./computer-use/index.
 import { SUPPORTED_LOCAL_AGENT_HARNESS_IDS } from "./harness-adapter/catalog-descriptors.js";
 import type { AcpAdapterType } from "./harness-adapter/runtime-descriptors.js";
 import { inPlaceReceipt, sameOwner, surfaceReceipt, type SessionSurfaceKind } from "./in-place/ladder.js";
-import { CODEX_APP_NO_ACTIVE_TURN, deliverInPlace, probeInPlace, readTmuxComposerDraft } from "./in-place/deliver.js";
+import { deliverInPlace, probeInPlace, readTmuxComposerDraft } from "./in-place/deliver.js";
 import { CODEX_APP_BUNDLE_ID, interruptComputerAgentComposer } from "./in-place/computer-agent-composer.js";
 import { CLAUDE_APP_BUNDLE_ID } from "./in-place/claude-desktop.js";
 import { canResumeOneOffTmuxWorker } from "./broker-cardless-session-reaper.js";
@@ -564,8 +564,7 @@ async function actuateObserved(
         }
       },
     }, { computerAgentCall: deps.computerAgentCall });
-    if (!delivered.ok && "detail" in delivered && delivered.detail === CODEX_APP_NO_ACTIVE_TURN) return fail("no_active_turn", delivered.detail);
-    return delivered.ok ? success(method) : fail(delivered.code, "detail" in delivered ? delivered.detail : undefined);
+    return delivered.ok ? success(method) : fail("reason" in delivered && delivered.reason ? delivered.reason : delivered.code, "detail" in delivered ? delivered.detail : undefined);
   } catch (error) {
     return fail(prompt === undefined ? "interrupt_failed" : "steer_failed", errorText(error));
   }

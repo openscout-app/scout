@@ -6,7 +6,7 @@ import { join } from "node:path";
 import type { ClaudeSessionRecord } from "../claude-session-records.js";
 import type { ComputerAgentCall } from "../computer-use/index.js";
 
-import { codexActivityFromRollout, codexActivityFromTranscript, deliverInPlace, parseCodexLockCandidates, probeInPlace, resolveInPlaceOrder, type DeliverInPlaceDeps } from "./deliver.js";
+import { codexActivityFromRollout, codexActivityFromTranscript, deliverInPlace, newCodexAppState, parseCodexLockCandidates, probeInPlace, resolveInPlaceOrder, type DeliverInPlaceDeps } from "./deliver.js";
 import { parseOrcaWorktreeAgents } from "./orca.js";
 import { innermostProcessHost, parseProcessHostEnv, processHostLocations } from "./process-host.js";
 
@@ -911,6 +911,7 @@ describe("Phase 1: Codex managed daemon and mid-turn desktop steering", () => {
       const follow = (id: string) => { if (setup.followsLinks !== false) app.showing = id; };
       const deps = noHosts({
         codexAppSettleMs: 0,
+        codexAppState: newCodexAppState(),
         codexHeldByApp: async () => true,
         codexActivity: async () => app.activity,
         findCodexTranscript: async () => transcript,
@@ -929,11 +930,11 @@ describe("Phase 1: Codex managed daemon and mid-turn desktop steering", () => {
           if (method !== "composer.submit") throw new Error(`unexpected ${method}`);
           app.sent.push({ thread: app.showing, text });
           app.drafts[app.showing] = "";
-          if (app.showing === SESSION) await appendFile(transcript, JSON.stringify({ payload: { type: "user_message", message: text } }) + "\n");
+          await appendFile(transcript, JSON.stringify({ payload: { type: "user_message", message: text } }) + "\n");
           return { ok: true, result: { status: "submitted" } };
         },
       });
-      const send = (mode: "steer" | "submit" = "steer", body = "steer now") => deliverInPlace({ sessionId: SESSION, harness: "codex", body, mode }, deps);
+      const send = (mode: "steer" | "submit" = "steer", body = "steer now", sessionId = SESSION) => deliverInPlace({ sessionId, harness: "codex", body, mode }, deps);
       return { app, deps, send, [Symbol.asyncDispose]: () => rm(folder, { recursive: true, force: true }) };
     }
 
@@ -966,10 +967,41 @@ describe("Phase 1: Codex managed daemon and mid-turn desktop steering", () => {
       expect(codex.app.sent).toEqual([]);
     });
 
-    test("text an earlier attempt left in the composer does not block the retry", async () => {
-      await using codex = await codexApp({ showing: SESSION, drafts: { [SESSION]: "steer now" } });
-      expect(await codex.send()).toMatchObject({ ok: true });
+    test("identical text in another thread is that thread's draft, not Scout's", async () => {
+      await using codex = await codexApp({ drafts: { [OTHER]: "steer now" }, followsLinks: false });
+      expect(await codex.send()).toMatchObject({ ok: false, code: "busy" });
+      expect(codex.app.sent).toEqual([]);
+    });
+
+    test("text Scout left when the thread got busy is submitted once, when it is idle again", async () => {
+      let first = true;
+      await using codex = await codexApp({ activity: "idle", onDraft: () => { if (first) codex.app.activity = "busy"; first = false; } });
+      expect(await codex.send("submit")).toMatchObject({ ok: false, code: "busy", detail: expect.stringContaining("still in the thread's composer") });
+      expect(codex.app.drafts[SESSION]).toBe("steer now");
+      codex.app.activity = "idle";
+      expect(await codex.send("submit")).toMatchObject({ ok: true });
       expect(codex.app.sent).toEqual([{ thread: SESSION, text: "steer now" }]);
+    });
+
+    test("two deliveries at once each reach their own thread", async () => {
+      await using codex = await codexApp();
+      expect(await Promise.all([codex.send("steer", "for one"), codex.send("steer", "for two", OTHER)])).toMatchObject([{ ok: true }, { ok: true }]);
+      expect(codex.app.sent).toEqual([{ thread: SESSION, text: "for one" }, { thread: OTHER, text: "for two" }]);
+    });
+
+    test("another delivery cannot move the app off a draft before it is read", async () => {
+      await using codex = await codexApp({ showing: "neither", drafts: { [SESSION]: "half-typed" } });
+      await Promise.all([codex.send("steer", "for one"), codex.send("steer", "for two", OTHER)]);
+      expect(codex.app.drafts[SESSION]).toBe("half-typed");
+    });
+
+    test("a waiting message does not keep pulling the app back to a thread with a draft", async () => {
+      await using codex = await codexApp({ drafts: { [SESSION]: "half-typed" } });
+      for (let poll = 0; poll < 3; poll += 1) {
+        expect(await codex.send()).toMatchObject({ ok: false, code: "busy" });
+        codex.app.showing = OTHER;
+      }
+      expect(codex.app.calls.filter((call) => call === "open")).toHaveLength(1);
     });
 
     test("an idle thread is not steered, so a steer never starts a turn", async () => {
@@ -980,7 +1012,7 @@ describe("Phase 1: Codex managed daemon and mid-turn desktop steering", () => {
 
     test("a turn that ends just before Return is not steered", async () => {
       await using codex = await codexApp({ onDraft: () => { codex.app.activity = "idle"; } });
-      expect(await codex.send()).toMatchObject({ ok: false, nothingSent: true, detail: expect.stringContaining("no active turn") });
+      expect(await codex.send()).toMatchObject({ ok: false, nothingSent: true, reason: "no_active_turn", detail: expect.stringContaining("still in the thread's composer") });
       expect(codex.app.sent).toEqual([]);
     });
 
