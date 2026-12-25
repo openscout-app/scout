@@ -13,6 +13,12 @@ export type ComputerActKind =
   | "ax_set"
   | "ocr";
 
+/** Optional pointer.click overrides. Omission preserves a single left click. */
+export type ComputerClickOptions = {
+  clickCount?: 1 | 2 | 3;
+  button?: "left" | "right" | "center";
+};
+
 /** The agent screen of a lease. What the host said, or why the call was refused, is under `handoff`. */
 export type ComputerLayerStatus = {
   active: boolean;

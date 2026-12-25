@@ -152,10 +152,15 @@ describe("MCP scua_* tools", () => {
 
       const actRes = await client.callTool({
         name: "scua_act",
-        arguments: { kind: "click", x: 10, y: 20 },
+        arguments: { kind: "click", x: 10, y: 20, clickCount: 3, button: "center" },
       });
       expect(actRes.isError).toBe(false);
-      expect(JSON.parse((actRes.content as Array<{ text: string }>)[0]!.text).action).toBe("click");
+      expect(JSON.parse((actRes.content as Array<{ text: string }>)[0]!.text)).toMatchObject({
+        action: "click", data: { clickCount: 3, button: "center" },
+      });
+      for (const invalid of [{ clickCount: 0 }, { clickCount: 2.5 }, { clickCount: 4 }, { button: "middle" }]) {
+        expect((await client.callTool({ name: "scua_act", arguments: { kind: "click", x: 10, y: 20, ...invalid } })).isError).toBe(true);
+      }
     } finally {
       await Promise.all([client.close(), server.close()]);
     }

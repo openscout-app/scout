@@ -48,7 +48,7 @@ Usage:
   scout computer screenshot --bundle-id <id> | --pid <n> [--window-id <n>] [--output <path>] --lease-id <id> [--drive-token <token>] [--on <host>] [--json]
   scout computer focus --bundle-id <id> | --pid <n> [--launch] --lease-id <id> [--drive-token <token>] [--on <host>] [--json]
   scout computer inspect --bundle-id <id> | --pid <n> --lease-id <id> [--drive-token <token>] [--on <host>] [--json]
-  scout computer click --x <n> --y <n> --lease-id <id> [--drive-token <token>] [--on <host>] [--json]
+  scout computer click --x <n> --y <n> [--count <1|2|3> | --double] [--button <left|right|center> | --right] --lease-id <id> [--drive-token <token>] [--on <host>] [--json]
   scout computer type <text> --bundle-id <id> | --pid <n> --lease-id <id> [--drive-token <token>] [--on <host>] [--json]
   scout computer key <key> [--modifiers <cmd,shift,...>] --bundle-id <id> | --pid <n> --lease-id <id> [--drive-token <token>] [--on <host>] [--json]
   scout computer scroll --x <n> --y <n> [--delta-y <n>] [--delta-x <n>] --lease-id <id> [--drive-token <token>] [--on <host>] [--json]
@@ -66,6 +66,8 @@ Every command that reads or acts on an app goes through the Scout runtime under
 a lease. Without one it is refused (scoped_lease_required). On a host whose
 Scout Computer does not serve leases it is refused (host_agent_unsupported).
 status, start, drive status and windows with no app need no lease.
+
+click defaults to one left click. --double means --count 2; --right means --button right.
 
 start launches ScoutComputer.app in the background without stealing focus and
 waits for the host agent to connect.
@@ -124,7 +126,7 @@ const REMOVED_FLAGS: Readonly<Record<string, string>> = {
   input: "--input is not taken: ocr reads an app's window. Name the app with --bundle-id or --pid.",
 };
 
-const BOOLEAN_FLAGS = new Set(["wait", "launch", "full", "no-pip", "pip", "record"]);
+const BOOLEAN_FLAGS = new Set(["double", "right", "wait", "launch", "full", "no-pip", "pip", "record"]);
 
 function parseArgs(args: string[]) {
   const positional: string[] = [];
@@ -513,6 +515,21 @@ async function runComputerCommandWith(
       ...(hasTarget ? { target } : {}),
     };
     if (kind === "click") {
+      if (typeof flags.double === "string" || typeof flags.right === "string") {
+        throw new ScoutCliError("--double and --right do not take values");
+      }
+      const count = numFlag(flags, "count");
+      const button = strFlag(flags, "button");
+      if (count !== undefined && count !== 1 && count !== 2 && count !== 3) {
+        throw new ScoutCliError("--count must be 1, 2, or 3");
+      }
+      if (button !== undefined && button !== "left" && button !== "right" && button !== "center") {
+        throw new ScoutCliError("--button must be left, right, or center");
+      }
+      if (flags.double && count !== undefined && count !== 2) throw new ScoutCliError("--double conflicts with --count");
+      if (flags.right && button !== undefined && button !== "right") throw new ScoutCliError("--right conflicts with --button");
+      if (flags.double || count !== undefined) payload.clickCount = flags.double ? 2 : count;
+      if (flags.right || button !== undefined) payload.button = flags.right ? "right" : button;
       payload.x = numFlag(flags, "x");
       payload.y = numFlag(flags, "y");
     } else if (kind === "type") {
