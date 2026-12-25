@@ -203,6 +203,82 @@ describe("host-scoped exact session resolution", () => {
   });
 });
 
+describe("forwarding an unprojected address to its owning host", () => {
+  function routerWith(
+    snapshot: RuntimeSnapshot,
+    forward: NonNullable<ConstructorParameters<typeof BrokerDeliveryRouter>[0]["forwardSessionAddressLookup"]>,
+  ) {
+    const wakes: string[] = [];
+    const lookups: string[] = [];
+    const router = new BrokerDeliveryRouter({
+      runtimeSnapshot: () => snapshot,
+      nodeId: LOCAL,
+      isInactiveLocalAgent: () => false,
+      wakeExactHarnessSession: async (input) => {
+        wakes.push(input.nativeSessionId);
+        return { ok: false, reason: "session_unknown", detail: "not found" };
+      },
+      forwardSessionAddressLookup: async (input) => {
+        lookups.push(`${input.handle}@${input.host}`);
+        return forward(input);
+      },
+    });
+    const ask = (address: string) => router.resolveWithImplicitProjectAgent(
+      { target: parseScoutComposerRouteTarget(address) },
+      { reason: "test" },
+    );
+    return { ask, wakes, lookups };
+  }
+
+  test("only a known peer host that has not projected the session is asked", async () => {
+    const router = routerWith(snapshotOf([local]), async () => ({
+      kind: "failed", reason: "session_not_found_on_owner", detail: "none",
+    }));
+    // Unknown host, wrong host, and a local address never leave this broker.
+    expect(await router.ask(`${localHandle}@nowhere`)).toMatchObject({ sessionWakeReason: "session_host_unknown" });
+    expect(await router.ask(`${localHandle}@mini`)).toMatchObject({ sessionWakeReason: "session_not_on_host" });
+    expect((await router.ask(`${localHandle}@arts-mini`)).kind).toBe("resolved_session");
+    expect(router.lookups).toEqual([]);
+
+    expect(await router.ask(`${peerHandle}@mini`))
+      .toMatchObject({ kind: "unknown", sessionWakeReason: "session_not_found_on_owner", detail: "none" });
+    expect(router.lookups).toEqual([`${peerHandle}@mini`]);
+    expect(router.wakes).toEqual([]);
+  });
+
+  test("every owner failure stays a refusal with its own reason", async () => {
+    for (const reason of ["session_host_offline", "session_host_unreachable", "session_not_found_on_owner"] as const) {
+      const router = routerWith(snapshotOf([local]), async () => ({ kind: "failed", reason, detail: reason }));
+      expect(await router.ask(`${peerHandle}@mini`)).toEqual({
+        kind: "unknown",
+        label: `session:${peerHandle}@mini`,
+        detail: reason,
+        sessionWakeReason: reason,
+      });
+      expect(router.wakes).toEqual([]);
+    }
+  });
+
+  test("a forwarder that throws or cannot run still fails closed", async () => {
+    const throwing = routerWith(snapshotOf([local]), async () => { throw new Error("socket closed"); });
+    expect(await throwing.ask(`${peerHandle}@mini`))
+      .toMatchObject({ kind: "unknown", sessionWakeReason: "session_host_unreachable" });
+    expect(throwing.wakes).toEqual([]);
+
+    const unavailable = routerWith(snapshotOf([local]), async () => ({ kind: "unavailable", detail: "not a trusted peer" }));
+    expect(await unavailable.ask(`${peerHandle}@mini`))
+      .toMatchObject({ kind: "unknown", sessionWakeReason: "session_host_not_projected", detail: "not a trusted peer" });
+    expect(unavailable.wakes).toEqual([]);
+  });
+
+  test("an owner hit that did not land in the registry is not routed", async () => {
+    const router = routerWith(snapshotOf([local]), async () => ({ kind: "resolved", nodeId: PEER, endpoint: peer }));
+    expect(await router.ask(`${peerHandle}@mini`))
+      .toMatchObject({ kind: "unknown", sessionWakeReason: "session_forward_unroutable" });
+    expect(router.wakes).toEqual([]);
+  });
+});
+
 describe("reply continuity", () => {
   test("the requester's return address names its exact session address", () => {
     const snapshot = snapshotOf([local, peer]);

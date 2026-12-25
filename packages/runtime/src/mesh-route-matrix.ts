@@ -145,6 +145,10 @@ const MESH_ROUTE_MATRIX: Record<string, MeshRouteTier> = {
   // its local harness store. Registers a cardless endpoint — control tier, the
   // same trust as forwarding an invocation here.
   "POST /v1/mesh/sessions/wake": "control",
+  // Session-address lookup: a peer asks this node whether it owns one
+  // `sess.<token>`. An RPC-style POST read, so it rides control like alias
+  // resolution. It never wakes, starts, or substitutes a session.
+  "POST /v1/mesh/sessions/resolve": "control",
   // New-session twin: a peer asks this node to start a cardless session in a
   // project that exists here. Same trust as forwarding an invocation.
   "POST /v1/mesh/sessions/start": "control",

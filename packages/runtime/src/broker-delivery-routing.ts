@@ -1,4 +1,5 @@
 import {
+  isScoutSessionHandle,
   parseAgentIdentity,
   parseRosterAddress,
   type AgentDefinition,
@@ -32,6 +33,7 @@ import {
   type RouteAliasDispatchResolution,
 } from "./broker-route-alias-service.js";
 import type { AgentRosterService } from "./agent-roster-service.js";
+import type { SessionAddressForwardInput, SessionAddressForwardResult } from "./broker-session-address-forward.js";
 
 export type InvocationResolution =
   | { kind: "resolved"; agent: AgentDefinition; aliasResolution?: RouteAliasResolutionProof }
@@ -91,6 +93,13 @@ export type BrokerDeliveryRouterOptions = {
    * re-resolve. Must never invent a different agent/card target.
    */
   wakeExactHarnessSession?: (input: ExactSessionWakeInput) => Promise<ExactSessionWakeResult>;
+  /**
+   * When `sess.<token>@<host>` names a peer host that has not projected the
+   * session here, ask that host's broker for it. Read-only on the owner. A
+   * miss, a timeout, or an offline host must stay a refusal: this never
+   * starts a session or routes to a different one.
+   */
+  forwardSessionAddressLookup?: (input: SessionAddressForwardInput) => Promise<SessionAddressForwardResult>;
 };
 
 /** The text of an agent target that reads as a roster code (`OS-003`, `os003`, `003`), or null. */
@@ -501,7 +510,68 @@ export class BrokerDeliveryRouter {
       // is reported as-is: the local harness store is the wrong authority to
       // wake from, and waking a local look-alike would substitute a session.
       if (native.kind === "unknown" && native.sessionWakeReason && SESSION_HOST_REFUSALS.has(native.sessionWakeReason)) {
-        return native;
+        const handle = exactSession.nativeSessionId;
+        if (
+          native.sessionWakeReason !== "session_host_not_projected"
+          || !exactSession.host
+          || !isScoutSessionHandle(handle)
+          || !this.options.forwardSessionAddressLookup
+        ) {
+          return native;
+        }
+        // The host is a known peer that has not shared this session. Its
+        // broker is the authority, so ask it. Every outcome below is either
+        // that exact session or a refusal.
+        let forwarded: SessionAddressForwardResult;
+        try {
+          forwarded = await this.options.forwardSessionAddressLookup({
+            handle,
+            host: exactSession.host,
+            ...(exactSession.harness ? { harness: exactSession.harness } : {}),
+          });
+        } catch (error) {
+          forwarded = {
+            kind: "failed",
+            reason: "session_host_unreachable",
+            detail: `${exactSession.label}: lookup on host "${exactSession.host}" failed: ${error instanceof Error ? error.message : String(error)}`,
+          };
+        }
+        if (forwarded.kind === "unavailable") {
+          return { ...native, detail: forwarded.detail };
+        }
+        if (forwarded.kind === "failed") {
+          return {
+            kind: "unknown",
+            label: exactSession.label,
+            detail: forwarded.detail,
+            sessionWakeReason: forwarded.reason,
+          };
+        }
+        if (exactSession.forkKey) {
+          // Peers cannot make keyed forks yet, and the parent is never a substitute.
+          return {
+            kind: "unknown",
+            label: exactSession.label,
+            detail: `session ${handle} runs on host "${exactSession.host}" and cannot be forked for thread ${exactSession.forkKey} from this node.`,
+            sessionWakeReason: "session_fork_unavailable",
+          };
+        }
+        const afterForward = this.resolveTarget(input);
+        if (
+          (afterForward.kind === "resolved_session" && afterForward.session.nodeId === forwarded.nodeId)
+          || (afterForward.kind === "resolved" && afterForward.agent.id === forwarded.endpoint.agentId)
+        ) {
+          this.options.log?.(
+            `[openscout-runtime] resolved session address ${exactSession.label} on its owning host ${forwarded.nodeId}`,
+          );
+          return afterForward;
+        }
+        return {
+          kind: "unknown",
+          label: exactSession.label,
+          detail: `${exactSession.label} was found on host "${exactSession.host}" but is not routable from this broker`,
+          sessionWakeReason: "session_forward_unroutable",
+        };
       }
       if (!this.options.wakeExactHarnessSession) {
         return {

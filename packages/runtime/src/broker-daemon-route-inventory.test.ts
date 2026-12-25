@@ -422,6 +422,7 @@ const expectedRouteInventory = [
   "POST /v1/mesh/sessions/:id/control",
   "POST /v1/mesh/sessions/:id/interrupt",
   "POST /v1/mesh/sessions/:id/steer",
+  "POST /v1/mesh/sessions/resolve",
   "POST /v1/mesh/sessions/start",
   "POST /v1/mesh/sessions/wake",
   "POST /v1/mesh/tasks/ask",
