@@ -36,6 +36,8 @@ import { VercelBoardDispatchOverlay, vercelBoardChannelSwarm, vercelBoardDispatc
 import { vercelBoardExternalProblems, vercelBoardExternalSteps } from "./external-policy.js";
 import type { VercelBoardWireMessage } from "./wire.js";
 import { VercelBoardWorkerError, VercelBoardWorkerSupervisor, VercelBoardWorkerTransport, type VercelBoardWorkerOptions } from "./worker.js";
+import { vercelBoardFencedTransport } from "./read-only.js";
+import { VERCEL_BOARD_READ_ONLY_CODE } from "@openscout/protocol";
 
 export class VercelBoardServiceError extends Error {
   /** When the runtime refused a dispatch: its own reason. */
@@ -229,6 +231,7 @@ export class BrokerVercelBoardService {
     return new VercelBoardWorkerSupervisor({
       target: memory ? { kind: "memory" } : { kind: "vercel", team: config.vercel.team, board: config.vercel.board },
       profile: config.profile, profiles: vercelBoardRoles(config), agentProfiles: true, can: vercelBoardCanHeader(config),
+      ...(config.readOnly === true ? { readOnly: true } : {}),
       credential: memory ? null : config.credential,
       readToken: () => credential.token(),
     }, options);
@@ -246,12 +249,13 @@ export class BrokerVercelBoardService {
     const worker = config.transport === "vercel_api" ? prepared?.worker ?? this.worker(config, credential) : undefined;
     const store = new VercelBoardStore(this.options.database, this.now);
     const mirror = new VercelBoardMirror(this.options.database, this.now);
-    const transport: VercelBoardTransport = worker
+    // A read-only connection's transport refuses every write, for every caller that holds it.
+    const transport: VercelBoardTransport = vercelBoardFencedTransport(worker
       ? new VercelBoardWorkerTransport(worker)
       : new VercelBoardHttpTransport(config, () => credential.token(), this.options.fetch, config.profile, () => ({
         listener: this.options.nodeId,
         agents: this.presenceAgents(config.id, store),
-      }));
+      })), config);
     const live: LiveConnection = {
       config, credential, transport, worker, store, mirror, phases: new Map(), state: "connecting", readsBlockedUntil: 0, abort: new AbortController(), timers: [],
       preferences: new BoardPreferences(config, transport, this.options.nodeId, this.now, this.options.warn),
@@ -365,8 +369,11 @@ export class BrokerVercelBoardService {
       await live.preferences.refresh();
     });
     // The sweep: renew and settle held claims, then a dispatcher pass for agents that came free.
-    this.every(live, TICK_MS, async () => { await live.custody.tick(); await live.dispatcher.pass(); await live.lead.pass(); });
-    this.every(live, OUTBOX_MS, () => live.outbox.drainAll());
+    // A read-only connection holds no claims and sends nothing, so it runs neither.
+    if (live.config.readOnly !== true) {
+      this.every(live, TICK_MS, async () => { await live.custody.tick(); await live.dispatcher.pass(); await live.lead.pass(); });
+      this.every(live, OUTBOX_MS, () => live.outbox.drainAll());
+    }
     this.every(live, RECONCILE_MS, () => this.reconcileAll(live));
     // A channel outside the mirror is not followed: its views read the board.
     if (live.config.followMode === "board") {
@@ -579,6 +586,7 @@ export class BrokerVercelBoardService {
         await read();
       }
       this.markGood(live);
+      if (live.config.readOnly === true) return;
       await live.custody.tick();
       if (options.dispatch !== false) await live.dispatcher.pass();
       await live.dispatcher.idle();
@@ -594,7 +602,7 @@ export class BrokerVercelBoardService {
   /** Trigger an immediate non-blocking outbox drain for a live connection (best-effort). */
   pokeOutbox(connectionId: string): void {
     const live = this.live.get(connectionId);
-    if (!live || !live.grant || live.state !== "following") return;
+    if (!live || !live.grant || live.state !== "following" || live.config.readOnly === true) return;
     void live.outbox.drainAll().catch(() => {});
   }
 
@@ -889,6 +897,7 @@ export class BrokerVercelBoardService {
     }
     const reportedCallerId = checkReportedCallerId(request.reportedCallerId);
     const live = this.requireLive(request.connectionId);
+    this.requireWritable(live, "claim a task");
     if (typeof request.taskId !== "string" || !request.taskId || typeof request.agentId !== "string" || !request.agentId) {
       throw new VercelBoardServiceError(400, "invalid_request", "taskId and agentId are required.");
     }
@@ -1148,6 +1157,7 @@ export class BrokerVercelBoardService {
       return { connectionId: live.config.id, decisions: [await live.dispatcher.explain(request.explain, root)] };
     }
     if (request.actorId !== this.options.operatorId) throw new VercelBoardServiceError(403, "operator_required", "Only the operator runs a dispatcher pass.");
+    this.requireWritable(live, "run a dispatcher pass");
     const seen = live.dispatcher.recent().at(-1);
     await live.dispatcher.pass();
     const recent = live.dispatcher.recent();
@@ -1291,6 +1301,7 @@ export class BrokerVercelBoardService {
     idempotencyKey?: string;
   }): Promise<{ message: VercelBoardWireMessage; conversationId: string; actorId: string; profile: string | null }> {
     const live = this.requireLive(request.connectionId);
+    this.requireWritable(live, "post");
     const allowed = live.config.channels.includes(request.channel)
       || (live.config.followMode === "board" && isVercelBoardChannelPath(request.channel));
     if (!allowed) {
@@ -1475,6 +1486,7 @@ export class BrokerVercelBoardService {
     }
     const reportedCallerId = checkReportedCallerId(request.reportedCallerId);
     let live = this.requireLive(request.connectionId);
+    this.requireWritable(live, "post a plan");
     const followCommand = `scout integration follow vercel-board --connection ${live.config.id} --channel ${String(request.channel)}`;
     // Posting a plan follows its channel: Scout keeps a copy of what it plans, and the dispatcher reads the copy.
     // The probe channel is Scout's scratch space and is never followed.
@@ -1634,6 +1646,14 @@ export class BrokerVercelBoardService {
     if (request.followMode !== undefined && request.followMode !== "channels" && request.followMode !== "board") {
       throw new VercelBoardServiceError(400, "invalid_request", "followMode must be channels or board.");
     }
+    if (request.readOnly !== undefined && typeof request.readOnly !== "boolean") {
+      throw new VercelBoardServiceError(400, "invalid_request", "readOnly must be true or false.");
+    }
+    const readOnly = request.readOnly === true;
+    // The probe creates, claims and completes a task: a write. A read-only connect checks GET /me instead.
+    if (readOnly && request.probe === true) {
+      throw new VercelBoardServiceError(400, "invalid_request", "A read-only connection runs no probe: drop probe, or connect without readOnly.");
+    }
     const profile = request.profile ?? VERCEL_BOARD_PROFILE;
     if (request.roles !== undefined && (!Array.isArray(request.roles) || !request.roles.every(isVercelBoardProfileName))) {
       throw new VercelBoardServiceError(400, "invalid_request", "roles must be Board profile names.");
@@ -1657,6 +1677,7 @@ export class BrokerVercelBoardService {
       ...(request.syncChannels !== undefined ? { syncChannels: [...new Set(request.syncChannels)] } : {}),
       ...(request.dispatch !== undefined ? { dispatch: request.dispatch } : {}),
       channels, ...(request.mirror !== undefined ? { mirror: [...new Set(request.mirror)] } : {}), ...(request.followMode !== undefined ? { followMode: request.followMode } : {}), probeChannel, ownerAllowlist: [], custodianNodeId: this.options.nodeId, credential: request.credential, connectedAt: this.now(),
+      ...(readOnly ? { readOnly: true } : {}),
     };
     const credential = new VercelBoardCredential(draft.credential, this.options.credentialOptions);
     // A team board's worker serves connect and then the connection: one process, one in-memory test board.
@@ -1691,7 +1712,7 @@ export class BrokerVercelBoardService {
       listener: this.options.nodeId,
       agents: this.presenceAgents(draft.id),
     });
-    const transport: VercelBoardTransport = worker ? new VercelBoardWorkerTransport(worker) : new VercelBoardHttpTransport(draft, () => credential.token(), this.options.fetch, draft.profile, presence);
+    const transport: VercelBoardTransport = vercelBoardFencedTransport(worker ? new VercelBoardWorkerTransport(worker) : new VercelBoardHttpTransport(draft, () => credential.token(), this.options.fetch, draft.profile, presence), draft);
     let me;
     try {
       me = await transport.me();
@@ -1708,12 +1729,16 @@ export class BrokerVercelBoardService {
     if (!ownerAllowlist.every(isVercelBoardPrincipal)) throw new VercelBoardServiceError(400, "invalid_request", "ownerAllowlist holds principal IDs, never handles.");
     const config: VercelBoardConnectionConfig = { ...draft, principal, ownerAllowlist };
     // The worker's narrowing depends only on the channels, which have not changed.
-    const ready: VercelBoardTransport = worker ? transport : new VercelBoardHttpTransport(config, () => credential.token(), this.options.fetch, config.profile, presence);
+    const ready: VercelBoardTransport = worker ? transport : vercelBoardFencedTransport(new VercelBoardHttpTransport(config, () => credential.token(), this.options.fetch, config.profile, presence), config);
     // Connect makes no channel. Board makes one when something is first posted
     // to it, so a connect leaves no empty channel on the board; a followed
     // channel reads as empty until then. The worker found or made the board itself.
     let probe: VercelBoardConnectResponse["probe"];
-    if (request.probe !== false) {
+    let readCheck: VercelBoardConnectResponse["readCheck"];
+    if (config.readOnly === true) {
+      // GET /me answered as a principal Scout can key on: the credential reads this board. Nothing was written.
+      readCheck = { principal, at: this.now() };
+    } else if (request.probe !== false) {
       probe = await this.probe(ready, config);
       if (probe.state === "completed") config.verifiedAt = this.now();
     }
@@ -1723,7 +1748,7 @@ export class BrokerVercelBoardService {
     const live = await this.open(config, worker ? { credential, worker } : undefined);
     if (live.state === "connecting" && this.options.autoStart === false) live.state = "following";
     for (const channel of config.channels) await this.room(live, channel).catch(error => this.options.warn?.(`[vercel-board] room for ${channel} not made`, error));
-    return { connection: config, status: this.statusOf(live), ...(probe ? { probe } : {}) };
+    return { connection: config, status: this.statusOf(live), ...(probe ? { probe } : {}), ...(readCheck ? { readCheck } : {}) };
   }
 
   /**
@@ -1927,6 +1952,14 @@ export class BrokerVercelBoardService {
     return path;
   }
 
+  /** Refuse a write on a read-only connection before anything reaches the board or the outbox. */
+  private requireWritable(live: LiveConnection, action: string): void {
+    if (live.config.readOnly !== true) return;
+    throw new VercelBoardServiceError(403, VERCEL_BOARD_READ_ONLY_CODE,
+      `Connection ${live.config.id} is read-only: Scout does not ${action} on its board.`,
+      `Reconnect without --read-only to write: scout integration connect vercel-board --id ${live.config.id} ...`);
+  }
+
   private requireLive(connectionId: string): LiveConnection {
     const live = this.live.get(connectionId);
     if (!live) throw new VercelBoardServiceError(409, "not_custodian", `This host is not connected to board connection ${connectionId}.`, "Connect this host too: scout integration connect vercel-board --team <team> --board <board> --credential secret_cli:<entry>. Each host connects on its own.");
@@ -1941,7 +1974,7 @@ export class BrokerVercelBoardService {
       id: config.id, url: config.url, transport: config.transport, principal: config.principal, profile: config.profile, channels: config.channels,
       custodianNodeId: config.custodianNodeId, nodeId: this.options.nodeId, state: live.state,
       ...(live.detail ? { detail: live.detail } : {}), ...(live.fix ? { fix: live.fix } : {}),
-      verified: config.verifiedAt !== undefined, ...(live.lastGoodReadAt ? { lastGoodReadAt: live.lastGoodReadAt } : {}),
+      verified: config.verifiedAt !== undefined, ...(config.readOnly === true ? { readOnly: true } : {}), ...(live.lastGoodReadAt ? { lastGoodReadAt: live.lastGoodReadAt } : {}),
       cursors: config.channels.map(channel => {
         const cursorKey = config.followMode === "board" ? VERCEL_BOARD_BOARD_CURSOR_CHANNEL : channel;
         const cursor = store.cursor(config.id, cursorKey);

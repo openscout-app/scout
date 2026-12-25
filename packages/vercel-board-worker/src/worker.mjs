@@ -300,6 +300,12 @@ export async function runOperation(client, op, args, signal, reader = NO_READER)
   }
 }
 
+/** A read-only worker's answer to a write: refused before it reaches the board. Undefined for anything else. */
+export function readOnlyRefusal(bootstrap, op) {
+  if (!bootstrap.readOnly || !WRITES.has(op)) return undefined;
+  return { kind: "protocol", code: "connection_read_only", message: `This worker is read-only: ${String(op).slice(0, 64)} would change the board.` };
+}
+
 /** Check the bootstrap line. It names the board and the narrowing; never a credential. */
 export function parseBootstrap(line) {
   let value;
@@ -319,7 +325,8 @@ export function parseBootstrap(line) {
     throw new Error("The bootstrap's profiles must be Board profile names, and include its profile.");
   }
   if (value.agentProfiles !== undefined && typeof value.agentProfiles !== "boolean") throw new Error("The bootstrap's agentProfiles must be true or false.");
-  return { generation: value.generation, profile: value.profile, profiles, agentProfiles: value.agentProfiles === true, can: value.can, target };
+  if (value.readOnly !== undefined && typeof value.readOnly !== "boolean") throw new Error("The bootstrap's readOnly must be true or false.");
+  return { generation: value.generation, profile: value.profile, profiles, agentProfiles: value.agentProfiles === true, readOnly: value.readOnly === true, can: value.can, target };
 }
 
 /**
@@ -376,7 +383,8 @@ export async function openBoard(bootstrap, { token, upstream } = {}) {
     handle = board({ backend: local({ memory: true }) });
   } else {
     const name = bootstrap.target.board.trim();
-    handle = board({ team: bootstrap.target.team, name, fetch: scoutFetch(token, { upstream }) });
+    // A read-only connection finds the board and never makes one.
+    handle = board({ team: bootstrap.target.team, name, ...(bootstrap.readOnly ? { ensure: false } : {}), fetch: scoutFetch(token, { upstream }) });
     // Find (or make) the board as the person, before narrowing. A caller
     // narrowed with x-board-can names channels only, so Vercel refuses it a
     // board it would have to make (403). The handle keeps the board's ID, and
@@ -505,6 +513,8 @@ async function main() {
       write({ id, ok: false, error: { kind: "protocol", code: "stale_generation", message: `This worker is generation ${bootstrap.generation}.` } });
       continue;
     }
+    const refusal = readOnlyRefusal(bootstrap, message.op);
+    if (refusal) { write({ id, ok: false, error: refusal }); continue; }
     const client = clientFor(message.as);
     if (!client) {
       write({ id, ok: false, error: { kind: "protocol", code: "unknown_profile", message: `${String(message.as).slice(0, 64)} is not one of this worker's profiles.` } });

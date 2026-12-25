@@ -2,7 +2,7 @@
 // place of Vercel's API. No network: the stub answers every request.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { READ_ONLY_CAN, boardReader, clientsFor, failureOf, openClient, parseBootstrap, runOperation, scoutFetch } from "../src/worker.mjs";
+import { READ_ONLY_CAN, boardReader, clientsFor, failureOf, openClient, parseBootstrap, readOnlyRefusal, runOperation, scoutFetch } from "../src/worker.mjs";
 
 const TASK = "msg_00000000-0000-4000-8000-000000000001_1";
 const bootstrap = { generation: 1, profile: "scout", can: "work=read,post,react,label;scout-probe=read,post,react,label", target: { kind: "vercel", team: "team_test", board: "scout" } };
@@ -157,6 +157,21 @@ test("the bootstrap names a board and a narrowing, never a credential", () => {
   assert.throws(() => parseBootstrap(JSON.stringify({ ...bootstrap, protocol: 1, profile: "not a profile" })), /profile/);
   const parsed = parseBootstrap(JSON.stringify({ ...bootstrap, protocol: 1, token: "ignored" }));
   assert.equal("token" in parsed, false);
+});
+
+test("a read-only bootstrap refuses every write and lets reads through", () => {
+  const line = { protocol: 1, generation: 1, profile: "scout", can: "work=read", target: { kind: "memory" } };
+  assert.equal(parseBootstrap(JSON.stringify(line)).readOnly, false);
+  assert.throws(() => parseBootstrap(JSON.stringify({ ...line, readOnly: "yes" })), /readOnly/);
+  const readOnly = parseBootstrap(JSON.stringify({ ...line, readOnly: true }));
+  assert.equal(readOnly.readOnly, true);
+  for (const op of ["ensureChannel", "post", "edit", "createTask", "createBatch", "claim", "renew", "complete", "fail", "release", "block", "unblock", "labels", "createSchema"]) {
+    assert.deepEqual(readOnlyRefusal(readOnly, op)?.code, "connection_read_only", op);
+    assert.equal(readOnlyRefusal(parseBootstrap(JSON.stringify(line)), op), undefined, op);
+  }
+  for (const op of ["me", "events", "tasks", "messages", "message", "postById", "batch", "schemas", "boards", "channels", "boardMessages"]) {
+    assert.equal(readOnlyRefusal(readOnly, op), undefined, op);
+  }
 });
 
 test("a call writes only as a profile from the bootstrap's list, or as the principal", () => {
