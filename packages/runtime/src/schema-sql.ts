@@ -1229,8 +1229,6 @@ CREATE INDEX IF NOT EXISTS idx_collaboration_records_updated_at
   ON collaboration_records (updated_at);
 CREATE INDEX IF NOT EXISTS idx_collaboration_records_updated_at_id
   ON collaboration_records (updated_at, id);
-CREATE INDEX IF NOT EXISTS idx_collaboration_records_kind_state_updated_at
-  ON collaboration_records (kind, state, updated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_collaboration_records_parent_kind_state_updated_at
   ON collaboration_records (parent_id, kind, state, updated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_collaboration_records_owner_kind_state_updated_at

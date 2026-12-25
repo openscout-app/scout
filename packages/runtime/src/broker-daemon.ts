@@ -562,7 +562,7 @@ import {
   resolveMeshGateMode,
 } from "./mesh-ingress-gate.js";
 import { LEGACY_RETENTION_TABLES, SQLiteControlPlaneStore, spineWorkReferencesActor } from "./sqlite-store.js";
-import { SPINE_LOG_RETENTION_DEFAULT_BATCH } from "./spine/writer.js";
+import { SPINE_DELIVERY_RETENTION_DEFAULT_BATCH, SPINE_LOG_RETENTION_DEFAULT_BATCH } from "./spine/writer.js";
 import { loadOpenScoutRuntimeBuildIdentity } from "./build-info.js";
 import {
   describeOpenScoutInstance,
@@ -2659,6 +2659,23 @@ const storageMaintenance = new BrokerStorageMaintenance({
         });
       } catch (error) {
         if (!signal.aborted) console.warn("[openscout-runtime] peer nonce sweep skipped:", error);
+      }
+    }
+    await slice();
+    if (retentionDays > 0) {
+      try {
+        // Aged terminal Spine deliveries. Open ones, and ones an open flight
+        // or work item still holds, stay. Each gets a `del` log row.
+        const cutoff = retentionCutoff(Date.now(), Math.max(retentionDays, 14));
+        const run = await runBudgetedStorageSlices({
+          total: 5_000, chunk: SPINE_DELIVERY_RETENTION_DEFAULT_BATCH, budgetMs: RETENTION_STEP_BUDGET_MS, slice,
+          step: (limit) => spineBridge.kernel.writer.pruneTerminalDeliveries({ cutoff, limit }),
+        });
+        storageRetention.record("spine.delivery", run);
+        if (run.deleted > 0) console.log(`[openscout-runtime] pruned ${run.deleted} of ${run.examined} aged terminal Spine deliveries`);
+      } catch (error) {
+        if (signal.aborted) throw error;
+        console.warn("[openscout-runtime] Spine delivery retention skipped:", error);
       }
     }
     await slice();

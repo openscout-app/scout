@@ -840,7 +840,6 @@ export const collaborationRecordsTable = sqliteTable("collaboration_records", {
   index("idx_collaboration_records_state").on(table.state),
   index("idx_collaboration_records_updated_at").on(table.updatedAt),
   index("idx_collaboration_records_updated_at_id").on(table.updatedAt, table.id),
-  index("idx_collaboration_records_kind_state_updated_at").on(table.kind, table.state, desc(table.updatedAt)),
   index("idx_collaboration_records_parent_kind_state_updated_at").on(table.parentId, table.kind, table.state, desc(table.updatedAt)),
   index("idx_collaboration_records_owner_kind_state_updated_at").on(table.ownerId, table.kind, table.state, desc(table.updatedAt)),
   index("idx_collaboration_records_next_move_owner_kind_state_updated_at").on(table.nextMoveOwnerId, table.kind, table.state, desc(table.updatedAt)),

@@ -288,6 +288,13 @@
       "when": 1797644332452,
       "tag": "0041_delivery_attempts_delivery_id",
       "breakpoints": true
+    },
+    {
+      "idx": 41,
+      "version": "6",
+      "when": 1798171485767,
+      "tag": "0042_drop_collaboration_records_kind_state_updated_at",
+      "breakpoints": true
     }
   ]
 }

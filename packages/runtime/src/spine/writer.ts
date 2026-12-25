@@ -92,6 +92,62 @@ export const SPINE_RECEIPT_PRUNE_DEFAULT_BATCH = 200;
 export const SPINE_PRUNE_RECEIPTS_SQL =
   "DELETE FROM request_receipt WHERE (requester_id, operation, request_id) IN (SELECT requester_id, operation, request_id FROM request_receipt WHERE created_at < ?1 AND operation <> ?2 ORDER BY created_at ASC LIMIT ?3)";
 export const SPINE_CHANGES_SQL = "SELECT changes() AS n";
+/**
+ * A receipt result stored as `{"$patch": {...}}` holds only the top-level
+ * fields where the committed record differs from the command's record. A
+ * retry has passed the payload-hash check, so its record is the original one,
+ * and the replayed result is that record with the patch applied.
+ */
+export const SPINE_RECEIPT_PATCH_KEY = "$patch";
+
+/** Delivery statuses that never change again. `delivered` and `dead_letter` are settle outcomes. */
+export const SPINE_TERMINAL_DELIVERY_STATUSES = [
+  "completed", "failed", "cancelled", "acknowledged", "delivered", "dead_letter",
+] as const;
+const SPINE_TERMINAL_FLIGHT_STATES = ["completed", "failed", "cancelled"] as const;
+const SPINE_TERMINAL_WORK_STATES = ["done", "cancelled"] as const;
+const quotedSqlList = (values: readonly string[]) => values.map((value) => `'${value}'`).join(", ");
+/** Where a delivery retention walk starts: before every (updated_at, id). */
+export const SPINE_DELIVERY_RETENTION_START = { updatedAt: Number.MIN_SAFE_INTEGER, id: "" } as const;
+/** Most aged deliveries one retention step reads. */
+export const SPINE_DELIVERY_RETENTION_MAX_BATCH = 2000;
+export const SPINE_DELIVERY_RETENTION_DEFAULT_BATCH = 250;
+/** After a walk reaches the youngest aged delivery, the next walk waits this long. */
+export const SPINE_DELIVERY_RETENTION_CYCLE_MS = 60 * 60_000;
+/**
+ * The next page of up to ?4 deliveries last changed before ?1, after the
+ * resume cursor (?2, ?3), oldest first. Only aged rows are read.
+ */
+export const SPINE_DELIVERY_RETENTION_PAGE_SQL = `SELECT id, updated_at FROM delivery INDEXED BY idx_delivery_updated
+  WHERE updated_at < ?1 AND (updated_at, id) > (?2, ?3)
+  ORDER BY updated_at ASC, id ASC LIMIT ?4`;
+/**
+ * The page's deliveries, (?1, ?2) < (updated_at, id) <= (?3, ?4), that are
+ * terminal. Every row up to the page's last one is aged, so the range needs
+ * no cutoff, and `updated_at <= ?3` ends the index range at the page. A
+ * delivery stays while a flight of its invocation is open, and while its
+ * invocation's work item is open or not known here. Unknown flight states
+ * count as open.
+ */
+const SPINE_DELIVERY_RETENTION_ELIGIBLE = `delivery.updated_at <= ?3
+    AND (delivery.updated_at, delivery.id) > (?1, ?2) AND (delivery.updated_at, delivery.id) <= (?3, ?4)
+    AND delivery.status IN (${quotedSqlList(SPINE_TERMINAL_DELIVERY_STATUSES)})
+    AND (delivery.invocation_id IS NULL OR (
+      NOT EXISTS (SELECT 1 FROM flight AS f INDEXED BY idx_flight_invocation_gen
+        WHERE f.invocation_id = delivery.invocation_id AND f.state NOT IN (${quotedSqlList(SPINE_TERMINAL_FLIGHT_STATES)}))
+      AND NOT EXISTS (SELECT 1 FROM invocation AS i WHERE i.id = delivery.invocation_id AND i.work_id IS NOT NULL
+        AND NOT EXISTS (SELECT 1 FROM work AS w WHERE w.id = i.work_id
+          AND w.status IN (${quotedSqlList(SPINE_TERMINAL_WORK_STATES)})))))`;
+/**
+ * A `del` row at ?5 for each eligible delivery, so change readers drop it and
+ * the writer still reads its next rev from the log.
+ */
+export const SPINE_DELIVERY_RETENTION_TOMBSTONE_SQL = `INSERT INTO log (ts, coll, id, rev, op, idem)
+  SELECT ?5, 'delivery', delivery.id, delivery.rev + 1, 'del', NULL FROM delivery INDEXED BY idx_delivery_updated
+  WHERE ${SPINE_DELIVERY_RETENTION_ELIGIBLE}
+  ORDER BY delivery.updated_at ASC, delivery.id ASC`;
+export const SPINE_DELIVERY_RETENTION_DELETE_SQL = `DELETE FROM delivery INDEXED BY idx_delivery_updated
+  WHERE ${SPINE_DELIVERY_RETENTION_ELIGIBLE}`;
 export const SPINE_SHADOW_WATERMARK_WRITE_SQL =
   "INSERT INTO request_receipt (requester_id, operation, request_id, payload_hash, seq, coll, record_id, rev, result_json, created_at) VALUES (?1, ?2, ?3, '', ?4, 'shadow_watermark', ?3, 1, NULL, ?5) ON CONFLICT(requester_id, operation, request_id) DO UPDATE SET seq = CASE WHEN excluded.seq > request_receipt.seq THEN excluded.seq ELSE request_receipt.seq END, created_at = excluded.created_at";
 export const SPINE_DELETE_NODE_SQL = "DELETE FROM node WHERE id = ?1";
@@ -214,6 +270,9 @@ export function buildSpineWriterAuditQueries(): SpineAuditQueryEntry[] {
     { name: "writer.insert_log_gc", sql: SPINE_INSERT_LOG_GC_SQL, params: [100, "e1", 2] },
     { name: "writer.prune_receipts", sql: SPINE_PRUNE_RECEIPTS_SQL, params: [1000, SPINE_SHADOW_WATERMARK_OP, SPINE_RECEIPT_PRUNE_DEFAULT_BATCH] },
     { name: "writer.changes", sql: SPINE_CHANGES_SQL, params: [] },
+    { name: "writer.delivery_retention_page", sql: SPINE_DELIVERY_RETENTION_PAGE_SQL, params: [1000, SPINE_DELIVERY_RETENTION_START.updatedAt, "", SPINE_DELIVERY_RETENTION_DEFAULT_BATCH] },
+    { name: "writer.delivery_retention_tombstone", sql: SPINE_DELIVERY_RETENTION_TOMBSTONE_SQL, params: [0, "", 900, "d_probe", 1000] },
+    { name: "writer.delivery_retention_delete", sql: SPINE_DELIVERY_RETENTION_DELETE_SQL, params: [0, "", 900, "d_probe"] },
     { name: "writer.insert_receipt", sql: SPINE_INSERT_RECEIPT_SQL, params: ["anon", "node.put", "k", "h", 1, "node", "n1", 1, "{}", 100] },
     { name: "writer.shadow_watermark_write", sql: SPINE_SHADOW_WATERMARK_WRITE_SQL, params: [SPINE_SHADOW_WATERMARK_REQUESTER, SPINE_SHADOW_WATERMARK_OP, "idem_probe", 1, 100] },
     { name: "writer.delete_node", sql: SPINE_DELETE_NODE_SQL, params: ["n1"] },
@@ -281,6 +340,21 @@ export type SpineLogRetentionResult = {
   minRetainedSeq: number;
   /** True when the slice stopped at its row limit, so older rows may remain. */
   hasMore: boolean;
+};
+export type SpineDeliveryRetentionOptions = {
+  /** Terminal deliveries last updated before this epoch-ms time are aged. */
+  cutoff: number;
+  /** Wall-clock time for the tombstones and the cycle wait. Defaults to Date.now(). */
+  now?: number;
+  /** Most aged deliveries this step reads (1..SPINE_DELIVERY_RETENTION_MAX_BATCH). */
+  limit?: number;
+};
+export type SpineDeliveryRetentionResult = {
+  /** Aged deliveries the step read; the caller's slice budget. */
+  examined: number;
+  deleted: number;
+  /** True when the walk passed the youngest aged delivery. */
+  cycleComplete: boolean;
 };
 export type SpineReceiptPruneOptions = {
   /** Wall-clock time to measure age from. Defaults to Date.now(). */
@@ -401,6 +475,47 @@ function canonicalPayloadJson(value: unknown): string {
   const obj = value as Record<string, unknown>;
   const keys = Object.keys(obj).filter((k) => obj[k] !== undefined).sort();
   return `{${keys.map((k) => `${JSON.stringify(k)}:${canonicalPayloadJson(obj[k])}`).join(",")}}`;
+}
+
+/**
+ * The receipt form of a committed result. NULL when the result is the
+ * command's own record; a `$patch` of the top-level fields that differ when
+ * the writer added or changed some; the whole record only when the writer
+ * dropped a field the command sent, or the command carries no record.
+ */
+export function encodeSpineReceiptResult(cmd: SpineCommand, committed: SpineRecordObject | null): string | null {
+  if (!committed) return null;
+  if (!("record" in cmd)) return JSON.stringify(committed);
+  const sent = cmd.record as Record<string, unknown>;
+  if ((committed as unknown) === sent) return null;
+  const result = committed as Record<string, unknown>;
+  const patch: Record<string, unknown> = {};
+  let changed = false;
+  for (const key of Object.keys(result)) {
+    const value = result[key];
+    if (value === sent[key]) continue;
+    if (value === undefined) return JSON.stringify(committed);
+    if (sent[key] !== undefined && JSON.stringify(value) === JSON.stringify(sent[key])) continue;
+    patch[key] = value;
+    changed = true;
+  }
+  for (const key of Object.keys(sent)) {
+    if (sent[key] !== undefined && !(key in result)) return JSON.stringify(committed);
+  }
+  return changed ? JSON.stringify({ [SPINE_RECEIPT_PATCH_KEY]: patch }) : null;
+}
+
+/** The result a receipt replays, for a command whose payload hash matched it. */
+export function decodeSpineReceiptResult(cmd: SpineCommand, resultJson: string | null): SpineRecordObject | null {
+  const sent = "record" in cmd && commandMeta(cmd).logOp === "put"
+    ? JSON.parse(JSON.stringify(cmd.record)) as Record<string, unknown>
+    : null;
+  if (resultJson === null) return sent as SpineRecordObject | null;
+  const stored = JSON.parse(resultJson) as unknown;
+  if (sent && isPlainObject(stored) && Object.keys(stored).length === 1 && isPlainObject(stored[SPINE_RECEIPT_PATCH_KEY])) {
+    return { ...sent, ...stored[SPINE_RECEIPT_PATCH_KEY] } as SpineRecordObject;
+  }
+  return stored as SpineRecordObject;
 }
 
 function computeCommandPayloadHash(cmd: SpineCommand): string {
@@ -757,6 +872,8 @@ export class SpineWriter {
   private readonly storeId: string;
   private readonly storeEpoch: number;
   private readonly listeners = new Set<SpineHeadListener>();
+  /** Resume cursor of the delivery retention walk; `after` is null at the start of a walk. */
+  private deliveryRetentionCursor: { after: { updatedAt: number; id: string } | null; restartAt: number } = { after: null, restartAt: 0 };
   private closed = false;
 
   constructor(options: SpineOpenOptions) {
@@ -1193,6 +1310,57 @@ export class SpineWriter {
   }
 
   /**
+   * One bounded step of delivery retention. It reads at most `limit`
+   * deliveries last changed before `cutoff`, oldest first from the walk's
+   * resume cursor, and deletes the terminal ones among them that nothing holds
+   * (see SPINE_DELIVERY_RETENTION_ELIGIBLE), each with a `del` log row. Queued,
+   * leased, running and deferred deliveries always stay. When the walk reaches
+   * the youngest aged delivery, the next one starts after
+   * SPINE_DELIVERY_RETENTION_CYCLE_MS.
+   */
+  pruneTerminalDeliveries(options: SpineDeliveryRetentionOptions): SpineDeliveryRetentionResult {
+    if (this.closed) throw new Error("SpineWriter is closed.");
+    if (!Number.isFinite(options.cutoff) || options.cutoff <= 0) {
+      throw new SpineError(400, "invalid_command", "cutoff must be a positive finite epoch-ms time.");
+    }
+    const now = options.now ?? Date.now();
+    const cursor = this.deliveryRetentionCursor;
+    if (cursor.after === null && now < cursor.restartAt) return { examined: 0, deleted: 0, cycleComplete: true };
+    const limit = Math.max(1, Math.min(SPINE_DELIVERY_RETENTION_MAX_BATCH,
+      Math.floor(options.limit ?? SPINE_DELIVERY_RETENTION_DEFAULT_BATCH)));
+    const from = cursor.after ?? SPINE_DELIVERY_RETENTION_START;
+    let lastSeq: number | null = null;
+    let last: { updatedAt: number; id: string } | null = null;
+    const result = this.inImmediateTx((): SpineDeliveryRetentionResult => {
+      const page = this.db.query<{ id: string; updated_at: number }>(SPINE_DELIVERY_RETENTION_PAGE_SQL)
+        .all(options.cutoff, from.updatedAt, from.id, limit);
+      const tail = page.at(-1);
+      let deleted = 0;
+      if (tail) {
+        last = { updatedAt: tail.updated_at, id: tail.id };
+        const range = [from.updatedAt, from.id, tail.updated_at, tail.id] as const;
+        this.db.query(SPINE_DELIVERY_RETENTION_TOMBSTONE_SQL).run(...range, now);
+        const tombstones = this.db.query<{ n: number }>(SPINE_CHANGES_SQL).get()?.n ?? 0;
+        if (tombstones > 0) {
+          lastSeq = this.db.query<{ seq: number }>(SPINE_LAST_INSERT_ROWID_SQL).get()!.seq;
+          this.db.query(SPINE_DELIVERY_RETENTION_DELETE_SQL).run(...range);
+          deleted = this.db.query<{ n: number }>(SPINE_CHANGES_SQL).get()?.n ?? 0;
+          if (deleted !== tombstones) {
+            throw new Error(`Delivery retention wrote ${tombstones} tombstones but deleted ${deleted} rows.`);
+          }
+        }
+      }
+      return { examined: page.length, deleted, cycleComplete: page.length < limit };
+    });
+    // Move the cursor only once the step has committed.
+    this.deliveryRetentionCursor = result.cycleComplete
+      ? { after: null, restartAt: now + SPINE_DELIVERY_RETENTION_CYCLE_MS }
+      : { after: last, restartAt: 0 };
+    if (lastSeq !== null) this.notifyHead(lastSeq);
+    return result;
+  }
+
+  /**
    * Deletes idempotency receipts older than the retention window, in one bounded
    * write transaction. Receipts inside the window are never touched, so a retry of
    * any recent request still replays its original result. Shadow watermarks are
@@ -1412,10 +1580,8 @@ export class SpineWriter {
         coll: receipt.coll,
         id: receipt.record_id,
         rev: receipt.rev,
-        // A NULL snapshot on a record write means the command itself was
-        // the exact result. Only reconstruct after verifying its semantic hash.
-        record: receipt.result_json ? JSON.parse(receipt.result_json)
-          : "record" in cmd && commandMeta(cmd).logOp === "put" ? JSON.parse(JSON.stringify(cmd.record)) : null,
+        // Only reconstruct from the command after verifying its semantic hash.
+        record: decodeSpineReceiptResult(cmd, receipt.result_json),
       };
     }
 
@@ -1470,10 +1636,9 @@ export class SpineWriter {
     }
 
     const committedRecord = this.applyDomainInTx(cmd, seq, nextRev, now, preparedMessage, plannedDelivery);
-    // Never re-read mutable state on retry. Omit only verbatim echoes; keep
-    // generated fields (sequence, generation, conversation head, claims, etc.).
-    const echo = "record" in cmd && committedRecord === cmd.record;
-    const resultJson = committedRecord && !echo ? JSON.stringify(committedRecord) : null;
+    // Never re-read mutable state on retry. Keep generated fields (sequence,
+    // generation, conversation head, claims, etc.) as a patch over the command.
+    const resultJson = encodeSpineReceiptResult(cmd, committedRecord);
 
     // Receipt age is wall-clock time of the write, not the command's `ts`: replayed
     // and migrated commands carry their original (possibly old) timestamps, and
