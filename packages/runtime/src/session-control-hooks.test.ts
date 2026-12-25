@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 
 import {
+  codexHookStateEventName,
   formatHookControlResponse,
   hasControlSignalMarker,
   inspectCodexHooksTrust,
@@ -97,6 +98,53 @@ describe("Phase 2: session-control-hooks", () => {
       expect(report.untrustedScoutHooks[0]?.type).toBe("mcp_tool");
       expect(report.longTimeoutStopHooks).toHaveLength(1);
       expect(report.warnings).toHaveLength(2);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("inspectCodexHooksTrust matches Codex snake_case hooks.state keys", () => {
+    expect(codexHookStateEventName("PostToolUse")).toBe("post_tool_use");
+    expect(codexHookStateEventName("SessionStart")).toBe("session_start");
+    expect(codexHookStateEventName("UserPromptSubmit")).toBe("user_prompt_submit");
+    expect(codexHookStateEventName("SessionEnd")).toBe("session_end");
+    expect(codexHookStateEventName("Stop")).toBe("stop");
+
+    const dir = mkdtempSync(join(tmpdir(), "codex-hooks-snake-"));
+    try {
+      const hooksPath = join(dir, "hooks.json");
+      const configPath = join(dir, "config.toml");
+      writeFileSync(hooksPath, JSON.stringify({
+        hooks: {
+          PostToolUse: [
+            { hooks: [{ type: "command", command: "other-hook", timeout: 5 }] },
+            { hooks: [{ type: "command", command: "scout hook ingest --harness codex", timeout: 5 }] },
+          ],
+          SessionStart: [
+            { hooks: [{ type: "command", command: "scout hook ingest --harness codex", timeout: 5 }] },
+          ],
+          SessionEnd: [
+            { hooks: [{ type: "command", command: "scout hook ingest --harness codex", timeout: 5 }] },
+          ],
+        },
+      }));
+      writeFileSync(configPath, [
+        `[hooks.state."${hooksPath}:post_tool_use:1:0"]`,
+        `trusted_hash = "sha256:aaaaaaaaaaaaaaaa"`,
+        "",
+        `[hooks.state."${hooksPath}:session_start:0:0"]`,
+        `trusted_hash = "sha256:bbbbbbbbbbbbbbbb"`,
+        "",
+      ].join("\n"));
+
+      const report = inspectCodexHooksTrust(dir);
+      expect(report.entries.find((e) => e.event === "PostToolUse" && e.groupIndex === 1)?.stateKey)
+        .toBe(`${hooksPath}:post_tool_use:1:0`);
+      expect(report.entries.find((e) => e.event === "PostToolUse" && e.groupIndex === 1)?.trustedHashPresent).toBe(true);
+      expect(report.entries.find((e) => e.event === "SessionStart")?.trustedHashPresent).toBe(true);
+      // SessionEnd has no trusted_hash entry, so it is still flagged.
+      expect(report.untrustedScoutHooks).toHaveLength(1);
+      expect(report.untrustedScoutHooks[0]?.stateKey).toBe(`${hooksPath}:session_end:0:0`);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
