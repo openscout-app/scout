@@ -1,4 +1,10 @@
-import { AGENT_ENDPOINT_SESSION_INDEX_SQL, PAIRING_ROSTER_READ_INDEXES_SQL, WEB_READ_INDEXES_SQL } from "./web-read-indexes.js";
+import {
+  AGENT_ENDPOINT_SESSION_INDEX_SQL,
+  INVOCATION_FLIGHT_ACTIVITY_INDEX_SQL,
+  NOT_NULL_EPOCH_INDEXES,
+  PAIRING_ROSTER_READ_INDEXES_SQL,
+  WEB_READ_INDEXES_SQL,
+} from "./web-read-indexes.js";
 import { VERCEL_BOARD_CUSTODY_ROLES_SQL, VERCEL_BOARD_LEADS_SQL, VERCEL_BOARD_ROLES_SQL, VERCEL_BOARD_ROOM_ROUTER_SQL, VERCEL_BOARD_SQLITE_SCHEMA } from "./vercel-board/schema.js";
 import { INTEGRATION_SETUP_SQLITE_SCHEMA } from "./integration-setup-schema.js";
 import { GUEST_GRANTS_SQLITE_SCHEMA } from "./guest-access.js";
@@ -688,6 +694,22 @@ WHERE latest.invocation_id = inv.id
     apply(database) {
       if (hasTable(database, "deliveries") && hasColumn(database, "deliveries", "invocation_id")) {
         database.exec(DELIVERY_INVOCATION_INDEX_SQL);
+      }
+    },
+  },
+  {
+    // Additive indexes, so no CONTROL_PLANE_SCHEMA_VERSION bump. Older builds
+    // ignore them; reads work without them through slower plans.
+    id: "not-null-epoch-and-flight-activity-indexes",
+    description: "Index NOT NULL epoch timestamps in the form a range filter seeks, and flights in their activity order.",
+    apply(database) {
+      // A legacy table that predates a column skips its index until it has it.
+      for (const { table, column, sql } of NOT_NULL_EPOCH_INDEXES) {
+        if (hasTable(database, table) && hasColumn(database, table, column)) database.exec(sql);
+      }
+      if (hasTable(database, "invocations")
+        && ["flight_id", "started_at", "created_at"].every((column) => hasColumn(database, "invocations", column))) {
+        database.exec(INVOCATION_FLIGHT_ACTIVITY_INDEX_SQL);
       }
     },
   },
