@@ -2,7 +2,6 @@ import { readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 
-import { discoveryDirectoryEntries } from "./discovery-directory.js";
 import {
   buildParentChain,
   classifyAttribution,
@@ -13,6 +12,7 @@ import {
   type RawProcess,
 } from "./discover.js";
 import { formatToolCall, formatToolResult } from "./tool-format.js";
+import { walkRecentFiles, type TranscriptFileStat } from "./transcript-files.js";
 import type {
   DiscoveredProcess,
   DiscoveredTranscript,
@@ -35,7 +35,6 @@ const METADATA_CACHE_LIMIT = 512;
 const TOOL_CALL_STATE_KEY = "kimiToolCallSummaries";
 const TOOL_CALL_STATE_LIMIT = 512;
 
-type TranscriptFileStat = { path: string; mtimeMs: number; size: number };
 type KimiTranscriptMetadata = {
   cwd: string | null;
   sessionId: string;
@@ -140,27 +139,7 @@ export async function discoverKimiProcesses(): Promise<DiscoveredProcess[]> {
 
 function walkRecentKimiWireFiles(root: string, scope: TailDiscoveryScope): TranscriptFileStat[] {
   const cutoff = Date.now() - discoveryWindowMs(scope);
-  const found: TranscriptFileStat[] = [];
-  const stack = [root];
-  while (stack.length > 0) {
-    const directory = stack.pop()!;
-    const entries = discoveryDirectoryEntries(directory);
-    for (const entry of entries) {
-      const path = join(directory, entry);
-      let stats;
-      try {
-        stats = statSync(path);
-      } catch {
-        continue;
-      }
-      if (stats.isDirectory()) {
-        stack.push(path);
-      } else if (entry === "wire.jsonl" && stats.mtimeMs >= cutoff) {
-        found.push({ path, mtimeMs: stats.mtimeMs, size: stats.size });
-      }
-    }
-  }
-  return found
+  return walkRecentFiles(root, cutoff, (name) => name === "wire.jsonl")
     .sort((left, right) => right.mtimeMs - left.mtimeMs)
     .slice(0, discoveryLimit(scope));
 }

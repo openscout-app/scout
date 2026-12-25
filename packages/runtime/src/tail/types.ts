@@ -187,6 +187,12 @@ export type TailContext = {
    * derived state here without changing the wire event shape.
    */
   state?: Record<string, unknown>;
+  /**
+   * Told by a source that an event uses what `state` kept from an earlier
+   * line, by that line's `lineOffset`. A replay parses the event again once
+   * that line is no longer part of what it reads.
+   */
+  usesLine?(lineOffset: number): void;
 };
 
 /** A native transcript line can carry text and several parallel tool calls. */
@@ -222,6 +228,14 @@ export interface TranscriptSource<LineEvents extends ParsedTailEvents = TailEven
     scope?: TailDiscoveryScope,
   ): Promise<DiscoveredTranscript[]> | DiscoveredTranscript[];
   parseLine(line: string, ctx: TailContext): LineEvents;
+  /**
+   * An event this source parsed from one line, as `parseLine` would give it
+   * for the same line at `lineOffset`. A source that defines this promises
+   * that a line yields at most one event, which depends only on the line, the
+   * context, and earlier lines it reports through `ctx.usesLine`. A replay of
+   * a growing transcript then parses only the lines it gained.
+   */
+  atLineOffset?(event: TailEvent, lineOffset: number, ctx: TailContext): TailEvent;
   parseFile?(text: string, ctx: TailContext): TailEvent | TailEvent[] | null;
   /** Locate one exact session outside the discovery activity window. */
   findTranscript?(sessionRef: string): DiscoveredTranscript | null;
