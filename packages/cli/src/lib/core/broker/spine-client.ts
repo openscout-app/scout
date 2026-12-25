@@ -26,7 +26,7 @@ import {
   ScoutFlightWaitError,
   type ScoutFlightHandoffEvent,
 } from "@openscout/runtime/client";
-import { resolveBrokerSocketPathForBaseUrl } from "@openscout/runtime/daemon";
+import { resolveBrokerSocketPathForBaseUrl } from "@openscout/runtime/client";
 import {
   createRuntimeRegistrySnapshot,
   queryRuntimeIdentitySnapshot,

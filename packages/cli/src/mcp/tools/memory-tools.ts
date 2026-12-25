@@ -1,9 +1,13 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import * as z from "zod/v4";
 import { isMemoryRadarScope, type MemoryRadarQuery } from "@openscout/protocol";
-import { MemoryStore, MemoryValidationError, type MemoryEntry } from "@openscout/runtime/memory";
 import { FLEET_SCOPE_ERROR, fetchLocalFleetMemoryRadar, isRadarCursor } from "../../lib/core/memory-radar.ts";
 import { ScoutCliError } from "../../lib/shared/errors.ts";
+import { deferred } from "../lazy.ts";
+
+const memory = deferred(() => import("@openscout/runtime/memory"));
+type MemoryStore = InstanceType<Awaited<ReturnType<typeof memory>>["MemoryStore"]>;
+type MemoryEntry = NonNullable<ReturnType<MemoryStore["get"]>>;
 
 export const SCOUT_MEMORY_TOOLS = ["memory_radar", "memory_search", "memory_get", "memory_put", "memory_supersede", "memory_forget"] as const;
 
@@ -89,6 +93,7 @@ async function fleetRadar(args: z.infer<typeof radarInput>, deps: MemoryToolDepe
 export function registerMemoryTools(server: McpServer, deps: MemoryToolDependencies = {}): void {
   const now = deps.now ?? Date.now;
   const withStore = async (run: (store: MemoryStore) => unknown, options: { autoMigrateLegacy?: boolean; compact?: boolean } = {}) => {
+    const { MemoryStore, MemoryValidationError } = await memory();
     let store: MemoryStore | undefined;
     try {
       store = deps.openStore?.() ?? new MemoryStore({ env: deps.env, autoMigrateLegacy: options.autoMigrateLegacy });
@@ -149,11 +154,14 @@ export function registerMemoryTools(server: McpServer, deps: MemoryToolDependenc
       inputSchema: z.strictObject({ id: z.string().min(1).max(128) }),
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
     },
-    async (args) => withStore((store) => {
-      const entry = store.get(args.id);
-      if (!entry) throw new MemoryValidationError("not_found", `no memory entry ${args.id}.`);
-      return entry;
-    }),
+    async (args) => {
+      const { MemoryValidationError } = await memory();
+      return withStore((store) => {
+        const entry = store.get(args.id);
+        if (!entry) throw new MemoryValidationError("not_found", `no memory entry ${args.id}.`);
+        return entry;
+      });
+    },
   );
 
   server.registerTool(

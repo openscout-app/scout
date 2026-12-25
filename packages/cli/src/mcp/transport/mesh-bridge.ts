@@ -30,6 +30,7 @@ import type { McpEventPrincipal } from "@openscout/protocol";
 import { SCOUT_MCP_CORE_TOOL_NAMES, resolveCanonicalMcpToolName } from "@openscout/protocol";
 import { resolveScoutBrokerUrl } from "../../lib/core/broker/url.ts";
 
+import { scheduleDeferredModules } from "../lazy.ts";
 import { createScoutMcpServer } from "../scout-mcp.ts";
 import { watchMailboxNotifications } from "./mailbox-notifications.ts";
 
@@ -256,6 +257,7 @@ export async function startScoutMeshMcpBridge(
 ): Promise<ScoutMeshMcpBridgeHandle> {
   const log = options.log ?? (() => {});
   const allowedTools = new Set(options.toolNames.map(name => resolveCanonicalMcpToolName(name)));
+  scheduleDeferredModules();
 
   let socket: WebSocket | null = null;
   let closed = false;

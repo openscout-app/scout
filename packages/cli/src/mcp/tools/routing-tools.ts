@@ -1,13 +1,27 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import * as z from "zod/v4";
-import { RoutingStore, resolveRoute, disabledRouteResult, type RouteOptions } from "@openscout/runtime/routing";
-import { knowledgeIndexEnabled } from "@openscout/runtime/knowledge";
-import { resolveLiveAttributionRoute } from "@openscout/runtime/attribution";
-import { loadScoutCheck, parseCheckSince, type ScoutCheckOptions } from "../../lib/core/mesh/check.ts";
+import type { RouteOptions, RouteResult } from "@openscout/runtime/routing";
+import type { loadScoutCheck, ScoutCheckOptions } from "../../lib/core/mesh/check.ts";
+import { deferred } from "../lazy.ts";
 
-export function routingToolDependencies(brokerUrl: string) {
+const attribution = deferred(() => import("@openscout/runtime/attribution"));
+const knowledge = deferred(() => import("@openscout/runtime/knowledge"));
+const meshCheck = deferred(() => import("../../lib/core/mesh/check.ts"));
+const routing = deferred(() => import("@openscout/runtime/routing"));
+
+export type RoutingToolDependencies = {
+  where: (topic: string, options: RouteOptions) => RouteResult | Promise<RouteResult>;
+  check: (options: ScoutCheckOptions) => ReturnType<typeof loadScoutCheck>;
+};
+
+export function routingToolDependencies(brokerUrl: string): RoutingToolDependencies {
   return {
-    where: (topic: string, options: RouteOptions) => {
+    where: async (topic, options) => {
+      const [{ RoutingStore, resolveRoute, disabledRouteResult }, { knowledgeIndexEnabled }, { resolveLiveAttributionRoute }] = await Promise.all([
+        routing(),
+        knowledge(),
+        attribution(),
+      ]);
       if (!knowledgeIndexEnabled()) {
         const live = resolveLiveAttributionRoute(topic, options);
         return live ? live.result : disabledRouteResult(topic);
@@ -22,7 +36,7 @@ export function routingToolDependencies(brokerUrl: string) {
         store.close();
       }
     },
-    check: (options: ScoutCheckOptions) => loadScoutCheck(options, { brokerUrl }),
+    check: async (options) => (await meshCheck()).loadScoutCheck(options, { brokerUrl }),
   };
 }
 
@@ -30,7 +44,7 @@ const whereInput = z.object({ topic: z.string().min(1).max(32768), machine: z.st
 const checkInput = z.object({ topic: z.string().max(32768).optional(), machine: z.string().optional(), since: z.string().optional().describe("Lookback duration, for example 2h or 30m") });
 
 /** Advisory reads only. Neither tool indexes transcripts, dispatches or restarts. */
-export function registerRoutingTools(server: McpServer, deps: ReturnType<typeof routingToolDependencies>) {
+export function registerRoutingTools(server: McpServer, deps: RoutingToolDependencies) {
   const annotations = { readOnlyHint: true, idempotentHint: true, destructiveHint: false, openWorldHint: false };
   server.registerTool("where", {
     title: "Find a Scout topic",
@@ -39,7 +53,7 @@ export function registerRoutingTools(server: McpServer, deps: ReturnType<typeof 
     annotations,
   }, async (input: unknown) => {
     const { topic, ...options } = whereInput.parse(input);
-    const result = deps.where(topic, options);
+    const result = await deps.where(topic, options);
     return { content: [{ type: "text" as const, text: JSON.stringify(result) }], structuredContent: result };
   });
   server.registerTool("check", {
@@ -49,6 +63,7 @@ export function registerRoutingTools(server: McpServer, deps: ReturnType<typeof 
     annotations,
   }, async (input: unknown) => {
     const { since, ...options } = checkInput.parse(input);
+    const { parseCheckSince } = await meshCheck();
     const result = await deps.check({ ...options, ...(since === undefined ? {} : { since: parseCheckSince(since) }) });
     return { content: [{ type: "text" as const, text: JSON.stringify(result) }], structuredContent: result };
   });

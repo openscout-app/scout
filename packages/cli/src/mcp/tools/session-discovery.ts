@@ -1,10 +1,9 @@
-import { readNativeAppThreads, type NativeThreadInventory } from "@openscout/runtime/harnesses";
+import type { NativeThreadInventory } from "@openscout/runtime/harnesses";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import * as z from "zod/v4";
-import { knowledgeIndexEnabled, KNOWLEDGE_INDEX_OFF, searchSessionKnowledge, SQLiteKnowledgeStore, type KnowledgeSearchHit, type SessionKnowledgeSearchInput } from "@openscout/runtime";
 import { terminalSurfaceIdForSurface, type TerminalSessionRecord, type ObservedSessionIdentity, type ObservedSessionInventory, type ObservedSessionRead } from "@openscout/protocol";
 
-import { searchSessionsOnMachine, type HostSessionSearchResult } from "../../lib/core/mesh/session-search.ts";
+import type { HostSessionSearchResult } from "../../lib/core/mesh/session-search.ts";
 import { readRuntimeSessionInventory, SessionInventoryError } from "../session-inventory-runtime.ts";
 import {
   herdrPanelIdentities,
@@ -12,6 +11,15 @@ import {
   type HerdrPanelIdentity,
   type HerdrWorkspacesDependencies,
 } from "./herdr-workspaces.ts";
+import { deferred } from "../lazy.ts";
+
+const knowledge = deferred(() => import("@openscout/runtime/knowledge"));
+type Knowledge = Awaited<ReturnType<typeof knowledge>>;
+type SQLiteKnowledgeStore = InstanceType<Knowledge["SQLiteKnowledgeStore"]>;
+type SessionKnowledgeSearchInput = Parameters<Knowledge["searchSessionKnowledge"]>[1];
+type KnowledgeSearchHit = ReturnType<Knowledge["searchSessionKnowledge"]>["hits"][number];
+const runtimeTools = deferred(() => import("../runtime-tools.ts"));
+const sessionSearch = deferred(() => import("../../lib/core/mesh/session-search.ts"));
 
 type ObservedSession = {
   id: string;
@@ -32,7 +40,7 @@ type ObservedSession = {
 };
 type SearchStore = Pick<SQLiteKnowledgeStore, "assessCoverage" | "searchLexical" | "close">;
 export type SessionDiscoveryDependencies = {
-  openStore: () => SearchStore;
+  openStore: () => SearchStore | Promise<SearchStore>;
   readInventory: () => Promise<{
     runtime?: ObservedSessionInventory | null;
     runtimeError?: { status: number | null; code: string } | null;
@@ -53,15 +61,18 @@ export function sessionDiscoveryDependencies(
 ): SessionDiscoveryDependencies {
   return {
     webOrigin,
-    searchOnHost: (machine, input) => searchSessionsOnMachine(machine, input),
+    searchOnHost: async (machine, input) => (await sessionSearch()).searchSessionsOnMachine(machine, input),
     // A missing index remains missing. Read-only open never initializes schema or indexes transcripts.
-    openStore: () => knowledgeIndexEnabled()
-      ? new SQLiteKnowledgeStore(undefined, undefined, { readonly: true })
-      : { assessCoverage: () => ({ kind: "index_off", suggestion: KNOWLEDGE_INDEX_OFF }), searchLexical: () => [], close() {} },
+    openStore: async () => {
+      const { knowledgeIndexEnabled, KNOWLEDGE_INDEX_OFF, SQLiteKnowledgeStore } = await knowledge();
+      return knowledgeIndexEnabled()
+        ? new SQLiteKnowledgeStore(undefined, undefined, { readonly: true })
+        : { assessCoverage: () => ({ kind: "index_off", suggestion: KNOWLEDGE_INDEX_OFF }), searchLexical: () => [], close() {} };
+    },
     readInventory: async () => {
       const [runtimeResult, nativeApp] = await Promise.allSettled([
         readRuntimeSessionInventory(options),
-        (options.readNativeApp ?? readNativeAppThreads)(),
+        options.readNativeApp ? options.readNativeApp() : runtimeTools().then(({ readNativeAppThreads }) => readNativeAppThreads()),
       ]);
       const runtime = runtimeResult.status === "fulfilled" ? runtimeResult.value : null;
       const error = runtimeResult.status === "rejected" ? runtimeResult.reason : null;
@@ -236,7 +247,8 @@ export function registerSessionDiscoveryTools(server: McpServer, deps: SessionDi
       const structuredContent = { ...facts, host: { nodeId, nodeName, local }, indexedOnly: true, inventoryStatus: "not_requested", results };
       return { content: [{ type: "text" as const, text: JSON.stringify(structuredContent) }], structuredContent };
     }
-    const store = deps.openStore();
+    const { searchSessionKnowledge } = await knowledge();
+    const store = await deps.openStore();
     try {
       const { coverage, hits, searchedHours, requestedHours, narrowedToWarmedWindow } = searchSessionKnowledge(store, input);
       let inventory: Awaited<ReturnType<SessionDiscoveryDependencies["readInventory"]>> | null = null;

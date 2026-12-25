@@ -7,6 +7,7 @@ import { radarDeliveryLabel } from "../lib/radar-delivery.ts";
  * `session_peek` takes. The CLI's `scout radar` keeps its column table.
  */
 import { basename } from "node:path";
+import { sessionRadarRef } from "./target-text.ts";
 import type { ObservedSessionRadar, ObservedSessionRadarRow } from "@openscout/protocol";
 import { formatCompactAgeSeconds } from "../lib/ui/terminal/radar.ts";
 import { describePartialRadarSources } from "../lib/core/mesh/session-brief.ts";
@@ -15,11 +16,6 @@ function oneLine(value: string | null | undefined, maxChars: number): string | n
   const collapsed = (value ?? "").replace(/\s+/gu, " ").trim();
   if (!collapsed) return null;
   return collapsed.length <= maxChars ? collapsed : `${collapsed.slice(0, maxChars - 1).trimEnd()}…`;
-}
-
-/** The exact `<nodeId>/<harness>/<nativeSessionId>` ref that `session_peek` takes. */
-export function sessionRadarRef(row: Pick<ObservedSessionRadarRow, "identity">): string {
-  return `${row.identity.nodeId}/${row.identity.harness}/${row.identity.nativeSessionId}`;
 }
 
 function repoAt(row: ObservedSessionRadarRow): string | null {

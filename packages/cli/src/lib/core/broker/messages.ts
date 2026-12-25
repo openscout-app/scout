@@ -13,7 +13,7 @@ import {
   openScoutBrokerEventStream,
   ScoutBrokerHttpError,
 } from "@openscout/runtime/client";
-import { resolveBrokerSocketPathForBaseUrl } from "@openscout/runtime/daemon";
+import { resolveBrokerSocketPathForBaseUrl } from "@openscout/runtime/client";
 
 import {
   assertBrokerNodeCapability,

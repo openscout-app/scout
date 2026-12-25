@@ -3,12 +3,14 @@ import type { McpServerContext } from "../context.ts";
 import { resolveShowInputs } from "../../lib/core/show-brief.ts";
 import { setShowVisibility, showVisibilityId } from "../../lib/core/broker/show-visibility.ts";
 import { detectBeforeAfterPairs, readSafeArtifactPreview, SCOUT_SHOW_PREVIEW_TOOL_META } from "../mcp-apps.ts";
-import { reporterHarness } from "@openscout/runtime/setup";
 import { announcementInput, announcementResult } from "@openscout/runtime/client";
 import { sendAnnouncement } from "../../lib/announce.ts";
 import { sendOperatorNotification } from "../../lib/notify.ts";
 import { shareShowWithTeam } from "../../lib/core/team-share.ts";
+import { lazyCall } from "../lazy.ts";
 import * as z from "zod/v4";
+
+const reporterHarness = lazyCall(() => import("../runtime-tools.ts"), "reporterHarness");
 
 export function registerOperatorTools(ctx: McpServerContext): void {
   ctx.registerTool("announce", {
@@ -200,7 +202,7 @@ export function registerOperatorTools(ctx: McpServerContext): void {
     const caller = await ctx.aliasToolCaller(undefined, currentDirectory);
     const result = await ctx.brokerRequest("/v1/posts", { method: "POST", body: JSON.stringify({
       ...input, caller: { ...caller, metadata: { ...caller.metadata,
-        harness: reporterHarness(ctx.call().env),
+        harness: await reporterHarness(ctx.call().env),
       } },
     }) });
     return { content: createTextContent(result) };

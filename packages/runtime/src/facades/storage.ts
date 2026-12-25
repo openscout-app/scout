@@ -3,6 +3,7 @@ export * from "../sqlite-adapter.js";
 export * from "../attachments.js";
 export * from "../state-storage-budget.js";
 export * from "../search-records.js";
+export { queryToolUseIndex, summarizeToolUseIndex, type ToolUseQueryExecutionOptions } from "../tool-use-index/store.js";
 export * from "../deputy-evaluator.js";
 export * from "../deputy-ledger.js";
 

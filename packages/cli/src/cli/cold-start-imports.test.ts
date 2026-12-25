@@ -63,6 +63,26 @@ const FAST_ENTRIES = [
   { entry: "lib/core/mesh/overview.ts", maxKb: 210 },
 ];
 
+/** What a tool handler loads on its first call, so the server starts without it. */
+const MCP_ON_DEMAND = /@openscout\/client|cli\/src\/mcp\/agent-directory\.ts|cli\/src\/lib\/core\/(agents|crew|runtime-read|tail|broker\/(ask|board|flights|labels|messages|service|spine-client|transport)|mesh\/(check|overview|recent|route-context|session-brief)|providers\/providers-service)\.ts|runtime\/src\/(broker-process-manager|local-agents|scout-broker|browser-use\/|computer-use\/index|knowledge\/|memory\/|routing\/|sandbox\/|tool-use-index\/store)/;
+
+describe("scout mcp imports", () => {
+  test("choosing between the shared bridge and a server here loads no tools, SDK or schemas", async () => {
+    for (const entry of ["mcp/launch.ts", "mcp/transport/stdio-http-bridge.ts"]) {
+      const { modules, bytes } = await staticClosure(entry);
+      expect(modules.filter((path) => /\/zod[@/]|modelcontextprotocol|cli\/src\/mcp\/(scout-mcp|schemas|tools\/)/.test(path))).toEqual([]);
+      expect(Math.round(bytes / 1024)).toBeLessThanOrEqual(65);
+    }
+  });
+
+  test("the server starts without what its handlers load on demand", async () => {
+    const { modules, bytes } = await staticClosure("mcp/scout-mcp.ts");
+    expect(modules.some((path) => path.endsWith("mcp/tools/ask-wait-tools.ts"))).toBe(true);
+    expect(modules.filter((path) => MCP_ON_DEMAND.test(path))).toEqual([]);
+    expect(Math.round(bytes / 1024)).toBeLessThanOrEqual(1250);
+  });
+});
+
 describe("cold-start imports", () => {
   for (const { entry, maxKb } of FAST_ENTRIES) {
     test(`${entry} loads no heavy module and stays under ${maxKb} KB`, async () => {

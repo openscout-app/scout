@@ -26,7 +26,7 @@ import {
   type ScoutBrokerHealthPayload,
   type ScoutBrokerJsonRequestTrace,
 } from "@openscout/runtime/client";
-import { resolveBrokerSocketPathForBaseUrl } from "@openscout/runtime/daemon";
+import { resolveBrokerSocketPathForBaseUrl } from "@openscout/runtime/client";
 
 import { scoutBrokerInvocationPath, scoutBrokerPaths } from "./paths.ts";
 import {

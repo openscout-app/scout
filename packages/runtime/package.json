@@ -746,6 +746,18 @@
       "import": "./dist/continuation.js",
       "default": "./dist/continuation.js"
     },
+    "./browser-use": {
+      "bun": "./src/browser-use/index.ts",
+      "types": "./dist/browser-use/index.d.ts",
+      "import": "./dist/browser-use/index.js",
+      "default": "./dist/browser-use/index.js"
+    },
+    "./computer-use": {
+      "bun": "./src/computer-use/index.ts",
+      "types": "./dist/computer-use/index.d.ts",
+      "import": "./dist/computer-use/index.js",
+      "default": "./dist/computer-use/index.js"
+    },
     "./computer-use/window-manager": {
       "bun": "./src/computer-use/window-manager.ts",
       "types": "./dist/computer-use/window-manager.d.ts",

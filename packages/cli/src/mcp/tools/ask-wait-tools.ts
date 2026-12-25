@@ -36,10 +36,12 @@ import {
   scheduleScoutReplyNotification,
   resolveToolCurrentDirectory,
 } from "../helpers.ts";
-import { buildStartSuggestionForTarget, diagnosePreciseTargetLabel, buildExactTargetIdsDiagnostic } from "../agent-directory.ts";
+import { buildExactTargetIdsDiagnostic } from "../target-text.ts";
+import { defaultScoutAskHandler } from "../default-dependencies.ts";
+import { lazyCall } from "../lazy.ts";
 import type { McpServerContext } from "../context.ts";
 import { appendContextSpliceToBody, buildCallerContextSplice, ContextSpliceError } from "../../lib/core/broker/context-splice.ts";
-import { isRemoteA2AUrl } from "../../lib/core/a2a/outbound.ts";
+import { isRemoteA2AUrl } from "../../lib/core/a2a/url.ts";
 import { claimedSessionHarness } from "../../lib/core/broker/sender.js";
 import { randomUUID } from "node:crypto";
 import {
@@ -72,17 +74,20 @@ import {
   resolveEffectiveAskRequesterId,
   resolveWaitReceiptRequesterCandidates,
 } from "../../lib/core/broker/request-receipt.ts";
-import { reportFallbackRun, type ScoutFlightRecord } from "../../lib/core/broker/transport.ts";
+import type { ScoutFlightRecord } from "../../lib/core/broker/transport.ts";
 import { isScoutFlightWaitTimeoutError, ScoutFlightWaitError } from "@openscout/runtime/client";
 import { skillClient, skillAskReceipt } from "../../lib/core/broker/skill-client.ts";
 import { SCOUT_FLIGHT_TAIL_TOOL_META } from "../mcp-apps.ts";
-import { resolveCliCrewRoleForAsk } from "../../lib/core/crew.ts";
 import { resolve } from "node:path";
 import * as z from "zod/v4";
-import { scoutAskHandler as defaultScoutAskHandler } from "../../lib/core/broker/ask.ts";
-import { nativeSessionUuid, type ScoutAskCommand, type ScoutAskReceipt } from "../../lib/core/broker/ask-types.ts";
-import { DEFAULT_INLINE_ASK_TIMEOUT_SECONDS, MAX_INLINE_ASK_TIMEOUT_SECONDS, waitInlineForAskReceipt } from "../../lib/core/broker/ask-inline.ts";
-import { resolveExplicitSessionId } from "../../lib/core/providers/providers-service.ts";
+import { DEFAULT_INLINE_ASK_TIMEOUT_SECONDS, MAX_INLINE_ASK_TIMEOUT_SECONDS, nativeSessionUuid, type ScoutAskCommand, type ScoutAskReceipt } from "../../lib/core/broker/ask-types.ts";
+import { resolveExplicitSessionId } from "../../lib/session-env.ts";
+
+const buildStartSuggestionForTarget = lazyCall(() => import("../agent-directory.ts"), "buildStartSuggestionForTarget");
+const diagnosePreciseTargetLabel = lazyCall(() => import("../agent-directory.ts"), "diagnosePreciseTargetLabel");
+const reportFallbackRun = lazyCall(() => import("../../lib/core/broker/transport.ts"), "reportFallbackRun");
+const resolveCliCrewRoleForAsk = lazyCall(() => import("../../lib/core/crew.ts"), "resolveCliCrewRoleForAsk");
+const waitInlineForAskReceipt = lazyCall(() => import("../../lib/core/broker/ask-inline.ts"), "waitInlineForAskReceipt");
 
 export function registerAskAndWaitTools(ctx: McpServerContext): void {
   const askConfig = {

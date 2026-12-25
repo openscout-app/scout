@@ -19,3 +19,4 @@ export * from "../mcp-event-webhook.js";
 export * from "../remote-tail.js";
 export * from "../loopback-proof.js";
 export * from "../loopback-key-file.js";
+export * from "../tool-use-index/schema.js";

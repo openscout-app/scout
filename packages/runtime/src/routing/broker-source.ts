@@ -1,6 +1,6 @@
 import type { AgentDefinition, AgentEndpoint, InvocationRequest, MessageRecord, NodeDefinition, RouteAliasBinding } from "@openscout/protocol";
 import { requestScoutBrokerJson } from "../broker-api.js";
-import { resolveBrokerSocketPathForBaseUrl } from "../broker-process-manager.js";
+import { resolveBrokerSocketPathForBaseUrl } from "../broker-socket-path.js";
 import { ROUTE_EXTRACTOR_VERSION, RoutingStore } from "./store.js";
 import type { RoutingRefreshInput, RoutingSnapshot } from "./refresh.js";
 

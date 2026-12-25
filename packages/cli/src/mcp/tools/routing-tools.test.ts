@@ -39,7 +39,7 @@ test("MCP where reports opt-out without opening a routing database", async () =>
   process.env.OPENSCOUT_SUPPORT_DIRECTORY = join(root, "support"); process.env.OPENSCOUT_CONTROL_HOME = join(root, "control");
   try {
     const { routingToolDependencies } = await import("./routing-tools.ts");
-    const result = routingToolDependencies("http://127.0.0.1:1").where("cached topic", {});
+    const result = await routingToolDependencies("http://127.0.0.1:1").where("cached topic", {});
     expect(result.outcome).toBe("none"); expect(result.candidates).toEqual([]);
     expect(result.reason).toContain("Settings › System"); expect(existsSync(join(root, "control"))).toBe(false);
   } finally {

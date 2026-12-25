@@ -33,16 +33,23 @@ import { resolveMcpPromptBody } from "../../lib/core/input-file.ts";
 import { readTaskImage } from "../../lib/core/task-image.ts";
 import { assertBrokerNodeCapability } from "../../lib/core/broker/broker-capability.ts";
 import { SCOUT_DECISION_TOOL_META, SCOUT_RADAR_TOOL_META, SCOUT_ROOMS_TOOL_META } from "../mcp-apps.ts";
-import { loadScoutMeshOverview, renderScoutMeshOverviewLines } from "../../lib/core/mesh/overview.ts";
-import { loadCliCrewWhoAmISummary } from "../../lib/core/crew.ts";
+import { deferred, lazyCall } from "../lazy.ts";
 import { basename, resolve } from "node:path";
-import { findNearestProjectRoot, reporterHarness, type DiagnosticOptions } from "@openscout/runtime/setup";
-import { CODING_AGENT_DETECTION_HINTS, detectCodingAgentHost, detectRexBlockHarness } from "@openscout/runtime";
+import type { DiagnosticOptions } from "@openscout/runtime/setup";
+import { CODING_AGENT_DETECTION_HINTS, detectCodingAgentHost } from "@openscout/runtime/coding-agent-host";
 import { hostname } from "node:os";
 import * as z from "zod/v4";
-import { describeScoutChannelRead } from "../../lib/core/broker/messages.ts";
 import type { ScoutBrokerMessageRecord } from "../../lib/core/broker/transport.ts";
 import { SCOUT_APP_VERSION } from "../../lib/shared/product.ts";
+
+const meshOverview = deferred(() => import("../../lib/core/mesh/overview.ts"));
+const loadScoutMeshOverview = lazyCall(meshOverview, "loadScoutMeshOverview");
+const renderScoutMeshOverviewLines = lazyCall(meshOverview, "renderScoutMeshOverviewLines");
+const loadCliCrewWhoAmISummary = lazyCall(() => import("../../lib/core/crew.ts"), "loadCliCrewWhoAmISummary");
+const describeScoutChannelRead = lazyCall(() => import("../../lib/core/broker/messages.ts"), "describeScoutChannelRead");
+const findNearestProjectRoot = lazyCall(() => import("../runtime-tools.ts"), "findNearestProjectRoot");
+const reporterHarness = lazyCall(() => import("../runtime-tools.ts"), "reporterHarness");
+const detectRexBlockHarness = lazyCall(() => import("../runtime-tools.ts"), "detectRexBlockHarness");
 
 export function registerIdentityAndMessageTools(ctx: McpServerContext): void {
   const whoamiInputSchema = z.object({
@@ -131,7 +138,7 @@ export function registerIdentityAndMessageTools(ctx: McpServerContext): void {
       const load = ctx.deps.loadMeshOverview ?? ((machine?: string) => loadScoutMeshOverview(machine ? { machine } : {}));
       const overview = await load(host?.trim() || undefined);
       return {
-        content: [{ type: "text" as const, text: renderScoutMeshOverviewLines(overview, { projectsPerMachine: host ? 64 : 8, roots: true }).join("\n") }],
+        content: [{ type: "text" as const, text: (await renderScoutMeshOverviewLines(overview, { projectsPerMachine: host ? 64 : 8, roots: true })).join("\n") }],
         structuredContent: overview as unknown as Record<string, unknown>,
       };
     },
@@ -220,7 +227,7 @@ export function registerIdentityAndMessageTools(ctx: McpServerContext): void {
       const agentId = await resolveMcpSenderId(ctx.deps, senderId, resolvedCurrentDirectory, ctx.call().env)
         .catch(() => ctx.call().env.OPENSCOUT_AGENT?.trim() || undefined);
       const projectRoot = await findNearestProjectRoot(resolvedCurrentDirectory).catch(() => null);
-      let harness = reporterHarness(ctx.call().env);
+      let harness = await reporterHarness(ctx.call().env);
       if ((!harness || harness === "scout") && ctx.call().env.REX_BLOCK?.trim()) {
         harness = (await detectRexBlockHarness(ctx.call().env))?.harness ?? harness;
       }
@@ -325,7 +332,7 @@ export function registerIdentityAndMessageTools(ctx: McpServerContext): void {
         ctx.call().defaultCurrentDirectory,
       );
       const brokerUrl = ctx.deps.resolveBrokerUrl();
-      const target = describeScoutChannelRead(channel);
+      const target = await describeScoutChannelRead(channel);
       const resolvedLimit = limit ?? 20;
       let messages: ScoutBrokerMessageRecord[];
       try {

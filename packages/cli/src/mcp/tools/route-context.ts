@@ -1,8 +1,12 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import * as z from "zod/v4";
-import { loadRouteContext, routeContextDependencies, ROUTE_REQUEST_GUIDANCE, type RouteContextDeps } from "../../lib/core/mesh/route-context.ts";
+import { ROUTE_REQUEST_GUIDANCE } from "../../lib/core/mesh/route-guidance.ts";
+import type { RouteContextDeps } from "../../lib/core/mesh/route-context.ts";
+import { deferred } from "../lazy.ts";
 
-export function registerRouteContext(server: McpServer, deps: RouteContextDeps = routeContextDependencies(), prompt = true) {
+const routeContext = deferred(() => import("../../lib/core/mesh/route-context.ts"));
+
+export function registerRouteContext(server: McpServer, deps?: RouteContextDeps, prompt = true) {
   server.registerTool("route_context", {
     title: "Find a Scout Recipient",
     description: "One discovery call for a roughly remembered recipient: live mesh machines, agents, exact conversation addresses, work summaries, projects and local indexed topic matches. Separate recipient clues from the message body. Send unambiguous matches with ask; clarify competing matches with the user. Missing or truncated coverage is not uniqueness. This tool never sends, starts agents, indexes transcripts or restarts services.",
@@ -13,6 +17,7 @@ export function registerRouteContext(server: McpServer, deps: RouteContextDeps =
     }),
     annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false, openWorldHint: false },
   }, async (input) => {
+    const { loadRouteContext } = await routeContext();
     const result = await loadRouteContext(input, deps);
     return { content: [{ type: "text" as const, text: JSON.stringify(result) }], structuredContent: result };
   });

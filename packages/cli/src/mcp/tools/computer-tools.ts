@@ -1,9 +1,18 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import * as z from "zod/v4";
 import type { ComputerReceipt } from "@openscout/protocol";
-import { createScoutComputerClient, type ScoutComputerClient } from "@openscout/runtime";
 import { readCapturePreview, SCOUT_VIEWPORT_TOOL_META, type ScoutArtifactPreviewResult } from "../mcp-apps.ts";
 import { COMPUTER_START_HINT } from "../../lib/core/computer.ts";
+import { deferred, lazyClient } from "../lazy.ts";
+
+const computerUse = deferred(() => import("@openscout/runtime/computer-use"));
+type ScoutComputerClient = ReturnType<Awaited<ReturnType<typeof computerUse>>["createScoutComputerClient"]>;
+
+/** This machine's client, so there is no `remoteHost`. */
+export const createLocalComputerClient = () => lazyClient<Omit<ScoutComputerClient, "currentLease">>(
+  async () => (await computerUse()).createScoutComputerClient(),
+  { remoteHost: undefined },
+);
 
 const LEASED = " Needs a scoped lease: pass its leaseId, or leave it out to use the last one this session began. Without a lease the call is refused (scoped_lease_required). " +
   "Receipts under a lease have data.leaseTime: idleSecondsLeft, maximumSecondsLeft, and keptAlive (recording, in_use or false). " +
@@ -84,7 +93,7 @@ async function formatCaptureReceipt(
  */
 export function registerComputerTools(
   server: McpServer,
-  client: ScoutComputerClient = createScoutComputerClient(),
+  client: ScoutComputerClient,
 ): void {
   server.registerTool(
     "scua_status",

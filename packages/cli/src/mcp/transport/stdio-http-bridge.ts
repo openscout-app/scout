@@ -25,7 +25,7 @@ import {
 } from "@openscout/runtime/extensions";
 import { resolveScoutBrokerUrl } from "../../lib/core/broker/url.ts";
 import { LOCAL_MCP_TOOL_GROUPS, type LocalMcpProfile } from "../local-tool-profile.ts";
-import { runtimeMismatch } from "./shared-http.ts";
+import { runtimeMismatch } from "./runtime-match.ts";
 
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
 
