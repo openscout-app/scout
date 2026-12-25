@@ -54,13 +54,50 @@ describe("NOT NULL epoch indexes", () => {
     });
   }
 
-  test("ordering by the IS NULL form still walks idx_messages_epoch_id", () => {
-    // pairing's recent messages orders by sqlTimestampMsExpression; an ORDER BY
-    // is not folded, so the original index has to stay.
+  test("a page ordered by the folded form walks its index and stops at its LIMIT", () => {
     const database = migrated();
-    const sql = `SELECT m.id FROM messages m ORDER BY ${epochMs("m.created_at")} DESC, m.id LIMIT 50`;
-    assertPlan(database, sql, { allow: ["walk"] });
-    expect(planText(database, sql, [])).toContain("USING COVERING INDEX idx_messages_epoch_id");
+    for (const { table, column, index } of cases) {
+      const sql = `SELECT t.id FROM ${table} t ORDER BY ${notNullEpochMs(`t.${column}`)} DESC, t.id LIMIT 50`;
+      assertPlan(database, sql, { allow: ["walk"] });
+      expect(planText(database, sql, [])).toBe(`SCAN t USING COVERING INDEX ${index}`);
+    }
+    database.close();
+  });
+});
+
+describe("superseded IS NULL epoch indexes", () => {
+  const DROPPED = ["idx_messages_epoch_id", "idx_delivery_attempts_epoch_id"];
+  const epochIndexes = (database: Database): string[] =>
+    (database.query("SELECT name FROM sqlite_schema WHERE type = 'index' AND name GLOB 'idx_*_epoch_id' ORDER BY name").all() as Array<{ name: string }>)
+      .map((row) => row.name);
+
+  test("an upgrade drops them from a store that has them, and a new store never gets them", () => {
+    const database = migrated();
+    const fresh = epochIndexes(database);
+    for (const name of DROPPED) expect(fresh).not.toContain(name);
+
+    // The store as the previous release left it: both indexes, and no 0044 in the ledger.
+    database.exec(`CREATE INDEX idx_messages_epoch_id ON messages (${epochMs("created_at")} DESC, id)`);
+    database.exec(`CREATE INDEX idx_delivery_attempts_epoch_id ON delivery_attempts (${epochMs("created_at")} DESC, id)`);
+    database.exec("DELETE FROM __drizzle_migrations WHERE created_at = (SELECT MAX(created_at) FROM __drizzle_migrations)");
+    migrateControlPlaneDatabaseSchema(database);
+    expect(epochIndexes(database)).toEqual(fresh);
+    database.close();
+  });
+
+  test("mirrors stop receiving them through CONTROL_PLANE_INDEX_DDL", () => {
+    for (const name of DROPPED) {
+      expect(CONTROL_PLANE_INDEX_DDL.some((sql) => sql.includes(name))).toBe(false);
+    }
+  });
+
+  test("idx_dispatches_epoch_id stays while the web task list orders undelivered asks by it", () => {
+    // packages/web/server/db/asks.ts in the apps repository, readDispatches.
+    // Without the index this page scans and sorts every dispatch.
+    const database = migrated();
+    const sql = `SELECT sd.id, ${epochMs("sd.dispatched_at")} AS at FROM scout_dispatches sd
+      WHERE sd.invocation_id IS NULL ORDER BY at DESC, sd.id DESC LIMIT 50`;
+    expect(planText(database, sql, [])).toStartWith("SCAN sd USING INDEX idx_dispatches_epoch_id");
     database.close();
   });
 });

@@ -20,11 +20,14 @@ import {
   MESSAGE_LATEST_AT_ARMS_SQL,
   deliveryAttemptCountsSince,
   queryBrokerAttentionHints,
+  queryBrokerDiagnostics,
   queryMessageProjectionWatermark,
 } from "./broker.ts";
 import { queryFleetAskRows, queryFleetAttentionRows } from "./fleet.ts";
 import { closeDb, db } from "./internal/db.ts";
 import { LATEST_AGENT_ENDPOINT_JOIN, sqlTimestampMsCoalesceExpression, sqlTimestampMsExpression } from "./internal/sql-helpers.ts";
+import { queryRecentMessages } from "./messages.ts";
+import { encodeMessageHistoryCursor } from "../shared/message-pagination.ts";
 import {
   SESSION_RECENCY_BOUNDARY_SQL,
   querySessionById,
@@ -459,21 +462,183 @@ describe("history and roster plans", () => {
   }, SEEDED_TEST_TIMEOUT_MS);
 });
 
-describe("attention and diagnostics plans", () => {
-  function plannedStore() {
-    const { store, raw } = createStore();
-    PRODUCTION_SHAPE.collaboration_events = 100_000;
-    PRODUCTION_SHAPE.delivery_attempts = 1_000_000;
-    try {
-      loadStat1(raw, productionShapedStats(raw));
-    } finally {
-      delete PRODUCTION_SHAPE.collaboration_events;
-      delete PRODUCTION_SHAPE.delivery_attempts;
-    }
-    closeDb();
-    return { store, raw };
+/** An empty store that plans like a long-lived one, history tables included. */
+function plannedStore() {
+  const { store, raw } = createStore();
+  const history = { collaboration_events: 100_000, scout_dispatches: 100_000, deliveries: 1_000_000, delivery_attempts: 1_000_000 };
+  Object.assign(PRODUCTION_SHAPE, history);
+  try {
+    loadStat1(raw, productionShapedStats(raw));
+  } finally {
+    for (const table of Object.keys(history)) delete PRODUCTION_SHAPE[table];
+  }
+  closeDb();
+  return { store, raw };
+}
+
+describe("epoch seek plans", () => {
+  const TIES = "USE TEMP B-TREE FOR LAST TERM OF ORDER BY";
+  const cursor = `${BASE_MS}:${encodeURIComponent("message:m-1")}`;
+  const LEDGERS = [
+    { from: /FROM messages m INDEXED BY/, alias: "m", index: "idx_messages_epoch_seek_id" },
+    { from: /FROM scout_dispatches sd INDEXED BY/, alias: "sd", index: "idx_dispatches_epoch_seek_id" },
+    { from: /FROM delivery_attempts da INDEXED BY/, alias: "da", index: "idx_delivery_attempts_epoch_seek_id" },
+  ];
+
+  /** The full plan of each statement `read` runs that matches `from`. */
+  function plansOf(read: () => unknown, from: RegExp): string[][] {
+    const { tally } = counted(db(), read);
+    const plans = [...tally.sql].filter(([sql]) => from.test(sql)).map(([sql, seen]) => plan(db(), sql, seen.params).lines);
+    expect(plans.length).toBeGreaterThan(0);
+    return plans;
   }
 
+  for (const { from, alias, index } of LEDGERS) {
+    test(`broker history seeks ${index} by window and by cursor, with no scan and no sort`, () => {
+      plannedStore();
+      for (const [options, range] of [
+        [{ scopeRowsToWindow: true }, "<expr>>?"],
+        [{ cursor }, "<expr><?"],
+        [{ scopeRowsToWindow: true, cursor }, "<expr>>? AND <expr><?"],
+      ] as const) {
+        const plans = plansOf(() => queryBrokerDiagnostics({ limit: 20, ...options }), from);
+        expect(plans.map((lines) => lines[0])).toContain(`SEARCH ${alias} USING INDEX ${index} (${range})`);
+        // Every line of every page: joins included.
+        for (const line of plans.flat()) expect(line).toStartWith("SEARCH ");
+      }
+    });
+
+    test(`the newest page of broker history walks ${index} and stops at its LIMIT`, () => {
+      plannedStore();
+      const plans = plansOf(() => queryBrokerDiagnostics({ limit: 20 }), from);
+      expect(plans.map((lines) => lines[0])).toContain(`SCAN ${alias} USING INDEX ${index}`);
+      expect(plans.flat().filter((line) => line.includes("TEMP B-TREE"))).toEqual([]);
+    });
+  }
+
+  test("recent messages walk the epoch index, and seek it from a cursor", () => {
+    plannedStore();
+    const from = /FROM messages m INDEXED BY idx_messages_epoch_seek_id/;
+    const actor = "SEARCH ac USING INDEX sqlite_autoindex_actors_1 (id=?)";
+    const beforeMessageId = encodeMessageHistoryCursor({ createdAt: BASE_MS, id: "m-1" });
+    // The index ends in `id`, the page in `id DESC`: only rows that share one
+    // time are sorted, never the table.
+    for (const search of [undefined, "needle"]) {
+      expect(plansOf(() => queryRecentMessages(80, { search }), from))
+        .toEqual([["SCAN m USING INDEX idx_messages_epoch_seek_id", actor, TIES]]);
+      expect(plansOf(() => queryRecentMessages(80, { search, beforeMessageId }), from))
+        .toEqual([["SEARCH m USING INDEX idx_messages_epoch_seek_id (<expr><?)", actor, TIES]]);
+    }
+  });
+
+  test("scoped recent messages seek their scope, not the time index", () => {
+    plannedStore();
+    const from = /FROM messages m\s+JOIN actors/;
+    const conversationId = `chn-${"0".repeat(32)}`;
+    for (const [options, key] of [
+      [{ conversationId }, "(conversation_id=?)"],
+      [{ actorId: "agent-1" }, "(conversation_id=?)"],
+      [{ messageId: "m-1" }, "(id=?)"],
+    ] as const) {
+      for (const lines of plansOf(() => queryRecentMessages(80, options), from)) {
+        expect(lines[0]).toMatch(/^SEARCH m USING INDEX /);
+        expect(lines[0]).toEndWith(key);
+      }
+    }
+  });
+});
+
+describe("epoch seek results", () => {
+  /** Millisecond and legacy-second rows that interleave, with ties inside and across the two units. */
+  const STAMPS = [
+    BASE_MS, BASE_MS, BASE_MS / 1000, BASE_MS + 1, BASE_MS - 1, BASE_MS / 1000 - 1, BASE_MS - 1_000,
+    BASE_MS / 1000 + 2, BASE_MS + 2_000, LEGACY_SECONDS, LEGACY_SECONDS * 1000, LEGACY_SECONDS * 1000 + 1,
+  ];
+  const ms = sqlTimestampMsExpression("created_at");
+
+  function seedHistory(raw: Database): void {
+    raw.exec("PRAGMA foreign_keys = OFF");
+    const message = raw.query(
+      `INSERT INTO messages (id, conversation_id, actor_id, origin_node_id, class, body, visibility, policy, metadata_json, created_at)
+       VALUES (?1, 'c.epoch', 'agent-1', 'node-1', 'agent', ?1, 'private', 'durable', '{"source":"scout-cli"}', ?2)`,
+    );
+    const dispatch = raw.query(
+      `INSERT INTO scout_dispatches (id, kind, asked_label, detail, dispatcher_node_id, dispatched_at, payload_json)
+       VALUES (?1, 'unknown', 'nobody', 'No match', 'node-1', ?2, '{}')`,
+    );
+    raw.query(
+      `INSERT INTO deliveries (id, target_id, target_kind, transport, reason, policy, status, created_at)
+       VALUES ('delivery-1', 'agent-1', 'agent', 'local_socket', 'mention', 'durable', 'sent', ?1)`,
+    ).run(BASE_MS);
+    const attempt = raw.query(
+      "INSERT INTO delivery_attempts (id, delivery_id, attempt, status, created_at) VALUES (?1, 'delivery-1', ?2, 'failed', ?3)",
+    );
+    STAMPS.forEach((at, index) => {
+      const id = String((index * 7) % STAMPS.length).padStart(2, "0"); // ids out of time order
+      message.run(`m-${id}`, at);
+      dispatch.run(`d-${id}`, at);
+      attempt.run(`a-${id}`, index + 1, at);
+    });
+  }
+
+  function historyPages(limit: number, key: "failedQueries" | "dialogue" | "attempts"): string[] {
+    const ids: string[] = [];
+    let cursor: string | null = null;
+    do {
+      const page = queryBrokerDiagnostics({ limit, cursor });
+      ids.push(...page[key].map((row) => row.id));
+      cursor = page.ledger.hasMore[key] ? page.ledger.cursors[key] : null;
+    } while (cursor);
+    return ids;
+  }
+
+  function assertMatchesReference(raw: Database): void {
+    const reference = (table: string, column: string, prefix: string) => (raw.query(
+      `SELECT '${prefix}' || id AS id, ${ms.replaceAll("created_at", column)} AS ts FROM ${table} ORDER BY ts DESC, id ASC`,
+    ).all() as Array<{ id: string; ts: number }>);
+    const ids = (rows: Array<{ id: string }>) => rows.map((row) => row.id);
+    const messages = reference("messages", "created_at", "message:");
+    const dispatches = reference("scout_dispatches", "dispatched_at", "dispatch:");
+    const attempts = reference("delivery_attempts", "created_at", "attempt:");
+    const merged = [...messages, ...dispatches, ...attempts]
+      .sort((left, right) => right.ts - left.ts || left.id.localeCompare(right.id));
+    // Pages of 5 split the ties; one page of 50 holds everything.
+    for (const limit of [5, 50]) {
+      expect(historyPages(limit, "dialogue")).toEqual(ids(messages).map((id) => id.replace("message:", "")));
+      expect(historyPages(limit, "failedQueries")).toEqual(ids(dispatches));
+      expect(historyPages(limit, "attempts")).toEqual(ids(merged));
+    }
+
+    const recent = (raw.query(`SELECT id, ${ms} AS ts FROM messages ORDER BY ts DESC, id DESC`).all() as Array<{ id: string; ts: number }>);
+    for (const limit of [1, 5]) {
+      const paged: Array<{ id: string; ts: number }> = [];
+      for (let before: string | undefined; ;) {
+        const page = queryRecentMessages(limit, { beforeMessageId: before });
+        if (page.length === 0) break;
+        paged.push(...page.map((row) => ({ id: row.id, ts: row.createdAt })));
+        before = encodeMessageHistoryCursor(page.at(-1)!);
+      }
+      expect(paged).toEqual(recent);
+    }
+  }
+
+  test("every page matches the normalized order across legacy seconds and ties", () => {
+    const { raw } = createStore();
+    seedHistory(raw);
+    assertMatchesReference(raw);
+  }, SEEDED_TEST_TIMEOUT_MS);
+
+  test("a store without the epoch seek indexes yet still answers, through a slower plan", () => {
+    const { raw } = createStore();
+    seedHistory(raw);
+    for (const index of ["idx_messages_epoch_seek_id", "idx_dispatches_epoch_seek_id", "idx_delivery_attempts_epoch_seek_id"]) {
+      raw.exec(`DROP INDEX ${index}`);
+    }
+    assertMatchesReference(raw);
+  }, SEEDED_TEST_TIMEOUT_MS);
+});
+
+describe("attention and diagnostics plans", () => {
   test("the session-id map seeks each requested session, never the live agents", () => {
     const { raw } = plannedStore();
     const { lines } = plan(db(), "SELECT 1"); // warm the connection under the loaded stats
