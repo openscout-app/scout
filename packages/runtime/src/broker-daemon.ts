@@ -566,6 +566,9 @@ import {
 } from "./mesh-ingress-gate.js";
 import { LEGACY_RETENTION_TABLES, SQLiteControlPlaneStore, spineWorkReferencesActor } from "./sqlite-store.js";
 import { AUX_PAYLOAD_MAX_BATCH, AUX_PAYLOAD_TARGETS } from "./aux-payload-compaction.js";
+import { AUX_REGISTRY_MAX_BATCH, AUX_REGISTRY_TABLES } from "./aux-registry-retention.js";
+import { SPINE_BODY_COMPACTION_MAX_BATCH } from "./spine/body-compaction.js";
+import { SPINE_LOG_KEY_MAX_BATCH } from "./spine/log-keys.js";
 import { SPINE_RECEIPT_COMPACTION_MAX_BATCH } from "./spine/receipt-compaction.js";
 import { SPINE_DELIVERY_RETENTION_DEFAULT_BATCH, SPINE_LOG_RETENTION_DEFAULT_BATCH } from "./spine/writer.js";
 import { loadOpenScoutRuntimeBuildIdentity } from "./build-info.js";
@@ -2667,6 +2670,20 @@ const storageMaintenance = new BrokerStorageMaintenance({
           storageRetention.record(table, run);
           if (run.deleted > 0) legacyPruned.push(`${run.deleted} ${table}`);
         }
+        // The registry copy here. A failed journal import leaves Spine's own
+        // registry incomplete, so nothing may be judged missing from it then.
+        for (const table of spineBridge.migration.status === "failed" ? [] : AUX_REGISTRY_TABLES) {
+          await slice();
+          const run = await runBudgetedStorageSlices({
+            total: 5_000, chunk: AUX_REGISTRY_MAX_BATCH, ...retentionPacing(table), slice,
+            step: (limit) => store.pruneRegistryStep({
+              table, cutoff: legacyCutoff, now, maxRows: limit,
+              held: (collection, ids) => spineBridge.kernel.reader.presentIds(collection, ids),
+            }),
+          });
+          storageRetention.record(table, run);
+          if (run.deleted > 0) legacyPruned.push(`${run.deleted} ${table}`);
+        }
         if (legacyPruned.length > 0) {
           console.log(`[openscout-runtime] pruned legacy aux rows: ${legacyPruned.join(", ")}`);
         }
@@ -2737,6 +2754,28 @@ const storageMaintenance = new BrokerStorageMaintenance({
     } catch (error) {
       if (signal.aborted) throw error;
       console.warn("[openscout-runtime] Spine receipt compaction skipped:", error);
+    }
+    await slice();
+    try {
+      // Also lossless: the record keeps the text, and a digest refuses the same key.
+      const { writer } = spineBridge.kernel;
+      const bodies = await runBudgetedStorageSlices({
+        total: 5_000, chunk: SPINE_BODY_COMPACTION_MAX_BATCH, ...retentionPacing("spine.message.body"), slice,
+        step: (limit) => writer.compactMessageBodies({ limit }),
+      });
+      storageRetention.record("spine.message.body", bodies);
+      await slice();
+      const keys = await runBudgetedStorageSlices({
+        total: 5_000, chunk: SPINE_LOG_KEY_MAX_BATCH, ...retentionPacing("spine.log.key"), slice,
+        step: (limit) => writer.compactLogKeys({ limit }),
+      });
+      storageRetention.record("spine.log.key", keys);
+      if (bodies.deleted + keys.deleted > 0) {
+        console.log(`[openscout-runtime] removed ${bodies.deleted} second message bodies and shortened ${keys.deleted} log keys in Spine`);
+      }
+    } catch (error) {
+      if (signal.aborted) throw error;
+      console.warn("[openscout-runtime] Spine body and key compaction skipped:", error);
     }
     await slice();
     const { requestLedgerRetentionMs } = readSpineStatusForHealth().receiptPrune;

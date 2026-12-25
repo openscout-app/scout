@@ -1207,6 +1207,9 @@ describe("Spine Hard Kernel — schema, writer, reader & invariants", () => {
       expect(kernel.writer.pruneTerminalDeliveries({ cutoff: 200, now: 200 }).deleted).toBeGreaterThanOrEqual(1);
       // One receipt compaction walk. No receipt copy is stored here, so it only pages.
       expect(kernel.writer.compactInvocationReceipts({ now: 200 }).deleted).toBe(0);
+      // New rows hold one body copy and a short key, so these walks only page too.
+      expect(kernel.writer.compactMessageBodies({ now: 200 }).deleted).toBe(0);
+      expect(kernel.writer.compactLogKeys().deleted).toBe(0);
 
       // Non-vacuous check: outer Proxy MUST have captured all live statements (> 100 distinct SQL strings).
       expect(capturedSql.size).toBeGreaterThanOrEqual(100);

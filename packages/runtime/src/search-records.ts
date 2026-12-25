@@ -91,8 +91,8 @@ function pointers(data: Record<string, unknown>) {
 const TABLES: readonly TableSpec[] = [
   {
     table: "message",
-    columns: "id, conversation_id, actor_id, body, reply_to_message_id, created_at AS at, data_json",
-    haystack: "coalesce(body, '') || ' ' || data_json",
+    columns: "id, conversation_id, actor_id, reply_to_message_id, created_at AS at, data_json",
+    haystack: "data_json",
     at: "created_at",
     kinds: ["message", "reply"],
     toHit: (row, data) => ({
@@ -102,7 +102,7 @@ const TABLES: readonly TableSpec[] = [
       actor: text(row.actor_id) ?? null,
       conversationId: text(row.conversation_id),
       ...pointers(data),
-      text: [row.body],
+      text: [data.body],
     }),
   },
   {

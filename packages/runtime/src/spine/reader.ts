@@ -59,6 +59,10 @@ export function spineManyByIdSql(collection: Exclude<SpineCollection, "member" |
   return `SELECT id, data_json FROM ${collection} WHERE id IN (SELECT value FROM json_each(?1))`;
 }
 
+export function spinePresentIdsSql(collection: "actor" | "endpoint"): string {
+  return `SELECT id FROM ${collection} WHERE id IN (SELECT value FROM json_each(?1))`;
+}
+
 export const SPINE_MEMBERS_OF_CONVERSATIONS_SQL =
   "SELECT data_json FROM member WHERE conversation_id IN (SELECT value FROM json_each(?1))";
 
@@ -864,6 +868,13 @@ export class SpineReaderPool {
     if (messageIds.length === 0) return new Set();
     return this.withReadTx((db) => new Set(db.query<{ id: string }>(SPINE_ACCEPTANCE_HOLDERS_SQL)
       .all(JSON.stringify(messageIds)).map((row) => row.id)));
+  }
+
+  /** @internal Of these ids, the ones that have a record here. */
+  presentIds(collection: "actor" | "endpoint", ids: readonly string[]): Set<string> {
+    if (ids.length === 0) return new Set();
+    return this.withReadTx((db) => new Set(db.query<{ id: string }>(spinePresentIdsSql(collection))
+      .all(JSON.stringify(ids)).map((row) => row.id)));
   }
 
   /** @internal Every member row of the given conversations, through the member primary key, in one statement. */

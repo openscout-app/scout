@@ -53,6 +53,7 @@
 import { createHash } from "node:crypto";
 import type { CollaborationEvent, WorkItemRecord } from "@openscout/protocol";
 import type { ControlPlaneSqliteDatabase } from "../sqlite-adapter.js";
+import { fullLogKeyHeld, spineLogKey } from "./log-keys.js";
 import { SpineError } from "./types.js";
 import {
   canonicalWorkJson,
@@ -510,18 +511,18 @@ function writePlan(
   });
 
   let lastSeq: number | null = null;
+  const expired = () => new WorkCommitError(
+    409,
+    "idempotency_expired",
+    `Idempotency key "${context.idem}" was already committed for (${context.requesterId}, ${WORK_COMMIT_OPERATION}); its receipt has expired.`,
+    { requesterId: context.requesterId, operation: WORK_COMMIT_OPERATION, idem: context.idem },
+  );
   const putLog = (coll: "work" | "work_event", id: string, rev: number): void => {
+    if (lastSeq === null && fullLogKeyHeld(db, context.scopedIdem)) throw expired();
     try {
-      db.query(INSERT_LOG_SQL).run(context.now, coll, id, rev, lastSeq === null ? context.scopedIdem : null);
+      db.query(INSERT_LOG_SQL).run(context.now, coll, id, rev, lastSeq === null ? spineLogKey(context.scopedIdem) : null);
     } catch (error) {
-      if (error instanceof Error && /UNIQUE constraint failed: log\.idem/.test(error.message)) {
-        throw new WorkCommitError(
-          409,
-          "idempotency_expired",
-          `Idempotency key "${context.idem}" was already committed for (${context.requesterId}, ${WORK_COMMIT_OPERATION}); its receipt has expired.`,
-          { requesterId: context.requesterId, operation: WORK_COMMIT_OPERATION, idem: context.idem },
-        );
-      }
+      if (error instanceof Error && /UNIQUE constraint failed: log\.idem/.test(error.message)) throw expired();
       throw error;
     }
     lastSeq = db.query<{ seq: number }>(LAST_SEQ_SQL).get()!.seq;
