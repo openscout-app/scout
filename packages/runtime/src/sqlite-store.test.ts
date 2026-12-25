@@ -3297,6 +3297,76 @@ describe("registry deletes", () => {
       store.close();
     }
   });
+
+  test("bulk retention reference lookups match single-id checks and honor planned deletes", () => {
+    const store = createStore();
+    try {
+      seedAgent(store);
+      store.upsertActor({ id: "agent-event-ref", kind: "agent", displayName: "Event Ref" });
+      store.upsertActor({ id: "agent-clean", kind: "agent", displayName: "Clean" });
+      store.upsertActor({ id: "operator", kind: "person", displayName: "Operator" });
+      store.upsertEndpoint({
+        id: "ep-planned",
+        agentId: "agent-1",
+        nodeId: "node-1",
+        harness: "codex",
+        transport: "local_socket",
+        state: "offline",
+      });
+      // Durable collaboration_events row referencing an actor absent from live work.
+      getWritableDb(store).query(
+        `INSERT INTO collaboration_records (
+          id, kind, state, acceptance_state, title, created_by_id, created_at, updated_at
+        ) VALUES ('work-ev', 'work_item', 'done', 'accepted', 'Done', 'operator', 1, 1)`,
+      ).run();
+      getWritableDb(store).query(
+        `INSERT INTO collaboration_events (
+          id, record_id, record_kind, kind, actor_id, created_at
+        ) VALUES ('ev-1', 'work-ev', 'work_item', 'note', 'agent-event-ref', 2)`,
+      ).run();
+
+      expect(store.hasAgentReference("agent-1")).toBe(true);
+      expect(store.hasAgentReference("agent-clean")).toBe(false);
+      expect(store.hasActorReference("agent-event-ref")).toBe(true);
+      expect(store.hasActorReference("agent-clean")).toBe(false);
+
+      // Without planned deletes, agent-1 is referenced by ep-planned.
+      expect(store.referencedAgentIds(["agent-1", "agent-clean"])).toEqual(new Set(["agent-1"]));
+      // When ep-planned is scheduled for deletion earlier in the same sweep, agent-1 clears.
+      expect(store.referencedAgentIds(["agent-1", "agent-clean"], {
+        excludeEndpointRows: new Set(["ep-planned"]),
+      })).toEqual(new Set());
+
+      // Actor lookup vetoes agent-event-ref even with planned agent/endpoint deletes,
+      // while allowing agent-1 to cascade when both its agent row and endpoint are planned.
+      expect(store.referencedActorIds(["agent-1", "agent-event-ref", "agent-clean"])).toEqual(
+        new Set(["agent-1", "agent-event-ref"]),
+      );
+      expect(store.referencedActorIds(["agent-1", "agent-event-ref", "agent-clean"], {
+        excludeAgentRows: new Set(["agent-1"]),
+        excludeEndpointRows: new Set(["ep-planned"]),
+      })).toEqual(new Set(["agent-event-ref"]));
+
+      // An unplanned surviving endpoint still vetoes both agent and actor.
+      store.upsertEndpoint({
+        id: "ep-surviving",
+        agentId: "agent-1",
+        nodeId: "node-1",
+        harness: "codex",
+        transport: "local_socket",
+        state: "offline",
+      });
+      expect(store.referencedAgentIds(["agent-1"], {
+        excludeEndpointRows: new Set(["ep-planned"]),
+      })).toEqual(new Set(["agent-1"]));
+      expect(store.referencedActorIds(["agent-1"], {
+        excludeAgentRows: new Set(["agent-1"]),
+        excludeEndpointRows: new Set(["ep-planned"]),
+      })).toEqual(new Set(["agent-1"]));
+    } finally {
+      store.close();
+    }
+  });
 });
 
 test("retained question history is channel scoped and creation-order paginated", () => {

@@ -2425,36 +2425,80 @@ async function sweepRegistryRetention(): Promise<void> {
   const staleCutoff = staleRegistrationRetentionMs === undefined
     ? undefined
     : Date.now() - staleRegistrationRetentionMs;
+  const hasReference = (kind: "agent" | "actor", id: string): boolean => {
+    try {
+      if (!sharedControlPlaneStore) {
+        return kind === "actor" && spineWorkReferencesActor(spineBridge.kernel.reader, id);
+      }
+      return kind === "agent"
+        ? sharedControlPlaneStore.hasAgentReference(id)
+        : sharedControlPlaneStore.hasActorReference(id);
+    } catch {
+      // An unreadable store must fail closed: keep the record.
+      return true;
+    }
+  };
+
+  // Pre-filter durable SQLite references at plan time so historical rows
+  // outside the bounded in-memory snapshot never queue thousands of doomed
+  // write-time vetoes inside the serialized writer on every sweep.
+  const durableReferencedAgentIds = (
+    candidateIds: ReadonlyArray<string>,
+    { excludeEndpointIds }: { excludeEndpointIds: ReadonlySet<string> },
+  ): ReadonlySet<string> => {
+    if (!sharedControlPlaneStore || candidateIds.length === 0) return new Set();
+    try {
+      return sharedControlPlaneStore.referencedAgentIds(candidateIds, {
+        excludeEndpointRows: excludeEndpointIds,
+      });
+    } catch {
+      return new Set(candidateIds);
+    }
+  };
+
+  const durableReferencedActorIds = (
+    candidateIds: ReadonlyArray<string>,
+    { excludeAgentIds, excludeEndpointIds }: {
+      excludeAgentIds: ReadonlySet<string>;
+      excludeEndpointIds: ReadonlySet<string>;
+    },
+  ): ReadonlySet<string> => {
+    if (candidateIds.length === 0) return new Set();
+    try {
+      if (!sharedControlPlaneStore) {
+        const out = new Set<string>();
+        for (const id of candidateIds) {
+          if (spineWorkReferencesActor(spineBridge.kernel.reader, id)) out.add(id);
+        }
+        return out;
+      }
+      return sharedControlPlaneStore.referencedActorIds(candidateIds, {
+        excludeAgentRows: excludeAgentIds,
+        excludeEndpointRows: excludeEndpointIds,
+      });
+    } catch {
+      return new Set(candidateIds);
+    }
+  };
+
   const plan = registryRetentionPlan(runtime.snapshot(), {
     nodeId,
     cutoff,
     staleCutoff,
     actorCreatedAtById,
+    durableReferencedAgentIds,
+    durableReferencedActorIds,
   });
   const total = plan.endpointIds.length + plan.agentIds.length + plan.actorIds.length;
   if (total === 0) return;
 
-  const referenceCount = (kind: "agent" | "actor", id: string): number => {
-    try {
-      if (!sharedControlPlaneStore) {
-        return Number(kind === "actor" && spineWorkReferencesActor(spineBridge.kernel.reader, id));
-      }
-      return kind === "agent"
-        ? sharedControlPlaneStore.agentReferenceCount(id)
-        : sharedControlPlaneStore.actorReferenceCount(id);
-    } catch {
-      // An unreadable store must fail closed: keep the record.
-      return Number.MAX_SAFE_INTEGER;
-    }
-  };
-
   // Guards run inside the serialized durable writer against fresh canonical
   // state — a revival or reference queued ahead of the delete wins, and the
-  // SQLite reference count stays an additional veto evaluated in the same
+  // SQLite reference check stays an additional veto evaluated in the same
   // write (the projection can lag the journal, so it is a veto, not the sole
   // live-reference authority).
   const evaluator = createRegistryRetentionEvaluator({
-    durableActorReferenced: id => referenceCount("actor", id) > 0,
+    durableActorReferenced: id => hasReference("actor", id),
     nodeId,
     cutoff,
     staleCutoff,
@@ -2472,7 +2516,7 @@ async function sweepRegistryRetention(): Promise<void> {
         eligible: (snapshot) => {
           const verdict = evaluator.agentEligible(snapshot, agentId);
           if (!verdict.ok) return verdict;
-          return referenceCount("agent", agentId) > 0
+          return hasReference("agent", agentId)
             ? { ok: false, reason: "sqlite-reference" }
             : { ok: true };
         },
@@ -2482,6 +2526,7 @@ async function sweepRegistryRetention(): Promise<void> {
         eligible: (snapshot) => evaluator.actorEligible(snapshot, actorId),
       }),
   }, {
+    batchSize: 50,
     onProgress: (completed, totalCount) => {
       console.log(`[openscout-runtime] registry retention ${completed}/${totalCount}`);
     },

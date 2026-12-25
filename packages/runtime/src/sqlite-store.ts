@@ -3375,6 +3375,71 @@ export class SQLiteControlPlaneStore {
     return total;
   }
 
+  /** Fast short-circuiting equivalent of `agentReferenceCount(agentId) > 0`. */
+  hasAgentReference(agentId: string): boolean {
+    const terminal = "('completed','failed','cancelled')";
+    const queries = [
+      "SELECT 1 AS hit FROM agent_endpoints WHERE agent_id = ?1 LIMIT 1",
+      `SELECT 1 AS hit FROM flights WHERE target_agent_id = ?1 AND state NOT IN ${terminal} LIMIT 1`,
+      `SELECT 1 AS hit
+         FROM invocations i
+        WHERE i.target_agent_id = ?1
+          AND COALESCE(i.state, '') NOT IN ${terminal}
+          AND NOT EXISTS (SELECT 1 FROM flights f WHERE f.invocation_id = i.id AND f.state IN ${terminal})
+        LIMIT 1`,
+    ];
+    for (const sql of queries) {
+      if (this.db.query(sql).get(agentId)) return true;
+    }
+    return false;
+  }
+
+  /**
+   * Bulk plan-time check matching `agentReferenceCount(id) > 0` across a
+   * candidate set, so retention sweeps do not queue thousands of deletes that
+   * SQLite is guaranteed to veto at write time.
+   */
+  referencedAgentIds(
+    candidateIds: ReadonlyArray<string>,
+    options: { excludeEndpointRows?: ReadonlySet<string> } = {},
+  ): Set<string> {
+    const referenced = new Set<string>();
+    if (candidateIds.length === 0) return referenced;
+    const terminal = "('completed','failed','cancelled')";
+    const checks = [
+      `SELECT c.value AS id FROM json_each(?1) c WHERE EXISTS (SELECT 1 FROM flights f WHERE f.target_agent_id = c.value AND f.state NOT IN ${terminal})`,
+      `SELECT c.value AS id FROM json_each(?1) c WHERE EXISTS (
+         SELECT 1 FROM invocations i
+          WHERE i.target_agent_id = c.value
+            AND COALESCE(i.state, '') NOT IN ${terminal}
+            AND NOT EXISTS (SELECT 1 FROM flights f WHERE f.invocation_id = i.id AND f.state IN ${terminal})
+       )`,
+    ];
+    if (!options.excludeEndpointRows || options.excludeEndpointRows.size === 0) {
+      checks.unshift(
+        "SELECT c.value AS id FROM json_each(?1) c WHERE EXISTS (SELECT 1 FROM agent_endpoints e WHERE e.agent_id = c.value)",
+      );
+      this.collectReferencedIds(candidateIds, checks, referenced);
+      return referenced;
+    }
+    const remaining = this.collectReferencedIds(candidateIds, checks, referenced);
+    if (remaining.length > 0) {
+      const endpointStmt = this.db.query(
+        `SELECT e.agent_id AS agent_id, e.id AS id
+           FROM json_each(?1) c
+           JOIN agent_endpoints e ON e.agent_id = c.value`,
+      );
+      for (let offset = 0; offset < remaining.length; offset += 500) {
+        const chunk = remaining.slice(offset, offset + 500);
+        const rows = endpointStmt.all(JSON.stringify(chunk)) as Array<{ agent_id: string; id: string }>;
+        for (const row of rows) {
+          if (!options.excludeEndpointRows.has(row.id)) referenced.add(row.agent_id);
+        }
+      }
+    }
+    return referenced;
+  }
+
   /**
    * Authoritative references to an actor id: every ON DELETE RESTRICT foreign
    * key into actors, the collaboration ownership columns (SET NULL — silent
@@ -3401,6 +3466,130 @@ export class SQLiteControlPlaneStore {
       total += row?.n ?? 0;
     }
     return total;
+  }
+
+  /** Fast short-circuiting equivalent of `actorReferenceCount(actorId) > 0`. */
+  hasActorReference(actorId: string): boolean {
+    if (this.workReader && spineWorkReferencesActor(this.workReader, actorId)) return true;
+    const queries = [
+      "SELECT 1 AS hit FROM agents WHERE id = ?1 LIMIT 1",
+      "SELECT 1 AS hit FROM agent_endpoints WHERE agent_id = ?1 LIMIT 1",
+      "SELECT 1 AS hit FROM messages WHERE actor_id = ?1 LIMIT 1",
+      "SELECT 1 AS hit FROM message_reactions WHERE actor_id = ?1 LIMIT 1",
+      "SELECT 1 AS hit FROM invocations WHERE requester_id = ?1 LIMIT 1",
+      "SELECT 1 AS hit FROM invocations WHERE target_agent_id = ?1 LIMIT 1",
+      "SELECT 1 AS hit FROM flights WHERE requester_id = ?1 LIMIT 1",
+      "SELECT 1 AS hit FROM flights WHERE target_agent_id = ?1 LIMIT 1",
+      "SELECT 1 AS hit FROM collaboration_records WHERE created_by_id = ?1 LIMIT 1",
+      "SELECT 1 AS hit FROM collaboration_records WHERE owner_id = ?1 LIMIT 1",
+      "SELECT 1 AS hit FROM collaboration_records WHERE next_move_owner_id = ?1 LIMIT 1",
+      "SELECT 1 AS hit FROM collaboration_events WHERE actor_id = ?1 LIMIT 1",
+    ];
+    for (const sql of queries) {
+      if (this.db.query(sql).get(actorId)) return true;
+    }
+    return false;
+  }
+
+  /**
+   * Bulk plan-time check matching `actorReferenceCount(id) > 0` across a
+   * candidate set, checking cheap/high-hit tables first and narrowing the
+   * remaining ids before each subsequent probe.
+   */
+  referencedActorIds(
+    candidateIds: ReadonlyArray<string>,
+    options: { excludeAgentRows?: ReadonlySet<string>; excludeEndpointRows?: ReadonlySet<string> } = {},
+  ): Set<string> {
+    const referenced = new Set<string>();
+    if (candidateIds.length === 0) return referenced;
+    const checks = [
+      "SELECT c.value AS id FROM json_each(?1) c WHERE EXISTS (SELECT 1 FROM collaboration_events e WHERE e.actor_id = c.value)",
+      "SELECT c.value AS id FROM json_each(?1) c WHERE EXISTS (SELECT 1 FROM messages m WHERE m.actor_id = c.value)",
+      "SELECT c.value AS id FROM json_each(?1) c WHERE EXISTS (SELECT 1 FROM invocations i WHERE i.target_agent_id = c.value)",
+      "SELECT c.value AS id FROM json_each(?1) c WHERE EXISTS (SELECT 1 FROM invocations i WHERE i.requester_id = c.value)",
+      "SELECT c.value AS id FROM json_each(?1) c WHERE EXISTS (SELECT 1 FROM flights f WHERE f.target_agent_id = c.value)",
+      "SELECT c.value AS id FROM json_each(?1) c WHERE EXISTS (SELECT 1 FROM flights f WHERE f.requester_id = c.value)",
+      "SELECT c.value AS id FROM json_each(?1) c WHERE EXISTS (SELECT 1 FROM collaboration_records r WHERE r.created_by_id = c.value)",
+      "SELECT c.value AS id FROM json_each(?1) c WHERE EXISTS (SELECT 1 FROM collaboration_records r WHERE r.owner_id = c.value)",
+      "SELECT c.value AS id FROM json_each(?1) c WHERE EXISTS (SELECT 1 FROM collaboration_records r WHERE r.next_move_owner_id = c.value)",
+      "SELECT c.value AS id FROM json_each(?1) c WHERE EXISTS (SELECT 1 FROM message_reactions mr WHERE mr.actor_id = c.value)",
+    ];
+    // Agents and endpoints scheduled to be deleted earlier in this same sweep
+    // will be gone before actor deletes run; only surviving ones veto at plan time.
+    const survivingAgentCheck = options.excludeAgentRows
+      ? null
+      : "SELECT c.value AS id FROM json_each(?1) c WHERE EXISTS (SELECT 1 FROM agents a WHERE a.id = c.value)";
+    const survivingEndpointCheck = options.excludeEndpointRows
+      ? null
+      : "SELECT c.value AS id FROM json_each(?1) c WHERE EXISTS (SELECT 1 FROM agent_endpoints e WHERE e.agent_id = c.value)";
+    if (survivingAgentCheck) checks.push(survivingAgentCheck);
+    if (survivingEndpointCheck) checks.push(survivingEndpointCheck);
+
+    let remaining = this.collectReferencedIds(candidateIds, checks, referenced);
+    if (options.excludeAgentRows && remaining.length > 0) {
+      const checkAgents = remaining.filter((id) => !options.excludeAgentRows!.has(id));
+      if (checkAgents.length > 0) {
+        this.collectReferencedIds(
+          checkAgents,
+          ["SELECT c.value AS id FROM json_each(?1) c WHERE EXISTS (SELECT 1 FROM agents a WHERE a.id = c.value)"],
+          referenced,
+        );
+        remaining = remaining.filter((id) => !referenced.has(id));
+      }
+    }
+    if (options.excludeEndpointRows && remaining.length > 0) {
+      // Only a surviving endpoint (not in excludeEndpointRows) keeps the actor.
+      const endpointStmt = this.db.query(
+        `SELECT e.agent_id AS agent_id, e.id AS id
+           FROM json_each(?1) c
+           JOIN agent_endpoints e ON e.agent_id = c.value`,
+      );
+      for (let offset = 0; offset < remaining.length; offset += 500) {
+        const chunk = remaining.slice(offset, offset + 500);
+        const rows = endpointStmt.all(JSON.stringify(chunk)) as Array<{ agent_id: string; id: string }>;
+        for (const row of rows) {
+          if (!options.excludeEndpointRows.has(row.id)) referenced.add(row.agent_id);
+        }
+      }
+      remaining = remaining.filter((id) => !referenced.has(id));
+    }
+    if (this.workReader && remaining.length > 0) {
+      for (const id of remaining) {
+        if (spineWorkReferencesActor(this.workReader, id)) referenced.add(id);
+      }
+    }
+    return referenced;
+  }
+
+  private collectReferencedIds(
+    candidateIds: ReadonlyArray<string>,
+    checks: ReadonlyArray<string>,
+    referenced: Set<string>,
+  ): string[] {
+    let remaining = [...candidateIds];
+    for (const sql of checks) {
+      if (remaining.length === 0) break;
+      const stmt = this.db.query(sql);
+      const nextRemaining: string[] = [];
+      for (let offset = 0; offset < remaining.length; offset += 500) {
+        const chunk = remaining.slice(offset, offset + 500);
+        const rows = stmt.all(JSON.stringify(chunk)) as Array<{ id: string }>;
+        if (rows.length === 0) {
+          nextRemaining.push(...chunk);
+          continue;
+        }
+        const matched = new Set<string>();
+        for (const row of rows) {
+          referenced.add(row.id);
+          matched.add(row.id);
+        }
+        for (const id of chunk) {
+          if (!matched.has(id)) nextRemaining.push(id);
+        }
+      }
+      remaining = nextRemaining;
+    }
+    return remaining;
   }
 
   private markRuntimeSessionsForEndpointEnded(

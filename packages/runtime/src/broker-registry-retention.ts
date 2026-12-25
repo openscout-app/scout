@@ -118,6 +118,19 @@ export function registryRetentionPlan(
     actorCreatedAtById?: ReadonlyMap<string, number>;
     /** Later boundary for superseded local registrations; see `registrationCutoff`. */
     staleCutoff?: number;
+    /**
+     * Optional plan-time durable reference filters (e.g. SQLite history rows
+     * outside the bounded in-memory snapshot) so sweeps do not queue thousands
+     * of deletes that the durable writer will immediately veto.
+     */
+    durableReferencedAgentIds?: (
+      candidateIds: ReadonlyArray<string>,
+      context: { excludeEndpointIds: ReadonlySet<string> },
+    ) => ReadonlySet<string>;
+    durableReferencedActorIds?: (
+      candidateIds: ReadonlyArray<string>,
+      context: { excludeAgentIds: ReadonlySet<string>; excludeEndpointIds: ReadonlySet<string> },
+    ) => ReadonlySet<string>;
   },
 ): RegistryRetentionPlan {
   const now = input.now ?? Date.now();
@@ -227,6 +240,23 @@ export function registryRetentionPlan(
     agentCandidateIds.add(agent.id);
   }
 
+  if (input.durableReferencedAgentIds && agentIds.length > 0) {
+    const durableAgents = input.durableReferencedAgentIds(agentIds, {
+      excludeEndpointIds: endpointCandidateIds,
+    });
+    if (durableAgents.size > 0) {
+      let writeIndex = 0;
+      for (const id of agentIds) {
+        if (durableAgents.has(id)) {
+          agentCandidateIds.delete(id);
+        } else {
+          agentIds[writeIndex++] = id;
+        }
+      }
+      agentIds.length = writeIndex;
+    }
+  }
+
   // Referenced actors keep their rows — they are the display names behind
   // history. These are the same identities the RESTRICT foreign keys protect;
   // the store-level reference count re-checks them authoritatively at delete
@@ -289,6 +319,22 @@ export function registryRetentionPlan(
     actorIds.push(actor.id);
   }
 
+  if (input.durableReferencedActorIds && actorIds.length > 0) {
+    const durableActors = input.durableReferencedActorIds(actorIds, {
+      excludeAgentIds: agentCandidateIds,
+      excludeEndpointIds: endpointCandidateIds,
+    });
+    if (durableActors.size > 0) {
+      let writeIndex = 0;
+      for (const id of actorIds) {
+        if (!durableActors.has(id)) {
+          actorIds[writeIndex++] = id;
+        }
+      }
+      actorIds.length = writeIndex;
+    }
+  }
+
   // Sorted for deterministic application order (stable tests, stable logs).
   return {
     endpointIds: [...endpointCandidateIds].sort(),
@@ -348,11 +394,13 @@ export function createRegistryRetentionEvaluator(input: {
   const actorCreatedAt = (snapshot: Readonly<RuntimeRegistrySnapshot>, actorId: string): number =>
     snapshot.actors[actorId]?.createdAt ?? input.actorCreatedAtById?.get(actorId) ?? 0;
 
-  // Recomputed per call — canonical `nodes` can gain a live peer mid-sweep.
+  // Recomputed per call without allocating temporary Object.values() arrays —
+  // canonical `nodes` can gain a live peer mid-sweep.
   const nodeSet = (snapshot: Readonly<RuntimeRegistrySnapshot>) => {
     const livePeerIds = new Set<string>();
-    for (const node of Object.values(snapshot.nodes)) {
-      if (node.id === input.nodeId) continue;
+    for (const id in snapshot.nodes) {
+      const node = snapshot.nodes[id];
+      if (!node || node.id === input.nodeId) continue;
       if (nodeLastSeen(node) > cutoff) livePeerIds.add(node.id);
     }
     return {
@@ -392,8 +440,11 @@ export function createRegistryRetentionEvaluator(input: {
   ): RegistryRetentionVerdict => {
     const agent = snapshot.agents[agentId];
     if (!agent) return { ok: false, reason: "agent-missing" };
-    const endpoints = Object.values(snapshot.endpoints)
-      .filter((endpoint) => endpoint.agentId === agentId);
+    const endpoints: AgentEndpoint[] = [];
+    for (const id in snapshot.endpoints) {
+      const endpoint = snapshot.endpoints[id];
+      if (endpoint && endpoint.agentId === agentId) endpoints.push(endpoint);
+    }
     if (endpoints.some((endpoint) => LIVE_ENDPOINT_STATES.has(endpoint.state))) {
       return { ok: false, reason: "live-endpoint" };
     }
@@ -402,21 +453,33 @@ export function createRegistryRetentionEvaluator(input: {
       if (!verdict.ok) return { ok: false, reason: `endpoint-${endpoint.id}:${verdict.reason}` };
     }
 
-    const terminalFlightByInvocationId = new Map<string, boolean>();
-    for (const flight of Object.values(snapshot.flights)) {
+    let agentInvocationIds: Set<string> | null = null;
+    for (const id in snapshot.invocations) {
+      const invocation = snapshot.invocations[id];
+      if (invocation && invocation.targetAgentId === agentId) {
+        (agentInvocationIds ??= new Set()).add(invocation.id);
+      }
+    }
+    const terminalFlightByInvocationId = agentInvocationIds ? new Map<string, boolean>() : null;
+    for (const id in snapshot.flights) {
+      const flight = snapshot.flights[id];
+      if (!flight) continue;
       if (flight.targetAgentId === agentId && !isTerminalFlightState(flight.state)) {
         return { ok: false, reason: "active-flight" };
       }
-      terminalFlightByInvocationId.set(
-        flight.invocationId,
-        isTerminalFlightState(flight.state)
-          && (terminalFlightByInvocationId.get(flight.invocationId) ?? true),
-      );
+      if (terminalFlightByInvocationId && agentInvocationIds!.has(flight.invocationId)) {
+        terminalFlightByInvocationId.set(
+          flight.invocationId,
+          isTerminalFlightState(flight.state)
+            && (terminalFlightByInvocationId.get(flight.invocationId) ?? true),
+        );
+      }
     }
-    for (const invocation of Object.values(snapshot.invocations)) {
-      if (invocation.targetAgentId !== agentId) continue;
-      if (terminalFlightByInvocationId.get(invocation.id) !== true) {
-        return { ok: false, reason: "open-invocation" };
+    if (agentInvocationIds) {
+      for (const invocationId of agentInvocationIds) {
+        if (terminalFlightByInvocationId!.get(invocationId) !== true) {
+          return { ok: false, reason: "open-invocation" };
+        }
       }
     }
 
@@ -457,36 +520,42 @@ export function createRegistryRetentionEvaluator(input: {
     // candidate — cardless actors carry endpoints with no agents row, so
     // nothing else catches them. Deleting would leave a live endpoint
     // dangling over a missing actor identity.
-    for (const endpoint of Object.values(snapshot.endpoints)) {
-      if (endpoint.agentId === actorId) {
+    for (const id in snapshot.endpoints) {
+      const endpoint = snapshot.endpoints[id];
+      if (endpoint && endpoint.agentId === actorId) {
         return { ok: false, reason: `endpoint-survives:${endpoint.id}` };
       }
     }
 
-    for (const message of Object.values(snapshot.messages)) {
-      if (message.actorId === actorId) return { ok: false, reason: "message-reference" };
+    for (const id in snapshot.messages) {
+      const message = snapshot.messages[id];
+      if (message && message.actorId === actorId) return { ok: false, reason: "message-reference" };
     }
-    for (const invocation of Object.values(snapshot.invocations)) {
-      if (invocation.requesterId === actorId || invocation.targetAgentId === actorId) {
+    for (const id in snapshot.invocations) {
+      const invocation = snapshot.invocations[id];
+      if (invocation && (invocation.requesterId === actorId || invocation.targetAgentId === actorId)) {
         return { ok: false, reason: "invocation-reference" };
       }
     }
-    for (const flight of Object.values(snapshot.flights)) {
-      if (flight.requesterId === actorId || flight.targetAgentId === actorId) {
+    for (const id in snapshot.flights) {
+      const flight = snapshot.flights[id];
+      if (flight && (flight.requesterId === actorId || flight.targetAgentId === actorId)) {
         return { ok: false, reason: "flight-reference" };
       }
     }
-    for (const record of Object.values(snapshot.collaborationRecords)) {
-      if (record.createdById === actorId
+    for (const id in snapshot.collaborationRecords) {
+      const record = snapshot.collaborationRecords[id];
+      if (record && (record.createdById === actorId
         || record.ownerId === actorId
         || record.nextMoveOwnerId === actorId
         || (record.kind === "work_item" && record.state !== "done" && record.state !== "cancelled"
-          && (record.requestedById === actorId || (record.waitingOn?.kind === "actor" && record.waitingOn.targetId === actorId)))) {
+          && (record.requestedById === actorId || (record.waitingOn?.kind === "actor" && record.waitingOn.targetId === actorId))))) {
         return { ok: false, reason: "collaboration-reference" };
       }
     }
-    for (const agent of Object.values(snapshot.agents)) {
-      if (agent.ownerId === actorId) return { ok: false, reason: "agent-owner" };
+    for (const id in snapshot.agents) {
+      const agent = snapshot.agents[id];
+      if (agent && agent.ownerId === actorId) return { ok: false, reason: "agent-owner" };
     }
 
     // Age gate, same as the planner: with no surviving agent row the actor's
@@ -522,7 +591,7 @@ export async function applyRegistryRetentionPlan(
     now?: () => number;
   } = {},
 ): Promise<RegistryRetentionApplyResult> {
-  let batchSize = Math.max(1, options.batchSize ?? 500);
+  let batchSize = Math.max(1, options.batchSize ?? 50);
   const yieldTurn = options.yieldTurn
     ?? ((delayMs = 0) => delayMs > 0
       ? new Promise<void>((resolve) => setTimeout(resolve, delayMs))

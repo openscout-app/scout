@@ -30,7 +30,15 @@ type SharedStoreSurface = Pick<
   | "actorCreatedAtById"
   | "memberConversationIds"
   | "close"
-> & Partial<Pick<SQLiteControlPlaneStore, "reclaimFreelist" | "storageStats">>;
+> & Partial<Pick<
+  SQLiteControlPlaneStore,
+  | "reclaimFreelist"
+  | "storageStats"
+  | "hasAgentReference"
+  | "hasActorReference"
+  | "referencedAgentIds"
+  | "referencedActorIds"
+>>;
 
 /**
  * Owns the broker's one lazily-opened control-plane store.
@@ -136,6 +144,42 @@ export class LazyControlPlaneStore<TStore extends SharedStoreSurface = SQLiteCon
 
   actorReferenceCount(...args: Parameters<SQLiteControlPlaneStore["actorReferenceCount"]>): ReturnType<SQLiteControlPlaneStore["actorReferenceCount"]> {
     return this.get().actorReferenceCount(...args);
+  }
+
+  hasAgentReference(agentId: string): boolean {
+    const store = this.get();
+    return store.hasAgentReference ? store.hasAgentReference(agentId) : store.agentReferenceCount(agentId) > 0;
+  }
+
+  hasActorReference(actorId: string): boolean {
+    const store = this.get();
+    return store.hasActorReference ? store.hasActorReference(actorId) : store.actorReferenceCount(actorId) > 0;
+  }
+
+  referencedAgentIds(
+    candidateIds: ReadonlyArray<string>,
+    options?: { excludeEndpointRows?: ReadonlySet<string> },
+  ): Set<string> {
+    const store = this.get();
+    if (store.referencedAgentIds) return store.referencedAgentIds(candidateIds, options);
+    const out = new Set<string>();
+    for (const id of candidateIds) {
+      if (store.agentReferenceCount(id) > 0) out.add(id);
+    }
+    return out;
+  }
+
+  referencedActorIds(
+    candidateIds: ReadonlyArray<string>,
+    options?: { excludeAgentRows?: ReadonlySet<string>; excludeEndpointRows?: ReadonlySet<string> },
+  ): Set<string> {
+    const store = this.get();
+    if (store.referencedActorIds) return store.referencedActorIds(candidateIds, options);
+    const out = new Set<string>();
+    for (const id of candidateIds) {
+      if (store.actorReferenceCount(id) > 0) out.add(id);
+    }
+    return out;
   }
 
   actorCreatedAtById(...args: Parameters<SQLiteControlPlaneStore["actorCreatedAtById"]>): ReturnType<SQLiteControlPlaneStore["actorCreatedAtById"]> {
