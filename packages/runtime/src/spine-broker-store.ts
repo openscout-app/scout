@@ -22,7 +22,6 @@ import {
 import type { ScoutBrokerMessageQuery } from "./broker-api.js";
 import { isBrokerRequesterWaitTimeoutStatusMessage } from "./broker-core-message-read-model.js";
 import type { BrokerInvocationDispatchJob } from "./broker-dispatch-job.js";
-import { invocationWorkId, newestWorkFlight } from "./broker-failed-work.js";
 import { matchesPendingInvocationResultReply, pendingInvocationResultReply } from "./broker-invocation-result-delivery-service.js";
 import { matchesPendingTerminalReport, pendingTerminalReport } from "./broker-terminal-report-delivery-service.js";
 import {
@@ -59,6 +58,35 @@ const MAX_HYDRATED_RECENT_INVOCATIONS = 200;
 const COLLABORATION_HYDRATION_PAGE_SIZE = 500;
 const RECOVERY_PAGE_SIZE = 500;
 const MAX_HYDRATED_RECENT_COLLABORATION_RECORDS = 500;
+
+/** More flights than one work item's newest ask (and its same-instant siblings) ever has. */
+export const NEWEST_WORK_FLIGHTS_LIMIT = 256;
+/**
+ * The flights of the asks linked to one work item that were created last,
+ * among asks that have a flight. Both reads seek `idx_invocation_work`; each
+ * flight lookup seeks `idx_flight_invocation_gen`.
+ */
+export const NEWEST_WORK_FLIGHTS_SQL = `SELECT f.data_json
+FROM invocation AS i JOIN flight AS f ON f.invocation_id = i.id
+WHERE i.work_id = ?1 AND i.created_at = (
+  SELECT o.created_at FROM invocation AS o
+  WHERE o.work_id = ?1 AND EXISTS (SELECT 1 FROM flight AS g WHERE g.invocation_id = o.id)
+  ORDER BY o.created_at DESC, o.id DESC LIMIT 1
+)
+LIMIT ?2`;
+
+/** More deliveries than one ask fans out to. */
+export const DELIVERIES_FOR_INVOCATION_LIMIT = 1_000;
+/** One ask's deliveries through `idx_delivery_invocation`. */
+export const DELIVERIES_FOR_INVOCATION_SQL =
+  "SELECT id, status, updated_at, data_json FROM delivery WHERE invocation_id = ?1 LIMIT ?2";
+type DeliverySearchRow = { id: string; status: string; updated_at: number; data_json: string };
+
+/**
+ * Where `findDelivery()` looks: one ask's deliveries, or one target's active
+ * deliveries. There is no whole-collection search.
+ */
+export type SpineDeliverySearch = { invocationId: string } | { targetId: string; activeOnly: true };
 
 export type SpineBrokerDurableCounts = {
   conversations: number;
@@ -242,26 +270,24 @@ export class SpineBrokerStore {
     return this.options.aux;
   }
 
+  /** Every indexed page up to `maxItems`, read in one Spine read transaction. */
   private listCollectionPages(
     collection: SpineCollection,
     filter: Record<string, unknown> = {},
     maxItems = Number.POSITIVE_INFINITY,
   ): SpineRecordObject[] {
-    const out: SpineRecordObject[] = [];
+    return this.options.kernel.reader.listAllInternal(collection, filter, maxItems);
+  }
+
+  /** The same pages, read one at a time as the caller advances, so a search stops at its match. */
+  private *collectionPages(collection: SpineCollection, filter: Record<string, unknown> = {}): Generator<SpineRecordObject> {
     let before: string | undefined;
-    while (out.length < maxItems) {
-      const remaining = maxItems - out.length;
-      const limit = Number.isFinite(remaining) ? Math.min(SPINE_MAX_LIMIT, remaining) : SPINE_MAX_LIMIT;
-      const page = this.options.kernel.reader.listInternal(collection, filter, {
-        limit,
-        before,
-      });
-      if (page.items.length === 0) break;
-      out.push(...page.items);
-      if (!page.hasMore || !page.nextCursor) break;
+    for (;;) {
+      const page = this.options.kernel.reader.listInternal(collection, filter, { limit: SPINE_MAX_LIMIT, before });
+      yield* page.items;
+      if (!page.hasMore || !page.nextCursor) return;
       before = page.nextCursor;
     }
-    return out;
   }
 
   /**
@@ -295,14 +321,12 @@ export class SpineBrokerStore {
 
     for (const row of this.listCollectionPages("conversation", {}, MAX_HYDRATED_CONVERSATIONS)) {
       const conv = spineRecordToConversation(row);
-      if (conv.id) {
-        snapshot.conversations[conv.id] = conv;
-        for (const memberRow of this.listCollectionPages("member", { conversationId: conv.id })) {
-          const cursor = spineRecordToReadCursor(memberRow);
-          if (cursor) {
-            snapshot.readCursors[`${cursor.conversationId}\u0000${cursor.actorId}`] = cursor;
-          }
-        }
+      if (conv.id) snapshot.conversations[conv.id] = conv;
+    }
+    for (const memberRow of this.options.kernel.reader.listMembersInternal(Object.keys(snapshot.conversations))) {
+      const cursor = spineRecordToReadCursor(memberRow);
+      if (cursor) {
+        snapshot.readCursors[`${cursor.conversationId}\u0000${cursor.actorId}`] = cursor;
       }
     }
 
@@ -339,9 +363,12 @@ export class SpineBrokerStore {
       snapshot.flights[current.id] = current;
     }
 
+    const hydratedInvocations = this.options.kernel.reader.getManyInternal("invocation", hydratedInvocationIds);
     for (const invId of hydratedInvocationIds) {
-      const inv = this.getInvocation(invId);
-      if (inv) snapshot.invocations[inv.id] = inv;
+      const row = hydratedInvocations.get(invId);
+      if (!row) continue;
+      const inv = spineRecordToInvocation(row);
+      snapshot.invocations[inv.id] = inv;
     }
     for (const row of this.listCollectionPages("invocation", {}, MAX_HYDRATED_RECENT_INVOCATIONS)) {
       const inv = spineRecordToInvocation(row);
@@ -651,20 +678,24 @@ export class SpineBrokerStore {
     return { invocation, flight, deliveries };
   }
 
+  /**
+   * The newest flight of the newest ask linked to `workId`, with the order of
+   * `newestWorkFlight()`: ask creation, then flight start, then flight id. One
+   * statement through `idx_invocation_work`, whose `work_id` column reads the
+   * same links as `invocationWorkId()`, so a Continue successor linked only in
+   * its metadata is found, and no other ask is parsed.
+   */
   newestFlightForWork(workId: string): FlightRecord | undefined {
-    const recentFlights = this.listCollectionPages("flight", {}, 500).map(spineRecordToFlight);
-    const invocations: InvocationRequest[] = [];
-    const seen = new Set<string>();
-    for (const flight of recentFlights) {
-      if (seen.has(flight.invocationId)) continue;
-      seen.add(flight.invocationId);
-      const inv = this.getInvocation(flight.invocationId);
-      // A Continue successor carries its work item only in metadata.
-      if (inv && invocationWorkId(inv) === workId) {
-        invocations.push(inv);
-      }
+    const rows = this.options.kernel.reader.readInternal(db => db.query<{ data_json: string }>(NEWEST_WORK_FLIGHTS_SQL)
+      .all(workId, NEWEST_WORK_FLIGHTS_LIMIT));
+    let newest: FlightRecord | undefined;
+    for (const row of rows) {
+      // Every row shares the newest ask creation time; break ties as newestWorkFlight() does.
+      const flight = spineRecordToFlight(JSON.parse(row.data_json) as SpineRecordObject);
+      if (!newest || (flight.startedAt ?? 0) > (newest.startedAt ?? 0)
+        || ((flight.startedAt ?? 0) === (newest.startedAt ?? 0) && flight.id > newest.id)) newest = flight;
     }
-    return newestWorkFlight(workId, invocations, recentFlights);
+    return newest;
   }
 
   getDelivery(deliveryId: string): DeliveryIntent | undefined {
@@ -672,16 +703,32 @@ export class SpineBrokerStore {
     return res.record ? spineRecordToDelivery(res.record) : undefined;
   }
 
-  findDelivery(predicate: (delivery: DeliveryIntent) => boolean): DeliveryIntent | undefined {
+  /**
+   * The first delivery `predicate` accepts, read through the index the caller
+   * names instead of the whole collection. Active deliveries come first, in
+   * `PENDING_DELIVERY_STATUSES` order, each newest first; with `invocationId`,
+   * the rest of that ask's deliveries follow, newest first.
+   */
+  findDelivery(predicate: (delivery: DeliveryIntent) => boolean, scope: SpineDeliverySearch): DeliveryIntent | undefined {
+    if ("invocationId" in scope) {
+      const rows = this.options.kernel.reader.readInternal(db => db.query<DeliverySearchRow>(DELIVERIES_FOR_INVOCATION_SQL)
+        .all(scope.invocationId, DELIVERIES_FOR_INVOCATION_LIMIT));
+      const rank = (status: string) => {
+        const index = (PENDING_DELIVERY_STATUSES as readonly string[]).indexOf(status);
+        return index < 0 ? PENDING_DELIVERY_STATUSES.length : index;
+      };
+      rows.sort((a, b) => rank(a.status) - rank(b.status) || b.updated_at - a.updated_at || (a.id < b.id ? 1 : a.id > b.id ? -1 : 0));
+      for (const row of rows) {
+        const delivery = spineRecordToDelivery(JSON.parse(row.data_json) as SpineRecordObject);
+        if (predicate(delivery)) return delivery;
+      }
+      return undefined;
+    }
     for (const status of PENDING_DELIVERY_STATUSES) {
-      for (const row of this.listCollectionPages("delivery", { status })) {
+      for (const row of this.collectionPages("delivery", { targetId: scope.targetId, status })) {
         const delivery = spineRecordToDelivery(row);
         if (predicate(delivery)) return delivery;
       }
-    }
-    for (const row of this.listCollectionPages("delivery", {})) {
-      const delivery = spineRecordToDelivery(row);
-      if (predicate(delivery)) return delivery;
     }
     return undefined;
   }

@@ -29,7 +29,7 @@ import { MAX_SSE_FRAME_BYTES } from "./broker-control-stream-service.js";
 
 export interface PeerDeliveryJournalStore {
   getDelivery(deliveryId: string): DeliveryIntent | undefined;
-  findDelivery(predicate: (delivery: DeliveryIntent) => boolean): DeliveryIntent | undefined;
+  findDelivery(predicate: (delivery: DeliveryIntent) => boolean, scope: SpineDeliverySearch): DeliveryIntent | undefined;
   listDeliveryAttempts(deliveryId: string): DeliveryAttempt[];
   listPendingPeerMirrorDeliveries(options?: { limit?: number }): DeliveryIntent[];
   listPendingPeerForwardDeliveries(options?: { limit?: number }): DeliveryIntent[];
@@ -44,6 +44,7 @@ import {
 } from "./mesh-forwarding.js";
 import { meshPeerFetch, type MeshPeerFetch } from "./mesh-peer-client.js";
 import type { RuntimeRegistrySnapshot } from "./registry.js";
+import type { SpineDeliverySearch } from "./spine-broker-store.js";
 
 /* ── Configuration ── */
 
@@ -539,7 +540,7 @@ export function createPeerDeliveryWorker(
   function existingPeerDelivery(invocationId: string, peerId: string): DeliveryIntent | undefined {
     const id = `dlv-peer-${createHash("sha256").update(JSON.stringify([invocationId, peerId])).digest("hex")}`;
     return deps.journal.getDelivery(id) ?? deps.journal.findDelivery(delivery => delivery.transport === "peer_broker"
-      && delivery.invocationId === invocationId && delivery.targetNodeId === peerId);
+      && delivery.invocationId === invocationId && delivery.targetNodeId === peerId, { invocationId });
   }
 
   async function enqueueOnce(id: string, invocation: InvocationRequest, peer: NodeDefinition): Promise<DeliveryIntent> {

@@ -51,6 +51,14 @@ export function spinePointByIdSql(collection: Exclude<SpineCollection, "member" 
   return `SELECT ${collection === "work" ? "rev, " : ""}data_json FROM ${collection} WHERE id = ?1`;
 }
 
+/** Primary-key reads of a JSON array of ids, one statement for the whole batch. */
+export function spineManyByIdSql(collection: Exclude<SpineCollection, "member" | "conversation" | "message" | "work">): string {
+  return `SELECT id, data_json FROM ${collection} WHERE id IN (SELECT value FROM json_each(?1))`;
+}
+
+export const SPINE_MEMBERS_OF_CONVERSATIONS_SQL =
+  "SELECT data_json FROM member WHERE conversation_id IN (SELECT value FROM json_each(?1))";
+
 export function encodeSpineCursorForAudit(tuple: readonly (string | number)[]): string {
   return encodeCursor([...tuple]);
 }
@@ -798,6 +806,60 @@ export class SpineReaderPool {
       const nextCursor = hasMore && lastRow ? encodeCursor(built.cursorTuple(lastRow)) : null;
       return { head, collection, items, nextCursor, hasMore, bytes: 0 };
     });
+  }
+
+  /**
+   * @internal Every page of `listInternal()`, up to `maxItems`, read in one
+   * transaction: the same SQL and order, without a head read and a separate
+   * transaction for each page. Startup hydration reads one consistent snapshot.
+   */
+  listAllInternal(
+    collection: SpineCollection,
+    filter: Record<string, unknown> = {},
+    maxItems = Number.POSITIVE_INFINITY,
+  ): SpineRecordObject[] {
+    return this.withReadTx((db) => {
+      const out: SpineRecordObject[] = [];
+      let before: string | undefined;
+      while (out.length < maxItems) {
+        const remaining = maxItems - out.length;
+        const limit = Number.isFinite(remaining) ? Math.min(SPINE_MAX_LIMIT, remaining) : SPINE_MAX_LIMIT;
+        const built = buildIndexedListQuery(collection, filter, before, limit + 1);
+        const rows = db.query<Record<string, unknown>>(built.sql).all(...built.params);
+        const page = rows.length > limit ? rows.slice(0, limit) : rows;
+        for (const row of page) out.push(projectEdges(db, collection, built.hydrateRow(row)));
+        if (rows.length <= limit || page.length === 0) break;
+        before = encodeCursor(built.cursorTuple(page[page.length - 1]!));
+      }
+      return out;
+    });
+  }
+
+  /**
+   * @internal Primary-key reads of many records in one statement and one
+   * transaction. Missing ids are absent from the result.
+   */
+  getManyInternal(
+    collection: Exclude<SpineCollection, "member" | "conversation" | "message" | "work">,
+    ids: Iterable<string>,
+  ): Map<string, SpineRecordObject> {
+    const unique = [...new Set(ids)].filter(Boolean);
+    const out = new Map<string, SpineRecordObject>();
+    if (unique.length === 0) return out;
+    return this.withReadTx((db) => {
+      for (const row of db.query<{ id: string; data_json: string }>(spineManyByIdSql(collection)).all(JSON.stringify(unique))) {
+        out.set(row.id, parseDataJson(row));
+      }
+      return out;
+    });
+  }
+
+  /** @internal Every member row of the given conversations, through the member primary key, in one statement. */
+  listMembersInternal(conversationIds: Iterable<string>): SpineRecordObject[] {
+    const unique = [...new Set(conversationIds)].filter(Boolean);
+    if (unique.length === 0) return [];
+    return this.withReadTx(db => db.query<{ data_json: string }>(SPINE_MEMBERS_OF_CONVERSATIONS_SQL)
+      .all(JSON.stringify(unique)).map(parseDataJson));
   }
 
   /** Use the persisted update time, including writes that omitted it in the payload. */
