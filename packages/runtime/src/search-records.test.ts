@@ -1,10 +1,12 @@
-import { afterEach, beforeEach, expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
+import { Database } from "bun:sqlite";
 import { mkdirSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { resolveScoutRecordStorePath, searchScoutRecords } from "./search-records.js";
 import { SPINE_SCHEMA_DDL } from "./spine/schema.js";
+import { assertPlan } from "./sql-gate.js";
 import { openRuntimeSqliteDatabase, type ControlPlaneSqliteDatabase } from "./sqlite-adapter.js";
 
 const ENV_KEYS = ["OPENSCOUT_SUPPORT_DIRECTORY", "OPENSCOUT_CONTROL_HOME"] as const;
@@ -147,6 +149,34 @@ test("returns the newest records first and stops at the limit", () => {
 
   expect(searchScoutRecords("pear", { sinceMs: 2_900 }).hits.map((hit) => hit.id)).toEqual(["msg-30", "inv-new", "msg-29"]);
   expect(searchScoutRecords("pear", { kinds: ["ask"] }).hits.map((hit) => hit.id)).toEqual(["inv-new"]);
+});
+
+test("keeps paging past records that only match in structure, across equal times", () => {
+  // Every record holds the key "metadata"; only the oldest ones say it.
+  withStore((db) => {
+    for (let index = 1; index <= 180; index += 1) {
+      addMessage(db, { id: `msg-${String(index).padStart(3, "0")}`, seq: index, body: index <= 2 ? "about metadata" : "nothing", at: 100 });
+      addInvocation(db, `inv-${String(index).padStart(3, "0")}`, index === 1 ? "metadata" : "metadat", 50);
+    }
+  });
+  const queries = spyOn(Database.prototype, "query");
+  try {
+    expect(searchScoutRecords("metadata").hits.map((hit) => hit.id)).toEqual(["msg-002", "msg-001", "inv-001"]);
+
+    // Asks and shows page on an index. Messages, flights and decisions have
+    // none in this order yet, so their pages still sort.
+    const pages = [...new Set(queries.mock.calls.map(([sql]) => sql))].filter((sql) => / FROM (?:invocation|show) /.test(sql));
+    expect(pages.length).toBeGreaterThan(1);
+    const db = new Database(":memory:");
+    db.exec(SPINE_SCHEMA_DDL);
+    for (const sql of pages) {
+      expect(sql).not.toContain("OFFSET");
+      assertPlan(db, sql, { allow: sql.includes("(created_at, id) <") ? [] : ["walk"] });
+    }
+    db.close();
+  } finally {
+    queries.mockRestore();
+  }
 });
 
 test("cuts a long record down to a snippet around the match", () => {

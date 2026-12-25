@@ -16,6 +16,7 @@ import {
   type ScopeTaxonomy,
 } from "@openscout/protocol";
 
+import { ftsRowidForChunk as ftsRowidForId } from "../knowledge/chunk-fts-rowid.js";
 import { resolveOpenScoutHomeForEnv } from "../support-paths.js";
 
 /**
@@ -399,8 +400,6 @@ CREATE TABLE IF NOT EXISTS memory_entries (
   superseded_by TEXT,
   forgotten_at INTEGER
 );
-CREATE INDEX IF NOT EXISTS memory_entries_scope_idx ON memory_entries (scope, pinned DESC, updated_at DESC);
-CREATE INDEX IF NOT EXISTS memory_entries_workspace_idx ON memory_entries (workspace_id, pinned DESC, updated_at DESC);
 CREATE UNIQUE INDEX IF NOT EXISTS memory_entries_idempotency_idx
   ON memory_entries (workspace_id, idempotency_key) WHERE idempotency_key IS NOT NULL;
 CREATE VIRTUAL TABLE IF NOT EXISTS memory_entries_fts USING fts5(
@@ -412,6 +411,24 @@ CREATE VIRTUAL TABLE IF NOT EXISTS memory_entries_fts USING fts5(
   tokenize = 'porter unicode61'
 );
 `;
+
+/** Radar rank. The query and its index must spell this the same way. */
+const RADAR_TRUST_RANK = "CASE trust WHEN 'explicit' THEN 0 WHEN 'receipt' THEN 1 ELSE 2 END";
+
+/**
+ * Every list ends its order on id, so each index does too. These are added on
+ * open and not through SCHEMA_VERSION: an older Scout refuses a newer version,
+ * and an index changes nothing it reads.
+ */
+const PAGE_INDEXES = {
+  memory_entries_scope_order_idx: "memory_entries (scope, pinned DESC, updated_at DESC, id DESC)",
+  memory_entries_workspace_order_idx: "memory_entries (workspace_id, pinned DESC, updated_at DESC, id DESC)",
+  memory_entries_radar_idx: `memory_entries (scope, (${RADAR_TRUST_RANK}), updated_at DESC, id)
+    WHERE forgotten_at IS NULL AND superseded_by IS NULL`,
+} as const;
+
+/** Prefixes of the indexes above. */
+const SUPERSEDED_INDEXES = ["memory_entries_scope_idx", "memory_entries_workspace_idx"] as const;
 
 const META_SCHEMA = "CREATE TABLE IF NOT EXISTS memory_cache_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)";
 
@@ -774,6 +791,7 @@ export class MemoryStore {
     }
     try {
       this.migrate();
+      this.ensurePageIndexes();
       if (this.dir !== null) this.reconcileWithFiles(!options.ephemeralIndex && options.autoMigrateLegacy !== false);
     } catch (error) {
       this.db.close();
@@ -1031,9 +1049,6 @@ export class MemoryStore {
           this.db.exec("ALTER TABLE memory_entries ADD COLUMN file TEXT");
         }
         this.db.exec(
-          "CREATE INDEX IF NOT EXISTS memory_entries_workspace_idx ON memory_entries (workspace_id, pinned DESC, updated_at DESC)",
-        );
-        this.db.exec(
           "CREATE UNIQUE INDEX IF NOT EXISTS memory_entries_idempotency_idx ON memory_entries (workspace_id, idempotency_key) WHERE idempotency_key IS NOT NULL",
         );
       }
@@ -1041,18 +1056,44 @@ export class MemoryStore {
     });
   }
 
+  private ensurePageIndexes(): void {
+    const current = (): boolean => {
+      const names = new Set((this.db
+        .query("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'memory_entries'")
+        .all() as { name: string }[]).map((row) => row.name));
+      return Object.keys(PAGE_INDEXES).every((name) => names.has(name)) && !SUPERSEDED_INDEXES.some((name) => names.has(name));
+    };
+    if (current()) return;
+    this.write(() => {
+      for (const [name, on] of Object.entries(PAGE_INDEXES)) this.db.exec(`CREATE INDEX IF NOT EXISTS ${name} ON ${on}`);
+      for (const name of SUPERSEDED_INDEXES) this.db.exec(`DROP INDEX IF EXISTS ${name}`);
+    });
+  }
+
   private row(id: string): EntryRow | null {
     return this.db.query("SELECT * FROM memory_entries WHERE id = ?").get(id) as EntryRow | null;
   }
 
+  /**
+   * Only for an entry that insert() just added. Its id was free, so there is
+   * no older search row to delete: entry_id is UNINDEXED, and a delete by it
+   * reads the whole search index, once per file on a rebuild.
+   */
   private indexFts(entry: MemoryEntry): void {
-    this.db.query("DELETE FROM memory_entries_fts WHERE entry_id = ?").run(entry.id);
     // A forgotten entry keeps its row and its file but leaves the search index.
     if (entry.forgottenAt !== null) return;
     const searchableTags = [...entry.tags, ...entry.facets].join(" ");
     this.db
-      .query("INSERT INTO memory_entries_fts (entry_id, title, body, tags, scope) VALUES (?, ?, ?, ?, ?)")
-      .run(entry.id, entry.title, entry.body, searchableTags, entry.scope);
+      .query("INSERT INTO memory_entries_fts (rowid, entry_id, title, body, tags, scope) VALUES (?, ?, ?, ?, ?, ?)")
+      .run(ftsRowidForId(entry.id), entry.id, entry.title, entry.body, searchableTags, entry.scope);
+  }
+
+  private unindexFts(id: string): void {
+    const rowid = ftsRowidForId(id);
+    const keyed = this.db.query("SELECT 1 FROM memory_entries_fts WHERE rowid = ? AND entry_id = ?").get(rowid, id) !== null;
+    if (keyed) this.db.query("DELETE FROM memory_entries_fts WHERE rowid = ?").run(rowid);
+    // An older Scout let SQLite pick the rowid. A rebuild replaces those rows.
+    else this.db.query("DELETE FROM memory_entries_fts WHERE entry_id = ?").run(id);
   }
 
   private insert(entry: MemoryEntry, idempotencyKey: string | null, file: string | null): void {
@@ -1180,8 +1221,7 @@ export class MemoryStore {
       params.push(pointer);
     }
     const rows = this.db.query(`SELECT e.* FROM memory_entries e WHERE ${where.join(" AND ")}
-      ORDER BY CASE e.trust WHEN 'explicit' THEN 0 WHEN 'receipt' THEN 1 ELSE 2 END,
-               e.updated_at DESC, e.id ASC`).iterate(...params);
+      ORDER BY ${RADAR_TRUST_RANK}, e.updated_at DESC, e.id ASC`).iterate(...params);
     for (const row of rows) {
       // A same-size edit within one mtime tick can leave the index digest
       // unchanged. For phase 2 re-read just the scoped file and recheck it.
@@ -1222,14 +1262,15 @@ export class MemoryStore {
     const limit = clampLimit(options.limit, 500);
     const matched: MemoryEntry[] = [];
     const pageSize = 500;
-    let offset = 0;
+    let after: EntryRow | undefined;
     while (matched.length < limit) {
+      const page = after ? [...where, "(e.pinned, e.updated_at, e.id) < (?, ?, ?)"] : where;
       const rows = this.db
         .query(
-          `SELECT e.* FROM memory_entries e WHERE ${where.join(" AND ")}
-           ORDER BY e.pinned DESC, e.updated_at DESC, e.id DESC LIMIT ? OFFSET ?`,
+          `SELECT e.* FROM memory_entries e WHERE ${page.join(" AND ")}
+           ORDER BY e.pinned DESC, e.updated_at DESC, e.id DESC LIMIT ?`,
         )
-        .all(...params, pageSize, offset) as EntryRow[];
+        .all(...params, ...(after ? [after.pinned, after.updated_at, after.id] : []), pageSize) as EntryRow[];
       if (rows.length === 0) break;
       for (const row of rows) {
         const entry = rowToEntry(row);
@@ -1240,7 +1281,7 @@ export class MemoryStore {
         }
       }
       if (rows.length < pageSize) break;
-      offset += pageSize;
+      after = rows[rows.length - 1];
     }
     return matched;
   }
@@ -1330,7 +1371,7 @@ export class MemoryStore {
       const forgotten: MemoryEntry = { ...entry, forgottenAt: now, updatedAt: now };
       const file = this.writeEntryFile(forgotten, row.idempotency_key ?? null, row.file ?? null);
       this.db.query("UPDATE memory_entries SET forgotten_at = ?, updated_at = ?, file = ? WHERE id = ?").run(now, now, file, id);
-      this.db.query("DELETE FROM memory_entries_fts WHERE entry_id = ?").run(id);
+      this.unindexFts(id);
       return forgotten;
     });
   }

@@ -855,9 +855,7 @@ export const collaborationEventsTable = sqliteTable("collaboration_events", {
   summary: text("summary"),
   metadataJson: text("metadata_json"),
   createdAt: integer("created_at").notNull(),
-}, (table) => [
-  index("idx_collaboration_events_record_created_at").on(table.recordId, table.createdAt),
-]);
+});
 
 // -- events ------------------------------------------------------------------
 export const eventsTable = sqliteTable("events", {

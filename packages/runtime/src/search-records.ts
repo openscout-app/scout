@@ -49,6 +49,7 @@ export type ScoutRecordSearchResult = {
 
 export const SCOUT_RECORD_SEARCH_MAX_LIMIT = 200;
 const SNIPPET_LENGTH = 200;
+const MAX_PAGE_ROWS = 2_000;
 
 type TableSpec = {
   table: string;
@@ -246,14 +247,18 @@ function searchTable(
     params.push(sinceMs);
   }
   const hits: ScoutRecordSearchHit[] = [];
-  const pageSize = Math.max(limit * 2, 50);
+  let pageSize = Math.max(limit * 2, 50);
+  let after: [at: number, id: string] | undefined;
   // Page newest first until this table has `limit` verified hits or runs out.
-  for (let offset = 0; hits.length < limit; offset += pageSize) {
+  // Each page seeks past the last row, and pages grow: messages, flights and
+  // decisions have no index in this order, so each page reads the whole table.
+  while (hits.length < limit) {
+    const page = after ? [...where, `(${spec.at}, id) < (?, ?)`] : where;
     const rows = db
       .query<Record<string, unknown>>(
-        `SELECT ${spec.columns} FROM ${spec.table} WHERE ${where.join(" AND ") || "1"} ORDER BY ${spec.at} DESC, id DESC LIMIT ? OFFSET ?`,
+        `SELECT ${spec.columns} FROM ${spec.table} WHERE ${page.join(" AND ") || "1"} ORDER BY ${spec.at} DESC, id DESC LIMIT ?`,
       )
-      .all(...params, pageSize, offset);
+      .all(...params, ...(after ?? []), pageSize);
     for (const row of rows) {
       const data = parseData(row.data_json);
       const { text: preferred = [], ...hit } = spec.toHit(row, data);
@@ -265,6 +270,9 @@ function searchTable(
       if (hits.length >= limit) break;
     }
     if (rows.length < pageSize) break;
+    const last = rows[rows.length - 1]!;
+    after = [Number(last.at), String(last.id)];
+    pageSize = Math.min(pageSize * 2, MAX_PAGE_ROWS);
   }
   return hits;
 }

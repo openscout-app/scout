@@ -773,6 +773,7 @@ describe("SQLiteControlPlaneStore", () => {
         "delivery_attempts",
         "durable_actions",
         "collaboration_records",
+        "collaboration_events",
         "conversations",
         "flights",
         "activity_items",
@@ -791,6 +792,8 @@ describe("SQLiteControlPlaneStore", () => {
       expect(indexNames).toContain("idx_collaboration_records_updated_at_id");
       expect(indexNames).toContain("idx_collaboration_records_kind_state_updated_at_id");
       expect(indexNames).not.toContain("idx_collaboration_records_kind_state_updated_at");
+      expect(indexNames).toContain("idx_collaboration_events_record_created_at_id");
+      expect(indexNames).not.toContain("idx_collaboration_events_record_created_at");
       expect(indexNames).toContain("idx_collaboration_records_parent_kind_state_updated_at");
       expect(indexNames).toContain("idx_collaboration_records_owner_kind_state_updated_at");
       expect(indexNames).toContain("idx_collaboration_records_next_move_owner_kind_state_updated_at");

@@ -112,6 +112,11 @@ CREATE TABLE IF NOT EXISTS collections (
   facets_json TEXT NOT NULL
 );
 
+-- Eviction takes the oldest collection, once per collection it removes.
+CREATE INDEX IF NOT EXISTS idx_collections_updated ON collections(updated_at, id);
+-- Routing lists the session collections in id order.
+CREATE INDEX IF NOT EXISTS idx_collections_kind_id ON collections(kind, id);
+
 CREATE TABLE IF NOT EXISTS documents (
   id TEXT PRIMARY KEY,
   collection_id TEXT NOT NULL REFERENCES collections(id) ON DELETE CASCADE,
@@ -137,6 +142,8 @@ CREATE TABLE IF NOT EXISTS chunks (
   facets_json TEXT NOT NULL,
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL,
+  -- ftsRowidForChunk(id). NULL only in rows an older Scout wrote.
+  fts_rowid INTEGER,
   UNIQUE(collection_id, document_path, ordinal)
 );
 
@@ -205,6 +212,7 @@ CREATE TABLE IF NOT EXISTS warm_spans (
 CREATE INDEX IF NOT EXISTS idx_warm_spans_source_harness_completed
   ON warm_spans(source, harness, completed_at DESC);
 CREATE INDEX IF NOT EXISTS idx_warm_spans_job ON warm_spans(job_id);
+CREATE INDEX IF NOT EXISTS idx_warm_spans_completed ON warm_spans(completed_at DESC);
 `;
 
 // Check the whole read schema in one SQLite snapshot, not just the first table
@@ -238,6 +246,10 @@ function nowMs(): number {
 // Active index jobs heartbeat via updated_at on every progress write; a job
 // untouched for this long means its indexer process is gone.
 const STALE_INDEX_JOB_MS = 10 * 60 * 1000;
+
+// Rewriting a chunk row rewrites its text, so the fts_rowid backfill commits
+// in steps that each fit the storage budget's WAL reservation.
+const FTS_ROWID_BACKFILL_ROWS = 500;
 
 // A page is a starting point, not a ceiling: one query returns at most this
 // many ranked chunks, and a caller continues from `offset`.
@@ -565,6 +577,7 @@ export class SQLiteKnowledgeStore {
       // Admission includes migration indexes, not only later content inserts.
       this.writeBounded(() => this.db.exec("CREATE INDEX IF NOT EXISTS idx_chunks_document ON chunks(document_id)"));
       this.writeBounded(() => this.migrateFtsRowids());
+      this.backfillChunkFtsRowids();
       this.migrateCollectionFacets();
     } catch (error) {
       this.db!?.close();
@@ -715,6 +728,36 @@ export class SQLiteKnowledgeStore {
     })();
   }
 
+  /**
+   * Store each chunk's FTS rowid on the chunk, so search can join on it. This
+   * looks for NULL rows on every writer open, not for a schema version: an
+   * older Scout can still add chunks without the column.
+   */
+  private backfillChunkFtsRowids(): void {
+    const step = (): number => this.writeBounded(() => {
+      const columns = this.db.query("PRAGMA table_info(chunks)").all() as Array<{ name: string }>;
+      if (!columns.some((column) => column.name === "fts_rowid")) {
+        this.db.exec("ALTER TABLE chunks ADD COLUMN fts_rowid INTEGER");
+      }
+      this.db.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_chunks_fts_rowid ON chunks(fts_rowid)");
+      const rows = this.db.query("SELECT id FROM chunks WHERE fts_rowid IS NULL LIMIT ?1")
+        .all(FTS_ROWID_BACKFILL_ROWS) as Array<{ id: string }>;
+      const update = this.db.query("UPDATE chunks SET fts_rowid = ?2 WHERE id = ?1");
+      for (const row of rows) update.run(row.id, ftsRowidForChunk(row.id));
+      return rows.length;
+    });
+    while (step() === FTS_ROWID_BACKFILL_ROWS);
+  }
+
+  /** False for an index that an older Scout wrote or added chunks to. */
+  private chunksHaveFtsRowids(): boolean {
+    try {
+      return this.db.query("SELECT 1 FROM chunks WHERE fts_rowid IS NULL LIMIT 1").get() === null;
+    } catch {
+      return false; // A read-only connection can meet an index without the column.
+    }
+  }
+
   close(): void {
     try { this.db.close(); } finally { this.releaseWriter?.(); this.releaseWriter = undefined; }
   }
@@ -825,11 +868,12 @@ export class SQLiteKnowledgeStore {
   }
 
   private upsertChunkRow(chunk: KnowledgeChunk, title: string, now: number): void {
+    const ftsRowid = ftsRowidForChunk(chunk.id);
     this.db.query(
       `INSERT INTO chunks (
         id, collection_id, document_id, document_path, ordinal, text, text_hash,
-        origin, ownership, source_refs_json, facets_json, created_at, updated_at
-      ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+        origin, ownership, source_refs_json, facets_json, created_at, updated_at, fts_rowid
+      ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
       ON CONFLICT(id) DO UPDATE SET
         collection_id = excluded.collection_id,
         document_id = excluded.document_id,
@@ -841,7 +885,8 @@ export class SQLiteKnowledgeStore {
         ownership = excluded.ownership,
         source_refs_json = excluded.source_refs_json,
         facets_json = excluded.facets_json,
-        updated_at = excluded.updated_at`,
+        updated_at = excluded.updated_at,
+        fts_rowid = excluded.fts_rowid`,
     ).run(
       chunk.id,
       chunk.collectionId,
@@ -856,13 +901,14 @@ export class SQLiteKnowledgeStore {
       stringify(chunk.facets),
       now,
       now,
+      ftsRowid,
     );
 
-    this.db.query("DELETE FROM chunks_fts WHERE rowid = ?1").run(ftsRowidForChunk(chunk.id));
+    this.db.query("DELETE FROM chunks_fts WHERE rowid = ?1").run(ftsRowid);
     this.db.query(
       `INSERT INTO chunks_fts (rowid, chunk_id, collection_id, document_id, title, body)
        VALUES (?1, ?2, ?3, ?4, ?5, ?6)`,
-    ).run(ftsRowidForChunk(chunk.id), chunk.id, chunk.collectionId, chunk.documentId, title, chunk.text);
+    ).run(ftsRowid, chunk.id, chunk.collectionId, chunk.documentId, title, chunk.text);
 
     this.db.query("DELETE FROM facets WHERE chunk_id = ?1").run(chunk.id);
     this.db.query("DELETE FROM source_refs WHERE chunk_id = ?1").run(chunk.id);
@@ -967,17 +1013,23 @@ export class SQLiteKnowledgeStore {
       )`);
     }
 
+    // Order by the FTS table's own rank column, not by a bm25() call: FTS5 then
+    // returns matches best first, and the read stops when the page is full.
+    // CROSS JOIN keeps chunks_fts outermost, which that order depends on.
+    // Joining on chunk_id reads the whole FTS row, body included, per match.
+    const chunkJoin = this.chunksHaveFtsRowids() ? "c.fts_rowid = chunks_fts.rowid" : "c.id = chunks_fts.chunk_id";
     const sql = `
       SELECT
-        c.*,
+        c.id, c.collection_id, c.document_id, c.document_path, c.ordinal, c.text, c.text_hash,
+        c.origin, c.ownership, c.source_refs_json, c.facets_json,
         col.title AS title,
         col.facets_json AS collection_facets_json,
-        bm25(chunks_fts) AS rank
+        chunks_fts.rank AS rank
       FROM chunks_fts
-      JOIN chunks c ON c.id = chunks_fts.chunk_id
-      JOIN collections col ON col.id = c.collection_id
+      CROSS JOIN chunks c ON ${chunkJoin}
+      CROSS JOIN collections col ON col.id = c.collection_id
       WHERE ${clauses.join(" AND ")}
-      ORDER BY rank ASC
+      ORDER BY chunks_fts.rank
       LIMIT ?${params.length + 1}
       OFFSET ?${params.length + 2}`;
     params.push(normalizedLimit(query.limit, 20, SEARCH_PAGE_MAX));
@@ -1176,13 +1228,13 @@ export class SQLiteKnowledgeStore {
       ? Math.floor(request.lookbackMs)
       : undefined;
 
-    let chunks = 0;
+    let hasChunks = false;
     try {
-      chunks = (this.db.query("SELECT COUNT(*) AS total FROM chunks").get() as { total: number } | null)?.total ?? 0;
+      hasChunks = this.db.query("SELECT 1 FROM chunks LIMIT 1").get() !== null;
     } catch {
-      chunks = 0;
+      hasChunks = false;
     }
-    if (chunks === 0 && this.listWarmSpans(1).length === 0) {
+    if (!hasChunks && this.listWarmSpans(1).length === 0) {
       return {
         kind: "empty_index",
         suggestion: warmSuggestion({ source, harness: harnesses, lookbackMs }),
@@ -1190,7 +1242,7 @@ export class SQLiteKnowledgeStore {
     }
 
     try {
-      if (chunks > 0 && this.hasStorageState && this.db.query("SELECT 1 FROM storage_state WHERE key='retention_evicted'").get()) {
+      if (hasChunks && this.hasStorageState && this.db.query("SELECT 1 FROM storage_state WHERE key='retention_evicted'").get()) {
         return { kind: "bounded", suggestion: "Searching retained history only. Oldest collections were evicted to keep the local index within 256 MiB; no matches does not cover evicted history." };
       }
     } catch { /* legacy read-only schema */ }
