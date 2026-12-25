@@ -1,5 +1,6 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { appendFileSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
+import { appendFileSync, mkdtempSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { open } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -175,6 +176,42 @@ describe("session usage", () => {
     const usage = await readLineTranscriptUsage(ClaudeSource, transcriptFor("claude", path));
     expect(usage.tokens).toEqual({ input: 10, output: 1, cacheRead: 0, cacheWrite: 0 });
     expect(usage.lastTurn?.text).toBe("three");
+  });
+
+  test("a grown transcript is read from where the last read stopped, a longer replacement from the start", async () => {
+    const path = join(root, "claude.jsonl");
+    const usage = { input_tokens: 10, output_tokens: 10, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 };
+    const turn = (id: string, text: string) => lines(claudeAssistant(id, usage, [{ type: "text", text }], "2026-11-13T10:00:00Z"));
+    const probe = await open(root, "r");
+    const reads = spyOn(Object.getPrototypeOf(probe) as typeof probe, "read");
+    await probe.close();
+    try {
+      const read = async () => {
+        reads.mockClear();
+        const result = await readLineTranscriptUsage(ClaudeSource, transcriptFor("claude", path));
+        const sizes = await Promise.all(reads.mock.results.map(async (each) => (await each.value as { bytesRead: number }).bytesRead));
+        return { result, bytes: sizes.reduce((sum, size) => sum + size, 0) };
+      };
+      const shared = turn("msg_shared", "x".repeat(600_000));
+      writeFileSync(path, turn("msg_a", "one") + shared);
+      await read();
+
+      appendFileSync(path, turn("msg_b", "two"));
+      const grown = await read();
+      expect(grown.bytes).toBeLessThan(2_000);
+      expect(grown.result.tokens?.output).toBe(30);
+      expect(grown.result.lastTurn?.text).toBe("two");
+
+      // Same length and same end up to the last read, so only the file's identity gives it away.
+      const first = turn("msg_a", "one").replace('"output_tokens":10', '"output_tokens":90');
+      writeFileSync(`${path}.next`, first + shared + turn("msg_b", "two") + turn("msg_c", "three"));
+      renameSync(`${path}.next`, path);
+      const replaced = await read();
+      expect(replaced.result.tokens?.output).toBe(120);
+      expect(replaced.result.lastTurn?.text).toBe("three");
+    } finally {
+      reads.mockRestore();
+    }
   });
 
   test("whole-file sources report no tokens and take the last turn from events", () => {

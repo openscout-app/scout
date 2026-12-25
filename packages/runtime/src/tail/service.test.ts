@@ -14,6 +14,7 @@ import {
   replacePersistedActiveObservedSessionSeeds,
   subscribeTail,
   subscribeTailInternal,
+  tailMemoryStats,
 } from "./service.js";
 import { ClaudeSource } from "./claude-source.js";
 import type {
@@ -1016,6 +1017,30 @@ describe("tail transcript replay memo", () => {
       return [event({ id: "reloaded" })];
     });
     expect(loads).toBe(258);
+
+    // A few very long replays reach the event bound long before the entry bound.
+    const long = Array.from({ length: 40_000 }, (_, index) => event({ id: `long-${index}` }));
+    for (const variant of ["long-a", "long-b", "long-c"]) {
+      await __testing.memoizedTranscriptReplay(path, variant, async () => long);
+    }
+    expect(__testing.transcriptReplayMemoSize()).toBe(2);
+  });
+
+  test("keeps buffers for the sessions heard from most recently", () => {
+    const say = (sessionId: string, id: string) => __testing.pushEvent(event({ id, sessionId, kind: "user", summary: id }));
+    const buffered = (sessionId: string) => __testing.snapshotSessionEvents(sessionId, "grok", 10).map((item) => item.id);
+    __testing.resetTailEventBuffers();
+    // Events the aggregate buffer never saw, so only a session's own buffer has them.
+    __testing.setSessionBuffer("active", [event({ id: "active-early", sessionId: "active" })]);
+    __testing.setSessionBuffer("quiet", [event({ id: "quiet-early", sessionId: "quiet" })]);
+    for (let index = 0; index < 510; index += 1) say(`other-${index}`, `other-${index}`);
+    say("active", "active-late");
+    expect(buffered("quiet")).toEqual(["quiet-early"]);
+    say("newest", "newest");
+    expect(tailMemoryStats().sessionBuffers).toBe(512);
+    expect(buffered("active")).toEqual(["active-early", "active-late"]);
+    expect(buffered("quiet")).toEqual([]);
+    __testing.resetTailEventBuffers();
   });
 
   test("does not cache an unavailable (null) replay load against the current fingerprint", async () => {

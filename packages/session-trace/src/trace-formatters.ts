@@ -2,6 +2,26 @@ import type { Action, ActionStatus, Block, BlockStatus, QuestionBlockStatus, Ses
 
 const DEFAULT_LOCALE: string | readonly string[] | undefined = undefined;
 
+/**
+ * Building a formatter costs far more than using one, and a timeline formats
+ * two times per turn. A formatter keeps the time zone it was built in, so each
+ * is replaced after a minute.
+ */
+const FORMATTER_TTL_MS = 60_000;
+const FORMATTER_LIMIT = 16;
+const timestampFormatters = new Map<string, { format: Intl.DateTimeFormat; builtAt: number }>();
+
+function timestampFormatter(locale: string | readonly string[] | undefined): Intl.DateTimeFormat {
+  const key = JSON.stringify(locale ?? null);
+  const now = Date.now();
+  const cached = timestampFormatters.get(key);
+  if (cached && now >= cached.builtAt && now - cached.builtAt < FORMATTER_TTL_MS) return cached.format;
+  const format = new Intl.DateTimeFormat(locale, { dateStyle: "medium", timeStyle: "short" });
+  if (timestampFormatters.size >= FORMATTER_LIMIT) timestampFormatters.clear();
+  timestampFormatters.set(key, { format, builtAt: now });
+  return format;
+}
+
 export function normalizeTraceTimestamp(value: number | string | Date | undefined | null): number | null {
   if (value == null) {
     return null;
@@ -29,10 +49,7 @@ export function formatTraceTimestamp(
     return "—";
   }
 
-  return new Intl.DateTimeFormat(locale, {
-    dateStyle: "medium",
-    timeStyle: "short",
-  }).format(timestamp);
+  return timestampFormatter(locale).format(timestamp);
 }
 
 export function formatTraceDuration(

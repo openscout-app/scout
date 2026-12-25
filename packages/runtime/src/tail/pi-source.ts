@@ -1,4 +1,4 @@
-import { closeSync, openSync, readSync, statSync } from "node:fs";
+import { statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, join, relative } from "node:path";
 
@@ -13,6 +13,7 @@ import {
   type RawProcess,
 } from "./discover.js";
 import { formatToolCall, formatToolResult } from "./tool-format.js";
+import { visitHeadLines, type TranscriptFileStat } from "./transcript-files.js";
 import type {
   DiscoveredProcess,
   DiscoveredTranscript,
@@ -34,7 +35,6 @@ const DEFAULT_DEEP_DISCOVERY_LIMIT = 160;
 const HEAD_READ_BYTES = 256 * 1024;
 const METADATA_CACHE_LIMIT = 512;
 
-type TranscriptFileStat = { path: string; mtimeMs: number; size: number };
 type TranscriptMetadata = { cwd: string | null; sessionId: string | null };
 
 const metadataCache = new Map<string, TranscriptFileStat & TranscriptMetadata>();
@@ -88,26 +88,6 @@ function listJsonlFiles(dir: string): string[] {
   return entries.filter((entry) => entry.endsWith(".jsonl"));
 }
 
-function readFileHead(filePath: string): string {
-  let fd: number | null = null;
-  try {
-    fd = openSync(filePath, "r");
-    const buffer = new Uint8Array(HEAD_READ_BYTES);
-    const bytesRead = readSync(fd, buffer, 0, buffer.length, 0);
-    return Buffer.from(buffer.subarray(0, bytesRead)).toString("utf8");
-  } catch {
-    return "";
-  } finally {
-    if (fd != null) {
-      try {
-        closeSync(fd);
-      } catch {
-        /* ignore */
-      }
-    }
-  }
-}
-
 function parseJsonRecord(line: string): Record<string, unknown> | null {
   try {
     const value = JSON.parse(line) as unknown;
@@ -156,18 +136,15 @@ function readPiMetadata(file: TranscriptFileStat): TranscriptMetadata {
     return { cwd: cached.cwd, sessionId: cached.sessionId };
   }
 
-  const head = readFileHead(file.path);
   let cwd: string | null = null;
   let sessionId: string | null = null;
-  for (const line of head.split(/\r?\n/)) {
+  visitHeadLines(file.path, HEAD_READ_BYTES, (line) => {
     const record = parseJsonRecord(line.trim());
-    if (!record) continue;
-    if (record.type === "session") {
-      cwd ??= typeof record.cwd === "string" && record.cwd.trim() ? record.cwd : null;
-      sessionId ??= typeof record.id === "string" && record.id.trim() ? record.id : null;
-      if (cwd && sessionId) break;
-    }
-  }
+    if (record?.type !== "session") return false;
+    cwd ??= typeof record.cwd === "string" && record.cwd.trim() ? record.cwd : null;
+    sessionId ??= typeof record.id === "string" && record.id.trim() ? record.id : null;
+    return Boolean(cwd && sessionId);
+  });
   return rememberMetadata(file, {
     cwd,
     sessionId: sessionId ?? sessionIdFromPiPath(file.path),
@@ -334,6 +311,16 @@ function summarizePiMessage(message: Record<string, unknown>): { kind: TailEvent
   return null;
 }
 
+function piRecordId(record: Record<string, unknown>): string | null {
+  return typeof record.id === "string" && record.id.trim() ? record.id : null;
+}
+
+/** Only records without an id of their own are numbered by their line. */
+function piEventAtLineOffset(event: TailEvent, lineOffset: number): TailEvent {
+  if (piRecordId(event.raw as Record<string, unknown>)) return event;
+  return { ...event, id: `${SOURCE_NAME}:${event.sessionId}:${lineOffset}` };
+}
+
 function parsePiLine(line: string, ctx: TailContext): TailEvent | null {
   const record = parseJsonRecord(line.trim());
   if (!record || record.type !== "message" || typeof record.message !== "object" || !record.message) {
@@ -350,10 +337,9 @@ function parsePiLine(line: string, ctx: TailContext): TailEvent | null {
   const ts = parseTimestamp(record.timestamp)
     ?? parseTimestamp(message.timestamp)
     ?? Date.now();
-  const recordId = typeof record.id === "string" && record.id.trim() ? record.id : String(ctx.lineOffset);
 
   return {
-    id: `${SOURCE_NAME}:${sessionId}:${recordId}`,
+    id: `${SOURCE_NAME}:${sessionId}:${piRecordId(record) ?? ctx.lineOffset}`,
     ts,
     source: SOURCE_NAME,
     sessionId,
@@ -379,4 +365,5 @@ export const PiSource: TranscriptSource = {
   parseLine(line: string, ctx: TailContext): TailEvent | null {
     return parsePiLine(line, ctx);
   },
+  atLineOffset: piEventAtLineOffset,
 };

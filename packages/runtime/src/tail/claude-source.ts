@@ -1,5 +1,5 @@
-import { closeSync, existsSync, openSync, readdirSync, readSync, statSync } from "node:fs";
-import { open as openFile, readdir, stat } from "node:fs/promises";
+import { closeSync, existsSync, openSync, readdirSync, readSync, statSync, type Dirent } from "node:fs";
+import { open as openFile, readdir, stat, type FileHandle } from "node:fs/promises";
 import { basename, join } from "node:path";
 
 import { emptyIfMissing } from "./discovery-directory.js";
@@ -11,6 +11,15 @@ import { claudeProjectForPath, claudeProjectRoots, claudeProjectsRoot, hubLabelF
 import { resolveTailThinkingMode } from "../user-config.js";
 import { discoverClaudeProcesses } from "./discover.js";
 import { formatToolCall, formatToolResult } from "./tool-format.js";
+import {
+  offsetPastLastNewline,
+  readAppended,
+  readRange,
+  resumePointAt,
+  splitLineSpans,
+  type ResumePoint,
+  type TranscriptFileStat,
+} from "./transcript-files.js";
 import type {
   DiscoveredProcess,
   DiscoveredTranscript,
@@ -33,7 +42,6 @@ const HEAD_READ_BYTES = 256 * 1024;
 const TAIL_READ_BYTES = 512 * 1024;
 const METADATA_CACHE_LIMIT = 512;
 
-type TranscriptFileStat = { path: string; mtimeMs: number; size: number };
 type TranscriptMetadata = {
   cwd: string | null;
   sessionId: string | null;
@@ -44,6 +52,13 @@ type TranscriptMetadata = {
   title?: string | null;
 };
 
+/** Metadata as of the last read, and where the next read of a grown file starts. */
+type CachedMetadata = TranscriptFileStat & TranscriptMetadata & {
+  resume: ResumePoint | null;
+  /** File position of the line `lastEventAt` came from. */
+  lastEventStart: number | null;
+};
+
 type ClaudeTranscriptFile = TranscriptFileStat & {
   workflowRunId?: string;
   parentSessionId?: string;
@@ -51,11 +66,14 @@ type ClaudeTranscriptFile = TranscriptFileStat & {
   cwd?: string | null;
 };
 
-const metadataCache = new Map<string, TranscriptFileStat & TranscriptMetadata>();
+const metadataCache = new Map<string, CachedMetadata>();
 
-function rememberMetadata(file: TranscriptFileStat, metadata: TranscriptMetadata): TranscriptMetadata {
+function rememberMetadata(
+  file: TranscriptFileStat,
+  metadata: Omit<CachedMetadata, keyof TranscriptFileStat>,
+): TranscriptMetadata {
   metadataCache.delete(file.path);
-  metadataCache.set(file.path, { ...file, ...metadata });
+  metadataCache.set(file.path, { path: file.path, mtimeMs: file.mtimeMs, size: file.size, ...metadata });
   while (metadataCache.size > METADATA_CACHE_LIMIT) {
     const oldest = metadataCache.keys().next().value;
     if (!oldest) break;
@@ -145,19 +163,19 @@ function readFileHead(filePath: string): string {
   }
 }
 
-function readFileTail(file: TranscriptFileStat): { content: string; startsAtBeginning: boolean } {
+/** The file's last bytes and where they start. */
+type FileTail = { bytes: Buffer; start: number };
+
+function readFileTail(file: TranscriptFileStat): FileTail | null {
   let fd: number | null = null;
   try {
     fd = openSync(file.path, "r");
     const start = Math.max(0, file.size - TAIL_READ_BYTES);
-    const buffer = new Uint8Array(Math.min(file.size, TAIL_READ_BYTES));
+    const buffer = Buffer.alloc(Math.min(file.size, TAIL_READ_BYTES));
     const bytesRead = readSync(fd, buffer, 0, buffer.length, start);
-    return {
-      content: Buffer.from(buffer.subarray(0, bytesRead)).toString("utf8"),
-      startsAtBeginning: start === 0,
-    };
+    return { bytes: buffer.subarray(0, bytesRead), start };
   } catch {
-    return { content: "", startsAtBeginning: false };
+    return null;
   } finally {
     if (fd != null) {
       try {
@@ -169,28 +187,23 @@ function readFileTail(file: TranscriptFileStat): { content: string; startsAtBegi
   }
 }
 
-async function readFileRange(filePath: string, start: number, length: number): Promise<string> {
-  let handle: Awaited<ReturnType<typeof openFile>> | null = null;
+/** The head and tail in one open, or null when the file cannot be read. */
+async function readHeadAndTail(file: TranscriptFileStat): Promise<{ head: string; tail: FileTail } | null> {
+  let handle: FileHandle | null = null;
   try {
-    handle = await openFile(filePath, "r");
-    const buffer = Buffer.alloc(length);
-    const { bytesRead } = await handle.read(buffer, 0, length, start);
-    return buffer.subarray(0, bytesRead).toString("utf8");
+    handle = await openFile(file.path, "r");
+    const start = Math.max(0, file.size - TAIL_READ_BYTES);
+    const bytes = await readRange(handle, start, file.size);
+    // A small file's tail already holds its head.
+    const head = start === 0
+      ? bytes.subarray(0, HEAD_READ_BYTES)
+      : await readRange(handle, 0, HEAD_READ_BYTES);
+    return { head: head.toString("utf8"), tail: { bytes, start } };
   } catch {
-    return "";
+    return null;
   } finally {
     await handle?.close().catch(() => {});
   }
-}
-
-async function readFileHeadAsync(filePath: string): Promise<string> {
-  return await readFileRange(filePath, 0, HEAD_READ_BYTES);
-}
-
-async function readFileTailAsync(file: TranscriptFileStat): Promise<{ content: string; startsAtBeginning: boolean }> {
-  const start = Math.max(0, file.size - TAIL_READ_BYTES);
-  const content = await readFileRange(file.path, start, Math.min(file.size, TAIL_READ_BYTES));
-  return content ? { content, startsAtBeginning: start === 0 } : { content: "", startsAtBeginning: false };
 }
 
 function parseJsonRecord(line: string): Record<string, unknown> | null {
@@ -214,37 +227,92 @@ function readClaudeMetadata(file: TranscriptFileStat): TranscriptMetadata {
     ?? buildClaudeMetadata(file, readFileHead(file.path), readFileTail(file));
 }
 
-/** As readClaudeMetadata, without blocking the event loop on the reads. */
+/**
+ * As readClaudeMetadata, without blocking the event loop on the reads. A
+ * transcript that only grew is read from where the last read stopped.
+ */
 async function readClaudeMetadataAsync(file: TranscriptFileStat): Promise<TranscriptMetadata> {
   const cached = cachedClaudeMetadata(file);
   if (cached) return cached;
-  const [head, tail] = await Promise.all([readFileHeadAsync(file.path), readFileTailAsync(file)]);
-  return buildClaudeMetadata(file, head, tail);
+  const extended = await extendClaudeMetadata(file);
+  if (extended) return extended;
+  const read = await readHeadAndTail(file);
+  return buildClaudeMetadata(file, read?.head ?? "", read?.tail ?? null);
+}
+
+/** Null when the file has to be read whole: nothing to continue from, or not the same content. */
+async function extendClaudeMetadata(file: TranscriptFileStat): Promise<TranscriptMetadata | null> {
+  const cached = metadataCache.get(file.path);
+  // The head supplies the session id and first folder; without them it is still wanted.
+  if (!cached?.resume || !cached.sessionId || !cached.cwd) return null;
+  if (file.size <= cached.size || file.size - cached.resume.offset > TAIL_READ_BYTES) return null;
+  let appended;
+  let handle: FileHandle | null = null;
+  try {
+    handle = await openFile(file.path, "r");
+    appended = await readAppended(handle, cached.resume, file.size);
+  } catch {
+    return null;
+  } finally {
+    await handle?.close().catch(() => {});
+  }
+  if (!appended) return null;
+
+  const titles: ClaudeTitles = { aiTitle: cached.aiTitle, customTitle: cached.customTitle, agentName: cached.agentName };
+  const lines = splitLineSpans(appended.bytes, appended.bytesStart, cached.resume.anchor.length);
+  let { lastEventAt, lastEventStart } = cached;
+  // Only the file's bounded tail says when its last event was.
+  if (lastEventStart !== null && file.size > TAIL_READ_BYTES && lastEventStart <= file.size - TAIL_READ_BYTES) {
+    lastEventAt = null;
+    lastEventStart = null;
+  }
+  for (const line of lines) {
+    const record = parseJsonRecord(line.text.trim());
+    if (!record) continue;
+    captureTitle(titles, record);
+    const at = pickTimestamp(record);
+    if (at !== null) {
+      lastEventAt = at;
+      lastEventStart = line.start;
+    }
+  }
+  const offset = offsetPastLastNewline(appended.bytes, appended.bytesStart);
+  return rememberMetadata(file, {
+    cwd: cached.cwd, sessionId: cached.sessionId, lastEventAt, lastEventStart, ...titles, title: mergedTitle(titles),
+    resume: offset === null ? cached.resume : resumePointAt(appended.bytes, appended.bytesStart, offset),
+  });
+}
+
+type ClaudeTitles = Pick<TranscriptMetadata, "aiTitle" | "customTitle" | "agentName">;
+
+function captureTitle(titles: ClaudeTitles, record: Record<string, unknown>): void {
+  const key = record.type === "custom-title" ? "customTitle"
+    : record.type === "agent-name" ? "agentName" : record.type === "ai-title" ? "aiTitle" : null;
+  if (!key) return;
+  const value = record[key] ?? record.title;
+  if (typeof value === "string" && value.trim()) titles[key] = value.trim();
+}
+
+function mergedTitle(titles: ClaudeTitles): string | null {
+  return titles.customTitle ?? titles.agentName ?? titles.aiTitle ?? null;
 }
 
 function buildClaudeMetadata(
   file: TranscriptFileStat,
   head: string,
-  tail: { content: string; startsAtBeginning: boolean },
+  tail: FileTail | null,
 ): TranscriptMetadata {
   const cached = metadataCache.get(file.path);
-  const titles: Pick<TranscriptMetadata, "aiTitle" | "customTitle" | "agentName"> =
+  const titles: ClaudeTitles =
     cached && cached.size <= file.size
       ? { aiTitle: cached.aiTitle, customTitle: cached.customTitle, agentName: cached.agentName }
       : {};
-  const captureTitle = (record: Record<string, unknown>) => {
-    const key = record.type === "custom-title" ? "customTitle"
-      : record.type === "agent-name" ? "agentName" : record.type === "ai-title" ? "aiTitle" : null;
-    if (!key) return;
-    const value = record[key] ?? record.title;
-    if (typeof value === "string" && value.trim()) titles[key] = value.trim();
-  };
   let cwd: string | null = cached && cached.size <= file.size ? cached.cwd : null;
   let sessionId: string | null = null;
   for (const line of head.split(/\r?\n/)) {
     const record = parseJsonRecord(line.trim());
     if (!record) continue;
-    if (!cached || cached.size > file.size) captureTitle(record);
+    if (!cached || cached.size > file.size) captureTitle(titles, record);
     cwd ??= typeof record.cwd === "string" && record.cwd.trim()
       ? record.cwd
       : null;
@@ -256,27 +324,30 @@ function buildClaudeMetadata(
           : null;
   }
 
-  const tailLines = tail.content.split(/\r?\n/);
-  if (!tail.startsAtBeginning) tailLines.shift();
+  const bytes = tail?.bytes ?? Buffer.alloc(0);
+  const bytesStart = tail?.start ?? 0;
+  // A tail that starts mid-file starts mid-line.
+  const firstNewline = bytesStart > 0 ? bytes.indexOf(10) : -1;
+  const tailLines = bytesStart > 0 && firstNewline < 0 ? [] : splitLineSpans(bytes, bytesStart, firstNewline + 1);
+  let lastEventAt: number | null = null;
+  let lastEventStart: number | null = null;
   for (const line of tailLines) {
-    const record = parseJsonRecord(line.trim());
-    if (record) {
-      captureTitle(record);
-      // Header-only transcripts may acquire cwd beyond the bounded head read.
-      cwd ??= typeof record.cwd === "string" && record.cwd.trim() ? record.cwd : null;
+    const record = parseJsonRecord(line.text.trim());
+    if (!record) continue;
+    captureTitle(titles, record);
+    // Header-only transcripts may acquire cwd beyond the bounded head read.
+    cwd ??= typeof record.cwd === "string" && record.cwd.trim() ? record.cwd : null;
+    const at = pickTimestamp(record);
+    if (at !== null) {
+      lastEventAt = at;
+      lastEventStart = line.start;
     }
   }
-  let lastEventAt: number | null = null;
-  for (let index = tailLines.length - 1; index >= 0; index -= 1) {
-    const record = parseJsonRecord(tailLines[index]?.trim() ?? "");
-    if (!record) continue;
-    lastEventAt = pickTimestamp(record);
-    if (lastEventAt != null) break;
-  }
 
+  const offset = offsetPastLastNewline(bytes, bytesStart);
   return rememberMetadata(file, {
-    cwd, sessionId, lastEventAt, ...titles,
-    title: titles.customTitle ?? titles.agentName ?? titles.aiTitle ?? null,
+    cwd, sessionId, lastEventAt, lastEventStart, ...titles, title: mergedTitle(titles),
+    resume: offset === null ? null : resumePointAt(bytes, bytesStart, offset),
   });
 }
 
@@ -312,7 +383,7 @@ async function fallbackCwdForPathAsync(filePath: string): Promise<string | null>
   }
 }
 
-async function listJsonlFilesAsync(dir: string, pattern: RegExp = /\.jsonl$/u): Promise<string[]> {
+async function listFilesAsync(dir: string, pattern: RegExp): Promise<string[]> {
   try {
     return (await readdir(dir)).filter((entry) => pattern.test(entry));
   } catch (error) {
@@ -341,20 +412,28 @@ async function listRecentClaudeProjectTranscripts(
     } catch {
       continue;
     }
-    for (const file of await listJsonlFilesAsync(projectDir)) {
+    const entries: Dirent[] = await readdir(projectDir, { withFileTypes: true }).catch(emptyIfMissing);
+    // A session has child transcripts only when a folder carries its name.
+    const folders = new Set(entries.filter((item) => !item.isFile()).map((item) => item.name));
+    for (const { name: file } of entries) {
+      if (!file.endsWith(".jsonl")) continue;
       const path = join(projectDir, file);
       try {
         const stats = await stat(path);
-        const subagentsDir = join(projectDir, basename(path, ".jsonl"), "subagents");
+        const session = basename(path, ".jsonl");
+        const subagentsDir = join(projectDir, session, "subagents");
         const activeSubagents: Array<{ path: string; mtimeMs: number; size: number; id: string; workflowRunId?: string }> = [];
-        const directories: Array<{ path: string; workflowRunId?: string }> = [{ path: subagentsDir }];
-        try {
-          for (const run of await readdir(join(subagentsDir, "workflows"), { withFileTypes: true })) {
-            if (run.isDirectory()) directories.push({ path: join(subagentsDir, "workflows", run.name), workflowRunId: run.name });
-          }
-        } catch { /* No workflow directory on most sessions. */ }
+        const directories: Array<{ path: string; workflowRunId?: string }> = [];
+        if (folders.has(session)) {
+          directories.push({ path: subagentsDir });
+          try {
+            for (const run of await readdir(join(subagentsDir, "workflows"), { withFileTypes: true })) {
+              if (run.isDirectory()) directories.push({ path: join(subagentsDir, "workflows", run.name), workflowRunId: run.name });
+            }
+          } catch { /* No workflow directory on most sessions. */ }
+        }
         for (const directory of directories) {
-          for (const subagentFile of await listJsonlFilesAsync(directory.path, CLAUDE_SUBAGENT_FILE)) {
+          for (const subagentFile of await listFilesAsync(directory.path, CLAUDE_SUBAGENT_FILE)) {
             const subagentPath = join(directory.path, subagentFile);
             try {
               const subagentStats = await stat(subagentPath);
@@ -570,6 +649,21 @@ function hashId(sessionId: string, offset: number): string {
   return `${sessionId}:${offset}`;
 }
 
+function inferredSubagentTimestamp(ctx: TailContext): number | null {
+  return ctx.transcript.subagentId && Number.isFinite(ctx.transcript.mtimeMs)
+    ? ctx.transcript.mtimeMs + ctx.lineOffset
+    : null;
+}
+
+/** A Claude event is numbered by its line, and an untimed child-agent record is timed by it too. */
+function claudeEventAtLineOffset(event: TailEvent, lineOffset: number, ctx: TailContext): TailEvent {
+  const id = hashId(event.sessionId, lineOffset);
+  const ts = pickTimestamp(event.raw as Record<string, unknown>)
+    ?? inferredSubagentTimestamp({ ...ctx, lineOffset })
+    ?? event.ts;
+  return id === event.id && ts === event.ts ? event : { ...event, id, ts };
+}
+
 function parseClaudeLine(line: string, ctx: TailContext): TailEvent | null {
   const trimmed = line.trim();
   if (!trimmed) return null;
@@ -601,11 +695,7 @@ function parseClaudeLine(line: string, ctx: TailContext): TailEvent | null {
 
   // Current child-agent journals carry timestamps. Older timestamp-less
   // variants use mtime only as a fallback; native timestamps always win.
-  const inferredSubagentTimestamp = ctx.transcript.subagentId
-    && Number.isFinite(ctx.transcript.mtimeMs)
-    ? ctx.transcript.mtimeMs + ctx.lineOffset
-    : null;
-  const ts = pickTimestamp(obj) ?? inferredSubagentTimestamp;
+  const ts = pickTimestamp(obj) ?? inferredSubagentTimestamp(ctx);
   if (ts === null) return null;
   const kind = classifyKind(rawType, blocks);
   const summary = summaryForType(rawType, obj, blocks)
@@ -653,6 +743,7 @@ export const ClaudeSource: TranscriptSource = {
   parseLine(line: string, ctx: TailContext): TailEvent | null {
     return parseClaudeLine(line, ctx);
   },
+  atLineOffset: claudeEventAtLineOffset,
   findTranscript: findClaudeTranscript,
 };
 

@@ -1,6 +1,7 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { open } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -965,6 +966,21 @@ describe("tail transcript sources", () => {
     const [reply, ended] = events.slice(2);
     expect(ended!.id).not.toBe(reply!.id);
     expect(ended!.ts).toBe(reply!.ts);
+
+    // The reply streams on: a line cut short, its rest, then another file in its place.
+    const updatesPath = join(sessionDir, "updates.jsonl");
+    const replyNow = () => lines.flatMap((line, lineOffset) => parsedEventsToArray(GrokSource.parseLine(line, { ...ctx, lineOffset })))
+      .find((event) => event.kind === "assistant")?.summary;
+    const chunk = (text: string) => update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text } });
+    appendFileSync(updatesPath, `${chunk("Second message")}\n${chunk(", continued").slice(0, 40)}`);
+    expect(replyNow()).toContain("Second message");
+    appendFileSync(updatesPath, `${chunk(", continued").slice(40)}\n`);
+    expect(replyNow()).toContain("Second message, continued");
+    writeFileSync(updatesPath, [
+      update({ sessionUpdate: "user_message_chunk", content: { type: "text", text: "Other" }, _meta: { promptIndex: 0 } }),
+      chunk(`Replaced ${"x".repeat(2_000)}`),
+    ].join("\n") + "\n");
+    expect(replyNow()).toStartWith("Replaced");
   });
 
   test("ends Grok turns with a turn-complete event for each outcome", () => {
@@ -1899,7 +1915,33 @@ describe("Harness-native transcript metadata", () => {
       '{"id":"codex-native","thread_name":"New title"}',
       '{"id":',
     ].join("\n"));
-    expect((await CodexSource.discoverTranscripts([]))[0]?.title).toBe("New title");
+    const title = async () => (await CodexSource.discoverTranscripts([]))[0]?.title;
+    expect(await title()).toBe("New title");
+    // The partial entry ends, then the index grows, then another one replaces it.
+    const index = join(root, "..", "session_index.jsonl");
+    appendFileSync(index, '"codex-native","thread_name":"Finished"}\n');
+    expect(await title()).toBe("Finished");
+    appendFileSync(index, '{"id":"codex-native","thread_name":"Renamed"}\n');
+    expect(await title()).toBe("Renamed");
+    writeFileSync(index, `{"id":"another","thread_name":"${"x".repeat(400)}"}\n`);
+    expect(await title()).toBeNull();
+  });
+
+  test("a grown Codex rollout keeps its header and a replaced one is read again", async () => {
+    const root = process.env.OPENSCOUT_TAIL_CODEX_SESSIONS_ROOT!;
+    mkdirSync(root, { recursive: true });
+    const path = join(root, "rollout.jsonl");
+    const meta = (id: string, cwd?: string) => `${JSON.stringify({ type: "session_meta", payload: { id, ...(cwd ? { cwd } : {}) } })}\n`;
+    const found = async () => (await CodexSource.discoverTranscripts([]))[0];
+    // A header without a folder is not finished: the next line supplies it.
+    writeFileSync(path, meta("first"));
+    expect(await found()).toMatchObject({ sessionId: "first", cwd: null });
+    appendFileSync(path, `${JSON.stringify({ type: "turn_context", payload: { cwd: "/tmp/one" } })}\n`);
+    expect(await found()).toMatchObject({ sessionId: "first", cwd: "/tmp/one" });
+    appendFileSync(path, `${JSON.stringify({ type: "turn_context", payload: { cwd: "/tmp/two" } })}\n`);
+    expect(await found()).toMatchObject({ sessionId: "first", cwd: "/tmp/one", size: statSync(path).size });
+    writeFileSync(path, meta("second", "/tmp/three") + "x".repeat(1_000));
+    expect(await found()).toMatchObject({ sessionId: "second", cwd: "/tmp/three" });
   });
 
   test("Codex completed items preserve data and classify messages, commands, MCP and files", () => {
@@ -1962,4 +2004,45 @@ test("title metadata reads the bounded tail and retains titles as appends push t
   expect((await ClaudeSource.discoverTranscripts([]))[0]?.title).toBe("From tail");
   appendFileSync(path, JSON.stringify({ type: "padding", value: "x".repeat(600_000) }) + "\n");
   expect((await ClaudeSource.discoverTranscripts([]))[0]).toMatchObject({ title: "From tail", customTitle: "From tail", aiTitle: null });
+});
+
+test("a growing Claude transcript is discovered from what it gained", async () => {
+  const project = join(process.env.OPENSCOUT_TAIL_CLAUDE_PROJECTS_ROOT!, "-tmp-growing");
+  mkdirSync(project, { recursive: true });
+  const path = join(project, "growing.jsonl");
+  const turn = (timestamp: string) => `${JSON.stringify({ type: "user", sessionId: "growing", cwd: "/tmp", timestamp })}\n`;
+  const padding = (length: number) => `${JSON.stringify({ type: "padding", value: "x".repeat(length) })}\n`;
+  writeFileSync(path, turn("2026-10-15T12:00:00Z") + padding(400_000) + turn("2026-10-15T12:01:00Z"));
+  const probe = await open(path, "r");
+  const reads = spyOn(Object.getPrototypeOf(probe) as typeof probe, "read");
+  await probe.close();
+  try {
+    const discover = async () => {
+      reads.mockClear();
+      const [transcript] = await ClaudeSource.discoverTranscripts([]);
+      const sizes = await Promise.all(reads.mock.results.map(async (read) => (await read.value as { bytesRead: number }).bytesRead));
+      return { transcript, bytes: sizes.reduce((sum, size) => sum + size, 0) };
+    };
+    expect((await discover()).bytes).toBeGreaterThan(400_000);
+
+    const cut = turn("2026-10-15T12:02:00Z");
+    appendFileSync(path, `${JSON.stringify({ type: "custom-title", customTitle: "Named later" })}\n${cut.slice(0, 30)}`);
+    let found = await discover();
+    expect(found.bytes).toBeLessThan(1_000);
+    expect(found.transcript).toMatchObject({ title: "Named later", lastEventAt: Date.parse("2026-10-15T12:01:00Z") });
+    appendFileSync(path, cut.slice(30));
+    found = await discover();
+    expect(found.bytes).toBeLessThan(1_000);
+    expect(found.transcript).toMatchObject({ title: "Named later", lastEventAt: Date.parse("2026-10-15T12:02:00Z") });
+
+    // Only the bounded tail dates a transcript, however its turns were first read.
+    appendFileSync(path, padding(300_000));
+    await discover();
+    appendFileSync(path, padding(300_000));
+    found = await discover();
+    expect(found.bytes).toBeLessThan(310_000);
+    expect(found.transcript?.lastEventAt ?? null).toBeNull();
+  } finally {
+    reads.mockRestore();
+  }
 });
