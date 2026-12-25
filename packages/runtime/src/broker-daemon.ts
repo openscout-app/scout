@@ -2594,8 +2594,25 @@ const storageMaintenance = new BrokerStorageMaintenance({
           total: 5_000, chunk: 500, slice,
           step: (limit) => store.pruneActivityItems({ cutoff: activityItemsCutoff, maxRows: limit }),
         });
-        if (threadEventsPruned > 0 || activityItemsPruned > 0) {
-          console.log(`[openscout-runtime] pruned aux tables: ${threadEventsPruned} thread_events, ${activityItemsPruned} activity_items`);
+        await slice();
+        // A terminal job still owns a flight that is parked or deferred
+        // (BrokerDispatchRecoveryService), so only a job whose flight is gone
+        // or finished is deleted.
+        const flights = runtime.peek().flights;
+        const dispatchJobsCutoff = retentionCutoff(now, Math.max(retentionDays, 14));
+        const dispatchJobsPruned = await runStorageSlices({
+          total: 5_000, chunk: 500, slice,
+          step: (limit) => store.pruneTerminalInvocationDispatchJobs({
+            cutoff: dispatchJobsCutoff,
+            maxRows: limit,
+            keep: (job) => {
+              const flight = flights[job.flightId];
+              return Boolean(flight && !isTerminalFlightState(flight.state));
+            },
+          }),
+        });
+        if (threadEventsPruned > 0 || activityItemsPruned > 0 || dispatchJobsPruned > 0) {
+          console.log(`[openscout-runtime] pruned aux tables: ${threadEventsPruned} thread_events, ${activityItemsPruned} activity_items, ${dispatchJobsPruned} invocation_dispatch_jobs`);
         }
       } catch (error) {
         if (!signal.aborted) {
