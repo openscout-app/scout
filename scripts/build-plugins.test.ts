@@ -75,6 +75,18 @@ describe("build-plugins multi-ADE generator", () => {
     expect(agyRules).not.toContain("scout-local");
     expect(agyRules).toContain("/swarm");
     expect(agyRules).toContain("swarm-liaison");
+    const agySidecarManifest = JSON.parse(
+      readFileSync(join(REPO_ROOT, "plugins/antigravity/sidecars/scout-events/sidecar.json"), "utf8"),
+    );
+    expect(agySidecarManifest).toMatchObject({
+      display_name: "Scout Events",
+      command: "node",
+      args: ["main.mjs"],
+      restart_policy: "always",
+    });
+    expect(existsSync(join(REPO_ROOT, "plugins/antigravity/sidecars/scout-events/main.mjs"))).toBe(true);
+    expect(existsSync(join(REPO_ROOT, "plugins/antigravity/sidecars/scout-events/bridge.mjs"))).toBe(true);
+    expect(existsSync(join(REPO_ROOT, "plugins/antigravity/sidecars/scout-events/bridge.test.ts"))).toBe(false);
 
     // Claude Code
     const claudePlugin = JSON.parse(readFileSync(join(REPO_ROOT, "plugins/claude-code/.claude-plugin/plugin.json"), "utf8"));

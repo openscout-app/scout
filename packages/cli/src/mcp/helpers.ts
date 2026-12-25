@@ -11,7 +11,7 @@ import {
   type ScoutMcpSessionScope,
 } from "./schemas.ts";
 import { type ScoutMcpStartSuggestion, renderUnroutedTargetSummary, metadataStringValue } from "./target-text.ts";
-import { claimedSessionId, directoryAgentSenderId, isOperatorSenderId } from "../lib/core/broker/sender.js";
+import { claimedSessionHarness, claimedSessionId, directoryAgentSenderId, isOperatorSenderId } from "../lib/core/broker/sender.js";
 import { classifyAskReceiptErrorOrigin, formatTargetHarnessError } from "../lib/core/broker/broker-capability.ts";
 import { setTimeout as delay } from "node:timers/promises";
 import { readFileSync } from "node:fs";
@@ -447,11 +447,45 @@ export function areMcpReplyNotificationsEnabled(env: NodeJS.ProcessEnv): boolean
   return env.OPENSCOUT_MCP_ENABLE_NOTIFICATIONS?.trim() === "1";
 }
 
+export function extractAntigravityConversationIdFromMeta(
+  meta?: Record<string, unknown>,
+): string | undefined {
+  if (!meta) return undefined;
+  const direct = typeof meta["antigravity.google/conversation_id"] === "string"
+    ? meta["antigravity.google/conversation_id"].trim()
+    : "";
+  if (direct) return direct;
+  const root = typeof meta["antigravity.google/root_conversation_id"] === "string"
+    ? meta["antigravity.google/root_conversation_id"].trim()
+    : "";
+  return root || undefined;
+}
+
 export function resolveMcpReplyToSessionId(
   explicitSessionId: string | undefined,
   env: NodeJS.ProcessEnv,
+  meta?: Record<string, unknown>,
 ): string | undefined {
-  return explicitSessionId?.trim() || claimedSessionId(env);
+  return (
+    explicitSessionId?.trim()
+    || claimedSessionId(env)
+    || extractAntigravityConversationIdFromMeta(meta)
+  );
+}
+
+export function resolveMcpReplyToSessionHarness(
+  sessionId: string | undefined,
+  env: NodeJS.ProcessEnv,
+  meta?: Record<string, unknown>,
+): "codex" | "claude" | "antigravity" | undefined {
+  const fromEnv = claimedSessionHarness(sessionId, env);
+  if (fromEnv) return fromEnv;
+  if (!sessionId) return undefined;
+  const agyConversationId = extractAntigravityConversationIdFromMeta(meta);
+  if (agyConversationId && agyConversationId === sessionId) {
+    return "antigravity";
+  }
+  return undefined;
 }
 
 export function workUrlFor(
