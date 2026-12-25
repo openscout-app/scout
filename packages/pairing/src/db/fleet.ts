@@ -275,19 +275,34 @@ function fleetStatusLabel(status: WebFleetAskStatus): string {
   }
 }
 
+// One arm per requester walks idx_invocations_requester_recency in order and
+// stops at the page size, so the page costs at most `limit` rows per
+// requester. The former CTE matched every invocation of every requester and
+// sorted them all before taking the page.
+//
 // Keep recovery expressions aligned with idx_invocations_completed_recovery:
 // a state-only index scans all completed history once per recent ask.
 export function queryFleetAskRows(requesterIds: string[], limit: number): FleetAskRow[] {
-  const requesterClause = sqlPlaceholders(requesterIds.length);
+  const requesters = [...new Set(requesterIds)];
+  if (requesters.length === 0) return [];
+  const limitParam = `?${requesters.length + 1}`;
+  const requesterArms = requesters.map((_, index) => `SELECT id, activity_at FROM (
+         SELECT id, COALESCE(completed_at, started_at, created_at) AS activity_at
+         FROM invocations
+         WHERE requester_id = ?${index + 1}
+           AND NOT (COALESCE(state, '') = 'failed'
+             AND (COALESCE(error, '') LIKE 'Stale running flight reconciled:%'
+               OR COALESCE(error, '') LIKE 'Didn''t finish:%'))
+         ORDER BY COALESCE(completed_at, started_at, created_at) DESC
+         LIMIT ${limitParam}
+       )`).join("\n       UNION ALL\n       ");
   return db().prepare(
     `WITH recent_invocations AS MATERIALIZED (
-       SELECT id FROM invocations
-       WHERE requester_id IN (${requesterClause})
-         AND NOT (COALESCE(state, '') = 'failed'
-           AND (COALESCE(error, '') LIKE 'Stale running flight reconciled:%'
-             OR COALESCE(error, '') LIKE 'Didn''t finish:%'))
-       ORDER BY COALESCE(completed_at, started_at, created_at) DESC
-       LIMIT ?
+       SELECT id FROM (
+       ${requesterArms}
+       )
+       ORDER BY activity_at DESC
+       LIMIT ${limitParam}
      )
      SELECT
        inv.id AS invocation_id,
@@ -360,7 +375,7 @@ export function queryFleetAskRows(requesterIds: string[], limit: number): FleetA
      )
      LEFT JOIN collaboration_records cr ON cr.id = inv.collaboration_record_id
      ORDER BY COALESCE(inv.completed_at, inv.started_at, inv.created_at) DESC`,
-  ).all(...requesterIds, limit) as Array<FleetAskRow>;
+  ).all(...requesters, limit) as Array<FleetAskRow>;
 }
 
 function isRecoverableDeliveryFailure(row: FleetAskRow): boolean {

@@ -11,3 +11,24 @@ CREATE INDEX IF NOT EXISTS idx_invocations_state ON invocations (state);
 CREATE INDEX IF NOT EXISTS idx_invocations_requester_recency ON invocations (requester_id, COALESCE(completed_at, started_at, created_at) DESC);
 CREATE INDEX IF NOT EXISTS idx_invocations_completed_recovery ON invocations (target_agent_id, COALESCE(conversation_id, ''), COALESCE(completed_at, started_at, 0) DESC) WHERE state = 'completed';
 `;
+
+/**
+ * Pairing roster read indexes. Migration-only, like the hot-path page indexes:
+ * the raw schema and the Drizzle schema do not declare them, so the parity
+ * test does not see them.
+ *
+ * - idx_agents_active_fleet: most registrations are retired or stale, and the
+ *   roster and session-id reads filter on exactly this predicate
+ *   (`activeAgentMetadataPredicate`), so they visit only live agents.
+ * - idx_conversations_direct_natural_key: resolves an agent's operator direct
+ *   conversation by natural key, oldest first, instead of reading every
+ *   direct conversation.
+ */
+export const PAIRING_ROSTER_READ_INDEXES_SQL = `
+CREATE INDEX IF NOT EXISTS idx_agents_active_fleet ON agents (id)
+  WHERE COALESCE(json_extract(metadata_json, '$.retiredFromFleet'), 0) != 1
+    AND COALESCE(json_extract(metadata_json, '$.staleLocalRegistration'), 0) != 1;
+CREATE INDEX IF NOT EXISTS idx_conversations_direct_natural_key
+  ON conversations (json_extract(metadata_json, '$.naturalKey'), created_at)
+  WHERE kind = 'direct';
+`;

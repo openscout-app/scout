@@ -22,11 +22,18 @@ import {
 } from "./internal/conversation-ids.ts";
 import { compact, resolveHarnessLogPath, resolveHarnessSessionId } from "./internal/paths.ts";
 import {
+  EPOCH_MILLISECONDS_FLOOR,
+  EPOCH_MS_ARMS,
   LATEST_AGENT_ENDPOINT_JOIN,
+  latestPerConversationArmsSql,
+  pickLatestPerRequest,
+  sqlEpochArmMs,
+  sqlEpochArmRange,
+  sqlEpochArmSince,
   sqlTimestampMsExpression,
   transientBrokerWorkingStatusPredicate,
 } from "./internal/sql-helpers.ts";
-import { querySessionTaskLinkForConversation } from "./internal/session-task-links.ts";
+import { querySessionTaskLinksForConversations } from "./internal/session-task-links.ts";
 import type { MobileSessionSummary } from "./types/mobile.ts";
 
 export { isLikelyLocalSessionAgentId };
@@ -286,20 +293,43 @@ function conversationDisplayTitle(
   return taskLink.workItemTitle ?? taskLink.currentTask ?? row.title;
 }
 
-function projectSessionConversationRows(
-  rows: SessionConversationRow[],
-  opts?: {
-    dedupeLocalSessionDirects?: boolean;
-    limit?: number;
-  },
-): MobileSessionSummary[] {
-  const dedupeLocalSessionDirects = opts?.dedupeLocalSessionDirects ?? false;
-  const messageCreatedAtExpression = sqlTimestampMsExpression("created_at");
-  const memberStmt = db().prepare(
-    `SELECT actor_id FROM conversation_members WHERE conversation_id = ?`,
-  );
-  const agentMemberStmt = db().prepare(
-    `SELECT
+type SessionAgentParticipantRow = {
+  conversation_id: string;
+  agent_id: string;
+  display_name: string;
+  harness: string | null;
+  transport: string | null;
+  project_root: string | null;
+  session_id: string | null;
+  endpoint_metadata_json: string | null;
+  metadata_json: string | null;
+};
+
+type SessionRuntimeRow = {
+  request_key: number;
+  invocation_id: string;
+  created_at_ms: number | null;
+  target_agent_id: string | null;
+  execution_json: string | null;
+  execution_resolution_json: string | null;
+  flight_metadata_json: string | null;
+};
+
+type SessionPreviewRow = {
+  request_key: number;
+  message_id: string;
+  created_at_ms: number | null;
+  body: string | null;
+};
+
+const SESSION_MEMBERS_SQL = `SELECT cm.conversation_id, cm.actor_id
+     FROM conversation_members cm
+     WHERE cm.conversation_id IN (SELECT value FROM json_each(?))`;
+
+// CROSS JOIN keeps the members outermost: the read seeks the requested
+// conversations' members instead of scanning agents on a small store.
+const SESSION_AGENT_MEMBERS_SQL = `SELECT
+       cm.conversation_id,
        a.id AS agent_id,
        ac.display_name,
        ep.harness,
@@ -309,47 +339,91 @@ function projectSessionConversationRows(
        ep.metadata_json AS endpoint_metadata_json,
        a.metadata_json
      FROM conversation_members cm
-     JOIN agents a ON a.id = cm.actor_id
-     JOIN actors ac ON ac.id = a.id
+     CROSS JOIN agents a ON a.id = cm.actor_id
+     CROSS JOIN actors ac ON ac.id = a.id
      ${LATEST_AGENT_ENDPOINT_JOIN}
-     WHERE cm.conversation_id = ?`,
+     WHERE cm.conversation_id IN (SELECT value FROM json_each(?))`;
+
+/** The latest invocation per conversation: newest time, then the larger id. */
+export const SESSION_RUNTIME_SQL = latestPerConversationArmsSql({
+  table: "invocations",
+  alias: "i",
+  columns: `i.id AS invocation_id,
+       ${sqlTimestampMsExpression("i.created_at")} AS created_at_ms,
+       i.target_agent_id,
+       i.execution_json,
+       i.execution_resolution_json,
+       i.flight_metadata_json`,
+  conversationIdExpression: "j.value",
+});
+
+/** The latest message per conversation that is not a transient broker status. */
+export const SESSION_PREVIEW_SQL = latestPerConversationArmsSql({
+  table: "messages",
+  alias: "m",
+  columns: `m.id AS message_id,
+       ${sqlTimestampMsExpression("m.created_at")} AS created_at_ms,
+       m.body`,
+  conversationIdExpression: "j.value",
+  filter: (alias) => transientBrokerWorkingStatusPredicate(alias),
+});
+
+function byConversation<T extends { conversation_id: string }>(
+  rows: readonly T[],
+  sortKey: (row: T) => string,
+): Map<string, T[]> {
+  const grouped = new Map<string, T[]>();
+  for (const row of rows) {
+    const list = grouped.get(row.conversation_id);
+    if (list) list.push(row);
+    else grouped.set(row.conversation_id, [row]);
+  }
+  // Each list keeps the order one conversation's primary-key seek returned
+  // before this read was batched: by actor id.
+  for (const list of grouped.values()) {
+    list.sort((left, right) => compareText(sortKey(left), sortKey(right)));
+  }
+  return grouped;
+}
+
+function compareText(left: string, right: string): number {
+  return left < right ? -1 : left > right ? 1 : 0;
+}
+
+/**
+ * Projects conversation rows into session summaries with a fixed number of
+ * statements, whatever the row count: members, agent members and the latest
+ * invocation for every row, then the preview and task link for every row.
+ * The former projection ran five statements per row.
+ */
+function projectSessionConversationRows(
+  rows: SessionConversationRow[],
+  opts?: {
+    dedupeLocalSessionDirects?: boolean;
+    limit?: number;
+  },
+): MobileSessionSummary[] {
+  const dedupeLocalSessionDirects = opts?.dedupeLocalSessionDirects ?? false;
+  if (rows.length === 0) return [];
+  const database = db();
+  const conversationIdsJson = JSON.stringify(rows.map((row) => row.id));
+  const membersByConversation = byConversation(
+    database.prepare(SESSION_MEMBERS_SQL).all(conversationIdsJson) as Array<{ conversation_id: string; actor_id: string }>,
+    (row) => row.actor_id,
   );
-  const previewStmt = db().prepare(
-    `SELECT body
-     FROM messages m
-     WHERE conversation_id = ?
-       AND ${transientBrokerWorkingStatusPredicate("m")}
-     ORDER BY ${messageCreatedAtExpression} DESC
-     LIMIT 1`,
+  const agentMembersByConversation = byConversation(
+    database.prepare(SESSION_AGENT_MEMBERS_SQL).all(conversationIdsJson) as SessionAgentParticipantRow[],
+    (row) => row.agent_id,
   );
-  const runtimeStmt = db().prepare(
-    `SELECT target_agent_id, execution_json, execution_resolution_json, flight_metadata_json
-     FROM invocations
-     WHERE conversation_id = ?
-     ORDER BY ${sqlTimestampMsExpression("created_at")} DESC, id DESC
-     LIMIT 1`,
+  const runtimeByIndex = pickLatestPerRequest(
+    database.prepare(SESSION_RUNTIME_SQL).all(conversationIdsJson) as SessionRuntimeRow[],
+    (row) => row.invocation_id,
   );
 
-  const summaries = rows.flatMap((r) => {
-    const conversationMetadata = parseMetadataJson(r.metadata_json);
-    const participants = (memberStmt.all(r.id) as Array<{ actor_id: string }>)
-      .map((m) => m.actor_id);
-    const agentParticipants = agentMemberStmt.all(r.id) as Array<{
-      agent_id: string;
-      display_name: string;
-      harness: string | null;
-      transport: string | null;
-      project_root: string | null;
-      session_id: string | null;
-      endpoint_metadata_json: string | null;
-      metadata_json: string | null;
-    }>;
-    const runtime = durableConversationRuntime(runtimeStmt.get(r.id) as {
-      target_agent_id: string | null;
-      execution_json: string | null;
-      execution_resolution_json: string | null;
-      flight_metadata_json: string | null;
-    } | null);
+  const projected = rows.map((r, index) => {
+    const participants = (membersByConversation.get(r.id) ?? []).map((m) => m.actor_id);
+    const agentParticipants = agentMembersByConversation.get(r.id) ?? [];
+    const runtime = durableConversationRuntime(runtimeByIndex.get(index) ?? null);
     const runtimeTargetAgentId = runtime?.targetAgentId
       && agentParticipants.some((entry) => entry.agent_id === runtime.targetAgentId)
       ? runtime.targetAgentId
@@ -361,6 +435,22 @@ function projectSessionConversationRows(
     const primaryAgent = primaryAgentId
       ? agentParticipants.find((entry) => entry.agent_id === primaryAgentId) ?? null
       : null;
+    return { r, participants, runtime, primaryAgent };
+  });
+
+  // The preview and the task link need each row's agent, so they are read
+  // once the agents are known, still one statement each for every row.
+  const previewByIndex = pickLatestPerRequest(
+    database.prepare(SESSION_PREVIEW_SQL).all(conversationIdsJson) as SessionPreviewRow[],
+    (row) => row.message_id,
+  );
+  const taskLinks = querySessionTaskLinksForConversations(projected.map(({ r, primaryAgent }) => ({
+    conversationId: r.id,
+    targetAgentId: primaryAgent?.agent_id ?? null,
+  })));
+
+  const summaries = projected.flatMap(({ r, participants, runtime, primaryAgent }, index) => {
+    const conversationMetadata = parseMetadataJson(r.metadata_json);
     const agentId = primaryAgent?.agent_id ?? null;
 
     let agentName: string | null = null;
@@ -426,9 +516,9 @@ function projectSessionConversationRows(
       }
     }
 
-    const preview = (previewStmt.get(r.id) as { body: string } | null)?.body ?? null;
+    const preview = previewByIndex.get(index)?.body ?? null;
     const identityFields = conversationIdentityFields(r, conversationMetadata);
-    const taskLink = querySessionTaskLinkForConversation(r.id, agentId);
+    const taskLink = taskLinks[index]!;
 
     return [{
       id: r.id,
@@ -494,44 +584,175 @@ function projectSessionConversationRows(
   }).slice(0, opts?.limit ?? deduped.size);
 }
 
-export function querySessions(limit = 80): MobileSessionSummary[] {
-  const messageCreatedAtExpression = sqlTimestampMsExpression("created_at");
-  const conversationCreatedAtExpression = sqlTimestampMsExpression("c.created_at");
-  const rows = db().prepare(
-    `SELECT
+/**
+ * Conversation ids that the session list shows. In the message walk it reads
+ * `m.conversation_id`, not the joined `c.id`: a filter on the joined table
+ * makes SQLite build a Bloom filter over every conversation first.
+ */
+function sessionConversationIdPredicate(id: string): string {
+  return `((${id} LIKE 'chn-%' AND length(${id}) > 4)
+        OR (substr(${id}, 1, 5) = 'chat_' AND length(${id}) > 5)
+        OR (${id} LIKE 'c.%' AND length(${id}) > 2))`;
+}
+
+/** Messages walked per session asked for before the list falls back to ranking every session. */
+const SESSION_RECENCY_WALK_FACTOR = 8;
+
+/** The newest `?1` session messages in each epoch arm, newest first within each arm. */
+export const SESSION_RECENT_MESSAGES_SQL = EPOCH_MS_ARMS.map((arm) => `SELECT conversation_id, ts FROM (
+       SELECT m.conversation_id, ${sqlEpochArmMs("m.created_at", arm)} AS ts
+       FROM messages m
+       CROSS JOIN conversations c
+       WHERE c.id = m.conversation_id
+         AND ${sqlEpochArmRange("m.created_at", arm)}
+         AND ${sessionConversationIdPredicate("m.conversation_id")}
+       ORDER BY m.created_at DESC
+       LIMIT ?1
+     )`).join("\n     UNION ALL\n     ");
+
+/**
+ * Sessions whose recency can reach the walk's oldest time `?1`, beyond those
+ * the walk saw: conversations created at or after it (which covers those
+ * without messages), and conversations with a message at exactly that time
+ * (ties). Every range seeks its raw column.
+ */
+export const SESSION_RECENCY_BOUNDARY_SQL = [
+  ...EPOCH_MS_ARMS.map((arm) => `SELECT c.id
+       FROM conversations c
+       WHERE ${sqlEpochArmSince("c.created_at", arm, "?1")}
+         AND ${sessionConversationIdPredicate("c.id")}`),
+  ...EPOCH_MS_ARMS.map((arm) => `SELECT m.conversation_id AS id
+       FROM messages m
+       WHERE ${sqlEpochArmRange("m.created_at", arm)}
+         AND ${arm === "ms" ? "m.created_at = ?1" : `${sqlEpochArmMs("m.created_at", arm)} = ?1`}`),
+].join("\n     UNION ALL\n     ");
+
+function sessionRecencyColumns(alias: string): string {
+  return `${sqlTimestampMsExpression(`${alias}.created_at`)} AS created_at_ms,
+       CAST((
+         SELECT MAX(m.created_at) FROM messages m
+         WHERE m.conversation_id = ${alias}.id AND ${sqlEpochArmRange("m.created_at", "ms")}
+       ) AS INTEGER) AS last_ms,
+       (
+         SELECT ${sqlEpochArmMs("MAX(m.created_at)", "seconds")} FROM messages m
+         WHERE m.conversation_id = ${alias}.id AND ${sqlEpochArmRange("m.created_at", "seconds")}
+       ) AS last_seconds_ms`;
+}
+
+/** Exact count and recency for a page of session conversations. */
+export const SESSION_PAGE_STATS_SQL = `SELECT
        c.id,
        c.kind,
        c.title,
        c.metadata_json,
-       COALESCE(ms.message_count, 0) AS message_count,
-       ms.last_message_at
-     FROM conversations c
-     LEFT JOIN (
-       SELECT conversation_id, COUNT(*) AS message_count, MAX(${messageCreatedAtExpression}) AS last_message_at
-       FROM messages
-       GROUP BY conversation_id
-     ) ms ON ms.conversation_id = c.id
-     WHERE (c.id LIKE 'chn-%' AND length(c.id) > 4)
-        OR (substr(c.id, 1, 5) = 'chat_' AND length(c.id) > 5)
-        OR (c.id LIKE 'c.%' AND length(c.id) > 2)
-     ORDER BY COALESCE(ms.last_message_at, ${conversationCreatedAtExpression}, 0) DESC, ${conversationCreatedAtExpression} DESC, c.id ASC
-     LIMIT ?`,
-  ).all(limit) as SessionConversationRow[];
+       ${sessionRecencyColumns("c")},
+       (SELECT COUNT(*) FROM messages m WHERE m.conversation_id = c.id) AS message_count
+     FROM json_each(?1) j
+     CROSS JOIN conversations c
+     WHERE c.id = j.value
+       AND ${sessionConversationIdPredicate("c.id")}
+     LIMIT ?2`;
 
-  return projectSessionConversationRows(rows, {
+/**
+ * Fallback for a store whose newest messages span fewer sessions than the
+ * page: every session conversation with its recency, two index seeks each.
+ * It reads the conversations, not the whole message history.
+ */
+const SESSION_ALL_RECENCY_SQL = `SELECT c.id, ${sessionRecencyColumns("c")}
+     FROM conversations c
+     WHERE ${sessionConversationIdPredicate("c.id")}`;
+
+type SessionRecencyRow = {
+  id: string;
+  created_at_ms: number | null;
+  last_ms: number | null;
+  last_seconds_ms: number | null;
+};
+
+function sessionLastMessageAt(row: SessionRecencyRow): number | null {
+  if (row.last_ms === null) return row.last_seconds_ms;
+  if (row.last_seconds_ms === null) return row.last_ms;
+  return Math.max(row.last_ms, row.last_seconds_ms);
+}
+
+/** Newest activity first, then newest conversation, then id: the session list order. */
+function compareSessionRecency(left: SessionRecencyRow, right: SessionRecencyRow): number {
+  const leftKey = sessionLastMessageAt(left) ?? left.created_at_ms ?? 0;
+  const rightKey = sessionLastMessageAt(right) ?? right.created_at_ms ?? 0;
+  if (leftKey !== rightKey) return rightKey - leftKey;
+  const leftCreated = left.created_at_ms ?? 0;
+  const rightCreated = right.created_at_ms ?? 0;
+  if (leftCreated !== rightCreated) return rightCreated - leftCreated;
+  return compareText(left.id, right.id);
+}
+
+/**
+ * The `limit` most recently active session conversations.
+ *
+ * The former read grouped every message in the store by conversation and
+ * sorted every session. This one walks the newest messages instead: once the
+ * newest `limit * 8` session messages cover `limit` sessions, any session
+ * outside them is no more recent than the oldest of those messages, `τ`.
+ * Adding the sessions created at or after `τ` and those with a message at
+ * exactly `τ` gives every session that can rank in the page, so the page is
+ * exact. Counts and recency are then read for those candidates only.
+ */
+export function querySessionConversationPage(limit: number): SessionConversationRow[] {
+  const database = db();
+  let candidateIds: string[] | null = null;
+  if (limit > 0) {
+    const walkSize = limit * SESSION_RECENCY_WALK_FACTOR;
+    const recent = (database.prepare(SESSION_RECENT_MESSAGES_SQL).all(walkSize) as Array<{
+      conversation_id: string;
+      ts: number;
+    }>).sort((left, right) => right.ts - left.ts);
+    // Each arm is newest-first and holds at most `walkSize` rows, so the
+    // first `walkSize` merged rows are the newest `walkSize` overall.
+    const walked = recent.slice(0, walkSize);
+    const seen = new Set(walked.map((row) => row.conversation_id));
+    if (walked.length === walkSize && seen.size >= limit) {
+      const boundary = walked[walkSize - 1]!.ts;
+      const extra = database.prepare(SESSION_RECENCY_BOUNDARY_SQL).all(boundary) as Array<{ id: string }>;
+      candidateIds = [...new Set([...seen, ...extra.map((row) => row.id)])];
+    }
+  }
+  if (candidateIds === null) {
+    const ranked = (database.prepare(SESSION_ALL_RECENCY_SQL).all() as SessionRecencyRow[])
+      .sort(compareSessionRecency);
+    candidateIds = (limit >= 0 ? ranked.slice(0, limit) : ranked).map((row) => row.id);
+  }
+  if (candidateIds.length === 0) return [];
+  // One row per candidate id, at most.
+  const page = (database.prepare(SESSION_PAGE_STATS_SQL).all(JSON.stringify(candidateIds), candidateIds.length) as Array<
+    SessionRecencyRow & { kind: string; title: string; metadata_json: string | null; message_count: number }
+  >).sort(compareSessionRecency);
+  return (limit >= 0 ? page.slice(0, limit) : page).map((row) => ({
+    id: row.id,
+    kind: row.kind,
+    title: row.title,
+    metadata_json: row.metadata_json,
+    message_count: row.message_count,
+    last_message_at: sessionLastMessageAt(row),
+  }));
+}
+
+export function querySessions(limit = 80): MobileSessionSummary[] {
+  if (limit === 0) return [];
+  return projectSessionConversationRows(querySessionConversationPage(limit), {
     dedupeLocalSessionDirects: true,
-    limit,
+    limit: limit > 0 ? limit : undefined,
   });
 }
 
 function querySessionFallbackFromMessages(conversationId: string): MobileSessionSummary | null {
-  const messageCreatedAtExpression = sqlTimestampMsExpression("created_at");
+  // Qualified: the agent read joins agents and actors, which also have created_at.
+  const messageCreatedAtExpression = sqlTimestampMsExpression("m.created_at");
   const stats = db().prepare(
     `SELECT
        COUNT(*) AS message_count,
        MAX(${messageCreatedAtExpression}) AS last_message_at
-     FROM messages
-     WHERE conversation_id = ?`,
+     FROM messages m
+     WHERE m.conversation_id = ?`,
   ).get(conversationId) as { message_count: number; last_message_at: number | null } | null;
   if (!stats || stats.message_count <= 0) {
     return null;
@@ -540,7 +761,7 @@ function querySessionFallbackFromMessages(conversationId: string): MobileSession
   const previewRow = db().prepare(
     `SELECT body
      FROM messages m
-     WHERE conversation_id = ?
+     WHERE m.conversation_id = ?
        AND ${transientBrokerWorkingStatusPredicate("m")}
      ORDER BY ${messageCreatedAtExpression} DESC
      LIMIT 1`,

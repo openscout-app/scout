@@ -38,7 +38,8 @@ export async function buildAgentAttentionIndexSnapshot(
   try {
     const snapshots = await getScoutWebPairingSessionSnapshots().catch(() => []);
     const sessionItems = snapshots.length > 0 ? projectSessionsAttention(snapshots) : [];
-    const agentIdBySessionId = queryAgentIdsByEndpointSessionId();
+    // Only the sessions that carry attention need an agent.
+    const agentIdBySessionId = queryAgentIdsByEndpointSessionId(sessionItems.map((item) => item.sessionId));
     // The broker snapshot is the live authority on which agent currently holds a
     // session — it overrides any stale endpoint row in the db.
     for (const agent of Object.values(broker?.snapshot.agents ?? {})) {

@@ -7,7 +7,11 @@
 import { db } from "./internal/db.ts";
 import { compact } from "./internal/paths.ts";
 import {
+  EPOCH_MS_ARMS,
   isDuplicateActivityFeedItem,
+  sqlEpochArmCompare,
+  sqlEpochArmMs,
+  sqlEpochArmSince,
   sqlTimestampMsExpression,
   staleFlightActivityPredicate,
 } from "./internal/sql-helpers.ts";
@@ -152,6 +156,21 @@ function formatHeartrateBucketLabel(bucketMs: number): string {
   return `${minutes}m buckets`;
 }
 
+/**
+ * Activity counts per heartrate bucket, counted in SQL. Each epoch arm
+ * range-seeks the covering `idx_activity_items_ts (ts DESC)` and returns one
+ * row per bucket, instead of every activity timestamp in the window.
+ *
+ * Params per arm: window start (ms), bucket width (ms), window start, now (ms).
+ */
+export const HEARTRATE_BUCKETS_SQL = EPOCH_MS_ARMS.map((arm) => `SELECT
+       CAST((${sqlEpochArmMs("ts", arm)} - ?) / ? AS INTEGER) AS bucket,
+       COUNT(*) AS n
+     FROM activity_items
+     WHERE ${sqlEpochArmSince("ts", arm)}
+       AND ${sqlEpochArmCompare("ts", arm, "<=")}
+     GROUP BY bucket`).join("\n     UNION ALL\n     ");
+
 export function queryHeartrate(
   numBuckets = DEFAULT_HEARTRATE_BUCKETS,
   nowMs = Date.now(),
@@ -159,23 +178,15 @@ export function queryHeartrate(
   const bucketMs = HEARTRATE_WINDOW_MS / numBuckets;
   const currentBucketStart = Math.floor(nowMs / bucketMs) * bucketMs;
   const alignedStart = currentBucketStart - (numBuckets - 1) * bucketMs;
-  const activityTsExpression = sqlTimestampMsExpression("ts");
-
+  const heartrateArmParams = [alignedStart, bucketMs, alignedStart, nowMs];
   const rows = db()
-    .prepare(
-      `SELECT ${activityTsExpression} AS ts
-       FROM activity_items
-       WHERE ${activityTsExpression} >= ?1
-       ORDER BY ${activityTsExpression} ASC`,
-    )
-    .all(alignedStart) as Array<{ ts: number }>;
+    .prepare(HEARTRATE_BUCKETS_SQL)
+    .all(...heartrateArmParams, ...heartrateArmParams) as Array<{ bucket: number; n: number }>;
 
   const counts = new Array<number>(numBuckets).fill(0);
   for (const row of rows) {
-    const ms = row.ts;
-    if (ms < alignedStart || ms > nowMs) continue;
-    const idx = Math.min(numBuckets - 1, Math.floor((ms - alignedStart) / bucketMs));
-    if (idx >= 0) counts[idx]++;
+    const idx = Math.min(numBuckets - 1, row.bucket);
+    if (idx >= 0) counts[idx] += row.n;
   }
 
   const smoothed = smoothHeartrateCounts(counts);

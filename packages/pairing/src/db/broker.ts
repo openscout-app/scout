@@ -10,7 +10,15 @@
 
 import type { SQLQueryBindings } from "bun:sqlite";
 import { db } from "./internal/db.ts";
-import { sqlTimestampMsExpression } from "./internal/sql-helpers.ts";
+import {
+  EPOCH_MS_ARMS,
+  sqlEpochArmCompare,
+  sqlEpochArmMs,
+  sqlEpochArmRange,
+  sqlEpochArmSince,
+  sqlTimestampMsExpression,
+  type EpochMsArm,
+} from "./internal/sql-helpers.ts";
 import { normalizeTimestampMs, parseJson } from "./internal/parse.ts";
 import type {
   WebBrokerDialogueItem,
@@ -173,14 +181,91 @@ function encodeBrokerCursor(item: { ts: number; id: string } | undefined): strin
 
 function cursorPredicate(
   cursor: BrokerCursor | null,
-  tsExpression: string,
+  column: string,
+  arm: EpochMsArm,
   idExpression: string,
 ): { sql: string; params: SQLQueryBindings[] } {
   if (!cursor) return { sql: "", params: [] };
   return {
-    sql: `(${tsExpression} < ? OR (${tsExpression} = ? AND ${idExpression} > ?))`,
+    sql: `(${sqlEpochArmCompare(column, arm, "<")} OR (${sqlEpochArmCompare(column, arm, "=")} AND ${idExpression} > ?))`,
     params: [cursor.ts, cursor.ts, cursor.id],
   };
+}
+
+type EpochArmQuery = { sql: string; params: SQLQueryBindings[] };
+
+/**
+ * Newest-first rows of a history table whose timestamp column may hold legacy
+ * epoch seconds. Each arm range-seeks the raw column (see `sqlEpochArmRange`)
+ * in order and stops at the limit; the outer ORDER BY merges both arms on the
+ * normalized `ts`, so the page matches ordering by `sqlTimestampMsExpression`.
+ * `buildArm` returns one arm's SELECT without ORDER BY or LIMIT.
+ */
+function epochArmsPage(options: {
+  column: string;
+  idColumn: string;
+  limit: number;
+  since?: number | null;
+  cursor?: BrokerCursor | null;
+  sortIdExpression: string;
+  predicates?: string[];
+  buildArm: (arm: EpochMsArm, where: string) => string;
+}): EpochArmQuery {
+  const params: SQLQueryBindings[] = [];
+  const arms = EPOCH_MS_ARMS.map((arm) => {
+    const predicates = typeof options.since === "number"
+      ? [sqlEpochArmSince(options.column, arm), ...(options.predicates ?? [])]
+      : [sqlEpochArmRange(options.column, arm), ...(options.predicates ?? [])];
+    if (typeof options.since === "number") params.push(options.since);
+    const cursorFilter = cursorPredicate(options.cursor ?? null, options.column, arm, options.sortIdExpression);
+    if (cursorFilter.sql) {
+      predicates.push(cursorFilter.sql);
+      params.push(...cursorFilter.params);
+    }
+    params.push(options.limit);
+    return `SELECT * FROM (
+       ${options.buildArm(arm, whereClause(predicates))}
+       ORDER BY ${options.column} DESC, ${options.idColumn} ASC
+       LIMIT ?
+     )`;
+  });
+  params.push(options.limit);
+  return {
+    sql: `${arms.join("\n     UNION ALL\n     ")}
+     ORDER BY ts DESC, id ASC
+     LIMIT ?`,
+    params,
+  };
+}
+
+/** COUNT(*) of rows at or after `since` (ms), one range-seeking arm per epoch unit. */
+function epochArmsCountSince(options: {
+  from: string;
+  column: string;
+  since: number;
+  predicates?: string[];
+  params?: SQLQueryBindings[];
+}): EpochArmQuery {
+  const params: SQLQueryBindings[] = [];
+  const arms = EPOCH_MS_ARMS.map((arm) => {
+    params.push(options.since, ...(options.params ?? []));
+    return `(SELECT COUNT(*) FROM ${options.from}
+       ${whereClause([sqlEpochArmSince(options.column, arm), ...(options.predicates ?? [])])})`;
+  });
+  return { sql: `SELECT ${arms.join(" + ")} AS count`, params };
+}
+
+/**
+ * Prepare with an index hint, or without it while a lazily warmed broker has
+ * not installed the index yet (mixed-version startup).
+ */
+function prepareWithOptionalIndex(sql: string, hint: string) {
+  try {
+    return db().prepare(sql);
+  } catch (error) {
+    if (!(error instanceof Error) || !error.message.includes(hint.replace(/^INDEXED BY /, "").trim())) throw error;
+    return db().prepare(sql.replaceAll(` ${hint}`, ""));
+  }
 }
 
 function whereClause(parts: string[]): string {
@@ -189,6 +274,12 @@ function whereClause(parts: string[]): string {
 
 function countSql(sql: string, ...params: SQLQueryBindings[]): number {
   const row = db().prepare(sql).get(...params) as { count: number } | undefined;
+  return row?.count ?? 0;
+}
+
+function countQuery(query: { sql: string; params: SQLQueryBindings[] }, indexHint?: string): number {
+  const statement = indexHint ? prepareWithOptionalIndex(query.sql, indexHint) : db().prepare(query.sql);
+  const row = statement.get(...query.params) as { count: number } | undefined;
   return row?.count ?? 0;
 }
 
@@ -230,13 +321,7 @@ function queryMessageRows(options: {
   likelyBrokerRoutedOnly?: boolean;
   includeMetadata?: boolean;
 }): MessageRow[] {
-  const tsExpression = sqlTimestampMsExpression("m.created_at");
   const predicates: string[] = [];
-  const params: SQLQueryBindings[] = [];
-  if (typeof options.since === "number") {
-    predicates.push(`${tsExpression} >= ?`);
-    params.push(options.since);
-  }
   if (options.likelyBrokerRoutedOnly) {
     predicates.push(`(
       m.metadata_json LIKE '%scout-cli%'
@@ -246,19 +331,19 @@ function queryMessageRows(options: {
       OR m.metadata_json LIKE '%scoutbot_thread%'
     )`);
   }
-  const cursorFilter = cursorPredicate(options.cursor ?? null, tsExpression, options.sortIdExpression);
-  if (cursorFilter.sql) {
-    predicates.push(cursorFilter.sql);
-    params.push(...cursorFilter.params);
-  }
-  params.push(options.limit);
-
-  return db()
-    .prepare(
-      `SELECT
+  // Each arm range-seeks idx_messages_created_at on the raw column.
+  const query = epochArmsPage({
+    column: "m.created_at",
+    idColumn: "m.id",
+    limit: options.limit,
+    since: options.since,
+    cursor: options.cursor,
+    sortIdExpression: options.sortIdExpression,
+    predicates,
+    buildArm: (arm, where) => `SELECT
          m.id,
          ${options.sortIdExpression} AS sort_id,
-         ${tsExpression} AS ts,
+         ${sqlEpochArmMs("m.created_at", arm)} AS ts,
          m.conversation_id,
          m.actor_id,
          ac.display_name AS actor_name,
@@ -268,11 +353,9 @@ function queryMessageRows(options: {
          m.created_at
        FROM messages m
        LEFT JOIN actors ac ON ac.id = m.actor_id
-       ${whereClause(predicates)}
-       ORDER BY ts DESC, m.id ASC
-       LIMIT ?`,
-    )
-    .all(...params) as MessageRow[];
+       ${where}`,
+  });
+  return db().prepare(query.sql).all(...query.params) as MessageRow[];
 }
 
 function dialogueItemFromRow(row: MessageRow): WebBrokerDialogueItem {
@@ -364,27 +447,18 @@ function countRoutedMessagesSince(since: number): number {
 }
 
 function queryDispatchRows(limit: number, cursor: BrokerCursor | null, since?: number, includeEvidence = true): DispatchRow[] {
-  const tsExpression = sqlTimestampMsExpression("sd.dispatched_at");
-  const sortIdExpression = "'dispatch:' || sd.id";
-  const predicates: string[] = [];
-  const params: SQLQueryBindings[] = [];
-  if (typeof since === "number") {
-    predicates.push(`${tsExpression} >= ?`);
-    params.push(since);
-  }
-  const cursorFilter = cursorPredicate(cursor, tsExpression, sortIdExpression);
-  if (cursorFilter.sql) {
-    predicates.push(cursorFilter.sql);
-    params.push(...cursorFilter.params);
-  }
-  params.push(limit);
-
-  return db()
-    .prepare(
-      `SELECT
+  // Each arm range-seeks idx_scout_dispatches_dispatched_at on the raw column.
+  const query = epochArmsPage({
+    column: "sd.dispatched_at",
+    idColumn: "sd.id",
+    limit,
+    since,
+    cursor,
+    sortIdExpression: "'dispatch:' || sd.id",
+    buildArm: (arm, where) => `SELECT
          sd.id,
-         ${sortIdExpression} AS sort_id,
-         ${tsExpression} AS ts,
+         'dispatch:' || sd.id AS sort_id,
+         ${sqlEpochArmMs("sd.dispatched_at", arm)} AS ts,
          sd.kind,
          sd.asked_label,
          sd.detail,
@@ -399,11 +473,9 @@ function queryDispatchRows(limit: number, cursor: BrokerCursor | null, since?: n
        FROM scout_dispatches sd
        LEFT JOIN actors ac ON ac.id = sd.requester_id
        ${includeEvidence ? "LEFT JOIN invocations inv ON inv.id = sd.invocation_id" : ""}
-       ${whereClause(predicates)}
-       ORDER BY ts DESC, sd.id ASC
-       LIMIT ?`,
-    )
-    .all(...params) as DispatchRow[];
+       ${where}`,
+  });
+  return db().prepare(query.sql).all(...query.params) as DispatchRow[];
 }
 
 function failedQueryFromRow(row: DispatchRow): WebBrokerRouteAttempt {
@@ -467,27 +539,29 @@ export function dispatchEvidenceFromPayload(payloadJson: string | null): Record<
   return evidence;
 }
 
-function queryFailedDeliveryRows(limit: number, cursor: BrokerCursor | null, since?: number, includeEvidence = true): DeliveryRow[] {
-  const tsExpression = sqlTimestampMsExpression("d.created_at");
-  const sortIdExpression = "'delivery:' || d.id";
-  // Literal fixed statuses let SQLite prove the partial index predicate.
-  const predicates: string[] = ["d.status IN ('failed', 'cancelled')"];
-  const params: SQLQueryBindings[] = [];
-  if (typeof since === "number") {
-    predicates.push(`${tsExpression} >= ?`);
-    params.push(since);
-  }
-  const cursorFilter = cursorPredicate(cursor, tsExpression, sortIdExpression);
-  if (cursorFilter.sql) {
-    predicates.push(cursorFilter.sql);
-    params.push(...cursorFilter.params);
-  }
-  params.push(limit);
+/**
+ * Failed deliveries walk `idx_deliveries_created_at (created_at DESC)` newest
+ * first. Without the hint SQLite prefers `idx_deliveries_status_transport` and
+ * sorts every historical failure (over half of all deliveries) before LIMIT;
+ * the old `idx_deliveries_failure_epoch_id` hint walked that whole partial
+ * index, because its CASE expression cannot be range-searched.
+ */
+const FAILED_DELIVERY_INDEX_HINT = "INDEXED BY idx_deliveries_created_at";
 
-  const sql = `SELECT
+function queryFailedDeliveryRows(limit: number, cursor: BrokerCursor | null, since?: number, includeEvidence = true): DeliveryRow[] {
+  const query = epochArmsPage({
+    column: "d.created_at",
+    idColumn: "d.id",
+    limit,
+    since,
+    cursor,
+    sortIdExpression: "'delivery:' || d.id",
+    // Literal fixed statuses keep the filter a cheap per-row check.
+    predicates: ["d.status IN ('failed', 'cancelled')"],
+    buildArm: (arm, where) => `SELECT
          d.id,
-         ${sortIdExpression} AS sort_id,
-         ${tsExpression} AS ts,
+         'delivery:' || d.id AS sort_id,
+         ${sqlEpochArmMs("d.created_at", arm)} AS ts,
          d.message_id,
          m.actor_id AS message_actor_id,
          sender.display_name AS message_actor_name,
@@ -504,25 +578,14 @@ function queryFailedDeliveryRows(limit: number, cursor: BrokerCursor | null, sin
          ${includeEvidence ? "inv.execution_resolution_json" : "NULL"} AS invocation_execution_resolution_json,
          m.conversation_id,
          ac.display_name AS actor_name
-       FROM deliveries d INDEXED BY idx_deliveries_failure_epoch_id
+       FROM deliveries d ${FAILED_DELIVERY_INDEX_HINT}
        LEFT JOIN messages m ON m.id = d.message_id
        LEFT JOIN actors sender ON sender.id = m.actor_id
        LEFT JOIN actors ac ON ac.id = d.target_id
        ${includeEvidence ? "LEFT JOIN invocations inv ON inv.id = d.invocation_id" : ""}
-       ${whereClause(predicates)}
-       ORDER BY ts DESC, d.id ASC
-       LIMIT ?`;
-  // The status index otherwise wins SQLite's estimate and sorts every old
-  // failure, including message payload joins, before LIMIT. Use ordered reads.
-  let statement;
-  try {
-    statement = db().prepare(sql);
-  } catch (error) {
-    // Mixed-version startup: the broker may not yet have installed the index.
-    if (!(error instanceof Error) || !error.message.includes("idx_deliveries_failure_epoch_id")) throw error;
-    statement = db().prepare(sql.replace(" INDEXED BY idx_deliveries_failure_epoch_id", ""));
-  }
-  return statement.all(...params) as DeliveryRow[];
+       ${where}`,
+  });
+  return prepareWithOptionalIndex(query.sql, FAILED_DELIVERY_INDEX_HINT).all(...query.params) as DeliveryRow[];
 }
 
 function failedDeliveryFromRow(row: DeliveryRow): WebBrokerRouteAttempt {
@@ -586,27 +649,17 @@ function failedDeliveryFromRow(row: DeliveryRow): WebBrokerRouteAttempt {
 }
 
 function queryDeliveryAttemptRows(limit: number, cursor: BrokerCursor | null, since?: number): DeliveryAttemptRow[] {
-  const tsExpression = sqlTimestampMsExpression("da.created_at");
-  const sortIdExpression = "'attempt:' || da.id";
-  const predicates: string[] = [];
-  const params: SQLQueryBindings[] = [];
-  if (typeof since === "number") {
-    predicates.push(`${tsExpression} >= ?`);
-    params.push(since);
-  }
-  const cursorFilter = cursorPredicate(cursor, tsExpression, sortIdExpression);
-  if (cursorFilter.sql) {
-    predicates.push(cursorFilter.sql);
-    params.push(...cursorFilter.params);
-  }
-  params.push(limit);
-
-  return db()
-    .prepare(
-      `SELECT
+  const query = epochArmsPage({
+    column: "da.created_at",
+    idColumn: "da.id",
+    limit,
+    since,
+    cursor,
+    sortIdExpression: "'attempt:' || da.id",
+    buildArm: (arm, where) => `SELECT
          da.id,
-         ${sortIdExpression} AS sort_id,
-         ${tsExpression} AS ts,
+         'attempt:' || da.id AS sort_id,
+         ${sqlEpochArmMs("da.created_at", arm)} AS ts,
          da.delivery_id,
          da.attempt,
          da.status,
@@ -625,11 +678,9 @@ function queryDeliveryAttemptRows(limit: number, cursor: BrokerCursor | null, si
        LEFT JOIN messages m ON m.id = d.message_id
        LEFT JOIN actors ac ON ac.id = d.target_id
        LEFT JOIN invocations inv ON inv.id = d.invocation_id
-       ${whereClause(predicates)}
-       ORDER BY ts DESC, da.id ASC
-       LIMIT ?`,
-    )
-    .all(...params) as DeliveryAttemptRow[];
+       ${where}`,
+  });
+  return db().prepare(query.sql).all(...query.params) as DeliveryAttemptRow[];
 }
 
 function deliveryAttemptFromRow(row: DeliveryAttemptRow): WebBrokerRouteAttempt {
@@ -687,9 +738,6 @@ export function queryBrokerDiagnostics(opts?: {
   const now = Date.now();
   const since = now - windowMs;
   const rowSince = opts?.scopeRowsToWindow ? since : undefined;
-  const messageCreatedAtExpression = sqlTimestampMsExpression("m.created_at");
-  const dispatchAtExpression = sqlTimestampMsExpression("sd.dispatched_at");
-  const deliveryCreatedAtExpression = sqlTimestampMsExpression("d.created_at");
   const attemptCreatedAtExpression = sqlTimestampMsExpression("da.created_at");
   const projectionMessages = queryMessageProjectionWatermark();
 
@@ -739,18 +787,18 @@ export function queryBrokerDiagnostics(opts?: {
   };
 
   const successfulDispatchCount = countRoutedMessagesSince(since);
-  const failedQueriesCount = countSql(
-    `SELECT COUNT(*) AS count FROM scout_dispatches sd WHERE ${dispatchAtExpression} >= ?`,
+  const failedQueriesCount = countQuery(epochArmsCountSince({
+    from: "scout_dispatches sd",
+    column: "sd.dispatched_at",
     since,
-  );
-  const failedDeliveriesCount = countSql(
-    `SELECT COUNT(*) AS count
-     FROM deliveries d
-     WHERE ${deliveryCreatedAtExpression} >= ?
-       AND d.status IN (${FAILED_DELIVERY_STATUSES.map(() => "?").join(", ")})`,
+  }));
+  const failedDeliveriesCount = countQuery(epochArmsCountSince({
+    from: `deliveries d ${FAILED_DELIVERY_INDEX_HINT}`,
+    column: "d.created_at",
     since,
-    ...FAILED_DELIVERY_STATUSES,
-  );
+    predicates: [`d.status IN (${FAILED_DELIVERY_STATUSES.map(() => "?").join(", ")})`],
+    params: [...FAILED_DELIVERY_STATUSES],
+  }), FAILED_DELIVERY_INDEX_HINT);
   const deliveryAttemptsCount = countSql(
     `SELECT COUNT(*) AS count FROM delivery_attempts da WHERE ${attemptCreatedAtExpression} >= ?`,
     since,
@@ -762,10 +810,11 @@ export function queryBrokerDiagnostics(opts?: {
        AND da.status = 'failed'`,
     since,
   );
-  const dialogueCount = countSql(
-    `SELECT COUNT(*) AS count FROM messages m WHERE ${messageCreatedAtExpression} >= ?`,
+  const dialogueCount = countQuery(epochArmsCountSince({
+    from: "messages m",
+    column: "m.created_at",
     since,
-  );
+  }));
   const hours = Math.max(windowMs / 3_600_000, 1);
   const failureCount = failedQueriesCount + failedDeliveriesCount + failedDeliveryAttempts;
   const attemptCount = successfulDispatchCount + failureCount;
