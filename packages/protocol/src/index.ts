@@ -105,6 +105,7 @@ export * from "./search.js";
 export * from "./integrations.js";
 export * from "./vercel-board.js";
 export * from "./vercel-board-dispatch.js";
+export * from "./chat-summary.js";
 export * from "./slack-manifest.js";
 
 export * from "./room-listening.js";

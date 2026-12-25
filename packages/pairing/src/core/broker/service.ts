@@ -22,6 +22,8 @@ import { mkdir, readFile, unlink, writeFile } from "node:fs/promises";
 import { basename, join, resolve } from "node:path";
 
 import {
+  type ChatSummaryKind,
+  type ChatSummaryPage,
   buildScoutReturnAddress as buildScoutReturnAddressRecord,
   type ScoutSessionInputReceipt,
   conversationNaturalKey,
@@ -1711,6 +1713,29 @@ export async function readScoutBrokerConversation(
     };
   } catch {
     return { reachable: false };
+  }
+}
+
+/**
+ * One bounded page of this host's chats, or null where the runtime does not
+ * serve it (an older one refuses the view). An unreachable or failing runtime
+ * throws: that is not an empty list.
+ */
+export async function readScoutChatSummaries(
+  query: { kind?: ChatSummaryKind; limit: number; readers: string[] },
+  baseUrl = resolveScoutBrokerUrl(),
+): Promise<ChatSummaryPage | null> {
+  const params = new URLSearchParams({ view: "summary", limit: String(query.limit), readers: JSON.stringify(query.readers) });
+  if (query.kind) params.set("kind", query.kind);
+  try {
+    const page = await brokerReadJson<ChatSummaryPage>(baseUrl, `/v1/coordination/chats?${params}`, {
+      signal: boundedBrokerSignal(undefined, BROKER_CONTEXT_TIMEOUT_MS),
+    });
+    if (page?.schema !== "scout.chat-summary/v1" || !Array.isArray(page.items)) throw new Error("Invalid chat summary page");
+    return page;
+  } catch (error) {
+    if (error instanceof ScoutBrokerHttpError && error.status >= 400 && error.status < 500) return null;
+    throw error;
   }
 }
 
