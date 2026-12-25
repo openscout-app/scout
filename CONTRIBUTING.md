@@ -153,7 +153,7 @@ bun run test:changed --base origin/main --plan
 ```
 
 `test:groups` lists the registry. `test:group` runs named groups once, in suite
-order; `all` runs the full unit suite. `--with-dependents` adds tests for
+order. `all` runs every unit group at routine pairing depth. `--with-dependents` adds tests for
 packages that depend on the named packages.
 
 `test:changed` uses the merge base of `origin/main` (or `--base <ref>`) and

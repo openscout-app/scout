@@ -1,3 +1,4 @@
+import fcntl
 import os
 from pathlib import Path
 import subprocess
@@ -59,6 +60,16 @@ class QueueTest(unittest.TestCase):
         self.assertEqual(build.wait(timeout=8), 0)
         self.assertEqual(order.read_text().splitlines(), ["active", "final", "ordinary"])
         self.assertEqual(pending(), 0)
+
+    def test_final_can_pass_a_legacy_waiter_with_a_process_local_timestamp(self):
+        queue = self.root / "queue"
+        queue.mkdir(mode=0o700)
+        # A live old waiter with a fresh, process-relative ticket sees the
+        # final as first. Hold its ticket as it would while yielding the slot.
+        with (queue / "1-build-legacy.wait").open("xb") as legacy:
+            fcntl.flock(legacy, fcntl.LOCK_EX)
+            self.assertEqual(self.launch("final", "--land", "--timeout", "0").wait(timeout=5), 0)
+            self.assertEqual((self.root / "order").read_text(), "final\n")
 
     def test_dry_run_and_exit_status(self):
         self.assertEqual(self.launch("skip", "--dry-run").wait(timeout=5), 0)

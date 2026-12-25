@@ -39,8 +39,13 @@ def first_waiter(now):
                     continue
         except FileNotFoundError:
             continue
-        stamp, priority, _ = path.name.split("-", 2)
-        urgent = priority == "land" or now - int(stamp) >= AGE_NS
+        stamp, priority, identity = path.name.split("-", 2)
+        # Older clients read only the first two fields. Their timestamps may
+        # start at process launch, so subtracting one from host uptime can
+        # promote a brand-new ticket above --land. The old client then yields
+        # to --land and both wait forever. Let old clients age themselves.
+        aged = identity.startswith("v2-") and now - int(stamp) >= AGE_NS
+        urgent = priority == "land" or aged
         waiting.append((not urgent, int(stamp), path))
     return min(waiting)[2] if waiting else None
 
@@ -68,7 +73,7 @@ def main():
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
         parser.error("queue directory must be private and owned by this user")
     start = time.monotonic()
-    key = f"{queue_time_ns()}-{priority}-{uuid.uuid4().hex}"
+    key = f"{queue_time_ns()}-{priority}-v2-{uuid.uuid4().hex}"
     temp = ROOT / (key + ".new")
     ticket = ROOT / (key + ".wait")
     with (ROOT / "slot").open("a+") as slot, temp.open("xb") as marker:
