@@ -69,6 +69,14 @@ import {
   bytesToHex,
 } from "../security/index.ts";
 import type { ServerWebSocket } from "bun";
+import {
+  emitRpcTrace,
+  isTracedRpcMethod,
+  markRpcIngress,
+  rpcTraceEnabled,
+  safeRpcId,
+  type RpcIngress,
+} from "./rpc-trace.ts";
 
 // ---------------------------------------------------------------------------
 // Types
@@ -98,6 +106,8 @@ interface SocketState {
   transport?: SecureTransport;
   deviceId?: string;
   credentialBinding?: object;
+  /** Arrival stamp of the frame being decrypted; set only while tracing. */
+  ingress?: RpcIngress;
   secureTransport?: boolean;
   trustedPeer?: boolean;
 }
@@ -261,9 +271,7 @@ export function startBridgeServer(
                   return;
                 }
 
-                handleRPC(bridge, req, state).then((res) => {
-                  transport.send(JSON.stringify(res));
-                });
+                void dispatchRPC(bridge, req, state, (json) => transport.send(json), state.ingress);
               },
 
               onError: (err) => {
@@ -303,9 +311,12 @@ export function startBridgeServer(
         if (secure && state?.transport) {
           // Feed raw bytes into the SecureTransport (handshake or encrypted data).
           const data = typeof raw === "string" ? raw : new Uint8Array(raw);
+          state.ingress = markRpcIngress(data, "direct");
           state.transport.receive(data);
+          state.ingress = undefined;
         } else {
           // Plaintext mode — handle JSON-RPC directly.
+          const ingress = markRpcIngress(typeof raw === "string" ? raw : new Uint8Array(raw), "plaintext");
           const text = typeof raw === "string" ? raw : new TextDecoder().decode(raw);
           let req: RPCRequest;
           try {
@@ -316,9 +327,7 @@ export function startBridgeServer(
           }
 
           const connState = socketState.get(ws);
-          handleRPC(bridge, req, connState).then((res) => {
-            ws.send(JSON.stringify(res));
-          });
+          void dispatchRPC(bridge, req, connState, (json) => ws.send(json), ingress);
         }
       },
 
@@ -348,6 +357,65 @@ function normalizeBridgeRpcContext(input?: string | BridgeRpcContext): BridgeRpc
   if (!input) return {};
   if (typeof input === "string") return { deviceId: input };
   return input;
+}
+
+/**
+ * Run an RPC and send its response. Behaves exactly like
+ * `handleRPC(...).then((res) => send(JSON.stringify(res)))` unless tracing is
+ * on and the method is a traced read, in which case it also times each phase.
+ */
+export function dispatchRPC(
+  bridge: Bridge,
+  req: RPCRequest,
+  rpcContext: string | BridgeRpcContext | undefined,
+  send: (json: string) => void,
+  ingress?: RpcIngress,
+): Promise<void> {
+  if (!ingress || !isTracedRpcMethod(req?.method) || !rpcTraceEnabled()) {
+    return handleRPC(bridge, req, rpcContext).then((res) => send(JSON.stringify(res)));
+  }
+  return tracedDispatch(bridge, req, rpcContext, send, ingress);
+}
+
+async function tracedDispatch(
+  bridge: Bridge,
+  req: RPCRequest,
+  rpcContext: string | BridgeRpcContext | undefined,
+  send: (json: string) => void,
+  ingress: RpcIngress,
+): Promise<void> {
+  const dispatchAt = performance.now();
+  let loopWaitMs = 0;
+  setImmediate(() => { loopWaitMs = performance.now() - dispatchAt; });
+  const base = {
+    method: req.method,
+    rpcId: safeRpcId(req.id),
+    transport: ingress.transport,
+    ingressMs: dispatchAt - ingress.at,
+    requestBytes: ingress.frameBytes,
+  };
+  let res: RPCResponse;
+  try {
+    res = await handleRPC(bridge, req, rpcContext);
+  } catch (error) {
+    const now = performance.now();
+    emitRpcTrace({
+      ...base, ok: false, errorCode: "throw", loopWaitMs,
+      handlerMs: now - dispatchAt, encodeMs: 0, sendMs: 0, totalMs: now - ingress.at,
+      responseBytes: 0, sentAtMs: Date.now(),
+    });
+    throw error;
+  }
+  const handlerDone = performance.now();
+  const json = JSON.stringify(res);
+  const encoded = performance.now();
+  send(json);
+  const sent = performance.now();
+  emitRpcTrace({
+    ...base, ok: !res.error, errorCode: res.error?.code, loopWaitMs,
+    handlerMs: handlerDone - dispatchAt, encodeMs: encoded - handlerDone, sendMs: sent - encoded,
+    totalMs: sent - ingress.at, responseBytes: Buffer.byteLength(json), sentAtMs: Date.now(),
+  });
 }
 
 export async function handleRPC(

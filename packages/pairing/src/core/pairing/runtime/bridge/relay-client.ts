@@ -15,7 +15,8 @@ import { watchSharedScoutMessages } from "./broker-message-fanout.ts";
 // because it scanned the QR code containing the bridge's public key.
 
 import type { Bridge } from "./bridge.ts";
-import { handleRPC } from "./server.ts";
+import { dispatchRPC, handleRPC } from "./server.ts";
+import { markRpcIngress, type RpcIngress } from "./rpc-trace.ts";
 import { bridgeRouter } from "./router.ts";
 import { callTRPCProcedure, getErrorShape, getTRPCErrorFromUnknown, isTrackedEnvelope, TRPCError, type TrackedEnvelope } from "@trpc/server";
 import { isObservable, observableToAsyncIterable } from "@trpc/server/observable";
@@ -102,6 +103,8 @@ interface RelayPeerState {
   publicKey?: string;
   admitted?: boolean;
   awaitingAdmission?: AbortController;
+  /** Arrival stamp of the frame being decrypted; set only while tracing. */
+  ingress?: RpcIngress;
 }
 
 // ---------------------------------------------------------------------------
@@ -374,7 +377,9 @@ export function connectToRelay(
       sendRelayClose(clientId, 4002, "Transport reset");
       return;
     }
+    if (peer) peer.ingress = markRpcIngress(payload, "relay");
     peer?.transport.receive(payload);
+    if (peer) peer.ingress = undefined;
   }
 
   function createSecurePeer(clientId: string, pattern?: HandshakePattern): RelayPeerState | undefined {
@@ -835,12 +840,12 @@ export function connectToRelay(
         relayUrls: [qrPayload.relay, ...(qrPayload.fallbackRelays ?? [])],
       }, peer.subscriptions);
     } else {
-      void handleRPC(bridge, req, {
+      void dispatchRPC(bridge, req, {
         deviceId: peer.deviceId,
         credentialBinding: peer.credentialBinding,
         secureTransport: true,
         trustedPeer: peer.trustedPeer,
-      }).then((res) => send(JSON.stringify(res)));
+      }, send, peer.ingress);
     }
   }
 
