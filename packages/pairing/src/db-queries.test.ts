@@ -5003,18 +5003,20 @@ describe("web polling query plans", () => {
       expect(queries.some(({ sql }) => /COUNT\(|delivery_attempts/.test(sql))).toBe(false);
       const plans = queries.map(({ sql, params }) => prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...params as any[])
         .map((row: any) => row.detail).join("\n"));
-      // Each history read range-seeks its raw timestamp index once per epoch
-      // arm (milliseconds, legacy seconds) instead of walking a CASE index.
-      for (const [plan, alias, index, column] of [
-        [plans[0]!, "sd", "idx_scout_dispatches_dispatched_at", "dispatched_at"],
-        [plans[1]!, "d", "idx_deliveries_created_at", "created_at"],
-        [plans[2]!, "m", "idx_messages_created_at", "created_at"],
+      // Dispatches and messages range-seek their folded NOT NULL epoch-seek
+      // indexes in a single seek; deliveries still uses two raw-timestamp arms.
+      for (const [plan, alias, index] of [
+        [plans[0]!, "sd", "idx_dispatches_epoch_seek_id"],
+        [plans[2]!, "m", "idx_messages_epoch_seek_id"],
       ] as const) {
-        expect(plan).toContain(`SEARCH ${alias} USING INDEX ${index} (${column}>?)`);
-        expect(plan).toContain(`SEARCH ${alias} USING INDEX ${index} (${column}<?)`);
+        expect(plan).toContain(`SEARCH ${alias} USING INDEX ${index} (<expr>>?)`);
         expect(plan).not.toMatch(new RegExp(`\\bSCAN ${alias}\\b`));
-        expect(plan).not.toContain("_epoch");
+        expect(plan).not.toContain("TEMP B-TREE");
       }
+      expect(plans[1]!).toContain("SEARCH d USING INDEX idx_deliveries_created_at (created_at>?)");
+      expect(plans[1]!).toContain("SEARCH d USING INDEX idx_deliveries_created_at (created_at<?)");
+      expect(plans[1]!).not.toMatch(/\bSCAN d\b/);
+      expect(plans[1]!).not.toContain("_epoch");
       expect(plans[3]).toContain("idx_invocations_state");
       expect(plans[3]).not.toContain("TEMP B-TREE");
       queries.length = 0;
