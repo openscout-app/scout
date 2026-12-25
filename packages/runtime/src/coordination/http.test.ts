@@ -13,6 +13,7 @@ import { openSpineKernel } from "../spine/index.js";
 import { WORK_EDGES_BATCH_SQL, WORK_ROWS_SQL } from "../spine/work-codec.js";
 import { MIRROR_COORDINATION_SQL, SpinePeerMirror } from "../spine/peer-mirror.js";
 import type { SpineCommand } from "../spine/types.js";
+import { CHAT_SUMMARY_SQL } from "./chat-summary.js";
 import { CoordinationReads } from "./http.js";
 import { LiveSet } from "./live-set.js";
 import { chatSurface, inboxSurface, workSurface } from "./projection.js";
@@ -311,6 +312,17 @@ test("the projection refuses browser, forwarded, remote and restricted principal
   }
 });
 
+test("the chat summary view keeps the local boundary and refuses what it does not know", () => {
+  const { get } = setup();
+  expect(get("chats?view=summary&kind=direct&limit=1000").body).toMatchObject({ schema: "scout.chat-summary/v1", items: [] });
+  for (const bad of ["kind=system", "limit=0", "limit=1001", "limit=1&limit=2", "readers=operator", "readers=[1]", "reach=my_hosts"]) {
+    expect([bad, get("chats?view=summary&" + bad).status]).toEqual([bad, 400]);
+  }
+  // Without the view, `chats` answers as before, and it still knows no other.
+  expect(get("chats").body.schema).toBe("scout.coordination/v1");
+  expect(get("chats?view=other").status).toBe(400);
+});
+
 // History is mostly finished work. Reads must cost the same at 500 or 50,000 rows.
 const ROWS = 5_000;
 const OPEN = 25;
@@ -390,6 +402,10 @@ test("every coordination read uses an index, never a table scan", () => {
     [MIRROR_COORDINATION_SQL.work.page, [2 ** 53, 21], spine], [MIRROR_COORDINATION_SQL.work.ties, [5], spine],
     [MIRROR_COORDINATION_SQL.byId, ["a", "work"], spine], [MIRROR_COORDINATION_SQL.workCounts, ['["peer"]'], spine],
     [SQL.spineChanges, [5, 21], spine], [SQL.auxChanges, [5, 21], aux], [SQL.auxFloor, [], aux], [SQL.recentAsks, [64], spine],
+    [CHAT_SUMMARY_SQL.window, [5, 2 ** 53, "", 21], spine], [CHAT_SUMMARY_SQL.changes, [5, 21], spine],
+    [CHAT_SUMMARY_SQL.messages, ['["a"]'], spine], [CHAT_SUMMARY_SQL.rooms, ['["a"]'], spine], [CHAT_SUMMARY_SQL.quiet, ["direct", 21], spine],
+    [CHAT_SUMMARY_SQL.conversations, ['["a"]'], spine], [CHAT_SUMMARY_SQL.cursors, ['["a"]', '["operator"]'], spine],
+    [CHAT_SUMMARY_SQL.bodies, ['["a"]'], spine], [CHAT_SUMMARY_SQL.actors, ['["a"]'], spine], [CHAT_SUMMARY_SQL.endpoints, ['["a"]', 21], spine],
     [SQL.flightAsks, ['["a","b"]'], spine], [SQL.deliveryAsks, ['["a","b"]'], spine],
   ];
   for (const [sql, params, db] of plans) {

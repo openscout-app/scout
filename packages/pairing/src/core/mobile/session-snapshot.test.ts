@@ -23,6 +23,7 @@ afterAll(() => {
 
 const {
   getScoutMobileAgents,
+  getScoutMobileSessions,
   getScoutMobileRuntimeCapabilities,
   getScoutMobileActivity,
   getScoutMobileConversations,
@@ -39,6 +40,7 @@ import { SQLiteControlPlaneStore } from "../../../../runtime/src/sqlite-store.ts
 
 let broker: ReturnType<typeof Bun.serve> | undefined;
 let snapshotRequests = 0;
+const originalPublicUrl = process.env.OPENSCOUT_BROKER_URL;
 const originalBrokerUrl = process.env.OPENSCOUT_BROKER_INTERNAL_URL;
 const originalSocketPath = process.env.OPENSCOUT_BROKER_SOCKET_PATH;
 let fixtureRoot = "";
@@ -56,6 +58,8 @@ afterEach(() => {
     broker.stop(true);
     broker = undefined;
   }
+  if (originalPublicUrl === undefined) delete process.env.OPENSCOUT_BROKER_URL;
+  else process.env.OPENSCOUT_BROKER_URL = originalPublicUrl;
   if (originalBrokerUrl === undefined) delete process.env.OPENSCOUT_BROKER_INTERNAL_URL;
   else process.env.OPENSCOUT_BROKER_INTERNAL_URL = originalBrokerUrl;
   if (originalSocketPath === undefined) delete process.env.OPENSCOUT_BROKER_SOCKET_PATH;
@@ -87,6 +91,18 @@ test("mobile runtime capabilities hide the duplicate Grok harness", async () => 
   const catalog = await getScoutMobileRuntimeCapabilities(undefined, async () => null);
   expect(catalog.harnesses.map((harness) => harness.id)).not.toContain("grok");
   expect(catalog.harnesses.map((harness) => harness.id)).toContain("grok-acp");
+});
+
+test("mobile agent and session lists report an unavailable runtime", async () => {
+  installBrokerSnapshot(null);
+  await expect(getScoutMobileAgents()).rejects.toThrow("unavailable");
+  await expect(getScoutMobileSessions()).rejects.toThrow("unavailable");
+});
+
+test("mobile agent and session lists accept a successful empty snapshot", async () => {
+  installBrokerSnapshot({ agents: {}, conversations: {}, messages: {} });
+  expect(await getScoutMobileAgents()).toEqual([]);
+  expect(await getScoutMobileSessions()).toEqual([]);
 });
 
 test("mobile Comms reports a failed runtime read instead of clearing saved rows", async () => {
@@ -410,17 +426,20 @@ function installBrokerSnapshot(snapshot: unknown) {
     hostname: "127.0.0.1",
     port: 0,
     async fetch(request) {
+      if (snapshot === null) {
+        snapshotRequests++;
+        return new Response("unavailable", { status: 503 });
+      }
       switch (new URL(request.url).pathname) {
         case "/health": return Response.json(await service.readHealth());
         case "/v1/node": return Response.json(await service.readNode());
         case "/v1/head":
           snapshotRequests++;
-          if (snapshot === null) return new Response("unavailable", { status: 503 });
           break;
         }
       return respondSpineSnapshot(new URL(request.url), await service.readSnapshot(), await service.readNode())
         ?? new Response("unexpected broker route", { status: 404 });
     },
   });
-  process.env.OPENSCOUT_BROKER_INTERNAL_URL = broker.url.origin;
+  process.env.OPENSCOUT_BROKER_URL = process.env.OPENSCOUT_BROKER_INTERNAL_URL = broker.url.origin;
 }
