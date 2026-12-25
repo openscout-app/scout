@@ -28,6 +28,26 @@ import {
   type SpineReceiptCompactionResult,
 } from "./receipt-compaction.js";
 import {
+  compactBodyPageInTx,
+  SPINE_BODY_COMPACTION_CYCLE_MS,
+  SPINE_BODY_COMPACTION_MAX_BATCH,
+  SPINE_BODY_COMPACTION_PAGE_SQL,
+  SPINE_BODY_COMPACTION_START,
+  SPINE_BODY_COMPACTION_UPDATE_SQL,
+  type SpineBodyCompactionCursor,
+  type SpineBodyCompactionResult,
+} from "./body-compaction.js";
+import {
+  compactLogKeysInTx,
+  fullLogKeyHeld,
+  SPINE_LOG_FULL_KEY_SQL,
+  SPINE_LOG_KEY_EXPIRE_SQL,
+  SPINE_LOG_KEY_MAX_BATCH,
+  SPINE_LOG_KEY_PAGE_SQL,
+  spineLogKey,
+  type SpineLogKeyCompactionResult,
+} from "./log-keys.js";
+import {
   applySpineWriterPragmas,
   initializeSpineSchema,
   preflightSpineSchemaVersion,
@@ -95,7 +115,7 @@ export const SPINE_INSERT_LOG_CMD_SQL = "INSERT INTO log (ts, coll, id, rev, op,
 export const SPINE_INSERT_LOG_GC_SQL = "INSERT INTO log (ts, coll, id, rev, op, idem) VALUES (?1, 'endpoint', ?2, ?3, 'del', NULL)";
 export const SPINE_INSERT_RECEIPT_SQL =
   "INSERT INTO request_receipt (requester_id, operation, request_id, payload_hash, seq, coll, record_id, rev, result_json, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)";
-/** Replay window. After expiry log.idem still rejects duplicate writes. */
+/** Replay window. After expiry log.idem still rejects duplicate writes until log retention passes the row. */
 export const SPINE_RECEIPT_RETENTION_DEFAULT_MS = 24 * 60 * 60 * 1000;
 /** Broker request receipts outlive command receipts, whatever the configured command window. */
 export function spineRequestLedgerRetentionMs(retentionMs: number): number {
@@ -290,7 +310,13 @@ export function buildSpineWriterAuditQueries(): SpineAuditQueryEntry[] {
     { name: "writer.log_retention_delete", sql: SPINE_LOG_RETENTION_DELETE_SQL, params: [0, 250] },
     { name: "writer.journal_sync_read", sql: SPINE_JOURNAL_SYNC_READ_SQL, params: [] },
     { name: "writer.journal_sync_write", sql: SPINE_JOURNAL_SYNC_WRITE_SQL, params: ["{}"] },
-    { name: "writer.insert_log_cmd", sql: SPINE_INSERT_LOG_CMD_SQL, params: [100, "node", "n1", 1, "put", '["a","node.put","k"]'] },
+    { name: "writer.insert_log_cmd", sql: SPINE_INSERT_LOG_CMD_SQL, params: [100, "node", "n1", 1, "put", "k"] },
+    { name: "writer.log_full_key", sql: SPINE_LOG_FULL_KEY_SQL, params: ['["a","node.put","k"]'] },
+    // Its update reads a json_each list, so log-keys.test.ts checks that plan.
+    { name: "writer.log_key_page", sql: SPINE_LOG_KEY_PAGE_SQL, params: [SPINE_LOG_KEY_MAX_BATCH] },
+    { name: "writer.log_key_expire", sql: SPINE_LOG_KEY_EXPIRE_SQL, params: [0, 250] },
+    { name: "writer.body_compaction_page", sql: SPINE_BODY_COMPACTION_PAGE_SQL, params: [SPINE_BODY_COMPACTION_START.conversationId, SPINE_BODY_COMPACTION_START.seq, SPINE_BODY_COMPACTION_MAX_BATCH] },
+    { name: "writer.body_compaction_update", sql: SPINE_BODY_COMPACTION_UPDATE_SQL, params: ["", 0, "c1", 1] },
     { name: "writer.insert_log_gc", sql: SPINE_INSERT_LOG_GC_SQL, params: [100, "e1", 2] },
     { name: "writer.prune_receipts", sql: SPINE_PRUNE_RECEIPTS_SQL, params: [1000, SPINE_SHADOW_WATERMARK_OP, SPINE_RECEIPT_PRUNE_DEFAULT_BATCH] },
     { name: "writer.request_ledger_read", sql: SPINE_REQUEST_LEDGER_READ_SQL, params: ["b:a1", "deliver", "req_probe"] },
@@ -345,7 +371,6 @@ type ReceiptRow = {
 };
 
 type PrePreparedMessage = {
-  bodyInline: string | null;
   bodyBlobSha256: string | null;
   bodyBytes: number;
   previewText: string;
@@ -954,6 +979,7 @@ export class SpineWriter {
   /** Resume cursor of the delivery retention walk; `after` is null at the start of a walk. */
   private deliveryRetentionCursor: { after: { updatedAt: number; id: string } | null; restartAt: number } = { after: null, restartAt: 0 };
   private receiptCompactionCursor: { after: SpineReceiptCompactionCursor | null; restartAt: number } = { after: null, restartAt: 0 };
+  private bodyCompactionCursor: { after: SpineBodyCompactionCursor | null; restartAt: number } = { after: null, restartAt: 0 };
   private closed = false;
 
   constructor(options: SpineOpenOptions) {
@@ -1362,6 +1388,7 @@ export class SpineWriter {
    * change cursor behind the new minimum gets 410 `cursor_compacted` and
    * re-pages from a snapshot, as with `compactLog`. The head row always stays.
    * `min_retained_seq` is the resume cursor, so kept rows are passed once.
+   * A kept row gives up its idempotency key, as a deleted one does.
    */
   compactLogRetention(options: SpineLogRetentionOptions): SpineLogRetentionResult {
     if (this.closed) throw new Error("SpineWriter is closed.");
@@ -1384,6 +1411,7 @@ export class SpineWriter {
       if (examined === 0) return { examined: 0, deleted: 0, minRetainedSeq: head.minSeq, hasMore: false };
       this.db.query(SPINE_LOG_RETENTION_DELETE_SQL).run(head.minSeq, upTo);
       const deleted = this.db.query<{ n: number }>(SPINE_CHANGES_SQL).get()?.n ?? 0;
+      if (deleted < examined) this.db.query(SPINE_LOG_KEY_EXPIRE_SQL).run(head.minSeq, upTo);
       this.db.query(SPINE_UPDATE_MIN_RETAINED_SEQ_SQL).run(upTo);
       return { examined, deleted, minRetainedSeq: upTo, hasMore: examined === limit };
     });
@@ -1464,6 +1492,37 @@ export class SpineWriter {
       : { after: step.last, restartAt: 0 };
     if (seq !== null) this.notifyHead(seq);
     return { examined: step.examined, deleted: step.deleted, cycleComplete: step.cycleComplete };
+  }
+
+  /**
+   * One bounded step that shortens the full idempotency keys older builds left
+   * in the log. A row log retention has already passed loses its key instead.
+   * Once none are left, a step is one index seek.
+   */
+  compactLogKeys(options: { limit?: number } = {}): SpineLogKeyCompactionResult {
+    if (this.closed) throw new Error("SpineWriter is closed.");
+    const limit = Math.max(1, Math.min(SPINE_LOG_KEY_MAX_BATCH, Math.floor(options.limit ?? SPINE_LOG_KEY_MAX_BATCH)));
+    return this.inImmediateTx(() => compactLogKeysInTx(this.db, { minRetainedSeq: readSpineHead(this.db).minSeq, limit }));
+  }
+
+  /**
+   * One bounded step that empties the second copy of message text, where the
+   * record holds the same text. No reader sees a difference, so no rev moves
+   * and nothing is logged.
+   */
+  compactMessageBodies(options: { limit?: number; now?: number } = {}): SpineBodyCompactionResult {
+    if (this.closed) throw new Error("SpineWriter is closed.");
+    const now = options.now ?? Date.now();
+    const cursor = this.bodyCompactionCursor;
+    if (cursor.after === null && now < cursor.restartAt) return { examined: 0, deleted: 0, cycleComplete: true };
+    const limit = Math.max(1, Math.min(SPINE_BODY_COMPACTION_MAX_BATCH, Math.floor(options.limit ?? SPINE_BODY_COMPACTION_MAX_BATCH)));
+    const { last, ...step } = this.inImmediateTx(() =>
+      compactBodyPageInTx(this.db, { after: cursor.after ?? SPINE_BODY_COMPACTION_START, limit }));
+    // Move the cursor only once the step has committed.
+    this.bodyCompactionCursor = step.cycleComplete
+      ? { after: null, restartAt: now + SPINE_BODY_COMPACTION_CYCLE_MS }
+      : { after: last, restartAt: 0 };
+    return step;
   }
 
   /**
@@ -1633,7 +1692,6 @@ export class SpineWriter {
       }
       const existingContent = this.blobs.readUtf8(sha) ?? "";
       return {
-        bodyInline: null,
         bodyBlobSha256: sha,
         bodyBytes: actualBytes,
         previewText: makePreview(existingContent),
@@ -1649,7 +1707,6 @@ export class SpineWriter {
     if (bodyBytes > this.inlineBodyLimitBytes || jsonEncodedBytes > this.inlineBodyLimitBytes) {
       const blob = this.blobs.writeUtf8(bodyText);
       return {
-        bodyInline: null,
         bodyBlobSha256: blob.sha256,
         bodyBytes: blob.bytes,
         previewText,
@@ -1658,7 +1715,6 @@ export class SpineWriter {
       };
     }
     return {
-      bodyInline: bodyText,
       bodyBlobSha256: null,
       bodyBytes,
       previewText,
@@ -1708,20 +1764,20 @@ export class SpineWriter {
     // Reserve the key before state-dependent checks so even immutable retries
     // report expiry. A rejected command rolls back the log insert with the batch.
     const nextRev = currentRev + 1;
+    // log.idem is UNIQUE, so a key whose receipt was pruned by retention can never
+    // be applied a second time while its log row holds it. Say so instead of
+    // surfacing a raw constraint error; the original result is no longer stored.
+    const expired = () => new SpineError(
+      409,
+      "idempotency_expired",
+      `Idempotency key "${idemKey}" was already committed for (${rawRequester ?? "<anonymous>"}, ${cmd.op}); its receipt has expired, so the original result can no longer be replayed.`,
+      { requesterId: rawRequester, operation: cmd.op, idem: idemKey },
+    );
+    if (fullLogKeyHeld(this.db, scopedIdem)) throw expired();
     try {
-      this.db.query(SPINE_INSERT_LOG_CMD_SQL).run(now, coll, id, nextRev, logOp, scopedIdem);
+      this.db.query(SPINE_INSERT_LOG_CMD_SQL).run(now, coll, id, nextRev, logOp, spineLogKey(scopedIdem));
     } catch (error) {
-      // log.idem is UNIQUE, so a key whose receipt was pruned by retention can never
-      // be applied a second time while its log row exists. Say so instead of
-      // surfacing a raw constraint error; the original result is no longer stored.
-      if (error instanceof Error && /UNIQUE constraint failed: log\.idem/.test(error.message)) {
-        throw new SpineError(
-          409,
-          "idempotency_expired",
-          `Idempotency key "${idemKey}" was already committed for (${rawRequester ?? "<anonymous>"}, ${cmd.op}); its receipt has expired, so the original result can no longer be replayed.`,
-          { requesterId: rawRequester, operation: cmd.op, idem: idemKey },
-        );
-      }
+      if (error instanceof Error && /UNIQUE constraint failed: log\.idem/.test(error.message)) throw expired();
       throw error;
     }
     const seq = this.db.query<{ seq: number }>(SPINE_LAST_INSERT_ROWID_SQL).get()!.seq;
@@ -1944,7 +2000,9 @@ export class SpineWriter {
     const persisted: SpineMessageRecord = { ...rec, seq: effectiveSeq };
     this.upsert("message", ["conversation_id", "seq"], {
       conversation_id: rec.conversationId, seq: effectiveSeq, id: rec.id, actor_id: rec.actorId,
-      origin_node_id: rec.originNodeId, msg_class: rec.class, body: prepared.bodyInline,
+      origin_node_id: rec.originNodeId, msg_class: rec.class,
+      // The record holds the text; see body-compaction.ts. The table's CHECK wants a non-NULL column here.
+      body: prepared.bodyBlobSha256 ? null : "",
       body_ref_only: prepared.bodyBlobSha256 ? 1 : 0,
       body_blob_sha256: prepared.bodyBlobSha256, body_bytes: prepared.bodyBytes,
       reply_to_message_id: rec.replyToMessageId ?? null, visibility: rec.visibility, policy: rec.policy,

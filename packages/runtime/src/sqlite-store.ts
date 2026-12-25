@@ -5,6 +5,12 @@ import {
   type AuxPayloadStep,
   type AuxPayloadStepOptions,
 } from "./aux-payload-compaction.js";
+import {
+  runAuxRegistryStep,
+  type AuxRegistryCursors,
+  type AuxRegistryStep,
+  type AuxRegistryStepOptions,
+} from "./aux-registry-retention.js";
 import type { SpineReaderPool } from "./spine/reader.js";
 import { decodeWorkEvent, decodeWorkRead, readWorkRow } from "./spine/work-codec.js";
 import { projectFlightRecord } from "@openscout/protocol";
@@ -1842,6 +1848,7 @@ export class SQLiteControlPlaneStore {
   private dispatchJobRetentionCursor: { updatedAt: number; id: string } | null = null;
   private readonly legacyRetentionCursors: LegacyRetentionCursors = new Map();
   private readonly auxPayloadCursors: AuxPayloadCursors = new Map();
+  private readonly auxRegistryCursors: AuxRegistryCursors = new Map();
   /** True when core entities live in Spine and this file is auxiliary. */
   private spinePrimary = false;
 
@@ -2649,6 +2656,8 @@ export class SQLiteControlPlaneStore {
     for (const row of agents) {
       const actor = snapshot.actors[row.id];
       if (!actor) continue;
+      // Registry retention keeps an agent's metadata on its agent row only.
+      actor.metadata ??= parseJson<Record<string, unknown> | undefined>(row.metadata_json, undefined);
 
       snapshot.agents[row.id] = {
         ...actor,
@@ -6873,6 +6882,12 @@ export class SQLiteControlPlaneStore {
   compactPayloadStep(options: AuxPayloadStepOptions): AuxPayloadStep {
     if (!this.spinePrimary) return { examined: 0, deleted: 0, cycleComplete: true };
     return runAuxPayloadStep(this.db, this.auxPayloadCursors, options);
+  }
+
+  /** One bounded step that retires registry rows Spine no longer has; see `runAuxRegistryStep`. */
+  pruneRegistryStep(options: AuxRegistryStepOptions): AuxRegistryStep {
+    if (!this.spinePrimary) return { examined: 0, deleted: 0, cycleComplete: true };
+    return runAuxRegistryStep(this.db, this.auxRegistryCursors, options);
   }
 
   /** Prune aged `activity_items` rows beyond the rolling retention horizon. */

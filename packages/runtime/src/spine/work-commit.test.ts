@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { computeSwarmBackEdges, type CollaborationEvent, type WorkItemRecord } from "@openscout/protocol";
-import { openSpineKernel, type SpineKernel } from "./index.js";
+import { openSpineKernel, spineLogKey, type SpineKernel } from "./index.js";
 import { SpineWriter } from "./writer.js";
 import {
   canonicalizeWorkRecord,
@@ -208,11 +208,11 @@ describe("work.commit", () => {
       eventIds: ["evt_c"],
       reopenedWorkIds: [],
     });
-    const logs = kernel.writer.db.query<{ seq: number; coll: string; id: string; rev: number; idem: string | null }>(
+    const logs = kernel.writer.db.query<{ seq: number; coll: string; id: string; rev: number; idem: Uint8Array | null }>(
       "SELECT seq, coll, id, rev, idem FROM log ORDER BY seq",
     ).all().slice(before);
     expect(logs.map(({ coll, id, rev }) => [coll, id, rev])).toEqual([["work", "w_a", 1], ["work", "w_rich", 1], ["work_event", "evt_c", 1]]);
-    expect(logs[0]!.idem).toBe(JSON.stringify(["agent.lead", "work.commit", "create:w_a,w_rich"]));
+    expect(logs[0]!.idem).toEqual(spineLogKey(JSON.stringify(["agent.lead", "work.commit", "create:w_a,w_rich"])));
     expect(logs.slice(1).every((row) => row.idem === null)).toBe(true);
     expect(result.seq).toBe(logs.at(-1)!.seq);
 

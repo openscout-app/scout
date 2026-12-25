@@ -40,11 +40,11 @@ function withStore(seed: (db: ControlPlaneSqliteDatabase) => void): void {
   }
 }
 
-function addMessage(db: ControlPlaneSqliteDatabase, input: { id: string; seq: number; body: string; at: number; replyTo?: string; metadata?: Record<string, unknown> }): void {
+function addMessage(db: ControlPlaneSqliteDatabase, input: { id: string; seq: number; body: string; at: number; replyTo?: string; metadata?: Record<string, unknown>; secondCopy?: boolean }): void {
   db.query(
     `INSERT INTO message (conversation_id, seq, id, actor_id, origin_node_id, msg_class, body, reply_to_message_id, visibility, policy, created_at, rev, data_json)
      VALUES ('conv-1', ?, ?, 'agent-a', 'node-1', 'agent', ?, ?, 'workspace', 'durable', ?, 1, ?)`,
-  ).run(input.seq, input.id, input.body, input.replyTo ?? null, input.at, JSON.stringify({ id: input.id, body: input.body, metadata: input.metadata ?? {} }));
+  ).run(input.seq, input.id, input.secondCopy ? input.body : "", input.replyTo ?? null, input.at, JSON.stringify({ id: input.id, body: input.body, metadata: input.metadata ?? {} }));
 }
 
 function addInvocation(db: ControlPlaneSqliteDatabase, id: string, task: string, at: number): void {
@@ -119,6 +119,16 @@ test("case folding and JSON escaping do not hide literal record text", () => {
   expect(searchScoutRecords("50%_off").hitCount).toBe(1);
   expect(searchScoutRecords("50%_of_").hitCount).toBe(0);
   expect(["café", '"50%_off"'].map(q => searchScoutRecords(q).hitCount)).toEqual([1, 1]);
+});
+
+test("finds a message whether or not its row still holds a second copy of the text", () => {
+  withStore((db) => {
+    addMessage(db, { id: "msg-old", seq: 1, body: "Copper lantern, older row", at: 1_000, secondCopy: true });
+    addMessage(db, { id: "msg-new", seq: 2, body: "Copper lantern, newer row", at: 2_000 });
+  });
+  expect(searchScoutRecords("copper lantern").hits.map(({ id, snippet }) => [id, snippet])).toEqual([
+    ["msg-new", "Copper lantern, newer row"], ["msg-old", "Copper lantern, older row"],
+  ]);
 });
 
 test("a long pasted query does not overflow the SQLite expression tree", () => {

@@ -19,6 +19,7 @@ import {
   type ScoutFeedWorkState,
 } from "@openscout/protocol";
 
+import { spineInlineBodySql } from "./spine/body-compaction.js";
 import type { SpineReaderPool } from "./spine/reader.js";
 import { SPINE_CONVERSATION_ACTIVITY_SQL } from "./spine/schema.js";
 import type { ControlPlaneSqliteDatabase } from "./sqlite-adapter.js";
@@ -213,7 +214,7 @@ const PICK_COLUMNS = `cr.id, cr.title, cr.state, cr.acceptance_state, cr.owner_i
   FROM collaboration_records cr
   LEFT JOIN collaboration_records parent ON parent.id = cr.parent_id`;
 const PICK_ORDER = "ORDER BY cr.updated_at DESC, cr.id DESC";
-const MESSAGE_COLUMNS = "m.id, m.created_at, m.body, m.body_ref_only, m.body_blob_sha256";
+const MESSAGE_COLUMNS = `m.id, m.created_at, ${spineInlineBodySql("m")} AS body, m.body_ref_only, m.body_blob_sha256`;
 const arg = (field: string) => `json_extract(j.value, '$.${field}')`;
 
 /**
