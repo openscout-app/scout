@@ -23,7 +23,7 @@ All eight pages live in [`packages/cli/src/mcp/apps/`](../packages/cli/src/mcp/a
 
 | Resource URI | Attached tools | What the card shows |
 | --- | --- | --- |
-| `ui://scout/flight-tail.html` | `ask`, `work_start`, `flight_get`, `wait` | Where an ask is: Sent, Picked up, Working, Done; the last three events; the answer or error once it finishes. It follows the ask live. Cancel shows while the ask is queued or waking. Open work. |
+| `ui://scout/flight-tail.html` | `ask`, `work_start`, `flight_get`, `wait` | The Work card: one line per task with its title, how it stands and for how long. The newest card of a chat lists the chat's active and recent tasks. See [The Work card](#the-work-card). |
 | `ui://scout/radar.html` | `session_radar`, `session_peek`, `host_list` | Sessions that need the operator, then sessions working, at most five rows. Pick a row and Peek for a short brief (goal, blockers, last steps). Refresh rereads that session, including on a remote host. For `host_list`, which machines answer. |
 | `ui://scout/rooms.html` | `message_inbox`, `message_channel`, `broker_feed`, `room_read`, `room_convene`, `chat_status`, `chat_catch_up` | The five latest messages, or the rooms an agent listens to with unread counts. Channel reads show the resolved name and conversation ID. Refresh repeats the requested channel read; failures are distinct from empty history. Replies go through the chat. |
 | `ui://scout/viewport.html` | `scua_status`, `scua_drive_status`, `scua_screenshot`, `scua_layer_snapshot`, `scua_wm_windows` | One capture with its caption, one status line, the drive leases, or the windows. No actions. |
@@ -33,6 +33,28 @@ All eight pages live in [`packages/cli/src/mcp/apps/`](../packages/cli/src/mcp/a
 | `ui://scout/artifacts.html` | `artifact_view` (`aux_pane` and `global` entrypoints) | An overview of this machine: how many sessions need the operator, how many are working, open decisions and previews, and the three latest asks and previews. |
 
 Card results carry `_meta["openscout/build"]` (`live` or `dev`, and the version), which the card shows in its footer, and, where web links are enabled, `_meta["openscout/web"]`, the web origin of the instance that answered, so links open the right Scout. When the Scout runtime does not answer, the result carries `_meta["openscout/runtime"] = "unavailable"` and the card shows how to install and start Scout instead of an error.
+
+## The Work card
+
+`ui://scout/flight-tail.html` draws one 28px line per task, in the order they were sent. One task takes 34px. Two or more share a header with the counts and a link to Scout, and five take 175px.
+
+- **Title.** The work record's title, then the flight's own title, then the agent's short name. Session ids and host names never stand in for a title.
+- **Status.** The last thing the agent said it was doing, else the last command it ran. Token counts, acknowledgements and other transcript markers are not steps. A task that goes on while a part of it waits still reads as working, with an amber notch and what the part waits on: `1 of 4 waiting on Chrome`, or `1 question waiting`. A task that waits as a whole gets an amber ring and an amber label.
+- **Details.** Select a row to open it in place: the open question and its options, each part and what it waits on and since when, the last three steps, the answer or error, Cancel while the task is queued or waking, and Open work.
+- **Questions are read-only.** Only the operator may answer a decision (`POST /v1/decisions/answer` checks it), and an MCP server never acts as the operator. The card shows the question and links to the Scout inbox.
+
+### One card per chat
+
+A host opens a card for each tool call, so a chat that sends five asks holds five cards. The newest one lists the tasks of the chat: every unfinished task from the last day and every task that finished in the last 30 minutes, at most five, then "N more in Scout". Asks belong to one chat when they carry the same requester session id. An ask without one shows only its own task, because one agent id can cover many chats. The members of a `work_start` run share one line and appear as its parts.
+
+An older card folds away when a newer card is on screen and lists its task. A card counts as on screen while it keeps refreshing: a newer card that has been silent for 10 minutes no longer hides older ones. A task that the newest card does not list keeps its own card, so folding never hides a task.
+
+- **The host honours zero height.** The folded card draws nothing and reports a height of 0 through `ui/notifications/size-changed`. The spacing that the host puts around the frame can remain.
+- **The host ignores zero height or sets a minimum.** After 700 ms the card checks its frame. If the frame is still open, the card shows one line, "Moved to the newer Work card", with Show. Show brings the task back and keeps that card open. The host decides how tall the frame around that line is.
+
+The server orders cards by `_meta["openscout/card-at"]`, the time at which the tool result was made, so the order survives a reload of the chat. The list of open cards is in the memory of the MCP server. After a restart the cards report again and settle the same way. Guest connections get only their own task.
+
+`scout_flight_tail` takes an optional `card` (`at`, `idle`, `pinned`). With it, the result carries `ledger`: the rows, or that a newer card has them. A finished or folded card sends `idle`, which reads nothing from the runtime.
 
 ## Zero-token app-only tools
 

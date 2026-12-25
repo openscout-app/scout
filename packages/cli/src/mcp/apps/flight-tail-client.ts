@@ -2,60 +2,47 @@
  * The Work card (`ui://scout/flight-tail.html`), shown by `ask`, `work_start`,
  * `flight_get` and `wait`.
  *
- * It answers "where is my ask": four steps, the last three events, and the
- * answer once there is one. It follows the ask live until it finishes. Cancel
- * shows only while the ask can still be cancelled (queued or waking).
+ * One line per task: what it is, how it stands and for how long. A row opens
+ * under itself. The newest card of a chat lists the chat's active and recent
+ * tasks and follows them live. An older card folds away once a newer one lists
+ * its task: it asks the host for zero height, and where the host keeps the
+ * frame open it leaves one line that can bring the task back.
  */
 import type { CallToolResult } from "./host-bridge.ts";
-import { Card, age, empty, esc, group, header, plural, resultText, rows, runtimeUnavailable, skeleton, type Row, type Tone } from "./card.ts";
-import { cleanInlineStatus, isConciseInlineMode, pickConciseStatus } from "./flight-tail-inline.ts";
-import { harnessKey, harnessName } from "./ui-kit.ts";
-import { workContext } from "./work-context.ts";
-import { workLink } from "./work-link.ts";
+import { Card, esc, resultText, runtimeUnavailable } from "./card.ts";
+import { isEnded, type LedgerMark, type LedgerRow, type WorkLedger } from "./ledger-row.ts";
+import { ledgerHtml, noteHtml, stubHtml } from "./ledger-view.ts";
+import { openWorkLink, workLink } from "./work-link.ts";
 
-type Phase = "queued" | "waking" | "running" | "waiting" | "completed" | "failed" | "cancelled";
-type Event = { ts?: number; kind?: string; source?: string; summary?: string };
+const CARD_AT_META_KEY = "openscout/card-at";
+/** Long enough for a host to animate a frame closed. */
+const FOLD_CHECK_MS = 700;
 
-type Work = {
-  flightId: string | null;
-  workId: string | null;
-  phase: Phase;
-  canCancel: boolean;
-  title: string | null;
-  targetDisplayName: string | null;
-  target: string | null;
-  host: string | null;
-  harness: string | null;
-  answer: string | null;
-  error: string | null;
-  waitingOn: string | null;
-  startedAt: number | null;
-  completedAt: number | null;
-  workUrl: string | null;
-  followUrl: string | null;
-  members: number;
-  events: Event[];
-};
-
-const TERMINAL: Phase[] = ["completed", "failed", "cancelled"];
-
-let work: Work | null = null;
+let rows: LedgerRow[] = [];
+let more = 0;
+/** The task this card was opened for, and when. */
+let flightId: string | null = null;
+let at: number | undefined;
+/** listed: rows. folded: a newer card has the task. stub: folded, in a host that keeps the frame open. */
+let place: "listed" | "folded" | "stub" = "listed";
+let pinned = false;
+let open: string | null = null;
 let failure: { text: string; down: boolean } | null = null;
 let notice: string | null = null;
+let link: string | null = null;
 let cancelling = false;
-let expanded = false;
 let timer: ReturnType<typeof setTimeout> | null = null;
 let quiet = 0;
 let errors = 0;
-let followStarted = 0;
+let changedAt = Date.now();
+let painted: string | null = null;
 
 const card = new Card("Work", draw);
+// The frame draws again after this returns.
 card.onSelect = (key) => {
-  if (key === "toggle") {
-    expanded = !expanded;
-    card.selected = null;
-    card.render();
-  }
+  card.selected = null;
+  if (key) act(key);
+  painted = draw();
 };
 
 function str(value: unknown): string | null {
@@ -70,213 +57,215 @@ function obj(value: unknown): Record<string, any> {
   return value && typeof value === "object" ? (value as Record<string, any>) : {};
 }
 
-function phaseOf(raw: unknown, state: unknown): Phase {
-  const value = String(raw ?? state ?? "").toLowerCase();
-  if (["queued", "waking", "running", "waiting", "completed", "failed", "cancelled"].includes(value)) return value as Phase;
-  if (value === "done" || value === "succeeded") return "completed";
-  if (value === "error" || value === "timed_out") return "failed";
-  if (value === "canceled") return "cancelled";
-  if (value === "active" || value === "working" || value === "streaming") return "running";
-  return "queued";
-}
+const MARKS: Record<string, [LedgerMark, string]> = {
+  running: ["working", "Working"], waiting: ["waiting", "Waiting"], completed: ["done", "Done"], failed: ["failed", "Failed"], cancelled: ["cancelled", "Cancelled"],
+};
 
-/** Merges whichever of the receipt, lookup and snapshot shapes a result carries. */
-function merge(sc: Record<string, any>, prev: Work | null): Work {
+/** The card's own task as the tool's result tells it, until the server sends the rows. */
+function ownRow(sc: Record<string, any>): LedgerRow {
   const ids = obj(sc.ids);
   const flight = obj(sc.flight);
   const meta = obj(flight.metadata);
   const links = obj(sc.links);
-  const phase = phaseOf(sc.phase ?? flight.phase, sc.state ?? flight.state);
-  const terminal = TERMINAL.includes(phase) || sc.terminal === true;
-  const topology = obj(sc.topology);
-  const events = Array.isArray(sc.events) ? (sc.events as Event[]) : prev?.events ?? [];
+  const [mark, status] = MARKS[String(sc.phase ?? flight.phase ?? sc.state ?? flight.state)] ?? ["starting", "Sent"];
+  const target = str(sc.targetAgentId) ?? str(ids.targetAgentId) ?? str(flight.targetAgentId);
+  // A session id is no name, so its display name stands in. A prompt never does.
+  const name = (target?.startsWith("session-") ? str(sc.targetDisplayName) ?? str(meta.targetDisplayName) : target)?.split(".")[0] ?? null;
+  const title = str(sc.title) ?? str(flight.title) ?? str(meta.title);
+  const id = str(sc.flightId) ?? str(ids.flightId) ?? str(flight.id) ?? str(obj(sc.topology).members?.[0]?.flightId);
   return {
-    flightId: str(sc.flightId) ?? str(ids.flightId) ?? str(flight.id) ?? prev?.flightId ?? null,
-    workId: str(sc.workId) ?? str(ids.workId) ?? str(meta.workId) ?? prev?.workId ?? null,
-    phase: terminal && !TERMINAL.includes(phase) ? "completed" : phase,
-    canCancel: typeof sc.canCancel === "boolean" ? sc.canCancel && !terminal : phase === "queued" || phase === "waking",
-    ...workContext(sc, prev),
-    target: str(sc.targetAgentId) ?? str(ids.targetAgentId) ?? str(flight.targetAgentId) ?? prev?.target ?? null,
-    host: str(sc.hostName) ?? str(sc.host) ?? prev?.host ?? null,
-    answer: str(sc.output) ?? str(sc.summary) ?? str(flight.output) ?? str(flight.summary) ?? prev?.answer ?? null,
-    error: str(sc.error) ?? str(flight.error) ?? null,
-    waitingOn: str(sc.waitingOn) ?? null,
-    startedAt: num(sc.startedAt) ?? num(flight.startedAt) ?? prev?.startedAt ?? null,
-    completedAt: num(sc.completedAt) ?? num(flight.completedAt) ?? prev?.completedAt ?? null,
-    workUrl: str(sc.workUrl) ?? str(links.work) ?? prev?.workUrl ?? null,
-    followUrl: str(sc.followUrl) ?? str(links.follow) ?? prev?.followUrl ?? null,
-    members: typeof topology.memberCount === "number" ? topology.memberCount : prev?.members ?? 0,
-    events,
+    key: id ?? "task",
+    flightId: id,
+    title: title ?? name ?? "Scout task",
+    name: title ? name : null,
+    harness: str(sc.harness) ?? str(obj(meta.dispatchAck).harness) ?? str(meta.harness),
+    host: null,
+    mark,
+    status,
+    lead: null,
+    onYou: false,
+    since: num(sc.completedAt) ?? num(flight.completedAt) ?? num(sc.startedAt) ?? num(flight.startedAt),
+    canCancel: false,
+    wait: null,
+    said: isEnded(mark) ? str(sc.output) ?? str(flight.output) ?? str(sc.error) ?? str(flight.error) : null,
+    parts: [],
+    questions: [],
+    latest: [],
+    workUrl: str(sc.workUrl) ?? str(links.work),
+    followUrl: str(sc.followUrl) ?? str(links.follow),
   };
 }
 
-function steps(w: Work): string {
-  const index = { queued: 0, waking: 1, running: 2, waiting: 2, completed: 4, failed: 3, cancelled: 3 }[w.phase];
-  const labels = ["Sent", "Picked up", w.phase === "waiting" ? "Waiting" : "Working", w.phase === "failed" ? "Failed" : w.phase === "cancelled" ? "Cancelled" : "Done"];
-  return `<div class="c-steps">${labels
-    .map((label, i) => {
-      const cls = i < index ? "done" : i === index ? (w.phase === "failed" && i === 3 ? "bad" : "now") : "";
-      return `<div class="c-step ${cls}">${esc(label)}</div>`;
-    })
-    .join("")}</div>`;
-}
-
-function eventTone(e: Event): Tone {
-  const kind = String(e.kind ?? "").toLowerCase();
-  if (kind.includes("fail") || kind.includes("error")) return "bad";
-  if (kind.includes("wait") || kind.includes("approval")) return "need";
-  return "done";
-}
-
-function who(w: Work): string | null {
-  const key = harnessKey(w.harness);
-  const label = !w.target || /^session-/i.test(w.target) ? w.targetDisplayName ?? w.target : w.target;
-  return [label, key ? harnessName(key) : w.harness, w.host].filter(Boolean).join(" · ") || null;
-}
-
-function toggleDetails(): void {
-  expanded = !expanded;
-  card.selected = null;
-  card.render();
-}
-
-function shortId(id: string | null): string | null {
-  if (!id) return null;
-  const parts = id.split("-");
-  return parts.length >= 2 ? parts[parts.length - 1] ?? id : id.slice(-6);
-}
-
 function draw(): string {
+  // Rings drawn at different times still turn together.
+  document.documentElement.style.setProperty("--l-phase", `${-(Math.round(performance.now()) % 2400)}ms`);
   if (failure) {
     if (failure.down) return card.noRuntime("Following an ask");
-    return header("Work") + empty("Scout could not read this ask.", failure.text) + card.footer(null, [openWork()]);
+    return noteHtml(`Scout could not read this task. ${failure.text}`);
   }
-  if (!work) return header("Work", null, "sending…") + skeleton(1);
-  const w = work;
-  const terminal = TERMINAL.includes(w.phase);
-  const by = who(w);
-  const elapsed = w.startedAt ? age(w.startedAt) : "";
-  const fresh = terminal ? (w.completedAt ? `${w.phase} ${age(w.completedAt)} ago` : w.phase) : elapsed ? `${w.phase} · ${elapsed}` : w.phase;
-  const cancelAction = w.canCancel && !terminal && w.flightId && card.can("tools")
-    ? { id: "cancel", label: cancelling ? "Cancelling…" : "Cancel", disabled: cancelling, run: cancel }
-    : null;
-
-  if (isConciseInlineMode(expanded, card.displayMode)) {
-    const concise = pickConciseStatus(w);
-    const meta = [
-      concise.summary,
-      w.members > 1 ? plural(w.members, "worker") : null,
-      w.events.length > 0 ? plural(w.events.length, "step") : null,
-    ].filter((part): part is string => Boolean(part));
-    const row: Row = {
-      key: "toggle",
-      tone: concise.tone,
-      title: w.title ?? by ?? "Ask",
-      meta,
-      detail: concise.detail,
-      age: age(concise.latestTs ?? (terminal ? w.completedAt : w.startedAt)),
-    };
-    const footerNote = notice ?? (w.flightId ? `id ${shortId(w.flightId)}` : null);
-    return header("Work", by ?? shortId(w.flightId), fresh)
-      + rows([row])
-      + card.footer(footerNote, [
-        cancelAction ?? { id: "details", label: "Details", run: toggleDetails },
-        openWork(),
-      ]);
-  }
-
-  const recent = w.events.slice(-3).reverse().map((e): Row => ({
-    tone: eventTone(e),
-    title: cleanInlineStatus(str(e.summary), w.phase) ?? str(e.kind) ?? "Event",
-    meta: [str(e.source)],
-    age: age(e.ts),
-  }));
-  let body = `<div class="c-title">${esc(w.title ?? "Ask")}</div>`;
-  if (by) body += `<div class="c-ctx" title="${esc(w.target ?? "")}">${esc(by)}${w.members > 1 ? ` · ${esc(plural(w.members, "worker"))}` : ""}</div>`;
-  body += steps(w);
-  if (w.phase === "waiting" && w.waitingOn) body += `<div class="c-ask">${esc(w.waitingOn)}</div>`;
-  if (terminal && (w.error || w.answer)) body += `<div class="c-code">${esc((w.phase === "failed" ? w.error ?? w.answer : w.answer ?? w.error) ?? "")}</div>`;
-  if (recent.length) body += group("Latest") + rows(recent);
-  return header("Work", w.flightId, fresh)
-    + body
-    + card.footer(notice, [
-      cancelAction ?? (card.displayMode !== "fullscreen" ? { id: "compact", label: "Compact", run: toggleDetails } : null),
-      openWork(),
-    ]);
+  if (place !== "listed") return place === "stub" ? stubHtml() : "";
+  if (!rows.length) return noteHtml("Sending…");
+  const build = card.build;
+  return ledgerHtml({
+    rows, more, open, notice, cancelling, canCall: card.can("tools"), web: Boolean(card.web),
+    build: build?.stale ? `Scout ${build.version}, ${build.diskVersion} is installed` : build?.channel === "dev" ? `dev ${build.version}` : null,
+  }) + (link ? `<div class="c-link-fallback">Open this link in a browser: <span class="c-sel">${esc(link)}</span></div>` : "");
 }
 
-function openWork() {
-  const url = work ? workLink(work) : null;
-  return url ? { id: "open", label: "Open work", primary: true, run: () => card.open(url) } : null;
-}
-
-async function cancel(): Promise<void> {
-  if (!work?.flightId) return;
-  cancelling = true;
+/** Draws only what changed, so a refresh does not take the focus, the selection or the running rings. */
+function paint(): void {
+  const html = draw();
+  if (html === painted) return;
+  painted = html;
+  const focused = (document.activeElement as HTMLElement | null)?.dataset?.key;
   card.render();
+  if (focused) document.querySelector<HTMLElement>(`[data-key="${CSS.escape(focused)}"]`)?.focus();
+}
+
+/** A frame at zero height may never draw, and the size watcher waits for a drawn frame. */
+function sendHeight(): void {
+  const root = document.documentElement;
+  root.style.height = "max-content";
+  const height = Math.ceil(root.getBoundingClientRect().height);
+  root.style.height = "";
+  void card.app.sendSizeChanged({ width: Math.ceil(window.innerWidth), height });
+}
+
+function move(to: typeof place): void {
+  if (place === to) return;
+  place = to;
+  paint();
+  sendHeight();
+}
+
+function fold(): void {
+  if (place !== "listed") return;
+  move("folded");
+  setTimeout(() => {
+    if (place === "folded" && window.innerHeight > 1) move("stub");
+  }, FOLD_CHECK_MS);
+}
+
+function act(key: string): void {
+  const [verb, id] = [key.split(":", 1)[0], key.slice(key.indexOf(":") + 1)];
+  if (verb === "row") {
+    open = open === id ? null : id;
+    notice = link = null;
+    requestAnimationFrame(() => document.querySelector(".l-detail")?.animate({ opacity: [0, 1] }, 150));
+  } else if (verb === "cancel") {
+    void cancel(id);
+  } else if (verb === "show") {
+    pinned = true;
+    move("listed");
+    schedule(0);
+  } else {
+    const row = rows.find((entry) => entry.key === id);
+    const url = verb === "open" ? row && workLink(row) : card.page(verb === "answer" ? "/inbox" : "/work");
+    if (url) void openLink(new URL(url));
+  }
+}
+
+async function openLink(url: URL): Promise<void> {
+  link = (await openWorkLink(card.app, url)) === "opened" ? null : url.href;
+  paint();
+}
+
+async function cancel(id: string): Promise<void> {
+  if (cancelling) return;
+  cancelling = true;
+  paint();
   try {
-    const result = await card.call({ name: "scout_flight_cancel", arguments: { flightId: work.flightId } });
+    const result = await card.call({ name: "scout_flight_cancel", arguments: { flightId: id } });
     const sc = obj(result.structuredContent);
-    notice = str(sc.detail) ?? (sc.ok ? "Cancel requested." : resultText(result, 160) || "Scout could not cancel this ask.");
+    notice = sc.ok ? "Cancel requested." : str(sc.detail) ?? (resultText(result, 160) || "Scout could not cancel this task.");
   } catch {
-    notice = "Scout could not cancel this ask.";
+    notice = "Scout could not cancel this task.";
   }
   cancelling = false;
-  card.render();
+  paint();
   schedule(0);
 }
 
+const isLive = () => place === "listed" && rows.some((row) => !isEnded(row.mark));
+
+/** A live card reads its tasks. A finished or folded one only asks whether it is still the newest. */
 function delay(): number {
-  if (errors) return [5_000, 10_000, 20_000][Math.min(errors - 1, 2)];
-  if (quiet >= 2) return [4_000, 7_000, 12_000][Math.min(quiet - 2, 2)];
-  return 2_500;
+  if (errors) return [5_000, 10_000, 20_000, 60_000][Math.min(errors - 1, 3)]!;
+  if (place !== "listed") return 5 * 60_000;
+  if (!isLive()) return Date.now() - changedAt < 10 * 60_000 ? 15_000 : 60_000;
+  // After an hour without a change, once a minute still shows the finish.
+  return quiet < 2 ? 2_500 : quiet > 300 ? 60_000 : [4_000, 7_000, 12_000][Math.min(quiet - 2, 2)]!;
 }
 
 function schedule(ms = delay()): void {
   if (timer) clearTimeout(timer);
-  timer = null;
-  if (!work?.flightId || TERMINAL.includes(work.phase) || !card.can("tools")) return;
-  if (Date.now() - followStarted > 60 * 60_000) return;
-  timer = setTimeout(poll, ms);
+  timer = flightId && card.can("tools") ? setTimeout(() => void poll(), ms) : null;
 }
+
+let started = false;
 
 async function poll(): Promise<void> {
   timer = null;
-  if (!work?.flightId) return;
-  if (document.hidden) {
-    schedule(2_500);
-    return;
-  }
+  if (document.hidden) return;
+  const idle = started && !isLive();
   try {
-    const result = await card.call({ name: "scout_flight_tail", arguments: { flightId: work.flightId, limit: 15 } });
+    const result = await card.call({
+      name: "scout_flight_tail",
+      arguments: { flightId, card: { ...(at ? { at } : {}), ...(idle ? { idle } : {}), ...(pinned ? { pinned } : {}) } },
+    });
     if (result.isError) throw new Error("tail");
-    const before = JSON.stringify([work.phase, work.events.length, work.answer]);
-    work = merge(obj(result.structuredContent), work);
-    const after = JSON.stringify([work.phase, work.events.length, work.answer]);
-    quiet = before === after ? quiet + 1 : 0;
+    const ledger = obj(result.structuredContent).ledger as WorkLedger | undefined;
     errors = 0;
-    card.render();
+    if (ledger?.superseded) {
+      fold();
+    } else if (ledger?.rows?.length) {
+      show(ledger.rows, ledger.more);
+    } else if (idle && place !== "listed") {
+      // The newer card is gone. Read the tasks before showing them.
+      started = false;
+      return schedule(0);
+    } else {
+      paint();
+    }
+    started = true;
   } catch {
     errors += 1;
   }
   schedule();
 }
 
+function show(next: LedgerRow[], hidden: number): void {
+  const same = JSON.stringify(next) === JSON.stringify(rows);
+  quiet = same ? quiet + 1 : 0;
+  if (!same) changedAt = Date.now();
+  // The first rows know a task only by its flight.
+  if (open && !next.some((row) => row.key === open)) open = next.find((row) => row.flightId === open)?.key ?? null;
+  rows = next;
+  more = hidden;
+  if (place === "listed") paint();
+  else move("listed");
+}
+
 function hydrate(result: CallToolResult): void {
+  at = num(obj(result._meta)[CARD_AT_META_KEY]) ?? at;
   if (result.isError) {
     failure = { text: resultText(result, 240) || "Scout did not answer.", down: runtimeUnavailable(result) };
-    card.render();
+    paint();
     return;
   }
   failure = null;
-  work = merge(obj(result.structuredContent), work);
-  followStarted = followStarted || Date.now();
-  card.render();
+  const own = ownRow(obj(result.structuredContent));
+  flightId = own.flightId ?? flightId;
+  if (!rows.length) rows = [own];
+  paint();
   schedule(0);
 }
 
 document.addEventListener("visibilitychange", () => {
-  if (!document.hidden && work && !TERMINAL.includes(work.phase)) schedule(0);
+  if (document.hidden) return;
+  changedAt = Date.now();
+  // Let the newest card report first, or this one would open for a moment.
+  schedule(place === "listed" ? 0 : 3_000);
 });
 
 card.start({ result: hydrate });
