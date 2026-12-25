@@ -66,7 +66,7 @@ describe("NOT NULL epoch indexes", () => {
 });
 
 describe("superseded IS NULL epoch indexes", () => {
-  const DROPPED = ["idx_messages_epoch_id", "idx_delivery_attempts_epoch_id"];
+  const DROPPED = ["idx_messages_epoch_id", "idx_delivery_attempts_epoch_id", "idx_dispatches_epoch_id"];
   const epochIndexes = (database: Database): string[] =>
     (database.query("SELECT name FROM sqlite_schema WHERE type = 'index' AND name GLOB 'idx_*_epoch_id' ORDER BY name").all() as Array<{ name: string }>)
       .map((row) => row.name);
@@ -76,10 +76,13 @@ describe("superseded IS NULL epoch indexes", () => {
     const fresh = epochIndexes(database);
     for (const name of DROPPED) expect(fresh).not.toContain(name);
 
-    // The store as the previous release left it: both indexes, and no 0044 in the ledger.
+    // The store before 0044 dropped the first two and 0045 the third: all three
+    // indexes, and neither migration in the ledger (1798176218011 is 0044's).
     database.exec(`CREATE INDEX idx_messages_epoch_id ON messages (${epochMs("created_at")} DESC, id)`);
     database.exec(`CREATE INDEX idx_delivery_attempts_epoch_id ON delivery_attempts (${epochMs("created_at")} DESC, id)`);
-    database.exec("DELETE FROM __drizzle_migrations WHERE created_at = (SELECT MAX(created_at) FROM __drizzle_migrations)");
+    database.exec(`CREATE INDEX idx_dispatches_epoch_id ON scout_dispatches (${epochMs("dispatched_at")} DESC, id)`);
+    database.exec("DELETE FROM __drizzle_migrations WHERE created_at >= 1798176218011");
+    expect(epochIndexes(database)).toEqual([...fresh, ...DROPPED].sort());
     migrateControlPlaneDatabaseSchema(database);
     expect(epochIndexes(database)).toEqual(fresh);
     database.close();
@@ -89,16 +92,6 @@ describe("superseded IS NULL epoch indexes", () => {
     for (const name of DROPPED) {
       expect(CONTROL_PLANE_INDEX_DDL.some((sql) => sql.includes(name))).toBe(false);
     }
-  });
-
-  test("idx_dispatches_epoch_id stays while the web task list orders undelivered asks by it", () => {
-    // packages/web/server/db/asks.ts in the apps repository, readDispatches.
-    // Without the index this page scans and sorts every dispatch.
-    const database = migrated();
-    const sql = `SELECT sd.id, ${epochMs("sd.dispatched_at")} AS at FROM scout_dispatches sd
-      WHERE sd.invocation_id IS NULL ORDER BY at DESC, sd.id DESC LIMIT 50`;
-    expect(planText(database, sql, [])).toStartWith("SCAN sd USING INDEX idx_dispatches_epoch_id");
-    database.close();
   });
 });
 

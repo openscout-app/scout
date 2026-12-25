@@ -909,7 +909,6 @@ export const scoutDispatchesTable = sqliteTable("scout_dispatches", {
   dispatchedAt: integer("dispatched_at").notNull(),
   payloadJson: text("payload_json").notNull(),
 }, (table) => [
-  index("idx_dispatches_epoch_id").on(sql`CASE WHEN dispatched_at IS NULL THEN NULL WHEN CAST(dispatched_at AS REAL) < 1000000000000 THEN CAST(CAST(dispatched_at AS REAL) * 1000 AS INTEGER) ELSE CAST(dispatched_at AS INTEGER) END DESC`, table.id),
   index("idx_scout_dispatches_dispatched_at").on(desc(table.dispatchedAt)),
   index("idx_scout_dispatches_conversation_ts").on(table.conversationId, desc(table.dispatchedAt)),
 ]);
