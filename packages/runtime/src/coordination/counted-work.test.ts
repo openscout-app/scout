@@ -13,6 +13,7 @@ import { join } from "node:path";
 import type { CollaborationRecord, WorkItemRecord } from "@openscout/protocol";
 
 import { FEED_WORK_SQL, queryFeedWorkFromSpine } from "../feed-work.js";
+import { SpineBrokerStore } from "../spine-broker-store.js";
 import type { Verdict } from "../sql-gate.js";
 import { SQLiteControlPlaneStore } from "../sqlite-store.js";
 import { openSpineKernel } from "../spine/index.js";
@@ -72,7 +73,7 @@ function open(phase: Phase, n: number) {
     flight("run" + i, "ask" + i, "running");
     put({ op: "delivery.put", record: { id: "d" + i, invocationId: "ask" + i, targetId: "worker", transport: "local_socket", status: "completed" } });
     // An ask with no work item.
-    ask("solo" + i, { conversationId: "c" + i });
+    ask("solo" + i, { conversationId: "c" + i, origin: { sessionAddress: "session:local:test" + i } });
     flight("solo-run" + i, "solo" + i, "running");
     records.push({ id: "q" + i, kind: "question", title: "Question " + i, createdById: "worker", acceptanceState: "none",
       nextMoveOwnerId: "operator", createdAt: START, updatedAt: tick(), state: "open",
@@ -181,6 +182,18 @@ describe.each(["aux", "spine"] as const)("coordination reads with work in %s", (
     if (!stores.has(n)) stores.set(n, open(phase, n));
     return stores.get(n)!;
   };
+
+  if (phase === "spine") test("session history seeks only the requested origin", () => {
+    compare("session history", n => {
+      const store = new SpineBrokerStore({ kernel: at(n).kernel, aux: null });
+      const sample = sampled(() => {
+        const rows = [...store.invocationsForRef("session:test1")];
+        expect(rows.map(inv => store.pageFlight(inv)?.id)).toEqual(["solo-run1"]);
+      });
+      expect(planRefusals(sample, allowed)).toEqual([]);
+      return sample;
+    }, { statements: 3 });
+  }, 120_000);
 
   test.each(COORDINATION)("%s costs the same at 40 and at 400", (name, path, statements) => {
     compare(`${name} (${phase})`, (n) => {

@@ -104,7 +104,6 @@ export type BrokerDurableRecordStoreOptions = {
   authorizeReplyCompletion?: (invocation: InvocationRequest, reply: MessageRecord) => boolean;
   runtime: RuntimeRecordStore;
   durableStore: DurableStore;
-  knownInvocations: Map<string, InvocationRequest>;
   invocationDispatchJobFor?: (jobId: string) => BrokerInvocationDispatchJob | null;
   /** The node record the journal last accepted. Without it every node update is journaled. */
   journaledNode?: (nodeId: string) => NodeDefinition | undefined;
@@ -1016,7 +1015,6 @@ export class BrokerDurableRecordStore {
           }
           if (completion.parent) await this.options.runtime.upsertFlight!(completion.parent, { preserveCurrent: true });
           await this.options.runtime.commitInvocation(recordedInvocation, flight);
-          this.options.knownInvocations.set(invocation.id, recordedInvocation);
         },
         { enqueueProjection: options.enqueueProjection },
       );

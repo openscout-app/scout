@@ -1834,6 +1834,8 @@ function mergePage<T extends { id: string }>(rows: T[], time: (row: T) => number
 }
 
 export class SQLiteControlPlaneStore {
+  shrinkMemory(): void { this.db.exec("PRAGMA shrink_memory"); }
+
   private readonly db: ControlPlaneSqliteDatabase;
   private readDb: ControlPlaneSqliteDatabase;
   private readonly drizzleDb: ReturnType<typeof openControlPlaneDrizzle>;

@@ -220,6 +220,12 @@ export class InMemoryControlRuntime implements ControlRuntime {
 
   private readonly bindingIdsByConversationId = new Map<ScoutId, Set<ScoutId>>();
 
+  private readonly counts = {
+    actors: 0, agents: 0, endpoints: 0, bindings: 0, conversations: 0,
+    flights: 0, invocations: 0, collaborationRecords: 0,
+  };
+  registryCounts() { return { ...this.counts }; }
+
   private readonly flightIdByInvocationId = new Map<ScoutId, ScoutId>();
 
   /**
@@ -241,6 +247,9 @@ export class InMemoryControlRuntime implements ControlRuntime {
     for (const actorId of options.retiredActorIds ?? []) {
       this.retiredActorIds.add(actorId);
     }
+    for (const key of Object.keys(this.counts) as (keyof typeof this.counts)[]) {
+      this.counts[key] = Object.keys(this.registry[key]).length;
+    }
     this.rebuildIndexes();
   }
 
@@ -255,9 +264,8 @@ export class InMemoryControlRuntime implements ControlRuntime {
    * collections, so a read that only looks up or iterates once uses `peek()`.
    */
   snapshot(): RuntimeRegistrySnapshot {
-    // createRuntimeRegistrySnapshot copies `invocations` while it fills a
-    // missing origin, so that copy is the only one taken.
-    return createRuntimeRegistrySnapshot({
+    // Origins are normalized once, at hydration or insertion.
+    return {
       nodes: { ...this.registry.nodes },
       actors: { ...this.registry.actors },
       agents: { ...this.registry.agents },
@@ -266,10 +274,10 @@ export class InMemoryControlRuntime implements ControlRuntime {
       bindings: { ...this.registry.bindings },
       messages: captureMessageRecords(this.registry.messages),
       readCursors: { ...this.registry.readCursors },
-      invocations: this.registry.invocations,
+      invocations: { ...this.registry.invocations },
       flights: { ...this.registry.flights },
       collaborationRecords: { ...this.registry.collaborationRecords },
-    });
+    };
   }
 
   /** Read-only synchronous routing view; versions invalidate derived indexes. */
@@ -295,34 +303,46 @@ export class InMemoryControlRuntime implements ControlRuntime {
   }
 
   conversation(conversationId: ScoutId): ConversationDefinition | undefined {
-    return this.registry.conversations[conversationId];
+    return this.registry.conversations[conversationId] ?? this.history?.getConversation(conversationId);
   }
 
   message(messageId: ScoutId): MessageRecord | undefined {
-    return this.registry.messages[messageId];
+    return this.registry.messages[messageId] ?? this.history?.getMessage(messageId);
   }
 
-  async readMessage(messageId: ScoutId, options?: {signal?:AbortSignal}): Promise<MessageRecord | undefined> { return readMessageRecord(this.registry.messages,messageId,options); }
+  async readMessage(messageId: ScoutId, options?: {signal?:AbortSignal}): Promise<MessageRecord | undefined> {
+    return await readMessageRecord(this.registry.messages, messageId, options) ?? this.history?.getMessage(messageId);
+  }
 
   readCursor(conversationId: ScoutId, actorId: ScoutId) {
-    return this.registry.readCursors[`${conversationId}\u0000${actorId}`];
+    return this.registry.readCursors[`${conversationId}\u0000${actorId}`] ?? this.history?.getReadCursor(conversationId, actorId);
   }
 
   collaborationRecord(recordId: ScoutId): CollaborationRecord | undefined {
-    return this.registry.collaborationRecords[recordId];
+    return this.registry.collaborationRecords[recordId] ?? this.history?.getCollaborationRecord(recordId);
+  }
+
+  private history?: Pick<import("./spine-broker-store.js").SpineBrokerStore,
+    "getReadCursor" | "getMessage" | "getFlight" | "getCurrentFlightForInvocation" | "getInvocation" | "getConversation" | "getCollaborationRecord">;
+
+  attachHistory(history: NonNullable<InMemoryControlRuntime["history"]>): void { this.history = history; }
+
+  rememberInvocation(invocation: InvocationRequest): void {
+    if (!Object.hasOwn(this.registry.invocations, invocation.id)) this.counts.invocations++;
+    this.registry.invocations[invocation.id] = invocation.origin ? invocation : { ...invocation, origin: { source: "unknown" } };
   }
 
   flight(flightId: ScoutId): FlightRecord | undefined {
-    return this.registry.flights[flightId];
+    return this.registry.flights[flightId] ?? this.history?.getFlight(flightId);
   }
 
   invocation(invocationId: ScoutId): InvocationRequest | undefined {
-    return this.registry.invocations[invocationId];
+    return this.registry.invocations[invocationId] ?? this.history?.getInvocation(invocationId);
   }
 
   flightForInvocation(invocationId: ScoutId): FlightRecord | undefined {
     const flightId = this.flightIdByInvocationId.get(invocationId);
-    return flightId ? this.registry.flights[flightId] : undefined;
+    return flightId ? this.registry.flights[flightId] : this.history?.getCurrentFlightForInvocation(invocationId);
   }
 
   bindingsForConversation(conversationId: ScoutId): ConversationBinding[] {
@@ -470,6 +490,7 @@ export class InMemoryControlRuntime implements ControlRuntime {
     const previous = this.registry.actors[actor.id];
     // Re-registration revives the identity — clear the tombstone.
     this.retiredActorIds.delete(actor.id);
+    if (!Object.hasOwn(this.registry.actors, actor.id)) this.counts.actors++;
     this.registry.actors[actor.id] = {
       id: actor.id,
       kind: actor.kind,
@@ -498,6 +519,7 @@ export class InMemoryControlRuntime implements ControlRuntime {
     // Agent registration synthesizes the actor identity — it revives the id.
     this.retiredActorIds.delete(agent.id);
     if (!this.registry.actors[agent.id]) {
+      if (!Object.hasOwn(this.registry.actors, agent.id)) this.counts.actors++;
       this.registry.actors[agent.id] = {
         id: agent.id,
         kind: agent.kind,
@@ -508,6 +530,7 @@ export class InMemoryControlRuntime implements ControlRuntime {
         createdAt: agent.createdAt ?? Date.now(),
       };
     }
+    if (!Object.hasOwn(this.registry.agents, agent.id)) this.counts.agents++;
     this.registry.agents[agent.id] = agent;
     markRoutingRegistryVersion(this.registry);
     if (!changed) return;
@@ -537,6 +560,7 @@ export class InMemoryControlRuntime implements ControlRuntime {
     // Identity-only registration synthesizes the actor — it revives the id.
     this.retiredActorIds.delete(input.id);
     if (!this.registry.actors[input.id]) {
+      if (!Object.hasOwn(this.registry.actors, input.id)) this.counts.actors++;
       this.registry.actors[input.id] = {
         id: input.id,
         kind: "agent" as const,
@@ -564,6 +588,7 @@ export class InMemoryControlRuntime implements ControlRuntime {
       metadata: input.metadata,
     };
     const changed = registrySubstanceChanged("agent", this.registry.agents[input.id], partial);
+    if (!Object.hasOwn(this.registry.agents, input.id)) this.counts.agents++;
     this.registry.agents[input.id] = partial;
     markRoutingRegistryVersion(this.registry);
     if (!changed) return;
@@ -582,6 +607,7 @@ export class InMemoryControlRuntime implements ControlRuntime {
     if (previous) {
       this.unindexEndpoint(previous);
     }
+    if (!Object.hasOwn(this.registry.endpoints, endpoint.id)) this.counts.endpoints++;
     this.registry.endpoints[endpoint.id] = endpoint;
     markRoutingRegistryVersion(this.registry);
     this.indexEndpoint(endpoint);
@@ -601,6 +627,7 @@ export class InMemoryControlRuntime implements ControlRuntime {
     if (previous && previous.agentId !== endpoint.agentId) {
       this.unindexEndpoint(previous);
     }
+    if (!Object.hasOwn(this.registry.endpoints, endpoint.id)) this.counts.endpoints++;
     this.registry.endpoints[endpoint.id] = endpoint;
     markRoutingRegistryVersion(this.registry);
     if (!previous || previous.agentId !== endpoint.agentId) {
@@ -612,6 +639,7 @@ export class InMemoryControlRuntime implements ControlRuntime {
     const endpoint = this.registry.endpoints[id];
     if (!endpoint) return;
     this.unindexEndpoint(endpoint);
+    this.counts.endpoints--;
     delete this.registry.endpoints[id];
     markRoutingRegistryVersion(this.registry);
     this.emit({
@@ -634,6 +662,7 @@ export class InMemoryControlRuntime implements ControlRuntime {
       }
     }
     if (!this.registry.agents[id]) return;
+    this.counts.agents--;
     delete this.registry.agents[id];
     markRoutingRegistryVersion(this.registry);
     // No agent.deleted control-event kind exists; endpoint.deleted per endpoint
@@ -644,6 +673,7 @@ export class InMemoryControlRuntime implements ControlRuntime {
     // Mark even when the row is already gone — the tombstone is the fact.
     this.retiredActorIds.add(id);
     if (!this.registry.actors[id]) return;
+    this.counts.actors--;
     delete this.registry.actors[id];
     markRoutingRegistryVersion(this.registry);
   }
@@ -653,14 +683,31 @@ export class InMemoryControlRuntime implements ControlRuntime {
    * emitting semantic delete tombstones.
    */
   applyHistoryRotation(evicted: {
+    conversationIds?: Iterable<string>;
+    collaborationIds?: Iterable<string>;
     messageIds: Iterable<string>;
     invocationIds: Iterable<string>;
     flightIds: Iterable<string>;
   }): void {
     const flightIds = new Set(evicted.flightIds);
     for (const id of evicted.messageIds) delete this.registry.messages[id];
-    for (const id of evicted.invocationIds) delete this.registry.invocations[id];
-    for (const id of flightIds) delete this.registry.flights[id];
+    const remove = (key: keyof typeof this.counts, ids: Iterable<string>) => {
+      for (const id of ids) {
+        if (!Object.hasOwn(this.registry[key], id)) continue;
+        delete this.registry[key][id];
+        this.counts[key]--;
+      }
+    };
+    remove("invocations", evicted.invocationIds);
+    remove("flights", flightIds);
+    remove("collaborationRecords", evicted.collaborationIds ?? []);
+    const conversations = new Set(evicted.conversationIds);
+    if (conversations.size) {
+      remove("conversations", conversations);
+      for (const [key, cursor] of Object.entries(this.registry.readCursors)) {
+        if (conversations.has(cursor.conversationId)) delete this.registry.readCursors[key];
+      }
+    }
     if (flightIds.size > 0) {
       for (const [invocationId, flightId] of this.flightIdByInvocationId) {
         if (flightIds.has(flightId)) {
@@ -686,6 +733,7 @@ export class InMemoryControlRuntime implements ControlRuntime {
         },
       };
     }
+    if (!Object.hasOwn(this.registry.conversations, conversation.id)) this.counts.conversations++;
     this.registry.conversations[conversation.id] = conversation;
     this.emit({
       id: createRuntimeId("evt"),
@@ -702,6 +750,7 @@ export class InMemoryControlRuntime implements ControlRuntime {
     if (previous) {
       this.unindexBinding(previous);
     }
+    if (!Object.hasOwn(this.registry.bindings, binding.id)) this.counts.bindings++;
     this.registry.bindings[binding.id] = binding;
     this.indexBinding(binding);
     this.emit({
@@ -716,6 +765,7 @@ export class InMemoryControlRuntime implements ControlRuntime {
 
   async upsertCollaboration(record: CollaborationRecord): Promise<void> {
     assertValidCollaborationRecord(record);
+    if (!Object.hasOwn(this.registry.collaborationRecords, record.id)) this.counts.collaborationRecords++;
     this.registry.collaborationRecords[record.id] = record;
     this.emit({
       id: createRuntimeId("evt"),
@@ -728,7 +778,7 @@ export class InMemoryControlRuntime implements ControlRuntime {
   }
 
   async appendCollaborationEvent(event: CollaborationEvent): Promise<void> {
-    const record = this.registry.collaborationRecords[event.recordId];
+    const record = this.collaborationRecord(event.recordId);
     if (!record) {
       throw new Error(`unknown collaboration record: ${event.recordId}`);
     }
@@ -750,6 +800,7 @@ export class InMemoryControlRuntime implements ControlRuntime {
     if (!options.preserveCurrent && previous && this.flightIdByInvocationId.get(previous.invocationId) === previous.id) {
       this.flightIdByInvocationId.delete(previous.invocationId);
     }
+    if (!Object.hasOwn(this.registry.flights, flight.id)) this.counts.flights++;
     this.registry.flights[flight.id] = flight;
     if (!options.preserveCurrent) this.flightIdByInvocationId.set(flight.invocationId, flight.id);
     this.emit({
@@ -775,7 +826,7 @@ export class InMemoryControlRuntime implements ControlRuntime {
     message: MessageRecord,
     options: { localOnly?: boolean } = {},
   ): DeliveryIntent[] {
-    const conversation = this.registry.conversations[message.conversationId];
+    const conversation = this.conversation(message.conversationId);
     if (!conversation) {
       throw new Error(`unknown conversation: ${message.conversationId}`);
     }
@@ -916,7 +967,8 @@ export class InMemoryControlRuntime implements ControlRuntime {
     if (previous && this.flightIdByInvocationId.get(previous.invocationId) === previous.id) {
       this.flightIdByInvocationId.delete(previous.invocationId);
     }
-    this.registry.invocations[invocation.id] = invocation;
+    this.rememberInvocation(invocation);
+    if (!Object.hasOwn(this.registry.flights, flight.id)) this.counts.flights++;
     this.registry.flights[flight.id] = flight;
     this.flightIdByInvocationId.set(flight.invocationId, flight.id);
 

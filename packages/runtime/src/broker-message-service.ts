@@ -57,6 +57,7 @@ export type BrokerMessageServiceDeps = {
   nodeId: string;
   systemActorId: string;
   runtime: BrokerMessageRuntime;
+  invocationsForReply?: (messageId: string) => Iterable<InvocationRequest>;
   mesh: BrokerMessageMesh;
   createId: (prefix: string) => string;
   recordMessage: (
@@ -95,6 +96,13 @@ function acceptedInvocationReply(flight: FlightRecord | undefined, invocation: I
 export class BrokerMessageService {
   constructor(private readonly deps: BrokerMessageServiceDeps) {}
 
+  private candidates(message: MessageRecord) {
+    if (this.deps.invocationsForReply) {
+      return message.replyToMessageId ? [...this.deps.invocationsForReply(message.replyToMessageId)] : [];
+    }
+    return Object.values(this.deps.runtime.peek().invocations);
+  }
+
   readonly postConversationMessage = async (
     message: MessageRecord,
   ): Promise<{
@@ -107,7 +115,8 @@ export class BrokerMessageService {
   }> => {
     // Only the conversation authority may add task completion semantics. A
     // worker's automatic result must cross the mesh as an ordinary reply.
-    const completionMessage = taskCompletionMessage(message, this.deps.runtime.peek().invocations,
+    const candidates = this.candidates(message);
+    const completionMessage = taskCompletionMessage(message, Object.fromEntries(candidates.map(inv => [inv.id, inv])),
       id => this.deps.completionCurrentFlight?.(id) ?? this.deps.runtime.flightForInvocation(id));
     const existing = await readMessageRecord(this.deps.runtime.peek().messages,message.id);
     if (existing) {
@@ -125,7 +134,7 @@ export class BrokerMessageService {
 
     // An authority-owned reply is intentionally absent from local messages.
     // Its acknowledged receipt repairs completion without contacting that peer.
-    for (const invocation of Object.values(this.deps.runtime.peek().invocations)) {
+    for (const invocation of candidates) {
       if (!isFinalReplyForInvocation(message, invocation)) continue;
       const receipt = acceptedInvocationReply(this.deps.runtime.flightForInvocation(invocation.id), invocation);
       if (receipt?.message.id !== message.id) continue;
@@ -153,7 +162,7 @@ export class BrokerMessageService {
         }
         // A retry's timestamp/provenance is not proof of what the authority stored.
         await this.checkpointAndCompleteAcceptedReplies(accepted, forwarded.authorityNodeId);
-      } else if (Object.values(this.deps.runtime.peek().invocations)
+      } else if (candidates
         .some((invocation) => this.completionFlight(invocation, message))) {
         // Older peers can acknowledge delivery, but cannot prove final completion.
         throw new Error(`authority ${forwarded.authorityNodeId} acknowledged ${message.id} without a canonical message; completion recovery held`);
@@ -311,7 +320,7 @@ export class BrokerMessageService {
   }
 
   private async checkpointAndCompleteAcceptedReplies(message: MessageRecord, authorityNodeId: string): Promise<void> {
-    for (const invocation of Object.values(this.deps.runtime.peek().invocations)) {
+    for (const invocation of this.candidates(message)) {
       const flight = this.completionFlight(invocation, message);
       if (!flight) continue;
       await this.deps.persistAcceptedReply(invocation, { version: 1, authorityNodeId, message },
@@ -325,7 +334,7 @@ export class BrokerMessageService {
       return;
     }
 
-    const invocations = Object.values(this.deps.runtime.peek().invocations)
+    const invocations = this.candidates(message)
       .filter((invocation) => isFinalReplyForInvocation(message, invocation));
     for (const invocation of invocations) {
       await this.completeInvocationForBrokerReply(invocation, message);

@@ -429,6 +429,8 @@ export type BrokerHttpRouterDeps = {
   coordination?: import("./coordination/http.js").CoordinationReads;
   decisionCards?: BrokerDecisionCardService;
   /** Peer reads cover only this host. Fleet discovery is a separate local route. */
+  memoryTrim?: Pick<import("./memory-snapshot.js").MemoryTrim, "request">;
+  isUnixRequest?: (request: object) => boolean;
   memoryRadar?: Pick<MemoryRadarService, "localRadar" | "localFetch" | "fleetRadar">;
   /** "Decided without you": read and acknowledge only; nothing here acts. */
   deputyLedger?: DeputyLedger;
@@ -442,7 +444,7 @@ export type BrokerHttpRouterDeps = {
   /** Scout's entries in harness settings: `scout hooks` reads, applies and removes them. */
   harnessHooks?: Pick<HarnessHooks, "status" | "apply" | "remove" | "lifecycleStatus">;
   journal: BrokerHttpJournal;
-  knownInvocations: Map<string, InvocationRequest>;
+  knownInvocations: import("./broker-residency.js").InvocationLookup;
   brokerService: ActiveScoutBrokerService;
   webControl: BrokerWebControlService;
   readHostInfo?: () => unknown | Promise<unknown>;

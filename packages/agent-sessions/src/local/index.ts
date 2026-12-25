@@ -1,6 +1,6 @@
 export { CodexPolicyMismatch } from "../codex-capabilities.js";
 export { inspectRestrictedCodexLaunch } from "../codex-launch-config.js";
-export { closeOwnedStdioProcessGroups, isolateStdioProcessGroup, ownedStdioProcessCleanup } from "./owned-stdio-process.js";
+export { ownedStdioProcessGroupCount, closeOwnedStdioProcessGroups, isolateStdioProcessGroup, ownedStdioProcessCleanup } from "./owned-stdio-process.js";
 import type { AcpPermissionToolCall } from "../protocol/primitives.js";
 import { AcpAdapter } from "../adapters/acp/adapter.js";
 import { randomUUID } from "node:crypto";

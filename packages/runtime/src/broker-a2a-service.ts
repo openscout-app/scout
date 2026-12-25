@@ -46,6 +46,7 @@ import type { RuntimeSnapshot } from "./scout-dispatcher.js";
 
 type BrokerA2ARuntime = {
   snapshot(): RuntimeSnapshot;
+  peek?(): Readonly<RuntimeSnapshot>;
   agent(agentId: string): AgentDefinition | undefined;
 };
 
@@ -145,7 +146,7 @@ export type BrokerA2AServiceOptions = {
   nodeId: string;
   brokerUrl: string;
   runtime: BrokerA2ARuntime;
-  knownInvocations: Map<string, InvocationRequest>;
+  knownInvocations: import("./broker-residency.js").InvocationLookup;
   activeInvocationTasks: ActiveInvocationTasks;
   createId: (prefix: string) => string;
   acceptInvocation: (invocation: InvocationRequest) => Promise<FlightRecord>;
@@ -407,8 +408,10 @@ export class BrokerA2AService {
     this.sleep = options.sleep ?? ((ms) => new Promise((resolveSleep) => setTimeout(resolveSleep, ms)));
   }
 
+  private view() { return this.options.runtime.peek?.() ?? this.options.runtime.snapshot(); }
+
   async scoutAgentCardsForActor(actorId: string): Promise<ScoutAgentCard[]> {
-    const session = sessionSenderCard(this.options.runtime.snapshot(), actorId);
+    const session = sessionSenderCard(this.view(), actorId);
     if (session) return [session];
     return (await this.listScoutAgentCards()).filter(card => card.agentId === actorId);
   }
@@ -416,7 +419,7 @@ export class BrokerA2AService {
   async listScoutAgentCards(): Promise<ScoutAgentCard[]> {
     const bindings = await this.options.loadRegisteredLocalAgentBindings(this.options.nodeId, { ensureOnline: false });
     const local = bindings.map((binding) => buildScoutAgentCard(binding, { brokerRegistered: true }));
-    const snapshot = this.options.runtime.snapshot();
+    const snapshot = this.view();
     const external = Object.values(snapshot.agents)
       .filter((agent) => agent.metadata?.brokerRegistered === true)
       .map((agent) => {
@@ -591,14 +594,14 @@ export class BrokerA2AService {
     const deadline = Date.now() + timeoutMs;
     let current = flight;
     while (Date.now() < deadline) {
-      current = this.options.runtime.snapshot().flights[flight.id] ?? current;
+      current = this.view().flights[flight.id] ?? this.options.knownInvocations.flight?.(flight.id) ?? current;
       const state = a2aTaskStateFromFlightState(current.state);
       if (isA2ATerminalTaskState(state) || state === "TASK_STATE_INPUT_REQUIRED") {
         return a2aTaskForFlight(current, invocation, taskOptions);
       }
       await this.sleep(100);
     }
-    return a2aTaskForFlight(this.options.runtime.snapshot().flights[flight.id] ?? current, invocation, taskOptions);
+    return a2aTaskForFlight(this.view().flights[flight.id] ?? this.options.knownInvocations.flight?.(flight.id) ?? current, invocation, taskOptions);
   }
 
   private async handleSendMessage(
@@ -743,8 +746,8 @@ export class BrokerA2AService {
   }
 
   private taskById(taskId: string): { flight: FlightRecord; invocation: InvocationRequest | undefined } | null {
-    const snapshot = this.options.runtime.snapshot();
-    const flight = snapshot.flights[taskId];
+    const snapshot = this.view();
+    const flight = snapshot.flights[taskId] ?? this.options.knownInvocations.flight?.(taskId);
     if (!flight) {
       return null;
     }
@@ -779,7 +782,7 @@ export class BrokerA2AService {
     const input = asMetadataRecord(params) as A2AListTasksParams | undefined;
     const limit = normalizeA2AListLimit(input);
     const offset = normalizeA2AListOffset(input);
-    const snapshot = this.options.runtime.snapshot();
+    const snapshot = this.view();
     const state = input?.state as A2ATaskState | undefined;
     const rows = Object.values(snapshot.flights)
       .map((flight) => ({

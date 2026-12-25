@@ -79,7 +79,7 @@ export type SessionCausalGraph = {
 };
 
 export type SessionGraphReadDeps = {
-  knownInvocations: ReadonlyMap<string, InvocationRequest>;
+  knownInvocations: import("./broker-residency.js").InvocationLookup;
   flights: Readonly<Record<string, FlightRecord>>;
   flightForInvocation: (invocationId: string) => FlightRecord | undefined;
   discovery?: DiscoverySnapshot | null;
@@ -237,6 +237,9 @@ export function queryFlightsByOrigin(
   const limit = Math.max(1, Math.min(MAX_FLIGHT_QUERY_LIMIT, filter.limit ?? DEFAULT_FLIGHT_QUERY_LIMIT));
 
   const { byInvocationId, allFlights } = allFlightsByInvocation(deps.flights, deps.flightForInvocation);
+  const current = (invocation: InvocationRequest) => deps.knownInvocations.pageFlight
+    ? deps.knownInvocations.pageFlight(invocation)
+    : byInvocationId.get(invocation.id) ?? deps.flightForInvocation(invocation.id);
 
   const matchingFlightIds = new Set<string>();
   const matchingTraceSpans = new Map<string, Set<string>>();
@@ -260,11 +263,16 @@ export function queryFlightsByOrigin(
     }
   }
 
+  let totalMatched = 0;
   const matchedInvocations: InvocationRequest[] = [];
-  for (const invocation of deps.knownInvocations.values()) {
+  const repository = deps.knownInvocations;
+  const traces = traceIdFilter ? [traceIdFilter] : matchingTraceSpans.keys();
+  const candidates = repository.listForSession?.(requesterSessionId, matchingFlightIds, traces)
+    ?? (repository as ReadonlyMap<string, InvocationRequest>).values();
+  for (const invocation of candidates) {
     if (traceIdFilter && trimmed(invocation.trace?.traceId) !== traceIdFilter) continue;
     if (originFlightIdFilter && trimmed(invocation.origin?.runningFlightId) !== originFlightIdFilter) continue;
-    const flight = byInvocationId.get(invocation.id) ?? deps.flightForInvocation(invocation.id);
+    const flight = current(invocation);
     if (requesterSessionId) {
       // Do not include the session's own inbound flight as an outbound flight.
       if (flight && matchingFlightIds.has(flight.id)) continue;
@@ -272,21 +280,26 @@ export function queryFlightsByOrigin(
     }
     if (flightIdFilter && (!flight || flight.id !== flightIdFilter)) continue;
     if (stateFilter && (!flight || flight.state !== stateFilter)) continue;
+    totalMatched++;
     matchedInvocations.push(invocation);
+    if (matchedInvocations.length > 2 * limit) {
+      matchedInvocations.sort((a, b) => b.createdAt - a.createdAt);
+      matchedInvocations.length = limit;
+    }
   }
 
   matchedInvocations.sort((a, b) => b.createdAt - a.createdAt);
   const boundedInvocations = matchedInvocations.slice(0, limit);
   const matchedFlights: FlightRecord[] = [];
   for (const invocation of boundedInvocations) {
-    const flight = byInvocationId.get(invocation.id) ?? deps.flightForInvocation(invocation.id);
+    const flight = current(invocation);
     if (flight) matchedFlights.push(projectFlightRecord(flight));
   }
 
   return {
     flights: matchedFlights,
     invocations: boundedInvocations,
-    totalMatched: matchedInvocations.length,
+    totalMatched,
   };
 }
 
@@ -398,6 +411,9 @@ export function readSessionCausalGraph(
   const nowMs = (deps.now ?? (() => Date.now()))();
   const normalizedRef = sessionRef.trim();
   const { byInvocationId, allFlights } = allFlightsByInvocation(deps.flights, deps.flightForInvocation);
+  const current = (invocation: InvocationRequest) => deps.knownInvocations.pageFlight
+    ? deps.knownInvocations.pageFlight(invocation)
+    : byInvocationId.get(invocation.id) ?? deps.flightForInvocation(invocation.id);
 
   // 1. Find inbound flight(s) targeting this session.
   const inboundFlights = allFlights
@@ -420,7 +436,7 @@ export function readSessionCausalGraph(
   });
   const outbound = outboundInvocations
     .map((invocation) => {
-      const flight = byInvocationId.get(invocation.id) ?? deps.flightForInvocation(invocation.id);
+      const flight = current(invocation);
       return buildAskEdge("outbound", invocation, flight);
     })
     .sort((a, b) => a.createdAt - b.createdAt);

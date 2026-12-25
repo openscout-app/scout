@@ -464,6 +464,16 @@ export async function handleOperatorDecisionRoute(ctx: BrokerRouteContext): Prom
     }
     return true;
   }
+  if (method === "POST" && url.pathname === "/v1/memory/trim") {
+    if (!deps.memoryTrim || !brokerAttributionRequiresOperator(request.transportContext)
+      || request.headers.origin !== undefined || request.headers["x-openscout-forwarded-node-id"] !== undefined) {
+      json(response, 403, { error: "local_admin_required" });
+      return true;
+    }
+    const { status, body } = deps.memoryTrim.request(deps.isUnixRequest?.(request) === true, request.transportContext);
+    json(response, status, body);
+    return true;
+  }
   if (method === "GET" && (url.pathname === "/v1/memory/radar"
     || url.pathname === "/v1/mesh/memory/radar" || url.pathname === "/v1/mesh/memory/fetch")) {
     const send = (status: number, body: unknown) => jsonWithHeaders(response, status, body, { "cache-control": "no-store" });

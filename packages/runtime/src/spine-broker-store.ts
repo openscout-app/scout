@@ -1,3 +1,4 @@
+import { HISTORY_PAGE, SESSION_PAGE, REQUESTER_PAGE } from "./spine/session-index.js";
 import { normalizeSpineInvocation, normalizeSpineFlight, normalizeSpineDelivery } from "./spine/shadow.js";
 import {
   conversationNaturalKey,
@@ -271,21 +272,15 @@ export class SpineBrokerStore {
     return this.options.aux;
   }
 
-  /** Every indexed page up to `maxItems`, read in one Spine read transaction. */
-  private listCollectionPages(
-    collection: SpineCollection,
-    filter: Record<string, unknown> = {},
-    maxItems = Number.POSITIVE_INFINITY,
-  ): SpineRecordObject[] {
-    return this.options.kernel.reader.listAllInternal(collection, filter, maxItems);
-  }
-
-  /** The same pages, read one at a time as the caller advances, so a search stops at its match. */
-  private *collectionPages(collection: SpineCollection, filter: Record<string, unknown> = {}): Generator<SpineRecordObject> {
+  private *collectionPages(
+    collection: SpineCollection, filter: Record<string, unknown> = {}, remaining = Infinity,
+  ): Generator<SpineRecordObject> {
     let before: string | undefined;
-    for (;;) {
-      const page = this.options.kernel.reader.listInternal(collection, filter, { limit: SPINE_MAX_LIMIT, before });
+    while (remaining > 0) {
+      const limit = Math.min(SPINE_MAX_LIMIT, remaining);
+      const page = this.options.kernel.reader.listInternal(collection, filter, { limit, before });
       yield* page.items;
+      remaining -= page.items.length;
       if (!page.hasMore || !page.nextCursor) return;
       before = page.nextCursor;
     }
@@ -300,18 +295,18 @@ export class SpineBrokerStore {
   hydrateWorkingSnapshot(): RuntimeRegistrySnapshot {
     const snapshot = createRuntimeRegistrySnapshot();
 
-    for (const row of this.listCollectionPages("node")) {
+    for (const row of this.collectionPages("node")) {
       const node = spineRecordToNode(row);
       if (node.id) snapshot.nodes[node.id] = node;
     }
 
-    for (const row of this.listCollectionPages("actor")) {
+    for (const row of this.collectionPages("actor")) {
       const { actor, agent } = spineRecordToActorAndAgent(row);
       if (actor?.id) snapshot.actors[actor.id] = actor;
       if (agent?.id) snapshot.agents[agent.id] = agent;
     }
 
-    for (const row of this.listCollectionPages("endpoint")) {
+    for (const row of this.collectionPages("endpoint")) {
       const endpoint = spineRecordToEndpoint(row);
       if (endpoint.id) snapshot.endpoints[endpoint.id] = endpoint;
     }
@@ -320,7 +315,7 @@ export class SpineBrokerStore {
       snapshot.bindings[binding.id] = binding;
     }
 
-    for (const row of this.listCollectionPages("conversation", {}, MAX_HYDRATED_CONVERSATIONS)) {
+    for (const row of this.collectionPages("conversation", {}, MAX_HYDRATED_CONVERSATIONS)) {
       const conv = spineRecordToConversation(row);
       if (conv.id) snapshot.conversations[conv.id] = conv;
     }
@@ -333,7 +328,7 @@ export class SpineBrokerStore {
 
     const hydratedInvocationIds = new Set<string>();
     for (const state of ACTIVE_FLIGHT_STATES) {
-      for (const row of this.listCollectionPages("flight", { state })) {
+      for (const row of this.collectionPages("flight", { state })) {
         const flight = spineRecordToFlight(row);
         if (flight.id) {
           snapshot.flights[flight.id] = flight;
@@ -341,7 +336,7 @@ export class SpineBrokerStore {
         }
       }
     }
-    for (const row of this.listCollectionPages("flight", {}, MAX_HYDRATED_RECENT_FLIGHTS)) {
+    for (const row of this.collectionPages("flight", {}, MAX_HYDRATED_RECENT_FLIGHTS)) {
       const flight = spineRecordToFlight(row);
       if (flight.id && !snapshot.flights[flight.id]) {
         snapshot.flights[flight.id] = flight;
@@ -371,7 +366,7 @@ export class SpineBrokerStore {
       const inv = spineRecordToInvocation(row);
       snapshot.invocations[inv.id] = inv;
     }
-    for (const row of this.listCollectionPages("invocation", {}, MAX_HYDRATED_RECENT_INVOCATIONS)) {
+    for (const row of this.collectionPages("invocation", {}, MAX_HYDRATED_RECENT_INVOCATIONS)) {
       const inv = spineRecordToInvocation(row);
       if (inv.id && !snapshot.invocations[inv.id]) {
         snapshot.invocations[inv.id] = inv;
@@ -498,8 +493,17 @@ export class SpineBrokerStore {
     return cached ? { ...cached.value } : undefined;
   }
 
+  pendingWrites = 0;
+
+  shrinkMemory(): void {
+    this.kernel.reader.shrinkMemory();
+    this.kernel.writer.db.exec("PRAGMA shrink_memory");
+    this.aux?.shrinkMemory();
+  }
+
   readonly runWrite = <T>(work: () => Promise<T>): Promise<T> => {
-    const next = this.durableWriteQueue.then(work, work);
+    this.pendingWrites++;
+    const next = this.durableWriteQueue.then(work, work).finally(() => { this.pendingWrites--; });
     this.durableWriteQueue = next.then(() => undefined, () => undefined);
     return next;
   };
@@ -622,17 +626,44 @@ export class SpineBrokerStore {
     return out;
   }
 
+  *invocationsForRef(ref?: string, requester = false): Generator<InvocationRequest> {
+    let after = "";
+    let before = Number.MAX_SAFE_INTEGER;
+    type Row = { id: string; data_json: string; flight_json?: string; created_at: number };
+    for (;;) {
+      const rows: Row[] = this.kernel.reader.readInternal(db => ref === undefined
+        ? db.query<Row>(HISTORY_PAGE).all(before, after)
+        : requester
+          ? db.query<Row>(REQUESTER_PAGE).all(ref, before, after)
+          : db.query<Row>(SESSION_PAGE).all(ref, after));
+      for (const row of rows) {
+        const inv = spineRecordToInvocation(JSON.parse(row.data_json));
+        this.pageFlights.set(inv, row.flight_json ? spineRecordToFlight(JSON.parse(row.flight_json)) : undefined);
+        yield inv;
+      }
+      if (rows.length < 128) return;
+      after = rows.at(-1)!.id;
+      before = rows.at(-1)!.created_at;
+    }
+  }
+
+  // Scoped to the returned object, not its id: a later read cannot see a stale sibling.
+  private pageFlights = new WeakMap<InvocationRequest, FlightRecord | undefined>();
+  pageFlight(inv: InvocationRequest) {
+    return this.pageFlights.has(inv) ? this.pageFlights.get(inv) : this.getCurrentFlightForInvocation(inv.id);
+  }
+
   getInvocation(invocationId: string): InvocationRequest | undefined {
     const res = this.options.kernel.reader.get("invocation", invocationId);
     return res.record ? spineRecordToInvocation(res.record) : undefined;
   }
 
   readInvocations(ids: readonly string[]): Map<string, InvocationRequest> {
+    const rows = this.kernel.reader.getManyInternal("invocation", ids);
     const out = new Map<string, InvocationRequest>();
     for (const id of ids) {
-      if (!id || out.has(id)) continue;
-      const inv = this.getInvocation(id);
-      if (inv) out.set(id, inv);
+      const row = rows.get(id);
+      if (row && !out.has(id)) out.set(id, spineRecordToInvocation(row));
     }
     return out;
   }
@@ -675,8 +706,7 @@ export class SpineBrokerStore {
     const invocation = this.getInvocation(invocationId) ?? null;
     if (!invocation) return { invocation: null, flight: null, deliveries: [] };
     const flight = this.getCurrentFlightForInvocation(invocationId) ?? null;
-    const deliveries = this.listCollectionPages("delivery", { invocationId }, 500)
-      .map(spineRecordToDelivery);
+    const deliveries = Array.from(this.collectionPages("delivery", { invocationId }, 500), spineRecordToDelivery);
     return { invocation, flight, deliveries };
   }
 
@@ -748,7 +778,7 @@ export class SpineBrokerStore {
     if (options.invocationId) filter.invocationId = options.invocationId;
     else if (options.status) filter.status = options.status;
     const needsPostFilter = Boolean(options.transport || (options.invocationId && options.status));
-    const rows = this.listCollectionPages("delivery", filter, needsPostFilter ? Number.POSITIVE_INFINITY : limit);
+    const rows = this.collectionPages("delivery", filter, needsPostFilter ? Number.POSITIVE_INFINITY : limit);
     const out: DeliveryIntent[] = [];
     for (const row of rows) {
       const delivery = spineRecordToDelivery(row);
@@ -765,13 +795,13 @@ export class SpineBrokerStore {
     options?: { activeOnly?: boolean; messageId?: string; agentsOnly?: boolean },
   ): Promise<void> {
     if (options?.messageId) {
-      for (const row of this.listCollectionPages("delivery", { messageId: options.messageId })) {
+      for (const row of this.collectionPages("delivery", { messageId: options.messageId })) {
         if (await visitor(spineRecordToDelivery(row)) === false) return;
       }
       return;
     }
     if (options?.activeOnly === false) {
-      for (const row of this.listCollectionPages("delivery", {})) {
+      for (const row of this.collectionPages("delivery", {})) {
         const result = await visitor(spineRecordToDelivery(row));
         if (result === false) return;
       }
@@ -780,7 +810,7 @@ export class SpineBrokerStore {
     for (const status of PENDING_DELIVERY_STATUSES) {
       const candidates = options?.agentsOnly
         ? this.recoveryQueue("agent", status)
-        : this.listCollectionPages("delivery", { status });
+        : this.collectionPages("delivery", { status });
       for (const row of candidates) {
         const result = await visitor(spineRecordToDelivery(row));
         if (result === false) return;
@@ -933,7 +963,7 @@ export class SpineBrokerStore {
       return [];
     }
     const out: MessageRecord[] = [];
-    for (const row of this.listCollectionPages("message", { conversationId: inv.conversationId })) {
+    for (const row of this.collectionPages("message", { conversationId: inv.conversationId })) {
       const msg = spineRecordToMessage(row);
       const followup = isRecordObject(msg.metadata?.taskFollowup) ? msg.metadata.taskFollowup : undefined;
       const matchesCanonical = followup?.invocationId === invocationId
@@ -955,7 +985,7 @@ export class SpineBrokerStore {
 
   listReadCursorsForConversation(conversationId: string): ConversationReadCursor[] {
     const out: ConversationReadCursor[] = [];
-    for (const row of this.listCollectionPages("member", { conversationId })) {
+    for (const row of this.collectionPages("member", { conversationId })) {
       const cursor = spineRecordToReadCursor(row);
       if (cursor) out.push(cursor);
     }
@@ -1125,7 +1155,7 @@ export class SpineBrokerStore {
       // tracks exact `MAX(created_at)` of all messages in the conversation, so pruning
       // conversations strictly older than our current global top-N cutoff is exact even
       // under out-of-order ingestion or filtered broker-timeout status messages.
-      for (const conv of this.listCollectionPages("conversation", {})) {
+      for (const conv of this.collectionPages("conversation", {})) {
         const cid = typeof conv.id === "string" ? conv.id : "";
         if (!cid) continue;
         const messageCount = typeof conv.messageCount === "number" && Number.isFinite(conv.messageCount)
@@ -1172,14 +1202,14 @@ export class SpineBrokerStore {
       if (options.conversationId) msgFilter.conversationId = options.conversationId;
       else if (options.actorId) msgFilter.actorId = options.actorId;
       else if (options.agentId) msgFilter.actorId = options.agentId;
-      msgRows.push(...this.listCollectionPages("message", msgFilter, limit));
+      msgRows.push(...this.collectionPages("message", msgFilter, limit));
     } else {
-      const recentConvs = this.listCollectionPages("conversation", {}, Math.min(20, limit));
+      const recentConvs = [...this.collectionPages("conversation", {}, Math.min(20, limit))];
       const perConvLimit = Math.max(2, Math.ceil(limit / Math.max(1, recentConvs.length)));
       for (const conv of recentConvs) {
         const convId = typeof conv.id === "string" ? conv.id : "";
         if (!convId) continue;
-        msgRows.push(...this.listCollectionPages("message", { conversationId: convId }, perConvLimit));
+        msgRows.push(...this.collectionPages("message", { conversationId: convId }, perConvLimit));
       }
     }
     for (const row of msgRows) {
@@ -1203,7 +1233,7 @@ export class SpineBrokerStore {
     // Flights
     const flightFilter: Record<string, unknown> = {};
     if (options.agentId) flightFilter.targetActorId = options.agentId;
-    for (const row of this.listCollectionPages("flight", flightFilter, limit)) {
+    for (const row of this.collectionPages("flight", flightFilter, limit)) {
       const flight = spineRecordToFlight(row);
       if (options.agentId && flight.targetAgentId !== options.agentId) continue;
       if (options.actorId && flight.requesterId !== options.actorId && flight.targetAgentId !== options.actorId) continue;
@@ -1234,7 +1264,7 @@ export class SpineBrokerStore {
     if (options.conversationId) invFilter.conversationId = options.conversationId;
     else if (options.agentId) invFilter.targetActorId = options.agentId;
     else if (options.actorId) invFilter.requesterId = options.actorId;
-    for (const row of this.listCollectionPages("invocation", invFilter, limit)) {
+    for (const row of this.collectionPages("invocation", invFilter, limit)) {
       const inv = spineRecordToInvocation(row);
       if (options.agentId && inv.targetAgentId !== options.agentId) continue;
       if (options.actorId && inv.requesterId !== options.actorId && inv.targetAgentId !== options.actorId) continue;
@@ -1330,7 +1360,7 @@ export class SpineBrokerStore {
     const seenInvocationIds = new Set<string>();
     const out: InvocationRequest[] = [];
     for (const state of ACTIVE_FLIGHT_STATES) {
-      for (const row of this.listCollectionPages("flight", { state })) {
+      for (const row of this.collectionPages("flight", { state })) {
         const flight = spineRecordToFlight(row);
         if (!flight.invocationId || seenInvocationIds.has(flight.invocationId)) continue;
         seenInvocationIds.add(flight.invocationId);
