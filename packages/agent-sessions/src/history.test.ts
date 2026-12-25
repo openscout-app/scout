@@ -553,6 +553,35 @@ describe("history snapshot replay", () => {
     );
   });
 
+  test("reports the effort a Claude session last replied at, and none when its records don't say", () => {
+    const effortOf = (records: Record<string, unknown>[]) => {
+      const { snapshot } = createHistorySessionSnapshot({
+        path: "/Users/guest/.claude/projects/-Users-guest-dev-openscout/session-effort.jsonl",
+        content: records.map((record) => JSON.stringify(record)).join("\n"),
+      });
+      return (snapshot?.session.providerMeta?.observeRuntime as Record<string, unknown> | undefined)?.effort;
+    };
+    let replies = 0;
+    const reply = (effort?: unknown) => ({
+      type: "assistant",
+      ...(effort === undefined ? {} : { effort }),
+      message: {
+        id: `msg-${++replies}`,
+        usage: { input_tokens: 5, output_tokens: 7 },
+        role: "assistant",
+        model: "claude-opus-5-6",
+        content: [{ type: "tool_use", id: "toolu_1", name: "Agent", input: { effort: "max" } }],
+      },
+    });
+
+    expect(effortOf([reply("medium")])).toBe("medium");
+    expect(effortOf([reply("medium"), reply("xhigh"), reply()])).toBe("xhigh");
+    // An effort in a tool call belongs to that call, and one that isn't a word isn't an effort.
+    expect(effortOf([reply()])).toBeUndefined();
+    expect(effortOf([reply({ type: "string" })])).toBeUndefined();
+    expect(effortOf([{ type: "user", effort: "low", message: { role: "user", content: "hi" } }, reply()])).toBeUndefined();
+  });
+
   test("reconstructs a Codex snapshot from external jsonl history", () => {
     const basePath = "/Users/guest/.codex/sessions/2026/05/29/rollout-2026-05-29T21-08-19-codex-session.jsonl";
     const content = [
