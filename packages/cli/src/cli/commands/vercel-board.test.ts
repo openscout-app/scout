@@ -26,6 +26,12 @@ test("connect takes a url or a team, not both", () => {
   expect(parseVercelBoardCommand(["connect", "--url", "http://127.0.0.1:4100/api/board", "--credential", "env:BOARD"]).body).toMatchObject({ url: "http://127.0.0.1:4100/api/board" });
 });
 
+test("connect --read-only asks for a connection that never writes to the board", () => {
+  expect(parseVercelBoardCommand(["connect", "--team", "team_abc", "--credential", "env:BOARD", "--read-only"]).body)
+    .toEqual({ team: "team_abc", credential: { backend: "env", key: "BOARD" }, readOnly: true });
+  expect(parseVercelBoardCommand(["connect", "--team", "team_abc", "--credential", "env:BOARD"]).body).not.toHaveProperty("readOnly");
+});
+
 test("connect takes the mirrored channels as a list", () => {
   expect(parseVercelBoardCommand(["connect", "--team", "team_abc", "--credential", "env:BOARD", "--channels", "scout/work,scout/notes", "--mirror", "scout/work"]).body)
     .toMatchObject({ channels: ["scout/work", "scout/notes"], mirror: ["scout/work"] });

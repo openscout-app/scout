@@ -56,6 +56,7 @@ import { RoleSlotError } from "./role-slots-store.js";
 import { RolePassError } from "./role-pass-scheduler.js";
 import { roleSlotBoardCards } from "./broker-roles-http.js";
 import { BrokerVercelBoardService, VercelBoardServiceError, VercelBoardConnectionError } from "./vercel-board/service.js";
+import { VercelBoardReadOnlyError } from "./vercel-board/read-only.js";
 import { BoardStoreProviderError, BoardStoreProviderService } from "./board-store/index.js";
 import { ShareCustodyError, ShareCustodyService } from "./share-store/index.js";
 import { LineageProjectionService } from "./lineage/index.js";
@@ -2998,6 +2999,7 @@ export function createBrokerHttpRouter(
       // Only service error codes and messages cross this boundary; credentials and tokens never do.
       if (error instanceof VercelBoardServiceError) { json(response, error.status, { error: error.code, message: error.message, ...(error.fix ? { fix: error.fix } : {}) }); return; }
       if (error instanceof VercelBoardConnectionError) { json(response, 400, { error: error.code, message: error.message, ...(error.fix ? { fix: error.fix } : {}) }); return; }
+      if (error instanceof VercelBoardReadOnlyError) { json(response, 403, { error: error.code, message: error.message, ...(error.hint ? { fix: error.hint } : {}) }); return; }
       json(response, 500, { error: "vercel_board_request_failed", message: error instanceof Error ? error.message.slice(0, 300) : "failed" });
     }
     return;

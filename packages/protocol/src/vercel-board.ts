@@ -18,6 +18,9 @@ export const VERCEL_BOARD_TASK_STATES: readonly VercelBoardTaskState[] = ["waiti
 export type VercelBoardPermission = "read" | "post" | "react" | "label";
 export const VERCEL_BOARD_PERMISSIONS: readonly VercelBoardPermission[] = ["read", "post", "react", "label"];
 
+/** The error code every write on a read-only connection fails with. */
+export const VERCEL_BOARD_READ_ONLY_CODE = "connection_read_only";
+
 /**
  * Labels Scout writes on the board. Labels stay on the board and do not sync
  * out to Slack or GitHub.
@@ -120,6 +123,13 @@ export interface VercelBoardConnectionConfig {
   connectedAt: number;
   /** Set once the setup probe created, claimed and completed a task. */
   verifiedAt?: number;
+  /**
+   * Scout only reads and mirrors this board. It runs no probe, asks Board for
+   * `read` alone in `x-board-can`, and refuses every write with
+   * `connection_read_only`: no task, claim, lease, settle, post, label or
+   * host check-in reaches the board. Absent means false.
+   */
+  readOnly?: boolean;
 }
 
 /** The roles a connection writes as when it names none. */
@@ -276,14 +286,18 @@ export function validateVercelBoardConnectionConfig(value: unknown): string[] {
   errors.push(...validateVercelBoardCredentialReference(c.credential));
   if (typeof c.connectedAt !== "number" || !Number.isFinite(c.connectedAt)) errors.push("connectedAt must be a timestamp");
   if (c.verifiedAt !== undefined && (typeof c.verifiedAt !== "number" || !Number.isFinite(c.verifiedAt))) errors.push("verifiedAt must be a timestamp");
+  if (c.readOnly !== undefined && typeof c.readOnly !== "boolean") errors.push("readOnly must be true or false");
   return errors;
 }
 
 /**
  * The `x-board-can` value for a connection: the followed channels and the
  * probe channel, each with read, post, react and label. It only narrows.
+ * A read-only connection names its followed channels with read alone.
  */
-export function vercelBoardCanHeader(connection: Pick<VercelBoardConnectionConfig, "channels" | "probeChannel">): string {
+export function vercelBoardCanHeader(connection: Pick<VercelBoardConnectionConfig, "channels" | "probeChannel" | "readOnly">): string {
+  // A read-only connection asks for read alone, so the board refuses a write too.
+  if (connection.readOnly === true) return connection.channels.map(channel => `${channel}=read`).join(";");
   const all = [...connection.channels, connection.probeChannel];
   return all.map(channel => `${channel}=${VERCEL_BOARD_PERMISSIONS.join(",")}`).join(";");
 }
@@ -334,6 +348,8 @@ export interface VercelBoardConnectionStatus {
   /** The exact command or step that fixes the state, when one exists. */
   fix?: string;
   verified: boolean;
+  /** Set when the connection only reads the board. */
+  readOnly?: boolean;
   lastGoodReadAt?: number;
   /** Whether each followed channel has a stored cursor. Never the cursor or any token. */
   cursors: { channel: string; stored: boolean; updatedAt?: number }[];
@@ -387,14 +403,18 @@ export interface VercelBoardConnectRequest {
   syncChannels?: string[];
   /** The dispatcher's settings. Default: role-only in selfServe channels, manual elsewhere. */
   dispatch?: VercelBoardDispatchConfig;
-  /** Run the setup probe: create, claim and complete one task. Default true. */
+  /** Run the setup probe: create, claim and complete one task. Default true; a read-only connection never probes. */
   probe?: boolean;
+  /** Connect read-only: mirror and observe, never write to the board. Default false. */
+  readOnly?: boolean;
 }
 
 export interface VercelBoardConnectResponse {
   connection: VercelBoardConnectionConfig;
   status: VercelBoardConnectionStatus;
   probe?: { taskId: string; state: VercelBoardTaskState };
+  /** A read-only connect's check: `GET /me` answered as this principal. No probe ran. */
+  readCheck?: { principal: string; at: number };
 }
 
 /**

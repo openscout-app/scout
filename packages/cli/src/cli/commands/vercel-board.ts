@@ -15,7 +15,7 @@ export const VERCEL_BOARD_HELP = [
   "scout integration connect vercel-board --team <team ID or slug> [--board scout|General] --credential secret_cli:<entry>|env:<NAME>|file:<absolute path>",
   "scout integration connect vercel-board --local [--url http://127.0.0.1:4100/api/board] [--id local]",
   "scout integration connect vercel-board --url <board url> [--credential ...]",
-  "    [--id <connection>] [--channels general,work] [--mirror <channel>,...] [--follow-mode channels|board] [--probe-channel scout/probe] [--allow <principal>,...] [--no-probe]",
+  "    [--id <connection>] [--channels general,work] [--mirror <channel>,...] [--follow-mode channels|board] [--probe-channel scout/probe] [--allow <principal>,...] [--no-probe] [--read-only]",
   "    [--roles scout,builder,reviewer] [--self-serve <channel>,...] [--sync-channels <channel>,...]",
   "scout integration status vercel-board [--connection <id>]",
   "scout integration follow vercel-board --connection <id> --channel <channel> [--remove]",
@@ -42,6 +42,8 @@ export const VERCEL_BOARD_HELP = [
   "The credential is a reference: Scout reads it on the broker and never prints it. Do not pass a token here.",
   "For Vercel, create an access token once and store it with: secret set <entry>. Do not reuse the Vercel CLI login.",
   "Connect runs a probe: it creates, claims and completes one task in the probe channel, and saves the connection only if that works.",
+  "--read-only connects without writing to the board: no probe (connect checks GET /me), Board narrowed to read, and every claim,",
+  "post, plan and settle refused with connection_read_only. The channels are still mirrored and followed.",
   "--allow takes principal IDs (vercel:user:u_...), never handles. The default is your own principal.",
   "claim starts a claim for the operator and asks the agent in the task's room thread. The result goes back to the board.",
   "Only the operator starts claims. promote makes the task a Scout work item; a claim on it then carries that work item.",
@@ -103,7 +105,7 @@ const VALUE_FLAGS: Record<string, string[]> = {
   dispatcher: ["--connection", "--explain", "--policy", "--channel", "--labels", "--assurance", "--trust-authors", "--trust-synced", "--file", "--swarm"],
 };
 const BOOLEAN_FLAGS: Record<string, string[]> = {
-  connect: ["--no-probe", "--local"],
+  connect: ["--no-probe", "--local", "--read-only"],
   follow: ["--remove"],
   status: [],
   claim: ["--confirm-owner"],
@@ -468,6 +470,7 @@ export function parseVercelBoardCommand(args: string[], env: NodeJS.ProcessEnv =
     ...(effectiveSelfServe ? { selfServe: effectiveSelfServe } : {}),
     ...(flags["--sync-channels"] ? { syncChannels: list(flags["--sync-channels"]) } : {}),
     ...(switches.has("--no-probe") ? { probe: false } : {}),
+    ...(switches.has("--read-only") ? { readOnly: true } : {}),
   } };
 }
 
@@ -619,7 +622,7 @@ function formatStatus(status: VercelBoardConnectionStatus): string {
     ...(entry.lastDeltaAt ? [`, last delta ${new Date(entry.lastDeltaAt).toISOString()}`] : []),
   ].join(""));
   return [
-    `${status.id}: ${status.state}${status.verified ? "" : " (not verified)"}`,
+    `${status.id}: ${status.state}${status.readOnly ? " (read-only)" : status.verified ? "" : " (not verified)"}`,
     `  Board: ${status.url} as ${status.principal}+${status.profile}`,
     `  Connected on: ${status.custodianNodeId}${status.custodianNodeId === status.nodeId ? " (this host)" : ""}`,
     "  Channels:",
@@ -764,7 +767,9 @@ export async function runVercelBoardCommand(context: ScoutCommandContext, args: 
   const connected = payload as VercelBoardConnectResponse;
   context.output.writeValue(payload, () => [
     `Connected ${connected.connection.id} as ${connected.connection.principal}+${connected.connection.profile}.`,
-    connected.probe ? `Probe task ${connected.probe.taskId}: ${connected.probe.state}.` : "Probe skipped: the connection is not verified.",
+    connected.readCheck
+      ? `Read-only: GET /me answered as ${connected.readCheck.principal}. No probe ran, and Scout writes nothing to this board.`
+      : connected.probe ? `Probe task ${connected.probe.taskId}: ${connected.probe.state}.` : "Probe skipped: the connection is not verified.",
     formatStatus(connected.status),
   ].join("\n"));
 }
