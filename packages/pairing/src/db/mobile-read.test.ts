@@ -50,6 +50,20 @@ test("the real worker opens an isolated readonly database and serves fleet and h
   }
 });
 
+test("a burst straddling idle termination survives the previous worker's exit", async () => {
+  const reader = new MobileReadWorker(new URL("../fixtures/slow-mobile-read.ts", import.meta.url), 5000, 30);
+  try {
+    await reader.read("fleet");
+    await Bun.sleep(30);
+    const burst = [3, 4, 5].map(limit => reader.read("fleet", { limit }));
+    expect(reader.stats()).toEqual({ mobileReaderRunning: true, mobileReaderPending: 3 });
+    expect(await Promise.all(burst)).toEqual([3, 4, 5] as any);
+    await Bun.sleep(80);
+    expect(reader.stats()).toEqual({ mobileReaderRunning: false, mobileReaderPending: 0 });
+    expect(await reader.read("fleet", { limit: 6 })).toBe(6 as any);
+  } finally { reader.close(); }
+});
+
 test("a wedged reader fails with a diagnostic without a synchronous fallback", async () => {
   const reader = new MobileReadWorker(new URL("../fixtures/slow-mobile-read.ts", import.meta.url), 30);
   try {

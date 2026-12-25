@@ -178,6 +178,7 @@ const SCOUT_BROKER_CONTEXT_CACHE_TTL_MS = 30_000;
 const SCOUT_BROKER_CONTEXT_STALE_RETENTION_MS = 60_000;
 
 type ScoutBrokerContextCacheEntry = {
+  bytes: number;
   expiresAt: number;
   lastSuccessAt: number | null;
   lastFailureAt: number | null;
@@ -187,6 +188,53 @@ type ScoutBrokerContextCacheEntry = {
 };
 
 const scoutBrokerContextCache = new Map<string, ScoutBrokerContextCacheEntry>();
+
+const CACHE_BYTES = 24 * 1024 * 1024;
+const CACHE_LIFETIME = SCOUT_BROKER_CONTEXT_CACHE_TTL_MS + SCOUT_BROKER_CONTEXT_STALE_RETENTION_MS;
+let evictionTimer: ReturnType<typeof setTimeout> | undefined;
+
+export function brokerContextCacheEntries() { return scoutBrokerContextCache.size; }
+
+export function clearDisposableCaches() {
+  clearTimeout(evictionTimer);
+  evictionTimer = undefined;
+  scoutBrokerContextCache.clear();
+}
+
+// Estimate retained JSON without first allocating a second serialized snapshot.
+function snapshotBytes(value: unknown, budget = CACHE_BYTES, depth = 0): number {
+  if (depth > 64) return budget + 1;
+  if (typeof value === "string") return 24 + value.length * 2;
+  if (!value || typeof value !== "object") return 8;
+  let bytes = 64;
+  for (const key in value) {
+    bytes += 32 + key.length * 2 + snapshotBytes((value as Record<string, unknown>)[key], budget - bytes, depth + 1);
+    if (bytes > budget) break;
+  }
+  return bytes;
+}
+
+function pruneContexts() {
+  clearTimeout(evictionTimer);
+  const now = Date.now();
+  let next = Infinity;
+  let retained = 0;
+  let count = 0;
+  for (const [key, entry] of [...scoutBrokerContextCache].reverse()) {
+    const deadline = entry.lastSuccessAt === null ? entry.expiresAt : entry.lastSuccessAt + CACHE_LIFETIME;
+    if ((!entry.inFlight && deadline <= now) || count >= 8 || retained + entry.bytes > CACHE_BYTES) {
+      scoutBrokerContextCache.delete(key);
+      continue;
+    }
+    count++;
+    retained += entry.bytes;
+    if (!entry.inFlight) next = Math.min(next, deadline);
+  }
+  if (next !== Infinity) {
+    evictionTimer = setTimeout(pruneContexts, next - now);
+    evictionTimer.unref();
+  }
+}
 
 export function invalidateScoutBrokerContextCache(baseUrl: string): void {
   const prefix = [baseUrl, resolveBrokerSocketPathForBaseUrl(baseUrl) ?? "http"].join("\u0000") + "\u0000";
@@ -1382,7 +1430,10 @@ async function readPairingSpineContext(
   const [rawConversations, rawMembers, rawMessages, rawInvocations, rawFlights] = await Promise.all([
     listPairingSpineCollection<Record<string, unknown>>(baseUrl, "conversation", { signal, maxPages: fullContextMaxPages }),
     listPairingSpineCollection<Record<string, unknown>>(baseUrl, "member", { signal, maxPages: fullContextMaxPages }),
-    listPairingSpineCollection<Record<string, unknown>>(baseUrl, "message", { signal, limit: 500, maxPages: fullContextMaxPages }),
+    listPairingSpineCollection<Record<string, unknown>>(baseUrl, "message", {
+      signal, limit: 500, maxPages: fullContextMaxPages,
+      stopWhen: (items) => stopBeforeSince(items, (item) => item.createdAt),
+    }),
     listPairingSpineCollection<Record<string, unknown>>(baseUrl, "invocation", {
       signal,
       limit: 500,
@@ -1922,16 +1973,6 @@ export async function loadScoutBrokerContext(
     options.scope ?? "default",
   ].join("\u0000");
   const now = Date.now();
-  for (const [key, entry] of scoutBrokerContextCache) {
-    if (
-      key !== cacheKey
-      && !entry.inFlight
-      && (entry.lastSuccessAt ?? entry.expiresAt) + SCOUT_BROKER_CONTEXT_CACHE_TTL_MS + SCOUT_BROKER_CONTEXT_STALE_RETENTION_MS <= now
-    ) {
-      scoutBrokerContextCache.delete(key);
-    }
-  }
-
   const readContext = async (): Promise<ScoutBrokerContext | null> => {
     // One deadline covers the scoped Spine reads. Never bind a single caller's
     // AbortSignal to the shared coalesced read, or one short timeout cancels
@@ -1961,6 +2002,7 @@ export async function loadScoutBrokerContext(
       .then((context) => {
         if (scoutBrokerContextCache.get(cacheKey) !== entry) return context;
         if (context) {
+          entry.bytes = cacheKey.length * 2 + snapshotBytes(context);
           entry.value = context;
           entry.hasValue = true;
           entry.lastSuccessAt = context.freshness!.lastSuccessAt;
@@ -1977,6 +2019,7 @@ export async function loadScoutBrokerContext(
       .finally(() => {
         if (scoutBrokerContextCache.get(cacheKey) === entry) {
           entry.inFlight = null;
+          pruneContexts();
         }
       });
     entry.inFlight = attempt;
@@ -2017,6 +2060,7 @@ export async function loadScoutBrokerContext(
   }
 
   const entry: ScoutBrokerContextCacheEntry = {
+    bytes: cacheKey.length * 2,
     expiresAt: now + SCOUT_BROKER_CONTEXT_CACHE_TTL_MS,
     lastSuccessAt: null,
     lastFailureAt: null,
@@ -2025,6 +2069,7 @@ export async function loadScoutBrokerContext(
     inFlight: null,
   };
   scoutBrokerContextCache.set(cacheKey, entry);
+  pruneContexts();
   if (options.waitForInitial === false) {
     void refresh(entry, options.initialRefreshDelayMs);
     return null;
@@ -4115,22 +4160,40 @@ export async function loadScoutActivityItems(options: {
   return brokerReadJson<ScoutActivityItem[]>(options.baseUrl ?? resolveScoutBrokerUrl(), path);
 }
 
+/** Short-lived lifecycle hints only. Misses use the same durable point reads
+ * as events received after reconnect. */
+class LifecycleIndex<T extends { id: string }> {
+  private rows = new Map<string, { value: T; bytes: number }>();
+  private bytes = 0;
+  get size() { return this.rows.size; }
+  get(id: string) { return this.rows.get(id)?.value; }
+  delete(id: string) {
+    this.bytes -= this.rows.get(id)?.bytes ?? 0;
+    this.rows.delete(id);
+  }
+  set(value: T) {
+    this.delete(value.id);
+    const bytes = snapshotBytes(value);
+    if (bytes > 512 * 1024) return;
+    this.rows.set(value.id, { value, bytes });
+    this.bytes += bytes;
+    while (this.rows.size > 2048 || this.bytes > 512 * 1024) this.delete(this.rows.keys().next().value!);
+  }
+}
+
 export async function watchScoutMessages(options: ScoutWatchOptions): Promise<void> {
   const needsChannelLookup = !options.conversationId && !options.allConversations;
   const baseUrl = resolveScoutBrokerUrl();
-  let broker: ScoutBrokerContext;
+  let conversationId = options.conversationId;
   if (needsChannelLookup) {
-    broker = await requireScoutBrokerContext(baseUrl);
+    const broker = await requireScoutBrokerContext(baseUrl);
+    conversationId = resolveConversationIdForChannel(broker.snapshot, options.channel) ?? undefined;
   } else {
     const nodeBroker = await loadScoutBrokerActorsContext([], baseUrl);
     if (!nodeBroker) {
       throw new Error(`Broker is not reachable at ${baseUrl}. Run scout setup first.`);
     }
-    broker = nodeBroker;
   }
-  const conversationId = options.conversationId ?? (
-    options.allConversations ? undefined : resolveConversationIdForChannel(broker.snapshot, options.channel)
-  );
   if (!conversationId && !options.allConversations) {
     throw new Error(`Channel "${options.channel?.trim() || "shared"}" does not have a chat yet.`);
   }
@@ -4143,8 +4206,8 @@ export async function watchScoutMessages(options: ScoutWatchOptions): Promise<vo
   }
 
   try {
-    const response = await openScoutBrokerEventStream(broker.baseUrl, scoutBrokerPaths.v1.eventsStream, {
-      socketPath: resolveBrokerSocketPathForBaseUrl(broker.baseUrl),
+    const response = await openScoutBrokerEventStream(baseUrl, scoutBrokerPaths.v1.eventsStream, {
+      socketPath: resolveBrokerSocketPathForBaseUrl(baseUrl),
       headers: { accept: "text/event-stream" },
       signal: controller.signal,
     });
@@ -4154,18 +4217,13 @@ export async function watchScoutMessages(options: ScoutWatchOptions): Promise<vo
     const reader = response.body.getReader();
     const decoder = new TextDecoder();
     let buffer = "";
-    const messagesById = new Map(
-      Object.values(broker.snapshot.messages ?? {}).map((message) => [message.id, message]),
-    );
-    const invocationsById = new Map(
-      Object.values(broker.snapshot.invocations ?? {}).map((invocation) => [invocation.id, invocation]),
-    );
-
-    const clientMessageIdFor = (message: ScoutBrokerMessageRecord | undefined): string | null => {
-      const raw = message?.metadata?.clientMessageId;
-      return typeof raw === "string" && raw.trim().length > 0 ? raw.trim() : null;
+    const compactMessage = ({ id, conversationId, metadata }: ScoutBrokerMessageRecord) => {
+      const raw = metadata?.clientMessageId;
+      return { id, conversationId, clientMessageId: typeof raw === "string" ? raw.trim() || null : null };
     };
-
+    const compactInvocation = ({ id, conversationId, messageId }: InvocationRequest) => ({ id, conversationId, messageId });
+    const messagesById = new LifecycleIndex<ReturnType<typeof compactMessage>>();
+    const invocationsById = new LifecycleIndex<ReturnType<typeof compactInvocation>>();
     const lifecycleStateForFlight = (state: string | undefined): ScoutBrokerConversationLifecycleState | null => {
       switch (state) {
         case "queued": return "queued";
@@ -4184,14 +4242,14 @@ export async function watchScoutMessages(options: ScoutWatchOptions): Promise<vo
       let message = messagesById.get(messageId);
       if (!message) {
         const fetched = await readPairingSpineRecord<Record<string, unknown>>(
-          broker.baseUrl,
+          baseUrl,
           "message",
           messageId,
           { signal: controller.signal },
         ).catch(() => null);
         if (fetched) {
-          message = fetched as unknown as ScoutBrokerMessageRecord;
-          messagesById.set(message.id, message);
+          message = compactMessage(fetched as unknown as ScoutBrokerMessageRecord);
+          messagesById.set(message);
         }
       }
       return message;
@@ -4204,21 +4262,21 @@ export async function watchScoutMessages(options: ScoutWatchOptions): Promise<vo
       let invocation = invocationsById.get(invocationId);
       if (!invocation) {
         const fetched = await readPairingSpineRecord<Record<string, unknown>>(
-          broker.baseUrl,
+          baseUrl,
           "invocation",
           invocationId,
           { signal: controller.signal },
         ).catch(() => null);
         if (fetched) {
-          invocation = fetched as unknown as InvocationRequest;
-          invocationsById.set(invocation.id, invocation);
+          invocation = compactInvocation(fetched as unknown as InvocationRequest);
+          invocationsById.set(invocation);
         }
       }
       if (!invocation) {
         const durable = durableBrokerInvocation(invocationId);
         if (durable) {
-          invocationsById.set(durable.id, durable);
-          invocation = durable;
+          invocation = compactInvocation(durable);
+          invocationsById.set(invocation);
         }
       }
       return invocation;
@@ -4248,7 +4306,7 @@ export async function watchScoutMessages(options: ScoutWatchOptions): Promise<vo
       if (event.kind === "message.posted" || eventName === "message.posted") {
         const message = (event as Extract<ControlEvent, { kind: "message.posted" }>).payload?.message as ScoutBrokerMessageRecord | undefined;
         if (!message) return;
-        messagesById.set(message.id, message);
+        messagesById.set(compactMessage(message));
         if (conversationId && message.conversationId !== conversationId) return;
         if (options.agentId && message.actorId === options.agentId) return;
         options.onMessage(message);
@@ -4260,12 +4318,12 @@ export async function watchScoutMessages(options: ScoutWatchOptions): Promise<vo
       if (event.kind === "invocation.requested") {
         const invocation = (event as Extract<ControlEvent, { kind: "invocation.requested" }>).payload?.invocation;
         if (!invocation?.conversationId) return;
-        invocationsById.set(invocation.id, invocation);
+        invocationsById.set(compactInvocation(invocation));
         const message = await resolveMessage(invocation.messageId);
         emitLifecycle({
           conversationId: invocation.conversationId,
           messageId: invocation.messageId ?? null,
-          clientMessageId: clientMessageIdFor(message),
+          clientMessageId: message?.clientMessageId ?? null,
           invocationId: invocation.id,
           targetAgentId: invocation.targetAgentId,
           state: invocation.ensureAwake ? "dispatching" : "queued",
@@ -4282,7 +4340,7 @@ export async function watchScoutMessages(options: ScoutWatchOptions): Promise<vo
         emitLifecycle({
           conversationId: invocation.conversationId,
           messageId: invocation.messageId ?? null,
-          clientMessageId: clientMessageIdFor(message),
+          clientMessageId: message?.clientMessageId ?? null,
           invocationId: invocation.id,
           flightId: flight.id,
           targetAgentId: flight.targetAgentId,
@@ -4290,6 +4348,7 @@ export async function watchScoutMessages(options: ScoutWatchOptions): Promise<vo
           summary: flight.summary ?? null,
           error: flight.error ?? null,
         });
+        if (["completed", "failed", "cancelled"].includes(flight.state)) invocationsById.delete(invocation.id);
         return;
       }
 
@@ -4304,7 +4363,7 @@ export async function watchScoutMessages(options: ScoutWatchOptions): Promise<vo
         emitLifecycle({
           conversationId: lifecycleConversationId,
           messageId: delivery.messageId ?? invocation?.messageId ?? null,
-          clientMessageId: clientMessageIdFor(message),
+          clientMessageId: message?.clientMessageId ?? null,
           invocationId: delivery.invocationId ?? invocation?.id ?? null,
           flightId: typeof delivery.metadata?.flightId === "string" ? delivery.metadata.flightId : null,
           targetAgentId: delivery.targetId,

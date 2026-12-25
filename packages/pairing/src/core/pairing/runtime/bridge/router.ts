@@ -54,6 +54,7 @@ import {
 } from "@openscout/runtime/config";
 
 import { getTailFanout } from "./tail-fanout.ts";
+import { bridgeDiagnostics } from "./diagnostics.ts";
 import { liveActivityTokenRegistered } from "./live-activity.ts";
 import type { TailEvent } from "@openscout/runtime/harnesses";
 
@@ -103,6 +104,7 @@ import { collectHerdrHostAttention } from "../../../attention/herdr-host-attenti
 import { answerHerdrPermission } from "../../../attention/herdr-permission-answer.ts";
 import {
   decideMobilePermission,
+  liveActivityQuestions,
   queryPermissionInboxItems,
 } from "../../../attention/runtime-permissions.ts";
 import {
@@ -1017,11 +1019,7 @@ async function queryHerdrInboxItems(): Promise<MobileInboxItem[]> {
  * prompts are left out, as the phone leaves them out of its count.
  */
 export async function queryLiveActivityInboxItems(bridge: Bridge): Promise<MobileInboxItem[]> {
-  const [needs, permissions] = await Promise.all([
-    queryOperatorNeedInboxItems(),
-    queryPermissionInboxItems(),
-  ]);
-  return [...needs, ...permissions, ...queryMobileInboxItems(bridge)];
+  return [...await liveActivityQuestions(), ...queryMobileInboxItems(bridge)];
 }
 
 function queryMobileInboxItems(bridge: Bridge): MobileInboxItem[] {
@@ -2683,7 +2681,7 @@ export const bridgeRouter = t.router({
   // bridge/status
   bridgeStatus: procedure.query(({ ctx }) => {
     const sessions = ctx.bridge.getSessionSummaries();
-    return { sessions };
+    return { sessions, diagnostics: bridgeDiagnostics.get(ctx.bridge)?.() };
   }),
 
   // turn/interrupt

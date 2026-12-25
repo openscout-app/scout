@@ -289,9 +289,7 @@ function fleetStatusLabel(status: WebFleetAskStatus): string {
 /** Activity kinds that report an ask's status. */
 const FLEET_STATUS_ACTIVITY_KINDS = sqlStringList(["ask_replied", "ask_failed", "ask_working", "status_message"]);
 
-export function queryFleetAskRows(requesterIds: string[], limit: number): FleetAskRow[] {
-  const requesters = [...new Set(requesterIds)];
-  if (requesters.length === 0) return [];
+function recentAskPage(requesters: string[]) {
   const limitParam = `?${requesters.length + 1}`;
   const requesterArms = requesters.map((_, index) => `SELECT id, activity_at FROM (
          SELECT id, COALESCE(completed_at, started_at, created_at) AS activity_at
@@ -303,14 +301,61 @@ export function queryFleetAskRows(requesterIds: string[], limit: number): FleetA
          ORDER BY COALESCE(completed_at, started_at, created_at) DESC
          LIMIT ${limitParam}
        )`).join("\n       UNION ALL\n       ");
-  return db().prepare(
-    `WITH recent_invocations AS MATERIALIZED (
-       SELECT id FROM (
+  return `WITH recent_invocations AS MATERIALIZED (
+       SELECT id, activity_at FROM (
        ${requesterArms}
        )
        ORDER BY activity_at DESC
        LIMIT ${limitParam}
+     )`;
+}
+
+const ASK_STATUS_AND_ENDPOINT = `
+     -- The newest status for the ask: an item filed under the invocation, or a
+     -- reply to its message. One arm each, so the first seeks
+     -- idx_activity_items_invocation_ts and the second the agent's
+     -- idx_activity_items_agent_ts; an OR of the two scans the agent's items.
+     LEFT JOIN activity_items latest_ai ON latest_ai.id = (
+       SELECT id FROM (
+         SELECT id, ts FROM (
+           SELECT ai.id, ai.ts
+           FROM activity_items ai
+           WHERE ai.invocation_id = inv.id
+             AND ai.ts >= inv.created_at
+             AND ai.agent_id = inv.target_agent_id
+             AND ai.kind IN ${FLEET_STATUS_ACTIVITY_KINDS}
+           ORDER BY ai.ts DESC
+           LIMIT 1
+         )
+         UNION ALL
+         SELECT id, ts FROM (
+           SELECT ai.id, ai.ts
+           FROM activity_items ai
+           WHERE inv.message_id IS NOT NULL
+             AND ai.agent_id = inv.target_agent_id
+             AND ai.ts >= inv.created_at
+             AND ai.kind IN ${FLEET_STATUS_ACTIVITY_KINDS}
+             AND json_extract(ai.payload_json, '$.replyToMessageId') = inv.message_id
+           ORDER BY ai.ts DESC
+           LIMIT 1
+         )
+       )
+       ORDER BY ts DESC
+       LIMIT 1
      )
+     LEFT JOIN agent_endpoints ep ON ep.id = (
+       SELECT ep2.id
+       FROM agent_endpoints ep2
+       WHERE ep2.agent_id = inv.target_agent_id
+       ORDER BY ep2.updated_at DESC
+       LIMIT 1
+     )`;
+
+export function queryFleetAskRows(requesterIds: string[], limit: number): FleetAskRow[] {
+  const requesters = [...new Set(requesterIds)];
+  if (requesters.length === 0) return [];
+  return db().prepare(
+    `${recentAskPage(requesters)}
      SELECT
        inv.id AS invocation_id,
        inv.requester_id,
@@ -357,45 +402,7 @@ export function queryFleetAskRows(requesterIds: string[], limit: number): FleetA
      FROM recent_invocations recent
      JOIN invocations inv ON inv.id = recent.id
      LEFT JOIN actors ac ON ac.id = inv.target_agent_id
-     -- The newest status for the ask: an item filed under the invocation, or a
-     -- reply to its message. One arm each, so the first seeks
-     -- idx_activity_items_invocation_ts and the second the agent's
-     -- idx_activity_items_agent_ts; an OR of the two scans the agent's items.
-     LEFT JOIN activity_items latest_ai ON latest_ai.id = (
-       SELECT id FROM (
-         SELECT id, ts FROM (
-           SELECT ai.id, ai.ts
-           FROM activity_items ai
-           WHERE ai.invocation_id = inv.id
-             AND ai.ts >= inv.created_at
-             AND ai.agent_id = inv.target_agent_id
-             AND ai.kind IN ${FLEET_STATUS_ACTIVITY_KINDS}
-           ORDER BY ai.ts DESC
-           LIMIT 1
-         )
-         UNION ALL
-         SELECT id, ts FROM (
-           SELECT ai.id, ai.ts
-           FROM activity_items ai
-           WHERE inv.message_id IS NOT NULL
-             AND ai.agent_id = inv.target_agent_id
-             AND ai.ts >= inv.created_at
-             AND ai.kind IN ${FLEET_STATUS_ACTIVITY_KINDS}
-             AND json_extract(ai.payload_json, '$.replyToMessageId') = inv.message_id
-           ORDER BY ai.ts DESC
-           LIMIT 1
-         )
-       )
-       ORDER BY ts DESC
-       LIMIT 1
-     )
-     LEFT JOIN agent_endpoints ep ON ep.id = (
-       SELECT ep2.id
-       FROM agent_endpoints ep2
-       WHERE ep2.agent_id = inv.target_agent_id
-       ORDER BY ep2.updated_at DESC
-       LIMIT 1
-     )
+     ${ASK_STATUS_AND_ENDPOINT}
      LEFT JOIN collaboration_records cr ON cr.id = inv.collaboration_record_id
      ORDER BY COALESCE(inv.completed_at, inv.started_at, inv.created_at) DESC`,
   ).all(...requesters, limit) as Array<FleetAskRow>;
@@ -418,12 +425,12 @@ function deliveryBlockedSummary(reason: string | null): string {
   return "The agent could not receive this request.";
 }
 
-function projectFleetAsk(row: FleetAskRow): WebFleetAsk {
+type FlightStatusRow = Pick<FleetAskRow, "flight_id" | "flight_state" | "started_at" | "created_at" |
+  "dispatch_outcome_status" | "requester_timed_out" | "timeout_scope" | "status_kind">;
+
+function flightStatus(row: FlightStatusRow) {
   const hasFlight = typeof row.flight_id === "string" && row.flight_id.length > 0;
-  const replied = row.status_kind === "ask_replied";
   const failed = row.flight_state === "failed" || row.status_kind === "ask_failed";
-  const noteworthyFailure = failed && row.failure_severity === "noteworthy";
-  const stoppedFailure = noteworthyFailure && row.failure_stage === "codex_app_server_proactive_shutdown";
   const queuedFlight = row.flight_state === "queued";
   const queuedUntilOnline = queuedFlight && row.dispatch_outcome_status === "queued_until_online";
   const staleActiveFlight = hasFlight
@@ -444,6 +451,29 @@ function projectFleetAsk(row: FleetAskRow): WebFleetAsk {
     && !failed
     && !staleActiveFlight
     && !requesterStoppedWaiting;
+  let status: WebFleetAskStatus;
+  if (!hasFlight) {
+    status = "queued";
+  } else if (queuedFlight && !staleActiveFlight) {
+    status = queuedUntilOnline ? "failed" : "queued";
+  } else if (isActiveFlight) {
+    status = "working";
+  } else if (failed || staleActiveFlight) {
+    // A failed dispatch produced nothing to review; it must never present as
+    // "Asking for input" just because its work record was born pending.
+    status = "failed";
+  } else {
+    status = "completed";
+  }
+
+  return { status, failed, requesterStoppedWaiting, queuedUntilOnline };
+}
+
+function projectFleetAsk(row: FleetAskRow): WebFleetAsk {
+  const { status, failed, requesterStoppedWaiting, queuedUntilOnline } = flightStatus(row);
+  const replied = row.status_kind === "ask_replied";
+  const noteworthyFailure = failed && row.failure_severity === "noteworthy";
+  const stoppedFailure = noteworthyFailure && row.failure_stage === "codex_app_server_proactive_shutdown";
   // Every row here is an ask the OPERATOR sent. The operator is the asker, so
   // the agent's reply (and the broker's automatic `review` handback that
   // follows it) ends the ask — it never turns it into the agent asking the
@@ -462,21 +492,6 @@ function projectFleetAsk(row: FleetAskRow): WebFleetAsk {
     && recoveredAfterFailureAt > updatedAt
     && isRecoverableDeliveryFailure(row),
   );
-
-  let status: WebFleetAskStatus;
-  if (!hasFlight) {
-    status = "queued";
-  } else if (queuedFlight && !staleActiveFlight) {
-    status = queuedUntilOnline ? "failed" : "queued";
-  } else if (isActiveFlight) {
-    status = "working";
-  } else if (failed || staleActiveFlight) {
-    // A failed dispatch produced nothing to review; it must never present as
-    // "Asking for input" just because its work record was born pending.
-    status = "failed";
-  } else {
-    status = "completed";
-  }
 
   return {
     invocationId: row.invocation_id,
@@ -642,6 +657,42 @@ export function queryOperatorAttentionRows(limit = 48): Array<{
     summary: row.summary,
     updatedAt: normalizeTimestampMs(row.updated_at) ?? Date.now(),
   }));
+}
+
+/** Same candidate window, ordering and flight semantics as the phone, without
+ * fetching the completed list, attention cards or message activity feed. */
+export function liveFleetRuns() {
+  const ids = fleetRequesterIds();
+  const rows = db().prepare(`${recentAskPage(ids)}
+     SELECT inv.id AS invocation_id, inv.target_agent_id, inv.task, inv.created_at,
+       inv.flight_id, inv.state AS flight_state, inv.started_at,
+       json_extract(inv.flight_metadata_json, '$.dispatchOutcome.status') AS dispatch_outcome_status,
+       json_extract(inv.flight_metadata_json, '$.requesterTimedOut') AS requester_timed_out,
+       json_extract(inv.flight_metadata_json, '$.timeoutScope') AS timeout_scope,
+       latest_ai.kind AS status_kind, latest_ai.ts AS status_ts,
+       ep.harness, COALESCE(ep.project_root, ep.cwd) AS workspace_root
+     FROM recent_invocations recent
+     JOIN invocations inv ON inv.id = recent.id
+     ${ASK_STATUS_AND_ENDPOINT}
+     WHERE inv.state IN ('queued','waking','running','waiting') OR inv.state IS NULL
+     ORDER BY recent.activity_at DESC LIMIT 300`).all(...ids, 300) as Array<
+       FlightStatusRow & Pick<FleetAskRow, "invocation_id" | "target_agent_id" | "task" | "status_ts" | "harness">
+       & { workspace_root: string | null }
+     >;
+  const runs = [];
+  let active = 0;
+  for (const row of rows) {
+    const { status } = flightStatus(row);
+    if (status !== "queued" && status !== "working") continue;
+    if (++active > 100) break;
+    if (status === "working") runs.push({
+      status: "working" as const, invocationId: row.invocation_id, agentId: row.target_agent_id,
+      task: row.task, harness: row.harness, workspaceRoot: row.workspace_root,
+      startedAt: normalizeTimestampMs(row.started_at ?? row.created_at),
+      updatedAt: normalizeTimestampMs(row.status_ts ?? row.started_at ?? row.created_at) ?? Date.now(),
+    });
+  }
+  return runs;
 }
 
 export function queryFleet(opts?: {

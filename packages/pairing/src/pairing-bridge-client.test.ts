@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createScoutPairingBridgeClient } from "./pairing.ts";
 import { startBridgeServerTRPC } from "./core/pairing/runtime/bridge/server-trpc.ts";
+import { trackRelayRoom } from "./core/pairing/runtime/bridge/diagnostics.ts";
 import type { Bridge } from "./core/pairing/runtime/bridge/bridge.ts";
 
 // These bridges run plaintext; pin it rather than read this machine's config.
@@ -41,11 +42,32 @@ test("status clients request no event stream and release the connection", async 
   for (let i = 0; i < 10; i++) {
     const client = await createScoutPairingBridgeClient(port, PLAINTEXT);
     try {
-      const result = await client.query<{ sessions: unknown[] }>("bridgeStatus");
+      const result = await client.query<{ sessions: unknown[]; diagnostics: object }>("bridgeStatus");
       expect(result.sessions).toEqual([]);
+      expect(result.diagnostics).toMatchObject({ activeRPCs: 1, brokerWatchListeners: 0 });
     } finally { client.close(); }
   }
   expect(eventSubscriptions).toBe(0);
+});
+
+test("health includes admitted relay peers without a direct socket and drops retired rooms", async () => {
+  const bridge = { listSessions: () => [] } as unknown as Bridge;
+  const reservation = Bun.serve({ port: 0, fetch: () => new Response() });
+  const port = reservation.port!;
+  reservation.stop(true);
+  const server = startBridgeServerTRPC({ bridge, port });
+  cleanup.push(server.stop);
+  const detach = trackRelayRoom(bridge, () => ({
+    relayAdmittedPeers: 2, pendingHandshakes: 1, pendingAdmissions: 1, activeRPCs: 3,
+  }));
+  const health = await (await fetch(`http://127.0.0.1:${port}/health`)).json();
+  expect(health).toMatchObject({
+    connections: 0, directOpenSockets: 0, directAdmittedPeers: 0, relayAdmittedPeers: 2,
+    pendingHandshakes: 1, pendingAdmissions: 1, activeRPCs: 3, relayRooms: 1,
+    activeSessions: 0, liveActivityStartTargets: 0, liveActivityUpdateTargets: 0,
+  });
+  detach();
+  expect(server.diagnostics().relayAdmittedPeers).toBe(0);
 });
 
 test("a timed-out handshake closes even when the server accepts it late", async () => {

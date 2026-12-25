@@ -601,18 +601,16 @@ function isCoordination(snapshot: ScoutBrokerSnapshot, message: MessageRecord): 
   return !!mobileCoordinationKind(message.metadata, snapshot.conversations[message.conversationId]?.metadata);
 }
 
-function latestMessageByConversation(snapshot: ScoutBrokerSnapshot): Map<string, MessageRecord[]> {
-  const buckets = new Map<string, MessageRecord[]>();
+function latestMessageByConversation(snapshot: ScoutBrokerSnapshot) {
+  const buckets = new Map<string, { latest: MessageRecord; count: number }>();
   for (const message of Object.values(snapshot.messages)) {
-    if (isBrokerRequesterWaitTimeoutStatusMessage(message) || isCoordination(snapshot, message)) {
-      continue;
+    if (isBrokerRequesterWaitTimeoutStatusMessage(message) || isCoordination(snapshot, message)) continue;
+    const bucket = buckets.get(message.conversationId);
+    if (!bucket) buckets.set(message.conversationId, { latest: message, count: 1 });
+    else {
+      bucket.count++;
+      if (requireTimestampMs(message.createdAt) >= requireTimestampMs(bucket.latest.createdAt)) bucket.latest = message;
     }
-    const next = buckets.get(message.conversationId) ?? [];
-    next.push(message);
-    buckets.set(message.conversationId, next);
-  }
-  for (const messages of buckets.values()) {
-    messages.sort((left, right) => requireTimestampMs(left.createdAt) - requireTimestampMs(right.createdAt));
   }
   return buckets;
 }
@@ -789,18 +787,17 @@ function mobileEndpointHarnessSessionId(
   return typeof value === "string" && value.trim() ? value.trim() : null;
 }
 
-function buildMobileSessionSummaries(snapshot: ScoutBrokerSnapshot): ScoutMobileSessionSummary[] {
+function buildMobileSessionSummaries(snapshot: ScoutBrokerSnapshot, limit?: number) {
   const messagesByConversation = latestMessageByConversation(snapshot);
-  const summaries: ScoutMobileSessionSummary[] = Object.values(snapshot.conversations)
+  const summaries = Object.values(snapshot.conversations)
     .filter((conversation) => conversation.kind === "direct")
     .flatMap((conversation) => {
-      const messages = messagesByConversation.get(conversation.id) ?? [];
-      const latestMessage = messages.at(-1) ?? null;
+      const messages = messagesByConversation.get(conversation.id);
       const directAgentId = conversation.kind === "direct"
         ? conversation.participantIds.find((participantId) => participantId !== "operator") ?? null
         : null;
       const agent = directAgentId ? snapshot.agents[directAgentId] ?? null : null;
-      if (!directAgentId || !agent || isInactiveAgent(agent) || messages.length === 0) {
+      if (!directAgentId || !agent || isInactiveAgent(agent) || !messages) {
         return [];
       }
       const endpoint = endpointForAgent(snapshot, directAgentId);
@@ -809,28 +806,17 @@ function buildMobileSessionSummaries(snapshot: ScoutBrokerSnapshot): ScoutMobile
       }
       return [{
         id: conversation.id,
-        kind: conversation.kind,
-        title: mobileConversationTitle(snapshot, conversation, directAgentId),
-        participantIds: [...conversation.participantIds],
+        conversation, messages, endpoint,
         agentId: directAgentId,
         agentName: directAgentId ? agentDisplayName(snapshot, directAgentId) : null,
-        harness: endpoint?.harness ?? null,
-        currentBranch:
-          metadataString(endpoint?.metadata, "branch")
-          ?? metadataString(endpoint?.metadata, "workspaceQualifier")
-          ?? metadataString(agent?.metadata, "branch")
-          ?? metadataString(agent?.metadata, "workspaceQualifier"),
-        preview: latestMessage?.body ?? null,
-        messageCount: messages.length,
-        lastMessageAt: normalizeTimestampMs(latestMessage?.createdAt),
-        workspaceRoot: endpoint?.projectRoot ?? endpoint?.cwd ?? null,
+        lastMessageAt: normalizeTimestampMs(messages.latest.createdAt),
       }];
     });
 
-  const deduped = new Map<string, ScoutMobileSessionSummary>();
+  const deduped = new Map<string, typeof summaries[number]>();
   for (const summary of summaries) {
     const agent = summary.agentId ? snapshot.agents[summary.agentId] : null;
-    const endpoint = summary.agentId ? endpointForAgent(snapshot, summary.agentId) : null;
+    const endpoint = summary.endpoint;
     const branchQualifier =
       metadataString(endpoint?.metadata, "branch")
       ?? metadataString(endpoint?.metadata, "workspaceQualifier")
@@ -849,8 +835,23 @@ function buildMobileSessionSummaries(snapshot: ScoutBrokerSnapshot): ScoutMobile
     }
   }
 
-  return [...deduped.values()]
-    .sort((left, right) => (right.lastMessageAt ?? 0) - (left.lastMessageAt ?? 0));
+  const sessions = [...deduped.values()]
+    .sort((left, right) => (right.lastMessageAt ?? 0) - (left.lastMessageAt ?? 0))
+    .slice(0, limit)
+    .map(({ conversation, messages, endpoint, agentId, agentName, lastMessageAt }): ScoutMobileSessionSummary => ({
+      id: conversation.id, kind: conversation.kind, agentId, agentName, lastMessageAt,
+      title: mobileConversationTitle(snapshot, conversation, agentId),
+      participantIds: [...conversation.participantIds],
+      harness: endpoint.harness ?? null,
+      currentBranch: metadataString(endpoint.metadata, "branch")
+        ?? metadataString(endpoint.metadata, "workspaceQualifier")
+        ?? metadataString(snapshot.agents[agentId]?.metadata, "branch")
+        ?? metadataString(snapshot.agents[agentId]?.metadata, "workspaceQualifier"),
+      preview: messages.latest.body ?? null,
+      messageCount: messages.count,
+      workspaceRoot: endpoint.projectRoot ?? endpoint.cwd ?? null,
+    }));
+  return { sessions, sessionTotal: deduped.size };
 }
 
 function messagesForConversation(
@@ -928,9 +929,11 @@ function latestActiveFlightForAgent(
     .sort((left, right) => (normalizeTimestamp(right.startedAt) ?? 0) - (normalizeTimestamp(left.startedAt) ?? 0))[0] ?? null;
 }
 
-async function loadMobileRelayState(): Promise<{
+async function loadMobileRelayState(agentLimit?: number, sessionLimit?: number): Promise<{
   agents: ScoutMobileAgentSummary[];
   sessions: ScoutMobileSessionSummary[];
+  agentTotal: number;
+  sessionTotal: number;
 }> {
   const broker = await loadScoutBrokerContext();
   if (!broker) {
@@ -939,20 +942,41 @@ async function loadMobileRelayState(): Promise<{
     throw new Error("Agents and sessions are unavailable. Try again when the runtime is reachable.");
   }
 
+  const snapshot = broker.snapshot;
+  const sessionPage = sessionLimit === 0
+    ? { sessions: [], sessionTotal: 0 }
+    : buildMobileSessionSummaries(snapshot, sessionLimit);
+  if (agentLimit === 0) return { ...sessionPage, agents: [], agentTotal: 0 };
+
   // Build the SAME per-agent attention index the web /api/agents path uses, so
   // the phone's "Requests" band surfaces the identical set of waiting agents.
   // Never throws — a broken source yields an empty index, not an empty fleet.
   const attention = await readMobileAgentAttentionIndex(broker);
 
-  const snapshot = broker.snapshot;
+  const agentsWithEndpoints = new Set<string>();
+  const visibleEndpoints = new Set<string>();
+  for (const endpoint of Object.values(snapshot.endpoints)) {
+    agentsWithEndpoints.add(endpoint.agentId);
+    if (!isInactiveEndpoint(snapshot, endpoint)) visibleEndpoints.add(endpoint.agentId);
+  }
   const visibleAgents = Object.values(snapshot.agents)
     .filter((agent) => !isInactiveAgent(agent))
-    .filter((agent) => {
-      const endpoints = Object.values(snapshot.endpoints)
-        .filter((endpoint) => endpoint.agentId === agent.id);
-      return endpoints.length === 0 || endpoints.some((endpoint) => !isInactiveEndpoint(snapshot, endpoint));
-    });
-  const workspaceRoots = new Set(visibleAgents.flatMap((agent) => {
+    .filter(agent => !agentsWithEndpoints.has(agent.id) || visibleEndpoints.has(agent.id));
+  // Rank on the same keys as buildMobileAgentSummary before paying for
+  // repository discovery, conversation resolution and attention hydration.
+  let page = visibleAgents;
+  if (agentLimit !== undefined && visibleAgents.length > agentLimit) {
+    const latest = new Map<string, number>();
+    const note = (id: string, at: number | null) => latest.set(id, Math.max(latest.get(id) ?? 0, at ?? 0));
+    for (const message of Object.values(snapshot.messages)) note(message.actorId, normalizeTimestampMs(message.createdAt));
+    for (const flight of Object.values(snapshot.flights)) note(flight.targetAgentId, flightActivityAt(flight));
+    for (const endpoint of Object.values(snapshot.endpoints)) {
+      if (!isInactiveEndpoint(snapshot, endpoint)) note(endpoint.agentId, endpointActivityAt(endpoint));
+    }
+    page = visibleAgents.sort((a, b) => (latest.get(b.id) ?? 0) - (latest.get(a.id) ?? 0)
+      || a.displayName.localeCompare(b.displayName)).slice(0, agentLimit);
+  }
+  const workspaceRoots = new Set(page.flatMap((agent) => {
     const endpoint = endpointsForAgent(snapshot, agent.id)[0];
     const root = endpoint?.projectRoot ?? endpoint?.cwd;
     return root ? [root] : [];
@@ -960,13 +984,14 @@ async function loadMobileRelayState(): Promise<{
   const repositoryRoots = new Map(await Promise.all(
     [...workspaceRoots].map(async (root) => [root, await readMobileRepositoryRoot(root)] as const),
   ));
-  const agents = visibleAgents
+  const agents = page
     .map((agent) => buildMobileAgentSummary(snapshot, agent, attention, repositoryRoots))
     .sort((left, right) => (right.lastActiveAt ?? 0) - (left.lastActiveAt ?? 0) || left.title.localeCompare(right.title));
 
   return {
     agents,
-    sessions: buildMobileSessionSummaries(snapshot),
+    ...sessionPage,
+    agentTotal: visibleAgents.length,
   };
 }
 
@@ -1009,7 +1034,7 @@ export async function getScoutMobileHome(input: {
 } = {}): Promise<ScoutMobileHomeState> {
   const [workspaces, relay] = await Promise.all([
     loadMobileWorkspaceInventory(input.currentDirectory),
-    loadMobileRelayState(),
+    loadMobileRelayState(input.agentLimit || 6, input.sessionLimit || 6),
   ]);
 
   const workspaceLimit = input.workspaceLimit ?? 6;
@@ -1022,8 +1047,8 @@ export async function getScoutMobileHome(input: {
     sessions: relay.sessions.slice(0, sessionLimit),
     totals: {
       workspaces: workspaces.length,
-      agents: relay.agents.length,
-      sessions: relay.sessions.length,
+      agents: relay.agentTotal,
+      sessions: relay.sessionTotal,
     },
   };
 }
@@ -1036,12 +1061,17 @@ export async function getScoutMobileWorkspaces(
   return withQueryAndLimit(workspaces, filters, matchesWorkspace);
 }
 
+// Search matches hydrated fields, so it must retain the full candidate set.
+function pageLimit(filters: ScoutMobileListFilters) {
+  return !normalizeQuery(filters.query) && filters.limit && filters.limit >= 1 ? Math.floor(filters.limit) : undefined;
+}
+
 export async function getScoutMobileAgents(
   filters: ScoutMobileListFilters = {},
   currentDirectory?: string,
 ): Promise<ScoutMobileAgentSummary[]> {
   void currentDirectory;
-  const relay = await loadMobileRelayState();
+  const relay = await loadMobileRelayState(pageLimit(filters), 0);
   return withQueryAndLimit(relay.agents, filters, matchesAgent);
 }
 
@@ -1050,7 +1080,7 @@ export async function getScoutMobileSessions(
   currentDirectory?: string,
 ): Promise<ScoutMobileSessionSummary[]> {
   void currentDirectory;
-  const relay = await loadMobileRelayState();
+  const relay = await loadMobileRelayState(0, pageLimit(filters));
   return withQueryAndLimit(relay.sessions, filters, matchesSession);
 }
 

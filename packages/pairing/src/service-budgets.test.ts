@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { appendFileSync, truncateSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -10,6 +10,12 @@ import {
   loadServiceBudgets,
   resetServiceBudgetsCache,
 } from "./service-budgets.ts";
+
+function sparseLog(path: string, prefix: string, tail: string) {
+  writeFileSync(path, prefix + "\n");
+  truncateSync(path, 40 * 1024 * 1024);
+  appendFileSync(path, "\n" + tail);
+}
 
 const originalControlHome = process.env.OPENSCOUT_CONTROL_HOME;
 const originalHome = process.env.HOME;
@@ -261,20 +267,22 @@ describe("service budgets", () => {
       openscoutCapturedAt: now,
     };
     writeFileSync(join(statuslineDir, "claude-latest.json"), JSON.stringify(latest), "utf8");
-    writeFileSync(join(statuslineDir, "claude-history.jsonl"), JSON.stringify({
-      ...latest,
-      rate_limits: {
-        five_hour: {
-          used_percentage: 28,
-          resets_at: Math.floor((now - 90_000) / 1000),
+    sparseLog(join(statuslineDir, "claude-history.jsonl"),
+      JSON.stringify({ ...latest, rate_limits: { five_hour: { used_percentage: 99, resets_at: Math.floor(now / 1000) + 3600 } } }),
+      JSON.stringify({
+        ...latest,
+        rate_limits: {
+          five_hour: {
+            used_percentage: 28,
+            resets_at: Math.floor((now - 90_000) / 1000),
+          },
+          seven_day: {
+            used_percentage: 47,
+            resets_at: Math.floor((now - 60_000) / 1000),
+          },
         },
-        seven_day: {
-          used_percentage: 47,
-          resets_at: Math.floor((now - 60_000) / 1000),
-        },
-      },
-      openscoutCapturedAt: now - 120_000,
-    }) + "\n", "utf8");
+        openscoutCapturedAt: now - 120_000,
+      }) + "\n");
 
     const response = await loadServiceBudgets(true);
     const claude = response.gauges.find((gauge) => gauge.id === "claude");
@@ -1168,10 +1176,12 @@ describe("service budgets", () => {
     })) {
       const directory = join(home, ".grok", "sessions", session);
       mkdirSync(directory, { recursive: true });
-      writeFileSync(join(directory, "updates.jsonl"), updates.map((usage, index) => JSON.stringify({
-        timestamp: now + index,
-        params: { update: { usage } },
-      })).join("\n") + "\n", "utf8");
+      sparseLog(join(directory, "updates.jsonl"),
+        JSON.stringify({ timestamp: now + 1000, usage: { totalTokens: 99_999, numTurns: 42, modelCalls: 42 } }),
+        updates.map((usage, index) => JSON.stringify({
+          timestamp: now + index,
+          params: { update: { usage } },
+        })).join("\n") + "\n");
     }
 
     const response = await loadServiceBudgets(true);

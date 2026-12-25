@@ -14,6 +14,7 @@ import { join } from "node:path";
 
 import { assertAction, assertPlan, counted, loadStat1, plan, type Stat1Row } from "@openscout/runtime/sql-gate";
 import { SQLiteControlPlaneStore } from "../../../runtime/src/sqlite-store.ts";
+import { liveMobileRuns } from "./mobile/fleet.ts";
 import { queryHeartrate, HEARTRATE_BUCKETS_SQL } from "./activity.ts";
 import { queryAgentIdsByEndpointSessionId, queryAgents } from "./agents.ts";
 import {
@@ -455,6 +456,7 @@ describe("history and roster plans", () => {
     // `sort`, `unbounded`: one row per bucket, grouped from a range seek of
     // the window.
     assertAction(db(), () => queryHeartrate(48, BASE_MS), { statements: 1 }, ["sort", "unbounded"]);
+    assertAction(db(), liveMobileRuns, { statements: 2, rows: 400, bytes: 512_000 }, ["sort"]);
     assertAction(db(), () => queryFleetAskRows(["operator", "agent-2"], 24), { statements: 1 }, ["sort"]);
     // `walk`: the roster reads live agents only, through their partial index,
     // and stops at its LIMIT.

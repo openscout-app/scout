@@ -1,6 +1,6 @@
 import { basename } from "node:path";
 import {
-  listLiveActivityPushTokens,
+  hasLiveActivityPushTokens,
   sameLiveActivityContent,
   sendLiveActivityPush,
   type MobilePushBroadcastResult,
@@ -19,7 +19,7 @@ function isDecision(item: Pick<MobileInboxItem, "kind">): boolean {
 
 export type LiveActivitySummaryInput = {
   /** Fleet asks; only those still working count. */
-  runs: readonly WebFleetAsk[];
+  runs: readonly Pick<WebFleetAsk, "status" | "agentId" | "task" | "harness" | "startedAt" | "updatedAt">[];
   /** Open inbox items; only asks count. */
   inbox: readonly MobileInboxItem[];
   hostName: string;
@@ -127,7 +127,7 @@ export type LiveActivityWatcher = {
  */
 export function createLiveActivityWatcher(options: LiveActivityWatcherOptions): LiveActivityWatcher {
   const send = options.send ?? ((state, priority) => sendLiveActivityPush(state, { priority }));
-  const targetCount = options.targetCount ?? (() => listLiveActivityPushTokens().length);
+  const targetCount = options.targetCount ?? (() => Number(hasLiveActivityPushTokens()));
   const debounceMs = options.debounceMs ?? 1_500;
   const pollMs = options.pollMs ?? 60_000;
 
@@ -135,7 +135,12 @@ export function createLiveActivityWatcher(options: LiveActivityWatcherOptions): 
   let lastSent: ScoutWorkActivityState | null | undefined;
   let lastTokenCount = 0;
   let debounce: ReturnType<typeof setTimeout> | null = null;
-  const unsubscribe = onLiveActivityTokenRegistered(() => void flush());
+  let registration = 0;
+  let sentRegistration = 0;
+  const unsubscribe = onLiveActivityTokenRegistered(() => {
+    registration++;
+    void flush();
+  });
   let running: Promise<void> | null = null;
   let again = false;
   let stopped = false;
@@ -160,14 +165,18 @@ export function createLiveActivityWatcher(options: LiveActivityWatcherOptions): 
       return;
     }
     // A newly registered activity has not seen the summary yet.
-    const newTarget = tokenCount > lastTokenCount;
+    const generation = registration;
+    const newTarget = generation !== sentRegistration || tokenCount > lastTokenCount;
     const state = await options.read();
-    // A failed read leaves the new activity waiting for its first summary.
-    lastTokenCount = tokenCount;
+    if (stopped) return;
     if (!newTarget && lastSent !== undefined && sameLiveActivityContent(lastSent, state)) return;
     const urgent = state !== null && state.asking > (lastSent?.asking ?? 0);
     const result = await send(state, urgent ? 10 : 5);
-    if (!result.rateLimited) lastSent = state;
+    if (!result.rateLimited) {
+      lastSent = state;
+      lastTokenCount = tokenCount;
+      sentRegistration = generation;
+    }
     options.onResult?.(result, state);
   }
 

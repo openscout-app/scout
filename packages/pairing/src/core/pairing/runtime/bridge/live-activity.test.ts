@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import type { MobilePushBroadcastResult, ScoutWorkActivityState } from "@openscout/runtime/mobile-push";
 
+import { liveActivityQuestions } from "../../../attention/runtime-permissions.ts";
 import type { WebFleetAsk } from "../../../../shared/api/web.ts";
 import {
   computeLiveActivityState,
@@ -193,7 +194,7 @@ describe("createLiveActivityWatcher", () => {
   test("a newly registered activity gets the current summary even if unchanged", async () => {
     const h = harness(state());
     await h.watcher.flush();
-    h.tokens(2);
+    // An update token can rotate in place without increasing the count.
     liveActivityTokenRegistered();
     await h.watcher.flush();
     h.watcher.stop();
@@ -250,4 +251,41 @@ describe("createLiveActivityWatcher", () => {
     watcher.stop();
     expect(attached).toBe(0);
   });
+});
+
+test("a suspended phone reads only open questions and the leading label, then ends", async () => {
+  const paths: string[] = [];
+  const history = Array.from({ length: 20_000 }, (_, id) => ({ id, body: "history" }));
+  let active = true;
+  const broker = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(request) {
+    const url = new URL(request.url);
+    paths.push(url.pathname);
+    if (url.pathname === "/v1/message") return Response.json({ items: history });
+    if (url.pathname === "/v1/actor/builder") return Response.json({ record: { id: "builder", displayName: "Builder" } });
+    if (url.pathname !== "/v1/collaboration/records" || url.searchParams.get("state") !== "open"
+      || url.searchParams.get("limit") !== "200") return new Response(null, { status: 400 });
+    const question = { kind: "question", state: "open", createdById: "builder", createdAt: Date.now() };
+    return Response.json(active ? [
+      { ...question, id: "need", metadata: { operatorNeedMessageId: "m1" } },
+      { ...question, id: "decision", metadata: { permissionRequest: { version: "v1", harness: "codex" } } },
+    ] : []);
+  } });
+  const sent: Array<ScoutWorkActivityState | null> = [];
+  const watcher = createLiveActivityWatcher({
+    targetCount: () => 1,
+    read: async () => computeLiveActivityState({
+      runs: active ? [run()] : [], inbox: await liveActivityQuestions(broker.url.origin), hostName: "host", readAt: 42,
+    }),
+    send: async value => { sent.push(value); return delivered; },
+  });
+  try {
+    await watcher.flush();
+    active = false;
+    await watcher.flush();
+    expect(paths).toEqual(["/v1/collaboration/records", "/v1/actor/builder", "/v1/collaboration/records"]);
+    expect(sent).toEqual([{
+      working: 1, asking: 2, headline: "Permission request", detail: "Builder · host",
+      harness: "codex", since: 1000, readAt: 42,
+    }, null]);
+  } finally { watcher.stop(); broker.stop(true); }
 });
