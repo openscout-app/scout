@@ -2,7 +2,7 @@ import { tryRemoteTask } from "../../lib/core/a2a/receipts.ts";
 import type { ScoutCommandContext } from "../context.ts";
 import { defaultScoutContextDirectory } from "../context.ts";
 import { ScoutCliError } from "../errors.ts";
-import type { WorkRunSummary } from "@openscout/protocol";
+import { flightSettlesAsk, supersedingFlightId, type WorkRunSummary } from "@openscout/protocol";
 import { requestScoutBrokerJson, ScoutBrokerHttpError } from "@openscout/runtime/client";
 import {
   lookupScoutAskRequestReceipt,
@@ -10,12 +10,12 @@ import {
 } from "../../lib/core/broker/request-receipt.ts";
 import { resolveHumanAskSenderName, resolveScoutSenderId } from "../../lib/core/broker/sender.ts";
 import { resolveScoutBrokerUrl } from "../../lib/core/broker/url.ts";
-import {
-  loadScoutInvocationSnapshot,
-  type ScoutFlightRecord,
-  type ScoutInvocationSnapshot,
+import type {
+  ScoutFlightRecord,
+  ScoutInvocationSnapshot,
 } from "../../lib/core/broker/transport.ts";
 import {
+  loadFollowedScoutInvocation,
   resolveScoutWaitReference,
   waitForScoutInvocation,
   type ScoutWaitResolution,
@@ -54,6 +54,7 @@ export function renderWaitCommandHelp(): string {
     "Usage: scout wait <ref> [--timeout <seconds>]",
     "",
     "Wait for a Scout ask to finish from an invocation id, flight id, message id, ref:<short-id>, or the session-… id it was sent to (its current task, else its last).",
+    "The ref stays good for the whole ask. If the ask moves to another flight, the wait follows it there.",
     "The timeout is only your wait budget. It does not cancel or fail the underlying work.",
     "If still pending, wait on the same ref again or run scout status <ref> --json; do not submit a duplicate ask.",
     "Inspect the returned terminal state, output, and error before reporting completion.",
@@ -246,7 +247,7 @@ export async function runWaitCommand(
   } catch (error) {
     if (isInvocationWaitTimeout(error)) {
       timedOut = true;
-      snapshot = await loadScoutInvocationSnapshot(brokerUrl, resolution.invocationId);
+      snapshot = await loadFollowedScoutInvocation(brokerUrl, resolution.invocationId);
     } else {
       throw error;
     }
@@ -291,7 +292,7 @@ function buildWaitCommandResult(input: {
   timedOut: boolean;
 }): ScoutWaitCommandResult {
   const flight = input.snapshot?.flight ?? null;
-  const isTargetFailure = flight?.state === "failed" || flight?.state === "cancelled";
+  const isTargetFailure = flight !== null && flight.state !== "completed" && flightSettlesAsk(flight);
   const rawError = flight?.error ?? null;
   const attributedError = isTargetFailure && rawError
     ? formatTargetHarnessError(rawError)
@@ -317,10 +318,13 @@ function renderWaitNextAction(
   timedOut: boolean,
 ): string | null {
   if (flight?.state === "completed") return null;
+  const command = `scout wait ${invocationId} --timeout ${DEFAULT_WAIT_TIMEOUT_SECONDS}`;
+  if (flight && !flightSettlesAsk(flight) && supersedingFlightId(flight)) {
+    return `Replaced by ${supersedingFlightId(flight)} for the same ask; run \`${command}\` again. Do not send the ask again.`;
+  }
   if (flight?.state === "failed" || flight?.state === "cancelled") {
     return "Inspect the error above, then retry or follow up in the conversation.";
   }
-  const command = `scout wait ${invocationId} --timeout ${DEFAULT_WAIT_TIMEOUT_SECONDS}`;
   if (timedOut) {
     return `Still ${flight?.state ?? "pending"}; run \`${command}\` again.`;
   }

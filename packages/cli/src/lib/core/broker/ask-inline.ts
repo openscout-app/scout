@@ -1,4 +1,5 @@
 import { SpineError } from "@openscout/client";
+import { flightSettlesAsk } from "@openscout/protocol";
 import { ScoutBrokerHttpError } from "@openscout/runtime/client";
 
 import type { ScoutAskReceipt, ScoutAskWaitSummary } from "./ask-types.ts";
@@ -305,7 +306,7 @@ export async function waitInlineForAskReceipt(input: {
             originalFlightId,
           ])).flight;
         }
-        if (latest && (latest.state === "completed" || latest.state === "failed" || latest.state === "cancelled")) {
+        if (latest && flightSettlesAsk(latest)) {
           return buildResolvedOutcome(input.receipt, latest, timeoutSeconds, handoffFrom);
         }
         return buildTimedOutOutcome(input.receipt, latest, timeoutSeconds, handoffFrom);
@@ -354,7 +355,7 @@ export async function waitInlineForAskReceipt(input: {
       ]);
       const handoffFrom = handedOffFromFlightId
         ?? (latest && latest.id !== originalFlightId ? originalFlightId : undefined);
-      if (latest && (latest.state === "completed" || latest.state === "failed" || latest.state === "cancelled")) {
+      if (latest && flightSettlesAsk(latest)) {
         return buildResolvedOutcome(input.receipt, latest, timeoutSeconds, handoffFrom);
       }
       return buildTimedOutOutcome(input.receipt, latest, timeoutSeconds, handoffFrom);
@@ -382,7 +383,7 @@ export async function waitInlineForAskReceipt(input: {
       ?? (latest && latest.id !== originalFlightId ? originalFlightId : undefined);
 
     if (latest) {
-      if (latest.state === "completed" || latest.state === "failed" || latest.state === "cancelled") {
+      if (flightSettlesAsk(latest)) {
         return buildResolvedOutcome(input.receipt, latest, timeoutSeconds, handoffFrom, message);
       }
       return buildTransportErrorOutcome(input.receipt, latest, timeoutSeconds, message, {

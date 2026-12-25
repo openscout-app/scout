@@ -30,7 +30,6 @@ import {
   workUrlFor,
   resolveAskSwarmId,
   buildScoutFollowArtifacts,
-  isTerminalFlightState,
   loadInvocationLifecycleForFlight,
   waitForFlightForMcp,
   buildInvocationLookupContent,
@@ -46,6 +45,7 @@ import { appendContextSpliceToBody, buildCallerContextSplice, ContextSpliceError
 import { isRemoteA2AUrl } from "../../lib/core/a2a/url.ts";
 import { randomUUID } from "node:crypto";
 import {
+  flightSettlesAsk,
   resolveRuntimeProfileFromTo,
   validateTaskAsk,
   WORK_PLAN_MODES,
@@ -1621,7 +1621,7 @@ export function registerAskAndWaitTools(ctx: McpServerContext): void {
           : trimmedFlightId;
         flight = await ctx.deps.getFlight(brokerUrl, lookupId);
       }
-      if (isTerminalFlightState(flight?.state)) {
+      if (flight && flightSettlesAsk(flight)) {
         waitStatus = "terminal";
       } else if (!isScoutFlightWaitTimeoutError(error)) {
         throw error;

@@ -1,5 +1,7 @@
 import {
   flightSessionTrace,
+  flightSettlesAsk,
+  supersedingFlightId,
   type ControlEvent,
   type MessageRecord,
   type ScoutDispatchRecord,
@@ -373,11 +375,60 @@ function flightStartedAt(flight: ScoutFlightRecord): number {
   return flight.startedAt ?? flight.completedAt ?? 0;
 }
 
+/** More links than this is a broken record, not an ask that moved. */
+const MAX_FLIGHT_REPLACEMENTS = 16;
+/** How long a wait allows for the record of a named replacement to arrive. */
+const REPLACEMENT_GRACE_MS = 10_000;
+
+/**
+ * Follow the recorded replacements of `flight` to the flight that carries the
+ * ask. Returns `flight` itself when a link is missing, circular, or leads to
+ * another ask, so the caller never reads another task's answer.
+ */
+async function followFlightReplacements(
+  baseUrl: string,
+  flight: ScoutFlightRecord,
+  signal?: AbortSignal,
+): Promise<ScoutFlightRecord> {
+  const seen = new Set([flight.id]);
+  let current = flight;
+  while (true) {
+    const nextId = supersedingFlightId(current);
+    if (!nextId) return current;
+    if (seen.has(nextId) || seen.size > MAX_FLIGHT_REPLACEMENTS) return flight;
+    seen.add(nextId);
+    const next = await loadBrokerFlight(baseUrl, nextId, signal);
+    if (!next || next.invocationId !== flight.invocationId) return flight;
+    current = next;
+  }
+}
+
+/**
+ * The invocation as the runtime records it now, with the flight that carries
+ * the ask. The flight keeps a replacement link only when that replacement
+ * can't be read.
+ */
+export async function loadFollowedScoutInvocation(
+  baseUrl: string,
+  invocationId: string,
+  signal?: AbortSignal,
+): Promise<ScoutInvocationSnapshot | null> {
+  const snapshot = await loadScoutInvocationSnapshot(baseUrl, invocationId, signal);
+  if (!snapshot?.flight) return snapshot;
+  return { ...snapshot, flight: await followFlightReplacements(baseUrl, snapshot.flight, signal) };
+}
+
+/**
+ * Wait for the ask, not for one flight record. An ask can move to another
+ * flight while it runs. The placeholder it leaves behind is then cancelled,
+ * and that cancellation is not the ask's outcome.
+ */
 export async function waitForScoutInvocation(
   baseUrl: string,
   invocationId: string,
   options: {
     timeoutSeconds?: number;
+    replacementGraceMs?: number;
     onUpdate?: (snapshot: ScoutInvocationSnapshot, detail: string) => void;
   } = {},
 ): Promise<ScoutInvocationSnapshot> {
@@ -385,19 +436,34 @@ export async function waitForScoutInvocation(
     typeof options.timeoutSeconds === "number" && options.timeoutSeconds > 0
       ? Date.now() + options.timeoutSeconds * 1000
       : null;
-  let latest = await loadScoutInvocationSnapshot(baseUrl, invocationId);
+  const replacementGraceMs = options.replacementGraceMs ?? REPLACEMENT_GRACE_MS;
+  let latest = await loadFollowedScoutInvocation(baseUrl, invocationId);
   if (!latest) {
     throw new Error(`Invocation ${invocationId} is not available.`);
   }
-  if (isTerminalFlightStateValue(latest.flight?.state)) {
-    return latest;
-  }
 
   let lastDetail = "";
+  let unresolvedSince: number | null = null;
   while (true) {
+    if (isSettled(latest)) {
+      return latest;
+    }
     if (deadline !== null && Date.now() > deadline) {
       throw new Error(`Timed out waiting for invocation ${invocationId}.`);
     }
+    const replacementId = latest.flight && supersedingFlightId(latest.flight);
+    if (latest.flight && replacementId) {
+      unresolvedSince ??= Date.now();
+      const graceLeft = unresolvedSince + replacementGraceMs - Date.now();
+      if (graceLeft <= 0) {
+        throw unreadableReplacementError(latest.flight, replacementId);
+      }
+      const budget = deadline === null ? graceLeft : Math.min(graceLeft, deadline - Date.now() + 1);
+      await new Promise((resolve) => setTimeout(resolve, Math.max(1, Math.min(1000, budget))));
+      latest = await loadFollowedScoutInvocation(baseUrl, invocationId) ?? latest;
+      continue;
+    }
+    unresolvedSince = null;
     try {
       latest = await readScoutInvocationStream(baseUrl, invocationId, latest, {
         deadline,
@@ -409,9 +475,6 @@ export async function waitForScoutInvocation(
           }
         },
       });
-      if (isTerminalFlightStateValue(latest.flight?.state)) {
-        return latest;
-      }
     } catch (error) {
       if (error instanceof Error && error.name === "AbortError") {
         throw new Error(`Timed out waiting for invocation ${invocationId}.`);
@@ -420,12 +483,28 @@ export async function waitForScoutInvocation(
         throw new Error(`Timed out waiting for invocation ${invocationId}.`);
       }
       await new Promise((resolve) => setTimeout(resolve, 1000));
-      latest = await loadScoutInvocationSnapshot(baseUrl, invocationId) ?? latest;
-      if (isTerminalFlightStateValue(latest.flight?.state)) {
-        return latest;
-      }
+      latest = await loadFollowedScoutInvocation(baseUrl, invocationId) ?? latest;
     }
   }
+}
+
+function isSettled(snapshot: ScoutInvocationSnapshot): boolean {
+  return snapshot.flight !== null && flightSettlesAsk(snapshot.flight);
+}
+
+function unreadableReplacementError(
+  flight: ScoutFlightRecord,
+  replacementId: string,
+): ScoutFlightWaitError<ScoutFlightRecord> {
+  return new ScoutFlightWaitError<ScoutFlightRecord>({
+    kind: "unavailable",
+    message: `Flight ${flight.id} was replaced by ${replacementId}, but this runtime can't follow that record for this ask. `
+      + `The outcome is unknown. Read \`scout flight get ${replacementId}\` before you send the ask again.`,
+    flightId: replacementId,
+    originalFlightId: flight.id,
+    invocationId: flight.invocationId,
+    flight,
+  });
 }
 
 export async function waitForScoutFlight(
@@ -491,9 +570,14 @@ async function readScoutInvocationStream(
           if (delimiterIndex === -1) break;
           const block = buffer.slice(0, delimiterIndex);
           buffer = buffer.slice(delimiterIndex + 2);
-          latest = applyInvocationStreamBlock(block, latest);
+          const update = applyInvocationStreamBlock(block, latest);
+          // The update is about a flight other than the one this wait follows.
+          // The runtime decides which of them carries the ask now.
+          latest = update === "moved"
+            ? await loadFollowedScoutInvocation(baseUrl, invocationId, controller.signal) ?? latest
+            : update;
           options.onSnapshot(latest);
-          if (isTerminalFlightStateValue(latest.flight?.state)) {
+          if (isSettled(latest) || (latest.flight && supersedingFlightId(latest.flight))) {
             controller.abort();
             return latest;
           }
@@ -516,7 +600,7 @@ async function readScoutInvocationStream(
 function applyInvocationStreamBlock(
   block: string,
   current: ScoutInvocationSnapshot,
-): ScoutInvocationSnapshot {
+): ScoutInvocationSnapshot | "moved" {
   const trimmed = block.trim();
   if (!trimmed || trimmed.startsWith(":")) return current;
   let eventName = "";
@@ -537,6 +621,7 @@ function applyInvocationStreamBlock(
 
   if (eventName === "snapshot") {
     const snapshot = payload as Partial<ScoutInvocationSnapshot>;
+    if (snapshot.flight && supersedingFlightId(snapshot.flight)) return "moved";
     return {
       invocationId: typeof snapshot.invocationId === "string" ? snapshot.invocationId : current.invocationId,
       invocation: snapshot.invocation ?? current.invocation,
@@ -552,7 +637,8 @@ function applyInvocationStreamBlock(
   if (event.kind === "flight.updated") {
     const flight = (event as Extract<ControlEvent, { kind: "flight.updated" }>).payload?.flight;
     if (flight?.invocationId === current.invocationId) {
-      return { ...current, flight };
+      const sameFlight = !current.flight || current.flight.id === flight.id;
+      return sameFlight && !supersedingFlightId(flight) ? { ...current, flight } : "moved";
     }
   }
   if (event.kind === "invocation.requested") {
@@ -614,10 +700,6 @@ function flightReferenceMatches(flight: ScoutFlightRecord, ref: string): boolean
   const lowerId = flight.id.toLowerCase();
   const bindingRef = metadataString(flight.metadata, "bindingRef")?.toLowerCase();
   return lowerId.endsWith(lowerRef) || bindingRef === lowerRef;
-}
-
-function isTerminalFlightStateValue(state: string | null | undefined): boolean {
-  return state === "completed" || state === "failed" || state === "cancelled";
 }
 
 function parseFlightCancelResult(raw: unknown, fallbackFlightId: string): CancelScoutFlightResult | null {

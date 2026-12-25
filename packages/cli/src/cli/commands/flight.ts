@@ -1,4 +1,4 @@
-import type { flightFriction } from "@openscout/protocol";
+import { flightSettlesAsk, supersedingFlightId, type flightFriction } from "@openscout/protocol";
 import { requestScoutBrokerJson } from "@openscout/runtime/broker-api";
 import { resolveBrokerSocketPathForBaseUrl } from "@openscout/runtime/broker-process-manager";
 import { resolveHost, resolveWebPort } from "@openscout/runtime/config";
@@ -57,6 +57,8 @@ type ScoutFlightCommandResult = {
   found: boolean;
   timedOut: boolean;
   terminal: boolean;
+  /** The flight that replaced this one for the same ask. `flight` stays as recorded. */
+  supersededByFlightId?: string;
   flight: ScoutFlightRecord | null;
   output: string | null;
   summary: string | null;
@@ -337,11 +339,13 @@ function buildFlightCommandResult(
   const terminal = isTerminalFlightState(flight?.state);
   const follow = flight ? buildFlightFollowHandles(flight, env) : null;
   const timedOut = options.timedOut ?? false;
+  const supersededByFlightId = flight ? supersedingFlightId(flight) : null;
   return {
     flightId,
     found: Boolean(flight),
     timedOut,
     terminal,
+    ...(supersededByFlightId ? { supersededByFlightId } : {}),
     flight,
     output: flight?.output ?? null,
     summary: flight?.summary ?? null,
@@ -462,6 +466,10 @@ function renderNextAction(
   timedOut: boolean,
 ): string | null {
   if (flight.state === "completed") return null;
+  const replacementId = supersedingFlightId(flight);
+  if (replacementId && !flightSettlesAsk(flight)) {
+    return `Replaced by ${replacementId} for the same ask. Run \`scout wait ${flight.id}\` to follow it to the reply. Do not send the ask again.`;
+  }
   if (flight.state === "failed" || flight.state === "cancelled") {
     return "Inspect the error above, then retry or follow up in the conversation.";
   }

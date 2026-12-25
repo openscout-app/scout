@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 
 import { createScoutCommandContext } from "../context.ts";
 import {
@@ -154,4 +154,29 @@ test("steer parses flight id and prompt", () => {
   });
   expect(() => parseFlightCommandOptions(["steer", "flt-42"])).toThrow("requires <prompt>");
   expect(() => parseFlightCommandOptions(["steer"])).toThrow("requires <flightId>");
+});
+
+test("get shows a replaced flight as recorded and points to the wait that follows the ask", async () => {
+  const flight = {
+    id: "flt-placeholder", invocationId: "inv-1", requesterId: "operator", targetAgentId: "worker", state: "cancelled",
+    summary: "Superseded by flight flt-worker.", metadata: { supersededByFlightId: "flt-worker" },
+  };
+  const env = { url: process.env.OPENSCOUT_BROKER_URL, socket: process.env.OPENSCOUT_BROKER_SOCKET_PATH };
+  process.env.OPENSCOUT_BROKER_URL = "https://broker.test";
+  process.env.OPENSCOUT_BROKER_SOCKET_PATH = "/nonexistent/openscout-flight-test.sock";
+  const fetchMock = spyOn(globalThis, "fetch").mockImplementation((async () => Response.json({ flight })) as unknown as typeof fetch);
+  try {
+    const lines: string[] = [];
+    await runFlightCommand(createScoutCommandContext({ env: {}, outputMode: "json", stdout: (line) => lines.push(line) }), ["get", "flt-placeholder"]);
+    const result = JSON.parse(lines.join("\n"));
+    expect(result).toMatchObject({ terminal: true, supersededByFlightId: "flt-worker", flight });
+    expect(result.nextAction).toContain("scout wait flt-placeholder");
+    expect(result.nextAction).toContain("Do not send the ask again");
+  } finally {
+    fetchMock.mockRestore();
+    if (env.url === undefined) delete process.env.OPENSCOUT_BROKER_URL;
+    else process.env.OPENSCOUT_BROKER_URL = env.url;
+    if (env.socket === undefined) delete process.env.OPENSCOUT_BROKER_SOCKET_PATH;
+    else process.env.OPENSCOUT_BROKER_SOCKET_PATH = env.socket;
+  }
 });

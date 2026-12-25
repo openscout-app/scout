@@ -8,6 +8,8 @@ import {
   flightOutcome,
   flightOutcomeCategory,
   flightOwnerNodeId,
+  flightSettlesAsk,
+  supersedingFlightId,
 } from "./flight-outcome.js";
 
 describe("flight outcomes", () => {
@@ -55,4 +57,17 @@ test("a twin copy keeps its twin's reported outcome", () => {
   const legacyCopy = { state: "failed" as const, metadata: { reconciledStaleFlight: true, reconciledReason: "superseded by failed flight t for the same invocation" } };
   expect(flightOutcome(copy)).toBe("failed");
   expect(flightOutcome(legacyCopy)).toBe("failed");
+});
+
+test("a replaced placeholder does not settle the ask, but a real end or a twin copy does", () => {
+  const placeholder = { id: "a", state: "cancelled", metadata: { supersededByFlightId: "b" } };
+  expect(supersedingFlightId(placeholder)).toBe("b");
+  expect(flightSettlesAsk(placeholder)).toBe(false);
+  expect(flightSettlesAsk({ ...placeholder, state: "completed", metadata: { supersededByFlightId: "b", twinCopy: true } })).toBe(true);
+  expect(flightSettlesAsk({ id: "a", state: "cancelled" })).toBe(true);
+  expect(flightSettlesAsk({ id: "a", state: "running" })).toBe(false);
+  // A link to itself or an empty link names no replacement.
+  for (const supersededByFlightId of ["a", " ", 7]) {
+    expect(supersedingFlightId({ id: "a", metadata: { supersededByFlightId } })).toBeNull();
+  }
 });

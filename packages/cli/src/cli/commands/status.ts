@@ -2,12 +2,15 @@ import { tryRemoteTask } from "../../lib/core/a2a/receipts.ts";
 import type { ScoutCommandContext } from "../context.ts";
 import { defaultScoutContextDirectory } from "../context.ts";
 import { ScoutCliError } from "../errors.ts";
+import { flightSettlesAsk, supersedingFlightId } from "@openscout/protocol";
 import {
+  loadScoutInvocationSnapshot,
   readScoutBrokerSnapshotResult,
   readScoutBrokerTargetedWorkSnapshotResult,
   type ScoutBrokerSnapshot,
 } from "../../lib/core/broker/transport.ts";
 import { resolveScoutSenderId } from "../../lib/core/broker/sender.ts";
+import { resolveScoutBrokerUrl } from "../../lib/core/broker/url.ts";
 import { deriveOpenScoutInstanceLayout, resolveBrokerControlUrl } from "@openscout/runtime/config";
 
 export type StatusOptions = {
@@ -126,10 +129,12 @@ export function buildWorkStatuses(snapshot: ScoutBrokerSnapshot): WorkStatus[] {
       ?? (endpoints.length === 1 ? endpoints[0] : undefined);
     const replyId = text(flight.metadata?.replyMessageId);
     const answer = flight.output ?? (replyId ? snapshot.messages?.[replyId]?.body : undefined);
+    const replacementId = flightSettlesAsk(flight) ? null : supersedingFlightId(flight);
     rows.push({
       id: flight.id, kind: "flight", state: flight.state, blocked,
       summary: invocation?.task || flight.summary || flight.id,
-      reason: flight.error || (blocked ? flight.summary || null : null),
+      reason: replacementId ? `Replaced by ${replacementId} for the same ask.`
+        : flight.error || (blocked ? flight.summary || null : null),
       nextActor: text(flight.metadata?.nextMoveOwnerId) ?? (blocked ? linked?.nextMoveOwnerId ?? null : null),
       agentId: flight.targetAgentId,
       ...(answer ? { answer } : {}),
@@ -142,7 +147,8 @@ export function buildWorkStatuses(snapshot: ScoutBrokerSnapshot): WorkStatus[] {
       updatedAt: flight.completedAt ?? flight.startedAt ?? invocation?.createdAt ?? null,
       conversationId: invocation?.conversationId ?? null,
       handles: [flight.id, flight.invocationId, invocation?.messageId, text(flight.metadata?.bindingRef), flight.id.slice(-8)].filter((v): v is string => Boolean(v)),
-      nextAction: blocked ? "Inspect the recorded blocker and continue the existing session when resolved." : null,
+      nextAction: replacementId ? `Run scout wait ${flight.id} to follow the ask to its reply. Do not send the ask again.`
+        : blocked ? "Inspect the recorded blocker and continue the existing session when resolved." : null,
     });
   }
   for (const invocation of Object.values(snapshot.invocations ?? {})) {
@@ -269,11 +275,28 @@ export async function runStatusCommand(context: ScoutCommandContext, args: strin
   ].join("\n"));
 }
 
+/**
+ * An ask that moved keeps the record of each flight it used. A handle that
+ * names the ask means the flight that carries it now, and the runtime says
+ * which one that is. A handle that names one flight still shows that flight.
+ */
+async function keepCurrentFlights(snapshot: ScoutBrokerSnapshot, ref: string): Promise<ScoutBrokerSnapshot> {
+  const flights = Object.values(snapshot.flights ?? {});
+  const invocationId = flights[0]?.invocationId;
+  if (flights.length < 2 || snapshot.flights?.[ref] || !invocationId
+    || flights.some(flight => flight.invocationId !== invocationId)) return snapshot;
+  const current = (await loadScoutInvocationSnapshot(resolveScoutBrokerUrl(), invocationId))?.flight;
+  const kept = current && flights.find(flight => flight.id === current.id);
+  return kept ? { ...snapshot, flights: { [kept.id]: kept } } : snapshot;
+}
+
 export async function readWorkStatuses(options: StatusOptions): Promise<WorkStatus[]> {
   if (options.ref) {
     const targeted = await readScoutBrokerTargetedWorkSnapshotResult(options.ref);
     if (!targeted.ok) throw new ScoutCliError(`broker state unavailable — Spine read failed: ${targeted.detail}; work status is unknown (not an empty result)`);
-    if (targeted.found) return selectWorkStatuses(buildWorkStatuses(targeted.snapshot), options);
+    if (targeted.found) {
+      return selectWorkStatuses(buildWorkStatuses(await keepCurrentFlights(targeted.snapshot, options.ref)), options);
+    }
   }
   const snapshotResult = await readScoutBrokerSnapshotResult();
   if (!snapshotResult.ok) throw new ScoutCliError(`broker state unavailable — Spine read failed: ${snapshotResult.detail}; work status is unknown (not an empty result)`);

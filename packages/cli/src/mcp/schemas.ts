@@ -1536,6 +1536,7 @@ export const invocationLookupResultSchema = z.object({
   found: z.boolean(),
   waitStatus: z.enum(["not_requested", "completed", "terminal", "pending"]).optional(),
   terminal: z.boolean(),
+  supersededByFlightId: z.string().optional(),
   flight: flightSchema.nullable(),
   lifecycle: invocationLifecycleSchema.nullable().optional(),
   output: z.string().nullable(),

@@ -385,3 +385,33 @@ test("session handles preserve indirect targetSessionId resolution via full snap
   });
   expect(requested).toContain("GET /v1/spine/head");
 });
+
+test("a handle for an ask that moved shows its current flight, and the old flight says where it went", async () => {
+  process.env.OPENSCOUT_BROKER_URL = "https://broker.test";
+  process.env.OPENSCOUT_BROKER_SOCKET_PATH = "/nonexistent/openscout-status-moved.sock";
+  const base = { invocationId: "inv-moved", requesterId: "parent", targetAgentId: "worker" };
+  const placeholder = { ...base, id: "flt-placeholder", state: "cancelled", metadata: { supersededByFlightId: "flt-worker" } };
+  const worker = { ...base, id: "flt-worker", state: "running" };
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const url = new URL(input instanceof Request ? input.url : String(input));
+    if (url.pathname === "/v1/spine/invocation/inv-moved") {
+      return Response.json({ record: { id: "inv-moved", requesterId: "parent", targetAgentId: "worker", task: "Review", createdAt: 1 } });
+    }
+    if (url.pathname === "/v1/spine/flight/flt-placeholder") return Response.json({ record: placeholder });
+    if (url.pathname === "/v1/spine/flight") return Response.json({ items: [placeholder, worker], hasMore: false });
+    if (url.pathname === "/v1/invocations/inv-moved") return Response.json({ invocationId: "inv-moved", flight: worker });
+    return Response.json({ items: [], hasMore: false });
+  }) as unknown as typeof fetch;
+  const status = async (handle: string) => {
+    const lines: string[] = [];
+    await runStatusCommand(createScoutCommandContext({
+      cwd: "/tmp", env: {}, outputMode: "json", stdout: (line) => lines.push(line), stderr: () => undefined, isTty: false,
+    }), [handle]);
+    return JSON.parse(lines.join("\n")).work;
+  };
+
+  expect(await status("inv-moved")).toMatchObject([{ id: "flt-worker", state: "running", reason: null }]);
+  const [moved] = await status("flt-placeholder");
+  expect(moved).toMatchObject({ id: "flt-placeholder", state: "cancelled", reason: "Replaced by flt-worker for the same ask." });
+  expect(moved.nextAction).toContain("scout wait flt-placeholder");
+});
