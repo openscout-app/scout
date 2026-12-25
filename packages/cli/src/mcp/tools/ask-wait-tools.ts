@@ -282,15 +282,18 @@ export function registerAskAndWaitTools(ctx: McpServerContext): void {
         resolvedCurrentDirectory,
         ctx.call().env,
       );
+      const allowMetaSession = !ctx.remotePrincipal;
       const resolvedReplyToSessionId = resolveMcpReplyToSessionId(
         replyToSessionId,
         ctx.call().env,
         extra?._meta,
+        { allowMeta: allowMetaSession },
       );
       const resolvedReplyToSessionHarness = resolveMcpReplyToSessionHarness(
         resolvedReplyToSessionId,
         ctx.call().env,
         extra?._meta,
+        { allowMeta: allowMetaSession },
       );
       const resolvedReplyMode = resolveAskReplyMode({
         awaitReply: wait,
@@ -824,11 +827,12 @@ export function registerAskAndWaitTools(ctx: McpServerContext): void {
   }, async ({ name, brief, projectPath, harness, on, requestId }, extra) => {
     const resolvedCurrentDirectory = ctx.call().defaultCurrentDirectory;
     const resolvedSenderId = await resolveMcpSenderId(ctx.deps, undefined, resolvedCurrentDirectory, ctx.call().env);
-    const replyToSessionId = resolveMcpReplyToSessionId(undefined, ctx.call().env, extra?._meta);
+    const allowMetaSession = !ctx.remotePrincipal;
+    const replyToSessionId = resolveMcpReplyToSessionId(undefined, ctx.call().env, extra?._meta, { allowMeta: allowMetaSession });
     const result = await skillClient(ctx.deps.resolveBrokerUrl()).run({
       name, brief, target: { project: projectPath, harness, host: on }, currentDirectory: resolvedCurrentDirectory,
       requestId: requestId ?? `ask-${randomUUID()}`, senderId: resolvedSenderId, replyToSessionId,
-      replyToSessionHarness: resolveMcpReplyToSessionHarness(replyToSessionId, ctx.call().env, extra?._meta), source: "scout-mcp",
+      replyToSessionHarness: resolveMcpReplyToSessionHarness(replyToSessionId, ctx.call().env, extra?._meta, { allowMeta: allowMetaSession }), source: "scout-mcp",
     });
     return presentAskReceipt(skillAskReceipt(result), { resolvedReplyMode: "notify", resolvedCurrentDirectory,
       resolvedSenderId, targetLabel: result.receipt.targetLabel, followUrl: result.followUrl });
@@ -937,15 +941,18 @@ export function registerAskAndWaitTools(ctx: McpServerContext): void {
       const resolvedReplyMode = resolveAskReplyMode({ awaitReply, replyMode });
       const shouldAwait = resolvedReplyMode === "inline";
       const replyNotificationsEnabled = areMcpReplyNotificationsEnabled(ctx.call().env);
+      const allowMetaSession = !ctx.remotePrincipal;
       const resolvedReplyToSessionId = resolveMcpReplyToSessionId(
         replyToSessionId,
         ctx.call().env,
         extra?._meta,
+        { allowMeta: allowMetaSession },
       );
       const resolvedReplyToSessionHarness = resolveMcpReplyToSessionHarness(
         resolvedReplyToSessionId,
         ctx.call().env,
         extra?._meta,
+        { allowMeta: allowMetaSession },
       );
 
       if (targetSessionId?.trim()) {

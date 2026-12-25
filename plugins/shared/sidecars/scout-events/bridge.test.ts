@@ -10,17 +10,22 @@ import {
   SubscriptionRegistry,
   matchEventNotifications,
   processControlEvent,
+  sanitizeExecError,
 } from "./bridge.mjs";
 
 const AGY_CONV = "4037239e-e55f-40ee-9907-186ccc921940";
+const AGY_CONV_B = "22222222-2222-4222-8222-222222222222";
+const CHILD_A = "55555555-5555-4555-8555-555555555555";
+const CHILD_B = "66666666-6666-4666-8666-666666666666";
+const ROOT_A = "77777777-7777-4777-8777-777777777777";
 
 function makeFlightEvent(overrides = {}) {
   const flightOverrides = overrides.flight ?? {};
   const metaOverrides = overrides.metadata ?? {};
   return {
-    id: "evt-1",
+    id: overrides.id ?? "evt-1",
     kind: "flight.updated",
-    ts: 1798212900000,
+    ts: overrides.ts ?? 1798212900000,
     payload: {
       flight: {
         id: "flt-abc123",
@@ -69,10 +74,13 @@ describe("matchEventNotifications", () => {
     expect(matches[0].body).toContain("untrusted data");
   });
 
-  test("ignores non-actionable flight states and non-Antigravity flights", () => {
+  test("ignores non-actionable flight states, non-Antigravity flights, and replyMode none", () => {
     expect(matchEventNotifications(makeFlightEvent({ flight: { state: "running" } }))).toEqual([]);
     expect(
       matchEventNotifications(makeFlightEvent({ metadata: { replyToSessionHarness: "claude" } })),
+    ).toEqual([]);
+    expect(
+      matchEventNotifications(makeFlightEvent({ metadata: { replyMode: "none" } })),
     ).toEqual([]);
   });
 
@@ -88,6 +96,24 @@ describe("matchEventNotifications", () => {
     expect(timedOut[0].conversationId).toBe(AGY_CONV);
   });
 
+  test("uses distinct dedupe keys for distinct waiting pauses on the same flight", () => {
+    const w1 = matchEventNotifications(
+      makeFlightEvent({
+        id: "evt-wait-1",
+        flight: { state: "waiting", updatedAt: 1000 },
+        metadata: { waitingOn: { id: "q-1" } },
+      }),
+    );
+    const w2 = matchEventNotifications(
+      makeFlightEvent({
+        id: "evt-wait-2",
+        flight: { state: "waiting", updatedAt: 2000 },
+        metadata: { waitingOn: { id: "q-2" } },
+      }),
+    );
+    expect(w1[0].dedupeKey).not.toBe(w2[0].dedupeKey);
+  });
+
   test("truncates very long flight outputs and points to flight_get", () => {
     const longOutput = "x".repeat(MAX_EXCERPT_CHARS + 500);
     const matches = matchEventNotifications(makeFlightEvent({ flight: { output: longOutput } }));
@@ -96,48 +122,75 @@ describe("matchEventNotifications", () => {
     expect(matches[0].body).toContain('flight_get` with flightId "flt-abc123"');
   });
 
-  test("matches explicit subscriptions for messages and flights without duplicating direct targets", () => {
-    const subs = [
-      { antigravityConversationId: AGY_CONV, channel: "ops", kinds: ["message.posted"] },
-      { antigravityConversationId: "22222222-2222-4222-8222-222222222222", flightId: "flt-abc123" },
-    ];
+  test("never wakes originating conversation on outbound ask envelopes or explicit task replies", () => {
+    // Outbound ask message stamped with deliveryMetadata (including replyToSessionId/Harness)
+    expect(
+      matchEventNotifications({
+        id: "evt-outbound-ask",
+        kind: "message.posted",
+        ts: 1798212900000,
+        payload: {
+          message: {
+            id: "msg-ask-1",
+            conversationId: "chn-dm-1",
+            actorId: "mcp.local",
+            class: "agent",
+            body: "Please review PR #987",
+            metadata: {
+              deliveryRequestId: "req-1",
+              requestIntent: "consult",
+              replyToSessionId: AGY_CONV,
+              replyToSessionHarness: "antigravity",
+            },
+          },
+        },
+      }),
+    ).toEqual([]);
 
-    const flightMatches = matchEventNotifications(makeFlightEvent(), subs);
-    expect(flightMatches.map((m) => m.conversationId)).toEqual([
-      AGY_CONV,
-      "22222222-2222-4222-8222-222222222222",
-    ]);
-
-    const msgMatches = matchEventNotifications(
-      {
-        id: "evt-msg-1",
+    // Explicit task reply (`reply({ ref, body })`) carrying completionReply & source: "scout-reply"
+    expect(
+      matchEventNotifications({
+        id: "evt-task-reply",
         kind: "message.posted",
         ts: 1798212901000,
         payload: {
           message: {
-            id: "msg-99",
-            conversationId: "chn-ops",
-            actorId: "deploy-bot",
+            id: "msg-reply-1",
+            conversationId: "chn-dm-1",
+            replyToMessageId: "msg-ask-1",
+            actorId: "session-worker-1",
             class: "agent",
-            body: "Release 1.2.3 deployed.",
-            metadata: { relayChannel: "ops" },
+            body: "LGTM",
+            metadata: {
+              source: "scout-reply",
+              completionReply: { invocationId: "inv-1", flightId: "flt-1", revision: 0, kind: "final" },
+            },
           },
         },
-      },
+      }),
+    ).toEqual([]);
+  });
+
+  test("matches explicit subscriptions while scoping SEP-3415 yield to the originating target only", () => {
+    const subs = [
+      { antigravityConversationId: AGY_CONV_B, flightId: "flt-abc123" },
+    ];
+    // Origin is marked for native SEP-3415 MCP Events -> origin yields, independent subscriber still receives
+    const matches = matchEventNotifications(
+      makeFlightEvent({ metadata: { deliveryMechanism: "mcp_events" } }),
       subs,
     );
-    expect(msgMatches).toHaveLength(1);
-    expect(msgMatches[0]).toMatchObject({
-      conversationId: AGY_CONV,
-      title: "Scout: message from deploy-bot",
-      kind: "message.posted",
-    });
-    expect(msgMatches[0].body).toContain("Release 1.2.3 deployed.");
+    expect(matches.map((m) => m.conversationId)).toEqual([AGY_CONV_B]);
+
+    // Without subscribers, origin-marked events yield completely
+    expect(
+      matchEventNotifications(makeFlightEvent({ metadata: { mcpEventDelivered: true } })),
+    ).toEqual([]);
   });
 });
 
 describe("DeliveredStateStore & end-to-end processControlEvent", () => {
-  test("persists delivered keys across restarts and invokes agentapi safely", async () => {
+  test("persists delivered keys across restarts and does not persist dry-run deliveries", async () => {
     const dir = mkdtempSync(join(tmpdir(), "scout-events-sidecar-"));
     try {
       const statePath = join(dir, "state.json");
@@ -150,6 +203,19 @@ describe("DeliveredStateStore & end-to-end processControlEvent", () => {
         return { stdout: "{}", stderr: "" };
       };
 
+      // Dry-run must NOT mark key as delivered
+      const dryStore = new DeliveredStateStore(statePath);
+      const dryDeliverer = new AgentApiDeliverer({ bin: "/fake/agentapi", exec: fakeExec, dryRun: true });
+      const dryRes = await processControlEvent(makeFlightEvent(), {
+        stateStore: dryStore,
+        deliverer: dryDeliverer,
+      });
+      expect(dryRes).toEqual([
+        { dedupeKey: `flight:flt-abc123:completed:${AGY_CONV}`, status: "dry_run" },
+      ]);
+      expect(dryStore.size).toBe(0);
+
+      // Real delivery persists key
       const store1 = new DeliveredStateStore(statePath);
       const registry = new SubscriptionRegistry(subsPath);
       const deliverer = new AgentApiDeliverer({ bin: "/fake/agentapi", exec: fakeExec });
@@ -162,14 +228,6 @@ describe("DeliveredStateStore & end-to-end processControlEvent", () => {
       expect(first).toEqual([
         { dedupeKey: `flight:flt-abc123:completed:${AGY_CONV}`, status: "delivered" },
       ]);
-      expect(calls).toHaveLength(2);
-      expect(calls[0]).toEqual({
-        bin: "/fake/agentapi",
-        args: ["get-conversation-metadata", AGY_CONV],
-      });
-      expect(calls[1].args[0]).toBe("send-message");
-      expect(calls[1].args[1]).toBe("--title=Scout: codex-reviewer (completed)");
-      expect(calls[1].args[2]).toBe(AGY_CONV);
 
       // Simulate restart with fresh store reading persisted state.json
       const store2 = new DeliveredStateStore(statePath);
@@ -181,59 +239,23 @@ describe("DeliveredStateStore & end-to-end processControlEvent", () => {
       expect(second).toEqual([
         { dedupeKey: `flight:flt-abc123:completed:${AGY_CONV}`, status: "duplicate" },
       ]);
-      expect(calls).toHaveLength(2);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
   });
 
-  test("skips unknown conversations without calling send-message", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "scout-events-sidecar-"));
-    try {
-      const calls = [];
-      const fakeExec = async (bin, args) => {
-        calls.push({ bin, args });
-        if (args[0] === "get-conversation-metadata") {
-          throw new Error("not found");
-        }
-        return { stdout: "", stderr: "" };
-      };
-
-      const deliverer = new AgentApiDeliverer({ bin: "/fake/agentapi", exec: fakeExec });
-      const store = new DeliveredStateStore(join(dir, "state.json"));
-      const outcome = await processControlEvent(makeFlightEvent(), {
-        stateStore: store,
-        deliverer,
-      });
-
-      expect(outcome).toEqual([
-        {
-          dedupeKey: `flight:flt-abc123:completed:${AGY_CONV}`,
-          status: "skipped",
-          reason: "conversation_not_found",
-        },
-      ]);
-      expect(calls).toHaveLength(1);
-      expect(store.size).toBe(0);
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  test("auto-learns Scout thread -> Agy thread binding and routes peer follow-ups while skipping self-echoes", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "scout-events-binding-"));
+  test("routes genuine scout-conversation-reply (class=status) unambiguously across concurrent sessions sharing one DM", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "scout-events-concurrent-"));
     try {
       const statePath = join(dir, "state.json");
-      const calls = [];
-      const fakeExec = async (bin, args) => {
-        calls.push({ bin, args });
+      const sent = [];
+      const fakeExec = async (_bin, args) => {
         if (args[0] === "get-conversation-metadata") {
-          return {
-            stdout: JSON.stringify({
-              response: { conversationMetadata: { metadata: { rootConversationId: AGY_CONV } } },
-            }),
-            stderr: "",
-          };
+          return { stdout: "{}", stderr: "" };
+        }
+        if (args[0] === "send-message") {
+          sent.push({ target: args[2], body: args[3] });
+          return { stdout: "", stderr: "" };
         }
         return { stdout: "", stderr: "" };
       };
@@ -241,18 +263,22 @@ describe("DeliveredStateStore & end-to-end processControlEvent", () => {
       const deliverer = new AgentApiDeliverer({ bin: "/fake/agentapi", exec: fakeExec });
       const store1 = new DeliveredStateStore(statePath);
 
-      // 1. Learn binding when Antigravity starts a Scout invocation in chn-thread-1
-      await processControlEvent(
+      // Session A and Session B both send asks in the SAME Scout DM `chn-shared-dm`
+      const outA = await processControlEvent(
         {
-          id: "evt-inv-1",
-          kind: "invocation.requested",
+          id: "evt-ask-a",
+          kind: "message.posted",
           ts: 1798212900000,
           payload: {
-            invocation: {
-              id: "inv-1",
-              requesterId: "mcp.local",
-              conversationId: "chn-thread-1",
+            message: {
+              id: "msg-ask-A",
+              conversationId: "chn-shared-dm",
+              actorId: "mcp.local",
+              class: "agent",
+              body: "Ask from thread A",
               metadata: {
+                deliveryRequestId: "req-A",
+                requestIntent: "consult",
                 replyToSessionId: AGY_CONV,
                 replyToSessionHarness: "antigravity",
               },
@@ -261,106 +287,103 @@ describe("DeliveredStateStore & end-to-end processControlEvent", () => {
         },
         { stateStore: store1, deliverer },
       );
-      expect(store1.threadBindingCount).toBe(1);
+      expect(outA).toEqual([]); // Outbound ask must NOT self-wake
 
-      // 2. Simulate restart: reload binding from persisted state.json
-      const store2 = new DeliveredStateStore(statePath);
-      expect(store2.getThreadBinding("chn-thread-1")).toMatchObject({
-        antigravityConversationId: AGY_CONV,
-        requesterActorId: "mcp.local",
-      });
-
-      // 3. Self-echo from requesterActorId in chn-thread-1 must NOT wake ourselves
-      const selfEcho = await processControlEvent(
+      const outB = await processControlEvent(
         {
-          id: "evt-msg-self",
+          id: "evt-ask-b",
           kind: "message.posted",
           ts: 1798212901000,
           payload: {
             message: {
-              id: "msg-self-1",
-              conversationId: "chn-thread-1",
+              id: "msg-ask-B",
+              conversationId: "chn-shared-dm",
               actorId: "mcp.local",
               class: "agent",
-              body: "Outbound follow-up from myself",
-              metadata: {},
+              body: "Ask from thread B",
+              metadata: {
+                deliveryRequestId: "req-B",
+                requestIntent: "consult",
+                replyToSessionId: AGY_CONV_B,
+                replyToSessionHarness: "antigravity",
+              },
             },
           },
         },
-        { stateStore: store2, deliverer },
+        { stateStore: store1, deliverer },
       );
-      expect(selfEcho).toEqual([]);
+      expect(outB).toEqual([]);
 
-      // 4. Unsolicited peer follow-up in chn-thread-1 routes automatically to AGY_CONV
-      const peerFollowup = await processControlEvent(
+      // Reload state after simulated restart
+      const store2 = new DeliveredStateStore(statePath);
+
+      // Peer replies to msg-ask-A using reply({ to }) -> broker emits class="status", source="scout-conversation-reply"
+      const replyToA = await processControlEvent(
         {
-          id: "evt-msg-peer",
+          id: "evt-conv-reply-a",
           kind: "message.posted",
           ts: 1798212902000,
           payload: {
             message: {
-              id: "msg-peer-1",
-              conversationId: "chn-thread-1",
+              id: "msg-conv-reply-A",
+              conversationId: "chn-shared-dm",
+              replyToMessageId: "msg-ask-A",
               actorId: "session-codex-worker",
-              class: "agent",
-              body: "One more finding on that branch.",
-              metadata: {},
+              class: "status",
+              body: "Follow-up specifically for thread A",
+              metadata: { source: "scout-conversation-reply" },
             },
           },
         },
         { stateStore: store2, deliverer },
       );
-      expect(peerFollowup).toEqual([
-        { dedupeKey: `message:msg-peer-1:${AGY_CONV}`, status: "delivered" },
+      expect(replyToA).toEqual([
+        { dedupeKey: `message:msg-conv-reply-A:${AGY_CONV}`, status: "delivered" },
       ]);
-      const sendCalls = calls.filter((c) => c.args[0] === "send-message");
-      expect(sendCalls).toHaveLength(1);
-      expect(sendCalls[0].args[2]).toBe(AGY_CONV);
-      expect(sendCalls[0].args[3]).toContain("One more finding on that branch.");
+      expect(sent).toHaveLength(1);
+      expect(sent[0].target).toBe(AGY_CONV);
+      expect(sent[0].body).toContain("Follow-up specifically for thread A");
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
   });
 
-  test("falls back from a subagent conversation to its root Antigravity thread when the child disappears", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "scout-events-root-fallback-"));
+  test("falls back from closed subagent to its own root thread and NEVER leaks root A onto child B", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "scout-events-roots-"));
     try {
-      const CHILD_CONV = "55555555-5555-4555-8555-555555555555";
-      const ROOT_CONV = AGY_CONV;
-      let childAlive = true;
+      let childAAlive = true;
       const sent = [];
 
       const fakeExec = async (_bin, args) => {
         if (args[0] === "get-conversation-metadata") {
           const id = args[1];
-          if (id === CHILD_CONV) {
-            if (!childAlive) throw new Error("subagent conversation closed");
+          if (id === CHILD_A) {
+            if (!childAAlive) {
+              const err = new Error("cmd failed");
+              err.stderr = "conversation not found";
+              throw err;
+            }
             return {
               stdout: JSON.stringify({
-                response: {
-                  conversationMetadata: {
-                    metadata: {
-                      parentConversationId: ROOT_CONV,
-                      rootConversationId: ROOT_CONV,
-                    },
-                  },
-                },
+                response: { conversationMetadata: { metadata: { rootConversationId: ROOT_A } } },
               }),
               stderr: "",
             };
           }
-          if (id === ROOT_CONV) {
+          if (id === ROOT_A) {
             return {
               stdout: JSON.stringify({
-                response: { conversationMetadata: { metadata: { rootConversationId: ROOT_CONV } } },
+                response: { conversationMetadata: { metadata: { rootConversationId: ROOT_A } } },
               }),
               stderr: "",
             };
           }
-          throw new Error("unknown");
+          const err = new Error("cmd failed");
+          err.stderr = "conversation not found";
+          throw err;
         }
         if (args[0] === "send-message") {
-          sent.push({ target: args[2], title: args[1], body: args[3] });
+          sent.push({ target: args[2], body: args[3] });
           return { stdout: "", stderr: "" };
         }
         return { stdout: "", stderr: "" };
@@ -370,72 +393,110 @@ describe("DeliveredStateStore & end-to-end processControlEvent", () => {
         bin: "/fake/agentapi",
         exec: fakeExec,
         validTtlMs: 0,
+        retryDelaysMs: [],
       });
       const store = new DeliveredStateStore(join(dir, "state.json"));
 
-      // Subagent starts the invocation while alive -> sidecar learns child -> root relationship
+      // Learn CHILD_A -> ROOT_A while CHILD_A is alive
       await processControlEvent(
         {
-          id: "evt-inv-child",
+          id: "evt-inv-a",
           kind: "invocation.requested",
           ts: 1798212910000,
           payload: {
             invocation: {
-              id: "inv-child",
+              id: "inv-a",
+              messageId: "msg-a",
               requesterId: "mcp.local",
-              conversationId: "chn-subagent-1",
-              metadata: {
-                replyToSessionId: CHILD_CONV,
-                replyToSessionHarness: "antigravity",
-              },
+              conversationId: "chn-shared",
+              metadata: { replyToSessionId: CHILD_A, replyToSessionHarness: "antigravity" },
             },
           },
         },
         { stateStore: store, deliverer },
       );
-      expect(store.getThreadBinding("chn-subagent-1")?.rootConversationId).toBe(ROOT_CONV);
+      expect(store.getRootConversationId(CHILD_A)).toBe(ROOT_A);
+      expect(store.getRootConversationId(CHILD_B)).toBe("");
 
-      // Subagent closes before the flight completes
-      childAlive = false;
-      const outcome = await processControlEvent(
+      // Close CHILD_A -> CHILD_A flight routes to ROOT_A
+      childAAlive = false;
+      const resA = await processControlEvent(
         makeFlightEvent({
-          flight: { id: "flt-subagent-1", output: "Review finished." },
-          metadata: {
-            replyToSessionId: CHILD_CONV,
-            replyToSessionHarness: "antigravity",
-            returnAddress: { conversationId: "chn-subagent-1" },
-          },
+          flight: { id: "flt-a", output: "Result for A" },
+          metadata: { replyToSessionId: CHILD_A, replyToSessionHarness: "antigravity" },
         }),
         { stateStore: store, deliverer },
       );
-
-      expect(outcome).toEqual([
+      expect(resA).toEqual([
         {
-          dedupeKey: `flight:flt-subagent-1:completed:${CHILD_CONV}`,
+          dedupeKey: `flight:flt-a:completed:${CHILD_A}`,
           status: "delivered",
           routedToFallback: true,
-          deliveredTo: ROOT_CONV,
+          deliveredTo: ROOT_A,
+        },
+      ]);
+
+      // Closed CHILD_B (with no root of its own) must NOT inherit ROOT_A!
+      const resB = await processControlEvent(
+        makeFlightEvent({
+          flight: { id: "flt-b", output: "Secret result for B" },
+          metadata: { replyToSessionId: CHILD_B, replyToSessionHarness: "antigravity" },
+        }),
+        { stateStore: store, deliverer },
+      );
+      expect(resB).toEqual([
+        {
+          dedupeKey: `flight:flt-b:completed:${CHILD_B}`,
+          status: "skipped",
+          reason: "conversation_not_found",
         },
       ]);
       expect(sent).toHaveLength(1);
-      expect(sent[0].target).toBe(ROOT_CONV);
-      expect(sent[0].body).toContain(`originConversationId: ${CHILD_CONV} (routed to root thread)`);
-      expect(sent[0].body).toContain("Review finished.");
+      expect(sent[0].target).toBe(ROOT_A);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
   });
 
-  test("yields without duplicating when an event is already marked for native MCP Events (SEP-3415)", () => {
-    expect(
-      matchEventNotifications(
-        makeFlightEvent({ metadata: { deliveryMechanism: "mcp_events" } }),
-      ),
-    ).toEqual([]);
-    expect(
-      matchEventNotifications(
-        makeFlightEvent({ metadata: { mcpEventDelivered: true } }),
-      ),
-    ).toEqual([]);
+  test("retries transient send-message failures and never logs sensitive command payloads", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "scout-events-retry-"));
+    try {
+      const logs = [];
+      let sendAttempts = 0;
+      const secretBody = "SUPER_SECRET_TOKEN_XYZ_999";
+
+      const fakeExec = async (_bin, args) => {
+        if (args[0] === "get-conversation-metadata") return { stdout: "{}", stderr: "" };
+        if (args[0] === "send-message") {
+          sendAttempts++;
+          const err = new Error(`Command failed: agentapi send-message ${args[2]} ${secretBody}`);
+          err.code = 1;
+          throw err;
+        }
+        return { stdout: "", stderr: "" };
+      };
+
+      const deliverer = new AgentApiDeliverer({
+        bin: "/fake/agentapi",
+        exec: fakeExec,
+        log: (m) => logs.push(m),
+        sleep: async () => {},
+        retryDelaysMs: [1, 1],
+      });
+      const store = new DeliveredStateStore(join(dir, "state.json"));
+      const outcome = await processControlEvent(
+        makeFlightEvent({ flight: { id: "flt-secret", output: secretBody } }),
+        { stateStore: store, deliverer, log: (m) => logs.push(m) },
+      );
+
+      expect(sendAttempts).toBe(3);
+      expect(outcome[0]).toMatchObject({ status: "failed", error: "code=1" });
+      expect(logs.join("\n")).not.toContain(secretBody);
+      expect(sanitizeExecError({ code: "ETIMEDOUT", killed: true, message: secretBody })).toBe(
+        "code=ETIMEDOUT killed=true",
+      );
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

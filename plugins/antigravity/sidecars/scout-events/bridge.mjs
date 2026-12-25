@@ -3,7 +3,8 @@
  *
  * Subscribes to Scout's local broker SSE stream (`GET /v1/events/stream`) and
  * wakes the originating Antigravity conversation via `agentapi send-message`
- * when async/timed-out Scout flights settle or subscribed messages arrive.
+ * when async/timed-out Scout flights settle or replies to Antigravity-originated
+ * messages arrive.
  */
 
 import { execFile } from "node:child_process";
@@ -24,7 +25,42 @@ export const ACTIONABLE_FLIGHT_STATES = new Set([
 
 export const MAX_EXCERPT_CHARS = 3500;
 export const MAX_DELIVERED_KEYS = 1000;
-export const MAX_THREAD_BINDINGS = 200;
+export const MAX_MESSAGE_BINDINGS = 400;
+export const MAX_CONVERSATION_ROOTS = 200;
+
+const ANTIGRAVITY_UUID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function trimmedString(value) {
+  return typeof value === "string" ? value.trim() : "";
+}
+
+export function validAntigravityConversationId(value) {
+  const s = trimmedString(value);
+  return ANTIGRAVITY_UUID_RE.test(s) ? s : "";
+}
+
+/**
+ * Formats an execFile error without echoing command arguments or payload bodies.
+ */
+export function sanitizeExecError(error) {
+  if (!error || typeof error !== "object") return "error";
+  const parts = [];
+  if (error.code !== undefined && error.code !== null) parts.push(`code=${String(error.code)}`);
+  if (error.signal) parts.push(`signal=${String(error.signal)}`);
+  if (error.killed) parts.push("killed=true");
+  return parts.length > 0 ? parts.join(" ") : (error.name || "ExecError");
+}
+
+function isPermanentNotFoundError(error) {
+  const stderr = typeof error?.stderr === "string" ? error.stderr.toLowerCase() : "";
+  return (
+    stderr.includes("not found")
+    || stderr.includes("no such conversation")
+    || stderr.includes("unknown conversation")
+    || stderr.includes("does not exist")
+  );
+}
 
 /**
  * Incremental Server-Sent Events (SSE) parser that yields `{ event, id, data }`
@@ -88,22 +124,33 @@ export class SseParser {
 }
 
 /**
- * Persistent bounded ring buffer of delivered notification keys so sidecar
- * restarts or broker reconnects never double-deliver events.
+ * Persistent bounded state for delivered keys, immutable origin-message bindings
+ * (`originMessageId -> Antigravity thread`), and per-child root thread mappings
+ * (`childAgyId -> rootAgyId`).
  */
 export class DeliveredStateStore {
   #filePath;
   #maxKeys;
-  #maxBindings;
+  #maxMessageBindings;
+  #maxConversationRoots;
   #keys = [];
   #keySet = new Set();
-  #threadBindings = new Map();
+  #messageBindings = new Map();
+  #conversationRoots = new Map();
   #lastEventTs = 0;
 
-  constructor(filePath, { maxKeys = MAX_DELIVERED_KEYS, maxBindings = MAX_THREAD_BINDINGS } = {}) {
+  constructor(
+    filePath,
+    {
+      maxKeys = MAX_DELIVERED_KEYS,
+      maxMessageBindings = MAX_MESSAGE_BINDINGS,
+      maxConversationRoots = MAX_CONVERSATION_ROOTS,
+    } = {},
+  ) {
     this.#filePath = filePath;
     this.#maxKeys = maxKeys;
-    this.#maxBindings = maxBindings;
+    this.#maxMessageBindings = maxMessageBindings;
+    this.#maxConversationRoots = maxConversationRoots;
     this.#load();
   }
 
@@ -123,30 +170,39 @@ export class DeliveredStateStore {
           this.#keySet = new Set(this.#keys);
         }
       }
-      if (raw?.threadBindings && typeof raw.threadBindings === "object") {
-        const entries = Object.entries(raw.threadBindings)
+      if (raw?.messageBindings && typeof raw.messageBindings === "object") {
+        const entries = Object.entries(raw.messageBindings)
           .filter(
-            ([scoutConvId, value]) =>
-              typeof scoutConvId === "string"
-              && scoutConvId.length > 0
+            ([msgId, value]) =>
+              typeof msgId === "string"
+              && msgId.length > 0
               && value
               && typeof value === "object"
-              && typeof value.antigravityConversationId === "string"
-              && value.antigravityConversationId.trim().length > 0,
+              && Boolean(validAntigravityConversationId(value.antigravityConversationId)),
           )
           .sort((a, b) => (Number(a[1].boundAt) || 0) - (Number(b[1].boundAt) || 0))
-          .slice(-this.#maxBindings);
-        for (const [scoutConvId, value] of entries) {
-          this.#threadBindings.set(scoutConvId, {
-            antigravityConversationId: value.antigravityConversationId.trim(),
-            ...(typeof value.rootConversationId === "string" && value.rootConversationId.trim()
-              ? { rootConversationId: value.rootConversationId.trim() }
-              : {}),
-            ...(typeof value.requesterActorId === "string" && value.requesterActorId.trim()
-              ? { requesterActorId: value.requesterActorId.trim() }
+          .slice(-this.#maxMessageBindings);
+        for (const [msgId, value] of entries) {
+          this.#messageBindings.set(msgId, {
+            antigravityConversationId: validAntigravityConversationId(value.antigravityConversationId),
+            ...(trimmedString(value.requesterActorId)
+              ? { requesterActorId: trimmedString(value.requesterActorId) }
               : {}),
             boundAt: Number(value.boundAt) || 0,
           });
+        }
+      }
+      if (raw?.conversationRoots && typeof raw.conversationRoots === "object") {
+        const entries = Object.entries(raw.conversationRoots)
+          .filter(
+            ([childId, rootId]) =>
+              Boolean(validAntigravityConversationId(childId))
+              && Boolean(validAntigravityConversationId(rootId))
+              && childId !== rootId,
+          )
+          .slice(-this.#maxConversationRoots);
+        for (const [childId, rootId] of entries) {
+          this.#conversationRoots.set(childId, rootId);
         }
       }
       if (typeof raw?.lastEventTs === "number" && Number.isFinite(raw.lastEventTs)) {
@@ -161,38 +217,64 @@ export class DeliveredStateStore {
     return this.#keySet.has(key);
   }
 
-  getThreadBinding(scoutConversationId) {
-    if (!scoutConversationId) return null;
-    return this.#threadBindings.get(scoutConversationId) ?? null;
+  getMessageBinding(originMessageId) {
+    if (!originMessageId) return null;
+    return this.#messageBindings.get(originMessageId) ?? null;
   }
 
-  bindThread(scoutConversationId, binding) {
-    const scId = trimmedString(scoutConversationId);
-    const agyId = trimmedString(binding?.antigravityConversationId);
-    if (!scId || !agyId) return;
-    const prev = this.#threadBindings.get(scId);
-    const rootId = trimmedString(binding?.rootConversationId) || prev?.rootConversationId || "";
-    const requesterActorId = trimmedString(binding?.requesterActorId) || prev?.requesterActorId || "";
-    const next = {
+  /**
+   * Immutable once recorded for a given originMessageId so concurrent sessions
+   * can never hijack or overwrite an existing message's owner.
+   */
+  bindOriginMessage(originMessageId, binding) {
+    const msgId = trimmedString(originMessageId);
+    const agyId = validAntigravityConversationId(binding?.antigravityConversationId);
+    if (!msgId || !agyId) return;
+    if (this.#messageBindings.has(msgId)) return;
+    const requesterActorId = trimmedString(binding?.requesterActorId);
+    this.#messageBindings.set(msgId, {
       antigravityConversationId: agyId,
-      ...(rootId && rootId !== agyId ? { rootConversationId: rootId } : {}),
       ...(requesterActorId ? { requesterActorId } : {}),
       boundAt: Number(binding?.boundAt) || Date.now(),
-    };
-    const unchanged =
-      prev
-      && prev.antigravityConversationId === next.antigravityConversationId
-      && (prev.rootConversationId || "") === (next.rootConversationId || "")
-      && (prev.requesterActorId || "") === (next.requesterActorId || "");
-    if (unchanged) return;
-    this.#threadBindings.delete(scId);
-    this.#threadBindings.set(scId, next);
-    while (this.#threadBindings.size > this.#maxBindings) {
-      const oldestKey = this.#threadBindings.keys().next().value;
+    });
+    while (this.#messageBindings.size > this.#maxMessageBindings) {
+      const oldestKey = this.#messageBindings.keys().next().value;
       if (oldestKey === undefined) break;
-      this.#threadBindings.delete(oldestKey);
+      this.#messageBindings.delete(oldestKey);
     }
     this.#persist();
+  }
+
+  getRootConversationId(childConversationId) {
+    const childId = validAntigravityConversationId(childConversationId);
+    if (!childId) return "";
+    return this.#conversationRoots.get(childId) ?? "";
+  }
+
+  /**
+   * Records a strictly per-child Antigravity subagent -> root thread relationship.
+   * Never inherited across distinct Antigravity conversation IDs.
+   */
+  setRootConversationId(childConversationId, rootConversationId) {
+    const childId = validAntigravityConversationId(childConversationId);
+    const rootId = validAntigravityConversationId(rootConversationId);
+    if (!childId || !rootId || childId === rootId) return;
+    if (this.#conversationRoots.get(childId) === rootId) return;
+    this.#conversationRoots.delete(childId);
+    this.#conversationRoots.set(childId, rootId);
+    while (this.#conversationRoots.size > this.#maxConversationRoots) {
+      const oldestKey = this.#conversationRoots.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.#conversationRoots.delete(oldestKey);
+    }
+    this.#persist();
+  }
+
+  advanceWatermark(ts) {
+    if (typeof ts === "number" && Number.isFinite(ts) && ts > this.#lastEventTs) {
+      this.#lastEventTs = ts;
+      this.#persist();
+    }
   }
 
   markDelivered(key, eventTs = Date.now()) {
@@ -207,7 +289,7 @@ export class DeliveredStateStore {
         }
       }
     }
-    if (typeof eventTs === "number" && eventTs > this.#lastEventTs) {
+    if (typeof eventTs === "number" && Number.isFinite(eventTs) && eventTs > this.#lastEventTs) {
       this.#lastEventTs = eventTs;
     }
     this.#persist();
@@ -217,8 +299,8 @@ export class DeliveredStateStore {
     return this.#keys.length;
   }
 
-  get threadBindingCount() {
-    return this.#threadBindings.size;
+  get messageBindingCount() {
+    return this.#messageBindings.size;
   }
 
   get lastEventTs() {
@@ -234,10 +316,11 @@ export class DeliveredStateStore {
         tmpPath,
         JSON.stringify(
           {
-            version: 2,
+            version: 3,
             lastEventTs: this.#lastEventTs,
             deliveredKeys: this.#keys,
-            threadBindings: Object.fromEntries(this.#threadBindings.entries()),
+            messageBindings: Object.fromEntries(this.#messageBindings.entries()),
+            conversationRoots: Object.fromEntries(this.#conversationRoots.entries()),
           },
           null,
           2,
@@ -246,7 +329,7 @@ export class DeliveredStateStore {
       );
       renameSync(tmpPath, this.#filePath);
     } catch {
-      // Ignore transient filesystem errors; in-memory set remains authoritative.
+      // Ignore transient filesystem errors; in-memory state remains authoritative.
     }
   }
 }
@@ -283,8 +366,7 @@ export class SubscriptionRegistry {
         (entry) =>
           entry
           && typeof entry === "object"
-          && typeof entry.antigravityConversationId === "string"
-          && entry.antigravityConversationId.trim().length > 0,
+          && Boolean(validAntigravityConversationId(entry.antigravityConversationId)),
       );
       this.#cachedMtimeMs = stat.mtimeMs;
       return this.#cached;
@@ -292,10 +374,6 @@ export class SubscriptionRegistry {
       return this.#cached;
     }
   }
-}
-
-function trimmedString(value) {
-  return typeof value === "string" ? value.trim() : "";
 }
 
 function sanitizeTitle(text) {
@@ -318,63 +396,112 @@ function truncatePayload(text, maxChars = MAX_EXCERPT_CHARS) {
   };
 }
 
-function resolveDirectAntigravityConversationId(metadata) {
+function resolveFlightOwnerAntigravityId(metadata) {
   if (!metadata || typeof metadata !== "object") return "";
-  const explicit = trimmedString(metadata.antigravityConversationId);
+  const explicit = validAntigravityConversationId(metadata.antigravityConversationId);
   if (explicit) return explicit;
   const harness = trimmedString(metadata.replyToSessionHarness).toLowerCase();
   if (harness === "antigravity") {
-    const replyTo = trimmedString(metadata.replyToSessionId);
-    if (replyTo) return replyTo;
-    const returnSession = trimmedString(metadata.returnAddress?.sessionId);
-    if (returnSession) return returnSession;
+    return (
+      validAntigravityConversationId(metadata.replyToSessionId)
+      || validAntigravityConversationId(metadata.returnAddress?.sessionId)
+    );
   }
   return "";
 }
 
-function resolveRootAntigravityConversationId(metadata) {
+function resolveRootAntigravityId(metadata) {
   if (!metadata || typeof metadata !== "object") return "";
-  return trimmedString(metadata.antigravityRootConversationId);
+  return validAntigravityConversationId(metadata.antigravityRootConversationId);
 }
 
 /**
- * Extracts a `{ scoutConversationId, antigravityConversationId, rootConversationId, requesterActorId }`
- * thread binding from an Antigravity-originated `invocation.requested` or `flight.updated` event.
+ * Broker ask delivery stamps `deliveryMetadata` (including `replyToSessionId`)
+ * onto the outgoing ask message itself. Those outbound request envelopes are
+ * return addresses, never inbound destinations.
  */
-export function extractThreadBindingFromEvent(event) {
+function isOutboundRequestEnvelope(metadata) {
+  if (!metadata || typeof metadata !== "object") return false;
+  return Boolean(
+    trimmedString(metadata.deliveryRequestId)
+    || trimmedString(metadata.requestIntent)
+    || metadata.scoutAcceptance,
+  );
+}
+
+/**
+ * Task replies (`reply({ ref, body })`) produce both a `message.posted` with
+ * `completionReply` / `source: "scout-reply"` and a canonical `flight.updated`.
+ */
+function isTaskReplyEnvelope(metadata) {
+  if (!metadata || typeof metadata !== "object") return false;
+  return Boolean(
+    trimmedString(metadata.completionReply?.flightId)
+    || trimmedString(metadata.flightId)
+    || trimmedString(metadata.source) === "scout-reply"
+    || trimmedString(metadata.replySource) === "scout-reply",
+  );
+}
+
+/**
+ * Extracts an immutable origin-message ownership binding from Antigravity-originated
+ * outbound asks (`invocation.requested`, `flight.updated`, or outbound `message.posted`).
+ */
+export function extractOriginMessageBindingFromEvent(event) {
   if (!event || typeof event !== "object") return null;
+
   if (event.kind === "invocation.requested") {
     const inv = event.payload?.invocation;
     if (!inv || typeof inv !== "object") return null;
     const meta = inv.metadata ?? {};
-    const agyId = resolveDirectAntigravityConversationId(meta);
-    const scoutConvId = trimmedString(inv.conversationId) || trimmedString(meta.returnAddress?.conversationId);
-    if (!agyId || !scoutConvId) return null;
-    const rootId = resolveRootAntigravityConversationId(meta);
+    const agyId = resolveFlightOwnerAntigravityId(meta);
+    const originMessageId = trimmedString(inv.messageId) || trimmedString(meta.returnAddress?.replyToMessageId);
+    if (!agyId || !originMessageId) return null;
+    const rootId = resolveRootAntigravityId(meta);
     return {
-      scoutConversationId: scoutConvId,
+      originMessageId,
       antigravityConversationId: agyId,
       ...(rootId && rootId !== agyId ? { rootConversationId: rootId } : {}),
       ...(trimmedString(inv.requesterId) ? { requesterActorId: trimmedString(inv.requesterId) } : {}),
       boundAt: Number(event.ts) || Date.now(),
     };
   }
+
   if (event.kind === "flight.updated") {
     const flight = event.payload?.flight;
     if (!flight || typeof flight !== "object") return null;
     const meta = flight.metadata ?? {};
-    const agyId = resolveDirectAntigravityConversationId(meta);
-    const scoutConvId = trimmedString(meta.returnAddress?.conversationId) || trimmedString(flight.conversationId);
-    if (!agyId || !scoutConvId) return null;
-    const rootId = resolveRootAntigravityConversationId(meta);
+    const agyId = resolveFlightOwnerAntigravityId(meta);
+    const originMessageId = trimmedString(meta.returnAddress?.replyToMessageId) || trimmedString(meta.relayMessageId);
+    if (!agyId || !originMessageId) return null;
+    const rootId = resolveRootAntigravityId(meta);
     return {
-      scoutConversationId: scoutConvId,
+      originMessageId,
       antigravityConversationId: agyId,
       ...(rootId && rootId !== agyId ? { rootConversationId: rootId } : {}),
       ...(trimmedString(flight.requesterId) ? { requesterActorId: trimmedString(flight.requesterId) } : {}),
       boundAt: Number(event.ts) || Date.now(),
     };
   }
+
+  if (event.kind === "message.posted") {
+    const message = event.payload?.message;
+    if (!message || typeof message !== "object") return null;
+    const meta = message.metadata ?? {};
+    if (!isOutboundRequestEnvelope(meta)) return null;
+    const agyId = resolveFlightOwnerAntigravityId(meta);
+    const originMessageId = trimmedString(message.id);
+    if (!agyId || !originMessageId) return null;
+    const rootId = resolveRootAntigravityId(meta);
+    return {
+      originMessageId,
+      antigravityConversationId: agyId,
+      ...(rootId && rootId !== agyId ? { rootConversationId: rootId } : {}),
+      ...(trimmedString(message.actorId) ? { requesterActorId: trimmedString(message.actorId) } : {}),
+      boundAt: Number(event.ts) || Date.now(),
+    };
+  }
+
   return null;
 }
 
@@ -435,7 +562,27 @@ function subscriptionMatchesMessage(sub, message) {
   return true;
 }
 
-function formatFlightNotification(flight, targetConversationId, { fallbackConversationId = "" } = {}) {
+function buildFlightDedupeKey(flight, state, targetConversationId, eventId = "") {
+  if (state === "waiting") {
+    const meta = flight.metadata ?? {};
+    const blockerToken =
+      trimmedString(meta.waitingOn?.id)
+      || trimmedString(meta.waitingOn?.requestId)
+      || trimmedString(meta.replyMessageId)
+      || (meta.taskFinalReplyRevision !== undefined ? `rev-${meta.taskFinalReplyRevision}` : "")
+      || (flight.updatedAt ? `ts-${flight.updatedAt}` : "")
+      || trimmedString(eventId)
+      || "waiting";
+    return `flight:${flight.id}:waiting:${blockerToken}:${targetConversationId}`;
+  }
+  return `flight:${flight.id}:${state}:${targetConversationId}`;
+}
+
+function formatFlightNotification(
+  flight,
+  targetConversationId,
+  { fallbackConversationId = "", eventId = "" } = {},
+) {
   const meta = flight.metadata ?? {};
   const state = trimmedString(flight.state).toLowerCase() || "updated";
   const targetLabel =
@@ -468,7 +615,7 @@ function formatFlightNotification(flight, targetConversationId, { fallbackConver
   }
 
   return {
-    dedupeKey: `flight:${flight.id}:${state}:${targetConversationId}`,
+    dedupeKey: buildFlightDedupeKey(flight, state, targetConversationId, eventId),
     conversationId: targetConversationId,
     ...(fallbackConversationId && fallbackConversationId !== targetConversationId
       ? { fallbackConversationId }
@@ -494,6 +641,7 @@ function formatMessageNotification(message, targetConversationId, { fallbackConv
     "[Scout Event: message.posted]",
     `messageId: ${message.id}`,
     ...(message.conversationId ? [`conversationId: ${message.conversationId}`] : []),
+    ...(message.replyToMessageId ? [`replyToMessageId: ${message.replyToMessageId}`] : []),
     ...(channelLabel ? [`channel: ${channelLabel}`] : []),
     `from: ${actorLabel}`,
   ];
@@ -523,7 +671,7 @@ function formatMessageNotification(message, targetConversationId, { fallbackConv
   };
 }
 
-function isHandledByNativeMcpEvents(metadata) {
+function isHandledByNativeMcpEventsForOrigin(metadata) {
   if (!metadata || typeof metadata !== "object") return false;
   return (
     metadata.mcpEventDelivered === true
@@ -550,31 +698,35 @@ export function matchEventNotifications(event, subscriptions = [], { stateStore 
       return [];
     }
     const meta = flight.metadata ?? {};
-    if (isHandledByNativeMcpEvents(meta)) {
-      return [];
-    }
-    const directConversationId = resolveDirectAntigravityConversationId(meta);
-    const scoutConvId = trimmedString(meta.returnAddress?.conversationId) || trimmedString(flight.conversationId);
-    const storedBinding = stateStore?.getThreadBinding?.(scoutConvId);
-    const fallbackConversationId =
-      resolveRootAntigravityConversationId(meta)
-      || trimmedString(storedBinding?.rootConversationId);
-    const awaitedInlineWithoutTimeout =
-      trimmedString(meta.replyMode).toLowerCase() === "inline" && meta.requesterTimedOut !== true;
+    const directConversationId = resolveFlightOwnerAntigravityId(meta);
+    const replyMode = trimmedString(meta.replyMode).toLowerCase();
+    const suppressedByReplyMode =
+      replyMode === "none"
+      || (replyMode === "inline" && meta.requesterTimedOut !== true);
+    const suppressedByNativeMcp = isHandledByNativeMcpEventsForOrigin(meta);
 
-    if (directConversationId && !awaitedInlineWithoutTimeout) {
+    if (directConversationId && !suppressedByReplyMode && !suppressedByNativeMcp) {
+      const fallbackConversationId =
+        resolveRootAntigravityId(meta)
+        || stateStore?.getRootConversationId?.(directConversationId)
+        || "";
       seenTargets.add(directConversationId);
       notifications.push(
-        formatFlightNotification(flight, directConversationId, { fallbackConversationId }),
+        formatFlightNotification(flight, directConversationId, {
+          fallbackConversationId,
+          eventId: event.id,
+        }),
       );
     }
 
     for (const sub of subscriptions) {
-      const targetId = trimmedString(sub.antigravityConversationId);
+      const targetId = validAntigravityConversationId(sub.antigravityConversationId);
       if (!targetId || seenTargets.has(targetId)) continue;
       if (subscriptionMatchesFlight(sub, flight)) {
         seenTargets.add(targetId);
-        notifications.push(formatFlightNotification(flight, targetId));
+        notifications.push(
+          formatFlightNotification(flight, targetId, { eventId: event.id }),
+        );
       }
     }
     return notifications;
@@ -585,50 +737,63 @@ export function matchEventNotifications(event, subscriptions = [], { stateStore 
     if (!message || typeof message !== "object" || !trimmedString(message.id)) {
       return [];
     }
-    if (trimmedString(message.class).toLowerCase() === "status") {
-      return [];
-    }
     const meta = message.metadata ?? {};
-    if (isHandledByNativeMcpEvents(meta)) {
+    const msgClass = trimmedString(message.class).toLowerCase();
+    const isConversationReply = trimmedString(meta.source) === "scout-conversation-reply";
+
+    // Outbound asks carry the caller's return address, never an inbound destination.
+    if (isOutboundRequestEnvelope(meta)) {
       return [];
     }
-    // Avoid duplicating a flight reply that is already delivered via flight.updated.
-    const isFlightReply = Boolean(
-      trimmedString(meta.flightId)
-      || trimmedString(meta.replySource) === "scout-reply",
-    );
-    const directConversationId = !isFlightReply
-      ? resolveDirectAntigravityConversationId(meta)
-      : "";
-    if (directConversationId) {
-      seenTargets.add(directConversationId);
+    // Keep genuine conversation replies (which the broker posts with class="status"),
+    // while ignoring generic status noise.
+    if (msgClass === "status" && !isConversationReply) {
+      return [];
+    }
+    // Task replies (reply({ ref })) also produce a canonical flight.updated event.
+    if (isTaskReplyEnvelope(meta)) {
+      return [];
+    }
+
+    const suppressedByNativeMcp = isHandledByNativeMcpEventsForOrigin(meta);
+
+    // 1. Explicit direct target (never using replyToSessionId return addresses).
+    const explicitTarget = validAntigravityConversationId(meta.antigravityConversationId);
+    if (explicitTarget && !suppressedByNativeMcp) {
+      const fallbackConversationId =
+        resolveRootAntigravityId(meta)
+        || stateStore?.getRootConversationId?.(explicitTarget)
+        || "";
+      seenTargets.add(explicitTarget);
       notifications.push(
-        formatMessageNotification(message, directConversationId, {
-          fallbackConversationId: resolveRootAntigravityConversationId(meta),
-        }),
+        formatMessageNotification(message, explicitTarget, { fallbackConversationId }),
       );
     }
 
-    // Auto-learned Scout thread -> Antigravity thread binding for peer follow-ups.
-    const boundThread = !isFlightReply && stateStore?.getThreadBinding
-      ? stateStore.getThreadBinding(trimmedString(message.conversationId))
+    // 2. Unambiguous reply routing via immutable origin-message binding (`replyToMessageId`).
+    const replyToMessageId = trimmedString(message.replyToMessageId);
+    const originBinding = replyToMessageId && stateStore?.getMessageBinding
+      ? stateStore.getMessageBinding(replyToMessageId)
       : null;
     if (
-      boundThread
-      && boundThread.antigravityConversationId
-      && !seenTargets.has(boundThread.antigravityConversationId)
-      && trimmedString(message.actorId) !== trimmedString(boundThread.requesterActorId)
+      originBinding
+      && !suppressedByNativeMcp
+      && !seenTargets.has(originBinding.antigravityConversationId)
+      && trimmedString(message.actorId) !== trimmedString(originBinding.requesterActorId)
     ) {
-      seenTargets.add(boundThread.antigravityConversationId);
+      const fallbackConversationId =
+        stateStore?.getRootConversationId?.(originBinding.antigravityConversationId) || "";
+      seenTargets.add(originBinding.antigravityConversationId);
       notifications.push(
-        formatMessageNotification(message, boundThread.antigravityConversationId, {
-          fallbackConversationId: trimmedString(boundThread.rootConversationId),
+        formatMessageNotification(message, originBinding.antigravityConversationId, {
+          fallbackConversationId,
         }),
       );
     }
 
+    // 3. Explicit user-configured subscriptions (unaffected by origin-scoped SEP-3415 yield).
     for (const sub of subscriptions) {
-      const targetId = trimmedString(sub.antigravityConversationId);
+      const targetId = validAntigravityConversationId(sub.antigravityConversationId);
       if (!targetId || seenTargets.has(targetId)) continue;
       if (subscriptionMatchesMessage(sub, message)) {
         seenTargets.add(targetId);
@@ -659,33 +824,48 @@ export function resolveAgentApiBin(env = process.env) {
   return "agentapi";
 }
 
+function defaultSleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 /**
  * Delivers notifications through Antigravity's `agentapi` CLI, verifying that
- * the target conversation exists (with TTL caching) before sending.
+ * the target conversation exists (with distinct permanent vs. transient TTLs),
+ * retrying transient send errors, and falling back to the child's own root
+ * thread if a subagent conversation has closed.
  */
 export class AgentApiDeliverer {
   #bin;
   #exec;
   #dryRun;
   #log;
+  #sleep;
   #conversationCache = new Map();
   #validTtlMs;
-  #invalidTtlMs;
+  #notFoundTtlMs;
+  #transientErrorTtlMs;
+  #retryDelaysMs;
 
   constructor({
     bin = resolveAgentApiBin(),
     exec = execFileAsync,
     dryRun = false,
     log = () => {},
+    sleep = defaultSleep,
     validTtlMs = 5 * 60_000,
-    invalidTtlMs = 10 * 60_000,
+    notFoundTtlMs = 5 * 60_000,
+    transientErrorTtlMs = 10_000,
+    retryDelaysMs = [500, 1500],
   } = {}) {
     this.#bin = bin;
     this.#exec = exec;
     this.#dryRun = dryRun;
     this.#log = log;
+    this.#sleep = sleep;
     this.#validTtlMs = validTtlMs;
-    this.#invalidTtlMs = invalidTtlMs;
+    this.#notFoundTtlMs = notFoundTtlMs;
+    this.#transientErrorTtlMs = transientErrorTtlMs;
+    this.#retryDelaysMs = retryDelaysMs;
   }
 
   async lookupConversation(conversationId) {
@@ -702,27 +882,30 @@ export class AgentApiDeliverer {
       try {
         const parsed = JSON.parse(String(res?.stdout ?? "{}"));
         const meta = parsed?.response?.conversationMetadata?.metadata;
-        rootConversationId = trimmedString(meta?.rootConversationId);
+        rootConversationId = validAntigravityConversationId(meta?.rootConversationId);
       } catch {
         // Non-JSON or minimal output still confirms the conversation exists.
       }
       const entry = {
         exists: true,
+        transientError: false,
         rootConversationId: rootConversationId && rootConversationId !== conversationId ? rootConversationId : "",
         expiresAt: now + this.#validTtlMs,
       };
       this.#conversationCache.set(conversationId, entry);
       return entry;
     } catch (error) {
+      const permanent = isPermanentNotFoundError(error);
       const previousRoot = cached?.rootConversationId || "";
       const entry = {
         exists: false,
+        transientError: !permanent,
         rootConversationId: previousRoot,
-        expiresAt: now + this.#invalidTtlMs,
+        expiresAt: now + (permanent ? this.#notFoundTtlMs : this.#transientErrorTtlMs),
       };
       this.#conversationCache.set(conversationId, entry);
       this.#log(
-        `skip unknown/unreachable conversation ${conversationId}: ${error?.message || String(error)}`,
+        `lookup conversation ${conversationId} failed (${permanent ? "not_found" : "transient"}; ${sanitizeExecError(error)})`,
       );
       return entry;
     }
@@ -733,34 +916,50 @@ export class AgentApiDeliverer {
     return info.exists;
   }
 
-  async #sendTo(targetConversationId, title, body) {
+  async #sendWithRetry(targetConversationId, title, body) {
     if (this.#dryRun) {
-      this.#log(`[dry-run] would send to ${targetConversationId}: ${title}`);
+      this.#log(`[dry-run] would send to ${targetConversationId}`);
       return { delivered: true, dryRun: true, deliveredTo: targetConversationId };
     }
-    await this.#exec(
-      this.#bin,
-      ["send-message", `--title=${title}`, targetConversationId, body],
-      { timeout: 15_000 },
-    );
-    return { delivered: true, deliveredTo: targetConversationId };
+    let lastError;
+    for (let attempt = 0; attempt <= this.#retryDelaysMs.length; attempt++) {
+      try {
+        await this.#exec(
+          this.#bin,
+          ["send-message", `--title=${title}`, targetConversationId, body],
+          { timeout: 15_000 },
+        );
+        return { delivered: true, deliveredTo: targetConversationId };
+      } catch (error) {
+        lastError = error;
+        if (isPermanentNotFoundError(error) || attempt >= this.#retryDelaysMs.length) {
+          throw error;
+        }
+        await this.#sleep(this.#retryDelaysMs[attempt]);
+      }
+    }
+    throw lastError;
   }
 
   async deliver(notification) {
     const primaryInfo = await this.lookupConversation(notification.conversationId);
     const fallbackId =
-      trimmedString(notification.fallbackConversationId)
-      || trimmedString(primaryInfo.rootConversationId);
+      validAntigravityConversationId(notification.fallbackConversationId)
+      || validAntigravityConversationId(primaryInfo.rootConversationId);
 
     if (primaryInfo.exists) {
       try {
-        return await this.#sendTo(notification.conversationId, notification.title, notification.body);
+        return await this.#sendWithRetry(
+          notification.conversationId,
+          notification.title,
+          notification.body,
+        );
       } catch (primaryError) {
         if (!fallbackId || fallbackId === notification.conversationId) {
           throw primaryError;
         }
         this.#log(
-          `primary delivery to ${notification.conversationId} failed; trying root thread ${fallbackId}: ${primaryError?.message || String(primaryError)}`,
+          `primary delivery to ${notification.conversationId} failed (${sanitizeExecError(primaryError)}); trying root thread ${fallbackId}`,
         );
       }
     }
@@ -769,37 +968,40 @@ export class AgentApiDeliverer {
       const fallbackInfo = await this.lookupConversation(fallbackId);
       if (fallbackInfo.exists) {
         const routedBody = `originConversationId: ${notification.conversationId} (routed to root thread)\n${notification.body}`;
-        const res = await this.#sendTo(fallbackId, notification.title, routedBody);
+        const res = await this.#sendWithRetry(fallbackId, notification.title, routedBody);
         return { ...res, routedToFallback: true };
       }
     }
 
-    return { delivered: false, reason: "conversation_not_found" };
+    return {
+      delivered: false,
+      reason: primaryInfo.transientError ? "lookup_transient_error" : "conversation_not_found",
+    };
   }
 }
 
 /**
- * Processes one parsed Scout ControlEvent end-to-end: learns Scout->Agy thread
- * bindings, matches notifications, skips already-delivered keys, sends via
- * deliverer (with root-thread fallback), and persists delivery state.
+ * Processes one parsed Scout ControlEvent end-to-end: learns immutable
+ * origin-message bindings and per-child root mappings, matches notifications,
+ * skips already-delivered keys, sends via deliverer, and persists delivery state.
  */
 export async function processControlEvent(
   event,
   { stateStore, subscriptionRegistry, deliverer, log = () => {} },
 ) {
-  const learnedBinding = extractThreadBindingFromEvent(event);
-  if (learnedBinding && stateStore?.bindThread) {
-    let rootConversationId = learnedBinding.rootConversationId || "";
-    if (!rootConversationId && deliverer?.lookupConversation) {
-      const info = await deliverer.lookupConversation(learnedBinding.antigravityConversationId);
+  const originBinding = extractOriginMessageBindingFromEvent(event);
+  if (originBinding && stateStore) {
+    stateStore.bindOriginMessage?.(originBinding.originMessageId, originBinding);
+    let rootId = originBinding.rootConversationId || "";
+    if (!rootId && deliverer?.lookupConversation) {
+      const info = await deliverer.lookupConversation(originBinding.antigravityConversationId);
       if (info?.rootConversationId) {
-        rootConversationId = info.rootConversationId;
+        rootId = info.rootConversationId;
       }
     }
-    stateStore.bindThread(learnedBinding.scoutConversationId, {
-      ...learnedBinding,
-      ...(rootConversationId ? { rootConversationId } : {}),
-    });
+    if (rootId) {
+      stateStore.setRootConversationId?.(originBinding.antigravityConversationId, rootId);
+    }
   }
 
   const subscriptions = subscriptionRegistry ? subscriptionRegistry.list() : [];
@@ -814,9 +1016,13 @@ export async function processControlEvent(
     try {
       const outcome = await deliverer.deliver(notification);
       if (outcome.delivered) {
-        stateStore.markDelivered(notification.dedupeKey, event.ts);
+        if (!outcome.dryRun) {
+          stateStore.markDelivered(notification.dedupeKey, event.ts);
+        }
         const dest = outcome.deliveredTo || notification.conversationId;
-        log(`delivered ${notification.dedupeKey} -> ${dest}${outcome.routedToFallback ? " (root fallback)" : ""}`);
+        log(
+          `${outcome.dryRun ? "[dry-run] " : ""}delivered ${notification.dedupeKey} -> ${dest}${outcome.routedToFallback ? " (root fallback)" : ""}`,
+        );
         results.push({
           dedupeKey: notification.dedupeKey,
           status: outcome.dryRun ? "dry_run" : "delivered",
@@ -830,13 +1036,17 @@ export async function processControlEvent(
         });
       }
     } catch (error) {
-      log(`delivery failed for ${notification.dedupeKey}: ${error?.message || String(error)}`);
+      log(`delivery failed for ${notification.dedupeKey} (${sanitizeExecError(error)})`);
       results.push({
         dedupeKey: notification.dedupeKey,
         status: "failed",
-        error: error?.message || String(error),
+        error: sanitizeExecError(error),
       });
     }
+  }
+
+  if (typeof event?.ts === "number" && Number.isFinite(event.ts)) {
+    stateStore.advanceWatermark?.(event.ts);
   }
 
   return results;

@@ -1,53 +1,70 @@
 import { describe, expect, test } from "bun:test";
 import {
   extractAntigravityConversationIdFromMeta,
+  extractAntigravityRootConversationIdFromMeta,
   resolveMcpReplyToSessionHarness,
   resolveMcpReplyToSessionId,
 } from "./helpers.ts";
 
+const CHILD_UUID = "4037239e-e55f-40ee-9907-186ccc921940";
+const ROOT_UUID = "11111111-1111-4111-8111-111111111111";
+
 describe("Antigravity MCP _meta conversation id extraction", () => {
-  test("extracts antigravity.google/conversation_id and falls back to root_conversation_id", () => {
-    expect(
-      extractAntigravityConversationIdFromMeta({
-        "antigravity.google/conversation_id": "4037239e-e55f-40ee-9907-186ccc921940",
-        "antigravity.google/root_conversation_id": "11111111-1111-4111-8111-111111111111",
-      }),
-    ).toBe("4037239e-e55f-40ee-9907-186ccc921940");
+  test("extracts valid UUID conversation_id and preserves root_conversation_id separately", () => {
+    const meta = {
+      "antigravity.google/conversation_id": CHILD_UUID,
+      "antigravity.google/root_conversation_id": ROOT_UUID,
+    };
+    expect(extractAntigravityConversationIdFromMeta(meta)).toBe(CHILD_UUID);
+    expect(extractAntigravityRootConversationIdFromMeta(meta)).toBe(ROOT_UUID);
 
     expect(
       extractAntigravityConversationIdFromMeta({
-        "antigravity.google/root_conversation_id": "11111111-1111-4111-8111-111111111111",
+        "antigravity.google/root_conversation_id": ROOT_UUID,
       }),
-    ).toBe("11111111-1111-4111-8111-111111111111");
+    ).toBe(ROOT_UUID);
 
     expect(extractAntigravityConversationIdFromMeta({})).toBeUndefined();
   });
 
-  test("resolves replyToSessionId and antigravity harness from MCP _meta when env has no session", () => {
-    const meta = {
-      "antigravity.google/conversation_id": "4037239e-e55f-40ee-9907-186ccc921940",
-    };
-    const sessionId = resolveMcpReplyToSessionId(undefined, {}, meta);
-    expect(sessionId).toBe("4037239e-e55f-40ee-9907-186ccc921940");
-    expect(resolveMcpReplyToSessionHarness(sessionId, {}, meta)).toBe("antigravity");
+  test("rejects non-UUID strings from MCP _meta", () => {
+    expect(
+      extractAntigravityConversationIdFromMeta({
+        "antigravity.google/conversation_id": "not-a-uuid; rm -rf /",
+      }),
+    ).toBeUndefined();
+    expect(
+      extractAntigravityRootConversationIdFromMeta({
+        "antigravity.google/root_conversation_id": "arbitrary-id",
+      }),
+    ).toBeUndefined();
+  });
+
+  test("resolves replyToSessionId and antigravity harness from MCP _meta for local callers", () => {
+    const meta = { "antigravity.google/conversation_id": CHILD_UUID };
+    const sessionId = resolveMcpReplyToSessionId(undefined, {}, meta, { allowMeta: true });
+    expect(sessionId).toBe(CHILD_UUID);
+    expect(resolveMcpReplyToSessionHarness(sessionId, {}, meta, { allowMeta: true })).toBe("antigravity");
+  });
+
+  test("blocks MCP _meta capture when allowMeta is false (remote mesh principals)", () => {
+    const meta = { "antigravity.google/conversation_id": CHILD_UUID };
+    expect(resolveMcpReplyToSessionId(undefined, {}, meta, { allowMeta: false })).toBeUndefined();
+    expect(resolveMcpReplyToSessionHarness(CHILD_UUID, {}, meta, { allowMeta: false })).toBeUndefined();
   });
 
   test("preserves explicit env session identity over MCP _meta", () => {
     const env = { CODEX_THREAD_ID: "codex-thread-99" };
-    const meta = {
-      "antigravity.google/conversation_id": "4037239e-e55f-40ee-9907-186ccc921940",
-    };
-    const sessionId = resolveMcpReplyToSessionId(undefined, env, meta);
+    const meta = { "antigravity.google/conversation_id": CHILD_UUID };
+    const sessionId = resolveMcpReplyToSessionId(undefined, env, meta, { allowMeta: true });
     expect(sessionId).toBe("codex-thread-99");
-    expect(resolveMcpReplyToSessionHarness(sessionId, env, meta)).toBe("codex");
+    expect(resolveMcpReplyToSessionHarness(sessionId, env, meta, { allowMeta: true })).toBe("codex");
   });
 
   test("does not claim antigravity harness when an unrelated explicit replyToSessionId is passed", () => {
-    const meta = {
-      "antigravity.google/conversation_id": "4037239e-e55f-40ee-9907-186ccc921940",
-    };
-    const sessionId = resolveMcpReplyToSessionId("custom-session-id", {}, meta);
+    const meta = { "antigravity.google/conversation_id": CHILD_UUID };
+    const sessionId = resolveMcpReplyToSessionId("custom-session-id", {}, meta, { allowMeta: true });
     expect(sessionId).toBe("custom-session-id");
-    expect(resolveMcpReplyToSessionHarness(sessionId, {}, meta)).toBeUndefined();
+    expect(resolveMcpReplyToSessionHarness(sessionId, {}, meta, { allowMeta: true })).toBeUndefined();
   });
 });

@@ -2,7 +2,8 @@
 /**
  * Antigravity Sidecar: Scout Events
  *
- * Streams live Scout broker events from `GET /v1/events/stream` and wakes the
+ * Streams live Scout broker events from `GET /v1/events/stream`, reconciles
+ * missed recent events across reconnects via `GET /v1/events`, and wakes the
  * originating Antigravity conversation via `agentapi send-message`.
  */
 
@@ -25,6 +26,8 @@ const DRY_RUN = process.env.SCOUT_EVENTS_DRY_RUN === "1";
 
 const INITIAL_BACKOFF_MS = 1000;
 const MAX_BACKOFF_MS = 30_000;
+const RECONCILE_OVERLAP_MS = 5000;
+const RECONCILE_LIMIT = 100;
 
 function log(message) {
   process.stderr.write(`[scout-events] ${new Date().toISOString()} ${message}\n`);
@@ -48,6 +51,37 @@ function sleep(ms, signal) {
   });
 }
 
+/**
+ * Replays recent broker control events since `stateStore.lastEventTs` after a
+ * reconnect so events emitted while disconnected are not dropped. On first boot
+ * (`lastEventTs === 0`), advances the watermark to now without replaying history.
+ */
+async function reconcileMissedEvents(signal, deps) {
+  const { stateStore } = deps;
+  if (stateStore.lastEventTs === 0) {
+    stateStore.advanceWatermark(Date.now());
+    return;
+  }
+  const cutoffTs = Math.max(0, stateStore.lastEventTs - RECONCILE_OVERLAP_MS);
+  try {
+    const res = await fetch(`${BROKER_URL}/v1/events?limit=${RECONCILE_LIMIT}`, { signal });
+    if (!res.ok) return;
+    const raw = await res.json();
+    const list = Array.isArray(raw) ? raw : (Array.isArray(raw?.events) ? raw.events : []);
+    const missed = list
+      .filter((ev) => ev && typeof ev === "object" && typeof ev.ts === "number" && ev.ts >= cutoffTs)
+      .sort((a, b) => a.ts - b.ts);
+    for (const ev of missed) {
+      if (signal.aborted) break;
+      await processControlEvent(ev, deps);
+    }
+  } catch (error) {
+    if (!signal.aborted) {
+      log(`reconcile skipped (${error?.name || "error"})`);
+    }
+  }
+}
+
 async function streamLoop(signal, deps) {
   const streamUrl = `${BROKER_URL}/v1/events/stream`;
   let backoffMs = INITIAL_BACKOFF_MS;
@@ -60,11 +94,12 @@ async function streamLoop(signal, deps) {
         signal,
       });
       if (!response.ok || !response.body) {
-        throw new Error(`HTTP ${response.status} from ${streamUrl}`);
+        throw new Error(`HTTP ${response.status}`);
       }
 
       log("connected to Scout broker event stream");
       backoffMs = INITIAL_BACKOFF_MS;
+      await reconcileMissedEvents(signal, deps);
 
       const parser = new SseParser();
       const decoder = new TextDecoder();
@@ -93,7 +128,7 @@ async function streamLoop(signal, deps) {
       }
     } catch (error) {
       if (signal.aborted) break;
-      log(`stream error (${error?.message || String(error)}); retrying in ${backoffMs}ms`);
+      log(`stream error (${error?.name || "error"}); retrying in ${backoffMs}ms`);
     }
 
     if (signal.aborted) break;
@@ -131,6 +166,6 @@ async function main() {
 }
 
 main().catch((error) => {
-  log(`fatal: ${error?.stack || String(error)}`);
+  log(`fatal (${error?.name || "error"})`);
   process.exit(1);
 });
