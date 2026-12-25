@@ -3,7 +3,7 @@
 // The runtime starts this process and talks to it over stdio, one JSON object
 // per line. The first line is the bootstrap; every later line is one call from
 // a closed set of typed operations. The worker is not a Board proxy: it applies
-// the fixed profile and `x-board-can` from the bootstrap to every call, holds
+// the fixed profile and `x-board-can` of each connection to its calls, holds
 // no claim token, cursor or renew timer, and retries nothing a caller sent.
 //
 // The credential reaches it only as VERCEL_BOARD_TOKEN in its own environment, put
@@ -20,7 +20,7 @@ import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { pathToFileURL } from "node:url";
 
-export const WORKER_PROTOCOL = 1;
+export const WORKER_PROTOCOL = 2;
 export const VERCEL_API = "https://api.vercel.com";
 
 /** The closed set. Anything else is refused. */
@@ -83,7 +83,11 @@ export function scoutFetch(token, { upstream = globalThis.fetch, context = callC
       }
       call.claimSent = true;
     }
-    const response = await upstream(request ? new Request(request, { headers, redirect: "error" }) : url.toString(), request ? undefined : { ...init, headers, redirect: "error" });
+    if (call?.signal) {
+      const signals = [call.signal, init.signal, request?.signal].filter(Boolean);
+      init = { ...init, signal: AbortSignal.any(signals) };
+    }
+    const response = await upstream(request ? new Request(request, { ...init, headers, redirect: "error" }) : url.toString(), request ? undefined : { ...init, headers, redirect: "error" });
     if (claim && (response.status === 429 || response.status === 503)) {
       const retryAfter = response.headers.get("retry-after");
       call.claimStop = { status: response.status, retryAfter };
@@ -291,7 +295,7 @@ const NO_READER = Object.freeze({
 /** Run one operation in its own call context. Answers `{ ok, value }` or `{ ok: false, error }`. */
 export async function runOperation(client, op, args, signal, reader = NO_READER) {
   if (!OPERATIONS.includes(op)) return { ok: false, error: { kind: "protocol", code: "unknown_operation", message: `${String(op).slice(0, 64)} is not a worker operation.` } };
-  const call = { op, claimSent: false, claimStop: undefined };
+  const call = { op, signal, claimSent: false, claimStop: undefined };
   try {
     const value = await callContext.run(call, () => operations[op](client, args && typeof args === "object" ? args : {}, signal, reader));
     return { ok: true, value };
@@ -310,8 +314,16 @@ export function readOnlyRefusal(bootstrap, op) {
 export function parseBootstrap(line) {
   let value;
   try { value = JSON.parse(line); } catch { throw new Error("The bootstrap is not JSON."); }
-  if (!value || value.protocol !== WORKER_PROTOCOL) throw new Error(`The bootstrap must name protocol ${WORKER_PROTOCOL}.`);
+  if (!value || ![1, WORKER_PROTOCOL].includes(value.protocol)) throw new Error("The bootstrap must name protocol 1 or 2.");
   if (!Number.isSafeInteger(value.generation) || value.generation < 1) throw new Error("The bootstrap needs a generation.");
+  if (value.protocol === WORKER_PROTOCOL) {
+    if (value.target !== undefined) throw new Error("Only protocol 1 accepts a bootstrap target; use open.");
+    return { protocol: WORKER_PROTOCOL, generation: value.generation };
+  }
+  return parseConnection(value);
+}
+
+function parseConnection(value) {
   if (!PROFILE.test(value.profile ?? "")) throw new Error("The bootstrap needs a Board profile name.");
   if (typeof value.can !== "string" || !value.can || value.can.length > 4096) throw new Error("The bootstrap needs the x-board-can text.");
   const target = value.target;
@@ -490,42 +502,81 @@ async function main() {
   if (first.done) process.exit(0);
   let bootstrap;
   try { bootstrap = parseBootstrap(first.value); } catch (error) { fatal(error.message); }
-  if (bootstrap.target.kind === "vercel" && !token) {
-    fatal("VERCEL_BOARD_TOKEN is not set. The worker starts only under: secret run --map <entry>=VERCEL_BOARD_TOKEN -- <node> <worker>");
-  }
-  let clientFor;
-  let reader;
-  try {
-    const handle = await openBoard(bootstrap, { token });
-    clientFor = clientsFor(handle, bootstrap);
-    reader = boardReader(bootstrap, handle, { token });
-  } catch (error) { fatal(`The board client did not open: ${error?.message ?? error}`); }
-  write({ ready: true, protocol: WORKER_PROTOCOL, generation: bootstrap.generation });
-
+  const pooled = bootstrap.protocol === WORKER_PROTOCOL;
+  const connections = new Map();
   const running = new Map();
+
+  async function open(config, signal) {
+    if (config.target.kind === "vercel" && !token) {
+      throw new Error("VERCEL_BOARD_TOKEN is not set. The worker starts only under: secret run --map <entry>=VERCEL_BOARD_TOKEN -- <node> <worker>");
+    }
+    const handle = await callContext.run({ op: "open", signal }, () => openBoard(config, { token }));
+    return { config, clientFor: clientsFor(handle, config), reader: boardReader(config, handle, { token }) };
+  }
+
+  function cancel(id) {
+    const call = running.get(id);
+    if (!call) return;
+    running.delete(id);
+    call.controller.abort();
+    const error = WRITES.has(call.op) ? { kind: "unknown", code: "cancelled" } : { kind: "aborted" };
+    write({ id, ok: false, error });
+  }
+
+  function close(connId) {
+    connections.delete(connId);
+    for (const [id, call] of running) if (call.connId === connId) cancel(id);
+  }
+
+  if (!pooled) {
+    try { connections.set("", await open(bootstrap)); }
+    catch (error) { fatal(`The board client did not open: ${error?.message ?? error}`); }
+  }
+  write({ ready: true, protocol: pooled ? WORKER_PROTOCOL : 1, generation: bootstrap.generation });
+
   for await (const line of lines) {
     let message;
     try { message = JSON.parse(line); } catch { fatal("A call line is not JSON."); }
-    if (message && typeof message.cancel === "number") { running.get(message.cancel)?.abort(); continue; }
+    if (message && typeof message.cancel === "number") { cancel(message.cancel); continue; }
     const id = message?.id;
-    if (!Number.isSafeInteger(id)) fatal("A call has no id.");
+    if (!Number.isSafeInteger(id) || running.has(id)) fatal("A call needs a unique id.");
+    const refuse = (code, message) => write({ id, ok: false, error: { kind: "protocol", code, message } });
     if (message.gen !== bootstrap.generation) {
-      write({ id, ok: false, error: { kind: "protocol", code: "stale_generation", message: `This worker is generation ${bootstrap.generation}.` } });
+      refuse("stale_generation", `This worker is generation ${bootstrap.generation}.`);
       continue;
     }
-    const refusal = readOnlyRefusal(bootstrap, message.op);
-    if (refusal) { write({ id, ok: false, error: refusal }); continue; }
-    const client = clientFor(message.as);
-    if (!client) {
-      write({ id, ok: false, error: { kind: "protocol", code: "unknown_profile", message: `${String(message.as).slice(0, 64)} is not one of this worker's profiles.` } });
+    const connId = pooled ? message.connId : "";
+    if (pooled && (typeof connId !== "string" || !connId)) {
+      refuse("missing_connection", "A pooled call needs a connId.");
       continue;
     }
     const controller = new AbortController();
-    running.set(id, controller);
-    void runOperation(client, message.op, message.args, controller.signal, reader).then((answer) => {
+    const finish = (answer) => {
+      if (controller.signal.aborted) return;
       running.delete(id);
       write({ id, ...answer });
-    });
+    };
+    if (pooled && (message.op === "open" || message.op === "close")) {
+      close(connId);
+      if (message.op === "close") { finish({ ok: true }); continue; }
+      let config;
+      try { config = parseConnection(message); }
+      catch (error) { refuse("invalid_connection", error.message); continue; }
+      running.set(id, { connId, controller, op: message.op });
+      void open(config, controller.signal).then(context => {
+        if (!controller.signal.aborted) connections.set(connId, context);
+        finish({ ok: true });
+      }, error => finish({ ok: false, error: { kind: "http", status: 503, code: "worker_unavailable", message: String(error.message).slice(0, 500) } }));
+      continue;
+    }
+    const context = connections.get(connId);
+    if (!context) { refuse("unknown_connection", "Open the connection before making calls."); continue; }
+    const refusal = readOnlyRefusal(context.config, message.op);
+    if (refusal) { finish({ ok: false, error: refusal }); continue; }
+    const client = context.clientFor(message.as);
+    if (!client) { refuse("unknown_profile", "The profile is not allowed for this connection."); continue; }
+    running.set(id, { connId, controller, op: message.op });
+    void runOperation(client, message.op, message.args, controller.signal, context.reader).then(finish);
   }
   // The runtime closed stdin: stop.
   process.exit(0);

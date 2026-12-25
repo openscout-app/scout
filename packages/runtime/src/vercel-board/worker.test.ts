@@ -8,9 +8,10 @@ import { openControlPlaneSqliteDatabase } from "../sqlite-adapter.js";
 import { migrateControlPlaneDatabaseSchema } from "../control-plane-migrations.js";
 import { VercelBoardHttpError, VercelBoardUnknownOutcomeError } from "./client.js";
 import { vercelBoardWorkId } from "./projection.js";
+import { VercelBoardConnectionFile } from "./connection.js";
 import { BrokerVercelBoardService } from "./service.js";
 import { VercelBoardStore } from "./store.js";
-import { VercelBoardWorkerSupervisor, VercelBoardWorkerTransport, vercelBoardWorkerCommand } from "./worker.js";
+import { VercelBoardWorkerPool, type VercelBoardWorkerInput, VercelBoardWorkerSupervisor, VercelBoardWorkerTransport, vercelBoardWorkerCommand } from "./worker.js";
 
 // These tests run the real worker process, with `@vercel/board`'s in-memory
 // board (`local({ memory: true })`). No network. SCOUT_VERCEL_BOARD_TEST_NODE
@@ -61,6 +62,79 @@ function memoryWorker(options: { restartBackoffMs?: number } = {}) {
   cleanup.push(() => worker.stop());
   return { worker, transport: new VercelBoardWorkerTransport(worker) };
 }
+
+async function until(predicate: () => boolean) {
+  const deadline = Date.now() + 20_000;
+  while (!predicate()) {
+    if (Date.now() > deadline) throw new Error("Timed out waiting for worker lifecycle transition.");
+    await Bun.sleep(20);
+  }
+}
+
+function pooledWorkers() {
+  const pool = new VercelBoardWorkerPool({ node: NODE!, idleTimeoutMs: 50, restartBackoffMs: 100 });
+  cleanup.push(() => pool.stop());
+  const connect = (key: string, fields: Partial<VercelBoardWorkerInput> = {}) => pool.connect({
+    target: { kind: "memory" }, credential: { backend: "env", key }, readToken: async () => "test-token-" + key,
+    profile: "scout", can: CAN, ...fields,
+  });
+  return { pool, connect };
+}
+
+run("eight connections share one PID, a second credential gets its own, and both exit when idle", async () => {
+  const { pool, connect } = pooledWorkers();
+  const workers = Array.from({ length: 8 }, () => connect("FIRST"));
+  await Promise.all(workers.map(worker => worker.start()));
+  expect(pool.stats()).toMatchObject({ processCount: 1, pools: [{ openConnections: 8 }] });
+  const second = connect("SECOND");
+  await second.start();
+  const pids = pool.stats().pools.map(p => p.pid!);
+  expect(new Set(pids).size).toBe(2);
+  const alive = (pid: number) => {
+    try { process.kill(pid, 0); return true; } catch { return false; }
+  };
+  expect(pids.every(alive)).toBe(true);
+  for (const worker of [...workers, second]) worker.stop();
+  await until(() => !pids.some(alive));
+  expect(pool.stats().processCount).toBe(0);
+});
+
+run("pooled contexts isolate write, channel and profile grants; close cancels only the retiring poll", async () => {
+  const { pool, connect } = pooledWorkers();
+  const writer = connect("SHARED", { agentProfiles: true });
+  const reader = connect("SHARED", { readOnly: true });
+  const limited = connect("SHARED", { can: "decisions=read,post" });
+  const post = { channel: "work", text: "hello", id: "scout-post-1" };
+  await writer.call("post", post, { as: "alice" });
+  await expect(reader.call("post", post)).rejects.toMatchObject({ code: "connection_read_only" });
+  await expect(reader.call("me", {}, { as: "alice" })).rejects.toMatchObject({ code: "unknown_profile" });
+  await expect(limited.call("post", post)).rejects.toMatchObject({ status: 403 });
+  const { cursor } = await writer.call("events", { channel: "work", wait: 0 });
+  const pending = writer.call("events", { channel: "work", after: cursor, wait: 30 }).catch(error => error);
+  await reader.call("me", {}); // round trip after dispatch
+  writer.stop();
+  expect(await pending).toMatchObject({ name: "AbortError" });
+  await reader.call("me", {});
+  expect(pool.stats().pools[0]?.openConnections).toBe(2);
+});
+
+run("a pooled crash fails pending reads and reopens active contexts without caller retries", async () => {
+  const { pool, connect } = pooledWorkers();
+  const first = connect("SHARED");
+  const other = connect("SHARED", { readOnly: true });
+  await Promise.all([first.start(), other.start()]);
+  const pid = pool.stats().pools[0]!.pid!;
+  await first.call("ensureChannel", { channel: "work" });
+  const { cursor } = await first.call("events", { channel: "work", wait: 0 });
+  const pending = first.call("events", { channel: "work", after: cursor, wait: 30 }).catch(error => error);
+  await other.call("me", {});
+  process.kill(pid, "SIGKILL");
+  expect(await pending).toMatchObject({ code: "worker_exited" });
+  await until(() => pool.stats().pools[0]?.openConnections === 2);
+  expect(pool.stats().pools[0]!.pid).not.toBe(pid);
+  await expect(other.call("ensureChannel", { channel: "work" })).rejects.toMatchObject({ code: "connection_read_only" });
+  await first.call("me", {});
+});
 
 run("the worker carries the closed set: tasks, claims, posts, labels and the event feed", async () => {
   const { transport } = memoryWorker();
@@ -210,7 +284,7 @@ function serviceHarness(vercelBoardWorker: ConstructorParameters<typeof BrokerVe
     flight: id => ({ id, state: "running" }) as FlightRecord,
   });
   cleanup.push(async () => { await service.stop(); db.close(); });
-  return { service, records, deliveries, store: new VercelBoardStore(db) };
+  return { service, file: new VercelBoardConnectionFile(join(dir, "board")), records, deliveries, store: new VercelBoardStore(db) };
 }
 
 run("connect by team and board name: finds or makes the board, its channels, and runs the probe", async () => {
@@ -248,6 +322,11 @@ run("a team board URL is read as its team and board", async () => {
   const h = serviceHarness({ memory: true, node: NODE! });
   const response = await h.service.connect({ url: "https://api.vercel.com/v1/messageboard/boards/scout?teamId=team_test", id: "vb", credential: { backend: "env", key: "VERCEL_BOARD_TEST_TOKEN" }, probe: false });
   expect(response.connection.vercel).toEqual({ team: "team_test", board: "scout" });
+  expect(response.status.workerPool?.processCount).toBe(1);
+  await h.service.stop();
+  await h.file.put({ ...response.connection, paused: true });
+  await h.service.start();
+  expect((await h.service.status())[0]).toMatchObject({ paused: true, state: "stopped", workerPool: { processCount: 0 } });
 });
 
 test("a team board connect fails with the fix when the worker's Node is missing, and saves nothing", async () => {

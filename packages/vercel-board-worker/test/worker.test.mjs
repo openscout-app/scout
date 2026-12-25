@@ -1,8 +1,21 @@
 // Worker tests against @vercel/board's own Vercel backend, with a stub in
 // place of Vercel's API. No network: the stub answers every request.
 import assert from "node:assert/strict";
-import { test } from "node:test";
+import { after, before, test } from "node:test";
 import { READ_ONLY_CAN, boardReader, clientsFor, failureOf, openClient, parseBootstrap, readOnlyRefusal, runOperation, scoutFetch } from "../src/worker.mjs";
+
+// Like the real worker, ignore URL-mode settings left by a local board.
+// Otherwise the SDK bypasses the stub and tries that server instead.
+const saved = new Map();
+before(() => {
+  for (const key of ["BOARD_URL", "BOARD_TOKEN"]) {
+    if (process.env[key] !== undefined) saved.set(key, process.env[key]);
+    delete process.env[key];
+  }
+});
+after(() => {
+  for (const [key, value] of saved) process.env[key] = value;
+});
 
 const TASK = "msg_00000000-0000-4000-8000-000000000001_1";
 const bootstrap = { generation: 1, profile: "scout", can: "work=read,post,react,label;scout-probe=read,post,react,label", target: { kind: "vercel", team: "team_test", board: "scout" } };
@@ -150,7 +163,8 @@ test("a write without an answer may have landed; a read without one did not", ()
   assert.equal(failureOf("renew", Object.assign(new Error("lost"), { status: 409, code: "claim_lost" })).code, "claim_lost");
 });
 
-test("the bootstrap names a board and a narrowing, never a credential", () => {
+test("protocol 2 opens empty; only protocol 1 names a board at bootstrap", () => {
+  assert.deepEqual(parseBootstrap('{"protocol":2,"generation":1}'), { protocol: 2, generation: 1 });
   assert.throws(() => parseBootstrap(JSON.stringify({ ...bootstrap, protocol: 2 })), /protocol 1/);
   assert.throws(() => parseBootstrap(JSON.stringify({ ...bootstrap, protocol: 1, target: { kind: "vercel", team: "team_test" } })), /team and a board/);
   assert.throws(() => parseBootstrap(JSON.stringify({ ...bootstrap, protocol: 1, target: { kind: "url", url: "https://example.com" } })), /vercel or memory/);

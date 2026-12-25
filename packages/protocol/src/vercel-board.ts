@@ -72,6 +72,8 @@ export const VERCEL_BOARD_DEFAULT_BOARD = "scout";
 
 /** One board connection on one host, operator-configured. Each host that connects has its own. */
 export interface VercelBoardConnectionConfig {
+  /** Leave this saved connection stopped at broker startup. */
+  paused?: boolean;
   /** Operator-owned and stable across credential rotation. */
   id: string;
   /** The board's URL. For a team board, the canonical name from `vercelTeamBoardUrl`. */
@@ -286,6 +288,7 @@ export function validateVercelBoardConnectionConfig(value: unknown): string[] {
   errors.push(...validateVercelBoardCredentialReference(c.credential));
   if (typeof c.connectedAt !== "number" || !Number.isFinite(c.connectedAt)) errors.push("connectedAt must be a timestamp");
   if (c.verifiedAt !== undefined && (typeof c.verifiedAt !== "number" || !Number.isFinite(c.verifiedAt))) errors.push("verifiedAt must be a timestamp");
+  if (c.paused !== undefined && typeof c.paused !== "boolean") errors.push("paused must be true or false");
   if (c.readOnly !== undefined && typeof c.readOnly !== "boolean") errors.push("readOnly must be true or false");
   return errors;
 }
@@ -333,6 +336,8 @@ export interface VercelBoardRoomRouterStatus {
 }
 
 export interface VercelBoardConnectionStatus {
+  paused?: boolean;
+  workerPool?: { processCount: number; pools: { pid?: number; openConnections: number }[] };
   id: string;
   url: string;
   transport: VercelBoardTransportKind;
