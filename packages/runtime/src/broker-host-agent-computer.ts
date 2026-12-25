@@ -655,10 +655,8 @@ const OPERATIONS: Readonly<Record<string, Operation>> = Object.freeze({
       }
       put(params, "coordinateSpace", coordinateSpace);
       put(params, "windowId", windowId);
-      // The agent clicks the left button once. Delivery follows the lease's
-      // screen (blink on the agent's own, direct on the live one); leave it out.
-      put(params, "button", choice(input, "button", ["left"]));
-      put(params, "clickCount", number(input, "clickCount", { min: 1, max: 1, integer: true }));
+      put(params, "button", choice(input, "button", ["left", "right", "center"]));
+      put(params, "clickCount", number(input, "clickCount", { min: 1, max: 3, integer: true }));
       put(params, "holdMs", number(input, "holdMs", { min: 0, max: HOST_AGENT_COMPUTER_LIMITS.pointerMs, integer: true }));
       put(params, "delivery", choice(input, "delivery", ["blink", "direct"]));
       return params;

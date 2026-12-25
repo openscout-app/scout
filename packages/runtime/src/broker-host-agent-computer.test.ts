@@ -478,8 +478,8 @@ test("each method group sends only validated params and passes back the agent's 
     { path: "/screenshot", body: { leaseId: LEASE, bundleId: "com.apple.Safari", windowId: 7, output: "/etc/passwd", outputPath: "/etc/passwd" }, method: "capture.screenshotAppWindow",
       params: { bundleId: "com.apple.Safari", windowID: "7", output: "/runtime-chosen/shot.png", ...lease },
       result: { status: "screenshot", outputPath: "/runtime-chosen/shot.png", bundleId: "com.apple.Safari" }, expect: { status: "screenshot", outputPath: "/runtime-chosen/shot.png", bundleId: "com.apple.Safari", leaseId: LEASE } },
-    { path: "/click", body: { leaseId: LEASE, x: 5, y: 6, button: "left", clickCount: 1, holdMs: 50, delivery: "direct" }, method: "pointer.click",
-      params: { x: "5", y: "6", button: "left", clickCount: "1", holdMs: "50", delivery: "direct", ...lease },
+    { path: "/click", body: { leaseId: LEASE, x: 5, y: 6, button: "center", clickCount: 3, holdMs: 50, delivery: "direct" }, method: "pointer.click",
+      params: { x: "5", y: "6", button: "center", clickCount: "3", holdMs: "50", delivery: "direct", ...lease },
       result: { status: "clicked", target: "com.apple.Safari", screen: "live", delivery: "direct" }, expect: { status: "clicked", target: "com.apple.Safari", screen: "live", delivery: "direct", leaseId: LEASE } },
     { path: "/scroll", body: { leaseId: LEASE, x: 5, y: 6, deltaY: -120 }, method: "pointer.scroll", params: { x: "5", y: "6", deltaY: "-120", ...lease }, result: { status: "scrolled", target: "agent-screen" }, expect: { status: "scrolled", target: "agent-screen", leaseId: LEASE } },
     { path: "/drag", body: { leaseId: LEASE, fromX: 1, fromY: 2, toX: 3, toY: 4, durationMs: 300 }, method: "pointer.drag", params: { fromX: "1", fromY: "2", toX: "3", toY: "4", durationMs: "300", ...lease }, result: { status: "dragged", target: "a.b", toTarget: "c.d", screen: "agent" }, expect: { status: "dragged", target: "a.b", toTarget: "c.d", screen: "agent", leaseId: LEASE } },
@@ -649,8 +649,8 @@ test("an invalid body is refused with 400 before the agent is asked anything", a
     ["/ocr", { leaseId: LEASE, pid: 1, windowId: -1 }], ["/screenshot", { leaseId: LEASE }], ["/screenshot", { leaseId: LEASE, bundleId: "../x" }], ["/screenshot", { bundleId: "com.apple.Safari" }],
     ["/allowances/remove", {}], ["/allowances/remove", { id: "" }], ["/allowances/remove", { id: "a b" }], ["/allowances/remove", { id: 3 }],
     ["/click", { leaseId: LEASE, x: 1 }], ["/click", { leaseId: LEASE, x: "1", y: 2 }], ["/click", { leaseId: LEASE, x: big, y: 2 }],
-    ["/click", { leaseId: LEASE, x: null, y: 2 }], ["/click", { x: 1, y: 2 }], ["/click", { leaseId: LEASE, x: 1, y: 2, button: "right" }],
-    ["/click", { leaseId: LEASE, x: 1, y: 2, clickCount: 2 }], ["/click", { leaseId: LEASE, x: 1, y: 2, holdMs: 5_001 }], ["/click", { leaseId: LEASE, x: 1, y: 2, delivery: "hid" }], ["/click", { leaseId: LEASE, x: 1, y: 2, holdMs: 1.5 }],
+    ["/click", { leaseId: LEASE, x: null, y: 2 }], ["/click", { x: 1, y: 2 }], ["/click", { leaseId: LEASE, x: 1, y: 2, button: "middle" }],
+    ["/click", { leaseId: LEASE, x: 1, y: 2, clickCount: 4 }], ["/click", { leaseId: LEASE, x: 1, y: 2, clickCount: 1.5 }], ["/click", { leaseId: LEASE, x: 1, y: 2, holdMs: 5_001 }], ["/click", { leaseId: LEASE, x: 1, y: 2, delivery: "hid" }], ["/click", { leaseId: LEASE, x: 1, y: 2, holdMs: 1.5 }],
     ["/scroll", { leaseId: LEASE, x: 1, y: 2, deltaY: big }], ["/scroll", { leaseId: LEASE, deltaY: 3 }],
     ["/drag", { leaseId: LEASE, fromX: 1, fromY: 2, toX: 3 }], ["/drag", { leaseId: LEASE, fromX: 1, fromY: 2, toX: 3, toY: 4, durationMs: 5_001 }],
     ["/key", { leaseId: LEASE, key: "return" }], ["/key", { leaseId: LEASE, pid: 1, key: "return; say hi" }], ["/key", { leaseId: LEASE, pid: 1, key: "a", modifiers: ["hyper"] }], ["/key", { leaseId: LEASE, pid: 1 }],
@@ -1044,9 +1044,9 @@ test("/screen/focus, windowLocal /click, and structured frame/crop on screenResu
   expect(missingWindow.status).toBe(400);
   expect(missingWindow.body.error).toBe("invalid_params");
 
-  const localClick = await h.send("POST", "/click", { leaseId: LEASE, x: 10, y: 20, coordinateSpace: "windowLocal", windowId: 7 });
+  const localClick = await h.send("POST", "/click", { leaseId: LEASE, clickCount: 2, button: "right", x: 10, y: 20, coordinateSpace: "windowLocal", windowId: 7 });
   expect(localClick.status).toBe(200);
-  expect(h.agentCalls().at(-1)).toMatchObject({ method: "pointer.click", params: { x: "10", y: "20", coordinateSpace: "windowLocal", windowId: "7" } });
+  expect(h.agentCalls().at(-1)).toMatchObject({ method: "pointer.click", params: { clickCount: "2", button: "right", x: "10", y: "20", coordinateSpace: "windowLocal", windowId: "7" } });
 
   const missingScrollWindow = await h.send("POST", "/scroll", { leaseId: LEASE, x: 10, y: 20, deltaY: 120, coordinateSpace: "windowLocal" });
   expect(missingScrollWindow.status).toBe(400);

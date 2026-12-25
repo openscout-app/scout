@@ -129,6 +129,20 @@ describe("scout computer CLI", () => {
     expect(offlinePlain.lines[0]).toContain("next: Run `scout computer start`");
   });
 
+  test("click accepts explicit and shorthand options and refuses ambiguous clicks before dispatch", async () => {
+    const { client, calls } = stubClient();
+    const run = makeContext("plain");
+    const click = (...flags: string[]) => runComputerCommand(run.context, ["click", "--x", "1", "--y", "2", "--lease-id", "lease-1", ...flags], client);
+    await click("--double", "--right");
+    expect(calls.at(-1)?.args).toMatchObject({ clickCount: 2, button: "right" });
+    await click("--count", "3", "--button", "center");
+    expect(calls.at(-1)?.args).toMatchObject({ clickCount: 3, button: "center" });
+    for (const flags of [["--count", "4"], ["--button", "middle"], ["--double", "--count", "1"], ["--right", "--button", "left"], ["--right=false"]]) {
+      await expect(click(...flags)).rejects.toThrow();
+    }
+    expect(calls).toHaveLength(2);
+  });
+
   test("dispatches drive, layer, windows, screenshot, focus, click, key, and ocr subcommands", async () => {
     const { client, calls } = stubClient();
     const run = makeContext("plain");

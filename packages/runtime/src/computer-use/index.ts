@@ -24,6 +24,7 @@ import {
 import type {
   ComputerActKind,
   ComputerBuildInfo,
+  ComputerClickOptions,
   ComputerLayerStatus,
   ComputerReceipt,
   ComputerStatus,
@@ -423,7 +424,7 @@ export interface ScoutComputerClient {
   focus(options: ComputerTargetSelector & ComputerLeaseRef & { windowId?: number; title?: string; launch?: boolean }): Promise<ComputerReceipt>;
   inspect(options: ComputerTargetSelector & ComputerLeaseRef & { windowId?: number }): Promise<ComputerReceipt>;
   /** Every kind runs under a lease. `ocr` reads the target app's window. */
-  act(options: {
+  act(options: ComputerClickOptions & {
     kind: ComputerActKind;
     target?: ComputerTargetSelector;
     windowId?: number;
@@ -963,6 +964,8 @@ export function createScoutComputerClient(options: ScoutComputerOptions = {}): S
         }
         return withAgentScreenGuidance(await underLease("click", "pointer.click", "/click", leaseId, {
           x, y,
+          ...(opts.clickCount !== undefined ? { clickCount: opts.clickCount } : {}),
+          ...(opts.button !== undefined ? { button: opts.button } : {}),
           ...(opts.coordinateSpace ? { coordinateSpace: opts.coordinateSpace } : {}),
           ...(opts.windowId !== undefined ? { windowId: opts.windowId } : {}),
         }), leaseId);
