@@ -4,13 +4,17 @@ import { statSync } from "node:fs";
 import { readFile, stat } from "node:fs/promises";
 
 import type {
+  ActorIdentity,
   AgentDefinition,
   AgentEndpoint,
   AgentHarness,
+  ChatSummaryPage,
   FlightRecord,
   MessageRecord,
 } from "@openscout/protocol";
 import {
+  CHAT_SUMMARY_KINDS,
+  CHAT_SUMMARY_MAX_LIMIT,
   channelNaturalKeyFromMetadata,
   directChannelNaturalKey,
   epochMs,
@@ -45,6 +49,7 @@ import {
 import {
   loadScoutBrokerContext,
   readScoutBrokerConversation,
+  readScoutChatSummaries,
   loadScoutBrokerFocusedContext,
   readScoutBrokerHome,
   readScoutBrokerRuntimeCatalog,
@@ -62,6 +67,7 @@ import {
   type ScoutDirectMessageResult,
 } from "../broker/service.ts";
 import { resolveOperatorName } from "@openscout/runtime/config";
+import { createRuntimeRegistrySnapshot } from "@openscout/runtime/routing";
 import { postScoutbotOperatorMessage } from "../../scoutbot/runner.ts";
 import type { AgentAttentionEntry } from "../attention/agent-attention.ts";
 import { createAgentAttentionIndexReader } from "../attention/build-agent-attention-index.ts";
@@ -1815,16 +1821,80 @@ function commsMobileKind(kind: string): ScoutMobileCommsConversation["kind"] {
 // the device. Let the bridge report an unavailable runtime as an RPC error.
 async function requireMobileCommsSnapshot() {
   const context = await loadScoutBrokerContext();
-  if (!context) throw new Error("Conversations are unavailable. Try again when the runtime is reachable.");
+  if (!context) throw new Error(COMMS_UNAVAILABLE);
   return context.snapshot;
 }
 
+/** Broker kinds a chat list shows, by their mobile name. */
+const COMMS_KINDS = new Map(CHAT_SUMMARY_KINDS.map((kind) => [commsMobileKind(kind) as string, kind]));
+const COMMS_UNAVAILABLE = "Conversations are unavailable. Try again when the runtime is reachable.";
+
+function commsConversationRow(
+  snapshot: ScoutBrokerSnapshot,
+  conv: Pick<ScoutBrokerConversationRecord, "id" | "kind" | "title" | "topic" | "participantIds">,
+  selfIds: Set<string>,
+  activity: { last: { actorId: string; at: number | null; preview: string | null } | null; messageCount: number; unreadCount: number },
+): ScoutMobileCommsConversation {
+  const { last, messageCount, unreadCount } = activity;
+  const directAgentId = conv.kind === "direct"
+    ? conv.participantIds.find((participantId) => !selfIds.has(participantId)) ?? null
+    : null;
+  return {
+    id: conv.id,
+    kind: commsMobileKind(conv.kind),
+    title: mobileConversationTitle(snapshot, conv as ScoutBrokerConversationRecord, directAgentId),
+    participants: conv.participantIds
+      .filter((p) => !selfIds.has(p))
+      .map((p) => commsActorLabel(snapshot, p, selfIds)),
+    topic: conv.topic ?? null,
+    lastMessagePreview: last?.preview ?? null,
+    lastMessageAuthor: last ? commsActorLabel(snapshot, last.actorId, selfIds) : null,
+    lastMessageAt: last?.at ?? null,
+    messageCount,
+    unreadCount,
+  };
+}
+
+/**
+ * The newest conversations, `limit` of them (100 by default, at most
+ * `CHAT_SUMMARY_MAX_LIMIT`). The runtime picks the page first and then reads
+ * only the records that page names.
+ */
 export async function getScoutMobileConversations(
   filters: { kind?: string; limit?: number } = {},
 ): Promise<ScoutMobileCommsConversation[]> {
-  const snapshot = await requireMobileCommsSnapshot();
   const selfIds = operatorActorIds();
+  const kind = filters.kind ? COMMS_KINDS.get(filters.kind) : undefined;
+  const limit = filters.limit && filters.limit > 0
+    ? Math.min(Math.max(1, Math.trunc(filters.limit)), CHAT_SUMMARY_MAX_LIMIT)
+    : 100;
+  const noSuchKind = Boolean(filters.kind) && !kind;
+  let page: ChatSummaryPage | null;
+  try {
+    // No chat has an unknown kind, but that is only an answer while the runtime is reachable.
+    page = await readScoutChatSummaries({ kind, limit: noSuchKind ? 1 : limit, readers: [...selfIds] });
+  } catch (error) {
+    throw new Error(COMMS_UNAVAILABLE, { cause: error });
+  }
+  if (!page) return readMobileConversationsFromSnapshot(filters.kind, limit, selfIds);
+  if (noSuchKind) return [];
 
+  const actors = Object.fromEntries(page.actors.map((actor) => [actor.id, actor as unknown as ActorIdentity]));
+  const snapshot = createRuntimeRegistrySnapshot({
+    actors,
+    agents: Object.fromEntries(Object.entries(actors).filter(([, actor]) => actor.kind === "agent")) as unknown as Record<string, AgentDefinition>,
+    endpoints: Object.fromEntries(page.endpoints.map((endpoint) => [endpoint.id, endpoint as unknown as AgentEndpoint])),
+  });
+  return page.items.map((item) => commsConversationRow(snapshot, { ...item, topic: item.topic ?? undefined }, selfIds, item));
+}
+
+/** For a runtime that does not serve chat summaries: the same rows from its whole registry. */
+async function readMobileConversationsFromSnapshot(
+  kind: string | undefined,
+  limit: number,
+  selfIds: Set<string>,
+): Promise<ScoutMobileCommsConversation[]> {
+  const snapshot = await requireMobileCommsSnapshot();
   const byConversation = new Map<string, MessageRecord[]>();
   const coordination = new Set<string>();
   for (const message of Object.values(snapshot.messages ?? {})) {
@@ -1845,13 +1915,12 @@ export async function getScoutMobileConversations(
     }
   }
 
-  const includeKinds = new Set(["channel", "direct", "group_direct", "thread"]);
+  const includeKinds = new Set<string>(CHAT_SUMMARY_KINDS);
   const rows: ScoutMobileCommsConversation[] = [];
   for (const conv of Object.values(snapshot.conversations ?? {})) {
     if (!includeKinds.has(conv.kind)) continue;
     if (conv.kind === "direct" && coordination.has(conv.id) && !byConversation.has(conv.id)) continue;
-    const mobileKind = commsMobileKind(conv.kind);
-    if (filters.kind && filters.kind !== mobileKind) continue;
+    if (kind && kind !== commsMobileKind(conv.kind)) continue;
 
     const messages = (byConversation.get(conv.id) ?? [])
       .sort((a, b) => requireTimestampMs(a.createdAt) - requireTimestampMs(b.createdAt));
@@ -1860,28 +1929,20 @@ export async function getScoutMobileConversations(
     const unread = readAt != null
       ? messages.filter((m) => requireTimestampMs(m.createdAt) > readAt && !selfIds.has(m.actorId)).length
       : 0;
-    const directAgentId = conv.kind === "direct"
-      ? conv.participantIds.find((participantId) => !selfIds.has(participantId)) ?? null
-      : null;
 
-    rows.push({
-      id: conv.id,
-      kind: mobileKind,
-      title: mobileConversationTitle(snapshot, conv, directAgentId),
-      participants: conv.participantIds
-        .filter((p) => !selfIds.has(p))
-        .map((p) => commsActorLabel(snapshot, p, selfIds)),
-      topic: conv.topic ?? null,
-      lastMessagePreview: last ? last.body.replace(/\s+/g, " ").trim().slice(0, 140) : null,
-      lastMessageAuthor: last ? commsActorLabel(snapshot, last.actorId, selfIds) : null,
-      lastMessageAt: last ? normalizeTimestampMs(last.createdAt) : null,
+    rows.push(commsConversationRow(snapshot, conv, selfIds, {
+      last: last ? {
+        actorId: last.actorId,
+        at: normalizeTimestampMs(last.createdAt),
+        // A long body is stored apart from its record, so this read may not have it.
+        preview: typeof last.body === "string" ? last.body.replace(/\s+/g, " ").trim().slice(0, 140) : null,
+      } : null,
       messageCount: messages.length,
       unreadCount: unread,
-    });
+    }));
   }
 
   rows.sort((a, b) => (b.lastMessageAt ?? 0) - (a.lastMessageAt ?? 0));
-  const limit = filters.limit && filters.limit > 0 ? filters.limit : 100;
   return rows.slice(0, limit);
 }
 

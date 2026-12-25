@@ -423,12 +423,15 @@ function installBrokerSnapshot(snapshot: unknown) {
     hostname: "127.0.0.1",
     port: 0,
     async fetch(request) {
+      if (snapshot === null) {
+        snapshotRequests++;
+        return new Response("unavailable", { status: 503 });
+      }
       switch (new URL(request.url).pathname) {
         case "/health": return Response.json(await service.readHealth());
         case "/v1/node": return Response.json(await service.readNode());
         case "/v1/head":
           snapshotRequests++;
-          if (snapshot === null) return new Response("unavailable", { status: 503 });
           break;
         }
       return respondSpineSnapshot(new URL(request.url), await service.readSnapshot(), await service.readNode())

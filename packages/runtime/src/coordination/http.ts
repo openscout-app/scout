@@ -1,12 +1,13 @@
 import { createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import {
-  COORDINATION_AUTHORITY, COORDINATION_REACH, COORDINATION_SOURCES, WORK_LENSES,
-  type CoordinationBase, type CoordinationHead, type CoordinationMapNode, type CoordinationPage, type WorkCounts,
+  CHAT_SUMMARY_KINDS, CHAT_SUMMARY_MAX_LIMIT, COORDINATION_AUTHORITY, COORDINATION_REACH, COORDINATION_SOURCES, WORK_LENSES,
+  type ChatSummaryKind, type CoordinationBase, type CoordinationHead, type CoordinationMapNode, type CoordinationPage, type WorkCounts,
 } from "@openscout/protocol";
 import type { RuntimeHttpRequestLike, RuntimeHttpResponseLike } from "../portable-types.js";
 import { workMigrationPhase } from "../sqlite-store.js";
 import { writeSsePayload } from "../sse-wire.js";
 import { transportPrincipal } from "../transport-principal.js";
+import { ChatSummaries, ChatSummaryTooLarge } from "./chat-summary.js";
 import { LiveSet } from "./live-set.js";
 import {
   chatSurface, digest, inboxSurface, rowBase, versioned, workSurface,
@@ -60,6 +61,20 @@ function query(path: string, params: URLSearchParams) {
   return Object.fromEntries(params);
 }
 
+/** `chats?view=summary`: `limit`, one `kind`, and `readers`, a JSON array of the reader's own actor ids. */
+function summaryQuery(params: URLSearchParams) {
+  const { view: _, kind, limit = "100", readers = "[]", ...rest } = Object.fromEntries(params);
+  let ids: unknown;
+  try { ids = JSON.parse(readers); } catch { /* refused below */ }
+  if (Object.keys(rest).length || [...params.keys()].length !== new Set(params.keys()).size
+      || (kind !== undefined && !(CHAT_SUMMARY_KINDS as readonly string[]).includes(kind))
+      || !/^[1-9]\d{0,3}$/.test(limit) || Number(limit) > CHAT_SUMMARY_MAX_LIMIT
+      || !Array.isArray(ids) || ids.length > 16 || !ids.every((id): id is string => typeof id === "string" && id.length <= 512)) {
+    throw new ReadError(400, "invalid_filter");
+  }
+  return { kind: kind as ChatSummaryKind | undefined, limit: Number(limit), readers: ids };
+}
+
 function reply(res: RuntimeHttpResponseLike, status: number, body: unknown) {
   replyText(res, status, JSON.stringify(body));
 }
@@ -109,6 +124,7 @@ export class CoordinationReads {
   private readonly hot = new Map<string, string>();
   /** Open work, live flights and open questions, brought to each head from what changed. */
   private readonly live: LiveSet;
+  private readonly summaries: ChatSummaries;
   private readonly beats = new Set<Beat>();
   private timer: ReturnType<typeof setInterval> | undefined;
   private pulsing = false;
@@ -116,6 +132,7 @@ export class CoordinationReads {
   constructor(private readonly input: Inputs, private readonly now = Date.now) {
     installJournal(input);
     this.live = new LiveSet(input);
+    this.summaries = new ChatSummaries(input.reader);
   }
 
   private head(): CoordinationHead {
@@ -337,6 +354,9 @@ export class CoordinationReads {
     }
     try {
       const path = url.pathname.slice("/v1/coordination/".length);
+      if (path === "chats" && url.searchParams.get("view") === "summary") {
+        return reply(res, 200, this.summaries.page({ now: this.now(), ...summaryQuery(url.searchParams) }));
+      }
       const params = query(path, url.searchParams);
       const scopeFilters = Object.fromEntries(Object.entries(params).filter(([k]) => scopes.includes(k)));
       const scope = digest([principal, scopeFilters]);
@@ -357,6 +377,7 @@ export class CoordinationReads {
       if (path === "head") reply(res, 200, { head, resume: this.seal("resume", point) });
       else replyText(res, 200, this.page(path, params, digest(principal), point));
     } catch (error) {
+      if (error instanceof ChatSummaryTooLarge) return reply(res, 413, { error: "narrow_filters" });
       if (error instanceof ReadError) return reply(res, error.status, { error: error.message, detail: "Reload from coordination head." });
       return reply(res, 503, { error: "coordination_unavailable" });
     }
