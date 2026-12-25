@@ -47,6 +47,12 @@ export const SPINE_SHADOW_WATERMARK_READ_SQL =
   "SELECT seq FROM request_receipt WHERE requester_id = ?1 AND operation = ?2 AND request_id = ?3 LIMIT 1";
 export const SPINE_HEAD_LOG_SQL = "SELECT seq FROM log WHERE seq >= 0 ORDER BY seq DESC LIMIT 1";
 
+/** When a flight finished, else when it last moved. Record search orders by it verbatim. */
+export const SPINE_FLIGHT_TIME_SQL = "coalesce(completed_at, updated_at)";
+
+/** When a decision was made, else when it was asked. Record search orders by it verbatim. */
+export const SPINE_DECISION_TIME_SQL = "coalesce(decided_at, created_at)";
+
 export const SPINE_SCHEMA_DDL = `
 CREATE TABLE IF NOT EXISTS store_meta (
   singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
@@ -185,6 +191,7 @@ CREATE TABLE IF NOT EXISTS message (
   PRIMARY KEY (conversation_id, seq)
 ) WITHOUT ROWID;
 CREATE UNIQUE INDEX IF NOT EXISTS idx_message_id ON message(id);
+CREATE INDEX IF NOT EXISTS idx_message_created ON message(created_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_message_actor_seq ON message(actor_id, seq DESC);
 CREATE INDEX IF NOT EXISTS idx_message_conv_created ON message(conversation_id, created_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_message_actor_created ON message(actor_id, created_at DESC, id DESC);
@@ -227,6 +234,7 @@ CREATE TABLE IF NOT EXISTS flight (
 );
 CREATE INDEX IF NOT EXISTS idx_flight_invocation_gen ON flight(invocation_id, generation DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_flight_updated ON flight(updated_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_flight_time ON flight(${SPINE_FLIGHT_TIME_SQL} DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_flight_state_updated ON flight(state, updated_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_flight_target_updated ON flight(target_actor_id, updated_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_flight_target_state ON flight(target_actor_id, state, updated_at DESC, id DESC);
@@ -278,6 +286,7 @@ CREATE TABLE IF NOT EXISTS decision (
   data_json TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_decision_created ON decision(created_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_decision_time ON decision(${SPINE_DECISION_TIME_SQL} DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_decision_status_created ON decision(status, created_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_decision_flight ON decision(flight_id, created_at DESC, id DESC) WHERE flight_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_decision_without_op ON decision(decided_without_operator, decided_at DESC, id DESC);
