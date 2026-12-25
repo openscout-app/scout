@@ -84,6 +84,7 @@ import { createRepoDiffReadHandler, type RepoDiffRead } from "./broker-repo-diff
 import { readProviderQuotas, summarizeLocalHarnessReadiness } from "./broker-provider-quota-read.js";
 import { redactSecretsDeep } from "@openscout/agent-sessions/secret-redaction";
 import { resolveMeshHost, type MeshProjectSessionStartInput } from "./broker-session-wake.js";
+import type { MeshSessionResolveRequest, MeshSessionResolveResponse } from "./broker-session-address-forward.js";
 import { ASSISTANT_CLAIM_HEADER } from "./broker-assistant-claims.js";
 import { extractTraceContextFromHeaders, withTraceSpan } from "./trace-context.js";
 import { handleAttachmentRoute, executeHostAttachmentRead, ATTACHMENT_READ_PATH, type AttachmentHttpDeps } from "./broker-attachments-http.js";
@@ -694,6 +695,12 @@ export type BrokerHttpRouterDeps = {
   meshDiscoveryService: BrokerMeshDiscoveryService;
   meshHttpService: BrokerMeshHttpService;
   /**
+   * Session-address lookup for an enrolled peer: answer from this node's
+   * registry whether it owns `sess.<token>@<host>`. Read-only. The handler
+   * must never wake, start, or substitute a session, and never ask a peer.
+   */
+  resolveMeshSessionAddress?: (input: MeshSessionResolveRequest) => MeshSessionResolveResponse;
+  /**
    * Mesh session wake (T4 rung of flat session dispatch): run this node's
    * local harness-store wake on behalf of an enrolled peer and return the
    * registered endpoint so the peer can adopt it. Local wake only — the
@@ -1025,6 +1032,7 @@ export function createBrokerHttpRouter(
     managedSessionHttpService,
     meshDiscoveryService,
     meshHttpService,
+    resolveMeshSessionAddress,
     wakeMeshHarnessSession,
     startMeshProjectSession,
     threadEvents,
@@ -6463,6 +6471,32 @@ export function createBrokerHttpRouter(
       for (const actor of [...bundle.actors ?? [], ...bundle.agents ?? []]) assertActorMutation(actor);
       const result = await meshHttpService.receiveInvocationBundle(bundle);
       json(response, result.status, result.body);
+    } catch (error) {
+      badRequest(response, error);
+    }
+    return;
+  }
+
+  if (method === "POST" && url.pathname === "/v1/mesh/sessions/resolve") {
+    try {
+      const input = await readRequestBody<Partial<MeshSessionResolveRequest>>(request);
+      const handle = typeof input?.handle === "string" ? input.handle.trim() : "";
+      const host = typeof input?.host === "string" ? input.host.trim() : "";
+      if (!handle || !host) {
+        json(response, 400, { error: "handle and host are required" });
+        return;
+      }
+      if (!resolveMeshSessionAddress) {
+        json(response, 404, { error: "not_found", detail: "this broker does not support session-address lookup" });
+        return;
+      }
+      // A miss rides a 200 {ok:false} body so the caller can tell "the owner
+      // has no such session" from a transport failure.
+      json(response, 200, resolveMeshSessionAddress({
+        handle,
+        host,
+        ...(typeof input?.harness === "string" && input.harness.trim() ? { harness: input.harness.trim() } : {}),
+      }));
     } catch (error) {
       badRequest(response, error);
     }

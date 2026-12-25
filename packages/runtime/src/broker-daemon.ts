@@ -472,6 +472,7 @@ import {
   type LocalSessionWakeResult,
   type MeshProjectSessionStartInput,
 } from "./broker-session-wake.js";
+import { forwardSessionAddressLookup, resolveSessionAddressForPeer } from "./broker-session-address-forward.js";
 import { BrokerMeshDiscoveryService } from "./broker-mesh-discovery-service.js";
 import { BrokerMeshHttpService } from "./broker-mesh-http-service.js";
 import { fetchPeerAgents } from "./mesh-forwarding.js";
@@ -1592,6 +1593,22 @@ const deliveryRouter = new BrokerDeliveryRouter({
         ? `${wake.detail} (this node and ${peerWake.peersTried} mesh peer(s) checked their harness stores)`
         : wake.detail,
     };
+  },
+  forwardSessionAddressLookup: (input) => {
+    const trustedNodeIds = new Set(
+      trustedPeerStore?.listTrustedPeers().flatMap((peer) => peer.nodeId ? [peer.nodeId] : []) ?? [],
+    );
+    return forwardSessionAddressLookup({
+      localNodeId: nodeId,
+      meshId,
+      nodes: () => runtime.peek().nodes,
+      isTrustedPeer: (node) => trustedNodeIds.has(node.id),
+      isReachable: isReachableMeshNode,
+      hasAgent: (agentId) => Boolean(runtime.peek().agents[agentId]),
+      peerFetch: daemonMeshPeerFetch,
+      registry: { upsertActor: upsertActorDurably, upsertEndpoint: persistEndpoint },
+      log: (message) => console.log(message),
+    }, input);
   },
   resolveRemoteRouteAlias: async (target, caller) => {
     const selector = target.scope?.nodeId?.trim();
@@ -7887,6 +7904,8 @@ const routeRequest = createBrokerHttpRouter({
   managedSessionHttpService,
   meshDiscoveryService,
   meshHttpService,
+  resolveMeshSessionAddress: (input) =>
+    resolveSessionAddressForPeer(runtime.peek(), nodeId, input, { isStale: isInactiveLocalAgent }),
   wakeMeshHarnessSession: async (input) => recordMeshSessionPeer(await wakeLocalSessionForBroker({
     nativeSessionId: input.nativeSessionId,
     // Peer-supplied harness rides in as a plain string; only a known kind narrows.

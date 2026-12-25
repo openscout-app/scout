@@ -422,13 +422,40 @@ exact session, but alias targets do not accept the `@<host>` form yet. Role or
 harness addresses on a host and explicit group fan-out are not part of the
 address grammar and must never be inferred from it.
 
+### Cross-Host Lookup
+
+A peer usually has not projected its sessions to this broker. When
+`sess.<token>@<host>` names a known, trusted mesh peer and no local projection
+matches, the broker asks that host's broker for the one session over
+`POST /v1/mesh/sessions/resolve` (control tier, signed like
+`/v1/mesh/aliases/resolve`, 5 second bound).
+
+- The owner answers from its own registry by handle. It does not wake, start,
+  fork, or substitute a session, and it does not ask another peer.
+- On a hit, the asking broker adopts that single endpoint row, the same row
+  mesh agent sync would deliver, and delivery rides normal peer forwarding. No
+  session list crosses hosts.
+- Every other outcome is a refusal. An explicit address never starts a fresh
+  session or routes to a different one.
+
+| `sessionWakeReason` | Meaning |
+| --- | --- |
+| `session_not_found_on_owner` | The host answered and has no session with that handle. |
+| `session_host_offline` | The host is a known peer with no reachable broker. Nothing was sent. |
+| `session_host_unreachable` | The lookup was sent and failed, timed out, or was refused. |
+| `session_host_not_projected` | Forwarding could not be attempted: the host is not a trusted peer on this mesh, or it runs a Scout version without the lookup route. |
+| `session_host_unknown` | No mesh node is known by that host label. |
+| `session_not_on_host` | The session is known on a different host. |
+
+Rarer refusals are `session_ambiguous_on_owner`, `session_host_mismatch`,
+`session_owner_response_invalid`, `session_owner_agent_not_visible`, and
+`session_forward_unroutable`. A thread fork key on a remote address returns
+`session_fork_unavailable`, since peers cannot make keyed forks yet.
+
 ### Current Limits
 
-- Cross-host resolution works only for sessions the peer has projected to this
-  broker. Most sessions are not projected today, so a remote address usually
-  returns `session_host_not_projected`. The next step is to forward
-  unprojected resolution to the host's authority broker. The route-alias
-  forwarder (`/v1/mesh/aliases/resolve`) is the model to follow.
+- The lookup reads the owner's registry. A session that exists only in the
+  owner's harness store, with no endpoint there, is `session_not_found_on_owner`.
 - Offline retry and delivery policy are unchanged.
 
 ## Route Alias Lifetime
