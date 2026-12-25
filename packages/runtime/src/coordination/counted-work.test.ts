@@ -20,6 +20,7 @@ import { MIRROR_COORDINATION_SQL, SpinePeerMirror } from "../spine/peer-mirror.j
 import type { SpineCommand } from "../spine/types.js";
 import { applyWorkMigrationPreflight, executeWorkCommit } from "../spine/work-commit.js";
 import { countWork, heaviest, planRefusals, type Work } from "../test-helpers/counted-work.js";
+import { ChatSummaries } from "./chat-summary.js";
 import { CoordinationReads } from "./http.js";
 
 const SMALL = 40, LARGE = 400, LIMIT = 20;
@@ -194,6 +195,68 @@ describe.each(["aux", "spine"] as const)("coordination reads with work in %s", (
       });
       expect(planRefusals(sample, allowed)).toEqual([]);
       sample.ms = median(() => { ctx.touch(); ctx.get(path); });
+      return sample;
+    }, { statements });
+  }, 120_000);
+});
+
+describe("chat summaries", () => {
+  const DAY = 24 * 3_600_000, NOW = 1_800_000_000_000;
+  /**
+   * `n` chats that moved today and `n` that did not. Each has a history of
+   * `n` messages from before the window, and a member and an endpoint for
+   * every reader and agent. Asks and flights are there to be left alone.
+   */
+  function open(n: number, moved = n) {
+    const dir = mkdtempSync(join(tmpdir(), "counted-summary-"));
+    const store = new SQLiteControlPlaneStore(join(dir, "aux.sqlite"), { auxOnly: true });
+    const kernel = openSpineKernel({ dbPath: join(dir, "spine.sqlite"), nodeId: "local" });
+    cleanups.push(() => { kernel.close(); store.close(); rmSync(dir, { recursive: true, force: true }); });
+    const commands: SpineCommand[] = [];
+    const put = (op: string, record: Record<string, unknown>) => commands.push({ op, idem: "seed-" + commands.length, record } as unknown as SpineCommand);
+    const message = (id: string, conversationId: string, createdAt: number) => ({ id, conversationId, actorId: conversationId.replace("c", "a"),
+      originNodeId: "local", class: "agent", body: "Text " + id, visibility: "private", policy: "durable", createdAt });
+    for (let i = 0; i < 2 * n; i++) {
+      put("actor.put", { id: "a" + i, kind: "agent", displayName: "Agent " + i });
+      put("endpoint.put", { id: "e" + i, actorId: "a" + i, nodeId: "local", transport: "codex_app_server", state: "idle", cwd: "/repo" });
+      put("conversation.put", { id: "c" + i, title: "Chat " + i, kind: i % 2 ? "direct" : "channel", visibility: "private", shareMode: "local",
+        authorityNodeId: "local", participantIds: ["operator", "a" + i] });
+      put("member.put", { conversationId: "c" + i, actorId: "operator", readSeq: 0, lastReadAt: 1 });
+      put("invocation.create", { id: "i" + i, requesterId: "operator", requesterNodeId: "local", targetActorId: "a" + i, action: "consult",
+        task: "Ask", conversationId: "c" + i, createdAt: NOW - 1 });
+      for (let k = 0; k < n / 20; k++) put("message.post", message(`old${i}-${k}`, "c" + i, NOW - 2 * DAY + k));
+      if (i < moved) put("message.post", message("new" + i, "c" + i, NOW - 1_000 - i));
+    }
+    for (let i = 0; i < commands.length; i += 500) kernel.writer.commitBatch(commands.slice(i, i + 500));
+    const summaries = new ChatSummaries(kernel.reader);
+    let serial = 0;
+    return {
+      read: (kind?: "direct") => summaries.page({ now: NOW, limit: LIMIT, kind, readers: ["operator", "me"] }),
+      touch: () => kernel.writer.commit({ op: "message.post", idem: "touch" + ++serial, record: message("touch" + serial, "c1", NOW + serial) } as SpineCommand),
+    };
+  }
+
+  test.each([
+    ["chat summaries, all moved", undefined, undefined, 10], ["chat summaries, one kind", undefined, "direct", 10],
+    ["chat summaries, mostly quiet", 5, undefined, 14],
+  ] as const)("%s cost the same at 40 and at 400", (name, moved, kind, statements) => {
+    compare(name, (n) => {
+      const ctx = open(n, moved);
+      ctx.read();
+      ctx.touch();
+      const sample = sampled(() => {
+        const page = ctx.read(kind);
+        expect(page.items).toHaveLength(LIMIT);
+        expect(page.items[0]).toMatchObject({ id: "c1", messageCount: 2, unreadCount: 2, last: { preview: "Text touch1" } });
+        expect(page.items.every(item => !kind || item.kind === kind)).toBe(true);
+        expect(page.actors).toHaveLength(LIMIT);
+        expect(page.endpoints).toHaveLength(page.items.filter(item => item.kind === "direct").length);
+      });
+      // Only the records the page names, and none of the asks, flights or older messages.
+      expect(sample.runs.filter(run => /\b(invocation|flight|delivery)\b/.test(run.sql))).toEqual([]);
+      expect(sample.rows).toBeLessThanOrEqual(9 * LIMIT);
+      expect(planRefusals(sample, allowed)).toEqual([]);
+      sample.ms = median(() => { ctx.touch(); ctx.read(kind); });
       return sample;
     }, { statements });
   }, 120_000);
