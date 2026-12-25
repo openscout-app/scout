@@ -1,17 +1,18 @@
 import { EPOCH_MILLISECONDS_FLOOR } from "@openscout/protocol";
 
+const EPOCH_SECONDS_FLOOR = 1_000_000_000;
+
 /**
- * A timestamp in integer epoch milliseconds, for a write. A positive value
- * below the millisecond floor is legacy epoch seconds and is converted, the
- * same way the read-side normalization (`epochMs`, `sqlTimestampMsExpression`)
- * converts it. Every other value passes through unchanged: milliseconds, zero,
- * negative sentinels, null, undefined and NaN. Store writes apply this to every
- * caller-supplied time, so no new second-resolution value reaches a table,
- * while reads still normalize the legacy rows already stored. Times the store
- * takes from its own clock are milliseconds already and are written as they are.
+ * A timestamp in integer epoch milliseconds, for a write. A Unix-epoch-shaped
+ * second value (`1e9 <= value < 1e12`, i.e. 2001-09-09 onward) is legacy epoch
+ * seconds and is converted to integer milliseconds. Synthetic small test clocks
+ * (`< 1e9`), milliseconds (`>= 1e12`), zero, negative sentinels, null,
+ * undefined, and NaN pass through unchanged. Store writes apply this to every
+ * caller-supplied time, so no new second-resolution Unix timestamp reaches a
+ * table, while reads still normalize legacy rows already stored.
  */
 export function writeTimestampMs<T>(value: T): T {
-  return typeof value === "number" && value > 0 && value < EPOCH_MILLISECONDS_FLOOR
+  return typeof value === "number" && value >= EPOCH_SECONDS_FLOOR && value < EPOCH_MILLISECONDS_FLOOR
     ? Math.trunc(value * 1000) as T
     : value;
 }
