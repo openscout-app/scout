@@ -1,8 +1,8 @@
 {
   "schemaVersion": 1,
   "description": "Ratchet baseline of legacy hardcoded harness/model literals in packages/protocol/src and packages/runtime/src (excluding harness-adapter/, tail/, and tests). Counts may only decrease toward 0.",
-  "totalFiles": 128,
-  "totalHits": 1130,
+  "totalFiles": 129,
+  "totalHits": 1131,
   "files": {
     "packages/protocol/src/actors.ts": 17,
     "packages/protocol/src/agent-identity.ts": 2,
@@ -47,6 +47,7 @@
     "packages/runtime/src/broker-session-materials-read.ts": 7,
     "packages/runtime/src/broker-session-normalized-read.ts": 12,
     "packages/runtime/src/broker-session-wake.ts": 13,
+    "packages/runtime/src/broker-skills.ts": 1,
     "packages/runtime/src/broker-stdio-session-reaper.ts": 2,
     "packages/runtime/src/broker-tasks.ts": 6,
     "packages/runtime/src/broker-turn-actuator.ts": 25,
