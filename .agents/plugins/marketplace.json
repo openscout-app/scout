@@ -1,11 +1,11 @@
 {
-  "name": "openscout",
+  "name": "openscout-source",
   "interface": {
     "displayName": "OpenScout"
   },
   "plugins": [
     {
-      "name": "openscout",
+      "name": "scout",
       "source": {
         "source": "local",
         "path": "./plugins/codex"

@@ -1,11 +1,11 @@
 {
-  "name": "openscout",
+  "name": "openscout-source",
   "owner": {
     "name": "OpenScout"
   },
   "plugins": [
     {
-      "name": "openscout",
+      "name": "scout",
       "source": "plugins/cursor",
       "description": "Connect Cursor to a local Scout broker to discover supported agents, exchange messages, and request work."
     }

@@ -1,12 +1,12 @@
 {
-  "name": "openscout",
+  "name": "scout",
   "version": "0.2.0",
-  "description": "Unified OpenScout plugin: live SEP-1865 MCP Apps for Session Radar & Mesh, Flights, Rooms & Inbox, Computer Viewport & Window Stage, Operator Decisions, Atlas/Before-After Show Previews, and the persistent Scout Control Plane.",
+  "description": "Unified Scout plugin: live SEP-1865 MCP Apps for Session Radar & Mesh, Flights, Rooms & Inbox, Computer Viewport & Window Stage, Operator Decisions, Atlas/Before-After Show Previews, and the persistent Scout Control Plane.",
   "author": {
     "name": "OpenScout",
     "url": "https://openscout.app"
   },
-  "homepage": "https://openscout.app",
+  "homepage": "https://openscout.app/cursor",
   "repository": "https://github.com/openscout-app/scout",
   "license": "Apache-2.0",
   "keywords": [
