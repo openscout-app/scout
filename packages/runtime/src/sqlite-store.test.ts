@@ -789,7 +789,8 @@ describe("SQLiteControlPlaneStore", () => {
       expect(indexNames).toContain("idx_delivery_attempts_created_at");
       expect(indexNames).toContain("idx_durable_actions_kind_due_at_updated_at");
       expect(indexNames).toContain("idx_collaboration_records_updated_at_id");
-      expect(indexNames).toContain("idx_collaboration_records_kind_state_updated_at");
+      expect(indexNames).toContain("idx_collaboration_records_kind_state_updated_at_id");
+      expect(indexNames).not.toContain("idx_collaboration_records_kind_state_updated_at");
       expect(indexNames).toContain("idx_collaboration_records_parent_kind_state_updated_at");
       expect(indexNames).toContain("idx_collaboration_records_owner_kind_state_updated_at");
       expect(indexNames).toContain("idx_collaboration_records_next_move_owner_kind_state_updated_at");

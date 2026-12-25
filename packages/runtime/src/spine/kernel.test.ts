@@ -1196,6 +1196,9 @@ describe("Spine Hard Kernel — schema, writer, reader & invariants", () => {
       kernel.reader.changes({ after: 2, limit: 50 });
       // After the change read: one retention step moves min_retained_seq past it.
       expect(kernel.writer.compactLogRetention({ cutoff: Number.MAX_SAFE_INTEGER, limit: 1 }).examined).toBe(1);
+      // One delivery retention walk: a finished delivery goes, with its tombstone.
+      kernel.writer.commit({ op: "delivery.put", idem: "p_d_done", record: { id: "d_done", targetId: "a1", transport: "structured", status: "completed", updatedAt: 100 } });
+      expect(kernel.writer.pruneTerminalDeliveries({ cutoff: 200, now: 200 }).deleted).toBeGreaterThanOrEqual(1);
 
       // Non-vacuous check: outer Proxy MUST have captured all live statements (> 100 distinct SQL strings).
       expect(capturedSql.size).toBeGreaterThanOrEqual(100);

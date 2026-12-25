@@ -8,8 +8,11 @@ import { openRuntimeSqliteDatabase } from "../sqlite-adapter.js";
 import { createSpineDaemonBridge, type SpineDaemonBridge } from "./daemon-bridge.js";
 import {
   auditExplainPlan,
+  decodeSpineReceiptResult,
+  encodeSpineReceiptResult,
   openSpineKernel,
   SPINE_PRUNE_RECEIPTS_SQL,
+  SPINE_RECEIPT_PATCH_KEY,
   SPINE_RECEIPT_PRUNE_MAX_BATCH,
   SPINE_RECEIPT_RETENTION_DEFAULT_MS,
   SPINE_SHADOW_WATERMARK_OP,
@@ -113,6 +116,9 @@ describe("request_receipt retention", () => {
     for (let i = 0; i < 100; i++) {
       writer.commit({ ...conversationPut("same", "x".repeat(32_000)), idem: String(i) });
     }
+    // Receipts now keep only a patch; give these whole 32 KB results so
+    // pruning frees enough pages to reclaim.
+    db.query("UPDATE request_receipt SET result_json = ?1").run(JSON.stringify({ title: "x".repeat(32_000) }));
     db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
     const before = statSync(writer.dbPath).size;
     expect(writer.pruneExpiredReceipts({ now: Date.now() + 2 * DAY_MS }).deleted).toBe(100);
@@ -484,5 +490,80 @@ describe("daemon bridge receipt pruning", () => {
     }
     expect(bridge.status().receiptPrune.runs).toBeGreaterThanOrEqual(1);
     expect(receiptCount(bridge.kernel)).toBe(0);
+  });
+});
+
+describe("request_receipt result patches", () => {
+  const metadata = { notes: "x".repeat(4_000), terminalReport: { status: "pending" } };
+  const flightPut = (idem: string, state = "running"): SpineCommand => ({
+    op: "flight.put", idem,
+    record: { id: "flt_patch", invocationId: "inv_patch", requesterId: "actor", targetActorId: "agent", state, updatedAt: 100, metadata },
+  } as SpineCommand);
+  const resultJson = (writer: SpineKernel["writer"], idem: string) => writer.db
+    .query<{ result_json: string | null }, [string]>("SELECT result_json FROM request_receipt WHERE request_id = ?1")
+    .get(idem)!.result_json;
+
+  test("a flight receipt stores only the generation the writer assigned, and replays the original", () => {
+    const { writer } = createKernel();
+    const first = writer.commit(flightPut("flt_first"));
+    expect(first.record).toMatchObject({ generation: 1, metadata });
+    expect(resultJson(writer, "flt_first")).toBe(`{"${SPINE_RECEIPT_PATCH_KEY}":{"generation":1}}`);
+
+    // A later update does not change what the first key replays.
+    writer.commit(flightPut("flt_second", "completed"));
+    expect(writer.commit(flightPut("flt_first"))).toEqual({ ...first, replayed: true });
+    expect(() => writer.commit({ ...flightPut("flt_first"), record: { ...(flightPut("x") as { record: object }).record, state: "failed" } } as SpineCommand))
+      .toThrow(expect.objectContaining({ code: "idempotency_conflict" }));
+  });
+
+  test("a message receipt leaves the body out, and a conversation receipt keeps only the head fields", () => {
+    const { writer } = createKernel();
+    const conversation = writer.commit(conversationPut("conv_patch"));
+    expect(JSON.parse(resultJson(writer, "idem_conv_patch")!)).toEqual({
+      [SPINE_RECEIPT_PATCH_KEY]: { lastSeq: 0, lastMessageId: null, lastMessageAt: 0, messageCount: 0, previewText: null },
+    });
+    const message: SpineCommand = {
+      op: "message.post", idem: "msg_patch",
+      record: { id: "msg_patch", conversationId: "conv_patch", actorId: "actor", originNodeId: "node_1",
+        class: "agent", body: "b".repeat(5_000), visibility: "private", policy: "best_effort", createdAt: 100 },
+    };
+    const posted = writer.commit(message);
+    const stored = resultJson(writer, "msg_patch")!;
+    expect(stored.length).toBeLessThan(100);
+    expect(stored).not.toContain("bbbb");
+    expect(writer.commit(message)).toEqual({ ...posted, replayed: true });
+    expect(writer.commit(conversationPut("conv_patch"))).toEqual({ ...conversation, replayed: true });
+  });
+
+  test("receipt storage stays small per row under steady flight churn", () => {
+    const { writer } = createKernel();
+    for (let n = 0; n < 200; n += 1) writer.commit(flightPut(`churn_${n}`, n % 2 ? "running" : "waiting"));
+    const { rows, bytes } = writer.db
+      .query<{ rows: number; bytes: number }, []>("SELECT COUNT(*) AS rows, SUM(length(result_json)) AS bytes FROM request_receipt")
+      .get()!;
+    expect(rows).toBe(200);
+    // Whole snapshots would be over 4 KB a row.
+    expect(bytes / rows).toBeLessThan(40);
+  });
+
+  test("a whole-record receipt written before patches still replays", () => {
+    const { writer } = createKernel();
+    const first = writer.commit(flightPut("flt_legacy"));
+    writer.db.query("UPDATE request_receipt SET result_json = ?1 WHERE request_id = 'flt_legacy'").run(JSON.stringify(first.record));
+    expect(writer.commit(flightPut("flt_legacy"))).toEqual({ ...first, replayed: true });
+  });
+
+  test("the writer's own record, an equal copy, a dropped field and a record-less command each encode safely", () => {
+    const cmd = flightPut("enc") as Extract<SpineCommand, { op: "flight.put" }>;
+    expect(encodeSpineReceiptResult(cmd, cmd.record)).toBeNull();
+    expect(encodeSpineReceiptResult(cmd, JSON.parse(JSON.stringify(cmd.record)))).toBeNull();
+    expect(encodeSpineReceiptResult(cmd, null)).toBeNull();
+    const { metadata: _dropped, ...withoutMetadata } = cmd.record;
+    const whole = encodeSpineReceiptResult(cmd, withoutMetadata);
+    expect(JSON.parse(whole!)).toEqual(withoutMetadata);
+    expect(decodeSpineReceiptResult(cmd, whole)).toEqual(withoutMetadata);
+    const claim = { op: "delivery.claim", idem: "c", id: "d", leaseOwner: "w", leaseExpiresAt: 5 } as SpineCommand;
+    const claimed = { id: "d", targetId: "t", transport: "local_socket", status: "leased" };
+    expect(decodeSpineReceiptResult(claim, encodeSpineReceiptResult(claim, claimed))).toEqual(claimed);
   });
 });
