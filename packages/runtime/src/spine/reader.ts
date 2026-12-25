@@ -164,6 +164,63 @@ function rejectCombo(collection: SpineCollection, keys: readonly string[]): neve
 
 const parseDataJson = (row: Record<string, unknown>): SpineRecordObject => JSON.parse(row.data_json as string) as SpineRecordObject;
 
+export type SpineRecoveryQueue = "terminalReport" | "resultReply" | "promotion" | "peer" | "agent";
+export type SpineRecoveryKey = { updatedAt: number; id: string };
+export type SpineRecoveryRow = SpineRecoveryKey & { record: SpineRecordObject };
+export type SpineRecoveryPageOptions = {
+  order: "asc" | "desc";
+  limit: number;
+  after?: SpineRecoveryKey;
+  through?: SpineRecoveryKey;
+};
+export const SPINE_RECOVERY_PAGE_MAX = 1000;
+
+// Internal recovery queues use partial indexes. Keep predicates identical to
+// schema.ts: INDEXED BY below names each index, and SQLite refuses the query
+// if the predicate no longer implies the index's WHERE clause.
+const SPINE_RECOVERY_INDEXES: Record<SpineRecoveryQueue, string> = {
+  terminalReport: "idx_flight_recover_terminalReport",
+  resultReply: "idx_flight_recover_resultReply",
+  promotion: "idx_flight_recover_promotion",
+  agent: "idx_delivery_agent",
+  peer: "idx_delivery_peer",
+};
+const SPINE_RECOVERY_PREDICATES: Record<SpineRecoveryQueue, string> = {
+  terminalReport: "json_extract(data_json, '$.metadata.terminalReport.status') = 'pending'",
+  resultReply: "json_extract(data_json, '$.metadata.resultReply.status') = 'pending'",
+  promotion: "(json_extract(data_json, '$.metadata.workPromotion.status') = 'pending' OR json_extract(data_json, '$.metadata.workPromotionPending') = 1)",
+  agent: "json_extract(data_json, '$.targetKind') = 'agent'",
+  peer: "transport = 'peer_broker'",
+};
+
+/** The SQL and parameters for one recovery page. */
+export function spineRecoveryPageQuery(
+  queue: SpineRecoveryQueue,
+  state: string,
+  options: SpineRecoveryPageOptions,
+): { sql: string; params: Array<string | number> } {
+  const table = queue === "peer" || queue === "agent" ? "delivery" : "flight";
+  const column = table === "delivery" ? "status" : "state";
+  const asc = options.order === "asc";
+  const where = [`${column} = ?1`, SPINE_RECOVERY_PREDICATES[queue]];
+  const params: Array<string | number> = [state];
+  if (options.after) {
+    params.push(options.after.updatedAt, options.after.id);
+    where.push(`(updated_at, id) ${asc ? ">" : "<"} (?${params.length - 1}, ?${params.length})`);
+  }
+  if (options.through) {
+    params.push(options.through.updatedAt, options.through.id);
+    where.push(`(updated_at, id) ${asc ? "<=" : ">="} (?${params.length - 1}, ?${params.length})`);
+  }
+  params.push(Math.max(1, Math.min(SPINE_RECOVERY_PAGE_MAX, Math.floor(options.limit))));
+  const direction = asc ? "ASC" : "DESC";
+  return {
+    sql: `SELECT id, updated_at, data_json FROM ${table} INDEXED BY ${SPINE_RECOVERY_INDEXES[queue]} WHERE ${where.join(" AND ")}
+    ORDER BY updated_at ${direction}, id ${direction} LIMIT ?${params.length}`,
+    params,
+  };
+}
+
 function hydrateWorkRow(row: Record<string, unknown>): SpineRecordObject {
   return { ...parseDataJson(row), rev: row.rev as number };
 }
@@ -882,20 +939,16 @@ export class SpineReaderPool {
     return out;
   }
 
-  // Internal recovery queues use partial indexes. Keep predicates identical to schema.ts.
-  recoveryRows(queue: "terminalReport" | "resultReply" | "promotion" | "peer" | "agent", state: string): SpineRecordObject[] {
-    const predicates = {
-      terminalReport: "json_extract(data_json, '$.metadata.terminalReport.status') = 'pending'",
-      resultReply: "json_extract(data_json, '$.metadata.resultReply.status') = 'pending'",
-      promotion: "(json_extract(data_json, '$.metadata.workPromotion.status') = 'pending' OR json_extract(data_json, '$.metadata.workPromotionPending') = 1)",
-      agent: "json_extract(data_json, '$.targetKind') = 'agent'",
-      peer: "transport = 'peer_broker'",
-    };
-    const table = queue === "peer" || queue === "agent" ? "delivery" : "flight";
-    const column = table === "delivery" ? "status" : "state";
-    return this.withReadTx(db => db.query<Record<string, unknown>>(
-      `SELECT data_json FROM ${table} WHERE ${column} = ? AND ${predicates[queue]} ORDER BY updated_at DESC, id DESC`,
-    ).all(state).map(parseDataJson));
+  /**
+   * One keyset page of an internal recovery queue, in (updated_at, id) order,
+   * through the queue's partial index. `after` is exclusive and `through` is an
+   * inclusive bound in the page's direction, so callers walk a queue of any
+   * length LIMIT rows at a time instead of parsing all of it on every tick.
+   */
+  recoveryPage(queue: SpineRecoveryQueue, state: string, options: SpineRecoveryPageOptions): SpineRecoveryRow[] {
+    const { sql, params } = spineRecoveryPageQuery(queue, state, options);
+    return this.withReadTx(db => db.query<{ id: string; updated_at: number; data_json: string }>(sql).all(...params)
+      .map(row => ({ id: row.id, updatedAt: row.updated_at, record: parseDataJson(row) })));
   }
 
   changes(options: SpineChangesOptions): SpineChangesResult {

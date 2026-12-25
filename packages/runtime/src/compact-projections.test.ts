@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { createInMemoryControlRuntime } from "./broker.js";
-import { PRUNE_THREAD_EVENTS_SQL, SQLiteControlPlaneStore } from "./sqlite-store.js";
+import { PRUNE_THREAD_EVENTS_RESUME_SQL, PRUNE_THREAD_EVENTS_SCAN_SQL, SQLiteControlPlaneStore } from "./sqlite-store.js";
 
 const tempDirs: string[] = [];
 
@@ -123,10 +123,16 @@ describe("PR 2 compact projections and metadata un-nesting", () => {
       // Pruning with cutoff > all timestamps deletes older thread_events but preserves MAX(seq) = 3!
       const seqBefore = store.latestThreadSeq("conv-1");
       expect(seqBefore).toBe(3);
-      const plan = store.writerDb.query<{ detail: string }>("EXPLAIN QUERY PLAN " + PRUNE_THREAD_EVENTS_SQL)
-        .all(10_000, 500).map(row => row.detail).join(" ");
-      expect(plan).toContain("idx_thread_events_ts");
-      expect(plan).not.toContain("SCAN");
+      for (const [sql, params] of [
+        [PRUNE_THREAD_EVENTS_SCAN_SQL, [10_000, 500]],
+        [PRUNE_THREAD_EVENTS_RESUME_SQL, [10_000, 500, 0, "", 0]],
+      ] as const) {
+        const plan = store.writerDb.query<{ detail: string }>("EXPLAIN QUERY PLAN " + sql)
+          .all(...params).map(row => row.detail).join(" | ");
+        expect(plan).toContain("SEARCH t USING COVERING INDEX idx_thread_retention");
+        expect(plan).not.toContain("SCAN");
+        expect(plan).not.toContain("TEMP B-TREE");
+      }
       const prunedThread = store.pruneThreadEvents({ cutoff: 10_000 });
       expect(prunedThread).toBe(2);
       expect(store.latestThreadSeq("conv-1")).toBe(3);

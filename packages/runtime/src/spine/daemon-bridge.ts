@@ -44,6 +44,8 @@ export type SpineReceiptPruneStats = {
   retentionMs: number;
   batchSize: number;
   maxBatchesPerRun: number;
+  /** Wall time one run may spend deleting before it stops and leaves the rest for the next run. */
+  runBudgetMs: number;
   runs: number;
   deletedTotal: number;
   lastRunAt: number | null;
@@ -77,6 +79,8 @@ export type SpineDaemonBridgeOptions = {
   receiptPruneBatchSize?: number;
   /** Transactions per prune run; the event loop is yielded between them. */
   receiptPruneMaxBatchesPerRun?: number;
+  /** Wall time per prune run; the run stops after the batch that crosses it. */
+  receiptPruneRunBudgetMs?: number;
   startupGate?: SpineStartupGateLike;
   env?: Record<string, string | undefined>;
   log?: (message: string) => void;
@@ -101,7 +105,10 @@ export type SpineDaemonBridge = BrokerCommittedEntryPublisher & {
 const DEFAULT_ENDPOINT_GC_INTERVAL_MS = 60_000;
 const DEFAULT_RECEIPT_PRUNE_INTERVAL_MS = 10 * 60_000;
 const DEFAULT_RECEIPT_PRUNE_STARTUP_DELAY_MS = 30_000;
-const DEFAULT_RECEIPT_PRUNE_MAX_BATCHES_PER_RUN = 50;
+// 250 batches of 200 keep the old 50 x 1,000 throughput per run; the time
+// budget ends a run early when the store is slow, so the writer is never held long.
+const DEFAULT_RECEIPT_PRUNE_MAX_BATCHES_PER_RUN = 250;
+const DEFAULT_RECEIPT_PRUNE_RUN_BUDGET_MS = 250;
 
 function resolveNonNegativeMs(
   explicit: number | undefined,
@@ -314,6 +321,7 @@ export async function createSpineDaemonBridge(
         SPINE_RECEIPT_PRUNE_MAX_BATCH,
       )),
       maxBatchesPerRun: Math.max(1, Math.floor(options.receiptPruneMaxBatchesPerRun ?? DEFAULT_RECEIPT_PRUNE_MAX_BATCHES_PER_RUN)),
+      runBudgetMs: Math.max(0, options.receiptPruneRunBudgetMs ?? DEFAULT_RECEIPT_PRUNE_RUN_BUDGET_MS),
       runs: 0,
       deletedTotal: 0,
       lastRunAt: null,
@@ -326,6 +334,7 @@ export async function createSpineDaemonBridge(
       let deleted = 0;
       let batches = 0;
       let hasMore = false;
+      const startedAt = performance.now();
       try {
         while (!closed && batches < receiptPruneStats.maxBatchesPerRun) {
           const result = kernel.writer.pruneExpiredReceipts({
@@ -337,6 +346,7 @@ export async function createSpineDaemonBridge(
           deleted += result.deleted;
           hasMore = result.hasMore;
           if (!result.hasMore) break;
+          if (performance.now() - startedAt >= receiptPruneStats.runBudgetMs) break;
           // One short transaction per batch; let queued commits and reads run between them.
           await yieldToEventLoop();
         }

@@ -94,6 +94,7 @@ import {
 import { openControlPlaneDrizzle } from "./drizzle-client.js";
 import {
   openControlPlaneSqliteDatabase,
+  optimizeSqliteStatistics,
   type ControlPlaneSqliteBinding,
   type ControlPlaneSqliteDatabase,
   type ControlPlaneSqliteTransactionalDatabase,
@@ -1593,19 +1594,28 @@ export function buildCollaborationRecord(row: CollaborationRecordRow): Collabora
 
 class ControlEventSerializationError extends Error {}
 
-export const PRUNE_THREAD_EVENTS_SQL = `DELETE FROM thread_events
-       WHERE id IN (
-         SELECT t.id
-         FROM thread_events t INDEXED BY idx_thread_events_ts
-         WHERE t.ts < ?1
-           AND t.seq < (
-             SELECT MAX(t2.seq)
-             FROM thread_events t2
-             WHERE t2.conversation_id = t.conversation_id
-           )
-         ORDER BY t.ts ASC
-         LIMIT ?2
-       )`;
+/**
+ * One retention step walks the covering idx_thread_retention (ts,
+ * conversation_id, seq, id) in index order from a resume cursor, so the
+ * newest row of each conversation, which is always kept, is read once a cycle
+ * instead of on every step. `deletable` is false for that kept row.
+ */
+const PRUNE_THREAD_EVENTS_SCAN = `SELECT t.ts, t.conversation_id, t.seq, t.id,
+         t.seq < (SELECT MAX(t2.seq) FROM thread_events t2 WHERE t2.conversation_id = t.conversation_id) AS deletable
+       FROM thread_events t INDEXED BY idx_thread_retention
+       WHERE t.ts < ?1 %CURSOR%
+       ORDER BY t.ts ASC, t.conversation_id ASC, t.seq ASC
+       LIMIT ?2`;
+export const PRUNE_THREAD_EVENTS_SCAN_SQL = PRUNE_THREAD_EVENTS_SCAN.replace("%CURSOR%", "");
+export const PRUNE_THREAD_EVENTS_RESUME_SQL = PRUNE_THREAD_EVENTS_SCAN
+  .replace("%CURSOR%", "AND (t.ts, t.conversation_id, t.seq) > (?3, ?4, ?5)");
+type ThreadRetentionCursor = { ts: number; conversationId: string; seq: number };
+
+/** Thread snapshots read one conversation through its indexes, never whole tables. */
+export const THREAD_SNAPSHOT_MESSAGES_SQL = `SELECT * FROM messages
+  WHERE conversation_id = ?1 ORDER BY created_at ASC, rowid ASC`;
+export const THREAD_SNAPSHOT_COLLABORATION_SQL = `SELECT * FROM collaboration_records
+  WHERE conversation_id = ?1 ORDER BY updated_at ASC, id ASC`;
 
 /** Only absence is legacy. An unreadable migration state must fail closed. */
 export function workMigrationPhase(db: ControlPlaneSqliteDatabase): string | null {
@@ -1654,6 +1664,7 @@ export class SQLiteControlPlaneStore {
   private conversationsApi: ConversationsApi | null = null;
   private closed = false;
   private lastQuotaHistoryPruneAt = 0;
+  private threadRetentionCursor: ThreadRetentionCursor | null = null;
 
   private workReader?: SpineReaderPool;
 
@@ -1673,7 +1684,9 @@ export class SQLiteControlPlaneStore {
     this.db = openControlPlaneSqliteDatabase(dbPath, { create: true });
     configureControlPlaneDatabase(this.db);
     migrateControlPlaneDatabaseSchema(this.db);
-    this.db.exec(`CREATE INDEX IF NOT EXISTS idx_thread_events_ts ON thread_events(ts);
+    // PRUNE_THREAD_EVENTS_* name this index with INDEXED BY, so it must exist
+    // even when an older build's database skipped the migration.
+    this.db.exec(`CREATE INDEX IF NOT EXISTS idx_thread_retention ON thread_events(ts, conversation_id, seq, id);
       CREATE INDEX IF NOT EXISTS idx_question_event_recent ON collaboration_events(created_at DESC, id DESC)
         WHERE record_kind = 'question';
       CREATE INDEX IF NOT EXISTS idx_question_event_history ON collaboration_events(record_id, created_at DESC, id DESC)
@@ -1698,6 +1711,12 @@ export class SQLiteControlPlaneStore {
     this.persistEventsBatch = (this.db as SQLiteTransactionalDatabase).transaction((events: ControlEvent[]) => {
       for (const event of events) this.recordEventDurably(event);
     });
+    optimizeSqliteStatistics(this.db, "open");
+  }
+
+  /** Refresh planner statistics from periodic storage maintenance. */
+  optimizeStatistics(): boolean {
+    return !this.closed && optimizeSqliteStatistics(this.db, "maintenance");
   }
 
   /**
@@ -2346,6 +2365,7 @@ export class SQLiteControlPlaneStore {
       this.flushPendingEventsTimer = null;
     }
     this.readDb.close?.();
+    optimizeSqliteStatistics(this.db, "close");
     this.db.close?.();
   }
 
@@ -3167,24 +3187,31 @@ export class SQLiteControlPlaneStore {
   }
 
   // Durable replay protection (mesh-trust-cone §6): insert-before-execute.
-  // The (peer_key_id, nonce) PK is the claim; a conflict means the nonce was
-  // already seen. The expiry sweep rides the same transaction so a claimed
-  // nonce can never race its own cleanup.
+  // The (peer_key_id, nonce) PK is the claim. One statement decides it: a new
+  // nonce inserts, an expired one is reclaimed in place, and a live one is a
+  // replay (no change). Expired rows of other nonces no longer ride the claim,
+  // which kept a per-key DELETE on every authenticated request;
+  // sweepExpiredPeerNonces removes them from storage maintenance instead.
   claimPeerNonce(keyId: string, nonce: string, now: number, maxAgeMs: number): boolean {
-    const claim = (this.db as SQLiteTransactionalDatabase).transaction(
-      (): boolean => {
-        this.db.query(
-          `DELETE FROM peer_nonces
-          WHERE peer_key_id = ?1 AND seen_at < ?2`,
-        ).run(keyId, now - maxAgeMs);
-        const result = this.db.query(
-          `INSERT OR IGNORE INTO peer_nonces (peer_key_id, nonce, seen_at)
-          VALUES (?1, ?2, ?3)`,
-        ).run(keyId, nonce, now) as { changes?: number };
-        return (result.changes ?? 0) > 0;
-      },
-    );
-    return claim();
+    const result = this.db.query(
+      `INSERT INTO peer_nonces (peer_key_id, nonce, seen_at)
+      VALUES (?1, ?2, ?3)
+      ON CONFLICT (peer_key_id, nonce) DO UPDATE SET seen_at = excluded.seen_at
+      WHERE peer_nonces.seen_at < ?4`,
+    ).run(keyId, nonce, now, now - maxAgeMs) as { changes?: number };
+    return (result.changes ?? 0) > 0;
+  }
+
+  /** Delete up to `maxRows` nonces last seen before `cutoff` (idx_peer_nonces_seen_at). */
+  sweepExpiredPeerNonces(options: { cutoff: number; maxRows?: number }): number {
+    if (this.closed || !Number.isFinite(options.cutoff)) return 0;
+    const maxRows = Math.max(1, Math.min(25_000, Math.floor(options.maxRows ?? 5_000)));
+    const result = this.db.query(
+      `DELETE FROM peer_nonces WHERE rowid IN (
+        SELECT rowid FROM peer_nonces WHERE seen_at < ?1 ORDER BY seen_at LIMIT ?2
+      )`,
+    ).run(options.cutoff, maxRows) as { changes?: number };
+    return Number(result.changes ?? 0);
   }
 
   upsertActor(actor: RuntimeActorIdentity): void {
@@ -5095,6 +5122,18 @@ export class SQLiteControlPlaneStore {
         `SELECT * FROM messages WHERE id IN (${marks})`,
         [...chunk],
       );
+      for (const message of this.hydrateMessageRows(rows)) found.set(message.id, message);
+    }
+    return found;
+  }
+
+  /** Attach mentions and attachments to message rows, keeping row order. */
+  private hydrateMessageRows(messageRows: readonly MessageRow[]): MessageRecord[] {
+    const out: MessageRecord[] = [];
+    for (let start = 0; start < messageRows.length; start += 400) {
+      const rows = messageRows.slice(start, start + 400);
+      const chunk = rows.map(row => row.id);
+      const marks = chunk.map(() => "?").join(", ");
       const mentionsByMessage = new Map<string, MessageMention[]>();
       const attachmentsByMessage = new Map<string, MessageAttachment[]>();
       for (const row of queryAllDynamic<MentionRow>(
@@ -5124,14 +5163,14 @@ export class SQLiteControlPlaneStore {
         attachmentsByMessage.set(row.message_id, list);
       }
       for (const row of rows) {
-        found.set(row.id, messageRecordFromRow(
+        out.push(messageRecordFromRow(
           row,
           mentionsByMessage.get(row.id),
           attachmentsByMessage.get(row.id),
         ));
       }
     }
-    return found;
+    return out;
   }
 
   readInvocations(ids: readonly string[]): Map<string, InvocationRequest> {
@@ -6380,13 +6419,43 @@ export class SQLiteControlPlaneStore {
    * row per conversation so `latestThreadSeq` / `MAX(seq)` and read-cursor
    * frontiers never regress.
    */
+  /**
+   * Deletes up to `maxRows` aged rows, walking the retention index from where
+   * the previous call stopped. Kept rows (the newest per conversation) are
+   * passed over once per cycle instead of on every call, and one call examines
+   * at most four batches of index entries. The cursor resets when a walk
+   * reaches the cutoff, so a kept row that a newer event has since superseded
+   * is deleted on the next cycle.
+   */
   pruneThreadEvents(options: { cutoff: number; maxRows?: number }): number {
     if (!Number.isFinite(options.cutoff) || options.cutoff <= 0) return 0;
     const maxRows = Math.max(1, Math.min(25_000, Math.floor(options.maxRows ?? 5_000)));
-    const result = this.db.query(
-      PRUNE_THREAD_EVENTS_SQL,
-    ).run(options.cutoff, maxRows);
-    return Number((result as { changes?: number } | undefined)?.changes ?? 0);
+    type Row = { ts: number; conversation_id: string; seq: number; id: string; deletable: number };
+    const scan = this.db.query<Row>(PRUNE_THREAD_EVENTS_SCAN_SQL);
+    const resume = this.db.query<Row>(PRUNE_THREAD_EVENTS_RESUME_SQL);
+    const remove = this.db.query("DELETE FROM thread_events WHERE id = ?1");
+    return (this.db as SQLiteTransactionalDatabase).transaction((): number => {
+      let deleted = 0;
+      let examined = 0;
+      while (deleted < maxRows && examined < maxRows * 4) {
+        const cursor = this.threadRetentionCursor;
+        const limit = maxRows - deleted;
+        const rows = cursor
+          ? resume.all(options.cutoff, limit, cursor.ts, cursor.conversationId, cursor.seq)
+          : scan.all(options.cutoff, limit);
+        examined += rows.length;
+        for (const row of rows) {
+          if (row.deletable) deleted += Number((remove.run(row.id) as { changes?: number } | undefined)?.changes ?? 0);
+        }
+        const last = rows.at(-1);
+        if (rows.length < limit || !last) {
+          this.threadRetentionCursor = null;
+          break;
+        }
+        this.threadRetentionCursor = { ts: last.ts, conversationId: last.conversation_id, seq: last.seq };
+      }
+      return deleted;
+    })();
   }
 
   /** Prune aged `activity_items` rows beyond the rolling retention horizon. */
@@ -6533,10 +6602,12 @@ export class SQLiteControlPlaneStore {
   private listConversationThreadMessages(
     conversation: ConversationDefinition,
   ): ThreadSnapshot["messages"] {
-    const snapshot = this.loadSnapshot();
-    const messages = Object.values(snapshot.messages)
-      .filter((message) => message.conversationId === conversation.id)
-      .sort((lhs, rhs) => lhs.createdAt - rhs.createdAt);
+    // Rowid breaks created_at ties in insertion order, as the whole-table read did.
+    const messages = this.hydrateMessageRows(queryAll<MessageRow, [string]>(
+      this.readDb,
+      THREAD_SNAPSHOT_MESSAGES_SQL,
+      conversation.id,
+    ));
 
     return messages.map((message) => (
       this.threadModeForConversation(conversation) === "summary"
@@ -6548,10 +6619,11 @@ export class SQLiteControlPlaneStore {
   private listConversationThreadCollaboration(
     conversation: ConversationDefinition,
   ): ThreadSnapshot["collaboration"] {
-    const snapshot = this.loadSnapshot();
-    const records = Object.values(snapshot.collaborationRecords)
-      .filter((record) => record.conversationId === conversation.id)
-      .sort((lhs, rhs) => lhs.updatedAt - rhs.updatedAt);
+    const records = queryAll<CollaborationRecordRow, [string]>(
+      this.readDb,
+      THREAD_SNAPSHOT_COLLABORATION_SQL,
+      conversation.id,
+    ).map(buildCollaborationRecord);
 
     return records.map((record) => (
       this.threadModeForConversation(conversation) === "summary"

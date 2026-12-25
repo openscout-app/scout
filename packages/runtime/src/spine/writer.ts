@@ -3,6 +3,7 @@ import { existsSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
 import {
   openRuntimeSqliteDatabase,
+  optimizeSqliteStatistics,
   type ControlPlaneSqliteDatabase,
 } from "../sqlite-adapter.js";
 import { SpineBlobStore } from "./blobs.js";
@@ -58,7 +59,9 @@ export const SPINE_INSERT_RECEIPT_SQL =
 export const SPINE_RECEIPT_RETENTION_DEFAULT_MS = 24 * 60 * 60 * 1000;
 /** Largest number of receipts one prune transaction may delete. */
 export const SPINE_RECEIPT_PRUNE_MAX_BATCH = 5000;
-export const SPINE_RECEIPT_PRUNE_DEFAULT_BATCH = 1000;
+// One DELETE of 1,000 receipts held the writer for over a second on a live
+// store. 200 keeps each transaction short enough for queued commits to interleave.
+export const SPINE_RECEIPT_PRUNE_DEFAULT_BATCH = 200;
 /**
  * Deletes at most ?3 receipts written before ?1, oldest first. Shadow watermarks
  * (operation ?2) live in this table too but are durable replay state, so they are
@@ -739,6 +742,7 @@ export class SpineWriter {
       try { db.close?.(); } catch {}
       throw error;
     }
+    optimizeSqliteStatistics(db, "open");
     this.db = db;
     this.storeId = head.storeId;
     this.storeEpoch = head.storeEpoch;
@@ -1193,7 +1197,13 @@ export class SpineWriter {
     if (this.closed) return;
     this.closed = true;
     this.listeners.clear();
+    optimizeSqliteStatistics(this.db, "close");
     this.db.close?.();
+  }
+
+  /** Refresh planner statistics from periodic storage maintenance. */
+  optimizeStatistics(): boolean {
+    return !this.closed && optimizeSqliteStatistics(this.db, "maintenance");
   }
 
   private notifyHead(seq: number): void {

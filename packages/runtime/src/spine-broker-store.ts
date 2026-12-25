@@ -40,6 +40,7 @@ import {
 } from "./registry.js";
 import { applyAuxEntryToSqlite, isAuxBrokerEntry } from "./spine/legacy-migrator.js";
 import type { SpineKernel } from "./spine/index.js";
+import type { SpineRecoveryKey, SpineRecoveryQueue } from "./spine/reader.js";
 import {
   memberCompositeId,
   SPINE_MAX_LIMIT,
@@ -56,6 +57,7 @@ const MAX_HYDRATED_CONVERSATIONS = 2_000;
 const MAX_HYDRATED_RECENT_FLIGHTS = 200;
 const MAX_HYDRATED_RECENT_INVOCATIONS = 200;
 const COLLABORATION_HYDRATION_PAGE_SIZE = 500;
+const RECOVERY_PAGE_SIZE = 500;
 const MAX_HYDRATED_RECENT_COLLABORATION_RECORDS = 500;
 
 export type SpineBrokerDurableCounts = {
@@ -728,7 +730,7 @@ export class SpineBrokerStore {
     }
     for (const status of PENDING_DELIVERY_STATUSES) {
       const candidates = options?.agentsOnly
-        ? this.options.kernel.reader.recoveryRows("agent", status)
+        ? this.recoveryQueue("agent", status)
         : this.listCollectionPages("delivery", { status });
       for (const row of candidates) {
         const result = await visitor(spineRecordToDelivery(row));
@@ -737,46 +739,98 @@ export class SpineBrokerStore {
     }
   }
 
-  // Retain one id per queue, never the historical results. Rotate even when
-  // the first page consists entirely of leased or repeatedly failing work.
-  private readonly lastVisited = new Map<string, string>();
-  private recoveryPage<T extends { id: string }>(key: string, rows: T[], requested: number, max: number): T[] {
-    const count = Math.min(rows.length, max, Math.max(0, Math.floor(requested)));
-    if (!count) return [];
-    const last = this.lastVisited.get(key);
-    const start = last ? rows.findIndex(row => row.id === last) + 1 : 0;
-    const page = Array.from({ length: count }, (_, i) => rows[(start + i) % rows.length]!);
-    this.lastVisited.set(key, page[page.length - 1]!.id);
-    return page;
+  /** Every row of one recovery queue, newest first, read 500 at a time. */
+  private *recoveryQueue(queue: SpineRecoveryQueue, state: string): Generator<SpineRecordObject> {
+    let after: SpineRecoveryKey | undefined;
+    for (;;) {
+      const page = this.options.kernel.reader.recoveryPage(queue, state, { order: "desc", after, limit: RECOVERY_PAGE_SIZE });
+      for (const row of page) yield row.record;
+      if (page.length < RECOVERY_PAGE_SIZE) return;
+      after = page.at(-1)!;
+    }
+  }
+
+  // Retain one position per queue, never the historical results. Rotate even
+  // when the first page consists entirely of leased or repeatedly failing work.
+  private readonly recoveryCursors = new Map<string, { source: number; key: SpineRecoveryKey }>();
+
+  /**
+   * A page of up to `requested` (at most `max`) accepted rows from `sources`,
+   * taken in order, each oldest first by (updated_at, id). The page starts
+   * after the last row the previous call returned and wraps around once, so
+   * every queued row gets its turn. Rows are read in keyset pages, never the
+   * whole queue, and reading stops as soon as the page is full.
+   */
+  private rotateRecovery<T>(
+    key: string,
+    sources: ReadonlyArray<{ queue: SpineRecoveryQueue; state: string }>,
+    requested: number,
+    max: number,
+    accept: (record: SpineRecordObject, state: string) => T | undefined,
+  ): T[] {
+    const count = Math.min(max, Math.max(0, Math.floor(requested)));
+    if (!count || sources.length === 0) return [];
+    const start = this.recoveryCursors.get(key);
+    const legs: Array<{ source: number; after?: SpineRecoveryKey; through?: SpineRecoveryKey }> = [];
+    if (!start || start.source >= sources.length) {
+      sources.forEach((_, source) => legs.push({ source }));
+    } else {
+      legs.push({ source: start.source, after: start.key });
+      for (let source = start.source + 1; source < sources.length; source++) legs.push({ source });
+      for (let source = 0; source < start.source; source++) legs.push({ source });
+      legs.push({ source: start.source, through: start.key });
+    }
+    const out: T[] = [];
+    let last: { source: number; key: SpineRecoveryKey } | undefined;
+    for (const leg of legs) {
+      const { queue, state } = sources[leg.source]!;
+      let after = leg.after;
+      for (;;) {
+        const limit = Math.min(RECOVERY_PAGE_SIZE * 2, Math.max(count - out.length, 64));
+        const page = this.options.kernel.reader.recoveryPage(queue, state, { order: "asc", after, through: leg.through, limit });
+        for (const row of page) {
+          const value = accept(row.record, state);
+          if (value === undefined) continue;
+          out.push(value);
+          last = { source: leg.source, key: { updatedAt: row.updatedAt, id: row.id } };
+          if (out.length >= count) {
+            this.recoveryCursors.set(key, last);
+            return out;
+          }
+        }
+        if (page.length < limit) break;
+        after = page.at(-1)!;
+      }
+    }
+    if (last) this.recoveryCursors.set(key, last);
+    return out;
   }
 
   listPendingPeerForwardDeliveries(options?: { limit?: number }): DeliveryIntent[] {
-    const rows = ["accepted", "deferred"].flatMap(status =>
-      this.options.kernel.reader.recoveryRows("peer", status).reverse().map(spineRecordToDelivery)
-        .filter(d => d.transport === "peer_broker"));
-    return this.recoveryPage("forward", rows, options?.limit ?? 500, 5000);
+    return this.rotateRecovery("forward", [{ queue: "peer", state: "accepted" }, { queue: "peer", state: "deferred" }],
+      options?.limit ?? 500, 5000, (row) => {
+        const delivery = spineRecordToDelivery(row);
+        return delivery.transport === "peer_broker" ? delivery : undefined;
+      });
   }
 
   listPendingPeerMirrorDeliveries(options?: { limit?: number }): DeliveryIntent[] {
-    const rows: DeliveryIntent[] = [];
-    for (const status of ["peer_acked", "sent"]) {
-      for (const row of this.options.kernel.reader.recoveryRows("peer", status).reverse()) {
+    return this.rotateRecovery("mirror", [{ queue: "peer", state: "peer_acked" }, { queue: "peer", state: "sent" }],
+      options?.limit ?? 500, 5000, (row, status) => {
         const delivery = spineRecordToDelivery(row);
-        if (delivery.transport !== "peer_broker" || !delivery.invocationId) continue;
+        if (delivery.transport !== "peer_broker" || !delivery.invocationId) return undefined;
         const submission = delivery.metadata?.peerSubmission;
-        if (status === "sent" && !(isRecordObject(submission) && submission.version === 1 && submission.status === "unknown")) continue;
+        if (status === "sent" && !(isRecordObject(submission) && submission.version === 1 && submission.status === "unknown")) return undefined;
         const id = delivery.metadata?.peerFlightId;
         const flight = typeof id === "string" ? this.getFlight(id) : undefined;
         if (flight && flight.invocationId === delivery.invocationId && flight.targetAgentId === delivery.targetId
           && ["completed", "failed", "cancelled"].includes(flight.state)
           && !(status === "peer_acked" && delivery.metadata?.peerAcknowledgement)) {
           const invocation = this.getInvocation(delivery.invocationId);
-          if (!invocation || invocation.requesterId === flight.requesterId) continue;
+          if (!invocation || invocation.requesterId === flight.requesterId) return undefined;
         }
-        rows.push(delivery);
-      }
-    }
-    return this.recoveryPage("mirror", rows, options?.limit ?? 500, 5000);
+        return delivery;
+      });
   }
 
   *repliesTo(conversationId: string, requestId: string): IterableIterator<MessageRecord> {
@@ -791,45 +845,35 @@ export class SpineBrokerStore {
   }
 
   listPendingWorkPromotionFlights(limit = 256): FlightRecord[] {
-    const out: FlightRecord[] = [];
-    for (const state of ["completed", "failed", "cancelled"] as const) {
-      for (const row of this.options.kernel.reader.recoveryRows("promotion", state)) {
+    // Oldest first, cancelled before failed before completed.
+    return this.rotateRecovery("promotion", (["cancelled", "failed", "completed"] as const).map(state => ({ queue: "promotion" as const, state })),
+      limit, 256, (row) => {
         const flight = spineRecordToFlight(row);
         const promotion = isRecordObject(flight.metadata?.workPromotion)
           ? flight.metadata.workPromotion
           : undefined;
-        if (promotion?.status === "pending" || flight.metadata?.workPromotionPending === true) {
-          out.push(flight);
-        }
-      }
-    }
-    return this.recoveryPage("promotion", out.reverse(), limit, 256);
+        return promotion?.status === "pending" || flight.metadata?.workPromotionPending === true ? flight : undefined;
+      });
   }
 
-  pendingTerminalReports(): IterableIterator<FlightRecord> {
-    const out: FlightRecord[] = [];
+  /** Read lazily, a keyset page at a time, as the caller advances. */
+  *pendingTerminalReports(): IterableIterator<FlightRecord> {
     for (const state of ["completed", "failed", "cancelled"] as const) {
-      for (const row of this.options.kernel.reader.recoveryRows("terminalReport", state)) {
+      for (const row of this.recoveryQueue("terminalReport", state)) {
         const flight = spineRecordToFlight(row);
         const intent = pendingTerminalReport(flight);
-        if (intent && matchesPendingTerminalReport(flight, intent)) {
-          out.push(flight);
-        }
+        if (intent && matchesPendingTerminalReport(flight, intent)) yield flight;
       }
     }
-    return out.values();
   }
 
-  pendingInvocationResultFlights(): IterableIterator<FlightRecord> {
-    const out: FlightRecord[] = [];
-    for (const row of this.options.kernel.reader.recoveryRows("resultReply", "completed")) {
+  /** Read lazily, a keyset page at a time, as the caller advances. */
+  *pendingInvocationResultFlights(): IterableIterator<FlightRecord> {
+    for (const row of this.recoveryQueue("resultReply", "completed")) {
       const flight = spineRecordToFlight(row);
       const intent = pendingInvocationResultReply(flight);
-      if (intent && matchesPendingInvocationResultReply(flight, intent)) {
-        out.push(flight);
-      }
+      if (intent && matchesPendingInvocationResultReply(flight, intent)) yield flight;
     }
-    return out.values();
   }
 
   async pendingTaskFollowups(invocationId: string): Promise<MessageRecord[]> {
