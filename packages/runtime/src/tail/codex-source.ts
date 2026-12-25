@@ -4,7 +4,7 @@ import { basename, dirname, join, resolve } from "node:path";
 
 import { isCodexGuardianReview } from "@openscout/agent-sessions/adapters/codex/topology";
 import { classifyCodexPrompt } from "@openscout/agent-sessions/adapters/codex/prompt-markup";
-import { codexTaskCompleteError, compactClassifiedPrompt, type ClassifiedPrompt } from "@openscout/agent-sessions";
+import { CodexRealtime, decodeRealtimeItem, codexTaskCompleteError, compactClassifiedPrompt, type ClassifiedPrompt } from "@openscout/agent-sessions";
 
 import { CODEX_BACKGROUND_HOMES, resolveOpenScoutSupportPaths } from "../support-paths.js";
 import {
@@ -468,6 +468,9 @@ function stableIdPart(value: string): string {
 }
 
 function codexEventIdSuffix(entryType: string, payloadType: string, payload: Record<string, unknown>, lineOffset: number): string {
+  if (entryType === "realtime_item" && typeof payload.id === "string" && payload.id.trim()) {
+    return "realtime:" + stableIdPart(payload.id);
+  }
   if (entryType === "response_item") {
     const payloadId = typeof payload.id === "string" ? stableIdPart(payload.id) : "";
     if (payloadId) return `response:${payloadType || "item"}:${payloadId}`;
@@ -481,8 +484,8 @@ function codexEventIdSuffix(entryType: string, payloadType: string, payload: Rec
   return `line:${lineOffset}`;
 }
 
-function textFromContent(content: unknown): string {
-  if (typeof content === "string") return clip(content);
+function messageText(content: unknown): string {
+  if (typeof content === "string") return content;
   if (!Array.isArray(content)) return "";
   const parts: string[] = [];
   for (const entry of content) {
@@ -496,7 +499,11 @@ function textFromContent(content: unknown): string {
     else if (typeof record.summary === "string") parts.push(record.summary);
     else if (typeof record.input_text === "string") parts.push(record.input_text);
   }
-  return clip(parts.join("\n\n"));
+  return parts.join("\n\n");
+}
+
+function textFromContent(content: unknown): string {
+  return clip(messageText(content));
 }
 
 function reasoningText(payload: Record<string, unknown>): string {
@@ -631,6 +638,54 @@ function summarizeCodex(entryType: string, payloadType: string, payload: Record<
   return clip(`[${entryType || "codex"}]`);
 }
 
+// Apply the same item relationships as history before flattening and
+// clipping summaries. Keep metadata and mirrors available in the raw tail.
+function voiceSummary(
+  type: string, payload: Record<string, unknown>, kind: TailEventKind, ctx: TailContext,
+): Pick<TailEvent, "kind" | "summary"> | undefined {
+  const state = ctx.state ?? {};
+  if (type === "event_msg" && payload.type === "task_started") state.voiceTurn = payload.turn_id;
+  const turn = payload.turn_id ?? state.voiceTurn;
+  const turnId = typeof turn === "string" ? turn : undefined;
+  if (type === "event_msg" && payload.type === "task_complete") {
+    delete state.voiceTurn;
+    delete state.codexVoice;
+    return;
+  }
+  if (type !== "realtime_item" && kind !== "user" && kind !== "assistant") return;
+  const context = (state.codexVoice ??= {
+    reader: new CodexRealtime(), promoted: new Set<string>(),
+  }) as { reader: CodexRealtime; promoted: Set<string>; since?: number };
+  const { reader } = context;
+  if (type === "realtime_item") {
+    const item = decodeRealtimeItem(payload);
+    if (!item) return;
+    const speech = reader.observe(item, turnId);
+    if (item.kind === "start") context.promoted.clear();
+    if (speech || item.kind === "promotion" || item.kind === "input") context.since ??= ctx.lineOffset;
+    return speech ? { kind: speech.role, summary: clip(speech.text) }
+      : { kind: "system", summary: "session voice " + item.kind };
+  }
+  const item = completedItem(payload);
+  const id = typeof item.id === "string" ? item.id : undefined;
+  const text = messageText(item.content ?? item.text).trim();
+  if (kind === "user") {
+    const words = reader.user(text, id, turnId);
+    if (words === undefined) return;
+    if (context.since !== undefined) ctx.usesLine?.(context.since);
+    context.since ??= ctx.lineOffset;
+    return words ? { kind, summary: clip(words) } : { kind: "system", summary: "user_message" };
+  }
+  const projected = reader.assistant(text, id, turnId);
+  if (!projected) return;
+  if (context.since !== undefined) ctx.usesLine?.(context.since);
+  if (projected.kind === "inline" && id) {
+    if (context.promoted.has(id)) return { kind: "system", summary: "agent_message" };
+    context.promoted.add(id);
+  }
+  return { kind: projected.kind === "activity" ? "system" : "assistant", summary: clip(projected.text) };
+}
+
 function parseCodexLine(line: string, ctx: TailContext): TailEvent | null {
   const record = parseJsonRecord(line.trim());
   if (!record) return null;
@@ -642,8 +697,10 @@ function parseCodexLine(line: string, ctx: TailContext): TailEvent | null {
     : ctx.transcript.sessionId
       ?? basename(ctx.transcriptPath).replace(/\.jsonl$/, "");
   const cwd = ctx.transcript.cwd ?? ctx.process.cwd ?? "";
-  const summary = summarizeCodex(entryType, payloadType, payload, ctx);
-  const kind = codexKind(entryType, payloadType, payload);
+  const originalKind = codexKind(entryType, payloadType, payload);
+  const voice = voiceSummary(entryType, payload, originalKind, ctx);
+  const kind = voice?.kind ?? originalKind;
+  const summary = voice?.summary ?? summarizeCodex(entryType, payloadType, payload, ctx);
   const prompt = kind === "user" && entryType === "response_item" ? classifyUserMessage(payload.content) : undefined;
   const idSuffix = codexEventIdSuffix(entryType, payloadType, payload, ctx.lineOffset);
 
