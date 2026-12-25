@@ -98,6 +98,10 @@ export const REGISTERED_RUNTIME_SQLITE_STORES = Object.freeze({
   "sandbox-leases.sqlite": { tier: "ephemeral", owner: "sandboxLeases" },
   "session-attribution.sqlite": { tier: "cold", owner: "sessionAttribution" },
   "index.sqlite": { tier: "cold", owner: "messageHistoryGenerations" },
+  // A VACUUM INTO copy in a temporary directory, removed when the rehearsal ends.
+  "spine-rehearsal.sqlite": { tier: "ephemeral", owner: "spineCutoverRehearsal" },
+  // The Linear comment idempotency ledger. A pending row blocks a resend, so it is never pruned.
+  "linear-comments.sqlite": { tier: "hot", owner: "linearCommentLedger" },
 } as const);
 
 export type StateStorageBucketMeasurement = {

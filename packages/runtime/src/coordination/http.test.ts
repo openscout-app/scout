@@ -59,7 +59,8 @@ test("only the canonical authority phase switches work, preserving questions and
   const live: WorkItemRecord = { kind: "work_item", id: "live", title: "Live", createdById: "creator",
     createdAt: 30, updatedAt: 50, state: "working", acceptanceState: "none", ownerId: "owner",
     requestedById: "requester", nextMoveOwnerId: "next", waitingOn: { kind: "actor", targetId: "target", label: "reply" } };
-  executeWorkCommit(db, { requesterId: "operator", idem: "seed", intent: "seed", changes: [
+  // Seeds Spine before the preflight, as a store with no work_migration row: the fence needs it named.
+  executeWorkCommit(db, { requesterId: "operator", idem: "seed", intent: "seed", allowPhase: [null], changes: [
     { record: live, expectedRev: 0, events: [event] },
     { record: { ...live, id: "finished", state: "done", parentId: "live" }, expectedRev: 0 },
   ] });
