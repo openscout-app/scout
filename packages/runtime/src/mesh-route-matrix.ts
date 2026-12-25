@@ -211,6 +211,7 @@ const MESH_ROUTE_MATRIX: Record<string, MeshRouteTier> = {
   "GET /v1/mesh/peer-mirror": "local",
   "GET /v1/mesh/peer-mirror/stream": "local",
   "POST /v1/mesh/ping": "local",
+  "GET /v1/mesh/peer-read": "local",
   "GET /v1/mesh/bridge": "local",
   "POST /v1/mesh/bridge/config": "local",
   "POST /v1/mesh/bridge/control": "local",

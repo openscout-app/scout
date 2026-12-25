@@ -16,3 +16,13 @@ export function tlsSpkiFingerprintFromCertificateDer(certificateDer: Buffer): st
   const { publicKey } = new X509Certificate(certificateDer);
   return tlsSpkiFingerprintFromDer(publicKey.export({ type: "spki", format: "der" }));
 }
+
+/**
+ * The DNS name of a certificate that names exactly one plain host, as every
+ * Scout certificate does (`node-<key>.openscout.mesh`). Null for any other
+ * shape, including wildcards.
+ */
+export function certificateDnsName(certificateDer: Buffer): string | null {
+  const match = /^DNS:([a-z0-9-]+(?:\.[a-z0-9-]+)+)$/i.exec(new X509Certificate(certificateDer).subjectAltName ?? "");
+  return match?.[1] ?? null;
+}

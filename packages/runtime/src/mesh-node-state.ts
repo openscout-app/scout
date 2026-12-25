@@ -108,6 +108,12 @@ export type MeshNodeStateReport = {
   capabilities: readonly string[];
   /** When this broker computed the report, by its own clock. */
   observedAt: number;
+  /**
+   * The tier the asking machine holds here. The route adds it only when the
+   * ingress gate verified that machine's signature; absent otherwise, and from
+   * peers without the `node-state-caller-tier/1` capability.
+   */
+  callerTier?: "observe" | "control";
   workload: {
     total: number;
     working: number;

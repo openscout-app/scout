@@ -25,7 +25,7 @@ import {
   verifyNodeSignature,
   verifySignedNodeCard,
 } from "./node-identity.js";
-import { MESH_PQ_REQUESTS_CAPABILITY, nodeCardPostQuantumRefusal } from "./node-identity-wire.js";
+import { MESH_PQ_REQUESTS_CAPABILITY, nativeMlDsa65Available, nodeCardPostQuantumRefusal, signNodePayloadPq, verifyNodeSignaturePq } from "./node-identity-wire.js";
 import { testNodeIdentity } from "./test-helpers/pq-node-identity.js";
 
 function tempSupportDirectory(): string {
@@ -519,3 +519,36 @@ describe("Scout 0.7.2 node-card policy", () => {
   });
 });
 
+
+describe("ML-DSA-65 verification", () => {
+  test("the native and the JavaScript verifier give the same answer", () => {
+    expect(nativeMlDsa65Available()).toBe(true);
+    const signer = testNodeIdentity();
+    const publicKey = signer.pqSigning!.publicKey;
+    const signature = signNodePayloadPq(signer, "payload")!.signature;
+    const edit = (base64: string, change: (bytes: Buffer) => Buffer | void) => {
+      const bytes = Buffer.from(base64, "base64");
+      return (change(bytes) ?? bytes).toString("base64");
+    };
+    const flip = (at: number) => (bytes: Buffer) => { bytes[at < 0 ? bytes.length + at : at]! ^= 1; };
+    const cases: Array<[string, boolean, string, string, string]> = [
+      ["genuine", true, publicKey, "payload", signature],
+      ["another payload", false, publicKey, "payload2", signature],
+      ["another key", false, testNodeIdentity().pqSigning!.publicKey, "payload", signature],
+      ["changed challenge", false, publicKey, "payload", edit(signature, flip(0))],
+      ["changed response", false, publicKey, "payload", edit(signature, flip(1_000))],
+      ["changed hint", false, publicKey, "payload", edit(signature, flip(-1))],
+      ["hint out of order", false, publicKey, "payload", edit(signature, (bytes) => { bytes.fill(0xff, bytes.length - 61); })],
+      ["short signature", false, publicKey, "payload", edit(signature, (bytes) => bytes.subarray(1))],
+      ["long signature", false, publicKey, "payload", edit(signature, (bytes) => Buffer.concat([bytes, Buffer.of(0)]))],
+      ["short key", false, edit(publicKey, (bytes) => bytes.subarray(1)), "payload", signature],
+      ["changed key", false, edit(publicKey, flip(40)), "payload", signature],
+      ["no signature", false, publicKey, "payload", ""],
+      ["no key", false, "", "payload", signature],
+    ];
+    for (const [name, valid, key, payload, candidate] of cases) {
+      const answers = [true, false].map((native) => verifyNodeSignaturePq(key, payload, candidate, { native }));
+      expect([name, ...answers]).toEqual([name, valid, valid]);
+    }
+  });
+});

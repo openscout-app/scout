@@ -18,6 +18,7 @@ import {
   tlsSpkiFingerprintFromCertificateDer,
   type NodeTlsIdentity,
 } from "./node-tls-identity.js";
+import { certificateDnsName } from "./node-tls-wire.js";
 
 /**
  * Live crypto, live TLS: every fixture here is a real self-signed certificate
@@ -501,5 +502,106 @@ describe("Scout 0.7.2: the pinned client offers only hybrid ML-KEM key exchange"
       else process.env.OPENSCOUT_ALLOW_CLASSICAL_CRYPTO = previous;
       await peer.close();
     }
+  });
+});
+
+describe("connection reuse", () => {
+  /** A TLS server that counts handshakes that a request then used. */
+  async function countingPeer(identity: NodeTlsIdentity, port = 0) {
+    const used = new Set<unknown>();
+    const server = createHttpsServer({
+      key: identity.keyPair.privateKey.export({ type: "pkcs8", format: "pem" }) as string,
+      cert: identity.certificatePem,
+    }, (request, response) => {
+      used.add(request.socket);
+      request.resume();
+      response.setHeader("content-type", "application/json");
+      response.end("{}");
+    });
+    await new Promise<void>((resolve) => server.listen(port, "127.0.0.1", resolve));
+    const address = server.address() as { port: number };
+    return {
+      port: address.port,
+      baseUrl: `https://127.0.0.1:${address.port}`,
+      connections: () => used.size,
+      close: () => { server.closeAllConnections?.(); return new Promise<void>((resolve) => server.close(() => resolve())); },
+    };
+  }
+  const read = async (response: Promise<Response>) => (await response).text();
+
+  test("reads reuse one pinned connection", async () => {
+    const identity = await freshTlsIdentity();
+    const peer = await countingPeer(identity);
+    try {
+      const client = makeClient();
+      for (let i = 0; i < 5; i += 1) await read(client.fetch(`${peer.baseUrl}/v1/node`, { spkiFingerprint: identity.spkiFingerprint }));
+      expect(peer.connections()).toBe(1);
+    } finally {
+      await peer.close();
+    }
+  });
+
+  // Bun repeats a GET by itself when a kept connection turns out to be closed,
+  // but fails a POST. A send must therefore never start on a kept connection.
+  test("a send always opens its own connection", async () => {
+    const identity = await freshTlsIdentity();
+    const peer = await countingPeer(identity);
+    try {
+      const client = makeClient();
+      const pin = { spkiFingerprint: identity.spkiFingerprint };
+      await read(client.fetch(`${peer.baseUrl}/v1/node`, pin));
+      for (let i = 0; i < 3; i += 1) await read(client.fetch(`${peer.baseUrl}/v1/mesh/tasks/ask`, pin, { method: "POST", body: "{}" }));
+      expect(peer.connections()).toBe(4);
+    } finally {
+      await peer.close();
+    }
+  });
+
+  test("a kept connection never serves a request under another pin", async () => {
+    const [identity, other] = [await freshTlsIdentity(), await freshTlsIdentity()];
+    const peer = await countingPeer(identity);
+    try {
+      const client = makeClient();
+      await read(client.fetch(`${peer.baseUrl}/v1/node`, { spkiFingerprint: identity.spkiFingerprint }));
+      await expect(client.fetch(`${peer.baseUrl}/v1/node`, { spkiFingerprint: other.spkiFingerprint })).rejects.toBeInstanceOf(PeerTlsPinError);
+      expect(peer.connections()).toBe(1);
+    } finally {
+      await peer.close();
+    }
+  });
+
+  test("the unverified card probe leaves no connection for a pinned read", async () => {
+    const identity = await freshTlsIdentity();
+    const peer = await countingPeer(identity);
+    try {
+      const client = makeClient();
+      await read(client.probeFetch(`${peer.baseUrl}/v1/node`));
+      await read(client.fetch(`${peer.baseUrl}/v1/node`, { spkiFingerprint: identity.spkiFingerprint }));
+      expect(peer.connections()).toBe(2);
+    } finally {
+      await peer.close();
+    }
+  });
+
+  test("a server that takes over the address with another key is refused, warm or not", async () => {
+    const [identity, other] = [await freshTlsIdentity(), await freshTlsIdentity()];
+    const client = makeClient();
+    const pin = { spkiFingerprint: identity.spkiFingerprint };
+    const peer = await countingPeer(identity);
+    await read(client.fetch(`${peer.baseUrl}/v1/node`, pin));
+    await peer.close();
+    const impostor = await countingPeer(other, peer.port);
+    try {
+      for (let i = 0; i < 2; i += 1) await expect(client.fetch(`${peer.baseUrl}/v1/node`, pin)).rejects.toBeInstanceOf(PeerTlsPinError);
+      expect(impostor.connections()).toBe(0);
+    } finally {
+      await impostor.close();
+    }
+  });
+
+  test("only a certificate with one plain DNS name gives a name to check", async () => {
+    const identity = await freshTlsIdentity();
+    const der = Buffer.from(identity.certificatePem.replace(/-----[^-]+-----|\s/g, ""), "base64");
+    expect(certificateDnsName(der)).toMatch(/^node-[0-9a-f]{16}\.openscout\.mesh$/);
   });
 });

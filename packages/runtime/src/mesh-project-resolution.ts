@@ -21,7 +21,10 @@ export type RemoteProjectResolution =
   | { ok: false; reason: "project_unknown"; detail: string }
   | { ok: false; reason: "project_ambiguous"; detail: string; candidates: string[] };
 
-const REMOTE_CACHE_TTL_MS = 60_000;
+/** A project's origin rarely changes, and one node-state answer reads up to 64 git configs. */
+const REMOTE_CACHE_TTL_MS = 15 * 60_000;
+/** A project without an origin may be about to get one. */
+const NO_REMOTE_CACHE_TTL_MS = 60_000;
 const REMOTE_CACHE_MAX_ENTRIES = 256;
 const remoteCache = new Map<string, { value: string | null; expiresAt: number }>();
 
@@ -199,7 +202,7 @@ export function readGitOriginRemoteSlugCached(dirPath: string, now = Date.now())
     const oldestKey = remoteCache.keys().next().value;
     if (oldestKey !== undefined) remoteCache.delete(oldestKey);
   }
-  remoteCache.set(key, { value, expiresAt: now + REMOTE_CACHE_TTL_MS });
+  remoteCache.set(key, { value, expiresAt: now + (value ? REMOTE_CACHE_TTL_MS : NO_REMOTE_CACHE_TTL_MS) });
   return value;
 }
 
