@@ -16,6 +16,7 @@ import {
   SPINE_RECEIPT_PRUNE_DEFAULT_BATCH,
   SPINE_RECEIPT_PRUNE_MAX_BATCH,
   SPINE_RECEIPT_RETENTION_DEFAULT_MS,
+  spineRequestLedgerRetentionMs,
 } from "./writer.js";
 
 export type SpineEndpointGcStats = {
@@ -42,6 +43,8 @@ export type SpineReceiptPruneStats = {
   enabled: boolean;
   intervalMs: number;
   retentionMs: number;
+  /** Lifetime of broker request receipts; 0 keeps them forever, as `retentionMs` does. */
+  requestLedgerRetentionMs: number;
   batchSize: number;
   maxBatchesPerRun: number;
   /** Wall time one run may spend deleting before it stops and leaves the rest for the next run. */
@@ -316,6 +319,7 @@ export async function createSpineDaemonBridge(
       enabled: receiptPruneIntervalMs > 0 && receiptRetentionMs > 0,
       intervalMs: receiptPruneIntervalMs,
       retentionMs: receiptRetentionMs,
+      requestLedgerRetentionMs: receiptRetentionMs > 0 ? spineRequestLedgerRetentionMs(receiptRetentionMs) : 0,
       batchSize: Math.max(1, Math.min(
         Math.floor(options.receiptPruneBatchSize ?? SPINE_RECEIPT_PRUNE_DEFAULT_BATCH),
         SPINE_RECEIPT_PRUNE_MAX_BATCH,

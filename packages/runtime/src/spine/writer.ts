@@ -11,6 +11,14 @@ import { assertSafeSpineStoragePaths } from "./path-safety.js";
 import { verifyShadowCommitSeal, type SpineShadowCommitSeal } from "./shadow-seal.js";
 import { withWriteTimestampsMs, writeTimestampMs } from "../write-timestamp.js";
 import {
+  SPINE_PRUNE_REQUEST_LEDGER_SQL,
+  SPINE_REQUEST_LEDGER_READ_SQL,
+  SPINE_REQUEST_LEDGER_REQUESTER_END,
+  SPINE_REQUEST_LEDGER_REQUESTER_PREFIX,
+  SPINE_REQUEST_LEDGER_RETENTION_MS,
+  SPINE_REQUEST_LEDGER_WRITE_SQL,
+} from "./request-ledger.js";
+import {
   applySpineWriterPragmas,
   initializeSpineSchema,
   preflightSpineSchemaVersion,
@@ -80,19 +88,24 @@ export const SPINE_INSERT_RECEIPT_SQL =
   "INSERT INTO request_receipt (requester_id, operation, request_id, payload_hash, seq, coll, record_id, rev, result_json, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)";
 /** Replay window. After expiry log.idem still rejects duplicate writes. */
 export const SPINE_RECEIPT_RETENTION_DEFAULT_MS = 24 * 60 * 60 * 1000;
+/** Broker request receipts outlive command receipts, whatever the configured command window. */
+export function spineRequestLedgerRetentionMs(retentionMs: number): number {
+  return Math.max(retentionMs, SPINE_REQUEST_LEDGER_RETENTION_MS);
+}
 /** Largest number of receipts one prune transaction may delete. */
 export const SPINE_RECEIPT_PRUNE_MAX_BATCH = 5000;
 // One DELETE of 1,000 receipts held the writer for over a second on a live
 // store. 200 keeps each transaction short enough for queued commits to interleave.
 export const SPINE_RECEIPT_PRUNE_DEFAULT_BATCH = 200;
 /**
- * Deletes at most ?3 receipts written before ?1, oldest first. Shadow watermarks
- * (operation ?2) live in this table too but are durable replay state, so they are
- * never pruned. Uses idx_request_receipt_created, so each batch is a bounded
- * index range scan rather than a scan of the whole table.
+ * Deletes at most ?3 command receipts written before ?1, oldest first. Shadow
+ * watermarks (operation ?2) live in this table too but are durable replay state,
+ * so they are never pruned. Broker request receipts are kept longer; see
+ * SPINE_PRUNE_REQUEST_LEDGER_SQL. The index holds every column this reads, so
+ * each batch is an index range scan and a kept receipt costs one index entry.
  */
 export const SPINE_PRUNE_RECEIPTS_SQL =
-  "DELETE FROM request_receipt WHERE (requester_id, operation, request_id) IN (SELECT requester_id, operation, request_id FROM request_receipt WHERE created_at < ?1 AND operation <> ?2 ORDER BY created_at ASC LIMIT ?3)";
+  `DELETE FROM request_receipt WHERE (requester_id, operation, request_id) IN (SELECT requester_id, operation, request_id FROM request_receipt INDEXED BY idx_request_receipt_created WHERE created_at < ?1 AND operation <> ?2 AND (requester_id < '${SPINE_REQUEST_LEDGER_REQUESTER_PREFIX}' OR requester_id >= '${SPINE_REQUEST_LEDGER_REQUESTER_END}') ORDER BY created_at ASC LIMIT ?3)`;
 export const SPINE_CHANGES_SQL = "SELECT changes() AS n";
 /**
  * A receipt result stored as `{"$patch": {...}}` holds only the top-level
@@ -271,6 +284,9 @@ export function buildSpineWriterAuditQueries(): SpineAuditQueryEntry[] {
     { name: "writer.insert_log_cmd", sql: SPINE_INSERT_LOG_CMD_SQL, params: [100, "node", "n1", 1, "put", '["a","node.put","k"]'] },
     { name: "writer.insert_log_gc", sql: SPINE_INSERT_LOG_GC_SQL, params: [100, "e1", 2] },
     { name: "writer.prune_receipts", sql: SPINE_PRUNE_RECEIPTS_SQL, params: [1000, SPINE_SHADOW_WATERMARK_OP, SPINE_RECEIPT_PRUNE_DEFAULT_BATCH] },
+    { name: "writer.request_ledger_read", sql: SPINE_REQUEST_LEDGER_READ_SQL, params: ["b:a1", "deliver", "req_probe"] },
+    { name: "writer.request_ledger_write", sql: SPINE_REQUEST_LEDGER_WRITE_SQL, params: ["b:a1", "deliver", "req_probe", "h", "{}", 100] },
+    { name: "writer.prune_request_ledger", sql: SPINE_PRUNE_REQUEST_LEDGER_SQL, params: [1000, SPINE_RECEIPT_PRUNE_DEFAULT_BATCH] },
     { name: "writer.changes", sql: SPINE_CHANGES_SQL, params: [] },
     { name: "writer.delivery_retention_page", sql: SPINE_DELIVERY_RETENTION_PAGE_SQL, params: [1000, SPINE_DELIVERY_RETENTION_START.updatedAt, "", SPINE_DELIVERY_RETENTION_DEFAULT_BATCH] },
     { name: "writer.delivery_retention_tombstone", sql: SPINE_DELIVERY_RETENTION_TOMBSTONE_SQL, params: [0, "", 900, "d_probe", 1000] },
@@ -361,14 +377,17 @@ export type SpineDeliveryRetentionResult = {
 export type SpineReceiptPruneOptions = {
   /** Wall-clock time to measure age from. Defaults to Date.now(). */
   now?: number;
-  /** Receipts younger than this are always kept. Defaults to SPINE_RECEIPT_RETENTION_DEFAULT_MS. */
+  /**
+   * Receipts younger than this are always kept. Defaults to SPINE_RECEIPT_RETENTION_DEFAULT_MS.
+   * Broker request receipts keep at least SPINE_REQUEST_LEDGER_RETENTION_MS.
+   */
   retentionMs?: number;
   /** Most receipts to delete in this one transaction (1..SPINE_RECEIPT_PRUNE_MAX_BATCH). */
   limit?: number;
 };
 export type SpineReceiptPruneResult = {
   deleted: number;
-  /** Receipts with created_at strictly below this were eligible. */
+  /** Command receipts with created_at strictly below this were eligible. */
   cutoff: number;
   /** True when the batch was full, so more expired receipts may remain. */
   hasMore: boolean;
@@ -1412,8 +1431,10 @@ export class SpineWriter {
   /**
    * Deletes idempotency receipts older than the retention window, in one bounded
    * write transaction. Receipts inside the window are never touched, so a retry of
-   * any recent request still replays its original result. Shadow watermarks are
-   * exempt. Call repeatedly (yielding between calls) while `hasMore` is true.
+   * any recent request still replays its original result. Broker request receipts
+   * have the longer window of `spineRequestLedgerRetentionMs` and share the batch
+   * limit. Shadow watermarks are exempt. Call repeatedly (yielding between calls)
+   * while `hasMore` is true.
    */
   pruneExpiredReceipts(options: SpineReceiptPruneOptions = {}): SpineReceiptPruneResult {
     if (this.closed) throw new Error("SpineWriter is closed.");
@@ -1433,7 +1454,11 @@ export class SpineWriter {
     const cutoff = Math.floor(now - retentionMs);
     const deleted = this.inImmediateTx(() => {
       this.db.query(SPINE_PRUNE_RECEIPTS_SQL).run(cutoff, SPINE_SHADOW_WATERMARK_OP, limit);
-      return this.db.query<{ n: number }>(SPINE_CHANGES_SQL).get()?.n ?? 0;
+      const commands = this.db.query<{ n: number }>(SPINE_CHANGES_SQL).get()?.n ?? 0;
+      if (commands >= limit) return commands;
+      this.db.query(SPINE_PRUNE_REQUEST_LEDGER_SQL)
+        .run(Math.floor(now - spineRequestLedgerRetentionMs(retentionMs)), limit - commands);
+      return commands + (this.db.query<{ n: number }>(SPINE_CHANGES_SQL).get()?.n ?? 0);
     });
     return { deleted, cutoff, hasMore: deleted >= limit };
   }

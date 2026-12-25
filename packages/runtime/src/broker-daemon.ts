@@ -445,6 +445,7 @@ import { CoordinationReads } from "./coordination/http.js";
 import { CHANNEL_INVITE_COMMAND_KINDS, createBrokerHttpRouter, type BrokerHttpRouterDeps } from "./broker-http-router.js";
 import { createSpineDaemonBridge } from "./spine/daemon-bridge.js";
 import { SpinePeerMirror } from "./spine/peer-mirror.js";
+import { SpineRequestLedger } from "./spine/request-ledger.js";
 import { createMeshPeerLinks } from "./mesh-peer-link.js";
 import { assertSafeJournalPath } from "./spine/path-safety.js";
 import { BrokerRequestReceipts, ProvenRequestFailure, RetryablePreEffectFailure } from "./broker-request-receipts.js";
@@ -2703,6 +2704,18 @@ const storageMaintenance = new BrokerStorageMaintenance({
       } catch (error) {
         if (signal.aborted) throw error;
         console.warn("[openscout-runtime] Spine delivery retention skipped:", error);
+      }
+    }
+    await slice();
+    const { requestLedgerRetentionMs } = readSpineStatusForHealth().receiptPrune;
+    if (requestLedgerRetentionMs > 0) {
+      try {
+        const run = await requestReceipts.sweepFiles({ cutoff: Date.now() - requestLedgerRetentionMs, limit: 500 });
+        storageRetention.record("request-receipts.files", run);
+        if (run.deleted > 0) console.log(`[openscout-runtime] deleted ${run.deleted} of ${run.examined} request receipt files past retention`);
+      } catch (error) {
+        if (signal.aborted) throw error;
+        console.warn("[openscout-runtime] request receipt file sweep skipped:", error);
       }
     }
     await slice();
@@ -5089,7 +5102,11 @@ const unavailableTargetService = new BrokerUnavailableTargetService({
     meshForwardingService.describeRemoteAuthorityIssue(agent, authorityNode),
 });
 
-const requestReceipts = new BrokerRequestReceipts();
+// Spine is the one ledger. The receipt files older builds wrote are only read,
+// until storage maintenance sweeps the last of them.
+const requestReceipts = new BrokerRequestReceipts(join(controlHome, "request-receipts"), {
+  ledger: new SpineRequestLedger(spineBridge.kernel.writer),
+});
 const taskService = new BrokerTaskService({
   nodeId, operatorActorId, snapshot: () => runtime.peek(),
   durableMessage: id => journal.getMessage(id),
