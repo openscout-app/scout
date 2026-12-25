@@ -367,15 +367,12 @@ for await (const line of rl) {
     await adapter.start();
     adapter.send({ sessionId, text: "delegate" });
 
-    await collector.waitFor((events) => events.some((event) =>
-      event.event === "session:update"
-      && Boolean(event.session.providerMeta?.[OBSERVED_HARNESS_TOPOLOGY_META_KEY])
-    ));
+    // Agent definitions in the user's Codex home publish a topology before the spawn does.
+    const hasTask = (event: (typeof collector.events)[number]) => event.event === "session:update"
+      && Boolean((event.session.providerMeta?.[OBSERVED_HARNESS_TOPOLOGY_META_KEY] as { tasks?: unknown[] } | undefined)?.tasks?.length);
+    await collector.waitFor((events) => events.some(hasTask));
 
-    const update = [...collector.events].reverse().find((event) =>
-      event.event === "session:update"
-      && Boolean(event.session.providerMeta?.[OBSERVED_HARNESS_TOPOLOGY_META_KEY])
-    );
+    const update = [...collector.events].reverse().find(hasTask);
     const topology = update?.event === "session:update"
       ? update.session.providerMeta?.[OBSERVED_HARNESS_TOPOLOGY_META_KEY]
       : null;
