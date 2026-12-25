@@ -1,3 +1,10 @@
+import {
+  runAuxPayloadStep,
+  threadFlightSummary,
+  type AuxPayloadCursors,
+  type AuxPayloadStep,
+  type AuxPayloadStepOptions,
+} from "./aux-payload-compaction.js";
 import type { SpineReaderPool } from "./spine/reader.js";
 import { decodeWorkEvent, decodeWorkRead, readWorkRow } from "./spine/work-codec.js";
 import { projectFlightRecord } from "@openscout/protocol";
@@ -1616,8 +1623,9 @@ type ThreadRetentionCursor = { ts: number; conversationId: string; seq: number }
 
 /**
  * Legacy aux retention. Since Spine became the primary store, the aux
- * `deliveries`, `invocations` and `runtime_session_aliases` tables are no
- * longer written, so their aged terminal rows are dead weight. Each step walks
+ * `deliveries`, `invocations`, `runtime_sessions` and
+ * `runtime_session_aliases` tables are no longer written, so their aged rows
+ * are dead weight. Each step walks
  * one table by rowid from a resume cursor: it reads at most `?2` rowids after
  * `?1`, then deletes only the eligible rows in that range. A row that is kept
  * is passed once a cycle, and every statement seeks an index.
@@ -1647,6 +1655,17 @@ export const PRUNE_LEGACY_DELIVERY_ATTEMPTS_SQL = `DELETE FROM delivery_attempts
 export const PRUNE_LEGACY_DELIVERIES_SQL = `DELETE FROM deliveries NOT INDEXED
   WHERE rowid > ?1 AND rowid <= ?2 AND created_at < ?3 AND status IN (${TERMINAL_DELIVERY})`;
 /**
+ * With Spine primary, nothing reads or settles an aux delivery again, so an
+ * aged one still `pending` can never be delivered. It goes too, unless it is
+ * leased or a flight of its invocation is open. The message it named stays.
+ */
+const SUPERSEDED_DELIVERY = `rowid > ?1 AND rowid <= ?2 AND created_at < ?3 AND (status IN (${TERMINAL_DELIVERY})
+    OR (status = 'pending' AND lease_owner IS NULL AND NOT EXISTS (SELECT 1 FROM flights AS f
+      WHERE f.invocation_id = deliveries.invocation_id AND f.state NOT IN (${TERMINAL_FLIGHT}))))`;
+export const PRUNE_SUPERSEDED_DELIVERY_ATTEMPTS_SQL =
+  `DELETE FROM delivery_attempts WHERE delivery_id IN (SELECT id FROM deliveries NOT INDEXED WHERE ${SUPERSEDED_DELIVERY})`;
+export const PRUNE_SUPERSEDED_DELIVERIES_SQL = `DELETE FROM deliveries NOT INDEXED WHERE ${SUPERSEDED_DELIVERY}`;
+/**
  * Terminal invocations in (?1, ?2] created before ?3. An invocation stays
  * while any of its flights, deliveries or dispatch jobs is still open, while
  * its work record is open or unknown, and while a history anchor names it.
@@ -1666,6 +1685,16 @@ export const PRUNE_EXPIRED_SESSION_ALIASES_SQL = `DELETE FROM runtime_session_al
 /** Runtime sessions in (?1, ?2] that expired at or before ?3 and have no alias left. */
 export const PRUNE_EXPIRED_RUNTIME_SESSIONS_SQL = `DELETE FROM runtime_sessions
   WHERE rowid > ?1 AND rowid <= ?2 AND expires_at IS NOT NULL AND expires_at <= ?3
+    AND NOT EXISTS (SELECT 1 FROM runtime_session_aliases AS a WHERE a.session_id = runtime_sessions.id)`;
+/**
+ * The same, and with Spine primary also those that never got an expiry and
+ * were last seen at or before ?4. Only the endpoint projection sets an expiry,
+ * and it no longer runs, so these would otherwise stay for good.
+ */
+export const PRUNE_SUPERSEDED_SESSION_ALIASES_SQL = `DELETE FROM runtime_session_aliases
+  WHERE rowid > ?1 AND rowid <= ?2 AND (expires_at <= ?3 OR (expires_at IS NULL AND last_seen_at <= ?4))`;
+export const PRUNE_SUPERSEDED_RUNTIME_SESSIONS_SQL = `DELETE FROM runtime_sessions
+  WHERE rowid > ?1 AND rowid <= ?2 AND (expires_at <= ?3 OR (expires_at IS NULL AND last_seen_at <= ?4))
     AND NOT EXISTS (SELECT 1 FROM runtime_session_aliases AS a WHERE a.session_id = runtime_sessions.id)`;
 /** Most rowids one legacy retention step reads. */
 export const LEGACY_RETENTION_MAX_BATCH = 2_000;
@@ -1687,6 +1716,8 @@ export type LegacyRetentionStepOptions = {
   /** Sessions and aliases expire by their own `expires_at`, compared with this. */
   now?: number;
   maxRows?: number;
+  /** True when Spine is primary, so rows no writer can settle or expire also age out. */
+  superseded?: boolean;
 };
 export type LegacyRetentionCursors = Map<LegacyRetentionTable, { after: number; restartAt: number }>;
 
@@ -1709,13 +1740,20 @@ export function runLegacyRetentionStep(
   const cursor = cursors.get(table) ?? { after: 0, restartAt: 0 };
   if (cursor.after === 0 && now < cursor.restartAt) return idle;
   const maxRows = Math.max(1, Math.min(LEGACY_RETENTION_MAX_BATCH, Math.floor(options.maxRows ?? 500)));
-  const statements = {
-    deliveries: [PRUNE_LEGACY_DELIVERY_ATTEMPTS_SQL, PRUNE_LEGACY_DELIVERIES_SQL],
-    invocations: [PRUNE_LEGACY_INVOCATIONS_SQL],
-    runtime_session_aliases: [PRUNE_EXPIRED_SESSION_ALIASES_SQL],
-    runtime_sessions: [PRUNE_EXPIRED_RUNTIME_SESSIONS_SQL],
-  }[table];
-  const age = table === "deliveries" || table === "invocations" ? options.cutoff : now;
+  const { superseded = false } = options;
+  const unexpiredCutoff = now - RUNTIME_SESSION_RETENTION_MS;
+  const [statements, ages] = ({
+    deliveries: [superseded
+      ? [PRUNE_SUPERSEDED_DELIVERY_ATTEMPTS_SQL, PRUNE_SUPERSEDED_DELIVERIES_SQL]
+      : [PRUNE_LEGACY_DELIVERY_ATTEMPTS_SQL, PRUNE_LEGACY_DELIVERIES_SQL], [options.cutoff]],
+    invocations: [[PRUNE_LEGACY_INVOCATIONS_SQL], [options.cutoff]],
+    runtime_session_aliases: superseded
+      ? [[PRUNE_SUPERSEDED_SESSION_ALIASES_SQL], [now, unexpiredCutoff]]
+      : [[PRUNE_EXPIRED_SESSION_ALIASES_SQL], [now]],
+    runtime_sessions: superseded
+      ? [[PRUNE_SUPERSEDED_RUNTIME_SESSIONS_SQL], [now, unexpiredCutoff]]
+      : [[PRUNE_EXPIRED_RUNTIME_SESSIONS_SQL], [now]],
+  } satisfies Record<LegacyRetentionTable, [string[], number[]]>)[table];
   return (db as SQLiteTransactionalDatabase).transaction((): LegacyRetentionStep => {
     // all(), not get(): the aggregate is one row either way.
     const [page] = db.query<{ last: number | null; n: number }>(legacyRetentionPageSql(table)).all(cursor.after, maxRows);
@@ -1723,7 +1761,7 @@ export function runLegacyRetentionStep(
     let deleted = 0;
     if (examined > 0 && page?.last != null) {
       for (const sql of statements) {
-        const result = db.query(sql).run(cursor.after, page.last, age) as { changes?: number };
+        const result = db.query(sql).run(cursor.after, page.last, ...ages) as { changes?: number };
         // The last statement deletes the table's own rows; earlier ones clear their children.
         if (sql === statements.at(-1)) deleted = Number(result.changes ?? 0);
       }
@@ -1803,6 +1841,9 @@ export class SQLiteControlPlaneStore {
   private threadRetentionCursor: ThreadRetentionCursor | null = null;
   private dispatchJobRetentionCursor: { updatedAt: number; id: string } | null = null;
   private readonly legacyRetentionCursors: LegacyRetentionCursors = new Map();
+  private readonly auxPayloadCursors: AuxPayloadCursors = new Map();
+  /** True when core entities live in Spine and this file is auxiliary. */
+  private spinePrimary = false;
 
   private workReader?: SpineReaderPool;
 
@@ -1830,6 +1871,7 @@ export class SQLiteControlPlaneStore {
       CREATE INDEX IF NOT EXISTS idx_question_event_history ON collaboration_events(record_id, created_at DESC, id DESC)
         WHERE record_kind = 'question';`);
     if (options?.auxOnly) {
+      this.spinePrimary = true;
       this.db.exec("PRAGMA foreign_keys = OFF;");
     }
     // Also a managed migration; kept here so an aux-only store gets the indexes too.
@@ -1857,6 +1899,7 @@ export class SQLiteControlPlaneStore {
    */
   enableAuxMode(): void {
     if (!this.closed) {
+      this.spinePrimary = true;
       this.db.exec("PRAGMA foreign_keys = OFF;");
     }
   }
@@ -6822,8 +6865,14 @@ export class SQLiteControlPlaneStore {
   }
 
   /** One bounded step of legacy aux retention; see `runLegacyRetentionStep`. */
-  pruneLegacyRetentionStep(options: LegacyRetentionStepOptions): LegacyRetentionStep {
-    return runLegacyRetentionStep(this.db, this.legacyRetentionCursors, options);
+  pruneLegacyRetentionStep(options: Omit<LegacyRetentionStepOptions, "superseded">): LegacyRetentionStep {
+    return runLegacyRetentionStep(this.db, this.legacyRetentionCursors, { ...options, superseded: this.spinePrimary });
+  }
+
+  /** One bounded step that shrinks duplicated payloads; see `runAuxPayloadStep`. */
+  compactPayloadStep(options: AuxPayloadStepOptions): AuxPayloadStep {
+    if (!this.spinePrimary) return { examined: 0, deleted: 0, cycleComplete: true };
+    return runAuxPayloadStep(this.db, this.auxPayloadCursors, options);
   }
 
   /** Prune aged `activity_items` rows beyond the rolling retention horizon. */
@@ -6857,17 +6906,7 @@ export class SQLiteControlPlaneStore {
   }
 
   private buildThreadFlightSummary(flight: FlightRecord): ThreadFlightSummary {
-    return {
-      id: flight.id,
-      invocationId: flight.invocationId,
-      requesterId: flight.requesterId,
-      targetAgentId: flight.targetAgentId,
-      state: flight.state,
-      summary: flight.summary,
-      error: flight.error,
-      startedAt: flight.startedAt,
-      completedAt: flight.completedAt,
-    };
+    return threadFlightSummary(flight);
   }
 
   private buildThreadCollaborationSummary(record: CollaborationRecord): ThreadCollaborationSummary {

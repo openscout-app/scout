@@ -131,6 +131,13 @@ describe("scout storage command", () => {
     const measured = await read(["tables", "--json"]);
     expect(measured.databases[0]!.exists).toBe(true);
     expect(measured.databases[0]!.tables.map((table) => table.table)).toContain("log");
+    expect(measured.databases[0]).toMatchObject({ autoVacuum: "none", freelistBytes: 0, withinTarget: true });
+
+    const plain: string[] = [];
+    await runStorageCommand(createScoutCommandContext({ env, outputMode: "plain", stdout: (line) => plain.push(line) }), ["tables"]);
+    const text = plain.join("\n");
+    expect(text).toMatch(/spine\.sqlite: .*, within the 200\.0 MiB target/);
+    expect(text).toContain("auto_vacuum none. Stop Scout, then run `scout storage compact`");
     await expect(read(["tables", "--dry-run"])).rejects.toThrow(/only supported with/i);
   });
 });

@@ -11,6 +11,7 @@ export * from "./path-safety.js";
 export * from "./schema.js";
 export * from "./blobs.js";
 export * from "./writer.js";
+export * from "./receipt-compaction.js";
 export * from "./request-ledger.js";
 export * from "./reader.js";
 export * from "./stream.js";

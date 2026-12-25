@@ -1205,6 +1205,8 @@ describe("Spine Hard Kernel — schema, writer, reader & invariants", () => {
       // One delivery retention walk: a finished delivery goes, with its tombstone.
       kernel.writer.commit({ op: "delivery.put", idem: "p_d_done", record: { id: "d_done", targetId: "a1", transport: "structured", status: "completed", updatedAt: 100 } });
       expect(kernel.writer.pruneTerminalDeliveries({ cutoff: 200, now: 200 }).deleted).toBeGreaterThanOrEqual(1);
+      // One receipt compaction walk. No receipt copy is stored here, so it only pages.
+      expect(kernel.writer.compactInvocationReceipts({ now: 200 }).deleted).toBe(0);
 
       // Non-vacuous check: outer Proxy MUST have captured all live statements (> 100 distinct SQL strings).
       expect(capturedSql.size).toBeGreaterThanOrEqual(100);

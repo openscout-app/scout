@@ -4,7 +4,7 @@ import { AGENT_THREADING_METADATA_KEY, agentOwnerId, completionReply, flightComp
 import { taskTerminal, finishedTaskError, followupAudience, taskCompletionMessage, isRequesterSession, type FollowupSession } from "./broker-tasks.js";
 import { assertExplicitReplyAdmission, prepareCompletionAdmission } from "./broker-explicit-completion.js";
 import { blockedFlight, holdFinalReplyWhilePermissionOpen, openPermissionRequestId, resumedFlight } from "./broker-blocked-reply.js";
-import { messageWithAcceptedFlight } from "./broker-delivery-receipt-recovery.js";
+import { acceptedReceiptRef, messageWithAcceptedFlight } from "./broker-delivery-receipt-recovery.js";
 import { endpointMeshPeerKeyIds, withMeshPeerKeyIds } from "./broker-attribution.js";
 import { ChatQuestionError, transitionChatQuestion } from "./chat-question-transition.js";
 import { clearOperatorTitle, markOperatorTitled } from "./conversation-title.js";
@@ -963,10 +963,6 @@ export class BrokerDurableRecordStore {
         ...invocation.metadata, completionAcceptedFlightId: flight.id,
         ...(invocation.metadata?.completion ? { completionFlightId: flight.id } : {}),
       } };
-      const recordedInvocation = receiptMessage ? {
-        ...invocation, metadata: { ...invocation.metadata,
-          acceptedDeliveryReceipt: messageWithAcceptedFlight(receiptMessage, flight) },
-      } : invocation;
       const work = options.workItem;
       const existingWork = work ? this.options.runtime.collaborationRecord(work.record.id) : undefined;
       if (existingWork && !existingDeliveryWorkItemMatches(existingWork, work!.record)) {
@@ -981,6 +977,15 @@ export class BrokerDurableRecordStore {
       if (existingMessage && !isIdempotentMessageRetry(existingMessage, message!)) {
         throw new Error(`message id ${message!.id} is already assigned to a different record`);
       }
+      // A message this frame commits holds the receipt itself, so the invocation
+      // only names it. A reused or remote message gets a full copy here.
+      const receiptInFrame = message && !existingMessage && receiptMessage === options.message;
+      const recordedInvocation = receiptMessage ? {
+        ...invocation, metadata: { ...invocation.metadata,
+          acceptedDeliveryReceipt: receiptInFrame
+            ? acceptedReceiptRef(message.id)
+            : messageWithAcceptedFlight(receiptMessage, flight) },
+      } : invocation;
       const deliveries = message && !existingMessage ? this.options.runtime.planMessage(message) : [];
       const entriesToCommit: BrokerJournalEntry[] = [
         ...(work && !existingWork ? [

@@ -565,6 +565,8 @@ import {
   resolveMeshGateMode,
 } from "./mesh-ingress-gate.js";
 import { LEGACY_RETENTION_TABLES, SQLiteControlPlaneStore, spineWorkReferencesActor } from "./sqlite-store.js";
+import { AUX_PAYLOAD_MAX_BATCH, AUX_PAYLOAD_TARGETS } from "./aux-payload-compaction.js";
+import { SPINE_RECEIPT_COMPACTION_MAX_BATCH } from "./spine/receipt-compaction.js";
 import { SPINE_DELIVERY_RETENTION_DEFAULT_BATCH, SPINE_LOG_RETENTION_DEFAULT_BATCH } from "./spine/writer.js";
 import { loadOpenScoutRuntimeBuildIdentity } from "./build-info.js";
 import {
@@ -2580,7 +2582,8 @@ const STATISTICS_REFRESH_INTERVAL_MS = 60 * 60_000;
 let lastStatisticsRefreshAt = Date.now();
 // Retention steps hold the main thread and the write lock; a step slower than
 // this halves its next batch.
-const RETENTION_STEP_BUDGET_MS = 15;
+// A cold page can double a step, so the budget sits well under a 25 ms pause.
+const RETENTION_STEP_BUDGET_MS = 10;
 // Most main-thread time one target takes per turn; the next turn continues.
 const RETENTION_RUN_BUDGET_MS = 250;
 const retentionPaces = new Map<string, StorageChunkPace>();
@@ -2650,14 +2653,15 @@ const storageMaintenance = new BrokerStorageMaintenance({
         storageRetention.record("thread_events", { examined: threadEventsPruned, deleted: threadEventsPruned });
         storageRetention.record("activity_items", { examined: activityItemsPruned, deleted: activityItemsPruned });
         storageRetention.record("invocation_dispatch_jobs", { examined: dispatchJobsPruned, deleted: dispatchJobsPruned });
-        // Legacy aux tables Spine replaced: aged terminal deliveries and
-        // invocations, and expired session aliases and sessions. Open rows stay.
+        // Legacy aux tables Spine replaced: aged terminal or undeliverable
+        // deliveries, aged terminal invocations, and expired or abandoned
+        // session aliases and sessions. Leased and open rows stay.
         const legacyCutoff = retentionCutoff(now, Math.max(retentionDays, 14));
         const legacyPruned: string[] = [];
         for (const table of LEGACY_RETENTION_TABLES) {
           await slice();
           const run = await runBudgetedStorageSlices({
-            total: 5_000, chunk: 250, ...retentionPacing(table), slice,
+            total: 5_000, chunk: 100, ...retentionPacing(table), slice,
             step: (limit) => store.pruneLegacyRetentionStep({ table, cutoff: legacyCutoff, now, maxRows: limit }),
           });
           storageRetention.record(table, run);
@@ -2665,6 +2669,19 @@ const storageMaintenance = new BrokerStorageMaintenance({
         }
         if (legacyPruned.length > 0) {
           console.log(`[openscout-runtime] pruned legacy aux rows: ${legacyPruned.join(", ")}`);
+        }
+        // Payloads this store duplicates: no row goes, only the second copy.
+        for (const target of AUX_PAYLOAD_TARGETS) {
+          await slice();
+          const run = await runBudgetedStorageSlices({
+            total: 5_000, chunk: AUX_PAYLOAD_MAX_BATCH, ...retentionPacing(`${target}.payload`), slice,
+            step: (limit) => store.compactPayloadStep({
+              target, cutoff: threadEventsCutoff, now, maxRows: limit,
+              envelopeHeld: (ids) => spineBridge.kernel.reader.acceptanceHolders(ids),
+            }),
+          });
+          storageRetention.record(`${target}.payload`, run);
+          if (run.deleted > 0) console.log(`[openscout-runtime] compacted ${run.deleted} duplicated ${target} payloads`);
         }
       } catch (error) {
         if (!signal.aborted) {
@@ -2707,6 +2724,19 @@ const storageMaintenance = new BrokerStorageMaintenance({
         if (signal.aborted) throw error;
         console.warn("[openscout-runtime] Spine delivery retention skipped:", error);
       }
+    }
+    await slice();
+    try {
+      // Lossless, so it does not wait for the retention window.
+      const run = await runBudgetedStorageSlices({
+        total: 5_000, chunk: SPINE_RECEIPT_COMPACTION_MAX_BATCH, ...retentionPacing("spine.invocation.receipt"), slice,
+        step: (limit) => spineBridge.kernel.writer.compactInvocationReceipts({ limit }),
+      });
+      storageRetention.record("spine.invocation.receipt", run);
+      if (run.deleted > 0) console.log(`[openscout-runtime] replaced ${run.deleted} duplicated Spine invocation receipts with references`);
+    } catch (error) {
+      if (signal.aborted) throw error;
+      console.warn("[openscout-runtime] Spine receipt compaction skipped:", error);
     }
     await slice();
     const { requestLedgerRetentionMs } = readSpineStatusForHealth().receiptPrune;

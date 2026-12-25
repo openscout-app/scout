@@ -19,6 +19,15 @@ import {
   SPINE_REQUEST_LEDGER_WRITE_SQL,
 } from "./request-ledger.js";
 import {
+  compactReceiptPageInTx,
+  SPINE_RECEIPT_COMPACTION_CYCLE_MS,
+  SPINE_RECEIPT_COMPACTION_MAX_BATCH,
+  SPINE_RECEIPT_COMPACTION_PAGE_SQL,
+  SPINE_RECEIPT_COMPACTION_START,
+  type SpineReceiptCompactionCursor,
+  type SpineReceiptCompactionResult,
+} from "./receipt-compaction.js";
+import {
   applySpineWriterPragmas,
   initializeSpineSchema,
   preflightSpineSchemaVersion,
@@ -291,6 +300,8 @@ export function buildSpineWriterAuditQueries(): SpineAuditQueryEntry[] {
     { name: "writer.delivery_retention_page", sql: SPINE_DELIVERY_RETENTION_PAGE_SQL, params: [1000, SPINE_DELIVERY_RETENTION_START.updatedAt, "", SPINE_DELIVERY_RETENTION_DEFAULT_BATCH] },
     { name: "writer.delivery_retention_tombstone", sql: SPINE_DELIVERY_RETENTION_TOMBSTONE_SQL, params: [0, "", 900, "d_probe", 1000] },
     { name: "writer.delivery_retention_delete", sql: SPINE_DELIVERY_RETENTION_DELETE_SQL, params: [0, "", 900, "d_probe"] },
+    // Its other statements read a json_each list, so receipt-compaction.test.ts checks their plans.
+    { name: "writer.receipt_compaction_page", sql: SPINE_RECEIPT_COMPACTION_PAGE_SQL, params: [SPINE_RECEIPT_COMPACTION_START.createdAt, "", SPINE_RECEIPT_COMPACTION_MAX_BATCH] },
     { name: "writer.insert_receipt", sql: SPINE_INSERT_RECEIPT_SQL, params: ["anon", "node.put", "k", "h", 1, "node", "n1", 1, "{}", 100] },
     { name: "writer.shadow_watermark_write", sql: SPINE_SHADOW_WATERMARK_WRITE_SQL, params: [SPINE_SHADOW_WATERMARK_REQUESTER, SPINE_SHADOW_WATERMARK_OP, "idem_probe", 1, 100] },
     { name: "writer.delete_node", sql: SPINE_DELETE_NODE_SQL, params: ["n1"] },
@@ -942,6 +953,7 @@ export class SpineWriter {
   private readonly listeners = new Set<SpineHeadListener>();
   /** Resume cursor of the delivery retention walk; `after` is null at the start of a walk. */
   private deliveryRetentionCursor: { after: { updatedAt: number; id: string } | null; restartAt: number } = { after: null, restartAt: 0 };
+  private receiptCompactionCursor: { after: SpineReceiptCompactionCursor | null; restartAt: number } = { after: null, restartAt: 0 };
   private closed = false;
 
   constructor(options: SpineOpenOptions) {
@@ -1426,6 +1438,32 @@ export class SpineWriter {
       : { after: last, restartAt: 0 };
     if (lastSeq !== null) this.notifyHead(lastSeq);
     return result;
+  }
+
+  /**
+   * One bounded step that replaces an invocation's copy of its message with a
+   * reference, where the stored message is the same record. Each rewritten
+   * invocation gets a new rev and a `put` log row.
+   */
+  compactInvocationReceipts(options: { limit?: number; now?: number } = {}): SpineReceiptCompactionResult {
+    if (this.closed) throw new Error("SpineWriter is closed.");
+    const now = options.now ?? Date.now();
+    const cursor = this.receiptCompactionCursor;
+    if (cursor.after === null && now < cursor.restartAt) return { examined: 0, deleted: 0, cycleComplete: true };
+    const limit = Math.max(1, Math.min(SPINE_RECEIPT_COMPACTION_MAX_BATCH, Math.floor(options.limit ?? SPINE_RECEIPT_COMPACTION_MAX_BATCH)));
+    const { step, seq } = this.inImmediateTx(() => {
+      const compacted = compactReceiptPageInTx(this.db, { after: cursor.after ?? SPINE_RECEIPT_COMPACTION_START, limit, now });
+      return {
+        step: compacted,
+        seq: compacted.deleted > 0 ? this.db.query<{ seq: number }>(SPINE_LAST_INSERT_ROWID_SQL).get()!.seq : null,
+      };
+    });
+    // Move the cursor only once the step has committed.
+    this.receiptCompactionCursor = step.cycleComplete
+      ? { after: null, restartAt: now + SPINE_RECEIPT_COMPACTION_CYCLE_MS }
+      : { after: step.last, restartAt: 0 };
+    if (seq !== null) this.notifyHead(seq);
+    return { examined: step.examined, deleted: step.deleted, cycleComplete: step.cycleComplete };
   }
 
   /**

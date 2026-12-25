@@ -21,6 +21,7 @@ import {
 
 import type { ScoutBrokerMessageQuery } from "./broker-api.js";
 import { isBrokerRequesterWaitTimeoutStatusMessage } from "./broker-core-message-read-model.js";
+import { withoutAcceptanceEnvelope } from "./broker-delivery-receipt-recovery.js";
 import type { BrokerInvocationDispatchJob } from "./broker-dispatch-job.js";
 import { matchesPendingInvocationResultReply, pendingInvocationResultReply } from "./broker-invocation-result-delivery-service.js";
 import { matchesPendingTerminalReport, pendingTerminalReport } from "./broker-terminal-report-delivery-service.js";
@@ -556,7 +557,8 @@ export class SpineBrokerStore {
         if (entry.kind === "conversation.upsert") {
           try { aux.upsertConversation(entry.conversation); } catch {}
         } else if (entry.kind === "message.record") {
-          try { threadEvents.push(...aux.recordMessage(entry.message)); } catch {}
+          // Spine keeps the acceptance envelope; no aux reader uses it.
+          try { threadEvents.push(...aux.recordMessage(withoutAcceptanceEnvelope(entry.message))); } catch {}
         } else if (entry.kind === "flight.record") {
           try {
             threadEvents.push(...aux.recordFlight(entry.flight, { preserveCurrent: entry.preserveCurrent }));

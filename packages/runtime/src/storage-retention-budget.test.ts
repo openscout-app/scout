@@ -126,6 +126,9 @@ describe("measureSqliteTableSizes", () => {
     expect(report.objects).toHaveLength(3);
     expect(report.tables[0]).toEqual({ table: "big", bytes: (bigPages + indexPages) * pageSize, indexBytes: indexPages * pageSize });
     expect(report.tables.map((table) => table.table)).toContain("small");
+    expect(report).toMatchObject({ autoVacuum: "none", walBytes: 0, withinTarget: true });
+    expect(measureSqliteTableSizes(path, { targetBytes: report.totalBytes }).withinTarget).toBe(true);
+    expect(measureSqliteTableSizes(path, { targetBytes: report.totalBytes - 1 }).withinTarget).toBe(false);
     expect(measureSqliteTableSizes(join(dir, "missing.sqlite"))).toMatchObject({ exists: false, tables: [] });
   });
 });
