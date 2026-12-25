@@ -9,3 +9,9 @@ export {
   CONTROL_PLANE_TERMINAL_WORKSPACE_SQLITE_SCHEMA,
   MACHINES_SQLITE_SCHEMA,
 } from "./schema-sql.js";
+export {
+  CONTROL_PLANE_INDEX_DDL,
+  applyControlPlaneIndexDdl,
+  controlPlaneIndexDdlTable,
+  readControlPlaneIndexDdl,
+} from "./control-plane-index-ddl.js";

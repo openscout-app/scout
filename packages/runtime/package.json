@@ -55,6 +55,12 @@
       "import": "./dist/facades/storage.js",
       "default": "./dist/facades/storage.js"
     },
+    "./sql-gate": {
+      "bun": "./src/sql-gate.ts",
+      "types": "./dist/sql-gate.d.ts",
+      "import": "./dist/sql-gate.js",
+      "default": "./dist/sql-gate.js"
+    },
     "./extensions": {
       "bun": "./src/facades/extensions.ts",
       "types": "./dist/facades/extensions.d.ts",
@@ -788,6 +794,7 @@
     "discover": "node ./bin/openscout-runtime.mjs discover",
     "db:generate": "bunx drizzle-kit generate --config drizzle.config.ts",
     "db:migrate": "bun ./src/drizzle-migrate.ts",
+    "db:index-ddl": "bun ./scripts/generate-control-plane-index-ddl.ts",
     "check": "bun ../../scripts/typecheck.mjs",
     "test": "bun test --parallel=4 ./src --path-ignore-patterns='**/*live.test.ts' && bun run test:mesh-facade:node",
     "test:mesh-facade:node": "bun run --cwd ../protocol build && bun run build && node --test scripts/mesh-facade-import.test.mjs",

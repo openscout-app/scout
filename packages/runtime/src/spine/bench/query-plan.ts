@@ -10,10 +10,15 @@ export interface ExplainedQuery {
   name: string;
   sql: string;
   params: readonly SpineSqlParam[];
+  /**
+   * This query has argued for reading a whole index in order
+   * (`SCAN ... USING [COVERING] INDEX`). Honored only when the SQL has a `LIMIT`.
+   */
+  allowWalk?: boolean;
 }
 
 export interface QueryPlanViolation {
-  kind: "full_table_scan" | "temp_btree_sort" | "autoindex";
+  kind: "full_table_scan" | "index_walk" | "temp_btree_sort" | "autoindex";
   detail: string;
 }
 
@@ -307,10 +312,12 @@ function inspectVdbeBytecode(
  * - `SEARCH <table> USING COVERING INDEX <realIndex> ...`
  * - `SEARCH <table> USING PRIMARY KEY ...`
  * - `SEARCH <table> USING INTEGER PRIMARY KEY ...`
- * - `SCAN <table> USING [COVERING] INDEX <realIndex>` (verified against `sqlite_master` + VDBE)
  *
  * Forbidden patterns:
  * - Bare `SCAN <table>` (with no real index or primary key)
+ * - `SCAN <table> USING [COVERING] INDEX <realIndex>` / `USING PRIMARY KEY`: an
+ *   `index_walk`, the whole index read in order. `inspectQueryPlan` lets it
+ *   through only for a query that sets `allowWalk` and has a `LIMIT`.
  * - `SCAN CONSTANT ROW` when VDBE opens any B-tree cursor (`OpenRead > 0`, spoofed alias)
  * - `USE TEMP B-TREE FOR ORDER BY` / `USE TEMP B-TREE FOR GROUP BY`
  * - `AUTOMATIC COVERING INDEX` / `AUTOMATIC PARTIAL COVERING INDEX` (unindexed lookup)
@@ -352,10 +359,25 @@ export function detectQueryPlanViolations(
         kind: "full_table_scan",
         detail: trimmed,
       });
+    } else if (!isGenuineConstantRow) {
+      violations.push({
+        kind: "index_walk",
+        detail: trimmed,
+      });
     }
   }
 
   return violations;
+}
+
+/** True when the SQL has a `LIMIT` outside string literals and comments. */
+function sqlHasLimit(sql: string): boolean {
+  return /\bLIMIT\b/i.test(
+    sql
+      .replace(/'(?:[^']|'')*'/g, "''")
+      .replace(/--[^\n]*/g, " ")
+      .replace(/\/\*[\s\S]*?\*\//g, " "),
+  );
 }
 
 export function inspectQueryPlan(db: Database, query: ExplainedQuery): QueryPlanInspection {
@@ -364,9 +386,16 @@ export function inspectQueryPlan(db: Database, query: ExplainedQuery): QueryPlan
   const stmt = db.query<ExplainRow>(`EXPLAIN QUERY PLAN ${query.sql}`);
   const rows = stmt.all(...query.params);
   const details = rows.map((row) => String(row.detail));
-  const eqpViolations = details.flatMap((detail) =>
-    detectQueryPlanViolations(detail, catalog.indexNames, openReadCount),
-  );
+  // A walk is allowed only when the query asked for it and bounds it with a LIMIT.
+  const walkAllowed = query.allowWalk === true && sqlHasLimit(query.sql);
+  const eqpViolations = details
+    .flatMap((detail) => detectQueryPlanViolations(detail, catalog.indexNames, openReadCount))
+    .filter((violation) => violation.kind !== "index_walk" || !walkAllowed)
+    .map((violation) =>
+      violation.kind === "index_walk" && query.allowWalk === true
+        ? { ...violation, detail: `${violation.detail} (an allowed walk still needs a LIMIT)` }
+        : violation,
+    );
   const violations = [...eqpViolations, ...vdbeViolations];
   return {
     name: query.name,

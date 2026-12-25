@@ -721,6 +721,8 @@ export const SPINE_CORE_AUDITED_QUERIES: readonly ExplainedQuery[] = [
     name: "conversation_recent_page",
     sql: "SELECT id, data_json FROM conversation ORDER BY last_seq DESC, id DESC LIMIT 25",
     params: [],
+    // The newest page of every conversation: an ordered index walk that stops at the LIMIT.
+    allowWalk: true,
   },
   {
     name: "message_by_id",
