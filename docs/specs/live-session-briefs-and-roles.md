@@ -90,6 +90,13 @@ timeout yields `available: false` or null fields, never an error for the
 whole brief. `dirtyFiles` holds at most 20 paths; `changedCount` is the full
 count.
 
+A brief runs these commands on each request. Radar shows many sessions, so it
+reads each worktree once for all of them and keeps the answer. A commit, a
+checkout or a reset shows on the next radar read. A staged change shows on the
+read after that. A file edit that git has not recorded, and a folder that has
+just become a repository, show within 5 to 30 seconds: after 5 s a read answers
+and refreshes behind the answer, and after 30 s it waits for git.
+
 ### Safety invariants
 
 These hold for every producer of a brief or radar row. A change that breaks one
