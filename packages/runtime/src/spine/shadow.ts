@@ -17,6 +17,7 @@ import {
   type RuntimeActorIdentity,
   type RuntimeRegistrySnapshot,
 } from "../registry.js";
+import { withWriteTimestampsMs } from "../write-timestamp.js";
 import type { SpineReaderPool } from "./reader.js";
 import { createShadowCommitSeal } from "./shadow-seal.js";
 import {
@@ -1818,6 +1819,11 @@ export function normalizeSpineDelivery(record: SpineRecordObject): Record<string
   return rest;
 }
 
+/** Spine writes store times in milliseconds, so a legacy record in epoch seconds is compared in milliseconds. */
+function comparableRecordHash(value: unknown): string {
+  return canonicalRecordHash(value && typeof value === "object" ? withWriteTimestampsMs(value) : value);
+}
+
 function compareCollection(
   label: string,
   legacyMap: Map<string, unknown>,
@@ -1838,15 +1844,15 @@ function compareCollection(
           collection: label,
           id,
           kind: "missing_in_spine",
-          legacyHash: canonicalRecordHash(legacyVal),
+          legacyHash: comparableRecordHash(legacyVal),
           legacyRecord: legacyVal,
         });
       }
       continue;
     }
     const spineVal = spineMap.get(id);
-    const lHash = canonicalRecordHash(legacyVal);
-    const sHash = canonicalRecordHash(spineVal);
+    const lHash = comparableRecordHash(legacyVal);
+    const sHash = comparableRecordHash(spineVal);
     if (lHash === sHash) {
       matched += 1;
     } else {
@@ -1877,7 +1883,7 @@ function compareCollection(
         collection: label,
         id,
         kind: "extra_in_spine",
-        spineHash: canonicalRecordHash(spineVal),
+        spineHash: comparableRecordHash(spineVal),
         spineRecord: spineVal,
       });
     }

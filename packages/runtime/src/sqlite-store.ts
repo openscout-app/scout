@@ -16,6 +16,7 @@ import {
   stripBonjourCollisionSuffix,
 } from "./bonjour-hostname.js";
 
+import { withWriteTimestampsMs, writeTimestampMs } from "./write-timestamp.js";
 import {
   readChatMessageCorrection,
   EPOCH_MILLISECONDS_FLOOR,
@@ -196,7 +197,8 @@ function jsonCanonical<T>(value: T | null | undefined): T | undefined {
 /**
  * Cross-record inputs the write path had when it normalized a record, so the
  * expected (in-memory) side of a persisted-parity comparison can apply the
- * same normalization. Stored rows already embody write-path normalization —
+ * same normalization. Timestamps go through `writeTimestampMs` on both
+ * sides, as every store write does. Stored rows already embody write-path normalization —
  * callers pass context only for the expected side.
  */
 export interface CanonicalRecordContext {
@@ -244,7 +246,7 @@ export function canonicalRecord<T>(
         timeoutMs: r.timeoutMs ?? undefined,
         labels: jsonCanonical(r.labels),
         metadata: jsonCanonical(r.metadata),
-        createdAt: r.createdAt,
+        createdAt: writeTimestampMs(r.createdAt),
       } as T;
     case "flight": {
       // recordFlight rewrites a divergent requester/target to the parent
@@ -264,8 +266,8 @@ export function canonicalRecord<T>(
         error: r.error ?? undefined,
         labels: jsonCanonical(r.labels),
         metadata: jsonCanonical(r.metadata),
-        startedAt: r.startedAt ?? undefined,
-        completedAt: r.completedAt ?? undefined,
+        startedAt: writeTimestampMs(r.startedAt) ?? undefined,
+        completedAt: writeTimestampMs(r.completedAt) ?? undefined,
       } as T;
     }
     case "delivery":
@@ -282,7 +284,7 @@ export function canonicalRecord<T>(
         status: r.status,
         bindingId: r.bindingId ?? undefined,
         leaseOwner: r.leaseOwner ?? undefined,
-        leaseExpiresAt: r.leaseExpiresAt ?? undefined,
+        leaseExpiresAt: writeTimestampMs(r.leaseExpiresAt) ?? undefined,
         metadata: jsonCanonical(r.metadata),
       } as T;
     case "deliveryAttempt":
@@ -293,7 +295,7 @@ export function canonicalRecord<T>(
         status: r.status,
         error: r.error ?? undefined,
         externalRef: r.externalRef ?? undefined,
-        createdAt: r.createdAt,
+        createdAt: writeTimestampMs(r.createdAt),
         metadata: jsonCanonical(r.metadata),
       } as T;
     case "collaborationEvent":
@@ -305,7 +307,7 @@ export function canonicalRecord<T>(
         actorId: r.actorId,
         summary: r.summary ?? undefined,
         metadata: jsonCanonical(r.metadata),
-        at: r.at,
+        at: writeTimestampMs(r.at),
       } as T;
   }
 }
@@ -1933,8 +1935,10 @@ export class SQLiteControlPlaneStore {
         );
         if (existing) {
           const owned = isOwned(key);
-          if (!owned && existing.updated_at >= entry.record.updatedAt) return false;
-          if (owned && existing.updated_at > entry.record.updatedAt) return false;
+          const incomingUpdatedAt = writeTimestampMs(entry.record.updatedAt);
+          const existingUpdatedAt = writeTimestampMs(existing.updated_at);
+          if (!owned && existingUpdatedAt >= incomingUpdatedAt) return false;
+          if (owned && existingUpdatedAt > incomingUpdatedAt) return false;
         }
         this.recordCollaborationRecord(entry.record);
         markOwned(key);
@@ -1976,8 +1980,10 @@ export class SQLiteControlPlaneStore {
           if (TERMINAL_ACTION_STATES.has(existing.state) && !TERMINAL_ACTION_STATES.has(entry.action.state)) {
             return false;
           }
-          if (!owned && existing.updated_at >= entry.action.updatedAt) return false;
-          if (owned && existing.updated_at > entry.action.updatedAt) return false;
+          const incomingUpdatedAt = writeTimestampMs(entry.action.updatedAt);
+          const existingUpdatedAt = writeTimestampMs(existing.updated_at);
+          if (!owned && existingUpdatedAt >= incomingUpdatedAt) return false;
+          if (owned && existingUpdatedAt > incomingUpdatedAt) return false;
         }
         this.recordDurableAction(entry.action);
         markOwned(key);
@@ -1994,14 +2000,17 @@ export class SQLiteControlPlaneStore {
           entry.input.actionId,
         );
         if (!existing) return false;
-        const incomingExpiresAt = entry.input.heartbeatAt + entry.input.leaseMs;
+        const heartbeatAt = writeTimestampMs(entry.input.heartbeatAt);
+        const incomingExpiresAt = heartbeatAt + entry.input.leaseMs;
+        const existingUpdatedAt = writeTimestampMs(existing.updated_at);
+        const existingExpiresAt = writeTimestampMs(existing.lease_expires_at);
         if (TERMINAL_ACTION_STATES.has(existing.state)) return false;
         if (existing.lease_generation > entry.input.generation) return false;
         const owned = isOwned(key);
-        if (existing.updated_at > entry.input.heartbeatAt) return false;
-        if (!owned && existing.updated_at === entry.input.heartbeatAt) return false;
-        if (existing.lease_expires_at !== null && existing.lease_expires_at > incomingExpiresAt) return false;
-        if (!owned && existing.lease_expires_at !== null && existing.lease_expires_at >= incomingExpiresAt) return false;
+        if (existingUpdatedAt > heartbeatAt) return false;
+        if (!owned && existingUpdatedAt === heartbeatAt) return false;
+        if (existingExpiresAt !== null && existingExpiresAt > incomingExpiresAt) return false;
+        if (!owned && existingExpiresAt !== null && existingExpiresAt >= incomingExpiresAt) return false;
         const updated = this.heartbeatDurableAction(entry.input) !== null;
         if (updated) markOwned(key);
         return updated;
@@ -2051,14 +2060,15 @@ export class SQLiteControlPlaneStore {
           "SELECT status, updated_at FROM invocation_dispatch_jobs WHERE id = ?1",
           entry.job.id,
         );
-        const incomingUpdatedAt = entry.job.updatedAt ?? entry.job.createdAt ?? 0;
+        const incomingUpdatedAt = writeTimestampMs(entry.job.updatedAt ?? entry.job.createdAt ?? 0);
         if (existing) {
           const owned = isOwned(key);
           if (TERMINAL_DISPATCH_STATES.has(existing.status) && !TERMINAL_DISPATCH_STATES.has(entry.job.state)) {
             return false;
           }
-          if (!owned && existing.updated_at >= incomingUpdatedAt) return false;
-          if (owned && existing.updated_at > incomingUpdatedAt) return false;
+          const existingUpdatedAt = writeTimestampMs(existing.updated_at);
+          if (!owned && existingUpdatedAt >= incomingUpdatedAt) return false;
+          if (owned && existingUpdatedAt > incomingUpdatedAt) return false;
         }
         this.upsertInvocationDispatchJob(entry.job);
         markOwned(key);
@@ -2917,7 +2927,7 @@ export class SQLiteControlPlaneStore {
       conversationId,
       authorityNodeId,
       lastAppliedSeq,
-      updatedAt,
+      writeTimestampMs(updatedAt),
     );
   }
 
@@ -2978,8 +2988,8 @@ export class SQLiteControlPlaneStore {
       stringify(node.capabilities),
       stringify(node.labels),
       stringify(node.metadata),
-      node.lastSeenAt ?? null,
-      node.registeredAt,
+      writeTimestampMs(node.lastSeenAt) ?? null,
+      writeTimestampMs(node.registeredAt),
     );
   }
 
@@ -3036,8 +3046,8 @@ export class SQLiteControlPlaneStore {
       machine.pinned ? 1 : 0,
       machine.notes ?? null,
       stringify(machine.metadata),
-      machine.firstSeenAt,
-      machine.lastSeenAt,
+      writeTimestampMs(machine.firstSeenAt),
+      writeTimestampMs(machine.lastSeenAt),
     );
   }
 
@@ -3363,7 +3373,7 @@ export class SQLiteControlPlaneStore {
       stringify(actor.metadata),
       // First insert wins — the ON CONFLICT clause deliberately omits
       // created_at so re-upserts and replays keep the original stamp.
-      actor.createdAt ?? currentTimestampMs(),
+      writeTimestampMs(actor.createdAt) ?? currentTimestampMs(),
     );
   }
 
@@ -3473,7 +3483,8 @@ export class SQLiteControlPlaneStore {
       observedAt,
       insertedAt,
     ) as { updated_at: number } | null;
-    const persistedAt = persisted?.updated_at ?? (observedAt || insertedAt);
+    // The upsert may keep a legacy epoch-second row time; the session rows take milliseconds.
+    const persistedAt = writeTimestampMs(persisted?.updated_at ?? (observedAt || insertedAt));
 
     this.projectRuntimeSessionForEndpoint(endpoint, persistedAt);
     this.recordEndpointBudgetObservations(endpoint);
@@ -3938,7 +3949,8 @@ export class SQLiteControlPlaneStore {
   // A lifetime snapshot and provider turns are overlapping views. Keep
   // attributed turns intact and store only the unallocated snapshot balance.
   // Recompute that balance for late turns as well as for transcript rescans.
-  private recordHarnessUsage(record: BudgetUsageRecord): void {
+  private recordHarnessUsage(input: BudgetUsageRecord): void {
+    const record = withWriteTimestampsMs(input);
     if (!record.sessionId) return this.recordBudgetUsageEvent(record);
     (this.db as SQLiteTransactionalDatabase).transaction(() => {
       const turn = record.source === "provider_reported";
@@ -4014,7 +4026,7 @@ export class SQLiteControlPlaneStore {
     // resetting its counters. On first write, absent buckets start at zero.
     const total = record.totalTokens ?? (record.inputTokens != null || record.outputTokens != null || input || output
       ? input + output : null);
-    const createdAt = record.createdAt ?? currentTimestampMs();
+    const createdAt = writeTimestampMs(record.createdAt) ?? currentTimestampMs();
     this.db.query(
       `INSERT INTO budget_usage_events (
         id, scope, source, provider, harness, transport, model, agent_id, endpoint_id,
@@ -4081,7 +4093,7 @@ export class SQLiteControlPlaneStore {
       record.invocationId ?? null,
       record.flightId ?? null,
       record.workId ?? null,
-      record.occurredAt,
+      writeTimestampMs(record.occurredAt),
       input,
       output,
       record.reasoningOutputTokens ?? 0,
@@ -4192,7 +4204,7 @@ export class SQLiteControlPlaneStore {
   }
 
   recordBudgetQuotaWindowSnapshot(snapshot: BudgetQuotaWindowSnapshot): void {
-    const createdAt = snapshot.createdAt ?? currentTimestampMs();
+    const createdAt = writeTimestampMs(snapshot.createdAt) ?? currentTimestampMs();
     this.db.query(
       `INSERT INTO budget_quota_window_snapshots (
         id, source, provider, harness, transport, model, agent_id, endpoint_id,
@@ -4245,9 +4257,9 @@ export class SQLiteControlPlaneStore {
       snapshot.percentRemaining ?? null,
       snapshot.used ?? null,
       snapshot.limit ?? null,
-      snapshot.resetAt ?? null,
+      writeTimestampMs(snapshot.resetAt) ?? null,
       snapshot.windowMs ?? null,
-      snapshot.capturedAt,
+      writeTimestampMs(snapshot.capturedAt),
       stringify(snapshot.metadata),
       createdAt,
     );
@@ -4387,7 +4399,7 @@ export class SQLiteControlPlaneStore {
         nextMessage.visibility,
         nextMessage.policy,
         stringify(nextMessage.metadata),
-        nextMessage.createdAt,
+        writeTimestampMs(nextMessage.createdAt),
       );
       this.db.query("DELETE FROM message_mentions WHERE message_id = ?1").run(nextMessage.id);
       for (const mention of nextMessage.mentions ?? []) {
@@ -4458,7 +4470,7 @@ export class SQLiteControlPlaneStore {
     const result = this.db.query(
       `INSERT OR IGNORE INTO message_reactions (message_id, actor_id, emoji, created_at)
        VALUES (?1, ?2, ?3, ?4)`,
-    ).run(input.messageId, input.actorId, input.emoji, input.createdAt) as { changes: number | bigint };
+    ).run(input.messageId, input.actorId, input.emoji, writeTimestampMs(input.createdAt)) as { changes: number | bigint };
     return { replayed: Number(result.changes) === 0 };
   }
 
@@ -4542,8 +4554,8 @@ export class SQLiteControlPlaneStore {
       cursor.readerNodeId ?? null,
       cursor.lastReadMessageId ?? null,
       cursor.lastReadSeq ?? null,
-      cursor.lastReadAt,
-      cursor.updatedAt,
+      writeTimestampMs(cursor.lastReadAt),
+      writeTimestampMs(cursor.updatedAt),
       stringify(cursor.metadata),
     );
   }
@@ -4626,7 +4638,7 @@ export class SQLiteControlPlaneStore {
       invocation.timeoutMs ?? null,
       stringify(invocation.labels),
       stringify(invocation.metadata),
-      invocation.createdAt,
+      writeTimestampMs(invocation.createdAt),
       stringify(invocation.origin ?? { source: "unknown" }),
       stringify(invocation.trace),
     );
@@ -4701,8 +4713,8 @@ export class SQLiteControlPlaneStore {
         recorded.error ?? null,
         stringify(recorded.labels),
         stringify(recorded.metadata),
-        recorded.startedAt ?? null,
-        recorded.completedAt ?? null,
+        writeTimestampMs(recorded.startedAt) ?? null,
+        writeTimestampMs(recorded.completedAt) ?? null,
         options.preserveCurrent ? 1 : 0,
       );
 
@@ -4747,8 +4759,8 @@ export class SQLiteControlPlaneStore {
         recorded.summary ?? null,
         recorded.output ?? null,
         recorded.error ?? null,
-        recorded.startedAt ?? null,
-        recorded.completedAt ?? null,
+        writeTimestampMs(recorded.startedAt) ?? null,
+        writeTimestampMs(recorded.completedAt) ?? null,
         stringify(recorded.metadata),
         options.preserveCurrent ? 1 : 0,
       );
@@ -4775,8 +4787,8 @@ export class SQLiteControlPlaneStore {
       dispatch.conversationId ?? null,
       dispatch.requesterId ?? null,
       dispatch.dispatcherNodeId,
-      dispatch.dispatchedAt,
-      JSON.stringify(dispatch),
+      writeTimestampMs(dispatch.dispatchedAt),
+      JSON.stringify(withWriteTimestampsMs(dispatch)),
     );
   }
 
@@ -4869,8 +4881,8 @@ export class SQLiteControlPlaneStore {
       job.id,
       job.invocationId,
       job.state,
-      job.updatedAt ?? job.createdAt ?? currentTimestampMs(),
-      JSON.stringify(job),
+      writeTimestampMs(job.updatedAt ?? job.createdAt) ?? currentTimestampMs(),
+      JSON.stringify(withWriteTimestampsMs(job)),
     );
   }
 
@@ -5021,8 +5033,8 @@ export class SQLiteControlPlaneStore {
       stringify(record.labels),
       stringify(record.relations),
       stringify(detail),
-      record.createdAt,
-      record.updatedAt,
+      writeTimestampMs(record.createdAt),
+      writeTimestampMs(record.updatedAt),
     );
     return this.recordThreadCollaborationEvent(record);
   }
@@ -5041,7 +5053,7 @@ export class SQLiteControlPlaneStore {
       event.actorId,
       event.summary ?? null,
       stringify(event.metadata),
-      event.at,
+      writeTimestampMs(event.at),
     );
 
     this.recordActivityItem({
@@ -5358,7 +5370,7 @@ export class SQLiteControlPlaneStore {
           delivery.status,
           delivery.bindingId ?? null,
           delivery.leaseOwner ?? null,
-          delivery.leaseExpiresAt ?? null,
+          writeTimestampMs(delivery.leaseExpiresAt) ?? null,
           stringify(delivery.metadata),
           createdAt,
         );
@@ -5626,7 +5638,7 @@ export class SQLiteControlPlaneStore {
       .set({
         status,
         leaseOwner: options.leaseOwner ?? null,
-        leaseExpiresAt: options.leaseExpiresAt ?? null,
+        leaseExpiresAt: writeTimestampMs(options.leaseExpiresAt) ?? null,
         metadataJson: stringify(mergedMetadata),
       })
       .where(eq(deliveriesTable.id, deliveryId))
@@ -5655,7 +5667,7 @@ export class SQLiteControlPlaneStore {
         error: attempt.error ?? null,
         externalRef: attempt.externalRef ?? null,
         metadataJson: stringify(attempt.metadata),
-        createdAt: attempt.createdAt,
+        createdAt: writeTimestampMs(attempt.createdAt),
       })
       .onConflictDoUpdate({
         target: deliveryAttemptsTable.id,
@@ -5666,7 +5678,7 @@ export class SQLiteControlPlaneStore {
           error: attempt.error ?? null,
           externalRef: attempt.externalRef ?? null,
           metadataJson: stringify(attempt.metadata),
-          createdAt: attempt.createdAt,
+          createdAt: writeTimestampMs(attempt.createdAt),
         },
       })
       .run();
@@ -5737,10 +5749,10 @@ export class SQLiteControlPlaneStore {
       action.idempotencyKey ?? null,
       action.leaseOwner ?? null,
       action.leaseGeneration,
-      action.leaseExpiresAt ?? null,
+      writeTimestampMs(action.leaseExpiresAt) ?? null,
       stringify(action.metadata),
-      action.createdAt,
-      action.updatedAt,
+      writeTimestampMs(action.createdAt),
+      writeTimestampMs(action.updatedAt),
     );
   }
 
@@ -5777,7 +5789,7 @@ export class SQLiteControlPlaneStore {
     limit?: number;
   }): DurableAction[] {
     const limit = Math.max(1, Math.min(500, Math.floor(input.limit ?? 50)));
-    const claimableAt = input.claimableAt ?? input.dueAtLte;
+    const claimableAt = writeTimestampMs(input.claimableAt ?? input.dueAtLte);
     const where: string[] = [
       `(
         state IN ('pending', 'waiting')
@@ -5827,7 +5839,7 @@ export class SQLiteControlPlaneStore {
     if (!current) {
       return null;
     }
-    const now = input.claimedAt;
+    const now = writeTimestampMs(input.claimedAt);
     const terminal = current.state === "completed"
       || current.state === "failed"
       || current.state === "cancelled";
@@ -5878,7 +5890,8 @@ export class SQLiteControlPlaneStore {
   }
 
   heartbeatDurableAction(input: DurableActionHeartbeatInput): DurableAction | null {
-    const leaseExpiresAt = input.heartbeatAt + input.leaseMs;
+    const heartbeatAt = writeTimestampMs(input.heartbeatAt);
+    const leaseExpiresAt = heartbeatAt + input.leaseMs;
     const result = this.db.query(
       `UPDATE durable_actions
        SET lease_expires_at = MAX(COALESCE(lease_expires_at, 0), ?4),
@@ -5892,7 +5905,7 @@ export class SQLiteControlPlaneStore {
       input.owner,
       input.generation,
       leaseExpiresAt,
-      input.heartbeatAt,
+      heartbeatAt,
     ) as { changes?: number };
 
     return (result.changes ?? 0) > 0
@@ -5928,7 +5941,7 @@ export class SQLiteControlPlaneStore {
            metadata_json = ?3,
            updated_at = ?4
        WHERE id = ?1`,
-    ).run(input.actionId, input.nextState, stringify(metadata), input.transitionedAt);
+    ).run(input.actionId, input.nextState, stringify(metadata), writeTimestampMs(input.transitionedAt));
     return this.getDurableAction(input.actionId);
   }
 
@@ -6000,8 +6013,8 @@ export class SQLiteControlPlaneStore {
       attempt.state,
       attempt.leaseGeneration,
       attempt.error ?? null,
-      attempt.startedAt ?? null,
-      attempt.completedAt ?? null,
+      writeTimestampMs(attempt.startedAt) ?? null,
+      writeTimestampMs(attempt.completedAt) ?? null,
       stringify(attempt.metadata),
     );
   }
@@ -6049,7 +6062,7 @@ export class SQLiteControlPlaneStore {
       checkpoint.name,
       stringify(checkpoint.payload),
       checkpoint.ownerAttemptId ?? null,
-      checkpoint.createdAt,
+      writeTimestampMs(checkpoint.createdAt),
     );
     return { checkpoint, duplicate: false };
   }
@@ -6076,7 +6089,7 @@ export class SQLiteControlPlaneStore {
     }
     this.db.query(
       "INSERT INTO durable_signals (action_id, name, payload_json, emitted_at) VALUES (?1, ?2, ?3, ?4)",
-    ).run(signal.actionId, signal.name, stringify(signal.payload), signal.emittedAt);
+    ).run(signal.actionId, signal.name, stringify(signal.payload), writeTimestampMs(signal.emittedAt));
     return { signal, duplicate: false };
   }
 
@@ -6144,7 +6157,7 @@ export class SQLiteControlPlaneStore {
     ).run(
       item.id,
       item.kind,
-      item.ts,
+      writeTimestampMs(item.ts),
       item.conversationId ?? null,
       item.messageId ?? null,
       item.invocationId ?? null,
@@ -6620,7 +6633,7 @@ export class SQLiteControlPlaneStore {
       seq,
       input.kind,
       input.actorId ?? null,
-      input.ts,
+      writeTimestampMs(input.ts),
       JSON.stringify(input.storagePayload ?? input.payload),
       stringify(input.notification),
     );
@@ -6632,7 +6645,7 @@ export class SQLiteControlPlaneStore {
       seq,
       kind: input.kind,
       actorId: input.actorId,
-      ts: input.ts,
+      ts: writeTimestampMs(input.ts),
       payload: input.payload,
       notification: input.notification,
     };
@@ -7034,7 +7047,7 @@ export class SQLiteControlPlaneStore {
     }
     this.db.query(`INSERT OR REPLACE INTO events (id, kind, actor_id, node_id, ts, payload_json)
       VALUES (?1, ?2, ?3, ?4, ?5, ?6)`).run(
-      event.id, event.kind, event.actorId, event.nodeId ?? null, event.ts, payload,
+      event.id, event.kind, event.actorId, event.nodeId ?? null, writeTimestampMs(event.ts), payload,
     );
   }
 

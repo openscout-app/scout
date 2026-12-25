@@ -9,6 +9,7 @@ import {
 import { SpineBlobStore } from "./blobs.js";
 import { assertSafeSpineStoragePaths } from "./path-safety.js";
 import { verifyShadowCommitSeal, type SpineShadowCommitSeal } from "./shadow-seal.js";
+import { withWriteTimestampsMs, writeTimestampMs } from "../write-timestamp.js";
 import {
   applySpineWriterPragmas,
   initializeSpineSchema,
@@ -387,6 +388,27 @@ const VALID_COMMAND_OPS = new Set<SpineCommand["op"]>([
   "flight.put", "delivery.put", "delivery.claim", "delivery.settle",
   "decision.put", "grant.put", "show.put", "quota.record",
 ]);
+
+/**
+ * The command the domain write applies, with its times in milliseconds: the
+ * record's timestamp fields, a claim's `now` and lease, and a settle's next
+ * attempt. The payload hash and the receipt are computed from the command as
+ * sent, so a retry of a pre-normalization command still matches its receipt;
+ * only the stored rows (and the result the receipt replays) carry the
+ * normalized times. Millisecond input comes back as the same object, so a
+ * verbatim echo is still recognized.
+ */
+function withDomainTimestampsMs(cmd: SpineCommand): SpineCommand {
+  if ("record" in cmd) {
+    const record = withWriteTimestampsMs(cmd.record);
+    return record === cmd.record ? cmd : { ...cmd, record } as SpineCommand;
+  }
+  if (cmd.op === "delivery.claim") {
+    return { ...cmd, now: writeTimestampMs(cmd.now), leaseExpiresAt: writeTimestampMs(cmd.leaseExpiresAt) };
+  }
+  if (cmd.op === "delivery.settle") return { ...cmd, nextAttemptAt: writeTimestampMs(cmd.nextAttemptAt) };
+  return cmd;
+}
 
 const upsertSqlCache = new Map<string, string>();
 
@@ -1181,7 +1203,7 @@ export class SpineWriter {
           }
         }
         if (cmd.op === "message.post") {
-          const prepared = this.prepareMessageOutsideTx(cmd.record);
+          const prepared = this.prepareMessageOutsideTx(withWriteTimestampsMs(cmd.record));
           preparedMessages.set(i, prepared);
           if (prepared.createdBlobSha256) newlyCreatedBlobs.push(prepared.createdBlobSha256);
         }
@@ -1556,7 +1578,8 @@ export class SpineWriter {
     // Unambiguously distinguish omitted requester from literal "_idem" and avoid delimiter collisions.
     const receiptRequester = rawRequester !== null ? `r:${rawRequester}` : "anon";
     const idemKey = cmd.idem.trim();
-    const now = cmd.ts ?? Date.now();
+    // `ts` dates the log row and fills any time the record leaves out.
+    const now = writeTimestampMs(cmd.ts) ?? Date.now();
     const payloadHash = computeCommandPayloadHash(cmd);
     const scopedIdem = JSON.stringify([rawRequester, cmd.op, idemKey]);
 
@@ -1612,10 +1635,11 @@ export class SpineWriter {
       throw new SpineError(409, "immutable_record", `Invocation ${id} is immutable and already exists.`, { id });
     }
 
-    const plannedDelivery = cmd.op === "delivery.claim"
-      ? this.planDeliveryClaimInTx(cmd, now)
-      : cmd.op === "delivery.settle"
-        ? this.planDeliverySettleInTx(cmd, now)
+    const domainCmd = withDomainTimestampsMs(cmd);
+    const plannedDelivery = domainCmd.op === "delivery.claim"
+      ? this.planDeliveryClaimInTx(domainCmd, now)
+      : domainCmd.op === "delivery.settle"
+        ? this.planDeliverySettleInTx(domainCmd, now)
         : null;
 
     if (cmd.op === "message.post") {
@@ -1635,7 +1659,7 @@ export class SpineWriter {
       }
     }
 
-    const committedRecord = this.applyDomainInTx(cmd, seq, nextRev, now, preparedMessage, plannedDelivery);
+    const committedRecord = this.applyDomainInTx(domainCmd, seq, nextRev, now, preparedMessage, plannedDelivery);
     // Never re-read mutable state on retry. Keep generated fields (sequence,
     // generation, conversation head, claims, etc.) as a patch over the command.
     const resultJson = encodeSpineReceiptResult(cmd, committedRecord);

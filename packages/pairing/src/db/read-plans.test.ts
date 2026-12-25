@@ -24,7 +24,7 @@ import {
 } from "./broker.ts";
 import { queryFleetAskRows, queryFleetAttentionRows } from "./fleet.ts";
 import { closeDb, db } from "./internal/db.ts";
-import { sqlTimestampMsExpression } from "./internal/sql-helpers.ts";
+import { LATEST_AGENT_ENDPOINT_JOIN, sqlTimestampMsCoalesceExpression, sqlTimestampMsExpression } from "./internal/sql-helpers.ts";
 import {
   SESSION_RECENCY_BOUNDARY_SQL,
   querySessionById,
@@ -233,14 +233,13 @@ describe("session list", () => {
     }
   }, SEEDED_TEST_TIMEOUT_MS);
 
-  test("every statement of the page seeks, except the shared latest-endpoint sort", () => {
+  test("every statement of the page seeks", () => {
     const { store, raw } = createStore();
     seedSessions(store, raw);
     loadStat1(raw, productionShapedStats(raw));
     closeDb(); // the reader loads the statistics when it opens
 
-    // `sort`: LATEST_AGENT_ENDPOINT_JOIN orders each member agent's endpoints.
-    const sessions = assertAction(db(), () => querySessions(3), { statements: 8 }, ["sort"]);
+    const sessions = assertAction(db(), () => querySessions(3), { statements: 8 });
     // The page is the three newest sessions; the projection then orders them
     // by last message and message count, so the empty one goes last.
     expect(sessions.map((session) => session.id)).toEqual(["c.session-02", "c.session-01", "c.session-fresh"]);
@@ -301,6 +300,59 @@ describe("heartrate", () => {
 });
 
 describe("roster reads", () => {
+  test("the latest-endpoint join seeks each epoch arm and matches the normalized sort", () => {
+    const { raw } = createStore();
+    raw.exec("PRAGMA foreign_keys = OFF");
+    const insert = raw.query(
+      `INSERT INTO agent_endpoints (id, agent_id, node_id, harness, transport, state, updated_at)
+       VALUES (?1, ?2, 'node-1', 'codex', 'codex_app_server', 'idle', ?3)`,
+    );
+    const seconds = Math.floor(BASE_MS / 1000);
+    // agent-1: a legacy-second endpoint is newer than every millisecond one.
+    insert.run("a1-ms-old", "agent-1", BASE_MS - 60_000);
+    insert.run("a1-ms-mid", "agent-1", BASE_MS - 1_000);
+    insert.run("a1-sec-new", "agent-1", seconds + 30);
+    insert.run("a1-sec-old", "agent-1", seconds - 3_600);
+    // agent-2: the millisecond endpoint is newer than the legacy-second one.
+    insert.run("a2-sec", "agent-2", seconds - 10);
+    insert.run("a2-ms", "agent-2", BASE_MS + 5_000);
+    // agent-3 holds only legacy seconds, agent-4 only milliseconds, agent-5 none.
+    for (const id of ["agent-3", "agent-4", "agent-5"]) {
+      raw.query("INSERT INTO actors (id, kind, display_name) VALUES (?1, 'agent', ?1)").run(id);
+      raw.query(
+        `INSERT INTO agents (id, definition_id, agent_class, capabilities_json, wake_policy, home_node_id, authority_node_id, advertise_scope)
+         VALUES (?1, ?1, 'general', '[]', 'on_demand', 'node-1', 'node-1', 'local')`,
+      ).run(id);
+    }
+    insert.run("a3-sec-old", "agent-3", seconds - 100);
+    insert.run("a3-sec-new", "agent-3", seconds - 50);
+    insert.run("a4-ms-old", "agent-4", BASE_MS - 100);
+    insert.run("a4-ms-new", "agent-4", BASE_MS + 100);
+
+    const sql = `SELECT a.id AS agent_id, ep.id AS endpoint_id FROM agents a ${LATEST_AGENT_ENDPOINT_JOIN} ORDER BY a.id`;
+    const reference = raw.query(
+      `SELECT a.id AS agent_id, (
+         SELECT ep2.id FROM agent_endpoints ep2 WHERE ep2.agent_id = a.id
+         ORDER BY ${sqlTimestampMsCoalesceExpression("ep2.updated_at")} DESC LIMIT 1
+       ) AS endpoint_id
+       FROM agents a ORDER BY a.id`,
+    ).all();
+    expect(raw.query(sql).all()).toEqual(reference);
+    expect(reference).toEqual([
+      { agent_id: "agent-1", endpoint_id: "a1-sec-new" },
+      { agent_id: "agent-2", endpoint_id: "a2-ms" },
+      { agent_id: "agent-3", endpoint_id: "a3-sec-new" },
+      { agent_id: "agent-4", endpoint_id: "a4-ms-new" },
+      { agent_id: "agent-5", endpoint_id: null },
+    ]);
+
+    // Per agent the join is three index seeks, with no temp b-tree.
+    assertPlan(db(), `SELECT ep.id FROM agents a ${LATEST_AGENT_ENDPOINT_JOIN} WHERE a.id = ?`, { params: ["agent-1"] });
+    const { lines } = plan(db(), `SELECT ep.id FROM agents a ${LATEST_AGENT_ENDPOINT_JOIN} WHERE a.id = ?`, ["agent-1"]);
+    expect(lines.join("\n")).not.toContain("TEMP B-TREE");
+    expect(lines.filter((line) => line.includes("idx_agent_endpoints_agent_updated_at")).length).toBe(3);
+  });
+
   test("the session-id map reads only the requested sessions, latest endpoint first", () => {
     const { store } = createStore();
     store.upsertEndpoint({
@@ -426,8 +478,7 @@ describe("attention and diagnostics plans", () => {
     const { raw } = plannedStore();
     const { lines } = plan(db(), "SELECT 1"); // warm the connection under the loaded stats
     expect(lines.length).toBeGreaterThan(0);
-    // `sort`: the shared latest-endpoint pick sorts one agent's endpoints.
-    assertAction(db(), () => queryAgentIdsByEndpointSessionId(["session-a", "session-b"]), { statements: 1 }, ["sort"]);
+    assertAction(db(), () => queryAgentIdsByEndpointSessionId(["session-a", "session-b"]), { statements: 1 });
     const indexes = (raw.query("SELECT name FROM pragma_index_list('agent_endpoints')").all() as Array<{ name: string }>)
       .map((row) => row.name);
     expect(indexes).toContain("idx_agent_endpoints_session_updated");
