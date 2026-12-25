@@ -1,6 +1,5 @@
 // The rollout uses snake_case. The app server uses camelCase except for
 // frame channels, and its schema exporter still spells some fields both ways.
-import { recordValue, stringValue } from "../event-inventory.js";
 import { classifyCodexPrompt } from "./prompt-markup.js";
 
 type RecordValue = Record<string, unknown>;
@@ -10,6 +9,14 @@ type RealtimeItem =
   | { kind: "speech"; speech: Speech }
   | { kind: "promotion"; itemId: string; turnId: string; presentation: string }
   | { kind: "input"; itemId: string; turnId?: string; sources: string[] };
+
+function stringValue(value: unknown): string | undefined {
+  return typeof value === "string" && value.trim() ? value.trim() : undefined;
+}
+
+function recordValue(value: unknown): RecordValue | undefined {
+  return value && typeof value === "object" && !Array.isArray(value) ? value as RecordValue : undefined;
+}
 
 export function decodeRealtimeItem(item: RecordValue): RealtimeItem | undefined {
   const id = stringValue(item.id);

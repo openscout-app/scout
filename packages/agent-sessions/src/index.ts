@@ -122,7 +122,7 @@ export type {
   AntigravityMenuOption,
   AntigravityPermissionMenu,
 } from "./adapters/antigravity/permission-menu.js";
-export { createAdapter as createCodexAdapter } from "./adapters/codex/index.js";
+export { createAdapter as createCodexAdapter } from "./adapters/codex/adapter.js";
 export { CodexRealtime, decodeRealtimeItem } from "./adapters/codex/realtime.js";
 export { codexTaskCompleteError } from "./adapters/codex/turn-error.js";
 export { createAdapter as createCursorAcpAdapter } from "./adapters/cursor-acp/index.js";
