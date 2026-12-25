@@ -3,6 +3,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import {
   scoutBrokerInvocationPath,
   scoutBrokerInvocationStreamPath,
+  supersedingFlightId,
   type ControlEvent,
 } from "@openscout/protocol";
 
@@ -226,13 +227,6 @@ export async function loadBrokerInvocationFlight<
     }
     throw error;
   }
-}
-
-function supersededReplacementFlightId(flight: BrokerFlightWaitRecord): string | null {
-  const replacement = flight.metadata?.supersededByFlightId;
-  return typeof replacement === "string" && replacement.length > 0 && replacement !== flight.id
-    ? replacement
-    : null;
 }
 
 function isAcknowledgedFlightState(state: string | null | undefined): boolean {
@@ -507,7 +501,7 @@ export async function waitForBrokerFlight<
     targetInvocationId: string | undefined,
     signal: AbortSignal,
   ): Promise<TFlight | null> => {
-    if (exactFlight || !supersededReplacementFlightId(candidate)) {
+    if (exactFlight || !supersedingFlightId(candidate)) {
       return candidate;
     }
     const resolvedInvocationId = targetInvocationId || candidate.invocationId;
@@ -523,7 +517,7 @@ export async function waitForBrokerFlight<
       authoritative
       && (!authoritative.invocationId || authoritative.invocationId === resolvedInvocationId)
       && authoritative.id !== candidate.id
-      && !supersededReplacementFlightId(authoritative)
+      && !supersedingFlightId(authoritative)
     ) {
       return authoritative;
     }
@@ -764,7 +758,7 @@ export async function waitForBrokerFlight<
       }
       if (flight.invocationId) {
         invocationId = flight.invocationId;
-        if (supersededReplacementFlightId(flight)) {
+        if (supersedingFlightId(flight)) {
           const current = await withBudgetSignal((signal) =>
             loadBrokerInvocationFlight<TFlight>(baseUrl, invocationId!, signal),
           );
@@ -779,7 +773,7 @@ export async function waitForBrokerFlight<
     if (deadlineReached()) {
       throw makeTimeoutError();
     }
-    const authoritativeFlight = !exactFlight && supersededReplacementFlightId(flight)
+    const authoritativeFlight = !exactFlight && supersedingFlightId(flight)
       ? await withBudgetSignal((signal) => reconcileSupersededFlight(flight!, invocationId, signal))
       : flight;
     if (authoritativeFlight) {

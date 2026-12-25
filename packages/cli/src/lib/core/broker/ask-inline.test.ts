@@ -271,6 +271,27 @@ describe("waitInlineForAskReceipt with real waitForScoutFlight", () => {
     });
     expect(timedOut.receipt.error).toBeUndefined();
 
+    // A cancelled placeholder whose replacement can't be read leaves the ask open too.
+    const replacedFlight = { ...queuedFlight, state: "cancelled", metadata: { supersededByFlightId: "flight-missing" } };
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = new URL(input instanceof Request ? input.url : String(input));
+      if (url.pathname === "/v1/spine/flight/flight-local") return jsonResponse({ record: replacedFlight });
+      if (url.pathname === "/v1/spine/flight") return jsonResponse({ items: [replacedFlight], hasMore: false });
+      return jsonResponse({ error: "not_found" }, 404);
+    }) as unknown as typeof fetch;
+    const replaced = await waitInlineForAskReceipt({
+      receipt: acceptedReceipt,
+      brokerUrl: "https://broker.test",
+      timeoutSeconds: 0.02,
+      waitForFlight: (baseUrl, flightId, options) => waitForScoutFlight(baseUrl, flightId, {
+        ...options,
+        useStream: false,
+        pollIntervalMs: 5,
+      }),
+      getFlight: loadScoutFlight,
+    });
+    expect(replaced.receipt).toMatchObject({ ok: true, state: "queued", wait: { status: "timed_out", taskOpen: true } });
+
     // 2. Terminal failure
     const failedPeerFlight = {
       id: "flight-home",

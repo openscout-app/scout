@@ -71,14 +71,44 @@ function metadataString(flight: FlightLike, key: string): string | null {
   return typeof value === "string" && value.length > 0 ? value : null;
 }
 
+/**
+ * True for a flight closed with the outcome its twin reported. Records from
+ * before the `twinCopy` flag say so only in their reason.
+ */
+function isTwinCopy(flight: Pick<FlightLike, "metadata">): boolean {
+  if (flight.metadata?.twinCopy === true) return true;
+  const reason = flight.metadata?.reconciledReason;
+  return typeof reason === "string" && reason.endsWith("for the same invocation");
+}
+
 /** True for a flight its supervisor closed without a reported end. */
 export function isDeadFlight(flight: FlightLike): boolean {
   if (flight.state !== "failed") return false;
   if (metadataString(flight, "outcome") === "dead") return true;
   // Records closed by the old reconcile pass are guesses, not reported errors.
   // A twin copy repeats its twin's reported outcome, so it is not a guess.
-  if (flight.metadata?.reconciledStaleFlight !== true || flight.metadata?.twinCopy === true) return false;
-  return !metadataString(flight, "reconciledReason")?.endsWith("for the same invocation");
+  return flight.metadata?.reconciledStaleFlight === true && !isTwinCopy(flight);
+}
+
+/**
+ * The flight that replaced this one for the same ask, or null. An ask that
+ * starts its target elsewhere records a placeholder flight first, then the
+ * flight that carries the work, so a receipt can name a flight that never ran.
+ */
+export function supersedingFlightId(flight: { id: string; metadata?: Record<string, unknown> }): string | null {
+  const id = flight.metadata?.supersededByFlightId;
+  const replacement = typeof id === "string" ? id.trim() : "";
+  return replacement && replacement !== flight.id ? replacement : null;
+}
+
+/**
+ * True when this flight's end is also the ask's outcome. A replaced
+ * placeholder ends without saying anything about the ask, which continues on
+ * its replacement. A twin copy repeats the outcome its twin reported.
+ */
+export function flightSettlesAsk(flight: { id: string; state: string; metadata?: Record<string, unknown> }): boolean {
+  if (flight.state !== "completed" && flight.state !== "failed" && flight.state !== "cancelled") return false;
+  return supersedingFlightId(flight) === null || isTwinCopy(flight);
 }
 
 export function flightOutcome(flight: FlightLike): FlightOutcome | null {

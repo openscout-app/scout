@@ -31,6 +31,9 @@ import { MAX_MCP_PROMPT_FILE_BYTES, readMcpPromptFile, resolveMcpPromptBody } fr
 import { parseAskCommandOptions } from "../cli/options.ts";
 import { runAskWithOptions } from "../cli/commands/ask.ts";
 import { parseWaitCommandOptions } from "../cli/commands/wait.ts";
+import type { ScoutFlightRecord } from "../lib/core/broker/transport.ts";
+import { waitForFlightForMcp } from "./helpers.ts";
+import type { ScoutMcpDependencies } from "./schemas.ts";
 import { createScoutMcpServer } from "./scout-mcp.ts";
 
 type TestMcpDependencies = NonNullable<NonNullable<Parameters<typeof createScoutMcpServer>[0]>["dependencies"]>;
@@ -305,6 +308,50 @@ describe("Part 3: Zero-polling reactive wakeup ergonomics & MCP progress notific
     } finally {
       await close();
     }
+  });
+
+  test("a replaced placeholder keeps its own state but never reads as a failed ask", async () => {
+    const placeholder = {
+      id: "flt-placeholder", invocationId: "inv-moved", requesterId: "operator.main", targetAgentId: "codex.main",
+      state: "cancelled", summary: "Superseded by flight flt-worker.", metadata: { supersededByFlightId: "flt-worker" },
+    };
+    const { client, close } = await connectMcp({
+      getFlight: async () => placeholder,
+      waitForFlight: async () => {
+        throw new ScoutFlightWaitError({
+          kind: "timeout", message: "Timed out waiting for flight flt-placeholder.",
+          flightId: "flt-placeholder", originalFlightId: "flt-placeholder", invocationId: "inv-moved", flight: placeholder,
+        });
+      },
+    });
+    try {
+      for (const [name, waitStatus] of [["flight_get", "not_requested"], ["wait", "pending"]] as const) {
+        const result = await client.callTool({ name, arguments: { flightId: "flt-placeholder" } });
+        expect(result.structuredContent).toMatchObject({
+          waitStatus, supersededByFlightId: "flt-worker", flight: { id: "flt-placeholder", state: "cancelled" },
+          waitCommand: "scout wait flt-placeholder --timeout 1800",
+        });
+        expect(result.structuredContent).not.toHaveProperty("errorOrigin");
+        expect((result.content as Array<{ text: string }>)[0]?.text).toContain("Do not send the ask again.");
+      }
+    } finally {
+      await close();
+    }
+  });
+
+  test("an inline ask is acknowledged by the flight that replaced its placeholder", async () => {
+    const base = { invocationId: "inv-moved", requesterId: "operator.main", targetAgentId: "codex.main" };
+    const records: Record<string, ScoutFlightRecord> = {
+      "flt-placeholder": { ...base, id: "flt-placeholder", state: "cancelled", metadata: { supersededByFlightId: "flt-worker" } },
+      "inv-moved": { ...base, id: "flt-worker", state: "running" },
+    };
+    const result = await waitForFlightForMcp({
+      deps: { getFlight: async (_baseUrl: string, id: string) => records[id] ?? null } as unknown as ScoutMcpDependencies,
+      brokerUrl: "https://broker.test",
+      flight: { ...base, id: "flt-placeholder", state: "queued" },
+      timeoutSeconds: 5,
+    });
+    expect(result).toMatchObject({ waitStatus: "acknowledged", flight: { id: "flt-worker" } });
   });
 
   test("scout wait CLI accepts --timeout 0 (unbounded SSE) and --timeout 1800", () => {

@@ -70,6 +70,13 @@ or `wait` on the returned task handle. MCP `replyMode: "inline"`
 explicitly waits; its legacy value `"notify"` means acceptance and is unrelated
 to operator push. Reuse request IDs after an uncertain receipt.
 
+One receipt follows the whole ask. An ask that starts its target elsewhere can
+move to another flight, and the placeholder it leaves is closed as `cancelled`
+with `metadata.supersededByFlightId`. That is not the ask's outcome. Keep
+waiting on the same id: every wait follows the recorded replacement within the
+same invocation. `scout flight get` and `flight_get` show the placeholder as
+recorded and name its replacement. Do not send the ask again.
+
 An FYI creates no invocation, flight or work item. A tracked channel task is
 rejected. `--ref` preserves the recipient and creates no new work; finished
 tasks require `--continue`. Text never cancels. Cancellation receipts report

@@ -17,7 +17,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import type { ScoutReplyContext } from "@openscout/protocol";
+import { flightSettlesAsk, supersedingFlightId, type ScoutReplyContext } from "@openscout/protocol";
 import { resolveHost, resolveWebPort } from "@openscout/runtime/config";
 import * as z from "zod/v4";
 import type { ScoutAgentBrokerFeed, ScoutFlightRecord } from "../lib/core/broker/transport.ts";
@@ -726,7 +726,7 @@ export async function waitForFlightForMcp(input: {
     if (latestFlight.state === "completed") {
       return { flight: latestFlight, waitStatus: "completed" };
     }
-    if (isTerminalFlightState(latestFlight.state)) {
+    if (flightSettlesAsk(latestFlight)) {
       return { flight: latestFlight, waitStatus: "terminal" };
     }
     if (isAcknowledgedFlightState(latestFlight.state)) {
@@ -736,6 +736,11 @@ export async function waitForFlightForMcp(input: {
       return { flight: latestFlight, waitStatus: "pending" };
     }
     latestFlight = await input.deps.getFlight(input.brokerUrl, input.flight.id) ?? latestFlight;
+    if (supersedingFlightId(latestFlight)) {
+      // The invocation id names the flight that carries this ask now.
+      const current = await input.deps.getFlight(input.brokerUrl, latestFlight.invocationId);
+      if (current?.invocationId === latestFlight.invocationId) latestFlight = current;
+    }
     await new Promise((resolve) => setTimeout(resolve, 1000));
   }
 }
@@ -768,10 +773,14 @@ export function buildInvocationLookupContent(input: {
     const { output: _duplicate, ...rest } = flight;
     flight = rest;
   }
-  const reactiveWait = !terminal && input.flightId
+  const supersededByFlightId = input.flight ? supersedingFlightId(input.flight) : null;
+  // A replaced placeholder is terminal, but the ask is not: a wait on the same
+  // id still reaches the reply.
+  const replaced = supersededByFlightId !== null && !flightSettlesAsk(input.flight!);
+  const reactiveWait = (!terminal || replaced) && input.flightId
     ? buildReactiveWaitGuidance(input.flightId)
     : undefined;
-  const isTargetFailure = input.flight?.state === "failed" || input.flight?.state === "cancelled";
+  const isTargetFailure = !replaced && (input.flight?.state === "failed" || input.flight?.state === "cancelled");
   const lookupErrorOrigin = isTargetFailure
     ? { errorOrigin: "target_harness" as const, retryable: false }
     : !input.flight
@@ -783,6 +792,7 @@ export function buildInvocationLookupContent(input: {
     found: Boolean(input.flight),
     waitStatus: input.waitStatus,
     terminal,
+    ...(supersededByFlightId ? { supersededByFlightId } : {}),
     flight,
     lifecycle: input.lifecycle ?? null,
     output,
@@ -805,6 +815,7 @@ export function renderInvocationLookupSummary(result: {
   error: string | null;
   followUrl?: string | null;
   links?: ScoutFollowLinks;
+  waitCommand?: string;
   waitHint?: string;
 }): string {
   if (!result.found || !result.flight) {
@@ -812,6 +823,11 @@ export function renderInvocationLookupSummary(result: {
   }
   if (result.flight.state === "completed" && result.output) {
     return result.output;
+  }
+  const replacementId = supersedingFlightId(result.flight);
+  if (replacementId && !flightSettlesAsk(result.flight)) {
+    const waitText = result.waitCommand ? ` Run \`${result.waitCommand}\` to follow it to the reply.` : "";
+    return `Flight ${result.flightId} is ${result.flight.state}. ${replacementId} replaced it for the same ask.${waitText} Do not send the ask again.`;
   }
   if ((result.flight.state === "failed" || result.flight.state === "cancelled") && result.error) {
     return formatTargetHarnessError(result.error);

@@ -13,6 +13,7 @@ import {
 } from "@openscout/client";
 import {
   projectFlightRecord,
+  supersedingFlightId,
   type AgentDefinition,
   type AgentEndpoint,
   type ConversationDefinition,
@@ -1339,13 +1340,6 @@ function isAcknowledgedFlightState(state: string | null | undefined): boolean {
   return state === "running" || state === "waiting" || state === "completed";
 }
 
-function supersededReplacementFlightId(flight: ScoutFlightRecord): string | null {
-  const replacement = flight.metadata?.supersededByFlightId;
-  return typeof replacement === "string" && replacement.length > 0 && replacement !== flight.id
-    ? replacement
-    : null;
-}
-
 function toAbortError(reason: unknown, fallback?: unknown): Error {
   if (reason instanceof Error) return reason;
   if (fallback instanceof Error && (fallback.name === "AbortError" || fallback.name === "TimeoutError")) {
@@ -1538,7 +1532,7 @@ export async function waitForSpineFlight(
 
   const isCurrentFlightSuperseded = (): boolean => (
     Boolean(currentFlightId && isFlightSupersededAt(currentFlightId, trackedGeneration))
-    || Boolean(lastFlight && supersededReplacementFlightId(lastFlight) !== null)
+    || Boolean(lastFlight && supersedingFlightId(lastFlight) !== null)
   );
   let lastFlight: ScoutFlightRecord | null = null;
   let lastFlightId = "";
@@ -1838,7 +1832,7 @@ export async function waitForSpineFlight(
         generation,
         raw,
         index: idx,
-        targetId: supersededReplacementFlightId(candidate),
+        targetId: supersedingFlightId(candidate),
       });
     }
 
@@ -1998,7 +1992,7 @@ export async function waitForSpineFlight(
     const belowFloor =
       (hasObservedGeneration && candidateGeneration < observedGenerationFloor)
       || (hasTrackedFlight && candidateGeneration < trackedGeneration);
-    const replacementId = !exactFlight && !belowFloor ? supersededReplacementFlightId(candidate) : null;
+    const replacementId = !exactFlight && !belowFloor ? supersedingFlightId(candidate) : null;
 
     if (replacementId !== null) {
       let targetForList: { sourceFlightId?: string; flightId: string; generation: number } | null = null;
