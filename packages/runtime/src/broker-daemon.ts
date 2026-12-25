@@ -1086,7 +1086,7 @@ function effectiveGateMode() {
 function trustedPeersForBrokerBaseUrl(baseUrl: string) {
   return trustedPeerStore ? trustedMeshPeersForBrokerUrl(
     baseUrl,
-    Object.values(runtime.snapshot().nodes),
+    Object.values(runtime.peek().nodes),
     trustedPeerStore.listTrustedPeers(),
   ) : [];
 }
@@ -1275,7 +1275,7 @@ const meshHttpService = new BrokerMeshHttpService({
   },
   completeInvocationsForBrokerReply: (message) => messageService.completeInvocationsForBrokerReply(message),
   trackOperatorQuestion: trackMeshOperatorQuestion,
-  localEndpointForActor: (actorId) => Object.values(runtime.snapshot().endpoints).find((endpoint) =>
+  localEndpointForActor: (actorId) => Object.values(runtime.peek().endpoints).find((endpoint) =>
     endpoint.agentId === actorId
     && endpoint.nodeId === nodeId
     && endpoint.state !== "offline"
@@ -1613,7 +1613,7 @@ const deliveryRouter = new BrokerDeliveryRouter({
   resolveRemoteRouteAlias: async (target, caller) => {
     const selector = target.scope?.nodeId?.trim();
     if (!selector) return null;
-    const matches = Object.values(runtime.snapshot().nodes).filter((candidate) =>
+    const matches = Object.values(runtime.peek().nodes).filter((candidate) =>
       candidate.id === selector || candidate.name === selector || candidate.hostName === selector
     );
     if (matches.length !== 1) {
@@ -1668,7 +1668,7 @@ const deliveryRouter = new BrokerDeliveryRouter({
         result.diagnostic?.detail ?? result.detail ?? `alias ${target.alias} did not resolve at ${authority.id}`,
       );
     }
-    const targetAgent = runtime.snapshot().agents[result.binding.target.agentId];
+    const targetAgent = runtime.peek().agents[result.binding.target.agentId];
     if (!targetAgent) {
       throw new BrokerRouteAliasError(
         "alias_target_unavailable",
@@ -1847,7 +1847,7 @@ const rolePasses = sqliteDisabled ? null : new RolePassService({
   openDb: () => openRolesControlPlaneDb(),
   work: workLifecycles,
   runtime,
-  invocations: () => Object.values(runtime.snapshot().invocations),
+  invocations: () => Object.values(runtime.peek().invocations),
   deliver: (request) => deliveryAcceptanceService.accept(request),
   publish: publishEphemeralRuntimeEvent,
   warn: (message, error) => console.warn(message, error ?? ""),
@@ -2167,9 +2167,9 @@ const flightLifecycleService = new BrokerFlightLifecycleService({
     } catch { /* lifecycle must not touch the flight path */ }
     const threadReceipt = agentThreadReceipt({
       previous, flight, invocation, nodeId, now: Date.now(),
-      thread: invocation?.conversationId ? runtime.snapshot().conversations[invocation.conversationId] : undefined,
+      thread: invocation?.conversationId ? runtime.peek().conversations[invocation.conversationId] : undefined,
     });
-    if (threadReceipt && !runtime.snapshot().messages[threadReceipt.id]) {
+    if (threadReceipt && !runtime.peek().messages[threadReceipt.id]) {
       void postConversationMessage(threadReceipt)
         .catch(error => console.error("[openscout-runtime] agent thread receipt failed", error));
     }
@@ -2903,7 +2903,7 @@ const externalSessionService = new BrokerExternalSessionService({
   warn: (message) => console.warn(message),
   connections: () => externalSessionConnections(process.env),
   transport: (connection) => devinSessionTransport(connection),
-  endpoints: () => Object.values(runtime.snapshot().endpoints),
+  endpoints: () => Object.values(runtime.peek().endpoints),
   agent: (id) => runtime.agent(id),
   actor: (id) => runtime.actor(id),
   persistActor: upsertActorDurably,
@@ -2933,7 +2933,7 @@ function resolveLocalEndpointForFlight(
   invocation: InvocationRequest,
   flight: FlightRecord,
 ): AgentEndpoint | undefined {
-  const endpoints = Object.values(runtime.snapshot().endpoints).filter((item) => item.nodeId === nodeId);
+  const endpoints = Object.values(runtime.peek().endpoints).filter((item) => item.nodeId === nodeId);
   const sessionId = flightSessionTrace(flight).at(-1)?.sessionId ?? invocation.execution?.targetSessionId;
   if (sessionId) {
     const exact = endpoints.find((item) => item.agentId === invocation.targetAgentId && item.sessionId === sessionId);
@@ -3680,7 +3680,7 @@ async function createCardlessProjectSessionForDelivery(input: {
     ...(launchArgs.length > 0 ? { launchArgs } : {}),
     ...(input.crewRole?.trim() ? { crewRole: input.crewRole.trim() } : {}),
   });
-  const endpoint = runtime.snapshot().endpoints[registered.endpointId];
+  const endpoint = runtime.peek().endpoints[registered.endpointId];
   if (!endpoint) {
     throw new Error(`cardless session endpoint ${registered.endpointId} was not registered`);
   }
@@ -3701,7 +3701,7 @@ function trustedReachableMeshPeers() {
   const trustedNodeIds = new Set(
     trustedPeerStore?.listTrustedPeers().flatMap((peer) => peer.nodeId ? [peer.nodeId] : []) ?? [],
   );
-  return Object.values(runtime.snapshot().nodes).filter((node) =>
+  return Object.values(runtime.peek().nodes).filter((node) =>
     node.id !== nodeId
     && node.meshId === meshId
     && trustedNodeIds.has(node.id)
@@ -3855,13 +3855,13 @@ async function createProjectSessionForDelivery(
         + ".",
       );
     }
-    const peerRootsNow = (peerNodeId: string) => Object.values(runtime.snapshot().agents).flatMap((agent) => {
+    const peerRootsNow = (peerNodeId: string) => Object.values(runtime.peek().agents).flatMap((agent) => {
       const root = agent.homeNodeId === peerNodeId ? agent.metadata?.projectRoot : undefined;
       return typeof root === "string" && root.trim() ? [root.trim()] : [];
     });
     const suggestion = suggestHostForProjectPath(
       input.projectPath,
-      Object.values(runtime.snapshot().nodes).filter((node) => node.id !== nodeId),
+      Object.values(runtime.peek().nodes).filter((node) => node.id !== nodeId),
       peerRootsNow,
     );
     const peerNotes = started.failures
@@ -3878,7 +3878,7 @@ async function createProjectSessionForDelivery(
         : ". To name the machine, add `--on <host>` (machines and their projects: `scout hosts`)."),
     );
   }
-  const endpoint = runtime.snapshot().endpoints[started.endpoint.id] ?? started.endpoint;
+  const endpoint = runtime.peek().endpoints[started.endpoint.id] ?? started.endpoint;
   const projectName = basename(input.projectPath.trim()) || input.projectPath;
   return {
     kind: "resolved_session" as const,
@@ -3974,7 +3974,7 @@ async function startMeshProjectSessionForPeer(input: MeshProjectSessionStartInpu
       requesterId: input.requesterId?.trim() || "mesh-peer",
       createdAt: Date.now(),
     });
-    const actor = runtime.snapshot().actors[resolved.session.actorId];
+    const actor = runtime.peek().actors[resolved.session.actorId];
     return await recordMeshSessionPeer({
       ok: true as const,
       endpoint: resolved.session.endpoint,
@@ -4414,7 +4414,7 @@ const operatorAttentionService = new BrokerOperatorAttentionService({
     return entry ? rosterNumberText(entry.number) : null;
   },
   agentHarness: (actorId) => {
-    const endpoints = Object.values(runtime.snapshot().endpoints).filter((endpoint) => endpoint.agentId === actorId);
+    const endpoints = Object.values(runtime.peek().endpoints).filter((endpoint) => endpoint.agentId === actorId);
     return (endpoints.find((endpoint) => endpoint.preferred) ?? endpoints[0])?.harness ?? null;
   },
   warn: (message) => console.warn(message),
@@ -4485,7 +4485,7 @@ const permissionService = new BrokerPermissionService({
   warn: (message) => console.warn(message),
   record: recordCollaborationDurably,
   read: id => { const record = runtime.collaborationRecord(id); return record?.kind === "question" ? record : undefined; },
-  requests: () => Object.values(runtime.snapshot().collaborationRecords)
+  requests: () => Object.values(runtime.peek().collaborationRecords)
     .filter((record): record is QuestionRecord => record.kind === "question" && record.state === "open"),
   flight: id => runtime.flightForInvocation(id),
   localInvocation: id => {
@@ -5039,7 +5039,7 @@ const taskService = new BrokerTaskService({
   },
   cancelSupersededFlight: (flight, summary) => cancelSupersededFlight(flight.id, summary),
   forward: async (home, kind, payload) => {
-    const node = runtime.snapshot().nodes[home];
+    const node = runtime.peek().nodes[home];
     if (!node?.capabilities?.includes(SCOUT_TASKS_CAPABILITY) || !node.brokerUrl) throw new Error(`task home ${home} requires ${SCOUT_TASKS_CAPABILITY} and a reachable broker`);
     const wirePayload = kind === "ask" ? { ...(payload as ScoutDeliverRequest), intent: "task_ask" } : payload;
     const response = await daemonMeshPeerFetch(node.brokerUrl, `/v1/mesh/tasks/${kind}`, {
@@ -6050,7 +6050,7 @@ async function forwardRemoteFlightCancel(
 ): Promise<boolean> {
   const remoteHome = remoteFlightHomeNodeId(invocation, flight);
   if (!remoteHome) return false;
-  const peerNode = runtime.snapshot().nodes[remoteHome];
+  const peerNode = runtime.peek().nodes[remoteHome];
   if (!peerNode?.brokerUrl) return false;
   try {
     const response = await daemonMeshPeerFetch(
@@ -6327,7 +6327,7 @@ async function steerBrokerFlight(
         detail: `Flight ${flight.id} is owned by ${remoteHome}, not this broker.`,
       };
     }
-    const peerNode = runtime.snapshot().nodes[remoteHome];
+    const peerNode = runtime.peek().nodes[remoteHome];
     if (!peerNode?.brokerUrl) {
       return {
         ok: false,
@@ -8523,9 +8523,9 @@ try {
       listEdgeExposures: () => a2aExposureReader.listEdgeRoutable(),
       a2aService,
       approvalStore: a2aApprovalStore,
-      getFlight: (flightId) => runtime.snapshot().flights[flightId],
+      getFlight: (flightId) => runtime.peek().flights[flightId],
       findFlightByEdgeTaskId: (edgeTaskId, workloadId, callerPrincipalId) =>
-        Object.values(runtime.snapshot().flights).find(
+        Object.values(runtime.peek().flights).find(
           (flight) =>
             flight.metadata?.a2aEdgeTaskId === edgeTaskId
             && flight.metadata?.a2aWorkloadId === workloadId

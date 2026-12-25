@@ -250,7 +250,13 @@ export class InMemoryControlRuntime implements ControlRuntime {
     return this.retiredActorIds.has(actorId);
   }
 
+  /**
+   * A shallow copy a caller may keep or change. Each call copies all 11
+   * collections, so a read that only looks up or iterates once uses `peek()`.
+   */
   snapshot(): RuntimeRegistrySnapshot {
+    // createRuntimeRegistrySnapshot copies `invocations` while it fills a
+    // missing origin, so that copy is the only one taken.
     return createRuntimeRegistrySnapshot({
       nodes: { ...this.registry.nodes },
       actors: { ...this.registry.actors },
@@ -260,7 +266,7 @@ export class InMemoryControlRuntime implements ControlRuntime {
       bindings: { ...this.registry.bindings },
       messages: captureMessageRecords(this.registry.messages),
       readCursors: { ...this.registry.readCursors },
-      invocations: { ...this.registry.invocations },
+      invocations: this.registry.invocations,
       flights: { ...this.registry.flights },
       collaborationRecords: { ...this.registry.collaborationRecords },
     });
