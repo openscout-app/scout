@@ -17,6 +17,9 @@ import {
 } from "@openscout/protocol";
 import * as z from "zod/v4";
 import SCOUT_MCP_APP_HTML_SHA256 from "./apps/html/manifest.json";
+import type { LedgerRequest } from "./apps/ledger-read.ts";
+import type { WorkLedger } from "./apps/ledger-row.ts";
+import { compactTarget, isUsageEvent, ledgerTitle, toLedgerRow } from "./apps/ledger.ts";
 import { downscaleImageToJpeg, type DownscaledImage } from "./image-downscale.ts";
 import {
   checkpointReviewToolResult,
@@ -400,6 +403,8 @@ export interface ScoutBeforeAfterPair {
 
 export interface ScoutMcpAppsDependencies {
   getFlight: (flightId: string) => Promise<ScoutMcpAppFlightSummary | null>;
+  /** The Work card's rows: this chat's active and recent tasks. Null falls back to the one flight. */
+  readLedger?: (request: LedgerRequest) => Promise<WorkLedger | null>;
   readFlightTail: (input: { sessionId?: string | null; flightId: string; nodeId?: string; limit: number }) => Promise<ScoutMcpAppTailEvent[]>;
   openWork?: (workId: string, origin: string) => Promise<boolean>;
   readCoordinationWork?: (input: WorkQuery) => Promise<CoordinationWorkPage>;
@@ -671,7 +676,7 @@ export function mergeFlightTailEvents(
     for (const ev of lifecycleEvents) {
       if (ev.kind === "lifecycle" || ev.kind === "session") push(ev);
     }
-    for (const ev of nativeEvents) push(ev);
+    for (const ev of nativeEvents) if (!isUsageEvent(ev)) push(ev);
     for (const ev of lifecycleEvents) {
       if (ev.kind === "waiting" || ev.kind === "completed" || ev.kind === "failed" || ev.kind === "cancelled") {
         push(ev);
@@ -681,6 +686,29 @@ export function mergeFlightTailEvents(
 
   combined.sort((a, b) => (a.ts ?? 0) - (b.ts ?? 0));
   return combined.slice(-Math.max(1, limit));
+}
+
+function singleLedgerRow(
+  flight: ScoutMcpAppFlightSummary,
+  { phase, terminal, canCancel, host, harness }: ReturnType<typeof deriveFlightLifecycle>,
+  steps: ScoutMcpAppTailEvent[],
+) {
+  const name = compactTarget(flight.targetAgentId, flight.targetDisplayName);
+  return toLedgerRow({
+    key: flight.id, flightId: flight.id, name, harness, phase, canCancel, steps,
+    title: ledgerTitle(flight.title, null, name, harness),
+    host: host ?? flight.hostName?.replace(/-openscout$/, "") ?? null,
+    startedAt: flight.startedAt ?? null,
+    completedAt: flight.completedAt ?? null,
+    operator: flight.targetAgentId === "operator" && !terminal,
+    wait: flight.waitingOnLabel ? { kind: null, text: flight.waitingOnLabel, since: null } : null,
+    output: flight.output ?? flight.summary ?? null,
+    error: flight.error ?? flight.summary ?? null,
+    parts: [],
+    questions: [],
+    workUrl: flight.workUrl ?? null,
+    followUrl: flight.followUrl ?? null,
+  });
 }
 
 function buildSoloTopologyFromFlight(
@@ -1264,6 +1292,12 @@ export function registerScoutMcpApps(
       inputSchema: z.object({
         flightId: z.string().min(1),
         limit: z.number().int().min(1).max(60).optional(),
+        // Which card asks. With it, the result carries `ledger`: the chat's tasks, or that a newer card has them.
+        card: z.object({
+          at: z.number().positive().optional(),
+          idle: z.boolean().optional(),
+          pinned: z.boolean().optional(),
+        }).optional(),
       }),
       annotations: {
         readOnlyHint: true,
@@ -1273,8 +1307,13 @@ export function registerScoutMcpApps(
       },
       _meta: SCOUT_APP_ONLY_TOOL_META,
     },
-    async ({ flightId, limit }) => {
+    async ({ flightId, limit, card }) => {
       const trimmed = flightId.trim();
+      const ledger = card ? await deps.readLedger?.({ flightId: trimmed, card }) : null;
+      if (ledger) {
+        const text = ledger.superseded ? "A newer Work card lists this task." : `${ledger.rows?.length ?? 0} tasks`;
+        return { content: [{ type: "text" as const, text }], structuredContent: { flightId: trimmed, ledger } };
+      }
       const flight = await deps.getFlight(trimmed);
       const nativeEvents = await deps.readFlightTail({
         flightId: trimmed,
@@ -1288,6 +1327,11 @@ export function registerScoutMcpApps(
       const lifecycle = deriveFlightLifecycle(flight, nativeEvents);
       const lifecycleEvents = synthesizeFlightLifecycleEvents(flight, lifecycle);
       const events = mergeFlightTailEvents(lifecycleEvents, nativeEvents, Math.max(limit ?? 20, 20));
+      if (card) {
+        // Without the stack the card still follows its own task.
+        const single: WorkLedger = { superseded: false, rows: flight ? [singleLedgerRow(flight, lifecycle, events)] : [], more: 0 };
+        return { content: [{ type: "text" as const, text: `Flight ${trimmed}: ${lifecycle.phase}` }], structuredContent: { flightId: trimmed, ledger: single } };
+      }
       const topology = flight?.topology ?? buildSoloTopologyFromFlight(flight, lifecycle);
       const structuredContent = {
         flightId: flight?.id ?? trimmed,

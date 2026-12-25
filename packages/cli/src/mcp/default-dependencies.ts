@@ -1,6 +1,6 @@
 import type { ScoutMcpDependencies } from "./schemas.ts";
 import { isMcpOperatorSender, mcpSessionAgentId } from "./helpers.ts";
-import { deferred, lazyCall } from "./lazy.ts";
+import { deferred, lazyCall, lazyClient } from "./lazy.ts";
 import { type TtlCacheEntry, cachedWithTtl } from "./ttl-cache.ts";
 import type { ScoutMeshOverview } from "../lib/core/mesh/overview.ts";
 import type { loadScoutMachineInventory } from "../lib/core/mesh/recent.ts";
@@ -14,6 +14,7 @@ const agents = deferred(() => import("../lib/core/agents.ts"));
 const board = deferred(() => import("../lib/core/broker/board.ts"));
 const crew = deferred(() => import("../lib/core/crew.ts"));
 const flights = deferred(() => import("../lib/core/broker/flights.ts"));
+const ledgerSource = deferred(() => import("./apps/ledger-source.ts"));
 const labels = deferred(() => import("../lib/core/broker/labels.ts"));
 const messages = deferred(() => import("../lib/core/broker/messages.ts"));
 const meshInventory = deferred(() => import("../lib/core/mesh/recent.ts"));
@@ -333,6 +334,7 @@ export function defaultScoutMcpDependencies(
         return null;
       }
     },
+    ledgerReads: (baseUrl) => lazyClient(async () => (await ledgerSource()).ledgerReads(baseUrl)),
     readLabelBrief: async (label, baseUrl) => (await labels()).readScoutLabelBrief(label, baseUrl),
     readLabelCancelTargets: async (label, requesterId, baseUrl) => (await labels()).readScoutLabelCancelTargets(label, requesterId, baseUrl),
     readLabelFeed: async (label, baseUrl, options) =>

@@ -5,6 +5,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import {
   SCOUT_BUILD_META_KEY,
+  SCOUT_CARD_AT_META_KEY,
   SCOUT_RUNTIME_META_KEY,
   SCOUT_WEB_META_KEY,
   installScoutMcpAppResultMeta,
@@ -47,6 +48,16 @@ describe("installScoutMcpAppResultMeta", () => {
     const plain = server();
     installScoutMcpAppResultMeta(plain, { channel: () => "live", version: "1.0.0" });
     expect((await call(plain, "plain_tool"))._meta).toBeUndefined();
+  });
+
+  test("stamps the results that open a Work card, so a chat's cards keep their order after a reload", async () => {
+    const s = new McpServer({ name: "t", version: "1" });
+    s.registerTool("ask", { inputSchema: z.object({}), _meta: { ui: { resourceUri: "ui://scout/flight-tail.html" } } }, async () => ({ content: [] }));
+    installScoutMcpAppResultMeta(s, { channel: () => "dev", version: "9.9.9" });
+    const before = Date.now();
+    const at = (await call(s, "ask"))._meta?.[SCOUT_CARD_AT_META_KEY] as number;
+    expect(at).toBeGreaterThanOrEqual(before);
+    expect(at).toBeLessThanOrEqual(Date.now());
   });
 
   test("reads the build and web origin on each call, since shared tools change env per connection", async () => {

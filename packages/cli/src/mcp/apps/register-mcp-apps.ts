@@ -14,7 +14,6 @@ import {
   CHECKPOINT_SHOW_MEDIA_TYPE,
   type WorkRunSummary,
   deriveWorkTopology,
-  flightSessionTrace,
   normalizeWorkTopologyPhase,
   type WorkTopologyMember,
 } from "@openscout/protocol";
@@ -23,6 +22,10 @@ import { resolveBrokerSocketPathForBaseUrl } from "@openscout/runtime/client";
 import { readBrokerDecisions } from "../../lib/core/decisions.ts";
 import { readBoardForTool } from "../tools/board-tools.ts";
 import { deferred, lazyCall } from "../lazy.ts";
+import { extractFlightRuntimeMetadata, isPlainObject } from "./flight-metadata.ts";
+import { LedgerCards } from "./ledger-cards.ts";
+import { readWorkLedger } from "./ledger-read.ts";
+import { cleanTitle } from "./ledger.ts";
 import type { ScoutFlightRecord } from "../../lib/core/broker/transport.ts";
 import {
   deriveFlightLifecycle,
@@ -50,6 +53,9 @@ const loadScoutMeshOverview = lazyCall(() => import("../../lib/core/mesh/overvie
 const readObservedSessionBrief = lazyCall(runtimeRead, "readObservedSessionBrief");
 const readObservedSessionFleetRadar = lazyCall(runtimeRead, "readObservedSessionFleetRadar");
 const readObservedSessionRadar = lazyCall(runtimeRead, "readObservedSessionRadar");
+
+/** One registry per process: a host may reconnect while its cards stay on screen. */
+const ledgerCards = new LedgerCards();
 
 export function registerScoutMcpAppSurfaces(
   ctx: McpServerContext,
@@ -93,83 +99,19 @@ export function registerScoutMcpAppSurfaces(
     return appLocalNode;
   };
 
-  const asOptionalNumber = (value: unknown): number | null =>
-    typeof value === "number" && Number.isFinite(value) ? value : null;
-
-  const isPlainObject = (value: unknown): value is Record<string, unknown> =>
-    Boolean(value) && typeof value === "object" && !Array.isArray(value);
-
-  const extractFlightRuntimeMetadata = (flight: ScoutFlightRecord) => {
-    const meta = isPlainObject(flight.metadata) ? flight.metadata : {};
-    const trace = flightSessionTrace(meta as Parameters<typeof flightSessionTrace>[0]);
-    const lastTrace = trace.at(-1);
-    const dispatchAck = isPlainObject(meta.dispatchAck) ? meta.dispatchAck : null;
-    const dispatchOutcome = isPlainObject(meta.dispatchOutcome) ? meta.dispatchOutcome : null;
-    const waitingOn = isPlainObject(meta.waitingOn) ? meta.waitingOn : null;
-    const returnAddress = isPlainObject(meta.returnAddress) ? meta.returnAddress : null;
-
-    const rawTargetSession = metadataStringValue(meta, "targetSessionId");
-    const nonPlaceholderTargetSession =
-      rawTargetSession && !rawTargetSession.startsWith("session-") ? rawTargetSession : null;
-    const sessionId =
-      lastTrace?.sessionId
-      ?? metadataStringValue(dispatchAck ?? undefined, "sessionId")
-      ?? metadataStringValue(meta, "sessionId")
-      ?? nonPlaceholderTargetSession;
-
-    const harness =
-      lastTrace?.harness
-      ?? metadataStringValue(dispatchAck ?? undefined, "harness")
-      ?? metadataStringValue(meta, "harness");
-
-    const lastActivityAt =
-      asOptionalNumber(meta.lastEvidenceAt)
-      ?? asOptionalNumber(meta.lastActivityAt)
-      ?? asOptionalNumber(lastTrace?.lastAcknowledgedAt)
-      ?? asOptionalNumber(dispatchAck?.acknowledgedAt);
-
-    const acknowledgedAt =
-      asOptionalNumber(dispatchAck?.acknowledgedAt)
-      ?? asOptionalNumber(lastTrace?.startedAt);
-
-    const workId =
-      metadataStringValue(meta, "workId")
-      ?? metadataStringValue(meta, "collaborationRecordId");
-
-    const conversationId =
-      metadataStringValue(meta, "conversationId")
-      ?? metadataStringValue(returnAddress ?? undefined, "conversationId");
-
-    const waitingOnLabel =
-      metadataStringValue(waitingOn ?? undefined, "label")
-      ?? metadataStringValue(waitingOn ?? undefined, "reason");
-
-    const dispatchReason =
-      metadataStringValue(dispatchOutcome ?? undefined, "reason")
-      ?? metadataStringValue(dispatchOutcome ?? undefined, "status");
-
-    return {
-      sessionId,
-      harness,
-      lastActivityAt,
-      acknowledgedAt,
-      workId,
-      conversationId,
-      waitingOnLabel,
-      dispatchReason,
-    };
-  };
-
   const toAppFlightSummary = async (
     brokerUrl: string,
     flight: ScoutFlightRecord,
   ): Promise<ScoutMcpAppFlightSummary> => {
     const runtimeMeta = extractFlightRuntimeMetadata(flight);
-    const [invocationContext, localNode] = await Promise.all([
+    const [invocationContext, localNode, workTitle] = await Promise.all([
       flight.invocationId
         ? readAppInvocationContext(brokerUrl, flight.invocationId)
         : Promise.resolve({ prompt: null, targetNodeId: null }),
       readAppLocalNode(brokerUrl),
+      runtimeMeta.workId
+        ? ctx.deps.ledgerReads?.(brokerUrl).workTitle(runtimeMeta.workId, runtimeMeta.conversationId).catch(() => null)
+        : null,
     ]);
     const targetNodeId = invocationContext.targetNodeId
       ?? metadataStringValue(flight.metadata, "targetNodeId");
@@ -193,7 +135,7 @@ export function registerScoutMcpAppSurfaces(
       id: flight.id,
       invocationId: flight.invocationId,
       workId: runtimeMeta.workId,
-      title: metadataStringValue(flight.metadata, "title"),
+      title: cleanTitle(workTitle) ?? metadataStringValue(flight.metadata, "title"),
       targetDisplayName: metadataStringValue(flight.metadata, "targetDisplayName"),
       requesterId: flight.requesterId ?? null,
       targetAgentId: flight.targetAgentId,
@@ -259,6 +201,29 @@ export function registerScoutMcpAppSurfaces(
       const flight = await ctx.deps.getFlight(brokerUrl, flightId);
       if (!flight) return null;
       return toAppFlightSummary(brokerUrl, flight);
+    },
+    // The stack names other tasks of the chat and the operator's open questions, so a guest never reads it.
+    readLedger: ctx.remotePrincipal ? undefined : async (request) => {
+      const brokerUrl = ctx.deps.resolveBrokerUrl();
+      const reads = ctx.deps.ledgerReads?.(brokerUrl);
+      if (!reads) return null;
+      return readWorkLedger({
+        invocation: (id) => reads.invocation(id),
+        asksFrom: (requesterId, limit) => reads.asksFrom(requesterId, limit),
+        latestFlight: (invocationId) => reads.latestFlight(invocationId),
+        workTitle: (workId, conversationId) => reads.workTitle(workId, conversationId),
+        openQuestions: () => reads.openQuestions(),
+        run: (rootWorkId) => reads.run(rootWorkId),
+        nativeSession: (endpointId) => reads.nativeSession(endpointId),
+        steps: (input) => reads.steps(input),
+        flight: (flightId) => ctx.deps.getFlight(brokerUrl, flightId),
+        links: ({ flight, workId, conversationId }) => {
+          const { links, followUrl } = buildScoutFollowArtifacts({
+            flight, workId, conversationId, workItem: null, targetAgentId: flight.targetAgentId,
+          }, ctx.call().env);
+          return { workUrl: links.work ?? null, followUrl: followUrl ?? links.follow ?? null };
+        },
+      }, ledgerCards, request);
     },
     cancelFlight: (flightId) => cancelScoutFlight(ctx.deps.resolveBrokerUrl(), flightId),
     readFlightTail: async ({ sessionId, flightId, nodeId, limit }) => {

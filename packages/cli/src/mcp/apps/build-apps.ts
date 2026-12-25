@@ -11,6 +11,7 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { cardCss } from "./card-css.ts";
+import { ledgerCss } from "./ledger-css.ts";
 import { pruneCss } from "./prune-css.ts";
 
 const dir = dirname(fileURLToPath(import.meta.url));
@@ -34,7 +35,7 @@ async function bundleScript(entry: string): Promise<string> {
 }
 
 /** A card page: the card stylesheet, pruned to what the client uses, and one bundled client. */
-function wrapCard(title: string, scriptCode: string, work = false): string {
+function wrapCard(title: string, scriptCode: string, work = false, css = cardCss()): string {
   const constraints = work ? `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'none'; frame-src 'none'; base-uri 'none'; form-action 'none'" />
 <style>
 .card{--scout-divider:var(--c-line);--scout-count:var(--c-ink)}
@@ -48,7 +49,7 @@ function wrapCard(title: string, scriptCode: string, work = false): string {
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 ${constraints}<title>${title}</title>
-<style>${pruneCss(cardCss(), scriptCode)}</style>
+<style>${pruneCss(css, scriptCode)}</style>
 </head>
 <body>
 <div id="app"></div>
@@ -75,7 +76,8 @@ mkdirSync(htmlDir, { recursive: true });
 const manifest: Record<string, string> = {};
 const sizes: string[] = [];
 for (const [fileName, title, entry] of pages) {
-  const html = wrapCard(title, await bundleScript(entry), fileName === "work.html");
+  const html = wrapCard(title, await bundleScript(entry), fileName === "work.html",
+    fileName === "flight-tail.html" ? cardCss() + ledgerCss() : undefined);
   writeFileSync(resolve(htmlDir, fileName), html, "utf8");
   manifest[fileName] = createHash("sha256").update(html, "utf8").digest("hex");
   sizes.push(`${fileName}=${Buffer.byteLength(html)}B`);

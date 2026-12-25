@@ -196,7 +196,7 @@ multi-tenant or compliance boundary. Model inference remains with your provider.
 
 | Surface | Resource | Triggered by |
 | --- | --- | --- |
-| Flight Tail | `ui://scout/flight-tail.html` | `ask`, `flight_get`, `wait` |
+| Work | `ui://scout/flight-tail.html` | `ask`, `work_start`, `flight_get`, `wait` |
 | Session Radar and Mesh | `ui://scout/radar.html` | `session_radar`, `session_peek`, `host_list` |
 | Rooms and Inbox | `ui://scout/rooms.html` | `message_inbox`, `message_channel`, `broker_feed`, `room_read`, `room_convene`, `chat_status`, `chat_catch_up` |
 | Computer Viewport and Window Stage | `ui://scout/viewport.html` | `scua_status`, `scua_drive_status`, `scua_screenshot`, `scua_layer_snapshot`, `scua_wm_windows` |

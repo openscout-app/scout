@@ -428,7 +428,7 @@ function normalizeReadCursorRecord(raw: Record<string, unknown>): { key: string;
   };
 }
 
-function normalizeFlightRecord(raw: Record<string, unknown>): FlightRecord | null {
+export function normalizeFlightRecord(raw: Record<string, unknown>): FlightRecord | null {
   if (typeof raw.id !== "string" || !raw.id.trim()) return null;
   const targetAgentId =
     typeof raw.targetAgentId === "string" && raw.targetAgentId.trim()
@@ -467,7 +467,7 @@ function normalizeMessageRecord(raw: Record<string, unknown>): MessageRecord | n
   };
 }
 
-function normalizeInvocationRecord(raw: Record<string, unknown>): InvocationRequest | null {
+export function normalizeInvocationRecord(raw: Record<string, unknown>): InvocationRequest | null {
   if (typeof raw.id !== "string" || !raw.id.trim()) return null;
   const targetAgentId =
     typeof raw.targetAgentId === "string" && raw.targetAgentId.trim()
