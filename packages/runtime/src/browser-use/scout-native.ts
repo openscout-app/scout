@@ -2470,9 +2470,13 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
     if (!validatedUrl.ok) {
       throw new Error(validatedUrl.error);
     }
-    const safeUrl = validatedUrl.url;
-    const safeProfileDir = regularOptions?.profileDirectory
-      ? validateChromeProfileDirectory(regularOptions.profileDirectory)
+    return launchRegularWindow(validatedUrl.url, regularOptions?.profileDirectory);
+  }
+
+  // Extension settings are a fixed setup destination, never a caller-supplied URL.
+  async function launchRegularWindow(safeUrl: string, directory?: string) {
+    const safeProfileDir = directory
+      ? validateChromeProfileDirectory(directory)
       : undefined;
     if (!safeProfileDir) {
       throw new Error("Regular Chrome open requires a concrete --profile-directory (refusing profile-less launch).");
@@ -3044,7 +3048,7 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
       } catch (error) {
         const hint = chromeAccessHint(error, platform, env);
         steps.push(hint
-          ? { id: "access", status: "failed", detail: "Cannot inspect Chrome profiles.", next: hint }
+          ? { id: "access", status: "failed", detail: "macOS TCC denied Chrome User Data access (profile inventory only; paired Companion still works).", next: hint }
           : { id: "profile", status: "failed", detail: String(error), next: "Check the Chrome profile directory and retry setup." });
       }
       return { profileDirectory: requested, steps };
@@ -3056,8 +3060,9 @@ export function createScoutNativeBrowserAdapter(options: ScoutNativeBrowserOptio
         && scoutMatch(await readRegularChromeProfiles(chromeUserDataDir, { platform }), "Scout")?.directory !== directory) {
         throw new Error(`Refusing to open '${directory}': not a Scout profile folder.`);
       }
-      const opener = options.openRegularUrl ?? defaultOpenRegularUrl;
-      await opener("about:blank", { profileDirectory: directory, profileScope: "scout-scoped" });
+      const settings = "chrome://extensions/";
+      if (!options.openRegularUrl) return launchRegularWindow(settings, directory);
+      await options.openRegularUrl(settings, { profileDirectory: directory, profileScope: "scout-scoped" });
     },
 
     async resolveProfileDirectory(profile: string): Promise<string | null> {

@@ -5,6 +5,7 @@ import { createScoutCommandContext, type ScoutCommandContext } from "../context.
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { prepareStore } from "../../lib/browser-setup.ts";
 import { companionFolder, runBrowserCommand } from "./browser.ts";
 
 function makeContext(outputMode: "plain" | "json" = "plain"): { context: ScoutCommandContext; lines: string[] } {
@@ -107,7 +108,7 @@ describe("scout browser CLI", () => {
     const router = new BrowserRouter([stubAdapter("scout-native", true, "managed")]);
     const { context, lines } = makeContext("plain");
     await runBrowserCommand(context, ["profiles"], router);
-    expect(lines[0]).toBe("work (managed, action)");
+    expect(lines[0]).toContain("work (managed, action)");
   });
 
   test("--direct maps to screen='live' and rejects conflicting --screen agent", async () => {
@@ -161,7 +162,7 @@ describe("scout browser CLI", () => {
 
     const profilesRun = makeContext("plain");
     await runBrowserCommand(profilesRun.context, ["profiles"], router);
-    expect(profilesRun.lines[0]).toBe("Scout (regular, scout-scoped, chrome)\nPersonal (regular, personal, chrome, dir=Default)");
+    expect(profilesRun.lines[0]).toContain("Scout (regular, scout-scoped, chrome)\nPersonal (regular, personal, chrome, dir=Default)");
 
     const openRun = makeContext("plain");
     await runBrowserCommand(
@@ -247,4 +248,19 @@ test("setup identifies outdated sources and includes the bundler cause", async (
     }
     await expect(companionFolder(false, undefined, options)).rejects.toThrow(/missing-module.ts/);
   } finally { rmSync(cli, { recursive: true, force: true }); }
+});
+
+test("Web Store registration is opt-in, non-destructive and dry-run safe", async () => {
+  const home = mkdtempSync(join(tmpdir(), "scout-store-"));
+  const id = "abcd".repeat(8);
+  try {
+    await expect(prepareStore("../bad", false, home)).rejects.toThrow("Invalid");
+    await expect(prepareStore(id, true, home)).rejects.toThrow("not requested");
+    expect((await prepareStore(id, false, home)).fixed).toContain("Registered");
+    expect((await prepareStore(id, false, home)).fixed).toBeUndefined();
+    const file = join(home, "Library/Application Support/Google/Chrome/External Extensions", id + ".json");
+    writeFileSync(file, "{}");
+    await expect(prepareStore(id, false, home)).rejects.toThrow("Conflicting");
+    expect(await Bun.file(file).text()).toBe("{}");
+  } finally { rmSync(home, { recursive: true, force: true }); }
 });

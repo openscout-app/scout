@@ -29,7 +29,7 @@ import {
 import { managedAppInstall, recordManagedInstall, type ManagedInstallInput } from "@openscout/runtime/managed-installs";
 import type { ScoutCommandContext } from "../context.ts";
 import { ScoutCliError } from "../errors.ts";
-import { NATIVE_CANDIDATE_SOURCE_REPOSITORIES } from "../native-source.ts";
+import { NATIVE_CANDIDATE_SOURCE_REPOSITORIES } from "../../lib/native-source.ts";
 import { runInstallAll, type InstallAllDependencies } from "./install-all.ts";
 
 export const OPENSCOUT_RELEASE_OWNER = "openscout-app";

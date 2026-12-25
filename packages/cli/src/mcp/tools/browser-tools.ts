@@ -1,8 +1,10 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import * as z from "zod/v4";
-import { BROWSER_ADAPTER_IDS, type BrowserReceipt } from "@openscout/protocol";
+import { BROWSER_ADAPTER_IDS, type BrowserActionRequest } from "@openscout/protocol";
+import type { BrowserResult, ScoutProfileSetupRunner } from "../../lib/browser-setup.ts";
 import { deferred, lazyClient, type LazyClient } from "../lazy.ts";
 
+const setupModule = deferred(() => import("../../lib/browser-setup.ts"));
 const browserUse = deferred(() => import("@openscout/runtime/browser-use"));
 
 type BrowserRouter = InstanceType<Awaited<ReturnType<typeof browserUse>>["BrowserRouter"]>;
@@ -22,8 +24,8 @@ const routingAuthSchema = {
   allowPersonalProfile: z.boolean().optional(),
 };
 
-function formatReceipt(receipt: BrowserReceipt) {
-  const next = (receipt.data as { next?: unknown } | undefined)?.next;
+function formatReceipt(receipt: BrowserResult) {
+  const next = receipt.next ?? (receipt.data as { next?: unknown } | undefined)?.next;
   const payload = typeof next === "string" ? { ...receipt, next } : receipt;
   return {
     content: [{ type: "text" as const, text: JSON.stringify(payload, null, 2) }],
@@ -38,9 +40,15 @@ function formatReceipt(receipt: BrowserReceipt) {
  */
 export function registerBrowserTools(
   server: McpServer,
-  router: BrowserToolRouter | LazyClient<BrowserToolRouter> = lazyClient<BrowserToolRouter>(async () => (await browserUse()).createDefaultBrowserRouter()),
+  providedRouter?: BrowserToolRouter | LazyClient<BrowserToolRouter>,
   defaultDriverId = "scout-mcp",
+  injectedSetup?: ScoutProfileSetupRunner,
 ): void {
+  const router = providedRouter ?? lazyClient<BrowserToolRouter>(async () => (await browserUse()).createDefaultBrowserRouter());
+  const setup: ScoutProfileSetupRunner = async options => injectedSetup
+    ? injectedSetup(options)
+    : (await setupModule()).defaultScoutProfileSetup(providedRouter ? { dryRun: true } : options);
+  const execute = async (request: BrowserActionRequest) => (await setupModule()).executeBrowser(router, request, setup);
   server.registerTool(
     "scua_browser_status",
     {
@@ -49,9 +57,12 @@ export function registerBrowserTools(
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
     },
     async () => {
-      const [adapters, lease] = [await router.health(), await router.currentLease()];
+      const { statusAdapters, readiness } = await setupModule();
+      const adapters = statusAdapters(await router.health());
+      const lease = await router.currentLease();
+      const summary = readiness(adapters, await setup({ dryRun: true }));
       return {
-        content: [{ type: "text" as const, text: JSON.stringify({ adapters, lease }, null, 2) }],
+        content: [{ type: "text" as const, text: JSON.stringify({ adapters, lease, readiness: summary }, null, 2) }],
       };
     },
   );
@@ -61,10 +72,10 @@ export function registerBrowserTools(
     {
       description: "List Chrome profiles available to Scout: normal Chrome profiles split into Scout-scoped profiles (Mode 1 default, e.g. 'Scout') and personal profiles (Mode 2, requires explicit permission), plus any isolated managed CDP profiles.",
       inputSchema: {},
-      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
     },
     async () => {
-      const receipt = await router.execute({
+      const receipt = await execute({
         action: "profiles",
         driverId: defaultDriverId,
         adapter: "scout-native",
@@ -76,7 +87,7 @@ export function registerBrowserTools(
   server.registerTool(
     "scua_browser_open",
     {
-      description: "Open a URL in a real non-headless browser through Scout. Normal Google Chrome has two modes and is never relaunched with a separate user data folder: (1) the Scout profile (default; mode='regular', profile 'Scout', a peer of the operator's own profiles), driven by the Scout Browser Companion extension installed in that profile only, and (2) the operator's own profile on purpose (mode='regular' + profile + allowPersonalProfile=true or a personal-profile lease), only where the operator set the extension up as a personal profile. Without the extension, open still works and the receipt says what is missing (`scout browser setup --dry-run` checks). Managed Chrome on an optional separate Chromium-family browser defaults to Virtual Agent Space (pass direct=true or screen='live' for direct CDP).",
+      description: "Open a URL in a real non-headless browser through Scout. Normal Google Chrome has two modes and is never relaunched with a separate user data folder: (1) the Scout profile (default; mode='regular', profile 'Scout', a peer of the operator's own profiles), driven by the Scout Browser Companion extension installed in that profile only, and (2) the operator's own profile on purpose (mode='regular' + profile + allowPersonalProfile=true or a personal-profile lease), only where the operator set the extension up as a personal profile. Scout prepares Companion when missing and reports remaining approvals. Managed Chrome on an optional separate Chromium-family browser defaults to Virtual Agent Space (pass direct=true or screen='live' for direct CDP).",
       inputSchema: {
         url: z.string().url(),
         direct: z.boolean().optional(),
@@ -90,7 +101,12 @@ export function registerBrowserTools(
     },
     async (args) => {
       if (args.direct && args.screen === "agent") {
+        const summary = (await setupModule()).readiness(await router.health(), await setup({ dryRun: true }));
+        summary.next = "Choose direct browsing or the agent screen, not both.";
+        summary.needsApproval = [];
+        summary.notWorking.unshift("Conflicting screen options.");
         return formatReceipt({
+          readiness: summary, next: summary.next,
           ok: false,
           action: "open",
           adapter: args.adapter ?? "scout-native",
@@ -100,7 +116,7 @@ export function registerBrowserTools(
           at: Date.now(),
         });
       }
-      const receipt = await router.execute({
+      const receipt = await execute({
         action: "open",
         driverId: defaultDriverId,
         url: args.url,
@@ -126,10 +142,10 @@ export function registerBrowserTools(
       inputSchema: {
         ...routingAuthSchema,
       },
-      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
     },
     async (args) => {
-      const receipt = await router.execute({
+      const receipt = await execute({
         action: "tabs",
         driverId: defaultDriverId,
         adapter: args.adapter,
@@ -152,10 +168,10 @@ export function registerBrowserTools(
         url: z.string().optional(),
         secretCutoffOrigins: z.array(z.string()).optional(),
       },
-      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
     },
     async (args) => {
-      const receipt = await router.execute({
+      const receipt = await execute({
         action: "snapshot",
         driverId: defaultDriverId,
         adapter: args.adapter,
@@ -183,7 +199,7 @@ export function registerBrowserTools(
       },
     },
     async (args) => {
-      const receipt = await router.execute({
+      const receipt = await execute({
         action: "click",
         driverId: defaultDriverId,
         selector: args.selector,
@@ -212,7 +228,7 @@ export function registerBrowserTools(
       },
     },
     async (args) => {
-      const receipt = await router.execute({
+      const receipt = await execute({
         action: "fill",
         driverId: defaultDriverId,
         selector: args.selector,
@@ -244,7 +260,7 @@ export function registerBrowserTools(
       },
     },
     async (args) => {
-      const receipt = await router.execute({
+      const receipt = await execute({
         action: "resize",
         driverId: defaultDriverId,
         viewport: args.width && args.height
@@ -280,7 +296,7 @@ export function registerBrowserTools(
       },
     },
     async (args) => {
-      const receipt = await router.execute({
+      const receipt = await execute({
         action: "screenshot",
         driverId: defaultDriverId,
         adapter: args.adapter,
@@ -308,7 +324,7 @@ export function registerBrowserTools(
       },
     },
     async (args) => {
-      const receipt = await router.execute({
+      const receipt = await execute({
         action: "close",
         driverId: defaultDriverId,
         scope: args.scope,
