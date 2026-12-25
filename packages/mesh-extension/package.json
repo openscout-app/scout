@@ -4,7 +4,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "check": "bun ../../scripts/typecheck.mjs",
+    "check": "bun ../../scripts/typecheck.mjs && bun ../../scripts/typecheck.mjs -p tsconfig.test.json",
     "test": "bun test src",
     "build": "bun run scripts/build.ts",
     "sync:core-tools": "bun scripts/sync-core-tools.ts"

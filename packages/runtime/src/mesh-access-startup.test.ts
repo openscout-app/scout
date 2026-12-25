@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { mkdtempSync, chmodSync, mkdirSync, rmSync, readFileSync } from "node:fs";
+import { mkdtempSync, chmodSync, mkdirSync, rmSync, readFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { protectAccessDirectories, removeLocalAdminEnvironment, requireProtectedAccessState } from "./mesh-access-startup.js";
@@ -22,7 +22,24 @@ test("policy database independently requires protected mode and owner-only state
 });
 
 test("HTTP handlers consume gate classification and never derive operator authority from raw socket addresses", () => {
-  for (const path of ["broker-http-router.ts", "broker-access-http-routes.ts", "broker-guest-http-routes.ts", "broker-mesh-http-service.ts", "broker-request-context.ts"]) {
+  const routeFamilies = [
+    "broker-board-http-routes.ts",
+    "broker-conversation-http-routes.ts",
+    "broker-delivery-http-routes.ts",
+    "broker-directory-http-routes.ts",
+    "broker-dispatch-http-routes.ts",
+    "broker-host-http-routes.ts",
+    "broker-mesh-http-routes.ts",
+    "broker-operator-http-routes.ts",
+    "broker-session-control-http-routes.ts",
+    "broker-session-read-http-routes.ts",
+    "broker-work-http-routes.ts",
+    "broker-http-route-context.ts",
+    "broker-http-route-helpers.ts",
+  ];
+  // These modules must exist: a rename may not drop one out of the check.
+  for (const path of routeFamilies) expect(existsSync(join(import.meta.dir, path)), path).toBe(true);
+  for (const path of [...routeFamilies, "broker-http-router.ts", "broker-access-http-routes.ts", "broker-guest-http-routes.ts", "broker-mesh-http-service.ts", "broker-request-context.ts"]) {
     let source: string;
     try { source = readFileSync(join(import.meta.dir, path), "utf8"); } catch { continue; }
     expect(source).not.toMatch(/request\.socket|req\.socket|\.socket\?\.remoteAddress|socket\.remoteAddress/);

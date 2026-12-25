@@ -65,7 +65,7 @@ describe("extract-rust-protocol-spec", () => {
     expect(spec.impls[0]?.methods.map((method) => method.name)).toEqual(["start"]);
     expect(spec.macros.map((macro) => macro.name)).toEqual(["v2_enum_from_core"]);
     expect(spec.functions.map((fn) => fn.name)).toEqual(["reject_server_request"]);
-    expect(spec.responsibilities).toContain("requires explicit server-request resolution or rejection");
+    expect<string[]>(spec.responsibilities).toContain("requires explicit server-request resolution or rejection");
   });
 
   test("renders a markdown summary", () => {

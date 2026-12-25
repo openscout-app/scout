@@ -272,12 +272,12 @@ describe("A2A protocol mapping", () => {
       posture: "approve-on-effect", cardVisibility: "members", offlineQueue: "reject",
     } as const;
     expect(buildScopedA2AUrl(exposure, "https://a2a.openscout.app")).toBe(url);
-    const scoutCard: ScoutAgentCard = {
+    const scoutCard = {
       id: "agent.local", agentId: "agent.local", definitionId: "agent", displayName: "Reviewer", handle: "reviewer",
       projectRoot: "/private/project", currentDirectory: "/private/project", harness: "claude", transport: "tmux",
       createdAt: 1, brokerRegistered: true, exposure,
       provider: { organization: "Acme", url: "https://acme.invalid" },
-    };
+    } as Omit<ScoutAgentCard, "returnAddress"> as ScoutAgentCard;
     const strict = a2aAgentCardFromScoutCard(scoutCard, { url, wireFormat: "strict" });
     readCard(JSON.parse(JSON.stringify(strict)));
     expect(projectA2APart({ url: `${url}/report` }, { strict: true })).toEqual({ url: `${url}/report` });
@@ -299,7 +299,7 @@ describe("A2A protocol mapping", () => {
   });
 
   test("an unexposed agent has no scoped URL and its strict card carries no local selectors", () => {
-    const scoutCard: ScoutAgentCard = {
+    const scoutCard = {
       id: "agent.local", agentId: "agent.local", definitionId: "agent", displayName: "Local", handle: "local",
       selector: "@local", projectRoot: "/private/project", currentDirectory: "/private/project",
       harness: "claude", transport: "tmux", sessionId: "private-session", createdAt: 1, brokerRegistered: true,
@@ -308,7 +308,7 @@ describe("A2A protocol mapping", () => {
         workloadId: "wl_local", scope: "machine", posture: "approve-on-effect",
         cardVisibility: "private", offlineQueue: "reject",
       },
-    };
+    } as Omit<ScoutAgentCard, "returnAddress"> as ScoutAgentCard;
     expect(buildScopedA2AUrl(scoutCard.exposure!, "https://a2a.openscout.app")).toBeNull();
     const strict = a2aAgentCardFromScoutCard(scoutCard, { url: "http://127.0.0.1:43110/a2a", strict: true });
     readCard(JSON.parse(JSON.stringify(strict)));

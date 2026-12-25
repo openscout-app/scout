@@ -22,7 +22,7 @@ function makeInvocation(input: Partial<InvocationRequest> = {}): InvocationReque
     stream: false,
     createdAt: 1_000,
     ...input,
-  };
+  } as InvocationRequest;
 }
 
 function makeFlight(input: Partial<FlightRecord> = {}): FlightRecord {

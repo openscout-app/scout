@@ -26,7 +26,7 @@ describe("withClaudeCredential", () => {
     const secret = fakeSecret("echo fake-claude-token-one");
     const env = { PATH: "/bin", [SECRET_COMMAND_ENV]: secret.command };
     const [first, second] = await Promise.all([withClaudeCredential(env), withClaudeCredential(env)]);
-    expect(first).toEqual({ ...env, [CLAUDE_TOKEN_KEY]: "fake-claude-token-one" });
+    expect<unknown>(first).toEqual({ ...env, [CLAUDE_TOKEN_KEY]: "fake-claude-token-one" });
     expect(second).toEqual(first);
     expect(env).not.toHaveProperty(CLAUDE_TOKEN_KEY);
     expect(secret.calls()).toEqual([`get ${CLAUDE_TOKEN_KEY}`]);

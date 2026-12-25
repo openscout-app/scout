@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { EventEmitter } from "node:events";
 import type { ChildProcess } from "node:child_process";
 import { readFileSync } from "node:fs";
+import { delegatedRouteInventory } from "./broker-route-inventory.js";
 import { createRoomListeningSupervisor } from "./room-listening-supervisor.js";
 
 test("base child has bounded backoff, one error/exit retry, and owned shutdown", async () => {
@@ -38,7 +39,9 @@ test("only base owns listener; broker contains no listening registration or time
   expect(read("sqlite-store.ts")).not.toContain("recordChatListeningChange");
   expect(read("room-listening-service.ts")).not.toContain("control-plane.sqlite");
   expect(read("room-listening-service.ts")).toContain("createRoomHttpSource");
-  expect(read("broker-http-router.ts")).not.toContain("handleChatListeningRoute");
+  const { sources } = delegatedRouteInventory(file => read(file));
+  expect(sources.size).toBeGreaterThan(1);
+  for (const [file, source] of sources) expect(source, file).not.toContain("handleChatListeningRoute");
   expect(read("../bin/openscout-runtime.mjs")).toContain('listening: resolve(sourceDir, "room-listening-daemon.ts")');
 });
 

@@ -117,6 +117,20 @@ macOS it also runs at utility priority. One check runs at a time for each user,
 in its own queue. Use the `check` script instead of calling `tsc` directly.
 TypeScript 5 stays for package builds and for scripts that use the compiler API.
 
+Tests are typechecked too, through `tsconfig.test.json`, in every package except
+`runtime` and `pairing`. Those two still have old type errors in their tests.
+
+### Keep entry points small
+
+`bun run check:entry-graphs` counts the source files that each guarded entry
+loads: `@openscout/protocol`, `@openscout/client` and the runtime facades. Type
+imports do not count. If a budget fails, use `import type` or import a narrower
+module. Raise the budget in `scripts/check-entry-graphs.mjs` only when the entry
+is meant to load more. Add `--list` to print every count.
+
+`bun run check:harness-fence` holds the number of harness and model names
+written in core files. New ones belong in a harness adapter.
+
 ### Share a local build slot across worktrees
 
 On macOS and Linux, wrap heavy foreground builds in the same per-user queue.

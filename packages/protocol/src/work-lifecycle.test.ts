@@ -10,10 +10,12 @@ import {
   validateWorkLifecycle,
   workLifecycleToXState,
   type WorkLifecycle,
+  type WorkMoveInput,
 } from "./work-lifecycle.js";
 
 const machine = compileWorkLifecycle(DEFAULT_WORK_LIFECYCLE);
-const item = (over: Record<string, unknown> = {}) => ({ state: "open" as const, ownerId: null, labels: [], waitingOn: null, ...over });
+// Stored rows carry null where the record type leaves the field out.
+const item = (over: Record<string, unknown> = {}) => ({ state: "open", ownerId: null, labels: [], waitingOn: null, ...over }) as unknown as WorkMoveInput["item"];
 
 describe("work lifecycle", () => {
   test("default lifecycle is valid and maps states to primary stations", () => {
@@ -231,7 +233,7 @@ describe("work lifecycle", () => {
     const capped: WorkLifecycle = { ...doc, maxRounds: 2 };
     const cappedCompiled = compileWorkLifecycle(capped);
     expect(decideWorkMove(cappedCompiled, {
-      item: { state: "open" as const, ownerId: "a", labels: [], waitingOn: null },
+      item: item({ ownerId: "a" }),
       to: "authoring",
       moverId: "a",
       round: 3,

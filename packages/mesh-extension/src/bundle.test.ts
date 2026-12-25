@@ -46,7 +46,7 @@ test('bridge parser bounds frames, transport cancellation reaches SDK and duplic
 });
 test('approvals converts a label to an active canonical key and persists through HTTP only',async()=>{
   const key='a'.repeat(64);let config={share:[] as string[],watch:false};const writes:any[]=[];
-  const client=new RuntimeHttpClient({brokerUrl:'http://127.0.0.1:1',fetch:(async(input,init)=>{const p=new URL(String(input)).pathname;if(p.includes('approvals')){if(init?.body){config=JSON.parse(String(init.body));writes.push(config);}return Response.json(config);}return Response.json({peers:[{keyId:key,label:'my-peer',fingerprint:'osc1:test',nodeId:'peer'}]});}) as typeof fetch});
+  const client=new RuntimeHttpClient({brokerUrl:'http://127.0.0.1:1',fetch:(async(input:string,init?:RequestInit)=>{const p=new URL(String(input)).pathname;if(p.includes('approvals')){if(init?.body){config=JSON.parse(String(init.body));writes.push(config);}return Response.json(config);}return Response.json({peers:[{keyId:key,label:'my-peer',fingerprint:'osc1:test',nodeId:'peer'}]});}) as unknown as typeof fetch});
   selectRuntimeClient(client);const ctx:any={output:{writeValue:()=>{},writeText:()=>{}}};
   try{await runMeshApprovalsCommand(ctx,['share','my-peer']);await runMeshApprovalsCommand(ctx,['unshare','my-peer']);expect(writes).toEqual([{share:[key],watch:false},{share:[],watch:false}]);}finally{selectRuntimeClient(undefined);}
 });
@@ -82,7 +82,7 @@ test('relay pins full principals, rejects agent-only envelopes and serves all co
   const original=globalThis.WebSocket;const sent:any[]=[];let socket:any;
   class Socket extends EventTarget {static OPEN=1;readyState=1;constructor(){super();socket=this;}send(s:string){sent.push(JSON.parse(s));}close(){this.readyState=3;} frame(value:any){this.dispatchEvent(new MessageEvent('message',{data:JSON.stringify(value)}));}}
   globalThis.WebSocket=Socket as any;const {startScoutMeshMcpBridge}=await import('./mesh-bridge.ts');
-  const client=new RuntimeHttpClient({brokerUrl:'http://127.0.0.1:1',fetch:(async()=>new Response('refused',{status:503})) as typeof fetch});
+  const client=new RuntimeHttpClient({brokerUrl:'http://127.0.0.1:1',fetch:(async()=>new Response('refused',{status:503})) as unknown as typeof fetch});
   let handle:Awaited<ReturnType<typeof startScoutMeshMcpBridge>>|undefined;
   try{
     handle=await startScoutMeshMcpBridge({relayUrl:'https://relay.invalid',token:'fixture-secret',senderId:'unused',currentDirectory:dir,client,toolNames:(await import('@openscout/protocol')).SCOUT_MCP_CORE_TOOL_NAMES.slice()});

@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
-import { SCOUT_MCP_CORE_TOOL_NAMES, SCOUT_TASKS_CAPABILITY, type FlightRecord, type InvocationRequest, type McpEventPrincipal } from '@openscout/protocol';
+import { SCOUT_MCP_CORE_TOOL_NAMES, SCOUT_TASKS_CAPABILITY, type FlightRecord, type InvocationRequest, type McpEventPrincipal, type TracedInvocationRequest } from '@openscout/protocol';
 import { CoreHttpAdapter, selectCoreTools } from './core-http-mcp.ts';
 import { RuntimeHttpClient } from './http-client.ts';
 import { localAdminProof } from './local-admin-proof.ts';
@@ -37,7 +37,7 @@ function fixture() {
       : path === '/v1/collaboration/records' && !body ? Object.values(snap.collaborationRecords ?? {})
       : path === '/v1/snapshot' ? snap : path.startsWith('/v1/flights/') ? {flight:snap.flights[decodeURIComponent(path.slice('/v1/flights/'.length))]} : path === '/v1/node' ? {nodeId:'node',capabilities:['ask-reply/1'],keyId:'a'.repeat(64)} : path === '/v1/deliver' ? {kind:'delivery',message:{id:'message'},conversation:{id:'c'},flight:{id:'f',invocationId:'i',state:'queued'}} : path.endsWith('/collect') ? {id:'report',status:'saved',diagnosticsIncluded:!!body.diagnostics} : path.endsWith('/upload') ? {id:'report',status:'uploaded'} : path === '/v1/messages' && !body ? [] : path === '/v1/collaboration/events' && !body ? [] : path === '/v1/tail/recent' ? { events:[],limit:80,cursor:null } : path === '/v1/work/update' ? {ok:true,workId:body.workId,revision:1,record:{...snap.collaborationRecords[body.workId],...body,id:body.workId,metadata:{workRevision:1}},event:{id:'evt-1',recordId:body.workId,recordKind:'work_item',kind:'claimed',actorId:body.actorId,at:2}} : path === '/v1/work/move' ? {applied:true,decision:{verdict:'allow',from:'todo',to:'doing',toState:'working',review:'none',reasons:[]},move:{id:'mv',revision:1}} : path === '/v1/work/review' ? {status:'confirmed',station:'done'} : path === '/v1/work/lifecycles' ? {lifecycles:[{lifecycle:{id:'default',name:'Default',version:1,stations:[{id:'doing',name:'Doing',state:'working'}]}}],position:{workId:'w',lifecycleId:'default',station:'doing',stationName:'Doing',state:'working',reviewPending:false,revision:1,next:[]}} : path === '/v1/work/moves' ? {moves:[{id:'mv',from:'todo',to:'doing',moverId:'sender',verdict:'allow',review:'none',revision:1,createdAt:1}]} : {ok:true};
     return Response.json(result);
-  }) as typeof fetch});
+  }) as unknown as typeof fetch});
   return {calls,snap,client,adapter:new CoreHttpAdapter({client,principal,currentDirectory:'/project'})};
 }
 test('all default tools have SDK discovery and real HTTP-backed handlers', async () => {
@@ -84,7 +84,7 @@ test('feedback uses only bridge collect/upload and never rescues failures via lo
     const client = new RuntimeHttpClient({brokerUrl:'http://127.0.0.1:1234', fetch: (async (input: any) => {
       paths.push(new URL(input).pathname);
       return Response.json({id:'report', status:'saved', diagnosticsIncluded});
-    }) as typeof fetch});
+    }) as unknown as typeof fetch});
     const bridge = new CoreHttpAdapter({ client, principal });
     expect((await bridge.call('feedback_send', {note:'safe summary', noteOnly:true})).status).toBe('saved');
     expect(paths).toEqual(['/v1/mesh/bridge/feedback/collect']);
@@ -178,7 +178,7 @@ test('end-to-end portable MCP reply exercises waiting, resume, lost-reply recove
     localNodeId: 'node',
     runtime: {
       peek: () => runtime.peek(),
-      planInvocation: (request: InvocationRequest) => runtime.planInvocation(request),
+      planInvocation: (request: TracedInvocationRequest) => runtime.planInvocation(request),
       commitInvocation: (request: InvocationRequest, result: any) => runtime.commitInvocation(request, result),
       upsertFlight: (value: FlightRecord, options?: any) => runtime.upsertFlight(value, options),
       flightForInvocation: (id: string) => runtime.flightForInvocation(id),
@@ -218,7 +218,7 @@ test('end-to-end portable MCP reply exercises waiting, resume, lost-reply recove
     reconcileStaleLocalDeliveries: async () => {},
     completionFlight: id => journal.getFlight(id),
     completionCurrentFlight: id => journal.getCurrentFlightForInvocation(id),
-    persistFlight: lifecycle.recordFlight,
+    persistFlight: async (flight, eligible) => { await lifecycle.recordFlight(flight, eligible); },
     persistAcceptedReply: async () => {},
     activeLocalEndpointForAgent: () => undefined,
   });
@@ -232,7 +232,7 @@ test('end-to-end portable MCP reply exercises waiting, resume, lost-reply recove
     flight: id => journal.getFlight(id),
     currentFlight: id => journal.getCurrentFlightForInvocation(id),
     postMessage: message => messages.postConversationMessage(message),
-    recordFlight: (flight, eligible) => lifecycle.recordFlight(flight, eligible),
+    recordFlight: async (flight, eligible) => { await lifecycle.recordFlight(flight, eligible); },
     accept: async () => { throw new Error('unexpected accept'); },
     now: () => ++now,
   });
@@ -281,7 +281,7 @@ test('end-to-end portable MCP reply exercises waiting, resume, lost-reply recove
     host: '127.0.0.1', port: 1, nodeId: 'node', meshId: 'mesh', operatorActorId: 'operator',
     runtime,
     tasks,
-    readFlight: async id => runtime.peek().flights[id],
+    readFlight: async (id: string) => runtime.peek().flights[id],
     webControl: { corsHeaders: () => ({}) },
     brokerService: {
       readNode: async () => ({ id: 'node', capabilities: [SCOUT_TASKS_CAPABILITY] }),
@@ -329,7 +329,7 @@ test('end-to-end portable MCP reply exercises waiting, resume, lost-reply recove
         throw new Error('simulated lost reply response after runtime commit');
       }
       return new Response(res.body, { status: res.status, headers: res.headers });
-    }) as typeof fetch,
+    }) as unknown as typeof fetch,
   });
 
   const workerServer = new CoreHttpAdapter({ client: httpClient, principal: { ...principal, agentId: 'worker' } }).server();
@@ -598,11 +598,11 @@ test('local-admin proof interoperates with runtime verification without reading 
 test('HTTP transport rejects credential URLs, cross-origin paths, unbounded responses and raw errors',async()=>{
   expect(()=>new RuntimeHttpClient({brokerUrl:'http://user:secret@localhost'})).toThrow();
   const f=fixture();await expect(f.client.request('https://outside.example/v1/node')).rejects.toThrow('API path');
-  const c=new RuntimeHttpClient({brokerUrl:'http://localhost',fetch:(async()=>new Response('private-transport-detail',{status:500})) as typeof fetch});
+  const c=new RuntimeHttpClient({brokerUrl:'http://localhost',fetch:(async()=>new Response('private-transport-detail',{status:500})) as unknown as typeof fetch});
   await expect(c.request('/v1/node')).rejects.toThrow('runtime request refused (500)');
 });
 test('HTTP response size and cancellation bounds fail closed', async()=>{
-  const huge = new RuntimeHttpClient({brokerUrl:'http://localhost',fetch:(async()=>new Response(new Uint8Array(8*1024*1024+1))) as typeof fetch});
+  const huge = new RuntimeHttpClient({brokerUrl:'http://localhost',fetch:(async()=>new Response(new Uint8Array(8*1024*1024+1))) as unknown as typeof fetch});
   await expect(huge.request('/v1/node')).rejects.toThrow('size bound');
   const controller=new AbortController();controller.abort();
   const f=fixture();await expect(f.adapter.call('flight_get',{flightId:'f'},controller.signal)).rejects.toBeDefined();
@@ -638,10 +638,10 @@ test.each([
   ['already_answered', 'task already has a final reply'],
   ['completed', 'task is already completed'],
 ])('portable MCP reply exposes only the typed task-closed diagnostic: %s', async (reason, detail) => {
-  const http = new RuntimeHttpClient({ brokerUrl: 'http://runtime.test', fetch: (async (_input, init) =>
+  const http = new RuntimeHttpClient({ brokerUrl: 'http://runtime.test', fetch: (async (_input: string, init?: RequestInit) =>
     init?.method === 'POST'
       ? Response.json({ error: 'task_closed', taskId: 'task', flightId: 'flight', messageId: 'answer', reason, detail: 'private-transport-detail' }, { status: 409 })
-      : Response.json({ capabilities: ['ask-reply/1'] })) as typeof fetch });
+      : Response.json({ capabilities: ['ask-reply/1'] })) as unknown as typeof fetch });
   const server = new CoreHttpAdapter({ client: http, principal }).server();
   const client = new Client({ name: 'closed-reply', version: '1' });
   const [a, b] = InMemoryTransport.createLinkedPair();
@@ -658,7 +658,7 @@ test.each([
 
 test('untyped task-closed errors keep their raw details redacted', async () => {
   const client = new RuntimeHttpClient({ brokerUrl: 'http://runtime.test', fetch: (async () =>
-    Response.json({ error: 'task_closed', detail: 'private-transport-detail' }, { status: 409 })) as typeof fetch });
+    Response.json({ error: 'task_closed', detail: 'private-transport-detail' }, { status: 409 })) as unknown as typeof fetch });
   await expect(client.request('/v1/messages/reply', {})).rejects.toThrow('runtime request refused (409)');
 });
 
@@ -731,7 +731,7 @@ test('discovery follows the runtime nextCursor wire key for both tools', async (
     return Response.json(input.searchParams.get('before') === 'second'
       ? { items: [{ kind: 'agent', id: 'target', displayName: 'Target' }] }
       : { items: [], hasMore: true, nextCursor: 'second' });
-  }) as typeof fetch });
+  }) as unknown as typeof fetch });
   const adapter = new CoreHttpAdapter({ client, principal });
   expect((await adapter.call('agent_search', { query: 'target' })).candidates[0].id).toBe('target');
   expect((await adapter.call('agent_resolve', { label: 'target' })).kind).toBe('resolved');
@@ -771,7 +771,7 @@ test('MCP server surfaces safe caller-facing diagnostics while keeping untyped 5
         return Response.json({ error: { code: 'target_unroutable', message: 'private-internal-stack' } }, { status: 404 });
       }
       return new Response('private-500-detail', { status: 500 });
-    }) as typeof fetch,
+    }) as unknown as typeof fetch,
   });
   const server = new CoreHttpAdapter({ client: http, principal }).server();
   const client = new Client({ name: 'diag-test', version: '1' });
@@ -924,7 +924,7 @@ test('default search returns unregistered live observed sessions with narrow met
 
 test('runtime failure is distinct from relay identity and tool parity', async () => {
   const client = new RuntimeHttpClient({ brokerUrl:'http://127.0.0.1:1',
-    fetch: (async () => { throw new Error('offline'); }) as typeof fetch });
+    fetch: (async () => { throw new Error('offline'); }) as unknown as typeof fetch });
   const adapter = new CoreHttpAdapter({client, principal});
   for (const name of ['whoami','search']) {
     expect(await adapter.call(name)).toMatchObject({ok:false, layer:'local_runtime', nextAction:expect.stringContaining('scout doctor')});
@@ -933,7 +933,7 @@ test('runtime failure is distinct from relay identity and tool parity', async ()
 
 test('HTTP success does not override unhealthy runtime payloads', async () => {
   const client = new RuntimeHttpClient({ brokerUrl:'http://127.0.0.1:1',
-    fetch: (async () => Response.json({ok:false})) as typeof fetch });
+    fetch: (async () => Response.json({ok:false})) as unknown as typeof fetch });
   const adapter = new CoreHttpAdapter({client, principal});
   expect(await adapter.call('whoami')).toMatchObject({ok:false, layer:'local_runtime'});
 });

@@ -49,7 +49,7 @@ describe("session host addresses (sess.<token>@<host>)", () => {
 describe("route target parsing for session addresses", () => {
   test("bare and typed addresses become host-scoped exact session targets", () => {
     const expected = {
-      kind: "session_id",
+      kind: "session_id" as const,
       sessionId: handle,
       host: "arts-mini",
       value: `session:${handle}@arts-mini`,

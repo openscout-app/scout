@@ -19,9 +19,20 @@ function routerSource(fileName: string): string {
   return readFileSync(join(import.meta.dir, fileName), "utf8");
 }
 
-function brokerHttpRouterSource(): string {
-  return routerSource("broker-http-router.ts");
-}
+// Route families dispatched by broker-http-router.ts.
+const routeFamilyModules = [
+  "broker-board-http-routes.ts",
+  "broker-conversation-http-routes.ts",
+  "broker-delivery-http-routes.ts",
+  "broker-directory-http-routes.ts",
+  "broker-dispatch-http-routes.ts",
+  "broker-host-http-routes.ts",
+  "broker-mesh-http-routes.ts",
+  "broker-operator-http-routes.ts",
+  "broker-session-control-http-routes.ts",
+  "broker-session-read-http-routes.ts",
+  "broker-work-http-routes.ts",
+];
 
 // The checked-in broker HTTP route inventory ("METHOD path", sorted). This is
 // the wire contract served by broker-http-router.ts and its transitive
@@ -530,16 +541,18 @@ function liveRouteInventory(): string[] {
 
 describe("broker HTTP route inventory", () => {
   test("does not define duplicate exact literal method/path branches", () => {
-    const byRoute = new Map<string, LiteralRouteBranch[]>();
+    const byRoute = new Map<string, Array<LiteralRouteBranch & { file: string }>>();
 
-    for (const branch of literalRouteBranches(brokerHttpRouterSource())) {
-      const key = `${branch.method} ${branch.path}`;
-      byRoute.set(key, [...(byRoute.get(key) ?? []), branch]);
+    for (const file of ["broker-http-router.ts", ...routeFamilyModules]) {
+      for (const branch of literalRouteBranches(routerSource(file))) {
+        const key = `${branch.method} ${branch.path}`;
+        byRoute.set(key, [...(byRoute.get(key) ?? []), { ...branch, file }]);
+      }
     }
 
     const duplicates = [...byRoute.entries()]
       .filter(([, branches]) => branches.length > 1)
-      .map(([route, branches]) => `${route} at lines ${branches.map((branch) => branch.line).join(", ")}`);
+      .map(([route, branches]) => `${route} at ${branches.map((branch) => `${branch.file}:${branch.line}`).join(", ")}`);
 
     expect(duplicates).toEqual([]);
   });
@@ -555,6 +568,7 @@ describe("broker HTTP route inventory", () => {
   test("follows every current delegated HTTP handler without a manually maintained source list", () => {
     const { sources } = delegatedRouteInventory(routerSource);
     for (const file of [
+      ...routeFamilyModules,
       "broker-shows-http.ts", "broker-attachments-http.ts",
       "broker-access-http-routes.ts",
       "broker-mcp-event-routes.ts", "broker-guest-http-routes.ts",

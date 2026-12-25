@@ -17,7 +17,7 @@ test("official SDK serves stateless discovery, events and existing Scout tools",
   const legacy = new McpServer({ name: "scout", version: "test" });
   legacy.registerTool("whoami", { inputSchema: {} }, async () => ({ content: [{ type: "text", text: principal.agentId }] }));
   const calls: Record<string, unknown>[] = [];
-  const handler = await createModernScoutHandler(principal, legacy, async (body) => { calls.push(body); return { events: [{ name: "flight.completed" }] }; });
+  const handler = await createModernScoutHandler(principal, legacy.server, async (body) => { calls.push(body); return { events: [{ name: "flight.completed" }] }; });
   try {
     const discovery = await handler.fetch(modernRequest("server/discover"));
     expect({ status: discovery.status, body: await discovery.clone().json() }).toMatchObject({ status: 200 });
@@ -74,7 +74,7 @@ test("event lifecycle crosses the SDK facade, durable broker and signed delivery
     },
   });
   const legacy = new McpServer({ name: "scout", version: "test" });
-  const handler = await createModernScoutHandler(principal, legacy, async (call) => {
+  const handler = await createModernScoutHandler(principal, legacy.server, async (call) => {
     expect(call.principal).toEqual(principal);
     if (call.method === "events/list") return service.list();
     if (call.method === "events/subscribe") return service.subscribe(principal, call.params);

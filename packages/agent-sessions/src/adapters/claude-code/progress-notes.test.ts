@@ -91,7 +91,7 @@ function fromLive(records: object[]): [string, string][] {
     if (event.event === "block:delta") blocks.get(event.blockId)![1] += event.text;
     if (event.event === "block:end" && blocks.has(event.blockId)) ended.push(event.blockId);
   }
-  expect(ended.toSorted()).toEqual([...blocks.keys()].toSorted());
+  expect([...ended].sort()).toEqual([...blocks.keys()].sort());
   return [...blocks.values()];
 }
 

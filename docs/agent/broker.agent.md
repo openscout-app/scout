@@ -11,7 +11,7 @@ Verified: 2026-06-19
 The runtime is the local daemon that **owns, persists, routes, and streams** Scout coordination state. One runtime per machine (authority node). Surfaces and agents are readers/writers through HTTP/SSE/MCP/CLI — not parallel sources of truth.
 
 `broker-daemon.ts` is the process composition root (~1.3k lines). Write workflows live in
-`broker-*` service modules; HTTP routing lives in `broker-http-router.ts`. Full module map:
+`broker-*` service modules; HTTP dispatch lives in `broker-http-router.ts` and routes in `broker-*-http-routes.ts`. Full module map:
 [`docs/architecture.md`](../architecture.md) (Broker → module map).
 
 ## Model
@@ -159,7 +159,7 @@ Primary: `@openscout/protocol` — `MessageRecord`, `FlightRecord`, `ScoutDispat
 | Concern | Module(s) |
 |---|---|
 | composition root | `broker-daemon.ts` |
-| HTTP routes | `broker-http-router.ts`, `broker-http-entity-write-routes.ts` |
+| HTTP routes | `broker-http-router.ts`, `broker-*-http-routes.ts`, `broker-http-entity-write-routes.ts` |
 | read facade | `broker-core-service.ts`, `broker-api.ts` |
 | durable writes | `broker-durable-store.ts`, `broker-durable-record-store.ts` |
 | `/v1/deliver` | `broker-delivery-acceptance-service.ts`, `broker-delivery-routing.ts` |
