@@ -1,3 +1,4 @@
+import { installSessionIndex } from "./session-index.js";
 import { randomUUID } from "node:crypto";
 import type { ControlPlaneSqliteDatabase } from "../sqlite-adapter.js";
 import {
@@ -573,6 +574,7 @@ export function initializeSpineSchema(
       db.exec(`ALTER TABLE invocation ADD COLUMN work_id TEXT GENERATED ALWAYS AS (${SPINE_INVOCATION_WORK_ID_SQL}) VIRTUAL`);
     }
     db.exec(SPINE_COORDINATION_INDEX_DDL);
+    installSessionIndex(db);
     // Domain writes follow their log insert in the same transaction. Parent
     // arrival also invalidates snapshots: children may have arrived first.
     const parentFields = ["authorityNodeId", "shareMode"];
