@@ -4,7 +4,7 @@ import { StateTracker } from "../../state.ts";
 import { buildPiLaunchArgs, buildPiProcessEnv, PiAdapter } from "./adapter.ts";
 
 describe("buildPiLaunchArgs", () => {
-  test("keeps Scout session ids out of Pi argv and uses the current resume flag", () => {
+  test("keeps Scout session ids out of Pi argv and resumes a native session with --session", () => {
     expect(buildPiLaunchArgs({
       model: "MiniMax-M3",
       provider: "minimax",
@@ -21,11 +21,20 @@ describe("buildPiLaunchArgs", () => {
       "minimax",
       "--thinking",
       "off",
-      "--resume",
+      "--session",
       "native-pi-session",
       "--session-dir",
       "/runtime/pi-sessions",
     ]);
+  });
+
+  test("never passes --resume, which upstream Pi reads as a request for its session picker", () => {
+    for (const session of ["01a2aaaa-1111-7222-8333-444455556666", "/runtime/pi-sessions/one.jsonl"]) {
+      const args = buildPiLaunchArgs({ session });
+      expect(args).toEqual(["--mode", "rpc", "--session", session]);
+    }
+    expect(buildPiLaunchArgs({ resume: true })).toEqual(["--mode", "rpc", "--continue"]);
+    expect(buildPiLaunchArgs({})).toEqual(["--mode", "rpc"]);
   });
 });
 
@@ -433,5 +442,164 @@ describe("Pi setup and runtime evidence", () => {
     });
     expect(buildPiProcessEnv({}, { PI_CODING_AGENT_DIR: "/tmp/isolated-pi" }).PI_CODING_AGENT_DIR)
       .toBe("/tmp/isolated-pi");
+  });
+});
+
+describe("Pi live input", () => {
+  function livePi() {
+    const adapter = new PiAdapter({ sessionId: "live", name: "live", cwd: "/tmp" });
+    const sent: Array<Record<string, any>> = [];
+    const errors: Error[] = [];
+    adapter.on("error", (error) => errors.push(error));
+    const internals = adapter as any;
+    internals.process = { stdin: { writable: true, write: (line: string) => sent.push(JSON.parse(line)) } };
+    return {
+      adapter,
+      errors,
+      internals,
+      event: (value: unknown) => internals.handleEvent(value),
+      sent: (type: string) => sent.filter((command) => command.type === type),
+      phase: () => adapter.session.providerMeta?.turnPhase,
+    };
+  }
+  const prompt = (text: string) => ({ sessionId: "live", text });
+
+  test("steers the running turn and leaves its lifecycle to Pi", async () => {
+    const pi = livePi();
+    const turnEvents: string[] = [];
+    pi.adapter.on("event", (event) => {
+      if (event.event.startsWith("turn:")) turnEvents.push(event.event);
+    });
+    pi.event({ type: "agent_start" });
+    pi.event({ type: "turn_start" });
+    const receipt = pi.adapter.steer({
+      ...prompt("Use the staging fixture"),
+      images: [{ mimeType: "image/png", data: "AAAA" }],
+    });
+    expect(pi.sent("steer")).toEqual([{
+      id: expect.any(String),
+      type: "steer",
+      message: "Use the staging fixture",
+      images: [{ type: "image", mimeType: "image/png", data: "AAAA" }],
+    }]);
+    expect(pi.sent("prompt")).toEqual([]);
+    expect(pi.sent("abort")).toEqual([]);
+
+    pi.event({ type: "queue_update", steering: ["Use the staging fixture"], followUp: [] });
+    expect(pi.adapter.session.providerMeta?.pendingMessageCount).toBe(1);
+    pi.event({ id: pi.sent("steer")[0]!.id, type: "response", command: "steer", success: true, data: { disposition: "queued" } });
+    expect(await receipt).toMatchObject({ ok: true });
+    expect(turnEvents).toEqual(["turn:start"]);
+
+    pi.event({ type: "turn_end", message: { role: "assistant", content: [], stopReason: "toolUse" } });
+    pi.event({ type: "queue_update", steering: [], followUp: [] });
+    pi.event({ type: "turn_start" });
+    pi.event({ type: "turn_end", message: { role: "assistant", content: [], stopReason: "stop" } });
+    pi.event({ type: "agent_end", willRetry: false });
+    expect(turnEvents).toEqual(["turn:start", "turn:end", "turn:start", "turn:end"]);
+    expect(pi.phase()).toBe("idle");
+    expect(pi.errors).toEqual([]);
+  });
+
+  test("queues a follow-up as follow_up, never as a steer or a prompt", async () => {
+    const pi = livePi();
+    pi.event({ type: "agent_start" });
+    const receipt = pi.adapter.followUp(prompt("Then update the changelog"));
+    expect(pi.sent("follow_up")).toEqual([
+      { id: expect.any(String), type: "follow_up", message: "Then update the changelog" },
+    ]);
+    expect([...pi.sent("steer"), ...pi.sent("prompt")]).toEqual([]);
+    // The fork answers without a disposition.
+    pi.event({ id: pi.sent("follow_up")[0]!.id, type: "response", command: "follow_up", success: true });
+    expect(await receipt).toMatchObject({ ok: true });
+  });
+
+  test("writes nothing when no run is active", async () => {
+    const pi = livePi();
+    const refused = { ok: false, reason: "no_active_turn" };
+    expect(await pi.adapter.steer(prompt("early"))).toMatchObject(refused);
+    pi.event({ type: "agent_start" });
+    pi.event({ type: "agent_end" });
+    expect(await pi.adapter.steer(prompt("late"))).toMatchObject(refused);
+    expect(await pi.adapter.followUp(prompt("late"))).toMatchObject(refused);
+    pi.event({ type: "agent_start" });
+    pi.adapter.interrupt();
+    expect(await pi.adapter.steer(prompt("after stop"))).toMatchObject(refused);
+    expect([...pi.sent("steer"), ...pi.sent("follow_up")]).toEqual([]);
+  });
+
+  test("a refused steer fails the steer, not the session", async () => {
+    const pi = livePi();
+    pi.event({ type: "agent_start" });
+    pi.event({ type: "turn_start" });
+    const receipt = pi.adapter.steer(prompt("/deploy"));
+    pi.event({ id: pi.sent("steer")[0]!.id, type: "response", command: "steer", success: false, error: "Extension command cannot be queued" });
+    expect(await receipt).toMatchObject({ ok: false, reason: "refused", detail: expect.stringContaining("cannot be queued") });
+    expect(pi.errors).toEqual([]);
+    expect(pi.phase()).toBe("running");
+  });
+
+  test("reports an unanswered steer as unconfirmed on timeout and on exit", async () => {
+    const pi = livePi();
+    pi.event({ type: "agent_start" });
+    pi.internals.liveInputTimeoutMs = 5;
+    expect(await pi.adapter.steer(prompt("slow"))).toMatchObject({ ok: false, reason: "unconfirmed" });
+    pi.internals.liveInputTimeoutMs = 60_000;
+    const receipt = pi.adapter.steer(prompt("lost"));
+    await pi.adapter.shutdown();
+    expect(await receipt).toMatchObject({ ok: false, reason: "unconfirmed" });
+    expect(pi.internals.pendingResponses.size).toBe(0);
+  });
+
+  test("drops a steer that lands after the run ended, so it cannot join the next prompt", async () => {
+    const pi = livePi();
+    pi.event({ type: "agent_start" });
+    const receipt = pi.adapter.steer(prompt("too late"));
+    pi.event({ type: "agent_end", willRetry: false });
+    pi.event({ type: "queue_update", steering: ["too late"], followUp: [] });
+    pi.event({ id: pi.sent("steer")[0]!.id, type: "response", command: "steer", success: true, data: { disposition: "queued" } });
+    expect(await receipt).toMatchObject({ ok: false, reason: "turn_changed" });
+    expect(pi.sent("clear_queue")).toHaveLength(1);
+    // A Pi without clear_queue refuses it; that is not a session error.
+    pi.event({ id: pi.sent("clear_queue")[0]!.id, type: "response", command: "clear_queue", success: false, error: "Unknown command" });
+    expect(pi.errors).toEqual([]);
+  });
+
+  test("interrupt clears input Pi still holds, and only then", () => {
+    const pi = livePi();
+    pi.event({ type: "agent_start" });
+    pi.adapter.interrupt();
+    expect(pi.sent("clear_queue")).toEqual([]);
+    pi.event({ type: "agent_start" });
+    pi.event({ type: "queue_update", steering: ["stale"], followUp: ["stale too"] });
+    pi.adapter.interrupt();
+    expect(pi.sent("clear_queue")).toHaveLength(1);
+    expect(pi.sent("abort")).toHaveLength(2);
+    pi.event({ type: "agent_end", willRetry: false });
+    expect(pi.phase()).toBe("idle");
+  });
+
+  test("keeps the run open while Pi still holds input, and settles when Pi says so", async () => {
+    const pi = livePi();
+    pi.event({ type: "agent_start" });
+    pi.event({ type: "queue_update", steering: [], followUp: ["one more"] });
+    pi.event({ type: "agent_end", willRetry: false });
+    expect(pi.phase()).toBe("continuing");
+    pi.event({ type: "agent_start" });
+    pi.event({ type: "queue_update", steering: [], followUp: [] });
+    pi.event({ type: "agent_end", willRetry: false });
+    expect(pi.phase()).toBe("idle");
+
+    pi.event({ type: "agent_start" });
+    pi.event({ type: "agent_end", willRetry: true });
+    expect(pi.phase()).toBe("continuing");
+    pi.event({ type: "agent_settled", aborted: false });
+    expect(pi.phase()).toBe("idle");
+
+    pi.event({ type: "agent_start" });
+    pi.event({ type: "agent_end", willRetry: true });
+    pi.adapter.interrupt();
+    expect(pi.phase()).toBe("idle");
+    expect(await pi.adapter.steer(prompt("late"))).toMatchObject({ ok: false, reason: "no_active_turn" });
   });
 });

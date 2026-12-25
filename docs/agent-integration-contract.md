@@ -425,6 +425,16 @@ waiting for an invisible dialog. Pi currently supports background placement
 only. An extension needing interactive input during work must be used through
 Pi's native UI instead.
 
+A steer sent while Pi is working goes out as Pi's `steer` RPC command and joins
+the running turn before its next model call. Scout reports it as delivered only
+after Pi acknowledges it. With no active turn Scout refuses the steer with
+`no_active_turn` and writes nothing, because Pi would otherwise hold it for an
+unrelated prompt or start a run that no task owns. A steer that Pi refuses does
+not fail the task it was aimed at.
+
+Scout resumes a Pi session with `--session <id or file>`. Upstream Pi reads
+`--resume` as a bare flag that opens its session picker, so Scout never sends it.
+
 Dispatch acceptance and a running acknowledgement are not completion. A Pi
 prompt can contain several tool/model turns; Scout waits for `agent_end` and
 captures the final assistant turn, not intermediate tool narration. RPC errors,

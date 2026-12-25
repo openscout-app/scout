@@ -149,7 +149,7 @@ describe("Pi RPC launch args", () => {
 
 describe("Pi tracked invocation capture", () => {
   test("waits past tool-turn narration for agent_end and captures the final result", async () => {
-    const { invokePiRpcAgent, shutdownPiRpcAgent } = await import("./pi-rpc");
+    const { getPiRpcAgentSnapshot, invokePiRpcAgent, shutdownPiRpcAgent, steerPiRpcAgent } = await import("./pi-rpc");
     const root = mkdtempSync(join(tmpdir(), "scout-pi-rpc-"));
     const binary = join(root, "pi");
     writeFileSync(binary, `#!/usr/bin/env node
@@ -159,7 +159,16 @@ const emit = (x) => console.log(JSON.stringify(x));
 rl.on("line", line => {
   const cmd = JSON.parse(line);
   if (cmd.type === "get_state") emit({type:"response", command:"get_state",success:true,data:{sessionId:"native-pi",model:{id:"fixture-model",provider:"fixture"},thinkingLevel:"off"}});
+  if (cmd.type === "steer") {
+    if (cmd.message.startsWith("/")) { emit({id:cmd.id,type:"response",command:"steer",success:false,error:"Extension command cannot be queued"}); return; }
+    emit({id:cmd.id,type:"response",command:"steer",success:true,data:{disposition:"queued"}});
+    emit({type:"turn_end",message:{role:"assistant",content:[{type:"text",text:"Original direction"}],stopReason:"toolUse"}});
+    emit({type:"turn_start"});
+    emit({type:"turn_end",message:{role:"assistant",content:[{type:"text",text:"Steered: " + cmd.message}],stopReason:"stop"}});
+    emit({type:"agent_end"}); return;
+  }
   if (cmd.type !== "prompt") return;
+  if (cmd.message === "await-steer") { emit({type:"agent_start"}); emit({type:"turn_start"}); return; }
   if (cmd.message === "clean-exit") { process.exit(0); }
   if (cmd.message === "empty") {
     emit({type:"agent_start"}); emit({type:"agent_end"}); return;
@@ -219,6 +228,15 @@ rl.on("line", line => {
       expect(result.metadata?.observeRuntime).toEqual(expect.objectContaining({
         model: "fixture-model", modelProvider: "fixture", effort: "off",
       }));
+      const noTurn = { ok: false, reason: "no_active_turn" };
+      expect(await steerPiRpcAgent({ sessionId: root, prompt: "idle" })).toMatchObject(noTurn);
+      expect(await steerPiRpcAgent({ sessionId: "unknown", prompt: "idle" })).toMatchObject(noTurn);
+      const steered = invokePiRpcAgent({ ...options, prompt: "await-steer" });
+      while (getPiRpcAgentSnapshot(options)?.session.providerMeta?.turnPhase !== "running") await Bun.sleep(5);
+      // A refused steer must leave the task running for the next one.
+      expect(await steerPiRpcAgent({ sessionId: root, prompt: "/deploy" })).toMatchObject({ ok: false, reason: "refused" });
+      expect(await steerPiRpcAgent({ sessionId: root, prompt: "use staging" })).toMatchObject({ ok: true });
+      expect((await steered).output).toBe("Steered: use staging");
       expect((await invokePiRpcAgent({ ...options, prompt: "recover" })).output).toBe("Recovered result");
       await expect(invokePiRpcAgent({ ...options, prompt: "retry-exhausted" })).rejects.toThrow("Provider temporarily unavailable");
       await expect(invokePiRpcAgent({ ...options, prompt: "aborted" })).rejects.toThrow();
