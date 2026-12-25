@@ -6026,6 +6026,7 @@ function classifyFlightSessionInterrupt(
           || delivery.status === "peer_acked"
           || delivery.status === "acknowledged"
           || delivery.status === "running"),
+      { invocationId: invocation.id },
     );
     if (flight.state === "queued" && !forwardedDelivery) {
       return "not_needed";

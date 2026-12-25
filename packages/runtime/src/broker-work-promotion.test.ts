@@ -1,4 +1,3 @@
-import { newestWorkFlight } from "./broker-failed-work.js";
 import { afterEach, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -54,7 +53,8 @@ async function fixture(followNewest = false) {
     });
     work = new BrokerWorkItemStore({ runtime, durableStore: durable, durableFlight: id => journal.getFlight(id),
       durableWorkItem: id => journal.getCollaborationRecord(id),
-      ...(followNewest ? { newestFlightForWork: (id: string) => newestWorkFlight(id, Object.values(runtime.peek().invocations), Object.values(runtime.peek().flights)) } : {}),
+      // The broker's own lookup: the indexed Spine read, not the in-memory registry.
+      ...(followNewest ? { newestFlightForWork: (id: string) => journal.newestFlightForWork(id) } : {}),
       createId: prefix => `${prefix}-created`, warn: (_message, error) => warnings.push(error),
     });
     lifecycle = new BrokerFlightLifecycleService({

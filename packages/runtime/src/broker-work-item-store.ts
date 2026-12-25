@@ -74,6 +74,9 @@ export type RecordDeliveryWorkItemInput = {
   createdAt: number;
 };
 
+/** Let timers, health probes and I/O run before the next recovery item. */
+const yieldTurn = (): Promise<void> => new Promise(resolve => setImmediate(resolve));
+
 function metadataStringValue(metadata: Record<string, unknown> | undefined, key: string): string | null {
   const value = metadata?.[key];
   return typeof value === "string" && value.trim() ? value.trim() : null;
@@ -277,7 +280,7 @@ export class BrokerWorkItemStore {
     let first: { flightId: string; error: unknown } | undefined;
     for (const flight of flights) {
       if (attempted > 0 && attempted % WORK_PROMOTION_RECOVERY_CHUNK === 0) {
-        await new Promise<void>(resolve => setImmediate(resolve));
+        await yieldTurn();
       }
       attempted += 1;
       try { await this.applyTerminalWorkPromotion(flight.id); }
@@ -515,6 +518,7 @@ export class BrokerWorkItemStore {
       } catch (error) {
         this.options.warn?.(`[openscout-runtime] failed-work repair ${candidate.id} skipped:`, error);
       }
+      await yieldTurn();
     }
   };
 

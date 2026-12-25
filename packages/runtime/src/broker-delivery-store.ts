@@ -9,6 +9,7 @@ import type {
 } from "@openscout/protocol";
 
 import type { BrokerJournalEntry } from "./broker-mutations.js";
+import type { SpineDeliverySearch } from "./spine-broker-store.js";
 
 type DurableStore = {
   runWrite<T>(work: () => Promise<T>): Promise<T>;
@@ -21,7 +22,7 @@ type DurableStore = {
 
 type DeliveryJournal = {
   getDelivery(deliveryId: string): DeliveryIntent | undefined;
-  findDelivery(predicate: (delivery: DeliveryIntent) => boolean, options?: { activeOnly?: boolean }): DeliveryIntent | undefined;
+  findDelivery(predicate: (delivery: DeliveryIntent) => boolean, scope: SpineDeliverySearch): DeliveryIntent | undefined;
   getDurableAction(actionId: string): DurableAction | null | undefined;
 };
 
@@ -216,7 +217,7 @@ export class BrokerDeliveryStore {
       const exact = input.itemId ? this.options.journal.getDelivery(input.itemId) : undefined;
       const delivery = input.itemId
         ? (exact && matches(exact) ? exact : undefined)
-        : this.options.journal.findDelivery(matches, { activeOnly: true });
+        : this.options.journal.findDelivery(matches, { targetId: input.targetId, activeOnly: true });
 
       if (!delivery) {
         return null;

@@ -3,7 +3,15 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import type { DeliveryIntent } from "@openscout/protocol";
+import type { Database } from "bun:sqlite";
+import type { DeliveryIntent, FlightRecord, InvocationRequest } from "@openscout/protocol";
+import type { BrokerJournalEntry } from "./broker-mutations.js";
+import { assertBudget, assertPlan, type Tally } from "./sql-gate.js";
+import {
+  DELIVERIES_FOR_INVOCATION_SQL,
+  NEWEST_WORK_FLIGHTS_SQL,
+  SpineBrokerStore,
+} from "./spine-broker-store.js";
 import { optimizeSqliteStatistics, openRuntimeSqliteDatabase, type ControlPlaneSqliteDatabase } from "./sqlite-adapter.js";
 import {
   SQLiteControlPlaneStore,
@@ -12,7 +20,14 @@ import {
 } from "./sqlite-store.js";
 import { createSpineDaemonBridge, type SpineDaemonBridge } from "./spine/daemon-bridge.js";
 import { openSpineKernel, SPINE_RECEIPT_PRUNE_DEFAULT_BATCH, type SpineCommand, type SpineKernel } from "./spine/index.js";
-import { spineRecoveryPageQuery, type SpineRecoveryPageOptions, type SpineRecoveryQueue } from "./spine/reader.js";
+import {
+  SPINE_MEMBERS_OF_CONVERSATIONS_SQL,
+  spineManyByIdSql,
+  spineRecoveryPageQuery,
+  type SpineRecoveryPageOptions,
+  type SpineRecoveryQueue,
+} from "./spine/reader.js";
+import { SPINE_STORE_META_SQL } from "./spine/schema.js";
 import { SpineFixture } from "./test-helpers/spine-fixture.js";
 
 const roots: string[] = [];
@@ -301,6 +316,184 @@ describe("spine recovery queues", () => {
     const second = fixture.listPendingPeerForwardDeliveries({ limit: 10 });
     expect(new Set([...first, ...second].map(delivery => delivery.id)).size).toBe(20);
     expect(read).toBeLessThanOrEqual(128);
+  });
+});
+
+/**
+ * Counts every statement the Spine readers run. The count sits below the
+ * connection wrappers, which cache their methods and so cannot be patched.
+ */
+function countReads(kernel: SpineKernel): { tally: Tally; reset(): void } {
+  const readers = (kernel.reader as unknown as { readers: ControlPlaneSqliteDatabase[] }).readers;
+  const counter = { tally: fresh(), reset() { counter.tally = fresh(); } };
+  function fresh(): Tally { return { statements: 0, rows: 0, bytes: 0, sql: new Map() }; }
+  const record = (sql: string, params: unknown[], rows: unknown[]) => {
+    const tally = counter.tally;
+    tally.statements += 1;
+    tally.rows += rows.length;
+    tally.bytes += Buffer.byteLength(JSON.stringify(rows));
+    tally.sql.set(sql, { runs: (tally.sql.get(sql)?.runs ?? 0) + 1, params });
+  };
+  readers.forEach((real, index) => {
+    readers[index] = {
+      exec: (sql: string) => { record(sql, [], []); return real.exec(sql); },
+      query: <Row,>(sql: string) => {
+        const statement = real.query<Row>(sql);
+        return {
+          all: (...params: unknown[]) => { const rows = statement.all(...params); record(sql, params, rows); return rows; },
+          get: (...params: unknown[]) => { const row = statement.get(...params); record(sql, params, row == null ? [] : [row]); return row; },
+          run: (...params: unknown[]) => { record(sql, params, []); return statement.run(...params); },
+        };
+      },
+    } as ControlPlaneSqliteDatabase;
+  });
+  return counter;
+}
+
+/**
+ * sql-gate's verdicts for every read in the tally, against the writer's schema
+ * and statistics. The head read seeks the single store_meta row by a literal key.
+ */
+function assertReads(kernel: SpineKernel, tally: Tally): void {
+  for (const [sql, seen] of tally.sql) {
+    if (!/^\s*(?:SELECT|WITH)\b/i.test(sql)) continue;
+    assertPlan(kernel.writer.db as unknown as Database, sql, { params: seen.params, allow: sql === SPINE_STORE_META_SQL ? ["unbounded"] : [] });
+  }
+}
+
+describe("work flights and delivery searches", () => {
+  const at = 1_800_000_000_000;
+  const pad = "x".repeat(16_000);
+  const ask = (id: string, createdAt: number, link: Partial<InvocationRequest>): InvocationRequest => ({
+    id, requesterId: "operator", requesterNodeId: "node_hot_path", targetAgentId: "agent_a", action: "consult",
+    task: id, ensureAwake: true, stream: false, createdAt, ...link,
+  });
+  const run = (id: string, invocationId: string, startedAt: number | undefined, extra: Partial<FlightRecord> = {}): FlightRecord => ({
+    id, invocationId, requesterId: "operator", targetAgentId: "agent_a", state: "completed", output: id,
+    ...(startedAt === undefined ? {} : { startedAt }), completedAt: (startedAt ?? at) + 10, ...extra,
+  });
+
+  function spineStore(): { kernel: SpineKernel; store: SpineBrokerStore; commit(entries: BrokerJournalEntry[]): Promise<unknown> } {
+    const kernel = createKernel();
+    const store = new SpineBrokerStore({ kernel, aux: null });
+    return { kernel, store, commit: entries => store.commitEntries(entries, async () => {}) };
+  }
+
+  /** 600 asks for other work, each newer than the work under test, with large bodies. */
+  async function seedUnrelated(commit: (entries: BrokerJournalEntry[]) => Promise<unknown>): Promise<void> {
+    for (let batch = 0; batch < 600; batch += 100) {
+      await commit(Array.from({ length: 100 }, (_, offset) => batch + offset).flatMap((index): BrokerJournalEntry[] => [
+        { kind: "invocation.record", invocation: ask(`inv_other_${index}`, at + 10_000 + index,
+          { collaborationRecordId: `work_other_${index}`, metadata: { pad } }) },
+        { kind: "flight.record", flight: run(`flt_other_${index}`, `inv_other_${index}`, at + 10_000 + index) },
+      ]));
+    }
+  }
+
+  test("the work-flight, ask-delivery, batch and member reads all SEARCH their index with no sort", () => {
+    const { kernel } = spineStore();
+    for (const [sql, params, indexes] of [
+      [NEWEST_WORK_FLIGHTS_SQL, ["work_1", 256], ["idx_invocation_work", "idx_flight_invocation_gen"]],
+      [DELIVERIES_FOR_INVOCATION_SQL, ["inv_1", 1000], ["idx_delivery_invocation"]],
+      [spineManyByIdSql("invocation"), [JSON.stringify(["inv_1", "inv_2"])], ["sqlite_autoindex_invocation_1"]],
+      [SPINE_MEMBERS_OF_CONVERSATIONS_SQL, [JSON.stringify(["conv_1", "conv_2"])], ["PRIMARY KEY"]],
+    ] as const) {
+      assertPlan(kernel.writer.db as unknown as Database, sql, { params: [...params] });
+      const detail = plan(kernel.writer.db, sql, [...params]);
+      for (const index of indexes) expect(detail).toContain(index);
+      expect(detail).not.toContain("TEMP B-TREE");
+      expect(detail).not.toMatch(/(^|\| )SCAN (invocation|flight|delivery|member)\b/);
+    }
+    expect(plan(kernel.writer.db, NEWEST_WORK_FLIGHTS_SQL, ["work_1", 256])).toBe([
+      "SEARCH i USING INDEX idx_invocation_work (work_id=? AND created_at=?)",
+      "SCALAR SUBQUERY 2",
+      "SEARCH o USING INDEX idx_invocation_work (work_id=?)",
+      "SEARCH g EXISTS USING COVERING INDEX idx_flight_invocation_gen (invocation_id=?)",
+      "SEARCH f USING INDEX idx_flight_invocation_gen (invocation_id=?)",
+    ].join(" | "));
+  });
+
+  test("newestFlightForWork is one statement however many unrelated asks and flights exist", async () => {
+    const { kernel, store, commit } = spineStore();
+    // The work's own asks are the oldest rows, behind 600 newer flights.
+    await commit([
+      { kind: "invocation.record", invocation: ask("inv_direct", at, { collaborationRecordId: "work_1", metadata: { pad } }) },
+      { kind: "flight.record", flight: run("flt_direct", "inv_direct", at) },
+      { kind: "invocation.record", invocation: ask("inv_continue", at + 100, { metadata: { pad, collaborationRecordId: "work_1" } }) },
+      { kind: "flight.record", flight: run("flt_continue_a", "inv_continue", at + 100) },
+      { kind: "flight.record", flight: run("flt_continue_b", "inv_continue", at + 200) },
+      // A newer ask with no flight yet does not hide the flights of the one before it.
+      { kind: "invocation.record", invocation: ask("inv_unflown", at + 300, { collaborationRecordId: "work_1" }) },
+    ]);
+    await seedUnrelated(commit);
+    const reads = countReads(kernel);
+    const points = { count: 0 };
+    const get = kernel.reader.get.bind(kernel.reader);
+    kernel.reader.get = (...args) => { points.count += 1; return get(...args); };
+
+    expect(store.newestFlightForWork("work_1")?.id).toBe("flt_continue_b");
+    assertReads(kernel, reads.tally);
+    assertBudget(reads.tally, { statements: 3, rows: 2 });
+    expect(points.count).toBe(0);
+
+    reads.reset();
+    expect(store.newestFlightForWork("work_missing")).toBeUndefined();
+    assertBudget(reads.tally, { statements: 3, rows: 0 });
+  });
+
+  test("findDelivery reads one ask's deliveries or one target's active ones, never the whole collection", async () => {
+    const { kernel, store, commit } = spineStore();
+    const delivery = (id: string, patch: Partial<DeliveryIntent>): DeliveryIntent => ({
+      id, targetId: "agent_other", targetNodeId: "peer", targetKind: "agent", transport: "peer_broker",
+      reason: "invocation", policy: "must_ack", status: "acknowledged", ...patch,
+    } as DeliveryIntent);
+    await commit([{ kind: "deliveries.record", deliveries: [
+      delivery("dlv_settled", { invocationId: "inv_x", targetNodeId: "peer_1" }),
+    ] }]);
+    await commit([{ kind: "deliveries.record", deliveries: Array.from({ length: 1_200 }, (_, index) =>
+      delivery(`dlv_other_${index}`, { invocationId: `inv_other_${index}` })) }]);
+    // Written last, so newest: an active delivery still comes before a settled one.
+    await commit([{ kind: "deliveries.record", deliveries: [
+      delivery("dlv_active", { invocationId: "inv_x", targetNodeId: "peer_1", status: "accepted" }),
+      delivery("dlv_leased", { invocationId: "inv_y", targetId: "agent_claim", status: "leased", leaseExpiresAt: 1 }),
+    ] }]);
+    const reads = countReads(kernel);
+
+    const forAsk = (candidate: DeliveryIntent) => candidate.invocationId === "inv_x" && candidate.targetNodeId === "peer_1";
+    expect(store.findDelivery(forAsk, { invocationId: "inv_x" })?.id).toBe("dlv_active");
+    expect(store.findDelivery(candidate => forAsk(candidate) && candidate.status === "acknowledged", { invocationId: "inv_x" })?.id)
+      .toBe("dlv_settled");
+    expect(store.findDelivery(() => false, { invocationId: "inv_x" })).toBeUndefined();
+    assertReads(kernel, reads.tally);
+    assertBudget(reads.tally, { statements: 9, rows: 6 });
+
+    reads.reset();
+    expect(store.findDelivery(candidate => candidate.status === "leased", { targetId: "agent_claim", activeOnly: true })?.id)
+      .toBe("dlv_leased");
+    expect(store.findDelivery(() => false, { targetId: "agent_other", activeOnly: true })).toBeUndefined();
+    assertReads(kernel, reads.tally);
+    // One page per active status (5 statements, 2 head rows), and only the target's active rows (one
+    // each, never the 1,200 settled ones): the first search stops in the fifth status, the second reads six.
+    assertBudget(reads.tally, { statements: 11 * 5, rows: 11 * 2 + 2 });
+  });
+
+  test("hydration reads every conversation's members in one statement", async () => {
+    async function hydrateStatements(conversations: number): Promise<number> {
+      const { kernel, store, commit } = spineStore();
+      await commit(Array.from({ length: conversations }, (_, index): BrokerJournalEntry[] => [
+        { kind: "conversation.upsert", conversation: { id: `conv_${index}`, kind: "direct", title: `conv_${index}`,
+          visibility: "private", shareMode: "local", authorityNodeId: "node_hot_path", participantIds: ["operator", "agent_a"] } },
+        { kind: "conversation.read_cursor.upsert", cursor: { conversationId: `conv_${index}`, actorId: "operator",
+          lastReadSeq: 1, lastReadAt: at + index, updatedAt: at + index } },
+      ]).flat());
+      const reads = countReads(kernel);
+      const snapshot = store.hydrateWorkingSnapshot();
+      expect(Object.keys(snapshot.conversations)).toHaveLength(conversations);
+      expect(Object.keys(snapshot.readCursors)).toHaveLength(conversations);
+      assertReads(kernel, reads.tally);
+      return reads.tally.statements;
+    }
+    expect(await hydrateStatements(40)).toBe(await hydrateStatements(3));
   });
 });
 
