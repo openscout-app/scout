@@ -7056,6 +7056,11 @@ export class SQLiteControlPlaneStore {
     this.schedulePendingEventFlush();
   }
 
+  /** WAL pages a commit may leave before it checkpoints inline; see SqliteWalCheckpointer. */
+  setWalAutoCheckpoint(pages: number): void {
+    if (!this.closed) this.db.exec(`PRAGMA wal_autocheckpoint = ${Math.max(1, Math.floor(pages))}`);
+  }
+
   storageStats(): {
     pageSize: number;
     pageCount: number;

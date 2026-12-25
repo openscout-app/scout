@@ -40,7 +40,7 @@ function resolveBundledBrokerDaemon(): Promise<string | null> {
         const distDir = join(dir, "dist");
         mkdirSync(distDir, { recursive: true });
         writeFileSync(join(dir, "package.json"), readFileSync(join(runtimeDir, "package.json"), "utf8"), "utf8");
-        const [daemonBuild, healthBuild, callbackBuild] = await Promise.all([
+        const [daemonBuild, healthBuild, walBuild, callbackBuild] = await Promise.all([
           Bun.build({
             entrypoints: [join(runtimeDir, "src", "broker-daemon.ts")],
             outdir: distDir,
@@ -56,6 +56,13 @@ function resolveBundledBrokerDaemon(): Promise<string | null> {
             naming: "broker-health-responder-worker-entry.js",
           }),
           Bun.build({
+            entrypoints: [join(runtimeDir, "src", "sqlite-wal-checkpointer-worker-entry.ts")],
+            outdir: distDir,
+            target: "bun",
+            format: "esm",
+            naming: "sqlite-wal-checkpointer-worker-entry.js",
+          }),
+          Bun.build({
             entrypoints: [join(runtimeDir, "src", "task-callback-sandbox-worker-entry.ts")],
             outdir: distDir,
             target: "bun",
@@ -63,7 +70,7 @@ function resolveBundledBrokerDaemon(): Promise<string | null> {
             naming: "task-callback-sandbox-worker-entry.js",
           }),
         ]);
-        if (!daemonBuild.success || !healthBuild.success || !callbackBuild.success) {
+        if (!daemonBuild.success || !healthBuild.success || !walBuild.success || !callbackBuild.success) {
           return null;
         }
         return join(distDir, "broker-daemon.mjs");

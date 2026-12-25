@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { runBudgetedStorageSlices, StorageRetentionTelemetry } from "./broker-storage-maintenance.js";
+import { runBudgetedStorageSlices, StorageChunkPace, StorageRetentionTelemetry } from "./broker-storage-maintenance.js";
 import { measureSqliteTableSizes } from "./sqlite-table-sizes.js";
 
 const dirs: string[] = [];
@@ -41,6 +41,47 @@ describe("budgeted retention slices", () => {
     });
     expect(run).toMatchObject({ examined: 40, deleted: 3, steps: 1 });
     expect(yields).toBe(0);
+  });
+
+  test("a paced run opens small on cold pages, grows while steps are cheap, and remembers a slow opening", async () => {
+    const pace = new StorageChunkPace({ opening: 10, smallest: 2 });
+    let clock = 0;
+    const runTurn = async (coldMsPerRow: number) => {
+      const limits: number[] = [];
+      const run = await runBudgetedStorageSlices({
+        total: 1_000, chunk: 250, budgetMs: 15, pace, now: () => clock,
+        // The first step of a turn reads cold pages; later ones cost 0.02 ms a row.
+        step: (limit) => {
+          clock += limit * (limits.length === 0 ? coldMsPerRow : 0.02);
+          limits.push(limit);
+          return { examined: limit, deleted: limit };
+        },
+        slice: async () => {},
+      });
+      return { limits, run };
+    };
+
+    // 3.7 ms a row, the worst measured: a fixed 250-row opening held the thread 925 ms.
+    const first = await runTurn(3.7);
+    expect(first.limits).toEqual([10, 5, 10, 20, 40, 80, 160, 250, 250, 175]);
+    expect(first.run.slowestStepMs).toBeCloseTo(37);
+    const second = await runTurn(3.7);
+    expect(second.limits[0]).toBe(5);
+    expect((await runTurn(3.7)).limits[0]).toBe(2);
+    expect(pace.openingChunk).toBe(4);
+    // Cheap openings restore the pace, never past where it started.
+    for (let turn = 0; turn < 4; turn += 1) await runTurn(0.02);
+    expect(pace.openingChunk).toBe(10);
+  });
+
+  test("a run ends once its steps have held the thread for maxRunMs", async () => {
+    let clock = 0;
+    const run = await runBudgetedStorageSlices({
+      total: 5_000, chunk: 25, budgetMs: 15, maxRunMs: 50, now: () => clock,
+      step: (limit) => { clock += 10; return { examined: limit, deleted: limit }; },
+      slice: async () => {},
+    });
+    expect(run).toMatchObject({ examined: 125, steps: 5 });
   });
 
   test("telemetry adds up runs per target and reports database bytes", () => {

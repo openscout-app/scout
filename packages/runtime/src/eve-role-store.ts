@@ -8,7 +8,8 @@
  */
 
 import { createHash } from "node:crypto";
-import { existsSync, lstatSync, readdirSync, readFileSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync } from "node:fs";
+import { readdir, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import {
@@ -52,6 +53,19 @@ type CachedRoleRevision = {
   configError: string | null;
 };
 
+type ScannedRoleFiles = {
+  origin: RoleOrigin;
+  defaultScope: string;
+  folderPath: string;
+  agentFilePath: string | null;
+  routineFilePath: string | null;
+  limitsFilePath: string | null;
+  instructionsFilePath: string | null;
+  viewFilePath: string | null;
+  definitionDigest: string | null;
+  viewDigest: string | null;
+};
+
 export type LocalEveRoleStoreOptions = {
   rootDir?: string;
   /** Optional cascading search roots (highest precedence first: repo -> workspace -> local). */
@@ -71,29 +85,35 @@ export function resolveGlobalAgentsDir(env: Record<string, string | undefined> =
   return join(homedir(), ".agents");
 }
 
-function isGitRootDir(dir: string): boolean {
-  return existsSync(join(dir, ".git"));
-}
+/** Most filesystem probes one cascade keeps in flight, so it never fills the I/O pool. */
+const ROLE_PROBE_CONCURRENCY = 8;
+
+type RoleSearchCandidate = {
+  /** `.agents` directory to search. */
+  dir: string;
+  /** Directory whose `.git` decides repo versus workspace; null for the global root. */
+  gitParent: string | null;
+};
 
 /**
- * Derive cascading `.agents/` search roots walking upward from a context directory
- * (repo -> workspace -> host `~/.agents`), matching `AGENTS.md` / rule precedence.
+ * The cascade in precedence order, each directory once. Path arithmetic only:
+ * a registry can name hundreds of context dirs, so the filesystem is not
+ * touched until the caller probes this list off the main thread.
  */
-export function buildCascadingRoleSearchRoots(options: {
+function roleSearchCandidates(options: {
   contextDirs?: readonly string[];
   globalAgentsDir: string;
   extraSearchDirs?: readonly string[];
-}): RoleSearchRoot[] {
-  const roots: RoleSearchRoot[] = [];
+}): RoleSearchCandidate[] {
+  const candidates: RoleSearchCandidate[] = [];
   const seen = new Set<string>();
   const globalResolved = resolve(options.globalAgentsDir);
   const homeDir = resolve(homedir());
 
-  const pushRoot = (dir: string, origin: RoleOrigin, defaultScope?: string): void => {
-    const resolvedDir = resolve(dir);
-    if (seen.has(resolvedDir)) return;
-    seen.add(resolvedDir);
-    roots.push({ dir: resolvedDir, origin, defaultScope });
+  const push = (dir: string, gitParent: string | null): void => {
+    if (seen.has(dir)) return;
+    seen.add(dir);
+    candidates.push({ dir, gitParent });
   };
 
   for (const rawCtx of options.contextDirs ?? []) {
@@ -101,17 +121,10 @@ export function buildCascadingRoleSearchRoots(options: {
     let current = resolve(rawCtx.trim());
     // Walk upward up to 6 levels, stopping before homeDir (handled as global "local").
     for (let depth = 0; depth < 6; depth += 1) {
-      if (current === homeDir || current === dirname(current)) break;
-      const agentsDir = join(current, ".agents");
-      if (agentsDir !== globalResolved) {
-        const isRepo = isGitRootDir(current);
-        const slugSeg = normalizeSlugSegment(basename(current));
-        const origin: RoleOrigin = isRepo ? "repo" : "workspace";
-        const defaultScope = isRepo && slugSeg ? `repo.${slugSeg}` : "*";
-        pushRoot(agentsDir, origin, defaultScope);
-      }
       const parent = dirname(current);
-      if (parent === current) break;
+      if (current === homeDir || current === parent) break;
+      const agentsDir = join(current, ".agents");
+      if (agentsDir !== globalResolved) push(agentsDir, current);
       current = parent;
     }
   }
@@ -119,14 +132,59 @@ export function buildCascadingRoleSearchRoots(options: {
   for (const rawExtra of options.extraSearchDirs ?? []) {
     if (!rawExtra || !rawExtra.trim()) continue;
     const resolved = resolve(rawExtra.trim());
-    const parent = dirname(resolved);
-    const isRepo = basename(resolved) === ".agents" && isGitRootDir(parent);
-    const slugSeg = normalizeSlugSegment(basename(parent));
-    pushRoot(resolved, isRepo ? "repo" : "workspace", isRepo && slugSeg ? `repo.${slugSeg}` : "*");
+    push(resolved, dirname(resolved));
   }
 
-  pushRoot(globalResolved, "local", "*");
-  return roots;
+  push(globalResolved, null);
+  return candidates;
+}
+
+/** Runs `probe` over `items` with bounded concurrency; results keep item order. */
+async function probeAll<T, R>(items: readonly T[], probe: (item: T) => Promise<R>): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let next = 0;
+  await Promise.all(Array.from({ length: Math.min(ROLE_PROBE_CONCURRENCY, items.length) }, async () => {
+    while (next < items.length) {
+      const index = next++;
+      results[index] = await probe(items[index]!);
+    }
+  }));
+  return results;
+}
+
+async function pathExists(path: string): Promise<boolean> {
+  try {
+    await stat(path);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Derive cascading `.agents/` search roots walking upward from a context directory
+ * (repo -> workspace -> host `~/.agents`), matching `AGENTS.md` / rule precedence.
+ *
+ * Returns only roots that exist, or, with `slug`, only roots that hold that
+ * folder. Probes are asynchronous: a context dir registered by another machine
+ * can sit under an automount point (macOS maps `/home` to autofs), where one
+ * synchronous lookup blocks for milliseconds.
+ */
+export async function buildCascadingRoleSearchRoots(options: {
+  contextDirs?: readonly string[];
+  globalAgentsDir: string;
+  extraSearchDirs?: readonly string[];
+  slug?: string;
+}): Promise<RoleSearchRoot[]> {
+  const { slug } = options;
+  const roots = await probeAll(roleSearchCandidates(options), async ({ dir, gitParent }): Promise<RoleSearchRoot | null> => {
+    if (!await pathExists(slug ? join(dir, slug) : dir)) return null;
+    if (gitParent === null) return { dir, origin: "local", defaultScope: "*" };
+    const isRepo = basename(dir) === ".agents" && await pathExists(join(gitParent, ".git"));
+    const slugSeg = normalizeSlugSegment(basename(gitParent));
+    return { dir, origin: isRepo ? "repo" : "workspace", defaultScope: isRepo && slugSeg ? `repo.${slugSeg}` : "*" };
+  });
+  return roots.filter((root): root is RoleSearchRoot => root !== null);
 }
 
 function sha256File(path: string | null): string | null {
@@ -340,7 +398,8 @@ export class LocalEveRoleStore implements RoleStore {
     return this.evalCount;
   }
 
-  getSearchRoots(contextDir?: string): readonly RoleSearchRoot[] {
+  /** Existing search roots in precedence order; with `slug`, only those that hold it. */
+  private async searchRoots(contextDir?: string, slug?: string): Promise<readonly RoleSearchRoot[]> {
     if (this.explicitSearchRoots) return this.explicitSearchRoots;
     if (this.explicitSingleRoot) {
       return [{ dir: this.rootDir, origin: "local", defaultScope: "*" }];
@@ -356,24 +415,14 @@ export class LocalEveRoleStore implements RoleStore {
       contextDirs,
       globalAgentsDir: this.rootDir,
       extraSearchDirs: this.extraEnvDirs,
+      slug,
     });
   }
 
   private scanRoleFilesInRoot(
     root: RoleSearchRoot,
     cleanSlug: string,
-  ): {
-    origin: RoleOrigin;
-    defaultScope: string;
-    folderPath: string;
-    agentFilePath: string | null;
-    routineFilePath: string | null;
-    limitsFilePath: string | null;
-    instructionsFilePath: string | null;
-    viewFilePath: string | null;
-    definitionDigest: string | null;
-    viewDigest: string | null;
-  } | null {
+  ): ScannedRoleFiles | null {
     const folderPath = join(root.dir, cleanSlug);
     if (!existsSync(folderPath)) return null;
     try {
@@ -419,8 +468,8 @@ export class LocalEveRoleStore implements RoleStore {
     };
   }
 
-  private scanRoleFiles(cleanSlug: string, contextDir?: string) {
-    for (const root of this.getSearchRoots(contextDir)) {
+  private async scanRoleFiles(cleanSlug: string, contextDir?: string): Promise<ScannedRoleFiles | null> {
+    for (const root of await this.searchRoots(contextDir, cleanSlug)) {
       const found = this.scanRoleFilesInRoot(root, cleanSlug);
       if (found) return found;
     }
@@ -428,13 +477,13 @@ export class LocalEveRoleStore implements RoleStore {
   }
 
   /**
-   * Pure in-memory read of the last activated good role revision (zero child processes).
+   * Last activated good role revision, matched to its folder on disk (zero child processes).
    * Never executes role TypeScript on GET /stage.
    */
-  getCachedRole(slug: string, workspaceId = this.defaultWorkspaceId, contextDir?: string): LocalEveRoleRecord | null {
+  async getCachedRole(slug: string, workspaceId = this.defaultWorkspaceId, contextDir?: string): Promise<LocalEveRoleRecord | null> {
     const cleanSlug = slug.trim().toLowerCase();
     if (!VALID_ROLE_SLUG.test(cleanSlug)) return null;
-    const scanned = this.scanRoleFiles(cleanSlug, contextDir);
+    const scanned = await this.scanRoleFiles(cleanSlug, contextDir);
     const cacheKey = scanned ? `${workspaceId}:${cleanSlug}:${scanned.folderPath}` : `${workspaceId}:${cleanSlug}`;
     const entry = this.cache.get(cacheKey);
     if (!entry?.lastGood) return null;
@@ -457,10 +506,16 @@ export class LocalEveRoleStore implements RoleStore {
   ): Promise<LocalEveRoleRecord | null> {
     const cleanSlug = slug.trim().toLowerCase();
     if (!VALID_ROLE_SLUG.test(cleanSlug)) return null;
-    const scanned = this.scanRoleFiles(cleanSlug, options?.contextDir);
-    if (!scanned) {
-      return null;
-    }
+    const scanned = await this.scanRoleFiles(cleanSlug, options?.contextDir);
+    return scanned ? this.activateScannedRole(cleanSlug, workspaceId, scanned, options?.taxonomy) : null;
+  }
+
+  private async activateScannedRole(
+    cleanSlug: string,
+    workspaceId: string,
+    scanned: ScannedRoleFiles,
+    taxonomy: ScopeTaxonomy = this.taxonomy,
+  ): Promise<LocalEveRoleRecord> {
     const cacheKey = `${workspaceId}:${cleanSlug}:${scanned.folderPath}`;
     const existing = this.cache.get(cacheKey);
 
@@ -473,7 +528,6 @@ export class LocalEveRoleStore implements RoleStore {
       };
     }
 
-    const taxonomy = options?.taxonomy ?? this.taxonomy;
     if (scanned.agentFilePath || scanned.routineFilePath || scanned.limitsFilePath) {
       this.evalCount += 1;
     }
@@ -588,11 +642,13 @@ export class LocalEveRoleStore implements RoleStore {
   async listRoles(workspaceId = this.defaultWorkspaceId, contextDir?: string): Promise<readonly LocalEveRoleRecord[]> {
     const seenSlugs = new Set<string>();
     const results: LocalEveRoleRecord[] = [];
-    for (const root of this.getSearchRoots(contextDir)) {
-      if (!existsSync(root.dir)) continue;
+    // One cascade per pass. Roots come in precedence order, so the first root
+    // with a valid folder for a slug wins, and a folder that is not a role
+    // (`skills`, `plugins`) costs one scan in its own root, not a full cascade.
+    for (const root of await this.searchRoots(contextDir)) {
       let entries;
       try {
-        entries = readdirSync(root.dir, { withFileTypes: true });
+        entries = await readdir(root.dir, { withFileTypes: true });
       } catch {
         continue;
       }
@@ -601,11 +657,10 @@ export class LocalEveRoleStore implements RoleStore {
         if (!VALID_ROLE_SLUG.test(entry.name)) continue;
         const cleanSlug = entry.name.toLowerCase();
         if (seenSlugs.has(cleanSlug)) continue;
-        const role = await this.activateRole(cleanSlug, workspaceId, { contextDir });
-        if (role) {
-          seenSlugs.add(cleanSlug);
-          results.push(role);
-        }
+        const scanned = this.scanRoleFilesInRoot(root, cleanSlug);
+        if (!scanned) continue;
+        seenSlugs.add(cleanSlug);
+        results.push(await this.activateScannedRole(cleanSlug, workspaceId, scanned));
       }
     }
     return results.sort((a, b) => a.slug.localeCompare(b.slug));
