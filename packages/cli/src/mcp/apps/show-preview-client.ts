@@ -21,6 +21,8 @@ type Show = {
   audience?: string;
   createdAt?: number;
   initialPreview?: Preview;
+  shared?: { link?: string; with?: string; expires?: number | null };
+  shareError?: string;
 };
 
 type View = { show: Show } | { status: string; outcome: string; id: string; count: number } | { error: string };
@@ -122,6 +124,9 @@ function draw(): string {
   if (caption && caption.split("\n")[0] !== headline) body += `<div class="c-ctx">${esc(caption.slice(0, 280))}</div>`;
   body += block(s.initialPreview);
   if (q) body += `<div class="c-q">${esc(q)}</div>`;
+  const link = str(s.shared?.link);
+  if (link) body += `<div class="c-cap">Shared with ${esc(str(s.shared?.with) ?? "your team")}${s.shared?.expires ? ` until ${esc(new Date(s.shared.expires).toLocaleDateString())}` : ""}</div>`;
+  else if (str(s.shareError)) body += `<div class="c-cap">Not shared. ${esc(str(s.shareError)!)}</div>`;
   const more = (s.questions?.length ?? 0) > 1 ? `${(s.questions?.length ?? 1) - 1} more question${(s.questions?.length ?? 2) > 2 ? "s" : ""}` : null;
   if (canvas) {
     return header("Preview", "Canvas") + body + canvasForm(s) + card.footer(notice ?? more, []);
@@ -131,6 +136,7 @@ function draw(): string {
     + body
     + card.footer(notice ?? more, [
       card.can("message") ? { id: "good", label: "Looks good", run: () => card.say(`Looks good: "${headline}".`) } : null,
+      link ? { id: "shared", label: "Open shared link", run: () => card.open(link) } : null,
       page ? { id: "open", label: "Open page", primary: true, run: () => card.open(page) } : null,
     ]);
 }

@@ -106,3 +106,12 @@ test("the Show ID and review actions belong to the right result across publicati
   expect(legacy).not.toMatch(/Show ID|Open page|data-feedback/u);
   expect(card.posted).toHaveLength(2);
 });
+
+test("Show says who work was shared with, or why it was not", async () => {
+  const card = await previewCard();
+  const shown = { id, title: "Release", paths: ["a.png"], url: "http://127.0.0.1/show" };
+  const shared = await card.result({ structuredContent: { ...shown, shared: { link: "https://openscout.app/shared/x/y", with: "everyone in <Design>", expires: null } } });
+  expect(shared).toContain("Shared with everyone in &lt;Design&gt;"); expect(shared).toContain("Open shared link");
+  const refused = await card.result({ structuredContent: { ...shown, shareError: "Nobody by that name is in this space." } });
+  expect(refused).toContain("Not shared. Nobody by that name"); expect(refused).not.toContain("Open shared link");
+});
