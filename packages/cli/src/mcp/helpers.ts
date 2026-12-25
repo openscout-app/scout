@@ -11,7 +11,7 @@ import {
   type ScoutMcpSessionScope,
 } from "./schemas.ts";
 import { type ScoutMcpStartSuggestion, renderUnroutedTargetSummary, metadataStringValue } from "./target-text.ts";
-import { claimedSessionId, directoryAgentSenderId, isOperatorSenderId } from "../lib/core/broker/sender.js";
+import { claimedSessionHarness, claimedSessionId, directoryAgentSenderId, isOperatorSenderId } from "../lib/core/broker/sender.js";
 import { classifyAskReceiptErrorOrigin, formatTargetHarnessError } from "../lib/core/broker/broker-capability.ts";
 import { setTimeout as delay } from "node:timers/promises";
 import { readFileSync } from "node:fs";
@@ -447,11 +447,78 @@ export function areMcpReplyNotificationsEnabled(env: NodeJS.ProcessEnv): boolean
   return env.OPENSCOUT_MCP_ENABLE_NOTIFICATIONS?.trim() === "1";
 }
 
+const ANTIGRAVITY_CONVERSATION_UUID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function validAntigravityConversationId(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  return ANTIGRAVITY_CONVERSATION_UUID_RE.test(trimmed) ? trimmed : undefined;
+}
+
+export function extractAntigravityConversationIdFromMeta(
+  meta?: Record<string, unknown>,
+): string | undefined {
+  if (!meta) return undefined;
+  return (
+    validAntigravityConversationId(meta["antigravity.google/conversation_id"])
+    || validAntigravityConversationId(meta["antigravity.google/root_conversation_id"])
+  );
+}
+
+export function extractAntigravityRootConversationIdFromMeta(
+  meta?: Record<string, unknown>,
+): string | undefined {
+  if (!meta) return undefined;
+  return validAntigravityConversationId(meta["antigravity.google/root_conversation_id"]);
+}
+
 export function resolveMcpReplyToSessionId(
   explicitSessionId: string | undefined,
   env: NodeJS.ProcessEnv,
+  meta?: Record<string, unknown>,
+  options?: { allowMeta?: boolean },
 ): string | undefined {
-  return explicitSessionId?.trim() || claimedSessionId(env);
+  const allowMeta = options?.allowMeta ?? true;
+  return (
+    explicitSessionId?.trim()
+    || claimedSessionId(env)
+    || (allowMeta ? extractAntigravityConversationIdFromMeta(meta) : undefined)
+  );
+}
+
+export function resolveMcpReplyToSessionHarness(
+  sessionId: string | undefined,
+  env: NodeJS.ProcessEnv,
+  meta?: Record<string, unknown>,
+  options?: { allowMeta?: boolean },
+): "codex" | "claude" | "antigravity" | undefined {
+  const fromEnv = claimedSessionHarness(sessionId, env);
+  if (fromEnv) return fromEnv;
+  if (!sessionId || options?.allowMeta === false) return undefined;
+  const agyConversationId = extractAntigravityConversationIdFromMeta(meta);
+  if (agyConversationId && agyConversationId === sessionId) {
+    return "antigravity";
+  }
+  return undefined;
+}
+
+export function resolveMcpReplyToRootSessionId(
+  sessionId: string | undefined,
+  harness: "codex" | "claude" | "antigravity" | undefined,
+  env: NodeJS.ProcessEnv,
+  meta?: Record<string, unknown>,
+  options?: { allowMeta?: boolean },
+): string | undefined {
+  if (!sessionId || harness !== "antigravity") return undefined;
+  let root: string | undefined;
+  if (env.ANTIGRAVITY_CONVERSATION_ID?.trim() === sessionId) {
+    root = validAntigravityConversationId(env.ANTIGRAVITY_ROOT_CONVERSATION_ID);
+  } else if (options?.allowMeta !== false && extractAntigravityConversationIdFromMeta(meta) === sessionId) {
+    root = extractAntigravityRootConversationIdFromMeta(meta);
+  }
+  if (!root || root === sessionId) return undefined;
+  return root;
 }
 
 export function workUrlFor(

@@ -634,6 +634,7 @@ const submitAsk: ScoutAskHandler = async (command) => {
     requesterSessionId: command.requesterSessionId,
     replyToSessionId: command.replyToSessionId,
     replyToSessionHarness: command.replyToSessionHarness,
+    replyToRootSessionId: command.replyToRootSessionId,
     traceparent: command.traceparent,
     replyMode: command.replyMode,
     channel: command.channel,

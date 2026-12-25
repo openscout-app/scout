@@ -5,7 +5,7 @@
   },
   "plugins": [
     {
-      "name": "openscout",
+      "name": "scout",
       "source": {
         "source": "local",
         "path": "./plugins/codex"

@@ -10,7 +10,8 @@ mkdirSync(out);
 const source = resolve(import.meta.dir, "../plugins/directory");
 for (const folder of ["skills/get-started", "server/mcp-apps"]) mkdirSync(resolve(out, folder), { recursive: true });
 for (const file of ["skills/get-started/SKILL.md", "mcp.json"]) copyFileSync(resolve(source, file), resolve(out, file));
-const { id: name, version, author, homepage, repository, license, keywords } = shared;
+const { id: name, version, author, repository, license, keywords } = shared;
+const homepage = `${shared.homepage}/codex`;
 mkdirSync(resolve(out, "assets"));
 copyFileSync(resolve(source, "../codex/assets/logo.svg"), resolve(out, "assets/logo.svg"));
 const manifest = {

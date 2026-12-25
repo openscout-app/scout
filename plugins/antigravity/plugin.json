@@ -7,7 +7,7 @@
     "name": "OpenScout",
     "url": "https://openscout.app"
   },
-  "homepage": "https://openscout.app",
+  "homepage": "https://openscout.app/agy",
   "repository": "https://github.com/openscout-app/scout",
   "suggestedPrompts": [
     "Show me Scout Radar across all my mesh hosts and peek any active sessions",

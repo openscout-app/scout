@@ -21,11 +21,17 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 export interface SharedPluginManifest {
+  /** The plugin name in every host. The publisher is `author.name`. */
   id: string;
   version: string;
   displayName: string;
   description: string;
   license: string;
+  /**
+   * The marketplace name of this checkout. Codex keeps one marketplace per name, and
+   * `openscout` is the published one in openscout-app/codex-scout.
+   */
+  sourceMarketplace: string;
   author: { name: string; url: string };
   homepage: string;
   repository: string;
@@ -96,11 +102,10 @@ function copyTree(src: string, dest: string): void {
 /** `/board` is Scout's board and needs the `tasks` profile group. `/vercel-board` is the Vercel Board integration. */
 export const BOARD_PLUGIN_SKILL: BundledPluginSkill = { id: "board", relativeSourceDir: "plugins/shared/skills/board" };
 
-/**
- * Codex keeps one marketplace per name and refuses a second one. `openscout` is the
- * published marketplace in openscout-app/codex-scout, so this checkout uses its own name.
- */
-export const CODEX_SOURCE_MARKETPLACE = "openscout-source";
+/** The public page for one host: https://openscout.app/<slug>. */
+function productPage(manifest: SharedPluginManifest, slug: string): string {
+  return `${manifest.homepage}/${slug}`;
+}
 
 export function copyBundledSkills(
   repoRoot: string,
@@ -180,6 +185,7 @@ export function generateAllPlugins(repoRoot: string): {
   const logoSrc = join(sharedDir, "assets", "logo.svg");
   // Claude Desktop's .mcpb validator accepts only PNG icons. Rendered from logo.svg at 512x512.
   const logoPngSrc = join(sharedDir, "assets", "logo.png");
+  const eventsSidecarSrc = join(sharedDir, "sidecars", "scout-events");
 
   const descriptors: PluginTargetDescriptor[] = [];
 
@@ -193,7 +199,7 @@ export function generateAllPlugins(repoRoot: string): {
     version: manifest.version,
     description: "Add external Scout agents to /swarm with swarm-liaison. Includes lifecycle hooks, scout-listener, and optional hosted chat.",
     author: manifest.author,
-    homepage: manifest.homepage,
+    homepage: productPage(manifest, "agy"),
     repository: manifest.repository,
     suggestedPrompts: [...manifest.suggestedPrompts, "Add Kimi to this /swarm as @sc-kimi via Scout"],
   });
@@ -206,6 +212,11 @@ export function generateAllPlugins(repoRoot: string): {
   });
   copyTree(lifecycleHookSrc, join(agyDir, "hooks", "scout-lifecycle.mjs"));
   copyTree(listenerAgentSrc, join(agyDir, "agents", "scout-listener.md"));
+  const agySidecarDir = join(agyDir, "sidecars", "scout-events");
+  rmSync(agySidecarDir, { recursive: true, force: true });
+  for (const file of ["sidecar.json", "main.mjs", "bridge.mjs"]) {
+    copyTree(join(eventsSidecarSrc, file), join(agySidecarDir, file));
+  }
   rmSync(join(agyDir, "skills"), { recursive: true, force: true });
   copyBundledSkills(repoRoot, join(agyDir, "skills"), ANTIGRAVITY_PLUGIN_SKILLS);
   copyTree(logoSrc, join(agyDir, "assets", "logo.svg"));
@@ -216,7 +227,7 @@ export function generateAllPlugins(repoRoot: string): {
 
 > Generated from \`plugins/shared/\` via \`bun run build:plugins\`. Do not edit generated files by hand.
 
-Thin Antigravity companion for Scout: lifecycle hooks (\`hooks.json\`), the \`scout-listener\` subagent, and optional Hosted Chat (\`scout-chat-hosted\` at \`${manifest.hostedChatUrl}\`).
+Thin Antigravity companion for Scout: lifecycle hooks (\`hooks.json\`), the \`Scout Events\` background sidecar (\`sidecars/scout-events/\`), the \`scout-listener\` subagent, and optional Hosted Chat (\`scout-chat-hosted\` at \`${manifest.hostedChatUrl}\`).
 
 All local Scout runtime, routing, computer-use (\`scua_*\`), and browser (\`scua_browser_*\`) tools are served by the universal core \`scout\` MCP server (\`scout mcp\`) rather than a duplicate server in this plugin.
 
@@ -244,7 +255,7 @@ bun run deploy:plugins --host antigravity
     profileKind: "ui",
     profile: manifest.profiles.ui,
     mcpApps: "native",
-    configFormat: "plugin.json + mcp_config.json + hooks.json",
+    configFormat: "plugin.json + mcp_config.json + hooks.json + sidecars/scout-events",
     defaultUserConfig: "~/.gemini/config/plugins/scout-antigravity",
     installCommand: "bun run deploy:plugins --host antigravity",
     mcpInstallHost: "antigravity",
@@ -253,11 +264,11 @@ bun run deploy:plugins --host antigravity
   // 2. Claude Code (`plugins/claude-code`)
   const claudeDir = join(repoRoot, "plugins", "claude-code");
   writeJson(join(claudeDir, ".claude-plugin", "plugin.json"), {
-    name: "openscout",
+    name: manifest.id,
     version: manifest.version,
     description: manifest.description,
     author: manifest.author,
-    homepage: manifest.homepage,
+    homepage: productPage(manifest, "claude"),
     repository: manifest.repository,
     license: manifest.license,
     keywords: manifest.keywords,
@@ -294,12 +305,12 @@ bun run deploy:plugins --host antigravity
   const claudeDesktopDir = join(repoRoot, "plugins", "claude-desktop");
   writeJson(join(claudeDesktopDir, "manifest.json"), {
     manifest_version: "0.3",
-    name: "openscout",
-    display_name: "Scout MCP",
+    name: manifest.id,
+    display_name: manifest.displayName,
     version: manifest.version,
     description: manifest.description,
     author: manifest.author,
-    homepage: manifest.homepage,
+    homepage: productPage(manifest, "claude-desktop"),
     repository: { type: "git", url: manifest.repository },
     license: manifest.license,
     icon: "assets/logo.png",
@@ -384,15 +395,26 @@ bun run deploy:plugins --host antigravity
   // 5. Cursor (`plugins/cursor`)
   const cursorDir = join(repoRoot, "plugins", "cursor");
   writeJson(join(cursorDir, ".cursor-plugin", "plugin.json"), {
-    name: "openscout",
+    name: manifest.id,
     version: manifest.version,
     description: manifest.description,
     author: manifest.author,
-    homepage: manifest.homepage,
+    homepage: productPage(manifest, "cursor"),
     repository: manifest.repository,
     license: manifest.license,
     keywords: manifest.keywords,
     mcpServers: "mcp.json",
+  });
+  writeJson(join(repoRoot, ".cursor-plugin", "marketplace.json"), {
+    name: manifest.sourceMarketplace,
+    owner: { name: manifest.author.name },
+    plugins: [
+      {
+        name: manifest.id,
+        source: "plugins/cursor",
+        description: "Connect Cursor to a local Scout broker to discover supported agents, exchange messages, and request work.",
+      },
+    ],
   });
   writeJson(join(cursorDir, "mcp.json"), buildMcpServers(manifest, manifest.profiles.ui));
   writeText(
@@ -434,11 +456,11 @@ OPENSCOUT_MCP_PROFILE = "${manifest.profiles.codex}"
 `;
   writeText(join(codexDir, "config.toml"), codexToml);
   writeJson(join(codexDir, ".codex-plugin", "plugin.json"), {
-    name: "openscout",
+    name: manifest.id,
     version: manifest.version,
     description: manifest.description,
     author: { name: manifest.author.name, url: manifest.author.url },
-    homepage: manifest.homepage,
+    homepage: productPage(manifest, "codex"),
     repository: manifest.repository,
     license: manifest.license,
     keywords: manifest.keywords,
@@ -447,7 +469,7 @@ OPENSCOUT_MCP_PROFILE = "${manifest.profiles.codex}"
     interface: {
       ...manifest.codex,
       developerName: manifest.author.name,
-      websiteURL: manifest.homepage,
+      websiteURL: productPage(manifest, "codex"),
       composerIcon: "./assets/logo.svg",
       logo: "./assets/logo.svg",
       screenshots: [],
@@ -458,11 +480,11 @@ OPENSCOUT_MCP_PROFILE = "${manifest.profiles.codex}"
   copyBundledSkills(repoRoot, join(codexDir, "skills"));
   copyTree(logoSrc, join(codexDir, "assets", "logo.svg"));
   writeJson(join(repoRoot, ".agents", "plugins", "marketplace.json"), {
-    name: CODEX_SOURCE_MARKETPLACE,
-    interface: { displayName: manifest.displayName },
+    name: manifest.sourceMarketplace,
+    interface: { displayName: manifest.author.name },
     plugins: [
       {
-        name: "openscout",
+        name: manifest.id,
         source: { source: "local", path: "./plugins/codex" },
         policy: { installation: "AVAILABLE", authentication: "ON_INSTALL" },
         category: manifest.codex.category,
@@ -476,7 +498,7 @@ OPENSCOUT_MCP_PROFILE = "${manifest.profiles.codex}"
       "scout mcp install --host codex --profile " + manifest.profiles.codex + " --force",
       manifest,
       manifest.profiles.codex,
-      "As a Codex plugin, with `/board` and suggested prompts:\n\n```bash\ncodex plugin marketplace add <path to this repository>\ncodex plugin add openscout@" + CODEX_SOURCE_MARKETPLACE + "\n```",
+      "As a Codex plugin, with `/board` and suggested prompts:\n\n```bash\ncodex plugin marketplace add <path to this repository>\ncodex plugin add openscout@" + manifest.sourceMarketplace + "\n```",
     ),
   );
   descriptors.push({

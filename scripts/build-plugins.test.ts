@@ -75,6 +75,18 @@ describe("build-plugins multi-ADE generator", () => {
     expect(agyRules).not.toContain("scout-local");
     expect(agyRules).toContain("/swarm");
     expect(agyRules).toContain("swarm-liaison");
+    const agySidecarManifest = JSON.parse(
+      readFileSync(join(REPO_ROOT, "plugins/antigravity/sidecars/scout-events/sidecar.json"), "utf8"),
+    );
+    expect(agySidecarManifest).toMatchObject({
+      display_name: "Scout Events",
+      command: "node",
+      args: ["main.mjs"],
+      restart_policy: "always",
+    });
+    expect(existsSync(join(REPO_ROOT, "plugins/antigravity/sidecars/scout-events/main.mjs"))).toBe(true);
+    expect(existsSync(join(REPO_ROOT, "plugins/antigravity/sidecars/scout-events/bridge.mjs"))).toBe(true);
+    expect(existsSync(join(REPO_ROOT, "plugins/antigravity/sidecars/scout-events/bridge.test.ts"))).toBe(false);
 
     // Claude Code
     const claudePlugin = JSON.parse(readFileSync(join(REPO_ROOT, "plugins/claude-code/.claude-plugin/plugin.json"), "utf8"));
@@ -128,9 +140,19 @@ describe("build-plugins multi-ADE generator", () => {
     expect(codexBoardSkill).not.toContain("vb_task_");
     const marketplace = JSON.parse(readFileSync(join(REPO_ROOT, ".agents/plugins/marketplace.json"), "utf8"));
     expect(marketplace.plugins[0].source).toEqual({ source: "local", path: "./plugins/codex" });
-    // Codex refuses a second marketplace with the same name. `openscout` is the published one, from codex-scout.
-    expect(marketplace.name).toBe("openscout-source");
-    expect(readFileSync(join(REPO_ROOT, "plugins/codex/README.md"), "utf8")).toContain("codex plugin add openscout@openscout-source");
+    expect(readFileSync(join(REPO_ROOT, "plugins/codex/README.md"), "utf8")).toContain("codex plugin add scout@openscout-source");
+
+    // OpenScout is the publisher and Scout is the plugin. Codex refuses a second marketplace
+    // named `openscout`, which is the published one in codex-scout.
+    const cursorMarketplace = JSON.parse(readFileSync(join(REPO_ROOT, ".cursor-plugin/marketplace.json"), "utf8"));
+    for (const market of [marketplace, cursorMarketplace]) {
+      expect(market.name).toBe("openscout-source");
+      expect(market.plugins.map((plugin: { name: string }) => plugin.name)).toEqual(["scout"]);
+    }
+    const cursorPlugin = JSON.parse(readFileSync(join(REPO_ROOT, "plugins/cursor/.cursor-plugin/plugin.json"), "utf8"));
+    for (const [plugin, page] of [[claudePlugin, "claude"], [desktopManifest, "claude-desktop"], [cursorPlugin, "cursor"], [codexPlugin, "codex"]] as const) {
+      expect(plugin).toMatchObject({ name: "scout", author: { name: "OpenScout" }, homepage: `https://openscout.app/${page}`, license: "Apache-2.0" });
+    }
 
     // OpenCode
     const opencodeJson = JSON.parse(readFileSync(join(REPO_ROOT, "plugins/opencode/opencode.json"), "utf8"));
