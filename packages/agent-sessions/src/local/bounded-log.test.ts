@@ -1,10 +1,10 @@
 import { spawnSync } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { afterEach, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, symlinkSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { appendBoundedLog, boundedLogPipeCommand } from "./bounded-log.js";
+import { AGENT_LOG_MAX_BYTES, appendBoundedLog, boundedLogPipeCommand } from "./bounded-log.js";
 const roots: string[] = [];
 afterEach(() => { for (const path of roots.splice(0)) rmSync(path, { recursive: true, force: true }); });
 function fixture() { const root = mkdtempSync(join(tmpdir(), "scout-bounded-log-")); roots.push(root); return join(root, "stdout.log"); }
@@ -48,4 +48,30 @@ test("tmux log pipe remains self-contained when bundled into a server entry", as
   const piped = spawnSync("/bin/sh", ["-c", bundled.boundedLogPipeCommand(path)], { input: "bundled output" });
   expect(piped.stderr.toString()).toBe(""); expect(piped.status).toBe(0);
   expect(readFileSync(path, "utf8")).toBe("bundled output");
+});
+
+test("tmux prefers an executable scoutd and falls back for unavailable binaries", () => {
+  const path = fixture();
+  const scoutdPath = fixture();
+  const fallback = boundedLogPipeCommand(path);
+  expect(fallback).toContain("--input-type=module --eval");
+  expect(boundedLogPipeCommand(path, { scoutdPath })).toBe(fallback);
+  writeFileSync(scoutdPath, "not executable", { mode: 0o600 });
+  expect(boundedLogPipeCommand(path, { scoutdPath })).toBe(fallback);
+  expect(boundedLogPipeCommand(path, { scoutdPath: process.execPath }))
+    .toBe(`'${process.execPath}' pipe-log --max-bytes ${AGENT_LOG_MAX_BYTES} '${path}'`);
+});
+
+const releaseScoutd = join(import.meta.dir, "../../../../target/release/scoutd");
+test.skipIf(!existsSync(releaseScoutd))("native tmux pipe rotates raw bytes through quoted paths", () => {
+  const scoutdPath = fixture() + " ' scoutd";
+  symlinkSync(releaseScoutd, scoutdPath);
+  const path = join(fixture(), "stdout ' $log");
+  const input = Buffer.alloc(AGENT_LOG_MAX_BYTES + 2, 0xff);
+  input[input.length - 1] = 0;
+  const result = spawnSync("/bin/sh", ["-c", boundedLogPipeCommand(path, { scoutdPath })], { input });
+  expect(result.stderr.toString()).toBe("");
+  expect(result.status).toBe(0);
+  expect(statSync(path + ".1").size).toBe(AGENT_LOG_MAX_BYTES);
+  expect(readFileSync(path)).toEqual(Buffer.from([0xff, 0]));
 });
