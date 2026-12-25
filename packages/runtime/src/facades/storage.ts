@@ -23,3 +23,4 @@ export {
 } from "../drizzle.js";
 
 export * from "../spine/work-cutover-surface.js";
+export * from "../sqlite-table-sizes.js";

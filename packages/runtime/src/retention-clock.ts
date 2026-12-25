@@ -87,3 +87,15 @@ export function resolveArchiveDays(
 ): number {
   return daysFrom(env, "OPENSCOUT_ARCHIVE_DAYS", "OPENSCOUT_ARCHIVE_WEEKS") ?? resolveRetentionDays(env);
 }
+
+/**
+ * OPENSCOUT_SPINE_LOG_RETENTION_DAYS: days of the Spine change log kept
+ * before maintenance compacts it. A change cursor older than that re-pages
+ * from a snapshot (410 `cursor_compacted`). Defaults to the retention window;
+ * "0" disables log retention.
+ */
+export function resolveSpineLogRetentionDays(
+  env: Record<string, string | undefined> = process.env,
+): number {
+  return parseCount(env.OPENSCOUT_SPINE_LOG_RETENTION_DAYS) ?? resolveRetentionDays(env);
+}

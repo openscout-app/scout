@@ -1194,6 +1194,8 @@ describe("Spine Hard Kernel — schema, writer, reader & invariants", () => {
         if (beforeCur) kernel.reader.list(coll, filter, { before: beforeCur, limit: 10 });
       }
       kernel.reader.changes({ after: 2, limit: 50 });
+      // After the change read: one retention step moves min_retained_seq past it.
+      expect(kernel.writer.compactLogRetention({ cutoff: Number.MAX_SAFE_INTEGER, limit: 1 }).examined).toBe(1);
 
       // Non-vacuous check: outer Proxy MUST have captured all live statements (> 100 distinct SQL strings).
       expect(capturedSql.size).toBeGreaterThanOrEqual(100);

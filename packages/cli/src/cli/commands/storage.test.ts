@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
+import { Database } from "bun:sqlite";
 import { dirname, join } from "node:path";
 
 import { createScoutCommandContext } from "../context.ts";
@@ -104,5 +105,32 @@ describe("scout storage command", () => {
         { assertWritersStopped: () => { throw new Error("broker is still running"); } },
       ),
     ).rejects.toThrow(/broker is still running/i);
+  });
+
+  test("tables lists the largest tables of Spine and control-plane SQLite, read-only", async () => {
+    const root = makeTempDir("scout-cli-storage-tables-");
+    const env: NodeJS.ProcessEnv = { HOME: root, OPENSCOUT_INSTANCE: "prod", OPENSCOUT_STATE_DIR: join(root, "state") };
+    const read = async (args: string[]) => {
+      const lines: string[] = [];
+      await runStorageCommand(createScoutCommandContext({ env, outputMode: "json", stdout: (line) => lines.push(line) }), args);
+      return JSON.parse(lines.join("\n")) as { databases: Array<{ path: string; exists: boolean; tables: Array<{ table: string }> }> };
+    };
+
+    const missing = await read(["tables"]);
+    expect(missing.databases.map((db) => [db.path.split("/").at(-1), db.exists])).toEqual([
+      ["spine.sqlite", false],
+      ["control-plane.sqlite", false],
+    ]);
+
+    const spinePath = missing.databases[0]!.path;
+    mkdirSync(dirname(spinePath), { recursive: true });
+    const db = new Database(spinePath);
+    db.exec("CREATE TABLE log (seq INTEGER PRIMARY KEY, body TEXT)");
+    db.query("INSERT INTO log (body) VALUES ('x')").run();
+    db.close();
+    const measured = await read(["tables", "--json"]);
+    expect(measured.databases[0]!.exists).toBe(true);
+    expect(measured.databases[0]!.tables.map((table) => table.table)).toContain("log");
+    await expect(read(["tables", "--dry-run"])).rejects.toThrow(/only supported with/i);
   });
 });

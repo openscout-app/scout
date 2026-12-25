@@ -68,6 +68,7 @@ export const CONTROL_PLANE_INDEX_DDL: readonly string[] = [
   "CREATE INDEX IF NOT EXISTS idx_conversations_parent_kind ON conversations (parent_conversation_id, kind)",
   "CREATE INDEX IF NOT EXISTS `idx_deliveries_created_at` ON `deliveries` (\"created_at\" desc)",
   "CREATE INDEX IF NOT EXISTS `idx_deliveries_failure_epoch_id` ON `deliveries` (CASE WHEN created_at IS NULL THEN NULL WHEN CAST(created_at AS REAL) < 1000000000000 THEN CAST(CAST(created_at AS REAL) * 1000 AS INTEGER) ELSE CAST(created_at AS INTEGER) END DESC,`id`) WHERE status IN ('failed', 'cancelled')",
+  "CREATE INDEX IF NOT EXISTS idx_deliveries_invocation ON deliveries (invocation_id, status) WHERE invocation_id IS NOT NULL",
   "CREATE INDEX IF NOT EXISTS `idx_deliveries_status_transport` ON `deliveries` (`status`,`transport`)",
   "CREATE INDEX IF NOT EXISTS `idx_deliveries_target_node_id` ON `deliveries` (`target_node_id`)",
   "CREATE INDEX IF NOT EXISTS idx_deliveries_target_status_created_id ON deliveries (target_id, status, created_at, id)",

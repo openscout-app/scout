@@ -680,7 +680,22 @@ WHERE latest.invocation_id = inv.id
       }
     },
   },
+  {
+    // Additive partial index, so no CONTROL_PLANE_SCHEMA_VERSION bump. Few
+    // deliveries carry an invocation id, so the index stays small.
+    id: "delivery-invocation-index",
+    description: "Index deliveries by invocation so legacy retention can see an ask's open deliveries without a scan.",
+    apply(database) {
+      if (hasTable(database, "deliveries") && hasColumn(database, "deliveries", "invocation_id")) {
+        database.exec(DELIVERY_INVOCATION_INDEX_SQL);
+      }
+    },
+  },
 ];
+
+/** Deliveries that belong to an invocation; legacy invocation retention seeks it. */
+export const DELIVERY_INVOCATION_INDEX_SQL =
+  "CREATE INDEX IF NOT EXISTS idx_deliveries_invocation ON deliveries (invocation_id, status) WHERE invocation_id IS NOT NULL";
 
 /** Dispatch jobs: one row per job, read by job id, by invocation, and as the live (recoverable) or aged terminal set. */
 export const INVOCATION_DISPATCH_JOBS_SQLITE_SCHEMA = `

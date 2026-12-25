@@ -144,3 +144,107 @@ export async function runStorageSlices(input: {
   }
   return done;
 }
+
+export type StorageRetentionStepResult = { examined: number; deleted: number };
+export type StorageRetentionRun = StorageRetentionStepResult & {
+  /** Synchronous steps run; a slice separates each from the next. */
+  steps: number;
+  /** Longest single synchronous step, in milliseconds. */
+  slowestStepMs: number;
+  /** Row limit of the last step, after any halving. */
+  finalChunk: number;
+};
+
+/**
+ * Like `runStorageSlices`, for retention steps that report rows examined and
+ * rows deleted. `total` caps rows examined. A step slower than `budgetMs`
+ * halves the next step's row limit, down to `minChunk`, so a table with
+ * heavy rows or indexes still yields to the event loop often.
+ */
+export async function runBudgetedStorageSlices(input: {
+  total: number;
+  chunk: number;
+  minChunk?: number;
+  budgetMs: number;
+  step: (limit: number) => StorageRetentionStepResult;
+  slice: BrokerStorageMaintenanceSlice;
+  now?: () => number;
+}): Promise<StorageRetentionRun> {
+  const total = Math.max(0, Math.floor(input.total));
+  const minChunk = Math.max(1, Math.floor(input.minChunk ?? 25));
+  let chunk = Math.max(minChunk, Math.floor(input.chunk));
+  const now = input.now ?? (() => performance.now());
+  const run: StorageRetentionRun = { examined: 0, deleted: 0, steps: 0, slowestStepMs: 0, finalChunk: chunk };
+  while (run.examined < total) {
+    const limit = Math.min(chunk, total - run.examined);
+    const startedAt = now();
+    const result = input.step(limit);
+    const elapsed = now() - startedAt;
+    run.steps += 1;
+    run.slowestStepMs = Math.max(run.slowestStepMs, elapsed);
+    const examined = Math.max(0, result.examined);
+    run.examined += examined;
+    run.deleted += Math.max(0, result.deleted);
+    if (elapsed > input.budgetMs) chunk = Math.max(minChunk, Math.floor(chunk / 2));
+    run.finalChunk = chunk;
+    if (examined < limit) break;
+    if (run.examined < total) await input.slice();
+  }
+  return run;
+}
+
+export type StorageRetentionTargetStatus = {
+  /** Rows deleted since the runtime started. */
+  deleted: number;
+  examined: number;
+  lastDeleted: number;
+  lastExamined: number;
+  lastRunAt: number | null;
+  slowestStepMs: number;
+};
+
+export type StorageDatabaseStatus = {
+  bytes: number;
+  freelistBytes: number;
+  measuredAt: number;
+};
+
+/**
+ * What retention removed, per table, and how large each database file is.
+ * Health and diagnostics read it, so growth and stalled pruning show up
+ * without a table scan.
+ */
+export class StorageRetentionTelemetry {
+  private readonly targets = new Map<string, StorageRetentionTargetStatus>();
+  private readonly databases = new Map<string, StorageDatabaseStatus>();
+
+  constructor(private readonly clock: () => number = Date.now) {}
+
+  record(target: string, run: StorageRetentionStepResult & { slowestStepMs?: number }): void {
+    const current = this.targets.get(target) ?? {
+      deleted: 0, examined: 0, lastDeleted: 0, lastExamined: 0, lastRunAt: null, slowestStepMs: 0,
+    };
+    current.deleted += run.deleted;
+    current.examined += run.examined;
+    current.lastDeleted = run.deleted;
+    current.lastExamined = run.examined;
+    current.lastRunAt = this.clock();
+    current.slowestStepMs = Math.max(current.slowestStepMs, Math.round((run.slowestStepMs ?? 0) * 10) / 10);
+    this.targets.set(target, current);
+  }
+
+  recordDatabase(name: string, stats: { pageSize: number; pageCount: number; freelistCount: number }): void {
+    this.databases.set(name, {
+      bytes: stats.pageSize * stats.pageCount,
+      freelistBytes: stats.pageSize * stats.freelistCount,
+      measuredAt: this.clock(),
+    });
+  }
+
+  status(): { targets: Record<string, StorageRetentionTargetStatus>; databases: Record<string, StorageDatabaseStatus> } {
+    return {
+      targets: Object.fromEntries([...this.targets].map(([name, value]) => [name, { ...value }])),
+      databases: Object.fromEntries([...this.databases].map(([name, value]) => [name, { ...value }])),
+    };
+  }
+}
