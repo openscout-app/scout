@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { StreamResyncRequired } from "../bounded-event-iterable.js";
+import { sharedJsonBytes } from "../sse-wire.js";
 import type { TailEvent } from "./types.js";
 
 /** Runtime-private publication position. Never sent over a transport. */
@@ -179,7 +180,7 @@ class CaptureQueue implements AsyncIterator<TailPublication> {
       return;
     try {
       if (this.options.accepts && !this.options.accepts(item.event)) return;
-      const bytes = Buffer.byteLength(JSON.stringify(item.event));
+      const bytes = sharedJsonBytes(item.event);
       if (
         this.queue.length >= (this.options.maxCount ?? 256) ||
         this.bytes + bytes > (this.options.maxBytes ?? 1024 * 1024) ||

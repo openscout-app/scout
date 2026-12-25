@@ -18,7 +18,6 @@ import {
   SpineError,
   splitMemberCompositeId,
   type SpineBlobRef,
-  type SpineChangeEntry,
   type SpineChangesOptions,
   type SpineChangesResult,
   type SpineCollection,
@@ -30,9 +29,12 @@ import {
   type SpinePointResult,
   type SpineRecordObject,
 } from "./types.js";
+import { changesPageJson, SpineWireChange, type SpineWirePage } from "./wire-change.js";
 
 const MAX_SAFE_SQLITE_INT = 9007199254740991;
 const DEFAULT_POOL_SIZE = 2;
+/** Shared change pages kept for the current head. Each holds at most SPINE_MAX_PAGE_BYTES of JSON. */
+const MAX_SHARED_WIRE_PAGES = 4;
 
 export const SPINE_CHANGES_LOG_SQL = "SELECT seq, ts, coll, id, rev, op FROM log WHERE seq > ?1 ORDER BY seq ASC LIMIT ?2";
 export const SPINE_HAS_RECEIPT_SQL =
@@ -555,6 +557,8 @@ export class SpineReaderPool {
   readonly blobs: SpineBlobStore;
   private nextIndex = 0;
   private closed = false;
+  private readonly wirePages = new Map<string, SpineWirePage>();
+  private wirePagesAt = "";
 
   constructor(options: SpineReaderPoolOptions) {
     this.blobs = options.blobs;
@@ -1014,112 +1018,98 @@ export class SpineReaderPool {
   }
 
   changes(options: SpineChangesOptions): SpineChangesResult {
-    if (!Number.isInteger(options.after) || options.after < 0) {
-      throw new SpineError(400, "invalid_cursor", "after must be a non-negative integer.");
-    }
-    const limit = clampLimit(options.limit);
-    const maxBytes = clampMaxBytes(options.maxBytes);
+    const { changes, ...page } = this.withReadTx((db) => this.readWirePageInTx(db, options, readSpineHead(db)));
+    return { ...page, changes: changes.map((change) => change.entry) };
+  }
 
+  /**
+   * The same page in wire form, shared by every caller at the same cursor
+   * until the head moves. A commit wakes all stream subscribers at once and
+   * they ask for the same rows, so only the first one reads them. Every write
+   * to a record appends to the log, so an unmoved head means unmoved records.
+   */
+  changesWire(options: SpineChangesOptions): SpineWirePage {
     return this.withReadTx((db) => {
       const head = readSpineHead(db);
-      if (options.storeEpoch !== undefined && options.storeEpoch !== head.storeEpoch) {
-        throw new SpineError(409, "store_mismatch", "Store epoch mismatch; client must reset and re-page.", {
-          expectedStoreEpoch: options.storeEpoch, actualStoreEpoch: head.storeEpoch, storeId: head.storeId,
-        });
+      const at = `${head.storeId}:${head.storeEpoch}:${head.minSeq}:${head.seq}`;
+      if (at !== this.wirePagesAt) {
+        this.wirePages.clear();
+        this.wirePagesAt = at;
       }
-      if (options.storeId !== undefined && options.storeId !== head.storeId) {
-        throw new SpineError(409, "store_mismatch", "Store id mismatch; client must reset and re-page.", {
-          expectedStoreId: options.storeId, actualStoreId: head.storeId,
-        });
+      const key = `${options.after}:${options.limit}:${options.maxBytes}:${options.collections}`;
+      const shared = this.wirePages.get(key);
+      if (shared) {
+        assertChangesCursor(options, head);
+        return shared;
       }
-      if (options.after < head.minSeq) {
-        throw new SpineError(410, "cursor_compacted", "Cursor falls below min_retained_seq; client must re-page.", {
-          after: options.after, minSeq: head.minSeq, seq: head.seq,
-        });
-      }
-      if (options.after > head.seq) {
-        throw new SpineError(409, "cursor_ahead", "Cursor is ahead of store head; client must reset.", {
-          after: options.after, seq: head.seq, storeId: head.storeId,
-        });
-      }
-
-      const rawRows = db.query<{ seq: number; ts: number; coll: SpineCollection; id: string; rev: number; op: SpineLogOp }>(
-        SPINE_CHANGES_LOG_SQL,
-      ).all(options.after, limit + 1);
-
-      const hasExtraRow = rawRows.length > limit;
-      const windowRows = hasExtraRow ? rawRows.slice(0, limit) : rawRows;
-
-      // Collapse repeated (coll, id) strictly in ascending seq order so
-      // byte-cap truncation never skips any intermediate seq on the next page.
-      const latestByKey = new Map<string, (typeof windowRows)[number]>();
-      for (const row of windowRows) {
-        const key = JSON.stringify([row.coll, row.id]);
-        latestByKey.delete(key);
-        latestByKey.set(key, row);
-      }
-      const collapsed = [...latestByKey.values()];
-
-      // Worst-case base envelope uses hasMore=false (5 bytes vs 4) and head.seq (max digit count).
-      const baseWorstBytes = Buffer.byteLength(
-        JSON.stringify({ changes: [], lastSeq: head.seq, hasMore: false, head }),
-        "utf8",
-      );
-
-      const changes: SpineChangeEntry[] = [];
-      let entriesBytes = 0;
-      let truncatedByBytes = false;
-      let lastIncludedSeq = options.after;
-
-      for (const row of collapsed) {
-        if (options.collections && !options.collections.includes(row.coll)) {
-          lastIncludedSeq = row.seq;
-          continue;
-        }
-        const joined = row.op === "put" ? this.joinChangeRecordInTx(db, row.coll, row.id) : undefined;
-        const entry: SpineChangeEntry = {
-          seq: row.seq, ts: row.ts, coll: row.coll, id: row.id, rev: row.rev, op: row.op,
-          ...(joined !== undefined ? { record: joined } : {}),
-        };
-        const entryBytes = Buffer.byteLength(JSON.stringify(entry), "utf8");
-        const commaBytes = changes.length > 0 ? 1 : 0;
-        const projected = baseWorstBytes + entriesBytes + commaBytes + entryBytes;
-        if (projected > maxBytes) {
-          if (changes.length === 0) {
-            throw new SpineError(
-              422,
-              "record_too_large",
-              `Single change entry at seq ${row.seq} exceeds the ${maxBytes}-byte wire cap (${projected} bytes).`,
-              { seq: row.seq, bytes: projected, maxBytes },
-            );
-          }
-          truncatedByBytes = true;
-          break;
-        }
-        changes.push(entry);
-        entriesBytes += commaBytes + entryBytes;
-        lastIncludedSeq = row.seq;
-      }
-
-      const lastSeq = truncatedByBytes
-        ? lastIncludedSeq
-        : (windowRows.length > 0 ? windowRows[windowRows.length - 1]!.seq : options.after);
-      const hasMore = hasExtraRow || truncatedByBytes;
-      const actualEnvelopeBytes = Buffer.byteLength(
-        JSON.stringify({ changes, lastSeq, hasMore, head }),
-        "utf8",
-      );
-      if (actualEnvelopeBytes > maxBytes) {
-        throw new SpineError(
-          422,
-          "record_too_large",
-          `Serialized changes page exceeds ${maxBytes}-byte cap (${actualEnvelopeBytes} bytes).`,
-          { bytes: actualEnvelopeBytes, maxBytes },
-        );
-      }
-
-      return { head, changes, lastSeq, hasMore, bytes: actualEnvelopeBytes };
+      const page = this.readWirePageInTx(db, options, head);
+      if (this.wirePages.size >= MAX_SHARED_WIRE_PAGES) this.wirePages.delete(this.wirePages.keys().next().value!);
+      this.wirePages.set(key, page);
+      return page;
     });
+  }
+
+  private readWirePageInTx(db: ControlPlaneSqliteDatabase, options: SpineChangesOptions, head: SpineHead): SpineWirePage {
+    const limit = clampLimit(options.limit);
+    const maxBytes = clampMaxBytes(options.maxBytes);
+    assertChangesCursor(options, head);
+    const rawRows = db.query<{ seq: number; ts: number; coll: SpineCollection; id: string; rev: number; op: SpineLogOp }>(
+      SPINE_CHANGES_LOG_SQL,
+    ).all(options.after, limit + 1);
+
+    const hasExtraRow = rawRows.length > limit;
+    if (hasExtraRow) rawRows.pop();
+
+    // Collapse repeated (coll, id) strictly in ascending seq order so
+    // byte-cap truncation never skips any intermediate seq on the next page.
+    const latestByKey = new Map<string, (typeof rawRows)[number]>();
+    for (const row of rawRows) {
+      const key = `${row.coll}:${row.id}`;
+      latestByKey.delete(key);
+      latestByKey.set(key, row);
+    }
+
+    // Worst-case base envelope uses hasMore=false (5 bytes vs 4) and head.seq (max digit count).
+    const envelopeBytes = (lastSeq: number, hasMore: boolean) =>
+      Buffer.byteLength(changesPageJson({ changes: [], lastSeq, hasMore, head, bytes: 0 }), "utf8");
+    const baseWorstBytes = envelopeBytes(head.seq, false);
+
+    const changes: SpineWireChange[] = [];
+    let entriesBytes = 0;
+    let truncatedByBytes = false;
+    let lastIncludedSeq = options.after;
+
+    for (const row of latestByKey.values()) {
+      if (options.collections && !options.collections.includes(row.coll)) {
+        lastIncludedSeq = row.seq;
+        continue;
+      }
+      const record = row.op === "put" ? this.joinChangeJsonInTx(db, row.coll, row.id) : undefined;
+      const json = `{"seq":${row.seq},"ts":${row.ts},"coll":"${row.coll}","id":${JSON.stringify(row.id)},"rev":${row.rev},"op":"${row.op}"${record === undefined ? "" : `,"record":${record}`}}`;
+      const entryBytes = Buffer.byteLength(json, "utf8");
+      const commaBytes = changes.length > 0 ? 1 : 0;
+      const projected = baseWorstBytes + entriesBytes + commaBytes + entryBytes;
+      if (projected > maxBytes) {
+        if (changes.length === 0) {
+          throw new SpineError(
+            422,
+            "record_too_large",
+            `Single change entry at seq ${row.seq} exceeds the ${maxBytes}-byte wire cap (${projected} bytes).`,
+            { seq: row.seq, bytes: projected, maxBytes },
+          );
+        }
+        truncatedByBytes = true;
+        break;
+      }
+      changes.push(new SpineWireChange(row.seq, row.coll, json, head.storeEpoch));
+      entriesBytes += commaBytes + entryBytes;
+      lastIncludedSeq = row.seq;
+    }
+
+    const lastSeq = truncatedByBytes ? lastIncludedSeq : rawRows.at(-1)?.seq ?? options.after;
+    const hasMore = hasExtraRow || truncatedByBytes;
+    // The projection above already held this sum to maxBytes.
+    return { head, changes, lastSeq, hasMore, bytes: envelopeBytes(lastSeq, hasMore) + entriesBytes };
   }
 
   readBlob(sha256: string): string | null {
@@ -1224,29 +1214,65 @@ export class SpineReaderPool {
     return row ? projectEdges(db, collection, collection === "work" ? hydrateWorkRow(row) : parseDataJson(row)) : null;
   }
 
-  private joinChangeRecordInTx(db: ControlPlaneSqliteDatabase, collection: SpineCollection, id: string): SpineRecordObject | SpineBlobRef | undefined {
+  /** The JSON a change carries for its record: the stored text itself wherever the row is the whole record. */
+  private joinChangeJsonInTx(db: ControlPlaneSqliteDatabase, collection: SpineCollection, id: string): string | undefined {
+    let json: string;
     if (collection === "message") {
       const row = db.query<{ body_ref_only: number; body_blob_sha256: string | null; body_bytes: number; data_json: string }>(
         SPINE_POINT_MESSAGE_SQL,
       ).get(id);
       if (!row) return undefined;
       if (row.body_ref_only === 1 && row.body_blob_sha256) {
-        return { refOnly: true, bytes: row.body_bytes, sha256: row.body_blob_sha256 };
+        return JSON.stringify({ refOnly: true, bytes: row.body_bytes, sha256: row.body_blob_sha256 } satisfies SpineBlobRef);
       }
-      const bytes = Buffer.byteLength(row.data_json, "utf8");
-      if (bytes >= this.inlineBodyLimitBytes) {
-        // Inline row exceeded 64 KiB due to metadata/envelope without an external blob file.
-        return { refOnly: true, bytes };
-      }
-      return JSON.parse(row.data_json) as SpineRecordObject;
+      json = oneLineJson(row.data_json);
+    } else if (collection === "conversation" || collection === "work") {
+      // These merge live columns or edges into the stored record.
+      const record = this.fetchPointInTx(db, collection, id, false);
+      if (!record) return undefined;
+      json = JSON.stringify(record);
+    } else {
+      const pair = collection === "member" ? splitMemberCompositeId(id) : null;
+      if (collection === "member" && !pair) return undefined;
+      const row = pair
+        ? db.query<{ data_json: string }>(SPINE_POINT_MEMBER_SQL).get(pair.conversationId, pair.actorId)
+        : db.query<{ data_json: string }>(spinePointByIdSql(collection as Exclude<typeof collection, "member">)).get(id);
+      if (!row) return undefined;
+      json = oneLineJson(row.data_json);
     }
-    const record = this.fetchPointInTx(db, collection, id, false);
-    if (!record) return undefined;
-    const raw = JSON.stringify(record);
-    const bytes = Buffer.byteLength(raw, "utf8");
-    if (bytes >= this.inlineBodyLimitBytes) {
-      return { refOnly: true, bytes };
-    }
-    return record;
+    const bytes = Buffer.byteLength(json, "utf8");
+    // Past the inline limit (for a message, by its metadata alone) only the size goes out.
+    return bytes >= this.inlineBodyLimitBytes ? JSON.stringify({ refOnly: true, bytes } satisfies SpineBlobRef) : json;
+  }
+}
+
+/** The writer stores `JSON.stringify` output. Text from anywhere else may hold a line break, which would split an SSE frame. */
+function oneLineJson(text: string): string {
+  return text.includes("\n") || text.includes("\r") ? JSON.stringify(JSON.parse(text)) : text;
+}
+
+function assertChangesCursor(options: SpineChangesOptions, head: SpineHead): void {
+  if (!Number.isInteger(options.after) || options.after < 0) {
+    throw new SpineError(400, "invalid_cursor", "after must be a non-negative integer.");
+  }
+  if (options.storeEpoch !== undefined && options.storeEpoch !== head.storeEpoch) {
+    throw new SpineError(409, "store_mismatch", "Store epoch mismatch; client must reset and re-page.", {
+      expectedStoreEpoch: options.storeEpoch, actualStoreEpoch: head.storeEpoch, storeId: head.storeId,
+    });
+  }
+  if (options.storeId !== undefined && options.storeId !== head.storeId) {
+    throw new SpineError(409, "store_mismatch", "Store id mismatch; client must reset and re-page.", {
+      expectedStoreId: options.storeId, actualStoreId: head.storeId,
+    });
+  }
+  if (options.after < head.minSeq) {
+    throw new SpineError(410, "cursor_compacted", "Cursor falls below min_retained_seq; client must re-page.", {
+      after: options.after, minSeq: head.minSeq, seq: head.seq,
+    });
+  }
+  if (options.after > head.seq) {
+    throw new SpineError(409, "cursor_ahead", "Cursor is ahead of store head; client must reset.", {
+      after: options.after, seq: head.seq, storeId: head.storeId,
+    });
   }
 }

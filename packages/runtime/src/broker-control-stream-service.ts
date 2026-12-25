@@ -10,6 +10,9 @@ import type {
   MessageRecord,
 } from "@openscout/protocol";
 import { isEphemeralControlEvent } from "@openscout/protocol";
+import { closeSseClient, encodeSseFrame, writeSseFrame, writeSsePayload } from "./sse-wire.js";
+
+export { MAX_SSE_FRAME_BYTES, writeSseFrame } from "./sse-wire.js";
 
 export const DEFAULT_INBOX_STATUSES = new Set<DeliveryStatus>([
   "pending",
@@ -53,50 +56,6 @@ export function parseInboxReasons(url: URL): Set<DeliveryReason> | undefined {
     .map((value) => value.trim())
     .filter(Boolean);
   return values.length > 0 ? new Set(values as DeliveryReason[]) : undefined;
-}
-
-/** Legal journal records may be 16 MiB; snapshots can contain several of them. */
-export const MAX_SSE_FRAME_BYTES = 64 * 1024 * 1024;
-const closedStreamClients = new WeakSet<RuntimeHttpResponseLike>();
-type SseWriteLimits = { maxFrameBytes?: number; drainTimeoutMs?: number };
-
-function drainAcceptedFrame(response: RuntimeHttpResponseLike, timeoutMs: number): void {
-  // write(false) accepted this frame into Node's bounded socket buffer. Stop
-  // all later fan-out but let that one complete frame reach a healthy reader.
-  closedStreamClients.add(response);
-  const clear = () => {
-    clearTimeout(timer);
-    response.off?.("finish", clear);
-    response.off?.("close", clear);
-  };
-  const timer = setTimeout(() => {
-    clear();
-    response.destroy?.();
-  }, timeoutMs);
-  timer.unref();
-  response.on?.("finish", clear);
-  response.on?.("close", clear);
-  try { response.end(); } catch { clear(); response.destroy?.(); }
-}
-
-function writeSsePayload(response: RuntimeHttpResponseLike, payload: string, limits: SseWriteLimits = {}): boolean {
-  if (closedStreamClients.has(response) || response.destroyed || response.writableEnded) return false;
-  try {
-    if (Buffer.byteLength(payload) <= Math.min(limits.maxFrameBytes ?? MAX_SSE_FRAME_BYTES, MAX_SSE_FRAME_BYTES)) {
-      if (response.write(payload) !== false) return true;
-      drainAcceptedFrame(response, Math.min(limits.drainTimeoutMs ?? 30_000, 30_000));
-      return false;
-    }
-  } catch { /* Disconnect a failed consumer without interrupting canonical delivery. */ }
-  // Invalid/oversized frames never enter the socket buffer. Canonical history
-  // stays queryable, and no further events accumulate for this subscriber.
-  closedStreamClients.add(response);
-  if (response.destroy) response.destroy(); else response.end();
-  return false;
-}
-
-export function writeSseFrame(response: RuntimeHttpResponseLike, eventName: string, payload: unknown, limits: SseWriteLimits = {}): boolean {
-  return writeSsePayload(response, `event: ${eventName}\ndata: ${JSON.stringify(payload)}\n\n`, limits);
 }
 
 export function invocationIdsForEvent(
@@ -301,9 +260,11 @@ export class BrokerControlStreamService {
 
   /** Fan out a lifecycle event whose runtime writer has already committed its journal entry. */
   streamRecordedEvent(event: ControlEvent): void {
-    const payload = `event: ${event.kind}\ndata: ${JSON.stringify(event)}\n\n`;
+    // Encoded for the first subscriber and shared by the rest. With none, never.
+    let frame: Uint8Array | undefined;
+    const encoded = () => frame ??= encodeSseFrame(event.kind, event);
     for (const client of this.eventClients) {
-      this.writeClient(client, payload);
+      this.writeClient(client, encoded());
     }
     for (const invocationId of invocationIdsForEvent(event, {
       findDeliveryById: this.deps.findDeliveryById,
@@ -311,7 +272,7 @@ export class BrokerControlStreamService {
       const subscribers = this.invocationStreamClients.get(invocationId);
       if (!subscribers) continue;
       for (const client of subscribers) {
-        this.writeClient(client, payload);
+        this.writeClient(client, encoded());
       }
     }
     if (inboxTargetsForEvent(event).length > 0) {
@@ -329,9 +290,10 @@ export class BrokerControlStreamService {
    * agent, not to any one invocation.
    */
   streamEphemeralEvent(event: ControlEvent): void {
-    const payload = `event: ${event.kind}\ndata: ${JSON.stringify(event)}\n\n`;
+    if (this.eventClients.size === 0) return;
+    const frame = encodeSseFrame(event.kind, event);
     for (const client of this.eventClients) {
-      this.writeClient(client, payload);
+      this.writeClient(client, frame);
     }
   }
 
@@ -385,8 +347,8 @@ export class BrokerControlStreamService {
     const pending = previous.then(async () => {
       if (subscribers.size === 0) return;
       const item = await this.inboxItemForDelivery(delivery);
-      const payload = `event: ${eventName}\ndata: ${JSON.stringify(item)}\n\n`;
-      for (const client of subscribers) this.writeClient(client, payload);
+      const frame = encodeSseFrame(eventName, item);
+      for (const client of subscribers) this.writeClient(client, frame);
     }).catch((error) => {
       console.error("[broker] Inbox history read failed; reconnect required", error);
       for (const client of subscribers) this.closeClient(client);
@@ -401,7 +363,7 @@ export class BrokerControlStreamService {
     this.inboxPublications.set(delivery.targetId, pending);
   }
 
-  private writeClient(client: RuntimeHttpResponseLike, payload: string): void {
+  private writeClient(client: RuntimeHttpResponseLike, payload: string | Uint8Array): void {
     if (!writeSsePayload(client, payload)) this.closeClient(client);
   }
 
@@ -413,9 +375,6 @@ export class BrokerControlStreamService {
         if (subscribers.size === 0) groups.delete(key);
       }
     }
-    if (!closedStreamClients.has(client)) {
-      closedStreamClients.add(client);
-      if (client.destroy) client.destroy(); else client.end();
-    }
+    closeSseClient(client);
   }
 }

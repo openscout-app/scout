@@ -38,7 +38,8 @@ function batched<T>(ids: Iterable<string>, read: (batch: string[], marks: string
   }
   return out;
 }
-const parse = <T>(row: { data_json: string }) => JSON.parse(row.data_json) as T;
+type Stored = { data_json: string };
+const parse = <T>(row: Stored) => JSON.parse(row.data_json) as T;
 /** A page of Spine work records in two statements (rows, then edges), in the page's order. */
 function workRecords(db: ControlPlaneSqliteDatabase, ids: readonly string[]): WorkItemRecord[] {
   const rows = readWorkRows(db, ids);
@@ -64,8 +65,8 @@ function workGroup(field: string) {
 }
 
 const CONVERSATION_COLUMNS = "id, last_seq, last_message_id, last_message_at, message_count, preview_text, data_json";
-function conversation(row: Row): Row {
-  return { ...parse<Row>(row as { data_json: string }), lastSeq: row.last_seq, lastMessageId: row.last_message_id ?? null,
+function conversation(row: Row & Stored): Row {
+  return { ...parse<Row>(row), lastSeq: row.last_seq, lastMessageId: row.last_message_id ?? null,
     lastMessageAt: row.last_message_at, messageCount: row.message_count, previewText: row.preview_text ?? null };
 }
 
@@ -149,12 +150,19 @@ export class Sources {
     return value;
   }
 
+  /** Rows read from stored JSON. That text already has the size to charge, so nothing is serialized again. */
+  private decode<R extends Stored, T>(rows: R[], read: (row: R) => T): T[] {
+    for (const row of rows) this.payloadBytes += Buffer.byteLength(row.data_json) + 1;
+    this.rows += rows.length;
+    return rows.map(row => read(row));
+  }
+
   conversations(before: number, limit: number): Chunk<Row> {
-    const chunk = this.spine(db => this.recent<Row & { at: number }>(db, SQL.conversations, before, limit));
-    return this.tally({ ...chunk, rows: chunk.rows.map(conversation) });
+    const chunk = this.spine(db => this.recent<Row & Stored & { at: number }>(db, SQL.conversations, before, limit));
+    return { ...chunk, rows: this.decode(chunk.rows, conversation) };
   }
   conversationsById(ids: Iterable<string>): Row[] {
-    return this.tally(this.spine(db => batched(ids, (b, m) => db.query<Row>(SQL.conversationsById(m)).all(...b)).map(conversation)));
+    return this.decode(this.spine(db => batched(ids, (b, m) => db.query<Row & Stored>(SQL.conversationsById(m)).all(...b))), conversation);
   }
   readSeqs(actorId: string, conversationIds: Iterable<string>): Map<string, number> {
     return this.tally(new Map(this.spine(db => batched(conversationIds, (b, m) =>
@@ -162,45 +170,43 @@ export class Sources {
       .map(r => [r.conversation_id, r.read_seq])));
   }
   messages(ids: Iterable<string>): Map<string, Row> {
-    return this.tally(new Map(this.spine(db => batched(ids, (b, m) => db.query<{ data_json: string }>(SQL.messages(m)).all(...b)))
-      .map(r => parse<Row>(r)).map(r => [String(r.id), r])));
+    return new Map(this.decode(this.spine(db => batched(ids, (b, m) => db.query<Stored>(SQL.messages(m)).all(...b))), r => parse<Row>(r))
+      .map(r => [String(r.id), r]));
   }
   shows(ids: Iterable<string>): Set<string> {
     return this.tally(new Set(this.spine(db => batched(ids, (b, m) => db.query<{ id: string }>(SQL.shows(m)).all(...b))).map(r => r.id)));
   }
   invocations(ids: Iterable<string>): InvocationRequest[] {
-    return this.asks(db => batched(ids, (b, m) => db.query<{ data_json: string }>(SQL.invocations(m)).all(...b)));
+    return this.asks(db => batched(ids, (b, m) => db.query<Stored>(SQL.invocations(m)).all(...b)));
   }
   invocationsByWork(workIds: Iterable<string>): InvocationRequest[] {
-    return this.asks(db => batched(workIds, (b, m) => db.query<{ data_json: string }>(SQL.invocationsByWork(m)).all(...b)));
+    return this.asks(db => batched(workIds, (b, m) => db.query<Stored>(SQL.invocationsByWork(m)).all(...b)));
   }
   invocationsByMessage(messageIds: Iterable<string>): InvocationRequest[] {
-    return this.asks(db => batched(messageIds, (b, m) => db.query<{ data_json: string }>(SQL.invocationsByMessage(m)).all(...b)));
+    return this.asks(db => batched(messageIds, (b, m) => db.query<Stored>(SQL.invocationsByMessage(m)).all(...b)));
   }
   recentInvocations(before: number, limit: number): Chunk<InvocationRequest> {
-    const chunk = this.spine(db => this.recent<{ data_json: string; at: number }>(db, SQL.invocationsRecent, before, limit));
-    return this.tally({ ...chunk, rows: chunk.rows.map(r => ask(parse<InvocationRequest>(r))) });
+    const chunk = this.spine(db => this.recent<Stored & { at: number }>(db, SQL.invocationsRecent, before, limit));
+    return { ...chunk, rows: this.decode(chunk.rows, r => ask(parse<InvocationRequest>(r))) };
   }
   unlinkedCount(): number {
     return this.tally(this.spine(db => db.query<{ n: number }>(SQL.unlinkedCount).get()!.n));
   }
   flightsByInvocation(ids: Iterable<string>): Run[] {
-    return this.tally(this.spine(db => batched(ids, (b, m) => db.query<{ data_json: string }>(SQL.flightsByInvocation(m)).all(...b)))
-      .map(r => parse<Run>(r)));
+    return this.decode(this.spine(db => batched(ids, (b, m) => db.query<Stored>(SQL.flightsByInvocation(m)).all(...b))), r => parse<Run>(r));
   }
   activeFlights(): Run[] {
-    return this.tally(this.spine(db => db.query<{ data_json: string }>(SQL.flightsActive).all()).map(r => parse<Run>(r)));
+    return this.decode(this.spine(db => db.query<Stored>(SQL.flightsActive).all()), r => parse<Run>(r));
   }
   readyFlights(): Run[] {
-    return this.tally(this.spine(db => db.query<{ data_json: string }>(SQL.flightsReady).all()).map(r => parse<Run>(r)));
+    return this.decode(this.spine(db => db.query<Stored>(SQL.flightsReady).all()), r => parse<Run>(r));
   }
   recentFlights(before: number, limit: number): Chunk<Run> {
-    const chunk = this.spine(db => this.recent<{ data_json: string; at: number }>(db, SQL.flightsRecent, before, limit));
-    return this.tally({ ...chunk, rows: chunk.rows.map(r => parse<Run>(r)) });
+    const chunk = this.spine(db => this.recent<Stored & { at: number }>(db, SQL.flightsRecent, before, limit));
+    return { ...chunk, rows: this.decode(chunk.rows, r => parse<Run>(r)) };
   }
   deliveries(invocationIds: Iterable<string>): Delivery[] {
-    return this.tally(this.spine(db => batched(invocationIds, (b, m) => db.query<{ data_json: string }>(SQL.deliveries(m)).all(...b)))
-      .map(r => parse<Delivery>(r)));
+    return this.decode(this.spine(db => batched(invocationIds, (b, m) => db.query<Stored>(SQL.deliveries(m)).all(...b))), r => parse<Delivery>(r));
   }
 
   attempts(deliveryIds: Iterable<string>): Map<string, number> {
@@ -258,8 +264,8 @@ export class Sources {
   }
   workEvents(id: string, limit: number): CollaborationEvent[] {
     const count = Number.isFinite(limit) ? Math.max(1, Math.min(BATCH, Math.floor(limit))) : BATCH;
-    if (this.authoritative) return this.tally(this.spine(db => db.query<{ data_json: string }>(SQL.spineEvents)
-      .all(id, count).map(row => decodeWorkEvent(JSON.parse(row.data_json)))));
+    if (this.authoritative) return this.decode(this.spine(db => db.query<Stored>(SQL.spineEvents).all(id, count)),
+      row => decodeWorkEvent(JSON.parse(row.data_json)));
     return this.tally(this.db.query<CollaborationEventRow>(SQL.auxEvents).all(id, count).map(collaborationEventFromRow));
   }
   workCount(): number {
@@ -274,8 +280,8 @@ export class Sources {
     return this.tally(this.mirror.coordinationRecent(coll, before, limit));
   }
 
-  private asks(read: (db: ControlPlaneSqliteDatabase) => { data_json: string }[]) {
-    return this.tally(this.spine(read).map(r => ask(parse<InvocationRequest>(r))));
+  private asks(read: (db: ControlPlaneSqliteDatabase) => Stored[]) {
+    return this.decode(this.spine(read), r => ask(parse<InvocationRequest>(r)));
   }
 }
 
