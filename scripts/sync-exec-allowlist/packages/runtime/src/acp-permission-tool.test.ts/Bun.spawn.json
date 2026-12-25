@@ -1,0 +1,7 @@
+{
+  "path": "packages/runtime/src/acp-permission-tool.test.ts",
+  "symbol": "Bun.spawn",
+  "category": "test",
+  "reason": "one bounded child Bun process reads `~/` paths against an isolated temporary HOME, because the home folder is fixed per process; the child is killed and awaited",
+  "owner": "tests"
+}

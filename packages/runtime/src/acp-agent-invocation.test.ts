@@ -338,6 +338,11 @@ for await (const line of rl) {
       { kind: "read", title: "view_file" },
       { kind: "execute", title: "run_command", rawInput: { CommandLine: "rm -rf dist" } },
     ]) expect((await run(call)).output).toBe("deny");
+    // The escalated read outside the workspace says what, which file, where and why.
+    const outsideAsk = [...records.values()].find(record => record.summary?.includes("outside.md"));
+    expect(outsideAsk?.summary).toStartWith("ACP test asks permission: Read a file: ");
+    expect(outsideAsk?.summary).toEndWith(
+      "outside.md\nThe file is outside the workspace.\nWhy Scout asks: file path leaves the granted project.");
     setGrants([]);
     expect((await run(read)).output).toBe("deny");
     // `rm -rf dist` meets the default deny rule, which answers it without asking the operator.
