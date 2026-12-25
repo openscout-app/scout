@@ -104,7 +104,7 @@ export type InPlaceVia = "codex-daemon" | "herdr" | "orca" | "rex" | "tmux" | "t
 export const IN_PLACE_HOSTS: readonly InPlaceHost[] = ["herdr", "orca", "rex", "tmux", "t3", "channel", "terminal"];
 
 export type InPlaceDelivery =
-  | { ok: true; via: InPlaceVia; location: string; delivered?: "draft" }
+  | { ok: true; via: InPlaceVia; location: string; delivered?: "draft"; recordedAfter?: number }
   | { ok: false; code: "busy" | "activity_unknown"; via: InPlaceVia; location: string; detail: string }
   | { ok: false; code: "draft_unsupported"; detail: string }
   /** The session is live but can't take words right now (e.g. a permission prompt is up). */
@@ -1389,8 +1389,8 @@ const CODEX_APP_REOPEN_COOLDOWN_MS = 5 * 60_000;
 export type CodexAppState = {
   /** The last delivery's hold on the app. There is one window, so they take turns. */
   turn: Promise<unknown>;
-  /** Text Scout put in a thread's composer and did not submit, by thread. */
-  unsent: Map<string, string>;
+  /** Text Scout put in a thread's composer and did not submit, by thread, with the transcript's size at the time. */
+  unsent: Map<string, { body: string; offset: number }>;
   /** Threads that were opened and refused, with the refusal and when to try again. */
   refused: Map<string, { until: number; refusal: InPlaceDelivery }>;
 };
@@ -1473,9 +1473,9 @@ async function submitInCodexApp(
     if (seen.windowCount !== 1) return refuse(`${seen.windowCount ? "Multiple Codex windows are open" : "No Codex window is showing"} (ambiguous_window). Nothing was sent.`);
     if (!seen.composerCount) return refuse("No Codex composer is showing (composer_not_found). Nothing was sent.");
     if (seen.empty) return null;
-    const left = [...state.unsent].filter(([, text]) => text === body);
-    const ours = left.length === 1 && left[0]![0] === sessionId
-      && (await (deps.computerAgentCall ?? callComputerAgent)("composer.focus", { bundleId: CODEX_APP_BUNDLE_ID, text: body }, { timeoutMs: 15_000 }).catch(() => null))?.ok;
+    const left = state.unsent.get(sessionId);
+    const ours = left && [...state.unsent.values()].filter((other) => other.body === left.body).length === 1
+      && (await (deps.computerAgentCall ?? callComputerAgent)("composer.focus", { bundleId: CODEX_APP_BUNDLE_ID, text: left.body }, { timeoutMs: 15_000 }).catch(() => null))?.ok;
     return ours ? null : { ok: false, code: "busy", ...place, detail: "The Codex composer holds unsent text (user_draft_present). Nothing was sent." };
   };
   // Null while this thread is still the app's and in the state asked for.
@@ -1488,6 +1488,16 @@ async function submitInCodexApp(
       ? { ok: false, code: "in_place_failed", ...place, nothingSent: true, reason: "no_active_turn", detail: "The Codex thread has no active turn to steer. Nothing was sent." }
       : { ok: false, code: "busy", ...place, detail: "The thread started a turn. Nothing was sent." };
   };
+
+  // Someone in the thread may have sent the text Scout left there. That is the
+  // delivery; typing it again would send it twice.
+  const left = state.unsent.get(sessionId);
+  if (left?.body === body && await waitForBlindUserMessage({
+    transcriptPath: input.transcript, afterByteOffset: left.offset, expectedBody: body, adapterType: "codex", timeoutMs: 0,
+  })) {
+    state.unsent.delete(sessionId);
+    return { ok: true, ...place, recordedAfter: left.offset };
+  }
 
   // A waiting ask looks again every few seconds. Without this it would take
   // the app away from whoever is using it each time.
@@ -1510,7 +1520,9 @@ async function submitInCodexApp(
     while (opening && Date.now() < deadline && !await heldByApp()) await new Promise((resolve) => setTimeout(resolve, 250));
     const refusal = await occupied();
     if (refusal) {
-      state.refused.set(sessionId, { until: Date.now() + CODEX_APP_REOPEN_COOLDOWN_MS, refusal });
+      const until = Date.now() + CODEX_APP_REOPEN_COOLDOWN_MS;
+      const wait = `Scout will not open this thread again before ${new Date(until).toLocaleTimeString()}.`;
+      state.refused.set(sessionId, { until, refusal: "detail" in refusal ? { ...refusal, detail: `${refusal.detail} ${wait}` } : refusal });
       return refusal;
     }
     const changed = await moved();
@@ -1522,7 +1534,7 @@ async function submitInCodexApp(
 
   let stopped: InPlaceDelivery | null = null;
   try {
-    state.unsent.set(sessionId, body);
+    state.unsent.set(sessionId, { body, offset: left?.body === body ? left.offset : offset });
     await (deps.draftCodexApp ?? draftCodexApp)(sessionId, body);
     await settle();
     await submitComputerAgentComposer(body, async () => {

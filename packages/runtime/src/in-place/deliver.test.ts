@@ -934,8 +934,9 @@ describe("Phase 1: Codex managed daemon and mid-turn desktop steering", () => {
           return { ok: true, result: { status: "submitted" } };
         },
       });
+      const recorded = (text: string) => appendFile(transcript, JSON.stringify({ payload: { type: "user_message", message: text } }) + "\n");
       const send = (mode: "steer" | "submit" = "steer", body = "steer now", sessionId = SESSION) => deliverInPlace({ sessionId, harness: "codex", body, mode }, deps);
-      return { app, deps, send, [Symbol.asyncDispose]: () => rm(folder, { recursive: true, force: true }) };
+      return { app, deps, send, recorded, [Symbol.asyncDispose]: () => rm(folder, { recursive: true, force: true }) };
     }
 
     test.each([["steer", "busy"], ["submit", "idle"]] as const)("%s reaches the exact thread while another one is showing", async (mode, activity) => {
@@ -981,6 +982,26 @@ describe("Phase 1: Codex managed daemon and mid-turn desktop steering", () => {
       codex.app.activity = "idle";
       expect(await codex.send("submit")).toMatchObject({ ok: true });
       expect(codex.app.sent).toEqual([{ thread: SESSION, text: "steer now" }]);
+    });
+
+    test("text Scout left that a person sent is not sent again", async () => {
+      await using codex = await codexApp({ activity: "idle", onDraft: () => { codex.app.activity = "busy"; } });
+      expect(await codex.send("submit")).toMatchObject({ ok: false, code: "busy" });
+      codex.app.drafts[SESSION] = "";
+      await codex.recorded("steer now");
+      codex.app.activity = "idle";
+      codex.app.calls.length = 0;
+      expect(await codex.send("submit")).toMatchObject({ ok: true, recordedAfter: 0 });
+      expect(codex.app.sent).toEqual([]);
+      expect(codex.app.calls).toEqual(["ping"]);
+    });
+
+    test("a new message replaces text Scout left, which is not a person's draft", async () => {
+      let first = true;
+      await using codex = await codexApp({ onDraft: () => { if (first) codex.app.activity = "idle"; first = false; } });
+      expect(await codex.send("steer", "old")).toMatchObject({ ok: false, reason: "no_active_turn" });
+      expect(await codex.send("submit", "new")).toMatchObject({ ok: true });
+      expect(codex.app.sent).toEqual([{ thread: SESSION, text: "new" }]);
     });
 
     test("two deliveries at once each reach their own thread", async () => {
