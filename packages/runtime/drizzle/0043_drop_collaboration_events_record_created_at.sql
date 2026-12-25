@@ -1,0 +1,1 @@
+DROP INDEX IF EXISTS `idx_collaboration_events_record_created_at`;

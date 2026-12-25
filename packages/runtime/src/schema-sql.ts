@@ -1235,8 +1235,6 @@ CREATE INDEX IF NOT EXISTS idx_collaboration_records_owner_kind_state_updated_at
   ON collaboration_records (owner_id, kind, state, updated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_collaboration_records_next_move_owner_kind_state_updated_at
   ON collaboration_records (next_move_owner_id, kind, state, updated_at DESC);
-CREATE INDEX IF NOT EXISTS idx_collaboration_events_record_created_at
-  ON collaboration_events (record_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_events_kind_ts
   ON events (kind, ts);
 CREATE INDEX IF NOT EXISTS idx_thread_events_conversation_seq
