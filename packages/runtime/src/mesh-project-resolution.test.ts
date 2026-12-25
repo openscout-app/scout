@@ -71,6 +71,24 @@ describe("mesh project resolution", () => {
     expect(readGitOriginRemoteSlugCached(repoDir, 1_000)).toBe("github.com/example-org/widget");
   });
 
+  test("a known origin is read again after 15 minutes, a missing one after one", () => {
+    const root = makeTempDir();
+    const [known, late] = ["known", "late"].map((name) => {
+      mkdirSync(join(root, name, ".git"), { recursive: true });
+      return join(root, name);
+    }) as [string, string];
+    const origin = (directory: string, name: string) =>
+      writeFileSync(join(directory, ".git", "config"), `[remote "origin"]\n\turl = https://github.com/example-org/${name}.git\n`);
+    origin(known, "before");
+    expect([known, late].map((directory) => readGitOriginRemoteSlugCached(directory, 0))).toEqual(["github.com/example-org/before", null]);
+    origin(known, "after");
+    origin(late, "late");
+    expect(readGitOriginRemoteSlugCached(late, 59_999)).toBeNull();
+    expect(readGitOriginRemoteSlugCached(late, 60_000)).toBe("github.com/example-org/late");
+    expect(readGitOriginRemoteSlugCached(known, 15 * 60_000 - 1)).toBe("github.com/example-org/before");
+    expect(readGitOriginRemoteSlugCached(known, 15 * 60_000)).toBe("github.com/example-org/after");
+  });
+
   test("builds portable project hints for local checkouts, repo names, and org/repo slugs", () => {
     const fakeHome = "/Users/alice";
     const localCheckout = "/Users/alice/dev/example/widget";

@@ -1,3 +1,4 @@
+import { MeshPeerReadError } from "./mesh-peer-read.js";
 import { contractedWork, probe } from "./test-helpers/contracted-work.js";
 import { createHarnessLoginManager } from "./broker-harness-login.js";
 import { createSteerRecorder, type SteerOptions } from "./broker-steer.js";
@@ -1249,6 +1250,51 @@ describe("createBrokerHttpRouter", () => {
     const remote = await requestRouter(harness, "GET", "/v1/agent-directory", { transportContext: { transport: "remote" } as never });
     expect(remote.response.status).toBe(403);
     expect((await requestRouter(createHarness(), "GET", "/v1/agent-directory")).response.status).toBe(404);
+  });
+
+  test("a peer read is served to local callers only, and absent on older services", async () => {
+    const asked: unknown[] = [];
+    const answer = { kind: "mesh-peer-read" as const, outcome: "answered" as const, status: 200, body: "{}" };
+    const harness = createHarness({ meshPeerRead: async (input) => {
+      asked.push(input);
+      if (!input.path) throw new MeshPeerReadError(400, "invalid_mesh_peer_read");
+      return answer;
+    } });
+    const path = "/v1/mesh/peer-read?url=https%3A%2F%2F192.0.2.2%3A43110&path=%2Fv1%2Fmesh%2Fnode-state%3FagentId%3Da";
+    const local = await requestRouter(harness, "GET", path, { transportContext: { transport: "unix-socket" } });
+    expect([local.response.status, local.body]).toEqual([200, answer]);
+    expect(asked).toEqual([{ url: "https://192.0.2.2:43110", path: "/v1/mesh/node-state?agentId=a" }]);
+
+    const peer = { keyId: "a".repeat(64), tier: "control" as const };
+    for (const options of [
+      {},
+      { transportContext: { transport: "remote" as const } },
+      { transportContext: { transport: "remote" as const, peer } },
+      { transportContext: { transport: "loopback" as const, peer } },
+      { transportContext: { transport: "loopback" as const, guest: true } },
+      { transportContext: { transport: "loopback" as const, scoped: true } },
+      { transportContext: { transport: "loopback" as const }, headers: { origin: "https://page.example" } },
+    ]) {
+      expect((await requestRouter(harness, "GET", path, options)).response.status).toBe(403);
+    }
+    expect(asked).toHaveLength(1);
+    const onLoopback = { transportContext: { transport: "loopback" as const } };
+    const invalid = await requestRouter(harness, "GET", "/v1/mesh/peer-read", onLoopback);
+    expect([invalid.response.status, invalid.body]).toEqual([400, { error: "invalid_mesh_peer_read" }]);
+    expect((await requestRouter(createHarness(), "GET", path, onLoopback)).response.status).toBe(404);
+  });
+
+  test("node-state states a tier only for a peer whose signature the gate verified", async () => {
+    const harness = createHarness();
+    harness.deps.brokerService.readMeshNodeState = async () => ({ kind: "mesh-node-state" });
+    const read = async (transportContext?: object) =>
+      (await requestRouter(harness, "GET", "/v1/mesh/node-state", { ...(transportContext ? { transportContext: transportContext as never } : {}) })).body;
+    for (const tier of ["observe", "control"]) {
+      expect(await read({ transport: "remote", peer: { keyId: "a".repeat(64), tier } })).toEqual({ kind: "mesh-node-state", callerTier: tier });
+    }
+    for (const context of [undefined, { transport: "unix-socket" }, { transport: "remote" }]) {
+      expect(await read(context)).toEqual({ kind: "mesh-node-state" });
+    }
   });
 
   test("retires GET /v1/conversation-projection with 404", async () => {

@@ -15,6 +15,7 @@ import { resolveBrokerSocketPathForBaseUrl } from "@openscout/runtime/daemon";
 import { createMeshPeerFetch, isMeshPeerTrustError, type MeshPeerFetch } from "@openscout/runtime/mesh-peer-client";
 import { resolveScoutBrokerUrl } from "../broker/url.ts";
 import { resolveScoutMachines } from "./machine-selector.ts";
+import { createRelayedPeerFetch, wasReadByRuntime } from "./peer-read.ts";
 
 export const RECENT_TIMEOUT_MS = 3_000;
 export const SINGLE_HOST_PROBE_TIMEOUT_MS = 5_000;
@@ -198,7 +199,7 @@ export async function readMeshPeerJson<T>(
     timeoutMs: number;
     label: string;
     /** Runs per URL, so an invalid answer moves on to the next route. */
-    parse: (value: unknown) => T;
+    parse: (value: unknown, response: Response) => T;
     /** Append the peer's `detail` or `error` to a non-2xx message. */
     errorDetail?: boolean;
   },
@@ -232,7 +233,7 @@ export async function readMeshPeerJson<T>(
             url,
           );
         }
-        return parse(await response.json());
+        return parse(await response.json(), response);
       };
       return remaining === 1 ? await readCandidate(signal)
         : await withinDeadline(candidateMs, (candidateSignal) => readCandidate(AbortSignal.any([signal, candidateSignal])));
@@ -290,7 +291,15 @@ export type ScoutMachineNodeState = {
   nodeId: string;
   nodeName: string | null;
   local: boolean;
-} & ({ status: "ok"; report: MeshNodeStateReport } | { status: "unavailable"; error: string; http?: ScoutMeshRefusal });
+} & ({
+  status: "ok";
+  report: MeshNodeStateReport;
+  /**
+   * The tier the peer says this machine holds there. Set only when the local
+   * runtime made the read, so the peer also proved the key this machine trusts.
+   */
+  grantedTier?: "observe" | "control";
+} | { status: "unavailable"; error: string; http?: ScoutMeshRefusal });
 
 export type ScoutMachineNodeStateOptions = {
   all?: boolean;
@@ -319,7 +328,10 @@ export async function loadMachineNodeStates(
 ): Promise<{ localNodeId: string; nodes: NodeDefinition[]; machines: ScoutMachineNodeState[] }> {
   const timeoutMs = deps.timeoutMs ?? (options.machine ? SINGLE_HOST_PROBE_TIMEOUT_MS : RECENT_TIMEOUT_MS);
   const readLocal = recentReader(deps);
-  const peerFetch = deps.peerFetch ?? createMeshPeerFetch({ log: () => {} });
+  // A state read reports a machine whose key changed as answering, and the ask
+  // check beside it says why an ask is blocked. So a refusal is read directly.
+  const peerFetch = deps.peerFetch
+    ?? createRelayedPeerFetch(readLocal, () => createMeshPeerFetch({ log: () => {} }), { refused: "direct" });
   const { localNode, knownNodes } = await loadScoutMachineInventory(deps);
   const nodes = Object.values({ ...knownNodes, [localNode.id]: localNode });
   // A machine named explicitly is always probed; otherwise dormant hosts and
@@ -368,13 +380,17 @@ export async function loadMachineNodeStates(
     }
     if (!identity.local) options.onPeerRead?.(node, nodes);
     try {
-      const report = await withinDeadline(timeoutMs, async (signal) => {
-        if (identity.local) return requireNodeState(await readLocal(path, signal), node.id);
+      const read = await withinDeadline(timeoutMs, async (signal) => {
+        if (identity.local) return { report: requireNodeState(await readLocal(path, signal), node.id) };
         return await readMeshPeerJson(node, path, {
-          peerFetch, signal, timeoutMs, label: "node-state", errorDetail: true, parse: (value) => requireNodeState(value, node.id),
+          peerFetch, signal, timeoutMs, label: "node-state", errorDetail: true,
+          parse: (value, response) => {
+            const report = requireNodeState(value, node.id);
+            return { report, ...(report.callerTier && wasReadByRuntime(response) ? { grantedTier: report.callerTier } : {}) };
+          },
         });
       });
-      return { ...identity, status: "ok", report };
+      return { ...identity, status: "ok", ...read };
     } catch (error) {
       // An inner timeout (card probe, route candidate) is still this machine's
       // deadline. Report one stable message, not whichever timer fired first.

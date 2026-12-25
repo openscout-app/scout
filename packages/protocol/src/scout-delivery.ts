@@ -103,6 +103,12 @@ export const SCOUT_SESSION_INPUT_RECEIPTS_CAPABILITY = "session-input-receipts/1
 /** Advertised by /v1/node when this host answers GET /v1/mesh/knowledge/search for its own index. */
 export const SCOUT_SESSION_SEARCH_CAPABILITY = "session-search/1";
 
+/**
+ * Broker capability: a signed `/v1/mesh/node-state` answer states the tier the
+ * asking machine holds here (`callerTier`), so an ask check needs no second request.
+ */
+export const SCOUT_NODE_STATE_CALLER_TIER_CAPABILITY = "node-state-caller-tier/1";
+
 /** Input submission is not an invocation or proof of execution completion. */
 export interface ScoutSessionInputReceipt {
   kind: "in_place";

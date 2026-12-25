@@ -328,6 +328,8 @@ export function createMeshPeerFetch(deps: MeshPeerClientDeps = {}): MeshPeerFetc
    */
   const tlsAdvertised = new Map<string, string>();
   const legacyLogged = new Set<string>();
+  /** Card reads in progress, keyed by base URL and what the caller expects of it. */
+  const cardReads = new Map<string, { result: Promise<PeerResolution>; waiters: number; abort: AbortController }>();
   let identity: NodeIdentity | undefined;
 
   function localIdentity(): NodeIdentity {
@@ -489,7 +491,54 @@ export function createMeshPeerFetch(deps: MeshPeerClientDeps = {}): MeshPeerFetc
       }
       return { keyId: cached.keyId, pin: durablePin ?? cached.tlsSpkiFingerprint };
     }
+    return shareCardRead(expectation, (signal) => readPeerCard(expectation, cached, signal), callerSignal);
+  }
 
+  /**
+   * Requests that start together for one peer, with the same expectation, wait
+   * for one card read. Each caller keeps its own deadline: the read stops only
+   * when every caller has gone. A result is never kept here; `cardCache` does
+   * that, under its own rules.
+   */
+  async function shareCardRead(
+    { baseUrl, expectedKeyId, durablePin }: PeerExpectation,
+    read: (signal: AbortSignal) => Promise<PeerResolution>,
+    callerSignal?: AbortSignal,
+  ): Promise<PeerResolution> {
+    callerSignal?.throwIfAborted();
+    const key = JSON.stringify([baseUrl, expectedKeyId, durablePin]);
+    let shared = cardReads.get(key);
+    if (!shared) {
+      const abort = new AbortController();
+      shared = { result: read(abort.signal), waiters: 0, abort };
+      cardReads.set(key, shared);
+    }
+    const current = shared;
+    current.waiters += 1;
+    let onAbort: (() => void) | undefined;
+    try {
+      if (!callerSignal) return await current.result;
+      const aborted = new Promise<never>((_, reject) => {
+        onAbort = () => reject(callerSignal.reason);
+        callerSignal.addEventListener("abort", onAbort, { once: true });
+      });
+      return await Promise.race([current.result, aborted]);
+    } finally {
+      if (onAbort) callerSignal?.removeEventListener("abort", onAbort);
+      current.waiters -= 1;
+      if (current.waiters === 0) {
+        if (cardReads.get(key) === current) cardReads.delete(key);
+        current.abort.abort();
+      }
+    }
+  }
+
+  async function readPeerCard(
+    expectation: PeerExpectation,
+    cached: PeerCardCacheEntry | undefined,
+    callerSignal: AbortSignal,
+  ): Promise<PeerResolution> {
+    const { baseUrl, expectedKeyId, durablePin } = expectation;
     let response: Response;
     try {
       response = await fetchCard(expectation, durablePin, callerSignal);

@@ -1308,3 +1308,82 @@ test("plaintext remote peers are rejected before discovery, even without a pin",
   await expect(client("http://peer.test:43110", "/v1/node")).rejects.toThrow("HTTPS");
   expect(requests).toBe(0);
 });
+
+describe("shared card reads", () => {
+  /** A peer whose card route answers only when released, so callers overlap. */
+  function gatedPeer() {
+    const identity = testNodeIdentity();
+    const seen = { cards: 0, reads: 0, aborted: 0 };
+    let release!: (response?: () => Response) => void;
+    const gate = new Promise<(() => Response) | undefined>((resolve) => { release = resolve; });
+    const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
+      if (!String(input).endsWith("/v1/node")) { seen.reads += 1; return Response.json({ ok: true }); }
+      seen.cards += 1;
+      const aborted = new Promise<never>((_, reject) => init?.signal?.addEventListener("abort", () => { seen.aborted += 1; reject(init.signal!.reason); }, { once: true }));
+      return ((await Promise.race([gate, aborted])) ?? (() => Response.json({ card: peerCard(identity) })))();
+    }) as typeof fetch;
+    const client = (deps: MeshPeerClientDeps = {}) => createMeshPeerFetch({ loadIdentity: () => testNodeIdentity(), fetchImpl, log: () => {}, ...deps });
+    return { identity, seen, release, client };
+  }
+  const base = "http://127.0.0.1:43110";
+
+  test("requests that start together read and verify one card", async () => {
+    const { seen, release, client } = gatedPeer();
+    let verified = 0;
+    const peerFetch = client({ onVerifiedPeerCard: () => { verified += 1; } });
+    const requests = Array.from({ length: 4 }, (_, i) => peerFetch(base, `/v1/mesh/read/${i}`));
+    release();
+    expect((await Promise.all(requests)).map((response) => response.status)).toEqual([200, 200, 200, 200]);
+    expect([seen.cards, verified, seen.reads]).toEqual([1, 1, 4]);
+  });
+
+  test("a caller that gives up leaves the read to the others; the last one stops it", async () => {
+    const first = gatedPeer();
+    const [one, two] = [new AbortController(), new AbortController()];
+    const peerFetch = first.client();
+    const gone = peerFetch(base, "/a", { signal: one.signal });
+    const stays = peerFetch(base, "/b", { signal: two.signal });
+    one.abort(new Error("first gave up"));
+    await expect(gone).rejects.toThrow("first gave up");
+    expect(first.seen.aborted).toBe(0);
+    first.release();
+    expect((await stays).status).toBe(200);
+
+    const second = gatedPeer();
+    const alone = new AbortController();
+    const only = second.client()(base, "/a", { signal: alone.signal });
+    alone.abort(new Error("gave up"));
+    await expect(only).rejects.toThrow("gave up");
+    expect([second.seen.aborted, second.seen.reads]).toEqual([1, 0]);
+
+    // A caller that had already given up neither starts a read nor joins one.
+    const third = gatedPeer();
+    await expect(third.client()(base, "/a", { signal: AbortSignal.abort(new Error("already gone")) })).rejects.toThrow("already gone");
+    expect(third.seen.cards).toBe(0);
+  });
+
+  test("a card that fails refuses every waiting request, and the next request reads again", async () => {
+    const { identity, seen, release, client } = gatedPeer();
+    const peerFetch = client({ expectedPeerKeyId: () => nodeKeyId(identity.publicKey) });
+    const requests = [peerFetch(base, "/a"), peerFetch(base, "/b")];
+    release(() => Response.json({ card: peerCard(testNodeIdentity()) }));
+    for (const result of await Promise.allSettled(requests)) {
+      expect(result.status === "rejected" && result.reason).toBeInstanceOf(PeerCardVerificationError);
+    }
+    await expect(peerFetch(base, "/c")).rejects.toBeInstanceOf(PeerCardVerificationError);
+    expect([seen.cards, seen.reads]).toEqual([2, 0]);
+  });
+
+  test("requests that expect different keys do not share a card read", async () => {
+    const { identity, seen, release, client } = gatedPeer();
+    const keys = [nodeKeyId(identity.publicKey), "f".repeat(64)];
+    let next = 0;
+    // Each request asks for the trusted key once as it starts, then again before it sends.
+    const peerFetch = client({ expectedPeerKeyId: () => keys[Math.min(next++, 1)] });
+    const requests = [peerFetch(base, "/a"), peerFetch(base, "/b")];
+    release();
+    const results = await Promise.allSettled(requests);
+    expect(results.map((result) => result.status)).toEqual(["rejected", "rejected"]);
+    expect([seen.cards, seen.reads]).toEqual([2, 0]);
+  });
+});

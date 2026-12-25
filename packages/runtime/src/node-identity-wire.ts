@@ -169,10 +169,41 @@ export function verifyNodeSignature(
   }
 }
 
+/** DER header of a SubjectPublicKeyInfo that holds a raw ML-DSA-65 public key (OID 2.16.840.1.101.3.4.3.18). */
+const MLDSA65_SPKI_HEADER = Buffer.from("308207b2300b0609608648016503040312038207a100", "hex");
+let nativeMlDsa65: boolean | undefined;
+
+function importMlDsa65PublicKey(rawPublicKey: Uint8Array) {
+  return createPublicKey({ key: Buffer.concat([MLDSA65_SPKI_HEADER, rawPublicKey]), format: "der", type: "spki" });
+}
+
+/**
+ * Whether this runtime's own crypto verifies ML-DSA-65 (Bun 1.4 and Node 24.7
+ * or newer do). Asked once, with a fixed key: what a peer sends must never
+ * decide which verifier the process uses.
+ */
+export function nativeMlDsa65Available(): boolean {
+  if (nativeMlDsa65 === undefined) {
+    try {
+      nativeMlDsa65 = String(importMlDsa65PublicKey(new Uint8Array(MLDSA65_PUBLIC_KEY_BYTES)).asymmetricKeyType) === "ml-dsa-65";
+    } catch {
+      nativeMlDsa65 = false;
+    }
+  }
+  return nativeMlDsa65;
+}
+
+/**
+ * Verify an ML-DSA-65 signature. The native verifier and the JavaScript one
+ * check the same FIPS 204 signature with an empty context; the native one
+ * takes about 0.04 ms instead of 1.8 ms. Any error is a refusal. A native
+ * refusal is final and is never tried again in JavaScript.
+ */
 export function verifyNodeSignaturePq(
   pqPublicKeyBase64: string,
   payload: Buffer | string,
   pqSignatureBase64: string,
+  options: { native?: boolean } = {},
 ): boolean {
   try {
     const publicKey = Uint8Array.from(Buffer.from(pqPublicKeyBase64, "base64"));
@@ -181,6 +212,9 @@ export function verifyNodeSignaturePq(
       return false;
     }
     const msg = typeof payload === "string" ? new TextEncoder().encode(payload) : new Uint8Array(payload);
+    if (options.native ?? nativeMlDsa65Available()) {
+      return verify(null, msg, importMlDsa65PublicKey(publicKey), signature);
+    }
     return ml_dsa65.verify(signature, msg, publicKey);
   } catch {
     return false;

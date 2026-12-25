@@ -118,8 +118,10 @@ import { MeshBridgeManagement } from "./mesh-bridge-management.js";
 import { meshDiagnostics } from "./mesh-diagnostics.js";
 import { tailscaleStatusProbe } from "./system-probes/tailscale-status.js";
 import { createMeshPing } from "./mesh-ping.js";
+import { createMeshPeerRead } from "./mesh-peer-read.js";
+import { createSignedNodeCardCache } from "./signed-node-card-cache.js";
 import { DEFAULT_SUPERVISOR_DEADLINES, flightCompletion, nativeActorName, readAgentThreadPin, SCOUT_COMPLETION_CAPABILITY, threadArchivedAt } from "@openscout/protocol";
-import { SCOUT_SESSION_INPUT_RECEIPTS_CAPABILITY, SCOUT_SESSION_SEARCH_CAPABILITY } from "@openscout/protocol";
+import { SCOUT_NODE_STATE_CALLER_TIER_CAPABILITY, SCOUT_SESSION_INPUT_RECEIPTS_CAPABILITY, SCOUT_SESSION_SEARCH_CAPABILITY } from "@openscout/protocol";
 import type { WorkItemRecord } from "@openscout/protocol";
 import { deliverInPlace, findCodexTranscript, probeInPlace, probeInPlaceConfirmed } from "./in-place/deliver.js";
 import { NativePermissionRequests } from "./native-permission.js";
@@ -528,7 +530,6 @@ import { AgentRosterService } from "./agent-roster-service.js";
 import { AgentRosterStore } from "./agent-roster-store.js";
 import { LazyControlPlaneStore } from "./lazy-control-plane-store.js";
 import {
-  buildSignedNodeCard,
   type SignedNodeCard,
   ensureNodeIdentityPqSigning,
   inspectNodeIdentityStatus,
@@ -1061,10 +1062,11 @@ function scopedAccessAvailable(): boolean {
   if (!meshAccessStore || !localAdminKey || effectiveGateMode() !== "enforce") return false;
   return meshAccessStore.healthy();
 }
+const signedNodeCard = createSignedNodeCardCache(() => nodeIdentity);
 function currentSignedNodeCard() {
   const bind = meshBindController?.getState();
   const endpoints = bind && bind.endpoints.length > 0 ? bind.endpoints : [brokerUrl];
-  return buildSignedNodeCard(nodeIdentity, {
+  return signedNodeCard({
     nodeId,
     label: nodeName,
     version: loadOpenScoutRuntimeBuildIdentity().version ?? "dev",
@@ -1966,7 +1968,7 @@ const localNode: NodeDefinition = {
   webHost: localWebHost,
   ...(localIrohEntrypoint ? { meshEntrypoints: [localIrohEntrypoint] } : {}),
   tailnetName,
-  capabilities: [...(routeAliasDatabase ? [SCOUT_COORDINATION_CAPABILITY] : []), SCOUT_TASKS_CAPABILITY, SCOUT_COMPLETION_CAPABILITY, REPLY_POINTS_CAPABILITY, "broker", "mesh", "local_runtime", SCOUT_SESSION_INPUT_RECEIPTS_CAPABILITY, SCOUT_SESSION_SEARCH_CAPABILITY],
+  capabilities: [...(routeAliasDatabase ? [SCOUT_COORDINATION_CAPABILITY] : []), SCOUT_TASKS_CAPABILITY, SCOUT_COMPLETION_CAPABILITY, REPLY_POINTS_CAPABILITY, "broker", "mesh", "local_runtime", SCOUT_SESSION_INPUT_RECEIPTS_CAPABILITY, SCOUT_SESSION_SEARCH_CAPABILITY, SCOUT_NODE_STATE_CALLER_TIER_CAPABILITY],
   registeredAt: Date.now(),
   lastSeenAt: Date.now(),
 };
@@ -8258,6 +8260,11 @@ const routeRequest = createBrokerHttpRouter({
     existingInvocation: (invocationId) => runtime.peek().invocations[invocationId],
     flightForInvocation: (invocationId) => runtime.flightForInvocation(invocationId),
   },
+  meshPeerRead: createMeshPeerRead({
+    nodes: () => Object.values(runtime.peek().nodes),
+    localNodeId: nodeId,
+    peerFetch: daemonMeshPeerFetch,
+  }),
   meshPing: createMeshPing({
     nodes: () => Object.values(runtime.peek().nodes),
     peers: () => trustedPeerStore?.listTrustedPeers() ?? [],

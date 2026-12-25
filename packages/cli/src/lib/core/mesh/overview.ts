@@ -1,7 +1,8 @@
-import { scoutSessionHostForNode, type NodeDefinition, type TrustedPeerRecord } from "@openscout/protocol";
+import { SCOUT_NODE_STATE_CALLER_TIER_CAPABILITY, scoutSessionHostForNode, type NodeDefinition, type TrustedPeerRecord } from "@openscout/protocol";
 import type { MeshNodeStateProject } from "@openscout/runtime/mesh";
 import { meshKeyRef, type MeshPeerFetch } from "@openscout/runtime/mesh-peer-client";
 import { checkAskAccess, createAskCheckFetch, diagnosePostQuantumRefusal, diagnoseRefusal, type ScoutMeshAskAccess } from "./access.ts";
+import { createRelayedPeerFetch } from "./peer-read.ts";
 import { RECENT_TIMEOUT_MS, SINGLE_HOST_PROBE_TIMEOUT_MS, loadMachineNodeStates, recentReader, withinDeadline, type ScoutRecentDeps } from "./recent.ts";
 
 /**
@@ -127,20 +128,30 @@ export async function loadScoutMeshOverview(
   const checkAsks = options.askCheck !== false;
   let trustListing: ReturnType<typeof loadTrustListing> | undefined;
   const readTrust = () => trustListing ??= loadTrustListing(deps, timeoutMs);
-  // The ask check needs nothing from the state read, so the two run side by
-  // side. A machine that does not answer never has its check read.
-  const askChecks = new Map<string, Promise<ScoutMeshAskAccess>>();
+  // An ask check costs a signed request of its own. A machine whose state read
+  // says what this machine may do there needs none, so it starts only if that
+  // read leaves the question open. For an older machine the check needs nothing
+  // from the state read, and the two run side by side. A machine that does not
+  // answer never has its check read.
+  const askChecks = new Map<string, () => Promise<ScoutMeshAskAccess>>();
   let askFetch: MeshPeerFetch | undefined = deps.peerFetch;
   const startAskCheck = async (node: NodeDefinition, nodes: NodeDefinition[]): Promise<ScoutMeshAskAccess> => {
     const peers = (await readTrust())?.peers ?? null;
-    askFetch ??= createAskCheckFetch(nodes, peers);
+    askFetch ??= createRelayedPeerFetch(recentReader(deps), () => createAskCheckFetch(nodes, peers), { refused: "throw" });
     return checkAskAccess(node, { nodes, peers, peerFetch: askFetch, timeoutMs: Math.min(timeoutMs, ASK_CHECK_TIMEOUT_MS) });
   };
   // A speculative lookup that matches no machine reads no trust records.
   if (checkAsks && !options.requireUnique) void readTrust();
   const { machines: states } = await loadMachineNodeStates({
     ...options,
-    ...(checkAsks ? { onPeerRead: (node, nodes) => void askChecks.set(node.id, startAskCheck(node, nodes)) } : {}),
+    ...(checkAsks ? { onPeerRead: (node, nodes) => {
+      if (node.capabilities?.includes(SCOUT_NODE_STATE_CALLER_TIER_CAPABILITY)) {
+        askChecks.set(node.id, () => startAskCheck(node, nodes));
+        return;
+      }
+      const started = startAskCheck(node, nodes);
+      askChecks.set(node.id, () => started);
+    } } : {}),
   }, deps);
   if (options.requireUnique && states.length === 0) return { machines: [], howTo: MESH_HOW_TO };
   const trust = checkAsks && (!options.requireUnique || states.some((state) => !state.local && state.status === "ok"))
@@ -185,7 +196,11 @@ export async function loadScoutMeshOverview(
       },
       ...(projects ? { projects } : {}),
       startWork: startWorkCommand(host, projects?.items[0]?.root),
-      ...(askChecks.has(state.nodeId) ? { ask: await askChecks.get(state.nodeId)! } : {}),
+      ...(askChecks.has(state.nodeId) ? {
+        ask: state.grantedTier === "control" && trust?.peers
+          ? { status: "ready" as const }
+          : await askChecks.get(state.nodeId)!(),
+      } : {}),
     };
   }));
   // This machine first, then answering machines, then by name.

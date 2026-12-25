@@ -104,6 +104,8 @@ import { productionHandoffReadiness } from "./supervision-handoff/contracts.js";
 import { MeshFeedback, MeshFeedbackError } from "./mesh-feedback.js";
 import { MeshBridgeManagement, MeshBridgeManagementError } from "./mesh-bridge-management.js";
 import { MeshPingError, type createMeshPing } from "./mesh-ping.js";
+import type { MeshNodeStateReport } from "./mesh-node-state.js";
+import { MeshPeerReadError, type createMeshPeerRead } from "./mesh-peer-read.js";
 import type { MeshDiagnostics } from "./mesh-diagnostics.js";
 import { TaskClosedError, isTaskReadyDecision, completionReply, type SessionNameListResult, type SessionNameSetRequest } from "@openscout/protocol";
 import { SessionNameTargetError, type SessionNameService } from "./session-names.js";
@@ -867,6 +869,7 @@ export type BrokerHttpRouterDeps = {
   meshBridge?: MeshBridgeManagement;
   readMeshDiagnostics?: () => MeshDiagnostics;
   meshPing?: ReturnType<typeof createMeshPing>;
+  meshPeerRead?: ReturnType<typeof createMeshPeerRead>;
   /**
    * P1.5 restart-free bind flip (docs/proposals/mesh-trust-cone.md §11.5).
    * When absent, POST /v1/mesh/bind 404s.
@@ -5547,10 +5550,12 @@ export function createBrokerHttpRouter(
       notFound(response);
       return;
     }
-    json(response, 200, await brokerService.readMeshNodeState({
+    const report = await brokerService.readMeshNodeState({
       ...(url.searchParams.get("projectRoot") ? { projectRoot: url.searchParams.get("projectRoot")! } : {}),
       ...(url.searchParams.get("agentId") ? { agentId: url.searchParams.get("agentId")! } : {}),
-    }));
+    });
+    const callerTier = request.transportContext?.peer?.tier;
+    json(response, 200, callerTier ? { ...report as MeshNodeStateReport, callerTier } : report);
     return;
   }
 
@@ -5588,6 +5593,17 @@ export function createBrokerHttpRouter(
     return peer ? ctx.peer?.tier === "control"
       : ["unix-socket", "loopback"].includes(ctx.transport) && !ctx.peer && !forwardedNodeId;
   };
+  if (method === "GET" && url.pathname === "/v1/mesh/peer-read") {
+    if (!mayUseControlRoute(false) || access.restricted()) { json(response, 403, { error: "local_only" }); return; }
+    if (!deps.meshPeerRead) { notFound(response); return; }
+    try {
+      json(response, 200, await deps.meshPeerRead({ url: url.searchParams.get("url"), path: url.searchParams.get("path") }));
+    } catch (error) {
+      if (!(error instanceof MeshPeerReadError)) throw error;
+      json(response, error.status, { error: error.code });
+    }
+    return;
+  }
   async function handleLogin(action: "start" | "status" | "callback" | "cancel", id = "") {
     const mesh = url.pathname.startsWith("/v1/mesh/");
     if (!mayUseControlRoute(mesh) || access.restricted()) {

@@ -2,7 +2,7 @@ import { Agent as HttpsAgent, request as httpsRequest } from "node:https";
 import type { Socket } from "node:net";
 import { connect as tlsConnect, type ConnectionOptions, type TLSSocket } from "node:tls";
 
-import { tlsSpkiFingerprintFromCertificateDer } from "./node-tls-wire.js";
+import { certificateDnsName, tlsSpkiFingerprintFromCertificateDer } from "./node-tls-wire.js";
 import {
   allowClassical,
   meshTlsEcdhCurve,
@@ -55,6 +55,19 @@ import {
  * self-signed with informational SANs and peers are usually reached by IP.
  * The peer's identity is its keyId (verified from the signed card) and its
  * TLS key (this pin) — never a DNS name. Redirects are never followed.
+ *
+ * ## Connection reuse on Bun
+ *
+ * Bun keeps a TLS connection open for the next request only when the request
+ * passes no `checkServerIdentity`. So a read names the DNS entry of the pinned
+ * certificate as `serverName`, and Bun's own name check passes against that
+ * same certificate. The trust anchor does not change. Bun keeps a separate
+ * pool per anchor and name, so a request never gets a connection that was
+ * opened under another pin or by the unverified card probe.
+ *
+ * Only GET and HEAD reuse a connection. Bun repeats them by itself when the
+ * peer has just closed an idle one. A send would fail there instead, so every
+ * send still opens its own connection.
  */
 
 /** Validated connections are cached per {origin, expectedKeyId, pin}. */
@@ -145,6 +158,9 @@ export type PinnedHttpsClient = {
   close(): void;
 };
 
+/** A peer certificate that matched its pin, and its DNS name when it has exactly one. */
+type BunAnchor = { certificatePem: string; dnsName: string | null };
+
 const RUNTIME_IS_BUN = typeof (globalThis as { Bun?: unknown }).Bun !== "undefined";
 
 function sessionKey(origin: string, peer: PinnedPeer): string {
@@ -202,7 +218,7 @@ export function createPinnedHttpsClient(deps: PinnedHttpsClientDeps = {}): Pinne
   const responseTimeoutMs = deps.responseTimeoutMs ?? PINNED_RESPONSE_TIMEOUT_MS;
 
   /** Bun path: the verified peer certificate, reused as the trust anchor. */
-  const bunSessions = new Map<string, { certificatePem: string; expiresAt: number }>();
+  const bunSessions = new Map<string, BunAnchor & { expiresAt: number }>();
   /** Node path: keep-alive agents whose connector enforces the pin. */
   const nodeAgents = new Map<string, { agent: HttpsAgent; expiresAt: number }>();
 
@@ -307,12 +323,12 @@ export function createPinnedHttpsClient(deps: PinnedHttpsClientDeps = {}): Pinne
     });
   }
 
-  async function bunAnchorPem(url: URL, peer: PinnedPeer, signal?: AbortSignal | null): Promise<string> {
+  async function bunAnchor(url: URL, peer: PinnedPeer, signal?: AbortSignal | null): Promise<BunAnchor> {
     const origin = originOf(url);
     const key = sessionKey(origin, peer);
     const cached = bunSessions.get(key);
     if (cached && cached.expiresAt > now()) {
-      return cached.certificatePem;
+      return cached;
     }
     bunSessions.delete(key);
 
@@ -334,9 +350,9 @@ export function createPinnedHttpsClient(deps: PinnedHttpsClientDeps = {}): Pinne
         observed,
       );
     }
-    const certificatePem = certificateDerToPem(der);
-    bunSessions.set(key, { certificatePem, expiresAt: now() + sessionTtlMs });
-    return certificatePem;
+    const anchor = { certificatePem: certificateDerToPem(der), dnsName: certificateDnsName(der), expiresAt: now() + sessionTtlMs };
+    bunSessions.set(key, anchor);
+    return anchor;
   }
 
   function effectiveResponseTimeoutMs(init: PinnedHttpsRequestInit): number {
@@ -351,7 +367,21 @@ export function createPinnedHttpsClient(deps: PinnedHttpsClientDeps = {}): Pinne
     const origin = originOf(url);
     const { responseTimeoutMs: _requestTimeoutMs, ...fetchInit } = init;
     fetchInit.signal?.throwIfAborted();
-    const anchor = await bunAnchorPem(url, peer, fetchInit.signal);
+    const anchor = await bunAnchor(url, peer, fetchInit.signal);
+    const method = (fetchInit.method ?? "GET").toUpperCase();
+    const reusable = anchor.dnsName !== null && (method === "GET" || method === "HEAD");
+    const tls = {
+      // The pinned certificate is the *only* trust anchor for this request,
+      // so Bun's own handshake refuses any server that cannot prove the
+      // pinned key. The address the peer was reached at is never verified
+      // (§11.4): a read checks the certificate's own name, which lets Bun
+      // reuse the connection, and a send checks no name.
+      ca: anchor.certificatePem,
+      ...(reusable ? { serverName: anchor.dnsName } : { checkServerIdentity: () => undefined }),
+      // Hybrid ML-KEM-768 key exchange only (post-quantum-policy.ts).
+      // Bun's fetch honours ecdhCurve; its types do not list it yet.
+      ecdhCurve: meshTlsEcdhCurve(),
+    };
     const timeout = new AbortController();
     const timer = setTimeout(() => timeout.abort(new PeerTimeoutError("response")), effectiveResponseTimeoutMs(init));
     try {
@@ -359,16 +389,7 @@ export function createPinnedHttpsClient(deps: PinnedHttpsClientDeps = {}): Pinne
         ...fetchInit,
         signal: AbortSignal.any([timeout.signal, ...(fetchInit.signal ? [fetchInit.signal] : [])]),
         redirect: fetchInit.redirect ?? "error",
-        tls: {
-          // The pinned certificate is the *only* trust anchor for this request,
-          // so Bun's own handshake refuses any server that cannot prove the
-          // pinned key. Hostname verification stays off (§11.4).
-          ca: anchor,
-          checkServerIdentity: () => undefined,
-          // Hybrid ML-KEM-768 key exchange only (post-quantum-policy.ts).
-          // Bun's fetch honours ecdhCurve; its types do not list it yet.
-          ecdhCurve: meshTlsEcdhCurve(),
-        } as BunFetchRequestInit["tls"],
+        tls: tls as BunFetchRequestInit["tls"],
       } satisfies BunFetchRequestInit);
     } catch (error) {
       dropSessions(origin);
