@@ -237,16 +237,19 @@ describe("ControlEvent variants", () => {
           id: "del-1",
           messageId: "msg-1",
           targetId: "agent-1",
-          status: "delivered",
-          createdAt: 1_700_000_000_000,
-        } as unknown as DeliveryStateChangedEvent["payload"]["delivery"],
+          targetKind: "agent",
+          transport: "http",
+          reason: "direct_message",
+          policy: "durable",
+          status: "acknowledged",
+        },
         previousStatus: "pending",
       },
     };
 
     expect(event.kind).toBe("delivery.state.changed");
     expect(event.payload.previousStatus).toBe("pending");
-    expect<string>(event.payload.delivery.status).toBe("delivered");
+    expect(event.payload.delivery.status).toBe("acknowledged");
   });
 
   test("nodeId is optional on ControlEventBase", () => {
