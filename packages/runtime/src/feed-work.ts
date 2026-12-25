@@ -20,13 +20,11 @@ import {
 } from "@openscout/protocol";
 
 import type { SpineReaderPool } from "./spine/reader.js";
-import type { SpineRecordObject } from "./spine/types.js";
+import { SPINE_CONVERSATION_ACTIVITY_SQL } from "./spine/schema.js";
 import type { ControlPlaneSqliteDatabase } from "./sqlite-adapter.js";
 
-export type FeedWorkSpineReader = Pick<
-  SpineReaderPool,
-  "get" | "listInternal" | "listMessagesByCreatedAt" | "getConversationMessageStats" | "findConversationMessage" | "latestEndpointForActor"
->;
+/** One read transaction for the page's lookups, and the blob store for bodies kept out of line. */
+export type FeedWorkSpineReader = Pick<SpineReaderPool, "readInternal" | "readBlob">;
 
 export type FeedWorkRow = {
   id: string;
@@ -170,7 +168,8 @@ export function queryFeedWork(db: ControlPlaneSqliteDatabase, read: ScoutFeedWor
   return { tasks, gone };
 }
 
-type AuxWorkRow = {
+/** One picked work item, with the four detail fields the feed reads pulled out in SQL. */
+type PickedWorkRow = {
   id: string;
   title: string;
   state: string;
@@ -181,34 +180,181 @@ type AuxWorkRow = {
   parent_title: string | null;
   created_at: number | string;
   updated_at: number | string;
-  detail_json: string | null;
+  invocation_id: unknown;
+  requested_by: unknown;
+  placement_revision: unknown;
+  presentation: string | null;
 };
 
-const WORK_CONVERSATION_CHUNK = 400;
+/** A message row as the feed reads it: columns only, no `data_json`. */
+type FeedMessageRow = {
+  id: string;
+  created_at: number;
+  body: string | null;
+  body_ref_only: number;
+  body_blob_sha256: string | null;
+};
 
-function asRecord(value: unknown): Record<string, unknown> | null {
-  return value && typeof value === "object" && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : null;
+// A text field of a JSON column, or NULL: an object or number there reads as no value,
+// as `asString` did over the parsed record. `json_valid` guards aux detail written by older builds.
+const text = (column: string, path: string) =>
+  `CASE json_type(${column}, '${path}') WHEN 'text' THEN json_extract(${column}, '${path}') END`;
+const detail = (path: string, type?: "text" | "object") =>
+  `CASE WHEN json_valid(cr.detail_json) THEN ${type
+    ? `CASE json_type(cr.detail_json, '${path}') WHEN '${type}' THEN json_extract(cr.detail_json, '${path}') END`
+    : `json_extract(cr.detail_json, '${path}')`} END`;
+
+const PICK_COLUMNS = `cr.id, cr.title, cr.state, cr.acceptance_state, cr.owner_id, cr.conversation_id,
+         cr.parent_id, parent.title AS parent_title, cr.created_at, cr.updated_at,
+         ${detail("$.metadata.lastInvocationId", "text")} AS invocation_id,
+         ${detail("$.requestedById", "text")} AS requested_by,
+         ${detail("$.metadata.workPlacement.revision")} AS placement_revision,
+         ${detail("$.metadata.derived.presentation", "object")} AS presentation
+  FROM collaboration_records cr
+  LEFT JOIN collaboration_records parent ON parent.id = cr.parent_id`;
+const PICK_ORDER = "ORDER BY cr.updated_at DESC, cr.id DESC";
+const MESSAGE_COLUMNS = "m.id, m.created_at, m.body, m.body_ref_only, m.body_blob_sha256";
+const arg = (field: string) => `json_extract(j.value, '$.${field}')`;
+
+/**
+ * The statements of one `/v1/feed/work` read, kept apart from their caller so
+ * the plan test checks the very text that runs. Each reads one page's rows by
+ * index: lists of ids and per-item lookups go in as one `json_each(?)`
+ * argument, so a page of any size runs the same statements.
+ */
+export const FEED_WORK_SQL = {
+  /** Aux: a window of work items, newest change first, on (kind, updated_at, id). */
+  window: `SELECT ${PICK_COLUMNS}
+  WHERE cr.kind = 'work_item' AND cr.updated_at >= ?1 AND cr.updated_at < ?2
+  ${PICK_ORDER} LIMIT ?3`,
+  /** Aux: items changed since the mark (and not before `since`). */
+  changedSinceMark: `SELECT ${PICK_COLUMNS}
+  WHERE cr.kind = 'work_item' AND cr.updated_at > ?1 AND cr.updated_at >= ?2
+  ${PICK_ORDER} LIMIT ?3`,
+  /** Aux: older items whose conversation got a message since the mark, on (conversation_id, updated_at, id). */
+  changedInConversations: `SELECT ${PICK_COLUMNS}
+  WHERE cr.conversation_id IN (SELECT value FROM json_each(?1)) AND +cr.kind = 'work_item'
+    AND cr.updated_at >= ?2 AND cr.updated_at <= ?3
+  ${PICK_ORDER} LIMIT ?4`,
+  /**
+   * Aux: the items whose operator line opened another task, which then is not a
+   * word on this one. A sibling made after `after` was also updated after it.
+   */
+  openedNextTask: `SELECT ${arg("k")} AS k FROM json_each(?1) j
+  WHERE EXISTS (
+    SELECT 1 FROM collaboration_records nx
+    WHERE nx.conversation_id = ${arg("c")} AND nx.updated_at > ${arg("after")}
+      AND +nx.kind = 'work_item' AND nx.id <> ${arg("id")}
+      AND nx.created_at > ${arg("after")} AND nx.created_at <= ${arg("until")}
+  )
+  LIMIT ?2`,
+  /** Spine: conversations with a message since the mark, on idx_conversation_activity. */
+  movedConversations: `SELECT id FROM conversation
+  WHERE ${SPINE_CONVERSATION_ACTIVITY_SQL} > ?1 AND last_message_at > ?1
+  ORDER BY ${SPINE_CONVERSATION_ACTIVITY_SQL} DESC, id DESC LIMIT ?2`,
+  invocations: `SELECT id,
+    ${text("data_json", "$.collaborationRecordId")} AS record_id,
+    ${text("data_json", "$.messageId")} AS message_id,
+    ${text("data_json", "$.execution.targetSessionId")} AS target_session,
+    ${text("data_json", "$.execution.harness")} AS harness,
+    ${text("data_json", "$.executionResolution.sessionId")} AS resolved_session,
+    ${text("data_json", "$.executionResolution.harness.resolved")} AS resolved_harness
+  FROM invocation WHERE id IN (SELECT value FROM json_each(?1))`,
+  /** Each invocation's newest flight generation, on idx_flight_invocation_gen. */
+  latestFlights: `SELECT j.value AS invocation_id,
+    ${text("f.data_json", "$.metadata.sessionTrace[#-1].sessionId")} AS trace_session,
+    ${text("f.data_json", "$.metadata.sessionTrace[#-1].endpointId")} AS trace_endpoint,
+    ${text("f.data_json", "$.metadata.sessionTrace[#-1].harness")} AS trace_harness,
+    ${text("f.data_json", "$.metadata.taskFinalReplyMessageId")} AS final_reply_id
+  FROM json_each(?1) j
+  JOIN flight f ON f.id = (
+    SELECT x.id FROM flight x WHERE x.invocation_id = j.value ORDER BY x.generation DESC, x.id DESC LIMIT 1
+  )`,
+  messages: `SELECT m.conversation_id, m.actor_id, ${MESSAGE_COLUMNS}
+  FROM message m WHERE m.id IN (SELECT value FROM json_each(?1))`,
+  /** The owner's newest reply to each ask, by the conversation/time index (the actor index holds every line a busy agent wrote). */
+  replies: `SELECT ${arg("k")} AS k, ${MESSAGE_COLUMNS}
+  FROM json_each(?1) j
+  JOIN message m ON m.id = (
+    SELECT r.id FROM message r
+    WHERE r.conversation_id = ${arg("c")} AND +r.actor_id = ${arg("a")} AND r.reply_to_message_id = ${arg("r")}
+      AND (${arg("final")} = 0 OR COALESCE(json_extract(r.data_json, '$.metadata.completionReply.kind'), 'final') = 'final')
+    ORDER BY r.created_at DESC, r.id ASC LIMIT 1
+  )`,
+  /** The first line by any operator id after each reply, within the operator window. */
+  operatorLines: `SELECT ${arg("k")} AS k, ${MESSAGE_COLUMNS}
+  FROM json_each(?1) j
+  JOIN message m ON m.id = (
+    SELECT o.id FROM message o
+    WHERE o.conversation_id = ${arg("c")} AND o.created_at > ${arg("after")} AND o.created_at <= ${arg("until")}
+      AND +o.actor_id IN (SELECT value FROM json_each(?2))
+    ORDER BY o.created_at ASC, o.id ASC LIMIT 1
+  )`,
+  /** Where each ask was sent from: the requester's own message naming the item, a minute either side of it. */
+  askedFrom: `SELECT ${arg("k")} AS k, (
+    SELECT ${text("a.data_json", "$.metadata.senderContext.cwd")} FROM message a
+    WHERE a.conversation_id = ${arg("c")} AND a.created_at BETWEEN ${arg("since")} AND ${arg("until")}
+      AND +a.actor_id = ${arg("a")} AND json_extract(a.data_json, '$.metadata.collaborationRecordId') = ${arg("w")}
+    ORDER BY a.created_at DESC, a.id ASC LIMIT 1
+  ) AS cwd FROM json_each(?1) j`,
+  askMessages: `SELECT id, conversation_id, actor_id,
+    ${text("data_json", "$.metadata.collaborationRecordId")} AS record_id,
+    ${text("data_json", "$.metadata.senderContext.cwd")} AS cwd
+  FROM message WHERE id IN (SELECT value FROM json_each(?1))`,
+  actors: "SELECT id, display_name FROM actor WHERE id IN (SELECT value FROM json_each(?1))",
+  /** Each owner's endpoint by persisted update time, including writes that omitted it in the payload. */
+  latestEndpoints: `SELECT j.value AS actor_id,
+    ${text("e.data_json", "$.harness")} AS harness,
+    ${text("e.data_json", "$.cwd")} AS cwd,
+    ${text("e.data_json", "$.projectRoot")} AS project_root,
+    ${text("e.data_json", "$.metadata.branch")} AS branch
+  FROM json_each(?1) j
+  JOIN endpoint e ON e.id = (
+    SELECT x.id FROM endpoint x WHERE x.actor_id = j.value ORDER BY x.updated_at DESC, x.id ASC LIMIT 1
+  )`,
+} as const;
+
+const NO_UNTIL = Number.MAX_SAFE_INTEGER;
+
+/** The most conversations a changed read follows; past it the mark is no delta and the read answers the window. */
+export const FEED_WORK_MOVED_CONVERSATIONS = FEED_WORK_LIMITS.listLimit;
+
+/** A read with no limit (`-1`), or one past the cap, is held to `FEED_WORK_LIMITS.listLimit` items. */
+export function feedWorkLimit(limit: number): number {
+  return Number.isSafeInteger(limit) && limit >= 1 ? Math.min(limit, FEED_WORK_LIMITS.listLimit) : FEED_WORK_LIMITS.listLimit;
 }
 
-function asString(value: unknown): string | null {
-  return typeof value === "string" && value.trim().length > 0 ? value : null;
-}
-
-function parseJsonObject(raw: string | null): Record<string, unknown> | null {
-  if (!raw) return null;
-  try {
-    return asRecord(JSON.parse(raw));
-  } catch {
-    return null;
-  }
+/** The page of work items one read names, newest change first, never more than `limit`. */
+function pickFeedWork(auxDb: ControlPlaneSqliteDatabase, spine: FeedWorkSpineReader, read: ScoutFeedWorkRead): PickedWorkRow[] {
+  const limit = feedWorkLimit(read.limit);
+  const windowPage = (since: number, until: number) =>
+    auxDb.query<PickedWorkRow>(FEED_WORK_SQL.window).all(since, until, limit);
+  if (read.mode === "window") return windowPage(read.since, read.until ?? NO_UNTIL);
+  const since = read.since ?? 0;
+  const recent = auxDb.query<PickedWorkRow>(FEED_WORK_SQL.changedSinceMark).all(read.mark, since, limit);
+  if (recent.length >= limit) return recent;
+  // Every item changed since the mark sorts before every older one, so the
+  // older items whose conversation moved fill what is left of the page.
+  if (since > read.mark) return recent;
+  const moved = spine.readInternal((db) => db.query<{ id: string }>(FEED_WORK_SQL.movedConversations)
+    .all(read.mark, FEED_WORK_MOVED_CONVERSATIONS + 1));
+  if (moved.length === 0) return recent;
+  // So many conversations moved that the mark is no delta: answer the window
+  // since `since` instead, a superset a feed merges like any other page.
+  if (moved.length > FEED_WORK_MOVED_CONVERSATIONS) return windowPage(since, NO_UNTIL);
+  const older = auxDb.query<PickedWorkRow>(FEED_WORK_SQL.changedInConversations)
+    .all(JSON.stringify(moved.map((row) => row.id)), since, read.mark, limit - recent.length);
+  return recent.concat(older);
 }
 
 /**
  * Spine-backed read of work items (`GET /v1/feed/work`): work items stay in the
  * aux SQLite database (`control-plane.sqlite`), while core entities (actors,
  * endpoints, invocations, flights, and messages) live in Spine (`spine.sqlite`).
+ *
+ * The page is picked first, by index and bounded by `limit`; then it is
+ * hydrated by a fixed set of statements over the page's ids, so the cost of a
+ * read follows the items it returns, never the work items kept.
  */
 export function queryFeedWorkFromSpine(
   auxDb: ControlPlaneSqliteDatabase,
@@ -216,205 +362,146 @@ export function queryFeedWorkFromSpine(
   read: ScoutFeedWorkRead,
   operatorIds: readonly string[],
 ): ScoutFeedWorkPage {
-  let picked: AuxWorkRow[];
-  if (read.mode === "window") {
-    const where = read.until === undefined
-      ? "cr.updated_at >= ?"
-      : "cr.updated_at >= ? AND cr.updated_at < ?";
-    const args = read.until === undefined ? [read.since, read.limit] : [read.since, read.until, read.limit];
-    picked = auxDb.query<AuxWorkRow>(`
-      SELECT cr.id, cr.title, cr.state, cr.acceptance_state, cr.owner_id, cr.conversation_id,
-             cr.parent_id, parent.title AS parent_title, cr.created_at, cr.updated_at, cr.detail_json
-      FROM collaboration_records cr
-      LEFT JOIN collaboration_records parent ON parent.id = cr.parent_id
-      WHERE cr.kind = 'work_item' AND ${where}
-      ORDER BY cr.updated_at DESC
-      LIMIT ?
-    `).all(...args);
-  } else {
-    const since = read.since ?? 0;
-    const candidates = auxDb.query<AuxWorkRow>(`
-      SELECT cr.id, cr.title, cr.state, cr.acceptance_state, cr.owner_id, cr.conversation_id,
-             cr.parent_id, parent.title AS parent_title, cr.created_at, cr.updated_at, cr.detail_json
-      FROM collaboration_records cr
-      LEFT JOIN collaboration_records parent ON parent.id = cr.parent_id
-      WHERE cr.kind = 'work_item' AND cr.updated_at >= ?
-      ORDER BY cr.updated_at DESC
-    `).all(since);
-    const convsToCheck = new Set<string>();
-    for (const row of candidates) {
-      if ((num(row.updated_at) ?? 0) <= read.mark && row.conversation_id) {
-        convsToCheck.add(row.conversation_id);
-      }
-    }
-    const stats = convsToCheck.size > 0 ? spine.getConversationMessageStats(convsToCheck) : new Map();
-    const activeConvs = new Set<string>();
-    for (const convId of convsToCheck) {
-      const stat = stats.get(convId);
-      if (stat) {
-        if (stat.lastMessageAt > read.mark) activeConvs.add(convId);
-      } else {
-        const probe = spine.listMessagesByCreatedAt({ conversationId: convId, since: read.mark + 1, limit: 1 });
-        if (probe.items.length > 0) activeConvs.add(convId);
-      }
-    }
-    const matched = candidates.filter(
-      (row) => (num(row.updated_at) ?? 0) > read.mark || (row.conversation_id !== null && activeConvs.has(row.conversation_id)),
-    );
-    picked = read.limit >= 0 ? matched.slice(0, read.limit) : matched;
-  }
-
   const tasks: ScoutFeedWork[] = [];
   const gone: string[] = [];
-  const activeRows: AuxWorkRow[] = [];
-  for (const row of picked) {
-    if (!feedWorkState(row.state)) gone.push(row.id);
-    else activeRows.push(row);
+  const rows: PickedWorkRow[] = [];
+  for (const row of pickFeedWork(auxDb, spine, read)) {
+    if (feedWorkState(row.state)) rows.push(row);
+    else gone.push(row.id);
   }
-  if (activeRows.length === 0) return { tasks, gone };
+  if (rows.length === 0) return { tasks, gone };
 
-  const workConversations = new Set<string>();
-  let minCreatedAt = Infinity;
-  for (const row of activeRows) {
-    if (!row.conversation_id) continue;
-    const createdAt = num(row.created_at) ?? num(row.updated_at) ?? 0;
-    workConversations.add(row.conversation_id);
-    minCreatedAt = Math.min(minCreatedAt, createdAt);
+  const bodyOf = (message: FeedMessageRow | undefined): string | null => {
+    if (!message) return null;
+    if (message.body_ref_only !== 1) return message.body;
+    return message.body_blob_sha256 ? spine.readBlob(message.body_blob_sha256) : null;
+  };
+  const ids = (values: Iterable<string | null>) => JSON.stringify([...new Set([...values].filter((value): value is string => Boolean(value)))]);
+
+  const lookups = spine.readInternal((db) => {
+    const invocations = new Map(db.query<{
+      id: string; record_id: string | null; message_id: string | null; target_session: string | null;
+      harness: string | null; resolved_session: string | null; resolved_harness: string | null;
+    }>(FEED_WORK_SQL.invocations).all(ids(rows.map((row) => asString(row.invocation_id)))).map((inv) => [inv.id, inv]));
+    // An invocation counts only while it names this item.
+    const invocationOf = (row: PickedWorkRow) => {
+      const id = asString(row.invocation_id);
+      const inv = id ? invocations.get(id) : undefined;
+      return inv && inv.record_id === row.id ? inv : undefined;
+    };
+    const flights = new Map(db.query<{
+      invocation_id: string; trace_session: string | null; trace_endpoint: string | null; trace_harness: string | null; final_reply_id: string | null;
+    }>(FEED_WORK_SQL.latestFlights).all(ids(rows.map((row) => invocationOf(row)?.id ?? null))).map((flight) => [flight.invocation_id, flight]));
+    const flightOf = (row: PickedWorkRow) => {
+      const inv = invocationOf(row);
+      return inv ? flights.get(inv.id) : undefined;
+    };
+
+    // The turn's reply: the flight's explicit final reply, else the owner's newest reply to the ask.
+    type Located = FeedMessageRow & { conversation_id: string; actor_id: string };
+    const explicit = new Map(db.query<Located>(FEED_WORK_SQL.messages)
+      .all(ids(rows.map((row) => flightOf(row)?.final_reply_id ?? null))).map((message) => [message.id, message]));
+    const replies = new Map<number, FeedMessageRow>();
+    const replyAsks: Array<{ k: number; c: string; a: string; r: string; final: number }> = [];
+    rows.forEach((row, k) => {
+      const candidate = explicit.get(flightOf(row)?.final_reply_id ?? "");
+      if (candidate && candidate.conversation_id === row.conversation_id && candidate.actor_id === row.owner_id) {
+        replies.set(k, candidate);
+        return;
+      }
+      const askId = invocationOf(row)?.message_id;
+      if (row.conversation_id && row.owner_id && askId) {
+        replyAsks.push({ k, c: row.conversation_id, a: row.owner_id, r: askId, final: row.state === "working" ? 0 : 1 });
+      }
+    });
+    if (replyAsks.length > 0) {
+      for (const reply of db.query<FeedMessageRow & { k: number }>(FEED_WORK_SQL.replies).all(JSON.stringify(replyAsks))) {
+        replies.set(reply.k, reply);
+      }
+    }
+
+    // The operator's first line after the reply, within the operator window.
+    const operatorLines = new Map<number, FeedMessageRow>();
+    const operatorAsks: Array<{ k: number; c: string; after: number; until: number }> = [];
+    if (operatorIds.length > 0) {
+      rows.forEach((row, k) => {
+        if (!row.conversation_id) return;
+        const after = num(replies.get(k)?.created_at) ?? num(row.updated_at) ?? 0;
+        operatorAsks.push({ k, c: row.conversation_id, after, until: after + FEED_WORK_LIMITS.operatorWindowMs });
+      });
+    }
+    if (operatorAsks.length > 0) {
+      for (const line of db.query<FeedMessageRow & { k: number }>(FEED_WORK_SQL.operatorLines)
+        .all(JSON.stringify(operatorAsks), JSON.stringify(operatorIds))) {
+        operatorLines.set(line.k, line);
+      }
+    }
+
+    // Where the ask was sent from, even in a long conversation: the requester's
+    // own message naming the item, else the invocation's ask message.
+    const askedFrom = new Map<number, string>();
+    const askProbes: Array<{ k: number; c: string; a: string; w: string; since: number; until: number }> = [];
+    rows.forEach((row, k) => {
+      const requestedBy = asString(row.requested_by);
+      if (!requestedBy || !row.conversation_id) return;
+      const createdAt = num(row.created_at) ?? num(row.updated_at) ?? 0;
+      askProbes.push({ k, c: row.conversation_id, a: requestedBy, w: row.id, since: createdAt - 60_000, until: createdAt + 60_000 });
+    });
+    const fallbacks: Array<{ k: number; messageId: string }> = [];
+    if (askProbes.length > 0) {
+      for (const probe of db.query<{ k: number; cwd: string | null }>(FEED_WORK_SQL.askedFrom).all(JSON.stringify(askProbes))) {
+        const cwd = asString(probe.cwd);
+        if (cwd) {
+          askedFrom.set(probe.k, cwd);
+          continue;
+        }
+        const messageId = invocationOf(rows[probe.k]!)?.message_id;
+        if (messageId) fallbacks.push({ k: probe.k, messageId });
+      }
+    }
+    if (fallbacks.length > 0) {
+      const askMessages = new Map(db.query<{ id: string; conversation_id: string; actor_id: string; record_id: string | null; cwd: string | null }>(
+        FEED_WORK_SQL.askMessages,
+      ).all(ids(fallbacks.map((fallback) => fallback.messageId))).map((message) => [message.id, message]));
+      for (const { k, messageId } of fallbacks) {
+        const row = rows[k]!;
+        const message = askMessages.get(messageId);
+        const cwd = asString(message?.cwd);
+        if (message && cwd && message.conversation_id === row.conversation_id
+          && message.actor_id === asString(row.requested_by) && message.record_id === row.id) askedFrom.set(k, cwd);
+      }
+    }
+
+    const owners = ids(rows.map((row) => row.owner_id));
+    const actors = new Map(db.query<{ id: string; display_name: string | null }>(FEED_WORK_SQL.actors).all(owners)
+      .map((actor) => [actor.id, actor.display_name]));
+    const endpoints = new Map(db.query<{
+      actor_id: string; harness: string | null; cwd: string | null; project_root: string | null; branch: string | null;
+    }>(FEED_WORK_SQL.latestEndpoints).all(owners).map((endpoint) => [endpoint.actor_id, endpoint]));
+
+    return { invocationOf, flightOf, replies, operatorLines, askedFrom, actors, endpoints };
+  });
+
+  // A first line that opened the next task is an ask, not a word on this one,
+  // and every later line also falls after that task.
+  const openedNext = new Set<number>();
+  const firstLines: Array<{ k: number; c: string; id: string; after: number; until: number }> = [];
+  for (const [k, line] of lookups.operatorLines) {
+    const row = rows[k]!;
+    const after = num(lookups.replies.get(k)?.created_at) ?? num(row.updated_at) ?? 0;
+    firstLines.push({ k, c: row.conversation_id!, id: row.id, after, until: line.created_at + 60_000 });
+  }
+  if (firstLines.length > 0) {
+    for (const hit of auxDb.query<{ k: number }>(FEED_WORK_SQL.openedNextTask).all(JSON.stringify(firstLines), firstLines.length)) openedNext.add(hit.k);
   }
 
-  let convWorkItemsLoaded = false;
-  const convWorkItems = new Map<string, Array<{ id: string; createdAt: number }>>();
-  const getSiblingWorkItems = (conversationId: string): Array<{ id: string; createdAt: number }> => {
-    if (!convWorkItemsLoaded) {
-      convWorkItemsLoaded = true;
-      const convIds = [...workConversations];
-      for (let i = 0; i < convIds.length; i += WORK_CONVERSATION_CHUNK) {
-        const batch = convIds.slice(i, i + WORK_CONVERSATION_CHUNK);
-        const rows = auxDb.query<{ id: string; conversation_id: string; created_at: number | string }>(
-          `SELECT id, conversation_id, created_at FROM collaboration_records
-           WHERE kind = 'work_item' AND updated_at >= ? AND conversation_id IN (${placeholders(batch.length)})`,
-        ).all(minCreatedAt, ...batch);
-        for (const item of rows) {
-          const list = convWorkItems.get(item.conversation_id) ?? [];
-          list.push({ id: item.id, createdAt: num(item.created_at) ?? 0 });
-          convWorkItems.set(item.conversation_id, list);
-        }
-      }
-    }
-    return convWorkItems.get(conversationId) ?? [];
-  };
-
-  const actorCache = new Map<string, SpineRecordObject | null>();
-  const getActor = (actorId: string): SpineRecordObject | null => {
-    if (actorCache.has(actorId)) return actorCache.get(actorId)!;
-    const record = spine.get("actor", actorId).record ?? null;
-    actorCache.set(actorId, record);
-    return record;
-  };
-
-  const endpointCache = new Map<string, SpineRecordObject | null>();
-  const latestEndpoint = (actorId: string): SpineRecordObject | null => {
-    if (!endpointCache.has(actorId)) endpointCache.set(actorId, spine.latestEndpointForActor(actorId));
-    return endpointCache.get(actorId) ?? null;
-  };
-
-  const hydrateMessageBody = (msg: SpineRecordObject): string | null => {
-    if (typeof msg.body === "string" && !msg.bodyRef) return msg.body;
-    const id = asString(msg.id);
-    if (!id) return typeof msg.body === "string" ? msg.body : null;
-    const hydrated = spine.get("message", id, { hydrateBlob: true }).record;
-    return typeof hydrated?.body === "string" ? hydrated.body : typeof msg.body === "string" ? msg.body : null;
-  };
-
-  for (const row of activeRows) {
-    const detail = parseJsonObject(row.detail_json);
-    const detailMeta = asRecord(detail?.metadata);
-    const invocationId = asString(detailMeta?.lastInvocationId);
-    const requestedBy = asString(detail?.requestedById);
-    const placementRevision = num(asRecord(detailMeta?.workPlacement)?.revision);
-    const derivedPresentation = asRecord(asRecord(detailMeta?.derived)?.presentation);
-
-    const rawInv = invocationId ? (spine.get("invocation", invocationId).record ?? null) : null;
-    const inv = rawInv && asString(rawInv.collaborationRecordId) === row.id ? rawInv : null;
-    const invMessageId = asString(inv?.messageId);
-    const invExec = asRecord(inv?.execution);
-    const invExecRes = asRecord(inv?.executionResolution);
-
-    const flight = inv && invocationId
-      ? (spine.listInternal("flight", { invocationId }, { limit: 1 }).items[0] ?? null)
-      : null;
-    const flightMeta = asRecord(flight?.metadata);
-    const rawTrace = Array.isArray(flightMeta?.sessionTrace) ? flightMeta.sessionTrace : [];
-    const lastTrace = rawTrace.length > 0 ? asRecord(rawTrace[rawTrace.length - 1]) : null;
-
-    const turnSession =
-      asString(lastTrace?.sessionId)
-      ?? asString(invExecRes?.sessionId)
-      ?? asString(invExec?.targetSessionId);
-    const turnEndpoint = asString(lastTrace?.endpointId);
-
-    // Locate final reply: explicit taskFinalReplyMessageId first, else latest matching reply in conversation.
-    let replyMsg: SpineRecordObject | null = null;
-    const explicitReplyId = asString(flightMeta?.taskFinalReplyMessageId);
-    if (explicitReplyId) {
-      const candidate = spine.get("message", explicitReplyId).record ?? null;
-      if (
-        candidate
-        && asString(candidate.conversationId) === row.conversation_id
-        && asString(candidate.actorId) === row.owner_id
-      ) {
-        replyMsg = candidate;
-      }
-    }
-    if (!replyMsg && row.conversation_id && row.owner_id && invMessageId) {
-      replyMsg = spine.findConversationMessage(row.conversation_id, {
-        kind: "reply", actorId: row.owner_id, replyTo: invMessageId, finalOnly: row.state !== "working",
-      });
-    }
-
-    const replyId = asString(replyMsg?.id);
-    const replyBodyRaw = replyMsg ? hydrateMessageBody(replyMsg) : null;
-    const replyBody = replyBodyRaw !== null ? replyBodyRaw.slice(0, FEED_WORK_LIMITS.replyCharacters) : null;
-    const replyAt = replyMsg ? num(replyMsg.createdAt) : null;
-
-    // Locate the operator's first follow-up message after the reply (excluding messages that opened a new task).
-    const updatedAt = num(row.updated_at) ?? 0;
-    const createdAt = num(row.created_at) ?? updatedAt;
-    const afterAt = replyAt ?? updatedAt;
-    const operatorMaxAt = afterAt + FEED_WORK_LIMITS.operatorWindowMs;
-    let operatorMsg: SpineRecordObject | null = null;
-    if (operatorIds.length && row.conversation_id) {
-      const first = spine.findConversationMessage(row.conversation_id, {
-        kind: "first", actorIds: operatorIds, after: afterAt, until: operatorMaxAt,
-      });
-      const firstAt = num(first?.createdAt);
-      // If the first line opened the next task, every later line also falls after that task.
-      if (first && firstAt !== null && !getSiblingWorkItems(row.conversation_id).some(
-        (nx) => nx.id !== row.id && nx.createdAt > afterAt && nx.createdAt <= firstAt + 60_000,
-      )) operatorMsg = first;
-    }
-
-    // Find the requester's ask around work creation, even in a long conversation.
-    let askedFrom: string | null = null;
-    if (requestedBy && row.conversation_id) {
-      const ask = spine.findConversationMessage(row.conversation_id, {
-        kind: "ask", actorId: requestedBy, workId: row.id, since: createdAt - 60_000, until: createdAt + 60_000,
-      });
-      askedFrom = asString(asRecord(asRecord(ask?.metadata)?.senderContext)?.cwd);
-      if (!askedFrom && invMessageId) {
-        const askMsg = spine.get("message", invMessageId).record ?? null;
-        const meta = asRecord(askMsg?.metadata);
-        if (askMsg?.conversationId === row.conversation_id && askMsg.actorId === requestedBy && meta?.collaborationRecordId === row.id) {
-          askedFrom = asString(asRecord(meta.senderContext)?.cwd);
-        }
-      }
-    }
-
-    const ownerActor = row.owner_id ? getActor(row.owner_id) : null;
-    const endpoint = row.owner_id ? latestEndpoint(row.owner_id) : null;
-    const endpointMeta = asRecord(endpoint?.metadata);
-    const invResolvedHarness = asString(asRecord(invExecRes?.harness)?.resolved);
-
+  rows.forEach((row, k) => {
+    const inv = lookups.invocationOf(row);
+    const flight = lookups.flightOf(row);
+    const reply = lookups.replies.get(k);
+    const replyBody = bodyOf(reply);
+    const operator = openedNext.has(k) ? undefined : lookups.operatorLines.get(k);
+    const endpoint = row.owner_id ? lookups.endpoints.get(row.owner_id) : undefined;
     const projected = projectFeedWorkRow(
       {
         id: row.id,
@@ -422,36 +509,40 @@ export function queryFeedWorkFromSpine(
         state: row.state,
         acceptance_state: row.acceptance_state,
         owner_id: row.owner_id,
-        owner_name: asString(ownerActor?.displayName),
+        owner_name: row.owner_id ? asString(lookups.actors.get(row.owner_id)) : null,
         conversation_id: row.conversation_id,
         parent_id: row.parent_id,
         parent_title: row.parent_title,
         created_at: row.created_at,
         updated_at: row.updated_at,
-        requested_by: requestedBy,
-        placement_revision: placementRevision,
-        presentation: derivedPresentation ? JSON.stringify(derivedPresentation) : null,
-        reply_id: replyId,
-        reply_body: replyBody,
-        reply_at: replyAt,
-        operator_id: asString(operatorMsg?.id),
-        operator_body: operatorMsg ? hydrateMessageBody(operatorMsg) : null,
-        operator_at: num(operatorMsg?.createdAt),
-        harness: asString(endpoint?.harness) ?? asString(lastTrace?.harness) ?? invResolvedHarness ?? asString(invExec?.harness),
-        session_id: turnSession,
-        endpoint_id: turnEndpoint,
+        requested_by: asString(row.requested_by),
+        placement_revision: num(row.placement_revision),
+        presentation: row.presentation,
+        reply_id: reply?.id ?? null,
+        reply_body: replyBody !== null ? replyBody.slice(0, FEED_WORK_LIMITS.replyCharacters) : null,
+        reply_at: reply ? num(reply.created_at) : null,
+        operator_id: operator?.id ?? null,
+        operator_body: bodyOf(operator),
+        operator_at: num(operator?.created_at),
+        harness: asString(endpoint?.harness) ?? asString(flight?.trace_harness) ?? asString(inv?.resolved_harness) ?? asString(inv?.harness),
+        session_id: asString(flight?.trace_session) ?? asString(inv?.resolved_session) ?? asString(inv?.target_session),
+        endpoint_id: asString(flight?.trace_endpoint),
         cwd: asString(endpoint?.cwd),
-        project_root: asString(endpoint?.projectRoot),
-        branch: asString(endpointMeta?.branch),
-        asked_from: askedFrom,
+        project_root: asString(endpoint?.project_root),
+        branch: asString(endpoint?.branch),
+        asked_from: lookups.askedFrom.get(k) ?? null,
       },
       operatorIds,
     );
     if (projected) tasks.push(projected);
     else gone.push(row.id);
-  }
+  });
 
   return { tasks, gone };
+}
+
+function asString(value: unknown): string | null {
+  return typeof value === "string" && value.trim().length > 0 ? value : null;
 }
 
 function num(value: unknown): number | null {
