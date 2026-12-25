@@ -1809,12 +1809,18 @@ function commsMobileKind(kind: string): ScoutMobileCommsConversation["kind"] {
   }
 }
 
+// An empty array is an authoritative read that can replace saved rows on
+// the device. Let the bridge report an unavailable runtime as an RPC error.
+async function requireMobileCommsSnapshot() {
+  const context = await loadScoutBrokerContext();
+  if (!context) throw new Error("Conversations are unavailable. Try again when the runtime is reachable.");
+  return context.snapshot;
+}
+
 export async function getScoutMobileConversations(
   filters: { kind?: string; limit?: number } = {},
 ): Promise<ScoutMobileCommsConversation[]> {
-  const broker = await loadScoutBrokerContext();
-  if (!broker) return [];
-  const { snapshot } = broker;
+  const snapshot = await requireMobileCommsSnapshot();
   const selfIds = operatorActorIds();
 
   const byConversation = new Map<string, MessageRecord[]>();
@@ -1881,9 +1887,7 @@ export async function getScoutMobileConversationMessages(
   conversationId: string,
   limit = 200,
 ): Promise<ScoutMobileCommsMessage[]> {
-  const broker = await loadScoutBrokerContext();
-  if (!broker) return [];
-  const { snapshot } = broker;
+  const snapshot = await requireMobileCommsSnapshot();
   const selfIds = operatorActorIds();
 
   const messages = Object.values(snapshot.messages ?? {})
