@@ -1,6 +1,6 @@
 # Local ports
 
-Web, terminal-relay, Vite, studio, and hosted-chat rows describe separately
+Web, terminal-relay, Vite, and hosted-chat rows describe separately
 supplied app services. The core does not ship those apps.
 
 Scout keeps its stable local development and runtime services in a small
@@ -13,7 +13,8 @@ ports, while staying well above privileged system ports.
 
 | Service | Default port | Notes |
 | --- | ---: | --- |
-| Room listening (loopback) | `43112` | Base-supervised sibling process; `OPENSCOUT_LISTENING_PORT` overrides, clients may use `OPENSCOUT_LISTENING_URL` |
+| Room listening (loopback) | `43112` | A loopback gate holds the first connection while the listener starts on demand (#1005); `OPENSCOUT_LISTENING_PORT` overrides, clients may use `OPENSCOUT_LISTENING_URL` |
+| Shared MCP | `43115` | Opt-in server shared across local sessions |
 | Broker HTTP/SSE/API | `43110` | `OPENSCOUT_BROKER_PORT` overrides |
 | Web server (separate web client) | `43120` | `OPENSCOUT_WEB_PORT` / `SCOUT_WEB_PORT` override |
 | Web terminal relay | `43121` | Defaults to web port + 1 |
@@ -21,11 +22,14 @@ ports, while staying well above privileged system ports.
 | Pairing bridge | `43130` | `OPENSCOUT_PAIRING_PORT` / `SCOUT_PAIRING_PORT` / `~/.openscout/config.json` override |
 | Pairing relay | `43131` | Defaults to pairing bridge + 1 |
 | Pairing file server | `43132` | Defaults to pairing bridge + 2 |
-| Design studio | `43140` | `design/studio` Next dev server |
 | NATS JetStream | `43150` | Opt-in; loopback only; `OPENSCOUT_JETSTREAM_PORT` overrides |
 | NATS monitoring | `43151` | Opt-in; loopback only; `OPENSCOUT_JETSTREAM_MONITOR_PORT` overrides |
-| OTLP ingest (proposed, SCO-105) | `43160` | OTLP/HTTP receiver for agent telemetry; loopback only; `OPENSCOUT_OTLP_PORT` overrides |
+| OTLP ingest (default-on) | `43160` | OTLP/HTTP receiver for agent telemetry; loopback only; `OPENSCOUT_OTLP_PORT` overrides, `OPENSCOUT_OTLP_DISABLED=1` disables |
 | Scout Chat local Worker | `43170` | Scout Chat Worker (private source; not in the public mirror); OAuth callbacks use `http://localhost:43170` |
+
+In automatic pairing mode, ports `43130–43132` can be closed in State 0
+(#1008). After the idle grace period, the supervisor lets the bridge stop
+once activity drains and no demand or lease remains. Opening pairing wakes it.
 
 ### Shared local edge
 
@@ -37,14 +41,6 @@ Scout preserves operator-owned site blocks in `~/.scout/local-edge/sites/*.caddy
 when generating its Caddyfile. Use these snippets to forward companion hostnames
 to distinct upstream ports. Validate the generated config before reloading the
 Scout admin endpoint; never hand-edit generated route blocks as the lasting fix.
-
-On a machine that runs Studio, `studio.local` and `*.studio.local` forward to
-Studio's private HTTP edge on `127.0.0.1:43181`; Studio's admin endpoint is
-`127.0.0.1:43182`, and its supervisor stays on `43180`. Studio's LaunchAgent sets
-`STUDIO_LOCAL_PRIVATE_HTTP_PORT=43181` and `CADDY_ADMIN=127.0.0.1:43182` with
-`--scheme http`. Preserve these overrides when reinstalling that service.
-Verify both hostnames and JSON API bodies after changes: a successful direct
-web-port probe alone does not establish that public hostname routing works.
 
 Additional git worktrees use deterministic adjacent bands to avoid colliding
 with the main checkout:

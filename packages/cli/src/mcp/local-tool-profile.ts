@@ -97,7 +97,7 @@ export const LOCAL_MCP_TOOL_GROUPS = {
   chat: ["chat_status", "chat_catch_up", "chat_ack", "chat_post", "chat_react"],
   terminals: ["herdr_workspaces", "rex_start_agent", "rex_status", "session_send"],
   git: ["worktree_changes", "diff_read"],
-  memory: ["memory_radar", "memory_search", "memory_get", "memory_put", "memory_supersede", "memory_forget"],
+  memory: ["memory_radar", "memory_search", "memory_get", "memory_policy", "memory_history", "memory_put", "memory_supersede", "memory_forget"],
   work: ["skill_list", "skill_run", "flight_cancel", "work_read", "label_brief", "label_feed", "label_cancel", "work_update", "work_retry", "work_move",
     "work_review", "work_lifecycle", "derived_read", "derived_write", "derived_pending"],
   // Scout's own board: what `/board` opens in the generated plugins.

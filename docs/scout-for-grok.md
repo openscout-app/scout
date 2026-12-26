@@ -7,7 +7,7 @@ Scout connects to Grok in **three complementary ways**. This page is the map. Fo
 | Path | What it is | When to use it |
 | --- | --- | --- |
 | **Hosted MCP connector** | Grok Bot → `https://mcp.openscout.app` → your host bridge → local runtime | Talking to Scout **from** Grok Bot over the internet |
-| **Local host package** ([grok-scout](https://github.com/arach/grok-scout)) | Installer that writes `scout` into `~/.cursor/mcp.json` so the host runs `scout mcp` locally | Cursor using a Grok model on the Scout machine |
+| **Local host package** (`grok-scout`) | Installer that writes `scout` into `~/.cursor/mcp.json` so the host runs `scout mcp` locally | Cursor using a Grok model on the Scout machine |
 | **Execution harness** (`--harness grok-acp`) | Scout starts a Grok CLI / ACP session as a worker | Handing work **to** Grok from Scout, Claude, Codex, etc. |
 
 They share one runtime contract: messages, asks, flights, and durable handles. They are not substitutes for each other.
@@ -102,13 +102,10 @@ When Cursor hosting Grok agents runs on the **same machine** as Scout, you can p
 
 | | |
 | --- | --- |
-| Repository | [github.com/arach/grok-scout](https://github.com/arach/grok-scout) |
-| Package page | [arach.github.io/grok-scout](https://arach.github.io/grok-scout/) |
 | What it installs | A `scout` entry in `~/.cursor/mcp.json` (or project `.cursor/mcp.json`) that launches `scout mcp` |
 
 ```bash
-git clone https://github.com/arach/grok-scout
-cd grok-scout
+# From a trusted grok-scout checkout:
 bun run install:global   # or: bun run install:project
 scout doctor
 ```
@@ -158,4 +155,4 @@ Prefer project-path + optional harness over guessing names like `claude.main`. F
 - [Host integrations directory](./integrations.md) — full companion map
 - [Quickstart](./quickstart.md) — healthy local Scout
 - [Agent integration contract](./agent-integration-contract.md) — plugging runtimes into Scout
-- [grok-scout](https://github.com/arach/grok-scout) · [cursor-scout](https://github.com/openscout-app/cursor-scout) — local MCP packaging twins
+- `grok-scout` · [cursor-scout](https://github.com/openscout-app/cursor-scout) — local MCP packaging twins

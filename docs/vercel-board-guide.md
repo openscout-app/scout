@@ -2,6 +2,10 @@
 
 Scout connects your coding agents and Hosted Chat rooms directly to **Vercel Board** (`@vercel/board`). Board remains the source of truth for team messages, tasks, claims, and labels; Scout adds a long-running local runtime that wakes agents on ready tasks, manages leases, and bridges Board channels into Hosted Chat.
 
+Only the local adapter and worker ship in this repository. Hosted Chat and
+the private `@openscout/hosted-board` service are separate deployments, not
+packages to install from the public core.
+
 ## Three Ways Scout Works with Vercel Board
 
 | Surface | Where it runs | What it does |

@@ -1,72 +1,47 @@
-# Provider quota observations
+# Provider quotas
 
-`scout providers` reads `/v1/provider-quotas` from the selected runtime broker.
-It does not read the web service-budget API, bootstrap browser cookies or poll
-providers. Existing CLI-wide broker maintenance is unchanged; this consumer
-port does not establish cold-start or app-absence independence.
+Run `scout providers usage` for usage, remaining capacity and reset times on
+this machine. Add `--json` for structured output.
 
 ```sh
-scout providers usage --cached --json
-scout providers usage
-scout providers map --role implementation --cached --json
+scout providers login claude
+scout providers login codex --on <host>
+scout providers usage --on <host> --cached
+scout providers usage --all-hosts
+scout providers map --role implementation
+scout providers advise --role code_review --bias balanced
 ```
 
-## Refresh and provenance
+- `login` starts sign-in for Claude or Codex. Reading usage does not sign you in.
+- `usage` accepts either one host or `--all-hosts` (visible mesh machines in
+  parallel). Only `usage` supports `--all-hosts`.
+- `map` shows routing recommendations. `advise` lets you choose a bias:
+  `capability`, `balanced` or `quota`. Both accept `--on <host>` and `--role`.
+  Neither dispatches work or binds it to an account.
 
-The existing default and `--refresh` request refresh, but the runtime reports
-`refresh: "unsupported"`. The command prints that limitation. `--cached` makes
-no refresh request and reports `refresh: "not_requested"`. Neither mode changes
-capture timestamps, polls an account or opens a dashboard. Usage `generatedAt`
-is the runtime read time, not proof of a newly captured provider measurement.
-Map's top-level timestamp is recommendation computation time; `quotaRead` keeps
-the runtime read time.
+## Where the numbers come from
 
-Usage JSON has schema `scout.provider-usage/v1`. Each provider row represents one
-observed pool: provider, account, user, endpoint, native session, harness,
-transport and plan. IDs remain opaque and case-sensitive. Different accounts,
-endpoints or sessions never combine into one row. If account identity is
-unknown, each observation remains separate rather than claiming a shared pool.
-`poolId` is the row key; `id` retains the original provider ID and can repeat.
-Each window retains its original public `facts`, including capture time, age,
-source and observation provenance, alongside formatted percentages and times.
-Missing identity is `null`, not an inferred account.
+The reader first asks the local Scout app for `/api/service-budgets`. With
+`--refresh` (the default for `usage` and `map`), it asks the app to refresh
+provider data. If that request fails, it tries the app's cached data.
+Use `--cached` to skip the refresh request.
 
-No new selector flags are introduced. The existing `usage`, `map`, `--refresh`,
-`--cached` and `--role` grammar is retained. Per-account/endpoint selection is
-unsupported in this increment; a multi-pool map refuses rather than choosing
-one. Coverage and truncation metadata remain visible.
+If the app cannot supply a usable report, the reader falls back to the
+runtime's `/v1/provider-quotas?limit=200`. The report's `origin` distinguishes
+`app` from `runtime`. The runtime serves passive observations: it reports
+`refresh: "unsupported"` when asked to refresh. Check each window's capture
+and reset times rather than treating the report generation time as a new
+measurement. Unknown capacity is not zero usage.
 
-## Unknown and stale data
+## Watch remaining capacity
 
-A successful read without approved observations produces explicit
-`availability: "unknown"`, not zero percentages or a successful empty-quota
-claim. Text says unknown rather than `0 windows`. An HTTP refusal, missing route
-or unavailable runtime remains an error with its HTTP status; it does not become
-an unknown/empty success or retry through the web app. Malformed or inconsistent
-quota payloads are refused instead of being coerced into zero usage.
+Register a local reminder with a remaining-percentage threshold and a note.
+Use `--below` for low capacity or `--recover-at` for recovery. Set an optional
+lifetime with `--ttl-minutes`.
 
-The CLI labels facts older than one hour, or whose reset time has passed, as
-stale. Waiting and requesting refresh cannot make an observation younger.
-Stale-only usage has `availability: "stale"` and preserves historical values and
-timestamps. With a mix of fresh and stale facts, usage retains all rows and
-labels each stale window; `available` means some fresh facts, not complete
-coverage or fresh data for every provider.
-
-## Map safety
-
-Map refuses missing facts, incomplete coverage, missing account/endpoint
-identity, any stale observed window, unsupported routing providers, or more
-than one observed pool for a routing provider. It never averages accounts or
-lets the last account silently win. Inspect `providers usage` to see each pool. Per-pool map selection needs a
-separate reviewed CLI change. A user ID does not substitute for an account ID.
-
-The current routing policy uses `codex` for `openai` observations and `claude`
-for `anthropic` observations. Usage retains the original provider ID. Other
-providers without observations retain the policy's unknown/probe-first guidance,
-not invented zero-usage facts. Future observed providers stay visible in usage
-but require a matching routing policy before mapping.
-
-Map JSON retains the usage report as `quotaRead`, names its exact
-observation basis in `quotaBasis`, and sets `accountBinding: "not_enforced"`.
-Text prints the same account/endpoint provenance and limitation. This is a
-recommendation, not account-bound dispatch or a durable role assignment.
+```sh
+scout providers watch --below 20 --note "Wrap up the current review"
+scout providers watch --recover-at 60 --note "Resume the review queue"
+scout providers watch --list
+scout providers watch --cancel <id>
+```

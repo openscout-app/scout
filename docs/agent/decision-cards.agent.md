@@ -300,12 +300,12 @@ without a card. Answers do not change: `POST /v1/decisions/answer` as above.
   answer text, history match.
 - `packages/runtime/src/broker-decision-cards.ts`: the service (register,
   synthesis queue, views, answers, defaults).
-- `packages/runtime/src/decision-synthesis.ts`, `decision-synthesis-model.ts`:
+- `packages/runtime/src/decision-synthesis.ts`:
   grounding rules and the model call.
 - `packages/runtime/src/permission-card.ts`, `decision-card-binding.ts`.
-- `packages/cli/src/cli/commands/decision.ts`, `lib/core/decision-file.ts`,
-  `lib/core/decisions.ts`, and MCP `ask.decision` / `decision_read` in
-  `mcp/tools/ask-wait-tools.ts` and `mcp/tools/identity-messages-tools.ts`.
+- `packages/cli/src/cli/commands/decision.ts`, `packages/cli/src/lib/core/decision-file.ts`,
+  `packages/cli/src/lib/core/decisions.ts`, and MCP `ask.decision` / `decision_read` in
+  `packages/cli/src/mcp/tools/ask-wait-tools.ts` and `packages/cli/src/mcp/tools/identity-messages-tools.ts`.
 
 ## Verification
 

@@ -101,7 +101,32 @@ app does not prevent core-only setup or readiness checks.
    policy, drain owned children and prove exit before another launcher starts
    replacements. Entry configuration alone is not an ownership fence.
 
-The private installer owns these writes. The runtime only reads the contract.
+The private installer owns these writes, except for the web entry an operator
+chooses with `scout server use`. The runtime only reads the contract.
+
+## Choosing the web entry
+
+`scout server status` shows the running web server, the entry the runtime
+starts, and the setting that names it. It writes nothing, and it answers when
+the runtime is stopped.
+
+`scout server use bundled` selects the web server inside the installed Scout
+Desktop. `scout server use checkout` selects the one at `--path`, or in the
+checkout at or above the working directory; a build is preferred to source.
+Both commands:
+
+- refuse an entry the runtime would refuse;
+- replace `web.entry` atomically and keep the other settings;
+- remove `OPENSCOUT_WEB_SERVER_ENTRY` from the instance's LaunchAgent, and
+  confirm that nothing else in it changed. On Linux they refuse a unit that
+  sets the variable, and name the line to remove;
+- restart nothing. `--dry-run` shows the same change and writes nothing.
+
+The output ends with the command that applies the change. A new `web.entry`
+needs `scout server restart`. A removed override needs `scout service restart`,
+because a running daemon keeps the environment it was launched with. That
+command writes the LaunchAgent from its own environment, so unset the variable
+in the shell first.
 
 ## Staged custody contract
 

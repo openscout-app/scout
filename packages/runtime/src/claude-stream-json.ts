@@ -34,6 +34,7 @@ type SessionRequestOptions = {
   sessionId: string;
   cwd: string;
   systemPrompt: string;
+  captureInitialContext?: () => string | Promise<string>;
   runtimeDirectory: string;
   logsDirectory: string;
   launchArgs?: string[];
@@ -890,6 +891,7 @@ class ClaudeStreamJsonSession {
   private claudeSessionId: string | null = null;
   private apiKeySource?: string;
 
+  private initialContext = "";
   private resumedSessionId: string | null = null;
 
   private lastConfigSignature: string;
@@ -1023,11 +1025,12 @@ class ClaudeStreamJsonSession {
       session_id: this.claudeSessionId ?? "",
       message: {
         role: "user",
-        content: prompt,
+        content: this.initialContext + prompt,
       },
       parent_tool_use_id: null,
     }) + "\n";
     this.process.stdin.write(payload);
+    this.initialContext = "";
 
     return {
       outputPromise, telemetry,
@@ -1132,6 +1135,9 @@ class ClaudeStreamJsonSession {
       ...(this.options.nativeSession ? stripResumeArgs(this.options.launchArgs ?? []) : this.options.launchArgs ?? []),
       ...claudeStreamJsonResumeArgs(this.claudeSessionId, this.options.nativeSession, claudeNativeSessionExists),
     ];
+
+    const resuming = args.some(arg => /^(--resume|--continue|-r|-c)(=|$)/.test(arg));
+    this.initialContext = resuming ? "" : await this.options.captureInitialContext?.() ?? "";
 
     const claudeExecutable = resolveClaudeExecutable(process.env)?.path ?? "claude";
     const env = await withClaudeCredential(buildManagedAgentEnvironment({

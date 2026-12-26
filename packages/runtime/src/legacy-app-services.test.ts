@@ -1,10 +1,10 @@
 import * as fs from "node:fs";
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 
-import { legacyAppServicesPath, resolveLegacyScoutbotEntry, resolveLegacyWebEntry } from "./legacy-app-services.js";
+import { legacyAppServicesPath, planLegacyWebEntry, resolveLegacyScoutbotEntry, resolveLegacyWebEntry, writeLegacyWebEntry } from "./legacy-app-services.js";
 
 const homes: string[] = [];
 afterEach(() => { for (const home of homes.splice(0)) rmSync(home, { recursive: true, force: true }); });
@@ -189,5 +189,33 @@ describe("explicit app service entries", () => {
     const f = fixture();
     const { OPENSCOUT_SUPPORT_DIRECTORY: _, ...env } = f.env;
     expect(legacyAppServicesPath({ ...env, OPENSCOUT_INSTANCE: "review" })).not.toBe(legacyAppServicesPath(env));
+  });
+  test("setting the web entry keeps other settings and drops the old entry's static root", () => {
+    const f = fixture();
+    f.config({ version: 1, note: "mine", web: { entry: f.bundle, staticRoot: "/old/client", other: 1 }, scoutbot: { enabled: false, entry: f.bundle } });
+    const path = legacyAppServicesPath(f.env), original = readFileSync(path, "utf8");
+    const change = planLegacyWebEntry(f.env, f.entry);
+    expect(change).toMatchObject({ path, before: f.bundle, after: f.entry });
+    expect(readFileSync(path, "utf8")).toBe(original);
+    writeLegacyWebEntry(change);
+    expect(JSON.parse(readFileSync(path, "utf8"))).toEqual({
+      version: 1, note: "mine", web: { entry: f.entry, other: 1 }, scoutbot: { enabled: false, entry: f.bundle },
+    });
+    expect(statSync(path).mode & 0o777).toBe(0o600);
+    expect(readdirSync(dirname(path))).toEqual(["legacy-app-services.json"]);
+    expect(resolveLegacyWebEntry(f.env, f.moduleDirectory)).toBe(f.entry);
+    expect(planLegacyWebEntry(f.env, f.entry).text).toBeNull();
+  });
+  test("setting the web entry creates a missing file", () => {
+    const f = fixture();
+    writeLegacyWebEntry(planLegacyWebEntry(f.env, f.entry));
+    expect(JSON.parse(readFileSync(legacyAppServicesPath(f.env), "utf8"))).toEqual({ version: 1, web: { entry: f.entry } });
+  });
+  test("a web entry or file the runtime would refuse is never planned", () => {
+    const f = fixture();
+    expect(() => planLegacyWebEntry(f.env, join(f.root, "missing"))).toThrow("Configured web entry is unavailable");
+    expect(() => planLegacyWebEntry(f.env, "server.mjs")).toThrow("absolute file path");
+    f.config({ version: 2 });
+    expect(() => planLegacyWebEntry(f.env, f.entry)).toThrow("expected version 1");
   });
 });

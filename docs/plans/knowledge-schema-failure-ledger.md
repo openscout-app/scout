@@ -6,8 +6,7 @@ GET requests do not repair the on-disk schema.
 
 ## Failure and cause
 
-Source: fork [CI run 9](https://github.com/arach/scout/actions/runs/39516024418)
-on `core-split` at `bb15baf2d`.
+Source: CI run 9 on `core-split` at `bb15baf2d`.
 
 The web test `background indexing returns at once and status follows the run`
 failed when `/api/knowledge/status` called `listActiveJobs()` before the
