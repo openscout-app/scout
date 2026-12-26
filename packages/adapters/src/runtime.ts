@@ -49,6 +49,33 @@ export function defaultStructuredPlugins(options: { readonly onlyInstalledAcp?: 
   ];
 }
 
+const LEGACY_TRANSPORT_TO_HARNESS: Readonly<Record<string, string>> = {
+  claude_stream_json: "claude",
+  codex_app_server: "codex",
+  pi_rpc: "pi",
+  antigravity_acp: "antigravity",
+  kimi_acp: "kimi",
+  grok_acp: "grok",
+  opencode_acp: "opencode",
+  cursor_acp: "cursor",
+  devin_acp: "devin",
+};
+
+export function harnessForLegacyTransport(transport: string | undefined): string | undefined {
+  return typeof transport === "string" ? LEGACY_TRANSPORT_TO_HARNESS[transport] : undefined;
+}
+
+export function legacyViaForHarness(harness: string): "claude-channel" | "codex-daemon" | "herdr" {
+  if (harness === "claude") return "claude-channel";
+  if (harness === "codex") return "codex-daemon";
+  return "herdr";
+}
+
+export function legacyViaForAdapter(adapterId: string, harness: string): "claude-channel" | "codex-daemon" | "herdr" {
+  if (adapterId === "claude-channel") return "claude-channel";
+  return legacyViaForHarness(harness);
+}
+
 export function createScoutRuntime(options: ScoutRuntimeOptions): ScoutRuntime {
   const events = new EventBus();
   const store = new ScoutStore({

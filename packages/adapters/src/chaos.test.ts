@@ -85,7 +85,9 @@ describe("Tier 2 Chaos, Concurrency & Adversarial Security", () => {
     );
 
     try {
-      const deadPid = Bun.spawnSync(["true"]).pid;
+      const deadProc = Bun.spawn(["true"]);
+      await deadProc.exited;
+      const deadPid = deadProc.pid;
       for (let round = 0; round < 6; round++) {
         const dbPath = join(dir, `round-${round}.sqlite`);
         writeFileSync(`${dbPath}.lock`, `${deadPid}\n`);

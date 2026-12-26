@@ -2,25 +2,28 @@
 // Respects CODEX_HOME, uses bounded 32KB head reads, and prevents cold thread/resume
 // whenever an external unowned Codex process holds the thread.
 
-import { execFileSync } from "node:child_process";
+import { execFile } from "node:child_process";
 import { existsSync, readdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { promisify } from "node:util";
 import type { HarnessIdentity, HarnessProvider, NormalizedDeliveryRequest, Session } from "@openscout/core";
 import { isExecutableAvailable } from "../bridge/agent-session-transport.js";
 import { readFirstJsonlCwdBounded } from "../claude/provider.js";
 
+const execFileAsync = promisify(execFile);
+
 export interface CodexProviderOptions {
   readonly codexHome?: string;
   readonly isOwnedPid?: (pid: number) => boolean;
-  readonly findExternalPids?: (nativeId: string) => readonly number[];
+  readonly findExternalPids?: (nativeId: string) => readonly number[] | Promise<readonly number[]>;
 }
 
 export class CodexProvider implements HarnessProvider {
   readonly harness = "codex";
   private readonly codexHome: string;
   private readonly isOwnedPid: (pid: number) => boolean;
-  private readonly findExternalPids: (nativeId: string) => readonly number[];
+  private readonly findExternalPids: (nativeId: string) => readonly number[] | Promise<readonly number[]>;
 
   constructor(options: CodexProviderOptions = {}) {
     this.codexHome = options.codexHome ?? process.env.CODEX_HOME ?? join(homedir(), ".codex");
@@ -59,7 +62,7 @@ export class CodexProvider implements HarnessProvider {
     let probeError: string | null = null;
     if (lookupId) {
       try {
-        livePids = [...this.findExternalPids(lookupId)];
+        livePids = [...(await this.findExternalPids(lookupId))];
       } catch (err) {
         probeError = err instanceof Error ? err.message : String(err);
       }
@@ -119,14 +122,13 @@ function scanDirForRollout(
   return null;
 }
 
-function defaultFindCodexPids(nativeId: string): readonly number[] {
-  const out = execFileSync("ps", ["-ax", "-o", "pid=,command="], {
+async function defaultFindCodexPids(nativeId: string): Promise<readonly number[]> {
+  const { stdout } = await execFileAsync("ps", ["-ax", "-o", "pid=,command="], {
     encoding: "utf8",
     timeout: 1_500,
-    stdio: ["ignore", "pipe", "ignore"],
   });
   const pids: number[] = [];
-  for (const line of out.split("\n")) {
+  for (const line of stdout.split("\n")) {
     const trimmed = line.trim();
     if (!trimmed || !trimmed.includes("codex") || !trimmed.includes(nativeId)) continue;
     const spaceIdx = trimmed.indexOf(" ");

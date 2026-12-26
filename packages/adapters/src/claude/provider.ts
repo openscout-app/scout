@@ -3,12 +3,15 @@
 // distinguishes Scout-owned PIDs from external interactive Claude TUIs, verifies PID reuse via procStart,
 // and blocks cold `--resume` whenever an external live Claude process holds the session.
 
-import { execFileSync } from "node:child_process";
+import { execFile } from "node:child_process";
 import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { promisify } from "node:util";
 import type { HarnessIdentity, HarnessProvider, NormalizedDeliveryRequest, Session } from "@openscout/core";
 import { isExecutableAvailable } from "../bridge/agent-session-transport.js";
+
+const execFileAsync = promisify(execFile);
 
 const HEAD_READ_BYTES = 32 * 1024;
 
@@ -22,14 +25,14 @@ export interface ClaudeLiveRecord {
 
 export interface ClaudeProviderOptions {
   readonly claudeDir?: string;
-  readonly isPidAlive?: (pid: number, procStart?: string | null) => boolean;
+  readonly isPidAlive?: (pid: number, procStart?: string | null) => boolean | Promise<boolean>;
   readonly isOwnedPid?: (pid: number) => boolean;
 }
 
 export class ClaudeProvider implements HarnessProvider {
   readonly harness = "claude";
   private readonly claudeDir: string;
-  private readonly isPidAlive: (pid: number, procStart?: string | null) => boolean;
+  private readonly isPidAlive: (pid: number, procStart?: string | null) => boolean | Promise<boolean>;
   private readonly isOwnedPid: (pid: number) => boolean;
 
   constructor(options: ClaudeProviderOptions = {}) {
@@ -64,7 +67,7 @@ export class ClaudeProvider implements HarnessProvider {
     }
 
     const lookupId = session.nativeId ?? session.id;
-    const scan = lookupId ? this.scanLiveRecords(lookupId) : { records: [], unreadableError: null };
+    const scan = lookupId ? await this.scanLiveRecords(lookupId) : { records: [], unreadableError: null };
     const liveRecords = scan.records;
     const transcript = lookupId ? this.findTranscript(lookupId) : null;
 
@@ -111,11 +114,11 @@ export class ClaudeProvider implements HarnessProvider {
     };
   }
 
-  findLiveRecords(nativeId: string): ClaudeLiveRecord[] {
-    return this.scanLiveRecords(nativeId).records;
+  async findLiveRecords(nativeId: string): Promise<ClaudeLiveRecord[]> {
+    return (await this.scanLiveRecords(nativeId)).records;
   }
 
-  private scanLiveRecords(nativeId: string): { readonly records: ClaudeLiveRecord[]; readonly unreadableError: string | null } {
+  private async scanLiveRecords(nativeId: string): Promise<{ readonly records: ClaudeLiveRecord[]; readonly unreadableError: string | null }> {
     const dir = join(this.claudeDir, "sessions");
     if (!existsSync(dir)) return { records: [], unreadableError: null };
     const matches: ClaudeLiveRecord[] = [];
@@ -135,7 +138,7 @@ export class ClaudeProvider implements HarnessProvider {
         const sessionId = typeof parsed.sessionId === "string" ? parsed.sessionId.trim() : "";
         if (!Number.isInteger(pid) || pid <= 1 || sessionId !== nativeId) continue;
         const procStart = typeof parsed.procStart === "string" ? parsed.procStart.trim() : null;
-        if (!this.isPidAlive(pid, procStart)) continue;
+        if (!(await this.isPidAlive(pid, procStart))) continue;
 
         const rawStatus = typeof parsed.status === "string" ? parsed.status : "unknown";
         const status: ClaudeLiveRecord["status"] =
@@ -208,20 +211,20 @@ export function readFirstJsonlCwdBounded(filePath: string): string | null {
   return null;
 }
 
-function defaultVerifyPid(pid: number, expectedProcStart?: string | null): boolean {
+async function defaultVerifyPid(pid: number, expectedProcStart?: string | null): Promise<boolean> {
   try {
     process.kill(pid, 0);
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code !== "EPERM") return false;
   }
   if (!expectedProcStart) return true;
-  // Guard against PID reuse by comparing `ps -p <pid> -o lstart=`.
+  // Guard against PID reuse asynchronously (never blocks the event loop).
   try {
-    const actual = execFileSync("ps", ["-p", String(pid), "-o", "lstart="], {
+    const { stdout } = await execFileAsync("ps", ["-p", String(pid), "-o", "lstart="], {
       encoding: "utf8",
       timeout: 1_000,
-      stdio: ["ignore", "pipe", "ignore"],
-    }).trim();
+    });
+    const actual = stdout.trim();
     if (!actual) return false;
     return actual === expectedProcStart;
   } catch {
