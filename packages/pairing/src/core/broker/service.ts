@@ -22,6 +22,8 @@ import { mkdir, readFile, unlink, writeFile } from "node:fs/promises";
 import { basename, join, resolve } from "node:path";
 
 import {
+  type AgentRosterItem,
+  type AgentRosterPage,
   type ChatSummaryKind,
   type ChatSummaryPage,
   buildScoutReturnAddress as buildScoutReturnAddressRecord,
@@ -199,6 +201,9 @@ export type ScoutBrokerContext = {
   baseUrl: string;
   node: ScoutBrokerNodeRecord;
   snapshot: ScoutBrokerSnapshot;
+  /** Set by `scope: "roster"`, whose snapshot holds these agents and endpoints
+   * only. Absent there when the runtime does not serve the roster. */
+  agentRoster?: AgentRosterItem[];
   freshness?: {
     lastSuccessAt: number;
     ageMs: number;
@@ -1742,6 +1747,46 @@ export async function readScoutChatSummaries(
   }
 }
 
+const AGENT_ROSTER_MAX_PAGES = 1_000;
+
+/**
+ * Every agent of this host with what a roster row needs, or no `agentRoster`
+ * where the runtime does not serve it. Any other failure, on any page, throws:
+ * part of a roster is not a roster.
+ */
+async function readScoutAgentRosterContext(baseUrl: string, signal: AbortSignal): Promise<ScoutBrokerContext> {
+  const agentRoster: AgentRosterItem[] = [];
+  let nodeId = "";
+  let after: string | null = null;
+  const context = (roster?: AgentRosterItem[]): ScoutBrokerContext => {
+    const { localNode, nodes, actors, agents, endpoints } = buildPairingRegistryRecords(nodeId, [],
+      (roster ?? []).map(({ agent }) => ({ ...agent, kind: "agent" })), (roster ?? []).flatMap((entry) => entry.endpoints));
+    return { baseUrl, node: localNode, snapshot: createRuntimeRegistrySnapshot({ nodes, actors, agents, endpoints }),
+      ...(roster ? { agentRoster: roster } : {}) };
+  };
+  for (let pages = 0; pages < AGENT_ROSTER_MAX_PAGES; pages += 1) {
+    let page: AgentRosterPage;
+    try {
+      page = await brokerReadJson<AgentRosterPage>(baseUrl,
+        `${scoutBrokerPaths.v1.coordinationAgents}${after ? `?${new URLSearchParams({ after })}` : ""}`, { signal });
+    } catch (error) {
+      // An older runtime has no such route. A runtime that has it refuses an
+      // agent too large for one page, which only the whole registry can hold.
+      // Never retry a denied, overloaded or failed read as a full one.
+      if (error instanceof ScoutBrokerHttpError
+        && (error.status === 404 || (error.status === 413 && error.code === "narrow_filters"))) return context();
+      throw error;
+    }
+    if (page?.schema !== "scout.agent-roster/v1" || !page.nodeId || !Array.isArray(page.items)) throw new Error("Invalid agent roster page");
+    nodeId = page.nodeId;
+    agentRoster.push(...page.items);
+    if (page.next === null) return context(agentRoster);
+    if (typeof page.next !== "string" || !page.next || page.next === after) throw new Error("Invalid agent roster cursor");
+    after = page.next;
+  }
+  throw new Error("The agent roster exceeded the page budget before the last page");
+}
+
 /** Resolve only the participants needed for mobile startup. An incomplete
  * membership read must not be mistaken for a missing direct conversation. */
 export async function loadScoutBrokerFocusedContext(
@@ -1887,7 +1932,8 @@ export async function loadScoutBrokerContext(
     signal?: AbortSignal;
     since?: number | null;
     force?: boolean;
-    scope?: "conversations" | "agents";
+    /** `roster` reads `agentRoster` and none of the day's records. */
+    scope?: "conversations" | "agents" | "roster";
     /**
      * Cold UI reads can paint from the durable projection while this large
      * snapshot warms. Once a value exists, callers still receive it
@@ -1938,12 +1984,14 @@ export async function loadScoutBrokerContext(
     // every other waiter.
     const signal = boundedBrokerSignal(undefined, BROKER_CONTEXT_TIMEOUT_MS);
     try {
-      const { node, snapshot } = await readPairingSpineContext(baseUrl, {
-        signal,
-        since: since && since > 0 ? Math.trunc(since) : undefined,
-        scope: options.scope,
-      });
-      return { baseUrl, node, snapshot, freshness: {
+      const context = options.scope === "roster"
+        ? await readScoutAgentRosterContext(baseUrl, signal)
+        : { baseUrl, ...await readPairingSpineContext(baseUrl, {
+            signal,
+            since: since && since > 0 ? Math.trunc(since) : undefined,
+            scope: options.scope,
+          }) };
+      return { ...context, freshness: {
         lastSuccessAt: Date.now(), ageMs: 0, stale: false, refreshing: false, lastFailureAt: null,
       } };
     } catch {

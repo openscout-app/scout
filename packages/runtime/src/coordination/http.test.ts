@@ -13,6 +13,7 @@ import { openSpineKernel } from "../spine/index.js";
 import { WORK_EDGES_BATCH_SQL, WORK_ROWS_SQL } from "../spine/work-codec.js";
 import { MIRROR_COORDINATION_SQL, SpinePeerMirror } from "../spine/peer-mirror.js";
 import type { SpineCommand } from "../spine/types.js";
+import { AGENT_ROSTER_SQL, AgentRosterTooLarge, readAgentRoster } from "./agent-roster.js";
 import { CHAT_SUMMARY_SQL } from "./chat-summary.js";
 import { CoordinationReads } from "./http.js";
 import { LiveSet } from "./live-set.js";
@@ -380,7 +381,7 @@ test("every coordination read uses an index, never a table scan", () => {
   const ids = ["a", "b", "c"], m = "?1,?2,?3";
   // A partial index holds only the rows its predicate admits: reading it whole is bounded by that predicate.
   // A json_each list is bounded by the ids the caller passes.
-  const bounded = /USING (COVERING )?INDEX (idx_flight_ready|idx_invocation_unlinked|idx_peer_mirror_work_activity)\b|^SCAN json_each VIRTUAL TABLE\b/;
+  const bounded = /USING (COVERING )?INDEX (idx_flight_ready|idx_invocation_unlinked|idx_peer_mirror_work_activity)\b|^SCAN (json_each|page|p) VIRTUAL TABLE\b|^SCAN \(subquery-\d+\)/;
   const plans: [string, unknown[], typeof spine][] = [
     [SQL.spineChildren, ["a", 100, "b", 21], spine], [SQL.spinePending, ["pending", 100, "b", 21], spine],
     [SQL.spineOpen, ["open", 100, "b", 21], spine],
@@ -406,6 +407,9 @@ test("every coordination read uses an index, never a table scan", () => {
     [CHAT_SUMMARY_SQL.messages, ['["a"]'], spine], [CHAT_SUMMARY_SQL.rooms, ['["a"]'], spine], [CHAT_SUMMARY_SQL.quiet, ["direct", 21], spine],
     [CHAT_SUMMARY_SQL.conversations, ['["a"]'], spine], [CHAT_SUMMARY_SQL.cursors, ['["a"]', '["operator"]'], spine],
     [CHAT_SUMMARY_SQL.bodies, ['["a"]'], spine], [CHAT_SUMMARY_SQL.actors, ['["a"]'], spine], [CHAT_SUMMARY_SQL.endpoints, ['["a"]', 21], spine],
+    [AGENT_ROSTER_SQL.flightsFrom, [], spine], [AGENT_ROSTER_SQL.agents, ["", 21], spine], [AGENT_ROSTER_SQL.endpoints, ['["a"]', 21], spine],
+    [AGENT_ROSTER_SQL.memberships, ['["a"]', 21], spine], [AGENT_ROSTER_SQL.flights, ['["a"]', 5], spine], [AGENT_ROSTER_SQL.named, ['["a"]'], spine],
+    [AGENT_ROSTER_SQL.authored, ['["a"]', 5], spine], [AGENT_ROSTER_SQL.moved, ['["a"]', 5], spine],
     [SQL.flightAsks, ['["a","b"]'], spine], [SQL.deliveryAsks, ['["a","b"]'], spine],
   ];
   for (const [sql, params, db] of plans) {
@@ -508,4 +512,59 @@ test("the unlinked-ask count follows every insert, link, unlink and delete witho
   expect([count(), exact()]).toEqual([before, before]);
   const plan = db.query<{ detail: string }>("EXPLAIN QUERY PLAN " + SQL.unlinkedCount).all().map(r => r.detail);
   expect(plan.join(" | ")).not.toContain("idx_invocation_unlinked");
+});
+
+test("agent roster pages join into every agent once, at whatever size", () => {
+  const { kernel, get } = setup();
+  let serial = 0;
+  const put = (op: string, record: Record<string, unknown>) =>
+    kernel.writer.commit({ op, idem: "roster" + serial++, record } as unknown as SpineCommand);
+  expect(get("agents").body).toEqual({ schema: "scout.agent-roster/v1", nodeId: "local", items: [], next: null });
+  put("actor.put", { id: "person", kind: "person", displayName: "Person" });
+  for (const id of ["a", "b", "c", "d", "e"]) {
+    put("actor.put", { id, kind: "agent", displayName: id.toUpperCase(), wakePolicy: "manual", metadata: { secret: "not-public", retiredFromFleet: id === "e" } });
+    for (const n of [1, 2]) put("endpoint.put", { id: `${id}-${n}`, actorId: id, agentId: id, nodeId: "local", transport: "codex_app_server",
+      state: "idle", harness: "codex", metadata: { lastSeenAt: n, externalSessionId: "thread", secret: "not-public" } });
+  }
+  const whole = get("agents");
+  expect(whole.raw).not.toContain("not-public");
+  expect(whole.body.next).toBeNull();
+  expect(whole.body.items.map((item: { agent: { id: string } }) => item.agent.id)).toEqual(["a", "b", "c", "d", "e"]);
+  expect(whole.body.items[4]).toEqual({
+    agent: { id: "e", displayName: "E", selector: null, defaultSelector: null, wakePolicy: "manual", metadata: { retiredFromFleet: true } },
+    endpoints: [1, 2].map(n => ({ id: "e-" + n, agentId: "e", state: "idle", harness: "codex", transport: "codex_app_server", sessionId: null,
+      projectRoot: null, cwd: null, metadata: { lastSeenAt: n, externalSessionId: "thread" } })),
+    working: false, lastFlightAt: null, lastMessageAt: null, conversationId: null,
+  });
+
+  const paged = [];
+  let path = "agents?limit=2", pages = 0;
+  for (;; pages++) {
+    const { body } = get(path);
+    paged.push(...body.items);
+    if (!body.next) break;
+    path = "agents?limit=2&after=" + body.next;
+  }
+  expect({ pages, paged }).toEqual({ pages: 2, paged: whole.body.items });
+
+  // A page that would read too many registrations ends early instead of leaving some out.
+  const items = [];
+  let cursor: string | undefined;
+  do {
+    const page = readAgentRoster(kernel.reader, { now: 1_000, limit: 100, cursor, maxRelated: 5 });
+    expect(page.items.length).toBeLessThanOrEqual(2);
+    items.push(...page.items);
+    cursor = page.next ?? undefined;
+  } while (cursor);
+  expect(items).toEqual(whole.body.items);
+  expect(() => readAgentRoster(kernel.reader, { now: 1_000, limit: 100, maxRelated: 1 })).toThrow(AgentRosterTooLarge);
+});
+
+test("the agent roster refuses what it cannot answer", () => {
+  const { kernel, get } = setup();
+  for (const query of ["limit=0", "limit=201", "limit=1&limit=2", "query=a", "after=!", "after=" + Buffer.from("[1,2,3]").toString("base64url")]) {
+    expect({ query, status: get("agents?" + query).status }).toEqual({ query, status: 400 });
+  }
+  kernel.close();
+  expect(get("agents").status).toBe(503);
 });

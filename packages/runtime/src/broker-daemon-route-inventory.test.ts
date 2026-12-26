@@ -89,6 +89,7 @@ const expectedRouteInventory = [
   "GET /v1/conversations/:id/thread-events",
   "GET /v1/conversations/:id/thread-snapshot",
   "GET /v1/conversations/:id/threads",
+  "GET /v1/coordination/agents",
   "GET /v1/coordination/changes/stream",
   "GET /v1/coordination/chats",
   "GET /v1/coordination/head",
