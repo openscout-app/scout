@@ -253,6 +253,8 @@ describe("check probe", () => {
     const res = evaluateCheckProbe(probe, makeCheckpoint([{ command: "bun test", exitCode: 0, revision: null }]));
     expect(res.state).toBe("pending");
     expect(res.reason).toBe("unbound");
+    const dirty = { ...GREEN_CHECKPOINT, subject: { ...GREEN_CHECKPOINT.subject, dirty: true } };
+    expect(evaluateCheckProbe(probe, dirty)).toMatchObject({ state: "pending", reason: "unbound" });
   });
 
   test("a check bound to another revision does not satisfy the stop", () => {

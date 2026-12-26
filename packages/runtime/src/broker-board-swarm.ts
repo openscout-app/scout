@@ -859,7 +859,7 @@ export function planWorkTaskCheckpoint(
     completedAt = undefined;
   }
 
-  const updatedRecord: WorkItemRecord = {
+  let updatedRecord: WorkItemRecord = {
     ...record,
     state: nextState,
     updatedAt: Math.max(context.now, record.updatedAt),
@@ -877,7 +877,7 @@ export function planWorkTaskCheckpoint(
   if (!waitingOn) delete updatedRecord.waitingOn;
   if (completedAt === undefined) delete updatedRecord.completedAt;
 
-  enforceRunTransition(record, updatedRecord, context.now);
+  updatedRecord = enforceRunTransition(record, updatedRecord, context.now);
 
   const checkpointEvent: CollaborationEvent = {
     id: makeId("evt"),

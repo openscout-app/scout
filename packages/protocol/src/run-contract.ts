@@ -440,7 +440,7 @@ export function evaluateCheckProbe(
   if (!match) return { state: "pending", reason: "not_observed" };
   const digest = JSON.stringify(["check", match.command, match.cwd, match.exitCode, match.revision]);
   if (match.exitCode !== 0) return { state: "failed", reason: "exit_nonzero", digest };
-  if (match.revision === null || match.revision !== head) return { state: "pending", reason: "unbound", digest };
+  if (checkpoint.subject.dirty || match.revision === null || match.revision !== head) return { state: "pending", reason: "unbound", digest };
   return { state: "succeeded", digest };
 }
 

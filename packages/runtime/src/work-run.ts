@@ -8,7 +8,7 @@ import {
 /** Only the checkpoint, acceptance and tracker writers populate this ledger. */
 export type RunState = Partial<Pick<RunObservedState,
   "acceptedById" | "probeResults" | "turns" | "zeroDeltaTurns" | "retriesByDigest" | "writerLost" | "quotaNoRung"
->> & { handoff?: ScoutHandoff; handoffSeq?: number; operatorPostTimestamps?: number[];
+>> & { acceptedHead?: string; handoff?: ScoutHandoff; handoffSeq?: number; operatorPostTimestamps?: number[];
   /** The observation that last started a turn, per probe. */
   turnByProbe?: Record<string, { id: string; at: number }>;
   /** The last ending the requester was told about. */
@@ -48,12 +48,26 @@ export function enforceRunTransition(
   if (!contract) return next;
   const accepting = next.acceptanceState === "accepted" && before?.acceptanceState !== "accepted";
   if (accepting) {
-    next = { ...next, metadata: { ...next.metadata, runState: { ...runStateOf(next), acceptedById: actorId } } };
+    const state = runStateOf(next);
+    next = { ...next, metadata: { ...next.metadata, runState: {
+      ...state, acceptedById: actorId, acceptedHead: state.handoff?.checkpoint.subject.head,
+    } } };
+  } else if (before?.acceptanceState === "accepted" && next.acceptanceState === "accepted") {
+    const state = runStateOf(next);
+    const prior = runStateOf(before);
+    // Legacy approvals predate acceptedHead. Compare against the previous
+    // checkpoint even then. Replaying the same green result is harmless.
+    const acceptedHead = prior.acceptedHead ?? prior.handoff?.checkpoint.subject.head;
+    if (acceptedHead !== state.handoff?.checkpoint.subject.head ||
+      workRunStop(next, now).probes.some(p => p.state !== "succeeded")) {
+      const { acceptedHead: _head, acceptedById: _actor, ...pending } = state;
+      next = { ...next, acceptanceState: "pending", metadata: { ...next.metadata, runState: pending } };
+    }
   }
   if (next.state === "done" || accepting) {
     const verdict = workRunStop(next, now);
     // evaluateRunStop returns listRunDoneRefusals in contract order.
-    if (verdict.act !== "done" && (next.state === "done" || actorId !== contract.acceptance.by)) {
+    if (verdict.act !== "done") {
       throw new RunDoneRefused(next.id, verdict.doneRefusals);
     }
   }

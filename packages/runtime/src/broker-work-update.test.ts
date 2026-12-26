@@ -582,7 +582,7 @@ describe("contracted work completion", () => {
     work.runContract.doneWhen = [check];
     const { service, item, batches } = await setup({ records: [work], withReceipts: true });
     const workId = work.id;
-    const head = "a".repeat(40);
+    let head = "a".repeat(40);
     const publish = (exitCode: number, revision: string | null = head) => service.checkpoint({
       workId, actorId: "agent-a", leaseGeneration: 1, status: "handoff", summary: "Tested", headCommit: head,
       verification: {
@@ -610,8 +610,16 @@ describe("contracted work completion", () => {
     await expect(service.update({ ...request, actorId: "reviewer" })).rejects.toMatchObject({
       refusals: [{ code: "accepted_by_non_requester", acceptedById: "reviewer" }],
     });
+    await service.update({ workId, actorId: "operator", acceptanceState: "accepted" });
+    await publish(0);
+    expect(item().acceptanceState).toBe("accepted");
+    head = "b".repeat(40);
+    await publish(0);
+    expect(item().acceptanceState).toBe("pending");
+    await expect(service.update({ workId, actorId: "agent-a", state: "done" })).rejects.toMatchObject({ refusals: [pending] });
     const result = await service.update(request);
-    expect(result.record).toMatchObject({ state: "done", acceptanceState: "accepted" });
+    expect(result.record).toMatchObject({ state: "done", acceptanceState: "accepted",
+      metadata: { runState: { acceptedHead: head } } });
     expect((await service.update(request)).revision).toBe(result.revision);
   });
 
@@ -639,12 +647,14 @@ describe("contracted work completion", () => {
     expect(item()).toMatchObject({ state: "done", acceptanceState: "accepted" });
   });
 
-  test("a task in review can be accepted by its requester but Ready still checks the probes", async () => {
+  test("a requester cannot pre-approve a task with failed probes", async () => {
     const work = contractedWork();
     work.state = "review";
     work.metadata = { ...work.metadata, deliveryRequestId: "task" };
     const { service, item } = await setup({ records: [work] });
-    await service.update({ actorId: "operator", workId: work.id, acceptanceState: "accepted" });
+    await expect(service.update({ actorId: "operator", workId: work.id, acceptanceState: "accepted" }))
+      .rejects.toMatchObject({ code: "run_done_refused", refusals: [{ code: "probe_not_succeeded" }] });
+    expect(item().acceptanceState).toBe("pending");
     expect(() => planDoneWorkItem(item(), { actorId: "operator", now: 300 })).toThrow("run_done_refused");
   });
 
