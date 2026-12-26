@@ -21,7 +21,7 @@ import { BrokerMessageService } from '../../runtime/src/broker-message-service.t
 import { BrokerTaskService } from '../../runtime/src/broker-tasks.ts';
 import { createBrokerHttpRouter } from '../../runtime/src/broker-http-router.ts';
 const principal: McpEventPrincipal = { kind:'oauth', id:'identity', ownerKey:'owner', node:'node', agentId:'sender' };
-function fixture() {
+function fixture(capabilities = ['ask-reply/1']) {
   const calls: { url: URL; body: any; headers: Headers }[] = [];
   const snap: any = { agents: { target: { id:'target', kind:'agent', definitionId:'target', displayName:'Target' } }, actors:{}, endpoints:{}, nodes:{}, conversations:{ c:{id:'c',kind:'direct',visibility:'private',participantIds:['sender','target']} }, messages: { m: {id:'m',conversationId:'c',actorId:'target',body:'question'} }, invocations:{}, flights:{f:{id:'f',invocationId:'i',state:'completed',requesterId:'sender',targetAgentId:'target',labels:['label']}}, collaborationRecords:{w:{id:'w',kind:'work_item',title:'Work',state:'open',labels:['label'],updatedAt:1}} };
   const client = new RuntimeHttpClient({brokerUrl:'http://127.0.0.1:1234', fetch: (async (input:any, init:any) => {
@@ -35,7 +35,7 @@ function fixture() {
       : path === '/v1/invocation' ? { items: Object.values(snap.invocations ?? {}), hasMore: false }
       : path === '/v1/message' ? { items: Object.values(snap.messages ?? {}), hasMore: false }
       : path === '/v1/collaboration/records' && !body ? Object.values(snap.collaborationRecords ?? {})
-      : path === '/v1/snapshot' ? snap : path.startsWith('/v1/flights/') ? {flight:snap.flights[decodeURIComponent(path.slice('/v1/flights/'.length))]} : path === '/v1/node' ? {nodeId:'node',capabilities:['ask-reply/1'],keyId:'a'.repeat(64)} : path === '/v1/deliver' ? {kind:'delivery',message:{id:'message'},conversation:{id:'c'},flight:{id:'f',invocationId:'i',state:'queued'}} : path.endsWith('/collect') ? {id:'report',status:'saved',diagnosticsIncluded:!!body.diagnostics} : path.endsWith('/upload') ? {id:'report',status:'uploaded'} : path === '/v1/messages' && !body ? [] : path === '/v1/collaboration/events' && !body ? [] : path === '/v1/tail/recent' ? { events:[],limit:80,cursor:null } : path === '/v1/work/update' ? {ok:true,workId:body.workId,revision:1,record:{...snap.collaborationRecords[body.workId],...body,id:body.workId,metadata:{workRevision:1}},event:{id:'evt-1',recordId:body.workId,recordKind:'work_item',kind:'claimed',actorId:body.actorId,at:2}} : path === '/v1/work/move' ? {applied:true,decision:{verdict:'allow',from:'todo',to:'doing',toState:'working',review:'none',reasons:[]},move:{id:'mv',revision:1}} : path === '/v1/work/review' ? {status:'confirmed',station:'done'} : path === '/v1/work/lifecycles' ? {lifecycles:[{lifecycle:{id:'default',name:'Default',version:1,stations:[{id:'doing',name:'Doing',state:'working'}]}}],position:{workId:'w',lifecycleId:'default',station:'doing',stationName:'Doing',state:'working',reviewPending:false,revision:1,next:[]}} : path === '/v1/work/moves' ? {moves:[{id:'mv',from:'todo',to:'doing',moverId:'sender',verdict:'allow',review:'none',revision:1,createdAt:1}]} : {ok:true};
+      : path === '/v1/snapshot' ? snap : path.startsWith('/v1/flights/') ? {flight:snap.flights[decodeURIComponent(path.slice('/v1/flights/'.length))]} : path === '/v1/node' ? {nodeId:'node',capabilities,keyId:'a'.repeat(64)} : path === '/v1/deliver' ? {kind:'delivery',message:{id:'message'},conversation:{id:'c'},flight:{id:'f',invocationId:'i',state:'queued'}} : path.endsWith('/collect') ? {id:'report',status:'saved',diagnosticsIncluded:!!body.diagnostics} : path.endsWith('/upload') ? {id:'report',status:'uploaded'} : path === '/v1/messages' && !body ? [] : path === '/v1/collaboration/events' && !body ? [] : path === '/v1/tail/recent' ? { events:[],limit:80,cursor:null } : path === '/v1/work/update' ? {ok:true,workId:body.workId,revision:1,record:{...snap.collaborationRecords[body.workId],...body,id:body.workId,metadata:{workRevision:1}},event:{id:'evt-1',recordId:body.workId,recordKind:'work_item',kind:'claimed',actorId:body.actorId,at:2}} : path === '/v1/work/move' ? {applied:true,decision:{verdict:'allow',from:'todo',to:'doing',toState:'working',review:'none',reasons:[]},move:{id:'mv',revision:1}} : path === '/v1/work/review' ? {status:'confirmed',station:'done'} : path === '/v1/work/lifecycles' ? {lifecycles:[{lifecycle:{id:'default',name:'Default',version:1,stations:[{id:'doing',name:'Doing',state:'working'}]}}],position:{workId:'w',lifecycleId:'default',station:'doing',stationName:'Doing',state:'working',reviewPending:false,revision:1,next:[]}} : path === '/v1/work/moves' ? {moves:[{id:'mv',from:'todo',to:'doing',moverId:'sender',verdict:'allow',review:'none',revision:1,createdAt:1}]} : {ok:true};
     return Response.json(result);
   }) as unknown as typeof fetch});
   return {calls,snap,client,adapter:new CoreHttpAdapter({client,principal,currentDirectory:'/project'})};
@@ -689,6 +689,30 @@ test('HTTP operator ask forwards the render under review', async () => {
   const subject = { kind: 'show', itemId: 'e'.repeat(64), showId: '0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0' };
   await f.adapter.call('ask', { operator: true, body: 'Use this render?', subject });
   expect(f.calls.at(-1)?.body.task).toMatchObject({ operator: true, subject });
+});
+
+test('HTTP ask forwards contracts for the pinned principal and never silently downgrades them', async () => {
+  const runContract = {
+    schema: 'scout.run-contract/v1', mode: 'work', writer: { worktree: '.', branch: 'topic' },
+    doneWhen: [{ kind: 'check', command: 'bun test' }], budgets: { maxTurns: 3, deadlineAt: Date.now() + 60_000 },
+  };
+  const ask = { to: 'id:target', body: 'work', runContract };
+  const old = fixture();
+  await expect(old.adapter.call('ask', ask)).rejects.toThrow(runContract.schema);
+  expect(old.calls.map(c => c.url.pathname)).toEqual(['/v1/node']);
+
+  const f = fixture([SCOUT_TASKS_CAPABILITY, runContract.schema]);
+  await expect(f.adapter.call('ask', { ...ask, runContract: { ...runContract, doneWhen: [] } })).rejects.toThrow('doneWhen');
+  await expect(f.adapter.call('ask', { ...ask, runContract: { ...runContract, acceptance: { by: 'other', required: true } } })).rejects.toThrow('acceptance.by');
+  await expect(f.adapter.call('ask', { ...ask, workItem: { title: 'work', runContract } })).rejects.toThrow('invalid arguments');
+  await expect(f.adapter.call('ask', { ...ask, fyi: true })).rejects.toThrow('new ask');
+  await expect(f.adapter.call('ask', { ...ask, workload: 'nightly' })).rejects.toThrow('workload');
+  await f.adapter.call('ask', ask);
+  const deliveries = f.calls.filter(c => c.url.pathname === '/v1/deliver');
+  expect(deliveries).toHaveLength(1);
+  expect(deliveries[0]?.body).toMatchObject({
+    caller: { actorId: 'sender' }, runContract: { ...runContract, acceptance: { by: 'sender', required: true } },
+  });
 });
 
 test('HTTP ask preserves the caller traceparent without asserting origin authority', async () => {

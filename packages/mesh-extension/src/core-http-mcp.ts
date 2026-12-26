@@ -1,4 +1,4 @@
-import { TaskClosedError, validateTaskAsk, validateTaskReply, REPLY_POINTS_CAPABILITY, SCOUT_TASKS_CAPABILITY } from "@openscout/protocol";
+import { RUN_CONTRACT_SCHEMA, parseRunContractInput, TaskClosedError, validateTaskAsk, validateTaskReply, REPLY_POINTS_CAPABILITY, SCOUT_TASKS_CAPABILITY } from "@openscout/protocol";
 import { principalSchema } from "./identity.ts";
 import { labelBrief, labelFeed, matchingLabelWorks } from "./label-views.ts";
 import { createHash, randomUUID } from 'node:crypto';
@@ -617,6 +617,21 @@ export class CoreHttpAdapter {
       const node = await request('/v1/node');
       if (!node.capabilities?.includes(SCOUT_TASKS_CAPABILITY)) throw new Error(`runtime requires ${SCOUT_TASKS_CAPABILITY}`);
       if (a.image) throw new Error('image paths are host-local; submit inline evidence through a local Scout client');
+      if (a.runContract !== undefined) {
+        if (!node.capabilities?.includes(RUN_CONTRACT_SCHEMA)) {
+          throw new CoreToolUserError(`runtime requires ${RUN_CONTRACT_SCHEMA} for contracted asks`);
+        }
+        if (!isAsk || operator || a.continue || a.ref || a.on || a.channel) {
+          throw new CoreToolUserError('runContract requires a new ask to a local agent');
+        }
+        // The portable adapter cannot launch workload-scoped executions.
+        if (a.workload || a.executionMode === 'workload') throw new CoreToolUserError('Send a workload contract through a local Scout client');
+        try {
+          a.runContract = parseRunContractInput(a.runContract, { ask: true, requesterId: senderId });
+        } catch (error) {
+          throw new CoreToolUserError((error as Error).message);
+        }
+      }
       a.requestId ??= `ask-${randomUUID()}`;
       if (a.on && !a.continue && (!a.projectPath || a.to || a.targetSessionId || a.profile)) throw new Error('on requires projectPath and cannot combine with an exact target or profile');
       if (a.continue && (a.on || a.projectPath)) task.successor = { host: a.on, projectPath: a.projectPath };
@@ -646,7 +661,7 @@ export class CoreHttpAdapter {
       let result: any;
       try {
         result = await request('/v1/deliver', { caller: { actorId: senderId, currentDirectory, metadata: { source: 'scout-mesh-http' } }, target, body, intent, task,
-          ...pick(a,['requestId','completion','relation','targetSessionId','replyToSessionId','traceparent','labels','channel']),
+          ...pick(a,['requestId','runContract','completion','relation','targetSessionId','replyToSessionId','traceparent','labels','channel']),
           ...(isAsk && !a.ref && !operator ? { execution: { ...execution, session: a.targetSessionId ? 'existing' : 'new' } } : {}), ...(operator ? {} : { ensureAwake: isAsk || a.wake === true }), ...(a.shouldSpeak ? { speechText: body } : {}),
           ...(a.workItem ? { collaborationRecordId: workRecordId, workItem: { id: workRecordId, ...a.workItem } } : {}),
           messageMetadata: isAsk ? metadata : { source: 'scout-mesh-http' }, ...(isAsk ? { invocationMetadata: metadata } : {}),

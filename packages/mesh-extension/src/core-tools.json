@@ -855,7 +855,7 @@
           "additionalProperties": false
         },
         "requestId": {
-          "description": "Idempotency key; reuse on retries.",
+          "description": "Caller-supplied idempotency key; pass one so retries or wait can recover accepted asks after a transport disconnect.",
           "type": "string",
           "minLength": 1,
           "maxLength": 256
@@ -942,6 +942,14 @@
             "type": "string"
           }
         },
+        "runContract": {
+          "description": "scout.run-contract/v1: doneWhen, writer, mode, budgets. Omit acceptance to bind requester; omit writer.ownerId on asks to bind target. Plans require one root writer.",
+          "type": "object",
+          "propertyNames": {
+            "type": "string"
+          },
+          "additionalProperties": {}
+        },
         "workItem": {
           "type": "object",
           "properties": {
@@ -986,6 +994,9 @@
                 "type": "string"
               },
               "additionalProperties": {}
+            },
+            "runContract": {
+              "not": {}
             }
           },
           "required": [
