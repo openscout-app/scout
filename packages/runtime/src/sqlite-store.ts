@@ -4622,6 +4622,48 @@ export class SQLiteControlPlaneStore {
     }));
   }
 
+  deleteLegacyMessageReaction(input: {
+    messageId: string;
+    actorId: string;
+    emoji: string;
+  }): number {
+    const result = this.db.query(
+      `DELETE FROM message_reactions
+       WHERE message_id = ?1 AND actor_id = ?2 AND emoji = ?3`,
+    ).run(input.messageId, input.actorId, input.emoji) as { changes: number | bigint };
+    return Number(result.changes);
+  }
+
+  listThreadCollaboration(conversation: ConversationDefinition): ThreadSnapshot["collaboration"] {
+    return this.listConversationThreadCollaboration(conversation);
+  }
+
+  readCollaborationRecordsByIds(ids: readonly string[]): Map<string, CollaborationRecord> {
+    const out = new Map<string, CollaborationRecord>();
+    if (ids.length === 0) return out;
+    const placeholders = ids.map((_, idx) => `?${idx + 1}`).join(", ");
+    const rows = queryAll<CollaborationRecordRow, string[]>(
+      this.readDb,
+      `SELECT * FROM collaboration_records WHERE id IN (${placeholders})`,
+      ...ids,
+    );
+    for (const row of rows) out.set(row.id, buildCollaborationRecord(row));
+    return out;
+  }
+
+  readCollaborationEventsByIds(ids: readonly string[]): Map<string, CollaborationEvent> {
+    const out = new Map<string, CollaborationEvent>();
+    if (ids.length === 0) return out;
+    const placeholders = ids.map((_, idx) => `?${idx + 1}`).join(", ");
+    const rows = queryAll<CollaborationEventRow, string[]>(
+      this.readDb,
+      `SELECT * FROM collaboration_events WHERE id IN (${placeholders})`,
+      ...ids,
+    );
+    for (const row of rows) out.set(row.id, collaborationEventFromRow(row));
+    return out;
+  }
+
   upsertReadCursor(cursor: ConversationReadCursor): void {
     this.db.query(
       `INSERT INTO conversation_read_cursors (

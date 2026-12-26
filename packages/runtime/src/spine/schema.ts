@@ -151,6 +151,8 @@ CREATE TABLE IF NOT EXISTS conversation (
 );
 CREATE INDEX IF NOT EXISTS idx_conversation_recent ON conversation(last_seq DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_conversation_kind_recent ON conversation(kind, last_seq DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_conversation_parent ON conversation(json_extract(data_json, '$.parentConversationId'))
+  WHERE json_extract(data_json, '$.parentConversationId') IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS member (
   conversation_id TEXT NOT NULL,
@@ -451,6 +453,31 @@ CREATE INDEX IF NOT EXISTS idx_peer_mirror_coll ON peer_mirror(coll,created_at D
 CREATE INDEX IF NOT EXISTS idx_peer_mirror_thread ON peer_mirror(conversation_id,created_at DESC,origin_node_id,id,coll) WHERE conversation_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_peer_mirror_origin_gen ON peer_mirror(origin_node_id, sync_gen);
 CREATE INDEX IF NOT EXISTS idx_peer_mirror_conversation ON peer_mirror(conversation_id, coll, created_at, origin_node_id, id) WHERE conversation_id IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS thread_event (
+  id TEXT PRIMARY KEY,
+  conversation_id TEXT NOT NULL,
+  authority_node_id TEXT NOT NULL,
+  seq INTEGER NOT NULL,
+  kind TEXT NOT NULL,
+  actor_id TEXT,
+  ts INTEGER NOT NULL,
+  payload_json TEXT NOT NULL,
+  notification_json TEXT,
+  UNIQUE (conversation_id, seq)
+);
+CREATE INDEX IF NOT EXISTS idx_thread_event_conv_seq ON thread_event(conversation_id, seq DESC);
+CREATE INDEX IF NOT EXISTS idx_thread_event_retention ON thread_event(ts, conversation_id, seq, id);
+
+CREATE TABLE IF NOT EXISTS message_reaction (
+  message_id TEXT NOT NULL,
+  actor_id TEXT NOT NULL,
+  emoji TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY (message_id, actor_id, emoji)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_message_reaction_message ON message_reaction(message_id);
+CREATE INDEX IF NOT EXISTS idx_message_reaction_actor ON message_reaction(actor_id);
 `;
 
 /** The first non-empty string of the work links `invocationWorkId()` reads, in the same order. */

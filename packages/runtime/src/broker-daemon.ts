@@ -2663,17 +2663,33 @@ const storageMaintenance = new BrokerStorageMaintenance({
     if (shuttingDown) return;
     await attachmentBlobStore?.collect(signal);
     await slice();
-    if (retentionDays > 0 && sharedControlPlaneStore) {
+    if (retentionDays > 0) {
+      const now = Date.now();
+      const threadEventsCutoff = retentionCutoff(now, retentionDays);
+      let spineThreadEventsPruned = 0;
       try {
-        const now = Date.now();
-        const store = sharedControlPlaneStore.get();
-        // 5,000 rows a pass, deleted 500 at a time with a slice between, so a
-        // big aux table never holds the write lock for one long DELETE.
-        const threadEventsCutoff = retentionCutoff(now, retentionDays);
-        const threadEventsPruned = await runStorageSlices({
+        spineThreadEventsPruned = await runStorageSlices({
           total: 5_000, chunk: 500, slice,
-          step: (limit) => store.pruneThreadEvents({ cutoff: threadEventsCutoff, maxRows: limit }),
+          step: (limit) => durableStore.pruneThreadEvents({ cutoff: threadEventsCutoff, maxRows: limit }),
         });
+      } catch (error) {
+        console.warn("[openscout-runtime] spine thread_event pruning failed:", error);
+      }
+      await slice();
+      if (!sharedControlPlaneStore) {
+        if (spineThreadEventsPruned > 0) {
+          console.log(`[openscout-runtime] pruned spine thread_event: ${spineThreadEventsPruned} rows`);
+        }
+        storageRetention.record("thread_events", { examined: spineThreadEventsPruned, deleted: spineThreadEventsPruned });
+      } else {
+        try {
+          const store = sharedControlPlaneStore.get();
+          // 5,000 rows a pass, deleted 500 at a time with a slice between, so a
+          // big aux table never holds the write lock for one long DELETE.
+          const threadEventsPruned = spineThreadEventsPruned + await runStorageSlices({
+            total: 5_000, chunk: 500, slice,
+            step: (limit) => store.pruneThreadEvents({ cutoff: threadEventsCutoff, maxRows: limit }),
+          });
         await slice();
         const activityItemsCutoff = retentionCutoff(now, Math.max(retentionDays, 14));
         const activityItemsPruned = await runStorageSlices({
@@ -2747,9 +2763,10 @@ const storageMaintenance = new BrokerStorageMaintenance({
           storageRetention.record(`${target}.payload`, run);
           if (run.deleted > 0) console.log(`[openscout-runtime] compacted ${run.deleted} duplicated ${target} payloads`);
         }
-      } catch (error) {
-        if (!signal.aborted) {
-          console.warn("[openscout-runtime] aux table pruning skipped:", error);
+        } catch (error) {
+          if (!signal.aborted) {
+            console.warn("[openscout-runtime] aux table pruning skipped:", error);
+          }
         }
       }
     }
@@ -5674,22 +5691,9 @@ const brokerService = createBrokerCoreService({
   readRuntimeCatalog: readBrokerRuntimeCatalogSnapshot,
   executeCommand: handleCommand,
   postConversationMessage,
-  upsertMessageReaction: async (input) => {
-    if (!sharedControlPlaneStore) {
-      throw Object.assign(new Error("broker sqlite disabled"), { status: 503, reason: "sqlite_disabled" });
-    }
-    return sharedControlPlaneStore.get().upsertMessageReaction(input);
-  },
-  removeMessageReaction: async (input) => {
-    if (!sharedControlPlaneStore) {
-      throw Object.assign(new Error("broker sqlite disabled"), { status: 503, reason: "sqlite_disabled" });
-    }
-    return sharedControlPlaneStore.get().removeMessageReaction(input);
-  },
-  listMessageReactions: async (channelId) => {
-    if (!sharedControlPlaneStore) return [];
-    return sharedControlPlaneStore.get().listMessageReactions(channelId);
-  },
+  upsertMessageReaction: async (input) => durableStore.upsertMessageReaction(input),
+  removeMessageReaction: async (input) => durableStore.removeMessageReaction(input),
+  listMessageReactions: async (channelId) => durableStore.listMessageReactions(channelId),
   deliver: (payload, options) => deliveryAcceptanceService.accept(payload, options),
   invokeAgent: handleInvocationRequest,
 });
