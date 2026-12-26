@@ -2,9 +2,9 @@
 import "./instance-bootstrap.js";
 import { deriveOpenScoutInstanceLayout } from "./instance.js";
 import { localBrokerFetch } from "./broker-transport.js";
-import { openControlPlaneSqliteDatabase } from "./sqlite-adapter.js";
+import { acquireOwnershipLock } from "./supervision-handoff/store.js";
 import { join } from "node:path";
-import { mkdir, chmod, writeFile, unlink } from "node:fs/promises";
+import { mkdir, open, writeFile, unlink } from "node:fs/promises";
 import { createRoomListeningService, createRoomListeningHttpServer } from "./room-listening-service.js";
 import { OPENSCOUT_PORTS, resolveBrokerControlUrl } from "./local-config.js";
 import { resolveOpenScoutSupportPaths } from "./support-paths.js";
@@ -16,13 +16,10 @@ if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error("Invali
 const home = join(controlHome, "chat-listening");
 await mkdir(home, { recursive: true, mode: 0o700 });
 const lockPath = join(home, "owner.pid");
-// A separate, service-private SQLite lock (NOT the broker database). OS locks
-// release on crash; no stale-PID unlink race or process adoption. Never remove
-// this file: an unlinked inode would allow two owners of the JSON store.
-const ownerLockPath = join(home, "owner-lock.sqlite");
-const ownerLock = openControlPlaneSqliteDatabase(ownerLockPath, { create: true });
-await chmod(ownerLockPath, 0o600);
-ownerLock.exec("PRAGMA busy_timeout=0; BEGIN EXCLUSIVE;");
+// Never unlink the locked inode. Crash release is kernel-owned; owner.pid
+// is diagnostic only and can be stale after SIGKILL.
+const ownerLock = await open(join(home, "owner.lock"), "a", 0o600);
+acquireOwnershipLock(ownerLock.fd);
 await writeFile(lockPath, String(process.pid), { mode: 0o600 });
 const service = createRoomListeningService({
   controlHome,
@@ -37,14 +34,19 @@ async function shutdown(code: number) {
   server.close();
   await service.stop();
   await unlink(lockPath).catch(() => undefined);
-  ownerLock.close?.();
+  await ownerLock.close();
   process.exit(code);
 }
 for (const signal of ["SIGINT", "SIGTERM"] as const) process.on(signal, () => { void shutdown(0); });
 server.on("error", () => { void shutdown(1); });
 server.listen(port, "127.0.0.1", async () => {
-  try { await service.load(); service.start(); ready = true; console.log(`[scout-listening] loopback ${port}`); }
-  catch { await shutdown(1); }
+  try {
+    await service.load();
+    service.start();
+    ready = true;
+    process.send?.("room-listening-ready");
+    console.log(`[scout-listening] loopback ${port}`);
+  } catch { await shutdown(1); }
 });
 const parent = Number(process.env.OPENSCOUT_PARENT_PID ?? 0);
 if (Number.isSafeInteger(parent) && parent > 0) setInterval(() => {

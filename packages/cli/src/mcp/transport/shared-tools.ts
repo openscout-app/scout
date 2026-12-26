@@ -18,7 +18,7 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { setBrokerRequestEnvResolver, setUnsignedOperatorClaimPolicy } from "@openscout/runtime/client";
 import { directoryAgentSenderId, isOperatorSenderId } from "../../lib/core/broker/sender.ts";
 import { resolveLocalMcpProfile } from "../local-tool-profile.ts";
-import { createScoutMcpServer, type ScoutMcpSessionScope } from "../scout-mcp.ts";
+import { createServerCore, type ScoutMcpSessionScope } from "../server-core.ts";
 
 export type ScoutSessionContext = {
   env: NodeJS.ProcessEnv;
@@ -111,7 +111,7 @@ export function createSharedScoutTools(baseEnv: NodeJS.ProcessEnv = process.env,
     },
   });
 
-  const template: McpServer = createScoutMcpServer({
+  const template: McpServer = createServerCore({
     get defaultCurrentDirectory() {
       return current()?.currentDirectory ?? baseEnv.HOME ?? "/";
     },

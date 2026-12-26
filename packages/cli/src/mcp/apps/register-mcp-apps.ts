@@ -1,3 +1,4 @@
+import { cachedWithTtl, type TtlCacheEntry } from "../ttl-cache.ts";
 import { readWorkPage } from "../work-read.ts";
 import { channelReadFailure } from "../schemas.ts";
 import {
@@ -57,6 +58,15 @@ const readObservedSessionRadar = lazyCall(runtimeRead, "readObservedSessionRadar
 /** One registry per process: a host may reconnect while its cards stay on screen. */
 const ledgerCards = new LedgerCards();
 
+/** Prompts and target nodes are fixed per invocation, not per connection. */
+export function createInvocationContextReader(load: McpServerContext["deps"]["getInvocationContext"]) {
+  const cache = new Map<string, TtlCacheEntry<{ prompt: string | null; targetNodeId: string | null }>>();
+  const empty = { prompt: null, targetNodeId: null };
+  return (brokerUrl: string, invocationId: string) =>
+    cachedWithTtl(cache, invocationId, Infinity, async () => await load?.(brokerUrl, invocationId) ?? empty, false, 200)
+      .catch(() => empty);
+}
+
 export function registerScoutMcpAppSurfaces(
   ctx: McpServerContext,
   surfaces: {
@@ -72,23 +82,8 @@ export function registerScoutMcpAppSurfaces(
       ? [`http://127.0.0.1:${configuredWebPort}`, `http://localhost:${configuredWebPort}`]
       : []),
   ];
-  // Card context for the inline tracker: the prompt sent and whether the worker is
-  // on this node. Both are fixed for an invocation, so read them once per invocation.
-  const appInvocationContext = new Map<string, Promise<{ prompt: string | null; targetNodeId: string | null }>>();
+  const readAppInvocationContext = createInvocationContextReader(ctx.deps.getInvocationContext);
   let appLocalNode: Promise<{ id: string | null; name: string | null; hostName: string | null }> | null = null;
-  const readAppInvocationContext = (brokerUrl: string, invocationId: string) => {
-    let pending = appInvocationContext.get(invocationId);
-    if (!pending) {
-      pending = (ctx.deps.getInvocationContext?.(brokerUrl, invocationId) ?? Promise.resolve(null))
-        .then((context) => context ?? { prompt: null, targetNodeId: null })
-        .catch(() => {
-          appInvocationContext.delete(invocationId);
-          return { prompt: null, targetNodeId: null };
-        });
-      appInvocationContext.set(invocationId, pending);
-    }
-    return pending;
-  };
   const readAppLocalNode = (brokerUrl: string) => {
     appLocalNode ??= (ctx.deps.getLocalNode?.(brokerUrl) ?? Promise.resolve(null))
       .then((node) => node ?? { id: null, name: null, hostName: null })

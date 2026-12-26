@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { closeSync, constants, existsSync, fstatSync, mkdirSync, openSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 
@@ -297,4 +297,50 @@ export function ensureOpenScoutCleanSlateSync(): void {
   // already opened by the supervisor before the broker's first startup.
   mkdirSync(paths.supportDirectory, { recursive: true });
   writeFileSync(paths.cutoverMarkerPath, `${Date.now()}\n`, "utf8");
+}
+
+/** Read a key file. Never prints it. The local admin key is explicit opt-in only and never created at broker startup. */
+export function readLocalAdminKey(path: string | undefined): string | undefined {
+  if (!path) return undefined;
+  const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const stat = fstatSync(fd);
+    if (!stat.isFile() || stat.size > 256 || (stat.mode & 0o077) !== 0 || (process.getuid && stat.uid !== process.getuid()))
+      throw new Error("local administration key requires an owner-only regular file");
+    const value = readFileSync(fd, "utf8").trim();
+    if (!/^[a-f0-9]{64}$/.test(value)) throw new Error("local administration key must be 32 random bytes in lowercase hex");
+    return value;
+  } finally { closeSync(fd); }
+}
+
+/**
+ * Operator attribution key that the runtime creates on start when it is
+ * missing (and `scout setup` creates too). The runtime verifies
+ * operator-only requests with it; only the operator's own surfaces (scout-web,
+ * pairing) receive its path, and they read it into memory at startup and drop
+ * the variable, so agents they spawn never inherit it.
+ */
+export const OPERATOR_ATTRIBUTION_KEY_FILE_NAME = "operator-attribution.key";
+
+/**
+ * How the runtime hands the key path to scout-web and pairing. Deliberately not
+ * OPENSCOUT_ATTRIBUTION_KEY_FILE: the broker client signs with that variable
+ * whenever it is set, so a surface that never adopts the key would pass it to
+ * every agent it spawns. Only adoptBrokerAttributionKey reads this one.
+ */
+export const OPERATOR_ATTRIBUTION_HANDOFF_ENV = "OPENSCOUT_OPERATOR_ATTRIBUTION_HANDOFF_FILE";
+
+export function defaultOperatorAttributionKeyFile(supportDirectory: string): string {
+  return join(supportDirectory, "runtime", OPERATOR_ATTRIBUTION_KEY_FILE_NAME);
+}
+
+/** Explicit OPENSCOUT_ATTRIBUTION_KEY_FILE first, then the default key when it exists. Creates nothing itself. */
+export function resolveOperatorAttributionKeyFile(
+  env: Record<string, string | undefined>,
+  supportDirectory: string,
+): { file: string; explicit: boolean } | undefined {
+  const explicit = env.OPENSCOUT_ATTRIBUTION_KEY_FILE?.trim();
+  if (explicit) return { file: explicit, explicit: true };
+  const fallback = defaultOperatorAttributionKeyFile(supportDirectory);
+  return existsSync(fallback) ? { file: fallback, explicit: false } : undefined;
 }

@@ -34,7 +34,7 @@ import { codexThreadIdFromMeta, codexTurnIdFromMeta, findCodexRollout, readCodex
 import { findLoopbackPeerPid, isProcessAlive, resolvePeerIdentity, type PeerIdentity } from "./peer-process.ts";
 import { scheduleDeferredModules } from "../lazy.ts";
 import { resolveLocalMcpProfile, type LocalMcpProfile } from "../local-tool-profile.ts";
-import { localEventReader } from "../scout-mcp.ts";
+import { localEventReader } from "../server-core.ts";
 import { MCP_EVENTS_PROTOCOL } from "@openscout/protocol";
 import { runtimeMismatch } from "./runtime-match.ts";
 import { createSharedScoutTools, type ScoutSessionContext, type SharedToolRequest } from "./shared-tools.ts";
@@ -105,18 +105,25 @@ export type SharedMcpServerHandle = {
   stop: () => Promise<void>;
 };
 
-function createLagSampler(intervalMs = 50, keep = 1200) {
+export function createLagSampler(intervalMs = 50, keep = 1200) {
   const samples: number[] = [];
-  let expected = performance.now() + intervalMs;
-  const timer = setInterval(() => {
-    const now = performance.now();
-    samples.push(Math.max(0, now - expected));
-    if (samples.length > keep) samples.shift();
-    expected = now + intervalMs;
-  }, intervalMs);
-  timer.unref?.();
+  let timer: ReturnType<typeof setInterval> | undefined;
   return {
-    stop: () => clearInterval(timer),
+    start() {
+      if (timer) return;
+      let expected = performance.now() + intervalMs;
+      timer = setInterval(() => {
+        const now = performance.now();
+        samples.push(Math.max(0, now - expected));
+        if (samples.length > keep) samples.shift();
+        expected = now + intervalMs;
+      }, intervalMs);
+      timer.unref?.();
+    },
+    stop() {
+      clearInterval(timer);
+      timer = undefined;
+    },
     summary: () => {
       const sorted = [...samples].sort((a, b) => a - b);
       const at = (q: number) => sorted.length ? sorted[Math.min(sorted.length - 1, Math.floor(q * sorted.length))]! : 0;
@@ -261,6 +268,7 @@ export function startSharedScoutMcpServer(options: SharedMcpServerOptions = {}):
 
   const close = async (connection: Connection, reason: string) => {
     if (!connections.delete(connection.id)) return;
+    if (!connections.size) lag.stop();
     log(`closed ${connection.identity.harness} ${connection.thread?.id ?? connection.identity.sessionId ?? "?"}: ${reason}; ${connections.size} open`);
     connection.lifetime.abort();
     await connection.server.close().catch(() => {});
@@ -384,6 +392,7 @@ export function startSharedScoutMcpServer(options: SharedMcpServerOptions = {}):
           openedAt: now, lastRequestAt: now, requests: 1, inFlight: 0,
         };
         connections.set(id, connection);
+        lag.start();
         clientPids.add(identity.pid);
         registerClient(identity.pid);
         log(`opened ${identity.harness} ${identity.sessionId ?? "?"} (pid ${identity.harnessPid}, ${identity.cwd ?? "?"}); ${connections.size} open`);
@@ -505,7 +514,9 @@ export function startSharedScoutMcpServer(options: SharedMcpServerOptions = {}):
   catch (error) { lag.stop(); httpServer.stop(true); throw error; }
   const reaper = setInterval(reap, options.reapIntervalMs ?? 15_000);
   reaper.unref?.();
-  scheduleDeferredModules();
+  // Base replaces supervised servers on upgrade. Standalone installs that
+  // replace files under a running server can still opt into pinning all tools.
+  if (baseEnv.OPENSCOUT_MCP_PRELOAD === "1") scheduleDeferredModules();
 
   let stopping = false;
   return {
