@@ -340,7 +340,11 @@ describe("request_receipt retention", () => {
     const kernel = createKernel();
     const writer = kernel.writer;
     writer.db.exec("PRAGMA busy_timeout = 1");
-    writer.commit(conversationPut("conv_pinned", "x".repeat(32_000)));
+    // Current patch receipts omit the title. Seed a legacy whole-record
+    // receipt so pruning reliably frees pages regardless of schema size.
+    const first = writer.commit(conversationPut("conv_pinned", "x".repeat(32_000)));
+    writer.db.query("UPDATE request_receipt SET result_json = ?1 WHERE request_id = 'idem_conv_pinned'")
+      .run(JSON.stringify(first.record));
     const reader = openRuntimeSqliteDatabase(writer.dbPath, { readonly: true });
     try {
       reader.exec("BEGIN");

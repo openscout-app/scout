@@ -88,6 +88,10 @@ export const APPROVED_RUNTIME_LEAF_IMPORTS = new Set([
   "@openscout/runtime/mesh-peer-client",
   "@openscout/runtime/mesh/pinned-https-client",
   "@openscout/runtime/mesh/local-auth",
+  // Host inventory reaches the mesh, config and probe code; its identity and process leaves reach nothing.
+  "@openscout/runtime/host-inventory",
+  "@openscout/runtime/host-inventory/app-identity",
+  "@openscout/runtime/host-inventory/process-table",
 ]);
 
 const BROKER_SERVICE_TARGETS = new Set([

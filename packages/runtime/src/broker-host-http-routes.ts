@@ -43,6 +43,19 @@ export async function handleHostAgentRoute(ctx: BrokerRouteContext): Promise<boo
     const result = await readHerdrWorkspaces({ ...deps.herdrWorkspaces, nodeId }, url);
     json(response, result.status, result.body); return true;
   }
+  if (method === "GET" && url.pathname === "/v1/host/inventory") {
+    // Names this machine's paths and processes: same boundary as the herdr probe above.
+    const context = request.transportContext;
+    if (!context || (!["unix-socket", "loopback"].includes(context.transport) || context.guest || context.scoped)
+      || request.headers.origin || request.headers["x-openscout-forwarded-node-id"]) {
+      json(response, 403, { error: "local_only" }); return true;
+    }
+    const headers = { "cache-control": "no-store" };
+    if (!deps.hostInventory) { jsonWithHeaders(response, 503, { error: "host_inventory_unavailable" }, headers); return true; }
+    try { jsonWithHeaders(response, 200, await deps.hostInventory(), headers); }
+    catch { jsonWithHeaders(response, 503, { error: "host_inventory_unavailable" }, headers); }
+    return true;
+  }
   if (method === "GET" && url.pathname === "/v1/host-agent/terminals") {
     // The host agent acts on this machine's desktop: same boundary as the
     // herdr probe above, whatever mode the mesh gate runs in.

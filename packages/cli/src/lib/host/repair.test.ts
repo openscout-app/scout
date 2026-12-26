@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { readManagedInstallsAt, managedAppInstall, upsertManagedInstall } from "@openscout/runtime/managed-installs";
@@ -50,6 +50,7 @@ function fixture() {
     runtimeHealth: async () => { throw new Error("offline"); },
     // Without this the fixture reads the extension installed on the real host.
     meshBridge: undefined,
+    browserCompanion: undefined,
     cli: () => ({ version: "1", checkout: true, executable: "/bin/scout", realPath: null, commit: null }),
   };
   const run: RepairActions = {
@@ -58,7 +59,7 @@ function fixture() {
     bootout: (label) => { calls.push("bootout " + label); return { ok: true, detail: "" }; },
     kickstart: (label, _uid, options) => { calls.push(`kickstart ${options?.restart ? "-k " : ""}${label}`); return { ok: true, detail: "" }; },
   };
-  const plan = async () => planHostRepair(await inspectHostInventory(deps));
+  const plan = async (options?: Parameters<typeof planHostRepair>[1]) => planHostRepair(await inspectHostInventory(deps), options);
   return { deps, bundle, plist, running, calls, run, plan, ids };
 }
 
@@ -69,9 +70,7 @@ test("preview does not mutate; quit only identified processes and Trash only ret
   const swapped = bundle("OpenScout.app", "app.openscout.scout");
   running.set(11, menu + "/Contents/MacOS/ScoutMenu");
   running.set(12, swift + "/Contents/MacOS/Scout");
-  running.set(13, home + "/dist/ScoutMenu.app/Contents/MacOS/ScoutMenu");
   const preview = await plan();
-  expect(preview.holds.some((s) => s.pid === 13)).toBe(true);
   expect(calls).toEqual([]);
   expect(existsSync(menu)).toBe(true);
   ids.set(swapped, "foreign");
@@ -81,6 +80,60 @@ test("preview does not mutate; quit only identified processes and Trash only ret
   expect(existsSync(swapped)).toBe(true);
   expect(existsSync(menu) || existsSync(swift)).toBe(false);
   expect(readdirSync(join(home, ".Trash"))).toHaveLength(2);
+});
+
+test("a checkout's ScoutMenu is stopped only with --yes, and its bundle is never moved", async () => {
+  const { deps, bundle, running, calls, run, plan, ids } = fixture();
+  const checkoutMenu = (name: string, id: string) => {
+    const path = bundle(`../work/dist/${name}/ScoutMenu.app`, id);
+    return { path, executable: path + "/Contents/MacOS/ScoutMenu" };
+  };
+  const menu = checkoutMenu("a", "app.openscout.scout.menu");
+  const foreign = checkoutMenu("b", "com.example.menu");
+  running.set(21, menu.executable);
+  running.set(22, foreign.executable);
+  running.set(23, home + "/work/dist/gone/ScoutMenu.app/Contents/MacOS/ScoutMenu");
+
+  const held = await plan();
+  expect(held.steps).toEqual([]);
+  expect(held.holds.find((step) => step.pid === 21)?.reason).toContain("--yes");
+
+  const confirmed = await plan({ yes: true });
+  // Only the verified bundle id qualifies; a copy that is gone or is not ours stays held.
+  expect(confirmed.steps.map((step) => [step.kind, step.pid])).toEqual([["quit-process", 21]]);
+  expect(confirmed.holds.map((step) => step.pid)).toEqual([22, 23]);
+
+  // The PID now runs something else.
+  running.set(21, "/bin/sleep 60");
+  expect((await executeHostRepair(confirmed, deps, run))[0]?.error).toContain("Process identity changed");
+  // The bundle at that path was replaced.
+  running.set(21, menu.executable);
+  ids.set(menu.path, "com.example.menu");
+  expect((await executeHostRepair(confirmed, deps, run))[0]?.error).toContain("Retired menu identity changed");
+  expect(calls).toEqual([]);
+
+  ids.set(menu.path, "app.openscout.scout.menu");
+  expect((await executeHostRepair(confirmed, deps, run))[0]?.status).toBe("applied");
+  expect(calls).toEqual(["quit 21"]);
+  expect(existsSync(menu.path)).toBe(true);
+});
+
+test("nothing under a checkout's build output is ever moved to Trash", async () => {
+  const { deps, bundle, run, plan, ids } = fixture();
+  const menu = bundle("../work/dist/ScoutMenu.app", "app.openscout.scout.menu");
+  const host = await inspectHostInventory(deps);
+  host.actions.push({ kind: "remove-bundle", facet: "retired", target: menu, path: menu });
+  expect(planHostRepair(host, { yes: true, force: true }).steps).toEqual([]);
+
+  // An installed path that leads into build output is refused when the step runs.
+  const linked = join(home, "Applications", "ScoutMenu.app");
+  mkdirSync(dirname(linked), { recursive: true });
+  symlinkSync(menu, linked);
+  ids.set(linked, "app.openscout.scout.menu");
+  const forced = { ...(await plan()), steps: [{ kind: "remove-bundle" as const, facet: "retired" as const, target: linked, path: linked,
+    reason: "", bundleId: "app.openscout.scout.menu" }] };
+  expect((await executeHostRepair(forced, deps, run))[0]?.status).toBe("failed");
+  expect(existsSync(menu)).toBe(true);
 });
 
 test("kickstart only the stale job, verify retired Labels again and hold runtime drift", async () => {
@@ -123,7 +176,7 @@ test("checkout support drift requires both confirmation and force, and changes o
   mkdirSync(join(home, ".git"));
   let supportDirectory = "/old";
   const read = deps.readServiceDefinition;
-  deps.readServiceDefinition = (path) => ({ ...read(path)!, environment: { OPENSCOUT_SUPPORT_DIRECTORY: supportDirectory } });
+  deps.readServiceDefinition = async (path) => ({ ...(await read(path))!, environment: { OPENSCOUT_SUPPORT_DIRECTORY: supportDirectory } });
   run.replaceSupport = async (_path, value) => { supportDirectory = value; };
   const host = await inspectHostInventory(deps);
   expect(host.facets.runtime.source).toBe("checkout");

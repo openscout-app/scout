@@ -184,6 +184,19 @@ describe.each(["aux", "spine"] as const)("coordination reads with work in %s", (
     return stores.get(n)!;
   };
 
+  if (phase === "spine") test("registry totals and point faults stay flat as history grows", () => {
+    compare("registry", n => {
+      const store = new SpineBrokerStore({ kernel: at(n).kernel, aux: null });
+      const sample = sampled(() => {
+        expect(store.getRegistryCounts().conversations).toBe(n);
+        expect(store.getAgent("worker")?.id).toBe("worker");
+        expect(store.getConversation("c1")?.id).toBe("c1");
+      });
+      expect(planRefusals(sample, allowed)).toEqual([]);
+      return sample;
+    }, { statements: 7 });
+  }, 120_000);
+
   if (phase === "spine") test("session history seeks only the requested origin", () => {
     compare("session history", n => {
       const store = new SpineBrokerStore({ kernel: at(n).kernel, aux: null });

@@ -112,7 +112,7 @@ only a client pointer; the checkout default applies only when unset.**
    - Never reads `OPENSCOUT_CLIENT_INSTANCE`.
 3. **Supervisors pin:** scoutd (base spawn and the launchd plist always carry
    `OPENSCOUT_INSTANCE`, prod by default), `nativeServiceEnvironment`, every
-   systemd unit that runs checkout code, the separate macOS app and menu helper
+   systemd unit that runs checkout code, the separate macOS app
    (`OpenScoutToolchain.defaultEnvironment`), and base/broker/web/CLI children
    (inherited from the pinned env). The installed-shim prod unit is the only
    unpinned case; installed packages never take a checkout default.

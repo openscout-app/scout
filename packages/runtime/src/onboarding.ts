@@ -29,6 +29,8 @@ import {
   type HarnessCatalogSnapshot,
   type HarnessReadinessState,
 } from "./harness-catalog.js";
+import { readLegacyAppsSettings } from "./host-inventory/legacy-apps-settings.js";
+import { resolveOpenScoutSupportPaths } from "./support-paths.js";
 import {
   DEFAULT_OPERATOR_NAME,
   findOnboardingProjectRoot,
@@ -435,8 +437,9 @@ export async function loadOpenScoutOnboardingState(options: OnboardingObservatio
 
 async function recordSetupOnce(currentDirectory: string | undefined, now: number): Promise<void> {
   const { onboarding } = await readOpenScoutSettings({ currentDirectory });
-  if (onboarding.initRanAt == null) {
-    await writeOpenScoutSettings({ onboarding: { initRanAt: now } }, { currentDirectory });
+  // A write drops the retired `apps` section, which host inventory sends people here to clear.
+  if (onboarding.initRanAt == null || readLegacyAppsSettings(resolveOpenScoutSupportPaths().settingsPath)) {
+    await writeOpenScoutSettings({ onboarding: { initRanAt: onboarding.initRanAt ?? now } }, { currentDirectory });
   }
 }
 

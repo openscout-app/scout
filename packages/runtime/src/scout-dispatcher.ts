@@ -1,3 +1,4 @@
+import { actorDirectory, agentDirectory, registryValues } from "./registry.js";
 import { homedir } from "node:os";
 import { basename, resolve } from "node:path";
 
@@ -198,13 +199,13 @@ export function buildAgentLabelCandidates(
   helpers: Pick<DispatcherHelpers, "isStale">,
   options: { includeStale?: boolean } = {},
 ): BrokerAgentCandidate[] {
-  return agentCandidateIndex(routingRegistryView(snapshot)).all
+  snapshot = routingRegistryView(snapshot);
+  return Array.from(registryValues(snapshot.agents), agent => buildAgentLabelCandidate(snapshot, agent))
     .filter((candidate) => options.includeStale || !helpers.isStale(candidate.agent));
 }
 
 type AgentCandidateIndex = {
-  all: BrokerAgentCandidate[];
-  byName: Map<string, BrokerAgentCandidate[]>;
+  byName: Map<string, string[]>;
 };
 const agentCandidateIndexes = new WeakMap<object, AgentCandidateIndex>();
 
@@ -212,23 +213,23 @@ function agentCandidateIndex(snapshot: RuntimeSnapshot): AgentCandidateIndex {
   const version = routingRegistryVersion(snapshot)!;
   const cached = agentCandidateIndexes.get(version);
   if (cached) return cached;
-  const all = Object.values(snapshot.agents).map((agent) => buildAgentLabelCandidate(snapshot, agent));
-  const byName = new Map<string, BrokerAgentCandidate[]>();
-  for (const candidate of all) {
+  const byName = new Map<string, string[]>();
+  for (const agent of Object.values(agentDirectory(snapshot.agents))) {
+    const candidate = agentNames(agent);
     // This is a superset index. The protocol diagnosis still owns alias
     // precedence, qualifiers, model aliases, and ambiguity rules.
     const names = new Set([
-      normalizeAgentSelectorSegment(candidate.definitionId || candidate.agentId),
+      normalizeAgentSelectorSegment(candidate.definitionId || agent.id),
       ...(candidate.aliases ?? []).map(normalizeAgentSelectorSegment),
     ]);
     if (names.has("openscout")) names.add("scout");
     for (const name of names) {
       const matches = byName.get(name) ?? [];
-      matches.push(candidate);
+      matches.push(agent.id);
       byName.set(name, matches);
     }
   }
-  const index = { all, byName };
+  const index = { byName };
   agentCandidateIndexes.set(version, index);
   return index;
 }
@@ -252,12 +253,13 @@ function normalizeProjectPath(value: string | undefined): string | undefined {
   return resolve(trimmed);
 }
 
-function buildAgentLabelCandidate(
-  snapshot: RuntimeSnapshot,
-  agent: AgentDefinition,
-): BrokerAgentCandidate {
+function candidatesNamed(snapshot: RuntimeSnapshot, name: string) {
+  const ids = agentCandidateIndex(snapshot).byName.get(name) ?? [];
+  return Array.from(registryValues(snapshot.agents, ids), agent => buildAgentLabelCandidate(snapshot, agent));
+}
+
+function agentNames(agent: Pick<AgentDefinition, "metadata" | "id" | "handle" | "selector" | "defaultSelector" | "definitionId">) {
   const metadata = agent.metadata ?? {};
-  const endpoint = homeEndpointForAgent(snapshot, agent.id);
   const aliases = [
     agent.handle,
     metadataStringValue(metadata, "handle"),
@@ -268,6 +270,16 @@ function buildAgentLabelCandidate(
   ].filter((value): value is string => Boolean(value));
   const definitionId = agent.definitionId ?? metadataStringValue(metadata, "definitionId") ?? agent.id;
 
+  return { aliases, definitionId };
+}
+
+function buildAgentLabelCandidate(
+  snapshot: RuntimeSnapshot,
+  agent: AgentDefinition,
+): BrokerAgentCandidate {
+  const metadata = agent.metadata ?? {};
+  const endpoint = homeEndpointForAgent(snapshot, agent.id);
+  const { aliases, definitionId } = agentNames(agent);
   return {
     agentId: agent.id,
     agent,
@@ -369,7 +381,7 @@ function unknownModelQualifiedResolution(
   };
 }
 
-type SessionHandleMatch = { actor: RuntimeSnapshot["actors"][string]; endpoint: AgentEndpoint };
+type SessionHandleMatch = { actorId: string; endpointId: string };
 type SessionHandleIndex = {
   byLabel: Map<string, SessionHandleMatch[]>;
   byHandle: Map<string, SessionHandleMatch[]>;
@@ -381,17 +393,17 @@ function sessionHandleIndex(snapshot: RuntimeSnapshot): SessionHandleIndex {
   const cached = sessionHandleIndexes.get(version);
   if (cached) return cached;
   const index: SessionHandleIndex = { byLabel: new Map(), byHandle: new Map() };
-  for (const actor of Object.values(snapshot.actors)) {
-    if (actor.kind !== "session") continue;
-    const endpoint = endpointsForAgent(snapshot, actor.id)
+  for (const identity of Object.values(actorDirectory(snapshot.actors))) {
+    if (identity.kind !== "session") continue;
+    const endpoint = endpointsForAgent(snapshot, identity.id)
       .filter((candidate) => !isStaleLocalEndpoint(snapshot, candidate))
       .sort((left, right) => localEndpointPreferenceRank(left) - localEndpointPreferenceRank(right))[0];
     if (!endpoint) continue;
-    const home = homeEndpointForAgent(snapshot, actor.id);
-    const handles = [actor.handle, metadataStringValue(actor.metadata, "handle"), metadataStringValue(home?.metadata, "handle")]
+    const home = homeEndpointForAgent(snapshot, identity.id);
+    const handles = [identity.handle, "metadataHandle" in identity ? identity.metadataHandle : metadataStringValue(identity.metadata, "handle"), metadataStringValue(home?.metadata, "handle")]
       .filter((value): value is string => Boolean(value));
-    const match = { actor, endpoint };
-    for (const [map, values] of [[index.byHandle, handles], [index.byLabel, [...handles, actor.id]]] as const) {
+    const match = { actorId: identity.id, endpointId: endpoint.id };
+    for (const [map, values] of [[index.byHandle, handles], [index.byLabel, [...handles, identity.id]]] as const) {
       for (const alias of new Set(values.map(normalizeAgentSelectorSegment))) {
         const matches = map.get(alias) ?? [];
         matches.push(match);
@@ -401,6 +413,12 @@ function sessionHandleIndex(snapshot: RuntimeSnapshot): SessionHandleIndex {
   }
   sessionHandleIndexes.set(version, index);
   return index;
+}
+
+function sessionMatchesFor(snapshot: RuntimeSnapshot, matches: SessionHandleMatch[] = []) {
+  const actors = new Map(Array.from(registryValues(snapshot.actors, matches.map(m => m.actorId)), a => [a.id, a]));
+  const endpoints = new Map(Array.from(registryValues(snapshot.endpoints, matches.map(m => m.endpointId)), e => [e.id, e]));
+  return matches.map(m => ({ actor: actors.get(m.actorId)!, endpoint: endpoints.get(m.endpointId)! }));
 }
 
 function resolveSessionHandleLabel(
@@ -426,7 +444,7 @@ function resolveSessionHandleLabel(
     return null;
   }
 
-  const matches = sessionHandleIndex(snapshot).byLabel.get(handle) ?? [];
+  const matches = sessionMatchesFor(snapshot, sessionHandleIndex(snapshot).byLabel.get(handle));
 
   if (matches.length === 0) {
     return null;
@@ -476,14 +494,14 @@ function resolveExistingHandle(
   // Existing-handle routing is deliberately narrower than agent-label routing.
   // Only explicit handles/selectors are eligible: definition IDs, agent IDs,
   // project heuristics, and local-node preferences must not influence a match.
-  const agentMatches = (agentCandidateIndex(snapshot).byName.get(normalized) ?? [])
+  const agentMatches = candidatesNamed(snapshot, normalized)
     .filter((candidate) => !options.helpers.isStale(candidate.agent))
     .filter((candidate) => candidate.aliases?.some(
       (alias) => normalizeAgentSelectorSegment(alias.replace(/^@+/, "")) === normalized,
     ))
     .sort((left, right) => left.agent.id.localeCompare(right.agent.id));
 
-  const sessionMatches = [...(sessionHandleIndex(snapshot).byHandle.get(normalized) ?? [])]
+  const sessionMatches = sessionMatchesFor(snapshot, sessionHandleIndex(snapshot).byHandle.get(normalized))
     .sort((left, right) => left.actor.id.localeCompare(right.actor.id));
 
   const matchCount = agentMatches.length + sessionMatches.length;
@@ -580,7 +598,7 @@ export function resolveAgentLabel(
     return { kind: "unknown", label: identity.label };
   }
 
-  const candidates = (agentCandidateIndex(snapshot).byName.get(identity.definitionId) ?? [])
+  const candidates = candidatesNamed(snapshot, identity.definitionId)
     .filter((candidate) => !options.helpers.isStale(candidate.agent));
   const diagnosis = diagnoseAgentIdentity(identity, candidates);
   const harnessAgnosticIdentity = stripHarnessQualifier(identity);
@@ -671,7 +689,7 @@ function resolveProjectPathTarget(
     return { kind: "unparseable", label: projectPath };
   }
 
-  const candidates = Object.values(snapshot.agents)
+  const candidates = [...registryValues(snapshot.agents)]
     .filter((agent) => !options.helpers.isStale(agent))
     .filter((agent) => normalizeProjectPath(projectRootForAgent(snapshot, agent)) === normalizedProjectPath)
     .map((agent) => ({

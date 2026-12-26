@@ -1,3 +1,4 @@
+import { actorDirectory } from "./registry.js";
 import { transportPrincipal } from "./transport-principal.js";
 import type { AgentEndpoint, MetadataMap, ScoutAttribution, ScoutAttributionVia } from "@openscout/protocol";
 import type { RuntimeSnapshot } from "./scout-dispatcher.js";
@@ -117,7 +118,7 @@ export function withMeshPeerKeyIds(endpoint: AgentEndpoint, keyIds: ReadonlyArra
 }
 
 export function brokerPersonActorIds(snapshot: RuntimeSnapshot): ReadonlySet<string> {
-  return new Set(Object.values(snapshot.actors ?? {}).filter(actor => actor.kind === "person").map(actor => actor.id));
+  return new Set(Object.values(actorDirectory(snapshot.actors ?? {})).filter(actor => actor.kind === "person").map(actor => actor.id));
 }
 
 export function brokerAttributionRequiresOperator(context: RuntimeRequestTransportContext | undefined): boolean {

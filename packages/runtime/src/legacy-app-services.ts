@@ -76,6 +76,24 @@ export function resolveLegacyWebEntry(env: RuntimeEnv, _moduleDirectory: string)
   return null;
 }
 
+export type LegacyWebEntryConfig = {
+  path: string;
+  /** The configured entry, unchecked. Null when the file or the entry is absent. */
+  entry: string | null;
+  /** Why the file could not be read. */
+  error: string | null;
+};
+
+/** What the file names for web, for reports. Never throws, and says nothing about whether the entry can run. */
+export function readLegacyWebEntryConfig(env: RuntimeEnv): LegacyWebEntryConfig {
+  const path = legacyAppServicesPath(env);
+  try {
+    return { path, entry: readConfig(env)?.web?.entry?.trim() || null, error: null };
+  } catch (error) {
+    return { path, entry: null, error: error instanceof Error ? error.message : String(error) };
+  }
+}
+
 export function resolveLegacyScoutbotEntry(env: RuntimeEnv, entryOverride?: () => string | null): string | null {
   const flag = env.OPENSCOUT_SCOUTBOT_PROCESS?.trim().toLowerCase();
   if (flag !== undefined && !["", "0", "false", "off", "1", "true", "on", "managed"].includes(flag)) {

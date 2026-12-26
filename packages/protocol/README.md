@@ -314,3 +314,9 @@ npm --prefix packages/protocol run build
 npm --prefix packages/protocol run check
 npm --prefix packages/protocol run test
 ```
+
+With Bun 1.5, run `bun run --cwd packages/protocol check:aot` to check
+declaration and AOT source emission without replacing the published TypeScript
+build. Keep Zod external: bundling it triggers TS2554 in Bun's generated
+`index.aot.ts`. Bun can still exit successfully and write declarations while
+omitting that file, so the check requires a fresh, nonempty AOT output.

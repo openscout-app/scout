@@ -66,8 +66,16 @@ test("health includes admitted relay peers without a direct socket and drops ret
     pendingHandshakes: 1, pendingAdmissions: 1, activeRPCs: 3, relayRooms: 1,
     activeSessions: 0, liveActivityStartTargets: 0, liveActivityUpdateTargets: 0,
   });
+  cleanup.push(() => setSystemTime());
+  setSystemTime(new Date(Date.now() + 120_000));
+  expect(server.sampleIdle().busy).toBe(true);
   detach();
   expect(server.diagnostics().relayAdmittedPeers).toBe(0);
+  expect(server.sampleIdle().drained).toBe(false);
+  setSystemTime(new Date(Date.now() + 120_000));
+  expect(server.sampleIdle().drained).toBe(true);
+  server.sampleIdle();
+  expect(server.diagnostics().idleDrains).toBe(1);
 });
 
 test("a timed-out handshake closes even when the server accepts it late", async () => {
@@ -151,7 +159,7 @@ test("connection admission is bounded and recovers after a client disconnects", 
 });
 
 test("snapshot polls share one connection per window and refresh after it", async () => {
-  const { loadScoutPairingSessionSnapshots } = await import("./pairing.ts");
+  const { loadScoutPairingSessionSnapshots, clearCompletedPairingSnapshots } = await import("./pairing.ts");
   // Snapshot readers resolve their mode from config rather than a client option.
   // Own that config: no operator pairing mode or identity belongs in this test.
   const home = mkdtempSync(join(tmpdir(), "scout-pairing-snapshots-"));
@@ -190,6 +198,9 @@ test("snapshot polls share one connection per window and refresh after it", asyn
     setSystemTime();
   }
   expect(connections).toBe(2);
+  clearCompletedPairingSnapshots();
+  await loadScoutPairingSessionSnapshots(server.port!);
+  expect(connections).toBe(3);
   expect(readdirSync(home)).toEqual(["config.json"]);
 });
 

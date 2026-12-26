@@ -29,7 +29,7 @@ Legacy binary name `openscout-supervisor` is compatibility-only; doctor still re
 | `scoutd` | Rust CLI + long-running supervisor |
 | `scout-base` | Bun process composer (`openscout-runtime.mjs base`) |
 | `scout-broker` | broker child started by base |
-| `scout-web` / `scout-edge` / `OpenScoutMenu` | optional children under base, supplied by the separate apps |
+| `scout-web` / `scout-edge` | optional children under base, supplied by the separate apps |
 | `launchd` | macOS service keeper for `scoutd supervise` |
 | `daemon_state` | `scoutd-state.json` in runtime directory |
 | `service_status` | merged launchd + health + process-tree view |
@@ -44,7 +44,6 @@ launchd
           → scout-broker   (openscout-runtime.mjs broker — daemon runs in-process)
           → scout-web
           → scout-edge (caddy)
-          → OpenScoutMenu (optional)
 ```
 
 `openscout-runtime.mjs` imports the long-lived daemon entry in-process (no

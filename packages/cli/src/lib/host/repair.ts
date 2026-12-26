@@ -7,10 +7,10 @@ import { forgetMissingManagedInstall } from "@openscout/runtime/managed-installs
 import { resolveScoutHome } from "@openscout/runtime/config";
 import { argvZeroIs, bootoutLaunchdJob, kickstartLaunchdJob } from "./app-lifecycle.ts";
 import {
-  RETIRED_SCOUT_BUNDLE_IDS, RETIRED_SCOUT_MENU_BUNDLE_ID, RETIRED_SCOUT_MENU_HELPER_RELATIVE, SCOUT_COMPUTER_LAUNCHD_LABEL,
-  isRetiredScoutLaunchdLabel, scoutAppUninstallCandidates, scoutDesktopHelperPaths, SCOUT_COMPUTER_BUNDLE_ID, SCOUT_DESKTOP_BUNDLE_ID,
+  RETIRED_SCOUT_BUNDLE_IDS, RETIRED_SCOUT_MENU_APP_NAME, RETIRED_SCOUT_MENU_BUNDLE_ID, RETIRED_SCOUT_MENU_EXECUTABLE_NAME,
+  RETIRED_SCOUT_MENU_HELPER_RELATIVE, SCOUT_COMPUTER_LAUNCHD_LABEL, isRetiredScoutLaunchdLabel, scoutAppUninstallCandidates, scoutDesktopHelperPaths, SCOUT_COMPUTER_BUNDLE_ID, SCOUT_DESKTOP_BUNDLE_ID,
 } from "./app-identity.ts";
-import { bundlePathOfExecutable, inspectHostInventory, type HostAction, type HostInventory, type HostInventoryDeps } from "./inventory.ts";
+import { bundlePathOfExecutable, inspectHostInventory, isCheckoutBuildPath, type HostAction, type HostInventory, type HostInventoryDeps } from "./inventory.ts";
 import { reconcileBundledExtensions } from "./reconcile.ts";
 
 type Step = HostAction & { reason: string; bundleId?: string; previousSupport?: string; expectedSupport?: string };
@@ -20,6 +20,12 @@ function retiredBundle(host: HostInventory, path: string) {
   return host.facets.retired.bundles.find((bundle) =>
     RETIRED_SCOUT_BUNDLE_IDS.some((id) => id === bundle.bundleId)
     && (bundle.path === path || join(bundle.path, RETIRED_SCOUT_MENU_HELPER_RELATIVE) === path));
+}
+
+/** `<…>/dist/<…>/ScoutMenu.app/Contents/MacOS/ScoutMenu`: a checkout build of the retired menu, and nothing else. */
+function isCheckoutMenuExecutable(path: string): boolean {
+  return isCheckoutBuildPath(path)
+    && path.endsWith(`/${RETIRED_SCOUT_MENU_APP_NAME}/Contents/MacOS/${RETIRED_SCOUT_MENU_EXECUTABLE_NAME}`);
 }
 
 export function planHostRepair(host: HostInventory, options: { yes?: boolean; force?: boolean } = {}): HostRepairPlan {
@@ -62,7 +68,14 @@ export function planHostRepair(host: HostInventory, options: { yes?: boolean; fo
         plan.proposals.push(step);
         hold("Review the service definition separately");
       }
-    } else if (host.platform !== "darwin" || path?.includes("/dist/")) {
+    } else if (host.platform === "darwin" && facet === "retired" && kind === "quit-process" && path && isCheckoutMenuExecutable(path)) {
+      // The process may stop; the checkout's bundle is never touched.
+      const verified = pid && pid > 1 && retired.processes.some((p) =>
+        p.pid === pid && p.path === path && p.role === "retired-menu" && p.bundleId === RETIRED_SCOUT_MENU_BUNDLE_ID);
+      if (!verified) hold("Not an identified retired ScoutMenu process");
+      else if (!options.yes) hold("Stopping a ScoutMenu that runs from a checkout requires explicit --yes");
+      else plan.steps.push({ ...step, command: undefined, bundleId: RETIRED_SCOUT_MENU_BUNDLE_ID, reason: `Send SIGTERM only to ${path}` });
+    } else if (host.platform !== "darwin" || (path && isCheckoutBuildPath(path))) {
       hold("Not an installed macOS target");
     } else if (facet === "retired" && path && (kind === "quit-process" || kind === "remove-bundle")) {
       const app = kind === "quit-process" ? bundlePathOfExecutable(path) : path;
@@ -110,6 +123,14 @@ const actions: RepairActions = {
   },
 };
 
+/** The process table is read last, so nothing runs between seeing this PID run this executable and signalling it. */
+async function quitVerifiedProcess(pid: number | undefined, path: string, deps: HostInventoryDeps, run: RepairActions) {
+  const processes = await deps.processes();
+  if (!processes) throw new Error("Process table unavailable");
+  if (!pid || pid <= 1 || !processes.some((p) => p.pid === pid && argvZeroIs(p, path))) throw new Error("Process identity changed");
+  run.quit(pid);
+}
+
 async function apply(step: Step, deps: HostInventoryDeps, run: RepairActions) {
   const { path, label, kind, pid } = step;
   if (kind === "reconcile-extension") {
@@ -138,27 +159,32 @@ async function apply(step: Step, deps: HostInventoryDeps, run: RepairActions) {
   }
   if (kind === "forget-ledger-row") return forgetMissingManagedInstall(deps.ledgerPath, step.target, path);
   if (deps.platform !== "darwin") throw new Error("macOS only");
+  if (kind === "quit-process" && isCheckoutMenuExecutable(path)) {
+    const app = bundlePathOfExecutable(path);
+    if (step.bundleId !== RETIRED_SCOUT_MENU_BUNDLE_ID || !lstatSync(app).isDirectory()
+      || (await deps.readBundle(app))?.bundleId !== RETIRED_SCOUT_MENU_BUNDLE_ID) throw new Error("Retired menu identity changed");
+    await quitVerifiedProcess(pid, path, deps, run);
+    return;
+  }
   if (kind === "quit-process" || kind === "remove-bundle") {
     const app = kind === "quit-process" ? bundlePathOfExecutable(path) : path;
     const root = scoutAppUninstallCandidates(deps.home).find((candidate) =>
       candidate === app || join(candidate, RETIRED_SCOUT_MENU_HELPER_RELATIVE) === app);
-    if (!root || !lstatSync(root).isDirectory() || realpathSync(root).includes("/dist/") || deps.readBundle(root)?.bundleId !== step.bundleId
+    if (!root || !lstatSync(root).isDirectory() || isCheckoutBuildPath(realpathSync(root)) || (await deps.readBundle(root))?.bundleId !== step.bundleId
       || !RETIRED_SCOUT_BUNDLE_IDS.some((id) => id === step.bundleId)) throw new Error("Retired bundle identity changed");
-    const processes = deps.processes();
-    if (!processes) throw new Error("Process table unavailable");
     if (kind === "quit-process") {
-      if (app !== root && deps.readBundle(app)?.bundleId !== RETIRED_SCOUT_MENU_BUNDLE_ID) throw new Error("Embedded helper identity changed");
-      if (!pid || pid <= 1 || !processes.some((p) => p.pid === pid && argvZeroIs(p, path))) throw new Error("Process identity changed");
-      run.quit(pid);
+      if (app !== root && (await deps.readBundle(app))?.bundleId !== RETIRED_SCOUT_MENU_BUNDLE_ID) throw new Error("Embedded helper identity changed");
+      await quitVerifiedProcess(pid, path, deps, run);
       return;
     }
     for (let attempt = 0; ; attempt++) {
-      const current = attempt ? deps.processes() : processes;
+      const current = await deps.processes();
       if (!current || attempt >= 30) throw new Error("Cannot confirm app has quit");
       if (!current.some((p) => p.args.startsWith(root + "/"))) break;
       await new Promise((resolve) => setTimeout(resolve, 100));
     }
-    if (!lstatSync(root).isDirectory() || realpathSync(root).includes("/dist/") || deps.readBundle(root)?.bundleId !== step.bundleId) throw new Error("Bundle identity changed");
+    if ((await deps.readBundle(root))?.bundleId !== step.bundleId || !lstatSync(root).isDirectory()
+      || isCheckoutBuildPath(realpathSync(root))) throw new Error("Bundle identity changed");
     const trash = join(deps.home, ".Trash");
     mkdirSync(trash, { recursive: true, mode: 0o700 });
     if (!lstatSync(trash).isDirectory()) throw new Error("Unsafe Trash directory");
@@ -166,39 +192,38 @@ async function apply(step: Step, deps: HostInventoryDeps, run: RepairActions) {
     return;
   }
   const uid = process.getuid?.();
-  if (!label || uid === undefined || !lstatSync(path).isFile() || deps.readServiceDefinition(path)?.label !== label) {
+  if (!label || uid === undefined || !lstatSync(path).isFile() || (await deps.readServiceDefinition(path))?.label !== label) {
     throw new Error("Cannot confirm launch agent Label");
   }
   if (kind === "rewrite-service-definition") {
-    const current = deps.readServiceDefinition(path);
+    const current = await deps.readServiceDefinition(path);
     if (path !== deps.serviceDefinitionPath || label !== deps.serviceLabel || current?.label !== label
       || !step.previousSupport || current.environment.OPENSCOUT_SUPPORT_DIRECTORY !== step.previousSupport
       || step.expectedSupport !== deps.expectedSupportDirectory) throw new Error("Service definition changed or unsupported");
     await run.replaceSupport(path, step.expectedSupport);
-    if (deps.readServiceDefinition(path)?.environment.OPENSCOUT_SUPPORT_DIRECTORY !== step.expectedSupport) {
+    if ((await deps.readServiceDefinition(path))?.environment.OPENSCOUT_SUPPORT_DIRECTORY !== step.expectedSupport) {
       throw new Error("Support directory verification failed");
     }
     return;
   }
-  const job = deps.launchdJob(label);
+  const job = await deps.launchdJob(label);
   if (!job) throw new Error("Unknown launchd state");
   if (kind === "restart-process" && label === SCOUT_COMPUTER_LAUNCHD_LABEL && job.loaded && job.pid === pid) {
-    const program = deps.readServiceDefinition(path)?.programArguments[0];
-    const installed = scoutAppUninstallCandidates(deps.home).some((app) =>
-      scoutDesktopHelperPaths(app).computerAgentExecutable === program && deps.readBundle(app)?.bundleId === SCOUT_DESKTOP_BUNDLE_ID);
-    if (!installed) throw new Error("Computer agent no longer belongs to Desktop");
+    const program = (await deps.readServiceDefinition(path))?.programArguments[0];
+    const owner = scoutAppUninstallCandidates(deps.home).find((app) => scoutDesktopHelperPaths(app).computerAgentExecutable === program);
+    if (!owner || (await deps.readBundle(owner))?.bundleId !== SCOUT_DESKTOP_BUNDLE_ID) throw new Error("Computer agent no longer belongs to Desktop");
     const result = run.kickstart(label, uid, { restart: true });
     if (!result.ok) throw new Error(result.detail || "kickstart failed");
   } else if (kind === "unload-launch-agent") {
     if (label === SCOUT_COMPUTER_LAUNCHD_LABEL) {
       if ((await inspectHostInventory(deps)).facets.desktop.install !== "missing") throw new Error("Orphan no longer confirmed");
     } else if (!isRetiredScoutLaunchdLabel(label)) throw new Error("Not a retired launch agent");
-    if (deps.readServiceDefinition(path)?.label !== label) throw new Error("Launch agent changed");
+    if ((await deps.readServiceDefinition(path))?.label !== label) throw new Error("Launch agent changed");
     if (job.loaded) {
       const result = run.bootout(label, uid);
       if (!result.ok) throw new Error(result.detail || "bootout failed");
     }
-    if (deps.readServiceDefinition(path)?.label !== label) throw new Error("Launch agent changed");
+    if ((await deps.readServiceDefinition(path))?.label !== label) throw new Error("Launch agent changed");
     unlinkSync(path);
   } else throw new Error("Launch agent changed");
 }

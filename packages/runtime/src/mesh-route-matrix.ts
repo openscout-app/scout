@@ -320,6 +320,7 @@ const MESH_ROUTE_MATRIX: Record<string, MeshRouteTier> = {
   "GET /v1/terminal-hosts/herdr/workspaces": "local",
   "GET /v1/terminal-sessions": "local",
   "POST /v1/terminal-sessions/intake": "local",
+  "GET /v1/host/inventory": "local",
   "GET /v1/host-agent/terminals": "local",
   "POST /v1/host-agent/terminals/focus": "local",
   "GET /v1/host-agent/computer/capabilities": "local",

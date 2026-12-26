@@ -1,3 +1,4 @@
+import { agentDirectory, endpointDirectory } from "./registry.js";
 import { basename, resolve } from "node:path";
 
 import {
@@ -98,7 +99,7 @@ function isRoutableState(state: BrokerAgentSearchState): boolean {
   return state === "active" || state === "working" || state === "idle" || state === "waiting";
 }
 
-function isBuiltInDirectoryAgent(agent: AgentDefinition): boolean {
+function isBuiltInDirectoryAgent(agent: Pick<AgentDefinition, "id" | "definitionId">): boolean {
   const definitionId = (agent.definitionId || agent.id || "").trim().toLowerCase();
   return BUILT_IN_AGENT_DEFINITION_IDS.has(definitionId);
 }
@@ -213,7 +214,7 @@ export function searchBrokerAgents(input: SearchBrokerAgentsInput): BrokerAgentS
   const rosterTags = input.rosterTags;
 
   const endpointsByAgent = new Map<string, AgentEndpoint[]>();
-  for (const endpoint of Object.values(input.endpoints)) {
+  for (const endpoint of Object.values(endpointDirectory(input.endpoints))) {
     if (!endpoint.agentId) continue;
     const list = endpointsByAgent.get(endpoint.agentId);
     if (list) list.push(endpoint);
@@ -221,7 +222,7 @@ export function searchBrokerAgents(input: SearchBrokerAgentsInput): BrokerAgentS
   }
 
   const allCandidates: Array<{ candidate: BrokerAgentSearchCandidate; definitionId: string }> = [];
-  for (const agent of Object.values(input.agents)) {
+  for (const agent of Object.values(agentDirectory(input.agents))) {
     if (agent.id === "operator") continue;
     if (isBuiltInDirectoryAgent(agent)) continue;
 

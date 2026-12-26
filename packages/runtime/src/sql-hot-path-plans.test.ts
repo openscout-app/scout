@@ -396,6 +396,7 @@ describe("work flights and delivery searches", () => {
       [NEWEST_WORK_FLIGHTS_SQL, ["work_1", 256], ["idx_invocation_work", "idx_flight_invocation_gen"]],
       [DELIVERIES_FOR_INVOCATION_SQL, ["inv_1", 1000], ["idx_delivery_invocation"]],
       [spineManyByIdSql("invocation"), [JSON.stringify(["inv_1", "inv_2"])], ["sqlite_autoindex_invocation_1"]],
+      ...(["actor", "endpoint", "conversation"] as const).map(table => [spineManyByIdSql(table), [JSON.stringify(["a", "b"])], [`sqlite_autoindex_${table}_1`]] as [string, string[], string[]]),
       [SPINE_MEMBERS_OF_CONVERSATIONS_SQL, [JSON.stringify(["conv_1", "conv_2"])], ["PRIMARY KEY"]],
     ] as const) {
       assertPlan(kernel.writer.db as unknown as Database, sql, { params: [...params] });

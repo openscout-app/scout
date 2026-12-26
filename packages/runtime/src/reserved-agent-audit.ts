@@ -1,3 +1,4 @@
+import { registryValues } from "./registry.js";
 import {
   normalizeAgentSelectorSegment,
   scoutReservedVocabularyKind,
@@ -8,7 +9,7 @@ export function assertNoReservedStoredAgentNames(
   agents: Record<string, AgentDefinition>,
   options: { localNodeId?: string } = {},
 ): void {
-  for (const agent of Object.values(agents)) {
+  for (const agent of registryValues(agents)) {
     // The journal retains retired identities for historical references. They
     // are excluded from the current fleet and cannot block an upgrade merely
     // because a former name is now reserved. Reactivation is audited normally.

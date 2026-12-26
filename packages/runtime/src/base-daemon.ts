@@ -8,7 +8,7 @@ import { webStartRequestHeaders } from "./web-start-context.js";
 import type { RuntimeErrnoError } from "./portable-types.js";
 import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, realpathSync, writeFileSync, statSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, writeFileSync, statSync } from "node:fs";
 import { promisify } from "node:util";
 import { homedir, networkInterfaces } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -28,7 +28,9 @@ import {
   readScoutPairingSupervisorIntent,
   releaseScoutPairingSupervision,
   resolveScoutPairingSupervisorPaths,
-  updateScoutPairingSupervisorIntent,
+  pairingDemand,
+  pairingPolicy,
+  watchPairingLeases,
 } from "./pairing-supervisor.js";
 import {
   resolveBunExecutable,
@@ -78,18 +80,8 @@ import { createBaseEdgeRefresh } from "./base-edge-refresh.js";
 import {
   OPERATOR_ATTRIBUTION_HANDOFF_ENV,
   resolveOpenScoutLocalEdgeDirectory,
-  resolveOpenScoutSupportPaths,
   resolveOperatorAttributionKeyFile,
 } from "./support-paths.js";
-import { createAppsSettingsReader } from "./apps-settings.js";
-import {
-  MENU_HELPER_RECONCILE_INTERVAL_MS,
-  MenuHelperSupervisor,
-  hasMenuHelperCrashReport,
-  openMenuHelperBundle,
-  resolveMenuHelperDesiredState,
-} from "./menu-helper-supervisor.js";
-import { readAllProcessCommandRows } from "./system-probes/ps.js";
 import { selectInstanceAwareEntrypoint } from "./instance.js";
 import { createSharedMcpSupervisor, readSharedMcpOptIn, resolveSharedMcpCommand, settleSharedMcpOptIn, sharedMcpClientsDirectory, sharedMcpPort } from "./shared-mcp.js";
 
@@ -146,12 +138,12 @@ let webStartInFlight = false;
 let parentWatcher: ReturnType<typeof setInterval> | null = null;
 let pairingProcess: ChildProcess | null = null;
 let pairingReconcileTimer: NodeJS.Timeout | null = null;
-let menuHelperReconcileTimer: NodeJS.Timeout | null = null;
 let sharedMcpReconcileTimer: NodeJS.Timeout | null = null;
 let pairingReconcileInFlight = false;
 let pairingRestartGeneration: number | null = null;
 let pairingRestartDelayMs = RESTART_MIN_DELAY_MS;
 let pairingNextStartAt = 0;
+let leaseWatcher: ReturnType<typeof watchPairingLeases> | undefined;
 let pairingSupervisionClaimed = false;
 let pairingClaimRefused = false;
 let meshBridgeProcess: ChildProcess | null = null;
@@ -737,53 +729,6 @@ function scheduleWebStartRetry(): void {
   webStartRetryTimer.unref();
 }
 
-// The menu bar helper is supervised here, apart from any Scout.app: quitting or
-// rebuilding an app leaves it running, and a helper that crashes comes back.
-// settings.json `apps` names the bundle; see menu-helper-supervisor.ts.
-function startMenuHelperSupervision(): void {
-  const readAppsSettings = createAppsSettingsReader(resolveOpenScoutSupportPaths().settingsPath);
-  const bundlePathAliases = (bundlePath: string): string[] => {
-    try {
-      const real = realpathSync(bundlePath);
-      return real === bundlePath ? [] : [real];
-    } catch {
-      return [];
-    }
-  };
-  const supervisor = new MenuHelperSupervisor({
-    desiredState: () => resolveMenuHelperDesiredState({
-      settings: readAppsSettings(),
-      env: process.env,
-      platform: process.platform,
-      isProd: openScoutInstanceBootstrap.layout.isProd,
-      exists: existsSync,
-    }),
-    bundlePathAliases,
-    listProcesses: () => readAllProcessCommandRows(),
-    isAlive: (pid) => {
-      try {
-        process.kill(pid, 0);
-        return true;
-      } catch (error) {
-        return (error as RuntimeErrnoError).code === "EPERM";
-      }
-    },
-    crashed: (helper) => hasMenuHelperCrashReport(helper),
-    open: (bundlePath) => openMenuHelperBundle(bundlePath),
-    now: () => Date.now(),
-    log,
-    warn,
-  });
-  const tick = () => {
-    if (shuttingDown) return;
-    void supervisor.reconcile().catch((error) => {
-      warn("menu helper reconcile failed", { error: error instanceof Error ? error.message : String(error) });
-    });
-  };
-  tick();
-  menuHelperReconcileTimer = setInterval(tick, MENU_HELPER_RECONCILE_INTERVAL_MS);
-  menuHelperReconcileTimer.unref();
-}
 type PairingControllerCommand = {
   command: string;
   args: string[];
@@ -916,6 +861,11 @@ function spawnPairingController(): void {
     if (pairingProcess !== child) return;
     pairingProcess = null;
     if (shuttingDown) return;
+    if (code === 0 && pairingPolicy(pairingPaths) === "automatic") {
+      pairingNextStartAt = 0;
+      void reconcilePairingController();
+      return;
+    }
     warn("pairing controller exited", { code, signal });
     pairingNextStartAt = Date.now() + pairingRestartDelayMs;
     pairingRestartDelayMs = Math.min(pairingRestartDelayMs * 2, RESTART_MAX_DELAY_MS);
@@ -927,17 +877,16 @@ async function reconcilePairingController(): Promise<void> {
   if (shuttingDown || !pairingSupervisionClaimed || pairingReconcileInFlight) return;
   pairingReconcileInFlight = true;
   try {
-    let intent = readScoutPairingSupervisorIntent(pairingPaths.intentPath);
+    const intent = readScoutPairingSupervisorIntent(pairingPaths.intentPath);
     const runtimePid = readScoutPairingProcessPid(pairingPaths.runtimePidPath);
     const runtimeRunning = isScoutPairingProcessRunning(runtimePid);
 
-    // Preserve the pre-supervisor behavior on first upgrade: pairing starts
-    // with base unless the operator has explicitly persisted a stopped intent.
-    if (intent.desiredState === null) {
-      intent = updateScoutPairingSupervisorIntent("start", pairingPaths.intentPath);
-      log(runtimeRunning
-        ? "adopted live pairing runtime as desired running state"
-        : "initialized pairing desired state as running", runtimeRunning ? { pid: runtimePid } : {});
+    // A live controller owns the final quiet check: only it can see
+    // in-flight work, transfers and admission windows.
+    const policy = pairingPolicy(pairingPaths);
+    if (!pairingProcess && !runtimeRunning && policy === "automatic") {
+      const { hasLiveActivityPushTokens } = await import("./mobile-push.js");
+      if (!await pairingDemand(pairingPaths, hasLiveActivityPushTokens)) return;
     }
 
     if (pairingRestartGeneration === null) {
@@ -948,7 +897,7 @@ async function reconcilePairingController(): Promise<void> {
       pairingRestartGeneration = intent.restartGeneration;
     }
 
-    if (intent.desiredState !== "running") {
+    if (policy === "disabled") {
       pairingNextStartAt = 0;
       pairingRestartDelayMs = RESTART_MIN_DELAY_MS;
       if (runtimeRunning || pairingProcess) {
@@ -1000,6 +949,11 @@ function tryClaimPairingSupervision(): boolean {
   if (pairingClaimRefused) log("pairing supervision claimed after the previous owner exited");
   pairingClaimRefused = false;
   pairingSupervisionClaimed = true;
+  try {
+    leaseWatcher = watchPairingLeases(pairingPaths.rootDir, () => void reconcilePairingController());
+  } catch (error) {
+    warn("pairing lease watch unavailable; polling instead", String(error));
+  }
   return true;
 }
 
@@ -1012,6 +966,7 @@ function startPairingSupervision(): void {
       pairingSupervisionClaimed
       && readLiveScoutPairingSupervisorPid(pairingPaths.supervisorPidPath) !== process.pid
     ) {
+      leaseWatcher?.close();
       pairingSupervisionClaimed = false;
     }
     if (pairingSupervisionClaimed || tryClaimPairingSupervision()) void reconcilePairingController();
@@ -1356,6 +1311,7 @@ async function shutdown(exitCode = 0): Promise<void> {
     clearTimeout(webStartRetryTimer);
     webStartRetryTimer = null;
   }
+  leaseWatcher?.close();
   if (pairingReconcileTimer) {
     clearInterval(pairingReconcileTimer);
     pairingReconcileTimer = null;
@@ -1368,13 +1324,7 @@ async function shutdown(exitCode = 0): Promise<void> {
     clearInterval(sharedMcpReconcileTimer);
     sharedMcpReconcileTimer = null;
   }
-  // The helper keeps running: it is the host's menu, not part of this process.
-  if (menuHelperReconcileTimer) {
-    clearInterval(menuHelperReconcileTimer);
-    menuHelperReconcileTimer = null;
-  }
-  // Broker owns scout-web; base owns pairing, the mesh bridge and the edge children. Base
-  // supervises the menu helper, but LaunchServices owns that process, so it is left running.
+  // Broker owns scout-web; base owns pairing, the mesh bridge and the edge children.
   const activeCaddyProcess = caddyProcess;
   stopEdgeProcesses();
   await Promise.all([
@@ -1474,5 +1424,4 @@ await startLocalEdge();
 startPairingSupervision();
 startMeshBridgeSupervision();
 startSharedMcpSupervision();
-startMenuHelperSupervision();
 void startWebWhenBrokerIsReady();

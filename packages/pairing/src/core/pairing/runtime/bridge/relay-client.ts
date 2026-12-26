@@ -15,7 +15,7 @@ import { watchSharedScoutMessages } from "./broker-message-fanout.ts";
 // because it scanned the QR code containing the bridge's public key.
 
 import type { Bridge } from "./bridge.ts";
-import { trackRelayRoom } from "./diagnostics.ts";
+import { noteBridgeActivity, trackRelayRoom } from "./diagnostics.ts";
 import { handleRPC } from "./server.ts";
 import { bridgeRouter } from "./router.ts";
 import { markRpcIngress, startReadTrace, type RpcIngress } from "./rpc-trace.ts";
@@ -198,7 +198,9 @@ export function connectToRelay(
   let requests = 0;
   function trackRequest(request: Promise<unknown>) {
     requests++;
-    void request.finally(() => { requests--; });
+    void request.finally(() => {
+      if (--requests === 0 && stopped) untrack();
+    });
   }
 
   function stopHeartbeat(): void {
@@ -475,6 +477,7 @@ export function connectToRelay(
     );
 
     peer.transport = transport;
+    noteBridgeActivity.get(bridge)?.();
     securePeers.set(clientId, peer);
     return peer;
   }
@@ -589,6 +592,7 @@ export function connectToRelay(
     if (!payload) return;
 
     const isNewClient = !plaintextClients.has(clientId);
+    if (isNewClient) noteBridgeActivity.get(bridge)?.();
     plaintextClients.add(clientId);
     ensureBridgeEventSubscription();
     ensureBrokerMessageSubscription();
@@ -639,7 +643,7 @@ export function connectToRelay(
   }
 
   function maybeReleaseMobileSubscriptions(): void {
-    if (secure ? securePeers.size > 0 : plaintextClients.size > 0) {
+    if (secure ? [...securePeers.values()].some(peer => peer.admitted) : plaintextClients.size > 0) {
       return;
     }
 
@@ -935,7 +939,7 @@ export function connectToRelay(
   function disconnect(): void {
     if (stopped) return;
     stopped = true;
-    untrack();
+    if (!requests) untrack();
 
     if (reconnectTimer) {
       clearTimeout(reconnectTimer);
@@ -966,7 +970,7 @@ export function connectToRelay(
   }
 
   const untrack = trackRelayRoom(bridge, () => {
-    let relayAdmittedPeers = 0, pendingAdmissions = 0, pendingHandshakes = 0, activeRPCs = requests;
+    let relayAdmittedPeers = plaintextClients.size, pendingAdmissions = 0, pendingHandshakes = 0, activeRPCs = requests;
     for (const peer of securePeers.values()) {
       if (peer.admitted) relayAdmittedPeers++;
       else if (peer.awaitingAdmission) pendingAdmissions++;

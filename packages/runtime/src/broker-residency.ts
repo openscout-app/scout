@@ -1,3 +1,5 @@
+import { pinRegistry, warmParticipants } from "./broker-cold-registry.js";
+import { indexedCollection, residentRows } from "./registry.js";
 import { flightCompletion, isCollaborationTerminalState, type FlightRecord, type InvocationRequest } from "@openscout/protocol";
 import type { InMemoryControlRuntime } from "./broker.js";
 import { isTerminalFlightState } from "./broker-local-invocation-helpers.js";
@@ -31,6 +33,7 @@ export class BrokerResidency {
       this.remember(inv);
     }
     runtime.subscribe(event => {
+      if (event.kind === "collaboration.upserted") warmParticipants(view, event.payload.record);
       if (event.kind !== "flight.updated") return;
       const flight = event.payload.flight;
       if (!runtime.peek().flights[flight.id]) return;
@@ -112,6 +115,7 @@ export class BrokerResidency {
     this.bytes -= this.terminal.get(inv.id) ?? 0;
     this.terminal.delete(inv.id);
     if (this.liveByInvocation.has(inv.id) || !this.currentFlight(inv.id)) {
+      if (!this.activeIds.has(inv.id)) warmParticipants(this.runtime.peek(), inv);
       this.activeIds.add(inv.id);
       return;
     }
@@ -172,7 +176,7 @@ export class BrokerResidency {
       while (parent && cold.delete(parent)) parent = view.collaborationRecords[parent]?.parentId;
     }
     const collaborationIds = [...cold];
-    const conversations = new Set(Object.values(view.bindings).map(b => b.conversationId));
+    const conversations = pinRegistry(view, this.active());
     const messages = new Set<string>();
     for (const inv of this.active()) {
       if (inv.conversationId) conversations.add(inv.conversationId);
@@ -189,13 +193,21 @@ export class BrokerResidency {
     for (const m of resident) {
       if (m.createdAt >= cutoff || m.metadata?.pinned) conversations.add(m.conversationId);
     }
-    const all = Object.values(view.conversations);
+    const all = residentRows(view.conversations);
     for (const c of all) {
       if (c.parentConversationId) conversations.add(c.parentConversationId);
     }
     const updated = (c: typeof all[number]) => Number(c.metadata?.updatedAt ?? c.createdAt ?? now);
     const conversationIds = overBudget(all.filter(c => !conversations.has(c.id) && !c.metadata?.pinned
-      && (c.kind === "thread" || c.kind === "direct") && updated(c) < cutoff), 2000, updated);
+      && updated(c) < cutoff), clearTerminalCache ? 0 : 128, updated);
+    // A cursor write alone need not load its entire conversation. Such
+    // cursors are also recoverable from the member primary key.
+    const chats = indexedCollection(view.conversations);
+    if (chats) {
+      const orphaned = new Set(Object.values(view.readCursors).map(c => c.conversationId)
+        .filter(id => !chats.hot.has(id) && !conversations.has(id)));
+      for (const id of orphaned) conversationIds.push(id);
+    }
     const invocationIds = clearTerminalCache ? [...this.terminal.keys()] : [];
     if (clearTerminalCache) {
       this.terminal.clear();

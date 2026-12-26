@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -365,6 +365,18 @@ describe("OpenScout onboarding contract", () => {
     const settings = await readOpenScoutSettings({ currentDirectory: repo });
     expect(settings.profile.operatorName).toBe("Ada Lovelace");
     expect(settings.onboarding.operatorAnsweredAt).toBe(42);
+  });
+
+  test("setup clears the retired apps section on a host that is already set up", async () => {
+    const home = prepareHome("retired-apps");
+    const { settingsPath } = resolveOpenScoutSupportPaths();
+    const saved = () => JSON.parse(readFileSync(settingsPath, "utf8")) as { apps?: unknown; onboarding: { initRanAt: number } };
+    await ensureOpenScoutOnboardingLocalConfig({ currentDirectory: home, now: 42 });
+    writeFileSync(settingsPath, JSON.stringify({ ...saved(), apps: { menu: { enabled: true } } }));
+
+    await ensureOpenScoutOnboardingLocalConfig({ currentDirectory: home, now: 99 });
+    expect(saved().apps).toBeUndefined();
+    expect(saved().onboarding.initRanAt).toBe(42);
   });
 
   test("accepted suggested operator name is shown after answering", async () => {
