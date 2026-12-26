@@ -56,6 +56,16 @@ for (const pkg of ["packages/mesh/src", "packages/adapters/src"]) {
   }
 }
 
+// Enforce the 9-table ceiling in @openscout/core/src/store.ts (+ internal _meta = 10 CREATE TABLE statements max).
+const storeContent = readFileSync(join(ROOT, "packages/core/src/store.ts"), "utf8");
+const tableMatches = [...storeContent.matchAll(/CREATE\s+TABLE\s+IF\s+NOT\s+EXISTS\s+([a-z0-9_]+)/gi)];
+const domainTables = tableMatches.map((m) => m[1]!).filter((name) => name !== "_meta");
+if (domainTables.length > 9) {
+  violations.push(
+    `packages/core/src/store.ts: schema table ceiling exceeded (${domainTables.length} > 9): [${domainTables.join(", ")}]`,
+  );
+}
+
 if (violations.length > 0) {
   console.error("v2 boundary check FAILED:");
   for (const v of violations) console.error(`  - ${v}`);
@@ -63,5 +73,5 @@ if (violations.length > 0) {
 }
 
 console.log(
-  "v2 boundary check passed: @openscout/core has 0 legacy/adapter/mesh imports, 0 hardcoded names, and 0 SELECT *; mesh & adapters have 0 legacy runtime imports.",
+  `v2 boundary check passed: @openscout/core has 0 legacy/adapter/mesh imports, 0 hardcoded names, 0 SELECT *, ${domainTables.length}/9 domain tables; mesh & adapters have 0 legacy runtime imports.`,
 );
