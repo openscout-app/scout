@@ -47,6 +47,9 @@ function resolveBundledBrokerDaemon(): Promise<string | null> {
             target: "bun",
             format: "esm",
             naming: "broker-daemon.mjs",
+            // Bun otherwise folds the test guard to false. Keep the fixture's
+            // launch budget in its isolated support directory at normal pressure.
+            define: { "process.env.NODE_ENV": JSON.stringify("test") },
           }),
           Bun.build({
             entrypoints: [join(runtimeDir, "src", "broker-health-responder-worker-entry.ts")],
