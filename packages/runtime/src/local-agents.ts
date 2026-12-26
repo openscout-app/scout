@@ -236,7 +236,18 @@ import {
   buildBackgroundInvocationPrompt,
   buildPlainAcpInvocationPrompt,
   withScoutTaskMarker,
-} from "./local-agents/invocation-prompt.js";
+  titleCaseLocalAgentName,
+  type LocalAgentSystemPromptTemplateContext,
+  buildLocalAgentBasePrompt,
+  buildLocalAgentProjectContextPrompt,
+  buildLocalAgentCollaborationPrompt,
+  buildLocalAgentTmuxProtocolPrompt,
+  buildLocalAgentDirectProtocolPrompt,
+  buildLocalAgentSystemPromptTemplate,
+  operatorAugmentDefaultsForDefinitionId,
+  buildLegacySimpleRelayPrompt,
+  buildLegacyBrokerBackedRelayPrompt,
+} from "./local-agents/prompts.js";
 import {
   isLocalAgentSessionAlive,
   isLocalAgentSessionAliveAsync,
@@ -269,19 +280,6 @@ import {
   tmuxPaneTailShowsHarnessActivity,
   antigravityPaneTailShowsSpinner,
 } from "./local-agents/tmux-composer.js";
-import {
-  titleCaseLocalAgentName,
-  type LocalAgentSystemPromptTemplateContext,
-  buildLocalAgentBasePrompt,
-  buildLocalAgentProjectContextPrompt,
-  buildLocalAgentCollaborationPrompt,
-  buildLocalAgentTmuxProtocolPrompt,
-  buildLocalAgentDirectProtocolPrompt,
-  buildLocalAgentSystemPromptTemplate,
-  operatorAugmentDefaultsForDefinitionId,
-  buildLegacySimpleRelayPrompt,
-  buildLegacyBrokerBackedRelayPrompt,
-} from "./local-agents/system-prompt.js";
 
 export {
   type LocalAgentRecord,
@@ -324,7 +322,10 @@ export {
   buildAttachedSessionInvocationPrompt,
   buildBackgroundInvocationPrompt,
   buildPlainAcpInvocationPrompt,
-} from "./local-agents/invocation-prompt.js";
+  buildLocalAgentSystemPromptTemplate,
+  resolveOperatorAugmentAgentName,
+  buildOperatorAugmentSystemPromptTemplate,
+} from "./local-agents/prompts.js";
 export {
   isLocalAgentSessionAlive,
   isLocalAgentSessionAliveAsync,
@@ -342,11 +343,6 @@ export {
   tmuxPaneTailComposerState,
   tmuxVerifyDeadlineMs,
 } from "./local-agents/tmux-composer.js";
-export {
-  buildLocalAgentSystemPromptTemplate,
-  resolveOperatorAugmentAgentName,
-  buildOperatorAugmentSystemPromptTemplate,
-} from "./local-agents/system-prompt.js";
 
 const MODULE_DIRECTORY = dirname(fileURLToPath(import.meta.url));
 const OPENSCOUT_REPO_ROOT = resolve(MODULE_DIRECTORY, "..", "..", "..");
@@ -625,19 +621,6 @@ async function writeLocalAgentRegistry(registry: Record<string, LocalAgentRecord
 
   await writeRelayAgentOverrides(nextOverrides);
 }
-
-// Load each provider wrapper only when dispatch selects it. Keep the shared ACP
-// worker lifecycle eager so idle and shutdown still use the same pool.
-const invokeGrokAcpAgent: typeof import("./grok-acp-invocation.js").invokeGrokAcpAgent = async (options) =>
-  (await import("./grok-acp-invocation.js")).invokeGrokAcpAgent(options);
-const invokeKimiAcpAgent: typeof import("./kimi-acp-invocation.js").invokeKimiAcpAgent = async (options) =>
-  (await import("./kimi-acp-invocation.js")).invokeKimiAcpAgent(options);
-const invokeCursorAcpAgent: typeof import("./cursor-acp-invocation.js").invokeCursorAcpAgent = async (options) =>
-  (await import("./cursor-acp-invocation.js")).invokeCursorAcpAgent(options);
-const invokeOpencodeAcpAgent: typeof import("./opencode-acp-invocation.js").invokeOpencodeAcpAgent = async (options) =>
-  (await import("./opencode-acp-invocation.js")).invokeOpencodeAcpAgent(options);
-const invokeDevinAcpAgent: typeof import("./devin-acp-invocation.js").invokeDevinAcpAgent = async (options) =>
-  (await import("./devin-acp-invocation.js")).invokeDevinAcpAgent(options);
 
 const acpAdapterByTransport = {
   grok_acp: "grok-acp",
@@ -5391,6 +5374,7 @@ export async function invokeLocalAgentEndpoint(
 
   if (!existing && (endpoint.transport === "grok_acp" || endpoint.transport === "antigravity_acp")) {
     const antigravity = endpoint.transport === "antigravity_acp";
+    const { invokeGrokAcpAgent } = await import("./local-agents/acp-providers.js");
     const invoke = antigravity ? invokeAntigravityAcpAgent : invokeGrokAcpAgent;
     const cwd = endpoint.cwd ?? endpoint.projectRoot ?? process.cwd();
     const sessionId = endpointRuntimeInstanceId(endpoint);
@@ -5422,6 +5406,7 @@ export async function invokeLocalAgentEndpoint(
   if (!existing && endpoint.transport === "kimi_acp") {
     const cwd = endpoint.cwd ?? endpoint.projectRoot ?? process.cwd();
     const sessionId = endpointRuntimeInstanceId(endpoint);
+    const { invokeKimiAcpAgent } = await import("./local-agents/acp-providers.js");
     const result = await invokeKimiAcpAgent({
       sessionId,
       poolKey: endpoint.id,
@@ -5447,6 +5432,7 @@ export async function invokeLocalAgentEndpoint(
     const cwd = endpoint.cwd ?? endpoint.projectRoot ?? process.cwd();
     const sessionId = endpointRuntimeInstanceId(endpoint);
     const model = endpointMetadataString(endpoint, "model");
+    const { invokeOpencodeAcpAgent } = await import("./local-agents/acp-providers.js");
     const result = await invokeOpencodeAcpAgent({
       sessionId,
       poolKey: endpoint.id,
@@ -5473,6 +5459,7 @@ export async function invokeLocalAgentEndpoint(
     const cwd = endpoint.cwd ?? endpoint.projectRoot ?? process.cwd();
     const sessionId = endpointRuntimeInstanceId(endpoint);
     const model = endpointMetadataString(endpoint, "model");
+    const { invokeDevinAcpAgent } = await import("./local-agents/acp-providers.js");
     const result = await invokeDevinAcpAgent({
       sessionId,
       poolKey: endpoint.id,
@@ -5498,6 +5485,7 @@ export async function invokeLocalAgentEndpoint(
   if (!existing && endpoint.transport === "cursor_acp") {
     const cwd = endpoint.cwd ?? endpoint.projectRoot ?? process.cwd();
     const sessionId = endpointRuntimeInstanceId(endpoint);
+    const { invokeCursorAcpAgent } = await import("./local-agents/acp-providers.js");
     const result = await invokeCursorAcpAgent({
       sessionId,
       poolKey: endpoint.id,
@@ -5668,6 +5656,13 @@ export async function invokeLocalAgentEndpoint(
       endpointModel,
       endpointMetadataString(endpoint, "reasoningEffort"),
     );
+    const {
+      invokeGrokAcpAgent,
+      invokeKimiAcpAgent,
+      invokeOpencodeAcpAgent,
+      invokeDevinAcpAgent,
+      invokeCursorAcpAgent,
+    } = await import("./local-agents/acp-providers.js");
     const result = onlineRecord.transport === "grok_acp"
       ? await invokeGrokAcpAgent({
         ...commonOptions,
