@@ -11,6 +11,7 @@ import {
 } from "node:fs";
 import { basename, resolve } from "node:path";
 
+import { CodexRealtime, decodeRealtimeItem } from "./adapters/codex/realtime.js";
 import { projectCodexAssistantText } from "./adapters/codex/host-metadata.js";
 
 export const DEFAULT_TASK_TAIL_MAX_MESSAGES = 20;
@@ -689,6 +690,7 @@ function parseCodexLines(
   const candidates: CandidateMessage[] = [];
   const observedTaskIds = new Set<string>();
   let currentTurnId = initialTurnId;
+  const voice = new CodexRealtime();
 
   for (const line of lines) {
     if (line.partial) {
@@ -722,72 +724,46 @@ function parseCodexLines(
       }
       continue;
     }
-    if (entryType === "event_msg") {
-      const payloadType = nonEmptyString(payload.type);
-      if (payloadType === "task_started") {
-        currentTurnId = nonEmptyString(payload.turn_id) ?? currentTurnId;
-        continue;
-      }
-      if (payloadType === "task_complete") {
-        currentTurnId = undefined;
-        continue;
-      }
-      const role: TaskTailRole | null = payloadType === "user_message"
-        ? "user"
-        : payloadType === "agent_message" && isFinalAssistantPhase(payload.phase)
-          ? "assistant"
-          : null;
-      if (!role || typeof payload.message !== "string") {
-        continue;
-      }
-      let text = payload.message.trim();
-      if (role === "assistant") {
-        text = projectCodexAssistantText(text).text;
-      } else {
-        text = projectCodexUserText(text);
-      }
-      if (!text) {
-        continue;
-      }
-      const turnId = candidateTurnId(payload, currentTurnId);
-      const sourceId = nonEmptyString(payload.id) ?? nonEmptyString(record.id);
-      candidates.push({
-        message: {
-          id: sourceId ?? derivedMessageId(taskId, role, turnId, line.startOffset, text),
-          role,
-          text,
-          ...(timestampString(record.timestamp) ? { timestamp: timestampString(record.timestamp) } : {}),
-          ...(turnId ? { turnId } : {}),
-        },
-        dedupeKey: messageFingerprint(role, turnId, text),
-        priority: 1,
-        startOffset: line.startOffset,
-        endOffset: line.endOffset,
-      });
+    if (entryType === "event_msg" && payload.type === "task_started") {
+      currentTurnId = nonEmptyString(payload.turn_id) ?? currentTurnId;
       continue;
     }
-    if (entryType !== "response_item" || payload.type !== "message") {
-      continue;
-    }
-    const role = payload.role === "user"
-      ? "user"
-      : payload.role === "assistant" && isFinalAssistantPhase(payload.phase)
-        ? "assistant"
-        : null;
-    if (!role) {
-      continue;
-    }
-    let text = contentText(payload.content, role);
-    if (role === "assistant") {
-      text = projectCodexAssistantText(text).text;
-    } else {
-      text = projectCodexUserText(text);
-    }
-    if (!text) {
+    if (entryType === "event_msg" && payload.type === "task_complete") {
+      currentTurnId = undefined;
+      voice.boundary();
       continue;
     }
     const turnId = candidateTurnId(payload, currentTurnId);
     const sourceId = nonEmptyString(payload.id) ?? nonEmptyString(record.id);
+    const event = entryType === "event_msg";
+    let role: TaskTailRole;
+    let text: string;
+    if (entryType === "realtime_item") {
+      const item = decodeRealtimeItem(payload);
+      const speech = item && voice.observe(item, turnId);
+      if (!speech) continue;
+      ({ role, text } = speech);
+    } else {
+      if (event && (payload.type === "user_message" || payload.type === "agent_message")
+        && typeof payload.message === "string") {
+        role = payload.type === "user_message" ? "user" : "assistant";
+        text = payload.message.trim();
+      } else if (entryType === "response_item" && payload.type === "message"
+        && (payload.role === "user" || payload.role === "assistant")) {
+        role = payload.role;
+        text = contentText(payload.content, role);
+      } else {
+        continue;
+      }
+      if (role === "assistant") {
+        const projected = voice.assistant(text, sourceId, turnId);
+        if (projected?.kind === "activity" || (!projected && !isFinalAssistantPhase(payload.phase))) continue;
+        text = projectCodexAssistantText(projected?.text ?? text).text;
+      } else {
+        text = voice.user(text, sourceId, turnId) ?? projectCodexUserText(text);
+      }
+      if (!text) continue;
+    }
     candidates.push({
       message: {
         id: sourceId ?? derivedMessageId(taskId, role, turnId, line.startOffset, text),
@@ -796,8 +772,10 @@ function parseCodexLines(
         ...(timestampString(record.timestamp) ? { timestamp: timestampString(record.timestamp) } : {}),
         ...(turnId ? { turnId } : {}),
       },
-      dedupeKey: messageFingerprint(role, turnId, text),
-      priority: 2,
+      dedupeKey: entryType === "realtime_item"
+        ? messageFingerprint(role, sourceId, "voice")
+        : messageFingerprint(role, turnId, text),
+      priority: event ? 1 : 2,
       startOffset: line.startOffset,
       endOffset: line.endOffset,
     });

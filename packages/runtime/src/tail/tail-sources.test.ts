@@ -696,6 +696,28 @@ describe("tail transcript sources", () => {
     expect(asked?.prompt?.words).toBe("Tighten the header.");
   });
 
+  test("projects voice before clipping Codex summaries and retains the raw record", () => {
+    const ctx = makeContext("codex", {
+      source: "codex", transcriptPath: "rollout.jsonl", sessionId: "voice", cwd: null,
+      project: "sample", harness: "unattributed", mtimeMs: 1, size: 1,
+    });
+    ctx.state = {};
+    const parse = (type: string, payload: object) => CodexSource.parseLine(JSON.stringify({ type, payload }), ctx);
+    expect(parse("realtime_item", { type: "frame", id: "a", channels: { voice_transcript: { role: "assistant", text: "Ready" } } }))
+      .toMatchObject({ kind: "assistant", summary: "Ready" });
+    const input = "<realtime_delegation><input>Start</input></realtime_delegation>";
+    expect(parse("response_item", { type: "message", role: "user", content: input })).toMatchObject({ kind: "user", summary: "Start" });
+    expect(parse("response_item", { type: "message", role: "assistant", content: "[STATUS] saving" }))
+      .toMatchObject({ kind: "system", summary: "saving" });
+    parse("realtime_item", { type: "bem_item_promoted", turn_id: "t", item_id: "m", presentation: { type: "inline_markdown" } });
+    const text = "[COMPLETE]\n::codex-realtime-inline{}\n**Saved**";
+    const item = { type: "AgentMessage", id: "m", content: [{ text }] };
+    expect(parse("event_msg", { type: "item_completed", item, turn_id: "t" }))
+      .toMatchObject({ kind: "assistant", summary: "**Saved**", raw: { payload: { item } } });
+    const mirror = parse("response_item", { type: "message", role: "assistant", id: "m", content: text });
+    expect(isTailNoiseEvent(mirror!)).toBe(true);
+  });
+
   test("shows why a Codex task failed", () => {
     const parse = (payload: Record<string, unknown>) => CodexSource.parseLine(
       JSON.stringify({ timestamp: "2026-12-18T15:00:00.000Z", type: "event_msg", payload }),
