@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterAll, afterEach, describe, expect, test } from "bun:test";
 import { isIdempotentMessageRetry } from "../../../../../runtime/src/broker-message-idempotency.ts";
 import type { MessageRecord } from "@openscout/protocol";
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
@@ -233,6 +233,11 @@ afterEach(() => {
   }
   registerActiveScoutBrokerService(null);
   globalThis.fetch = originalFetch;
+});
+
+// Catalog initialization can finish after a case returns and recreate its
+// support directory. Each case has its own home. Retire them together.
+afterAll(() => {
   for (const directory of testDirectories) {
     rmSync(directory, { recursive: true, force: true });
   }
@@ -2178,9 +2183,8 @@ describe("askScoutQuestion", () => {
   }, 15000);
 
   test("prefers the current project agent over a stale worktree alias", async () => {
-    useIsolatedOpenScoutHome();
-
-    const workspaceRoot = join(tmpdir(), "openscout-current-project");
+    const home = useIsolatedOpenScoutHome();
+    const workspaceRoot = join(home, "openscout-current-project");
     const currentRoot = join(workspaceRoot, "openscout");
     const staleRoot = join(workspaceRoot, "openscout-pr9-merge");
     mkdirSync(join(currentRoot, ".git"), { recursive: true });

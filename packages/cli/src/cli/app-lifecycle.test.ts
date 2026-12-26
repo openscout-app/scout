@@ -1,5 +1,5 @@
-import { describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, utimesSync, writeFileSync } from "node:fs";
+import { afterAll, describe, expect, test } from "bun:test";
+import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -27,6 +27,9 @@ import {
   verifyTree,
 } from "./app-lifecycle.ts";
 
+const fixtureRoot = mkdtempSync(join(tmpdir(), "scout-lifecycle-"));
+afterAll(() => rmSync(fixtureRoot, { recursive: true, force: true }));
+
 /**
  * Real checkouts on disk, because ownership of the supervised tree is decided by
  * finding a real `packages/cli/bin/scoutd` under the bundle's root. A fabricated
@@ -34,7 +37,7 @@ import {
  * cross-checkout tests would pass for the wrong reason.
  */
 function makeCheckout(prefix: string): { root: string; dist: string; scoutd: string } {
-  const root = mkdtempSync(join(tmpdir(), prefix));
+  const root = mkdtempSync(join(fixtureRoot, prefix));
   mkdirSync(join(root, "packages", "cli", "bin"), { recursive: true });
   const scoutd = join(root, "packages", "cli", "bin", "scoutd");
   writeFileSync(scoutd, "#!/bin/sh\n");
@@ -134,7 +137,7 @@ describe("parseProcessTable", () => {
 });
 
 describe("isSuperseded", () => {
-  const binary = join(mkdtempSync(join(tmpdir(), "scout-lifecycle-")), "Scout");
+  const binary = join(fixtureRoot, "Scout");
 
   test("flags a process older than the binary it is running", () => {
     writeFileSync(binary, "#!/bin/sh\n");

@@ -1,8 +1,8 @@
 import { spawnSync as realSpawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { testTempDir } from "../../../../runtime/src/test-support/temp-directory.ts";
 
 import { describe, expect, test } from "bun:test";
 
@@ -18,10 +18,6 @@ import {
 
 const VERSION = "9.8.7";
 
-function tempDir(prefix: string): string {
-  return mkdtempSync(join(tmpdir(), prefix));
-}
-
 function writeExecutable(path: string): string {
   mkdirSync(join(path, ".."), { recursive: true });
   writeFileSync(path, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
@@ -31,7 +27,7 @@ function writeExecutable(path: string): string {
 
 /** A real tar.gz holding an executable `scout-tui`, as the release workflow packs it. */
 function buildArchive(): Buffer {
-  const dir = tempDir("openscout-tui-archive-");
+  const dir = testTempDir("openscout-tui-archive-");
   writeExecutable(join(dir, "src", "scout-tui"));
   const out = join(dir, "scout-tui.tar.gz");
   const tar = realSpawnSync("tar", ["-czf", out, "-C", join(dir, "src"), "scout-tui"], { timeout: 5_000, killSignal: "SIGKILL" });
@@ -66,13 +62,13 @@ function fakeRelease(routes: Record<string, Route>, hits: string[] = []): TuiCom
 }
 
 function harness(overrides: Partial<TuiCommandDependencies> = {}) {
-  const supportDirectory = tempDir("openscout-tui-support-");
+  const supportDirectory = testTempDir("openscout-tui-support-");
   const calls: Array<{ command: string; args: string[] }> = [];
   const errors: string[] = [];
   const out: string[] = [];
   const context = createScoutCommandContext({
-    env: { PATH: "", HOME: tempDir("openscout-tui-home-") },
-    cwd: tempDir("openscout-tui-cwd-"),
+    env: { PATH: "", HOME: testTempDir("openscout-tui-home-") },
+    cwd: testTempDir("openscout-tui-cwd-"),
     stderr: (line) => errors.push(line),
     stdout: (line: string) => out.push(line),
   });
@@ -98,7 +94,7 @@ function harness(overrides: Partial<TuiCommandDependencies> = {}) {
 
 describe("scout tui resolution order", () => {
   test("SCOUT_TUI_BIN → checkout → PATH → Scout.app → cache → cargo → download", () => {
-    const root = tempDir("openscout-tui-order-");
+    const root = testTempDir("openscout-tui-order-");
     const env: NodeJS.ProcessEnv = { PATH: join(root, "path-bin") };
     const checkout = join(root, "checkout");
     const app = join(root, "Scout.app");

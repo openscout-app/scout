@@ -1,8 +1,8 @@
 import { describe, expect, test } from "bun:test";
 
-import { chmodSync, readFileSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { chmodSync, readFileSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { testTempDir } from "./test-support/temp-directory.js";
 
 import { buildPiRpcCredentialEnv, parsePiRpcLaunchArgs, readPiRpcCredentialFile } from "./pi-rpc";
 
@@ -119,7 +119,7 @@ describe("Pi RPC launch args", () => {
   });
 
   test("reads a private Linux credential file without exposing it as metadata", () => {
-    const home = mkdtempSync(join(tmpdir(), "openscout-pi-credential-"));
+    const home = testTempDir("openscout-pi-credential-");
     const directory = join(home, ".config", "openscout", "credentials");
     mkdirSync(directory, { recursive: true, mode: 0o700 });
     writeFileSync(join(directory, "MINIMAX_API_KEY"), "linux-minimax-token\n", { mode: 0o600 });
@@ -132,7 +132,7 @@ describe("Pi RPC launch args", () => {
   });
 
   test("rejects group-readable Linux credential files", () => {
-    const home = mkdtempSync(join(tmpdir(), "openscout-pi-credential-mode-"));
+    const home = testTempDir("openscout-pi-credential-mode-");
     const directory = join(home, ".config", "openscout", "credentials");
     const path = join(directory, "MINIMAX_API_KEY");
     mkdirSync(directory, { recursive: true, mode: 0o700 });
@@ -150,7 +150,7 @@ describe("Pi RPC launch args", () => {
 describe("Pi tracked invocation capture", () => {
   test("waits past tool-turn narration for agent_end and captures the final result", async () => {
     const { getPiRpcAgentSnapshot, invokePiRpcAgent, shutdownPiRpcAgent, steerPiRpcAgent } = await import("./pi-rpc");
-    const root = mkdtempSync(join(tmpdir(), "scout-pi-rpc-"));
+    const root = testTempDir("scout-pi-rpc-");
     const binary = join(root, "pi");
     writeFileSync(binary, `#!/usr/bin/env node
 require("node:fs").writeFileSync(${JSON.stringify(join(root, "pid"))}, String(process.pid));

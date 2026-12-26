@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
+import { testTempDir } from "./test-support/temp-directory.js";
 import { isolateOpenScoutUserDataForTests } from "./test-user-data-isolation.ts";
 
 isolateOpenScoutUserDataForTests();
@@ -134,7 +135,7 @@ describe("broker service scoutd adapter", () => {
 
   test("resolves the local broker socket for control and advertise URLs on this machine", () => {
     const previousHome = process.env.HOME;
-    const home = mkdtempSync(join(tmpdir(), "openscout-broker-socket-"));
+    const home = testTempDir("openscout-broker-socket-");
     process.env.HOME = home;
     writeLocalConfig({
       version: LOCAL_CONFIG_VERSION,
@@ -164,7 +165,7 @@ describe("broker service scoutd adapter", () => {
   });
 
   test("uses OSN settings over stale local launch environment", async () => {
-    const root = mkdtempSync(join(tmpdir(), "openscout-osn-service-config-"));
+    const root = testTempDir("openscout-osn-service-config-");
     const tailscaleStatus = join(root, "tailscale-status.json");
     writeFileSync(tailscaleStatus, JSON.stringify({
       BackendState: "Running",
@@ -252,7 +253,7 @@ describe("broker service scoutd adapter", () => {
   });
 
   test("resolves the package root from a bundled scout dist runtime module", () => {
-    const root = mkdtempSync(join(tmpdir(), "openscout-runtime-package-"));
+    const root = testTempDir("openscout-runtime-package-");
     const packageRoot = join(root, "scout");
     const moduleDir = join(packageRoot, "dist", "runtime");
 
@@ -265,7 +266,7 @@ describe("broker service scoutd adapter", () => {
   });
 
   test("keeps a source workspace service owned by packages/runtime", () => {
-    const root = mkdtempSync(join(tmpdir(), "openscout-source-runtime-package-"));
+    const root = testTempDir("openscout-source-runtime-package-");
     const cliRoot = join(root, "packages", "cli");
     const runtimeRoot = join(root, "packages", "runtime");
     const moduleDir = join(cliRoot, "dist");
@@ -283,7 +284,7 @@ describe("broker service scoutd adapter", () => {
   });
 
   test("resolves packaged scoutd from the bundled package bin directory", async () => {
-    const root = mkdtempSync(join(tmpdir(), "openscout-packaged-scoutd-"));
+    const root = testTempDir("openscout-packaged-scoutd-");
     const packageRoot = join(root, "scout");
     const scoutd = writeExecutable(join(packageRoot, "bin", "scoutd"));
     writeExecutable(join(root, "path", "scoutd"));
@@ -302,7 +303,7 @@ describe("broker service scoutd adapter", () => {
   });
 
   test("resolves packaged scoutd from a hoisted @openscout/scoutd-darwin-arm64 optionalDependency", async () => {
-    const root = mkdtempSync(join(tmpdir(), "openscout-scoutd-optdep-"));
+    const root = testTempDir("openscout-scoutd-optdep-");
     const packageRoot = join(root, "node_modules", "@openscout", "scout");
     mkdirSync(packageRoot, { recursive: true });
     const platformScoutd = writeExecutable(join(root, "node_modules", "@openscout", "scoutd-darwin-arm64", "bin", "scoutd"));
@@ -324,7 +325,7 @@ describe("broker service scoutd adapter", () => {
   });
 
   test("resolves packaged scoutd from a nested @openscout/scoutd-darwin-arm64 optionalDependency", async () => {
-    const root = mkdtempSync(join(tmpdir(), "openscout-nested-scoutd-"));
+    const root = testTempDir("openscout-nested-scoutd-");
     const packageRoot = join(root, "node_modules", "@openscout", "scout");
     const nestedScoutd = writeExecutable(
       join(packageRoot, "node_modules", "@openscout", "scoutd-darwin-arm64", "bin", "scoutd"),
@@ -346,7 +347,7 @@ describe("broker service scoutd adapter", () => {
   });
 
   test("resolves packaged scoutd from the monorepo CLI package before workspace builds", async () => {
-    const root = mkdtempSync(join(tmpdir(), "openscout-monorepo-scoutd-"));
+    const root = testTempDir("openscout-monorepo-scoutd-");
     mkdirSync(join(root, "crates", "scoutd"), { recursive: true });
     writeFileSync(join(root, "Cargo.toml"), "[workspace]\n");
     writeFileSync(join(root, "crates", "scoutd", "Cargo.toml"), "[package]\nname = \"scoutd\"\n");
@@ -368,7 +369,7 @@ describe("broker service scoutd adapter", () => {
   });
 
   test("resolves scoutd from an explicit environment override", async () => {
-    const root = mkdtempSync(join(tmpdir(), "openscout-scoutd-env-"));
+    const root = testTempDir("openscout-scoutd-env-");
     const scoutd = writeExecutable(join(root, "custom-scoutd"));
 
     const resolved = await withPlatform("darwin", () => withEnv({
@@ -380,7 +381,7 @@ describe("broker service scoutd adapter", () => {
   });
 
   test("does not resolve workspace-built scoutd without an explicit opt-in", async () => {
-    const root = mkdtempSync(join(tmpdir(), "openscout-scoutd-workspace-"));
+    const root = testTempDir("openscout-scoutd-workspace-");
     mkdirSync(join(root, "crates", "scoutd"), { recursive: true });
     writeFileSync(join(root, "Cargo.toml"), "[workspace]\n");
     writeFileSync(join(root, "crates", "scoutd", "Cargo.toml"), "[package]\nname = \"scoutd\"\n");
@@ -401,7 +402,7 @@ describe("broker service scoutd adapter", () => {
   });
 
   test("resolves a workspace-built scoutd binary after opt-in", async () => {
-    const root = mkdtempSync(join(tmpdir(), "openscout-scoutd-workspace-opt-in-"));
+    const root = testTempDir("openscout-scoutd-workspace-opt-in-");
     mkdirSync(join(root, "crates", "scoutd"), { recursive: true });
     writeFileSync(join(root, "Cargo.toml"), "[workspace]\n");
     writeFileSync(join(root, "crates", "scoutd", "Cargo.toml"), "[package]\nname = \"scoutd\"\n");
@@ -455,7 +456,7 @@ describe("runScoutdServiceCommand shell-out", () => {
   });
 
   test("preserves connected native health timeout provenance", async () => {
-    const scoutd = writeExecutable(join(mkdtempSync(join(tmpdir(), "openscout-scoutd-timeout-")), "scoutd"));
+    const scoutd = writeExecutable(join(testTempDir("openscout-scoutd-timeout-"), "scoutd"));
     const result = await withEnv({ OPENSCOUT_SCOUTD_BIN: scoutd }, () =>
       runScoutdServiceCommand("status", config, 45_000, async () => JSON.stringify({
         health: { reachable: true, ok: false, state: "timed_out", checkedAt: 1700000000, durationMs: 1001 },
@@ -464,7 +465,7 @@ describe("runScoutdServiceCommand shell-out", () => {
   });
 
   test("preserves journal failure from the native health response body", async () => {
-    const scoutd = writeExecutable(join(mkdtempSync(join(tmpdir(), "openscout-scoutd-storage-")), "scoutd"));
+    const scoutd = writeExecutable(join(testTempDir("openscout-scoutd-storage-"), "scoutd"));
     const storage = { journal: { state: "failing", since: 1, lastFailedAt: 2, failures: 3, code: "ENOSPC", error: "disk full" } };
     for (const fields of [{ body: JSON.stringify({ ok: true, storage }) }, { storage }]) {
       const result = await withEnv({ OPENSCOUT_SCOUTD_BIN: scoutd }, () =>
@@ -483,7 +484,7 @@ describe("runScoutdServiceCommand shell-out", () => {
   });
 
   test("preserves cached web recovery from native health bodies without another probe", async () => {
-    const scoutd = writeExecutable(join(mkdtempSync(join(tmpdir(), "openscout-scoutd-web-")), "scoutd"));
+    const scoutd = writeExecutable(join(testTempDir("openscout-scoutd-web-"), "scoutd"));
     const services = { web: { state: "running", managed: true, healthy: true, recovery: {
       state: "healthy", checkedAt: 10, lastHealthyAt: 10, consecutiveFailures: 0, automaticRestarts: 1, lastRecovery: null,
     } } };
@@ -558,7 +559,7 @@ describe("runScoutdServiceCommand shell-out", () => {
         detail: "Running the explicitly pinned runtime build.",
       },
     };
-    const scoutd = writeExecutable(join(mkdtempSync(join(tmpdir(), "openscout-scoutd-json-")), "scoutd"));
+    const scoutd = writeExecutable(join(testTempDir("openscout-scoutd-json-"), "scoutd"));
     const result = await withEnv({
       OPENSCOUT_SCOUTD_BIN: scoutd,
       // Unset, so the pin below is the code's default and not this test's env.
@@ -602,14 +603,14 @@ describe("runScoutdServiceCommand shell-out", () => {
     await expect(
       withEnv({
         OPENSCOUT_SCOUTD_BIN: writeExecutable(
-          join(mkdtempSync(join(tmpdir(), "openscout-scoutd-malformed-")), "scoutd"),
+          join(testTempDir("openscout-scoutd-malformed-"), "scoutd"),
         ),
       }, () => runScoutdServiceCommand("status", config, 45_000, async () => "not json at all")),
     ).rejects.toThrow(/returned non-JSON stdout/);
   });
 
   test("propagates scoutd runner failures", async () => {
-    const scoutd = writeExecutable(join(mkdtempSync(join(tmpdir(), "openscout-scoutd-fail-")), "scoutd"));
+    const scoutd = writeExecutable(join(testTempDir("openscout-scoutd-fail-"), "scoutd"));
     await expect(
       withEnv({ OPENSCOUT_SCOUTD_BIN: scoutd }, () =>
         runScoutdServiceCommand("start", config, 45_000, async () => {
@@ -619,7 +620,7 @@ describe("runScoutdServiceCommand shell-out", () => {
   });
 
   test("refuses to activate a runtime older than the control-plane database", async () => {
-    const controlHome = mkdtempSync(join(tmpdir(), "openscout-newer-schema-"));
+    const controlHome = testTempDir("openscout-newer-schema-");
     const database = new Database(join(controlHome, "control-plane.sqlite"));
     database.exec(`PRAGMA user_version = ${CONTROL_PLANE_SCHEMA_VERSION + 1}`);
     database.close();
@@ -649,11 +650,11 @@ describe("runScoutdServiceCommand shell-out", () => {
   });
 
   test("keeps inspection and recovery commands available with a newer database", async () => {
-    const controlHome = mkdtempSync(join(tmpdir(), "openscout-newer-schema-status-"));
+    const controlHome = testTempDir("openscout-newer-schema-status-");
     const database = new Database(join(controlHome, "control-plane.sqlite"));
     database.exec(`PRAGMA user_version = ${CONTROL_PLANE_SCHEMA_VERSION + 1}`);
     database.close();
-    const scoutd = writeExecutable(join(mkdtempSync(join(tmpdir(), "openscout-scoutd-status-")), "scoutd"));
+    const scoutd = writeExecutable(join(testTempDir("openscout-scoutd-status-"), "scoutd"));
     const runnerCalls: string[] = [];
 
     await withEnv({ OPENSCOUT_SCOUTD_BIN: scoutd }, async () => {
@@ -675,7 +676,7 @@ describe("runScoutdServiceCommand shell-out", () => {
 
   test("rejects a runaway child without hanging", async () => {
     const scoutd = writeExecutableScript(
-      join(mkdtempSync(join(tmpdir(), "openscout-scoutd-hangs-")), "scoutd-hangs"),
+      join(testTempDir("openscout-scoutd-hangs-"), "scoutd-hangs"),
       "#!/bin/sh\n/bin/sleep 5\n",
     );
     const started = Date.now();
@@ -735,7 +736,7 @@ describe("tmp support directory handling", () => {
   });
 
   test("a non-prod instance derives its own label, socket and control home", async () => {
-    const home = mkdtempSync(join(tmpdir(), "scout-broker-instance-"));
+    const home = testTempDir("scout-broker-instance-");
     await withEnv({
       HOME: home,
       OPENSCOUT_INSTANCE: "dev",
