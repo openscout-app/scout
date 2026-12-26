@@ -2,20 +2,11 @@
 
 `scout mcp` ships eight interactive **SEP-1865 MCP Apps** (`ui://scout/*`) bundled directly inside the CLI. When an MCP Apps host calls standard Scout tools (`ask`, `session_radar`, `message_inbox`, `scua_screenshot`, `decision_read`, `board_read`, `show`, `artifact_view`), the host renders live interactive cards inline or in a persistent side pane. CLI and TUI hosts ignore `_meta.ui` and receive the same plain-text and `structuredContent` receipts with zero UI overhead.
 
-```text
-                           plugins/shared/  (single canonical source)
-                              │  bun run build:plugins / deploy:plugins
-   ┌──────────────┬───────────┼───────────┬──────────┬──────────┬──────────┬──────────┐
-   ▼              ▼           ▼           ▼          ▼          ▼          ▼          ▼
-antigravity  claude-code  claude-desk  t3-code    cursor     codex     opencode    hermes
-profile: ui  profile: ui  profile: ui  profile:ui profile:ui codex     cli         cli
-   └──────────────┴───────────┴───────────┴──────────┴──────────┴──────────┴──────────┘
-                                          │ stdio
-                                          ▼
-                                     scout mcp
-                        8 ui://scout/* SEP-1865 MCP Apps
-                    13 zero-token app-only snapshot/control tools
-```
+The Antigravity plugin adds lifecycle hooks, the Scout Events sidecar and
+the `scout-listener` subagent. Its [MCP config](../plugins/antigravity/mcp_config.json)
+declares only `scout-chat-hosted` (`https://chat.openscout.app/mcp`). The
+universal core `scout mcp` server provides local tools separately.
+Deploy it with `bun run deploy:plugins --host antigravity`.
 
 ## Available MCP Apps
 
@@ -80,7 +71,7 @@ Configure `OPENSCOUT_MCP_PROFILE` based on whether the host renders SEP-1865 UI 
 | Codex | `default,chat,routing,operator,tasks` | The CLI profile's tools. Codex renders the inline cards, including the board page. |
 | CLI and TUI hosts (OpenCode, Hermes, headless agents) | `default,chat,routing,operator,tasks` | Keeps context lean; tools still return full plain-text and `structuredContent` receipts. |
 
-The `tasks` group is Scout's board: `board_read`, `board_plan`, `task_claim`, `task_checkpoint`, `task_renew` and `task_release`. It is what `/board` uses in every generated plugin. The Vercel Board viewer (`show_board_inline`, `view_board`, `vb_*`) is the separate `board` group, which no generated plugin loads. The Antigravity plugin is listener-only and ships no Scout MCP profile.
+The `tasks` group is Scout's board: `board_read`, `board_plan`, `task_claim`, `task_checkpoint`, `task_renew` and `task_release`. It powers `/board` on hosts that load this group. The Vercel Board viewer (`show_board_inline`, `view_board`, `vb_*`) is the separate `board` group, which no generated plugin loads.
 
 ## Single-source ADE plugins and deployment wrapper
 

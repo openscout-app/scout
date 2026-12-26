@@ -1,6 +1,7 @@
 # Threads for a persistent agent
 
-Status: in progress on branch `agent-threads`. Slices are marked as they land.
+Status: Core thread routing, keyed Claude forks, parent receipts and
+`scout agent threading` have shipped. App views are separate.
 
 ## Outcome
 

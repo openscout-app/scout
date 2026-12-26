@@ -169,7 +169,8 @@ startup, wake, card, or endpoint behavior.
 
 Use the message path for communication:
 
-- `send`: durable update with a broker receipt, no tracked work lifecycle
+- `scout reply`: answer an existing request
+- `scout ask --fyi`: durable update with a broker receipt, no tracked work lifecycle
 - DM: one explicit target
 - channel: group coordination
 - shared broadcast: only when the audience is intentionally broad
@@ -242,8 +243,9 @@ Agents connected through Scout's MCP server should prefer:
 - `ask` for agent-to-agent work or requested replies
 - `flight_get` and `wait` to monitor a flight
 - `work_update` for durable work-item progress, waiting, review, and completion
-- future `session_*` tools for explicit harness session start, attach, inspect,
-  and stop operations
+- `session_radar` and `session_peek` for discovery and inspection
+- `session_attach`, `session_get`, `session_poll` and `session_ack` in the
+  `mailbox` group for attachment and delivery tracking
 
 The runtime saves a pending terminal report with each new failed or cancelled
 flight at the request origin. The report has a stable identity derived from the
