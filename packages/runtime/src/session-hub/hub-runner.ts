@@ -5,7 +5,9 @@ import { basename, dirname, join } from "node:path";
 import { gunzipSync } from "node:zlib";
 import WebSocket from "ws";
 
+import { HUB_COMMAND_KINDS } from "@openscout/protocol";
 import type {
+  HubCommandKind,
   HubCommandRecord,
   HubEventInput,
   HubHookEnvelope,
@@ -29,6 +31,10 @@ export interface HubCommandExecutionResult {
   ok: boolean;
   error?: string;
 }
+
+/** Why a runner with no executor refuses a command. The Hub shows this to the person who sent it. */
+export const HUB_RUNNER_READ_ONLY_ERROR =
+  "This runner is read-only: it reports the session but cannot send turns, answer permissions, or cancel.";
 
 export type HubCommandExecutor = (
   sessionId: string,
@@ -56,7 +62,10 @@ export interface SessionHubRunnerOptions {
   socketPath?: string;
   spoolDir?: string;
   supportDirectory?: string;
+  /** Executes Hub commands on this host. Without it the runner is read-only and says so in `runner.hello`. */
   onCommand?: HubCommandExecutor;
+  /** The kinds `onCommand` handles. Defaults to every kind when `onCommand` is set. */
+  commandKinds?: readonly HubCommandKind[];
   onError?: (error: Error, context?: string) => void;
   fetchImpl?: typeof fetch;
   now?: () => number;
@@ -90,7 +99,7 @@ const DEFAULT_HEARTBEAT_INTERVAL_MS = 20_000;
 const DEFAULT_INITIAL_RECONNECT_MS = 250;
 const DEFAULT_MAX_RECONNECT_MS = 30_000;
 const DEFAULT_SPOOL_POLL_MS = 2_000;
-const MAX_ACKED_COMMAND_IDS = 1_000;
+const MAX_ACKED_COMMANDS = 1_000;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
@@ -113,7 +122,8 @@ class SessionRunnerConnection {
   private pendingEventIds = new Set<string>();
   private inFlightEvents: HubEventInput[] | null = null;
   private inFlightOverWebSocket = false;
-  private ackedCommandIds = new Set<string>();
+  /** Outcome per command id, so a redelivered command repeats its first answer. */
+  private commandOutcomes = new Map<string, HubCommandExecutionResult>();
   private readyResolvers: Array<() => void> = [];
   private drainResolvers: Array<() => void> = [];
 
@@ -310,6 +320,7 @@ class SessionRunnerConnection {
         ...(this.details.gitBranch ? { gitBranch: this.details.gitBranch } : {}),
         ...(this.details.gitHead ? { gitHead: this.details.gitHead } : {}),
         ...(this.details.shadowRef ? { shadowRef: this.details.shadowRef } : {}),
+        commands: [...this.runner.commandKinds],
       };
       this.sendFrame(hello);
       this.startHeartbeat();
@@ -414,8 +425,9 @@ class SessionRunnerConnection {
 
   private async dispatchCommand(command: HubCommandRecord): Promise<void> {
     if (!command || typeof command.cmdId !== "string" || !command.cmdId) return;
-    if (this.ackedCommandIds.has(command.cmdId)) {
-      this.sendFrame({ type: "cmd.ack", cmdId: command.cmdId, ok: true });
+    const settled = this.commandOutcomes.get(command.cmdId);
+    if (settled) {
+      this.sendCommandAck(command.cmdId, settled);
       return;
     }
 
@@ -425,7 +437,10 @@ class SessionRunnerConnection {
       const executor = this.runner.onCommand;
       if (!executor) {
         ok = false;
-        errorMessage = "no command executor configured on runner";
+        errorMessage = HUB_RUNNER_READ_ONLY_ERROR;
+      } else if (!this.runner.commandKinds.includes(command.kind)) {
+        ok = false;
+        errorMessage = `This runner does not support ${command.kind}.`;
       } else {
         const result = await executor(this.sessionId, command);
         if (result && typeof result.ok === "boolean") {
@@ -438,17 +453,21 @@ class SessionRunnerConnection {
       errorMessage = error instanceof Error ? error.message : String(error);
     }
 
-    this.ackedCommandIds.add(command.cmdId);
-    if (this.ackedCommandIds.size > MAX_ACKED_COMMAND_IDS) {
-      const first = this.ackedCommandIds.values().next().value;
-      if (first) this.ackedCommandIds.delete(first);
+    const outcome: HubCommandExecutionResult = { ok, ...(errorMessage ? { error: errorMessage } : {}) };
+    this.commandOutcomes.set(command.cmdId, outcome);
+    if (this.commandOutcomes.size > MAX_ACKED_COMMANDS) {
+      const first = this.commandOutcomes.keys().next().value;
+      if (first) this.commandOutcomes.delete(first);
     }
+    this.sendCommandAck(command.cmdId, outcome);
+  }
 
+  private sendCommandAck(cmdId: string, outcome: HubCommandExecutionResult): void {
     this.sendFrame({
       type: "cmd.ack",
-      cmdId: command.cmdId,
-      ok,
-      ...(errorMessage ? { error: errorMessage } : {}),
+      cmdId,
+      ok: outcome.ok,
+      ...(outcome.error ? { error: outcome.error } : {}),
     });
   }
 
@@ -557,6 +576,7 @@ export class SessionHubRunner {
   readonly socketPath: string;
   readonly spoolDir: string;
   readonly onCommand?: HubCommandExecutor;
+  readonly commandKinds: readonly HubCommandKind[];
   readonly fetchImpl: typeof fetch;
   readonly now: () => number;
   readonly flushIntervalMs: number;
@@ -588,6 +608,7 @@ export class SessionHubRunner {
     this.spoolDir = options.spoolDir
       ?? resolveSessionHubSpoolDir({ supportDirectory: options.supportDirectory });
     this.onCommand = options.onCommand;
+    this.commandKinds = options.onCommand ? [...(options.commandKinds ?? HUB_COMMAND_KINDS)] : [];
     this.onError = options.onError;
     this.fetchImpl = options.fetchImpl ?? fetch;
     this.now = options.now ?? Date.now;

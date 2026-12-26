@@ -159,6 +159,11 @@ export interface HubRunnerHelloFrame {
   gitBranch?: string;
   gitHead?: string;
   shadowRef?: string;
+  /**
+   * Command kinds this runner can execute. Empty or absent means the runner is
+   * read-only: it reports the session and refuses every command.
+   */
+  commands?: HubCommandKind[];
 }
 
 export interface HubRunnerEventsPushFrame {

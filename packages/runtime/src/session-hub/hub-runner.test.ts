@@ -13,8 +13,10 @@ import type {
 import { pruneStateStorageBudget } from "../state-storage-budget.js";
 import {
   deliverHookToLocalRunner,
+  HUB_RUNNER_READ_ONLY_ERROR,
   isLocalHubIngestSocketReady,
   SessionHubRunner,
+  type SessionHubRunnerOptions,
 } from "./hub-runner.js";
 
 const tempDirs: string[] = [];
@@ -383,6 +385,67 @@ describe("SessionHubRunner end-to-end", () => {
 
     await runner.waitUntilDrained("sess_e2e");
     expect(runner.getSessionSnapshot("sess_e2e")?.lastSeq).toBe(4);
+  });
+
+  function commandRunner(mock: MockHubServer, token: string, options: Partial<SessionHubRunnerOptions>) {
+    const runner = new SessionHubRunner({
+      hubUrl: mock.hubUrl,
+      token,
+      hostId: "host_cmd",
+      hostLabel: "workstation",
+      ownerId: "owner_1",
+      spaceId: "space_main",
+      supportDirectory: makeTempDir("scout-hub-cmd-"),
+      flushIntervalMs: 10,
+      heartbeatIntervalMs: 0,
+      initialReconnectMs: 20,
+      reconnectJitterRatio: 0,
+      spoolPollIntervalMs: 0,
+      httpFallback: false,
+      ...options,
+    });
+    cleanups.push(() => runner.stop());
+    return runner;
+  }
+  const permission = (cmdId: string): HubCommandRecord => ({
+    cmdId, kind: "permission.decide", payload: { requestId: "req_1", decision: "allow" }, createdAt: 1,
+  });
+
+  test("without an executor it declares no commands, refuses with a reason, and repeats the refusal on redelivery", async () => {
+    const token = "osbr_read_only_token";
+    const mock = startMockSessionHub(token);
+    const runner = commandRunner(mock, token, {});
+    runner.enqueueEvents("sess_ro", [{ eventId: "ev_1", kind: "session.status", payload: { status: "running" }, at: 1 }]);
+    await runner.waitUntilDrained("sess_ro");
+    expect(mock.hellos[0]?.frame.commands).toEqual([]);
+
+    const refusal = { sessionId: "sess_ro", cmdId: "cmd_1", ok: false, error: HUB_RUNNER_READ_ONLY_ERROR };
+    mock.dispatchCommand("sess_ro", permission("cmd_1"));
+    await waitFor(() => mock.cmdAcks.length === 1, 3_000, "first refusal");
+    // The Hub redelivers when an ack is lost. The answer must not turn into a success.
+    mock.dispatchCommand("sess_ro", permission("cmd_1"));
+    await waitFor(() => mock.cmdAcks.length === 2, 3_000, "repeated refusal");
+    expect(mock.cmdAcks).toEqual([refusal, refusal]);
+  });
+
+  test("declares only the command kinds its executor handles and refuses the rest", async () => {
+    const token = "osbr_partial_token";
+    const mock = startMockSessionHub(token);
+    const executed: string[] = [];
+    const runner = commandRunner(mock, token, {
+      commandKinds: ["turn.send"],
+      onCommand: (_sessionId, command) => { executed.push(command.kind); return { ok: true }; },
+    });
+    runner.enqueueEvents("sess_partial", [{ eventId: "ev_1", kind: "session.status", payload: { status: "running" }, at: 1 }]);
+    await runner.waitUntilDrained("sess_partial");
+    expect(mock.hellos[0]?.frame.commands).toEqual(["turn.send"]);
+
+    mock.dispatchCommand("sess_partial", permission("cmd_1"));
+    mock.dispatchCommand("sess_partial", { cmdId: "cmd_2", kind: "turn.send", payload: { text: "go" }, createdAt: 2 });
+    await waitFor(() => mock.cmdAcks.length === 2, 3_000, "acks");
+    expect(mock.cmdAcks[0]).toMatchObject({ cmdId: "cmd_1", ok: false, error: "This runner does not support permission.decide." });
+    expect(mock.cmdAcks[1]).toEqual({ sessionId: "sess_partial", cmdId: "cmd_2", ok: true });
+    expect(executed).toEqual(["turn.send"]);
   });
 
   test("spools hooks when runner is offline and drains them on startup + supports HTTP fallback", async () => {
