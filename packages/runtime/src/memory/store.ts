@@ -16,6 +16,7 @@ import {
   type ScopeTaxonomy,
 } from "@openscout/protocol";
 
+import { isCodingAgentHost } from "../coding-agent-host.js";
 import { ftsRowidForChunk as ftsRowidForId } from "../knowledge/chunk-fts-rowid.js";
 import { resolveOpenScoutHomeForEnv } from "../support-paths.js";
 
@@ -42,7 +43,17 @@ export const MEMORY_LEGACY_DB_FILENAME = "memory.sqlite";
 export const MEMORY_LEGACY_MIGRATION_MARKER = "legacy-migration.json";
 export const MEMORY_HOT_BLOCK_DEFAULT_BYTES = { operator: 1536, project: 3072, role: 3072 } as const;
 
+/** Authority comes from the trusted adapter, never from entry fields or the owner. */
+export type MemoryWriter =
+  | { kind: "operator" }
+  | { kind: "agent" }
+  | { kind: "flight"; agentId: string; flightId: string };
+
+type MemoryWriters = Partial<Record<"created" | "superseded" | "forgotten", MemoryWriter>>;
+
 export type MemoryEntry = {
+  /** Missing operations predate attribution. Never infer their author. */
+  writers?: MemoryWriters;
   id: string;
   workspaceId: string;
   ownerId: string;
@@ -147,6 +158,8 @@ export type MemoryRebuildResult = {
 };
 
 export type MemoryStoreOptions = {
+  /** Trusted process boundary only. Unidentified runtime callers are agents. */
+  writer?: MemoryWriter;
   /** The SQLite cache. Defaults to OPENSCOUT_MEMORY_DB, then <home>/cache/memory/index.sqlite. */
   path?: string;
   /**
@@ -328,6 +341,7 @@ export function memoryFtsQuery(query: string): string {
 type EntryRow = {
   id: string;
   workspace_id?: string | null;
+  writers?: string | null;
   owner_id?: string | null;
   idempotency_key?: string | null;
   file?: string | null;
@@ -359,9 +373,39 @@ function parseStringArrayJson(raw: string | null | undefined): string[] {
   return [];
 }
 
+/** Signals can deny operator authority, never establish a verified identity.
+ * Even a malformed or expired reply context disqualifies an operator claim. */
+export function hasMemoryAgentContext(env: Record<string, string | undefined>): boolean {
+  return isCodingAgentHost(env) || Boolean(env.AI_AGENT || env.AGENT)
+    || Object.keys(env).some(key => /^OPENSCOUT_(AGENT|MANAGED_AGENT|HARNESS|SESSION|FLIGHT|TURN|REPLY|CREW_ROLE)(_|$)/.test(key));
+}
+
+function canonicalWriter(value: unknown): MemoryWriter {
+  if (value && typeof value === "object" && "kind" in value) {
+    if (value.kind === "operator" || value.kind === "agent") return { kind: value.kind };
+    if (value.kind === "flight" && "agentId" in value && "flightId" in value
+      && typeof value.agentId === "string" && value.agentId && typeof value.flightId === "string" && value.flightId) {
+      return { kind: "flight", agentId: value.agentId, flightId: value.flightId };
+    }
+  }
+  throw new MemoryValidationError("invalid_writer", "Invalid memory writer.");
+}
+
+function parseWriters(value: unknown): MemoryWriters {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw new MemoryValidationError("invalid_writer", "Expected a memory writers object.");
+  }
+  const writers: MemoryWriters = {};
+  for (const key of ["created", "superseded", "forgotten"] as const) {
+    if (Object.hasOwn(value, key)) writers[key] = canonicalWriter((value as MemoryWriters)[key]);
+  }
+  return writers;
+}
+
 function rowToEntry(row: EntryRow): MemoryEntry {
   return {
     id: row.id,
+    ...(row.writers ? { writers: parseWriters(JSON.parse(row.writers)) } : {}),
     workspaceId: row.workspace_id || "default",
     ownerId: row.owner_id || "operator",
     scope: row.scope as MemoryScope,
@@ -386,6 +430,7 @@ CREATE TABLE IF NOT EXISTS memory_entries (
   id TEXT PRIMARY KEY,
   workspace_id TEXT NOT NULL DEFAULT 'default',
   owner_id TEXT NOT NULL DEFAULT 'operator',
+  writers TEXT,
   idempotency_key TEXT,
   file TEXT,
   scope TEXT NOT NULL,
@@ -435,7 +480,7 @@ const SUPERSEDED_INDEXES = ["memory_entries_scope_idx", "memory_entries_workspac
 
 const META_SCHEMA = "CREATE TABLE IF NOT EXISTS memory_cache_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)";
 
-const SCHEMA_VERSION = 4;
+const SCHEMA_VERSION = 5;
 
 /** How long an open store trusts its cache before it looks at the files again. */
 const REFRESH_INTERVAL_MS = 1000;
@@ -450,7 +495,7 @@ export type MemoryEntryFile = {
 };
 
 const FRONT_MATTER_KEYS = new Set([
-  "id", "scope", "workspace", "owner", "title", "tags", "facets", "pinned", "trust", "sourceRef",
+  "writers", "id", "scope", "workspace", "owner", "title", "tags", "facets", "pinned", "trust", "sourceRef",
   "idempotencyKey", "verifiedAt", "writtenAt", "updatedAt", "expiresAt", "supersededBy", "forgottenAt",
 ]);
 /** Plain identifiers: `workspace: 1.10` is the text 1.10, not the number 1.1. */
@@ -517,6 +562,7 @@ export function renderMemoryEntryMarkdown(
     `scope: ${parseMemoryScope(entry.scope)}`,
     `workspace: ${validateIdToken("workspaceId", entry.workspaceId, "default")}`,
     `owner: ${validateIdToken("ownerId", entry.ownerId, "operator")}`,
+    ...(entry.writers ? [`writers: ${JSON.stringify(parseWriters(entry.writers))}`] : []),
     `title: ${JSON.stringify(entry.title)}`,
     `tags: ${JSON.stringify(entry.tags)}`,
     `facets: ${JSON.stringify(entry.facets)}`,
@@ -638,6 +684,7 @@ export function parseMemoryEntryMarkdown(text: string, fallbackTime = 0): Memory
   const createdAt = fileTime("writtenAt", fields.get("writtenAt"), fallbackTime)!;
   const entry: MemoryEntry = {
     id,
+    ...(fields.has("writers") ? { writers: parseWriters(fields.get("writers")) } : {}),
     workspaceId: validateIdToken("workspaceId", fileText(fields.get("workspace")) ?? undefined, "default"),
     ownerId: validateIdToken("ownerId", fileText(fields.get("owner")) ?? undefined, "operator"),
     scope: parseMemoryScope(String(fields.get("scope") ?? "")),
@@ -809,9 +856,14 @@ export class MemoryStore {
   private readonly db: SqliteDatabase;
   private readonly now: () => number;
   private refreshedAt = 0;
+  private readonly writer: MemoryWriter;
 
   constructor(options: MemoryStoreOptions = {}) {
     const env = options.env ?? process.env;
+    const writer = canonicalWriter(options.writer ?? { kind: "agent" });
+    this.writer = writer.kind === "operator" && hasMemoryAgentContext(env)
+      ? Object.freeze({ kind: "agent" })
+      : Object.freeze(writer);
     const explicitDb = options.path ?? (env[MEMORY_DB_ENV]?.trim() || undefined);
     const cachePath = explicitDb ?? resolveMemoryDbPath(env);
     this.path = options.ephemeralIndex ? ":memory:" : cachePath;
@@ -962,6 +1014,7 @@ export class MemoryStore {
     if (entry.id !== id) throw new MemoryValidationError("invalid_entry_file", `${row.file} now holds the id ${entry.id}, not ${id}.`);
     return {
       ...row,
+      writers: entry.writers ? JSON.stringify(entry.writers) : null,
       workspace_id: entry.workspaceId,
       owner_id: entry.ownerId,
       idempotency_key: idempotencyKey,
@@ -1057,6 +1110,9 @@ export class MemoryStore {
         const cols = new Set(
           (this.db.query("PRAGMA table_info(memory_entries)").all() as Array<{ name: string }>).map((c) => c.name),
         );
+        if (!cols.has("writers")) {
+          this.db.exec("ALTER TABLE memory_entries ADD COLUMN writers TEXT");
+        }
         if (!cols.has("workspace_id")) {
           this.db.exec("ALTER TABLE memory_entries ADD COLUMN workspace_id TEXT NOT NULL DEFAULT 'default'");
         }
@@ -1123,8 +1179,8 @@ export class MemoryStore {
   private insert(entry: MemoryEntry, idempotencyKey: string | null, file: string | null): void {
     this.db
       .query(`INSERT INTO memory_entries
-        (id, workspace_id, owner_id, idempotency_key, file, scope, title, body, tags, facets, pinned, trust, source_ref, verified_at, created_at, updated_at, ttl_at, superseded_by, forgotten_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+        (id, workspace_id, owner_id, idempotency_key, file, scope, title, body, tags, facets, pinned, trust, source_ref, verified_at, created_at, updated_at, ttl_at, superseded_by, forgotten_at, writers)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
       .run(
         entry.id,
         entry.workspaceId,
@@ -1145,8 +1201,43 @@ export class MemoryStore {
         entry.ttlAt,
         entry.supersededBy,
         entry.forgottenAt,
+        entry.writers ? JSON.stringify(entry.writers) : null,
       );
     this.indexFts(entry);
+  }
+
+  // Presence alone freezes a scope. A partial or damaged marker never grants access.
+  private freezeMarker(scope: MemoryScope): string {
+    if (this.dir === null) throw new MemoryValidationError("no_memory_dir", "Memory policy requires a Markdown directory.");
+    return join(this.dir, "agent-write-freezes", encodeURIComponent(scope));
+  }
+
+  policy(scope: string): { scope: MemoryScope; agentWrites: boolean } {
+    const parsed = parseMemoryScope(scope);
+    const marker = this.freezeMarker(parsed);
+    return { scope: parsed, agentWrites: !checkMemoryPath(this.dir!, marker) };
+  }
+
+  setAgentWrites(scope: string, enabled: boolean) {
+    if (this.writer.kind !== "operator") {
+      throw new MemoryValidationError("operator_required", "Only a direct operator terminal can change memory policy.");
+    }
+    return this.write(() => {
+      const current = this.policy(scope);
+      if (current.agentWrites !== enabled) {
+        const marker = this.freezeMarker(current.scope);
+        if (enabled) unlinkSync(marker);
+        else writeFileAtomic(marker, current.scope + "\n");
+      }
+      return { scope: current.scope, agentWrites: enabled };
+    });
+  }
+
+  private checkWrite(scope: MemoryScope): void {
+    if (this.dir !== null && this.writer.kind !== "operator" && !this.policy(scope).agentWrites) {
+      throw new MemoryValidationError("agent_writes_frozen",
+        `Agent writes frozen for ${scope}. Ask the operator to run scout memory policy --scope ${scope} --unfreeze.`);
+    }
   }
 
   put(input: MemoryPutInput): MemoryEntry {
@@ -1161,10 +1252,14 @@ export class MemoryStore {
       return existing ? rowToEntry(existing) : null;
     };
     const known = stored();
-    if (known) return known;
+    if (known) {
+      this.checkWrite(scope);
+      return known;
+    }
     const now = this.now();
     const entry: MemoryEntry = {
       id: newMemoryId(now),
+      writers: { created: this.writer },
       workspaceId,
       ownerId: validateIdToken("ownerId", input.ownerId, "operator"),
       scope,
@@ -1183,7 +1278,7 @@ export class MemoryStore {
       forgottenAt: null,
     };
     return this.write(() => {
-      // Another process may have stored this key while we waited for the lock.
+      this.checkWrite(scope);
       const other = stored();
       if (other) return other;
       this.insert(entry, idempotencyKey, this.writeEntryFile(entry, idempotencyKey, null));
@@ -1333,6 +1428,7 @@ export class MemoryStore {
       const oldRow = this.freshRow(oldId);
       if (!oldRow) throw new MemoryValidationError("not_found", `no memory entry ${oldId}.`);
       const old = rowToEntry(oldRow);
+      this.checkWrite(old.scope);
       checkRevision(old, input.ifRevision);
       if (old.forgottenAt !== null) throw new MemoryValidationError("forgotten", `memory entry ${oldId} was forgotten; put a new entry instead.`);
       if (old.supersededBy !== null) {
@@ -1341,6 +1437,7 @@ export class MemoryStore {
       const now = this.now();
       const entry: MemoryEntry = {
         id: newMemoryId(now),
+        writers: { created: this.writer },
         workspaceId: old.workspaceId,
         ownerId: old.ownerId,
         scope: old.scope,
@@ -1359,7 +1456,7 @@ export class MemoryStore {
         supersededBy: null,
         forgottenAt: null,
       };
-      const superseded: MemoryEntry = { ...old, supersededBy: entry.id, updatedAt: now };
+      const superseded: MemoryEntry = { ...old, writers: { ...old.writers, superseded: this.writer }, supersededBy: entry.id, updatedAt: now };
       // SQLite rolls back its own writes, not a published replacement. Undo
       // only until the old file points at it, even if cache bookkeeping fails.
       let pending: string | null = null;
@@ -1367,7 +1464,8 @@ export class MemoryStore {
         const replacement = this.writeEntryFile(entry, null, null, (path) => { pending = path; });
         this.insert(entry, null, replacement);
         const file = this.writeEntryFile(superseded, oldRow.idempotency_key ?? null, oldRow.file ?? null, () => { pending = null; });
-        this.db.query("UPDATE memory_entries SET superseded_by = ?, updated_at = ?, file = ? WHERE id = ?").run(entry.id, now, file, oldId);
+        this.db.query("UPDATE memory_entries SET superseded_by = ?, updated_at = ?, file = ?, writers = ? WHERE id = ?")
+          .run(entry.id, now, file, JSON.stringify(superseded.writers), oldId);
       } catch (error) {
         if (pending === null) {
           // Both files may have changed while SQLite is rolling back.
@@ -1391,12 +1489,14 @@ export class MemoryStore {
       const row = this.freshRow(id);
       if (!row) throw new MemoryValidationError("not_found", `no memory entry ${id}.`);
       const entry = rowToEntry(row);
+      this.checkWrite(entry.scope);
       checkRevision(entry, ifRevision);
       if (entry.forgottenAt !== null) return entry;
       const now = this.now();
-      const forgotten: MemoryEntry = { ...entry, forgottenAt: now, updatedAt: now };
+      const forgotten: MemoryEntry = { ...entry, writers: { ...entry.writers, forgotten: this.writer }, forgottenAt: now, updatedAt: now };
       const file = this.writeEntryFile(forgotten, row.idempotency_key ?? null, row.file ?? null);
-      this.db.query("UPDATE memory_entries SET forgotten_at = ?, updated_at = ?, file = ? WHERE id = ?").run(now, now, file, id);
+      this.db.query("UPDATE memory_entries SET forgotten_at = ?, updated_at = ?, file = ?, writers = ? WHERE id = ?")
+        .run(now, now, file, JSON.stringify(forgotten.writers), id);
       this.unindexFts(id);
       return forgotten;
     });

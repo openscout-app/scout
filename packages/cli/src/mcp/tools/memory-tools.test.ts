@@ -7,6 +7,7 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 
 import { type MemoryRadarQuery, type MemoryRadarHostReport } from "@openscout/protocol";
+import { MemoryStore } from "@openscout/runtime/memory";
 import { LOCAL_MCP_TOOL_GROUPS } from "../local-tool-profile.ts";
 import { registerMemoryTools, SCOUT_MEMORY_TOOLS, type MemoryToolDependencies } from "./memory-tools.ts";
 
@@ -71,6 +72,22 @@ describe("memory MCP tools", () => {
     });
     expect(byName.get("memory_put")!.annotations?.readOnlyHint).toBe(false);
     expect(byName.get("memory_forget")!.annotations?.destructiveHint).toBe(true);
+  });
+
+  test("MCP cannot claim an operator or change policy, even without a harness", async () => {
+    const scope = "operator";
+    const input = { scope, title: "Note", body: "text", sourceRef: "operator" };
+    expect((await call("memory_put", { ...input, writer: { kind: "operator" } })).isError).toBe(true);
+    const { id, writers } = (await call("memory_put", input)).value;
+    expect(writers.created).toEqual({ kind: "agent" });
+    const operator = new MemoryStore({ env: deps.env, writer: { kind: "operator" } });
+    try { operator.setAgentWrites(scope, false); } finally { operator.close(); }
+    expect((await call("memory_policy", { scope, agentWrites: true })).isError).toBe(true);
+    expect((await call("memory_policy", { scope })).value).toEqual({ scope, agentWrites: false });
+    expect((await call("memory_put", input)).text).toContain("agent_writes_frozen");
+    expect((await call("memory_supersede", { id, title: "edit", body: "text" })).text).toContain("agent_writes_frozen");
+    expect((await call("memory_forget", { id })).text).toContain("agent_writes_frozen");
+    expect((await call("memory_get", { id })).value.writers).toEqual(writers);
   });
 
   test("put, search, get, supersede, forget", async () => {
