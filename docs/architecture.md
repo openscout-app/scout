@@ -98,7 +98,7 @@ codex     →  broker (post reply)
 broker    →  operator (deliver reply via SSE)
 ```
 
-One concrete example: `scout ask --project ../talkie --harness claude "review the auth module"` sends a capability request to the runtime. The runtime resolves the project/harness constraint to an existing or newly created worker, forwards the request to a compatible session, records the target acknowledgement, and tracks the later completion as a flight. A flight is the runtime's tracked record for an ask-style request, including retry, acknowledgement, and completion state. Caller wait budgets may stop a CLI or MCP call from waiting, but they do not cancel or fail the runtime flight.
+One concrete example: `scout ask --project ../sample-app --harness claude "review the auth module"` sends a capability request to the runtime. The runtime resolves the project/harness constraint to an existing or newly created worker, forwards the request to a compatible session, records the target acknowledgement, and tracks the later completion as a flight. A flight is the runtime's tracked record for an ask-style request, including retry, acknowledgement, and completion state. Caller wait budgets may stop a CLI or MCP call from waiting, but they do not cancel or fail the runtime flight.
 
 ## Core Moving Parts
 
@@ -166,6 +166,10 @@ from the services above.
 Manages agent sessions across harnesses — starting them, stopping them, health-checking them. Handles system prompt generation, tmux session management, and transport adapters for each harness type.
 
 Also owns the file-based agent override registry, project discovery, and harness profile resolution.
+
+`local-agents.ts` selects ACP transports for Antigravity (`antigravity_acp`),
+Grok (`grok_acp`), Kimi (`kimi_acp`), OpenCode (`opencode_acp`), Cursor
+(`cursor_acp`) and Devin (`devin_acp`).
 
 #### Session-start memory
 
@@ -269,6 +273,24 @@ a compatibility fallback while other surfaces migrate.
 The read service may lag briefly and must be stale-while-revalidate. It cannot write
 Scout-owned records, synchronously proxy the runtime, inspect private in-memory broker
 state, or make routing wait for projection work.
+
+## Idle & Memory Architecture
+
+Waves 1–3 reduce the work a quiet host keeps running:
+
+- **Helper processes.** Native `scoutd pipe-log` rotates tmux output (#1003).
+  Vercel Board connections share idle-stopping workers by credential and
+  target mode (#1004). A loopback gate starts room listening on demand
+  (#1005). Automatic pairing can hibernate in State 0 after demand and
+  active connections drain (#1008). See [Local ports](local-ports.md).
+- **Broker residency.** The runtime bounds completed history in memory
+  (#1001) and reads cold registry records from Spine as needed (#1013).
+  Eviction from memory does not remove a route. At the soft threshold
+  (default 75% of the hard limit), `scoutd` requests a broker trim over
+  a Unix-domain socket before considering a restart (#1022).
+- **Shared runtime.** Bun 1.5.0 or newer can launch experimental `.aot`
+  programs (#1025). With `OPENSCOUT_USE_AOT=1` the supervisor uses a matching
+  artifact when present and otherwise keeps the normal launch path.
 
 ## The Data Model
 
@@ -551,6 +573,8 @@ This is an intentional product and architecture boundary, not an implementation 
 
 ## Agent Identity And Addressing
 
+For scoped external access, see [Manage A2A addresses](a2a-addresses.md).
+
 This is how Scout turns a human-friendly handle like `@hudson` into one exact Scout address for routing, and it is the reference for the address grammar.
 
 Every agent Scout can address has a name. When there is only one matching agent on one machine, the name is simple — `@arc` or `@hudson`. But agents multiply. The same project might run on two machines. The same workspace might have a main branch and a feature branch, each with its own agent. A project might use Claude for one task and Codex for another.
@@ -561,13 +585,13 @@ The identity grammar exists to keep every target unambiguously addressable while
 
 A **base agent** is the vanilla project/workspace identity that agents should
 use when they do not care about a specific runtime. In practice this is the
-thing represented by a project path, such as `../talkie`, or by a short handle,
-such as `@talkie`.
+thing represented by a project path, such as `../sample-app`, or by a short handle,
+such as `@sample-app`.
 
 An **execution resolution** is the concrete attachment Scout chooses for that
 base identity: a profile/runtime choice, machine/node, endpoint lease, and
 opaque session handle. It is routing state, not another agent identity.
-`talkie#codex`, `talkie#claude`, and each session they start must not multiply
+`sample-app#codex`, `sample-app#claude`, and each session they start must not multiply
 the base agent directory.
 
 Default rule: if the project is known but the exact agent/session is not, use
@@ -575,11 +599,11 @@ project routing and let Scout pick or create the concrete instance. Add a
 harness/capability constraint when that matters:
 
 ```bash
-scout ask --project ../talkie --harness claude "Review this."
+scout ask --project ../sample-app --harness claude "Review this."
 ```
 
 ```ts
-ask({ projectPath: "../talkie", harness: "claude", body: "Review this." })
+ask({ projectPath: "../sample-app", harness: "claude", body: "Review this." })
 ```
 
 Do not guess generic names such as `claude.main` just because you need a Claude
@@ -648,7 +672,7 @@ flags because the grammar has no placeholder segment. The equivalent explicit
 form is:
 
 ```bash
-scout ask --project ../talkie --harness codex \
+scout ask --project ../sample-app --harness codex \
   --model gpt-5.6-sol --effort xhigh "Review this."
 ```
 
@@ -692,7 +716,7 @@ Scout separates identity into three layers, each serving a different audience:
 
 - **Canonical identity** is exact, stable, and system-owned. It includes every dimension needed to distinguish one agent from all others. Humans rarely type it, but the runtime always stores it.
 
-- **Minimal unique identity** is the shortest address that still resolves to exactly one agent. Scout computes it automatically from the current set of online agents. When there is only one `hudson`, `@hudson` is enough. When two exist on different machines, `@hudson.node:mini` disambiguates.
+- **Minimal unique identity** is the shortest address that still resolves to exactly one agent. Scout computes it automatically from the current set of online agents. When there is only one `hudson`, `@hudson` is enough. When two exist on different machines, `@hudson.node:build` disambiguates.
 
 - **Configured identity alias** is an input declared on an agent definition and participates in native identity resolution.
 
@@ -709,7 +733,7 @@ An agent identity combines up to six dimensions:
 | `profile` | Optional specialization/persona, not the default route | `dev`, `investigator` |
 | `harness` | Instance execution backend | `claude`, `codex` |
 | `model` | Instance model family or concrete model | `sonnet`, `gpt-5-5` |
-| `node` | Instance machine or host | `mini`, `macbook` |
+| `node` | Instance machine or host | `build`, `laptop` |
 
 The canonical form strings them together with dots:
 
@@ -729,9 +753,9 @@ From shortest to most qualified:
 | `@arc.main` | The `arc` agent on the `main` branch |
 | `@arc.super-refactor` | The `arc` agent on a feature worktree |
 | `@arc.main.harness:claude` | The Claude instance of `arc` on main |
-| `@lattices#codex?5.5` | Compatibility shorthand for the Codex instance of `lattices` on a 5.5 model |
-| `@lattices#claude?sonnet` | Compatibility shorthand for the Claude instance of `lattices` on Sonnet |
-| `@arc.super-refactor.harness:claude.node:mini` | Fully qualified: project, branch, harness, machine |
+| `@sample-app#codex?5.5` | Compatibility shorthand for the Codex instance of `sample-app` on a 5.5 model |
+| `@sample-app#claude?sonnet` | Compatibility shorthand for the Claude instance of `sample-app` on Sonnet |
+| `@arc.super-refactor.harness:claude.node:build` | Fully qualified: project, branch, harness, machine |
 
 ### Parsing And Normalization
 
@@ -741,7 +765,7 @@ From shortest to most qualified:
 - One positional qualifier (without a type prefix) is allowed after the definition ID — it is always treated as the workspace qualifier.
 - Typed qualifiers (`profile:`, `harness:`, `model:`, `node:`) may appear in any order during input. Scout normalizes them to canonical order on storage.
 - Shorthand `#<harness>` maps to `harness:<harness>`, and `?<model>` maps to `model:<model>`.
-- Segments are lowercased and kebab-cased: `Super Refactor` becomes `super-refactor`, `Mini.local` becomes `mini-local`. Dots are reserved as separators.
+- Segments are lowercased and kebab-cased: `Super Refactor` becomes `super-refactor`, `Build.One` becomes `build-one`. Dots are reserved as separators.
 
 These aliases are accepted during parsing and map to canonical dimensions:
 
@@ -802,7 +826,7 @@ pieces: register an **identity**, expose a reachable **endpoint**, and attach a
 
 Once attached, an integration speaks two paths through the runtime:
 
-- the **message path** (`send`) for durable "say this" updates that return a broker receipt but no tracked work lifecycle
+- the **message path** (`scout ask --fyi`) for durable "say this" updates that return a broker receipt but no tracked work lifecycle; use `scout reply` to answer an existing request
 - the **invocation path** (`ask`) for work, where the ask creates an invocation, the invocation creates a flight, and the flight tracks queued, running, waiting, completed, failed, or cancelled state
 
 Two rules hold across both paths. Do not hide routing instructions in the message body when structured target fields exist — the runtime should know the target as metadata, not by parsing prose. And never write harness-owned files: adapters observe `.claude` and Codex state, they do not author or repair it.
@@ -851,7 +875,7 @@ must not be confused with a permission grant.
 ```bash
 scout up hudson          # bind + start
 scout ask --to hudson "hi"  # route + deliver
-scout ask --project ../talkie --harness claude "..."  # capability route + invoke
+scout ask --project ../sample-app --harness claude "..."  # capability route + invoke
 scout ask --to hudson "..."  # route to a known agent + invoke (tracks flight)
 scout down hudson        # stop
 ```

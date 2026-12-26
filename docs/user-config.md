@@ -1,5 +1,10 @@
 # User Configuration
 
+Use `scout settings list` to find setting IDs, then `scout settings get <id>`,
+`scout settings set <id> <value>` or `scout settings unset <id>`. This is the
+primary interface. The older `scout config` examples below still work for
+profile settings. The default settings file is `~/.openscout/state/settings.json`.
+
 Scout stores per-user configuration in `~/.openscout/user.json`. The CLI and any separate Scout app read this file.
 
 ## Your Operator Name And Handle
@@ -13,8 +18,8 @@ sender. The handle is the human-facing alias, without requiring the leading
 ### Set via CLI
 
 ```bash
-scout config set name Alice
-scout config set handle @alice
+scout settings set name Alice
+scout settings set handle alice
 ```
 
 ### Set in a Scout app
@@ -24,22 +29,14 @@ In a separate Scout app with a settings screen, open Settings → Identity, type
 ### View current config
 
 ```bash
-scout config
-# name: Alice
-# handle: @alice
-
-scout config get name
-# Alice
-
-scout config get handle
-# alice
+scout settings get name
+scout settings get handle
 ```
 
 ### Reset to default
 
 ```bash
-scout config set name
-# Name reset to default: <your $USER>
+scout settings unset name
 ```
 
 ## Tail Thinking Beats
@@ -65,9 +62,9 @@ so summaries from these models read as messages too.
 | `tag` | Keep a bare `[thinking]` marker, for operators who want to see that the agent stopped to think. |
 
 ```bash
-scout config set tail-thinking tag
-scout config get tail-thinking
-scout config set tail-thinking        # back to the default
+scout settings set tail-thinking tag
+scout settings get tail-thinking
+scout settings unset tail-thinking        # back to the default
 ```
 
 Resolution order: `~/.openscout/user.json` → `tailThinking`, then
@@ -176,8 +173,8 @@ runs `git worktree prune` only when that would prune nothing else.
 ```bash
 scout worktrees                          # the setting and the last sweep
 scout worktrees retire --dry-run         # what a sweep would retire, and why the rest stay
-scout worktrees retire --project ~/dev/app
-scout config set worktree-retire off
+scout worktrees retire --project ../sample-app
+scout settings set worktree-retire off
 ```
 
 The reclaimed size is `du -sk` before removal, so it is approximate: APFS
@@ -214,7 +211,7 @@ Scout resolves your operator name in this order:
 
 1. `~/.openscout/user.json` → `name` field
 2. `OPENSCOUT_OPERATOR_NAME` environment variable
-3. `~/Library/Application Support/OpenScout/settings.json` → `profile.operatorName`
+3. `~/.openscout/state/settings.json` → `profile.operatorName`
 4. `$USER` environment variable
 5. `"operator"` (hardcoded fallback)
 

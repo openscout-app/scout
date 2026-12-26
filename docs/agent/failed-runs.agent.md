@@ -1,9 +1,13 @@
 # Failed runs stay actionable
 
 The runtime records a failed flight's cause in `metadata.failureCause`.
-Terminal work promotion writes `waitingOn: { kind: "failed_run", cause,
-flightId, retryable, label }`. The label gives the next action. The flight's
-error and the work's progress summary retain the diagnostic details.
+When the newest flight fails, `broker-failed-work.ts` writes terminal work
+with `state: "cancelled"`, `waitingOn: undefined` and
+`metadata.failedRun = { kind: "failed_run", cause, flightId, retryable, label }`.
+An ordinary cancellation has no failure marker. Read `state: "waiting"`
+with `waitingOn.kind === "failed_run"` only for legacy compatibility.
+Never create a new blocker for a terminal failure. The label gives the next
+action; the flight error and work progress summary retain diagnostics.
 
 | Cause | Raised by | `retryable` hint |
 | --- | --- | --- |
@@ -32,7 +36,7 @@ A newer completion goes to Done, or In review when the requester chose
 acceptance. A newer failure supplies its own cause. Unrelated work on the same
 endpoint does not settle the item.
 
-At startup, the daemon reconciles existing failed Waiting items in pages of
+At startup, the daemon reconciles legacy failed Waiting items in pages of
 100, yielding between pages. The runtime records each repair with a
 collaboration event and lifecycle placement. Repeated passes do not add moves
 or events. Human Done, Drop, accepted work and explicit non-failure waits are
@@ -61,8 +65,8 @@ local project and harness to start a fresh session; an unavailable or ambiguous
 project fails with instructions to make an explicit new ask. Retry does not
 copy old reply addresses, permission grants or completion obligations.
 
-An explicit retry is accepted for every cause, as long as the work is waiting
-on its newest failed run and the original ask and its message are readable.
+An explicit retry is accepted for every cause, as long as the work still
+reflects its newest failed run and the original ask and its message are readable.
 The reason's `retryable` flag is a hint: it is true for `endpoint_lost` and
 `harness_start`, where a plain retry is likely to help. Nonfailed,
 missing-source and out-of-order requests fail with an actionable diagnostic.

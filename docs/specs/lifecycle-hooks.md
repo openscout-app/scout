@@ -1,7 +1,8 @@
 # Lifecycle hooks
 
-Status: proposal. Nothing in this spec is implemented. "Current behavior"
-describes `main` as of 2026-11-28 (e22da43d).
+Status: The local hook installer, adapters and spool ship in
+`packages/runtime/src/lifecycle/`. “Current behavior” records the pre-change
+baseline at `e22da43d`, not the current implementation.
 
 The philosophy behind it, for local and cloud agents, is in
 [../lifecycle.md](../lifecycle.md).

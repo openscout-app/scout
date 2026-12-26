@@ -7,10 +7,13 @@ A checkout or worktree runs as its own Scout **instance**, never as the
 installed ("prod") one. One knob, `OPENSCOUT_INSTANCE`, derives everything;
 `prod` (the default) is the installed layout, unchanged.
 
+The table uses the one-home layout. If the migrated registry is absent,
+`instance.ts` still recognizes the legacy `~/.openscout/instances` directory.
+
 | | prod (installed) | `dev` (main checkout) | `dev-<folder>` (linked worktree) |
 |---|---|---|---|
-| root | `~/.openscout`, `~/.scout`, support dir | `~/.openscout/instances/dev` | `~/.openscout/instances/dev-<folder>` |
-| broker / web / pairing ports | 43110 / 43120 / 43130–43132 | 24400 / 24410 / 24420–24422 | first free block in 24450–30399 from a hashed start, reserved in `~/.openscout/instances/.slots` |
+| root | `~/.openscout` (state in `state/`) | `~/.openscout/state/instances/dev` | `~/.openscout/state/instances/dev-<folder>` |
+| broker / web / pairing ports | 43110 / 43120 / 43130–43132 | 24400 / 24410 / 24420–24422 | first free block in 24450–30399 from a hashed start, reserved in `~/.openscout/state/instances/.slots` |
 | node | `<host>` | `<host>-dev` | `<host>-dev-<folder>` |
 | service | `app.openscout` / `scout.service` | `app.openscout.dev` / `scout-dev.service` | `app.openscout.dev-<folder>` / `scout-dev-<folder>.service` |
 | mesh | on | off (`OPENSCOUT_INSTANCE_MESH=1` opts in) | off |
@@ -28,7 +31,7 @@ installed ("prod") one. One knob, `OPENSCOUT_INSTANCE`, derives everything;
   explicit `OPENSCOUT_INSTANCE` always wins, and a non-prod instance ignores
   ambient ports/URLs; customize it with `OPENSCOUT_INSTANCE_ROOT`,
   `OPENSCOUT_INSTANCE_PORT_BASE`, `OPENSCOUT_INSTANCE_MESH` or its own
-  `~/.openscout/instances/<name>/config.json` ports.
+  `~/.openscout/state/instances/<name>/config.json` ports.
 - `OPENSCOUT_INSTANCE_HOST_LABEL=<label>` makes a non-prod instance use
   `<label>` in place of the host name, so its node is `<label>-<name>`, and
   its agents and sessions carry that name. It changes nothing else, and prod
