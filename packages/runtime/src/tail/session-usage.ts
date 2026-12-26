@@ -120,6 +120,13 @@ type ScanState = {
   lastReadBytes: number;
 };
 
+// scan/v1: only idle states are eviction candidates. Two active scans can
+// each finish a maximum-length line without waiting on the other for space.
+const CARRY_BUDGET = 16 * 1024 * 1024;
+const SCAN_SLOTS = Math.floor(CARRY_BUDGET / (2 * MAX_LINE_BYTES));
+const active = new Set<ScanState>();
+const waiting: Array<() => void> = [];
+let idleBytes = 0;
 const scanStates = new Map<string, ScanState>();
 const scansInFlight = new Map<string, Promise<ScanState>>();
 
@@ -420,7 +427,7 @@ async function advanceScan(
       state.scanned = advanceResumePoint(state.scanned, state.offset - bytesRead, buffer.subarray(0, bytesRead));
       const text = state.carry + state.decoder.write(buffer.subarray(0, bytesRead));
       const lines = text.split("\n");
-      state.carry = lines.pop() ?? "";
+      const carry = lines.pop() ?? "";
       for (const rawLine of lines) {
         if (state.skippingLine) {
           state.skippingLine = false;
@@ -430,10 +437,9 @@ async function advanceScan(
         if (!line) continue;
         applyUsageLine(state, line);
       }
-      if (state.carry.length > MAX_LINE_BYTES) {
-        state.carry = "";
-        state.skippingLine = true;
-      }
+      if (carry.length > MAX_LINE_BYTES) state.skippingLine = true;
+      // A skipped line stays skipped through its newline, even across chunks.
+      retainCarry(state, state.skippingLine ? "" : carry);
       // Yield between chunks so a long scan never holds the event loop.
       await new Promise<void>((resolve) => setImmediate(resolve));
     }
@@ -444,18 +450,86 @@ async function advanceScan(
   state.mtimeMs = transcript.mtimeMs;
   if (state.source === "codex" && !state.sawTokens && !state.codexFromStart && state.offset >= transcript.size) {
     // No cumulative total near the end: read the whole rollout from the start.
-    Object.assign(state, { ...newState(transcript), codexFromStart: true, lastTurn: state.lastTurn, turnReadAt: state.turnReadAt });
+    Object.assign(state, {
+      ...newState(transcript), codexFromStart: true, lastReadBytes: state.lastReadBytes,
+      lastTurn: state.lastTurn, turnReadAt: state.turnReadAt,
+    });
   }
   return state;
 }
 
-function rememberState(state: ScanState): void {
+function removeIdle(state: ScanState): void {
   scanStates.delete(state.path);
-  scanStates.set(state.path, state);
-  while (scanStates.size > SCAN_STATE_LIMIT) {
-    const oldest = scanStates.keys().next().value;
-    if (oldest === undefined) break;
-    scanStates.delete(oldest);
+  idleBytes -= 2 * state.carry.length;
+}
+
+function evictIdle(forCarry: boolean): void {
+  // Reclaim EOF entries first. Among unfinished scans protect the furthest
+  // progress, then the oldest on ties, so rotating batches can make progress.
+  let victim: ScanState | undefined;
+  for (const candidate of scanStates.values()) {
+    if (forCarry && !candidate.carry.length) continue;
+    if (candidate.offset >= (candidate.turnReadAt?.size ?? 0)) {
+      victim = candidate;
+      break;
+    }
+    if (!victim || candidate.offset <= victim.offset) victim = candidate;
+  }
+  if (!victim) throw new Error("No idle usage scan to evict");
+  removeIdle(victim);
+}
+
+export function retainedCarryBytes(): number {
+  let bytes = idleBytes;
+  for (const state of active) bytes += 2 * state.carry.length;
+  return bytes;
+}
+
+function retainCarry(state: ScanState, carry: string): void {
+  const growth = 2 * (carry.length - state.carry.length);
+  while (growth > 0 && retainedCarryBytes() + growth > CARRY_BUDGET) evictIdle(true);
+  state.carry = carry;
+}
+
+function admitScans(): void {
+  // Leave room for one unfinished checkpoint when batches rotate through
+  // more files than fit. Otherwise two cold scans could repeatedly displace
+  // both previous checkpoints before either gets its next slice.
+  let slots = SCAN_SLOTS;
+  if (waiting.length && idleBytes) {
+    for (const state of scanStates.values()) {
+      if (state.carry && state.offset < (state.turnReadAt?.size ?? 0)) {
+        slots--;
+        break;
+      }
+    }
+  }
+  while (waiting.length && active.size < slots) waiting.shift()!();
+}
+
+function runScan(source: TranscriptSource, transcript: DiscoveredTranscript, maxBytes: number): Promise<ScanState> {
+  // FIFO admission. Queued requests hold no decoder, offset or carry.
+  return new Promise(resolve => {
+    waiting.push(() => resolve(scanInSlot(source, transcript, maxBytes)));
+    admitScans();
+  });
+}
+
+async function scanInSlot(source: TranscriptSource, transcript: DiscoveredTranscript, maxBytes: number) {
+  const cached = scanStates.get(transcript.transcriptPath);
+  if (cached) removeIdle(cached);
+  else if (scanStates.size + active.size >= SCAN_STATE_LIMIT) evictIdle(false);
+  const state = cached ?? newState(transcript);
+  active.add(state);
+  try {
+    await advanceScan(state, source, transcript, Math.min(maxBytes, TAIL_SESSION_USAGE_SCAN_BYTES));
+    // Only publish successful scans; an I/O failure may have mutated the decoder.
+    scanStates.set(state.path, state);
+    idleBytes += 2 * state.carry.length;
+    return state;
+  } finally {
+    active.delete(state);
+    admitScans();
   }
 }
 
@@ -502,15 +576,9 @@ export async function readLineTranscriptUsage(
   const path = transcript.transcriptPath;
   let scan = scansInFlight.get(path);
   if (!scan) {
-    const state = scanStates.get(path) ?? newState(transcript);
-    scan = advanceScan(state, source, transcript, Math.min(maxBytes, TAIL_SESSION_USAGE_SCAN_BYTES))
-      .then((advanced) => {
-        rememberState(advanced);
-        return advanced;
-      })
-      .finally(() => {
-        scansInFlight.delete(path);
-      });
+    scan = runScan(source, transcript, maxBytes).finally(() => {
+      scansInFlight.delete(path);
+    });
     scansInFlight.set(path, scan);
   }
   const state = await scan;
@@ -537,6 +605,7 @@ export function usageFromEvents(transcript: DiscoveredTranscript, events: readon
 }
 
 export function resetSessionUsageForTest(): void {
+  idleBytes = 0;
   scanStates.clear();
   scansInFlight.clear();
 }
