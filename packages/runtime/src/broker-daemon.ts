@@ -1,12 +1,12 @@
 // Must stay the first import: materializes OPENSCOUT_INSTANCE before any module reads paths/ports.
 import { openScoutCheckoutInstanceDefault, openScoutInstanceBootstrap } from "./instance-checkout-bootstrap.js";
-import { agentDirectory, registryValues } from "./registry.js";
+import { actorDirectory, agentDirectory, registryValues } from "./registry.js";
 import type { ScoutAttribution } from "@openscout/protocol";
 import { createSteerRecorder, forwardedSteerReceipt, SqliteSteerIdempotencyStore, type SteerOptions, type SteerReceipt, type SteerResult } from "./broker-steer.js";
 import { LineageProjectionService } from "./lineage/index.js";
 import { createHarnessLoginManager } from "./broker-harness-login.js";
 import { agentThreadForkEndpoints, agentThreadReceipt, createThreadLocks } from "./broker-agent-threads.js";
-import { brokerPrincipalAccess } from "./broker-principal-access.js";
+import { brokerPrincipalAccess, PrincipalAccessError } from "./broker-principal-access.js";
 import { createLoopbackAuthority } from "./loopback-proof.js";
 import { eventsKeyFile, publishLoopbackKey } from "./loopback-key-file.js";
 import { OperatorHubStore } from "./operator-hub.js";
@@ -3613,7 +3613,41 @@ try {
     runtime: v2Runtime,
     ...(typeof v2MeshListenPort === "number" && Number.isFinite(v2MeshListenPort) ? { listenPort: v2MeshListenPort } : {}),
   });
-  v2HttpMount = createV2HttpMount({ pipeline: v2Runtime.pipeline });
+  v2HttpMount = createV2HttpMount({
+    pipeline: v2Runtime.pipeline,
+    authorizeRequest: (req, pathname) => {
+      let access: ReturnType<typeof brokerPrincipalAccess>;
+      try {
+        access = brokerPrincipalAccess(req as never, pathname, operatorHub, verifyTurnCredentialHere);
+      } catch (error) {
+        return {
+          ok: false,
+          status: error instanceof PrincipalAccessError ? error.status : 503,
+          error: error instanceof PrincipalAccessError ? error.code : "principal_policy_unavailable",
+        };
+      }
+      if (
+        access.claims
+        && (access.claims.agentId === operatorActorId
+          || access.claims.agentId === "operator"
+          || actorDirectory(runtime.peek().actors ?? {})[access.claims.agentId]?.kind === "person")
+      ) {
+        return { ok: false, status: 403, error: "turn_agent_required" };
+      }
+      const tc = req.transportContext as { scoped?: boolean; guest?: unknown; peer?: unknown; transport?: string } | undefined;
+      if (tc?.scoped) return { ok: false, status: 403, error: "access_denied" };
+      if (tc && (tc.guest || tc.peer || (tc.transport && !["unix-socket", "loopback"].includes(tc.transport)))) {
+        return { ok: false, status: 403, error: "local_only" };
+      }
+      return { ok: true };
+    },
+    authorizeGateAnswer: (req, requestedSenderId) => {
+      if (!brokerAttributionRequiresOperator((req as { transportContext?: never }).transportContext)) {
+        return { ok: false, status: 403, error: "operator_attribution_required" };
+      }
+      return { ok: true, senderId: requestedSenderId || operatorActorId };
+    },
+  });
 } catch (v2BootError) {
   console.warn(
     `[broker] v2 runtime initialized in degraded fallback mode: ${v2BootError instanceof Error ? v2BootError.message : String(v2BootError)}`,

@@ -78,6 +78,84 @@ describe("Seam 4: v2-http-mount on Node http.Server + gap-free >500 SSE replay",
       expect(seenSeqs.length).toBe(620);
       expect(seenSeqs[0]).toBe(1);
       expect(seenSeqs[619]).toBe(620);
+
+      // 5. Stale Last-Event-ID ahead of latestChangeSeq emits an explicit `event: reset` frame (never silent 0 events).
+      const resetAbort = new AbortController();
+      const resetRes = await fetch(`${baseUrl}/v2/events`, {
+        headers: { "last-event-id": "99999" },
+        signal: resetAbort.signal,
+      });
+      expect(resetRes.status).toBe(200);
+      const rReader = resetRes.body!.getReader();
+      let resetChunk = "";
+      const resetDeadline = Date.now() + 2_000;
+      while (!resetChunk.includes("event: reset") && Date.now() < resetDeadline) {
+        const { value, done } = await rReader.read();
+        if (done) break;
+        resetChunk += decoder.decode(value, { stream: true });
+      }
+      resetAbort.abort();
+      expect(resetChunk).toContain("event: reset");
+      expect(resetChunk).toContain(`"latestSeq":620`);
+      expect(resetChunk).toContain(`"requestedSince":99999`);
+    } finally {
+      await new Promise<void>((resolve) => srv.close(() => resolve()));
+      await runtime.shutdown();
+    }
+  });
+
+  test("enforces authorizeRequest (principal policy) and authorizeGateAnswer (operator attribution) on /v2/*", async () => {
+    const runtime = createScoutRuntime({ localNodeId: "seam4-auth", plugins: [] });
+    let denyAll = false;
+    let isOperator = false;
+    const v2Mount = createV2HttpMount({
+      pipeline: runtime.pipeline,
+      authorizeRequest: () =>
+        denyAll ? { ok: false, status: 403, error: "principal_route_not_allowed" } : { ok: true },
+      authorizeGateAnswer: () =>
+        isOperator
+          ? { ok: true, senderId: "operator" }
+          : { ok: false, status: 403, error: "operator_attribution_required" },
+    });
+
+    const srv = createServer((req, res) => {
+      void v2Mount(req, res);
+    });
+    await new Promise<void>((resolve) => srv.listen(0, "127.0.0.1", resolve));
+    const addr = srv.address();
+    const baseUrl = typeof addr === "object" && addr ? `http://127.0.0.1:${addr.port}` : "";
+
+    try {
+      // Unauthenticated local caller cannot answer a gate -> 403 operator_attribution_required!
+      const noOp = await fetch(`${baseUrl}/v2/gates/nope/answer`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ answer: { decision: "approve" } }),
+      });
+      expect(noOp.status).toBe(403);
+      expect(await noOp.json()).toMatchObject({ error: "operator_attribution_required" });
+
+      // Authenticated operator reaches gate lookup -> 404 gate_not_found.
+      isOperator = true;
+      const withOp = await fetch(`${baseUrl}/v2/gates/nope/answer`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ answer: { decision: "approve" } }),
+      });
+      expect(withOp.status).toBe(404);
+
+      // Principal policy deny-all blocks BOTH reads and writes with 403 principal_route_not_allowed!
+      denyAll = true;
+      const deniedSessions = await fetch(`${baseUrl}/v2/sessions`);
+      expect(deniedSessions.status).toBe(403);
+      expect(await deniedSessions.json()).toEqual({ error: "principal_route_not_allowed" });
+
+      const deniedFyi = await fetch(`${baseUrl}/v2/fyi`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ conversationId: "c1", senderId: "operator", body: "forged" }),
+      });
+      expect(deniedFyi.status).toBe(403);
     } finally {
       await new Promise<void>((resolve) => srv.close(() => resolve()));
       await runtime.shutdown();
