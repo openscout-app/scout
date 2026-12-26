@@ -52,7 +52,7 @@ test("scout wm stage takes slots, grid cells and bare windows, and place takes a
     ["/wm/stage", { placements: [part(1, 0.5, 0.5, 0.5, 0.5)], raise: false }],
   ]);
   for (const args of [["stage"], ["stage", "3x2"], ["stage", "chrome="], ["stage", "=left"], ["stage", "chrome=7"], ["stage", "3x2", "chrome=7"], ["stage", "chrome=left", "terminal"]]) {
-    expect(h.run(...args)).rejects.toThrow();
+    await expect(h.run(...args)).rejects.toThrow();
   }
   expect(h.sent).toHaveLength(4);
 });
@@ -66,8 +66,8 @@ test("code mode runs against the same commands and prints what it returns", asyn
     { windowId: 2, x: expect.closeTo(2 / 3), y: 0, w: expect.closeTo(1 / 3), h: 0.5 }, { windowId: 1, x: 0, y: 0, w: 0.5, h: 1 },
   ] }]]);
   expect(JSON.parse(h.lines[0]!)).toEqual([2]);
-  expect(h.run("run", "--eval", "wm.grid(3, 2).cell(9)")).rejects.toThrow("cells 1 to 6");
-  for (const args of [["run"], ["run", "a.js", "b.js"], ["run", "a.js", "--eval", "1"], ["list", "--eval", "1"]]) expect(h.run(...args)).rejects.toThrow();
+  await expect(h.run("run", "--eval", "wm.grid(3, 2).cell(9)")).rejects.toThrow("cells 1 to 6");
+  for (const args of [["run"], ["run", "a.js", "b.js"], ["run", "a.js", "--eval", "1"], ["list", "--eval", "1"]]) await expect(h.run(...args)).rejects.toThrow();
 });
 
 test("scout wm reads without moving, and refuses what it does not take", async () => {
@@ -82,8 +82,8 @@ test("scout wm reads without moving, and refuses what it does not take", async (
   expect(h.lines[3]).toContain("scout wm place");
   for (const args of [["place"], ["place", "ghost"], ["tile"], ["tile", "middle"], ["tile", "left", "--region", "left"], ["list", "--display", "0"],
     ["list", "x"], ["search"], ["undo", "x"], ["place", "chrome", "--title", "x"], ["tile", "left", "--display", "one"], ["raise", "chrome"]]) {
-    expect(h.run(...args)).rejects.toThrow();
+    await expect(h.run(...args)).rejects.toThrow();
   }
   expect(h.sent).toEqual([]);
-  expect(harness("0").run("tile", "left")).rejects.toThrow("No window moved");
+  await expect(harness("0").run("tile", "left")).rejects.toThrow("No window moved");
 });
