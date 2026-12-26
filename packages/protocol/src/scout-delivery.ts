@@ -121,7 +121,7 @@ export interface ScoutSessionInputReceipt {
 }
 
 export interface ScoutDeliverRequest {
-  runContract?: import("./run-contract-input.js").AskRunContractInput;
+  runContract?: import("./run-contract.js").AskRunContractInput;
   task?: import("./tasks.js").ScoutTaskAsk;
   image?: import("./attachments.js").AttachmentUpload;
   /** Pictures for `task.decision`, indexed by each option's `picture.image`. */

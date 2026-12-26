@@ -153,7 +153,6 @@ export * from "./checkpoint.js";
 export * from "./checkpoint-review.js";
 export * from "./handoff.js";
 export * from "./run-contract.js";
-export * from "./run-contract-input.js";
 export * from "./clue.js";
 export * from "./scope-taxonomy.js";
 export * from "./scope.js";

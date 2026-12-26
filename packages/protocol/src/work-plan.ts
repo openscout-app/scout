@@ -97,7 +97,7 @@ export interface WorkCoverage {
 
 export interface WorkPlanSpec extends WorkCoveragePolicy {
   /** Integration contract on the root only, never inherited by workers. */
-  runContract?: import("./run-contract-input.js").RunContractInput;
+  runContract?: import("./run-contract.js").RunContractInput;
   brief: string;
   title?: string;
   mode?: WorkPlanMode;
