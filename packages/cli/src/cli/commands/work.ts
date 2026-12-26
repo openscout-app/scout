@@ -1,5 +1,5 @@
 import { formatWorkCoverage } from "../../lib/work-coverage.ts";
-import { formatWorkUsage } from "./work-usage.ts";
+import { formatWorkUsage } from "../../lib/work-usage.ts";
 import { readRunContract } from "../run-contract.ts";
 import { requireRunContracts, requireWorkCoverage } from "../../lib/core/broker/contract-capability.ts";
 import { workEvidence, formatWorkEvidence } from "./work-evidence.ts";
