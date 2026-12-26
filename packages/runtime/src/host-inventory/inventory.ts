@@ -288,6 +288,25 @@ export type Awaitable<T> = T | Promise<T>;
 /** Where the web server entry a runtime starts comes from. */
 export type HostWebProvenance = "bundled" | "checkout" | "external" | "override";
 
+/** `details` of the web facet. */
+export type HostWebDetails = {
+  url: string | null;
+  observedBy: "broker" | "process-table";
+  provenance: HostWebProvenance | null;
+  entry: string | null;
+  entryKind: Exclude<HostWebProvenance, "override"> | null;
+  /** OPENSCOUT_WEB_SERVER_ENTRY that overrides the file. Empty turns web off; null means it is not set. */
+  environmentEntry: string | null;
+  /**
+   * The same variable as the running runtime holds it, whatever the service
+   * definition says now. Only the runtime can report it.
+   */
+  runtimeEnvironmentEntry?: string | null;
+  configEntry: string | null;
+  configPath: string | null;
+  configError?: string;
+};
+
 /** The Browser Companion extension on disk, and the local bridge it connects to. */
 export type HostBrowserCompanion = {
   /** Where the unpacked extension is staged. */
@@ -352,8 +371,11 @@ export type HostInventoryDeps = {
   layeredConfig?: () => LayeredConfigResult;
   /** The retired `apps` section left in the state settings.json. Optional in tests. */
   legacyApps?: () => LegacyAppsSettings | null;
-  /** The web entry `legacy-app-services.json` names. Optional in tests. */
-  webEntryConfig?: () => LegacyWebEntryConfig;
+  /**
+   * The web entry `legacy-app-services.json` names, in the support directory the
+   * service definition sets, or this process's own when null. Optional in tests.
+   */
+  webEntryConfig?: (supportDirectory: string | null) => LegacyWebEntryConfig;
   /**
    * OPENSCOUT_WEB_SERVER_ENTRY as the runtime itself sees it. Only the runtime
    * supplies this: in a shell, the variable says nothing about the service.
@@ -995,7 +1017,7 @@ async function inspectComputer(deps: HostInventoryDeps, desktop: DesktopObservat
   return result;
 }
 
-const WEB_ENTRY_VARIABLE = "OPENSCOUT_WEB_SERVER_ENTRY";
+export const WEB_ENTRY_VARIABLE = "OPENSCOUT_WEB_SERVER_ENTRY";
 
 type WebEntry = {
   /** The entry the runtime starts, or null when none is configured. */
@@ -1012,16 +1034,17 @@ type WebEntry = {
   conflict: boolean;
 };
 
-function webEntryKind(deps: HostInventoryDeps, path: string): NonNullable<WebEntry["kind"]> {
+/** Whether a web server entry is an installed app's, a checkout's, or neither. */
+export function webEntryKind(deps: HostInventoryDeps, path: string): NonNullable<WebEntry["kind"]> {
   if (/\.app\/Contents\/Resources\/scout-web\//.test(path)) return "bundled";
   return checkoutRootOf(deps, path) ? "checkout" : "external";
 }
 
 /** The same precedence as the runtime: a variable that is set wins, even when it is empty. */
-function webEntry(deps: HostInventoryDeps, serviceEnvironment: Record<string, string>): WebEntry {
+function webEntry(deps: HostInventoryDeps, serviceEnvironment: Record<string, string>, supportDirectory: string | null): WebEntry {
   const defined = serviceEnvironment[WEB_ENTRY_VARIABLE];
   const environment = (defined ?? deps.webEntryEnvironment?.())?.trim();
-  const config = deps.webEntryConfig?.() ?? null;
+  const config = deps.webEntryConfig?.(supportDirectory) ?? null;
   const selected = (environment === undefined ? config?.entry : environment) || null;
   const kind = selected ? webEntryKind(deps, selected) : null;
   const same = (left: string, right: string) => resolve(left) === resolve(right)
@@ -1045,7 +1068,7 @@ function inspectWeb(
 ): HostFacet {
   const { runtime } = observation;
   const result = facet("web", "Scout web");
-  const entry = webEntry(deps, observation.environment);
+  const entry = webEntry(deps, observation.environment, runtime.service?.supportDirectory ?? null);
   const service = health.services.web ?? null;
   const records = (processes ?? []).filter((record) => record.command === "scout-web" || record.command.endsWith("/scout-web"));
   result.processes = records.map((record) => ({
@@ -1075,27 +1098,29 @@ function inspectWeb(
     addFinding(result, {
       code: "web.provenance-conflict",
       verdict: "drift",
-      message: `The runtime starts ${entry.environment} from ${definition ? definition.path : "its environment"} (${WEB_ENTRY_VARIABLE}), but ${entry.config!.path} names ${entry.config!.entry}. The environment wins.`,
+      message: `The runtime starts ${entry.environment} from ${definition ? definition.path : "its environment"} (${WEB_ENTRY_VARIABLE}), but ${entry.config!.path} names ${entry.config!.entry}. The environment wins. Compare them with \`scout server status\`, then keep one with \`scout server use bundled\` or \`scout server use checkout\`.`,
       actions: [{
         kind: "review-config",
         target: WEB_ENTRY_VARIABLE,
         path: definition?.path ?? entry.config!.path,
         ...(definition ? { label: definition.label ?? deps.serviceLabel } : {}),
-        command: "scout doctor --host --json",
+        command: "scout server status",
       }],
     });
   }
-  result.details = {
+  const details: HostWebDetails = {
     url: service?.url ?? null,
     observedBy: service ? "broker" : "process-table",
     provenance: entry.provenance,
     entry: entry.selected,
     entryKind: entry.kind,
     environmentEntry: entry.environment ?? null,
+    ...(deps.webEntryEnvironment ? { runtimeEnvironmentEntry: deps.webEntryEnvironment()?.trim() ?? null } : {}),
     configEntry: entry.config?.entry ?? null,
     configPath: entry.config?.path ?? null,
     ...(entry.config?.error ? { configError: entry.config.error } : {}),
   };
+  result.details = details;
   result.summary = `${result.run}${service?.url ? ` at ${service.url}` : ""}${entry.provenance ? `, ${entry.provenance} entry` : ""}`;
   return result;
 }
