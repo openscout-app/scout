@@ -1638,7 +1638,7 @@ async function refreshDiscoveryPass(
       transcripts: allTranscripts.length,
     },
   };
-  lastDiscovery = snapshot;
+  installDiscovery(snapshot);
   return snapshot;
 }
 
@@ -1946,7 +1946,8 @@ async function installWatcherForTest(input: {
 
 export const __testing = {
   redactTailEvent,
-  resetDiscovery: () => { lastDiscovery = null; },
+  installDiscovery,
+  resetDiscovery: () => installDiscovery(null),
   refreshDiscovery: (
     testSources: readonly TranscriptSource[],
     scope: TailDiscoveryScope = "hot",
@@ -2363,11 +2364,57 @@ function transcriptMatchesSessionRef(
   transcript: DiscoveredTranscript,
   normalizedRef: string,
 ): boolean {
-  const refs = [
-    normalizeTailSessionRef(transcript.sessionId),
-    normalizeTailSessionRef(transcript.transcriptPath),
-  ].filter((ref): ref is string => Boolean(ref));
-  return refs.includes(normalizedRef);
+  return normalizeTailSessionRef(transcript.sessionId) === normalizedRef
+    || normalizeTailSessionRef(transcript.transcriptPath) === normalizedRef;
+}
+
+// aliases/v1: snapshot identity, not its millisecond timestamp, is the generation.
+// undefined = cold, null = too large; never retry an oversized build this pass.
+let usageAliases: Map<string, DiscoveredTranscript> | null | undefined;
+let usageLookupSeen = false;
+
+function installDiscovery(snapshot: DiscoverySnapshot | null): void {
+  lastDiscovery = snapshot;
+  usageAliases = undefined;
+  usageLookupSeen = false;
+}
+
+function buildUsageAliases(transcripts: readonly DiscoveredTranscript[]) {
+  const aliases = new Map<string, DiscoveredTranscript>();
+  let remaining = 4 * 1024 * 1024;
+  for (const transcript of transcripts) {
+    for (const raw of [transcript.sessionId, transcript.transcriptPath]) {
+      const key = normalizeTailSessionRef(raw);
+      if (!key || aliases.has(key)) continue;
+      remaining -= 96 + key.length * 2; // estimated entry overhead plus UTF-16 key
+      if (remaining < 0) return null;
+      aliases.set(key, transcript);
+    }
+  }
+  return aliases;
+}
+
+function resolveUsageRefs(discovery: DiscoverySnapshot, sessionRefs: readonly string[]) {
+  const refs = new Map<string, string>();
+  for (const ref of sessionRefs.slice(0, TAIL_SESSION_USAGE_MAX_REFS)) {
+    const key = normalizeTailSessionRef(ref);
+    if (key && !refs.has(key)) refs.set(key, ref);
+  }
+  const current = discovery === lastDiscovery;
+  if (current && refs.size) {
+    if (usageAliases === undefined && (usageLookupSeen || refs.size > 1)) {
+      usageAliases = buildUsageAliases(discovery.transcripts);
+    }
+    usageLookupSeen = true;
+  }
+  // Resolve before any file I/O so a refresh can release the old index immediately.
+  return Array.from(refs, ([normalizedRef, ref]) => ({
+    normalizedRef,
+    ref,
+    transcript: current && usageAliases
+      ? usageAliases.get(normalizedRef)
+      : discovery.transcripts.find(candidate => transcriptMatchesSessionRef(candidate, normalizedRef)),
+  }));
 }
 
 function snapshotSessionEvents(
@@ -2497,14 +2544,8 @@ export async function readTailSessionUsage(sessionRefs: readonly string[]): Prom
   const discovery = await getTailDiscovery(false);
   const sessions: TailSessionUsage[] = [];
   const missing: string[] = [];
-  const seen = new Set<string>();
-  // One request reads a bounded amount in total; a scan left short continues on the next.
   let budget = TAIL_SESSION_USAGE_REQUEST_BYTES;
-  for (const ref of sessionRefs.slice(0, TAIL_SESSION_USAGE_MAX_REFS)) {
-    const normalizedRef = normalizeTailSessionRef(ref);
-    if (!normalizedRef || seen.has(normalizedRef)) continue;
-    seen.add(normalizedRef);
-    const transcript = discovery.transcripts.find((candidate) => transcriptMatchesSessionRef(candidate, normalizedRef));
+  for (const { normalizedRef, ref, transcript } of resolveUsageRefs(discovery, sessionRefs)) {
     const source = transcript ? sources.find((candidate) => candidate.name === transcript.source) : undefined;
     if (!transcript || !source) {
       missing.push(ref);
