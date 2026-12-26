@@ -161,4 +161,55 @@ describe("Seam 1: v2-session-input-bridge & shadow-actor deduplication", () => {
     expect(res).toMatchObject({ kind: "delivery", accepted: true, targetAgentId: "real-session" });
     expect(posted.length).toBe(1);
   });
+
+  test("falls through to fallbackSubmit when a shared v2Runtime cold-spawn adapter lacks a CLI binary on PATH", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "scout-seam1-missing-cli-"));
+    const prevClaudeBin = process.env.OPENSCOUT_CLAUDE_BIN;
+    const prevPath = process.env.PATH;
+    process.env.OPENSCOUT_CLAUDE_BIN = join(dir, "does-not-exist-claude");
+    process.env.PATH = dir;
+
+    const { createScoutRuntime, claudePlugin } = await import("@openscout/adapters");
+    const sessionsDir = join(dir, "sessions");
+    const projectsDir = join(dir, "projects", "p1");
+    mkdirSync(sessionsDir, { recursive: true });
+    mkdirSync(projectsDir, { recursive: true });
+    const nativeId = "aaaaaaaa-bbbb-4ccc-8ddd-222222222222";
+    writeFileSync(join(projectsDir, `${nativeId}.jsonl`), `${JSON.stringify({ cwd: dir })}\n`);
+    writeFileSync(join(sessionsDir, "54321.json"), JSON.stringify({ pid: 54321, sessionId: nativeId, cwd: dir, status: "idle" }));
+
+    const v2Runtime = createScoutRuntime({
+      localNodeId: "local",
+      storePath: join(dir, "v2.sqlite"),
+      plugins: [
+        claudePlugin({
+          provider: { claudeDir: dir, isPidAlive: () => true },
+          channel: { socketDir: join(dir, "sock") },
+        }),
+      ],
+    });
+
+    try {
+      let fallbackCalls = 0;
+      const res = await deliverSessionInputViaV2(
+        { sessionId: nativeId, harness: "claude", body: "hello operator pane" },
+        {
+          pipeline: v2Runtime.pipeline,
+          fallbackSubmit: async () => {
+            fallbackCalls += 1;
+            return { ok: true, via: "tmux", location: "operator pane" };
+          },
+        },
+      );
+      expect(fallbackCalls).toBe(1);
+      expect(res).toEqual({ ok: true, via: "tmux", location: "operator pane" });
+    } finally {
+      await v2Runtime.shutdown();
+      if (prevClaudeBin === undefined) delete process.env.OPENSCOUT_CLAUDE_BIN;
+      else process.env.OPENSCOUT_CLAUDE_BIN = prevClaudeBin;
+      if (prevPath === undefined) delete process.env.PATH;
+      else process.env.PATH = prevPath;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
