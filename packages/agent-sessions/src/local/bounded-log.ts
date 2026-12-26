@@ -43,8 +43,23 @@ export async function appendBoundedLog(path: string, data: string | Uint8Array, 
 /** Self-contained so a bundled broker/web entry does not import itself. The
  * serialized function has no closure dependencies: filesystem and limit are
  * explicit arguments. Select ESM on Node 22 as well as Bun. */
-export function boundedLogPipeCommand(path: string, executable = process.execPath): string {
+export function boundedLogPipeCommand(
+  path: string,
+  options: string | { scoutdPath?: string | null } = {},
+): string {
   const quote = (value: string) => "'" + value.replace(/'/g, "'\"'\"'") + "'";
+  const scoutd = typeof options === "string" ? null : options.scoutdPath;
+  if (scoutd) {
+    try {
+      fs.accessSync(scoutd, fs.constants.X_OK);
+      if (fs.statSync(scoutd).isFile()) {
+        return `${quote(scoutd)} pipe-log --max-bytes ${AGENT_LOG_MAX_BYTES} ${quote(path)}`;
+      }
+    } catch {
+      // Missing or inaccessible native binary: use the portable writer below.
+    }
+  }
+  const executable = typeof options === "string" ? options : process.execPath;
   const script = `import * as fs from "node:fs"; const append = ${appendBoundedLogSync.toString()}; for await (const chunk of process.stdin) append(fs, ${JSON.stringify(path)}, chunk, ${AGENT_LOG_MAX_BYTES});`;
   return `${quote(executable)} --input-type=module --eval ${quote(script)}`;
 }

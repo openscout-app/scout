@@ -6,6 +6,7 @@ mod health_observations;
 mod health_sweep;
 mod health_worker;
 mod memory_watch;
+mod pipe_log;
 mod probes;
 
 use std::collections::HashSet;
@@ -154,6 +155,9 @@ fn main() -> ExitCode {
 
 fn run() -> Result<(), String> {
     let args: Vec<String> = env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("pipe-log") {
+        return pipe_log::run(&args[1..]);
+    }
     if args
         .iter()
         .any(|arg| arg == "-V" || arg == "--version" || arg == "version")
@@ -4790,7 +4794,7 @@ fn print_version() {
 fn print_help() {
     println!(
         "scoutd <status|install|start|stop|restart|uninstall|doctor|supervise|probes serve|version> [--json] [--fix] [--yes] [--no-wait]\n\n\
-         Native daemon for the OpenScout local control plane.\n\n\
+         scoutd pipe-log --max-bytes <N> <path>\n\nNative daemon for the OpenScout local control plane.\n\n\
          --no-wait  For start/restart, return after launchd accepts the job instead of waiting for broker health."
     );
 }
