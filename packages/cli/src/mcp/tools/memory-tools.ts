@@ -22,7 +22,7 @@ const tags = z.array(z.string().min(1).max(64)).max(32);
 
 export type MemoryToolDependencies = {
   /** Environment for the memory files and index. */
-  env?: Record<string, string | undefined>;
+  env: NodeJS.ProcessEnv;
   remotePrincipal?: boolean;
   fetchFleetRadar?: (query: MemoryRadarQuery) => ReturnType<typeof fetchLocalFleetMemoryRadar>;
   now?: () => number;
@@ -90,13 +90,13 @@ async function fleetRadar(args: z.infer<typeof radarInput>, deps: MemoryToolDepe
 }
 
 /** Local tools open a store per call. Only fleet radar requires the broker; live writer verification is best effort. */
-export function registerMemoryTools(server: McpServer, deps: MemoryToolDependencies = {}): void {
+export function registerMemoryTools(server: McpServer, deps: MemoryToolDependencies): void {
   const now = deps.now ?? Date.now;
   const withStore = async (run: (store: MemoryStore) => unknown, options: { mutation?: boolean; autoMigrateLegacy?: boolean; compact?: boolean } = {}) => {
     const { MemoryStore, MemoryValidationError } = await memory();
     let store: MemoryStore | undefined;
     try {
-      const writer = options.mutation && !deps.remotePrincipal ? await memoryAgentWriter(deps.env ?? process.env) : undefined;
+      const writer = options.mutation && !deps.remotePrincipal ? await memoryAgentWriter(deps.env) : undefined;
       store = new MemoryStore({ env: deps.env, writer, autoMigrateLegacy: options.autoMigrateLegacy });
       return result(run(store), options.compact);
     } catch (error) {
