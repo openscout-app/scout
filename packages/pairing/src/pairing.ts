@@ -1,12 +1,14 @@
 import type { PendingPairRequestStore, PairRequest } from "./pairing-pair-requests.ts";
 import {
+  ensurePairingRunning,
+  pairingPolicy,
+  setPairingPolicy,
   requestLocalApprovalPairingOpportunity,
   requestLocalPairingOpportunity,
   isScoutPairingFileFromPreviousBoot,
   isScoutPairingProcessRunning as isLivePairingProcess,
   readLiveScoutPairingSupervisorPid,
   readScoutPairingProcessPid as readSupervisedPairingProcessPid,
-  readScoutPairingSupervisorIntent,
   resolveScoutPairingSupervisorPaths,
   updateScoutPairingSupervisorIntent,
   openPairingLocalChannel,
@@ -388,6 +390,13 @@ async function withScoutPairingBridgeClient<T>(
  */
 const SESSION_SNAPSHOT_TTL_MS = 5_000;
 const sessionSnapshotCache = new Map<number, { promise: Promise<SessionState[]>; expiresAt: number }>();
+
+export function clearCompletedPairingSnapshots() {
+  for (const [port, entry] of sessionSnapshotCache) {
+    if (Number.isFinite(entry.expiresAt)) sessionSnapshotCache.delete(port);
+  }
+  coalescedPairingStateReads.clear();
+}
 
 export function loadScoutPairingSessionSnapshots(port: number): Promise<SessionState[]> {
   const cached = sessionSnapshotCache.get(port);
@@ -803,12 +812,14 @@ function pairingStateFromConfig(
   fallbackWorkspaceRoot: string | null,
   pendingApprovals: ScoutPairingApprovalRequest[],
 ): ScoutPairingState {
-  const hasConfiguredRelay = resolvedConfig.relay !== null;
+  const supervisor = resolveScoutPairingSupervisorPaths();
+  const standby = pairingPolicy(supervisor) === "automatic" && !!readLiveScoutPairingSupervisorPid(supervisor.supervisorPidPath);
+  const hasConfiguredRelay = resolvedConfig.relay !== null || standby;
   const effectiveWorkspaceRoot = resolvedConfig.workspaceRoot ?? fallbackWorkspaceRoot;
   const trustedPeers = readScoutPairingTrustedPeers(paths.trustedPeersPath);
   return {
     status: hasConfiguredRelay ? "stopped" : "unconfigured",
-    statusLabel: hasConfiguredRelay ? "Stopped" : "Not configured",
+    statusLabel: standby ? "Standby" : hasConfiguredRelay ? "Stopped" : "Not configured",
     statusDetail: hasConfiguredRelay
       ? "Start Scout pair mode to launch the pairing relay and generate a fresh QR code."
       : "Set a relay to prepare Scout pair mode.",
@@ -1053,6 +1064,20 @@ export async function getScoutWebPairingSessionSnapshots(): Promise<SessionState
   return loadScoutPairingSessionSnapshots(resolvedConfig.port);
 }
 
+// Hand the temporary wake ticket off to the controller-owned QR/approval
+// window. Its own timeout, cancellation or admission ends that obligation.
+async function withPairingWindow<T>(open: () => Promise<T>) {
+  const paths = resolveScoutPairingSupervisorPaths();
+  if (!readLiveScoutPairingSupervisorPid(paths.supervisorPidPath)) {
+    await ensureScoutPairingRuntimeStarted();
+    return open();
+  }
+  if (pairingPolicy(paths) === "disabled") setPairingPolicy("automatic", paths);
+  const lease = await ensurePairingRunning(paths);
+  try { return await open(); }
+  finally { lease.release(); }
+}
+
 /** Explicit host approval; never opens or reads the QR window. */
 export async function controlScoutWebApprovalPairing(
   action: "open" | "read" | "cancel",
@@ -1068,8 +1093,8 @@ export async function controlScoutWebApprovalPairing(
     // Preserve the approved authority baseline across asynchronous startup.
     const authorityStamp = pairingTrustOwner().pairingAuthorityStamp();
     await ensureDefaultScoutPairingWorkspaceConfig(currentDirectory);
-    if (!await requestPairingActionFromSupervisor("start")) await ensureScoutPairingRuntimeStarted();
-    const result = await requestLocalApprovalPairingOpportunity(resolveScoutPairingConfig().port, "open", {...binding, authorityStamp});
+    const result = await withPairingWindow(() =>
+      requestLocalApprovalPairingOpportunity(resolveScoutPairingConfig().port, "open", {...binding, authorityStamp}));
     invalidateScoutWebPairingStateCache();
     return result;
   });
@@ -1083,10 +1108,7 @@ export async function controlScoutWebPairingService(
     switch (action) {
       case "start":
         await ensureDefaultScoutPairingWorkspaceConfig(currentDirectory);
-        if (!await requestPairingActionFromSupervisor(action)) {
-          await ensureScoutPairingRuntimeStarted();
-        }
-        await requestLocalPairingOpportunity(resolveScoutPairingConfig().port, "open");
+        await withPairingWindow(() => requestLocalPairingOpportunity(resolveScoutPairingConfig().port, "open"));
         break;
       case "stop":
         if (!await requestPairingActionFromSupervisor(action)) {
@@ -1113,7 +1135,7 @@ export async function updateScoutWebPairingConfig(
   await updateScoutPairingConfig(input, currentDirectory);
   return serializePairingMutation(async () => {
     const supervisorPaths = resolveScoutPairingSupervisorPaths();
-    const desiredRunning = readScoutPairingSupervisorIntent(supervisorPaths.intentPath).desiredState === "running";
+    const desiredRunning = pairingPolicy(supervisorPaths) === "always-on";
     if (desiredRunning || isScoutPairingRuntimeRunning()) {
       if (!await requestPairingActionFromSupervisor("restart")) {
         await restartScoutPairingRuntime();

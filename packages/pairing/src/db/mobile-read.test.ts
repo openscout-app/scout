@@ -56,11 +56,14 @@ test("a burst straddling idle termination survives the previous worker's exit", 
     await reader.read("fleet");
     await Bun.sleep(30);
     const burst = [3, 4, 5].map(limit => reader.read("fleet", { limit }));
+    reader.closeIfIdle();
     expect(reader.stats()).toEqual({ mobileReaderRunning: true, mobileReaderPending: 3 });
     expect(await Promise.all(burst)).toEqual([3, 4, 5] as any);
     await Bun.sleep(80);
     expect(reader.stats()).toEqual({ mobileReaderRunning: false, mobileReaderPending: 0 });
     expect(await reader.read("fleet", { limit: 6 })).toBe(6 as any);
+    reader.closeIfIdle();
+    expect(reader.stats().mobileReaderRunning).toBe(false);
   } finally { reader.close(); }
 });
 

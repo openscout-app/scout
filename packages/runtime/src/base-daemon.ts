@@ -28,7 +28,9 @@ import {
   readScoutPairingSupervisorIntent,
   releaseScoutPairingSupervision,
   resolveScoutPairingSupervisorPaths,
-  updateScoutPairingSupervisorIntent,
+  pairingDemand,
+  pairingPolicy,
+  watchPairingLeases,
 } from "./pairing-supervisor.js";
 import {
   resolveBunExecutable,
@@ -152,6 +154,7 @@ let pairingReconcileInFlight = false;
 let pairingRestartGeneration: number | null = null;
 let pairingRestartDelayMs = RESTART_MIN_DELAY_MS;
 let pairingNextStartAt = 0;
+let leaseWatcher: ReturnType<typeof watchPairingLeases> | undefined;
 let pairingSupervisionClaimed = false;
 let pairingClaimRefused = false;
 let meshBridgeProcess: ChildProcess | null = null;
@@ -916,6 +919,11 @@ function spawnPairingController(): void {
     if (pairingProcess !== child) return;
     pairingProcess = null;
     if (shuttingDown) return;
+    if (code === 0 && pairingPolicy(pairingPaths) === "automatic") {
+      pairingNextStartAt = 0;
+      void reconcilePairingController();
+      return;
+    }
     warn("pairing controller exited", { code, signal });
     pairingNextStartAt = Date.now() + pairingRestartDelayMs;
     pairingRestartDelayMs = Math.min(pairingRestartDelayMs * 2, RESTART_MAX_DELAY_MS);
@@ -927,17 +935,16 @@ async function reconcilePairingController(): Promise<void> {
   if (shuttingDown || !pairingSupervisionClaimed || pairingReconcileInFlight) return;
   pairingReconcileInFlight = true;
   try {
-    let intent = readScoutPairingSupervisorIntent(pairingPaths.intentPath);
+    const intent = readScoutPairingSupervisorIntent(pairingPaths.intentPath);
     const runtimePid = readScoutPairingProcessPid(pairingPaths.runtimePidPath);
     const runtimeRunning = isScoutPairingProcessRunning(runtimePid);
 
-    // Preserve the pre-supervisor behavior on first upgrade: pairing starts
-    // with base unless the operator has explicitly persisted a stopped intent.
-    if (intent.desiredState === null) {
-      intent = updateScoutPairingSupervisorIntent("start", pairingPaths.intentPath);
-      log(runtimeRunning
-        ? "adopted live pairing runtime as desired running state"
-        : "initialized pairing desired state as running", runtimeRunning ? { pid: runtimePid } : {});
+    // A live controller owns the final quiet check: only it can see
+    // in-flight work, transfers and admission windows.
+    const policy = pairingPolicy(pairingPaths);
+    if (!pairingProcess && !runtimeRunning && policy === "automatic") {
+      const { hasLiveActivityPushTokens } = await import("./mobile-push.js");
+      if (!await pairingDemand(pairingPaths, hasLiveActivityPushTokens)) return;
     }
 
     if (pairingRestartGeneration === null) {
@@ -948,7 +955,7 @@ async function reconcilePairingController(): Promise<void> {
       pairingRestartGeneration = intent.restartGeneration;
     }
 
-    if (intent.desiredState !== "running") {
+    if (policy === "disabled") {
       pairingNextStartAt = 0;
       pairingRestartDelayMs = RESTART_MIN_DELAY_MS;
       if (runtimeRunning || pairingProcess) {
@@ -1000,6 +1007,11 @@ function tryClaimPairingSupervision(): boolean {
   if (pairingClaimRefused) log("pairing supervision claimed after the previous owner exited");
   pairingClaimRefused = false;
   pairingSupervisionClaimed = true;
+  try {
+    leaseWatcher = watchPairingLeases(pairingPaths.rootDir, () => void reconcilePairingController());
+  } catch (error) {
+    warn("pairing lease watch unavailable; polling instead", String(error));
+  }
   return true;
 }
 
@@ -1012,6 +1024,7 @@ function startPairingSupervision(): void {
       pairingSupervisionClaimed
       && readLiveScoutPairingSupervisorPid(pairingPaths.supervisorPidPath) !== process.pid
     ) {
+      leaseWatcher?.close();
       pairingSupervisionClaimed = false;
     }
     if (pairingSupervisionClaimed || tryClaimPairingSupervision()) void reconcilePairingController();
@@ -1356,6 +1369,7 @@ async function shutdown(exitCode = 0): Promise<void> {
     clearTimeout(webStartRetryTimer);
     webStartRetryTimer = null;
   }
+  leaseWatcher?.close();
   if (pairingReconcileTimer) {
     clearInterval(pairingReconcileTimer);
     pairingReconcileTimer = null;

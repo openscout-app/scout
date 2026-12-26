@@ -195,6 +195,8 @@ let evictionTimer: ReturnType<typeof setTimeout> | undefined;
 
 export function brokerContextCacheEntries() { return scoutBrokerContextCache.size; }
 
+// Dropping the mapping does not cancel existing waiters. The refresh
+// identity check below prevents a late result from refilling a drained cache.
 export function clearDisposableCaches() {
   clearTimeout(evictionTimer);
   evictionTimer = undefined;
