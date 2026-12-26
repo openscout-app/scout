@@ -123,6 +123,7 @@ import {
   deliveryAttemptsTable,
   deliveriesTable,
 } from "./drizzle-schema.js";
+import { readWorkRunUsage } from "./work-run-usage.js";
 import { budgetObservationsFromEndpoint, budgetUsageFromFlight } from "./budget-observations.js";
 import {
   runtimeSessionHandleForEndpoint,
@@ -383,7 +384,9 @@ function stringValue(
   return typeof value === "string" && value.trim().length > 0 ? value.trim() : undefined;
 }
 
-function invocationStringValue(invocation: InvocationRequest, key: string): string | undefined {
+type InvocationLinks = Pick<InvocationRequest, "context" | "metadata" | "collaborationRecordId" | "messageId" | "conversationId">;
+
+function invocationStringValue(invocation: InvocationLinks, key: string): string | undefined {
   const contextValue = stringValue(invocation.context, key);
   if (contextValue) {
     return contextValue;
@@ -410,7 +413,7 @@ function invocationStringValue(invocation: InvocationRequest, key: string): stri
   return undefined;
 }
 
-function resolveInvocationCollaborationRecordId(invocation: InvocationRequest): string | undefined {
+function resolveInvocationCollaborationRecordId(invocation: InvocationLinks): string | undefined {
   return invocation.collaborationRecordId?.trim()
     || invocationStringValue(invocation, "collaborationRecordId")
     || invocationStringValue(invocation, "recordId");
@@ -3971,10 +3974,21 @@ export class SQLiteControlPlaneStore {
     ).run(sessionId, ...aliasValues);
   }
 
-  private recordEndpointBudgetObservations(endpoint: AgentEndpoint): void {
+  // Only the post-commit Spine projection uses this bounded fast path. The
+  // ledger's unique turn key remains authoritative after eviction or restart.
+  private readonly projectedTurns = new Map<string, string>();
+
+  recordEndpointBudgetObservations(endpoint: AgentEndpoint): void {
     const observations = budgetObservationsFromEndpoint(endpoint, currentTimestampMs());
     for (const record of observations.usage) {
+      const fingerprint = this.spinePrimary && record.source === "provider_reported"
+        ? JSON.stringify(record) : undefined;
+      if (fingerprint && this.projectedTurns.get(endpoint.id) === fingerprint) continue;
       this.recordHarnessUsage(record);
+      if (fingerprint) {
+        this.projectedTurns.set(endpoint.id, fingerprint);
+        if (this.projectedTurns.size > 512) this.projectedTurns.delete(this.projectedTurns.keys().next().value!);
+      }
     }
     // Prune before writing, so a batch is never deleted in the call that
     // recorded it.
@@ -4081,7 +4095,7 @@ export class SQLiteControlPlaneStore {
     const total = record.totalTokens ?? (record.inputTokens != null || record.outputTokens != null || input || output
       ? input + output : null);
     const createdAt = writeTimestampMs(record.createdAt) ?? currentTimestampMs();
-    this.db.query(
+    const result = this.db.query(
       `INSERT INTO budget_usage_events (
         id, scope, source, provider, harness, transport, model, agent_id, endpoint_id,
         session_id, project_root, conversation_id, message_id, invocation_id, flight_id,
@@ -4128,6 +4142,9 @@ export class SQLiteControlPlaneStore {
       WHERE scope = excluded.scope AND source = excluded.source
         AND dedup_key IS excluded.dedup_key
         AND occurred_at <= excluded.occurred_at
+        AND (flight_id IS NULL OR excluded.flight_id IS NULL OR flight_id = excluded.flight_id)
+        AND (invocation_id IS NULL OR excluded.invocation_id IS NULL OR invocation_id = excluded.invocation_id)
+        AND (work_id IS NULL OR excluded.work_id IS NULL OR work_id = excluded.work_id)
         AND (session_id IS NULL OR excluded.session_id IS NULL OR session_id = excluded.session_id)
         AND (total_tokens IS NULL OR ?23 IS NULL OR excluded.total_tokens >= total_tokens)`,
     ).run(
@@ -4160,10 +4177,26 @@ export class SQLiteControlPlaneStore {
       record.dedupKey ?? null,
       stringify({ ...record.metadata, billingMode: mode }),
       createdAt,
-    );
+    ) as { changes?: number };
+    // Recovery can replay the original, older flight after an unlinked
+    // provider update. Fill only absent links; never rewind counters or
+    // transfer an already-attributed turn to another flight.
+    if (result.changes === 0 && record.id.startsWith("budget:usage:") && record.source === "provider_reported"
+      && record.flightId && record.invocationId) {
+      this.db.query(`UPDATE budget_usage_events SET flight_id = ?2, invocation_id = ?3,
+        work_id = COALESCE(work_id, ?4), conversation_id = COALESCE(conversation_id, ?5),
+        message_id = COALESCE(message_id, ?6)
+        WHERE id = ?1 AND dedup_key = ?7 AND source = 'provider_reported' AND scope = ?8
+          AND (flight_id IS NULL OR flight_id = ?2) AND (invocation_id IS NULL OR invocation_id = ?3)
+          AND (work_id IS NULL OR ?4 IS NULL OR work_id = ?4)
+          AND (flight_id IS NULL OR invocation_id IS NULL OR (work_id IS NULL AND ?4 IS NOT NULL))`)
+        .run(record.id, record.flightId, record.invocationId, record.workId ?? null, record.conversationId ?? null,
+          record.messageId ?? null, record.dedupKey ?? null, record.scope);
+    }
   }
 
-  budget(query: import("./broker-budget.js").BudgetQuery) {
+  budget(query: import("./broker-budget.js").BudgetQuery, spine?: ControlPlaneSqliteDatabase) {
+    if (query.kind === "workRun") return readWorkRunUsage(this.readDb, query.id, spine);
     if (query.kind === "ingest" || query.kind === "observations") {
       (this.db as SQLiteTransactionalDatabase).transaction(() => {
         for (const record of query.records) {
@@ -4704,7 +4737,7 @@ export class SQLiteControlPlaneStore {
     return this.db.query(`SELECT 1 FROM ${table} WHERE id = ?1`).get(id) ? id : null;
   }
 
-  recordFlight(flight: FlightRecord, options: { preserveCurrent?: boolean } = {}): ThreadEventEnvelope[] {
+  recordFlight(flight: FlightRecord, options: { preserveCurrent?: boolean; invocation?: InvocationRequest } = {}): ThreadEventEnvelope[] {
     let recorded = flight;
     // One transaction so the flight row and the invocation shadow can never
     // durably diverge — a crash between the two writes would otherwise leave
@@ -4775,9 +4808,20 @@ export class SQLiteControlPlaneStore {
       if (recorded.metadata?.usage) {
         const usage = budgetUsageFromFlight(recorded);
         if (usage) {
-          const parent = this.db.query("SELECT * FROM invocations WHERE id = ?1").get(recorded.invocationId) as InvocationRow | null;
-          if (parent) {
-            const invocation = invocationRequestFromRow(parent);
+          let invocation: InvocationLinks | undefined = options.invocation;
+          if (!invocation && !this.spinePrimary) {
+            const parent = this.db.query<Pick<InvocationRow, "collaboration_record_id" | "message_id"
+              | "conversation_id" | "metadata_json" | "context_json">>(
+              `SELECT collaboration_record_id, message_id, conversation_id, metadata_json, context_json
+               FROM invocations WHERE id = ?1`,
+            ).get(recorded.invocationId);
+            if (parent) invocation = {
+              collaborationRecordId: parent.collaboration_record_id ?? undefined,
+              messageId: parent.message_id ?? undefined, conversationId: parent.conversation_id ?? undefined,
+              context: parseJson(parent.context_json, undefined), metadata: parseJson(parent.metadata_json, undefined),
+            };
+          }
+          if (invocation) {
             usage.workId ??= resolveInvocationCollaborationRecordId(invocation) ?? invocationStringValue(invocation, "workId");
             usage.conversationId ??= invocation.conversationId;
             usage.messageId ??= invocation.messageId;

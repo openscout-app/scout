@@ -557,16 +557,30 @@ export class SpineBrokerStore {
     // Mirror message/flight thread watch events into aux thread_events table when aux SQLite is active.
     if (this.options.aux) {
       const aux = this.options.aux;
+      // Invocations and endpoints live only in Spine. Project their budget
+      // evidence without resurrecting the old registry in the auxiliary DB.
+      const metered = spineEntries.flatMap(entry =>
+        entry.kind === "flight.record" && entry.flight.metadata?.usage ? [entry.flight.invocationId] : []);
+      let parents: Map<string, InvocationRequest> | undefined;
+      if (metered.length) {
+        try { parents = this.readInvocations(metered); }
+        catch { console.warn("[openscout-runtime] flight budget parent lookup failed"); }
+      }
       for (const entry of spineEntries) {
         if (entry.kind === "conversation.upsert") {
           try { aux.upsertConversation(entry.conversation); } catch {}
         } else if (entry.kind === "message.record") {
           // Spine keeps the acceptance envelope; no aux reader uses it.
           try { threadEvents.push(...aux.recordMessage(withoutAcceptanceEnvelope(entry.message))); } catch {}
+        } else if (entry.kind === "agent.endpoint.upsert") {
+          try { aux.recordEndpointBudgetObservations(entry.endpoint); }
+          catch { console.warn("[openscout-runtime] endpoint budget projection failed"); }
         } else if (entry.kind === "flight.record") {
           try {
-            threadEvents.push(...aux.recordFlight(entry.flight, { preserveCurrent: entry.preserveCurrent }));
-          } catch {}
+            threadEvents.push(...aux.recordFlight(entry.flight, {
+              preserveCurrent: entry.preserveCurrent, invocation: parents?.get(entry.flight.invocationId),
+            }));
+          } catch { console.warn("[openscout-runtime] flight projection failed"); }
         }
       }
     }
@@ -1379,7 +1393,9 @@ export class SpineBrokerStore {
     if (!this.options.aux) {
       throw Object.assign(new Error("broker sqlite disabled"), { status: 503, reason: "sqlite_disabled" });
     }
-    return this.options.aux.budget(query);
+    const aux = this.options.aux;
+    if (query.kind === "workRun") return this.kernel.reader.readInternal(db => aux.budget(query, db));
+    return aux.budget(query);
   }
 
   statusSnapshot() {

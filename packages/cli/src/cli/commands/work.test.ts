@@ -500,6 +500,12 @@ describe("scout work --swarm / start / list / status / wait / cancel CLI", () =>
         );
       }
 
+      if (url.endsWith("/v1/work/runs/work-run-abc123?usage=1") && method === "GET") {
+        return Response.json({ workId: "work-run-abc123", participants: [
+          { role: "lead", label: "lead", attempt: "current", coverage: "unknown" },
+        ], totals: { eventCount: 0 } });
+      }
+
       if (url.includes("/v1/work/runs/work-run-abc123") && method === "GET") {
         waitPolls += 1;
         return new Response(
@@ -561,6 +567,11 @@ describe("scout work --swarm / start / list / status / wait / cancel CLI", () =>
       expect(out).toContain("work-run-abc123");
       expect(out).toContain("http://127.0.0.1:43120/work/work-run-abc123");
       expect(calls[0]?.body).toMatchObject({ brief: "From spec file", synthesize: "opus", minCompleted: 2 });
+
+      const usage = captureContext(dir, supportDir, "plain");
+      usage.context.env.OPENSCOUT_BROKER_URL = "http://127.0.0.1:43199";
+      await runWorkCommand(usage.context, ["status", "work-run-abc123", "--usage"]);
+      expect(usage.stdout.join("")).toContain("Observed total: unknown");
 
       const waitRun = captureContext(dir, supportDir, "plain");
       waitRun.context.env.OPENSCOUT_BROKER_URL = "http://127.0.0.1:43199";

@@ -14,6 +14,7 @@ import type {
   WorkCancelResponse,
   WorkItemRecord,
   WorkRunSummary,
+  WorkRunUsage,
   WorkStartResponse,
 } from "@openscout/protocol";
 import { validateCollaborationRecord } from "@openscout/protocol";
@@ -28,6 +29,8 @@ import { BrokerWorkSweepService } from "./broker-work-sweeps.js";
 import { migrateControlPlaneDatabaseSchema } from "./control-plane-migrations.js";
 import { meshRouteTierFor } from "./mesh-route-matrix.js";
 import { DesignSweepCoordinator } from "./vercel-board/design-sweep.js";
+import { assertAction } from "./sql-gate.js";
+import { readWorkRunUsage } from "./work-run-usage.js";
 import { WorkRunStore } from "./work-evidence.js";
 
 function createTestDb() {
@@ -326,6 +329,25 @@ describe("BrokerWorkOrchestrator & /v1/work/* routes", () => {
     expect(detailRes.status).toBe(200);
     expect(detailRes.body.state).toBe("completed");
     expect(detailRes.body.synthesizer?.state).toBe("completed");
+    const usageRouter = createTestRouter(orchestrator, undefined, {
+      brokerService: { budget: async ({ id }: { id: string }) => assertAction(db,
+        () => readWorkRunUsage(db, id), { statements: 2, rows: 5, bytes: 16384 }) },
+    });
+    const ledger = db as Database;
+    ledger.query(`INSERT INTO budget_usage_events
+      (id, scope, source, work_id, flight_id, total_tokens, estimated_usd, occurred_at, created_at) VALUES
+      ('a','harness_execution','provider_reported','work-child-1','flt-1',10,0.01,1,1),
+      ('b','harness_execution','provider_reported',NULL,'flt-3',20,0.02,2,2),
+      ('c','harness_execution','provider_reported',?1,NULL,30,NULL,3,3),
+      ('d','harness_execution','provider_session_snapshot','work-child-2',NULL,900,NULL,4,4)`).run(started.body.workId);
+    const report = await callRouter<WorkRunUsage>(usageRouter, "GET", `/v1/work/runs/${started.body.runId}?usage=1`);
+    expect(report.body).toMatchObject({
+      totals: { totalTokens: 60, estimatedUsd: 0.03, billedUsd: null, missingBilledEventCount: 3, unpricedEventCount: 1 },
+      participants: [
+        { role: "worker", coverage: "observed" }, { role: "worker", coverage: "missing" },
+        { role: "synthesizer", coverage: "observed" }, { role: "lead", coverage: "observed" },
+      ],
+    });
     expect(workItems.get(root.id)).toMatchObject({ state: "done", nextMoveOwnerId: "panel-lead" });
   });
 
@@ -2537,7 +2559,7 @@ describe("Swarm run commands: pause, resume, add, remove, hand off", () => {
         },
         invocations.get(`inv-${n}`),
       );
-    return { orchestrator, router, deliveries, cancelledFlights, finish };
+    return { db, orchestrator, router, deliveries, cancelledFlights, finish };
   }
 
   type Pause = { run: WorkRunSummary; unchanged: boolean };
@@ -2828,7 +2850,7 @@ describe("Swarm run commands: pause, resume, add, remove, hand off", () => {
   });
 
   test("a hand-off stops the old turn and carries its summary and link to the new target", async () => {
-    const { router, deliveries, cancelledFlights, finish } = harness();
+    const { db, router, deliveries, cancelledFlights, finish } = harness();
     const started = await callRouter<WorkStartResponse>(router, "POST", "/v1/work/start", {
       brief: "Draft then edit", mode: "relay", workers: ["codex", "claude"],
     });
@@ -2846,6 +2868,11 @@ describe("Swarm run commands: pause, resume, add, remove, hand off", () => {
     expect(member.attempt).toBe(1);
     expect(member.reassignedFrom?.flightId).toBe("flt-1");
     expect(member.flightId).toBe("flt-2");
+    expect(readWorkRunUsage(db, started.body.workId)?.participants).toMatchObject([
+      { flightId: "flt-2", coverage: "missing" },
+      { flightId: "flt-1", attempt: "retired", coverage: "missing" },
+      { coverage: "not_started" }, { role: "lead", coverage: "unknown" },
+    ]);
 
     // The old flight's late answer must not advance the relay.
     await finish(1);
