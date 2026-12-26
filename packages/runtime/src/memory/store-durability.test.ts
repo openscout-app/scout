@@ -5,7 +5,7 @@ import { join } from "node:path";
 
 import { Database } from "bun:sqlite";
 
-import { MemoryStore, memoryEntryFilePath, migrateLegacyMemorySqlite, parseMemoryEntryMarkdown, type MemoryEntry } from "./store.ts";
+import { MemoryStore, memoryEntryFilePath, memoryEntryRevision, migrateLegacyMemorySqlite, parseMemoryEntryMarkdown, type MemoryEntry } from "./store.ts";
 
 let home: string;
 let env: Record<string, string>;
@@ -154,6 +154,26 @@ describe("hand edits while a store is open", () => {
     store.supersede(b.id, { title: "B2", body: "new" });
     expect(parseMemoryEntryMarkdown(readFileSync(fileOf(a), "utf8")).entry.body).toBe("my longer edited text");
     expect(parseMemoryEntryMarkdown(readFileSync(fileOf(b), "utf8")).entry.body).toBe("other text");
+  });
+
+  test("guarded edits reject a same-size hand edit even with unchanged timestamps", () => {
+    const store = openStore();
+    const note = store.put({ scope: "operator", title: "A", body: "first" });
+    const revision = memoryEntryRevision(note);
+    const file = fileOf(note);
+    const stat = statSync(file);
+    edit(note, "first", "other");
+    utimesSync(file, stat.atime, stat.mtime);
+    const before = readFileSync(file);
+    expect(store.get(note.id)?.body).toBe("other");
+    const replacement = { title: "B", body: "new", ifRevision: revision };
+    expect(() => store.supersede(note.id, replacement)).toThrow(/read it again/);
+    expect(() => store.forget(note.id, revision)).toThrow(/read it again/);
+    expect(readFileSync(file)).toEqual(before);
+    expect(store.rebuildIndexFromFiles().indexed).toBe(1);
+    const current = store.get(note.id)!;
+    expect(current.body).toBe("other");
+    expect(store.forget(note.id, memoryEntryRevision(current)).forgottenAt).not.toBeNull();
   });
 
   test("an open store shows an edit within about a second", async () => {
@@ -311,3 +331,125 @@ test("processes that write together lose nothing and share idempotency keys", as
   expect(store.listAllActive()).toHaveLength(125);
   expect(store.rebuildIndexFromFiles()).toMatchObject({ indexed: 125, skipped: [] });
 }, 30_000);
+
+describe("memory history", () => {
+  const note = { scope: "operator", title: "A", body: "orchard" };
+  const snaps = () => join(memoryDir, "history", "snapshots");
+  const audit = () => readFileSync(join(memoryDir, "history", "audit.jsonl"), "utf8");
+
+  test("undo restores search and appends attributed events across rebuilds", () => {
+    const store = openStore();
+    const first = store.put(note);
+    const put = store.history()[0]!;
+    expect(put).toMatchObject({ action: "put", beforeRevision: null, afterRevision: memoryEntryRevision(first) });
+    store.undo(put.mutationId);
+    expect(store.list()).toEqual([]);
+    const second = store.put(note);
+    const { entry } = store.supersede(second.id, { title: "B", body: "pear" });
+    const swap = store.history({ entryId: entry.id })[0]!;
+    const prefix = audit();
+    closeStore(store);
+    const writer = { kind: "flight", agentId: "agent", flightId: "flight" } as const;
+    const next = new MemoryStore({ env, writer });
+    open.push(next);
+    next.rebuildIndexFromFiles();
+    next.undo(swap.mutationId, swap.afterRevision);
+    expect(next.search("pear")).toEqual([]);
+    expect(next.list().map(e => e.id)).toEqual([second.id]);
+    expect(next.get(entry.id)?.writers?.forgotten).toEqual(writer);
+    expect(audit().startsWith(prefix)).toBe(true);
+    expect(next.history({ scope: note.scope, entryId: second.id, limit: 1 })).toMatchObject([
+      { action: "undo", targetMutationId: swap.mutationId, writer, undoable: false },
+    ]);
+    expect(() => next.undo(swap.mutationId)).toThrow(/already undone/);
+    next.forget(second.id);
+    next.forget(second.id);
+    expect(next.history().filter(r => r.action === "forget")).toHaveLength(1);
+    next.undo(next.history()[0]!.mutationId);
+    expect(next.search("orchard").map(e => e.id)).toEqual([second.id]);
+    expect(audit()).not.toContain(note.body);
+  });
+
+  test("sensitive mutations and credentials on either side never create recovery files", () => {
+    const store = openStore();
+    const secret = store.put({ ...note, body: "password=not-a-real-password" });
+    store.supersede(secret.id, note);
+    const other = store.put({ ...note, sensitive: true });
+    store.supersede(other.id, { ...note, sourceRef: "Bearer placeholder" });
+    expect(store.history()).toHaveLength(4);
+    for (const item of store.history()) {
+      expect(item).toMatchObject({ undoable: false, reason: "sensitive" });
+      expect(() => store.undo(item.mutationId)).toThrow(/sensitive/);
+    }
+    expect(readdirSync(snaps())).toEqual([]);
+    expect(audit()).not.toContain("password");
+  });
+
+  test("operator redaction purges only the target and survives even a returned snapshot", () => {
+    const store = openStore();
+    const original = store.put(note);
+    store.forget(original.id);
+    const { mutationId } = store.history()[0]!;
+    const file = join(snaps(), readdirSync(snaps()).find(n => n.includes(mutationId))!);
+    const data = readFileSync(file);
+    expect(data.toString()).not.toContain(note.body);
+    expect(() => store.redact(mutationId)).toThrow(/operator terminal/);
+    const operator = new MemoryStore({ env, writer: { kind: "operator" } });
+    open.push(operator);
+    const prefix = audit();
+    operator.redact(mutationId);
+    expect(audit().startsWith(prefix)).toBe(true);
+    expect(existsSync(file)).toBe(false);
+    expect(readdirSync(snaps())).toHaveLength(1);
+    writeFileSync(file, data);
+    expect(store.history()[1]).toMatchObject({ mutationId, undoable: false, reason: "redacted" });
+    expect(() => store.undo(mutationId)).toThrow(/redacted/);
+  });
+
+  test("retention prunes snapshots without erasing audit evidence", () => {
+    let now = Date.now();
+    const store = new MemoryStore({ env, now: () => now });
+    open.push(store);
+    store.forget(store.put(note).id);
+    const target = store.history()[0]!;
+    now += 90 * DAY;
+    expect(() => store.undo(target.mutationId)).toThrow(/expired/);
+    store.put(note);
+    expect(readdirSync(snaps())).toHaveLength(1);
+    expect(store.history()[1]).toMatchObject({ undoable: false, reason: "expired" });
+  });
+
+  test("entry expiry and missing snapshots fail closed even inside the retention window", () => {
+    let now = Date.now();
+    const store = new MemoryStore({ env, now: () => now });
+    open.push(store);
+    store.forget(store.put({ ...note, ttlAt: now + DAY }).id);
+    now += DAY;
+    const expired = store.history()[0]!;
+    expect(expired.undoable).toBe(false);
+    expect(() => store.undo(expired.mutationId)).toThrow(/expired/);
+    store.put(note);
+    const latest = store.history()[0]!;
+    rmSync(join(snaps(), readdirSync(snaps()).find(n => n.includes(latest.mutationId))!));
+    expect(() => store.undo(latest.mutationId)).toThrow(/unavailable/);
+  });
+
+  test("undo checks freeze, caller revision and both fresh Markdown revisions", () => {
+    const store = openStore();
+    const old = store.put(note);
+    const { entry } = store.supersede(old.id, { ...note, body: "pear" });
+    const target = store.history()[0]!;
+    const operator = new MemoryStore({ env, writer: { kind: "operator" } });
+    open.push(operator);
+    operator.setAgentWrites(note.scope, false);
+    expect(() => store.undo(target.mutationId)).toThrow(/writes frozen/);
+    operator.setAgentWrites(note.scope, true);
+    expect(() => store.undo(target.mutationId, memoryEntryRevision(old))).toThrow(/read it again/);
+    edit(entry, "pear", "plum");
+    expect(() => store.undo(target.mutationId)).toThrow(/read it again/);
+    edit(entry, "plum", "pear");
+    edit(old, "orchard", "grove");
+    expect(() => store.undo(target.mutationId)).toThrow(/read it again/);
+    expect(store.history()).toHaveLength(2);
+  });
+});

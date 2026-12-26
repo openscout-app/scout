@@ -2,6 +2,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import * as z from "zod/v4";
 import { isMemoryRadarScope, type MemoryRadarQuery } from "@openscout/protocol";
 import { FLEET_SCOPE_ERROR, fetchLocalFleetMemoryRadar, isRadarCursor } from "../../lib/core/memory-radar.ts";
+import { memoryAgentWriter } from "../../lib/core/memory-writer.ts";
 import { ScoutCliError } from "../../lib/shared/errors.ts";
 import { deferred } from "../lazy.ts";
 
@@ -9,20 +10,19 @@ const memory = deferred(() => import("@openscout/runtime/memory"));
 type MemoryStore = InstanceType<Awaited<ReturnType<typeof memory>>["MemoryStore"]>;
 type MemoryEntry = NonNullable<ReturnType<MemoryStore["get"]>>;
 
-export const SCOUT_MEMORY_TOOLS = ["memory_radar", "memory_search", "memory_get", "memory_put", "memory_supersede", "memory_forget"] as const;
+export const SCOUT_MEMORY_TOOLS = ["memory_radar", "memory_search", "memory_get", "memory_policy", "memory_history", "memory_put", "memory_supersede", "memory_forget"] as const;
 
 const SCOPE_TEXT = 'A scope is "operator", "project:<slug>", "role:<name>", "repo:<slug>", "repo:<owner>/<name>", "workspace:<slug>" or "room:<slug>" (lowercase letters, digits, ".", "_" or "-").';
 
 const scope = z.string().min(1).max(206).describe(SCOPE_TEXT);
 const trust = z.enum(["explicit", "receipt", "inferred"])
   .describe("explicit: the operator said it. receipt: backed by a PR, commit or flight. inferred: the agent concluded it.");
+const ifRevision = z.string().regex(/^[a-f0-9]{64}$/).optional().describe("Require the revision returned by memory_get; reread on conflict.");
 const tags = z.array(z.string().min(1).max(64)).max(32);
 
 export type MemoryToolDependencies = {
   /** Environment for the memory files and index. */
   env?: Record<string, string | undefined>;
-  /** Open the store for one call. Overrides env. */
-  openStore?: () => MemoryStore;
   remotePrincipal?: boolean;
   fetchFleetRadar?: (query: MemoryRadarQuery) => ReturnType<typeof fetchLocalFleetMemoryRadar>;
   now?: () => number;
@@ -89,14 +89,15 @@ async function fleetRadar(args: z.infer<typeof radarInput>, deps: MemoryToolDepe
   }
 }
 
-/** Local tools open a store per call. Only explicit fleet radar needs the runtime. */
+/** Local tools open a store per call. Only fleet radar requires the broker; live writer verification is best effort. */
 export function registerMemoryTools(server: McpServer, deps: MemoryToolDependencies = {}): void {
   const now = deps.now ?? Date.now;
-  const withStore = async (run: (store: MemoryStore) => unknown, options: { autoMigrateLegacy?: boolean; compact?: boolean } = {}) => {
+  const withStore = async (run: (store: MemoryStore) => unknown, options: { mutation?: boolean; autoMigrateLegacy?: boolean; compact?: boolean } = {}) => {
     const { MemoryStore, MemoryValidationError } = await memory();
     let store: MemoryStore | undefined;
     try {
-      store = deps.openStore?.() ?? new MemoryStore({ env: deps.env, autoMigrateLegacy: options.autoMigrateLegacy });
+      const writer = options.mutation && !deps.remotePrincipal ? await memoryAgentWriter(deps.env ?? process.env) : undefined;
+      store = new MemoryStore({ env: deps.env, writer, autoMigrateLegacy: options.autoMigrateLegacy });
       return result(run(store), options.compact);
     } catch (error) {
       if (error instanceof MemoryValidationError) return failure(error.code, error.message);
@@ -155,13 +156,39 @@ export function registerMemoryTools(server: McpServer, deps: MemoryToolDependenc
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
     },
     async (args) => {
-      const { MemoryValidationError } = await memory();
+      const { MemoryValidationError, memoryEntryRevision } = await memory();
       return withStore((store) => {
         const entry = store.get(args.id);
         if (!entry) throw new MemoryValidationError("not_found", `no memory entry ${args.id}.`);
-        return entry;
+        return { ...entry, revision: memoryEntryRevision(entry) };
       });
     },
+  );
+
+  server.registerTool(
+    "memory_history",
+    {
+      title: "Memory · History",
+      description: "Newest local memory mutations and undo eligibility, without entry content. Undo and redaction are CLI only.",
+      inputSchema: z.strictObject({
+        scope: scope.optional(),
+        entryId: z.string().min(1).max(128).optional(),
+        limit: z.number().int().min(1).max(100).optional(),
+      }),
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
+    },
+    async args => withStore(store => ({ mutations: store.history(args) }), { autoMigrateLegacy: false }),
+  );
+
+  server.registerTool(
+    "memory_policy",
+    {
+      title: "Memory · Policy",
+      description: "Inspect agent writes in one scope. Only a direct operator terminal can change this with scout memory policy.",
+      inputSchema: z.strictObject({ scope }),
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
+    },
+    async ({ scope }) => withStore(store => store.policy(scope), { autoMigrateLegacy: false }),
   );
 
   server.registerTool(
@@ -173,6 +200,7 @@ export function registerMemoryTools(server: McpServer, deps: MemoryToolDependenc
         "To change an entry, use memory_supersede rather than putting a duplicate.",
       inputSchema: z.strictObject({
         scope,
+        sensitive: z.boolean().optional(),
         title: z.string().min(1).max(200),
         body: z.string().min(1).max(16_000),
         tags: tags.optional(),
@@ -185,6 +213,7 @@ export function registerMemoryTools(server: McpServer, deps: MemoryToolDependenc
     },
     async (args) => withStore((store) => store.put({
       scope: args.scope,
+      sensitive: args.sensitive,
       title: args.title,
       body: args.body,
       tags: args.tags,
@@ -192,7 +221,7 @@ export function registerMemoryTools(server: McpServer, deps: MemoryToolDependenc
       trust: args.trust,
       sourceRef: args.sourceRef ?? null,
       ttlAt: args.ttlHours === undefined ? null : Math.floor(now() + args.ttlHours * 3_600_000),
-    })),
+    }), { mutation: true }),
   );
 
   server.registerTool(
@@ -203,7 +232,9 @@ export function registerMemoryTools(server: McpServer, deps: MemoryToolDependenc
         "Replace a memory entry with a corrected one in the same scope. The old entry stays readable by id and points to the new one; " +
         "tags, pin and expiry carry over unless given. An entry that is already superseded or forgotten is refused.",
       inputSchema: z.strictObject({
+        ifRevision,
         id: z.string().min(1).max(128),
+        sensitive: z.boolean().optional(),
         title: z.string().min(1).max(200),
         body: z.string().min(1).max(16_000),
         tags: tags.optional(),
@@ -214,13 +245,15 @@ export function registerMemoryTools(server: McpServer, deps: MemoryToolDependenc
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
     },
     async (args) => withStore((store) => store.supersede(args.id, {
+      ifRevision: args.ifRevision,
+      sensitive: args.sensitive,
       title: args.title,
       body: args.body,
       tags: args.tags,
       pinned: args.pinned,
       trust: args.trust,
       sourceRef: args.sourceRef ?? null,
-    })),
+    }), { mutation: true }),
   );
 
   server.registerTool(
@@ -228,9 +261,9 @@ export function registerMemoryTools(server: McpServer, deps: MemoryToolDependenc
     {
       title: "Memory · Forget",
       description: "Soft-delete a memory entry: it leaves search, lists and the hot block, and stays readable by id with forgottenAt set. Forgetting twice changes nothing.",
-      inputSchema: z.strictObject({ id: z.string().min(1).max(128) }),
+      inputSchema: z.strictObject({ id: z.string().min(1).max(128), ifRevision, sensitive: z.boolean().optional() }),
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true },
     },
-    async (args) => withStore((store) => store.forget(args.id)),
+    async (args) => withStore((store) => store.forget(args.id, args.ifRevision, args.sensitive), { mutation: true }),
   );
 }

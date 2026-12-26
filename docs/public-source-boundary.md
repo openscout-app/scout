@@ -176,8 +176,9 @@ Board view is one such resource; it is not a web server or a standalone client.
 A reused build directory is cleaned before packaging.
 
 Apps select their server through `OPENSCOUT_WEB_SERVER_ENTRY` or the existing
-instance-scoped app-service configuration. No source-tree or stale installed
-bundle is discovered implicitly. An explicitly installed client is selected only
+instance-scoped app-service configuration. An operator chooses between an
+installed app's server and a checkout's with `scout server use`. No source-tree
+or stale installed bundle is discovered implicitly. An explicitly installed client is selected only
 for the matching version. Without apps, web commands explain where the web app
 comes from rather than claiming to serve a basic fallback.
 
