@@ -901,6 +901,9 @@
   },
   "devDependencies": {
     "@modelcontextprotocol/sdk": "^1.29.0",
+    "@openscout/adapters": "workspace:*",
+    "@openscout/core": "workspace:*",
+    "@openscout/mesh": "workspace:*",
     "@types/node": "22.19.17",
     "@trpc/client": "^11.16.0",
     "@types/ws": "^8.5.13",
