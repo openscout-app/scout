@@ -354,6 +354,7 @@ export function startBridgeServerTRPC(options: {
   const idle = createIdleDrain(pairingIdleGraceMs(), () => {
     // The fanout aborts synchronously on last unsubscribe. Never detach
     // listeners from a concurrent consumer or interrupt an in-flight read.
+    void bridge.drainUnusedDefaults();
     clearDisposableCaches();
     clearCompletedPairingSnapshots();
     mobileReadWorker.closeIfIdle();
@@ -376,7 +377,7 @@ export function startBridgeServerTRPC(options: {
   function sampleIdle() {
     const c = consumers();
     return idle.sample(Boolean(c.directAdmittedPeers || c.relayAdmittedPeers || c.pendingHandshakes
-      || c.pendingAdmissions || c.activeRPCs || c.activeSessions || c.activeTransfers
+      || c.pendingAdmissions || c.activeRPCs || bridge.hasPersistentSessions(c.activeSessions) || c.activeTransfers
       || c.brokerWatchListeners || c.mobileReaderPending));
   }
   function diagnostics() {
@@ -755,6 +756,7 @@ export function startBridgeServerTRPC(options: {
       }
     };
 
+    void bridge.ensureConfiguredSessions();
     // Push current sessions on connect.
     for (const session of bridge.listSessions()) {
       sendEvent(

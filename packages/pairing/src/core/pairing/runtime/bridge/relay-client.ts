@@ -659,6 +659,7 @@ export function connectToRelay(
   }
 
   function sendExistingSessions(send: (json: string) => void): void {
+    void bridge.ensureConfiguredSessions();
     for (const session of bridge.listSessions()) {
       send(JSON.stringify({
         seq: 0,

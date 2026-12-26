@@ -44,7 +44,7 @@ export interface PairingConfig {
   port: number;
   /** Additional adapters to register (keyed by name). */
   adapters?: Record<string, AdapterEntry>;
-  /** Sessions to auto-start when the bridge launches. */
+  /** Sessions to start when a client requests the session feed. */
   sessions?: SessionEntry[];
   /** Workspace root for project discovery. */
   workspace?: WorkspaceConfig;
