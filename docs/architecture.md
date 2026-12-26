@@ -211,6 +211,12 @@ The route answers only loopback and Unix-socket callers, and sends
 callers and reuses it for five seconds. A part whose probe fails is listed in
 `unknown`; the rest of the payload still arrives.
 
+The web server's entry comes from `legacy-app-services.json`, unless
+`OPENSCOUT_WEB_SERVER_ENTRY` overrides it. When the two name different servers,
+inventory reports `web.provenance-conflict`. `scout server status` shows both,
+and `scout server use bundled` or `scout server use checkout` keeps one. See
+[choosing the web entry](../packages/runtime/SUPERVISION.md#choosing-the-web-entry).
+
 ### CLI
 
 The operator's main interface. It sends route intent such as `--to hudson` or `--channel triage` to the runtime and renders broker receipts, remediation actions, and orientation views. Target metadata belongs in structured command fields, not in the message body.
