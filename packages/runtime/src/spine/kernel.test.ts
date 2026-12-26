@@ -13,6 +13,7 @@ import {
   SPINE_ENDPOINT_GC_SQL,
   SPINE_HEAD_LOG_SQL,
   SPINE_INLINE_BODY_LIMIT_BYTES,
+  SPINE_LATEST_ENDPOINT_SQL,
   SPINE_MAX_PAGE_BYTES,
   SPINE_POINT_MEMBER_SQL,
   SPINE_POINT_MESSAGE_SQL,
@@ -86,7 +87,9 @@ describe("Spine Hard Kernel — schema, writer, reader & invariants", () => {
         "peer_mirror_log",
         "peer_mirror_work_count",
         "quota_observation",
+        "registry_counts",
         "request_receipt",
+        "retired_actor",
         "show",
         "store_meta",
         "work",
@@ -191,6 +194,7 @@ describe("Spine Hard Kernel — schema, writer, reader & invariants", () => {
         [SPINE_HEAD_LOG_SQL, []],
         [SPINE_CHANGES_LOG_SQL, [0, 100]],
         [SPINE_POINT_MESSAGE_SQL, ["msg_1"]],
+        [SPINE_LATEST_ENDPOINT_SQL, ["actor_1"]],
         [SPINE_POINT_MEMBER_SQL, ["conv_1", "actor_1"]],
         [SPINE_ENDPOINT_GC_SQL, [2000, 500]],
       ] as const) {
@@ -1229,6 +1233,9 @@ describe("Spine Hard Kernel — schema, writer, reader & invariants", () => {
       (kernel.reader as unknown as { readers: Array<typeof rawDb> }).readers = [rawDb];
       for (const entry of inventory) {
         const audit = kernel.reader.auditQuery(entry.sql, entry.params);
+        if (entry.name === "writer.rev_log") {
+          expect(audit.details.join(" ")).toContain("SEARCH log USING COVERING INDEX");
+        }
         expect({ name: entry.name, passed: audit.passed, violations: audit.violations }).toEqual({
           name: entry.name,
           passed: true,

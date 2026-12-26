@@ -1,3 +1,4 @@
+import { conversationNaturalKey } from "@openscout/protocol";
 import type {
   ActorIdentity,
   AgentDefinition,
@@ -108,10 +109,10 @@ export function queryRuntimeNotificationRouting(
     .filter(flight => ACTIVE_FLIGHT_STATES.has(flight.state)).map(flight => flight.invocationId));
   return {
     ...(Object.keys(snapshot.actors).length ? {
-      actors: Object.fromEntries(Object.values(snapshot.actors).map(({ id, kind, displayName }) =>
+      actors: Object.fromEntries(Object.values(actorDirectory(snapshot.actors)).map(({ id, kind, displayName }) =>
         [id, { id, kind, displayName }])),
     } : {}),
-    conversations: Object.fromEntries(Object.values(snapshot.conversations).map(({ id, participantIds, title }) =>
+    conversations: Object.fromEntries(Object.values(conversationDirectory(snapshot.conversations)).map(({ id, participantIds, title }) =>
       [id, { id, participantIds: [...participantIds], title }])),
     invocations: Object.fromEntries(Object.values(snapshot.invocations)
       .filter(invocation => activeInvocationIds.has(invocation.id))
@@ -158,7 +159,7 @@ function recordById<T extends { id: string }>(values: Iterable<T>): Record<strin
   return Object.fromEntries([...values].map((value) => [value.id, value]));
 }
 
-function currentAgent(agent: AgentDefinition): boolean {
+function currentAgent(agent: Pick<AgentDefinition, "metadata">): boolean {
   return agent.metadata?.staleLocalRegistration !== true
     && agent.metadata?.retiredFromFleet !== true;
 }
@@ -170,15 +171,16 @@ function currentAgent(agent: AgentDefinition): boolean {
 export function queryRuntimeIdentitySnapshot(
   snapshot: Pick<RuntimeRegistrySnapshot, "nodes" | "actors" | "agents">,
 ): RuntimeRegistrySnapshot {
-  const agents = Object.values(snapshot.agents).filter(currentAgent);
-  const currentAgentIds = new Set(agents.map((agent) => agent.id));
-  const actors = Object.values(snapshot.actors).filter(
-    (actor) => !Object.hasOwn(snapshot.agents, actor.id) || currentAgentIds.has(actor.id),
-  );
+  const ids = Object.values(agentDirectory(snapshot.agents)).filter(currentAgent).map(a => a.id);
+  const current = registryValues(snapshot.agents, ids);
+  const currentAgentIds = new Set(ids);
+  const actors = registryValues(snapshot.actors, Object.keys(snapshot.actors).filter(
+    id => !Object.hasOwn(snapshot.agents, id) || currentAgentIds.has(id),
+  ));
   return createRuntimeRegistrySnapshot({
     nodes: { ...snapshot.nodes },
     actors: recordById(actors),
-    agents: recordById(agents),
+    agents: recordById(current),
   });
 }
 
@@ -256,7 +258,7 @@ function finishRegistryQuery(snapshot:RuntimeRegistrySnapshot,query:RuntimeRegis
   for (const record of collaborationRecords) {
     if (record.conversationId) conversationIds.add(record.conversationId);
   }
-  for (const conversation of Object.values(snapshot.conversations)) {
+  for (const conversation of registryValues(snapshot.conversations)) {
     // Records written before timestamps were stamped carry no timestamp at
     // all; treating them as "unknown age" keeps them visible instead of
     // silently dropping them from every incremental snapshot.
@@ -264,18 +266,12 @@ function finishRegistryQuery(snapshot:RuntimeRegistrySnapshot,query:RuntimeRegis
     if (timestamp === 0 || timestamp >= cutoff) conversationIds.add(conversation.id);
   }
 
-  const conversations: ConversationDefinition[] = [];
-  const pendingConversationIds = [...conversationIds];
-  while (pendingConversationIds.length > 0) {
-    const conversationId = pendingConversationIds.pop()!;
-    const conversation = snapshot.conversations[conversationId];
-    if (!conversation || conversations.some((candidate) => candidate.id === conversationId)) continue;
-    conversations.push(conversation);
-    if (conversation.parentConversationId && !conversationIds.has(conversation.parentConversationId)) {
-      conversationIds.add(conversation.parentConversationId);
-      pendingConversationIds.push(conversation.parentConversationId);
-    }
+  const directory = conversationDirectory(snapshot.conversations);
+  for (const id of conversationIds) {
+    const parent = directory[id]?.parentConversationId;
+    if (parent) conversationIds.add(parent);
   }
+  const conversations = [...registryValues(snapshot.conversations, [...conversationIds])];
 
   let scopedInvocations = invocations;
   let scopedFlights = flights;
@@ -350,15 +346,15 @@ function finishRegistryQuery(snapshot:RuntimeRegistrySnapshot,query:RuntimeRegis
   }
 
   if (!conversationScoped) {
-    for (const agent of Object.values(snapshot.agents)) {
+    for (const agent of Object.values(agentDirectory(snapshot.agents))) {
       if (currentAgent(agent)) agentIds.add(agent.id);
     }
   }
   for (const actorId of actorIds) {
-    if (snapshot.agents[actorId]) agentIds.add(actorId);
+    if (Object.hasOwn(snapshot.agents, actorId)) agentIds.add(actorId);
   }
 
-  const endpoints = Object.values(snapshot.endpoints)
+  const endpoints = [...registryValues(snapshot.endpoints)]
     .filter((endpoint) =>
       currentOrRecentEndpoint(endpoint, cutoff)
       && (!conversationScoped || agentIds.has(endpoint.agentId) || actorIds.has(endpoint.agentId))
@@ -366,8 +362,7 @@ function finishRegistryQuery(snapshot:RuntimeRegistrySnapshot,query:RuntimeRegis
   for (const endpoint of endpoints) agentIds.add(endpoint.agentId);
   for (const agentId of agentIds) actorIds.add(agentId);
 
-  const agents = Object.values(snapshot.agents)
-    .filter((agent) => agentIds.has(agent.id) || actorIds.has(agent.id));
+  const agents = [...registryValues(snapshot.agents, Object.keys(snapshot.agents).filter(id => agentIds.has(id) || actorIds.has(id)))];
   for (const agent of agents) {
     agentIds.add(agent.id);
     actorIds.add(agent.id);
@@ -376,7 +371,7 @@ function finishRegistryQuery(snapshot:RuntimeRegistrySnapshot,query:RuntimeRegis
 
   return createRuntimeRegistrySnapshot({
     nodes: snapshot.nodes,
-    actors: recordById(Object.values(snapshot.actors).filter((actor) => actorIds.has(actor.id))),
+    actors: recordById(registryValues(snapshot.actors, Object.keys(snapshot.actors).filter(id => actorIds.has(id)))),
     agents: recordById(agents),
     endpoints: recordById(endpoints.filter((endpoint) => agentIds.has(endpoint.agentId))),
     conversations: recordById(conversations),
@@ -402,3 +397,182 @@ export async function queryRuntimeRegistrySnapshotAsync(snapshot:RuntimeRegistry
  const messages=await filterMessageRecordsAsync(snapshot.messages,message=>{if(!(message.createdAt>=cutoff))return false;messageConversationIds.add(message.conversationId);messageActorIds.add(message.actorId);return true;},options);
  return finishRegistryQuery(snapshot,query,cutoff,conversationScoped,messages,messageConversationIds,messageActorIds);
 }
+
+// Deliberately whitelist scalars. In particular never keep a reference to the
+// enclosing metadata, which can carry profiles, transcripts and prompts.
+function identityIndex({ id, kind, displayName, handle, createdAt, metadata }: RuntimeActorIdentity) {
+  return { id, kind, displayName, handle, createdAt, metadataHandle: scalar(metadata?.handle) };
+}
+
+function agentIndex(agent: RuntimeAgentDefinition) {
+  const { id, handle, displayName, createdAt, definitionId, homeNodeId, authorityNodeId, ownerId,
+    selector, defaultSelector, workspaceQualifier, nodeQualifier, metadata: m } = agent;
+  const lifecycle = m?.cardLifecycle as { kind?: unknown } | undefined;
+  return { id, handle, displayName, createdAt, definitionId, homeNodeId, authorityNodeId, ownerId,
+    selector, defaultSelector, workspaceQualifier, nodeQualifier, metadata: {
+      staleLocalRegistration: m?.staleLocalRegistration === true, retiredFromFleet: m?.retiredFromFleet === true,
+      managedByScout: m?.managedByScout === true,
+      definitionId: scalar(m?.definitionId), projectRoot: scalar(m?.projectRoot),
+      handle: scalar(m?.handle), selector: scalar(m?.selector), defaultSelector: scalar(m?.defaultSelector),
+      source: scalar(m?.source), externalSource: scalar(m?.externalSource), model: scalar(m?.model),
+      cardLifecycle: lifecycle ? { kind: scalar(lifecycle.kind) } : undefined,
+    } };
+}
+
+function scalar(value: unknown) { return typeof value === "string" ? value : undefined; }
+
+function routingIndex(e: AgentEndpoint) {
+  const { id, state, agentId, nodeId, sessionId, transport, harness } = e;
+  return { id, state, agentId, nodeId, sessionId, transport, harness, cwd: e.cwd, projectRoot: e.projectRoot,
+    metadata: { model: scalar(e.metadata?.model), managedByScout: e.metadata?.managedByScout === true } };
+}
+
+function conversationIndex(c: ConversationDefinition) {
+  return { id: c.id, kind: c.kind, parentConversationId: c.parentConversationId,
+    title: c.title, naturalKey: conversationNaturalKey(c), participantIds: c.participantIds };
+}
+
+type Row = { id: string };
+type Batch<T> = (ids: string[]) => Map<string, T>;
+const collections = new WeakMap<object, IndexedRecords<Row, Row>>();
+
+/**
+ * Membership is independent of residency. Legacy dictionary access faults a
+ * single full record without promoting it; bulk readers use records() instead.
+ * Writes replace the index and hot value together. Only the durable writer
+ * may delete a key. Rotation only changes the hot map.
+ */
+class IndexedRecords<T extends Row, I extends Row> {
+  readonly index: Record<string, I> = Object.create(null);
+  readonly hot = new Map<string, T>();
+  byNaturalKey?: Map<string, string[]>;
+  readonly view: Record<string, T>;
+  constructor(private project: (row: T) => I, private read: Batch<T>) {
+    this.view = new Proxy(this.index, {
+      get: (target, key) => typeof key === "string" && Object.hasOwn(target, key)
+        ? this.hot.get(key) ?? this.read([key]).get(key) : Reflect.get(target, key),
+      set: (_, key, row: T) => {
+        if (key !== row.id) throw new Error("Registry key must match record id");
+        this.add(row, true);
+        return true;
+      },
+      deleteProperty: (target, key) => {
+        this.byNaturalKey = undefined;
+        this.hot.delete(String(key));
+        return Reflect.deleteProperty(target, key);
+      },
+    }) as unknown as Record<string, T>;
+    collections.set(this.view, this as unknown as IndexedRecords<Row, Row>);
+  }
+
+  add(row: T, pin: boolean) {
+    this.byNaturalKey = undefined;
+    this.index[row.id] = this.project(row);
+    if (pin) this.hot.set(row.id, row);
+  }
+
+  *records(ids: string[]) {
+    for (let i = 0; i < ids.length; i += 256) {
+      const page = ids.slice(i, i + 256);
+      const cold = page.filter(id => !this.hot.has(id) && Object.hasOwn(this.index, id));
+      const rows = cold.length ? this.read(cold) : undefined;
+      for (const id of page) {
+        const row = this.hot.get(id) ?? rows?.get(id);
+        if (row) yield row;
+      }
+    }
+  }
+
+  pin(ids: Iterable<string>) {
+    const missing = [...ids].filter(id => !this.hot.has(id) && Object.hasOwn(this.index, id));
+    for (const row of this.records(missing)) this.hot.set(row.id, row);
+  }
+}
+
+export function* registryValues<T extends Row>(view: Record<string, T>, ids = Object.keys(view)): Generator<T> {
+  const indexed = collections.get(view);
+  if (indexed) yield* indexed.records(ids) as Generator<T>;
+  else for (const id of ids) if (Object.hasOwn(view, id) && view[id]) yield view[id]!;
+}
+
+export function agentDirectory(view: Record<string, RuntimeAgentDefinition>) {
+  return (collections.get(view)?.index ?? view) as Record<string, ReturnType<typeof agentIndex> | RuntimeAgentDefinition>;
+}
+
+export function actorDirectory(view: Record<string, RuntimeActorIdentity>) {
+  return (collections.get(view)?.index ?? view) as Record<string, ReturnType<typeof identityIndex> | RuntimeActorIdentity>;
+}
+
+export function endpointDirectory(view: Record<string, AgentEndpoint>) {
+  return (collections.get(view)?.index ?? view) as Record<string, ReturnType<typeof routingIndex> | AgentEndpoint>;
+}
+
+export function conversationDirectory(view: Record<string, ConversationDefinition>) {
+  return (collections.get(view)?.index ?? view) as Record<string, Pick<ConversationDefinition, "id" | "kind" | "title" | "participantIds" | "parentConversationId">>;
+}
+
+export function matchingConversations(view: Record<string, ConversationDefinition>, key: string) {
+  const collection = collections.get(view);
+  if (!collection) return Object.values(view);
+  if (!collection.byNaturalKey) {
+    const groups = new Map<string, string[]>();
+    for (const c of Object.values(collection.index) as ReturnType<typeof conversationIndex>[]) {
+      if (!c.naturalKey) continue;
+      const group = groups.get(c.naturalKey);
+      if (group) group.push(c.id);
+      else groups.set(c.naturalKey, [c.id]);
+    }
+    collection.byNaturalKey = groups;
+  }
+  return [...registryValues(view, collection.byNaturalKey.get(key.trim()) ?? [])];
+}
+
+export function residentRows<T extends Row>(view: Record<string, T>): T[] {
+  return [...(collections.get(view)?.hot.values() ?? Object.values(view))] as T[];
+}
+
+export function coolConversation(view: RuntimeRegistrySnapshot["conversations"], id: string) {
+  const indexed = collections.get(view);
+  if (!indexed) return false;
+  indexed.hot.delete(id);
+  return true;
+}
+
+const tombstones = new WeakMap<object, Set<string>>();
+export function retiredActorKeys(view: object) { return tombstones.get(view); }
+
+export class ColdRegistry {
+  readonly retired = new Set<string>();
+  readonly actors;
+  readonly agents;
+  readonly endpoints;
+  readonly conversations;
+  constructor(read: {
+    actors: Batch<RuntimeActorIdentity>; agents: Batch<RuntimeAgentDefinition>;
+    endpoints: Batch<AgentEndpoint>; conversations: Batch<ConversationDefinition>;
+  }) {
+    this.actors = new IndexedRecords(identityIndex, read.actors);
+    this.agents = new IndexedRecords(agentIndex, read.agents);
+    this.endpoints = new IndexedRecords(routingIndex, read.endpoints);
+    this.conversations = new IndexedRecords(conversationIndex, read.conversations);
+  }
+
+  attach(snapshot: RuntimeRegistrySnapshot) {
+    snapshot.actors = this.actors.view;
+    tombstones.set(snapshot.actors, this.retired);
+    snapshot.agents = this.agents.view;
+    snapshot.endpoints = this.endpoints.view;
+    snapshot.conversations = this.conversations.view;
+  }
+
+  // Capture preimages before the Spine transaction, not after mirrorEntries
+  // when a cold read would see the new row (or no row at all on delete).
+  preserve(ids: Set<string>, endpoints: Set<string>) {
+    this.actors.pin(ids);
+    this.agents.pin(ids);
+    this.endpoints.pin(endpoints);
+  }
+}
+
+
+export function indexedCollection(view: object) { return collections.get(view); }

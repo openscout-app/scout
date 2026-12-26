@@ -36,3 +36,47 @@ export function relayDiagnostics(bridge: Bridge) {
   }
   return totals;
 }
+
+// Edges reset grace even when a whole connection fits between samples.
+export const noteBridgeActivity = new WeakMap<Bridge, () => void>();
+
+let jscHeap: (() => number) | undefined;
+if (typeof Bun !== "undefined") {
+  void import("bun:jsc").then(({ heapStats }) => { jscHeap = () => heapStats().heapSize; });
+}
+
+export function createIdleDrain(graceMs: number, drain: () => void, now = Date.now()) {
+  let idleSince = now;
+  let drained = false;
+  let generation = 0;
+  const stats = {
+    idleDrains: 0, idleDrainAt: 0, idleDrainGcMs: 0,
+    idleDrainRssBefore: 0, idleDrainRssAfter: 0,
+    idleDrainHeapBefore: 0, idleDrainHeapAfter: 0,
+  };
+  function activity(time = Date.now()) {
+    idleSince = time;
+    drained = false;
+    generation++;
+  }
+  function sample(busy: boolean, time = Date.now()) {
+    if (busy) activity(time);
+    if (!drained && time - idleSince >= graceMs) {
+      const before = process.memoryUsage();
+      stats.idleDrainHeapBefore = jscHeap?.() ?? before.heapUsed;
+      drain();
+      const start = performance.now();
+      if (typeof Bun !== "undefined") Bun.gc(true);
+      stats.idleDrainGcMs = performance.now() - start;
+      const after = process.memoryUsage();
+      stats.idleDrainRssBefore = before.rss;
+      stats.idleDrainRssAfter = after.rss;
+      stats.idleDrainHeapAfter = jscHeap?.() ?? after.heapUsed;
+      stats.idleDrains++;
+      stats.idleDrainAt = time;
+      drained = true;
+    }
+    return { busy, drained, generation };
+  }
+  return { sample, activity, stats };
+}

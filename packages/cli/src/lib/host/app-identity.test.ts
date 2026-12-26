@@ -7,6 +7,7 @@ import {
   DEFAULT_SCOUT_DESKTOP_APP_PATH,
   isRemovableScoutAppBundleId,
   isRetiredScoutLaunchdLabel,
+  isScoutDeskChildWorkerCommand,
   parseScoutDesktopRelease,
   RETIRED_SCOUT_APP_NAMES,
   RETIRED_SCOUT_BUNDLE_IDS,
@@ -170,4 +171,10 @@ describe("classifyScoutProcessCommand", () => {
       expect(classifyScoutProcessCommand(command)).toBe(kind);
     });
   }
+
+  test("identifies Scout Desk child worker subprocesses separately from the menu bar item", () => {
+    expect(isScoutDeskChildWorkerCommand(`${app}/Contents/Library/LoginItems/ScoutDesk.app/Contents/MacOS/scout-desk`)).toBe(false);
+    expect(isScoutDeskChildWorkerCommand(`${app}/Contents/Library/LoginItems/ScoutDesk.app/Contents/MacOS/scout-desk --fab-mic-worker`)).toBe(true);
+    expect(isScoutDeskChildWorkerCommand(`${app}/Contents/Library/LoginItems/ScoutDesk.app/Contents/MacOS/scout-desk --fab-hyper-guard`)).toBe(true);
+  });
 });

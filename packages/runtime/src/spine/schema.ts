@@ -76,7 +76,10 @@ CREATE TABLE IF NOT EXISTS log (
   op TEXT NOT NULL CHECK (op IN ('put', 'del')),
   idem TEXT UNIQUE
 );
-CREATE INDEX IF NOT EXISTS idx_log_coll_id_seq ON log(coll, id, seq DESC);
+-- Cover the latest revision probe, including tombstones. Replace the prefix
+-- index in the same transaction so existing logs maintain only one copy.
+CREATE INDEX IF NOT EXISTS idx_log_coll_id_seq_rev ON log(coll, id, seq DESC, rev);
+DROP INDEX IF EXISTS idx_log_coll_id_seq;
 
 CREATE TABLE IF NOT EXISTS node (
   id TEXT PRIMARY KEY,
@@ -124,6 +127,7 @@ CREATE TABLE IF NOT EXISTS endpoint (
   data_json TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_endpoint_actor_id ON endpoint(actor_id, id);
+CREATE INDEX IF NOT EXISTS idx_endpoint_actor_recent ON endpoint(actor_id, updated_at DESC, id);
 CREATE INDEX IF NOT EXISTS idx_endpoint_node_id ON endpoint(node_id, id);
 CREATE INDEX IF NOT EXISTS idx_endpoint_state_id ON endpoint(state, id);
 CREATE INDEX IF NOT EXISTS idx_endpoint_lease_until ON endpoint(lease_until, id) WHERE lease_until IS NOT NULL;
@@ -545,6 +549,7 @@ export function initializeSpineSchema(
   db.exec("BEGIN IMMEDIATE");
   try {
     db.exec(SPINE_SCHEMA_DDL);
+    initializeRegistryCounts(db);
 
     // Idempotent additive column migrations for existing v1 stores.
     const metaCols = db.query<{ name: string }>("PRAGMA table_info(store_meta)").all();
@@ -650,4 +655,101 @@ export function readSpineHead(db: ControlPlaneSqliteDatabase): SpineHead {
     minSeq: meta.min_retained_seq,
     schemaVersion: meta.schema_version,
   };
+}
+
+
+export const registryCountsSql = "SELECT actors, agents, endpoints, conversations FROM registry_counts WHERE singleton = 1";
+export type RegistryCounts = Record<"actors" | "agents" | "endpoints" | "conversations", number>;
+
+// Spine stores two independently optional legacy records in one actor row.
+// Native rows lacking both halves follow spineRecordToActorAndAgent.
+function halves(row: string) {
+  const actor = "(json_type(" + row + "data_json, '$._legacyActor') IS 'object')";
+  const agent = "(json_type(" + row + "data_json, '$._legacyAgent') IS 'object')";
+  return {
+    actors: `(${actor} OR (NOT ${agent} AND ${row}kind <> 'agent'))`,
+    agents: `(${agent} OR (NOT ${actor} AND ${row}kind = 'agent'))`,
+  };
+}
+
+const flags = halves("");
+export const registrySeedPages = {
+  actor: `SELECT id, ${flags.actors} AS actors, ${flags.agents} AS agents FROM actor WHERE id > ?1 ORDER BY id LIMIT 512`,
+  endpoint: "SELECT id FROM endpoint WHERE id > ?1 ORDER BY id LIMIT 512",
+  conversation: "SELECT id FROM conversation WHERE id > ?1 ORDER BY id LIMIT 512",
+};
+
+// Called under the schema migration write lock. Only the first upgrade reads
+// existing rows. Subsequent probes are one primary-key read even during churn.
+export function initializeRegistryCounts(db: ControlPlaneSqliteDatabase) {
+  db.exec(`CREATE TABLE IF NOT EXISTS registry_counts (
+    singleton INTEGER PRIMARY KEY CHECK(singleton=1), actors INTEGER NOT NULL,
+    agents INTEGER NOT NULL, endpoints INTEGER NOT NULL, conversations INTEGER NOT NULL
+  )`);
+  if (db.query(registryCountsSql).get()) return;
+  initializeRetiredActors(db);
+  const counts = { actors: 0, agents: 0, endpoints: 0, conversations: 0 };
+  for (const table of ["actor", "endpoint", "conversation"] as const) {
+    const page = db.query<{ id: string; actors: number; agents: number }>(registrySeedPages[table]);
+    let after = "";
+    while (true) {
+      const rows = page.all(after);
+      if (table === "actor") {
+        for (const row of rows) {
+          counts.actors += row.actors;
+          counts.agents += row.agents;
+        }
+      } else counts[table === "endpoint" ? "endpoints" : "conversations"] += rows.length;
+      if (rows.length < 512) break;
+      after = rows.at(-1)!.id;
+    }
+  }
+  db.query("INSERT INTO registry_counts VALUES (1, ?1, ?2, ?3, ?4)")
+    .run(counts.actors, counts.agents, counts.endpoints, counts.conversations);
+  const before = halves("OLD."), after = halves("NEW.");
+  db.exec(`
+    CREATE TRIGGER registry_actor_add AFTER INSERT ON actor BEGIN
+      UPDATE registry_counts SET actors=actors+${after.actors}, agents=agents+${after.agents} WHERE singleton=1;
+    END;
+    CREATE TRIGGER registry_actor_remove AFTER DELETE ON actor BEGIN
+      UPDATE registry_counts SET actors=actors-${before.actors}, agents=agents-${before.agents} WHERE singleton=1;
+    END;
+    CREATE TRIGGER registry_actor_change AFTER UPDATE OF data_json,kind ON actor BEGIN
+      UPDATE registry_counts SET actors=actors+${after.actors}-${before.actors},
+        agents=agents+${after.agents}-${before.agents} WHERE singleton=1;
+    END;`);
+  for (const table of ["endpoint", "conversation"]) {
+    db.exec(`CREATE TRIGGER registry_${table}_add AFTER INSERT ON ${table} BEGIN
+        UPDATE registry_counts SET ${table}s=${table}s+1 WHERE singleton=1;
+      END;
+      CREATE TRIGGER registry_${table}_remove AFTER DELETE ON ${table} BEGIN
+        UPDATE registry_counts SET ${table}s=${table}s-1 WHERE singleton=1;
+      END;`);
+  }
+}
+
+// The log can be compacted. Keep just the retired keys after that point.
+export const retiredActorPage = "SELECT id FROM retired_actor WHERE id > ?1 ORDER BY id LIMIT 512";
+export const actorLogPage = "SELECT id, op FROM log WHERE coll = 'actor' AND id > ?1 ORDER BY id, seq DESC LIMIT 512";
+
+function initializeRetiredActors(db: ControlPlaneSqliteDatabase) {
+  db.exec("CREATE TABLE IF NOT EXISTS retired_actor (id TEXT PRIMARY KEY)");
+  // The first occurrence per id is its latest retained operation. Skipping
+  // duplicates at a page boundary is intentional.
+  const page = db.query<{ id: string; op: string }>(actorLogPage);
+  let after = "";
+  while (true) {
+    const rows = page.all(after);
+    const retired = rows.filter((row, i) => row.op === "del" && row.id !== rows[i - 1]?.id);
+    if (retired.length) db.query("INSERT OR IGNORE INTO retired_actor SELECT value FROM json_each(?1)")
+      .run(JSON.stringify(retired.map(r => r.id)));
+    if (rows.length < 512) break;
+    after = rows.at(-1)!.id;
+  }
+  db.exec(`CREATE TRIGGER track_retired_actor AFTER INSERT ON log WHEN NEW.coll='actor' AND NEW.op='del' BEGIN
+      INSERT OR IGNORE INTO retired_actor VALUES (NEW.id);
+    END;
+    CREATE TRIGGER clear_retired_actor AFTER INSERT ON log WHEN NEW.coll='actor' AND NEW.op='put' BEGIN
+      DELETE FROM retired_actor WHERE id=NEW.id;
+    END;`);
 }

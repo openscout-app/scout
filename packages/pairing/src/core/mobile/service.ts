@@ -642,7 +642,7 @@ function mobileConversationTitle(
   return rawConversationTitle(conversation) ?? conversation.id;
 }
 
-function endpointsForAgent(snapshot: ScoutBrokerSnapshot, agentId: string): AgentEndpoint[] {
+function compareMobileEndpoints(left: AgentEndpoint, right: AgentEndpoint): number {
   const stateRank = (state: AgentEndpoint["state"]): number => {
     switch (state) {
       case "active": return 0;
@@ -652,14 +652,16 @@ function endpointsForAgent(snapshot: ScoutBrokerSnapshot, agentId: string): Agen
       default: return 3;
     }
   };
+  return Number(right.preferred === true) - Number(left.preferred === true)
+    || stateRank(left.state) - stateRank(right.state)
+    || (endpointActivityAt(right) ?? 0) - (endpointActivityAt(left) ?? 0)
+    || left.id.localeCompare(right.id);
+}
+
+function endpointsForAgent(snapshot: ScoutBrokerSnapshot, agentId: string): AgentEndpoint[] {
   return Object.values(snapshot.endpoints)
     .filter((endpoint) => endpoint.agentId === agentId && !isInactiveEndpoint(snapshot, endpoint))
-    .sort((left, right) => (
-      Number(right.preferred === true) - Number(left.preferred === true)
-      || stateRank(left.state) - stateRank(right.state)
-      || (endpointActivityAt(right) ?? 0) - (endpointActivityAt(left) ?? 0)
-      || left.id.localeCompare(right.id)
-    ));
+    .sort(compareMobileEndpoints);
 }
 
 /**
@@ -717,12 +719,12 @@ function isActiveMobileFlight(flight: FlightRecord): boolean {
     || flight.state === "waking";
 }
 
-/// The conversation id the phone should route an agent tap to. It is always an
-/// existing broker chat id. When no chat exists yet, callers get null and must
-/// create one explicitly.
-function mobileAgentConversationId(snapshot: ScoutBrokerSnapshot, agentId: string): string | null {
-  return resolveMobileConversation(snapshot, agentId)?.id ?? null;
-}
+type MobileAgentFacts = {
+  endpoint: AgentEndpoint | null;
+  hasActiveFlight: boolean;
+  hasAvailableEndpoint: boolean;
+  lastActiveAt: number | null;
+};
 
 export function buildMobileAgentSummary(
   snapshot: ScoutBrokerSnapshot,
@@ -746,9 +748,23 @@ export function buildMobileAgentSummary(
     ...flights.map(flightActivityAt),
   ]);
 
+  return hydrateMobileAgent(snapshot, agent, {
+    endpoint, hasActiveFlight, lastActiveAt,
+    hasAvailableEndpoint: endpoints.some((candidate) => candidate.state !== "offline"),
+  }, attention, repositoryRoots);
+}
+
+function hydrateMobileAgent(
+  snapshot: ScoutBrokerSnapshot,
+  agent: AgentDefinition,
+  { endpoint, hasActiveFlight, hasAvailableEndpoint, lastActiveAt }: MobileAgentFacts,
+  attention?: ReadonlyMap<string, AgentAttentionEntry>,
+  repositoryRoots?: ReadonlyMap<string, string | null>,
+  conversationActivity?: ReadonlyMap<string, number>,
+): ScoutMobileAgentSummary {
   const state = hasActiveFlight
     ? "working"
-    : endpoints.some((candidate) => candidate.state !== "offline")
+    : hasAvailableEndpoint
       ? "available"
       : agent.wakePolicy !== "manual"
         ? "available"
@@ -769,7 +785,7 @@ export function buildMobileAgentSummary(
     statusLabel: state === "working" ? "Working" : state === "available" ? "Available" : "Offline",
     sessionId: endpoint?.sessionId ?? null,
     harnessSessionId: mobileEndpointHarnessSessionId(endpoint),
-    conversationId: mobileAgentConversationId(snapshot, agent.id),
+    conversationId: resolveMobileConversation(snapshot, agent.id, conversationActivity)?.id ?? null,
     lastActiveAt,
     needsAttention: attentionEntry !== null,
     pendingAsk: attentionEntry?.ask ?? null,
@@ -953,6 +969,62 @@ async function loadMobileRelayState(agentLimit?: number, sessionLimit?: number):
   // Never throws — a broken source yields an empty index, not an empty fleet.
   const attention = await readMobileAgentAttentionIndex(broker);
 
+  return { ...sessionPage, ...await buildMobileAgentPage(snapshot, agentLimit, attention) };
+}
+
+// relay/v1: request-local only. Bound the two maps independently, with ample
+// headroom under 2 MiB. No per-message, flight or endpoint lists. All three
+// activity maxima feed the same nullable max; only ranking coalesces it to 0.
+function mobileRelayIndex(snapshot: ScoutBrokerSnapshot, agents: AgentDefinition[]) {
+  if (agents.length > 2048) return null;
+  const facts = new Map<string, MobileAgentFacts & { hasEndpoint: boolean }>();
+  for (const agent of agents) {
+    facts.set(agent.id, {
+      hasEndpoint: false, endpoint: null, hasActiveFlight: false,
+      hasAvailableEndpoint: false, lastActiveAt: null,
+    });
+  }
+  for (const key in snapshot.endpoints) {
+    if (!Object.hasOwn(snapshot.endpoints, key)) continue;
+    const endpoint = snapshot.endpoints[key];
+    const entry = facts.get(endpoint.agentId);
+    if (!entry) continue;
+    entry.hasEndpoint = true;
+    if (isInactiveEndpoint(snapshot, endpoint)) continue;
+    if (!entry.endpoint || compareMobileEndpoints(endpoint, entry.endpoint) < 0) entry.endpoint = endpoint;
+    entry.hasAvailableEndpoint ||= endpoint.state !== "offline";
+    entry.lastActiveAt = maxTimestampMs([entry.lastActiveAt, endpointActivityAt(endpoint)]);
+  }
+  for (const key in snapshot.flights) {
+    if (!Object.hasOwn(snapshot.flights, key)) continue;
+    const flight = snapshot.flights[key];
+    const entry = facts.get(flight.targetAgentId);
+    if (!entry) continue;
+    entry.hasActiveFlight ||= isActiveMobileFlight(flight);
+    entry.lastActiveAt = maxTimestampMs([entry.lastActiveAt, flightActivityAt(flight)]);
+  }
+  // Consult fallback ranks conversations by messages from *all* actors.
+  // On overflow let the existing resolver handle that uncommon path.
+  let conversationActivity: Map<string, number> | undefined = new Map();
+  for (const key in snapshot.messages) {
+    if (!Object.hasOwn(snapshot.messages, key)) continue;
+    const message = snapshot.messages[key];
+    const at = normalizeTimestampMs(message.createdAt);
+    if (at === null) continue;
+    const entry = facts.get(message.actorId);
+    if (entry && (entry.lastActiveAt === null || at > entry.lastActiveAt)) entry.lastActiveAt = at;
+    if (conversationActivity && at > (conversationActivity.get(message.conversationId) ?? 0)) {
+      if (conversationActivity.size >= 4096 && !conversationActivity.has(message.conversationId)) {
+        conversationActivity = undefined;
+      } else {
+        conversationActivity.set(message.conversationId, at);
+      }
+    }
+  }
+  return { facts, conversationActivity };
+}
+
+function oversizedAgentPage(snapshot: ScoutBrokerSnapshot, agentLimit?: number) {
   const agentsWithEndpoints = new Set<string>();
   const visibleEndpoints = new Set<string>();
   for (const endpoint of Object.values(snapshot.endpoints)) {
@@ -976,8 +1048,34 @@ async function loadMobileRelayState(agentLimit?: number, sessionLimit?: number):
     page = visibleAgents.sort((a, b) => (latest.get(b.id) ?? 0) - (latest.get(a.id) ?? 0)
       || a.displayName.localeCompare(b.displayName)).slice(0, agentLimit);
   }
+  return { page, agentTotal: visibleAgents.length };
+}
+
+export async function buildMobileAgentPage(
+  snapshot: ScoutBrokerSnapshot,
+  agentLimit?: number,
+  attention?: ReadonlyMap<string, AgentAttentionEntry>,
+) {
+  if (agentLimit === 0) return { agents: [], agentTotal: 0 };
+  const candidates = Object.values(snapshot.agents).filter(agent => !isInactiveAgent(agent));
+  const index = mobileRelayIndex(snapshot, candidates);
+  let page: AgentDefinition[];
+  let agentTotal: number;
+  if (index) {
+    const visible = candidates.filter(agent => {
+      const entry = index.facts.get(agent.id)!;
+      return !entry.hasEndpoint || entry.endpoint !== null;
+    });
+    agentTotal = visible.length;
+    const rank = (agent: AgentDefinition) => index.facts.get(agent.id)!.lastActiveAt ?? 0;
+    page = agentLimit !== undefined && agentTotal > agentLimit
+      ? visible.sort((a, b) => rank(b) - rank(a) || a.displayName.localeCompare(b.displayName)).slice(0, agentLimit)
+      : visible;
+  } else {
+    ({ page, agentTotal } = oversizedAgentPage(snapshot, agentLimit));
+  }
   const workspaceRoots = new Set(page.flatMap((agent) => {
-    const endpoint = endpointsForAgent(snapshot, agent.id)[0];
+    const endpoint = index ? index.facts.get(agent.id)!.endpoint : endpointForAgent(snapshot, agent.id);
     const root = endpoint?.projectRoot ?? endpoint?.cwd;
     return root ? [root] : [];
   }));
@@ -985,13 +1083,14 @@ async function loadMobileRelayState(agentLimit?: number, sessionLimit?: number):
     [...workspaceRoots].map(async (root) => [root, await readMobileRepositoryRoot(root)] as const),
   ));
   const agents = page
-    .map((agent) => buildMobileAgentSummary(snapshot, agent, attention, repositoryRoots))
+    .map((agent) => index
+      ? hydrateMobileAgent(snapshot, agent, index.facts.get(agent.id)!, attention, repositoryRoots, index.conversationActivity)
+      : buildMobileAgentSummary(snapshot, agent, attention, repositoryRoots))
     .sort((left, right) => (right.lastActiveAt ?? 0) - (left.lastActiveAt ?? 0) || left.title.localeCompare(right.title));
 
   return {
     agents,
-    ...sessionPage,
-    agentTotal: visibleAgents.length,
+    agentTotal,
   };
 }
 
@@ -1099,6 +1198,7 @@ export async function getScoutFleet(
 export function resolveMobileConversation(
   snapshot: ScoutBrokerSnapshot,
   rawId: string,
+  conversationActivity?: ReadonlyMap<string, number>,
 ): ScoutBrokerConversationRecord | null {
   const direct = snapshot.conversations[rawId];
   if (direct) return direct;
@@ -1116,7 +1216,7 @@ export function resolveMobileConversation(
   if (participating.length === 0) return null;
 
   const lastActivityMs = (conversationId: string): number =>
-    Object.values(snapshot.messages).reduce((latest, message) => {
+    conversationActivity ? conversationActivity.get(conversationId) ?? 0 : Object.values(snapshot.messages).reduce((latest, message) => {
       if (message.conversationId !== conversationId) return latest;
       return Math.max(latest, normalizeTimestampMs(message.createdAt) ?? 0);
     }, 0);

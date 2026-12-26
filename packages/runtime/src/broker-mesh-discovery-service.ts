@@ -1,3 +1,4 @@
+import { agentDirectory, registryValues } from "./registry.js";
 import { captureRegistries } from "./broker-registry-capture.js";
 import type { AgentDefinition, NodeDefinition } from "@openscout/protocol";
 import { isDeepStrictEqual } from "node:util";
@@ -290,7 +291,10 @@ export class BrokerMeshDiscoveryService {
   ): Promise<void> {
     const staleAt = this.deps.now?.() ?? Date.now();
     let retractedCount = 0;
-    for (const existing of Object.values(this.deps.runtime.snapshot().agents)) {
+    const agents = (this.deps.runtime.peek?.() ?? this.deps.runtime.snapshot()).agents;
+    const candidates = Object.values(agentDirectory(agents))
+      .filter(a => a.authorityNodeId === node.id || a.homeNodeId === node.id).map(a => a.id);
+    for (const existing of registryValues(agents, candidates)) {
       if (presentIds.has(existing.id)) continue;
       if (!shouldSoftRetractImportedPeerAgent({
         agent: existing,

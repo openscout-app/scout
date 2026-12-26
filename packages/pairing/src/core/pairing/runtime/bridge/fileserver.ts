@@ -353,6 +353,7 @@ function resolveAllowedFile(filePath: string): AllowedFileResolution {
 // ---------------------------------------------------------------------------
 
 export interface FileServer {
+  readonly activeTransfers: number;
   port: number;
   stop: () => void;
   restart: () => void;
@@ -398,7 +399,7 @@ export function startFileServer(options: {
   function restart(): void { stop(); start(); }
 
   start();
-  return { port, stop, restart };
+  return { port, stop, restart, get activeTransfers() { return server?.pendingRequests ?? 0; } };
 }
 
 // ---------------------------------------------------------------------------

@@ -1,4 +1,5 @@
 import { createCredentialBinding } from "./credential-binding.ts";
+import { socketPressure } from "./socket-pressure.ts";
 import { loadManagedRelayCredential } from "./relay-credential.ts";
 import { pairingTrustOwner, isTrustedPeer } from "@openscout/runtime/pairing-security";
 import type { AdmitAccountDevice } from "../account-admission.ts";
@@ -15,7 +16,7 @@ import { watchSharedScoutMessages } from "./broker-message-fanout.ts";
 // because it scanned the QR code containing the bridge's public key.
 
 import type { Bridge } from "./bridge.ts";
-import { trackRelayRoom } from "./diagnostics.ts";
+import { noteBridgeActivity, trackRelayRoom } from "./diagnostics.ts";
 import { handleRPC } from "./server.ts";
 import { bridgeRouter } from "./router.ts";
 import { callTRPCProcedure, getErrorShape, getTRPCErrorFromUnknown, isTrackedEnvelope, TRPCError, type TrackedEnvelope } from "@trpc/server";
@@ -175,6 +176,7 @@ export function connectToRelay(
     ?? createQRPayload(identity.publicKey, eventRelayUrl, options.fallbackRelayUrls);
 
   const roomLabel = options.privateRoom ? "request-bound" : qrPayload.room;
+  let pressure: ReturnType<typeof socketPressure<string>> | undefined;
   let ws: WebSocket | null = null;
   let heartbeat: ReturnType<typeof setInterval> | null = null;
   let eventUnsub: (() => void) | null = null;
@@ -195,7 +197,9 @@ export function connectToRelay(
   let requests = 0;
   function trackRequest(request: Promise<unknown>) {
     requests++;
-    void request.finally(() => { requests--; });
+    void request.finally(() => {
+      if (--requests === 0 && stopped) untrack();
+    });
   }
 
   function stopHeartbeat(): void {
@@ -263,6 +267,7 @@ export function connectToRelay(
       : relayWebSocketOptions(relayUrl);
     const socket = new WebSocket(url, socketOptions as never);
     ws = socket;
+    pressure = socketPressure<string>(socket);
 
     let heardAt = Date.now();
     let openedAt = 0;
@@ -462,6 +467,7 @@ export function connectToRelay(
     );
 
     peer.transport = transport;
+    noteBridgeActivity.get(bridge)?.();
     securePeers.set(clientId, peer);
     return peer;
   }
@@ -576,6 +582,7 @@ export function connectToRelay(
     if (!payload) return;
 
     const isNewClient = !plaintextClients.has(clientId);
+    if (isNewClient) noteBridgeActivity.get(bridge)?.();
     plaintextClients.add(clientId);
     ensureBridgeEventSubscription();
     ensureBrokerMessageSubscription();
@@ -626,7 +633,7 @@ export function connectToRelay(
   }
 
   function maybeReleaseMobileSubscriptions(): void {
-    if (secure ? securePeers.size > 0 : plaintextClients.size > 0) {
+    if (secure ? [...securePeers.values()].some(peer => peer.admitted) : plaintextClients.size > 0) {
       return;
     }
 
@@ -774,6 +781,11 @@ export function connectToRelay(
     });
     try {
       while (true) {
+        if (pressure?.blocked) {
+          await Promise.race([pressure.blocked, aborted]);
+          if (abort.signal.aborted) break;
+          continue;
+        }
         const next = await Promise.race([iterator.next(), aborted]);
         if (next === "abort" || next.done) break;
         const value = next.value;
@@ -860,7 +872,7 @@ export function connectToRelay(
     if (!payload || !ws || ws.readyState !== WebSocket.OPEN) {
       return;
     }
-    ws.send(JSON.stringify({
+    pressure?.send(JSON.stringify({
       phase: "relay",
       event: "message",
       clientId,
@@ -872,7 +884,7 @@ export function connectToRelay(
     if (!ws || ws.readyState !== WebSocket.OPEN) {
       return;
     }
-    ws.send(JSON.stringify({
+    pressure?.send(JSON.stringify({
       phase: "relay",
       event: "close",
       clientId,
@@ -894,6 +906,8 @@ export function connectToRelay(
     }
     securePeers.clear();
     plaintextClients.clear();
+    pressure?.close();
+    pressure = undefined;
     ws = null;
   }
 
@@ -914,7 +928,7 @@ export function connectToRelay(
   function disconnect(): void {
     if (stopped) return;
     stopped = true;
-    untrack();
+    if (!requests) untrack();
 
     if (reconnectTimer) {
       clearTimeout(reconnectTimer);
@@ -945,7 +959,7 @@ export function connectToRelay(
   }
 
   const untrack = trackRelayRoom(bridge, () => {
-    let relayAdmittedPeers = 0, pendingAdmissions = 0, pendingHandshakes = 0, activeRPCs = requests;
+    let relayAdmittedPeers = plaintextClients.size, pendingAdmissions = 0, pendingHandshakes = 0, activeRPCs = requests;
     for (const peer of securePeers.values()) {
       if (peer.admitted) relayAdmittedPeers++;
       else if (peer.awaitingAdmission) pendingAdmissions++;

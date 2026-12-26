@@ -49,6 +49,7 @@
     "prebuild": "bun ../../scripts/generate-runtime-catalog.ts",
     "build": "rm -rf dist && tsc -p tsconfig.json",
     "check": "bun ../../scripts/typecheck.mjs && bun ../../scripts/typecheck.mjs -p tsconfig.test.json && bun run check:catalog",
+    "check:aot": "rm -rf node_modules/.cache/protocol-aot && bun build src/index.ts --target=bun --dts --external zod --outdir=node_modules/.cache/protocol-aot && test -s node_modules/.cache/protocol-aot/index.aot.ts",
     "check:catalog": "bun ../../scripts/generate-runtime-catalog.ts --check",
     "test": "bun test src/*.test.ts",
     "prepack": "npm run build && node ../../scripts/prepare-publish-manifest.mjs .",

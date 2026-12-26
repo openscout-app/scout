@@ -1,10 +1,12 @@
+import { hasPendingPairingRequest } from "./pairing-obligations.ts";
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, existsSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir, uptime } from "node:os";
 import { join } from "node:path";
 
 import {
   claimScoutPairingSupervision,
+  ensurePairingRunning, hasPairingLease, pairingExecution, pairingPolicy, publishPairingExecution, setPairingPolicy,
   isScoutPairingFileFromPreviousBoot,
   readScoutPairingProcessPid,
   readScoutPairingSupervisorIntent,
@@ -121,5 +123,68 @@ describe("pairing supervision ownership", () => {
 
     expect(isScoutPairingFileFromPreviousBoot(paths.supervisorPidPath, null)).toBe(false);
     expect(isScoutPairingFileFromPreviousBoot(join(paths.supervisorPidPath, "missing"), 1_800_000_000_000)).toBe(false);
+  });
+});
+
+describe("automatic pairing", () => {
+  test("legacy intent is policy, not evidence of a live listener", async () => {
+    const paths = createPaths();
+    expect(pairingPolicy(paths)).toBe("automatic");
+    updateScoutPairingSupervisorIntent("start", paths.intentPath);
+    expect(pairingPolicy(paths)).toBe("always-on");
+    expect(pairingExecution(paths)).toBe("stopped");
+    updateScoutPairingSupervisorIntent("stop", paths.intentPath);
+    claimScoutPairingSupervision(process.pid, paths.supervisorPidPath);
+    expect(pairingPolicy(paths)).toBe("disabled");
+    await expect(ensurePairingRunning(paths)).rejects.toThrow("Enable pairing");
+    setPairingPolicy("automatic", paths);
+    expect(pairingPolicy(paths)).toBe("automatic");
+    expect(hasPairingLease(paths.rootDir)).toBe(false);
+  });
+
+  test("a shared lease directory cannot authorize a wake", async () => {
+    const paths = createPaths();
+    claimScoutPairingSupervision(process.pid, paths.supervisorPidPath);
+    const dir = join(paths.rootDir, "wake-leases");
+    mkdirSync(dir);
+    chmodSync(dir, 0o755);
+    await expect(ensurePairingRunning(paths)).rejects.toThrow("private");
+  });
+
+  test("concurrent openers share readiness but release or expire independently", async () => {
+    const paths = createPaths();
+    claimScoutPairingSupervision(process.pid, paths.supervisorPidPath);
+    for (let i = 0; i < 10; i++) expect(pairingExecution(paths)).toBe("stopped");
+    expect(hasPairingLease(paths.rootDir)).toBe(false);
+    const opening = Promise.all([ensurePairingRunning(paths), ensurePairingRunning(paths)]);
+    expect(hasPairingLease(paths.rootDir)).toBe(true);
+    writeFileSync(paths.runtimePidPath, String(process.pid));
+    expect(pairingExecution(paths)).toBe("starting");
+    publishPairingExecution("listening", paths);
+    const [first, second] = await opening;
+    first.release();
+    expect(hasPairingLease(paths.rootDir)).toBe(true);
+    expect(hasPairingLease(paths.rootDir, second.expiresAt)).toBe(false);
+    second.release();
+    publishPairingExecution("draining", paths);
+    expect(pairingExecution(paths)).toBe("draining");
+    rmSync(paths.runtimePidPath);
+    expect(pairingExecution(paths)).toBe("stopped");
+    expect(pairingPolicy(paths)).toBe("automatic");
+  });
+
+  test("only live admissions in the latest published generation require a listener", () => {
+    const {rootDir} = createPaths();
+    function publish(generation: number, status: string) {
+      writeFileSync(join(rootDir, `pair-requests.${generation}.json`),
+        JSON.stringify({requests: [{status, expiresAt: 20}]}));
+    }
+    publish(9, "pending");
+    expect(hasPendingPairingRequest(rootDir, 10)).toBe(true);
+    publish(10, "denied");
+    expect(hasPendingPairingRequest(rootDir, 10)).toBe(false);
+    publish(11, "approved");
+    expect(hasPendingPairingRequest(rootDir, 19)).toBe(true);
+    expect(hasPendingPairingRequest(rootDir, 20)).toBe(false);
   });
 });

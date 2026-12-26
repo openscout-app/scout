@@ -1,3 +1,4 @@
+import { registryValues } from "./registry.js";
 import type {
   ActorIdentity,
   AgentDefinition,
@@ -145,7 +146,7 @@ function actorIdsForMessage(
     ...(message.mentions ?? []).map((mention) => mention.actorId),
     ...(message.audience?.notify ?? []),
     ...(message.audience?.invoke ?? []),
-  ]).filter((id) => Boolean(snapshot.actors[id] || snapshot.agents[id]));
+  ]).filter((id) => Object.hasOwn(snapshot.actors, id) || Object.hasOwn(snapshot.agents, id));
 }
 
 function actorIdsForInvocation(
@@ -171,7 +172,7 @@ function actorIdsForInvocation(
         : undefined;
     })(),
   ].filter((id): id is string => typeof id === "string" && id.trim().length > 0))
-    .filter((id) => Boolean(snapshot.actors[id] || snapshot.agents[id]));
+    .filter((id) => Object.hasOwn(snapshot.actors, id) || Object.hasOwn(snapshot.agents, id));
 }
 
 function actorIdsForCollaboration(
@@ -196,7 +197,7 @@ function actorIdsForCollaboration(
     ids.add(participantId);
   }
 
-  return [...ids].filter((id) => Boolean(snapshot.actors[id] || snapshot.agents[id]));
+  return [...ids].filter((id) => Object.hasOwn(snapshot.actors, id) || Object.hasOwn(snapshot.agents, id));
 }
 
 export function buildMeshMessageBundle(
@@ -214,12 +215,8 @@ export function buildMeshMessageBundle(
   return {
     originNode,
     conversation,
-    actors: actorIds
-      .map((id) => snapshot.actors[id])
-      .filter((entry): entry is ActorIdentity => Boolean(entry)),
-    agents: actorIds
-      .map((id) => snapshot.agents[id])
-      .filter((entry): entry is AgentDefinition => Boolean(entry)),
+    actors: [...registryValues(snapshot.actors, actorIds)],
+    agents: [...registryValues(snapshot.agents, actorIds)],
     bindings: options.bindings ?? Object.values(snapshot.bindings).filter((binding) => binding.conversationId === conversation.id),
     message,
   };
@@ -234,12 +231,8 @@ export function buildMeshInvocationBundle(
 
   return {
     originNode,
-    actors: actorIds
-      .map((id) => snapshot.actors[id])
-      .filter((entry): entry is ActorIdentity => Boolean(entry)),
-    agents: actorIds
-      .map((id) => snapshot.agents[id])
-      .filter((entry): entry is AgentDefinition => Boolean(entry)),
+    actors: [...registryValues(snapshot.actors, actorIds)],
+    agents: [...registryValues(snapshot.agents, actorIds)],
     conversation: invocation.conversationId
       ? snapshot.conversations[invocation.conversationId]
       : undefined,
@@ -274,12 +267,8 @@ export function buildMeshCollaborationRecordBundle(
   return {
     originNode,
     conversation,
-    actors: actorIds
-      .map((id) => snapshot.actors[id])
-      .filter((entry): entry is ActorIdentity => Boolean(entry)),
-    agents: actorIds
-      .map((id) => snapshot.agents[id])
-      .filter((entry): entry is AgentDefinition => Boolean(entry)),
+    actors: [...registryValues(snapshot.actors, actorIds)],
+    agents: [...registryValues(snapshot.agents, actorIds)],
     record,
   };
 }
@@ -301,12 +290,8 @@ export function buildMeshCollaborationEventBundle(
   return {
     originNode,
     conversation,
-    actors: actorIds
-      .map((id) => snapshot.actors[id])
-      .filter((entry): entry is ActorIdentity => Boolean(entry)),
-    agents: actorIds
-      .map((id) => snapshot.agents[id])
-      .filter((entry): entry is AgentDefinition => Boolean(entry)),
+    actors: [...registryValues(snapshot.actors, actorIds)],
+    agents: [...registryValues(snapshot.agents, actorIds)],
     record: resolvedRecord,
     event,
   };

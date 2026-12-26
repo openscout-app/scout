@@ -45,6 +45,7 @@ export const SPINE_CONVERSATION_PARTICIPANTS_PAGE_SQL =
 export const SPINE_MEMBER_ACTORS_BY_CONV_PAGE_SQL =
   "SELECT actor_id FROM member WHERE conversation_id = ?1 AND actor_id > ?2 ORDER BY actor_id ASC LIMIT ?3";
 export { SPINE_SHADOW_WATERMARK_READ_SQL };
+export const SPINE_LATEST_ENDPOINT_SQL = "SELECT data_json FROM endpoint WHERE actor_id = ? ORDER BY updated_at DESC, id ASC LIMIT 1";
 export const SPINE_POINT_MESSAGE_SQL = "SELECT body_ref_only, body_blob_sha256, body_bytes, data_json FROM message WHERE id = ?1";
 export const SPINE_POINT_MEMBER_SQL = "SELECT data_json FROM member WHERE conversation_id = ?1 AND actor_id = ?2";
 export const SPINE_POINT_CONVERSATION_SQL =
@@ -55,7 +56,7 @@ export function spinePointByIdSql(collection: Exclude<SpineCollection, "member" 
 }
 
 /** Primary-key reads of a JSON array of ids, one statement for the whole batch. */
-export function spineManyByIdSql(collection: Exclude<SpineCollection, "member" | "conversation" | "message" | "work">): string {
+export function spineManyByIdSql(collection: Exclude<SpineCollection, "member" | "message" | "work">): string {
   return `SELECT id, data_json FROM ${collection} WHERE id IN (SELECT value FROM json_each(?1))`;
 }
 
@@ -854,7 +855,7 @@ export class SpineReaderPool {
    * transaction. Missing ids are absent from the result.
    */
   getManyInternal(
-    collection: Exclude<SpineCollection, "member" | "conversation" | "message" | "work">,
+    collection: Exclude<SpineCollection, "member" | "message" | "work">,
     ids: Iterable<string>,
   ): Map<string, SpineRecordObject> {
     const unique = [...new Set(ids)].filter(Boolean);
@@ -894,7 +895,7 @@ export class SpineReaderPool {
   latestEndpointForActor(actorId: string): SpineRecordObject | null {
     return this.withReadTx((db) => {
       const row = db.query<{ data_json: string }>(
-        "SELECT data_json FROM endpoint WHERE actor_id = ? ORDER BY updated_at DESC, id ASC LIMIT 1",
+        SPINE_LATEST_ENDPOINT_SQL,
       ).get(actorId);
       return row ? parseDataJson(row) : null;
     });
