@@ -274,6 +274,7 @@ export class RoutingPipeline {
       probes.push({
         adapterId: adapter.id,
         surfaceTier: adapter.surfaceTier,
+        canSpawn: adapter.capabilities.canSpawn,
         state: probe.state,
         handle: probe.state === "live" ? probe.handle : undefined,
         reason: probe.state === "unavailable" || probe.state === "conflict" ? probe.reason : undefined,

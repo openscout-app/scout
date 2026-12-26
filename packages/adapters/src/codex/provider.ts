@@ -23,7 +23,10 @@ export class CodexProvider implements HarnessProvider {
   readonly harness = "codex";
   private readonly codexHome: string;
   private readonly isOwnedPid: (pid: number) => boolean;
-  private readonly findExternalPids: (nativeId: string) => readonly number[] | Promise<readonly number[]>;
+  private readonly findExternalPids: (
+    nativeId: string,
+    context?: { readonly codexHome: string; readonly rolloutPath: string | null },
+  ) => readonly number[] | Promise<readonly number[]>;
 
   constructor(options: CodexProviderOptions = {}) {
     this.codexHome = options.codexHome ?? process.env.CODEX_HOME ?? join(homedir(), ".codex");
@@ -62,7 +65,7 @@ export class CodexProvider implements HarnessProvider {
     let probeError: string | null = null;
     if (lookupId) {
       try {
-        livePids = [...(await this.findExternalPids(lookupId))];
+        livePids = [...(await this.findExternalPids(lookupId, { codexHome: this.codexHome, rolloutPath: rollout?.file ?? null }))];
       } catch (err) {
         probeError = err instanceof Error ? err.message : String(err);
       }
@@ -122,21 +125,76 @@ function scanDirForRollout(
   return null;
 }
 
-async function defaultFindCodexPids(nativeId: string): Promise<readonly number[]> {
-  const { stdout } = await execFileAsync("ps", ["-ax", "-o", "pid=,command="], {
+const CODEX_CANDIDATE_PATTERN = /\bcodex\b|Codex\.app|ChatGPT\.app/iu;
+
+async function defaultFindCodexPids(
+  nativeId: string,
+  context?: { readonly codexHome: string; readonly rolloutPath: string | null },
+): Promise<readonly number[]> {
+  const psBin = existsSync("/bin/ps") ? "/bin/ps" : "ps";
+  const { stdout } = await execFileAsync(psBin, ["-Ao", "pid=,command="], {
     encoding: "utf8",
-    timeout: 1_500,
+    timeout: 4_000,
+    maxBuffer: 4 * 1024 * 1024,
   });
-  const pids: number[] = [];
+
+  const matched = new Set<number>();
+  const candidatePids: number[] = [];
   for (const line of stdout.split("\n")) {
     const trimmed = line.trim();
-    if (!trimmed || !trimmed.includes("codex") || !trimmed.includes(nativeId)) continue;
-    const spaceIdx = trimmed.indexOf(" ");
-    if (spaceIdx <= 0) continue;
-    const pid = Number.parseInt(trimmed.slice(0, spaceIdx), 10);
-    if (Number.isInteger(pid) && pid > 1 && pid !== process.pid) {
-      pids.push(pid);
+    if (!trimmed) continue;
+    const match = /^(\d+)\s+(.*)$/u.exec(trimmed);
+    if (!match) continue;
+    const pid = Number.parseInt(match[1]!, 10);
+    const command = match[2] ?? "";
+    if (!Number.isInteger(pid) || pid <= 1 || pid === process.pid) continue;
+    if (CODEX_CANDIDATE_PATTERN.test(command)) {
+      candidatePids.push(pid);
+      if (command.includes(nativeId)) {
+        matched.add(pid);
+      }
     }
   }
-  return pids;
+
+  // Check per-thread writer lock AND open rollout JSONL via scoped lsof (catches Codex Desktop / ChatGPT.app).
+  const lockFiles: string[] = [];
+  if (context?.codexHome && /^[0-9a-f-]{16,}$/iu.test(nativeId)) {
+    const lockPath = join(context.codexHome, "thread-writer-locks", `${nativeId}.lock`);
+    if (existsSync(lockPath)) lockFiles.push(lockPath);
+  }
+  if (context?.rolloutPath && existsSync(context.rolloutPath)) {
+    lockFiles.push(context.rolloutPath);
+  }
+
+  if (candidatePids.length > 0 && lockFiles.length > 0) {
+    const lsofBin = existsSync("/usr/sbin/lsof")
+      ? "/usr/sbin/lsof"
+      : existsSync("/usr/bin/lsof")
+        ? "/usr/bin/lsof"
+        : "lsof";
+    try {
+      const { stdout: lsofOut } = await execFileAsync(
+        lsofBin,
+        ["-nP", "-a", "-p", candidatePids.join(","), "-t", ...lockFiles],
+        { encoding: "utf8", timeout: 3_000, maxBuffer: 64 * 1024 },
+      );
+      for (const token of lsofOut.split(/\s+/u)) {
+        if (!token) continue;
+        const pid = Number.parseInt(token, 10);
+        if (Number.isInteger(pid) && pid > 1 && pid !== process.pid) {
+          matched.add(pid);
+        }
+      }
+    } catch (err) {
+      const failure = err as { code?: number | string; stderr?: string };
+      // lsof exits 1 with empty stderr when no matching process holds any of the files.
+      if (failure.code === 1 && !String(failure.stderr ?? "").trim()) {
+        // No holders.
+      } else {
+        throw err;
+      }
+    }
+  }
+
+  return [...matched];
 }

@@ -26,21 +26,33 @@ export interface RunningServer {
   stop(): Promise<void>;
 }
 
-export async function startServer(options: ServerOptions): Promise<RunningServer> {
+export interface CoreFetchHandlerOptions {
+  readonly pipeline: RoutingPipeline;
+  readonly hostname?: string;
+  readonly skipHostCheck?: boolean;
+  readonly extraHandlers?: readonly HttpRouteHandler[];
+  readonly allowOrigins?: readonly string[];
+  /** Optional operator attribution check for POST /v2/gates/:id/answer when mounted on a multi-principal broker. */
+  readonly authorizeGateAnswer?: (
+    req: Request,
+    requestedSenderId: string | undefined,
+  ) =>
+    | { readonly ok: true; readonly senderId: string }
+    | { readonly ok: false; readonly status: number; readonly error: string; readonly message?: string };
+}
+
+export function createCoreFetchHandler(
+  options: CoreFetchHandlerOptions,
+): (req: Request, setIdleTimeout?: (seconds: number) => void) => Promise<Response> {
   const { pipeline } = options;
   const hostname = options.hostname ?? "127.0.0.1";
   const allowOrigins = new Set(options.allowOrigins ?? []);
-
-  if (options.unixSocketPath) {
-    await prepareUnixSocketPath(options.unixSocketPath);
-  }
-
   const allExtraHandlers: readonly HttpRouteHandler[] = [
     ...pipeline.registry.getHttpHandlers(),
     ...(options.extraHandlers ?? []),
   ];
 
-  const handleRequest = async (req: Request, server: ReturnType<typeof Bun.serve>): Promise<Response> => {
+  return async (req: Request, setIdleTimeout?: (seconds: number) => void): Promise<Response> => {
     const url = new URL(req.url);
     const pathname = url.pathname;
     const method = req.method.toUpperCase();
@@ -50,7 +62,7 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
     if (origin && !isAllowedOrigin(origin, allowOrigins)) {
       return jsonResponse({ ok: false, error: { code: "policy_denied", message: "Foreign Origin rejected." } }, 403);
     }
-    if (!options.unixSocketPath) {
+    if (!options.skipHostCheck) {
       const host = req.headers.get("host");
       if (host && !isAllowedHost(host, hostname)) {
         return jsonResponse({ ok: false, error: { code: "policy_denied", message: "Invalid Host header." } }, 403);
@@ -165,8 +177,7 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
       if (method === "GET" && pathname.startsWith("/v2/flights/") && pathname.endsWith("/wait")) {
         const id = decodeURIComponent(pathname.slice("/v2/flights/".length, -"/wait".length));
         const timeoutMs = parseIntParam(url.searchParams.get("timeoutMs"), 30_000);
-        // Prevent Bun's 10s idle timeout from dropping long-poll waits.
-        server.timeout(req, Math.ceil(timeoutMs / 1000) + 5);
+        setIdleTimeout?.(Math.ceil(timeoutMs / 1000) + 5);
         const flight = await pipeline.waitForFlight(id, timeoutMs);
         if (!flight) return jsonResponse({ ok: false, error: { code: "session_not_found", message: "Flight not found." } }, 404);
         return jsonResponse({ ok: true, flight });
@@ -198,12 +209,22 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
       // POST /v2/gates/:id/answer
       if (method === "POST" && pathname.startsWith("/v2/gates/") && pathname.endsWith("/answer")) {
         const gateId = decodeURIComponent(pathname.slice("/v2/gates/".length, -"/answer".length));
-        const body = await readJsonBody<{ readonly senderId: string; readonly answer: GateAnswer }>(req);
+        const body = await readJsonBody<{ readonly senderId?: string; readonly answer: GateAnswer }>(req);
         if (!body.ok) return body.response;
+        let senderId = typeof body.value.senderId === "string" ? body.value.senderId.trim() : "";
+        if (options.authorizeGateAnswer) {
+          const auth = options.authorizeGateAnswer(req, senderId || undefined);
+          if (!auth.ok) {
+            return jsonResponse({ ok: false, error: auth.error, ...(auth.message ? { message: auth.message } : {}) }, auth.status);
+          }
+          senderId = auth.senderId;
+        } else if (!senderId) {
+          senderId = "operator";
+        }
         const result = await pipeline.control({
           target: { kind: "session", id: "" },
           action: "answer",
-          senderId: body.value.senderId || "operator",
+          senderId,
           gateId,
           answer: body.value.answer,
         });
@@ -241,10 +262,9 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
         return jsonResponse({ ok: true, peers });
       }
 
-      // GET /v2/events (SSE with id:<seq>, Last-Event-ID replay, and 15s heartbeat)
+      // GET /v2/events (SSE with id:<seq>, gap-free paginated Last-Event-ID replay, and 15s heartbeat)
       if (method === "GET" && pathname === "/v2/events") {
-        // Disable Bun's 10s idle timeout on the SSE connection.
-        server.timeout(req, 0);
+        setIdleTimeout?.(0);
         const lastIdHeader = req.headers.get("last-event-id") ?? url.searchParams.get("since");
         const sinceSeq = lastIdHeader ? Math.max(0, Number.parseInt(lastIdHeader, 10) || 0) : null;
 
@@ -262,20 +282,64 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
 
             write(`: connected epoch=${pipeline.store.epoch}\n\n`);
 
-            if (sinceSeq !== null) {
-              const missed = pipeline.store.listChangesSince(sinceSeq, 500);
-              for (const ch of missed) {
-                write(`id: ${ch.seq}\nevent: change\ndata: ${JSON.stringify(ch)}\n\n`);
-              }
-            }
+            let lastSentSeq = sinceSeq ?? 0;
+            const bufferedLive: CoreEvent[] = [];
+            let replaying = sinceSeq !== null;
 
+            // Subscribe BEFORE draining missed changes so no live change is ever skipped between replay and live!
             const unsub = pipeline.events.subscribe((event: CoreEvent) => {
+              if (replaying) {
+                bufferedLive.push(event);
+                return;
+              }
               if (event.type === "change") {
+                if (event.change.seq <= lastSentSeq) return;
+                lastSentSeq = event.change.seq;
                 write(`id: ${event.change.seq}\nevent: change\ndata: ${JSON.stringify(event.change)}\n\n`);
               } else {
                 write(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
               }
             });
+
+            if (sinceSeq !== null) {
+              const currentLatest = pipeline.store.latestChangeSeq();
+              if (sinceSeq > currentLatest) {
+                // Client holds a Last-Event-ID from a newer/different DB (e.g. store reset or recreated):
+                // emit an explicit reset frame instead of silently yielding 0 events.
+                write(
+                  `id: ${currentLatest}\nevent: reset\ndata: ${JSON.stringify({
+                    epoch: pipeline.store.epoch,
+                    latestSeq: currentLatest,
+                    requestedSince: sinceSeq,
+                  })}\n\n`,
+                );
+                lastSentSeq = currentLatest;
+              } else {
+                // Drain ALL missed changes in bounded pages (never silently drop gaps past 500!).
+                let cursor = sinceSeq;
+                while (true) {
+                  const page = pipeline.store.listChangesSince(cursor, 500);
+                  if (page.length === 0) break;
+                  for (const ch of page) {
+                    write(`id: ${ch.seq}\nevent: change\ndata: ${JSON.stringify(ch)}\n\n`);
+                    cursor = ch.seq;
+                    lastSentSeq = ch.seq;
+                  }
+                  if (page.length < 500) break;
+                }
+              }
+              replaying = false;
+              for (const ev of bufferedLive) {
+                if (ev.type === "change") {
+                  if (ev.change.seq <= lastSentSeq) continue;
+                  lastSentSeq = ev.change.seq;
+                  write(`id: ${ev.change.seq}\nevent: change\ndata: ${JSON.stringify(ev.change)}\n\n`);
+                } else {
+                  write(`event: ${ev.type}\ndata: ${JSON.stringify(ev)}\n\n`);
+                }
+              }
+              bufferedLive.length = 0;
+            }
 
             const heartbeat = setInterval(() => {
               write(`: heartbeat ${Date.now()}\n\n`);
@@ -310,6 +374,25 @@ export async function startServer(options: ServerOptions): Promise<RunningServer
       );
     }
   };
+}
+
+export async function startServer(options: ServerOptions): Promise<RunningServer> {
+  const hostname = options.hostname ?? "127.0.0.1";
+
+  if (options.unixSocketPath) {
+    await prepareUnixSocketPath(options.unixSocketPath);
+  }
+
+  const coreFetch = createCoreFetchHandler({
+    pipeline: options.pipeline,
+    hostname,
+    skipHostCheck: Boolean(options.unixSocketPath),
+    extraHandlers: options.extraHandlers,
+    allowOrigins: options.allowOrigins,
+  });
+
+  const handleRequest = (req: Request, server: ReturnType<typeof Bun.serve>): Promise<Response> =>
+    coreFetch(req, (seconds) => server.timeout(req, seconds));
 
   const server = options.unixSocketPath
     ? Bun.serve({ unix: options.unixSocketPath, fetch: handleRequest })

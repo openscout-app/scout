@@ -8,6 +8,7 @@ import {
   acpPlugin,
   ACP_HARNESS_DESCRIPTORS,
   antigravityPlugin,
+  ClaudeProvider,
   claudeChannelSocketPath,
   claudePlugin,
   codexPlugin,
@@ -401,6 +402,74 @@ describe("@openscout/adapters v2.1 harness-by-harness plugins", () => {
       if (!piReadOnly.ok) expect(piReadOnly.error.code).toBe("policy_denied");
     } finally {
       await runtime.shutdown();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("ClaudeProvider verifies UTC procStart via real ps under non-UTC TZ and ignores flat-* tmux copies", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "scout-claude-tz-test-"));
+    const sessionsDir = join(dir, "sessions");
+    mkdirSync(sessionsDir, { recursive: true });
+    const child = Bun.spawn(["sleep", "30"], { stdout: "ignore", stderr: "ignore" });
+    const prevTz = process.env.TZ;
+
+    try {
+      // Read the child's actual UTC lstart (same format Claude writes to procStart).
+      const psProc = Bun.spawn(["ps", "-p", String(child.pid), "-o", "lstart="], {
+        stdout: "pipe",
+        stderr: "ignore",
+        env: { ...process.env, TZ: "UTC", LC_ALL: "C" },
+      });
+      const utcStart = (await new Response(psProc.stdout).text()).trim();
+      expect(utcStart.length).toBeGreaterThan(0);
+
+      const nativeId = "aaaaaaaa-bbbb-4ccc-8ddd-111111111111";
+      // Real operator session record with UTC procStart
+      writeFileSync(
+        join(sessionsDir, `${child.pid}.json`),
+        JSON.stringify({ pid: child.pid, sessionId: nativeId, cwd: dir, status: "idle", procStart: utcStart }),
+      );
+      // Scout flat-* tmux copy record sharing the same sessionId must be ignored
+      writeFileSync(
+        join(sessionsDir, "flat-copy.json"),
+        JSON.stringify({
+          pid: child.pid,
+          sessionId: nativeId,
+          cwd: dir,
+          status: "idle",
+          procStart: utcStart,
+          tmux: { session: "flat-claude-copy" },
+        }),
+      );
+
+      // Force non-UTC local timezone (America/New_York = UTC-5) and call real non-stubbed defaultVerifyPid!
+      process.env.TZ = "America/New_York";
+      const provider = new ClaudeProvider({ claudeDir: dir });
+      const identity = await provider.identify({
+        id: "s-tz",
+        authorityNode: "local",
+        harness: "claude",
+        nativeId,
+        agentId: null,
+        projectDir: dir,
+        state: "idle",
+        policy: { sandbox: "workspace-write" },
+        desiredRuntime: {},
+        observedRuntime: {},
+        metadata: {},
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+      });
+
+      expect(identity).not.toBeNull();
+      expect(identity!.livePids).toEqual([child.pid]);
+      expect(identity!.externalLivePids).toEqual([child.pid]);
+      expect(identity!.resumable).toBe(false);
+    } finally {
+      child.kill();
+      await child.exited.catch(() => {});
+      if (prevTz === undefined) delete process.env.TZ;
+      else process.env.TZ = prevTz;
       rmSync(dir, { recursive: true, force: true });
     }
   });

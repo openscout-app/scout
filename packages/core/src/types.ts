@@ -550,6 +550,7 @@ export interface InspectResult {
   readonly probes: readonly {
     readonly adapterId: string;
     readonly surfaceTier: SurfaceTier;
+    readonly canSpawn?: boolean;
     readonly state: AdapterProbeResult["state"];
     readonly handle?: AdapterHandle;
     readonly reason?: string;

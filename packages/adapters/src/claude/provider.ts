@@ -137,6 +137,9 @@ export class ClaudeProvider implements HarnessProvider {
         const pid = Number(parsed.pid ?? file.replace(/\.json$/u, ""));
         const sessionId = typeof parsed.sessionId === "string" ? parsed.sessionId.trim() : "";
         if (!Number.isInteger(pid) || pid <= 1 || sessionId !== nativeId) continue;
+        // Skip Scout's own flat-* tmux shadow copies — they are never the operator's live surface.
+        const tmuxObj = parsed.tmux as { session?: unknown } | undefined;
+        if (typeof tmuxObj?.session === "string" && tmuxObj.session.startsWith("flat-")) continue;
         const procStart = typeof parsed.procStart === "string" ? parsed.procStart.trim() : null;
         if (!(await this.isPidAlive(pid, procStart))) continue;
 
@@ -219,10 +222,14 @@ async function defaultVerifyPid(pid: number, expectedProcStart?: string | null):
   }
   if (!expectedProcStart) return true;
   // Guard against PID reuse asynchronously (never blocks the event loop).
+  // Claude records `procStart` in UTC with POSIX C formatting; force TZ=UTC LC_ALL=C so local
+  // timezones (e.g. America/New_York) never misclassify live Claude sessions as dead!
   try {
-    const { stdout } = await execFileAsync("ps", ["-p", String(pid), "-o", "lstart="], {
+    const psBin = existsSync("/bin/ps") ? "/bin/ps" : "ps";
+    const { stdout } = await execFileAsync(psBin, ["-p", String(pid), "-o", "lstart="], {
       encoding: "utf8",
       timeout: 1_000,
+      env: { ...process.env, TZ: "UTC", LC_ALL: "C" },
     });
     const actual = stdout.trim();
     if (!actual) return false;
