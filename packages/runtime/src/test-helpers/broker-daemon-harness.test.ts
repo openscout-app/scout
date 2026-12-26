@@ -28,6 +28,14 @@ import type { RuntimeSnapshot } from "../scout-dispatcher.js";
 
 const runtimeDir = join(import.meta.dir, "..", "..");
 
+// Bun 1.5 writes NODE_ENV into a bundle as "production" by default. The broker
+// must read it at run time to know that it is in a test and use isolated state.
+const brokerBundleOptions = {
+  target: "bun",
+  format: "esm",
+  define: { "process.env.NODE_ENV": "process.env.NODE_ENV" },
+} as const;
+
 let bundledBrokerDaemonPromise: Promise<string | null> | null = null;
 let bundledBrokerDaemonDir: string | null = null;
 
@@ -44,29 +52,25 @@ function resolveBundledBrokerDaemon(): Promise<string | null> {
           Bun.build({
             entrypoints: [join(runtimeDir, "src", "broker-daemon.ts")],
             outdir: distDir,
-            target: "bun",
-            format: "esm",
+            ...brokerBundleOptions,
             naming: "broker-daemon.mjs",
           }),
           Bun.build({
             entrypoints: [join(runtimeDir, "src", "broker-health-responder-worker-entry.ts")],
             outdir: distDir,
-            target: "bun",
-            format: "esm",
+            ...brokerBundleOptions,
             naming: "broker-health-responder-worker-entry.js",
           }),
           Bun.build({
             entrypoints: [join(runtimeDir, "src", "sqlite-wal-checkpointer-worker-entry.ts")],
             outdir: distDir,
-            target: "bun",
-            format: "esm",
+            ...brokerBundleOptions,
             naming: "sqlite-wal-checkpointer-worker-entry.js",
           }),
           Bun.build({
             entrypoints: [join(runtimeDir, "src", "task-callback-sandbox-worker-entry.ts")],
             outdir: distDir,
-            target: "bun",
-            format: "esm",
+            ...brokerBundleOptions,
             naming: "task-callback-sandbox-worker-entry.js",
           }),
         ]);

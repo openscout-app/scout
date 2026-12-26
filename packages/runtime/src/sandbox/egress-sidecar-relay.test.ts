@@ -490,6 +490,9 @@ describe("startEgressSidecarRelay", () => {
           receivedAfterUpstreamFin.push(rest);
         } else if (mode === "client_fin_first") {
           sock.end(`ECHO:${rest}`);
+        } else if (!mode) {
+          // The relay's startup probe connects and closes without sending a mode.
+          sock.end();
         }
       });
     });
