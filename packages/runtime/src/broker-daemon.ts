@@ -1,5 +1,6 @@
 // Must stay the first import: materializes OPENSCOUT_INSTANCE before any module reads paths/ports.
 import { openScoutCheckoutInstanceDefault, openScoutInstanceBootstrap } from "./instance-checkout-bootstrap.js";
+import { agentDirectory, registryValues } from "./registry.js";
 import type { ScoutAttribution } from "@openscout/protocol";
 import { createSteerRecorder, forwardedSteerReceipt, SqliteSteerIdempotencyStore, type SteerOptions, type SteerReceipt, type SteerResult } from "./broker-steer.js";
 import { LineageProjectionService } from "./lineage/index.js";
@@ -631,7 +632,7 @@ const stateStorageBudget = new StateStorageBudgetController(
     readStaleAgentCount: () => {
       try {
         let stale = 0;
-        for (const agent of Object.values(runtime.peek().agents)) {
+        for (const agent of registryValues(runtime.peek().agents)) {
           if (agent.metadata && (agent.metadata as Record<string, unknown>).staleLocalRegistration === true) {
             stale += 1;
           }
@@ -3908,7 +3909,7 @@ function isLocalDirectory(path: string): boolean {
 
 function localCandidateProjectRoots(snapshot: ReturnType<typeof runtime.snapshot>): string[] {
   const roots: string[] = [];
-  for (const agent of Object.values(snapshot.agents)) {
+  for (const agent of Object.values(agentDirectory(snapshot.agents))) {
     if (agent.homeNodeId !== nodeId) continue;
     const root = agent.metadata?.projectRoot;
     if (typeof root === "string" && root.trim()) roots.push(root.trim());
@@ -4017,7 +4018,7 @@ async function createProjectSessionForDelivery(
     ...(execution?.workload?.trim() ? { workload: execution.workload.trim() } : {}),
     requesterId: input.requesterId,
   };
-  const agents = Object.values(runtime.peek().agents);
+  const agents = Object.values(agentDirectory(runtime.peek().agents));
   const started = await startSessionOnPeers({
     localNodeId: nodeId,
     peers: onlyPeer ? [onlyPeer] : trustedReachableMeshPeers(),
@@ -4044,7 +4045,7 @@ async function createProjectSessionForDelivery(
         + ".",
       );
     }
-    const peerRootsNow = (peerNodeId: string) => Object.values(runtime.peek().agents).flatMap((agent) => {
+    const peerRootsNow = (peerNodeId: string) => Object.values(agentDirectory(runtime.peek().agents)).flatMap((agent) => {
       const root = agent.homeNodeId === peerNodeId ? agent.metadata?.projectRoot : undefined;
       return typeof root === "string" && root.trim() ? [root.trim()] : [];
     });
@@ -4891,7 +4892,7 @@ function resolveChainAgent(reference: string): { agentId: string; sessionId?: st
   const bySession = agentsForSession(chainView(), reference);
   if (bySession.length === 1) return { agentId: bySession[0]!, sessionId: reference };
   const name = reference.replace(/^@/, "").toLowerCase();
-  const named = Object.values(view.agents).filter(agent =>
+  const named = Object.values(agentDirectory(view.agents)).filter(agent =>
     [agent.handle, agent.selector, agent.displayName].some(value => typeof value === "string" && value.replace(/^@/, "").toLowerCase() === name));
   return named.length === 1 ? withSession(named[0]!.id) : null;
 }
@@ -5432,7 +5433,7 @@ const deliveryAcceptanceService: BrokerDeliveryAcceptanceService = new BrokerDel
     const target = payload.target;
     const host = target?.kind === "project_path" ? target.host : target?.kind === "session_id" ? target.host : undefined;
     const actorId = target?.kind === "agent_id" ? target.agentId : target?.kind === "agent_label"
-      ? Object.values(snapshot.agents).find(agent => [agent.id, agent.handle, agent.displayName].includes(target.label))?.id : undefined;
+      ? Object.values(agentDirectory(snapshot.agents)).find(agent => [agent.id, agent.handle, agent.displayName].includes(target.label))?.id : undefined;
     const endpoint = actorId ? homeEndpointForAgent(snapshot, actorId) : undefined;
     // Check the node routing will pick, not every record that shares the name.
     const peers = host ? meshHostDispatchPeers(resolveMeshHost({
@@ -5527,6 +5528,8 @@ const brokerService = createBrokerCoreService({
   // `/health` must not wait on COUNT(*) over a large spine.sqlite: it reads the
   // last counts and the store refreshes them on a later timer turn.
   readDurableCounts: () => journal.peekDurableCounts(),
+  getRegistryCounts: () => journal.getRegistryCounts(),
+  readCursorsFor: ids => journal.readCursorsFor(ids),
   isReconciledStaleFlightActivityItem,
   readChildServices: () => ({
     ...webControl.readChildServiceSnapshots(),

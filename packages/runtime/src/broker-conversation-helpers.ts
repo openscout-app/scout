@@ -1,3 +1,4 @@
+import { matchingConversations } from "./registry.js";
 import { completionReply, hasExplicitCompletion } from "@openscout/protocol";
 import { iterateMessageRecords, iterateMessageRecordsAsync, readMessageRecord } from "./broker-message-records.js";
 import {
@@ -231,7 +232,7 @@ export function findConversationByIdentity(
   naturalKey: string,
 ): ConversationDefinition | undefined {
   return preferredConversationWithNaturalKey(
-    Object.values(snapshot.conversations),
+    matchingConversations(snapshot.conversations, naturalKey),
     naturalKey,
   );
 }

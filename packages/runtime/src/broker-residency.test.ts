@@ -1,3 +1,4 @@
+import { residentRows } from "./registry.js";
 import { expect, test } from "bun:test";
 import type { FlightRecord, InvocationRequest } from "@openscout/protocol";
 import { createInMemoryControlRuntime } from "./broker.js";
@@ -132,7 +133,11 @@ test("cold conversations and messages leave RAM only, with pins and active colla
       { kind: "conversation.upsert", conversation: { ...conversation, participantIds: ["operator"] } },
       { kind: "message.record", message },
     ]);
+    await store.commitEntries({ kind: "conversation.read_cursor.upsert", cursor: {
+      conversationId: "old", actorId: "operator", lastReadAt: 2, updatedAt: 2, lastReadSeq: 1,
+    } });
     const initial = store.hydrateWorkingSnapshot();
+    expect(Object.keys(initial.readCursors)).toHaveLength(1);
     initial.messages.m = message;
     for (let i = 1; i <= 2001; i++) {
       const id = "c" + i;
@@ -151,10 +156,13 @@ test("cold conversations and messages leave RAM only, with pins and active colla
     const repo = new BrokerResidency(runtime, store);
     let events = 0;
     runtime.subscribe(() => events++);
-    expect(repo.rotate(120000)).toMatchObject({ messages: 1, conversations: 1, collaborationRecords: 1 });
+    expect(repo.rotate(120000)).toMatchObject({ messages: 1, conversations: 1873, collaborationRecords: 1 });
     expect(events).toBe(0);
     expect(runtime.peek().messages.m).toBeUndefined();
-    expect(runtime.peek().conversations.old).toBeUndefined();
+    expect(residentRows(runtime.peek().conversations).some(c => c.id === "old")).toBeFalse();
+    expect(runtime.peek().conversations.old?.title).toBe("History");
+    expect(Object.keys(runtime.peek().readCursors)).toHaveLength(0);
+    expect(runtime.readCursor("old", "operator")?.lastReadSeq).toBe(1);
     expect(runtime.peek().conversations.c1).toBeDefined();
     expect(runtime.peek().messages.c1).toBeDefined();
     expect(runtime.peek().collaborationRecords.work0).toBeDefined();

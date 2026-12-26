@@ -55,7 +55,7 @@ export function spinePointByIdSql(collection: Exclude<SpineCollection, "member" 
 }
 
 /** Primary-key reads of a JSON array of ids, one statement for the whole batch. */
-export function spineManyByIdSql(collection: Exclude<SpineCollection, "member" | "conversation" | "message" | "work">): string {
+export function spineManyByIdSql(collection: Exclude<SpineCollection, "member" | "message" | "work">): string {
   return `SELECT id, data_json FROM ${collection} WHERE id IN (SELECT value FROM json_each(?1))`;
 }
 
@@ -854,7 +854,7 @@ export class SpineReaderPool {
    * transaction. Missing ids are absent from the result.
    */
   getManyInternal(
-    collection: Exclude<SpineCollection, "member" | "conversation" | "message" | "work">,
+    collection: Exclude<SpineCollection, "member" | "message" | "work">,
     ids: Iterable<string>,
   ): Map<string, SpineRecordObject> {
     const unique = [...new Set(ids)].filter(Boolean);

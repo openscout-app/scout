@@ -1,3 +1,4 @@
+import { endpointsForSession } from "./broker-endpoint-selection.js";
 import {
   isScoutSessionHandle,
   parseAgentIdentity,
@@ -490,7 +491,7 @@ export class BrokerDeliveryRouter {
         };
       }
       const snapshot = this.options.runtimeSnapshot();
-      const ownsSandboxedActor = Object.values(snapshot.endpoints).some((ep) => {
+      const ownsSandboxedActor = endpointsForSession(snapshot, exactSession.nativeSessionId).some((ep) => {
         if (ep.nodeId !== this.options.nodeId) return false;
         const matchesId = [ep.sessionId, ep.metadata?.externalSessionId, ep.metadata?.threadId, ep.metadata?.nativeSessionId]
           .includes(exactSession.nativeSessionId);

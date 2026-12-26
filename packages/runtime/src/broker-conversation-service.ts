@@ -1,3 +1,4 @@
+import { matchingConversations } from "./registry.js";
 import {
   AGENT_THREADING_METADATA_KEY,
   CHANNEL_ID_PREFIX,
@@ -245,7 +246,7 @@ export class BrokerConversationService {
     const existing = snapshot.conversations[definition.id];
     const naturalKey = conversationNaturalKey(definition);
     const equivalentConversations = naturalKey
-      ? conversationsWithNaturalKey(Object.values(snapshot.conversations), naturalKey)
+      ? conversationsWithNaturalKey(matchingConversations(snapshot.conversations, naturalKey), naturalKey)
       : [];
     // Broadcast membership is a send-time snapshot, not an accumulating roster.
     const nextParticipants = input.channel === "broadcast" ? definition.participantIds : [...new Set([
@@ -282,7 +283,7 @@ export class BrokerConversationService {
       });
       const freshNaturalKey = conversationNaturalKey(freshDefinition);
       const freshEquivalents = freshNaturalKey
-        ? conversationsWithNaturalKey(Object.values(fresh.conversations), freshNaturalKey)
+        ? conversationsWithNaturalKey(matchingConversations(fresh.conversations, freshNaturalKey), freshNaturalKey)
         : [];
       const mergedParticipants = input.channel === "broadcast" ? freshDefinition.participantIds : [...new Set([
         ...freshEquivalents.flatMap((conversation) => conversation.participantIds),

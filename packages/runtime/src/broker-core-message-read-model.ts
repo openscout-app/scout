@@ -5,7 +5,7 @@ import {
 } from "@openscout/protocol";
 
 import type { ScoutBrokerMessageQuery } from "./broker-api.js";
-import type { RuntimeRegistrySnapshot } from "./registry.js";
+import { matchingConversations, type RuntimeRegistrySnapshot } from "./registry.js";
 import { selectMessageRecords, selectMessageRecordsAsync } from "./broker-message-records.js";
 
 type BrokerCoreMessageRuntime = {
@@ -28,7 +28,7 @@ export function listBrokerMessages(
     ? new Set(
         requestedNaturalKey
           ? conversationsWithNaturalKey(
-              Object.values(snapshot.conversations),
+              matchingConversations(snapshot.conversations, requestedNaturalKey),
               requestedNaturalKey,
             ).map((conversation) => conversation.id)
           : [input.conversationId],
@@ -78,7 +78,7 @@ export async function listBrokerMessagesAsync(
     ? new Set(
         requestedNaturalKey
           ? conversationsWithNaturalKey(
-              Object.values(snapshot.conversations),
+              matchingConversations(snapshot.conversations, requestedNaturalKey),
               requestedNaturalKey,
             ).map((conversation) => conversation.id)
           : [input.conversationId],
