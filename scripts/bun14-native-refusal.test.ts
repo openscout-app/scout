@@ -5,7 +5,7 @@ import { allocateExtensionChannel } from "../packages/runtime/src/extension-chan
 import { directChildCapability, carrierChildCapability } from "../packages/runtime/src/supervision-handoff/child-custody.ts";
 import { scoutExtensionContextBackend } from "../packages/cli/src/cli/extensions/extension-context-host.ts";
 
-test("Bun 1.4 migration does not silently qualify revision-pinned native backends", () => {
+test("Bun 1.5 migration does not silently qualify revision-pinned native backends", () => {
   expect(supportedBunVersion(Bun.version)).toBe(true);
   expect(currentExtensionChannelCoordinate()).toBeNull();
   expect(scoutExtensionContextBackend()).toBe(false);

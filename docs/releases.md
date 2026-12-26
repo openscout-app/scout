@@ -1,5 +1,10 @@
 # Public package releases
 
+## Bun requirement
+
+Current Scout builds require Bun 1.5.0 or newer. Older version requirements
+below describe the releases that introduced them.
+
 ## Core-only source boundary
 
 The core release contains no web app or native app source. The Mac, iOS,

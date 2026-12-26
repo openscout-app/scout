@@ -19,7 +19,7 @@ test("npm metadata points visitors to the OpenScout project", () => {
   assert.match(packageJson.description, /^A local-first runtime for coding agents\./);
   assert.match(packageJson.description, /Coordinate Claude Code, Codex/);
   assert.match(packageJson.description, /across projects and machines/);
-  assert.equal(packageJson.engines?.bun, ">=1.4.4");
+  assert.equal(packageJson.engines?.bun, ">=1.5.0");
   assert.ok(packageJson.files?.includes("NOTICE"), "NOTICE must ship with the Apache-2.0 package");
 
   for (const keyword of ["ai-agents", "agent-coordination", "local-first", "claude-code", "codex"]) {

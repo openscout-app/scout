@@ -207,6 +207,10 @@ const result = spawnSync(
     "--target=bun",
     "--format=esm",
     "--splitting",
+    // Keep require()'d ESM files in the calling chunk and fold small
+    // side-effect-free chunks so Bun 1.5 stays well below the npm file ceiling.
+    "--no-split-require",
+    "--min-chunk-size=32768",
     "--minify",
     "--external=varlock",
     "--entry-naming=[dir]/[name].mjs",
@@ -320,6 +324,7 @@ const nodeResult = spawnSync(
     "--target=node",
     "--format=esm",
     "--splitting",
+    "--min-chunk-size=16384",
     "--minify",
     "--entry-naming=main.mjs",
     "--chunk-naming=chunk-[name]-[hash].mjs",

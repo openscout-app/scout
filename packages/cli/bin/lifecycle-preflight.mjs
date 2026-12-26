@@ -481,7 +481,7 @@ export const INSTALL_HELP = [
   "  a `scout` command linked to a checkout, or a runtime service started from",
   "  one. --force moves it onto the release and keeps a copy of the service",
   "  file in ~/.openscout/backup. --check reports what would change.",
-  "  The normal macOS local service requires Bun 1.4.4 or newer.",
+  "  The normal macOS local service requires Bun 1.5.0 or newer.",
   "",
   QUICK_LINKS,
 ].join("\n");
