@@ -1,3 +1,9 @@
+import { CHECKPOINT_SCHEMA } from "@openscout/protocol";
+import { TestWriter } from "./test-helpers/spine-fixture.js";
+import { BrokerWorkLifecycleService, WorkLifecycleRegistry } from "./broker-work-lifecycles.js";
+import { contractedWork } from "./test-helpers/contracted-work.js";
+import { BrokerWorkItemStore } from "./broker-work-item-store.js";
+import { createInMemoryControlRuntime } from "./broker.js";
 import { describe, expect, test } from "bun:test";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -139,6 +145,7 @@ function createHarness(input: {
   requestReceipts?: BrokerRequestReceipts;
   commandAdmission?: BrokerCommandAdmission;
   readAcceptedInvocation?: (id: string) => Promise<InvocationRequest | undefined>;
+  prepareWork?: BrokerDeliveryAcceptanceServiceOptions["prepareDeliveryWorkItemIfNeeded"];
   duringCommit?: () => void;
   submitSessionInput?: SessionInputDeliveryOptions["submitSessionInput"];
   readAcceptedMessage?: (id: string) => Promise<MessageRecord | undefined>;
@@ -273,6 +280,7 @@ function createHarness(input: {
     buildUnavailableDispatchEnvelope: () => {
       throw new Error("unexpected unavailable dispatch");
     },
+    prepareDeliveryWorkItemIfNeeded: input.prepareWork,
     recordDeliveryWorkItemIfNeeded: async ({ payload }) => {
       recordedWorkItemPayloads.push(payload);
       return { record: null };
@@ -688,6 +696,66 @@ describe("broker session input receipts", () => {
 });
 
 describe("BrokerDeliveryAcceptanceService", () => {
+  test("contracted task validates before reservation, persists on the work item and conflicts on changed retries", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "scout-contract-"));
+    try {
+      const ledger = new BrokerRequestReceipts(directory);
+      const runtime = createInMemoryControlRuntime({}, { localNodeId: "node-1" });
+      const durableStore = new TestWriter({ journal: { appendEntries: async entries => entries } });
+      let seq = 0;
+      const createId = (prefix: string) => prefix + "-" + (++seq);
+      const store = new BrokerWorkItemStore({ runtime, durableStore, createId });
+      const h = createHarness({ requestReceipts: ledger, prepareWork: store.prepareDeliveryWorkItemIfNeeded });
+      const runContract = contractedWork().runContract;
+      runContract.writer.ownerId = "cardless-agent";
+      runContract.doneWhen = [{ kind: "check", command: "bun test" }];
+      const ask: ScoutDeliverRequest = { intent: "consult", task: { version: 1 }, target: { kind: "project_path", projectPath: "/project" },
+        requestId: "contract", caller: { actorId: "operator", nodeId: "node-1" }, body: "Check this",
+        runContract: { ...runContract, acceptance: undefined, writer: { branch: "topic", worktree: "topic" } } };
+      await expect(h.service.accept({ ...ask, runContract })).rejects.toThrow("writer.ownerId");
+      await expect(h.service.accept({ ...ask, runContract: { ...ask.runContract!, budgets: { maxTurns: 1, deadlineAt: 1 } } })).rejects.toThrow("deadlineAt");
+      await expect(h.service.accept({ ...ask, execution: { executionMode: "workload", workload: "job" } })).rejects.toThrow("mode");
+      await expect(h.service.accept({ ...ask, runContract, caller: { actorId: "reviewer", nodeId: "node-1" } })).rejects.toThrow("acceptance.by");
+      await expect(h.service.accept({ ...ask, workItem: { title: "Forged", metadata: { runState: {} } } })).rejects.toThrow("runState");
+      await expect(h.service.accept({ ...ask, runContract: { ...runContract, doneWhen: [] } })).rejects.toThrow("doneWhen");
+      expect(await ledger.get("operator", "contract", "deliver")).toBeNull();
+      expect(h.localAgentSyncReasons).toEqual([]);
+      expect(h.recordedDispatches).toEqual([]);
+      expect(h.postedMessages).toEqual([]);
+      expect(h.cardlessProjectSessionCalls).toHaveLength(0);
+      const result = await h.service.accept(ask);
+      expect(h.acceptedInvocations[0]?.task).toContain("bun test");
+      expect(h.acceptedInvocations[0]?.task).toContain("task_checkpoint");
+      expect(result).toMatchObject({ accepted: true, workItem: { runContract, requestedById: "operator", acceptanceState: "pending" } });
+      expect(await h.service.accept(ask)).toMatchObject({ workItem: { runContract } });
+      await expect(h.service.accept({ ...ask, runContract: undefined })).rejects.toThrow("different content");
+      expect(h.acceptedInvocations).toHaveLength(1);
+
+      // Use the actual task-owned record, not a separately seeded standalone card.
+      if (result.kind !== "delivery" || !result.workItem) throw new Error("missing work item");
+      await runtime.upsertCollaboration(result.workItem);
+      const work = new BrokerWorkLifecycleService({
+        registry: new WorkLifecycleRegistry(), runtime, durableStore, createId, operatorActorId: "operator",
+        listEvents: () => [], listWorkItems: () => [], childrenOf: () => [], now: () => 12_000,
+      });
+      const workId = result.workItem.id;
+      const actorId = "cardless-agent";
+      await expect(work.claim({ workId, actorId: "reviewer" })).rejects.toThrow("contracted writer");
+      const { claim } = await work.claim({ workId, actorId });
+      const head = "a".repeat(40);
+      await work.checkpoint({ workId, actorId, leaseGeneration: claim!.leaseGeneration, status: "review",
+        summary: "Checked", headCommit: head, verification: {
+          schema: CHECKPOINT_SCHEMA, createdAt: 11_000, assets: [], source: null, note: null, missing: ["base_unknown"],
+          subject: { vcs: "git", objectFormat: "sha1", head, base: null, remotes: [], branch: "topic", dirty: false },
+          checks: [{ command: "bun test", cwd: ".", exitCode: 0, revision: head, evidence: "observed", durationMs: 10 }],
+        } });
+      await expect(work.move({ workId, actorId, to: "done" })).rejects.toThrow("run_done_refused");
+      await work.update({ workId, actorId: "operator", acceptanceState: "accepted" });
+      await work.move({ workId, actorId: "operator", to: "done" });
+      expect(runtime.collaborationRecord(workId)).toMatchObject({ state: "done", acceptanceState: "accepted" });
+    } finally { await rm(directory, { recursive: true, force: true }); }
+  });
+
   test("unknown sidecar recovers a reused message through historical invocation after restart", async () => {
     const directory = await mkdtemp(join(tmpdir(), "scout-reused-receipt-recovery-"));
     try {

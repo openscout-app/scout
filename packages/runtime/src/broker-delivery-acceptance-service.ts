@@ -1,3 +1,4 @@
+import { checkRunDeadline, contractBrief, deliveryRunContract, ExpiredRunContract } from "./delivery-run-contract.js";
 import { readAgentThreadPin } from "@openscout/protocol";
 import { commitAgentThread, planAgentThreadDelivery, type AgentThreadDeliveryDeps, type PendingAgentThread } from "./broker-agent-threads.js";
 import { createHash } from "node:crypto";
@@ -396,10 +397,19 @@ export class BrokerDeliveryAcceptanceService {
     payload: ScoutDeliverRequest,
     options: { signal?: AbortSignal; receiptReserved?: boolean; admissionReserved?: boolean; executionPayload?: ScoutDeliverRequest } = {},
   ): Promise<ScoutDeliverResponse> {
+    const command = options.executionPayload ?? payload;
+    if (command.runContract !== undefined) {
+      const { requesterId } = callerContextForDelivery(command, this.options);
+      const runContract = deliveryRunContract(command, requesterId, this.options.operatorActorId);
+      payload = { ...payload, runContract };
+      options = { ...options, executionPayload: { ...command, runContract,
+        workItem: command.workItem ?? { title: defaultTaskWorkItemTitle(command.body) } } };
+    }
     let response: ScoutDeliverResponse;
     try {
       response = await this.acceptDelivery(payload, options);
     } catch (error) {
+      if (error instanceof ExpiredRunContract) throw error;
       await this.recordFailedAsk(options.executionPayload ?? payload, error, options.signal)
         .catch((recordError) => this.options.warn?.(`[openscout-runtime] could not record a failed ask: ${String(recordError)}`));
       throw error;
@@ -446,9 +456,8 @@ export class BrokerDeliveryAcceptanceService {
     if (execution.sessionDelivery && (!this.options.requestReceipts || !this.options.submitSessionInput || !this.options.upsertSessionInputActor)) {
       throw new Error("session_input_unsupported: broker requires durable session input receipts");
     }
-    const admission = this.options.commandAdmission ?? this.defaultAdmission;
     if (options.receiptReserved) {
-      const release = options.admissionReserved ? undefined : admission.reserve(execution);
+      const release = options.admissionReserved ? undefined : this.reserveCommand(execution);
       try { return await this.acceptCommand(execution); } finally { release?.(); }
     }
     if (execution.requestId && this.options.requestReceipts) {
@@ -459,14 +468,16 @@ export class BrokerDeliveryAcceptanceService {
       // stops waiting; it cannot interrupt the broker-owned durable command.
       return this.options.requestReceipts.run(requesterId, execution.requestId, "deliver", payload,
         () => this.acceptCommand(execution),
-        async () => this.recoverReceipt(requesterId, execution.requestId!), () => admission.reserve(execution));
+        async () => this.recoverReceipt(requesterId, execution.requestId!), () => this.reserveCommand(execution));
     }
-    const release = admission.reserve(execution);
+    const release = this.reserveCommand(execution);
     try { return await this.acceptCommand(execution, options); } finally { release(); }
   }
 
   /** Router-owned receipts must reserve capacity before writing their unknown ledger entry. */
   reserveCommand(payload: ScoutDeliverRequest): () => void {
+    // Admission runs only on a new command. Expiry must never hide a committed receipt.
+    if (payload.runContract) checkRunDeadline(payload, this.now());
     return (this.options.commandAdmission ?? this.defaultAdmission).reserve(payload);
   }
 
@@ -1319,7 +1330,7 @@ export class BrokerDeliveryAcceptanceService {
             projectPath: projectPath!,
             // Explicitly name this node to prevent the project resolver from
             // falling back to a mesh peer if the local directory disappears.
-            ...(reviewGuard || deferFreshCardlessCompletion || (skillSelector && !projectHost) ? { host: this.options.nodeId } : projectHost ? { host: projectHost } : {}),
+            ...(reviewGuard || deferFreshCardlessCompletion || payload.runContract || (skillSelector && !projectHost) ? { host: this.options.nodeId } : projectHost ? { host: projectHost } : {}),
             ...(payload.target?.kind === "runtime_profile" ? { profile: payload.target.profile } : {}),
             execution,
             projectAgent: payload.projectAgent,
@@ -1406,6 +1417,14 @@ export class BrokerDeliveryAcceptanceService {
           label: resolved.session.label,
           endpoint: resolved.session.endpoint as AgentEndpoint | undefined,
         };
+    if (payload.runContract) {
+      if (payload.runContract.writer.ownerId && payload.runContract.writer.ownerId !== target.actorId) {
+        throw new RetryablePreEffectFailure("runContract writer.ownerId must match the resolved target");
+      }
+      const node = target.endpoint?.nodeId ?? (resolved.kind === "resolved" ? resolved.agent.authorityNodeId : undefined)
+        ?? this.options.homeEndpointForAgent(this.options.runtimeSnapshot(), target.actorId)?.nodeId;
+      if (node && node !== this.options.nodeId) throw new Error("runContract requires a local writer");
+    }
     if (reviewGuard && (!target.endpoint || target.endpoint.nodeId !== this.options.nodeId || isExternalSessionEndpoint(target.endpoint))) {
       throw new Error("A Board review requires a local native session that can read its pinned source file.");
     }
@@ -1525,6 +1544,9 @@ export class BrokerDeliveryAcceptanceService {
       : this.options.deliveryWorkItemResolutionForTell(payload);
     throwIfAborted(options.signal);
     const workRecord = workResolution.record;
+    if (payload.runContract && (workRecord?.kind !== "work_item" || !workRecord.runContract)) {
+      throw new Error("Contracted work could not be created; check for a conflicting work id");
+    }
     const collaborationRecordId = workResolution.collaborationRecordId;
     const snapshot = this.options.runtimeSnapshot();
     // A routing-recoverable mobile message is already durable in this direct
@@ -1696,7 +1718,8 @@ export class BrokerDeliveryAcceptanceService {
       targetAgentId: target.actorId,
       ...((completion || payload.relation) ? { targetNodeId: this.options.nodeId } : skillNodeId ? { targetNodeId: skillNodeId } : {}),
       action: payload.intent === "tell" ? "wake" : "consult",
-      task: selectedSkill ? skillBrief(selectedSkill, payload.body) : payload.body.trim(),
+      task: (selectedSkill ? skillBrief(selectedSkill, payload.body) : payload.body.trim())
+        + (workRecord?.kind === "work_item" && workRecord.runContract ? "\n\n" + contractBrief(workRecord) : ""),
       ...(collaborationRecordId ? { collaborationRecordId } : {}),
       conversationId: conversation.id,
       messageId,

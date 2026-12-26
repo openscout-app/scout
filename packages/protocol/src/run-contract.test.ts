@@ -253,6 +253,8 @@ describe("check probe", () => {
     const res = evaluateCheckProbe(probe, makeCheckpoint([{ command: "bun test", exitCode: 0, revision: null }]));
     expect(res.state).toBe("pending");
     expect(res.reason).toBe("unbound");
+    const dirty = { ...GREEN_CHECKPOINT, subject: { ...GREEN_CHECKPOINT.subject, dirty: true } };
+    expect(evaluateCheckProbe(probe, dirty)).toMatchObject({ state: "pending", reason: "unbound" });
   });
 
   test("a check bound to another revision does not satisfy the stop", () => {
@@ -302,6 +304,13 @@ describe("completion gate", () => {
     if (decision.act !== "done") return;
     expect(decision.reason).toBe("accepted");
     expect(decision.probes.every((probe) => probe.state === "succeeded")).toBe(true);
+  });
+
+  test("a clean check on a different branch cannot satisfy the writer's contract", () => {
+    const checkpoint = { ...GREEN_CHECKPOINT, subject: { ...GREEN_CHECKPOINT.subject, branch: "other" } };
+    expect(listRunDoneRefusals(makeContract(), makeObserved({
+      checkpoint, acceptanceState: "accepted", acceptedById: "operator",
+    }))).toMatchObject([{ code: "probe_not_succeeded", state: "pending" }]);
   });
 
   test("green probes without acceptance is review, never done", () => {

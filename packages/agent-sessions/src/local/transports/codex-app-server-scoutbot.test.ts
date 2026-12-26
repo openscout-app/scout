@@ -19,11 +19,13 @@ test("active turn deltas keep their owner when queued invocation updates session
   const complete = (id: string) => client.handleNotification({ method: "turn/completed", params: { turn: { id, status: "completed" } } });
   await tick();
   client.handleNotification({ method: "account/rateLimits/updated", params: { rateLimits: { planType: "plus" } } });
-  const usage = (turnId: string, inputTokens: number) => client.handleNotification({
-    method: "thread/tokenUsage/updated", params: { turnId, tokenUsage: { last: { inputTokens, reasoningOutputTokens: 2 } } },
+  const usage = (turnId: string, inputTokens: number, cumulative: number) => client.handleNotification({
+    method: "thread/tokenUsage/updated", params: { turnId, tokenUsage: { last: { inputTokens, reasoningOutputTokens: 2 }, total: { inputTokens: cumulative } } },
   });
-  usage("t1", 50);
-  usage("t2", 300);
+  usage("t1", 20, 1020);
+  usage("t2", 300, 1320);
+  usage("t1", 30, 1050);
+  usage("t1", 30, 1050);
   delta("t1", "A"); complete("t1");
   expect(await first).toMatchObject({ output: "A", usage: { inputTokens: 50, reasoningOutputTokens: 2, planType: "plus" } });
   await tick(); delta("t2", "B"); complete("t2");

@@ -12,6 +12,7 @@ import {
   BOARD_FILTERS,
   deriveWorkTopology,
   normalizeWorkTopologyPhase,
+  type WorkCoverage,
   type WorkTopology,
   type WorkTopologyMember,
 } from "@openscout/protocol";
@@ -333,6 +334,7 @@ export interface ScoutMcpAppWorkSnapshot {
   waitingOn: string | null;
   followUrl: string | null;
   topology: WorkTopology;
+  coverage?: WorkCoverage;
   artifacts: ScoutMcpAppWorkArtifact[];
   files: string[];
   beforeAfterPairs: ScoutBeforeAfterPair[];
@@ -1409,7 +1411,7 @@ export function registerScoutMcpApps(
             content: [
               {
                 type: "text" as const,
-                text: `Work ${snapshot.workId ?? snapshot.flightId ?? "unknown"} (${snapshot.topology.kind}, ${snapshot.topology.memberCount} member${snapshot.topology.memberCount === 1 ? "" : "s"}, ${snapshot.artifacts.length} artifacts)`,
+                text: `Work ${snapshot.workId ?? snapshot.flightId ?? "unknown"} (${snapshot.state}, ${snapshot.topology.kind}, ${snapshot.topology.memberCount} member${snapshot.topology.memberCount === 1 ? "" : "s"}, ${snapshot.artifacts.length} artifacts)${snapshot.coverage ? "\n" + snapshot.summary : ""}`,
               },
             ],
             structuredContent: snapshot as unknown as Record<string, unknown>,

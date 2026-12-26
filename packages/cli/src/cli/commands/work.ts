@@ -1,8 +1,13 @@
+import { formatWorkCoverage } from "../../lib/work-coverage.ts";
+import { formatWorkUsage } from "../../lib/work-usage.ts";
+import { readRunContract } from "../run-contract.ts";
+import { requireRunContracts, requireWorkCoverage } from "../../lib/core/broker/contract-capability.ts";
 import { workEvidence, formatWorkEvidence } from "./work-evidence.ts";
 import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 
 import {
+  parseRunContractInput,
   WORK_PLAN_MODES,
   compileWorkLifecycle,
   hashWorkLifecycle,
@@ -14,6 +19,7 @@ import {
   type WorkPlanMode,
   type WorkPlanSpec,
   type WorkRunSummary,
+  type WorkRunUsage,
   type WorkStartResponse,
 } from "@openscout/protocol";
 import {
@@ -40,7 +46,8 @@ export const WORK_COMMAND_HELP = [
   "  scout work start [options] \"<brief>\"",
   "  scout work --spec <plan.json> [--dry-run] [--json]",
   "  scout work list [--swarm] [--mode <mode>] [--state <state>] [--json]",
-  "  scout work status <workId|runId> [--base <ref> [--deployed <ref>]] [--json]",
+  "  scout work status <workId|runId> [--usage | --base <ref> [--deployed <ref>]] [--json]",
+  "    --usage shows local turn receipts by participant, not whole sessions or an invoice.",
   "    With --base, check Scout-Work: <workId> commit trailers in the current repository.",
   "    --deployed identifies the deployed revision you observed. Only Git ancestry is verified.",
   "  scout work wait <workId|runId> [--timeout <sec>] [--json]",
@@ -63,10 +70,13 @@ export const WORK_COMMAND_HELP = [
   "  --no-synthesize                 Disable automatic fan-in synthesis",
   "  --worktrees / --no-worktrees    Isolate each bake-off contender in its own git worktree (default on for bakeoff)",
   "  --items <a,b,c>                 Comma-separated items for --mode pool (also --item <text> repeatable, --items-file <path>)",
+  "  --min-completed <n>             Minimum non-optional results (pool: all; panel/bakeoff: one)",
+  "  --optional <n,n,...>            Optional item or worker numbers, starting at 1",
   "  --concurrency <n>               Max concurrent items in flight for --mode pool",
   "  --project <path>                Project root path (defaults to current directory; alias --repo)",
   "  --title <text>                  Optional concise title",
   "  --prompt-file <path>            Read brief from UTF-8 file (aliases --body-file, --brief <text>)",
+  "  --run-contract <json|file>      Root integration contract (scout.run-contract/v1)",
   "  --spec <file.json>              Load declarative WorkPlanSpec JSON (CLI flags override file fields)",
   "  --rep <route>                   Representative route for --mode sweep",
   "  --pages <r1,r2,...>             Comma-separated routes for --mode sweep",
@@ -151,6 +161,8 @@ export interface ParsedWorkStartCommand {
   synthesize?: string | false;
   items: string[];
   itemsFile?: string;
+  minCompleted?: number;
+  optionalIndices?: number[];
   concurrency?: number;
   worktrees?: boolean;
   projectPath?: string;
@@ -163,6 +175,7 @@ export interface ParsedWorkStartCommand {
   role?: string;
   lead?: string;
   runId?: string;
+  runContract?: string;
   requestId?: string;
   dryRun: boolean;
 }
@@ -181,11 +194,12 @@ export interface ParsedWorkRunsListCommand {
   action: "work_list";
   swarmOnly: boolean;
   mode?: WorkPlanMode;
-  state?: WorkRunState;
+  state?: WorkRunState | "partial" | "failed";
 }
 
 export interface ParsedWorkRunStatusCommand {
   action: "work_status";
+  usage?: boolean;
   base?: string;
   deployed?: string;
   id: string;
@@ -485,6 +499,8 @@ function parseWorkStartArgs(args: string[]): ParsedWorkStartCommand {
   let synthesize: string | false | undefined;
   const items: string[] = [];
   let itemsFile: string | undefined;
+  let minCompleted: number | undefined;
+  const optionalIndices: number[] = [];
   let concurrency: number | undefined;
   let worktrees: boolean | undefined;
   let projectPath: string | undefined;
@@ -497,6 +513,7 @@ function parseWorkStartArgs(args: string[]): ParsedWorkStartCommand {
   let role: string | undefined;
   let lead: string | undefined;
   let runId: string | undefined;
+  let runContract: string | undefined;
   let requestId: string | undefined;
   let dryRun = false;
   const positional: string[] = [];
@@ -528,6 +545,19 @@ function parseWorkStartArgs(args: string[]): ParsedWorkStartCommand {
     } else if (arg === "--items-file" || arg.startsWith("--items-file=")) {
       const read = readFlagValue(args, i, "--items-file");
       itemsFile = read.value.trim();
+      i = read.nextIndex;
+    } else if (arg === "--optional" || arg.startsWith("--optional=")) {
+      const read = readFlagValue(args, i, "--optional");
+      for (const value of read.value.split(",")) {
+        const n = Number(value);
+        if (!Number.isSafeInteger(n) || n < 1) throw new ScoutCliError("--optional expects member numbers starting at 1.");
+        optionalIndices.push(n - 1);
+      }
+      i = read.nextIndex;
+    } else if (arg === "--min-completed" || arg.startsWith("--min-completed=")) {
+      const read = readFlagValue(args, i, "--min-completed");
+      minCompleted = Number(read.value);
+      if (!Number.isSafeInteger(minCompleted) || minCompleted < 1) throw new ScoutCliError("--min-completed must be a positive integer.");
       i = read.nextIndex;
     } else if (arg === "--concurrency" || arg.startsWith("--concurrency=")) {
       const read = readFlagValue(args, i, "--concurrency");
@@ -622,6 +652,10 @@ function parseWorkStartArgs(args: string[]): ParsedWorkStartCommand {
       const read = readFlagValue(args, i, "--run-id");
       runId = read.value.trim();
       i = read.nextIndex;
+    } else if (arg === "--run-contract" || arg.startsWith("--run-contract=")) {
+      const read = readFlagValue(args, i, "--run-contract");
+      runContract = read.value;
+      i = read.nextIndex;
     } else if (arg === "--request-id" || arg.startsWith("--request-id=")) {
       const read = readFlagValue(args, i, "--request-id");
       requestId = read.value.trim();
@@ -655,6 +689,8 @@ function parseWorkStartArgs(args: string[]): ParsedWorkStartCommand {
     synthesize,
     items,
     itemsFile,
+    ...(optionalIndices.length ? { optionalIndices } : {}),
+    minCompleted,
     concurrency,
     worktrees,
     projectPath,
@@ -668,6 +704,7 @@ function parseWorkStartArgs(args: string[]): ParsedWorkStartCommand {
     lead,
     runId,
     requestId,
+    runContract,
     dryRun,
   };
 }
@@ -696,7 +733,7 @@ export function parseWorkCommandArgs(args: string[]): ParsedWorkCommand | null {
   if (group === "list" || group === "ls") {
     let swarmOnly = false;
     let mode: WorkPlanMode | undefined;
-    let state: WorkRunState | undefined;
+    let state: ParsedWorkRunsListCommand["state"];
     const listArgs = args.slice(1);
     for (let i = 0; i < listArgs.length; i += 1) {
       const arg = listArgs[i]!;
@@ -713,9 +750,9 @@ export function parseWorkCommandArgs(args: string[]): ParsedWorkCommand | null {
         i = read.nextIndex;
       } else if (arg === "--state" || arg.startsWith("--state=")) {
         const read = readFlagValue(listArgs, i, "--state");
-        const candidate = read.value.trim() as WorkRunState;
-        if (!VALID_RUN_STATES.has(candidate)) {
-          throw new ScoutCliError(`Invalid --state "${candidate}". Expected active, paused, completed, or cancelled.`);
+        const candidate = read.value.trim() as NonNullable<ParsedWorkRunsListCommand["state"]>;
+        if (candidate !== "partial" && candidate !== "failed" && !VALID_RUN_STATES.has(candidate)) {
+          throw new ScoutCliError(`Invalid --state "${candidate}". Expected active, paused, completed, partial, failed, or cancelled.`);
         }
         state = candidate;
         i = read.nextIndex;
@@ -727,9 +764,10 @@ export function parseWorkCommandArgs(args: string[]): ParsedWorkCommand | null {
   }
   if (group === "status" || group === "show" || group === "get") {
     const positional: string[] = [];
-    const refs: { base?: string; deployed?: string } = {};
+    const refs: { base?: string; deployed?: string; usage?: boolean } = {};
     for (let i = 1; i < args.length; i++) {
       const arg = args[i]!;
+      if (arg === "--usage") { refs.usage = true; continue; }
       if (arg === "--base" || arg === "--deployed") {
         const key = arg === "--base" ? "base" : "deployed";
         const ref = args[++i];
@@ -746,6 +784,7 @@ export function parseWorkCommandArgs(args: string[]): ParsedWorkCommand | null {
     if (positional.length !== 1 || !positional[0]?.trim()) {
       throw new ScoutCliError(`scout work ${group} requires one <workId|runId>.\n\n${WORK_COMMAND_HELP}`);
     }
+    if (refs.usage && refs.base) throw new ScoutCliError("--usage cannot be combined with --base");
     if (refs.deployed && !refs.base) throw new ScoutCliError("--deployed requires --base");
     return { action: "work_status", id: positional[0].trim(), ...refs };
   }
@@ -979,9 +1018,10 @@ function formatWorkStartReceipt(result: WorkStartResponse): string {
     : `${result.mode} · ${result.workers.length} ${unit}${poolSuffix}${wtSuffix}`;
   const kindLabel = result.topology.isSwarm ? "swarm" : result.topology.kind;
   const lines: string[] = [
-    `${result.dryRun ? "dry-run   " : "work      "}${result.workId}  (${kindLabel} · ${modeLabel})`,
+    `${result.dryRun ? "dry-run   " : "work      "}${result.workId}  (${kindLabel} · ${modeLabel} · ${result.state})`,
     `follow    ${result.followUrl}`,
     `project   ${result.projectPath}`,
+    ...(result.coverage ? [formatWorkCoverage(result)] : []),
   ];
   if (result.workers.length > 0) {
     lines.push("", unit);
@@ -1012,7 +1052,7 @@ function formatWorkRunsTable(runs: WorkRunSummary[]): string {
   if (runs.length === 0) return "No work runs recorded on this host.";
   const lines = ["WORK ID\tMODE\tSTATE\tMEMBERS\tTITLE"];
   for (const run of runs) {
-    const memberSummary = `${run.topology.completedCount}/${run.topology.memberCount}`;
+    const memberSummary = run.coverage ? `${run.coverage.completed}/${run.coverage.total} (min ${run.coverage.minCompleted})` : `${run.topology.completedCount}/${run.topology.memberCount}`;
     lines.push(`${run.workId}\t${run.mode}\t${run.state}\t${memberSummary}\t${run.title}`);
   }
   return lines.join("\n");
@@ -1025,6 +1065,8 @@ function formatWorkRunDetail(run: WorkRunSummary): string {
     `follow    ${run.followUrl}`,
     `project   ${run.projectPath}`,
     `title     ${run.title}`,
+    ...(run.coverage ? [formatWorkCoverage(run)] : []),
+    ...(run.pausedReason ? [`held      ${run.pausedReason}`] : []),
   ];
   if (run.workers.length > 0) {
     const unit =
@@ -1076,7 +1118,7 @@ export async function waitForWorkRun(
       lastKey = key;
       options.onUpdate?.(run);
     }
-    if (run.state === "completed" || run.state === "failed" || run.state === "cancelled") {
+    if (run.state === "completed" || run.state === "partial" || run.state === "failed" || run.state === "cancelled") {
       return { run, timedOut: false };
     }
     if (Date.now() >= deadline) {
@@ -1167,6 +1209,8 @@ export async function runWorkCommand(context: ScoutCommandContext, args: string[
       ...(parsed.workers.length > 0 ? { workers: parsed.workers } : {}),
       ...(parsed.synthesize !== undefined ? { synthesize: parsed.synthesize } : {}),
       ...(mergedItems.length > 0 ? { items: mergedItems } : {}),
+      ...(parsed.optionalIndices ? { optionalIndices: parsed.optionalIndices } : {}),
+      ...(parsed.minCompleted !== undefined ? { minCompleted: parsed.minCompleted } : {}),
       ...(parsed.concurrency !== undefined ? { concurrency: parsed.concurrency } : {}),
       ...(parsed.worktrees !== undefined ? { worktrees: parsed.worktrees } : {}),
       ...(parsed.lifecycle ? { lifecycle: parsed.lifecycle } : {}),
@@ -1183,6 +1227,14 @@ export async function runWorkCommand(context: ScoutCommandContext, args: string[
       requesterId: await resolveCommandSenderId(baseSpec.requesterId, context.cwd, context.env),
     };
 
+    const contract = parsed.runContract !== undefined ? readRunContract(context.cwd, parsed.runContract) : baseSpec.runContract;
+    if (contract !== undefined) {
+      spec.runContract = parseRunContractInput(contract, { ask: false });
+      await requireRunContracts(brokerUrl, socketPath);
+    }
+    if (spec.minCompleted !== undefined || spec.optionalIndices !== undefined) {
+      await requireWorkCoverage(brokerUrl, socketPath);
+    }
     const result = await requestScoutBrokerJson<WorkStartResponse>(brokerUrl, "/v1/work/start", {
       method: "POST",
       body: spec,
@@ -1206,6 +1258,14 @@ export async function runWorkCommand(context: ScoutCommandContext, args: string[
       ? result.runs.filter((run) => run.topology.isSwarm)
       : result.runs;
     context.output.writeValue({ runs }, () => formatWorkRunsTable(runs));
+    return;
+  }
+
+  if (parsed.action === "work_status" && parsed.usage) {
+    const usage = await requestScoutBrokerJson<WorkRunUsage>(brokerUrl,
+      `/v1/work/runs/${encodeURIComponent(parsed.id)}?usage=1`, { socketPath, signal: AbortSignal.timeout(5_000) });
+    if (!Array.isArray(usage.participants)) throw new ScoutCliError("This runtime does not support work usage.");
+    context.output.writeValue(usage, () => formatWorkUsage(usage));
     return;
   }
 
@@ -1244,7 +1304,7 @@ export async function runWorkCommand(context: ScoutCommandContext, args: string[
       timeoutSeconds: parsed.timeoutSeconds,
       socketPath,
       onUpdate: (snap) => {
-        context.stderr(`[work ${snap.workId}] ${snap.state} (${snap.topology.completedCount}/${snap.topology.memberCount} done)`);
+        context.stderr(`[work ${snap.workId}] ${snap.state} (${snap.coverage?.completed ?? snap.topology.completedCount}/${snap.coverage?.total ?? snap.topology.memberCount} done)`);
       },
     });
     context.output.writeValue({ ...run, timedOut }, () => {
@@ -1271,6 +1331,7 @@ export async function runWorkCommand(context: ScoutCommandContext, args: string[
       const flightsNote = result.cancelledFlightIds.length > 0
         ? ` (${result.cancelledFlightIds.length} active flight${result.cancelledFlightIds.length === 1 ? "" : "s"} cancelled)`
         : "";
+      if (result.alreadyTerminal) return `${result.workId} already ${result.state}.`;
       return `Cancelled ${result.workId}${flightsNote}.`;
     });
     return;

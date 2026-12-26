@@ -1,3 +1,4 @@
+import { CHECKPOINT_SCHEMA } from "@openscout/protocol";
 import { expect, test } from "bun:test";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -140,6 +141,11 @@ test("board_plan posts a single graph and task_checkpoint publishes the caller's
     workId: "work-1", requestId: "review-1", leaseGeneration: 3, status: "review", summary: checkpoint.summary,
     expectedHeadCommit: null, headCommit: checkpoint.headCommit, branch: "topic", contextPaths: checkpoint.contextPaths,
     artifacts: checkpoint.artifacts, reopenFeedbackTargets: true,
+    verification: {
+      schema: CHECKPOINT_SCHEMA, createdAt: 100, assets: [], source: null, note: null, missing: ["base_unknown"],
+      subject: { vcs: "git", objectFormat: "sha1", head: checkpoint.headCommit, base: null, remotes: [], branch: "topic", dirty: false },
+      checks: [{ command: "bun test", cwd: ".", exitCode: 0, revision: checkpoint.headCommit, evidence: "observed", durationMs: 10 }],
+    },
   };
   const receipt = { workId: "work-1", state: "review", checkpoint, claimReleased: true, newlyReadyWorkIds: [], reopenedFeedbackWorkIds: [] };
   const sent: unknown[] = [];
@@ -150,6 +156,7 @@ test("board_plan posts a single graph and task_checkpoint publishes the caller's
     const result = await client.callTool({ name: "board_plan", arguments: plan });
     expect(result.structuredContent).toMatchObject(planned);
     expect((result.content as Array<{ text: string }>)[0]!.text).toContain("build (work-1)");
+    expect((await client.callTool({ name: "task_checkpoint", arguments: { ...publish, verification: {} } })).isError).toBe(true);
     const published = await client.callTool({ name: "task_checkpoint", arguments: publish });
     expect(published.isError).not.toBe(true);
     expect(published.structuredContent).toMatchObject(receipt);

@@ -1,3 +1,4 @@
+import { testRunContract } from "../../test-run-contract.ts";
 import { describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -467,6 +468,7 @@ describe("scout work --swarm / start / list / status / wait / cancel CLI", () =>
       const body = typeof init?.body === "string" ? JSON.parse(init.body) : undefined;
       calls.push({ url, method, body });
 
+      if (url.endsWith("/v1/node")) return Response.json({ id: "node", capabilities: ["scout.run-contract/v1", "scout.work-coverage/v1"] });
       if (url.endsWith("/v1/work/start") && method === "POST") {
         return new Response(
           JSON.stringify({
@@ -500,6 +502,12 @@ describe("scout work --swarm / start / list / status / wait / cancel CLI", () =>
         );
       }
 
+      if (url.endsWith("/v1/work/runs/work-run-abc123?usage=1") && method === "GET") {
+        return Response.json({ workId: "work-run-abc123", participants: [
+          { role: "lead", label: "lead", attempt: "current", coverage: "unknown" },
+        ], totals: { eventCount: 0 } });
+      }
+
       if (url.includes("/v1/work/runs/work-run-abc123") && method === "GET") {
         waitPolls += 1;
         return new Response(
@@ -510,7 +518,8 @@ describe("scout work --swarm / start / list / status / wait / cancel CLI", () =>
             title: "From spec file",
             brief: "From spec file",
             projectPath: dir,
-            state: waitPolls >= 2 ? "completed" : "active",
+            state: waitPolls >= 2 ? "partial" : "active",
+            coverage: { completed: waitPolls >= 2 ? 1 : 0, total: 2, minCompleted: 2, optionalIndices: [], waivers: [], gaps: waitPolls >= 2 ? [1] : [], met: false },
             followUrl: "http://127.0.0.1:43120/work/work-run-abc123",
             topology: {
               kind: "swarm",
@@ -525,8 +534,9 @@ describe("scout work --swarm / start / list / status / wait / cancel CLI", () =>
             },
             workers: [
               { index: 0, label: "codex", raw: "codex", stageRole: "worker", stageIndex: 0, resolutionSource: "runtime", projectPath: dir, flightId: "flt-1", state: waitPolls >= 2 ? "completed" : "running" },
+              { index: 1, label: "claude", state: waitPolls >= 2 ? "failed" : "running" },
             ],
-            synthesizer: { index: 1, label: "opus", raw: "opus", stageRole: "synthesizer", stageIndex: 1, resolutionSource: "profile", projectPath: dir, state: waitPolls >= 2 ? "completed" : "planned", output: waitPolls >= 2 ? "Final synthesis." : null },
+            synthesizer: { index: 2, label: "opus", raw: "opus", stageRole: "synthesizer", stageIndex: 1, resolutionSource: "profile", projectPath: dir, state: waitPolls >= 2 ? "completed" : "planned", output: waitPolls >= 2 ? "Final synthesis." : null },
             createdAt: 1000,
             updatedAt: 2000,
           }),
@@ -554,16 +564,31 @@ describe("scout work --swarm / start / list / status / wait / cancel CLI", () =>
     try {
       const startRun = captureContext(dir, supportDir, "plain");
       startRun.context.env.OPENSCOUT_BROKER_URL = "http://127.0.0.1:43199";
-      await runWorkCommand(startRun.context, ["--spec", specPath, "--synthesize", "opus"]);
+      await runWorkCommand(startRun.context, ["--spec", specPath, "--synthesize", "opus", "--min-completed", "2"]);
       const out = startRun.stdout.join("");
       expect(out).toContain("work-run-abc123");
       expect(out).toContain("http://127.0.0.1:43120/work/work-run-abc123");
-      expect(calls[0]?.body).toMatchObject({ brief: "From spec file", synthesize: "opus" });
+      expect(calls.find(call => call.method === "POST")?.body).toMatchObject({ brief: "From spec file", synthesize: "opus", minCompleted: 2 });
+
+      const usage = captureContext(dir, supportDir, "plain");
+      usage.context.env.OPENSCOUT_BROKER_URL = "http://127.0.0.1:43199";
+      await runWorkCommand(usage.context, ["status", "work-run-abc123", "--usage"]);
+      expect(usage.stdout.join("")).toContain("Observed total: unknown");
+
+      const runContract = testRunContract();
+      await expect(runWorkCommand(startRun.context, ["--spec", specPath, "--run-contract", "{}"])).rejects.toThrow("runContract");
+      expect(calls.filter(call => call.method === "POST")).toHaveLength(1);
+      writeFileSync(specPath, JSON.stringify({ brief: "Contracted panel", runContract }));
+      await runWorkCommand(startRun.context, ["--spec", specPath]);
+      expect(calls.at(-1)?.body).toMatchObject({ brief: "Contracted panel", runContract });
 
       const waitRun = captureContext(dir, supportDir, "plain");
       waitRun.context.env.OPENSCOUT_BROKER_URL = "http://127.0.0.1:43199";
       await runWorkCommand(waitRun.context, ["wait", "work-run-abc123", "--timeout", "10"]);
       expect(waitRun.stdout.join("")).toContain("Final synthesis.");
+      expect(waitRun.stdout.join("")).toContain("partial");
+      expect(waitRun.stdout.join("")).toContain("gaps      #2 claude");
+      expect(waitPolls).toBe(2);
 
       const cancelRun = captureContext(dir, supportDir, "plain");
       cancelRun.context.env.OPENSCOUT_BROKER_URL = "http://127.0.0.1:43199";
@@ -605,6 +630,7 @@ describe("scout work --swarm / start / list / status / wait / cancel CLI", () =>
         "c.ts",
         "--concurrency",
         "2",
+        "--optional", "2,3",
         "Add unit tests",
       ]),
     ).toMatchObject({
@@ -612,6 +638,7 @@ describe("scout work --swarm / start / list / status / wait / cancel CLI", () =>
       mode: "pool",
       items: ["a.ts", "b.ts", "c.ts"],
       concurrency: 2,
+      optionalIndices: [1, 2],
       brief: "Add unit tests",
     });
 

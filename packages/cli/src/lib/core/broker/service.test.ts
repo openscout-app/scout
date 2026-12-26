@@ -1,3 +1,4 @@
+import { testRunContract } from "../../../test-run-contract.ts";
 import { afterAll, afterEach, describe, expect, test } from "bun:test";
 import { isIdempotentMessageRetry } from "../../../../../runtime/src/broker-message-idempotency.ts";
 import type { MessageRecord } from "@openscout/protocol";
@@ -4966,6 +4967,34 @@ describe("scoutAskHandler preflight diagnostics", () => {
   });
 });
 
+
+test("CLI contracted ask validates before fetch, fences old brokers and forwards the normalized command", async () => {
+  const cwd = useIsolatedOpenScoutHome();
+  const context = createScoutCommandContext({ cwd, env: {}, stdout: () => {}, stderr: () => {} });
+  const runContract = testRunContract();
+  const requests: string[] = [];
+  let capable = false;
+  let body: unknown;
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const request = new Request(input, init);
+    const path = new URL(request.url).pathname;
+    requests.push(path);
+    if (path === "/v1/node") return jsonResponse({ id: "node-1", capabilities: ["ask-reply/1", ...(capable ? [runContract.schema] : [])] });
+    body = await request.json();
+    return jsonResponse({ kind: "delivery", accepted: true, conversation: { id: "dm.test" }, message: { id: "msg-1" },
+      workItem: { id: "work-1", kind: "work_item", title: "Check", state: "working", runContract, acceptanceState: "pending" },
+      flight: { id: "flt-1", invocationId: "inv-1", targetAgentId: "agent-1", state: "queued" } });
+  }) as typeof fetch;
+  const ask = (value: unknown) => runAskCommand(context, ["--as", "operator", "--to", "id:agent-1", "--request-id", "check",
+    "--run-contract", JSON.stringify(value), "Check"]);
+  await expect(ask({ ...runContract, doneWhen: [] })).rejects.toThrow("doneWhen");
+  expect(requests).toEqual([]);
+  await expect(ask(runContract)).rejects.toThrow("scout.run-contract/v1");
+  expect(requests).toEqual(["/v1/node"]);
+  capable = true;
+  await ask(runContract);
+  expect(body).toMatchObject({ intent: "task_ask", requestId: "check", runContract });
+});
 
 describe("explicit completion client fences", () => {
   const completion = { mode: "explicit" as const };

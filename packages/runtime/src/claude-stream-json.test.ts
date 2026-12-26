@@ -42,7 +42,7 @@ const rl = readline.createInterface({
 });
 let turnIndex = 0;
 
-console.log(JSON.stringify({ type: "system", subtype: "init", session_id: "claude-test-session" }));
+console.log(JSON.stringify({ type: "system", subtype: "init", session_id: "claude-test-session", apiKeySource: "none" }));
 
 for await (const line of rl) {
   const trimmed = line.trim();
@@ -59,7 +59,7 @@ for await (const line of rl) {
     type: "assistant",
     message: { content: [{ type: "text", text: \`draft \${currentTurn}: \${text}\` }] },
   }));
-  console.log(JSON.stringify({ type: "result", result: \`reply \${currentTurn}: \${text}\` }));
+  console.log(JSON.stringify({ type: "result", usage: { input_tokens: currentTurn }, total_cost_usd: 0.05, result: \`reply \${currentTurn}: \${text}\` }));
 }
 `);
   chmodSync(executablePath, 0o755);
@@ -214,8 +214,10 @@ describe("invokeClaudeStreamJsonAgent", () => {
     });
 
     await expect(Promise.all([first, second])).resolves.toEqual([
-      { output: "reply 1: pinned: first prompt", sessionId: "claude-test-session" },
-      { output: "reply 2: second prompt", sessionId: "claude-test-session" },
+      { output: "reply 1: pinned: first prompt", sessionId: "claude-test-session",
+        usage: { input_tokens: 1, estimatedUsd: 0.05, apiKeySource: "none" } },
+      { output: "reply 2: second prompt", sessionId: "claude-test-session",
+        usage: { input_tokens: 2, estimatedUsd: 0.05, apiKeySource: "none" } },
     ]);
 
     await shutdownClaudeStreamJsonAgent(options);

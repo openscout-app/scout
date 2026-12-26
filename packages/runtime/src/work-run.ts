@@ -8,7 +8,7 @@ import {
 /** Only the checkpoint, acceptance and tracker writers populate this ledger. */
 export type RunState = Partial<Pick<RunObservedState,
   "acceptedById" | "probeResults" | "turns" | "zeroDeltaTurns" | "retriesByDigest" | "writerLost" | "quotaNoRung"
->> & { handoff?: ScoutHandoff; handoffSeq?: number; operatorPostTimestamps?: number[];
+>> & { acceptedHead?: string; handoff?: ScoutHandoff; handoffSeq?: number; operatorPostTimestamps?: number[];
   /** The observation that last started a turn, per probe. */
   turnByProbe?: Record<string, { id: string; at: number }>;
   /** The last ending the requester was told about. */
@@ -47,13 +47,30 @@ export function enforceRunTransition(
   const contract = next.runContract;
   if (!contract) return next;
   const accepting = next.acceptanceState === "accepted" && before?.acceptanceState !== "accepted";
+  if ((accepting || next.state === "done") && before?.metadata?.planIntegrationReady === false) {
+    throw Object.assign(new Error("Plan integration is not ready for acceptance"), { status: 409, code: "plan_not_ready" });
+  }
   if (accepting) {
-    next = { ...next, metadata: { ...next.metadata, runState: { ...runStateOf(next), acceptedById: actorId } } };
+    const state = runStateOf(next);
+    next = { ...next, metadata: { ...next.metadata, runState: {
+      ...state, acceptedById: actorId, acceptedHead: state.handoff?.checkpoint.subject.head,
+    } } };
+  } else if (before?.acceptanceState === "accepted" && next.acceptanceState === "accepted") {
+    const state = runStateOf(next);
+    const prior = runStateOf(before);
+    // Legacy approvals predate acceptedHead. Compare against the previous
+    // checkpoint even then. Replaying the same green result is harmless.
+    const acceptedHead = prior.acceptedHead ?? prior.handoff?.checkpoint.subject.head;
+    if (acceptedHead !== state.handoff?.checkpoint.subject.head ||
+      workRunStop(next, now).probes.some(p => p.state !== "succeeded")) {
+      const { acceptedHead: _head, acceptedById: _actor, ...pending } = state;
+      next = { ...next, acceptanceState: "pending", metadata: { ...next.metadata, runState: pending } };
+    }
   }
   if (next.state === "done" || accepting) {
     const verdict = workRunStop(next, now);
     // evaluateRunStop returns listRunDoneRefusals in contract order.
-    if (verdict.act !== "done" && (next.state === "done" || actorId !== contract.acceptance.by)) {
+    if (verdict.act !== "done") {
       throw new RunDoneRefused(next.id, verdict.doneRefusals);
     }
   }
@@ -61,7 +78,7 @@ export function enforceRunTransition(
 }
 
 /** Raw upserts have no acceptance event. Never let a replacement invent evidence or strip the contract. */
-export function reconcileRunWrite(existing: CollaborationRecord | undefined, incoming: CollaborationRecord): CollaborationRecord {
+export function reconcileRunWrite(existing: CollaborationRecord | undefined, incoming: CollaborationRecord, planRoot = false): CollaborationRecord {
   const prior = existing?.kind === "work_item" && existing.runContract ? existing : undefined;
   if (incoming.kind !== "work_item") {
     if (prior) throw new Error("Cannot replace an active run contract");
@@ -74,6 +91,10 @@ export function reconcileRunWrite(existing: CollaborationRecord | undefined, inc
     throw new Error("Cannot replace an active run contract");
   }
   const metadata = { ...incoming.metadata };
+  if (!planRoot) {
+    if (prior?.metadata?.planIntegrationReady !== undefined) metadata.planIntegrationReady = prior.metadata.planIntegrationReady;
+    else delete metadata.planIntegrationReady;
+  }
   if (prior?.metadata?.runState !== undefined) metadata.runState = prior.metadata.runState;
   else delete metadata.runState;
   return enforceRunTransition(prior, { ...incoming, runContract: checked.contract, metadata }, Date.now());
