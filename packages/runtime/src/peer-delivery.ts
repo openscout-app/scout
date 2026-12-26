@@ -382,6 +382,7 @@ function startStatusMirror(args: {
 /* ── Public API ── */
 
 export interface PeerDeliveryWorker {
+  readonly pendingCount: number;
   /**
    * Record a `peer_broker` delivery for an invocation that needs to cross
    * a node boundary, then trigger an immediate forward attempt. Returns the
@@ -906,5 +907,5 @@ export function createPeerDeliveryWorker(
     onlinePeerHints.clear();
   }
 
-  return { enqueue, tick, notifyPeerOnline, start, stop };
+  return { enqueue, tick, notifyPeerOnline, start, stop, get pendingCount() { return inFlight.size + pendingEnqueues.size; } };
 }

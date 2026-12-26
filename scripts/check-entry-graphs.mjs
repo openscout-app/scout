@@ -39,7 +39,7 @@ export const ENTRY_BUDGETS = [
   { entry: `${RUNTIME}/facades/mesh.ts`, maxFiles: 229, forbid: [RUNTIME_ROOT, DAEMON, ROUTER, STORE, LOCAL_AGENTS] },
   { entry: `${RUNTIME}/facades/routing.ts`, maxFiles: 200, forbid: [RUNTIME_ROOT, DAEMON, ROUTER, STORE, LOCAL_AGENTS] },
   { entry: `${RUNTIME}/facades/setup.ts`, maxFiles: 324, forbid: [RUNTIME_ROOT, DAEMON, ROUTER, STORE, LOCAL_AGENTS] },
-  { entry: `${RUNTIME}/facades/storage.ts`, maxFiles: 304, forbid: [RUNTIME_ROOT, DAEMON, ROUTER, STORE, LOCAL_AGENTS] },
+  { entry: `${RUNTIME}/facades/storage.ts`, maxFiles: 306, forbid: [RUNTIME_ROOT, DAEMON, ROUTER, STORE, LOCAL_AGENTS] },
 ];
 
 /** `export * from` statements in the runtime root. The count may only go down. */

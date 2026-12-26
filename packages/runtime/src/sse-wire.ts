@@ -57,11 +57,17 @@ export const MAX_SSE_FRAME_BYTES = 64 * 1024 * 1024;
 const closedStreamClients = new WeakSet<RuntimeHttpResponseLike>();
 export type SseWriteLimits = { maxFrameBytes?: number; drainTimeoutMs?: number };
 
-function drainAcceptedFrame(response: RuntimeHttpResponseLike, timeoutMs: number): void {
+let drainingBytes = 0;
+export function sseDrainingBytes(): number { return drainingBytes; }
+
+function drainAcceptedFrame(response: RuntimeHttpResponseLike, timeoutMs: number, bytes: number): void {
+  drainingBytes += bytes;
   // write(false) accepted this frame into Node's bounded socket buffer. Stop
   // all later fan-out but let that one complete frame reach a healthy reader.
   closedStreamClients.add(response);
   const clear = () => {
+    drainingBytes -= bytes;
+    bytes = 0;
     clearTimeout(timer);
     response.off?.("finish", clear);
     response.off?.("close", clear);
@@ -93,7 +99,7 @@ export function writeSsePayload(response: RuntimeHttpResponseLike, payload: stri
     const bytes = typeof payload === "string" ? Buffer.byteLength(payload) : payload.byteLength;
     if (bytes <= Math.min(limits.maxFrameBytes ?? MAX_SSE_FRAME_BYTES, MAX_SSE_FRAME_BYTES)) {
       if (response.write(payload) !== false) return true;
-      drainAcceptedFrame(response, Math.min(limits.drainTimeoutMs ?? 30_000, 30_000));
+      drainAcceptedFrame(response, Math.min(limits.drainTimeoutMs ?? 30_000, 30_000), bytes);
       return false;
     }
   } catch { /* Disconnect a failed consumer without interrupting canonical delivery. */ }

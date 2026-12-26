@@ -4,7 +4,7 @@ export type TailRecentFilter = { sources?: string[]; kinds?: string[]; sessionId
 
 const ANTIGRAVITY_BRAIN_ID = /^[0-9a-f-]{8,}$/iu;
 
-function normalizeSessionRefForMatch(value: string | null | undefined): string | null {
+export function normalizeSessionRefForMatch(value: string | null | undefined): string | null {
   const trimmed = value?.trim();
   if (!trimmed) return null;
   const routeMatch = /^session:[^:]+:(.+)$/iu.exec(trimmed);

@@ -9,7 +9,9 @@ import { brokerPrincipalAccess } from "./broker-principal-access.js";
 import { createLoopbackAuthority } from "./loopback-proof.js";
 import { eventsKeyFile, publishLoopbackKey } from "./loopback-key-file.js";
 import { OperatorHubStore } from "./operator-hub.js";
-import { closeOwnedStdioProcessGroups } from "@openscout/agent-sessions/local";
+import { BrokerResidency } from "./broker-residency.js";
+import { sseDrainingBytes } from "./sse-wire.js";
+import { ownedStdioProcessGroupCount, closeOwnedStdioProcessGroups } from "@openscout/agent-sessions/local";
 import { darwinSleepClocks, LiveTurnWindow, createTurnCredentialIssuer, installTurnCredentialIssuer, verifyTurnCredential } from "./turn-credentials.js";
 import { brokerAttributionRequiresOperator, brokerPersonActorIds, withMeshPeerKeyIds } from "./broker-attribution.js";
 import { BrokerWorkRetryService } from "./broker-work-retry.js";
@@ -335,7 +337,7 @@ import { normalizeCodexAppServerLaunchArgs } from "./codex-app-server.js";
 import { describeDependencyLinkReport, describeRuntimeFault, inspectDependencyLinks, lastDependencyLinkReport, recordDependencyLinkReport, runtimeCheckoutRoot } from "./dependency-links.js";
 import { tailMemoryStats } from "./tail/service.js";
 import { macHostLaunchAdmission, readMacHostPressure } from "./host-launch-admission.js";
-import { installMemorySnapshot } from "./memory-snapshot.js";
+import { installMemorySnapshot, MemoryTrim } from "./memory-snapshot.js";
 import { ThreadEventPlane } from "./thread-events.js";
 import { invokeA2AHttpEndpoint } from "./a2a-http-endpoint.js";
 import { BrokerWorkLifecycleService, WorkLifecycleRegistry, placeRuntimeChange, workLifecycleDirectory } from "./broker-work-lifecycles.js";
@@ -667,7 +669,17 @@ const healthResponder = new BrokerHealthResponder({
   log: (message) => console.warn(`[openscout-runtime] ${message}`),
 });
 // scoutd watches the runtime's memory; when it asks, the runtime says what it holds.
-installMemorySnapshot({ role: "scout-broker", probes: { tail: () => tailMemoryStats() } });
+installMemorySnapshot({ role: "scout-broker", probes: {
+  tail: () => tailMemoryStats(),
+  registry: () => knownInvocations.stats(),
+  ownership: () => ({
+    stdioGroups: ownedStdioProcessGroupCount(), sseClients: controlStreams.clientCount,
+    sseQueuedBytes: controlStreams.queuedBytes + sseDrainingBytes(), pendingWrites: durableStore.pendingWrites,
+    pendingDispatches: invocationDispatchService.pendingCount, activeTasks: activeInvocationTasks.size,
+    pendingPeerDeliveries: peerDelivery.pendingCount, pendingTerminalReports: terminalReportDeliveryService.pendingCount,
+  }),
+  lastTrim: () => memoryTrim.last ?? null,
+} });
 let nodeId = process.env.OPENSCOUT_NODE_ID?.trim() ?? "";
 // Declared early: role passes open it from the event path during startup.
 let rolesControlPlaneDb: import("bun:sqlite").Database | null = null;
@@ -897,20 +909,21 @@ const durableStore = new SpineBrokerStore({
 });
 const journal = durableStore;
 const projection = durableStore;
-const initialSnapshot = durableStore.hydrateWorkingSnapshot();
-// Schedule the first durable count now so early `/health` probes find one.
-durableStore.peekDurableCounts();
-assertNoReservedStoredAgentNames(initialSnapshot.agents, { localNodeId: nodeId });
+const runtime = (() => {
+  const initialSnapshot = durableStore.hydrateWorkingSnapshot();
+  // Schedule the first durable count now so early `/health` probes find one.
+  durableStore.peekDurableCounts();
+  assertNoReservedStoredAgentNames(initialSnapshot.agents, { localNodeId: nodeId });
 
-const runtime = createInMemoryControlRuntime(initialSnapshot, {
-  localNodeId: nodeId,
-});
+  return createInMemoryControlRuntime(initialSnapshot, { localNodeId: nodeId });
+})();
+const knownInvocations = new BrokerResidency(runtime, durableStore);
 replaceControlEventBacklog(runtime.recentEvents(500), 500);
 /**
  * Any durable message by id: check live working set, then read straight from Spine.
  */
 const readDurableMessage = async (id: string): Promise<MessageRecord | undefined> =>
-  await runtime.readMessage(id) ?? durableStore.getMessage(id);
+  runtime.readMessage(id);
 /**
  * Any durable conversation by id: check live working set, then read straight from Spine.
  */
@@ -1203,7 +1216,7 @@ const mcpEvents = process.env.OPENSCOUT_MCP_EVENTS === "1" && sharedControlPlane
         return (await deliverInPlace({ sessionId, harness: endpoint.harness, requireExactHarness: true,
           body: "Scout event: " + JSON.stringify({ subject, seq, ts, state, flightId }) })).ok;
       },
-      flight: (id) => runtime.flight(id) ?? durableStore.getFlight(id),
+      flight: (id) => runtime.flight(id),
       work: (id) => runtime.collaborationRecord(id),
       channel: (id) => runtime.conversation(id),
     }, { permits: (principal, target) => operatorHub.permits(principal, { ...target, host: nodeId }) })
@@ -1261,7 +1274,11 @@ function brokerTurnActuatorDeps(
     },
   };
 }
-const knownInvocations = new Map<string, InvocationRequest>(Object.entries(initialSnapshot.invocations));
+const memoryTrim = new MemoryTrim(() => knownInvocations.rotate(Date.now(), true), () => {
+  clearGitBranchCache();
+  durableStore.shrinkMemory();
+});
+setInterval(() => knownInvocations.rotate(), 60_000).unref();
 const meshHttpService = new BrokerMeshHttpService({
   recordAuthorityMessage: message => durableRecords.recordMessageUnderWriter(message, { dedupeExisting: true, localOnly: true, enqueueProjection: false }),
   nodeId,
@@ -1280,10 +1297,9 @@ const meshHttpService = new BrokerMeshHttpService({
       flight: flight ?? historical.flight ?? undefined,
     };
   },
-  messageFor: async (messageId) => await runtime.readMessage(messageId)
-    ?? (sqliteDisabled ? undefined : (await projection.readMessages([messageId])).get(messageId)),
+  messageFor: messageId => runtime.readMessage(messageId),
   rememberInvocation: (invocation) => {
-    knownInvocations.set(invocation.id, invocation);
+    knownInvocations.remember(invocation);
   },
   completeInvocationsForBrokerReply: (message) => messageService.completeInvocationsForBrokerReply(message),
   trackOperatorQuestion: trackMeshOperatorQuestion,
@@ -1310,7 +1326,7 @@ const controlStreams = new BrokerControlStreamService({
   findDeliveryById: (deliveryId) => durableStore.getDelivery(deliveryId),
   listDeliveries: (options) => durableStore.listDeliveries(options),
   messageById: (messageId) => readDurableMessage(messageId),
-  invocationById: (invocationId) => knownInvocations.get(invocationId) ?? durableStore.getInvocation(invocationId),
+  invocationById: (invocationId) => knownInvocations.get(invocationId),
   // Reads the same registered source the tRPC subscribe path uses, so both
   // transports hand a new subscriber the identical current value.
   presenceSnapshot: () => snapshotPresenceControlEvents(),
@@ -1333,7 +1349,6 @@ const durableRecords: BrokerDurableRecordStore = new BrokerDurableRecordStore({
   authorizeReplyCompletion: (invocation, reply): boolean => externalSessionService.authorizesReplyCompletion(invocation, reply),
   runtime,
   durableStore,
-  knownInvocations,
   invocationDispatchJobFor: (jobId) => journal.getInvocationDispatchJob(jobId),
   // Queried before agent/actor deletes so journaled entries carry the
   // membership preimage the conversation projection needs (member rows
@@ -2955,7 +2970,7 @@ const managedSessionService = new BrokerManagedSessionService({
 const managedSessionHttpService = new BrokerManagedSessionHttpService({
   startRexSession: (input) => managedSessionService.startRexSession(input),
   nodeId,
-  runtimeSnapshot: () => runtime.snapshot(),
+  runtimeSnapshot: () => runtime.peek(),
   processCwd: () => process.cwd(),
   listPairingSessions,
   attachManagedPairingSession: (input) => managedSessionService.attachManagedPairingSession(input),
@@ -2986,6 +3001,7 @@ const localEndpointResolver = new BrokerLocalEndpointResolver({
 });
 
 const messageService = new BrokerMessageService({
+  invocationsForReply: id => durableStore.invocationsForRef("message:" + id),
   durableReplies: (conversation, request) => journal.repliesTo(conversation, request),
   nodeId,
   systemActorId: systemActor.id,
@@ -3081,7 +3097,7 @@ const externalSessionService = new BrokerExternalSessionService({
   actor: (id) => runtime.actor(id),
   persistActor: upsertActorDurably,
   visitDeliveries: (visitor) => journal.visitDeliveries(visitor),
-  invocations: () => knownInvocations.values(),
+  invocations: () => knownInvocations.listRelevantForRecovery(),
   persistEndpoint,
   delivery: (id) => journal.getDelivery(id),
   recordDelivery: async (delivery) => {
@@ -3201,7 +3217,7 @@ async function interruptFlightSession(
 async function cancelBoardFlight(flightId: string, reason: string): Promise<void> {
   const flight = journal.getFlight(flightId);
   if (!flight || isTerminalFlightState(flight.state)) return;
-  const invocation = knownInvocations.get(flight.invocationId) ?? journal.getInvocation(flight.invocationId);
+  const invocation = knownInvocations.get(flight.invocationId);
   if (!invocation || invocation.metadata?.source !== VERCEL_BOARD_ADAPTER_ID) return;
   const stillThisFlight = () => {
     const current = journal.getCurrentFlightForInvocation(invocation.id);
@@ -3800,7 +3816,7 @@ async function createCardlessProjectSessionForDelivery(input: {
   const launchArgs = launchArgsForCardlessSession(harness, input.execution);
   const sessionId = createRuntimeId("session");
   const projectName = basename(projectRoot) || projectRoot;
-  const snapshot = runtime.snapshot();
+  const snapshot = runtime.peek();
   const projectSessionIndex = Object.values(snapshot.endpoints).filter((endpoint) => {
     const endpointProjectRoot = endpoint.projectRoot
       ?? (typeof endpoint.metadata?.projectRoot === "string" ? endpoint.metadata.projectRoot : undefined)
@@ -3922,7 +3938,7 @@ async function createProjectSessionForDelivery(
   const { host, profile, ...localInput } = input;
   let onlyPeer: NodeDefinition | undefined;
   if (host?.trim()) {
-    const snapshot = runtime.snapshot();
+    const snapshot = runtime.peek();
     const resolution = resolveMeshHost({
       host,
       localNode: snapshot.nodes[nodeId],
@@ -4001,11 +4017,11 @@ async function createProjectSessionForDelivery(
     ...(execution?.workload?.trim() ? { workload: execution.workload.trim() } : {}),
     requesterId: input.requesterId,
   };
-  const snapshot = runtime.snapshot();
+  const agents = Object.values(runtime.peek().agents);
   const started = await startSessionOnPeers({
     localNodeId: nodeId,
     peers: onlyPeer ? [onlyPeer] : trustedReachableMeshPeers(),
-    peerProjectRoots: (peerNodeId) => Object.values(snapshot.agents).flatMap((agent) => {
+    peerProjectRoots: (peerNodeId) => agents.flatMap((agent) => {
       const root = agent.homeNodeId === peerNodeId ? agent.metadata?.projectRoot : undefined;
       return typeof root === "string" && root.trim() ? [root.trim()] : [];
     }),
@@ -4084,7 +4100,7 @@ async function recordMeshSessionPeer<T extends { ok: boolean; endpoint?: AgentEn
 
 /** Peer side of mesh session start: start locally only, never fan out. */
 async function startMeshProjectSessionForPeer(input: MeshProjectSessionStartInput & { peerKeyId?: string }) {
-  const snapshot = runtime.snapshot();
+  const snapshot = runtime.peek();
   const resolvedRoot = resolveRemoteProjectRoot({
     projectPath: input.projectPath,
     projectHint: input.projectHint,
@@ -4515,6 +4531,7 @@ const invocationDispatchService = new BrokerInvocationDispatchService({
 const dispatchRecoveryService = new BrokerDispatchRecoveryService({
   // Read-only view: recovery reads flights per job and must not copy the registry each time.
   runtimeSnapshot: () => runtime.peek(),
+  durableFlight: id => journal.getFlight(id),
   dispatchJobs: () => journal.listRecoverableInvocationDispatchJobs({ limit: 5000 }),
   dispatchJobForInvocation: (invocationId) => journal.getInvocationDispatchJobForInvocation(invocationId),
   invocationFor: (invocationId) => knownInvocations.get(invocationId),
@@ -4535,6 +4552,12 @@ const dispatchRecoveryService = new BrokerDispatchRecoveryService({
   },
   log: (message) => console.log(message),
   warn: (message) => console.warn(message),
+});
+
+runtime.subscribe(event => {
+  if (event.kind !== "flight.updated") return;
+  const flight = event.payload.flight;
+  if (runtime.flightForInvocation(flight.invocationId)?.id === flight.id) dispatchRecoveryService.noteCurrentFlight(flight);
 });
 
 const channelInviteService = new BrokerChannelInviteService({
@@ -5182,7 +5205,7 @@ const taskService = new BrokerTaskService({
   nodeId, operatorActorId, snapshot: () => runtime.peek(),
   durableMessage: id => journal.getMessage(id),
   openOperatorTasks: () => journal.openOperatorTasks(),
-  invocation: id => knownInvocations.get(id) ?? journal.getInvocation(id),
+  invocation: id => knownInvocations.get(id),
   flight: id => journal.getFlight(id), currentFlight: id => journal.getCurrentFlightForInvocation(id),
   postMessage: postConversationMessage, recordFlight: persistFlight,
   onDefaultApplied: (invocation, flight, defaultAction) => recordDeputyDecision(() => {
@@ -5240,7 +5263,7 @@ decisionCardService = new BrokerDecisionCardService({
   questionRecords: () => Object.values(runtime.peek().collaborationRecords).filter((record): record is QuestionRecord => record.kind === "question"),
   writeRecord: recordCollaborationDurably,
   message: id => readMessageRecord(runtime.peek().messages, id),
-  invocation: id => knownInvocations.get(id) ?? journal.getInvocation(id),
+  invocation: id => knownInvocations.get(id),
   currentFlight: id => journal.getCurrentFlightForInvocation(id),
   where: ({ actorId, sessionId }) => decisionCardWhere(actorId, sessionId),
   reply: (input, extra) => taskService.reply(input, extra),
@@ -5426,8 +5449,8 @@ const deliveryAcceptanceService: BrokerDeliveryAcceptanceService = new BrokerDel
   submitSessionInput: input => deliverInPlace({ ...input, requireExactHarness: true }),
   upsertSessionInputActor: upsertActorDurably,
   commandAdmission,
-  readAcceptedMessage: async id => await runtime.readMessage(id) ?? (await projection.readMessages([id])).get(id),
-  readAcceptedInvocation: async id => knownInvocations.get(id) ?? (await projection.readInvocations([id])).get(id),
+  readAcceptedMessage: id => runtime.readMessage(id),
+  readAcceptedInvocation: async id => knownInvocations.get(id),
   nodeId,
   operatorActorId,
   requestReceipts,
@@ -5928,7 +5951,7 @@ const trackerRunner = new TrackerRunner({
 // nothing relaunches into the folder after it is gone.
 const worktreeRetirement = new WorktreeRetirementService({
   nodeId,
-  snapshot: () => runtime.snapshot(),
+  snapshot: () => runtime.peek(),
   isEndpointAlive: isLocalAgentEndpointAliveAsync,
   ready: () => startupTrafficGate.snapshot().mutationsAdmitted,
   intervalMs: Number.parseInt(process.env.OPENSCOUT_WORKTREE_RETIRE_INTERVAL_MS ?? "3600000", 10) || 3_600_000,
@@ -5960,7 +5983,7 @@ const fallbackRunService = new BrokerFallbackRunService({
     join(supportDirectory, "fallback-receipts"),
   ],
   personActorIds: () => brokerPersonActorIds(runtime.peek()),
-  invocation: (id) => knownInvocations.get(id) ?? journal.getInvocation(id),
+  invocation: (id) => knownInvocations.get(id),
   flightForInvocation: (id) => journal.getCurrentFlightForInvocation(id),
   upsertActor: upsertActorDurably,
   ensureActor: ensureBrokerActorForDelivery,
@@ -6295,7 +6318,7 @@ async function forwardRemoteFlightCancel(
 const cancelWorkPlanFlight = createDaemonWorkFlightCanceller({
   getFlight: (flightId) => journal.getFlight(flightId),
   getCurrentFlightForInvocation: (invocationId) => journal.getCurrentFlightForInvocation(invocationId),
-  getInvocation: (invocationId) => knownInvocations.get(invocationId) ?? journal.getInvocation(invocationId),
+  getInvocation: (invocationId) => knownInvocations.get(invocationId),
   persistFlight,
   interruptFlightSession,
   cancelRemoteFlight: forwardRemoteFlightCancel,
@@ -6345,7 +6368,7 @@ async function cancelBrokerFlight(
     };
   }
 
-  const invocation = knownInvocations.get(flight.invocationId) ?? journal.getInvocation(flight.invocationId);
+  const invocation = knownInvocations.get(flight.invocationId);
   const remoteHome = remoteFlightHomeNodeId(invocation, flight);
   if (remoteHome && !options.allowRemoteForward) {
     return {
@@ -6491,7 +6514,7 @@ async function steerBrokerFlight(
     };
   }
 
-  const invocation = knownInvocations.get(flight.invocationId) ?? journal.getInvocation(flight.invocationId);
+  const invocation = knownInvocations.get(flight.invocationId);
   const remoteHome = remoteFlightHomeNodeId(invocation, flight);
   if (remoteHome) {
     if (!options.allowRemoteForward) {
@@ -6640,7 +6663,7 @@ function resolveSessionActuationTarget(
   | { kind: "remote"; targetNodeId: string; peerNode: NodeDefinition; selector: string }
   | { kind: "not_found"; detail: string }
   | { kind: "remote_unreachable"; detail: string } {
-  const snapshot = runtime.snapshot();
+  const snapshot = runtime.peek();
   const selector = rawSelector.trim();
   const parsedAddress = parseScoutSessionHostAddress(selector);
   const requestedHost = options.host?.trim() || parsedAddress?.host;
@@ -7805,7 +7828,7 @@ async function steerBrokerSession(
     brokerTurnActuatorDeps(options.attribution, options.allowUiFallback === true),
   );
   const invocation = activeFlight
-    ? knownInvocations.get(activeFlight.invocationId) ?? journal.getInvocation(activeFlight.invocationId)
+    ? knownInvocations.get(activeFlight.invocationId)
     : undefined;
   const steered = await recordSteer({
     target: "session", sessionId: endpoint.sessionId ?? endpoint.id, flight: activeFlight,
@@ -7973,6 +7996,7 @@ const memoryRadar = new MemoryRadarService({
 });
 
 const harnessLogin = createHarnessLoginManager();
+const unixRequests = new WeakSet<object>();
 const routeRequest = createBrokerHttpRouter({
   telemetry: { service: telemetrySessionsService },
   harnessLogin,
@@ -8022,7 +8046,7 @@ const routeRequest = createBrokerHttpRouter({
   feedWork: sqliteDisabled ? {} : { read: readFeedWork },
   attachments: {
     service: attachmentService, nodeId,
-    snapshot: () => runtime.snapshot(),
+    snapshot: () => runtime.peek(),
     notifyOperator: createOperatorAttachmentNotifier({
       service: () => attachmentService, operatorActorId,
       ensureOperator: () => ensureBrokerActorForDelivery(operatorActorId),
@@ -8044,7 +8068,7 @@ const routeRequest = createBrokerHttpRouter({
   },
   requestReceipts,
   deliveryReceiptsOwnedByService: true,
-  readFlight: async id => runtime.flight(id) ?? durableStore.getFlight(id),
+  readFlight: async id => runtime.flight(id),
   readMessage: readDurableMessage,
   readHistoricalInvocationSnapshot: async id => durableStore.readInvocationSnapshot(id),
   mcpEvents,
@@ -8068,6 +8092,8 @@ const routeRequest = createBrokerHttpRouter({
   }) : undefined,
   decisionCards: decisionCardService,
   memoryRadar,
+  memoryTrim,
+  isUnixRequest: request => unixRequests.has(request),
   deputyLedger,
   deputyEvaluator,
   taskReady: taskReadyService,
@@ -8206,7 +8232,7 @@ const routeRequest = createBrokerHttpRouter({
       // recovered dispatch brings its fork back once the fork is stopped.
       const unfinished = archived
         ? Object.values(runtime.peek().flights).filter((flight) => !isTerminalFlightState(flight.state)
-          && (knownInvocations.get(flight.invocationId) ?? journal.getInvocation(flight.invocationId))?.conversationId === conversationId)
+          && knownInvocations.get(flight.invocationId)?.conversationId === conversationId)
         : [];
       const cancelledFlights: string[] = [];
       if (!options?.dryRun) {
@@ -8298,7 +8324,7 @@ const routeRequest = createBrokerHttpRouter({
     openThread: ({ requesterId, targetAgentId }) => ensureBrokerDeliveryConversation({ requesterId, targetAgentId }),
     postMessage: (message) => postConversationMessage(message),
     invoke: (invocation) => handleInvocationRequest(invocation),
-    existingInvocation: (id) => runtime.peek().invocations[id],
+    existingInvocation: (id) => runtime.invocation(id),
     flightForInvocation: (id) => runtime.flightForInvocation(id),
   },
   guest: {
@@ -8326,7 +8352,7 @@ const routeRequest = createBrokerHttpRouter({
     openThread: ({ requesterId, targetAgentId }) => ensureBrokerDeliveryConversation({ requesterId, targetAgentId }),
     postMessage: (message) => postConversationMessage(message),
     invoke: (invocation) => handleInvocationRequest(invocation),
-    existingInvocation: (invocationId) => runtime.peek().invocations[invocationId],
+    existingInvocation: (invocationId) => runtime.invocation(invocationId),
     flightForInvocation: (invocationId) => runtime.flightForInvocation(invocationId),
   },
   meshPeerRead: createMeshPeerRead({
@@ -8447,7 +8473,7 @@ function createBrokerHttpServer(listener: LocalListenerKind): ReturnType<typeof 
     // verify-warn: logs and allows). Unmatched local listeners retain local tier.
     meshIngressGate
       .gateHttpRequest(request, response, (gatedRequest) =>
-        routeBrokerHttpRequest(gatedRequest, response))
+        routeBrokerHttpRequest(gatedRequest, response, listener === "unix"))
       .catch((error) => {
         json(response, 500, {
           error: "internal_error",
@@ -8460,6 +8486,7 @@ function createBrokerHttpServer(listener: LocalListenerKind): ReturnType<typeof 
 async function routeBrokerHttpRequest(
   request: RuntimeHttpRequestLike,
   response: RuntimeHttpResponseLike,
+  unixListener = false,
 ): Promise<void> {
   const rawUrl = request.url ?? "/";
   const gateTarget = spineBridge?.canonicalizeGateTarget(rawUrl) ?? rawUrl;
@@ -8475,6 +8502,7 @@ async function routeBrokerHttpRequest(
     });
     return;
   }
+  if (unixListener) unixRequests.add(request);
   // The Spine mount handles command batches before the broker router. Apply
   // the same operator check to the canonical path and its mounted aliases.
   if (request.method?.toUpperCase() === "POST" && gateTarget.split("?")[0] === "/v1/commands") {
@@ -8708,7 +8736,7 @@ try {
       listEdgeExposures: () => a2aExposureReader.listEdgeRoutable(),
       a2aService,
       approvalStore: a2aApprovalStore,
-      getFlight: (flightId) => runtime.peek().flights[flightId],
+      getFlight: (flightId) => runtime.flight(flightId),
       findFlightByEdgeTaskId: (edgeTaskId, workloadId, callerPrincipalId) =>
         Object.values(runtime.peek().flights).find(
           (flight) =>
@@ -8853,7 +8881,7 @@ function recoverStartupWork(): void {
   // Pending derivations are computed from records, so one pass finds what a restart left.
   derivedRecords.kick();
   // Reconcile persisted external attempts without repeating a provider send.
-  void externalSessionService.recover([...knownInvocations.values()])
+  void externalSessionService.recover(knownInvocations.listRelevantForRecovery())
     .then((failed) => { if (failed.length) console.error("[openscout-runtime] external session recovery incomplete", failed); })
     .catch((error) => console.error("[openscout-runtime] external session recovery failed", error));
   replyCompletionRecovery.recover()

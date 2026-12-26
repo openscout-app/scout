@@ -220,11 +220,15 @@ describe("broker control stream service", () => {
     service.addInboxStream({ request: new FakeRequest() as never, response: response as never, targetId: "agent-1", snapshot: {} });
     service.streamEvent({ id: "first", kind: "delivery.planned", payload: { delivery: delivery() } } as ControlEvent);
     await Promise.resolve();
+    expect(service.clientCount).toBe(1);
+    expect(service.queuedBytes).toBeGreaterThan(0);
     for (let i = 0; i < 1000; i++) service.streamEvent({ id: `event-${i}`, kind: "delivery.planned",
       payload: { delivery: delivery({ id: `delivery-${i}` }) } } as ControlEvent);
     expect(response.ended).toBe(true); expect(service.inboxSubscriberCount("agent-1")).toBe(0);
     expect(committed).toBe(1001); expect(reads).toBe(1);
     resolveRead(message()); await new Promise(resolve => setTimeout(resolve, 0));
+    expect(service.clientCount).toBe(0);
+    expect(service.queuedBytes).toBe(0);
     expect(reads).toBe(1); expect(response.chunks).toHaveLength(1);
   });
 

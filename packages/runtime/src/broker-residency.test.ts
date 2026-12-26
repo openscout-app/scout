@@ -1,0 +1,165 @@
+import { expect, test } from "bun:test";
+import type { FlightRecord, InvocationRequest } from "@openscout/protocol";
+import { createInMemoryControlRuntime } from "./broker.js";
+import { BrokerResidency } from "./broker-residency.js";
+import { queryExactOwnedFlights } from "./broker-brief-read.js";
+import { queryFlightsByOrigin } from "./broker-session-graph-read.js";
+import { openSpineKernel } from "./spine/index.js";
+import { SpineBrokerStore } from "./spine-broker-store.js";
+import { MemoryTrim } from "./memory-snapshot.js";
+
+function pair(i: number) {
+  const invocation: InvocationRequest = {
+    id: "inv-" + i, requesterId: "operator", requesterNodeId: "node", targetAgentId: "agent",
+    action: "consult", task: "task " + i, ensureAwake: true, stream: false, createdAt: i,
+    origin: { source: "unknown", sessionAddress: "session:local:s" + i },
+    metadata: { requesterSessionId: "s" + i, ...(i === 2 ? { returnAddress: { sessionId: "mail" } } : {}) },
+  };
+  const flight: FlightRecord = { id: "f-" + i, invocationId: invocation.id, requesterId: "operator",
+    targetAgentId: "agent", startedAt: i, state: "completed", completedAt: i + 1 };
+  return { invocation, flight };
+}
+
+test("continuous rotation keeps active work and resolves cold asks, session history and replacements", async () => {
+  const kernel = openSpineKernel({ dbPath: ":memory:", nodeId: "node" });
+  try {
+    const store = new SpineBrokerStore({ kernel, aux: null });
+    const runtime = createInMemoryControlRuntime();
+    const repo = new BrokerResidency(runtime, store);
+    const first = pair(1);
+    const old = { ...first.flight, metadata: { supersededByFlightId: "live" } };
+    const live: FlightRecord = { ...first.flight, id: "live", state: "running", completedAt: undefined };
+    await store.commitEntries([
+      { kind: "invocation.record", invocation: first.invocation },
+      { kind: "flight.record", flight: old }, { kind: "flight.record", flight: live },
+    ]);
+    await runtime.commitInvocation(first.invocation, old);
+    await runtime.upsertFlight(live);
+    for (let start = 2; start < 2202; start += 50) {
+      const batch = Array.from({ length: 50 }, (_, i) => pair(start + i));
+      await store.commitEntries(batch.flatMap(({ invocation, flight }) => [
+        { kind: "invocation.record" as const, invocation }, { kind: "flight.record" as const, flight },
+      ]));
+      for (const { invocation, flight } of batch) await runtime.commitInvocation(invocation, flight);
+    }
+    expect(repo.stats().terminalFlights).toBeLessThan(265);
+    repo.rotate();
+    expect(repo.stats()).toMatchObject({ activeInvocations: 1, terminalInvocations: 512, activeFlights: 1, terminalFlights: 201 });
+    expect(runtime.peek().flights[old.id]).toBeDefined();
+    expect(runtime.peek().invocations["inv-2"]).toBeUndefined();
+    expect(runtime.peek().flights["f-2"]).toBeUndefined();
+    expect(repo.get("inv-2")?.task).toBe("task 2");
+    expect(repo.flight("f-2")?.state).toBe("completed");
+    expect([...repo.listRelevantForRecovery()].map(inv => inv.id)).toEqual(["inv-1", "inv-2"]);
+    expect([...repo.listForSession("s2")].map(inv => inv.id)).toEqual(["inv-2"]);
+    const deps = { knownInvocations: repo, flights: runtime.peek().flights,
+      flightForInvocation: (id: string) => runtime.flightForInvocation(id) };
+    expect(queryFlightsByOrigin(deps, { requesterSessionId: "s2" }).flights[0]?.id).toBe("f-2");
+    expect(queryExactOwnedFlights(deps, { requesterSessionId: "s2" }).flights[0]?.id).toBe("f-2");
+    const done = { ...first.flight, id: live.id };
+    await store.commitEntries({ kind: "flight.record", flight: done });
+    await runtime.upsertFlight(done);
+    repo.rotate();
+    expect(runtime.peek().flights[old.id]).toBeUndefined();
+    expect(runtime.flight(old.id)?.metadata?.supersededByFlightId).toBe(runtime.flightForInvocation("inv-1")?.id);
+    expect(repo.stats().terminalFlights).toBe(200);
+    const big = pair(2300);
+    big.invocation.task = "x".repeat(8 * 1024 * 1024);
+    await runtime.commitInvocation(big.invocation, { ...big.flight, state: "running" });
+    expect([...repo.active()][0]?.id).toBe(big.invocation.id);
+    await runtime.upsertFlight(big.flight);
+    expect(runtime.peek().invocations[big.invocation.id]).toBeUndefined();
+    expect(repo.stats().terminalInvocationBytes).toBeLessThanOrEqual(8 * 1024 * 1024);
+  } finally { kernel.close(); }
+}, 30000);
+
+test("trim needs both verified operator and Unix ingress, rejects reentry and observes cooldown", () => {
+  const kernel = openSpineKernel({ dbPath: ":memory:", nodeId: "node" });
+  try {
+    const store = new SpineBrokerStore({ kernel, aux: null });
+    let calls = 0;
+    const trim = new MemoryTrim(() => ({ flights: 4 }), () => {
+      calls++;
+      expect(trim.run("nested")).toBeUndefined();
+      store.shrinkMemory();
+    });
+    const admin = { transport: "unix-socket", operator: true } as const;
+    expect(trim.request(false, admin).status).toBe(403);
+    expect(trim.request(true, { transport: "unix-socket" }).status).toBe(403);
+    expect(trim.request(true, { transport: "remote", operator: true }).status).toBe(403);
+    expect(trim.request(true, { transport: "loopback", operator: true }).status).toBe(403);
+    expect(trim.request(true, admin)).toMatchObject({ status: 200, body: {
+      reason: "local-admin", beforeRssMb: expect.any(Number), afterRssMb: expect.any(Number),
+      beforeHeapMb: expect.any(Number), afterHeapMb: expect.any(Number), durationMs: expect.any(Number),
+      evicted: { flights: 4 },
+    } });
+    expect(trim.request(true, admin).status).toBe(429);
+    expect(calls).toBe(1);
+  } finally { kernel.close(); }
+});
+
+test("session index backfills pre-upgrade rows and reads a page and its current siblings in one seek plan", async () => {
+  const { Database } = await import("bun:sqlite");
+  const { installSessionIndex } = await import("./spine/session-index.js");
+  const { assertAction } = await import("./sql-gate.js");
+  const { initializeSpineSchema } = await import("./spine/schema.js");
+  const db = new Database(":memory:");
+  try {
+    initializeSpineSchema(db, { nodeId: "node" });
+    db.exec("DROP TABLE invocation_ref");
+    const { invocation } = pair(1);
+    db.query(`INSERT INTO invocation(id, requester_id, requester_node_id, target_actor_id, action, created_at, rev, data_json)
+      VALUES (?, 'operator', 'node', 'agent', 'consult', 1, 1, ?)`).run(invocation.id, JSON.stringify(invocation));
+    installSessionIndex(db);
+    const store = new SpineBrokerStore({ kernel: { createShadowMirror: () => ({}), reader: { readInternal: (fn: Function) => fn(db) } } as never, aux: null });
+    for (const [key, requester] of [["session:s1", false], ["operator", true], [undefined, false]] as const) {
+      const ids = assertAction(db, () => Array.from(store.invocationsForRef(key, requester), inv => inv.id),
+        { statements: 1, rows: 1, bytes: 1024 });
+      expect(ids).toEqual(["inv-1"]);
+    }
+  } finally { db.close(); }
+});
+
+test("cold conversations and messages leave RAM only, with pins and active collaboration ancestors intact", async () => {
+  const kernel = openSpineKernel({ dbPath: ":memory:", nodeId: "node" });
+  try {
+    const store = new SpineBrokerStore({ kernel, aux: null });
+    const conversation = { id: "old", title: "History", visibility: "private", kind: "direct",
+      authorityNodeId: "node", participantIds: ["operator"], shareMode: "local", createdAt: 1 } as const;
+    const message = { id: "m", conversationId: "old", body: "kept on disk", actorId: "operator",
+      originNodeId: "node", class: "agent", visibility: "private", policy: "durable", createdAt: 2 } as const;
+    await store.commitEntries([
+      { kind: "conversation.upsert", conversation: { ...conversation, participantIds: ["operator"] } },
+      { kind: "message.record", message },
+    ]);
+    const initial = store.hydrateWorkingSnapshot();
+    initial.messages.m = message;
+    for (let i = 1; i <= 2001; i++) {
+      const id = "c" + i;
+      initial.conversations[id] = { ...conversation, id, participantIds: [], createdAt: i + 2, metadata: { pinned: i === 1 } };
+      initial.messages[id] = { ...message, id, conversationId: id, createdAt: i + 3, metadata: { pinned: i === 1 } };
+    }
+    for (let i = 0; i < 503; i++) {
+      const id = "work" + i;
+      initial.collaborationRecords[id] = {
+        id, kind: "work_item", title: id, createdById: "operator", requestedById: "operator",
+        createdAt: 1, updatedAt: i + 1, acceptanceState: "none",
+        ...(i === 502 ? { state: "working", parentId: "work0", ownerId: "agent" } : { state: "done" }),
+      };
+    }
+    const runtime = createInMemoryControlRuntime(initial);
+    const repo = new BrokerResidency(runtime, store);
+    let events = 0;
+    runtime.subscribe(() => events++);
+    expect(repo.rotate(120000)).toMatchObject({ messages: 1, conversations: 1, collaborationRecords: 1 });
+    expect(events).toBe(0);
+    expect(runtime.peek().messages.m).toBeUndefined();
+    expect(runtime.peek().conversations.old).toBeUndefined();
+    expect(runtime.peek().conversations.c1).toBeDefined();
+    expect(runtime.peek().messages.c1).toBeDefined();
+    expect(runtime.peek().collaborationRecords.work0).toBeDefined();
+    expect(runtime.peek().collaborationRecords.work1).toBeUndefined();
+    expect(runtime.conversation("old")?.title).toBe("History");
+    expect((await runtime.readMessage("m"))?.body).toBe("kept on disk");
+  } finally { kernel.close(); }
+});

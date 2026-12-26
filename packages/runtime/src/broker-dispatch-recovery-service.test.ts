@@ -712,6 +712,11 @@ describe("BrokerDispatchRecoveryService", () => {
       // this process does not launch it a second time.
       expect((await harness.service.recoverQueuedFlights({ reason: "queued_retry_sweep" })).dispatched).toBe(0);
       expect(harness.dispatched).toHaveLength(2);
+      expect(harness.service.resumedCount).toBe(2);
+      harness.service.noteCurrentFlight(flight({ state: "completed" }));
+      expect(harness.service.resumedCount).toBe(1);
+      harness.service.noteCurrentFlight(flight({ invocationId: "invocation-2", state: "failed" }));
+      expect(harness.service.resumedCount).toBe(0);
     });
 
     test("a delivery this process is running is left alone, and is picked up if its task dies", async () => {

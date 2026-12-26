@@ -45,6 +45,7 @@ const MESH_ROUTE_MATRIX: Record<string, MeshRouteTier> = {
   "GET /v1/board/tasks": "local",
   "GET /v1/fleet/provider-quotas": "local",
   "GET /v1/lineage": "local",
+  "POST /v1/memory/trim": "local",
   "GET /v1/memory/radar": "local",
   "GET /v1/presence/state": "local",
   "GET /v1/sessions/:id/queue-followup": "local",
