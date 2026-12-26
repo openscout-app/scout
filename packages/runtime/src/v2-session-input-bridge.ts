@@ -16,6 +16,8 @@ import {
   ClaudeProvider,
   CodexProvider,
   HarnessDiskResolver,
+  legacyViaForAdapter,
+  legacyViaForHarness,
   type ClaudeChannelAdapterOptions,
   type ClaudeProviderOptions,
   type CodexProviderOptions,
@@ -25,6 +27,8 @@ import type { InPlaceDelivery } from "./in-place/deliver.js";
 
 export interface V2SessionInputBridgeOptions {
   readonly nodeId?: string;
+  /** Optional shared v2 RoutingPipeline (e.g. owned by broker-daemon so live PID ownership is unified across Seam 1 & Seam 2). */
+  readonly pipeline?: RoutingPipeline;
   readonly claude?: ClaudeProviderOptions;
   readonly claudeChannel?: ClaudeChannelAdapterOptions;
   readonly codex?: CodexProviderOptions;
@@ -36,12 +40,6 @@ export interface V2SessionInputBridgeOptions {
     harness: ScoutSessionInputReceipt["harness"];
     body: string;
   }) => Promise<InPlaceDelivery>;
-}
-
-function defaultViaForHarness(harness: ScoutSessionInputReceipt["harness"]): "claude-channel" | "codex-daemon" | "herdr" {
-  if (harness === "claude") return "claude-channel";
-  if (harness === "codex") return "codex-daemon";
-  return "herdr";
 }
 
 function createLiveProbePipeline(options: V2SessionInputBridgeOptions): { pipeline: RoutingPipeline; close: () => void } {
@@ -83,8 +81,10 @@ export async function deliverSessionInputViaV2(
   input: { sessionId: string; harness: ScoutSessionInputReceipt["harness"]; body: string },
   options: V2SessionInputBridgeOptions = {},
 ): Promise<InPlaceDelivery> {
-  const via = defaultViaForHarness(input.harness);
-  const { pipeline, close } = createLiveProbePipeline(options);
+  const via = legacyViaForHarness(input.harness);
+  const owned = options.pipeline ? null : createLiveProbePipeline(options);
+  const pipeline = options.pipeline ?? owned!.pipeline;
+  const close = () => owned?.close();
 
   try {
     const inspected = await pipeline.inspect({
@@ -157,7 +157,7 @@ export async function deliverSessionInputViaV2(
       if (dispatched.ok) {
         return {
           ok: true,
-          via: liveProbe.adapterId === "claude-channel" ? "claude-channel" : via,
+          via: legacyViaForAdapter(liveProbe.adapterId, input.harness),
           location: liveProbe.handle.location,
         };
       }
