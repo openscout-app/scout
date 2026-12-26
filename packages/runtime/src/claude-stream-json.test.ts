@@ -190,6 +190,7 @@ describe("invokeClaudeStreamJsonAgent", () => {
     process.env.PATH = [tempRoot, originalPath ?? ""].filter(Boolean).join(delimiter);
 
     const options = {
+      captureInitialContext: async () => "pinned: ",
       agentName: "hudson-copy-affordances",
       sessionId: "relay-hudson-copy-affordances",
       cwd: process.cwd(),
@@ -213,7 +214,7 @@ describe("invokeClaudeStreamJsonAgent", () => {
     });
 
     await expect(Promise.all([first, second])).resolves.toEqual([
-      { output: "reply 1: first prompt", sessionId: "claude-test-session" },
+      { output: "reply 1: pinned: first prompt", sessionId: "claude-test-session" },
       { output: "reply 2: second prompt", sessionId: "claude-test-session" },
     ]);
 

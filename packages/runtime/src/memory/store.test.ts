@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { Database } from "bun:sqlite";
+import { captureSessionMemory } from "./session-bootstrap.js";
 
 import {
   type MemoryScope,
@@ -260,6 +261,25 @@ describe("supersede and forget", () => {
     expect(store.forget(entry.id).forgottenAt).toBe(forgotten.forgottenAt);
     expect(() => store.supersede(entry.id, { title: "x", body: "y" })).toThrow(/forgotten/);
   });
+});
+
+test("session bootstrap respects the workspace, scope, byte ceiling and opt-out", () => {
+  const env = { OPENSCOUT_MEMORY_DB: store.path };
+  const scopes = { workspaceId: "blue", repo: "team/demo" };
+  const capture = () => captureSessionMemory(scopes, env);
+  store.put({ scope: "operator", title: "other workspace", body: "outside" });
+  store.put({ scope: "repo:other", workspaceId: "blue", title: "other repo", body: "outside" });
+  expect(capture()).toBe("");
+  store.put({ scope: "repo:team/demo", workspaceId: "blue", title: "inside", body: "included" });
+  expect(capture()).toContain("included");
+  expect(captureSessionMemory(scopes, { ...env, OPENSCOUT_MEMORY_HOT_BLOCK: "0" })).toBe("");
+  for (let i = 0; i < 14; i++) {
+    store.put({ scope: "workspace:blue", workspaceId: "blue", title: String(i), body: "界".repeat(275) });
+  }
+  const prefix = capture();
+  expect(prefix).toContain("## Memory · workspace:blue");
+  expect(prefix).not.toContain("outside");
+  expect(Buffer.byteLength(prefix)).toBeLessThanOrEqual(8192);
 });
 
 describe("hot block", () => {

@@ -109,8 +109,12 @@ test("the window defaults to 60 minutes and reads OPENSCOUT_CODEX_IDLE_PARK_MS",
 
 test("broker parking keeps the session routable and the next send resumes the same thread", async () => {
   const { options, log } = session(0);
+  let captures = 0;
+  options.captureInitialContext = () => `snapshot ${++captures}: `;
   const client = getOrCreateCodexAppServerClient(options);
-  expect((await client.send("hello")).output).toBe("reply to hello");
+  await client.ensureOnline();
+  expect(captures).toBe(1);
+  expect((await client.send("hello")).output).toBe("reply to snapshot 1: hello");
   const threadId = client.threadId;
   const firstPid = client.identity?.pid ?? 0;
   expect(firstPid).toBeGreaterThan(0);
@@ -128,6 +132,7 @@ test("broker parking keeps the session routable and the next send resumes the sa
 
   const again = await client.send("again");
   expect(again.output).toBe("reply to again");
+  expect(captures).toBe(1);
   expect(again.threadId).toBe(threadId!);
   expect(client.isParked).toBe(false);
   expect(launches(log)).toHaveLength(2);

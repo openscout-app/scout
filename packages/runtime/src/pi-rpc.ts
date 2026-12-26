@@ -19,6 +19,7 @@ export type PiRpcSessionRequestOptions = {
   sessionId: string;
   cwd: string;
   systemPrompt: string;
+  captureInitialContext?: () => string | Promise<string>;
   runtimeDirectory: string;
   logsDirectory: string;
   launchArgs: string[];
@@ -401,6 +402,8 @@ class PiRpcAgentSession {
   private currentRun: Promise<unknown> = Promise.resolve();
   private lastError: Error | null = null;
 
+  private initialContext = "";
+
   constructor(private readonly options: PiRpcSessionRequestOptions) {}
 
   get snapshot(): SessionState | null {
@@ -454,6 +457,7 @@ class PiRpcAgentSession {
       },
     });
 
+    this.initialContext = launch.session ? "" : await this.options.captureInitialContext?.() ?? "";
     this.adapter = adapter;
     this.lastError = null;
     this.tracker.createSession(this.options.sessionId, adapter.session);
@@ -595,8 +599,9 @@ class PiRpcAgentSession {
 
       adapter.send({
         sessionId: this.options.sessionId,
-        text: prompt,
+        text: this.initialContext + prompt,
       });
+      this.initialContext = "";
     });
   }
 }
