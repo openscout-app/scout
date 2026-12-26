@@ -339,6 +339,7 @@ import { normalizeCodexAppServerLaunchArgs } from "./codex-app-server.js";
 import { describeDependencyLinkReport, describeRuntimeFault, inspectDependencyLinks, lastDependencyLinkReport, recordDependencyLinkReport, runtimeCheckoutRoot } from "./dependency-links.js";
 import { tailMemoryStats } from "./tail/service.js";
 import { macHostLaunchAdmission, readMacHostPressure } from "./host-launch-admission.js";
+import { withDrainReadiness } from "./broker-operator-http-routes.js";
 import { installMemorySnapshot, MemoryTrim } from "./memory-snapshot.js";
 import { ThreadEventPlane } from "./thread-events.js";
 import { invokeA2AHttpEndpoint } from "./a2a-http-endpoint.js";
@@ -8097,7 +8098,20 @@ const routeRequest = createBrokerHttpRouter({
   }) : undefined,
   decisionCards: decisionCardService,
   memoryRadar,
-  memoryTrim,
+  memoryTrim: withDrainReadiness(memoryTrim, () => {
+    const web = webControl.readChildServiceSnapshots().web;
+    const { activeInvocations, activeFlights } = knownInvocations.stats();
+    return {
+      activeInvocations,
+      activeFlights,
+      activeTasks: activeInvocationTasks.size,
+      // Count owned stdio process groups, not unrelated descendants.
+      liveChildProcesses: ownedStdioProcessGroupCount(),
+      managedWebServer: Boolean(web?.managed && (web.pid != null || web.state === "starting")),
+      pendingDispatches: invocationDispatchService.pendingCount,
+      pendingWrites: durableStore.pendingWrites,
+    };
+  }),
   isUnixRequest: request => unixRequests.has(request),
   deputyLedger,
   deputyEvaluator,

@@ -421,6 +421,33 @@ export async function handleOperatorHubRoute(ctx: BrokerRouteContext): Promise<b
   return false;
 }
 
+type TrimControl = Pick<import("./memory-snapshot.js").MemoryTrim, "request">;
+
+// A cooldown limits GC, not visibility. Always sample ownership afresh for
+// authorized callers, including the supervisor's final check before SIGTERM.
+export function withDrainReadiness(trim: TrimControl, read: () => {
+  activeInvocations: number;
+  activeFlights: number;
+  activeTasks: number;
+  liveChildProcesses: number;
+  managedWebServer: boolean;
+  pendingDispatches: number;
+  pendingWrites: number;
+}) {
+  return {
+    request(...args: Parameters<TrimControl["request"]>) {
+      const result = trim.request(...args);
+      if (result.status !== 200 && result.status !== 429) return result;
+      const blockers = read();
+      const safeToDrain = Object.values(blockers).every(value => value === 0 || value === false);
+      const readiness = { pid: process.pid, safeToDrain, blockers };
+      return "error" in result.body
+        ? { status: result.status, body: { error: result.body.error, ...readiness } }
+        : { status: result.status, body: { ...result.body, ...readiness } };
+    },
+  };
+}
+
 export async function handleOperatorDecisionRoute(ctx: BrokerRouteContext): Promise<boolean> {
   const { request, response, url, method } = ctx;
   const { deps, operatorActorId } = ctx.services;

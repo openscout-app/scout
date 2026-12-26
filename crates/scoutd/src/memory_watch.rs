@@ -32,6 +32,9 @@ pub const SNAPSHOT_DIR_ENV: &str = "OPENSCOUT_MEMORY_SNAPSHOT_DIR";
 /// The file name, in the OpenScout home, that sets tripwires by role.
 pub const TRIPWIRES_FILE: &str = "memory-tripwires.json";
 const MB: u64 = 1024 * 1024;
+const BROKER: &str = "scout-broker";
+const TRIM_COOLDOWN: Duration = Duration::from_secs(60);
+const TRIM_GRACE: Duration = Duration::from_secs(10);
 const SNAPSHOT_EVERY: Duration = Duration::from_secs(60);
 const STOP_AFTER_SNAPSHOT: Duration = Duration::from_secs(2);
 const KILL_AFTER_STOP: Duration = Duration::from_secs(10);
@@ -127,6 +130,15 @@ impl Tripwires {
             .unwrap_or_else(|| Self::default_mb(role))
     }
 
+    fn broker_soft_bytes(&self) -> u64 {
+        let hard = self.mb(BROKER).saturating_mul(MB);
+        self.env
+            .get(&Self::env_name("scout-broker-soft"))
+            .or_else(|| self.file.get("scout-broker-soft"))
+            .filter(|mb| **mb > 0)
+            .map_or(hard / 4 * 3, |mb| mb.saturating_mul(MB).min(hard))
+    }
+
     fn over(&self, proc: &Proc) -> bool {
         let mb = self.mb(&proc.role);
         mb > 0 && proc.footprint >= mb * MB
@@ -205,10 +217,46 @@ impl Decision {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BrokerCheck {
+    Trim,
+    BeforeStop,
+}
+
+#[derive(Default)]
+struct Relief {
+    last_trim: Option<Instant>,
+    blocked_until: Option<Instant>,
+}
+
+impl Relief {
+    fn ready(
+        &mut self,
+        now: Instant,
+        pid: i32,
+        check: &mut impl FnMut(i32, BrokerCheck) -> bool,
+    ) -> bool {
+        if self.blocked_until.is_some_and(|until| now < until) {
+            return false;
+        }
+        if let Some(at) = self.last_trim {
+            if now.duration_since(at) < TRIM_COOLDOWN {
+                return now.duration_since(at) >= TRIM_GRACE;
+            }
+        }
+        self.last_trim = Some(now);
+        if !check(pid, BrokerCheck::Trim) {
+            self.blocked_until = Some(now + TRIM_COOLDOWN);
+        }
+        false
+    }
+}
+
 /// What to do about each process at this pressure, given what it did before.
-/// Pure: the watcher thread feeds it samples, the tests feed it numbers.
+/// The watcher supplies samples and authenticated broker checks; tests inject both.
 pub struct Policy {
     root: i32,
+    relief: HashMap<i32, Relief>,
     last_snapshot: HashMap<i32, Instant>,
     /// pid -> when to stop it, after its snapshot
     pending: HashMap<i32, Instant>,
@@ -221,6 +269,7 @@ impl Policy {
     pub fn new(root: i32) -> Self {
         Policy {
             root,
+            relief: HashMap::new(),
             last_snapshot: HashMap::new(),
             pending: HashMap::new(),
             stopping: HashMap::new(),
@@ -237,14 +286,28 @@ impl Policy {
                 .any(|p| p.pid != self.root && tripwires.over(p))
     }
 
-    pub fn decide(
+    #[cfg(test)]
+    fn decide(
         &mut self,
         now: Instant,
         pressure: Pressure,
         procs: &[Proc],
         tripwires: &Tripwires,
     ) -> Vec<Decision> {
+        self.decide_with_broker(now, pressure, procs, tripwires, |_, _| true)
+    }
+
+    fn decide_with_broker(
+        &mut self,
+        now: Instant,
+        pressure: Pressure,
+        procs: &[Proc],
+        tripwires: &Tripwires,
+        mut check: impl FnMut(i32, BrokerCheck) -> bool,
+    ) -> Vec<Decision> {
         let live: HashMap<i32, &Proc> = procs.iter().map(|p| (p.pid, p)).collect();
+        self.relief
+            .retain(|pid, _| live.get(pid).is_some_and(|p| p.role == BROKER));
         self.last_snapshot.retain(|pid, _| live.contains_key(pid));
         self.pending.retain(|pid, _| live.contains_key(pid));
         self.stopping.retain(|pid, _| live.contains_key(pid));
@@ -287,6 +350,12 @@ impl Policy {
             if !tripwires.over(proc) {
                 continue;
             }
+            // Never spend the restart budget or arm SIGKILL on a blocked
+            // or unreachable broker. Recheck ownership after the snapshot.
+            if proc.role == BROKER && !check(pid, BrokerCheck::BeforeStop) {
+                self.relief.entry(pid).or_default().blocked_until = Some(now + TRIM_COOLDOWN);
+                continue;
+            }
             self.stops
                 .entry(proc.role.clone())
                 .or_default()
@@ -304,7 +373,26 @@ impl Policy {
             });
         }
 
+        let soft = tripwires.broker_soft_bytes();
         for proc in &candidates {
+            if proc.role == BROKER {
+                if !tripwires.over(proc) {
+                    self.pending.remove(&proc.pid);
+                }
+                if soft == 0 || proc.footprint < soft {
+                    continue;
+                }
+                if self.pending.contains_key(&proc.pid)
+                    || self.stopping.contains_key(&proc.pid)
+                    || !self
+                        .relief
+                        .entry(proc.pid)
+                        .or_default()
+                        .ready(now, proc.pid, &mut check)
+                {
+                    continue;
+                }
+            }
             if tripwires.over(proc) {
                 self.trip(now, proc, critical, &mut out);
             }
@@ -387,6 +475,9 @@ pub fn explain(
     let over =
         format!("{role} (pid {pid}) is at {footprint_mb} MB, over its {tripwire_mb} MB tripwire.");
     match decision {
+        Decision::Snapshot { .. } if reason == Reason::Tripwire && role == BROKER => format!(
+            "[scoutd] memory tripwire: {over} Recording it; stop requires sustained pressure and drain clearance.{saved} {change}"
+        ),
         Decision::Snapshot { .. } if reason == Reason::Tripwire => format!(
             "[scoutd] memory tripwire: {over} Recording it, then stopping it; its parent restarts it.{saved} {change}"
         ),
@@ -940,7 +1031,242 @@ fn role_availability_component(role: &str) -> &'static str {
     }
 }
 
+// The same instance-scoped UDS as the supervisor. Never fall back to TCP.
+fn broker_socket(config: &WatchConfig) -> PathBuf {
+    let env = |key: &str| {
+        config
+            .env
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.trim().to_owned())
+            .filter(|v| !v.is_empty())
+    };
+    let mode = env("OPENSCOUT_BROKER_SERVICE_MODE").unwrap_or_default();
+    let label = env("OPENSCOUT_SERVICE_LABEL")
+        .or_else(|| env("OPENSCOUT_BROKER_SERVICE_LABEL"))
+        .unwrap_or_else(|| {
+            if mode == "custom" {
+                "app.openscout.custom"
+            } else {
+                "app.openscout"
+            }
+            .into()
+        });
+    let plist = super::home_dir().ok().and_then(|home| {
+        super::installed_service_plist(&home.join("Library/LaunchAgents"), &label, &mode)
+    });
+    super::resolve_broker_socket_path(
+        &config.support_directory,
+        env,
+        plist.as_deref(),
+        super::default_socket_directory,
+    )
+}
+
+// Mirror readLocalAdminKey: no symlinks, devices, foreign or shared keys.
+fn operator_key(config: &WatchConfig) -> Result<[u8; 32], String> {
+    use std::io::Read;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let path = [
+        "OPENSCOUT_LOCAL_ADMIN_KEY_FILE",
+        "OPENSCOUT_ATTRIBUTION_KEY_FILE",
+    ]
+    .iter()
+    .find_map(|name| {
+        config
+            .env
+            .iter()
+            .find(|(k, v)| k == name && !v.trim().is_empty())
+            .map(|(_, v)| PathBuf::from(v.trim()))
+    })
+    .unwrap_or_else(|| {
+        config
+            .support_directory
+            .join("runtime/operator-attribution.key")
+    });
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|e| format!("open operator key: {e}"))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("inspect operator key: {e}"))?;
+    if !meta.is_file()
+        || meta.uid() != unsafe { libc::getuid() }
+        || meta.mode() & 0o077 != 0
+        || meta.len() > 256
+    {
+        return Err("expected an owner-only operator key".into());
+    }
+    let mut text = String::new();
+    file.take(257)
+        .read_to_string(&mut text)
+        .map_err(|e| format!("read operator key: {e}"))?;
+    let value = text.trim();
+    if !hex_id(value) {
+        return Err("invalid operator key".into());
+    }
+    Ok(std::array::from_fn(|i| {
+        u8::from_str_radix(&value[i * 2..i * 2 + 2], 16).unwrap()
+    }))
+}
+
+fn hex_id(s: &str) -> bool {
+    s.len() == 64
+        && s.bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+
+// signLocalAdminRequest in mesh-access-local-auth.ts, scoped to the empty
+// trim POST. Use macOS CommonCrypto; never send the operator key itself.
+fn trim_mac(key: &[u8; 32], destination: &str, ts: u128, nonce: &str) -> String {
+    use sha2::{Digest, Sha256};
+    extern "C" {
+        fn CCHmac(
+            algorithm: u32,
+            key: *const u8,
+            key_len: usize,
+            data: *const u8,
+            len: usize,
+            out: *mut u8,
+        );
+    }
+    const HMAC_SHA256: u32 = 2;
+    let payload = format!(
+        "local-admin:v1\nPOST\n/v1/memory/trim\n{:x}\n{destination}\n{ts}\n{nonce}",
+        Sha256::digest(b"")
+    );
+    let mut mac = [0u8; 32];
+    // SHA-256 writes exactly 32 bytes. Both input slices live through this call.
+    unsafe {
+        CCHmac(
+            HMAC_SHA256,
+            key.as_ptr(),
+            key.len(),
+            payload.as_ptr(),
+            payload.len(),
+            mac.as_mut_ptr(),
+        )
+    };
+    mac.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn post_trim(config: &WatchConfig, socket: &Path, pid: i32) -> Result<serde_json::Value, String> {
+    let key = operator_key(config)?;
+    let node = broker_request(socket, pid, "GET /v1/node", "")?;
+    let destination = node["card"]["keyId"]
+        .as_str()
+        .filter(|id| hex_id(id))
+        .ok_or("missing broker key id")?;
+    let ts = epoch_ms();
+    let mut random = [0u8; 16];
+    unsafe { libc::arc4random_buf(random.as_mut_ptr().cast(), random.len()) };
+    let nonce = format!("{:032x}", u128::from_ne_bytes(random));
+    let mac = trim_mac(&key, destination, ts, &nonce);
+    let headers = format!("x-openscout-local-admin: {mac}\r\nx-openscout-local-admin-ts: {ts}\r\nx-openscout-local-admin-nonce: {nonce}\r\n");
+    let body = broker_request(socket, pid, "POST /v1/memory/trim", &headers)?;
+    if body["pid"] != pid {
+        return Err("broker pid mismatch".into());
+    }
+    Ok(body)
+}
+
+fn broker_request(
+    socket: &Path,
+    pid: i32,
+    target: &str,
+    headers: &str,
+) -> Result<serde_json::Value, String> {
+    use std::io::{Read, Write};
+    use std::os::fd::AsRawFd;
+    use std::os::unix::net::UnixStream;
+    let mut stream =
+        UnixStream::connect(socket).map_err(|e| format!("connect broker socket: {e}"))?;
+    // A stale socket must never trim a different instance.
+    let mut peer: libc::pid_t = 0;
+    let mut size = std::mem::size_of_val(&peer) as libc::socklen_t;
+    if unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_LOCAL,
+            libc::LOCAL_PEERPID,
+            std::ptr::addr_of_mut!(peer).cast(),
+            &mut size,
+        )
+    } != 0
+        || peer != pid
+    {
+        return Err("unexpected broker socket owner".into());
+    }
+    let timeout = Duration::from_secs(2);
+    stream
+        .set_write_timeout(Some(timeout))
+        .map_err(|e| format!("set write timeout: {e}"))?;
+    write!(stream, "{target} HTTP/1.1\r\nHost: localhost\r\n{headers}Content-Length: 0\r\nConnection: close\r\n\r\n")
+        .map_err(|e| format!("send request: {e}"))?;
+    let deadline = Instant::now() + timeout;
+    let mut bytes = Vec::new();
+    let mut buffer = [0; 4096];
+    loop {
+        // Bound the whole response, even if a busy broker trickles bytes.
+        let remaining = deadline
+            .saturating_duration_since(Instant::now())
+            .as_millis() as i32;
+        let mut fd = libc::pollfd {
+            fd: stream.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        if remaining == 0 || unsafe { libc::poll(&mut fd, 1, remaining) } <= 0 {
+            return Err("broker response unavailable before deadline".into());
+        }
+        let n = stream
+            .read(&mut buffer)
+            .map_err(|e| format!("read response: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        bytes.extend_from_slice(&buffer[..n]);
+        if bytes.len() > 65536 {
+            return Err("oversized trim response".into());
+        }
+    }
+    let response = std::str::from_utf8(&bytes).map_err(|e| format!("decode HTTP: {e}"))?;
+    // The broker rate-limits GC, but returns fresh ownership on cooldown.
+    match super::parse_http_status_code(response) {
+        Some(200 | 429) => (),
+        status => return Err(format!("trim HTTP status {status:?}")),
+    }
+    let body: serde_json::Value = serde_json::from_str(&super::health_response_body(response)?)
+        .map_err(|e| format!("decode JSON: {e}"))?;
+    Ok(body)
+}
+
+fn check_broker(config: &WatchConfig, socket: &Path, pid: i32, stage: BrokerCheck) -> bool {
+    let response = post_trim(config, socket, pid);
+    let completed = response.is_ok();
+    let result = response.unwrap_or_else(|error| serde_json::json!({"error":error}));
+    let safe = result["safeToDrain"] == true
+        && result["blockers"]
+            .as_object()
+            .is_some_and(|b| !b.is_empty() && b.values().all(|v| v == false || v == 0));
+    eprintln!(
+        "{}",
+        serde_json::json!({
+            "event": "broker_memory_relief", "stage": format!("{stage:?}"), "pid":pid,
+            "cooldownMs":TRIM_COOLDOWN.as_millis(), "graceMs":TRIM_GRACE.as_millis(),
+            "safeToDrain":safe, "result":result,
+        })
+    );
+    match stage {
+        BrokerCheck::Trim => completed,
+        BrokerCheck::BeforeStop => safe,
+    }
+}
+
 fn run(kq: i32, config: WatchConfig, decisions: Sender<Decision>) {
+    let socket = broker_socket(&config);
     let mut policy = Policy::new(config.root);
     let mut tripwires = TripwireSource::new(config.tripwires_path.clone(), config.env.clone());
     let mut roles = HashMap::new();
@@ -1008,7 +1334,10 @@ fn run(kq: i32, config: WatchConfig, decisions: Sender<Decision>) {
         }
         let tripwires = tripwires.get().clone();
         let now = Instant::now();
-        let made = policy.decide(now, host.pressure, &procs, &tripwires);
+        let made =
+            policy.decide_with_broker(now, host.pressure, &procs, &tripwires, |pid, stage| {
+                check_broker(&config, &socket, pid, stage)
+            });
         let mut top: Option<Vec<Proc>> = None;
         for decision in made {
             let (pid, role, reason) = decision.target();
@@ -1258,7 +1587,7 @@ mod tests {
     fn over_its_tripwire_it_records_then_stops_then_kills_if_it_lingers() {
         let mut policy = Policy::new(1);
         let t = Instant::now();
-        let procs = [proc(2, "scout-broker", 2100)];
+        let procs = [proc(2, "scout-web", 2100)];
         let tw = defaults();
         assert_eq!(
             kinds(&policy.decide(t, Pressure::Normal, &procs, &tw)),
@@ -1279,6 +1608,161 @@ mod tests {
             kinds(&policy.decide(kill_at, Pressure::Normal, &procs, &tw)),
             ["kill"]
         );
+    }
+
+    #[test]
+    fn trim_matches_runtime_local_admin_signature() {
+        // Fixed vector from signLocalAdminRequest with an empty POST body.
+        assert_eq!(
+            trim_mac(
+                &[1; 32],
+                &"ab".repeat(32),
+                1700000000000,
+                "0123456789abcdef"
+            ),
+            "a0b4effe711bf21f1b8123ddb4f0470591577c5716a9f632770097b774767ca8"
+        );
+    }
+
+    #[test]
+    fn trim_uses_the_instance_socket_and_checks_ownership_on_cooldown() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::{fs::OpenOptionsExt, net::UnixListener};
+        let pid = std::process::id() as i32;
+        let dir = PathBuf::from(format!("/tmp/scout-trim-{pid}-{}", epoch_ms()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("broker.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let key = dir.join("key");
+        let mut file = fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&key)
+            .unwrap();
+        file.write_all("01".repeat(32).as_bytes()).unwrap();
+        let config = WatchConfig {
+            root: pid,
+            support_directory: dir.clone(),
+            snapshot_dir: dir.clone(),
+            state_path: dir.clone(),
+            tripwires_path: dir.clone(),
+            env: vec![
+                (
+                    "OPENSCOUT_BROKER_SOCKET_PATH".into(),
+                    path.display().to_string(),
+                ),
+                (
+                    "OPENSCOUT_LOCAL_ADMIN_KEY_FILE".into(),
+                    key.display().to_string(),
+                ),
+            ],
+        };
+        let server = thread::spawn(move || {
+            for (target, status, body) in [
+                (
+                    "GET /v1/node",
+                    200,
+                    serde_json::json!({"card":{"keyId":"ab".repeat(32)}}),
+                ),
+                (
+                    "POST /v1/memory/trim",
+                    429,
+                    serde_json::json!({"pid":pid,"error":"trim_cooldown","safeToDrain":true,"blockers":{"activeFlights":0,"managedWebServer":false}}),
+                ),
+            ] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let lines: Vec<_> = BufReader::new(&stream)
+                    .lines()
+                    .map(Result::unwrap)
+                    .take_while(|line| !line.is_empty())
+                    .collect();
+                assert_eq!(lines[0], format!("{target} HTTP/1.1"));
+                if status == 429 {
+                    assert!(lines
+                        .iter()
+                        .any(|line| line.starts_with("x-openscout-local-admin: ")));
+                }
+                write!(
+                    stream,
+                    "HTTP/1.1 {status} Response\r\nConnection: close\r\n\r\n{body}"
+                )
+                .unwrap();
+            }
+        });
+        assert!(check_broker(
+            &config,
+            &broker_socket(&config),
+            pid,
+            BrokerCheck::BeforeStop
+        ));
+        server.join().unwrap();
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn broker_trims_at_soft_pressure_and_cools_down_even_across_recovery() {
+        let mut policy = Policy::new(1);
+        let t = Instant::now();
+        let mut checks = Vec::new();
+        for (seconds, mb) in [
+            (0, 1535),
+            (1, 1536),
+            (5, 1800),
+            (10, 1000),
+            (30, 1700),
+            (61, 1700),
+        ] {
+            let out = policy.decide_with_broker(
+                t + Duration::from_secs(seconds),
+                Pressure::Normal,
+                &[proc(2, BROKER, mb)],
+                &defaults(),
+                |pid, stage| {
+                    checks.push((seconds, pid, stage));
+                    true
+                },
+            );
+            assert!(out.is_empty());
+        }
+        assert_eq!(
+            checks,
+            [(1, 2, BrokerCheck::Trim), (61, 2, BrokerCheck::Trim)]
+        );
+    }
+
+    #[test]
+    fn broker_requires_sustained_hard_pressure_and_fresh_clearance() {
+        let t = Instant::now();
+        for (mb, safe) in [(1000, true), (2100, false), (2100, true)] {
+            let mut policy = Policy::new(1);
+            let mut checks = Vec::new();
+            let mut sample = |elapsed, size| {
+                kinds(&policy.decide_with_broker(
+                    t + elapsed,
+                    Pressure::Normal,
+                    &[proc(2, BROKER, size)],
+                    &defaults(),
+                    |_, stage| {
+                        checks.push(stage);
+                        stage == BrokerCheck::Trim || safe
+                    },
+                ))
+            };
+            assert!(sample(Duration::ZERO, 2100).is_empty());
+            assert!(sample(Duration::from_secs(9), 2100).is_empty());
+            assert_eq!(sample(TRIM_GRACE, 2100), ["snapshot"]);
+            let due = TRIM_GRACE + STOP_AFTER_SNAPSHOT;
+            let stop = sample(due, mb);
+            if safe && mb >= 2048 {
+                assert_eq!(stop, ["stop"]);
+            } else {
+                assert!(stop.is_empty());
+                assert!(sample(due + KILL_AFTER_STOP, mb).is_empty());
+            }
+            assert_eq!(checks[0], BrokerCheck::Trim);
+            assert_eq!(checks.len(), if mb >= 2048 { 2 } else { 1 });
+        }
     }
 
     #[test]
