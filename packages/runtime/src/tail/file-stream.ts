@@ -66,7 +66,7 @@ export class SessionFiles {
     const projected = changes.flatMap(({ path: name, preview }, index) => {
       const path = this.observe({ path: name, lastTouchedAt: e.ts, state: "modified" }, e.cwd || this.root);
       if (!path) return [];
-      return [{ ...event, id: event.id + ":file:" + index, tool: "Edit", path, write: true,
+      return [{ ...event, id: event.id + ":file:" + index, tool: "Edit", path, write: true, delta: undefined,
         call: index ? "" : event.call, preview: preview.slice(0, 4096) }];
     });
     return projected.length ? projected : [event];
@@ -109,7 +109,11 @@ export class SessionFiles {
     const write = /^(?:Edit|Write|MultiEdit|apply_patch|write_file|replace_file_content|FileChange)$/i.test(tool);
     const path = e.kind === "tool" && target ? this.observe({ path: target, lastTouchedAt: e.ts,
       state: write ? "modified" : "read" }, e.cwd || this.root) : undefined;
-    return { ...event, tool, call, path, write, line: line(raw.startLine ?? input.offset ?? input.startLine),
+    // Keep the harness totals separate from the bounded excerpt. Never forward raw diff metadata.
+    const count = (v: unknown): v is number => Number.isSafeInteger(v) && Number(v) >= 0;
+    const delta = path && write && count(diff.add) && count(diff.del) ? { add: diff.add, del: diff.del } : undefined;
+    return { ...event, tool, call, path, write, model: str(e.model).slice(0, 100) || undefined, delta,
+      line: line(raw.startLine ?? input.offset ?? input.startLine),
       end: line(raw.endLine ?? input.endLine), preview: path ? preview.slice(0, 4096) : undefined };
   }
 

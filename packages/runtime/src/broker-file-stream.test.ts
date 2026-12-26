@@ -15,7 +15,7 @@ test("mesh follow binds a live session to its peer, streams edits while pinned a
     nodeId: "host", control: () => allowed, grantCheckMs: 25,
     forward: async () => { throw Error("no second hop"); },
     readBrief: async () => ({ status: 200, body: { identity: { nodeId: "host", harness: "claude", nativeSessionId: "session" },
-      activity: { state: "working" }, cwd, touchedFiles: [{ path: "a.ts", state: "read", lastTouchedAt: 1 }] } }),
+      activity: { state: "working" }, model: "session-model", cwd, touchedFiles: [{ path: "a.ts", state: "read", lastTouchedAt: 1 }] } }),
     history: async () => [], subscribe: fn => { publish = fn; return () => { stopped = true; }; },
   });
   const peer = (keyId: string, tier: "control" | "observe" = "control"): RuntimeRequestTransportContext =>
@@ -68,7 +68,7 @@ test("mesh follow binds a live session to its peer, streams edits while pinned a
       pending = rest.join("\n");
       return JSON.parse(line!);
     }
-    expect(await next()).toMatchObject({ type: "session" });
+    expect(await next()).toMatchObject({ type: "session", model: "session-model" });
     context = peer("two");
     expect((await post("a.ts")).status).toBe(404);
     context = peer("one");

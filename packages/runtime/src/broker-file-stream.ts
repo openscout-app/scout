@@ -179,7 +179,7 @@ export function createFileStreamHandler(deps: Deps) {
     const piping = pipeWebResponseToNode(new Response(body, {
       headers: { "content-type": "application/x-ndjson", "cache-control": "no-store" },
     }), response, { abort: end });
-    send({ type: "session", ref: cmd.ref, title: b.title, state: b.activity.state, files: [...files.files.values()] });
+    send({ type: "session", ref: cmd.ref, title: b.title, model: b.model?.slice(0, 100), state: b.activity.state, files: [...files.files.values()] });
     void history(session, harness).then(events => {
       for (const e of events) project(e, false);
     }).catch(() => send({ type: "history_unavailable" }));

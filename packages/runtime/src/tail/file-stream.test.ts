@@ -22,6 +22,19 @@ test("a session only admits structured project touches and projects public tool 
   expect(s.project({ ...event, kind: "assistant", raw: { payload: { type: "reasoning" } } })).toBeUndefined();
 });
 
+test("file events carry the turn model and reported line counts independently of preview length", () => {
+  const s = new SessionFiles("/proj", "antigravity", "x");
+  const event = { kind: "tool", source: "antigravity", sessionId: "x", id: "e", ts: 1, cwd: "/proj",
+    summary: "Edit", model: "turn-model" } as TailEvent;
+  const edit = (add: unknown, tool = "Edit") => s.project({ ...event, raw: { tool, path: "a.ts",
+    diff: { add, del: 0, preview: "+line", private: "hidden" } } });
+  expect(edit(140)).toMatchObject({ path: "a.ts", model: "turn-model", preview: "+line", delta: { add: 140, del: 0 } });
+  expect(JSON.stringify(edit(140))).not.toContain("hidden");
+  for (const bad of [edit(-1), edit(0.5), edit("3"), edit(7, "Read")]) {
+    expect(JSON.stringify(bad)).not.toContain('"delta"');
+  }
+});
+
 test("snapshots follow replacements and recreation, stop on cancellation and refuse non-source reads", async () => {
   const root = await mkdtemp(join(tmpdir(), "file-stream-"));
   const abort = new AbortController();
