@@ -350,7 +350,7 @@ export {
 
 const MODULE_DIRECTORY = dirname(fileURLToPath(import.meta.url));
 const OPENSCOUT_REPO_ROOT = resolve(MODULE_DIRECTORY, "..", "..", "..");
-const DEFAULT_LOCAL_AGENT_HARNESS: AgentHarness = "claude";
+const DEFAULT_LOCAL_AGENT_HARNESS = "claude" satisfies AgentHarness;
 
 function resolveRelayHub(): string {
   return resolveOpenScoutSupportPaths().relayHubDirectory;
@@ -2134,10 +2134,10 @@ export async function updateLocalAgentConfig(
     defaultHarness: nextHarness,
     harnessProfiles: {
       ...(record.harnessProfiles ?? {}),
-      [normalizeManagedHarness(input.runtime.harness, "claude")]: {
+      [normalizeManagedHarness(input.runtime.harness, DEFAULT_LOCAL_AGENT_HARNESS)]: {
         cwd,
         transport: nextTransport,
-        sessionId: normalizeTmuxSessionName(input.runtime.sessionId, `${agentId}-${normalizeManagedHarness(input.runtime.harness, "claude")}`),
+        sessionId: normalizeTmuxSessionName(input.runtime.sessionId, `${agentId}-${normalizeManagedHarness(input.runtime.harness, DEFAULT_LOCAL_AGENT_HARNESS)}`),
         launchArgs: nextLaunchArgs,
         ...(nextPermissionProfile ? { permissionProfile: nextPermissionProfile } : {}),
       },
