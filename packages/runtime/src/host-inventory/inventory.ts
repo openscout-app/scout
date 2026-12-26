@@ -45,6 +45,7 @@ import {
   classifyScoutProcessCommand,
   DEFAULT_SCOUT_DESKTOP_APP_PATH,
   isRetiredScoutLaunchdLabel,
+  isScoutDeskChildWorkerCommand,
   RETIRED_SCOUT_APP_NAMES,
   RETIRED_SCOUT_MENU_EXECUTABLE_NAME,
   RETIRED_SCOUT_MENU_HELPER_RELATIVE,
@@ -843,7 +844,7 @@ async function inspectDesk(deps: HostInventoryDeps, desktop: DesktopObservation,
 
   if (processes) {
     for (const record of processes) {
-      if (classifyScoutProcessCommand(record.args) !== "desk") continue;
+      if (classifyScoutProcessCommand(record.args) !== "desk" || isScoutDeskChildWorkerCommand(record.args)) continue;
       const path = bundleExecutablePath(record, SCOUT_DESK_EXECUTABLE_NAME);
       result.processes.push(toHostProcess(deps, record, "desk", path, installedExecutables && desktop.installed ? installedExecutables : null, now));
     }

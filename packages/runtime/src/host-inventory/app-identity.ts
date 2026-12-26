@@ -235,6 +235,13 @@ const HELPER_COMMANDS: Array<[RegExp, ScoutProcessKind]> = [
   [/\.app\/Contents\/Frameworks\/Scout(?: Desktop)? Helper(?: \([^)]*\))?\.app\/Contents\/MacOS\//, "desktop-helper"],
 ];
 
+const DESK_CHILD_WORKER_FLAG = /\s--fab-(?:mic-worker|hyper-guard)(?:\s|$)/;
+
+/** True when a `scout-desk` process is a child worker subprocess rather than the menu bar app itself. */
+export function isScoutDeskChildWorkerCommand(commandLine: string): boolean {
+  return DESK_CHILD_WORKER_FLAG.test(commandLine);
+}
+
 /**
  * What a running Scout helper process is, from its command line (`ps -o
  * args=`), by bundle layout: a path with spaces in it still matches. Whether it
