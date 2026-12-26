@@ -382,15 +382,22 @@ describe("contracted tracker dispatch", () => {
     expect(h.timers).toHaveLength(0);
   });
 
-  test("a changed green probe updates the work but waits for requester acceptance", async () => {
+  test("a green probe hands review to the requester and a new failure returns work to the writer", async () => {
     const work = contractedWork();
-    const h = createTestHarness({ work, probe: async () => ({ state: "succeeded", summary: "OK", digest: "green" }) });
+    let green = true;
+    const h = createTestHarness({ work, probe: async () => green
+      ? { state: "succeeded", summary: "OK", digest: "green" }
+      : { state: "failed", summary: "Failed again", digest: "new-failure" } });
     h.runner.start();
     const action = await h.runner.create({ probe, recordId: work.id, callback: { wakeAgent: "agent-a", wakeOn: "always" } });
     await h.runner.checkDue();
     expect(h.actions.get(action.id)?.metadata?.wakeGate).toMatchObject({ reason: "awaiting_acceptance", verdict: "review" });
     expect(work.nextMoveOwnerId).toBe("operator");
     expect(h.wakes).toHaveLength(0);
+    green = false;
+    await settle(h, work.id);
+    expect(h.wakes).toHaveLength(1);
+    expect(work.nextMoveOwnerId).toBe(work.runContract.writer.ownerId);
   });
 
   test("enforces runContract operatorPostsPerDay across separate trackers and suppresses desk alerts when capped", async () => {
