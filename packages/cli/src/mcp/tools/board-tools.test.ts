@@ -346,6 +346,15 @@ test("Codex keeps lean handoffs while the directory exposes only the local revie
     });
     await withClient(server, async client => {
       const names = (await client.listTools()).tools.map(t => t.name).sort();
+      const instructions = client.getInstructions() ?? "";
+      if (directory) {
+        expect(instructions).not.toContain("scout work --swarm");
+        expect(instructions).not.toContain("scout-swarm/SKILL.md");
+      } else {
+        expect(instructions).toContain("scout work --swarm");
+        expect(instructions).toContain("scout-swarm/SKILL.md");
+        expect(instructions).not.toContain("work_start");
+      }
       const daily = describeLocalMcpProfile("codex", {}).tools;
       const optional = ["query", "ask", "reply", "wait", "execute"];
       for (const name of optional) expect(names.includes(name)).toBe(!directory);

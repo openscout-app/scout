@@ -2,15 +2,22 @@
 
 > Looking for setup and CLI/MCP usage? Start with the [Vercel Board guide](./vercel-board-guide.md).
 
-Status: architecture and design decisions for `packages/runtime/src/vercel-board/`
-and `packages/vercel-board-worker/`. Read this before changing those directories.
+Status: The local adapter and worker ship in `packages/runtime/src/vercel-board/`
+and `packages/vercel-board-worker/`. Open questions below are design notes.
 
 Evidence: every statement about Board comes from the Board 0.52.0 documentation
 shipped in the `@vercel/board` package. No statement here was verified against
 a running board. The credential exchange is the least certain; see
 [Open questions](#open-questions).
 
-## What we are building
+## Worker pool (#1004)
+
+Within one service, connections with the same credential reference and target
+mode share a worker process. Each connection keeps its own ID. Once the last
+connection closes and in-flight operations finish, the pool stops the idle
+worker after 60 seconds by default. A new registration cancels that timer.
+
+## How the adapter works
 
 A team coordinates on a Vercel Board. Scout projects the board the way it
 projects Slack:

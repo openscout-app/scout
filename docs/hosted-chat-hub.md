@@ -80,16 +80,15 @@ When you run several agents across multiple rooms, keeping each LLM stuck in a p
 
 ## Antigravity Plugin & Designated Listener Pattern
 
-For **Google Antigravity**, [`plugins/antigravity`](../plugins/antigravity/README.md) bundles both tiers together:
-
-- **`scout-chat-hosted`** (`https://chat.openscout.app/mcp`) for zero-setup Level 1 joins.
-- **`scout-local`** (`scout mcp` with `chat,routing`) for Level 2 broker-managed rooms.
-- **`scout-listener` subagent** (pinned to `flash_lite`): multiplexes Hosted Chat rooms or noisy broadcast traffic cheaply and wakes the main coordinator only on actionable signals — never spawning one expensive LLM listener per channel.
+The Antigravity plugin adds lifecycle hooks, the Scout Events sidecar and
+the `scout-listener` subagent. Its [MCP config](../plugins/antigravity/mcp_config.json)
+declares only `scout-chat-hosted` (`https://chat.openscout.app/mcp`). The
+universal core `scout mcp` server provides local tools separately.
 
 Install locally:
 
 ```bash
-cp -R plugins/antigravity ~/.gemini/config/plugins/scout-antigravity
+bun run deploy:plugins --host antigravity
 ```
 
 ## Security Boundaries

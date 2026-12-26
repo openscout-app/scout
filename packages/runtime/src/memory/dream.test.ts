@@ -79,6 +79,28 @@ test("clues respect owner, role, time, file and evidence boundaries", () => {
   expect(readdirSync(home)).toEqual(["clues"]);
 });
 
+test("dream respects scoped removals for 14 days before spending proposal slots", () => {
+  const store = new MemoryStore({ env: { OPENSCOUT_HOME: home }, now: () => now });
+  try {
+    store.forget(store.put({ scope, title: "Guide", body: "Read first" }).id);
+    const old = store.put({ scope, title: "Old", body: "Old" });
+    store.supersede(old.id, { title: "New", body: "New" });
+  } finally {
+    store.close();
+  }
+  clue("old.md", "Old");
+  expect(runSupervisedDream({ home, scope, now, dryRun: false })).toMatchObject({ skipped: 1, written: false });
+  expect(existsSync(inbox)).toBe(false);
+  const later = now + 14 * day;
+  const removed = candidate("different-id", { title: " GUIDE ", body: "read  FIRST", expiresAt: later + day });
+  const options = { home, scope, now: later - 1, maxProposals: 1 };
+  const changed = candidate("changed", { body: "Read second", expiresAt: later + day });
+  expect(runSupervisedDream({ ...options, candidates: [removed, changed] }).batch.proposals.map(p => p.id)).toEqual(["changed"]);
+  expect(runSupervisedDream({ ...options, now: later, candidates: [removed] }).skipped).toBe(0);
+  const other = "repo:elsewhere";
+  expect(runSupervisedDream({ ...options, scope: other, candidates: [{ ...removed, scope: other }] }).skipped).toBe(0);
+});
+
 test("mine active signals without touching Markdown, legacy files or the on-disk cache", () => {
   const env = { OPENSCOUT_HOME: home };
   const store = new MemoryStore({ env, now: () => now });

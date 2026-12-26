@@ -31,8 +31,19 @@ import { resolveOpenScoutSetupContextRoot } from "@openscout/runtime/setup";
 
 import { readScoutBrokerNode } from "../../lib/core/broker/transport.ts";
 import { resolveScoutBrokerUrl } from "../../lib/core/broker/url.ts";
+import {
+  createWebProvenanceDeps,
+  readWebServerStatus,
+  useWebServer,
+  type WebProvenanceDeps,
+  type WebServerChoice,
+  type WebServerNextStep,
+  type WebServerStatus,
+  type WebServerUse,
+} from "../../lib/host/web-provenance.ts";
 import type { ScoutCommandContext } from "../context.ts";
 import { ScoutCliError } from "../errors.ts";
+import { hasHelpFlagBeforeSeparator } from "../help-flag.ts";
 
 type ScoutServerMode = "openscout-web";
 type ScoutServerAction = "start" | "restart" | "open" | "caddyfile" | "edge" | "trust";
@@ -77,6 +88,8 @@ export function renderServerCommandHelp(): string {
     "scout server — Scout web UI (Bun runtime)",
     "",
     "Usage:",
+    "  scout server status [--json]",
+    "  scout server use <bundled|checkout> [--path <path>] [--cwd <dir>] [--dry-run] [--json]",
     "  scout server start [options]",
     "  scout server restart [options]",
     "  scout server open [options]",
@@ -86,6 +99,13 @@ export function renderServerCommandHelp(): string {
     "  scout server control-plane open [options]  # deprecated alias for `scout server open`",
     "",
     "Subcommands:",
+    "  status             Show the running web server and where its entry comes from. Reads only.",
+    "  use bundled        Serve the web app inside Scout Desktop, or inside --path <Scout.app>.",
+    "  use checkout       Serve the web app of the checkout at --path, or at or above --cwd.",
+    "                     `use` sets the entry in legacy-app-services.json and removes an",
+    "                     OPENSCOUT_WEB_SERVER_ENTRY override from the launch agent. It",
+    "                     restarts nothing: it prints the command that applies the change.",
+    "                     --dry-run prints the change and writes nothing.",
     "  start              Start the Scout web UI server.",
     "  restart            Restart the Scout web UI server via the broker service.",
     "  open               Open the Scout web UI (starts server on demand if needed).",
@@ -111,8 +131,9 @@ export function renderServerCommandHelp(): string {
     "                    Additional trusted API host; may be repeated",
     "  --trusted-origin URL",
     "                    Additional trusted browser origin; may be repeated",
-    "  --cwd DIR         Workspace / setup root (optional override OPENSCOUT_SETUP_CWD)",
-    "  --path PATH       Browser path for `open` (default /)",
+    "  --cwd DIR         Workspace / setup root (optional override OPENSCOUT_SETUP_CWD);",
+    "                    for `use checkout`, where to look for the checkout",
+    "  --path PATH       Browser path for `open` (default /); app, directory or server file for `use`",
     "",
     "Requires `bun` on PATH.",
   ].join("\n");
@@ -934,9 +955,104 @@ function renderServerControlResult(action: "start" | "restart", status: ScoutWeb
   return `${verb} Scout web at ${status.webUrl} (${ownership}).`;
 }
 
-export async function runServerCommand(context: ScoutCommandContext, args: string[]): Promise<void> {
-  if (args.length === 0 || args[0] === "help" || args[0] === "--help" || args[0] === "-h") {
+export function parseServerUseArgs(args: string[], cwd: string): WebServerChoice {
+  const usage = "Usage: scout server use <bundled|checkout> [--path <path>] [--cwd <dir>] [--dry-run] [--json]";
+  const modes: string[] = [];
+  let path: string | null = null;
+  let from = cwd;
+  let dryRun = false;
+  for (let index = 0; index < args.length; index += 1) {
+    const [flag, inline] = args[index]!.startsWith("--") ? splitFlag(args[index]!) : [args[index]!, undefined];
+    if (flag === "--dry-run" && inline === undefined) {
+      dryRun = true;
+    } else if (flag === "--path" || flag === "--cwd") {
+      const value = inline ?? args[++index];
+      if (!value) throw new ScoutCliError(`${flag} requires a value`);
+      if (flag === "--path") path = value;
+      else from = resolve(cwd, value);
+    } else if (flag.startsWith("-")) {
+      throw new ScoutCliError(`unknown option: ${args[index]}. ${usage}`);
+    } else {
+      modes.push(flag);
+    }
+  }
+  const [mode] = modes;
+  if (modes.length !== 1 || (mode !== "bundled" && mode !== "checkout")) {
+    throw new ScoutCliError(`${modes.length ? `cannot use ${modes.join(" ")}` : "missing which web server to use"}. ${usage}`);
+  }
+  return { mode, path, cwd: from, dryRun };
+}
+
+function splitFlag(argument: string): [string, string | undefined] {
+  const at = argument.indexOf("=");
+  return at < 0 ? [argument, undefined] : [argument.slice(0, at), argument.slice(at + 1)];
+}
+
+function renderNextStep(next: WebServerNextStep): string {
+  return `next      ${next.command ? `${next.command}\n          ` : ""}${next.reason}`;
+}
+
+export function renderWebServerStatus(status: WebServerStatus): string {
+  const facts = [
+    status.pid === null ? null : `pid ${status.pid}`,
+    status.managed === null ? "the runtime did not answer" : status.state !== "running" ? null
+      : status.managed ? "broker-managed" : "outside broker management",
+  ].filter(Boolean).join(", ");
+  const { config, serviceDefinition: definition } = status;
+  const lines = [
+    `Scout web is ${status.state === "unknown" ? "in an unknown state" : status.state}${facts ? ` (${facts})` : ""}.`,
+    `url       ${status.url}`,
+    `source    ${status.provenance ?? "none"}${status.provenance === "override" && status.entryKind ? ` (${status.entryKind})` : ""}`,
+    `entry     ${status.entry ?? (status.provenance === "override" ? "none; an empty OPENSCOUT_WEB_SERVER_ENTRY turns web off" : "none configured")}`,
+    `config    ${config.path ?? "unknown"}: ${config.error ?? config.entry ?? "no web entry"}`,
+  ];
+  if (definition.entry !== null) lines.push(`override  ${definition.path ?? "the runtime's environment"}: OPENSCOUT_WEB_SERVER_ENTRY=${definition.entry}`);
+  if (definition.state === "unknown") lines.push(`warning   ${definition.path ?? "The service definition"} could not be read, so it may override the entry.`);
+  for (const finding of status.findings) {
+    lines.push(`warning   ${finding.code === "web.provenance-conflict"
+      ? "The override and the config name different servers, and the override wins. Keep one: `scout server use bundled` or `scout server use checkout --path <dir>`."
+      : finding.message}`);
+  }
+  if (status.next) lines.push(renderNextStep(status.next));
+  return lines.join("\n");
+}
+
+export function renderWebServerUse(result: WebServerUse): string {
+  const { config, serviceDefinition: definition } = result;
+  const described = (value: { provenance: string | null; entry: string | null }) =>
+    value.entry ? `${value.provenance} ${value.entry}` : "none";
+  const lines = [
+    !result.changed ? `Scout web already uses the ${result.after.provenance} server. Nothing to change.`
+      : result.dryRun ? `Dry run: Scout web would use the ${result.after.provenance} server. Nothing was written.`
+      : `Scout web is set to the ${result.after.provenance} server.`,
+    `before    ${described(result.before)}`,
+    `after     ${described(result.after)}`,
+    `config    ${config.path}: ${config.changed ? `web.entry ${config.before ?? "(unset)"} -> ${config.after}` : "unchanged"}`,
+  ];
+  if (definition) lines.push(`override  ${definition.path}: ${definition.variable}=${definition.before} -> removed`);
+  if (result.next) lines.push(renderNextStep(result.next));
+  return lines.join("\n");
+}
+
+export async function runServerCommand(
+  context: ScoutCommandContext,
+  args: string[],
+  provenanceDeps: (env: NodeJS.ProcessEnv) => WebProvenanceDeps = createWebProvenanceDeps,
+): Promise<void> {
+  if (args.length === 0 || args[0] === "help" || args[0] === "--help" || args[0] === "-h"
+    || ((args[0] === "status" || args[0] === "use") && hasHelpFlagBeforeSeparator(args))) {
     context.output.writeText(renderServerCommandHelp());
+    return;
+  }
+
+  if (args[0] === "status") {
+    if (args.length > 1) throw new ScoutCliError(`unexpected arguments for server status: ${args.slice(1).join(" ")}`);
+    context.output.writeValue(await readWebServerStatus(provenanceDeps(context.env)), renderWebServerStatus);
+    return;
+  }
+  if (args[0] === "use") {
+    const choice = parseServerUseArgs(args.slice(1), context.cwd);
+    context.output.writeValue(await useWebServer(provenanceDeps(context.env), choice), renderWebServerUse);
     return;
   }
 

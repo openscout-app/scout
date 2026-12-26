@@ -1,9 +1,8 @@
 # Lifecycle: one hub, many spokes
 
-Status: direction. The design for local harnesses is in
-[specs/lifecycle-hooks.md](./specs/lifecycle-hooks.md), and step 1 is being
-built. Nothing for cloud agents is designed yet. This page says how both should
-fit together, so later work does not have to rediscover it.
+Status: Local lifecycle hooks ship in `packages/runtime/src/lifecycle/`. See
+[Lifecycle hooks](specs/lifecycle-hooks.md) for the design. Cloud integration
+remains a direction, not a shipped guarantee.
 
 ## The idea
 

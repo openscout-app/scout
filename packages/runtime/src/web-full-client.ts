@@ -78,4 +78,9 @@ export function readBundledScoutVersion(distDirectory: string): string | null {
 }
 
 // Reuse the existing explicit app-entry selector; do not rediscover app trees.
-export { resolveLegacyWebEntry } from "./legacy-app-services.js";
+export {
+  planLegacyWebEntry,
+  resolveLegacyWebEntry,
+  writeLegacyWebEntry,
+  type LegacyWebEntryChange,
+} from "./legacy-app-services.js";

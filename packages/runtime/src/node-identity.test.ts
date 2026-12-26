@@ -1,9 +1,9 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { describe, expect, test } from "bun:test";
 
+import { testTempDir } from "./test-support/temp-directory.js";
 import {
   buildSignedNodeCard,
   canonicalJson,
@@ -29,7 +29,7 @@ import { MESH_PQ_REQUESTS_CAPABILITY, nativeMlDsa65Available, nodeCardPostQuantu
 import { testNodeIdentity } from "./test-helpers/pq-node-identity.js";
 
 function tempSupportDirectory(): string {
-  return mkdtempSync(join(tmpdir(), "openscout-node-identity-test-"));
+  return testTempDir("openscout-node-identity-test-");
 }
 
 describe("node identity", () => {

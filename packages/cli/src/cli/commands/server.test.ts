@@ -3,13 +3,19 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, test } from "bun:test";
 
+import type { WebProvenanceDeps, WebServerStatus } from "../../lib/host/web-provenance.ts";
+import { createScoutCommandContext } from "../context.ts";
 import {
   normalizeServerOpenPath,
+  parseServerUseArgs,
   requestScoutWebControl,
   renderServerCommandHelp,
+  renderWebServerStatus,
+  renderWebServerUse,
   resolveBunExecutable,
   resolveScoutWebServerEntry,
   resolveServerBrowserUrl,
+  runServerCommand,
   withLiveBrokerInternalUrl,
 } from "./server.ts";
 
@@ -150,6 +156,64 @@ describe("server command helpers", () => {
   });
 });
 
+
+describe("server status and use", () => {
+  const status: WebServerStatus = {
+    state: "running", observedBy: "runtime", url: "http://127.0.0.1:43120", port: 43120, pid: 42, managed: true,
+    provenance: "override", entry: "/work/ui/packages/web/server/index.ts", entryKind: "checkout",
+    config: { path: "/state/legacy-app-services.json", entry: "/Applications/Scout.app/web.mjs", error: null },
+    serviceDefinition: { path: "/agents/app.openscout.plist", state: "installed", entry: "/work/ui/packages/web/server/index.ts" },
+    findings: [{ code: "web.provenance-conflict", facet: "web", verdict: "drift", message: "long", actions: [] }],
+    next: null,
+  };
+
+  test("parses which server to use, and refuses anything else", () => {
+    expect(parseServerUseArgs(["bundled"], "/here")).toEqual({ mode: "bundled", path: null, cwd: "/here", dryRun: false });
+    expect(parseServerUseArgs(["--dry-run", "checkout", "--path=../ui", "--cwd", "sub"], "/here"))
+      .toEqual({ mode: "checkout", path: "../ui", cwd: "/here/sub", dryRun: true });
+    expect(() => parseServerUseArgs([], "/here")).toThrow("missing which web server to use");
+    expect(() => parseServerUseArgs(["external"], "/here")).toThrow("cannot use external");
+    expect(() => parseServerUseArgs(["bundled", "checkout"], "/here")).toThrow("cannot use bundled checkout");
+    expect(() => parseServerUseArgs(["bundled", "--path"], "/here")).toThrow("--path requires a value");
+    expect(() => parseServerUseArgs(["bundled", "--force"], "/here")).toThrow("unknown option: --force");
+  });
+
+  test("help documents both, and asking for it inspects nothing", async () => {
+    const lines: string[] = [];
+    const context = createScoutCommandContext({ stdout: (line) => lines.push(line) });
+    const refuse = (): WebProvenanceDeps => { throw new Error("inspected"); };
+    await runServerCommand(context, ["status", "--help"], refuse);
+    await runServerCommand(context, ["use", "bundled", "--help"], refuse);
+    expect(lines).toEqual([renderServerCommandHelp(), renderServerCommandHelp()]);
+    expect(lines[0]).toContain("scout server status [--json]");
+    expect(lines[0]).toContain("scout server use <bundled|checkout> [--path <path>] [--cwd <dir>] [--dry-run] [--json]");
+    await expect(runServerCommand(context, ["status", "now"], refuse)).rejects.toThrow("unexpected arguments for server status: now");
+  });
+
+  test("status names the source, the override and how to settle a conflict", () => {
+    const text = renderWebServerStatus(status);
+    expect(text).toStartWith("Scout web is running (pid 42, broker-managed).\nurl       http://127.0.0.1:43120\nsource    override (checkout)");
+    expect(text).toContain("override  /agents/app.openscout.plist: OPENSCOUT_WEB_SERVER_ENTRY=/work/ui/packages/web/server/index.ts");
+    expect(text).toContain("`scout server use bundled` or `scout server use checkout --path <dir>`");
+    expect(renderWebServerStatus({ ...status, state: "stopped", managed: null, pid: null, provenance: null, entry: null }))
+      .toStartWith("Scout web is stopped (the runtime did not answer).");
+  });
+
+  test("a dry run says nothing was written and shows each change", () => {
+    const text = renderWebServerUse({
+      mode: "bundled", dryRun: true, changed: true,
+      before: { provenance: "override", entry: "/old.ts" }, after: { provenance: "bundled", entry: "/new.mjs" },
+      config: { path: "/state/legacy-app-services.json", changed: true, before: null, after: "/new.mjs" },
+      serviceDefinition: { path: "/agents/app.openscout.plist", variable: "OPENSCOUT_WEB_SERVER_ENTRY", before: "/old.ts", after: null },
+      next: { command: "scout service restart", reason: "Because." },
+    });
+    expect(text).toContain("Nothing was written.");
+    expect(text).toContain("before    override /old.ts\nafter     bundled /new.mjs");
+    expect(text).toContain("web.entry (unset) -> /new.mjs");
+    expect(text).toContain("OPENSCOUT_WEB_SERVER_ENTRY=/old.ts -> removed");
+    expect(text).toContain("next      scout service restart");
+  });
+});
 
 test("web startup requires the apps' explicit server entry and refuses stale fallback", () => {
   const root = mkdtempSync(join(tmpdir(), "scout-app-web-"));

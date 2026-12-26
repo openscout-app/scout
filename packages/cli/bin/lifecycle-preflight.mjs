@@ -351,7 +351,7 @@ export const SETUP_HELP = [
   "  scout setup permissions [--server <name>]",
   "  scout setup telemetry [--status | --dry-run | --apply] [--endpoint <url>]",
   "",
-  "Configure project discovery, install bundled skills (scout, scout-computer, scout-skills),",
+  "Configure project discovery, install bundled skills (scout, scout-computer, scout-skills, scout-swarm),",
   "register Scout MCP for detected hosts (skip with --no-mcp), and start the local broker.",
   "Use --dry-run with Bun to preview setup writes and skips without changing the host.",
   "Private app readiness is not required. Repeat --source-root to add workspace roots.",
