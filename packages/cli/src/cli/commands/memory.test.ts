@@ -278,7 +278,7 @@ describe("scout memory", () => {
       "--tags", "ports,dev", "--pinned", "--source", "commit abc123", "--trust", "receipt"]);
     expect(entry).toMatchObject({ scope: "project:scout", title: "Dev ports", tags: ["ports", "dev"], pinned: true, trust: "receipt", sourceRef: "commit abc123" });
 
-    expect(await json(["get", entry.id])).toEqual(entry);
+    expect(await json(["get", entry.id])).toEqual({ ...entry, revision: expect.stringMatching(/^[a-f0-9]{64}$/) });
     expect((await json(["list", "--scope", "project:scout"])).entries.map((e: any) => e.id)).toEqual([entry.id]);
     expect((await json(["list", "--scope", "operator"])).entries).toEqual([]);
     const search = await json(["search", "runtime", "24400", "--limit", "5"]);
@@ -294,12 +294,14 @@ describe("scout memory", () => {
 
   test("supersede and forget", async () => {
     const old = await json(["put", "--scope", "operator", "--title", "Editor", "--body", "vim"]);
-    const result = await json(["supersede", old.id, "--title", "Editor", "--body", "helix", "--source", "operator"]);
+    const { revision } = await json(["get", old.id]);
+    const result = await json(["supersede", old.id, "--if-revision", revision, "--title", "Editor", "--body", "helix", "--source", "operator"]);
     expect(result.superseded.supersededBy).toBe(result.entry.id);
     expect((await json(["list"])).entries.map((e: any) => e.id)).toEqual([result.entry.id]);
     expect((await json(["list", "--include-superseded"])).entries.length).toBe(2);
     expect((await json(["search", "vim", "--include-superseded"])).hits.map((h: any) => h.id)).toEqual([old.id]);
 
+    await expect(run(["forget", result.entry.id, "--if-revision", revision])).rejects.toThrow(/read it again/);
     const forgotten = await json(["forget", result.entry.id]);
     expect(forgotten.forgottenAt).toEqual(expect.any(Number));
     expect((await json(["list"])).entries).toEqual([]);
