@@ -129,6 +129,7 @@ import { SCOUT_NODE_STATE_CALLER_TIER_CAPABILITY, SCOUT_SESSION_INPUT_RECEIPTS_C
 import type { WorkItemRecord } from "@openscout/protocol";
 import { createScoutRuntime } from "@openscout/adapters";
 import { MeshForwarder } from "@openscout/mesh";
+import { createV2HttpMount } from "./v2-http-mount.js";
 import { createV2MeshBridge, loadOrCreateV2MeshIdentity } from "./v2-mesh-bridge.js";
 import { invokeLocalEndpointViaV2, isV2StructuredTransport } from "./v2-invocation-bridge.js";
 import { deliverSessionInputViaV2 } from "./v2-session-input-bridge.js";
@@ -3594,6 +3595,7 @@ const sandboxManager = new SandboxManager({
 
 let v2Runtime: ReturnType<typeof createScoutRuntime> | null = null;
 let v2MeshBridge: ReturnType<typeof createV2MeshBridge> | null = null;
+let v2HttpMount: ReturnType<typeof createV2HttpMount> | null = null;
 try {
   const v2MeshIdentity = loadOrCreateV2MeshIdentity(nodeId, join(controlHome, "v2-mesh-identity.json"));
   v2Runtime = createScoutRuntime({
@@ -3611,12 +3613,14 @@ try {
     runtime: v2Runtime,
     ...(typeof v2MeshListenPort === "number" && Number.isFinite(v2MeshListenPort) ? { listenPort: v2MeshListenPort } : {}),
   });
+  v2HttpMount = createV2HttpMount({ pipeline: v2Runtime.pipeline });
 } catch (v2BootError) {
   console.warn(
     `[broker] v2 runtime initialized in degraded fallback mode: ${v2BootError instanceof Error ? v2BootError.message : String(v2BootError)}`,
   );
   v2Runtime = null;
   v2MeshBridge = null;
+  v2HttpMount = null;
 }
 
 const localInvocationService = new BrokerLocalInvocationService({
@@ -8595,6 +8599,9 @@ async function routeBrokerHttpRequest(
       }, request, response);
       return;
     }
+  }
+  if (v2HttpMount && await v2HttpMount(request as never, response as never, unixListener)) {
+    return;
   }
   if (spineBridge && await spineBridge.handleNodeRequest(request, response)) {
     return;
