@@ -72,6 +72,24 @@ describe("scout memory", () => {
     }
   });
 
+  test("history filters, guarded undo and terminal-only redaction", async () => {
+    const put = ["put", "--scope", "operator", "--title", "Note", "--body", "orchard"];
+    const { id } = await json(put);
+    await json(["forget", id]);
+    const history = ["history", "--scope", "operator", "--id", id, "--limit", "1"];
+    const { mutations } = await json(history);
+    expect(mutations).toHaveLength(1);
+    const { mutationId, afterRevision } = mutations[0];
+    await expect(run(["redact", mutationId], "json", { AI_AGENT: "1" }, true)).rejects.toThrow(/operator terminal/);
+    expect((await json(["undo", mutationId, "--if-revision", afterRevision])).forgottenAt).toBeNull();
+    await json(["forget", id]);
+    const target = (await json(history)).mutations[0].mutationId;
+    await run(["redact", target], "json", {}, true);
+    await expect(run(["undo", target])).rejects.toThrow(/redacted/);
+    await json([...put, "--no-undo"]);
+    expect((await json(["history"])).mutations[0].undoable).toBe(false);
+  });
+
   test("policy requires a direct terminal, not claimed identities or a TTY inside a turn", async () => {
     const scope = "room:demo";
     const policy = ["policy", "--scope", scope];

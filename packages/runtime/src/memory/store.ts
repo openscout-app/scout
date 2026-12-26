@@ -3,6 +3,8 @@ import { createHash, randomBytes } from "node:crypto";
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
+import { MemoryLedger, type MemoryMutation } from "./ledger.js";
+export type { MemoryMutation } from "./ledger.js";
 import { Database } from "bun:sqlite";
 
 import {
@@ -75,6 +77,7 @@ export type MemoryEntry = {
 };
 
 export type MemoryPutInput = {
+  sensitive?: boolean;
   scope: string;
   workspaceId?: string;
   ownerId?: string;
@@ -92,6 +95,7 @@ export type MemoryPutInput = {
 };
 
 export type MemorySupersedeInput = {
+  sensitive?: boolean;
   ifRevision?: string;
   title: string;
   body: string;
@@ -1240,6 +1244,86 @@ export class MemoryStore {
     }
   }
 
+  private ledger(now: number) {
+    const dir = this.dir;
+    if (dir === null) throw new MemoryValidationError("no_memory_dir", "History requires a Markdown directory.");
+    return new MemoryLedger(dir, this.writer, now, file => Boolean(checkMemoryPath(dir, file)));
+  }
+
+  history(options: { scope?: string; entryId?: string; limit?: number } = {}): MemoryMutation[] {
+    const scope = options.scope === undefined ? undefined : parseMemoryScope(options.scope);
+    const limit = clampLimit(options.limit, 100, 20);
+    return this.write(() => this.ledger(this.now()).history(item =>
+      (!scope || item.scope === scope) && (options.entryId === undefined ||
+        item.entryId === options.entryId || item.replacementId === options.entryId), limit));
+  }
+
+  redact(mutationId: string): MemoryMutation {
+    if (this.writer.kind !== "operator") {
+      throw new MemoryValidationError("operator_required", "Only a direct operator terminal can redact memory history.");
+    }
+    return this.write(() => this.ledger(this.now()).redact(mutationId));
+  }
+
+  private audited<T>(action: "put" | "supersede" | "forget", before: MemoryEntry | null, after: MemoryEntry,
+    sensitive: boolean | undefined, change: (commit: () => void) => T, replacement?: MemoryEntry): T {
+    if (this.dir === null) return change(() => {});
+    return this.ledger(after.updatedAt).record(action, before, after, replacement, !!sensitive, undefined, change);
+  }
+
+  undo(mutationId: string, ifRevision?: string): MemoryEntry {
+    this.refresh(true);
+    return this.write(() => {
+      const now = this.now();
+      const ledger = this.ledger(now);
+      const { target, snapshot } = ledger.load(mutationId);
+      const checked = (id: string, revision: string) => {
+        const row = this.freshRow(id);
+        if (!row?.file) throw new MemoryValidationError("not_found", "Entry missing; review memory history.");
+        const entry = rowToEntry(row);
+        this.checkWrite(entry.scope);
+        checkRevision(entry, revision);
+        if (entry.ttlAt !== null && entry.ttlAt <= now) {
+          throw new MemoryValidationError("expired", "Cannot undo an expired entry; put a new entry instead.");
+        }
+        return { row, entry };
+      };
+      const current = checked(target.entryId, target.afterRevision);
+      checkRevision(current.entry, ifRevision);
+      const replacement = target.replacementId ? checked(target.replacementId, target.replacementRevision!) : undefined;
+      const hide = (entry: MemoryEntry): MemoryEntry => ({
+        ...entry, writers: { ...entry.writers, forgotten: this.writer }, forgottenAt: now, updatedAt: now,
+      });
+      const restored = snapshot ? {
+        ...current.entry, writers: snapshot.writers, updatedAt: snapshot.updatedAt,
+        forgottenAt: snapshot.forgottenAt, supersededBy: snapshot.supersededBy,
+      } : hide(current.entry);
+      if (target.beforeRevision) checkRevision(restored, target.beforeRevision);
+      restored.updatedAt = Math.max(now, current.entry.updatedAt + 1);
+      const hidden = replacement && hide(replacement.entry);
+      const rewrite = (entry: MemoryEntry, row: EntryRow, published: () => void) => {
+        const file = this.writeEntryFile(entry, row.idempotency_key ?? null, row.file!, published);
+        this.unindexFts(entry.id);
+        this.db.query("DELETE FROM memory_entries WHERE id = ?").run(entry.id);
+        this.insert(entry, row.idempotency_key ?? null, file);
+      };
+      return ledger.record("undo", current.entry, restored, hidden, false, target, commit => {
+        let rollback = false;
+        try {
+          if (replacement && hidden) rewrite(hidden, replacement.row, () => { rollback = true; });
+          rewrite(restored, current.row, () => { rollback = false; commit(); });
+        } catch (error) {
+          this.refreshedAt = 0;
+          if (rollback && replacement) {
+            this.writeEntryFile(replacement.entry, replacement.row.idempotency_key ?? null, replacement.row.file!);
+          }
+          throw error;
+        }
+        return restored;
+      });
+    });
+  }
+
   put(input: MemoryPutInput): MemoryEntry {
     const scope = parseMemoryScope(input.scope);
     const workspaceId = validateIdToken("workspaceId", input.workspaceId, "default");
@@ -1281,8 +1365,10 @@ export class MemoryStore {
       this.checkWrite(scope);
       const other = stored();
       if (other) return other;
-      this.insert(entry, idempotencyKey, this.writeEntryFile(entry, idempotencyKey, null));
-      return entry;
+      return this.audited("put", null, entry, input.sensitive, commit => {
+        this.insert(entry, idempotencyKey, this.writeEntryFile(entry, idempotencyKey, null, commit));
+        return entry;
+      });
     });
   }
 
@@ -1457,33 +1543,35 @@ export class MemoryStore {
         forgottenAt: null,
       };
       const superseded: MemoryEntry = { ...old, writers: { ...old.writers, superseded: this.writer }, supersededBy: entry.id, updatedAt: now };
-      // SQLite rolls back its own writes, not a published replacement. Undo
-      // only until the old file points at it, even if cache bookkeeping fails.
-      let pending: string | null = null;
-      try {
-        const replacement = this.writeEntryFile(entry, null, null, (path) => { pending = path; });
-        this.insert(entry, null, replacement);
-        const file = this.writeEntryFile(superseded, oldRow.idempotency_key ?? null, oldRow.file ?? null, () => { pending = null; });
-        this.db.query("UPDATE memory_entries SET superseded_by = ?, updated_at = ?, file = ?, writers = ? WHERE id = ?")
-          .run(entry.id, now, file, JSON.stringify(superseded.writers), oldId);
-      } catch (error) {
-        if (pending === null) {
-          // Both files may have changed while SQLite is rolling back.
-          this.refreshedAt = 0;
-        } else {
-          try {
-            if (checkEntryPath(this.dir!, pending)) unlinkSync(pending);
-          } catch (cleanup) {
-            throw new AggregateError([error, cleanup], `Could not roll back replacement ${entry.id} for ${oldId}; check both entries.`);
+      return this.audited("supersede", old, superseded, input.sensitive, commit => {
+        // SQLite rolls back its own writes, not a published replacement. Undo
+        // only until the old file points at it, even if cache bookkeeping fails.
+        let pending: string | null = null;
+        try {
+          const replacement = this.writeEntryFile(entry, null, null, (path) => { pending = path; });
+          this.insert(entry, null, replacement);
+          const file = this.writeEntryFile(superseded, oldRow.idempotency_key ?? null, oldRow.file ?? null, () => { pending = null; commit(); });
+          this.db.query("UPDATE memory_entries SET superseded_by = ?, updated_at = ?, file = ?, writers = ? WHERE id = ?")
+            .run(entry.id, now, file, JSON.stringify(superseded.writers), oldId);
+        } catch (error) {
+          if (pending === null) {
+            // Both files may have changed while SQLite is rolling back.
+            this.refreshedAt = 0;
+          } else {
+            try {
+              if (checkEntryPath(this.dir!, pending)) unlinkSync(pending);
+            } catch (cleanup) {
+              throw new AggregateError([error, cleanup], `Could not roll back replacement ${entry.id} for ${oldId}; check both entries.`);
+            }
           }
+          throw error;
         }
-        throw error;
-      }
-      return { superseded, entry };
+        return { superseded, entry };
+      }, entry);
     });
   }
 
-  forget(id: string, ifRevision?: string): MemoryEntry {
+  forget(id: string, ifRevision?: string, sensitive = false): MemoryEntry {
     this.refresh(true);
     return this.write(() => {
       const row = this.freshRow(id);
@@ -1494,11 +1582,13 @@ export class MemoryStore {
       if (entry.forgottenAt !== null) return entry;
       const now = this.now();
       const forgotten: MemoryEntry = { ...entry, writers: { ...entry.writers, forgotten: this.writer }, forgottenAt: now, updatedAt: now };
-      const file = this.writeEntryFile(forgotten, row.idempotency_key ?? null, row.file ?? null);
-      this.db.query("UPDATE memory_entries SET forgotten_at = ?, updated_at = ?, file = ?, writers = ? WHERE id = ?")
-        .run(now, now, file, JSON.stringify(forgotten.writers), id);
-      this.unindexFts(id);
-      return forgotten;
+      return this.audited("forget", entry, forgotten, sensitive, commit => {
+        const file = this.writeEntryFile(forgotten, row.idempotency_key ?? null, row.file ?? null, commit);
+        this.db.query("UPDATE memory_entries SET forgotten_at = ?, updated_at = ?, file = ?, writers = ? WHERE id = ?")
+          .run(now, now, file, JSON.stringify(forgotten.writers), id);
+        this.unindexFts(id);
+        return forgotten;
+      });
     });
   }
 

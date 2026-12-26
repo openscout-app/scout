@@ -40,6 +40,9 @@ export function renderMemoryCommandHelp(): string {
     "  scout memory search <query> [--scope <scope>] [--limit <n>] [--include-superseded]",
     "  scout memory list [--scope <scope>] [--pinned] [--include-superseded]",
     "  scout memory get <id>",
+    "  scout memory history [--scope <scope>] [--id <entry-id>] [--limit <n>]",
+    "  scout memory undo <mutation-id> [--if-revision <hash>]",
+    "  scout memory redact <mutation-id> (direct operator terminal only)",
     "  scout memory policy --scope <scope> [--freeze | --unfreeze]",
     "  scout memory supersede <oldId> --title <t> --body <b> [--source <ref>] [--pinned] [--if-revision <hash>]",
     "  scout memory forget <id> [--if-revision <hash>]",
@@ -54,6 +57,8 @@ export function renderMemoryCommandHelp(): string {
     "Scopes: operator, project:<slug>, role:<name>, repo:<slug>, repo:<owner>/<name>, workspace:<slug>, room:<slug>.",
     "radar reads local headers. --fleet queries enrolled hosts for repo:*, workspace:*, role:* or room:* only.",
     "--since is an exclusive updatedAt watermark in milliseconds. --timeout sets the fleet wait (1–5000 ms).",
+    "History holds up to 1024 undo snapshots for at most 90 days. Redact removes a snapshot, not the Markdown.",
+    "Use --sensitive or --no-undo on put, supersede or forget to skip recovery. Never put secrets in memory.",
     "Pass the revision from get to --if-revision to refuse changes since your read.",
     "policy shows agent writes. Only a direct operator terminal may change policy or write while frozen.",
     "MCP, harness sessions and non-terminal calls count as agents. Live broker turns include verified flight ids.",
@@ -338,8 +343,36 @@ export async function runMemoryCommand(context: ScoutCommandContext, args: strin
     return;
   }
 
+  if (command === "history") {
+    const flags = parseArgs(args.slice(1), new Set(["--id", "--scope", "--limit"]), new Set(["--json"]));
+    noPositionals(flags, "scout memory history");
+    const mutations = await withStore(context, store => store.history({
+      scope: one(flags, "--scope"), entryId: one(flags, "--id"), limit: positiveInt(flags, "--limit"),
+    }), { autoMigrateLegacy: false });
+    context.output.writeValue({ mutations }, value => value.mutations.map(item =>
+      `${item.mutationId}  ${new Date(item.timestamp).toISOString()}  ${item.action}  ${item.scope}  ${item.entryId}  `
+      + (item.writer.kind === "flight" ? printable(item.writer.agentId + "/" + item.writer.flightId) : item.writer.kind)
+      + (item.undoable ? "  undoable" : `  ${item.reason}`)).join("\n") || "No memory history.");
+    return;
+  }
+  if (command === "undo" || command === "redact") {
+    const flags = parseArgs(args.slice(1), new Set(command === "undo" ? ["--if-revision"] : []), new Set(["--json"]));
+    const id = onePositional(flags, `scout memory ${command} <mutation-id>`);
+    const options = { mutation: true, autoMigrateLegacy: false };
+    if (command === "undo") {
+      const entry = await withStore(context, store => store.undo(id, one(flags, "--if-revision")), options);
+      context.output.writeValue(entry, value => `Undid ${id}\n${renderEntry(value)}`);
+    } else {
+      const record = await withStore(context, store => store.redact(id), options);
+      context.output.writeValue(record, value => `Redacted snapshot for ${value.targetMutationId}. Markdown unchanged.`);
+    }
+    return;
+  }
+
   const guarded = command === "supersede" || command === "forget";
-  const parsed = parseArgs(args.slice(1), guarded ? new Set([...VALUE_FLAGS, "--if-revision"]) : VALUE_FLAGS);
+  const parsed = parseArgs(args.slice(1), guarded ? new Set([...VALUE_FLAGS, "--if-revision"]) : VALUE_FLAGS,
+    guarded || command === "put" ? new Set([...BOOLEAN_FLAGS, "--sensitive", "--no-undo"]) : BOOLEAN_FLAGS);
+  const sensitive = parsed.booleans.has("--sensitive") || parsed.booleans.has("--no-undo");
 
   switch (command) {
     case "put": {
@@ -348,6 +381,7 @@ export async function runMemoryCommand(context: ScoutCommandContext, args: strin
       const ttlHours = positiveInt(parsed, "--ttl-hours");
       const entry = await withStore(context, (store) => store.put({
         scope: required(parsed, "--scope", usage),
+        sensitive,
         title: required(parsed, "--title", usage),
         body: required(parsed, "--body", usage),
         tags: tagsOf(parsed),
@@ -394,6 +428,7 @@ export async function runMemoryCommand(context: ScoutCommandContext, args: strin
       const id = onePositional(parsed, `${usage} <oldId> --title <t> --body <b>`);
       const result = await withStore(context, (store) => store.supersede(id, {
         ifRevision: one(parsed, "--if-revision"),
+        sensitive,
         title: required(parsed, "--title", usage),
         body: required(parsed, "--body", usage),
         tags: tagsOf(parsed),
@@ -406,7 +441,7 @@ export async function runMemoryCommand(context: ScoutCommandContext, args: strin
     }
     case "forget": {
       const id = onePositional(parsed, "scout memory forget <id>");
-      const entry = await withStore(context, (store) => store.forget(id, one(parsed, "--if-revision")), { mutation: true });
+      const entry = await withStore(context, (store) => store.forget(id, one(parsed, "--if-revision"), sensitive), { mutation: true });
       context.output.writeValue(entry, (value) => `Forgot ${value.id}`);
       return;
     }
