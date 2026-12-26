@@ -18,8 +18,8 @@ export function deferred<Module>(load: () => Promise<Module>): () => Promise<Mod
 
 /**
  * Load what is still deferred. A server runs for days, and an update replaces
- * the package files under it: a module not loaded by then is gone. So every
- * server that keeps running loads them all, and is then as complete as if
+ * the package files under it: a module not loaded by then is gone. So stdio and
+ * explicitly prewarmed shared servers load them all, and is then as complete as if
  * nothing had been deferred. A module that fails here fails again, with its
  * own error, in the call that needs it.
  */

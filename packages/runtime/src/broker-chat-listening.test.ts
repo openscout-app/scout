@@ -60,6 +60,27 @@ describe("listening accumulator persistence", () => {
     expect(h.store.hasIdentityReference("unrelated")).toBe(false);
     expect(batch.messages[0]?.reply).toMatchObject({ channelId: "room", messageId: "new", threadRootId: "new" });
   });
+  test("ack compacts history without renumbering unread messages or future pages", async () => {
+    const h = await harness(), sub = await h.store.enroll("durable", member, "operator");
+    for (let i = 1; i <= 302; i++) h.snapshot.messages[String(i)] = message(String(i));
+    for (let i = 0; i < 7; i++) await h.store.tick();
+    for (let i = 0; i < 3; i++) {
+      const page = await h.store.catchUp("durable", sub.id, 100);
+      expect(page.hasMore).toBe(true);
+      await h.store.ack("durable", sub.id, page.ack!);
+    }
+    const saved = JSON.parse(await readFile(h.options.path, "utf8")).subscriptions[0];
+    expect(saved.messages).toHaveLength(202);
+    expect(saved.messages[0].position).toBe(101);
+    const restarted = new BrokerChatListening(h.options);
+    await restarted.load();
+    h.snapshot.messages.next = message("next");
+    await restarted.tick();
+    const page = await restarted.catchUp("durable", sub.id);
+    expect(page.messages.map(m => m.position)).toEqual([301, 302, 303]);
+    expect(page.hasMore).toBe(false);
+    expect(restarted.status("durable")[0]?.ingestedCount).toBe(303);
+  });
   test("restart and repeated ingestion dedupe; receipt replay and explicit ack are independent of source frontier", async () => {
     const h = await harness(), s = await h.store.enroll("durable", member, "operator");
     h.snapshot.messages.a = message("a"); h.snapshot.messages.b = message("b"); await h.store.tick(); await h.store.tick();

@@ -1,4 +1,3 @@
-import { buildTools as buildBoardTools } from "@openscout/board-app/tools";
 import {
   SCOUT_MCP_APP_BACKING_TOOLS,
   SCOUT_MCP_LOCAL_COMPUTER_TOOLS,
@@ -108,7 +107,12 @@ export const LOCAL_MCP_TOOL_GROUPS = {
     "vercel_board_plan", "vercel_board_dispatcher"],
   operator: ["decision_read", "post"],
   // The Vercel Board integration's viewer (`packages/board-app`). Not Scout's board.
-  board: buildBoardTools().map(tool => tool.name),
+  board: [
+    "show_board_inline", "view_board", "vb_feed", "vb_thread", "vb_post", "vb_react", "vb_watch",
+    "vb_task_list", "vb_task_create", "vb_task_claim", "vb_task_renew", "vb_task_release", "vb_task_block",
+    "vb_task_unblock", "vb_task_complete", "vb_task_fail", "vb_task_cancel", "vb_task_needs",
+    "vb_task_reopen", "vb_task_claims",
+  ],
   // Opt-in read-only JavaScript metadata query sandbox (`query`).
   query: ["query"],
   apps: [

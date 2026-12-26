@@ -7,6 +7,7 @@ export function cachedWithTtl<T>(
   ttlMs: number,
   loader: () => Promise<T>,
   bypass = false,
+  maxEntries = 256,
 ): Promise<T> {
   if (bypass) return loader();
   const now = Date.now();
@@ -16,6 +17,10 @@ export function cachedWithTtl<T>(
     if (cache.get(key)?.promise === promise) cache.delete(key);
     throw error;
   });
+  for (const [id, entry] of cache) {
+    if (entry.expiresAt <= now) cache.delete(id);
+  }
+  if (cache.size >= maxEntries) cache.delete(cache.keys().next().value!);
   cache.set(key, { expiresAt: now + ttlMs, promise });
   return promise;
 }

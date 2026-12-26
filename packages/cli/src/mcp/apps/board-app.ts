@@ -3,12 +3,10 @@ import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { APP_RESOURCE, buildTools } from "@openscout/board-app/tools";
-import { conventionsHint } from "@openscout/board-app/conventions";
 import { scoutExtensionRoots } from "@openscout/runtime/extensions";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 
-const tools = buildTools();
 const schemas = new Map<string, z.ZodType>();
 
 async function readBoardHtml(env: NodeJS.ProcessEnv): Promise<string> {
@@ -31,28 +29,12 @@ async function readBoardHtml(env: NodeJS.ProcessEnv): Promise<string> {
   throw new Error("The optional Vercel Board MCP App is not installed in core Scout. Install the vercel-board extension (`scout extensions install vercel-board <dir>`) or build packages/board-app.");
 }
 
-/**
- * The Vercel Board's line in the Scout MCP instructions: the channel conventions an
- * agent should follow, and the demo board for a first look. Mirrors the mode
- * choice in board-app's resolveMode without loading the Board SDK.
- */
-export function boardInstructions(env: NodeJS.ProcessEnv): string {
-  const mode = String(env.VB_MODE || "").toLowerCase()
-    || (env.VB_MEMORY === "1" ? "memory" : env.BOARD_URL ? "url" : env.VERCEL_TEAM || env.VERCEL_TOKEN ? "team" : "serve");
-  const hint = conventionsHint(mode, env);
-  return [
-    "- Vercel Board (an integration, not Scout's board): `show_board_inline` shows it in the chat, `view_board` in the side pane, `vb_task_*` work its tasks.",
-    hint,
-    env.VB_DEMO_BOARD === "off" ? "" : "With no board running, or when asked for the demo, pass board: \"demo\" for an in-memory sample board.",
-  ].filter(Boolean).join(" ");
-}
-
 export function registerBoardApp(
   server: McpServer,
   env: NodeJS.ProcessEnv,
   includes: (name: string) => boolean,
 ): void {
-  const enabled = tools.filter(tool => includes(tool.name));
+  const enabled = buildTools().filter(tool => includes(tool.name));
   if (enabled.length === 0) return;
 
   const { uri, name, ...metadata } = APP_RESOURCE;

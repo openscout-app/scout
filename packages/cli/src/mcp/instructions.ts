@@ -1,4 +1,4 @@
-import { boardInstructions } from "./apps/board-app.ts";
+import { conventionsHint } from "@openscout/board-app/conventions";
 import { LOCAL_MCP_TOOL_GROUPS } from "./local-tool-profile.ts";
 import { MCP_FEEDBACK_GUIDE } from "../lib/shared/issue-feedback.ts";
 
@@ -207,4 +207,20 @@ export function buildScoutMcpInstructions(
   if (hasFeedback) lines.push(MCP_FEEDBACK_GUIDE);
   lines.push("- When Scout cannot do what you need, say which call failed and how, instead of working around it silently.");
   return lines.join("\n");
+}
+
+/**
+ * The Vercel Board's line in the Scout MCP instructions: the channel conventions an
+ * agent should follow, and the demo board for a first look. Mirrors the mode
+ * choice in board-app's resolveMode without loading the Board SDK.
+ */
+export function boardInstructions(env: NodeJS.ProcessEnv): string {
+  const mode = String(env.VB_MODE || "").toLowerCase()
+    || (env.VB_MEMORY === "1" ? "memory" : env.BOARD_URL ? "url" : env.VERCEL_TEAM || env.VERCEL_TOKEN ? "team" : "serve");
+  const hint = conventionsHint(mode, env);
+  return [
+    "- Vercel Board (an integration, not Scout's board): `show_board_inline` shows it in the chat, `view_board` in the side pane, `vb_task_*` work its tasks.",
+    hint,
+    env.VB_DEMO_BOARD === "off" ? "" : "With no board running, or when asked for the demo, pass board: \"demo\" for an in-memory sample board.",
+  ].filter(Boolean).join(" ");
 }
