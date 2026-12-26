@@ -1,8 +1,7 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+import { testTempDir } from "./test-support/temp-directory.js";
 import { buildManagedAgentEnvironment } from "./managed-agent-environment.js";
 import { createMeshPeerFetch } from "./mesh-peer-client.js";
 import { buildSignedNodeCard, loadOrCreateNodeIdentity } from "./node-identity.js";
@@ -85,8 +84,8 @@ describe("W3C Trace Context parsing, formatting, and propagation", () => {
     const rootHeader = `00-${"c".repeat(32)}-${"d".repeat(16)}-01`;
     const rootParent = parseTraceparent(rootHeader, "scout=mesh")!;
 
-    const identityDir = mkdtempSync(join(tmpdir(), "openscout-trace-test-"));
     try {
+      const identityDir = testTempDir("openscout-trace-test-");
       const localIdentity = loadOrCreateNodeIdentity(join(identityDir, "local"));
       const peerIdentity = loadOrCreateNodeIdentity(join(identityDir, "peer"));
       const card = buildSignedNodeCard(peerIdentity, {
@@ -99,7 +98,7 @@ describe("W3C Trace Context parsing, formatting, and propagation", () => {
       const seenOutboundHeaders: Array<string | null> = [];
       const seenOutboundStates: Array<string | null> = [];
       const peerFetch = createMeshPeerFetch({
-        identity: localIdentity,
+        loadIdentity: () => localIdentity,
         fetchImpl: (async (url, init) => {
           const target = String(url);
           if (target.endsWith("/v1/node")) {
@@ -160,7 +159,6 @@ describe("W3C Trace Context parsing, formatting, and propagation", () => {
       expect(outbound?.spanId).toBe(clientSpan!.spanId);
     } finally {
       unsubscribe();
-      rmSync(identityDir, { recursive: true, force: true });
     }
   });
 
