@@ -317,6 +317,8 @@ export {
 } from "./local-agents/broker-replies.js";
 export {
   buildScoutReplyContext,
+  buildInvocationAttachmentsPrompt,
+  resolveLocalAttachmentPath,
   SCOUT_MESSAGE_ATTACHMENTS_CONTEXT_KEY,
   buildLocalAgentDirectInvocationPrompt,
   buildAttachedSessionInvocationPrompt,
