@@ -389,6 +389,7 @@ describe("contracted tracker dispatch", () => {
     const action = await h.runner.create({ probe, recordId: work.id, callback: { wakeAgent: "agent-a", wakeOn: "always" } });
     await h.runner.checkDue();
     expect(h.actions.get(action.id)?.metadata?.wakeGate).toMatchObject({ reason: "awaiting_acceptance", verdict: "review" });
+    expect(work.nextMoveOwnerId).toBe("operator");
     expect(h.wakes).toHaveLength(0);
   });
 

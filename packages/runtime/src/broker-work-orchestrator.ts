@@ -2548,7 +2548,7 @@ export class BrokerWorkOrchestrator {
       }
       // A pre-coverage runtime may already have synthesized the incomplete set.
       // Keep its output for inspection, but never reuse it for the repaired set.
-      const stale = params.coverageHeld && params.synthesisDispatched && params.synthesizer?.state === "completed"
+      const stale = params.coverageHeld && params.synthesisDispatched && params.synthesizer && isTerminalWorkerState(params.synthesizer.state)
         ? params.synthesizer : null;
       this.deps.runs.updateRunParams(runId, {
         ...(stale ? {

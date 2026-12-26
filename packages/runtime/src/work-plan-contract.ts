@@ -20,6 +20,6 @@ export function contractedPlanRoot(root: WorkItemRecord, contract: RunContract, 
   };
   // Deliver the instructions to the writer on the same assigned Work item.
   // Starting another paid invocation requires a separate dispatch decision.
-  if (review) result.summary = contractBrief(result) + "\n\n" + (root.summary ?? "");
+  if (review) result.summary = [root.summary, contractBrief(result)].filter(Boolean).join("\n\n");
   return result;
 }
