@@ -17,6 +17,8 @@ export interface TranscriptTailOptions {
   projectRoot?: string;
   now?: () => number;
   maxReadBytes?: number;
+  /** A single-session grant must not follow rotation or rewind on truncation. */
+  pinned?: { dev: number; ino: number; startOffset: number };
 }
 
 export interface TranscriptTailResult {
@@ -411,17 +413,23 @@ export class TranscriptTailer {
     try {
       fileStats = await stat(filePath);
     } catch {
+      if (options.pinned) throw new Error("Shared transcript unavailable");
       return { events: [], candidatePaths: [], bytesRead: 0, nextOffset: this.getOffset(filePath) };
     }
 
     if (!fileStats.isFile()) {
+      if (options.pinned) throw new Error("Shared transcript unavailable");
       return { events: [], candidatePaths: [], bytesRead: 0, nextOffset: this.getOffset(filePath) };
     }
 
     let state = this.states.get(filePath);
+    const pin = options.pinned;
+    if (pin && (fileStats.dev !== pin.dev || fileStats.ino !== pin.ino || fileStats.size < (state?.offset ?? pin.startOffset))) {
+      throw new Error("Shared transcript changed");
+    }
     if (!state) {
       state = {
-        offset: 0,
+        offset: pin?.startOffset ?? 0,
         inode: fileStats.ino,
         partialLine: "",
         seenEventIds: new Set<string>(),
@@ -449,6 +457,12 @@ export class TranscriptTailer {
     const handle = await open(filePath, "r");
     let bytesRead = 0;
     try {
+      if (pin) {
+        const opened = await handle.stat();
+        if (opened.dev !== pin.dev || opened.ino !== pin.ino || opened.size < startOffset) {
+          throw new Error("Shared transcript changed during open");
+        }
+      }
       const readResult = await handle.read(buffer, 0, toRead, startOffset);
       bytesRead = readResult.bytesRead;
     } finally {
@@ -484,6 +498,13 @@ export class TranscriptTailer {
       }
       if (!isRecord(parsed)) continue;
 
+      if (pin) {
+        const id = parsed.sessionId ?? parsed.session_id;
+        if (id !== undefined && id !== options.sessionId) continue;
+        if (parsed.type === "session_meta" && isRecord(parsed.payload) && parsed.payload.id !== options.sessionId) {
+          throw new Error("Shared transcript identity mismatch");
+        }
+      }
       const extracted = usesCodexTranscriptFormat(options.harness)
         ? parseCodexLine(parsed, lineKey, options, now, state)
         : parseClaudeLine(parsed, lineKey, options, now);
