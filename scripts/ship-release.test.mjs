@@ -1285,9 +1285,14 @@ test("the isolated retained Scout candidate is normalized and passes the exact a
   const fixture = mkdtempSync(join(tmpdir(), "scout-exact-pack-test."));
   try {
     mkdirSync(join(fixture, "scripts"), { recursive: true });
+    mkdirSync(join(fixture, "packages/cli/bin"), { recursive: true });
     mkdirSync(join(fixture, "packages/runtime"), { recursive: true });
     mkdirSync(join(fixture, "candidate/bin"), { recursive: true });
     mkdirSync(join(fixture, "candidate/dist"), { recursive: true });
+    copyFileSync(
+      new URL("../packages/cli/bin/bun-preflight.mjs", import.meta.url),
+      join(fixture, "packages/cli/bin/bun-preflight.mjs"),
+    );
     copyFileSync(
       new URL("prepare-publish-manifest.mjs", import.meta.url),
       join(fixture, "scripts/prepare-publish-manifest.mjs"),
@@ -1311,6 +1316,7 @@ test("the isolated retained Scout candidate is normalized and passes the exact a
         version: "0.2.99",
         files: ["bin", "!bin/scoutd", "dist", "README.md"],
         bin: { scout: "./bin/scout" },
+        engines: JSON.parse(readFileSync(new URL("../packages/cli/package.json", import.meta.url), "utf8")).engines,
         dependencies: { ...SCOUT_INSTALL_DEPENDENCIES },
         optionalDependencies: { ...SCOUT_OPTIONAL_DEPENDENCIES },
         devDependencies: { "@openscout/runtime": "workspace:*" },
