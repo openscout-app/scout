@@ -20,6 +20,8 @@ describe("scout hooks", () => {
   });
 
   test("results read as what changed", () => {
+    expect(renderHooksResult({ action: "apply", outcome: "changed", dryRun: true, changes: [], hooks: [{ ...hook, state: "stale" }] }))
+      .toStartWith("Would apply Scout's hooks. Nothing was written.");
     expect(renderHooksResult({ action: "apply", outcome: "changed", hooks: [{ ...hook, state: "applied" }] }))
       .toStartWith("Applied Scout's hooks.\nClaude Code PermissionRequest: applied");
     expect(renderHooksResult({ action: "remove", outcome: "unchanged", hooks: [{ ...hook, state: "absent" }] }))

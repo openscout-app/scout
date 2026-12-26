@@ -143,7 +143,7 @@ export function renderHooksResult(result: HarnessHooksResult): string {
   const verb = result.action === "apply" ? "Applied" : "Removed";
   const changes = result.changes ?? [];
   const head = result.dryRun
-    ? (changes.length ? `Would ${result.action === "apply" ? "apply" : "remove"} Scout's lifecycle hooks. Nothing was written.` : "Nothing would change.")
+    ? (result.outcome === "changed" ? `Would ${result.action} Scout's hooks. Nothing was written.` : "Nothing would change.")
     : result.outcome === "skipped"
       ? `Nothing changed. ${result.reason ? SKIP_REASONS[result.reason] : ""}`.trim()
       : result.outcome === "unchanged"
