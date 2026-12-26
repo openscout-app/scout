@@ -1,0 +1,7 @@
+{
+  "path": "packages/runtime/src/tail/file-stream.ts",
+  "symbol": "node:child_process",
+  "category": "probe-exec",
+  "reason": "Asynchronous literal Git lookups for a single selected file with bounded output, timeout and cancellation",
+  "owner": "runtime"
+}

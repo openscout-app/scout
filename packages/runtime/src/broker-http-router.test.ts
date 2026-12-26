@@ -4958,6 +4958,28 @@ describe("mesh orchestration parity routes", () => {
     ]);
   });
 
+  test("file stream routes enforce transport, origin and command limits before session lookup", async () => {
+    const { createFileStreamHandler } = await import("./broker-file-stream.js");
+    const harness = createHarness({ fileStream: createFileStreamHandler({
+      nodeId: "host", control: key => key === "trusted",
+      forward: async () => { throw Error("unexpected forward"); },
+    }) });
+    const local = { transport: "loopback" } as const;
+    const remote = { transport: "remote", peer: { keyId: "trusted", tier: "control" } } as const;
+    const body = { ref: "host/codex/session", watch: crypto.randomUUID(), path: "unknown.ts" };
+    for (const [route, transportContext, wrong] of [
+      ["/v1/tail/files", local, remote], ["/v1/mesh/tail/files", remote, local],
+    ] as const) {
+      const post = (options: Parameters<typeof requestRouter>[3]) =>
+        requestRouter(harness, "POST", route, { body, transportContext, ...options });
+      expect((await post({})).body).toMatchObject({ error: "file_not_observed" });
+      expect((await post({ transportContext: wrong })).response.status).toBe(403);
+      expect((await post({ headers: { origin: "https://example.org" } })).response.status).toBe(403);
+      expect((await post({ body: { ...body, padding: "x".repeat(8192) } })).response.status).toBe(400);
+      expect((await post({ body: { ...body, conversations: ["a", "b", "c"] } })).response.status).toBe(400);
+    }
+  });
+
   test("GET /v1/mesh/tail/recent requires sessionId or query, caps limit at 100, and redacts secrets", async () => {
     const { registerSecretValue } = await import("@openscout/agent-sessions/secret-redaction");
     const testSecret = "synthetic-tail-mesh-secret-9876543210";
