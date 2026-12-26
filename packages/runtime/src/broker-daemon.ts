@@ -127,6 +127,8 @@ import { createSignedNodeCardCache } from "./signed-node-card-cache.js";
 import { DEFAULT_SUPERVISOR_DEADLINES, flightCompletion, nativeActorName, readAgentThreadPin, SCOUT_COMPLETION_CAPABILITY, threadArchivedAt } from "@openscout/protocol";
 import { SCOUT_NODE_STATE_CALLER_TIER_CAPABILITY, SCOUT_SESSION_INPUT_RECEIPTS_CAPABILITY, SCOUT_SESSION_SEARCH_CAPABILITY } from "@openscout/protocol";
 import type { WorkItemRecord } from "@openscout/protocol";
+import { createScoutRuntime } from "@openscout/adapters";
+import { invokeLocalEndpointViaV2, isV2StructuredTransport } from "./v2-invocation-bridge.js";
 import { deliverSessionInputViaV2 } from "./v2-session-input-bridge.js";
 import { deliverInPlace, findCodexTranscript, probeInPlace, probeInPlaceConfirmed } from "./in-place/deliver.js";
 import { NativePermissionRequests } from "./native-permission.js";
@@ -3588,6 +3590,20 @@ const sandboxManager = new SandboxManager({
   ],
 });
 
+let v2Runtime: ReturnType<typeof createScoutRuntime> | null = null;
+try {
+  v2Runtime = createScoutRuntime({
+    localNodeId: nodeId,
+    storePath: join(controlHome, "v2-routing.sqlite"),
+    onlyInstalledAcp: false,
+  });
+} catch (v2BootError) {
+  console.warn(
+    `[broker] v2 runtime initialized in degraded fallback mode: ${v2BootError instanceof Error ? v2BootError.message : String(v2BootError)}`,
+  );
+  v2Runtime = null;
+}
+
 const localInvocationService = new BrokerLocalInvocationService({
   launchAdmission: macHostLaunchAdmission,
   pendingTaskFollowups: id => journal.pendingTaskFollowups(id),
@@ -3621,7 +3637,13 @@ const localInvocationService = new BrokerLocalInvocationService({
   scoutbotReplyProvenanceMetadata,
   invokePairingSessionEndpoint,
   invokeA2AHttpEndpoint,
-  invokeLocalAgentEndpoint,
+  invokeLocalAgentEndpoint: (endpoint, invocation, hooks) =>
+    v2Runtime && process.env.OPENSCOUT_V2_LOCAL_INVOCATION === "1" && isV2StructuredTransport(endpoint.transport)
+      ? invokeLocalEndpointViaV2(endpoint, invocation, hooks, {
+          runtime: v2Runtime,
+          fallbackInvoke: invokeLocalAgentEndpoint,
+        })
+      : invokeLocalAgentEndpoint(endpoint, invocation, hooks),
   sandboxManager,
   hostWorkloadPolicy,
   attachSandboxReceiptToFlight,
@@ -5453,6 +5475,7 @@ const deliveryAcceptanceService: BrokerDeliveryAcceptanceService = new BrokerDel
   },
   submitSessionInput: input => deliverSessionInputViaV2(input, {
     nodeId,
+    pipeline: v2Runtime?.pipeline,
     fallbackSubmit: next => deliverInPlace({ ...next, requireExactHarness: true }),
   }),
   upsertSessionInputActor: upsertActorDurably,
@@ -9126,6 +9149,7 @@ async function shutdownBroker(exitCode = 0, detail = "broker shutdown"): Promise
   meshPeerLinks?.stop();
   memoryRadar.close();
   await nativePermissions.close().catch(() => undefined);
+  await v2Runtime?.shutdown().catch(() => undefined);
   await slackWorkerSupervisor?.stop();
   await observerSupervisor.stop();
   await vercelBoardService?.stop();
