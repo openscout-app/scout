@@ -1,3 +1,4 @@
+import { endpointDirectory, registryValues } from "./registry.js";
 /** Agent directory, roster, aliases, capabilities, endpoints, and A2A cards and RPC. */
 import { isValidA2AApprovalDecision } from "@openscout/protocol";
 import type {
@@ -567,7 +568,10 @@ export async function handleEndpointAndCardRoute(ctx: BrokerRouteContext): Promi
     if (!runtime.peek) { json(response, 503, { error: "endpoint_inventory_unavailable" }); return true; }
     const agentId = url.searchParams.get("agentId"), endpointId = url.searchParams.get("endpointId");
     const all = runtime.peek!().endpoints;
-    const endpoints = endpointId ? (all[endpointId] ? [all[endpointId]!] : []) : Object.values(all);
+    const ids = endpointId ? [endpointId] : agentId
+      ? Object.values(endpointDirectory(all)).filter(e => e.agentId === agentId).map(e => e.id)
+      : Object.keys(all);
+    const endpoints = [...registryValues(all, ids)];
     json(response, 200, { endpoints: endpoints.filter(e => !agentId || e.agentId === agentId) });
     return true;
   }

@@ -1,3 +1,4 @@
+import { conversationDirectory, endpointDirectory, registryValues } from "./registry.js";
 import { reconcileRunWrite } from "./work-run.js";
 import { manualReviewDeliveryGuard } from "./manual-review-dispatch.js";
 import { AGENT_THREADING_METADATA_KEY, agentOwnerId, completionReply, flightCompletion, flightSessionTrace, parseAgentThreading, threadArchivedAt, THREAD_ARCHIVED_AT_METADATA_KEY, type AgentThreading } from "@openscout/protocol";
@@ -263,7 +264,7 @@ function actorIdentityForAgent(agent: AgentDefinition): RuntimeActorIdentity {
  * and journal replay.
  */
 function withCreatedAt<T extends ActorIdentity>(record: T, existing: number | undefined): T & { createdAt: number } {
-  const createdAt = (record as RuntimeActorIdentity).createdAt ?? existing ?? Date.now();
+  const createdAt = existing ?? (record as RuntimeActorIdentity).createdAt ?? Date.now();
   return { ...record, createdAt };
 }
 
@@ -272,7 +273,8 @@ function isCurrentAgentRecord(
   agent: AgentDefinition,
 ): boolean {
   return isDeepStrictEqual(snapshot.agents[agent.id], agent)
-    && isDeepStrictEqual(snapshot.actors[agent.id], actorIdentityForAgent(agent));
+    && isDeepStrictEqual({ labels: undefined, handle: undefined, metadata: undefined, ...snapshot.actors[agent.id] },
+      actorIdentityForAgent(agent));
 }
 
 export class BrokerDurableRecordStore {
@@ -322,15 +324,10 @@ export class BrokerDurableRecordStore {
   };
 
   readonly upsertAgent = async (agent: RuntimeAgentDefinition): Promise<void> => {
-    const stamped = withCreatedAt(
-      this.withOwner(agent),
-      this.options.runtime.peek().actors[agent.id]?.createdAt,
-    );
-    if (isCurrentAgentRecord(this.options.runtime.peek(), stamped)) {
-      return;
-    }
-
     await this.options.durableStore.runWrite(async () => {
+      const view = this.options.runtime.peek();
+      const stamped = withCreatedAt(this.withOwner(agent),
+        view.actors[agent.id]?.createdAt ?? (view.agents[agent.id] as RuntimeAgentDefinition | undefined)?.createdAt);
       if (isCurrentAgentRecord(this.options.runtime.peek(), stamped)) {
         return;
       }
@@ -361,17 +358,9 @@ export class BrokerDurableRecordStore {
   }
 
   readonly upsertEndpoint = async (incoming: AgentEndpoint): Promise<void> => {
-    const previous = this.options.runtime.peek().endpoints[incoming.id];
-    // Re-registration rebuilds endpoint metadata. It must not forget which
-    // verified machines reached this session.
-    let endpoint = withMeshPeerKeyIds(incoming, endpointMeshPeerKeyIds(previous));
-    if (isDeepStrictEqual(previous, endpoint)) {
-      return;
-    }
-
     await this.options.durableStore.runWrite(async () => {
-      const current = this.options.runtime.peek().endpoints[endpoint.id];
-      endpoint = withMeshPeerKeyIds(endpoint, endpointMeshPeerKeyIds(current));
+      const current = this.options.runtime.peek().endpoints[incoming.id];
+      const endpoint = withMeshPeerKeyIds(incoming, endpointMeshPeerKeyIds(current));
       if (isDeepStrictEqual(current, endpoint)) {
         return;
       }
@@ -397,8 +386,9 @@ export class BrokerDurableRecordStore {
     conversationIds: string[];
   } {
     const snapshot = this.options.runtime.peek();
-    const memberConversations = Object.values(snapshot.conversations)
-      .filter((conversation) => conversation.participantIds.includes(actorId))
+    const members = Object.values(conversationDirectory(snapshot.conversations))
+      .filter(c => c.participantIds.includes(actorId)).map(c => c.id);
+    const memberConversations = [...registryValues(snapshot.conversations, members)]
       .sort((left, right) => left.id.localeCompare(right.id));
     const conversationIds = new Set(memberConversations.map((conversation) => conversation.id));
     for (const id of this.options.memberConversationIds?.(actorId) ?? []) {
@@ -477,7 +467,7 @@ export class BrokerDurableRecordStore {
       // Each surviving endpoint gets its own tombstone before agent.delete —
       // endpoint upserts key independently, so compaction cannot resurrect
       // them through a cross-key cascade.
-      for (const endpoint of Object.values(snapshot.endpoints)) {
+      for (const endpoint of Object.values(endpointDirectory(snapshot.endpoints))) {
         if (endpoint.agentId === agentId) {
           entries.push({ kind: "agent.endpoint.delete", endpointId: endpoint.id, agentId });
         }

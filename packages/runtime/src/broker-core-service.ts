@@ -1,3 +1,4 @@
+import { agentDirectory, registryValues, conversationDirectory } from "./registry.js";
 import { BrokerAssistantClaims, protectAssistantService } from "./broker-assistant-claims.js";
 import { readMessageRecord } from "./broker-message-records.js";
 import { messageRecordCount, withMessageCapture, materializeMessageRecords } from "./broker-message-records.js";
@@ -161,6 +162,8 @@ export type BrokerCoreServiceDeps = {
   readMemoryStatus?: () => unknown;
   /** Health-probe counts; may return undefined until a cached read lands. */
   readDurableCounts?: () => BrokerCoreDurableCounts | undefined;
+  readCursorsFor?: (ids: string[]) => RuntimeRegistrySnapshot["readCursors"];
+  getRegistryCounts?: () => { actors: number; agents: number; conversations: number };
   budget?: ActiveScoutBrokerService["budget"];
   readHome?: () => Promise<unknown>;
   readMeshNodeState?: (query?: import("./mesh-node-state.js").MeshNodeStateQuery) => Promise<unknown> | unknown;
@@ -326,7 +329,7 @@ type BrokerAgentCounts = {
   persistentAgentCards: number;
 };
 
-function agentCardLifecycleKind(agent: AgentDefinition): "persistent" | "one_time" | null {
+function agentCardLifecycleKind(agent: Pick<AgentDefinition, "metadata">): "persistent" | "one_time" | null {
   const lifecycle = metadataRecord(agent.metadata, "cardLifecycle");
   const kind = metadataString(lifecycle, "kind");
   return kind === "persistent" || kind === "one_time" ? kind : null;
@@ -336,11 +339,12 @@ function currentLocalAgentRecords(
   agents: Readonly<Record<string, AgentDefinition>>,
   localNodeId: string,
 ): Record<string, AgentDefinition> {
-  return Object.fromEntries(Object.entries(agents).filter(([, agent]) => (
+  const ids = Object.values(agentDirectory(agents)).filter(agent => (
     (agent.homeNodeId === localNodeId || agent.authorityNodeId === localNodeId)
     && !metadataBoolean(agent.metadata, "staleLocalRegistration")
     && !metadataBoolean(agent.metadata, "retiredFromFleet")
-  )));
+  )).map(agent => agent.id);
+  return Object.fromEntries(Array.from(registryValues(agents, ids), a => [a.id, a]));
 }
 
 // Peer discovery polls `/v1/mesh/snapshot` for this view. The filter walks every
@@ -414,7 +418,7 @@ function scanBrokerAgentCounts(
     persistentAgentCards: 0,
   };
 
-  for (const agent of Object.values(snapshot.agents)) {
+  for (const agent of Object.values(agentDirectory(snapshot.agents))) {
     counts.agentRecords += 1;
     counts.rawAgentRecords += 1;
 
@@ -858,7 +862,7 @@ async function readAgentBrokerFeed(
       }
     : undefined;
   const agent = snapshot.agents[agentId];
-  const endpoints = Object.values(snapshot.endpoints)
+  const endpoints = [...registryValues(snapshot.endpoints)]
     .filter((endpoint) => endpoint.agentId === agentId)
     .map(endpointStatus);
   const visibleDeliveries: DeliveryIntent[] = [];
@@ -986,6 +990,7 @@ export function createBrokerCoreService(
       // Synchronous summary only: no detached copy of every historical map.
       const snapshot = deps.runtime.peek();
       const agentCounts = summarizeBrokerAgentCounts(snapshot, deps.nodeId);
+      const registryCounts = deps.getRegistryCounts?.();
       // A dedicated reader owns freshness (the daemon's never blocks on SQLite);
       // only without one does the journal count synchronously.
       const durableCounts = deps.readDurableCounts
@@ -1032,10 +1037,10 @@ export function createBrokerCoreService(
         ...(deps.readMemoryStatus ? { memory: deps.readMemoryStatus() } : {}),
         counts: {
           nodes: Object.keys(snapshot.nodes).length,
-          actors: Object.keys(snapshot.actors).length,
+          actors: registryCounts?.actors ?? Object.keys(snapshot.actors).length,
           agents: agentCounts.agents,
-          agentRecords: agentCounts.agentRecords,
-          rawAgentRecords: agentCounts.rawAgentRecords,
+          agentRecords: registryCounts?.agents ?? agentCounts.agentRecords,
+          rawAgentRecords: registryCounts?.agents ?? agentCounts.rawAgentRecords,
           configuredAgents: agentCounts.configuredAgents,
           scoutManagedAgents: agentCounts.scoutManagedAgents,
           currentAgentRegistrations: agentCounts.currentAgentRegistrations,
@@ -1046,7 +1051,7 @@ export function createBrokerCoreService(
           oneTimeAgentCards: agentCounts.oneTimeAgentCards,
           persistentAgentCards: agentCounts.persistentAgentCards,
           conversations: Math.max(
-            Object.keys(snapshot.conversations).length,
+            registryCounts?.conversations ?? Object.keys(snapshot.conversations).length,
             durableCounts?.conversations ?? 0,
           ),
           messages: startup?.historyReady === false
@@ -1074,16 +1079,18 @@ export function createBrokerCoreService(
     readMeshSnapshotBody: () => encodeMeshSnapshotBody(readLocalAgentRecords(deps.runtime.peek(), deps.nodeId)),
     readSnapshot: async(query)=>withSnapshot(query??{},async snapshot=>({...snapshot,messages:await materializeMessageRecords(snapshot.messages)})),
     readNotificationRouting: async () => queryRuntimeNotificationRouting(deps.runtime.peek()),
-    readAgentDirectory: async () => summarizeAgentDirectory(deps.runtime.peek(), deps.nodeId),
+    readAgentDirectory: async () => {
+      const view = deps.runtime.peek();
+      return summarizeAgentDirectory(view, deps.nodeId, agentDirectory(view.agents), registryValues(view.endpoints));
+    },
     readConversations: async (query) => {
       const peek = deps.runtime.peek();
       const kind = query?.kind?.trim() || undefined;
-      const conversations = kind
-        ? Object.fromEntries(Object.entries(peek.conversations).filter(([, c]) => c.kind === kind))
-        : { ...peek.conversations };
+      const ids = Object.values(conversationDirectory(peek.conversations)).filter(c => !kind || c.kind === kind).map(c => c.id);
+      const conversations = Object.fromEntries(Array.from(registryValues(peek.conversations, ids), c => [c.id, c]));
       return {
         conversations,
-        ...(query?.includeReadCursors ? { readCursors: { ...peek.readCursors } } : {}),
+        ...(query?.includeReadCursors ? { readCursors: { ...deps.readCursorsFor?.(ids), ...peek.readCursors } } : {}),
       };
     },
     readConversationById: async (id) => {
