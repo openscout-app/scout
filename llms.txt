@@ -6,6 +6,7 @@
 
 - Overview: /docs/overview
 - Quickstart: /docs/quickstart
+- Swarms: /docs/swarms
 - Extensions: /docs/extensions
 
 ## Overview
@@ -19,6 +20,11 @@ Code.
 
 This path installs the public `scout` command, initializes its machine-local
 state, and routes one real request through the runtime.
+
+## Swarms
+
+Scout coordinates multi-agent work across peer harnesses and trusted mesh hosts
+through Scout Swarms, Scout Boards, Scout Crew, and the local Scout runtime.
 
 ## Extensions
 

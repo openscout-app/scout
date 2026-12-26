@@ -1,8 +1,7 @@
 import type { NodeDefinition, TrustedPeerRecord } from "@openscout/protocol";
+import { testTempDir } from "./test-support/temp-directory.js";
 import { forwardMeshMessage, type MeshMessageBundle } from "./mesh-forwarding.js";
-import { mkdtempSync } from "node:fs";
 import { EventEmitter } from "node:events";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
 
@@ -81,7 +80,7 @@ function withClassicalCrypto(run: () => Promise<void>): () => Promise<void> {
 }
 
 function freshIdentity(): NodeIdentity {
-  return loadOrCreateNodeIdentity(mkdtempSync(join(tmpdir(), "openscout-peer-client-test-")));
+  return loadOrCreateNodeIdentity(testTempDir("openscout-peer-client-test-"));
 }
 
 function peerCard(identity: NodeIdentity, now?: number, tls?: { spkiFingerprint: string }): SignedNodeCard {
@@ -102,7 +101,7 @@ function peerCard(identity: NodeIdentity, now?: number, tls?: { spkiFingerprint:
  */
 async function freshTlsIdentity(): Promise<NodeTlsIdentity> {
   return loadOrCreateTlsIdentity(
-    mkdtempSync(join(tmpdir(), "openscout-peer-client-tls-test-")),
+    testTempDir("openscout-peer-client-tls-test-"),
     { algorithm: "ec-p256" },
   );
 }
@@ -1060,7 +1059,7 @@ describe("authenticated mesh route fallback", () => {
 
 describe("several trusted keys for one peer URL", () => {
   function storeOf(records: TrustedPeerRecord[]) {
-    const store = new SQLiteControlPlaneStore(join(mkdtempSync(join(tmpdir(), "openscout-stale-key-test-")), "control-plane.sqlite"));
+    const store = new SQLiteControlPlaneStore(join(testTempDir("openscout-stale-key-test-"), "control-plane.sqlite"));
     for (const record of records) store.upsertTrustedPeer(record);
     return store;
   }

@@ -16,12 +16,13 @@ export const SCOUT_BLOCK_BODY = [
   "## Scout",
   "",
   "- Ask an agent, launch profile (`opus`, `fable`, `kimi`, `grok`), repo (`--project` + `--harness`), or mesh host (`--on <host>`): `scout ask` (MCP `ask`, supports `promptFile` / `--prompt-file` for long briefs). Answer with `scout reply --ref <task>` (a harness final turn is already an answer); use `--fyi` only for news.",
+  "- Scout Swarms: for one agent, use `scout ask` (MCP `ask`); for coordinated multi-agent work, use `scout work --swarm` (MCP `work_start`) with `panel`, `relay`, `bakeoff`, `pool`, or `sweep` (preview with `--dry-run` / `dryRun: true`); read `scout-swarm/SKILL.md`.",
   "- Where's my stuff (\"where did we discuss X?\", \"catch me up on Y\"): Scout indexes native Claude, Codex, Kimi and Antigravity sessions in place across hosts. Search first, never grep raw logs: `scout search query \"<topic>\"` (MCP `session_search`; warm once with `scout search index --days 3`), peek with `scout radar --all-hosts` / `scout peek <session>` (MCP `session_radar` / `session_peek`), resume with `scout ask --to session:<id>`.",
   "- Another machine: `scout ask --on <host> --project <path on that host> --harness <claude|codex>`; `scout hosts` lists machines. Don't ssh in to launch agents.",
   "- Long waits (>90s): run `scout wait <id> --timeout 1800` in the background for zero-polling reactive wakeup (or MCP `wait` for short waits).",
   LOCAL_FEEDBACK_GUIDE,
   "- Visuals & real browsers/apps: `scout show <path...>` (MCP `show`; guide at `http://127.0.0.1:43120/show/agent.md`); real browsers & macOS apps via `scout browser` / `scua_browser_*` / `scua_drive_*` / `scua_wm_*`.",
-  "- Skill index (when your host hides `SKILL.md` descriptions): `scout/SKILL.md` (routing, profiles, replies, waits), `scout-computer/SKILL.md` (real browsers & macOS apps), `scout-deck/SKILL.md` (slides), `scout-skills/SKILL.md` (catalog). Syntax: `scout ask --help`; remove with `scout setup agents-md --remove`.",
+  "- Skill index (when your host hides `SKILL.md` descriptions): `scout/SKILL.md` (routing, profiles, replies, waits), `scout-swarm/SKILL.md` (multi-agent swarms & boards), `scout-computer/SKILL.md` (real browsers & macOS apps), `scout-deck/SKILL.md` (slides), `scout-skills/SKILL.md` (catalog). Syntax: `scout ask --help`; remove with `scout setup agents-md --remove`.",
 ].join("\n");
 
 export function scoutBlock(): string {

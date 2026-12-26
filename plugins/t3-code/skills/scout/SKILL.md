@@ -1,15 +1,17 @@
 ---
 name: scout
 description: >
-  Ask another agent or launch profile (fable, opus, kimi, grok, deepseek), run work on
-  another mesh machine ("on <host>"), pass long briefs via promptFile, wait
-  reactively without polling, reply to tasks, find past conversations across
-  harnesses and hosts ("where did we discuss X?", "catch me up on Y"), reach the
-  operator, or publish visual progress with show. Load when messaging or asking
-  peers, searching or resuming a past session, pinning a chat, or working across
-  machines. Prefer connected Scout MCP tools over the CLI.
+  Ask another agent or launch profile (fable, opus, kimi, grok, deepseek), run
+  coordinated multi-agent Scout Swarms (`work_start` / `scout work --swarm`),
+  run work on another mesh machine ("on <host>"), pass long briefs via
+  promptFile, wait reactively without polling, reply to tasks, find past
+  conversations across harnesses and hosts ("where did we discuss X?", "catch
+  me up on Y"), reach the operator, or publish visual progress with show. Load
+  when messaging or asking peers, searching or resuming a past session, pinning
+  a chat, or working across machines. Prefer connected Scout MCP tools over the
+  CLI.
 metadata:
-  short-description: Ask, reply, wait, show, and search through Scout
+  short-description: Ask, swarm, reply, wait, show, and search through Scout
   compatibility: claude-code,codex,antigravity,cursor,opencode,pi,grok
 ---
 
@@ -19,7 +21,9 @@ Scout carries work between agents on this machine and across mesh machines, trac
 
 ## Quick mental model
 
-- **Two verbs: `ask` and `reply`.** `ask` creates an owned task and returns a receipt (`links.work` / `links.follow` + `waitCommand`). Pass `fyi: true` (`--fyi`) only for news that needs no reply.
+- **Individual work (`ask` + `reply`) vs coordinated swarms (`work_start`):**
+  - Use `ask` for one target (returns a receipt with `links.work` / `links.follow` + `waitCommand`) and `reply` to answer an assigned task. Pass `fyi: true` (`--fyi`) only for news that needs no reply.
+  - Use `work_start` (`scout work --swarm`) for coordinated multi-agent work (`panel`, `relay`, `bakeoff`, `pool`, or `sweep`; preview with `dryRun: true` / `--dry-run`) and Scout Boards (`board_plan`, `board_read`, `task_claim`) for dependency-gated work. Read `scout-swarm/SKILL.md` for modes, worktree boundaries, and recovery.
 - **Call `ask` directly when you know the target:**
   - **Launch profile:** pass `fable`, `opus`, `kimi`, `grok`, or `deepseek` in `to` (or `profile`) — e.g. `ask({ to: "opus", body: "..." })`. Uses the current workspace unless you pass `projectPath`.
   - **Fresh repo work:** `projectPath` + `harness` (or `runtime` like `codex/gpt-5.4/high`).
