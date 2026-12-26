@@ -1,4 +1,5 @@
 import { createCredentialBinding } from "./credential-binding.ts";
+import { socketPressure } from "./socket-pressure.ts";
 import { loadManagedRelayCredential } from "./relay-credential.ts";
 import { pairingTrustOwner, isTrustedPeer } from "@openscout/runtime/pairing-security";
 import type { AdmitAccountDevice } from "../account-admission.ts";
@@ -175,6 +176,7 @@ export function connectToRelay(
     ?? createQRPayload(identity.publicKey, eventRelayUrl, options.fallbackRelayUrls);
 
   const roomLabel = options.privateRoom ? "request-bound" : qrPayload.room;
+  let pressure: ReturnType<typeof socketPressure<string>> | undefined;
   let ws: WebSocket | null = null;
   let heartbeat: ReturnType<typeof setInterval> | null = null;
   let eventUnsub: (() => void) | null = null;
@@ -265,6 +267,7 @@ export function connectToRelay(
       : relayWebSocketOptions(relayUrl);
     const socket = new WebSocket(url, socketOptions as never);
     ws = socket;
+    pressure = socketPressure<string>(socket);
 
     let heardAt = Date.now();
     let openedAt = 0;
@@ -778,6 +781,11 @@ export function connectToRelay(
     });
     try {
       while (true) {
+        if (pressure?.blocked) {
+          await Promise.race([pressure.blocked, aborted]);
+          if (abort.signal.aborted) break;
+          continue;
+        }
         const next = await Promise.race([iterator.next(), aborted]);
         if (next === "abort" || next.done) break;
         const value = next.value;
@@ -864,7 +872,7 @@ export function connectToRelay(
     if (!payload || !ws || ws.readyState !== WebSocket.OPEN) {
       return;
     }
-    ws.send(JSON.stringify({
+    pressure?.send(JSON.stringify({
       phase: "relay",
       event: "message",
       clientId,
@@ -876,7 +884,7 @@ export function connectToRelay(
     if (!ws || ws.readyState !== WebSocket.OPEN) {
       return;
     }
-    ws.send(JSON.stringify({
+    pressure?.send(JSON.stringify({
       phase: "relay",
       event: "close",
       clientId,
@@ -898,6 +906,8 @@ export function connectToRelay(
     }
     securePeers.clear();
     plaintextClients.clear();
+    pressure?.close();
+    pressure = undefined;
     ws = null;
   }
 

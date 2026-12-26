@@ -68,6 +68,7 @@ import {
   isTrustedPeer,
   bytesToHex,
 } from "../security/index.ts";
+import { SOCKET_LIMIT, socketPressure } from "./socket-pressure.ts";
 import type { ServerWebSocket } from "bun";
 
 // ---------------------------------------------------------------------------
@@ -94,6 +95,7 @@ export interface BridgeServerOptions {
 }
 
 interface SocketState {
+  pressure: ReturnType<typeof socketPressure>;
   unsub?: () => void;
   transport?: SecureTransport;
   deviceId?: string;
@@ -192,16 +194,18 @@ export function startBridgeServer(
       }
     },
     websocket: {
+      backpressureLimit: SOCKET_LIMIT,
+      closeOnBackpressureLimit: true,
       open(ws) {
         console.log("[bridge] client connected");
 
-        const state: SocketState = {};
+        const state: SocketState = { pressure: socketPressure(ws) };
         socketState.set(ws, state);
 
         if (secure && identity) {
           // Wrap in SecureTransport. The bridge is always the responder —
           // the phone (or relay-forwarded phone) initiates the handshake.
-          const socketAdapter: SocketLike = { send: (data) => ws.send(data), close: (code, reason) => ws.close(code, reason) };
+          const socketAdapter: SocketLike = { send: (data) => state.pressure.send(data), close: (code, reason) => ws.close(code, reason) };
 
           const transport = new SecureTransport(
             socketAdapter,
@@ -281,7 +285,7 @@ export function startBridgeServer(
         } else {
           // Plaintext mode — push existing sessions with seq wrapper.
           for (const session of bridge.listSessions()) {
-            ws.send(JSON.stringify({
+            state.pressure.send(JSON.stringify({
               seq: 0,
               event: { event: "session:update", session },
             }));
@@ -289,7 +293,7 @@ export function startBridgeServer(
 
           // Subscribe to all future events, wrapped with seq.
           state.unsub = bridge.onEvent((sequenced) => {
-            ws.send(JSON.stringify({
+            state.pressure.send(JSON.stringify({
               seq: sequenced.seq,
               event: sequenced.event,
             }));
@@ -297,10 +301,13 @@ export function startBridgeServer(
         }
       },
 
+      drain(ws) { socketState.get(ws)?.pressure.drain(); },
+
       message(ws, raw) {
         const state = socketState.get(ws);
 
-        if (secure && state?.transport) {
+        if (!state) return;
+        if (secure && state.transport) {
           // Feed raw bytes into the SecureTransport (handshake or encrypted data).
           const data = typeof raw === "string" ? raw : new Uint8Array(raw);
           state.transport.receive(data);
@@ -311,13 +318,13 @@ export function startBridgeServer(
           try {
             req = JSON.parse(text);
           } catch {
-            ws.send(JSON.stringify({ id: null, error: { code: -32700, message: "Parse error" } }));
+            state.pressure.send(JSON.stringify({ id: null, error: { code: -32700, message: "Parse error" } }));
             return;
           }
 
           const connState = socketState.get(ws);
           handleRPC(bridge, req, connState).then((res) => {
-            ws.send(JSON.stringify(res));
+            state.pressure.send(JSON.stringify(res));
           });
         }
       },
@@ -325,6 +332,7 @@ export function startBridgeServer(
       close(ws) {
         console.log("[bridge] client disconnected");
         const state = socketState.get(ws);
+        state?.pressure.close();
         state?.unsub?.();
       },
     },
