@@ -199,6 +199,25 @@ describe("HarnessHooks", () => {
     expect(scoutClaudeHookCommands(JSON.parse(await readFile(settingsPath, "utf8")))).toEqual([shellQuote(wrapperPath)]);
   });
 
+  test("apply preview catches a missing permission timeout even without lifecycle changes", async () => {
+    const subject = hooks();
+    await subject.apply("claude");
+    const settings = JSON.parse(await readFile(settingsPath, "utf8"));
+    delete settings.hooks.PermissionRequest[0].hooks[0].timeout;
+    const legacy = JSON.stringify(settings);
+    await writeFile(settingsPath, legacy);
+
+    const preview = await subject.apply("claude", { dryRun: true });
+    expect(preview).toMatchObject({ outcome: "changed", changes: [], dryRun: true });
+    expect(preview.hooks[0]?.detail).toContain("seven days");
+    expect(await readFile(settingsPath, "utf8")).toBe(legacy);
+    const other = hooks({ scoutInvocation: () => "'/elsewhere/scout'" });
+    expect((await other.status())[0]?.detail).toContain("different Scout CLI");
+
+    expect((await subject.apply("claude")).outcome).toBe("changed");
+    expect((await subject.apply("claude", { dryRun: true })).outcome).toBe("unchanged");
+  });
+
   test("status says stale when the script is gone or starts another CLI", async () => {
     await writeFile(settingsPath, ORIGINAL);
     await hooks().apply();

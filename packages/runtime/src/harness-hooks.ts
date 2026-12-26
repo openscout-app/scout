@@ -456,12 +456,17 @@ export class HarnessHooks {
         out.push({ ...base, state: "absent" });
       } else {
         const wrapper = await readFile(this.wrapperPath, "utf8").catch(() => null);
-        let detail: string | undefined;
-        if (entries.length > 1) detail = "Claude settings hold more than one Scout entry.";
-        else if (entries[0] !== this.command) detail = "The Scout entry runs a different command.";
-        else if (!hasPermissionEntry(settings, this.command)) detail = "The Scout entry does not hold dialogs long enough; apply hooks again.";
-        else if (wrapper === null) detail = "The hook script is missing.";
-        else if (invocation && wrapper !== claudePermissionHookWrapper(invocation)) detail = "The hook script starts a different Scout CLI.";
+        const issues: string[] = [];
+        if (entries.length > 1) issues.push("Claude settings hold more than one Scout entry.");
+        else if (entries[0] !== this.command) issues.push("The Scout entry runs a different command.");
+        else {
+          if (!hasPermissionEntry(settings, this.command)) {
+            issues.push("The permission hook timeout differs from Scout's seven days. Once it expires, answer in Claude Code.");
+          }
+          if (wrapper === null) issues.push("The hook script is missing.");
+          else if (invocation && wrapper !== claudePermissionHookWrapper(invocation)) issues.push("The hook script starts a different Scout CLI.");
+        }
+        const detail = issues.join(" ");
         out.push({ ...base, state: detail ? "stale" : "applied", ...(detail ? { detail } : {}) });
       }
     }
@@ -544,9 +549,12 @@ export class HarnessHooks {
     const lifecycle = doClaude ? this.options.lifecycle ?? null : null;
     if (actionOptions.dryRun) {
       const changes = lifecycle ? await lifecycle.plan("apply") : [];
+      const hooks = await this.status(harness);
+      // Lifecycle diffs omit permission entries and their wrapper scripts.
+      const changed = changes.length > 0 || hooks.some((hook) => hook.state !== "applied");
       return {
-        action: "apply", outcome: changes.length ? "changed" : "unchanged", dryRun: true, changes,
-        hooks: await this.status(harness), lifecycle: await this.lifecycleStatus(harness),
+        action: "apply", outcome: changed ? "changed" : "unchanged", dryRun: true, changes,
+        hooks, lifecycle: await this.lifecycleStatus(harness),
       };
     }
 
