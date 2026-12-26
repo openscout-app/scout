@@ -90,7 +90,9 @@ describe("decision-pack mapping", () => {
 describe("card validation", () => {
   const agent = { origin: "agent", pictures: "attachment" } as const;
 
-  test("accepts a valid card", () => expect(validateDecisionCard(card(), agent)).toEqual([]));
+  test("accepts a valid card", () => {
+    expect(validateDecisionCard(card(), agent)).toEqual([]);
+  });
 
   test("needs exactly one pick on an agent card", () => {
     expect(validateDecisionCard(card({ pick: undefined }), agent)).toContain("decision.pick: name exactly one pick, with a line of why");
