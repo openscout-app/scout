@@ -1,3 +1,4 @@
+import type { LaunchScopes } from "./memory/session-bootstrap.js";
 import { brokerAttributionFromMetadata } from "./broker-attribution.js";
 import { canResumeOneOffTmuxWorker } from "./broker-cardless-session-reaper.js";
 import { existingCodexNativeSession } from "@openscout/agent-sessions/local";
@@ -2985,9 +2986,21 @@ export async function retireLocalAgent(agentId: string): Promise<ScoutLocalAgent
 }
 
 // Observation, interrupt and shutdown do not compile or grant a launch posture.
+// Options are rebuilt for probes and ordinary turns. Only a new native session
+// calls this hook. Its first input becomes the pinned prefix in native history.
+function sessionBootstrap(scopes: LaunchScopes) {
+  return {
+    async captureInitialContext() {
+      const { captureSessionMemory } = await import("./memory/session-bootstrap.js");
+      return captureSessionMemory(scopes);
+    },
+  };
+}
+
 export function codexAgentLocation(agentName: string, record: LocalAgentRecord, systemPrompt?: string) {
   return {
     agentName,
+    ...sessionBootstrap(record),
     sessionId: record.tmuxSession,
     cwd: record.cwd,
     systemPrompt: systemPrompt ?? buildLocalAgentSystemPrompt(agentName, record.project, record.cwd, { transport: "codex_app_server" }),
@@ -3007,6 +3020,7 @@ export function buildCodexAgentSessionOptions(
   sessionId: string;
   cwd: string;
   systemPrompt: string;
+  captureInitialContext?: () => string | Promise<string>;
   runtimeDirectory: string;
   logsDirectory: string;
   launchArgs: string[];
@@ -3034,12 +3048,14 @@ export function buildClaudeAgentSessionOptions(
   sessionId: string;
   cwd: string;
   systemPrompt: string;
+  captureInitialContext?: () => string | Promise<string>;
   runtimeDirectory: string;
   logsDirectory: string;
   launchArgs: string[];
 } {
   return {
     agentName,
+    ...sessionBootstrap(record),
     sessionId: record.tmuxSession,
     cwd: record.cwd,
     systemPrompt: systemPrompt ?? buildLocalAgentSystemPrompt(agentName, record.project, record.cwd, { transport: "claude_stream_json" }),
@@ -3058,12 +3074,14 @@ export function buildPiAgentSessionOptions(
   sessionId: string;
   cwd: string;
   systemPrompt: string;
+  captureInitialContext?: () => string | Promise<string>;
   runtimeDirectory: string;
   logsDirectory: string;
   launchArgs: string[];
 } {
   return {
     agentName,
+    ...sessionBootstrap(record),
     sessionId: record.tmuxSession,
     cwd: record.cwd,
     systemPrompt: systemPrompt ?? buildLocalAgentSystemPrompt(agentName, record.project, record.cwd, { transport: "pi_rpc" }),
@@ -3076,6 +3094,18 @@ export function buildPiAgentSessionOptions(
 function endpointMetadataString(endpoint: AgentEndpoint, key: string): string | undefined {
   const value = endpoint.metadata?.[key];
   return typeof value === "string" && value.trim().length > 0 ? value.trim() : undefined;
+}
+
+function endpointBootstrap(endpoint: AgentEndpoint, record?: LocalAgentRecord) {
+  const roleId = metadataRecord(endpoint.metadata?.roleConfig)?.roleId;
+  return sessionBootstrap({
+    project: record?.project ?? endpointMetadataString(endpoint, "projectSlug")
+      ?? endpointMetadataString(endpoint, "project") ?? basename(endpoint.projectRoot ?? endpoint.cwd ?? ""),
+    crewRole: record?.crewRole ?? endpointMetadataString(endpoint, "crewRole")
+      ?? endpointMetadataString(endpoint, "roleId") ?? (typeof roleId === "string" ? roleId : undefined),
+    repo: endpointMetadataString(endpoint, "repoSlug") ?? endpointMetadataString(endpoint, "repo"),
+    workspaceId: endpointMetadataString(endpoint, "workspaceId"),
+  });
 }
 
 function endpointMetadataStringArray(endpoint: AgentEndpoint, key: string): string[] {
@@ -3264,6 +3294,7 @@ export function buildCodexEndpointSessionOptions(endpoint: AgentEndpoint): Codex
   sessionId: string;
   cwd: string;
   systemPrompt: string;
+  captureInitialContext?: () => string | Promise<string>;
   runtimeDirectory: string;
   logsDirectory: string;
   launchArgs: string[];
@@ -3281,6 +3312,7 @@ export function buildCodexEndpointSessionOptions(endpoint: AgentEndpoint): Codex
 
   return withScoutReplyContextEnvironment({
     agentName,
+    ...endpointBootstrap(endpoint),
     sessionId: endpointRuntimeInstanceId(endpoint),
     cwd: endpointCwd(endpoint),
     // Existing Scoutbot threads also use the current role, not the copy saved
@@ -3406,6 +3438,7 @@ export function buildClaudeEndpointSessionOptions(endpoint: AgentEndpoint): {
   sessionId: string;
   cwd: string;
   systemPrompt: string;
+  captureInitialContext?: () => string | Promise<string>;
   runtimeDirectory: string;
   logsDirectory: string;
   launchArgs: string[];
@@ -3417,6 +3450,7 @@ export function buildClaudeEndpointSessionOptions(endpoint: AgentEndpoint): {
   const nativeSession = claudeEndpointNativeSession(endpoint);
   return {
     agentName,
+    ...endpointBootstrap(endpoint),
     sessionId: endpointRuntimeInstanceId(endpoint),
     cwd: endpointCwd(endpoint),
     systemPrompt: attachedLocalSessionSystemPrompt(endpoint),
@@ -3446,6 +3480,7 @@ export function buildPiEndpointSessionOptions(endpoint: AgentEndpoint): {
   sessionId: string;
   cwd: string;
   systemPrompt: string;
+  captureInitialContext?: () => string | Promise<string>;
   runtimeDirectory: string;
   logsDirectory: string;
   launchArgs: string[];
@@ -3453,6 +3488,7 @@ export function buildPiEndpointSessionOptions(endpoint: AgentEndpoint): {
   const agentName = endpointAgentName(endpoint);
   return {
     agentName,
+    ...endpointBootstrap(endpoint),
     sessionId: endpointRuntimeInstanceId(endpoint),
     cwd: endpointCwd(endpoint),
     systemPrompt: attachedLocalSessionSystemPrompt(endpoint),
@@ -7284,15 +7320,15 @@ export async function invokeLocalAgentEndpoint(
       ? invocation.metadata.crewRole.trim()
       : undefined);
 
+  const launchEndpoint = crewRole && !endpoint.metadata?.crewRole
+    ? { ...endpoint, metadata: { ...endpoint.metadata, crewRole } } : endpoint;
   if (!existing && endpoint.transport === "codex_app_server") {
-    const launchEndpoint = crewRole && !endpoint.metadata?.crewRole
-      ? { ...endpoint, metadata: { ...endpoint.metadata, crewRole } } : endpoint;
     await ensureLocalSessionEndpointOnline(launchEndpoint);
     const invoke = isSessionBackedEndpoint(endpoint)
       ? sendCodexAppServerAgentForBroker
       : invokeCodexAppServerAgentForBroker;
     const result = await invoke({
-      ...buildCodexEndpointSessionOptions(endpoint),
+      ...buildCodexEndpointSessionOptions(launchEndpoint),
       ...(crewRole ? { crewRole } : {}),
       prompt,
       replyContext,
@@ -7311,9 +7347,9 @@ export async function invokeLocalAgentEndpoint(
   }
 
   if (!existing && endpoint.transport === "claude_stream_json") {
-    await ensureLocalSessionEndpointOnline(endpoint);
+    await ensureLocalSessionEndpointOnline(launchEndpoint);
     const result = await invokeClaudeStreamJsonAgent({
-      ...buildClaudeEndpointSessionOptions(endpoint),
+      ...buildClaudeEndpointSessionOptions(launchEndpoint),
       ...(crewRole ? { crewRole } : {}),
       prompt,
     });
@@ -7329,9 +7365,9 @@ export async function invokeLocalAgentEndpoint(
   }
 
   if (!existing && endpoint.transport === "pi_rpc") {
-    await ensureLocalSessionEndpointOnline(endpoint);
+    await ensureLocalSessionEndpointOnline(launchEndpoint);
     const result = await invokePiRpcAgent({
-      ...buildPiEndpointSessionOptions(endpoint),
+      ...buildPiEndpointSessionOptions(launchEndpoint),
       prompt,
     });
     const metadata = {
@@ -7357,6 +7393,7 @@ export async function invokeLocalAgentEndpoint(
     const result = await invoke({
       sessionId,
       poolKey: endpoint.id,
+      ...endpointBootstrap(launchEndpoint),
       resumeSessionId: endpointMetadataString(endpoint, "externalSessionId"),
       cwd,
       prompt,
@@ -7381,6 +7418,7 @@ export async function invokeLocalAgentEndpoint(
     const result = await invokeKimiAcpAgent({
       sessionId,
       poolKey: endpoint.id,
+      ...endpointBootstrap(launchEndpoint),
       resumeSessionId: endpointMetadataString(endpoint, "externalSessionId"),
       cwd,
       prompt,
@@ -7405,6 +7443,7 @@ export async function invokeLocalAgentEndpoint(
     const result = await invokeOpencodeAcpAgent({
       sessionId,
       poolKey: endpoint.id,
+      ...endpointBootstrap(launchEndpoint),
       resumeSessionId: endpointMetadataString(endpoint, "externalSessionId"),
       cwd,
       prompt,
@@ -7430,6 +7469,7 @@ export async function invokeLocalAgentEndpoint(
     const result = await invokeDevinAcpAgent({
       sessionId,
       poolKey: endpoint.id,
+      ...endpointBootstrap(launchEndpoint),
       resumeSessionId: endpointMetadataString(endpoint, "externalSessionId"),
       cwd,
       prompt,
@@ -7454,6 +7494,7 @@ export async function invokeLocalAgentEndpoint(
     const result = await invokeCursorAcpAgent({
       sessionId,
       poolKey: endpoint.id,
+      ...endpointBootstrap(launchEndpoint),
       resumeSessionId: endpointMetadataString(endpoint, "externalSessionId"),
       cwd,
       prompt,
@@ -7605,6 +7646,7 @@ export async function invokeLocalAgentEndpoint(
     const commonOptions = {
       sessionId: onlineRecord.tmuxSession || agentRuntimeId,
       poolKey: endpoint.id,
+      ...endpointBootstrap(launchEndpoint, onlineRecord),
       resumeSessionId: endpointMetadataString(endpoint, "externalSessionId"),
       cwd: onlineRecord.cwd,
       prompt,
