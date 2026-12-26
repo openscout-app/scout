@@ -1,9 +1,9 @@
-import { existsSync, mkdtempSync, readFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { describe, expect, test } from "bun:test";
 
+import { testTempDir } from "./test-support/temp-directory.js";
 import {
   buildSignedNodeCard,
   loadOrCreateNodeIdentity,
@@ -21,7 +21,7 @@ import {
 } from "./mesh-ssh-enroll.js";
 
 function freshIdentity() {
-  return loadOrCreateNodeIdentity(mkdtempSync(join(tmpdir(), "openscout-ssh-enroll-")));
+  return loadOrCreateNodeIdentity(testTempDir("openscout-ssh-enroll-"));
 }
 
 function cardFor(
