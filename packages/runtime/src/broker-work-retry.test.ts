@@ -16,11 +16,11 @@ import { BrokerWorkRetryService } from "./broker-work-retry.js";
 const paths: string[] = [];
 afterEach(() => { for (const path of paths.splice(0)) rmSync(path, { recursive: true, force: true }); });
 
-async function fixture(cause: string | null = "harness_start") {
+async function fixture(cause: string | null = "harness_start", planMember = false) {
   const directory = mkdtempSync(join(tmpdir(), "work-retry-test-")); paths.push(directory);
   const path = join(directory, "journal.ndjson");
   let journal = new SpineFixture(path);
-  const original: InvocationRequest = { origin: { source: "unknown" }, id: "original-ask", requesterId: "operator", requesterNodeId: "node-1",
+  const original: InvocationRequest = { origin: { source: "unknown" }, id: "original-ask", ...(planMember ? { metadata: { workPlanRunId: "run-team" } } : {}), requesterId: "operator", requesterNodeId: "node-1",
     targetAgentId: "agent-1", task: "Review this exact change", action: "consult", collaborationRecordId: "work-1",
     ensureAwake: true, stream: false, createdAt: 10,
     execution: { harness: "codex", model: "test-model", session: "existing", targetSessionId: "broken-session", reasoningEffort: "high" } };
@@ -72,6 +72,14 @@ async function fixture(cause: string | null = "harness_start") {
     async close() { await durableStore.flushProjectedEntries(); await journal.close(); },
   };
 }
+
+test("a failed plan member needs handoff instead of an unlinked retry", async () => {
+  const f = await fixture("harness_start", true);
+  try {
+    await expect(f.service().retry({ workId: "work-1", attempt: 1 })).rejects.toThrow("Hand off this member");
+    expect(f.calls).toHaveLength(0);
+  } finally { await f.close(); }
+});
 
 test("contracted retry keeps the writer and original evidence or refuses before dispatch", async () => {
   const f = await fixture();

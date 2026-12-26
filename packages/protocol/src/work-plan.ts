@@ -91,6 +91,8 @@ export interface WorkCoverage {
   waivers: WorkCoverageWaiver[];
   /** Zero-based non-optional failures/cancellations, including staged replacements. */
   gaps: number[];
+  /** False when excluding another required item would violate the minimum. */
+  canWaive?: boolean;
   /** Contribution threshold only; synthesis and run settlement may still be pending. */
   met: boolean;
 }

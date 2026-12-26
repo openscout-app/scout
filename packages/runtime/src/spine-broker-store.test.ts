@@ -323,6 +323,17 @@ describe("SpineBrokerStore restart hydration and durable health counts", () => {
           workId: "work_open", invocationId: "inv_1", flightId: "flt_1" },
           { index: 1, stageRole: "worker", label: "peer", host: "remote", flightId: "remote-flight" }] },
       });
+      // After two replacements, the oldest child's additional receipt is
+      // reachable only through its retained work identity.
+      new WorkRunStore(aux2.writerDb as never).createRun({
+        id: "repaired", rootWorkId: "repaired-root", lifecycleId: "pool", lifecycleVersion: 1, lifecycleHash: "v1",
+        params: { kind: "work_plan", workers: [{ index: 0, stageRole: "item", label: "worker",
+          flightId: "flt_new", reassignedFrom: { flightId: "flt_mid", workId: "work_mid" } }],
+          retiredFlightIds: ["flt_1", "flt_mid"], retiredWorkByFlight: { flt_1: "work_open", flt_mid: "work_mid" } },
+      });
+      expect(await store2.budget({ kind: "workRun", id: "repaired" })).toMatchObject({
+        totals: { totalTokens: 150, eventCount: 2 },
+      });
       expect(await store2.budget({ kind: "workRun", id: "root" })).toMatchObject({
         totals: { eventCount: 2, totalTokens: 150, billedUsd: 0.02, byBillingMode: { subscription: { totalTokens: 100, billedUsd: 0 } } },
         participants: [

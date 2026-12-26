@@ -77,6 +77,8 @@ interface PersistedWorkPlanParams extends WorkCoveragePolicy {
   pausedReason?: string | null;
   /** Flights stopped by a hand-off or removal; their late callbacks are ignored. */
   retiredFlightIds?: string[];
+  /** Preserve the child work link beyond the single visible predecessor. */
+  retiredWorkByFlight?: Record<string, string>;
   /** Member commands already applied, keyed by requestId, so a retry does not repeat them. */
   memberCommands?: Record<string, { kind: "add" | "remove" | "reassign"; fingerprint: string; index: number }>;
 }
@@ -719,7 +721,8 @@ function coverageOf(
   }
   const total = workers.length - excluded.size;
   const minCompleted = policy.minCompleted ?? (mode === "pool" ? total : 1);
-  return { total, completed, minCompleted, optionalIndices, waivers, gaps, met: completed >= minCompleted };
+  return { total, completed, minCompleted, optionalIndices, waivers, gaps, met: completed >= minCompleted,
+    canWaive: total > (policy.minCompleted ?? 1) };
 }
 
 // The store's "completed" means settled, not successful. Recompute from durable
@@ -1277,6 +1280,7 @@ export class BrokerWorkOrchestrator {
     requesterId: string;
     runContract?: RunContract;
     state: WorkItemRecord["state"];
+    waitingLabel?: string;
     summary?: string | null;
     createdAt: number;
     updatedAt: number;
@@ -1296,7 +1300,7 @@ export class BrokerWorkOrchestrator {
       nextMoveOwnerId: input.state === "waiting" ? input.requesterId
         : existing?.nextMoveOwnerId ?? existing?.ownerId ?? input.requesterId,
       ...(input.state === "waiting" ? {
-        waitingOn: { kind: "actor" as const, label: "Reassign or waive coverage gaps and resume", targetId: input.requesterId },
+        waitingOn: { kind: "actor" as const, label: input.waitingLabel ?? "Reassign or waive coverage gaps and resume", targetId: input.requesterId },
       } : {}),
       state: input.state,
       acceptanceState: "none",
@@ -2531,6 +2535,9 @@ export class BrokerWorkOrchestrator {
           throw makeHttpError(409, "The parent work has already been accepted.", "work_run_terminal");
         }
         const coverage = coverageOf(params.mode, params.workers, params)!;
+        if (coverage.met && params.synthesizer && ["failed", "cancelled"].includes(params.synthesizer.state)) {
+          throw makeHttpError(409, "Hand off the failed write-up before resuming.", "work_synthesis_unmet");
+        }
         if (!coverage.met && !params.workers.some((w) => w.state === "planned")) {
           throw makeHttpError(409, "Reassign or waive missing members before resuming.", "work_coverage_unmet");
         }
@@ -2541,7 +2548,8 @@ export class BrokerWorkOrchestrator {
       }
       // A pre-coverage runtime may already have synthesized the incomplete set.
       // Keep its output for inspection, but never reuse it for the repaired set.
-      const stale = params.coverageHeld && params.synthesisDispatched ? params.synthesizer : null;
+      const stale = params.coverageHeld && params.synthesisDispatched && params.synthesizer?.state === "completed"
+        ? params.synthesizer : null;
       this.deps.runs.updateRunParams(runId, {
         ...(stale ? {
           synthesizer: { ...stale, ...nextAttempt(stale, this.now()) },
@@ -2785,9 +2793,10 @@ export class BrokerWorkOrchestrator {
       this.assertChangeable(fresh, "hand off members");
       const params = fresh.params;
       if (this.replayedMemberCommand(params, requestId, "reassign", fingerprint) !== null) return [];
+      const slot = isSynth ? params.synthesizer : params.workers[index];
       if (params.waivers?.some((w) => w.index === index)
-        || (params.coverageHeld && !["failed", "cancelled"].includes(params.workers[index]?.state ?? ""))
-        || (params.coverageHeld && params.optionalIndices?.includes(index))) {
+        || (params.coverageHeld && (!["failed", "cancelled"].includes(slot?.state ?? "")
+          || (isSynth ? !coverageOf(params.mode, params.workers, params)?.met : params.optionalIndices?.includes(index))))) {
         throw makeHttpError(409, "Only missing, unwaived members can be repaired.", "work_member_not_missing");
       }
       if (!isSynth && !params.coverageHeld && params.synthesisDispatched && params.synthesizer && !this.needsWorkerDispatch(params.synthesizer)) {
@@ -2842,6 +2851,10 @@ export class BrokerWorkOrchestrator {
         ...latestParams,
         workers,
         synthesizer: isSynth ? next : latestParams.synthesizer,
+        ...(isSynth ? { synthesisDispatched: false } : {}),
+        ...(prior.flightId && prior.workId ? { retiredWorkByFlight: {
+          ...latestParams.retiredWorkByFlight, [prior.flightId]: prior.workId,
+        } } : {}),
         retiredFlightIds: retired,
         memberCommands: this.rememberMemberCommand(latestParams, requestId, "reassign", fingerprint, index),
       } as unknown as Record<string, unknown>);
@@ -2890,6 +2903,7 @@ export class BrokerWorkOrchestrator {
       brief: params.brief,
       requesterId: params.requesterId,
       runContract: params.runContract,
+      waitingLabel: params.pausedReason ?? undefined,
       state,
       summary,
       createdAt: run.createdAt,
@@ -3213,11 +3227,15 @@ export class BrokerWorkOrchestrator {
     completedAt: number,
   ): Promise<WorkRunRecord> {
     const outcome = teamOutcome(params);
-    const coverageHeld = outcome === "partial";
+    // A failed contracted assignment, even a one-item pool or its write-up,
+    // remains repairable. Explicit run cancellation uses the cancellation path.
+    const coverageHeld = outcome === "partial" || (!!params.runContract && outcome !== "completed");
+    const writeUpFailed = coverageHeld && coverageOf(params.mode, params.workers, params)?.met;
     const state = coverageHeld ? "waiting" : outcome === "completed" ? "done" : "cancelled";
     const finalParams = {
       ...params, failed: outcome === "failed", coverageHeld,
-      pausedReason: coverageHeld ? "Reassign or waive missing members, then resume." : null,
+      pausedReason: writeUpFailed ? "Hand off the failed write-up, then resume."
+        : coverageHeld ? "Reassign or waive missing members, then resume." : null,
       rootTerminalSynced: null,
     };
     this.deps.runs.updateRunParams(run.id, { ...finalParams });
@@ -3302,7 +3320,7 @@ export class BrokerWorkOrchestrator {
       return this.deps.runs.updateRunParams(runId, dispatched);
     }
 
-    if (params.synthesizer && !nextWorkers.some((w) => w.state === "completed")) {
+    if (!params.runContract && params.synthesizer && !nextWorkers.some((w) => w.state === "completed")) {
       const synthesizer = {
         ...params.synthesizer, state: "cancelled" as const, completedAt,
         error: "Skipped synthesis: no member completed.",

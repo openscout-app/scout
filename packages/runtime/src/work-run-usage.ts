@@ -78,7 +78,8 @@ export function readWorkRunUsage(db: Db, id: string, spine?: Db): WorkRunUsage |
   params.workers.forEach(member);
   if (params.synthesizer) member(params.synthesizer);
   for (const flightId of params.retiredFlightIds ?? []) {
-    if (!flights.has(flightId)) register({ role: "retired", label: flightId, flightId, attempt: "retired", coverage: "missing" });
+    if (!flights.has(flightId)) register({ role: "retired", label: flightId, flightId,
+      workId: params.retiredWorkByFlight?.[flightId], attempt: "retired", coverage: "missing" });
   }
   // Only root-linked work counts for the lead. Never charge the requester's
   // whole session (which may be directing several unrelated plans).

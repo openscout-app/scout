@@ -100,6 +100,9 @@ export class BrokerWorkRetryService {
       }
       const original = snapshot.invocations[flight.invocationId];
       if (!original?.task?.trim()) throw new WorkLifecycleError(409, "Original ask is unavailable. Create a new ask with the intended task and target.");
+      if (original.metadata?.workPlanRunId) {
+        throw new WorkLifecycleError(409, "Hand off this member in its work run and resume there. A separate retry cannot fill the assignment.");
+      }
       const fresh = this.freshTarget(original, snapshot, flight);
       if (record.runContract && (fresh.target.kind !== "agent_id" || fresh.target.agentId !== record.runContract.writer.ownerId
         || record.runContract.budgets.deadlineAt <= Date.now())) {

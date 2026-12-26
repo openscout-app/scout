@@ -178,7 +178,8 @@ describe("BrokerWorkOrchestrator & /v1/work/* routes", () => {
     await orchestrator.onTerminalFlight({ id: "flt", invocationId: "inv", state: "completed", requesterId: "operator",
       targetAgentId: "agent-a", completedAt: Date.now() }, { metadata: deliveries[0]!.invocationMetadata } as InvocationRequest);
     const review = roots.get(root.id)!;
-    expect(review).toMatchObject({ state: "review", acceptanceState: "pending", nextMoveOwnerId: "operator",
+    expect(review.summary).toContain("task_checkpoint");
+    expect(review).toMatchObject({ state: "review", acceptanceState: "pending", nextMoveOwnerId: "agent-a",
       runContract: contract, metadata: { runState: { turns: 1 } } });
     expect(() => enforceRunTransition(review, { ...review, state: "done", acceptanceState: "accepted" }, 101, "operator")).toThrow("run_done_refused");
     expect((await start(contract)).status).toBe(200);
@@ -2611,6 +2612,38 @@ describe("Swarm run commands: pause, resume, add, remove, hand off", () => {
 
   type Pause = { run: WorkRunSummary; unchanged: boolean };
   type Change = { run: WorkRunSummary; index: number; cancelledFlightIds: string[]; replayed: boolean };
+
+  test("contracted solo failure and failed write-up each wait for just their own replacement", async () => {
+    const roots = new Map<string, WorkItemRecord>();
+    const { orchestrator, finish, deliveries } = harness({
+      upsertWorkItem: async record => { roots.set(record.id, record); },
+      getWorkItem: id => roots.get(id),
+    });
+    const contract = contractedWork().runContract;
+    contract.budgets.deadlineAt = Date.now() + 60_000;
+    const { runId, workId } = await orchestrator.start({
+      brief: "Verify", items: ["one"], workers: ["codex"], synthesize: "opus", runContract: contract,
+    });
+    await finish(1, "failed");
+    expect(roots.get(workId)).toMatchObject({ state: "waiting", nextMoveOwnerId: "operator" });
+    expect(orchestrator.detail(runId)).toMatchObject({ state: "partial", coverage: { gaps: [0], canWaive: false } });
+    await orchestrator.reassignWorker(runId, 0, { worker: "claude" });
+    await orchestrator.resume(runId);
+    await finish(2);
+    expect(deliveries).toHaveLength(3);
+    await finish(3, "failed");
+    expect(orchestrator.detail(runId)).toMatchObject({ state: "partial", coverage: { met: true } });
+    expect(roots.get(workId)?.state).toBe("waiting");
+    await expect(orchestrator.resume(runId)).rejects.toMatchObject({ code: "work_synthesis_unmet" });
+    await orchestrator.reassignWorker(runId, 1, { worker: "codex" });
+    await orchestrator.resume(runId);
+    await finish(3);
+    expect(roots.get(workId)?.state).toBe("working");
+    await finish(4);
+    expect(deliveries).toHaveLength(4);
+    expect(orchestrator.detail(runId)?.state).toBe("completed");
+    expect(roots.get(workId)).toMatchObject({ state: "review", nextMoveOwnerId: "agent-a", acceptanceState: "pending" });
+  });
 
   test("three of seven pool items remain partial through synthesis, restart and replay", async () => {
     const runs = new WorkRunStore(createTestDb());
