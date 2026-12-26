@@ -4,7 +4,7 @@ Source: `crates/scoutd/**`, `packages/runtime/src/broker-process-manager.ts`.
 
 Status: native service kernel plus bounded native read projections — still not broker logic.
 
-Verified: 2026-07-14
+Verified: 2026-12-26
 
 ## Role
 
@@ -42,6 +42,7 @@ launchd
       → scoutd probes serve        (probes + native read projection/socket)
       → scout-base   (openscout-runtime.mjs base — daemon runs in-process)
           → scout-broker   (openscout-runtime.mjs broker — daemon runs in-process)
+          → pairing controller (when needed)
           → scout-web
           → scout-edge (caddy)
 ```
@@ -65,6 +66,11 @@ Operator path: `scout service status|start|stop|restart` → the runtime's servi
 | `uninstall [--json]` | one-shot | stop, bootout legacy, remove plist |
 | `--version` / `version` | one-shot | print daemon package version and optional build git SHA |
 | `supervise` | long-running | spawn/restart base with backoff |
+| `probes serve` | long-running | serve probe and native read requests over a Unix socket |
+| `pipe-log --max-bytes <N> <path>` | stdin until EOF | rotate tmux pane logs without a Bun VM (#1003) |
+
+Run the latter as `scoutd pipe-log --max-bytes <N> <path>`. Host inventory
+comes from the broker at `GET /v1/host/inventory`, not a menu child (#1011).
 
 ## Daemon State
 
@@ -98,8 +104,8 @@ sequenced bounded snapshot only when the material agent projection changes.
 `openscout.native.read.event/v1` heartbeat frames detect dead connections without
 polling the runtime. Requests and frames are newline-delimited JSON.
 
-The projection is disposable and stale-while-revalidate. The broker journal remains
-canonical. Projection parsing, persistence, or a slow native client must never block
+The projection is disposable and stale-while-revalidate. The journal is a feed,
+not the authority for broker records. Spine owns those records. Projection parsing, persistence, or a slow native client must never block
 the broker writer or routing path.
 
 ## Supervise Behavior
@@ -114,8 +120,21 @@ the broker writer or routing path.
 - the supervised broker separately puts idle workers to sleep without
   removing their registrations; see [runtime sessions](runtime-sessions.agent.md)
   for the idle time limits and worker cap
-- SIGINT/SIGTERM → `stopping` → terminate child (12s budget) → `stopped`
+- SIGINT/SIGTERM → `stopping` → terminate child (18s budget) → `stopped`
 - forwards optional launch env: mesh, node, tailscale, web portal hosts
+
+## Memory pressure and launch policy
+
+At the soft threshold (default 75% of the broker hard limit),
+`memory_watch.rs` requests `POST /v1/memory/trim` over the Unix socket.
+It signs the `local-admin:v1` request with HMAC-SHA256. Trimming is not
+permission to restart: check the matching PID and `safeToDrain` again
+before termination. See [the seven blockers](broker.agent.md#residency-and-service-boundaries)
+(#1022).
+
+With `OPENSCOUT_USE_AOT=1`, `base-daemon.ts` can substitute
+`--aot-program-file <path>` for a packaged entry on Bun 1.5+ when the
+sibling `.aot` exists. Otherwise it keeps the wrapper arguments (#1025).
 
 ## Config Resolution
 
@@ -127,9 +146,9 @@ the broker writer or routing path.
 | `broker_port` | `43110` default |
 | `broker_url` | `http://127.0.0.1:43110` |
 | `broker_socket_path` | unix socket under support dir |
-| `support_directory` | `~/Library/Application Support/OpenScout` |
+| `support_directory` | `~/.openscout/state` |
 | `runtime_directory` | support/runtime |
-| `launch_agent_path` | `~/Library/LaunchAgents/com.openscout.scoutd.plist` |
+| `launch_agent_path` | `~/Library/LaunchAgents/app.openscout.plist` |
 | `runtime_entrypoint` | `packages/runtime/bin/openscout-runtime.mjs` |
 
 The machine-wide launchd service should resolve `runtime_entrypoint` from one
@@ -175,7 +194,7 @@ open work/question ownership.
 1. Exactly one intended `scoutd supervise` per machine service label.
 2. `scoutd` never embeds Bun; it execs configured `bun` + runtime entrypoint.
 3. Broker business logic stays in the TypeScript broker process; Rust projections are read-only derivations.
-4. `scout-base` remains the Bun orchestrator for broker/web/edge/menu children.
+4. `scout-base` remains the Bun orchestrator for broker/web/edge/pairing children.
 5. Status/doctor read daemon state file; they do not guess from log tail alone.
 6. Legacy supervisor process names count as conflicts in doctor until cleaned.
 7. Native read requests never synchronously call the web server or broker HTTP API.
@@ -193,6 +212,8 @@ open work/question ownership.
 
 | Concern | Path |
 |---|---|
+| Pane log rotation | `crates/scoutd/src/pipe_log.rs` |
+| Memory supervisor | `crates/scoutd/src/memory_watch.rs` |
 | Rust daemon | `crates/scoutd/src/main.rs` |
 | Native read projection | `crates/scoutd/src/native_read_service.rs` |
 | Unix-socket request/stream server | `crates/scoutd/src/probes.rs` |

@@ -191,10 +191,10 @@ only a client pointer; the checkout default applies only when unset.**
 
 ## External readers of instance state
 
-Tools outside this repo that read pairing state directly (for example
-the Android client's pairing scripts,
-which read `~/.scout/pairing/runtime.json`) should read
-`${OPENSCOUT_PAIRING_HOME:-$HOME/.scout/pairing}/runtime.json`. A dev
+External readers should use the resolved pairing home from
+`packages/runtime/src/support-paths.ts`. `OPENSCOUT_PAIRING_HOME` wins;
+production defaults to `~/.openscout/state/pairing/runtime.json`, not
+the legacy `~/.scout/pairing/runtime.json`. A dev
 instance's file is `~/.openscout/instances/dev/pairing/runtime.json`; its
 bridge listens on 24420 (relay 24421, file server 24422). Phones get the
 relay and ports from the pairing QR and need nothing.
