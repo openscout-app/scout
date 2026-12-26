@@ -573,7 +573,7 @@ if (existsSync(meshExtensionEntry)) {
   mkdirSync(meshBinDir, { recursive: true });
   const meshBuild = spawnSync(
     "bun",
-    ["build", meshExtensionEntry, "--target=bun", "--format=esm", "--outdir", meshBinDir, "--entry-naming=scout-mesh"],
+    ["build", meshExtensionEntry, "--target=bun", "--format=esm", "--minify", "--outdir", meshBinDir, "--entry-naming=scout-mesh"],
     { cwd: repoRoot, stdio: "inherit" },
   );
   if ((meshBuild.status ?? 1) !== 0) {
