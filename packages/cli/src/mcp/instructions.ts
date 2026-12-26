@@ -2,6 +2,8 @@ import { conventionsHint } from "@openscout/board-app/conventions";
 import { LOCAL_MCP_TOOL_GROUPS } from "./local-tool-profile.ts";
 import { MCP_FEEDBACK_GUIDE } from "../lib/shared/issue-feedback.ts";
 
+const EXTENSION_HINT = "- Reusable tool or view in Scout? With local CLI access on the target host, check `scout extensions --json`, then `scout help <verb> --json`. Preview before proposing installation. Guide: https://openscout.app/docs/mcp-extensions";
+
 /**
  * Server instructions: the one Scout text every connected session reads on
  * its first turn, in every harness. Each line names what to reach for and
@@ -18,6 +20,7 @@ export const SCOUT_MCP_INSTRUCTIONS = [
   "- Native macOS apps on the off-screen Agent Screen: `scua_drive_begin` (`targets: [\"agent-screen\", \"<bundleId>\"]`, `tiers: [\"read\", \"act\"]`) then `scua_layer_open` / `scua_layer_snapshot` / `scua_act` / `scua_drive_release`. Scout Computer starts automatically on demand; errors return `retryable` and `next`.",
   "- Window layout: `scua_wm_*` (`scua_wm_windows`, `scua_wm_place`, `scua_wm_stage`, `scua_wm_distribute`, `scua_wm_undo`) needs no lease.",
   "- Visual progress, before/after captures, or diagrams: publish with `show`.",
+  EXTENSION_HINT,
   MCP_FEEDBACK_GUIDE,
   "- Deeper guides (when your host hides SKILL.md descriptions): read `scout/SKILL.md` (routing, profiles, replies, waits), `scout-computer/SKILL.md` (real browser & macOS apps), `scout-deck/SKILL.md` (slides), `scout-skills/SKILL.md` (skill catalog).",
   "- When Scout cannot do what you need, say which call failed and how, instead of working around it silently.",
@@ -121,6 +124,7 @@ export function buildScoutMcpInstructions(
   }
 
   if (hasAsk) {
+    lines.push(EXTENSION_HINT);
     lines.push(
       "- Ask another agent: `ask` (owned work, returns a receipt). Target a launch profile (`to: \"fable\"`, `\"opus\"`, `\"kimi\"`, `\"grok\"`, or `profile`), fresh repo work (`projectPath` + `harness`), or an existing agent/session. Pass `promptFile` for long briefs instead of escaping huge inline JSON; use fyi=true for news only.",
     );

@@ -1384,6 +1384,7 @@ describe("providers and query MCP tools", () => {
     expect(coord).toContain("`ask`");
     expect(coord).toContain("feedback_send");
     expect(coord).toContain("noteOnly=true");
+    expect(coord).toContain("scout extensions --json");
     expect(coord).not.toContain("scua_browser_");
     expect(coord).not.toContain("scua_drive_");
     expect(coord).not.toContain("scua_wm_");
@@ -1399,6 +1400,7 @@ describe("providers and query MCP tools", () => {
     expect(compQuery).toContain("scua_drive_begin");
     expect(compQuery).toContain("`query`");
     expect(compQuery).not.toContain("`ask`");
+    expect(compQuery).not.toContain("scout extensions --json");
 
     const compTasks = buildScoutMcpInstructions(resolveLocalMcpProfile("computer,tasks").includes, { env: {} });
     expect(compTasks).toContain("scua_drive_begin");

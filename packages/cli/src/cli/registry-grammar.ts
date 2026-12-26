@@ -348,7 +348,17 @@ export const SCOUT_COMMAND_GRAMMAR: Record<string, ScoutCommandGrammar> = {
   "settings": node("--dry-run", { "list": node(), "get": node(), "set": node(), "unset": node(), "apply": node() }),
   "config": node("--empty --extend", { "show": node(), "list": node(), "get": node(), "set": node(), "agent-names": node("", { "show": node(), "init": node() }) }),
   "machines": node("", { "scan": node(), "show": node(), "name": node(), "note": node(), "pin": node(), "unpin": node(), "forget": node() }),
-  "extensions": node("", { "install": node(), "update": node(), "remove": node() }),
+  "extensions": node("", {
+    install: node("--sha256= --from-release --operation-id= --expect-absent"),
+    update: node("--sha256= --from-release --operation-id= --expect-generation= --expect-tree-digest="),
+    remove: node("--operation-id="),
+    receipt: node(),
+    "tree-digest": node(),
+    permissions: node("", {
+      list: node(), inspect: node(), revoke: node(),
+      grant: node("--tree-digest= --declaration-digest= --input= --destination= --acknowledge-unknown-origin"),
+    }),
+  }),
   "mesh": node("-y --admin-key= --agent= --all --approve= --audience= --broker= --config= --confirm-sas= --delegation= --device= --dir= --directory= --expires-at= --file= --identity= --key-id= --label= --no-open --node= --out= --policy= --public-key= --relay= --request-id= --sender= --tier= --tls-pin= --token-file= --token-keychain= --token= --tools= --url= --yes", { "status": node(), "doctor": node(), "nodes": node(), "discover": node(), "ping": node(), "join": node(), "leave": node(), "announce": node(), "bind": node("", { "mesh": node(), "local": node() }), "bridge": node(), "access": node("--kind=", { "admin-key": node("", { "create": node() }), "identity": node("", { "create": node() }), "device": node("", { "create": node() }), "network": node("", { "create": node() }), "policy": node("", { "sign": node() }), "delegate": node(), "grant": node("", { "sign": node() }), "revocation": node("", { "sign": node() }), "inspect": node(), "verify": node(), "status": node(), "import": node(), "enroll": node(), "revoke": node(), "unrevoke": node(), "preview": node(), "submit": node(), "call": node() }), "approvals": node("", { "share": node(), "unshare": node(), "watch": node("", { "on": node(), "off": node() }) }), "guests": node("", { "list": node(), "grant": node(), "revoke": node() }), "peers": node(), "grant": node(), "revoke": node(), "restore": node(), "card": node(), "enroll": node(), "trust": node("", { "install-grant": node() }) }),
   "monitor": node(""),
   "pair": node("--managed --relay=", { "requests": node("", { "list": node(), "show": node(), "approve": node(), "deny": node() }) }),

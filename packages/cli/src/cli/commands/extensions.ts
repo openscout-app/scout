@@ -17,8 +17,11 @@ import type { ScoutCommandContext } from "../context.ts";
 import { ScoutCliError } from "../errors.ts";
 import { listScoutExtensions, scoutExtensionsHome } from "../extensions/extensions.ts";
 import { renderScoutExtensionLines } from "../help.ts";
+import { EXTENSION_GUIDE } from "../extensions/extension-guide.ts";
 
 const EXTENSIONS_HELP = `scout extensions — Manage installed CLI extensions
+
+${EXTENSION_GUIDE}
 
 scout extensions                                 List installed and refused extensions
 scout extensions install <verb> <dir|tgz>        Install a trusted prebuilt local directory or .tar.gz/.tgz
