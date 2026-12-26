@@ -1,0 +1,33 @@
+{
+  "name": "@openscout/adapters",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Structured-protocol-first harness providers and delivery adapters for @openscout/core",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "bun": "./src/index.ts",
+      "default": "./src/index.ts"
+    }
+  },
+  "types": "./src/index.ts",
+  "files": [
+    "src",
+    "dist"
+  ],
+  "scripts": {
+    "build": "rm -rf dist && tsc -p tsconfig.json",
+    "check": "bun ../../scripts/typecheck.mjs && bun ../../scripts/typecheck.mjs -p tsconfig.test.json",
+    "test": "bun test ./src"
+  },
+  "dependencies": {
+    "@openscout/agent-sessions": "workspace:*",
+    "@openscout/core": "workspace:*"
+  },
+  "devDependencies": {
+    "@types/node": "22.19.17",
+    "bun-types": "1.5.0",
+    "typescript": "5.9.3"
+  }
+}
