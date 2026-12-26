@@ -101,6 +101,10 @@ export class BrokerWorkRetryService {
       const original = snapshot.invocations[flight.invocationId];
       if (!original?.task?.trim()) throw new WorkLifecycleError(409, "Original ask is unavailable. Create a new ask with the intended task and target.");
       const fresh = this.freshTarget(original, snapshot, flight);
+      if (record.runContract && (fresh.target.kind !== "agent_id" || fresh.target.agentId !== record.runContract.writer.ownerId
+        || record.runContract.budgets.deadlineAt <= Date.now())) {
+        throw new WorkLifecycleError(409, "Retry cannot change the contracted writer or extend the deadline. Start a new contracted ask.");
+      }
       const originalMessage = original.messageId ? await readMessageRecord(snapshot.messages, original.messageId) ?? this.options.durableMessage?.(original.messageId) : undefined;
       if (original.messageId && !originalMessage) throw new WorkLifecycleError(409, "Original ask message is unavailable. Create a new ask so its attachments and context are explicit.");
       const { targetSessionId: _session, forkFromStateId: _state, forkFromSessionId: _fork, forkContext: _context, lineage: _lineage, ...execution } = original.execution ?? {};

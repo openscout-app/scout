@@ -92,6 +92,7 @@ import {
 } from "./runtime-session-address.js";
 import {
   REPLY_POINTS_CAPABILITY,
+  RUN_CONTRACT_SCHEMA,
   SCOUT_TASKS_CAPABILITY,
   SCOUT_COORDINATION_CAPABILITY,
   VERCEL_BOARD_ADAPTER_ID,
@@ -1989,7 +1990,7 @@ const localNode: NodeDefinition = {
   webHost: localWebHost,
   ...(localIrohEntrypoint ? { meshEntrypoints: [localIrohEntrypoint] } : {}),
   tailnetName,
-  capabilities: [...(routeAliasDatabase ? [SCOUT_COORDINATION_CAPABILITY] : []), SCOUT_TASKS_CAPABILITY, SCOUT_COMPLETION_CAPABILITY, REPLY_POINTS_CAPABILITY, "broker", "mesh", "local_runtime", SCOUT_SESSION_INPUT_RECEIPTS_CAPABILITY, SCOUT_SESSION_SEARCH_CAPABILITY, SCOUT_NODE_STATE_CALLER_TIER_CAPABILITY],
+  capabilities: [...(routeAliasDatabase ? [SCOUT_COORDINATION_CAPABILITY] : []), RUN_CONTRACT_SCHEMA, SCOUT_TASKS_CAPABILITY, SCOUT_COMPLETION_CAPABILITY, REPLY_POINTS_CAPABILITY, "broker", "mesh", "local_runtime", SCOUT_SESSION_INPUT_RECEIPTS_CAPABILITY, SCOUT_SESSION_SEARCH_CAPABILITY, SCOUT_NODE_STATE_CALLER_TIER_CAPABILITY],
   registeredAt: Date.now(),
   lastSeenAt: Date.now(),
 };

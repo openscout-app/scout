@@ -1,4 +1,5 @@
 /** Commands, deliveries to agents, skills, invocations and flights. */
+import { checkRunDeadline, deliveryRunContract } from "./delivery-run-contract.js";
 import { homedir } from "node:os";
 import { flightFriction, projectFlightRecord } from "@openscout/protocol";
 import type {
@@ -288,6 +289,10 @@ export async function handleDeliverAndInvokeRoute(ctx: BrokerRouteContext): Prom
         ?? brokerAttributionFromMetadata(parentFlight?.metadata);
       const attribution = brokerAttributionFor({ claimedActorId: payload.caller?.actorId ?? payload.requesterId,
         context: request.transportContext, personActorIds: brokerPersonActorIds(snapshot), parent });
+      if (payload.runContract !== undefined) {
+        payload.runContract = deliveryRunContract(payload, attribution.actorId, deps.operatorActorId);
+        if (!payload.requestId) checkRunDeadline(payload, Date.now());
+      }
       const includeRequesterId = payload.requesterId !== undefined || payload.caller?.actorId === undefined;
       const applyAttribution = () => ({
         ...payload,
@@ -337,7 +342,11 @@ export async function handleDeliverAndInvokeRoute(ctx: BrokerRouteContext): Prom
           ? await requestReceipts.run(attribution.actorId,
               payload.requestId, "deliver", payload, accept,
               deps.deliveryReceiptsOwnedByService ? () => deliveryAcceptanceService.recoverReceipt(attribution.actorId, payload.requestId!) : undefined,
-              deps.deliveryReceiptsOwnedByService ? () => deliveryAcceptanceService.reserveCommand(applyAttribution()) : undefined)
+              deps.deliveryReceiptsOwnedByService ? () => deliveryAcceptanceService.reserveCommand(applyAttribution())
+                : payload.runContract ? () => {
+                  checkRunDeadline(payload, Date.now());
+                  return () => {};
+                } : undefined)
           : await accept();
         throwIfAborted(signal);
         json(

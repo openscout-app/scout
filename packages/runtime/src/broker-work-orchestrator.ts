@@ -1,8 +1,13 @@
+import { checkTrackerInputs } from "./delivery-run-contract.js";
+import { contractedPlanRoot } from "./work-plan-contract.js";
+import { canonicalRequest } from "./broker-request-receipts.js";
 import { execSystemFile } from "./system-probes/exec.js";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, realpathSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import {
+  bindRunContract, parseRunContractInput,
+  type RunContract,
   deriveWorkPlanTitle,
   deriveWorkTopology,
   inferWorkPlanMode,
@@ -50,6 +55,7 @@ interface PersistedWorkPlanParams {
   requesterId: string;
   requestId: string | null;
   requestFingerprint: string;
+  runContract?: RunContract;
   workers: WorkPlanResolvedWorker[];
   synthesizer: WorkPlanResolvedWorker | null;
   concurrency?: number | null;
@@ -304,6 +310,7 @@ function fingerprintSpec(
   requesterId: string,
 ): string {
   return sha256Hex(JSON.stringify({
+    ...(spec.runContract ? { runContract: canonicalRequest(spec.runContract) } : {}),
     brief: spec.brief.trim(),
     title: spec.title?.trim() ?? null,
     mode,
@@ -1207,6 +1214,7 @@ export class BrokerWorkOrchestrator {
     title: string;
     brief: string;
     requesterId: string;
+    runContract?: RunContract;
     state: WorkItemRecord["state"];
     summary?: string | null;
     createdAt: number;
@@ -1237,7 +1245,10 @@ export class BrokerWorkOrchestrator {
         workPlanMode: input.mode,
       },
     };
-    await this.deps.upsertWorkItem(record);
+    if (input.runContract && existing && (input.state === "working" || existing.state === "done")) return;
+    await this.deps.upsertWorkItem(input.runContract
+      ? contractedPlanRoot(record, input.runContract, existing?.kind === "work_item" ? existing : undefined)
+      : record);
   }
 
   private async dispatchWorker(
@@ -1368,6 +1379,7 @@ export class BrokerWorkOrchestrator {
         title,
         brief,
         requesterId,
+        runContract: initialParams.runContract,
         state: "working",
         createdAt: initial.createdAt,
         updatedAt: this.now(),
@@ -1690,6 +1702,18 @@ export class BrokerWorkOrchestrator {
     const title = deriveWorkPlanTitle(brief, spec.title);
     const requesterId = spec.requesterId?.trim() || this.deps.operatorActorId;
     const requestId = spec.requestId?.trim() || null;
+    let runContract: RunContract | undefined;
+    if (spec.runContract !== undefined) {
+      try {
+        runContract = bindRunContract(parseRunContractInput(spec.runContract, { requesterId, ask: false }), requesterId);
+        checkTrackerInputs(runContract);
+      } catch (error) {
+        throw makeHttpError(400, error instanceof Error ? error.message : String(error), "invalid_run_contract");
+      }
+      if (mode === "sweep") throw makeHttpError(400, "Design sweeps do not support runContract.", "invalid_run_contract");
+      if (!spec.dryRun && !this.deps.upsertWorkItem) throw makeHttpError(503, "Contracted plans require a durable root.");
+      spec = { ...spec, runContract };
+    }
     const fingerprint = fingerprintSpec(spec, mode, projectPath, requesterId);
 
     if (requestId && !spec.dryRun) {
@@ -1759,6 +1783,9 @@ export class BrokerWorkOrchestrator {
       }
     }
 
+    if (runContract && runContract.budgets.deadlineAt <= this.now()) {
+      throw makeHttpError(400, "runContract budgets.deadlineAt must be in the future", "invalid_run_contract");
+    }
     const execute = async (): Promise<WorkStartResponse> => {
       if (mode === "sweep") {
         return this.startSweep(spec, { brief, title, projectPath, requesterId, requestId, fingerprint });
@@ -1905,6 +1932,9 @@ export class BrokerWorkOrchestrator {
         };
       }
 
+      if (runContract && this.deps.getWorkItem?.(workId)) {
+        throw makeHttpError(409, "Work plan root already exists; choose another runId.", "work_id_conflict");
+      }
       const lifecycleId = `${WORK_PLAN_LIFECYCLE_PREFIX}${mode}`;
       const initialParams: PersistedWorkPlanParams = {
         version: 1,
@@ -1917,6 +1947,7 @@ export class BrokerWorkOrchestrator {
         requesterId,
         requestId,
         requestFingerprint: fingerprint,
+        ...(runContract ? { runContract } : {}),
         workers,
         synthesizer,
         ...(mode === "pool" ? { concurrency } : {}),
@@ -2716,6 +2747,7 @@ export class BrokerWorkOrchestrator {
       title: params.title,
       brief: params.brief,
       requesterId: params.requesterId,
+      runContract: params.runContract,
       state,
       summary,
       createdAt: run.createdAt,
@@ -2739,6 +2771,9 @@ export class BrokerWorkOrchestrator {
     if (run.state !== "completed" && run.state !== "cancelled") return run;
     const expectedState: "done" | "cancelled" =
       run.state === "completed" && !params.failed ? "done" : "cancelled";
+    // After dispatch, review (including subsequent requester edits) belongs to the work lifecycle.
+    if (params.runContract && expectedState === "done" && params.rootTerminalSynced === "done"
+      && (!this.deps.getWorkItem || this.deps.getWorkItem(run.rootWorkId))) return run;
     const needsSync = this.deps.getWorkItem
       ? this.deps.getWorkItem(run.rootWorkId)?.state !== expectedState
       : params.rootTerminalSynced !== expectedState;

@@ -1,3 +1,5 @@
+import { contractedWork } from "./test-helpers/contracted-work.js";
+import { enforceRunTransition } from "./work-run.js";
 import { describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { execSystemFile } from "./system-probes/exec.js";
@@ -137,6 +139,51 @@ async function callRouter<T>(
 }
 
 describe("BrokerWorkOrchestrator & /v1/work/* routes", () => {
+  test("plan contract gates only the integration root across terminal reconciliation and replay", async () => {
+    const runs = new WorkRunStore(createTestDb());
+    const deliveries: ScoutDeliverRequest[] = [];
+    const roots = new Map<string, WorkItemRecord>();
+    const orchestrator = new BrokerWorkOrchestrator({
+      nodeId: "node-local", operatorActorId: "operator", runs,
+      getWorkItem: id => roots.get(id),
+      upsertWorkItem: async record => { expect(validateCollaborationRecord(record)).toEqual([]); roots.set(record.id, record); },
+      acceptDelivery: async req => {
+        deliveries.push(req);
+        return { kind: "delivery", accepted: true, flight: { id: "flt", invocationId: "inv", state: "queued" } } as ScoutDeliverResponse;
+      },
+    });
+    const router = createTestRouter(orchestrator);
+    const start = (runContract: unknown) => callRouter<WorkStartResponse>(router, "POST", "/v1/work/start", {
+      mode: "panel", brief: "Integrate", workers: ["codex"], synthesize: false, requestId: "plan", runContract,
+    });
+    const contract = contractedWork().runContract;
+    contract.budgets.deadlineAt = Date.now() + 60000;
+    expect((await start({ ...contract, acceptance: { by: "reviewer", required: true } })).status).toBe(400);
+    expect((await start(null)).status).toBe(400);
+    expect((await start({ ...contract, budgets: { maxTurns: 1, deadlineAt: 1 } })).status).toBe(400);
+    expect((await start({ ...contract, mode: "workload", workload: "job" })).status).toBe(400);
+    expect(runs.listRuns()).toHaveLength(0);
+    expect(deliveries).toHaveLength(0);
+    const { body, status } = await start(contract);
+    expect(status).toBe(200);
+    expect(runs.getRun(body.runId)?.params.runContract).toEqual(contract);
+    expect(deliveries[0]?.runContract).toBeUndefined();
+    const root = roots.get(body.workId)!;
+    expect(root).toMatchObject({ requestedById: "operator", ownerId: "agent-a", runContract: contract });
+    expect(() => enforceRunTransition(root, { ...root, acceptanceState: "accepted" }, 100, "operator")).toThrow("not ready");
+    roots.set(root.id, { ...root, metadata: { ...root.metadata, runState: { turns: 1 } } });
+    await orchestrator.onTerminalFlight({ id: "flt", invocationId: "inv", state: "completed", requesterId: "operator",
+      targetAgentId: "agent-a", completedAt: Date.now() }, { metadata: deliveries[0]!.invocationMetadata } as InvocationRequest);
+    const review = roots.get(root.id)!;
+    expect(review).toMatchObject({ state: "review", acceptanceState: "pending", nextMoveOwnerId: "operator",
+      runContract: contract, metadata: { runState: { turns: 1 } } });
+    expect(() => enforceRunTransition(review, { ...review, state: "done", acceptanceState: "accepted" }, 101, "operator")).toThrow("run_done_refused");
+    expect((await start(contract)).status).toBe(200);
+    expect(roots.get(root.id)).toBe(review);
+    expect((await start(undefined)).status).toBe(409);
+    expect(deliveries).toHaveLength(1);
+  });
+
   test("all new /v1/work/* orchestration routes stay local-only on mesh route matrix", () => {
     expect(meshRouteTierFor("POST", "/v1/work/start")).toBe("local");
     expect(meshRouteTierFor("GET", "/v1/work/runs")).toBe("local");

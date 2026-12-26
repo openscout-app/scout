@@ -149,6 +149,10 @@ export function applyWorkClaim(
   if (isWorkItemTerminalState(record.state)) {
     throw workClaimConflict("work_claim_closed", record, `Claim refused: ${record.id} is ${record.state}.`, "Reopen it first, or claim open work.", now);
   }
+  if (record.runContract && record.runContract.writer.ownerId !== input.actorId) {
+    throw workClaimConflict("work_claim_owner_mismatch", record, "Only the contracted writer may claim this item.",
+      `Publish the checkpoint as ${record.runContract.writer.ownerId}.`, now);
+  }
   if (input.expectedOwnerId !== undefined && (record.ownerId ?? null) !== (input.expectedOwnerId ?? null)) {
     throw workClaimConflict(
       "work_claim_owner_mismatch",

@@ -1,3 +1,4 @@
+import { contractedWork } from "./test-helpers/contracted-work.js";
 import { afterEach, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -71,6 +72,25 @@ async function fixture(cause: string | null = "harness_start") {
     async close() { await durableStore.flushProjectedEntries(); await journal.close(); },
   };
 }
+
+test("contracted retry keeps the writer and original evidence or refuses before dispatch", async () => {
+  const f = await fixture();
+  try {
+    const { runContract, metadata } = contractedWork();
+    runContract.writer.ownerId = "agent-1";
+    runContract.budgets.deadlineAt = Date.now() + 60_000;
+    const current = f.journal().getCollaborationRecord("work-1")!;
+    await f.edit({ runContract, metadata: { ...current.metadata, ...metadata } });
+    const input = { workId: "work-1", attempt: 1 };
+    const receipt = await f.service().retry(input);
+    await f.failRetry();
+    await f.sessionOnly();
+    expect(await f.service().retry(input)).toEqual(receipt);
+    await expect(f.service().retry({ ...input, attempt: 2 })).rejects.toThrow("contracted writer");
+    expect(f.calls).toHaveLength(1);
+    expect(f.journal().getCollaborationRecord("work-1")).toMatchObject({ runContract, metadata });
+  } finally { await f.close(); }
+});
 
 test("concurrent and repeated retry calls produce one fresh ask and one receipt after reopen", async () => {
   const f = await fixture();

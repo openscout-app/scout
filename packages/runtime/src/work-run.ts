@@ -47,6 +47,9 @@ export function enforceRunTransition(
   const contract = next.runContract;
   if (!contract) return next;
   const accepting = next.acceptanceState === "accepted" && before?.acceptanceState !== "accepted";
+  if ((accepting || next.state === "done") && before?.metadata?.planIntegrationReady === false) {
+    throw Object.assign(new Error("Plan integration is not ready for acceptance"), { status: 409, code: "plan_not_ready" });
+  }
   if (accepting) {
     next = { ...next, metadata: { ...next.metadata, runState: { ...runStateOf(next), acceptedById: actorId } } };
   }

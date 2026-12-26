@@ -66,6 +66,8 @@ export interface ParsedWorkWorkerSpec {
 }
 
 export interface WorkPlanSpec {
+  /** Integration contract on the root only, never inherited by workers. */
+  runContract?: import("./run-contract-input.js").RunContractInput;
   brief: string;
   title?: string;
   mode?: WorkPlanMode;

@@ -1,3 +1,4 @@
+import { requireRunContracts } from "./contract-capability.ts";
 import {
   CHANNEL_ID_PREFIX,
   EMPTY_SESSION_TASK_LINK,
@@ -2659,6 +2660,7 @@ function defaultAskExecutionSession(
 }
 
 export async function deliverScoutAsk(input: {
+  runContract?: import("@openscout/protocol").AskRunContractInput;
   task?: import("@openscout/protocol").ScoutTaskAsk;
   image?: AttachmentUpload;
   decisionImages?: AttachmentUpload[];
@@ -2701,6 +2703,7 @@ export async function deliverScoutAsk(input: {
 }): Promise<ScoutAskResult> {
   const renderedTarget = input.targetLabel?.trim() || renderedScoutAskTarget(input.target);
   const brokerBaseUrl = resolveScoutBrokerUrl();
+  if (input.runContract) await requireRunContracts(brokerBaseUrl);
   if (input.task) {
     await assertBrokerNodeCapability<ScoutBrokerNodeRecord>({
       baseUrl: brokerBaseUrl,
@@ -2811,6 +2814,7 @@ export async function deliverScoutAsk(input: {
         ? input.body.trim()
         : stripScoutAgentSelectorLabels(input.body.trim())
       : undefined,
+    ...(input.runContract ? { runContract: input.runContract } : {}),
     ...(deliveryWorkItem ? { collaborationRecordId: workRecordId, workItem: deliveryWorkItem } : {}),
     ...(!input.task?.fyi && !input.task?.ref ? { execution: {
       ...(input.executionHarness ? { harness: input.executionHarness } : {}),
@@ -2840,6 +2844,7 @@ export async function deliverScoutAsk(input: {
       targetDiagnostic: scoutTargetDiagnosticFromDeliveryFailure(delivery),
     };
   }
+  if (input.runContract && !delivery.workItem?.runContract) throw new Error("Missing contracted work in delivery receipt; recover by requestId");
   const workItem = delivery.workItem
     ? createTrackedWorkItemSummary(delivery.workItem)
     : input.workItem && delivery.targetAgentId

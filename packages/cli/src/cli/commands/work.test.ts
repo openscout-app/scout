@@ -1,3 +1,4 @@
+import { testRunContract } from "../../test-run-contract.ts";
 import { describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -467,6 +468,7 @@ describe("scout work --swarm / start / list / status / wait / cancel CLI", () =>
       const body = typeof init?.body === "string" ? JSON.parse(init.body) : undefined;
       calls.push({ url, method, body });
 
+      if (url.endsWith("/v1/node")) return Response.json({ id: "node", capabilities: ["scout.run-contract/v1"] });
       if (url.endsWith("/v1/work/start") && method === "POST") {
         return new Response(
           JSON.stringify({
@@ -559,6 +561,13 @@ describe("scout work --swarm / start / list / status / wait / cancel CLI", () =>
       expect(out).toContain("work-run-abc123");
       expect(out).toContain("http://127.0.0.1:43120/work/work-run-abc123");
       expect(calls[0]?.body).toMatchObject({ brief: "From spec file", synthesize: "opus" });
+
+      const runContract = testRunContract();
+      await expect(runWorkCommand(startRun.context, ["--spec", specPath, "--run-contract", "{}"])).rejects.toThrow("runContract");
+      expect(calls).toHaveLength(1);
+      writeFileSync(specPath, JSON.stringify({ brief: "Contracted panel", runContract }));
+      await runWorkCommand(startRun.context, ["--spec", specPath]);
+      expect(calls.at(-1)?.body).toMatchObject({ brief: "Contracted panel", runContract });
 
       const waitRun = captureContext(dir, supportDir, "plain");
       waitRun.context.env.OPENSCOUT_BROKER_URL = "http://127.0.0.1:43199";

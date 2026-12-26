@@ -3,7 +3,8 @@ export { renderAskCommandHelp };
 import { remoteReceipt, renderRemoteReceipt, saveRemoteTask } from "../../lib/core/a2a/receipts.ts";
 import { claimedSessionHarness, claimedSessionId } from "../../lib/core/broker/sender.js";
 import { resolveExplicitSessionId } from "../../lib/session-env.ts";
-import { flightSessionTrace } from "@openscout/protocol";
+import { readRunContract } from "../run-contract.ts";
+import { flightSessionTrace, parseRunContractInput } from "@openscout/protocol";
 import { createHash, randomUUID } from "node:crypto";
 import { buildFlightLinks } from "./flight.ts";
 import type { ScoutCommandContext } from "../context.ts";
@@ -409,6 +410,7 @@ export async function runAskWithOptions(
   );
   const askHandler = deps.askHandler ?? scoutAskHandler;
   if ((options.targets?.length ?? 0) > 1) {
+    if (options.runContract !== undefined) throw new ScoutCliError("--run-contract requires one recipient");
     const uniqueTargets = [...new Set(options.targets)];
     const remoteTargets = uniqueTargets.filter((target) => isRemoteA2AUrl(target));
     if (options.a2aToken && remoteTargets.length > 1) {
@@ -445,6 +447,12 @@ export async function runAskWithOptions(
     currentDirectory,
     context.env,
   );
+  const runContract = options.runContract === undefined ? undefined
+    : parseRunContractInput(readRunContract(context.cwd, options.runContract), { ask: true, executionMode: options.executionMode, workload: options.workload });
+  if (runContract && (options.task?.operator || options.task?.ref || options.task?.continue || options.task?.fyi
+    || (options.targetLabel && isRemoteA2AUrl(options.targetLabel)))) {
+    throw new ScoutCliError("--run-contract requires a new Scout agent ask");
+  }
   const rawBody = await resolvePromptBody(options);
   let contextSplice: Awaited<ReturnType<typeof buildCallerContextSplice>> = null;
   if (options.attachDiff !== undefined || (options.attachFiles?.length ?? 0) > 0) {
@@ -535,6 +543,7 @@ export async function runAskWithOptions(
     explicitRequestId: Boolean(options.requestId?.trim()),
   });
   const askCommand: ScoutAskCommand = {
+    ...(runContract ? { runContract } : {}),
     requestId,
     task: { ...(options.task ?? { version: 1 }), ...(callback ? { callback } : {}), ...(decision ? { decision: decision.decision } : {}) },
     ...(decision?.images.length ? { decisionImages: decision.images } : {}),
@@ -597,7 +606,7 @@ export async function runAskWithOptions(
     onRetry: () => context.stderr("runtime did not answer; retrying the same request"),
   });
   if (brokerFallbackTrigger) {
-    const fallbackPlan = resolveDirectHarnessFallbackPlan(askContextFor(brokerFallbackTrigger, outcomeUncertain));
+    const fallbackPlan = runContract ? null : resolveDirectHarnessFallbackPlan(askContextFor(brokerFallbackTrigger, outcomeUncertain));
     if (fallbackPlan) {
       const fallback = await executeDirectHarnessFallback({
         plan: fallbackPlan,

@@ -1,8 +1,11 @@
+import { readRunContract } from "../run-contract.ts";
+import { requireRunContracts } from "../../lib/core/broker/contract-capability.ts";
 import { workEvidence, formatWorkEvidence } from "./work-evidence.ts";
 import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 
 import {
+  parseRunContractInput,
   WORK_PLAN_MODES,
   compileWorkLifecycle,
   hashWorkLifecycle,
@@ -67,6 +70,7 @@ export const WORK_COMMAND_HELP = [
   "  --project <path>                Project root path (defaults to current directory; alias --repo)",
   "  --title <text>                  Optional concise title",
   "  --prompt-file <path>            Read brief from UTF-8 file (aliases --body-file, --brief <text>)",
+  "  --run-contract <json|file>      Root integration contract (scout.run-contract/v1)",
   "  --spec <file.json>              Load declarative WorkPlanSpec JSON (CLI flags override file fields)",
   "  --rep <route>                   Representative route for --mode sweep",
   "  --pages <r1,r2,...>             Comma-separated routes for --mode sweep",
@@ -163,6 +167,7 @@ export interface ParsedWorkStartCommand {
   role?: string;
   lead?: string;
   runId?: string;
+  runContract?: string;
   requestId?: string;
   dryRun: boolean;
 }
@@ -497,6 +502,7 @@ function parseWorkStartArgs(args: string[]): ParsedWorkStartCommand {
   let role: string | undefined;
   let lead: string | undefined;
   let runId: string | undefined;
+  let runContract: string | undefined;
   let requestId: string | undefined;
   let dryRun = false;
   const positional: string[] = [];
@@ -622,6 +628,10 @@ function parseWorkStartArgs(args: string[]): ParsedWorkStartCommand {
       const read = readFlagValue(args, i, "--run-id");
       runId = read.value.trim();
       i = read.nextIndex;
+    } else if (arg === "--run-contract" || arg.startsWith("--run-contract=")) {
+      const read = readFlagValue(args, i, "--run-contract");
+      runContract = read.value;
+      i = read.nextIndex;
     } else if (arg === "--request-id" || arg.startsWith("--request-id=")) {
       const read = readFlagValue(args, i, "--request-id");
       requestId = read.value.trim();
@@ -668,6 +678,7 @@ function parseWorkStartArgs(args: string[]): ParsedWorkStartCommand {
     lead,
     runId,
     requestId,
+    runContract,
     dryRun,
   };
 }
@@ -1183,6 +1194,11 @@ export async function runWorkCommand(context: ScoutCommandContext, args: string[
       requesterId: await resolveCommandSenderId(baseSpec.requesterId, context.cwd, context.env),
     };
 
+    const contract = parsed.runContract !== undefined ? readRunContract(context.cwd, parsed.runContract) : baseSpec.runContract;
+    if (contract !== undefined) {
+      spec.runContract = parseRunContractInput(contract, { ask: false });
+      await requireRunContracts(brokerUrl, socketPath);
+    }
     const result = await requestScoutBrokerJson<WorkStartResponse>(brokerUrl, "/v1/work/start", {
       method: "POST",
       body: spec,
