@@ -167,6 +167,27 @@ Manages agent sessions across harnesses — starting them, stopping them, health
 
 Also owns the file-based agent override registry, project discovery, and harness profile resolution.
 
+#### Session-start memory
+
+When Scout launches a new local agent session, it reads the active memory
+entries for the launch workspace (default: `default`). The hot block includes
+operator, project, crew role, repository and workspace scopes, in that order,
+when their names are known and valid. Scout sends at most 8,192 UTF-8 bytes,
+including the label and separator. No matching entries means no prefix.
+Set `OPENSCOUT_MEMORY_HOT_BLOCK=0` in the launching runtime to opt out.
+
+Codex app-server, Claude stream-json, Pi RPC and the managed ACP transports
+(OpenCode, Antigravity, Grok, Kimi, Cursor and Devin) receive this reference
+at the start of the first user input, not as system instructions. Native
+session history holds the snapshot. The harness controls caching, compaction
+and transcript retention. Scout does not resend the block on later turns
+or resumes. Observed sessions and terminal input are unchanged.
+
+Writes, supersedes and `scout memory forget` change the live store, not a
+running session. For a hard forget, forget the entry, end the session and
+start a **new** native session without resuming or forking the old one.
+This does not erase copies already in harness transcripts or provider logs.
+
 ### Local Service Process Tree
 
 On macOS, local service ownership is intentionally layered:
@@ -210,6 +231,12 @@ The route answers only loopback and Unix-socket callers, and sends
 `Cache-Control: no-store`. The runtime shares one inspection between concurrent
 callers and reuses it for five seconds. A part whose probe fails is listed in
 `unknown`; the rest of the payload still arrives.
+
+The web server's entry comes from `legacy-app-services.json`, unless
+`OPENSCOUT_WEB_SERVER_ENTRY` overrides it. When the two name different servers,
+inventory reports `web.provenance-conflict`. `scout server status` shows both,
+and `scout server use bundled` or `scout server use checkout` keeps one. See
+[choosing the web entry](../packages/runtime/SUPERVISION.md#choosing-the-web-entry).
 
 ### CLI
 

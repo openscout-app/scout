@@ -35,7 +35,7 @@ group adds to the default; selecting two groups gives you their union.
 | `git` | `worktree_changes`, `diff_read` |
 | `integrations` | `integration_setup`, `integration_get`, `integration_verify`, `integration_manifest`, `integration_start`, `integration_pause`, `integration_disconnect`, `integration_resume`, `vercel_board_plan`, `vercel_board_dispatcher` |
 | `mailbox` | `session_attach`, `session_get`, `session_poll`, `session_ack` |
-| `memory` | `memory_search`, `memory_get`, `memory_put`, `memory_supersede`, `memory_forget` |
+| `memory` | `memory_radar`, `memory_search`, `memory_get`, `memory_policy`, `memory_history`, `memory_put`, `memory_supersede`, `memory_forget` |
 | `operator` | `decision_read`, `post` |
 | `query` | `query` (read-only local brief and JavaScript query sandbox) |
 | `routing` | `where`, `check`, `route_context` (also enables the Scout routing prompt) |
@@ -43,6 +43,13 @@ group adds to the default; selecting two groups gives you their union.
 | `terminals` | `herdr_workspaces`, `rex_start_agent`, `rex_status`, `session_send` |
 | `tasks` | `board_read`, `board_plan`, `task_claim`, `task_checkpoint`, `task_renew`, `task_release` (Scout's board; every generated plugin loads it) |
 | `work` | `skill_list`, `skill_run`, `flight_cancel`, `label_brief`, `label_feed`, `label_cancel`, `work_update`, `work_retry`, `work_move`, `work_review`, `work_lifecycle`, `derived_read`, `derived_write`, `derived_pending` |
+
+`memory_history` returns local audit metadata, never recovery snapshots or note
+text. Use `scout memory undo <mutation-id>` to reverse a current revision
+(subject to scope policy) or `scout memory redact <mutation-id>` from an
+operator terminal to remove its snapshot. Neither is an MCP tool. Redaction
+does not erase Markdown. Writes prune snapshots after 90 days or above 1,024
+snapshots. Set `sensitive: true` on a mutation to skip recovery.
 
 ```sh
 scout mcp --profile git,work

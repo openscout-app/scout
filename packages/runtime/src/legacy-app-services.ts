@@ -1,6 +1,7 @@
-import { closeSync, fstatSync, openSync, readFileSync, statSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { closeSync, fstatSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { isAbsolute, join } from "node:path";
+import { dirname, isAbsolute, join } from "node:path";
 
 import { deriveOpenScoutInstanceLayout } from "./instance.js";
 import type { RuntimeEnv } from "./portable-types.js";
@@ -92,6 +93,47 @@ export function readLegacyWebEntryConfig(env: RuntimeEnv): LegacyWebEntryConfig 
   } catch (error) {
     return { path, entry: null, error: error instanceof Error ? error.message : String(error) };
   }
+}
+
+export type LegacyWebEntryChange = {
+  path: string;
+  before: string | null;
+  after: string;
+  /** The file's next contents, or null when it already names the entry. */
+  text: string | null;
+};
+
+/**
+ * What the file holds once `entry` is its web entry. Every other setting is
+ * kept, except a `web.staticRoot`: it describes the entry being replaced.
+ * Writes nothing. Throws when the runtime would refuse the entry or the file.
+ */
+export function planLegacyWebEntry(env: RuntimeEnv, entry: string): LegacyWebEntryChange {
+  const after = checkedEntry(entry, "web");
+  if (!after) throw new Error("The web entry is empty");
+  const path = legacyAppServicesPath(env);
+  const config = readConfig(env);
+  const before = config?.web?.entry?.trim() || null;
+  if (before === after) return { path, before, after, text: null };
+  const { staticRoot: _staticRoot, ...web } = (config?.web ?? {}) as Record<string, unknown>;
+  return { path, before, after, text: `${JSON.stringify({ version: 1, ...config, web: { ...web, entry: after } }, null, 2)}\n` };
+}
+
+/** Replaces the file in one rename, mode 0600, flushed to disk. */
+export function writeLegacyWebEntry(change: LegacyWebEntryChange): void {
+  if (change.text === null) return;
+  const directory = dirname(change.path);
+  mkdirSync(directory, { recursive: true, mode: 0o700 });
+  const temporary = join(directory, `.legacy-app-services.${randomUUID()}.tmp`);
+  try {
+    writeFileSync(temporary, change.text, { flag: "wx", mode: 0o600, flush: true });
+    renameSync(temporary, change.path);
+  } catch (error) {
+    rmSync(temporary, { force: true });
+    throw error;
+  }
+  const fd = openSync(directory, "r");
+  try { fsyncSync(fd); } finally { closeSync(fd); }
 }
 
 export function resolveLegacyScoutbotEntry(env: RuntimeEnv, entryOverride?: () => string | null): string | null {

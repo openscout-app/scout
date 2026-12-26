@@ -5,8 +5,10 @@ import {
   MEMORY_ENTRIES_DIRNAME,
   MemoryStore,
   MemoryValidationError,
+  hasMemoryAgentContext,
   isMemoryScope,
   listPendingMemoryProposals,
+  memoryEntryRevision,
   migrateLegacyMemorySqlite,
   readMemoryProposalCandidates,
   runSupervisedDream,
@@ -17,9 +19,12 @@ import {
 } from "@openscout/runtime/memory";
 
 import { fetchLocalFleetMemoryRadar, localMemoryRadar, renderMemoryRadar, validateRadarOptions } from "../../lib/core/memory-radar.ts";
+import { memoryAgentWriter } from "../../lib/core/memory-writer.ts";
+import { resolveExplicitSessionId } from "../../lib/session-env.ts";
 import { printable } from "../../lib/core/printable.ts";
 import type { ScoutCommandContext } from "../context.ts";
 import { ScoutCliError } from "../errors.ts";
+import { isOperatorTerminal } from "../operator-terminal-attribution.ts";
 
 const HELP_FLAGS = new Set(["help", "--help", "-h"]);
 const VALUE_FLAGS = new Set(["--scope", "--title", "--body", "--tags", "--source", "--trust", "--ttl-hours", "--limit", "--max-bytes", "--dir"]);
@@ -35,8 +40,12 @@ export function renderMemoryCommandHelp(): string {
     "  scout memory search <query> [--scope <scope>] [--limit <n>] [--include-superseded]",
     "  scout memory list [--scope <scope>] [--pinned] [--include-superseded]",
     "  scout memory get <id>",
-    "  scout memory supersede <oldId> --title <t> --body <b> [--source <ref>] [--pinned]",
-    "  scout memory forget <id>",
+    "  scout memory history [--scope <scope>] [--id <entry-id>] [--limit <n>]",
+    "  scout memory undo <mutation-id> [--if-revision <hash>]",
+    "  scout memory redact <mutation-id> (direct operator terminal only)",
+    "  scout memory policy --scope <scope> [--freeze | --unfreeze]",
+    "  scout memory supersede <oldId> --title <t> --body <b> [--source <ref>] [--pinned] [--if-revision <hash>]",
+    "  scout memory forget <id> [--if-revision <hash>]",
     "  scout memory hot-block [--scope <scope>]... [--max-bytes <n>]",
     "  scout memory radar --scope <scope> [--fleet] [--since <cursor>] [--max-headers <n>] [--max-bytes <n>] [--timeout <ms>] [--json]",
     "  scout memory sync [--dir <path>]",
@@ -48,6 +57,11 @@ export function renderMemoryCommandHelp(): string {
     "Scopes: operator, project:<slug>, role:<name>, repo:<slug>, repo:<owner>/<name>, workspace:<slug>, room:<slug>.",
     "radar reads local headers. --fleet queries enrolled hosts for repo:*, workspace:*, role:* or room:* only.",
     "--since is an exclusive updatedAt watermark in milliseconds. --timeout sets the fleet wait (1–5000 ms).",
+    "History holds up to 1024 undo snapshots for at most 90 days. Redact removes a snapshot, not the Markdown.",
+    "Use --sensitive or --no-undo on put, supersede or forget to skip recovery. Never put secrets in memory.",
+    "Pass the revision from get to --if-revision to refuse changes since your read.",
+    "policy shows agent writes. Only a direct operator terminal may change policy or write while frozen.",
+    "MCP, harness sessions and non-terminal calls count as agents. Live broker turns include verified flight ids.",
     "Supersede replaces an entry; forget hides it. Every subcommand takes --json.",
     "",
     "Memory lives in Markdown under $OPENSCOUT_HOME/memory/entries/.",
@@ -59,6 +73,7 @@ export function renderMemoryCommandHelp(): string {
     "",
     "dream previews up to 7 proposals from recent clues and memory (default 7 days,",
     "range 1–90). --from uses a JSON batch, array or single proposal instead.",
+    "For 14 days, dream skips matching forgotten or superseded notes in this scope.",
     "--write queues proposals for operator review. It never applies them.",
     "proposals lists pending items. Both commands accept repo, workspace, role",
     "and room scopes only.",
@@ -161,22 +176,32 @@ function renderEntry(entry: MemoryEntry): string {
   ].join("\n");
 }
 
-function renderFull(entry: MemoryEntry): string {
-  return `${renderEntry(entry)}\n\n${entry.body}`;
+function renderFull(entry: MemoryEntry & { revision: string }): string {
+  const writers = Object.entries(entry.writers ?? {}).map(([action, writer]) =>
+    `${action}: ${writer.kind === "flight" ? printable(writer.agentId + " / " + writer.flightId) : writer.kind}`);
+  return `${renderEntry(entry)}\n  writers ${writers.join(" · ") || "unknown"}\n  revision ${entry.revision}\n\n${entry.body}`;
 }
 
 function renderList(entries: MemoryEntry[] | MemorySearchHit[], empty: string): string {
   return entries.length ? entries.map(renderEntry).join("\n\n") : empty;
 }
 
+function directOperator({ env, isTty }: ScoutCommandContext): boolean {
+  return !resolveExplicitSessionId(env)
+    && !hasMemoryAgentContext(env)
+    && isOperatorTerminal({ env, stdinIsTty: Boolean(process.stdin.isTTY), stdoutIsTty: isTty });
+}
+
 async function withStore<T>(
   context: ScoutCommandContext,
   run: (store: MemoryStore) => T,
-  options: Pick<MemoryStoreOptions, "autoMigrateLegacy" | "ephemeralIndex"> = {},
+  options: Pick<MemoryStoreOptions, "autoMigrateLegacy" | "ephemeralIndex"> & { mutation?: boolean } = {},
 ): Promise<T> {
   let store: MemoryStore | undefined;
   try {
-    store = new MemoryStore({ env: context.env, ...options });
+    const { mutation, ...settings } = options;
+    const writer = !mutation ? undefined : directOperator(context) ? { kind: "operator" as const } : await memoryAgentWriter(context.env);
+    store = new MemoryStore({ env: context.env, writer, ...settings });
     return run(store);
   } catch (error) {
     if (error instanceof MemoryValidationError) throw new ScoutCliError(error.message);
@@ -280,6 +305,21 @@ export async function runMemoryCommand(context: ScoutCommandContext, args: strin
     return;
   }
 
+  if (command === "policy") {
+    const flags = parseArgs(args.slice(1), new Set(["--scope"]), new Set(["--freeze", "--unfreeze", "--json"]));
+    const usage = "scout memory policy --scope <scope> [--freeze | --unfreeze]";
+    noPositionals(flags, usage);
+    const scope = required(flags, "--scope", "scout memory policy");
+    const freeze = flags.booleans.has("--freeze");
+    const unfreeze = flags.booleans.has("--unfreeze");
+    if (freeze && unfreeze) throw new ScoutCliError(`usage: ${usage}`);
+    const mutation = freeze || unfreeze;
+    const policy = await withStore(context, store => mutation ? store.setAgentWrites(scope, unfreeze) : store.policy(scope),
+      { mutation, autoMigrateLegacy: false });
+    context.output.writeValue(policy, value => `${value.scope}: agent writes ${value.agentWrites ? "allowed" : "frozen"}`);
+    return;
+  }
+
   if (command === "radar") {
     const flags = parseArgs(args.slice(1), RADAR_VALUES, RADAR_BOOLEANS);
     noPositionals(flags, "scout memory radar --scope <scope> [--fleet]");
@@ -303,7 +343,36 @@ export async function runMemoryCommand(context: ScoutCommandContext, args: strin
     return;
   }
 
-  const parsed = parseArgs(args.slice(1));
+  if (command === "history") {
+    const flags = parseArgs(args.slice(1), new Set(["--id", "--scope", "--limit"]), new Set(["--json"]));
+    noPositionals(flags, "scout memory history");
+    const mutations = await withStore(context, store => store.history({
+      scope: one(flags, "--scope"), entryId: one(flags, "--id"), limit: positiveInt(flags, "--limit"),
+    }), { autoMigrateLegacy: false });
+    context.output.writeValue({ mutations }, value => value.mutations.map(item =>
+      `${item.mutationId}  ${new Date(item.timestamp).toISOString()}  ${item.action}  ${item.scope}  ${item.entryId}  `
+      + (item.writer.kind === "flight" ? printable(item.writer.agentId + "/" + item.writer.flightId) : item.writer.kind)
+      + (item.undoable ? "  undoable" : `  ${item.reason}`)).join("\n") || "No memory history.");
+    return;
+  }
+  if (command === "undo" || command === "redact") {
+    const flags = parseArgs(args.slice(1), new Set(command === "undo" ? ["--if-revision"] : []), new Set(["--json"]));
+    const id = onePositional(flags, `scout memory ${command} <mutation-id>`);
+    const options = { mutation: true, autoMigrateLegacy: false };
+    if (command === "undo") {
+      const entry = await withStore(context, store => store.undo(id, one(flags, "--if-revision")), options);
+      context.output.writeValue(entry, value => `Undid ${id}\n${renderEntry(value)}`);
+    } else {
+      const record = await withStore(context, store => store.redact(id), options);
+      context.output.writeValue(record, value => `Redacted snapshot for ${value.targetMutationId}. Markdown unchanged.`);
+    }
+    return;
+  }
+
+  const guarded = command === "supersede" || command === "forget";
+  const parsed = parseArgs(args.slice(1), guarded ? new Set([...VALUE_FLAGS, "--if-revision"]) : VALUE_FLAGS,
+    guarded || command === "put" ? new Set([...BOOLEAN_FLAGS, "--sensitive", "--no-undo"]) : BOOLEAN_FLAGS);
+  const sensitive = parsed.booleans.has("--sensitive") || parsed.booleans.has("--no-undo");
 
   switch (command) {
     case "put": {
@@ -312,6 +381,7 @@ export async function runMemoryCommand(context: ScoutCommandContext, args: strin
       const ttlHours = positiveInt(parsed, "--ttl-hours");
       const entry = await withStore(context, (store) => store.put({
         scope: required(parsed, "--scope", usage),
+        sensitive,
         title: required(parsed, "--title", usage),
         body: required(parsed, "--body", usage),
         tags: tagsOf(parsed),
@@ -319,7 +389,7 @@ export async function runMemoryCommand(context: ScoutCommandContext, args: strin
         trust: one(parsed, "--trust") as MemoryTrust | undefined,
         sourceRef: one(parsed, "--source") ?? null,
         ttlAt: ttlHours === undefined ? null : Date.now() + ttlHours * 3_600_000,
-      }));
+      }), { mutation: true });
       context.output.writeValue(entry, (value) => `Saved ${value.id}\n${renderEntry(value)}`);
       return;
     }
@@ -350,26 +420,28 @@ export async function runMemoryCommand(context: ScoutCommandContext, args: strin
       const id = onePositional(parsed, "scout memory get <id>");
       const entry = await withStore(context, (store) => store.get(id));
       if (!entry) throw new ScoutCliError(`no memory entry ${id}`);
-      context.output.writeValue(entry, renderFull);
+      context.output.writeValue({ ...entry, revision: memoryEntryRevision(entry) }, renderFull);
       return;
     }
     case "supersede": {
       const usage = "scout memory supersede";
       const id = onePositional(parsed, `${usage} <oldId> --title <t> --body <b>`);
       const result = await withStore(context, (store) => store.supersede(id, {
+        ifRevision: one(parsed, "--if-revision"),
+        sensitive,
         title: required(parsed, "--title", usage),
         body: required(parsed, "--body", usage),
         tags: tagsOf(parsed),
         ...(parsed.booleans.has("--pinned") ? { pinned: true } : {}),
         trust: one(parsed, "--trust") as MemoryTrust | undefined,
         sourceRef: one(parsed, "--source") ?? null,
-      }));
+      }), { mutation: true });
       context.output.writeValue(result, (value) => `Superseded ${value.superseded.id} with ${value.entry.id}\n${renderEntry(value.entry)}`);
       return;
     }
     case "forget": {
       const id = onePositional(parsed, "scout memory forget <id>");
-      const entry = await withStore(context, (store) => store.forget(id));
+      const entry = await withStore(context, (store) => store.forget(id, one(parsed, "--if-revision"), sensitive), { mutation: true });
       context.output.writeValue(entry, (value) => `Forgot ${value.id}`);
       return;
     }
