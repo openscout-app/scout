@@ -151,4 +151,116 @@ describe("Seam 2: v2-invocation-bridge (zero-LLM real-stdio subprocess mocks)", 
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("honors hooks.shouldContinue() by interrupting live turn via v2 control (never returns empty success)", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "scout-seam2-cancel-"));
+    const prevBin = process.env.OPENSCOUT_CLAUDE_BIN;
+    const prevState = process.env.SCOUT_MOCK_CLAUDE_STATE_DIR;
+    process.env.OPENSCOUT_CLAUDE_BIN = MOCK_CLAUDE_BIN;
+    process.env.SCOUT_MOCK_CLAUDE_STATE_DIR = join(dir, "mock-state");
+
+    const runtime = createScoutRuntime({
+      localNodeId: "seam2-broker",
+      storePath: join(dir, "v2.sqlite"),
+      plugins: [claudePlugin({ provider: { claudeDir: join(dir, ".claude") } })],
+    });
+
+    try {
+      let allowContinue = true;
+      setTimeout(() => {
+        allowContinue = false;
+      }, 250);
+
+      let caught: Error | null = null;
+      try {
+        await invokeLocalEndpointViaV2(
+          makeEndpoint({ cwd: dir, transport: "claude_stream_json" }),
+          makeInvocation({ task: "[[HANG]]" }),
+          { shouldContinue: () => allowContinue },
+          { runtime },
+        );
+      } catch (err) {
+        caught = err as Error;
+      }
+
+      expect(caught).not.toBeNull();
+      expect(caught!.message).toContain("cancelled:");
+    } finally {
+      await runtime.shutdown();
+      if (prevBin === undefined) delete process.env.OPENSCOUT_CLAUDE_BIN;
+      else process.env.OPENSCOUT_CLAUDE_BIN = prevBin;
+      if (prevState === undefined) delete process.env.SCOUT_MOCK_CLAUDE_STATE_DIR;
+      else process.env.SCOUT_MOCK_CLAUDE_STATE_DIR = prevState;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("preserves full endpointInvocationPrompt context/attachments and falls back on live_session_not_attachable", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "scout-seam2-prompt-"));
+    const prevBin = process.env.OPENSCOUT_CLAUDE_BIN;
+    const prevState = process.env.SCOUT_MOCK_CLAUDE_STATE_DIR;
+    process.env.OPENSCOUT_CLAUDE_BIN = MOCK_CLAUDE_BIN;
+    process.env.SCOUT_MOCK_CLAUDE_STATE_DIR = join(dir, "mock-state");
+
+    const runtime = createScoutRuntime({
+      localNodeId: "seam2-broker",
+      storePath: join(dir, "v2.sqlite"),
+      plugins: [claudePlugin({ provider: { claudeDir: join(dir, ".claude") } })],
+    });
+
+    try {
+      // Context carries REMEMBER:CTX_TOKEN so only a prompt-preserving bridge remembers it.
+      const r1 = await invokeLocalEndpointViaV2(
+        makeEndpoint({ cwd: dir, transport: "claude_stream_json" }),
+        makeInvocation({
+          task: "hello",
+          context: { extraNote: "REMEMBER:CTX_TOKEN" },
+        }),
+        {},
+        { runtime },
+      );
+      expect(r1.output).toBe("ACK:CTX_TOKEN");
+
+      // Simulate live_session_not_attachable by passing a stubbed runtime pipeline that refuses attachment.
+      let fallbackCount = 0;
+      const stubRuntime = {
+        ...runtime,
+        pipeline: {
+          ...runtime.pipeline,
+          localNodeId: "seam2-broker",
+          dispatch: async () => ({
+            ok: false as const,
+            error: {
+              code: "live_session_not_attachable" as const,
+              message: "Session is live in an interactive terminal.",
+              nothingSent: true,
+              retryable: false,
+            },
+          }),
+        },
+      } as unknown as typeof runtime;
+
+      const rFallback = await invokeLocalEndpointViaV2(
+        makeEndpoint({ cwd: dir, transport: "claude_stream_json" }),
+        makeInvocation({ task: "PONG" }),
+        {},
+        {
+          runtime: stubRuntime,
+          fallbackInvoke: async () => {
+            fallbackCount += 1;
+            return { output: "delivered-to-open-terminal" };
+          },
+        },
+      );
+      expect(fallbackCount).toBe(1);
+      expect(rFallback.output).toBe("delivered-to-open-terminal");
+    } finally {
+      await runtime.shutdown();
+      if (prevBin === undefined) delete process.env.OPENSCOUT_CLAUDE_BIN;
+      else process.env.OPENSCOUT_CLAUDE_BIN = prevBin;
+      if (prevState === undefined) delete process.env.SCOUT_MOCK_CLAUDE_STATE_DIR;
+      else process.env.SCOUT_MOCK_CLAUDE_STATE_DIR = prevState;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

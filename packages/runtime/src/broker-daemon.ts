@@ -3590,11 +3590,19 @@ const sandboxManager = new SandboxManager({
   ],
 });
 
-const v2Runtime = createScoutRuntime({
-  localNodeId: nodeId,
-  storePath: join(controlHome, "v2-routing.sqlite"),
-  onlyInstalledAcp: false,
-});
+let v2Runtime: ReturnType<typeof createScoutRuntime> | null = null;
+try {
+  v2Runtime = createScoutRuntime({
+    localNodeId: nodeId,
+    storePath: join(controlHome, "v2-routing.sqlite"),
+    onlyInstalledAcp: false,
+  });
+} catch (v2BootError) {
+  console.warn(
+    `[broker] v2 runtime initialized in degraded fallback mode: ${v2BootError instanceof Error ? v2BootError.message : String(v2BootError)}`,
+  );
+  v2Runtime = null;
+}
 
 const localInvocationService = new BrokerLocalInvocationService({
   launchAdmission: macHostLaunchAdmission,
@@ -3630,7 +3638,7 @@ const localInvocationService = new BrokerLocalInvocationService({
   invokePairingSessionEndpoint,
   invokeA2AHttpEndpoint,
   invokeLocalAgentEndpoint: (endpoint, invocation, hooks) =>
-    isV2StructuredTransport(endpoint.transport) && process.env.OPENSCOUT_LEGACY_LOCAL_INVOCATION !== "1"
+    v2Runtime && process.env.OPENSCOUT_V2_LOCAL_INVOCATION === "1" && isV2StructuredTransport(endpoint.transport)
       ? invokeLocalEndpointViaV2(endpoint, invocation, hooks, {
           runtime: v2Runtime,
           fallbackInvoke: invokeLocalAgentEndpoint,
@@ -5467,7 +5475,7 @@ const deliveryAcceptanceService: BrokerDeliveryAcceptanceService = new BrokerDel
   },
   submitSessionInput: input => deliverSessionInputViaV2(input, {
     nodeId,
-    pipeline: v2Runtime.pipeline,
+    pipeline: v2Runtime?.pipeline,
     fallbackSubmit: next => deliverInPlace({ ...next, requireExactHarness: true }),
   }),
   upsertSessionInputActor: upsertActorDurably,
@@ -9141,7 +9149,7 @@ async function shutdownBroker(exitCode = 0, detail = "broker shutdown"): Promise
   meshPeerLinks?.stop();
   memoryRadar.close();
   await nativePermissions.close().catch(() => undefined);
-  await v2Runtime.shutdown().catch(() => undefined);
+  await v2Runtime?.shutdown().catch(() => undefined);
   await slackWorkerSupervisor?.stop();
   await observerSupervisor.stop();
   await vercelBoardService?.stop();

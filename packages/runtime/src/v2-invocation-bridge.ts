@@ -1,23 +1,16 @@
 // Seam 2 Bridge: Routes structured-protocol local agent invocations through a shared @openscout/core
 // + @openscout/adapters ScoutRuntime behind the exact BrokerLocalInvocationService contract.
-// Non-structured legacy transports (e.g. tmux) delegate cleanly to fallbackInvoke during transition.
+// Zero hardcoded harness names (delegates transport->harness mapping to @openscout/adapters).
+// Preserves full endpointInvocationPrompt (attachments/context/reply instructions), open-terminal fallback,
+// live cancellation via pipeline.control("interrupt"), and strict completion-only returns.
 
 import type { AgentEndpoint, InvocationRequest } from "@openscout/protocol";
-import type { DeliveryMode, RuntimeConfig, SessionPolicy } from "@openscout/core";
-import type { ScoutRuntime } from "@openscout/adapters";
+import type { DeliveryMode, Flight, RuntimeConfig, SessionPolicy } from "@openscout/core";
+import { harnessForLegacyTransport, type ScoutRuntime } from "@openscout/adapters";
+import { endpointInvocationPrompt } from "./local-agents.js";
 import { assertLocalPlacement } from "./permission-policy.js";
 
-const TRANSPORT_TO_HARNESS: Readonly<Record<string, string>> = {
-  claude_stream_json: "claude",
-  codex_app_server: "codex",
-  pi_rpc: "pi",
-  antigravity_acp: "antigravity",
-  kimi_acp: "kimi",
-  grok_acp: "grok",
-  opencode_acp: "opencode",
-  cursor_acp: "cursor",
-  devin_acp: "devin",
-};
+const CANCEL_POLL_SLICE_MS = 1_000;
 
 export interface V2InvocationHooks {
   readonly onSessionObserved?: (metadata: Record<string, unknown>) => Promise<void> | void;
@@ -33,7 +26,7 @@ export interface V2InvocationResult {
 
 export interface V2InvocationBridgeOptions {
   readonly runtime: ScoutRuntime;
-  /** Optional fallback for legacy non-structured transports (e.g. tmux) or isolated legacy overrides. */
+  /** Optional fallback for legacy non-structured transports or live interactive terminal sessions. */
   readonly fallbackInvoke?: (
     endpoint: AgentEndpoint,
     invocation: InvocationRequest,
@@ -42,7 +35,7 @@ export interface V2InvocationBridgeOptions {
 }
 
 export function isV2StructuredTransport(transport: string | undefined): boolean {
-  return typeof transport === "string" && transport in TRANSPORT_TO_HARNESS;
+  return Boolean(harnessForLegacyTransport(transport));
 }
 
 function readStringMeta(meta: Readonly<Record<string, unknown>> | undefined, ...keys: string[]): string | undefined {
@@ -52,12 +45,6 @@ function readStringMeta(meta: Readonly<Record<string, unknown>> | undefined, ...
     if (typeof val === "string" && val.trim()) return val.trim();
   }
   return undefined;
-}
-
-function resolveInvocationBody(invocation: InvocationRequest): string {
-  const prompt = typeof invocation.context?.prompt === "string" ? invocation.context.prompt.trim() : "";
-  if (prompt) return prompt;
-  return (invocation.task ?? "").trim();
 }
 
 function resolvePolicy(endpoint: AgentEndpoint, invocation: InvocationRequest): Partial<SessionPolicy> {
@@ -76,7 +63,7 @@ function resolveRuntimeConfig(endpoint: AgentEndpoint, invocation: InvocationReq
     (typeof invocation.execution?.model === "string" && invocation.execution.model.trim())
     || readStringMeta(meta, "model");
   const systemPrompt = readStringMeta(meta, "systemPrompt");
-  const execEffort = (invocation.execution as { reasoningEffort?: string; effort?: string } | undefined);
+  const execEffort = invocation.execution as { reasoningEffort?: string; effort?: string } | undefined;
   const rawEffort =
     (typeof execEffort?.reasoningEffort === "string" && execEffort.reasoningEffort.trim())
     || (typeof execEffort?.effort === "string" && execEffort.effort.trim())
@@ -92,10 +79,20 @@ function resolveRuntimeConfig(endpoint: AgentEndpoint, invocation: InvocationReq
   };
 }
 
+function isTerminal(state: Flight["state"]): boolean {
+  return (
+    state === "completed"
+    || state === "delivered"
+    || state === "failed"
+    || state === "cancelled"
+    || state === "uncertain"
+  );
+}
+
 /**
  * Seam 2 local invocation executor backed by @openscout/core + @openscout/adapters.
- * Preserves exact LocalAgentInvocationResult shape, immediate nativeId observation,
- * progress deltas, and clean fallback for legacy non-structured transports.
+ * Preserves full endpointInvocationPrompt, immediate nativeId observation, live cancel/interrupt,
+ * open-terminal fallback, and strict terminal-state honesty.
  */
 export async function invokeLocalEndpointViaV2(
   endpoint: AgentEndpoint,
@@ -105,7 +102,7 @@ export async function invokeLocalEndpointViaV2(
 ): Promise<V2InvocationResult> {
   assertLocalPlacement(invocation.execution?.permissionProfile, endpoint.metadata?.permissionProfile);
 
-  const harness = endpoint.transport ? TRANSPORT_TO_HARNESS[endpoint.transport] : undefined;
+  const harness = harnessForLegacyTransport(endpoint.transport);
   if (!harness) {
     if (options.fallbackInvoke) {
       return options.fallbackInvoke(endpoint, invocation, hooks);
@@ -113,7 +110,8 @@ export async function invokeLocalEndpointViaV2(
     throw new Error(`Unsupported non-structured transport "${String(endpoint.transport ?? "unknown")}"`);
   }
 
-  const body = resolveInvocationBody(invocation);
+  const definitionId = String(endpoint.metadata?.definitionId ?? endpoint.metadata?.agentName ?? endpoint.agentId);
+  const body = endpointInvocationPrompt(endpoint, definitionId, invocation).trim();
   if (!body) {
     throw new Error(`Invocation ${invocation.id} has an empty prompt body.`);
   }
@@ -129,7 +127,6 @@ export async function invokeLocalEndpointViaV2(
   const wantsFresh = invocation.execution?.session === "new";
   const mode: DeliveryMode = wantsFresh ? "new" : "submit";
 
-  // Ensure a canonical v2 session exists (or reuse the physical session matching knownNativeId).
   let targetSessionId: string | null = null;
   if (!wantsFresh && knownNativeId) {
     const existing = store.findSessionByNative(harness, knownNativeId);
@@ -148,17 +145,15 @@ export async function invokeLocalEndpointViaV2(
     }
   }
 
-  // Subscribe to live bound/delta events for this flight to feed legacy broker hooks in real time.
+  // Subscribe ONLY once targetSessionId/activeFlightId are known (avoids cross-talk on concurrent new spawns).
   let activeFlightId: string | null = null;
   let observedNativeId: string | null = knownNativeId ?? null;
   let lastProgressAt = 0;
 
   const unsub = events.subscribe((ev) => {
-    if (ev.type === "session.status" && ev.nativeId && ev.nativeId !== observedNativeId) {
-      if (!targetSessionId || ev.sessionId === targetSessionId) {
-        observedNativeId = ev.nativeId;
-        void Promise.resolve(hooks.onSessionObserved?.({ externalSessionId: ev.nativeId })).catch(() => {});
-      }
+    if (ev.type === "session.status" && targetSessionId && ev.sessionId === targetSessionId && ev.nativeId && ev.nativeId !== observedNativeId) {
+      observedNativeId = ev.nativeId;
+      void Promise.resolve(hooks.onSessionObserved?.({ externalSessionId: ev.nativeId })).catch(() => {});
     } else if (ev.type === "turn.delta" && activeFlightId && ev.flightId === activeFlightId && hooks.onProgress) {
       const now = Date.now();
       if (now - lastProgressAt >= 250) {
@@ -189,27 +184,40 @@ export async function invokeLocalEndpointViaV2(
     });
 
     if (!dispatched.ok) {
+      // If session is live in an interactive terminal without a structured channel, delegate to legacy in-place path.
+      if (dispatched.error.code === "live_session_not_attachable" && options.fallbackInvoke) {
+        return options.fallbackInvoke(endpoint, invocation, hooks);
+      }
       throw new Error(`${dispatched.error.code}: ${dispatched.error.message}`);
     }
 
     targetSessionId = dispatched.session.id;
     activeFlightId = dispatched.flight.id;
 
-    // Emit immediate bound nativeId if open() already observed one before dispatch returned.
     if (dispatched.session.nativeId && dispatched.session.nativeId !== observedNativeId) {
       observedNativeId = dispatched.session.nativeId;
       await hooks.onSessionObserved?.({ externalSessionId: observedNativeId });
     }
 
-    // Wait for terminal completion; respect invocation timeoutMs only as wait window (never kill healthy turns by default).
-    const waitMs =
-      typeof invocation.timeoutMs === "number" && Number.isFinite(invocation.timeoutMs) && invocation.timeoutMs > 0
-        ? Math.max(invocation.timeoutMs, 300_000)
-        : 600_000;
-    const finished = await pipeline.waitForFlight(dispatched.flight.id, waitMs);
+    // Wait until terminal state — NEVER return `output: ""` while a turn is still `running` or `waiting`!
+    // Poll hooks.shouldContinue() every slice and route cancellation cleanly through pipeline.control("interrupt").
+    let finished: Flight | null = store.getFlight(dispatched.flight.id);
+    while (finished && !isTerminal(finished.state)) {
+      if (hooks.shouldContinue && !hooks.shouldContinue()) {
+        await pipeline.control({
+          target: { kind: "session", id: targetSessionId },
+          action: "interrupt",
+          senderId: "broker-cancel",
+          reason: "Invocation cancelled by broker.",
+        });
+        finished = await pipeline.waitForFlight(dispatched.flight.id, 5_000);
+        throw new Error(`cancelled: Invocation ${invocation.id} was interrupted via v2 control.`);
+      }
+      finished = await pipeline.waitForFlight(dispatched.flight.id, CANCEL_POLL_SLICE_MS);
+    }
+
     const finalSession = store.getSession(dispatched.session.id);
     const finalNativeId = finalSession?.nativeId ?? observedNativeId;
-
     if (finalNativeId && finalNativeId !== observedNativeId) {
       observedNativeId = finalNativeId;
       await hooks.onSessionObserved?.({ externalSessionId: finalNativeId });
@@ -218,25 +226,36 @@ export async function invokeLocalEndpointViaV2(
     if (!finished) {
       throw new Error(`uncertain_delivery: flight ${dispatched.flight.id} disappeared before completion`);
     }
-    if (finished.state === "failed" || finished.state === "uncertain") {
-      throw new Error(
-        `${finished.errorCode ?? "turn_failed"}: ${finished.errorMessage ?? `Flight ${finished.id} ended in state ${finished.state}`}`,
-      );
+    if (finished.state === "completed") {
+      return {
+        output: finished.output ?? "",
+        externalSessionId: finalNativeId,
+        metadata: {
+          v2SessionId: dispatched.session.id,
+          v2FlightId: finished.id,
+          v2AdapterId: dispatched.adapterId,
+          ...(finalSession?.observedRuntime.model ? { observedModel: finalSession.observedRuntime.model } : {}),
+        },
+      };
+    }
+    if (finished.state === "delivered") {
+      return {
+        output: "",
+        externalSessionId: finalNativeId,
+        metadata: {
+          v2SessionId: dispatched.session.id,
+          v2FlightId: finished.id,
+          v2AdapterId: dispatched.adapterId,
+          deliveredOnly: true,
+        },
+      };
     }
     if (finished.state === "cancelled") {
       throw new Error(`cancelled: ${finished.errorMessage ?? "Invocation was cancelled."}`);
     }
-
-    return {
-      output: finished.output ?? "",
-      externalSessionId: finalNativeId,
-      metadata: {
-        v2SessionId: dispatched.session.id,
-        v2FlightId: finished.id,
-        v2AdapterId: dispatched.adapterId,
-        ...(finalSession?.observedRuntime.model ? { observedModel: finalSession.observedRuntime.model } : {}),
-      },
-    };
+    throw new Error(
+      `${finished.errorCode ?? "turn_failed"}: ${finished.errorMessage ?? `Flight ${finished.id} ended in state ${finished.state}`}`,
+    );
   } finally {
     unsub();
   }
