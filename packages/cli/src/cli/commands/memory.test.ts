@@ -1,6 +1,7 @@
 import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -21,16 +22,16 @@ afterEach(() => {
   rmSync(dir, { recursive: true, force: true });
 });
 
-async function run(args: string[], mode: ScoutOutputMode = "json"): Promise<string> {
+async function run(args: string[], mode: ScoutOutputMode = "json", env: NodeJS.ProcessEnv = {}, isTty = false): Promise<string> {
   const lines: string[] = [];
   const stdout = (line: string) => lines.push(line);
   const context: ScoutCommandContext = {
     cwd: dir,
-    env: { OPENSCOUT_HOME: dir, OPENSCOUT_BROKER_URL: "http://127.0.0.1:1", OPENSCOUT_BROKER_SOCKET_PATH: join(dir, "r.sock") },
+    env: { OPENSCOUT_HOME: dir, OPENSCOUT_BROKER_URL: "http://127.0.0.1:1", OPENSCOUT_BROKER_SOCKET_PATH: join(dir, "r.sock"), ...env },
     stdout,
     stderr: () => {},
     output: createScoutOutput(mode, stdout),
-    isTty: false,
+    isTty,
   };
   await runMemoryCommand(context, args);
   return lines.join("\n");
@@ -68,6 +69,52 @@ describe("scout memory", () => {
     expect(shouldEnsureBrokerUptodateForCommand("memory", ["radar", "--fleet"])).toBe(false);
     for (const sub of ["put", "search", "list", "get", "supersede", "forget", "hot-block", "radar", "sync", "migrate", "rebuild", "dream", "proposals"]) {
       expect(help).toContain(`scout memory ${sub}`);
+    }
+  });
+
+  test("policy requires a direct terminal, not claimed identities or a TTY inside a turn", async () => {
+    const scope = "room:demo";
+    const policy = ["policy", "--scope", scope];
+    const put = ["put", "--scope", scope, "--title", "Note", "--body", "text"];
+    const terminal = (args: string[], env: NodeJS.ProcessEnv = {}) => run(args, "json", env, true);
+    await expect(terminal([...policy, "--freeze", "--unfreeze"])).rejects.toThrow(/usage/);
+    await terminal([...policy, "--freeze"]);
+    expect(await json<{ scope: string; agentWrites: boolean }>(policy)).toEqual({ scope, agentWrites: false });
+    expect(JSON.parse(await terminal(put)).writers.created.kind).toBe("operator");
+    for (const env of [{ OPENSCOUT_AGENT: "operator" }, { OPENSCOUT_SESSION_ID: "s" }, { OPENSCOUT_FLIGHT_ID: "f" },
+      { OPENSCOUT_REPLY_CONTEXT: "malformed" }, { CODEX_THREAD_ID: "thread" }]) {
+      await expect(terminal([...policy, "--unfreeze"], env)).rejects.toThrow(/operator terminal/);
+      await expect(terminal(put, env)).rejects.toThrow(/writes frozen/);
+    }
+    expect((await json(["dream", "--scope", scope, "--dry-run"])).dryRun).toBe(true);
+    await terminal([...policy, "--unfreeze"]);
+    expect(await json<{ scope: string; agentWrites: boolean }>(policy)).toEqual({ scope, agentWrites: true });
+  });
+
+  test("only local live turn claims supply flight references, never reply fields or initiator", async () => {
+    const socket = join(dir, "r.sock");
+    const server = createServer((req, res) => {
+      let body = "";
+      req.on("data", chunk => { body += chunk; });
+      req.on("end", () => {
+        const live = req.url === "/v1/access/turn" && JSON.parse(body).credential === "valid";
+        res.writeHead(live ? 200 : 403, { "content-type": "application/json" });
+        res.end(JSON.stringify({ live, claims: { agentId: "worker", flightId: "flt-1", initiatorId: "operator" } }));
+      });
+    });
+    await new Promise<void>((resolve, reject) => server.once("error", reject).listen(socket, resolve));
+    try {
+      const put = async (credential: string) => JSON.parse(await run(
+        ["put", "--scope", "operator", "--title", "Note", "--body", "text"], "json",
+        { OPENSCOUT_REPLY_CONTEXT: JSON.stringify({
+          mode: "broker_reply", fromAgentId: "a", toAgentId: "operator", conversationId: "c", messageId: "m",
+          replyToMessageId: "m", replyPath: "final_response", turn: { credential, flightId: "forged" },
+        }) }, true,
+      )).writers.created;
+      expect(await put("valid")).toEqual({ kind: "flight", agentId: "worker", flightId: "flt-1" });
+      expect(await put("invalid")).toEqual({ kind: "agent" });
+    } finally {
+      server.close();
     }
   });
 

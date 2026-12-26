@@ -2,6 +2,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import * as z from "zod/v4";
 import { isMemoryRadarScope, type MemoryRadarQuery } from "@openscout/protocol";
 import { FLEET_SCOPE_ERROR, fetchLocalFleetMemoryRadar, isRadarCursor } from "../../lib/core/memory-radar.ts";
+import { memoryAgentWriter } from "../../lib/core/memory-writer.ts";
 import { ScoutCliError } from "../../lib/shared/errors.ts";
 import { deferred } from "../lazy.ts";
 
@@ -9,7 +10,7 @@ const memory = deferred(() => import("@openscout/runtime/memory"));
 type MemoryStore = InstanceType<Awaited<ReturnType<typeof memory>>["MemoryStore"]>;
 type MemoryEntry = NonNullable<ReturnType<MemoryStore["get"]>>;
 
-export const SCOUT_MEMORY_TOOLS = ["memory_radar", "memory_search", "memory_get", "memory_put", "memory_supersede", "memory_forget"] as const;
+export const SCOUT_MEMORY_TOOLS = ["memory_radar", "memory_search", "memory_get", "memory_policy", "memory_put", "memory_supersede", "memory_forget"] as const;
 
 const SCOPE_TEXT = 'A scope is "operator", "project:<slug>", "role:<name>", "repo:<slug>", "repo:<owner>/<name>", "workspace:<slug>" or "room:<slug>" (lowercase letters, digits, ".", "_" or "-").';
 
@@ -22,8 +23,6 @@ const tags = z.array(z.string().min(1).max(64)).max(32);
 export type MemoryToolDependencies = {
   /** Environment for the memory files and index. */
   env?: Record<string, string | undefined>;
-  /** Open the store for one call. Overrides env. */
-  openStore?: () => MemoryStore;
   remotePrincipal?: boolean;
   fetchFleetRadar?: (query: MemoryRadarQuery) => ReturnType<typeof fetchLocalFleetMemoryRadar>;
   now?: () => number;
@@ -90,14 +89,15 @@ async function fleetRadar(args: z.infer<typeof radarInput>, deps: MemoryToolDepe
   }
 }
 
-/** Local tools open a store per call. Only explicit fleet radar needs the runtime. */
+/** Local tools open a store per call. Only fleet radar requires the broker; live writer verification is best effort. */
 export function registerMemoryTools(server: McpServer, deps: MemoryToolDependencies = {}): void {
   const now = deps.now ?? Date.now;
-  const withStore = async (run: (store: MemoryStore) => unknown, options: { autoMigrateLegacy?: boolean; compact?: boolean } = {}) => {
+  const withStore = async (run: (store: MemoryStore) => unknown, options: { mutation?: boolean; autoMigrateLegacy?: boolean; compact?: boolean } = {}) => {
     const { MemoryStore, MemoryValidationError } = await memory();
     let store: MemoryStore | undefined;
     try {
-      store = deps.openStore?.() ?? new MemoryStore({ env: deps.env, autoMigrateLegacy: options.autoMigrateLegacy });
+      const writer = options.mutation && !deps.remotePrincipal ? await memoryAgentWriter(deps.env ?? process.env) : undefined;
+      store = new MemoryStore({ env: deps.env, writer, autoMigrateLegacy: options.autoMigrateLegacy });
       return result(run(store), options.compact);
     } catch (error) {
       if (error instanceof MemoryValidationError) return failure(error.code, error.message);
@@ -166,6 +166,17 @@ export function registerMemoryTools(server: McpServer, deps: MemoryToolDependenc
   );
 
   server.registerTool(
+    "memory_policy",
+    {
+      title: "Memory · Policy",
+      description: "Inspect agent writes in one scope. Only a direct operator terminal can change this with scout memory policy.",
+      inputSchema: z.strictObject({ scope }),
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
+    },
+    async ({ scope }) => withStore(store => store.policy(scope), { autoMigrateLegacy: false }),
+  );
+
+  server.registerTool(
     "memory_put",
     {
       title: "Memory · Put",
@@ -193,7 +204,7 @@ export function registerMemoryTools(server: McpServer, deps: MemoryToolDependenc
       trust: args.trust,
       sourceRef: args.sourceRef ?? null,
       ttlAt: args.ttlHours === undefined ? null : Math.floor(now() + args.ttlHours * 3_600_000),
-    })),
+    }), { mutation: true }),
   );
 
   server.registerTool(
@@ -223,7 +234,7 @@ export function registerMemoryTools(server: McpServer, deps: MemoryToolDependenc
       pinned: args.pinned,
       trust: args.trust,
       sourceRef: args.sourceRef ?? null,
-    })),
+    }), { mutation: true }),
   );
 
   server.registerTool(
@@ -234,6 +245,6 @@ export function registerMemoryTools(server: McpServer, deps: MemoryToolDependenc
       inputSchema: z.strictObject({ id: z.string().min(1).max(128), ifRevision }),
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true },
     },
-    async (args) => withStore((store) => store.forget(args.id, args.ifRevision)),
+    async (args) => withStore((store) => store.forget(args.id, args.ifRevision), { mutation: true }),
   );
 }
