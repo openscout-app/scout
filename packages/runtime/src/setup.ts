@@ -2160,6 +2160,7 @@ const BUNDLED_SCOUT_SKILLS = [
   { id: "scout", name: "scout-skill", title: "Scout harness skill" },
   { id: "scout-computer", name: "scout-computer-skill", title: "Scout Computer skill" },
   { id: "scout-skills", name: "scout-skills-skill", title: "Scout Skills entry skill" },
+  { id: "scout-swarm", name: "scout-swarm-skill", title: "Scout Swarms skill" },
 ] as const;
 
 const SETUP_MODULE_DIRECTORY = dirname(fileURLToPath(import.meta.url));

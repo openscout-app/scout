@@ -1,3 +1,4 @@
+import { testRunContract } from "../test-run-contract.ts";
 import { afterEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -87,6 +88,32 @@ async function connectMcp(
     },
   };
 }
+
+test("MCP ask and work_start reject invalid contracts before dispatch and forward valid contracts", async () => {
+  const sent: unknown[] = [];
+  const { client, close } = await connectMcp({
+    scoutAskHandler: async command => {
+      sent.push(command);
+      return { ok: true, state: "queued", ids: { flightId: "flt", workId: "work" }, delivery: "none" };
+    },
+    startWorkPlan: async (_url, spec) => {
+      sent.push(spec);
+      return { workers: [], topology: { kind: "swarm" }, workId: "root", mode: "panel" } as never;
+    },
+  });
+  try {
+    for (const name of ["ask", "work_start"]) {
+      const contract = testRunContract();
+      const payload = name === "ask" ? { to: "id:agent-1", body: "Check" } : { brief: "Check" };
+      const invoke = (runContract: unknown) => client.callTool({ name, arguments: { ...payload, runContract } });
+      const count = sent.length;
+      expect((await invoke({ ...contract, doneWhen: [] })).isError).toBe(true);
+      expect(sent).toHaveLength(count);
+      expect((await invoke(contract)).isError).toBeFalsy();
+      expect(sent.at(-1)).toMatchObject({ runContract: contract });
+    }
+  } finally { await close(); }
+});
 
 describe("Part 1: MCP promptFile support and scratch-safe brief loading", () => {
   test("MCP ask and reply accept absolute promptFile paths outside repo (e.g. scratch/tmp) with 200-line briefs", async () => {

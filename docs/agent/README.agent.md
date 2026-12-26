@@ -1,6 +1,6 @@
 # Scout Agent Context
 
-Verified: 2026-07-21
+Verified: 2026-12-26
 
 Purpose: dense context for coding agents working in this repo.
 
@@ -9,7 +9,7 @@ Purpose: dense context for coding agents working in this repo.
 This is the public Scout workspace. Public changes and pull requests belong in
 `openscout-app/scout`; private Scout product work stays in the private workspace.
 Read [CONTRIBUTING.md](../../CONTRIBUTING.md#repository-routing) for checkout,
-fork, and working-directory checks before making changes.
+branch, and working-directory checks before making changes.
 
 ## Identity
 
@@ -35,6 +35,10 @@ published to npm, and the CLI bundles it.
 | Broker/runtime | `packages/runtime` |
 | Shared protocol | `packages/protocol` |
 | Public CLI package | `packages/cli` |
+| Spine client | `packages/client` |
+| Harness adapters | `packages/agent-sessions` |
+| Pairing | `packages/pairing` |
+| Supervisor and TUI | `crates/scoutd`, `crates/scout-tui` |
 | Docs | `docs` |
 
 ## Semantic Specs (dense)
@@ -51,9 +55,11 @@ Start at [`INDEX.agent.md`](./INDEX.agent.md) for subsystem specs written for ag
 | Pairing / mobile bridge | `docs/agent/pairing-runtime.agent.md` |
 | scoutd / local services | `docs/agent/scoutd.agent.md` |
 | Instances (dev vs prod isolation) | `docs/agent/instances.agent.md` |
-
-Agent-selected screenshots, recordings and documents: [shows.agent.md](./shows.agent.md).
-Agent posts to the Feed: [posts.agent.md](./posts.agent.md).
+| Spine and scoped memory | `docs/agent/spine-and-memory.agent.md` |
+| Permissions and operator hub | `docs/agent/permissions-and-hub.agent.md` |
+| Default-on OTLP receiver (without local admin key) | `docs/agent/otlp.agent.md` |
+| Screenshots, recordings and documents | `docs/agent/shows.agent.md` |
+| Feed posts | `docs/agent/posts.agent.md` |
 
 ## Must-Read Docs
 
@@ -167,7 +173,7 @@ known target.
 
 ## Dev Instances
 
-A checkout is not the installed Scout. Running from source (`bun run dev`,
+A checkout is not the installed Scout. Running from source (`bun run runtime:broker`,
 `bun packages/runtime/src/broker-daemon.ts`, the pairing controller) defaults
 to `OPENSCOUT_INSTANCE=dev` (main checkout) or `dev-<folder>` (linked
 worktree): own root `~/.openscout/instances/<name>`, own port block (dev:
@@ -179,9 +185,10 @@ in `packages/runtime/src/support-paths.ts`. See `instances.agent.md`.
 ## Common Checks
 
 ```bash
-bun run --cwd packages/protocol check
-bun run --cwd packages/runtime check
-bun run --cwd packages/cli check
+bun run check
+bun run test:changed
+# For focused pairing tests, keep files isolated:
+bun test --isolate ./packages/pairing/src
 ```
 
 Use narrower tests/checks when the root check is blocked by unrelated workspace tooling.

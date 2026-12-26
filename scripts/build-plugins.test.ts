@@ -155,13 +155,13 @@ describe("build-plugins multi-ADE generator", () => {
     const agySkillIds = ANTIGRAVITY_PLUGIN_SKILLS.map((skill) => skill.id);
     expect(agySkillIds).toEqual(["scout-listener", "swarm-liaison"]);
     expect(existsSync(join(REPO_ROOT, "plugins/antigravity/skills/scout-listener/SKILL.md"))).toBe(true);
-    for (const retired of ["scout", "scout-computer", "scout-skills", "board", "vercel-board"]) {
+    for (const retired of ["scout", "scout-computer", "scout-skills", "scout-swarm", "board", "vercel-board"]) {
       expect(existsSync(join(REPO_ROOT, "plugins/antigravity/skills", retired))).toBe(false);
     }
 
     // Other targets bundle the full canonical Scout skill suite
     const expectedSkills = BUNDLED_PLUGIN_SKILLS.map((skill) => skill.id);
-    expect(expectedSkills).toEqual(["scout", "scout-computer", "scout-skills", "scout-listener", "board", "vercel-board"]);
+    expect(expectedSkills).toEqual(["scout", "scout-computer", "scout-skills", "scout-swarm", "scout-listener", "board", "vercel-board"]);
     const targetSkillRoots = [
       join(REPO_ROOT, "plugins/claude-code/skills"),
       join(REPO_ROOT, "plugins/claude-desktop/skills"),
@@ -236,7 +236,7 @@ describe("build-plugins multi-ADE generator", () => {
       expect(liaison).toContain("scout ask --continue <last-ref> --prompt-file <abs-path>");
       expect(liaison).toContain("scout wait <flightId> --timeout 600");
       expect(liaison).toContain("mentions_only: true");
-      for (const skillId of ["scout", "scout-computer", "scout-skills", "scout-listener"]) {
+      for (const skillId of ["scout", "scout-computer", "scout-skills", "scout-swarm", "scout-listener"]) {
         expect(existsSync(join(fakeHome, ".t3", "skills", skillId, "SKILL.md"))).toBe(true);
         expect(existsSync(join(fakeHome, ".config", "opencode", "skills", skillId, "SKILL.md"))).toBe(true);
         expect(existsSync(join(fakeHome, ".hermes", "skills", skillId, "SKILL.md"))).toBe(true);

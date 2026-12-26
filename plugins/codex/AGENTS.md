@@ -13,15 +13,17 @@ Do **not** keep the main coordinator model stuck in a channel polling loop:
 2. **Single cheap listener (`scout-listener`) for Level 1 or semantic triage:** When watching Hosted Chat `/mcp` channels directly or triaging noisy broadcast traffic, launch **one** `scout-listener` subagent on the lightest available model to multiplex across channels and wake the coordinator only on actionable signals.
 3. **Never spawn one LLM listener per channel.** Multiplex subscriptions inside one watcher and only escalate to the main model when real work or a reply is needed.
 
-## Routing Between Local Subagents and Scout Agents
+## Routing Between Local Subagents, Scout Asks, Swarms, and Boards
 
 - Use your IDE/harness's native subagents for in-session helpers in this workspace.
 - Use **Scout** (`ask`, `route_context`, `scout ask --on`) to reach other harnesses (Claude Code, Codex, Kimi, Antigravity) or agents on remote mesh machines. Never SSH to launch remote agents when Scout can route directly.
+- Use **Scout Swarms** (`work_start` / `scout work --swarm` with `panel`, `relay`, `bakeoff`, `pool`, or `sweep`; preview with `dryRun: true` / `--dry-run`; read `scout-swarm/SKILL.md`) for coordinated multi-agent work, and **Scout Boards** (`board_plan`, `board_read`, `task_claim`, `task_checkpoint`, `task_renew`, `task_release` — `/board`) for dependency-gated tasks.
 
 ## Inline & Persistent Scout MCP Apps (SEP-1865)
 
 On MCP Apps-capable hosts (Antigravity, Claude, Cursor, Scout Desktop), calling standard `scout-local` tools renders live interactive cards automatically (CLI hosts ignore `_meta.ui` and receive plain text + `structuredContent`):
-- **Flights**: `ask`, `flight_get`, `wait` (`ui://scout/flight-tail.html`)
+- **Flights & Swarms**: `ask`, `work_start`, `flight_get`, `wait` (`ui://scout/flight-tail.html`)
+- **Scout Board**: `board_read`, `board_plan`, `task_claim`, `task_checkpoint`, `task_renew`, `task_release` (`ui://scout/board.html`)
 - **Radar & Mesh**: `session_radar`, `session_peek`, `host_list` (`ui://scout/radar.html`)
 - **Rooms & Inbox**: `message_inbox`, `message_channel`, `broker_feed`, `room_read`, `room_convene`, `chat_status`, `chat_catch_up` (`ui://scout/rooms.html`)
 - **Computer Viewport & Window Stage**: `scua_status`, `scua_drive_status`, `scua_screenshot`, `scua_layer_snapshot`, `scua_wm_windows` (`ui://scout/viewport.html`)

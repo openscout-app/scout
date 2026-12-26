@@ -14,6 +14,7 @@ describe("adapter budget observations", () => {
       cwd: "/repo",
       providerMeta: {
         provider: "openai",
+        usageTurnId: "previous-turn",
         observeUsage: {
           inputTokens: 1000,
           cacheReadInputTokens: 250,
@@ -36,6 +37,7 @@ describe("adapter budget observations", () => {
     }, capturedAt + 500);
 
     expect(observations.usage).toHaveLength(1);
+    expect(observations.usage[0]?.source).toBe("provider_session_snapshot");
     expect(observations.usage[0]).toEqual(expect.objectContaining({
       provider: "openai",
       model: "gpt-5.4",

@@ -7,6 +7,7 @@ import {
   taskReadyOf,
   assertValidCollaborationEvent,
   assertValidCollaborationRecord,
+  bindRunContract,
   rolePassAssignmentId,
   workRevisionOf,
   type CollaborationEvent,
@@ -164,6 +165,7 @@ function deliveryWorkItemFingerprint(record: CollaborationRecord): string {
     parentId: record.parentId,
     priority: record.priority,
     labels: record.labels,
+    ...(record.kind === "work_item" && record.runContract ? { runContract: record.runContract } : {}),
     requestedById: record.kind === "work_item" ? record.requestedById : undefined,
     metadata,
   });
@@ -195,6 +197,7 @@ export function existingDeliveryWorkItemMatches(
     && existing.parentId === proposed.parentId
     && existing.priority === proposed.priority
     && sameDeliveryWorkItemLabels(existing.labels, proposed.labels)
+    && sameDeliveryWorkItemValue(existing.runContract, proposed.runContract)
     && existing.requestedById === proposed.requestedById
     && metadataContainsDeliveryWorkItemValues(existing.metadata, proposed.metadata);
 }
@@ -624,7 +627,8 @@ export class BrokerWorkItemStore {
       kind: "work_item",
       state: "working",
       // Finished work goes to done unless the asker chose review.
-      acceptanceState: workItem.acceptanceState ?? "none",
+      acceptanceState: input.payload.runContract ? "pending" : workItem.acceptanceState ?? "none",
+      ...(input.payload.runContract ? { runContract: bindRunContract(input.payload.runContract, input.requesterId, input.targetAgentId) } : {}),
       title: workItem.title.trim(),
       ...(workItem.summary?.trim() ? { summary: workItem.summary.trim() } : {}),
       createdById: input.requesterId,
@@ -644,6 +648,7 @@ export class BrokerWorkItemStore {
         deliveryRequestId: input.requestId,
       },
     };
+    if (record.runContract && record.metadata) delete record.metadata.runState;
     record.metadata = {
       ...(record.metadata ?? {}),
       deliveryWorkItemFingerprint: deliveryWorkItemFingerprint(record),

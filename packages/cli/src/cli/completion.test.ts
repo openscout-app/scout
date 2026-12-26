@@ -48,6 +48,12 @@ test("root, nested verbs and aliases come from the registry", async () => {
   for (const command of SCOUT_COMMANDS.filter(c => !c.hidden && !c.provider && c.status !== "deprecated")) expect(root).toContain(command.name);
   expect(root).not.toContain("route");
   expect(await f.query(["extensions", "in"])).toEqual(["install"]);
+  expect(await f.query(["extensions", "permissions", "ins"])).toEqual(["inspect"]);
+  const guide = scoutCommandHelp(["extensions"], "test", f.env);
+  expect(guide.markdown).toContain("scout help reviews --json");
+  expect(guide.markdown).toContain("https://openscout.app/docs/mcp-extensions");
+  expect(guide.subcommands).toHaveProperty("receipt");
+  expect(guide.subcommands).toHaveProperty("tree-digest");
   expect(await f.query(["mesh", "approvals", "w"])).toEqual(["watch"]);
   expect(await f.query(["mesh", "approvals", "watch", "o"])).toEqual(["off", "on"]);
   expect(await f.query(["mesh", "access", "admin-key", "c"])).toEqual(["create"]);

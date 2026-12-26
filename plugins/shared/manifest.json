@@ -2,7 +2,7 @@
   "id": "scout",
   "version": "0.2.0",
   "displayName": "OpenScout",
-  "description": "Unified OpenScout plugin: live SEP-1865 MCP Apps for Session Radar & Mesh, Flights, Rooms & Inbox, Computer Viewport & Window Stage, Operator Decisions, Atlas/Before-After Show Previews, and the persistent Scout Control Plane.",
+  "description": "Unified OpenScout plugin: coordinate Scout Swarms and Scout Boards across harnesses and mesh hosts, with live SEP-1865 MCP Apps for Work & Swarms, Scout Board, Session Radar & Mesh, Rooms & Inbox, Computer Viewport, Operator Decisions, Show Previews, and the Scout Control Plane.",
   "license": "Apache-2.0",
   "author": {
     "name": "OpenScout",
@@ -18,9 +18,9 @@
     "codex": "default,chat,routing,operator,tasks"
   },
   "suggestedPrompts": [
+    "Preview a Scout Swarm review panel across my configured Scout Crew roles",
+    "Show blocked and ready work on my Scout Board",
     "Show me Scout Radar across all my mesh hosts and peek any active sessions",
-    "Open my Scout Rooms & Inbox and check open operator decisions",
-    "Take a Scout Computer snapshot and let me pin a target point",
     "Show an architecture diagram or before/after preview inline with Scout"
   ],
   "codex": {

@@ -1,25 +1,54 @@
 # Pairing runtime agent notes
 
 Source: `packages/pairing` (`@openscout/pairing`), the core host-pairing package.
-Verified against the core-only extraction on 2026-10-24. Phone apps are separate
-clients. This is not runtime routing or Scout messaging.
+Verified: 2026-12-26. Phone apps are separate clients.
 
 ## Ownership
 
 - `scout-base` reconciles durable pairing start/stop/restart intent.
-- `src/pairing-runtime-controller.ts` bootstraps instance isolation and invokes
-  `src/core/pairing/pairing-runtime-controller.ts`.
+- `packages/pairing/src/pairing-runtime-controller.ts` bootstraps instance isolation and invokes
+  `packages/pairing/src/core/pairing/pairing-runtime-controller.ts`.
 - `startPairingRuntime` owns the bridge, file server and relay connections.
 - The bridge has one implementation. It retains the existing phone procedures,
   the `tail.events` subscription and the guarded legacy Herdr answer adapter.
 - Runtime owns cryptography and canonical pairing trust. Pairing re-exports
   that owner; it has no independent trust writer.
 
-The package is internal (`private: true`) and bundled into `@openscout/scout`.
-It is not a separately published npm install. Its closed exports are `.`,
-`/runtime`, `/controller`, `/terminal`, `/host`, `/http`, `/pair-requests`,
-`/lan-beacon`, `/web-handoff` and `/artifacts`. Bun resolves source; ESM/types
-resolve the declaration-bearing `dist` build.
+The CLI bundles this published Apache-2.0 package. Its 11 exports are
+`.`, `./runtime`, `./controller`, `./terminal`, `./host`, `./http`,
+`./pair-requests`, `./lan-beacon`, `./web-handoff`, `./artifacts` and
+`./answerer-claim`.
+
+## Wake and drain (#1008)
+
+Under `packages/runtime/src`, `pairing-supervisor.ts` resolves policy and
+`base-daemon.ts` reconciles it. `always-on` keeps the child running;
+`disabled` stops it and rejects wake requests. The default `automatic`
+policy permits State 0: no pairing process (0 MB for the child, not the
+supervisor). `pairing-obligations.ts` checks first-device discovery, unexpired
+pending or approved requests, trusted peers and Live Activity push tokens.
+These duties keep pairing available even without a connected phone.
+
+Option C: with a live automatic supervisor and no running bridge,
+`packages/pairing/src/pairing.ts` reports `Standby`. Opening a window calls
+`ensurePairingRunning`, which places a temporary lease in `wake-leases/`.
+The caller releases it in `finally`. After 105 seconds idle by default,
+the controller announces draining and rechecks leases before exiting.
+A racing opener must not be stranded. Waking alone never grants consent.
+
+## Resource bounds
+
+Relative to `packages/pairing/src/core`:
+
+- `pairing/runtime/runtime.ts` dynamically imports only the selected adapter
+  from 12 factories, including `devin-acp` (#1007).
+- `pairing/runtime/bridge/live-activity.ts` skips reads without tokens,
+  coalesces event bursts and suppresses unchanged content (#1006).
+- `mobile/service.ts` reuses the relay ranking index when hydrating the
+  selected agent page (#1010).
+- `pairing/runtime/bridge/socket-pressure.ts` sets a 4 MiB WebSocket limit.
+  Pace producers at the 2 MiB high watermark and resume at or below 1 MiB.
+  Never resend a frame Bun already queued (#1023).
 
 ## Consent and ingress
 
@@ -43,7 +72,7 @@ not an app checkout. It owns LAN discovery even when using a remote relay.
 
 ## Verification
 
-Use Bun and check free disk space before builds/tests. From the core root:
+The package test script runs Bun tests with `--isolate` before Node tests:
 
 ```sh
 bun run --cwd packages/pairing check

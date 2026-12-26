@@ -1,8 +1,14 @@
+import { invocationWorkId } from "./broker-failed-work.js";
+import { checkTrackerInputs } from "./delivery-run-contract.js";
+import { contractedPlanRoot } from "./work-plan-contract.js";
+import { canonicalRequest } from "./broker-request-receipts.js";
 import { execSystemFile } from "./system-probes/exec.js";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, realpathSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import {
+  bindRunContract, parseRunContractInput,
+  type RunContract,
   deriveWorkPlanTitle,
   deriveWorkTopology,
   inferWorkPlanMode,
@@ -16,6 +22,9 @@ import {
   type ScoutDeliverResponse,
   type ScoutRouteTarget,
   type WorkCancelResponse,
+  type WorkCoverage,
+  type WorkCoveragePolicy,
+  type WorkCoverageWaiver,
   type WorkItemRecord,
   type WorkPauseResponse,
   type WorkWorkerChangeResponse,
@@ -39,7 +48,11 @@ const WORK_PLAN_LIFECYCLE_PREFIX = "scout.work.";
 
 const gitWorktreeTimeoutMs = 30_000;
 
-interface PersistedWorkPlanParams {
+type RootSettlement = "done" | "waiting" | "cancelled";
+
+interface PersistedWorkPlanParams extends WorkCoveragePolicy {
+  coverageHeld?: boolean;
+  waivers?: WorkCoverageWaiver[];
   version: 1;
   kind: "work_plan";
   mode: WorkPlanMode;
@@ -48,8 +61,10 @@ interface PersistedWorkPlanParams {
   projectPath: string;
   baseSha?: string | null;
   requesterId: string;
+  lead?: string;
   requestId: string | null;
   requestFingerprint: string;
+  runContract?: RunContract;
   workers: WorkPlanResolvedWorker[];
   synthesizer: WorkPlanResolvedWorker | null;
   concurrency?: number | null;
@@ -57,11 +72,13 @@ interface PersistedWorkPlanParams {
   synthesisDispatched: boolean;
   failed: boolean;
   cancelReason: string | null;
-  rootTerminalSynced?: "done" | "cancelled" | null;
+  rootTerminalSynced?: RootSettlement | null;
   /** Why the operator paused the run. Cleared on resume. */
   pausedReason?: string | null;
   /** Flights stopped by a hand-off or removal; their late callbacks are ignored. */
   retiredFlightIds?: string[];
+  /** Preserve the child work link beyond the single visible predecessor. */
+  retiredWorkByFlight?: Record<string, string>;
   /** Member commands already applied, keyed by requestId, so a retry does not repeat them. */
   memberCommands?: Record<string, { kind: "add" | "remove" | "reassign"; fingerprint: string; index: number }>;
 }
@@ -304,6 +321,7 @@ function fingerprintSpec(
   requesterId: string,
 ): string {
   return sha256Hex(JSON.stringify({
+    ...(spec.runContract ? { runContract: canonicalRequest(spec.runContract) } : {}),
     brief: spec.brief.trim(),
     title: spec.title?.trim() ?? null,
     mode,
@@ -312,6 +330,8 @@ function fingerprintSpec(
     runId: spec.runId?.trim() || null,
     workers: spec.workers ?? null,
     synthesize: spec.synthesize ?? null,
+    optionalIndices: spec.optionalIndices,
+    minCompleted: spec.minCompleted,
     ...(mode === "pool" ? { items: spec.items ?? null } : {}),
     ...(mode === "bakeoff" ? { worktrees: spec.worktrees !== false } : {}),
     concurrency: spec.concurrency ?? null,
@@ -664,10 +684,68 @@ function buildRelayStagePrompt(
   ].join("\n");
 }
 
+function nextAttempt(prior: WorkPlanResolvedWorker, at: number) {
+  return {
+    workId: null, invocationId: null, flightId: null,
+    state: "planned" as const,
+    summary: null, output: null, error: null, startedAt: null, completedAt: null,
+    attempt: (prior.attempt ?? 0) + 1,
+    reassignedFrom: {
+      label: prior.label,
+      summary: prior.summary, output: prior.output, error: prior.error,
+      agentTarget: prior.agentTarget ?? null,
+      flightId: prior.flightId ?? null,
+      workId: prior.workId ?? null,
+      state: isTerminalWorkerState(prior.state) ? prior.state : "cancelled" as const,
+      at,
+    },
+  };
+}
+
+function coverageOf(
+  mode: WorkPlanMode,
+  workers: readonly WorkPlanResolvedWorker[],
+  policy: WorkCoveragePolicy & { waivers?: WorkCoverageWaiver[] },
+): WorkCoverage | undefined {
+  if (mode === "relay" || mode === "sweep") return undefined;
+  const optionalIndices = policy.optionalIndices ?? [];
+  const waivers = policy.waivers ?? [];
+  const excluded = new Set([...optionalIndices, ...waivers.map((w) => w.index)]);
+  const gaps: number[] = [];
+  let completed = 0;
+  for (const worker of workers) {
+    if (excluded.has(worker.index)) continue;
+    if (worker.state === "completed") completed++;
+    if (worker.state === "failed" || worker.state === "cancelled"
+      || (worker.state === "planned" && worker.reassignedFrom)) gaps.push(worker.index);
+  }
+  const total = workers.length - excluded.size;
+  const minCompleted = policy.minCompleted ?? (mode === "pool" ? total : 1);
+  return { total, completed, minCompleted, optionalIndices, waivers, gaps, met: completed >= minCompleted,
+    canWaive: total > (policy.minCompleted ?? 1) };
+}
+
+// The store's "completed" means settled, not successful. Recompute from durable
+// members even for older runs whose failed bit only reflected synthesis.
+function teamOutcome(params: PersistedWorkPlanParams): WorkPlanRunState {
+  const coverage = coverageOf(params.mode, params.workers, params)!;
+  if (params.workers.every((w) => w.state === "cancelled")) return "cancelled";
+  if (!coverage.met) return params.workers.some((w) => w.state === "completed") ? "partial" : "failed";
+  if (params.synthesizer?.state === "cancelled") return "cancelled";
+  if (params.synthesizer && params.synthesizer.state !== "completed") return "failed";
+  return "completed";
+}
+
 function runStateOf(run: WorkRunRecord, params: PersistedWorkPlanParams): WorkPlanRunState {
   if (run.state === "cancelled") return "cancelled";
-  if (run.state === "paused") return "paused";
-  if (run.state === "completed") return params.failed ? "failed" : "completed";
+  if (run.state === "paused") return params.coverageHeld ? "partial" : "paused";
+  if (run.state === "completed") {
+    if (params.mode === "pool" || params.mode === "panel" || params.mode === "bakeoff") {
+      const outcome = teamOutcome(params);
+      if (outcome !== "completed") return outcome;
+    }
+    return params.failed ? "failed" : "completed";
+  }
   return "active";
 }
 
@@ -1057,14 +1135,6 @@ export class BrokerWorkOrchestrator {
     return -1;
   }
 
-  private hasPendingPanelSynthesis(params: PersistedWorkPlanParams): boolean {
-    if (params.mode !== "panel" && params.mode !== "bakeoff" && params.mode !== "pool") return false;
-    if (!params.workers.every((worker) => isTerminalWorkerState(worker.state))) return false;
-    if (!params.workers.some((worker) => worker.state === "completed")) return false;
-    if (!params.synthesizer) return true;
-    return !params.synthesisDispatched || this.needsWorkerDispatch(params.synthesizer);
-  }
-
   private hasPendingCancelWork(run: WorkRunRecord, params: PersistedWorkPlanParams): boolean {
     if (params.workers.some((worker) => !isTerminalWorkerState(worker.state))) return true;
     if (params.synthesizer && !isTerminalWorkerState(params.synthesizer.state)) return true;
@@ -1160,7 +1230,7 @@ export class BrokerWorkOrchestrator {
   private toSummary(run: WorkRunRecord, params: PersistedWorkPlanParams): WorkRunSummary {
     // Refresh live flight states from the runtime registry when available.
     const refreshWorker = (worker: WorkPlanResolvedWorker): WorkPlanResolvedWorker => {
-      if (!worker.flightId || !this.deps.getFlight) return worker;
+      if (isTerminalWorkerState(worker.state) || !worker.flightId || !this.deps.getFlight) return worker;
       const live = this.deps.getFlight(worker.flightId);
       if (!live) return worker;
       if (live.state === "cancelled" && live.metadata?.workPlanSessionInterrupted === false) {
@@ -1188,6 +1258,7 @@ export class BrokerWorkOrchestrator {
       brief: params.brief,
       projectPath: params.projectPath,
       state: runStateOf(run, params),
+      coverage: coverageOf(params.mode, workers, params),
       followUrl: this.followUrl(run.rootWorkId),
       topology,
       workers,
@@ -1207,13 +1278,16 @@ export class BrokerWorkOrchestrator {
     title: string;
     brief: string;
     requesterId: string;
+    runContract?: RunContract;
     state: WorkItemRecord["state"];
+    waitingLabel?: string;
     summary?: string | null;
     createdAt: number;
     updatedAt: number;
   }): Promise<void> {
     if (!this.deps.upsertWorkItem) return;
     const existing = this.deps.getWorkItem?.(input.workId);
+    if (existing?.kind === "work_item" && existing.acceptanceState === "accepted") return;
     const baseMeta = existing?.metadata ?? {};
     const createdAt = existing?.createdAt ?? input.createdAt;
     const record: WorkItemRecord = {
@@ -1223,7 +1297,11 @@ export class BrokerWorkOrchestrator {
       summary: input.summary ?? input.brief,
       createdById: existing?.createdById ?? input.requesterId,
       ownerId: existing?.ownerId ?? input.requesterId,
-      nextMoveOwnerId: existing?.nextMoveOwnerId ?? existing?.ownerId ?? input.requesterId,
+      nextMoveOwnerId: input.state === "waiting" ? input.requesterId
+        : existing?.nextMoveOwnerId ?? existing?.ownerId ?? input.requesterId,
+      ...(input.state === "waiting" ? {
+        waitingOn: { kind: "actor" as const, label: input.waitingLabel ?? "Reassign or waive coverage gaps and resume", targetId: input.requesterId },
+      } : {}),
       state: input.state,
       acceptanceState: "none",
       priority: existing?.priority ?? "normal",
@@ -1237,7 +1315,10 @@ export class BrokerWorkOrchestrator {
         workPlanMode: input.mode,
       },
     };
-    await this.deps.upsertWorkItem(record);
+    if (input.runContract && existing && ((input.state === "working" && existing.state !== "waiting") || existing.state === "done")) return;
+    await this.deps.upsertWorkItem(input.runContract
+      ? contractedPlanRoot(record, input.runContract, existing?.kind === "work_item" ? existing : undefined)
+      : record);
   }
 
   private async dispatchWorker(
@@ -1289,6 +1370,7 @@ export class BrokerWorkOrchestrator {
           workPlanMode: mode,
           workPlanStageRole: worker.stageRole,
           workPlanWorkerIndex: worker.index,
+          workPlanAttempt: attempt,
           workPlanStageIndex: worker.stageIndex,
           ...(options.askWorkspace ? { askWorkspace: options.askWorkspace } : {}),
           // Clients name the swarm from this, not from a stage's prompt.
@@ -1325,6 +1407,8 @@ export class BrokerWorkOrchestrator {
         state: (flight ? normalizeWorkTopologyPhase(flight.state) : "queued") as WorkPlanWorkerState,
         startedAt: flight?.startedAt ?? this.now(),
         summary: flight?.summary ?? null,
+        output: flight?.output ?? null,
+        completedAt: flight?.completedAt ?? null,
         error: flight?.error ?? null,
       };
     } catch (error) {
@@ -1368,6 +1452,7 @@ export class BrokerWorkOrchestrator {
         title,
         brief,
         requesterId,
+        runContract: initialParams.runContract,
         state: "working",
         createdAt: initial.createdAt,
         updatedAt: this.now(),
@@ -1612,19 +1697,15 @@ export class BrokerWorkOrchestrator {
           };
         }
 
-        const allInitialFailed = mode === "panel" || mode === "bakeoff"
-          ? mergedWorkers.every((w) => w.state === "failed")
-          : mode === "relay"
-            ? mergedWorkers[0]?.state === "failed"
-            : mergedWorkers.every((w) => w.state === "failed");
+        const relayStartFailed = mode === "relay" && mergedWorkers[0]?.state === "failed";
 
         const nextParams: PersistedWorkPlanParams = {
           ...current.params,
           workers: mergedWorkers,
-          failed: allInitialFailed || current.params.failed,
+          failed: relayStartFailed || current.params.failed,
         };
         let saved = this.deps.runs.updateRunParams(runId, nextParams as unknown as Record<string, unknown>);
-        if (allInitialFailed && saved.state === "active") {
+        if (relayStartFailed && saved.state === "active") {
           saved = this.deps.runs.setRunState(runId, "completed");
           saved = await this.persistTerminalRootWorkItem(
             saved,
@@ -1686,10 +1767,36 @@ export class BrokerWorkOrchestrator {
       throw makeHttpError(400, error instanceof Error ? error.message : String(error), "invalid_work_mode");
     }
 
+    if (spec.minCompleted !== undefined || spec.optionalIndices !== undefined) {
+      if (mode === "relay" || mode === "sweep") {
+        throw makeHttpError(400, "Coverage options require pool, panel or bakeoff.", "invalid_coverage");
+      }
+      if (spec.optionalIndices !== undefined && (!Array.isArray(spec.optionalIndices)
+        || spec.optionalIndices.some((i) => !Number.isSafeInteger(i) || i < 0)
+        || new Set(spec.optionalIndices).size !== spec.optionalIndices.length)) {
+        throw makeHttpError(400, "optionalIndices must be unique zero-based member indices.", "invalid_coverage");
+      }
+      if (spec.minCompleted !== undefined && (!Number.isSafeInteger(spec.minCompleted) || spec.minCompleted < 1)) {
+        throw makeHttpError(400, "minCompleted must be a positive integer.", "invalid_coverage");
+      }
+    }
+
     const projectPath = spec.projectPath?.trim() || this.deps.defaultProjectPath?.() || process.cwd();
     const title = deriveWorkPlanTitle(brief, spec.title);
     const requesterId = spec.requesterId?.trim() || this.deps.operatorActorId;
     const requestId = spec.requestId?.trim() || null;
+    let runContract: RunContract | undefined;
+    if (spec.runContract !== undefined) {
+      try {
+        runContract = bindRunContract(parseRunContractInput(spec.runContract, { requesterId, ask: false }), requesterId);
+        checkTrackerInputs(runContract);
+      } catch (error) {
+        throw makeHttpError(400, error instanceof Error ? error.message : String(error), "invalid_run_contract");
+      }
+      if (mode === "sweep") throw makeHttpError(400, "Design sweeps do not support runContract.", "invalid_run_contract");
+      if (!spec.dryRun && !this.deps.upsertWorkItem) throw makeHttpError(503, "Contracted plans require a durable root.");
+      spec = { ...spec, runContract };
+    }
     const fingerprint = fingerprintSpec(spec, mode, projectPath, requesterId);
 
     if (requestId && !spec.dryRun) {
@@ -1759,6 +1866,9 @@ export class BrokerWorkOrchestrator {
       }
     }
 
+    if (runContract && runContract.budgets.deadlineAt <= this.now()) {
+      throw makeHttpError(400, "runContract budgets.deadlineAt must be in the future", "invalid_run_contract");
+    }
     const execute = async (): Promise<WorkStartResponse> => {
       if (mode === "sweep") {
         return this.startSweep(spec, { brief, title, projectPath, requesterId, requestId, fingerprint });
@@ -1873,6 +1983,12 @@ export class BrokerWorkOrchestrator {
         }
       }
 
+      const coverage = coverageOf(mode, workers, { minCompleted: spec.minCompleted, optionalIndices: spec.optionalIndices });
+      if (coverage && (coverage.optionalIndices.some((i) => i >= workers.length)
+        || coverage.total < 1 || coverage.minCompleted > coverage.total)) {
+        throw makeHttpError(400, "Check optionalIndices and leave at least minCompleted non-optional members.", "invalid_coverage");
+      }
+
       const runId = spec.runId?.trim() || `run-${randomUUID().slice(0, 8)}`;
       const workId = `work-${runId}`;
 
@@ -1897,6 +2013,7 @@ export class BrokerWorkOrchestrator {
           state: "planned",
           followUrl: this.followUrl(workId),
           topology,
+          coverage,
           workers: previewWorkers,
           synthesizer,
           ...(mode === "pool" ? { concurrency } : {}),
@@ -1905,6 +2022,9 @@ export class BrokerWorkOrchestrator {
         };
       }
 
+      if (runContract && this.deps.getWorkItem?.(workId)) {
+        throw makeHttpError(409, "Work plan root already exists; choose another runId.", "work_id_conflict");
+      }
       const lifecycleId = `${WORK_PLAN_LIFECYCLE_PREFIX}${mode}`;
       const initialParams: PersistedWorkPlanParams = {
         version: 1,
@@ -1915,12 +2035,16 @@ export class BrokerWorkOrchestrator {
         projectPath,
         baseSha: spec.baseSha?.trim() || null,
         requesterId,
+        ...(spec.lead?.trim() ? { lead: spec.lead.trim() } : {}),
         requestId,
         requestFingerprint: fingerprint,
+        ...(runContract ? { runContract } : {}),
         workers,
         synthesizer,
         ...(mode === "pool" ? { concurrency } : {}),
         ...(mode === "bakeoff" ? { useWorktrees } : {}),
+        optionalIndices: spec.optionalIndices,
+        minCompleted: spec.minCompleted,
         synthesisDispatched: false,
         failed: false,
         cancelReason: null,
@@ -2050,16 +2174,18 @@ export class BrokerWorkOrchestrator {
     };
   }
 
-  list(filter: { state?: WorkRunState; mode?: WorkPlanMode } = {}): WorkRunSummary[] {
-    const runs = this.deps.runs.listRuns(filter.state ? { state: filter.state } : {});
+  list(filter: { state?: WorkRunState | "partial" | "failed"; mode?: WorkPlanMode } = {}): WorkRunSummary[] {
+    // A partial hold uses paused storage; legacy partials used completed.
+    const state = filter.state === "partial" ? undefined : filter.state === "failed" ? "completed" : filter.state;
+    const runs = this.deps.runs.listRuns(state ? { state } : {});
     const out: WorkRunSummary[] = [];
     for (const run of runs) {
       if (!isPersistedWorkPlanParams(run.params)) continue;
       if (filter.mode && run.params.mode !== filter.mode) continue;
-      out.push(this.toSummary(run, run.params));
+      if (!filter.state || runStateOf(run, run.params) === filter.state) out.push(this.toSummary(run, run.params));
     }
-    if (this.deps.workSweeps && (!filter.mode || filter.mode === "sweep")) {
-      const sweeps = this.deps.workSweeps.list(filter.state ? { state: filter.state } : {});
+    if (this.deps.workSweeps && state === filter.state && (!filter.mode || filter.mode === "sweep")) {
+      const sweeps = this.deps.workSweeps.list(state ? { state } : {});
       for (const item of sweeps) {
         out.push(this.toSweepSummary(item.run, item.params));
       }
@@ -2402,7 +2528,36 @@ export class BrokerWorkOrchestrator {
       }
       if (fresh.state === "active") return false;
       this.assertChangeable(fresh, "be resumed");
-      this.deps.runs.updateRunParams(runId, { ...fresh.params, pausedReason: null } as unknown as Record<string, unknown>);
+      const params = fresh.params;
+      if (params.coverageHeld) {
+        const root = this.deps.getWorkItem?.(fresh.rootWorkId);
+        if (root?.kind === "work_item" && root.acceptanceState === "accepted") {
+          throw makeHttpError(409, "The parent work has already been accepted.", "work_run_terminal");
+        }
+        const coverage = coverageOf(params.mode, params.workers, params)!;
+        if (coverage.met && params.synthesizer && ["failed", "cancelled"].includes(params.synthesizer.state)) {
+          throw makeHttpError(409, "Hand off the failed write-up before resuming.", "work_synthesis_unmet");
+        }
+        if (!coverage.met && !params.workers.some((w) => w.state === "planned")) {
+          throw makeHttpError(409, "Reassign or waive missing members before resuming.", "work_coverage_unmet");
+        }
+        await this.upsertRootWorkItem({
+          workId: fresh.rootWorkId, runId, mode: params.mode, title: params.title, brief: params.brief,
+          requesterId: params.requesterId, runContract: params.runContract, state: "working", createdAt: fresh.createdAt, updatedAt: this.now(),
+        });
+      }
+      // A pre-coverage runtime may already have synthesized the incomplete set.
+      // Keep its output for inspection, but never reuse it for the repaired set.
+      const stale = params.coverageHeld && params.synthesisDispatched && params.synthesizer && isTerminalWorkerState(params.synthesizer.state)
+        ? params.synthesizer : null;
+      this.deps.runs.updateRunParams(runId, {
+        ...(stale ? {
+          synthesizer: { ...stale, ...nextAttempt(stale, this.now()) },
+          synthesisDispatched: false,
+          retiredFlightIds: [...(params.retiredFlightIds ?? []), ...(stale.flightId ? [stale.flightId] : [])],
+        } : {}),
+        pausedReason: null, coverageHeld: false, rootTerminalSynced: null,
+      });
       this.deps.runs.resumeRun(runId);
       return true;
     });
@@ -2463,6 +2618,9 @@ export class BrokerWorkOrchestrator {
       }
       this.assertChangeable(fresh, "take new members");
       const params = fresh.params;
+      if (params.coverageHeld) {
+        throw makeHttpError(409, "Reassign or waive missing members before adding new ones.", "work_coverage_unmet");
+      }
       const again = this.replayedMemberCommand(params, requestId, "add", fingerprint);
       if (again !== null) return again;
       if (params.synthesizer && params.synthesisDispatched && !this.needsWorkerDispatch(params.synthesizer)) {
@@ -2521,7 +2679,7 @@ export class BrokerWorkOrchestrator {
     }
     const reason = input.reason?.trim() || "Removed by operator.";
     const requestId = input.requestId?.trim() || null;
-    const fingerprint = JSON.stringify({ index });
+    const fingerprint = JSON.stringify({ index, reason });
     if (this.replayedMemberCommand(initialParams, requestId, "remove", fingerprint) !== null) {
       const summary = await this.reconcileRun(runId);
       return { run: summary!, index, cancelledFlightIds: [], replayed: true };
@@ -2534,12 +2692,25 @@ export class BrokerWorkOrchestrator {
       }
       this.assertChangeable(fresh, "drop members");
       const params = fresh.params;
+      if (this.replayedMemberCommand(params, requestId, "remove", fingerprint) !== null) return [];
+      if (!params.coverageHeld && params.synthesisDispatched) {
+        throw makeHttpError(409, "Synthesis already started; its inputs cannot be waived.", "work_synthesis_started");
+      }
       const worker = params.workers[index];
       if (!worker || !Number.isSafeInteger(index)) {
         throw makeHttpError(404, `No member ${index} in this run.`, "work_member_not_found");
       }
-      if (isTerminalWorkerState(worker.state)) {
+      const coverage = coverageOf(params.mode, params.workers, params)!;
+      const optional = coverage.optionalIndices.includes(index);
+      if (worker.state === "completed" || coverage.waivers.some((w) => w.index === index)
+        || (optional && isTerminalWorkerState(worker.state))) {
         throw makeHttpError(409, `This member is already ${worker.state}.`, "work_member_terminal");
+      }
+      if (isTerminalWorkerState(worker.state) && !input.reason?.trim()) {
+        throw makeHttpError(400, "Provide a reason to waive a missing member.", "work_waiver_reason_required");
+      }
+      if (!optional && coverage.total <= (params.minCompleted ?? 1)) {
+        throw makeHttpError(409, "Removal would leave too few required members.", "work_minimum_required");
       }
       const stop = await this.stopMemberFlight(worker, reason);
       if (!stop.stopped) {
@@ -2548,16 +2719,29 @@ export class BrokerWorkOrchestrator {
       const latest = this.deps.runs.getRun(runId);
       const latestParams = latest && isPersistedWorkPlanParams(latest.params) ? latest.params : params;
       const workers = [...latestParams.workers];
-      workers[index] = { ...workers[index]!, state: "cancelled", error: reason, completedAt: this.now() };
+      if (!isTerminalWorkerState(worker.state)) {
+        workers[index] = { ...workers[index]!, state: "cancelled", error: reason, completedAt: this.now() };
+      }
+      const waivers = [...coverage.waivers, {
+        index, reason, actorId: input.actorId?.trim() || this.deps.operatorActorId, at: this.now(),
+      }];
       const retired = worker.flightId
         ? Array.from(new Set([...(latestParams.retiredFlightIds ?? []), worker.flightId]))
         : latestParams.retiredFlightIds;
-      this.deps.runs.updateRunParams(runId, {
+      const updated = this.deps.runs.updateRunParams(runId, {
         ...latestParams,
         workers,
         retiredFlightIds: retired,
+        waivers,
         memberCommands: this.rememberMemberCommand(latestParams, requestId, "remove", fingerprint, index),
       } as unknown as Record<string, unknown>);
+      if (params.coverageHeld && isPersistedWorkPlanParams(updated.params)) {
+        const coverageNow = coverageOf(params.mode, workers, updated.params)!;
+        const summary = coverageNow.met
+          ? `Coverage met (${coverageNow.completed}/${coverageNow.total}). Resume to finish.`
+          : this.deriveTerminalSummary(updated.params, "waiting");
+        await this.persistTerminalRootWorkItem(updated, updated.params, "waiting", summary, this.now());
+      }
       return stop.flightId ? [stop.flightId] : [];
     });
 
@@ -2608,6 +2792,16 @@ export class BrokerWorkOrchestrator {
       }
       this.assertChangeable(fresh, "hand off members");
       const params = fresh.params;
+      if (this.replayedMemberCommand(params, requestId, "reassign", fingerprint) !== null) return [];
+      const slot = isSynth ? params.synthesizer : params.workers[index];
+      if (params.waivers?.some((w) => w.index === index)
+        || (params.coverageHeld && (!["failed", "cancelled"].includes(slot?.state ?? "")
+          || (isSynth ? !coverageOf(params.mode, params.workers, params)?.met : params.optionalIndices?.includes(index))))) {
+        throw makeHttpError(409, "Only missing, unwaived members can be repaired.", "work_member_not_missing");
+      }
+      if (!isSynth && !params.coverageHeld && params.synthesisDispatched && params.synthesizer && !this.needsWorkerDispatch(params.synthesizer)) {
+        throw makeHttpError(409, "Synthesis already started; its inputs cannot be reassigned.", "work_synthesis_started");
+      }
       const prior = isSynth ? params.synthesizer : params.workers[index];
       if (!prior) throw makeHttpError(404, `No member ${index} in this run.`, "work_member_not_found");
       if (prior.state === "completed") {
@@ -2642,25 +2836,8 @@ export class BrokerWorkOrchestrator {
         projectPath: prior.worktreePath ?? resolved.projectPath,
         worktreePath: prior.worktreePath ?? null,
         branchName: prior.branchName ?? null,
-        workId: null,
-        invocationId: null,
-        flightId: null,
-        state: "planned",
-        summary: null,
-        output: null,
-        error: null,
-        startedAt: null,
-        completedAt: null,
+        ...nextAttempt(prior, this.now()),
         addedAt: prior.addedAt ?? null,
-        attempt: (prior.attempt ?? 0) + 1,
-        reassignedFrom: {
-          label: prior.label,
-          agentTarget: prior.agentTarget ?? null,
-          flightId: prior.flightId ?? null,
-          workId: prior.workId ?? null,
-          state: isTerminalWorkerState(prior.state) ? prior.state : "cancelled",
-          at: this.now(),
-        },
         handoffNote: lines.join("\n"),
       };
 
@@ -2674,6 +2851,10 @@ export class BrokerWorkOrchestrator {
         ...latestParams,
         workers,
         synthesizer: isSynth ? next : latestParams.synthesizer,
+        ...(isSynth ? { synthesisDispatched: false } : {}),
+        ...(prior.flightId && prior.workId ? { retiredWorkByFlight: {
+          ...latestParams.retiredWorkByFlight, [prior.flightId]: prior.workId,
+        } } : {}),
         retiredFlightIds: retired,
         memberCommands: this.rememberMemberCommand(latestParams, requestId, "reassign", fingerprint, index),
       } as unknown as Record<string, unknown>);
@@ -2684,9 +2865,14 @@ export class BrokerWorkOrchestrator {
     return { run: summary!, index, cancelledFlightIds, replayed: false };
   }
 
-  private deriveTerminalSummary(params: PersistedWorkPlanParams, state: "done" | "cancelled"): string {
+  private deriveTerminalSummary(params: PersistedWorkPlanParams, state: RootSettlement): string {
     if (state === "cancelled" && params.cancelReason) return params.cancelReason;
     if (params.mode === "panel" || params.mode === "bakeoff" || params.mode === "pool") {
+      const coverage = coverageOf(params.mode, params.workers, params)!;
+      if (!coverage.met) {
+        const gaps = coverage.gaps.map((i) => params.workers[i]!.item ?? params.workers[i]!.label);
+        return `${teamOutcome(params)}: ${coverage.completed}/${coverage.total} completed (minimum ${coverage.minCompleted}). Gaps: ${gaps.join(", ")}`;
+      }
       if (params.synthesizer && isTerminalWorkerState(params.synthesizer.state)) {
         return params.synthesizer.output ?? params.synthesizer.summary ?? params.synthesizer.error ?? params.brief;
       }
@@ -2705,7 +2891,7 @@ export class BrokerWorkOrchestrator {
   private async persistTerminalRootWorkItem(
     run: WorkRunRecord,
     params: PersistedWorkPlanParams,
-    state: "done" | "cancelled",
+    state: RootSettlement,
     summary: string,
     updatedAt: number,
   ): Promise<WorkRunRecord> {
@@ -2716,6 +2902,8 @@ export class BrokerWorkOrchestrator {
       title: params.title,
       brief: params.brief,
       requesterId: params.requesterId,
+      runContract: params.runContract,
+      waitingLabel: params.pausedReason ?? undefined,
       state,
       summary,
       createdAt: run.createdAt,
@@ -2736,13 +2924,15 @@ export class BrokerWorkOrchestrator {
     params: PersistedWorkPlanParams,
   ): Promise<WorkRunRecord> {
     if (!this.deps.upsertWorkItem) return run;
-    if (run.state !== "completed" && run.state !== "cancelled") return run;
-    const expectedState: "done" | "cancelled" =
-      run.state === "completed" && !params.failed ? "done" : "cancelled";
-    const needsSync = this.deps.getWorkItem
-      ? this.deps.getWorkItem(run.rootWorkId)?.state !== expectedState
-      : params.rootTerminalSynced !== expectedState;
-    if (!needsSync) return run;
+    const held = run.state === "paused" && params.coverageHeld;
+    if (!held && run.state !== "completed" && run.state !== "cancelled") return run;
+    // Only finish an interrupted write. A later human decision or a historical
+    // settlement is not permission to rewrite the parent on GET or replay.
+    if (params.rootTerminalSynced || (run.state === "completed" && runStateOf(run, params) === "partial")) return run;
+    const root = this.deps.getWorkItem?.(run.rootWorkId);
+    if (root && (root.kind !== "work_item" || root.state !== "working" || root.acceptanceState !== (params.runContract ? "pending" : "none"))) return run;
+    const expectedState: RootSettlement = held ? "waiting"
+      : runStateOf(run, params) === "completed" ? "done" : "cancelled";
     const summary = this.deriveTerminalSummary(params, expectedState);
     return this.persistTerminalRootWorkItem(run, params, expectedState, summary, this.now());
   }
@@ -2767,7 +2957,7 @@ export class BrokerWorkOrchestrator {
       if (!live) return worker;
       const phase = normalizeWorkTopologyPhase(live.state) as WorkPlanWorkerState;
       if (!isTerminalWorkerState(phase)) return worker;
-      const replyText = (await this.deps.readFlightReply?.(live)) ?? live.summary ?? live.output ?? null;
+      const replyText = (await this.deps.readFlightReply?.(live)) ?? live.output ?? live.summary ?? null;
       changed = true;
       return {
         ...worker,
@@ -2811,26 +3001,9 @@ export class BrokerWorkOrchestrator {
       }
 
       if (params.mode === "panel" || params.mode === "bakeoff" || params.mode === "pool") {
-        if (params.synthesizer && isTerminalWorkerState(params.synthesizer.state)) {
-          const failed = params.synthesizer.state !== "completed";
-          const nextParams: PersistedWorkPlanParams = { ...params, failed };
-          current = this.deps.runs.updateRunParams(runId, nextParams as unknown as Record<string, unknown>);
-          current = this.deps.runs.setRunState(runId, params.synthesizer.state === "cancelled" ? "cancelled" : "completed");
-          current = await this.persistTerminalRootWorkItem(
-            current,
-            nextParams,
-            params.synthesizer.state === "completed" ? "done" : "cancelled",
-            params.synthesizer.output ?? params.synthesizer.summary ?? params.synthesizer.error ?? params.brief,
-            params.synthesizer.completedAt ?? this.now(),
-          );
-          return { dryRun: false, ...this.toSummary(current, current.params as unknown as PersistedWorkPlanParams) };
-        }
         if (params.workers.every((w) => isTerminalWorkerState(w.state))) {
-          const anyCompleted = params.workers.some((w) => w.state === "completed");
-          if (!anyCompleted || this.hasPendingPanelSynthesis(params)) {
-            const updated = await this.advanceCompletedPanel(current, params);
-            return { dryRun: false, ...this.toSummary(updated, updated.params as unknown as PersistedWorkPlanParams) };
-          }
+          const updated = await this.advanceCompletedPanel(current, params);
+          return { dryRun: false, ...this.toSummary(updated, updated.params as unknown as PersistedWorkPlanParams) };
         } else if (params.mode === "pool" && this.findPendingPoolDispatchIndices(runId, params).length > 0) {
           const updated = await this.dispatchPendingPoolSlots(current, params);
           return { dryRun: false, ...this.toSummary(updated, updated.params as unknown as PersistedWorkPlanParams) };
@@ -3048,12 +3221,39 @@ export class BrokerWorkOrchestrator {
     return currentRun;
   }
 
+  private async settleTeam(
+    run: WorkRunRecord,
+    params: PersistedWorkPlanParams,
+    completedAt: number,
+  ): Promise<WorkRunRecord> {
+    const outcome = teamOutcome(params);
+    // A failed contracted assignment, even a one-item pool or its write-up,
+    // remains repairable. Explicit run cancellation uses the cancellation path.
+    const coverageHeld = outcome === "partial" || (!!params.runContract && outcome !== "completed");
+    const writeUpFailed = coverageHeld && coverageOf(params.mode, params.workers, params)?.met;
+    const state = coverageHeld ? "waiting" : outcome === "completed" ? "done" : "cancelled";
+    const finalParams = {
+      ...params, failed: outcome === "failed", coverageHeld,
+      pausedReason: writeUpFailed ? "Hand off the failed write-up, then resume."
+        : coverageHeld ? "Reassign or waive missing members, then resume." : null,
+      rootTerminalSynced: null,
+    };
+    this.deps.runs.updateRunParams(run.id, { ...finalParams });
+    const saved = this.deps.runs.setRunState(run.id, coverageHeld ? "paused" : outcome === "cancelled" ? "cancelled" : "completed");
+    return this.persistTerminalRootWorkItem(
+      saved, finalParams, state, this.deriveTerminalSummary(finalParams, state), completedAt,
+    );
+  }
+
   private async advanceCompletedPanel(
     run: WorkRunRecord,
     params: PersistedWorkPlanParams,
     completedAt = this.now(),
   ): Promise<WorkRunRecord> {
     const runId = run.id;
+    if (params.synthesizer && isTerminalWorkerState(params.synthesizer.state)) {
+      return this.settleTeam(run, params, params.synthesizer.completedAt ?? completedAt);
+    }
     const synthNeedsDispatch = Boolean(
       params.synthesizer
       && (!params.synthesisDispatched || this.needsWorkerDispatch(params.synthesizer)),
@@ -3064,9 +3264,9 @@ export class BrokerWorkOrchestrator {
     }
 
     const nextWorkers = params.workers;
-    const anyCompleted = nextWorkers.some((w) => w.state === "completed");
+    const coverage = coverageOf(params.mode, nextWorkers, params)!;
 
-    if (params.synthesizer && synthNeedsDispatch && anyCompleted) {
+    if (params.synthesizer && synthNeedsDispatch && coverage.met) {
       if (this.isCancelRequested(runId)) {
         return this.deps.runs.updateRunParams(runId, { ...params, workers: nextWorkers });
       }
@@ -3113,43 +3313,21 @@ export class BrokerWorkOrchestrator {
         });
       }
 
-      const synthFailed = dispatchedSynth.state === "failed";
-      let saved = this.deps.runs.updateRunParams(runId, {
-        ...params,
-        workers: nextWorkers,
-        synthesizer: dispatchedSynth,
-        synthesisDispatched: true,
-        failed: synthFailed,
-      });
-      if (synthFailed) {
-        saved = this.deps.runs.setRunState(runId, "completed");
-        saved = await this.persistTerminalRootWorkItem(
-          saved,
-          saved.params as unknown as PersistedWorkPlanParams,
-          "cancelled",
-          dispatchedSynth.error ?? "Synthesizer failed to dispatch.",
-          this.now(),
-        );
+      const dispatched = { ...params, synthesizer: dispatchedSynth, synthesisDispatched: true };
+      if (isTerminalWorkerState(dispatchedSynth.state)) {
+        return this.settleTeam(run, dispatched, dispatchedSynth.completedAt ?? this.now());
       }
-      return saved;
+      return this.deps.runs.updateRunParams(runId, dispatched);
     }
 
-    const allCancelled = nextWorkers.every((w) => w.state === "cancelled");
-    const failed = !anyCompleted && !allCancelled;
-    const finalParams: PersistedWorkPlanParams = { ...params, workers: nextWorkers, failed };
-    let saved = this.deps.runs.updateRunParams(runId, finalParams as unknown as Record<string, unknown>);
-    saved = this.deps.runs.setRunState(runId, allCancelled ? "cancelled" : "completed");
-    const summaryLine = nextWorkers
-      .map((w) => `${w.label}: ${w.summary ?? w.state}`)
-      .join(" | ");
-    saved = await this.persistTerminalRootWorkItem(
-      saved,
-      finalParams,
-      anyCompleted ? "done" : "cancelled",
-      summaryLine,
-      completedAt,
-    );
-    return saved;
+    if (!params.runContract && params.synthesizer && !nextWorkers.some((w) => w.state === "completed")) {
+      const synthesizer = {
+        ...params.synthesizer, state: "cancelled" as const, completedAt,
+        error: "Skipped synthesis: no member completed.",
+      };
+      return this.settleTeam(run, { ...params, synthesizer }, completedAt);
+    }
+    return this.settleTeam(run, params, completedAt);
   }
 
   /**
@@ -3180,7 +3358,12 @@ export class BrokerWorkOrchestrator {
         ? invocation.metadata.workPlanWorkerIndex
         : -1;
 
-      const replyText = (await this.deps.readFlightReply?.(flight, invocation)) ?? flight.summary ?? null;
+      const slot = stageRole === "synthesizer" ? initialRun.params.synthesizer : initialRun.params.workers[workerIndex];
+      if (stageRole === "synthesizer" && !initialRun.params.synthesisDispatched) return;
+      if (slot && (slot.attempt ?? 0) > 0 && slot.flightId !== flight.id
+        && (slot.flightId || invocation?.metadata?.workPlanAttempt !== slot.attempt)) return;
+
+      const replyText = (await this.deps.readFlightReply?.(flight, invocation)) ?? flight.output ?? flight.summary ?? null;
       const phase = normalizeWorkTopologyPhase(flight.state) as WorkPlanWorkerState;
       const completedAt = flight.completedAt ?? this.now();
 
@@ -3198,6 +3381,7 @@ export class BrokerWorkOrchestrator {
         ...worker,
         flightId: worker.flightId ?? flight.id,
         invocationId: worker.invocationId ?? flight.invocationId,
+        workId: worker.workId ?? (invocation && invocationWorkId(invocation)) ?? null,
         state: phase,
         summary: flight.summary ?? worker.summary ?? null,
         output: replyText ?? worker.output ?? null,
@@ -3213,21 +3397,7 @@ export class BrokerWorkOrchestrator {
             this.deps.runs.updateRunParams(runId, { ...params, synthesizer: nextSynth } as unknown as Record<string, unknown>);
             return;
           }
-          const failed = nextSynth.state !== "completed";
-          const nextParams: PersistedWorkPlanParams = {
-            ...params,
-            synthesizer: nextSynth,
-            failed,
-          };
-          this.deps.runs.updateRunParams(runId, nextParams as unknown as Record<string, unknown>);
-          const saved = this.deps.runs.setRunState(runId, nextSynth.state === "cancelled" ? "cancelled" : "completed");
-          await this.persistTerminalRootWorkItem(
-            saved,
-            nextParams,
-            nextSynth.state === "completed" ? "done" : "cancelled",
-            nextSynth.output ?? nextSynth.summary ?? nextSynth.error ?? params.brief,
-            completedAt,
-          );
+          await this.settleTeam(run, { ...params, synthesizer: nextSynth }, completedAt);
           return;
         }
 
@@ -3240,7 +3410,7 @@ export class BrokerWorkOrchestrator {
         // otherwise treat the replay as a strict no-op.
         if (isTerminalWorkerState(params.workers[idx]!.state)) {
           if (held) return;
-          if (this.hasPendingPanelSynthesis(params)) {
+          if (params.workers.every((w) => isTerminalWorkerState(w.state))) {
             await this.advanceCompletedPanel(run, params, completedAt);
           } else if (params.mode === "pool" && this.findPendingPoolDispatchIndices(runId, params).length > 0) {
             await this.dispatchPendingPoolSlots(run, params);

@@ -312,6 +312,9 @@ export const brokerDeliverRequestSchema: z.ZodType<ScoutDeliverRequest> = z.obje
   payload => (payload.intent === "session_input") === (payload.sessionDelivery === "in_place_or_resume"),
   "session input requires its versioned wire intent and delivery option",
 ).refine(
+  payload => !(payload.workItem && typeof payload.workItem === "object" && "runContract" in payload.workItem),
+  "Use top-level runContract, not workItem.runContract",
+).refine(
   payload => payload.intent === "task_ask" || ((payload.intent === "explicit_consult") === Boolean(payload.completion || payload.relation)),
   "completion contracts require explicit_consult wire intent",
 ).refine(payload => (payload.intent === "task_ask") === Boolean(payload.task), "task asks require task_ask wire intent").transform(payload => ({ ...payload, intent: payload.intent === "session_input" || payload.intent === "explicit_consult" || payload.intent === "task_ask" ? "consult" as const : payload.intent }));

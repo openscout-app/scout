@@ -2,6 +2,8 @@ import { conventionsHint } from "@openscout/board-app/conventions";
 import { LOCAL_MCP_TOOL_GROUPS } from "./local-tool-profile.ts";
 import { MCP_FEEDBACK_GUIDE } from "../lib/shared/issue-feedback.ts";
 
+const EXTENSION_HINT = "- Reusable tool or view in Scout? With local CLI access on the target host, check `scout extensions --json`, then `scout help <verb> --json`. Preview before proposing installation. Guide: https://openscout.app/docs/mcp-extensions";
+
 /**
  * Server instructions: the one Scout text every connected session reads on
  * its first turn, in every harness. Each line names what to reach for and
@@ -10,6 +12,7 @@ import { MCP_FEEDBACK_GUIDE } from "../lib/shared/issue-feedback.ts";
 export const SCOUT_MCP_INSTRUCTIONS = [
   "Scout carries work between agents on this machine and on the operator's other mesh machines.",
   "- Ask another agent: `ask` (owned work, returns a receipt). Target a launch profile (`to: \"fable\"`, `\"opus\"`, `\"kimi\"`, `\"grok\"`, or `profile`), fresh repo work (`projectPath` + `harness`), or an existing agent/session. Pass `promptFile` for long briefs instead of escaping huge inline JSON; use fyi=true for news only.",
+  "- Scout Swarms: for one agent, use `ask`; for coordinated multi-agent work, use `work_start` (`scout work --swarm`) with `panel`, `relay`, `bakeoff`, `pool`, or `sweep` (preview with `dryRun: true` / `--dry-run`); read `scout-swarm/SKILL.md`.",
   "- Only look up recipients (`agent_search`, `host_list`) when the target is ambiguous or you are continuing prior work; if you already know the target or launch profile, call `ask` directly.",
   "- Work on another machine: `ask` with `on` (e.g. build-host), `projectPath` (folder on that machine), and `runtime` or `harness`. Do not ssh in to launch agents.",
   "- Where's my stuff (\"where did we discuss X?\", \"what happened in that session?\", \"catch me up on Y\"): search first. Scout indexes native Claude, Codex, Kimi and Antigravity sessions in place on each mesh host (nothing is imported or copied). Find: `scout search query \"<topic>\"` (`--on <host>` for another machine; warm once with `scout search index --days 3`). Peek: `session_radar` then `session_peek`. Resume: `ask` with `targetSessionId`. Never grep raw `~/.claude` or `~/.codex` logs.",
@@ -18,8 +21,9 @@ export const SCOUT_MCP_INSTRUCTIONS = [
   "- Native macOS apps on the off-screen Agent Screen: `scua_drive_begin` (`targets: [\"agent-screen\", \"<bundleId>\"]`, `tiers: [\"read\", \"act\"]`) then `scua_layer_open` / `scua_layer_snapshot` / `scua_act` / `scua_drive_release`. Scout Computer starts automatically on demand; errors return `retryable` and `next`.",
   "- Window layout: `scua_wm_*` (`scua_wm_windows`, `scua_wm_place`, `scua_wm_stage`, `scua_wm_distribute`, `scua_wm_undo`) needs no lease.",
   "- Visual progress, before/after captures, or diagrams: publish with `show`.",
+  EXTENSION_HINT,
   MCP_FEEDBACK_GUIDE,
-  "- Deeper guides (when your host hides SKILL.md descriptions): read `scout/SKILL.md` (routing, profiles, replies, waits), `scout-computer/SKILL.md` (real browser & macOS apps), `scout-deck/SKILL.md` (slides), `scout-skills/SKILL.md` (skill catalog).",
+  "- Deeper guides (when your host hides SKILL.md descriptions): read `scout/SKILL.md` (routing, profiles, replies, waits), `scout-swarm/SKILL.md` (multi-agent swarms & boards), `scout-computer/SKILL.md` (real browser & macOS apps), `scout-deck/SKILL.md` (slides), `scout-skills/SKILL.md` (skill catalog).",
   "- When Scout cannot do what you need, say which call failed and how, instead of working around it silently.",
 ].join("\n");
 
@@ -67,6 +71,7 @@ export function buildScoutMcpInstructions(
   options: { env: NodeJS.ProcessEnv; shared?: boolean },
 ): string {
   const hasAsk = toolFilter("ask");
+  const hasWorkStart = toolFilter("work_start");
   const hasFeedback = toolFilter("feedback_send");
   const hasReply = toolFilter("reply");
   const waitTools = ["wait", "flight_get"].filter(toolFilter);
@@ -100,7 +105,7 @@ export function buildScoutMcpInstructions(
   const hasQuery = toolFilter("query");
   const hasBoard = toolFilter("board_read");
   const hasBoardInline = !options.shared && toolFilter("show_board_inline");
-  const hasCoord = hasAsk || hasReply || waitTools.length > 0 || lookupTools.length > 0 || hasShow;
+  const hasCoord = hasAsk || hasWorkStart || hasReply || waitTools.length > 0 || lookupTools.length > 0 || hasShow;
 
   if (!hasFeedback && !hasCoord && !hasComputer && !hasQuery && !hasBoard && !hasBoardInline) {
     return "";
@@ -121,6 +126,7 @@ export function buildScoutMcpInstructions(
   }
 
   if (hasAsk) {
+    lines.push(EXTENSION_HINT);
     lines.push(
       "- Ask another agent: `ask` (owned work, returns a receipt). Target a launch profile (`to: \"fable\"`, `\"opus\"`, `\"kimi\"`, `\"grok\"`, or `profile`), fresh repo work (`projectPath` + `harness`), or an existing agent/session. Pass `promptFile` for long briefs instead of escaping huge inline JSON; use fyi=true for news only.",
     );
@@ -131,6 +137,13 @@ export function buildScoutMcpInstructions(
     }
     lines.push(
       "- Work on another machine: `ask` with `on` (e.g. build-host), `projectPath` (folder on that machine), and `runtime` or `harness`. Do not ssh in to launch agents.",
+    );
+  }
+  if (hasWorkStart) {
+    lines.push(
+      hasAsk
+        ? "- Scout Swarms: for one agent, use `ask`; for coordinated multi-agent work, use `work_start` (`scout work --swarm`) with `panel`, `relay`, `bakeoff`, `pool`, or `sweep` (preview with `dryRun: true` / `--dry-run`); read `scout-swarm/SKILL.md`."
+        : "- Scout Swarms: for coordinated multi-agent work, use `work_start` (`scout work --swarm`) with `panel`, `relay`, `bakeoff`, `pool`, or `sweep` (preview with `dryRun: true` / `--dry-run`); read `scout-swarm/SKILL.md`.",
     );
   }
   if (radarTools.length > 0 || hasHistory) {
@@ -198,6 +211,7 @@ export function buildScoutMcpInstructions(
   if (hasCoord) {
     const guides = [
       "`scout/SKILL.md` (routing, profiles, replies, waits)",
+      "`scout-swarm/SKILL.md` (multi-agent swarms & boards)",
       ...(hasComputer ? ["`scout-computer/SKILL.md` (real browser & macOS apps)"] : []),
       "`scout-deck/SKILL.md` (slides)",
       "`scout-skills/SKILL.md` (skill catalog)",

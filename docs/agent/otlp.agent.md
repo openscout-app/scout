@@ -1,11 +1,11 @@
 # OTLP inspection receiver — agent reference
 
-Verified: 2026-09-22 against `scout/otel-ingest` worktree implementation.
+Verified: 2026-12-26
 Human reference: `packages/runtime/src/otlp/README.md`.
 
 ## Role
 
-Local OTLP/HTTP inspection evidence. No canonical Scout domain writes, quota readings, automatic exporter configuration or public `scout otel` command. Enrolled hosts can explicitly opt into compact Session Hub forwarding; see the human reference for the exporter setup, consent and loss counters. Do not infer installed-release availability from this worktree.
+Local OTLP/HTTP inspection evidence. No canonical Scout domain writes, quota readings, automatic exporter configuration or public `scout otel` command. Enrolled hosts can explicitly opt into compact Session Hub forwarding; see the human reference for the exporter setup, consent and loss counters.
 
 ## Model and flow
 
@@ -29,7 +29,7 @@ Local OTLP/HTTP inspection evidence. No canonical Scout domain writes, quota rea
 | `serve` | Required `--database`; optional `--port`; SIGINT/SIGTERM drains. |
 | `status` | Default subcommand; GET health; JSON. |
 | `tail` | One-shot persisted read; `--limit 1..500`, default 100; JSONL. |
-| Broker | Exact `OPENSCOUT_OTLP_ENABLED=1`; `OPENSCOUT_OTLP_PORT` or 43160; DB under control home. Startup failure disables telemetry only. |
+| Broker | Default-on unless the daemon has `localAdminKey` set. Disable with `OPENSCOUT_OTLP_DISABLED=1` or `OPENSCOUT_OTLP_ENABLED=0`; `OPENSCOUT_OTLP_PORT` or 43160; DB under control home. Startup failure disables telemetry only. |
 | Bind | Fixed `127.0.0.1`; API port 0 allowed for tests, CLI requires 1..65535. Worktree ports 45300–45999. |
 | HTTP | POST `/v1/{traces,logs,metrics}`; GET `/health`, `/observations`, `/`, `/favicon.ico`. |
 
@@ -53,9 +53,10 @@ Local OTLP/HTTP inspection evidence. No canonical Scout domain writes, quota rea
 `packages/runtime/src/otlp/`: `config.ts` defaults; `receiver.ts` HTTP/queue;
 `codec.ts` schema validation; `sanitize.ts` allowlists; `store.ts` retention;
 `inspection-view.ts` grouping; `inspection-page.ts` escaped HTML;
-`standalone.ts` CLI; `broker-lifecycle.ts` opt-in; `schema.generated.ts` descriptor.
+`standalone.ts` CLI; `broker-lifecycle.ts` receiver startup;
+`hub-bridge.ts` opt-in forwarding; `query.ts` observation queries; `schema.generated.ts` descriptor.
 
-`bun test packages/runtime/src/otlp`: 45 tests / 251 assertions passed on verification date.
+`bun test packages/runtime/src/otlp`.
 Compiled smoke: `node --test scripts/verify-otlp-build.mjs` after non-cleaning
 protocol → agent-sessions → runtime TypeScript emit; exact recipe in human guide.
 Synthetic tests prove receiver behavior, not real-harness compatibility.

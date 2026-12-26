@@ -1,6 +1,7 @@
 import { resolveReservedScoutExtension } from "./command-unavailable.ts";
 import { INSTALL_HELP, SETUP_HELP, UP_HELP, renderAppCommandHelp } from "../../bin/lifecycle-preflight.mjs";
 import { findScoutCommandRegistration, SCOUT_COMMANDS, SCOUT_GLOBAL_FLAGS, SCOUT_COMMAND_GLOBAL_FLAGS, unknownScoutCommandMessage } from "./registry.ts";
+import { EXTENSION_GUIDE } from "./extensions/extension-guide.ts";
 import type { ScoutCommandGrammar } from "./registry-grammar.ts";
 import { findScoutExtension, listScoutExtensions, readScoutExtensionDocs } from "./extensions/extensions.ts";
 
@@ -71,6 +72,7 @@ export function scoutCommandHelp(path: string[], version: string, env: NodeJS.Pr
   const usage = `scout ${path.join(" ")}${Object.keys(tree.subcommands).length ? " <subcommand>" : ""} [options]`;
   const lifecycleMarkdown: Record<string, string> = { desktop: renderAppCommandHelp(), app: renderAppCommandHelp(), install: INSTALL_HELP, setup: SETUP_HELP, up: UP_HELP };
   const markdown = lifecycleMarkdown[name] ?? [`Usage: ${usage}`, "", registration!.summary,
+    ...(name === "extensions" && path.length === 1 ? ["", EXTENSION_GUIDE] : []),
     ...(flags.length ? ["", "Flags:", ...flags.map(flag => `  ${flag.name}${flag.takesValue ? " <value>" : ""}`)] : []),
     ...(Object.keys(tree.subcommands).length ? ["", "Subcommands:", ...Object.keys(tree.subcommands).map(child => `  ${child}`)] : []),
     "", `Detailed usage and examples: scout ${name} --help`,

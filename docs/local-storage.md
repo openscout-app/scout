@@ -136,14 +136,15 @@ retention window still governs retained event history.
 ## Agent stdout and stderr
 
 Codex app-server and Claude stream-json transports, plus the tmux pane pipe,
-use the same byte-bounded writer. Each stdout/stderr stream keeps an active
+follow the same byte limits. Each stdout/stderr stream keeps an active
 file of at most **10 MiB** and one `.1` file of at most **10 MiB**. Oversized
 single writes are split; old oversized files are bounded on their next write.
 Codex retains its ordered wire-log queue, input backpressure, flush-on-close
 and error retention; the queue writes through the bounded sink. Rotation is
 synchronous in the owning process so pending appends cannot race a rename.
-The tmux pipe is self-contained and works in packaged server bundles
-under Bun and Node ESM. Inactive historical logs are not swept retroactively.
+For tmux, native `scoutd pipe-log --max-bytes <N> <path>` reads pane output
+from stdin and rotates the log without keeping a Bun VM per pane (#1003).
+Inactive historical logs are not swept retroactively.
 
 ## Supervised service log rotation
 
@@ -235,9 +236,10 @@ apply exclusions immediately and inspect Spotlight and Time Machine status.
 ## Harness trace rotation and cold backends
 
 Scout spawns background Codex flights (`placement: "background"`) with
-`CODEX_HOME` pointed at `<supportDirectory>/runtime/codex-background-home`
-(`~/Library/Application Support/OpenScout/runtime/codex-background-home` by
-default on macOS) so automated flights stay separate from `~/.codex`.
+`CODEX_HOME` set to `~/.openscout/state/runtime/codex-background-home` by
+default. The old macOS path
+`~/Library/Application Support/OpenScout/runtime/codex-background-home`
+is a legacy fallback only.
 Foreground and pre-existing user threads continue to use `~/.codex`.
 
 `scout traces` (`packages/cli/src/cli/commands/traces.ts` and

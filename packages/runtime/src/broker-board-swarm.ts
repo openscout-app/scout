@@ -2,7 +2,7 @@
  * Native swarm DAG planning, epoch-fenced checkpoint publication, CAS lane
  * head guards, downstream unblocking, and iterative feedback-loop reopening.
  */
-import { checkpointRunState, enforceRunTransition } from "./work-run.js";
+import { checkpointRunState, enforceRunTransition, workRunStop } from "./work-run.js";
 import { createHash, randomUUID } from "node:crypto";
 
 import {
@@ -626,6 +626,9 @@ export function planWorkTaskCheckpoint(
 
   let verification: ScoutCheckpoint | null = null;
   if (request.verification !== undefined && request.verification !== null) {
+    if (record.runContract && record.metadata?.planIntegrationReady === false) {
+      throw new WorkSwarmError(409, "Finish the required assignments before submitting integration checks.");
+    }
     const validated = validateCheckpoint(request.verification);
     if (!validated.ok) {
       throw new WorkSwarmError(400, `Invalid verification checkpoint: ${validated.errors.join("; ")}`);
@@ -859,7 +862,7 @@ export function planWorkTaskCheckpoint(
     completedAt = undefined;
   }
 
-  const updatedRecord: WorkItemRecord = {
+  let updatedRecord: WorkItemRecord = {
     ...record,
     state: nextState,
     updatedAt: Math.max(context.now, record.updatedAt),
@@ -877,7 +880,12 @@ export function planWorkTaskCheckpoint(
   if (!waitingOn) delete updatedRecord.waitingOn;
   if (completedAt === undefined) delete updatedRecord.completedAt;
 
-  enforceRunTransition(record, updatedRecord, context.now);
+  updatedRecord = enforceRunTransition(record, updatedRecord, context.now);
+  if (updatedRecord.runContract && updatedRecord.state === "review") {
+    const green = workRunStop(updatedRecord, context.now).probes.every(probe => probe.state === "succeeded");
+    updatedRecord.nextMoveOwnerId = green
+      ? updatedRecord.runContract.acceptance.by : updatedRecord.runContract.writer.ownerId;
+  }
 
   const checkpointEvent: CollaborationEvent = {
     id: makeId("evt"),

@@ -1,8 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { EventEmitter } from "node:events";
-import { mkdtempSync } from "node:fs";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { testTempDir } from "./test-support/temp-directory.js";
 
 import { BrokerScoutbotService } from "./broker-scoutbot-service.js";
 
@@ -25,7 +24,7 @@ class FakeChild extends EventEmitter {
 
 function service(env: Record<string, string> = { OPENSCOUT_SCOUTBOT_PROCESS: "1" }) {
   const spawned: Array<{ command: string; args: readonly string[]; options: any; child: FakeChild }> = [];
-  const logPath = join(mkdtempSync(join(tmpdir(), "scoutbot-service-")), "scoutbot.log");
+  const logPath = join(testTempDir("scoutbot-service-"), "scoutbot.log");
   const scoutbot = new BrokerScoutbotService({
     brokerSocketPath: "/run/broker.sock",
     brokerUrl: "http://127.0.0.1:43110",
@@ -71,7 +70,7 @@ describe("BrokerScoutbotService", () => {
 
   test.each([{}, { OPENSCOUT_SCOUTBOT_PROCESS: "0" }])("requires explicit enablement (%j)", (env) => {
     // Give the unset case an isolated config location too.
-    const { scoutbot, spawned } = service({ OPENSCOUT_SUPPORT_DIRECTORY: mkdtempSync(join(tmpdir(), "scoutbot-disabled-")), ...env });
+    const { scoutbot, spawned } = service({ OPENSCOUT_SUPPORT_DIRECTORY: testTempDir("scoutbot-disabled-"), ...env });
     expect(scoutbot.enabled()).toBe(false);
     scoutbot.start();
     expect(spawned).toHaveLength(0);

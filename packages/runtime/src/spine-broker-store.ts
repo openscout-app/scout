@@ -614,16 +614,30 @@ export class SpineBrokerStore {
     // Mirror message/flight thread watch events into aux thread_events table when aux SQLite is active.
     if (this.options.aux) {
       const aux = this.options.aux;
+      // Invocations and endpoints live only in Spine. Project their budget
+      // evidence without resurrecting the old registry in the auxiliary DB.
+      const metered = spineEntries.flatMap(entry =>
+        entry.kind === "flight.record" && entry.flight.metadata?.usage ? [entry.flight.invocationId] : []);
+      let parents: Map<string, InvocationRequest> | undefined;
+      if (metered.length) {
+        try { parents = this.readInvocations(metered); }
+        catch { console.warn("[openscout-runtime] flight budget parent lookup failed"); }
+      }
       for (const entry of spineEntries) {
         if (entry.kind === "conversation.upsert") {
           try { aux.upsertConversation(entry.conversation); } catch {}
         } else if (entry.kind === "message.record") {
           // Spine keeps the acceptance envelope; no aux reader uses it.
           try { threadEvents.push(...aux.recordMessage(withoutAcceptanceEnvelope(entry.message))); } catch {}
+        } else if (entry.kind === "agent.endpoint.upsert") {
+          try { aux.recordEndpointBudgetObservations(entry.endpoint); }
+          catch { console.warn("[openscout-runtime] endpoint budget projection failed"); }
         } else if (entry.kind === "flight.record") {
           try {
-            threadEvents.push(...aux.recordFlight(entry.flight, { preserveCurrent: entry.preserveCurrent }));
-          } catch {}
+            threadEvents.push(...aux.recordFlight(entry.flight, {
+              preserveCurrent: entry.preserveCurrent, invocation: parents?.get(entry.flight.invocationId),
+            }));
+          } catch { console.warn("[openscout-runtime] flight projection failed"); }
         }
       }
     }
@@ -1114,10 +1128,19 @@ export class SpineBrokerStore {
       return authored || addressed || participantConversation;
     };
 
-    const byId = new Map<string, { row: SpineRecordObject; msg: MessageRecord }>();
-    const collect = (rows: SpineRecordObject[]): number => {
-      let accepted = 0;
-      for (const row of rows) {
+    type Candidate = { row: SpineRecordObject; msg: MessageRecord; conversationSeq?: number };
+    // Equal timestamps used to follow conversation traversal (last_seq DESC, id DESC),
+    // then message id DESC. Within a conversation the index already supplies that order.
+    const newest = (a: Candidate, b: Candidate): number => {
+      const byTime = b.msg.createdAt - a.msg.createdAt;
+      if (byTime || a.conversationSeq === undefined || b.conversationSeq === undefined) return byTime;
+      if (a.msg.conversationId === b.msg.conversationId) return 0;
+      return b.conversationSeq - a.conversationSeq
+        || Buffer.compare(Buffer.from(b.msg.conversationId), Buffer.from(a.msg.conversationId));
+    };
+    const byId = new Map<string, Candidate>();
+    const collect = (rows: Array<{ record: SpineRecordObject; conversationSeq?: number }>): void => {
+      for (const { record: row, conversationSeq } of rows) {
         const msg = spineRecordToMessage(row);
         if (byId.has(msg.id)) continue;
         if (typeof msg.body === "string" && isBrokerRequesterWaitTimeoutStatusMessage(msg)) continue;
@@ -1127,20 +1150,17 @@ export class SpineBrokerStore {
         if (msg.class === "status" && typeof msg.body !== "string") {
           const hydrated = this.hydrateMessageRow(row);
           if (isBrokerRequesterWaitTimeoutStatusMessage(hydrated)) continue;
-          byId.set(hydrated.id, { row, msg: hydrated });
-          accepted += 1;
+          byId.set(hydrated.id, { row, msg: hydrated, conversationSeq });
           continue;
         }
-        byId.set(msg.id, { row, msg });
-        accepted += 1;
+        byId.set(msg.id, { row, msg, conversationSeq });
       }
-      return accepted;
     };
 
     let cutoffCreatedAt = Number.NEGATIVE_INFINITY;
     const refreshCutoff = (): void => {
       if (byId.size < limit) return;
-      const top = [...byId.values()].sort((a, b) => b.msg.createdAt - a.msg.createdAt);
+      const top = [...byId.values()].sort(newest);
       cutoffCreatedAt = top[limit - 1]!.msg.createdAt;
       if (byId.size > limit * 4) {
         byId.clear();
@@ -1151,7 +1171,7 @@ export class SpineBrokerStore {
     };
 
     const pageLimit = Math.min(SPINE_MAX_LIMIT, Math.max(limit * 2, 100));
-    const collectStreamByCreatedAt = (filter: { conversationId?: string; actorId?: string }): void => {
+    const collectStreamByCreatedAt = (filter: { global?: boolean; conversationId?: string; actorId?: string }): void => {
       let beforeCreatedAt: number | undefined;
       let beforeId: string | undefined;
       while (true) {
@@ -1160,14 +1180,14 @@ export class SpineBrokerStore {
           since,
           beforeCreatedAt,
           beforeId,
-          limit: pageLimit,
+          limit: filter.global && beforeId === undefined ? limit : pageLimit,
         });
         if (page.items.length === 0) break;
-        collect(page.items.map((entry) => entry.record));
+        collect(page.items);
         refreshCutoff();
         const last = page.items[page.items.length - 1]!;
-        if (!page.hasMore) break;
-        if (cutoffCreatedAt > Number.NEGATIVE_INFINITY && last.createdAt < cutoffCreatedAt) break;
+        // Read through the whole cutoff millisecond, even if a tie spans pages.
+        if (page.nextCreatedAt === undefined || page.nextCreatedAt < cutoffCreatedAt) break;
         beforeCreatedAt = last.createdAt;
         beforeId = last.id;
       }
@@ -1217,30 +1237,11 @@ export class SpineBrokerStore {
       }
       collectStreamByCreatedAt({ actorId: participantId });
     } else {
-      // Enumerate conversations in indexed activity order. `conversation.lastMessageAt`
-      // tracks exact `MAX(created_at)` of all messages in the conversation, so pruning
-      // conversations strictly older than our current global top-N cutoff is exact even
-      // under out-of-order ingestion or filtered broker-timeout status messages.
-      for (const conv of this.collectionPages("conversation", {})) {
-        const cid = typeof conv.id === "string" ? conv.id : "";
-        if (!cid) continue;
-        const messageCount = typeof conv.messageCount === "number" && Number.isFinite(conv.messageCount)
-          ? conv.messageCount
-          : -1;
-        if (messageCount === 0) continue;
-        const lastMessageAt = typeof conv.lastMessageAt === "number" && Number.isFinite(conv.lastMessageAt)
-          ? conv.lastMessageAt
-          : 0;
-        if (lastMessageAt > 0) {
-          if (since !== undefined && lastMessageAt < since) continue;
-          if (cutoffCreatedAt > Number.NEGATIVE_INFINITY && lastMessageAt < cutoffCreatedAt) continue;
-        }
-        collectStreamByCreatedAt({ conversationId: cid });
-      }
+      collectStreamByCreatedAt({ global: true });
     }
 
     return [...byId.values()]
-      .sort((lhs, rhs) => rhs.msg.createdAt - lhs.msg.createdAt)
+      .sort(newest)
       .slice(0, limit)
       .map(({ row, msg }) => (typeof msg.body === "string" && typeof row.bodyRef !== "string" ? msg : this.hydrateMessageRow(row)))
       .reverse();
@@ -1445,7 +1446,9 @@ export class SpineBrokerStore {
     if (!this.options.aux) {
       throw Object.assign(new Error("broker sqlite disabled"), { status: 503, reason: "sqlite_disabled" });
     }
-    return this.options.aux.budget(query);
+    const aux = this.options.aux;
+    if (query.kind === "workRun") return this.kernel.reader.readInternal(db => aux.budget(query, db));
+    return aux.budget(query);
   }
 
   statusSnapshot() {

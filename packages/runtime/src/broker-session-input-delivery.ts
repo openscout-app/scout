@@ -87,10 +87,16 @@ export async function acceptSessionInput(
   const sessionId = target.sessionId.trim();
   const harness = target.harness;
   const snapshot = deps.runtimeSnapshot();
-  const matchingActors = new Set(Object.values(snapshot.endpoints)
+  const matchingEndpoints = Object.values(snapshot.endpoints)
     .filter(endpoint => endpoint.nodeId === deps.nodeId && endpoint.harness === harness
-      && [endpoint.sessionId, endpoint.metadata?.externalSessionId, endpoint.metadata?.threadId, endpoint.metadata?.nativeSessionId].includes(sessionId))
-    .map(endpoint => endpoint.agentId));
+      && [endpoint.sessionId, endpoint.metadata?.externalSessionId, endpoint.metadata?.threadId, endpoint.metadata?.nativeSessionId].includes(sessionId));
+  // Ignore stale `relay-agent-registry` shadow twin actors when a real live endpoint already owns the same physical session.
+  const primaryEndpoints = matchingEndpoints.filter(endpoint => {
+    const actor = snapshot.actors[endpoint.agentId] ?? snapshot.agents[endpoint.agentId];
+    return actor?.metadata?.source !== "relay-agent-registry";
+  });
+  const effectiveEndpoints = primaryEndpoints.length > 0 ? primaryEndpoints : matchingEndpoints;
+  const matchingActors = new Set(effectiveEndpoints.map(endpoint => endpoint.agentId));
   const reject = async (code: string, detail: string): Promise<ScoutDeliverResponse> => {
     const envelope = buildDispatchEnvelope({ kind: "unknown", label: sessionId, detail }, `session:${sessionId}`, deps.nodeId, snapshot, { homeEndpointFor: deps.homeEndpointForAgent });
     const { record } = await deps.recordScoutDispatch({ ...envelope, sessionWakeReason: code }, { requesterId, request: dispatchRequest(payload) });

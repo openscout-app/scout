@@ -132,7 +132,7 @@ export function deployPlugins(options: {
     }
   }
 
-  // 2. Bundled Scout skill sync for config-file ADEs (scout, scout-computer, scout-skills, scout-listener)
+  // 2. Bundled Scout skill sync for config-file ADEs (scout, scout-computer, scout-skills, scout-swarm, scout-listener, board, vercel-board)
   const skillTargets: Array<{ host: ScoutMcpInstallHost; detectDir: string; skillsRoot: string }> = [
     { host: "t3", detectDir: join(home, ".t3"), skillsRoot: join(home, ".t3", "skills") },
     { host: "cursor", detectDir: join(home, ".cursor"), skillsRoot: join(home, ".cursor", "skills") },

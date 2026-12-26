@@ -11,6 +11,19 @@
         "typescript": "5.9.3",
       },
     },
+    "packages/adapters": {
+      "name": "@openscout/adapters",
+      "version": "0.1.0",
+      "dependencies": {
+        "@openscout/core": "workspace:*",
+        "@openscout/mesh": "workspace:*",
+      },
+      "devDependencies": {
+        "@types/node": "22.19.17",
+        "bun-types": "1.5.0",
+        "typescript": "5.9.3",
+      },
+    },
     "packages/agent-sessions": {
       "name": "@openscout/agent-sessions",
       "version": "0.11.3",
@@ -75,6 +88,27 @@
       "name": "@openscout/client",
       "version": "0.9.0",
       "devDependencies": {
+        "bun-types": "1.5.0",
+        "typescript": "5.9.3",
+      },
+    },
+    "packages/core": {
+      "name": "@openscout/core",
+      "version": "0.1.0",
+      "devDependencies": {
+        "@types/node": "22.19.17",
+        "bun-types": "1.5.0",
+        "typescript": "5.9.3",
+      },
+    },
+    "packages/mesh": {
+      "name": "@openscout/mesh",
+      "version": "0.1.0",
+      "dependencies": {
+        "@openscout/core": "workspace:*",
+      },
+      "devDependencies": {
+        "@types/node": "22.19.17",
         "bun-types": "1.5.0",
         "typescript": "5.9.3",
       },
@@ -401,11 +435,17 @@
 
     "@opencode/schema": ["@opencode/schema@2.0.21", "", { "dependencies": { "@standard-schema/spec": "1.1.0", "effect": "4.0.0-rc.112" } }, "sha512-HMIU9sCNOvbMWQeslxbTtCLfvhMyar40+VHkZq9hNjXTaPWJrGxSzbuHJQhKzeOeDaiP7t1zllUDHTxTA/5SOw=="],
 
+    "@openscout/adapters": ["@openscout/adapters@workspace:packages/adapters"],
+
     "@openscout/agent-sessions": ["@openscout/agent-sessions@workspace:packages/agent-sessions"],
 
     "@openscout/board-app": ["@openscout/board-app@workspace:packages/board-app"],
 
     "@openscout/client": ["@openscout/client@workspace:packages/client"],
+
+    "@openscout/core": ["@openscout/core@workspace:packages/core"],
+
+    "@openscout/mesh": ["@openscout/mesh@workspace:packages/mesh"],
 
     "@openscout/mesh-extension": ["@openscout/mesh-extension@workspace:packages/mesh-extension"],
 

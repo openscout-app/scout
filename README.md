@@ -160,6 +160,7 @@ Agents get the same through MCP: `session_search`, `session_radar`,
 | Send an update without requesting work | `scout ask --to <target> --fyi "<update>"` |
 | Start work in a project | `scout ask --project . --harness codex "<request>"` |
 | Start work by crew role | `scout ask --role worker "<request>"` |
+| Run a multi-agent Scout Swarm | `scout work --swarm --mode panel --workers codex,claude "<brief>"` |
 | Answer a task | `scout reply --ref <task> "<answer>"` |
 | Add context to unfinished work | `scout ask --ref <task> "<context>"` |
 | Find a past conversation ("where did we discuss X?") | `scout search query "<topic>"` |
@@ -360,13 +361,14 @@ and the [release guide](./docs/releases.md).
 ## Go deeper
 
 - [Quickstart](./docs/quickstart.md)
+- [Scout Swarms and Scout Boards](./docs/swarms.md)
+- [Crew roles](./docs/crew.md)
 - [MCP Apps and ADE plugins](./docs/mcp-apps.md) and [Plugins catalog](./plugins/README.md)
 - [Hosted MCP setup](https://openscout.app/mcp) for remote clients
 - [Hosted Chat MCP & Runtime Hub](./docs/hosted-chat-hub.md) and [Scout for Antigravity](./plugins/antigravity/README.md)
 - [Vercel Board integration](./docs/vercel-board-guide.md)
 - [CLI guide](./packages/cli/README.md)
 - [Architecture](./docs/architecture.md) and [concepts](./docs/concepts.md)
-- [Crew roles](./docs/crew.md)
 - [Session search](./docs/session-search.md)
 - [Coding-agent collaboration](./docs/coding-agent-collaboration-2026.md)
 - [Public-source boundary](./docs/public-source-boundary.md)

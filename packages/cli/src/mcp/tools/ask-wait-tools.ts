@@ -1,3 +1,6 @@
+import { formatWorkCoverage } from "../../lib/work-coverage.ts";
+import { parseRunContractInput } from "@openscout/protocol";
+import { requireRunContracts, requireWorkCoverage } from "../../lib/core/broker/contract-capability.ts";
 import {
   REPLY_MODE_VALUES,
   LOCAL_AGENT_HARNESS_VALUES,
@@ -84,6 +87,9 @@ import * as z from "zod/v4";
 import { DEFAULT_INLINE_ASK_TIMEOUT_SECONDS, MAX_INLINE_ASK_TIMEOUT_SECONDS, nativeSessionUuid, type ScoutAskCommand, type ScoutAskReceipt } from "../../lib/core/broker/ask-types.ts";
 import { resolveExplicitSessionId } from "../../lib/session-env.ts";
 
+const runContractField = z.record(z.string(), z.unknown()).optional()
+  .describe("scout.run-contract/v1: doneWhen, writer, mode, budgets. Omit acceptance to bind requester; omit writer.ownerId on asks to bind target. Plans require one root writer.");
+
 const buildStartSuggestionForTarget = lazyCall(() => import("../agent-directory.ts"), "buildStartSuggestionForTarget");
 const diagnosePreciseTargetLabel = lazyCall(() => import("../agent-directory.ts"), "diagnosePreciseTargetLabel");
 const reportFallbackRun = lazyCall(() => import("../../lib/core/broker/transport.ts"), "reportFallbackRun");
@@ -142,7 +148,8 @@ export function registerAskAndWaitTools(ctx: McpServerContext): void {
         traceparent: z.string().optional().describe("W3C traceparent for correlation."),
         replyToSessionId: z.string().optional().describe("Requester session id for replies (auto-detected when omitted)."),
         labels: z.array(z.string()).optional().describe("Tags for grouping/cancelling tasks."),
-        workItem: workItemInputSchema.optional(),
+        runContract: runContractField,
+        workItem: workItemInputSchema.extend({ runContract: z.never().optional() }).optional(),
         channel: z.string().optional(),
         replyMode: z
           .enum(REPLY_MODE_VALUES)
@@ -229,6 +236,7 @@ export function registerAskAndWaitTools(ctx: McpServerContext): void {
     };
   const handleAsk = async ({
       requestId,
+      runContract: contractInput,
       operator, ref, continue: predecessor, cancel, steer, fyi, notify, defaultAction, options: answerOptions, permission, because, skill, window, callback, image, decision, subject,
       completion,
       relation,
@@ -283,6 +291,11 @@ export function registerAskAndWaitTools(ctx: McpServerContext): void {
         resolvedCurrentDirectory,
         ctx.call().env,
       );
+      const runContract = contractInput === undefined ? undefined : parseRunContractInput(contractInput, { ask: true, executionMode: resolvedExecutionMode, workload: inputWorkload });
+      if (runContract && (operator || ref || predecessor || fyi || (workItem?.acceptanceState && workItem.acceptanceState !== "pending")
+        || workItem?.metadata?.runState !== undefined)) {
+        throw new Error("runContract requires a new agent ask with pending acceptance and no caller-supplied runState");
+      }
       const allowMetaSession = !ctx.remotePrincipal;
       const resolvedReplyToSessionId = resolveMcpReplyToSessionId(
         replyToSessionId,
@@ -516,6 +529,7 @@ export function registerAskAndWaitTools(ctx: McpServerContext): void {
       if (!structuredContent) {
         const askCommand: ScoutAskCommand = {
           requestId: effectiveRequestId,
+          ...(runContract ? { runContract } : {}),
           task,
           ...(taskImage ? { image: taskImage } : {}),
           ...(taskDecision?.images.length ? { decisionImages: taskDecision.images } : {}),
@@ -595,7 +609,7 @@ export function registerAskAndWaitTools(ctx: McpServerContext): void {
       }
 
       if (transientFallbackTrigger) {
-        const fallbackPlan = resolveDirectHarnessFallbackPlan(askContextFor(transientFallbackTrigger, outcomeUncertain));
+        const fallbackPlan = runContract ? null : resolveDirectHarnessFallbackPlan(askContextFor(transientFallbackTrigger, outcomeUncertain));
         if (fallbackPlan) {
           const fallback = await executeDirectHarnessFallback({
             plan: fallbackPlan,
@@ -1375,12 +1389,15 @@ export function registerAskAndWaitTools(ctx: McpServerContext): void {
       description:
         "Start multi-agent Scout work (panel, relay, bakeoff, pool, or sweep). Returns workId and Follow URL; pass dryRun=true to preview resolved workers.",
       inputSchema: z.object({
+        runContract: runContractField,
         brief: z.string().min(1).describe("Task brief."),
         title: z.string().min(1).optional().describe("Concise title."),
         mode: z.enum(WORK_PLAN_MODES).optional().describe("panel (default) | relay | bakeoff | pool | sweep."),
         workers: z.array(z.string().min(1)).optional().describe("Worker specs (roles, harnesses, profiles, RuntimeSpecs, or @host)."),
         synthesize: z.union([z.string().min(1), z.literal(false)]).optional().describe("Synthesizer/judge target, or false to disable."),
         items: z.array(z.string().min(1)).optional().describe("Work items (pool mode)."),
+        minCompleted: z.number().int().min(1).optional().describe("Minimum non-optional completions. Pool defaults to all, panel/bakeoff to one."),
+        optionalIndices: z.array(z.number().int().min(0)).optional().describe("Zero-based item (pool) or worker (panel/bakeoff) indices excluded from coverage."),
         concurrency: z.number().int().min(1).optional().describe("Max concurrent items (pool mode)."),
         worktrees: z.boolean().optional().describe("Isolate contenders in git worktrees (default true for bakeoff)."),
         projectPath: z.string().min(1).optional().describe("Project root (default cwd)."),
@@ -1416,6 +1433,8 @@ export function registerAskAndWaitTools(ctx: McpServerContext): void {
         ...(input.workers?.length ? { workers: input.workers } : {}),
         ...(input.synthesize !== undefined ? { synthesize: input.synthesize } : {}),
         ...(input.items?.length ? { items: input.items } : {}),
+        ...(input.minCompleted !== undefined ? { minCompleted: input.minCompleted } : {}),
+        ...(input.optionalIndices ? { optionalIndices: input.optionalIndices } : {}),
         ...(input.concurrency !== undefined ? { concurrency: input.concurrency } : {}),
         ...(input.worktrees !== undefined ? { worktrees: input.worktrees } : {}),
         ...(input.representativePage ? { representativePage: input.representativePage } : {}),
@@ -1428,6 +1447,13 @@ export function registerAskAndWaitTools(ctx: McpServerContext): void {
         ...(input.dryRun ? { dryRun: true } : {}),
         requesterId: await resolveMcpSenderId(ctx.deps, undefined, resolvedCurrentDirectory, ctx.call().env),
       };
+      if (input.runContract !== undefined) {
+        spec.runContract = parseRunContractInput(input.runContract, { ask: false });
+        if (!ctx.deps.startWorkPlan) await requireRunContracts(brokerUrl);
+      }
+      if (!ctx.deps.startWorkPlan && (spec.minCompleted !== undefined || spec.optionalIndices !== undefined)) {
+        await requireWorkCoverage(brokerUrl);
+      }
       const result = ctx.deps.startWorkPlan
         ? await ctx.deps.startWorkPlan(brokerUrl, spec)
         : await requestScoutBrokerJson<WorkStartResponse>(brokerUrl, "/v1/work/start", {
@@ -1448,8 +1474,9 @@ export function registerAskAndWaitTools(ctx: McpServerContext): void {
         workerLines.push(`  -> ${result.synthesizer.label} — ${result.synthesizer.state}`);
       }
       const text = [
-        `${result.dryRun ? "Dry-run plan" : "Started"} ${result.workId} (${result.mode} · ${result.topology.kind})`,
+        `${result.dryRun ? "Dry-run plan" : "Started"} ${result.workId} (${result.mode} · ${result.topology.kind} · ${result.state})`,
         `Follow: ${result.followUrl}`,
+        ...(result.coverage ? [formatWorkCoverage(result)] : []),
         ...workerLines,
       ].join("\n");
       return {

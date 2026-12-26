@@ -1,3 +1,5 @@
+import { contractedWork } from "./test-helpers/contracted-work.js";
+import { enforceRunTransition } from "./work-run.js";
 import { describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { execSystemFile } from "./system-probes/exec.js";
@@ -14,6 +16,7 @@ import type {
   WorkCancelResponse,
   WorkItemRecord,
   WorkRunSummary,
+  WorkRunUsage,
   WorkStartResponse,
 } from "@openscout/protocol";
 import { validateCollaborationRecord } from "@openscout/protocol";
@@ -28,6 +31,8 @@ import { BrokerWorkSweepService } from "./broker-work-sweeps.js";
 import { migrateControlPlaneDatabaseSchema } from "./control-plane-migrations.js";
 import { meshRouteTierFor } from "./mesh-route-matrix.js";
 import { DesignSweepCoordinator } from "./vercel-board/design-sweep.js";
+import { assertAction } from "./sql-gate.js";
+import { readWorkRunUsage } from "./work-run-usage.js";
 import { WorkRunStore } from "./work-evidence.js";
 
 function createTestDb() {
@@ -137,6 +142,52 @@ async function callRouter<T>(
 }
 
 describe("BrokerWorkOrchestrator & /v1/work/* routes", () => {
+  test("plan contract gates only the integration root across terminal reconciliation and replay", async () => {
+    const runs = new WorkRunStore(createTestDb());
+    const deliveries: ScoutDeliverRequest[] = [];
+    const roots = new Map<string, WorkItemRecord>();
+    const orchestrator = new BrokerWorkOrchestrator({
+      nodeId: "node-local", operatorActorId: "operator", runs,
+      getWorkItem: id => roots.get(id),
+      upsertWorkItem: async record => { expect(validateCollaborationRecord(record)).toEqual([]); roots.set(record.id, record); },
+      acceptDelivery: async req => {
+        deliveries.push(req);
+        return { kind: "delivery", accepted: true, flight: { id: "flt", invocationId: "inv", state: "queued" } } as ScoutDeliverResponse;
+      },
+    });
+    const router = createTestRouter(orchestrator);
+    const start = (runContract: unknown) => callRouter<WorkStartResponse>(router, "POST", "/v1/work/start", {
+      mode: "panel", brief: "Integrate", workers: ["codex"], synthesize: false, requestId: "plan", runContract,
+    });
+    const contract = contractedWork().runContract;
+    contract.budgets.deadlineAt = Date.now() + 60000;
+    expect((await start({ ...contract, acceptance: { by: "reviewer", required: true } })).status).toBe(400);
+    expect((await start(null)).status).toBe(400);
+    expect((await start({ ...contract, budgets: { maxTurns: 1, deadlineAt: 1 } })).status).toBe(400);
+    expect((await start({ ...contract, mode: "workload", workload: "job" })).status).toBe(400);
+    expect(runs.listRuns()).toHaveLength(0);
+    expect(deliveries).toHaveLength(0);
+    const { body, status } = await start(contract);
+    expect(status).toBe(200);
+    expect(runs.getRun(body.runId)?.params.runContract).toEqual(contract);
+    expect(deliveries[0]?.runContract).toBeUndefined();
+    const root = roots.get(body.workId)!;
+    expect(root).toMatchObject({ requestedById: "operator", ownerId: "agent-a", runContract: contract });
+    expect(() => enforceRunTransition(root, { ...root, acceptanceState: "accepted" }, 100, "operator")).toThrow("not ready");
+    roots.set(root.id, { ...root, metadata: { ...root.metadata, runState: { turns: 1 } } });
+    await orchestrator.onTerminalFlight({ id: "flt", invocationId: "inv", state: "completed", requesterId: "operator",
+      targetAgentId: "agent-a", completedAt: Date.now() }, { metadata: deliveries[0]!.invocationMetadata } as InvocationRequest);
+    const review = roots.get(root.id)!;
+    expect(review.summary).toContain("task_checkpoint");
+    expect(review).toMatchObject({ state: "review", acceptanceState: "pending", nextMoveOwnerId: "agent-a",
+      runContract: contract, metadata: { runState: { turns: 1 } } });
+    expect(() => enforceRunTransition(review, { ...review, state: "done", acceptanceState: "accepted" }, 101, "operator")).toThrow("run_done_refused");
+    expect((await start(contract)).status).toBe(200);
+    expect(roots.get(root.id)).toBe(review);
+    expect((await start(undefined)).status).toBe(409);
+    expect(deliveries).toHaveLength(1);
+  });
+
   test("all new /v1/work/* orchestration routes stay local-only on mesh route matrix", () => {
     expect(meshRouteTierFor("POST", "/v1/work/start")).toBe("local");
     expect(meshRouteTierFor("GET", "/v1/work/runs")).toBe("local");
@@ -326,6 +377,25 @@ describe("BrokerWorkOrchestrator & /v1/work/* routes", () => {
     expect(detailRes.status).toBe(200);
     expect(detailRes.body.state).toBe("completed");
     expect(detailRes.body.synthesizer?.state).toBe("completed");
+    const usageRouter = createTestRouter(orchestrator, undefined, {
+      brokerService: { budget: async ({ id }: { id: string }) => assertAction(db,
+        () => readWorkRunUsage(db, id), { statements: 2, rows: 5, bytes: 16384 }) },
+    });
+    const ledger = db as Database;
+    ledger.query(`INSERT INTO budget_usage_events
+      (id, scope, source, work_id, flight_id, total_tokens, estimated_usd, occurred_at, created_at) VALUES
+      ('a','harness_execution','provider_reported','work-child-1','flt-1',10,0.01,1,1),
+      ('b','harness_execution','provider_reported',NULL,'flt-3',20,0.02,2,2),
+      ('c','harness_execution','provider_reported',?1,NULL,30,NULL,3,3),
+      ('d','harness_execution','provider_session_snapshot','work-child-2',NULL,900,NULL,4,4)`).run(started.body.workId);
+    const report = await callRouter<WorkRunUsage>(usageRouter, "GET", `/v1/work/runs/${started.body.runId}?usage=1`);
+    expect(report.body).toMatchObject({
+      totals: { totalTokens: 60, estimatedUsd: 0.03, billedUsd: null, missingBilledEventCount: 3, unpricedEventCount: 1 },
+      participants: [
+        { role: "worker", coverage: "observed" }, { role: "worker", coverage: "missing" },
+        { role: "synthesizer", coverage: "observed" }, { role: "lead", coverage: "observed" },
+      ],
+    });
     expect(workItems.get(root.id)).toMatchObject({ state: "done", nextMoveOwnerId: "panel-lead" });
   });
 
@@ -2179,29 +2249,33 @@ describe("BrokerWorkOrchestrator & /v1/work/* routes", () => {
       const recoveryDb = createTestDb();
       const recoveryRuns = new WorkRunStore(recoveryDb);
       let recoveryDeliveries = 0;
-      const recoveryOrch1 = new BrokerWorkOrchestrator({
-        nodeId: "node-local",
-        operatorActorId: "operator",
-        runs: recoveryRuns,
-        defaultProjectPath: () => repoDir,
-        prepareWorkerWorktree: createGitBakeoffWorktreePreparer(),
-        // Simulate crash right after worktrees are prepared and persisted, before delivery returns.
-        acceptDelivery: () => new Promise<ScoutDeliverResponse>(() => {}),
-      });
-      void recoveryOrch1.start({
-        brief: "Branch mismatch recovery check",
-        mode: "bakeoff",
-        workers: ["codex", "claude"],
-        runId: "branch-drift-1",
-      });
-      // Wait for worktree preparation to persist onto the run.
-      for (let attempt = 0; attempt < 40; attempt += 1) {
-        const snap = recoveryOrch1.detail("branch-drift-1");
-        if (snap?.workers[0]?.worktreePath && snap?.workers[1]?.worktreePath) break;
-        await new Promise((r) => setTimeout(r, 25));
+      // Simulate a crash after both checkouts are durable but before either
+      // delivery returns. Slow Git operations must not trigger recovery early.
+      async function interruptBakeoff(runs: WorkRunStore, runId: string) {
+        const arrived = new Set<number>();
+        let ready!: () => void;
+        const prepared = new Promise<void>((resolve) => { ready = resolve; });
+        const first = new BrokerWorkOrchestrator({
+          nodeId: "node-local",
+          operatorActorId: "operator",
+          runs,
+          defaultProjectPath: () => repoDir,
+          prepareWorkerWorktree: createGitBakeoffWorktreePreparer(),
+          acceptDelivery: (req) => {
+            arrived.add(req.invocationMetadata?.workPlanWorkerIndex as number);
+            if (arrived.size === 2) ready();
+            return new Promise<ScoutDeliverResponse>(() => {});
+          },
+        });
+        const started = first.start({ brief: "Recover worktrees", mode: "bakeoff", workers: ["codex", "claude"], runId });
+        await Promise.race([prepared, started]);
+        const workers = first.detail(runId)!.workers;
+        expect(workers[0]?.worktreePath).toBeTruthy();
+        expect(workers[1]?.worktreePath).toBeTruthy();
+        return workers[0]!;
       }
-      const driftedWorktree = recoveryOrch1.detail("branch-drift-1")!.workers[0]!.worktreePath!;
-      expect(driftedWorktree).toBeTruthy();
+      const drifted = await interruptBakeoff(recoveryRuns, "branch-drift-1");
+      const driftedWorktree = drifted.worktreePath!;
       await execSystemFile("git", ["-C", driftedWorktree, "checkout", "-b", "different-branch"], { timeoutMs: 10_000 });
 
       const recoveryOrch2 = new BrokerWorkOrchestrator({
@@ -2237,27 +2311,9 @@ describe("BrokerWorkOrchestrator & /v1/work/* routes", () => {
       const removedDb = createTestDb();
       const removedRuns = new WorkRunStore(removedDb);
       let removedDeliveries = 0;
-      const removedOrch1 = new BrokerWorkOrchestrator({
-        nodeId: "node-local",
-        operatorActorId: "operator",
-        runs: removedRuns,
-        defaultProjectPath: () => repoDir,
-        prepareWorkerWorktree: createGitBakeoffWorktreePreparer(),
-        acceptDelivery: () => new Promise<ScoutDeliverResponse>(() => {}),
-      });
-      void removedOrch1.start({
-        brief: "Removed worktree recovery check",
-        mode: "bakeoff",
-        workers: ["codex", "claude"],
-        runId: "removed-wt-1",
-      });
-      for (let attempt = 0; attempt < 40; attempt += 1) {
-        const snap = removedOrch1.detail("removed-wt-1");
-        if (snap?.workers[0]?.worktreePath && snap?.workers[1]?.worktreePath) break;
-        await new Promise((r) => setTimeout(r, 25));
-      }
-      const removedWt = removedOrch1.detail("removed-wt-1")!.workers[0]!.worktreePath!;
-      const removedBranch = removedOrch1.detail("removed-wt-1")!.workers[0]!.branchName!;
+      const removed = await interruptBakeoff(removedRuns, "removed-wt-1");
+      const removedWt = removed.worktreePath!;
+      const removedBranch = removed.branchName!;
       await execSystemFile("git", ["-C", repoDir, "worktree", "remove", "--force", removedWt], { timeoutMs: 10_000 });
       await execSystemFile("git", ["-C", repoDir, "branch", "-D", removedBranch], { timeoutMs: 10_000 });
       writeFileSync(join(repoDir, "ADVANCED.txt"), "new head\n");
@@ -2537,11 +2593,241 @@ describe("Swarm run commands: pause, resume, add, remove, hand off", () => {
         },
         invocations.get(`inv-${n}`),
       );
-    return { orchestrator, router, deliveries, cancelledFlights, finish };
+    return { db, orchestrator, router, deliveries, cancelledFlights, finish };
   }
 
   type Pause = { run: WorkRunSummary; unchanged: boolean };
   type Change = { run: WorkRunSummary; index: number; cancelledFlightIds: string[]; replayed: boolean };
+
+  test("contracted solo failure and failed write-up each wait for just their own replacement", async () => {
+    const roots = new Map<string, WorkItemRecord>();
+    const { orchestrator, finish, deliveries } = harness({
+      upsertWorkItem: async record => { roots.set(record.id, record); },
+      getWorkItem: id => roots.get(id),
+    });
+    const contract = contractedWork().runContract;
+    contract.budgets.deadlineAt = Date.now() + 60_000;
+    const { runId, workId } = await orchestrator.start({
+      brief: "Verify", items: ["one"], workers: ["codex"], synthesize: "opus", runContract: contract,
+    });
+    await finish(1, "failed");
+    expect(roots.get(workId)).toMatchObject({ state: "waiting", nextMoveOwnerId: "operator" });
+    expect(orchestrator.detail(runId)).toMatchObject({ state: "partial", coverage: { gaps: [0], canWaive: false } });
+    await orchestrator.reassignWorker(runId, 0, { worker: "claude" });
+    await orchestrator.resume(runId);
+    await finish(2);
+    expect(deliveries).toHaveLength(3);
+    await finish(3, "failed");
+    expect(orchestrator.detail(runId)).toMatchObject({ state: "partial", coverage: { met: true } });
+    expect(roots.get(workId)?.state).toBe("waiting");
+    await expect(orchestrator.resume(runId)).rejects.toMatchObject({ code: "work_synthesis_unmet" });
+    await orchestrator.reassignWorker(runId, 1, { worker: "codex" });
+    await orchestrator.resume(runId);
+    await finish(3);
+    expect(roots.get(workId)?.state).toBe("working");
+    await finish(4);
+    expect(deliveries).toHaveLength(4);
+    expect(orchestrator.detail(runId)?.state).toBe("completed");
+    expect(roots.get(workId)).toMatchObject({ state: "review", nextMoveOwnerId: "agent-a", acceptanceState: "pending" });
+  });
+
+  test("three of seven pool items remain partial through synthesis, restart and replay", async () => {
+    const runs = new WorkRunStore(createTestDb());
+    const roots = new Map<string, WorkItemRecord>();
+    const deps = {
+      runs,
+      upsertWorkItem: async (record: WorkItemRecord) => { roots.set(record.id, record); },
+      getWorkItem: (id: string) => roots.get(id),
+    };
+    const { orchestrator, finish, deliveries } = harness(deps);
+    const plan = {
+      brief: "Verify requirements", requestId: "coverage", workers: ["codex"],
+      items: ["a", "b", "c", "d", "e", "f", "g"], concurrency: 7, synthesize: "opus",
+    };
+    const { workId, runId } = await orchestrator.start(plan);
+    for (let n = 1; n <= 7; n++) await finish(n, n <= 3 ? "completed" : "failed");
+    expect(deliveries).toHaveLength(7);
+    expect(roots.get(workId)).toMatchObject({
+      state: "waiting", nextMoveOwnerId: "operator", waitingOn: { kind: "actor", targetId: "operator" },
+    });
+    expect(roots.get(workId)?.summary).toContain("Gaps: d, e, f, g");
+    const expected = {
+      state: "partial",
+      coverage: { completed: 3, total: 7, minCompleted: 7, gaps: [3, 4, 5, 6], optionalIndices: [], met: false },
+      synthesizer: { state: "planned" },
+    };
+    expect(orchestrator.detail(workId)).toMatchObject(expected);
+    expect(runs.getRun(runId)?.state).toBe("paused");
+    const recovered = harness(deps);
+    expect(await recovered.orchestrator.reconcileActiveRuns()).toHaveLength(0);
+    const replay = await recovered.orchestrator.start(plan);
+    expect(replay).toMatchObject(expected);
+    expect(replay.workers.map((w) => w.output)).toEqual(plan.items.map((_, i) => `Result ${i + 1}`));
+    expect(recovered.orchestrator.list({ state: "completed" })).toHaveLength(0);
+    expect(recovered.orchestrator.list({ state: "partial" })).toHaveLength(1);
+    await expect(recovered.orchestrator.start({ ...plan, minCompleted: 3 })).rejects.toMatchObject({ status: 409 });
+    await expect(recovered.orchestrator.resume(runId)).rejects.toMatchObject({ status: 409 });
+    await expect(recovered.orchestrator.reassignWorker(runId, 0, { worker: "claude" })).rejects.toMatchObject({ status: 409 });
+    expect(recovered.deliveries).toHaveLength(0);
+
+    // Stage only one replacement. A late callback for the old attempt cannot
+    // fill the slot, either before resume or after its successor starts.
+    const repair = { worker: "claude", requestId: "repair-d" };
+    await orchestrator.reassignWorker(runId, 3, repair);
+    await finish(4);
+    expect(deliveries).toHaveLength(7);
+    await orchestrator.resume(runId);
+    expect(deliveries).toHaveLength(8);
+    expect(deliveries[7]?.body).toContain("Target item: d");
+    await finish(4);
+    expect(orchestrator.detail(runId)?.workers[3]).toMatchObject({
+      state: "running", flightId: "flt-8", reassignedFrom: { flightId: "flt-4", output: "Result 4" },
+    });
+    await finish(8);
+    expect(orchestrator.detail(runId)?.coverage?.gaps).toEqual([4, 5, 6]);
+    expect((await orchestrator.reassignWorker(runId, 3, repair)).replayed).toBe(true);
+    expect(deliveries).toHaveLength(8);
+
+    for (const index of [4, 5, 6]) {
+      await orchestrator.removeWorker(runId, index, { reason: "Out of scope", actorId: "operator" });
+    }
+    expect(deliveries).toHaveLength(8);
+    await orchestrator.resume(runId);
+    expect(deliveries[8]?.invocationMetadata?.workPlanStageRole).toBe("synthesizer");
+    await finish(9);
+    expect(orchestrator.detail(runId)).toMatchObject({
+      state: "completed", coverage: { total: 4, completed: 4, met: true },
+    });
+    expect(orchestrator.detail(runId)?.coverage?.waivers[0]).toMatchObject({ index: 4, actorId: "operator", reason: "Out of scope" });
+    expect(orchestrator.detail(runId)?.workers[4]?.state).toBe("failed");
+    expect(roots.get(workId)?.state).toBe("done");
+  });
+
+  test("recovery holds a missed failure, repairs an interrupted waiting write and never dispatches synthesis", async () => {
+    const runs = new WorkRunStore(createTestDb());
+    const roots = new Map<string, WorkItemRecord>();
+    const { orchestrator, finish } = harness({
+      runs, upsertWorkItem: async (record) => { roots.set(record.id, record); },
+    });
+    const { runId, workId } = await orchestrator.start({
+      brief: "Inspect", items: ["a", "b"], workers: ["codex"], synthesize: "opus",
+    });
+    await finish(1);
+    let interrupt = true;
+    const recovered = harness({
+      runs,
+      getWorkItem: (id) => roots.get(id),
+      getFlight: (id) => id === "flt-2" ? {
+        id, invocationId: "inv-2", requesterId: "operator", targetAgentId: "agent-2", state: "failed", error: "No capacity",
+      } : undefined,
+      upsertWorkItem: async (record) => {
+        if (interrupt) throw new Error("Interrupted");
+        roots.set(record.id, record);
+      },
+    });
+    await expect(recovered.orchestrator.reconcileActiveRuns()).rejects.toThrow("Interrupted");
+    interrupt = false;
+    expect(await recovered.orchestrator.reconcileRun(runId)).toMatchObject({
+      state: "partial", coverage: { gaps: [1], completed: 1 },
+    });
+    expect(roots.get(workId)?.state).toBe("waiting");
+    expect(validateCollaborationRecord(roots.get(workId)!)).toEqual([]);
+    expect(recovered.deliveries).toHaveLength(0);
+  });
+
+  test("legacy synthesis cannot override gaps or rewrite historical and accepted roots", async () => {
+    const runs = new WorkRunStore(createTestDb());
+    const roots = new Map<string, WorkItemRecord>();
+    const { orchestrator, finish, deliveries } = harness({
+      runs, getWorkItem: (id) => roots.get(id), upsertWorkItem: async (record) => { roots.set(record.id, record); },
+    });
+    const plan = { brief: "Inspect", items: ["a", "b"], workers: ["codex"], synthesize: "opus", requestId: "old" };
+    const { runId, workId } = await orchestrator.start(plan);
+    await finish(1);
+    await finish(2, "failed");
+    const synthesized = { ...orchestrator.detail(runId)!.synthesizer, state: "completed", output: "All done" };
+    runs.updateRunParams(runId, { synthesisDispatched: true, synthesizer: synthesized, failed: false, coverageHeld: false, rootTerminalSynced: "done" });
+    runs.setRunState(runId, "completed");
+    const historical = { ...roots.get(workId)!, state: "done" as const, summary: "Historical" };
+    roots.set(workId, historical);
+    expect((await orchestrator.start(plan)).state).toBe("partial");
+    expect(roots.get(workId)).toBe(historical);
+    const accepted = { ...historical, acceptanceState: "accepted" as const };
+    roots.set(workId, accepted);
+    runs.updateRunParams(runId, { rootTerminalSynced: null });
+    await orchestrator.reconcileRun(runId);
+    expect(roots.get(workId)).toBe(accepted);
+    runs.setRunState(runId, "active");
+    expect((await orchestrator.reconcileActiveRuns())[0]).toMatchObject({ state: "partial", synthesizer: synthesized });
+    expect(roots.get(workId)).toBe(accepted);
+    expect(deliveries).toHaveLength(2);
+  });
+
+  test("repair replaces any terminal write-up produced before all required assignments arrived", async () => {
+    for (const state of ["completed", "failed", "cancelled"] as const) {
+      const runs = new WorkRunStore(createTestDb());
+      const { orchestrator, finish, deliveries } = harness({ runs });
+      const { runId } = await orchestrator.start({ brief: "Inspect", items: ["a", "b"], workers: ["codex"], synthesize: "opus" });
+      await finish(1);
+      await finish(2, "failed");
+      const synthesizer = { ...orchestrator.detail(runId)!.synthesizer, state, flightId: "old-write-up" };
+      runs.updateRunParams(runId, { synthesisDispatched: true, synthesizer });
+      await orchestrator.reassignWorker(runId, 1, { worker: "claude" });
+      await orchestrator.resume(runId);
+      await finish(3);
+      expect(deliveries).toHaveLength(4);
+      expect(orchestrator.detail(runId)!.synthesizer?.flightId).not.toBe("old-write-up");
+      await finish(4);
+      expect(orchestrator.detail(runId)!.state).toBe("completed");
+    }
+  });
+
+  test("waivers require a reason and cannot eliminate the last required slot or lower an explicit minimum", async () => {
+    for (const minCompleted of [undefined, 2]) {
+      const { orchestrator, finish } = harness();
+      const { runId } = await orchestrator.start({
+        brief: "Inspect", workers: ["codex"], items: ["a", "b"], minCompleted,
+      });
+      await finish(1, "failed");
+      await expect(orchestrator.removeWorker(runId, 0)).rejects.toMatchObject({ status: 400 });
+      if (!minCompleted) await orchestrator.removeWorker(runId, 0, { reason: "Drop a" });
+      await expect(orchestrator.removeWorker(runId, 1, { reason: "Drop b" })).rejects.toMatchObject({ code: "work_minimum_required" });
+    }
+  });
+
+  test("optional results never replace a required item; thresholds count only non-optional results", async () => {
+    const plan = { brief: "Check", items: ["a", "b", "c"], workers: ["codex"], optionalIndices: [2] };
+    for (const [states, minCompleted, expected] of [
+      ["yyx", undefined, "completed"], ["yxy", undefined, "partial"], ["yxx", 1, "completed"], ["xxx", 1, "failed"],
+    ] as const) {
+      const { orchestrator, finish } = harness();
+      const start = await orchestrator.start({ ...plan, minCompleted });
+      for (let i = 0; i < states.length; i++) await finish(i + 1, states[i] === "y" ? "completed" : "failed");
+      expect(orchestrator.detail(start.runId)).toMatchObject({
+        state: expected, coverage: { total: 2, minCompleted: minCompleted ?? 2, optionalIndices: [2] },
+      });
+    }
+    const { orchestrator, deliveries } = harness();
+    for (const invalid of [{ optionalIndices: [3] }, { optionalIndices: [1, 1] }, { minCompleted: 0 }, { minCompleted: 3 }]) {
+      await expect(orchestrator.start({ ...plan, ...invalid })).rejects.toMatchObject({ status: 400 });
+    }
+    expect(deliveries).toHaveLength(0);
+  });
+
+  test("panel and bakeoff accept one result by default but respect a stricter minimum", async () => {
+    for (const mode of ["panel", "bakeoff"] as const) {
+      for (const minCompleted of [undefined, 2]) {
+        const { orchestrator, finish } = harness();
+        const start = await orchestrator.start({
+          mode, brief: "Opinions", workers: ["codex", "claude"], minCompleted, worktrees: false, synthesize: false,
+        });
+        await finish(1);
+        expect(orchestrator.detail(start.runId)?.state).toBe("active");
+        await finish(2, "failed");
+        expect(orchestrator.detail(start.runId)?.state).toBe(minCompleted ? "partial" : "completed");
+      }
+    }
+  });
 
   test("command routes are local-only", () => {
     expect(meshRouteTierFor("POST", "/v1/work/run-1/pause")).toBe("local");
@@ -2649,7 +2935,7 @@ describe("Swarm run commands: pause, resume, add, remove, hand off", () => {
   });
 
   test("a hand-off stops the old turn and carries its summary and link to the new target", async () => {
-    const { router, deliveries, cancelledFlights, finish } = harness();
+    const { db, router, deliveries, cancelledFlights, finish } = harness();
     const started = await callRouter<WorkStartResponse>(router, "POST", "/v1/work/start", {
       brief: "Draft then edit", mode: "relay", workers: ["codex", "claude"],
     });
@@ -2667,6 +2953,11 @@ describe("Swarm run commands: pause, resume, add, remove, hand off", () => {
     expect(member.attempt).toBe(1);
     expect(member.reassignedFrom?.flightId).toBe("flt-1");
     expect(member.flightId).toBe("flt-2");
+    expect(readWorkRunUsage(db, started.body.workId)?.participants).toMatchObject([
+      { flightId: "flt-2", coverage: "missing" },
+      { flightId: "flt-1", attempt: "retired", coverage: "missing" },
+      { coverage: "not_started" }, { role: "lead", coverage: "unknown" },
+    ]);
 
     // The old flight's late answer must not advance the relay.
     await finish(1);

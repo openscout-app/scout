@@ -11,6 +11,31 @@ does not switch the built-in `scout mesh` command to the extension. The CLI
 bundles the `mesh` extension, which carries the host bridge, and `scout setup`
 keeps it current; see [CLI extension installation](./cli-extensions.md#bundled-mesh-extension).
 
+## Find or build a reusable tool
+
+When someone asks for a tool they can use again, start on the host and
+instance where they need it. For example, “Which changes are ready for review?”
+
+1. Inspect `scout extensions --json`. Look at names, summaries, versions and
+   any `app.surfaces` or `mcp` entries. Respect removed and refused installations.
+2. For a match, run `scout help <verb> --json`. Check `provider` before using
+   the command. Read `markdown` and `extensionVersion` for an extension. Unlike
+   invoking the command, this read does not run extension code.
+3. For the [review queue example](https://openscout.app/docs/mcp-extensions),
+   inspect `scout help reviews --json` and use the documented read to name the
+   two ready changes. A client connected to the example's own MCP server can
+   also call `review_queue`. Opening a view does not grant a client tool access.
+4. If there is no match, try a small example with fictional data first.
+   Explain its source, host, access, side effects and recovery path before
+   asking the operator to install it. Set `docs` to a README with one
+   question, the read that answers it and the expected result.
+5. After an approved install, read `scout extensions receipt <verb>` and check
+   the installed help again. Verify the answer from a fresh process. Check
+   the view separately if the extension provides one.
+
+A one-off answer needs no installation. Prefer a skill for reusable
+instructions. An extension is useful for a command or interactive tool.
+
 ## Install, update and remove
 
 ```bash

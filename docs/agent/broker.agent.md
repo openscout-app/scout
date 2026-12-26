@@ -4,13 +4,13 @@ Source: `packages/runtime/**`, `packages/protocol/**`, `docs/architecture.md` (d
 
 Status: canonical writer semantics for local runtime. Complements `scout-comms.agent.md` (workflows).
 
-Verified: 2026-06-19
+Verified: 2026-12-26
 
 ## Role
 
-The runtime is the local daemon that **owns, persists, routes, and streams** Scout coordination state. One runtime per machine (authority node). Surfaces and agents are readers/writers through HTTP/SSE/MCP/CLI — not parallel sources of truth.
+The runtime is the local daemon that **owns, persists, routes, and streams** Scout coordination state. One broker per local instance. Surfaces and agents are readers/writers through HTTP/SSE/MCP/CLI — not parallel sources of truth.
 
-`broker-daemon.ts` is the process composition root (~1.3k lines). Write workflows live in
+`broker-daemon.ts` is the process composition root. Write workflows live in
 `broker-*` service modules; HTTP dispatch lives in `broker-http-router.ts` and routes in `broker-*-http-routes.ts`. Full module map:
 [`docs/architecture.md`](../architecture.md) (Broker → module map).
 
@@ -140,7 +140,29 @@ Mesh ≠ exactly-once, consensus, or transcript replication.
 4. `scout ask` creates invocation + flight; `scout ask --fyi` does not.
 5. Receipt ids (`conversationId`, `messageId`, `flightId`, `workId`) always returned on success paths.
 6. Remote agents resolve via `authorityNodeId` forward, not local guess.
-7. Broker journal + SQLite projections are derived from owned records only.
+7. `spine-broker-store.ts` persists broker records in `spine.sqlite`. Eviction
+   changes residency, never history or routability.
+
+## Residency and service boundaries
+
+- `BrokerResidency` in `broker-residency.ts` bounds terminal invocations at
+  512 entries or 8 MiB, whichever comes first. Rotation budgets eligible
+  flights (200), terminal collaboration records (500), messages (2,000)
+  and conversations (128). Live and pinned records are protected (#1001).
+- `broker-cold-registry.ts` keeps compact routing indexes complete. Fault
+  cold payloads from Spine and warm active participants, not the entire
+  registry. See [Spine and memory](spine-and-memory.agent.md) (#1013).
+- `broker-operator-http-routes.ts` accepts signed local-admin `POST /v1/memory/trim`
+  over UDS, not browser or forwarded requests. Both 200 and cooldown 429
+  include readiness. `safeToDrain` requires zero `activeInvocations`,
+  `activeFlights`, `activeTasks`, `liveChildProcesses`, `pendingDispatches`
+  and `pendingWrites`, and false `managedWebServer` (#1022).
+- `VercelBoardWorkerPool` in `vercel-board/worker.ts` shares workers by
+  credential and retires idle processes (#1004). ACP turns and Claude
+  transcript discovery load tail on demand, not at broker startup (#1017).
+- `GET /v1/host/inventory` serves a common host inventory (#1011).
+  Unfiltered `GET /v1/messages` reads the global creation-time index
+  instead of scanning each conversation (#1028).
 
 ## Forbidden
 
@@ -161,7 +183,7 @@ Primary: `@openscout/protocol` — `MessageRecord`, `FlightRecord`, `ScoutDispat
 | composition root | `broker-daemon.ts` |
 | HTTP routes | `broker-http-router.ts`, `broker-*-http-routes.ts`, `broker-http-entity-write-routes.ts` |
 | read facade | `broker-core-service.ts`, `broker-api.ts` |
-| durable writes | `broker-durable-store.ts`, `broker-durable-record-store.ts` |
+| durable writes | `spine-broker-store.ts`, `broker-durable-record-store.ts` |
 | `/v1/deliver` | `broker-delivery-acceptance-service.ts`, `broker-delivery-routing.ts` |
 | invocations | `broker-invocation-dispatch-service.ts` |
 | endpoint pick + local exec | `broker-local-endpoint-resolver.ts`, `broker-local-invocation-service.ts`, `broker-local-invocation-helpers.ts` |
@@ -173,15 +195,13 @@ Primary: `@openscout/protocol` — `MessageRecord`, `FlightRecord`, `ScoutDispat
 | in-memory registry | `broker.ts` |
 | harness transports | `local-agents.ts`, `local-agent-transports.ts` |
 
-Refactor context: the 2026-06-18 broker-daemon architecture review (removed from the tree as a one-off; see git history).
-
 ## Verification
 
-```bash
-scout doctor --json
-scout who --json
-scout whoami
-scout ask --to <agent-from-who> "broker-smoke"
+From `packages/runtime/src`:
+
+```sh
+bun test ./broker-residency.test.ts ./broker-cold-registry.test.ts ./spine-broker-store.test.ts
 ```
 
-Live broker (example): `http://127.0.0.1:43110`.
+For a live check, use `scout --instance dev doctor --json` against a running
+dev instance. Substitute the linked worktree's instance name when applicable.

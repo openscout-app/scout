@@ -1,14 +1,14 @@
 import { describe, expect, test } from "bun:test";
 import { randomBytes } from "node:crypto";
-import { mkdtempSync, readFileSync, statSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
+import { testTempDir } from "../test-support/temp-directory.js";
 
 import { deletePushSecret, loadPushSecret, PUSH_SECRETS_FILE, savePushSecret } from "./push-secrets.js";
 
 describe("post-quantum push secrets", () => {
   test("the latest secret per phone is kept owner-only next to the pairing identity", () => {
-    const dir = join(mkdtempSync(join(tmpdir(), "scout-push-secrets-")), "pairing");
+    const dir = join(testTempDir("scout-push-secrets-"), "pairing");
     const phone = "ab".repeat(32), other = "cd".repeat(32);
     expect(loadPushSecret(phone, dir)).toBeNull();
     const first = randomBytes(32), second = randomBytes(32), third = randomBytes(32);
@@ -22,14 +22,14 @@ describe("post-quantum push secrets", () => {
   });
 
   test("malformed keys and secrets are refused", () => {
-    const dir = mkdtempSync(join(tmpdir(), "scout-push-secrets-"));
+    const dir = testTempDir("scout-push-secrets-");
     expect(() => savePushSecret("not-a-key", randomBytes(32), dir)).toThrow();
     expect(() => savePushSecret("ab".repeat(32), randomBytes(16), dir)).toThrow();
     expect(loadPushSecret("not-a-key", dir)).toBeNull();
   });
 
   test("deleting a revoked phone's secret removes only that entry and preserves others", () => {
-    const dir = join(mkdtempSync(join(tmpdir(), "scout-push-secrets-")), "pairing");
+    const dir = join(testTempDir("scout-push-secrets-"), "pairing");
     const phone = "ab".repeat(32), other = "cd".repeat(32);
     const first = randomBytes(32), second = randomBytes(32);
     savePushSecret(phone, first, dir);

@@ -77,6 +77,7 @@ export const BUNDLED_PLUGIN_SKILLS: readonly BundledPluginSkill[] = [
   { id: "scout", relativeSourceDir: ".agents/skills/scout" },
   { id: "scout-computer", relativeSourceDir: ".agents/skills/scout-computer" },
   { id: "scout-skills", relativeSourceDir: "packages/cli/skills/scout-skills" },
+  { id: "scout-swarm", relativeSourceDir: "packages/cli/skills/scout-swarm" },
   { id: "scout-listener", relativeSourceDir: "plugins/shared/skills/scout-listener" },
   { id: "board", relativeSourceDir: "plugins/shared/skills/board" },
   { id: "vercel-board", relativeSourceDir: "plugins/shared/skills/vercel-board" },

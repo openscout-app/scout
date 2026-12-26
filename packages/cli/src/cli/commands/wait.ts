@@ -1,3 +1,4 @@
+import { formatWorkCoverage } from "../../lib/work-coverage.ts";
 import { tryRemoteTask } from "../../lib/core/a2a/receipts.ts";
 import type { ScoutCommandContext } from "../context.ts";
 import { defaultScoutContextDirectory } from "../context.ts";
@@ -148,7 +149,7 @@ export async function runWaitCommand(
       const { run, timedOut: runTimedOut } = await waitForWorkRun(brokerUrl, options.ref, {
         timeoutSeconds,
         onUpdate: (snap) => {
-          context.stderr(`[work ${snap.workId}] ${snap.state} (${snap.topology.completedCount}/${snap.topology.memberCount} done)`);
+          context.stderr(`[work ${snap.workId}] ${snap.state} (${snap.coverage?.completed ?? snap.topology.completedCount}/${snap.coverage?.total ?? snap.topology.memberCount} done)`);
         },
       });
       context.output.writeValue(
@@ -157,6 +158,7 @@ export async function runWaitCommand(
           const lines = [
             `Work: ${run.workId} (${run.mode} · ${run.state})`,
             `Follow: ${run.followUrl}`,
+            ...(run.coverage ? [formatWorkCoverage(run)] : []),
             ...run.workers.map((w, i) => `  ${i + 1}. ${w.label}: ${w.state}${w.summary ? ` — ${w.summary}` : ""}`),
           ];
           if (run.synthesizer) {

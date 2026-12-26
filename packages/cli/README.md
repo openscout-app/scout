@@ -424,7 +424,7 @@ These apps and hosted services are optional and separate from the npm package.
 | Operate local agents | `scout up`, `scout down`, `scout ps`, `scout restart` |
 | Connect hosts, phones, and tools | `scout connections`, `scout mesh`, `scout mesh bridge connect`, `scout hosts`, `scout pair`, `scout mcp` |
 | Open the terminal interface | `scout tui` |
-| Work with the separate apps | `scout menu`, `scout server open`, `scout web`, `scout auth` |
+| Work with the separate apps | `scout menu`, `scout server open`, `scout server status`, `scout web`, `scout auth` |
 
 `scout who` lists known agents; it does not prove live work. `scout search`
 finds past harness sessions; see [session search](../../docs/session-search.md).

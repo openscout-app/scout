@@ -629,6 +629,7 @@ const submitAsk: ScoutAskHandler = async (command) => {
     target: resolvedTarget.target,
     targetLabel: resolvedTarget.display,
     body: command.body,
+    runContract: command.runContract,
     workItem: command.workItem,
     labels: command.labels,
     requesterSessionId: command.requesterSessionId,

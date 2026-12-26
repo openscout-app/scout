@@ -1,8 +1,41 @@
 import { describe, expect, test } from "bun:test";
 
+import { Bridge } from "./bridge/bridge.ts";
 import { createPairingAdapterRegistry } from "./runtime.ts";
 
 describe("Pairing adapter registry", () => {
+  test("only session demand starts defaults and only untouched defaults drain", async () => {
+    const factory = createPairingAdapterRegistry().openai!;
+    let starts = 0;
+    const bridge = new Bridge({
+      adapters: { configured: async config => {
+        starts++;
+        const adapter = await factory(config);
+        adapter.send = () => {}; // Simulate a prompt before the first turn event.
+        return adapter;
+      } },
+      sessions: [{ adapter: "configured", name: "Default", options: { baseUrl: "http://localhost", model: "test" } }],
+    });
+    try {
+      expect(bridge.listSessions()).toEqual([]);
+      expect(starts).toBe(0);
+      await Promise.all([bridge.ensureConfiguredSessions(), bridge.ensureConfiguredSessions()]);
+      expect(starts).toBe(1);
+      expect(bridge.hasPersistentSessions(1)).toBe(false);
+      await bridge.drainUnusedDefaults();
+      expect(bridge.listSessions()).toEqual([]);
+      await bridge.ensureConfiguredSessions();
+      expect(starts).toBe(2);
+      const sessionId = bridge.listSessions()[0]!.id;
+      bridge.send({ sessionId, text: "Hello" });
+      expect(bridge.hasPersistentSessions(1)).toBe(true);
+      await bridge.drainUnusedDefaults();
+      expect(bridge.listSessions().map(session => session.id)).toEqual([sessionId]);
+    } finally {
+      await bridge.shutdown();
+    }
+  });
+
   test("registers every OpenCode compatibility path", async () => {
     const adapters = createPairingAdapterRegistry();
 
@@ -16,7 +49,8 @@ describe("Pairing adapter registry", () => {
   test("loads only the requested adapter and merges configured defaults", async () => {
     // A fresh module cache is essential: other tests import the public barrel.
     const child = Bun.spawn([process.execPath, "-e", `
-      import { createPairingAdapterRegistry } from "./runtime.ts";
+      import { Bridge } from "./bridge/bridge.ts";
+import { createPairingAdapterRegistry } from "./runtime.ts";
       import { SessionRegistry } from "@openscout/agent-sessions/registry";
       const loaded = () => Object.keys(require.cache)
         .filter(path => path.includes("/agent-sessions/src/adapters/") && path.endsWith("/adapter.ts"))

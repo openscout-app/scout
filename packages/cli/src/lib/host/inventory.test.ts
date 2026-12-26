@@ -607,14 +607,35 @@ describe("host inventory helpers", () => {
     expect((await webFacet({})).details).toMatchObject({ provenance: null, entry: null });
   });
 
+  test("the web facet reports the override the runtime itself holds only when the runtime is asked", async () => {
+    // The definition was edited after the runtime started.
+    expect((await webFacet({ definition: BUNDLED_WEB, environment: CHECKOUT_WEB })).details)
+      .toMatchObject({ environmentEntry: BUNDLED_WEB, runtimeEnvironmentEntry: CHECKOUT_WEB });
+    expect((await webFacet({ config: BUNDLED_WEB })).details).toMatchObject({ runtimeEnvironmentEntry: null });
+    expect((await inventoryOf(healthyWorld())).facets.web.details).not.toHaveProperty("runtimeEnvironmentEntry");
+  });
+
+  test("the web entry is read from the support directory the service uses", async () => {
+    const world = healthyWorld();
+    world.definitions[RUNTIME_PLIST]!.environment.OPENSCOUT_SUPPORT_DIRECTORY = "/elsewhere/state";
+    const asked: Array<string | null> = [];
+    const webEntryConfig = (directory: string | null) => { asked.push(directory); return { path: WEB_CONFIG, entry: null, error: null }; };
+    await inspectHostInventory({ ...deps(world), webEntryConfig });
+    world.paths[RUNTIME_PLIST] = false;
+    await inspectHostInventory({ ...deps(world), webEntryConfig });
+    expect(asked).toEqual(["/elsewhere/state", null]);
+  });
+
   test("a service definition and app services file that name different web entries conflict", async () => {
     const conflict = await webFacet({ definition: CHECKOUT_WEB, config: BUNDLED_WEB });
     expect(conflict).toMatchObject({ path: CHECKOUT_WEB, verdict: "drift" });
     expect(conflict.findings).toEqual([expect.objectContaining({
       code: "web.provenance-conflict", verdict: "drift",
-      actions: [expect.objectContaining({ kind: "review-config", path: RUNTIME_PLIST, label: "app.openscout" })],
+      actions: [expect.objectContaining({ kind: "review-config", path: RUNTIME_PLIST, label: "app.openscout", command: "scout server status" })],
     })]);
-    for (const path of [CHECKOUT_WEB, BUNDLED_WEB, WEB_CONFIG]) expect(conflict.findings[0]!.message).toContain(path);
+    for (const part of [CHECKOUT_WEB, BUNDLED_WEB, WEB_CONFIG, "scout server use bundled", "scout server use checkout"]) {
+      expect(conflict.findings[0]!.message).toContain(part);
+    }
 
     expect((await webFacet({ definition: BUNDLED_WEB, config: BUNDLED_WEB })).findings).toEqual([]);
     // Empty turns web off on purpose; it names no other entry.

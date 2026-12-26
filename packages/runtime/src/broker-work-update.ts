@@ -478,7 +478,7 @@ export function planWorkUpdate(
   const mergedMetadata: Record<string, unknown> = { ...(workingBase.metadata ?? {}) };
   if (request.metadata) {
     for (const [key, value] of Object.entries(request.metadata)) {
-      if (RUNTIME_OWNED_METADATA_KEYS.has(key) || (current.runContract && key === "runState")) continue;
+      if (RUNTIME_OWNED_METADATA_KEYS.has(key) || (current.runContract && (key === "runState" || key === "planIntegrationReady"))) continue;
       mergedMetadata[key] = value;
     }
   }

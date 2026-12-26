@@ -93,6 +93,7 @@ export const REGISTERED_RUNTIME_SQLITE_STORES = Object.freeze({
   "otel-observations.sqlite": { tier: "ephemeral", owner: "otlpObservations" },
   "github-mirror.sqlite": { tier: "ephemeral", owner: "githubMirrorCache" },
   "routing.sqlite": { tier: "hot", owner: "routingStore" },
+  "v2-routing.sqlite": { tier: "hot", owner: "v2RoutingStore" },
   "launch-admission.sqlite": { tier: "ephemeral", owner: "launchAdmissionLease" },
   "owner-lock.sqlite": { tier: "ephemeral", owner: "roomListenerLock" },
   "sandbox-leases.sqlite": { tier: "ephemeral", owner: "sandboxLeases" },

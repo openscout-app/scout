@@ -773,6 +773,7 @@ describe("Scout MCP Apps (previews, task lifecycle, persistent panel)", () => {
         },
         startWorkPlan: async (_brokerUrl, spec) => ({
           dryRun: Boolean(spec.dryRun),
+          coverage: { total: 1, completed: 0, minCompleted: spec.minCompleted ?? 0, optionalIndices: spec.optionalIndices ?? [], waivers: [], gaps: [], met: false },
           workId: "work-run-mcp1",
           runId: "run-mcp1",
           mode: spec.mode ?? "panel",
@@ -870,9 +871,10 @@ describe("Scout MCP Apps (previews, task lifecycle, persistent panel)", () => {
       expect((byName.get("work_start")?._meta as any)?.ui?.resourceUri).toBe(SCOUT_FLIGHT_TAIL_APP_URI);
       const startedRes = await client.callTool({
         name: "work_start",
-        arguments: { brief: "Review auth middleware", workers: ["codex", "opus"] },
+        arguments: { brief: "Review auth middleware", workers: ["codex", "opus"], optionalIndices: [1], minCompleted: 1 },
       });
       const started = (startedRes as any).structuredContent;
+      expect(started.coverage).toMatchObject({ minCompleted: 1, optionalIndices: [1] });
       expect(started.workId).toBe("work-run-mcp1");
       expect(started.flightId).toBe("flt-mcp-1");
       expect(started.followUrl).toBe("http://127.0.0.1:43120/work/work-run-mcp1");

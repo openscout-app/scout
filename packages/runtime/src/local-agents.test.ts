@@ -10,6 +10,8 @@ import {
   DEFAULT_CLAUDE_SCOUT_ALLOWED_TOOLS,
   claudeInstanceScoutMcpArgs,
   SCOUT_MESSAGE_ATTACHMENTS_CONTEXT_KEY,
+  buildInvocationAttachmentsPrompt,
+  resolveLocalAttachmentPath,
   SUPPORTED_LOCAL_AGENT_HARNESSES,
   SUPPORTED_SCOUT_HARNESSES,
   buildAttachedSessionInvocationPrompt,
@@ -1150,6 +1152,194 @@ describe("local agent prompts", () => {
       } else {
         process.env.OPENSCOUT_WEB_VITE_URL = previousVite;
       }
+    }
+  });
+
+  test("local agents get direct file paths for local chat-blobs, local: keys, and canonical sha256 blobs without web auth", () => {
+    const stateDir = mkdtempSync(join(tmpdir(), "scout-local-attachments-"));
+    try {
+      const chatBlobDir = join(stateDir, "chat-blobs");
+      const namedId = "471b987c-adec-44f6-93e3-87f396f6e42c";
+      const namedDir = join(chatBlobDir, "named", namedId);
+      mkdirSync(namedDir, { recursive: true });
+      const namedPng = join(namedDir, "1.png");
+      writeFileSync(namedPng, "png-bytes");
+
+      const rawId = "raw-blob-99";
+      writeFileSync(join(chatBlobDir, rawId), "raw-png-bytes");
+
+      const directFile = join(stateDir, "grab.png");
+      writeFileSync(directFile, "direct-png-bytes");
+
+      const sha256 = "a".repeat(64);
+      const canonicalDir = join(stateDir, "blobs", "sha256");
+      mkdirSync(canonicalDir, { recursive: true });
+      writeFileSync(join(canonicalDir, sha256), "canonical-png-bytes");
+
+      const env: NodeJS.ProcessEnv = {
+        ...process.env,
+        OPENSCOUT_STATE_DIR: stateDir,
+        OPENSCOUT_WEB_PUBLIC_ORIGIN: "http://scout.local",
+      };
+
+      const prompt = buildInvocationAttachmentsPrompt({
+        id: "inv-local-files",
+        requesterId: "operator",
+        requesterNodeId: "node-1",
+        targetAgentId: "agy",
+        action: "consult",
+        task: "why are we getting this error?",
+        conversationId: "dm.operator.agy",
+        messageId: "msg-local-1",
+        ensureAwake: true,
+        stream: false,
+        createdAt: 1,
+        context: {
+          [SCOUT_MESSAGE_ATTACHMENTS_CONTEXT_KEY]: [
+            {
+              id: namedId,
+              mediaType: "image/png",
+              fileName: "1.png",
+              url: `http://scout.local/api/blobs/${namedId}`,
+            },
+            {
+              id: rawId,
+              mediaType: "image/png",
+              fileName: "raw-shot.png",
+              url: `/api/blobs/${rawId}`,
+            },
+            {
+              id: "att-direct",
+              mediaType: "image/png",
+              fileName: "grab.png",
+              blobKey: `local:${directFile}`,
+              url: "/api/channels/c1/attachments/att-direct",
+            },
+            {
+              id: "att-canonical",
+              mediaType: "image/png",
+              fileName: "canonical.png",
+              blob: { sha256, mediaType: "image/png", byteSize: 19 },
+              conversationId: "dm.operator.agy",
+              messageId: "msg-local-1",
+            },
+          ],
+        },
+      }, env);
+
+      expect(prompt).toBeDefined();
+      expect(prompt).toContain(`- 1.png (image/png): ${namedPng}`);
+      const materializedRaw = join(chatBlobDir, "named", rawId, "raw-shot.png");
+      expect(existsSync(materializedRaw)).toBe(true);
+      expect(readFileSync(materializedRaw, "utf8")).toBe("raw-png-bytes");
+      expect(prompt).toContain(`- raw-shot.png (image/png): ${materializedRaw}`);
+      expect(prompt).toContain(`- grab.png (image/png): ${directFile}`);
+      const materializedCanonical = join(chatBlobDir, "named", `sha256-${sha256}`, "canonical.png");
+      expect(existsSync(materializedCanonical)).toBe(true);
+      expect(readFileSync(materializedCanonical, "utf8")).toBe("canonical-png-bytes");
+      expect(prompt).toContain(`- canonical.png (image/png): ${materializedCanonical}`);
+      expect(prompt).toContain("Read the local file path directly");
+      expect(prompt).not.toContain("http://scout.local/api/blobs/");
+      expect(prompt).not.toContain("Fetch/open the attachment URL");
+      expect(prompt).not.toContain("attachment_read(");
+
+      // Remote URLs stay URLs even when the path resembles /api/blobs/<id>.
+      expect(resolveLocalAttachmentPath({
+        id: namedId,
+        mediaType: "image/png",
+        fileName: "1.png",
+        url: `https://example.org/api/blobs/${namedId}`,
+      }, env)).toBeNull();
+
+      // Missing local: pointers must never be promoted into broken /api/blobs/local:... URLs.
+      const missingLocalPrompt = buildInvocationAttachmentsPrompt({
+        id: "inv-missing-local",
+        requesterId: "operator",
+        requesterNodeId: "node-1",
+        targetAgentId: "agy",
+        action: "consult",
+        task: "Check missing file",
+        conversationId: "dm.operator.agy",
+        messageId: "msg-local-2",
+        ensureAwake: true,
+        stream: false,
+        createdAt: 1,
+        context: {
+          [SCOUT_MESSAGE_ATTACHMENTS_CONTEXT_KEY]: [
+            {
+              id: "att-missing",
+              mediaType: "image/png",
+              fileName: "gone.png",
+              blobKey: `local:${join(stateDir, "does-not-exist.png")}`,
+            },
+          ],
+        },
+      }, env);
+      expect(missingLocalPrompt).toBeUndefined();
+
+      // Mixed local + remote attachments include both paths and URLs with a combined instruction.
+      const mixedPrompt = buildInvocationAttachmentsPrompt({
+        id: "inv-mixed",
+        requesterId: "operator",
+        requesterNodeId: "node-1",
+        targetAgentId: "agy",
+        action: "consult",
+        task: "Compare these",
+        conversationId: "dm.operator.agy",
+        messageId: "msg-local-3",
+        ensureAwake: true,
+        stream: false,
+        createdAt: 1,
+        context: {
+          [SCOUT_MESSAGE_ATTACHMENTS_CONTEXT_KEY]: [
+            {
+              id: namedId,
+              mediaType: "image/png",
+              fileName: "1.png",
+              url: `http://scout.local/api/blobs/${namedId}`,
+            },
+            {
+              id: "att-remote",
+              mediaType: "image/png",
+              fileName: "remote.png",
+              url: "https://example.org/remote.png",
+            },
+          ],
+        },
+      }, env);
+      expect(mixedPrompt).toContain(`- 1.png (image/png): ${namedPng}`);
+      expect(mixedPrompt).toContain("- remote.png (image/png): https://example.org/remote.png [attachmentId=att-remote]");
+      expect(mixedPrompt).toContain("Read local file paths directly or fetch/open attachment URLs");
+
+      // Scoutbot keeps its bounded attachment_read contract rather than receiving host file paths.
+      const scoutbotPrompt = buildInvocationAttachmentsPrompt({
+        id: "inv-scoutbot-local",
+        requesterId: "operator",
+        requesterNodeId: "node-1",
+        targetAgentId: "scoutbot",
+        action: "consult",
+        task: "Look at this",
+        conversationId: "c.scoutbot",
+        messageId: "msg-local-4",
+        ensureAwake: true,
+        stream: false,
+        createdAt: 1,
+        context: {
+          [SCOUT_MESSAGE_ATTACHMENTS_CONTEXT_KEY]: [
+            {
+              id: namedId,
+              mediaType: "image/png",
+              fileName: "1.png",
+              url: `http://scout.local/api/blobs/${namedId}`,
+            },
+          ],
+        },
+      }, env);
+      expect(scoutbotPrompt).toContain(`http://scout.local/api/blobs/${namedId}`);
+      expect(scoutbotPrompt).not.toContain(namedPng);
+      expect(scoutbotPrompt).toContain("Use attachment_read with attachmentId");
+    } finally {
+      rmSync(stateDir, { recursive: true, force: true });
     }
   });
 

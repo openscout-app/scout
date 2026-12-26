@@ -140,3 +140,7 @@ Both `scout whoami` and the MCP `whoami` tool surface a compact `crew` summary w
 
 - Only roles that currently resolve to an available local harness or reachable mesh target are advertised.
 - When a session was launched with a role (`OPENSCOUT_CREW_ROLE`), `whoami` includes its `activeSeat` posture so the agent understands the token economics and behavioral expectations of its seat.
+
+## Using Crew Roles in Scout Swarms
+
+Every configured role can also be passed directly to `scout work --swarm` or MCP `work_start` (`--workers architect,worker,systems`, `--synthesize architect`, or `role@host`). See [Scout Swarms](./swarms.md) for execution modes, worktree isolation boundaries, and Scout Board planning.

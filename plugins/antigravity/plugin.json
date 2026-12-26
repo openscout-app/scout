@@ -10,9 +10,9 @@
   "homepage": "https://openscout.app",
   "repository": "https://github.com/openscout-app/scout",
   "suggestedPrompts": [
+    "Preview a Scout Swarm review panel across my configured Scout Crew roles",
+    "Show blocked and ready work on my Scout Board",
     "Show me Scout Radar across all my mesh hosts and peek any active sessions",
-    "Open my Scout Rooms & Inbox and check open operator decisions",
-    "Take a Scout Computer snapshot and let me pin a target point",
     "Show an architecture diagram or before/after preview inline with Scout",
     "Add Kimi to this /swarm as @sc-kimi via Scout"
   ]

@@ -1,11 +1,11 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createHash, createPrivateKey, createPublicKey } from "node:crypto";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { describe, expect, test } from "bun:test";
 import { X509Certificate } from "@peculiar/x509";
 
+import { testTempDir } from "./test-support/temp-directory.js";
 import {
   DEFAULT_TLS_KEY_ALGORITHM,
   issueSelfSignedCertificate,
@@ -17,7 +17,7 @@ import {
 } from "./node-tls-identity.js";
 
 function tempSupportDirectory(): string {
-  return mkdtempSync(join(tmpdir(), "openscout-node-tls-identity-test-"));
+  return testTempDir("openscout-node-tls-identity-test-");
 }
 
 function storedFile(dir: string) {

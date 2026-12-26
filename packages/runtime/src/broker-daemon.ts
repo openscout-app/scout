@@ -1,12 +1,12 @@
 // Must stay the first import: materializes OPENSCOUT_INSTANCE before any module reads paths/ports.
 import { openScoutCheckoutInstanceDefault, openScoutInstanceBootstrap } from "./instance-checkout-bootstrap.js";
-import { agentDirectory, registryValues } from "./registry.js";
+import { actorDirectory, agentDirectory, registryValues } from "./registry.js";
 import type { ScoutAttribution } from "@openscout/protocol";
 import { createSteerRecorder, forwardedSteerReceipt, SqliteSteerIdempotencyStore, type SteerOptions, type SteerReceipt, type SteerResult } from "./broker-steer.js";
 import { LineageProjectionService } from "./lineage/index.js";
 import { createHarnessLoginManager } from "./broker-harness-login.js";
 import { agentThreadForkEndpoints, agentThreadReceipt, createThreadLocks } from "./broker-agent-threads.js";
-import { brokerPrincipalAccess } from "./broker-principal-access.js";
+import { brokerPrincipalAccess, PrincipalAccessError } from "./broker-principal-access.js";
 import { createLoopbackAuthority } from "./loopback-proof.js";
 import { eventsKeyFile, publishLoopbackKey } from "./loopback-key-file.js";
 import { OperatorHubStore } from "./operator-hub.js";
@@ -93,6 +93,7 @@ import {
 } from "./runtime-session-address.js";
 import {
   REPLY_POINTS_CAPABILITY,
+  RUN_CONTRACT_SCHEMA, WORK_COVERAGE_CAPABILITY,
   SCOUT_TASKS_CAPABILITY,
   SCOUT_COORDINATION_CAPABILITY,
   VERCEL_BOARD_ADAPTER_ID,
@@ -126,6 +127,12 @@ import { createSignedNodeCardCache } from "./signed-node-card-cache.js";
 import { DEFAULT_SUPERVISOR_DEADLINES, flightCompletion, nativeActorName, readAgentThreadPin, SCOUT_COMPLETION_CAPABILITY, threadArchivedAt } from "@openscout/protocol";
 import { SCOUT_NODE_STATE_CALLER_TIER_CAPABILITY, SCOUT_SESSION_INPUT_RECEIPTS_CAPABILITY, SCOUT_SESSION_SEARCH_CAPABILITY } from "@openscout/protocol";
 import type { WorkItemRecord } from "@openscout/protocol";
+import { createScoutRuntime } from "@openscout/adapters";
+import { MeshForwarder } from "@openscout/mesh";
+import { createV2HttpMount } from "./v2-http-mount.js";
+import { createV2MeshBridge, loadOrCreateV2MeshIdentity } from "./v2-mesh-bridge.js";
+import { invokeLocalEndpointViaV2, isV2StructuredTransport } from "./v2-invocation-bridge.js";
+import { deliverSessionInputViaV2 } from "./v2-session-input-bridge.js";
 import { deliverInPlace, findCodexTranscript, probeInPlace, probeInPlaceConfirmed } from "./in-place/deliver.js";
 import { NativePermissionRequests } from "./native-permission.js";
 import { isolatedCodexPermissionMetadata } from "./permission-policy.js";
@@ -1991,7 +1998,7 @@ const localNode: NodeDefinition = {
   webHost: localWebHost,
   ...(localIrohEntrypoint ? { meshEntrypoints: [localIrohEntrypoint] } : {}),
   tailnetName,
-  capabilities: [...(routeAliasDatabase ? [SCOUT_COORDINATION_CAPABILITY] : []), SCOUT_TASKS_CAPABILITY, SCOUT_COMPLETION_CAPABILITY, REPLY_POINTS_CAPABILITY, "broker", "mesh", "local_runtime", SCOUT_SESSION_INPUT_RECEIPTS_CAPABILITY, SCOUT_SESSION_SEARCH_CAPABILITY, SCOUT_NODE_STATE_CALLER_TIER_CAPABILITY],
+  capabilities: [...(routeAliasDatabase ? [SCOUT_COORDINATION_CAPABILITY] : []), RUN_CONTRACT_SCHEMA, WORK_COVERAGE_CAPABILITY, SCOUT_TASKS_CAPABILITY, SCOUT_COMPLETION_CAPABILITY, REPLY_POINTS_CAPABILITY, "broker", "mesh", "local_runtime", SCOUT_SESSION_INPUT_RECEIPTS_CAPABILITY, SCOUT_SESSION_SEARCH_CAPABILITY, SCOUT_NODE_STATE_CALLER_TIER_CAPABILITY],
   registeredAt: Date.now(),
   lastSeenAt: Date.now(),
 };
@@ -3586,6 +3593,70 @@ const sandboxManager = new SandboxManager({
   ],
 });
 
+let v2Runtime: ReturnType<typeof createScoutRuntime> | null = null;
+let v2MeshBridge: ReturnType<typeof createV2MeshBridge> | null = null;
+let v2HttpMount: ReturnType<typeof createV2HttpMount> | null = null;
+try {
+  const v2MeshIdentity = loadOrCreateV2MeshIdentity(nodeId, join(controlHome, "v2-mesh-identity.json"));
+  v2Runtime = createScoutRuntime({
+    localNodeId: nodeId,
+    storePath: join(controlHome, "v2-routing.sqlite"),
+    forwarder: new MeshForwarder({ identity: v2MeshIdentity }),
+    onlyInstalledAcp: false,
+  });
+  const v2MeshListenPort = process.env.OPENSCOUT_V2_MESH_PORT
+    ? Number.parseInt(process.env.OPENSCOUT_V2_MESH_PORT, 10)
+    : undefined;
+  v2MeshBridge = createV2MeshBridge({
+    nodeId,
+    identityFilePath: join(controlHome, "v2-mesh-identity.json"),
+    runtime: v2Runtime,
+    ...(typeof v2MeshListenPort === "number" && Number.isFinite(v2MeshListenPort) ? { listenPort: v2MeshListenPort } : {}),
+  });
+  v2HttpMount = createV2HttpMount({
+    pipeline: v2Runtime.pipeline,
+    authorizeRequest: (req, pathname) => {
+      let access: ReturnType<typeof brokerPrincipalAccess>;
+      try {
+        access = brokerPrincipalAccess(req as never, pathname, operatorHub, verifyTurnCredentialHere);
+      } catch (error) {
+        return {
+          ok: false,
+          status: error instanceof PrincipalAccessError ? error.status : 503,
+          error: error instanceof PrincipalAccessError ? error.code : "principal_policy_unavailable",
+        };
+      }
+      if (
+        access.claims
+        && (access.claims.agentId === operatorActorId
+          || access.claims.agentId === "operator"
+          || actorDirectory(runtime.peek().actors ?? {})[access.claims.agentId]?.kind === "person")
+      ) {
+        return { ok: false, status: 403, error: "turn_agent_required" };
+      }
+      const tc = req.transportContext as { scoped?: boolean; guest?: unknown; peer?: unknown; transport?: string } | undefined;
+      if (tc?.scoped) return { ok: false, status: 403, error: "access_denied" };
+      if (tc && (tc.guest || tc.peer || (tc.transport && !["unix-socket", "loopback"].includes(tc.transport)))) {
+        return { ok: false, status: 403, error: "local_only" };
+      }
+      return { ok: true };
+    },
+    authorizeGateAnswer: (req, requestedSenderId) => {
+      if (!brokerAttributionRequiresOperator((req as { transportContext?: never }).transportContext)) {
+        return { ok: false, status: 403, error: "operator_attribution_required" };
+      }
+      return { ok: true, senderId: requestedSenderId || operatorActorId };
+    },
+  });
+} catch (v2BootError) {
+  console.warn(
+    `[broker] v2 runtime initialized in degraded fallback mode: ${v2BootError instanceof Error ? v2BootError.message : String(v2BootError)}`,
+  );
+  v2Runtime = null;
+  v2MeshBridge = null;
+  v2HttpMount = null;
+}
+
 const localInvocationService = new BrokerLocalInvocationService({
   launchAdmission: macHostLaunchAdmission,
   pendingTaskFollowups: id => journal.pendingTaskFollowups(id),
@@ -3619,7 +3690,13 @@ const localInvocationService = new BrokerLocalInvocationService({
   scoutbotReplyProvenanceMetadata,
   invokePairingSessionEndpoint,
   invokeA2AHttpEndpoint,
-  invokeLocalAgentEndpoint,
+  invokeLocalAgentEndpoint: (endpoint, invocation, hooks) =>
+    v2Runtime && process.env.OPENSCOUT_V2_LOCAL_INVOCATION === "1" && isV2StructuredTransport(endpoint.transport)
+      ? invokeLocalEndpointViaV2(endpoint, invocation, hooks, {
+          runtime: v2Runtime,
+          fallbackInvoke: invokeLocalAgentEndpoint,
+        })
+      : invokeLocalAgentEndpoint(endpoint, invocation, hooks),
   sandboxManager,
   hostWorkloadPolicy,
   attachSandboxReceiptToFlight,
@@ -5449,7 +5526,11 @@ const deliveryAcceptanceService: BrokerDeliveryAcceptanceService = new BrokerDel
     for (const peer of peers) if (peer.id !== nodeId && !peer.capabilities?.includes(SCOUT_TASKS_CAPABILITY))
       throw new Error(`target runtime does not advertise ${SCOUT_TASKS_CAPABILITY}; upgrade it before dispatch`);
   },
-  submitSessionInput: input => deliverInPlace({ ...input, requireExactHarness: true }),
+  submitSessionInput: input => deliverSessionInputViaV2(input, {
+    nodeId,
+    pipeline: v2Runtime?.pipeline,
+    fallbackSubmit: next => deliverInPlace({ ...next, requireExactHarness: true }),
+  }),
   upsertSessionInputActor: upsertActorDurably,
   commandAdmission,
   readAcceptedMessage: id => runtime.readMessage(id),
@@ -7882,7 +7963,7 @@ workOrchestrator = routeAliasDatabase
       acceptDelivery: (request) => deliveryAcceptanceService.accept(request),
       cancelFlight: cancelWorkPlanFlight,
       prepareWorkerWorktree: createGitBakeoffWorktreePreparer(),
-      upsertWorkItem: async (record) => { await recordCollaborationDurably(record); },
+      upsertWorkItem: async (record) => { await recordCollaborationDurably(record, { planRoot: true }); },
       getWorkItem: (workId) => runtime.collaborationRecord(workId),
       getFlight: (flightId) => {
         const found = journal.getFlight(flightId) ?? runtime.flight(flightId);
@@ -8553,6 +8634,9 @@ async function routeBrokerHttpRequest(
       return;
     }
   }
+  if (v2HttpMount && await v2HttpMount(request as never, response as never, unixListener)) {
+    return;
+  }
   if (spineBridge && await spineBridge.handleNodeRequest(request, response)) {
     return;
   }
@@ -9121,6 +9205,8 @@ async function shutdownBroker(exitCode = 0, detail = "broker shutdown"): Promise
   meshPeerLinks?.stop();
   memoryRadar.close();
   await nativePermissions.close().catch(() => undefined);
+  await v2MeshBridge?.shutdown().catch(() => undefined);
+  await v2Runtime?.shutdown().catch(() => undefined);
   await slackWorkerSupervisor?.stop();
   await observerSupervisor.stop();
   await vercelBoardService?.stop();

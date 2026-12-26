@@ -1,6 +1,6 @@
 # Semantic Spec Index
 
-Verified: 2026-06-19
+Verified: 2026-12-26
 
 Dense agent-oriented subsystem specs. Read the relevant file before extending that area.
 
@@ -9,9 +9,14 @@ Not governance docs. Not proposals. Compressed ontology + invariants.
 | Spec | Scope |
 |---|---|
 | [README.agent.md](./README.agent.md) | repo entry, paths, non-negotiables |
+| [failed-runs.agent.md](./failed-runs.agent.md) | terminal failure, reconciliation and retry |
+| [posts.agent.md](./posts.agent.md) | agent posts to the Feed |
+| [shows.agent.md](./shows.agent.md) | agent-selected media and documents |
+| [spine-and-memory.agent.md](./spine-and-memory.agent.md) | record authority, residency and scoped memory |
+| [permissions-and-hub.agent.md](./permissions-and-hub.agent.md) | continuation policy, hooks and decision audit |
 | [broker.agent.md](./broker.agent.md) | canonical writer, records, routing outcomes |
-| [otlp.agent.md](./otlp.agent.md) | opt-in OTLP receiver, sanitization, bounded inspection and lifecycle |
-| [scout-comms.agent.md](./scout-comms.agent.md) | CLI/MCP workflows, send vs ask |
+| [otlp.agent.md](./otlp.agent.md) | default-on OTLP receiver (without local admin key), sanitization, bounded inspection and lifecycle |
+| [scout-comms.agent.md](./scout-comms.agent.md) | CLI/MCP workflows, ask --fyi vs ask |
 | [decision-cards.agent.md](./decision-cards.agent.md) | operator ask cards: agent, synthesized and permission; answers and reads |
 | [scout-chat.agent.md](./scout-chat.agent.md) | chat invites: what joining does, trust model, `chat info` |
 | [runtime-sessions.agent.md](./runtime-sessions.agent.md) | agent/session/endpoint lifecycle |

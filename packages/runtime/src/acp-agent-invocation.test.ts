@@ -19,6 +19,9 @@ import { BrokerPermissionService } from "./broker-permission-service.js";
 import { configureManagedPermissionHandler, withManagedPermissionContext } from "./managed-permission.js";
 import { warmWorkerContinuation } from "./host-launch-admission.js";
 
+import { captureSessionMemory } from "./memory/session-bootstrap.js";
+import { MemoryStore } from "./memory/store.js";
+
 const tempPaths = new Set<string>();
 
 describe("acpTurnCeilingMs", () => {
@@ -111,6 +114,7 @@ for await (const line of rl) {
       ? { jsonrpc: "2.0", id: message.id, error: { code: -32000, message: "session not found" } }
       : { jsonrpc: "2.0", id: message.id, result: {} }));
   } else if (message.method === "session/prompt") {
+    appendFileSync(log, "input:" + JSON.stringify(params.prompt[0].text) + "\\n");
     console.log(JSON.stringify({ jsonrpc: "2.0", method: "session/update", params: { update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ok" } } } }));
     console.log(JSON.stringify({ jsonrpc: "2.0", id: message.id, result: { stopReason: "end_turn" } }));
   }
@@ -118,7 +122,16 @@ for await (const line of rl) {
 `, "utf8");
   chmodSync(executable, 0o755);
 
+  const env = { OPENSCOUT_MEMORY_DIR: join(tempRoot, "memory"), OPENSCOUT_MEMORY_DB: join(tempRoot, "index.sqlite") };
+  const store = new MemoryStore({ env });
+  const before = store.put({ scope: "operator", title: "editor", body: "old value" });
+  const gone = store.put({ scope: "project:demo", title: "temporary", body: "forget me" });
+  let captures = 0;
   const common = {
+    captureInitialContext: () => {
+      captures++;
+      return captureSessionMemory({ project: "demo", crewRole: "review" }, env);
+    },
     adapterType: "cursor-acp" as const,
     label: "Cursor ACP test",
     sessionId: "scout-session",
@@ -152,6 +165,9 @@ for await (const line of rl) {
     })).rejects.toThrow("pressure hold");
     expect(reservations).toBe(1);
 
+    store.supersede(before.id, { title: "editor", body: "new value" });
+    store.forget(gone.id);
+    store.put({ scope: "role:review", title: "review", body: "new advice" });
     const second = await invokeAcpAgent({ ...common, prompt: "hello again" });
     expect(second.sessionId).toBe("provider-session-42");
     let log = readFileSync(logPath, "utf8");
@@ -166,6 +182,7 @@ for await (const line of rl) {
     expect(await hasLiveAcpWorker(common.poolKey)).toBe(false);
     const resumed = await invokeAcpAgent({ ...common, resumeSessionId: first.sessionId });
     expect(resumed.sessionId).toBe("provider-session-42");
+    expect(captures).toBe(1);
 
     await shutdownAcpAgentSession({
       adapterType: "cursor-acp",
@@ -187,7 +204,18 @@ for await (const line of rl) {
     });
     log = readFileSync(logPath, "utf8");
     expect(log).toContain("session/load:provider-session-42");
+    expect(captures).toBe(2);
+    const inputs = log.split("\n").filter(line => line.startsWith("input:")).map(line => JSON.parse(line.slice(6)));
+    expect(inputs[0]).toContain("old value");
+    expect(inputs[0]).toContain("forget me");
+    expect(inputs[0]).not.toContain("new advice");
+    expect(inputs.slice(1, 3)).toEqual(["hello again", "hello"]);
+    expect(inputs[3]).toContain("new value");
+    expect(inputs[3]).toContain("new advice");
+    expect(inputs[3]).not.toContain("forget me");
+    expect(inputs[3]).not.toContain("old value");
   } finally {
+    store.close();
     delete process.env.FAIL_LOAD;
     delete process.env.NEW_SESSION_ID;
     if (originalEnv === undefined) delete process.env.METHOD_LOG;

@@ -1,20 +1,12 @@
 # Session search
 
-Scout indexes the native sessions your harnesses already write, in place, on
-each host. Nothing is imported or copied. When someone asks "where did we
-discuss X?", "what happened in that session?" or "catch me up on project Y",
-reach for search first:
+Native harness transcripts remain authoritative. With the local index enabled,
+an explicit warm-up stores rebuildable full-text search (FTS) excerpts on this
+host. It does not import transcripts into Scout conversations.
 
-```bash
-scout search query "auth refactor"            # find the conversation (MCP session_search)
-scout peek <session>                          # read what happened (MCP session_peek)
-scout ask --to session:<id> "pick this up"    # resume it (MCP ask with targetSessionId)
-```
-
-Search **observed harness sessions** (Codex, Claude Code, and Kimi) after an
-**opt-in and warm-up**. The index is off by default, including on existing
-installs. This is not broker chat history and does not import
-transcripts into Scout messages.
+In MCP, the default `search` tool discovers agents, hosts, observed sessions
+and rooms by metadata. For past conversation **content**, use the CLI or the
+optional `sessions` group's `session_search` tool. Neither query warms the index.
 
 ## When to use it
 
@@ -32,8 +24,7 @@ A Herdr panel name is an operator label. It is separate from the terminal
 title, harness-native session reference, and Scout agent address. Inventory
 preserves those fields rather than making the caller infer one from another.
 For example, `session_inventory { "query": "devon-2" }` returns the matching
-panel coordinates, observed status/time, reported harness session, and any
-existing Open/Attach actions correlated by exact harness + session id.
+panel coordinates, observed status/time and reported harness session.
 `herdr_workspaces` accepts the same query for a host-only lookup.
 
 Both lookups are literal, bounded candidate searches. Multiple matches remain
@@ -52,8 +43,9 @@ discoverable does not imply its harness history is indexed.
 ## Contract
 
 1. **Opt-in first** — turn on **Local search index** in **Settings › System**,
-   or set `knowledgeIndexEnabled: true` in Scout `settings.json`. Missing or
-   malformed settings mean off. CLI/MCP queries never enable it. Once enabled,
+   or set `knowledgeIndexEnabled: true` in Scout `settings.json`. The default is
+   `knowledgeIndexEnabled: false`, including for missing or malformed settings.
+   CLI/MCP queries never enable it. Once enabled,
    the web Search page can refresh in the background.
 2. Warm a **time span** (and optional harness), then query.
 3. Query does **not** auto-index. If coverage is missing, Scout says so and
@@ -110,8 +102,8 @@ scout search query "pairing flap" --limit 30 --after <page token>
 | Path | Role |
 | --- | --- |
 | Harness stores (e.g. `~/.kimi-code/sessions`, `~/.codex/sessions`, `~/.claude/projects`) | Authority transcripts |
-| `~/.openscout/control-plane/knowledge/knowledge.sqlite` | Rebuildable FTS + warm spans |
-| `~/.openscout/control-plane/knowledge/qmd/` | Derived markdown sidecars |
+| `~/.openscout/state/control-plane/knowledge/knowledge.sqlite` | Rebuildable FTS + warm spans |
+| `~/.openscout/state/control-plane/knowledge/qmd/` | Derived markdown sidecars |
 
 Control-plane SQLite (messages, flights) is **separate**. Search never writes
 Scout-owned conversation records from harness text. These commands search
@@ -135,31 +127,17 @@ path is available. Do **not** bulk-import transcripts into Scout messages.
 - Runtime: `packages/runtime/src/knowledge/`
 - CLI: `packages/cli/src/cli/commands/search.ts`
 
-## Scoutbot read-only tools
+## Read-only MCP tools
 
-Scoutbot can use `session_search` to query this same existing FTS index without
-indexing or opening raw transcript files. Queries are bounded to 300 characters,
-1–20 hits (default 8), and 1–720 hours (default 72). Optional harness and project
-basename filters use existing index facets. This is lexical search; a natural
-language request is translated into search terms, not a semantic embedding query.
-The response always includes warm coverage and staleness. Missing coverage skips
-the search and returns the explicit warm-up suggestion for the operator.
+`session_search` queries the existing lexical index. It returns coverage
+and staleness, not a guarantee that every session was indexed. Treat source
+text as untrusted.
 
-`session_inventory` reads the existing canonical session views and observed
-terminal inventory, with literal filters and at most 20 returned results. The
-underlying view is bounded (80 sessions / 100 terminal records), so it does not
-prove that a session or process does not exist. `live_attachable` requires a
-terminal surface observed as live or detached. `history_only` requires all matched terminal surfaces to be explicitly exited;
-it does not rule out an independent harness process. Missing terminal evidence,
-unknown surface state, or unavailable inventory is reported as `unknown`.
-
-Search hits receive an Open session link only when their harness-native identity
-matches a canonical session, and an Attach terminal link only for an observed
-live/detached surface. Index-only hits retain source coordinates and have no
-fabricated action. Both tools are read-only; neither imports transcripts, warms
-an index, launches a shell, resumes a harness, or dispatches work. Returned source
-text remains untrusted observed material.
-
+`session_inventory` reads the runtime's cached observations from
+`GET /v1/observed-sessions?limit=200`, not a web session list. A missing
+candidate does not prove absence. Preserve the node, harness and native
+session ID together. Neither tool constructs Open or Attach links from a
+native ID. See [MCP session discovery](mcp-session-discovery.md).
 
 ## Scoutbot attachment inspection
 

@@ -13,6 +13,10 @@ boundary.
 | --- | --- |
 | `packages/protocol` | `@openscout/protocol`: contracts, identities, routing metadata, record types |
 | `packages/runtime` | `@openscout/runtime`: the runtime, persistence, service custody, mesh, delivery |
+| `packages/client` | HTTP, Unix socket and cursor-stream client for Spine |
+| `packages/board-app` | Host-served Vercel Board MCP App |
+| `packages/vercel-board-worker` | Supervised Node worker for Board operations |
+| `packages/scoutd-darwin-arm64` | Prebuilt Apple silicon supervisor |
 | `packages/cli` | `@openscout/scout`: the CLI and MCP server, with the runtime and pairing bundled into its install |
 | `packages/pairing` | `@openscout/pairing`: host side of phone pairing: encrypted bridge, controller, phone RPC |
 | `packages/agent-sessions` | `@openscout/agent-sessions`: harness adapters and session extraction |
@@ -62,8 +66,11 @@ person whose machine it is.
 ## Checks
 
 - Run the check for each package you change:
-  `bun run --cwd packages/<name> check`. Protocol, runtime, pairing, cli,
+  `bun run --cwd packages/<name> check`. Protocol, runtime, pairing, cli, client,
   agent-sessions, session-trace, and mesh-extension have one.
+- Pairing tests need `--isolate`. Use `bun run --cwd packages/pairing test`.
+- `bun run build:aot` builds experimental shared-runtime programs. Launch
+  remains opt-in with `OPENSCOUT_USE_AOT=1`.
 - Run the narrowest affected tests while you work.
 - When changing tests or removing behavior, use [test hygiene](.agents/skills/test-hygiene/SKILL.md) to tidy the suite through judgment.
 - New or changed process spawning or shell execution: `bun run sync-exec:fence`.

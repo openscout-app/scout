@@ -32,6 +32,7 @@ Both are `local` tier, like `/v1/work/board`.
 
 ```text
 BoardRead {
+  filter?, filterCounts?, page?,
   board: { id, name, version, hash, description|null },
   columns: [{ id, name, state, purpose|null }],          // lifecycle order
   transitions: [{ from, to, name|null }],                // from may be "*"
@@ -41,7 +42,8 @@ BoardRead {
 BoardCard {
   workId, column, revision, reviewPending, next,         // placement
   title, summary|null, state, acceptanceState, priority|null,
-  ownerId|null, ownerName|null, nextMoveOwnerId|null, nextMoveOwnerName|null,
+  filters?, waitingOn?, claim|null, swarm?|null,
+  ownerId|null, ownerName|null, ownerHarness|null, nextMoveOwnerId|null, nextMoveOwnerName|null,
   conversationId|null, parentId|null, parentTitle|null,
   createdAt, updatedAt, lastMeaningfulAt, lastMeaningfulSummary|null,
   source: { adapterId, instanceId, workItemId, url|null }|null,
@@ -49,6 +51,11 @@ BoardCard {
 }
 ```
 
+- `filter` selects `blocked`, `ready` or `claimed`. `filterCounts` counts
+  matches before filtering and paging. Card `filters` can overlap: an item
+  with a `waitingOn` description can still have a live lease.
+- `ownerHarness` is null for people or unknown agents. Optional `swarm`
+  describes the dependency graph, feedback loops, context and checkpoints.
 - Placement fields come from the lifecycle service. They match
   `/v1/work/board`: `column` is the station, and `next` lists the stations a
   move can name.
@@ -84,7 +91,7 @@ BoardCard {
 ## Invariants
 
 - The runtime is the only producer. Boards read the live registry
-  (`runtime.peek()`) and the journal's collaboration events. They write
+  (`runtime.peek()`) and collaboration events from the Spine store. They write
   nothing.
 - One read makes one pass over the named items' events, invocations and
   flights. It never makes a pass for each card.
@@ -97,7 +104,7 @@ BoardCard {
 | `packages/protocol/src/broker-routes.ts` | `scoutBrokerPaths.v1.boards`, `scoutBrokerBoardPath` |
 | `packages/runtime/src/broker-boards.ts` | `BrokerBoardService`, `joinBoard` |
 | `packages/runtime/src/broker-work-lifecycles.ts` | placements (`board`) that the read joins |
-| `packages/runtime/src/broker-journal.ts` | `latestCollaborationEvents` |
+| `packages/runtime/src/spine-broker-store.ts` | `latestCollaborationEvents` |
 
 ## Verification
 

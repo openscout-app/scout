@@ -374,7 +374,7 @@ export function renderHostSetupHelp(host: SetupHostId): string {
     "",
     "What it configures:",
     ...(spec.skillTargetIds.length > 0
-      ? ["  - Bundled Scout skills (scout, scout-computer, scout-skills)"]
+      ? ["  - Bundled Scout skills (scout, scout-computer, scout-skills, scout-swarm)"]
       : []),
     ...(spec.mcpHost ? [`  - Scout MCP server registration (${spec.label})`] : []),
     ...(spec.hasStatusline ? ["  - Claude Code statusline bridge"] : []),
@@ -627,7 +627,7 @@ export async function runHostSetup(
   const home = deps.homeDirectory ?? env.HOME?.trim() ?? homedir();
   const nextSteps: string[] = [];
 
-  // 1. Bundled skills (scout, scout-computer, scout-skills)
+  // 1. Bundled skills (scout, scout-computer, scout-skills, scout-swarm)
   let skillsResult: HostSetupReport["skills"];
   if (spec.skillTargetIds.length > 0) {
     const report = await (deps.installSkills ?? installScoutSkillToHarnesses)({

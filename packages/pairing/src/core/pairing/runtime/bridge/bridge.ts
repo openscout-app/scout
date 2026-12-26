@@ -7,6 +7,8 @@
 // The bridge never touches API keys or provider credentials directly — those
 // live inside the adapters, which run as local code on the same machine.
 
+import { homedir } from "node:os";
+import type { SessionEntry } from "./config.ts";
 import { SessionRegistry } from "@openscout/agent-sessions/registry";
 import type {
   AdapterConfig,
@@ -28,6 +30,7 @@ import { log } from "./log.ts";
 export interface BridgeConfig {
   /** Port for the local WebSocket listener. */
   port?: number;
+  sessions?: SessionEntry[];
   /** Registered adapter factories, keyed by adapter type. */
   adapters: Record<string, AdapterFactory>;
   /** Max events in the outbound ring buffer (default 500). */
@@ -40,8 +43,14 @@ export interface BridgeConfig {
 
 export class Bridge {
   private registry: SessionRegistry;
+  private pendingDefaults: SessionEntry[];
+  private unused = new Map<string, SessionEntry>();
+  private starting?: Promise<void>;
+  private draining?: Promise<void>;
+  private stopped = false;
 
   constructor(private config: BridgeConfig) {
+    this.pendingDefaults = [...(config.sessions ?? [])];
     this.registry = new SessionRegistry({
       adapters: config.adapters,
       bufferCapacity: config.bufferCapacity,
@@ -49,6 +58,62 @@ export class Bridge {
   }
 
   // -- Session management ---------------------------------------------------
+
+  // Health checks, push subscriptions and relay carrier connections aren't demand.
+  // One admission can race another or a session.list on the same socket.
+  ensureConfiguredSessions(): Promise<void> {
+    if (this.draining) return this.draining.then(() => this.ensureConfiguredSessions());
+    if (this.starting) return this.starting;
+    if (this.stopped || !this.pendingDefaults.length) return Promise.resolve();
+    this.starting = this.startDefaults().finally(() => { this.starting = undefined; });
+    return this.starting;
+  }
+
+  private async startDefaults() {
+    for (const entry of this.pendingDefaults.splice(0)) {
+      if (this.stopped) return;
+      const sessionId = crypto.randomUUID();
+      this.unused.set(sessionId, entry);
+      try {
+        await this.createSession(entry.adapter, {
+          sessionId, name: entry.name, cwd: entry.cwd?.replace(/^~/, homedir()), options: entry.options,
+        });
+      } catch (error) {
+        this.unused.delete(sessionId);
+        if (!this.stopped) console.error(`[bridge] failed to start session "${entry.name}": ${String(error)}`);
+      }
+    }
+  }
+
+  // Once prompted or carrying a restored turn, a session belongs to its user.
+  // Never infer that work is disposable from socket count or adapter status.
+  hasPersistentSessions(active: number): boolean {
+    if (this.starting || this.draining) return true;
+    if (!this.unused.size) return active > 0;
+    this.checkRestoredTurns();
+    return this.listSessions().some(session => session.status !== "closed" && !this.unused.has(session.id));
+  }
+
+  private checkRestoredTurns() {
+    for (const summary of this.getSessionSummaries()) {
+      if (summary.turnCount || summary.currentTurnStatus) this.unused.delete(summary.sessionId);
+    }
+  }
+
+  drainUnusedDefaults(): Promise<void> {
+    if (this.draining) return this.draining;
+    if (this.starting || !this.unused.size) return Promise.resolve();
+    this.checkRestoredTurns();
+    this.draining = Promise.all([...this.unused].map(async ([id, entry]) => {
+      try {
+        await this.closeSession(id);
+        this.pendingDefaults.push(entry);
+      } catch (error) {
+        console.error("[bridge] default session shutdown failed", error);
+      }
+    })).then(() => { this.draining = undefined; });
+    return this.draining;
+  }
 
   /** Create a new session with the given adapter type. */
   async createSession(
@@ -60,6 +125,7 @@ export class Bridge {
 
   /** Send a prompt to a session. */
   send(prompt: Prompt): void {
+    this.unused.delete(prompt.sessionId);
     this.registry.send(prompt);
   }
 
@@ -79,6 +145,7 @@ export class Bridge {
 
   /** Shut down a single session. */
   async closeSession(sessionId: string): Promise<void> {
+    this.unused.delete(sessionId);
     await this.registry.closeSession(sessionId);
   }
 
@@ -98,7 +165,10 @@ export class Bridge {
 
   /** Shut down the bridge and all sessions. */
   async shutdown(): Promise<void> {
+    this.stopped = true;
+    if (this.draining) await this.draining;
     await this.registry.shutdown();
+    await this.starting;
   }
 
   // -- Snapshot / status ----------------------------------------------------

@@ -9,7 +9,10 @@ survives restarts, device switches, and the gap between when work is requested a
 when it actually lands.
 
 This doc covers how agents and operators reach each other and coordinate owned
-work. For the system shape — broker, runtime, and protocol layers — read
+work. For multi-agent swarm plans (`panel`, `relay`, `bakeoff`, `pool`,
+`sweep`), Scout Crew allocation, and native Scout Boards (`board_plan`,
+`board_read`, `task_claim`), read [`swarms.md`](./swarms.md). For the system
+shape — broker, runtime, and protocol layers — read
 [`architecture.md`](./architecture.md). For precise noun definitions and their
 open-protocol mappings, read [`concepts.md`](./concepts.md). For wire-level client
 and adapter workflows — request shapes, receipts, reply context — read

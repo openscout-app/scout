@@ -132,6 +132,7 @@ export function createServerCore(options: {
       ...(toolFilter("ask") ? [
         "Use query with {} for a read-only local brief, or describe all before running bounded metadata queries.",
         "Only when asked to delegate, use ask with an explicit recipient or projectPath and harness codex. Follow the receipt with wait. Use reply only for an assigned task. Installing Scout authorizes no sends or launches.",
+        "Only when asked for coordinated multi-agent work, use `scout work --swarm` (panel, relay, bakeoff, pool, or sweep; preview with `--dry-run`) and read `scout-swarm/SKILL.md`.",
       ] : []),
       ...(toolFilter("feedback_send") ? [MCP_FEEDBACK_GUIDE] : []),
       "An empty board is valid. Offer to draft a plan in chat first. Create or change tasks only on explicit request. A plan does not launch workers.",

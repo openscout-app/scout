@@ -314,7 +314,10 @@ describe("setup inventory", () => {
     const installs = await readManagedInstalls();
     const skillInstalls = installs.filter((entry) => entry.name === "scout-skill");
     const scoutSkillsInstalls = installs.filter((entry) => entry.name === "scout-skills-skill");
+    const scoutSwarmInstalls = installs.filter((entry) => entry.name === "scout-swarm-skill");
     expect(scoutSkillsInstalls.some((entry) => entry.harness === "claude" && entry.targetPath?.endsWith("/.claude/skills/scout-skills/SKILL.md"))).toBe(true);
+    expect(scoutSwarmInstalls.some((entry) => entry.harness === "claude" && entry.targetPath?.endsWith("/.claude/skills/scout-swarm/SKILL.md"))).toBe(true);
+    expect(scoutSwarmInstalls.some((entry) => entry.harness === "codex" && entry.targetPath?.endsWith("/.agents/skills/scout-swarm/SKILL.md"))).toBe(true);
     expect(skillInstalls.map((entry) => entry.harness).filter(Boolean).sort()).toEqual([
       "claude",
       "codex",

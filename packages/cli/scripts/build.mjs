@@ -136,9 +136,11 @@ const pairingBuild = spawnSync("bun", ["run", "--cwd", resolve(repoRoot, "packag
 });
 if ((pairingBuild.status ?? 1) !== 0) process.exit(pairingBuild.status ?? 1);
 
-// Build all Bun-targeted CLI, pairing, indexing, and daemon entrypoints in ONE
-// shared `--splitting --minify` graph so @openscout/runtime, agent-sessions,
-// protocol, pairing, zod, and shared deps are emitted once instead of 5+ times.
+// Build the CLI, statusline, pairing controller, and broker daemon in ONE
+// shared `--splitting --minify` graph so lazy command/adapter/tail chunks and
+// shared @openscout/runtime, protocol, pairing, and zod code are emitted once.
+// Small self-contained daemon/worker scripts are bundled standalone below so
+// they do not splinter the shared chunk graph into dozens of extra cross-chunks.
 // Keep chunks flat in dist/ so sibling relative assets (./mcp-apps/*,
 // ./board-view.html, ./board-app.mjs, ./drizzle, ./mobile-read-worker-entry.js)
 // resolve identically from any chunk.
@@ -151,42 +153,8 @@ const bunStagedEntries = [
     `export * from ${JSON.stringify(resolve(repoRoot, "packages/pairing/src/pairing-runtime-controller.ts"))};\n`,
   ],
   [
-    "mobile-read-worker-entry.ts",
-    `export * from ${JSON.stringify(resolve(repoRoot, "packages/pairing/src/db/mobile-read-worker-entry.ts"))};\n`,
-  ],
-  [
-    "knowledge-index-child.ts",
-    `export * from ${JSON.stringify(resolve(repoRoot, "packages/runtime/src/knowledge-index-child.ts"))};\n`,
-  ],
-  [
-    "runtime/base-daemon.ts",
-    `export * from ${JSON.stringify(resolve(repoRoot, "packages/runtime/src/base-daemon.ts"))};\n`,
-  ],
-  [
     "runtime/broker-daemon.ts",
     `export * from ${JSON.stringify(resolve(repoRoot, "packages/runtime/src/broker-daemon.ts"))};\n`,
-  ],
-  [
-    "runtime/room-listening-daemon.ts",
-    `export * from ${JSON.stringify(resolve(repoRoot, "packages/runtime/src/room-listening-daemon.ts"))};\n`,
-  ],
-  [
-    "runtime/broker-process-manager.ts",
-    [
-      `export * from ${JSON.stringify(resolve(repoRoot, "packages/runtime/src/broker-process-manager.ts"))};`,
-      `import { isBrokerServiceEntrypoint, runBrokerServiceMain } from ${JSON.stringify(resolve(repoRoot, "packages/runtime/src/broker-process-manager.ts"))};`,
-      `if (isBrokerServiceEntrypoint(import.meta.url, process.argv[1])) {`,
-      `  runBrokerServiceMain().catch((error) => {`,
-      `    console.error(error instanceof Error ? error.message : String(error));`,
-      `    process.exit(1);`,
-      `  });`,
-      `}`,
-      "",
-    ].join("\n"),
-  ],
-  [
-    "runtime/mesh-discover.ts",
-    `export * from ${JSON.stringify(resolve(repoRoot, "packages/runtime/src/mesh-discover.ts"))};\n`,
   ],
 ];
 const bunEntryPaths = [];
@@ -226,26 +194,48 @@ if ((result.status ?? 1) !== 0) {
   process.exit(result.status ?? 1);
 }
 
-// Standalone tiny worker entries stay isolated so they do not pull runtime
-// chunks into worker threads. The lean profile serves query out of
-// the box, so its isolated QuickJS worker must also ship in a clean install.
+// Standalone small daemon and worker entries stay isolated so they do not pull
+// extra cross-entry intersection chunks into the shared CLI splitting graph.
+// The lean profile serves query out of the box, so its isolated QuickJS worker
+// must also ship in a clean install.
 mkdirSync(runtimeOutputDirectory, { recursive: true });
-for (const [label, source, output] of [
-  ["read-only query sandbox", "task-callback-sandbox-worker-entry.ts", "task-callback-sandbox-worker-entry.js"],
-  ["health responder worker", "broker-health-responder-worker-entry.ts", "broker-health-responder-worker-entry.js"],
-  ["WAL checkpointer worker", "sqlite-wal-checkpointer-worker-entry.ts", "sqlite-wal-checkpointer-worker-entry.js"],
+const brokerServiceStagedEntry = resolve(entrypointsStagingDirectory, "standalone", "broker-process-manager.ts");
+mkdirSync(dirname(brokerServiceStagedEntry), { recursive: true });
+writeFileSync(
+  brokerServiceStagedEntry,
+  [
+    `export * from ${JSON.stringify(resolve(repoRoot, "packages/runtime/src/broker-process-manager.ts"))};`,
+    `import { isBrokerServiceEntrypoint, runBrokerServiceMain } from ${JSON.stringify(resolve(repoRoot, "packages/runtime/src/broker-process-manager.ts"))};`,
+    `if (isBrokerServiceEntrypoint(import.meta.url, process.argv[1])) {`,
+    `  runBrokerServiceMain().catch((error) => {`,
+    `    console.error(error instanceof Error ? error.message : String(error));`,
+    `    process.exit(1);`,
+    `  });`,
+    `}`,
+    "",
+  ].join("\n"),
+  "utf8",
+);
+for (const [label, entryPath, outPath] of [
+  ["mobile read worker", resolve(repoRoot, "packages/pairing/src/db/mobile-read-worker-entry.ts"), resolve(outputDirectory, "mobile-read-worker-entry.mjs")],
+  ["knowledge index child", resolve(repoRoot, "packages/runtime/src/knowledge-index-child.ts"), knowledgeIndexChildOutput],
+  ["base daemon", resolve(repoRoot, "packages/runtime/src/base-daemon.ts"), resolve(runtimeOutputDirectory, "base-daemon.mjs")],
+  ["room listening daemon", resolve(repoRoot, "packages/runtime/src/room-listening-daemon.ts"), resolve(runtimeOutputDirectory, "room-listening-daemon.mjs")],
+  ["broker service manager", brokerServiceStagedEntry, resolve(runtimeOutputDirectory, "broker-process-manager.mjs")],
+  ["mesh discover", resolve(repoRoot, "packages/runtime/src/mesh-discover.ts"), resolve(runtimeOutputDirectory, "mesh-discover.mjs")],
+  ["read-only query sandbox", resolve(repoRoot, "packages/runtime/src/task-callback-sandbox-worker-entry.ts"), resolve(runtimeOutputDirectory, "task-callback-sandbox-worker-entry.js")],
+  ["health responder worker", resolve(repoRoot, "packages/runtime/src/broker-health-responder-worker-entry.ts"), resolve(runtimeOutputDirectory, "broker-health-responder-worker-entry.js")],
+  ["WAL checkpointer worker", resolve(repoRoot, "packages/runtime/src/sqlite-wal-checkpointer-worker-entry.ts"), resolve(runtimeOutputDirectory, "sqlite-wal-checkpointer-worker-entry.js")],
 ]) {
-  const workerEntry = resolve(repoRoot, "packages", "runtime", "src", source);
-  const workerOut = resolve(runtimeOutputDirectory, output);
   const workerResult = spawnSync(
     "bun",
-    ["build", workerEntry, "--target=bun", "--format=esm", "--minify", "--outfile", workerOut, REFLECT_METADATA_BANNER],
+    ["build", entryPath, "--target=bun", "--format=esm", "--minify", "--external=varlock", "--outfile", outPath, REFLECT_METADATA_BANNER],
     { cwd: repoRoot, stdio: "inherit" },
   );
-  if ((workerResult.status ?? 1) !== 0 || !verifyBundleStaticChecks(workerOut)) {
+  if ((workerResult.status ?? 1) !== 0 || !verifyBundleStaticChecks(outPath)) {
     process.exit(workerResult.status || 1);
   }
-  console.log(`  bundled runtime ${label} -> ${workerOut}`);
+  console.log(`  bundled runtime ${label} -> ${outPath}`);
 }
 
 // Stage the externalized Scout MCP Apps HTML assets beside dist/main.mjs so

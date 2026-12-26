@@ -117,8 +117,8 @@ macOS it also runs at utility priority. One check runs at a time for each user,
 in its own queue. Use the `check` script instead of calling `tsc` directly.
 TypeScript 5 stays for package builds and for scripts that use the compiler API.
 
-Tests are typechecked too, through `tsconfig.test.json`, in every package except
-`runtime` and `pairing`. Those two still have old type errors in their tests.
+These packages also typecheck tests through `tsconfig.test.json`:
+`agent-sessions`, `client`, `mesh-extension`, `protocol` and `session-trace`.
 
 ### Keep entry points small
 
@@ -196,7 +196,7 @@ the full unit suite remains the merge gate. Keep `test:unit` and
   messages.
 - One target is a DM; group coordination requires an explicit channel;
   broadcast is opt-in.
-- Use `send` for tells and updates. Use `ask` for work that requires a reply,
+- Use `ask --fyi` for tells and updates. Use `ask` for work that requires a reply,
   investigation, judgment, or ownership.
 - Mesh means reachability and coordination, not exactly-once delivery, global
   consensus, or transcript replication.

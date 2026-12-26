@@ -1077,7 +1077,8 @@ const sessionRouter = t.router({
       });
     }),
 
-  list: procedure.query(({ ctx }) => {
+  list: procedure.query(async ({ ctx }) => {
+    await ctx.bridge.ensureConfiguredSessions();
     return ctx.bridge.listSessions();
   }),
 

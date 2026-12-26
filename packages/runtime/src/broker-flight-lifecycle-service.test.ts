@@ -826,6 +826,18 @@ describe("flights superseded by a finished twin", () => {
     expect(harness.terminalCallbacks).toEqual([]);
   });
 
+  test("a cancelled placeholder cannot supersede its own active replacement", async () => {
+    const worker = testFlight({ id: "worker", startedAt: 900, metadata: { dispatchAck: { acknowledgedAt: 900 } } });
+    const cancelled = testFlight({ ...placeholder, state: "cancelled", completedAt: 1_200,
+      summary: "Superseded by flight worker; this placeholder never ran and will not run.",
+      metadata: { ...placeholder.metadata, supersededByFlightId: worker.id } });
+    const h = twinHarness([worker, cancelled], { now: 1_300 });
+    await h.service.superviseFlights();
+    expect(await h.service.recordFlight({ ...cancelled, id: worker.id })).toBe(false);
+    expect(h.snapshot.flights.worker.state).toBe("running");
+    expect(h.snapshot.flights.worker.metadata?.supersededByFlightId).toBeUndefined();
+  });
+
   test("a failed twin closes its placeholder as failed without a second failure report", async () => {
     const twin = testFlight({ id: "twin", state: "failed", startedAt: 1_100, completedAt: 9_000, error: "boom" });
     const harness = twinHarness([placeholder, twin]);
@@ -910,13 +922,32 @@ describe("flights superseded by a finished twin", () => {
   });
 });
 
-test("a session that finished a later turn closes the earlier one with a typed cause and the later flight", async () => {
+const movedOnCases = ["silent", "different steer", "steered", "reply during write", "output", "same turn", "superseded"];
+test.each(movedOnCases)("a later finish only proves abandonment absent evidence for this flight: %s", async (scenario) => {
   const ack = { endpointId: "endpoint-1", nodeId: "node-1", harness: "codex", sessionId: "one-session" };
   const endpoint = testEndpoint({ state: "active" });
-  const older = testFlight({ state: "running", startedAt: 10, metadata: { dispatchAck: { ...ack, acknowledgedAt: 10 } } });
-  const newer = testFlight({ id: "newer", invocationId: "newer-ask", startedAt: 20, completedAt: 30, state: "completed", output: "Done", metadata: { dispatchAck: { ...ack, acknowledgedAt: 20 } } });
-  const h = createHarness({ snapshot: testSnapshot({ endpoints: { [endpoint.id]: endpoint }, flights: { older, newer } }), now: 40 });
+  const older = testFlight({ id: "older", state: "running", startedAt: 10,
+    output: scenario === "output" ? "Done" : undefined,
+    metadata: { dispatchAck: { ...ack, acknowledgedAt: 10, nativeTurnId: "first" },
+      ...(scenario === "superseded" ? { supersededByFlightId: "replacement" } : {}) } });
+  const newer = testFlight({ id: "newer", invocationId: "newer-ask", startedAt: 20, completedAt: 30, state: "completed", output: "Done", metadata: { dispatchAck: { ...ack, acknowledgedAt: 20, nativeTurnId: scenario === "same turn" ? "first" : "second" } } });
+  const invocation = testInvocation({ conversationId: "conversation-1", createdAt: 5 });
+  const snapshot = testSnapshot({ endpoints: { [endpoint.id]: endpoint }, flights: { older, newer } });
+  if (scenario === "steered" || scenario === "different steer") {
+    snapshot.messages.steer = testMessage({ id: "steer", class: "status", replyToMessageId: invocation.messageId, createdAt: 15,
+      metadata: { workerSteered: true, taskFollowup: { steer: true, invocationId: invocation.id,
+        flightId: scenario === "steered" ? older.id : "another" } } });
+  }
+  const h = createHarness({ snapshot, invocation, now: 40, beforeWrite: () => {
+    if (scenario === "reply during write") snapshot.messages.reply = testMessage({ id: "reply", actorId: older.targetAgentId,
+      replyToMessageId: invocation.messageId, createdAt: 35 });
+  } });
   await h.service.reconcileStaleWorkingFlights();
+  if (scenario !== "silent" && scenario !== "different steer") {
+    expect(h.committedFlights).toEqual([]);
+    expect(h.warnings).toEqual([]);
+    return;
+  }
   expect(h.committedFlights[0]).toMatchObject({ state: "failed", metadata: { outcome: "dead", deathCause: "session_moved_on", movedOnToFlightId: "newer" } });
 });
 

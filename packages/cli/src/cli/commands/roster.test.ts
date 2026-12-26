@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { testTempDir } from "../../../../runtime/src/test-support/temp-directory.ts";
 
 import { createScoutCommandContext } from "../context.ts";
 import { parseRosterImportFile, renderRosterCommandHelp, runRosterCommand } from "./roster.ts";
@@ -63,7 +63,7 @@ describe("scout roster", () => {
   });
 
   test("import reads a file and reports conflicts", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "scout-roster-"));
+    const dir = testTempDir("scout-roster-");
     const file = join(dir, "roster.json");
     writeFileSync(file, JSON.stringify([{ agentId: "agent.a", number: "003", projectCode: "OS" }, { agentId: "agent.b", number: 3 }]));
     const requests = mockBroker(() => ({

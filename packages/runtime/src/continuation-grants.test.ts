@@ -2,6 +2,7 @@ import { describe, expect, setSystemTime, test } from "bun:test";
 import { mkdtempSync, readFileSync, writeFileSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { testTempDir } from "./test-support/temp-directory.js";
 
 import {
   appendContinuationAudit,
@@ -42,7 +43,7 @@ describe("continuation grants", () => {
   });
 
   test("no file, bad version, or junk is no grants", () => {
-    const dir = mkdtempSync(join(tmpdir(), "continuation-grants-"));
+    const dir = testTempDir("continuation-grants-");
     expect(loadContinuationPolicy(join(dir, "missing.json")).grants).toEqual([]);
     writeFileSync(join(dir, "junk.json"), "{not json");
     expect(loadContinuationPolicy(join(dir, "junk.json")).grants).toEqual([]);
@@ -133,7 +134,7 @@ describe("continuation grants", () => {
   });
 
   test("audit appends JSON lines", () => {
-    const dir = mkdtempSync(join(tmpdir(), "continuation-audit-"));
+    const dir = testTempDir("continuation-audit-");
     const path = join(dir, "logs", "audit.jsonl");
     const entry = {
       at: 1,

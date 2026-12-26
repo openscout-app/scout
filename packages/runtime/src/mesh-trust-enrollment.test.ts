@@ -1,9 +1,7 @@
-import { mkdtempSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { randomBytes } from "node:crypto";
 
 import { describe, expect, test } from "bun:test";
+import { testTempDir } from "./test-support/temp-directory.js";
 import { EFF_SHORT_WORDLIST } from "./eff-short-wordlist.js";
 
 import {
@@ -26,7 +24,7 @@ import {
 } from "./mesh-trust-enrollment.js";
 
 function freshIdentity() {
-  return loadOrCreateNodeIdentity(mkdtempSync(join(tmpdir(), "openscout-enroll-test-")));
+  return loadOrCreateNodeIdentity(testTempDir("openscout-enroll-test-"));
 }
 
 function cardFor(identity: ReturnType<typeof freshIdentity>, label: string) {

@@ -20,6 +20,7 @@ type ScoutAskCommandBase = {
   /** Pictures for task.decision, in the order its options index them. */
   decisionImages?: import("@openscout/protocol").AttachmentUpload[];
   attachments?: import("./service.ts").OutgoingAttachmentInput[];
+  runContract?: import("@openscout/protocol").AskRunContractInput;
   requestId?: string;
   completion?: ScoutCompletionRequest;
   relation?: ScoutCompletionRelation;

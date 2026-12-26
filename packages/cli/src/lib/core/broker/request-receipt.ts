@@ -223,6 +223,7 @@ export function resolveEffectiveAskRequesterId(
     | "task"
     | "image"
     | "decisionImages"
+    | "runContract"
     | "workItem"
     | "harness"
     | "model"
@@ -240,6 +241,7 @@ export function resolveEffectiveAskRequesterId(
     ...(command.task ? { task: command.task } : {}),
     ...(command.image ? { image: command.image } : {}),
     ...(command.decisionImages?.length ? { decisionImages: command.decisionImages } : {}),
+    ...(command.runContract ? { runContract: command.runContract } : {}),
     ...(command.workItem ? { workItem: command.workItem } : {}),
     ...(!command.task?.fyi && !command.task?.ref
       ? {

@@ -14,13 +14,13 @@ export default {
 
   // AGENTS.md is written by hand; Dewey builds llms.txt and docs.json from these sections.
   agent: {
-    sections: ["overview", "quickstart", "extensions"],
+    sections: ["overview", "quickstart", "swarms", "extensions"],
   },
 
   docs: {
     path: "./docs",
     output: "./",
-    required: ["overview", "quickstart", "extensions"],
+    required: ["overview", "quickstart", "swarms", "extensions"],
   },
 
   install: {

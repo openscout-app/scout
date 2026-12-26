@@ -74,8 +74,7 @@ the future runner's responsibility; this module owns descriptors, not processes.
 
 The earlier transport apparatus at `5f21507d` was cleared by Fable on Darwin
 arm64 and Linux glibc x64 at exact Bun revision
-`0d9b296af33f2b851fcbf4df3e9ec89751734ba4`. Linux run
-[39737198387](https://github.com/arach/scout/actions/runs/39737198387) is that
+`0d9b296af33f2b851fcbf4df3e9ec89751734ba4`. Linux run 39737198387 is that
 apparatus's record, NOT execution of this new C helper or asynchronous adapter.
 The new factory refuses other revisions/platforms before native loading.
 Bun 1.3.13 remains refused; pure injected-driver tests still run there.

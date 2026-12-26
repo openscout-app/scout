@@ -106,6 +106,7 @@ export type CodexAppServerSessionOptions = {
   sessionId: string;
   cwd: string;
   systemPrompt: string;
+  captureInitialContext?: () => string | Promise<string>;
   runtimeDirectory: string;
   logsDirectory: string;
   env?: Record<string, string | undefined>;
@@ -1138,6 +1139,14 @@ export class CodexAppServerTransport {
     };
   }
 
+  private initialContext = "";
+
+  private firstInput(prompt: string) {
+    const input = this.textInput(this.initialContext + prompt);
+    this.initialContext = "";
+    return input;
+  }
+
   async startTurn(prompt: string, observe?: CodexSubmissionObserver): Promise<TurnStartResult> {
     await this.ensureStarted();
     if (!this.threadId) {
@@ -1149,7 +1158,7 @@ export class CodexAppServerTransport {
     const response = await this.request<TurnStartResult>("turn/start", {
       threadId: evidence.threadId,
       cwd: this.options.cwd,
-      input: this.textInput(prompt),
+      input: this.firstInput(prompt),
       ...this.attachedRuntimeParams({ includeEffort: true }),
     });
     if (observe) await observe({ ...evidence, turnId: response.turn.id });
@@ -1161,7 +1170,7 @@ export class CodexAppServerTransport {
   submitExisting(prompt: string, expectedTurnId?: string): Promise<any> {
     if (!this.isAlive() || !this.threadId || this.connection?.mode === "attached") throw new Error("native_not_owned_live");
     return this.request(expectedTurnId ? "turn/steer" : "turn/start", {
-      threadId: this.threadId, input: this.textInput(prompt),
+      threadId: this.threadId, input: expectedTurnId ? this.textInput(prompt) : this.firstInput(prompt),
       ...(expectedTurnId ? { expectedTurnId } : { cwd: this.options.cwd, ...this.attachedRuntimeParams({ includeEffort: true }) }),
     });
   }
@@ -1543,6 +1552,7 @@ export class CodexAppServerTransport {
           persistExtendedHistory: true,
           ...this.attachedRuntimeParams(),
         }, rpcTimeoutMs);
+        if (this.threadId !== resumed.thread.id) this.initialContext = "";
         this.threadId = resumed.thread.id;
         this.threadPath = resumed.thread.path ?? null;
         await this.persistThreadId({ confirmed: true });
@@ -1598,6 +1608,7 @@ export class CodexAppServerTransport {
       ...this.attachedRuntimeParams(),
       ...(this.connectionConfig.mode === "attach" ? { threadSource: "user" } : {}),
     }, rpcTimeoutMs);
+    this.initialContext = await this.options.captureInitialContext?.() ?? "";
     this.threadId = started.thread.id;
     this.threadPath = started.thread.path ?? null;
     if (this.durableThreadId !== this.threadId) {
@@ -2067,7 +2078,28 @@ function turnTokenUsage(record: Record<string, unknown> | undefined): CodexAppSe
   return Object.values(usage).some((value) => value !== undefined) ? usage : undefined;
 }
 
+// "last" is one model request, not the whole tool-using turn. Anchor
+// cumulative counters at the first owned request; repeated notifications
+// then contribute nothing and prior turns on a resumed thread stay out.
+function observedTurnUsage(turn: ActiveTurn, counters: Record<string, unknown> | undefined) {
+  const last = turnTokenUsage(metadataRecord(counters, "last"));
+  if (!last) return;
+  const total = turnTokenUsage(metadataRecord(counters, "total"));
+  if (!total) return last;
+  const base = turn.usageBase ??= {};
+  for (const key of ["inputTokens", "cachedInputTokens", "cacheCreationInputTokens",
+    "outputTokens", "reasoningOutputTokens", "totalTokens"] as const) {
+    const value = total[key];
+    const request = last[key];
+    if (value == null || request == null || value < request) continue;
+    base[key] ??= value - request;
+    last[key] = Math.max(request, value - base[key]);
+  }
+  return last;
+}
+
 type ActiveTurn = {
+  usageBase?: CodexAppServerTurnUsage;
   threadId: string | null;
   beforeAcknowledgement: CodexAppServerNotification[] | null;
   onDelta?: (delta: string) => void;
@@ -2622,7 +2654,7 @@ export class CodexAppServerClient {
 
     if (method === "thread/tokenUsage/updated") {
       const turn = this.activeTurn;
-      const usage = turnTokenUsage(metadataRecord(metadataRecord(params, "tokenUsage"), "last"));
+      const usage = turn && observedTurnUsage(turn, metadataRecord(params, "tokenUsage"));
       if (turn && usage) turn.usage = { ...usage, planType: this.accountPlan, authMode: this.accountAuthMode };
       return;
     }

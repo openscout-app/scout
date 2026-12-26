@@ -1,6 +1,7 @@
 import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -21,16 +22,16 @@ afterEach(() => {
   rmSync(dir, { recursive: true, force: true });
 });
 
-async function run(args: string[], mode: ScoutOutputMode = "json"): Promise<string> {
+async function run(args: string[], mode: ScoutOutputMode = "json", env: NodeJS.ProcessEnv = {}, isTty = false): Promise<string> {
   const lines: string[] = [];
   const stdout = (line: string) => lines.push(line);
   const context: ScoutCommandContext = {
     cwd: dir,
-    env: { OPENSCOUT_HOME: dir, OPENSCOUT_BROKER_URL: "http://127.0.0.1:1", OPENSCOUT_BROKER_SOCKET_PATH: join(dir, "r.sock") },
+    env: { OPENSCOUT_HOME: dir, OPENSCOUT_BROKER_URL: "http://127.0.0.1:1", OPENSCOUT_BROKER_SOCKET_PATH: join(dir, "r.sock"), ...env },
     stdout,
     stderr: () => {},
     output: createScoutOutput(mode, stdout),
-    isTty: false,
+    isTty,
   };
   await runMemoryCommand(context, args);
   return lines.join("\n");
@@ -68,6 +69,70 @@ describe("scout memory", () => {
     expect(shouldEnsureBrokerUptodateForCommand("memory", ["radar", "--fleet"])).toBe(false);
     for (const sub of ["put", "search", "list", "get", "supersede", "forget", "hot-block", "radar", "sync", "migrate", "rebuild", "dream", "proposals"]) {
       expect(help).toContain(`scout memory ${sub}`);
+    }
+  });
+
+  test("history filters, guarded undo and terminal-only redaction", async () => {
+    const put = ["put", "--scope", "operator", "--title", "Note", "--body", "orchard"];
+    const { id } = await json(put);
+    await json(["forget", id]);
+    const history = ["history", "--scope", "operator", "--id", id, "--limit", "1"];
+    const { mutations } = await json(history);
+    expect(mutations).toHaveLength(1);
+    const { mutationId, afterRevision } = mutations[0];
+    await expect(run(["redact", mutationId], "json", { AI_AGENT: "1" }, true)).rejects.toThrow(/operator terminal/);
+    expect((await json(["undo", mutationId, "--if-revision", afterRevision])).forgottenAt).toBeNull();
+    await json(["forget", id]);
+    const target = (await json(history)).mutations[0].mutationId;
+    await run(["redact", target], "json", {}, true);
+    await expect(run(["undo", target])).rejects.toThrow(/redacted/);
+    await json([...put, "--no-undo"]);
+    expect((await json(["history"])).mutations[0].undoable).toBe(false);
+  });
+
+  test("policy requires a direct terminal, not claimed identities or a TTY inside a turn", async () => {
+    const scope = "room:demo";
+    const policy = ["policy", "--scope", scope];
+    const put = ["put", "--scope", scope, "--title", "Note", "--body", "text"];
+    const terminal = (args: string[], env: NodeJS.ProcessEnv = {}) => run(args, "json", env, true);
+    await expect(terminal([...policy, "--freeze", "--unfreeze"])).rejects.toThrow(/usage/);
+    await terminal([...policy, "--freeze"]);
+    expect(await json<{ scope: string; agentWrites: boolean }>(policy)).toEqual({ scope, agentWrites: false });
+    expect(JSON.parse(await terminal(put)).writers.created.kind).toBe("operator");
+    for (const env of [{ OPENSCOUT_AGENT: "operator" }, { OPENSCOUT_SESSION_ID: "s" }, { OPENSCOUT_FLIGHT_ID: "f" },
+      { OPENSCOUT_REPLY_CONTEXT: "malformed" }, { CODEX_THREAD_ID: "thread" }]) {
+      await expect(terminal([...policy, "--unfreeze"], env)).rejects.toThrow(/operator terminal/);
+      await expect(terminal(put, env)).rejects.toThrow(/writes frozen/);
+    }
+    expect((await json(["dream", "--scope", scope, "--dry-run"])).dryRun).toBe(true);
+    await terminal([...policy, "--unfreeze"]);
+    expect(await json<{ scope: string; agentWrites: boolean }>(policy)).toEqual({ scope, agentWrites: true });
+  });
+
+  test("only local live turn claims supply flight references, never reply fields or initiator", async () => {
+    const socket = join(dir, "r.sock");
+    const server = createServer((req, res) => {
+      let body = "";
+      req.on("data", chunk => { body += chunk; });
+      req.on("end", () => {
+        const live = req.url === "/v1/access/turn" && JSON.parse(body).credential === "valid";
+        res.writeHead(live ? 200 : 403, { "content-type": "application/json" });
+        res.end(JSON.stringify({ live, claims: { agentId: "worker", flightId: "flt-1", initiatorId: "operator" } }));
+      });
+    });
+    await new Promise<void>((resolve, reject) => server.once("error", reject).listen(socket, resolve));
+    try {
+      const put = async (credential: string) => JSON.parse(await run(
+        ["put", "--scope", "operator", "--title", "Note", "--body", "text"], "json",
+        { OPENSCOUT_REPLY_CONTEXT: JSON.stringify({
+          mode: "broker_reply", fromAgentId: "a", toAgentId: "operator", conversationId: "c", messageId: "m",
+          replyToMessageId: "m", replyPath: "final_response", turn: { credential, flightId: "forged" },
+        }) }, true,
+      )).writers.created;
+      expect(await put("valid")).toEqual({ kind: "flight", agentId: "worker", flightId: "flt-1" });
+      expect(await put("invalid")).toEqual({ kind: "agent" });
+    } finally {
+      server.close();
     }
   });
 
@@ -278,7 +343,7 @@ describe("scout memory", () => {
       "--tags", "ports,dev", "--pinned", "--source", "commit abc123", "--trust", "receipt"]);
     expect(entry).toMatchObject({ scope: "project:scout", title: "Dev ports", tags: ["ports", "dev"], pinned: true, trust: "receipt", sourceRef: "commit abc123" });
 
-    expect(await json(["get", entry.id])).toEqual(entry);
+    expect(await json(["get", entry.id])).toEqual({ ...entry, revision: expect.stringMatching(/^[a-f0-9]{64}$/) });
     expect((await json(["list", "--scope", "project:scout"])).entries.map((e: any) => e.id)).toEqual([entry.id]);
     expect((await json(["list", "--scope", "operator"])).entries).toEqual([]);
     const search = await json(["search", "runtime", "24400", "--limit", "5"]);
@@ -294,12 +359,14 @@ describe("scout memory", () => {
 
   test("supersede and forget", async () => {
     const old = await json(["put", "--scope", "operator", "--title", "Editor", "--body", "vim"]);
-    const result = await json(["supersede", old.id, "--title", "Editor", "--body", "helix", "--source", "operator"]);
+    const { revision } = await json(["get", old.id]);
+    const result = await json(["supersede", old.id, "--if-revision", revision, "--title", "Editor", "--body", "helix", "--source", "operator"]);
     expect(result.superseded.supersededBy).toBe(result.entry.id);
     expect((await json(["list"])).entries.map((e: any) => e.id)).toEqual([result.entry.id]);
     expect((await json(["list", "--include-superseded"])).entries.length).toBe(2);
     expect((await json(["search", "vim", "--include-superseded"])).hits.map((h: any) => h.id)).toEqual([old.id]);
 
+    await expect(run(["forget", result.entry.id, "--if-revision", revision])).rejects.toThrow(/read it again/);
     const forgotten = await json(["forget", result.entry.id]);
     expect(forgotten.forgottenAt).toEqual(expect.any(Number));
     expect((await json(["list"])).entries).toEqual([]);

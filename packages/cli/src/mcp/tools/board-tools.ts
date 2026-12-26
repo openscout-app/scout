@@ -6,6 +6,7 @@ import { boardReadInputSchema, SCOUT_BOARD_TOOL_META } from "../mcp-apps.ts";
 import {
   BOARD_FILTERS,
   CHECKPOINT_SCHEMA,
+  validateCheckpoint,
   DEFAULT_BOARD_ID,
   isSafeCheckpointAssetPath,
   WORK_SWARM_LIMITS,
@@ -342,6 +343,7 @@ export function registerBoardTools(server: McpServer, deps: BoardToolDeps): void
         requestId: requestIdField,
         leaseGeneration: leaseGenerationField,
         force: z.boolean().optional().describe("Request an operator override of the lease check."),
+        verification: z.record(z.string(), z.unknown()).optional().describe("Observed Scout checkpoint JSON from scout checkpoint."),
         status: checkpointStatusSchema.optional(),
         summary: summaryField,
         branch: z.string().nullable().optional(),
@@ -378,9 +380,11 @@ export function registerBoardTools(server: McpServer, deps: BoardToolDeps): void
       }),
       annotations: writeAnnotations,
     },
-    async ({ currentDirectory, senderId, ...request }) => {
+    async ({ currentDirectory, senderId, verification, ...request }) => {
+      const checked = verification === undefined ? undefined : validateCheckpoint(verification);
+      if (checked && !checked.ok) throw new Error(checked.errors.join("; "));
       const caller = await resolveCaller(senderId, currentDirectory);
-      const outcome = await deps.checkpointWorkItem({ ...request, ...caller });
+      const outcome = await deps.checkpointWorkItem({ ...request, ...caller, ...(checked ? { verification: checked.checkpoint } : {}) });
       if (!outcome.ok) {
         return {
           isError: true,

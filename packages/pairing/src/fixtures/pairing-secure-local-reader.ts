@@ -10,15 +10,11 @@ import { join } from "node:path";
 import { createScoutPairingBridgeClient } from "../pairing.ts";
 import { startBridgeServerTRPC } from "../core/pairing/runtime/bridge/server-trpc.ts";
 import { bytesToHex, generateKeyPair, loadOrCreateIdentity, SecureTransport } from "../core/pairing/runtime/security/index.ts";
-import type { Bridge } from "../core/pairing/runtime/bridge/bridge.ts";
+import { Bridge } from "../core/pairing/runtime/bridge/bridge.ts";
 
 loadOrCreateNodeIdentity();
 const identity = loadOrCreateIdentity();
-const bridge = {
-  listSessions: () => [],
-  getSessionSummaries: () => [],
-  onEvent: () => () => {},
-} as unknown as Bridge;
+const bridge = new Bridge({ adapters: {} });
 const reservation = Bun.serve({ port: 0, fetch: () => new Response() });
 const port = reservation.port!;
 reservation.stop(true);

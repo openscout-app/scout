@@ -615,6 +615,7 @@ export class AcpAdapter extends BaseAdapter {
   private lineBuffer = "";
   private requestId = 0;
   private pendingRequests = new Map<JsonRpcId, PendingRequest>();
+  private initialContext = "";
   private currentSessionId: string | null = null;
   private currentAcpModelId: string | null = null;
   private agentCapabilities: AcpInitializeResponse["agentCapabilities"] = {};
@@ -962,6 +963,7 @@ export class AcpAdapter extends BaseAdapter {
   }
 
   private async openSession(): Promise<void> {
+    this.initialContext = "";
     const options = this.acpOptions;
     const baseParams = {
       cwd: options.cwd,
@@ -1052,6 +1054,8 @@ export class AcpAdapter extends BaseAdapter {
     if (!created.sessionId) {
       throw new Error("ACP agent did not return a sessionId from session/new.");
     }
+    const capture = this.config.options?.captureInitialContext;
+    if (typeof capture === "function") this.initialContext = await capture();
     this.captureModelState(created);
     this.setAcpSessionId(created.sessionId);
     await this.selectRequestedModel(created.sessionId);
@@ -1142,6 +1146,10 @@ export class AcpAdapter extends BaseAdapter {
       : null;
 
     try {
+      if (this.initialContext) {
+        prompt = { ...prompt, text: this.initialContext + prompt.text };
+        this.initialContext = "";
+      }
       let response = await this.request<PromptResponse>("session/prompt", {
         sessionId: this.currentSessionId,
         prompt: promptToContent(prompt, this.agentCapabilities?.promptCapabilities?.image === true),

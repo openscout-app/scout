@@ -82,7 +82,7 @@ A lifecycle station names what its items need:
 | `packages/protocol/src/work-lifecycle.ts` | `WorkStationDeriver`, `derive` validation |
 | `packages/runtime/src/broker-derived-records.ts` | write, read, pending, dispatcher |
 | `packages/runtime/src/broker-work-http-routes.ts` | `GET/POST /v1/derived`, `GET /v1/derived/pending` |
-| `packages/cli/src/mcp/scout-mcp.ts` | `derived_read`, `derived_write`, `derived_pending` |
+| `packages/cli/src/mcp/tools/work-label-tools.ts` | `derived_read`, `derived_write`, `derived_pending` |
 
 ## Verification
 

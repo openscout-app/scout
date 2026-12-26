@@ -199,6 +199,8 @@ describe("spy-mcp-server", () => {
       const instructions = client.getInstructions() ?? "";
       expect(instructions).toContain("Scout carries work between agents");
       expect(instructions).toContain("`ask`");
+      expect(instructions).toContain("`work_start`");
+      expect(instructions).toContain("`scout-swarm/SKILL.md`");
       expect(instructions).toContain("`show`");
       expect(instructions).toContain("`scua_browser_open`");
       expect(instructions).toContain("operator=true");
@@ -206,6 +208,7 @@ describe("spy-mcp-server", () => {
       const { tools } = await client.listTools();
       const toolNames = new Set(tools.map((tool) => tool.name));
       expect(toolNames.has("ask")).toBe(true);
+      expect(toolNames.has("work_start")).toBe(true);
       expect(toolNames.has("show")).toBe(true);
       expect(toolNames.has("scua_browser_open")).toBe(true);
       expect(toolNames.has("scua_browser_screenshot")).toBe(true);

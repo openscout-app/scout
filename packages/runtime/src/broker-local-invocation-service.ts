@@ -1266,6 +1266,7 @@ export class BrokerLocalInvocationService {
       if (meta?.usage || meta?.observeUsage || provider?.usage || provider?.observeUsage || acp?.usage) {
         completedEndpoint.metadata = {
           ...completedEndpoint.metadata,
+          usageTurnId: meta?.usageTurnId ?? (meta?.usage ? codexDispatch?.nativeTurnId : undefined),
           budgetContext: {
             flightId: runningFlight.id, invocationId: invocation.id, workId: invocationWorkId(invocation),
             conversationId: invocation.conversationId, messageId: invocation.messageId, sessionId: completedSessionId,
@@ -1468,7 +1469,25 @@ export class BrokerLocalInvocationService {
     runningEndpoint: AgentEndpoint,
     result: InvocationExecutorResult,
   ): AgentEndpoint {
-    const prepared = promoteLocalEndpointProviderSession(runningEndpoint, {
+    // Promotion merges metadata. Strip stale turn counters before merging,
+    // including when a warm endpoint switches to a nested receipt.
+    const metadata = { ...runningEndpoint.metadata };
+    delete metadata.budgetContext;
+    delete metadata.usage;
+    delete metadata.usageTurnId;
+    if (metadata.providerMeta && typeof metadata.providerMeta === "object") {
+      const provider = { ...metadata.providerMeta as Record<string, unknown> };
+      delete provider.usage;
+      delete provider.usageTurnId;
+      if (provider.acp && typeof provider.acp === "object") {
+        const acp = { ...provider.acp as Record<string, unknown> };
+        delete acp.usage;
+        delete acp.usageTurnId;
+        provider.acp = acp;
+      }
+      metadata.providerMeta = provider;
+    }
+    const prepared = promoteLocalEndpointProviderSession({ ...runningEndpoint, metadata }, {
       externalSessionId: "externalSessionId" in result ? result.externalSessionId : undefined,
       metadata: "metadata" in result && result.metadata && typeof result.metadata === "object" && !Array.isArray(result.metadata)
         ? result.metadata as Record<string, unknown>

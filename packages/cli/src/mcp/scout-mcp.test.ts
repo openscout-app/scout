@@ -1098,14 +1098,18 @@ describe("createScoutMcpServer", () => {
     expect(instructions).toContain("`on`");
     expect(instructions).toContain("ssh");
     expect(instructions).toContain("`promptFile`");
+    expect(instructions).toContain("`work_start`");
+    expect(instructions).toContain("`scout work --swarm`");
     expect(instructions).toContain("scout wait <flightId> --timeout 1800");
     expect(instructions).toContain("`session_radar`");
     expect(instructions).toContain("`scout/SKILL.md`");
+    expect(instructions).toContain("`scout-swarm/SKILL.md`");
     expect(instructions).toContain("`scout-computer/SKILL.md`");
     const { tools } = await client.listTools();
     const ask = tools.find((tool) => tool.name === "ask");
     expect(ask?.description).toContain("another mesh machine");
     expect(Object.keys(ask?.inputSchema.properties ?? {})).toContain("on");
+    expect(tools.some((tool) => tool.name === "work_start")).toBe(true);
   });
 
   test("host_list returns each machine with its projects and the ask that starts work there", async () => {

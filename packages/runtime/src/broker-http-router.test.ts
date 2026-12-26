@@ -670,6 +670,27 @@ describe("createBrokerHttpRouter", () => {
     }
   });
 
+  test("contracted delivery binds the caller before receipt reservation and refuses changed retries", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "broker-contract-"));
+    try {
+      const receipts = new BrokerRequestReceipts(directory);
+      const h = createHarness({ requestReceipts: receipts });
+      const contract = contractedWork().runContract;
+      contract.budgets.deadlineAt = Date.now() + 60_000;
+      const send = (runContract: unknown) => requestRouter(h, "POST", "/v1/deliver", { body: {
+        requestId: "bound", caller: { actorId: "scoutbot" }, intent: "task_ask", task: { version: 1 },
+        body: "Review", target: { kind: "agent_id", agentId: "agent-a" }, runContract,
+      } });
+      expect((await send(contract)).response.status).toBe(400);
+      expect(await receipts.get("scoutbot", "bound", "deliver")).toBeNull();
+      const authored = { ...contract, acceptance: undefined };
+      expect((await send(authored)).response.status).toBe(202);
+      expect(h.deliverCalls[0]?.payload).toMatchObject({ runContract: { acceptance: { by: "scoutbot", required: true } } });
+      expect((await send({ ...authored, writer: { ...contract.writer, branch: "other" } })).response.status).toBe(400);
+      expect(h.deliverCalls).toHaveLength(1);
+    } finally { rmSync(directory, { recursive: true, force: true }); }
+  });
+
   test("requestId dedupes ask/send acceptance at the broker and exposes the original receipt", async () => {
     const directory = mkdtempSync(join(tmpdir(), "broker-keyed-deliver-"));
     const harness = createHarness({ requestReceipts: new BrokerRequestReceipts(directory) });

@@ -55,6 +55,7 @@ export interface AcpAgentInvocationOptions {
   resumeSessionId?: string;
   cwd: string;
   prompt: string;
+  captureInitialContext?: () => string | Promise<string>;
   name?: string;
   timeoutMs?: number;
   hardCeilingMs?: number;
@@ -171,7 +172,9 @@ async function createPoolEntry(options: AcpAgentInvocationOptions): Promise<AcpP
     cwd: options.cwd,
     sessionId: options.sessionId,
     reuseKey: options.resumeSessionId,
-    adapterOptions: options.adapterOptions,
+    adapterOptions: options.captureInitialContext
+      ? { ...options.adapterOptions, captureInitialContext: options.captureInitialContext }
+      : options.adapterOptions,
     // ACP shells need the same exact Scout identity as Claude/Codex shells.
     // Provider session ids are separate; the runtime session owns the sender.
     env: buildManagedAgentEnvironment({

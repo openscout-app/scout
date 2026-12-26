@@ -250,7 +250,11 @@ test("open streams share one timer, one head read and one frame per scope; a fai
 
   work("unrelated");
   heads = 0;
-  for (let i = 0; i < 100 && ![...streams, other].every(stream => stream.raw.includes("event: ")); i++) await Bun.sleep(50);
+  // The pulse can yield after the scoped stream but before servicing the last two sockets.
+  for (let i = 0; i < 100; i++) {
+    if (slow.writableEnded && broken.writableEnded && [...streams, other].every(stream => stream.raw.includes("event: "))) break;
+    await Bun.sleep(50);
+  }
   // One head and the scoped view's three models. A slow pass may read the head again for its next slice.
   expect(heads).toBeLessThan(streams.length);
   const frame = streams[0]!.raw.slice(": connected\n\n".length);
