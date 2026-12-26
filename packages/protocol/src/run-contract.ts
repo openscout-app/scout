@@ -487,7 +487,8 @@ export function resolveRunProbes(contract: RunContract, observed: RunObservedSta
     const probeKey = runContractProbeKey(probe);
     const result: RunProbeObservation =
       probe.kind === "check"
-        ? evaluateCheckProbe(probe, observed.checkpoint)
+        ? evaluateCheckProbe(probe, observed.checkpoint?.subject.branch === contract.writer.branch
+          ? observed.checkpoint : undefined)
         : observed.probeResults[probeKey] ?? { state: "pending" };
     return {
       probeKey,

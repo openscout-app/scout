@@ -306,6 +306,13 @@ describe("completion gate", () => {
     expect(decision.probes.every((probe) => probe.state === "succeeded")).toBe(true);
   });
 
+  test("a clean check on a different branch cannot satisfy the writer's contract", () => {
+    const checkpoint = { ...GREEN_CHECKPOINT, subject: { ...GREEN_CHECKPOINT.subject, branch: "other" } };
+    expect(listRunDoneRefusals(makeContract(), makeObserved({
+      checkpoint, acceptanceState: "accepted", acceptedById: "operator",
+    }))).toMatchObject([{ code: "probe_not_succeeded", state: "pending" }]);
+  });
+
   test("green probes without acceptance is review, never done", () => {
     for (const acceptanceState of ["none", "pending", "reopened"] as const) {
       const decision = evaluateRunStop(makeContract(), makeObserved({ acceptanceState }));
