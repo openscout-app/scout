@@ -482,6 +482,7 @@ describe("contracted tracker dispatch", () => {
     expect(stop.metadata?.wakeGate).toMatchObject({ action: "stop", reason: "retries_spent" });
     expect(h.wakes).toHaveLength(3);
     expect(h.posts.at(-1)!.text).toContain("stopped (retries spent)");
+    expect(work.nextMoveOwnerId).toBe("operator");
   });
 
   test("two trackers on one failure start one turn", async () => {

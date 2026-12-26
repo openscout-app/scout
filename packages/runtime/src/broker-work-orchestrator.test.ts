@@ -2249,29 +2249,33 @@ describe("BrokerWorkOrchestrator & /v1/work/* routes", () => {
       const recoveryDb = createTestDb();
       const recoveryRuns = new WorkRunStore(recoveryDb);
       let recoveryDeliveries = 0;
-      const recoveryOrch1 = new BrokerWorkOrchestrator({
-        nodeId: "node-local",
-        operatorActorId: "operator",
-        runs: recoveryRuns,
-        defaultProjectPath: () => repoDir,
-        prepareWorkerWorktree: createGitBakeoffWorktreePreparer(),
-        // Simulate crash right after worktrees are prepared and persisted, before delivery returns.
-        acceptDelivery: () => new Promise<ScoutDeliverResponse>(() => {}),
-      });
-      void recoveryOrch1.start({
-        brief: "Branch mismatch recovery check",
-        mode: "bakeoff",
-        workers: ["codex", "claude"],
-        runId: "branch-drift-1",
-      });
-      // Wait for worktree preparation to persist onto the run.
-      for (let attempt = 0; attempt < 40; attempt += 1) {
-        const snap = recoveryOrch1.detail("branch-drift-1");
-        if (snap?.workers[0]?.worktreePath && snap?.workers[1]?.worktreePath) break;
-        await new Promise((r) => setTimeout(r, 25));
+      // Simulate a crash after both checkouts are durable but before either
+      // delivery returns. Slow Git operations must not trigger recovery early.
+      async function interruptBakeoff(runs: WorkRunStore, runId: string) {
+        const arrived = new Set<number>();
+        let ready!: () => void;
+        const prepared = new Promise<void>((resolve) => { ready = resolve; });
+        const first = new BrokerWorkOrchestrator({
+          nodeId: "node-local",
+          operatorActorId: "operator",
+          runs,
+          defaultProjectPath: () => repoDir,
+          prepareWorkerWorktree: createGitBakeoffWorktreePreparer(),
+          acceptDelivery: (req) => {
+            arrived.add(req.invocationMetadata?.workPlanWorkerIndex as number);
+            if (arrived.size === 2) ready();
+            return new Promise<ScoutDeliverResponse>(() => {});
+          },
+        });
+        const started = first.start({ brief: "Recover worktrees", mode: "bakeoff", workers: ["codex", "claude"], runId });
+        await Promise.race([prepared, started]);
+        const workers = first.detail(runId)!.workers;
+        expect(workers[0]?.worktreePath).toBeTruthy();
+        expect(workers[1]?.worktreePath).toBeTruthy();
+        return workers[0]!;
       }
-      const driftedWorktree = recoveryOrch1.detail("branch-drift-1")!.workers[0]!.worktreePath!;
-      expect(driftedWorktree).toBeTruthy();
+      const drifted = await interruptBakeoff(recoveryRuns, "branch-drift-1");
+      const driftedWorktree = drifted.worktreePath!;
       await execSystemFile("git", ["-C", driftedWorktree, "checkout", "-b", "different-branch"], { timeoutMs: 10_000 });
 
       const recoveryOrch2 = new BrokerWorkOrchestrator({
@@ -2307,27 +2311,9 @@ describe("BrokerWorkOrchestrator & /v1/work/* routes", () => {
       const removedDb = createTestDb();
       const removedRuns = new WorkRunStore(removedDb);
       let removedDeliveries = 0;
-      const removedOrch1 = new BrokerWorkOrchestrator({
-        nodeId: "node-local",
-        operatorActorId: "operator",
-        runs: removedRuns,
-        defaultProjectPath: () => repoDir,
-        prepareWorkerWorktree: createGitBakeoffWorktreePreparer(),
-        acceptDelivery: () => new Promise<ScoutDeliverResponse>(() => {}),
-      });
-      void removedOrch1.start({
-        brief: "Removed worktree recovery check",
-        mode: "bakeoff",
-        workers: ["codex", "claude"],
-        runId: "removed-wt-1",
-      });
-      for (let attempt = 0; attempt < 40; attempt += 1) {
-        const snap = removedOrch1.detail("removed-wt-1");
-        if (snap?.workers[0]?.worktreePath && snap?.workers[1]?.worktreePath) break;
-        await new Promise((r) => setTimeout(r, 25));
-      }
-      const removedWt = removedOrch1.detail("removed-wt-1")!.workers[0]!.worktreePath!;
-      const removedBranch = removedOrch1.detail("removed-wt-1")!.workers[0]!.branchName!;
+      const removed = await interruptBakeoff(removedRuns, "removed-wt-1");
+      const removedWt = removed.worktreePath!;
+      const removedBranch = removed.branchName!;
       await execSystemFile("git", ["-C", repoDir, "worktree", "remove", "--force", removedWt], { timeoutMs: 10_000 });
       await execSystemFile("git", ["-C", repoDir, "branch", "-D", removedBranch], { timeoutMs: 10_000 });
       writeFileSync(join(repoDir, "ADVANCED.txt"), "new head\n");
@@ -2775,6 +2761,25 @@ describe("Swarm run commands: pause, resume, add, remove, hand off", () => {
     expect((await orchestrator.reconcileActiveRuns())[0]).toMatchObject({ state: "partial", synthesizer: synthesized });
     expect(roots.get(workId)).toBe(accepted);
     expect(deliveries).toHaveLength(2);
+  });
+
+  test("repair replaces any terminal write-up produced before all required assignments arrived", async () => {
+    for (const state of ["completed", "failed", "cancelled"] as const) {
+      const runs = new WorkRunStore(createTestDb());
+      const { orchestrator, finish, deliveries } = harness({ runs });
+      const { runId } = await orchestrator.start({ brief: "Inspect", items: ["a", "b"], workers: ["codex"], synthesize: "opus" });
+      await finish(1);
+      await finish(2, "failed");
+      const synthesizer = { ...orchestrator.detail(runId)!.synthesizer, state, flightId: "old-write-up" };
+      runs.updateRunParams(runId, { synthesisDispatched: true, synthesizer });
+      await orchestrator.reassignWorker(runId, 1, { worker: "claude" });
+      await orchestrator.resume(runId);
+      await finish(3);
+      expect(deliveries).toHaveLength(4);
+      expect(orchestrator.detail(runId)!.synthesizer?.flightId).not.toBe("old-write-up");
+      await finish(4);
+      expect(orchestrator.detail(runId)!.state).toBe("completed");
+    }
   });
 
   test("waivers require a reason and cannot eliminate the last required slot or lower an explicit minimum", async () => {

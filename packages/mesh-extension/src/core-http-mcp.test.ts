@@ -27,6 +27,9 @@ function fixture(capabilities = ['ask-reply/1']) {
   const client = new RuntimeHttpClient({brokerUrl:'http://127.0.0.1:1234', fetch: (async (input:any, init:any) => {
     const url = new URL(input);const body = init.body ? JSON.parse(init.body) : undefined;calls.push({url,body,headers:new Headers(init.headers)});
     const path = url.pathname;
+    if (path === '/v1/deliver' && body.runContract && !snap.omitContract) {
+      return Response.json({ kind: 'delivery', workItem: { runContract: body.runContract }, flight: { id: 'f' } });
+    }
     const result = path === '/v1/actor' ? { items: [...Object.values(snap.actors ?? {}), ...Object.values(snap.agents ?? {}).map((a: any) => ({ kind: 'agent', ...a }))], hasMore: false }
       : path === '/v1/endpoint' ? { items: Object.values(snap.endpoints ?? {}), hasMore: false }
       : path === '/v1/nodes' ? { items: Object.values(snap.nodes ?? {}), hasMore: false }
@@ -713,6 +716,9 @@ test('HTTP ask forwards contracts for the pinned principal and never silently do
   expect(deliveries[0]?.body).toMatchObject({
     caller: { actorId: 'sender' }, runContract: { ...runContract, acceptance: { by: 'sender', required: true } },
   });
+  f.snap.omitContract = true;
+  await expect(f.adapter.call('ask', { ...ask, requestId: 'during-downgrade' })).rejects.toThrow('Recover request during-downgrade');
+  expect(f.calls.filter(c => c.url.pathname === '/v1/deliver')).toHaveLength(2);
 });
 
 test('HTTP ask preserves the caller traceparent without asserting origin authority', async () => {

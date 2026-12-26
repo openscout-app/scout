@@ -151,7 +151,7 @@ export function planCheckbackWake(
   }
   const nextWork: WorkItemRecord | undefined = observed === state && !dispatch && !notice ? undefined : {
     ...work, updatedAt: Math.max(now, work.updatedAt),
-    ...(verdict.act === "review" && work.metadata?.planIntegrationReady !== false
+    ...((verdict.act === "review" || text) && work.metadata?.planIntegrationReady !== false
       ? { nextMoveOwnerId: work.runContract.acceptance.by } : {}),
     metadata: { ...work.metadata, [WORK_REVISION_METADATA_KEY]: workRevisionOf(work) + 1, runState: nextState },
   };

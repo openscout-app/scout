@@ -673,6 +673,10 @@ export class CoreHttpAdapter {
         }
         throw error;
       }
+      // An older runtime may have replaced the one we queried before delivery.
+      if (a.runContract && result.kind === 'delivery' && !result.workItem?.runContract) {
+        throw new CoreToolUserError(`Contract missing from delivery receipt. Work may have started. Recover request ${a.requestId} before retrying.`);
+      }
       const flightId = result.flight?.id ?? result.flightId;
       const inline = isAsk && (a.wait || a.replyMode === 'inline') && flightId ? await this.call('wait', { flightId, timeoutSeconds: a.timeoutSeconds ?? 30 }, signal, inlineBudget) : undefined;
       const waitCommand = isAsk && flightId && (!inline || !inline.terminal) ? `scout wait ${flightId} --timeout 1800` : undefined;
