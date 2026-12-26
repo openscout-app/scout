@@ -45,6 +45,7 @@ export const SPINE_CONVERSATION_PARTICIPANTS_PAGE_SQL =
 export const SPINE_MEMBER_ACTORS_BY_CONV_PAGE_SQL =
   "SELECT actor_id FROM member WHERE conversation_id = ?1 AND actor_id > ?2 ORDER BY actor_id ASC LIMIT ?3";
 export { SPINE_SHADOW_WATERMARK_READ_SQL };
+export const SPINE_LATEST_ENDPOINT_SQL = "SELECT data_json FROM endpoint WHERE actor_id = ? ORDER BY updated_at DESC, id ASC LIMIT 1";
 export const SPINE_POINT_MESSAGE_SQL = "SELECT body_ref_only, body_blob_sha256, body_bytes, data_json FROM message WHERE id = ?1";
 export const SPINE_POINT_MEMBER_SQL = "SELECT data_json FROM member WHERE conversation_id = ?1 AND actor_id = ?2";
 export const SPINE_POINT_CONVERSATION_SQL =
@@ -894,7 +895,7 @@ export class SpineReaderPool {
   latestEndpointForActor(actorId: string): SpineRecordObject | null {
     return this.withReadTx((db) => {
       const row = db.query<{ data_json: string }>(
-        "SELECT data_json FROM endpoint WHERE actor_id = ? ORDER BY updated_at DESC, id ASC LIMIT 1",
+        SPINE_LATEST_ENDPOINT_SQL,
       ).get(actorId);
       return row ? parseDataJson(row) : null;
     });

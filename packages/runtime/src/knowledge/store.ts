@@ -193,7 +193,10 @@ CREATE TABLE IF NOT EXISTS index_jobs (
   error TEXT
 );
 
-CREATE INDEX IF NOT EXISTS idx_index_jobs_state_updated ON index_jobs(state, updated_at DESC);
+-- Active jobs span three states. Walk the capped history in time order
+-- across states and cover the retention subquery without sorting job payloads.
+CREATE INDEX IF NOT EXISTS idx_index_jobs_recent ON index_jobs(updated_at DESC, id, state);
+DROP INDEX IF EXISTS idx_index_jobs_state_updated;
 
 -- Explicit warm-up coverage claims (not ambient). One row per (job, harness).
 CREATE TABLE IF NOT EXISTS warm_spans (

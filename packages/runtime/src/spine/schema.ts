@@ -76,7 +76,10 @@ CREATE TABLE IF NOT EXISTS log (
   op TEXT NOT NULL CHECK (op IN ('put', 'del')),
   idem TEXT UNIQUE
 );
-CREATE INDEX IF NOT EXISTS idx_log_coll_id_seq ON log(coll, id, seq DESC);
+-- Cover the latest revision probe, including tombstones. Replace the prefix
+-- index in the same transaction so existing logs maintain only one copy.
+CREATE INDEX IF NOT EXISTS idx_log_coll_id_seq_rev ON log(coll, id, seq DESC, rev);
+DROP INDEX IF EXISTS idx_log_coll_id_seq;
 
 CREATE TABLE IF NOT EXISTS node (
   id TEXT PRIMARY KEY,
@@ -124,6 +127,7 @@ CREATE TABLE IF NOT EXISTS endpoint (
   data_json TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_endpoint_actor_id ON endpoint(actor_id, id);
+CREATE INDEX IF NOT EXISTS idx_endpoint_actor_recent ON endpoint(actor_id, updated_at DESC, id);
 CREATE INDEX IF NOT EXISTS idx_endpoint_node_id ON endpoint(node_id, id);
 CREATE INDEX IF NOT EXISTS idx_endpoint_state_id ON endpoint(state, id);
 CREATE INDEX IF NOT EXISTS idx_endpoint_lease_until ON endpoint(lease_until, id) WHERE lease_until IS NOT NULL;
