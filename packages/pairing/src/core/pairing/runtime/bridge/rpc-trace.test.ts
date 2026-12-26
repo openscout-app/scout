@@ -1,13 +1,16 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, afterEach, beforeEach, expect, mock, test } from "bun:test";
 
-// Isolate the trust store before anything reads it.
-const originalHome = process.env.OPENSCOUT_PAIRING_HOME;
-const originalTrace = process.env.OPENSCOUT_BRIDGE_RPC_TRACE;
+// The trust store requires a host identity outside the pairing directory.
+const original = { ...process.env };
 const home = mkdtempSync(join(tmpdir(), "scout-rpc-trace-"));
-process.env.OPENSCOUT_PAIRING_HOME = home;
+process.env.OPENSCOUT_PAIRING_HOME = join(home, "pairing");
+process.env.OPENSCOUT_SUPPORT_DIRECTORY = join(home, "support");
+mkdirSync(process.env.OPENSCOUT_PAIRING_HOME, { mode: 0o700 });
+const { loadOrCreateNodeIdentity } = await import("@openscout/runtime/mesh/node-identity");
+loadOrCreateNodeIdentity(process.env.OPENSCOUT_SUPPORT_DIRECTORY);
 
 const lines: Array<{ category: string; data: any }> = [];
 mock.module("./log.ts", () => ({
@@ -55,13 +58,14 @@ async function pairedPhone() {
       message(_socket, message) { fromBridge.push(JSON.parse(String(message))); },
     },
   });
+  cleanups.push(() => server.stop(true));
   const bridgeKey = generateKeyPair();
   const phoneKey = generateKeyPair();
   saveTrustedPeer({ publicKey: bytesToHex(phoneKey.publicKey), pairedAt: "2026-01-01T00:00:00.000Z", lastSeen: "2026-01-01T00:00:00.000Z" });
   const connection = connectToRelay(`ws://127.0.0.1:${server.port}/v1/relay`, bridgeKey, { onEvent: () => () => {}, listSessions: () => [] } as never, {}, {
     authorizePeer: () => true,
   });
-  cleanups.push(() => connection.disconnect(), () => server.stop(true));
+  cleanups.unshift(() => connection.disconnect());
   await ready;
 
   const received: any[] = [];
@@ -105,9 +109,10 @@ afterEach(() => {
   for (const cleanup of cleanups.splice(0)) cleanup();
 });
 afterAll(() => {
-  if (originalHome === undefined) delete process.env.OPENSCOUT_PAIRING_HOME;
-  else process.env.OPENSCOUT_PAIRING_HOME = originalHome;
-  if (originalTrace !== undefined) process.env[RPC_TRACE_ENV] = originalTrace;
+  for (const key of ["OPENSCOUT_PAIRING_HOME", "OPENSCOUT_SUPPORT_DIRECTORY", RPC_TRACE_ENV]) {
+    if (original[key] === undefined) delete process.env[key];
+    else process.env[key] = original[key];
+  }
   rmSync(home, { recursive: true, force: true });
 });
 
