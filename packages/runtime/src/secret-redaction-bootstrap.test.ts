@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { testTempDir } from "./test-support/temp-directory.js";
 
 import {
   redactSecrets,
@@ -23,7 +23,7 @@ afterEach(() => {
 });
 
 function writeTempSchema(contents: string): string {
-  const dir = mkdtempSync(join(tmpdir(), "scout-secret-bootstrap-"));
+  const dir = testTempDir("scout-secret-bootstrap-");
   const schemaPath = join(dir, ".env.schema");
   writeFileSync(schemaPath, contents);
   return schemaPath;

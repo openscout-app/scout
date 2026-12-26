@@ -385,6 +385,7 @@ describe("harness catalog", () => {
         overridePath,
         env: {},
         whichBinary: () => null,
+        runCommand: () => false,
         requirementExists: () => false,
       });
 
