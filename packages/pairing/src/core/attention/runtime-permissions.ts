@@ -1,4 +1,4 @@
-import { shapeAttentionContext, type AttentionContext } from "@openscout/agent-sessions";
+import { shapeAttentionContext, type AttentionContext } from "@openscout/agent-sessions/attention-context";
 /**
  * Permission requests the runtime holds (question records carrying
  * `metadata.permissionRequest`): native Claude Code hooks and managed

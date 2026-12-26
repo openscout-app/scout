@@ -72,6 +72,27 @@ class TestApprovalAdapter implements Adapter {
 }
 
 describe("SessionRegistry", () => {
+  test("close joins an async factory and shuts down its adapter without starting it", async () => {
+    const entered = Promise.withResolvers<TestApprovalAdapter>();
+    const release = Promise.withResolvers<void>();
+    const registry = new SessionRegistry({ adapters: {
+      test: async config => {
+        const adapter = new TestApprovalAdapter(config);
+        entered.resolve(adapter);
+        await release.promise;
+        return adapter;
+      },
+    } });
+    const creation = registry.createSession("test", { sessionId: "loading" }).catch(error => error);
+    const adapter = await entered.promise;
+    const closing = registry.closeSession("loading");
+    release.resolve();
+    await closing;
+    expect(adapter.session.status).toBe("closed");
+    expect(await creation).toMatchObject({ code: "CONFLICT" });
+    expect(registry.listSessions()).toEqual([]);
+  });
+
   test("shuts down and removes an adapter whose startup fails", async () => {
     let adapter: TestApprovalAdapter | undefined;
     let shutdownCalled = false;

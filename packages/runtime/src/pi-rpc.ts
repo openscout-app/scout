@@ -7,7 +7,6 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 
 import { StateTracker } from "@openscout/agent-sessions/state";
-import { createAdapter as createPiAdapter } from "@openscout/agent-sessions/adapters/pi";
 import type {
   Adapter,
   AdapterLiveInputReceipt,
@@ -437,6 +436,7 @@ class PiRpcAgentSession {
       runtimeDirectory: this.options.runtimeDirectory,
     });
     const credentialEnv = buildPiRpcCredentialEnv(launch);
+    const { createAdapter: createPiAdapter } = await import("@openscout/agent-sessions/adapters/pi");
     const adapter = createPiAdapter({
       sessionId: this.options.sessionId,
       name: `${this.options.agentName} Pi RPC`,

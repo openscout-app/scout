@@ -110,6 +110,7 @@ impl Tripwires {
     fn default_mb(role: &str) -> u64 {
         match role {
             "scout-web" | "scout-broker" => 2048,
+            "pairing-runtime-controller" => 1024,
             _ if role.starts_with("scout") => 512,
             _ => 1024,
         }
@@ -588,6 +589,18 @@ pub fn role_of(args: &[String]) -> String {
         return "?".into();
     };
     let name = basename(first);
+    let is_pairing = |name: &str| {
+        matches!(
+            name,
+            "pairing-runtime-controller"
+                | "pairing-runtime-controller.mjs"
+                | "pairing-runtime-controller.ts"
+                | "pairing-runtime-controller.aot"
+        )
+    };
+    if is_pairing(name) {
+        return "pairing-runtime-controller".into();
+    }
     if name == "scoutd" {
         return match args.get(1).map(String::as_str) {
             Some("probes") => "scoutd probes".into(),
@@ -599,6 +612,9 @@ pub fn role_of(args: &[String]) -> String {
             .iter()
             .find(|a| !a.starts_with('-') && a.as_str() != "run")
         {
+            if is_pairing(basename(script)) {
+                return "pairing-runtime-controller".into();
+            }
             return format!("{name} {}", basename(script));
         }
     }
@@ -1431,6 +1447,27 @@ mod tests {
         };
         assert!(explain(&held, 2100, 2048, Path::new("/h/t.json"), None)
             .contains("stopped twice in 30 minutes"));
+    }
+
+    #[test]
+    fn pairing_controller_has_one_tripwire_across_launch_forms() {
+        let env = [(
+            "OPENSCOUT_MEMORY_TRIPWIRE_PAIRING_RUNTIME_CONTROLLER_MB".into(),
+            "768".into(),
+        )];
+        let overrides = Tripwires::new(Some(r#"{"pairing-runtime-controller":900}"#), env);
+        for args in [
+            vec!["bun", "/a/pairing-runtime-controller.mjs"],
+            vec!["bun", "run", "/a/pairing-runtime-controller.ts"],
+            vec!["node", "/a/pairing-runtime-controller.mjs"],
+            vec!["/a/pairing-runtime-controller.aot"],
+        ] {
+            let role = role_of(&args.into_iter().map(String::from).collect::<Vec<_>>());
+            assert_eq!(role, "pairing-runtime-controller");
+            assert_eq!(defaults().mb(&role), 1024);
+            assert_eq!(overrides.mb(&role), 768);
+        }
+        assert_eq!(overrides.mb("bun pairing-controller.ts"), 1024);
     }
 
     #[test]

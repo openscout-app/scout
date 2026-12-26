@@ -21,11 +21,11 @@ import {
   readSessionFileScan,
   readSessionSearch,
 } from "@openscout/runtime/setup";
-import {
-  isSessionRegistryError,
-  type ActionBlock,
-  type Prompt,
-  type QuestionAnswer,
+import { isSessionRegistryError } from "@openscout/agent-sessions/registry";
+import type {
+  ActionBlock,
+  Prompt,
+  QuestionAnswer,
 } from "@openscout/agent-sessions";
 import type { AgentHarness } from "@openscout/protocol";
 import type { Bridge } from "./bridge.ts";

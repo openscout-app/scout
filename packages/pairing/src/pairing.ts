@@ -29,11 +29,11 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import {
-  extractPendingApprovalRequests,
   type NormalizedApprovalRequest,
   type SessionState,
   type SessionSummary,
 } from "@openscout/agent-sessions";
+import { extractPendingApprovalRequests } from "@openscout/agent-sessions/protocol/approval-normalization";
 import { findNearestProjectRoot } from "@openscout/runtime/setup";
 import {
   loadLocalConfig,

@@ -7,18 +7,17 @@
 // The bridge never touches API keys or provider credentials directly — those
 // live inside the adapters, which run as local code on the same machine.
 
-import {
-  SessionRegistry as SharedSessionRegistry,
-  type AdapterConfig,
-  type AdapterFactory,
-  type Prompt,
-  type QuestionAnswer,
-  type SessionDecisionInput,
-  type Session,
-  type SessionRegistry,
-  type SequencedEvent,
-  type SessionState,
-  type SessionSummary,
+import { SessionRegistry } from "@openscout/agent-sessions/registry";
+import type {
+  AdapterConfig,
+  AdapterFactory,
+  Prompt,
+  QuestionAnswer,
+  SessionDecisionInput,
+  Session,
+  SequencedEvent,
+  SessionState,
+  SessionSummary,
 } from "@openscout/agent-sessions";
 import { log } from "./log.ts";
 
@@ -43,7 +42,7 @@ export class Bridge {
   private registry: SessionRegistry;
 
   constructor(private config: BridgeConfig) {
-    this.registry = new SharedSessionRegistry({
+    this.registry = new SessionRegistry({
       adapters: config.adapters,
       bufferCapacity: config.bufferCapacity,
     });
