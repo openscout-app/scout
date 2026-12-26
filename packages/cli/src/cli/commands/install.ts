@@ -2,6 +2,9 @@ import { INSTALL_HELP } from "../../../bin/lifecycle-preflight.mjs";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
+  createReadStream,
+  createWriteStream,
+  statSync,
   existsSync as fsExistsSync,
   lstatSync,
   realpathSync,
@@ -12,6 +15,7 @@ import {
   writeFileSync as fsWriteFileSync,
   readFileSync,
 } from "node:fs";
+import { pipeline } from "node:stream/promises";
 import { tmpdir as osTmpdir } from "node:os";
 import { dirname, join } from "node:path";
 
@@ -483,6 +487,12 @@ export function verifyDownloadedAsset(
   buffer: Uint8Array,
   asset: Pick<GithubReleaseAsset, "name" | "size" | "digest">,
 ): void {
+  verifyAssetBytes(asset, buffer.byteLength, () => createHash("sha256").update(buffer).digest("hex"));
+}
+
+type AssetMetadata = Pick<GithubReleaseAsset, "name" | "size" | "digest">;
+
+function verifyAssetBytes(asset: AssetMetadata, size: number, sha256: () => string): void {
   const digest = asset.digest?.trim();
   const hasSize = typeof asset.size === "number" && Number.isFinite(asset.size) && asset.size >= 0;
   // An exact size is required unless a sha256 pins the bytes outright (a
@@ -490,24 +500,19 @@ export function verifyDownloadedAsset(
   if (!hasSize && !digest) {
     throw new ScoutCliError(`release asset ${asset.name} is missing an exact byte size`);
   }
-  if (hasSize && buffer.byteLength !== asset.size) {
+  if (hasSize && size !== asset.size) {
     throw new ScoutCliError(
-      `download size mismatch for ${asset.name}: expected ${asset.size} bytes, got ${buffer.byteLength}`,
+      `download size mismatch for ${asset.name}: expected ${asset.size} bytes, got ${size}`,
     );
   }
-  if (buffer.byteLength === 0) {
+  if (size === 0) {
     throw new ScoutCliError("download failed: empty response body");
   }
 
   if (!digest) return;
 
   const parsed = parseGithubAssetDigest(digest);
-  let actual: string;
-  try {
-    actual = createHash(parsed.algorithm).update(buffer).digest("hex");
-  } catch {
-    throw new ScoutCliError(`unsupported GitHub asset digest algorithm: ${parsed.algorithm}`);
-  }
+  const actual = sha256();
   if (actual !== parsed.hex) {
     throw new ScoutCliError(
       `download digest mismatch for ${asset.name}: expected ${digest}, got ${parsed.algorithm}:${actual}`,
@@ -710,12 +715,37 @@ async function downloadDmg(
     redirect: "follow",
     headers: { "User-Agent": USER_AGENT },
   });
+  await saveDmgResponse(response, destination, asset);
+}
+
+// The destination lives in the installer's private mkdtemp directory.
+export async function saveDmgResponse(
+  response: Response,
+  destination: string,
+  asset: AssetMetadata & { browser_download_url: string },
+): Promise<void> {
   if (!response.ok) {
     throw new ScoutCliError(`download failed: HTTP ${response.status} for ${asset.browser_download_url}`);
   }
-  const buffer = Buffer.from(await response.arrayBuffer());
-  verifyDownloadedAsset(buffer, asset);
-  deps.writeFileSync(destination, buffer);
+  if (!response.body) throw new ScoutCliError("download failed: empty response body");
+
+  const partial = destination + ".part";
+  try {
+    if (typeof Bun !== "undefined") {
+      await Bun.write(partial, response);
+    } else {
+      await pipeline(response.body, createWriteStream(partial));
+    }
+    // Verify the staged bytes, not the HTTP headers, before publishing.
+    const hash = createHash("sha256");
+    if (asset.digest?.trim()) {
+      for await (const chunk of createReadStream(partial)) hash.update(chunk);
+    }
+    verifyAssetBytes(asset, statSync(partial).size, () => hash.digest("hex"));
+    fsRenameSync(partial, destination);
+  } finally {
+    fsRmSync(partial, { force: true });
+  }
 }
 
 function mountDmg(dmgPath: string, mountPoint: string, deps: ResolvedInstallDependencies): void {

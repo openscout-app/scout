@@ -7,6 +7,7 @@ import {
   readFileSync,
   renameSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -40,6 +41,7 @@ import {
   SCOUT_DESKTOP_APP,
   SCOUT_DESKTOP_APP_NAME,
   SCOUT_DESKTOP_BUNDLE_ID,
+  saveDmgResponse,
   verifyDownloadedAsset,
   verifyDownloadedDmg,
   verifyStagedOpenScoutApp,
@@ -487,6 +489,46 @@ describe("download asset verification", () => {
     expect(() => parseGithubAssetDigest(":abc")).toThrow(ScoutCliError);
     expect(() => parseGithubAssetDigest(`sha1:${"ab".repeat(20)}`)).toThrow(ScoutCliError);
     expect(() => parseGithubAssetDigest(`sha256:${"ab".repeat(31)}`)).toThrow(ScoutCliError);
+  });
+
+  test("only publishes a complete, verified response over an existing DMG", async () => {
+    const path = join(tempRoot(), "test.dmg");
+    const asset = { name: "test.dmg", size: body.length, digest: sha256(body), browser_download_url: "https://example.org/test.dmg" };
+    writeFileSync(path, "original");
+    for (const response of [new Response(body, { status: 503 }), new Response(body.subarray(1))]) {
+      await expect(saveDmgResponse(response, path, asset)).rejects.toThrow(/HTTP 503|size mismatch/);
+      expect(readFileSync(path, "utf8")).toBe("original");
+      expect(existsSync(path + ".part")).toBe(false);
+    }
+    const response = new Response(body);
+    response.arrayBuffer = async () => { throw new Error("unexpected full-body read"); };
+    await saveDmgResponse(response, path, asset);
+    expect(readFileSync(path)).toEqual(body);
+  });
+
+  test("writes chunks to staging before the response finishes", async () => {
+    const path = join(tempRoot(), "stream.dmg");
+    const chunk = new Uint8Array(64 * 1024);
+    let sent = 0;
+    const response = new Response(new ReadableStream({
+      async pull(controller) {
+        if (sent === 64) return controller.close();
+        controller.enqueue(chunk);
+        sent++;
+        // A full-body reader cannot make progress past this checkpoint.
+        if (sent % 16 === 0) {
+          const deadline = Date.now() + 2000;
+          while ((statSync(path + ".part", { throwIfNoEntry: false })?.size ?? 0) < (sent - 1) * chunk.length) {
+            if (Date.now() >= deadline) throw new Error("download did not stream to disk");
+            await Bun.sleep(5);
+          }
+          expect(existsSync(path)).toBe(false);
+        }
+      },
+    }));
+    const size = 64 * chunk.length;
+    await saveDmgResponse(response, path, { name: "stream.dmg", size, browser_download_url: "https://example.org/stream.dmg" });
+    expect(statSync(path).size).toBe(size);
   });
 
   test("requires the exact published byte size", () => {

@@ -43,6 +43,7 @@ import {
 } from "@trpc/server";
 import { parseTRPCMessage } from "@trpc/server/rpc";
 import { isObservable, observableToAsyncIterable } from "@trpc/server/observable";
+import { SOCKET_LIMIT, socketPressure } from "./socket-pressure.ts";
 import type { ServerWebSocket } from "bun";
 
 import { realpathSync } from "fs";
@@ -95,6 +96,7 @@ export interface BridgeContext {
 
 /** Per-socket state, same role as in server.ts but extended for tRPC. */
 interface SocketState {
+  pressure: ReturnType<typeof socketPressure>;
   credentialBinding?: object;
   lifetimeTimer?: ReturnType<typeof setTimeout>;
   /** Unsubscribe from bridge event stream. */
@@ -290,7 +292,7 @@ export const BRIDGE_CONNECTION_LIMITS = {
   queryLifetimeMs: 60_000,
   handshakeTimeoutMs: 10_000,
   closeGraceMs: 1_000,
-  backpressureBytes: 4 * 1024 * 1024,
+  backpressureBytes: SOCKET_LIMIT,
 } as const;
 
 export function startBridgeServerTRPC(options: {
@@ -416,7 +418,7 @@ export function startBridgeServerTRPC(options: {
       if (state.transport) {
         state.transport.send(json);
       } else {
-        ws.send(json);
+        state.pressure.send(json);
       }
     };
   }
@@ -439,7 +441,7 @@ export function startBridgeServerTRPC(options: {
         // This local JSON-RPC control is not a tRPC result envelope.
         const sendControl = (value: unknown) => {
           const frame = JSON.stringify(value);
-          if (state.transport) state.transport.send(frame); else ws.send(frame);
+          if (state.transport) state.transport.send(frame); else state.pressure.send(frame);
         };
         const {action, windowId, binding} = request.params ?? {};
         const requestAction = ["request-open", "request-read", "request-cancel"].includes(action);
@@ -577,6 +579,14 @@ export function startBridgeServerTRPC(options: {
           (async () => {
             try {
               while (true) {
+                if (state.pressure.blocked) {
+                  await Promise.race([state.pressure.blocked, abortPromise]);
+                  if (abortController.signal.aborted) {
+                    await iterator.return?.();
+                    break;
+                  }
+                  continue;
+                }
                 const raced = await Promise.race([
                   iterator.next().catch(getTRPCErrorFromUnknown),
                   abortPromise,
@@ -710,7 +720,7 @@ export function startBridgeServerTRPC(options: {
       if (state.transport) {
         state.transport.send(json);
       } else {
-        ws.send(json);
+        state.pressure.send(json);
       }
     };
 
@@ -741,7 +751,7 @@ export function startBridgeServerTRPC(options: {
       if (state.transport) {
         state.transport.send(json);
       } else {
-        ws.send(json);
+        state.pressure.send(json);
       }
     };
 
@@ -847,6 +857,7 @@ export function startBridgeServerTRPC(options: {
         log.debug("srv", "client connected");
 
         const state: SocketState = {
+          pressure: socketPressure(ws, limits.backpressureBytes),
           abortController: new AbortController(),
           abortControllers: new Map(),
           activeSubscriptions: new Map(),
@@ -867,7 +878,7 @@ export function startBridgeServerTRPC(options: {
 
         if (secure && identity) {
           // --- Secure mode: Noise handshake first, then tRPC ----------------
-          const socketAdapter: SocketLike = { send: (data) => ws.send(data), close: (code, reason) => ws.close(code, reason) };
+          const socketAdapter: SocketLike = { send: (data) => state.pressure.send(data), close: (code, reason) => ws.close(code, reason) };
 
           const transport = new SecureTransport(
             socketAdapter,
@@ -970,6 +981,8 @@ export function startBridgeServerTRPC(options: {
         }
       },
 
+      drain(ws) { socketState.get(ws)?.pressure.drain(); },
+
       message(ws, raw) {
         const state = socketState.get(ws);
         if (!state) return;
@@ -991,6 +1004,7 @@ export function startBridgeServerTRPC(options: {
         const state = socketState.get(ws);
         if (!state) return;
         socketState.delete(ws);
+        state.pressure.close();
         connectionCount = Math.max(0, connectionCount - 1);
 
         clearTimeout(state.lifetimeTimer);
