@@ -42,6 +42,7 @@ export type BrokerInvocationDispatchRuntime = {
   actor(actorId: string): ActorIdentity | undefined;
   agent(agentId: string): AgentDefinition | undefined;
   node(nodeId: string): NodeDefinition | undefined;
+  invocation?(id: string): InvocationRequest | undefined;
   flightForInvocation(invocationId: string): FlightRecord | undefined;
 };
 
@@ -112,6 +113,7 @@ export type BrokerInvocationDispatchServiceDeps = {
 const DISPATCH_JOB_LEASE_MS = 30_000;
 
 export class BrokerInvocationDispatchService {
+  get pendingCount(): number { return this.activeDispatchJobs.size; }
   private readonly activeDispatchJobs = new Set<string>();
   constructor(private readonly deps: BrokerInvocationDispatchServiceDeps) {}
 
@@ -151,7 +153,7 @@ export class BrokerInvocationDispatchService {
     state: FlightRecord["state"];
     flight: FlightRecord;
   }> => {
-    const existingInvocation = (this.deps.runtime.routingSnapshot?.() ?? this.deps.runtime.snapshot()).invocations[invocation.id];
+    const existingInvocation = this.deps.runtime.invocation?.(invocation.id) ?? (this.deps.runtime.routingSnapshot?.() ?? this.deps.runtime.snapshot()).invocations[invocation.id];
     const existingFlight = this.deps.runtime.flightForInvocation(invocation.id);
     if (existingInvocation || existingFlight) {
       if (
@@ -298,7 +300,7 @@ export class BrokerInvocationDispatchService {
     invocation?: InvocationRequest,
   ): Promise<void> {
 
-    const dispatchInvocation = invocation ?? (this.deps.runtime.routingSnapshot?.() ?? this.deps.runtime.snapshot()).invocations[job.invocationId];
+    const dispatchInvocation = invocation ?? this.deps.runtime.invocation?.(job.invocationId) ?? (this.deps.runtime.routingSnapshot?.() ?? this.deps.runtime.snapshot()).invocations[job.invocationId];
     if (!dispatchInvocation) {
       const failedAt = currentTime(this.deps);
       await this.recordDispatchJobIf({

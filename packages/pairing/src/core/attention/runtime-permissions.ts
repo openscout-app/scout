@@ -1,4 +1,4 @@
-import { shapeAttentionContext, type AttentionContext } from "@openscout/agent-sessions";
+import { shapeAttentionContext, type AttentionContext } from "@openscout/agent-sessions/attention-context";
 /**
  * Permission requests the runtime holds (question records carrying
  * `metadata.permissionRequest`): native Claude Code hooks and managed
@@ -280,6 +280,41 @@ function actionablePermission(record: CollaborationRecord): OpenPermission | nul
   if (typeof request?.autoApplyAt === "number") return null;
   if (!request?.native && object(record.metadata?.permissionVerdict)?.act === "continue") return null;
   return openPermission(record);
+}
+
+/** The runtime materializes declared needs as open operator questions.
+ * A failed poll is not an empty inbox: never end an activity on transport error.
+ * Only the winning headline needs an actor label. */
+export async function liveActivityQuestions(baseUrl = resolveScoutBrokerUrl()): Promise<MobileInboxItem[]> {
+  const signal = AbortSignal.timeout(READ_TIMEOUT_MS);
+  const page = await readOpenPermissionRecords(baseUrl, signal);
+  if (!page) throw new Error("Live Activity questions unavailable");
+  const items: MobileInboxItem[] = [];
+  for (const record of page.records) {
+    const permission = actionablePermission(record);
+    if (permission) items.push(permissionInboxItem(EMPTY_SNAPSHOT, permission));
+    else if (record.metadata?.operatorNeedMessageId && !record.metadata.permissionRequest
+        && record.createdAt >= Date.now() - 86_400_000) {
+      items.push({
+        id: record.id, kind: "ask", createdAt: record.createdAt,
+        sessionId: record.conversationId ?? "", sessionName: record.createdById,
+        adapterType: "agent", harness: null, turnId: null, blockId: null, version: null,
+        risk: "medium", title: "", description: record.title, detail: null,
+      });
+    }
+  }
+  items.sort((a, b) => Number(b.kind === "permission") - Number(a.kind === "permission")
+    || b.createdAt - a.createdAt || a.id.localeCompare(b.id));
+  const first = items[0];
+  if (first) {
+    const id = page.records.find(record => record.id === first.id)!.createdById;
+    const actor = await requestScoutBrokerJson<{ record?: { displayName?: string } }>(
+      baseUrl, "/v1/actor/" + encodeURIComponent(id), { signal },
+    ).catch(() => null);
+    first.sessionName = nativeActorName(id) ?? (actor?.record?.displayName?.trim() || first.sessionName);
+    if (first.kind === "ask") first.title = `${first.sessionName} is asking`;
+  }
+  return items;
 }
 
 /**

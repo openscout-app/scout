@@ -105,3 +105,41 @@ export function installMemorySnapshot(options: {
     unregister();
   };
 }
+
+type TrimResult = {
+  beforeRssMb: number; afterRssMb: number; beforeHeapMb: number; afterHeapMb: number;
+  durationMs: number; evicted: Record<string, number>; at: number; reason: string;
+};
+
+export class MemoryTrim {
+  last?: TrimResult;
+  private running = false;
+
+  constructor(private rotate: () => Record<string, number>, private shrink: () => void) {}
+
+  run(reason: string): TrimResult | undefined {
+    if (this.running || (this.last && Date.now() - this.last.at < 60_000)) return;
+    this.running = true;
+    try {
+      const start = performance.now();
+      const before = memoryUsageMb();
+      const evicted = this.rotate();
+      this.shrink();
+      if (typeof Bun !== "undefined") Bun.gc?.(true);
+      const after = memoryUsageMb();
+      return this.last = {
+        at: Date.now(), reason, durationMs: Math.round(performance.now() - start), evicted,
+        beforeRssMb: before.rssMb, beforeHeapMb: before.heapUsedMb,
+        afterRssMb: after.rssMb, afterHeapMb: after.heapUsedMb,
+      };
+    } finally { this.running = false; }
+  }
+
+  request(unixListener: boolean, context?: import("./portable-types.js").RuntimeRequestTransportContext) {
+    if (!unixListener || context?.transport !== "unix-socket" || !context.operator || context.peer) {
+      return { status: 403, body: { error: "local_admin_required" } };
+    }
+    const result = this.run("local-admin");
+    return result ? { status: 200, body: result } : { status: 429, body: { error: "trim_cooldown" } };
+  }
+}

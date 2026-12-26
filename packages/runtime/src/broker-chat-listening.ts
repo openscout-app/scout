@@ -38,7 +38,7 @@ export type ListeningBinding = {
   sessionId?: string; endpointId?: string; harness?: string; herdrSession?: string; pane?: string; terminalId?: string;
   state?: "active" | "ended"; endedAt?: number; revision?: number; author?: string; updatedAt?: number;
 };
-type Attention = ListeningMessage & { position: number };
+type Attention = ListeningMessage & { position: number; handled?: boolean };
 type Subscription = {
   id: string; agentId: string; membership: ListeningMembership; enabled: boolean; sourceKind: "local-canonical-v1" | "local-changes-v2" | "room-http-v1"; binding?: ListeningBinding;
   enrolledAt: number; enrolledBy: string; sourceCursor: string;
@@ -49,10 +49,28 @@ type Subscription = {
   policy: ListeningPolicy;
   proposedPolicy?: ListeningPolicy;
   attempts?: ListeningAttempt[];
-  handledIds?: string[];
+  handledIds?: string[]; // Legacy snapshots only; migrated to per-message flags at load.
   retry?: ListeningRetry;
 };
 type State = { version: 1; lastEventSeq?: number; subscriptions: Subscription[] };
+
+const HISTORY_LIMIT = 200;
+
+function compactHistory(s: Subscription) {
+  // Positions are absolute. Keep the anchor for afterMessageId, all unread
+  // messages and every unresolved delivery (never retry an uncertain send).
+  const cutoff = s.readPosition - HISTORY_LIMIT;
+  if (s.messages.length && s.messages[0]!.position <= cutoff) s.messages = s.messages.filter(m => m.position > cutoff);
+  if (s.handledIds) {
+    const handled = new Set(s.handledIds);
+    for (const m of s.messages) if (handled.has(m.id)) m.handled = true;
+    delete s.handledIds;
+  }
+  if (s.attempts && s.attempts.length > HISTORY_LIMIT) {
+    let discard = s.attempts.length - HISTORY_LIMIT;
+    s.attempts = s.attempts.filter(a => a.state !== "acknowledged" || discard-- <= 0);
+  }
+}
 
 /** Listening-service-owned canonical store. Atomic snapshot includes custody, source frontier,
  * attention and ack together; no separate cursor write can skip a message.
@@ -110,6 +128,7 @@ export class BrokerChatListening {
         }
         this.state.lastEventSeq = event.seq;
       }
+      for (const s of this.state.subscriptions) compactHistory(s);
       this.rebuildIndexes();
     } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
   }
@@ -217,7 +236,7 @@ export class BrokerChatListening {
       }
       // Changes to the enrollment baseline are not new unread messages.
       if (message.update) continue;
-      const attention = { ...message, position: s.messages.length + 1 };
+      const attention = { ...message, position: (s.messages.at(-1)?.position ?? s.readPosition) + 1 };
       index.set(message.id, attention); s.messages.push(attention);
     }
     s.sourceCursor = page.cursor; s.expiresAt = page.expiresAt; s.lastConnectedAt = this.now();
@@ -230,9 +249,9 @@ export class BrokerChatListening {
       retry: s.retry ?? null, proposedPolicy: s.proposedPolicy ?? null,
       delivery: { status: this.deliveryStatus.get(s.id) ?? "not_observed", attempts: s.attempts ?? [] },
       expiresAt: s.expiresAt === Number.MAX_SAFE_INTEGER ? null : s.expiresAt, lastConnectedAt: this.connectedAt.get(s.id) ?? s.lastConnectedAt,
-      pendingCount: s.messages.filter(m => m.position > s.readPosition && !s.handledIds?.includes(m.id) && m.relevance).length,
-      unreadCount: s.messages.filter(m => m.position > s.readPosition && !s.handledIds?.includes(m.id)).length, readPosition: s.readPosition,
-      ingestedCount: s.messages.length, policy: s.policy,
+      pendingCount: s.messages.filter(m => m.position > s.readPosition && !m.handled && m.relevance).length,
+      unreadCount: s.messages.filter(m => m.position > s.readPosition && !m.handled).length, readPosition: s.readPosition,
+      ingestedCount: s.messages.at(-1)?.position ?? s.readPosition, policy: s.policy,
     }));
   }
   private async persistDelta(subscription: Subscription, change: { page?: Awaited<ReturnType<ChatListeningSource["read"]>>; binding?: ListeningBinding; retry?: ListeningRetry | null; attempt?: ListeningAttempt }) {
@@ -249,6 +268,7 @@ export class BrokerChatListening {
       subscription.attempts ??= [];
       const prior = subscription.attempts.findIndex(a => a.id === change.attempt!.id);
       if (prior < 0) subscription.attempts.push(change.attempt); else subscription.attempts[prior] = change.attempt;
+      compactHistory(subscription);
     }
     this.state.lastEventSeq = seq;
   }
@@ -301,7 +321,7 @@ export class BrokerChatListening {
       if (!Number.isInteger(limit) || limit < 1 || limit > 100) throw new ChatListeningError("invalid_limit");
       const next = structuredClone(this.state);
       const s = this.find(next, agentId, id);
-      let messages = s.messages.filter(m => m.position > s.readPosition && (!s.handledIds?.includes(m.id) || !!s.receipt) && (!s.receipt || m.position <= s.receipt.through));
+      let messages = s.messages.filter(m => m.position > s.readPosition && (!m.handled || !!s.receipt) && (!s.receipt || m.position <= s.receipt.through));
       // A receipt is replayable after a lost response/restart. Never overwrite an
       // outstanding batch with a later batch that could implicitly ack skipped rows.
       if (!s.receipt) {
@@ -312,8 +332,8 @@ export class BrokerChatListening {
         await this.commit(next);
       }
       return { subscriptionId: id, readPosition: s.readPosition, ack: s.receipt?.id ?? null,
-        hasMore: s.messages.length > (messages.at(-1)?.position ?? s.readPosition),
-        messages: messages.map(m => ({ ...m, body: m.body.slice(0, 16000), bodyTruncated: m.bodyTruncated === true || m.body.length > 16000, reply: { origin: s.membership.origin, space: s.membership.space,
+        hasMore: s.messages.some(m => !m.handled && m.position > (messages.at(-1)?.position ?? s.readPosition)),
+        messages: messages.map(({ handled, ...m }) => ({ ...m, body: m.body.slice(0, 16000), bodyTruncated: m.bodyTruncated === true || m.body.length > 16000, reply: { origin: s.membership.origin, space: s.membership.space,
           channelId: s.membership.channelId, messageId: m.id, threadRootId: m.threadRootId } })) };
     });
   }
@@ -331,15 +351,17 @@ export class BrokerChatListening {
       const attempt = s.attempts?.find(a => a.id === receipt);
       if (attempt) {
         attempt.state = "acknowledged"; attempt.evidence = "agent_acknowledged";
-        s.handledIds = [...new Set([...(s.handledIds ?? []), ...attempt.messageIds])];
+        for (const m of s.messages) if (attempt.messageIds.includes(m.id)) m.handled = true;
+        compactHistory(s);
         await this.commit(next); return { readPosition: s.readPosition };
       }
       if (s.lastAck === receipt) return { readPosition: s.readPosition };
       if (!s.receipt || s.receipt.id !== receipt || s.receipt.from !== s.readPosition) throw new ChatListeningError("invalid_ack");
       for (const attempt of s.attempts ?? []) {
-        if (attempt.messageIds.every(id => s.messages.some(m => m.id === id && m.position <= s.receipt!.through))) { attempt.state = "acknowledged"; attempt.evidence = "catch_up_acknowledged"; }
+        if (!s.messages.some(m => m.position > s.receipt!.through && attempt.messageIds.includes(m.id))) { attempt.state = "acknowledged"; attempt.evidence = "catch_up_acknowledged"; }
       }
       s.readPosition = s.receipt.through; s.lastAck = receipt; delete s.receipt;
+      compactHistory(s);
       await this.commit(next);
       return { readPosition: s.readPosition };
     });
@@ -470,10 +492,11 @@ export class BrokerChatListening {
     if (!destination.endpointId || !destination.sessionId || !destination.token) return hold("unknown");
     // One unacknowledged/uncertain batch per endpoint across ALL rooms, including after restart.
     if (this.state.subscriptions.some(other => other.attempts?.some(a => a.endpointId === destination.endpointId && a.state !== "acknowledged"))) return hold("awaiting_ack_or_reconciliation");
+    if ((s.attempts?.filter(a => a.state !== "acknowledged").length ?? 0) >= HISTORY_LIMIT) return hold("awaiting_ack_or_reconciliation");
     const allowedSignals = new Set<ListeningSignal>(s.policy.signals ?? DEFAULT_LISTENING_SIGNALS);
     const reserved = new Set(s.attempts?.flatMap(a => a.messageIds) ?? []);
     const messages = s.messages.filter(m => m.position > s.readPosition && allowedSignals.has(m.relevance ?? "broadcast")
-      && !s.handledIds?.includes(m.id) && !reserved.has(m.id)).slice(0, 5);
+      && !m.handled && !reserved.has(m.id)).slice(0, 5);
     if (!messages.length) return hold("no_eligible_messages");
     const attempt: ListeningAttempt = { id: randomUUID(), messageIds: messages.map(m => m.id),
       endpointId: destination.endpointId, sessionId: destination.sessionId, token: destination.token,

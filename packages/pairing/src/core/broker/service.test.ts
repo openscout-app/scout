@@ -26,6 +26,8 @@ import {
   decideScoutPermission,
   decideScoutRemoteApproval,
   invalidateScoutBrokerContextCache,
+  clearDisposableCaches,
+  brokerContextCacheEntries,
   listScoutMessageReactions,
   loadScoutBrokerContext,
   loadScoutBrokerFocusedContext,
@@ -693,8 +695,7 @@ describe("broker status resilience", () => {
     await Bun.sleep(10);
     failing = false;
     now += 30_001;
-    expect(await loadScoutBrokerContext(undefined, { since: 991 })).toBeNull();
-    await Bun.sleep(10);
+    // Expired data was evicted, so this is a cold read rather than stale-while-revalidate.
     expect((await loadScoutBrokerContext(undefined, { since: 991 }))?.freshness).toMatchObject({ lastSuccessAt: now, stale: false, lastFailureAt: null });
   });
 
@@ -3087,7 +3088,18 @@ describe("broker-owned live session replies", () => {
         })}\n\n`;
         return new Response(new ReadableStream({
           start(streamController) {
-            streamController.enqueue(new TextEncoder().encode(payload));
+            // Churn both indexes past their caps. The final event for the
+            // oldest invocation must resolve through the durable point reads.
+            const encoder = new TextEncoder();
+            for (let i = 1; i <= 3000; i++) {
+              const message = { id: "msg-" + i, conversationId: "chn-1", metadata: { clientMessageId: "x".repeat(300) } };
+              const invocation = { id: "inv-" + i, messageId: message.id, conversationId: "chn-1" };
+              streamController.enqueue(encoder.encode(
+                'data: ' + JSON.stringify({ kind: "message.posted", payload: { message } }) + "\n\n" +
+                'data: ' + JSON.stringify({ kind: "invocation.requested", payload: { invocation } }) + "\n\n",
+              ));
+            }
+            streamController.enqueue(encoder.encode(payload));
             streamController.close();
           },
         }), { status: 200, headers: { "content-type": "text/event-stream" } });
@@ -3101,7 +3113,10 @@ describe("broker-owned live session replies", () => {
       onMessage: () => {},
       onLifecycle: (event) => lifecycles.push(event as unknown as Record<string, unknown>),
     });
-    expect(lifecycles).toEqual([{
+    expect(lifecycles).toHaveLength(3001);
+    expect(seenPaths).toContain("/v1/invocation/inv-1");
+    expect(seenPaths).toContain("/v1/message/msg-1");
+    expect(lifecycles.slice(-1)).toEqual([{
       conversationId: "chn-1",
       messageId: "msg-1",
       clientMessageId: "client-1",
@@ -3118,14 +3133,38 @@ describe("broker-owned live session replies", () => {
     expect(seenPaths).not.toContain("/v1/flight");
   });
 
-  test("loadScoutBrokerContext stops descending invocation and flight pagination at the rolling 24h cutoff", async () => {
+  test("the last broker scope expires without another read", async () => {
+    useIsolatedOpenScoutHome();
+    clearDisposableCaches();
+    globalThis.fetch = (async input => respondSpineSnapshot(new URL(new Request(input).url), {}, { id: "node-1" })) as typeof fetch;
+    const schedule = globalThis.setTimeout;
+    let expire: (() => void) | undefined;
+    try {
+      globalThis.setTimeout = ((fn: () => void, ms: number, ...args: unknown[]) => {
+        if (ms === 90_000) expire = fn;
+        return schedule(fn, ms, ...args);
+      }) as typeof setTimeout;
+      let now = originalDateNow();
+      Date.now = () => now;
+      await loadScoutBrokerContext();
+      expect(brokerContextCacheEntries()).toBe(1);
+      now += 90_001;
+      expire!();
+      expect(brokerContextCacheEntries()).toBe(0);
+    } finally {
+      globalThis.setTimeout = schedule;
+      clearDisposableCaches();
+    }
+  });
+
+  test("the day cutoff stops only time-ordered collections and keeps recent messages in later conversations", async () => {
     useIsolatedOpenScoutHome();
     const now = Date.now();
     const stale = now - 48 * 60 * 60 * 1_000;
     const requestedCursors: string[] = [];
     globalThis.fetch = (async (input, init) => {
       const url = new URL(new Request(input, init).url);
-      if (url.pathname === "/v1/invocation" || url.pathname === "/v1/flight") {
+      if (url.pathname === "/v1/message" || url.pathname === "/v1/invocation" || url.pathname === "/v1/flight") {
         const cursor = url.searchParams.get("before") ?? "first";
         requestedCursors.push(`${url.pathname}:${cursor}`);
         if (cursor === "first") {
@@ -3138,6 +3177,9 @@ describe("broker-owned live session replies", () => {
             nextCursor: "older-page",
           });
         }
+        if (url.pathname === "/v1/message" && cursor === "older-page") {
+          return jsonResponse({ items: [{ id: "later-chat", createdAt: now }], hasMore: false });
+        }
         throw new Error(`should have stopped before ${url.pathname}:${cursor}`);
       }
       return respondSpineSnapshot(url, {}) ?? jsonResponse({}, 404);
@@ -3146,7 +3188,8 @@ describe("broker-owned live session replies", () => {
     const context = await loadScoutBrokerContext(undefined, { force: true });
     expect(context?.snapshot.invocations["recent-1"]?.id).toBe("recent-1");
     expect(context?.snapshot.flights["recent-1"]?.id).toBe("recent-1");
-    expect(requestedCursors).toEqual(["/v1/invocation:first", "/v1/flight:first"]);
+    expect(Object.keys(context!.snapshot.messages)).toEqual(["recent-1", "later-chat"]);
+    expect(requestedCursors).toEqual(["/v1/message:first", "/v1/invocation:first", "/v1/flight:first", "/v1/message:older-page"]);
   });
 });
 

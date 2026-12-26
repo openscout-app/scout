@@ -1,3 +1,4 @@
+import { DELETE_REF, INSERT_REF, indexInvocation } from "./session-index.js";
 import { createHash } from "node:crypto";
 import { existsSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -334,6 +335,8 @@ export function buildSpineWriterAuditQueries(): SpineAuditQueryEntry[] {
     { name: "writer.delete_actor", sql: SPINE_DELETE_ACTOR_SQL, params: ["a1"] },
     { name: "writer.delete_endpoint", sql: SPINE_DELETE_ENDPOINT_SQL, params: ["e1"] },
     { name: "writer.delete_member", sql: SPINE_DELETE_MEMBER_SQL, params: ["c1", "a1"] },
+    { name: "writer.delete_ref", sql: DELETE_REF, params: ["i1"] },
+    { name: "writer.insert_ref", sql: INSERT_REF, params: ["i1", "message:m1", ...Array(9).fill(null)] },
     { name: "writer.message_existing", sql: SPINE_MESSAGE_EXISTING_SQL, params: ["msg_probe"] },
     { name: "writer.conversation_head", sql: SPINE_CONVERSATION_HEAD_SQL, params: ["conv_probe"] },
     { name: "writer.conversation_existing", sql: SPINE_CONVERSATION_EXISTING_SQL, params: ["conv_probe"] },
@@ -1890,6 +1893,7 @@ export class SpineWriter {
           message_id: r.messageId ?? null, action: r.action, created_at: r.createdAt,
           rev, data_json: JSON.stringify(r),
         });
+        indexInvocation(this.db, r);
         return r;
       }
       case "flight.put": {

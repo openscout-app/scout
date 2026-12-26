@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { createServer } from "node:http";
 import { spawn } from "node:child_process";
 import type { AddressInfo } from "node:net";
+import { activateRoomListening } from "./room-listening-activation.js";
 import { createRoomListeningHttpServer, createRoomListeningService } from "./room-listening-service.js";
 
 const homes: string[] = [];
@@ -130,27 +131,34 @@ test("actual isolated child owns its HTTP endpoint, rejects a second store owner
   const env = { ...process.env, OPENSCOUT_CONTROL_HOME: home, OPENSCOUT_LISTENING_PORT: String(port),
     OPENSCOUT_BROKER_URL: "http://127.0.0.1:1", OPENSCOUT_PARENT_PID: String(process.pid) };
   const entry = new URL("room-listening-daemon.ts", import.meta.url).pathname;
-  const child = spawn(process.execPath, [entry], { env, stdio: "ignore" });
-  const exit = new Promise<number | null>(r => child.once("exit", r));
+  let child: ReturnType<typeof spawn> | undefined;
+  let exit: Promise<number | null> | undefined;
+  const gate = activateRoomListening({ controlHome: home, port, warn: () => {}, start() {
+    const owner = spawn(process.execPath, [entry], { env, stdio: ["ignore", "ignore", "ignore", "ipc"] });
+    child = owner;
+    exit = new Promise(r => owner.once("exit", r));
+    owner.once("message", message => {
+      if (message === "room-listening-ready") gate.ready();
+    });
+  } });
   try {
-    let health: any;
-    for (let i=0;i<100;i++) {
-      try { health = await (await fetch(`http://127.0.0.1:${port}/health`)).json(); if (health.ready) break; } catch {}
-      await new Promise(r => setTimeout(r, 30));
-    }
+    expect(child).toBeUndefined();
+    const health = await (await fetch(`http://127.0.0.1:${port}/health`, { signal: AbortSignal.timeout(10_000) })).json();
+    if (!child) throw new Error("first request did not start listener");
     expect(health).toMatchObject({ service: "room-listening", pid: child.pid, ready: true });
     expect(await readFile(join(home, "chat-listening/owner.pid"), "utf8")).toBe(String(child.pid));
+    await expect(stat(join(home, "chat-listening/owner-lock.sqlite"))).rejects.toMatchObject({ code: "ENOENT" });
     const secondPort = createServer(); await new Promise<void>(r => secondPort.listen(0, "127.0.0.1", r));
     const unusedPort = (secondPort.address() as AddressInfo).port; await new Promise<void>(r => secondPort.close(() => r()));
     const duplicate = spawn(process.execPath, [entry], { env: { ...env, OPENSCOUT_LISTENING_PORT: String(unusedPort) }, stdio: "ignore" });
     const duplicateExit = new Promise<number | null>(r => duplicate.once("exit", r));
-    const deadline = setTimeout(() => duplicate.kill("SIGKILL"), 2000);
+    const deadline = setTimeout(() => duplicate.kill("SIGKILL"), 8000);
     const duplicateCode = await duplicateExit; clearTimeout(deadline);
     expect(duplicateCode).toBe(1); // Not just a port conflict: distinct endpoint, same canonical store.
     child.kill("SIGTERM"); expect(await exit).toBe(0);
     await expect(stat(join(home, "chat-listening/owner.pid"))).rejects.toMatchObject({ code: "ENOENT" });
-  } finally { if (child.exitCode === null) child.kill("SIGKILL"); await exit; }
-}, 10_000);
+  } finally { gate.stop(); if (child?.exitCode === null) child.kill("SIGKILL"); await exit; }
+}, 20_000);
 
 test("isolated service can reopen its canonical store after owner SIGKILL without PID-lock repair", async () => {
   const home = await mkdtemp(join(tmpdir(), "scout-listener-crash-")); homes.push(home);

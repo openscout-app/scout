@@ -1,8 +1,8 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import type { OperationDefinition } from "@openscout/runtime/operations";
+import { DEFINED_OPERATIONS, type OperationDefinition } from "@openscout/runtime/operations";
 import { buildOperationRequestUrl } from "../../lib/operation-request-url.ts";
 
-export { buildOperationRequestUrl };
+export { buildOperationRequestUrl, DEFINED_OPERATIONS };
 
 export type OperationBrokerFetch = (
   path: string,

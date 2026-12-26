@@ -162,6 +162,7 @@ import {
 import {
   resolveBrokerServiceConfig,
   resolveBrokerSocketPathForBaseUrl,
+  resolveScoutdCommand,
 } from "./broker-process-manager.js";
 import { requestScoutBrokerJson } from "./broker-api.js";
 import {
@@ -5778,7 +5779,9 @@ async function ensureLocalAgentOnlineOnce(agentName: string, record: LocalAgentR
     try {
       await execSystemFile(
         "tmux",
-        ["pipe-pane", "-o", "-t", paneId, boundedLogPipeCommand(stdoutLogFile)],
+        ["pipe-pane", "-o", "-t", paneId, boundedLogPipeCommand(stdoutLogFile, {
+          scoutdPath: resolveScoutdCommand()?.path,
+        })],
         { timeoutMs: 2_000 },
       );
     } catch (error) {

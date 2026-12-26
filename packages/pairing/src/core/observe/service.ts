@@ -4,15 +4,14 @@ import { homedir } from "node:os";
 import { basename, join, resolve } from "node:path";
 
 import {
-  OBSERVED_HARNESS_TOPOLOGY_META_KEY,
-  createHistorySessionSnapshot,
-  supportsHistorySessionSnapshotForPath,
   type ObservedHarnessTopology,
   type Block,
   type HistorySessionEvent,
   type AgentSessionStreamEvent,
   type SessionState,
 } from "@openscout/agent-sessions";
+import { OBSERVED_HARNESS_TOPOLOGY_META_KEY } from "@openscout/agent-sessions/protocol/primitives";
+import { createHistorySessionSnapshot, supportsHistorySessionSnapshotForPath } from "@openscout/agent-sessions/history";
 import {
   getLocalAgentEndpointSessionSnapshot,
   getLocalAgentSessionSnapshot,

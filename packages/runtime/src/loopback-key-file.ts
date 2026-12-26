@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { mkdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { readLocalAdminKey } from "./mesh-access-local-auth.js";
+import { readLocalAdminKey } from "./support-paths.js";
 
 export function eventsKeyFile(directory: string): string {
   return join(directory, "runtime", "mcp-events.boot.key");

@@ -45,9 +45,9 @@ export function isSessionRegistryError(error: unknown): error is SessionRegistry
 
 export class SessionRegistry {
   private sessions = new Map<string, Adapter>();
-  private readonly pendingBranchReads = new Set<{
+  private readonly pendingCreations = new Set<{
     sessionId: string;
-    branch: Promise<string | undefined>;
+    done: Promise<void>;
     cancelled: boolean;
   }>();
   private readonly submittedInterrupts = new Map<string, string>();
@@ -78,18 +78,26 @@ export class SessionRegistry {
       options: options?.options,
     };
 
-    const pending = { sessionId, branch: this.detectBranch(config.cwd), cancelled: false };
-    this.pendingBranchReads.add(pending);
+    let resolve!: () => void;
+    const done = new Promise<void>(finish => { resolve = finish; });
+    const pending = { sessionId, done, cancelled: false };
+    let adapter: Adapter;
+    this.pendingCreations.add(pending);
     let branch: string | undefined;
     try {
-      branch = await pending.branch;
+      branch = await this.detectBranch(config.cwd);
       // close/shutdown can now run while git is pending. A closed creation
       // must not construct an adapter (which may itself spawn) after that wait.
       if (pending.cancelled) throw new SessionRegistryError("CONFLICT", "Session creation closed during branch discovery.");
+      adapter = await factory(config);
+      if (pending.cancelled) {
+        await adapter.shutdown().catch(() => undefined);
+        throw new SessionRegistryError("CONFLICT", "Session creation closed during adapter loading.");
+      }
     } finally {
-      this.pendingBranchReads.delete(pending);
+      this.pendingCreations.delete(pending);
+      resolve();
     }
-    const adapter = factory(config);
 
     adapter.on("event", (event) => {
       this.stateTracker.trackEvent(sessionId, event);
@@ -222,7 +230,7 @@ export class SessionRegistry {
 
   async closeSession(sessionId: string): Promise<void> {
     const adapter = this.sessions.get(sessionId);
-    const pending = this.cancelBranchReads(sessionId);
+    const pending = this.cancelCreations(sessionId);
     if (!adapter) {
       if (pending.length) await Promise.all(pending);
       return;
@@ -247,17 +255,16 @@ export class SessionRegistry {
   }
 
   async shutdown(): Promise<void> {
-    const pending = this.cancelBranchReads();
+    const pending = this.cancelCreations();
     const ids = [...this.sessions.keys()];
     await Promise.allSettled([...pending, ...ids.map((sessionId) => this.closeSession(sessionId))]);
   }
 
-  private cancelBranchReads(sessionId?: string): Promise<string | undefined>[] {
-    return [...this.pendingBranchReads].filter(read => sessionId === undefined || read.sessionId === sessionId).map(read => {
+  private cancelCreations(sessionId?: string): Promise<void>[] {
+    return [...this.pendingCreations].filter(read => sessionId === undefined || read.sessionId === sessionId).map(read => {
       read.cancelled = true;
-      // Join the owned metadata command, rather than abandoning it or letting
-      // its completion start a harness after close/shutdown has returned.
-      return read.branch;
+      // Join both branch discovery and any in-flight factory cleanup.
+      return read.done;
     });
   }
 

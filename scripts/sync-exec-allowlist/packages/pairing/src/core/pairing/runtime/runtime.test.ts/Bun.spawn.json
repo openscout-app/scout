@@ -1,0 +1,7 @@
+{
+  "path": "packages/pairing/src/core/pairing/runtime/runtime.test.ts",
+  "symbol": "Bun.spawn",
+  "category": "test",
+  "reason": "checks lazy adapter imports in a fresh module cache isolated from other tests importing the session barrel",
+  "owner": "pairing"
+}

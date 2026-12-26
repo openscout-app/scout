@@ -615,6 +615,11 @@ export class SpineReaderPool {
     return this.withReadTx(fn);
   }
 
+  shrinkMemory(): void {
+    this.wirePages.clear();
+    for (const db of this.readers) db.exec("PRAGMA shrink_memory");
+  }
+
   visibilityEpoch(): number {
     return this.withReadTx(db => db.query<{ visibility_epoch: number }>(
       "SELECT visibility_epoch FROM store_meta WHERE singleton = 1",

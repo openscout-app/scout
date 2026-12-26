@@ -1,24 +1,14 @@
 export { CodexPolicyMismatch } from "../codex-capabilities.js";
 export { inspectRestrictedCodexLaunch } from "../codex-launch-config.js";
-export { closeOwnedStdioProcessGroups, isolateStdioProcessGroup, ownedStdioProcessCleanup } from "./owned-stdio-process.js";
+export { ownedStdioProcessGroupCount, closeOwnedStdioProcessGroups, isolateStdioProcessGroup, ownedStdioProcessCleanup } from "./owned-stdio-process.js";
 import type { AcpPermissionToolCall } from "../protocol/primitives.js";
-import { AcpAdapter } from "../adapters/acp/adapter.js";
+import type { AcpAdapter } from "../adapters/acp/adapter.js";
 import { randomUUID } from "node:crypto";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { rm } from "node:fs/promises";
 
-import { createAdapter as createGrokAcpAdapter } from "../adapters/grok-acp/index.js";
-import { createAdapter as createKimiAcpAdapter } from "../adapters/kimi-acp/index.js";
-import { createAdapter as createCursorAcpAdapter } from "../adapters/cursor-acp/index.js";
-import { createAdapter as createOpencodeAcpAdapter } from "../adapters/opencode-acp/index.js";
-import { createAdapter as createOpencodeV2Adapter } from "../adapters/opencode-v2/index.js";
 import { findOpenCodeV2Binary } from "../adapters/opencode-v2/binary.js";
-import { createAdapter as createOpenclawAcpAdapter } from "../adapters/openclaw-acp/index.js";
-import { createAdapter as createAntigravityAcpAdapter } from "../adapters/antigravity-acp/adapter.js";
-import { createAdapter as createDevinAcpAdapter } from "../adapters/devin-acp/index.js";
-import { createAdapter as createPiAdapter } from "../adapters/pi/index.js";
-import { createAdapter as createClaudeCodeAdapter } from "../adapters/claude-code/index.js";
 import type { SequencedEvent } from "../buffer.js";
 import type { AdapterFactory, AgentSessionStreamEvent, Session } from "../protocol/index.js";
 import { SessionRegistry } from "../registry.js";
@@ -323,58 +313,58 @@ export function defaultOpenCodeTransport(
 }
 
 function adapterSpecForTransport(transport: LocalAgentTransport): LocalAdapterSpec {
-  if (transport === "claude_code") return { adapterType: "claude-code", createAdapter: createClaudeCodeAdapter };
+  if (transport === "claude_code") return { adapterType: "claude-code", createAdapter: async config => (await import("../adapters/claude-code/index.js")).createAdapter(config) };
   if (transport === "openclaw_acp") {
-    return { adapterType: "openclaw-acp", createAdapter: createOpenclawAcpAdapter };
+    return { adapterType: "openclaw-acp", createAdapter: async config => (await import("../adapters/openclaw-acp/index.js")).createAdapter(config) };
   }
   if (transport === "pi_rpc") {
     return {
       adapterType: "pi",
-      createAdapter: createPiAdapter,
+      createAdapter: async config => (await import("../adapters/pi/index.js")).createAdapter(config),
     };
   }
 
   if (transport === "grok_acp") {
     return {
       adapterType: "grok-acp",
-      createAdapter: createGrokAcpAdapter,
+      createAdapter: async config => (await import("../adapters/grok-acp/index.js")).createAdapter(config),
     };
   }
 
   if (transport === "kimi_acp") {
     return {
       adapterType: "kimi-acp",
-      createAdapter: createKimiAcpAdapter,
+      createAdapter: async config => (await import("../adapters/kimi-acp/index.js")).createAdapter(config),
     };
   }
 
   if (transport === "cursor_acp") {
     return {
       adapterType: "cursor-acp",
-      createAdapter: createCursorAcpAdapter,
+      createAdapter: async config => (await import("../adapters/cursor-acp/index.js")).createAdapter(config),
     };
   }
 
   if (transport === "opencode_acp") {
     return {
       adapterType: "opencode-acp",
-      createAdapter: createOpencodeAcpAdapter,
+      createAdapter: async config => (await import("../adapters/opencode-acp/index.js")).createAdapter(config),
     };
   }
 
   if (transport === "opencode_v2") {
     return {
       adapterType: "opencode-v2",
-      createAdapter: createOpencodeV2Adapter,
+      createAdapter: async config => (await import("../adapters/opencode-v2/index.js")).createAdapter(config),
     };
   }
 
-  if (transport === "antigravity_acp") return { adapterType: "antigravity-acp", createAdapter: createAntigravityAcpAdapter };
+  if (transport === "antigravity_acp") return { adapterType: "antigravity-acp", createAdapter: async config => (await import("../adapters/antigravity-acp/adapter.js")).createAdapter(config) };
 
   if (transport === "devin_acp") {
     return {
       adapterType: "devin-acp",
-      createAdapter: createDevinAcpAdapter,
+      createAdapter: async config => (await import("../adapters/devin-acp/index.js")).createAdapter(config),
     };
   }
 
@@ -1044,7 +1034,13 @@ export async function createLocalAgentClient(
   let pendingTurns = 0;
   const registry = new SessionRegistry({
     adapters: {
-      [spec.adapterType]: config => { const adapter = spec.createAdapter(config); if (adapter instanceof AcpAdapter) nativeAdapter = adapter; return adapter; },
+      [spec.adapterType]: async config => {
+        const adapter = await spec.createAdapter(config);
+        if ("submitExisting" in adapter && adapter instanceof (await import("../adapters/acp/adapter.js")).AcpAdapter) {
+          nativeAdapter = adapter;
+        }
+        return adapter;
+      },
     },
   });
   const sessionId = options.sessionId?.trim() || options.reuseKey?.trim() || randomUUID();

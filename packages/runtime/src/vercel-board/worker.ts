@@ -35,6 +35,7 @@ export interface VercelBoardWorkerOptions {
   /** The secret helper. Default: `secret` on PATH. */
   secretExecutable?: string;
   startTimeoutMs?: number;
+  idleTimeoutMs?: number;
   /** First wait after the worker exits; it doubles to five minutes. */
   restartBackoffMs?: number;
   env?: NodeJS.ProcessEnv;
@@ -42,14 +43,14 @@ export interface VercelBoardWorkerOptions {
 
 /** `@vercel/board` 0.52.0 needs Node 22.18 or newer. Run it on Node 24. */
 export const VERCEL_BOARD_WORKER_MIN_NODE: readonly [number, number] = [22, 18];
-const WORKER_PROTOCOL = 1;
+
 const SECRET_ENV = ["VERCEL_BOARD_TOKEN", "BOARD_TOKEN", "BOARD_URL", "VERCEL_OIDC_TOKEN", "VERCEL_AUTH_TOKEN", "VERCEL_TOKEN", "NODE_OPTIONS"];
 const MAX_LINE = 32 * 1024 * 1024;
 const READ_TIMEOUT_MS = 30_000;
 // `@vercel/board` retries a write on 429 and 503 with backoff, which can take
 // about 25 seconds. A write that runs past this reads as outcome unknown.
 const WRITE_TIMEOUT_MS = 45_000;
-const WRITES = new Set(["ensureChannel", "post", "edit", "createTask", "createBatch", "claim", "renew", "complete", "fail", "release", "labels", "createSchema"]);
+const WRITES = new Set(["ensureChannel", "post", "edit", "createTask", "createBatch", "claim", "renew", "complete", "fail", "release", "block", "unblock", "labels", "createSchema"]);
 
 /** Resolve only an explicitly installed, extension-installed, or workspace Vercel Board worker. */
 export function resolveVercelBoardWorkerScript(): string {
@@ -149,12 +150,23 @@ export interface VercelBoardWorkerInput {
   readToken?: () => Promise<string>;
 }
 
-/**
- * One worker per connection. It starts on the first call, restarts with
- * backoff when it exits, and is killed with its process group on stop. Each
- * start is a new generation: the worker answers only calls of its own, and
- * answers from an older process are dropped.
- */
+type CallOptions = { signal?: AbortSignal; timeoutMs?: number; as?: string | null };
+export interface BoardWorker {
+  start(): Promise<void>;
+  stop(): void;
+  call<T = any>(op: string, args: Record<string, unknown>, options?: CallOptions): Promise<T>;
+}
+
+// Explicit allowlist: a credential or reader must never enter a protocol line.
+function connectionFields(input: VercelBoardWorkerInput) {
+  return {
+    target: input.target, profile: input.profile, can: input.can,
+    profiles: [...new Set([input.profile, ...(input.profiles ?? [])])],
+    agentProfiles: input.agentProfiles, readOnly: input.readOnly,
+  };
+}
+
+/** One process and request-id space. Standalone callers still use protocol 1. */
 export class VercelBoardWorkerSupervisor {
   private running?: Running;
   private starting?: Promise<Running>;
@@ -165,15 +177,16 @@ export class VercelBoardWorkerSupervisor {
   private lastFailure?: string;
   private stopped = false;
   private readonly now: () => number;
+  private launching?: ChildProcess;
 
-  constructor(private readonly input: VercelBoardWorkerInput, private readonly options: VercelBoardWorkerOptions & { now?: () => number } = {}) {
+  constructor(private readonly input: VercelBoardWorkerInput, private readonly options: VercelBoardWorkerOptions & { now?: () => number } = {}, private readonly pool?: { onFailure(delay: number): void }) {
     this.backoffMs = options.restartBackoffMs ?? 10_000;
     this.now = options.now ?? Date.now;
   }
 
-  status(): { running: boolean; generation: number; lastFailure?: string; restartAt?: number } {
+  status(): { pid?: number; running: boolean; generation: number; lastFailure?: string; restartAt?: number } {
     return {
-      running: Boolean(this.running), generation: this.generation,
+      pid: this.running?.child.pid, running: Boolean(this.running), generation: this.generation,
       ...(this.lastFailure ? { lastFailure: this.lastFailure } : {}), ...(this.restartAt > this.now() ? { restartAt: this.restartAt } : {}),
     };
   }
@@ -185,6 +198,7 @@ export class VercelBoardWorkerSupervisor {
 
   stop(): void {
     this.stopped = true;
+    if (this.launching) this.terminate(this.launching);
     const running = this.running;
     this.running = undefined;
     if (running) this.end(running, "The Board worker was stopped.");
@@ -220,6 +234,7 @@ export class VercelBoardWorkerSupervisor {
   private failed(reason: string): void {
     this.lastFailure = reason.slice(0, 500);
     this.restartAt = this.now() + this.backoffMs;
+    this.pool?.onFailure(this.backoffMs);
     this.backoffMs = Math.min(this.backoffMs * 2, 300_000);
   }
 
@@ -240,12 +255,15 @@ export class VercelBoardWorkerSupervisor {
       this.failed(error instanceof Error ? error.message : "The Board worker did not start.");
       throw error;
     }
+    if (this.stopped) throw new VercelBoardHttpError(503, "worker_stopped", "The Board worker is stopped.");
+    const protocol = this.pool ? 2 : 1;
     const generation = ++this.generation;
     const child = spawn(command.executable, command.args, {
       detached: process.platform !== "win32",
       stdio: ["pipe", "pipe", "ignore"],
       env: childEnv(env, token),
     });
+    this.launching = child;
     const pending = new Map<number, Pending>();
     let settleReady!: { resolve(): void; reject(error: unknown): void };
     const ready = new Promise<void>((resolve, reject) => { settleReady = { resolve, reject }; });
@@ -255,6 +273,7 @@ export class VercelBoardWorkerSupervisor {
       this.terminate(child);
     }, this.options.startTimeoutMs ?? 60_000);
 
+    let readyAt: number | undefined;
     let buffer = "";
     child.stdout!.setEncoding("utf8");
     child.stdout!.on("data", (chunk: string) => {
@@ -268,8 +287,9 @@ export class VercelBoardWorkerSupervisor {
         let message: any;
         try { message = JSON.parse(line); } catch { running.fatal = "The Board worker sent a line that is not JSON."; this.terminate(child); return; }
         if (message.ready === true) {
-          if (message.generation !== generation || message.protocol !== WORKER_PROTOCOL) { running.fatal = "The Board worker answered another generation or protocol."; this.terminate(child); return; }
+          if (message.generation !== generation || message.protocol !== protocol) { running.fatal = "The Board worker answered another generation or protocol."; this.terminate(child); return; }
           clearTimeout(startTimer);
+          readyAt = this.now();
           settleReady.resolve();
           continue;
         }
@@ -291,14 +311,15 @@ export class VercelBoardWorkerSupervisor {
       settleReady.reject(new VercelBoardHttpError(503, "worker_unavailable", reason));
       if (this.running === running) this.running = undefined;
       this.end(running, reason);
+      // A worker that repeatedly exits just after ready must still back off.
+      if (readyAt !== undefined && this.now() - readyAt >= 60_000) this.backoffMs = this.options.restartBackoffMs ?? 10_000;
       if (!this.stopped) this.failed(reason);
     });
-    child.stdin!.write(`${JSON.stringify({ protocol: WORKER_PROTOCOL, generation, profile: this.input.profile, profiles: [...new Set([this.input.profile, ...(this.input.profiles ?? [])])], ...(this.input.agentProfiles ? { agentProfiles: true } : {}), ...(this.input.readOnly ? { readOnly: true } : {}), can: this.input.can, target: this.input.target })}\n`);
+    child.stdin!.write(`${JSON.stringify({ protocol, generation, ...(protocol === 1 ? connectionFields(this.input) : {}) })}\n`);
 
-    await ready;
+    try { await ready; } finally { this.launching = undefined; }
     if (this.stopped) { this.end(running, "The Board worker was stopped."); throw new VercelBoardHttpError(503, "worker_stopped", "The Board worker is stopped."); }
     this.running = running;
-    this.backoffMs = this.options.restartBackoffMs ?? 10_000;
     this.lastFailure = undefined;
     return running;
   }
@@ -317,9 +338,17 @@ export class VercelBoardWorkerSupervisor {
    * sent. A write the worker took and did not answer is outcome unknown, and
    * is never sent again from here.
    */
-  async call<T = any>(op: string, args: Record<string, unknown>, options: { signal?: AbortSignal; timeoutMs?: number; as?: string | null } = {}): Promise<T> {
+  async call<T = any>(op: string, args: Record<string, unknown>, options: CallOptions = {}): Promise<T> {
     if (options.signal?.aborted) throw options.signal.reason ?? new DOMException("The call was cancelled.", "AbortError");
     const running = await this.ensure();
+    return this.send(running.generation, undefined, op, args, options);
+  }
+
+  /** Never send a call to a replacement process before its context has opened. */
+  send<T = any>(generation: number, connId: string | undefined, op: string, args: Record<string, unknown>, options: CallOptions = {}): Promise<T> {
+    const running = this.running;
+    if (!running || running.generation !== generation) return Promise.reject(new VercelBoardHttpError(503, "worker_unavailable", "The Board worker exited."));
+    if (options.signal?.aborted) return Promise.reject(options.signal.reason);
     const id = this.nextId++;
     return new Promise<T>((resolve, reject) => {
       const onAbort = () => {
@@ -338,7 +367,7 @@ export class VercelBoardWorkerSupervisor {
       running.pending.set(id, { op, resolve, reject, timer, cleanup });
       options.signal?.addEventListener("abort", onAbort, { once: true });
       try {
-        running.child.stdin!.write(`${JSON.stringify({ id, gen: running.generation, op, args, ...(options.as !== undefined ? { as: options.as } : {}) })}\n`);
+        running.child.stdin!.write(`${JSON.stringify({ id, gen: running.generation, op, connId, ...(op === "open" && connId ? args : { args }), ...(options.as !== undefined ? { as: options.as } : {}) })}\n`);
       } catch {
         running.pending.delete(id);
         clearTimeout(timer);
@@ -346,6 +375,152 @@ export class VercelBoardWorkerSupervisor {
         reject(new VercelBoardHttpError(503, "worker_unavailable", "The Board worker is not running."));
       }
     });
+  }
+}
+
+interface Registration {
+  input: VercelBoardWorkerInput;
+  generation?: number;
+  opening?: Promise<void>;
+  opened?: boolean;
+}
+
+/** A process is shared only within a service, credential reference and target mode. */
+class CredentialWorker {
+  private readonly supervisor: VercelBoardWorkerSupervisor;
+  private readonly active = new Map<string, Registration>();
+  private idle?: ReturnType<typeof setTimeout>;
+  private restart?: ReturnType<typeof setTimeout>;
+  private inFlight = 0;
+  private stopped = false;
+
+  constructor(input: VercelBoardWorkerInput, private readonly options: VercelBoardWorkerOptions, private readonly evict: () => void) {
+    // Test boards retain the credential partition but never access a real secret.
+    const processInput = input.target.kind === "memory" ? { ...input, credential: null, readToken: undefined } : input;
+    this.supervisor = new VercelBoardWorkerSupervisor(processInput, options, { onFailure: delay => {
+      if (!this.active.size) return;
+      clearTimeout(this.restart);
+      this.restart = setTimeout(() => {
+        for (const id of this.active.keys()) void this.open(id).catch(() => { /* next call retries a failed discovery */ });
+      }, delay);
+      this.restart.unref();
+    } });
+  }
+
+  stats() {
+    const { pid, generation } = this.supervisor.status();
+    const openConnections = [...this.active.values()].filter(r => r.generation === generation && r.opened).length;
+    return { pid, openConnections: pid ? openConnections : 0 };
+  }
+
+  add(id: string, input: VercelBoardWorkerInput) {
+    clearTimeout(this.idle);
+    this.active.set(id, { input });
+  }
+
+  private async track<T>(work: () => Promise<T>): Promise<T> {
+    this.inFlight++;
+    try { return await work(); }
+    finally {
+      this.inFlight--;
+      if (!this.stopped && !this.active.size && !this.inFlight) {
+        this.idle = setTimeout(this.evict, this.options.idleTimeoutMs ?? 60_000);
+        this.idle.unref();
+      }
+    }
+  }
+
+  async open(id: string): Promise<number> {
+    await this.supervisor.start();
+    const entry = this.active.get(id);
+    if (!entry) throw new DOMException("Connection closed.", "AbortError");
+    const { generation } = this.supervisor.status();
+    if (entry.generation !== generation || !entry.opening) {
+      entry.generation = generation;
+      entry.opened = false;
+      entry.opening = this.track(() => this.supervisor.send<void>(generation, id, "open", connectionFields(entry.input), {
+        timeoutMs: this.options.startTimeoutMs ?? 60_000,
+      })).then(() => { entry.opened = true; }, error => {
+        if (entry.generation === generation) entry.opening = undefined;
+        throw error;
+      });
+    }
+    await entry.opening;
+    return generation;
+  }
+
+  async call<T>(id: string, op: string, args: Record<string, unknown>, options?: CallOptions): Promise<T> {
+    if (options?.signal?.aborted) throw options.signal.reason;
+    if (op === "open" || op === "close") throw new VercelBoardHttpError(400, "unknown_operation", "Connection management is not a Board operation.");
+    const generation = await this.open(id);
+    if (!this.active.has(id)) throw new DOMException("Connection closed.", "AbortError");
+    return this.track(() => this.supervisor.send<T>(generation, id, op, args, options));
+  }
+
+  close(id: string) {
+    const entry = this.active.get(id);
+    if (!entry) return;
+    this.active.delete(id);
+    if (!this.active.size) clearTimeout(this.restart);
+    void this.track(async () => {
+      if (entry.generation !== undefined) await this.supervisor.send(entry.generation, id, "close", {});
+    }).catch(() => { /* an exited generation already dropped its contexts */ });
+  }
+
+  stop() {
+    this.stopped = true;
+    this.active.clear();
+    clearTimeout(this.restart);
+    clearTimeout(this.idle);
+    this.supervisor.stop();
+  }
+}
+
+export class VercelBoardWorkerPool {
+  private readonly workers = new Map<string, CredentialWorker>();
+  private nextId = 1;
+
+  constructor(private readonly options: VercelBoardWorkerOptions = {}) {}
+
+  connect(input: VercelBoardWorkerInput): BoardWorker {
+    const key = JSON.stringify([input.target.kind, input.credential?.backend, input.credential?.key]);
+    // Use a new id even when replacing a saved connection: connect probes the
+    // draft before retiring the old context.
+    const id = String(this.nextId++);
+    let worker: CredentialWorker | undefined;
+    let stopped = false;
+    const acquire = () => {
+      if (stopped) throw new VercelBoardHttpError(503, "worker_stopped", "The Board connection is stopped.");
+      if (worker) return worker;
+      worker = this.workers.get(key);
+      if (!worker) {
+        worker = new CredentialWorker(input, this.options, () => {
+          if (this.workers.get(key) !== worker) return;
+          this.workers.delete(key);
+          worker!.stop();
+        });
+        this.workers.set(key, worker);
+      }
+      worker.add(id, input);
+      return worker;
+    };
+    return {
+      async start() { await acquire().open(id); },
+      async call<T>(op: string, args: Record<string, unknown>, options?: CallOptions) {
+        return acquire().call<T>(id, op, args, options);
+      },
+      stop() { stopped = true; worker?.close(id); },
+    };
+  }
+
+  stats() {
+    const pools = [...this.workers.values()].map(worker => worker.stats()).filter(pool => pool.pid !== undefined);
+    return { processCount: pools.length, pools };
+  }
+
+  stop() {
+    for (const worker of this.workers.values()) worker.stop();
+    this.workers.clear();
   }
 }
 
@@ -363,7 +538,7 @@ const time = (value: unknown, what: string): number => {
 /** `VercelBoardTransport` over the worker. Answers are checked here as they would be from HTTP. */
 export class VercelBoardWorkerTransport implements VercelBoardTransport {
   /** `profile` undefined writes as the worker's bootstrap profile; null as the principal. */
-  constructor(readonly worker: VercelBoardWorkerSupervisor, private readonly profile?: string | null) {}
+  constructor(readonly worker: BoardWorker, private readonly profile?: string | null) {}
 
   private call<T = any>(op: string, args: Record<string, unknown>, options: { signal?: AbortSignal; timeoutMs?: number } = {}): Promise<T> {
     return this.worker.call<T>(op, args, { ...options, ...(this.profile !== undefined ? { as: this.profile } : {}) });

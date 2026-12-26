@@ -13,7 +13,7 @@ import { codexThreadIdFromMeta, codexTurnIdFromMeta, findCodexRollout, readCodex
 import { parseLinuxPeerEnvironment, parseLsofPeer, parseProcArgs2, readProcessEnvironment, resolvePeerIdentity, withoutInheritedSession, type PeerIdentity } from "./peer-process.ts";
 import { directoryAgentSenderId } from "../../lib/core/broker/sender.ts";
 import { runtimeMismatch } from "./runtime-match.ts";
-import { openEventStream, RUNTIME_KEYS, sessionEnvironment, startSharedScoutMcpServer, type SharedMcpServerHandle } from "./shared-http.ts";
+import { createLagSampler, openEventStream, RUNTIME_KEYS, sessionEnvironment, startSharedScoutMcpServer, type SharedMcpServerHandle } from "./shared-http.ts";
 
 const THREAD = "01a1de30-0d85-7523-91ab-a55828c0e4ac";
 const OTHER_THREAD = "01a1de30-2422-7520-8aaa-30d696b4c9ea";
@@ -782,4 +782,21 @@ describe("MCP SDK internals", () => {
     const tools = createSharedScoutTools({ HOME: "/h", PATH: process.env.PATH, OPENSCOUT_MCP_PROFILE: "routing" });
     expect(tools.methods.sort()).toEqual(["prompts/get", "prompts/list", "resources/list", "resources/read", "resources/templates/list", "tools/call", "tools/list"]);
   });
+});
+
+test("lag sampling sleeps between connections and resumes without charging idle time", async () => {
+  const lag = createLagSampler(5);
+  await Bun.sleep(20);
+  expect(lag.summary().samples).toBe(0);
+  lag.start();
+  await Bun.sleep(25);
+  lag.stop();
+  const count = lag.summary().samples;
+  expect(count).toBeGreaterThan(0);
+  await Bun.sleep(20);
+  expect(lag.summary().samples).toBe(count);
+  lag.start();
+  await Bun.sleep(25);
+  lag.stop();
+  expect(lag.summary().samples).toBeGreaterThan(count);
 });

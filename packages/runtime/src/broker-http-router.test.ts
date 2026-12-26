@@ -1,3 +1,4 @@
+import { MemoryTrim } from "./memory-snapshot.js";
 import { MeshPeerReadError } from "./mesh-peer-read.js";
 import { contractedWork, probe } from "./test-helpers/contracted-work.js";
 import { createHarnessLoginManager } from "./broker-harness-login.js";
@@ -5297,4 +5298,21 @@ test("Phase 1: /v1/sessions/:id/control enforces 3-tier authority, self-target b
     { id: "sess-astra", intent: "queue", authorityTier: "guest", allowUiFallback: false },
     { id: "sess-astra", intent: "interrupt", authorityTier: "superuser", allowUiFallback: true },
   ]);
+});
+
+test("POST /v1/memory/trim requires an authenticated Unix listener, not a mesh or loopback request", async () => {
+  let unix = false;
+  const harness = createHarness({ memoryTrim: new MemoryTrim(() => ({ flights: 7 }), () => {}), isUnixRequest: () => unix });
+  const post = (transportContext: NonNullable<Parameters<typeof requestRouter>[3]>["transportContext"]) =>
+    requestRouter(harness, "POST", "/v1/memory/trim", { transportContext });
+  const admin = { transport: "unix-socket", operator: true } as const;
+  expect((await post(admin)).response.status).toBe(403);
+  unix = true;
+  expect((await post(verifiedOperator)).response.status).toBe(403);
+  expect((await post({ transport: "remote", peer: { keyId: "peer", tier: "control" } })).response.status).toBe(403);
+  expect((await post({ transport: "unix-socket" })).response.status).toBe(403);
+  const result = await post(admin);
+  expect(result.response.status).toBe(200);
+  expect(result.body).toMatchObject({ evicted: { flights: 7 }, durationMs: expect.any(Number) });
+  expect((await post(admin)).response.status).toBe(429);
 });

@@ -99,6 +99,11 @@ export function inboxTargetsForEvent(event: ControlEvent): string[] {
 }
 
 export class BrokerControlStreamService {
+  private readonly clients = new Set<RuntimeHttpResponseLike>();
+  private pendingBytes = 0;
+  get queuedBytes(): number { return this.pendingBytes; }
+  get clientCount(): number { return this.clients.size; }
+
   private readonly eventClients = new Set<RuntimeHttpResponseLike>();
   private readonly invocationStreamClients = new Map<string, Set<RuntimeHttpResponseLike>>();
   private readonly inboxStreamClients = new Map<string, Set<RuntimeHttpResponseLike>>();
@@ -179,11 +184,13 @@ export class BrokerControlStreamService {
     if (!writeSseFrame(options.response, "snapshot", options.snapshot)) return;
 
     const subscribers = this.inboxStreamClients.get(options.targetId) ?? new Set<RuntimeHttpResponseLike>();
+    this.clients.add(options.response);
     subscribers.add(options.response);
     this.inboxStreamClients.set(options.targetId, subscribers);
     options.request.on("close", () => {
       const set = this.inboxStreamClients.get(options.targetId);
       if (set) {
+        this.clients.delete(options.response);
         set.delete(options.response);
         if (set.size === 0) this.inboxStreamClients.delete(options.targetId);
       }
@@ -209,10 +216,12 @@ export class BrokerControlStreamService {
       subscribers = new Set();
       this.invocationStreamClients.set(options.invocationId, subscribers);
     }
+    this.clients.add(options.response);
     subscribers.add(options.response);
     options.request.on("close", () => {
       const set = this.invocationStreamClients.get(options.invocationId);
       if (set) {
+        this.clients.delete(options.response);
         set.delete(options.response);
         if (set.size === 0) this.invocationStreamClients.delete(options.invocationId);
       }
@@ -238,8 +247,10 @@ export class BrokerControlStreamService {
     for (const event of this.deps.presenceSnapshot?.() ?? []) {
       if (!writeSseFrame(options.response, event.kind, event)) return;
     }
+    this.clients.add(options.response);
     this.eventClients.add(options.response);
     options.request.on("close", () => {
+      this.clients.delete(options.response);
       this.eventClients.delete(options.response);
       options.response.end();
     });
@@ -322,6 +333,7 @@ export class BrokerControlStreamService {
         client.end();
       }
     }
+    this.clients.clear();
     this.eventClients.clear();
     this.invocationStreamClients.clear();
     this.inboxStreamClients.clear();
@@ -339,6 +351,7 @@ export class BrokerControlStreamService {
       return;
     }
     backlog.count += 1;
+    this.pendingBytes += bytes;
     backlog.bytes += bytes;
     this.inboxPublicationBacklog.set(delivery.targetId, backlog);
     // Preserve accepted event order across asynchronous history reads. Queued
@@ -354,6 +367,7 @@ export class BrokerControlStreamService {
       for (const client of subscribers) this.closeClient(client);
     }).finally(() => {
       backlog.count -= 1;
+      this.pendingBytes -= bytes;
       backlog.bytes -= bytes;
       if (backlog.count === 0) this.inboxPublicationBacklog.delete(delivery.targetId);
       if (this.inboxPublications.get(delivery.targetId) === pending) {
@@ -368,6 +382,7 @@ export class BrokerControlStreamService {
   }
 
   private closeClient(client: RuntimeHttpResponseLike): void {
+    this.clients.delete(client);
     this.eventClients.delete(client);
     for (const groups of [this.invocationStreamClients, this.inboxStreamClients]) {
       for (const [key, subscribers] of groups) {

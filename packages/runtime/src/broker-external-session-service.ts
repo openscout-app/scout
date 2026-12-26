@@ -228,7 +228,7 @@ export class BrokerExternalSessionService {
           metadata: { ...current.metadata, phase: uncertain ? "unconfirmed" : "rejected", error: error instanceof ExternalSessionTransportError ? error.message : "external_delivery_unconfirmed" } });
     }
   }
-  async recover(invocations: InvocationRequest[]): Promise<string[]> {
+  async recover(invocations: Iterable<InvocationRequest>): Promise<string[]> {
     const failed: string[] = [];
     for (const invocation of invocations) {
       try {

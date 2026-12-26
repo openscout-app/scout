@@ -15,6 +15,7 @@ import { watchSharedScoutMessages } from "./broker-message-fanout.ts";
 // because it scanned the QR code containing the bridge's public key.
 
 import type { Bridge } from "./bridge.ts";
+import { trackRelayRoom } from "./diagnostics.ts";
 import { handleRPC } from "./server.ts";
 import { bridgeRouter } from "./router.ts";
 import { markRpcIngress, startReadTrace, type RpcIngress } from "./rpc-trace.ts";
@@ -193,6 +194,12 @@ export function connectToRelay(
 
   const securePeers = new Map<string, RelayPeerState>();
   const plaintextClients = new Set<string>();
+
+  let requests = 0;
+  function trackRequest(request: Promise<unknown>) {
+    requests++;
+    void request.finally(() => { requests--; });
+  }
 
   function stopHeartbeat(): void {
     if (heartbeat) {
@@ -821,9 +828,9 @@ export function connectToRelay(
     };
 
     if (isTRPCMessage(req)) {
-      void dispatchTRPC(req, send);
+      trackRequest(dispatchTRPC(req, send));
     } else {
-      void handleRPC(bridge, req, undefined).then((res) => send(JSON.stringify(res)));
+      trackRequest(handleRPC(bridge, req, undefined).then((res) => send(JSON.stringify(res))));
     }
   }
 
@@ -847,21 +854,21 @@ export function connectToRelay(
     };
 
     if (isTRPCMessage(req)) {
-      void dispatchTRPC(req, send, {
+      trackRequest(dispatchTRPC(req, send, {
         deviceId: peer.deviceId,
         credentialBinding: peer.credentialBinding,
         secureTransport: true,
         trustedPeer: peer.trustedPeer,
         reconnectRoom: options.reconnectRoom,
         relayUrls: [qrPayload.relay, ...(qrPayload.fallbackRelays ?? [])],
-      }, peer.subscriptions, ingress);
+      }, peer.subscriptions, ingress));
     } else {
-      void handleRPC(bridge, req, {
+      trackRequest(handleRPC(bridge, req, {
         deviceId: peer.deviceId,
         credentialBinding: peer.credentialBinding,
         secureTransport: true,
         trustedPeer: peer.trustedPeer,
-      }).then((res) => send(JSON.stringify(res)));
+      }).then((res) => send(JSON.stringify(res))));
     }
   }
 
@@ -928,6 +935,7 @@ export function connectToRelay(
   function disconnect(): void {
     if (stopped) return;
     stopped = true;
+    untrack();
 
     if (reconnectTimer) {
       clearTimeout(reconnectTimer);
@@ -957,6 +965,16 @@ export function connectToRelay(
     if (securePeers.size === 0) disconnect();
   }
 
+  const untrack = trackRelayRoom(bridge, () => {
+    let relayAdmittedPeers = 0, pendingAdmissions = 0, pendingHandshakes = 0, activeRPCs = requests;
+    for (const peer of securePeers.values()) {
+      if (peer.admitted) relayAdmittedPeers++;
+      else if (peer.awaitingAdmission) pendingAdmissions++;
+      else pendingHandshakes++;
+      activeRPCs += peer.subscriptions.size;
+    }
+    return { relayAdmittedPeers, pendingAdmissions, pendingHandshakes, activeRPCs };
+  });
   connect();
 
   return { qrPayload, disconnect, retire };

@@ -5,7 +5,7 @@ import { BrokerChatListening, ChatListeningError } from "./broker-chat-listening
 import { createRoomHttpSource, type RoomHttpGet, type RoomHttpPost } from "./room-listening-http-source.js";
 import { createListeningSessionObserver, endpointListeningFacing } from "./broker-chat-listening-binding.js";
 import { handleChatListeningRoute } from "./broker-chat-listening-routes.js";
-import { readHerdrTopology } from "./system-probes/herdr.js";
+import type { readHerdrTopology } from "./system-probes/herdr.js";
 
 /** All polling, credential custody and state serialization run in this process,
  * not in the comms broker. Room content always comes from its HTTP authority.
@@ -73,7 +73,8 @@ export function createRoomListeningService(options: {
     if (!response.ok) throw new Error("native_owner_unavailable");
     return response.json();
   }
-  const herdr = options.herdr ?? readHerdrTopology;
+  const herdr = options.herdr ?? (async (session: string) =>
+    (await import("./system-probes/herdr.js")).readHerdrTopology(session));
   return new BrokerChatListening({
     path: join(options.controlHome, "chat-listening", "state.json"), sourceKind: "room-http-v1",
     now: options.now,

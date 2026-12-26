@@ -19,7 +19,7 @@ describe("loadDeferredModules", () => {
   // An update replaces the package files under a running server, so a module
   // that only a call would load may be gone by the time the call comes.
   test("no tool file imports a module the server would not load by itself", () => {
-    const files = ["scout-mcp.ts", "default-dependencies.ts", "helpers.ts", "code-mode.ts", "address-service.ts", "agent-directory.ts",
+    const files = ["scout-mcp.ts", "server-core.ts", "default-dependencies.ts", "helpers.ts", "code-mode.ts", "address-service.ts", "agent-directory.ts",
       ...["tools", "apps"].flatMap((folder) => readdirSync(join(import.meta.dir, folder)).map((name) => join(folder, name)))]
       .filter((name) => name.endsWith(".ts") && !name.endsWith(".test.ts"));
     const loose = files.flatMap((name) => readFileSync(join(import.meta.dir, name), "utf8").split("\n")

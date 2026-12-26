@@ -49,9 +49,9 @@ function readScoutMcpAppBundle(bundleUrl: URL): Promise<Record<string, unknown>>
       throw new Error("Scout MCP App bundle is malformed.");
     }
     return parsed as Record<string, unknown>;
-  })().catch((error) => {
+  })().finally(() => {
+    // Coalesce concurrent reads; only the verified HTML stays resident.
     SCOUT_MCP_APP_BUNDLE_CACHE.delete(key);
-    throw error;
   });
   SCOUT_MCP_APP_BUNDLE_CACHE.set(key, pending);
   return pending;

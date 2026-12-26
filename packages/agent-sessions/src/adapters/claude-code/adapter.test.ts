@@ -1134,6 +1134,7 @@ console.log(JSON.stringify({
   cwd: ${JSON.stringify(tempRoot)},
   model: "claude-test",
 }));
+setInterval(() => {}, 60_000);
 await new Promise(() => {});
 `);
 

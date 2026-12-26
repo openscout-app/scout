@@ -5,6 +5,10 @@ import { mountPairingRoutes } from "../../../../routes/pairing.ts";
 import { createPendingPairRequestStore, pairRequestStatePath, type PendingPairRequestStore } from "../../../../pairing-pair-requests.ts";
 import { isSameMacScoutRequest } from "../../../../pairing-request-trust.ts";
 import type { PairingOpportunityControlAction, PairingRequestBinding } from "@openscout/runtime/daemon";
+import { liveActivityTargetCounts } from "@openscout/runtime/mobile-push";
+import { brokerContextCacheEntries } from "../../../broker/service.ts";
+import { mobileReadWorker } from "../../../../db/mobile-read.ts";
+import { bridgeDiagnostics, relayDiagnostics } from "./diagnostics.ts";
 import { watchSharedScoutMessages } from "./broker-message-fanout.ts";
 // Bridge server — Hono + tRPC edition.
 //
@@ -50,7 +54,7 @@ import type { Bridge } from "./bridge.ts";
 import { resolveConfig } from "./config.ts";
 import { handleRPC, type BridgeServerOptions } from "./server.ts";
 import { bridgeRouter, lookupMobileInboxItemForEvent, queryLiveActivityInboxItems, type MobileInboxItem } from "./router.ts";
-import { getScoutFleet, getScoutMobileAgents } from "../../../mobile/service.ts";
+import { liveMobileRuns } from "../../../../db/mobile/fleet.ts";
 import {
   computeLiveActivityState,
   createLiveActivityWatcher,
@@ -243,17 +247,13 @@ function liveActivityHostName(): string {
 function startLiveActivityWatcher(bridge: Bridge): LiveActivityWatcher {
   const watcher = createLiveActivityWatcher({
     read: async () => {
-      const [fleet, inbox, agents] = await Promise.all([
-        getScoutFleet({ limit: 100 }),
-        queryLiveActivityInboxItems(bridge),
-        getScoutMobileAgents({ limit: 500 }),
-      ]);
-      const projects = new Map(agents.map((agent) => [agent.id, projectNameFromWorkspaceRoot(agent.workspaceRoot)]));
+      const inbox = await queryLiveActivityInboxItems(bridge);
+      const { runs, projects } = liveMobileRuns();
       return computeLiveActivityState({
-        runs: fleet.activeAsks,
+        runs,
         inbox,
         hostName: liveActivityHostName(),
-        projectForAgent: (agentId) => projects.get(agentId),
+        projectForAgent: (agentId) => projectNameFromWorkspaceRoot(projects.get(agentId)),
         readAt: Date.now(),
       });
     },
@@ -299,7 +299,7 @@ export function startBridgeServerTRPC(options: {
   /** Trusted bootstrap hook; intercepted before the remotely callable router. */
   pairingControl?: (action: PairingOpportunityControlAction, windowId?: string, binding?: PairingRequestBinding) => unknown;
   connectionLimits?: Partial<Record<keyof typeof BRIDGE_CONNECTION_LIMITS, number>>;
-}): { stop: () => void } {
+}) {
   const { bridge, port, secure = false, identity } = options;
   const limits = { ...BRIDGE_CONNECTION_LIMITS, ...options.connectionLimits };
 
@@ -344,9 +344,25 @@ export function startBridgeServerTRPC(options: {
   let connectionCount = 0;
   const app = new Hono();
 
-  app.get("/health", (c) =>
-    c.json({ ok: true, mode: secure ? "secure" : "plaintext", uptime: process.uptime(), connections: connectionCount, connectionLimit: limits.maxConnections }),
-  );
+  function diagnostics() {
+    const counters = relayDiagnostics(bridge);
+    let directAdmittedPeers = 0;
+    for (const state of socketState.values()) {
+      if (state.ready) directAdmittedPeers++;
+      else counters.pendingHandshakes++;
+      counters.activeRPCs += state.abortControllers.size;
+    }
+    return {
+      ok: true, mode: secure ? "secure" : "plaintext", uptime: process.uptime(),
+      connections: connectionCount, connectionLimit: limits.maxConnections,
+      directOpenSockets: socketState.size, directAdmittedPeers, ...counters,
+      activeSessions: bridge.listSessions().length,
+      brokerWatchListeners: watchSharedScoutMessages.listenerCount(),
+      ...liveActivityTargetCounts(), ...mobileReadWorker.stats(),
+      brokerContextCacheEntries: brokerContextCacheEntries(),
+    };
+  }
+  app.get("/health", c => c.json(diagnostics()));
 
   // SECURITY: the plaintext HTTP tRPC adapter was removed. It served the full
   // bridge router over HTTP with secureTransport:false / trustedPeer:false and a
@@ -360,7 +376,7 @@ export function startBridgeServerTRPC(options: {
   // Per-socket state map
   // -------------------------------------------------------------------------
 
-  const socketState = new WeakMap<ServerWebSocket<unknown>, SocketState>();
+  const socketState = new Map<ServerWebSocket<unknown>, SocketState>();
 
   // -------------------------------------------------------------------------
   // tRPC message dispatcher — runs on decrypted/plaintext JSON strings
@@ -956,13 +972,16 @@ export function startBridgeServerTRPC(options: {
     },
   });
 
+  bridgeDiagnostics.set(bridge, diagnostics);
   const mode = secure ? "secure (Noise)" : "plaintext";
   const routerStatus = bridgeRouter ? "tRPC router loaded" : "legacy RPC fallback";
   log.info("srv", `listening on ws://localhost:${port} (${mode}, ${routerStatus})`);
   console.log(`[bridge-trpc] listening on ws://localhost:${port} (${mode}, ${routerStatus})`);
 
   return {
+    diagnostics,
     stop() {
+      if (bridgeDiagnostics.get(bridge) === diagnostics) bridgeDiagnostics.delete(bridge);
       liveActivity.stop();
       pairRequests?.dispose();
       server.stop(true);

@@ -411,6 +411,7 @@ const expectedRouteInventory = [
   "POST /v1/manual-review/dispatches",
   "POST /v1/manual-review/occurrences",
   "POST /v1/mcp-events",
+  "POST /v1/memory/trim",
   "POST /v1/mesh/aliases/resolve",
   "POST /v1/mesh/approvals/config",
   "POST /v1/mesh/approvals/decide",

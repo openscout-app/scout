@@ -23,7 +23,7 @@
  */
 
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { openSync, closeSync, readSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { open, readdir, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
@@ -400,7 +400,10 @@ async function findRecentCodexJsonl(root: string, lookbackDays: number): Promise
 async function harvestRecentCodexRateLimits(
   candidates: CodexJsonlCandidate[],
 ): Promise<CodexRateLimitsObservation[]> {
-  const observations = await readCodexCandidateBatch(candidates.slice(0, CODEX_INITIAL_FILE_LIMIT));
+  const observations: CodexRateLimitsObservation[] = [];
+  for (let i = 0; i < CODEX_INITIAL_FILE_LIMIT; i += CODEX_JSONL_READ_CONCURRENCY) {
+    observations.push(...await readCodexCandidateBatch(candidates.slice(i, i + CODEX_JSONL_READ_CONCURRENCY)));
+  }
   if (observations.some(isCodexAccountPoolObservation)) return observations;
 
   const overflow = candidates.slice(CODEX_INITIAL_FILE_LIMIT, CODEX_RECENT_CANDIDATE_LIMIT);
@@ -594,28 +597,40 @@ function loadClaudeStatuslineQuotaSnapshots(): ServiceQuotaSnapshot[] {
     .slice(0, PERSISTED_QUOTA_ROW_LIMIT);
 }
 
+/** Read one candidate at a time. Include one preceding byte so a record
+ * starting exactly at the tail boundary is not dropped. */
+function* tailLines(path: string, size: number, limit: number) {
+  try {
+    const fd = openSync(path, "r");
+    try {
+      const start = Math.max(0, size - limit - 1);
+      const buffer = Buffer.allocUnsafe(size - start);
+      let length = 0;
+      while (length < buffer.length) {
+        const n = readSync(fd, buffer, length, buffer.length - length, start + length);
+        if (!n) break;
+        length += n;
+      }
+      const bytes = buffer.subarray(0, length);
+      let i = size > limit ? bytes.indexOf(10) + 1 : 0;
+      if (size > limit && !i) return;
+      while (i < length) {
+        const end = bytes.indexOf(10, i);
+        yield bytes.toString("utf8", i, end < 0 ? length : end);
+        if (end < 0) break;
+        i = end + 1;
+      }
+    } finally { closeSync(fd); }
+  } catch { /* candidates can disappear during discovery */ }
+}
+
 function readClaudeStatuslineHistory(minCapturedAt: number): ClaudeStatuslineSnapshot[] {
   const path = join(claudeStatuslineDir(), "claude-history.jsonl");
   const stat = safeStat(path);
   if (!stat) return [];
 
-  let content: string;
-  try {
-    content = readFileSync(path, "utf8");
-  } catch {
-    return [];
-  }
-
-  if (stat.size > CLAUDE_STATUSLINE_HISTORY_MAX_BYTES) {
-    content = content.slice(-CLAUDE_STATUSLINE_HISTORY_MAX_BYTES);
-    const firstNewline = content.indexOf("\n");
-    if (firstNewline >= 0) {
-      content = content.slice(firstNewline + 1);
-    }
-  }
-
   const out: ClaudeStatuslineSnapshot[] = [];
-  for (const line of content.split(/\r?\n/u)) {
+  for (const line of tailLines(path, stat.size, CLAUDE_STATUSLINE_HISTORY_MAX_BYTES)) {
     const trimmed = line.trim();
     if (!trimmed) continue;
     const record = parseJsonRecord(trimmed);
@@ -1720,10 +1735,12 @@ function loadGrokLocalUsage(): GrokLocalUsage[] {
   return paths.flatMap((path) => {
     let latest: GrokLocalUsage | null = null;
     try {
-      for (const line of readFileSync(path, "utf8").split(/\r?\n/u)) {
+      const file = safeStat(path);
+      if (!file) return [];
+      for (const line of tailLines(path, file.size, 2 * 1024 * 1024)) {
         if (!line.includes('"usage"')) continue;
         const record = parseJsonRecord(line);
-        const usage = grokUsageFromRecord(record, safeStat(path)?.mtimeMs ?? Date.now());
+        const usage = grokUsageFromRecord(record, file.mtimeMs);
         if (usage && (!latest || usage.capturedAt >= latest.capturedAt)) latest = usage;
       }
     } catch {

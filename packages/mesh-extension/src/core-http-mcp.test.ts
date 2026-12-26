@@ -187,7 +187,6 @@ test('end-to-end portable MCP reply exercises waiting, resume, lost-reply recove
       collaborationRecord: (id: string) => runtime.collaborationRecord(id),
     } as any,
     durableStore,
-    knownInvocations: new Map(),
     completionCurrentFlight: id => journal.getCurrentFlightForInvocation(id),
     completionFlight: id => journal.getFlight(id),
     completionInvocation: id => journal.getInvocation(id),

@@ -2,6 +2,7 @@
 import { installMemorySnapshot } from "./memory-snapshot.js";
 import { openScoutInstanceBootstrap } from "./instance-bootstrap.js";
 import { localBrokerFetch } from "./broker-transport.js";
+import { activateRoomListening } from "./room-listening-activation.js";
 import { createRoomListeningSupervisor } from "./room-listening-supervisor.js";
 import { webStartRequestHeaders } from "./web-start-context.js";
 import type { RuntimeErrnoError } from "./portable-types.js";
@@ -18,7 +19,7 @@ import {
   buildLocalBrokerControlUrl,
   resolveBrokerServiceConfig,
   type BrokerServiceConfig,
-} from "./broker-process-manager.js";
+} from "./broker-service-config.js";
 import {
   claimScoutPairingSupervision,
   isScoutPairingProcessRunning,
@@ -34,6 +35,7 @@ import {
   resolveOpenScoutRepoRoot,
 } from "./tool-resolution.js";
 import {
+  OPENSCOUT_PORTS,
   DEFAULT_SCOUT_WEB_PORTAL_HOST,
   loadLocalConfig,
   resolveConfiguredScoutWebHostname,
@@ -73,8 +75,12 @@ import {
 import { openScoutNetworkServiceEnvironment } from "./open-scout-network.js";
 import { readTailscaleSelfWebHosts } from "./tailscale.js";
 import { createBaseEdgeRefresh } from "./base-edge-refresh.js";
-import { resolveOpenScoutLocalEdgeDirectory, resolveOpenScoutSupportPaths } from "./support-paths.js";
-import { OPERATOR_ATTRIBUTION_HANDOFF_ENV, resolveOperatorAttributionKeyFile } from "./mesh-access-local-auth.js";
+import {
+  OPERATOR_ATTRIBUTION_HANDOFF_ENV,
+  resolveOpenScoutLocalEdgeDirectory,
+  resolveOpenScoutSupportPaths,
+  resolveOperatorAttributionKeyFile,
+} from "./support-paths.js";
 import { createAppsSettingsReader } from "./apps-settings.js";
 import {
   MENU_HELPER_RECONCILE_INTERVAL_MS,
@@ -99,7 +105,7 @@ const BROKER_HEALTH_POLL_MS = 250;
 // 18s outer child timeout.
 const CHILD_SHUTDOWN_TIMEOUT_MS = 15_000;
 const WEB_START_RETRY_MS = 5_000;
-const PAIRING_RECONCILE_INTERVAL_MS = 500;
+const PAIRING_RECONCILE_INTERVAL_MS = 2_000;
 const PAIRING_STOP_TIMEOUT_MS = 5_000;
 const MESH_BRIDGE_RECONCILE_INTERVAL_MS = 5_000;
 const SHARED_MCP_RECONCILE_INTERVAL_MS = 5_000;
@@ -313,6 +319,7 @@ function spawnBrokerWithHosts(hosts: string[], executable: string): void {
 }
 
 // A sibling base child: broker restarts do not cycle room accumulation.
+let listeningActivation: ReturnType<typeof activateRoomListening> | undefined;
 const roomListeningSupervisor = createRoomListeningSupervisor({
   runtimeRevision: () => [runtimeEntrypoint(config), join(config.runtimePackageDir, "package.json"),
     join(config.runtimePackageDir, "dist/runtime/room-listening-daemon.mjs"),
@@ -327,13 +334,17 @@ const roomListeningSupervisor = createRoomListeningSupervisor({
     if (!config.bunExecutable) throw new Error("Bun is required for room listening");
     const stdout = logFile("room-listening.stdout.log"), stderr = logFile("room-listening.stderr.log");
     try {
-      return spawn(config.bunExecutable, ["run", runtimeEntrypoint(config), "listening"], {
+      const child = spawn(config.bunExecutable, ["run", runtimeEntrypoint(config), "listening"], {
         argv0: "scout-listening", cwd: config.runtimePackageDir,
         env: { ...process.env, OPENSCOUT_PARENT_PID: String(process.pid),
           OPENSCOUT_CONTROL_HOME: config.controlHome, OPENSCOUT_BROKER_URL: brokerControlUrl,
           OPENSCOUT_BROKER_SOCKET_PATH: config.brokerSocketPath },
-        stdio: ["ignore", stdout, stderr],
+        stdio: ["ignore", stdout, stderr, "ipc"],
       });
+      child.once("message", message => {
+        if (message === "room-listening-ready") listeningActivation?.ready();
+      });
+      return child;
     } finally { closeSync(stdout); closeSync(stderr); }
   },
   terminate: child => terminateChildProcess(child, "room listening"),
@@ -611,7 +622,7 @@ function startLocalEdgeWithHosts(hosts: string[]): void {
     edgeLanWatchTimer = setInterval(() => {
       // Every interval joins the current refresh; rejected work is observed.
       void edgeWatchRefresh.refresh().catch(error => warn("local edge refresh failed", String(error)));
-    }, 5_000);
+    }, 30_000);
     edgeLanWatchTimer.unref();
   }
 
@@ -1328,6 +1339,7 @@ async function shutdown(exitCode = 0): Promise<void> {
     return;
   }
   shuttingDown = true;
+  listeningActivation?.stop();
   if (baseKeepAlive) {
     clearInterval(baseKeepAlive);
     baseKeepAlive = null;
@@ -1452,7 +1464,12 @@ anchorBaseDaemonLifetime();
 // feature is off, which is the default.
 await startJetStreamSidecar();
 await spawnBroker();
-roomListeningSupervisor.start();
+listeningActivation = activateRoomListening({
+  controlHome: config.controlHome,
+  port: Number(process.env.OPENSCOUT_LISTENING_PORT ?? OPENSCOUT_PORTS.roomListening),
+  start: roomListeningSupervisor.start,
+  warn: message => warn(message),
+});
 await startLocalEdge();
 startPairingSupervision();
 startMeshBridgeSupervision();

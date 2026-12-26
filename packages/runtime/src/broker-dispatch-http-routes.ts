@@ -529,16 +529,11 @@ export async function handleFlightListRoute(ctx: BrokerRouteContext): Promise<bo
     }
     if (requesterId) {
       const limit = Math.max(1, Math.min(200, parseLimit(url) ?? 50));
-      const matched = Object.values(flights)
-        .filter((flight) => (
-          flight.requesterId === requesterId
-          && (!flightIdParam || flight.id === flightIdParam)
-          && (!stateFilter || flight.state === stateFilter)
-        ))
-        .sort((a, b) => (b.startedAt ?? 0) - (a.startedAt ?? 0));
+      const matched = queryExactOwnedFlights({ flights, knownInvocations },
+        { requesterId, flightId: flightIdParam, state: stateFilter, limit });
       json(response, 200, {
-        flights: matched.slice(0, limit).map((flight) => projectFlightRecord(flight)),
-        totalMatched: matched.length,
+        flights: matched.flights.map((flight) => projectFlightRecord(flight)),
+        totalMatched: matched.totalMatched,
         stateFiltered: Boolean(stateFilter),
         flightIdFiltered: Boolean(flightIdParam),
       });

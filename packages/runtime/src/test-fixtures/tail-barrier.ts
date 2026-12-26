@@ -368,6 +368,7 @@ async function websocket(disconnect = false) {
     join(runtimeDirectory, "../node_modules/@trpc/server/dist/adapters/ws.mjs")
   );
   const server = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+  server.on("error", () => {});
   await new Promise<void>((resolve) => server.once("listening", resolve));
   applyWSSHandler({
     wss: server,

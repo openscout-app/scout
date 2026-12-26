@@ -26,6 +26,7 @@ export type BrokerDispatchRecoveryResult = {
 
 export type BrokerDispatchRecoveryServiceDeps = {
   runtimeSnapshot: () => DispatchRecoverySnapshot;
+  durableFlight?: (id: string) => FlightRecord | undefined;
   dispatchJobs: () => BrokerInvocationDispatchJob[];
   /** Exact ownership lookup, independent of a bounded scheduler enumeration. */
   dispatchJobForInvocation?: (invocationId: string) => BrokerInvocationDispatchJob | null | undefined;
@@ -131,6 +132,12 @@ export class BrokerDispatchRecoveryService {
   /** In memory only: a restart retries every park once, at startup. */
   readonly #endpointWaits = new Map<string, EndpointWait>();
   /** In memory only: each process picks up an interrupted in-place delivery once. */
+  get resumedCount(): number { return this.#resumedInPlace.size; }
+
+  noteCurrentFlight(flight: FlightRecord): void {
+    if (isTerminalFlightState(flight.state)) this.#resumedInPlace.delete(flight.invocationId);
+  }
+
   readonly #resumedInPlace = new Set<string>();
   /** In memory only: backoff for requeues the dispatch guard refused. */
   readonly #refusedRequeueDelays = new Map<string, number>();
@@ -267,7 +274,7 @@ export class BrokerDispatchRecoveryService {
     }
     const jobs = allJobs
       .filter((job) => {
-        const flight = snapshot.flights[job.flightId];
+        const flight = snapshot.flights[job.flightId] ?? this.deps.durableFlight?.(job.flightId);
         if (flight && isTerminalFlightState(flight.state)) return false;
         const due = isInvocationDispatchJobDue(job, now, { includeRunning: true });
         // Lease expiry proves that the old claim expired, not that its effect
@@ -337,7 +344,7 @@ export class BrokerDispatchRecoveryService {
 
       this.#recoveringInvocationIds.add(invocation.id);
       try {
-        const currentFlight = this.deps.runtimeSnapshot().flights[job.flightId];
+        const currentFlight = this.deps.runtimeSnapshot().flights[job.flightId] ?? this.deps.durableFlight?.(job.flightId);
         if (currentFlight && isTerminalFlightState(currentFlight.state)) continue;
         if (job.state === "running" && (!currentFlight || !hasUnconsumedDeferral(job, currentFlight))) continue;
         if (job.state === "completed") {

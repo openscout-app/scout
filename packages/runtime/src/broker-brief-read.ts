@@ -136,7 +136,7 @@ export interface BrokerBriefReadDeps {
   };
   readEndpoints?: () => Record<string, AgentEndpoint>;
   readFlights?: () => Record<string, FlightRecord> | undefined;
-  knownInvocations: Map<string, InvocationRequest>;
+  knownInvocations: import("./broker-residency.js").InvocationLookup;
   flightForInvocation: (invocationId: string) => FlightRecord | undefined;
   readSessionRadar: (url: URL) => Promise<{ status: number; body: unknown }>;
   readQuotas?: (endpoints: Record<string, AgentEndpoint>, now: number) => ProviderQuotaRead;
@@ -335,7 +335,7 @@ function projectBriefAgents(
 
 function flightOriginatingSessionId(
   flight: FlightRecord,
-  knownInvocations: Map<string, InvocationRequest>,
+  knownInvocations: import("./broker-residency.js").InvocationLookup,
 ): string | null {
   const flightMeta = flight.metadata && typeof flight.metadata === "object"
     ? (flight.metadata as Record<string, unknown>)
@@ -362,7 +362,7 @@ function projectBriefFlight(flight: FlightRecord): BrokerBriefFlightItem {
 export function queryExactOwnedFlights(
   deps: {
     flights: Record<string, FlightRecord>;
-    knownInvocations: Map<string, InvocationRequest>;
+    knownInvocations: import("./broker-residency.js").InvocationLookup;
   },
   filter: {
     requesterSessionId?: string;
@@ -379,30 +379,29 @@ export function queryExactOwnedFlights(
     return { flights: [], totalMatched: 0 };
   }
   const limit = Math.max(1, Math.min(200, filter.limit ?? 50));
-  const matched = Object.values(deps.flights)
-    .filter((flight) => {
-      if (flightId && flight.id !== flightId) {
-        return false;
-      }
-      if (filter.state && flight.state !== filter.state) {
-        return false;
-      }
-      if (requesterId && flight.requesterId !== requesterId) {
-        return false;
-      }
-      if (requesterSessionId) {
-        const originSession = flightOriginatingSessionId(flight, deps.knownInvocations);
-        if (originSession !== requesterSessionId) {
-          return false;
-        }
-      }
-      return true;
-    })
-    .sort((a, b) => (b.startedAt ?? 0) - (a.startedAt ?? 0));
-  return {
-    flights: matched.slice(0, limit),
-    totalMatched: matched.length,
+  const repo = deps.knownInvocations;
+  const matched: FlightRecord[] = [];
+  let totalMatched = 0;
+  const consider = (flight: FlightRecord, inv?: InvocationRequest) => {
+    if (flightId && flight.id !== flightId) return;
+    if (filter.state && flight.state !== filter.state) return;
+    if (requesterId && flight.requesterId !== requesterId) return;
+    if (requesterSessionId && flightOriginatingSessionId(flight, inv ? { get: () => inv } : repo) !== requesterSessionId) return;
+    totalMatched++;
+    matched.push(flight);
+    if (matched.length > 2 * limit) {
+      matched.sort(newest);
+      matched.length = limit;
+    }
   };
+  const newest = (a: FlightRecord, b: FlightRecord) => (b.startedAt ?? 0) - (a.startedAt ?? 0);
+  for (const flight of Object.values(deps.flights)) consider(flight);
+  const history = requesterSessionId ? repo.listForSession?.(requesterSessionId) : repo.byRequester?.(requesterId!);
+  for (const inv of history ?? []) {
+    const flight = repo.pageFlight?.(inv);
+    if (flight && !deps.flights[flight.id]) consider(flight, inv);
+  }
+  return { flights: matched.sort(newest).slice(0, limit), totalMatched };
 }
 
 /**

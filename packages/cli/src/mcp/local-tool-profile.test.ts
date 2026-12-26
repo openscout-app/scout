@@ -160,3 +160,10 @@ describe("local MCP profiles", () => {
     }
   });
 });
+
+test("the lightweight board profile matches the standalone Board registrar", async () => {
+  const { buildTools } = await import("@openscout/board-app/tools");
+  const { LOCAL_MCP_TOOL_GROUPS } = await import("./local-tool-profile.ts");
+  const names: readonly string[] = LOCAL_MCP_TOOL_GROUPS.board;
+  expect(names).toEqual(buildTools().map(tool => tool.name));
+});

@@ -131,7 +131,7 @@ export interface Adapter {
  * Example:
  *   export const createAdapter: AdapterFactory = (config) => new ClaudeCodeAdapter(config);
  */
-export type AdapterFactory = (config: AdapterConfig) => Adapter;
+export type AdapterFactory = (config: AdapterConfig) => Adapter | Promise<Adapter>;
 
 // ---------------------------------------------------------------------------
 // BaseAdapter — optional helper that wires up the EventEmitter boilerplate

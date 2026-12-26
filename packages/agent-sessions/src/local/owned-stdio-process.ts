@@ -4,6 +4,8 @@ import type { ChildProcess } from "node:child_process";
 // Windows does not support signaling a negative PID.
 export const isolateStdioProcessGroup = process.platform !== "win32";
 
+export function ownedStdioProcessGroupCount(): number { return activeCleanups.size; }
+
 const activeCleanups = new Set<() => Promise<void>>();
 let draining = false;
 
