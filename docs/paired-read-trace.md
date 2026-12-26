@@ -21,20 +21,19 @@ WebSocket server and the legacy JSON-RPC methods are not.
 | `seq` | The client's JSON-RPC id, only when it is an integer from 0 to 2^31-1. Anything else is dropped |
 | `transport` | Always `relay` |
 | `ok` | Whether the procedure answered. No error code or text |
-| `ingressMs` | Frame arrival to dispatch: decrypt and parse |
-| `loopWaitMs` | How long a macrotask queued at dispatch waited. A high value means the event loop was busy |
+| `ingressMs` | Time from receipt through decryption and parsing |
+| `loopWaitMs` | Delay of an event-loop callback scheduled at dispatch. Omitted for replies that arrive first. It overlaps handler time |
 | `handlerMs` | `callTRPCProcedure`, including any awaited reads |
 | `encodeMs`, `sendMs` | Response `JSON.stringify`, then `send` (encrypt and socket write). On failure `sendMs` is 0 and the error path's work is in `totalMs` only |
-| `totalMs` | Frame arrival to send complete |
+| `totalMs` | Time through the local send call, before remote delivery |
 | `requestBytes`, `responseBytes` | Sizes only. `responseBytes` is 0 on failure |
 | `sentAtMs` | Epoch milliseconds at send complete, for rough clock alignment |
 
 A line never holds input, query, result, error text, device or host
 identifiers, or credentials.
 
-The arrival stamp is taken per transport frame before decrypt and handed to the
-message it produces in arrival order, so overlapping reads keep their own
-`ingressMs`.
+Each query takes its own frame timestamp before decryption. Ignored frames
+do not affect subsequent reads.
 
 ## Collect timings in an isolated paired run
 
@@ -47,8 +46,8 @@ message it produces in arrival order, so overlapping reads keep their own
 4. Read the lines from the instance's `bridge.log`:
    `grep 'rpc:trace' <pairing home>/bridge.log`. Set `OPENSCOUT_PAIRING_HOME`
    to a scratch directory before step 1 to keep the log isolated.
-5. Match each line to the client's measured round trip by `seq`. The difference
-   between the client time and `totalMs` is network, relay, and client-side
-   decode.
+5. Match each line to the client's measured round trip by `seq`. Match the same connection and time window. The
+   difference includes network, relay, scheduling and client decoding. It
+   cannot tell you which one accounts for a delay.
 
 Unset the variable and restart the bridge to stop tracing.

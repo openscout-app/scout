@@ -4,6 +4,8 @@ import { join } from "node:path";
 import { afterAll, afterEach, beforeEach, expect, mock, test } from "bun:test";
 
 // Isolate the trust store before anything reads it.
+const originalHome = process.env.OPENSCOUT_PAIRING_HOME;
+const originalTrace = process.env.OPENSCOUT_BRIDGE_RPC_TRACE;
 const home = mkdtempSync(join(tmpdir(), "scout-rpc-trace-"));
 process.env.OPENSCOUT_PAIRING_HOME = home;
 
@@ -23,7 +25,7 @@ mock.module("../../../mobile/service.ts", () => ({
   ...mobileService,
   getScoutMobileAgents: async () => {
     await new Promise((r) => setTimeout(r, agentsDelayMs));
-    return { agents: [{ id: "secret-agent-id" }] };
+    return [{ id: "secret-agent-id" }];
   },
   getScoutMobileConversations: async () => {
     throw new Error("boom with secret detail");
@@ -45,6 +47,7 @@ async function pairedPhone() {
   let opened!: () => void;
   const ready = new Promise<void>((resolve) => { opened = resolve; });
   const server = Bun.serve({
+    hostname: "127.0.0.1",
     port: 0,
     fetch: (request, srv) => (srv.upgrade(request) ? undefined : new Response("upgrade", { status: 426 })),
     websocket: {
@@ -86,7 +89,10 @@ async function pairedPhone() {
     for (let i = 0; i < 100 && received.length === before; i++) { await wait(10); pump(); }
     return received[received.length - 1];
   };
-  return { call, sendRaw };
+  const sendControl = () => bridgeSocket!.send(JSON.stringify({
+    phase: "relay", event: "message", clientId: "phone", payload: "{}",
+  }));
+  return { call, sendRaw, sendControl };
 }
 
 beforeEach(() => {
@@ -98,13 +104,18 @@ afterEach(() => {
   delete process.env[RPC_TRACE_ENV];
   for (const cleanup of cleanups.splice(0)) cleanup();
 });
-afterAll(() => rmSync(home, { recursive: true, force: true }));
+afterAll(() => {
+  if (originalHome === undefined) delete process.env.OPENSCOUT_PAIRING_HOME;
+  else process.env.OPENSCOUT_PAIRING_HOME = originalHome;
+  if (originalTrace !== undefined) process.env[RPC_TRACE_ENV] = originalTrace;
+  rmSync(home, { recursive: true, force: true });
+});
 
 test("a secure tRPC mobile.agents query is timed, answers as before, and leaks nothing", async () => {
   agentsDelayMs = 20;
   const phone = await pairedPhone();
   const reply = await phone.call({ jsonrpc: "2.0", id: 41, method: "query", params: { path: "mobile.agents", input: { query: "private-query" } } });
-  expect(reply).toEqual({ id: 41, jsonrpc: "2.0", result: { type: "data", data: { agents: [{ id: "secret-agent-id" }] } } });
+  expect(reply).toEqual({ id: 41, jsonrpc: "2.0", result: { type: "data", data: [{ id: "secret-agent-id" }] } });
 
   const [event, ...rest] = traces();
   expect(rest).toHaveLength(0);
@@ -141,7 +152,7 @@ test("is silent when off, for other paths, and for other procedure types", async
   delete process.env[RPC_TRACE_ENV];
   expect(markRpcIngress("x")).toBeUndefined();
   const off = await phone.call({ jsonrpc: "2.0", id: 1, method: "query", params: { path: "mobile.agents" } });
-  expect(off.result.data).toEqual({ agents: [{ id: "secret-agent-id" }] });
+  expect(off.result.data).toEqual([{ id: "secret-agent-id" }]);
   process.env[RPC_TRACE_ENV] = "1";
   await phone.call({ jsonrpc: "2.0", id: 2, method: "query", params: { path: "mobile.nope" } });
   await phone.call({ jsonrpc: "2.0", id: 3, method: "mutation", params: { path: "mobile.agents" } });
@@ -152,8 +163,11 @@ test("is silent when off, for other paths, and for other procedure types", async
 test("a stamp is taken per frame, so concurrent reads each keep their own arrival time", async () => {
   agentsDelayMs = 30;
   const phone = await pairedPhone();
+  // An ignored envelope must not donate its length or start time to a read.
+  phone.sendControl();
   phone.sendRaw(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "query", params: { path: "mobile.agents" } }));
   phone.sendRaw(JSON.stringify({ jsonrpc: "2.0", id: 2, method: "query", params: { path: "mobile.agents" } }));
   for (let i = 0; i < 100 && traces().length < 2; i++) await wait(10);
   expect(traces().map((t) => t.seq).sort()).toEqual([1, 2]);
+  for (const event of traces()) expect(event.requestBytes).toBeGreaterThan(2);
 });

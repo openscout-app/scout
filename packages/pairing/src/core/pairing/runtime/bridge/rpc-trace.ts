@@ -12,7 +12,7 @@ import { log } from "./log.ts";
 export const RPC_TRACE_ENV = "OPENSCOUT_BRIDGE_RPC_TRACE";
 
 /** The only paths traced. Matched exactly, so `path` in a line is one of these constants. */
-export const TRACED_QUERY_PATHS: ReadonlySet<string> = new Set(["mobile.agents", "mobile.commsConversations"]);
+const TRACED_QUERY_PATHS: ReadonlySet<string> = new Set(["mobile.agents", "mobile.commsConversations"]);
 const MAX_TRACE_SEQ = 2 ** 31 - 1;
 
 /** Stamp taken when an inbound frame reaches the bridge, before decrypt. */
@@ -23,17 +23,13 @@ export interface RpcIngress {
   frameBytes: number;
 }
 
-export function rpcTraceEnabled(): boolean {
-  return process.env[RPC_TRACE_ENV] === "1";
-}
-
 export function markRpcIngress(frame: string | Uint8Array): RpcIngress | undefined {
-  if (!rpcTraceEnabled()) return undefined;
+  if (process.env[RPC_TRACE_ENV] !== "1") return undefined;
   const frameBytes = typeof frame === "string" ? Buffer.byteLength(frame) : frame.byteLength;
   return { at: performance.now(), frameBytes };
 }
 
-export function isTracedQuery(type: unknown, path: unknown): path is string {
+function isTracedQuery(type: unknown, path: unknown): path is string {
   return type === "query" && typeof path === "string" && TRACED_QUERY_PATHS.has(path);
 }
 
@@ -42,7 +38,7 @@ export function traceSeq(id: unknown): number | undefined {
   return typeof id === "number" && Number.isInteger(id) && id >= 0 && id <= MAX_TRACE_SEQ ? id : undefined;
 }
 
-export interface RpcTraceEvent {
+interface RpcTraceEvent {
   path: string;
   seq?: number;
   transport: "relay";
@@ -50,7 +46,7 @@ export interface RpcTraceEvent {
   /** Frame arrival to dispatch: decrypt and parse. */
   ingressMs: number;
   /** How long a macrotask queued at dispatch waited: event-loop backlog. */
-  loopWaitMs: number;
+  loopWaitMs?: number;
   /** callTRPCProcedure, including any awaited reads. */
   handlerMs: number;
   /** JSON.stringify of the response. */
@@ -67,11 +63,11 @@ export interface RpcTraceEvent {
 
 const round = (n: number) => Math.round(n * 100) / 100;
 
-export function emitRpcTrace(event: RpcTraceEvent): void {
+function emitRpcTrace(event: RpcTraceEvent): void {
   const out: RpcTraceEvent = {
     ...event,
     ingressMs: round(event.ingressMs),
-    loopWaitMs: round(event.loopWaitMs),
+    loopWaitMs: event.loopWaitMs === undefined ? undefined : round(event.loopWaitMs),
     handlerMs: round(event.handlerMs),
     encodeMs: round(event.encodeMs),
     sendMs: round(event.sendMs),
@@ -79,4 +75,31 @@ export function emitRpcTrace(event: RpcTraceEvent): void {
   };
   if (out.seq === undefined) delete out.seq;
   log.info("rpc:trace", "read", out);
+}
+
+/** Phase clock for one traced query. Emits one line from sent(); never reads input or result. */
+export function startReadTrace(ingress: RpcIngress, id: unknown, type: unknown, path: unknown) {
+  if (!isTracedQuery(type, path)) return;
+  const queryPath = path;
+  const dispatchAt = performance.now();
+  let loopWaitMs: number | undefined;
+  setImmediate(() => { loopWaitMs = performance.now() - dispatchAt; });
+  let handlerAt = dispatchAt, encodedAt = dispatchAt, done = false;
+  return {
+    handlerDone() { if (!done) handlerAt = performance.now(); },
+    encoded() { encodedAt = performance.now(); },
+    sent(ok: boolean, json?: string) {
+      if (done) return;
+      done = true;
+      const now = performance.now();
+      if (!ok) encodedAt = now;
+      emitRpcTrace({
+        path: queryPath, seq: traceSeq(id), transport: "relay", ok,
+        ingressMs: dispatchAt - ingress.at, loopWaitMs,
+        handlerMs: handlerAt - dispatchAt, encodeMs: encodedAt - handlerAt, sendMs: ok ? now - encodedAt : 0,
+        totalMs: now - ingress.at, requestBytes: ingress.frameBytes,
+        responseBytes: json ? Buffer.byteLength(json) : 0, sentAtMs: Date.now(),
+      });
+    },
+  };
 }
