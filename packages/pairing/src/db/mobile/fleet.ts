@@ -1,6 +1,6 @@
 import { mobileCoordinationKind } from "../../core/mobile/coordination.ts";
 import type { WebFleetActivity, WebFleetAsk, WebFleetState } from "../../shared/api/web.ts";
-import { queryFleet } from "../fleet.ts";
+import { liveFleetRuns, queryFleet } from "../fleet.ts";
 import { db } from "../internal/db.ts";
 import { metadataString, parseJson } from "../internal/parse.ts";
 import { sqlPlaceholders } from "../internal/sql-helpers.ts";
@@ -95,7 +95,7 @@ export function mobileCoordinationActivity(activity: WebFleetActivity[]): WebFle
 
 // Work is paged independently from activity. Keep actual runs and their
 // status, but never open the hidden delivery instructions as a conversation.
-function mobileWork(asks: WebFleetAsk[]) {
+function mobileWork<T extends Pick<WebFleetAsk, "invocationId" | "task">>(asks: T[]) {
   if (!asks.length) return asks;
   const rows = db().prepare(`
     SELECT i.id, m.metadata_json AS metadata, c.metadata_json AS room, substr(m.body, 1, 4096) AS excerpt
@@ -116,6 +116,12 @@ function mobileWork(asks: WebFleetAsk[]) {
           boardActivity(kind, message, meta, room).summary].filter(Boolean).join(" · ");
     return { ...ask, task, conversationId: null };
   });
+}
+
+export function liveMobileRuns() {
+  const runs = liveFleetRuns();
+  const projects = new Map(runs.map(run => [run.agentId, run.workspaceRoot]));
+  return { runs: mobileWork(runs), projects };
 }
 
 export function queryMobileFleet(options?: Parameters<typeof queryFleet>[0]): WebFleetState & { activityPageFull: boolean } {

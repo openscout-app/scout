@@ -42,7 +42,7 @@ export function createBrokerMessageFanout(watch = watchScoutMessages) {
     }).then(() => finish(), finish);
   };
 
-  return (options: ListenerOptions): Promise<void> => {
+  const watchShared = (options: ListenerOptions): Promise<void> => {
     if (options.signal?.aborted) return Promise.resolve();
     return new Promise((resolve, reject) => {
       const abort = () => listener.finish();
@@ -65,6 +65,7 @@ export function createBrokerMessageFanout(watch = watchScoutMessages) {
       start();
     });
   };
+  return Object.assign(watchShared, { listenerCount: () => listeners.size });
 }
 
 export const watchSharedScoutMessages = createBrokerMessageFanout();

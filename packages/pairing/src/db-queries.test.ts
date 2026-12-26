@@ -3,7 +3,7 @@ import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
-import { queryMobileFleet } from "./db/mobile/fleet.ts";
+import { liveMobileRuns, queryMobileFleet } from "./db/mobile/fleet.ts";
 
 import {
   ATTENTION_STALE_AFTER_MS,
@@ -4403,6 +4403,11 @@ describe("web db query fleet", () => {
         .activeAsks
         .find((ask) => ask.invocationId === "inv-ack");
 
+      const live = liveMobileRuns().runs.find(ask => ask.invocationId === "inv-ack");
+      expect(live).toMatchObject({
+        task: acknowledgedAsk!.task, harness: acknowledgedAsk!.harness,
+        startedAt: acknowledgedAsk!.startedAt, status: "working",
+      });
       expect(acknowledgedAsk).toMatchObject({
         invocationId: "inv-ack",
         status: "working",

@@ -1090,6 +1090,19 @@ CREATE TABLE IF NOT EXISTS live_activity_push_tokens (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_live_activity_push_tokens_device_kind
   ON live_activity_push_tokens (device_id, kind, app_bundle_id, apns_environment);
+CREATE TABLE IF NOT EXISTS live_activity_counts (
+  id INTEGER PRIMARY KEY, starts INTEGER NOT NULL, updates INTEGER NOT NULL
+);
+INSERT OR IGNORE INTO live_activity_counts
+  SELECT 1, count(*) FILTER (WHERE kind='start'), count(*) FILTER (WHERE kind='update')
+  FROM live_activity_push_tokens
+  WHERE NOT EXISTS (SELECT 1 FROM live_activity_counts WHERE id=1);
+CREATE TRIGGER IF NOT EXISTS live_activity_added AFTER INSERT ON live_activity_push_tokens BEGIN
+  UPDATE live_activity_counts SET starts=starts+(NEW.kind='start'), updates=updates+(NEW.kind='update') WHERE id=1;
+END;
+CREATE TRIGGER IF NOT EXISTS live_activity_removed AFTER DELETE ON live_activity_push_tokens BEGIN
+  UPDATE live_activity_counts SET starts=starts-(OLD.kind='start'), updates=updates-(OLD.kind='update') WHERE id=1;
+END;
 `;
 
 /** Seconds between the Unix epoch and Foundation's reference date (2001-01-01). */
@@ -1102,9 +1115,13 @@ const LIVE_ACTIVITY_ATTRIBUTES_TYPE = "ScoutWorkAttributes";
 
 const liveActivityStartSentAt = new Map<string, number>();
 
+const initializedActivityDbs = new WeakSet<Database>();
 function liveActivityDb(): Database {
   const database = writeDb();
-  database.exec(LIVE_ACTIVITY_SCHEMA);
+  if (!initializedActivityDbs.has(database)) {
+    database.transaction(() => database.exec(LIVE_ACTIVITY_SCHEMA)).immediate();
+    initializedActivityDbs.add(database);
+  }
   return database;
 }
 
@@ -1180,9 +1197,19 @@ export function syncLiveActivityPushToken(
   return { ok: true, registered: true, removed: false };
 }
 
+export function hasLiveActivityPushTokens(database = liveActivityDb()): boolean {
+  return !!database.query("SELECT 1 FROM live_activity_counts WHERE id=1 AND (starts>0 OR updates>0) LIMIT 1").get();
+}
+
+export function liveActivityTargetCounts(database = liveActivityDb()) {
+  return database.query(
+    "SELECT starts AS liveActivityStartTargets, updates AS liveActivityUpdateTargets FROM live_activity_counts WHERE id=1 LIMIT 1",
+  ).get() as { liveActivityStartTargets: number; liveActivityUpdateTargets: number };
+}
+
 export function listLiveActivityPushTokens(): LiveActivityPushToken[] {
   const rows = liveActivityDb().query(
-    `SELECT * FROM live_activity_push_tokens ORDER BY updated_at DESC, id ASC`,
+    `SELECT id, device_id, kind, activity_id, app_bundle_id, apns_environment, push_token, updated_at FROM live_activity_push_tokens ORDER BY updated_at DESC, id ASC`,
   ).all() as LiveActivityPushTokenRow[];
   return rows.map(rowToLiveActivityToken);
 }

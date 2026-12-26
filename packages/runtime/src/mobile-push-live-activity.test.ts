@@ -1,3 +1,5 @@
+import { Database } from "bun:sqlite";
+import { assertAction } from "./sql-gate.ts";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -7,6 +9,8 @@ import {
   closeMobilePushDb,
   liveActivityContentState,
   listLiveActivityPushTokens,
+  hasLiveActivityPushTokens,
+  liveActivityTargetCounts,
   resetLiveActivityStartsForTests,
   sameLiveActivityContent,
   sendLiveActivityPush,
@@ -119,6 +123,13 @@ describe("Live Activity push tokens", () => {
     registerToken("update", UPDATE_TOKEN);
     registerToken("update", "c".repeat(64));
     registerToken("start", START_TOKEN);
+    const db = new Database(join(root, "control-plane.sqlite"), { readonly: true });
+    try {
+      const budget = { statements: 1, rows: 1, bytes: 128 };
+      expect(assertAction(db, () => hasLiveActivityPushTokens(db), budget)).toBe(true);
+      expect(assertAction(db, () => liveActivityTargetCounts(db), budget))
+        .toEqual({ liveActivityStartTargets: 1, liveActivityUpdateTargets: 1 });
+    } finally { db.close(); }
     expect(listLiveActivityPushTokens().map((token) => [token.kind, token.pushToken]).sort()).toEqual([
       ["start", START_TOKEN],
       ["update", "c".repeat(64)],
@@ -159,6 +170,7 @@ describe("Live Activity pushes through the relay", () => {
     expect(relay.bodies[0]).toMatchObject({ event: "end", activityToken: UPDATE_TOKEN });
     expect(relay.bodies[0]?.contentState).toBeUndefined();
     expect(listLiveActivityPushTokens()).toEqual([]);
+    expect(hasLiveActivityPushTokens()).toBe(false);
   });
 
   test("starts an activity once with an alert where the phone has only a start token", async () => {
