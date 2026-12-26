@@ -101,6 +101,7 @@ function phaseOfAll(phases: readonly LedgerPhase[]): LedgerPhase {
 
 /** The run's own finish is final. Until then its members say how it stands. */
 function phaseOfRun(run: WorkRunSummary): LedgerPhase {
+  if (run.state === "partial") return "failed";
   const state = phaseOf(run.state);
   return isDone(state) ? state : phaseOfAll(membersOf(run).map((worker) => phaseOf(worker.state)));
 }

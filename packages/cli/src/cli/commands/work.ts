@@ -1,3 +1,4 @@
+import { formatWorkCoverage } from "../../lib/work-coverage.ts";
 import { workEvidence, formatWorkEvidence } from "./work-evidence.ts";
 import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
@@ -63,6 +64,8 @@ export const WORK_COMMAND_HELP = [
   "  --no-synthesize                 Disable automatic fan-in synthesis",
   "  --worktrees / --no-worktrees    Isolate each bake-off contender in its own git worktree (default on for bakeoff)",
   "  --items <a,b,c>                 Comma-separated items for --mode pool (also --item <text> repeatable, --items-file <path>)",
+  "  --min-completed <n>             Minimum non-optional results (pool: all; panel/bakeoff: one)",
+  "  --optional <n,n,...>            Optional item or worker numbers, starting at 1",
   "  --concurrency <n>               Max concurrent items in flight for --mode pool",
   "  --project <path>                Project root path (defaults to current directory; alias --repo)",
   "  --title <text>                  Optional concise title",
@@ -151,6 +154,8 @@ export interface ParsedWorkStartCommand {
   synthesize?: string | false;
   items: string[];
   itemsFile?: string;
+  minCompleted?: number;
+  optionalIndices?: number[];
   concurrency?: number;
   worktrees?: boolean;
   projectPath?: string;
@@ -181,7 +186,7 @@ export interface ParsedWorkRunsListCommand {
   action: "work_list";
   swarmOnly: boolean;
   mode?: WorkPlanMode;
-  state?: WorkRunState;
+  state?: WorkRunState | "partial" | "failed";
 }
 
 export interface ParsedWorkRunStatusCommand {
@@ -485,6 +490,8 @@ function parseWorkStartArgs(args: string[]): ParsedWorkStartCommand {
   let synthesize: string | false | undefined;
   const items: string[] = [];
   let itemsFile: string | undefined;
+  let minCompleted: number | undefined;
+  const optionalIndices: number[] = [];
   let concurrency: number | undefined;
   let worktrees: boolean | undefined;
   let projectPath: string | undefined;
@@ -528,6 +535,19 @@ function parseWorkStartArgs(args: string[]): ParsedWorkStartCommand {
     } else if (arg === "--items-file" || arg.startsWith("--items-file=")) {
       const read = readFlagValue(args, i, "--items-file");
       itemsFile = read.value.trim();
+      i = read.nextIndex;
+    } else if (arg === "--optional" || arg.startsWith("--optional=")) {
+      const read = readFlagValue(args, i, "--optional");
+      for (const value of read.value.split(",")) {
+        const n = Number(value);
+        if (!Number.isSafeInteger(n) || n < 1) throw new ScoutCliError("--optional expects member numbers starting at 1.");
+        optionalIndices.push(n - 1);
+      }
+      i = read.nextIndex;
+    } else if (arg === "--min-completed" || arg.startsWith("--min-completed=")) {
+      const read = readFlagValue(args, i, "--min-completed");
+      minCompleted = Number(read.value);
+      if (!Number.isSafeInteger(minCompleted) || minCompleted < 1) throw new ScoutCliError("--min-completed must be a positive integer.");
       i = read.nextIndex;
     } else if (arg === "--concurrency" || arg.startsWith("--concurrency=")) {
       const read = readFlagValue(args, i, "--concurrency");
@@ -655,6 +675,8 @@ function parseWorkStartArgs(args: string[]): ParsedWorkStartCommand {
     synthesize,
     items,
     itemsFile,
+    ...(optionalIndices.length ? { optionalIndices } : {}),
+    minCompleted,
     concurrency,
     worktrees,
     projectPath,
@@ -696,7 +718,7 @@ export function parseWorkCommandArgs(args: string[]): ParsedWorkCommand | null {
   if (group === "list" || group === "ls") {
     let swarmOnly = false;
     let mode: WorkPlanMode | undefined;
-    let state: WorkRunState | undefined;
+    let state: ParsedWorkRunsListCommand["state"];
     const listArgs = args.slice(1);
     for (let i = 0; i < listArgs.length; i += 1) {
       const arg = listArgs[i]!;
@@ -713,9 +735,9 @@ export function parseWorkCommandArgs(args: string[]): ParsedWorkCommand | null {
         i = read.nextIndex;
       } else if (arg === "--state" || arg.startsWith("--state=")) {
         const read = readFlagValue(listArgs, i, "--state");
-        const candidate = read.value.trim() as WorkRunState;
-        if (!VALID_RUN_STATES.has(candidate)) {
-          throw new ScoutCliError(`Invalid --state "${candidate}". Expected active, paused, completed, or cancelled.`);
+        const candidate = read.value.trim() as NonNullable<ParsedWorkRunsListCommand["state"]>;
+        if (candidate !== "partial" && candidate !== "failed" && !VALID_RUN_STATES.has(candidate)) {
+          throw new ScoutCliError(`Invalid --state "${candidate}". Expected active, paused, completed, partial, failed, or cancelled.`);
         }
         state = candidate;
         i = read.nextIndex;
@@ -979,9 +1001,10 @@ function formatWorkStartReceipt(result: WorkStartResponse): string {
     : `${result.mode} · ${result.workers.length} ${unit}${poolSuffix}${wtSuffix}`;
   const kindLabel = result.topology.isSwarm ? "swarm" : result.topology.kind;
   const lines: string[] = [
-    `${result.dryRun ? "dry-run   " : "work      "}${result.workId}  (${kindLabel} · ${modeLabel})`,
+    `${result.dryRun ? "dry-run   " : "work      "}${result.workId}  (${kindLabel} · ${modeLabel} · ${result.state})`,
     `follow    ${result.followUrl}`,
     `project   ${result.projectPath}`,
+    ...(result.coverage ? [formatWorkCoverage(result)] : []),
   ];
   if (result.workers.length > 0) {
     lines.push("", unit);
@@ -1012,7 +1035,7 @@ function formatWorkRunsTable(runs: WorkRunSummary[]): string {
   if (runs.length === 0) return "No work runs recorded on this host.";
   const lines = ["WORK ID\tMODE\tSTATE\tMEMBERS\tTITLE"];
   for (const run of runs) {
-    const memberSummary = `${run.topology.completedCount}/${run.topology.memberCount}`;
+    const memberSummary = run.coverage ? `${run.coverage.completed}/${run.coverage.total} (min ${run.coverage.minCompleted})` : `${run.topology.completedCount}/${run.topology.memberCount}`;
     lines.push(`${run.workId}\t${run.mode}\t${run.state}\t${memberSummary}\t${run.title}`);
   }
   return lines.join("\n");
@@ -1025,6 +1048,8 @@ function formatWorkRunDetail(run: WorkRunSummary): string {
     `follow    ${run.followUrl}`,
     `project   ${run.projectPath}`,
     `title     ${run.title}`,
+    ...(run.coverage ? [formatWorkCoverage(run)] : []),
+    ...(run.pausedReason ? [`held      ${run.pausedReason}`] : []),
   ];
   if (run.workers.length > 0) {
     const unit =
@@ -1076,7 +1101,7 @@ export async function waitForWorkRun(
       lastKey = key;
       options.onUpdate?.(run);
     }
-    if (run.state === "completed" || run.state === "failed" || run.state === "cancelled") {
+    if (run.state === "completed" || run.state === "partial" || run.state === "failed" || run.state === "cancelled") {
       return { run, timedOut: false };
     }
     if (Date.now() >= deadline) {
@@ -1167,6 +1192,8 @@ export async function runWorkCommand(context: ScoutCommandContext, args: string[
       ...(parsed.workers.length > 0 ? { workers: parsed.workers } : {}),
       ...(parsed.synthesize !== undefined ? { synthesize: parsed.synthesize } : {}),
       ...(mergedItems.length > 0 ? { items: mergedItems } : {}),
+      ...(parsed.optionalIndices ? { optionalIndices: parsed.optionalIndices } : {}),
+      ...(parsed.minCompleted !== undefined ? { minCompleted: parsed.minCompleted } : {}),
       ...(parsed.concurrency !== undefined ? { concurrency: parsed.concurrency } : {}),
       ...(parsed.worktrees !== undefined ? { worktrees: parsed.worktrees } : {}),
       ...(parsed.lifecycle ? { lifecycle: parsed.lifecycle } : {}),
@@ -1244,7 +1271,7 @@ export async function runWorkCommand(context: ScoutCommandContext, args: string[
       timeoutSeconds: parsed.timeoutSeconds,
       socketPath,
       onUpdate: (snap) => {
-        context.stderr(`[work ${snap.workId}] ${snap.state} (${snap.topology.completedCount}/${snap.topology.memberCount} done)`);
+        context.stderr(`[work ${snap.workId}] ${snap.state} (${snap.coverage?.completed ?? snap.topology.completedCount}/${snap.coverage?.total ?? snap.topology.memberCount} done)`);
       },
     });
     context.output.writeValue({ ...run, timedOut }, () => {
@@ -1271,6 +1298,7 @@ export async function runWorkCommand(context: ScoutCommandContext, args: string[
       const flightsNote = result.cancelledFlightIds.length > 0
         ? ` (${result.cancelledFlightIds.length} active flight${result.cancelledFlightIds.length === 1 ? "" : "s"} cancelled)`
         : "";
+      if (result.alreadyTerminal) return `${result.workId} already ${result.state}.`;
       return `Cancelled ${result.workId}${flightsNote}.`;
     });
     return;

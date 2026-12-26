@@ -138,7 +138,7 @@ export async function handleWorkRoute(ctx: BrokerRouteContext): Promise<boolean>
 
     if (method === "GET" && url.pathname === "/v1/work/runs") {
       try {
-        const state = url.searchParams.get("state")?.trim() as "active" | "paused" | "completed" | "cancelled" | undefined;
+        const state = url.searchParams.get("state")?.trim() as "active" | "paused" | "completed" | "partial" | "failed" | "cancelled" | undefined;
         const mode = url.searchParams.get("mode")?.trim() as WorkPlanMode | undefined;
         json(response, 200, { runs: orchestrator.list({ state, mode }) });
       } catch (error) {

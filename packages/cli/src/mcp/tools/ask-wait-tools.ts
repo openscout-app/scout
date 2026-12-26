@@ -1,3 +1,4 @@
+import { formatWorkCoverage } from "../../lib/work-coverage.ts";
 import {
   REPLY_MODE_VALUES,
   LOCAL_AGENT_HARNESS_VALUES,
@@ -1381,6 +1382,8 @@ export function registerAskAndWaitTools(ctx: McpServerContext): void {
         workers: z.array(z.string().min(1)).optional().describe("Worker specs (roles, harnesses, profiles, RuntimeSpecs, or @host)."),
         synthesize: z.union([z.string().min(1), z.literal(false)]).optional().describe("Synthesizer/judge target, or false to disable."),
         items: z.array(z.string().min(1)).optional().describe("Work items (pool mode)."),
+        minCompleted: z.number().int().min(1).optional().describe("Minimum non-optional completions. Pool defaults to all, panel/bakeoff to one."),
+        optionalIndices: z.array(z.number().int().min(0)).optional().describe("Zero-based item (pool) or worker (panel/bakeoff) indices excluded from coverage."),
         concurrency: z.number().int().min(1).optional().describe("Max concurrent items (pool mode)."),
         worktrees: z.boolean().optional().describe("Isolate contenders in git worktrees (default true for bakeoff)."),
         projectPath: z.string().min(1).optional().describe("Project root (default cwd)."),
@@ -1416,6 +1419,8 @@ export function registerAskAndWaitTools(ctx: McpServerContext): void {
         ...(input.workers?.length ? { workers: input.workers } : {}),
         ...(input.synthesize !== undefined ? { synthesize: input.synthesize } : {}),
         ...(input.items?.length ? { items: input.items } : {}),
+        ...(input.minCompleted !== undefined ? { minCompleted: input.minCompleted } : {}),
+        ...(input.optionalIndices ? { optionalIndices: input.optionalIndices } : {}),
         ...(input.concurrency !== undefined ? { concurrency: input.concurrency } : {}),
         ...(input.worktrees !== undefined ? { worktrees: input.worktrees } : {}),
         ...(input.representativePage ? { representativePage: input.representativePage } : {}),
@@ -1448,8 +1453,9 @@ export function registerAskAndWaitTools(ctx: McpServerContext): void {
         workerLines.push(`  -> ${result.synthesizer.label} — ${result.synthesizer.state}`);
       }
       const text = [
-        `${result.dryRun ? "Dry-run plan" : "Started"} ${result.workId} (${result.mode} · ${result.topology.kind})`,
+        `${result.dryRun ? "Dry-run plan" : "Started"} ${result.workId} (${result.mode} · ${result.topology.kind} · ${result.state})`,
         `Follow: ${result.followUrl}`,
+        ...(result.coverage ? [formatWorkCoverage(result)] : []),
         ...workerLines,
       ].join("\n");
       return {
