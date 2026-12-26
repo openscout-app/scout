@@ -6,6 +6,7 @@ import { createSteerRecorder, type SteerOptions } from "./broker-steer.js";
 import { runContractProbeKey, cloneDefaultComputerPolicy, type ControlEvent, type MessageRecord } from "@openscout/protocol";
 import { SQLiteControlPlaneStore } from "./sqlite-store.js";
 import { normalizeBrokerJournalEntries, type BrokerDurableStoreLike, type BrokerJournalEntry } from "./broker-mutations.js";
+import { SessionShares } from "./session-hub/session-shares.js";
 import { OperatorHubStore } from "./operator-hub.js";
 
 function createTestDurableStore(onEntries?: (entries: BrokerJournalEntry[]) => void): BrokerDurableStoreLike {
@@ -4154,6 +4155,21 @@ test("POST /v1/work/update applies atomic updates, enforces revision/task/claim 
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("single-session shares require a verified local operator, not hub enrollment", async () => {
+  const shares = new SessionShares(() => []);
+  const h = createHarness({ sessionShares: shares });
+  const send = (method: string, path: string, operator: boolean) =>
+    requestRouter(h, method, `/v1/hub/share/${path}`, {
+      transportContext: { transport: "loopback", operator },
+      body: method === "POST" ? { sessionId: "chosen" } : undefined,
+    });
+  expect((await send("POST", "start", false)).response.status).toBe(403);
+  expect((await send("POST", "stop", false)).response.status).toBe(403);
+  expect((await send("GET", "status?sessionId=chosen", true)).body).toEqual({ sessionId: "chosen", active: false });
+  expect((await send("POST", "start", true)).response.status).toBe(400);
+  expect((await send("POST", "stop", true)).body).toEqual({ sessionId: "chosen", active: false });
 });
 
 test("Hub prefs persist and only a verified local operator can apply or decline proposals", async () => {

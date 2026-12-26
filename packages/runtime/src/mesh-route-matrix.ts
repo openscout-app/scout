@@ -284,6 +284,7 @@ const MESH_ROUTE_MATRIX: Record<string, MeshRouteTier> = {
   // Harness settings on this login; the handler also refuses remote transport.
   "GET /v1/lifecycle/tail": "local",
   "POST /v1/lifecycle/raw": "local",
+  "GET /v1/hub/share/status": "local",
   "GET /v1/hub/status": "local",
   "GET /v1/connections": "local",
   "GET /v1/hub/notifications/prefs": "local",
@@ -296,6 +297,8 @@ const MESH_ROUTE_MATRIX: Record<string, MeshRouteTier> = {
   "POST /v1/hub/proposals": "local",
   "POST /v1/hub/proposals/:id/approve": "local",
   "POST /v1/hub/proposals/:id/decline": "local",
+  "POST /v1/hub/share/start": "local",
+  "POST /v1/hub/share/stop": "local",
 
   "GET /v1/hooks": "local",
   "POST /v1/hooks/apply": "local",
