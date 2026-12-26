@@ -3661,13 +3661,22 @@ fn render_launch_agent_plist_with_optional_env(
         })
         .collect::<String>();
 
+    // The desktop waits on the shared broker and web server over local HTTP.
+    // Both inherit launchd's throttling under load, and HTTP requests don't
+    // trigger the XPC activity that would promote an Adaptive job.
+    let process_type = if config.label == SHARED_SERVICE_LABEL {
+        "\n  <key>ProcessType</key>\n  <string>Interactive</string>"
+    } else {
+        ""
+    };
+
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
   <key>Label</key>
-  <string>{label}</string>
+  <string>{label}</string>{process_type}
   <key>ProgramArguments</key>
   <array>
     <string>{daemon}</string>
@@ -6391,6 +6400,21 @@ mod tests {
                     "/Users/test/Library/LaunchAgents/app.openscout.plist",
                 ],
             ],
+        );
+    }
+
+    #[test]
+    fn only_the_shared_launch_agent_requests_interactive_scheduling() {
+        let process_type = |label| {
+            let config = test_config("/runtime", "/runtime/bin/scoutd", label);
+            let plist = super::render_launch_agent_plist_with_optional_env(&config, |_| None);
+            super::plist_string_value(&plist, "ProcessType")
+        };
+
+        assert_eq!(process_type("app.openscout.experiment"), None);
+        assert_eq!(
+            process_type(SHARED_SERVICE_LABEL).as_deref(),
+            Some("Interactive")
         );
     }
 
