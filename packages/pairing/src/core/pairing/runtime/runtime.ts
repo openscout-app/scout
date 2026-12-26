@@ -21,6 +21,7 @@ export type PairingRuntimeRelayEndpoint = {
 export type StartedPairingRuntime = {
   bridge: Bridge;
   fileServer: FileServer;
+  sampleIdle(): { busy: boolean; drained: boolean; generation: number; window: boolean };
   identity: KeyPair;
   config: ReturnType<typeof resolveConfig>;
   relayConnection: RelayConnection | null;
@@ -171,6 +172,7 @@ export async function startPairingRuntime(options?: {
   const server = startBridgeServerTRPC({
     bridge,
     port: config.port,
+    activeTransfers: () => fileServer.activeTransfers,
     // Local workflow control always authenticates the host's Noise identity.
     pairingControl: (action, windowId, binding) => {
       if (binding && action.startsWith("request-")) {
@@ -259,6 +261,12 @@ export async function startPairingRuntime(options?: {
   return {
     bridge,
     fileServer,
+    sampleIdle() {
+      return {
+        ...server.sampleIdle(),
+        window: !!opportunity?.isOpen() || [...approvalWindows.values()].some(w => w.opportunity.isOpen()),
+      };
+    },
     identity,
     config,
     get relayConnection() { return relayConnections[0] ?? null; },

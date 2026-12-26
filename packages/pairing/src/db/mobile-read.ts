@@ -71,6 +71,10 @@ export class MobileReadWorker {
     });
   }
 
+  closeIfIdle() {
+    if (!this.pending.size && this.worker) this.close();
+  }
+
   close(error = new Error("Mobile read worker closed.")): void {
     clearTimeout(this.idle);
     this.idle = undefined;

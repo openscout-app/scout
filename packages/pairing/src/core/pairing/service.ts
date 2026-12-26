@@ -1,3 +1,6 @@
+import {
+  ensurePairingRunning, readLiveScoutPairingSupervisorPid, resolveScoutPairingSupervisorPaths,
+} from "@openscout/runtime/pairing-supervisor";
 import { directNetworkingEnabled } from "@openscout/runtime/mesh";
 import {
   pairingPaths,
@@ -75,13 +78,16 @@ export async function startScoutPairingSession(input: {
 }): Promise<StartedScoutPairingSession> {
   const config = resolvedPairingConfig();
   const paths = pairingPaths();
+  const supervisor = resolveScoutPairingSupervisorPaths({ OPENSCOUT_PAIRING_HOME: paths.rootDir });
+  const lease = readLiveScoutPairingSupervisorPid(supervisor.supervisorPidPath) && !input.forceManagedRelay && !input.relayUrl
+    ? await ensurePairingRunning(supervisor) : null;
   const existingSnapshot = readPairingRuntimeSnapshot();
   const existingRuntimeRunning = isActivePairingRuntimeSnapshot(existingSnapshot)
     && isProcessRunning(existingSnapshot.childPid ?? existingSnapshot.pid)
     && existingSnapshot.relay;
 
   if (existingRuntimeRunning) {
-    const opened = await requestLocalPairingOpportunity(config.port, "open");
+    const opened = await requestLocalPairingOpportunity(config.port, "open").finally(() => lease?.release());
     if (!opened) throw new Error("Scout did not open a pairing opportunity.");
     const payload = opened.payload;
     const pairing = payload;
@@ -125,6 +131,10 @@ export async function startScoutPairingSession(input: {
     };
   }
 
+  if (lease) {
+    lease.release();
+    throw new Error("Pairing listener started without a usable relay; check pairing settings");
+  }
   const identity = loadOrCreateIdentity();
   const identityFingerprint = bytesToHex(identity.publicKey).slice(0, 16);
   const pendingEvents: ScoutPairingStatusEvent[] = [];
