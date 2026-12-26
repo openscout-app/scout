@@ -603,7 +603,7 @@ export class BrokerTaskService {
       visibility: messageVisibilityForConversation(conversation), policy: "durable", createdAt: this.now(),
       metadata: { ...(payload.invocationMetadata?.attribution ? { attribution: payload.invocationMetadata.attribution } : {}),
         source: "scout-task-followup", taskFollowup: { invocationId: invocation.id, cancel: Boolean(request.cancel),
-          ...(request.steer ? { steer: true } : {}),
+          ...(request.steer ? { steer: true, flightId: flight.id } : {}),
           ...(requesterSession ? { requesterSession } : {}) },
         targetSessionId: flightSessionTrace(flight).at(-1)?.sessionId ?? invocation.execution?.targetSessionId,
         workerInterrupted: interrupted,
