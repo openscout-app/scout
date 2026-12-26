@@ -117,6 +117,7 @@ export function budgetObservationsFromEndpoint(
       authMethodId: providerMeta?.authMethodId ?? metadata?.authMethodId,
       observeQuota: providerMeta?.observeQuota ?? metadata?.observeQuota,
       usage: metadata?.usage ?? providerMeta?.usage,
+      usageTurnId: metadata?.usageTurnId ?? providerMeta?.usageTurnId,
       observeUsage: metadata?.observeUsage ?? providerMeta?.observeUsage,
     },
     lastSeenAt: numberValue(context?.occurredAt) ?? numberValue(metadata?.lastSeenAt),
@@ -124,8 +125,11 @@ export function budgetObservationsFromEndpoint(
 
   return {
     usage: adapterObservations.usage.map((observation) => {
-      return usageRecord(observation, harness, endpoint.transport, context,
-        endpoint.id, endpoint.agentId, metadata?.usage ? flightId : undefined);
+      // observeUsage and unkeyed ACP updates are session snapshots, not
+      // receipts for the last flight that touched the endpoint.
+      const fallback = metadata?.usage ? flightId : undefined;
+      return usageRecord(observation, harness, endpoint.transport,
+        observation.turnId || fallback ? context : undefined, endpoint.id, endpoint.agentId, fallback);
     }),
     quotaWindows: adapterObservations.quotaWindows.flatMap((observation) => {
       const dedupKey = quotaWindowDedupKey(endpoint, observation);
@@ -168,8 +172,9 @@ export function budgetUsageFromFlight(flight: FlightRecord): BudgetUsageRecord |
   }, flight.completedAt ?? flight.startedAt ?? Date.now()).usage;
   if (!observation) return;
   return usageRecord(observation, harness, transport, {
-    ...metadata, flightId: flight.id, invocationId: flight.invocationId,
-  }, endpointId, flight.targetAgentId, flight.id);
+    ...metadata, workId: metadata?.workId ?? metadata?.collaborationRecordId,
+    flightId: flight.id, invocationId: flight.invocationId,
+  }, endpointId, flight.targetAgentId, stringValue(ack?.nativeTurnId) ?? flight.id);
 }
 
 // Tail scanners already aggregate per-message Claude/Pi/Antigravity usage and

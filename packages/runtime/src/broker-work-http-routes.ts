@@ -151,6 +151,16 @@ export async function handleWorkRoute(ctx: BrokerRouteContext): Promise<boolean>
     if (method === "GET" && runDetailMatch) {
       try {
         const runId = decodeURIComponent(runDetailMatch[1]!);
+        if (url.searchParams.has("usage")) {
+          if (url.searchParams.get("usage") !== "1") throw new Error("Expected usage=1.");
+          if (!brokerService.budget) {
+            json(response, 503, { error: "Usage ledger unavailable." });
+            return true;
+          }
+          const usage = await brokerService.budget({ kind: "workRun", id: runId });
+          json(response, usage ? 200 : 404, usage ?? { error: "Work plan not found." });
+          return true;
+        }
         const detail = await orchestrator.reconcileRun(runId);
         if (!detail) {
           json(response, 404, { error: `No work run found for "${runId}".` });

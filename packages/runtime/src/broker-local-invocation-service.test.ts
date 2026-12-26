@@ -1,3 +1,4 @@
+import { budgetObservationsFromEndpoint } from "./budget-observations.js";
 import { FailedRunError } from "./failed-run-error.js";
 import { A2APeerError, type A2AHttpInvocationResult } from "./a2a-http-endpoint.js";
 import { describe, expect, test } from "bun:test";
@@ -1433,7 +1434,7 @@ describe("BrokerLocalInvocationService", () => {
     const endpoint = testEndpoint({
       id: "endpoint-cardless",
       agentId: sessionActor.id,
-      transport: "tmux",
+      transport: "claude_stream_json",
       harness: "claude",
       sessionId: sessionActor.id,
       metadata: {
@@ -1449,13 +1450,13 @@ describe("BrokerLocalInvocationService", () => {
       invokeResult: {
         output: "session reply",
         externalSessionId: "provider-session-1",
-        metadata: { usage: { inputTokens: 120 } },
+        metadata: { usage: { input_tokens: 120, cache_read_input_tokens: 35, estimatedUsd: 0.01, apiKeySource: "none" } },
       },
       now: 25_000,
     });
 
     harness.seedFlight(testFlight({ targetAgentId: sessionActor.id }));
-    await harness.service.execute(testInvocation({ targetAgentId: sessionActor.id }));
+    await harness.service.execute(testInvocation({ targetAgentId: sessionActor.id, collaborationRecordId: "work-child" }));
 
     expect(harness.persistedFlights.map((flight) => flight.state)).toEqual(["running", "completed"]);
     expect(harness.persistedFlights[1]).toEqual(expect.objectContaining({
@@ -1479,11 +1480,15 @@ describe("BrokerLocalInvocationService", () => {
       metadata: expect.objectContaining({
         externalSessionId: "provider-session-1",
         budgetContext: expect.objectContaining({
-          sessionId: "provider-session-1", flightId: "flight-1", invocationId: "invocation-1",
+          sessionId: "provider-session-1", flightId: "flight-1", invocationId: "invocation-1", workId: "work-child",
         }),
         pendingExternalSession: false,
       }),
     }));
+    expect(budgetObservationsFromEndpoint(harness.persistedEndpoints.at(-1)!).usage).toMatchObject([{
+      sessionId: "provider-session-1", flightId: "flight-1", invocationId: "invocation-1", workId: "work-child",
+      inputTokens: 155, billingMode: "subscription", billedUsd: 0, estimatedUsd: 0.01,
+    }]);
     expect(harness.postedMessages).toHaveLength(1);
     expect(harness.postedMessages[0]).toEqual(expect.objectContaining({
       actorId: sessionActor.id,

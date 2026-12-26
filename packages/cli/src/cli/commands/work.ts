@@ -1,3 +1,4 @@
+import { formatWorkUsage } from "./work-usage.ts";
 import { workEvidence, formatWorkEvidence } from "./work-evidence.ts";
 import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
@@ -14,6 +15,7 @@ import {
   type WorkPlanMode,
   type WorkPlanSpec,
   type WorkRunSummary,
+  type WorkRunUsage,
   type WorkStartResponse,
 } from "@openscout/protocol";
 import {
@@ -40,7 +42,8 @@ export const WORK_COMMAND_HELP = [
   "  scout work start [options] \"<brief>\"",
   "  scout work --spec <plan.json> [--dry-run] [--json]",
   "  scout work list [--swarm] [--mode <mode>] [--state <state>] [--json]",
-  "  scout work status <workId|runId> [--base <ref> [--deployed <ref>]] [--json]",
+  "  scout work status <workId|runId> [--usage | --base <ref> [--deployed <ref>]] [--json]",
+  "    --usage shows local turn receipts by participant, not whole sessions or an invoice.",
   "    With --base, check Scout-Work: <workId> commit trailers in the current repository.",
   "    --deployed identifies the deployed revision you observed. Only Git ancestry is verified.",
   "  scout work wait <workId|runId> [--timeout <sec>] [--json]",
@@ -186,6 +189,7 @@ export interface ParsedWorkRunsListCommand {
 
 export interface ParsedWorkRunStatusCommand {
   action: "work_status";
+  usage?: boolean;
   base?: string;
   deployed?: string;
   id: string;
@@ -727,9 +731,10 @@ export function parseWorkCommandArgs(args: string[]): ParsedWorkCommand | null {
   }
   if (group === "status" || group === "show" || group === "get") {
     const positional: string[] = [];
-    const refs: { base?: string; deployed?: string } = {};
+    const refs: { base?: string; deployed?: string; usage?: boolean } = {};
     for (let i = 1; i < args.length; i++) {
       const arg = args[i]!;
+      if (arg === "--usage") { refs.usage = true; continue; }
       if (arg === "--base" || arg === "--deployed") {
         const key = arg === "--base" ? "base" : "deployed";
         const ref = args[++i];
@@ -746,6 +751,7 @@ export function parseWorkCommandArgs(args: string[]): ParsedWorkCommand | null {
     if (positional.length !== 1 || !positional[0]?.trim()) {
       throw new ScoutCliError(`scout work ${group} requires one <workId|runId>.\n\n${WORK_COMMAND_HELP}`);
     }
+    if (refs.usage && refs.base) throw new ScoutCliError("--usage cannot be combined with --base");
     if (refs.deployed && !refs.base) throw new ScoutCliError("--deployed requires --base");
     return { action: "work_status", id: positional[0].trim(), ...refs };
   }
@@ -1206,6 +1212,14 @@ export async function runWorkCommand(context: ScoutCommandContext, args: string[
       ? result.runs.filter((run) => run.topology.isSwarm)
       : result.runs;
     context.output.writeValue({ runs }, () => formatWorkRunsTable(runs));
+    return;
+  }
+
+  if (parsed.action === "work_status" && parsed.usage) {
+    const usage = await requestScoutBrokerJson<WorkRunUsage>(brokerUrl,
+      `/v1/work/runs/${encodeURIComponent(parsed.id)}?usage=1`, { socketPath, signal: AbortSignal.timeout(5_000) });
+    if (!Array.isArray(usage.participants)) throw new ScoutCliError("This broker does not support work usage.");
+    context.output.writeValue(usage, () => formatWorkUsage(usage));
     return;
   }
 

@@ -1,3 +1,4 @@
+import { invocationWorkId } from "./broker-failed-work.js";
 import { execSystemFile } from "./system-probes/exec.js";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, realpathSync } from "node:fs";
@@ -48,6 +49,7 @@ interface PersistedWorkPlanParams {
   projectPath: string;
   baseSha?: string | null;
   requesterId: string;
+  lead?: string;
   requestId: string | null;
   requestFingerprint: string;
   workers: WorkPlanResolvedWorker[];
@@ -1915,6 +1917,7 @@ export class BrokerWorkOrchestrator {
         projectPath,
         baseSha: spec.baseSha?.trim() || null,
         requesterId,
+        ...(spec.lead?.trim() ? { lead: spec.lead.trim() } : {}),
         requestId,
         requestFingerprint: fingerprint,
         workers,
@@ -3198,6 +3201,7 @@ export class BrokerWorkOrchestrator {
         ...worker,
         flightId: worker.flightId ?? flight.id,
         invocationId: worker.invocationId ?? flight.invocationId,
+        workId: worker.workId ?? (invocation && invocationWorkId(invocation)) ?? null,
         state: phase,
         summary: flight.summary ?? worker.summary ?? null,
         output: replyText ?? worker.output ?? null,

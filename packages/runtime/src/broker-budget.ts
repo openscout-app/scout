@@ -55,6 +55,7 @@ function enrich(input: z.infer<typeof event>): BudgetUsageRecord {
 }
 
 export type BudgetQuery =
+  | { kind: "workRun"; id: string }
   | { kind: "ingest"; records: BudgetUsageRecord[] }
   | { kind: "observations"; records: BudgetUsageRecord[] }
   | { kind: "usage" | "summary"; filters: z.infer<typeof filters> };
