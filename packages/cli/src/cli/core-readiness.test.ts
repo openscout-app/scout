@@ -93,7 +93,7 @@ const native=await import(${JSON.stringify(source("./scoutd.ts"))});
 mock.module(${JSON.stringify(source("./scoutd.ts"))},()=>({...native,loadNativeScoutdDoctorReport:async(input)=>{fixes.push(input.fix);return native.normalizeNativeScoutdDoctorReport({raw:{},scoutdPath:null,source:null,available:false});}}));
 // The host inventory reads /Applications and the process table, which a temp HOME does not isolate.
 const inventory=await import(${JSON.stringify(source("../lib/host/inventory.ts"))});
-mock.module(${JSON.stringify(source("../lib/host/inventory.ts"))},()=>({...inventory,loadHostInventory:async(input)=>inventory.inspectHostInventory({...inventory.createHostInventoryDeps(input),platform:"linux",processes:()=>[]})}));
+mock.module(${JSON.stringify(source("../lib/host/inventory.ts"))},()=>({...inventory,loadHostInventory:async(input)=>inventory.inspectHostInventory({...inventory.createHostInventoryDeps(input),platform:"linux",processes:()=>[],browserCompanion:undefined})}));
 // Doctor re-enters argv[1] for each JSON check. Dispatch workers through the
 // real bootstrap with the same mocks instead of recursively running this suite.
 if (process.argv[2] === "__doctor-check") {

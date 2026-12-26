@@ -214,7 +214,7 @@ describe("coordinated updates", () => {
   async function coordinated(platform: "linux" | "darwin" = "darwin") {
     const host = localHost();
     const inventory = await inspectHostInventory({
-      ...createHostInventoryDeps({ home: "/h" }), platform, serviceLabel: "app.openscout",
+      ...createHostInventoryDeps({ home: "/h" }), platform, serviceLabel: "app.openscout", browserCompanion: undefined,
       cli: () => ({ executable: "/h/.bun/install/global/node_modules/@openscout/scout/bin/scout", realPath: null,
         version: "0.2.100", commit: null, checkout: false }),
       exists: (path) => path === "/Applications/Scout.app",

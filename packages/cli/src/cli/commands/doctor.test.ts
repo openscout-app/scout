@@ -168,7 +168,7 @@ describe("scout doctor --host", () => {
     const inventory = JSON.parse(lines[0]!) as { schema: string; verdict: string; facets: Record<string, unknown> };
     expect(inventory.schema).toBe("scout.host.inventory/v2");
     expect(inventory.verdict).toBe("ok");
-    expect(Object.keys(inventory.facets)).toEqual(["cli", "runtime", "identity", "account", "mesh", "shared-mcp", "config", "desktop", "desk", "computer", "web", "pairing", "retired"]);
+    expect(Object.keys(inventory.facets)).toEqual(["cli", "runtime", "identity", "account", "mesh", "shared-mcp", "config", "desktop", "desk", "computer", "web", "pairing", "browser-companion", "retired"]);
   });
 
   test("--host exits 1 on retired remnants and prints findings with action hints", async () => {

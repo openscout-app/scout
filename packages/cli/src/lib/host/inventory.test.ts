@@ -577,6 +577,87 @@ describe("host inventory helpers", () => {
     expect(inventory.nextAction!.verdict).toBe("attention");
   });
 
+  const WEB_CONFIG = `${SUPPORT}/legacy-app-services.json`;
+  const BUNDLED_WEB = `${APP}/Contents/Resources/scout-web/scout-web-embed.mjs`;
+  const CHECKOUT_WEB = "/work/scout-ui/packages/web/server/index.ts";
+
+  async function webFacet(input: { definition?: string; config?: string | null; environment?: string }) {
+    const world = healthyWorld();
+    world.paths["/work/scout-ui/.git"] = true;
+    if (input.definition !== undefined) world.definitions[RUNTIME_PLIST]!.environment.OPENSCOUT_WEB_SERVER_ENTRY = input.definition;
+    const inventory = await inspectHostInventory({
+      ...deps(world),
+      webEntryConfig: () => ({ path: WEB_CONFIG, entry: input.config ?? null, error: null }),
+      webEntryEnvironment: () => input.environment,
+    });
+    return inventory.facets.web;
+  }
+
+  test("the web facet says where the web server entry comes from", async () => {
+    expect(await webFacet({ config: BUNDLED_WEB })).toMatchObject({
+      path: BUNDLED_WEB, owner: "bundled", verdict: "ok", details: { provenance: "bundled", entryKind: "bundled", configPath: WEB_CONFIG },
+    });
+    expect(await webFacet({ config: CHECKOUT_WEB })).toMatchObject({ source: "checkout", owner: "checkout", details: { provenance: "checkout" } });
+    expect(await webFacet({ config: "/opt/web/server.mjs" })).toMatchObject({ owner: "independent", details: { provenance: "external" } });
+    expect(await webFacet({ definition: CHECKOUT_WEB })).toMatchObject({
+      path: CHECKOUT_WEB, verdict: "ok", details: { provenance: "override", entryKind: "checkout", environmentEntry: CHECKOUT_WEB },
+    });
+    // Without a service definition, the runtime's own environment decides.
+    expect((await webFacet({ environment: CHECKOUT_WEB })).details).toMatchObject({ provenance: "override", entry: CHECKOUT_WEB });
+    expect((await webFacet({})).details).toMatchObject({ provenance: null, entry: null });
+  });
+
+  test("a service definition and app services file that name different web entries conflict", async () => {
+    const conflict = await webFacet({ definition: CHECKOUT_WEB, config: BUNDLED_WEB });
+    expect(conflict).toMatchObject({ path: CHECKOUT_WEB, verdict: "drift" });
+    expect(conflict.findings).toEqual([expect.objectContaining({
+      code: "web.provenance-conflict", verdict: "drift",
+      actions: [expect.objectContaining({ kind: "review-config", path: RUNTIME_PLIST, label: "app.openscout" })],
+    })]);
+    for (const path of [CHECKOUT_WEB, BUNDLED_WEB, WEB_CONFIG]) expect(conflict.findings[0]!.message).toContain(path);
+
+    expect((await webFacet({ definition: BUNDLED_WEB, config: BUNDLED_WEB })).findings).toEqual([]);
+    // Empty turns web off on purpose; it names no other entry.
+    expect(await webFacet({ definition: "", config: BUNDLED_WEB })).toMatchObject({ path: null, findings: [], details: { provenance: "override", entry: null } });
+  });
+
+  test("Browser Companion reports the staged extension and its bridge, and is never a finding", async () => {
+    const directory = `${HOME}/.openscout/browser-companion`;
+    const inspect = async (browserCompanion: HostInventoryDeps["browserCompanion"]) =>
+      inspectHostInventory({ ...deps(healthyWorld()), browserCompanion });
+    const bridge = { running: true, connections: ["chrome-scout"], roles: ["scout" as const], unassigned: [] };
+    const on = await inspect(async () => ({ directory, staged: true, version: "1.2.0", bridgeUrl: "http://127.0.0.1:4321", bridge }));
+    expect(on.facets["browser-companion"]).toMatchObject({
+      install: "installed", run: "running", version: "1.2.0", path: directory, details: { bridgeReachable: true, roles: ["scout"] },
+    });
+    const off = await inspect(async () => ({
+      directory, staged: false, version: null, bridgeUrl: "http://127.0.0.1:4321",
+      bridge: { running: false, connections: [], roles: [], unassigned: [] },
+    }));
+    expect(off.facets["browser-companion"]).toMatchObject({ install: "missing", run: "stopped", verdict: "ok", findings: [] });
+    expect(off).toMatchObject({ verdict: "ok", complete: true });
+    const failed = await inspect(async () => { throw new Error("probe failed"); });
+    expect(failed.unknown).toEqual(["browser-companion"]);
+  });
+
+  test("leftover settings for the retired menu helper are drift, and nothing is started for them", async () => {
+    const settings = `${SUPPORT}/settings.json`;
+    const inspect = async (apps: { menuEnabled: boolean; scoutAppPath: string | null }, platform: NodeJS.Platform = "darwin") => {
+      const world = healthyWorld();
+      world.platform = platform;
+      world.bundles["/work/dist/Scout.app"] = bundle("app.openscout.scout");
+      return (await inspectHostInventory({ ...deps(world), legacyApps: () => ({ path: settings, ...apps }) })).facets.config.findings;
+    };
+    expect(await inspect({ menuEnabled: true, scoutAppPath: "/work/dist/Scout.app" })).toEqual([
+      expect.objectContaining({ code: "config.retired-menu-setting", verdict: "drift",
+        actions: [expect.objectContaining({ kind: "review-config", path: settings, command: "scout setup" })] }),
+      expect.objectContaining({ code: "config.retired-app-path", verdict: "drift" }),
+    ]);
+    // Scout Desktop is not retired, and the setting never did anything off macOS.
+    expect(await inspect({ menuEnabled: false, scoutAppPath: APP })).toEqual([]);
+    expect(await inspect({ menuEnabled: true, scoutAppPath: null }, "linux")).toEqual([]);
+  });
+
   test("config facet is not-applicable when probe is omitted and surfaces all 5 config issue codes when present", async () => {
     const withoutProbe = await inventoryOf(healthyWorld());
     expect(withoutProbe.facets.config.install).toBe("not-applicable");

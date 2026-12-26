@@ -5,6 +5,7 @@ import { join } from "node:path";
 
 import { readManagedInstalls } from "./managed-installs.js";
 import { resolveClaudeStatuslineDelegatePath } from "./claude-statusline.js";
+import { readLegacyAppsSettings } from "./host-inventory/legacy-apps-settings.js";
 import { loadOrCreateStableNodeQualifier } from "./node-identity.js";
 import {
   buildRelayAgentInstance,
@@ -250,6 +251,23 @@ describe("setup inventory", () => {
     });
     expect(rejected.voice.playback).toBe("browser");
     expect((await readOpenScoutSettings()).voice.playback).toBe("browser");
+  });
+
+  test("a settings write drops the retired apps section", async () => {
+    const home = join(tmpdir(), `openscout-retired-apps-settings-test-${Date.now()}-${Math.random().toString(16).slice(2)}`);
+    testDirectories.add(home);
+    process.env.HOME = home;
+    process.env.OPENSCOUT_SUPPORT_DIRECTORY = join(home, "state");
+    process.env.OPENSCOUT_CONTROL_HOME = join(home, "control-plane");
+    process.env.OPENSCOUT_RELAY_HUB = join(home, "relay");
+    const settingsPath = join(home, "state", "settings.json");
+    mkdirSync(join(home, "state"), { recursive: true });
+    writeFileSync(settingsPath, JSON.stringify({ version: 1, apps: { scoutAppPath: "/Applications/Scout.app", menu: { enabled: true } } }));
+    expect(readLegacyAppsSettings(settingsPath)).toEqual({ path: settingsPath, menuEnabled: true, scoutAppPath: "/Applications/Scout.app" });
+
+    await writeOpenScoutSettings({ voice: { playback: "host" } });
+    expect(readLegacyAppsSettings(settingsPath)).toBeNull();
+    expect((await readOpenScoutSettings()).voice.playback).toBe("host");
   });
 
   test("persists OpenScout Network discovery settings", async () => {

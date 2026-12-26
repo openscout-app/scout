@@ -44,6 +44,7 @@ import type { RoomConveneService } from "./room-convene-service.js";
 import type { BrokerFallbackRunService } from "./broker-fallback-run-service.js";
 import type { HerdrWorkspacesReadDeps } from "./broker-herdr-workspaces-read.js";
 import type { HostAgentTerminalsDeps } from "./broker-host-agent-terminals.js";
+import type { HostInventoryReader } from "./host-inventory/reader.js";
 import type { HostAgentComputer, HostComputerRpcProxyContext } from "./broker-host-agent-computer.js";
 import type { RepoDiffRead } from "./broker-repo-diff-read.js";
 import type { MeshProjectSessionStartInput } from "./broker-session-wake.js";
@@ -238,6 +239,8 @@ export type BrokerHttpRouterDeps = {
   /** One bounded query over this host's own session index (GET /v1/mesh/knowledge/search). */
   searchSessionKnowledge?: (input: SessionKnowledgeSearchInput) => SessionKnowledgeSearchResult;
   herdrWorkspaces?: Omit<HerdrWorkspacesReadDeps, "nodeId">;
+  /** Every Scout part on this host, read-only (GET /v1/host/inventory). */
+  hostInventory?: HostInventoryReader;
   /** Terminal tabs through the Scout Computer agent (/v1/host-agent/terminals). */
   hostAgentTerminals?: HostAgentTerminalsDeps;
   /** Computer use through the Scout Computer agent (/v1/host-agent/computer/*). */

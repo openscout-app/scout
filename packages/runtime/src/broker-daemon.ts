@@ -444,6 +444,7 @@ import { findHarnessEntry } from "./harness-catalog.js";
 import { BrokerControlStreamService } from "./broker-control-stream-service.js";
 import { json } from "./broker-http-helpers.js";
 import { targetSkills } from "./broker-skills.js";
+import { createHostInventoryReader } from "./host-inventory/reader.js";
 import { handleSpineNodeRequest } from "./spine/http.js";
 import { CoordinationReads } from "./coordination/http.js";
 import { CHANNEL_INVITE_COMMAND_KINDS, createBrokerHttpRouter, type BrokerHttpRouterDeps } from "./broker-http-router.js";
@@ -8147,6 +8148,18 @@ const routeRequest = createBrokerHttpRouter({
   brokerService,
   webControl,
   readHostInfo: currentHostInfo,
+  hostInventory: createHostInventoryReader(async () => {
+    // Loaded when first asked for; most runs never serve it.
+    const { createHostInventoryDeps, inspectHostInventory, parseRuntimeHealth } = await import("./host-inventory/index.js");
+    return inspectHostInventory({
+      // The runtime's working directory is nobody's project.
+      ...createHostInventoryDeps({ cwd: null }),
+      brokerUrl: brokerControlUrl,
+      // Read in process, not through a request to itself.
+      runtimeHealth: async () => parseRuntimeHealth(await brokerService.readHealth()),
+      webEntryEnvironment: () => process.env.OPENSCOUT_WEB_SERVER_ENTRY,
+    });
+  }),
   a2aService,
   a2aApprovalStore,
   brokerRepoTailService,

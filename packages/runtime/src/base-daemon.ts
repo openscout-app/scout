@@ -8,7 +8,7 @@ import { webStartRequestHeaders } from "./web-start-context.js";
 import type { RuntimeErrnoError } from "./portable-types.js";
 import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, realpathSync, writeFileSync, statSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, writeFileSync, statSync } from "node:fs";
 import { promisify } from "node:util";
 import { homedir, networkInterfaces } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -78,18 +78,8 @@ import { createBaseEdgeRefresh } from "./base-edge-refresh.js";
 import {
   OPERATOR_ATTRIBUTION_HANDOFF_ENV,
   resolveOpenScoutLocalEdgeDirectory,
-  resolveOpenScoutSupportPaths,
   resolveOperatorAttributionKeyFile,
 } from "./support-paths.js";
-import { createAppsSettingsReader } from "./apps-settings.js";
-import {
-  MENU_HELPER_RECONCILE_INTERVAL_MS,
-  MenuHelperSupervisor,
-  hasMenuHelperCrashReport,
-  openMenuHelperBundle,
-  resolveMenuHelperDesiredState,
-} from "./menu-helper-supervisor.js";
-import { readAllProcessCommandRows } from "./system-probes/ps.js";
 import { selectInstanceAwareEntrypoint } from "./instance.js";
 import { createSharedMcpSupervisor, readSharedMcpOptIn, resolveSharedMcpCommand, settleSharedMcpOptIn, sharedMcpClientsDirectory, sharedMcpPort } from "./shared-mcp.js";
 
@@ -146,7 +136,6 @@ let webStartInFlight = false;
 let parentWatcher: ReturnType<typeof setInterval> | null = null;
 let pairingProcess: ChildProcess | null = null;
 let pairingReconcileTimer: NodeJS.Timeout | null = null;
-let menuHelperReconcileTimer: NodeJS.Timeout | null = null;
 let sharedMcpReconcileTimer: NodeJS.Timeout | null = null;
 let pairingReconcileInFlight = false;
 let pairingRestartGeneration: number | null = null;
@@ -737,53 +726,6 @@ function scheduleWebStartRetry(): void {
   webStartRetryTimer.unref();
 }
 
-// The menu bar helper is supervised here, apart from any Scout.app: quitting or
-// rebuilding an app leaves it running, and a helper that crashes comes back.
-// settings.json `apps` names the bundle; see menu-helper-supervisor.ts.
-function startMenuHelperSupervision(): void {
-  const readAppsSettings = createAppsSettingsReader(resolveOpenScoutSupportPaths().settingsPath);
-  const bundlePathAliases = (bundlePath: string): string[] => {
-    try {
-      const real = realpathSync(bundlePath);
-      return real === bundlePath ? [] : [real];
-    } catch {
-      return [];
-    }
-  };
-  const supervisor = new MenuHelperSupervisor({
-    desiredState: () => resolveMenuHelperDesiredState({
-      settings: readAppsSettings(),
-      env: process.env,
-      platform: process.platform,
-      isProd: openScoutInstanceBootstrap.layout.isProd,
-      exists: existsSync,
-    }),
-    bundlePathAliases,
-    listProcesses: () => readAllProcessCommandRows(),
-    isAlive: (pid) => {
-      try {
-        process.kill(pid, 0);
-        return true;
-      } catch (error) {
-        return (error as RuntimeErrnoError).code === "EPERM";
-      }
-    },
-    crashed: (helper) => hasMenuHelperCrashReport(helper),
-    open: (bundlePath) => openMenuHelperBundle(bundlePath),
-    now: () => Date.now(),
-    log,
-    warn,
-  });
-  const tick = () => {
-    if (shuttingDown) return;
-    void supervisor.reconcile().catch((error) => {
-      warn("menu helper reconcile failed", { error: error instanceof Error ? error.message : String(error) });
-    });
-  };
-  tick();
-  menuHelperReconcileTimer = setInterval(tick, MENU_HELPER_RECONCILE_INTERVAL_MS);
-  menuHelperReconcileTimer.unref();
-}
 type PairingControllerCommand = {
   command: string;
   args: string[];
@@ -1368,13 +1310,7 @@ async function shutdown(exitCode = 0): Promise<void> {
     clearInterval(sharedMcpReconcileTimer);
     sharedMcpReconcileTimer = null;
   }
-  // The helper keeps running: it is the host's menu, not part of this process.
-  if (menuHelperReconcileTimer) {
-    clearInterval(menuHelperReconcileTimer);
-    menuHelperReconcileTimer = null;
-  }
-  // Broker owns scout-web; base owns pairing, the mesh bridge and the edge children. Base
-  // supervises the menu helper, but LaunchServices owns that process, so it is left running.
+  // Broker owns scout-web; base owns pairing, the mesh bridge and the edge children.
   const activeCaddyProcess = caddyProcess;
   stopEdgeProcesses();
   await Promise.all([
@@ -1474,5 +1410,4 @@ await startLocalEdge();
 startPairingSupervision();
 startMeshBridgeSupervision();
 startSharedMcpSupervision();
-startMenuHelperSupervision();
 void startWebWhenBrokerIsReady();

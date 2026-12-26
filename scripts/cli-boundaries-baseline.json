@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "description": "Shrink-only boundary ratchet for packages/cli/src (workspace escapes, layer inversions, sibling command edges, hot-path O(N) scans, cold-start heavy imports, command process.exit, bare service.ts files, uncurated @openscout/runtime imports, and broker/service.ts value fan-in). Counts may only decrease toward 0.",
-  "totalHits": 201,
+  "totalHits": 200,
   "rules": {
     "workspace_escape": {
       "packages/cli/src/cli/extensions/extension-descriptor-witness.ts": 1
@@ -134,7 +134,6 @@
       "packages/cli/src/lib/core/providers/providers-service.ts": 1,
       "packages/cli/src/lib/core/setup/readiness.ts": 3,
       "packages/cli/src/lib/core/setup/runtimes.ts": 3,
-      "packages/cli/src/lib/host/inventory.ts": 1,
       "packages/cli/src/lib/host/repair.ts": 1,
       "packages/cli/src/lib/operation-request-url.ts": 1,
       "packages/cli/src/lib/ui/terminal/mesh-trust.ts": 1,
