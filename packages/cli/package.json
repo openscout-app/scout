@@ -59,7 +59,7 @@
     "openscout-runtime": "./bin/openscout-runtime.mjs"
   },
   "engines": {
-    "bun": ">=1.4.4"
+    "bun": ">=1.5.0"
   },
   "imports": {
     "#scout-skills-entry": "./skills/scout-skills/SKILL.md"

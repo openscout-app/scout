@@ -57,7 +57,7 @@ rules in full.
 
 ## Install and first run
 
-Local coordination requires [Bun 1.4.4 or newer](https://bun.sh), Apple-silicon
+Local coordination requires [Bun 1.5.0 or newer](https://bun.sh), Apple-silicon
 macOS or Linux, and an installed, authenticated coding-agent harness for routed
 work. Bun installs the package and runs the local runtime.
 
@@ -341,6 +341,13 @@ bun install
 bun run --cwd packages/cli build
 ./packages/cli/bin/scout --version
 ```
+
+For an experimental shared-runtime build, run `bun run build:aot`. Use the
+same Bun binary to run a program, for example
+`bun --aot-program-file node_modules/.cache/scout-aot/scout.aot --version`.
+The build checks CLI version, mesh help, and both daemons' instance guards
+without opening sockets. Dynamic imports, worker paths and native sidecars
+are not fully verified. Use the regular build for installed services.
 
 The source tree includes the packages above and native services in
 [`crates`](./crates), including `scoutd`, the repository service, and the Rust

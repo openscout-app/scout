@@ -1,12 +1,12 @@
 // Keep byte-identical to packages/cli/bin/bun-preflight.mjs: both packages
 // ship standalone launchers, before workspace dependencies can be loaded.
-export const MINIMUM_BUN_VERSION = "1.4.4";
+export const MINIMUM_BUN_VERSION = "1.5.0";
 
 export function supportedBunVersion(version) {
   const match = /^(\d+)\.(\d+)\.(\d+)(?:\+[^\s]+)?$/.exec(version ?? "");
   if (!match) return false;
-  const [, major, minor, patch] = match.map(Number);
-  return major > 1 || major === 1 && (minor > 4 || minor === 4 && patch >= 4);
+  const [, major, minor] = match.map(Number);
+  return major > 1 || major === 1 && minor >= 5;
 }
 
 export function bunVersionError(version = process.versions.bun) {

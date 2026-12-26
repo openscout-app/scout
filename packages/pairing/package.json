@@ -3,7 +3,7 @@
   "version": "0.11.3",
   "type": "module",
   "engines": {
-    "bun": ">=1.4.4"
+    "bun": ">=1.5.0"
   },
   "description": "Host-side phone pairing, encrypted bridge and legacy phone RPC projections.",
   "license": "Apache-2.0",

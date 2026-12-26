@@ -207,6 +207,9 @@ const result = spawnSync(
     "--target=bun",
     "--format=esm",
     "--splitting",
+    // Fold small side-effect-free chunks to stay below the npm file ceiling
+    // on Bun 1.5. The closure checks below still bound each hot path.
+    "--min-chunk-size=16384",
     "--minify",
     "--external=varlock",
     "--entry-naming=[dir]/[name].mjs",
