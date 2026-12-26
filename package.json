@@ -16,8 +16,7 @@
     "packages/*"
   ],
   "overrides": {
-    "diff": "8.0.3",
-    "jimp": "1.6.1"
+    "@vercel/cli-config": "0.3.8"
   },
   "scripts": {
     "perf:soak": "bun packages/runtime/src/perf-harness/cli.ts",
@@ -105,22 +104,16 @@
     "test:connections-gate": "bun scripts/run-connections-gate.ts"
   },
   "ignoreScripts": [
-    "sharp",
-    "unrs-resolver"
+    "sharp"
   ],
   "trustedDependencies": [
-    "sharp",
-    "unrs-resolver"
+    "sharp"
   ],
-  "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.29.0",
-    "varlock": "^1.16.0"
-  },
   "devDependencies": {
     "@arach/arc": "^0.4.1",
     "@arach/dewey": "^0.2.0",
     "sharp": "^0.34.5",
-    "typescript": "^5.9.3",
+    "typescript": "5.9.3",
     "typescript-native": "npm:typescript@7.0.2"
   }
 }
