@@ -7,7 +7,7 @@ import {
   type LocalAgentTransport,
 } from "@openscout/agent-sessions/local";
 import type { Action, AgentSessionStreamEvent } from "@openscout/agent-sessions";
-import { ingestLiveTailEvent, type TailEvent } from "./tail/index.js";
+import type { TailEvent } from "./tail/types.js";
 
 import type { RuntimeTimer } from "./portable-types.js";
 import { buildManagedAgentEnvironment } from "./managed-agent-environment.js";
@@ -122,6 +122,7 @@ export function acpTurnCeilingMs(
   );
 }
 
+let tailModule: Promise<typeof import("./tail/index.js")> | undefined;
 const activeAcpSessions = new Map<string, Promise<AcpPoolEntry>>();
 const sleepingAcpSessions = new Map<string, Promise<void>>();
 
@@ -353,6 +354,8 @@ export async function invokeAcpAgent(
   // Bind now. The permission answer arrives later, outside this async context.
   const requestPermission = bindManagedPermissionRequester();
   const key = resolvedPoolKey(options);
+  // Resolve before starting the turn so event delivery stays synchronous and ordered.
+  const { ingestLiveTailEvent } = await (tailModule ??= import("./tail/index.js"));
   const entry = await entryForInvocation(options);
   const onNativeSession = options.onNativeSession;
   const tailSource = harnessForAdapter(options.adapterType);
