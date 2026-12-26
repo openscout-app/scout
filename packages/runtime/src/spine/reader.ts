@@ -126,6 +126,14 @@ function encodeCursor(tuple: CursorTuple): string {
   return Buffer.from(JSON.stringify(tuple), "utf8").toString("base64url");
 }
 
+/** Exact wire size for a list page, before its records have to be materialized. */
+export function listEnvelopeBytes(collection: SpineCollection, head: SpineHead) {
+  const last = Buffer.byteLength(JSON.stringify({ collection, items: [], nextCursor: null, hasMore: false, head }));
+  const more = Buffer.byteLength(JSON.stringify({ collection, items: [], nextCursor: "", hasMore: true, head }));
+  return (payloadBytes: number, next: CursorTuple | null) =>
+    payloadBytes + (next === null ? last : more + Buffer.byteLength(encodeCursor(next)));
+}
+
 function decodeCursor(raw: string, expectedLength: number): CursorTuple {
   try {
     const parsed = JSON.parse(Buffer.from(raw, "base64url").toString("utf8")) as unknown;
@@ -725,16 +733,7 @@ export class SpineReaderPool {
       const hasExtraRow = rows.length > limit;
       const candidates = hasExtraRow ? rows.slice(0, limit) : rows;
 
-      // Account for exact worst-case JSON envelope bytes (both hasMore=false and hasMore=true+cursor).
-      const baseFalseBytes = Buffer.byteLength(
-        JSON.stringify({ collection, items: [], nextCursor: null, hasMore: false, head }),
-        "utf8",
-      );
-      const baseTrueEmptyCursorBytes = Buffer.byteLength(
-        JSON.stringify({ collection, items: [], nextCursor: "", hasMore: true, head }),
-        "utf8",
-      );
-
+      const size = listEnvelopeBytes(collection, head);
       const items: SpineRecordObject[] = [];
       let itemsPayloadBytes = 0;
       let truncatedByBytes = false;
@@ -748,12 +747,7 @@ export class SpineReaderPool {
         const nextItemsPayloadBytes = itemsPayloadBytes + commaBytes + itemBytes;
         const isTerminal = !hasExtraRow && idx === candidates.length - 1;
 
-        const cursorBytes = isTerminal
-          ? 0
-          : Buffer.byteLength(encodeCursor(built.cursorTuple(row)), "utf8");
-        const projectedEnvelopeBytes = isTerminal
-          ? baseFalseBytes + nextItemsPayloadBytes
-          : baseTrueEmptyCursorBytes + cursorBytes + nextItemsPayloadBytes;
+        const projectedEnvelopeBytes = size(nextItemsPayloadBytes, isTerminal ? null : built.cursorTuple(row));
 
         if (projectedEnvelopeBytes > maxBytes) {
           if (items.length === 0) {

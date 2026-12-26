@@ -3161,7 +3161,7 @@ describe("broker-owned live session replies", () => {
     }
   });
 
-  test("loadScoutBrokerContext stops descending message, invocation and flight pagination at the rolling 24h cutoff", async () => {
+  test("the day cutoff stops only time-ordered collections and keeps recent messages in later conversations", async () => {
     useIsolatedOpenScoutHome();
     const now = Date.now();
     const stale = now - 48 * 60 * 60 * 1_000;
@@ -3181,6 +3181,9 @@ describe("broker-owned live session replies", () => {
             nextCursor: "older-page",
           });
         }
+        if (url.pathname === "/v1/message" && cursor === "older-page") {
+          return jsonResponse({ items: [{ id: "later-chat", createdAt: now }], hasMore: false });
+        }
         throw new Error(`should have stopped before ${url.pathname}:${cursor}`);
       }
       return respondSpineSnapshot(url, {}) ?? jsonResponse({}, 404);
@@ -3189,8 +3192,8 @@ describe("broker-owned live session replies", () => {
     const context = await loadScoutBrokerContext(undefined, { force: true });
     expect(context?.snapshot.invocations["recent-1"]?.id).toBe("recent-1");
     expect(context?.snapshot.flights["recent-1"]?.id).toBe("recent-1");
-    expect(Object.keys(context!.snapshot.messages)).toEqual(["recent-1"]);
-    expect(requestedCursors).toEqual(["/v1/message:first", "/v1/invocation:first", "/v1/flight:first"]);
+    expect(Object.keys(context!.snapshot.messages)).toEqual(["recent-1", "later-chat"]);
+    expect(requestedCursors).toEqual(["/v1/message:first", "/v1/invocation:first", "/v1/flight:first", "/v1/message:older-page"]);
   });
 });
 

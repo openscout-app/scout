@@ -748,19 +748,18 @@ export function buildMobileAgentSummary(
     ...flights.map(flightActivityAt),
   ]);
 
-  return hydrateMobileAgent(snapshot, agent, {
+  return hydrateMobileAgent(resolveMobileConversation(snapshot, agent.id)?.id ?? null, agent, {
     endpoint, hasActiveFlight, lastActiveAt,
     hasAvailableEndpoint: endpoints.some((candidate) => candidate.state !== "offline"),
   }, attention, repositoryRoots);
 }
 
 function hydrateMobileAgent(
-  snapshot: ScoutBrokerSnapshot,
+  conversationId: string | null,
   agent: AgentDefinition,
   { endpoint, hasActiveFlight, hasAvailableEndpoint, lastActiveAt }: MobileAgentFacts,
   attention?: ReadonlyMap<string, AgentAttentionEntry>,
   repositoryRoots?: ReadonlyMap<string, string | null>,
-  conversationActivity?: ReadonlyMap<string, number>,
 ): ScoutMobileAgentSummary {
   const state = hasActiveFlight
     ? "working"
@@ -785,7 +784,7 @@ function hydrateMobileAgent(
     statusLabel: state === "working" ? "Working" : state === "available" ? "Available" : "Offline",
     sessionId: endpoint?.sessionId ?? null,
     harnessSessionId: mobileEndpointHarnessSessionId(endpoint),
-    conversationId: resolveMobileConversation(snapshot, agent.id, conversationActivity)?.id ?? null,
+    conversationId,
     lastActiveAt,
     needsAttention: attentionEntry !== null,
     pendingAsk: attentionEntry?.ask ?? null,
@@ -1074,24 +1073,27 @@ export async function buildMobileAgentPage(
   } else {
     ({ page, agentTotal } = oversizedAgentPage(snapshot, agentLimit));
   }
-  const workspaceRoots = new Set(page.flatMap((agent) => {
-    const endpoint = index ? index.facts.get(agent.id)!.endpoint : endpointForAgent(snapshot, agent.id);
-    const root = endpoint?.projectRoot ?? endpoint?.cwd;
-    return root ? [root] : [];
-  }));
+  const agents = page
+    .map((agent) => index
+      ? hydrateMobileAgent(resolveMobileConversation(snapshot, agent.id, index.conversationActivity)?.id ?? null,
+          agent, index.facts.get(agent.id)!, attention)
+      : buildMobileAgentSummary(snapshot, agent, attention))
+    .sort(compareMobileAgents);
+
+  return { agents: await withRepositoryRoots(agents), agentTotal };
+}
+
+function compareMobileAgents(left: ScoutMobileAgentSummary, right: ScoutMobileAgentSummary) {
+  return (right.lastActiveAt ?? 0) - (left.lastActiveAt ?? 0) || left.title.localeCompare(right.title);
+}
+
+/** Ranking and search need only the workspace. Look up repositories for the returned rows. */
+async function withRepositoryRoots(agents: ScoutMobileAgentSummary[]): Promise<ScoutMobileAgentSummary[]> {
+  const workspaceRoots = new Set(agents.flatMap((agent) => agent.workspaceRoot ? [agent.workspaceRoot] : []));
   const repositoryRoots = new Map(await Promise.all(
     [...workspaceRoots].map(async (root) => [root, await readMobileRepositoryRoot(root)] as const),
   ));
-  const agents = page
-    .map((agent) => index
-      ? hydrateMobileAgent(snapshot, agent, index.facts.get(agent.id)!, attention, repositoryRoots, index.conversationActivity)
-      : buildMobileAgentSummary(snapshot, agent, attention, repositoryRoots))
-    .sort((left, right) => (right.lastActiveAt ?? 0) - (left.lastActiveAt ?? 0) || left.title.localeCompare(right.title));
-
-  return {
-    agents,
-    agentTotal,
-  };
+  return agents.map((agent) => ({ ...agent, repositoryRoot: repositoryRoots.get(agent.workspaceRoot ?? "") ?? null }));
 }
 
 function matchesWorkspace(workspace: ScoutMobileWorkspaceSummary, query: string): boolean {
@@ -1170,8 +1172,33 @@ export async function getScoutMobileAgents(
   currentDirectory?: string,
 ): Promise<ScoutMobileAgentSummary[]> {
   void currentDirectory;
-  const relay = await loadMobileRelayState(pageLimit(filters), 0);
-  return withQueryAndLimit(relay.agents, filters, matchesAgent);
+  const broker = await loadScoutBrokerContext(undefined, { scope: "roster" });
+  if (!broker) throw new Error("Agents and sessions are unavailable. Try again when the runtime is reachable.");
+  if (!broker.agentRoster) {
+    // A runtime without this projection still serves the full registry.
+    const relay = await loadMobileRelayState(pageLimit(filters), 0);
+    return withQueryAndLimit(relay.agents, filters, matchesAgent);
+  }
+
+  const { snapshot, agentRoster } = broker;
+  const attention = await readMobileAgentAttentionIndex(broker);
+  const rows: ScoutMobileAgentSummary[] = [];
+  for (const item of agentRoster) {
+    const agent = snapshot.agents[item.agent.id]!;
+    if (isInactiveAgent(agent)) continue;
+    const endpoints = item.endpoints
+      .map(({ id }) => snapshot.endpoints[id]!)
+      .filter((endpoint) => !isInactiveEndpoint(snapshot, endpoint))
+      .sort(compareMobileEndpoints);
+    if (item.endpoints.length && !endpoints.length) continue;
+    rows.push(hydrateMobileAgent(item.conversationId, agent, {
+      endpoint: endpoints[0] ?? null,
+      hasActiveFlight: item.working,
+      hasAvailableEndpoint: endpoints.some((endpoint) => endpoint.state !== "offline"),
+      lastActiveAt: maxTimestampMs([item.lastMessageAt, item.lastFlightAt, ...endpoints.map(endpointActivityAt)]),
+    }, attention));
+  }
+  return withRepositoryRoots(withQueryAndLimit(rows.sort(compareMobileAgents), filters, matchesAgent));
 }
 
 export async function getScoutMobileSessions(

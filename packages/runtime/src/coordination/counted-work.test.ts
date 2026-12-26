@@ -21,6 +21,7 @@ import { MIRROR_COORDINATION_SQL, SpinePeerMirror } from "../spine/peer-mirror.j
 import type { SpineCommand } from "../spine/types.js";
 import { applyWorkMigrationPreflight, executeWorkCommit } from "../spine/work-commit.js";
 import { countWork, heaviest, planRefusals, type Work } from "../test-helpers/counted-work.js";
+import { readAgentRoster } from "./agent-roster.js";
 import { ChatSummaries } from "./chat-summary.js";
 import { CoordinationReads } from "./http.js";
 
@@ -316,6 +317,58 @@ describe("chat summaries", () => {
       sample.ms = median(() => { ctx.touch(); ctx.read(kind); });
       return sample;
     }, { statements });
+  }, 120_000);
+});
+
+describe("agent roster", () => {
+  const DAY = 24 * 3_600_000, NOW = 1_800_000_000_000;
+  /** `n` agents, each with a chat, a message and a flight today, and a history of `n` older messages and closed chats among them. */
+  function open(n: number) {
+    const dir = mkdtempSync(join(tmpdir(), "counted-roster-"));
+    const kernel = openSpineKernel({ dbPath: join(dir, "spine.sqlite"), nodeId: "local" });
+    cleanups.push(() => { kernel.close(); rmSync(dir, { recursive: true, force: true }); });
+    const commands: SpineCommand[] = [];
+    const put = (op: string, record: Record<string, unknown>) => commands.push({ op, idem: "seed-" + commands.length, record } as unknown as SpineCommand);
+    const say = (id: string, conversationId: string, actorId: string, createdAt: number) => put("message.post", { id, conversationId, actorId,
+      originNodeId: "local", class: "agent", body: "Text", visibility: "private", policy: "durable", createdAt });
+    // More recent flights than fit on one page.
+    for (let i = 0; i < 600; i++) put("flight.put", { id: "f" + i, generation: 1, requesterId: "operator", targetActorId: "x" + i, invocationId: "i" + i,
+      state: "completed", startedAt: NOW - 2_000, completedAt: NOW - 1_000, updatedAt: NOW - 1_000 });
+    for (let i = 0; i < n; i++) {
+      // Ids of one length keep the page the same agents at both sizes.
+      const id = "a" + String(i).padStart(4, "0");
+      put("actor.put", { id, kind: "agent", displayName: "Agent " + i });
+      put("endpoint.put", { id: "e" + id, actorId: id, nodeId: "local", transport: "codex_app_server", state: "idle", cwd: "/repo" });
+      for (const chat of ["one", "two"]) {
+        put("conversation.put", { id: chat + id, title: "Chat", kind: "direct", visibility: "private", shareMode: "local", authorityNodeId: "local",
+          participantIds: ["peer", id] });
+        put("member.put", { conversationId: chat + id, actorId: id, readSeq: 0, lastReadAt: 0 });
+      }
+      for (let k = 0; k < n / 10; k++) say(`old${id}-${k}`, "two" + id, id, NOW - 2 * DAY + k);
+      say("new" + id, "one" + id, id, NOW - 1_000);
+      put("flight.put", { id: "live" + id, generation: 1, requesterId: "operator", targetActorId: id, invocationId: "live" + id, state: "running",
+        startedAt: NOW - 500, updatedAt: NOW - 500, output: "Long ".repeat(200) });
+    }
+    for (let i = 0; i < commands.length; i += 500) kernel.writer.commitBatch(commands.slice(i, i + 500));
+    return kernel.reader;
+  }
+
+  test("one page costs the same at 40 and at 400", () => {
+    compare("agent roster", (n) => {
+      const reader = open(n);
+      readAgentRoster(reader, { now: NOW, limit: LIMIT }); // Build the chat index before counting hot reads.
+      const sample = sampled(() => {
+        const page = readAgentRoster(reader, { now: NOW, limit: LIMIT });
+        expect(page.items).toHaveLength(LIMIT);
+        expect(page.next).not.toBeNull();
+        for (const { agent, ...item } of page.items) {
+          expect(item).toMatchObject({ working: true, lastFlightAt: NOW - 500, lastMessageAt: NOW - 1_000, conversationId: "one" + agent.id });
+        }
+      });
+      expect(planRefusals(sample, allowed)).toEqual([]);
+      sample.ms = median(() => { readAgentRoster(reader, { now: NOW, limit: LIMIT }); });
+      return sample;
+    }, { statements: 10 });
   }, 120_000);
 });
 
