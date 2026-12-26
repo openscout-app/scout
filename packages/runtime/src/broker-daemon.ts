@@ -1,12 +1,12 @@
 // Must stay the first import: materializes OPENSCOUT_INSTANCE before any module reads paths/ports.
 import { openScoutCheckoutInstanceDefault, openScoutInstanceBootstrap } from "./instance-checkout-bootstrap.js";
-import { agentDirectory, registryValues } from "./registry.js";
+import { actorDirectory, agentDirectory, registryValues } from "./registry.js";
 import type { ScoutAttribution } from "@openscout/protocol";
 import { createSteerRecorder, forwardedSteerReceipt, SqliteSteerIdempotencyStore, type SteerOptions, type SteerReceipt, type SteerResult } from "./broker-steer.js";
 import { LineageProjectionService } from "./lineage/index.js";
 import { createHarnessLoginManager } from "./broker-harness-login.js";
 import { agentThreadForkEndpoints, agentThreadReceipt, createThreadLocks } from "./broker-agent-threads.js";
-import { brokerPrincipalAccess } from "./broker-principal-access.js";
+import { brokerPrincipalAccess, PrincipalAccessError } from "./broker-principal-access.js";
 import { createLoopbackAuthority } from "./loopback-proof.js";
 import { eventsKeyFile, publishLoopbackKey } from "./loopback-key-file.js";
 import { OperatorHubStore } from "./operator-hub.js";
@@ -129,6 +129,7 @@ import { SCOUT_NODE_STATE_CALLER_TIER_CAPABILITY, SCOUT_SESSION_INPUT_RECEIPTS_C
 import type { WorkItemRecord } from "@openscout/protocol";
 import { createScoutRuntime } from "@openscout/adapters";
 import { MeshForwarder } from "@openscout/mesh";
+import { createV2HttpMount } from "./v2-http-mount.js";
 import { createV2MeshBridge, loadOrCreateV2MeshIdentity } from "./v2-mesh-bridge.js";
 import { invokeLocalEndpointViaV2, isV2StructuredTransport } from "./v2-invocation-bridge.js";
 import { deliverSessionInputViaV2 } from "./v2-session-input-bridge.js";
@@ -3594,6 +3595,7 @@ const sandboxManager = new SandboxManager({
 
 let v2Runtime: ReturnType<typeof createScoutRuntime> | null = null;
 let v2MeshBridge: ReturnType<typeof createV2MeshBridge> | null = null;
+let v2HttpMount: ReturnType<typeof createV2HttpMount> | null = null;
 try {
   const v2MeshIdentity = loadOrCreateV2MeshIdentity(nodeId, join(controlHome, "v2-mesh-identity.json"));
   v2Runtime = createScoutRuntime({
@@ -3611,12 +3613,48 @@ try {
     runtime: v2Runtime,
     ...(typeof v2MeshListenPort === "number" && Number.isFinite(v2MeshListenPort) ? { listenPort: v2MeshListenPort } : {}),
   });
+  v2HttpMount = createV2HttpMount({
+    pipeline: v2Runtime.pipeline,
+    authorizeRequest: (req, pathname) => {
+      let access: ReturnType<typeof brokerPrincipalAccess>;
+      try {
+        access = brokerPrincipalAccess(req as never, pathname, operatorHub, verifyTurnCredentialHere);
+      } catch (error) {
+        return {
+          ok: false,
+          status: error instanceof PrincipalAccessError ? error.status : 503,
+          error: error instanceof PrincipalAccessError ? error.code : "principal_policy_unavailable",
+        };
+      }
+      if (
+        access.claims
+        && (access.claims.agentId === operatorActorId
+          || access.claims.agentId === "operator"
+          || actorDirectory(runtime.peek().actors ?? {})[access.claims.agentId]?.kind === "person")
+      ) {
+        return { ok: false, status: 403, error: "turn_agent_required" };
+      }
+      const tc = req.transportContext as { scoped?: boolean; guest?: unknown; peer?: unknown; transport?: string } | undefined;
+      if (tc?.scoped) return { ok: false, status: 403, error: "access_denied" };
+      if (tc && (tc.guest || tc.peer || (tc.transport && !["unix-socket", "loopback"].includes(tc.transport)))) {
+        return { ok: false, status: 403, error: "local_only" };
+      }
+      return { ok: true };
+    },
+    authorizeGateAnswer: (req, requestedSenderId) => {
+      if (!brokerAttributionRequiresOperator((req as { transportContext?: never }).transportContext)) {
+        return { ok: false, status: 403, error: "operator_attribution_required" };
+      }
+      return { ok: true, senderId: requestedSenderId || operatorActorId };
+    },
+  });
 } catch (v2BootError) {
   console.warn(
     `[broker] v2 runtime initialized in degraded fallback mode: ${v2BootError instanceof Error ? v2BootError.message : String(v2BootError)}`,
   );
   v2Runtime = null;
   v2MeshBridge = null;
+  v2HttpMount = null;
 }
 
 const localInvocationService = new BrokerLocalInvocationService({
@@ -8595,6 +8633,9 @@ async function routeBrokerHttpRequest(
       }, request, response);
       return;
     }
+  }
+  if (v2HttpMount && await v2HttpMount(request as never, response as never, unixListener)) {
+    return;
   }
   if (spineBridge && await spineBridge.handleNodeRequest(request, response)) {
     return;
