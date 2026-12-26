@@ -1,12 +1,12 @@
 import { describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, mkdirSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
+import { testTempDir } from "../test-support/temp-directory.js";
 import { readSshConfig, sshGResolver } from "./ssh-config.js";
 
 function home(files: Record<string, string>): string {
-  const root = mkdtempSync(join(tmpdir(), "scout-ssh-"));
+  const root = testTempDir("scout-ssh-");
   mkdirSync(join(root, ".ssh", "config.d"), { recursive: true });
   for (const [path, text] of Object.entries(files)) writeFileSync(join(root, ".ssh", path), text);
   return root;
@@ -176,7 +176,7 @@ Host gitea
   });
 
   test("no config is an empty snapshot", async () => {
-    expect(await readSshConfig({ home: mkdtempSync(join(tmpdir(), "scout-ssh-")) }))
+    expect(await readSshConfig({ home: testTempDir("scout-ssh-") }))
       .toEqual({ hosts: [], services: [], files: [] });
   });
 });
