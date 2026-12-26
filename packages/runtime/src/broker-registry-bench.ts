@@ -16,7 +16,7 @@ import type { BrokerJournalEntry } from "./broker-mutations.js";
 export const node = { id: "node", name: "Node", registeredAt: 1, meshId: "mesh", advertiseScope: "local" as const };
 export function fixture(dir: string) {
   const kernel = openSpineKernel({ dbPath: join(dir, "spine.sqlite"), nodeId: node.id });
-  const aux = new SQLiteControlPlaneStore(join(dir, "control.sqlite"));
+  const aux = new SQLiteControlPlaneStore(join(dir, "control-plane.sqlite"));
   const store = new SpineBrokerStore({ kernel, aux: null });
   return { kernel, aux, store, close() { aux.close(); kernel.close(); } };
 }
