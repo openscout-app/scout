@@ -3,7 +3,7 @@
   "name": "openscout",
   "display_name": "Scout MCP",
   "version": "0.2.0",
-  "description": "Unified OpenScout plugin: live SEP-1865 MCP Apps for Session Radar & Mesh, Flights, Rooms & Inbox, Computer Viewport & Window Stage, Operator Decisions, Atlas/Before-After Show Previews, and the persistent Scout Control Plane.",
+  "description": "Unified OpenScout plugin: coordinate Scout Swarms and Scout Boards across harnesses and mesh hosts, with live SEP-1865 MCP Apps for Work & Swarms, Scout Board, Session Radar & Mesh, Rooms & Inbox, Computer Viewport, Operator Decisions, Show Previews, and the Scout Control Plane.",
   "author": {
     "name": "OpenScout",
     "url": "https://openscout.app"
@@ -31,18 +31,18 @@
   "prompts": [
     {
       "name": "scout_prompt_1",
-      "description": "Show me Scout Radar across all my mesh hosts and peek any active sessions",
-      "text": "Show me Scout Radar across all my mesh hosts and peek any active sessions"
+      "description": "Preview a Scout Swarm review panel across my configured Scout Crew roles",
+      "text": "Preview a Scout Swarm review panel across my configured Scout Crew roles"
     },
     {
       "name": "scout_prompt_2",
-      "description": "Open my Scout Rooms & Inbox and check open operator decisions",
-      "text": "Open my Scout Rooms & Inbox and check open operator decisions"
+      "description": "Show blocked and ready work on my Scout Board",
+      "text": "Show blocked and ready work on my Scout Board"
     },
     {
       "name": "scout_prompt_3",
-      "description": "Take a Scout Computer snapshot and let me pin a target point",
-      "text": "Take a Scout Computer snapshot and let me pin a target point"
+      "description": "Show me Scout Radar across all my mesh hosts and peek any active sessions",
+      "text": "Show me Scout Radar across all my mesh hosts and peek any active sessions"
     },
     {
       "name": "scout_prompt_4",

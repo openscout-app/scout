@@ -757,6 +757,9 @@ describe("SpineBrokerStore restart hydration and durable health counts", () => {
     );
     await store.commitEntries(entries, async () => {});
 
+    expect(store.listMessages({ limit: 3 }).map(m => m.id)).toEqual([
+      "msg_recent_mid", "msg_authored_other", "msg_recent_newest",
+    ]);
     const top3 = store.listMessages({ participantId: "operator", limit: 3 });
     expect(top3.map((m) => m.id)).toEqual([
       "msg_recent_mid",
@@ -775,6 +778,30 @@ describe("SpineBrokerStore restart hydration and durable health counts", () => {
       "msg_recent_mid",
       "msg_recent_newest",
     ]);
+
+    // Two equal timestamps in different conversations. The more recent conversation
+    // wins even when its message id falls on the next page of the time index.
+    const post = (id: string, conversationId: string, createdAt: number, body: string, status = false) => ({
+      kind: "message.record" as const,
+      message: { id, conversationId, createdAt, body, actorId: "agent_a", originNodeId: "node_list",
+        class: status ? "status" as const : "agent" as const, visibility: "private" as const, policy: "durable" as const,
+        ...(status ? { metadata: { source: "broker" } } : {}) },
+    });
+    const large = "x".repeat(100_000);
+    await store.commitEntries([
+      post("z", "conv_old", 6_000, "old"),
+      post("a", "conv_recent", 6_000, large),
+      post("orphan", "conv_missing", 8_000, "unattached"),
+    ], async () => {});
+    expect(store.listMessages({ limit: 1 })).toMatchObject([{ id: "a", body: large }]);
+
+    // Filter even a blob-backed timeout and continue to the first visible message.
+    await store.commitEntries([
+      post("timeout", "conv_recent", 7_000, "Scout stopped waiting for a synchronous result" + large, true),
+    ], async () => {});
+    expect(store.listMessages({ limit: 1, since: 6_000 })).toMatchObject([{ id: "a", body: large }]);
+    expect(store.listMessages({ since: 6_000 }).map(m => m.id)).toEqual(["z", "a"]);
+    expect(store.listMessages({ since: 6_001 })).toEqual([]);
   });
 });
 

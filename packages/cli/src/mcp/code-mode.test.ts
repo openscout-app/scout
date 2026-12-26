@@ -1382,6 +1382,9 @@ describe("providers and query MCP tools", () => {
   test("buildScoutMcpInstructions scopes server instructions strictly to enabled tool groups", () => {
     const coord = buildScoutMcpInstructions(resolveLocalMcpProfile("coordination").includes, { env: {} });
     expect(coord).toContain("`ask`");
+    expect(coord).toContain("`work_start`");
+    expect(coord).toContain("`scout work --swarm`");
+    expect(coord).toContain("`scout-swarm/SKILL.md`");
     expect(coord).toContain("feedback_send");
     expect(coord).toContain("noteOnly=true");
     expect(coord).toContain("scout extensions --json");
@@ -1401,11 +1404,22 @@ describe("providers and query MCP tools", () => {
     expect(compQuery).toContain("`query`");
     expect(compQuery).not.toContain("`ask`");
     expect(compQuery).not.toContain("scout extensions --json");
+    expect(compQuery).not.toContain("`work_start`");
 
     const compTasks = buildScoutMcpInstructions(resolveLocalMcpProfile("computer,tasks").includes, { env: {} });
     expect(compTasks).toContain("scua_drive_begin");
     expect(compTasks).toContain("`board_read`");
     expect(compTasks).not.toContain("`ask`");
+    expect(compTasks).not.toContain("`work_start`");
+
+    const lean = buildScoutMcpInstructions(resolveLocalMcpProfile("lean").includes, { env: {} });
+    expect(lean).toContain("`ask`");
+    expect(lean).not.toContain("`work_start`");
+
+    const workStartOnly = buildScoutMcpInstructions((name) => name === "work_start", { env: {} });
+    expect(workStartOnly).toContain("`work_start`");
+    expect(workStartOnly).toContain("`scout-swarm/SKILL.md`");
+    expect(workStartOnly).not.toContain("`ask`");
 
     const browserOnly = buildScoutMcpInstructions((name) => name === "scua_browser_open", { env: {} });
     expect(browserOnly).toContain("scua_browser_open");
@@ -1433,6 +1447,7 @@ describe("providers and query MCP tools", () => {
     expect(queryOnly).not.toContain("feedback_send");
     expect(buildScoutMcpInstructions((name) => name === "feedback_send", { env: {} })).toContain("noteOnly=true");
     expect(buildScoutMcpInstructions((name) => name === "ask", { env: {} })).not.toContain("feedback_send");
+    expect(buildScoutMcpInstructions((name) => name === "ask", { env: {} })).not.toContain("`work_start`");
 
     const computer = buildScoutMcpInstructions(resolveLocalMcpProfile("computer").includes, { env: {} });
     expect(computer).toBe(SCOUT_COMPUTER_MCP_INSTRUCTIONS);

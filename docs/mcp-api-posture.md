@@ -13,7 +13,7 @@ Opting into a group does not add it to Claude's default tool allowlist.
 | Default tools | Use |
 | --- | --- |
 | `whoami`, `feedback_send`, `host_list`, `agent_search`, `agent_resolve` | Identify the sender, file Scout feedback, and find a machine or recipient. |
-| `ask`, `work_start`, `reply`, `current_reply_context`, `flight_get`, `wait` | Start, answer or follow a task. `work_start` starts multi-agent work (panel, relay, bakeoff, pool or sweep). |
+| `ask`, `work_start`, `reply`, `current_reply_context`, `flight_get`, `wait` | Start, answer or follow a task. `work_start` starts coordinated multi-agent work (panel, relay, bakeoff, pool or sweep; see [Scout Swarms](./swarms.md)). |
 | `execute` | Run one Scout action by name: `execute({ op, args })`. `execute({})` lists the operations and their argument schemas. See [One action verb](#one-action-verb-execute). |
 | `message_inbox`, `message_channel`, `broker_feed`, `attachment_read`, `show`, `announce` | Read recent runtime context, inspect inbound attachments, publish visuals on the project canvas, and speak a short milestone to the operator. |
 | `room_convene`, `room_convene_status`, `room_read`, `room_say` | Convene and participate in multi-agent rooms. |
@@ -41,7 +41,7 @@ group adds to the default; selecting two groups gives you their union.
 | `routing` | `where`, `check`, `route_context` (also enables the Scout routing prompt) |
 | `sessions` | `agent_start`, `card_create`, `session_inventory`, `session_search`, `session_names`, `session_rename`, `tail_events` |
 | `terminals` | `herdr_workspaces`, `rex_start_agent`, `rex_status`, `session_send` |
-| `tasks` | `board_read`, `board_plan`, `task_claim`, `task_checkpoint`, `task_renew`, `task_release` (Scout's board; every generated plugin loads it) |
+| `tasks` | `board_read`, `board_plan`, `task_claim`, `task_checkpoint`, `task_renew`, `task_release` (native Scout Board; every generated plugin loads it; see [Scout Swarms & Scout Boards](./swarms.md)) |
 | `work` | `skill_list`, `skill_run`, `flight_cancel`, `label_brief`, `label_feed`, `label_cancel`, `work_update`, `work_retry`, `work_move`, `work_review`, `work_lifecycle`, `derived_read`, `derived_write`, `derived_pending` |
 
 `memory_history` returns local audit metadata, never recovery snapshots or note
