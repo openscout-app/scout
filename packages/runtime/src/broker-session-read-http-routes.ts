@@ -241,6 +241,17 @@ export async function handleTailRoute(ctx: BrokerRouteContext): Promise<boolean>
     return true;
   }
 
+  if (method === "POST" && url.pathname === "/v1/tail/files") {
+    if (!ctx.services.fileStream) json(response, 503, { error: "file_stream_unavailable" });
+    else await ctx.services.fileStream(request, response, false);
+    return true;
+  }
+  if (method === "POST" && url.pathname === "/v1/mesh/tail/files") {
+    if (!ctx.services.fileStream) json(response, 503, { error: "file_stream_unavailable" });
+    else await ctx.services.fileStream(request, response, true);
+    return true;
+  }
+
   if (method === "GET" && url.pathname === "/v1/tail/recent") {
     try { parseTailRecentFilters(url); } catch { json(response, 400, { error: "invalid_tail_filters" }); return true; }
     const requestedNodeId = url.searchParams.get("nodeId")?.trim();

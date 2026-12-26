@@ -191,6 +191,8 @@ const MESH_ROUTE_MATRIX: Record<string, MeshRouteTier> = {
   "GET /v1/mesh/skills": "control",
   // Cross-host bounded live flight/session tail read (redacted, requires sessionId or query).
   "GET /v1/mesh/tail/recent": "control",
+  "POST /v1/tail/files": "local",
+  "POST /v1/mesh/tail/files": "control",
   // Cross-machine approvals: control tier AND a per-peer share opt-in on this
   // machine (mesh-approvals.ts) — the tier alone never exposes them.
   "GET /v1/mesh/approvals/config": "local",

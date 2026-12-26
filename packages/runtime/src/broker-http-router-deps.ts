@@ -461,6 +461,7 @@ export type BrokerHttpRouterDeps = {
   /** Proxy `GET /v1/tail/recent?nodeId=<remoteNodeId>` to a trusted remote peer's `/v1/mesh/tail/recent`. */
   harnessLogin?: ReturnType<typeof import("./broker-harness-login.js").createHarnessLoginManager>;
   proxyHarnessLogin?: (nodeId: string, path: string, body?: Record<string, unknown>) => Promise<{ status: number; body: unknown }>;
+  fileStream?: ReturnType<typeof import("./broker-file-stream.js").createFileStreamHandler>;
   proxyRemoteTailRecent?: (remoteNodeId: string, url: URL) => Promise<{ status: number; body: unknown }>;
   nudgeHarnessTopologyScan: () => unknown | Promise<unknown>;
   deliveryHttpService: BrokerDeliveryHttpService;

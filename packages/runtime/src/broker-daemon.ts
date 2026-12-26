@@ -337,6 +337,8 @@ import {
 } from "./mesh-approvals.js";
 import { normalizeCodexAppServerLaunchArgs } from "./codex-app-server.js";
 import { describeDependencyLinkReport, describeRuntimeFault, inspectDependencyLinks, lastDependencyLinkReport, recordDependencyLinkReport, runtimeCheckoutRoot } from "./dependency-links.js";
+import { createFileStreamHandler } from "./broker-file-stream.js";
+import { isLocalSharedConversation } from "./spine/peer-changes.js";
 import { tailMemoryStats } from "./tail/service.js";
 import { macHostLaunchAdmission, readMacHostPressure } from "./host-launch-admission.js";
 import { withDrainReadiness } from "./broker-operator-http-routes.js";
@@ -7977,6 +7979,17 @@ const telemetrySessionsService = new TelemetrySessionsService({
   },
 });
 
+function trustedMeshOrigin(id: string) {
+  const node = runtime.node(id);
+  return node?.meshId === meshId && httpMeshUrlsForNode(node).find(base => {
+    let origin: URL;
+    try { origin = new URL(base); } catch { return false; }
+    return origin.protocol === "https:" && origin.pathname === "/" && !origin.search && !origin.hash
+      && !origin.username && !origin.password && origin.href === origin.origin + "/"
+      && brokerUrlTrustedOnlyFor(id, base);
+  });
+}
+
 const memoryRadar = new MemoryRadarService({
   hostId: nodeId,
   fleet: () => {
@@ -7985,14 +7998,7 @@ const memoryRadar = new MemoryRadarService({
     const peers = [...activeTrustedPeerNodeIds()].map(id => ({
       nodeId: id,
       get: async (path: string, signal: AbortSignal) => {
-        const node = runtime.node(id);
-        const url = node?.meshId === meshId && httpMeshUrlsForNode(node).find(base => {
-          let origin: URL;
-          try { origin = new URL(base); } catch { return false; }
-          return origin.protocol === "https:" && origin.pathname === "/" && !origin.search && !origin.hash
-            && !origin.username && !origin.password && origin.href === origin.origin + "/"
-            && brokerUrlTrustedOnlyFor(id, base);
-        });
+        const url = trustedMeshOrigin(id);
         if (!url) throw new Error("No authenticated memory radar route");
         return daemonMeshPeerFetch(url, path, { method: "GET", signal });
       },
@@ -8133,6 +8139,25 @@ const routeRequest = createBrokerHttpRouter({
         ts: Date.now(), actorId: operatorActorId, nodeId, payload: { action, phase } };
       controlStreams.streamRecordedEvent(event);
       publishControlEvent(event);
+    },
+  }),
+  fileStream: createFileStreamHandler({
+    nodeId,
+    control: keyId => trustedPeerStore?.trustedPeer(keyId)?.tier === "control",
+    forward: async (id, body, signal) => {
+      const url = trustedMeshOrigin(id);
+      if (!url) return new Response(null, { status: 403 });
+      return daemonMeshPeerFetch(url, "/v1/mesh/tail/files", {
+        method: "POST", signal, redirect: "error", headers: { "content-type": "application/json" }, body,
+      });
+    },
+    messages: async (conversationId, remote) => {
+      const visible = () => !remote || isLocalSharedConversation(
+        spineBridge.kernel.reader.get("conversation", conversationId).record, nodeId);
+      if (!visible()) return;
+      const rows = await brokerService.readMessages?.({ conversationId, limit: 6, since: Date.now() - 172800000 });
+      if (!visible()) return;
+      return rows?.filter(row => !remote || row.originNodeId === nodeId);
     },
   }),
   meshPeerLinks: {
