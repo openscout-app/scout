@@ -66,11 +66,6 @@ import {
   readTmuxSessionExists,
   tmuxSessionsProbe,
 } from "./system-probes/index.js";
-import { invokeGrokAcpAgent } from "./grok-acp-invocation.js";
-import { invokeKimiAcpAgent } from "./kimi-acp-invocation.js";
-import { invokeCursorAcpAgent } from "./cursor-acp-invocation.js";
-import { invokeOpencodeAcpAgent } from "./opencode-acp-invocation.js";
-import { invokeDevinAcpAgent } from "./devin-acp-invocation.js";
 import { idleAcpWorker, invokeAntigravityAcpAgent, shutdownAcpAgentSession } from "./acp-agent-invocation.js";
 import { findHarnessEntry } from "./harness-catalog.js";
 import {
@@ -630,6 +625,19 @@ async function writeLocalAgentRegistry(registry: Record<string, LocalAgentRecord
 
   await writeRelayAgentOverrides(nextOverrides);
 }
+
+// Load each provider wrapper only when dispatch selects it. Keep the shared ACP
+// worker lifecycle eager so idle and shutdown still use the same pool.
+const invokeGrokAcpAgent: typeof import("./grok-acp-invocation.js").invokeGrokAcpAgent = async (options) =>
+  (await import("./grok-acp-invocation.js")).invokeGrokAcpAgent(options);
+const invokeKimiAcpAgent: typeof import("./kimi-acp-invocation.js").invokeKimiAcpAgent = async (options) =>
+  (await import("./kimi-acp-invocation.js")).invokeKimiAcpAgent(options);
+const invokeCursorAcpAgent: typeof import("./cursor-acp-invocation.js").invokeCursorAcpAgent = async (options) =>
+  (await import("./cursor-acp-invocation.js")).invokeCursorAcpAgent(options);
+const invokeOpencodeAcpAgent: typeof import("./opencode-acp-invocation.js").invokeOpencodeAcpAgent = async (options) =>
+  (await import("./opencode-acp-invocation.js")).invokeOpencodeAcpAgent(options);
+const invokeDevinAcpAgent: typeof import("./devin-acp-invocation.js").invokeDevinAcpAgent = async (options) =>
+  (await import("./devin-acp-invocation.js")).invokeDevinAcpAgent(options);
 
 const acpAdapterByTransport = {
   grok_acp: "grok-acp",
