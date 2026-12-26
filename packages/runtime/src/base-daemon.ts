@@ -249,6 +249,18 @@ function runtimeEntrypoint(config: BrokerServiceConfig): string {
   return join(config.runtimePackageDir, "bin", "openscout-runtime.mjs");
 }
 
+// Only substitute a packaged entry. Keep the runtime wrapper (including
+// source checkout selection) unchanged unless the opt-in artifact is usable.
+function sharedRuntimeEntry(entry: string, flag = process.env.OPENSCOUT_USE_AOT, version = process.versions.bun): string {
+  if (flag !== "1" || !version || !entry.endsWith(".mjs") || !Bun.semver.satisfies(version, ">=1.5.0")) return entry;
+  const artifact = entry.slice(0, -4) + ".aot";
+  try {
+    return statSync(artifact).isFile() ? artifact : entry;
+  } catch {
+    return entry;
+  }
+}
+
 async function spawnBroker(): Promise<void> {
   if (shuttingDown || brokerProcess || brokerStartInFlight) {
     return;
@@ -277,11 +289,10 @@ function spawnBrokerWithHosts(hosts: string[], executable: string): void {
   const webTrustedHostsEnv = resolveWebTrustedHostsEnv(hosts);
   const stdout = logFile("broker.stdout.log");
   const stderr = logFile("broker.stderr.log");
-  brokerProcess = spawn(executable, [
-    "run",
-    runtimeEntrypoint(config),
-    "broker",
-  ], {
+  const entry = join(config.runtimePackageDir, "dist/runtime/broker-daemon.mjs");
+  const selected = sharedRuntimeEntry(entry);
+  const args = selected === entry ? ["run", runtimeEntrypoint(config), "broker"] : [selected];
+  brokerProcess = spawn(executable, args, {
     argv0: BROKER_PROCESS_NAME,
     cwd: config.runtimePackageDir,
     env: {
@@ -777,7 +788,7 @@ function resolvePairingControllerCommand(): PairingControllerCommand | null {
     return { command: entrypoint, args: [], cwd: setupCwd };
   }
   const bun = resolveBunExecutable();
-  return bun ? { command: bun.path, args: [entrypoint], cwd: setupCwd } : null;
+  return bun ? { command: bun.path, args: [sharedRuntimeEntry(entrypoint)], cwd: setupCwd } : null;
 }
 
 async function waitForPairingProcessExit(pid: number): Promise<boolean> {
