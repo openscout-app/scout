@@ -14,7 +14,6 @@ import {
 import {
   SCOUT_BROKER_OPERATOR_ID,
   brokerMetadataString,
-  isSupersededBrokerAgent,
   normalizeUnixTimestamp,
   whoEndpointActivity,
   whoEntryState,
@@ -99,14 +98,19 @@ export function agentTaskLinks(
  * collection. The runtime serves it at `/v1/agent-directory`, and a client
  * that already holds the records calls it directly, so both read alike.
  */
-export function summarizeAgentDirectory(source: AgentDirectorySource, nodeId: string): AgentDirectorySummary {
+export function summarizeAgentDirectory(
+  source: AgentDirectorySource,
+  nodeId: string,
+  directory: Readonly<Record<string, Pick<AgentDefinition, "definitionId" | "metadata" | "homeNodeId" | "authorityNodeId">>> = source.agents,
+  endpoints: Iterable<AgentEndpoint> = Object.values(source.endpoints),
+): AgentDirectorySummary {
   const hidden = new Set<string>();
-  for (const [agentId, agent] of Object.entries(source.agents)) {
+  for (const [agentId, agent] of Object.entries(directory)) {
     const definitionId = agent.definitionId ?? brokerMetadataString(agent.metadata, "definitionId") ?? agentId;
     if (
       agentId === SCOUT_BROKER_OPERATOR_ID
       || BUILT_IN_AGENT_DEFINITION_IDS.has(definitionId)
-      || isSupersededBrokerAgent(source, agentId)
+      || agent.metadata?.retiredFromFleet === true || agent.metadata?.staleLocalRegistration === true
     ) hidden.add(agentId);
   }
   const listed = (agentId: string | undefined): agentId is string => Boolean(agentId)
@@ -115,7 +119,7 @@ export function summarizeAgentDirectory(source: AgentDirectorySource, nodeId: st
     && (Object.hasOwn(source.agents, agentId!) || !BUILT_IN_AGENT_DEFINITION_IDS.has(agentId!));
 
   const endpointsByAgent = new Map<string, EndpointSummary>();
-  for (const endpoint of Object.values(source.endpoints)) {
+  for (const endpoint of endpoints) {
     if (!listed(endpoint.agentId)) continue;
     const state = whoEntryState([endpoint], "broker") as AgentState;
     const activity = whoEndpointActivity(endpoint);
@@ -154,7 +158,7 @@ export function summarizeAgentDirectory(source: AgentDirectorySource, nodeId: st
     ...messagesByAgent.keys(),
   ])) {
     if (!listed(agentId)) continue;
-    const agent = source.agents[agentId];
+    const agent = directory[agentId];
     const endpoint = endpointsByAgent.get(agentId);
     const sent = messagesByAgent.get(agentId);
     agents.push({

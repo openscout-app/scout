@@ -1,3 +1,4 @@
+import { agentDirectory, registryValues } from "./registry.js";
 import { receiveTransportLiveness } from "./local-endpoint-liveness.js";
 import { isExternalSessionEndpoint } from "./external-session-transport.js";
 import type {
@@ -189,11 +190,11 @@ export function latestEndpointForAgent(
   return [...candidates].sort((left, right) => endpointLifecycleAt(right) - endpointLifecycleAt(left))[0] ?? null;
 }
 
-export function isRetiredLocalAgent(agent: AgentDefinition | undefined): boolean {
+export function isRetiredLocalAgent(agent: Pick<AgentDefinition, "metadata"> | undefined): boolean {
   return agent?.metadata?.retiredFromFleet === true;
 }
 
-export function isInactiveLocalAgent(agent: AgentDefinition | undefined): boolean {
+export function isInactiveLocalAgent(agent: Pick<AgentDefinition, "metadata"> | undefined): boolean {
   return isRetiredLocalAgent(agent) || agent?.metadata?.staleLocalRegistration === true;
 }
 
@@ -222,7 +223,7 @@ export function isStaleLocalEndpoint(
     return true;
   }
 
-  const agent = snapshot.agents[endpoint.agentId];
+  const agent = agentDirectory(snapshot.agents)[endpoint.agentId];
   if (!agent) {
     // SCO-070 cardless/session endpoint: no agent card backs `agentId`, so the
     // staleLocalRegistration marker (checked above) is the authoritative
@@ -263,7 +264,10 @@ export function homeEndpointForAgent(
   agentId: string,
 ): AgentEndpoint | null {
   const index = routingEndpointIndex(snapshot);
-  if (index) return index.homeByAgentId.get(agentId) ?? null;
+  if (index) {
+    const id = index.homeByAgentId.get(agentId);
+    return id ? snapshot.endpoints[id] ?? null : null;
+  }
   const candidates = endpointsForAgent(snapshot, agentId)
     .filter((endpoint) => !isStaleLocalEndpoint(snapshot, endpoint));
   return [...candidates].sort(compareHomeEndpointPreference)[0] ?? null;
@@ -290,9 +294,9 @@ export function admissionEndpointForAgent(
 }
 
 type RoutingEndpointIndex = {
-  byAgentId: Map<string, AgentEndpoint[]>;
-  bySessionAlias: Map<string, AgentEndpoint[]>;
-  homeByAgentId: Map<string, AgentEndpoint>;
+  byAgentId: Map<string, string[]>;
+  bySessionAlias: Map<string, string[]>;
+  homeByAgentId: Map<string, string>;
 };
 const routingEndpointIndexes = new WeakMap<object, RoutingEndpointIndex>();
 
@@ -304,20 +308,22 @@ function routingEndpointIndex(snapshot: RuntimeRegistrySnapshot): RoutingEndpoin
   const index: RoutingEndpointIndex = {
     byAgentId: new Map(), bySessionAlias: new Map(), homeByAgentId: new Map(),
   };
-  for (const endpoint of Object.values(snapshot.endpoints)) {
+  const homes = new Map<string, AgentEndpoint>();
+  for (const endpoint of registryValues(snapshot.endpoints)) {
     const siblings = index.byAgentId.get(endpoint.agentId) ?? [];
-    siblings.push(endpoint);
+    siblings.push(endpoint.id);
     index.byAgentId.set(endpoint.agentId, siblings);
     for (const alias of endpointSessionAliasValues(endpoint)) {
       const matches = index.bySessionAlias.get(alias) ?? [];
-      matches.push(endpoint);
+      matches.push(endpoint.id);
       index.bySessionAlias.set(alias, matches);
     }
     if (!isStaleLocalEndpoint(snapshot, endpoint)) {
-      const previous = index.homeByAgentId.get(endpoint.agentId);
+      const previous = homes.get(endpoint.agentId);
       // Preserve insertion order when preference scores tie, like stable sort.
       if (!previous || compareHomeEndpointPreference(endpoint, previous) < 0) {
-        index.homeByAgentId.set(endpoint.agentId, endpoint);
+        homes.set(endpoint.agentId, endpoint);
+        index.homeByAgentId.set(endpoint.agentId, endpoint.id);
       }
     }
   }
@@ -326,13 +332,15 @@ function routingEndpointIndex(snapshot: RuntimeRegistrySnapshot): RoutingEndpoin
 }
 
 export function endpointsForAgent(snapshot: RuntimeRegistrySnapshot, agentId: string): readonly AgentEndpoint[] {
-  return routingEndpointIndex(snapshot)?.byAgentId.get(agentId)
-    ?? (routingRegistryVersion(snapshot) ? [] : Object.values(snapshot.endpoints).filter((endpoint) => endpoint.agentId === agentId));
+  const index = routingEndpointIndex(snapshot);
+  return index ? [...registryValues(snapshot.endpoints, index.byAgentId.get(agentId) ?? [])]
+    : Object.values(snapshot.endpoints).filter(endpoint => endpoint.agentId === agentId);
 }
 
 export function endpointsForSession(snapshot: RuntimeRegistrySnapshot, sessionId: string): readonly AgentEndpoint[] {
-  return routingEndpointIndex(snapshot)?.bySessionAlias.get(sessionId.trim())
-    ?? (routingRegistryVersion(snapshot) ? [] : Object.values(snapshot.endpoints).filter((endpoint) => endpointMatchesTargetSession(endpoint, sessionId)));
+  const index = routingEndpointIndex(snapshot);
+  return index ? [...registryValues(snapshot.endpoints, index.bySessionAlias.get(sessionId.trim()) ?? [])]
+    : Object.values(snapshot.endpoints).filter(endpoint => endpointMatchesTargetSession(endpoint, sessionId));
 }
 
 export function endpointSessionAliasValues(endpoint: AgentEndpoint): string[] {

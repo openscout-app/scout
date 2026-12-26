@@ -1,6 +1,10 @@
+import { registryCountsSql, retiredActorPage, type RegistryCounts } from "./spine/schema.js";
+import { pinRegistry } from "./broker-cold-registry.js";
+import { ColdRegistry, matchingConversations, conversationDirectory } from "./registry.js";
 import { HISTORY_PAGE, SESSION_PAGE, REQUESTER_PAGE } from "./spine/session-index.js";
 import { normalizeSpineInvocation, normalizeSpineFlight, normalizeSpineDelivery } from "./spine/shadow.js";
 import {
+  flightCompletion,
   conversationNaturalKey,
   conversationsWithNaturalKey,
   type AgentEndpoint,
@@ -54,7 +58,7 @@ const ACTIVE_FLIGHT_STATES = ["queued", "waking", "running", "waiting"] as const
 const ACTIVE_WORK_ITEM_STATES = ["open", "working", "waiting", "review"] as const;
 const ACTIVE_QUESTION_STATES = ["open", "answered"] as const;
 const PENDING_DELIVERY_STATUSES = ["pending", "running", "accepted", "deferred", "leased", "peer_acked"] as const;
-const MAX_HYDRATED_CONVERSATIONS = 2_000;
+const MAX_HYDRATED_CONVERSATIONS = 128;
 const MAX_HYDRATED_RECENT_FLIGHTS = 200;
 const MAX_HYDRATED_RECENT_INVOCATIONS = 200;
 const COLLABORATION_HYDRATION_PAGE_SIZE = 500;
@@ -286,14 +290,53 @@ export class SpineBrokerStore {
     }
   }
 
-  /**
-   * Hydrate only the small live working set needed for fast in-process routing
-   * (nodes, actors/agents, endpoints, bindings, recent conversations + their read cursors,
-   * active/recent flights & invocations, and active/recent collaboration records) with
-   * ZERO historical messages in RAM.
-   */
+  private working?: ColdRegistry;
+
+  getRegistryCounts(): RegistryCounts {
+    return this.kernel.writer.db.query<RegistryCounts>(registryCountsSql).get()!;
+  }
+
+  getActor(id: string) { return this.readIdentity(id)?.actor; }
+  getAgent(id: string) { return this.readIdentity(id)?.agent; }
+  private readIdentity(id: string) {
+    const row = this.kernel.reader.get("actor", id).record;
+    return row ? spineRecordToActorAndAgent(row) : undefined;
+  }
+  getEndpoint(id: string) {
+    const row = this.kernel.reader.get("endpoint", id).record;
+    return row ? spineRecordToEndpoint(row) : undefined;
+  }
+
+  private readRows<T>(collection: "actor" | "endpoint" | "conversation", ids: string[],
+    decode: (row: SpineRecordObject) => T | undefined) {
+    const result = new Map<string, T>();
+    for (const [id, row] of this.kernel.reader.getManyInternal(collection, ids)) {
+      const value = decode(row);
+      if (value) result.set(id, value);
+    }
+    return result;
+  }
+
+  /** Stream complete routing keys, retaining only active payloads and recent history. */
   hydrateWorkingSnapshot(): RuntimeRegistrySnapshot {
+    const registry = new ColdRegistry({
+      actors: ids => this.readRows("actor", ids, row => spineRecordToActorAndAgent(row).actor),
+      agents: ids => this.readRows("actor", ids, row => spineRecordToActorAndAgent(row).agent),
+      endpoints: ids => this.readRows("endpoint", ids, spineRecordToEndpoint),
+      conversations: ids => this.readRows("conversation", ids, spineRecordToConversation),
+    });
     const snapshot = createRuntimeRegistrySnapshot();
+    registry.attach(snapshot);
+    this.kernel.reader.readInternal(db => {
+      const page = db.query<{ id: string }>(retiredActorPage);
+      let after = "";
+      while (true) {
+        const rows = page.all(after);
+        for (const row of rows) registry.retired.add(row.id);
+        if (rows.length < 512) break;
+        after = rows.at(-1)!.id;
+      }
+    });
 
     for (const row of this.collectionPages("node")) {
       const node = spineRecordToNode(row);
@@ -302,28 +345,23 @@ export class SpineBrokerStore {
 
     for (const row of this.collectionPages("actor")) {
       const { actor, agent } = spineRecordToActorAndAgent(row);
-      if (actor?.id) snapshot.actors[actor.id] = actor;
-      if (agent?.id) snapshot.agents[agent.id] = agent;
+      if (actor?.id) registry.actors.add(actor, false);
+      if (agent?.id) registry.agents.add(agent, false);
     }
 
     for (const row of this.collectionPages("endpoint")) {
       const endpoint = spineRecordToEndpoint(row);
-      if (endpoint.id) snapshot.endpoints[endpoint.id] = endpoint;
+      if (endpoint.id) registry.endpoints.add(endpoint, false);
     }
 
     for (const binding of this.options.aux?.listBindings() ?? []) {
       snapshot.bindings[binding.id] = binding;
     }
 
-    for (const row of this.collectionPages("conversation", {}, MAX_HYDRATED_CONVERSATIONS)) {
+    for (const row of this.collectionPages("conversation")) {
       const conv = spineRecordToConversation(row);
-      if (conv.id) snapshot.conversations[conv.id] = conv;
-    }
-    for (const memberRow of this.options.kernel.reader.listMembersInternal(Object.keys(snapshot.conversations))) {
-      const cursor = spineRecordToReadCursor(memberRow);
-      if (cursor) {
-        snapshot.readCursors[`${cursor.conversationId}\u0000${cursor.actorId}`] = cursor;
-      }
+      if (conv.id) registry.conversations.add(conv, registry.conversations.hot.size < MAX_HYDRATED_CONVERSATIONS
+        || Boolean(conv.metadata?.pinned));
     }
 
     const hydratedInvocationIds = new Set<string>();
@@ -430,6 +468,11 @@ export class SpineBrokerStore {
       }
     }
 
+    const live = new Set(Object.values(snapshot.flights).filter(f => ACTIVE_FLIGHT_STATES.some(s => s === f.state) || flightCompletion(f)?.awaitingFinal)
+      .map(f => f.invocationId));
+    pinRegistry(snapshot, Object.values(snapshot.invocations).filter(i => live.has(i.id)));
+    snapshot.readCursors = this.readCursorsFor(registry.conversations.hot.keys());
+    this.working = registry;
     return snapshot;
   }
 
@@ -535,6 +578,20 @@ export class SpineBrokerStore {
       this.aux?.assertAuxWorkWritable();
     }
     if (spineEntries.length > 0) {
+      if (this.working) {
+        const actors = new Set<string>(), endpoints = new Set<string>();
+        for (const entry of spineEntries) {
+          switch (entry.kind) {
+            case "actor.upsert": actors.add(entry.actor.id); break;
+            case "agent.upsert": actors.add(entry.agent.id); break;
+            case "actor.delete": actors.add(entry.actorId); break;
+            case "agent.delete": actors.add(entry.agentId); break;
+            case "agent.endpoint.upsert": endpoints.add(entry.endpoint.id); break;
+            case "agent.endpoint.delete": endpoints.add(entry.endpointId); break;
+          }
+        }
+        if (actors.size || endpoints.size) this.working.preserve(actors, endpoints);
+      }
       this.mirror.mirrorEntries(spineEntries);
     }
 
@@ -992,6 +1049,15 @@ export class SpineBrokerStore {
     return out;
   }
 
+  readCursorsFor(ids: Iterable<string>): Record<string, ConversationReadCursor> {
+    const cursors: Record<string, ConversationReadCursor> = {};
+    for (const row of this.kernel.reader.listMembersInternal(ids)) {
+      const cursor = spineRecordToReadCursor(row);
+      if (cursor) cursors[`${cursor.conversationId}\u0000${cursor.actorId}`] = cursor;
+    }
+    return cursors;
+  }
+
   getReadCursor(conversationId: string, actorId: string): ConversationReadCursor | undefined {
     const row = this.options.kernel.reader.get("member", memberCompositeId(conversationId, actorId)).record;
     return row ? (spineRecordToReadCursor(row) ?? undefined) : undefined;
@@ -1039,7 +1105,7 @@ export class SpineBrokerStore {
       const requested = loadConversation(input.conversationId);
       const naturalKey = requested ? conversationNaturalKey(requested) : null;
       if (naturalKey && conversationsById) {
-        const matched = conversationsWithNaturalKey(Object.values(conversationsById), naturalKey).map((c) => c.id);
+        const matched = conversationsWithNaturalKey(matchingConversations(conversationsById, naturalKey), naturalKey).map((c) => c.id);
         conversationIds = matched.length > 0 ? [...new Set(matched)] : [input.conversationId];
       } else {
         conversationIds = [input.conversationId];
@@ -1048,7 +1114,7 @@ export class SpineBrokerStore {
 
     const matchesParticipant = (message: MessageRecord): boolean => {
       if (!participantId) return true;
-      const conversation = loadConversation(message.conversationId);
+      const conversation = (conversationsById && conversationDirectory(conversationsById)[message.conversationId]) ?? loadConversation(message.conversationId);
       const participantConversation = Boolean(conversation?.participantIds.includes(participantId));
       const directConversation = conversation?.kind === "direct" || conversation?.kind === "group_direct";
       const authored = message.actorId === participantId;

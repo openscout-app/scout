@@ -1,3 +1,4 @@
+import { agentDirectory, actorDirectory, endpointDirectory, registryValues } from "./registry.js";
 import type { AgentEndpoint } from "@openscout/protocol";
 
 import { isTerminalFlightState } from "./broker-local-invocation-helpers.js";
@@ -133,6 +134,8 @@ export function registryRetentionPlan(
     ) => ReadonlySet<string>;
   },
 ): RegistryRetentionPlan {
+  const actors = actorDirectory(snapshot.actors);
+  const agents = agentDirectory(snapshot.agents);
   const now = input.now ?? Date.now();
   const retentionMs = Math.max(60 * 60_000, input.retentionMs ?? DEFAULT_REGISTRY_RETENTION_MS);
   const cutoff = input.cutoff ?? now - retentionMs;
@@ -143,10 +146,10 @@ export function registryRetentionPlan(
   const endpointCutoff = (endpoint: AgentEndpoint): number => registrationCutoff({
     cutoff, staleCutoff: input.staleCutoff, nodeId: input.nodeId,
     recordNodeIds: [endpoint.nodeId],
-    stale: staleRegistration(endpoint) || staleRegistration(snapshot.agents[endpoint.agentId]),
+    stale: staleRegistration(endpoint) || staleRegistration(agents[endpoint.agentId]),
   });
   const actorCreatedAt = (actorId: string): number =>
-    snapshot.actors[actorId]?.createdAt ?? input.actorCreatedAtById?.get(actorId) ?? 0;
+    actors[actorId]?.createdAt ?? input.actorCreatedAtById?.get(actorId) ?? 0;
 
   // Node set: our own nodeId plus every nodeId that is NOT a live remote peer.
   // A live peer re-advertises its own records, so its registrations are never
@@ -166,7 +169,8 @@ export function registryRetentionPlan(
   const endpointCandidateIds = new Set<string>();
   const endpointLastActivity = new Map<string, number>();
   const endpointIdsByAgentId = new Map<string, string[]>();
-  for (const endpoint of Object.values(snapshot.endpoints)) {
+  const routing = endpointDirectory(snapshot.endpoints);
+  for (const endpoint of registryValues(snapshot.endpoints)) {
     const list = endpointIdsByAgentId.get(endpoint.agentId) ?? [];
     list.push(endpoint.id);
     endpointIdsByAgentId.set(endpoint.agentId, list);
@@ -205,10 +209,9 @@ export function registryRetentionPlan(
   // the desired outcome.
   const agentIds: string[] = [];
   const agentCandidateIds = new Set<string>();
-  for (const agent of Object.values(snapshot.agents)) {
+  for (const agent of registryValues(snapshot.agents)) {
     const endpoints = (endpointIdsByAgentId.get(agent.id) ?? [])
-      .map((id) => snapshot.endpoints[id])
-      .filter((endpoint): endpoint is AgentEndpoint => endpoint !== undefined);
+      .map(id => routing[id]!);
 
     // Any endpoint still in a live state keeps the agent, whatever node it is
     // on; then every remaining endpoint must itself be a delete candidate.
@@ -227,7 +230,7 @@ export function registryRetentionPlan(
     for (const endpoint of endpoints) {
       lastActivity = Math.max(
         lastActivity,
-        endpointLastActivity.get(endpoint.id) ?? lastRegistryActivity(endpoint),
+        endpointLastActivity.get(endpoint.id) ?? 0,
       );
     }
     if (lastActivity <= 0 || lastActivity > agentCutoff(agent)) continue;
@@ -286,19 +289,19 @@ export function registryRetentionPlan(
     if (record.nextMoveOwnerId) referencedActorIds.add(record.nextMoveOwnerId);
   }
   // ownerId is a plain column (no FK) but is still a live reference.
-  for (const agent of Object.values(snapshot.agents)) {
+  for (const agent of Object.values(agents)) {
     if (!agentCandidateIds.has(agent.id) && agent.ownerId) {
       referencedActorIds.add(agent.ownerId);
     }
   }
 
   const actorIds: string[] = [];
-  for (const actor of Object.values(snapshot.actors)) {
+  for (const actor of Object.values(actors)) {
     if (actor.kind !== "agent" && actor.kind !== "session") continue;
     // The actor leaves with its agent row — or was never backed by one
     // (cardless sessions register actor+endpoint, no agent). A surviving
     // agents row means the identity still exists.
-    const agent = snapshot.agents[actor.id];
+    const agent = agents[actor.id];
     if (agent && !agentCandidateIds.has(agent.id)) continue;
     // Cardless actors carry endpoints without an agents row, so the agent
     // check above never sees their plumbing. Every canonical endpoint
@@ -306,8 +309,7 @@ export function registryRetentionPlan(
     // the delete leaves a live (or merely non-candidate) endpoint dangling
     // over a missing actor identity.
     const endpoints = (endpointIdsByAgentId.get(actor.id) ?? [])
-      .map((id) => snapshot.endpoints[id])
-      .filter((endpoint): endpoint is AgentEndpoint => endpoint !== undefined);
+      .map(id => routing[id]!);
     if (endpoints.some((endpoint) => !endpointCandidateIds.has(endpoint.id))) continue;
     if (referencedActorIds.has(actor.id)) continue;
     if (!agent) {
@@ -440,11 +442,8 @@ export function createRegistryRetentionEvaluator(input: {
   ): RegistryRetentionVerdict => {
     const agent = snapshot.agents[agentId];
     if (!agent) return { ok: false, reason: "agent-missing" };
-    const endpoints: AgentEndpoint[] = [];
-    for (const id in snapshot.endpoints) {
-      const endpoint = snapshot.endpoints[id];
-      if (endpoint && endpoint.agentId === agentId) endpoints.push(endpoint);
-    }
+    const ids = Object.values(endpointDirectory(snapshot.endpoints)).filter(e => e.agentId === agentId).map(e => e.id);
+    const endpoints = [...registryValues(snapshot.endpoints, ids)];
     if (endpoints.some((endpoint) => LIVE_ENDPOINT_STATES.has(endpoint.state))) {
       return { ok: false, reason: "live-endpoint" };
     }
@@ -520,8 +519,9 @@ export function createRegistryRetentionEvaluator(input: {
     // candidate — cardless actors carry endpoints with no agents row, so
     // nothing else catches them. Deleting would leave a live endpoint
     // dangling over a missing actor identity.
-    for (const id in snapshot.endpoints) {
-      const endpoint = snapshot.endpoints[id];
+    const routing = endpointDirectory(snapshot.endpoints);
+    for (const id in routing) {
+      const endpoint = routing[id];
       if (endpoint && endpoint.agentId === actorId) {
         return { ok: false, reason: `endpoint-survives:${endpoint.id}` };
       }
@@ -553,8 +553,9 @@ export function createRegistryRetentionEvaluator(input: {
         return { ok: false, reason: "collaboration-reference" };
       }
     }
-    for (const id in snapshot.agents) {
-      const agent = snapshot.agents[id];
+    const agents = agentDirectory(snapshot.agents);
+    for (const id in agents) {
+      const agent = agents[id];
       if (agent && agent.ownerId === actorId) return { ok: false, reason: "agent-owner" };
     }
 

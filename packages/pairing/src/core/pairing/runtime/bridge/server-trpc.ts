@@ -6,9 +6,11 @@ import { createPendingPairRequestStore, pairRequestStatePath, type PendingPairRe
 import { isSameMacScoutRequest } from "../../../../pairing-request-trust.ts";
 import type { PairingOpportunityControlAction, PairingRequestBinding } from "@openscout/runtime/daemon";
 import { liveActivityTargetCounts } from "@openscout/runtime/mobile-push";
-import { brokerContextCacheEntries } from "../../../broker/service.ts";
+import { pairingIdleGraceMs } from "@openscout/runtime/pairing-supervisor";
+import { clearCompletedPairingSnapshots } from "../../../../pairing.ts";
+import { brokerContextCacheEntries, clearDisposableCaches } from "../../../broker/service.ts";
 import { mobileReadWorker } from "../../../../db/mobile-read.ts";
-import { bridgeDiagnostics, relayDiagnostics } from "./diagnostics.ts";
+import { bridgeDiagnostics, relayDiagnostics, createIdleDrain, noteBridgeActivity } from "./diagnostics.ts";
 import { watchSharedScoutMessages } from "./broker-message-fanout.ts";
 // Bridge server — Hono + tRPC edition.
 //
@@ -298,6 +300,7 @@ export function startBridgeServerTRPC(options: {
   identity?: KeyPair;
   /** Trusted bootstrap hook; intercepted before the remotely callable router. */
   pairingControl?: (action: PairingOpportunityControlAction, windowId?: string, binding?: PairingRequestBinding) => unknown;
+  activeTransfers?: () => number;
   connectionLimits?: Partial<Record<keyof typeof BRIDGE_CONNECTION_LIMITS, number>>;
 }) {
   const { bridge, port, secure = false, identity } = options;
@@ -344,21 +347,41 @@ export function startBridgeServerTRPC(options: {
   let connectionCount = 0;
   const app = new Hono();
 
-  function diagnostics() {
+  let directRequests = 0;
+  let ingressRequests = 0;
+  const idle = createIdleDrain(pairingIdleGraceMs(), () => {
+    // The fanout aborts synchronously on last unsubscribe. Never detach
+    // listeners from a concurrent consumer or interrupt an in-flight read.
+    clearDisposableCaches();
+    clearCompletedPairingSnapshots();
+    mobileReadWorker.closeIfIdle();
+  });
+  function consumers() {
     const counters = relayDiagnostics(bridge);
     let directAdmittedPeers = 0;
     for (const state of socketState.values()) {
       if (state.ready) directAdmittedPeers++;
       else counters.pendingHandshakes++;
-      counters.activeRPCs += state.abortControllers.size;
     }
+    counters.activeRPCs += directRequests + ingressRequests;
+    return {
+      directOpenSockets: socketState.size, directAdmittedPeers, ...counters,
+      activeSessions: bridge.listSessions().filter(session => session.status !== "closed").length,
+      activeTransfers: options.activeTransfers?.() ?? 0,
+      brokerWatchListeners: watchSharedScoutMessages.listenerCount(), ...mobileReadWorker.stats(),
+    };
+  }
+  function sampleIdle() {
+    const c = consumers();
+    return idle.sample(Boolean(c.directAdmittedPeers || c.relayAdmittedPeers || c.pendingHandshakes
+      || c.pendingAdmissions || c.activeRPCs || c.activeSessions || c.activeTransfers
+      || c.brokerWatchListeners || c.mobileReaderPending));
+  }
+  function diagnostics() {
     return {
       ok: true, mode: secure ? "secure" : "plaintext", uptime: process.uptime(),
       connections: connectionCount, connectionLimit: limits.maxConnections,
-      directOpenSockets: socketState.size, directAdmittedPeers, ...counters,
-      activeSessions: bridge.listSessions().length,
-      brokerWatchListeners: watchSharedScoutMessages.listenerCount(),
-      ...liveActivityTargetCounts(), ...mobileReadWorker.stats(),
+      ...consumers(), ...idle.stats, ...liveActivityTargetCounts(),
       brokerContextCacheEntries: brokerContextCacheEntries(),
     };
   }
@@ -398,7 +421,13 @@ export function startBridgeServerTRPC(options: {
     };
   }
 
-  async function handleTRPCMessage(
+  async function handleTRPCMessage(ws: ServerWebSocket<unknown>, state: SocketState, text: string) {
+    directRequests++;
+    try { await dispatchMessage(ws, state, text); }
+    finally { directRequests--; }
+  }
+
+  async function dispatchMessage(
     ws: ServerWebSocket<unknown>,
     state: SocketState,
     text: string,
@@ -543,7 +572,8 @@ export function startBridgeServerTRPC(options: {
             });
           });
 
-          // Run the subscription loop in the background.
+          // Track subscription teardown even if its socket has already left.
+          directRequests++;
           (async () => {
             try {
               while (true) {
@@ -621,6 +651,7 @@ export function startBridgeServerTRPC(options: {
               });
               abortController.abort();
             } finally {
+              directRequests--;
               state.abortControllers.delete(id);
             }
           })();
@@ -802,7 +833,8 @@ export function startBridgeServerTRPC(options: {
       if (options.pairingControl && (pathname === "/pair" || pathname.startsWith("/api/"))) {
         const address = server.requestIP(req)?.address;
         if (address) requestPeers.set(req, address);
-        return hostPairingIngress().fetch(req);
+        ingressRequests++;
+        return Promise.resolve().then(() => hostPairingIngress().fetch(req)).finally(() => { ingressRequests--; });
       }
       return app.fetch(req);
     },
@@ -811,6 +843,7 @@ export function startBridgeServerTRPC(options: {
       backpressureLimit: limits.backpressureBytes,
       closeOnBackpressureLimit: true,
       open(ws) {
+        idle.activity();
         log.debug("srv", "client connected");
 
         const state: SocketState = {
@@ -972,6 +1005,9 @@ export function startBridgeServerTRPC(options: {
     },
   });
 
+  const timer = setInterval(sampleIdle, Math.min(2_000, pairingIdleGraceMs()));
+  timer.unref();
+  noteBridgeActivity.set(bridge, idle.activity);
   bridgeDiagnostics.set(bridge, diagnostics);
   const mode = secure ? "secure (Noise)" : "plaintext";
   const routerStatus = bridgeRouter ? "tRPC router loaded" : "legacy RPC fallback";
@@ -980,7 +1016,10 @@ export function startBridgeServerTRPC(options: {
 
   return {
     diagnostics,
+    sampleIdle,
     stop() {
+      clearInterval(timer);
+      if (noteBridgeActivity.get(bridge) === idle.activity) noteBridgeActivity.delete(bridge);
       if (bridgeDiagnostics.get(bridge) === diagnostics) bridgeDiagnostics.delete(bridge);
       liveActivity.stop();
       pairRequests?.dispose();

@@ -1,3 +1,7 @@
+import {
+  hasPairingLease, pairingDemand, pairingIdleGraceMs, pairingPolicy,
+  publishPairingExecution, resolveScoutPairingSupervisorPaths, type PairingExecution,
+} from "@openscout/runtime/pairing-supervisor";
 import { createAccountAdmission, type AdmitAccountDevice } from "./runtime/account-admission.ts";
 import { isLoopbackScoutAddress } from "../../pairing-request-trust.ts";
 import { bonjourNameRecord, pairingComputerName, startScoutPairLanBeacon, type ScoutPairLanBeacon } from "../../pairing-lan-beacon.ts";
@@ -91,11 +95,20 @@ export async function runPairingRuntimeController(): Promise<void> {
     lanBeacon: null,
   };
 
+  const paths = resolveScoutPairingSupervisorPaths();
+  let execution: PairingExecution | undefined;
+  function report(next: PairingExecution) {
+    if (next === execution) return;
+    publishPairingExecution(next, paths);
+    execution = next;
+  }
+  let monitor: ReturnType<typeof setInterval> | undefined;
   const shutdown = async () => {
     if (state.shuttingDown) {
       return;
     }
     state.shuttingDown = true;
+    clearInterval(monitor);
     state.intentionalStop = true;
     clearRuntimeControllerTimers(state);
     clearParentWatchTimer(state);
@@ -118,7 +131,46 @@ export async function runPairingRuntimeController(): Promise<void> {
 
   startParentProcessWatch(state, () => void shutdown());
 
+  report("starting");
   await startControlledPairingRuntime(state);
+  if (state.runtime) report("listening");
+  if (!readParentProcessId() || state.shuttingDown) return;
+
+  const { hasLiveActivityPushTokens } = await import("@openscout/runtime/mobile-push");
+  let quietSince = 0;
+  let generation = -1;
+  const grace = pairingIdleGraceMs();
+  async function reconcile() {
+    const sample = state.runtime?.sampleIdle();
+    const busy = sample?.busy || sample?.window;
+    if (state.runtime) report(busy ? "active" : "listening");
+    if (busy || await pairingDemand(paths, hasLiveActivityPushTokens)) {
+      quietSince = 0;
+      return;
+    }
+    if (state.shuttingDown || pairingPolicy(paths) !== "automatic") return;
+    if (!quietSince || generation !== (sample?.generation ?? -1)) {
+      generation = sample?.generation ?? -1;
+      quietSince = Date.now();
+    }
+    if (Date.now() - quietSince < grace || (sample && !sample.drained)) return;
+    // Publish before the final lease check. A racing opener either holds a
+    // ticket we see here, or waits for the replacement listener.
+    report("draining");
+    if (hasPairingLease(paths.rootDir)) {
+      quietSince = 0;
+      if (state.runtime) report("listening");
+      return;
+    }
+    await shutdown();
+  }
+  monitor = setInterval(() => {
+    void reconcile().catch(error => {
+      quietSince = 0;
+      console.warn("[pairing] idle check failed", error);
+    });
+  }, Math.min(2_000, grace));
+  monitor.unref();
 }
 
 class PairingTransportUnconfiguredError extends Error {

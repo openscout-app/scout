@@ -1,3 +1,4 @@
+import { agentDirectory } from "./registry.js";
 import {
   OPENSCOUT_IROH_MESH_ALPN,
   OPENSCOUT_MESH_PROTOCOL_VERSION,
@@ -402,9 +403,10 @@ export class BrokerMeshForwardingService {
   }
 
   private targetNodeIdsForActors(actorIds: string[]): string[] {
+    const agents = agentDirectory(this.deps.runtime.peek().agents);
     return [...new Set(
       actorIds
-        .map((actorId) => this.deps.runtime.agent(actorId)?.authorityNodeId)
+        .map((actorId) => agents[actorId]?.authorityNodeId)
         .filter((id): id is string => Boolean(id && id !== this.deps.nodeId)),
     )];
   }

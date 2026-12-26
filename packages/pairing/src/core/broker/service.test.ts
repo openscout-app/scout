@@ -3151,6 +3151,10 @@ describe("broker-owned live session replies", () => {
       now += 90_001;
       expire!();
       expect(brokerContextCacheEntries()).toBe(0);
+      await loadScoutBrokerContext();
+      expect(brokerContextCacheEntries()).toBe(1);
+      clearDisposableCaches();
+      expect(brokerContextCacheEntries()).toBe(0);
     } finally {
       globalThis.setTimeout = schedule;
       clearDisposableCaches();

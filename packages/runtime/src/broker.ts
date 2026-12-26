@@ -1,3 +1,4 @@
+import { coolConversation, registryValues, retiredActorKeys } from "./registry.js";
 import { createHash } from "node:crypto";
 import { projectFlightRecord } from "@openscout/protocol";
 import { stampAskContext, assertAskTrace } from "./ask-context.js";
@@ -235,7 +236,7 @@ export class InMemoryControlRuntime implements ControlRuntime {
    * actor's roster membership. Seeded at hydration from the journal's
    * retained tombstones; maintained live by deleteActor/upsertActor.
    */
-  private readonly retiredActorIds = new Set<ScoutId>();
+  private readonly retiredActorIds: Set<ScoutId>;
 
   constructor(
     initial: Partial<RuntimeRegistrySnapshot> = {},
@@ -244,6 +245,7 @@ export class InMemoryControlRuntime implements ControlRuntime {
     this.registry = createRuntimeRegistrySnapshot(initial);
     markRoutingRegistryVersion(this.registry);
     this.localNodeId = options.localNodeId;
+    this.retiredActorIds = retiredActorKeys(this.registry.actors) ?? new Set();
     for (const actorId of options.retiredActorIds ?? []) {
       this.retiredActorIds.add(actorId);
     }
@@ -267,10 +269,10 @@ export class InMemoryControlRuntime implements ControlRuntime {
     // Origins are normalized once, at hydration or insertion.
     return {
       nodes: { ...this.registry.nodes },
-      actors: { ...this.registry.actors },
-      agents: { ...this.registry.agents },
-      endpoints: { ...this.registry.endpoints },
-      conversations: { ...this.registry.conversations },
+      actors: Object.fromEntries(Array.from(registryValues(this.registry.actors), row => [row.id, row])),
+      agents: Object.fromEntries(Array.from(registryValues(this.registry.agents), row => [row.id, row])),
+      endpoints: Object.fromEntries(Array.from(registryValues(this.registry.endpoints), row => [row.id, row])),
+      conversations: Object.fromEntries(Array.from(registryValues(this.registry.conversations), row => [row.id, row])),
       bindings: { ...this.registry.bindings },
       messages: captureMessageRecords(this.registry.messages),
       readCursors: { ...this.registry.readCursors },
@@ -703,7 +705,9 @@ export class InMemoryControlRuntime implements ControlRuntime {
     remove("collaborationRecords", evicted.collaborationIds ?? []);
     const conversations = new Set(evicted.conversationIds);
     if (conversations.size) {
-      remove("conversations", conversations);
+      for (const id of conversations) {
+        if (!coolConversation(this.registry.conversations, id)) remove("conversations", [id]);
+      }
       for (const [key, cursor] of Object.entries(this.registry.readCursors)) {
         if (conversations.has(cursor.conversationId)) delete this.registry.readCursors[key];
       }
@@ -995,7 +999,7 @@ export class InMemoryControlRuntime implements ControlRuntime {
   }
 
   private rebuildIndexes(): void {
-    for (const endpoint of Object.values(this.registry.endpoints)) {
+    for (const endpoint of registryValues(this.registry.endpoints)) {
       this.indexEndpoint(endpoint);
     }
     for (const binding of Object.values(this.registry.bindings)) {

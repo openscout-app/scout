@@ -63,6 +63,15 @@ function planReads(db: Database, work: () => unknown, allow: readonly Verdict[] 
 const ids = (store: SQLiteKnowledgeStore, query: Parameters<SQLiteKnowledgeStore["searchLexical"]>[0]) =>
   store.searchLexical(query).map((hit) => hit.collectionId);
 
+test("active jobs across states use one ordered range without a temporary sort", () => {
+  const store = new SQLiteKnowledgeStore(paths.sqlitePath, paths);
+  try {
+    expect(planReads(dbOf(store), () => store.listActiveJobs())).toContain("SEARCH index_jobs USING INDEX idx_index_jobs_recent");
+  } finally {
+    store.close();
+  }
+});
+
 test("search takes matches best first from FTS5 and joins them by rowid", () => {
   const store = seeded();
   try {

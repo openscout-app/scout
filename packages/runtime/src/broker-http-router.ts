@@ -1,3 +1,4 @@
+import { actorDirectory } from "./registry.js";
 /**
  * Broker HTTP dispatcher. It resolves principal access, applies the scoped,
  * guest and forwarded-node gates, then offers the request to each route family
@@ -135,7 +136,7 @@ export function createBrokerHttpRouter(
     return;
   }
   if (access.claims && (access.claims.agentId === operatorActorId || access.claims.agentId === "operator"
-    || currentAttributionSnapshot().actors?.[access.claims.agentId]?.kind === "person")) {
+    || actorDirectory(currentAttributionSnapshot().actors ?? {})[access.claims.agentId]?.kind === "person")) {
     json(response, 403, { error: "turn_agent_required" }); return;
   }
   const ctx = createBrokerRouteContext(services, { request, response, url, method, access });

@@ -1,3 +1,4 @@
+import { registryValues } from "./registry.js";
 import { captureRegistries } from "./broker-registry-capture.js";
 import { isAttachedLiveTerminalEndpoint, isAttachedLiveTerminalEndpointAlive, isAttachedLiveTerminalEndpointAliveSnapshot } from "./live-terminal-session.js";
 import type {
@@ -312,7 +313,10 @@ export class BrokerLocalAgentSyncService {
       map.set(definitionId, next);
       return map;
     }, new Map<string, string[]>());
-    const snapshot = captureRegistries(this.options.runtime, ["agents", "endpoints"]);
+    const snapshot = captureRegistries(this.options.runtime, ["endpoints"]);
+    const source = this.options.runtime.peek?.() ?? this.options.runtime.snapshot();
+    const ids = new Set(Object.values(snapshot.endpoints).map(e => e.agentId));
+    const agents = new Map(Array.from(registryValues(source.agents, [...ids]), a => [a.id, a]));
     const staleAt = this.now();
 
     for (const endpoint of Object.values(snapshot.endpoints)) {
@@ -320,7 +324,7 @@ export class BrokerLocalAgentSyncService {
         continue;
       }
 
-      const agent = snapshot.agents[endpoint.agentId];
+      const agent = agents.get(endpoint.agentId);
       if (agent?.authorityNodeId && agent.authorityNodeId !== this.options.nodeId) {
         continue;
       }
@@ -377,7 +381,7 @@ export class BrokerLocalAgentSyncService {
       activeByAgentHarness.set(`${endpoint.agentId}\0${endpoint.nodeId}\0${endpoint.harness ?? ""}`, endpoint);
     }
 
-    const snapshot = captureRegistries(this.options.runtime, ["agents", "endpoints"]);
+    const snapshot = captureRegistries(this.options.runtime, ["endpoints"]);
     const retiredAt = this.now();
     for (const endpoint of Object.values(snapshot.endpoints)) {
       if (endpoint.nodeId !== this.options.nodeId) {
@@ -464,7 +468,7 @@ export class BrokerLocalAgentSyncService {
   }
 
   private async reconcileLocalEndpointStates(): Promise<void> {
-    const snapshot = captureRegistries(this.options.runtime, ["agents", "endpoints"]);
+    const snapshot = captureRegistries(this.options.runtime, ["endpoints"]);
     for (const endpoint of Object.values(snapshot.endpoints)) {
       // This service owns only the current node's process/session liveness.
       // Probing remote tmux identifiers locally is both expensive and can
