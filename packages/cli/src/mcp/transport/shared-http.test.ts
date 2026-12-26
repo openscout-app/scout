@@ -634,7 +634,7 @@ describe.if(process.platform === "darwin")("shared server", () => {
   }, 15_000);
 
   test("registers each process it serves on disk before answering, for a drain", async () => {
-    const clientsDir = join(mkdtempSync(join(tmpdir(), "scout-shared-clients-")), "clients");
+    const clientsDir = join(directory, "clients");
     handle = start({
       log: () => {}, resolveIdentity: stubIdentity(),
       env: { ...process.env, OPENSCOUT_MCP_SHARED_CLIENTS_DIR: clientsDir },
