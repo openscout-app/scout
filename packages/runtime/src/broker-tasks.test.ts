@@ -1050,6 +1050,7 @@ test("ask with ref + steer routes to the mid-turn steer handler without loosenin
   expect(receipt.accepted).toBe(true);
   expect(steered).toEqual([{ flightId: "flight-parent", prompt: "Prioritize the regression test" }]);
   const msg = h.runtime.peek().messages[taskMessageId("operator", "req-steer-1")];
+  expect(msg?.metadata?.taskFollowup).toMatchObject({ steer: true, flightId: "flight-parent" });
   expect(msg?.metadata?.workerSteered).toBe(true);
   expect(msg?.metadata?.steerMethod).toBe("protocol:codex_turn_steer");
 });
