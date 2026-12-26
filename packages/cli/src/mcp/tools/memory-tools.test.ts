@@ -66,6 +66,9 @@ describe("memory MCP tools", () => {
       readOnlyHint: true, destructiveHint: false, idempotentHint: true,
     });
     expect(byName.get("memory_search")!.annotations?.readOnlyHint).toBe(true);
+    expect(byName.get("memory_history")!.annotations?.readOnlyHint).toBe(true);
+    expect(byName.has("memory_undo")).toBe(false);
+    expect(byName.has("memory_redact")).toBe(false);
     expect(byName.get("memory_get")!.annotations?.readOnlyHint).toBe(true);
     expect(byName.get("memory_put")!.inputSchema.properties?.scope).toMatchObject({
       description: expect.stringContaining("repo:<owner>/<name>"),
@@ -108,6 +111,9 @@ describe("memory MCP tools", () => {
 
     expect((await call("memory_forget", { id, ifRevision: revision })).text).toContain("revision_conflict");
     const forgotten = await call("memory_forget", { id: next.value.entry.id });
+    const history = await call("memory_history", { entryId: id, scope: put.value.scope, limit: 1 });
+    expect(history.value.mutations).toMatchObject([{ action: "supersede", entryId: id, writer: { kind: "agent" } }]);
+    expect(history.text).not.toContain("Bullets");
     expect(forgotten.value.forgottenAt).toEqual(expect.any(Number));
   });
 

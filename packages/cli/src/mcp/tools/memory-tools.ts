@@ -10,7 +10,7 @@ const memory = deferred(() => import("@openscout/runtime/memory"));
 type MemoryStore = InstanceType<Awaited<ReturnType<typeof memory>>["MemoryStore"]>;
 type MemoryEntry = NonNullable<ReturnType<MemoryStore["get"]>>;
 
-export const SCOUT_MEMORY_TOOLS = ["memory_radar", "memory_search", "memory_get", "memory_policy", "memory_put", "memory_supersede", "memory_forget"] as const;
+export const SCOUT_MEMORY_TOOLS = ["memory_radar", "memory_search", "memory_get", "memory_policy", "memory_history", "memory_put", "memory_supersede", "memory_forget"] as const;
 
 const SCOPE_TEXT = 'A scope is "operator", "project:<slug>", "role:<name>", "repo:<slug>", "repo:<owner>/<name>", "workspace:<slug>" or "room:<slug>" (lowercase letters, digits, ".", "_" or "-").';
 
@@ -166,6 +166,21 @@ export function registerMemoryTools(server: McpServer, deps: MemoryToolDependenc
   );
 
   server.registerTool(
+    "memory_history",
+    {
+      title: "Memory · History",
+      description: "Newest local memory mutations and undo eligibility, without entry content. Undo and redaction are CLI only.",
+      inputSchema: z.strictObject({
+        scope: scope.optional(),
+        entryId: z.string().min(1).max(128).optional(),
+        limit: z.number().int().min(1).max(100).optional(),
+      }),
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
+    },
+    async args => withStore(store => ({ mutations: store.history(args) }), { autoMigrateLegacy: false }),
+  );
+
+  server.registerTool(
     "memory_policy",
     {
       title: "Memory · Policy",
@@ -185,6 +200,7 @@ export function registerMemoryTools(server: McpServer, deps: MemoryToolDependenc
         "To change an entry, use memory_supersede rather than putting a duplicate.",
       inputSchema: z.strictObject({
         scope,
+        sensitive: z.boolean().optional(),
         title: z.string().min(1).max(200),
         body: z.string().min(1).max(16_000),
         tags: tags.optional(),
@@ -197,6 +213,7 @@ export function registerMemoryTools(server: McpServer, deps: MemoryToolDependenc
     },
     async (args) => withStore((store) => store.put({
       scope: args.scope,
+      sensitive: args.sensitive,
       title: args.title,
       body: args.body,
       tags: args.tags,
@@ -217,6 +234,7 @@ export function registerMemoryTools(server: McpServer, deps: MemoryToolDependenc
       inputSchema: z.strictObject({
         ifRevision,
         id: z.string().min(1).max(128),
+        sensitive: z.boolean().optional(),
         title: z.string().min(1).max(200),
         body: z.string().min(1).max(16_000),
         tags: tags.optional(),
@@ -228,6 +246,7 @@ export function registerMemoryTools(server: McpServer, deps: MemoryToolDependenc
     },
     async (args) => withStore((store) => store.supersede(args.id, {
       ifRevision: args.ifRevision,
+      sensitive: args.sensitive,
       title: args.title,
       body: args.body,
       tags: args.tags,
@@ -242,9 +261,9 @@ export function registerMemoryTools(server: McpServer, deps: MemoryToolDependenc
     {
       title: "Memory · Forget",
       description: "Soft-delete a memory entry: it leaves search, lists and the hot block, and stays readable by id with forgottenAt set. Forgetting twice changes nothing.",
-      inputSchema: z.strictObject({ id: z.string().min(1).max(128), ifRevision }),
+      inputSchema: z.strictObject({ id: z.string().min(1).max(128), ifRevision, sensitive: z.boolean().optional() }),
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true },
     },
-    async (args) => withStore((store) => store.forget(args.id, args.ifRevision), { mutation: true }),
+    async (args) => withStore((store) => store.forget(args.id, args.ifRevision, args.sensitive), { mutation: true }),
   );
 }
