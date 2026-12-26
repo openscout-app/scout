@@ -22,14 +22,14 @@ async function until(done: () => boolean) {
   expect(done()).toBe(true);
 }
 
-function fixture(reply: (signal: AbortSignal) => Response | Promise<Response> = () => Response.json(ack)) {
+function fixture(reply: (signal: AbortSignal) => Response | Promise<Response> = () => Response.json(ack), source = "claude") {
   dir = mkdtempSync(join(tmpdir(), "session-share-"));
   const path = join(dir, "one.jsonl");
   writeFileSync(path, line("earlier"));
   writeFileSync(path + ".other", line("unrelated", "other"));
   const frames: string[] = [];
   shares = new SessionShares(() => [
-    { sessionId: "chosen", transcriptPath: path, source: "claude" },
+    { sessionId: "chosen", transcriptPath: path, source },
     { sessionId: "other", transcriptPath: path + ".other", source: "claude" },
   ], (async (url: string, init: RequestInit) => {
     frames.push(url + " " + init.body);
@@ -47,7 +47,7 @@ test("future-only starts at EOF, sends scoped sanitized turns, and stop cancels 
   expect(frames[1]).toContain("/v1/hub/sessions/chosen/events");
   expect(frames[1]).toContain("later");
   expect(frames.join()).not.toMatch(/earlier|unrelated|private-grant|fakeCredential|Users|alice|planted/);
-  expect(shares.stop("chosen")).toEqual({ sessionId: "chosen", active: false });
+  expect(shares.stop("chosen")).toEqual({ sessionId: "chosen", active: false, stoppedReason: "operator" });
   appendFileSync(path, line("after"));
   await Bun.sleep(35);
   expect(frames).toHaveLength(2);
@@ -101,4 +101,112 @@ test("shutdown aborts a pending request and fences its late continuation", async
   await Bun.sleep(35);
   expect(frames).toHaveLength(1);
   expect(() => shares.start(input)).toThrow();
+});
+
+const events = (frame: string) => JSON.parse(frame.slice(frame.indexOf(" ") + 1)).events;
+const user = (content: unknown, extra = {}) => JSON.stringify({
+  type: "user", message: { role: "user", content }, ...extra,
+}) + "\n";
+
+test("post-EOF summaries, metadata, sidechains and harness wrappers cannot replay Claude history", async () => {
+  const { path, frames } = fixture();
+  shares.start({ ...input, includeEarlier: false });
+  appendFileSync(path,
+    user("private history", { isCompactSummary: true }) +
+    user("private meta", { isMeta: true }) +
+    user("private branch", { isSidechain: true }) +
+    user("<system-reminder>private</system-reminder>") +
+    user([{ type: "text", text: "fresh" }, { type: "text", text: "<system-reminder>private</system-reminder>" }]));
+  await until(() => frames.length === 2);
+  expect(events(frames[1])).toHaveLength(1);
+  expect(events(frames[1])[0].payload.text).toBe("fresh");
+  expect(frames.join()).not.toContain("private");
+});
+
+for (const includeEarlier of [false, true]) {
+  test("redacts path and credential families, includeEarlier=" + includeEarlier, async () => {
+    const { path, frames } = fixture();
+    const sensitive = [
+      "/private/tmp/", "/tmp/", "/var/folders/", "/Volumes/Disk With Spaces/", "/opt/", "/workspace/",
+      "/other-root/", "D:\\folder\\", "\\\\server\\share\\",
+      "aws_secret_access_key=", "access_key: ", "sk_live_", "npm_", "glpat-", "hvs.",
+      "Authorization: Basic ", "Authorization: Bearer ", "Authorization: Custom ",
+    ].map(prefix => prefix + "planted123456");
+    sensitive.push("postgres://planted123456:planted123456@host", "redis+tls://u:planted123456@host");
+    const records = sensitive.map((value, index) => line("case" + index + " " + value)).join("");
+    if (includeEarlier) writeFileSync(path, records);
+    shares.start({ ...input, includeEarlier });
+    if (!includeEarlier) appendFileSync(path, records);
+    await until(() => frames.length === 2);
+    expect(events(frames[1])).toHaveLength(sensitive.length);
+    expect(frames[1]).not.toMatch(/planted|server|Disk With Spaces|folder|workspace/);
+  });
+}
+
+test("Codex links only shared turns across reads, forwards safe completion and skips summaries", async () => {
+  const { path, frames } = fixture(undefined, "codex");
+  const record = (type: string, message: string, extra = {}) =>
+    JSON.stringify({ type: "event_msg", payload: { type, turn_id: "native", message, ...extra } }) + "\n";
+  writeFileSync(path, record("user_message", "old prompt"));
+  shares.start(input);
+  appendFileSync(path, record("agent_message", "orphan") +
+    record("user_message", "private summary", { is_compaction_summary: true }) +
+    record("user_message", "Another language model started to solve this problem and produced a summary of private history") +
+    record("user_message", "new prompt"));
+  await until(() => frames.length === 2);
+  const first = events(frames[1]);
+  expect(first).toHaveLength(2);
+  expect(first[0].turnId).toBeUndefined();
+  expect(first[1].turnId).toBeTruthy();
+  appendFileSync(path, record("agent_message", "reply") + record("task_complete", "", { error: "private error" }) +
+    record("agent_message", "unlinked") + record("user_message", "next"));
+  await until(() => frames.length === 3);
+  const [reply, done, unlinked, next] = events(frames[2]);
+  expect(reply.turnId).toBe(first[1].turnId);
+  expect(done).toMatchObject({ kind: "turn.done", turnId: reply.turnId });
+  expect(done.payload).toEqual({});
+  expect(unlinked.turnId).toBeUndefined();
+  expect(next.turnId).not.toBe(reply.turnId);
+  expect(frames.join()).not.toMatch(/native|private|old prompt/);
+});
+
+test("chunks history at 250 without losing the turn or duplicating events", async () => {
+  const { path, frames } = fixture();
+  writeFileSync(path, user("begin") + Array.from({ length: 501 }, (_, i) => line("reply" + i)).join(""));
+  shares.start({ ...input, includeEarlier: true });
+  await until(() => frames.length === 4);
+  const batches = frames.slice(1).map(events);
+  expect(batches.map(batch => batch.length)).toEqual([250, 250, 2]);
+  expect(new Set(batches.flat().map(event => event.turnId))).toEqual(new Set([batches[0][0].turnId]));
+  expect(new Set(batches.flat().map(event => event.eventId)).size).toBe(502);
+});
+
+test("retries identical payload once, then reports unavailability without exposing response text", async () => {
+  let calls = 0;
+  const { frames } = fixture(() => ++calls === 1 ? Response.json(ack) : new Response("private", { status: calls === 2 ? 429 : 503 }));
+  shares.start({ ...input, includeEarlier: true });
+  await until(() => !shares.status("chosen").active);
+  expect(frames).toHaveLength(3);
+  expect(frames[2]).toBe(frames[1]);
+  expect(shares.status("chosen")).toMatchObject({ stoppedReason: "unavailable" });
+});
+
+test("timeout retry is cancelled by stop", async () => {
+  const { frames } = fixture(() => { throw new DOMException("deadline", "TimeoutError"); });
+  shares.start(input);
+  await Bun.sleep(20);
+  expect(shares.status("chosen").active).toBe(true);
+  shares.stop("chosen");
+  await Bun.sleep(300);
+  expect(frames).toHaveLength(1);
+});
+
+test("revocation cuts off remaining chunks immediately", async () => {
+  let calls = 0;
+  const { path, frames } = fixture(() => Response.json({ ...ack, revoked: ++calls > 1 }));
+  writeFileSync(path, Array.from({ length: 251 }, (_, i) => line("reply" + i)).join(""));
+  shares.start({ ...input, includeEarlier: true });
+  await until(() => !shares.status("chosen").active);
+  expect(frames).toHaveLength(2);
+  expect(shares.status("chosen")).toMatchObject({ stoppedReason: "revoked" });
 });

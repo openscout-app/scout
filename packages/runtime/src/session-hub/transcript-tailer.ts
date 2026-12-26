@@ -188,29 +188,19 @@ function parseClaudeLine(
         });
         resultIndex += 1;
       }
-      if (!hasToolResult) {
-        const text = extractTextFromContent(content);
-        if (text) {
-          events.push({
-            eventId: deterministicEventId([options.sessionId, CLAUDE_TRANSCRIPT_FORMAT.eventSource, baseKey, "turn.user"]),
-            kind: "turn.user",
-            turnId,
-            payload: { text: truncateText(text, MAX_TEXT_CHARS) },
-            at,
-          });
-        }
-      }
-    } else {
-      const text = extractTextFromContent(content);
-      if (text) {
-        events.push({
-          eventId: deterministicEventId([options.sessionId, CLAUDE_TRANSCRIPT_FORMAT.eventSource, baseKey, "turn.user"]),
-          kind: "turn.user",
-          turnId,
-          payload: { text: truncateText(text, MAX_TEXT_CHARS) },
-          at,
-        });
-      }
+      if (hasToolResult) return { events, candidatePaths };
+    }
+    const raw = extractTextFromContent(content);
+    const classified = options.pinned ? classifyHarnessPrompt(options.harness, raw) : null;
+    const text = classified?.words ?? raw;
+    if (text && !classified?.harnessOnly) {
+      events.push({
+        eventId: deterministicEventId([options.sessionId, CLAUDE_TRANSCRIPT_FORMAT.eventSource, baseKey, "turn.user"]),
+        kind: "turn.user",
+        turnId,
+        payload: { text: truncateText(text, MAX_TEXT_CHARS) },
+        at,
+      });
     }
   }
 
@@ -260,6 +250,13 @@ function consumeCodexUserMessage(
   return text;
 }
 
+// Compaction can append pre-grant history as a fresh synthetic user message.
+function syntheticRecord(record: Record<string, unknown>): boolean {
+  return Boolean(record.isCompactSummary || record.isMeta || record.isSidechain ||
+    record.is_compact_summary || record.is_compaction_summary ||
+    record.type === "compacted" || record.type === "compaction_summary");
+}
+
 function parseCodexLine(
   record: Record<string, unknown>,
   lineKey: string,
@@ -276,6 +273,13 @@ function parseCodexLine(
 
   const payloadType = typeof payload.type === "string" ? payload.type : "";
   const turnId = typeof payload.turn_id === "string" ? payload.turn_id : null;
+
+  if (options.pinned) {
+    const text = payloadType === "message" ? extractTextFromContent(payload.content) : payload.message;
+    if (typeof text === "string" && /^\s*Another language model started to solve this problem and produced a summary/i.test(text)) {
+      return { events, candidatePaths };
+    }
+  }
 
   if (topType === "response_item") {
     if (payloadType === "message") {
@@ -499,6 +503,7 @@ export class TranscriptTailer {
       if (!isRecord(parsed)) continue;
 
       if (pin) {
+        if (syntheticRecord(parsed) || (isRecord(parsed.payload) && syntheticRecord(parsed.payload))) continue;
         const id = parsed.sessionId ?? parsed.session_id;
         if (id !== undefined && id !== options.sessionId) continue;
         if (parsed.type === "session_meta" && isRecord(parsed.payload) && parsed.payload.id !== options.sessionId) {
