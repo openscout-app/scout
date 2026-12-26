@@ -226,6 +226,37 @@ describe.each(["aux", "spine"] as const)("coordination reads with work in %s", (
   }, 120_000);
 });
 
+test("global messages and empty polls cost the same at 40 and 400 chats", () => {
+  compare("global messages", n => {
+    const dir = mkdtempSync(join(tmpdir(), "counted-messages-"));
+    const kernel = openSpineKernel({ dbPath: join(dir, "spine.sqlite"), nodeId: "local" });
+    cleanups.push(() => { kernel.close(); rmSync(dir, { recursive: true, force: true }); });
+    const store = new SpineBrokerStore({ kernel, aux: null });
+    const commands: SpineCommand[] = [];
+    for (let i = 0; i < n; i++) {
+      const id = "c" + i;
+      commands.push({ op: "conversation.put", idem: id, record: { id, title: id, kind: "direct",
+        visibility: "private", shareMode: "local", authorityNodeId: "local", createdAt: START + i } });
+      for (let k = 0; k < 2; k++) {
+        const message = "m" + (2 * i + k);
+        commands.push({ op: "message.post", idem: message, record: { id: message, conversationId: id, actorId: "worker",
+          originNodeId: "local", class: "agent", body: "Progress", visibility: "private", policy: "durable",
+          createdAt: START + 2 * i + k } });
+      }
+    }
+    for (let i = 0; i < commands.length; i += 500) kernel.writer.commitBatch(commands.slice(i, i + 500));
+    const read = () => store.listMessages({ limit: LIMIT });
+    const sample = sampled(() => {
+      expect(read().map(m => m.id)).toEqual(Array.from({ length: LIMIT }, (_, i) => "m" + (2 * n - LIMIT + i)));
+      expect(store.listMessages({ limit: LIMIT, since: START + 2 * n })).toEqual([]);
+    });
+    expect(planRefusals(sample)).toEqual([]);
+    expect(sample.rows).toBeLessThanOrEqual(LIMIT + 1);
+    sample.ms = median(read);
+    return sample;
+  }, { statements: 2 });
+}, 120_000);
+
 describe("chat summaries", () => {
   const DAY = 24 * 3_600_000, NOW = 1_800_000_000_000;
   /**
