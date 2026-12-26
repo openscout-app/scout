@@ -851,7 +851,7 @@
     "LICENSE"
   ],
   "scripts": {
-    "build": "bun run --cwd ../agent-sessions build && rm -rf dist && node_modules/.bin/tsc -p tsconfig.json && node scripts/stage-extension-channel.mjs",
+    "build": "bun run --cwd ../agent-sessions build && rm -rf dist && node_modules/.bin/tsc -p tsconfig.json && node scripts/stage-extension-channel.mjs && node scripts/stage-v2-internal.mjs",
     "build:callback-sandbox-extension": "bun scripts/build-callback-sandbox-extension.mjs",
     "broker": "bun ./bin/openscout-runtime.mjs broker",
     "service": "node ./bin/openscout-runtime.mjs service",
@@ -881,9 +881,7 @@
     "@noble/curves": "^2.0.1",
     "@noble/hashes": "^2.0.1",
     "@noble/post-quantum": "^0.7.1",
-    "@openscout/adapters": "workspace:*",
     "@openscout/agent-sessions": "workspace:*",
-    "@openscout/core": "workspace:*",
     "@openscout/protocol": "workspace:*",
     "@peculiar/x509": "1.12.3",
     "reflect-metadata": "0.2.2",

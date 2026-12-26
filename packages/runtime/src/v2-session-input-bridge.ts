@@ -130,8 +130,10 @@ export async function deliverSessionInputViaV2(
       return { ok: false, code: "session_ambiguous" };
     }
 
-    // A structured surface probe errored or detected a hostPid mismatch -> fail closed, NEVER fall back!
-    const unavailable = inspected.probes.find((p) => p.state === "unavailable");
+    // A live attachable structured channel probe errored or detected a hostPid mismatch -> fail closed, NEVER fall back!
+    // Ignore `unavailable` from cold-spawn protocol adapters (`canSpawn !== false`, e.g. CLI binary missing on PATH)
+    // because Seam 1 targets an already-live session and may fall through to the live terminal surface.
+    const unavailable = inspected.probes.find((p) => p.state === "unavailable" && p.canSpawn === false);
     if (unavailable) {
       return {
         ok: false,
