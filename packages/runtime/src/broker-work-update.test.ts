@@ -627,6 +627,13 @@ describe("contracted work completion", () => {
     const work = contractedWork();
     const workId = work.id;
     const key = runContractProbeKey(probe);
+    const held = { ...work, metadata: { planIntegrationReady: false } };
+    expect(reconcileRunWrite(held, { ...work, metadata: { planIntegrationReady: true } })).toMatchObject({
+      metadata: { planIntegrationReady: false },
+    });
+    expect(reconcileRunWrite(held, { ...work, metadata: { planIntegrationReady: true } }, true)).toMatchObject({
+      metadata: { planIntegrationReady: true },
+    });
     const forged = { runState: { acceptedById: "operator", probeResults: { [key]: { state: "succeeded" } } } };
     const { service, runtime, item } = await setup({ records: [work] });
     await service.update({ workId, actorId: "agent-a", metadata: forged });

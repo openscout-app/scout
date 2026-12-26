@@ -626,6 +626,9 @@ export function planWorkTaskCheckpoint(
 
   let verification: ScoutCheckpoint | null = null;
   if (request.verification !== undefined && request.verification !== null) {
+    if (record.runContract && record.metadata?.planIntegrationReady === false) {
+      throw new WorkSwarmError(409, "Finish the required assignments before submitting integration checks.");
+    }
     const validated = validateCheckpoint(request.verification);
     if (!validated.ok) {
       throw new WorkSwarmError(400, `Invalid verification checkpoint: ${validated.errors.join("; ")}`);

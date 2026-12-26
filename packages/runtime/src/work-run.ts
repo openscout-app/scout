@@ -47,6 +47,9 @@ export function enforceRunTransition(
   const contract = next.runContract;
   if (!contract) return next;
   const accepting = next.acceptanceState === "accepted" && before?.acceptanceState !== "accepted";
+  if ((accepting || next.state === "done") && before?.metadata?.planIntegrationReady === false) {
+    throw Object.assign(new Error("Plan integration is not ready for acceptance"), { status: 409, code: "plan_not_ready" });
+  }
   if (accepting) {
     const state = runStateOf(next);
     next = { ...next, metadata: { ...next.metadata, runState: {
@@ -75,7 +78,7 @@ export function enforceRunTransition(
 }
 
 /** Raw upserts have no acceptance event. Never let a replacement invent evidence or strip the contract. */
-export function reconcileRunWrite(existing: CollaborationRecord | undefined, incoming: CollaborationRecord): CollaborationRecord {
+export function reconcileRunWrite(existing: CollaborationRecord | undefined, incoming: CollaborationRecord, planRoot = false): CollaborationRecord {
   const prior = existing?.kind === "work_item" && existing.runContract ? existing : undefined;
   if (incoming.kind !== "work_item") {
     if (prior) throw new Error("Cannot replace an active run contract");
@@ -88,6 +91,10 @@ export function reconcileRunWrite(existing: CollaborationRecord | undefined, inc
     throw new Error("Cannot replace an active run contract");
   }
   const metadata = { ...incoming.metadata };
+  if (!planRoot) {
+    if (prior?.metadata?.planIntegrationReady !== undefined) metadata.planIntegrationReady = prior.metadata.planIntegrationReady;
+    else delete metadata.planIntegrationReady;
+  }
   if (prior?.metadata?.runState !== undefined) metadata.runState = prior.metadata.runState;
   else delete metadata.runState;
   return enforceRunTransition(prior, { ...incoming, runContract: checked.contract, metadata }, Date.now());

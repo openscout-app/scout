@@ -65,6 +65,8 @@ export interface ParsedWorkWorkerSpec {
   agentTarget?: string;
 }
 
+export const WORK_COVERAGE_CAPABILITY = "scout.work-coverage/v1";
+
 export interface WorkCoveragePolicy {
   /** Zero-based resolved member indices (items in pools). Excluded from the minimum. */
   optionalIndices?: number[];
@@ -94,6 +96,8 @@ export interface WorkCoverage {
 }
 
 export interface WorkPlanSpec extends WorkCoveragePolicy {
+  /** Integration contract on the root only, never inherited by workers. */
+  runContract?: import("./run-contract-input.js").RunContractInput;
   brief: string;
   title?: string;
   mode?: WorkPlanMode;

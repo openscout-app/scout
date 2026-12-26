@@ -53,6 +53,7 @@ export function renderAskCommandHelp(): string {
     "  Resume via scout status <taskId> or scout wait <taskId> with environment credentials.",
     "  Do not retry a remote ask to resume it: even the same request ID can duplicate work.",
     "",
+    "  --run-contract <json|file> require checks and requester acceptance (scout.run-contract/v1)",
     "  --completion explicit require an explicit final reply on an exact local recipient",
     "  --join-to <task>      child of an active explicit-completion task",
     "  --continue-for <task> continuation obligation on an active parent, NOT --continue",

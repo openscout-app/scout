@@ -54,6 +54,7 @@ export type ScoutAskCommandOptions = ContextRootOptions & {
   /** `--attach-file <path>`: splice caller-side repo-contained file(s) into the ask body with SHA-256 seal. */
   attachFiles?: string[];
   agentName: string | null;
+  runContract?: string;
   requestId?: string;
   completion?: ScoutCompletionRequest;
   relation?: ScoutCompletionRelation;
@@ -589,6 +590,7 @@ export function parseAskCommandOptions(
 ): ScoutAskCommandOptions {
   const parsed = parseContextRootPrefix(args, defaultCurrentDirectory);
   let agentName: string | null = null;
+  let runContract: string | undefined;
   let requestId: string | undefined;
   let completion: ScoutCompletionRequest | undefined;
   let relation: ScoutCompletionRelation | undefined;
@@ -694,6 +696,12 @@ export function parseAskCommandOptions(
       if (relation) throw new ScoutCliError("--join-to and --continue-for are mutually exclusive and may appear only once");
       if (!value.value.trim()) throw new ScoutCliError(`${flag} requires a parent flight id`);
       relation = { kind: flag === "--join-to" ? "joined" : "continuation", parentFlightId: value.value.trim() };
+      index = value.nextIndex;
+      continue;
+    }
+    if (current === "--run-contract" || current.startsWith("--run-contract=")) {
+      const value = parseAskFlagValue(parsed.args, index, "--run-contract");
+      runContract = value.value;
       index = value.nextIndex;
       continue;
     }
@@ -1104,6 +1112,7 @@ export function parseAskCommandOptions(
     ...(attachDiff !== undefined ? { attachDiff } : {}),
     ...(attachFiles.length ? { attachFiles } : {}),
     ...(targetLabel ? { targetLabel } : {}),
+    ...(runContract !== undefined ? { runContract } : {}),
     ...(requestId ? { requestId } : {}),
     ...(completion ? { completion } : {}),
     ...(relation ? { relation } : {}),

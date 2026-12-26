@@ -52,6 +52,8 @@ export type CollaborationProjection = (existing: CollaborationRecord | undefined
   { record: CollaborationRecord; event?: CollaborationEvent };
 
 export type CollaborationWriteOptions = DurableCommitOptions & {
+  /** Only the plan orchestrator can declare its integration ready for review. */
+  planRoot?: boolean;
   /** Project a record and its associated event together under the durable writer. */
   project?: CollaborationProjection;
   /** Rewrite or refuse the record against the stored one, under the writer. */
@@ -705,12 +707,12 @@ export class BrokerDurableRecordStore {
     options: CollaborationWriteOptions = {},
   ): Promise<BrokerJournalEntry[]> => {
     assertValidCollaborationRecord(record);
-    const { reconcile, project, ...commitOptions } = options;
+    const { reconcile, project, planRoot, ...commitOptions } = options;
     return this.options.durableStore.runWrite(async () => {
       const existing = this.options.durableStore.getCollaborationRecord?.(record.id) ?? this.options.runtime.collaborationRecord(record.id);
       const reconciled = reconcile ? reconcile(existing, record) : record;
       const { record: projected, event } = project ? project(existing, reconciled) : { record: reconciled };
-      const next = reconcileRunWrite(existing, projected);
+      const next = reconcileRunWrite(existing, projected, planRoot);
       const entries: BrokerJournalEntry[] = [{ kind: "collaboration.record", record: next }];
       if (event) {
         assertValidCollaborationRecord(next);
