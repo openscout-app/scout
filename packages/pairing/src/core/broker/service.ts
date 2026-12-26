@@ -1756,6 +1756,9 @@ const AGENT_ROSTER_MAX_PAGES = 1_000;
  */
 async function readScoutAgentRosterContext(baseUrl: string, signal: AbortSignal): Promise<ScoutBrokerContext> {
   const agentRoster: AgentRosterItem[] = [];
+  const cursors = new Set<string>();
+  const agentsSeen = new Set<string>();
+  const endpointsSeen = new Set<string>();
   let nodeId = "";
   let after: string | null = null;
   const context = (roster?: AgentRosterItem[]): ScoutBrokerContext => {
@@ -1774,14 +1777,30 @@ async function readScoutAgentRosterContext(baseUrl: string, signal: AbortSignal)
       // agent too large for one page, which only the whole registry can hold.
       // Never retry a denied, overloaded or failed read as a full one.
       if (error instanceof ScoutBrokerHttpError
-        && (error.status === 404 || (error.status === 413 && error.code === "narrow_filters"))) return context();
+        && ((pages === 0 && error.status === 404) || (error.status === 413 && error.code === "narrow_filters"))) return context();
       throw error;
     }
     if (page?.schema !== "scout.agent-roster/v1" || !page.nodeId || !Array.isArray(page.items)) throw new Error("Invalid agent roster page");
+    if (nodeId && nodeId !== page.nodeId) throw new Error("The roster changed hosts while paging");
     nodeId = page.nodeId;
-    agentRoster.push(...page.items);
+    for (const item of page.items) {
+      const id = item.agent?.id;
+      if (typeof id !== "string" || !id || agentsSeen.has(id) || typeof item.agent.displayName !== "string"
+          || typeof item.working !== "boolean" || !Array.isArray(item.endpoints)) {
+        throw new Error("Invalid roster agent");
+      }
+      agentsSeen.add(id);
+      for (const endpoint of item.endpoints) {
+        if (!endpoint.id || endpoint.agentId !== id || endpointsSeen.has(endpoint.id)) throw new Error("Invalid roster registration");
+        endpointsSeen.add(endpoint.id);
+      }
+      agentRoster.push(item);
+    }
     if (page.next === null) return context(agentRoster);
-    if (typeof page.next !== "string" || !page.next || page.next === after) throw new Error("Invalid agent roster cursor");
+    if (!page.items.length || typeof page.next !== "string" || !page.next || cursors.has(page.next)) {
+      throw new Error("Invalid agent roster cursor");
+    }
+    cursors.add(page.next);
     after = page.next;
   }
   throw new Error("The agent roster exceeded the page budget before the last page");

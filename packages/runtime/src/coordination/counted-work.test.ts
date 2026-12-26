@@ -274,7 +274,7 @@ describe("agent roster", () => {
     const put = (op: string, record: Record<string, unknown>) => commands.push({ op, idem: "seed-" + commands.length, record } as unknown as SpineCommand);
     const say = (id: string, conversationId: string, actorId: string, createdAt: number) => put("message.post", { id, conversationId, actorId,
       originNodeId: "local", class: "agent", body: "Text", visibility: "private", policy: "durable", createdAt });
-    // Enough recent flights that the newest 500 are always the same kind of index read.
+    // More recent flights than fit on one page.
     for (let i = 0; i < 600; i++) put("flight.put", { id: "f" + i, generation: 1, requesterId: "operator", targetActorId: "x" + i, invocationId: "i" + i,
       state: "completed", startedAt: NOW - 2_000, completedAt: NOW - 1_000, updatedAt: NOW - 1_000 });
     for (let i = 0; i < n; i++) {
@@ -299,6 +299,7 @@ describe("agent roster", () => {
   test("one page costs the same at 40 and at 400", () => {
     compare("agent roster", (n) => {
       const reader = open(n);
+      readAgentRoster(reader, { now: NOW, limit: LIMIT }); // Build the chat index before counting hot reads.
       const sample = sampled(() => {
         const page = readAgentRoster(reader, { now: NOW, limit: LIMIT });
         expect(page.items).toHaveLength(LIMIT);

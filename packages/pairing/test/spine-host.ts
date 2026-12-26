@@ -10,7 +10,7 @@ import { SpinePeerMirror } from "../../runtime/src/spine/peer-mirror.ts";
 import { SQLiteControlPlaneStore } from "../../runtime/src/sqlite-store.ts";
 import { invalidateScoutBrokerContextCache } from "../src/core/broker/service.ts";
 
-const ENVIRONMENT = ["OPENSCOUT_BROKER_URL", "OPENSCOUT_BROKER_INTERNAL_URL", "OPENSCOUT_BROKER_SOCKET_PATH",
+const ENVIRONMENT = ["OPENSCOUT_BROKER_PORT", "OPENSCOUT_BROKER_URL", "OPENSCOUT_BROKER_INTERNAL_URL", "OPENSCOUT_BROKER_SOCKET_PATH",
   // An agent's own shell sets these, and the client then refuses any other endpoint.
   "OPENSCOUT_MANAGED_AGENT", "OPENSCOUT_CLIENT_INSTANCE", "OPENSCOUT_REPLY_CONTEXT_FILE",
   // Whoever runs this has a Scout of their own. Its settings and project list must not be read or written.
@@ -27,7 +27,12 @@ export function openSpineHost(options: { dir?: string; nodeId?: string } = {}) {
   const seen = { paths: [] as string[], bytes: 0 };
   /** Answer a request in place of the runtime, or leave it alone. */
   const state: { intercept?: (url: URL) => Response | undefined } = {};
-  const server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(request) {
+  // A real comparison can contain private records. Only serve them on a socket
+  // inside the private scratch directory. No TCP listener or live fallback.
+  const socket = join(dir, "r.sock");
+  const origin = "http://127.0.0.1:1";
+  const server = Bun.serve({ unix: socket, async fetch(request) {
+    if (request.method !== "GET") return new Response(null, { status: 405 });
     const url = new URL(request.url);
     seen.paths.push(url.pathname);
     const intercepted = state.intercept?.(url);
@@ -47,16 +52,16 @@ export function openSpineHost(options: { dir?: string; nodeId?: string } = {}) {
   const saved = ENVIRONMENT.map((key) => process.env[key]);
   // Nothing below may fall back to an inherited value.
   for (const key of ENVIRONMENT) delete process.env[key];
-  process.env.OPENSCOUT_BROKER_URL = process.env.OPENSCOUT_BROKER_INTERNAL_URL = server.url.origin;
-  // The configured socket wins over the URL, so name one that does not exist.
-  process.env.OPENSCOUT_BROKER_SOCKET_PATH = join(dir, "absent.sock");
+  process.env.OPENSCOUT_BROKER_URL = process.env.OPENSCOUT_BROKER_INTERNAL_URL = origin;
+  process.env.OPENSCOUT_BROKER_PORT = "1";
+  process.env.OPENSCOUT_BROKER_SOCKET_PATH = socket;
   process.env.OPENSCOUT_SUPPORT_DIRECTORY = join(dir, "support");
   process.env.OPENSCOUT_CONTROL_HOME = join(dir, "control");
   process.env.OPENSCOUT_HOME = join(dir, "openscout");
   process.env.HOME = join(dir, "home");
-  const forget = () => invalidateScoutBrokerContextCache(server.url.origin);
+  const forget = () => invalidateScoutBrokerContextCache(origin);
   return {
-    kernel, seen, state, forget, origin: server.url.origin,
+    kernel, seen, state, forget, origin,
     /** Answer as a runtime from before the roster read. */
     withoutRoster: () => { state.intercept = (url) => url.pathname === ROSTER ? Response.json({ error: "not_found" }, { status: 404 }) : undefined; },
     close() {

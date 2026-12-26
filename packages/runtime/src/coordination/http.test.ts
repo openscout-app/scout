@@ -407,8 +407,11 @@ test("every coordination read uses an index, never a table scan", () => {
     [CHAT_SUMMARY_SQL.messages, ['["a"]'], spine], [CHAT_SUMMARY_SQL.rooms, ['["a"]'], spine], [CHAT_SUMMARY_SQL.quiet, ["direct", 21], spine],
     [CHAT_SUMMARY_SQL.conversations, ['["a"]'], spine], [CHAT_SUMMARY_SQL.cursors, ['["a"]', '["operator"]'], spine],
     [CHAT_SUMMARY_SQL.bodies, ['["a"]'], spine], [CHAT_SUMMARY_SQL.actors, ['["a"]'], spine], [CHAT_SUMMARY_SQL.endpoints, ['["a"]', 21], spine],
-    [AGENT_ROSTER_SQL.flightsFrom, [], spine], [AGENT_ROSTER_SQL.agents, ["", 21], spine], [AGENT_ROSTER_SQL.endpoints, ['["a"]', 21], spine],
-    [AGENT_ROSTER_SQL.memberships, ['["a"]', 21], spine], [AGENT_ROSTER_SQL.flights, ['["a"]', 5], spine], [AGENT_ROSTER_SQL.named, ['["a"]'], spine],
+    [AGENT_ROSTER_SQL.flightSizes, [2 ** 53, "", 501], spine], [AGENT_ROSTER_SQL.chats, ["", 500], spine],
+    [AGENT_ROSTER_SQL.changes, [5, 21], spine], [AGENT_ROSTER_SQL.changedChats, ['["a"]'], spine],
+    [AGENT_ROSTER_SQL.recency, ['["a"]'], spine],
+    [AGENT_ROSTER_SQL.agents, ["", 21], spine], [AGENT_ROSTER_SQL.endpoints, ['["a"]', 21], spine],
+    [AGENT_ROSTER_SQL.flights, ['["a"]', 5, ""], spine], [AGENT_ROSTER_SQL.named, ['["a"]'], spine],
     [AGENT_ROSTER_SQL.authored, ['["a"]', 5], spine], [AGENT_ROSTER_SQL.moved, ['["a"]', 5], spine],
     [SQL.flightAsks, ['["a","b"]'], spine], [SQL.deliveryAsks, ['["a","b"]'], spine],
   ];

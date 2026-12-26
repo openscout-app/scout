@@ -214,3 +214,53 @@ test("the last good roster outlives a short outage and no longer one", async () 
   host.forget();
   expect(ids(await getScoutMobileAgents())).toEqual(["ann", "bob"]);
 });
+
+test("the roster follows the operator's direct chat and participants without relying on member rows", async () => {
+  for (const id of ["a", "b"]) agent(id);
+  chat("prior", "direct", ["a", "b"]);
+  expect((await getScoutMobileAgents()).map(a => a.conversationId)).toEqual(["prior", "prior"]);
+  // Historical stores can have a natural key or participants and no matching member.
+  const put = (id: string, actorId: string, metadata: object) => commit("conversation.put", {
+    id, kind: "direct", title: id, visibility: "private", shareMode: "local", authorityNodeId: "local",
+    participantIds: ["operator", actorId], metadata,
+  });
+  put("target", "a", { naturalKey: directChannelNaturalKey(["operator", "a"]) });
+  put("newer", "b", {});
+  say("latest", "newer", "b", Date.now());
+  host.forget();
+  const got = await getScoutMobileAgents();
+  expect(got).toEqual(await reference());
+  expect(got.find(row => row.id === "a")?.conversationId).toBe("target");
+  expect(got.find(row => row.id === "b")?.conversationId).toBe("newer");
+});
+
+test("old activity ends with the first whole flight page past the window, including a byte-limited split", async () => {
+  const now = Date.now();
+  agent("current");
+  agent("quiet");
+  for (let i = 0; i < 70; i++) {
+    const t = now - 30 * HOUR;
+    commit("flight.put", { id: "prior-" + i.toString().padStart(2, "0"), invocationId: "old-" + i, requesterId: "operator",
+      targetActorId: i === 0 ? "quiet" : "current", targetAgentId: i === 0 ? "quiet" : "current",
+      state: "waiting", startedAt: t, updatedAt: t, output: "字".repeat(2000) });
+  }
+  const expected = await reference();
+  expect(expected.find(row => row.id === "quiet")?.lastActiveAt).toBeNull();
+  expect(await getScoutMobileAgents()).toEqual(expected);
+});
+
+test("no page can swap hosts, repeat an agent, or attach another agent's endpoint", async () => {
+  for (let i = 0; i < 201; i++) agent("p" + i);
+  const page = { schema: "scout.agent-roster/v1", nodeId: "local", next: null };
+  const item = { agent: { id: "p0", displayName: "P0" }, endpoints: [], lastFlightAt: null, lastMessageAt: null, working: false, conversationId: null };
+  for (const second of [
+    { ...page, nodeId: "other", items: [] },
+    { ...page, items: [{ agent: { id: "missing-fields" }, endpoints: [] }] },
+    { ...page, items: [item] },
+    { ...page, items: [{ ...item, agent: { id: "zz", displayName: "ZZ" }, endpoints: [{ id: "e", agentId: "p1" }] }] },
+  ]) {
+    host.forget();
+    host.state.intercept = url => url.searchParams.has("after") ? Response.json(second) : undefined;
+    await expect(getScoutMobileAgents()).rejects.toThrow("unavailable");
+  }
+});

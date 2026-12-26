@@ -5,15 +5,9 @@
  *   bun packages/pairing/test/compare-mobile-roster.ts --synthetic 400
  *
  * The store is opened read-only and copied to a temporary folder. A private
- * loopback server serves the copy, and the folder is removed at the end. The
+ * Unix socket serves the copy, and the folder is removed at the end. The
  * report holds counts, times and field names only: no ids, names, paths or text.
  * Attention comes from a separate source, so both sides run without it.
- *
- * One difference is expected and listed apart. The whole-registry read kept
- * flights older than a day only as far as its last page happened to reach. The
- * roster read keeps the newest 500, so it can know an older flight of an agent
- * whose row said less before: a later `lastActiveAt` that is itself over a day
- * old, or `working` for a flight that has not moved for a day.
  */
 import { Database } from "bun:sqlite";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -34,8 +28,13 @@ if (positionals.length !== (synthetic ? 0 : 1)) {
 }
 
 const dir = mkdtempSync(join(tmpdir(), "scout-roster-compare-"));
+// Even an invalid source or a startup error must not leave a copy behind.
+process.once("exit", () => rmSync(dir, { recursive: true, force: true }));
 // Attention and settings must not come from this person's Scout.
 process.env.OPENSCOUT_CONTROL_HOME = join(dir, "control");
+process.env.OPENSCOUT_SUPPORT_DIRECTORY = join(dir, "support");
+process.env.OPENSCOUT_HOME = join(dir, "openscout");
+process.env.HOME = join(dir, "home");
 let nodeId = "local";
 if (!synthetic) {
   const source = new Database(positionals[0]!, { readonly: true });
@@ -102,32 +101,22 @@ try {
     const old = new Map(before.result.map((row) => [row.id, row]));
     const differences: Record<string, number> = {};
     const count = (name: string) => { differences[name] = (differences[name] ?? 0) + 1; };
-    const dayAgo = Date.now() - 86_400_000;
-    const olderFlight = new Set<string>();
     for (const row of after.result) {
       const was = old.get(row.id);
       if (!was) { count("only after"); continue; }
       old.delete(row.id);
-      if (row.lastActiveAt !== null && row.lastActiveAt < dayAgo && (row.lastActiveAt > (was.lastActiveAt ?? 0)
-        || (row.lastActiveAt === was.lastActiveAt && row.state === "working" && was.state !== "working"))) {
-        olderFlight.add(row.id);
-        Object.assign(was, { lastActiveAt: row.lastActiveAt, ...(row.state === "working" ? { state: row.state, statusLabel: row.statusLabel } : {}) });
-      }
       for (const key of new Set([...Object.keys(was), ...Object.keys(row)]) as Set<keyof ScoutMobileAgentSummary>) {
         if (!Bun.deepEquals(was[key], row[key])) count(key);
       }
     }
     if (old.size) differences["only before"] = old.size;
-    // Rows that moved for that reason are left out, and the others must keep their order.
-    const [then, now] = [before.result, after.result].map((rows) => rows.filter((row) => !olderFlight.has(row.id)));
-    const order = now!.filter((row, i) => then![i]?.id !== row.id).length;
+    const order = after.result.filter((row, i) => before.result?.[i]?.id !== row.id).length;
     if (order) differences.position = order;
     console.log({ agentsBefore: before.result.length, agentsAfter: after.result.length, matches: !Object.keys(differences).length,
-      expectedOlderFlight: olderFlight.size, differences });
+      differences });
     if (Object.keys(differences).length) process.exitCode = 1;
   }
 } finally {
   host.close();
-  rmSync(dir, { recursive: true, force: true });
 }
 process.exit();
