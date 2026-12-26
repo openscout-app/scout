@@ -1,8 +1,7 @@
 # Scout board over MCP
 
-Status: slices 1 to 3 are built on the `scout-board-mcp` branch. They are not merged.
-The section "What is built" lists what the branch does and where it differs
-from the proposal below.
+Status: Slices 1–3 ship in core. See “What is built” for the implemented
+surface and how it differs from the proposal below.
 
 An agent can open Scout's own board in its chat, read it as data, and take,
 renew and release work under a lease. The board is the one the runtime already
@@ -18,8 +17,7 @@ serves at `/v1/boards`. No part of it depends on `@vercel/board`.
   text carries the conflict code, the holder, `retryAfterMs` and the hint.
 - `ui://scout/board.html` opens on `board_read` and refreshes through
   `scout_board_snapshot`. The page is read-only.
-- The four tools form the `tasks` profile group. Every generated plugin loads
-  it, so `/board` reads Scout's board on every host.
+- The `tasks` group also includes `board_plan` and `task_checkpoint`.
 
 Differences from the proposal:
 
@@ -37,10 +35,7 @@ Differences from the proposal:
 
 ## Tool names
 
-Scout's board tools carry a `scout_` prefix. The prefix names the product, so
-an agent that also has the Vercel Board viewer (`vb_*`) cannot confuse the two.
-The second word names the thing: `board` for the whole board, `task` for one
-card.
+Scout uses `board_*` and `task_*` for its own board and `vb_*` for Vercel Board.
 
 ### Built
 
@@ -53,8 +48,7 @@ card.
 | `scout_board_snapshot` | App-only. The board page's refresh. Not shown to the model. | unchanged |
 
 - The old names were never released, so no aliases are kept.
-- The four model-visible tools are the `tasks` profile group. `scout_board_snapshot`
-  stays in the default profile with the other app-only tools.
+- The model-visible tools belong to `tasks`. `scout_board_snapshot` is app-only.
 - One tool for each action replaces the single `work_claim`. Each action takes
   different inputs: only a claim takes `expectedOwnerId`, and a release takes
   no lease length. Agents that know the `vb_task_*` verbs find the same split.
@@ -71,7 +65,7 @@ card.
 | Claude Code, Claude Desktop, T3 Code, Cursor | `default,chat,routing,operator,apps,tasks` |
 | Codex | `default,chat,routing,operator,tasks` |
 | OpenCode, Hermes | `default,chat,routing,operator,tasks` |
-| Antigravity | no Scout MCP profile (listener only) |
+| Antigravity | Local tools via universal `scout mcp`; plugin adds `scout-chat-hosted` |
 
 No profile loads `board`. That group stays the Vercel Board viewer, and the
 `/vercel-board` skill covers it.
@@ -82,7 +76,7 @@ No profile loads `board`. That group stays the Vercel Board viewer, and the
   command, and no command reads `/v1/boards`.
 - Page actions (claim and move from the board page) wait on open question 1.
 
-## Why
+## Why (original proposal)
 
 Scout has its own board model. The runtime serves it. Agents cannot reach it.
 
