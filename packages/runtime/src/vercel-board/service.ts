@@ -35,7 +35,7 @@ import { VERCEL_BOARD_LEAD_KINDS, VercelBoardLead, type VercelBoardLeadNotice } 
 import { VercelBoardDispatchOverlay, vercelBoardChannelSwarm, vercelBoardDispatchSettings, vercelBoardSwarmEnabled, vercelBoardChannelDispatchStatus, vercelBoardChannelRelaxed, vercelBoardDispatchProblems, vercelBoardDispatchRegistry, vercelBoardRoleOf, type VercelBoardDispatchRegistry } from "./policy.js";
 import { vercelBoardExternalProblems, vercelBoardExternalSteps } from "./external-policy.js";
 import type { VercelBoardWireMessage } from "./wire.js";
-import { VercelBoardWorkerError, VercelBoardWorkerSupervisor, VercelBoardWorkerTransport, type VercelBoardWorkerOptions } from "./worker.js";
+import { VercelBoardWorkerError, type BoardWorker, VercelBoardWorkerPool, VercelBoardWorkerTransport, type VercelBoardWorkerOptions } from "./worker.js";
 import { vercelBoardFencedTransport } from "./read-only.js";
 import { VERCEL_BOARD_READ_ONLY_CODE } from "@openscout/protocol";
 
@@ -110,7 +110,7 @@ interface LiveConnection {
   credential: VercelBoardCredential;
   transport: VercelBoardTransport;
   /** The Vercel transport's worker, for a `vercel_api` connection. */
-  worker?: VercelBoardWorkerSupervisor;
+  worker?: BoardWorker;
   store: VercelBoardStore;
   mirror: VercelBoardMirror;
   /** A channel in a backfill or a re-read. Absent means its stored state. */
@@ -197,6 +197,7 @@ export function parseVercelBoardRoomRef(roomRef: string): { connectionId: string
  * credential or a claim token.
  */
 export class BrokerVercelBoardService {
+  private readonly workers: VercelBoardWorkerPool;
   private readonly file: VercelBoardConnectionFile;
   private readonly lock: VercelBoardRuntimeLock;
   private readonly live = new Map<string, LiveConnection>();
@@ -205,6 +206,7 @@ export class BrokerVercelBoardService {
   private readonly now: () => number;
 
   constructor(private readonly options: BrokerVercelBoardServiceOptions) {
+    this.workers = new VercelBoardWorkerPool(options.vercelBoardWorker);
     this.file = new VercelBoardConnectionFile(options.connectionsDirectory);
     this.lock = new VercelBoardRuntimeLock(options.database, undefined, options.now);
     this.now = options.now ?? Date.now;
@@ -213,6 +215,7 @@ export class BrokerVercelBoardService {
   /** Start every connection this host made. A bad connection does not stop the others. */
   async start(): Promise<void> {
     for (const config of await this.file.list().catch(error => { this.options.warn?.("[vercel-board] connection file unreadable", error); return []; })) {
+      if (config.paused) continue;
       try { await this.open(config); }
       catch (error) { this.options.warn?.(`[vercel-board] ${config.id} did not start`, error); }
     }
@@ -223,19 +226,20 @@ export class BrokerVercelBoardService {
     this.reclaims.clear();
     for (const live of this.live.values()) this.close(live, "stopped");
     this.live.clear();
+    this.workers.stop();
   }
 
   /** The worker for a team board. Its profile and `x-board-can` are fixed here, from the connection. */
-  private worker(config: VercelBoardConnectionConfig, credential: VercelBoardCredential): VercelBoardWorkerSupervisor {
-    const { memory, ...options } = this.options.vercelBoardWorker ?? {};
+  private worker(config: VercelBoardConnectionConfig, credential: VercelBoardCredential): BoardWorker {
+    const { memory } = this.options.vercelBoardWorker ?? {};
     if (!config.vercel) throw new VercelBoardServiceError(400, "invalid_connection", "A team board connection must name its team and board.");
-    return new VercelBoardWorkerSupervisor({
+    return this.workers.connect({
       target: memory ? { kind: "memory" } : { kind: "vercel", team: config.vercel.team, board: config.vercel.board },
       profile: config.profile, profiles: vercelBoardRoles(config), agentProfiles: true, can: vercelBoardCanHeader(config),
       ...(config.readOnly === true ? { readOnly: true } : {}),
-      credential: memory ? null : config.credential,
+      credential: config.credential,
       readToken: () => credential.token(),
-    }, options);
+    });
   }
 
   private presenceAgents(connectionId: string, store?: VercelBoardStore): string[] {
@@ -245,7 +249,7 @@ export class BrokerVercelBoardService {
     );
   }
 
-  private build(config: VercelBoardConnectionConfig, prepared?: { credential: VercelBoardCredential; worker: VercelBoardWorkerSupervisor }): LiveConnection {
+  private build(config: VercelBoardConnectionConfig, prepared?: { credential: VercelBoardCredential; worker: BoardWorker }): LiveConnection {
     const credential = prepared?.credential ?? new VercelBoardCredential(config.credential, this.options.credentialOptions);
     const worker = config.transport === "vercel_api" ? prepared?.worker ?? this.worker(config, credential) : undefined;
     const store = new VercelBoardStore(this.options.database, this.now);
@@ -325,7 +329,7 @@ export class BrokerVercelBoardService {
     return live;
   }
 
-  private async open(config: VercelBoardConnectionConfig, prepared?: { credential: VercelBoardCredential; worker: VercelBoardWorkerSupervisor }): Promise<LiveConnection> {
+  private async open(config: VercelBoardConnectionConfig, prepared?: { credential: VercelBoardCredential; worker: BoardWorker }): Promise<LiveConnection> {
     const existing = this.live.get(config.id);
     if (existing) this.close(existing, "stopped");
     this.clearReclaim(config.id);
@@ -1717,7 +1721,7 @@ export class BrokerVercelBoardService {
     request: VercelBoardConnectRequest,
     draft: VercelBoardConnectionConfig,
     credential: VercelBoardCredential,
-    worker: VercelBoardWorkerSupervisor | undefined,
+    worker: BoardWorker | undefined,
     options: { persist?: boolean } = {},
   ): Promise<VercelBoardConnectResponse> {
     const presence = () => ({
@@ -1985,6 +1989,7 @@ export class BrokerVercelBoardService {
     return {
       id: config.id, url: config.url, transport: config.transport, principal: config.principal, profile: config.profile, channels: config.channels,
       custodianNodeId: config.custodianNodeId, nodeId: this.options.nodeId, state: live.state,
+      ...(live.worker ? { workerPool: this.workers.stats() } : {}),
       ...(live.detail ? { detail: live.detail } : {}), ...(live.fix ? { fix: live.fix } : {}),
       verified: config.verifiedAt !== undefined, ...(config.readOnly === true ? { readOnly: true } : {}), ...(live.lastGoodReadAt ? { lastGoodReadAt: live.lastGoodReadAt } : {}),
       cursors: config.channels.map(channel => {
@@ -2066,6 +2071,8 @@ export class BrokerVercelBoardService {
         id: config.id, url: config.url, transport: config.transport, principal: config.principal, profile: config.profile, channels: config.channels,
         custodianNodeId: config.custodianNodeId, nodeId: this.options.nodeId,
         state: "stopped",
+        ...(config.paused ? { paused: true } : {}),
+        ...(config.transport === "vercel_api" ? { workerPool: this.workers.stats() } : {}),
         verified: config.verifiedAt !== undefined,
         cursors: config.channels.map(channel => ({
           channel,
