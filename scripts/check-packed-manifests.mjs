@@ -8,6 +8,8 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { gunzipSync } from "node:zlib";
 
+import { MINIMUM_BUN_VERSION } from "../packages/cli/bin/bun-preflight.mjs";
+
 const DEPENDENCY_SECTIONS = [
   "dependencies",
   "devDependencies",
@@ -277,10 +279,14 @@ function auditTarball(tarballPath, packageDir = repoRoot) {
     (FORBIDDEN_PACKED_PREFIXES[pkg.name] ?? []).some((prefix) => entry.startsWith(prefix)),
   );
 
+  const dependencyFailures = findPublishDependencyFailures(pkg);
+  if (PUBLISHED_WORKSPACE_PACKAGES.includes(pkg.name) && pkg.engines?.bun !== `>=${MINIMUM_BUN_VERSION}`) {
+    dependencyFailures.push(`expected engines.bun >=${MINIMUM_BUN_VERSION}, got ${pkg.engines?.bun}`);
+  }
   return {
     name: pkg.name,
     leaks: findWorkspaceLeaks(pkg),
-    dependencyFailures: findPublishDependencyFailures(pkg),
+    dependencyFailures,
     missingFiles,
     forbiddenFiles,
     footprint,

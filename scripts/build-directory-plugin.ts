@@ -25,7 +25,7 @@ const manifest = {
         logo: "./assets/logo.svg", composerIcon: "./assets/logo.svg",
         supportURL: new URL("/contact", homepage).href,
         privacyPolicyURL: new URL("/privacy", homepage).href,
-        longDescription: "Review a plan in Canvas, see which sessions need attention in Radar, peek at a session without interrupting it, and claim ready work on a shared Scout board. Requires Bun 1.4.4 or newer. Session and task tools require a compatible local Scout runtime. Session details can enter the conversation. Board changes persist.",
+        longDescription: "Review a plan in Canvas, see which sessions need attention in Radar, peek at a session without interrupting it, and claim ready work on a shared Scout board. Requires Bun 1.5.0 or newer. Session and task tools require a compatible local Scout runtime. Session details can enter the conversation. Board changes persist.",
       },
       onboardingSkill: "./skills/get-started/SKILL.md",
       review,

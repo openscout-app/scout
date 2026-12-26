@@ -30,7 +30,7 @@ import { mock } from "bun:test";
 import * as actualChecks from ${JSON.stringify(checksModule)};
 mock.module(${JSON.stringify(checksModule)}, () => ({
   ...actualChecks,
-  doctorBunReport: () => ({ version: "1.4.4", minimum: "1.4.4", supported: true, upgrade: "bun upgrade" }),
+  doctorBunReport: () => ({ version: "1.5.0", minimum: "1.5.0", supported: true, upgrade: "bun upgrade" }),
   runDoctorCheck: async (name) => ({
     name,
     state: name === "store" ? ${JSON.stringify(checkState)} : "working",

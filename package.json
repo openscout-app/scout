@@ -3,7 +3,8 @@
   "version": "0.11.3",
   "description": "Your personal agent cloud: a local control plane and mesh network for coding agents",
   "private": true,
-  "packageManager": "bun@1.4.4",
+  "packageManager": "bun@1.5.0",
+  "engines": { "bun": ">=1.5.0" },
   "repository": {
     "type": "git",
     "url": "git+https://github.com/openscout-app/scout.git"
@@ -23,6 +24,7 @@
     "dev": "bun run cli:dev",
     "scout:tui": "bun packages/cli/src/main.ts tui",
     "build": "bun run cli:build",
+    "build:aot": "bun scripts/build-aot.ts",
     "build:plugins": "bun scripts/build-plugins.ts",
     "deploy:plugins": "bun scripts/deploy-plugins.ts",
     "check": "bun run sync-exec:fence && bun run check:core && bun run check:cli-boundaries && bun run check:entry-graphs && bun run check:harness-fence && bun run check:types",
@@ -113,7 +115,6 @@
     "@arach/arc": "^0.4.1",
     "@arach/dewey": "^0.2.0",
     "sharp": "^0.34.5",
-    "typescript": "5.9.3",
-    "typescript-native": "npm:typescript@7.0.2"
+    "typescript": "5.9.3"
   }
 }

@@ -1,5 +1,6 @@
 import { extractInstanceFlag, hasVersionDriftFlag, parseScoutArgv, validateVersionArgs, VERSION_HELP } from "../bin/lifecycle-preflight.mjs";
 import { runCoreBootstrap } from "./cli/core-bootstrap.ts";
+import { resolveCliVersionInfo, resolveCliVersionString } from "./cli/version.ts";
 
 if (process.argv[2] === "hook" && process.argv[3] === "ingest") {
   // Never fail or block harness hook execution when running on the Node fallback.
@@ -12,7 +13,6 @@ try {
   if (parsed.versionRequested) {
     if (parsed.helpRequested) {
       if (parsed.outputMode === "json") {
-        const { resolveCliVersionString } = await import("./cli/version.ts");
         const version = resolveCliVersionString();
         const flags = [
           { name: "--help", takesValue: false },
@@ -54,7 +54,6 @@ try {
         process.stderr.write("scout version --drift requires the Bun CLI runtime.\n");
         process.exitCode = 1;
       } else {
-        const { resolveCliVersionInfo, resolveCliVersionString } = await import("./cli/version.ts");
         if (parsed.outputMode === "json") {
           process.stdout.write(`${JSON.stringify(resolveCliVersionInfo())}\n`);
         } else {

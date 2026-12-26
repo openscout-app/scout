@@ -4,7 +4,7 @@
 
 ## Two installation paths
 
-For daily use, install the CLI with Bun 1.4.4 or newer and have the Codex CLI on PATH. From a fresh source checkout:
+For daily use, install the CLI with Bun 1.5.0 or newer and have the Codex CLI on PATH. From a fresh source checkout:
 
 ```sh
 bun install --frozen-lockfile

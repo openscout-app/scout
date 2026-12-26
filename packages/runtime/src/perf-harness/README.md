@@ -1,6 +1,6 @@
 # Live performance harness
 
-From the checkout root, with Bun 1.4.4+ and either Linux procfs or `lsof`:
+From the checkout root, with Bun 1.5.0+ and either Linux procfs or `lsof`:
 
 ```sh
 bun run perf:soak -- --profile=smoke --save before.json

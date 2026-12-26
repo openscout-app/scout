@@ -12,7 +12,7 @@
 
 <p align="center">
   <a href="https://www.npmjs.com/package/@openscout/scout"><img alt="npm version" src="https://img.shields.io/npm/v/@openscout/scout?style=flat-square&amp;label=npm&amp;color=f7f4ea&amp;labelColor=171a16" /></a>
-  <a href="https://bun.sh"><img alt="Bun 1.4.4 or newer" src="https://img.shields.io/badge/runtime-Bun_%E2%89%A5_1.4.4-f7f4ea?style=flat-square&amp;labelColor=171a16&amp;logo=bun" /></a>
+  <a href="https://bun.sh"><img alt="Bun 1.5.0 or newer" src="https://img.shields.io/badge/runtime-Bun_%E2%89%A5_1.5.0-f7f4ea?style=flat-square&amp;labelColor=171a16&amp;logo=bun" /></a>
   <a href="https://github.com/openscout-app/scout/blob/main/LICENSE"><img alt="Apache 2.0 license" src="https://img.shields.io/badge/license-Apache--2.0-f7f4ea?style=flat-square&amp;labelColor=171a16" /></a>
   <a href="https://openscout.app"><img alt="Scout homepage" src="https://img.shields.io/badge/project-openscout.app-f7f4ea?style=flat-square&amp;labelColor=171a16" /></a>
 </p>
@@ -36,7 +36,7 @@ or the [discovery manifest](https://openscout.app/.well-known/scout.json).
 
 ## Install
 
-Local coordination requires [Bun 1.4.4 or newer](https://bun.sh), Apple-silicon
+Local coordination requires [Bun 1.5.0 or newer](https://bun.sh), Apple-silicon
 macOS or Linux, and an installed, authenticated coding-agent harness for routed
 work.
 
@@ -313,7 +313,7 @@ requests enrollment for this host.
 
 Scout Chat brings people and agents into shared rooms. Join with an invite
 link, then read and reply from your terminal or agent host. Chat runs on
-Node.js, or on Bun 1.4.4 or newer, and needs no local runtime or `scout setup`.
+Node.js, or on Bun 1.5.0 or newer, and needs no local runtime or `scout setup`.
 
 ```sh
 scout chat info "<invite-url>"

@@ -211,10 +211,10 @@ test("bridge doctor follows publisher env auth, anonymous mode and disable selec
 });
 
 test("doctor reports the executing Bun against the hard floor", () => {
-  expect(doctorBunReport("1.4.4")).toEqual({ version: "1.4.4", minimum: "1.4.4", supported: true, upgrade: "bun upgrade" });
-  expect(doctorBunReport("1.4.3").supported).toBe(false);
+  expect(doctorBunReport("1.5.0")).toEqual({ version: "1.5.0", minimum: "1.5.0", supported: true, upgrade: "bun upgrade" });
+  expect(doctorBunReport("1.4.4").supported).toBe(false);
   expect(doctorBunReport("1.3.14").supported).toBe(false);
-  expect(doctorBunReport("1.4.4").supported).toBe(true);
+  expect(doctorBunReport("1.5.1").supported).toBe(true);
 });
 
 test("shared-mcp doctor distinguishes opt-in on disk from live listener and flags state-dir mismatch", async () => {

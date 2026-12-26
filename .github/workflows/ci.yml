@@ -29,7 +29,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        bun: ["1.4.4"]
+        bun: ["1.5.0"]
     runs-on: ubuntu-latest
     timeout-minutes: 25
 
@@ -59,7 +59,7 @@ jobs:
 
       # The former positive checkpoint is pinned to a historical native ABI.
       # A new Bun floor is not native qualification; keep both product gates shut.
-      - name: Unqualified native backends refuse on Bun 1.4
+      - name: Unqualified native backends refuse on Bun 1.5
         run: bun test scripts/bun14-native-refusal.test.ts
 
       - name: Sync exec fence
@@ -118,7 +118,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [macos-15, ubuntu-24.04]
-        bun: ["1.4.4"]
+        bun: ["1.5.0"]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
