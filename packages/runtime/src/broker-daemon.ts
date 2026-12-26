@@ -128,6 +128,8 @@ import { DEFAULT_SUPERVISOR_DEADLINES, flightCompletion, nativeActorName, readAg
 import { SCOUT_NODE_STATE_CALLER_TIER_CAPABILITY, SCOUT_SESSION_INPUT_RECEIPTS_CAPABILITY, SCOUT_SESSION_SEARCH_CAPABILITY } from "@openscout/protocol";
 import type { WorkItemRecord } from "@openscout/protocol";
 import { createScoutRuntime } from "@openscout/adapters";
+import { MeshForwarder } from "@openscout/mesh";
+import { createV2MeshBridge, loadOrCreateV2MeshIdentity } from "./v2-mesh-bridge.js";
 import { invokeLocalEndpointViaV2, isV2StructuredTransport } from "./v2-invocation-bridge.js";
 import { deliverSessionInputViaV2 } from "./v2-session-input-bridge.js";
 import { deliverInPlace, findCodexTranscript, probeInPlace, probeInPlaceConfirmed } from "./in-place/deliver.js";
@@ -3591,17 +3593,30 @@ const sandboxManager = new SandboxManager({
 });
 
 let v2Runtime: ReturnType<typeof createScoutRuntime> | null = null;
+let v2MeshBridge: ReturnType<typeof createV2MeshBridge> | null = null;
 try {
+  const v2MeshIdentity = loadOrCreateV2MeshIdentity(nodeId, join(controlHome, "v2-mesh-identity.json"));
   v2Runtime = createScoutRuntime({
     localNodeId: nodeId,
     storePath: join(controlHome, "v2-routing.sqlite"),
+    forwarder: new MeshForwarder({ identity: v2MeshIdentity }),
     onlyInstalledAcp: false,
+  });
+  const v2MeshListenPort = process.env.OPENSCOUT_V2_MESH_PORT
+    ? Number.parseInt(process.env.OPENSCOUT_V2_MESH_PORT, 10)
+    : undefined;
+  v2MeshBridge = createV2MeshBridge({
+    nodeId,
+    identityFilePath: join(controlHome, "v2-mesh-identity.json"),
+    runtime: v2Runtime,
+    ...(typeof v2MeshListenPort === "number" && Number.isFinite(v2MeshListenPort) ? { listenPort: v2MeshListenPort } : {}),
   });
 } catch (v2BootError) {
   console.warn(
     `[broker] v2 runtime initialized in degraded fallback mode: ${v2BootError instanceof Error ? v2BootError.message : String(v2BootError)}`,
   );
   v2Runtime = null;
+  v2MeshBridge = null;
 }
 
 const localInvocationService = new BrokerLocalInvocationService({
@@ -9149,6 +9164,7 @@ async function shutdownBroker(exitCode = 0, detail = "broker shutdown"): Promise
   meshPeerLinks?.stop();
   memoryRadar.close();
   await nativePermissions.close().catch(() => undefined);
+  await v2MeshBridge?.shutdown().catch(() => undefined);
   await v2Runtime?.shutdown().catch(() => undefined);
   await slackWorkerSupervisor?.stop();
   await observerSupervisor.stop();
