@@ -57,8 +57,15 @@ function scratch(): string {
   return dir;
 }
 
+// A worker killed by a crash test never runs its exit hook. Keep its home
+// under a directory owned by the test, removed after the worker stops.
+function workerEnv(): NodeJS.ProcessEnv {
+  const dir = scratch();
+  return { ...process.env, TMPDIR: dir, TMP: dir, TEMP: dir };
+}
+
 function memoryWorker(options: { restartBackoffMs?: number } = {}) {
-  const worker = new VercelBoardWorkerSupervisor({ target: { kind: "memory" }, profile: "scout", can: CAN, credential: null }, { node: NODE!, restartBackoffMs: options.restartBackoffMs ?? 0 });
+  const worker = new VercelBoardWorkerSupervisor({ target: { kind: "memory" }, profile: "scout", can: CAN, credential: null }, { node: NODE!, env: workerEnv(), restartBackoffMs: options.restartBackoffMs ?? 0 });
   cleanup.push(() => worker.stop());
   return { worker, transport: new VercelBoardWorkerTransport(worker) };
 }
@@ -72,7 +79,7 @@ async function until(predicate: () => boolean) {
 }
 
 function pooledWorkers() {
-  const pool = new VercelBoardWorkerPool({ node: NODE!, idleTimeoutMs: 50, restartBackoffMs: 100 });
+  const pool = new VercelBoardWorkerPool({ node: NODE!, env: workerEnv(), idleTimeoutMs: 50, restartBackoffMs: 100 });
   cleanup.push(() => pool.stop());
   const connect = (key: string, fields: Partial<VercelBoardWorkerInput> = {}) => pool.connect({
     target: { kind: "memory" }, credential: { backend: "env", key }, readToken: async () => "test-token-" + key,
@@ -227,7 +234,7 @@ run("a restart waits out its backoff, and a call refused meanwhile was never sen
 });
 
 run("a team-board worker refuses to start without VERCEL_BOARD_TOKEN, and says how it must be started", async () => {
-  const worker = new VercelBoardWorkerSupervisor({ target: { kind: "vercel", team: "team_test", board: "scout" }, profile: "scout", can: CAN, credential: null }, { node: NODE!, env: { ...process.env, VERCEL_BOARD_TOKEN: "must-not-pass" } });
+  const worker = new VercelBoardWorkerSupervisor({ target: { kind: "vercel", team: "team_test", board: "scout" }, profile: "scout", can: CAN, credential: null }, { node: NODE!, env: { ...workerEnv(), VERCEL_BOARD_TOKEN: "must-not-pass" } });
   cleanup.push(() => worker.stop());
   const error = await worker.start().then(() => undefined, error => error);
   expect(error).toBeInstanceOf(VercelBoardHttpError);
@@ -244,7 +251,7 @@ run("a secret_cli credential starts the worker under secret run; the runtime pas
   chmodSync(fake, 0o700);
   const worker = new VercelBoardWorkerSupervisor(
     { target: { kind: "vercel", team: "team_test", board: "scout" }, profile: "scout", can: CAN, credential: { backend: "secret_cli", key: "scout-vercel" } },
-    { node: NODE!, secretExecutable: fake, env: { ...process.env, VERCEL_BOARD_TOKEN: "leaked-from-runtime" } },
+    { node: NODE!, secretExecutable: fake, env: { ...workerEnv(), VERCEL_BOARD_TOKEN: "leaked-from-runtime" } },
   );
   cleanup.push(() => worker.stop());
   await expect(worker.start()).rejects.toMatchObject({ code: "worker_unavailable" });
@@ -268,7 +275,8 @@ function serviceHarness(vercelBoardWorker: ConstructorParameters<typeof BrokerVe
   const records = new Map<string, CollaborationRecord>();
   const deliveries: ScoutDeliverRequest[] = [];
   const service = new BrokerVercelBoardService({
-    nodeId: "node-a", operatorId: "operator", database: db, connectionsDirectory: join(dir, "board"), autoStart: false, vercelBoardWorker,
+    nodeId: "node-a", operatorId: "operator", database: db, connectionsDirectory: join(dir, "board"), autoStart: false,
+    vercelBoardWorker: { env: workerEnv(), ...vercelBoardWorker },
     credentialOptions: { env: { VERCEL_BOARD_TEST_TOKEN: "test-token-0123" } },
     recordWork: async (record, options) => {
       const projected = options?.project?.(records.get(record.id), record) ?? { record };

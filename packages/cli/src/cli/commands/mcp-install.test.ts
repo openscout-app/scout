@@ -2,6 +2,7 @@ import { afterAll, describe, expect, test } from "bun:test";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { testTempDir } from "../../../../runtime/src/test-support/temp-directory.ts";
 
 import { startSharedScoutMcpServer } from "../../mcp/transport/shared-http.ts";
 import { resolveLocalMcpProfile } from "../../mcp/local-tool-profile.ts";
@@ -106,7 +107,7 @@ describe("shared Scout MCP install", () => {
   }
 
   test("refuses on a development instance, since the host configs are global", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "scout-shared-mcp-"));
+    const dir = testTempDir("scout-shared-mcp-");
     const calls: Call[] = [];
     await expect(enableSharedScoutMcp(sharedInput(dir, calls, { instance: { name: "dev2", isProd: false } })))
       .rejects.toThrow('only on the main instance (this is "dev2")');
@@ -115,7 +116,7 @@ describe("shared Scout MCP install", () => {
   });
 
   test("takes back its opt-in and changes no host when the server never answers", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "scout-shared-mcp-"));
+    const dir = testTempDir("scout-shared-mcp-");
     const calls: Call[] = [];
     let sawOptIn = false;
     await expect(enableSharedScoutMcp(sharedInput(dir, calls, {
@@ -130,14 +131,14 @@ describe("shared Scout MCP install", () => {
   });
 
   test("keeps an earlier opt-in when the server does not answer this time", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "scout-shared-mcp-"));
+    const dir = testTempDir("scout-shared-mcp-");
     writeSharedMcpOptIn(dir, 43115, 1);
     await expect(enableSharedScoutMcp(sharedInput(dir, [], { waitForServer: async () => false }))).rejects.toThrow();
     expect(readSharedMcpOptIn(dir)?.enabledAt).toBe(1);
   });
 
   test("a failed re-enable leaves a draining opt-in draining", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "scout-shared-mcp-"));
+    const dir = testTempDir("scout-shared-mcp-");
     writeSharedMcpOptIn(dir, 43115, 1);
     drainSharedMcpOptIn(dir);
     let stateWhileWaiting: string | undefined;
@@ -152,7 +153,7 @@ describe("shared Scout MCP install", () => {
   });
 
   test("writes the opt-in, waits for the server, then switches the hosts", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "scout-shared-mcp-"));
+    const dir = testTempDir("scout-shared-mcp-");
     const calls: Call[] = [];
     const lines = await enableSharedScoutMcp(sharedInput(dir, calls, {
       ...parseMcpInstallCommandOptions(["--host", "claude", "--host", "codex", "--profile=work,git"], {}),
@@ -174,7 +175,7 @@ describe("shared Scout MCP install", () => {
   });
 
   test("dry-run writes nothing and shows the commands", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "scout-shared-mcp-"));
+    const dir = testTempDir("scout-shared-mcp-");
     const calls: Call[] = [];
     const lines = await enableSharedScoutMcp(sharedInput(dir, calls, {
       dryRun: true,
@@ -190,7 +191,7 @@ describe("shared Scout MCP install", () => {
   });
 
   test("dry-run distinguishes opt-in on disk from a live listening server", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "scout-shared-mcp-"));
+    const dir = testTempDir("scout-shared-mcp-");
     writeSharedMcpOptIn(dir, { port: 43115, profile: "default" }, 1);
 
     const downLines = await enableSharedScoutMcp(sharedInput(dir, [], {
@@ -210,7 +211,7 @@ describe("shared Scout MCP install", () => {
   });
 
   test("discovers running service state directory and surfaces both directories on mismatch", async () => {
-    const root = mkdtempSync(join(tmpdir(), "scout-shared-mcp-mismatch-"));
+    const root = testTempDir("scout-shared-mcp-mismatch-");
     const cliDir = join(root, ".openscout", "state");
     const serviceDir = join(root, "Library", "Application Support", "OpenScout");
     const { mkdirSync } = await import("node:fs");
@@ -402,7 +403,7 @@ describe("installScoutMcpForHosts for Zed", () => {
   }
 
   function settingsFile(): string {
-    return join(mkdtempSync(join(tmpdir(), "scout-zed-")), "zed", "settings.json");
+    return join(testTempDir("scout-zed-"), "zed", "settings.json");
   }
 
   test("creates the settings file when Zed has none yet", () => {
@@ -491,7 +492,7 @@ describe("installScoutMcpForHosts for Claude Desktop, T3 Code, Cursor, OpenCode,
   const noopRun = () => ({ status: 0, stdout: "", stderr: "" });
 
   test("merges mcpServers.scout with full UI profile into T3 Code and Claude Desktop configs and saves backups", () => {
-    const dir = mkdtempSync(join(tmpdir(), "scout-t3-claude-"));
+    const dir = testTempDir("scout-t3-claude-");
     const t3Path = join(dir, "t3-settings.json");
     const desktopPath = join(dir, "claude_desktop_config.json");
     writeFileSync(t3Path, JSON.stringify({ providerInstances: { claudeAgent: { enabled: true } } }, null, 2));
@@ -533,7 +534,7 @@ describe("installScoutMcpForHosts for Claude Desktop, T3 Code, Cursor, OpenCode,
   });
 
   test("installs OpenCode mcp.scout and Hermes YAML mcp_servers.scout while preserving comments", () => {
-    const dir = mkdtempSync(join(tmpdir(), "scout-oc-hermes-"));
+    const dir = testTempDir("scout-oc-hermes-");
     const ocPath = join(dir, "opencode.json");
     const hermesPath = join(dir, "config.yaml");
     writeFileSync(
@@ -634,7 +635,7 @@ describe("installScoutMcpForHosts for Claude Desktop, T3 Code, Cursor, OpenCode,
     });
 
     // Legacy shared opt-in file without explicit profile field preserves "default" on re-run.
-    const legacyDir = mkdtempSync(join(tmpdir(), "scout-legacy-shared-"));
+    const legacyDir = testTempDir("scout-legacy-shared-");
     writeSharedMcpOptIn(legacyDir, 43115, 1);
     const legacyLines = await enableSharedScoutMcp({
       env: cleanEnv,
@@ -650,7 +651,7 @@ describe("installScoutMcpForHosts for Claude Desktop, T3 Code, Cursor, OpenCode,
     expect(legacyLines[0]).toContain("profile: default");
 
     // Environment-only OPENSCOUT_MCP_PROFILE (e.g. via scout setup without pre-parsed profile) overrides defaults.
-    const envDir = mkdtempSync(join(tmpdir(), "scout-env-profile-"));
+    const envDir = testTempDir("scout-env-profile-");
     const envOcPath = join(envDir, "opencode.json");
     const envT3Path = join(envDir, "t3.json");
     const envCalls: Call[] = [];
@@ -675,7 +676,7 @@ describe("installScoutMcpForHosts for Claude Desktop, T3 Code, Cursor, OpenCode,
     expect(JSON.parse(readFileSync(envOcPath, "utf8")).mcp.scout.environment.OPENSCOUT_MCP_PROFILE).toBe("full");
     expect(JSON.parse(readFileSync(envT3Path, "utf8")).mcpServers.scout.env.OPENSCOUT_MCP_PROFILE).toBe("full");
 
-    const envSharedDir = mkdtempSync(join(tmpdir(), "scout-env-shared-"));
+    const envSharedDir = testTempDir("scout-env-shared-");
     const envSharedLines = await enableSharedScoutMcp({
       env: { ...cleanEnv, OPENSCOUT_MCP_PROFILE: "full" },
       hosts: ["codex"],
@@ -689,7 +690,7 @@ describe("installScoutMcpForHosts for Claude Desktop, T3 Code, Cursor, OpenCode,
     expect(envSharedLines[0]).toContain("profile: full");
 
     // Explicit --profile overrides an invalid OPENSCOUT_MCP_PROFILE in --shared mode without throwing.
-    const overrideSharedDir = mkdtempSync(join(tmpdir(), "scout-override-shared-"));
+    const overrideSharedDir = testTempDir("scout-override-shared-");
     const overrideSharedLines = await enableSharedScoutMcp({
       env: { ...cleanEnv, OPENSCOUT_MCP_PROFILE: "invalid" },
       profile: resolveLocalMcpProfile("full"),

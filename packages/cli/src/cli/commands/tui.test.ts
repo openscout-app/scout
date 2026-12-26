@@ -1,6 +1,6 @@
-import { chmodSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { chmodSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { testTempDir } from "../../../../runtime/src/test-support/temp-directory.ts";
 
 import { describe, expect, test } from "bun:test";
 
@@ -12,10 +12,6 @@ import {
   resolveScoutTuiLaunch,
   runTuiCommand,
 } from "./tui.ts";
-
-function tempDir(prefix: string): string {
-  return mkdtempSync(join(tmpdir(), prefix));
-}
 
 function writeExecutable(path: string): string {
   mkdirSync(join(path, ".."), { recursive: true });
@@ -52,7 +48,7 @@ describe("scout tui", () => {
   });
 
   test("prefers SCOUT_TUI_BIN when it is executable", () => {
-    const dir = tempDir("openscout-tui-bin-");
+    const dir = testTempDir("openscout-tui-bin-");
     const bin = writeExecutable(join(dir, "scout-tui"));
     expect(resolveScoutTuiLaunch({
       env: { SCOUT_TUI_BIN: bin, PATH: "" },
@@ -61,7 +57,7 @@ describe("scout tui", () => {
   });
 
   test("uses the checkout release binary before cargo run", () => {
-    const root = tempDir("openscout-tui-checkout-");
+    const root = testTempDir("openscout-tui-checkout-");
     mkdirSync(join(root, "crates/scout-tui"), { recursive: true });
     writeFileSync(join(root, "crates/scout-tui/Cargo.toml"), "[package]\nname = \"scout-tui\"\n");
     const bin = writeExecutable(join(root, "target/release/scout-tui"));
@@ -72,7 +68,7 @@ describe("scout tui", () => {
   });
 
   test("falls back to cargo run from a checkout without a built binary", () => {
-    const root = tempDir("openscout-tui-cargo-");
+    const root = testTempDir("openscout-tui-cargo-");
     mkdirSync(join(root, "crates/scout-tui"), { recursive: true });
     mkdirSync(join(root, "scripts"), { recursive: true });
     writeFileSync(join(root, "crates/scout-tui/Cargo.toml"), "[package]\nname = \"scout-tui\"\n");
@@ -81,7 +77,7 @@ describe("scout tui", () => {
       env: { PATH: "" },
       cwd: root,
       appBundles: [],
-      supportDirectory: tempDir("openscout-tui-support-"),
+      supportDirectory: testTempDir("openscout-tui-support-"),
     })).toEqual({
       kind: "cargo",
       command: cargo,
@@ -97,7 +93,7 @@ describe("scout tui", () => {
   });
 
   test("rejects --json and launches the resolved binary with passthrough args", async () => {
-    const dir = tempDir("openscout-tui-run-");
+    const dir = testTempDir("openscout-tui-run-");
     const bin = writeExecutable(join(dir, "scout-tui"));
     const jsonContext = createScoutCommandContext({
       env: { SCOUT_TUI_BIN: bin },

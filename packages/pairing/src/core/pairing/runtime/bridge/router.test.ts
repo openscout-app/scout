@@ -4,6 +4,7 @@ import { SessionRegistryError } from "@openscout/agent-sessions";
 import { appendFileSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { testTempDir } from "../../../../../../runtime/src/test-support/temp-directory.ts";
 
 import type { Bridge } from "./bridge.ts";
 import { readTranscriptReplay, REPLAY_BYTES } from "../../../mobile/transcript-page.ts";
@@ -171,7 +172,7 @@ describe("bridgeRouter sync compatibility", () => {
     const previousWebEntry = process.env.OPENSCOUT_WEB_SERVER_ENTRY;
     process.env.OPENSCOUT_WEB_SERVER_ENTRY = "";
     const previousFetch = globalThis.fetch;
-    process.env.OPENSCOUT_HOME = mkdtempSync(join(tmpdir(), "openscout-router-test-"));
+    process.env.OPENSCOUT_HOME = testTempDir("openscout-router-test-");
     delete process.env.OPENSCOUT_BROKER_HOST;
     process.env.SCOUT_RTC_PORT = "18090";
     globalThis.fetch = (async () => {
@@ -220,7 +221,7 @@ describe("bridgeRouter sync compatibility", () => {
     const previousHost = process.env.OPENSCOUT_HOST;
     const previousRtcPort = process.env.SCOUT_RTC_PORT;
     const previousFetch = globalThis.fetch;
-    process.env.OPENSCOUT_HOME = mkdtempSync(join(tmpdir(), "openscout-router-test-"));
+    process.env.OPENSCOUT_HOME = testTempDir("openscout-router-test-");
     delete process.env.OPENSCOUT_BROKER_HOST;
     process.env.OPENSCOUT_HOST = "192.0.2.10";
     process.env.SCOUT_RTC_PORT = "18091";
@@ -264,7 +265,7 @@ describe("bridgeRouter sync compatibility", () => {
     const previousHost = process.env.OPENSCOUT_HOST;
     const previousRtcPort = process.env.SCOUT_RTC_PORT;
     const previousFetch = globalThis.fetch;
-    process.env.OPENSCOUT_HOME = mkdtempSync(join(tmpdir(), "openscout-router-test-"));
+    process.env.OPENSCOUT_HOME = testTempDir("openscout-router-test-");
     delete process.env.OPENSCOUT_BROKER_HOST;
     process.env.OPENSCOUT_HOST = "127.0.0.1";
     process.env.SCOUT_RTC_PORT = "18092";
@@ -297,7 +298,7 @@ describe("bridgeRouter sync compatibility", () => {
     const previousHost = process.env.OPENSCOUT_HOST;
     const previousRtcPort = process.env.SCOUT_RTC_PORT;
     const previousFetch = globalThis.fetch;
-    process.env.OPENSCOUT_HOME = mkdtempSync(join(tmpdir(), "openscout-router-test-"));
+    process.env.OPENSCOUT_HOME = testTempDir("openscout-router-test-");
     delete process.env.OPENSCOUT_BROKER_HOST;
     process.env.OPENSCOUT_HOST = "192.0.2.11";
     process.env.SCOUT_RTC_PORT = "18093";
@@ -326,7 +327,7 @@ describe("bridgeRouter sync compatibility", () => {
     const previousHost = process.env.OPENSCOUT_HOST;
     const previousRtcPort = process.env.SCOUT_RTC_PORT;
     const previousFetch = globalThis.fetch;
-    process.env.OPENSCOUT_HOME = mkdtempSync(join(tmpdir(), "openscout-router-test-"));
+    process.env.OPENSCOUT_HOME = testTempDir("openscout-router-test-");
     delete process.env.OPENSCOUT_BROKER_HOST;
     process.env.OPENSCOUT_HOST = "192.0.2.12";
     process.env.SCOUT_RTC_PORT = "18094";

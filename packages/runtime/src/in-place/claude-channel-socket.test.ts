@@ -59,10 +59,14 @@ test("session ids are checked, and the socket is named by a short hash that fits
   const path = claudeChannelSocketPath(SESSION, { OPENSCOUT_CLAUDE_CHANNEL_DIR: "/tmp/x" })!;
   expect(path).toMatch(/^\/tmp\/x\/[0-9a-f]{16}\.sock$/u);
   expect(claudeChannelSocketPath(OTHER, { OPENSCOUT_CLAUDE_CHANNEL_DIR: "/tmp/x" })).not.toBe(path);
-  // The longest dev-instance home in use stays within the limit.
-  const env = { HOME: "/Users/someone", OPENSCOUT_INSTANCE: "dev-scout-interconnection-architecture" };
-  const long = claudeChannelSocketPath(SESSION, env)!;
-  expect(long).toContain("/run/cc/");
+  // Pin the instance root so a long runner home cannot change the socket budget.
+  const instance = "dev-scout-interconnection-architecture";
+  const root = join("/Users/tester/.openscout/state/instances", instance);
+  const long = claudeChannelSocketPath(SESSION, {
+    OPENSCOUT_INSTANCE: instance,
+    OPENSCOUT_INSTANCE_ROOT: root,
+  })!;
+  expect(long).toStartWith(join(root, "run", "cc") + "/");
   expect(Buffer.byteLength(long)).toBeLessThanOrEqual(103);
 });
 

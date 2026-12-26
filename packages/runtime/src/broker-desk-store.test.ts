@@ -1,17 +1,13 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync, mkdirSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { testTempDir } from "./test-support/temp-directory.js";
 import { Readable } from "node:stream";
 import { BrokerDeskStore } from "./broker-desk-store.js";
 import { handleDeskRoute, type DeskHttpDeps } from "./broker-desk-http.js";
 import { discoverDeskRoutines, parseDeskRoutineManifest } from "./desk-routines.js";
 import { runInQuickJS } from "./task-callback-sandbox-engine.js";
 import type { RuntimeHttpRequestLike, RuntimeHttpResponseLike } from "./portable-types.js";
-
-function makeTempDir(prefix: string): string {
-  return mkdtempSync(join(tmpdir(), prefix));
-}
 
 async function invokeDeskHttp(
   deps: DeskHttpDeps,
@@ -59,7 +55,7 @@ async function invokeDeskHttp(
 
 describe("BrokerDeskStore & Desk HTTP conduit", () => {
   test("publishes idempotent callouts, prunes expired ones, and persists across reloads", () => {
-    const dir = makeTempDir("scout-desk-store-");
+    const dir = testTempDir("scout-desk-store-");
     let now = 1_700_000_000_000;
     const store = new BrokerDeskStore(dir, { now: () => now });
 
@@ -94,7 +90,7 @@ describe("BrokerDeskStore & Desk HTTP conduit", () => {
   });
 
   test("upserts and clears idempotent loose ends via HTTP and notifies on change", async () => {
-    const dir = makeTempDir("scout-desk-http-");
+    const dir = testTempDir("scout-desk-http-");
     const store = new BrokerDeskStore(dir);
     const changes: Array<{ kind: string; key?: string }> = [];
     const deps: DeskHttpDeps = { store, onChanged: (change) => changes.push(change) };
@@ -137,7 +133,7 @@ describe("BrokerDeskStore & Desk HTTP conduit", () => {
   });
 
   test("parses Eve-aligned AGENT.md manifests and discovers local routines", () => {
-    const dir = makeTempDir("scout-desk-routines-");
+    const dir = testTempDir("scout-desk-routines-");
     const coachDir = join(dir, "morning-coach");
     mkdirSync(coachDir, { recursive: true });
     writeFileSync(join(coachDir, "AGENT.md"), `---

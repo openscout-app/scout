@@ -4,6 +4,7 @@ import { EventEmitter } from "node:events";
 import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { testTempDir } from "./test-support/temp-directory.js";
 
 import { deriveOpenScoutInstanceLayout } from "./instance.js";
 import {
@@ -30,7 +31,7 @@ import {
 
 describe("shared MCP opt-in", () => {
   test("round-trips, and feeds the launch environment only while it exists", () => {
-    const dir = mkdtempSync(join(tmpdir(), "scout-shared-mcp-"));
+    const dir = testTempDir("scout-shared-mcp-");
     expect(readSharedMcpOptIn(dir)).toBeNull();
     expect(sharedMcpLaunchEnvironment(dir)).toEqual({});
 
@@ -49,7 +50,7 @@ describe("shared MCP opt-in", () => {
   });
 
   test("an unreadable or portless file counts as off", () => {
-    const dir = mkdtempSync(join(tmpdir(), "scout-shared-mcp-"));
+    const dir = testTempDir("scout-shared-mcp-");
     writeFileSync(sharedMcpOptInPath(dir), "{not json");
     expect(readSharedMcpOptIn(dir)).toBeNull();
     writeFileSync(sharedMcpOptInPath(dir), JSON.stringify({ port: "43115" }));
@@ -57,7 +58,7 @@ describe("shared MCP opt-in", () => {
   });
 
   test("the port follows the instance: 43115 on the main instance, offset in a dev block", () => {
-    const home = mkdtempSync(join(tmpdir(), "scout-shared-mcp-home-"));
+    const home = testTempDir("scout-shared-mcp-home-");
     expect(sharedMcpPort({ HOME: home })).toBe(43115);
     const env = { HOME: home, OPENSCOUT_INSTANCE: "dev1" };
     const dev = sharedMcpPort(env);
@@ -71,7 +72,7 @@ describe("draining the shared server", () => {
   const clients = (dir: string) => sharedMcpClientsDirectory(dir);
 
   test("registered clients are listed while alive, and exited ones are cleared", () => {
-    const dir = mkdtempSync(join(tmpdir(), "scout-shared-mcp-"));
+    const dir = testTempDir("scout-shared-mcp-");
     expect(liveSharedMcpClients(dir)).toEqual([]);
     registerSharedMcpClient(clients(dir), 300);
     registerSharedMcpClient(clients(dir), 200);
@@ -82,7 +83,7 @@ describe("draining the shared server", () => {
   });
 
   test("off for new launches at once, removed only when no registered client is alive", () => {
-    const dir = mkdtempSync(join(tmpdir(), "scout-shared-mcp-"));
+    const dir = testTempDir("scout-shared-mcp-");
     expect(drainSharedMcpOptIn(dir)).toBe(false);
     writeSharedMcpOptIn(dir, 43115);
     registerSharedMcpClient(clients(dir), 200);
@@ -101,7 +102,7 @@ describe("draining the shared server", () => {
   });
 
   test("a drain with no client left still waits out the grace, for launches that have not registered yet", () => {
-    const dir = mkdtempSync(join(tmpdir(), "scout-shared-mcp-"));
+    const dir = testTempDir("scout-shared-mcp-");
     writeSharedMcpOptIn(dir, 43115);
     drainSharedMcpOptIn(dir, 1_000);
     expect(readSharedMcpOptIn(dir)).toMatchObject({ state: "draining", drainingSince: 1_000 });
@@ -114,7 +115,7 @@ describe("draining the shared server", () => {
   });
 
   test("a re-enable that lands while the clients are listed wins over the drain", () => {
-    const dir = mkdtempSync(join(tmpdir(), "scout-shared-mcp-"));
+    const dir = testTempDir("scout-shared-mcp-");
     writeSharedMcpOptIn(dir, 43115);
     drainSharedMcpOptIn(dir, 1_000);
     registerSharedMcpClient(clients(dir), 200);
@@ -127,13 +128,13 @@ describe("draining the shared server", () => {
   });
 
   test("an opt-in that is on is never removed, even with no clients", () => {
-    const dir = mkdtempSync(join(tmpdir(), "scout-shared-mcp-"));
+    const dir = testTempDir("scout-shared-mcp-");
     writeSharedMcpOptIn(dir, 43115);
     expect(settleSharedMcpOptIn(dir, { isAlive: alive([]) })?.state).toBe("on");
   });
 
   test("turning it back on while draining keeps the start time and selected profile", () => {
-    const dir = mkdtempSync(join(tmpdir(), "scout-shared-mcp-"));
+    const dir = testTempDir("scout-shared-mcp-");
     writeSharedMcpOptIn(dir, { port: 43115, profile: "work" }, 5);
     drainSharedMcpOptIn(dir);
     writeSharedMcpOptIn(dir, 43115, 9);

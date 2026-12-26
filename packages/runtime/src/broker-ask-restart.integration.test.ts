@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AgentEndpoint, DeliveryIntent, FlightRecord, MessageRecord, ScoutDeliverResponse } from "@openscout/protocol";
@@ -102,7 +102,10 @@ for (const signal of ["SIGTERM", "SIGKILL"] as const) {
         target: { kind: "binding_ref", ref: ask.message!.id }, intent: "tell", body: "The delayed answer survived.",
       };
       const proofs = await Promise.all([1,2,3].map(() => broker.adminHeaders(baseUrl, "POST", "/v1/deliver", JSON.stringify(reply))));
-      writeFileSync(gate, JSON.stringify({body: reply, proofs}));
+      // The worker starts reading as soon as the gate exists. Publish only complete JSON.
+      const pending = join(root, "reply-gate.pending");
+      writeFileSync(pending, JSON.stringify({ body: reply, proofs }));
+      renameSync(pending, gate);
       expect(await worker.exited, await new Response(worker.stderr).text()).toBe(0);
       const completed = await broker.waitFor(current, value => value.flight.state === "completed");
       expect(completed.flight).toMatchObject({ id: before.id, state: "completed", output: "The delayed answer survived." });
