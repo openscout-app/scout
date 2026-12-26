@@ -354,7 +354,7 @@ describe("coordinated updates", () => {
 
   test("Linux checks the required Bun version before changing the package", async () => {
     const host = await linuxService();
-    host.deps.fetch = async () => Response.json({ "dist-tags": { latest: "1.0.0" }, versions: { "1.0.0": { engines: { bun: ">=1.4.4" } } } });
+    host.deps.fetch = async () => Response.json({ "dist-tags": { latest: "1.0.0" }, versions: { "1.0.0": { engines: { bun: ">=1.5.0" } } } });
     host.deps.all.run = () => ({ status: 0, stdout: "1.4.2", stderr: "" });
     const apply = harness();
     await runUpdateCommand(apply.context, [], host.deps);

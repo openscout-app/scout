@@ -41,7 +41,7 @@ into a package here first.
   must not hang.
 - Scout assumes trusted local users and agents. Do not claim enterprise,
   compliance, or multi-tenant readiness.
-- Use Bun 1.4.4 or newer.
+- Use Bun 1.5.0 or newer.
 
 ## Test against your own instance
 

@@ -1,6 +1,17 @@
 import { isolateStdioProcessGroup, ownedStdioProcessCleanup } from "../local/owned-stdio-process.js";
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
+import { constants as osConstants } from "node:os";
 import type { Subprocess } from "bun";
+
+const SIGNAL_NAME_BY_NUMBER = new Map<number, NodeJS.Signals>(
+  Object.entries(osConstants.signals).map(([name, num]) => [num, name as NodeJS.Signals]),
+);
+
+function normalizeBunSignal(signal: NodeJS.Signals | number | null): NodeJS.Signals | null {
+  if (signal === null) return null;
+  if (typeof signal === "string") return signal;
+  return SIGNAL_NAME_BY_NUMBER.get(signal) ?? null;
+}
 
 type RuntimeKind = "bun" | "node";
 
@@ -93,8 +104,8 @@ function wrapBunProcess(child: Subprocess<"pipe", "pipe", "pipe">): HarnessProce
     },
     onExit(handler) {
       child.exited.then(
-        (code) => handler(code, child.signalCode),
-        () => handler(child.exitCode, child.signalCode),
+        (code) => handler(code, normalizeBunSignal(child.signalCode)),
+        () => handler(child.exitCode, normalizeBunSignal(child.signalCode)),
       );
     },
     readStdoutLines(onLine, onEnd) {

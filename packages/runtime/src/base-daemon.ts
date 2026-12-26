@@ -251,13 +251,21 @@ function runtimeEntrypoint(config: BrokerServiceConfig): string {
 
 // Only substitute a packaged entry. Keep the runtime wrapper (including
 // source checkout selection) unchanged unless the opt-in artifact is usable.
-function sharedRuntimeEntry(entry: string, flag = process.env.OPENSCOUT_USE_AOT, version = process.versions.bun): string {
-  if (flag !== "1" || !version || !entry.endsWith(".mjs") || !Bun.semver.satisfies(version, ">=1.5.0")) return entry;
+// Bun 1.5 requires `--aot-program-file <path>` to execute a shared-runtime .aot.
+function sharedRuntimeLaunchArgs(
+  entry: string,
+  fallbackArgs: string[],
+  flag = process.env.OPENSCOUT_USE_AOT,
+  version = process.versions.bun,
+): string[] {
+  if (flag !== "1" || !version || !entry.endsWith(".mjs") || !Bun.semver.satisfies(version, ">=1.5.0")) {
+    return fallbackArgs;
+  }
   const artifact = entry.slice(0, -4) + ".aot";
   try {
-    return statSync(artifact).isFile() ? artifact : entry;
+    return statSync(artifact).isFile() ? ["--aot-program-file", artifact] : fallbackArgs;
   } catch {
-    return entry;
+    return fallbackArgs;
   }
 }
 
@@ -290,8 +298,7 @@ function spawnBrokerWithHosts(hosts: string[], executable: string): void {
   const stdout = logFile("broker.stdout.log");
   const stderr = logFile("broker.stderr.log");
   const entry = join(config.runtimePackageDir, "dist/runtime/broker-daemon.mjs");
-  const selected = sharedRuntimeEntry(entry);
-  const args = selected === entry ? ["run", runtimeEntrypoint(config), "broker"] : [selected];
+  const args = sharedRuntimeLaunchArgs(entry, ["run", runtimeEntrypoint(config), "broker"]);
   brokerProcess = spawn(executable, args, {
     argv0: BROKER_PROCESS_NAME,
     cwd: config.runtimePackageDir,
@@ -788,7 +795,7 @@ function resolvePairingControllerCommand(): PairingControllerCommand | null {
     return { command: entrypoint, args: [], cwd: setupCwd };
   }
   const bun = resolveBunExecutable();
-  return bun ? { command: bun.path, args: [sharedRuntimeEntry(entrypoint)], cwd: setupCwd } : null;
+  return bun ? { command: bun.path, args: sharedRuntimeLaunchArgs(entrypoint, [entrypoint]), cwd: setupCwd } : null;
 }
 
 async function waitForPairingProcessExit(pid: number): Promise<boolean> {
