@@ -127,6 +127,7 @@ import { createSignedNodeCardCache } from "./signed-node-card-cache.js";
 import { DEFAULT_SUPERVISOR_DEADLINES, flightCompletion, nativeActorName, readAgentThreadPin, SCOUT_COMPLETION_CAPABILITY, threadArchivedAt } from "@openscout/protocol";
 import { SCOUT_NODE_STATE_CALLER_TIER_CAPABILITY, SCOUT_SESSION_INPUT_RECEIPTS_CAPABILITY, SCOUT_SESSION_SEARCH_CAPABILITY } from "@openscout/protocol";
 import type { WorkItemRecord } from "@openscout/protocol";
+import { deliverSessionInputViaV2 } from "./v2-session-input-bridge.js";
 import { deliverInPlace, findCodexTranscript, probeInPlace, probeInPlaceConfirmed } from "./in-place/deliver.js";
 import { NativePermissionRequests } from "./native-permission.js";
 import { isolatedCodexPermissionMetadata } from "./permission-policy.js";
@@ -5450,7 +5451,10 @@ const deliveryAcceptanceService: BrokerDeliveryAcceptanceService = new BrokerDel
     for (const peer of peers) if (peer.id !== nodeId && !peer.capabilities?.includes(SCOUT_TASKS_CAPABILITY))
       throw new Error(`target runtime does not advertise ${SCOUT_TASKS_CAPABILITY}; upgrade it before dispatch`);
   },
-  submitSessionInput: input => deliverInPlace({ ...input, requireExactHarness: true }),
+  submitSessionInput: input => deliverSessionInputViaV2(input, {
+    nodeId,
+    fallbackSubmit: next => deliverInPlace({ ...next, requireExactHarness: true }),
+  }),
   upsertSessionInputActor: upsertActorDurably,
   commandAdmission,
   readAcceptedMessage: id => runtime.readMessage(id),
