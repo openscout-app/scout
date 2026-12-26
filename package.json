@@ -34,6 +34,8 @@
     "gate:spine": "bun ./scripts/gate-spine.ts",
     "spine:replay": "bun ./packages/runtime/src/spine/replay-cli.ts",
     "check:types": "bun run --cwd packages/protocol check && bun run --cwd packages/client check && bun run --cwd packages/agent-sessions check && bun run --cwd packages/runtime check && bun run --cwd packages/session-trace check && bun run --cwd packages/pairing check && bun run --cwd packages/cli check && bun run --cwd packages/mesh-extension check",
+    "check:v2": "bun run scripts/check-v2-boundaries.ts && bun run --cwd packages/core check && bun run --cwd packages/mesh check && bun run --cwd packages/adapters check",
+    "test:v2": "bun run check:v2 && bun test packages/core/src packages/mesh/src packages/adapters/src",
     "check:docs": "bun scripts/check-agent-docs.ts",
     "check:presentation": "bun run check:docs && node scripts/check-public-repo-presentation.mjs",
     "diagram:readme": "node scripts/render-readme-diagram.mjs",

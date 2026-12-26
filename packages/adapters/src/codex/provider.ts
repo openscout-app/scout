@@ -1,0 +1,140 @@
+// @openscout/adapters — Harness #2 (Codex) provider.
+// Respects CODEX_HOME, uses bounded 32KB head reads, and prevents cold thread/resume
+// whenever an external unowned Codex process holds the thread.
+
+import { execFileSync } from "node:child_process";
+import { existsSync, readdirSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import type { HarnessIdentity, HarnessProvider, NormalizedDeliveryRequest, Session } from "@openscout/core";
+import { isExecutableAvailable } from "../bridge/agent-session-transport.js";
+import { readFirstJsonlCwdBounded } from "../claude/provider.js";
+
+export interface CodexProviderOptions {
+  readonly codexHome?: string;
+  readonly isOwnedPid?: (pid: number) => boolean;
+  readonly findExternalPids?: (nativeId: string) => readonly number[];
+}
+
+export class CodexProvider implements HarnessProvider {
+  readonly harness = "codex";
+  private readonly codexHome: string;
+  private readonly isOwnedPid: (pid: number) => boolean;
+  private readonly findExternalPids: (nativeId: string) => readonly number[];
+
+  constructor(options: CodexProviderOptions = {}) {
+    this.codexHome = options.codexHome ?? process.env.CODEX_HOME ?? join(homedir(), ".codex");
+    this.isOwnedPid = options.isOwnedPid ?? (() => false);
+    this.findExternalPids = options.findExternalPids ?? defaultFindCodexPids;
+  }
+
+  async isInstalled(): Promise<boolean> {
+    return isExecutableAvailable({
+      command: "codex",
+      envOverrides: ["OPENSCOUT_CODEX_BIN", "SCOUT_CODEX_BIN", "CODEX_BIN"],
+    });
+  }
+
+  async identify(session: Session, _req?: NormalizedDeliveryRequest): Promise<HarnessIdentity | null> {
+    if (session.harness && session.harness !== "codex") return null;
+
+    if (!session.nativeId && !session.id) {
+      if (session.harness !== "codex") return null;
+      return {
+        harness: "codex",
+        confidence: "explicit",
+        nativeId: null,
+        nativeHome: this.codexHome,
+        resumable: false,
+        livePids: [],
+        externalLivePids: [],
+      };
+    }
+
+    const lookupId = session.nativeId ?? session.id;
+    const rollout = lookupId ? this.findRollout(lookupId) : null;
+    if (!session.harness && !rollout) return null;
+
+    let livePids: number[] = [];
+    let probeError: string | null = null;
+    if (lookupId) {
+      try {
+        livePids = [...this.findExternalPids(lookupId)];
+      } catch (err) {
+        probeError = err instanceof Error ? err.message : String(err);
+      }
+    }
+    const externalLivePids = livePids.filter((pid) => !this.isOwnedPid(pid));
+
+    return {
+      harness: "codex",
+      confidence: rollout ? "verified" : "explicit",
+      nativeId: session.nativeId ?? (rollout ? lookupId : null),
+      nativeHome: this.codexHome,
+      // Writer lock (I9): refuse cold thread/resume when external live Codex PIDs exist OR ownership probe failed!
+      resumable: !probeError && externalLivePids.length === 0 && Boolean(rollout || session.nativeId),
+      livePids,
+      externalLivePids,
+      blockedReason: probeError
+        ? {
+            code: "surface_unavailable",
+            message: `Could not verify Codex process ownership (${probeError}); failing closed.`,
+          }
+        : undefined,
+      runtimeHints: {
+        rolloutPath: rollout?.file ?? null,
+        rolloutCwd: rollout?.cwd ?? null,
+      },
+    };
+  }
+
+  findRollout(nativeId: string): { readonly file: string; readonly cwd: string | null } | null {
+    const sessionsDir = join(this.codexHome, "sessions");
+    if (!existsSync(sessionsDir)) return null;
+    return scanDirForRollout(sessionsDir, nativeId, 0);
+  }
+}
+
+function scanDirForRollout(
+  dir: string,
+  nativeId: string,
+  depth: number,
+): { readonly file: string; readonly cwd: string | null } | null {
+  if (depth > 4) return null;
+  let entries;
+  try {
+    entries = readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return null;
+  }
+  for (const entry of entries) {
+    const full = join(dir, entry.name);
+    if (entry.isDirectory()) {
+      const found = scanDirForRollout(full, nativeId, depth + 1);
+      if (found) return found;
+    } else if (entry.isFile() && entry.name.endsWith(".jsonl") && entry.name.includes(nativeId)) {
+      return { file: full, cwd: readFirstJsonlCwdBounded(full) };
+    }
+  }
+  return null;
+}
+
+function defaultFindCodexPids(nativeId: string): readonly number[] {
+  const out = execFileSync("ps", ["-ax", "-o", "pid=,command="], {
+    encoding: "utf8",
+    timeout: 1_500,
+    stdio: ["ignore", "pipe", "ignore"],
+  });
+  const pids: number[] = [];
+  for (const line of out.split("\n")) {
+    const trimmed = line.trim();
+    if (!trimmed || !trimmed.includes("codex") || !trimmed.includes(nativeId)) continue;
+    const spaceIdx = trimmed.indexOf(" ");
+    if (spaceIdx <= 0) continue;
+    const pid = Number.parseInt(trimmed.slice(0, spaceIdx), 10);
+    if (Number.isInteger(pid) && pid > 1 && pid !== process.pid) {
+      pids.push(pid);
+    }
+  }
+  return pids;
+}
