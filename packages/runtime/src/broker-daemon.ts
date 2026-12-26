@@ -9,6 +9,7 @@ import { agentThreadForkEndpoints, agentThreadReceipt, createThreadLocks } from 
 import { brokerPrincipalAccess, PrincipalAccessError } from "./broker-principal-access.js";
 import { createLoopbackAuthority } from "./loopback-proof.js";
 import { eventsKeyFile, publishLoopbackKey } from "./loopback-key-file.js";
+import { SessionShares } from "./session-hub/session-shares.js";
 import { OperatorHubStore } from "./operator-hub.js";
 import { BrokerResidency } from "./broker-residency.js";
 import { sseDrainingBytes } from "./sse-wire.js";
@@ -1220,6 +1221,7 @@ const threadEvents = new ThreadEventPlane({
 });
 threadEventsRef = threadEvents;
 const jetStreamService: BrokerJetStreamService | null = null;
+const sessionShares = new SessionShares(() => getCachedTailDiscovery().transcripts);
 const operatorHub = new OperatorHubStore(join(supportDirectory, "operator-hub.json"));
 const mcpEvents = process.env.OPENSCOUT_MCP_EVENTS === "1" && sharedControlPlaneStore
   ? new BrokerMcpEvents(sharedControlPlaneStore.routeAliasDatabase, {
@@ -8224,6 +8226,7 @@ const routeRequest = createBrokerHttpRouter({
     suspicious: permissionSignals.observeOutput(`native:${harness}:${sessionId}`, cwd, output, toolName ? `${toolName} output` : "tool output"),
   }),
   operatorHub,
+  sessionShares,
 
   harnessHooks: new HarnessHooks({
     scoutInvocation: resolveRuntimeScoutCliInvocation,
@@ -9208,6 +9211,7 @@ async function shutdownBroker(exitCode = 0, detail = "broker shutdown"): Promise
     return;
   }
   shuttingDown = true;
+  sessionShares.close();
   harnessLogin.shutdown();
   availabilityLog.transition("broker", "stopped", "shutdown", {
     pid: process.pid,

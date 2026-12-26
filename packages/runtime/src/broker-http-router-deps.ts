@@ -253,6 +253,7 @@ export type BrokerHttpRouterDeps = {
   meshId: string;
   operatorActorId: string;
   operatorHub?: OperatorHubStore;
+  sessionShares?: import("./session-hub/session-shares.js").SessionShares;
   runtime: BrokerHttpRuntime;
   attributionSnapshot?: () => RuntimeSnapshot;
   requestReceipts?: BrokerRequestReceipts;

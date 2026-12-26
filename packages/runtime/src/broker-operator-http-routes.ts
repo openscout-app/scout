@@ -144,6 +144,25 @@ export async function handleOperatorHubRoute(ctx: BrokerRouteContext): Promise<b
       || context.scoped || request.headers.origin !== undefined || request.headers["x-openscout-forwarded-node-id"] !== undefined) {
       json(response, 403, { error: "local_only" }); return true;
     }
+    if (url.pathname.startsWith("/v1/hub/share/")) {
+      if (!isLocalReviewOperator(request)) {
+        json(response, 403, { error: "operator_attribution_required" }); return true;
+      }
+      const shares = deps.sessionShares;
+      if (!shares) { json(response, 503, { error: "shares_unavailable" }); return true; }
+      try {
+        if (method === "GET" && url.pathname === "/v1/hub/share/status") {
+          json(response, 200, shares.status(url.searchParams.get("sessionId")));
+        } else if (method === "POST" && url.pathname === "/v1/hub/share/start") {
+          json(response, 200, shares.start(hubObject(await readRequestBody(request, { maxBytes: 32 * 1024 }))));
+        } else if (method === "POST" && url.pathname === "/v1/hub/share/stop") {
+          json(response, 200, shares.stop(hubObject(await readRequestBody(request, { maxBytes: 4096 })).sessionId));
+        } else {
+          json(response, 404, { error: "not_found" });
+        }
+      } catch (error) { badRequest(response, error); }
+      return true;
+    }
     const store = deps.operatorHub;
     if (!store) { json(response, 503, { error: "hub_unavailable" }); return true; }
     const approve = method === "POST" ? url.pathname.match(/^\/v1\/hub\/proposals\/([^/]+)\/approve$/) : null;
