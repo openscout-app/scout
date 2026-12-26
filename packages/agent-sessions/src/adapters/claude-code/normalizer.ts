@@ -250,7 +250,8 @@ export class ClaudeCodeEventNormalizer implements HarnessEventNormalizer {
 
     const sid = event.session_id ?? event.sessionId;
     if (typeof sid === "string" && sid.trim()) {
-      this.claudeSessionId = sid;
+      this.claudeSessionId = sid.trim();
+      this.session.providerMeta = { ...this.session.providerMeta, claudeSessionId: sid.trim() };
     }
     if (typeof event.cwd === "string" && event.cwd.trim()) {
       this.session.cwd = event.cwd;

@@ -9,6 +9,7 @@ export * from "./codex/plugin.js";
 export * from "./acp/plugins.js";
 export * from "./pi/plugin.js";
 export * from "./disk-resolver.js";
+export * from "./golden-base-resolver.js";
 export * from "./surfaces/external.js";
 export * from "./compat-shim.js";
 export * from "./runtime.js";

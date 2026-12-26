@@ -14,6 +14,7 @@ import { acpFleetPlugins } from "./acp/plugins.js";
 import { claudePlugin } from "./claude/plugin.js";
 import { codexPlugin } from "./codex/plugin.js";
 import { HarnessDiskResolver } from "./disk-resolver.js";
+import { GoldenBaseSessionResolver } from "./golden-base-resolver.js";
 import { piPlugin } from "./pi/plugin.js";
 
 export interface ScoutRuntimeOptions {
@@ -27,6 +28,8 @@ export interface ScoutRuntimeOptions {
   readonly plugins?: readonly RuntimePlugin[];
   /** Additional plugins appended after the default plugins. */
   readonly extraPlugins?: readonly RuntimePlugin[];
+  /** Override directory scanned for `<name>/base-session.json` golden-base fork specialists. */
+  readonly goldenAgentsDir?: string;
   /** When using default plugins, only register ACP harnesses whose binaries exist on PATH. */
   readonly onlyInstalledAcp?: boolean;
 }
@@ -86,6 +89,7 @@ export function createScoutRuntime(options: ScoutRuntimeOptions): ScoutRuntime {
 
   const registry = new Registry();
   registry.registerResolver(new HarnessDiskResolver(registry));
+  registry.registerResolver(new GoldenBaseSessionResolver({ agentsDir: options.goldenAgentsDir }));
 
   const plugins = options.plugins ?? defaultStructuredPlugins({ onlyInstalledAcp: options.onlyInstalledAcp });
   for (const plugin of plugins) {

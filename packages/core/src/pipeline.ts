@@ -509,21 +509,26 @@ export class RoutingPipeline {
     }
 
     // Stage 2: Identify harness (honest mismatch vs required vs ambiguous).
-    const idOut = await this.stageIdentify(resolved, req, trace);
+    const effectiveReq: NormalizedDeliveryRequest =
+      resolved.session.metadata.forceFork === true && req.mode !== "new"
+        ? { ...req, mode: "fork" }
+        : req;
+
+    const idOut = await this.stageIdentify(resolved, effectiveReq, trace);
     if (!idOut.ok) {
-      return this.failResult(trace, idOut.error, req.requestId, resolved.session.id ? resolved.session : undefined);
+      return this.failResult(trace, idOut.error, effectiveReq.requestId, resolved.session.id ? resolved.session : undefined);
     }
     const identity = idOut.identity;
 
     // Persist or mint the canonical session row BEFORE per-session serialization.
     // Critically: `fork` and `new` on an existing session ALWAYS mint a NEW child Session row
     // (linked via `forkedFrom`) so the parent's `native_id` is NEVER overwritten.
-    const isBranching = !resolved.isNew && (req.mode === "fork" || req.mode === "new");
-    const canonicalSession = this.ensureCanonicalSession(resolved, identity, req, isBranching);
+    const isBranching = !resolved.isNew && (effectiveReq.mode === "fork" || effectiveReq.mode === "new");
+    const canonicalSession = this.ensureCanonicalSession(resolved, identity, effectiveReq, isBranching);
 
     // Serialize per-session execution so concurrent requests never race to open two writers.
     return this.serializeSession(canonicalSession.id, async () => {
-      return this.executeSessionDispatch(canonicalSession, resolved.session, identity, req, isBranching, trace);
+      return this.executeSessionDispatch(canonicalSession, resolved.session, identity, effectiveReq, isBranching, trace);
     });
   }
 
@@ -1436,18 +1441,20 @@ export class RoutingPipeline {
   ): Session {
     if (isBranching) {
       // ALWAYS mint a new child session row; NEVER mutate the parent row!
+      // Strip forceFork from the minted child so subsequent turns on child.id continue normally.
+      const { forceFork: _dropForceFork, ...childMeta } = resolved.session.metadata;
       return this.store.upsertSession({
         authorityNode: this.localNodeId,
         harness: identity.harness,
         nativeId: null,
         nativeHome: identity.nativeHome,
-        forkedFrom: resolved.session.id,
+        forkedFrom: resolved.session.id || null,
         agentId: resolved.session.agentId,
         projectDir: resolved.session.projectDir,
         status: "idle",
         policy: resolved.session.policy,
         requestedRuntime: { ...resolved.session.requestedRuntime, ...req.runtime },
-        metadata: { ...resolved.session.metadata, branchedVia: req.mode },
+        metadata: { ...childMeta, branchedVia: req.mode },
       });
     }
 
