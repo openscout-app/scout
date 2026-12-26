@@ -123,11 +123,26 @@ test("post-EOF summaries, metadata, sidechains and harness wrappers cannot repla
   expect(frames.join()).not.toContain("private");
 });
 
+test("prose, relative paths and web links survive alongside redacted paths and credentials", async () => {
+  const { path, frames } = fixture();
+  const prose = "Fixed the and/or bug in src/a.ts and opened https://openscout.app/shared/abc";
+  shares.start(input);
+  appendFileSync(path, line(prose) +
+    line('/tmp/foo and (/Users/art/secret) plus ~alice/foo then "/Volumes/Disk With Spaces/private" ok') +
+    line("sk_test_planted rk_live_planted postgres://u:p/w@host http://example.org/a/b"));
+  await until(() => frames.length === 2);
+  expect(events(frames[1]).map(event => event.payload.text)).toEqual([
+    prose,
+    '[path] and ([path]) plus [path] then "[path]" ok',
+    "[redacted] [redacted] [redacted]@host http://example.org/a/b",
+  ]);
+});
+
 for (const includeEarlier of [false, true]) {
   test("redacts path and credential families, includeEarlier=" + includeEarlier, async () => {
     const { path, frames } = fixture();
     const sensitive = [
-      "/private/tmp/", "/tmp/", "/var/folders/", "/Volumes/Disk With Spaces/", "/opt/", "/workspace/",
+      "/private/tmp/", "/tmp/", "/var/folders/", "/Volumes/Disk/", "/opt/", "/workspace/",
       "/other-root/", "D:\\folder\\", "\\\\server\\share\\",
       "aws_secret_access_key=", "access_key: ", "sk_live_", "npm_", "glpat-", "hvs.",
       "Authorization: Basic ", "Authorization: Bearer ", "Authorization: Custom ",

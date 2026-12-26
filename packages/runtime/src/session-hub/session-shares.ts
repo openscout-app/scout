@@ -38,13 +38,22 @@ function id(value: unknown): string {
   return value;
 }
 
+// A quoted filename can include spaces. Otherwise stop at the token boundary,
+// and don't mistake a relative path, prose slash or URL for a local path.
+const pathRoot = /(?:\/(?!\/)|~[\w.-]*\/|[a-z]:[\\/]|\\\\)/.source;
+const localPath = new RegExp(
+  String.raw`(?<=^|[\s(\[=:])${pathRoot}[^\s"')\]]*` +
+  String.raw`|(?<=")${pathRoot}[^"\r\n]*` +
+  String.raw`|(?<=')${pathRoot}[^'\r\n]*`,
+  "gi",
+);
+
 function sanitize(text: string): string {
   return redactHookText(text)
-    .replace(/\b[a-z][\w+.-]*:\/\/[^\s/]*@/gi, "[redacted]@")
-    .replace(/\b(?:sk-|sk_live_|npm_|glpat-|hvs\.|gh[pousr]_|github_pat_|xox[baprs]-|oshub_|osbr_|st1\.|eyJ)[\w.=-]+/gi, "[redacted]")
-    .replace(/\bBearer\s+\S+|\b[\w-]*(?:authorization|secret|password|token|api[_-]?key|access[_-]?key)["']?\s*[:=]\s*[^\n]+/gi, "[redacted]")
-    // Consume through the line ending: a filename can contain spaces.
-    .replace(/(?:\b[a-z]:[\\/]|\\\\|~\/|(?<!\/)\/(?!\/))[^\n]+/gi, "[path]");
+    .replace(/(?<![\w+.-])[a-z][\w+.-]*:\/\/[^/\s:@]*(?::[^\s@]*)?@/gi, "[redacted]@")
+    .replace(/\b(?:sk-|sk_test_|[sr]k_live_|npm_|glpat-|hvs\.|gh[pousr]_|github_pat_|xox[baprs]-|oshub_|osbr_|st1\.|eyJ)[\w.=-]+/gi, "[redacted]")
+    .replace(/\bBearer\s+\S+|(?<![\w-])[\w-]{0,48}(?:authorization|secret|password|token|api[_-]?key|access[_-]?key)["']?\s*[:=]\s*[^\n]+/gi, "[redacted]")
+    .replace(localPath, "[path]");
 }
 
 // Keep only opaque IDs and sanitized turn data. The cursor belongs to one
