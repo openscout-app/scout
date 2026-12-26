@@ -15,9 +15,9 @@ import { watchSharedScoutMessages } from "./broker-message-fanout.ts";
 // because it scanned the QR code containing the bridge's public key.
 
 import type { Bridge } from "./bridge.ts";
-import { dispatchRPC, handleRPC } from "./server.ts";
-import { markRpcIngress, type RpcIngress } from "./rpc-trace.ts";
+import { handleRPC } from "./server.ts";
 import { bridgeRouter } from "./router.ts";
+import { emitRpcTrace, isTracedQuery, markRpcIngress, rpcTraceEnabled, traceSeq, type RpcIngress } from "./rpc-trace.ts";
 import { callTRPCProcedure, getErrorShape, getTRPCErrorFromUnknown, isTrackedEnvelope, TRPCError, type TrackedEnvelope } from "@trpc/server";
 import { isObservable, observableToAsyncIterable } from "@trpc/server/observable";
 import { log } from "./log.ts";
@@ -103,8 +103,12 @@ interface RelayPeerState {
   publicKey?: string;
   admitted?: boolean;
   awaitingAdmission?: AbortController;
-  /** Arrival stamp of the frame being decrypted; set only while tracing. */
-  ingress?: RpcIngress;
+  /**
+   * Arrival stamps of transport frames, oldest first, taken before decrypt and
+   * consumed one per decrypted message. A queue, not a variable around receive(),
+   * so the stamp holds if decryption ever completes later than the call.
+   */
+  ingress?: RpcIngress[];
 }
 
 // ---------------------------------------------------------------------------
@@ -377,9 +381,12 @@ export function connectToRelay(
       sendRelayClose(clientId, 4002, "Transport reset");
       return;
     }
-    if (peer) peer.ingress = markRpcIngress(payload, "relay");
+    if (peer && peer.transport.isReady()) {
+      // After the handshake every frame yields one message or tears the peer down.
+      const stamp = markRpcIngress(payload);
+      if (stamp) (peer.ingress ??= []).push(stamp);
+    }
     peer?.transport.receive(payload);
-    if (peer) peer.ingress = undefined;
   }
 
   function createSecurePeer(clientId: string, pattern?: HandshakePattern): RelayPeerState | undefined {
@@ -439,7 +446,8 @@ export function connectToRelay(
 
         onMessage: (message) => {
           if (kind === "account" && securePeers.get(clientId) === peer && handleAccountAdmissionMessage(peer, message)) return;
-          if (peer.admitted && securePeers.get(clientId) === peer) handleIncomingRPC(peer, message);
+          const ingress = peer.ingress?.shift();
+          if (peer.admitted && securePeers.get(clientId) === peer) handleIncomingRPC(peer, message, ingress);
         },
 
         onError: (err) => {
@@ -663,6 +671,7 @@ export function connectToRelay(
     send: (json: string) => void,
     context: { credentialBinding?: object; deviceId?: string; secureTransport?: boolean; trustedPeer?: boolean; reconnectRoom?: string; relayUrls?: string[] } = {},
     subscriptions?: Map<string | number, AbortController>,
+    ingress?: RpcIngress,
   ): Promise<void> {
     const { id, method, params } = req;
 
@@ -713,6 +722,7 @@ export function connectToRelay(
       return;
     }
 
+    const traced = ingress && rpcTraceEnabled() && isTracedQuery(type, path) ? startTrace(ingress, id, path) : undefined;
     try {
       const ctx = { bridge, cwd: process.cwd(), ...context };
       const result = await callTRPCProcedure({
@@ -724,12 +734,43 @@ export function connectToRelay(
         signal: AbortSignal.timeout(30_000),
         batchIndex: 0,
       });
-      send(JSON.stringify({ id, jsonrpc: "2.0", result: { type: "data", data: result } }));
+      traced?.handlerDone();
+      const json = JSON.stringify({ id, jsonrpc: "2.0", result: { type: "data", data: result } });
+      traced?.encoded();
+      send(json);
+      traced?.sent(true, json);
     } catch (cause) {
+      traced?.handlerDone();
       const errMsg = cause instanceof Error ? cause.message : String(cause);
       log.error("rpc:err", `✗ ${path} — ${errMsg}`);
       sendError(cause instanceof TRPCError ? cause : new TRPCError({ code: "INTERNAL_SERVER_ERROR", cause }));
+      traced?.sent(false);
     }
+  }
+
+  /** Phase clock for one traced query. Emits one line from sent(); never reads input or result. */
+  function startTrace(ingress: RpcIngress, id: unknown, path: string) {
+    const dispatchAt = performance.now();
+    let loopWaitMs = 0;
+    setImmediate(() => { loopWaitMs = performance.now() - dispatchAt; });
+    let handlerAt = dispatchAt, encodedAt = dispatchAt, done = false;
+    return {
+      handlerDone() { if (!done) handlerAt = performance.now(); },
+      encoded() { encodedAt = performance.now(); },
+      sent(ok: boolean, json?: string) {
+        if (done) return;
+        done = true;
+        const now = performance.now();
+        if (!ok) encodedAt = now;
+        emitRpcTrace({
+          path, seq: traceSeq(id), transport: "relay", ok,
+          ingressMs: dispatchAt - ingress.at, loopWaitMs,
+          handlerMs: handlerAt - dispatchAt, encodeMs: encodedAt - handlerAt, sendMs: ok ? now - encodedAt : 0,
+          totalMs: now - ingress.at, requestBytes: ingress.frameBytes,
+          responseBytes: json ? Buffer.byteLength(json) : 0, sentAtMs: Date.now(),
+        });
+      },
+    };
   }
 
   /** One subscription's frames, as the bridge's own socket sends them: started, data (tracked ids kept), stopped. */
@@ -811,7 +852,7 @@ export function connectToRelay(
     }
   }
 
-  function handleIncomingRPC(peer: RelayPeerState, message: string): void {
+  function handleIncomingRPC(peer: RelayPeerState, message: string, ingress?: RpcIngress): void {
     let req;
     try {
       req = JSON.parse(message);
@@ -838,14 +879,14 @@ export function connectToRelay(
         trustedPeer: peer.trustedPeer,
         reconnectRoom: options.reconnectRoom,
         relayUrls: [qrPayload.relay, ...(qrPayload.fallbackRelays ?? [])],
-      }, peer.subscriptions);
+      }, peer.subscriptions, ingress);
     } else {
-      void dispatchRPC(bridge, req, {
+      void handleRPC(bridge, req, {
         deviceId: peer.deviceId,
         credentialBinding: peer.credentialBinding,
         secureTransport: true,
         trustedPeer: peer.trustedPeer,
-      }, send, peer.ingress);
+      }).then((res) => send(JSON.stringify(res)));
     }
   }
 
