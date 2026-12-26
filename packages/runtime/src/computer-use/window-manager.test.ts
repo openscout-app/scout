@@ -33,7 +33,7 @@ describe("window manager", () => {
       ["/wm/arrange", { windowIds: [7], region: "maximize" }],
     ]);
     const none = harness();
-    expect(none.manager.place("ghost", "left")).rejects.toMatchObject({ code: "target_not_found" });
+    await expect(none.manager.place("ghost", "left")).rejects.toMatchObject({ code: "target_not_found" });
     expect(none.sent.filter(Array.isArray)).toEqual([]);
   });
 
@@ -45,12 +45,12 @@ describe("window manager", () => {
 
   test("an answer that is not a success is an error with its code", async () => {
     const protectedApp = harness(windows, { status: 404, body: { error: "target_not_found", detail: "Window 8 is not one that can be arranged." } });
-    expect(protectedApp.manager.arrange([8])).rejects.toMatchObject({ code: "target_not_found", message: "Window 8 is not one that can be arranged." });
+    await expect(protectedApp.manager.arrange([8])).rejects.toMatchObject({ code: "target_not_found", message: "Window 8 is not one that can be arranged." });
     const old = harness(windows, { status: 503, body: { error: "host_agent_unsupported", detail: "x" } });
-    expect(old.manager.undo()).rejects.toThrow("does not arrange windows yet");
+    await expect(old.manager.undo()).rejects.toThrow("does not arrange windows yet");
     const oldRuntime = harness(windows, { status: 404, body: { error: "not_found" } });
-    expect(oldRuntime.manager.undo()).rejects.toBeInstanceOf(WindowManagerError);
-    expect(createScoutWindowManager(async () => null).desktop()).rejects.toMatchObject({ code: "runtime_unavailable" });
+    await expect(oldRuntime.manager.undo()).rejects.toBeInstanceOf(WindowManagerError);
+    await expect(createScoutWindowManager(async () => null).desktop()).rejects.toMatchObject({ code: "runtime_unavailable" });
   });
 
   test("the map draws each window inside its display", () => {

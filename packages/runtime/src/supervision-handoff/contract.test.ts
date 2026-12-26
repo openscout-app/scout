@@ -230,6 +230,7 @@ test.each(["R0", "P1"] as const)("OS lock survives a %s controller's pending eff
       await lease.perform("killed-controller", "start", async permit => {
         permit.atEffect(() => {});
         console.log("effect-held");
+        setInterval(() => {}, 60_000);
         await new Promise(() => {});
       });
     });

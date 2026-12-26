@@ -332,6 +332,7 @@ try {
 } finally {
   if (controllerMode) {
     process.kill(process.pid,"SIGTERM");
+    setInterval(() => {}, 60_000);
     await new Promise(()=>{}); // controller's real shutdown writes withdrawal and exits
   }
   for (const ws of sockets) ws.close();

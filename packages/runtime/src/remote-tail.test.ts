@@ -68,7 +68,9 @@ async function fixture(options: FixtureOptions = {}) {
     }) }) });
   const server = createServer();
   const wss = new WebSocketServer({ noServer: true });
+  wss.on("error", () => {});
   wss.on("connection", socket => {
+    socket.on("error", () => {});
     connections++;
     const send = socket.send.bind(socket);
     socket.send = ((raw: any, ...args: any[]) => {

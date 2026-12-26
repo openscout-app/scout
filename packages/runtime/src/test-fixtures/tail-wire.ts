@@ -419,6 +419,7 @@ async function transport() {
     subscriptions: any[] = [];
   async function client() {
     const server = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+    server.on("error", () => {});
     servers.push(server);
     await new Promise<void>((yes) => server.once("listening", yes));
     applyWSSHandler({
@@ -635,6 +636,7 @@ async function legacyCodec() {
     join(runtimeDirectory, "../node_modules/@trpc/server/dist/adapters/ws.mjs")
   );
   const server = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+  server.on("error", () => {});
   await new Promise<void>((yes) => server.once("listening", yes));
   applyWSSHandler({
     wss: server,
