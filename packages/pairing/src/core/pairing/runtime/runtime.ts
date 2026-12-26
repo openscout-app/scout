@@ -3,26 +3,11 @@ import type { PairingRequestBinding, LocalApprovalPairingOpportunity } from "@op
 import { pairingTrustOwner, type PairingOpportunity } from "@openscout/runtime/pairing-security";
 import { homedir } from "node:os";
 
-import {
-  createAcpAdapter as createAcp,
-  createClaudeCodeAdapter as createClaudeCode,
-  createCodexAdapter as createCodex,
-  createAntigravityAcpAdapter,
-  createDevinAcpAdapter as createDevinAcp,
-  createGrokAcpAdapter as createGrokAcp,
-  createKimiAcpAdapter as createKimiAcp,
-  createOpenAiCompatAdapter as createOpenAI,
-  createOpencodeAdapter as createOpenCode,
-  createOpencodeAcpAdapter as createOpenCodeAcp,
-  createOpencodeV2Adapter as createOpenCodeV2,
-  createPiAdapter as createPi,
-  type AdapterFactory,
-} from "@openscout/agent-sessions";
+import type { AdapterFactory } from "@openscout/agent-sessions";
 import { Bridge } from "./bridge/bridge.ts";
 import { type AdapterEntry, resolveConfig, type SessionEntry } from "./bridge/config.ts";
 import { startFileServer, type FileServer } from "./bridge/fileserver.ts";
-import { connectToRelay, type RelayConnection, type RelayEventHandlers } from "./bridge/relay-client.ts";
-import { startBridgeServerTRPC as startBridgeServer } from "./bridge/server-trpc.ts";
+import type { RelayConnection, RelayEventHandlers } from "./bridge/relay-client.ts";
 import { createQRPayload, loadOrCreateIdentity, type KeyPair, type QRPayload } from "./security.ts";
 
 export type PairingRuntimeEvents = RelayEventHandlers;
@@ -50,18 +35,18 @@ export type StartedPairingRuntime = {
 
 export function createPairingAdapterRegistry(configAdapters?: Record<string, AdapterEntry>) {
   const adapters: Record<string, AdapterFactory> = {
-    "claude-code": createClaudeCode,
-    acp: createAcp,
-    codex: createCodex,
-    "antigravity-acp": createAntigravityAcpAdapter,
-    "devin-acp": createDevinAcp,
-    "grok-acp": createGrokAcp,
-    "kimi-acp": createKimiAcp,
-    pi: createPi,
-    opencode: createOpenCode,
-    "opencode-acp": createOpenCodeAcp,
-    "opencode-v2": createOpenCodeV2,
-    openai: createOpenAI,
+    "claude-code": async config => (await import("@openscout/agent-sessions/adapters/claude-code")).createAdapter(config),
+    acp: async config => (await import("@openscout/agent-sessions/adapters/acp")).createAdapter(config),
+    codex: async config => (await import("@openscout/agent-sessions/adapters/codex")).createAdapter(config),
+    "antigravity-acp": async config => (await import("@openscout/agent-sessions/adapters/antigravity-acp")).createAdapter(config),
+    "devin-acp": async config => (await import("@openscout/agent-sessions/adapters/devin-acp")).createAdapter(config),
+    "grok-acp": async config => (await import("@openscout/agent-sessions/adapters/grok-acp")).createAdapter(config),
+    "kimi-acp": async config => (await import("@openscout/agent-sessions/adapters/kimi-acp")).createAdapter(config),
+    pi: async config => (await import("@openscout/agent-sessions/adapters/pi")).createAdapter(config),
+    opencode: async config => (await import("@openscout/agent-sessions/adapters/opencode")).createAdapter(config),
+    "opencode-acp": async config => (await import("@openscout/agent-sessions/adapters/opencode-acp")).createAdapter(config),
+    "opencode-v2": async config => (await import("@openscout/agent-sessions/adapters/opencode-v2")).createAdapter(config),
+    openai: async config => (await import("@openscout/agent-sessions/adapters/openai-compat")).createAdapter(config),
   };
 
   if (configAdapters) {
@@ -95,6 +80,11 @@ export async function startPairingRuntime(options?: {
   /** Trusted host owner-decision path. No callback means no account room. */
   admitAccountDevice?: AdmitAccountDevice;
 }) : Promise<StartedPairingRuntime> {
+  // Both transports pull in the phone router and its mobile and broker services.
+  const [{ connectToRelay }, { startBridgeServerTRPC }] = await Promise.all([
+    import("./bridge/relay-client.ts"),
+    import("./bridge/server-trpc.ts"),
+  ]);
   const config = resolveConfig();
   const identity = loadOrCreateIdentity();
   const adapters = createPairingAdapterRegistry(config.adapters);
@@ -178,7 +168,7 @@ export async function startPairingRuntime(options?: {
     options?.onPairingOpportunity?.(payload);
     return {windowId: opportunity.id, payload};
   }
-  const server = startBridgeServer({
+  const server = startBridgeServerTRPC({
     bridge,
     port: config.port,
     // Local workflow control always authenticates the host's Noise identity.

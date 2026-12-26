@@ -3,7 +3,7 @@
 // never takes prod's pairing keys or ports 43130-43132.
 import "@openscout/runtime/instance-checkout-bootstrap";
 import { enforceOpenScoutInstanceIsolation } from "@openscout/runtime/config";
-import { adoptBrokerAttributionKey } from "@openscout/runtime/client";
+import { adoptBrokerAttributionKey } from "@openscout/runtime/broker-api";
 import { runPairingRuntimeController } from "./core/pairing/pairing-runtime-controller.ts";
 
 enforceOpenScoutInstanceIsolation("the pairing controller");

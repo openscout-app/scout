@@ -254,6 +254,42 @@
       "types": "./dist/local/bounded-log.d.ts",
       "import": "./dist/local/bounded-log.js",
       "default": "./dist/local/bounded-log.js"
+    },
+    "./registry": {
+      "bun": "./src/registry.ts",
+      "types": "./dist/registry.d.ts",
+      "import": "./dist/registry.js",
+      "default": "./dist/registry.js"
+    },
+    "./attention-context": {
+      "bun": "./src/attention-context.ts",
+      "types": "./dist/attention-context.d.ts",
+      "import": "./dist/attention-context.js",
+      "default": "./dist/attention-context.js"
+    },
+    "./history": {
+      "bun": "./src/history.ts",
+      "types": "./dist/history.d.ts",
+      "import": "./dist/history.js",
+      "default": "./dist/history.js"
+    },
+    "./adapters/antigravity-acp": {
+      "bun": "./src/adapters/antigravity-acp/adapter.ts",
+      "types": "./dist/adapters/antigravity-acp/adapter.d.ts",
+      "import": "./dist/adapters/antigravity-acp/adapter.js",
+      "default": "./dist/adapters/antigravity-acp/adapter.js"
+    },
+    "./adapters/devin-acp": {
+      "bun": "./src/adapters/devin-acp/index.ts",
+      "types": "./dist/adapters/devin-acp/index.d.ts",
+      "import": "./dist/adapters/devin-acp/index.js",
+      "default": "./dist/adapters/devin-acp/index.js"
+    },
+    "./adapters/opencode-acp": {
+      "bun": "./src/adapters/opencode-acp/index.ts",
+      "types": "./dist/adapters/opencode-acp/index.d.ts",
+      "import": "./dist/adapters/opencode-acp/index.js",
+      "default": "./dist/adapters/opencode-acp/index.js"
     }
   },
   "types": "./dist/index.d.ts",

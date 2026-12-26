@@ -5,7 +5,7 @@ import {
   resolveMeshRendezvousPublishConfig,
   startMeshRendezvousPublisher,
   type MeshRendezvousPublisher,
-} from "@openscout/runtime";
+} from "@openscout/runtime/mesh-rendezvous";
 
 import type { PairingRuntimeSnapshot } from "./runtime-state.ts";
 
