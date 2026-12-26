@@ -211,6 +211,24 @@
       "import": "./dist/mesh-join.js",
       "default": "./dist/mesh-join.js"
     },
+    "./host-inventory": {
+      "bun": "./src/host-inventory/index.ts",
+      "types": "./dist/host-inventory/index.d.ts",
+      "import": "./dist/host-inventory/index.js",
+      "default": "./dist/host-inventory/index.js"
+    },
+    "./host-inventory/app-identity": {
+      "bun": "./src/host-inventory/app-identity.ts",
+      "types": "./dist/host-inventory/app-identity.d.ts",
+      "import": "./dist/host-inventory/app-identity.js",
+      "default": "./dist/host-inventory/app-identity.js"
+    },
+    "./host-inventory/process-table": {
+      "bun": "./src/host-inventory/process-table.ts",
+      "types": "./dist/host-inventory/process-table.d.ts",
+      "import": "./dist/host-inventory/process-table.js",
+      "default": "./dist/host-inventory/process-table.js"
+    },
     "./host-attention": {
       "bun": "./src/host-attention.ts",
       "types": "./dist/host-attention.d.ts",

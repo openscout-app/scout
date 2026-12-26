@@ -126,6 +126,7 @@ const expectedRouteInventory = [
   "GET /v1/host-agent/computer/drive/status",
   "GET /v1/host-agent/computer/wm/windows",
   "GET /v1/host-agent/terminals",
+  "GET /v1/host/inventory",
   "GET /v1/hub/computer-policy",
   "GET /v1/hub/notifications/prefs",
   "GET /v1/hub/proposals",

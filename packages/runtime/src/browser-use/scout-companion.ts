@@ -27,6 +27,10 @@ import type { BrowserAdapter } from "./adapter.js";
 
 const DEFAULT_BRIDGE_URL = "http://127.0.0.1:4321";
 
+export function resolveCompanionBridgeUrl(env: NodeJS.ProcessEnv = process.env): string {
+  return (env.SCOUT_BROWSER_COMPANION_URL ?? DEFAULT_BRIDGE_URL).replace(/\/+$/, "");
+}
+
 export type CompanionProfileRole = "scout" | "personal";
 
 /** Bridge keys, in preference order, for each profile role. */
@@ -42,6 +46,8 @@ export type CompanionAdapterOptions = {
   fetchImpl?: typeof fetch;
   /** Request timeout for one command; the bridge itself gives up after 30s. */
   commandTimeoutMs?: number;
+  /** Deadline for one bridge health read. */
+  healthTimeoutMs?: number;
 };
 
 export type CompanionBridgeState = {
@@ -96,13 +102,14 @@ function roleForRequest(request: BrowserActionRequest): CompanionProfileRole {
 }
 
 export function createScoutCompanionAdapter(options: CompanionAdapterOptions = {}): ScoutCompanionAdapter {
-  const bridgeUrl = (options.bridgeUrl ?? process.env.SCOUT_BROWSER_COMPANION_URL ?? DEFAULT_BRIDGE_URL).replace(/\/+$/, "");
+  const bridgeUrl = options.bridgeUrl?.replace(/\/+$/, "") ?? resolveCompanionBridgeUrl();
   const fetchImpl = options.fetchImpl ?? fetch;
   const commandTimeoutMs = options.commandTimeoutMs ?? 35_000;
+  const healthTimeoutMs = options.healthTimeoutMs ?? 1_500;
 
   async function bridgeState(): Promise<CompanionBridgeState> {
     try {
-      const response = await fetchImpl(`${bridgeUrl}/health`, { signal: AbortSignal.timeout(1_500) });
+      const response = await fetchImpl(`${bridgeUrl}/health`, { signal: AbortSignal.timeout(healthTimeoutMs) });
       const payload = response.ok ? await response.json() : null;
       if (!Array.isArray(payload?.browsers) || payload.ok === false) {
         return { running: false, connections: [], roles: [], unassigned: [] };

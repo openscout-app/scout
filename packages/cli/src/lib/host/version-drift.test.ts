@@ -52,6 +52,7 @@ function makeInventory(overrides: Partial<Record<HostFacetId, Partial<HostFacet>
     computer: makeFacet("computer", overrides.computer),
     web: makeFacet("web", { version: null, details: { url: "http://127.0.0.1:43120" }, ...overrides.web }),
     pairing: makeFacet("pairing", overrides.pairing),
+    "browser-companion": makeFacet("browser-companion", overrides["browser-companion"]),
     retired: makeFacet("retired", { install: "missing", run: "stopped", ...overrides.retired }),
   };
   return {

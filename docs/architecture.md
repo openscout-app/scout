@@ -172,14 +172,14 @@ Also owns the file-based agent override registry, project discovery, and harness
 On macOS, local service ownership is intentionally layered:
 
 ```plaintext
-launchd -> scoutd -> scout-base -> scout-broker -> scout-web / scout-edge / OpenScoutMenu
+launchd -> scoutd -> scout-base -> scout-broker -> scout-web / scout-edge
                   \-> scoutd probes/native-read (Unix socket)
 ```
 
 `launchd` keeps `scoutd` alive. `scoutd` is the native daemon and doctor at the
 root of the Scout-owned runtime tree. Its Rust child also maintains bounded,
 read-only projections from the broker journal for native surfaces. `scout-base` is the Bun service composer:
-it starts and restarts broker, web, edge, and menu children. This distinction is
+it starts and restarts broker, web, and edge children. This distinction is
 why the Rust binary is named `scoutd`, while the Bun orchestrator keeps the
 `scout-base` process name.
 
@@ -190,26 +190,26 @@ top of it: the installed one and development builds from a checkout. Quitting,
 rebuilding or relaunching an app does not touch the service, and a service
 restart does not quit an app.
 
-The `apps` section of `settings.json` names the defaults the service uses:
+The service never opens a macOS app. macOS starts the Scout Desk helper as a
+login item that Scout Desktop registers, so `scout-base` has no part in it.
+Older versions kept a `ScoutMenu.app` running from an `apps` section in
+`settings.json`. Nothing reads that section to act on it now. Host inventory
+reports it as `config.retired-menu-setting` or `config.retired-app-path`, and
+the next settings write drops it.
 
-```json
-{
-  "apps": {
-    "scoutAppPath": "/Applications/Scout.app",
-    "menu": { "enabled": true, "bundlePath": null }
-  }
-}
-```
+### Host Inventory
 
-`scoutAppPath` is the host's Scout.app. A null value means
-`/Applications/Scout.app`. `menu.bundlePath` is the menu bar helper that
-`scout-base` keeps running. A null value means the helper inside `scoutAppPath`.
-Paths must be absolute. `scout-base` never opens the helper by bundle
-identifier, because every build shares that identifier. It leaves the helpers of
-other bundles alone. A helper that crashes comes back with backoff. A helper
-that quits stays down until it is opened again or the service restarts.
-`OPENSCOUT_BASE_MENU_ENABLED=0` turns supervision off, and
-`OPENSCOUT_MENU_BUNDLE_PATH` overrides the bundle for one process.
+Host inventory is one read-only account of every Scout part on a machine: the
+CLI, the runtime, identity, Scout Desktop and its helpers, the web server and
+where its entry comes from, Browser Companion, and the remnants of retired
+builds. `@openscout/runtime/host-inventory` owns the model and its probes.
+`scout doctor --host --json` and `GET /v1/host/inventory` return the same
+`scout.host.inventory/v2` payload.
+
+The route answers only loopback and Unix-socket callers, and sends
+`Cache-Control: no-store`. The runtime shares one inspection between concurrent
+callers and reuses it for five seconds. A part whose probe fails is listed in
+`unknown`; the rest of the payload still arrives.
 
 ### CLI
 
