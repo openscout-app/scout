@@ -12,18 +12,27 @@
 //! registered a handler is ever signalled. Stopping a process is handed to the
 //! supervisor thread, which owns the children; each parent's existing restart
 //! brings the stopped process back.
+//!
+//! Without macOS footprint and pressure events, leave supervision disabled
+//! rather than applying footprint tripwires to a different metric such as RSS.
+#![cfg_attr(not(target_os = "macos"), allow(dead_code))]
+
 use serde::Serialize;
 use std::{
     collections::{HashMap, VecDeque},
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
+#[cfg(target_os = "macos")]
+use std::{
     ffi::{c_void, CString},
     fs,
-    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicI32, Ordering},
         mpsc::{self, Receiver, Sender},
     },
     thread::{self, JoinHandle},
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 /// Set on scout-base, inherited by every Scout process under it: the folder a
@@ -499,6 +508,7 @@ pub fn explain(
 
 // ---- Host and process readings -------------------------------------------
 
+#[cfg(target_os = "macos")]
 fn sysctl_by_name<T: Copy>(name: &str) -> Option<T> {
     let name = CString::new(name).ok()?;
     let mut value = std::mem::MaybeUninit::<T>::zeroed();
@@ -536,6 +546,7 @@ pub struct Host {
     pub memory_mb: Option<u64>,
 }
 
+#[cfg(target_os = "macos")]
 pub fn host() -> Host {
     let swap = sysctl_by_name::<SwapUsage>("vm.swapusage");
     Host {
@@ -551,6 +562,7 @@ pub fn host() -> Host {
 
 /// Mach time units per nanosecond, for the CPU times `proc_pid_rusage` reports.
 #[allow(deprecated)]
+#[cfg(target_os = "macos")]
 fn timebase() -> (u64, u64) {
     static TIMEBASE: std::sync::OnceLock<(u64, u64)> = std::sync::OnceLock::new();
     *TIMEBASE.get_or_init(|| {
@@ -564,6 +576,7 @@ fn timebase() -> (u64, u64) {
 }
 
 /// (footprint bytes, resident bytes, cpu ms) from `proc_pid_rusage`.
+#[cfg(target_os = "macos")]
 pub fn usage(pid: i32) -> Option<(u64, u64, u64)> {
     let mut info = std::mem::MaybeUninit::<libc::rusage_info_v4>::zeroed();
     let result = unsafe {
@@ -586,6 +599,7 @@ pub fn usage(pid: i32) -> Option<(u64, u64, u64)> {
     ))
 }
 
+#[cfg(target_os = "macos")]
 fn pid_list(fill: impl Fn(*mut c_void, i32) -> i32) -> Vec<i32> {
     let mut buffer = vec![0i32; 4096];
     let count = fill(
@@ -600,16 +614,19 @@ fn pid_list(fill: impl Fn(*mut c_void, i32) -> i32) -> Vec<i32> {
     buffer
 }
 
+#[cfg(target_os = "macos")]
 pub fn child_pids(pid: i32) -> Vec<i32> {
     pid_list(|buffer, size| unsafe { libc::proc_listchildpids(pid, buffer, size) })
 }
 
+#[cfg(target_os = "macos")]
 fn all_pids() -> Vec<i32> {
     pid_list(|buffer, size| unsafe { libc::proc_listallpids(buffer, size) })
 }
 
 /// A process's argv, from `KERN_PROCARGS2`: the same source `ps` reads, so a
 /// process that renamed itself (`scout-web`) reads as that name.
+#[cfg(target_os = "macos")]
 pub fn argv(pid: i32) -> Option<Vec<String>> {
     let mut argmax: libc::c_int = 0;
     let mut len = std::mem::size_of::<libc::c_int>();
@@ -712,6 +729,7 @@ pub fn role_of(args: &[String]) -> String {
     name.to_string()
 }
 
+#[cfg(target_os = "macos")]
 fn proc_name(pid: i32) -> String {
     let mut buffer = [0u8; 256];
     let len = unsafe { libc::proc_name(pid, buffer.as_mut_ptr().cast(), buffer.len() as u32) };
@@ -722,6 +740,7 @@ fn proc_name(pid: i32) -> String {
 }
 
 /// Every process under `root`, with `root` first. Roles are read once per pid.
+#[cfg(target_os = "macos")]
 pub fn tree(root: i32, roles: &mut HashMap<i32, String>) -> Vec<Proc> {
     let mut out = Vec::new();
     let mut queue = VecDeque::from([(root, 0)]);
@@ -753,6 +772,7 @@ pub fn tree(root: i32, roles: &mut HashMap<i32, String>) -> Vec<Proc> {
 }
 
 /// The host's largest processes, ours or not: who held the memory.
+#[cfg(target_os = "macos")]
 pub fn host_top(limit: usize) -> Vec<Proc> {
     let mut all: Vec<(i32, u64, u64, u64)> = all_pids()
         .into_iter()
@@ -776,6 +796,7 @@ pub fn host_top(limit: usize) -> Vec<Proc> {
 // ---- The watcher thread ---------------------------------------------------
 
 /// The kqueue the pressure handler wakes; -1 when no watcher runs.
+#[cfg(target_os = "macos")]
 static PRESSURE_KQ: AtomicI32 = AtomicI32::new(-1);
 const WAKE_PRESSURE: usize = 1;
 const WAKE_STOP: usize = 2;
@@ -785,6 +806,7 @@ struct DispatchSourceType {
     _private: [u8; 0],
 }
 
+#[cfg(target_os = "macos")]
 extern "C" {
     static _dispatch_source_type_memorypressure: DispatchSourceType;
     fn dispatch_source_create(
@@ -801,6 +823,7 @@ extern "C" {
     fn dispatch_resume(object: *mut c_void);
 }
 
+#[cfg(target_os = "macos")]
 extern "C" fn on_pressure(_context: *mut c_void) {
     let kq = PRESSURE_KQ.load(Ordering::SeqCst);
     if kq >= 0 {
@@ -808,6 +831,7 @@ extern "C" fn on_pressure(_context: *mut c_void) {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn kevent_of(ident: usize, filter: i16, flags: u16, fflags: u32) -> libc::kevent {
     libc::kevent {
         ident,
@@ -819,9 +843,26 @@ fn kevent_of(ident: usize, filter: i16, flags: u16, fflags: u32) -> libc::kevent
     }
 }
 
+#[cfg(target_os = "macos")]
 fn trigger(kq: i32, ident: usize) {
     let change = kevent_of(ident, libc::EVFILT_USER, 0, libc::NOTE_TRIGGER);
     unsafe { libc::kevent(kq, &change, 1, std::ptr::null_mut(), 0, std::ptr::null()) };
+}
+
+#[cfg(not(target_os = "macos"))]
+pub struct Watcher;
+
+#[cfg(not(target_os = "macos"))]
+impl Watcher {
+    pub fn start(_config: WatchConfig) -> Option<Self> {
+        None
+    }
+
+    pub fn poll(&mut self) -> Option<Decision> {
+        None
+    }
+
+    pub fn stop(self) {}
 }
 
 pub struct WatchConfig {
@@ -838,12 +879,14 @@ pub struct WatchConfig {
     pub env: Vec<(String, String)>,
 }
 
+#[cfg(target_os = "macos")]
 pub struct Watcher {
     kq: i32,
     decisions: Receiver<Decision>,
     thread: Option<JoinHandle<()>>,
 }
 
+#[cfg(target_os = "macos")]
 impl Watcher {
     pub fn start(config: WatchConfig) -> Option<Self> {
         let kq = unsafe { libc::kqueue() };
@@ -909,6 +952,7 @@ impl Watcher {
 }
 
 /// One process-long source; its handler only wakes whichever watcher runs.
+#[cfg(target_os = "macos")]
 fn install_pressure_source() {
     static INSTALLED: std::sync::Once = std::sync::Once::new();
     INSTALLED.call_once(|| unsafe {
@@ -927,6 +971,7 @@ fn install_pressure_source() {
     });
 }
 
+#[cfg(target_os = "macos")]
 fn epoch_ms() -> u128 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -957,6 +1002,7 @@ struct State<'a> {
 }
 
 /// The tripwire file, read again only when its modified time changes.
+#[cfg(target_os = "macos")]
 struct TripwireSource {
     path: PathBuf,
     env: Vec<(String, String)>,
@@ -964,6 +1010,7 @@ struct TripwireSource {
     current: Tripwires,
 }
 
+#[cfg(target_os = "macos")]
 impl TripwireSource {
     fn new(path: PathBuf, env: Vec<(String, String)>) -> Self {
         let mut source = TripwireSource {
@@ -1032,6 +1079,7 @@ fn role_availability_component(role: &str) -> &'static str {
 }
 
 // The same instance-scoped UDS as the supervisor. Never fall back to TCP.
+#[cfg(target_os = "macos")]
 fn broker_socket(config: &WatchConfig) -> PathBuf {
     let env = |key: &str| {
         config
@@ -1064,6 +1112,7 @@ fn broker_socket(config: &WatchConfig) -> PathBuf {
 }
 
 // Mirror readLocalAdminKey: no symlinks, devices, foreign or shared keys.
+#[cfg(target_os = "macos")]
 fn operator_key(config: &WatchConfig) -> Result<[u8; 32], String> {
     use std::io::Read;
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -1120,6 +1169,7 @@ fn hex_id(s: &str) -> bool {
 
 // signLocalAdminRequest in mesh-access-local-auth.ts, scoped to the empty
 // trim POST. Use macOS CommonCrypto; never send the operator key itself.
+#[cfg(target_os = "macos")]
 fn trim_mac(key: &[u8; 32], destination: &str, ts: u128, nonce: &str) -> String {
     use sha2::{Digest, Sha256};
     extern "C" {
@@ -1152,6 +1202,7 @@ fn trim_mac(key: &[u8; 32], destination: &str, ts: u128, nonce: &str) -> String 
     mac.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+#[cfg(target_os = "macos")]
 fn post_trim(config: &WatchConfig, socket: &Path, pid: i32) -> Result<serde_json::Value, String> {
     let key = operator_key(config)?;
     let node = broker_request(socket, pid, "GET /v1/node", "")?;
@@ -1172,6 +1223,7 @@ fn post_trim(config: &WatchConfig, socket: &Path, pid: i32) -> Result<serde_json
     Ok(body)
 }
 
+#[cfg(target_os = "macos")]
 fn broker_request(
     socket: &Path,
     pid: i32,
@@ -1243,6 +1295,7 @@ fn broker_request(
     Ok(body)
 }
 
+#[cfg(target_os = "macos")]
 fn check_broker(config: &WatchConfig, socket: &Path, pid: i32, stage: BrokerCheck) -> bool {
     let response = post_trim(config, socket, pid);
     let completed = response.is_ok();
@@ -1265,6 +1318,7 @@ fn check_broker(config: &WatchConfig, socket: &Path, pid: i32, stage: BrokerChec
     }
 }
 
+#[cfg(target_os = "macos")]
 fn run(kq: i32, config: WatchConfig, decisions: Sender<Decision>) {
     let socket = broker_socket(&config);
     let mut policy = Policy::new(config.root);
@@ -1428,6 +1482,7 @@ fn run(kq: i32, config: WatchConfig, decisions: Sender<Decision>) {
 }
 
 /// Exit events for the long-lived Scout processes, so a death carries its size.
+#[cfg(target_os = "macos")]
 fn watch_exits(kq: i32, procs: &[Proc], watched: &mut HashMap<i32, (String, u64)>) {
     for proc in procs.iter().filter(|p| p.role.starts_with("scout")) {
         if let Some(entry) = watched.get_mut(&proc.pid) {
@@ -1446,18 +1501,21 @@ fn watch_exits(kq: i32, procs: &[Proc], watched: &mut HashMap<i32, (String, u64)
     }
 }
 
+#[cfg(target_os = "macos")]
 fn registration(dir: &Path, pid: i32) -> PathBuf {
     dir.join("registered").join(pid.to_string())
 }
 
 /// SIGUSR2 only to a live process in our tree that registered a handler:
 /// to any other process the signal's default action would end it.
+#[cfg(target_os = "macos")]
 fn ask_for_snapshot(dir: &Path, pid: i32, procs: &[Proc]) {
     if procs.iter().any(|p| p.pid == pid) && registration(dir, pid).exists() {
         unsafe { libc::kill(pid, libc::SIGUSR2) };
     }
 }
 
+#[cfg(target_os = "macos")]
 fn write_record(
     dir: &Path,
     decision: &Decision,
@@ -1489,6 +1547,7 @@ fn write_record(
 }
 
 /// Keep the newest files: ours and the ones the processes wrote.
+#[cfg(target_os = "macos")]
 fn prune(dir: &Path) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
@@ -1505,6 +1564,7 @@ fn prune(dir: &Path) {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn write_state(path: &Path, state: &State) {
     let Ok(text) = serde_json::to_string(state) else {
         return;
@@ -1610,6 +1670,7 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn trim_matches_runtime_local_admin_signature() {
         // Fixed vector from signLocalAdminRequest with an empty POST body.
@@ -1624,6 +1685,7 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn trim_uses_the_instance_socket_and_checks_ownership_on_cooldown() {
         use std::io::{BufRead, BufReader, Write};
@@ -1975,6 +2037,7 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn reads_this_process_and_its_children_from_the_kernel() {
         let mut child = std::process::Command::new("/bin/sleep")
@@ -1996,6 +2059,7 @@ mod tests {
         let _ = child.wait();
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn the_watcher_reads_the_tripwire_file_records_a_trip_and_stops_on_request() {
         let dir = std::env::temp_dir().join(format!("scoutd-memory-watch-{}", std::process::id()));
