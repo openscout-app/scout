@@ -204,13 +204,18 @@ export async function invokeLocalEndpointViaV2(
     let finished: Flight | null = store.getFlight(dispatched.flight.id);
     while (finished && !isTerminal(finished.state)) {
       if (hooks.shouldContinue && !hooks.shouldContinue()) {
-        await pipeline.control({
+        const ctrl = await pipeline.control({
           target: { kind: "session", id: targetSessionId },
           action: "interrupt",
           senderId: "broker-cancel",
           reason: "Invocation cancelled by broker.",
         });
         finished = await pipeline.waitForFlight(dispatched.flight.id, 5_000);
+        if (!ctrl.ok) {
+          throw new Error(
+            `cancelled: Invocation ${invocation.id} stop requested, but interrupt control returned ${ctrl.error?.code ?? "error"}: ${ctrl.error?.message ?? "unknown"}`,
+          );
+        }
         throw new Error(`cancelled: Invocation ${invocation.id} was interrupted via v2 control.`);
       }
       finished = await pipeline.waitForFlight(dispatched.flight.id, CANCEL_POLL_SLICE_MS);
