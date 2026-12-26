@@ -7,6 +7,7 @@ import {
   MemoryValidationError,
   isMemoryScope,
   listPendingMemoryProposals,
+  memoryEntryRevision,
   migrateLegacyMemorySqlite,
   readMemoryProposalCandidates,
   runSupervisedDream,
@@ -35,8 +36,8 @@ export function renderMemoryCommandHelp(): string {
     "  scout memory search <query> [--scope <scope>] [--limit <n>] [--include-superseded]",
     "  scout memory list [--scope <scope>] [--pinned] [--include-superseded]",
     "  scout memory get <id>",
-    "  scout memory supersede <oldId> --title <t> --body <b> [--source <ref>] [--pinned]",
-    "  scout memory forget <id>",
+    "  scout memory supersede <oldId> --title <t> --body <b> [--source <ref>] [--pinned] [--if-revision <hash>]",
+    "  scout memory forget <id> [--if-revision <hash>]",
     "  scout memory hot-block [--scope <scope>]... [--max-bytes <n>]",
     "  scout memory radar --scope <scope> [--fleet] [--since <cursor>] [--max-headers <n>] [--max-bytes <n>] [--timeout <ms>] [--json]",
     "  scout memory sync [--dir <path>]",
@@ -48,6 +49,7 @@ export function renderMemoryCommandHelp(): string {
     "Scopes: operator, project:<slug>, role:<name>, repo:<slug>, repo:<owner>/<name>, workspace:<slug>, room:<slug>.",
     "radar reads local headers. --fleet queries enrolled hosts for repo:*, workspace:*, role:* or room:* only.",
     "--since is an exclusive updatedAt watermark in milliseconds. --timeout sets the fleet wait (1–5000 ms).",
+    "Pass the revision from get to --if-revision to refuse changes since your read.",
     "Supersede replaces an entry; forget hides it. Every subcommand takes --json.",
     "",
     "Memory lives in Markdown under $OPENSCOUT_HOME/memory/entries/.",
@@ -59,6 +61,7 @@ export function renderMemoryCommandHelp(): string {
     "",
     "dream previews up to 7 proposals from recent clues and memory (default 7 days,",
     "range 1–90). --from uses a JSON batch, array or single proposal instead.",
+    "For 14 days, dream skips matching forgotten or superseded notes in this scope.",
     "--write queues proposals for operator review. It never applies them.",
     "proposals lists pending items. Both commands accept repo, workspace, role",
     "and room scopes only.",
@@ -161,8 +164,8 @@ function renderEntry(entry: MemoryEntry): string {
   ].join("\n");
 }
 
-function renderFull(entry: MemoryEntry): string {
-  return `${renderEntry(entry)}\n\n${entry.body}`;
+function renderFull(entry: MemoryEntry & { revision: string }): string {
+  return `${renderEntry(entry)}\n  revision ${entry.revision}\n\n${entry.body}`;
 }
 
 function renderList(entries: MemoryEntry[] | MemorySearchHit[], empty: string): string {
@@ -303,7 +306,8 @@ export async function runMemoryCommand(context: ScoutCommandContext, args: strin
     return;
   }
 
-  const parsed = parseArgs(args.slice(1));
+  const guarded = command === "supersede" || command === "forget";
+  const parsed = parseArgs(args.slice(1), guarded ? new Set([...VALUE_FLAGS, "--if-revision"]) : VALUE_FLAGS);
 
   switch (command) {
     case "put": {
@@ -350,13 +354,14 @@ export async function runMemoryCommand(context: ScoutCommandContext, args: strin
       const id = onePositional(parsed, "scout memory get <id>");
       const entry = await withStore(context, (store) => store.get(id));
       if (!entry) throw new ScoutCliError(`no memory entry ${id}`);
-      context.output.writeValue(entry, renderFull);
+      context.output.writeValue({ ...entry, revision: memoryEntryRevision(entry) }, renderFull);
       return;
     }
     case "supersede": {
       const usage = "scout memory supersede";
       const id = onePositional(parsed, `${usage} <oldId> --title <t> --body <b>`);
       const result = await withStore(context, (store) => store.supersede(id, {
+        ifRevision: one(parsed, "--if-revision"),
         title: required(parsed, "--title", usage),
         body: required(parsed, "--body", usage),
         tags: tagsOf(parsed),
@@ -369,7 +374,7 @@ export async function runMemoryCommand(context: ScoutCommandContext, args: strin
     }
     case "forget": {
       const id = onePositional(parsed, "scout memory forget <id>");
-      const entry = await withStore(context, (store) => store.forget(id));
+      const entry = await withStore(context, (store) => store.forget(id, one(parsed, "--if-revision")));
       context.output.writeValue(entry, (value) => `Forgot ${value.id}`);
       return;
     }

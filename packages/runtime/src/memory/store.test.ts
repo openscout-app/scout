@@ -176,6 +176,15 @@ describe("put, get, list", () => {
     expect(() => store.put({ scope: "operator", title: "t", body: "b", tags: "a" as never })).toThrow(/tags/);
   });
 
+  test("UTF-8 limits accept exact fits and explain rejected replacements without changing the original", () => {
+    const title = "🌏".repeat(128);
+    const body = "🌏".repeat(16384);
+    const entry = store.put({ scope: "operator", title, body });
+    expect(() => store.put({ scope: "operator", title: title + "x", body })).toThrow(/513 UTF-8 bytes.*512 bytes/);
+    expect(() => store.supersede(entry.id, { title, body: body + "x" })).toThrow(/65537 UTF-8 bytes.*65536 bytes/);
+    expect(store.list()).toEqual([entry]);
+  });
+
   test("lists pinned first, then most recent, filtered by scope and pin", () => {
     const a = store.put({ scope: "operator", title: "a", body: "a" });
     tick();

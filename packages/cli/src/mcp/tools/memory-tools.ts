@@ -16,6 +16,7 @@ const SCOPE_TEXT = 'A scope is "operator", "project:<slug>", "role:<name>", "rep
 const scope = z.string().min(1).max(206).describe(SCOPE_TEXT);
 const trust = z.enum(["explicit", "receipt", "inferred"])
   .describe("explicit: the operator said it. receipt: backed by a PR, commit or flight. inferred: the agent concluded it.");
+const ifRevision = z.string().regex(/^[a-f0-9]{64}$/).optional().describe("Require the revision returned by memory_get; reread on conflict.");
 const tags = z.array(z.string().min(1).max(64)).max(32);
 
 export type MemoryToolDependencies = {
@@ -155,11 +156,11 @@ export function registerMemoryTools(server: McpServer, deps: MemoryToolDependenc
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
     },
     async (args) => {
-      const { MemoryValidationError } = await memory();
+      const { MemoryValidationError, memoryEntryRevision } = await memory();
       return withStore((store) => {
         const entry = store.get(args.id);
         if (!entry) throw new MemoryValidationError("not_found", `no memory entry ${args.id}.`);
-        return entry;
+        return { ...entry, revision: memoryEntryRevision(entry) };
       });
     },
   );
@@ -203,6 +204,7 @@ export function registerMemoryTools(server: McpServer, deps: MemoryToolDependenc
         "Replace a memory entry with a corrected one in the same scope. The old entry stays readable by id and points to the new one; " +
         "tags, pin and expiry carry over unless given. An entry that is already superseded or forgotten is refused.",
       inputSchema: z.strictObject({
+        ifRevision,
         id: z.string().min(1).max(128),
         title: z.string().min(1).max(200),
         body: z.string().min(1).max(16_000),
@@ -214,6 +216,7 @@ export function registerMemoryTools(server: McpServer, deps: MemoryToolDependenc
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
     },
     async (args) => withStore((store) => store.supersede(args.id, {
+      ifRevision: args.ifRevision,
       title: args.title,
       body: args.body,
       tags: args.tags,
@@ -228,9 +231,9 @@ export function registerMemoryTools(server: McpServer, deps: MemoryToolDependenc
     {
       title: "Memory · Forget",
       description: "Soft-delete a memory entry: it leaves search, lists and the hot block, and stays readable by id with forgottenAt set. Forgetting twice changes nothing.",
-      inputSchema: z.strictObject({ id: z.string().min(1).max(128) }),
+      inputSchema: z.strictObject({ id: z.string().min(1).max(128), ifRevision }),
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true },
     },
-    async (args) => withStore((store) => store.forget(args.id)),
+    async (args) => withStore((store) => store.forget(args.id, args.ifRevision)),
   );
 }

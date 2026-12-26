@@ -82,12 +82,14 @@ describe("memory MCP tools", () => {
     expect(put.value).toMatchObject({ scope: "role:scoutbot", pinned: true, sourceRef: "operator" });
     expect(put.value.ttlAt).toBeGreaterThan(Date.now() + 3_500_000);
     const id = put.value.id as string;
-    expect((await call("memory_get", { id })).value.id).toBe(id);
+    const { revision } = (await call("memory_get", { id })).value;
+    expect(revision).toMatch(/^[a-f0-9]{64}$/);
 
-    const next = await call("memory_supersede", { id, title: "Reply style", body: "Bullets; detail on request." });
+    const next = await call("memory_supersede", { id, ifRevision: revision, title: "Reply style", body: "Bullets; detail on request." });
     expect(next.value.superseded.supersededBy).toBe(next.value.entry.id);
     expect(next.value.entry.pinned).toBe(true);
 
+    expect((await call("memory_forget", { id, ifRevision: revision })).text).toContain("revision_conflict");
     const forgotten = await call("memory_forget", { id: next.value.entry.id });
     expect(forgotten.value.forgottenAt).toEqual(expect.any(Number));
   });

@@ -81,6 +81,7 @@ export type MemoryPutInput = {
 };
 
 export type MemorySupersedeInput = {
+  ifRevision?: string;
   title: string;
   body: string;
   /** Defaults to the superseded entry's tags. */
@@ -232,8 +233,10 @@ function validateText(field: "title" | "body", value: unknown, maxBytes: number)
   if (typeof value !== "string" || value.trim().length === 0) {
     throw new MemoryValidationError(`missing_${field}`, `memory ${field} must be a non-empty string.`);
   }
-  if (Buffer.byteLength(value, "utf8") > maxBytes) {
-    throw new MemoryValidationError(`${field}_too_large`, `memory ${field} is over ${maxBytes} bytes.`);
+  const bytes = Buffer.byteLength(value, "utf8");
+  if (bytes > maxBytes) {
+    throw new MemoryValidationError(`${field}_too_large`,
+      `Memory ${field} is ${bytes} UTF-8 bytes; shorten it to at most ${maxBytes} bytes.`);
   }
   return field === "title" ? value.trim() : value;
 }
@@ -539,6 +542,17 @@ export function renderMemoryEntryMarkdown(
   return lines.join("\n");
 }
 
+/** Fingerprint the public entry, not file formatting, private keys or the cache timestamp. */
+export function memoryEntryRevision(entry: MemoryEntry): string {
+  return createHash("sha256").update(renderMemoryEntryMarkdown(entry)).digest("hex");
+}
+
+function checkRevision(entry: MemoryEntry, expected?: string): void {
+  if (expected !== undefined && expected !== memoryEntryRevision(entry)) {
+    throw new MemoryValidationError("revision_conflict", `Memory entry ${entry.id} changed; read it again and review before retrying.`);
+  }
+}
+
 function frontMatterValue(key: string, raw: string): unknown {
   let value: unknown;
   try {
@@ -702,6 +716,37 @@ function walkEntryFiles(memoryDir: string): EntryFileStat[] {
   };
   if (lstatSync(root, { throwIfNoEntry: false })?.isDirectory()) visit(root);
   return out;
+}
+
+function readEntryFiles(dir: string) {
+  const files = walkEntryFiles(dir);
+  const skipped: MemoryRebuildResult["skipped"] = [];
+  const parsed: { file: string; value: MemoryEntryFile }[] = [];
+  const ids = new Set<string>();
+  const keys = new Set<string>();
+  for (const stat of files) {
+    const rel = relative(dir, stat.file);
+    try {
+      const value = parseMemoryEntryMarkdown(readFileSync(stat.file, "utf8"), Math.floor(stat.mtimeMs));
+      if (ids.has(value.entry.id)) {
+        skipped.push({ file: rel, reason: `duplicate id ${value.entry.id}` });
+        continue;
+      }
+      ids.add(value.entry.id);
+      const key = value.idempotencyKey ? `${value.entry.workspaceId}\u0000${value.idempotencyKey}` : null;
+      if (key !== null && keys.has(key)) value.idempotencyKey = null;
+      else if (key !== null) keys.add(key);
+      parsed.push({ file: rel, value });
+    } catch (error) {
+      skipped.push({ file: rel, reason: error instanceof Error ? error.message : String(error) });
+    }
+  }
+  return { files, parsed, skipped };
+}
+
+/** Offline upkeep needs tombstones too. Use the rebuild parser without opening a cache. */
+export function readMemoryScopeFiles(dir: string, scope: MemoryScope): MemoryEntry[] {
+  return readEntryFiles(dir).parsed.flatMap(({ value }) => value.entry.scope === scope ? [value.entry] : []);
 }
 
 /** One file's share of the digest. XOR adds or removes it, so a write need not walk the tree. */
@@ -982,28 +1027,7 @@ export class MemoryStore {
   }
 
   private reindex(dir: string): MemoryRebuildResult {
-    const files = walkEntryFiles(dir);
-    const skipped: MemoryRebuildResult["skipped"] = [];
-    const parsed: { file: string; value: MemoryEntryFile }[] = [];
-    const ids = new Set<string>();
-    const keys = new Set<string>();
-    for (const stat of files) {
-      const rel = relative(dir, stat.file);
-      try {
-        const value = parseMemoryEntryMarkdown(readFileSync(stat.file, "utf8"), Math.floor(stat.mtimeMs));
-        if (ids.has(value.entry.id)) {
-          skipped.push({ file: rel, reason: `duplicate id ${value.entry.id}` });
-          continue;
-        }
-        ids.add(value.entry.id);
-        const key = value.idempotencyKey ? `${value.entry.workspaceId}\u0000${value.idempotencyKey}` : null;
-        if (key !== null && keys.has(key)) value.idempotencyKey = null;
-        else if (key !== null) keys.add(key);
-        parsed.push({ file: rel, value });
-      } catch (error) {
-        skipped.push({ file: rel, reason: error instanceof Error ? error.message : String(error) });
-      }
-    }
+    const { files, parsed, skipped } = readEntryFiles(dir);
     this.db.exec("DELETE FROM memory_entries; DELETE FROM memory_entries_fts;");
     for (const { file, value } of parsed) this.insert(value.entry, value.idempotencyKey, file);
     this.setMeta("truth", "markdown");
@@ -1169,7 +1193,7 @@ export class MemoryStore {
 
   get(id: string): MemoryEntry | null {
     this.refresh();
-    const row = this.row(id);
+    const row = this.freshRow(id);
     return row ? rowToEntry(row) : null;
   }
 
@@ -1309,6 +1333,7 @@ export class MemoryStore {
       const oldRow = this.freshRow(oldId);
       if (!oldRow) throw new MemoryValidationError("not_found", `no memory entry ${oldId}.`);
       const old = rowToEntry(oldRow);
+      checkRevision(old, input.ifRevision);
       if (old.forgottenAt !== null) throw new MemoryValidationError("forgotten", `memory entry ${oldId} was forgotten; put a new entry instead.`);
       if (old.supersededBy !== null) {
         throw new MemoryValidationError("already_superseded", `memory entry ${oldId} is already superseded by ${old.supersededBy}; supersede that one.`);
@@ -1360,12 +1385,13 @@ export class MemoryStore {
     });
   }
 
-  forget(id: string): MemoryEntry {
+  forget(id: string, ifRevision?: string): MemoryEntry {
     this.refresh(true);
     return this.write(() => {
       const row = this.freshRow(id);
       if (!row) throw new MemoryValidationError("not_found", `no memory entry ${id}.`);
       const entry = rowToEntry(row);
+      checkRevision(entry, ifRevision);
       if (entry.forgottenAt !== null) return entry;
       const now = this.now();
       const forgotten: MemoryEntry = { ...entry, forgottenAt: now, updatedAt: now };

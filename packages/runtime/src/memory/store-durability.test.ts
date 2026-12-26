@@ -5,7 +5,7 @@ import { join } from "node:path";
 
 import { Database } from "bun:sqlite";
 
-import { MemoryStore, memoryEntryFilePath, migrateLegacyMemorySqlite, parseMemoryEntryMarkdown, type MemoryEntry } from "./store.ts";
+import { MemoryStore, memoryEntryFilePath, memoryEntryRevision, migrateLegacyMemorySqlite, parseMemoryEntryMarkdown, type MemoryEntry } from "./store.ts";
 
 let home: string;
 let env: Record<string, string>;
@@ -154,6 +154,26 @@ describe("hand edits while a store is open", () => {
     store.supersede(b.id, { title: "B2", body: "new" });
     expect(parseMemoryEntryMarkdown(readFileSync(fileOf(a), "utf8")).entry.body).toBe("my longer edited text");
     expect(parseMemoryEntryMarkdown(readFileSync(fileOf(b), "utf8")).entry.body).toBe("other text");
+  });
+
+  test("guarded edits reject a same-size hand edit even with unchanged timestamps", () => {
+    const store = openStore();
+    const note = store.put({ scope: "operator", title: "A", body: "first" });
+    const revision = memoryEntryRevision(note);
+    const file = fileOf(note);
+    const stat = statSync(file);
+    edit(note, "first", "other");
+    utimesSync(file, stat.atime, stat.mtime);
+    const before = readFileSync(file);
+    expect(store.get(note.id)?.body).toBe("other");
+    const replacement = { title: "B", body: "new", ifRevision: revision };
+    expect(() => store.supersede(note.id, replacement)).toThrow(/read it again/);
+    expect(() => store.forget(note.id, revision)).toThrow(/read it again/);
+    expect(readFileSync(file)).toEqual(before);
+    expect(store.rebuildIndexFromFiles().indexed).toBe(1);
+    const current = store.get(note.id)!;
+    expect(current.body).toBe("other");
+    expect(store.forget(note.id, memoryEntryRevision(current)).forgottenAt).not.toBeNull();
   });
 
   test("an open store shows an edit within about a second", async () => {
