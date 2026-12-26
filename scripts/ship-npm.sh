@@ -140,9 +140,19 @@ PACKAGE_TARBALLS=()
 PACKAGE_INTEGRITIES=()
 release_version=""
 
-for pkg in "${PUBLISH_PACKAGES[@]}"; do
-  pkg_name=$(node -p "require('./packages/$pkg/package.json').name")
-  pkg_version=$(node -p "require('./packages/$pkg/package.json').version")
+# Read each manifest once in dependency order. Finish the producer before
+# consuming any rows so a bad final manifest cannot leave a partial set.
+node -e '
+  for (const dir of process.argv.slice(1)) {
+    const { name, version } = require(`./packages/${dir}/package.json`);
+    if (![name, version].every(value => typeof value === "string" && value && !/[\0\r\n\t]/.test(value))) {
+      throw new Error(`Invalid package name or version in packages/${dir}/package.json`);
+    }
+    console.log(`${name}\t${version}`);
+  }
+' "${PUBLISH_PACKAGES[@]}" > "$STATE_DIR/manifests.tsv"
+
+while IFS=$'\t' read -r pkg_name pkg_version; do
   [[ "$pkg_version" =~ $VERSION_PATTERN ]] || {
     echo "ERROR: ${pkg_name} has invalid version for $FINAL_NPM_TAG: ${pkg_version}" >&2
     exit 1
@@ -155,7 +165,11 @@ for pkg in "${PUBLISH_PACKAGES[@]}"; do
   fi
   PACKAGE_NAMES+=("$pkg_name")
   PACKAGE_VERSIONS+=("$pkg_version")
-done
+done < "$STATE_DIR/manifests.tsv"
+[[ "${#PACKAGE_NAMES[@]}" -eq "${#PUBLISH_PACKAGES[@]}" ]] || {
+  echo "ERROR: incomplete publish manifest set" >&2
+  exit 1
+}
 
 release_sha=$(git rev-parse HEAD^{commit})
 [[ "$release_sha" =~ ^[0-9a-f]{40,64}$ ]] || {

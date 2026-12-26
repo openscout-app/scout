@@ -563,6 +563,26 @@ function createPublishFixture({
   return { fixture, stateDir };
 }
 
+test("rejects a bad final manifest before checking the registry", () => {
+  const fixture = createRegistryFixture();
+  try {
+    const manifest = join(fixture, "packages/cli/package.json");
+    for (const [version, error] of [
+      ["0.2.98", /publish set is not lockstep/],
+      ["0.2.99\nextra", /Invalid package name or version/],
+    ]) {
+      writeFileSync(manifest, JSON.stringify({ name: "@openscout/scout", version }));
+      const result = spawnSync("bash", ["scripts/ship-npm.sh", "--verify-state"], {
+        cwd: fixture, encoding: "utf8", env: registryEnv(fixture),
+      });
+      assert.notEqual(result.status, 0);
+      assert.match(result.stderr, error);
+    }
+  } finally {
+    rmSync(fixture, { recursive: true, force: true });
+  }
+});
+
 test("registry state fails closed on a partial immutable publication", () => {
   const fixture = createRegistryFixture();
   try {
