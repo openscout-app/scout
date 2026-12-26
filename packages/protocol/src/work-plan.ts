@@ -65,7 +65,35 @@ export interface ParsedWorkWorkerSpec {
   agentTarget?: string;
 }
 
-export interface WorkPlanSpec {
+export interface WorkCoveragePolicy {
+  /** Zero-based resolved member indices (items in pools). Excluded from the minimum. */
+  optionalIndices?: number[];
+  /** Non-optional completions needed: defaults to all for pools, one for panels and bakeoffs. */
+  minCompleted?: number;
+}
+
+export interface WorkCoverageWaiver {
+  index: number;
+  actorId: string;
+  reason: string;
+  at: number;
+}
+
+export interface WorkCoverage {
+  /** Counts exclude optional members and the synthesizer. */
+  total: number;
+  completed: number;
+  minCompleted: number;
+  optionalIndices: number[];
+  /** Explicit exclusions made after start. Waived members keep their results. */
+  waivers: WorkCoverageWaiver[];
+  /** Zero-based non-optional failures/cancellations, including staged replacements. */
+  gaps: number[];
+  /** Contribution threshold only; synthesis and run settlement may still be pending. */
+  met: boolean;
+}
+
+export interface WorkPlanSpec extends WorkCoveragePolicy {
   brief: string;
   title?: string;
   mode?: WorkPlanMode;
@@ -140,6 +168,9 @@ export interface WorkPlanResolvedWorker {
 }
 
 export interface WorkPlanReassignment {
+  summary?: string | null;
+  output?: string | null;
+  error?: string | null;
   label: string;
   agentTarget?: string | null;
   flightId?: string | null;
@@ -152,6 +183,7 @@ export type WorkPlanRunState =
   | "planned"
   | "active"
   | "paused"
+  | "partial"
   | "completed"
   | "failed"
   | "cancelled";
@@ -167,6 +199,7 @@ export interface WorkStartResponse {
   state: WorkPlanRunState;
   followUrl: string;
   topology: WorkTopology;
+  coverage?: WorkCoverage;
   workers: WorkPlanResolvedWorker[];
   synthesizer: WorkPlanResolvedWorker | null;
   concurrency?: number | null;
@@ -185,11 +218,12 @@ export interface WorkRunSummary {
   state: WorkPlanRunState;
   followUrl: string;
   topology: WorkTopology;
+  coverage?: WorkCoverage;
   workers: WorkPlanResolvedWorker[];
   synthesizer: WorkPlanResolvedWorker | null;
   concurrency?: number | null;
   worktrees?: boolean;
-  /** Why the run is held, when its state is `paused`. */
+  /** Why the run is paused or held for partial coverage repair. */
   pausedReason?: string | null;
   createdAt: number;
   updatedAt: number;
@@ -220,6 +254,7 @@ export interface WorkAddWorkerRequest {
 
 /** Body of `POST /v1/work/:id/workers/:index/cancel`. */
 export interface WorkRemoveWorkerRequest {
+  /** Required to waive a failed or cancelled contribution. */
   reason?: string;
   requestId?: string;
   requesterId?: string;

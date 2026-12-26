@@ -1,3 +1,4 @@
+import { formatWorkCoverage } from "../../lib/work-coverage.ts";
 import { cachedWithTtl, type TtlCacheEntry } from "../ttl-cache.ts";
 import { readWorkPage } from "../work-read.ts";
 import { channelReadFailure } from "../schemas.ts";
@@ -543,10 +544,12 @@ export function registerScoutMcpAppSurfaces(
         || null;
 
       const workState =
-        matchedSweep?.run.state
+        matchedWorkRun?.state
+        ?? matchedSweep?.run.state
         ?? primarySummary?.state
         ?? (typeof rootRecord?.state === "string" ? rootRecord.state : "unknown");
-      const workPhase = normalizeWorkTopologyPhase(workState);
+      const workPhase = workState === "partial" ? "failed"
+        : workState === "active" ? "running" : normalizeWorkTopologyPhase(workState);
 
       return {
         workId: rootWorkId,
@@ -558,7 +561,8 @@ export function registerScoutMcpAppSurfaces(
         phase: workPhase,
         terminal: workPhase === "completed" || workPhase === "failed" || workPhase === "cancelled",
         prompt: truncatePrompt(primarySummary?.prompt ?? matchedSweep?.params.brief ?? null),
-        summary: primarySummary?.summary ?? tailFlightSummary?.summary ?? null,
+        summary: matchedWorkRun?.coverage ? formatWorkCoverage(matchedWorkRun) : primarySummary?.summary ?? tailFlightSummary?.summary ?? null,
+        coverage: matchedWorkRun?.coverage,
         output: primarySummary?.output ?? tailFlightSummary?.output ?? null,
         error: primarySummary?.error ?? tailFlightSummary?.error ?? null,
         waitingOn: primarySummary?.waitingOnLabel ?? tailFlightSummary?.waitingOnLabel ?? null,
