@@ -13,6 +13,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { assertAction, assertPlan, counted, loadStat1, plan, type Stat1Row } from "@openscout/runtime/sql-gate";
+import { countWork } from "../../../runtime/src/test-helpers/counted-work.ts";
+import { ChatSummaries, CHAT_SUMMARY_SQL } from "../../../runtime/src/coordination/chat-summary.ts";
+import { openSpineKernel } from "../../../runtime/src/spine/index.ts";
 import { SQLiteControlPlaneStore } from "../../../runtime/src/sqlite-store.ts";
 import { liveMobileRuns } from "./mobile/fleet.ts";
 import { queryHeartrate, HEARTRATE_BUCKETS_SQL } from "./activity.ts";
@@ -405,7 +408,65 @@ describe("roster reads", () => {
   });
 });
 
+test("mobile conversation refresh hydrates only changed previews", () => {
+  const root = mkdtempSync(join(tmpdir(), "pairing-summary-"));
+  roots.push(root);
+  const kernel = openSpineKernel({ dbPath: join(root, "spine.sqlite"), nodeId: "local" });
+  try {
+    const summaries = new ChatSummaries(kernel.reader);
+    const post = (id: string, conversationId: string, createdAt: number) =>
+      kernel.writer.commit({ op: "message.post", idem: id, record: { id, conversationId, actorId: "agent",
+        originNodeId: "local", class: "agent", body: "  Text  \n " + id + " ", visibility: "private", policy: "durable", createdAt } });
+    for (const id of ["one", "two"]) {
+      kernel.writer.commit({ op: "conversation.put", idem: id, record: { id, kind: "channel", title: id,
+        visibility: "private", shareMode: "local", authorityNodeId: "local", participantIds: ["operator", "agent"] } });
+      post("first-" + id, id, BASE_MS);
+    }
+    const read = (rows: number) => {
+      const { result, work } = countWork(() => summaries.page({ now: BASE_MS, limit: 100, readers: ["operator"] }));
+      expect(work.runs.filter(run => run.sql === CHAT_SUMMARY_SQL.bodies).map(run => run.rows)).toEqual(rows ? [rows] : []);
+      return result.items.map(item => item.last?.preview);
+    };
+    const first = read(2);
+    expect(read(0)).toEqual(first);
+    post("next", "two", BASE_MS + 1);
+    expect(read(1)).toEqual(["Text next", "Text first-one"]);
+  } finally { kernel.close(); }
+}, SEEDED_TEST_TIMEOUT_MS);
+
 describe("fleet asks", () => {
+  test("flightless candidates do not walk the agent's unrelated replies", () => {
+    const { store, raw } = createStore();
+    addConversation(store, "room", BASE_MS, raw);
+    addMessage(store, raw, "request", "room", BASE_MS);
+    store.recordInvocation({ id: "ask", requesterId: "operator", requesterNodeId: "node-1", targetAgentId: "agent-1",
+      action: "consult", task: "Ask", messageId: "request", ensureAwake: false, stream: false, createdAt: BASE_MS });
+    const before = countWork(liveMobileRuns);
+    raw.exec(`WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<2000)
+      INSERT INTO activity_items(id, agent_id, ts, kind, payload_json)
+      SELECT 'reply-' || i, 'agent-1', ${BASE_MS} + i, 'status_message', '{}' FROM n`);
+    const after = countWork(liveMobileRuns);
+    expect(after.result.runs).toEqual([]);
+    if (after.work.steps !== null) expect(after.work.steps).toBeLessThan(before.work.steps! + 100);
+  }, SEEDED_TEST_TIMEOUT_MS);
+
+  test("idle Live Activity probes once per database generation", () => {
+    const { store, raw } = createStore();
+    const probes = () => {
+      const { tally } = counted(db(), () => {
+        for (let i = 0; i < 12; i++) expect(liveMobileRuns().runs).toEqual([]);
+      });
+      return [...tally.sql].find(([sql]) => sql.includes("recent_invocations"))?.[1].runs;
+    };
+    expect(probes()).toBe(1);
+    store.recordInvocation({ id: "new", requesterId: "operator", requesterNodeId: "node-1",
+      targetAgentId: "agent-1", action: "consult", task: "Live", ensureAwake: false, stream: false, createdAt: Date.now() });
+    raw.run("UPDATE invocations SET flight_id = 'flight', state = 'running' WHERE id = 'new'");
+    expect(liveMobileRuns().runs.map(run => run.invocationId)).toEqual(["new"]);
+    raw.run("UPDATE invocations SET state = 'completed' WHERE id = 'new'");
+    expect(probes()).toBe(1);
+  }, SEEDED_TEST_TIMEOUT_MS);
+
   test("reads each requester's newest asks through its own recency arm", () => {
     const { store } = createStore();
     for (const [index, requesterId] of ["operator", "agent-2", "operator"].entries()) {
@@ -456,7 +517,7 @@ describe("history and roster plans", () => {
     // `sort`, `unbounded`: one row per bucket, grouped from a range seek of
     // the window.
     assertAction(db(), () => queryHeartrate(48, BASE_MS), { statements: 1 }, ["sort", "unbounded"]);
-    assertAction(db(), liveMobileRuns, { statements: 2, rows: 400, bytes: 512_000 }, ["sort"]);
+    assertAction(db(), liveMobileRuns, { statements: 3, rows: 401, bytes: 512_000 }, ["sort"]);
     assertAction(db(), () => queryFleetAskRows(["operator", "agent-2"], 24), { statements: 1 }, ["sort"]);
     // `walk`: the roster reads live agents only, through their partial index,
     // and stops at its LIMIT.

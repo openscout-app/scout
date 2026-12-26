@@ -310,7 +310,12 @@ function recentAskPage(requesters: string[]) {
      )`;
 }
 
-const ASK_STATUS_AND_ENDPOINT = `
+// Queued and flightless entries still occupy slots in the phone's active
+// window, but their status cannot depend on a reply. Keep the guard inside
+// each correlated seek so SQLite skips even the first activity index step.
+function askStatusAndEndpoint(live = false) {
+  const guard = live ? "inv.flight_id IS NOT NULL AND inv.flight_id != '' AND inv.state IN ('waking','running','waiting') AND" : "";
+  return `
      -- The newest status for the ask: an item filed under the invocation, or a
      -- reply to its message. One arm each, so the first seeks
      -- idx_activity_items_invocation_ts and the second the agent's
@@ -320,7 +325,7 @@ const ASK_STATUS_AND_ENDPOINT = `
          SELECT id, ts FROM (
            SELECT ai.id, ai.ts
            FROM activity_items ai
-           WHERE ai.invocation_id = inv.id
+           WHERE ${guard} ai.invocation_id = inv.id
              AND ai.ts >= inv.created_at
              AND ai.agent_id = inv.target_agent_id
              AND ai.kind IN ${FLEET_STATUS_ACTIVITY_KINDS}
@@ -331,7 +336,7 @@ const ASK_STATUS_AND_ENDPOINT = `
          SELECT id, ts FROM (
            SELECT ai.id, ai.ts
            FROM activity_items ai
-           WHERE inv.message_id IS NOT NULL
+           WHERE ${guard} inv.message_id IS NOT NULL
              AND ai.agent_id = inv.target_agent_id
              AND ai.ts >= inv.created_at
              AND ai.kind IN ${FLEET_STATUS_ACTIVITY_KINDS}
@@ -346,10 +351,11 @@ const ASK_STATUS_AND_ENDPOINT = `
      LEFT JOIN agent_endpoints ep ON ep.id = (
        SELECT ep2.id
        FROM agent_endpoints ep2
-       WHERE ep2.agent_id = inv.target_agent_id
+       WHERE ${guard} ep2.agent_id = inv.target_agent_id
        ORDER BY ep2.updated_at DESC
        LIMIT 1
      )`;
+}
 
 export function queryFleetAskRows(requesterIds: string[], limit: number): FleetAskRow[] {
   const requesters = [...new Set(requesterIds)];
@@ -402,7 +408,7 @@ export function queryFleetAskRows(requesterIds: string[], limit: number): FleetA
      FROM recent_invocations recent
      JOIN invocations inv ON inv.id = recent.id
      LEFT JOIN actors ac ON ac.id = inv.target_agent_id
-     ${ASK_STATUS_AND_ENDPOINT}
+     ${askStatusAndEndpoint()}
      LEFT JOIN collaboration_records cr ON cr.id = inv.collaboration_record_id
      ORDER BY COALESCE(inv.completed_at, inv.started_at, inv.created_at) DESC`,
   ).all(...requesters, limit) as Array<FleetAskRow>;
@@ -659,11 +665,20 @@ export function queryOperatorAttentionRows(limit = 48): Array<{
   }));
 }
 
+// The push watcher can outlive the socket. Cache only an empty candidate
+// page: nonempty pages can age out without a commit. data_version is local
+// to a connection and changes on other connections' commits (ours is read-only).
+const emptyLivePage = new WeakMap<ReturnType<typeof db>, { version: number; requester: string }>();
+
 /** Same candidate window, ordering and flight semantics as the phone, without
  * fetching the completed list, attention cards or message activity feed. */
 export function liveFleetRuns() {
   const ids = fleetRequesterIds();
-  const rows = db().prepare(`${recentAskPage(ids)}
+  const connection = db();
+  const version = connection.query<{ data_version: number }, []>("PRAGMA data_version").get()!.data_version;
+  const empty = emptyLivePage.get(connection);
+  if (empty?.version === version && empty.requester === ids[0]) return [];
+  const rows = connection.prepare(`${recentAskPage(ids)}
      SELECT inv.id AS invocation_id, inv.target_agent_id, inv.task, inv.created_at,
        inv.flight_id, inv.state AS flight_state, inv.started_at,
        json_extract(inv.flight_metadata_json, '$.dispatchOutcome.status') AS dispatch_outcome_status,
@@ -673,12 +688,13 @@ export function liveFleetRuns() {
        ep.harness, COALESCE(ep.project_root, ep.cwd) AS workspace_root
      FROM recent_invocations recent
      JOIN invocations inv ON inv.id = recent.id
-     ${ASK_STATUS_AND_ENDPOINT}
+     ${askStatusAndEndpoint(true)}
      WHERE inv.state IN ('queued','waking','running','waiting') OR inv.state IS NULL
      ORDER BY recent.activity_at DESC LIMIT 300`).all(...ids, 300) as Array<
        FlightStatusRow & Pick<FleetAskRow, "invocation_id" | "target_agent_id" | "task" | "status_ts" | "harness">
        & { workspace_root: string | null }
      >;
+  if (!rows.length) emptyLivePage.set(connection, { version, requester: ids[0]! });
   const runs = [];
   let active = 0;
   for (const row of rows) {

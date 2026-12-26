@@ -23,7 +23,9 @@ function makeTempDir(prefix: string): string {
 }
 
 async function runGit(cwd: string, args: readonly string[]): Promise<void> {
-  await execSystemFile("git", ["-C", cwd, ...args], {
+  await execSystemFile("git", ["-C", cwd, "-c", "core.excludesFile=/dev/null", ...args], {
+    // Fixtures deliberately track .env, even when the developer ignores it globally.
+    env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" },
     timeoutMs: 5_000,
     maxStdoutBytes: 64 * 1024,
   });
