@@ -40,13 +40,12 @@ function id(value: unknown): string {
 
 // A quoted filename can include spaces. Otherwise stop at the token boundary,
 // and don't mistake a relative path, prose slash or URL for a local path.
-const pathRoot = /(?:\/(?!\/)|~[\w.-]*\/|[a-z]:[\\/]|\\\\)/.source;
+const root = /(?:file:\/\/|\/(?!\/)|~[\w.-]*\/|[a-z]:[\\/]|\\\\)/.source;
+const stop = "\\s\"'`)\\]}>|*”";
 const localPath = new RegExp(
-  String.raw`(?<=^|[\s(\[=:])${pathRoot}[^\s"')\]]*` +
-  String.raw`|(?<=")${pathRoot}[^"\r\n]*` +
-  String.raw`|(?<=')${pathRoot}[^'\r\n]*`,
-  "gi",
-);
+  "(?<=(`|\"|'))" + root + "(?:(?!\\1)[^\\r\\n])*(?=\\1)" +
+  "|(?<![\\w.\\-/<~])" + root + "[^" + stop + "]*" +
+  "|(?:/|\\b[a-z]:\\\\)Users[\\\\/][^" + stop + "]*", "gi");
 
 function sanitize(text: string): string {
   return redactHookText(text)

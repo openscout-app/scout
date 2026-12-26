@@ -126,16 +126,24 @@ test("post-EOF summaries, metadata, sidechains and harness wrappers cannot repla
 test("prose, relative paths and web links survive alongside redacted paths and credentials", async () => {
   const { path, frames } = fixture();
   const prose = "Fixed the and/or bug in src/a.ts and opened https://openscout.app/shared/abc";
+  const cases = [
+    [prose, prose],
+    ["</tag>", "</tag>"],
+    ["`/Users/alice/acme/a.ts`", "`[path]`"],
+    ["`~/acme/a.ts`", "`[path]`"],
+    ["`C:\\Users\\bob\\a`", "`[path]`"],
+    ["file:///Users/alice/x", "[path]"],
+    ["[a.ts](file:///Users/alice/a.ts)", "[a.ts]([path])"],
+    ["vscode://file/Users/alice/x", "vscode://file[path]"],
+    ['/tmp/foo and (/Users/art/secret) plus ~alice/foo then "/Volumes/Disk With Spaces/private" ok',
+      '[path] and ([path]) plus [path] then "[path]" ok'],
+    ["sk_test_planted rk_live_planted postgres://u:p/w@host http://example.org/a/b",
+      "[redacted] [redacted] [redacted]@host http://example.org/a/b"],
+  ] as const;
   shares.start(input);
-  appendFileSync(path, line(prose) +
-    line('/tmp/foo and (/Users/art/secret) plus ~alice/foo then "/Volumes/Disk With Spaces/private" ok') +
-    line("sk_test_planted rk_live_planted postgres://u:p/w@host http://example.org/a/b"));
+  appendFileSync(path, cases.map(([text]) => line(text)).join(""));
   await until(() => frames.length === 2);
-  expect(events(frames[1]).map(event => event.payload.text)).toEqual([
-    prose,
-    '[path] and ([path]) plus [path] then "[path]" ok',
-    "[redacted] [redacted] [redacted]@host http://example.org/a/b",
-  ]);
+  expect(events(frames[1]).map(event => event.payload.text)).toEqual(cases.map(([, expected]) => expected));
 });
 
 for (const includeEarlier of [false, true]) {
