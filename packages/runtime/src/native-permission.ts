@@ -3,7 +3,6 @@ import { watch } from "node:fs";
 import { realpath } from "node:fs/promises";
 import { homedir } from "node:os";
 import { readClaudePendingToolContext } from "@openscout/agent-sessions";
-import { findClaudeTranscript } from "./tail/claude-source.js";
 import { basename, join, relative, isAbsolute, sep } from "node:path";
 
 import type { AgentNotificationView } from "@openscout/protocol";
@@ -892,6 +891,7 @@ export async function nativePermissionContext(ask: NativePermissionAsk, record: 
     const context = await readClaudePendingToolContext(path, ask.toolName);
     if (context) return context;
   }
+  const { findClaudeTranscript } = await import("./tail/claude-source.js");
   const discovered = findClaudeTranscript(ask.sessionId);
   return discovered ? readClaudePendingToolContext(discovered.transcriptPath, ask.toolName) : null;
 }
