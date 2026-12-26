@@ -15,8 +15,8 @@
       "name": "@openscout/adapters",
       "version": "0.1.0",
       "dependencies": {
+        "@openscout/agent-sessions": "workspace:*",
         "@openscout/core": "workspace:*",
-        "@openscout/mesh": "workspace:*",
       },
       "devDependencies": {
         "@types/node": "22.19.17",
@@ -195,6 +195,9 @@
       },
       "devDependencies": {
         "@modelcontextprotocol/sdk": "^1.29.0",
+        "@openscout/adapters": "workspace:*",
+        "@openscout/core": "workspace:*",
+        "@openscout/mesh": "workspace:*",
         "@trpc/client": "^11.16.0",
         "@types/node": "22.19.17",
         "@types/ws": "^8.5.13",

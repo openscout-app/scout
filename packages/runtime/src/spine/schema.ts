@@ -201,6 +201,7 @@ CREATE INDEX IF NOT EXISTS idx_message_actor_seq ON message(actor_id, seq DESC);
 CREATE INDEX IF NOT EXISTS idx_message_conv_created ON message(conversation_id, created_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_message_actor_created ON message(actor_id, created_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_message_reply ON message(reply_to_message_id, created_at DESC, id) WHERE reply_to_message_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_message_has_attachments ON message(conversation_id, seq) WHERE json_array_length(json_extract(data_json, '$.attachments')) > 0;
 
 CREATE TABLE IF NOT EXISTS invocation (
   id TEXT PRIMARY KEY,
@@ -243,6 +244,7 @@ CREATE INDEX IF NOT EXISTS idx_flight_time ON flight(${SPINE_FLIGHT_TIME_SQL} DE
 CREATE INDEX IF NOT EXISTS idx_flight_state_updated ON flight(state, updated_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_flight_target_updated ON flight(target_actor_id, updated_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_flight_target_state ON flight(target_actor_id, state, updated_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_flight_requester ON flight(requester_id, id);
 
 CREATE TABLE IF NOT EXISTS delivery (
   id TEXT PRIMARY KEY,

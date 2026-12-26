@@ -577,6 +577,13 @@ import {
   resolveMeshGateMode,
 } from "./mesh-ingress-gate.js";
 import { LEGACY_RETENTION_TABLES, SQLiteControlPlaneStore, spineWorkReferencesActor } from "./sqlite-store.js";
+import {
+  spineHasActorReference,
+  spineHasAgentReference,
+  spineReferencedActorIds,
+  spineReferencedAgentIds,
+  spineReferencedAttachmentHashes,
+} from "./spine-cleanup-guards.js";
 import { AUX_PAYLOAD_MAX_BATCH, AUX_PAYLOAD_TARGETS } from "./aux-payload-compaction.js";
 import { AUX_REGISTRY_MAX_BATCH, AUX_REGISTRY_TABLES } from "./aux-registry-retention.js";
 import { SPINE_BODY_COMPACTION_MAX_BATCH } from "./spine/body-compaction.js";
@@ -2482,9 +2489,12 @@ async function sweepRegistryRetention(): Promise<void> {
     : Date.now() - staleRegistrationRetentionMs;
   const hasReference = (kind: "agent" | "actor", id: string): boolean => {
     try {
-      if (!sharedControlPlaneStore) {
-        return kind === "actor" && spineWorkReferencesActor(spineBridge.kernel.reader, id);
-      }
+      const spineRef = kind === "agent"
+        ? spineHasAgentReference(spineBridge.kernel.reader, id)
+        : spineHasActorReference(spineBridge.kernel.reader, id)
+          || spineWorkReferencesActor(spineBridge.kernel.reader, id);
+      if (spineRef) return true;
+      if (!sharedControlPlaneStore) return false;
       return kind === "agent"
         ? sharedControlPlaneStore.hasAgentReference(id)
         : sharedControlPlaneStore.hasActorReference(id);
@@ -2501,11 +2511,19 @@ async function sweepRegistryRetention(): Promise<void> {
     candidateIds: ReadonlyArray<string>,
     { excludeEndpointIds }: { excludeEndpointIds: ReadonlySet<string> },
   ): ReadonlySet<string> => {
-    if (!sharedControlPlaneStore || candidateIds.length === 0) return new Set();
+    if (candidateIds.length === 0) return new Set();
     try {
-      return sharedControlPlaneStore.referencedAgentIds(candidateIds, {
+      const out = spineReferencedAgentIds(spineBridge.kernel.reader, candidateIds, {
         excludeEndpointRows: excludeEndpointIds,
       });
+      if (sharedControlPlaneStore) {
+        for (const id of sharedControlPlaneStore.referencedAgentIds(candidateIds, {
+          excludeEndpointRows: excludeEndpointIds,
+        })) {
+          out.add(id);
+        }
+      }
+      return out;
     } catch {
       return new Set(candidateIds);
     }
@@ -2520,17 +2538,19 @@ async function sweepRegistryRetention(): Promise<void> {
   ): ReadonlySet<string> => {
     if (candidateIds.length === 0) return new Set();
     try {
-      if (!sharedControlPlaneStore) {
-        const out = new Set<string>();
-        for (const id of candidateIds) {
-          if (spineWorkReferencesActor(spineBridge.kernel.reader, id)) out.add(id);
-        }
-        return out;
-      }
-      return sharedControlPlaneStore.referencedActorIds(candidateIds, {
+      const out = spineReferencedActorIds(spineBridge.kernel.reader, candidateIds, {
         excludeAgentRows: excludeAgentIds,
         excludeEndpointRows: excludeEndpointIds,
       });
+      if (sharedControlPlaneStore) {
+        for (const id of sharedControlPlaneStore.referencedActorIds(candidateIds, {
+          excludeAgentRows: excludeAgentIds,
+          excludeEndpointRows: excludeEndpointIds,
+        })) {
+          out.add(id);
+        }
+      }
+      return out;
     } catch {
       return new Set(candidateIds);
     }
@@ -3053,6 +3073,9 @@ if (process.env.OPENSCOUT_ATTACHMENTS_DISABLED !== "1" && !sqliteDisabled) {
           [iterateMessageRecordsAsync(runtime.peek().messages, { signal })], id => Boolean(runtime.conversation(id)), signal);
         if (!sqliteDisabled && sharedControlPlaneStore) {
           for (const hash of sharedControlPlaneStore.get().referencedAttachmentHashes(candidates)) found.add(hash);
+        }
+        for (const hash of spineReferencedAttachmentHashes(spineBridge.kernel.reader, candidates)) {
+          found.add(hash);
         }
         return found;
       },

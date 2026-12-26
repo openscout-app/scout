@@ -94,7 +94,7 @@ rl.on("line", async (line) => {
       },
     });
 
-    if (text.includes("[[REQUIRE_APPROVAL]]")) {
+    if (text.includes("[[REQUIRE_APPROVAL]]") || text.includes("[[GATE]]")) {
       const permReqId = `perm_${randomUUID().slice(0, 8)}`;
       const approved = await new Promise<boolean>((resolve) => {
         pendingPermResolve = resolve;
