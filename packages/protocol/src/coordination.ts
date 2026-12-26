@@ -133,3 +133,38 @@ export type ChatSummaryPage = {
   /** Endpoints of each direct chat's counterpart. */
   endpoints: { id: string; agentId: string; state: string; preferred?: true; projectRoot?: string; cwd?: string; metadata: Record<string, unknown> }[];
 };
+
+export const AGENT_ROSTER_MAX_LIMIT = 200;
+
+/** What a roster row needs to know about one registered agent. Presentation, attention and checkouts stay with the client. */
+export type AgentRosterItem = {
+  agent: {
+    id: string; displayName: string; selector: string | null; defaultSelector: string | null; wakePolicy: string | null;
+    metadata: Record<string, true>;
+  };
+  /** Every registration of the agent, by id, with only the metadata that ranks it or names its session. */
+  endpoints: {
+    id: string; agentId: string; state: string; preferred?: true; harness: string | null; transport: string; sessionId: string | null;
+    projectRoot: string | null; cwd: string | null; metadata: Record<string, unknown>;
+  }[];
+  /** A queued, waking, running or waiting flight targets the agent. */
+  working: boolean;
+  /** The latest start or finish of a flight that targets the agent. */
+  lastFlightAt: number | null;
+  /** The newest message the agent wrote in the last day. */
+  lastMessageAt: number | null;
+  /** The chat an operator opens for the agent, or null while there is none. */
+  conversationId: string | null;
+};
+
+/**
+ * `GET /v1/coordination/agents`: this host's agents by id. A page never leaves
+ * out part of an agent, and `next` is null only after the last agent. A reader
+ * that ranks agents must read every page.
+ */
+export type AgentRosterPage = {
+  schema: "scout.agent-roster/v1";
+  nodeId: string;
+  items: AgentRosterItem[];
+  next: string | null;
+};

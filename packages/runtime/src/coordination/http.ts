@@ -1,12 +1,13 @@
 import { createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import {
-  CHAT_SUMMARY_KINDS, CHAT_SUMMARY_MAX_LIMIT, COORDINATION_AUTHORITY, COORDINATION_REACH, COORDINATION_SOURCES, WORK_LENSES,
+  AGENT_ROSTER_MAX_LIMIT, CHAT_SUMMARY_KINDS, CHAT_SUMMARY_MAX_LIMIT, COORDINATION_AUTHORITY, COORDINATION_REACH, COORDINATION_SOURCES, WORK_LENSES,
   type ChatSummaryKind, type CoordinationBase, type CoordinationHead, type CoordinationMapNode, type CoordinationPage, type WorkCounts,
 } from "@openscout/protocol";
 import type { RuntimeHttpRequestLike, RuntimeHttpResponseLike } from "../portable-types.js";
 import { workMigrationPhase } from "../sqlite-store.js";
 import { writeSsePayload } from "../sse-wire.js";
 import { transportPrincipal } from "../transport-principal.js";
+import { AgentRosterCursorError, AgentRosterTooLarge, readAgentRoster } from "./agent-roster.js";
 import { ChatSummaries, ChatSummaryTooLarge } from "./chat-summary.js";
 import { LiveSet } from "./live-set.js";
 import {
@@ -73,6 +74,16 @@ function summaryQuery(params: URLSearchParams) {
     throw new ReadError(400, "invalid_filter");
   }
   return { kind: kind as ChatSummaryKind | undefined, limit: Number(limit), readers: ids };
+}
+
+/** `agents`: `limit`, and `after`, the `next` of the page before. */
+function rosterQuery(params: URLSearchParams) {
+  const { after, limit = String(AGENT_ROSTER_MAX_LIMIT), ...rest } = Object.fromEntries(params);
+  if (Object.keys(rest).length || [...params.keys()].length !== new Set(params.keys()).size
+      || !/^[1-9]\d{0,2}$/.test(limit) || Number(limit) > AGENT_ROSTER_MAX_LIMIT || (after?.length ?? 0) > 4_096) {
+    throw new ReadError(400, "invalid_filter");
+  }
+  return { limit: Number(limit), cursor: after };
 }
 
 function reply(res: RuntimeHttpResponseLike, status: number, body: unknown) {
@@ -357,6 +368,9 @@ export class CoordinationReads {
       if (path === "chats" && url.searchParams.get("view") === "summary") {
         return reply(res, 200, this.summaries.page({ now: this.now(), ...summaryQuery(url.searchParams) }));
       }
+      if (path === "agents") {
+        return reply(res, 200, readAgentRoster(this.input.reader, { now: this.now(), ...rosterQuery(url.searchParams) }));
+      }
       const params = query(path, url.searchParams);
       const scopeFilters = Object.fromEntries(Object.entries(params).filter(([k]) => scopes.includes(k)));
       const scope = digest([principal, scopeFilters]);
@@ -377,7 +391,8 @@ export class CoordinationReads {
       if (path === "head") reply(res, 200, { head, resume: this.seal("resume", point) });
       else replyText(res, 200, this.page(path, params, digest(principal), point));
     } catch (error) {
-      if (error instanceof ChatSummaryTooLarge) return reply(res, 413, { error: "narrow_filters" });
+      if (error instanceof AgentRosterCursorError) return reply(res, 400, { error: "invalid_cursor" });
+      if (error instanceof ChatSummaryTooLarge || error instanceof AgentRosterTooLarge) return reply(res, 413, { error: "narrow_filters" });
       if (error instanceof ReadError) return reply(res, error.status, { error: error.message, detail: "Reload from coordination head." });
       return reply(res, 503, { error: "coordination_unavailable" });
     }
