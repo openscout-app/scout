@@ -1,7 +1,7 @@
 /** One line of the Work card, as the server sends it and the card draws it. The server decides every word. */
 
 /** part: the task goes on while a part of it, or a question, waits. waiting: the whole task waits. */
-export type LedgerMark = "working" | "part" | "waiting" | "starting" | "done" | "failed" | "cancelled";
+export type LedgerMark = "working" | "part" | "waiting" | "starting" | "done" | "blocked" | "failed" | "cancelled";
 
 export type LedgerRow = {
   /** Stays the same while the row's flight changes, as a run hands on from worker to worker. */
@@ -10,6 +10,8 @@ export type LedgerRow = {
   title: string;
   /** The agent's short name. Null when the title already is that name. */
   name: string | null;
+  /** Concise human-facing actor label shown inline (e.g. Opus, Astra, builder), omitting numbered relay slugs. */
+  actor?: string | null;
   harness: string | null;
   host: string | null;
   mark: LedgerMark;
@@ -46,9 +48,11 @@ export type WorkLedger = {
   rows: LedgerRow[] | null;
   /** Active or recent tasks of this chat that did not fit. */
   more: number;
+  /** Calm summary sentence for the card header, computed server-side. */
+  summary?: string;
 };
 
-export const isEnded = (mark: LedgerMark) => mark === "done" || mark === "failed" || mark === "cancelled";
+export const isEnded = (mark: LedgerMark) => mark === "done" || mark === "blocked" || mark === "failed" || mark === "cancelled";
 
 export function span(since: number | null | undefined, now = Date.now()): string {
   if (!since || since <= 0) return "";
@@ -70,6 +74,7 @@ export function countWords(rows: readonly Pick<LedgerRow, "mark" | "onYou">[]): 
   const counts: [number, string][] = [
     [waiting.length, waiting.every((row) => row.onYou) ? "waiting on you" : "waiting"],
     [is("working", "part", "starting").length, "working"],
+    [is("blocked").length, "blocked"],
     [is("done").length, "done"],
     [is("failed", "cancelled").length, "stopped"],
   ];

@@ -22,6 +22,10 @@ export function extractFlightRuntimeMetadata(flight: ScoutFlightRecord) {
   const rawTargetSession = metadataStringValue(meta, "targetSessionId");
   const nonPlaceholderTargetSession =
     rawTargetSession && !rawTargetSession.startsWith("session-") ? rawTargetSession : null;
+  const rawRuntime = metadataStringValue(meta, "runtime");
+  const runtimeParts = rawRuntime ? rawRuntime.split("/").map((part) => part.trim()).filter(Boolean) : [];
+  const runtimeHarness = runtimeParts[0] || null;
+  const runtimeModel = runtimeParts[1] || null;
 
   return {
     sessionId: lastTrace?.sessionId
@@ -32,7 +36,14 @@ export function extractFlightRuntimeMetadata(flight: ScoutFlightRecord) {
     nodeId: metadataStringValue(dispatchAck ?? undefined, "nodeId") ?? metadataStringValue(meta, "targetNodeId"),
     harness: lastTrace?.harness
       ?? metadataStringValue(dispatchAck ?? undefined, "harness")
-      ?? metadataStringValue(meta, "harness"),
+      ?? metadataStringValue(meta, "harness")
+      ?? metadataStringValue(meta, "targetHarness")
+      ?? metadataStringValue(meta, "requestedHarness")
+      ?? runtimeHarness,
+    model: metadataStringValue(dispatchAck ?? undefined, "model")
+      ?? metadataStringValue(meta, "model")
+      ?? metadataStringValue(meta, "requestedModel")
+      ?? runtimeModel,
     lastActivityAt: asOptionalNumber(meta.lastEvidenceAt)
       ?? asOptionalNumber(meta.lastActivityAt)
       ?? asOptionalNumber(lastTrace?.lastAcknowledgedAt)

@@ -61,16 +61,35 @@ async function workCard(answers: Array<WorkLedger | Error>, { honours = true } =
 
 const receipt = { structuredContent: { flightId: "flt-a", state: "queued", targetAgentId: "builder.host", prompt: "Private instructions" }, _meta: { "openscout/card-at": 42, "openscout/web": "http://127.0.0.1:1" } };
 const listed = (...rows: LedgerRow[]): WorkLedger => ({ superseded: false, rows, more: 0 });
+const withSummary = (rows: LedgerRow[], more: number, summary: string): WorkLedger => ({ superseded: false, rows, more, summary });
 const folded: WorkLedger = { superseded: true, rows: null, more: 0 };
 
 test("the card says which card it is, then draws the rows the server sends", async () => {
-  const card = await workCard([listed(row("a"), row("b", { mark: "waiting", status: "Waiting on you", onYou: true }))]);
+  const card = await workCard([withSummary([row("a"), row("b", { mark: "waiting", status: "Waiting on you", onYou: true })], 0, "Waiting on you — 1 working")]);
   const html = await card.result(receipt);
   expect(card.calls[0]).toMatchObject({ name: "scout_flight_tail" });
   expect(card.calls[0].arguments).toEqual({ flightId: "flt-a", card: { at: 42 } });
-  expect(html).toContain("1 waiting on you · 1 working");
+  expect(html).toContain("Waiting on you — 1 working");
   expect(html).toContain("Task b");
   expect(html).not.toContain("Private instructions");
+});
+
+test("clicking Show more expands in place even after tasks finish, and Show fewer collapses back", async () => {
+  const five = Array.from({ length: 5 }, (_, i) => row(`t${i}`, { mark: "done", status: "Done" }));
+  const seven = [...five, row("t5", { mark: "done", status: "Done" }), row("t6", { mark: "done", status: "Done" })];
+  const card = await workCard([withSummary(five, 2, "7 finished"), withSummary(seven, 0, "7 finished"), withSummary(five, 2, "7 finished")]);
+  const initial = await card.result(receipt);
+  expect(initial).toContain("7 finished");
+  expect(initial).toContain("Show 2 more");
+  await card.click("more");
+  await card.settle();
+  expect(card.calls[1].arguments.card).toEqual({ at: 42, expanded: true });
+  expect(card.root.innerHTML).toContain("Task t6");
+  expect(card.root.innerHTML).toContain("Show fewer");
+  await card.click("less");
+  await card.settle();
+  expect(card.calls[2].arguments.card).toEqual({ at: 42 });
+  expect(card.root.innerHTML).toContain("Show 2 more");
 });
 
 test("a row opens in place, and its links go to Scout through the host", async () => {

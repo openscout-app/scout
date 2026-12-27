@@ -1299,6 +1299,7 @@ export function registerScoutMcpApps(
           at: z.number().positive().optional(),
           idle: z.boolean().optional(),
           pinned: z.boolean().optional(),
+          expanded: z.boolean().optional(),
         }).optional(),
       }),
       annotations: {
