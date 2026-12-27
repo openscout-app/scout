@@ -786,4 +786,37 @@ describe("BrokerLocalAgentSyncService", () => {
 
     expect(harness.persistedEndpoints.at(-1)?.metadata?.observedSessionId).toBe("claude-session-1");
   });
+
+  test("yields to the event loop during large local agent syncs so startup HTTP probes are not starved", async () => {
+    const bindings = Array.from({ length: 45 }, (_, index) => {
+      const id = `agent-${index}.ws.node`;
+      return binding({
+        agent: agent({ id, definitionId: `agent-${index}` }),
+        endpoint: endpoint({
+          id: `endpoint.${id}.tmux`,
+          agentId: id,
+          transport: "tmux",
+          sessionId: `session-${index}`,
+        }),
+      });
+    });
+    const harness = createHarness({ bindings });
+
+    let immediateFiredDuringSync = false;
+    const syncPromise = harness.service.sync();
+    let syncDone = false;
+    void syncPromise.then(() => {
+      syncDone = true;
+    });
+    await new Promise<void>((resolve) => {
+      setImmediate(() => {
+        immediateFiredDuringSync = !syncDone && harness.upsertedAgents.length < bindings.length;
+        resolve();
+      });
+    });
+    await syncPromise;
+
+    expect(harness.upsertedAgents).toHaveLength(bindings.length);
+    expect(immediateFiredDuringSync).toBe(true);
+  });
 });

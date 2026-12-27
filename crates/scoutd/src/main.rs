@@ -981,7 +981,6 @@ fn supervise_service_inner(
     let mut restart_count = 0_u32;
     let mut restart_delay = RESTART_MIN_DELAY;
     let mut last_child_exit: Option<ChildExitTelemetry> = None;
-    let mut runtime_build = configured_runtime_artifact(config);
     let mut child = {
         #[cfg(test)]
         {
@@ -1099,6 +1098,10 @@ fn supervise_service_inner(
         }
     };
 
+    // Resolve git/manifest build identity after spawning Bun base and probes so
+    // cold login disk I/O (git status on a source checkout) overlaps with boot
+    // instead of delaying broker startup.
+    let mut runtime_build = configured_runtime_artifact(config);
     let _repo_watch_warmer = if testing {
         None
     } else {

@@ -275,6 +275,7 @@ export class BrokerLocalAgentSyncService {
       `[openscout-runtime] local agent sync found ${bindings.length} registered agent${bindings.length === 1 ? "" : "s"}`,
     );
 
+    let processed = 0;
     for (const binding of bindings) {
       if (binding.actor.id !== binding.agent.id) {
         await this.options.upsertActor(binding.actor);
@@ -291,6 +292,12 @@ export class BrokerLocalAgentSyncService {
       this.options.log?.(
         `[openscout-runtime] local agent ${binding.agent.id} -> ${endpoint.transport}:${endpoint.sessionId ?? endpoint.id}`,
       );
+      processed += 1;
+      // Yield periodically to the event loop so startup HTTP requests (/health,
+      // /v1/web/start) are not starved behind large local agent registries.
+      if (processed % 20 === 0) {
+        await new Promise<void>((resolve) => setImmediate(resolve));
+      }
     }
 
     await this.archiveSupersededLocalTransportEndpoints(bindings);
