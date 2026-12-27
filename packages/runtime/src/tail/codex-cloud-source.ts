@@ -169,6 +169,25 @@ function parseCodexCloudLine(line: string, ctx: TailContext): TailEvent | null {
     };
   }
 
+  if (type === "item.completed" && record.item && typeof record.item === "object") {
+    const item = record.item as Record<string, unknown>;
+    if (item.type === "agent_message" && typeof item.text === "string" && item.text.trim()) {
+      return {
+        ...base,
+        kind: "assistant" as TailEventKind,
+        summary: clip(item.text),
+      };
+    }
+    if (item.type === "command_execution") {
+      const cmd = typeof item.command === "string" ? item.command : "shell";
+      return {
+        ...base,
+        kind: "tool_result" as TailEventKind,
+        summary: clip(`$ ${cmd}`),
+      };
+    }
+  }
+
   if (type === "task.diff") {
     const bytes = typeof record.bytes === "number" ? record.bytes : 0;
     return {

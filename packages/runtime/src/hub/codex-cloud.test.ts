@@ -14,6 +14,7 @@ import {
   readCodexCloudSessionMeta,
   saveCodexCloudConfig,
   startCodexCloudTask,
+  steerCodexCloudSession,
   type CodexCloudExecFn,
 } from "./codex-cloud.js";
 
@@ -77,6 +78,7 @@ describe("Codex Cloud connector", () => {
 
     const updatedAt = new Date().toISOString();
     const execCommand: CodexCloudExecFn = async (_bin, args) => {
+      if (args[0] === "--version") return { stdout: "codex-cli 0.162.1\n", stderr: "", exitCode: 0 };
       if (args[0] === "login") return { stdout: "Logged in using ChatGPT\n", stderr: "", exitCode: 0 };
       if (args[1] === "list") {
         return {
@@ -166,6 +168,7 @@ describe("Codex Cloud connector", () => {
 
     const seenArgs: string[][] = [];
     const execCommand: CodexCloudExecFn = async (_bin, args) => {
+      if (args[0] === "--version") return { stdout: "codex-cli 0.162.1\n", stderr: "", exitCode: 0 };
       seenArgs.push(args);
       return {
         stdout: "Submitted task https://chatgpt.com/codex/tasks/task_live99\n",
@@ -190,5 +193,61 @@ describe("Codex Cloud connector", () => {
     const mirror = findCodexCloudMirrorFiles("task_live99", { mirrorRoot });
     expect(mirror).not.toBeNull();
     expect(readCodexCloudSessionMeta(mirror!.metaPath)?.status).toBe("in_progress");
+  });
+
+  test("starts and steers live multi-turn Codex Cloud threads on codex 0.180+ without requiring --env", async () => {
+    const home = makeTempDir("scout-codex-cloud-180-");
+    const mirrorRoot = join(home, "codex-cloud");
+    const seenArgs: string[][] = [];
+    const execCommand: CodexCloudExecFn = async (_bin, args) => {
+      if (args[0] === "--version") return { stdout: "codex-cli 0.180.0\n", stderr: "", exitCode: 0 };
+      seenArgs.push(args);
+      if (args[0] === "exec" && args[1] === "--cloud") {
+        return {
+          stdout: [
+            JSON.stringify({ type: "thread.started", thread_id: "6b3083a6-5bc8-83e9-89ab-c57191a880e3" }),
+            JSON.stringify({ type: "turn.started" }),
+            JSON.stringify({ type: "item.completed", item: { id: "item_0", type: "agent_message", text: "CODEX-CLOUD-OK" } }),
+            JSON.stringify({ type: "turn.completed" }),
+          ].join("\n") + "\n",
+          stderr: "",
+          exitCode: 0,
+        };
+      }
+      if (args[0] === "exec" && args[1] === "resume") {
+        return {
+          stdout: [
+            JSON.stringify({ type: "thread.started", thread_id: "6b3083a6-5bc8-83e9-89ab-c57191a880e3" }),
+            JSON.stringify({ type: "item.completed", item: { id: "item_1", type: "agent_message", text: "CODEX-CLOUD-FOLLOWUP-OK" } }),
+            JSON.stringify({ type: "turn.completed" }),
+          ].join("\n") + "\n",
+          stderr: "",
+          exitCode: 0,
+        };
+      }
+      return { stdout: "", stderr: "unexpected", exitCode: 1 };
+    };
+
+    const created = await startCodexCloudTask({
+      prompt: "Reply with CODEX-CLOUD-OK",
+      home,
+      mirrorRoot,
+      execCommand,
+    });
+    expect(created.ok).toBe(true);
+    if (created.ok) {
+      expect(created.taskId).toBe("6b3083a6-5bc8-83e9-89ab-c57191a880e3");
+      expect(created.reply).toBe("CODEX-CLOUD-OK");
+    }
+    expect(seenArgs[0]).toEqual(["exec", "--cloud", "--skip-git-repo-check", "--json", "Reply with CODEX-CLOUD-OK"]);
+
+    const steered = await steerCodexCloudSession("6b3083a6-5bc8-83e9-89ab-c57191a880e3", "Follow up now", {
+      home,
+      mirrorRoot,
+      execCommand,
+    });
+    expect(steered.ok).toBe(true);
+    if (steered.ok) expect(steered.reply).toBe("CODEX-CLOUD-FOLLOWUP-OK");
+    expect(seenArgs[1]).toEqual(["exec", "resume", "--cloud", "6b3083a6-5bc8-83e9-89ab-c57191a880e3", "--skip-git-repo-check", "--json", "Follow up now"]);
   });
 });

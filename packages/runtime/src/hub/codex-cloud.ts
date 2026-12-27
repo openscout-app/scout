@@ -1,17 +1,18 @@
 /**
  * Scout Hub connector for OpenAI Codex Cloud.
  *
- * Uses the local `codex cloud` CLI (backed by the user's ChatGPT login —
- * Scout never reads or stores raw ChatGPT credentials) to list, dispatch,
- * mirror, diff, and apply Codex Cloud tasks.
+ * Supports Codex CLI 0.180+ (`codex exec --cloud --json` and
+ * `codex exec resume --cloud <thread_id> --json`) for live multi-turn cloud
+ * threads with zero local secrets (uses the user's ChatGPT login via the CLI),
+ * while staying compatible with legacy `codex cloud` (`0.162.x`) diff/apply/list.
  *
  * Under <OPENSCOUT_HOME>/hub:
- *   codex-cloud.json         label and optional default environment id (0600)
+ *   codex-cloud.json         label, optional defaultEnvId, and codexBin (0600)
  *   codex-cloud.state.json   per-task sync watermark (0600)
  *   codex-cloud.status.json  what the last pull pass did
- *   codex-cloud/<label>/<taskId>.jsonl         normalized session events
- *   codex-cloud/<label>/<taskId>.session.json  title, status, env, diff stats
- *   codex-cloud/<label>/<taskId>.diff          cached unified diff when ready
+ *   codex-cloud/<label>/<id>.jsonl         normalized + Codex JSONL events
+ *   codex-cloud/<label>/<id>.session.json  title, status, env, model, diff stats
+ *   codex-cloud/<label>/<id>.diff          cached unified diff when available
  */
 
 import { execFile } from "node:child_process";
@@ -27,6 +28,7 @@ import {
   statSync,
   writeFileSync,
 } from "node:fs";
+import { homedir } from "node:os";
 import { basename, join } from "node:path";
 import { promisify } from "node:util";
 
@@ -46,7 +48,7 @@ const LABEL_PATTERN = /^[a-z0-9][a-z0-9._-]{0,63}$/iu;
 const TASK_ID_PATTERN = /^[a-z0-9][a-z0-9._:-]{1,127}$/iu;
 const LOCK_STALE_MS = 5 * 60_000;
 const DEFAULT_POLL_MS = 15_000;
-const CLI_TIMEOUT_MS = 30_000;
+const CLI_TIMEOUT_MS = 120_000;
 
 export type CodexCloudConfig = {
   v: 1;
@@ -97,6 +99,7 @@ export type CodexCloudPullSummary = {
 export type CodexCloudAuthStatus = {
   loggedIn: boolean;
   authSummary: string | null;
+  codexBin?: string;
   error?: string;
 };
 
@@ -105,10 +108,24 @@ export type StartCodexCloudTaskResult =
       ok: true;
       taskId: string;
       title: string;
-      envId: string;
+      envId: string | null;
       branch: string | null;
       url: string | null;
       label: string;
+      reply: string | null;
+    }
+  | {
+      ok: false;
+      code: string;
+      error: string;
+      httpStatus: number;
+    };
+
+export type SteerCodexCloudResult =
+  | {
+      ok: true;
+      sessionId: string;
+      reply: string | null;
     }
   | {
       ok: false;
@@ -196,8 +213,70 @@ function defaultExecCommand(
     });
 }
 
-function resolveCodexBin(config?: CodexCloudConfig | null, env: NodeJS.ProcessEnv = process.env): string {
-  return config?.codexBin?.trim() || env.OPENSCOUT_CODEX_BIN?.trim() || "codex";
+function parseSemverTuple(text: string): [number, number, number] | null {
+  const match = text.match(/(\d+)\.(\d+)\.(\d+)/u);
+  if (!match) return null;
+  return [Number(match[1]), Number(match[2]), Number(match[3])];
+}
+
+function compareSemver(a: [number, number, number], b: [number, number, number]): number {
+  return (a[0] - b[0]) || (a[1] - b[1]) || (a[2] - b[2]);
+}
+
+function candidateCodexBins(config?: CodexCloudConfig | null, env: NodeJS.ProcessEnv = process.env): string[] {
+  const out: string[] = [];
+  const push = (value?: string | null) => {
+    const trimmed = value?.trim();
+    if (trimmed && !out.includes(trimmed)) out.push(trimmed);
+  };
+  push(config?.codexBin);
+  push(env.OPENSCOUT_CODEX_BIN);
+  // Check newer fnm-installed codex binaries before falling back to PATH (which may have an older shim).
+  const home = env.HOME?.trim() || homedir();
+  const fnmDir = join(home, ".local", "share", "fnm", "node-versions");
+  try {
+    if (existsSync(fnmDir)) {
+      const versions = readdirSync(fnmDir).sort().reverse();
+      for (const ver of versions) {
+        const candidate = join(fnmDir, ver, "installation", "bin", "codex");
+        if (existsSync(candidate)) push(candidate);
+      }
+    }
+  } catch { /* ignore */ }
+  push("codex");
+  return out;
+}
+
+export async function resolveCodexCloudBin(options: {
+  config?: CodexCloudConfig | null;
+  env?: NodeJS.ProcessEnv;
+  execCommand?: CodexCloudExecFn;
+} = {}): Promise<{ bin: string; supportsExecCloud: boolean; version: string | null }> {
+  const env = options.env ?? process.env;
+  const execFn = options.execCommand ?? defaultExecCommand;
+  // In unit tests with injected execCommand and no explicit codexBin, don't probe host fnm dirs.
+  const candidates = options.execCommand && !options.config?.codexBin && !env.OPENSCOUT_CODEX_BIN
+    ? ["codex"]
+    : candidateCodexBins(options.config, env);
+
+  let best: { bin: string; supportsExecCloud: boolean; version: string | null; semver: [number, number, number] | null } | null = null;
+  for (const bin of candidates) {
+    const ver = await execFn(bin, ["--version"], { env, timeoutMs: 4_000 });
+    if (ver.exitCode !== 0) continue;
+    const version = (ver.stdout || ver.stderr).trim() || null;
+    const semver = version ? parseSemverTuple(version) : null;
+    const supportsExecCloud = Boolean(semver && compareSemver(semver, [0, 175, 0]) >= 0);
+    if (!best) {
+      best = { bin, supportsExecCloud, version, semver };
+    } else if (supportsExecCloud && !best.supportsExecCloud) {
+      best = { bin, supportsExecCloud, version, semver };
+    } else if (semver && best.semver && compareSemver(semver, best.semver) > 0) {
+      best = { bin, supportsExecCloud, version, semver };
+    }
+    if (supportsExecCloud && (bin === options.config?.codexBin || bin === env.OPENSCOUT_CODEX_BIN)) break;
+  }
+  if (best) return { bin: best.bin, supportsExecCloud: best.supportsExecCloud, version: best.version };
+  return { bin: options.config?.codexBin?.trim() || env.OPENSCOUT_CODEX_BIN?.trim() || "codex", supportsExecCloud: false, version: null };
 }
 
 export function loadCodexCloudConfig(home = resolveHubHome()): CodexCloudConfig | null {
@@ -337,9 +416,42 @@ export function parseCodexCloudExecOutput(stdout: string, stderr: string): { tas
   return { taskId: null, url: null };
 }
 
+export type ParsedCodexJsonlStream = {
+  threadId: string | null;
+  events: Array<Record<string, unknown>>;
+  reply: string | null;
+};
+
+export function parseCodexCloudJsonlStream(stdout: string): ParsedCodexJsonlStream {
+  let threadId: string | null = null;
+  let reply: string | null = null;
+  const events: Array<Record<string, unknown>> = [];
+  for (const rawLine of stdout.split("\n")) {
+    const trimmed = rawLine.trim();
+    if (!trimmed.startsWith("{")) continue;
+    let parsed: Record<string, unknown>;
+    try {
+      parsed = JSON.parse(trimmed) as Record<string, unknown>;
+    } catch {
+      continue;
+    }
+    events.push(parsed);
+    if (parsed.type === "thread.started" && typeof parsed.thread_id === "string" && isValidCodexCloudTaskId(parsed.thread_id)) {
+      threadId = parsed.thread_id.trim();
+    }
+    if (parsed.type === "item.completed" && parsed.item && typeof parsed.item === "object") {
+      const item = parsed.item as Record<string, unknown>;
+      if (item.type === "agent_message" && typeof item.text === "string" && item.text.trim()) {
+        reply = item.text.trim();
+      }
+    }
+  }
+  return { threadId, events, reply };
+}
+
 export function isCodexCloudTaskTerminal(status: string): boolean {
   const lower = status.trim().toLowerCase();
-  return lower === "ready" || lower === "completed" || lower === "done" || lower === "applied" || lower === "failed" || lower === "error" || lower === "cancelled";
+  return lower === "ready" || lower === "completed" || lower === "done" || lower === "applied" || lower === "failed" || lower === "error" || lower === "cancelled" || lower === "idle";
 }
 
 export function findCodexCloudMirrorFiles(
@@ -391,7 +503,7 @@ function mirrorTaskToDisk(
   mirrorRoot: string,
   label: string,
   task: CodexCloudTaskRecord,
-  options: { previous?: { status: string; updatedAt: string; hasDiff: boolean }; diffText?: string | null; initialPrompt?: string } = {},
+  options: { previous?: { status: string; updatedAt: string; hasDiff: boolean }; diffText?: string | null; initialPrompt?: string; rawEvents?: Array<Record<string, unknown>> } = {},
 ): { appended: number; hasDiff: boolean } {
   const dir = join(mirrorRoot, label);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -422,7 +534,7 @@ function mirrorTaskToDisk(
   if (isNewFile) {
     if (options.initialPrompt?.trim()) {
       appendJsonlEvent(eventsPath, {
-        id: `${task.id}:prompt`,
+        id: `${task.id}:prompt:${mergedMeta.createdAt}`,
         type: "user.message",
         created_at: mergedMeta.createdAt,
         text: options.initialPrompt.trim(),
@@ -439,20 +551,32 @@ function mirrorTaskToDisk(
     }
   }
 
-  const statusChanged = !options.previous || options.previous.status !== task.status || options.previous.updatedAt !== task.updatedAt;
-  if (isNewFile || statusChanged) {
-    appendJsonlEvent(eventsPath, {
-      id: `${task.id}:status:${task.status}:${task.updatedAt}`,
-      type: "task.status",
-      created_at: task.updatedAt,
-      status: task.status,
-      ...(mergedMeta.summary ? { summary: mergedMeta.summary } : {}),
-      ...(mergedMeta.filesChanged !== null ? { filesChanged: mergedMeta.filesChanged } : {}),
-      ...(mergedMeta.linesAdded !== null ? { linesAdded: mergedMeta.linesAdded } : {}),
-      ...(mergedMeta.linesRemoved !== null ? { linesRemoved: mergedMeta.linesRemoved } : {}),
-      ...(mergedMeta.url ? { url: mergedMeta.url } : {}),
-    });
-    appended += 1;
+  if (options.rawEvents && options.rawEvents.length > 0) {
+    const nowIso = task.updatedAt;
+    for (let i = 0; i < options.rawEvents.length; i += 1) {
+      const ev = options.rawEvents[i]!;
+      appendJsonlEvent(eventsPath, {
+        created_at: nowIso,
+        ...ev,
+      });
+      appended += 1;
+    }
+  } else {
+    const statusChanged = !options.previous || options.previous.status !== task.status || options.previous.updatedAt !== task.updatedAt;
+    if (isNewFile || statusChanged) {
+      appendJsonlEvent(eventsPath, {
+        id: `${task.id}:status:${task.status}:${task.updatedAt}`,
+        type: "task.status",
+        created_at: task.updatedAt,
+        status: task.status,
+        ...(mergedMeta.summary ? { summary: mergedMeta.summary } : {}),
+        ...(mergedMeta.filesChanged !== null ? { filesChanged: mergedMeta.filesChanged } : {}),
+        ...(mergedMeta.linesAdded !== null ? { linesAdded: mergedMeta.linesAdded } : {}),
+        ...(mergedMeta.linesRemoved !== null ? { linesRemoved: mergedMeta.linesRemoved } : {}),
+        ...(mergedMeta.url ? { url: mergedMeta.url } : {}),
+      });
+      appended += 1;
+    }
   }
 
   let hasDiff = options.previous?.hasDiff ?? existsSync(diffPath);
@@ -483,19 +607,20 @@ export async function checkCodexCloudAuth(options: {
   const env = options.env ?? process.env;
   const home = options.home ?? resolveHubHome(env);
   const config = loadCodexCloudConfig(home);
-  const bin = resolveCodexBin(config, env);
   const execFn = options.execCommand ?? defaultExecCommand;
-  const login = await execFn(bin, ["login", "status"], { env, timeoutMs: 8_000 });
+  const resolved = await resolveCodexCloudBin({ config, env, execCommand: execFn });
+  const login = await execFn(resolved.bin, ["login", "status"], { env, timeoutMs: 8_000 });
   const text = `${login.stdout}\n${login.stderr}`.trim();
   const loggedIn = login.exitCode === 0 && /logged in/iu.test(text);
   if (!loggedIn) {
     return {
       loggedIn: false,
       authSummary: text || null,
+      codexBin: resolved.bin,
       error: text || "Not logged in to Codex CLI. Run `codex login` first.",
     };
   }
-  return { loggedIn: true, authSummary: login.stdout.trim() || "Logged in" };
+  return { loggedIn: true, authSummary: login.stdout.trim() || "Logged in", codexBin: resolved.bin };
 }
 
 export async function listCodexCloudTasks(options: {
@@ -504,17 +629,24 @@ export async function listCodexCloudTasks(options: {
   home?: string;
   env?: NodeJS.ProcessEnv;
   execCommand?: CodexCloudExecFn;
-} = {}): Promise<{ ok: true; tasks: CodexCloudTaskRecord[] } | { ok: false; error: string }> {
+} = {}): Promise<{ ok: true; tasks: CodexCloudTaskRecord[]; unsupported?: boolean } | { ok: false; error: string }> {
   const env = options.env ?? process.env;
   const home = options.home ?? resolveHubHome(env);
   const config = loadCodexCloudConfig(home);
-  const bin = resolveCodexBin(config, env);
   const execFn = options.execCommand ?? defaultExecCommand;
+  const resolved = await resolveCodexCloudBin({ config, env, execCommand: execFn });
+  if (resolved.supportsExecCloud) {
+    return { ok: true, tasks: [], unsupported: true };
+  }
   const args = ["cloud", "list", "--json", "--limit", String(Math.max(1, Math.min(20, options.limit ?? 20)))];
   if (options.envId?.trim()) args.push("--env", options.envId.trim());
-  const res = await execFn(bin, args, { env });
+  const res = await execFn(resolved.bin, args, { env });
   if (res.exitCode !== 0) {
-    return { ok: false, error: res.stderr.trim() || res.stdout.trim() || `codex cloud list exited with ${res.exitCode}` };
+    const detail = res.stderr.trim() || res.stdout.trim() || `codex cloud list exited with ${res.exitCode}`;
+    if (/unrecognized subcommand 'cloud'/iu.test(detail)) {
+      return { ok: true, tasks: [], unsupported: true };
+    }
+    return { ok: false, error: detail };
   }
   try {
     return { ok: true, tasks: parseCodexCloudListOutput(res.stdout) };
@@ -526,6 +658,8 @@ export async function listCodexCloudTasks(options: {
 export async function startCodexCloudTask(input: {
   prompt: string;
   envId?: string | null;
+  model?: string | null;
+  effort?: string | null;
   branch?: string | null;
   attempts?: number;
   label?: string;
@@ -536,23 +670,74 @@ export async function startCodexCloudTask(input: {
 }): Promise<StartCodexCloudTaskResult> {
   const prompt = input.prompt.trim();
   if (!prompt) {
-    return { ok: false, code: "empty_prompt", error: "A prompt is required to start a Codex Cloud task.", httpStatus: 400 };
+    return { ok: false, code: "empty_prompt", error: "A prompt is required to start a Codex Cloud session.", httpStatus: 400 };
   }
   const env = input.env ?? process.env;
   const home = input.home ?? resolveHubHome(env);
   const config = loadCodexCloudConfig(home);
-  const envId = input.envId?.trim() || config?.defaultEnvId?.trim() || env.OPENSCOUT_CODEX_CLOUD_ENV_ID?.trim() || "";
+  const envId = input.envId?.trim() || config?.defaultEnvId?.trim() || env.OPENSCOUT_CODEX_CLOUD_ENV_ID?.trim() || null;
+  const label = input.label?.trim() || config?.label || "openai";
+  const execFn = input.execCommand ?? defaultExecCommand;
+  const resolved = await resolveCodexCloudBin({ config, env, execCommand: execFn });
+  const mirrorRoot = input.mirrorRoot?.trim() || resolveCodexCloudMirrorRoot(env);
+
+  // Preferred path: Codex CLI 0.180+ `codex exec --cloud --skip-git-repo-check --json`
+  if (resolved.supportsExecCloud) {
+    const args = ["exec", "--cloud", "--skip-git-repo-check", "--json"];
+    if (envId) args.push("--env", envId);
+    if (input.model?.trim()) args.push("-m", input.model.trim());
+    if (input.effort?.trim()) args.push("--effort", input.effort.trim());
+    args.push(prompt);
+
+    const res = await execFn(resolved.bin, args, { env, timeoutMs: CLI_TIMEOUT_MS });
+    if (res.exitCode !== 0) {
+      const detail = res.stderr.trim() || res.stdout.trim() || `codex exec --cloud exited with ${res.exitCode}`;
+      const authFail = /not logged in|unauthorized|authentication|login/iu.test(detail);
+      return { ok: false, code: authFail ? "auth_failed" : "exec_failed", error: detail, httpStatus: authFail ? 401 : 502 };
+    }
+    const parsed = parseCodexCloudJsonlStream(res.stdout);
+    if (!parsed.threadId) {
+      return {
+        ok: false,
+        code: "missing_thread_id",
+        error: `Codex Cloud exec finished without a thread_id: ${(res.stdout || res.stderr).trim().slice(0, 200)}`,
+        httpStatus: 502,
+      };
+    }
+    const now = new Date().toISOString();
+    const title = prompt.replace(/\s+/gu, " ").trim().slice(0, 72);
+    mirrorTaskToDisk(
+      mirrorRoot,
+      label,
+      {
+        id: parsed.threadId,
+        title,
+        status: "idle",
+        url: null,
+        environmentId: envId,
+        environmentLabel: envId || "Codex Cloud",
+        branch: input.branch?.trim() || null,
+        summary: parsed.reply,
+        filesChanged: null,
+        linesAdded: null,
+        linesRemoved: null,
+        createdAt: now,
+        updatedAt: now,
+      },
+      { initialPrompt: prompt, rawEvents: parsed.events },
+    );
+    return { ok: true, taskId: parsed.threadId, title, envId, branch: input.branch?.trim() || null, url: null, label, reply: parsed.reply };
+  }
+
+  // Legacy path: Codex CLI 0.162 `codex cloud exec --env <envId>`
   if (!envId) {
     return {
       ok: false,
       code: "missing_env_id",
-      error: "A Codex Cloud environment ID is required (enter an env ID or run `scout hub connect codex-cloud --env <ENV_ID>`).",
+      error: "A Codex Cloud environment ID is required on Codex CLI < 0.180 (upgrade `@openai/codex` or pass --env).",
       httpStatus: 400,
     };
   }
-  const label = input.label?.trim() || config?.label || "openai";
-  const bin = resolveCodexBin(config, env);
-  const execFn = input.execCommand ?? defaultExecCommand;
   const args = ["cloud", "exec", "--env", envId];
   const branch = input.branch?.trim() || null;
   if (branch) args.push("--branch", branch);
@@ -561,7 +746,7 @@ export async function startCodexCloudTask(input: {
   }
   args.push(prompt);
 
-  const res = await execFn(bin, args, { env, timeoutMs: 45_000 });
+  const res = await execFn(resolved.bin, args, { env, timeoutMs: 45_000 });
   if (res.exitCode !== 0) {
     const detail = res.stderr.trim() || res.stdout.trim() || `codex cloud exec exited with ${res.exitCode}`;
     const authFail = /not logged in|unauthorized|authentication|login/iu.test(detail);
@@ -570,7 +755,6 @@ export async function startCodexCloudTask(input: {
 
   let { taskId, url } = parseCodexCloudExecOutput(res.stdout, res.stderr);
   if (!taskId) {
-    // Fallback: check the newest task returned by `codex cloud list --json` for this env.
     const listed = await listCodexCloudTasks({ envId, limit: 5, home, env, execCommand: execFn });
     if (listed.ok && listed.tasks.length > 0) {
       taskId = listed.tasks[0]!.id;
@@ -588,7 +772,6 @@ export async function startCodexCloudTask(input: {
 
   const now = new Date().toISOString();
   const title = prompt.replace(/\s+/gu, " ").trim().slice(0, 72);
-  const mirrorRoot = input.mirrorRoot?.trim() || resolveCodexCloudMirrorRoot(env);
   mirrorTaskToDisk(
     mirrorRoot,
     label,
@@ -610,7 +793,116 @@ export async function startCodexCloudTask(input: {
     { initialPrompt: prompt },
   );
 
-  return { ok: true, taskId, title, envId, branch, url, label };
+  return { ok: true, taskId, title, envId, branch, url, label, reply: null };
+}
+
+/**
+ * Send a live follow-up turn to an existing Codex Cloud thread via
+ * `codex exec resume --cloud <threadId> --skip-git-repo-check --json <prompt>`
+ * and mirror the resulting JSONL events immediately into the local Hub mirror.
+ */
+export async function steerCodexCloudSession(
+  sessionId: string,
+  prompt: string,
+  options: {
+    home?: string;
+    mirrorRoot?: string;
+    env?: NodeJS.ProcessEnv;
+    execCommand?: CodexCloudExecFn;
+  } = {},
+): Promise<SteerCodexCloudResult> {
+  const cleanId = sessionId.trim();
+  const cleanPrompt = prompt.trim();
+  if (!isValidCodexCloudTaskId(cleanId)) {
+    return { ok: false, code: "invalid_session", error: "Invalid Codex Cloud session id.", httpStatus: 400 };
+  }
+  if (!cleanPrompt) {
+    return { ok: false, code: "empty_prompt", error: "Prompt is required.", httpStatus: 400 };
+  }
+  const env = options.env ?? process.env;
+  const home = options.home ?? resolveHubHome(env);
+  const config = loadCodexCloudConfig(home);
+  const execFn = options.execCommand ?? defaultExecCommand;
+  const resolved = await resolveCodexCloudBin({ config, env, execCommand: execFn });
+  if (!resolved.supportsExecCloud) {
+    return {
+      ok: false,
+      code: "codex_cli_upgrade_required",
+      error: "Codex Cloud follow-up steering requires `@openai/codex` >= 0.180.0 (`codex exec resume --cloud`).",
+      httpStatus: 501,
+    };
+  }
+
+  const mirrorRoot = options.mirrorRoot?.trim() || resolveCodexCloudMirrorRoot(env);
+  const existing = findCodexCloudMirrorFiles(cleanId, { mirrorRoot, env });
+  const label = existing?.label ?? config?.label ?? "openai";
+  const dir = join(mirrorRoot, label);
+  const eventsPath = existing?.eventsPath ?? join(dir, `${cleanId}.jsonl`);
+  const metaPath = existing?.metaPath ?? join(dir, `${cleanId}.session.json`);
+  const existingMeta = readCodexCloudSessionMeta(metaPath);
+
+  const startedIso = new Date().toISOString();
+  appendJsonlEvent(eventsPath, {
+    id: `${cleanId}:prompt:${startedIso}`,
+    type: "user.message",
+    created_at: startedIso,
+    text: cleanPrompt,
+  });
+  writePrivateJson(metaPath, {
+    id: cleanId,
+    title: existingMeta?.title ?? cleanPrompt.slice(0, 72),
+    status: "running",
+    url: existingMeta?.url ?? null,
+    environmentId: existingMeta?.environmentId ?? null,
+    environmentLabel: existingMeta?.environmentLabel ?? "Codex Cloud",
+    branch: existingMeta?.branch ?? null,
+    summary: existingMeta?.summary ?? null,
+    filesChanged: existingMeta?.filesChanged ?? null,
+    linesAdded: existingMeta?.linesAdded ?? null,
+    linesRemoved: existingMeta?.linesRemoved ?? null,
+    createdAt: existingMeta?.createdAt ?? startedIso,
+    updatedAt: startedIso,
+  });
+
+  const res = await execFn(
+    resolved.bin,
+    ["exec", "resume", "--cloud", cleanId, "--skip-git-repo-check", "--json", cleanPrompt],
+    { env, timeoutMs: CLI_TIMEOUT_MS },
+  );
+  const finishedIso = new Date().toISOString();
+  if (res.exitCode !== 0) {
+    const detail = res.stderr.trim() || res.stdout.trim() || `codex exec resume --cloud exited with ${res.exitCode}`;
+    writePrivateJson(metaPath, {
+      ...(readCodexCloudSessionMeta(metaPath) ?? { id: cleanId, title: cleanPrompt.slice(0, 72), url: null, environmentId: null, environmentLabel: "Codex Cloud", branch: null, summary: null, filesChanged: null, linesAdded: null, linesRemoved: null, createdAt: startedIso }),
+      status: "idle",
+      updatedAt: finishedIso,
+    });
+    return { ok: false, code: "steer_failed", error: detail, httpStatus: 502 };
+  }
+
+  const parsed = parseCodexCloudJsonlStream(res.stdout);
+  for (const ev of parsed.events) {
+    if (ev.type === "thread.started") continue;
+    appendJsonlEvent(eventsPath, { created_at: finishedIso, ...ev });
+  }
+  const latestMeta = readCodexCloudSessionMeta(metaPath);
+  writePrivateJson(metaPath, {
+    id: cleanId,
+    title: latestMeta?.title ?? cleanPrompt.slice(0, 72),
+    status: "idle",
+    url: latestMeta?.url ?? null,
+    environmentId: latestMeta?.environmentId ?? null,
+    environmentLabel: latestMeta?.environmentLabel ?? "Codex Cloud",
+    branch: latestMeta?.branch ?? null,
+    summary: parsed.reply ?? latestMeta?.summary ?? null,
+    filesChanged: latestMeta?.filesChanged ?? null,
+    linesAdded: latestMeta?.linesAdded ?? null,
+    linesRemoved: latestMeta?.linesRemoved ?? null,
+    createdAt: latestMeta?.createdAt ?? startedIso,
+    updatedAt: finishedIso,
+  });
+
+  return { ok: true, sessionId: cleanId, reply: parsed.reply };
 }
 
 export async function readCodexCloudDiff(
@@ -634,13 +926,16 @@ export async function readCodexCloudDiff(
     return { ok: true, taskId, diff: readFileSync(mirror.diffPath, "utf8"), cached: true };
   }
   const config = loadCodexCloudConfig(home);
-  const bin = resolveCodexBin(config, env);
   const execFn = options.execCommand ?? defaultExecCommand;
+  const resolved = await resolveCodexCloudBin({ config, env, execCommand: execFn });
+  if (resolved.supportsExecCloud) {
+    return { ok: true, taskId, diff: "", cached: true };
+  }
   const args = ["cloud", "diff", taskId];
   if (typeof options.attempt === "number" && options.attempt >= 1) {
     args.push("--attempt", String(Math.floor(options.attempt)));
   }
-  const res = await execFn(bin, args, { env });
+  const res = await execFn(resolved.bin, args, { env });
   if (res.exitCode !== 0) {
     return {
       ok: false,
@@ -671,13 +966,13 @@ export async function applyCodexCloudTask(
   const env = options.env ?? process.env;
   const home = options.home ?? resolveHubHome(env);
   const config = loadCodexCloudConfig(home);
-  const bin = resolveCodexBin(config, env);
   const execFn = options.execCommand ?? defaultExecCommand;
+  const resolved = await resolveCodexCloudBin({ config, env, execCommand: execFn });
   const args = ["cloud", "apply", taskId];
   if (typeof options.attempt === "number" && options.attempt >= 1) {
     args.push("--attempt", String(Math.floor(options.attempt)));
   }
-  const res = await execFn(bin, args, { cwd: options.cwd, env, timeoutMs: 45_000 });
+  const res = await execFn(resolved.bin, args, { cwd: options.cwd, env, timeoutMs: 45_000 });
   if (res.exitCode !== 0) {
     return {
       ok: false,
@@ -708,6 +1003,7 @@ export async function refreshCodexCloudTask(
   const mirrorRoot = options.mirrorRoot?.trim() || resolveCodexCloudMirrorRoot(env);
   const listed = await listCodexCloudTasks({ home, env, execCommand: options.execCommand });
   if (!listed.ok) return { ok: false, error: listed.error };
+  if (listed.unsupported) return { ok: true, status: "idle", appended: 0 };
   const match = listed.tasks.find((task) => task.id === taskId);
   if (!match) return { ok: false, error: `Codex Cloud task ${taskId} was not found.` };
   let diffText: string | null = null;
@@ -826,6 +1122,18 @@ export class CodexCloudPuller {
           tasks: [],
           notes: [],
           error: listed.error,
+        };
+        writePrivateJson(join(this.home, STATUS_FILE), summary);
+        return summary;
+      }
+      if (listed.unsupported) {
+        const summary: CodexCloudPullSummary = {
+          at,
+          listed: 0,
+          changed: 0,
+          appended: 0,
+          tasks: [],
+          notes: ["codex 0.180+ streams --cloud threads directly"],
         };
         writePrivateJson(join(this.home, STATUS_FILE), summary);
         return summary;
