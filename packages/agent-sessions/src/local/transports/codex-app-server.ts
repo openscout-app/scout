@@ -1468,6 +1468,7 @@ export class CodexAppServerTransport {
         this.writeLog(this.stderrLogPath, `[openscout] ${scoutMcp.unknownReason}\n`);
       }
       setPhase("spawn");
+      this.writeLog(this.stderrLogPath, `[openscout] launching Codex app-server with ${JSON.stringify(codexExecutable)}\n`);
       connection = spawnCodexAppServerStdioConnection({
         executable: codexExecutable,
         args: [
