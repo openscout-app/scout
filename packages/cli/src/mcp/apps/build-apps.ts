@@ -13,6 +13,7 @@ import { fileURLToPath } from "node:url";
 import { cardCss } from "./card-css.ts";
 import { controlPlaneCss } from "./control-plane-css.ts";
 import { ledgerCss } from "./ledger-css.ts";
+import { planCss } from "./plan-css.ts";
 import { pruneCss } from "./prune-css.ts";
 
 const dir = dirname(fileURLToPath(import.meta.url));
@@ -81,7 +82,7 @@ const manifest: Record<string, string> = {};
 const sizes: string[] = [];
 for (const [fileName, title, entry] of pages) {
   const customCss = fileName === "flight-tail.html"
-    ? cardCss() + ledgerCss()
+    ? cardCss() + ledgerCss() + planCss()
     : fileName === "artifacts.html"
       ? cardCss() + controlPlaneCss()
       : undefined;

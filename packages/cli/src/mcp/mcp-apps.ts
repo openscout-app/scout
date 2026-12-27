@@ -1,5 +1,5 @@
 import { snapshotQuery, workQuery, workResult } from "./work-read.ts";
-import type { CoordinationWorkPage, WorkQuery } from "@openscout/protocol";
+import type { CoordinationWorkPage, WorkQuery, WorkSwarmStatusResponse } from "@openscout/protocol";
 import { createHash } from "node:crypto";
 import { brotliDecompressSync, gunzipSync } from "node:zlib";
 import { closeSync, constants, fstatSync, openSync, readSync, realpathSync } from "node:fs";
@@ -407,6 +407,8 @@ export interface ScoutMcpAppsDependencies {
   getFlight: (flightId: string) => Promise<ScoutMcpAppFlightSummary | null>;
   /** The Work card's rows: this chat's active and recent tasks. Null falls back to the one flight. */
   readLedger?: (request: LedgerRequest) => Promise<WorkLedger | null>;
+  /** Where each task of one `board_plan` stands. Absent for a guest, whose card keeps what the result said. */
+  readPlan?: (rootWorkId: string) => Promise<WorkSwarmStatusResponse>;
   readFlightTail: (input: { sessionId?: string | null; flightId: string; nodeId?: string; limit: number }) => Promise<ScoutMcpAppTailEvent[]>;
   openWork?: (workId: string, origin: string) => Promise<boolean>;
   readCoordinationWork?: (input: WorkQuery) => Promise<CoordinationWorkPage>;
@@ -1292,7 +1294,9 @@ export function registerScoutMcpApps(
       title: "Scout Flight Tail Snapshot",
       description: "App-only live flight progress, task lifecycle, and harness tail snapshot for Scout MCP Apps.",
       inputSchema: z.object({
-        flightId: z.string().min(1),
+        flightId: z.string().min(1).optional(),
+        // The root of a `board_plan`. The result carries `plan` instead of a flight.
+        workId: z.string().min(1).optional(),
         limit: z.number().int().min(1).max(60).optional(),
         // Which card asks. With it, the result carries `ledger`: the chat's tasks, or that a newer card has them.
         card: z.object({
@@ -1310,8 +1314,15 @@ export function registerScoutMcpApps(
       },
       _meta: SCOUT_APP_ONLY_TOOL_META,
     },
-    async ({ flightId, limit, card }) => {
-      const trimmed = flightId.trim();
+    async ({ flightId, workId, limit, card }) => {
+      if (workId) {
+        if (!deps.readPlan) throw new Error("Following a plan is available on the local Scout runtime only.");
+        const plan = await deps.readPlan(workId.trim());
+        const done = plan.tasks.filter((task) => task.readiness === "completed").length;
+        return { content: [{ type: "text" as const, text: `${done} of ${plan.tasks.length} tasks done` }], structuredContent: { plan } };
+      }
+      const trimmed = flightId?.trim();
+      if (!trimmed) throw new Error("Pass a flightId or a plan's workId.");
       const ledger = card ? await deps.readLedger?.({ flightId: trimmed, card }) : null;
       if (ledger) {
         const text = ledger.superseded ? "A newer Work card lists this task." : `${ledger.rows?.length ?? 0} tasks`;

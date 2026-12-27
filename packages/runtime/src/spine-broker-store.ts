@@ -42,6 +42,7 @@ import {
   type ScoutDispatchRecord,
   type ThreadEventEnvelope,
   type ThreadSnapshot,
+  type WorkItemRecord,
 } from "@openscout/protocol";
 
 import type { ScoutBrokerMessageQuery } from "./broker-api.js";
@@ -72,7 +73,7 @@ import {
   type SpineCollection,
   type SpineRecordObject,
 } from "./spine/types.js";
-import { type ActivityItem, SQLiteControlPlaneStore, spineWorkRecord, workMigrationPhase, SPINE_WORK_COUNT } from "./sqlite-store.js";
+import { type ActivityItem, SQLiteControlPlaneStore, spineWorkRecord, spineWorkRecords, workMigrationPhase, SPINE_WORK_COUNT } from "./sqlite-store.js";
 
 const ACTIVE_FLIGHT_STATES = ["queued", "waking", "running", "waiting"] as const;
 const ACTIVE_WORK_ITEM_STATES = ["open", "working", "waiting", "review"] as const;
@@ -1499,6 +1500,13 @@ export class SpineBrokerStore {
       if (workMigrationPhase(db) !== "spine_authoritative") return aux;
       return spineWorkRecord(db, recordId) ?? (aux?.kind === "question" ? aux : undefined);
     });
+  }
+
+  /** These work items, read as one batch. An id with no work item is left out. */
+  getWorkItems(workIds: readonly string[]): WorkItemRecord[] {
+    return this.kernel.reader.readInternal(db => workMigrationPhase(db) === "spine_authoritative"
+      ? spineWorkRecords(db, workIds)
+      : (this.aux?.getCollaborationRecords(workIds) ?? []).filter((record): record is WorkItemRecord => record.kind === "work_item"));
   }
 
   listCollaborationRecords(

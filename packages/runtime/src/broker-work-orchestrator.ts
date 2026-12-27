@@ -20,6 +20,7 @@ import {
   type ScoutAttribution,
   type ScoutDeliverRequest,
   type ScoutDeliverResponse,
+  type ScoutOwnedRuntimeCatalog,
   type ScoutRouteTarget,
   type WorkCancelResponse,
   type WorkCoverage,
@@ -39,6 +40,7 @@ import {
   type WorkTopologyMember,
 } from "@openscout/protocol";
 
+import { resolveLaunchRuntime } from "./broker-runtime-profiles.js";
 import type { BrokerWorkSweepService } from "./broker-work-sweeps.js";
 import { PROFILE_DEFAULT_HARNESS } from "./harness-adapter/coding-agent-descriptors.js";
 import type { DesignSweepParams } from "./vercel-board/design-sweep.js";
@@ -122,6 +124,8 @@ export interface BrokerWorkOrchestratorDeps {
   resolveCrewRole?: (role: string, projectPath: string) => Promise<WorkOrchestratorCrewResolution | null>;
   listConfiguredCrewRoles?: (projectPath: string) => Promise<WorkOrchestratorCrewResolution[]>;
   listReadyHarnesses?: (projectPath: string) => Promise<string[]>;
+  /** The catalog dispatch resolves model aliases with. */
+  runtimeCatalog?: () => ScoutOwnedRuntimeCatalog | undefined;
   prepareWorkerWorktree?: (input: PrepareWorkPlanWorktreeInput) => Promise<PreparedWorkPlanWorktree>;
   now?: () => number;
 }
@@ -1227,6 +1231,12 @@ export class BrokerWorkOrchestrator {
     return null;
   }
 
+  /** Name what a worker runs, on a response only: a persisted model would override the profile at dispatch. */
+  private readonly withRuntime = (worker: WorkPlanResolvedWorker): WorkPlanResolvedWorker => {
+    const { harness, model } = resolveLaunchRuntime(worker, this.deps.runtimeCatalog?.());
+    return { ...worker, harness, resolvedModel: model };
+  };
+
   private toSummary(run: WorkRunRecord, params: PersistedWorkPlanParams): WorkRunSummary {
     // Refresh live flight states from the runtime registry when available.
     const refreshWorker = (worker: WorkPlanResolvedWorker): WorkPlanResolvedWorker => {
@@ -1247,8 +1257,8 @@ export class BrokerWorkOrchestrator {
       };
     };
 
-    const workers = params.workers.map(refreshWorker);
-    const synthesizer = params.synthesizer ? refreshWorker(params.synthesizer) : null;
+    const workers = params.workers.map(refreshWorker).map(this.withRuntime);
+    const synthesizer = params.synthesizer ? this.withRuntime(refreshWorker(params.synthesizer)) : null;
     const topology = deriveRunTopology(run.rootWorkId, params.mode, workers, synthesizer);
     return {
       runId: run.id,
@@ -1993,15 +2003,16 @@ export class BrokerWorkOrchestrator {
       const workId = `work-${runId}`;
 
       if (spec.dryRun) {
-        const previewWorkers = mode === "bakeoff" && useWorktrees
+        const previewWorkers = (mode === "bakeoff" && useWorktrees
           ? workers.map((w, idx) => (w.host
             ? w
             : {
               ...w,
               branchName: previewBakeoffBranchName(runId, idx, w.label),
             }))
-          : workers;
-        const topology = deriveRunTopology(workId, mode, previewWorkers, synthesizer);
+          : workers).map(this.withRuntime);
+        const previewSynthesizer = synthesizer && this.withRuntime(synthesizer);
+        const topology = deriveRunTopology(workId, mode, previewWorkers, previewSynthesizer);
         return {
           dryRun: true,
           workId,
@@ -2015,7 +2026,7 @@ export class BrokerWorkOrchestrator {
           topology,
           coverage,
           workers: previewWorkers,
-          synthesizer,
+          synthesizer: previewSynthesizer,
           ...(mode === "pool" ? { concurrency } : {}),
           ...(mode === "bakeoff" ? { worktrees: useWorktrees } : {}),
           ...(warnings.length > 0 ? { warnings } : {}),

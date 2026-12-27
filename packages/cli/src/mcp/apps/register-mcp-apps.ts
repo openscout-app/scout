@@ -51,6 +51,7 @@ import type { WindowToolManager } from "../tools/window-tools.ts";
 const runtimeRead = deferred(() => import("../../lib/core/runtime-read.ts"));
 const cancelScoutFlight = lazyCall(() => import("../../lib/core/broker/flights.ts"), "cancelScoutFlight");
 const describeScoutChannelRead = lazyCall(() => import("../../lib/core/broker/messages.ts"), "describeScoutChannelRead");
+const readScoutWorkSwarm = lazyCall(() => import("../../lib/core/broker/board.ts"), "readScoutWorkSwarm");
 const loadScoutBrokerContext = lazyCall(() => import("../../lib/core/broker/transport.ts"), "loadScoutBrokerContext");
 const loadScoutMeshOverview = lazyCall(() => import("../../lib/core/mesh/overview.ts"), "loadScoutMeshOverview");
 const readObservedSessionBrief = lazyCall(runtimeRead, "readObservedSessionBrief");
@@ -208,6 +209,8 @@ export function registerScoutMcpAppSurfaces(
       }
       return toAppFlightSummary(brokerUrl, flight);
     },
+    readPlan: ctx.remotePrincipal ? undefined : (rootWorkId) =>
+      (ctx.deps.readWorkSwarm ?? readScoutWorkSwarm)(ctx.deps.resolveBrokerUrl(), rootWorkId),
     // The stack names other tasks of the chat and the operator's open questions, so a guest never reads it.
     readLedger: ctx.remotePrincipal ? undefined : async (request) => {
       const brokerUrl = ctx.deps.resolveBrokerUrl();
