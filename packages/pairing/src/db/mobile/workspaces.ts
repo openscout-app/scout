@@ -5,30 +5,50 @@
  * scan; relies on the project_root column on `agent_endpoints`.
  */
 
-import { db } from "../internal/db.ts";
+import { db, spineDb } from "../internal/db.ts";
 import { HOME } from "../internal/paths.ts";
 import type { MobileWorkspaceSummary } from "../types/mobile.ts";
 
 /** Derive workspaces from agents in the DB — no filesystem scan needed. */
 export function queryMobileWorkspaces(limit = 50): MobileWorkspaceSummary[] {
-  const rows = db().prepare(
-    `SELECT DISTINCT
-       ep.project_root,
-       ac.display_name,
-       a.metadata_json,
-       ep.harness
-     FROM agents a
-     JOIN actors ac ON ac.id = a.id
-     LEFT JOIN agent_endpoints ep ON ep.agent_id = a.id
-     WHERE ep.project_root IS NOT NULL
-     ORDER BY ep.updated_at DESC NULLS LAST
-     LIMIT ?`,
-  ).all(limit) as Array<{
-    project_root: string;
-    display_name: string;
-    metadata_json: string | null;
-    harness: string | null;
-  }>;
+  const spine = spineDb();
+  const rows = spine
+    ? (spine.prepare(
+        `SELECT DISTINCT
+           json_extract(ep.data_json, '$.projectRoot') AS project_root,
+           a.display_name,
+           json_extract(a.data_json, '$.metadata') AS metadata_json,
+           json_extract(ep.data_json, '$.harness') AS harness
+         FROM actor a
+         LEFT JOIN endpoint ep ON ep.actor_id = a.id
+         WHERE a.kind = 'agent'
+           AND json_extract(ep.data_json, '$.projectRoot') IS NOT NULL
+         ORDER BY ep.updated_at DESC NULLS LAST
+         LIMIT ?`,
+      ).all(limit) as Array<{
+        project_root: string;
+        display_name: string;
+        metadata_json: string | null;
+        harness: string | null;
+      }>)
+    : (db().prepare(
+        `SELECT DISTINCT
+           ep.project_root,
+           ac.display_name,
+           a.metadata_json,
+           ep.harness
+         FROM agents a
+         JOIN actors ac ON ac.id = a.id
+         LEFT JOIN agent_endpoints ep ON ep.agent_id = a.id
+         WHERE ep.project_root IS NOT NULL
+         ORDER BY ep.updated_at DESC NULLS LAST
+         LIMIT ?`,
+      ).all(limit) as Array<{
+        project_root: string;
+        display_name: string;
+        metadata_json: string | null;
+        harness: string | null;
+      }>);
 
   const seen = new Set<string>();
   const results: MobileWorkspaceSummary[] = [];

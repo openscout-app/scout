@@ -234,13 +234,71 @@ export const AGENT_IDS_BY_ENDPOINT_SESSION_ID_SQL = (() => {
        )`;
 })();
 
+const SPINE_ACTIVE_AGENT_PREDICATE = `a.kind = 'agent'
+  AND COALESCE(json_extract(a.data_json, '$.metadata.retiredFromFleet'), 0) != 1
+  AND COALESCE(json_extract(a.data_json, '$.metadata.staleLocalRegistration'), 0) != 1`;
+
+const SPINE_AGENT_ROW_SELECT = `SELECT
+  a.id,
+  COALESCE(json_extract(a.data_json, '$.definitionId'), a.id) AS definition_id,
+  json_extract(a.data_json, '$.nodeQualifier') AS node_qualifier,
+  json_extract(a.data_json, '$.workspaceQualifier') AS workspace_qualifier,
+  json_extract(a.data_json, '$.selector') AS selector,
+  a.display_name AS name,
+  a.handle,
+  a.created_at AS actor_created_at,
+  COALESCE(a.agent_class, json_extract(a.data_json, '$.agentClass'), 'general') AS agent_class,
+  json_extract(a.data_json, '$.defaultSelector') AS default_selector,
+  json_extract(a.data_json, '$.wakePolicy') AS wake_policy,
+  json_extract(a.data_json, '$.capabilities') AS capabilities_json,
+  json_extract(a.data_json, '$.metadata') AS metadata_json,
+  a.authority_node_id,
+  an.name AS authority_node_name,
+  a.home_node_id,
+  hn.name AS home_node_name,
+  a.owner_id,
+  oa.display_name AS owner_name,
+  oa.handle AS owner_handle,
+  json_extract(ep.data_json, '$.harness') AS harness,
+  ep.transport,
+  ep.state,
+  json_extract(ep.data_json, '$.projectRoot') AS project_root,
+  json_extract(ep.data_json, '$.cwd') AS cwd,
+  json_extract(ep.data_json, '$.sessionId') AS session_id,
+  json_extract(ep.data_json, '$.metadata') AS endpoint_metadata_json,
+  ep.updated_at AS updated_at
+FROM actor a
+LEFT JOIN node an ON an.id = a.authority_node_id
+LEFT JOIN node hn ON hn.id = a.home_node_id
+LEFT JOIN actor oa ON oa.id = a.owner_id
+LEFT JOIN endpoint ep ON ep.id = (
+  SELECT ep2.id FROM endpoint ep2
+  WHERE ep2.actor_id = a.id
+  ORDER BY ep2.updated_at DESC, ep2.id DESC
+  LIMIT 1
+)`;
+
 export function queryAgentIdsByEndpointSessionId(sessionIds: Iterable<string>): Map<string, string> {
   const map = new Map<string, string>();
   const requested = [...new Set([...sessionIds].map((sessionId) => sessionId.trim()).filter(Boolean))];
   if (requested.length === 0) return map;
-  const rows = db()
-    .prepare(AGENT_IDS_BY_ENDPOINT_SESSION_ID_SQL)
-    .all(JSON.stringify(requested)) as Array<{ id: string; session_id: string; updated_at_ms: number }>;
+  const spine = spineDb();
+  const rows = (spine
+    ? spine.prepare(
+        `SELECT a.id, json_extract(ep.data_json, '$.sessionId') AS session_id, COALESCE(ep.updated_at, 0) AS updated_at_ms
+         FROM endpoint ep
+         JOIN actor a ON a.id = ep.actor_id
+         WHERE ${SPINE_ACTIVE_AGENT_PREDICATE}
+           AND json_extract(ep.data_json, '$.sessionId') IN (SELECT value FROM json_each(?))
+           AND ep.id = (
+             SELECT ep2.id FROM endpoint ep2
+             WHERE ep2.actor_id = a.id
+             ORDER BY ep2.updated_at DESC, ep2.id DESC
+             LIMIT 1
+           )`,
+      ).all(JSON.stringify(requested))
+    : db().prepare(AGENT_IDS_BY_ENDPOINT_SESSION_ID_SQL).all(JSON.stringify(requested))
+  ) as Array<{ id: string; session_id: string; updated_at_ms: number }>;
   const newest = new Map<string, number>();
   for (const row of rows) {
     const sessionId = row.session_id.trim();
@@ -257,11 +315,16 @@ export function queryAgentIdsByEndpointSessionId(sessionIds: Iterable<string>): 
 
 export function queryAgents(limit = 500): WebAgent[] {
   const flightPhases = queryAgentFlightPhases();
-  // SQLite's negative LIMIT means "all rows". Retain that uncommon caller
-  // contract with the canonical full scan; normal bounded roster reads take
-  // the indexed early-stop path.
+  const spine = spineDb();
   let rows: AgentQueryRow[];
-  if (limit < 0) {
+  if (spine) {
+    rows = spine.prepare(
+      `${SPINE_AGENT_ROW_SELECT}
+       WHERE ${SPINE_ACTIVE_AGENT_PREDICATE}
+       ORDER BY COALESCE(ep.updated_at, 0) DESC, a.display_name ASC
+       LIMIT ?`,
+    ).all(limit) as AgentQueryRow[];
+  } else if (limit < 0) {
     rows = db()
       .prepare(
         `${AGENT_ROW_SELECT}
@@ -283,14 +346,23 @@ export function queryAgents(limit = 500): WebAgent[] {
 
 export function queryAgentById(agentId: string): WebAgent | null {
   const flightPhases = queryAgentFlightPhases();
-  const row = db()
-    .prepare(
-      `${AGENT_ROW_SELECT}
-       WHERE a.id = ?
-         AND ${activeAgentMetadataPredicate("a")}
-       LIMIT 1`,
-    )
-    .get(agentId) as AgentQueryRow | null;
+  const spine = spineDb();
+  const row = (spine
+    ? spine.prepare(
+        `${SPINE_AGENT_ROW_SELECT}
+         WHERE a.id = ?
+           AND ${SPINE_ACTIVE_AGENT_PREDICATE}
+         LIMIT 1`,
+      ).get(agentId)
+    : db()
+        .prepare(
+          `${AGENT_ROW_SELECT}
+           WHERE a.id = ?
+             AND ${activeAgentMetadataPredicate("a")}
+           LIMIT 1`,
+        )
+        .get(agentId)
+  ) as AgentQueryRow | null;
 
   return row
     ? mapAgentRows(
