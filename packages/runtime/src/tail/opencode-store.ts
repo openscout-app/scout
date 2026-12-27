@@ -1,6 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { createRequire } from "node:module";
-import { existsSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 
@@ -206,88 +206,88 @@ const V1_SESSION_COLUMNS = `
     )
   ) AS rows_updated`;
 
+// A write older than the cutoff cannot win for any qualifying session. Carry
+// timestamps through discovery instead of rereading each candidate's entire
+// history for max() in both WHERE and ORDER BY. Only count full histories
+// after paging; the source store may lack indexes on the write timestamps.
+function discoverySql(schema: OpenCodeStoreSchema, excludeV2: boolean): string {
+  const table = schema === "v2" ? "session_v2" : "session";
+  const children = schema === "v2" ? ["session_message"] : ["message", "part"];
+  // Batch the counts so even a store without session_id indexes needs
+  // only one count pass per child table, not one per returned session.
+  const counts = children.map((child) => `
+    LEFT JOIN (
+      SELECT session_id, count(*) AS n FROM ${child}
+      WHERE session_id IN (SELECT id FROM page)
+      GROUP BY session_id
+    ) ${child}_counts ON ${child}_counts.session_id = page.id`).join("");
+  const count = children.map((child) => `coalesce(${child}_counts.n, 0)`).join(" + ");
+  return `
+    WITH activity(id, touched) AS (
+      SELECT id, time_updated FROM ${table} WHERE time_updated >= ?1
+      ${children.map((child) => `
+      UNION ALL
+      SELECT session_id, max(coalesce(time_created, 0), coalesce(time_updated, 0))
+      FROM ${child} WHERE time_created >= ?1 OR time_updated >= ?1`).join("")}
+    ), latest AS (
+      SELECT id, max(touched) AS touched FROM activity GROUP BY id
+    ), page AS MATERIALIZED (
+      SELECT s.id, latest.touched
+      FROM latest JOIN ${table} s ON s.id = latest.id
+      ${excludeV2 ? "WHERE NOT EXISTS (SELECT 1 FROM session_v2 v2 WHERE v2.id = s.id)" : ""}
+      ORDER BY latest.touched DESC, s.id ASC
+      LIMIT ?2
+    )
+    SELECT s.id, s.directory, s.title, s.parent_id, s.time_created, s.time_updated,
+           ${count} AS rows, page.touched AS rows_updated
+    FROM page JOIN ${table} s ON s.id = page.id${counts}
+    ORDER BY page.touched DESC, s.id ASC`;
+}
+
 /**
  * Sessions touched since `since`, newest first; null when the store cannot be
  * read right now so callers never treat a transient error as an empty store.
  */
 export function listOpenCodeStoreSessions(dbPath: string, since: number, limit: number): OpenCodeStoreSession[] | null {
-  return withDb(dbPath, (db) => {
-    const schemas = availableSchemas(db);
-    if (!schemas.v2 && !schemas.v1) return [];
-    const sessions: OpenCodeStoreSession[] = [];
-    // Rank by effective latest activity (session row plus message/part writes)
-    // before applying SQL LIMIT so an active session whose session.time_updated
-    // lags behind its turns is never dropped by the cap.
-    if (schemas.v2) {
-      const rows = db.query(`
-          WITH candidates AS (
-            SELECT id FROM session_v2 WHERE time_updated >= ?1
-            UNION
-            SELECT session_id AS id FROM session_message WHERE time_created >= ?1 OR time_updated >= ?1
-          ),
-          ranked AS (
-            SELECT ${V2_SESSION_COLUMNS}
-            FROM candidates c
-            JOIN session_v2 s ON s.id = c.id
-          )
-          SELECT id, directory, title, parent_id, time_created, time_updated, rows, rows_updated
-          FROM ranked
-          WHERE max(coalesce(time_updated, 0), rows_updated) >= ?1
-          ORDER BY max(coalesce(time_updated, 0), rows_updated) DESC, id ASC
-          LIMIT ?2`).all(since, limit) as SessionRow[];
-      for (const row of rows) {
-        const session = toSession(dbPath, "v2", row);
-        if (session && session.timeUpdated >= since) sessions.push(session);
-      }
+  return withDb(dbPath, (db) => listSessions(db, availableSchemas(db), dbPath, since, limit));
+}
+
+function listSessions(db: Database, schemas: AvailableSchemas, dbPath: string, since: number, limit: number): OpenCodeStoreSession[] {
+  if (!schemas.v2 && !schemas.v1) return [];
+  const sessions: OpenCodeStoreSession[] = [];
+  for (const schema of ["v2", "v1"] as const) {
+    if (!schemas[schema]) continue;
+    const sql = discoverySql(schema, schema === "v1" && schemas.v2);
+    const rows = db.query(sql).all(since, limit) as SessionRow[];
+    for (const row of rows) {
+      const session = toSession(dbPath, schema, row);
+      if (session && session.timeUpdated >= since) sessions.push(session);
     }
-    if (schemas.v1) {
-      const excludeV2 = schemas.v2 ? "WHERE NOT EXISTS (SELECT 1 FROM session_v2 v2 WHERE v2.id = s.id)" : "";
-      const rows = db.query(`
-          WITH candidates AS (
-            SELECT id FROM session WHERE time_updated >= ?1
-            UNION
-            SELECT session_id AS id FROM message WHERE time_created >= ?1 OR time_updated >= ?1
-            UNION
-            SELECT session_id AS id FROM part WHERE time_created >= ?1 OR time_updated >= ?1
-          ),
-          ranked AS (
-            SELECT ${V1_SESSION_COLUMNS}
-            FROM candidates c
-            JOIN session s ON s.id = c.id
-            ${excludeV2}
-          )
-          SELECT id, directory, title, parent_id, time_created, time_updated, rows, rows_updated
-          FROM ranked
-          WHERE max(coalesce(time_updated, 0), rows_updated) >= ?1
-          ORDER BY max(coalesce(time_updated, 0), rows_updated) DESC, id ASC
-          LIMIT ?2`).all(since, limit) as SessionRow[];
-      for (const row of rows) {
-        const session = toSession(dbPath, "v1", row);
-        if (session && session.timeUpdated >= since) sessions.push(session);
-      }
-    }
-    return sessions
-      .sort((left, right) => right.timeUpdated - left.timeUpdated)
-      .slice(0, limit);
-  });
+  }
+  return sessions
+    .sort((left, right) => right.timeUpdated - left.timeUpdated)
+    .slice(0, limit);
+
 }
 
 /** One exact session, regardless of age, resolving v2 before v1 per session. */
 export function findOpenCodeStoreSession(dbPath: string, sessionId: string): OpenCodeStoreSession | null {
-  return withDb(dbPath, (db) => {
-    const schemas = availableSchemas(db);
-    if (schemas.v2) {
-      const row = db.query(`SELECT ${V2_SESSION_COLUMNS} FROM session_v2 s WHERE s.id = ?`).get(sessionId) as SessionRow | null;
-      const session = row ? toSession(dbPath, "v2", row) : null;
-      if (session) return session;
-    }
-    if (schemas.v1) {
-      const row = db.query(`SELECT ${V1_SESSION_COLUMNS} FROM session s WHERE s.id = ?`).get(sessionId) as SessionRow | null;
-      const session = row ? toSession(dbPath, "v1", row) : null;
-      if (session) return session;
-    }
-    return null;
-  });
+  return withDb(dbPath, (db) => findSession(db, availableSchemas(db), dbPath, sessionId));
+}
+
+function findSession(db: Database, schemas: AvailableSchemas, dbPath: string, sessionId: string): OpenCodeStoreSession | null {
+  if (schemas.v2) {
+    const row = db.query(`SELECT ${V2_SESSION_COLUMNS} FROM session_v2 s WHERE s.id = ?`).get(sessionId) as SessionRow | null;
+    const session = row ? toSession(dbPath, "v2", row) : null;
+    if (session) return session;
+  }
+  if (schemas.v1) {
+    const row = db.query(`SELECT ${V1_SESSION_COLUMNS} FROM session s WHERE s.id = ?`).get(sessionId) as SessionRow | null;
+    const session = row ? toSession(dbPath, "v1", row) : null;
+    if (session) return session;
+  }
+  return null;
+
 }
 
 /** Row count and newest write for one session; null when the store cannot be read now. */
@@ -318,12 +318,22 @@ function readV1MessagesFromDb(db: Database, sessionId: string, limit: number): O
   const messages = (db.query(`SELECT id, time_created, time_updated, data FROM message
       WHERE session_id = ? ORDER BY time_created DESC, id DESC LIMIT ?`).all(sessionId, limit) as Array<Record<string, unknown>>)
     .reverse();
-  const partsQuery = db.query("SELECT id, time_created, time_updated, data FROM part WHERE message_id = ? ORDER BY id");
+  const byMessage = new Map<string, Array<Record<string, unknown>>>();
+  const parts = db.query(`SELECT message_id, id, time_created, time_updated, data
+      FROM part WHERE message_id IN (SELECT value FROM json_each(?))
+      ORDER BY message_id, id`).all(JSON.stringify(messages.map(row => row.id))) as Array<Record<string, unknown>>;
+  for (const part of parts) {
+    const id = text(part.message_id);
+    if (!id) continue;
+    const group = byMessage.get(id) ?? [];
+    group.push(part);
+    byMessage.set(id, group);
+  }
   return messages.flatMap((row): OpenCodeV1Message[] => {
     const id = text(row.id);
     const data = parseData(row.data);
     if (!id || !data) return [];
-    const parts = (partsQuery.all(id) as Array<Record<string, unknown>>).flatMap((part) => {
+    const parts = (byMessage.get(id) ?? []).flatMap((part) => {
       const partId = text(part.id);
       const partData = parseData(part.data);
       return partId && partData
@@ -339,16 +349,18 @@ function readV1MessagesFromDb(db: Database, sessionId: string, limit: number): O
  * in session_v2). Returns null when the store cannot be read right now.
  */
 export function readOpenCodeStoreTurns(dbPath: string, sessionId: string, limit: number): OpenCodeStoreTurns | null {
-  return withDb(dbPath, (db) => {
-    const schemas = availableSchemas(db);
-    if (schemas.v2 && db.query("SELECT 1 FROM session_v2 WHERE id = ? LIMIT 1").get(sessionId)) {
-      return { schema: "v2", rows: readV2RowsFromDb(db, sessionId, limit) };
-    }
-    if (schemas.v1 && db.query("SELECT 1 FROM session WHERE id = ? LIMIT 1").get(sessionId)) {
-      return { schema: "v1", messages: readV1MessagesFromDb(db, sessionId, limit) };
-    }
-    return { schema: "missing" };
-  });
+  return withDb(dbPath, (db) => readTurns(db, availableSchemas(db), sessionId, limit));
+}
+
+function readTurns(db: Database, schemas: AvailableSchemas, sessionId: string, limit: number): OpenCodeStoreTurns {
+  if (schemas.v2 && db.query("SELECT 1 FROM session_v2 WHERE id = ? LIMIT 1").get(sessionId)) {
+    return { schema: "v2", rows: readV2RowsFromDb(db, sessionId, limit) };
+  }
+  if (schemas.v1 && db.query("SELECT 1 FROM session WHERE id = ? LIMIT 1").get(sessionId)) {
+    return { schema: "v1", messages: readV1MessagesFromDb(db, sessionId, limit) };
+  }
+  return { schema: "missing" };
+
 }
 
 /** The newest `limit` turns of one OpenCode 2 session, oldest first; null when unreadable. */
@@ -365,4 +377,77 @@ export function readOpenCodeV1Messages(dbPath: string, sessionId: string, limit:
 export function opencodeDbWatchPath(dbPath: string): string {
   const wal = `${dbPath}-wal`;
   return existsSync(wal) ? wal : dbPath;
+}
+
+export type StoreRequest =
+  | { kind: "list"; path: string; since: number; limit: number }
+  | { kind: "state"; path: string; id: string }
+  | { kind: "turns"; path: string; id: string; limit: number };
+
+// Used only by the tail worker. data_version is comparable on the SAME
+// connection. Never keep a read transaction open between worker requests.
+export class OpenCodeStoreReader {
+  private current?: { db: Database; path: string; ino: number; dev: number; version: number; schemas: AvailableSchemas };
+  private page?: { since: number; limit: number; sessions: OpenCodeStoreSession[] };
+  private readonly states = new Map<string, OpenCodeStoreFingerprint>();
+
+  close(): void {
+    this.current?.db.close();
+    this.current = undefined;
+    this.page = undefined;
+    this.states.clear();
+  }
+
+  read(request: StoreRequest): OpenCodeStoreSession[] | OpenCodeStoreFingerprint | OpenCodeStoreTurns | null {
+    const { path } = request;
+    try {
+      const { dev, ino } = statSync(path);
+      let active = this.current;
+      if (!active || active.path !== path || active.ino !== ino || active.dev !== dev) {
+        this.close();
+        const db = openSqlite(path);
+        this.current = active = { db, path, ino, dev, version: -1, schemas: { v1: false, v2: false } };
+        db.exec(`PRAGMA busy_timeout = ${BUSY_TIMEOUT_MS}`);
+      }
+      const { db } = active;
+      const { data_version } = db.query("PRAGMA data_version").get() as { data_version: number };
+      if (data_version !== active.version) {
+        this.page = undefined;
+        this.states.clear();
+        active.schemas = availableSchemas(db);
+        active.version = data_version;
+      }
+      const { schemas } = active;
+      if (request.kind === "turns") return readTurns(db, schemas, request.id, request.limit);
+      if (request.kind === "state") {
+        const cached = this.states.get(request.id);
+        if (cached) return cached;
+        const row = findSession(db, schemas, path, request.id);
+        if (!row) return null;
+        const state = { rows: row.rows, updatedAt: row.timeUpdated };
+        if (this.states.size < 256) this.states.set(request.id, state);
+        return state;
+      }
+      const { since, limit } = request;
+      // Narrower time windows are prefixes of this newest-first result.
+      if (this.page && since >= this.page.since && limit <= this.page.limit) {
+        return this.page.sessions.filter(s => s.timeUpdated >= since).slice(0, limit);
+      }
+      const sessions = listSessions(db, schemas, path, since, limit);
+      this.page = { since, limit, sessions };
+      for (const row of sessions.slice(0, 256)) {
+        this.states.set(row.id, { rows: row.rows, updatedAt: row.timeUpdated });
+      }
+      return sessions;
+    } catch (error) {
+      this.close();
+      if (isSqliteLockError(error) || existsSync(path + "-wal")) return null;
+      // Retain the existing sidecar-free read fallback, with no caching.
+      switch (request.kind) {
+        case "list": return listOpenCodeStoreSessions(path, request.since, request.limit);
+        case "state": return readOpenCodeStoreFingerprint(path, request.id);
+        case "turns": return readOpenCodeStoreTurns(path, request.id, request.limit);
+      }
+    }
+  }
 }

@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync }
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { OpenCodeSource } from "./opencode-source.js";
+import { OpenCodeSource, OpenCodeTailSource } from "./opencode-source.js";
 import {
   __testing as tail,
   INTERNAL_TAIL_SESSION_OFFLINE_SUMMARY,
@@ -338,14 +338,15 @@ describe("OpenCode SQLite store", () => {
     }
     // Session 81 has the oldest session.time_updated, yet holds the newest session_message write.
     addSession(db, "ses_active_turn", "/fixture/active-turn", "Active turn", now - 5 * 24 * 60 * 60 * 1000);
-    addRow(db, "ses_active_turn", "msg_newest", 1, "user", { text: "Newest turn", time: { created: now } }, now);
+    addRow(db, "ses_active_turn", "msg_old", 1, "user", {}, now - 86_400_000);
+    addRow(db, "ses_active_turn", "msg_newest", 2, "user", { text: "Newest turn", time: { created: now } }, now);
     db.close();
 
     for (const limit of [32, 80]) {
       process.env.OPENSCOUT_TAIL_DISCOVERY_LIMIT = String(limit);
       const transcripts = OpenCodeSource.discoverTranscripts([]) as DiscoveredTranscript[];
       expect(transcripts).toHaveLength(limit);
-      expect(transcripts[0]?.sessionId).toBe("ses_active_turn");
+      expect(transcripts[0]).toMatchObject({ sessionId: "ses_active_turn", size: 2 });
       expect(transcripts[0]?.mtimeMs).toBe(now);
     }
   });
@@ -372,7 +373,7 @@ describe("OpenCode SQLite store", () => {
       JSON.stringify({ role: "assistant", time: { created: staleAt } }),
     );
     db.query("INSERT INTO part VALUES ('prt_v1_newest', 'msg_v1_old', 'ses_v1_active_part', ?, ?, ?)").run(
-      now,
+      staleAt,
       now,
       JSON.stringify({ type: "text", text: "Newest v1 part" }),
     );
@@ -382,7 +383,7 @@ describe("OpenCode SQLite store", () => {
       process.env.OPENSCOUT_TAIL_DISCOVERY_LIMIT = String(limit);
       const transcripts = OpenCodeSource.discoverTranscripts([]) as DiscoveredTranscript[];
       expect(transcripts).toHaveLength(limit);
-      expect(transcripts[0]?.sessionId).toBe("ses_v1_active_part");
+      expect(transcripts[0]).toMatchObject({ sessionId: "ses_v1_active_part", size: 2 });
       expect(transcripts[0]?.mtimeMs).toBe(now);
     }
   });
@@ -726,12 +727,13 @@ describe("OpenCode SQLite store", () => {
     addRow(db, "ses_alpha", "msg_a1", 1, "user", { text: "Alpha asks", time: { created: now } }, now);
     addRow(db, "ses_beta", "msg_b1", 1, "user", { text: "Beta asks", time: { created: now } }, now);
 
-    const discovered = OpenCodeSource.discoverTranscripts([]) as DiscoveredTranscript[];
+    const discovered = await OpenCodeTailSource.discoverTranscripts([]);
     const alpha = discovered.find((transcript) => transcript.sessionId === "ses_alpha")!;
     const beta = discovered.find((transcript) => transcript.sessionId === "ses_beta")!;
+    expect(await OpenCodeTailSource.discoverTranscripts([])).toEqual(discovered);
     const proc = context(alpha).process;
-    const alphaKey = await tail.installWatcher({ source: OpenCodeSource, process: proc, transcript: alpha });
-    const betaKey = await tail.installWatcher({ source: OpenCodeSource, process: proc, transcript: beta });
+    const alphaKey = await tail.installWatcher({ source: OpenCodeTailSource, process: proc, transcript: alpha });
+    const betaKey = await tail.installWatcher({ source: OpenCodeTailSource, process: proc, transcript: beta });
     expect(alphaKey).not.toBe(betaKey);
 
     await tail.pumpWatcher(alphaKey);
@@ -750,6 +752,10 @@ describe("OpenCode SQLite store", () => {
     await tail.pumpWatcher(betaKey);
     expect(tail.snapshotSessionEvents("ses_alpha", "opencode", 50).map((event) => event.summary)).toEqual(["Alpha asks", "Alpha answered"]);
     expect(tail.snapshotSessionEvents("ses_beta", "opencode", 50).map((event) => event.summary)).toEqual(["Beta asks"]);
+    // A same-count rewrite must invalidate the cached page and fingerprint.
+    addRow(db, "ses_beta", "msg_b1", 1, "user", { text: "Updated" }, now + 100);
+    expect(await OpenCodeTailSource.readStoreState!(beta)).toMatchObject({ size: 1, mtimeMs: now + 100 });
+    expect((await OpenCodeTailSource.discoverTranscripts([]))[0]?.sessionId).toBe("ses_beta");
     db.close();
   });
 

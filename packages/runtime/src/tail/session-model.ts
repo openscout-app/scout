@@ -138,6 +138,10 @@ export function withSessionModels<S extends TranscriptSource<ParsedTailEvents>>(
     const parseFile = source.parseFile.bind(source);
     wrapped.parseFile = (text, ctx) => stampParsed(parseFile(text, ctx), ctx);
   }
+  if (source.parseStore) {
+    const parseStore = source.parseStore.bind(source);
+    wrapped.parseStore = async ctx => stampParsed(await parseStore(ctx), ctx);
+  }
   // Keep methods that read `this` bound to the original object.
   wrapped.discoverProcesses = source.discoverProcesses.bind(source);
   wrapped.discoverTranscripts = source.discoverTranscripts.bind(source);
