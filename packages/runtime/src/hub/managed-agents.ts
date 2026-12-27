@@ -24,6 +24,7 @@
 import { appendFileSync, chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 
+import { DEFAULT_MANAGED_CLOUD_MODEL } from "../harness-adapter/runtime-descriptors.js";
 import { resolveHubHome, resolveManagedAgentsMirrorRoot, type ManagedAgentsSessionMeta } from "./state.js";
 
 export const DEFAULT_ANTHROPIC_BASE_URL = "https://api.anthropic.com";
@@ -382,6 +383,7 @@ type SessionLike = {
   title?: string | null;
   status: string;
   agent?: { id: string; name: string; version: number } | null;
+  metadata?: Record<string, unknown> | null;
   created_at: string;
   updated_at: string;
   archived_at?: string | null;
@@ -413,12 +415,22 @@ function recoverProgressFromExistingJsonl(eventsPath: string): SessionProgress {
   return progress;
 }
 
-function metaFromSession(session: SessionLike): ManagedAgentsSessionMeta {
+function metaFromSession(
+  session: SessionLike,
+  existingOrigin?: "scout" | "external",
+): ManagedAgentsSessionMeta {
+  const metaSource = typeof session.metadata?.source === "string" ? session.metadata.source.trim().toLowerCase() : "";
+  const origin: "scout" | "external" = existingOrigin === "scout"
+    ? "scout"
+    : metaSource.startsWith("scout-")
+      ? "scout"
+      : existingOrigin ?? "external";
   return {
     id: session.id,
     title: session.title ?? null,
     status: session.status,
     agent: session.agent ? { id: session.agent.id, name: session.agent.name, version: session.agent.version } : null,
+    origin,
     createdAt: session.created_at,
     updatedAt: session.updated_at,
     archivedAt: session.archived_at ?? null,
@@ -646,7 +658,8 @@ export class ManagedAgentsPuller {
       state.sessions[session.id] = progress;
     }
     progress.updatedAt = session.updated_at;
-    writePrivateJson(paths.meta, metaFromSession(session));
+    const existingMeta = readManagedAgentsSessionMeta(paths.meta);
+    writePrivateJson(paths.meta, metaFromSession(session, existingMeta?.origin));
     return appended;
   }
 
@@ -1077,4 +1090,375 @@ function describeError(error: unknown): string {
     return `Anthropic API ${error.status}: ${error.message}`;
   }
   return error instanceof Error ? error.message : String(error);
+}
+
+const DEFAULT_MANAGED_BUDGET_CENTS = "200";
+const CLOUD_DEFAULTS_FILE = "managed-agents.cloud-defaults.json";
+const DEFAULT_MANAGED_TURN_TIMEOUT_MS = 600_000;
+const DEFAULT_MANAGED_POLL_INTERVAL_MS = 1_500;
+
+type ManagedCloudDefaults = {
+  environmentId: string;
+  agentId: string;
+  agentVersion: number;
+  model: string;
+  createdAt: string;
+};
+
+export type CreateManagedAgentsSessionResult =
+  | {
+      ok: true;
+      sessionId: string;
+      title: string;
+      agentId: string;
+      agentName: string;
+      model: string;
+    }
+  | {
+      ok: false;
+      code: string;
+      error: string;
+      httpStatus: number;
+    };
+
+export type WaitForManagedAgentsTurnResult =
+  | {
+      ok: true;
+      sessionId: string;
+      status: string;
+      reply: string;
+      requiresAction?: boolean;
+    }
+  | {
+      ok: false;
+      sessionId: string;
+      code: string;
+      error: string;
+      httpStatus: number;
+    };
+
+function readCloudDefaults(home: string): ManagedCloudDefaults | null {
+  try {
+    const file = join(home, CLOUD_DEFAULTS_FILE);
+    if (!existsSync(file)) return null;
+    const parsed = JSON.parse(readFileSync(file, "utf8")) as Partial<ManagedCloudDefaults>;
+    if (
+      typeof parsed.environmentId === "string"
+      && typeof parsed.agentId === "string"
+      && typeof parsed.agentVersion === "number"
+      && typeof parsed.model === "string"
+    ) {
+      return parsed as ManagedCloudDefaults;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function writeCloudDefaults(home: string, record: ManagedCloudDefaults): void {
+  mkdirSync(home, { recursive: true, mode: 0o700 });
+  writePrivateJson(join(home, CLOUD_DEFAULTS_FILE), record);
+}
+
+function extractManagedAssistantText(content: unknown): string {
+  if (typeof content === "string") return content.trim();
+  if (!Array.isArray(content)) return "";
+  const parts: string[] = [];
+  for (const block of content) {
+    if (!block || typeof block !== "object") continue;
+    const record = block as Record<string, unknown>;
+    if (record.type === "text" && typeof record.text === "string" && record.text.trim()) {
+      parts.push(record.text.trim());
+    }
+  }
+  return parts.join("\n").trim();
+}
+
+export function countManagedAgentsMirrorLines(
+  sessionId: string,
+  options: { mirrorRoot?: string; env?: NodeJS.ProcessEnv } = {},
+): number {
+  const mirror = findManagedAgentsMirrorFiles(sessionId, options.mirrorRoot?.trim() || resolveManagedAgentsMirrorRoot(options.env));
+  if (!mirror) return 0;
+  try {
+    const raw = readFileSync(mirror.eventsPath, "utf8");
+    return raw.split(/\r?\n/u).filter((line) => line.trim().length > 0).length;
+  } catch {
+    return 0;
+  }
+}
+
+function readManagedAgentsTurnOutcome(
+  sessionId: string,
+  afterLineCount: number,
+  options: { mirrorRoot?: string; env?: NodeJS.ProcessEnv } = {},
+): { reply: string; requiresAction: boolean; sawTurnEnd: boolean } {
+  const mirror = findManagedAgentsMirrorFiles(sessionId, options.mirrorRoot?.trim() || resolveManagedAgentsMirrorRoot(options.env));
+  if (!mirror) return { reply: "", requiresAction: false, sawTurnEnd: false };
+  try {
+    const lines = readFileSync(mirror.eventsPath, "utf8")
+      .split(/\r?\n/u)
+      .filter((line) => line.trim().length > 0);
+    const slice = lines.slice(Math.max(0, afterLineCount));
+    const messages: string[] = [];
+    let requiresAction = false;
+    let sawTurnEnd = false;
+    for (const line of slice) {
+      let record: Record<string, unknown>;
+      try { record = JSON.parse(line) as Record<string, unknown>; } catch { continue; }
+      if (record.type === "agent.message") {
+        const text = extractManagedAssistantText(record.content);
+        if (text) messages.push(text);
+      } else if (record.type === "session.status_idle") {
+        sawTurnEnd = true;
+        const stopReason = record.stop_reason && typeof record.stop_reason === "object"
+          ? (record.stop_reason as Record<string, unknown>)
+          : null;
+        if (stopReason?.type === "requires_action") requiresAction = true;
+      } else if (record.type === "session.status_terminated") {
+        sawTurnEnd = true;
+      }
+    }
+    return { reply: messages.join("\n\n").trim(), requiresAction, sawTurnEnd };
+  } catch {
+    return { reply: "", requiresAction: false, sawTurnEnd: false };
+  }
+}
+
+export async function createManagedAgentsSession(input: {
+  prompt: string;
+  title?: string;
+  model?: string | null;
+  budgetCents?: string;
+  source?: string;
+  home?: string;
+  mirrorRoot?: string;
+  env?: NodeJS.ProcessEnv;
+  fetchImpl?: typeof fetch;
+  signal?: AbortSignal;
+}): Promise<CreateManagedAgentsSessionResult> {
+  const env = input.env ?? process.env;
+  const prompt = input.prompt.trim();
+  if (!prompt) {
+    return { ok: false, code: "empty_prompt", error: "A prompt is required to start a cloud session.", httpStatus: 400 };
+  }
+  const home = input.home ?? resolveHubHome(env);
+  const config = resolveManagedAgentsApiConfig({ home, env });
+  if (!config) {
+    return {
+      ok: false,
+      code: "not_configured",
+      error: "Claude Managed Agents is not connected. Run `scout hub connect managed-agents` first.",
+      httpStatus: 503,
+    };
+  }
+  const fetchImpl = input.fetchImpl ?? fetch;
+  const baseUrl = (config.baseURL || DEFAULT_ANTHROPIC_BASE_URL).replace(/\/+$/u, "");
+  const model = input.model?.trim() || env.OPENSCOUT_MANAGED_AGENTS_MODEL?.trim() || DEFAULT_MANAGED_CLOUD_MODEL;
+  const budgetCents = input.budgetCents?.trim() || env.HOSTED_AGENT_BUDGET_CENTS?.trim() || DEFAULT_MANAGED_BUDGET_CENTS;
+
+  async function anthropicPost<T>(path: string, body: Record<string, unknown>): Promise<T> {
+    const response = await fetchImpl(`${baseUrl}${path}`, {
+      method: "POST",
+      headers: {
+        "x-api-key": config!.apiKey,
+        "anthropic-version": ANTHROPIC_VERSION,
+        "anthropic-beta": MANAGED_AGENTS_BETA,
+        "content-type": "application/json",
+        accept: "application/json",
+      },
+      body: JSON.stringify(body),
+      signal: input.signal ?? AbortSignal.timeout(30_000),
+    });
+    const text = await response.text().catch(() => "");
+    if (!response.ok) {
+      let detail = text.trim() || response.statusText || `HTTP ${response.status}`;
+      try {
+        const parsed = JSON.parse(text) as { error?: { message?: string } };
+        if (parsed?.error?.message) detail = parsed.error.message;
+      } catch { /* plain text */ }
+      throw Object.assign(new Error(redactApiKey(detail, config!.apiKey)), { status: response.status });
+    }
+    return JSON.parse(text) as T;
+  }
+
+  try {
+    let defaults = readCloudDefaults(home);
+    if (!defaults || defaults.model !== model) {
+      const environmentId = defaults?.environmentId ?? (
+        await anthropicPost<{ id: string }>("/v1/environments", {
+          name: "scout-cloud-default",
+          config: {
+            type: "cloud",
+            networking: { type: "limited", allow_package_managers: false, allow_mcp_servers: true },
+          },
+        })
+      ).id;
+      const agent = await anthropicPost<{ id: string; version: number; name?: string }>("/v1/agents", {
+        name: `Scout Cloud (${model})`,
+        model,
+        system: "You are a cloud agent started from OpenScout. Complete the user's request clearly and concisely.",
+        tools: [
+          {
+            type: "agent_toolset_20260401",
+            default_config: { enabled: true, permission_policy: { type: "auto" } },
+          },
+        ],
+      });
+      defaults = {
+        environmentId,
+        agentId: agent.id,
+        agentVersion: agent.version,
+        model,
+        createdAt: new Date().toISOString(),
+      };
+      try { writeCloudDefaults(home, defaults); } catch { /* non-fatal cache write */ }
+    }
+
+    const firstLine = prompt.replace(/\s+/gu, " ").trim();
+    const title = input.title?.trim().slice(0, 120)
+      || (firstLine.length > 72 ? `${firstLine.slice(0, 71)}…` : firstLine || "Cloud session");
+    const created = await anthropicPost<{ id: string; title?: string; agent?: { id?: string; name?: string } }>("/v1/sessions", {
+      agent: { type: "agent", id: defaults.agentId, version: defaults.agentVersion },
+      environment_id: defaults.environmentId,
+      title,
+      budget: { type: "limit", max_list_cost: { amount: budgetCents, currency: "USD" } },
+      metadata: { source: input.source?.trim() || "scout-broker" },
+      initial_events: [{ type: "user.message", content: [{ type: "text", text: prompt }] }],
+    });
+
+    await refreshManagedAgentsSession(created.id, { home, mirrorRoot: input.mirrorRoot, env, fetchImpl }).catch(() => undefined);
+    // Stamp origin: "scout" even if the upstream session metadata omits it.
+    const mirror = findManagedAgentsMirrorFiles(created.id, input.mirrorRoot?.trim() || resolveManagedAgentsMirrorRoot(env));
+    if (mirror) {
+      const existing = readManagedAgentsSessionMeta(mirror.metaPath);
+      if (existing && existing.origin !== "scout") {
+        writePrivateJson(mirror.metaPath, { ...existing, origin: "scout" });
+      }
+    }
+
+    return {
+      ok: true,
+      sessionId: created.id,
+      title: created.title || title,
+      agentId: created.agent?.id || defaults.agentId,
+      agentName: created.agent?.name || `Scout Cloud (${model})`,
+      model,
+    };
+  } catch (error) {
+    if (input.signal?.aborted) {
+      return { ok: false, code: "aborted", error: "Claude Managed Agents session creation was cancelled.", httpStatus: 499 };
+    }
+    const status = typeof (error as { status?: unknown })?.status === "number"
+      ? (error as { status: number }).status
+      : 502;
+    const message = error instanceof Error ? redactApiKey(error.message, config.apiKey) : "Failed to create cloud session.";
+    return {
+      ok: false,
+      code: status === 401 || status === 403 ? "auth_failed" : "create_failed",
+      error: message,
+      httpStatus: status >= 400 && status < 600 ? status : 502,
+    };
+  }
+}
+
+export async function waitForManagedAgentsTurn(
+  sessionId: string,
+  options: ManagedAgentsActuatorOptions & {
+    afterLineCount?: number;
+    timeoutMs?: number;
+    pollIntervalMs?: number;
+    signal?: AbortSignal;
+    onProgress?: (status: string) => Promise<void> | void;
+  } = {},
+): Promise<WaitForManagedAgentsTurnResult> {
+  const cleanId = sessionId.trim();
+  if (!isValidManagedAgentsSessionId(cleanId)) {
+    return { ok: false, sessionId: cleanId, code: "invalid_session", error: "Invalid Managed Agents session id.", httpStatus: 400 };
+  }
+  const timeoutMs = options.timeoutMs ?? DEFAULT_MANAGED_TURN_TIMEOUT_MS;
+  const pollIntervalMs = options.pollIntervalMs ?? DEFAULT_MANAGED_POLL_INTERVAL_MS;
+  const afterLineCount = options.afterLineCount ?? 0;
+  const startedAt = Date.now();
+  const deadline = startedAt + timeoutMs;
+  const idleGraceMs = Math.min(4_500, timeoutMs);
+  const maxConsecutiveRefreshErrors = 5;
+  let sawRunning = false;
+  let consecutiveErrors = 0;
+
+  while (true) {
+    if (options.signal?.aborted) {
+      await interruptManagedAgentsSession(cleanId, options).catch(() => undefined);
+      return { ok: false, sessionId: cleanId, code: "aborted", error: "Claude Managed Agents turn was cancelled.", httpStatus: 499 };
+    }
+
+    const refreshed = await refreshManagedAgentsSession(cleanId, options);
+    if (!refreshed.ok) {
+      const errorText = refreshed.error ?? "Failed to poll Claude Managed Agents session.";
+      const terminalError = /\b(401|403|404)\b|unauthorized|forbidden|not found|invalid.*api.?key/iu.test(errorText);
+      consecutiveErrors += 1;
+      if (terminalError || consecutiveErrors >= maxConsecutiveRefreshErrors || Date.now() >= deadline) {
+        return {
+          ok: false,
+          sessionId: cleanId,
+          code: "refresh_failed",
+          error: errorText,
+          httpStatus: terminalError ? 401 : 502,
+        };
+      }
+      await new Promise<void>((resolve) => {
+        const onAbort = () => { clearTimeout(timer); resolve(); };
+        const timer = setTimeout(() => {
+          options.signal?.removeEventListener("abort", onAbort);
+          resolve();
+        }, pollIntervalMs);
+        options.signal?.addEventListener("abort", onAbort, { once: true });
+      });
+      continue;
+    }
+    consecutiveErrors = 0;
+
+    const status = (refreshed.status ?? "").trim().toLowerCase();
+    if (status === "running" || status === "rescheduling") {
+      sawRunning = true;
+    }
+    const outcome = readManagedAgentsTurnOutcome(cleanId, afterLineCount, {
+      mirrorRoot: options.mirrorRoot,
+      env: options.env,
+    });
+    const idleSettled = status === "idle"
+      && (sawRunning || Boolean(outcome.reply) || outcome.requiresAction || Date.now() - startedAt >= idleGraceMs);
+    if (status === "terminated" || outcome.sawTurnEnd || idleSettled) {
+      return {
+        ok: true,
+        sessionId: cleanId,
+        status: status || "idle",
+        reply: outcome.reply || (outcome.requiresAction
+          ? "Waiting for tool confirmation in Claude Managed Agents."
+          : "Claude Managed Agents turn completed."),
+        ...(outcome.requiresAction ? { requiresAction: true } : {}),
+      };
+    }
+    if (options.onProgress && status) {
+      await options.onProgress(status);
+    }
+    if (Date.now() >= deadline) {
+      return {
+        ok: false,
+        sessionId: cleanId,
+        code: "timeout",
+        error: `Claude Managed Agents turn did not settle within ${Math.round(timeoutMs / 1000)}s.`,
+        httpStatus: 504,
+      };
+    }
+    await new Promise<void>((resolve) => {
+      const onAbort = () => { clearTimeout(timer); resolve(); };
+      const timer = setTimeout(() => {
+        options.signal?.removeEventListener("abort", onAbort);
+        resolve();
+      }, pollIntervalMs);
+      options.signal?.addEventListener("abort", onAbort, { once: true });
+    });
+  }
 }

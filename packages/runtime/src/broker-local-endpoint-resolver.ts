@@ -32,9 +32,12 @@ import {
 import type { InPlaceProbe } from "./in-place/deliver.js";
 import { inPlaceSessionForEndpoint } from "./in-place/invoke.js";
 import {
+  cloudProviderAcceptsHarness,
   harnessFailsClosedOnUnboundHeldSession,
   harnessUsesTmuxSessionObservation,
   isAntigravityHarness,
+  isCloudAgentEndpoint,
+  isCloudAgentProvider,
   transportAllowsOfflineCandidateReuse,
   transportDefaultSessionPlacement,
   transportSupportsDirectSessionPreparation,
@@ -167,11 +170,18 @@ export class BrokerLocalEndpointResolver {
     targetSessionId?: string,
     options: { includeWakeable?: boolean } = {},
   ): AgentEndpoint | undefined {
+    const matchesRequestedHarness = (endpoint: AgentEndpoint): boolean => {
+      if (!harness) return true;
+      if (endpoint.harness === harness) return true;
+      return isCloudAgentEndpoint(endpoint)
+        && isCloudAgentProvider(endpoint.harness)
+        && cloudProviderAcceptsHarness(endpoint.harness, harness);
+    };
     const candidates = this.options.runtime.endpointsForAgent(agentId, {
       nodeId: this.options.nodeId,
-      harness,
       includeOffline: true,
     }).filter((endpoint) => {
+      if (!matchesRequestedHarness(endpoint)) return false;
       if (endpoint.state === "offline"
         && (!transportAllowsOfflineCandidateReuse(endpoint.transport) || hasRetiredEndpointRegistration(endpoint))) return false;
       if (endpoint.metadata?.staleLocalRegistration === true) {
@@ -183,7 +193,7 @@ export class BrokerLocalEndpointResolver {
       ? candidates
       : [...candidates].sort(compareLocalEndpointPreference);
     return orderedCandidates.find((endpoint) => (
-      isA2AHttpEndpoint(endpoint)
+      isA2AHttpEndpoint(endpoint) || isCloudAgentEndpoint(endpoint)
         ? true
         : endpoint.transport === "pairing_bridge"
         ? endpoint.state !== "offline"
@@ -209,6 +219,9 @@ export class BrokerLocalEndpointResolver {
       // Repair historical turn-failure latches without replacing the session.
       existing = { ...existing, state: "idle", metadata: clearEndpointFailureMetadata(existing.metadata) };
       await this.options.persistEndpoint(existing);
+    }
+    if (existing && isCloudAgentEndpoint(existing)) {
+      return existing;
     }
     const remoteA2AIsolationRequired =
       sessionPreference === "new"
@@ -685,7 +698,7 @@ ForInvocation` settles that debt for the transports that can be asked directly
     endpoint: AgentEndpoint,
     options: { includeWakeable?: boolean } = {},
   ): boolean {
-    if (isA2AHttpEndpoint(endpoint)) {
+    if (isA2AHttpEndpoint(endpoint) || isCloudAgentEndpoint(endpoint)) {
       return true;
     }
     if (endpoint.transport === "pairing_bridge") {

@@ -453,8 +453,11 @@ export function registerAskAndWaitTools(ctx: McpServerContext): void {
         ?? (parsedRuntime?.ok ? parsedRuntime.value.reasoningEffort : undefined)
         ?? (crewResolution?.ok ? crewResolution.selectedSpec.reasoningEffort : undefined);
       // A path on another machine is that machine's to resolve.
+      const isCloudTargetHost = effectiveOnHost?.toLowerCase() === "cloud";
       const targetProjectPath = projectPath?.trim() && effectiveOnHost
         ? projectPath.trim()
+        : isCloudTargetHost
+        ? "cloud"
         : projectPath?.trim()
         ? resolve(resolvedCurrentDirectory, projectPath.trim())
         : !operator && !ref && !predecessor && !channel && !targetTo && (effectiveProfile && effectiveOnHost || (!effectiveProfile && (effectiveRuntime || resolvedHarness || resolvedModel || resolvedReasoningEffort || shouldResolveRole)))

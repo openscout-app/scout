@@ -296,7 +296,9 @@ describe("Codex Cloud connector", () => {
       execCommand,
     });
     await Bun.sleep(5);
+    const retryStartedIds: string[] = [];
     const inFlightRetry = startCodexCloudTask({
+      onSessionStarted: (threadId) => { retryStartedIds.push(threadId); },
       prompt: "Investigate flaky stream test",
       requestId: "cloud_start_1",
       home,
@@ -316,6 +318,7 @@ describe("Codex Cloud connector", () => {
     const [firstRes, retryRes] = await Promise.all([first, inFlightRetry]);
     expect(firstRes).toMatchObject({ ok: true, taskId: "thread_cloud_1", reply: "STARTED-1" });
     expect(retryRes).toEqual(firstRes);
+    expect(retryStartedIds).toEqual(["thread_cloud_1"]);
     expect(launchInvocations).toBe(1);
 
     // 2) Post-completion retry returns existing cloud session without spawning a second CLI run
