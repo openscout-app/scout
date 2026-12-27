@@ -286,6 +286,43 @@ export class SpineBrokerStore {
     this.options.aux?.enableAuxMode();
     this.options.aux?.bindWorkAuthority(options.kernel.reader);
     this.mirror = options.kernel.createShadowMirror();
+    this.reconcileOpenAuxFlightsFromSpine();
+  }
+
+  /**
+   * Settle any legacy open aux `flights` rows once on boot now that
+   * `flight.record` writes exclusively to Spine. Without this, an aux flight
+   * still open at upgrade time would stay open forever, blocking legacy
+   * pruning and agent cleanup guards.
+   */
+  private reconcileOpenAuxFlightsFromSpine(): void {
+    const aux = this.options.aux;
+    if (!aux) return;
+    try {
+      const openRows = aux.readerDb.query<{ id: string }>(
+        "SELECT id FROM flights WHERE state NOT IN ('completed', 'failed', 'cancelled')",
+      ).all();
+      if (openRows.length === 0) return;
+      const now = Date.now();
+      const updateStmt = aux.writerDb.query(
+        "UPDATE flights SET state = ?1, completed_at = COALESCE(completed_at, ?2) WHERE id = ?3",
+      );
+      aux.runReplayTransaction(() => {
+        for (const { id } of openRows) {
+          const spineFlight = this.getFlight(id);
+          if (
+            spineFlight
+            && (spineFlight.state === "completed" || spineFlight.state === "failed" || spineFlight.state === "cancelled")
+          ) {
+            updateStmt.run(spineFlight.state, spineFlight.completedAt ?? now, id);
+          } else {
+            updateStmt.run("cancelled", now, id);
+          }
+        }
+      });
+    } catch (error) {
+      console.warn("[openscout-runtime] open aux flight reconciliation failed:", error);
+    }
   }
 
   get kernel(): SpineKernel {
@@ -743,13 +780,6 @@ export class SpineBrokerStore {
           try {
             aux.recordFlightBudgetUsage(entry.flight, parents?.get(entry.flight.invocationId));
           } catch { console.warn("[openscout-runtime] flight budget usage projection failed"); }
-          try {
-            aux.recordFlight(entry.flight, {
-              preserveCurrent: entry.preserveCurrent,
-              invocation: parents?.get(entry.flight.invocationId),
-              skipBudgetUsage: true,
-            });
-          } catch { console.warn("[openscout-runtime] flight projection failed"); }
         }
       }
     }
