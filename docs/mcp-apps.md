@@ -15,7 +15,7 @@ All eight pages live in [`packages/cli/src/mcp/apps/`](../packages/cli/src/mcp/a
 
 | Resource URI | Attached tools | What the card shows |
 | --- | --- | --- |
-| `ui://scout/flight-tail.html` | `ask`, `work_start`, `flight_get`, `wait` | The Work card: one line per task with its title, how it stands and for how long. The newest card of a chat lists the chat's active and recent tasks. See [The Work card](#the-work-card). |
+| `ui://scout/flight-tail.html` | `ask`, `work_start`, `board_plan`, `flight_get`, `wait` | The Work card: one line per task with its title, how it stands and for how long. The newest card of a chat lists the chat's active and recent tasks. See [The Work card](#the-work-card). For `board_plan` and a `work_start` dry run it draws the plan instead. See [The plan card](#the-plan-card). |
 | `ui://scout/radar.html` | `session_radar`, `session_peek`, `host_list` | Sessions that need the operator, then sessions working, at most five rows. Pick a row and Peek for a short brief (goal, blockers, last steps). Refresh rereads that session, including on a remote host. For `host_list`, which machines answer. |
 | `ui://scout/rooms.html` | `message_inbox`, `message_channel`, `broker_feed`, `room_read`, `room_convene`, `chat_status`, `chat_catch_up` | The five latest messages, or the rooms an agent listens to with unread counts. Channel reads show the resolved name and conversation ID. Refresh repeats the requested channel read; failures are distinct from empty history. Replies go through the chat. |
 | `ui://scout/viewport.html` | `scua_status`, `scua_drive_status`, `scua_screenshot`, `scua_layer_snapshot`, `scua_wm_windows` | One capture with its caption, one status line, the drive leases, or the windows. No actions. |
@@ -61,6 +61,20 @@ An older card folds away when a newer card is on screen and lists its task. A ca
 The server orders cards by `_meta["openscout/card-at"]`, the time at which the tool result was made, so the order survives a reload of the chat. The list of open cards is in the memory of the MCP server. After a restart the cards report again and settle the same way. Guest connections get only their own task.
 
 `scout_flight_tail` takes an optional `card` (`at`, `idle`, `pinned`). With it, the result carries `ledger`: the rows, or that a newer card has them. A finished or folded card sends `idle`, which reads nothing from the runtime.
+
+### The plan card
+
+A `work_start` with `dryRun: true` sends nothing, and `board_plan` creates tasks that nobody works on yet. For these results the same page draws a table of the plan: one row per stage with its target, its host and what it owns. The heading is `Preview` for a dry run and `Planned` for a plan that is saved. It never says that work was sent.
+
+- **Order.** A rail beside the rows draws the order: a line from stage to stage, a bus where one stage waits for several, and a dashed line where a stage can send work back. One rail can draw a chain, one join, or loops back to one stage. For any other plan the rows are numbered and a `Starts` column gives the order in words, such as `After 2 and 3`.
+- **Target.** The model when the plan or the runtime's catalog names one, else the launch profile, the runtime or the agent.
+- **Host.** Tasks on a board have lanes, which are free text. When every lane names a host that the runtime knows, the column is `Host`, and hosts other than this one stand out. Otherwise it is `Lane`.
+- **Details.** Select a row to see its whole scope, what it starts after, the runtime, model and host, and its work ID.
+- **Long plans.** The card lists eight stages, then "Show all N stages".
+- **Live state.** The card follows a `board_plan` in place. Each stage goes from planned to `Working`, `In review`, `Done` or `Failed`, and the rows keep their order and words. A dry run has nothing to follow.
+- **Start.** On hosts that let a card speak in the chat, Start asks the agent there to start the plan. The card itself starts nothing.
+
+The card refreshes through `scout_flight_tail` with `workId` set to the plan's `rootWorkId`. The result carries `plan`, which is the runtime's `GET /v1/work/plan?workId=<rootWorkId>`: the readiness, unmet needs and latest checkpoint summary of every task, in plan order. Guest connections cannot read it, so their card keeps what the tool result said.
 
 ## Zero-token app-only tools
 

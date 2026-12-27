@@ -147,6 +147,12 @@ export interface WorkPlanResolvedWorker {
   profile?: string | null;
   harness?: string | null;
   model?: string | null;
+  /**
+   * The model the runtime resolves this worker to now: a profile's model, with
+   * aliases expanded. Null when the runtime cannot say. Set on responses only;
+   * dispatch reads `model`.
+   */
+  resolvedModel?: string | null;
   reasoningEffort?: string | null;
   host?: string | null;
   agentTarget?: string | null;

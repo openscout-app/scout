@@ -19,7 +19,7 @@ import type {
   WorkRunUsage,
   WorkStartResponse,
 } from "@openscout/protocol";
-import { validateCollaborationRecord } from "@openscout/protocol";
+import { SCOUT_RUNTIME_CATALOG, validateCollaborationRecord } from "@openscout/protocol";
 
 import { createBrokerHttpRouter } from "./broker-http-router.js";
 import {
@@ -190,6 +190,7 @@ describe("BrokerWorkOrchestrator & /v1/work/* routes", () => {
 
   test("all new /v1/work/* orchestration routes stay local-only on mesh route matrix", () => {
     expect(meshRouteTierFor("POST", "/v1/work/start")).toBe("local");
+    expect(meshRouteTierFor("GET", "/v1/work/plan")).toBe("local");
     expect(meshRouteTierFor("GET", "/v1/work/runs")).toBe("local");
     expect(meshRouteTierFor("GET", "/v1/work/runs/run-1")).toBe("local");
     expect(meshRouteTierFor("POST", "/v1/work/work-1/cancel")).toBe("local");
@@ -232,6 +233,34 @@ describe("BrokerWorkOrchestrator & /v1/work/* routes", () => {
     expect(deliveries.length).toBe(0);
     expect(upsertedWork.length).toBe(0);
     expect(runs.listRuns().length).toBe(0);
+  });
+
+  test("responses name the model a profile or alias resolves to, and dispatch still sends the profile", async () => {
+    const runs = new WorkRunStore(createTestDb());
+    const deliveries: ScoutDeliverRequest[] = [];
+    const orchestrator = new BrokerWorkOrchestrator({
+      nodeId: "node-local", operatorActorId: "operator", runs, defaultProjectPath: () => "/tmp/project",
+      // Newer than the bundled catalog, as a refreshed one is.
+      runtimeCatalog: () => ({ ...SCOUT_RUNTIME_CATALOG, harnesses: SCOUT_RUNTIME_CATALOG.harnesses.map(harness => ({
+        ...harness, models: harness.models.map(model => model.family === "Opus" && model.default ? { ...model, id: "claude-opus-next" } : model),
+      })) }),
+      acceptDelivery: async req => {
+        deliveries.push(req);
+        return { kind: "delivery", accepted: true, flight: { id: `flt-${deliveries.length}`, invocationId: "inv", state: "queued" } } as ScoutDeliverResponse;
+      },
+    });
+    const spec = { brief: "Review", mode: "panel" as const, workers: ["opus", "claude/opus/high", "deepseek", "kimi", "@reviewer"], synthesize: "neon" };
+    const dry = await orchestrator.start({ ...spec, dryRun: true });
+    const named = (result: WorkStartResponse) => [...result.workers, result.synthesizer!].map(worker => [worker.harness, worker.resolvedModel]);
+    expect(named(dry)).toEqual([
+      ["claude", "claude-opus-next"], ["claude", "claude-opus-next"], ["opencode", "opencode-go/deepseek-v4.1-flash"], ["kimi", null], [null, null], ["antigravity", "gemini-4-neon"],
+    ]);
+    const started = await orchestrator.start(spec);
+    expect(named(started)).toEqual(named(dry));
+    expect(deliveries.map(({ target, execution }) => [target?.kind, execution?.model])).toEqual([
+      ["runtime_profile", undefined], ["project_path", "opus"], ["runtime_profile", undefined], ["runtime_profile", undefined], ["agent_label", undefined],
+    ]);
+    expect(JSON.stringify(runs.getRun(started.runId)?.params)).not.toContain("resolvedModel");
   });
 
   test("panel + synthesize dispatches workers in parallel, fans in exactly once under concurrent completions, and settles root work", async () => {

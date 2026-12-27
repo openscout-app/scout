@@ -1,3 +1,4 @@
+import { planOf } from "./apps/plan.ts";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, rmSync, statSync, symlinkSync, truncateSync, utimesSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
@@ -883,6 +884,9 @@ describe("Scout MCP Apps (previews, task lifecycle, persistent panel)", () => {
       expect(started.workId).toBe("work-run-mcp1");
       expect(started.flightId).toBe("flt-mcp-1");
       expect(started.followUrl).toBe("http://127.0.0.1:43120/work/work-run-mcp1");
+      const preview = await client.callTool({ name: "work_start", arguments: { brief: "Review auth middleware", workers: ["codex", "opus"], dryRun: true } });
+      expect(planOf(preview.structuredContent)).toMatchObject({ source: "dry-run", stages: [{ target: "Codex" }, { target: "Opus" }] });
+      expect(planOf(started)).toBeNull();
       expect(started.topology.isSwarm).toBe(true);
     } finally {
       await client.close();
@@ -1047,20 +1051,21 @@ describe("Scout MCP Apps (previews, task lifecycle, persistent panel)", () => {
     // Claude's directory review allows 2,048 KB per page and 2 MB for all
     // pages, and rejects scrambled code. Plugin review holds files over
     // 256 KiB and minified code. Single-view cards stay under 48 KiB;
-    // multi-view coin pages — the five-view Control Plane (`artifacts.html`)
-    // and the three-view Radar/Session/Hosts page (`radar.html`) — stay under
-    // 72 KiB, and all nine pages combined stay under 360 KiB.
+    // multi-view coin pages — the five-view Control Plane (`artifacts.html`),
+    // the Work and Swarm Plan page (`flight-tail.html`), and the three-view
+    // Radar/Session/Hosts page (`radar.html`) — stay under 76 KiB, and all
+    // nine pages combined stay under 384 KiB.
     let total = 0;
     for (const fileName of SCOUT_MCP_APP_HTML_FILES) {
       const html = await readScoutMcpAppHtml(fileName);
       const bytes = Buffer.byteLength(html, "utf8");
       total += bytes;
-      const limit = ["artifacts.html", "radar.html"].includes(fileName) ? 72 * 1024 : 48 * 1024;
+      const limit = ["artifacts.html", "flight-tail.html", "radar.html"].includes(fileName) ? 76 * 1024 : 48 * 1024;
       expect({ fileName, overBudget: bytes > limit }).toEqual({ fileName, overBudget: false });
       const longestLine = Math.max(...html.split("\n").map((line) => line.length));
       expect({ fileName, longLine: longestLine > 2_500 }).toEqual({ fileName, longLine: false });
     }
-    expect(total).toBeLessThan(360 * 1024);
+    expect(total).toBeLessThan(384 * 1024);
   });
 
   test("scout_flight_tail forwards remote targetNodeId to readTailEvents when hostIsLocal is false", async () => {
@@ -1150,6 +1155,41 @@ test("the Work card gets one chat's titled tasks, and a guest or a failed read o
     }
   }
   expect(titleReads).toContainEqual(["work-flt-a", "c1"]);
+});
+
+test("the plan card reads its own plan through the app-only tail, on every profile that can plan, and a guest cannot", async () => {
+  const paths: string[] = [];
+  const status = { rootWorkId: "swarm-1", title: "Ship", tasks: [
+    { key: "a", workId: "work-a", readiness: "completed", unmetNeeds: [], summary: "Spec written", updatedAt: 1 },
+    { key: "b", workId: "work-b", readiness: "claimed", unmetNeeds: [], summary: null, updatedAt: 2 },
+  ] };
+  const broker = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(request) {
+    const url = new URL(request.url);
+    if (url.pathname !== "/v1/work/plan") return new Response(null, { status: 404 });
+    paths.push(`${request.method} ${url.pathname}${url.search}`);
+    return Response.json(status);
+  } });
+  try {
+    for (const { profile, guest } of [{ profile: "lean,tasks", guest: false }, { profile: "default,tasks", guest: true }]) {
+      const server = createScoutMcpServer({ defaultCurrentDirectory: tmpdir(), env: { OPENSCOUT_MCP_PROFILE: profile }, remotePrincipal: guest,
+        dependencies: { resolveBrokerUrl: () => broker.url.origin } });
+      const client = new Client({ name: "test", version: "1" });
+      const [a, b] = InMemoryTransport.createLinkedPair();
+      await Promise.all([server.connect(a), client.connect(b)]);
+      try {
+        const read = (args: object) => client.callTool({ name: "scout_flight_tail", arguments: args as Record<string, unknown> });
+        const result = await read({ workId: "swarm-1" });
+        expect(Boolean(result.isError)).toBe(guest);
+        if (!guest) expect(result.structuredContent).toEqual({ plan: status });
+        expect((await read({})).isError).toBe(true);
+      } finally {
+        await Promise.all([client.close(), server.close()]);
+      }
+    }
+    expect(paths).toEqual(["GET /v1/work/plan?workId=swarm-1"]);
+  } finally {
+    broker.stop(true);
+  }
 });
 
 test("Work launch and app-only refresh share filtered pages, drop expired next once and never forward resume", async () => {
