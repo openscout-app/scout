@@ -5,6 +5,8 @@ import type {
   FlightRecord,
   MessageReactionRecord,
   MessageRecord,
+  ThreadCollaborationEventSummary,
+  ThreadCollaborationSummary,
   ThreadEventEnvelope,
   ThreadEventKind,
   ThreadEventNotification,
@@ -305,6 +307,106 @@ export function recordSpineFlightThreadEvent(
       payload,
       storagePayload: isSummary ? undefined : { $ref: "flight", flight: threadFlightSummary(flight) },
       notification: buildFlightThreadNotification(flight),
+    },
+    seedSeqFloor,
+    hydrators,
+  );
+}
+
+function buildCollaborationThreadSummary(record: CollaborationRecord): ThreadCollaborationSummary {
+  return {
+    id: record.id,
+    kind: record.kind,
+    state: record.state,
+    acceptanceState: record.acceptanceState,
+    title: record.title,
+    summary: record.summary,
+    ownerId: record.ownerId,
+    nextMoveOwnerId: record.nextMoveOwnerId,
+    updatedAt: record.updatedAt,
+  };
+}
+
+function buildCollaborationEventThreadSummary(event: CollaborationEvent): ThreadCollaborationEventSummary {
+  return {
+    id: event.id,
+    recordId: event.recordId,
+    recordKind: event.recordKind,
+    kind: event.kind,
+    actorId: event.actorId,
+    at: event.at,
+    summary: event.summary,
+  };
+}
+
+function buildCollaborationThreadNotification(record: CollaborationRecord): ThreadEventNotification | undefined {
+  if (!record.nextMoveOwnerId || record.nextMoveOwnerId === record.createdById) {
+    return undefined;
+  }
+  return {
+    tier: "badge",
+    targetActorIds: [record.nextMoveOwnerId],
+    reason: "next_move",
+    summary: summarizeText(record.summary ?? record.title, 80),
+  };
+}
+
+export function recordSpineCollaborationRecordThreadEvent(
+  db: ControlPlaneSqliteDatabase,
+  record: CollaborationRecord,
+  conversation: ConversationDefinition,
+  seedSeqFloor: number,
+  hydrators: SpineThreadEventHydrators,
+): ThreadEventEnvelope {
+  const isSummary = threadModeForConversation(conversation) === "summary";
+  const summary = buildCollaborationThreadSummary(record);
+  const payload: ThreadEventEnvelope["payload"] = isSummary
+    ? { record: summary }
+    : { record };
+  return appendSpineThreadEvent(
+    db,
+    {
+      id: `thread-event:collaboration:${record.id}:${record.updatedAt}`,
+      conversation,
+      kind: "collaboration.upserted",
+      actorId: record.createdById,
+      ts: record.updatedAt,
+      payload,
+      storagePayload: isSummary
+        ? undefined
+        : { $ref: "collaboration_record", record: summary },
+      notification: buildCollaborationThreadNotification(record),
+    },
+    seedSeqFloor,
+    hydrators,
+  );
+}
+
+export function recordSpineCollaborationEventThreadEvent(
+  db: ControlPlaneSqliteDatabase,
+  event: CollaborationEvent,
+  conversation: ConversationDefinition,
+  seedSeqFloor: number,
+  hydrators: SpineThreadEventHydrators,
+): ThreadEventEnvelope {
+  const isSummary = threadModeForConversation(conversation) === "summary";
+  const summary = buildCollaborationEventThreadSummary(event);
+  const payload: ThreadEventEnvelope["payload"] = isSummary
+    ? { event: summary }
+    : { event };
+  return appendSpineThreadEvent(
+    db,
+    {
+      id: `thread-event:collaboration-event:${event.id}:${event.at}`,
+      conversation,
+      kind: "collaboration.event.appended",
+      actorId: event.actorId,
+      ts: event.at,
+      payload,
+      storagePayload: isSummary
+        ? undefined
+        : { $ref: "collaboration_event", event: summary },
+      notification: undefined,
     },
     seedSeqFloor,
     hydrators,

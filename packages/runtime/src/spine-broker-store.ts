@@ -8,11 +8,12 @@ import {
   latestSpineThreadSeq,
   listSpineMessageReactions,
   listSpineThreadSnapshotFlights,
-  mirrorAuxThreadEventToSpine,
   oldestSpineThreadSeq,
   pruneSpineThreadEvents,
   readSpineThreadEventRows,
   readSpineThreadSnapshotMessageRows,
+  recordSpineCollaborationEventThreadEvent,
+  recordSpineCollaborationRecordThreadEvent,
   recordSpineFlightThreadEvent,
   recordSpineMessageThreadEvent,
   removeSpineMessageReaction,
@@ -618,30 +619,15 @@ export class SpineBrokerStore {
     const hydrators = this.threadEventHydrators();
     if (auxEntries.length > 0 && this.options.aux) {
       const aux = this.options.aux;
-      const auxCollabThreadEvents: ThreadEventEnvelope[] = [];
       aux.runReplayTransaction(() => {
         for (const entry of auxEntries) {
-          if (entry.kind === "collaboration.record") {
-            auxCollabThreadEvents.push(...aux.recordCollaborationRecord(entry.record));
-          } else if (entry.kind === "collaboration.event.record") {
-            auxCollabThreadEvents.push(...aux.recordCollaborationEvent(entry.event));
-          } else {
-            applyAuxEntryToSqlite(aux, entry);
-          }
+          applyAuxEntryToSqlite(aux, entry);
         }
       });
-      for (const event of auxCollabThreadEvents) {
-        try {
-          const seedFloor = Math.max(0, (aux.latestThreadSeq(event.conversationId) ?? 0) - 1);
-          threadEvents.push(mirrorAuxThreadEventToSpine(this.options.kernel.writer.db, event, seedFloor, hydrators));
-        } catch (error) {
-          console.warn("[openscout-runtime] spine collaboration thread_event mirror failed:", error);
-          threadEvents.push(event);
-        }
-      }
     }
 
-    // Authoritative Spine thread events for messages and flights (no dependency on aux tables).
+    // Authoritative Spine thread events for messages, flights, and collaboration
+    // records/events (zero dependency on aux conversations or aux thread_events).
     const spineWriterDb = this.options.kernel.writer.db;
     const preWriteAuxSeqFloors = new Map<string, number>();
     const auxSeqFloorFor = (conversationId: string): number => {
@@ -653,7 +639,7 @@ export class SpineBrokerStore {
       }
       return floor;
     };
-    for (const entry of spineEntries) {
+    for (const entry of entries) {
       if (entry.kind === "message.record") {
         const message = withoutAcceptanceEnvelope(entry.message);
         const conversation = this.getConversation(message.conversationId);
@@ -692,6 +678,41 @@ export class SpineBrokerStore {
             console.warn("[openscout-runtime] spine flight thread_event write failed:", error);
           }
         }
+      } else if (entry.kind === "collaboration.record") {
+        const conversation = entry.record.conversationId
+          ? this.getConversation(entry.record.conversationId)
+          : undefined;
+        if (conversation) {
+          try {
+            threadEvents.push(recordSpineCollaborationRecordThreadEvent(
+              spineWriterDb,
+              entry.record,
+              conversation,
+              auxSeqFloorFor(conversation.id),
+              hydrators,
+            ));
+          } catch (error) {
+            console.warn("[openscout-runtime] spine collaboration thread_event write failed:", error);
+          }
+        }
+      } else if (entry.kind === "collaboration.event.record") {
+        const record = this.getCollaborationRecord(entry.event.recordId);
+        const conversation = record?.conversationId
+          ? this.getConversation(record.conversationId)
+          : undefined;
+        if (conversation) {
+          try {
+            threadEvents.push(recordSpineCollaborationEventThreadEvent(
+              spineWriterDb,
+              entry.event,
+              conversation,
+              auxSeqFloorFor(conversation.id),
+              hydrators,
+            ));
+          } catch (error) {
+            console.warn("[openscout-runtime] spine collaboration event thread_event write failed:", error);
+          }
+        }
       }
     }
 
@@ -709,17 +730,24 @@ export class SpineBrokerStore {
       }
       for (const entry of spineEntries) {
         if (entry.kind === "conversation.upsert") {
-          try { aux.upsertConversation(entry.conversation); } catch {}
+          try { aux.upsertConversation(entry.conversation); }
+          catch (error) { console.warn("[openscout-runtime] conversation aux projection failed:", error); }
         } else if (entry.kind === "message.record") {
           // Spine keeps the acceptance envelope; no aux reader uses it.
-          try { aux.recordMessage(withoutAcceptanceEnvelope(entry.message)); } catch {}
+          try { aux.recordMessage(withoutAcceptanceEnvelope(entry.message)); }
+          catch (error) { console.warn("[openscout-runtime] message aux projection failed:", error); }
         } else if (entry.kind === "agent.endpoint.upsert") {
           try { aux.recordEndpointBudgetObservations(entry.endpoint); }
           catch { console.warn("[openscout-runtime] endpoint budget projection failed"); }
         } else if (entry.kind === "flight.record") {
           try {
+            aux.recordFlightBudgetUsage(entry.flight, parents?.get(entry.flight.invocationId));
+          } catch { console.warn("[openscout-runtime] flight budget usage projection failed"); }
+          try {
             aux.recordFlight(entry.flight, {
-              preserveCurrent: entry.preserveCurrent, invocation: parents?.get(entry.flight.invocationId),
+              preserveCurrent: entry.preserveCurrent,
+              invocation: parents?.get(entry.flight.invocationId),
+              skipBudgetUsage: true,
             });
           } catch { console.warn("[openscout-runtime] flight projection failed"); }
         }
@@ -1453,9 +1481,19 @@ export class SpineBrokerStore {
   listCollaborationRecords(
     options?: Parameters<SQLiteControlPlaneStore["listCollaborationRecords"]>[0],
   ): CollaborationRecord[] {
-    return this.kernel.reader.readInternal(db => workMigrationPhase(db) === "spine_authoritative"
-      ? SQLiteControlPlaneStore.readCollaborationRecordsPage(this.aux?.readerDb, options, db)
-      : this.aux?.listCollaborationRecords(options) ?? []);
+    return this.kernel.reader.readInternal((db) => {
+      const resolvedOptions = options?.conversationId && options.includeThreads && !options.threadConversationIds
+        ? {
+          ...options,
+          threadConversationIds: db.query<{ id: string }>(
+            "SELECT id FROM conversation WHERE kind = 'thread' AND json_extract(data_json, '$.parentConversationId') = ?1",
+          ).all(options.conversationId).map((row) => row.id),
+        }
+        : options;
+      return workMigrationPhase(db) === "spine_authoritative"
+        ? SQLiteControlPlaneStore.readCollaborationRecordsPage(this.aux?.readerDb, resolvedOptions, db)
+        : this.aux?.listCollaborationRecords(resolvedOptions) ?? [];
+    });
   }
 
   listCollaborationEvents(
