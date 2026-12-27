@@ -11,6 +11,7 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { cardCss } from "./card-css.ts";
+import { controlPlaneCss } from "./control-plane-css.ts";
 import { ledgerCss } from "./ledger-css.ts";
 import { pruneCss } from "./prune-css.ts";
 
@@ -60,7 +61,7 @@ ${constraints}<title>${title}</title>
 
 const pages = [
   ["flight-tail.html", "Scout Work", "flight-tail-client.ts"],
-  ["artifacts.html", "Scout Overview", "artifacts-client.ts"],
+  ["artifacts.html", "Scout", "artifacts-client.ts"],
   ["show-preview.html", "Scout Preview", "show-preview-client.ts"],
   ["radar.html", "Scout Radar", "radar-client.ts"],
   ["rooms.html", "Scout Messages", "rooms-client.ts"],
@@ -76,8 +77,12 @@ mkdirSync(htmlDir, { recursive: true });
 const manifest: Record<string, string> = {};
 const sizes: string[] = [];
 for (const [fileName, title, entry] of pages) {
-  const html = wrapCard(title, await bundleScript(entry), fileName === "work.html",
-    fileName === "flight-tail.html" ? cardCss() + ledgerCss() : undefined);
+  const customCss = fileName === "flight-tail.html"
+    ? cardCss() + ledgerCss()
+    : fileName === "artifacts.html"
+      ? cardCss() + controlPlaneCss()
+      : undefined;
+  const html = wrapCard(title, await bundleScript(entry), fileName === "work.html", customCss);
   writeFileSync(resolve(htmlDir, fileName), html, "utf8");
   manifest[fileName] = createHash("sha256").update(html, "utf8").digest("hex");
   sizes.push(`${fileName}=${Buffer.byteLength(html)}B`);
