@@ -103,6 +103,34 @@ export * from "./session-display-projection.js";
 export * from "./issue-runner.js";
 export * from "./issue-runner-service.js";
 export * from "./session-attention.js";
+export {
+  AGENTS_DIRECTORY_PAGE_SIZE,
+  AGENTS_HOME_FEED_RECENT_REPLY_LIMIT,
+  AGENTS_HOME_FEED_RECENT_WINDOW_MS,
+  SESSION_ACTIVE_HORIZON_MS,
+  TAIL_ALL_DISCOVERY_LIMIT,
+  TAIL_ALL_DISCOVERY_WINDOW_MS,
+  TAIL_DEEP_DISCOVERY_LIMIT,
+  TAIL_DEEP_DISCOVERY_WINDOW_MS,
+  TAIL_HOT_DISCOVERY_LIMIT,
+  TAIL_HOT_DISCOVERY_WINDOW_MS,
+  TAIL_METADATA_CACHE_LIMIT,
+  TAIL_SHALLOW_DISCOVERY_LIMIT,
+  TAIL_SHALLOW_DISCOVERY_WINDOW_MS,
+  TAIL_TOOL_CALL_STATE_LIMIT,
+  WHO_DEFAULT_PAGE_LIMIT,
+  classifyProjectedSessionLifecycle,
+  collectLiveProcessSessionIds,
+  isTailSessionLiveOrOpen,
+  lifecycleSortRank,
+  passesTailDiscoveryWindow,
+  readPositiveIntEnvVars,
+  resolveTailDiscoveryCutoffMs,
+  resolveTailDiscoveryLimit,
+  resolveTailDiscoveryWindowMs,
+  sortAndBoundDiscoveredTranscripts,
+  type ProjectedSessionLifecycle,
+} from "./tail/lifecycle-policy.js";
 export * from "./conversations/index.js";
 export * from "./knowledge/index.js";
 export * from "./tool-use-index/index.js";

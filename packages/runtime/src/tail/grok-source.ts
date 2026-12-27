@@ -21,6 +21,11 @@ import type {
   TranscriptSource,
   ParsedTailEvents,
 } from "./types.js";
+import {
+  resolveTailDiscoveryCutoffMs,
+  resolveTailDiscoveryLimit,
+  TAIL_METADATA_CACHE_LIMIT,
+} from "./lifecycle-policy.js";
 import { oneLine } from "./tool-format.js";
 import {
   visitAppendedLines,
@@ -32,14 +37,8 @@ import {
 
 const SOURCE_NAME = "grok";
 const MAX_SUMMARY_LEN = 200;
-const DEFAULT_HOT_DISCOVERY_WINDOW_MS = 10 * 60 * 1000;
-const DEFAULT_SHALLOW_DISCOVERY_WINDOW_MS = 24 * 60 * 60 * 1000;
-const DEFAULT_DEEP_DISCOVERY_WINDOW_MS = 24 * 60 * 60 * 1000;
-const DEFAULT_HOT_DISCOVERY_LIMIT = 64;
-const DEFAULT_SHALLOW_DISCOVERY_LIMIT = 160;
-const DEFAULT_DEEP_DISCOVERY_LIMIT = 160;
 const HEAD_READ_BYTES = 256 * 1024;
-const METADATA_CACHE_LIMIT = 512;
+const METADATA_CACHE_LIMIT = TAIL_METADATA_CACHE_LIMIT;
 const TOOL_CALL_MATCH_WINDOW_MS = 10_000;
 const TOOL_CALL_INDEX_CACHE_LIMIT = 64;
 
@@ -103,32 +102,12 @@ function rememberMetadata(file: TranscriptFileStat, metadata: TranscriptMetadata
   return metadata;
 }
 
-function readPositiveIntEnv(names: string[], fallback: number): number {
-  for (const name of names) {
-    const raw = Number.parseInt(process.env[name] ?? "", 10);
-    if (Number.isFinite(raw) && raw > 0) return raw;
-  }
-  return fallback;
-}
-
-function discoveryWindowMs(scope: TailDiscoveryScope): number {
-  const fallback = scope === "hot"
-    ? DEFAULT_HOT_DISCOVERY_WINDOW_MS
-    : scope === "deep"
-      ? DEFAULT_DEEP_DISCOVERY_WINDOW_MS
-      : DEFAULT_SHALLOW_DISCOVERY_WINDOW_MS;
-  const scopedName = `OPENSCOUT_TAIL_${scope.toUpperCase()}_DISCOVERY_WINDOW_MS`;
-  return readPositiveIntEnv([scopedName, "OPENSCOUT_TAIL_DISCOVERY_WINDOW_MS"], fallback);
+function discoveryCutoffMs(scope: TailDiscoveryScope): number {
+  return resolveTailDiscoveryCutoffMs(scope);
 }
 
 function discoveryLimit(scope: TailDiscoveryScope): number {
-  const fallback = scope === "hot"
-    ? DEFAULT_HOT_DISCOVERY_LIMIT
-    : scope === "deep"
-      ? DEFAULT_DEEP_DISCOVERY_LIMIT
-      : DEFAULT_SHALLOW_DISCOVERY_LIMIT;
-  const scopedName = `OPENSCOUT_TAIL_${scope.toUpperCase()}_DISCOVERY_LIMIT`;
-  return readPositiveIntEnv([scopedName, "OPENSCOUT_TAIL_DISCOVERY_LIMIT"], fallback);
+  return resolveTailDiscoveryLimit(scope);
 }
 
 function grokSessionRoots(): string[] {
@@ -252,7 +231,7 @@ function walkRecentGrokEventFiles(
   root: string,
   scope: TailDiscoveryScope,
 ): TranscriptFileStat[] {
-  const cutoff = Date.now() - discoveryWindowMs(scope);
+  const cutoff = discoveryCutoffMs(scope);
   return walkRecentFiles(root, cutoff, (name) => name === "events.jsonl");
 }
 

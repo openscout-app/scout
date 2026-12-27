@@ -657,3 +657,147 @@ test("redacts registered secrets spanning 64,000-char and 1,000-char truncation 
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("AC-1 pure disk projection covers pre-transcript DB-only tabs, >48h history in scope=all, workspace-less tabs, subagent nesting, multi-lock processes, and ghost filtering", async () => {
+  const root = mkdtempSync(join(tmpdir(), "scout-agy-ac1-"));
+  const previous = process.env.OPENSCOUT_TAIL_ANTIGRAVITY_ROOT;
+  process.env.OPENSCOUT_TAIL_ANTIGRAVITY_ROOT = root;
+
+  const preTranscriptId = "10000000-0000-4000-8000-000000000001";
+  const oldIdleId = "10000000-0000-4000-8000-000000000002";
+  const workspaceLessId = "10000000-0000-4000-8000-000000000003";
+  const parentBusyId = "10000000-0000-4000-8000-000000000004";
+  const childSubagentId = "10000000-0000-4000-8000-000000000005";
+  const waitingParentId = "10000000-0000-4000-8000-000000000006";
+  const deletedGhostId = "10000000-0000-4000-8000-000000000007";
+
+  const cwd = join(root, "repo");
+  mkdirSync(join(root, "conversations"), { recursive: true });
+
+  try {
+    const db = new Database(join(root, "conversation_summaries.db"));
+    try {
+      db.exec(`
+        PRAGMA journal_mode = WAL;
+        CREATE TABLE conversation_summaries (
+          conversation_id TEXT PRIMARY KEY,
+          title TEXT,
+          workspace_uris TEXT,
+          status TEXT,
+          updated_at TEXT,
+          parent_conversation_id TEXT,
+          not_fully_idle INTEGER,
+          has_waiting_steps INTEGER,
+          killed INTEGER
+        );
+      `);
+      const nowIso = new Date().toISOString();
+      const fiveDaysAgoIso = new Date(Date.now() - 5 * 24 * 60 * 60_000).toISOString();
+      const wsJson = JSON.stringify([pathToFileURL(cwd).href]);
+
+      // 1. Brand-new <5s pre-transcript conversation (only conversations/<id>.db exists)
+      db.query("INSERT INTO conversation_summaries VALUES (?,?,?,?,?,?,?,?,?)").run(
+        preTranscriptId, "Brand New Tab", wsJson, "CASCADE_RUN_STATUS_RUNNING", nowIso, "", 0, 0, 0,
+      );
+      writeFileSync(join(root, "conversations", `${preTranscriptId}.db`), "sqlite-bytes");
+
+      // 2. >48h (5-day-old) idle conversation
+      db.query("INSERT INTO conversation_summaries VALUES (?,?,?,?,?,?,?,?,?)").run(
+        oldIdleId, "Last Week Research", wsJson, "CASCADE_RUN_STATUS_IDLE", fiveDaysAgoIso, "", 0, 0, 0,
+      );
+      const oldLogs = join(root, "brain", oldIdleId, ".system_generated", "logs");
+      mkdirSync(oldLogs, { recursive: true });
+      const oldJsonl = join(oldLogs, "transcript.jsonl");
+      writeFileSync(
+        oldJsonl,
+        `${JSON.stringify({ step_index: 0, created_at: fiveDaysAgoIso, type: "USER_INPUT", source: "USER_EXPLICIT", content: "Old ask" })}\n`,
+      );
+      const fiveDaysAgoDate = new Date(Date.now() - 5 * 24 * 60 * 60_000);
+      utimesSync(oldJsonl, fiveDaysAgoDate, fiveDaysAgoDate);
+
+      // 3. Workspace-less open conversation
+      db.query("INSERT INTO conversation_summaries VALUES (?,?,?,?,?,?,?,?,?)").run(
+        workspaceLessId, "Scratchpad No Workspace", "[]", "CASCADE_RUN_STATUS_IDLE", fiveDaysAgoIso, "", 0, 0, 0,
+      );
+      writeFileSync(join(root, "conversations", `${workspaceLessId}.db`), "sqlite-bytes");
+      utimesSync(join(root, "conversations", `${workspaceLessId}.db`), fiveDaysAgoDate, fiveDaysAgoDate);
+
+      // 4 & 5. Parent marked IDLE in status but `not_fully_idle = 1` with an active child subagent
+      db.query("INSERT INTO conversation_summaries VALUES (?,?,?,?,?,?,?,?,?)").run(
+        parentBusyId, "Parent With Subagent", wsJson, "CASCADE_RUN_STATUS_IDLE", nowIso, "", 1, 0, 0,
+      );
+      writeFileSync(join(root, "conversations", `${parentBusyId}.db`), "sqlite-bytes");
+
+      db.query("INSERT INTO conversation_summaries VALUES (?,?,?,?,?,?,?,?,?)").run(
+        childSubagentId, "Child Explorer", wsJson, "CASCADE_RUN_STATUS_RUNNING", nowIso, parentBusyId, 0, 0, 0,
+      );
+      writeFileSync(join(root, "conversations", `${childSubagentId}.db`), "sqlite-bytes");
+
+      // 6. Waiting parent (`has_waiting_steps = 1`)
+      db.query("INSERT INTO conversation_summaries VALUES (?,?,?,?,?,?,?,?,?)").run(
+        waitingParentId, "Waiting Approval", wsJson, "CASCADE_RUN_STATUS_IDLE", fiveDaysAgoIso, "", 0, 1, 0,
+      );
+      writeFileSync(join(root, "conversations", `${waitingParentId}.db`), "sqlite-bytes");
+      utimesSync(join(root, "conversations", `${waitingParentId}.db`), fiveDaysAgoDate, fiveDaysAgoDate);
+
+      // 7. Deleted-on-disk idle summary ghost (no conversations/<id>.db, no brain/<id>) -> must be excluded
+      db.query("INSERT INTO conversation_summaries VALUES (?,?,?,?,?,?,?,?,?)").run(
+        deletedGhostId, "Deleted Ghost", wsJson, "CASCADE_RUN_STATUS_IDLE", nowIso, "", 0, 0, 0,
+      );
+    } finally {
+      db.close();
+    }
+
+    // Multi-lock language_server holding both preTranscriptId and 5-day-old workspaceLessId
+    const processes: DiscoveredProcess[] = [
+      {
+        pid: 4242,
+        ppid: 1,
+        command: "/Applications/Antigravity.app/Contents/MacOS/language_server",
+        etime: "20:00",
+        cwd: "/",
+        parentChain: [],
+        source: "antigravity",
+        harness: "unattributed",
+        nativeSessionId: preTranscriptId,
+        nativeSessionIds: [preTranscriptId, workspaceLessId],
+      },
+    ];
+
+    // Hot discovery includes live/open/waiting sessions even if 5 days old, while omitting closed 5-day-old idle tab
+    const hot = await AntigravitySource.discoverTranscripts(processes, "hot");
+    const hotIds = new Set(hot.map((row) => row.sessionId));
+    expect(hotIds.has(preTranscriptId)).toBe(true);
+    expect(hotIds.has(workspaceLessId)).toBe(true); // exempt because isOpen === true via multi-lock!
+    expect(hotIds.has(waitingParentId)).toBe(true); // exempt because status === 'waiting'!
+    expect(hotIds.has(parentBusyId)).toBe(true);
+    expect(hotIds.has(childSubagentId)).toBe(true);
+    expect(hotIds.has(oldIdleId)).toBe(false);
+    expect(hotIds.has(deletedGhostId)).toBe(false);
+
+    // Full inventory (`scope = "all"`) includes the 5-day-old closed idle tab with zero 24h/48h cliff
+    const all = await AntigravitySource.discoverTranscripts(processes, "all");
+    const byId = new Map(all.map((row) => [row.sessionId, row]));
+    expect(byId.has(oldIdleId)).toBe(true);
+    expect(byId.has(deletedGhostId)).toBe(false);
+
+    expect(byId.get(preTranscriptId)).toMatchObject({
+      transcriptPending: true,
+      status: "busy",
+      isOpen: true,
+    });
+    expect(byId.get(workspaceLessId)).toMatchObject({
+      cwd: null,
+      project: "",
+      isOpen: true,
+      status: "idle",
+    });
+    expect(byId.get(parentBusyId)?.status).toBe("busy");
+    expect(byId.get(childSubagentId)?.parentSessionId).toBe(parentBusyId);
+    expect(byId.get(waitingParentId)?.status).toBe("waiting");
+  } finally {
+    if (previous === undefined) delete process.env.OPENSCOUT_TAIL_ANTIGRAVITY_ROOT;
+    else process.env.OPENSCOUT_TAIL_ANTIGRAVITY_ROOT = previous;
+    rmSync(root, { recursive: true, force: true });
+  }
+});

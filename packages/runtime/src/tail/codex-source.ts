@@ -16,6 +16,12 @@ import {
   readCwd,
   type RawProcess,
 } from "./discover.js";
+import {
+  resolveTailDiscoveryCutoffMs,
+  resolveTailDiscoveryLimit,
+  TAIL_METADATA_CACHE_LIMIT,
+  TAIL_TOOL_CALL_STATE_LIMIT,
+} from "./lifecycle-policy.js";
 import { formatToolCall, formatToolResult, parseMaybeJson } from "./tool-format.js";
 import {
   readHeadBytes,
@@ -38,15 +44,9 @@ import type {
 const SOURCE_NAME = "codex";
 const MAX_SUMMARY_LEN = 200;
 const TOOL_CALL_STATE_KEY = "codexToolCallsById";
-const TOOL_CALL_STATE_LIMIT = 512;
-const DEFAULT_HOT_DISCOVERY_WINDOW_MS = 10 * 60 * 1000;
-const DEFAULT_SHALLOW_DISCOVERY_WINDOW_MS = 24 * 60 * 60 * 1000;
-const DEFAULT_DEEP_DISCOVERY_WINDOW_MS = 24 * 60 * 60 * 1000;
-const DEFAULT_HOT_DISCOVERY_LIMIT = 64;
-const DEFAULT_SHALLOW_DISCOVERY_LIMIT = 160;
-const DEFAULT_DEEP_DISCOVERY_LIMIT = 160;
+const TOOL_CALL_STATE_LIMIT = TAIL_TOOL_CALL_STATE_LIMIT;
 const HEAD_READ_BYTES = 512 * 1024;
-const METADATA_CACHE_LIMIT = 512;
+const METADATA_CACHE_LIMIT = TAIL_METADATA_CACHE_LIMIT;
 
 type TranscriptMetadata = { cwd: string | null; sessionId: string | null; parentSessionId?: string | null; agentNickname?: string | null };
 
@@ -74,32 +74,12 @@ function rememberMetadata(
   return metadata;
 }
 
-function readPositiveIntEnv(names: string[], fallback: number): number {
-  for (const name of names) {
-    const raw = Number.parseInt(process.env[name] ?? "", 10);
-    if (Number.isFinite(raw) && raw > 0) return raw;
-  }
-  return fallback;
-}
-
-function discoveryWindowMs(scope: TailDiscoveryScope): number {
-  const fallback = scope === "hot"
-    ? DEFAULT_HOT_DISCOVERY_WINDOW_MS
-    : scope === "deep"
-      ? DEFAULT_DEEP_DISCOVERY_WINDOW_MS
-      : DEFAULT_SHALLOW_DISCOVERY_WINDOW_MS;
-  const scopedName = `OPENSCOUT_TAIL_${scope.toUpperCase()}_DISCOVERY_WINDOW_MS`;
-  return readPositiveIntEnv([scopedName, "OPENSCOUT_TAIL_DISCOVERY_WINDOW_MS"], fallback);
+function discoveryCutoffMs(scope: TailDiscoveryScope): number {
+  return resolveTailDiscoveryCutoffMs(scope);
 }
 
 function discoveryLimit(scope: TailDiscoveryScope): number {
-  const fallback = scope === "hot"
-    ? DEFAULT_HOT_DISCOVERY_LIMIT
-    : scope === "deep"
-      ? DEFAULT_DEEP_DISCOVERY_LIMIT
-      : DEFAULT_SHALLOW_DISCOVERY_LIMIT;
-  const scopedName = `OPENSCOUT_TAIL_${scope.toUpperCase()}_DISCOVERY_LIMIT`;
-  return readPositiveIntEnv([scopedName, "OPENSCOUT_TAIL_DISCOVERY_LIMIT"], fallback);
+  return resolveTailDiscoveryLimit(scope);
 }
 
 /**
@@ -275,7 +255,7 @@ function readCodexTitles(): { get(sessionId: string): string | null | undefined 
 function discoverCodexTranscripts(scope: TailDiscoveryScope, transcriptsOnly: boolean): DiscoveredTranscript[] {
   // Bounded transcript readers must not load the entire append-only title index.
   const titles = transcriptsOnly ? new Map<string, string | null>() : readCodexTitles();
-  const cutoff = Date.now() - discoveryWindowMs(scope);
+  const cutoff = discoveryCutoffMs(scope);
   const byPath = new Map<string, TranscriptFileStat>();
   for (const root of codexSessionRoots()) {
     for (const file of walkRecentFiles(root, cutoff, (name) => name.endsWith(".jsonl"), { followLinks: !transcriptsOnly })) {

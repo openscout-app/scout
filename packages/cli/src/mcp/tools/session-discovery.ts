@@ -193,9 +193,9 @@ export function registerSessionDiscoveryTools(server: McpServer, deps: SessionDi
     }
     // App-held locks are live reachability evidence even with no indexed transcript.
     for (const native of inventory.nativeApp?.threads ?? []) {
-      const existing = results.find(row => row.harness === "codex" && row.sessionId === native.sessionId);
+      const existing = results.find(row => row.harness === native.harness && row.sessionId === native.sessionId);
       if (existing) continue;
-      results.push({ queryAliases: [], sessionId: native.sessionId, terminalId: null, ...sessionFacts(), harness: "codex", cwd: native.cwd ?? "", title: native.title, state: "unknown", actions: [], panels: [] });
+      results.push({ queryAliases: [], sessionId: native.sessionId, terminalId: null, ...sessionFacts(), harness: native.harness, cwd: native.cwd ?? "", title: native.title, state: "unknown", actions: [], panels: [] });
     }
     const attachedPanels = new Set(results.flatMap((result) => result.panels.map((panel) => JSON.stringify([panel.herdrSession, panel.paneId]))));
     for (const panel of panels) {
@@ -216,8 +216,18 @@ export function registerSessionDiscoveryTools(server: McpServer, deps: SessionDi
       candidateCount: filtered.length, selection: "candidates_only",
       note: "Runtime coverage is cached, local to the returned node and not exhaustive. Exact identity tuples are observations, not proof of liveness, transcript validity or completion. Terminal/Herdr HTTP sources are unsupported; unavailable or truncated sources cannot establish absence. Use identity.nodeId, identity.harness and identity.nativeSessionId with scout session touched or scout diff session; a null identity cannot select those reads.",
       results: filtered.slice(0, limit).map(({ queryAliases, ...result }) => {
-        const native = inventory.nativeApp?.threads.find(thread => result.harness === "codex" && thread.sessionId === result.sessionId);
-        return native ? { ...result, reachable: true, location: native.location, deliveryModes: native.deliveryModes, submissionRequires: "idle thread, Accessibility transport and transcript confirmation" } : result;
+        const native = inventory.nativeApp?.threads.find(thread => result.harness === thread.harness && thread.sessionId === result.sessionId);
+        return native
+          ? {
+              ...result,
+              reachable: true,
+              location: native.location,
+              deliveryModes: native.deliveryModes,
+              submissionRequires: native.harness === "antigravity"
+                ? "open Antigravity App conversation (steers immediately in place via Scout plugin sidecar)"
+                : "idle thread, Accessibility transport and transcript confirmation",
+            }
+          : result;
       }),
     };
     return { content: [{ type: "text" as const, text: JSON.stringify(structuredContent) }], structuredContent };

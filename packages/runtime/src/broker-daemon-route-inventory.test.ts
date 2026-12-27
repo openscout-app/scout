@@ -173,6 +173,7 @@ const expectedRouteInventory = [
   "GET /v1/mesh/provider-quotas",
   "GET /v1/mesh/skills",
   "GET /v1/mesh/snapshot",
+  "GET /v1/mesh/tail/discover",
   "GET /v1/mesh/tail/recent",
   "GET /v1/message-reactions",
   "GET /v1/messages",

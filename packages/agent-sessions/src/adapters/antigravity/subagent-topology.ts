@@ -154,6 +154,7 @@ function resolveBrainRoots(options: AntigravitySubagentTopologyOptions): string[
   return [
     join(home, ".gemini", "antigravity-cli", "brain"),
     join(home, ".gemini", "antigravity", "brain"),
+    join(home, ".gemini", "antigravity-ide", "brain"),
   ];
 }
 

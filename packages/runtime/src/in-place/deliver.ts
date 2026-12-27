@@ -88,9 +88,21 @@ import {
 } from "./process-host.js";
 import { resolveRexBlockSurface, sendRexPrompt, type RexSurface } from "../rex-terminal.js";
 import { askClaudeChannel, claudeChannelState, isClaudeChannelSessionId, type ClaudeChannelReply } from "./claude-channel-socket.js";
+import { ANTIGRAVITY_HARNESS, isAntigravityHarness } from "../harness-adapter/runtime-descriptors.js";
+import type {
+  AntigravityAppReply,
+  AntigravityAppRequest,
+  AntigravitySessionLockOwnership,
+} from "../harness-adapter/antigravity-app-socket.js";
+
+const ANTIGRAVITY_APP_LOCATION = "Antigravity App";
+
+async function loadAntigravitySocketModule() {
+  return await import("../harness-adapter/antigravity-app-socket.js");
+}
 
 export type InPlaceHost = "herdr" | "orca" | "rex" | "tmux" | "t3" | "channel" | "terminal";
-export type InPlaceVia = "codex-daemon" | "herdr" | "orca" | "rex" | "tmux" | "t3" | "claude-channel" | "claude-attach" | "scout-computer" | "scout-app";
+export type InPlaceVia = "codex-daemon" | "antigravity-app" | "herdr" | "orca" | "rex" | "tmux" | "t3" | "claude-channel" | "claude-attach" | "scout-computer" | "scout-app";
 
 /**
  * The preferred order when more than one host holds a session. A T3 Code
@@ -191,6 +203,12 @@ export type DeliverInPlaceDeps = {
   claudeDesktop?: ClaudeDesktopDeps;
   /** Asks the session's Scout channel; injectable for tests. Never rejects. */
   askClaudeChannel?: (request: { op: "ping"; sessionId: string } | { op: "deliver"; sessionId: string; body: string; expectedHostPid?: number }) => Promise<ClaudeChannelReply>;
+  /** Lock ownership for an Antigravity conversation (`presence/<id>.lock` via `lsof`). */
+  antigravityLockOwner?: (sessionId: string) => Promise<AntigravitySessionLockOwnership>;
+  /** On-disk activity projection for an Antigravity conversation (`conversation_summaries.db` + waiting marker). */
+  antigravityActivity?: (sessionId: string) => Promise<"idle" | "busy" | "blocked" | "unknown">;
+  /** Delivery-only Antigravity App sidecar socket client (`ping`, `deliver`, `create`). */
+  askAntigravityApp?: (request: AntigravityAppRequest) => Promise<AntigravityAppReply>;
   /** Preferred host order; defaults to OPENSCOUT_IN_PLACE_ORDER, then the session ladder. */
   order?: readonly InPlaceHost[];
 };
@@ -199,6 +217,7 @@ export type InPlaceReadDeps = Pick<DeliverInPlaceDeps,
   "ownSessionIds" | "findHerdrPane" | "findClaudeRecord" | "findClaudeBackground" | "scoutLaunchedTmuxSessions" |
   "codexThreadPids" | "locateProcess" | "self" | "selfTty" | "readOrcaAgents" |
   "tmuxComposerDraft" | "ttyForPid" | "codexHeldByApp" | "inspectLoadedCodexThread" | "findCodexTranscript" | "codexActivity" |
+  "antigravityLockOwner" | "antigravityActivity" | "askAntigravityApp" |
   "managedTmuxContext" | "ownTmuxPane" | "managedTmuxPane" | "readTmuxTail" | "computerAgentCall"
 > & {
   askClaudeChannel?: (request: { op: "ping"; sessionId: string }) => Promise<ClaudeChannelReply>;
@@ -271,6 +290,8 @@ type Candidates = {
   terminalPid: number | null;
   /** Claude's own record of the live process, which carries its activity. */
   claude: ClaudeSessionRecord | null;
+  /** Lock ownership for an Antigravity conversation (`language_server` vs `agy`). */
+  antigravityLock: AntigravitySessionLockOwnership | null;
   /** A harness process other than Scout's own background copy has the session open. */
   held: boolean;
 };
@@ -285,7 +306,18 @@ async function gatherInPlaceCandidates(
   deps: InPlaceReadDeps,
 ): Promise<GatheredCandidates> {
   const { sessionId, harness } = input;
-  const candidates: Candidates = { herdr: null, orca: null, rex: null, tmux: null, t3: null, channel: false, terminalPid: null, claude: null, held: false };
+  const candidates: Candidates = {
+    herdr: null,
+    orca: null,
+    rex: null,
+    tmux: null,
+    t3: null,
+    channel: false,
+    terminalPid: null,
+    claude: null,
+    antigravityLock: null,
+    held: false,
+  };
 
   // Herdr names the session itself when its integration is installed.
   if (input.requireExactHarness && !harness) return { ok: false, code: "session_runtime_unobserved" };
@@ -339,6 +371,18 @@ async function gatherInPlaceCandidates(
       if (input.requireExactHarness) return { ok: false, code: "session_runtime_unobserved" };
     }
   }
+  if (!harness || isAntigravityHarness(harness)) {
+    try {
+      const lockFn = deps.antigravityLockOwner ?? (await loadAntigravitySocketModule()).antigravitySessionLockOwner;
+      const lock = await lockFn(sessionId);
+      candidates.antigravityLock = lock;
+      if (lock.cliPids.length > 0) {
+        pids.push(...lock.cliPids);
+      }
+    } catch {
+      if (input.requireExactHarness) return { ok: false, code: "session_runtime_unobserved" };
+    }
+  }
   // A channel's answer counts only beside Claude's own record of the session:
   // the record must be live, not Scout's copy, and held by the very process
   // the channel runs in. A channel left naming a session its process has
@@ -351,7 +395,7 @@ async function gatherInPlaceCandidates(
     if (state === "conflict") return { ok: false, code: "session_ambiguous" };
     candidates.channel = state === "verified";
   }
-  candidates.held = pids.length > 0 || candidates.herdr !== null;
+  candidates.held = pids.length > 0 || candidates.herdr !== null || Boolean(candidates.antigravityLock?.held);
   for (const pid of pids) {
     const location = await (deps.locateProcess ?? locateProcessHost)(pid).catch(() => null);
     if (location?.host === "herdr" && !candidates.herdr) {
@@ -409,7 +453,7 @@ export type InPlaceProbe =
    * No place Scout can type into. `held` says a harness process still has the
    * session open, so it is running somewhere out of reach, not closed.
    */
-  | { live: false; code: "not_live"; held: boolean; claudeDesktop?: true }
+  | { live: false; code: "not_live"; held: boolean; claudeDesktop?: true; antigravityDesktop?: true }
   /** The session's identity could not be established; nothing may be typed. */
   | { live: false; code: "session_runtime_unobserved" | "session_ambiguous" };
 
@@ -440,6 +484,22 @@ export async function probeInPlace(
       };
     }
   }
+  if (
+    (!harness || isAntigravityHarness(harness))
+    && candidates.antigravityLock?.heldByDesktopApp
+    && !(deps.ownSessionIds ?? []).includes(sessionId)
+  ) {
+    const askFn = deps.askAntigravityApp ?? (await loadAntigravitySocketModule()).askAntigravityApp;
+    const ping = await askFn({ op: "ping" }).catch(() => null);
+    if (ping?.ok) {
+      return {
+        live: true,
+        via: "antigravity-app",
+        location: ANTIGRAVITY_APP_LOCATION,
+        activity: await activity(),
+      };
+    }
+  }
   const order = deps.order ?? resolveInPlaceOrder();
   for (const host of order) {
     if (host === "terminal") continue;
@@ -459,6 +519,10 @@ export async function probeInPlace(
     const terminal = await probeInPlaceHost("terminal", sessionId, candidates, deps, activity);
     if (terminal) return terminal;
   }
+  // Open in Antigravity App without a reachable Scout sidecar socket.
+  if ((!harness || isAntigravityHarness(harness)) && candidates.antigravityLock?.heldByDesktopApp) {
+    return { live: false, code: "not_live", held: true, antigravityDesktop: true };
+  }
   // Open in the Claude desktop app, which Scout Computer can't drive right now.
   if (harness !== "codex" && claudeDesktopSessionId(candidates.claude)) return { live: false, code: "not_live", held: true, claudeDesktop: true };
   return { live: false, code: "not_live", held: candidates.held };
@@ -468,6 +532,10 @@ function inPlaceHarnessActivity(sessionId: string, harness: string | null, candi
   let reading: Promise<InPlaceActivity> | undefined;
   return () => reading ??= (async (): Promise<InPlaceActivity> => {
     if (harness === "codex") return await (deps.codexActivity ?? codexActivity)(sessionId).catch(() => "unknown" as const);
+    if (isAntigravityHarness(harness) || (!harness && candidates.antigravityLock?.held)) {
+      const actFn = deps.antigravityActivity ?? (await loadAntigravitySocketModule()).readAntigravityDiskActivity;
+      return await actFn(sessionId).catch(() => "unknown" as const);
+    }
     const status = candidates.claude?.status;
     // "shell" is a finished turn with a background shell still running.
     if (status === "idle" || status === "shell") return "idle";
@@ -563,9 +631,31 @@ export async function probeSessionInputHosts(input: { sessionId: string; harness
     };
   }
   const host = hosts.find(host => host && host.via !== "claude-channel") ?? null;
+  let antigravityApp: LiveInPlaceProbe | null = null;
+  if (
+    isAntigravityHarness(harness)
+    && candidates.antigravityLock?.heldByDesktopApp
+    && !(deps.ownSessionIds ?? []).includes(sessionId)
+  ) {
+    const askFn = deps.askAntigravityApp ?? (await loadAntigravitySocketModule()).askAntigravityApp;
+    const ping = await askFn({ op: "ping" }).catch(() => null);
+    if (ping?.ok) {
+      antigravityApp = {
+        live: true,
+        via: "antigravity-app",
+        location: ANTIGRAVITY_APP_LOCATION,
+        activity: await activity(),
+      };
+    }
+  }
+  const antigravityBlocked = isAntigravityHarness(harness) && (await activity()) === "blocked"
+    ? { location: ANTIGRAVITY_APP_LOCATION }
+    : null;
   const blocked = hosts.find(host => host?.activity === "blocked")
+    ?? (antigravityApp?.activity === "blocked" ? antigravityApp : null)
+    ?? antigravityBlocked
     ?? (candidates.claude?.status === "waiting" ? { location: "Claude Code" } : null);
-  return { ok: true as const, held: candidates.held || managed !== null, host, channel, blocked };
+  return { ok: true as const, held: candidates.held || managed !== null, host, channel, antigravityApp, blocked };
 }
 
 const PROBE_CONFIRM_READINGS = 3;
@@ -880,6 +970,26 @@ export async function deliverInPlace(
   if (!gathered.ok) return { ok: false, code: gathered.code };
   const { candidates } = gathered;
 
+  if (
+    (!harness || isAntigravityHarness(harness))
+    && candidates.antigravityLock?.heldByDesktopApp
+    && !(deps.ownSessionIds ?? []).includes(sessionId)
+  ) {
+    const askFn = deps.askAntigravityApp ?? (await loadAntigravitySocketModule()).askAntigravityApp;
+    const ping = await askFn({ op: "ping" }).catch(() => null);
+    if (ping?.ok) {
+      return deliverToAntigravityApp(sessionId, body, candidates, deps, before);
+    }
+    return {
+      ok: false,
+      code: "in_place_failed",
+      via: "antigravity-app",
+      location: ANTIGRAVITY_APP_LOCATION,
+      nothingSent: true,
+      detail: "This conversation is open in Antigravity App. Enable the Scout plugin in Antigravity App to message it in place, or close it there to resume headlessly.",
+    };
+  }
+
   for (const host of deps.order ?? resolveInPlaceOrder()) {
     if (host === "herdr" && candidates.herdr) return promptHerdrCandidate(candidates.herdr, body, deps, before);
     if (host === "orca" && candidates.orca) return promptOrcaCandidate(candidates.orca, body, deps, before);
@@ -1144,6 +1254,53 @@ async function deliverToClaudeChannel(
 
 function claudeChannel(deps: DeliverInPlaceDeps): NonNullable<DeliverInPlaceDeps["askClaudeChannel"]> {
   return deps.askClaudeChannel ?? ((request) => askClaudeChannel(request));
+}
+
+async function deliverToAntigravityApp(
+  sessionId: string,
+  body: string,
+  candidates: Candidates,
+  deps: DeliverInPlaceDeps,
+  before?: BeforeKeystroke,
+): Promise<InPlaceDelivery> {
+  const place = { via: "antigravity-app" as const, location: ANTIGRAVITY_APP_LOCATION };
+  const act = await inPlaceHarnessActivity(sessionId, ANTIGRAVITY_HARNESS, candidates, deps)();
+  if (act === "blocked") {
+    return {
+      ok: false,
+      code: "session_blocked",
+      ...place,
+      nothingSent: true,
+      detail: "This conversation is waiting on a question or step confirmation in Antigravity App.",
+    };
+  }
+  try {
+    await before?.(place);
+  } catch (error) {
+    return { ok: false, code: "in_place_failed", ...place, nothingSent: true, detail: errorText(error) };
+  }
+  // Default is always immediate steer (`--as-user`) into the open Desktop conversation.
+  const askFn = deps.askAntigravityApp ?? (await loadAntigravitySocketModule()).askAntigravityApp;
+  const reply = await askFn({
+    op: "deliver",
+    sessionId,
+    body,
+    asUser: true,
+  }).catch((error): AntigravityAppReply => ({
+    ok: false,
+    code: "bridge_no_answer",
+    message: errorText(error),
+  }));
+  if (reply.ok) {
+    return { ok: true, ...place };
+  }
+  return {
+    ok: false,
+    code: "in_place_failed",
+    ...place,
+    detail: reply.message,
+    ...(reply.code === "bridge_no_answer" ? {} : { nothingSent: true as const }),
+  };
 }
 
 async function promptHerdrCandidate(

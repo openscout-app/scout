@@ -82,8 +82,10 @@ export async function loadRouteContext(input: RouteContextInput, deps = routeCon
       threads: (!input.machine && !input.agentId ? nativeApp.value.threads : []).filter(thread =>
         (!input.projectRoot || thread.cwd === input.projectRoot)).map(thread => ({ ...thread,
         matchedTerms: matched([thread.title, thread.sessionId, thread.cwd, thread.harness]),
-        send: { tool: "session_send", sessionId: thread.sessionId, harness: "codex" },
-        submissionRequires: "idle thread, Accessibility transport and transcript confirmation",
+        send: { tool: "session_send", sessionId: thread.sessionId, harness: thread.harness },
+        submissionRequires: thread.harness === "antigravity"
+          ? "open Antigravity App conversation (steers immediately in place via Scout plugin sidecar)"
+          : "idle thread, Accessibility transport and transcript confirmation",
       })),
     } : { threads: [], available: false, truncated: false },
     history: history.status === "fulfilled" ? history.value.map((result) => ({ query: result.query, coverage: result.coverage,

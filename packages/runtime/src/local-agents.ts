@@ -67,7 +67,7 @@ import {
   readTmuxSessionExists,
   tmuxSessionsProbe,
 } from "./system-probes/index.js";
-import { idleAcpWorker, invokeAntigravityAcpAgent, shutdownAcpAgentSession } from "./acp-agent-invocation.js";
+import { existingAcpNativeSession, idleAcpWorker, invokeAntigravityAcpAgent, shutdownAcpAgentSession } from "./acp-agent-invocation.js";
 import { findHarnessEntry } from "./harness-catalog.js";
 import {
   answerClaudeStreamJsonQuestion,
@@ -151,6 +151,12 @@ import {
   compileCodexPermissionProfile,
   parseScoutPermissionProfile,
 } from "./permission-policy.js";
+import {
+  ANTIGRAVITY_ACP_ADAPTER_TYPE,
+  ANTIGRAVITY_HARNESS,
+  isAntigravityAcpTransport,
+} from "./harness-adapter/runtime-descriptors.js";
+import { RequesterWaitTimeoutError } from "./requester-timeout.js";
 import { deliverInPlace, probeInPlace } from "./in-place/deliver.js";
 import type { InPlaceCheckpoint } from "./in-place/checkpoint.js";
 import { inPlaceSessionForEndpoint, invokeSessionInPlace, IN_PLACE_HOLD_MS, IN_PLACE_REPLY_WAIT_MS } from "./in-place/invoke.js";
@@ -5109,8 +5115,18 @@ async function invokeFlatSessionInPlace(
     ? { ...endpoint, metadata: { ...endpoint.metadata, flatDispatch: true } } : endpoint);
   if (!session) return null;
   const agentRuntimeId = endpoint.agentId;
+  if (isAntigravityAcpTransport(endpoint.transport) && endpoint.metadata?.inPlace === true) {
+    await shutdownAcpAgentSession({
+      adapterType: ANTIGRAVITY_ACP_ADAPTER_TYPE,
+      sessionId: endpointRuntimeInstanceId(endpoint),
+      poolKey: endpoint.id,
+    }).catch(() => undefined);
+  }
+  const managedEndpointAlive = isAntigravityAcpTransport(endpoint.transport)
+    ? endpoint.metadata?.inPlace !== true && (await existingAcpNativeSession(endpoint.id)) !== undefined
+    : await isLocalAgentEndpointAliveAsync(endpoint);
   // An attached managed endpoint already owns the session.
-  if (await isLocalAgentEndpointAliveAsync(endpoint)) {
+  if (managedEndpointAlive) {
     const left = hooks.inPlaceCheckpoint?.() ?? null;
     if (flatSessionWasTypedInPlace(left)) {
       // An earlier runtime typed this ask where the session was open. Sending
@@ -5148,6 +5164,9 @@ async function invokeFlatSessionInPlace(
   const askedAt = nowSeconds();
   const marker = invocation.id;
   const tagged = (words: string) => withScoutTaskMarker(words, marker);
+  const queueIfBusy =
+    invocation.metadata?.deliveryMode === "queue"
+    || (invocation.execution as Record<string, unknown> | undefined)?.queue === true;
   const result = await invokeSessionInPlace({
     ...session,
     cwds: [endpoint.cwd, endpoint.projectRoot],
@@ -5157,6 +5176,7 @@ async function invokeFlatSessionInPlace(
     explicitReplyPrompt: tagged(buildLocalAgentNudge(agentRuntimeId, invocation, flightId)),
     marker,
     wake: invocation.action === "wake",
+    queueIfBusy,
     holdMs: inPlaceBudgetMs("OPENSCOUT_IN_PLACE_HOLD_MS", IN_PLACE_HOLD_MS),
     replyWaitMs: inPlaceBudgetMs("OPENSCOUT_IN_PLACE_REPLY_WAIT_MS", IN_PLACE_REPLY_WAIT_MS),
   }, {
@@ -5432,18 +5452,130 @@ export async function invokeLocalAgentEndpoint(
 
   if (!existing && (endpoint.transport === "grok_acp" || endpoint.transport === "antigravity_acp")) {
     const antigravity = endpoint.transport === "antigravity_acp";
+    const requestedPlacement = invocation.execution?.placement ?? endpointMetadataString(endpoint, "placement");
+    const resumeSessionId = endpointMetadataString(endpoint, "externalSessionId") ?? endpointMetadataString(endpoint, "nativeSessionId");
+    const model = endpointMetadataString(endpoint, "model");
+    const reasoningEffort = endpointMetadataString(endpoint, "reasoningEffort");
+
+    // Context-aware interactive pairing / in-app review launch: when the caller
+    // requests `foreground` or `attached` placement for a fresh Antigravity
+    // conversation, open it inside the live Antigravity App view rather than
+    // spawning a background headless ACP worker.
+    if (antigravity && !resumeSessionId && (requestedPlacement === "foreground" || requestedPlacement === "attached")) {
+      const { ANTIGRAVITY_APP_LOCATION, askAntigravityApp } = await import("./harness-adapter/antigravity-app-socket.js");
+      const flightId = createLocalAgentFlightId();
+      const askedAt = nowSeconds();
+      const marker = invocation.id;
+      const createPrompt = invocation.action === "wake"
+        ? transcriptInvocationPrompt(invocation, agentRuntimeId)
+        : withScoutTaskMarker(buildLocalAgentNudge(agentRuntimeId, invocation, flightId), marker);
+      const created = await askAntigravityApp({
+        op: "create",
+        title: String(endpoint.metadata?.displayName ?? definitionId),
+        ...(model ? { model } : {}),
+        prompt: createPrompt,
+      });
+      if (!created.ok || !created.sessionId) {
+        throw new DeliveryBlockedError({
+          stage: "in_place_unreachable",
+          summary: "Antigravity App is not reachable for an in-app pairing session.",
+          message:
+            created.ok
+              ? "Antigravity App did not return a conversation ID."
+              : `${created.message} Open Antigravity App with the Scout plugin enabled to pair in the app view, or use background placement for headless execution.`,
+        });
+      }
+      await acpNativeSession?.(created.sessionId);
+      if (invocation.action === "wake") {
+        return {
+          output: "",
+          externalSessionId: created.sessionId,
+          metadata: {
+            nativeSurface: "antigravity_app",
+            placement: requestedPlacement,
+            lastInPlaceDelivery: {
+              via: "antigravity-app",
+              location: ANTIGRAVITY_APP_LOCATION,
+              surface: "protocol",
+              replySource: "none",
+              at: Date.now(),
+            },
+          },
+        };
+      }
+      const replyWaitMs = inPlaceBudgetMs("OPENSCOUT_IN_PLACE_REPLY_WAIT_MS", IN_PLACE_REPLY_WAIT_MS);
+      const deadline = Date.now() + replyWaitMs;
+      let reader: SessionReplyReader | null = null;
+      while (Date.now() < deadline) {
+        if (hooks.shouldContinue?.() === false) {
+          return { output: "", externalSessionId: created.sessionId };
+        }
+        const explicit = localAgentReplyFromSnapshot(
+          await readBrokerReplySnapshot({ agentRuntimeId, invocation, askedAt, flightId }),
+          { agentRuntimeId, invocation, flightId, askedAt },
+        );
+        if (explicit !== null) {
+          return {
+            output: explicit,
+            externalSessionId: created.sessionId,
+            metadata: {
+              nativeSurface: "antigravity_app",
+              placement: requestedPlacement,
+              lastInPlaceDelivery: {
+                via: "antigravity-app",
+                location: ANTIGRAVITY_APP_LOCATION,
+                surface: "protocol",
+                replySource: "scout_reply",
+                at: Date.now(),
+              },
+            },
+          };
+        }
+        reader ??= await openSessionReplyReader({
+          sessionId: created.sessionId,
+          harness: ANTIGRAVITY_HARNESS,
+          marker,
+          fromOffset: 0,
+        }).catch(() => null);
+        if (reader) {
+          const holder = await readSessionHolderState(created.sessionId, ANTIGRAVITY_HARNESS, { outsideScout: true }).catch(() => null);
+          const reply = await reader.read({ idle: Boolean(holder?.idle) });
+          if (reply.state === "answered") {
+            return {
+              output: reply.text,
+              externalSessionId: created.sessionId,
+              metadata: {
+                nativeSurface: "antigravity_app",
+                placement: requestedPlacement,
+                lastInPlaceDelivery: {
+                  via: "antigravity-app",
+                  location: ANTIGRAVITY_APP_LOCATION,
+                  surface: "protocol",
+                  replySource: "transcript",
+                  at: Date.now(),
+                },
+              },
+            };
+          }
+        }
+        await new Promise<void>((resolve) => setTimeout(resolve, 1_000));
+      }
+      throw new RequesterWaitTimeoutError({
+        label: String(endpoint.metadata?.displayName ?? agentRuntimeId),
+        timeoutMs: replyWaitMs,
+      });
+    }
+
     const { invokeGrokAcpAgent } = await import("./local-agents/acp-providers.js");
     const invoke = antigravity ? invokeAntigravityAcpAgent : invokeGrokAcpAgent;
     const cwd = endpoint.cwd ?? endpoint.projectRoot ?? process.cwd();
     const sessionId = endpointRuntimeInstanceId(endpoint);
-    const model = endpointMetadataString(endpoint, "model");
-    const reasoningEffort = endpointMetadataString(endpoint, "reasoningEffort");
     const adapterOptions = acpModelOptions(model, reasoningEffort);
     const result = await invoke({
       sessionId,
       poolKey: endpoint.id,
       ...endpointBootstrap(launchEndpoint),
-      resumeSessionId: endpointMetadataString(endpoint, "externalSessionId"),
+      resumeSessionId,
       cwd,
       prompt,
       ...(acpNativeSession ? { onNativeSession: acpNativeSession } : {}),
