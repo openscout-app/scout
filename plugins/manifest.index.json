@@ -23,7 +23,7 @@
       "displayName": "Antigravity",
       "path": "plugins/antigravity",
       "profileKind": "ui",
-      "profile": "default",
+      "profile": "default,chat,routing,operator,apps,tasks",
       "mcpApps": "native",
       "configFormat": "plugin.json + mcp_config.json + hooks.json + sidecars/scout-events",
       "defaultUserConfig": "~/.gemini/config/plugins/scout",

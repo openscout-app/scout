@@ -358,6 +358,7 @@ export type SharedMcpHealthProbe = {
   ok: boolean;
   version: string | null;
   profile: string | null;
+  multiProfile?: boolean;
   pid: number | null;
   startedAt: string | null;
   connections: number | null;
@@ -531,13 +532,14 @@ export async function probeSharedMcpHealth(port: number, timeoutMs = 1_000): Pro
       };
     }
     const payload = await response.json().catch(() => null) as {
-      ok?: unknown; version?: unknown; profile?: unknown; pid?: unknown; startedAt?: unknown; connections?: unknown;
+      ok?: unknown; version?: unknown; profile?: unknown; multiProfile?: unknown; pid?: unknown; startedAt?: unknown; connections?: unknown;
     } | null;
     return {
       reachable: true,
       ok: payload?.ok === true,
       version: typeof payload?.version === "string" ? payload.version : null,
       profile: typeof payload?.profile === "string" ? payload.profile : null,
+      ...(payload?.multiProfile === true ? { multiProfile: true } : {}),
       pid: typeof payload?.pid === "number" ? payload.pid : null,
       startedAt: typeof payload?.startedAt === "string" ? payload.startedAt : null,
       connections: typeof payload?.connections === "number" ? payload.connections : null,

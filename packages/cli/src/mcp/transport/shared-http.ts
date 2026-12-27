@@ -37,7 +37,8 @@ import { resolveLocalMcpProfile, type LocalMcpProfile } from "../local-tool-prof
 import { localEventReader } from "../server-core.ts";
 import { MCP_EVENTS_PROTOCOL } from "@openscout/protocol";
 import { runtimeMismatch } from "./runtime-match.ts";
-import { createSharedScoutTools, type ScoutSessionContext, type SharedToolRequest } from "./shared-tools.ts";
+import { createSharedScoutTools, type ScoutSessionContext, type SharedScoutTools, type SharedToolRequest } from "./shared-tools.ts";
+import { profileRequiresStdioOnlyTools, SHARED_MCP_PROFILE_HEADER } from "./stdio-http-bridge.ts";
 
 /** Keys that name one session. The shared process's own values never leak into a connection. */
 export const SESSION_KEYS = /^(AI_AGENT$|AGENT$|CLAUDE_|CLAUDECODE$|CODEX_|GROK_|KIMI_|OPENCODE($|_)|PI_|FLUE_|DEVIN_|HERMES_|CURSOR_AGENT$|ANTIGRAVITY_|SHELLEY_CONVERSATION_ID$|OPENSCOUT_AGENT$|OPENSCOUT_MANAGED_AGENT$|OPENSCOUT_HARNESS$|OPENSCOUT_SESSION_ID$|OPENSCOUT_CODEX_THREAD_ID$|OPENSCOUT_CREW_ROLE$|OPENSCOUT_ATTRIBUTION_KEY_FILE$|OPENSCOUT_REPLY_CONTEXT|OPENSCOUT_MCP_ENABLE_NOTIFICATIONS$|TRACEPARENT$|TRACESTATE$|TMUX|TERM_PROGRAM|GHOSTTY_|HERDR_|REX_|PWD$)/;
@@ -262,8 +263,33 @@ export function startSharedScoutMcpServer(options: SharedMcpServerOptions = {}):
   const startedAt = new Date().toISOString();
   const profile = options.profile ?? resolveLocalMcpProfile(baseEnv.OPENSCOUT_MCP_PROFILE);
   const lag = createLagSampler();
-  // Built once: every connection runs these tool definitions and handlers.
-  const tools = createSharedScoutTools(baseEnv, profile);
+  // Built once per requested profile so UI ADEs (apps, tasks, operator, chat, routing)
+  // and lean/default clients share one supervised HTTP daemon without profile drift.
+  const MAX_CACHED_PROFILES = 16;
+  const defaultTools = createSharedScoutTools(baseEnv, profile);
+  const toolsByProfile = new Map<string, SharedScoutTools>([[profile.name, defaultTools]]);
+  const resolveConnectionTools = (request: Request): SharedScoutTools | Response => {
+    const rawHeader = request.headers.get(SHARED_MCP_PROFILE_HEADER)?.trim();
+    if (!rawHeader) return defaultTools;
+    let requested: LocalMcpProfile;
+    try {
+      requested = resolveLocalMcpProfile(rawHeader);
+    } catch (error) {
+      return jsonRpcError(400, -32602, error instanceof Error ? error.message : `Invalid MCP profile "${rawHeader}".`);
+    }
+    if (profileRequiresStdioOnlyTools(requested)) {
+      return jsonRpcError(400, -32602, `MCP profile "${requested.name}" requires stdio-only tools and cannot run on shared HTTP.`);
+    }
+    let cached = toolsByProfile.get(requested.name);
+    if (!cached) {
+      if (toolsByProfile.size >= MAX_CACHED_PROFILES) {
+        return jsonRpcError(429, -32000, "Too many distinct MCP profiles cached on this shared server.");
+      }
+      cached = createSharedScoutTools(baseEnv, requested);
+      toolsByProfile.set(requested.name, cached);
+    }
+    return cached;
+  };
   const stats = () => ({ ...statsOf(connections, lag, clientPids, startedAt), profile: profile.name });
 
   const close = async (connection: Connection, reason: string) => {
@@ -333,6 +359,8 @@ export function startSharedScoutMcpServer(options: SharedMcpServerOptions = {}):
       log(`refused pid ${identity.pid}: ${mismatch}`);
       return new Response(`Scout MCP: ${mismatch}. Use that runtime's own MCP server.`, { status: 409 });
     }
+    const connectionTools = resolveConnectionTools(request);
+    if (connectionTools instanceof Response) return connectionTools;
     const env = sessionEnvironment(baseEnv, identity.env);
     if (modern) env.OPENSCOUT_MCP_ENABLE_NOTIFICATIONS = "0";
     else if (options.notifications) env.OPENSCOUT_MCP_ENABLE_NOTIFICATIONS = "1";
@@ -360,7 +388,7 @@ export function startSharedScoutMcpServer(options: SharedMcpServerOptions = {}):
       try {
         const { createModernScoutHandler, eventBrokerClient } = await import("./mcp-events.ts");
         const reader = await localEventReader(env, context.currentDirectory, identity.sessionId);
-        server = tools.connect(context);
+        server = connectionTools.connect(context);
         const handler = await createModernScoutHandler(reader, server, eventBrokerClient(serverRuntimeUrl, stateDirectory));
         try { return await handler.fetch(request); }
         finally { await handler.close(); }
@@ -373,7 +401,7 @@ export function startSharedScoutMcpServer(options: SharedMcpServerOptions = {}):
         else modernInFlight.delete(peerPid);
       }
     }
-    server = tools.connect(async (call: SharedToolRequest) => {
+    server = connectionTools.connect(async (call: SharedToolRequest) => {
       // Catalog traffic (tools/list, prompts) is the same for every thread.
       if (!connection || identity.harness !== "codex" || call.method !== "tools/call") return context;
       const threadId = codexThreadIdFromMeta(call.params?._meta);
@@ -448,6 +476,7 @@ export function startSharedScoutMcpServer(options: SharedMcpServerOptions = {}):
           pid: process.pid,
           startedAt,
           profile: profile.name,
+          multiProfile: true,
           connections: connections.size,
         });
       }

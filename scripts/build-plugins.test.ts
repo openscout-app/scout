@@ -71,7 +71,11 @@ describe("build-plugins multi-ADE generator", () => {
     expect(agyPlugin.name).toBe("scout");
     expect(agyPlugin.displayName).toBe("Scout");
     const agyMcp = JSON.parse(readFileSync(join(REPO_ROOT, "plugins/antigravity/mcp_config.json"), "utf8"));
-    expect(agyMcp.mcpServers.scout).toEqual({ command: "scout", args: ["mcp"] });
+    expect(agyMcp.mcpServers.scout).toEqual({
+      command: "scout",
+      args: ["mcp"],
+      env: { OPENSCOUT_MCP_PROFILE: shared.profiles.ui },
+    });
     expect(agyMcp.mcpServers["scout-local"]).toBeUndefined();
     expect(agyMcp.mcpServers["scout-chat-hosted"].url).toBe(shared.hostedChatUrl);
     const agyRules = readFileSync(join(REPO_ROOT, "plugins/antigravity/rules/AGENTS.md"), "utf8");
@@ -158,19 +162,16 @@ describe("build-plugins multi-ADE generator", () => {
     expect(hermesYaml).toContain(`OPENSCOUT_MCP_PROFILE: "${shared.profiles.cli}"`);
     expect(existsSync(join(REPO_ROOT, "plugins/hermes/skills/scout-listener/SKILL.md"))).toBe(true);
 
-    // Canonical Antigravity plugin bundles scout, /show, scout-listener, and swarm-liaison
+    // Canonical Antigravity plugin bundles the full shared Scout skill suite plus /show and swarm-liaison
+    const expectedSkills = BUNDLED_PLUGIN_SKILLS.map((skill) => skill.id);
+    expect(expectedSkills).toEqual(["scout", "scout-computer", "scout-skills", "scout-swarm", "scout-listener", "board", "vercel-board"]);
     const agySkillIds = ANTIGRAVITY_PLUGIN_SKILLS.map((skill) => skill.id);
-    expect(agySkillIds).toEqual(["scout", "show", "scout-listener", "swarm-liaison"]);
-    expect(existsSync(join(REPO_ROOT, "plugins/antigravity/skills/scout/SKILL.md"))).toBe(true);
-    expect(existsSync(join(REPO_ROOT, "plugins/antigravity/skills/show/SKILL.md"))).toBe(true);
-    expect(existsSync(join(REPO_ROOT, "plugins/antigravity/skills/scout-listener/SKILL.md"))).toBe(true);
-    for (const retired of ["scout-computer", "scout-skills", "scout-swarm", "board", "vercel-board"]) {
-      expect(existsSync(join(REPO_ROOT, "plugins/antigravity/skills", retired))).toBe(false);
+    expect(agySkillIds).toEqual([...expectedSkills, "show", "swarm-liaison"]);
+    for (const skillId of agySkillIds) {
+      expect(existsSync(join(REPO_ROOT, "plugins/antigravity/skills", skillId, "SKILL.md")), skillId).toBe(true);
     }
 
     // Other targets bundle the full canonical Scout skill suite
-    const expectedSkills = BUNDLED_PLUGIN_SKILLS.map((skill) => skill.id);
-    expect(expectedSkills).toEqual(["scout", "scout-computer", "scout-skills", "scout-swarm", "scout-listener", "board", "vercel-board"]);
     const targetSkillRoots = [
       join(REPO_ROOT, "plugins/claude-code/skills"),
       join(REPO_ROOT, "plugins/claude-desktop/skills"),
@@ -210,8 +211,8 @@ describe("build-plugins multi-ADE generator", () => {
     // Seed existing host dirs (including legacy scout-antigravity duplicate and stale skill under scout to verify cleanup)
     mkdirSync(join(fakeHome, ".gemini", "config", "plugins", "scout-antigravity"), { recursive: true });
     writeFileSync(join(fakeHome, ".gemini", "config", "plugins", "scout-antigravity", "plugin.json"), "{\"name\":\"scout-antigravity\"}\n", "utf8");
-    mkdirSync(join(fakeHome, ".gemini", "config", "plugins", "scout", "skills", "scout-computer"), { recursive: true });
-    writeFileSync(join(fakeHome, ".gemini", "config", "plugins", "scout", "skills", "scout-computer", "SKILL.md"), "# stale\n", "utf8");
+    mkdirSync(join(fakeHome, ".gemini", "config", "plugins", "scout", "skills", "retired-stale-skill"), { recursive: true });
+    writeFileSync(join(fakeHome, ".gemini", "config", "plugins", "scout", "skills", "retired-stale-skill", "SKILL.md"), "# stale\n", "utf8");
     mkdirSync(join(fakeHome, ".t3", "userdata"), { recursive: true });
     writeFileSync(
       join(fakeHome, ".t3", "userdata", "settings.json"),
@@ -243,9 +244,11 @@ describe("build-plugins multi-ADE generator", () => {
       expect(existsSync(join(agy, "plugin.json"))).toBe(true);
       expect(existsSync(join(agy, "mcp_config.json"))).toBe(true);
       expect(existsSync(join(agy, "skills/scout/SKILL.md"))).toBe(true);
+      expect(existsSync(join(agy, "skills/board/SKILL.md"))).toBe(true);
+      expect(existsSync(join(agy, "skills/scout-computer/SKILL.md"))).toBe(true);
       expect(existsSync(join(agy, "skills/show/SKILL.md"))).toBe(true);
       expect(existsSync(join(agy, "skills/scout-listener/SKILL.md"))).toBe(true);
-      expect(existsSync(join(agy, "skills/scout-computer"))).toBe(false);
+      expect(existsSync(join(agy, "skills/retired-stale-skill"))).toBe(false);
       const liaison = readFileSync(join(agy, "skills/swarm-liaison/SKILL.md"), "utf8");
       expect(liaison).toContain("name: swarm-liaison");
       expect(liaison).toContain("scout ask --continue <last-ref> --prompt-file <abs-path>");

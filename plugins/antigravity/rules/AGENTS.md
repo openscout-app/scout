@@ -2,7 +2,7 @@
 
 This is the single canonical Scout plugin for Antigravity (`~/.gemini/config/plugins/scout`). Do not keep a second `scout-antigravity` plugin or a duplicate `scout` entry in `~/.gemini/config/mcp_config.json`.
 
-- **Core `scout` MCP server (`mcp_config.json`):** Runs `scout mcp` for all local runtime, routing, computer-use (`scua_*`), browser (`scua_browser_*`), and inline MCP App tools. Do not register a second local Scout MCP server.
+- **Core `scout` MCP server (`mcp_config.json`):** Runs `scout mcp` with the full UI profile (`OPENSCOUT_MCP_PROFILE=default,chat,routing,operator,apps,tasks`) for all local runtime, routing, computer-use (`scua_*`), browser (`scua_browser_*`), Scout Board (`board_read`), Operator Decisions (`decision_read`), inline MCP Apps, and the `Plugins > Scout` side-pane/sidebar entrypoint (`artifact_view`). Do not register a second local Scout MCP server.
 - **Lifecycle hooks (`hooks.json`):** Surface active Scout flights on `SessionStart` and guard against abandoning in-flight work on `Stop`.
 - **Event bridge sidecar (`sidecars/scout-events`):** Streams live Scout broker events (`GET /v1/events/stream`) and wakes the originating Antigravity conversation via `agentapi send-message` when async or timed-out Scout flights finish (until native SEP-3415 MCP Events support is available).
 - **Designated listener (`scout-listener`):** When watching Hosted Chat (`/mcp`) rooms or triaging noisy broadcast traffic, launch **one** `scout-listener` subagent on the lightest available model (`flash_lite`) to multiplex channels and wake the coordinator only on actionable signals. Never spawn one LLM listener per channel.
