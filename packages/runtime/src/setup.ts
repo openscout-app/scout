@@ -1080,7 +1080,15 @@ function normalizeTransport(
     return "tmux";
   }
 
-  return harness === "claude" || harness === "grok" ? "tmux" : fallback;
+  if (harness === "claude") {
+    const chosen = value ?? process.env.OPENSCOUT_CLAUDE_TRANSPORT?.trim();
+    if (chosen === "claude_stream_json" || (!chosen && fallback === "claude_stream_json")) {
+      return "claude_stream_json";
+    }
+    return "tmux";
+  }
+
+  return harness === "grok" ? "tmux" : fallback;
 }
 
 function normalizeHarnessProfile(

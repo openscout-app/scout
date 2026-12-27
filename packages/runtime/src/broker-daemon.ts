@@ -5306,8 +5306,10 @@ const unavailableTargetService = new BrokerUnavailableTargetService({
     try { if (!statSync(projectRoot).isDirectory()) return null; } catch { return null; }
     if (!areHarnessBinariesAvailable({ harness: endpoint.harness, transport: endpoint.transport })) return null;
     const resumesSessionId = endpoint.transport === "codex_app_server"
-      ? codexEndpointResumeThreadId(endpoint)
-      : undefined;
+      ? (codexEndpointResumeThreadId(endpoint) ?? (endpoint.state !== "offline" ? endpoint.sessionId : undefined))
+      : (isDirectLocalAgentTransport(endpoint.transport) && endpoint.state !== "offline"
+          ? endpoint.sessionId
+          : undefined);
     return { projectRoot, harness: endpoint.harness, ...(resumesSessionId ? { resumesSessionId } : {}) };
   },
   isEndpointAlive: (endpoint) => localEndpointCanReceive(endpoint, isLocalAgentEndpointAlive),
