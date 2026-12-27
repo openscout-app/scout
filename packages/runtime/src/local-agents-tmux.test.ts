@@ -440,6 +440,17 @@ describe("unsent composer text", () => {
     expect(tmuxPaneTailComposerState(pane(""))).toBeNull();
   });
 
+  test("a dim suggestion reset on the next row keeps the separator out of the draft", () => {
+    const frame = (draft: string) => [
+      rule,
+      `${ESC}[39m❯\u00a0${draft}${ESC}[2mtry again`,
+      `${ESC}[0m${ESC}[38;5;244m${rule}`,
+      "  -- INSERT --",
+    ].join("\n");
+    expect(tmuxPaneTailComposerState(frame(""))).toBeNull();
+    expect(tmuxPaneTailComposerState(frame("keep this"))).toBe("keep this");
+  });
+
   test("typed text is found", () => {
     expect(tmuxPaneTailUnsentComposerText(pane("an unsent draft"))).toBe("an unsent draft");
   });
