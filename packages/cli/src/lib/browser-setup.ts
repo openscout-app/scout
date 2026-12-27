@@ -144,16 +144,40 @@ export const defaultScoutProfileSetup: ScoutProfileSetupRunner = async (options)
   });
 };
 
+function readyAdaptersOf(adapters: BrowserAdapterHealth[]): BrowserAdapterHealth["id"][] {
+  const ready: BrowserAdapterHealth["id"][] = [];
+  for (const adapter of adapters) {
+    if (!adapter.available) continue;
+    if (adapter.id === "scout-companion") {
+      if (adapter.profiles?.some((p) => p.profileScope === "scout-scoped")) {
+        ready.push(adapter.id);
+      }
+      continue;
+    }
+    if (adapter.id === "scout-desktop" || adapter.id === "scout-safari" || adapter.id === "browser-use") {
+      ready.push(adapter.id);
+    }
+  }
+  return ready;
+}
+
 export function readiness(adapters: BrowserAdapterHealth[], setup: ScoutProfileSetupReport) {
   const working: string[] = [];
   const notWorking: string[] = [];
   const needsApproval: string[] = [];
+  const optionalSetup: string[] = [];
+  const readyAdapters = readyAdaptersOf(adapters);
+  const recommendedAdapter = readyAdapters[0] ?? null;
+  const ready = setup.ok || readyAdapters.length > 0;
+
   for (const step of setup.steps) {
     const good = step.status === "ok" || step.status === "created";
     const label = step.id === "bridge" ? "Companion bridge" : step.id;
     (good ? working : notWorking).push(`${label}: ${step.detail}`);
     if (step.id === "extension" && ["not_set_up", "missing"].includes(step.status)) {
-      needsApproval.push("Confirm profile identity, permitted origins and Chrome extension enablement.");
+      const note = "Confirm profile identity, permitted origins and Chrome extension enablement.";
+      if (readyAdapters.length > 0) optionalSetup.push(note);
+      else needsApproval.push(note);
     }
   }
   for (const adapter of adapters) {
@@ -167,7 +191,25 @@ export function readiness(adapters: BrowserAdapterHealth[], setup: ScoutProfileS
     if (adapter.available) working.push(name);
     else notWorking.push(name + ": " + (adapter.reason?.split(". ")[0] ?? "unavailable"));
   }
-  return { working, notWorking, autoFixed: setup.autoFixed ?? [], needsApproval, next: setup.next };
+
+  let next = setup.next;
+  if (recommendedAdapter && !setup.ok) {
+    const others = readyAdapters.slice(1);
+    const othersNote = others.length ? ` (also available: ${others.join(", ")})` : "";
+    next = `Ready now with adapter '${recommendedAdapter}'${othersNote}.${setup.next ? ` Optional for dedicated Chrome profile: ${setup.next}` : ""}`;
+  }
+
+  return {
+    ready,
+    recommendedAdapter,
+    readyAdapters,
+    working,
+    notWorking,
+    autoFixed: setup.autoFixed ?? [],
+    needsApproval,
+    optionalSetup,
+    next,
+  };
 }
 
 /** Keep adapter metadata but leave instructions to the single readiness decision. */

@@ -92,6 +92,46 @@ describe("scout browser CLI", () => {
     expect(payload.adapters.map((a) => a.id)).toEqual(["scout-companion", "browser-use"]);
   });
 
+  test("status leads with ready adapters instead of optional Chrome Scout profile setup", async () => {
+    const router = new BrowserRouter([
+      stubAdapter("scout-desktop", true, "managed"),
+      stubAdapter("scout-safari", true, "managed"),
+      stubAdapter("scout-native", false, "regular"),
+    ]);
+    const notPaired = async () => ({
+      ok: false,
+      dryRun: true,
+      profileDirectory: "Scout",
+      steps: [
+        { id: "access" as const, status: "failed" as const, detail: "macOS TCC denied Chrome User Data access." },
+        { id: "bridge" as const, status: "ok" as const, detail: "Bridge answering at http://127.0.0.1:4321." },
+        { id: "extension" as const, status: "missing" as const, detail: "No Chrome Companion connected for Scout.", next: "Confirm the dedicated Scout profile." },
+      ],
+      next: "Confirm the dedicated Scout profile.",
+    });
+
+    const plain = makeContext("plain");
+    await runBrowserCommand(plain.context, ["status"], router, notPaired);
+    const text = plain.lines.join("\n");
+    expect(text).toContain("Browser ready: scout-desktop (also available: scout-safari)");
+    expect(text).not.toContain("Dry run: Chrome profile 'Scout' is not set up yet");
+    expect(text).not.toContain("Needs approval:");
+    expect(text).toContain("Ready now with adapter 'scout-desktop'");
+
+    const json = makeContext("json");
+    await runBrowserCommand(json.context, ["status", "--json"], router, notPaired);
+    const parsed = JSON.parse(json.lines[0]!) as {
+      readiness: { ready: boolean; recommendedAdapter: string | null; readyAdapters: string[]; needsApproval: string[]; optionalSetup: string[] };
+    };
+    expect(parsed.readiness).toMatchObject({
+      ready: true,
+      recommendedAdapter: "scout-desktop",
+      readyAdapters: ["scout-desktop", "scout-safari"],
+      needsApproval: [],
+    });
+    expect(parsed.readiness.optionalSetup.length).toBeGreaterThan(0);
+  });
+
   test("routes open through the router and enforces origin allow-lists", async () => {
     const router = new BrowserRouter([stubAdapter("scout-companion", true, "companion")]);
     const okRun = makeContext("plain");
