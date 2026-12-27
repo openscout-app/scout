@@ -167,6 +167,13 @@ function summarize(event: JsonRecord, ctx: TailContext): { kind: TailEventKind; 
       const result = formatToolResult(textOf(event.content), ref ? callNames(ctx).get(ref) : null);
       return { kind: "tool-result", summary: clip(event.is_error ? `error: ${result}` : result) };
     }
+    case "user.interrupt":
+      return { kind: "system", summary: "interrupted by user" };
+    case "user.tool_confirmation": {
+      const ref = typeof event.tool_use_id === "string" ? callNames(ctx).get(event.tool_use_id) : null;
+      const decision = event.result === "deny" ? "denied" : "approved";
+      return { kind: "system", summary: clip(ref ? `${decision}: ${ref}` : `tool confirmation: ${decision}`) };
+    }
     case "session.error": {
       const error = event.error && typeof event.error === "object" ? event.error as JsonRecord : {};
       const detail = typeof error.message === "string" ? error.message : typeof error.type === "string" ? error.type : "error";

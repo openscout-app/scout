@@ -46,6 +46,10 @@ import {
   sendTmuxPrompt,
   type LocalAgentRecord,
 } from "./local-agents.js";
+import {
+  interruptManagedAgentsSession,
+  steerManagedAgentsSession,
+} from "./hub/managed-agents.js";
 import { interruptPiRpcAgent, steerPiRpcAgent } from "./pi-rpc.js";
 import { execSystemFile } from "./system-probes/exec.js";
 
@@ -58,6 +62,8 @@ export type TurnActuationMethod =
   | "protocol:acp_turn_steer"
   | "protocol:pi_rpc_abort"
   | "protocol:pi_rpc_steer"
+  | "protocol:managed_agents_interrupt"
+  | "protocol:managed_agents_steer"
   | "tmux:ctrl_c"
   | "tmux:send_keys"
   | "process:sigint"
@@ -202,6 +208,8 @@ export type BrokerTurnActuatorDeps = {
   steerAcp?: typeof steerAcpAgentSession;
   interruptPiRpc?: typeof interruptPiRpcAgent;
   steerPiRpc?: typeof steerPiRpcAgent;
+  interruptManagedAgents?: typeof interruptManagedAgentsSession;
+  steerManagedAgents?: typeof steerManagedAgentsSession;
   sendTmuxCtrlC?: (sessionTarget: string) => Promise<boolean>;
   sendTmuxSteer?: (sessionTarget: string, prompt: string) => Promise<void>;
   readTmuxComposerDraft?: (sessionTarget: string) => Promise<string | null | undefined>;
@@ -269,6 +277,27 @@ export function makeObservedSessionEndpoint(input: {
   };
 }
 
+export function makeManagedAgentsSessionEndpoint(input: {
+  sessionId: string;
+  nodeId: string;
+}): AgentEndpoint {
+  return {
+    id: `managed-agents:${input.sessionId}`,
+    agentId: `managed-agents:${input.sessionId}`,
+    nodeId: input.nodeId,
+    harness: "managed-agents" as AgentEndpoint["harness"],
+    transport: "managed_agents" as AgentEndpoint["transport"],
+    state: "active",
+    sessionId: input.sessionId,
+    metadata: {
+      observedExternal: true,
+      managedAgents: true,
+      externalSessionId: input.sessionId,
+      nativeSessionId: input.sessionId,
+    },
+  };
+}
+
 const ACP_ADAPTER_BY_TRANSPORT: Record<string, AcpAdapterType> = {
   antigravity_acp: "antigravity-acp",
   grok_acp: "grok-acp",
@@ -291,6 +320,7 @@ const INTERRUPTIBLE_TRANSPORTS = new Set([
   "opencode_acp",
   "devin_acp",
   "openclaw_acp",
+  "managed_agents",
   "in_place",
 ]);
 
@@ -709,6 +739,39 @@ export async function interruptEndpointTurn(
         lastError = errorText(error);
       }
     }
+  } else if ((transport as string) === "managed_agents" || (endpoint.harness as string) === "managed-agents") {
+    const sessionId = endpoint.sessionId?.trim()
+      || endpointMetadataString(endpoint, "externalSessionId")
+      || endpointMetadataString(endpoint, "nativeSessionId");
+    if (!sessionId) {
+      return {
+        ok: false,
+        acted: false,
+        method: null,
+        transport: "managed_agents",
+        reason: "invalid_session",
+        detail: "Managed Agents endpoint is missing a sessionId.",
+      };
+    }
+    const res = await (deps.interruptManagedAgents ?? interruptManagedAgentsSession)(sessionId);
+    if (res.ok) {
+      return {
+        ok: true,
+        acted: true,
+        method: "protocol:managed_agents_interrupt",
+        ...surfaceReceipt("protocol"),
+        transport: "managed_agents",
+        detail: res.detail,
+      };
+    }
+    return {
+      ok: false,
+      acted: false,
+      method: null,
+      transport: "managed_agents",
+      reason: res.code,
+      detail: res.detail,
+    };
   } else if (transport === "pi_rpc") {
     for (const sessionId of piSessionIdsForEndpoint(endpoint, record)) {
       try {
@@ -937,6 +1000,41 @@ export async function steerEndpointTurn(
       transport,
       reason: lastFailure?.reason ?? "no_active_turn",
       detail: lastFailure?.detail ?? `No active ACP turn could be steered for ${endpoint.id}.`,
+    };
+  }
+
+  if ((transport as string) === "managed_agents" || (endpoint.harness as string) === "managed-agents") {
+    const sessionId = endpoint.sessionId?.trim()
+      || endpointMetadataString(endpoint, "externalSessionId")
+      || endpointMetadataString(endpoint, "nativeSessionId");
+    if (!sessionId) {
+      return {
+        ok: false,
+        acted: false,
+        method: null,
+        transport: "managed_agents",
+        reason: "invalid_session",
+        detail: "Managed Agents endpoint is missing a sessionId.",
+      };
+    }
+    const res = await (deps.steerManagedAgents ?? steerManagedAgentsSession)(sessionId, text);
+    if (res.ok) {
+      return {
+        ok: true,
+        acted: true,
+        method: "protocol:managed_agents_steer",
+        ...surfaceReceipt("protocol"),
+        transport: "managed_agents",
+        detail: res.detail,
+      };
+    }
+    return {
+      ok: false,
+      acted: false,
+      method: null,
+      transport: "managed_agents",
+      reason: res.code,
+      detail: res.detail,
     };
   }
 

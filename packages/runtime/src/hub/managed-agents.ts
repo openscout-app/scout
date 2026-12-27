@@ -21,14 +21,14 @@
  * `scout hub connect managed-agents --since-days <n>` (at most 90).
  */
 
-import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { appendFileSync, chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { basename, join } from "node:path";
 
 import { resolveHubHome, resolveManagedAgentsMirrorRoot, type ManagedAgentsSessionMeta } from "./state.js";
 
-const DEFAULT_ANTHROPIC_BASE_URL = "https://api.anthropic.com";
-const ANTHROPIC_VERSION = "2023-06-01";
-const MANAGED_AGENTS_BETA = "managed-agents-2026-04-01";
+export const DEFAULT_ANTHROPIC_BASE_URL = "https://api.anthropic.com";
+export const ANTHROPIC_VERSION = "2023-06-01";
+export const MANAGED_AGENTS_BETA = "managed-agents-2026-04-01";
 
 class AnthropicApiError extends Error {
   constructor(readonly status: number, message: string) {
@@ -37,18 +37,53 @@ class AnthropicApiError extends Error {
   }
 }
 
+export type ManagedAgentsSendEvent =
+  | { type: "user.message"; content: Array<{ type: "text"; text: string }> }
+  | { type: "user.interrupt" }
+  | { type: "user.tool_confirmation"; tool_use_id: string; result: "allow" | "deny"; deny_message?: string };
+
+export type ManagedAgentsFileLike = {
+  id: string;
+  filename: string;
+  size_bytes?: number;
+  mime_type?: string | null;
+  created_at?: string;
+  downloadable?: boolean;
+  scope_id?: string | null;
+};
+
+export type ManagedAgentsArtifact = {
+  id: string;
+  filename: string;
+  sizeBytes: number | null;
+  mimeType: string | null;
+  createdAt: string | null;
+  downloadable: boolean;
+};
+
 export type ManagedAgentsClient = {
   beta: {
     sessions: {
       list(query: Record<string, string | number | boolean | undefined>): AsyncIterable<SessionLike>;
+      retrieve?(sessionId: string): Promise<SessionLike>;
       events: {
         list(sessionId: string, query: Record<string, string | number | boolean | undefined>): AsyncIterable<EventLike>;
+        send?(sessionId: string, body: { events: ManagedAgentsSendEvent[] }): Promise<{ data?: EventLike[] }>;
       };
+    };
+    files?: {
+      list(query: Record<string, string | number | boolean | undefined>): AsyncIterable<ManagedAgentsFileLike>;
+      download(fileId: string): Promise<{ bytes: Uint8Array; contentType: string | null }>;
     };
   };
 };
 
 type PageResponse<T> = { data?: T[]; next_page?: string | null };
+
+function redactApiKey(text: string, apiKey: string): string {
+  if (!apiKey || !text) return text;
+  return text.split(apiKey).join("[redacted]");
+}
 
 function createManagedAgentsFetchClient(options: {
   apiKey: string;
@@ -62,44 +97,65 @@ function createManagedAgentsFetchClient(options: {
   const timeoutMs = options.timeoutMs ?? 60_000;
   const fetchImpl = options.fetchImpl ?? fetch;
 
-  async function getPage<T>(path: string, params: Record<string, string | number | boolean | undefined>): Promise<PageResponse<T>> {
+  function headers(extra: Record<string, string> = {}): Record<string, string> {
+    return {
+      "x-api-key": options.apiKey,
+      "anthropic-version": ANTHROPIC_VERSION,
+      "anthropic-beta": MANAGED_AGENTS_BETA,
+      ...extra,
+    };
+  }
+
+  async function parseErrorResponse(response: Response): Promise<AnthropicApiError> {
+    const text = await response.text().catch(() => "");
+    let message = text.trim() || response.statusText || `HTTP ${response.status}`;
+    try {
+      const parsed = JSON.parse(text) as { error?: { message?: string } };
+      if (parsed?.error?.message) message = parsed.error.message;
+    } catch { /* plain text */ }
+    return new AnthropicApiError(response.status, redactApiKey(message, options.apiKey));
+  }
+
+  async function requestJson<T>(
+    method: "GET" | "POST",
+    path: string,
+    opts: {
+      params?: Record<string, string | number | boolean | undefined>;
+      body?: unknown;
+      retry?: boolean;
+    } = {},
+  ): Promise<T> {
     const url = new URL(`${baseUrl}${path}`);
-    for (const [key, value] of Object.entries(params)) {
+    for (const [key, value] of Object.entries(opts.params ?? {})) {
       if (value !== undefined) url.searchParams.set(key, String(value));
     }
+    const attempts = opts.retry === false ? 0 : maxRetries;
     let lastError: unknown;
-    for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    for (let attempt = 0; attempt <= attempts; attempt++) {
       try {
         const response = await fetchImpl(url.toString(), {
-          method: "GET",
-          headers: {
-            "x-api-key": options.apiKey,
-            "anthropic-version": ANTHROPIC_VERSION,
-            "anthropic-beta": MANAGED_AGENTS_BETA,
+          method,
+          headers: headers({
             accept: "application/json",
-          },
+            ...(opts.body !== undefined ? { "content-type": "application/json" } : {}),
+          }),
+          ...(opts.body !== undefined ? { body: JSON.stringify(opts.body) } : {}),
           signal: AbortSignal.timeout(timeoutMs),
         });
         if (response.ok) {
-          return (await response.json()) as PageResponse<T>;
+          return (await response.json()) as T;
         }
-        const text = await response.text().catch(() => "");
-        let message = text.trim() || response.statusText || `HTTP ${response.status}`;
-        try {
-          const parsed = JSON.parse(text) as { error?: { message?: string } };
-          if (parsed?.error?.message) message = parsed.error.message;
-        } catch { /* plain text */ }
-        const err = new AnthropicApiError(response.status, message);
+        const err = await parseErrorResponse(response);
         const retryable = response.status === 429 || response.status >= 500;
-        if (!retryable || attempt >= maxRetries) throw err;
+        if (!retryable || attempt >= attempts) throw err;
         lastError = err;
       } catch (error) {
         if (error instanceof AnthropicApiError) {
           const retryable = error.status === 429 || error.status >= 500;
-          if (!retryable || attempt >= maxRetries) throw error;
+          if (!retryable || attempt >= attempts) throw error;
           lastError = error;
-        } else if (attempt >= maxRetries) {
-          throw error;
+        } else if (attempt >= attempts) {
+          throw new Error(redactApiKey(error instanceof Error ? error.message : String(error), options.apiKey));
         } else {
           lastError = error;
         }
@@ -109,10 +165,26 @@ function createManagedAgentsFetchClient(options: {
     throw lastError;
   }
 
+  async function downloadBytes(path: string): Promise<{ bytes: Uint8Array; contentType: string | null }> {
+    const url = new URL(`${baseUrl}${path}`);
+    const response = await fetchImpl(url.toString(), {
+      method: "GET",
+      headers: headers({ accept: "*/*" }),
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (!response.ok) {
+      throw await parseErrorResponse(response);
+    }
+    const bytes = new Uint8Array(await response.arrayBuffer());
+    return { bytes, contentType: response.headers.get("content-type") };
+  }
+
   async function* paginate<T>(path: string, query: Record<string, string | number | boolean | undefined>): AsyncIterable<T> {
     let page: string | undefined;
     while (true) {
-      const result = await getPage<T>(path, page ? { ...query, page } : query);
+      const result = await requestJson<PageResponse<T>>("GET", path, {
+        params: page ? { ...query, page } : query,
+      });
       for (const item of result.data ?? []) yield item;
       if (!result.next_page) break;
       page = result.next_page;
@@ -123,9 +195,20 @@ function createManagedAgentsFetchClient(options: {
     beta: {
       sessions: {
         list: (query) => paginate<SessionLike>("/v1/sessions", query),
+        retrieve: (sessionId) => requestJson<SessionLike>("GET", `/v1/sessions/${encodeURIComponent(sessionId)}`),
         events: {
           list: (sessionId, query) => paginate<EventLike>(`/v1/sessions/${encodeURIComponent(sessionId)}/events`, query),
+          // Never auto-retry POST event writes to avoid duplicate user messages or confirmations.
+          send: (sessionId, body) =>
+            requestJson<{ data?: EventLike[] }>("POST", `/v1/sessions/${encodeURIComponent(sessionId)}/events`, {
+              body,
+              retry: false,
+            }),
         },
+      },
+      files: {
+        list: (query) => paginate<ManagedAgentsFileLike>("/v1/files", query),
+        download: (fileId) => downloadBytes(`/v1/files/${encodeURIComponent(fileId)}/content`),
       },
     },
   };
@@ -223,10 +306,75 @@ export function readManagedAgentsStatus(home = resolveHubHome()): ManagedAgentsP
   }
 }
 
+export function isValidManagedAgentsSessionId(sessionId: string): boolean {
+  return SESSION_ID.test(sessionId);
+}
+
 export function managedAgentsSessionPaths(root: string, label: string, sessionId: string): { events: string; meta: string } | null {
   if (!isValidManagedAgentsLabel(label) || !SESSION_ID.test(sessionId)) return null;
   const dir = join(root, label);
   return { events: join(dir, `${sessionId}.jsonl`), meta: join(dir, `${sessionId}.session.json`) };
+}
+
+export function findManagedAgentsMirrorFiles(
+  sessionId: string,
+  mirrorRoot = resolveManagedAgentsMirrorRoot(),
+): { label: string; eventsPath: string; metaPath: string } | null {
+  const clean = sessionId.trim();
+  if (!clean || !SESSION_ID.test(clean) || basename(clean) !== clean) return null;
+  let labels: string[];
+  try {
+    labels = readdirSync(mirrorRoot);
+  } catch {
+    return null;
+  }
+  let newest: { label: string; eventsPath: string; metaPath: string; mtimeMs: number } | null = null;
+  for (const label of labels) {
+    if (!isValidManagedAgentsLabel(label)) continue;
+    const paths = managedAgentsSessionPaths(mirrorRoot, label, clean);
+    if (!paths) continue;
+    try {
+      const st = statSync(paths.events);
+      if (!st.isFile()) continue;
+      if (!newest || st.mtimeMs > newest.mtimeMs) {
+        newest = { label, eventsPath: paths.events, metaPath: paths.meta, mtimeMs: st.mtimeMs };
+      }
+    } catch { /* missing or not a dir */ }
+  }
+  return newest ? { label: newest.label, eventsPath: newest.eventsPath, metaPath: newest.metaPath } : null;
+}
+
+export function readManagedAgentsSessionMeta(metaPath: string): ManagedAgentsSessionMeta | null {
+  try {
+    return readJson<ManagedAgentsSessionMeta>(metaPath);
+  } catch {
+    return null;
+  }
+}
+
+export function resolveManagedAgentsApiConfig(options: {
+  home?: string;
+  env?: NodeJS.ProcessEnv;
+} = {}): ManagedAgentsConfig | null {
+  const env = options.env ?? process.env;
+  const home = options.home ?? resolveHubHome(env);
+  try {
+    const stored = loadManagedAgentsConfig(home);
+    if (stored) return stored;
+  } catch {
+    // Fall through to env fallback if config file is missing/unreadable.
+  }
+  const envKey = env.ANTHROPIC_API_KEY?.trim();
+  if (!envKey) return null;
+  const baseURL = env.ANTHROPIC_BASE_URL?.trim();
+  return {
+    v: 1,
+    label: "anthropic",
+    apiKey: envKey,
+    ...(baseURL ? { baseURL } : {}),
+    lookbackDays: 7,
+    createdAt: "",
+  };
 }
 
 type SessionLike = {
@@ -240,6 +388,30 @@ type SessionLike = {
 };
 
 type EventLike = { id: string; type: string; processed_at?: string | null };
+
+function recoverProgressFromExistingJsonl(eventsPath: string): SessionProgress {
+  const progress: SessionProgress = { updatedAt: "", lastProcessedAt: null, idsAtLast: [], events: 0 };
+  try {
+    const raw = readFileSync(eventsPath, "utf8");
+    for (const line of raw.split(/\r?\n/u)) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      try {
+        const parsed = JSON.parse(trimmed) as Partial<EventLike>;
+        progress.events += 1;
+        if (typeof parsed.processed_at === "string" && parsed.processed_at) {
+          if (!progress.lastProcessedAt || parsed.processed_at > progress.lastProcessedAt) {
+            progress.lastProcessedAt = parsed.processed_at;
+            progress.idsAtLast = typeof parsed.id === "string" && parsed.id ? [parsed.id] : [];
+          } else if (parsed.processed_at === progress.lastProcessedAt && typeof parsed.id === "string" && parsed.id) {
+            if (!progress.idsAtLast.includes(parsed.id)) progress.idsAtLast.push(parsed.id);
+          }
+        }
+      } catch { /* ignore partial line */ }
+    }
+  } catch { /* unreadable */ }
+  return progress;
+}
 
 function metaFromSession(session: SessionLike): ManagedAgentsSessionMeta {
   return {
@@ -263,6 +435,10 @@ export type ManagedAgentsPullerOptions = {
   client?: (config: ManagedAgentsConfig) => ManagedAgentsClient;
   /** Retry count for transient 429/5xx API errors (default 2). */
   maxRetries?: number;
+  /** Optional fetch implementation override (for tests). */
+  fetchImpl?: typeof fetch;
+  /** Optional process env override (for tests). */
+  env?: NodeJS.ProcessEnv;
   log?: (message: string) => void;
   now?: () => number;
 };
@@ -308,6 +484,54 @@ export class ManagedAgentsPuller {
   pullOnce(): Promise<ManagedAgentsPullSummary> {
     this.running ??= this.pass().finally(() => { this.running = null; });
     return this.running;
+  }
+
+  /** Fast single-session refresh (used immediately after cloud actuation). */
+  async pullSessionById(sessionId: string): Promise<{ ok: boolean; appended: number; status?: string; error?: string }> {
+    const cleanId = sessionId.trim();
+    if (!isValidManagedAgentsSessionId(cleanId)) {
+      return { ok: false, appended: 0, error: "invalid session id" };
+    }
+    const config = resolveManagedAgentsApiConfig({ home: this.home, env: this.options.env });
+    if (!config) {
+      return { ok: false, appended: 0, error: "Managed Agents API key is not configured" };
+    }
+    const existingMirror = findManagedAgentsMirrorFiles(cleanId, this.mirrorRoot);
+    const effectiveConfig: ManagedAgentsConfig = existingMirror
+      ? { ...config, label: existingMirror.label }
+      : config;
+    const statePath = join(this.home, STATE_FILE);
+    let state: ProgressState = { v: 1, sessions: {} };
+    try {
+      state = readJson<ProgressState>(statePath) ?? { v: 1, sessions: {} };
+    } catch { /* start clean */ }
+
+    try {
+      const client = managedAgentsClient(effectiveConfig, this.options);
+      let session: SessionLike;
+      if (client.beta.sessions.retrieve) {
+        session = await client.beta.sessions.retrieve(cleanId);
+      } else {
+        const meta = existingMirror ? readManagedAgentsSessionMeta(existingMirror.metaPath) : null;
+        session = {
+          id: cleanId,
+          title: meta?.title ?? null,
+          status: meta?.status ?? "running",
+          agent: meta?.agent ?? null,
+          created_at: meta?.createdAt ?? new Date().toISOString(),
+          updated_at: new Date().toISOString(),
+          archived_at: meta?.archivedAt ?? null,
+        };
+      }
+      const appended = await this.pullSession(client, effectiveConfig, session, state);
+      try {
+        mkdirSync(this.home, { recursive: true, mode: 0o700 });
+        writePrivateJson(statePath, state);
+      } catch { /* state persistence is best effort */ }
+      return { ok: true, appended, status: session.status };
+    } catch (error) {
+      return { ok: false, appended: 0, error: redactApiKey(describeError(error), effectiveConfig.apiKey) };
+    }
   }
 
   private async pass(): Promise<ManagedAgentsPullSummary> {
@@ -379,10 +603,15 @@ export class ManagedAgentsPuller {
     mkdirSync(join(this.mirrorRoot, config.label), { recursive: true, mode: 0o700 });
     const previous = state.sessions[session.id];
     const fileExists = existsSync(paths.events);
-    const progress: SessionProgress = previous && fileExists
-      ? { ...previous, idsAtLast: [...previous.idsAtLast] }
-      : { updatedAt: "", lastProcessedAt: null, idsAtLast: [], events: 0 };
-    if (!fileExists) writeFileSync(paths.events, "", { mode: 0o600 });
+    let progress: SessionProgress;
+    if (previous && fileExists) {
+      progress = { ...previous, idsAtLast: [...previous.idsAtLast] };
+    } else if (fileExists) {
+      progress = recoverProgressFromExistingJsonl(paths.events);
+    } else {
+      progress = { updatedAt: "", lastProcessedAt: null, idsAtLast: [], events: 0 };
+      writeFileSync(paths.events, "", { mode: 0o600 });
+    }
 
     const skip = new Set(progress.idsAtLast);
     const query = { order: "asc" as const, limit: 1000, ...(progress.lastProcessedAt ? { "created_at[gte]": progress.lastProcessedAt } : {}) };
@@ -441,7 +670,343 @@ function managedAgentsClient(config: ManagedAgentsConfig, options: ManagedAgents
       ...(config.baseURL ? { baseURL: config.baseURL } : {}),
       maxRetries: options.maxRetries ?? 2,
       timeoutMs: 60_000,
+      ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
     });
+}
+
+export type ManagedAgentsActuatorOptions = {
+  home?: string;
+  mirrorRoot?: string;
+  env?: NodeJS.ProcessEnv;
+  fetchImpl?: typeof fetch;
+  client?: (config: ManagedAgentsConfig) => ManagedAgentsClient;
+  /** Skip immediate mirror refresh after sending events (default false). */
+  skipRefresh?: boolean;
+  timeoutMs?: number;
+};
+
+export type ManagedAgentsActuationResult = {
+  ok: boolean;
+  sessionId: string;
+  code: string;
+  detail: string;
+  eventIds?: string[];
+  refreshed?: boolean;
+  appended?: number;
+  sessionStatus?: string;
+  httpStatus?: number;
+};
+
+export async function refreshManagedAgentsSession(
+  sessionId: string,
+  options: ManagedAgentsActuatorOptions = {},
+): Promise<{ ok: boolean; appended: number; status?: string; error?: string }> {
+  const puller = new ManagedAgentsPuller({
+    home: options.home,
+    mirrorRoot: options.mirrorRoot,
+    env: options.env,
+    fetchImpl: options.fetchImpl,
+    client: options.client,
+    maxRetries: 0,
+  });
+  return puller.pullSessionById(sessionId);
+}
+
+export async function sendManagedAgentsEvents(
+  sessionId: string,
+  events: ManagedAgentsSendEvent[],
+  options: ManagedAgentsActuatorOptions = {},
+): Promise<ManagedAgentsActuationResult> {
+  const cleanId = sessionId.trim();
+  if (!isValidManagedAgentsSessionId(cleanId)) {
+    return { ok: false, sessionId: cleanId, code: "invalid_session", detail: "Invalid Managed Agents session id.", httpStatus: 400 };
+  }
+  if (!events.length) {
+    return { ok: false, sessionId: cleanId, code: "invalid_events", detail: "At least one event is required.", httpStatus: 400 };
+  }
+  const config = resolveManagedAgentsApiConfig({ home: options.home, env: options.env });
+  if (!config) {
+    return {
+      ok: false,
+      sessionId: cleanId,
+      code: "managed_agents_unconfigured",
+      detail: "Managed Agents API key is not configured on this host.",
+      httpStatus: 503,
+    };
+  }
+
+  try {
+    const client = options.client?.(config) ?? createManagedAgentsFetchClient({
+      apiKey: config.apiKey,
+      ...(config.baseURL ? { baseURL: config.baseURL } : {}),
+      maxRetries: 0,
+      timeoutMs: options.timeoutMs ?? 30_000,
+      ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
+    });
+    if (!client.beta.sessions.events.send) {
+      return {
+        ok: false,
+        sessionId: cleanId,
+        code: "unsupported_client",
+        detail: "Managed Agents client does not support sending events.",
+        httpStatus: 501,
+      };
+    }
+    const response = await client.beta.sessions.events.send(cleanId, { events });
+    const eventIds = (response?.data ?? [])
+      .map((item) => item?.id)
+      .filter((id): id is string => typeof id === "string" && id.length > 0);
+
+    let refreshed = false;
+    let appended = 0;
+    let sessionStatus: string | undefined;
+    if (!options.skipRefresh) {
+      const pull = await refreshManagedAgentsSession(cleanId, options).catch(() => null);
+      if (pull?.ok) {
+        refreshed = true;
+        appended = pull.appended;
+        sessionStatus = pull.status;
+      }
+    }
+
+    return {
+      ok: true,
+      sessionId: cleanId,
+      code: "accepted",
+      detail: "Sent event to Claude Managed Agents session.",
+      ...(eventIds.length > 0 ? { eventIds } : {}),
+      refreshed,
+      appended,
+      ...(sessionStatus ? { sessionStatus } : {}),
+      httpStatus: 200,
+    };
+  } catch (error) {
+    const httpStatus = error instanceof AnthropicApiError ? error.status : 502;
+    const detail = redactApiKey(describeError(error), config.apiKey);
+    const code = httpStatus === 401 || httpStatus === 403
+      ? "auth_failed"
+      : httpStatus === 404
+        ? "not_found"
+        : httpStatus === 409
+          ? "session_conflict"
+          : httpStatus === 429
+            ? "rate_limited"
+            : "upstream_failed";
+    return { ok: false, sessionId: cleanId, code, detail, httpStatus };
+  }
+}
+
+export async function steerManagedAgentsSession(
+  sessionId: string,
+  prompt: string,
+  options: ManagedAgentsActuatorOptions = {},
+): Promise<ManagedAgentsActuationResult> {
+  const text = prompt.trim();
+  if (!text) {
+    return { ok: false, sessionId, code: "invalid_prompt", detail: "A non-empty prompt is required.", httpStatus: 400 };
+  }
+  const result = await sendManagedAgentsEvents(
+    sessionId,
+    [{ type: "user.message", content: [{ type: "text", text }] }],
+    options,
+  );
+  if (result.ok) {
+    return { ...result, detail: "Sent user.message to Claude Managed Agents session." };
+  }
+  return result;
+}
+
+export async function interruptManagedAgentsSession(
+  sessionId: string,
+  options: ManagedAgentsActuatorOptions & { prompt?: string } = {},
+): Promise<ManagedAgentsActuationResult> {
+  const redirect = options.prompt?.trim();
+  const events: ManagedAgentsSendEvent[] = redirect
+    ? [
+        { type: "user.interrupt" },
+        { type: "user.message", content: [{ type: "text", text: redirect }] },
+      ]
+    : [{ type: "user.interrupt" }];
+  const result = await sendManagedAgentsEvents(sessionId, events, options);
+  if (result.ok) {
+    return {
+      ...result,
+      detail: redirect
+        ? "Sent user.interrupt + redirect user.message to Claude Managed Agents session."
+        : "Sent user.interrupt to Claude Managed Agents session.",
+    };
+  }
+  return result;
+}
+
+export async function confirmManagedAgentsTool(
+  sessionId: string,
+  toolUseId: string,
+  decision: "allow" | "deny",
+  options: ManagedAgentsActuatorOptions & { denyMessage?: string } = {},
+): Promise<ManagedAgentsActuationResult> {
+  const cleanToolUseId = toolUseId.trim();
+  if (!cleanToolUseId || !/^[A-Za-z0-9_-]{1,200}$/u.test(cleanToolUseId)) {
+    return { ok: false, sessionId, code: "invalid_call", detail: "Invalid tool_use_id.", httpStatus: 400 };
+  }
+  const event: ManagedAgentsSendEvent = {
+    type: "user.tool_confirmation",
+    tool_use_id: cleanToolUseId,
+    result: decision,
+    ...(decision === "deny" && options.denyMessage?.trim() ? { deny_message: options.denyMessage.trim() } : {}),
+  };
+  const result = await sendManagedAgentsEvents(sessionId, [event], options);
+  if (result.ok) {
+    return {
+      ...result,
+      detail: `Sent user.tool_confirmation (${decision}) for ${cleanToolUseId}.`,
+    };
+  }
+  return result;
+}
+
+export async function listManagedAgentsArtifacts(
+  sessionId: string,
+  options: ManagedAgentsActuatorOptions = {},
+): Promise<{ ok: boolean; sessionId: string; artifacts: ManagedAgentsArtifact[]; code?: string; detail?: string; httpStatus?: number }> {
+  const cleanId = sessionId.trim();
+  if (!isValidManagedAgentsSessionId(cleanId)) {
+    return { ok: false, sessionId: cleanId, artifacts: [], code: "invalid_session", detail: "Invalid Managed Agents session id.", httpStatus: 400 };
+  }
+  const config = resolveManagedAgentsApiConfig({ home: options.home, env: options.env });
+  if (!config) {
+    return {
+      ok: false,
+      sessionId: cleanId,
+      artifacts: [],
+      code: "managed_agents_unconfigured",
+      detail: "Managed Agents API key is not configured on this host.",
+      httpStatus: 503,
+    };
+  }
+  try {
+    const client = options.client?.(config) ?? createManagedAgentsFetchClient({
+      apiKey: config.apiKey,
+      ...(config.baseURL ? { baseURL: config.baseURL } : {}),
+      maxRetries: 1,
+      timeoutMs: options.timeoutMs ?? 30_000,
+      ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
+    });
+    if (!client.beta.files) {
+      return { ok: false, sessionId: cleanId, artifacts: [], code: "unsupported_client", detail: "Files API unavailable.", httpStatus: 501 };
+    }
+    const artifacts: ManagedAgentsArtifact[] = [];
+    for await (const file of client.beta.files.list({ scope_id: cleanId })) {
+      artifacts.push({
+        id: file.id,
+        filename: file.filename,
+        sizeBytes: typeof file.size_bytes === "number" && Number.isFinite(file.size_bytes) ? file.size_bytes : null,
+        mimeType: typeof file.mime_type === "string" && file.mime_type.trim() ? file.mime_type.trim() : null,
+        createdAt: typeof file.created_at === "string" && file.created_at.trim() ? file.created_at.trim() : null,
+        downloadable: file.downloadable === true,
+      });
+    }
+    return { ok: true, sessionId: cleanId, artifacts, httpStatus: 200 };
+  } catch (error) {
+    const httpStatus = error instanceof AnthropicApiError ? error.status : 502;
+    return {
+      ok: false,
+      sessionId: cleanId,
+      artifacts: [],
+      code: httpStatus === 401 || httpStatus === 403 ? "auth_failed" : "upstream_failed",
+      detail: redactApiKey(describeError(error), config.apiKey),
+      httpStatus,
+    };
+  }
+}
+
+export async function downloadManagedAgentsArtifact(
+  sessionId: string,
+  fileId: string,
+  options: ManagedAgentsActuatorOptions = {},
+): Promise<
+  | { ok: true; sessionId: string; fileId: string; filename: string; contentType: string; bytes: Uint8Array }
+  | { ok: false; sessionId: string; fileId: string; code: string; detail: string; httpStatus: number }
+> {
+  const cleanId = sessionId.trim();
+  const cleanFileId = fileId.trim();
+  if (!isValidManagedAgentsSessionId(cleanId)) {
+    return { ok: false, sessionId: cleanId, fileId: cleanFileId, code: "invalid_session", detail: "Invalid Managed Agents session id.", httpStatus: 400 };
+  }
+  if (!cleanFileId || !/^[A-Za-z0-9_-]{1,200}$/u.test(cleanFileId)) {
+    return { ok: false, sessionId: cleanId, fileId: cleanFileId, code: "invalid_file", detail: "Invalid artifact file id.", httpStatus: 400 };
+  }
+  const listed = await listManagedAgentsArtifacts(cleanId, options);
+  if (!listed.ok) {
+    return {
+      ok: false,
+      sessionId: cleanId,
+      fileId: cleanFileId,
+      code: listed.code ?? "upstream_failed",
+      detail: listed.detail ?? "Could not list session artifacts.",
+      httpStatus: listed.httpStatus ?? 502,
+    };
+  }
+  const target = listed.artifacts.find((artifact) => artifact.id === cleanFileId);
+  if (!target) {
+    return {
+      ok: false,
+      sessionId: cleanId,
+      fileId: cleanFileId,
+      code: "not_found",
+      detail: "Artifact does not belong to this session.",
+      httpStatus: 404,
+    };
+  }
+  if (!target.downloadable) {
+    return {
+      ok: false,
+      sessionId: cleanId,
+      fileId: cleanFileId,
+      code: "not_downloadable",
+      detail: "Artifact is not downloadable.",
+      httpStatus: 409,
+    };
+  }
+  const config = resolveManagedAgentsApiConfig({ home: options.home, env: options.env });
+  if (!config) {
+    return {
+      ok: false,
+      sessionId: cleanId,
+      fileId: cleanFileId,
+      code: "managed_agents_unconfigured",
+      detail: "Managed Agents API key is not configured on this host.",
+      httpStatus: 503,
+    };
+  }
+  try {
+    const client = options.client?.(config) ?? createManagedAgentsFetchClient({
+      apiKey: config.apiKey,
+      ...(config.baseURL ? { baseURL: config.baseURL } : {}),
+      maxRetries: 0,
+      timeoutMs: options.timeoutMs ?? 60_000,
+      ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
+    });
+    const downloaded = await client.beta.files!.download(cleanFileId);
+    return {
+      ok: true,
+      sessionId: cleanId,
+      fileId: cleanFileId,
+      filename: target.filename,
+      contentType: downloaded.contentType || target.mimeType || "application/octet-stream",
+      bytes: downloaded.bytes,
+    };
+  } catch (error) {
+    const httpStatus = error instanceof AnthropicApiError ? error.status : 502;
+    return {
+      ok: false,
+      sessionId: cleanId,
+      fileId: cleanFileId,
+      code: httpStatus === 401 || httpStatus === 403 ? "auth_failed" : "upstream_failed",
+      detail: redactApiKey(describeError(error), config.apiKey),
+      httpStatus,
+    };
+  }
 }
 
 export type ManagedAgentsConnectResult =

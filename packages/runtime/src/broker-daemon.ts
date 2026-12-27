@@ -32,7 +32,12 @@ import { createBoardObserverAdapter, createObserverConfigReader, ObserverSupervi
 import { RoomConveneService } from "./room-convene-service.js";
 import { BrokerFallbackRunService } from "./broker-fallback-run-service.js";
 import { HubCollectorService } from "./hub/collector.js";
-import { ManagedAgentsPuller } from "./hub/managed-agents.js";
+import {
+  findManagedAgentsMirrorFiles,
+  ManagedAgentsPuller,
+  resolveManagedAgentsApiConfig,
+  steerManagedAgentsSession,
+} from "./hub/managed-agents.js";
 import { BrokerShowStore } from "./broker-show-store.js";
 import { BrokerPostStore } from "./broker-post-store.js";
 import { BrokerDeskStore } from "./broker-desk-store.js";
@@ -77,6 +82,7 @@ import {
   steerEndpointTurn,
   type BrokerTurnActuatorDeps,
   type TurnActuationResult,
+  makeManagedAgentsSessionEndpoint,
   makeObservedSessionEndpoint,
 } from "./broker-turn-actuator.js";
 import { findLiveClaudeSession } from "./claude-session-records.js";
@@ -6905,6 +6911,20 @@ async function resolveObservedSessionActuationTarget(
       observedExternal: true,
     };
   }
+  const managedPrefix = selector.startsWith("session:managed-agents:")
+    ? selector.slice("session:managed-agents:".length).trim()
+    : null;
+  const managedId = managedPrefix || selector;
+  if (
+    findManagedAgentsMirrorFiles(managedId)
+    || (managedPrefix && resolveManagedAgentsApiConfig() !== null)
+  ) {
+    return {
+      kind: "local",
+      endpoint: makeManagedAgentsSessionEndpoint({ sessionId: managedId, nodeId }),
+      observedExternal: true,
+    };
+  }
   return direct;
 }
 
@@ -6966,6 +6986,25 @@ async function drainSessionControlQueue(sessionId: string): Promise<boolean> {
         method: "queue:drain",
         transport: target.kind === "local" ? (target.endpoint.transport ?? "in_place") : "broker",
       });
+      if (target.kind === "local" && target.endpoint.transport === ("managed_agents" as AgentEndpoint["transport"])) {
+        const res = await steerManagedAgentsSession(target.endpoint.sessionId ?? key, body);
+        if (res.ok) {
+          sessionControlLedger.settle(record.id, leaseId, {
+            status: "accepted",
+            method: "protocol:managed_agents_steer",
+            transport: "managed_agents",
+            detail: res.detail,
+          });
+          return true;
+        }
+        sessionControlLedger.settle(record.id, leaseId, {
+          status: "refused_nothing_sent",
+          method: null,
+          transport: "managed_agents",
+          detail: res.detail,
+        });
+        return false;
+      }
       if (target.kind === "local" && target.observedExternal) {
         const harness = target.endpoint.harness === "codex" ? "codex" : "claude";
         const delivered = await deliverInPlace({
