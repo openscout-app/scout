@@ -401,9 +401,12 @@ export function stripDimTerminalRuns(value: string): string {
   let out = "";
   let dim = false;
   let last = 0;
+  // tmux can reset dim at the start of the next row. Keep row breaks
+  // so a separator never becomes part of the preceding composer text.
+  const visible = (run: string) => dim ? run.replace(/[^\r\n]+/g, "") : run;
   const sgr = /\x1B\[([0-9;]*)m/g;
   for (let match = sgr.exec(value); match; match = sgr.exec(value)) {
-    if (!dim) out += value.slice(last, match.index);
+    out += visible(value.slice(last, match.index));
     last = match.index + match[0].length;
     const params = match[1] ? match[1].split(";") : ["0"];
     for (let index = 0; index < params.length; index += 1) {
@@ -418,7 +421,7 @@ export function stripDimTerminalRuns(value: string): string {
       }
     }
   }
-  if (!dim) out += value.slice(last);
+  out += visible(value.slice(last));
   return out;
 }
 
