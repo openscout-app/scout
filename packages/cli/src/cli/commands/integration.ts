@@ -6,7 +6,7 @@ import { ScoutCliError } from "../errors.ts";
 import { requestBrokerJson } from "../../lib/core/broker/request.ts";
 import { resolveScoutBrokerUrl } from "../../lib/core/broker/url.ts";
 import { VERCEL_BOARD_HELP, runVercelBoardCommand } from "./vercel-board.ts";
-import { runIntegrationsStatusCommand } from "./integrations-status.ts";
+import { runIntegrationsStatusCommand } from "../integrations-status-wiring.ts";
 
 export const INTEGRATION_HELP = [
   "scout integrations status [--category ade|bridge] [--id <slug>] [--json]",

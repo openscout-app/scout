@@ -58,6 +58,8 @@ export const ANTIGRAVITY_ACP_DESCRIPTOR: AcpAdapterDescriptor = {
   label: "Google Antigravity",
 };
 
+export const CODEX_CLI_BINARY_NAME = "codex";
+
 export const ACP_ADAPTER_DESCRIPTORS: Readonly<Record<AcpAdapterType, AcpAdapterDescriptor>> = {
   "grok-acp": GROK_ACP_DESCRIPTOR,
   "kimi-acp": KIMI_ACP_DESCRIPTOR,

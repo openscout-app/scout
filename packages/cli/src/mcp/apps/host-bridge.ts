@@ -205,7 +205,7 @@ export class App {
    * tool input and the tool result immediately after the handshake.
    */
   async connect(): Promise<void> {
-    if (this.connected) throw new Error("App is already connected. Call close() before connecting again.");
+    if (this.connected) throw new Error("Already connected");
     this.connected = true;
     window.addEventListener("message", this.listener);
     try {
@@ -217,7 +217,7 @@ export class App {
           protocolVersion: PROTOCOL_VERSION,
         },
       })) as { hostCapabilities?: HostCapabilities; hostInfo?: HostInfo; hostContext?: HostContext } | undefined;
-      if (result === undefined) throw new Error(`Server sent invalid initialize result: ${result}`);
+      if (result === undefined) throw new Error("Invalid initialize result");
       this.hostCapabilities = result.hostCapabilities;
       this.hostInfo = result.hostInfo;
       this.hostContext = result.hostContext;
@@ -241,11 +241,7 @@ export class App {
 
   /** Calls a tool on this page's MCP server through the host. */
   callServerTool(params: CallToolParams, options?: RequestOptions): Promise<CallToolResult> {
-    if (typeof params === "string") {
-      throw new Error(
-        `callServerTool() expects an object as its first argument, but received a string ("${params}"). Did you mean: callServerTool({ name: "${params}", arguments: { ... } })?`,
-      );
-    }
+    if (typeof params === "string") throw new Error("callServerTool expects { name, arguments }");
     return this.request(
       { method: "tools/call", params },
       undefined,
@@ -358,18 +354,13 @@ export class App {
       this.receiveRequest(id, message.method, message.params);
     } else if (typeof message.method === "string" && !("id" in message)) {
       this.receiveNotification(message.method, message.params);
-    } else {
-      console.error("Failed to parse message", message);
     }
   }
 
   private receiveResponse(message: JsonObject): void {
     const id = Number(message.id);
     const request = this.pending.get(id);
-    if (!request) {
-      console.error(`Received a response for an unknown message ID: ${JSON.stringify(message)}`);
-      return;
-    }
+    if (!request) return;
     if ("result" in message) {
       request.resolve(normalizeResult(request.method, message.result));
       return;
@@ -404,7 +395,7 @@ export class App {
       try {
         this.dispatch(method, params);
       } catch (error) {
-        console.error(`Uncaught error in notification handler: ${error}`);
+        console.error(error);
       }
     });
   }
@@ -439,10 +430,7 @@ export class App {
     const { progressToken, ...progress } = params;
     const id = Number(progressToken);
     const request = this.pending.get(id);
-    if (!request?.onprogress) {
-      console.error(`Received a progress notification for an unknown token: ${JSON.stringify(params)}`);
-      return;
-    }
+    if (!request?.onprogress) return;
     if (request.resetTimeoutOnProgress) {
       clearTimeout(request.timer);
       request.timer = setTimeout(

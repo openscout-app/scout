@@ -82,7 +82,11 @@ import type { ScoutFlightRecord } from "../../lib/core/broker/transport.ts";
 import { isScoutFlightWaitTimeoutError, ScoutFlightWaitError } from "@openscout/runtime/client";
 import { skillClient, skillAskReceipt } from "../../lib/core/broker/skill-client.ts";
 import { SCOUT_FLIGHT_TAIL_TOOL_META } from "../mcp-apps.ts";
-import { resolve } from "node:path";
+import type { LedgerMark, LedgerRow } from "../apps/ledger-row.ts";
+import { cleanTitle, compactActor, compactTarget, firstSentence, inferTargetHarness, shortSessionRef } from "../apps/ledger.ts";
+import { harnessKey, harnessName } from "../apps/ui-kit.ts";
+import { cachedWithTtl, type TtlCacheEntry } from "../ttl-cache.ts";
+import { basename, resolve } from "node:path";
 import * as z from "zod/v4";
 import { DEFAULT_INLINE_ASK_TIMEOUT_SECONDS, MAX_INLINE_ASK_TIMEOUT_SECONDS, nativeSessionUuid, type ScoutAskCommand, type ScoutAskReceipt } from "../../lib/core/broker/ask-types.ts";
 import { resolveExplicitSessionId } from "../../lib/session-env.ts";
@@ -96,7 +100,79 @@ const reportFallbackRun = lazyCall(() => import("../../lib/core/broker/transport
 const resolveCliCrewRoleForAsk = lazyCall(() => import("../../lib/core/crew.ts"), "resolveCliCrewRoleForAsk");
 const waitInlineForAskReceipt = lazyCall(() => import("../../lib/core/broker/ask-inline.ts"), "waitInlineForAskReceipt");
 
+const PROFILE_HARNESS_HINTS: Record<string, string> = {
+  opus: "claude",
+  sonnet: "claude",
+  haiku: "claude",
+  fable: "codex",
+  kimi: "kimi",
+  grok: "grok",
+};
+
+type RadarTargetHint = {
+  title: string | null;
+  harness: string | null;
+  model: string | null;
+  repoName: string | null;
+  nativeSessionId: string | null;
+};
+
+const RADAR_HINT_TTL_MS = 5_000;
+const RADAR_HINT_TIMEOUT_MS = 250;
+
 export function registerAskAndWaitTools(ctx: McpServerContext): void {
+  const radarCache = new Map<string, TtlCacheEntry<import("@openscout/protocol").ObservedSessionRadarRow[]>>();
+
+  async function lookupRadarTargetHint(
+    targetAgentId: string | null | undefined,
+    targetSessionId: string | null | undefined,
+  ): Promise<RadarTargetHint | null> {
+    if (ctx.remotePrincipal) return null;
+    if (ctx.deps.scoutAskHandler !== defaultScoutAskHandler && !ctx.hasCustomBrokerSectionDeps) return null;
+    if (!ctx.deps.readSessionRadar) return null;
+    const rawAgent = targetAgentId?.trim() || "";
+    const bareAgent = rawAgent.split(".")[0] || "";
+    const rawSession = targetSessionId?.trim().replace(/^session:/i, "") || "";
+    if (!bareAgent && !rawSession) return null;
+
+    const env = ctx.call().env;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const deadline = new Promise<null>((resolvePromise) => {
+      timer = setTimeout(() => resolvePromise(null), RADAR_HINT_TIMEOUT_MS);
+    });
+    const load = cachedWithTtl(
+      radarCache,
+      "local-radar",
+      RADAR_HINT_TTL_MS,
+      async () => (await ctx.deps.readSessionRadar!({ limit: 80 }, env)).sessions ?? [],
+      false,
+      4,
+    ).catch(() => null);
+    const sessions = await Promise.race([load, deadline]).finally(() => clearTimeout(timer));
+    if (!sessions?.length) return null;
+
+    const hit = sessions.find((row) => {
+      const nativeId = row.identity?.nativeSessionId?.trim() || "";
+      if (rawSession && (nativeId === rawSession || `session-${nativeId}` === rawSession)) return true;
+      if (bareAgent && nativeId && (bareAgent === nativeId || bareAgent.endsWith(`-${nativeId}`))) return true;
+      return (row.links ?? []).some((link) => {
+        const linked = link.id?.trim() || "";
+        const bareLinked = linked.split(".")[0] || "";
+        return Boolean(
+          (bareAgent && (linked === rawAgent || bareLinked === bareAgent))
+          || (rawSession && (linked === rawSession || bareLinked === rawSession)),
+        );
+      });
+    });
+    if (!hit) return null;
+    return {
+      title: cleanTitle(hit.title) ?? cleanTitle(hit.goal) ?? null,
+      harness: hit.identity?.harness ?? null,
+      model: hit.model ?? null,
+      repoName: hit.repoName ?? (hit.cwd ? basename(hit.cwd) : null),
+      nativeSessionId: hit.identity?.nativeSessionId ?? null,
+    };
+  }
   const askConfig = {
       title: "Ask",
       description: "Create a task and return on acceptance. Pick one route: `to`, `operator`, `channel` (FYI only), `projectPath` (+ `on` for another mesh machine), `ref` (follow-up/cancel/steer), or `continue` (successor). `fyi=true` sends a message without a task; `cancel=true` or `steer=true` requires `ref`; `notify=true` pings the operator when ready. Wait with `wait`.",
@@ -685,13 +761,53 @@ export function registerAskAndWaitTools(ctx: McpServerContext): void {
         };
       }
 
-      return presentAskReceipt(structuredContent, { resolvedReplyMode, timeoutSeconds, resolvedCurrentDirectory, resolvedSenderId,
-        targetLabel: targetTo ?? targetProjectPath, targetSession, swarmId: resolveAskSwarmId({ workItem, labels, relation }) });
+      return presentAskReceipt(structuredContent, {
+        resolvedReplyMode,
+        timeoutSeconds,
+        resolvedCurrentDirectory,
+        resolvedSenderId,
+        resolvedReplyToSessionId,
+        targetLabel: targetTo ?? targetProjectPath,
+        targetSession,
+        swarmId: resolveAskSwarmId({ workItem, labels, relation }),
+        cardHint: {
+          operator: Boolean(operator),
+          channel: channel?.trim() || null,
+          fyi: Boolean(fyi),
+          steer: Boolean(steer),
+          cancel: Boolean(cancel),
+          notify: Boolean(notify),
+          body: resolvedPromptBody,
+          workTitle: workItem?.title ?? null,
+          harness: resolvedHarness ?? (effectiveProfile ? PROFILE_HARNESS_HINTS[effectiveProfile.toLowerCase()] ?? null : null),
+          model: resolvedModel ?? null,
+          profile: effectiveProfile ?? null,
+          project: targetProjectPath ? basename(targetProjectPath) : null,
+          host: effectiveOnHost ?? null,
+        },
+      });
     };
+
+  type AskCardHint = {
+    operator?: boolean;
+    channel?: string | null;
+    fyi?: boolean;
+    steer?: boolean;
+    cancel?: boolean;
+    notify?: boolean;
+    body?: string | null;
+    workTitle?: string | null;
+    harness?: string | null;
+    model?: string | null;
+    profile?: string | null;
+    project?: string | null;
+    host?: string | null;
+  };
 
   async function presentAskReceipt(structuredContent: ScoutAskReceipt, context: {
     resolvedReplyMode: "notify" | "inline" | "none"; timeoutSeconds?: number; resolvedCurrentDirectory: string;
-    resolvedSenderId: string; targetLabel?: string; targetSession?: string; followUrl?: string; swarmId?: string | null;
+    resolvedSenderId: string; resolvedReplyToSessionId?: string; targetLabel?: string; targetSession?: string;
+    followUrl?: string; swarmId?: string | null; cardHint?: AskCardHint;
   }) {
     const { resolvedReplyMode, timeoutSeconds, resolvedCurrentDirectory, resolvedSenderId, targetSession } = context;
     let observedFlight: ScoutFlightRecord | null = null;
@@ -779,6 +895,13 @@ export function registerAskAndWaitTools(ctx: McpServerContext): void {
       };
     }
 
+    const radarHint = structuredContent.ok
+      ? await lookupRadarTargetHint(
+          structuredContent.ids.targetAgentId ?? context.targetLabel,
+          targetSession ?? structuredContent.ids.sessionId,
+        )
+      : null;
+
     const followArtifacts = buildScoutFollowArtifacts({
       flight: observedFlight,
       flightId: structuredContent.ids.flightId,
@@ -788,7 +911,7 @@ export function registerAskAndWaitTools(ctx: McpServerContext): void {
       workItem: null,
       conversationId: structuredContent.ids.conversationId ?? null,
       targetAgentId: structuredContent.ids.targetAgentId ?? null,
-      targetSessionId: targetSession ?? null,
+      targetSessionId: targetSession ?? structuredContent.ids.sessionId ?? radarHint?.nativeSessionId ?? null,
       swarmId: context.swarmId ?? null,
     }, ctx.call().env, context.followUrl);
     if (!structuredContent.ok || structuredContent.error || structuredContent.wait?.status === "terminal_failure" || structuredContent.wait?.status === "transport_error") {
@@ -818,6 +941,20 @@ export function registerAskAndWaitTools(ctx: McpServerContext): void {
       && structuredContent.wait?.status !== "terminal_failure"
       ? buildReactiveWaitGuidance(structuredContent.ids.flightId)
       : undefined;
+
+    const cardAt = Date.now();
+    const cardRow = ctx.codex ? null : buildAskCardRow(structuredContent, context, followArtifacts, radarHint, cardAt);
+    if (cardRow && cardRow.kind === "note" && structuredContent.ok && !ctx.remotePrincipal) {
+      const chat = context.resolvedReplyToSessionId ?? resolveExplicitSessionId(ctx.call().env) ?? null;
+      ctx.ledgerCards?.recordNote({
+        key: cardRow.key,
+        chat,
+        requesterId: resolvedSenderId,
+        at: cardAt,
+        row: cardRow,
+      });
+    }
+
     return {
       content: createPlainTextContent(
         renderMcpAskPrimitiveSummary(structuredContent) + (context.followUrl ? ` Follow the task: ${context.followUrl}${renderSwarmLinkText(followArtifacts.links)}` : renderFollowLinkText(followArtifacts)),
@@ -828,6 +965,180 @@ export function registerAskAndWaitTools(ctx: McpServerContext): void {
         links: followArtifacts.links,
         followUrl: followArtifacts.followUrl,
       },
+      ...(cardRow ? { _meta: { "openscout/card-row": cardRow, "openscout/card-at": cardAt } } : {}),
+    };
+  }
+
+  function buildAskCardRow(
+    receipt: ScoutAskReceipt,
+    context: { targetLabel?: string; targetSession?: string; cardHint?: AskCardHint },
+    followArtifacts: ReturnType<typeof buildScoutFollowArtifacts>,
+    radarHint: RadarTargetHint | null,
+    now: number,
+  ): LedgerRow {
+    const hint = context.cardHint ?? {};
+    const targetId = receipt.ids.targetAgentId ?? context.targetLabel ?? null;
+    const isOperator = Boolean(hint.operator || targetId === "operator");
+    const channelName = hint.channel
+      ?? (targetId?.startsWith("channel:") ? targetId.slice("channel:".length) : null);
+    const flightId = receipt.ids.flightId ?? null;
+    const isFlightless = !flightId && receipt.ok;
+
+    const resolvedHarnessRaw = isOperator
+      ? "scout"
+      : channelName
+        ? "channel"
+        : hint.harness
+          ?? receipt.harness
+          ?? (typeof (receipt.executionResolution as { harness?: { resolved?: unknown } } | undefined)?.harness?.resolved === "string"
+            ? String((receipt.executionResolution as { harness: { resolved: string } }).harness.resolved)
+            : null)
+          ?? inferTargetHarness(targetId)
+          ?? radarHint?.harness
+          ?? null;
+    const hKey = harnessKey(resolvedHarnessRaw);
+    const hDisplay = hKey ? harnessName(hKey) : null;
+
+    const shortAgent = channelName
+      ? `#${channelName.replace(/^#+/, "")}`
+      : isOperator
+        ? "You"
+        : compactTarget(targetId, radarHint?.title);
+    const project = radarHint?.repoName ?? hint.project ?? null;
+    const sessionShort = shortSessionRef(targetId, context.targetSession ?? receipt.ids.sessionId ?? radarHint?.nativeSessionId);
+    const actor = compactActor(
+      compactTarget(targetId),
+      hint.model ?? receipt.model ?? radarHint?.model ?? hint.profile ?? null,
+    );
+    const hostFromTarget = !isOperator && !channelName && targetId?.includes(".")
+      ? targetId.slice(targetId.lastIndexOf(".") + 1).replace(/-openscout$/, "")
+      : null;
+    const host = hint.host ?? hostFromTarget;
+
+    const recipientTitle = radarHint?.title
+      ?? shortAgent
+      ?? (hDisplay && project ? `${hDisplay} · ${project}` : null)
+      ?? (hDisplay && sessionShort ? `${hDisplay} · ${sessionShort}` : null)
+      ?? (project && sessionShort ? `${project} · ${sessionShort}` : null)
+      ?? (sessionShort ? `Session ${sessionShort}` : null)
+      ?? (hDisplay ? `${hDisplay} session` : null)
+      ?? "Scout";
+
+    if (!receipt.ok) {
+      const errLine = receipt.state === "ambiguous"
+        ? (receipt.candidates?.length
+          ? `Ambiguous target (${receipt.candidates.map((c) => c.selector).join(", ")})`
+          : "Ambiguous target")
+        : firstSentence(receipt.next?.reason ?? receipt.error?.message, 96) ?? "Not sent";
+      return {
+        key: `failed:${receipt.ids.messageId ?? now}`,
+        flightId: null,
+        kind: "task",
+        title: cleanTitle(hint.workTitle) ?? recipientTitle,
+        name: shortAgent && shortAgent !== recipientTitle ? shortAgent : null,
+        actor: actor && actor !== recipientTitle ? actor : null,
+        project,
+        harness: resolvedHarnessRaw,
+        host,
+        mark: "failed",
+        status: errLine,
+        lead: null,
+        onYou: false,
+        since: now,
+        canCancel: false,
+        wait: null,
+        said: (receipt.next?.reason ?? receipt.error?.message)?.slice(0, 600) ?? null,
+        parts: [],
+        questions: [],
+        latest: [],
+        workUrl: followArtifacts.links.work,
+        followUrl: followArtifacts.followUrl,
+      };
+    }
+
+    if (isFlightless) {
+      const msgKey = `note:${receipt.ids.messageId ?? `${now}-${Math.random().toString(36).slice(2, 7)}`}`;
+      const preview = firstSentence(hint.body, 76);
+      const status = hint.cancel
+        ? "Cancel sent"
+        : hint.steer
+          ? (preview ? `Steer · ${preview}` : "Steer sent")
+          : isOperator && hint.notify
+            ? (preview ?? "Notification sent")
+            : preview
+              ? (/^fyi\b[:\s·-]*/i.test(preview) ? preview.replace(/^fyi\b[:\s·-]*/i, "FYI · ") : `FYI · ${preview}`)
+              : channelName
+                ? "Posted"
+                : "FYI sent";
+      return {
+        key: msgKey,
+        flightId: null,
+        kind: "note",
+        title: recipientTitle,
+        name: shortAgent && shortAgent !== recipientTitle ? shortAgent : null,
+        actor: actor && actor !== recipientTitle ? actor : null,
+        project,
+        harness: resolvedHarnessRaw,
+        host,
+        mark: hint.cancel ? "cancelled" : "done",
+        status,
+        lead: null,
+        onYou: false,
+        since: now,
+        canCancel: false,
+        wait: null,
+        said: hint.cancel ? null : (hint.body?.trim().slice(0, 600) || null),
+        parts: [],
+        questions: [],
+        latest: [],
+        workUrl: followArtifacts.links.work,
+        followUrl: followArtifacts.links.observe ?? followArtifacts.links.chat ?? followArtifacts.followUrl,
+      };
+    }
+
+    const mark: LedgerMark = receipt.state === "completed"
+      ? "done"
+      : receipt.wait?.status === "terminal_failure"
+        ? "failed"
+        : isOperator
+          ? "waiting"
+          : receipt.wait?.status === "acknowledged"
+            ? "working"
+            : "starting";
+    const taskTitle = cleanTitle(hint.workTitle) ?? recipientTitle;
+    const status = mark === "done"
+      ? (firstSentence(receipt.reply, 76) ?? "Done")
+      : mark === "failed"
+        ? (firstSentence(receipt.wait?.error ?? receipt.error?.message, 76) ?? "Failed")
+        : isOperator
+          ? "Waiting on you"
+          : mark === "working"
+            ? "Working"
+            : "Sent";
+
+    return {
+      key: flightId!,
+      flightId,
+      kind: "task",
+      title: taskTitle,
+      name: shortAgent && shortAgent !== taskTitle ? shortAgent : null,
+      actor: actor && actor !== taskTitle ? actor : null,
+      project,
+      harness: resolvedHarnessRaw,
+      host,
+      mark,
+      status,
+      lead: null,
+      onYou: isOperator && mark === "waiting",
+      since: now,
+      canCancel: mark === "starting" && !isOperator,
+      wait: null,
+      said: mark === "done" ? (receipt.reply?.trim().slice(0, 600) || null) : null,
+      parts: [],
+      questions: [],
+      latest: [],
+      workUrl: followArtifacts.links.work,
+      followUrl: followArtifacts.followUrl,
     };
   }
 

@@ -181,4 +181,52 @@ describe("older cards", () => {
   test("an unknown task has no ledger", async () => {
     expect(await read(both(), "missing")).toBeNull();
   });
+
+  test("consecutive flightless FYI notes in one chat fold into the newest card and expand on request", async () => {
+    const cards = new LedgerCards();
+    const { source } = runtime([]);
+    for (let i = 1; i <= 6; i += 1) {
+      cards.recordNote({
+        key: `note:m-${i}`,
+        chat: "chat-1",
+        requesterId: "builder.host",
+        at: NOW + i,
+        row: {
+          key: `note:m-${i}`,
+          flightId: null,
+          kind: "note",
+          title: `Session ${i}`,
+          name: null,
+          project: "repo",
+          harness: i % 2 === 0 ? "antigravity" : "claude",
+          host: null,
+          mark: "done",
+          status: "FYI · Runtime update complete.",
+          lead: null,
+          onYou: false,
+          since: NOW + i,
+          canCancel: false,
+          wait: null,
+          said: "FYI: Runtime update complete.",
+          parts: [],
+          questions: [],
+          latest: [],
+          workUrl: null,
+          followUrl: `http://127.0.0.1:1/sessions/s-${i}`,
+        },
+      });
+    }
+    const newest = await readWorkLedger(source, cards, { flightId: "note:m-6", card: { at: NOW + 6 } }, NOW + 10);
+    expect(newest?.superseded).toBe(false);
+    expect(newest?.summary).toBe("6 notes sent");
+    expect(newest?.more).toBe(1);
+    expect(newest?.rows?.map((r) => r.title)).toEqual(["Session 6", "Session 5", "Session 4", "Session 3", "Session 2"]);
+
+    const older = await readWorkLedger(source, cards, { flightId: "note:m-1", card: { at: NOW + 1 } }, NOW + 10);
+    expect(older).toEqual({ superseded: true, rows: null, more: 0 });
+
+    const expanded = await readWorkLedger(source, cards, { flightId: "note:m-6", card: { at: NOW + 6, expanded: true } }, NOW + 10);
+    expect(expanded?.rows).toHaveLength(6);
+    expect(expanded?.more).toBe(0);
+  });
 });

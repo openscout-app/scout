@@ -27,6 +27,13 @@ import {
 } from "@openscout/protocol";
 
 import type { AgentRosterStore, RosterAgentRow, RosterProjectRow } from "./agent-roster-store.js";
+import {
+  AGENT_ACTIVITY_KEYS,
+  ENDPOINT_ACTIVITY_KEYS,
+  actorDirectory,
+  agentDirectory,
+  endpointDirectory,
+} from "./registry.js";
 
 /**
  * The agent roster (docs/agent-roster.md): a three-digit number per agent,
@@ -81,6 +88,20 @@ export type AgentRosterRegistryView = {
   endpoints?: Readonly<Record<string, AgentEndpoint>>;
 };
 
+type RosterAgent = Pick<AgentDefinition, "metadata">;
+
+// Read the same scalar fields from plain snapshots and indexed registries.
+// Enumerating a cold registry proxy directly would fault a payload per id.
+function rosterDirectory(registry: AgentRosterRegistryView) {
+  return {
+    agents: agentDirectory(registry.agents),
+    actors: actorDirectory(registry.actors ?? {}),
+    endpoints: endpointDirectory(registry.endpoints ?? {}),
+  };
+}
+
+type RosterDirectory = ReturnType<typeof rosterDirectory>;
+
 export type AgentRosterServiceOptions = {
   store: AgentRosterStore;
   registry: () => AgentRosterRegistryView;
@@ -114,28 +135,6 @@ export class AgentRosterError extends Error {
   }
 }
 
-const AGENT_ACTIVITY_KEYS = [
-  "lastSeenAt",
-  "lastActivityAt",
-  "updatedAt",
-  "registeredAt",
-  "startedAt",
-  "lastCompletedAt",
-] as const;
-
-const ENDPOINT_ACTIVITY_KEYS = [
-  "lastSeenAt",
-  "lastEnsuredAt",
-  "lastStartedAt",
-  "lastCompletedAt",
-  "lastFailedAt",
-  "lastResumedAt",
-  "lastInterruptedAt",
-  "startedAt",
-  "updatedAt",
-  "registeredAt",
-] as const;
-
 function timestampMs(value: unknown): number {
   const numeric = typeof value === "number"
     ? value
@@ -159,9 +158,9 @@ function latestMetadataTimestamp(metadata: Record<string, unknown> | undefined, 
 }
 
 /** Each agent's latest endpoint activity. */
-function endpointActivityByAgent(registry: AgentRosterRegistryView, now: number): Map<string, number> {
+function endpointActivityByAgent(registry: RosterDirectory, now: number): Map<string, number> {
   const activity = new Map<string, number>();
-  for (const endpoint of Object.values(registry.endpoints ?? {})) {
+  for (const endpoint of Object.values(registry.endpoints)) {
     const at = latestMetadataTimestamp(endpoint.metadata, ENDPOINT_ACTIVITY_KEYS, now);
     if (at > (activity.get(endpoint.agentId) ?? 0)) activity.set(endpoint.agentId, at);
   }
@@ -173,13 +172,13 @@ function endpointActivityByAgent(registry: AgentRosterRegistryView, now: number)
  * endpoints was last active. The activity is never later than now.
  */
 function agentActivityAt(
-  registry: AgentRosterRegistryView,
+  registry: RosterDirectory,
   agentId: string,
-  agent: AgentDefinition,
+  agent: RosterAgent,
   endpointActivity: ReadonlyMap<string, number>,
   now: number,
 ): { firstSeenAt: number; activeAt: number } {
-  const firstSeenAt = timestampMs(registry.actors?.[agentId]?.createdAt)
+  const firstSeenAt = timestampMs(registry.actors[agentId]?.createdAt)
     || timestampMs(agent.metadata?.["registeredAt"]);
   const activeAt = Math.max(
     activityAt(firstSeenAt, now),
@@ -190,7 +189,7 @@ function agentActivityAt(
 }
 
 /** The agent's project name as its record carries it (the apps read the same field). */
-export function rosterProjectNameForAgent(agent: AgentDefinition | undefined): string | null {
+export function rosterProjectNameForAgent(agent: RosterAgent | undefined): string | null {
   const value = agent?.metadata?.["project"];
   return typeof value === "string" && value.trim() ? value.trim() : null;
 }
@@ -200,7 +199,7 @@ export function rosterProjectNameForAgent(agent: AgentDefinition | undefined): s
  * Retired from the fleet, or superseded locally. A mesh agent whose peer has
  * gone quiet is not retired; it keeps its number until its record is deleted.
  */
-export function isRosterRetiredAgent(agent: AgentDefinition | undefined): boolean {
+export function isRosterRetiredAgent(agent: RosterAgent | undefined): boolean {
   if (!agent) return true;
   const metadata = agent.metadata ?? {};
   if (metadata["retiredFromFleet"] === true) return true;
@@ -269,7 +268,7 @@ export class AgentRosterService {
 
   /** Number newly active agents, mark deleted and retired ones, and free numbers past their grace or idle too long. */
   reconcile(): AgentRosterReconcileResult {
-    const registry = this.options.registry();
+    const registry = rosterDirectory(this.options.registry());
     const now = this.now();
     const endpointActivity = endpointActivityByAgent(registry, now);
     return this.options.store.transaction(() => {
@@ -390,7 +389,7 @@ export class AgentRosterService {
       const state = this.load();
       let project = state.projects.get(key);
       if (!project) {
-        const known = Object.values(this.options.registry().agents)
+        const known = Object.values(agentDirectory(this.options.registry().agents))
           .map(rosterProjectNameForAgent)
           .find((candidate) => candidate !== null && rosterProjectKey(candidate) === key);
         if (!known) {
@@ -430,7 +429,7 @@ export class AgentRosterService {
    */
   importEntries(request: AgentRosterImportRequest): AgentRosterImportResult {
     const dryRun = request.dryRun === true;
-    const registry = this.options.registry();
+    const registry = rosterDirectory(this.options.registry());
     const now = this.now();
     const endpointActivity = endpointActivityByAgent(registry, now);
     const run = (): AgentRosterImportResult => {
@@ -746,13 +745,13 @@ export class AgentRosterService {
 
   /** Listed agents without a number, active within the window, in the order the runtime first saw them. */
   private activeNewcomers(
-    registry: AgentRosterRegistryView,
+    registry: RosterDirectory,
     state: RosterState,
     now: number,
     endpointActivity: ReadonlyMap<string, number>,
-  ): Array<{ agentId: string; agent: AgentDefinition; firstSeenAt: number; activeAt: number }> {
+  ): Array<{ agentId: string; agent: RosterAgent; firstSeenAt: number; activeAt: number }> {
     const cutoff = now - this.activeWindowMs;
-    const newcomers: Array<{ agentId: string; agent: AgentDefinition; firstSeenAt: number; activeAt: number }> = [];
+    const newcomers: Array<{ agentId: string; agent: RosterAgent; firstSeenAt: number; activeAt: number }> = [];
     for (const [agentId, agent] of Object.entries(registry.agents)) {
       if (state.agents.has(agentId) || isRosterRetiredAgent(agent)) continue;
       const { firstSeenAt, activeAt } = agentActivityAt(registry, agentId, agent, endpointActivity, now);

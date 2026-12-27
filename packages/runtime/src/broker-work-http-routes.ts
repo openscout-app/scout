@@ -401,6 +401,10 @@ export async function handleWorkRoute(ctx: BrokerRouteContext): Promise<boolean>
         json(response, 200, await work.claim({ ...body, actorId: attribution.actorId }));
         return true;
       }
+      if (method === "GET" && url.pathname === "/v1/work/plan") {
+        json(response, 200, work.swarmStatus(url.searchParams.get("workId")?.trim() ?? ""));
+        return true;
+      }
       if (method === "POST" && url.pathname === "/v1/work/plan") {
         const body = await readRequestBody<WorkSwarmPlanRequest>(request, { maxBytes: 256 * 1024 });
         json(response, 200, await work.planSwarm({ ...body, actorId: attributedActorId(body.actorId) }));

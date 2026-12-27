@@ -2,19 +2,22 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import * as z from "zod/v4";
 import type { WorkCheckpointOutcome } from "../../lib/core/broker/board.ts";
-import { boardReadInputSchema, SCOUT_BOARD_TOOL_META } from "../mcp-apps.ts";
+import { boardReadInputSchema, SCOUT_BOARD_TOOL_META, SCOUT_FLIGHT_TAIL_TOOL_META } from "../mcp-apps.ts";
 import {
   BOARD_FILTERS,
   CHECKPOINT_SCHEMA,
   validateCheckpoint,
   DEFAULT_BOARD_ID,
   isSafeCheckpointAssetPath,
+  scoutNodeMatchesSessionHost,
+  scoutSessionHostForNode,
   WORK_SWARM_LIMITS,
   WORK_CLAIM_MAX_LEASE_MS,
   WORK_CLAIM_MIN_LEASE_MS,
   type BoardListResponse,
   type BoardRead,
   type BoardReadQuery,
+  type ScoutSessionHostNode,
   type WorkClaimAction,
   type WorkClaimConflict,
   type WorkClaimRequest,
@@ -34,6 +37,10 @@ export type BoardToolDeps = {
   sessionAddress?: () => string | undefined;
   /** The web view of one work item. Absent or null when no web origin is known. */
   resolveWorkUrl?: (workId: string) => string | null;
+  /** The hosts this runtime knows, and which of them it runs on. Lets a plan say that a lane is a host. */
+  readHosts?: () => Promise<{ localId: string | null; nodes: ScoutSessionHostNode[] }>;
+  /** The Codex profile registers no card for a plan. */
+  codex?: boolean;
 };
 
 /** A refused claim, as the claim client throws it. */
@@ -221,10 +228,42 @@ function formatConflict(senderId: string, conflict: WorkClaimConflict) {
   return createTextContent({ senderId, ...conflict });
 }
 
+const HOST_LOOKUP_MS = 1_500;
 const summaryField = z.string().min(1).max(WORK_SWARM_LIMITS.maxSummaryCharacters);
 const pathField = z.string().trim().refine(isSafeCheckpointAssetPath, "Expected a safe repository-relative path.");
 const contextPathsField = z.array(pathField).max(WORK_SWARM_LIMITS.maxContextPaths).optional();
 const requestIdField = z.string().min(1).optional().describe("Stable idempotency key for retries of this write.");
+
+/**
+ * What the plan's card draws and the runtime's answer leaves out: who does each task, its scope, and the host it is for.
+ * A lane is free text, so it counts as a host only when it names one that the runtime knows.
+ */
+async function describePlan(request: WorkSwarmPlanRequest, result: WorkSwarmPlanResponse, readHosts: BoardToolDeps["readHosts"]) {
+  const asked = new Map(request.tasks.map(task => [task.key, task]));
+  // The plan is already saved. A lookup that fails or stalls must not cost its receipt.
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const hosts = readHosts && result.tasks.some(task => task.lane)
+    ? await Promise.race([
+      readHosts().catch(() => null),
+      new Promise<null>(resolve => { timer = setTimeout(resolve, HOST_LOOKUP_MS, null); }),
+    ])
+    : null;
+  clearTimeout(timer);
+  const hostOf = (lane: string | null) => {
+    const node = lane ? hosts?.nodes.find(entry => scoutNodeMatchesSessionHost(entry, lane)) : undefined;
+    return node ? scoutSessionHostForNode(node) : null;
+  };
+  const local = hosts?.nodes.find(node => node.id === hosts.localId);
+  return {
+    ...result,
+    summary: request.summary ?? null,
+    localHost: local ? scoutSessionHostForNode(local) : null,
+    tasks: result.tasks.map(task => {
+      const { harness = null, model = null, summary = null } = asked.get(task.key) ?? {};
+      return { ...task, harness, model, summary, host: hostOf(task.lane) };
+    }),
+  };
+}
 
 export function registerBoardTools(server: McpServer, deps: BoardToolDeps): void {
   server.registerTool(
@@ -280,7 +319,7 @@ export function registerBoardTools(server: McpServer, deps: BoardToolDeps): void
       title: "Plan a Scout Board Swarm",
       description:
         "Atomically create a root and its tasks on Scout's own board. Use needs for prerequisites and feedsBackTo for feedback loops. "
-        + "Returns work IDs for each key and the tasks ready to claim.",
+        + "Returns work IDs for each key and the tasks ready to claim. Draws the plan inline on hosts that render MCP Apps.",
       inputSchema: z.object({
         ...callerFields,
         title: z.string().min(1),
@@ -310,17 +349,30 @@ export function registerBoardTools(server: McpServer, deps: BoardToolDeps): void
         rootWorkId: z.string(),
         parentWorkId: z.string().nullable(),
         title: z.string(),
+        summary: z.string().nullable(),
         deputizeLead: z.boolean(),
-        tasks: z.array(z.object({ ...swarmTaskFields, workId: z.string(), title: z.string() })),
+        /** The host that answered, when it is known. */
+        localHost: z.string().nullable(),
+        tasks: z.array(z.object({
+          ...swarmTaskFields,
+          workId: z.string(),
+          title: z.string(),
+          summary: z.string().nullable(),
+          harness: z.string().nullable(),
+          model: z.string().nullable(),
+          /** Set when the lane names a host that this runtime knows. */
+          host: z.string().nullable(),
+        })),
         readyWorkIds: z.array(z.string()),
         backEdges: z.array(z.string()),
         idempotentReplay: z.boolean().optional(),
       }),
       annotations: writeAnnotations,
+      _meta: deps.codex ? undefined : SCOUT_FLIGHT_TAIL_TOOL_META,
     },
     async ({ currentDirectory, senderId, ...request }) => {
       const caller = await resolveCaller(senderId, currentDirectory);
-      const result = await deps.planWorkSwarm({ ...request, ...caller });
+      const result = await describePlan(request, await deps.planWorkSwarm({ ...request, ...caller }), deps.readHosts);
       const text = [
         `${result.title} (${result.rootWorkId}) — ${result.tasks.length} tasks, ${result.readyWorkIds.length} ready`,
         ...result.tasks.map(task => `- ${task.key} (${task.workId}): ${task.title} — ${formatReadiness(task)}`

@@ -829,6 +829,8 @@
     "./dist/knowledge-index-child.js",
     "./src/broker-health-responder-worker-entry.ts",
     "./dist/broker-health-responder-worker-entry.js",
+    "./src/opencode-reader-worker-entry.ts",
+    "./dist/opencode-reader-worker-entry.js",
     "./src/sqlite-wal-checkpointer-worker-entry.ts",
     "./dist/sqlite-wal-checkpointer-worker-entry.js",
     "./src/task-callback-sandbox-worker-entry.ts",

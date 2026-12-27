@@ -219,7 +219,11 @@ records, not automatic worker dispatches.** Every write accepts optional
   `model`, `needs`, `feedsBackTo`, `contextPaths` (prerequisites and feedback
   reference task keys or work IDs). Optional root fields: `summary`, `parentId`,
   `lifecycleId`, `conversationId`, `deputizeLead`, `requestId`. Returns IDs,
-  readiness, unmet needs, `readyWorkIds`, and `backEdges`.
+  readiness, unmet needs, `readyWorkIds`, and `backEdges`, and each task's
+  `harness`, `model`, `summary` and `host`. `host` is set when the lane names a
+  host that this runtime knows. MCP Apps hosts draw the result as
+  [the plan card](./mcp-apps.md#the-plan-card), which follows the tasks live.
+  `GET /v1/work/plan?workId=<rootWorkId>` reads the same state.
 - **`board_read`** — read-only inspection. Accepts `boardId`, `filter`
   (`blocked | ready | claimed`), `perColumn`, `column`, `cursor`,
   `closedSince`, `limit`. Returns boards, columns, transitions, cards, lease

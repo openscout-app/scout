@@ -36,6 +36,7 @@ import {
   resolveHubHome,
   type CodexCloudSessionMeta,
 } from "./state.js";
+import { CODEX_CLI_BINARY_NAME } from "../harness-adapter/runtime-descriptors.js";
 
 const CONFIG_FILE = "codex-cloud.json";
 const STATE_FILE = "codex-cloud.state.json";
@@ -260,12 +261,12 @@ function candidateCodexBins(config?: CodexCloudConfig | null, env: NodeJS.Proces
     if (existsSync(fnmDir)) {
       const versions = readdirSync(fnmDir).sort().reverse();
       for (const ver of versions) {
-        const candidate = join(fnmDir, ver, "installation", "bin", "codex");
+        const candidate = join(fnmDir, ver, "installation", "bin", CODEX_CLI_BINARY_NAME);
         if (existsSync(candidate)) push(candidate);
       }
     }
   } catch { /* ignore */ }
-  push("codex");
+  push(CODEX_CLI_BINARY_NAME);
   return out;
 }
 
@@ -279,7 +280,7 @@ export async function resolveCodexCloudBin(options: {
   const execFn = options.execCommand ?? defaultExecCommand;
   // In unit tests with a mocked execCommand and no explicit codexBin, don't probe host fnm dirs.
   const candidates = isCustomExec && !options.config?.codexBin && !env.OPENSCOUT_CODEX_BIN
-    ? ["codex"]
+    ? [CODEX_CLI_BINARY_NAME]
     : candidateCodexBins(options.config, env);
 
   let best: { bin: string; supportsExecCloud: boolean; version: string | null; semver: [number, number, number] | null } | null = null;
@@ -299,7 +300,7 @@ export async function resolveCodexCloudBin(options: {
     if (supportsExecCloud && (bin === options.config?.codexBin || bin === env.OPENSCOUT_CODEX_BIN)) break;
   }
   if (best) return { bin: best.bin, supportsExecCloud: best.supportsExecCloud, version: best.version };
-  return { bin: options.config?.codexBin?.trim() || env.OPENSCOUT_CODEX_BIN?.trim() || "codex", supportsExecCloud: false, version: null };
+  return { bin: options.config?.codexBin?.trim() || env.OPENSCOUT_CODEX_BIN?.trim() || CODEX_CLI_BINARY_NAME, supportsExecCloud: false, version: null };
 }
 
 export function loadCodexCloudConfig(home = resolveHubHome()): CodexCloudConfig | null {

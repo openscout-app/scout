@@ -254,5 +254,8 @@ export interface TranscriptSource<LineEvents extends ParsedTailEvents = TailEven
    * this state in place of the file's size and mtime, and calls `parseFile`
    * with empty text: the source reads the session's own rows.
    */
-  readStoreState?(transcript: DiscoveredTranscript): TranscriptStoreState | null | undefined;
+  readStoreState?(transcript: DiscoveredTranscript): TranscriptStoreState | null | undefined
+    | Promise<TranscriptStoreState | null | undefined>;
+  /** Store-backed replay may need to wait for a dedicated database reader. */
+  parseStore?(ctx: TailContext): Promise<ParsedTailEvents>;
 }

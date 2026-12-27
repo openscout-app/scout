@@ -139,6 +139,17 @@ function decodeCursor(raw: string, expectedLength: number): CursorTuple {
   }
 }
 
+// One lookahead distinguishes the terminal envelope (null cursor) from a
+// paginated one. Breaking out of the loop closes the underlying SQLite iterator.
+function* pageRows(rows: Iterable<Record<string, unknown>>) {
+  let previous: Record<string, unknown> | undefined;
+  for (const row of rows) {
+    if (previous) yield { row: previous, isTerminal: false };
+    previous = row;
+  }
+  if (previous) yield { row: previous, isTerminal: true };
+}
+
 function clampLimit(limit?: number): number {
   if (limit === undefined) return SPINE_DEFAULT_LIMIT;
   if (!Number.isInteger(limit) || limit < 1) throw new SpineError(400, "invalid_cursor", "limit must be a positive integer.");
@@ -721,9 +732,9 @@ export class SpineReaderPool {
 
     return this.withReadTx((db) => {
       const head = readSpineHead(db);
-      const rows = db.query<Record<string, unknown>>(built.sql).all(...built.params);
-      const hasExtraRow = rows.length > limit;
-      const candidates = hasExtraRow ? rows.slice(0, limit) : rows;
+      // Large records can fill the byte budget long before the row limit.
+      const statement = db.query<Record<string, unknown>>(built.sql);
+      const rows = statement.iterate?.(...built.params) ?? statement.all(...built.params);
 
       // Account for exact worst-case JSON envelope bytes (both hasMore=false and hasMore=true+cursor).
       const baseFalseBytes = Buffer.byteLength(
@@ -737,16 +748,14 @@ export class SpineReaderPool {
 
       const items: SpineRecordObject[] = [];
       let itemsPayloadBytes = 0;
-      let truncatedByBytes = false;
       let lastRow: Record<string, unknown> | null = null;
 
-      for (let idx = 0; idx < candidates.length; idx += 1) {
-        const row = candidates[idx]!;
+      let hasMore = false;
+      for (const { row, isTerminal } of pageRows(rows)) {
         const item = projectEdges(db, collection, built.hydrateRow(row));
         const itemBytes = Buffer.byteLength(JSON.stringify(item), "utf8");
         const commaBytes = items.length > 0 ? 1 : 0;
         const nextItemsPayloadBytes = itemsPayloadBytes + commaBytes + itemBytes;
-        const isTerminal = !hasExtraRow && idx === candidates.length - 1;
 
         const cursorBytes = isTerminal
           ? 0
@@ -764,16 +773,19 @@ export class SpineReaderPool {
               { collection, bytes: projectedEnvelopeBytes, maxBytes },
             );
           }
-          truncatedByBytes = true;
+          hasMore = true;
           break;
         }
 
         items.push(item);
         itemsPayloadBytes = nextItemsPayloadBytes;
         lastRow = row;
+        if (items.length === limit) {
+          hasMore = !isTerminal;
+          break;
+        }
       }
 
-      const hasMore = hasExtraRow || truncatedByBytes;
       const nextCursor = hasMore && lastRow ? encodeCursor(built.cursorTuple(lastRow)) : null;
       const actualEnvelopeBytes = Buffer.byteLength(
         JSON.stringify({ collection, items, nextCursor, hasMore, head }),

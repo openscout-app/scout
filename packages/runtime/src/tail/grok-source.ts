@@ -30,7 +30,7 @@ import { oneLine } from "./tool-format.js";
 import {
   visitAppendedLines,
   visitHeadLines,
-  walkRecentFiles,
+  walkRecentFilesAsync,
   type FollowPoint,
   type TranscriptFileStat,
 } from "./transcript-files.js";
@@ -227,18 +227,11 @@ function readGrokMetadata(file: TranscriptFileStat): TranscriptMetadata {
   return rememberMetadata(file, { cwd, sessionId, modelId, title });
 }
 
-function walkRecentGrokEventFiles(
-  root: string,
-  scope: TailDiscoveryScope,
-): TranscriptFileStat[] {
+async function discoverGrokTranscripts(scope: TailDiscoveryScope): Promise<DiscoveredTranscript[]> {
   const cutoff = discoveryCutoffMs(scope);
-  return walkRecentFiles(root, cutoff, (name) => name === "events.jsonl");
-}
-
-function discoverGrokTranscripts(scope: TailDiscoveryScope): DiscoveredTranscript[] {
   const byPath = new Map<string, TranscriptFileStat>();
   for (const root of grokSessionRoots()) {
-    for (const file of walkRecentGrokEventFiles(root, scope)) {
+    for (const file of await walkRecentFilesAsync(root, cutoff, (name) => name === "events.jsonl")) {
       const existing = byPath.get(file.path);
       if (!existing || file.mtimeMs > existing.mtimeMs) byPath.set(file.path, file);
     }
@@ -681,7 +674,7 @@ export const GrokSource: TranscriptSource<ParsedTailEvents> = {
   discoverProcesses(): Promise<DiscoveredProcess[]> {
     return discoverGrokProcesses();
   },
-  discoverTranscripts(_processes: DiscoveredProcess[], scope: TailDiscoveryScope = "shallow"): DiscoveredTranscript[] {
+  discoverTranscripts(_processes: DiscoveredProcess[], scope: TailDiscoveryScope = "shallow"): Promise<DiscoveredTranscript[]> {
     return discoverGrokTranscripts(scope);
   },
   parseLine(line: string, ctx: TailContext): ParsedTailEvents {

@@ -251,6 +251,7 @@ const expectedRouteInventory = [
   "GET /v1/work/board",
   "GET /v1/work/lifecycles",
   "GET /v1/work/moves",
+  "GET /v1/work/plan",
   "GET /v1/work/runs",
   "GET /v1/work/sweeps",
   "GET /v1/workspace/status",

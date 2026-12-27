@@ -225,6 +225,7 @@ for (const [label, entryPath, outPath] of [
   ["mesh discover", resolve(repoRoot, "packages/runtime/src/mesh-discover.ts"), resolve(runtimeOutputDirectory, "mesh-discover.mjs")],
   ["read-only query sandbox", resolve(repoRoot, "packages/runtime/src/task-callback-sandbox-worker-entry.ts"), resolve(runtimeOutputDirectory, "task-callback-sandbox-worker-entry.js")],
   ["health responder worker", resolve(repoRoot, "packages/runtime/src/broker-health-responder-worker-entry.ts"), resolve(runtimeOutputDirectory, "broker-health-responder-worker-entry.js")],
+  ["OpenCode reader worker", resolve(repoRoot, "packages/runtime/src/opencode-reader-worker-entry.ts"), resolve(runtimeOutputDirectory, "opencode-reader-worker-entry.js")],
   ["WAL checkpointer worker", resolve(repoRoot, "packages/runtime/src/sqlite-wal-checkpointer-worker-entry.ts"), resolve(runtimeOutputDirectory, "sqlite-wal-checkpointer-worker-entry.js")],
 ]) {
   const workerResult = spawnSync(

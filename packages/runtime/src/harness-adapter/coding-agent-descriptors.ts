@@ -250,3 +250,54 @@ export const VENDOR_HARNESS_SIGNALS: readonly CodingAgentHostSignalDescriptor[] 
     matches: (env) => hasNonEmpty(env.HERMES_SESSION_ID),
   },
 ];
+
+/**
+ * Session and active-agent markers exported by coding-agent harnesses or a
+ * Scout-managed parent turn into child shells. A fresh terminal or tmux pane
+ * Scout opens is a new top-level session and must not inherit another
+ * harness's identity from the spawning client or long-lived tmux server.
+ */
+export const INHERITED_HARNESS_SESSION_ENV_KEYS = [
+  "CLAUDECODE",
+  "CLAUDE_CODE_CHILD_SESSION",
+  "CLAUDE_CODE_SESSION_ID",
+  "CLAUDE_SESSION_ID",
+  "CLAUDE_CODE_REMOTE",
+  "CLAUDE_CODE_REMOTE_SESSION_ID",
+  "CLAUDE_PID",
+  "CODEX_THREAD_ID",
+  "CODEX_SESSION_ID",
+  "OPENSCOUT_CODEX_THREAD_ID",
+  "CODEX_CI",
+  "CODEX_SANDBOX",
+  "ANTIGRAVITY_AGENT",
+  "ANTIGRAVITY_CONVERSATION_ID",
+  "SHELLEY_CONVERSATION_ID",
+  "GROK_AGENT",
+  "GROK_SESSION_ID",
+  "CURSOR_AGENT",
+  "OPENCODE",
+  "OPENCODE_CLIENT",
+  "OPENCODE_SESSION_ID",
+  "KIMI_AGENT",
+  "KIMI_SESSION_ID",
+  "KIMI_CODE_SESSION_ID",
+  "PI_AGENT",
+  "PI_CODING_AGENT",
+  "PI_SESSION_ID",
+  "FLUE_AGENT",
+  "FLUE_SESSION_ID",
+  "DEVIN_AGENT",
+  "DEVIN_SESSION_ID",
+  "CHISEL_SESSION_DB",
+  "HERMES_AGENT",
+  "HERMES_SESSION_ID",
+  "OPENSCOUT_AGENT",
+  "OPENSCOUT_MANAGED_AGENT",
+  "OPENSCOUT_HARNESS",
+  "OPENSCOUT_SESSION_ID",
+  "OPENSCOUT_CREW_ROLE",
+  "OPENSCOUT_REPLY_CONTEXT",
+  "TRACEPARENT",
+  "TRACESTATE",
+] as const;

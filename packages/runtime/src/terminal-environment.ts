@@ -3,6 +3,9 @@ import {
   OPENSCOUT_USER_SPAWN_STRIPPED_ENV_KEYS,
   userSpawnPaneAssignments,
 } from "./instance.js";
+import { INHERITED_HARNESS_SESSION_ENV_KEYS } from "./harness-adapter/coding-agent-descriptors.js";
+
+export { INHERITED_HARNESS_SESSION_ENV_KEYS };
 
 /**
  * Claude exports these markers to commands that run inside an active session.
@@ -77,7 +80,7 @@ export const INHERITED_INSTANCE_ENV_KEYS = [...OPENSCOUT_USER_SPAWN_STRIPPED_ENV
 
 /** Every identity a fresh top-level terminal must not inherit. */
 export const INHERITED_TERMINAL_IDENTITY_ENV_KEYS = [
-  ...INHERITED_CLAUDE_SESSION_ENV_KEYS,
+  ...INHERITED_HARNESS_SESSION_ENV_KEYS,
   ...INHERITED_MULTIPLEXER_PANE_ENV_KEYS,
 ] as const;
 
@@ -95,17 +98,19 @@ export function buildInteractiveTerminalEnvironment(
   base: NodeJS.ProcessEnv = process.env,
   overrides: NodeJS.ProcessEnv = {},
 ): NodeJS.ProcessEnv {
-  // User-facing spawn: drop instance-derived env, keep only the client pointer.
+  // User-facing spawn: drop instance-derived and parent-harness env, keep only
+  // the client pointer and any explicit caller overrides.
   const env: NodeJS.ProcessEnv = {
     ...(buildUserSpawnEnvironment(base) as NodeJS.ProcessEnv),
-    ...overrides,
-    COLORTERM: overrides.COLORTERM || base.COLORTERM || "truecolor",
-    FORCE_COLOR: overrides.FORCE_COLOR || base.FORCE_COLOR || "1",
   };
   delete env.NO_COLOR;
   for (const key of INHERITED_TERMINAL_IDENTITY_ENV_KEYS) {
     delete env[key];
   }
+  Object.assign(env, overrides);
+  env.COLORTERM = overrides.COLORTERM || base.COLORTERM || "truecolor";
+  env.FORCE_COLOR = overrides.FORCE_COLOR || base.FORCE_COLOR || "1";
+  delete env.NO_COLOR;
   return env;
 }
 
@@ -130,7 +135,7 @@ export function buildInteractiveTerminalShellDirectives(base: NodeJS.ProcessEnv 
   // spawner's genuine overrides).
   return [
     "unset NO_COLOR",
-    `unset ${INHERITED_CLAUDE_SESSION_ENV_KEYS.join(" ")}`,
+    `unset ${INHERITED_HARNESS_SESSION_ENV_KEYS.join(" ")}`,
     `unset ${INHERITED_INSTANCE_ENV_KEYS.join(" ")}`,
     ...userSpawnPaneAssignments(base).map(([key, value]) => `export ${key}=${shellQuoteWord(value)}`),
     'export COLORTERM="${COLORTERM:-truecolor}"',
@@ -166,7 +171,9 @@ const TMUX_DEFAULT_PANE_PROGRAM = [
  * default-command / default-shell behaviour.
  */
 export function wrapUserSpawnPaneCommand(command: string | null, base: NodeJS.ProcessEnv = process.env): string {
-  const unsets = INHERITED_INSTANCE_ENV_KEYS.map((key) => `-u ${key}`).join(" ");
+  const unsets = [...INHERITED_HARNESS_SESSION_ENV_KEYS, ...INHERITED_INSTANCE_ENV_KEYS]
+    .map((key) => `-u ${key}`)
+    .join(" ");
   const assignments = userSpawnPaneAssignments(base).map(([key, value]) => `${key}=${shellQuoteWord(value)}`).join(" ");
   const target = command && command.trim()
     ? `sh -c ${shellQuoteWord(command)}`

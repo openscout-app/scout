@@ -16,7 +16,9 @@ import {
   hasUnescapedToken,
   scanJsonHeaderFields,
   statFileSignature,
-  streamJsonlLines,
+  runScan,
+  runScanAsync,
+  streamJsonlLineSteps,
 } from "../jsonl-stream.js";
 
 export type ClaudeSubagentTopologyOptions = {
@@ -135,7 +137,6 @@ const BUF_IS_ERROR_TRUE = Buffer.from('"is_error":true');
 const BUF_IS_ERROR_TRUE_SPACED = Buffer.from('"is_error": true');
 
 const CHILD_CANDIDATE_BUFFER_BYTES = 64 * 1024;
-const sharedChildCandidateBuffer = Buffer.allocUnsafe(CHILD_CANDIDATE_BUFFER_BYTES);
 
 const parentSummaryCache = new BoundedFileCache<CachedParentSummary>(MAX_CACHE_ENTRIES);
 const childSummaryCache = new BoundedFileCache<ChildTranscriptSummary>(MAX_CACHE_ENTRIES);
@@ -210,21 +211,24 @@ function projectsRoot(homeDir: string): string {
   return join(homeDir, ".claude", "projects");
 }
 
-function discoverParentSessionDirs(
+function* discoverParentSessionDirs(
   homeDir: string,
   maxParentSessions: number,
   sessionFilter?: string,
-): ParentSessionDir[] {
+): Generator<void, ParentSessionDir[]> {
   const root = projectsRoot(homeDir);
   if (!existsSync(root) || !statIsDirectory(root)) return [];
 
+  // A point lookup must be a single directory name, never a path.
+  if (sessionFilter && !/^[a-zA-Z0-9_-]+$/u.test(sessionFilter)) return [];
   const discovered: ParentSessionDir[] = [];
   for (const projectEntry of readdirSync(root).sort()) {
+    yield;
     const projectDir = join(root, projectEntry);
     if (!statIsDirectory(projectDir)) continue;
 
-    for (const sessionEntry of readdirSync(projectDir).sort()) {
-      if (sessionFilter && sessionEntry !== sessionFilter) continue;
+    for (const sessionEntry of sessionFilter ? [sessionFilter] : readdirSync(projectDir).sort()) {
+      yield;
       const sessionDir = join(projectDir, sessionEntry);
       if (!statIsDirectory(sessionDir)) continue;
       const subagentsDir = join(sessionDir, "subagents");
@@ -303,10 +307,10 @@ function parentToolUseTitleFromInput(input: Record<string, unknown> | undefined)
     ?? stringValue(input.name);
 }
 
-function readParentSummary(
+function* readParentSummary(
   parentSessionPath: string,
   neededToolUseIds: ReadonlySet<string>,
-): ParentSummary {
+): Generator<void, ParentSummary> {
   const sig = statFileSignature(parentSessionPath);
   if (!sig) {
     return { toolUses: new Map(), toolResults: new Map() };
@@ -339,7 +343,7 @@ function readParentSummary(
   const toolResults = new Map<string, ParentToolResult>();
   let cwd: string | undefined;
 
-  streamJsonlLines(
+  yield* streamJsonlLineSteps(
     parentSessionPath,
     {
       onLine(lineBuf) {
@@ -495,7 +499,7 @@ function eventPlainText(event: ClaudeJsonEvent): string | undefined {
   return text ? text : undefined;
 }
 
-function scanChildTranscriptSummary(transcriptPath: string, deferAssistantParse: boolean): ChildTranscriptSummary {
+function* scanChildTranscriptSummary(transcriptPath: string, deferAssistantParse: boolean): Generator<void, ChildTranscriptSummary> {
   let eventCount = 0;
   let firstPrompt: string | undefined;
   let latestAssistantText: string | undefined;
@@ -505,6 +509,8 @@ function scanChildTranscriptSummary(transcriptPath: string, deferAssistantParse:
   let firstTimestamp: string | undefined;
   let latestTimestamp: string | undefined;
 
+  // This buffer survives yields. Concurrent scans must never reuse its contents.
+  let candidate: Buffer | undefined;
   let candidateLen = 0;
   let candidateEventIndex = -1;
 
@@ -518,7 +524,7 @@ function scanChildTranscriptSummary(transcriptPath: string, deferAssistantParse:
     return ts;
   };
 
-  streamJsonlLines(
+  yield* streamJsonlLineSteps(
     transcriptPath,
     {
       onLine(lineBuf) {
@@ -564,11 +570,12 @@ function scanChildTranscriptSummary(transcriptPath: string, deferAssistantParse:
           // assistant text step is needed for `latestAssistantText` and completion state.
           if (
             deferAssistantParse
-            && lineBuf.length <= sharedChildCandidateBuffer.length
+            && lineBuf.length <= CHILD_CANDIDATE_BUFFER_BYTES
             && hasUnescapedToken(lineBuf, BUF_TYPE_TEXT)
           ) {
             eventCount += 1;
-            lineBuf.copy(sharedChildCandidateBuffer, 0, 0, lineBuf.length);
+            candidate ??= Buffer.allocUnsafe(CHILD_CANDIDATE_BUFFER_BYTES);
+            lineBuf.copy(candidate);
             candidateLen = lineBuf.length;
             candidateEventIndex = eventCount;
             latestEventIsCompletedAssistant = false;
@@ -652,8 +659,8 @@ function scanChildTranscriptSummary(transcriptPath: string, deferAssistantParse:
     { maxLineBytes: CHILD_MAX_LINE_BYTES },
   );
 
-  if (candidateLen > 0) {
-    const candidateEvent = tryParseJsonLine(sharedChildCandidateBuffer.subarray(0, candidateLen));
+  if (candidate && candidateLen > 0) {
+    const candidateEvent = tryParseJsonLine(candidate.subarray(0, candidateLen));
     const candidateText = candidateEvent?.type === "assistant" ? eventPlainText(candidateEvent) : undefined;
     if (candidateEvent && candidateText) {
       latestAssistantText = oneLine(candidateText);
@@ -663,7 +670,7 @@ function scanChildTranscriptSummary(transcriptPath: string, deferAssistantParse:
     } else if (deferAssistantParse) {
       // Rare fallback: deferred candidate had `"type":"text"` outside assistant text
       // or was invalid JSON, so re-scan without deferral to preserve exact parity.
-      return scanChildTranscriptSummary(transcriptPath, false);
+      return yield* scanChildTranscriptSummary(transcriptPath, false);
     }
   }
 
@@ -679,7 +686,7 @@ function scanChildTranscriptSummary(transcriptPath: string, deferAssistantParse:
   };
 }
 
-function readChildTranscriptSummary(transcriptPath: string): ChildTranscriptSummary {
+function* readChildTranscriptSummary(transcriptPath: string): Generator<void, ChildTranscriptSummary> {
   const sig = statFileSignature(transcriptPath);
   if (!sig) {
     return { eventCount: 0, latestEventIsCompletedAssistant: false };
@@ -690,7 +697,7 @@ function readChildTranscriptSummary(transcriptPath: string): ChildTranscriptSumm
     return cached;
   }
 
-  const summary = scanChildTranscriptSummary(transcriptPath, true);
+  const summary = yield* scanChildTranscriptSummary(transcriptPath, true);
   childSummaryCache.set(transcriptPath, sig, summary);
   return summary;
 }
@@ -731,16 +738,16 @@ function statusFromChildSummary(summary: ChildTranscriptSummary, result: ParentT
   return "running";
 }
 
-function readSubagentRecord(
+function* readSubagentRecord(
   parent: ParentSessionDir,
   parentSummary: ParentSummary,
   entry: SubagentFileEntry,
-): SubagentRecord {
+): Generator<void, SubagentRecord> {
   const { agentId, transcriptPath, metaPath, meta } = entry;
   const toolUseId = meta?.toolUseId;
   const parentToolUse = toolUseId ? parentSummary.toolUses.get(toolUseId) : undefined;
   const parentResult = toolUseId ? parentSummary.toolResults.get(toolUseId) : undefined;
-  const summary = readChildTranscriptSummary(transcriptPath);
+  const summary = yield* readChildTranscriptSummary(transcriptPath);
   const prompt = parentToolUse?.prompt ?? summary.firstPrompt;
   const resultPreview = summary.latestAssistantText ?? parentResult?.resultPreview;
   const title =
@@ -975,40 +982,59 @@ function buildTopology(
   };
 }
 
-export function readClaudeSubagentTopology(
-  options: ClaudeSubagentTopologyOptions = {},
-): ObservedHarnessTopology | null {
+// Share discovery, ordering, caches and filtering with the synchronous API.
+// Checkpoints let the broker service requests between files even when a
+// single parent has hundreds of child transcripts.
+function* topologySteps(options: ClaudeSubagentTopologyOptions): Generator<void, ObservedHarnessTopology | null> {
   const homeDir = options.homeDir ?? homedir();
   const maxParentSessions = options.maxParentSessions ?? DEFAULT_MAX_PARENT_SESSIONS;
   const sessionId = options.claudeSessionId?.trim();
-  const parents = discoverParentSessionDirs(homeDir, maxParentSessions, sessionId)
-    .map((parent) => {
-      const entries: SubagentFileEntry[] = [];
-      const neededToolUseIds = new Set<string>();
-      for (const file of parent.subagentFiles) {
-        const match = /^agent-([a-zA-Z0-9]+)\.jsonl$/u.exec(file);
-        if (!match?.[1]) continue;
-        const agentId = match[1];
-        const transcriptPath = join(parent.subagentsDir, file);
-        const metaPathCandidate = join(parent.subagentsDir, `agent-${agentId}.meta.json`);
-        const metaResult = readSubagentMetaCached(metaPathCandidate);
-        if (metaResult.meta?.toolUseId) {
-          neededToolUseIds.add(metaResult.meta.toolUseId);
-        }
-        entries.push({
-          agentId,
-          transcriptPath,
-          ...(metaResult.exists ? { metaPath: metaPathCandidate } : {}),
-          ...(metaResult.meta ? { meta: metaResult.meta } : {}),
-        });
+  const dirs = yield* discoverParentSessionDirs(homeDir, maxParentSessions, sessionId);
+  const parents: Parameters<typeof buildTopology>[0] = [];
+  for (const parent of dirs) {
+    const entries: SubagentFileEntry[] = [];
+    const neededToolUseIds = new Set<string>();
+    for (const file of parent.subagentFiles) {
+      yield;
+      const match = /^agent-([a-zA-Z0-9]+)\.jsonl$/u.exec(file);
+      if (!match?.[1]) continue;
+      const agentId = match[1];
+      const transcriptPath = join(parent.subagentsDir, file);
+      const metaPathCandidate = join(parent.subagentsDir, `agent-${agentId}.meta.json`);
+      const metaResult = readSubagentMetaCached(metaPathCandidate);
+      if (metaResult.meta?.toolUseId) {
+        neededToolUseIds.add(metaResult.meta.toolUseId);
       }
-      const parentSummary = readParentSummary(parent.parentSessionPath, neededToolUseIds);
-      const records = entries.map((entry) => readSubagentRecord(parent, parentSummary, entry));
-      return { parent, parentSummary, records };
-    })
-    .filter(({ parent, parentSummary, records }) =>
-      records.length > 0 && parentMatchesOptions(parent, parentSummary, records, options)
-    );
-
+      entries.push({
+        agentId,
+        transcriptPath,
+        ...(metaResult.exists ? { metaPath: metaPathCandidate } : {}),
+        ...(metaResult.meta ? { meta: metaResult.meta } : {}),
+      });
+    }
+    yield;
+    const parentSummary = yield* readParentSummary(parent.parentSessionPath, neededToolUseIds);
+    const records: SubagentRecord[] = [];
+    for (const entry of entries) {
+      yield;
+      records.push(yield* readSubagentRecord(parent, parentSummary, entry));
+    }
+    if (records.length > 0 && parentMatchesOptions(parent, parentSummary, records, options)) {
+      parents.push({ parent, parentSummary, records });
+    }
+  }
+  yield;
   return buildTopology(parents, (options.now ?? (() => new Date()))().toISOString());
+}
+
+export function readClaudeSubagentTopology(
+  options: ClaudeSubagentTopologyOptions = {},
+): ObservedHarnessTopology | null {
+  return runScan(topologySteps(options));
+}
+
+export async function readClaudeSubagentTopologyAsync(
+  options: ClaudeSubagentTopologyOptions = {},
+): Promise<ObservedHarnessTopology | null> {
+  return runScanAsync(topologySteps(options));
 }

@@ -34,7 +34,7 @@ import { CursorSource } from "./cursor-source.js";
 import { DevinSource } from "./devin-source.js";
 import { GrokSource } from "./grok-source.js";
 import { KimiSource } from "./kimi-source.js";
-import { OpenCodeSource } from "./opencode-source.js";
+import { OpenCodeTailSource } from "./opencode-source.js";
 import { ManagedAgentsSource } from "./managed-agents-source.js";
 import { CodexCloudSource } from "./codex-cloud-source.js";
 import { PiSource } from "./pi-source.js";
@@ -289,7 +289,7 @@ type Watcher = {
 };
 
 // Each source's events carry the model its session runs (see session-model.ts).
-const sources: TranscriptSource[] = [AntigravitySource, GrokSource, KimiSource, ClaudeSource, CodexSource, CursorSource, OpenCodeSource, PiSource, DevinSource, ManagedAgentsSource, CodexCloudSource]
+const sources: TranscriptSource[] = [AntigravitySource, GrokSource, KimiSource, ClaudeSource, CodexSource, CursorSource, OpenCodeTailSource, PiSource, DevinSource, ManagedAgentsSource, CodexCloudSource]
   .map((source) => withSessionModels(source));
 
 const watchers = new Map<string, Watcher>(); // key = `${source}:${transcriptPath}` (one watcher per file, regardless of how many processes share it)
@@ -910,7 +910,7 @@ async function transcriptStatus(
   transcript: DiscoveredTranscript,
   transcriptPath: string,
 ): Promise<TranscriptStatus | null> {
-  const store = source.readStoreState?.({ ...transcript, transcriptPath });
+  const store = await source.readStoreState?.({ ...transcript, transcriptPath });
   if (store === null) return null;
   if (store) return { size: store.size, mtimeMs: store.mtimeMs, store: true, watchPath: store.watchPath ?? null };
   const stats = await stat(transcriptPath);
@@ -924,11 +924,16 @@ async function wholeFileText(
   transcriptPath: string,
   maxBytes: number,
 ): Promise<string | null> {
-  const store = source.readStoreState?.({ ...transcript, transcriptPath });
+  const store = await source.readStoreState?.({ ...transcript, transcriptPath });
   if (store === null) return null;
   if (store) return "";
   const text = await readTranscriptText(transcriptPath, maxBytes);
   return text || null;
+}
+
+async function parseWholeFile(source: TranscriptSource, text: string, ctx: TailContext, store: boolean) {
+  if (store && source.parseStore) return source.parseStore(ctx);
+  return source.parseFile!(text, ctx);
 }
 
 async function runWatcherPump(watcher: Watcher, observedAt: number): Promise<void> {
@@ -950,13 +955,13 @@ async function runWatcherPump(watcher: Watcher, observedAt: number): Promise<voi
         observeWatcherStaleness(watcher, observedAt);
         return;
       }
-      const raw = watcher.source.parseFile("", {
+      const raw = await parseWholeFile(watcher.source, "", {
         process: watcher.process,
         transcript: watcher.transcript,
         transcriptPath: watcher.transcriptPath,
         lineOffset: watcher.lineCounter,
         state: watcher.state,
-      });
+      }, true);
       if (raw === null) {
         // Store read failed transiently: leave fingerprint, offset, and
         // lastPumpAt untouched so the next tick retries without waiting.
@@ -1155,13 +1160,13 @@ async function seedTail(
       return;
     }
     try {
-      const raw = watcher.source.parseFile("", {
+      const raw = await parseWholeFile(watcher.source, "", {
         process: watcher.process,
         transcript: watcher.transcript,
         transcriptPath: watcher.transcriptPath,
         lineOffset: 0,
         state: watcher.state,
-      });
+      }, true);
       if (raw === null) {
         // Transient store contention during initial reconciliation: keep offset
         // and fingerprint uncommitted so the next pump retries as internal-only.
@@ -1596,7 +1601,10 @@ async function refreshDiscoveryPass(
         // Whole-file sources may use a primary metadata file as a dependency
         // root while discovery's mtime includes sibling message/part files.
         // Force one bounded reparse when that aggregate fingerprint advances.
-        if (watcher.source.parseFile) watcher.offset = 0;
+        if (watcher.source.parseFile && !(watcher.source.parseStore
+          && watcher.lastKnownMtimeMs === transcript.mtimeMs && watcher.lastKnownSize === transcript.size)) {
+          watcher.offset = 0;
+        }
       }
       watcher.process = primary;
       watcher.transcript = transcript;
@@ -2335,7 +2343,7 @@ async function appendWatcherTranscriptEvents(
     const readBytes = options?.kinds?.size
       ? RECENT_TRANSCRIPT_KIND_SCAN_READ_BYTES
       : RECENT_TRANSCRIPT_READ_BYTES;
-    const store = source.readStoreState?.(transcript);
+    const store = await source.readStoreState?.(transcript);
     if (store === null) return;
     const parsed = await memoizedTranscriptReplay(
       transcriptPath,
@@ -2345,13 +2353,13 @@ async function appendWatcherTranscriptEvents(
           ? ""
           : await wholeFileText(source, transcript, transcriptPath, readBytes);
         if (text === null) return null;
-        const raw = source.parseFile!(text, {
+        const raw = await parseWholeFile(source, text, {
           process,
           transcript,
           transcriptPath,
           lineOffset: 0,
           state: {},
-        });
+        }, store !== undefined);
         if (raw === null) return null;
         return parsedEventsToArray(raw);
       },
@@ -2611,7 +2619,7 @@ async function parseTranscriptSessionEvents(
     ? `session:file:${source.name}:${replayContextKey(transcript, process)}:${maxReadBytes}:${kindKey}`
     : `session:lines:${source.name}:${replayContextKey(transcript, process)}:${lineBudget}:${maxReadBytes}:${kindKey}:${options?.kindQuota ?? ""}`;
 
-  const store = source.parseFile ? source.readStoreState?.(transcript) : undefined;
+  const store = source.parseFile ? await source.readStoreState?.(transcript) : undefined;
   if (store === null) return [];
   const parsed = await memoizedTranscriptReplay(transcript.transcriptPath, replayVariant, async (kept) => {
     if (source.parseFile) {
@@ -2619,7 +2627,7 @@ async function parseTranscriptSessionEvents(
         ? ""
         : await wholeFileText(source, transcript, transcript.transcriptPath, maxReadBytes);
       if (text === null) return null;
-      const raw = source.parseFile(text, ctxBase);
+      const raw = await parseWholeFile(source, text, ctxBase, store !== undefined);
       if (raw === null) return null;
       return parsedEventsToArray(raw)
         .map(redactTailEvent);

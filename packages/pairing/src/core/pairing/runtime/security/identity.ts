@@ -7,10 +7,12 @@ export {
   loadTrustedPeers,
   refreshTrustedPeer,
   saveTrustedPeer,
+  trustedPeerScope,
   tryLoadIdentity,
   tryLoadIdentityPublicKeyHex,
   validateQRPayload,
   type QRPayload,
   type SerializedIdentity,
   type TrustedPeer,
+  type TrustedPeerScope,
 } from "@openscout/runtime/pairing-security";

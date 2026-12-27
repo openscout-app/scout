@@ -1,6 +1,7 @@
 import { createTextContent, resolveToolCurrentDirectory } from "../helpers.ts";
 import type { McpServerContext } from "../context.ts";
 import { resolveShowInputs } from "../../lib/core/show-brief.ts";
+import { resolveCallerSessionEnv } from "../../lib/session-env.ts";
 import { setShowVisibility, showVisibilityId } from "../../lib/core/broker/show-visibility.ts";
 import { detectBeforeAfterPairs, readSafeArtifactPreview, SCOUT_SHOW_PREVIEW_TOOL_META } from "../mcp-apps.ts";
 import { announcementInput, announcementResult } from "@openscout/runtime/client";
@@ -140,6 +141,7 @@ export function registerOperatorTools(ctx: McpServerContext): void {
       audience: input.audience,
     });
     const caller = await ctx.aliasToolCaller(undefined, currentDirectory);
+    const { harness } = resolveCallerSessionEnv(ctx.call().env);
     const payload = {
       ...(resolved.paths.length === 1 ? { path: resolved.paths[0] } : { paths: resolved.paths }),
       ...(resolved.title ? { title: resolved.title } : {}),
@@ -150,7 +152,7 @@ export function registerOperatorTools(ctx: McpServerContext): void {
         ...caller,
         metadata: {
           ...caller.metadata,
-          harness: ctx.call().env.CODEX_THREAD_ID ? "codex" : ctx.call().env.CLAUDE_CODE_SESSION_ID ? "claude" : ctx.call().env.ANTIGRAVITY_CONVERSATION_ID ? "antigravity" : undefined,
+          harness,
         },
       },
     };

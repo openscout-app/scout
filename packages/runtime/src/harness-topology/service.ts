@@ -5,9 +5,9 @@ import { join } from "node:path";
 
 import { readAntigravitySubagentTopology } from "@openscout/agent-sessions/adapters/antigravity/subagent-topology";
 import { readClaudeAgentTeamTopology } from "@openscout/agent-sessions/adapters/claude-code/team-topology";
-import { readClaudeSubagentTopology } from "@openscout/agent-sessions/adapters/claude-code/subagent-topology";
+import { readClaudeSubagentTopology, readClaudeSubagentTopologyAsync } from "@openscout/agent-sessions/adapters/claude-code/subagent-topology";
 import { readClaudeWorkflowTopology } from "@openscout/agent-sessions/adapters/claude-code/workflow-topology";
-import { readCodexSubagentTopology } from "@openscout/agent-sessions/adapters/codex/topology";
+import { readCodexSubagentTopology, readCodexSubagentTopologyAsync } from "@openscout/agent-sessions/adapters/codex/topology";
 import type { ObservedHarnessTopology } from "@openscout/agent-sessions/protocol/primitives";
 
 import { antigravityBrainDirectories } from "../harness-adapter/runtime-descriptors.js";
@@ -205,7 +205,7 @@ async function scanObservedHarnessTopologiesAsync(
     if (workflowTopology) topologies.push(workflowTopology);
 
     await yieldToEventLoop();
-    const subagentTopology = readClaudeSubagentTopology({
+    const subagentTopology = await readClaudeSubagentTopologyAsync({
       homeDir,
       cwd: options.cwd,
       claudeSessionId: options.claudeSessionId,
@@ -217,7 +217,7 @@ async function scanObservedHarnessTopologiesAsync(
 
   if (sources.includes("codex")) {
     await yieldToEventLoop();
-    const topology = readCodexSubagentTopology({
+    const topology = await readCodexSubagentTopologyAsync({
       homeDir,
       cwd: options.cwd,
       now,

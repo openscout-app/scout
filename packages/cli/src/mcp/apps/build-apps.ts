@@ -12,10 +12,13 @@ import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { cardCss } from "./card-css.ts";
 import { controlPlaneCss } from "./control-plane-css.ts";
-import { ledgerCss } from "./ledger-css.ts";
+import { coinCss, ledgerCss } from "./ledger-css.ts";
+import { planCss } from "./plan-css.ts";
 import { pruneCss } from "./prune-css.ts";
 
 const dir = dirname(fileURLToPath(import.meta.url));
+const repoRoot = resolve(dir, "../../../../..");
+process.chdir(repoRoot);
 
 async function bundleScript(entry: string): Promise<string> {
   const result = await Bun.build({
@@ -81,10 +84,12 @@ const manifest: Record<string, string> = {};
 const sizes: string[] = [];
 for (const [fileName, title, entry] of pages) {
   const customCss = fileName === "flight-tail.html"
-    ? cardCss() + ledgerCss()
-    : fileName === "artifacts.html"
-      ? cardCss() + controlPlaneCss()
-      : undefined;
+    ? cardCss() + ledgerCss() + planCss()
+    : fileName === "radar.html"
+      ? cardCss() + ledgerCss()
+      : fileName === "artifacts.html"
+        ? cardCss() + coinCss() + controlPlaneCss()
+        : undefined;
   const html = wrapCard(title, await bundleScript(entry), fileName === "work.html", customCss);
   writeFileSync(resolve(htmlDir, fileName), html, "utf8");
   manifest[fileName] = createHash("sha256").update(html, "utf8").digest("hex");

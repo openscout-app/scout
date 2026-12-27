@@ -9,6 +9,7 @@ import {
   hasUnescapedToken,
   scanJsonHeaderFields,
   streamJsonlLines,
+  streamJsonlLineSteps,
 } from "./jsonl-stream.ts";
 
 const tempPaths = new Set<string>();
@@ -50,6 +51,17 @@ describe("streamJsonlLines", () => {
       },
       { chunkBytes: 4096, maxLineBytes: 16384 },
     );
+
+    const stepped: string[] = [];
+    const steps = streamJsonlLineSteps(filePath, {
+      onLine(line) { stepped.push(line.toString("utf8")); },
+    }, { chunkBytes: 4096, maxLineBytes: 16384 });
+    expect(steps.next().done).toBe(false);
+    expect(stepped).toEqual(seen.slice(0, 1));
+    expect(steps.next().done).toBe(false);
+    expect(steps.next().done).toBe(false);
+    expect(steps.next()).toEqual({ done: true, value: ok });
+    expect(stepped).toEqual(seen);
 
     expect(ok).toBe(true);
     expect(seen).toEqual([

@@ -102,17 +102,43 @@ export function cleanTitle(raw: unknown): string | null {
   return title ? title.slice(0, 160) : null;
 }
 
-const SESSION_NAME_RE = /^session-|[0-9a-f]{8}-[0-9a-f]{4}-/i;
+const SESSION_NAME_RE = /^session-|^flat-[a-z0-9]+-|[0-9a-f]{8}-[0-9a-f]{4}-/i;
+const FLAT_HARNESS_RE = /^flat-([a-z0-9-]+?)-[a-z0-9]/i;
+const QUALIFIED_HANDLE_RE = /^[a-z0-9_@-]+\.[a-z0-9_.-]+$/i;
 const MACHINE_SLUG_RE = /^(?:scout|project|session|agent)(?:-[a-z0-9]+)+-\d+$/i;
 const BLOCK_VERDICT_RE = /^\W*BLOCK(?:\b|:)/;
+
+/** Extracts a known harness key from synthetic flat-dispatch agent IDs (`flat-<harness>-<session>`). */
+export function inferTargetHarness(target: string | null | undefined): string | null {
+  const id = flat(target);
+  const match = FLAT_HARNESS_RE.exec(id);
+  return match ? harnessKey(match[1]) : null;
+}
+
+/** Short 6-char identifier for a cardless session when no human title or agent handle exists yet. */
+export function shortSessionRef(target: string | null | undefined, sessionId?: string | null): string | null {
+  for (const raw of [sessionId, target]) {
+    const id = flat(raw).split(".")[0] ?? "";
+    if (!id) continue;
+    const uuid = /([0-9a-f]{6})[0-9a-f]{2}-[0-9a-f]{4}-/i.exec(id);
+    if (uuid) return uuid[1]!.toLowerCase();
+    const session = /^session-[a-z0-9]+-([a-z0-9]{4,8})$/i.exec(id) ?? /^session-([a-z0-9]{6})/i.exec(id);
+    if (session) return session[1]!.toLowerCase();
+    const flatMatch = /^flat-[a-z0-9-]+-([a-z0-9]{6})/i.exec(id);
+    if (flatMatch) return flatMatch[1]!.toLowerCase();
+  }
+  return null;
+}
 
 /** `plugins.build-host` is `plugins`. A session id is no name, so its display name stands in. */
 export function compactTarget(target: string | null | undefined, displayName?: string | null): string | null {
   const id = flat(target);
   if (id === "operator") return "you";
-  if (id && !SESSION_NAME_RE.test(id)) return id.split(".")[0] || null;
+  if (id.startsWith("channel:")) return `#${id.slice("channel:".length).replace(/^#+/, "")}`;
+  if (id && !SESSION_NAME_RE.test(id)) return (QUALIFIED_HANDLE_RE.test(id) ? id.split(".")[0] : id) || null;
   const shown = flat(displayName);
-  return shown && !SESSION_NAME_RE.test(shown) ? shown.split(".")[0] || null : null;
+  if (!shown || SESSION_NAME_RE.test(shown)) return null;
+  return (QUALIFIED_HANDLE_RE.test(shown) ? shown.split(".")[0] : shown) || null;
 }
 
 /** Short human actor label for inline display: keeps real names like `builder`, swaps numbered relay slugs for the model family when known. */
@@ -217,21 +243,29 @@ export function toLedgerRow(task: LedgerTask): LedgerRow {
 
 /** Calm summary sentence for the card header: what needs attention or runs now, then what finished. */
 export function summarySentence(
-  rows: readonly Pick<LedgerRow, "mark" | "onYou" | "actor" | "name">[],
+  rows: readonly Pick<LedgerRow, "mark" | "onYou" | "actor" | "name" | "kind">[],
   more = 0,
 ): string {
-  const is = (...marks: LedgerMark[]) => rows.filter((row) => marks.includes(row.mark));
+  const notes = rows.filter((row) => row.kind === "note");
+  const tasks = rows.filter((row) => row.kind !== "note");
+  if (!tasks.length && notes.length) {
+    const total = notes.length + more;
+    return `${total} ${total === 1 ? "note" : "notes"} sent`;
+  }
+  const is = (...marks: LedgerMark[]) => tasks.filter((row) => marks.includes(row.mark));
   const waiting = is("waiting");
   const working = is("working", "part", "starting");
   const blocked = is("blocked");
   const failed = is("failed");
   const done = is("done");
   const cancelled = is("cancelled");
+  const noteText = notes.length ? `${notes.length} ${notes.length === 1 ? "note" : "notes"} sent` : null;
   const join = (parts: (string | number | false | null | undefined)[]) => parts.filter(Boolean).join(", ");
   const tail = () => join([
     blocked.length && `${blocked.length} blocked`,
     failed.length && `${failed.length} failed`,
     done.length && `${done.length} done`,
+    noteText,
     more > 0 && `${more} more`,
   ]);
 
@@ -252,16 +286,17 @@ export function summarySentence(
   }
   if (blocked.length || failed.length) {
     const head = join([blocked.length && `${blocked.length} blocked`, failed.length && `${failed.length} failed`]);
-    const rest = join([done.length && `${done.length} done`, cancelled.length && `${cancelled.length} cancelled`, more > 0 && `${more} more`]);
+    const rest = join([done.length && `${done.length} done`, cancelled.length && `${cancelled.length} cancelled`, noteText, more > 0 && `${more} more`]);
     return rest ? `${head} — ${rest}` : head;
   }
   if (done.length) {
-    if (!cancelled.length) return `${done.length + more} finished`;
-    const rest = join([`${cancelled.length} cancelled`, more > 0 && `${more} more`]);
+    if (!cancelled.length && !noteText) return `${done.length + more} finished`;
+    const rest = join([cancelled.length && `${cancelled.length} cancelled`, noteText, more > 0 && `${more} more`]);
     return `${done.length} finished — ${rest}`;
   }
   if (cancelled.length) {
-    return more > 0 ? `${cancelled.length} cancelled — ${more} more` : `${cancelled.length} cancelled`;
+    const rest = join([noteText, more > 0 && `${more} more`]);
+    return rest ? `${cancelled.length} cancelled — ${rest}` : `${cancelled.length} cancelled`;
   }
   return "";
 }
