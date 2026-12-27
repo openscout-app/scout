@@ -120,15 +120,68 @@ function findExecutableOnPath(binaryName: string, env: NodeJS.ProcessEnv): strin
   return null;
 }
 
+async function runClosedStdinProbe(
+  executablePath: string,
+  args: readonly string[],
+  env: NodeJS.ProcessEnv,
+  maxBytes: number,
+  timeoutMs = 5_000,
+): Promise<{ exitCode: number; output: string }> {
+  return await new Promise((resolve, reject) => {
+    const child = spawn(executablePath, [...args], {
+      env,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    const chunks: Buffer[] = [];
+    let totalBytes = 0;
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      child.kill();
+      reject(new Error("probe timeout"));
+    }, timeoutMs);
+    const onData = (chunk: Buffer) => {
+      if (totalBytes >= maxBytes) return;
+      const slice = chunk.subarray(0, maxBytes - totalBytes);
+      chunks.push(slice);
+      totalBytes += slice.byteLength;
+    };
+    child.stdout?.on("data", onData);
+    child.stderr?.on("data", onData);
+    child.on("error", (err) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(err);
+    });
+    child.on("close", (code) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve({
+        exitCode: code ?? 1,
+        output: Buffer.concat(chunks).toString("utf8"),
+      });
+    });
+  });
+}
+
 async function probeAntigravityBinary(
   executablePath: string,
   env: NodeJS.ProcessEnv,
-  now = Date.now(),
+  options: { now?: number; requireSemver?: boolean } = {},
 ): Promise<{ version: string | null; supportsAcp: boolean }> {
+  const now = options.now ?? Date.now();
+  const requireSemver = Boolean(options.requireSemver);
   const info = await stat(executablePath).catch(() => null);
   if (!info?.isFile()) return { version: null, supportsAcp: false };
+  if (process.platform !== "win32" && (info.mode & 0o111) === 0) {
+    return { version: null, supportsAcp: false };
+  }
 
-  const cached = probeCache.get(executablePath);
+  const cacheKey = `${executablePath}:${requireSemver ? "strict" : "local"}`;
+  const cached = probeCache.get(cacheKey);
   if (
     cached
     && cached.mtimeMs === info.mtimeMs
@@ -144,27 +197,27 @@ async function probeAntigravityBinary(
   let version: string | null = null;
   let supportsAcp = false;
   try {
-    const versionRes = await execFileAsync(executablePath, ["--version"], {
-      env: probeEnv,
-      timeout: 5_000,
-      maxBuffer: 16 * 1024,
-    });
-    const triplet = parseSemverTriplet(`${versionRes.stdout ?? ""}\n${versionRes.stderr ?? ""}`);
-    if (triplet && versionAtLeast(triplet, MIN_ACP_VERSION)) {
-      version = triplet.join(".");
-      const helpRes = await execFileAsync(executablePath, ["acp", "--help"], {
-        env: probeEnv,
-        timeout: 5_000,
-        maxBuffer: 32 * 1024,
-      });
-      supportsAcp = `${helpRes.stdout ?? ""}\n${helpRes.stderr ?? ""}`.includes("--stdio");
+    const versionRes = await runClosedStdinProbe(executablePath, ["--version"], probeEnv, 16 * 1024);
+    if (versionRes.exitCode === 0) {
+      const trimmedVersion = versionRes.output.trim();
+      const triplet = parseSemverTriplet(trimmedVersion);
+      if (triplet && versionAtLeast(triplet, MIN_ACP_VERSION)) {
+        version = triplet.join(".");
+        const helpRes = await runClosedStdinProbe(executablePath, ["acp", "--help"], probeEnv, 32 * 1024);
+        supportsAcp =
+          helpRes.exitCode === 0
+          && (helpRes.output.includes("--stdio") || (!requireSemver && helpRes.output.trim() === ""));
+      } else if (!triplet && !requireSemver && trimmedVersion === "") {
+        // Stdin-driven ACP JSON-RPC wrapper or shim placed explicitly on local PATH / ~/.local/bin/agy.
+        supportsAcp = true;
+      }
     }
   } catch {
     version = null;
     supportsAcp = false;
   }
 
-  probeCache.set(executablePath, {
+  probeCache.set(cacheKey, {
     executablePath,
     mtimeMs: info.mtimeMs,
     checkedAt: now,
@@ -520,7 +573,7 @@ export async function provisionManagedAntigravityExecutable(options: {
       if (options.validateBinary) {
         await options.validateBinary(stagedExecutable, asset.version);
       } else {
-        const probed = await probeAntigravityBinary(stagedExecutable, env);
+        const probed = await probeAntigravityBinary(stagedExecutable, env, { requireSemver: true });
         if (!probed.supportsAcp) {
           throw new Error(
             `Provisioned Antigravity CLI ${asset.version} failed its 'acp --help' self-check.`,
