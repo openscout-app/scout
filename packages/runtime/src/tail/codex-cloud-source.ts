@@ -49,7 +49,7 @@ function statusFor(meta: CodexCloudSessionMeta | null): DiscoveredTranscript["st
   if (!meta) return null;
   const lower = meta.status.trim().toLowerCase();
   if (lower === "in_progress" || lower === "running" || lower === "pending" || lower === "queued") return "busy";
-  if (lower === "ready" || lower === "completed" || lower === "done" || lower === "applied" || lower === "failed" || lower === "error") return "idle";
+  if (lower === "idle" || lower === "ready" || lower === "completed" || lower === "done" || lower === "applied" || lower === "failed" || lower === "error") return "idle";
   return null;
 }
 
