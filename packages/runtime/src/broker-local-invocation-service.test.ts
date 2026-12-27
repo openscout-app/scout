@@ -181,6 +181,11 @@ function createHarness(input: {
     endpoint: AgentEndpoint,
     invocation: InvocationRequest,
     hooks?: {
+      onCodexSubmission?: (input: {
+        threadId: string;
+        method: "turn/start" | "turn/steer";
+        turnId?: string;
+      }) => Promise<void> | void;
       onSessionObserved?: (metadata: Record<string, unknown>) => Promise<void> | void;
       onProgress?: (summary: string) => Promise<void> | void;
       shouldContinue?: () => boolean;
@@ -1690,6 +1695,79 @@ describe("BrokerLocalInvocationService", () => {
         externalSessionId: "019ff3f8-322d-7572-990f-447725ffd348",
         threadId: "019ff3f8-322d-7572-990f-447725ffd348",
         pendingExternalSession: false,
+      }),
+    }));
+  });
+
+  test("promotes Codex thread identity onto the active endpoint as soon as turn/start is acknowledged", async () => {
+    const turnGate = deferred<void>();
+    const submittedGate = deferred<void>();
+    const threadId = "019ff3f8-7777-7572-990f-447725ffd349";
+    const sessionActor = testActor({
+      id: "session-prokofiev",
+      kind: "session",
+      displayName: "example-app-prokofiev",
+      handle: "project-prokofiev",
+    });
+    const endpoint = testEndpoint({
+      id: "endpoint-session-prokofiev",
+      agentId: sessionActor.id,
+      transport: "codex_app_server",
+      harness: "codex",
+      sessionId: sessionActor.id,
+      projectRoot: "/Users/you/dev/example-app",
+      cwd: "/Users/you/dev/example-app",
+      metadata: {
+        cardless: true,
+        placement: "background",
+        handle: "project-prokofiev",
+        sessionBacked: true,
+        pendingExternalSession: true,
+      },
+    });
+    let beforeTurnIdEndpoint: AgentEndpoint | undefined;
+    const harness = createHarness({
+      agent: null,
+      actor: sessionActor,
+      endpoint,
+      ensureResult: { externalSessionId: null },
+      async invokeEndpoint(_nextEndpoint, _invocation, hooks) {
+        await hooks?.onCodexSubmission?.({ threadId, method: "turn/start" });
+        beforeTurnIdEndpoint = harness.persistedEndpoints.at(-1);
+        await hooks?.onCodexSubmission?.({ threadId, method: "turn/start", turnId: "turn-1" });
+        submittedGate.resolve();
+        await turnGate.promise;
+        return { output: "first turn done", externalSessionId: threadId };
+      },
+      now: 40_000,
+    });
+
+    harness.seedFlight(testFlight({ targetAgentId: sessionActor.id }));
+    const execution = harness.service.execute(testInvocation({ targetAgentId: sessionActor.id }));
+
+    await submittedGate.promise;
+    expect(beforeTurnIdEndpoint?.metadata?.externalSessionId).toBeUndefined();
+    expect(harness.persistedEndpoints.at(-1)).toEqual(expect.objectContaining({
+      id: endpoint.id,
+      state: "active",
+      sessionId: sessionActor.id,
+      metadata: expect.objectContaining({
+        externalSessionId: threadId,
+        threadId,
+        pendingExternalSession: false,
+      }),
+    }));
+
+    turnGate.resolve();
+    await execution;
+
+    expect(harness.persistedFlights.at(-1)).toEqual(expect.objectContaining({
+      state: "completed",
+      metadata: expect.objectContaining({
+        dispatchAck: expect.objectContaining({
+          sessionId: threadId,
+          refinesSessionId: sessionActor.id,
+        }),
       }),
     }));
   });

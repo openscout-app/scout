@@ -3,6 +3,7 @@ import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
 
+import { existingCodexNativeSession, ownsCodexThreadProcess } from "@openscout/agent-sessions/local";
 import type { ActorIdentity, AgentEndpoint, InvocationExecutionPreference, NodeDefinition } from "@openscout/protocol";
 import { scoutNodeMatchesSessionHost, scoutSessionHostForNode } from "@openscout/protocol";
 
@@ -69,6 +70,8 @@ export type LocalSessionWakeDeps = {
    * `forkIfLive`; plain exact-session wakes keep the park-until-released path.
    */
   isCodexThreadLive?: (threadId: string, options?: { codexHome?: string }) => Promise<boolean>;
+  /** Live thread id currently owned in memory by a local Codex app-server endpoint. */
+  observeCodexEndpointThreadId?: (endpoint: AgentEndpoint) => string | null;
   /** Mints the native id for a new fork. Test seam. */
   createForkSessionId?: () => string;
   log?: (message: string) => void;
@@ -77,19 +80,25 @@ export type LocalSessionWakeDeps = {
 /**
  * Codex enforces one writer per thread with a lock file under
  * `$CODEX_HOME/thread-writer-locks/<thread>.lock`, removed on release. The lock
- * file is live evidence only while a process holds it open; a leftover file
- * with no holder (crash) is stale. Probe failures fail closed (throw).
+ * file is live evidence only while a process outside this broker holds it open;
+ * Scout's own live app-server clients belong to Scout, and a leftover file with
+ * no holder (crash) is stale. Probe failures fail closed (throw).
  */
 export async function isCodexThreadHeldByWriter(threadId: string, options: {
   codexHome?: string;
   exists?: (path: string) => boolean;
   holders?: (path: string) => Promise<string[]>;
+  ownsThreadProcess?: (threadId: string, pid: number) => boolean;
 } = {}): Promise<boolean> {
   const codexHome = options.codexHome ?? (process.env.CODEX_HOME?.trim() || join(homedir(), ".codex"));
   const lockPath = join(codexHome, "thread-writer-locks", `${threadId}.lock`);
   if (!(options.exists ?? existsSync)(lockPath)) return false;
   const holders = await (options.holders ?? lockFileHolders)(lockPath);
-  return holders.length > 0;
+  const ownsProcess = options.ownsThreadProcess ?? ownsCodexThreadProcess;
+  return holders.some((rawPid) => {
+    const pid = Number(rawPid);
+    return !(Number.isInteger(pid) && pid > 0 && ownsProcess(threadId, pid));
+  });
 }
 
 async function lockFileHolders(path: string): Promise<string[]> {
@@ -258,6 +267,40 @@ export async function wakeLocalHarnessSession(
   });
   if (existing && existing.state !== "offline" && existing.state !== "failed" && existing.state !== "stopped") {
     return { ok: true, endpoint: existing, ...(deps.actorFor?.(existing.agentId) ? { actor: deps.actorFor(existing.agentId) } : {}) };
+  }
+  const observeCodexEndpoint = deps.observeCodexEndpointThreadId
+    ?? ((endpoint: AgentEndpoint) => {
+      const meta = endpoint.metadata ?? {};
+      const agentName = (typeof meta.agentName === "string" && meta.agentName.trim())
+        || (typeof meta.definitionId === "string" && meta.definitionId.trim())
+        || endpoint.agentId;
+      const runtimeId = (typeof meta.runtimeInstanceId === "string" && meta.runtimeInstanceId.trim())
+        || (typeof meta.runtimeSessionId === "string" && meta.runtimeSessionId.trim())
+        || endpoint.sessionId
+        || `relay-${agentName}`;
+      return existingCodexNativeSession(agentName, runtimeId)?.observe().sessionId ?? null;
+    });
+  const liveOwned = endpoints.find((endpoint) =>
+    endpoint.transport === spawn.transport
+    && !isTerminalEndpointState(endpoint.state)
+    && typeof endpoint.metadata?.externalSessionAdoptedAt !== "number"
+    && observeCodexEndpoint(endpoint) === session.nativeSessionId);
+  if (liveOwned) {
+    const promoted: AgentEndpoint = {
+      ...liveOwned,
+      metadata: {
+        ...(liveOwned.metadata ?? {}),
+        externalSessionId: session.nativeSessionId,
+        threadId: session.nativeSessionId,
+        pendingExternalSession: false,
+      },
+    };
+    await deps.registry.upsertEndpoint(promoted);
+    return {
+      ok: true,
+      endpoint: promoted,
+      ...(deps.actorFor?.(promoted.agentId) ? { actor: deps.actorFor(promoted.agentId) } : {}),
+    };
   }
 
   if (session.harness === "claude") {
