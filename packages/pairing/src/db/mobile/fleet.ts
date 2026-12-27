@@ -1,7 +1,7 @@
 import { mobileCoordinationKind } from "../../core/mobile/coordination.ts";
 import type { WebFleetActivity, WebFleetAsk, WebFleetState } from "../../shared/api/web.ts";
 import { liveFleetRuns, queryFleet } from "../fleet.ts";
-import { db } from "../internal/db.ts";
+import { db, spineDb } from "../internal/db.ts";
 import { metadataString, parseJson } from "../internal/parse.ts";
 import { sqlPlaceholders } from "../internal/sql-helpers.ts";
 
@@ -60,11 +60,21 @@ export function mobileCoordinationActivity(activity: WebFleetActivity[]): WebFle
   if (!ids.length) return activity;
   // One primary-key lookup per message in this bounded page, on the read
   // worker. Never join the whole activity history or ship raw messages.
-  const rows = db().prepare(`
-    SELECT m.id, m.actor_id AS actor, m.conversation_id AS conversation,
-           m.metadata_json AS metadata, c.metadata_json AS room, substr(m.body, 1, 4096) AS excerpt
-      FROM messages m LEFT JOIN conversations c ON c.id = m.conversation_id
-     WHERE m.id IN (${sqlPlaceholders(ids.length)})`).all(...ids) as Message[];
+  const spine = spineDb();
+  const rows = (spine
+    ? spine.prepare(`
+        SELECT m.id, m.actor_id AS actor, m.conversation_id AS conversation,
+               json_extract(m.data_json, '$.metadata') AS metadata,
+               json_extract(c.data_json, '$.metadata') AS room,
+               substr(COALESCE(m.body, ''), 1, 4096) AS excerpt
+          FROM message m LEFT JOIN conversation c ON c.id = m.conversation_id
+         WHERE m.id IN (${sqlPlaceholders(ids.length)})`).all(...ids)
+    : db().prepare(`
+        SELECT m.id, m.actor_id AS actor, m.conversation_id AS conversation,
+               m.metadata_json AS metadata, c.metadata_json AS room, substr(m.body, 1, 4096) AS excerpt
+          FROM messages m LEFT JOIN conversations c ON c.id = m.conversation_id
+         WHERE m.id IN (${sqlPlaceholders(ids.length)})`).all(...ids)
+  ) as Message[];
   const messages = new Map(rows.map(row => [row.id, row]));
   const shown = new Set<string>();
   return activity.flatMap(item => {
@@ -97,12 +107,23 @@ export function mobileCoordinationActivity(activity: WebFleetActivity[]): WebFle
 // status, but never open the hidden delivery instructions as a conversation.
 function mobileWork<T extends Pick<WebFleetAsk, "invocationId" | "task">>(asks: T[]) {
   if (!asks.length) return asks;
-  const rows = db().prepare(`
-    SELECT i.id, m.metadata_json AS metadata, c.metadata_json AS room, substr(m.body, 1, 4096) AS excerpt
-      FROM invocations i JOIN messages m ON m.id = i.message_id
-        AND i.requester_id = m.actor_id AND i.conversation_id = m.conversation_id
-      LEFT JOIN conversations c ON c.id = m.conversation_id
-     WHERE i.id IN (${sqlPlaceholders(asks.length)})`).all(...asks.map(a => a.invocationId)) as Omit<Message, "actor" | "conversation">[];
+  const spine = spineDb();
+  const rows = (spine
+    ? spine.prepare(`
+        SELECT i.id, json_extract(m.data_json, '$.metadata') AS metadata,
+               json_extract(c.data_json, '$.metadata') AS room,
+               substr(COALESCE(m.body, ''), 1, 4096) AS excerpt
+          FROM invocation i JOIN message m ON m.id = i.message_id
+            AND i.requester_id = m.actor_id AND i.conversation_id = m.conversation_id
+          LEFT JOIN conversation c ON c.id = m.conversation_id
+         WHERE i.id IN (${sqlPlaceholders(asks.length)})`).all(...asks.map(a => a.invocationId))
+    : db().prepare(`
+        SELECT i.id, m.metadata_json AS metadata, c.metadata_json AS room, substr(m.body, 1, 4096) AS excerpt
+          FROM invocations i JOIN messages m ON m.id = i.message_id
+            AND i.requester_id = m.actor_id AND i.conversation_id = m.conversation_id
+          LEFT JOIN conversations c ON c.id = m.conversation_id
+         WHERE i.id IN (${sqlPlaceholders(asks.length)})`).all(...asks.map(a => a.invocationId))
+  ) as Omit<Message, "actor" | "conversation">[];
   const messages = new Map(rows.map(row => [row.id, row]));
   return asks.map(ask => {
     const message = messages.get(ask.invocationId);

@@ -16,7 +16,7 @@ import type { SQLQueryBindings } from "bun:sqlite";
 
 import { resolveOperatorName } from "@openscout/runtime/config";
 
-import { db } from "./internal/db.ts";
+import { db, spineDb } from "./internal/db.ts";
 import { jsonBoolean, normalizeTimestampMs } from "./internal/parse.ts";
 import { compact } from "./internal/paths.ts";
 import {
@@ -252,6 +252,26 @@ export function queryFleetActivity(opts?: {
   LIMIT ?`;
 
   const rows = db().prepare(sql).all(...andParams, ...params, opts?.limit ?? 80) as Array<FleetActivityRow>;
+  const missingConvIds = [...new Set(
+    rows
+      .filter((row) => row.conversation_id && !row.conversation_kind)
+      .map((row) => row.conversation_id!),
+  )];
+  if (missingConvIds.length > 0) {
+    const spine = spineDb();
+    if (spine) {
+      const kindById = new Map(
+        (spine.prepare(
+          `SELECT id, kind FROM conversation WHERE id IN (${sqlPlaceholders(missingConvIds.length)})`,
+        ).all(...missingConvIds) as Array<{ id: string; kind: string }>).map((r) => [r.id, r.kind]),
+      );
+      for (const row of rows) {
+        if (row.conversation_id && !row.conversation_kind) {
+          row.conversation_kind = kindById.get(row.conversation_id) ?? null;
+        }
+      }
+    }
+  }
   return rows.map(projectFleetActivity);
 }
 

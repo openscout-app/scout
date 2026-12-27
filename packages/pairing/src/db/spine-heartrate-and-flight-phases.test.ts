@@ -8,6 +8,7 @@ import { openSpineKernel, type SpineKernel } from "@openscout/runtime/spine";
 import { queryHeartrate } from "./activity.ts";
 import { closeDb } from "./internal/db.ts";
 import { queryAgentFlightPhases } from "./internal/sql-helpers.ts";
+import { mobileCoordinationActivity } from "./mobile/fleet.ts";
 
 const originalControlHome = process.env.OPENSCOUT_CONTROL_HOME;
 const originalSupportDir = process.env.OPENSCOUT_SUPPORT_DIRECTORY;
@@ -94,5 +95,27 @@ describe("Pairing Spine reads: queryHeartrate and queryAgentFlightPhases", () =>
     const phases = queryAgentFlightPhases();
     expect(phases.get("agent-active")).toBe("in_turn");
     expect(phases.has("agent-timeout")).toBe(false);
+
+    // Verify mobileCoordinationActivity reads message/conversation metadata from Spine
+    // even when aux messages/conversations tables do not exist or are empty.
+    const coordinated = mobileCoordinationActivity([
+      {
+        id: "act-1",
+        kind: "message_posted",
+        ts: now - 60_000,
+        actorId: "operator",
+        actorName: "operator",
+        actorHarness: null,
+        actorModel: null,
+        conversationId: "conv-1",
+        conversationKind: "channel",
+        messageId: "msg-1",
+        title: "hello",
+        summary: "hello",
+        workspaceRoot: null,
+      },
+    ]);
+    expect(coordinated).toHaveLength(1);
+    expect(coordinated[0]!.messageId).toBe("msg-1");
   });
 });

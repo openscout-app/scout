@@ -8,7 +8,7 @@
 
 import { agentRosterTag, directChannelNaturalKey, EMPTY_SESSION_TASK_LINK, type AgentRosterTag } from "@openscout/protocol";
 
-import { db } from "./internal/db.ts";
+import { db, spineDb } from "./internal/db.ts";
 import { querySessionTaskLinksForAgents } from "./internal/session-task-links.ts";
 import { metadataString } from "./internal/parse.ts";
 import {
@@ -35,6 +35,12 @@ export const DIRECT_CONVERSATIONS_BY_NATURAL_KEY_SQL = `SELECT id, json_extract(
        AND json_extract(metadata_json, '$.naturalKey') IN (SELECT value FROM json_each(?))
      ORDER BY created_at ASC`;
 
+export const SPINE_DIRECT_CONVERSATIONS_BY_NATURAL_KEY_SQL = `SELECT id, json_extract(data_json, '$.metadata.naturalKey') AS natural_key
+     FROM conversation
+     WHERE kind = 'direct'
+       AND json_extract(data_json, '$.metadata.naturalKey') IN (SELECT value FROM json_each(?))
+     ORDER BY created_at ASC`;
+
 function existingDirectConversationIdsForAgents(agentIds: string[]): Map<string, string> {
   const agentIdByNaturalKey = new Map(
     agentIds.map((agentId) => [directChannelNaturalKey(["operator", agentId]), agentId]),
@@ -46,8 +52,11 @@ function existingDirectConversationIdsForAgents(agentIds: string[]): Map<string,
   // keys, oldest first so the canonical (oldest) conversation wins. It seeks
   // idx_conversations_direct_natural_key instead of reading every direct
   // conversation.
-  const rows = db().prepare(DIRECT_CONVERSATIONS_BY_NATURAL_KEY_SQL)
-    .all(JSON.stringify([...agentIdByNaturalKey.keys()])) as Array<{ id: string; natural_key: string | null }>;
+  const spine = spineDb();
+  const rows = (spine
+    ? spine.prepare(SPINE_DIRECT_CONVERSATIONS_BY_NATURAL_KEY_SQL)
+    : db().prepare(DIRECT_CONVERSATIONS_BY_NATURAL_KEY_SQL)
+  ).all(JSON.stringify([...agentIdByNaturalKey.keys()])) as Array<{ id: string; natural_key: string | null }>;
   for (const row of rows) {
     if (!row.natural_key) continue;
     const agentId = agentIdByNaturalKey.get(row.natural_key);

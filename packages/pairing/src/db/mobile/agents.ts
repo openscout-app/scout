@@ -8,7 +8,7 @@
 
 import { directChannelNaturalKey } from "@openscout/protocol";
 
-import { db } from "../internal/db.ts";
+import { db, spineDb } from "../internal/db.ts";
 import { compact } from "../internal/paths.ts";
 import {
   LATEST_AGENT_ENDPOINT_JOIN,
@@ -31,6 +31,23 @@ import type {
  */
 function resolveAgentConversationId(agentId: string): string | null {
   const naturalKey = directChannelNaturalKey(["operator", agentId]);
+  const spine = spineDb();
+  if (spine) {
+    const direct = spine.prepare(
+      `SELECT id FROM conversation
+       WHERE json_extract(data_json, '$.metadata.naturalKey') = ?
+       ORDER BY created_at ASC
+       LIMIT 1`,
+    ).get(naturalKey) as { id: string } | undefined;
+    if (direct?.id) return direct.id;
+
+    const recent = spine.prepare(
+      `SELECT conversation_id FROM message WHERE actor_id = ?
+         ORDER BY created_at DESC LIMIT 1`,
+    ).get(agentId) as { conversation_id: string } | undefined;
+    return recent?.conversation_id ?? null;
+  }
+
   const direct = db().prepare(
     `SELECT id FROM conversations
      WHERE json_extract(metadata_json, '$.naturalKey') = ?
@@ -69,11 +86,17 @@ export function queryMobileAgents(
   }
   params.push(limit);
 
+  const spine = spineDb();
+
   // Latest message timestamp per actor (for lastActiveAt)
   const lastMessageAt = new Map(
-    (db().prepare(
-      `SELECT actor_id, MAX(${messageCreatedAtExpression}) AS last_at FROM messages GROUP BY actor_id`,
-    ).all() as Array<{ actor_id: string; last_at: number }>).map((r) => [r.actor_id, r.last_at]),
+    (spine
+      ? spine.prepare(`SELECT actor_id, MAX(created_at) AS last_at FROM message GROUP BY actor_id`).all()
+      : db().prepare(`SELECT actor_id, MAX(${messageCreatedAtExpression}) AS last_at FROM messages GROUP BY actor_id`).all()
+    ).map((r) => {
+      const row = r as { actor_id: string; last_at: number };
+      return [row.actor_id, row.last_at] as const;
+    }),
   );
 
   // Conversation each agent should open (see `resolveAgentConversationId`).
@@ -81,20 +104,36 @@ export function queryMobileAgents(
   // conversation each actor has posted in — so the per-agent lookup below is a
   // map hit instead of two queries per row.
   const directByNaturalKey = new Map(
-    (db().prepare(
-      `SELECT id, json_extract(metadata_json, '$.naturalKey') AS natural_key
-       FROM conversations
-       WHERE json_extract(metadata_json, '$.naturalKey') LIKE 'direct:%'`,
-    ).all() as Array<{ id: string; natural_key: string | null }>)
+    ((spine
+      ? spine.prepare(
+          `SELECT id, json_extract(data_json, '$.metadata.naturalKey') AS natural_key
+           FROM conversation
+           WHERE json_extract(data_json, '$.metadata.naturalKey') LIKE 'direct:%'`,
+        ).all()
+      : db().prepare(
+          `SELECT id, json_extract(metadata_json, '$.naturalKey') AS natural_key
+           FROM conversations
+           WHERE json_extract(metadata_json, '$.naturalKey') LIKE 'direct:%'`,
+        ).all()
+    ) as Array<{ id: string; natural_key: string | null }>)
       .flatMap((row) => row.natural_key ? [[row.natural_key, row.id] as const] : []),
   );
   const recentConvByActor = new Map<string, string>();
-  for (const r of db().prepare(
-    `SELECT m.actor_id AS actor_id, m.conversation_id AS conversation_id
-       FROM messages m
-       JOIN (SELECT actor_id, MAX(created_at) AS mc FROM messages GROUP BY actor_id) t
-         ON t.actor_id = m.actor_id AND t.mc = m.created_at`,
-  ).all() as Array<{ actor_id: string; conversation_id: string }>) {
+  const recentConvRows = (spine
+    ? spine.prepare(
+        `SELECT m.actor_id AS actor_id, m.conversation_id AS conversation_id
+           FROM message m
+           JOIN (SELECT actor_id, MAX(created_at) AS mc FROM message GROUP BY actor_id) t
+             ON t.actor_id = m.actor_id AND t.mc = m.created_at`,
+      ).all()
+    : db().prepare(
+        `SELECT m.actor_id AS actor_id, m.conversation_id AS conversation_id
+           FROM messages m
+           JOIN (SELECT actor_id, MAX(created_at) AS mc FROM messages GROUP BY actor_id) t
+             ON t.actor_id = m.actor_id AND t.mc = m.created_at`,
+      ).all()
+  ) as Array<{ actor_id: string; conversation_id: string }>;
+  for (const r of recentConvRows) {
     if (!recentConvByActor.has(r.actor_id)) recentConvByActor.set(r.actor_id, r.conversation_id);
   }
   const resolveConversationId = (agentId: string): string | null => {
@@ -208,15 +247,24 @@ export function queryMobileAgentDetail(agentId: string): MobileAgentDetail | nul
   let capabilities: string[] = [];
   try { capabilities = row.capabilities_json ? JSON.parse(row.capabilities_json) : []; } catch {}
 
+  const spine = spineDb();
   const flightPhases = queryAgentFlightPhases();
   const flightStartedAtExpression = sqlTimestampMsExpression("started_at");
 
-  const activeFlights = (db().prepare(
-    `SELECT flight_id AS id, state, summary, ${flightStartedAtExpression} AS started_at
-     FROM invocations
-     WHERE target_agent_id = ? AND flight_id IS NOT NULL AND state NOT IN ('completed','failed','cancelled')
-     ORDER BY ${flightStartedAtExpression} DESC`,
-  ).all(agentId) as Array<{
+  const activeFlights = ((spine
+    ? spine.prepare(
+        `SELECT id, state, json_extract(data_json, '$.summary') AS summary, started_at
+         FROM flight
+         WHERE target_actor_id = ? AND state NOT IN ('completed','failed','cancelled')
+         ORDER BY started_at DESC`,
+      ).all(agentId)
+    : db().prepare(
+        `SELECT flight_id AS id, state, summary, ${flightStartedAtExpression} AS started_at
+         FROM invocations
+         WHERE target_agent_id = ? AND flight_id IS NOT NULL AND state NOT IN ('completed','failed','cancelled')
+         ORDER BY ${flightStartedAtExpression} DESC`,
+      ).all(agentId)
+  ) as Array<{
     id: string;
     state: string;
     summary: string | null;
@@ -251,15 +299,17 @@ export function queryMobileAgentDetail(agentId: string): MobileAgentDetail | nul
 
   const conversationId = resolveAgentConversationId(agentId);
   const msgRow = conversationId
-    ? db().prepare(
-      `SELECT COUNT(*) AS cnt FROM messages WHERE conversation_id = ?`,
-    ).get(conversationId) as { cnt: number } | null
+    ? (spine
+        ? spine.prepare(`SELECT COUNT(*) AS cnt FROM message WHERE conversation_id = ?`).get(conversationId)
+        : db().prepare(`SELECT COUNT(*) AS cnt FROM messages WHERE conversation_id = ?`).get(conversationId)
+      ) as { cnt: number } | null
     : null;
   const messageCount = msgRow?.cnt ?? 0;
 
-  const lastMessageAt = (db().prepare(
-    `SELECT MAX(${sqlTimestampMsExpression("created_at")}) AS last_at FROM messages WHERE actor_id = ?`,
-  ).get(agentId) as { last_at: number | null } | null)?.last_at ?? null;
+  const lastMessageAt = ((spine
+    ? spine.prepare(`SELECT MAX(created_at) AS last_at FROM message WHERE actor_id = ?`).get(agentId)
+    : db().prepare(`SELECT MAX(${sqlTimestampMsExpression("created_at")}) AS last_at FROM messages WHERE actor_id = ?`).get(agentId)
+  ) as { last_at: number | null } | null)?.last_at ?? null;
 
   const flightPhase = flightPhases.get(row.id) ?? null;
   const state = summarizeAgentState(row.state, flightPhase);
