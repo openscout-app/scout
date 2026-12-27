@@ -894,6 +894,7 @@ describe("Phase 1: Codex managed daemon and mid-turn desktop steering", () => {
     const OTHER = "01999999-0000-7000-8000-000000000002";
     const METHODS = "ping,composer.inspect,composer.focus,composer.submit";
     const V2 = "ping,composer.inspect,composer.send,composer.interrupt";
+    const MIXED = METHODS + ",composer.send";
 
     /** The app as Scout meets it: one thread showing, a draft per thread, and a prompt link that replaces a draft. */
     async function codexApp(setup: {
@@ -903,6 +904,9 @@ describe("Phase 1: Codex managed daemon and mid-turn desktop steering", () => {
       onDraft?: () => void;
       skipRecord?: boolean;
       sendError?: string;
+      version?: string | null;
+      limit?: string;
+      activityOnOpen?: "busy" | "unknown";
     } = {}) {
       const folder = await mkdtemp(join(tmpdir(), "codex-app-"));
       const transcript = join(folder, "rollout.jsonl");
@@ -922,12 +926,16 @@ describe("Phase 1: Codex managed daemon and mid-turn desktop steering", () => {
         codexActivity: async () => app.activity,
         findCodexTranscript: async () => transcript,
         codexDesktopConfig: async () => ({ followUpQueueMode: "unknown", composerEnterBehavior: "unknown", ...setup.config }),
-        openCodexThread: async (id) => { app.calls.push("open"); follow(id); },
+        openCodexThread: async (id) => { app.calls.push("open"); follow(id); if (setup.activityOnOpen) app.activity = setup.activityOnOpen; },
         draftCodexApp: async (id, body) => { app.calls.push("draft"); follow(id); if (setup.followsLinks !== false) app.drafts[id] = body; setup.onDraft?.(); },
         computerAgentCall: async (method, params) => {
           app.calls.push(method);
           const text = app.drafts[app.showing] ?? "";
-          if (method === "ping") return { ok: true, result: { methods: setup.methods ?? METHODS } };
+          if (method === "ping") return { ok: true, result: {
+            methods: setup.methods ?? METHODS,
+            ...(setup.version !== null ? { composerSendVersion: setup.version ?? "2" } : {}),
+            ...(setup.limit ? { composerSendMaxLength: setup.limit } : {}),
+          } };
           if (method === "composer.inspect") return setup.refuseInspect
             ? { ok: false, error: setup.refuseInspect }
             : { ok: true, result: { empty: String(!text), draftLength: String(text.length), composerCount: "1", modalBlocked: "false", windowCount: "1", ...setup.inspect } };
@@ -958,7 +966,7 @@ describe("Phase 1: Codex managed daemon and mid-turn desktop steering", () => {
       ["steer", "busy", "cmdIfMultiline", METHODS + ",composer.send,composer.interrupt"],
     ] as const)("%s uses guarded send with the host's %s activity", async (mode, activity, composerEnterBehavior, methods) => {
       const body = "first\nsecond";
-      await using codex = await codexApp({ activity, methods, config: { composerEnterBehavior } });
+      await using codex = await codexApp({ activity, methods, inspect: { activeWindowTitle: "TARGET — Codex" }, config: { composerEnterBehavior } });
       expect(await codex.send(mode, body)).toMatchObject({ ok: true, via: "scout-computer" });
       expect(codex.app.calls).toEqual(["ping", "composer.inspect", "open", "composer.inspect", "composer.send"]);
       expect(codex.app.sendParams).toEqual({
@@ -968,12 +976,55 @@ describe("Phase 1: Codex managed daemon and mid-turn desktop steering", () => {
       expect(codex.app.sent).toEqual([{ thread: SESSION, text: body }]);
     });
 
+    test.each([null, "1", "2beta"])("send version %s uses bound submission, never unguarded send", async version => {
+      await using codex = await codexApp({ methods: MIXED, version });
+      expect(await codex.send()).toMatchObject({ ok: true });
+      expect(codex.app.calls.slice(-3)).toEqual(["draft", "composer.focus", "composer.submit"]);
+      expect(codex.app.calls).not.toContain("composer.send");
+    });
+
+    test.each(["x".repeat(4001), "x" + "\t".repeat(1000)])("oversized idle text uses bound submission", async body => {
+      await using codex = await codexApp({ methods: MIXED, activity: "idle" });
+      expect(await codex.send("submit", body)).toMatchObject({ ok: true });
+      expect(codex.app.calls.slice(-3)).toEqual(["draft", "composer.focus", "composer.submit"]);
+      expect(codex.app.sent).toEqual([{ thread: SESSION, text: body }]);
+    });
+
+    test.each([
+      ["busy", MIXED, "x".repeat(4001), "4000", "4000"],
+      ["idle", V2, "x" + "\t".repeat(1000), undefined, "4000"],
+      ["busy", MIXED, "x\ty", "5", "5"],
+      ["idle", MIXED, "\x1b[31mred", undefined, "control"],
+      ["idle", MIXED, "stop\x03", undefined, "control"],
+      ["busy", MIXED, "delete\x7f", undefined, "control"],
+    ] as const)("invalid %s input is refused before navigation", async (activity, methods, body, limit, reason) => {
+      await using codex = await codexApp({ methods, activity, limit });
+      expect(await codex.send(activity === "busy" ? "steer" : "submit", body)).toMatchObject({
+        ok: false, code: "in_place_failed", nothingSent: true, detail: expect.stringContaining(reason),
+      });
+      expect(codex.app.calls).toEqual(["ping"]);
+    });
+
+    test("the advertised limit counts Swift characters after tab and newline normalization", async () => {
+      await using codex = await codexApp({ methods: V2, version: "3", limit: "6" });
+      expect(await codex.send("steer", "😀\t\r\n")).toMatchObject({ ok: true });
+      expect(codex.app.calls.at(-1)).toBe("composer.send");
+    });
+
+    test.each([["busy", "busy"], ["unknown", "activity_unknown"]] as const)(
+      "thread becoming %s during navigation is a clean refusal", async (activityOnOpen, code) => {
+        await using codex = await codexApp({ methods: V2, activity: "idle", activityOnOpen });
+        expect(await codex.send("submit")).toMatchObject({ ok: false, code, nothingSent: true });
+        expect(codex.app.calls).not.toContain("composer.send");
+      },
+    );
+
     test("a send acknowledgement and an older matching transcript entry are not proof", async () => {
       await using codex = await codexApp({ methods: V2, skipRecord: true });
       await codex.recorded("steer now");
       const result = await codex.send();
       expect(result).toMatchObject({ ok: false, detail: expect.stringContaining("not recorded") });
-      expect(result).not.toHaveProperty("nothingSent");
+      expect(result).toMatchObject({ nothingSent: false });
       expect(codex.app.sent).toHaveLength(1);
     });
 
@@ -1001,20 +1052,30 @@ describe("Phase 1: Codex managed daemon and mid-turn desktop steering", () => {
       ["[wrong_thread] Window changed; refusing to submit.", "in_place_failed"],
       ["[user_draft_present] Refusing to overwrite draft.", "busy"],
       ["[session_blocked] A dialog appeared.", "session_blocked"],
-      ["The target closed. Nothing was sent.", "in_place_failed"],
+      ["[invalid_params] Text is too long.", "in_place_failed"],
+      ["[composer_focus_failed] Cannot focus.", "in_place_failed"],
     ] as const)("a last-moment refusal never falls back to a prompt link: %s", async (sendError, code) => {
-      await using codex = await codexApp({ methods: METHODS + ",composer.send", sendError });
-      expect(await codex.send()).toMatchObject({ ok: false, code, nothingSent: true });
+      await using codex = await codexApp({ methods: MIXED, sendError });
+      expect(await codex.send()).toMatchObject({ ok: false, code, nothingSent: true, detail: sendError });
       expect(codex.app.calls.at(-1)).toBe("composer.send");
       expect(codex.app.sent).toEqual([]);
     });
 
-    test.each(["[composer_text_mismatch] Draft left unsubmitted.", "Timed out on composer.send."])(
+    test.each([
+      "[composer_draft_uncertain] A modal appeared after typing; draft may remain.",
+      "[composer_focus_lost] Nothing was sent.",
+      "[composer_text_mismatch] Draft left unsubmitted.",
+      "[session_blocked] Late dialog; draft may remain.",
+      "[wrong_thread] Window changed after typing.",
+      "[ambiguous_window] Typing has started.",
+      "App exited between chunks. Nothing was sent.",
+      "Timed out on composer.send.",
+    ])(
       "an uncertain send does not claim an untouched composer: %s", async sendError => {
-        await using codex = await codexApp({ methods: METHODS + ",composer.send", sendError });
+        await using codex = await codexApp({ methods: MIXED, sendError });
         const result = await codex.send();
         expect(result).toMatchObject({ ok: false, detail: expect.stringContaining(sendError) });
-        expect(result).not.toHaveProperty("nothingSent");
+        expect(result).toMatchObject({ nothingSent: false });
         expect(codex.app.calls.at(-1)).toBe("composer.send");
       },
     );

@@ -10,11 +10,11 @@ import { findClaudeBackground } from "./claude-attach.js";
 import { resolveSessionDeliveryLadder } from "./ladder.js";
 import {
   CODEX_APP_BUNDLE_ID,
-  codexComposerStrategy,
+  preflightCodexComposer,
   sendComputerAgentComposer,
   TERMINAL_METHODS,
   computerAgentCan,
-  computerAgentMethods,
+  computerAgentCapabilities,
   inspectComputerAgentComposer,
   readCodexDesktopConfig,
   submitComputerAgentComposer,
@@ -104,13 +104,13 @@ export type InPlaceDelivery =
   | { ok: false; code: "busy" | "activity_unknown"; via: InPlaceVia; location: string; detail: string; nothingSent?: true }
   | { ok: false; code: "draft_unsupported"; detail: string }
   /** The session is live but can't take words right now (e.g. a permission prompt is up). */
-  | { ok: false; code: "session_blocked"; via: InPlaceVia; location: string; nothingSent?: true }
+  | { ok: false; code: "session_blocked"; via: InPlaceVia; location: string; detail?: string; nothingSent?: true }
   /**
    * The session is live in a place Scout found but couldn't type into.
-   * `nothingSent` is set only when Scout refused before touching the place;
-   * without it the words may have reached the composer.
+   * `nothingSent` is true only when Scout refused before typing;
+   * otherwise the words may have reached the composer.
    */
-  | { ok: false; code: "in_place_failed"; via: InPlaceVia; location: string; detail: string; nothingSent?: true; reason?: "no_active_turn" }
+  | { ok: false; code: "in_place_failed"; via: InPlaceVia; location: string; detail: string; nothingSent?: boolean; reason?: "no_active_turn" }
   /** No guarded desktop actuator answered; Scout.app diagnostics are retained for callers. */
   | { ok: false; code: "scout_app_unavailable" | "scout_app_accessibility"; via: InPlaceVia; location: string }
   /** No live place holds this session. */
@@ -932,8 +932,11 @@ export async function deliverInPlace(
     if (!isSteer && activity !== "idle") {
       return { ok: false, code: "busy", via, location, detail: "Nothing submitted. Open the thread to reply manually, or queue with ask." };
     }
-    const strategy = codexComposerStrategy(await computerAgentMethods(deps.computerAgentCall));
+    const agent = await computerAgentCapabilities(deps.computerAgentCall);
     if (isSteer && activity !== "busy") return { ok: false, code: "in_place_failed", via, location, nothingSent: true, reason: "no_active_turn", detail: "The Codex thread has no active turn to steer. Nothing was sent." };
+    const plan = preflightCodexComposer(agent, body, isSteer);
+    if (plan.refusal) return { ok: false, code: "in_place_failed", via, location, nothingSent: true, detail: plan.refusal };
+    const { strategy } = plan;
     const config = await (deps.codexDesktopConfig ?? readCodexDesktopConfig)();
     const enterBehavior = config.composerEnterBehavior;
     const needsCommand = enterBehavior === "cmdAlways" || (enterBehavior === "cmdIfMultiline" && body.includes("\n"));
@@ -1445,9 +1448,10 @@ async function deliverToCodexApp(
     transcriptPath: transcript, afterByteOffset: submitted.offset, expectedBody: body, adapterType: "codex", timeoutMs: deps.codexConfirmMs ?? TRANSCRIPT_CONFIRM_MS,
   })) return {
     ok: false, code: "in_place_failed", ...place,
-    detail: submitted.warning ?? (steer
+    nothingSent: false,
+    detail: steer
       ? "The thread has not recorded the message yet. Codex may record a steer only when its current step ends. Check the thread before sending it again."
-      : "The thread did not record the message. Check the thread before retrying."),
+      : "The thread did not record the message. Check the thread before retrying.",
   };
   return { ok: true, ...place };
 }
@@ -1458,7 +1462,7 @@ async function submitInCodexApp(
   deps: DeliverInPlaceDeps,
   state: CodexAppState,
   before: BeforeKeystroke | undefined,
-): Promise<InPlaceDelivery | { offset: number; warning?: string }> {
+): Promise<InPlaceDelivery | { offset: number }> {
   const { sessionId, body, steer, opening } = input;
   const refuse = (detail: string): InPlaceDelivery => ({ ok: false, code: "in_place_failed", ...place, nothingSent: true, detail });
   const settle = () => new Promise((resolve) => setTimeout(resolve, deps.codexAppSettleMs ?? CODEX_APP_OPEN_SETTLE_MS));
@@ -1472,7 +1476,7 @@ async function submitInCodexApp(
     if (seen.modalBlocked) return { ok: false, code: "session_blocked", ...place, nothingSent: true };
     if (seen.windowCount !== 1) return refuse(`${seen.windowCount ? "Multiple Codex windows are open" : "No Codex window is showing"} (ambiguous_window). Nothing was sent.`);
     if (!seen.composerCount) return refuse("No Codex composer is showing (composer_not_found). Nothing was sent.");
-    if (expectedThreadTitle && seen.activeWindowTitle && !seen.activeWindowTitle.includes(expectedThreadTitle)) {
+    if (expectedThreadTitle && seen.activeWindowTitle && !seen.activeWindowTitle.toLowerCase().includes(expectedThreadTitle.toLowerCase())) {
       return refuse("The active Codex window does not match the target thread (wrong_window). Nothing was sent.");
     }
     if (seen.empty) return null;
@@ -1486,10 +1490,10 @@ async function submitInCodexApp(
     if (!await heldByApp().catch(() => false)) return refuse("The Codex app no longer holds the thread. Nothing was sent.");
     const activity = await (deps.codexActivity ?? codexActivity)(sessionId).catch(() => "unknown" as const);
     if (activity === (steer ? "busy" : "idle")) return null;
-    if (activity === "unknown") return { ok: false, code: "activity_unknown", ...place, detail: "Cannot tell whether the thread is mid-turn. Nothing was sent." };
+    if (activity === "unknown") return { ok: false, code: "activity_unknown", ...place, nothingSent: true, detail: "Cannot tell whether the thread is mid-turn. Nothing was sent." };
     return steer
       ? { ok: false, code: "in_place_failed", ...place, nothingSent: true, reason: "no_active_turn", detail: "The Codex thread has no active turn to steer. Nothing was sent." }
-      : { ok: false, code: "busy", ...place, detail: "The thread started a turn. Nothing was sent." };
+      : { ok: false, code: "busy", ...place, nothingSent: true, detail: "The thread started a turn. Nothing was sent." };
   };
 
   // Someone in the thread may have sent the text Scout left there. That is the
@@ -1547,15 +1551,16 @@ async function submitInCodexApp(
       bundleId: CODEX_APP_BUNDLE_ID, text: body, steer, enterBehavior: input.enterBehavior, expectedThreadTitle,
     }, deps.computerAgentCall);
     if (sent.ok) return { offset };
-    if (sent.nothingSent) {
-      if (sent.code === "user_draft_present" || sent.code === "composer_busy") {
-        return { ok: false, code: "busy", ...place, nothingSent: true, detail: sent.detail };
-      }
-      if (sent.code === "session_blocked") return { ok: false, code: "session_blocked", ...place, nothingSent: true };
-      return refuse(sent.detail);
+    // Only clean refusals may enter the retryable busy/session_blocked paths.
+    if (!sent.nothingSent) return {
+      ok: false, code: "in_place_failed", ...place, nothingSent: false,
+      detail: `${sent.detail} Check the thread before retrying.`,
+    };
+    if (sent.code === "user_draft_present" || sent.code === "composer_busy") {
+      return { ok: false, code: "busy", ...place, nothingSent: true, detail: sent.detail };
     }
-    // A lost response may hide a successful send. Never fall back or retry it.
-    return { offset, warning: `${sent.detail} Check the thread before retrying.` };
+    if (sent.code === "session_blocked") return { ok: false, code: "session_blocked", ...place, nothingSent: true, detail: sent.detail };
+    return refuse(sent.detail);
   }
 
   let stopped: InPlaceDelivery | null = null;

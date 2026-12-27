@@ -16,13 +16,45 @@ export const COMPOSER_BOUND_METHODS = ["composer.inspect", ...COMPOSER_METHODS] 
 const SEND_METHODS = ["composer.inspect", "composer.send"] as const;
 export const COMPOSER_V2_METHODS = [...SEND_METHODS, "composer.interrupt"] as const;
 
-/** Interrupt is independent of sending. Never downgrade a partial send implementation to a prompt link. */
-export function codexComposerStrategy(methods: ReadonlySet<string> | null) {
-  if (!methods) return null;
-  if (methods.has("composer.send")) return SEND_METHODS.every(m => methods.has(m)) ? "send" : null;
+interface ComputerAgentCapabilities {
+  methods: ReadonlySet<string>;
+  composerSendVersion: number;
+  composerSendMaxLength: number;
+}
+
+/** Earlier agents exposed send without verifying focus or reading back the draft. */
+export function codexComposerStrategy(agent: ComputerAgentCapabilities | null) {
+  if (!agent) return null;
+  const { methods, composerSendVersion } = agent;
+  if (composerSendVersion >= 2 && SEND_METHODS.every(m => methods.has(m))) return "send";
   if (COMPOSER_BOUND_METHODS.every(m => methods.has(m))) return "bound";
   return COMPOSER_METHODS.every(m => methods.has(m)) ? "legacy" : null;
 }
+
+/** Match Swift String.count (graphemes, not UTF-16 units) after normalizing keyboard input. */
+function exceedsComposerLimit(text: string, limit: number): boolean {
+  const normalized = text.replace(/\r\n?/gu, "\n").replaceAll("\t", "    ");
+  if (normalized.length <= limit) return false;
+  let count = 0;
+  for (const _ of new Intl.Segmenter(undefined, { granularity: "grapheme" }).segment(normalized)) {
+    if (++count > limit) return true;
+  }
+  return false;
+}
+
+export function preflightCodexComposer(agent: ComputerAgentCapabilities | null, text: string, steer: boolean) {
+  const strategy = codexComposerStrategy(agent);
+  if (/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/u.test(text)) {
+    return { refusal: "Codex desktop input cannot contain control characters other than tabs and newlines. Nothing was sent." };
+  }
+  if (strategy === "send" && agent && exceedsComposerLimit(text, agent.composerSendMaxLength)) {
+    // Only an idle send may use the exact-text prompt link for an oversized message.
+    if (!steer && COMPOSER_BOUND_METHODS.every(m => agent.methods.has(m))) return { strategy: "bound" as const };
+    return { refusal: `Scout Computer accepts at most ${agent.composerSendMaxLength} characters after tab expansion. Nothing was sent.` };
+  }
+  return { strategy };
+}
+
 export const TERMINAL_METHODS = ["terminal.typeText"] as const;
 
 export interface CodexDesktopConfig {
@@ -182,7 +214,7 @@ export async function inspectComputerAgentComposer(
 // focus loss and text mismatch can leave a partial draft, and a timeout can
 // follow submission. Never infer a safe retry from a generic failure.
 const COMPOSER_REFUSALS = new Set([
-  "user_draft_present", "composer_busy", "composer_not_found", "session_blocked",
+  "invalid_params", "user_draft_present", "composer_busy", "composer_not_found", "composer_focus_failed", "session_blocked",
   "wrong_thread", "wrong_window", "ambiguous_window", "ambiguous_composer",
 ]);
 
@@ -218,7 +250,7 @@ export async function sendComputerAgentComposer(
       const code = /^\[([a-z_]+)\]/u.exec(detail)?.[1] ?? "composer_send_failed";
       return {
         ok: false, code, detail,
-        nothingSent: COMPOSER_REFUSALS.has(code) || /\bnothing was sent\b/iu.test(detail),
+        nothingSent: COMPOSER_REFUSALS.has(code) && !/draft\s+may\s+remain|after\s+typing|typing\s+(?:has\s+)?(?:started|began)/iu.test(detail),
       };
     }
     return { ok: true, submitMethod: result?.submitMethod, mode: result?.mode ?? mode };
@@ -264,14 +296,22 @@ export async function interruptComputerAgentComposer(
 }
 
 /**
- * The methods the running agent says it has, from `ping` (which needs no
+ * The methods and guarded send limits the running agent advertises in `ping` (which needs no
  * token). Null when the agent isn't reachable. An agent built before these
  * methods existed lists none, so callers fall back instead of failing.
  */
-export async function computerAgentMethods(call: ComputerAgentCall = callComputerAgent): Promise<ReadonlySet<string> | null> {
+export async function computerAgentCapabilities(call: ComputerAgentCall = callComputerAgent): Promise<ComputerAgentCapabilities | null> {
   const reply = await call("ping", {}, { timeoutMs: 3_000 }).catch(() => null);
   if (!reply?.ok) return null;
-  return new Set((reply.result?.methods ?? "").split(",").map((name) => name.trim()).filter(Boolean));
+  return {
+    methods: new Set((reply.result?.methods ?? "").split(",").map((name) => name.trim()).filter(Boolean)),
+    composerSendVersion: wholeNumber(reply.result?.composerSendVersion) ?? 0,
+    composerSendMaxLength: wholeNumber(reply.result?.composerSendMaxLength) || 4_000,
+  };
+}
+
+export async function computerAgentMethods(call: ComputerAgentCall = callComputerAgent): Promise<ReadonlySet<string> | null> {
+  return (await computerAgentCapabilities(call))?.methods ?? null;
 }
 
 /** Whether the agent is reachable and has every one of `methods`. */

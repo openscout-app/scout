@@ -5,7 +5,7 @@ import {
   CODEX_APP_LOCATION, codexActivity, codexThreadHeldByChatGPTApp,
   findCodexTranscript, probeSessionInputHosts, type InPlaceActivity, type InPlaceReadDeps,
 } from "./deliver.js";
-import { codexComposerStrategy, computerAgentMethods } from "./computer-agent-composer.js";
+import { codexComposerStrategy, computerAgentCapabilities } from "./computer-agent-composer.js";
 import { CLAUDE_APP_LOCATION } from "./claude-desktop.js";
 import type { ComputerAgentCall } from "../computer-use/index.js";
 
@@ -123,8 +123,8 @@ export async function inspectSessionInputRoute(
       : null;
     if (desktop?.activity === "waiting") return answerGate("harness", desktop.location);
 
-    const desktopMethods = desktop !== null ? await computerAgentMethods(deps.computerAgentCall) : null;
-    const strategy = codexComposerStrategy(desktopMethods);
+    const desktopAgent = desktop !== null ? await computerAgentCapabilities(deps.computerAgentCall) : null;
+    const strategy = codexComposerStrategy(desktopAgent);
     const desktopReachable = strategy !== null;
     const desktopCanSteer = strategy === "bound" || strategy === "send";
     const alternatives: SessionInputAlternative[] = desktopReachable ? ["gui_app", "draft"] : desktop ? ["draft"] : [];
@@ -175,7 +175,7 @@ export async function inspectSessionInputRoute(
 
     const entry = findHarnessEntry(harness);
     const resume = entry?.resume ? entry : null;
-    if (harness === "codex" && codexComposerStrategy(await computerAgentMethods(deps.computerAgentCall))) {
+    if (harness === "codex" && codexComposerStrategy(await computerAgentCapabilities(deps.computerAgentCall))) {
       const activity = await (deps.codexActivity ?? codexActivity)(target.sessionId).catch(() => "unknown" as const);
       return route({ kind: "gui_app", via: "scout-computer" }, "Open and reply in Codex",
         "The stopped thread can be opened by ID. Sending requires a fresh idle and composer check.", {
