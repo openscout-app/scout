@@ -236,6 +236,7 @@ type AcpAdapterOptions = {
   command: string;
   args: string[];
   antigravityAppDataDir: string | null;
+  antigravityAutoProvision: boolean;
   cwd: string;
   protocolVersion: number;
   startupTimeoutMs: number;
@@ -309,6 +310,7 @@ function parseOptions(config: AdapterConfig): AcpAdapterOptions {
     command,
     args,
     antigravityAppDataDir: stringValue(raw.antigravityAppDataDir) ?? antigravityAppDataDirFromArgs(args),
+    antigravityAutoProvision: booleanValue(raw.antigravityAutoProvision, false),
     cwd,
     protocolVersion: numberValue(raw.protocolVersion, ACP_PROTOCOL_VERSION),
     startupTimeoutMs: numberValue(raw.startupTimeoutMs, DEFAULT_STARTUP_TIMEOUT_MS),
@@ -864,12 +866,31 @@ export class AcpAdapter extends BaseAdapter {
     }
 
     let baseEnv = scoutUserSpawnEnvironment(process.env);
+    let spawnCommand = options.command;
     if (this.type === "antigravity-acp") {
+      const antigravityHome = stringValue(this.config.env?.HOME) ?? undefined;
+      try {
+        const { assertAntigravitySessionNotHeldByDesktopApp } = await import("../antigravity-acp/lock-guard.js");
+        await assertAntigravitySessionNotHeldByDesktopApp(options.sessionId, {
+          home: antigravityHome,
+        });
+        if (options.antigravityAutoProvision) {
+          const { resolveAntigravityExecutable } = await import("../antigravity-acp/installation.js");
+          const resolved = await resolveAntigravityExecutable({
+            env: { ...baseEnv, ...(this.config.env ?? {}) },
+          });
+          spawnCommand = resolved.executablePath;
+        }
+      } catch (error) {
+        const failure = error instanceof Error ? error : new Error(String(error));
+        this.failSession(failure);
+        throw failure;
+      }
       this.removeAntigravityTmpDir();
       this.antigravityTmpDir = mkdtempSync(join(tmpdir(), "scout-agy-"));
       baseEnv = antigravitySpawnEnvironment(baseEnv, this.antigravityTmpDir);
     }
-    const child = spawn(options.command, options.args, {
+    const child = spawn(spawnCommand, options.args, {
       cwd: options.cwd,
       env: { ...baseEnv, ...(this.config.env ?? {}) },
       detached: isolateStdioProcessGroup,
@@ -893,6 +914,17 @@ export class AcpAdapter extends BaseAdapter {
     child.stdout.on("data", (chunk: string) => this.handleStdoutChunk(chunk));
     child.stderr.on("data", (chunk: string) => {
       if (chunk.trim()) {
+        if (
+          this.type === "antigravity-acp"
+          && chunk.includes("Open the following link to authenticate the ACP server:")
+        ) {
+          this.failSession(
+            new Error(
+              "Antigravity is not signed in on this machine. Open Antigravity App or run 'agy acp --login' on that host, then retry.",
+            ),
+          );
+          return;
+        }
         this.updateProviderMeta({ lastStderr: redactSecrets(chunk.trim().slice(-4_000)) });
       }
     });
@@ -1323,6 +1355,18 @@ export class AcpAdapter extends BaseAdapter {
         continue;
       }
 
+      if (
+        this.type === "antigravity-acp"
+        && line.startsWith("Open the following link to authenticate the ACP server:")
+      ) {
+        this.failSession(
+          new Error(
+            "Antigravity is not signed in on this machine. Open Antigravity App or run 'agy acp --login' on that host, then retry.",
+          ),
+        );
+        continue;
+      }
+
       const message = parseJsonLine(line);
       if (!message) {
         this.writeError(null, JSON_RPC_PARSE_ERROR, "Invalid JSON-RPC message.");
@@ -1358,10 +1402,24 @@ export class AcpAdapter extends BaseAdapter {
 
     if (message.error) {
       const detail = message.error.message || "request failed";
-      const loginHint = this.acpOptions.adapterType === "antigravity-acp" && message.error.code === -32000
-        ? " Sign in with agy acp --login and retry."
-        : "";
-      pending.reject(new Error(`${pending.method} failed (${message.error.code}): ${detail}${loginHint}`));
+      const isAntigravityAuthError =
+        this.acpOptions.adapterType === "antigravity-acp"
+        && (
+          message.error.code === -32000
+          || (
+            message.error.code === JSON_RPC_INTERNAL_ERROR
+            && /no browser is available|not signed in|unauthenticated|authentication required|login required/i.test(detail)
+          )
+        );
+      if (isAntigravityAuthError) {
+        pending.reject(
+          new Error(
+            "Antigravity is not signed in on this machine. Open Antigravity App or run 'agy acp --login' on that host, then retry.",
+          ),
+        );
+        return;
+      }
+      pending.reject(new Error(`${pending.method} failed (${message.error.code}): ${detail}`));
       return;
     }
 

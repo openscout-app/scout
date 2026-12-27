@@ -29,6 +29,7 @@ export const scoutBrokerPaths = {
     // through its own signed/pinned mesh client.
     meshPeerRead: "/v1/mesh/peer-read",
     tailDiscover: "/v1/tail/discover",
+    meshTailDiscover: "/v1/mesh/tail/discover",
     tailRecent: "/v1/tail/recent",
     tailUsage: "/v1/tail/usage",
     telemetryAgents: "/v1/telemetry/agents",

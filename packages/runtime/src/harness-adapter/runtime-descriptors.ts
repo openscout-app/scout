@@ -58,6 +58,8 @@ export const ANTIGRAVITY_ACP_DESCRIPTOR: AcpAdapterDescriptor = {
   label: "Google Antigravity",
 };
 
+export const CODEX_CLI_BINARY_NAME = "codex";
+
 export const ACP_ADAPTER_DESCRIPTORS: Readonly<Record<AcpAdapterType, AcpAdapterDescriptor>> = {
   "grok-acp": GROK_ACP_DESCRIPTOR,
   "kimi-acp": KIMI_ACP_DESCRIPTOR,
@@ -248,11 +250,13 @@ export function resolveCardlessHarnessTrustFallback(
 }
 
 export function harnessSupportsForegroundPlacement(harness: AgentHarness): boolean {
-  return harness === "codex";
+  return harness === "codex" || harness === "antigravity";
 }
 
 export function foregroundNativeSurfaceForHarness(harness: AgentHarness): string | null {
-  return harness === "codex" ? "codex_app" : null;
+  if (harness === "codex") return "codex_app";
+  if (harness === "antigravity") return "antigravity_app";
+  return null;
 }
 
 export function transportUsesThreadId(transport: string | undefined): boolean {
@@ -282,5 +286,29 @@ export function harnessUsesTmuxSessionObservation(harness: string | undefined): 
 }
 
 export function harnessFailsClosedOnUnboundHeldSession(harness: string | undefined): boolean {
-  return harness === "claude";
+  return harness === "claude" || harness === "antigravity";
+}
+
+export const ANTIGRAVITY_HARNESS = "antigravity" as const;
+export const ANTIGRAVITY_ACP_TRANSPORT = "antigravity_acp" as const;
+export const ANTIGRAVITY_ACP_ADAPTER_TYPE = "antigravity-acp" as const;
+
+export function isAntigravityHarness(value: string | null | undefined): value is "antigravity" {
+  return typeof value === "string" && value.trim().toLowerCase() === "antigravity";
+}
+
+export function isAntigravityAcpTransport(value: string | null | undefined): value is "antigravity_acp" {
+  return value === "antigravity_acp";
+}
+
+export function isInPlaceSessionHarness(value: string | null | undefined): value is ManagedLocalSessionHarness {
+  return value === "claude" || value === "codex" || value === "antigravity";
+}
+
+export function antigravityBrainDirectories(homeDir: string): string[] {
+  return [
+    `${homeDir}/.gemini/antigravity-cli/brain`,
+    `${homeDir}/.gemini/antigravity/brain`,
+    `${homeDir}/.gemini/antigravity-ide/brain`,
+  ];
 }

@@ -10,6 +10,7 @@ import { readClaudeWorkflowTopology } from "@openscout/agent-sessions/adapters/c
 import { readCodexSubagentTopology, readCodexSubagentTopologyAsync } from "@openscout/agent-sessions/adapters/codex/topology";
 import type { ObservedHarnessTopology } from "@openscout/agent-sessions/protocol/primitives";
 
+import { antigravityBrainDirectories } from "../harness-adapter/runtime-descriptors.js";
 import type {
   HarnessTopologyEvent,
   HarnessTopologyObservation,
@@ -167,7 +168,7 @@ function topologyWatchRoots(options: HarnessTopologyObserverOptions): string[] {
     candidates.push(join(homeDir, ".codex", "sessions"));
   }
   if (sources.includes("antigravity")) {
-    candidates.push(join(homeDir, ".gemini", "antigravity-cli", "brain"));
+    candidates.push(...antigravityBrainDirectories(homeDir));
   }
   return candidates.filter((dir) => existsSync(dir));
 }

@@ -189,6 +189,8 @@ const MESH_ROUTE_MATRIX: Record<string, MeshRouteTier> = {
   "POST /v1/mesh/harnesses/login/:id/cancel": "control",
   "GET /v1/mesh/provider-quotas": "control",
   "GET /v1/mesh/skills": "control",
+  // Cross-host bounded observed session/transcript discovery (redacted, parentChain stripped).
+  "GET /v1/mesh/tail/discover": "control",
   // Cross-host bounded live flight/session tail read (redacted, requires sessionId or query).
   "GET /v1/mesh/tail/recent": "control",
   // Cross-machine approvals: control tier AND a per-peer share opt-in on this

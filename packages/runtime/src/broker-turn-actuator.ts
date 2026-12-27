@@ -29,6 +29,7 @@ import { deliverInPlace, probeInPlace, readTmuxComposerDraft } from "./in-place/
 import { CODEX_APP_BUNDLE_ID, interruptComputerAgentComposer } from "./in-place/computer-agent-composer.js";
 import { CLAUDE_APP_BUNDLE_ID } from "./in-place/claude-desktop.js";
 import { canResumeOneOffTmuxWorker } from "./broker-cardless-session-reaper.js";
+import type { ManagedLocalSessionHarness } from "./harness-adapter/runtime-descriptors.js";
 import { inPlaceSessionForEndpoint } from "./in-place/invoke.js";
 import {
   buildClaudeAgentSessionOptions,
@@ -184,7 +185,7 @@ export class ActiveTurnTracker {
 
 export type InPlaceSurfaceTarget = {
   sessionId: string;
-  harness: "claude" | "codex";
+  harness: ManagedLocalSessionHarness;
 };
 
 export type InPlaceActuationOutcome = {

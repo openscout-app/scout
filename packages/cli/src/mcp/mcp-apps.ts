@@ -21,7 +21,8 @@ import SCOUT_MCP_APP_HTML_SHA256 from "./apps/html/manifest.json";
 import type { LedgerRequest } from "./apps/ledger-read.ts";
 import type { WorkLedger } from "./apps/ledger-row.ts";
 import { compactTarget, isUsageEvent, ledgerTitle, toLedgerRow } from "./apps/ledger.ts";
-import { downscaleImageToJpeg, type DownscaledImage } from "./image-downscale.ts";
+import { lazyCall } from "./lazy.ts";
+import type { DownscaledImage } from "./image-downscale.ts";
 import {
   checkpointReviewToolResult,
   checkpointReviewUnavailableToolResult,
@@ -34,6 +35,8 @@ export type ScoutMcpAppHtmlFile = keyof typeof SCOUT_MCP_APP_HTML_SHA256;
 export const SCOUT_MCP_APP_HTML_FILES = Object.keys(
   SCOUT_MCP_APP_HTML_SHA256,
 ) as readonly ScoutMcpAppHtmlFile[];
+
+const downscaleImageToJpeg = lazyCall(() => import("./image-downscale.ts"), "downscaleImageToJpeg");
 
 const SCOUT_MCP_APP_HTML_ALLOWLIST = new Set<string>(SCOUT_MCP_APP_HTML_FILES);
 const SCOUT_MCP_APP_HTML_CACHE = new Map<string, Promise<string>>();

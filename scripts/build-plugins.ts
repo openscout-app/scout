@@ -206,9 +206,14 @@ export function generateAllPlugins(repoRoot: string): {
     description: "Coordinate with local and mesh coding agents over Scout, run Antigravity over ACP, bring external agents into /swarm with swarm-liaison, and publish work with /show.",
     logo: "assets/logo.svg",
     author: manifest.author,
-    homepage: manifest.homepage,
+    homepage: "https://openscout.app/agy",
     repository: manifest.repository,
-    suggestedPrompts: [...manifest.suggestedPrompts, "Add Kimi to this /swarm as @sc-kimi via Scout"],
+    license: manifest.license,
+    suggestedPrompts: [
+      manifest.suggestedPrompts[0]!,
+      manifest.suggestedPrompts[2]!,
+      "Add Kimi to this /swarm as @sc-kimi via Scout",
+    ],
   });
   writeJson(join(agyDir, "mcp_config.json"), buildAntigravityMcpServers(manifest));
   writeJson(join(agyDir, "hooks.json"), {

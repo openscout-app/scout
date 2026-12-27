@@ -34,6 +34,7 @@ import { inPlaceSessionForEndpoint } from "./in-place/invoke.js";
 import {
   harnessFailsClosedOnUnboundHeldSession,
   harnessUsesTmuxSessionObservation,
+  isAntigravityHarness,
   transportAllowsOfflineCandidateReuse,
   transportDefaultSessionPlacement,
   transportSupportsDirectSessionPreparation,
@@ -585,6 +586,11 @@ ForInvocation` settles that debt for the transports that can be asked directly
         throw new Error(`${probe.code}: could not verify which pane holds ${session.harness} session ${session.sessionId}; nothing was started`);
       }
       // Codex guards its own thread: the revive below parks on the lock.
+      if (probe.held && probe.antigravityDesktop) {
+        throw new Error(
+          "session_live_unbound: This conversation is open in Antigravity App. Enable the Scout plugin in Antigravity App to message it in place, or close it there to resume headlessly.",
+        );
+      }
       if (probe.held && probe.claudeDesktop) {
         throw new Error(
           `session_live_unbound: Claude session ${session.sessionId} is open in the Claude desktop app, but Scout Computer `
@@ -592,6 +598,11 @@ ForInvocation` settles that debt for the transports that can be asked directly
         );
       }
       if (probe.held && harnessFailsClosedOnUnboundHeldSession(session.harness)) {
+        if (isAntigravityHarness(session.harness)) {
+          throw new Error(
+            "session_live_unbound: This conversation is open in another Antigravity process without a reachable Scout bridge; close it there to resume headlessly.",
+          );
+        }
         throw new Error(
           `session_live_unbound: Claude session ${session.sessionId} is running, but not in Herdr, Orca, tmux, a terminal `
             + "Scout can type into, or with the Scout channel; nothing was started",

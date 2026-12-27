@@ -22,12 +22,10 @@ import {
 } from "@openscout/protocol";
 import { isLoopbackProofOrigin, requestScoutBrokerJson } from "@openscout/runtime/client";
 import { resolveBrokerSocketPathForBaseUrl } from "@openscout/runtime/client";
-import { readBrokerDecisions } from "../../lib/core/decisions.ts";
 import { readBoardForTool } from "../tools/board-tools.ts";
 import { deferred, lazyCall } from "../lazy.ts";
 import { extractFlightRuntimeMetadata, isPlainObject } from "./flight-metadata.ts";
 import { LedgerCards } from "./ledger-cards.ts";
-import { readWorkLedger } from "./ledger-read.ts";
 import { cleanTitle } from "./ledger.ts";
 import type { ScoutFlightRecord } from "../../lib/core/broker/transport.ts";
 import {
@@ -49,6 +47,8 @@ import type { ScoutComputerClient } from "@openscout/runtime";
 import type { WindowToolManager } from "../tools/window-tools.ts";
 
 const runtimeRead = deferred(() => import("../../lib/core/runtime-read.ts"));
+const readBrokerDecisions = lazyCall(() => import("../../lib/core/decisions.ts"), "readBrokerDecisions");
+const readWorkLedger = lazyCall(() => import("./ledger-read.ts"), "readWorkLedger");
 const cancelScoutFlight = lazyCall(() => import("../../lib/core/broker/flights.ts"), "cancelScoutFlight");
 const describeScoutChannelRead = lazyCall(() => import("../../lib/core/broker/messages.ts"), "describeScoutChannelRead");
 const readScoutWorkSwarm = lazyCall(() => import("../../lib/core/broker/board.ts"), "readScoutWorkSwarm");

@@ -10,6 +10,7 @@ import { stat } from "node:fs/promises";
 import { claudeTranscriptPathForSession, findLiveClaudeSession } from "../claude-session-records.js";
 
 import { codexThreadHeldByChatGPTApp, codexThreadHolderPids, findClaudeSessionOutsideScout, findCodexTranscript } from "./deliver.js";
+import { isAntigravityHarness, type ManagedLocalSessionHarness } from "../harness-adapter/runtime-descriptors.js";
 import { openLineTail } from "./line-tail.js";
 
 export type SessionReply =
@@ -173,6 +174,78 @@ export function claudeReplyFromTranscript(text: string, marker: string, options:
   return scanAll(claudeReplyScan(marker), text, options);
 }
 
+/**
+ * Antigravity records `USER_INPUT`, `PLANNER_RESPONSE` (with optional
+ * `tool_calls`), `GENERIC` (tool results), and `ERROR_MESSAGE` rows in
+ * `brain/<id>/.system_generated/logs/transcript.jsonl`.
+ *
+ * A `PLANNER_RESPONSE` after our `USER_INPUT` marker with zero `tool_calls`
+ * ends the turn cleanly; when the final step also emitted a status tool call
+ * (`update_steps`), `options.idle` settles the answer once pending tool calls
+ * clear.
+ */
+function antigravityReplyScan(marker: string): ReplyScan {
+  let accepted = false;
+  let lastPlannerText = "";
+  let pendingTools = 0;
+  let ended: SessionReply | null = null;
+  const answered = (): SessionReply => ({ state: "answered", text: lastPlannerText.trim() });
+  return {
+    push(line) {
+      if (ended) return;
+      const step = parseRow(line);
+      if (!step) return;
+      const content = typeof step.content === "string" ? step.content : "";
+      if (step.type === "USER_INPUT") {
+        if (!accepted) {
+          if (content.includes(marker)) accepted = true;
+          return;
+        }
+        if (step.source === "USER_EXPLICIT" && lastPlannerText.trim() && pendingTools === 0) {
+          ended = answered();
+        }
+        return;
+      }
+      if (!accepted) return;
+      if (step.type === "PLANNER_RESPONSE") {
+        const trimmed = content.trim();
+        const toolCalls = Array.isArray(step.tool_calls) ? step.tool_calls.length : 0;
+        if (trimmed) lastPlannerText = trimmed;
+        pendingTools = toolCalls;
+        if (toolCalls === 0 && trimmed) {
+          ended = answered();
+        }
+        return;
+      }
+      if (step.type === "GENERIC" && step.source === "MODEL") {
+        pendingTools = Math.max(0, pendingTools - 1);
+        return;
+      }
+      if (step.type === "ERROR_MESSAGE") {
+        const status = typeof step.status === "string" ? step.status.toUpperCase() : "";
+        if (status.includes("CANCEL")) {
+          ended = { state: "aborted" };
+        }
+      }
+    },
+    reply(options = {}) {
+      if (ended) return ended;
+      if (options.idle && accepted && lastPlannerText.trim() && pendingTools === 0) {
+        return answered();
+      }
+      return { state: "pending", accepted };
+    },
+  };
+}
+
+export function antigravityReplyFromTranscript(
+  text: string,
+  marker: string,
+  options: { idle?: boolean } = {},
+): SessionReply {
+  return scanAll(antigravityReplyScan(marker), text, options);
+}
+
 export type SessionReplyReader = {
   path: string;
   /** Where reading starts: the transcript's end when the reader was first opened. */
@@ -192,7 +265,7 @@ export type SessionReplyReader = {
  */
 export async function openSessionReplyReader(input: {
   sessionId: string;
-  harness: "claude" | "codex";
+  harness: ManagedLocalSessionHarness;
   marker: string;
   /** Folders the session may be running in; Claude files its transcript by folder. */
   cwds?: Array<string | null | undefined>;
@@ -201,6 +274,9 @@ export async function openSessionReplyReader(input: {
   let path: string | null = null;
   if (input.harness === "codex") {
     path = await findCodexTranscript(input.sessionId);
+  } else if (isAntigravityHarness(input.harness)) {
+    const { findAntigravityTranscript } = await import("../harness-adapter/antigravity-app-socket.js");
+    path = findAntigravityTranscript(input.sessionId);
   } else {
     const live = await findLiveClaudeSession(input.sessionId).catch(() => null);
     if (live?.kind === "bg") path = await backgroundTranscript(live).catch(() => null);
@@ -216,7 +292,12 @@ export async function openSessionReplyReader(input: {
   // Each line is read once, however long the turn runs: a poll costs what
   // was appended since the last one.
   const tail = openLineTail(path, offset);
-  const scan = input.harness === "codex" ? codexReplyScan(input.marker) : claudeReplyScan(input.marker);
+  const scan =
+    input.harness === "codex"
+      ? codexReplyScan(input.marker)
+      : isAntigravityHarness(input.harness)
+        ? antigravityReplyScan(input.marker)
+        : claudeReplyScan(input.marker);
   return {
     path,
     offset,
@@ -230,15 +311,15 @@ export async function openSessionReplyReader(input: {
 
 /**
  * Whether a harness process still has the session open, and whether that
- * harness says it is idle. Only Claude Code reports idleness here; Codex turn
- * ends are read from its transcript.
+ * harness says it is idle. Claude Code and Antigravity report idleness from
+ * their on-disk status records; Codex turn ends are read from its transcript.
  *
  * `outsideScout` reads the process a person runs, not a copy Scout runs on
  * the same session: an idle copy says nothing about a turn in their pane.
  */
 export async function readSessionHolderState(
   sessionId: string,
-  harness: "claude" | "codex",
+  harness: ManagedLocalSessionHarness,
   options: { outsideScout?: boolean } = {},
 ): Promise<{ live: boolean; idle: boolean }> {
   if (harness === "claude") {
@@ -247,6 +328,15 @@ export async function readSessionHolderState(
       : await findLiveClaudeSession(sessionId);
     // "shell" is a finished turn with a background shell still running.
     return { live: live !== null, idle: live?.status === "idle" || live?.status === "shell" };
+  }
+  if (isAntigravityHarness(harness)) {
+    const { antigravitySessionLockOwner, readAntigravityDiskActivity } = await import("../harness-adapter/antigravity-app-socket.js");
+    const [lock, activity] = await Promise.all([
+      antigravitySessionLockOwner(sessionId),
+      readAntigravityDiskActivity(sessionId),
+    ]);
+    const live = options.outsideScout ? lock.heldByDesktopApp : lock.held;
+    return { live, idle: activity === "idle" };
   }
   const held = (await codexThreadHolderPids(sessionId)).length > 0 || await codexThreadHeldByChatGPTApp(sessionId);
   return { live: held, idle: false };

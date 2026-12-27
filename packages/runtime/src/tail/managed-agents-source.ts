@@ -11,6 +11,11 @@ import { basename, dirname, join } from "node:path";
 
 import { discoveryDirectoryEntries } from "./discovery-directory.js";
 import { resolveManagedAgentsMirrorRoot, type ManagedAgentsSessionMeta } from "../hub/state.js";
+import {
+  resolveTailDiscoveryCutoffMs,
+  resolveTailDiscoveryLimit,
+  TAIL_SHALLOW_DISCOVERY_WINDOW_MS,
+} from "./lifecycle-policy.js";
 import { formatToolCall, formatToolResult } from "./tool-format.js";
 import type {
   DiscoveredProcess,
@@ -24,8 +29,7 @@ import type {
 
 const SOURCE_NAME = "managed-agents";
 const MAX_SUMMARY_LEN = 200;
-const WINDOW_MS: Record<TailDiscoveryScope, number> = { hot: 10 * 60_000, shallow: 24 * 3_600_000, deep: 7 * 24 * 3_600_000 };
-const LIMIT: Record<TailDiscoveryScope, number> = { hot: 64, shallow: 160, deep: 160 };
+const MANAGED_AGENTS_DEEP_WINDOW_MS = 7 * TAIL_SHALLOW_DISCOVERY_WINDOW_MS;
 
 type JsonRecord = Record<string, unknown>;
 
@@ -106,11 +110,13 @@ function listMirrorFiles(root: string): Array<{ path: string; mtimeMs: number; s
 function discoverManagedAgentsTranscripts(scope: TailDiscoveryScope): DiscoveredTranscript[] {
   const root = mirrorRoot();
   if (!root) return [];
-  const cutoff = Date.now() - WINDOW_MS[scope];
+  const cutoff = resolveTailDiscoveryCutoffMs(scope, {
+    defaults: { deep: MANAGED_AGENTS_DEEP_WINDOW_MS },
+  });
   return listMirrorFiles(root)
     .filter((file) => file.mtimeMs >= cutoff)
     .sort((a, b) => b.mtimeMs - a.mtimeMs)
-    .slice(0, LIMIT[scope])
+    .slice(0, resolveTailDiscoveryLimit(scope))
     .map((file) => transcriptFor(file.path, file.mtimeMs, file.size));
 }
 

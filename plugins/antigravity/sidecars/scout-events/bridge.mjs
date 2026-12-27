@@ -8,12 +8,19 @@
  */
 
 import { execFile } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { chmod, mkdir, rename, stat, unlink } from "node:fs/promises";
+import { createServer } from "node:net";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);
+
+export const ANTIGRAVITY_APP_SOCKET_SCHEMA = "scout.antigravity-app.request.v1";
+const MAX_SOCKET_REQUEST_BYTES = 256 * 1024;
+const MAX_SOCKET_PATH_BYTES = 103;
 
 export const ACTIONABLE_FLIGHT_STATES = new Set([
   "completed",
@@ -1074,6 +1081,345 @@ export class AgentApiDeliverer {
         : "conversation_not_found",
     };
   }
+
+  /**
+   * Direct steer-by-default delivery into an open Antigravity App conversation.
+   * Uses `--as-user` by default (available inside Antigravity sidecars) so an
+   * active or idle Desktop conversation takes the message immediately in place.
+   */
+  async sendDirect({
+    conversationId,
+    body,
+    title = "Scout",
+    asUser = true,
+    model = "",
+  } = {}) {
+    const targetId = validAntigravityConversationId(conversationId);
+    if (!targetId) {
+      return { ok: false, code: "invalid_session_id", message: "Invalid Antigravity conversation ID." };
+    }
+    const text = typeof body === "string" ? body : "";
+    if (!text.trim()) {
+      return { ok: false, code: "empty_body", message: "Nothing to deliver." };
+    }
+    if (this.#dryRun) {
+      this.#log(`[dry-run] would sendDirect (asUser=${Boolean(asUser)}) to ${targetId}`);
+      return { ok: true, sessionId: targetId, dryRun: true };
+    }
+
+    const cleanTitle = trimmedString(title) || "Scout";
+    const cleanModel = trimmedString(model);
+    const args = ["send-message", `--title=${cleanTitle}`];
+    if (asUser !== false) {
+      args.push("--as-user");
+      if (cleanModel) {
+        args.push(`--model=${cleanModel}`);
+      }
+    }
+    args.push(targetId, text);
+
+    let lastError;
+    for (let attempt = 0; attempt <= this.#retryDelaysMs.length; attempt++) {
+      try {
+        await this.#exec(this.#bin, args, { timeout: 15_000 });
+        return { ok: true, sessionId: targetId };
+      } catch (error) {
+        lastError = error;
+        if (isPermanentNotFoundError(error) || attempt >= this.#retryDelaysMs.length) {
+          break;
+        }
+        await this.#sleep(this.#retryDelaysMs[attempt]);
+      }
+    }
+
+    if (isPermanentNotFoundError(lastError)) {
+      return {
+        ok: false,
+        code: "conversation_not_found",
+        message: "This conversation was not found in Antigravity App.",
+      };
+    }
+    this.#log(`sendDirect to ${targetId} failed (${sanitizeExecError(lastError)})`);
+    return {
+      ok: false,
+      code: "delivery_failed",
+      message: "Antigravity App did not accept the message.",
+    };
+  }
+
+  /**
+   * Context-aware pairing / in-app review conversation creation inside the live
+   * Antigravity App (`ConversationService/CreateConversation` when Connect env
+   * is present, falling back to `agentapi new-conversation`).
+   */
+  async createConversation(
+    {
+      prompt = "",
+      title = "",
+      model = "",
+      projectId = "",
+      tags = [],
+    } = {},
+    env = process.env,
+    fetchImpl = globalThis.fetch,
+  ) {
+    const cleanPrompt = typeof prompt === "string" ? prompt.trim() : "";
+    const cleanTitle = trimmedString(title);
+    const cleanModel = trimmedString(model);
+    const cleanProjectId = trimmedString(projectId) || trimmedString(env.ANTIGRAVITY_PROJECT_ID);
+    const cleanTags = Array.isArray(tags)
+      ? tags.map((tag) => trimmedString(tag)).filter(Boolean)
+      : [];
+
+    if (this.#dryRun) {
+      const syntheticId = "00000000-0000-4000-8000-000000000001";
+      this.#log(`[dry-run] would createConversation (${cleanTitle || "untitled"})`);
+      return { ok: true, sessionId: syntheticId, dryRun: true };
+    }
+
+    const lsAddress = trimmedString(env.ANTIGRAVITY_LS_ADDRESS).replace(/^https?:\/\//i, "").replace(/\/+$/, "");
+    const csrfToken = trimmedString(env.ANTIGRAVITY_CSRF_TOKEN);
+    if (lsAddress && typeof fetchImpl === "function") {
+      try {
+        const payload = {
+          ...(cleanProjectId ? { projectId: cleanProjectId } : {}),
+          ...(cleanTitle ? { title: cleanTitle } : {}),
+          ...(cleanModel ? { model: cleanModel } : {}),
+          ...(cleanTags.length > 0 ? { tags: cleanTags } : {}),
+          ...(cleanPrompt ? { prompt: [{ text: cleanPrompt }] } : {}),
+        };
+        const headers = {
+          "Content-Type": "application/json",
+          "Connect-Protocol-Version": "1",
+          ...(csrfToken ? { "x-antigravity-csrf-token": csrfToken } : {}),
+        };
+        const res = await fetchImpl(
+          `http://${lsAddress}/product.v1.ConversationService/CreateConversation`,
+          {
+            method: "POST",
+            headers,
+            body: JSON.stringify(payload),
+            signal: AbortSignal.timeout(15_000),
+          },
+        );
+        if (res.ok) {
+          const parsed = await res.json().catch(() => ({}));
+          const createdId = validAntigravityConversationId(parsed?.conversation?.id || parsed?.id);
+          if (createdId) {
+            return { ok: true, sessionId: createdId };
+          }
+        }
+      } catch (error) {
+        this.#log(`CreateConversation HTTP fallback to agentapi (${error?.name || "error"})`);
+      }
+    }
+
+    const args = ["new-conversation"];
+    if (cleanModel) args.push(`--model=${cleanModel}`);
+    if (cleanTitle) args.push(`--title=${cleanTitle}`);
+    args.push(cleanPrompt || "Ready for pairing.");
+
+    try {
+      const res = await this.#exec(this.#bin, args, { timeout: 15_000 });
+      const stdout = String(res?.stdout ?? "");
+      let createdId = "";
+      try {
+        const parsed = JSON.parse(stdout);
+        createdId = validAntigravityConversationId(
+          parsed?.response?.conversationId
+            || parsed?.response?.conversation?.id
+            || parsed?.conversation?.id
+            || parsed?.conversationId
+            || parsed?.id,
+        );
+      } catch {
+        // Plain-text stdout fallback: extract first UUID.
+      }
+      if (!createdId) {
+        const match = stdout.match(
+          /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i,
+        );
+        createdId = match ? validAntigravityConversationId(match[0]) : "";
+      }
+      if (createdId) {
+        return { ok: true, sessionId: createdId };
+      }
+      return {
+        ok: false,
+        code: "create_failed",
+        message: "Antigravity App started a conversation without returning its ID.",
+      };
+    } catch (error) {
+      this.#log(`createConversation failed (${sanitizeExecError(error)})`);
+      return {
+        ok: false,
+        code: "create_failed",
+        message: "Antigravity App could not start a new conversation.",
+      };
+    }
+  }
+}
+
+/**
+ * Resolves the Unix domain socket directory used strictly for getting in touch
+ * (`ping`, `deliver`, `create`) with a running Antigravity App instance.
+ */
+export function resolveAntigravityAppSocketDirectory(env = process.env) {
+  const explicit = trimmedString(env.OPENSCOUT_ANTIGRAVITY_APP_SOCKET_DIR);
+  if (explicit) return explicit;
+  const home = trimmedString(env.HOME) || homedir();
+  const openscoutHome = trimmedString(env.OPENSCOUT_HOME) || join(home, ".openscout");
+  return join(openscoutHome, "run", "agy-app");
+}
+
+async function handleAntigravityAppRequest(line, { deliverer, env, pid, ppid, fetchImpl }) {
+  let request;
+  try {
+    request = JSON.parse(line);
+  } catch {
+    return { ok: false, code: "bad_request", message: "Request must be valid JSON." };
+  }
+  if (!request || typeof request !== "object" || request.schema !== ANTIGRAVITY_APP_SOCKET_SCHEMA) {
+    return { ok: false, code: "bad_request", message: "Unknown Antigravity App socket schema." };
+  }
+  if (request.op === "ping") {
+    return {
+      ok: true,
+      pid,
+      ppid,
+      hasLsAddress: Boolean(trimmedString(env.ANTIGRAVITY_LS_ADDRESS)),
+      hasAgentApi: Boolean(deliverer),
+    };
+  }
+  if (request.op === "deliver") {
+    if (!deliverer?.sendDirect) {
+      return { ok: false, code: "delivery_unavailable", message: "Sidecar deliverer is unavailable." };
+    }
+    return await deliverer.sendDirect({
+      conversationId: request.sessionId,
+      body: request.body,
+      title: request.title,
+      asUser: request.asUser !== false,
+      model: request.model,
+    });
+  }
+  if (request.op === "create") {
+    if (!deliverer?.createConversation) {
+      return { ok: false, code: "create_unavailable", message: "Sidecar conversation creator is unavailable." };
+    }
+    return await deliverer.createConversation(
+      {
+        prompt: request.prompt,
+        title: request.title,
+        model: request.model,
+        projectId: request.projectId,
+        tags: request.tags,
+      },
+      env,
+      fetchImpl,
+    );
+  }
+  // State/visibility discovery (`list`, `lookup`) is intentionally excluded:
+  // Scout projects session visibility 100% from on-disk SQLite, JSONL, and locks.
+  return {
+    ok: false,
+    code: "unsupported_op",
+    message: "Unsupported Antigravity App bridge operation.",
+  };
+}
+
+/**
+ * Binds `~/.openscout/run/agy-app/<pid>.sock` (`0700` dir, `0600` socket) using
+ * atomic temp-socket bind + rename so Scout can steer or pair with live Desktop
+ * conversations without touching headless ACP or polling internal APIs.
+ */
+export async function serveAntigravityAppSocket({
+  deliverer,
+  env = process.env,
+  pid = process.pid,
+  ppid = process.ppid,
+  socketDir,
+  fetchImpl = globalThis.fetch,
+  log = () => {},
+} = {}) {
+  const directory = socketDir || resolveAntigravityAppSocketDirectory(env);
+  const finalPath = join(directory, `${pid}.sock`);
+  if (Buffer.byteLength(finalPath) > MAX_SOCKET_PATH_BYTES) {
+    throw new Error(`Antigravity App socket path exceeds sun_path limit (${finalPath})`);
+  }
+  await mkdir(directory, { recursive: true, mode: 0o700 });
+  await chmod(directory, 0o700).catch(() => undefined);
+
+  const tempPath = join(directory, `.${randomBytes(6).toString("hex")}.sock`);
+  const server = createServer((socket) => {
+    let buffer = "";
+    let handled = false;
+    const answer = (reply) => {
+      try {
+        socket.end(`${JSON.stringify(reply)}\n`);
+      } catch {
+        socket.destroy();
+      }
+    };
+    socket.setEncoding("utf8");
+    socket.on("error", () => undefined);
+    socket.on("data", (chunk) => {
+      if (handled) return;
+      buffer += chunk;
+      if (Buffer.byteLength(buffer) > MAX_SOCKET_REQUEST_BYTES) {
+        handled = true;
+        answer({ ok: false, code: "bad_request", message: "Request exceeds maximum size." });
+        return;
+      }
+      const nl = buffer.indexOf("\n");
+      if (nl < 0) return;
+      handled = true;
+      void handleAntigravityAppRequest(buffer.slice(0, nl), {
+        deliverer,
+        env,
+        pid,
+        ppid,
+        fetchImpl,
+      })
+        .then(answer)
+        .catch(() => answer({ ok: false, code: "internal_error", message: "Sidecar bridge failed." }));
+    });
+  });
+
+  await new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(tempPath, () => {
+      server.off("error", reject);
+      resolve();
+    });
+  });
+
+  let ownStat = null;
+  try {
+    await chmod(tempPath, 0o600);
+    await rename(tempPath, finalPath);
+    ownStat = await stat(finalPath);
+  } catch (error) {
+    await new Promise((resolve) => server.close(() => resolve()));
+    await unlink(tempPath).catch(() => undefined);
+    throw error;
+  }
+
+  log(`listening for in-place Antigravity App deliveries at ${finalPath}`);
+  let closed = false;
+  return {
+    path: finalPath,
+    pid,
+    close: async () => {
+      if (closed) return;
+      closed = true;
+      await new Promise((resolve) => server.close(() => resolve()));
+      const current = await stat(finalPath).catch(() => null);
+      if (current && ownStat && current.ino === ownStat.ino && current.dev === ownStat.dev) {
+        await unlink(finalPath).catch(() => undefined);
+      }
+    },
+  };
 }
 
 async function attemptDelivery(notification, eventTs, { stateStore, deliverer, log = () => {}, now = Date.now() }) {

@@ -19,7 +19,7 @@ import { TAIL_SESSION_USAGE_MAX_REFS } from "./tail/session-usage.js";
 import type { BrokerRouteContext } from "./broker-http-route-context.js";
 import { badRequest } from "./broker-http-route-helpers.js";
 
-const tailDiscoveryScopes = new Set<TailDiscoveryScope>(["hot", "shallow", "deep"]);
+const tailDiscoveryScopes = new Set<TailDiscoveryScope>(["hot", "shallow", "deep", "all"]);
 
 function parseTailDiscoveryScope(value: string | null): TailDiscoveryScope | undefined {
   const normalized = value?.trim();
@@ -154,10 +154,12 @@ export async function handleTailRoute(ctx: BrokerRouteContext): Promise<boolean>
     return true;
   }
 
-  if (method === "GET" && url.pathname === "/v1/tail/discover") {
-    const force = url.searchParams.get("force") === "1" || url.searchParams.get("force") === "true";
+  if (method === "GET" && (url.pathname === "/v1/tail/discover" || url.pathname === "/v1/mesh/tail/discover")) {
+    const isMeshRead = url.pathname === "/v1/mesh/tail/discover";
+    const force = !isMeshRead && (url.searchParams.get("force") === "1" || url.searchParams.get("force") === "true");
     const scope = parseTailDiscoveryScope(url.searchParams.get("scope"));
-    const limit = parseTailDiscoveryLimit(url.searchParams.get("limit"));
+    const parsedLimit = parseTailDiscoveryLimit(url.searchParams.get("limit"));
+    const limit = isMeshRead ? Math.min(parsedLimit ?? 500, 500) : parsedLimit;
     const start = performance.now();
     const discoveryOptions: TailDiscoveryOptions = {
       force,
@@ -168,14 +170,15 @@ export async function handleTailRoute(ctx: BrokerRouteContext): Promise<boolean>
     const parentChainParam = url.searchParams.get("parentChain")?.trim().toLowerCase();
     const shaped = trimTailDiscoverySnapshot(
       shapeTailDiscoverySnapshot(await getTailDiscovery(discoveryOptions), {
-        includeParentChain: !(parentChainParam === "0" || parentChainParam === "false"),
-        pid: parseTailDiscoveryPid(url.searchParams.get("pid")),
+        includeParentChain: !isMeshRead && !(parentChainParam === "0" || parentChainParam === "false"),
+        pid: isMeshRead ? undefined : parseTailDiscoveryPid(url.searchParams.get("pid")),
       }),
       limit,
     );
-    const payload = sessionNameService
+    const named = sessionNameService
       ? { ...shaped, transcripts: sessionNameService.applyToTranscripts(shaped.transcripts) }
       : shaped;
+    const payload = isMeshRead ? redactSecretsDeep(named) : named;
     jsonWithHeaders(response, 200, payload, {
       "Server-Timing": serverTimingHeader([{
         name: force ? "tail-discover-force" : "tail-discover",

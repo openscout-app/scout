@@ -1,0 +1,7 @@
+{
+  "path": "packages/runtime/src/hub/codex-cloud.ts",
+  "symbol": "node:child_process",
+  "category": "imperative",
+  "reason": "spawns async Codex Cloud CLI subprocesses for Hub cloud tasks and auth status",
+  "owner": "runtime"
+}
