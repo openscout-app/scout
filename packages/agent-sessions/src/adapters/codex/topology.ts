@@ -15,7 +15,9 @@ import {
   hasAnyBuffer,
   hasUnescapedToken,
   scanJsonHeaderFields,
-  streamJsonlLines,
+  runScan,
+  runScanAsync,
+  streamJsonlLineSteps,
 } from "../jsonl-stream.js";
 
 export type CodexObservedTopologyOptions = {
@@ -585,10 +587,10 @@ function cloneRolloutInfo(info: RolloutInfo): RolloutInfo {
   };
 }
 
-function collectRecentCodexRollouts(root: string, maxFiles: number): CodexRolloutFile[] {
+function* collectRecentCodexRollouts(root: string, maxFiles: number): Generator<void, CodexRolloutFile[]> {
   if (!existsSync(root) || !statIsDirectory(root)) return [];
   const results: CodexRolloutFile[] = [];
-  const walk = (dir: string, depth: number): void => {
+  function* walk(dir: string, depth: number): Generator<void> {
     if (depth > 4) return;
     let entries: string[];
     try {
@@ -614,11 +616,12 @@ function collectRecentCodexRollouts(root: string, maxFiles: number): CodexRollou
           /* ignore transient file disappearance */
         }
       } else if (statIsDirectory(fullPath)) {
-        walk(fullPath, depth + 1);
+        yield* walk(fullPath, depth + 1);
       }
+      yield;
     }
-  };
-  walk(root, 0);
+  }
+  yield* walk(root, 0);
   results.sort((left, right) => right.mtimeMs - left.mtimeMs);
   return results.slice(0, maxFiles);
 }
@@ -644,7 +647,7 @@ function matchesRelevantCodexLine(buf: Buffer, pendingCallIdBuffers: readonly Bu
     && hasAnyBuffer(buf, pendingCallIdBuffers);
 }
 
-function readCodexRolloutSummary(file: CodexRolloutFile): RolloutInfo | null {
+function* readCodexRolloutSummary(file: CodexRolloutFile): Generator<void, RolloutInfo | null> {
   const cached = codexRolloutCache.get(file.path, file);
   if (cached !== undefined) {
     return cached ? cloneRolloutInfo(cached) : null;
@@ -675,7 +678,7 @@ function readCodexRolloutSummary(file: CodexRolloutFile): RolloutInfo | null {
     }
   };
 
-  const streamed = streamJsonlLines(
+  const streamed = yield* streamJsonlLineSteps(
     file.path,
     {
       onLine(lineBuf) {
@@ -939,6 +942,18 @@ function summarizeTitle(text: string | undefined, fallback: string): string {
 export function readCodexSubagentTopology(
   options: CodexObservedTopologyOptions = {},
 ): ObservedHarnessTopology | null {
+  return runScan(topologySteps(options));
+}
+
+export async function readCodexSubagentTopologyAsync(
+  options: CodexObservedTopologyOptions = {},
+): Promise<ObservedHarnessTopology | null> {
+  return runScanAsync(topologySteps(options));
+}
+
+function* topologySteps(
+  options: CodexObservedTopologyOptions,
+): Generator<void, ObservedHarnessTopology | null> {
   const homeDir = options.homeDir ?? homedir();
   const now = options.now ?? (() => new Date());
   const sessionsRoot = options.sessionsRoot?.trim() || join(homeDir, ".codex", "sessions");
@@ -948,7 +963,7 @@ export function readCodexSubagentTopology(
   const baseTracker = new CodexObservedTopologyTracker(options);
   const baseTopology = baseTracker.toTopology();
 
-  const rollouts = collectRecentCodexRollouts(sessionsRoot, maxRolloutFiles);
+  const rollouts = yield* collectRecentCodexRollouts(sessionsRoot, maxRolloutFiles);
   const groups: ObservedHarnessGroup[] = [...(baseTopology?.groups ?? [])];
   const agents = new Map<string, ObservedHarnessAgent>(
     (baseTopology?.agents ?? []).map((agent) => [agent.id, agent]),
@@ -966,7 +981,8 @@ export function readCodexSubagentTopology(
   const parsedRollouts = new Map<string, RolloutInfo>();
 
   for (const file of rollouts) {
-    const info = readCodexRolloutSummary(file);
+    const info = yield* readCodexRolloutSummary(file);
+    yield; // Also checkpoint cache hits and empty files.
     if (!info) continue;
     parsedRollouts.set(info.threadId, info);
   }
