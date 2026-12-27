@@ -29,7 +29,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
-import { basename, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { promisify } from "node:util";
 
 import {
@@ -196,9 +196,14 @@ function defaultExecCommand(
   args: string[],
   options: { cwd?: string; env?: NodeJS.ProcessEnv; timeoutMs?: number } = {},
 ): Promise<CodexCloudExecResult> {
+  const baseEnv = options.env ?? process.env;
+  const binDir = bin.includes("/") ? dirname(bin) : null;
+  const execEnv = binDir
+    ? { ...baseEnv, PATH: `${binDir}:${baseEnv.PATH ?? "/usr/local/bin:/usr/bin:/bin"}` }
+    : baseEnv;
   return execFileAsync(bin, args, {
     cwd: options.cwd,
-    env: options.env ?? process.env,
+    env: execEnv,
     timeout: options.timeoutMs ?? CLI_TIMEOUT_MS,
     maxBuffer: 16 * 1024 * 1024,
   })
