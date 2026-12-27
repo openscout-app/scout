@@ -153,6 +153,11 @@ export async function findClaudeBackground(record: ClaudeSessionRecord, env = pr
         if (draft !== null || !await unchanged()) {
           return fail("Cannot verify an idle background job with an empty prompt.");
         }
+        // Newer tmux escapes ESC as literal ^[ by default. Only Scout adds
+        // escape sequences here, after rejecting controls in the message.
+        // Older servers preserve ESC already and do not accept paste-buffer -S.
+        const commands = await run(["list-commands"]);
+        const rawPaste = /^paste-buffer .*?\[-[a-zA-Z]*S[a-zA-Z]*\]/m.test(commands);
         await before?.(place);
         if (!await unchanged() || await composer() !== null) return fail("The Claude job or prompt changed before paste.");
         // Short pastes avoid Claude collapsing a long message into a chip that
@@ -160,7 +165,7 @@ export async function findClaudeBackground(record: ClaudeSessionRecord, env = pr
         const paste = body.replace(/[^\n]{1,320}|\n/gu, part => "\x1b[200~" + part + "\x1b[201~");
         await run(["load-buffer", "-"], paste);
         started = true;
-        await run(["paste-buffer", "-rd"]);
+        await run(["paste-buffer", rawPaste ? "-rdS" : "-rd"]);
         const matches = async () => sameDraft(await composer(), body);
         if (!await until(matches, 2000) || !await unchanged() || !await matches()) {
           return fail("Return was not pressed. An unverified draft may remain. Inspect it in Claude before retrying.");
