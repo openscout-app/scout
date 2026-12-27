@@ -30,7 +30,15 @@ describe("inspectHostIntegrations", () => {
   test("detects split Antigravity plugins (scout + scout-antigravity) as duplicate and healthy once unified", () => {
     using f = makeFixture();
     f.put(".gemini/config/plugins/scout/plugin.json", JSON.stringify({ name: "scout", version: EXPECTED_PLUGIN_VERSION }));
-    f.put(".gemini/config/plugins/scout/mcp_config.json", JSON.stringify({ mcpServers: { scout: { command: "scout", args: ["mcp"] } } }));
+    f.put(".gemini/config/plugins/scout/mcp_config.json", JSON.stringify({
+      mcpServers: {
+        scout: {
+          command: "scout",
+          args: ["mcp"],
+          env: { OPENSCOUT_MCP_PROFILE: "default,chat,routing,operator,apps,tasks" },
+        },
+      },
+    }));
     f.put(".gemini/config/plugins/scout-antigravity/plugin.json", JSON.stringify({ name: "scout-antigravity", version: "0.2.0" }));
 
     const splitReport = inspectHostIntegrations({
@@ -73,6 +81,22 @@ describe("inspectHostIntegrations", () => {
     expect(agy.status).toBe("stale");
     expect(agy.driftReasons.some((r) => r.includes("mcp_config.json"))).toBe(true);
     expect(agy.driftReasons.some((r) => r.includes("0.2.0"))).toBe(true);
+  });
+
+  test("flags Antigravity plugin missing OPENSCOUT_MCP_PROFILE (apps/tasks) as stale", () => {
+    using f = makeFixture();
+    f.put(".gemini/config/plugins/scout/plugin.json", JSON.stringify({ name: "scout", version: EXPECTED_PLUGIN_VERSION }));
+    f.put(".gemini/config/plugins/scout/mcp_config.json", JSON.stringify({ mcpServers: { scout: { command: "scout", args: ["mcp"] } } }));
+
+    const report = inspectHostIntegrations({
+      homeDir: f.home,
+      env: f.env,
+      resolveHost: (host) => (host === "antigravity" ? "/usr/local/bin/agy" : null),
+      resolveBin: () => null,
+    });
+    const agy = report.items.find((i) => i.id === "antigravity")!;
+    expect(agy.status).toBe("stale");
+    expect(agy.driftReasons.some((r) => r.includes("OPENSCOUT_MCP_PROFILE"))).toBe(true);
   });
 
   test("flags legacy Claude Code scout@openscout-dev plugin and Cursor skill-without-MCP as stale", () => {

@@ -228,6 +228,31 @@ export interface InspectIntegrationsOptions {
   hubStatus?: { configured: boolean; hubUrl: string | null } | null;
 }
 
+function inspectAntigravityPluginProfileDrift(pluginMcpPath: string): string | null {
+  const raw = readBoundedText(pluginMcpPath, 64 * 1024);
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as {
+      mcpServers?: Record<string, { env?: Record<string, unknown> }>;
+    };
+    const scoutServer = parsed.mcpServers?.scout;
+    if (!scoutServer) return null;
+    const rawProfile = typeof scoutServer.env?.OPENSCOUT_MCP_PROFILE === "string"
+      ? scoutServer.env.OPENSCOUT_MCP_PROFILE.trim()
+      : "";
+    if (!rawProfile) {
+      return "Antigravity scout MCP config is missing OPENSCOUT_MCP_PROFILE (needs apps and tasks for Scout Board and the Plugins panel).";
+    }
+    const tokens = new Set(rawProfile.split(",").map((t) => t.trim().toLowerCase()).filter(Boolean));
+    if (!tokens.has("full") && (!tokens.has("apps") || !tokens.has("tasks"))) {
+      return `Antigravity scout MCP profile (${rawProfile}) is missing apps or tasks needed for Scout Board and the Plugins panel.`;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
 function inspectAntigravity(
   spec: AdeInspectionSpec,
   home: string,
@@ -274,6 +299,10 @@ function inspectAntigravity(
   }
   if (hasCanonical && plugin.providers === 0 && directCount > 0) {
     driftReasons.push("`~/.gemini/config/plugins/scout/mcp_config.json` is missing; Scout MCP is configured loose in global mcp_config.json.");
+  }
+  if (hasCanonical) {
+    const profileDrift = inspectAntigravityPluginProfileDrift(join(canonicalDir, "mcp_config.json"));
+    if (profileDrift) driftReasons.push(profileDrift);
   }
   if (installedVersion && spec.expectedVersion && compareSemver(installedVersion, spec.expectedVersion) < 0) {
     driftReasons.push(`Installed plugin v${installedVersion} is behind v${spec.expectedVersion}.`);

@@ -24,8 +24,10 @@ import {
   type SharedMcpHealthProbe,
 } from "@openscout/runtime/extensions";
 import { resolveScoutBrokerUrl } from "../../lib/core/broker/url.ts";
-import { LOCAL_MCP_TOOL_GROUPS, type LocalMcpProfile } from "../local-tool-profile.ts";
+import { LOCAL_MCP_TOOL_GROUPS, resolveLocalMcpProfile, type LocalMcpProfile } from "../local-tool-profile.ts";
 import { runtimeMismatch } from "./runtime-match.ts";
+
+export const SHARED_MCP_PROFILE_HEADER = "x-scout-mcp-profile";
 
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
 
@@ -75,6 +77,20 @@ function parseLoopbackSharedPort(rawUrl: string): number | null {
 
 export function profileRequiresStdioOnlyTools(profile: LocalMcpProfile): boolean {
   return LOCAL_MCP_TOOL_GROUPS.board.some((tool) => profile.includes(tool));
+}
+
+export function healthMatchesRequestedProfile(
+  health: { profile?: string | null; multiProfile?: boolean | null },
+  requested: LocalMcpProfile,
+): boolean {
+  if (health.multiProfile === true) return true;
+  const raw = typeof health.profile === "string" ? health.profile.trim() : "";
+  if (!raw) return requested.name === "default";
+  try {
+    return resolveLocalMcpProfile(raw).name === requested.name;
+  } catch {
+    return raw === requested.name;
+  }
 }
 
 /**
@@ -136,13 +152,13 @@ export async function resolveSharedMcpBridgeTarget(
   const probe = options.probeHealth ?? probeSharedMcpHealth;
   const health = await probe(port, options.probeTimeoutMs ?? 500);
   if (!health.reachable || !health.ok) return null;
-  if (health.profile && health.profile !== options.profile.name) return null;
+  if (!healthMatchesRequestedProfile(health, options.profile)) return null;
 
   return {
     url: sharedMcpUrl(port),
     healthUrl: `http://127.0.0.1:${port}/health`,
     port,
-    profile: health.profile ?? options.profile.name,
+    profile: options.profile.name,
     version: health.version,
   };
 }
@@ -159,6 +175,8 @@ type JsonRpcMessage = {
 export type StdioToSharedHttpBridgeOptions = {
   url: string;
   healthUrl?: string;
+  /** Canonical MCP profile name to request from a multi-profile shared daemon and verify on reconnect. */
+  profile?: string;
   input?: Readable;
   output?: Writable;
   fetchImpl?: typeof fetch;
@@ -238,6 +256,7 @@ export async function runStdioToSharedHttpBridge(
   const reconnectTimeoutMs = options.reconnectTimeoutMs ?? 5_000;
   const backoff = options.reconnectBackoffMs ?? DEFAULT_BACKOFF_MS;
   const log = options.log ?? ((message: string) => console.error(`[scout-mcp-bridge] ${message}`));
+  const requestedProfile = options.profile ? resolveLocalMcpProfile(options.profile) : null;
 
   let sessionId: string | null = null;
   let protocolVersion: string | null = null;
@@ -275,6 +294,7 @@ export async function runStdioToSharedHttpBridge(
     };
     if (includeSession && sessionId) headers["mcp-session-id"] = sessionId;
     if (protocolVersion) headers["mcp-protocol-version"] = protocolVersion;
+    if (requestedProfile) headers[SHARED_MCP_PROFILE_HEADER] = requestedProfile.name;
     return headers;
   };
 
@@ -428,8 +448,16 @@ export async function runStdioToSharedHttpBridge(
       try {
         const res = await fetchImpl(healthUrl, { method: "GET", signal: AbortSignal.timeout(800) });
         if (res.ok) {
-          const body = await res.json().catch(() => null) as { ok?: unknown } | null;
-          if (!body || body.ok !== false) return true;
+          const body = await res.json().catch(() => null) as {
+            ok?: unknown;
+            profile?: string | null;
+            multiProfile?: boolean | null;
+          } | null;
+          if (!body || body.ok !== false) {
+            if (!requestedProfile || !body || healthMatchesRequestedProfile(body, requestedProfile)) {
+              return true;
+            }
+          }
         }
       } catch {
         // Still restarting.

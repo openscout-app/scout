@@ -2,11 +2,12 @@
 
 `scout mcp` ships eight interactive **SEP-1865 MCP Apps** (`ui://scout/*`) bundled directly inside the CLI. When an MCP Apps host calls standard Scout tools (`ask`, `session_radar`, `message_inbox`, `scua_screenshot`, `decision_read`, `board_read`, `show`, `artifact_view`), the host renders live interactive cards inline or in a persistent side pane. CLI and TUI hosts ignore `_meta.ui` and receive the same plain-text and `structuredContent` receipts with zero UI overhead.
 
-The Antigravity plugin adds lifecycle hooks, the Scout Events sidecar and
-the `scout-listener` subagent. Its [MCP config](../plugins/antigravity/mcp_config.json)
-declares only `scout-chat-hosted` (`https://chat.openscout.app/mcp`). The
-universal core `scout mcp` server provides local tools separately.
-Deploy it with `bun run deploy:plugins --host antigravity`.
+The canonical Antigravity plugin (`plugins/antigravity`, deployed to
+`~/.gemini/config/plugins/scout`) bundles the `scout` MCP server with the full
+UI profile (`OPENSCOUT_MCP_PROFILE=default,chat,routing,operator,apps,tasks`),
+optional Hosted Chat (`scout-chat-hosted`), lifecycle hooks, the Scout Events
+sidecar, `scout-liaison` + `scout-listener` agents, and the shared Scout skills.
+Deploy it with `bun run deploy:plugins --host antigravity` or `scout setup antigravity --plugin`.
 
 ## Available MCP Apps
 
@@ -67,7 +68,7 @@ Configure `OPENSCOUT_MCP_PROFILE` based on whether the host renders SEP-1865 UI 
 
 | Host class | Profile | Behavior |
 | --- | --- | --- |
-| UI hosts (Claude Desktop, Claude Code, T3 Code, Cursor, Scout Desktop) | `default,chat,routing,operator,apps,tasks` | Exposes `artifact_view` side-pane entrypoints alongside inline `_meta.ui` cards, and Scout's board. |
+| UI hosts (Antigravity, Claude Desktop, Claude Code, T3 Code, Cursor, Scout Desktop) | `default,chat,routing,operator,apps,tasks` | Exposes `artifact_view` side-pane/sidebar entrypoints alongside inline `_meta.ui` cards, and Scout's board. |
 | Codex | `default,chat,routing,operator,tasks` | The CLI profile's tools. Codex renders the inline cards, including the board page. |
 | CLI and TUI hosts (OpenCode, Hermes, headless agents) | `default,chat,routing,operator,tasks` | Keeps context lean; tools still return full plain-text and `structuredContent` receipts. |
 

@@ -42,7 +42,11 @@ export async function runScoutMcpServer(options: {
     forceBridge: options.forceBridge,
   });
   if (bridgeTarget) {
-    await runStdioToSharedHttpBridge({ url: bridgeTarget.url, healthUrl: bridgeTarget.healthUrl });
+    await runStdioToSharedHttpBridge({
+      url: bridgeTarget.url,
+      healthUrl: bridgeTarget.healthUrl,
+      profile: bridgeTarget.profile,
+    });
     return;
   }
   const { serveScoutMcpStdio } = await import("./scout-mcp.ts");

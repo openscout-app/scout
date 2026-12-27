@@ -85,12 +85,17 @@ export const BUNDLED_PLUGIN_SKILLS: readonly BundledPluginSkill[] = [
   { id: "vercel-board", relativeSourceDir: "plugins/shared/skills/vercel-board" },
 ];
 
-/** Canonical Antigravity plugin skills (coordination, /show, listener, and /swarm liaison). */
-export const ANTIGRAVITY_PLUGIN_SKILLS: readonly BundledPluginSkill[] = [
-  { id: "scout", relativeSourceDir: ".agents/skills/scout" },
+const ANTIGRAVITY_EXTRA_SKILLS: readonly BundledPluginSkill[] = [
   { id: "show", relativeSourceDir: "plugins/shared/skills/show" },
-  { id: "scout-listener", relativeSourceDir: "plugins/shared/skills/scout-listener" },
   { id: "swarm-liaison", relativeSourceDir: "plugins/shared/skills/swarm-liaison" },
+];
+
+/** Canonical Antigravity plugin skills: full shared Scout suite plus /show and /swarm liaison. */
+export const ANTIGRAVITY_PLUGIN_SKILLS: readonly BundledPluginSkill[] = [
+  ...BUNDLED_PLUGIN_SKILLS,
+  ...ANTIGRAVITY_EXTRA_SKILLS.filter(
+    (extra) => !BUNDLED_PLUGIN_SKILLS.some((base) => base.id === extra.id),
+  ),
 ];
 
 function copyTree(src: string, dest: string): void {
@@ -120,6 +125,9 @@ function buildAntigravityMcpServers(manifest: SharedPluginManifest) {
       scout: {
         command: "scout",
         args: ["mcp"],
+        env: {
+          OPENSCOUT_MCP_PROFILE: manifest.profiles.ui,
+        },
       },
       "scout-chat-hosted": {
         url: manifest.hostedChatUrl,
@@ -231,7 +239,7 @@ export function generateAllPlugins(repoRoot: string): {
 
 > Generated from \`plugins/shared/\` via \`bun run build:plugins\`. Do not edit generated files by hand.
 
-Single canonical Antigravity plugin for Scout (\`~/.gemini/config/plugins/scout\`): bundles the \`scout\` MCP server (\`scout mcp\`), optional Hosted Chat (\`scout-chat-hosted\` at \`${manifest.hostedChatUrl}\`), lifecycle hooks (\`hooks.json\`), the \`Scout Events\` background sidecar (\`sidecars/scout-events/\`), \`scout-liaison\` and \`scout-listener\` subagents, \`scout\`/\`show\`/\`scout-listener\`/\`swarm-liaison\` skills, and ACP + \`/swarm\` rules.
+Single canonical Antigravity plugin for Scout (\`~/.gemini/config/plugins/scout\`): bundles the \`scout\` MCP server (\`scout mcp\` with \`OPENSCOUT_MCP_PROFILE=${manifest.profiles.ui}\` for inline MCP Apps, Scout Board, and the \`Plugins > Scout\` side-pane/sidebar panel), optional Hosted Chat (\`scout-chat-hosted\` at \`${manifest.hostedChatUrl}\`), lifecycle hooks (\`hooks.json\`), the \`Scout Events\` background sidecar (\`sidecars/scout-events/\`), \`scout-liaison\` and \`scout-listener\` subagents, the full shared Scout skill suite plus \`show\` and \`swarm-liaison\`, and ACP + \`/swarm\` rules.
 
 ## Install
 
@@ -252,7 +260,7 @@ Evergreen setup guide: https://openscout.app/agy/agents.md
     displayName: "Antigravity",
     path: "plugins/antigravity",
     profileKind: "ui",
-    profile: "default",
+    profile: manifest.profiles.ui,
     mcpApps: "native",
     configFormat: "plugin.json + mcp_config.json + hooks.json + sidecars/scout-events",
     defaultUserConfig: "~/.gemini/config/plugins/scout",
