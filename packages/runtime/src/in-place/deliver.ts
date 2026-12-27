@@ -938,7 +938,7 @@ export async function deliverInPlace(
     const enterBehavior = config.composerEnterBehavior;
     const needsCommand = enterBehavior === "cmdAlways" || (enterBehavior === "cmdIfMultiline" && body.includes("\n"));
     const plan = preflightCodexComposer(agent, body, { steer: isSteer, needsCommand });
-    if (plan.refusal) return { ok: false, code: "in_place_failed", via, location, nothingSent: true, detail: plan.refusal };
+    if (plan.refusal !== undefined) return { ok: false, code: "in_place_failed", via, location, nothingSent: true, detail: plan.refusal };
     const { strategy } = plan;
     if (strategy && strategy !== "send" && needsCommand) {
       return {
@@ -953,7 +953,7 @@ export async function deliverInPlace(
           detail: "The Codex app is set to queue follow-ups, so this would wait for the turn to end. Nothing was sent. Queue it with ask, or set follow-ups to steer in Codex settings.",
         };
       }
-      return deliverToCodexApp({ sessionId, body, strategy, enterBehavior, steer: isSteer, opening: !held }, { via, location }, deps, before);
+      return deliverToCodexApp({ sessionId, body, strategy, canBound: plan.canBound, enterBehavior, steer: isSteer, opening: !held }, { via, location }, deps, before);
     }
     if (isSteer) {
       if (deps.typeIntoCodexApp) {
@@ -1422,6 +1422,7 @@ type CodexAppSubmission = {
   steer: boolean;
   opening: boolean;
   strategy: "send" | "bound";
+  canBound: boolean;
   enterBehavior: CodexDesktopConfig["composerEnterBehavior"];
 };
 
@@ -1468,24 +1469,24 @@ async function submitInCodexApp(
   const settle = () => new Promise((resolve) => setTimeout(resolve, deps.codexAppSettleMs ?? CODEX_APP_OPEN_SETTLE_MS));
   const heldByApp = () => (deps.codexHeldByApp ?? codexThreadHeldByChatGPTApp)(sessionId);
 
-  let expectedThreadTitle: string | undefined;
+  const wrongWindow = refuse("The active Codex window does not match the target thread (wrong_window). Nothing was sent.");
   // Null when the composer is free. Matching text is Scout's own only when it
   // was left in this thread and nowhere else; otherwise it is a person's draft.
-  const occupied = async (): Promise<InPlaceDelivery | null> => {
+  const occupied = async (targetTitle?: string): Promise<InPlaceDelivery | null> => {
     const seen = await inspectComputerAgentComposer({ bundleId: CODEX_APP_BUNDLE_ID, sessionId }, deps.computerAgentCall);
     if (!seen.ok) return refuse(`Cannot read the Codex composer, so unsent text could be lost. Nothing was sent. ${seen.error ?? ""}`.trim());
     if (seen.modalBlocked) return { ok: false, code: "session_blocked", ...place, nothingSent: true };
     if (seen.windowCount !== 1) return refuse(`${seen.windowCount ? "Multiple Codex windows are open" : "No Codex window is showing"} (ambiguous_window). Nothing was sent.`);
     if (!seen.composerCount) return refuse("No Codex composer is showing (composer_not_found). Nothing was sent.");
-    // Some single-window builds expose the app name, not a thread title.
-    const title = seen.activeWindowTitle?.trim();
-    if (title && /^(?:Codex|ChatGPT)$/iu.test(title)) expectedThreadTitle = undefined;
-    if (expectedThreadTitle && title && !title.toLowerCase().includes(expectedThreadTitle.toLowerCase())) {
-      return refuse("The active Codex window does not match the target thread (wrong_window). Nothing was sent.");
+    if (seen.empty) {
+      const title = seen.activeWindowTitle?.trim();
+      if (targetTitle && (!title || /^(?:Codex|ChatGPT)$/iu.test(title) || !title.toLowerCase().includes(targetTitle.toLowerCase()))) {
+        return wrongWindow;
+      }
+      return null;
     }
-    if (seen.empty) return null;
     const left = state.unsent.get(sessionId);
-    const ours = input.strategy === "bound" && left && [...state.unsent.values()].filter((other) => other.body === left.body).length === 1
+    const ours = !expectedThreadTitle && left && [...state.unsent.values()].filter((other) => other.body === left.body).length === 1
       && (await (deps.computerAgentCall ?? callComputerAgent)("composer.focus", { bundleId: CODEX_APP_BUNDLE_ID, text: left.body }, { timeoutMs: 15_000 }).catch(() => null))?.ok;
     return ours ? null : { ok: false, code: "busy", ...place, nothingSent: true, detail: "The Codex composer holds unsent text (user_draft_present). Nothing was sent." };
   };
@@ -1517,7 +1518,18 @@ async function submitInCodexApp(
   state.refused.delete(sessionId);
 
   let offset: number;
+  let expectedThreadTitle: string | undefined;
   try {
+    if (input.strategy === "send") {
+      // Resolve the title before navigation. Without it only the exact-text
+      // prompt link can bind delivery to the requested thread.
+      expectedThreadTitle = (deps.codexThreadTitle
+        ? deps.codexThreadTitle(sessionId)
+        : (await import("../tail/codex-source.js")).codexThreadTitle(codexHome(), sessionId))?.trim();
+      if (!expectedThreadTitle && !input.canBound) {
+        return refuse("Codex thread has no title to verify the target window; refusing guarded submission. Nothing was sent.");
+      }
+    }
     if (opening) {
       if ((await (deps.codexThreadPids ?? codexThreadHolderPids)(sessionId)).length > 0) return refuse("The thread acquired another writer. Nothing was opened.");
     } else {
@@ -1528,13 +1540,14 @@ async function submitInCodexApp(
     const deadline = Date.now() + CODEX_APP_OPEN_TIMEOUT_MS;
     await settle();
     while (opening && Date.now() < deadline && !await heldByApp()) await new Promise((resolve) => setTimeout(resolve, 250));
-    if (input.strategy === "send") {
-      // Keep the transcript source off the local-agent startup path.
-      expectedThreadTitle = deps.codexThreadTitle
-        ? deps.codexThreadTitle(sessionId)
-        : (await import("../tail/codex-source.js")).codexThreadTitle(codexHome(), sessionId);
+    // A thread link can resolve before Electron updates the title. Only retry
+    // an otherwise safe, empty composer, never a draft, modal or failed read.
+    const titleDeadline = Date.now() + 2_000;
+    let refusal = await occupied(expectedThreadTitle);
+    for (let attempt = 0; refusal === wrongWindow && attempt < 10 && Date.now() < titleDeadline; attempt++) {
+      await new Promise(resolve => setTimeout(resolve, Math.min(200, deps.codexAppSettleMs ?? 200)));
+      refusal = await occupied(expectedThreadTitle);
     }
-    const refusal = await occupied();
     if (refusal) {
       const until = Date.now() + CODEX_APP_REOPEN_COOLDOWN_MS;
       const wait = `Scout will not open this thread again before ${new Date(until).toLocaleTimeString()}.`;
@@ -1549,7 +1562,7 @@ async function submitInCodexApp(
     return refuse(errorText(error));
   }
 
-  if (input.strategy === "send") {
+  if (expectedThreadTitle) {
     const sent = await sendComputerAgentComposer({
       bundleId: CODEX_APP_BUNDLE_ID, text: body, steer, enterBehavior: input.enterBehavior, expectedThreadTitle,
     }, deps.computerAgentCall);

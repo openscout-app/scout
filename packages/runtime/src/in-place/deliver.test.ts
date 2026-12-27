@@ -907,6 +907,8 @@ describe("Phase 1: Codex managed daemon and mid-turn desktop steering", () => {
       version?: string | null;
       limit?: string;
       activityOnOpen?: "busy" | "unknown";
+      threadTitle?: string | null;
+      firstTitleAfterOpen?: string;
     } = {}) {
       const folder = await mkdtemp(join(tmpdir(), "codex-app-"));
       const transcript = join(folder, "rollout.jsonl");
@@ -920,7 +922,7 @@ describe("Phase 1: Codex managed daemon and mid-turn desktop steering", () => {
       const deps = noHosts({
         codexAppSettleMs: 0,
         codexConfirmMs: 0,
-        codexThreadTitle: () => "Target",
+        codexThreadTitle: () => setup.threadTitle === null ? undefined : setup.threadTitle ?? "Target",
         codexAppState: newCodexAppState(),
         codexHeldByApp: async () => true,
         codexActivity: async () => app.activity,
@@ -938,7 +940,10 @@ describe("Phase 1: Codex managed daemon and mid-turn desktop steering", () => {
           } };
           if (method === "composer.inspect") return setup.refuseInspect
             ? { ok: false, error: setup.refuseInspect }
-            : { ok: true, result: { empty: String(!text), draftLength: String(text.length), composerCount: "1", modalBlocked: "false", windowCount: "1", ...setup.inspect } };
+            : { ok: true, result: { empty: String(!text), draftLength: String(text.length), composerCount: "1", modalBlocked: "false", windowCount: "1",
+              activeWindowTitle: (app.calls.at(-2) === "open" ? setup.firstTitleAfterOpen : undefined)
+                ?? (app.showing === SESSION ? "Target" : "Other Thread"),
+              ...setup.inspect } };
           if (method === "composer.send") {
             app.sendParams = params;
             if (setup.sendError) return { ok: false, error: setup.sendError };
@@ -976,18 +981,39 @@ describe("Phase 1: Codex managed daemon and mid-turn desktop steering", () => {
       expect(codex.app.sent).toEqual([{ thread: SESSION, text: body }]);
     });
 
-    test.each(["Codex", "cHaTgPt"])("a single generic %s window sends without a thread title guard", async activeWindowTitle => {
-      await using codex = await codexApp({ methods: V2, inspect: { activeWindowTitle } });
-      expect(await codex.send()).toMatchObject({ ok: true });
-      expect(codex.app.sendParams).toMatchObject({ text: "steer now" });
-      expect(codex.app.sendParams).not.toHaveProperty("expectedThreadTitle");
-    });
-
-    test("a different thread title still blocks guarded submission", async () => {
-      await using codex = await codexApp({ methods: V2, inspect: { activeWindowTitle: "Other Thread" } });
+    test.each(["Codex", "ChatGPT", "", "Other Thread"])("a failed switch to the target refuses window '%s'", async activeWindowTitle => {
+      await using codex = await codexApp({ methods: MIXED, followsLinks: false, inspect: { activeWindowTitle } });
       expect(await codex.send()).toMatchObject({ ok: false, nothingSent: true, detail: expect.stringContaining("wrong_window") });
       expect(codex.app.calls).not.toContain("composer.send");
       expect(codex.app.calls).not.toContain("draft");
+    });
+
+    test("a delayed title update is rechecked without reopening or dropping the send guard", async () => {
+      await using codex = await codexApp({ methods: V2, firstTitleAfterOpen: "ChatGPT" });
+      expect(await codex.send()).toMatchObject({ ok: true });
+      expect(codex.app.calls).toEqual(["ping", "composer.inspect", "open", "composer.inspect", "composer.inspect", "composer.send"]);
+      expect(codex.app.sendParams?.expectedThreadTitle).toBe("Target");
+    });
+
+    test("an untitled idle thread uses the exact-text bound path with plain Return", async () => {
+      await using codex = await codexApp({ methods: MIXED, threadTitle: null, activity: "idle", config: { composerEnterBehavior: "enter" } });
+      expect(await codex.send("submit")).toMatchObject({ ok: true });
+      expect(codex.app.calls.slice(-3)).toEqual(["draft", "composer.focus", "composer.submit"]);
+      expect(codex.app.calls).not.toContain("composer.send");
+      expect(codex.app.sent).toEqual([{ thread: SESSION, text: "steer now" }]);
+    });
+
+    test.each([
+      ["steer", "busy", MIXED, "enter", null],
+      ["submit", "idle", V2, "enter", ""],
+      ["submit", "idle", MIXED, "cmdAlways", "  "],
+      ["submit", "idle", MIXED, "cmdIfMultiline", null],
+    ] as const)("untitled %s with %s activity, %s and %s refuses before navigation", async (mode, activity, methods, composerEnterBehavior, threadTitle) => {
+      await using codex = await codexApp({ methods, threadTitle, activity, followsLinks: false, config: { composerEnterBehavior } });
+      expect(await codex.send(mode, "first\nsecond")).toMatchObject({
+        ok: false, nothingSent: true, detail: expect.stringContaining("no title"),
+      });
+      expect(codex.app.calls).toEqual(["ping"]);
     });
 
     test.each([null, "1", "2beta"])("send version %s uses bound submission, never unguarded send", async version => {

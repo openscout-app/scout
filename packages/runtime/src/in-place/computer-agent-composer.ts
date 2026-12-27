@@ -51,12 +51,13 @@ export function preflightCodexComposer(
   if (/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/u.test(text)) {
     return { refusal: "Codex desktop input cannot contain control characters other than tabs and newlines. Nothing was sent." };
   }
+  // The bound fallback can only press plain Return on an idle thread.
+  const canBound = !steer && !needsCommand && agent !== null && COMPOSER_BOUND_METHODS.every(m => agent.methods.has(m));
   if (strategy === "send" && agent && exceedsComposerLimit(text, agent.composerSendMaxLength)) {
-    // The bound fallback can only press plain Return on an idle thread.
-    if (!steer && !needsCommand && COMPOSER_BOUND_METHODS.every(m => agent.methods.has(m))) return { strategy: "bound" as const };
+    if (canBound) return { strategy: "bound" as const, canBound };
     return { refusal: `Scout Computer accepts at most ${agent.composerSendMaxLength} characters after tab expansion. Nothing was sent.` };
   }
-  return { strategy };
+  return { strategy, canBound };
 }
 
 export const TERMINAL_METHODS = ["terminal.typeText"] as const;
@@ -228,7 +229,7 @@ export async function sendComputerAgentComposer(
     text: string;
     steer: boolean;
     enterBehavior: CodexDesktopConfig["composerEnterBehavior"];
-    expectedThreadTitle?: string;
+    expectedThreadTitle: string;
   },
   call?: ComputerAgentCall,
 ): Promise<
@@ -245,7 +246,7 @@ export async function sendComputerAgentComposer(
       return invoke("composer.send", {
         bundleId: params.bundleId, text: params.text, allowBusy: String(params.steer),
         mode, enterBehavior: params.enterBehavior,
-        ...(params.expectedThreadTitle ? { expectedThreadTitle: params.expectedThreadTitle } : {}),
+        expectedThreadTitle: params.expectedThreadTitle,
       }, { timeoutMs: 15_000 });
     });
     const result = reply.result;
