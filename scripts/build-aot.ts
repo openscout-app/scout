@@ -18,6 +18,7 @@ const targets = [
   {
     name: "broker-daemon", entry: "packages/runtime/src/broker-daemon.ts",
     workers: [sandbox, "packages/runtime/src/broker-health-responder-worker-entry.ts",
+      "packages/runtime/src/opencode-reader-worker-entry.ts",
       "packages/runtime/src/sqlite-wal-checkpointer-worker-entry.ts"],
     assets: [...shared, "packages/runtime/drizzle", "package.json"],
   },

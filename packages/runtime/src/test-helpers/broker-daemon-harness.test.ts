@@ -59,6 +59,13 @@ function resolveBundledBrokerDaemon(): Promise<string | null> {
             naming: "broker-health-responder-worker-entry.js",
           }),
           Bun.build({
+            entrypoints: [join(runtimeDir, "src", "opencode-reader-worker-entry.ts")],
+            outdir: distDir,
+            target: "bun",
+            format: "esm",
+            naming: "opencode-reader-worker-entry.js",
+          }),
+          Bun.build({
             entrypoints: [join(runtimeDir, "src", "sqlite-wal-checkpointer-worker-entry.ts")],
             outdir: distDir,
             target: "bun",
