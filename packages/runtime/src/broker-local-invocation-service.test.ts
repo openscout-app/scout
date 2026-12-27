@@ -1817,20 +1817,17 @@ describe("BrokerLocalInvocationService", () => {
     harness.seedFlight(testFlight());
     await harness.service.execute(testInvocation());
 
-    expect(harness.persistedFlights.map((flight) => flight.state)).toEqual(["running", "failed"]);
-    expect(harness.persistedEndpoints).toHaveLength(2);
-    expect(harness.persistedEndpoints[0]).toEqual(expect.objectContaining({
-      state: "active",
-    }));
-    expect(harness.persistedEndpoints[1]).toEqual(expect.objectContaining({
-      state: "working",
-      metadata: expect.objectContaining({
-        lastFailureStage: "dispatch_stalled",
-        lastError: "tmux dispatch for session session-live left the prompt in the composer after submit + 1 retry.",
-      }),
-    }));
-    expect(harness.statusMessages).toHaveLength(1);
-    expect(harness.persistedFlights.at(-1)?.metadata?.failureCause).toBe("harness_start");
+    expect(harness.persistedFlights.map(f => f.state)).toEqual(["running", "waiting"]);
+    const pending = harness.persistedFlights.at(-1);
+    expect(pending?.metadata?.dispatchOutcome).toEqual({
+      status: "submission_unknown", method: "tmux", reason: "dispatch_stalled", checkedAt: 32_000,
+    });
+    expect(pending?.completedAt).toBeUndefined();
+    expect(pending?.error).toBeUndefined();
+    expect(pending?.metadata?.dispatchStalledPaneTail).toBeUndefined();
+    expect(harness.endpointPersistence.at(-1)?.recoverQueuedFlights).toBe(false);
+    expect(harness.persistedEndpoints.map(e => e.state)).toEqual(["active", "working"]);
+    expect(harness.statusMessages).toEqual([]);
   });
 
   test("a logged-out harness fails the ask with the reason and keeps the endpoint routable", async () => {

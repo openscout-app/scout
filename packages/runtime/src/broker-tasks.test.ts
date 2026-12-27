@@ -131,6 +131,30 @@ test("unfinished tasks reject continue; unauthorized follow-ups and cancellation
   await expect(ask({ requesterId: "stranger" })).rejects.toThrow("not authorized");
   await expect(ask({ requesterId: "worker", task: { version: 1, ref: "parent", cancel: true } })).rejects.toThrow("not authorized");
 });
+test.each(["live", "restart", "cancel"])("unconfirmed tmux dispatch accepts only the original late answer (%s)", async mode => {
+  const { h, ask, answer, successors } = await taskFixture();
+  const initial = h.runtime.flightForInvocation("parent")!;
+  await h.lifecycle.recordFlight({ ...initial, state: "waiting", metadata: { ...initial.metadata,
+    dispatchOutcome: { status: "submission_unknown", reason: "dispatch_stalled", method: "tmux", checkedAt: 10 },
+  } });
+  if (mode === "restart") await h.reopen();
+  await h.lifecycle.reconcileStaleWorkingFlights();
+  expect(h.journal.getCurrentFlightForInvocation("parent")?.state).toBe("waiting");
+  if (mode === "cancel") {
+    await ask({ task: { version: 1, ref: "parent", cancel: true } });
+    await expect(answer()).rejects.toThrow("task was cancelled");
+    return;
+  }
+  await answer();
+  await answer();
+  expect(h.journal.getCurrentFlightForInvocation("parent")).toMatchObject({
+    id: initial.id, state: "completed", output: "result",
+    metadata: { completedByBrokerReply: true, dispatchOutcome: { status: "submitted", reason: "broker_reply" } },
+  });
+  expect(successors).toHaveLength(0);
+  expect(Object.values(h.runtime.peek().messages).filter(m => m.replyToMessageId === "ask-parent")).toHaveLength(1);
+});
+
 test("cancel explicitly closes work, reports interruption, and wins against a later final", async () => {
   const f = await taskFixture(); const receipt = await f.ask({ task: { version: 1, ref: "parent", cancel: true } });
   expect(receipt).toMatchObject({ message: { metadata: { workerInterrupted: true } }, flight: { state: "cancelled" } });

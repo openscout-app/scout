@@ -1589,42 +1589,34 @@ export class BrokerLocalInvocationService {
     }
 
     if (isDispatchStalledError(error)) {
-      // A late transport error must not overwrite terminal truth another
-      // writer already recorded (broker-reply completion, cancellation).
-      // Endpoint bookkeeping below still records the transport failure.
-      const stalledFlight = this.currentFlightIsTerminal(invocation.id)
-        ? null
-        : await this.options.transitionInvocation(invocation.id, {
-          state: "failed",
-          summary: `${target.displayName} dispatch stalled — prompt left in composer after submit + retry.`,
-          error: message,
-          completedAt: this.now(),
-          metadata: {
-            failureStage: "dispatch_stalled",
-            failureCause: "harness_start",
-            dispatchStalledSession: error.sessionName,
-            dispatchStalledRetries: error.retries,
-            dispatchStalledPaneTail: error.paneTail.slice(0, 1_000),
-          },
-        });
-
-      await this.options.persistEndpoint({
-        ...runningEndpoint,
-        // A stalled submit verification says nothing about endpoint liveness:
-        // every tmux operation, including the final pane capture, succeeded.
-        // Restore the state we replaced with "active" for this invocation and
-        // leave offline transitions to an actual endpoint/session probe.
-        state: priorEndpointState,
+      // The paste reached the terminal. An uncleared composer is ambiguous:
+      // keep the original task replyable, without enqueueing another send.
+      const stillCurrent = () => {
+        const current = this.options.runtime.flightForInvocation(invocation.id);
+        return current?.id === runningFlight.id && !isTerminalFlightState(current.state);
+      };
+      const checkedAt = this.now();
+      if (stillCurrent()) await this.options.transitionInvocation(invocation.id, {
+        state: "waiting",
+        summary: `Waiting for ${target.displayName} to confirm submission. Check the original session before retrying.`,
+        error: undefined,
+        completedAt: undefined,
         metadata: {
-          ...(runningEndpoint.metadata ?? {}),
-          lastError: message,
-          lastFailedAt: this.now(),
-          lastFailureStage: "dispatch_stalled",
+          dispatchOutcome: { status: "submission_unknown", reason: "dispatch_stalled", method: "tmux", checkedAt },
+          dispatchStalledSession: error.sessionName,
+          dispatchStalledRetries: error.retries,
         },
-      });
-
-      if (stalledFlight) {
-        await this.options.postInvocationStatusMessage(invocation, stalledFlight);
+      }, stillCurrent);
+      await this.options.persistEndpointWithoutRecovery({ ...runningEndpoint, state: priorEndpointState });
+      // A reply can race the pane check. Later arrivals take the normal
+      // authorized completion path, including after a broker restart.
+      if (stillCurrent()) {
+        const posted = await this.options.existingBrokerReplyForInvocation(
+          invocation, target.id, runningFlight.startedAt ?? checkedAt,
+        );
+        if (posted && stillCurrent()) {
+          await this.options.completeInvocationForBrokerReply(invocation, posted);
+        }
       }
       return;
     }

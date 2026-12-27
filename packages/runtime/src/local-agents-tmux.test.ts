@@ -1,3 +1,4 @@
+import { tmuxPasteMatcher } from "./harness-adapter/tmux-paste.js";
 import { describe, expect, test } from "bun:test";
 
 import {
@@ -456,5 +457,22 @@ describe("unsent composer text", () => {
 
   test("typed text after a dim run is found", () => {
     expect(tmuxPaneTailUnsentComposerText(pane(`${ESC}[2mhint${ESC}[0m mine`))).toBe("mine");
+  });
+});
+
+describe("Claude paste acknowledgement", () => {
+  const claudePasteVisible = tmuxPasteMatcher("claude")!;
+  const pane = (value: string) => `❯ old prompt\n⏺ old activity\n❯ ${value}\n────────────────────────\n  Scout | Opus`;
+  test("waits for actual paste even after the old retry window", () => {
+    const frames = [pane(""), pane("\x1b[2mTry something\x1b[0m"), pane(""), pane("[Pasted text #1]")];
+    expect(frames.map(frame => claudePasteVisible(frame, brokerAskPrompt)))
+      .toEqual([null, null, null, "[Pasted text #1]"]);
+    expect(claudePasteVisible(pane("[Pasted text #2 +10 lines]"), brokerAskPrompt)).toBe("[Pasted text #2 +10 lines]");
+  });
+  test("matches wrapped text but ignores transcript echoes and other drafts", () => {
+    expect(claudePasteVisible(pane("hello\n  world"), "hello world")).toBeTruthy();
+    expect(claudePasteVisible(pane("hello again"), "hello world")).toBeNull();
+    expect(claudePasteVisible(pane(""), "old prompt")).toBeNull();
+    expect(claudePasteVisible(pane("[Pasted text #1] more"), "hello")).toBeNull();
   });
 });
