@@ -13,6 +13,7 @@ import {
 } from "@openscout/runtime/setup";
 import { detectCodingAgentHost, isCodingAgentHost } from "@openscout/runtime/coding-agent-host";
 import { resolveOperatorName } from "@openscout/runtime/config";
+import { resolveCallerSessionEnv } from "../../session-env.ts";
 
 export function resolveScoutAgentName(agentName?: string | null): string {
   const trimmed = agentName?.trim();
@@ -213,13 +214,7 @@ export async function resolveScoutMatchParticipantId(
   env: NodeJS.ProcessEnv = process.env,
 ): Promise<string> {
   const sessionId = sessionIdOverride?.trim()
-    || env.OPENSCOUT_SESSION_ID?.trim()
-    || env.CODEX_THREAD_ID?.trim()
-    || env.OPENSCOUT_CODEX_THREAD_ID?.trim()
-    || env.CLAUDE_CODE_SESSION_ID?.trim()
-    || env.CLAUDE_SESSION_ID?.trim()
-    || env.CLAUDE_CODE_REMOTE_SESSION_ID?.trim()
-    || env.ANTIGRAVITY_CONVERSATION_ID?.trim();
+    || resolveCallerSessionEnv(env).sessionId;
   if (!sessionId) {
     throw new Error(
       "scout match requires a live session identity; run it inside a Claude or Codex session, or pass --session <id>",
@@ -245,8 +240,5 @@ export function claimedSessionHarness(sessionId: string | undefined, env: NodeJS
 }
 
 export function claimedSessionId(env: NodeJS.ProcessEnv): string | undefined {
-  return env.CODEX_THREAD_ID?.trim() || env.OPENSCOUT_CODEX_THREAD_ID?.trim()
-    || env.CLAUDE_CODE_SESSION_ID?.trim() || env.CLAUDE_SESSION_ID?.trim()
-    || env.CLAUDE_CODE_REMOTE_SESSION_ID?.trim() || env.ANTIGRAVITY_CONVERSATION_ID?.trim()
-    || env.OPENSCOUT_SESSION_ID?.trim() || undefined;
+  return resolveCallerSessionEnv(env).sessionId;
 }
