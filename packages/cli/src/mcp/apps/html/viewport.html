@@ -23,9 +23,9 @@ body{font:var(--fs)/1.45 var(--sans);font-feature-settings:"ss01","cv11";font-va
 .c-name{font-size:13px;font-weight:500;white-space:nowrap}
 .c-scope{font-size:12px;color:var(--c-muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
 .c-fresh{margin-left:auto;padding-left:8px;font-size:12px;color:var(--c-muted);white-space:nowrap}
-.c-row{display:grid;grid-template-columns:12px minmax(0,1fr) auto;column-gap:9px;align-items:center;min-height:var(--rh);border-top:1px solid var(--c-line);padding:5px 6px;margin:0 -4px;border-radius:6px;transition:background .12s}
+.c-row{display:grid;grid-template-columns:12px minmax(0,1fr) auto;column-gap:9px;align-items:center;min-height:var(--rh);border-top:1px solid var(--c-line);padding:3px 6px;margin:0 -4px;border-radius:6px;transition:background .12s}
 .c-hd+.c-row {border-top-color:transparent}
-.c-tall{align-items:start}
+.c-tall{align-items:start;padding-block:5px}
 .c-tall .c-dot{margin-top:6px}
 .c-pick{cursor:pointer}
 .c-pick:hover,.c-row.sel{background:var(--c-hover);border-top-color:transparent}
@@ -35,10 +35,13 @@ body{font:var(--fs)/1.45 var(--sans);font-feature-settings:"ss01","cv11";font-va
 .c-dot.work{background:transparent;box-shadow:inset 0 0 0 1.6px var(--c-ink)}
 .c-dot.off{background:transparent;box-shadow:inset 0 0 0 1.25px var(--c-line2)}
 .c-main{min-width:0}
-.c-t{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.c-row:not(.c-tall) .c-main{display:flex;align-items:baseline;gap:8px}
+.c-row:not(.c-tall) .c-m{margin-left:auto;max-width:46%}
+.c-t{min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .c-m{color:var(--c-muted);font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .c-ask{font-size:12px;line-height:17px;color:var(--c-ink);border-left:2px solid color-mix(in srgb,var(--c-warn) 55%,transparent);padding:1px 0 1px 8px;margin-top:3px;overflow-wrap:anywhere;white-space:pre-wrap}
-.c-age{font-size:12px;color:var(--c-muted);white-space:nowrap;align-self:start;padding-top:1px}
+.c-age{font-size:12px;color:var(--c-muted);white-space:nowrap}
+.c-tall .c-age{align-self:start;padding-top:1px}
 .c-more{font-size:12px;color:var(--c-muted);border-top:1px solid var(--c-line);padding:6px 2px 0;margin-top:2px}
 .c-ft{display:flex;align-items:center;gap:8px;margin-top:8px;padding-top:6px;border-top:1px solid var(--c-line);flex-wrap:wrap}
 .c-note{font-size:12px;color:var(--c-muted);margin-right:auto;display:flex;gap:8px;align-items:center;flex-wrap:wrap;min-width:0}

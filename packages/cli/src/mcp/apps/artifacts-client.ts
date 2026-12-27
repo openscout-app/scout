@@ -34,7 +34,7 @@ import {
   type RoomsView,
 } from "./control-plane-store.ts";
 import { agentLabel, firstText, plainText, surfaceOf, unmarked, type Surface } from "./control-plane-view.ts";
-import { coin, type CoinMark } from "./coin.ts";
+import { ARROW, coin, type CoinMark } from "./coin.ts";
 import { harnessKey, harnessName, scoutMark } from "./ui-kit.ts";
 import { workLink } from "./work-link.ts";
 
@@ -115,6 +115,7 @@ const cap = () => (surface === "inline" ? ROW_CAP : PANE_CAP);
 function item(row: Item): string {
   const meta = (row.meta ?? []).filter(Boolean).map((part, i) => (row.lead && !i ? `<b>${esc(part)}</b>` : esc(part)));
   const useCoin = row.coinMark !== undefined;
+  const tall = Boolean(row.detail || row.open || row.kind === "msg" || row.kind === "ask");
   const leadMark = useCoin
     ? coin({ harness: row.coinHarness ?? null, name: row.title, mark: row.coinMark! })
     : `<span class="c-dot ${row.tone ?? ""}"></span>`;
@@ -122,7 +123,7 @@ function item(row: Item): string {
     + (meta.length ? `<span class="cp-m">${meta.join(" · ")}</span>` : "")
     + (row.detail ? `<span class="cp-d">${esc(row.detail)}</span>` : "")
     + `</span>${row.unread ? `<span class="cp-new" aria-label="${row.unread} unread">${row.unread}</span>` : `<span class="cp-age">${esc(row.age)}</span>`}`;
-  const kind = `cp-row${useCoin ? ` cp-coined m-${row.coinMark}` : ""}${row.kind ? ` cp-${row.kind}` : ""}`;
+  const kind = `cp-row${tall ? " cp-2" : ""}${useCoin ? ` cp-coined m-${row.coinMark}` : ""}${row.kind ? ` cp-${row.kind}` : ""}`;
   if (!row.go) return `<div class="${kind}">${inner}</div>`;
   const expands = row.open === undefined ? "" : ` aria-expanded="${row.open}"`;
   return `<button type="button" class="${kind}" data-go="${esc(row.go)}"${expands}>${inner}</button>`
@@ -180,7 +181,7 @@ function harness(raw: string | null | undefined): string | null {
 
 function tile(go: string, count: number | null | undefined, label: string, urgent = false, aside = ""): string {
   const tone = !count ? " cp-zero" : urgent ? " cp-warn" : "";
-  return `<button type="button" class="cp-tile" data-go="${go}"><b class="${tone}">${count?.toLocaleString() ?? "–"}</b>${aside && `<i>${aside}</i>`}<span>${label}</span></button>`;
+  return `<button type="button" class="cp-tile" data-go="${go}"><b class="${tone}">${count?.toLocaleString() ?? "–"}</b><span>${label}</span>${aside ? `<i>· ${aside}</i>` : ""}</button>`;
 }
 
 function ask(f: ControlPlaneFlight): Item {
@@ -193,7 +194,7 @@ function ask(f: ControlPlaneFlight): Item {
     coinHarness: f.harness ?? null,
     coinMark,
     title: firstText(f.title, f.prompt) ?? "Ask",
-    meta: [f.phase !== "completed" && f.phase, agent, harness(f.harness), f.host && !agent?.endsWith(f.host) && f.host],
+    meta: [agent, f.phase !== "completed" ? f.phase : harness(f.harness), f.host && !agent?.endsWith(f.host) && f.host],
     age: age(f.completedAt ?? f.startedAt),
   };
 }
@@ -500,14 +501,14 @@ function bodyOf(tab: ControlPlaneTab): string {
 
 /** The one Scout page each view opens, by tab or by what the tab is set to. */
 const PAGES: Record<string, [string, string]> = {
-  overview: ["Open Scout", "/"],
-  board: ["Open board", "/work/board"],
-  radar: ["Open Sessions", "/sessions"],
-  hosts: ["Open Hosts", "/hosts"],
-  decisions: ["Open inbox", "/inbox"],
-  rooms: ["Open inbox", "/inbox"],
-  feed: ["Open activity", "/activity"],
-  chat: ["Open conversation", "/chats"],
+  overview: ["Scout", "/"],
+  board: ["Board", "/work/board"],
+  radar: ["Sessions", "/sessions"],
+  hosts: ["Hosts", "/hosts"],
+  decisions: ["Inbox", "/inbox"],
+  rooms: ["Inbox", "/inbox"],
+  feed: ["Activity", "/activity"],
+  chat: ["Chats", "/chats"],
 };
 
 function draw(): string {
@@ -524,10 +525,11 @@ function draw(): string {
   const { radar: r, rooms: m } = store.state;
   const [open, path] = PAGES[tab === "radar" ? r.mode : tab === "rooms" ? m.view : tab] ?? PAGES[tab];
   const url = card.page(path);
-  return `<div class="cp"><header class="cp-top"><span class="cp-brand">${scoutMark()}Scout</span><span class="cp-status">${
-    slice.updatedAt ? clock(slice.updatedAt) : ""}${card.can("tools") ? refresh : ""}</span>${
-    card.can("tools") ? `<nav class="cp-nav" aria-label="Scout views">${nav}</nav>` : ""}</header><main class="cp-body">${bodyOf(tab)}</main>${
-    card.footer(said, [url ? { id: "page", label: open, run: () => card.open(url) } : null])}</div>`;
+  const openLink = url ? `<button type="button" class="cp-open" data-go="open:${esc(url)}" aria-label="Open ${esc(open)}">${esc(open)} ${ARROW}</button>` : "";
+  return `<div class="cp"><header class="cp-top"><span class="cp-brand">${scoutMark()}Scout</span>${
+    card.can("tools") ? `<nav class="cp-nav" aria-label="Scout views">${nav}</nav>` : ""}<span class="cp-status">${
+    surface !== "inline" && slice.updatedAt ? clock(slice.updatedAt) : ""}${card.can("tools") ? refresh : ""}${openLink}</span></header><main class="cp-body">${bodyOf(tab)}</main>${
+    card.footer(said, [])}</div>`;
 }
 
 // ── Moves ─────────────────────────────────────────────────────────────
