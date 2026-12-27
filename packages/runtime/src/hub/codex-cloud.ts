@@ -258,9 +258,10 @@ export async function resolveCodexCloudBin(options: {
   execCommand?: CodexCloudExecFn;
 } = {}): Promise<{ bin: string; supportsExecCloud: boolean; version: string | null }> {
   const env = options.env ?? process.env;
+  const isCustomExec = Boolean(options.execCommand && options.execCommand !== defaultExecCommand);
   const execFn = options.execCommand ?? defaultExecCommand;
-  // In unit tests with injected execCommand and no explicit codexBin, don't probe host fnm dirs.
-  const candidates = options.execCommand && !options.config?.codexBin && !env.OPENSCOUT_CODEX_BIN
+  // In unit tests with a mocked execCommand and no explicit codexBin, don't probe host fnm dirs.
+  const candidates = isCustomExec && !options.config?.codexBin && !env.OPENSCOUT_CODEX_BIN
     ? ["codex"]
     : candidateCodexBins(options.config, env);
 
