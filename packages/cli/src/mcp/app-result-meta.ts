@@ -106,7 +106,9 @@ export function installScoutMcpAppResultMeta(
     const added: Record<string, unknown> = {
       [SCOUT_BUILD_META_KEY]: buildMeta,
     };
-    if (ui?.resourceUri === WORK_CARD_URI) added[SCOUT_CARD_AT_META_KEY] = Date.now();
+    if (ui?.resourceUri === WORK_CARD_URI && typed._meta?.[SCOUT_CARD_AT_META_KEY] === undefined) {
+      added[SCOUT_CARD_AT_META_KEY] = Date.now();
+    }
     const web = options.webOrigin?.();
     if (web) added[SCOUT_WEB_META_KEY] = web;
     if (typed.isError) {

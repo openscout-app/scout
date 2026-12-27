@@ -16,21 +16,24 @@ const str = (v: unknown) => (typeof v === "string" && v.trim() ? v.trim() : null
 const num = (v: unknown) => (typeof v === "number" && Number.isFinite(v) ? v : null);
 const obj = (v: unknown): Record<string, any> => (v && typeof v === "object" ? (v as Record<string, any>) : {});
 const pick = (...vals: unknown[]) => vals.map(str).find(Boolean) ?? null;
-const MARKS: Record<string, LedgerMark> = { running: "working", waiting: "waiting", completed: "done", failed: "failed", cancelled: "cancelled" };
+const MARKS: Record<string, LedgerMark> = { running: "working", waiting: "waiting", completed: "done", failed: "failed", ambiguous: "failed", cancelled: "cancelled" };
 
-function ownRow(sc: Record<string, any>): LedgerRow {
-  const fl = obj(sc.flight), meta = obj(fl.metadata);
-  const mark: LedgerMark = MARKS[String(sc.phase ?? fl.phase ?? sc.state ?? fl.state)] ?? "starting";
-  const status = mark === "starting" ? "Sent" : mark[0]!.toUpperCase() + mark.slice(1);
-  const target = pick(sc.targetAgentId, obj(sc.ids).targetAgentId, fl.targetAgentId);
-  const name = (target?.startsWith("session-") ? pick(sc.targetDisplayName, meta.targetDisplayName) : target)?.split(".")[0] ?? null;
+function ownRow(sc: Record<string, any>, rawMeta?: unknown, fallbackAt?: number): LedgerRow {
+  const m = obj(rawMeta);
+  if (str(m.key) && str(m.title)) return { ...(m as LedgerRow), since: num(m.since) ?? fallbackAt ?? null };
+  const fl = obj(sc.flight), meta = obj(fl.metadata), ids = obj(sc.ids);
+  const id = pick(sc.flightId, ids.flightId, fl.id, obj(sc.topology).members?.[0]?.flightId);
+  const msg = !id && sc.ok !== false ? pick(ids.messageId) : null;
+  const mark: LedgerMark = sc.ok === false ? "failed" : msg ? "done" : (MARKS[String(sc.phase ?? fl.phase ?? sc.state ?? fl.state)] ?? "starting");
+  const target = pick(sc.targetAgentId, ids.targetAgentId, fl.targetAgentId), err = pick(obj(sc.error).message, sc.error, fl.error);
+  const name = (target && !/^session-|^flat-|[0-9a-f]{8}-/i.test(target) ? target : pick(sc.targetDisplayName, meta.targetDisplayName))?.split(".")[0] ?? null;
   const title = pick(sc.title, fl.title, meta.title);
-  const id = pick(sc.flightId, obj(sc.ids).flightId, fl.id, obj(sc.topology).members?.[0]?.flightId);
   return {
-    key: id ?? "task", flightId: id, title: title ?? name ?? "Scout task", name: title ? name : null,
-    harness: pick(sc.harness, obj(meta.dispatchAck).harness, meta.harness), host: null, mark, status, lead: null, onYou: false,
-    since: num(sc.completedAt ?? fl.completedAt ?? sc.startedAt ?? fl.startedAt),
-    canCancel: false, wait: null, said: isEnded(mark) ? pick(sc.output, fl.output, sc.error, fl.error) : null,
+    key: id ?? (msg ? `note:${msg}` : "task"), flightId: id, title: title ?? name ?? "Scout task", name: title ? name : null,
+    harness: pick(sc.harness, obj(meta.dispatchAck).harness, meta.harness, /^flat-([a-z0-9-]+?)-/i.exec(target ?? "")?.[1]),
+    host: null, mark, status: mark === "failed" ? (err ?? "Failed") : msg ? "FYI sent" : mark === "starting" ? "Sent" : mark[0]!.toUpperCase() + mark.slice(1),
+    lead: null, onYou: false, since: num(sc.completedAt ?? fl.completedAt ?? sc.startedAt ?? fl.startedAt) ?? fallbackAt ?? null,
+    canCancel: false, wait: null, said: isEnded(mark) ? pick(sc.output, fl.output, sc.reply, err) : null,
     parts: [], questions: [], latest: [], workUrl: pick(sc.workUrl, obj(sc.links).work), followUrl: pick(sc.followUrl, obj(sc.links).follow),
   };
 }
@@ -139,14 +142,15 @@ async function poll(): Promise<void> {
 }
 
 function hydrate(result: CallToolResult): void {
-  at = num(obj(result._meta)["openscout/card-at"]) ?? at;
+  const meta = obj(result._meta);
+  at = num(meta["openscout/card-at"]) ?? at;
   if (result.isError) {
     failure = { text: resultText(result, 240) || "Scout did not answer.", down: runtimeUnavailable(result) };
     return paint();
   }
   failure = null;
-  const own = ownRow(obj(result.structuredContent));
-  flightId = own.flightId ?? flightId;
+  const own = ownRow(obj(result.structuredContent), meta["openscout/card-row"], at);
+  flightId = own.flightId ?? (own.key.startsWith("note:") ? own.key : null) ?? flightId;
   if (!rows.length) rows = [own];
   paint();
   schedule(0);

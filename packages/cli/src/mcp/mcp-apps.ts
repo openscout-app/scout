@@ -1109,6 +1109,13 @@ export function registerScoutMcpApps(
     },
   };
 
+  const flightTailResourceMeta = {
+    ...resourceMeta,
+    "com.google.antigravity/ui": {
+      scrollable: false,
+    },
+  };
+
   // 1. Register ui:// resources (SEP-1865 MCP Apps)
   if (!deps.codex) server.registerResource(
     "scout-flight-tail-app",
@@ -1117,7 +1124,7 @@ export function registerScoutMcpApps(
       title: "Scout Flight Tail",
       description: "Live inline Scout task lifecycle and harness tail card.",
       mimeType: SCOUT_MCP_APP_MIME_TYPE,
-      _meta: resourceMeta,
+      _meta: flightTailResourceMeta,
     },
     async () => ({
       contents: [

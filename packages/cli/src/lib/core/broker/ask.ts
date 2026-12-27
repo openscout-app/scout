@@ -120,6 +120,8 @@ type ScoutAskDeliveryResult = {
   usedBroker: boolean;
   accepted?: boolean;
   deliveryMessage?: import("@openscout/protocol").MessageRecord;
+  targetAgentId?: string;
+  targetSessionId?: string;
   flight?: ScoutFlightRecord;
   conversationId?: string;
   messageId?: string;
@@ -290,9 +292,9 @@ export function buildScoutAskReceipt(input: {
       invocationId: input.result.flight.invocationId, flightId: input.result.flight.id } } : {}),
     ...(parentCompletion ? { parentCompletion } : {}),
     ids: compactAskIds({
-      targetAgentId: input.result.flight?.targetAgentId,
-      sessionId: typeof input.result.flight?.metadata?.targetSessionId === "string"
-        ? input.result.flight.metadata.targetSessionId : undefined,
+      targetAgentId: input.result.flight?.targetAgentId ?? input.result.targetAgentId,
+      sessionId: (typeof input.result.flight?.metadata?.targetSessionId === "string"
+        ? input.result.flight.metadata.targetSessionId : undefined) ?? input.result.targetSessionId,
       invocationId: input.result.flight?.invocationId,
       flightId: input.result.flight?.id,
       conversationId: input.result.conversationId,

@@ -44,35 +44,38 @@ body{font:var(--fs)/1.45 var(--sans);font-feature-settings:"ss01","cv11";color:v
 @media (pointer:coarse){:root{--rh:44px;--bh:44px}}
 
 @property --sweep{syntax:"<angle>";inherits:false;initial-value:0deg}
-.card{padding-bottom:4px}
+.card{padding:2px 0 4px}
 .card:empty{display:none}
-.ledger{--l-pad:6px;container:ledger/inline-size;max-width:960px;margin:0 -4px;line-height:20px;font-variant-numeric:tabular-nums}
+.ledger{--l-pad:8px;--l-bg:2.2%;container:ledger/inline-size;max-width:740px;margin:0;padding:3px;border:1px solid var(--c-line2);border-radius:10px;background:color-mix(in srgb,var(--c-ink) var(--l-bg),var(--c-bg));box-shadow:inset 0 1px 0 color-mix(in srgb,#fff 5%,transparent);line-height:20px;font-variant-numeric:tabular-nums}
+:root[data-theme="dark"] .ledger{--l-bg:3.5%}
 .ledger :is(ul,p,h4){margin:0;padding:0;list-style:none;font:inherit}
 .ledger [data-key]{cursor:pointer}
 .ledger [data-key]:focus-visible{outline:2px solid var(--c-muted);outline-offset:-1px;border-radius:6px}
-.l-sum,.l-t>span,.l-quiet,.l-part>span,.l-pill>span,.l-lists li>:first-child,.l-who{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.l-sum,.l-t>span,.l-t small,.l-quiet,.l-part>span,.l-pill>span,.l-lists li>:first-child,.l-who{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .l-link,.l-t small,.l-quiet,.l-row time,.l-dim,.l-more,.l-note{font-size:12px;color:var(--c-muted)}
 .l-hd,.l-lists li,.l-detail footer{display:flex;align-items:center}
-.l-hd{height:28px;padding:0 var(--l-pad);border-bottom:1px solid var(--c-line)}
-.l-hd .scout-mark{width:16px;height:16px;margin-right:10px;opacity:.85}
-.l-sum{flex:1;margin-right:12px;font-size:12.5px;font-weight:450}
+.l-hd{height:28px;padding:0 var(--l-pad) 2px;margin-bottom:2px;border-bottom:1px solid var(--c-line)}
+.l-hd .scout-mark{width:15px;height:15px;margin-right:9px;opacity:.9}
+.l-sum{flex:1;margin-right:12px;font-size:12.5px;font-weight:500}
 .l-link{flex:none;white-space:nowrap}
 .l-link:hover,.l-jump:hover,.l-more:hover{color:var(--c-ink)}
 .l-main{color:var(--c-ink);font-weight:500}
 .l-main:hover{text-decoration:underline;text-underline-offset:3px}
-.l-go{width:7px;height:7px;margin-left:1px;fill:none;stroke:currentColor;stroke-width:1.2}
+.l-go{width:7px;height:7px;margin-left:2px;fill:none;stroke:currentColor;stroke-width:1.25}
 .l-chev{width:5px;height:5px;margin:0 2px 2px;border-right:1.4px solid;border-bottom:1.4px solid;rotate:45deg;opacity:.45;transition:rotate .14s,opacity .12s}
 :is(.l-row:hover,.l-open>.l-row,.l-more:hover) .l-chev{opacity:.95}
 .l-open>.l-row .l-chev,.l-less .l-chev{rotate:225deg;margin-bottom:-2px}
-.l-hd+.l-rows{padding-top:3px}
 .l-item{position:relative}
-.l-row{display:grid;grid-template-columns:16px minmax(0,1.25fr) minmax(0,1fr) 52px 12px;align-items:center;gap:10px;height:28px;padding:0 var(--l-pad);border-radius:6px;transition:background .12s}
+.l-item+.l-item::before{content:"";position:absolute;top:0;left:36px;right:var(--l-pad);height:1px;background:color-mix(in srgb,var(--c-line) 55%,transparent);pointer-events:none}
+:is(.l-item:hover,.l-open)::before,:is(.l-item:hover,.l-open)+.l-item::before{opacity:0}
+.l-row{display:grid;grid-template-columns:18px minmax(110px,1.15fr) minmax(0,1fr) minmax(30px,auto) 12px;align-items:center;gap:10px;height:30px;padding:0 var(--l-pad);border-radius:6px;transition:background .12s}
 .l-row:hover,.l-open>.l-row,div.l-more:hover{background:var(--c-hover)}
-.l-t,.l-now{display:flex;min-width:0}
-.l-t{gap:8px}
-.l-t small{flex:none;display:none}
+.l-t,.l-now{display:flex;align-items:baseline;min-width:0}
+.l-t{gap:7px}
+.l-t>span{font-weight:450}
+.l-t small{flex:none;max-width:112px;display:none}
 .m-cancelled .l-t{color:var(--c-muted)}
-.l-now{font-size:12px}
+.l-now{justify-content:flex-end;text-align:right;font-size:12px}
 :is(.m-failed,.m-blocked) .l-quiet{color:var(--c-bad)}
 .l-part,.l-pill,.l-lists li>b,.l-more{display:inline-flex;align-items:center;gap:6px}
 .l-part,.l-pill{min-width:0}
@@ -80,29 +83,31 @@ body{font:var(--fs)/1.45 var(--sans);font-feature-settings:"ss01","cv11";color:v
 .l-wait{flex:none;width:6px;height:6px;border-radius:50%;background:var(--c-warn)}
 .l-row time{text-align:right;white-space:nowrap}
 :is(.m-working,.m-part,.m-waiting) .l-row time{color:var(--c-ink)}
-.l-jump{position:absolute;top:0;right:22px;display:grid;place-items:center end;width:28px;height:28px;padding-right:4px;opacity:0;color:var(--c-muted)}
+.l-jump{position:absolute;top:0;right:24px;display:grid;place-items:center end;width:28px;height:30px;padding-right:4px;opacity:0;color:var(--c-muted)}
 .l-jump .l-go{width:8px;height:8px}
 .l-row:hover+.l-jump,.l-jump:is(:hover,:focus-visible){opacity:1}
 .l-item:has(.l-row:hover,.l-jump:is(:hover,:focus-visible))>.l-row:has(+.l-jump) time{opacity:0}
-.l-coin{position:relative;display:block;width:16px;height:16px;color:var(--tint,var(--c-ink))}
-.l-coin>span{display:grid;place-items:center;height:100%;border-radius:30%;background:color-mix(in srgb,var(--c-ink) 6%,var(--c-bg));box-shadow:0 0 0 1px var(--c-line2)}
-.l-coin>span svg{display:block;width:9px;height:9px;fill:currentColor}
-.l-coin b{font:600 9px/1 var(--mono)}
-.l-coin::before,.l-coin::after{content:"";position:absolute;inset:-2.5px;border:1px solid transparent;border-radius:7px;pointer-events:none}
+.l-coin{position:relative;display:block;width:18px;height:18px;color:var(--tint,var(--c-ink))}
+.l-coin>span{display:grid;place-items:center;height:100%;border-radius:30%;background:color-mix(in srgb,currentColor 9%,var(--c-bg));box-shadow:inset 0 0 0 1px color-mix(in srgb,currentColor 22%,var(--c-line2))}
+.l-coin>span svg{display:block;width:10px;height:10px}
+.l-coin>span svg:not(.scout-mark){fill:currentColor}
+.l-coin b{font:600 9.5px/1 var(--mono)}
+.l-coin::before,.l-coin::after{content:"";position:absolute;inset:-2.5px;border:1px solid transparent;border-radius:7.5px;pointer-events:none}
+.m-starting .l-coin::before{border-color:color-mix(in srgb,currentColor 26%,transparent)}
 :is(.m-working,.m-part) .l-coin::before{border-color:color-mix(in srgb,currentColor 40%,transparent)}
-:is(.m-working,.m-part) .l-coin::after{inset:-3px;border:0;padding:1.5px;border-radius:7.5px;background:conic-gradient(from var(--sweep),transparent 0 240deg,currentColor 345deg,transparent);mask:linear-gradient(#000 0 0) content-box exclude,linear-gradient(#000 0 0);animation:l-orbit 2.4s linear var(--l-phase,0ms) infinite}
+:is(.m-working,.m-part) .l-coin::after{inset:-3px;border:0;padding:1.5px;border-radius:8px;background:conic-gradient(from var(--sweep),transparent 0 240deg,currentColor 345deg,transparent);mask:linear-gradient(#000 0 0) content-box exclude,linear-gradient(#000 0 0);animation:l-orbit 2.4s linear var(--l-phase,0ms) infinite}
 .m-waiting .l-coin::before{border:1.5px solid var(--c-warn)}
 .m-failed .l-coin::before{border:1.5px solid var(--c-bad)}
-:is(.m-starting,.m-cancelled) .l-coin>span{opacity:.5}
-.l-notch,.l-stop,.l-tick,.l-block{position:absolute;right:-4px;bottom:-4px;border:1.5px solid var(--c-bg);border-radius:50%}
+.m-cancelled .l-coin>span{opacity:.5}
+.l-notch,.l-stop,.l-tick,.l-block{position:absolute;right:-3.5px;bottom:-3.5px;border:1.5px solid var(--c-bg);border-radius:50%}
 .l-notch,.l-stop{width:9px;height:9px;background:var(--c-muted)}
 .l-notch{background:var(--c-warn)}
 .l-tick,.l-block{width:11px;height:11px;fill:none;stroke:var(--c-bg);stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round;background:var(--c-ok)}
 .l-block{background:linear-gradient(transparent 3px,var(--c-bg) 0 5px,transparent 0) center/5px 8px no-repeat,var(--c-bad)}
 @keyframes l-orbit{to{--sweep:360deg}}
-.l-detail{display:grid;gap:10px;padding:6px var(--l-pad) 12px 32px;font-size:12px;line-height:18px;overflow-wrap:anywhere}
+.l-detail{display:grid;gap:8px;padding:6px var(--l-pad) 10px 36px;font-size:12px;line-height:18px;overflow-wrap:anywhere}
 .l-q{font-size:13px;max-width:68ch}
-.l-said{max-width:68ch;white-space:pre-wrap;display:-webkit-box;-webkit-line-clamp:6;-webkit-box-orient:vertical;overflow:hidden}
+.l-said{max-width:68ch;color:var(--c-ink);white-space:pre-wrap;display:-webkit-box;-webkit-line-clamp:6;-webkit-box-orient:vertical;overflow:hidden}
 .l-lists{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,220px),1fr));gap:10px 28px}
 .l-lists h4{font-size:11px;color:var(--c-muted)}
 .l-lists li,.l-detail footer{gap:12px}
@@ -111,10 +116,10 @@ body{font:var(--fs)/1.45 var(--sans);font-feature-settings:"ss01","cv11";color:v
 .l-lists li>:last-child{flex:none}
 .l-lists li>b{max-width:60%;color:var(--c-ink);font-weight:500}
 .l-who{flex:1}
-.l-more{height:26px;margin:2px 0 0 24px;padding:0 8px;border-radius:6px}
-.l-note{display:flex;gap:10px;margin:0;line-height:16px}
-@container ledger (min-width:600px){.l-t small{display:block}.l-name{display:none}}
-@container ledger (max-width:480px){.l-row{grid-template-columns:16px minmax(0,1fr) 48px 12px}:is(.m-waiting,.m-part,.m-failed,.m-blocked)>.l-row{grid-template-columns:16px minmax(0,1fr) fit-content(46%) 48px 12px}:is(.m-working,.m-starting,.m-done,.m-cancelled) .l-now,.l-lead{display:none}}
+.l-more{height:26px;margin:2px 0 0 28px;padding:0 8px;border-radius:6px}
+.l-note{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:5px 10px;line-height:18px}
+@container ledger (min-width:420px){.l-t small{display:block}.l-name{display:none}}
+@container ledger (max-width:460px){.l-row{grid-template-columns:18px minmax(0,1fr) minmax(30px,auto) 12px}:is(.m-waiting,.m-part,.m-failed,.m-blocked)>.l-row{grid-template-columns:18px minmax(0,1fr) fit-content(46%) minmax(30px,auto) 12px}:is(.m-working,.m-starting,.m-done,.m-cancelled) .l-now,.l-lead{display:none}}
 @media (hover:none){.l-jump{display:none}.l-row{height:40px}}
 @media (prefers-reduced-motion:reduce){.l-item .l-coin::after{animation:none}.l-row,.l-chev{transition:none}}
 </style>
@@ -196,7 +201,7 @@ class App {
 	}
 	async connect() {
 		if (this.connected)
-			throw new Error("App is already connected. Call close() before connecting again.");
+			throw new Error("Already connected");
 		this.connected = true;
 		window.addEventListener("message", this.listener);
 		try {
@@ -209,7 +214,7 @@ class App {
 				}
 			});
 			if (result === undefined)
-				throw new Error(`Server sent invalid initialize result: ${result}`);
+				throw new Error("Invalid initialize result");
 			this.hostCapabilities = result.hostCapabilities;
 			this.hostInfo = result.hostInfo;
 			this.hostContext = result.hostContext;
@@ -231,9 +236,8 @@ class App {
 		}
 	}
 	callServerTool(params, options) {
-		if (typeof params === "string") {
-			throw new Error(`callServerTool() expects an object as its first argument, but received a string ("${params}"). Did you mean: callServerTool({ name: "${params}", arguments: { ... } })?`);
-		}
+		if (typeof params === "string")
+			throw new Error("callServerTool expects { name, arguments }");
 		return this.request({ method: "tools/call", params }, undefined, { onprogress: () => {}, resetTimeoutOnProgress: true, ...options });
 	}
 	sendMessage(params, options) {
@@ -321,17 +325,13 @@ class App {
 			this.receiveRequest(id, message.method, message.params);
 		} else if (typeof message.method === "string" && !("id" in message)) {
 			this.receiveNotification(message.method, message.params);
-		} else {
-			console.error("Failed to parse message", message);
 		}
 	}
 	receiveResponse(message) {
 		const id = Number(message.id);
 		const request = this.pending.get(id);
-		if (!request) {
-			console.error(`Received a response for an unknown message ID: ${JSON.stringify(message)}`);
+		if (!request)
 			return;
-		}
 		if ("result" in message) {
 			request.resolve(normalizeResult(request.method, message.result));
 			return;
@@ -355,7 +355,7 @@ class App {
 			try {
 				this.dispatch(method, params);
 			} catch (error) {
-				console.error(`Uncaught error in notification handler: ${error}`);
+				console.error(error);
 			}
 		});
 	}
@@ -389,10 +389,8 @@ class App {
 		const { progressToken, ...progress } = params;
 		const id = Number(progressToken);
 		const request = this.pending.get(id);
-		if (!request?.onprogress) {
-			console.error(`Received a progress notification for an unknown token: ${JSON.stringify(params)}`);
+		if (!request?.onprogress)
 			return;
-		}
 		if (request.resetTimeoutOnProgress) {
 			clearTimeout(request.timer);
 			request.timer = setTimeout(() => request.cancel(new BridgeError("REQUEST_TIMEOUT", "Request timed out")), request.timeout);
@@ -775,17 +773,18 @@ var HARNESS_MARKS = {
 var ARROW = `<svg class="l-go" viewBox="0 0 8 8" aria-hidden="true"><path d="M1 7 7.4.6M2.4.6h5v5"/></svg>`;
 var CHEV = `<i class="l-chev" aria-hidden="true"></i>`;
 var ctrl = (key, label, cls, body, attrs = "") => `<div class="${cls}" data-key="${esc(key)}" role="${/^(?:open:|scout|answer)/.test(key) ? "link" : "button"}" tabindex="0" aria-label="${esc(label)}"${attrs}>${body}</div>`;
-var hLabel = (r) => {
-	const k = harnessKey(r.harness);
-	return k ? harnessName(k) : r.harness;
+var hLabel = (r) => r.harness === "scout" ? "Operator" : r.harness === "channel" ? "Channel" : harnessName(harnessKey(r.harness) ?? "") || r.harness;
+var actorOf = (r) => {
+	const t = r.actor === undefined ? r.name : r.actor;
+	return t && t !== r.title ? t : r.project !== r.title ? r.project ?? null : null;
 };
-var actorOf = (r) => r.actor === undefined ? r.name : r.actor;
 var openWork = (r, cls, body) => r.workUrl || r.followUrl ? ctrl(`open:${r.key}`, `Open work: ${r.title}`, cls, body) : "";
 function coin(r) {
-	const g = HARNESS_MARKS[harnessKey(r.harness) ?? ""];
+	const sp = r.harness === "scout" ? scoutMark() : r.harness === "channel" ? "<b>#</b>" : null;
+	const g = sp ? undefined : HARNESS_MARKS[harnessKey(r.harness) ?? ""];
 	const badge = r.mark === "part" ? `<i class="l-notch"></i>` : r.mark === "done" ? `<svg class="l-tick" viewBox="0 0 10 10"><path d="M2.4 5.3 4.3 7.1 7.7 3.2"/></svg>` : r.mark === "blocked" ? `<i class="l-block"></i>` : r.mark === "cancelled" ? `<i class="l-stop"></i>` : "";
 	const init = (r.harness ?? r.actor ?? (r.name ?? "").replace(/^scout-(?:platform-)?|^project-/i, "")).trim().slice(0, 1).toUpperCase() || "S";
-	return `<span class="l-coin"${g?.tint ? ` style="--tint:${g.tint}"` : ""}><span>${g?.svg ?? `<b>${esc(init)}</b>`}</span>${badge}</span>`;
+	return `<span class="l-coin"${g?.tint ? ` style="--tint:${g.tint}"` : ""}><span>${sp ?? g?.svg ?? `<b>${esc(init)}</b>`}</span>${badge}</span>`;
 }
 function status(r) {
 	if (r.mark !== "waiting" && r.mark !== "part")
@@ -796,8 +795,9 @@ function detail(r, v, now) {
 	const asks = r.questions.map((q) => `<div class="l-q"><p>${esc(q.text)}</p><p class="l-dim">${esc([q.options.join(" / "), q.since && `waiting ${span(q.since, now)}`].filter(Boolean).join(" · "))}</p>${v.web ? ctrl("answer", "Answer in Scout", "l-link l-main", `Answer in Scout ${ARROW}`) : ""}</div>`).join("");
 	const sec = (n, items) => items.length ? `<section><h4>${n}</h4><ul>${items.join("")}</ul></section>` : "";
 	const lists = sec("Parts", r.parts.map((p) => `<li><span>${esc(p.label)}</span>${p.waits ? `<b><i class="l-wait"></i>${esc([p.state, span(p.since, now)].filter(Boolean).join(" · "))}</b>` : `<span>${esc(p.state)}</span>`}</li>`)) + sec("Latest", r.latest.map((s) => `<li><span>${esc(s.text)}</span><time>${span(s.ts, now)}</time></li>`));
-	const who = [hLabel(r), r.host, r.flightId?.split("-").at(-1)?.slice(-6), v.build].filter(Boolean).join(" · ");
-	return `<div class="l-detail">${asks}` + (r.wait ? `<p class="l-q">${esc(r.wait.text)}${r.wait.since ? ` <span class="l-dim">· ${span(r.wait.since, now)}</span>` : ""}</p>` : "") + (r.said ? `<p class="l-said">${esc(r.said)}</p>` : "") + (lists ? `<div class="l-lists">${lists}</div>` : "") + (v.notice ? `<p class="l-dim" role="status">${esc(v.notice)}</p>` : "") + `<footer><span class="l-who">${r.name ? `<span${r.name !== actorOf(r) ? "" : ' class="l-name"'}>${esc(r.name)} · </span>` : ""}${esc(who)}</span>` + (r.canCancel && r.flightId && v.canCall ? ctrl(`cancel:${r.flightId}`, `Cancel ${r.title}`, "l-link", v.cancelling ? "Cancelling…" : "Cancel") : "") + openWork(r, "l-link l-main", `Open work ${ARROW}`) + "</footer></div>";
+	const tag = actorOf(r), id = (r.flightId ?? (r.key.startsWith("note:") ? r.key.slice(5) : null))?.split("-").at(-1)?.slice(-6);
+	const who = [hLabel(r), r.project && r.project !== tag && r.project !== r.title ? r.project : null, r.host, id, v.build].filter(Boolean).join(" · ");
+	return `<div class="l-detail">${asks}` + (r.wait ? `<p class="l-q">${esc(r.wait.text)}${r.wait.since ? ` <span class="l-dim">· ${span(r.wait.since, now)}</span>` : ""}</p>` : "") + (r.said ? `<p class="l-said">${esc(r.said)}</p>` : "") + (lists ? `<div class="l-lists">${lists}</div>` : "") + (v.notice ? `<p class="l-dim" role="status">${esc(v.notice)}</p>` : "") + `<footer><span class="l-who">${r.name ? `<span${r.name !== tag ? "" : ' class="l-name"'}>${esc(r.name)} · </span>` : ""}${esc(who)}</span>` + (r.canCancel && r.flightId && v.canCall ? ctrl(`cancel:${r.flightId}`, `Cancel ${r.title}`, "l-link", v.cancelling ? "Cancelling…" : "Cancel") : "") + openWork(r, "l-link l-main", `${r.workUrl ? "Open work" : "Open in Scout"} ${ARROW}`) + "</footer></div>";
 }
 function line(r, v, now) {
 	const open = v.open === r.key, actor = actorOf(r);
@@ -845,30 +845,33 @@ var str = (v) => typeof v === "string" && v.trim() ? v.trim() : null;
 var num = (v) => typeof v === "number" && Number.isFinite(v) ? v : null;
 var obj = (v) => v && typeof v === "object" ? v : {};
 var pick = (...vals) => vals.map(str).find(Boolean) ?? null;
-var MARKS = { running: "working", waiting: "waiting", completed: "done", failed: "failed", cancelled: "cancelled" };
-function ownRow(sc) {
-	const fl = obj(sc.flight), meta = obj(fl.metadata);
-	const mark = MARKS[String(sc.phase ?? fl.phase ?? sc.state ?? fl.state)] ?? "starting";
-	const status = mark === "starting" ? "Sent" : mark[0].toUpperCase() + mark.slice(1);
-	const target = pick(sc.targetAgentId, obj(sc.ids).targetAgentId, fl.targetAgentId);
-	const name = (target?.startsWith("session-") ? pick(sc.targetDisplayName, meta.targetDisplayName) : target)?.split(".")[0] ?? null;
+var MARKS = { running: "working", waiting: "waiting", completed: "done", failed: "failed", ambiguous: "failed", cancelled: "cancelled" };
+function ownRow(sc, rawMeta, fallbackAt) {
+	const m = obj(rawMeta);
+	if (str(m.key) && str(m.title))
+		return { ...m, since: num(m.since) ?? fallbackAt ?? null };
+	const fl = obj(sc.flight), meta = obj(fl.metadata), ids = obj(sc.ids);
+	const id = pick(sc.flightId, ids.flightId, fl.id, obj(sc.topology).members?.[0]?.flightId);
+	const msg = !id && sc.ok !== false ? pick(ids.messageId) : null;
+	const mark = sc.ok === false ? "failed" : msg ? "done" : MARKS[String(sc.phase ?? fl.phase ?? sc.state ?? fl.state)] ?? "starting";
+	const target = pick(sc.targetAgentId, ids.targetAgentId, fl.targetAgentId), err = pick(obj(sc.error).message, sc.error, fl.error);
+	const name = (target && !/^session-|^flat-|[0-9a-f]{8}-/i.test(target) ? target : pick(sc.targetDisplayName, meta.targetDisplayName))?.split(".")[0] ?? null;
 	const title = pick(sc.title, fl.title, meta.title);
-	const id = pick(sc.flightId, obj(sc.ids).flightId, fl.id, obj(sc.topology).members?.[0]?.flightId);
 	return {
-		key: id ?? "task",
+		key: id ?? (msg ? `note:${msg}` : "task"),
 		flightId: id,
 		title: title ?? name ?? "Scout task",
 		name: title ? name : null,
-		harness: pick(sc.harness, obj(meta.dispatchAck).harness, meta.harness),
+		harness: pick(sc.harness, obj(meta.dispatchAck).harness, meta.harness, /^flat-([a-z0-9-]+?)-/i.exec(target ?? "")?.[1]),
 		host: null,
 		mark,
-		status,
+		status: mark === "failed" ? err ?? "Failed" : msg ? "FYI sent" : mark === "starting" ? "Sent" : mark[0].toUpperCase() + mark.slice(1),
 		lead: null,
 		onYou: false,
-		since: num(sc.completedAt ?? fl.completedAt ?? sc.startedAt ?? fl.startedAt),
+		since: num(sc.completedAt ?? fl.completedAt ?? sc.startedAt ?? fl.startedAt) ?? fallbackAt ?? null,
 		canCancel: false,
 		wait: null,
-		said: isEnded(mark) ? pick(sc.output, fl.output, sc.error, fl.error) : null,
+		said: isEnded(mark) ? pick(sc.output, fl.output, sc.reply, err) : null,
 		parts: [],
 		questions: [],
 		latest: [],
@@ -1015,14 +1018,15 @@ async function poll() {
 	schedule();
 }
 function hydrate(result) {
-	at = num(obj(result._meta)["openscout/card-at"]) ?? at;
+	const meta = obj(result._meta);
+	at = num(meta["openscout/card-at"]) ?? at;
 	if (result.isError) {
 		failure = { text: resultText(result, 240) || "Scout did not answer.", down: runtimeUnavailable(result) };
 		return paint();
 	}
 	failure = null;
-	const own = ownRow(obj(result.structuredContent));
-	flightId = own.flightId ?? flightId;
+	const own = ownRow(obj(result.structuredContent), meta["openscout/card-row"], at);
+	flightId = own.flightId ?? (own.key.startsWith("note:") ? own.key : null) ?? flightId;
 	if (!rows.length)
 		rows = [own];
 	paint();

@@ -1,6 +1,7 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 
 import type { BrokerJsonRequest } from "../lib/core/broker/request.ts";
+import type { LedgerCards } from "./apps/ledger-cards.ts";
 import type { BoardToolDeps } from "./tools/board-tools.ts";
 import type { ScoutQueryGrant } from "./local-tool-profile.ts";
 import type { ScoutMcpDependencies, ScoutMcpSessionScope } from "./schemas.ts";
@@ -53,4 +54,5 @@ export interface McpServerContext {
     currentDirectory: string,
   ) => Promise<McpAliasCaller>;
   readonly boardReadDeps: Pick<BoardToolDeps, "readBoard" | "resolveWorkUrl">;
+  readonly ledgerCards?: LedgerCards;
 }

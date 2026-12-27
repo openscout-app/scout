@@ -20,18 +20,19 @@ const ARROW = `<svg class="l-go" viewBox="0 0 8 8" aria-hidden="true"><path d="M
 const CHEV = `<i class="l-chev" aria-hidden="true"></i>`;
 const ctrl = (key: string, label: string, cls: string, body: string, attrs = "") =>
   `<div class="${cls}" data-key="${esc(key)}" role="${/^(?:open:|scout|answer)/.test(key) ? "link" : "button"}" tabindex="0" aria-label="${esc(label)}"${attrs}>${body}</div>`;
-const hLabel = (r: LedgerRow) => { const k = harnessKey(r.harness); return k ? harnessName(k) : r.harness; };
-const actorOf = (r: LedgerRow) => (r.actor === undefined ? r.name : r.actor);
+const hLabel = (r: LedgerRow) => r.harness === "scout" ? "Operator" : r.harness === "channel" ? "Channel" : harnessName(harnessKey(r.harness) ?? "") || r.harness;
+const actorOf = (r: LedgerRow) => { const t = r.actor === undefined ? r.name : r.actor; return t && t !== r.title ? t : r.project !== r.title ? r.project ?? null : null; };
 const openWork = (r: LedgerRow, cls: string, body: string) => (r.workUrl || r.followUrl ? ctrl(`open:${r.key}`, `Open work: ${r.title}`, cls, body) : "");
 
 function coin(r: LedgerRow): string {
-  const g = HARNESS_MARKS[harnessKey(r.harness) ?? ""];
+  const sp = r.harness === "scout" ? scoutMark() : r.harness === "channel" ? "<b>#</b>" : null;
+  const g = sp ? undefined : HARNESS_MARKS[harnessKey(r.harness) ?? ""];
   const badge = r.mark === "part" ? `<i class="l-notch"></i>`
     : r.mark === "done" ? `<svg class="l-tick" viewBox="0 0 10 10"><path d="M2.4 5.3 4.3 7.1 7.7 3.2"/></svg>`
     : r.mark === "blocked" ? `<i class="l-block"></i>`
     : r.mark === "cancelled" ? `<i class="l-stop"></i>` : "";
   const init = (r.harness ?? r.actor ?? (r.name ?? "").replace(/^scout-(?:platform-)?|^project-/i, "")).trim().slice(0, 1).toUpperCase() || "S";
-  return `<span class="l-coin"${g?.tint ? ` style="--tint:${g.tint}"` : ""}><span>${g?.svg ?? `<b>${esc(init)}</b>`}</span>${badge}</span>`;
+  return `<span class="l-coin"${g?.tint ? ` style="--tint:${g.tint}"` : ""}><span>${sp ?? g?.svg ?? `<b>${esc(init)}</b>`}</span>${badge}</span>`;
 }
 
 function status(r: LedgerRow): string {
@@ -44,15 +45,16 @@ function detail(r: LedgerRow, v: LedgerView, now: number): string {
   const sec = (n: string, items: string[]) => (items.length ? `<section><h4>${n}</h4><ul>${items.join("")}</ul></section>` : "");
   const lists = sec("Parts", r.parts.map((p) => `<li><span>${esc(p.label)}</span>${p.waits ? `<b><i class="l-wait"></i>${esc([p.state, span(p.since, now)].filter(Boolean).join(" · "))}</b>` : `<span>${esc(p.state)}</span>`}</li>`))
     + sec("Latest", r.latest.map((s) => `<li><span>${esc(s.text)}</span><time>${span(s.ts, now)}</time></li>`));
-  const who = [hLabel(r), r.host, r.flightId?.split("-").at(-1)?.slice(-6), v.build].filter(Boolean).join(" · ");
+  const tag = actorOf(r), id = (r.flightId ?? (r.key.startsWith("note:") ? r.key.slice(5) : null))?.split("-").at(-1)?.slice(-6);
+  const who = [hLabel(r), r.project && r.project !== tag && r.project !== r.title ? r.project : null, r.host, id, v.build].filter(Boolean).join(" · ");
   return `<div class="l-detail">${asks}`
     + (r.wait ? `<p class="l-q">${esc(r.wait.text)}${r.wait.since ? ` <span class="l-dim">· ${span(r.wait.since, now)}</span>` : ""}</p>` : "")
     + (r.said ? `<p class="l-said">${esc(r.said)}</p>` : "")
     + (lists ? `<div class="l-lists">${lists}</div>` : "")
     + (v.notice ? `<p class="l-dim" role="status">${esc(v.notice)}</p>` : "")
-    + `<footer><span class="l-who">${r.name ? `<span${r.name !== actorOf(r) ? "" : ' class="l-name"'}>${esc(r.name)} · </span>` : ""}${esc(who)}</span>`
+    + `<footer><span class="l-who">${r.name ? `<span${r.name !== tag ? "" : ' class="l-name"'}>${esc(r.name)} · </span>` : ""}${esc(who)}</span>`
     + (r.canCancel && r.flightId && v.canCall ? ctrl(`cancel:${r.flightId}`, `Cancel ${r.title}`, "l-link", v.cancelling ? "Cancelling…" : "Cancel") : "")
-    + openWork(r, "l-link l-main", `Open work ${ARROW}`) + "</footer></div>";
+    + openWork(r, "l-link l-main", `${r.workUrl ? "Open work" : "Open in Scout"} ${ARROW}`) + "</footer></div>";
 }
 
 function line(r: LedgerRow, v: LedgerView, now: number): string {
