@@ -4779,7 +4779,39 @@ export class SQLiteControlPlaneStore {
     return this.db.query(`SELECT 1 FROM ${table} WHERE id = ?1`).get(id) ? id : null;
   }
 
-  recordFlight(flight: FlightRecord, options: { preserveCurrent?: boolean; invocation?: InvocationRequest } = {}): ThreadEventEnvelope[] {
+  recordFlightBudgetUsage(flight: FlightRecord, invocation?: InvocationLinks): void {
+    if (!flight.metadata?.usage) return;
+    const usage = budgetUsageFromFlight(flight);
+    if (!usage) return;
+    let resolvedInvocation: InvocationLinks | undefined = invocation;
+    if (!resolvedInvocation && !this.spinePrimary) {
+      const parent = this.db.query<Pick<InvocationRow, "collaboration_record_id" | "message_id"
+        | "conversation_id" | "metadata_json" | "context_json">>(
+        `SELECT collaboration_record_id, message_id, conversation_id, metadata_json, context_json
+         FROM invocations WHERE id = ?1`,
+      ).get(flight.invocationId);
+      if (parent) {
+        resolvedInvocation = {
+          collaborationRecordId: parent.collaboration_record_id ?? undefined,
+          messageId: parent.message_id ?? undefined,
+          conversationId: parent.conversation_id ?? undefined,
+          context: parseJson(parent.context_json, undefined),
+          metadata: parseJson(parent.metadata_json, undefined),
+        };
+      }
+    }
+    if (resolvedInvocation) {
+      usage.workId ??= resolveInvocationCollaborationRecordId(resolvedInvocation) ?? invocationStringValue(resolvedInvocation, "workId");
+      usage.conversationId ??= resolvedInvocation.conversationId;
+      usage.messageId ??= resolvedInvocation.messageId;
+    }
+    this.recordHarnessUsage(usage);
+  }
+
+  recordFlight(
+    flight: FlightRecord,
+    options: { preserveCurrent?: boolean; invocation?: InvocationRequest; skipBudgetUsage?: boolean } = {},
+  ): ThreadEventEnvelope[] {
     let recorded = flight;
     // One transaction so the flight row and the invocation shadow can never
     // durably diverge — a crash between the two writes would otherwise leave
@@ -4847,29 +4879,8 @@ export class SQLiteControlPlaneStore {
         options.preserveCurrent ? 1 : 0,
       );
 
-      if (recorded.metadata?.usage) {
-        const usage = budgetUsageFromFlight(recorded);
-        if (usage) {
-          let invocation: InvocationLinks | undefined = options.invocation;
-          if (!invocation && !this.spinePrimary) {
-            const parent = this.db.query<Pick<InvocationRow, "collaboration_record_id" | "message_id"
-              | "conversation_id" | "metadata_json" | "context_json">>(
-              `SELECT collaboration_record_id, message_id, conversation_id, metadata_json, context_json
-               FROM invocations WHERE id = ?1`,
-            ).get(recorded.invocationId);
-            if (parent) invocation = {
-              collaborationRecordId: parent.collaboration_record_id ?? undefined,
-              messageId: parent.message_id ?? undefined, conversationId: parent.conversation_id ?? undefined,
-              context: parseJson(parent.context_json, undefined), metadata: parseJson(parent.metadata_json, undefined),
-            };
-          }
-          if (invocation) {
-            usage.workId ??= resolveInvocationCollaborationRecordId(invocation) ?? invocationStringValue(invocation, "workId");
-            usage.conversationId ??= invocation.conversationId;
-            usage.messageId ??= invocation.messageId;
-          }
-          this.recordHarnessUsage(usage);
-        }
+      if (!options.skipBudgetUsage) {
+        this.recordFlightBudgetUsage(recorded, options.invocation);
       }
 
       // Dual-write the flight's status onto the merged invocation record
@@ -5176,7 +5187,7 @@ export class SQLiteControlPlaneStore {
       writeTimestampMs(record.createdAt),
       writeTimestampMs(record.updatedAt),
     );
-    return this.recordThreadCollaborationEvent(record);
+    return this.spinePrimary ? [] : this.recordThreadCollaborationEvent(record);
   }
 
   recordCollaborationEvent(event: CollaborationEvent, purpose?: WorkWritePurpose): ThreadEventEnvelope[] {
@@ -5210,7 +5221,7 @@ export class SQLiteControlPlaneStore {
         metadata: event.metadata,
       },
     });
-    return this.recordThreadCollaborationEventAppend(event);
+    return this.spinePrimary ? [] : this.recordThreadCollaborationEventAppend(event);
   }
 
   listActivityItems(options: {
@@ -5266,6 +5277,8 @@ export class SQLiteControlPlaneStore {
   listCollaborationRecords(options: {
     conversationId?: string;
     includeThreads?: boolean;
+    /** Pre-resolved child thread conversation IDs (e.g. from Spine) so aux queries do not need aux `conversations`. */
+    threadConversationIds?: readonly string[];
     orderByCreatedAt?: boolean;
     afterCreatedAt?: number;
     orderByUpdatedAt?: boolean;
@@ -5313,43 +5326,66 @@ export class SQLiteControlPlaneStore {
       throw new Error("A creation-order cursor requires orderByCreatedAt=true, a valid integer timestamp, and a record ID.");
     }
 
-    const filters: string[] = [];
-    const values: Array<string | number> = [];
+    const auxFilters: string[] = [];
+    const auxValues: Array<string | number> = [];
+    const spineFilters: string[] = [];
+    const spineValues: Array<string | number> = [];
+    const pushBoth = (clause: (offset: number) => string, ...vals: Array<string | number>) => {
+      const auxOffset = auxValues.length;
+      auxValues.push(...vals);
+      auxFilters.push(clause(auxOffset));
+      const spineOffset = spineValues.length;
+      spineValues.push(...vals);
+      spineFilters.push(clause(spineOffset));
+    };
 
     if (options.conversationId) {
-      values.push(options.conversationId);
-      const slot = `?${values.length}`;
-      filters.push(options.includeThreads
-        ? `(conversation_id = ${slot} OR conversation_id IN (SELECT id FROM conversations WHERE kind = 'thread' AND parent_conversation_id = ${slot}))`
-        : `conversation_id = ${slot}`);
+      spineValues.push(options.conversationId);
+      const spineSlot = `?${spineValues.length}`;
+      spineFilters.push(options.includeThreads
+        ? `(conversation_id = ${spineSlot} OR conversation_id IN (SELECT id FROM conversation WHERE kind = 'thread' AND json_extract(data_json,'$.parentConversationId') = ${spineSlot}))`
+        : `conversation_id = ${spineSlot}`);
+
+      if (options.includeThreads && (options.threadConversationIds || spine)) {
+        const childIds = options.threadConversationIds ?? queryAll<{ id: string }, [string]>(
+          spine!,
+          `SELECT id FROM conversation WHERE kind = 'thread' AND json_extract(data_json,'$.parentConversationId') = ?1`,
+          options.conversationId,
+        ).map((row) => row.id);
+        const convIds = [options.conversationId, ...childIds];
+        const placeholders = convIds.map((id) => {
+          auxValues.push(id);
+          return `?${auxValues.length}`;
+        });
+        auxFilters.push(`conversation_id IN (${placeholders.join(", ")})`);
+      } else {
+        auxValues.push(options.conversationId);
+        const auxSlot = `?${auxValues.length}`;
+        auxFilters.push(options.includeThreads
+          ? `(conversation_id = ${auxSlot} OR conversation_id IN (SELECT id FROM conversations WHERE kind = 'thread' AND parent_conversation_id = ${auxSlot}))`
+          : `conversation_id = ${auxSlot}`);
+      }
     }
     if (options.afterCreatedAt != null) {
-      values.push(options.afterCreatedAt, options.afterId!);
-      filters.push(`(created_at, id) > (?${values.length - 1}, ?${values.length})`);
+      pushBoth((o) => `(created_at, id) > (?${o + 1}, ?${o + 2})`, options.afterCreatedAt, options.afterId!);
     }
     if (options.afterUpdatedAt != null && (options.updatedAfter == null || options.afterUpdatedAt >= options.updatedAfter)) {
-      values.push(options.afterUpdatedAt, options.afterId!);
-      filters.push(`(updated_at, id) > (?${values.length - 1}, ?${values.length})`);
+      pushBoth((o) => `(updated_at, id) > (?${o + 1}, ?${o + 2})`, options.afterUpdatedAt, options.afterId!);
     } else if (options.updatedAfter != null) {
-      values.push(options.updatedAfter);
-      filters.push(`updated_at >= ?${values.length}`);
+      pushBoth((o) => `updated_at >= ?${o + 1}`, options.updatedAfter);
     }
 
     if (options.kind) {
-      filters.push(`kind = ?${values.length + 1}`);
-      values.push(options.kind);
+      pushBoth((o) => `kind = ?${o + 1}`, options.kind);
     }
     if (options.state) {
-      filters.push(`state = ?${values.length + 1}`);
-      values.push(options.state);
+      pushBoth((o) => `state = ?${o + 1}`, options.state);
     }
     if (options.ownerId) {
-      filters.push(`owner_id = ?${values.length + 1}`);
-      values.push(options.ownerId);
+      pushBoth((o) => `owner_id = ?${o + 1}`, options.ownerId);
     }
     if (options.nextMoveOwnerId) {
-      filters.push(`next_move_owner_id = ?${values.length + 1}`);
-      values.push(options.nextMoveOwnerId);
+      pushBoth((o) => `next_move_owner_id = ?${o + 1}`, options.nextMoveOwnerId);
     }
 
     const limit = options.limit ?? 200;
@@ -5358,20 +5394,19 @@ export class SQLiteControlPlaneStore {
       : options.orderByUpdatedAt
         ? "ORDER BY updated_at ASC, id ASC"
         : "ORDER BY updated_at DESC, id DESC";
-    const page = (select: string, extra: string[] = []) => {
+    const pageFor = (filters: string[], valueCount: number, select: string, extra: string[] = []) => {
       const where = [...filters, ...extra];
-      return [select, where.length ? "WHERE " + where.join(" AND ") : "", orderBy, `LIMIT ?${values.length + 1}`].join(" ");
+      return [select, where.length ? "WHERE " + where.join(" AND ") : "", orderBy, `LIMIT ?${valueCount + 1}`].join(" ");
     };
     const records = aux && !(spine && options.kind === "work_item")
-      ? queryAllDynamic<CollaborationRecordRow>(aux, page("SELECT * FROM collaboration_records",
-        spine ? ["kind = 'question'"] : []), [...values, limit]).map(buildCollaborationRecord) : [];
+      ? queryAllDynamic<CollaborationRecordRow>(aux, pageFor(auxFilters, auxValues.length, "SELECT * FROM collaboration_records",
+        spine ? ["kind = 'question'"] : []), [...auxValues, limit]).map(buildCollaborationRecord) : [];
     if (!spine || options.kind === "question") return records;
-    const sql = page(`SELECT id FROM (SELECT id, 'work_item' AS kind, status AS state, updated_at,
+    const sql = pageFor(spineFilters, spineValues.length, `SELECT id FROM (SELECT id, 'work_item' AS kind, status AS state, updated_at,
       json_extract(data_json,'$.createdAt') AS created_at, conversation_id,
       json_extract(data_json,'$.ownerId') AS owner_id, json_extract(data_json,'$.nextMoveOwnerId') AS next_move_owner_id
-      FROM work)`).replace("FROM conversations WHERE kind", "FROM conversation WHERE kind")
-      .replace("parent_conversation_id", "json_extract(data_json,'$.parentConversationId')");
-    for (const { id } of queryAllDynamic<{ id: string }>(spine, sql, [...values, limit])) {
+      FROM work)`);
+    for (const { id } of queryAllDynamic<{ id: string }>(spine, sql, [...spineValues, limit])) {
       records.push(spineWorkRecord(spine, id)!);
     }
     const key = options.orderByCreatedAt ? "createdAt" : "updatedAt";
