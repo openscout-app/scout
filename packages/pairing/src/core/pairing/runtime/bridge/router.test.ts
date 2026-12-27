@@ -72,6 +72,7 @@ function createCaller(
     deviceId?: string;
     secureTransport?: boolean;
     trustedPeer?: boolean;
+    peerScope?: "full" | "browser";
     reconnectRoom?: string;
     relayUrls?: string[];
   } = {},
@@ -82,6 +83,7 @@ function createCaller(
     deviceId: context.deviceId,
     secureTransport: context.secureTransport,
     trustedPeer: context.trustedPeer,
+    peerScope: context.peerScope,
     reconnectRoom: context.reconnectRoom,
     relayUrls: context.relayUrls,
   });
@@ -484,5 +486,45 @@ describe("pairing transcript pages", () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe("browser-scoped device key restrictions", () => {
+  test("browser-paired peers are denied all terminal and remote desktop procedures while keeping safe session queries", async () => {
+    const stub = createBridgeStub();
+    const browser = createCaller(stub.bridge, {
+      deviceId: "browser-dev-1",
+      secureTransport: true,
+      trustedPeer: true,
+      peerScope: "browser",
+    });
+
+    const deniedCalls: Array<() => Promise<unknown>> = [
+      () => browser.mobile.terminalProvision({ sshPublicKey: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA test" }),
+      () => browser.mobile.terminalStatus(),
+      () => browser.mobile.terminalHandoffs(),
+      () => browser.mobile.terminalSessions(),
+      () => browser.mobile.answerTerminalPermission({ itemId: "item-1", version: 1, decision: "approve" }),
+      () => browser.mobile.remoteState(),
+      () => browser.mobile.remoteType({ text: "ls" }),
+      () => browser.mobile.remoteInsertText({ text: "ls" }),
+      () => browser.mobile.remoteTrackpad({ event: "click" }),
+      () => browser.mobile.remoteScreenFrame(),
+      () => browser.mobile.remoteApps(),
+      () => browser.mobile.remoteActivateApp({ name: "Finder" }),
+      () => browser.mobile.remotePasteImage({ base64: "AAAA", mimeType: "image/png" }),
+      () => browser.mobile.remoteDictate({ action: "status" }),
+    ];
+
+    for (const call of deniedCalls) {
+      await expect(call()).rejects.toMatchObject({
+        code: "FORBIDDEN",
+        message: "Terminal and remote desktop procedures are not available to browser-paired devices.",
+      });
+    }
+
+    // Safe non-terminal/non-remote reads remain allowed for browser-paired devices.
+    const status = await browser.bridgeStatus();
+    expect(status.sessions).toHaveLength(2);
   });
 });

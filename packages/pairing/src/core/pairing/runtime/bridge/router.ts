@@ -162,6 +162,8 @@ import { homedir } from "os";
 // Context
 // ---------------------------------------------------------------------------
 
+import type { TrustedPeerScope } from "@openscout/runtime/pairing-security";
+
 export interface BridgeContext {
   bridge: Bridge;
   cwd: string;
@@ -169,6 +171,7 @@ export interface BridgeContext {
   credentialBinding?: object;
   secureTransport?: boolean;
   trustedPeer?: boolean;
+  peerScope?: TrustedPeerScope;
   reconnectRoom?: string;
   relayUrls?: string[];
 }
@@ -212,11 +215,29 @@ const protectedMobileProcedure = procedure.use(({ ctx, next }) => {
   return next({ ctx });
 });
 
+const BROWSER_DENIED_MESSAGE = "Terminal and remote desktop procedures are not available to browser-paired devices.";
+
+const nativeDeviceProcedure = procedure.use(({ ctx, next }) => {
+  if (ctx.peerScope === "browser") {
+    throw new TRPCError({
+      code: "FORBIDDEN",
+      message: BROWSER_DENIED_MESSAGE,
+    });
+  }
+  return next({ ctx });
+});
+
 const remoteControlProcedure = procedure.use(({ ctx, next }) => {
   if (!ctx.secureTransport || !ctx.trustedPeer || !ctx.deviceId) {
     throw new TRPCError({
       code: "UNAUTHORIZED",
       message: "Remote control requires a trusted paired device over the encrypted bridge.",
+    });
+  }
+  if (ctx.peerScope === "browser") {
+    throw new TRPCError({
+      code: "FORBIDDEN",
+      message: BROWSER_DENIED_MESSAGE,
     });
   }
   let identity: ReturnType<typeof requireCredentialIdentity>;
@@ -1576,7 +1597,7 @@ const mobileRouter = t.router({
 
   // Recent terminal sessions. No params; the phone just asks for the recent
   // sessions and gets one flat row per registry record (most recent first).
-  terminalSessions: procedure
+  terminalSessions: nativeDeviceProcedure
     .input(z.object({}).optional())
     .query(async () => {
       return getScoutMobileTerminals();
@@ -1816,7 +1837,7 @@ const mobileRouter = t.router({
   // Approve / Deny a Claude permission prompt in a Herdr pane: presses the
   // dialog's Yes or No, only while the dialog the phone was shown (`version`)
   // is still up. Expected refusals return { ok: false }, not errors.
-  answerTerminalPermission: procedure
+  answerTerminalPermission: nativeDeviceProcedure
     .input(z.object({
       itemId: z.string(),
       version: z.number().int(),
@@ -1968,7 +1989,7 @@ const mobileRouter = t.router({
     }),
 
   // -- Terminal (in-app SSH/PTY) ------------------------------------------
-  terminalProvision: procedure
+  terminalProvision: nativeDeviceProcedure
     .input(z.object({ sshPublicKey: z.string(), deviceClass: z.string().optional() }))
     .mutation(async ({ input, ctx }) => {
       if (!ctx.secureTransport || !ctx.trustedPeer || !ctx.deviceId) {
@@ -1980,7 +2001,7 @@ const mobileRouter = t.router({
       return await provisionMobileTerminalAccess(input.sshPublicKey, ctx.deviceId, input.deviceClass, ctx.credentialBinding);
     }),
 
-  terminalStatus: procedure
+  terminalStatus: nativeDeviceProcedure
     .input(z.object({ sessionName: z.string() }).optional())
     .query(async ({ input, ctx }) => {
       if (!ctx.secureTransport || !ctx.trustedPeer || !ctx.deviceId) {
@@ -2001,7 +2022,7 @@ const mobileRouter = t.router({
 
   // Other terminal apps this host offers the device (Rex), each only after the
   // operator turned it on. Read-only: Scout never starts or configures them.
-  terminalHandoffs: procedure
+  terminalHandoffs: nativeDeviceProcedure
     .input(z.object({}).optional())
     .query(async ({ ctx }) => {
       if (!ctx.secureTransport || !ctx.trustedPeer || !ctx.deviceId) {

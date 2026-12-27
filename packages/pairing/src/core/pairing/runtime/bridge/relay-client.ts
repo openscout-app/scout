@@ -1,7 +1,7 @@
 import { createCredentialBinding } from "./credential-binding.ts";
 import { socketPressure } from "./socket-pressure.ts";
 import { loadManagedRelayCredential } from "./relay-credential.ts";
-import { pairingTrustOwner, isTrustedPeer } from "@openscout/runtime/pairing-security";
+import { pairingTrustOwner, isTrustedPeer, trustedPeerScope, type TrustedPeerScope } from "@openscout/runtime/pairing-security";
 import type { AdmitAccountDevice } from "../account-admission.ts";
 import { watchSharedScoutMessages } from "./broker-message-fanout.ts";
 // Relay client — connects the bridge OUTBOUND to a relay server.
@@ -101,6 +101,7 @@ interface RelayPeerState {
   transport: SecureTransport;
   deviceId?: string;
   trustedPeer?: boolean;
+  peerScope?: TrustedPeerScope;
   publicKey?: string;
   admitted?: boolean;
   awaitingAdmission?: AbortController;
@@ -435,6 +436,7 @@ export function connectToRelay(
             peer.publicKey = pubHex;
             peer.deviceId = pubHex.slice(0, 16);
             peer.trustedPeer = true;
+            peer.peerScope = kind === "account" ? "browser" : (trustedPeerScope(pubHex) ?? "full");
             peer.admitted = true;
           } catch (error) {
             sendRelayClose(clientId, 4003, "Untrusted peer");
@@ -519,7 +521,7 @@ export function connectToRelay(
       // Fulfillment is necessary, but a stale/withdrawn authority or a departed
       // transport still cannot publish trust. Use the canonical live gate.
       const opportunity = pairingTrustOwner().openPairingOpportunity(
-        qrPayload.room, Date.now() + 5_000, pubHex, authorityStamp,
+        qrPayload.room, Date.now() + 5_000, pubHex, authorityStamp, "browser",
       );
       try {
         if (!opportunity.admit(pubHex, qrPayload.room, live)) { reject(); return; }
@@ -527,6 +529,7 @@ export function connectToRelay(
       if (!live() || !isTrustedPeer(pubHex)) { reject(); return; }
       peer.awaitingAdmission = undefined;
       peer.trustedPeer = true;
+      peer.peerScope = "browser";
       peer.admitted = true;
       publishAdmittedPeer(peer, remotePublicKey);
     }).catch(() => { if (live()) reject(); });
@@ -671,7 +674,7 @@ export function connectToRelay(
   async function dispatchTRPC(
     req: any,
     send: (json: string) => void,
-    context: { credentialBinding?: object; deviceId?: string; secureTransport?: boolean; trustedPeer?: boolean; reconnectRoom?: string; relayUrls?: string[] } = {},
+    context: { credentialBinding?: object; deviceId?: string; secureTransport?: boolean; trustedPeer?: boolean; peerScope?: TrustedPeerScope; reconnectRoom?: string; relayUrls?: string[] } = {},
     subscriptions?: Map<string | number, AbortController>,
   ): Promise<void> {
     const { id, method, params } = req;
@@ -851,6 +854,7 @@ export function connectToRelay(
         credentialBinding: peer.credentialBinding,
         secureTransport: true,
         trustedPeer: peer.trustedPeer,
+        peerScope: peer.peerScope,
         reconnectRoom: options.reconnectRoom,
         relayUrls: [qrPayload.relay, ...(qrPayload.fallbackRelays ?? [])],
       }, peer.subscriptions));

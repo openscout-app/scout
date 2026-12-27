@@ -73,6 +73,8 @@ import {
   type SocketLike,
   type KeyPair,
   isTrustedPeer,
+  trustedPeerScope,
+  type TrustedPeerScope,
   bytesToHex,
 } from "../security/index.ts";
 
@@ -88,6 +90,7 @@ export interface BridgeContext {
   cwd: string;
   secureTransport?: boolean;
   trustedPeer?: boolean;
+  peerScope?: TrustedPeerScope;
 }
 
 // ---------------------------------------------------------------------------
@@ -111,6 +114,8 @@ interface SocketState {
   secureTransport?: boolean;
   /** True only when the phone key was already paired before this connection. */
   trustedPeer?: boolean;
+  /** Capability scope for trusted peers (e.g. browser-paired devices cannot call terminal/remote RPCs). */
+  peerScope?: TrustedPeerScope;
   /** Abort controller for the connection lifetime — aborts all subscriptions on close. */
   abortController: AbortController;
   /** Per-request abort controllers keyed by tRPC message id. */
@@ -900,6 +905,7 @@ export function startBridgeServerTRPC(options: {
                 state.deviceId = pubHex.slice(0, 16);
                 state.secureTransport = true;
                 state.trustedPeer = trusted;
+                state.peerScope = state.localService ? "full" : (trustedPeerScope(pubHex) ?? "full");
                 log.info(
                   "server-trpc",
                   `secure handshake complete (peer: ${pubHex.slice(0, 12)}..., trusted: ${trusted}, device: ${state.deviceId})`,
@@ -929,6 +935,7 @@ export function startBridgeServerTRPC(options: {
                   cwd: resolveCurrentDirectory(),
                   secureTransport: true,
                   trustedPeer: trusted,
+                  peerScope: state.peerScope,
                 };
                 state.ready = true;
 

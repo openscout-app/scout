@@ -26,7 +26,8 @@ import {reclaimCapsuleStaging, type CapsuleReclamationReceipt} from "./trust-rec
 export type {CapsuleReclamationReceipt} from "./trust-reclamation.js";
 import { deletePushSecret } from "./push-secrets.js";
 
-export type TrustedPeer = { publicKey: string; name?: string; pairedAt: string; lastSeen?: string };
+export type TrustedPeerScope = "full" | "browser";
+export type TrustedPeer = { publicKey: string; name?: string; pairedAt: string; lastSeen?: string; scope?: TrustedPeerScope };
 /** Authenticated authority id when bound; legacy physical id only for maintenance. */
 export type PairingRootIdentity = Readonly<{ path: string; id: string }>;
 export type PairingTrustOwnerOptions = {
@@ -136,10 +137,13 @@ function peersOf(value: unknown): TrustedPeer[] {
       || typeof peer.pairedAt !== "string" || peer.pairedAt.length > 128
       || (peer.name !== undefined && (typeof peer.name !== "string" || peer.name.length > 1024))
       || (peer.lastSeen !== undefined && (typeof peer.lastSeen !== "string" || peer.lastSeen.length > 128))
+      || (peer.scope !== undefined && peer.scope !== "full" && peer.scope !== "browser")
       || keys.has(peer.publicKey)) refuse("invalid_peers");
     keys.add(peer.publicKey);
     return { publicKey: peer.publicKey, pairedAt: peer.pairedAt,
-      ...(peer.name === undefined ? {} : {name: peer.name}), ...(peer.lastSeen === undefined ? {} : {lastSeen: peer.lastSeen}) };
+      ...(peer.name === undefined ? {} : {name: peer.name}),
+      ...(peer.lastSeen === undefined ? {} : {lastSeen: peer.lastSeen}),
+      ...(peer.scope === undefined ? {} : {scope: peer.scope}) };
   });
 }
 function fullKey(key: string) { if (!/^[0-9a-f]{64}$/.test(key)) refuse("full_key_required"); }
@@ -1512,8 +1516,15 @@ export class PairingTrustOwner {
   }
   /** Trusted local workflow only. Opening a window does not write authority.
    * Any intervening authority change cancels it; advisory lastSeen is excluded. */
-  openPairingOpportunity(room: string, expiresAt: number, expectedPublicKey?: string, expectedAuthorityStamp?: string): PairingOpportunity {
+  openPairingOpportunity(
+    room: string,
+    expiresAt: number,
+    expectedPublicKey?: string,
+    expectedAuthorityStamp?: string,
+    peerScope?: TrustedPeerScope,
+  ): PairingOpportunity {
     if (expectedPublicKey !== undefined) fullKey(expectedPublicKey);
+    if (peerScope !== undefined && peerScope !== "full" && peerScope !== "browser") refuse("invalid_pairing_opportunity");
     if (typeof room !== "string" || !room || room.length > 256 || !Number.isFinite(expiresAt) || expiresAt <= Date.now()
       || expiresAt - Date.now() > 300_000) refuse("invalid_pairing_opportunity");
     this.root(true);
@@ -1552,7 +1563,11 @@ export class PairingTrustOwner {
                 || stamp(root!, this.readyState(root!)) !== baseline) { closed = true; return false; }
               return true;
             }
-            const peer = {publicKey, pairedAt: new Date().toISOString()};
+            const peer: TrustedPeer = {
+              publicKey,
+              pairedAt: new Date().toISOString(),
+              ...(peerScope && peerScope !== "full" ? { scope: peerScope } : {}),
+            };
             const context = invocation ? this.contextFor(invocation) : undefined;
             this.mutateGuarded(state.revision, id, {type: "grant", peer}, context, () => {
               const current = this.readyState(root!);
