@@ -17,6 +17,7 @@ import {
   esc,
   group,
   header,
+  noRuntime,
   more,
   plural,
   resultText,
@@ -444,7 +445,7 @@ function draw(): string {
     case "hosts":
       return drawHosts(view);
     case "error": {
-      if (view.down) return card.noRuntime(view.what === "hosts" ? "Hosts" : view.what === "session" ? "Peek" : "Radar");
+      if (view.down) return noRuntime(card, view.what === "hosts" ? "Hosts" : view.what === "session" ? "Peek" : "Radar");
       const name = view.what === "hosts" ? "Hosts" : view.what === "session" ? "Session" : "Radar";
       const path = view.what === "hosts" ? "/hosts" : "/sessions";
       return header(name)

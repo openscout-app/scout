@@ -1814,9 +1814,10 @@ export function registerScoutMcpApps(
     {
       title: "Scout",
       description:
-        "Show a Scout overview: sessions that need the operator, sessions working, open decisions, recent previews and recent asks, with links into Scout.",
+        "Open the Scout Control Plane: live overview, Scout Board, Radar & session peek, operator decisions, and rooms/inbox, with zero-token in-panel switching.",
       inputSchema: z.object({
         limit: z.number().int().min(1).max(50).optional(),
+        tab: z.enum(["overview", "board", "radar", "decisions", "rooms"]).optional(),
       }),
       annotations: {
         readOnlyHint: true,
@@ -1826,13 +1827,16 @@ export function registerScoutMcpApps(
       },
       _meta: SCOUT_ARTIFACTS_TOOL_META,
     },
-    async ({ limit }) => {
+    async ({ limit, tab }) => {
       const capped = limit ?? 25;
-      const [shows, rawFlights, attention] = await Promise.all([
+      const [shows, rawFlights, attention, boardPreview] = await Promise.all([
         deps.listShows(capped).catch(() => [] as ScoutMcpAppShowSummary[]),
         deps.listRecentFlights(capped).catch(() => [] as ScoutMcpAppFlightSummary[]),
         deps.readAttention
           ? deps.readAttention().catch((): ScoutMcpAppAttention => ({ needsYou: null, working: null, decisions: null }))
+          : Promise.resolve(null),
+        deps.readBoard
+          ? deps.readBoard({ perColumn: 1 }).catch(() => null)
           : Promise.resolve(null),
       ]);
       const flights = rawFlights.map((f) => {
@@ -1869,10 +1873,23 @@ export function registerScoutMcpApps(
         };
       });
       const activeCount = flights.filter((f) => !f.terminal).length;
+      const rawBoardCounts = (boardPreview as { filterCounts?: { ready?: number; blocked?: number; claimed?: number }; board?: { id?: string; name?: string }; boards?: unknown[] } | null);
+      const boardSummary = rawBoardCounts?.filterCounts
+        ? {
+          boardId: rawBoardCounts.board?.id ?? null,
+          boardName: rawBoardCounts.board?.name ?? null,
+          boardCount: Array.isArray(rawBoardCounts.boards) ? rawBoardCounts.boards.length : 1,
+          ready: Number(rawBoardCounts.filterCounts.ready) || 0,
+          blocked: Number(rawBoardCounts.filterCounts.blocked) || 0,
+          claimed: Number(rawBoardCounts.filterCounts.claimed) || 0,
+        }
+        : null;
       const structuredContent = {
         generatedAt: Date.now(),
+        initialTab: tab ?? "overview",
         counts: { shows: shows.length, flights: flights.length, activeFlights: activeCount },
         attention,
+        boardSummary,
         shows,
         flights,
       };

@@ -1,5 +1,5 @@
 import type { CallToolResult } from "./host-bridge.ts";
-import { Card, esc, resultText, runtimeUnavailable } from "./card.ts";
+import { Card, esc, noRuntime, resultText, runtimeUnavailable } from "./card.ts";
 import { isEnded, type LedgerMark, type LedgerRow, type WorkLedger } from "./ledger-row.ts";
 import { ledgerHtml, noteHtml, stubHtml } from "./ledger-view.ts";
 import { workLink } from "./work-link.ts";
@@ -37,7 +37,7 @@ function ownRow(sc: Record<string, any>): LedgerRow {
 
 function draw(): string {
   document.documentElement.style.setProperty("--l-phase", `${-(Math.round(performance.now()) % 2400)}ms`);
-  if (failure) return failure.down ? card.noRuntime("Following an ask") : noteHtml(`Could not read this task. ${failure.text}`);
+  if (failure) return failure.down ? noRuntime(card, "Following an ask") : noteHtml(`Could not read this task. ${failure.text}`);
   if (place !== "listed") return place === "stub" ? stubHtml() : "";
   if (!rows.length) return noteHtml("Sending…");
   const b = card.build;

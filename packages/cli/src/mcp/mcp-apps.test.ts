@@ -554,8 +554,13 @@ describe("Scout MCP Apps (previews, task lifecycle, persistent panel)", () => {
       expect(tailHtml).toContain("Open work");
 
       const artifactsHtml = await page(SCOUT_ARTIFACTS_APP_URI);
-      expect(artifactsHtml).toContain("<title>Scout Overview</title>");
+      expect(artifactsHtml).toContain("<title>Scout</title>");
       expect(artifactsHtml).toContain("Needs you");
+      // Every view reads its own app-only tool; moving between them never asks the model.
+      for (const tool of ["artifact_view", "scout_board_snapshot", "scout_radar_snapshot", "scout_session_peek", "scout_decisions_snapshot", "scout_rooms_snapshot"]) {
+        expect(artifactsHtml).toContain(`"${tool}"`);
+      }
+      expect(artifactsHtml).not.toContain("Show my Scout radar");
       expect(artifactsHtml).not.toContain("Syncing…");
 
       const showHtml = await page(SCOUT_SHOW_PREVIEW_APP_URI);
@@ -1041,18 +1046,20 @@ describe("Scout MCP Apps (previews, task lifecycle, persistent panel)", () => {
   test("the pages stay small and readable for MCP Apps directory review", async () => {
     // Claude's directory review allows 2,048 KB per page and 2 MB for all
     // pages, and rejects scrambled code. Plugin review holds files over
-    // 256 KiB and minified code. The pages are small cards that share one
-    // frame, so each stays under 48 KiB and all of them under 320 KiB.
+    // 256 KiB and minified code. Single-view cards stay under 48 KiB; the
+    // five-view Control Plane (`artifacts.html`) stays under 72 KiB, and
+    // all nine pages combined stay under 360 KiB.
     let total = 0;
     for (const fileName of SCOUT_MCP_APP_HTML_FILES) {
       const html = await readScoutMcpAppHtml(fileName);
       const bytes = Buffer.byteLength(html, "utf8");
       total += bytes;
-      expect({ fileName, overBudget: bytes > 48 * 1024 }).toEqual({ fileName, overBudget: false });
+      const limit = fileName === "artifacts.html" ? 72 * 1024 : 48 * 1024;
+      expect({ fileName, overBudget: bytes > limit }).toEqual({ fileName, overBudget: false });
       const longestLine = Math.max(...html.split("\n").map((line) => line.length));
       expect({ fileName, longLine: longestLine > 2_500 }).toEqual({ fileName, longLine: false });
     }
-    expect(total).toBeLessThan(320 * 1024);
+    expect(total).toBeLessThan(360 * 1024);
   });
 
   test("scout_flight_tail forwards remote targetNodeId to readTailEvents when hostIsLocal is false", async () => {

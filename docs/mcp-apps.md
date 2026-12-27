@@ -22,9 +22,23 @@ All eight pages live in [`packages/cli/src/mcp/apps/`](../packages/cli/src/mcp/a
 | `ui://scout/decision.html` | `decision_read` | The first open operator decision: the question, why it is asked, and each option with what it does. A settled decision shows its answer. Discuss takes it to the chat; Open inbox goes to where Scout records the answer. |
 | `ui://scout/board.html` | `board_read` | Scout's own board filtered to Ready, Blocked or Claimed, with counts and five cards. Pick a ready card and Claim asks Claude to claim it for 15 minutes. `board_read` is in the `tasks` tool group, which every generated plugin loads. |
 | `ui://scout/show-preview.html` | `show` | Publications show the title, Show ID, first block and one question. Looks good replies in chat; Open page appears when there’s a URL. In Codex Canvas, only Send to chat sends feedback. Remove and restore show the ID, item count and outcome (dry run, applied or unchanged) without review actions. |
-| `ui://scout/artifacts.html` | `artifact_view` (`aux_pane` and `global` entrypoints) | An overview of this machine: how many sessions need the operator, how many are working, open decisions and previews, and the three latest asks and previews. |
+| `ui://scout/artifacts.html` | `artifact_view` (`aux_pane` and `global` entrypoints) | The Scout Control Plane: Overview, Board, Radar, Decisions and Rooms in one panel. See [The Control Plane](#the-control-plane). |
 
 Card results carry `_meta["openscout/build"]` (`live` or `dev`, and the version), which the card shows in its footer, and, where web links are enabled, `_meta["openscout/web"]`, the web origin of the instance that answered, so links open the right Scout. When the Scout runtime does not answer, the result carries `_meta["openscout/runtime"] = "unavailable"` and the card shows how to install and start Scout instead of an error.
+
+## The Control Plane
+
+`ui://scout/artifacts.html` is a panel rather than a card. It reads Scout through app-only tools, so changing view, filter, board or mode, opening a session brief and refreshing cost no model turn. Only Claim and Discuss send a message to the chat, and they are hidden where the host has no chat. `artifact_view` takes an optional `tab` to open a view directly.
+
+- **Overview** counts what needs the operator, what is working, open decisions and ready tasks. Each count opens its view. Asks and previews link to their Scout page.
+- **Board** lists Ready, Blocked or Claimed tasks of the chosen board, with the reason a task waits or the time left on its claim.
+- **Radar** lists sessions on this machine or across the fleet, and the machines themselves. A session opens its brief in place.
+- **Decisions** shows one open question in full, the other open ones under it, and the settled ones last.
+- **Rooms** shows the inbox, recent activity, or the rooms an agent listens to with unread counts.
+
+The panel fills a side pane or a full page, where the header and footer stay and the list scrolls. From 860px wide, an open row shows its detail beside the list. In a chat it stays a card of at most five rows that grows with its content. It treats the frame as a pane when the host reports `fullscreen`, or when the frame is at least 520px tall and taller than the card.
+
+Keys: `1` to `5` change view, `r` refreshes, and `Escape` closes an open row. A view that was read already draws at once, and is read again when it is over a minute old.
 
 ## The Work card
 
