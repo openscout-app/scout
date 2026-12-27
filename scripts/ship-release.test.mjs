@@ -16,6 +16,7 @@ import { dirname, join } from "node:path";
 import test from "node:test";
 import {
   findFootprintFailures,
+  PACKED_FOOTPRINT_BUDGETS,
   findCorePackedFilesFailures,
   SCOUT_INSTALL_DEPENDENCIES,
   SCOUT_OPTIONAL_DEPENDENCIES,
@@ -1463,15 +1464,19 @@ test("packed core rejects stale client assets, server shims and bundled app sour
 });
 
 test("Package limits still reject excess bytes and file growth", () => {
-  const oversized = findFootprintFailures("@openscout/scout", {
-    packedBytes: 26_000_001,
-    unpackedBytes: 60_000_001,
-    fileCount: 671,
-    fileSizes: new Map([["package/dist/scout-web-server.mjs", 103]]),
+  const name = "@openscout/scout";
+  const { maxPackedBytes, maxUnpackedBytes, maxFileCount } = PACKED_FOOTPRINT_BUDGETS[name];
+  const audit = (extra) => findFootprintFailures(name, {
+    packedBytes: maxPackedBytes + extra,
+    unpackedBytes: maxUnpackedBytes + extra,
+    fileCount: maxFileCount + extra,
+    fileSizes: new Map(),
   });
-  assert.match(oversized.join("\n"), /packed size .* exceeds/);
-  assert.match(oversized.join("\n"), /unpacked size .* exceeds/);
-  assert.match(oversized.join("\n"), /file count .* exceeds/);
+  assert.deepEqual(audit(0), []);
+  const oversized = audit(1).join("\n");
+  assert.match(oversized, /^packed size .* exceeds/m);
+  assert.match(oversized, /^unpacked size .* exceeds/m);
+  assert.match(oversized, /^file count .* exceeds/m);
 });
 
 test("npm publication is pinned, OIDC-compatible, and exactly scoped", () => {
