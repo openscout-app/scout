@@ -1,5 +1,5 @@
 import { formatWorkCoverage } from "../../lib/work-coverage.ts";
-import { parseRunContractInput } from "@openscout/protocol";
+import { parseRunContractInput, type ObservedSessionRadarRow } from "@openscout/protocol";
 import { requireRunContracts, requireWorkCoverage } from "../../lib/core/broker/contract-capability.ts";
 import {
   REPLY_MODE_VALUES,
@@ -121,7 +121,7 @@ const RADAR_HINT_TTL_MS = 5_000;
 const RADAR_HINT_TIMEOUT_MS = 250;
 
 export function registerAskAndWaitTools(ctx: McpServerContext): void {
-  const radarCache = new Map<string, TtlCacheEntry<import("@openscout/protocol").ObservedSessionRadarRow[]>>();
+  const radarCache = new Map<string, TtlCacheEntry<ObservedSessionRadarRow[]>>();
 
   async function lookupRadarTargetHint(
     targetAgentId: string | null | undefined,
