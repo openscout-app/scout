@@ -5,7 +5,7 @@ import {
   CODEX_APP_LOCATION, codexActivity, codexThreadHeldByChatGPTApp,
   findCodexTranscript, probeSessionInputHosts, type InPlaceActivity, type InPlaceReadDeps,
 } from "./deliver.js";
-import { COMPOSER_METHODS, COMPOSER_BOUND_METHODS, computerAgentCan, computerAgentMethods } from "./computer-agent-composer.js";
+import { codexComposerStrategy, computerAgentCapabilities } from "./computer-agent-composer.js";
 import { CLAUDE_APP_LOCATION } from "./claude-desktop.js";
 import type { ComputerAgentCall } from "../computer-use/index.js";
 
@@ -123,10 +123,11 @@ export async function inspectSessionInputRoute(
       : null;
     if (desktop?.activity === "waiting") return answerGate("harness", desktop.location);
 
-    const desktopMethods = desktop !== null ? await computerAgentMethods(deps.computerAgentCall) : null;
-    const desktopReachable = desktopMethods !== null && COMPOSER_METHODS.every((m) => desktopMethods.has(m));
-    const desktopCanSteer = desktopMethods !== null && COMPOSER_BOUND_METHODS.every((m) => desktopMethods.has(m));
-    const alternatives: SessionInputAlternative[] = (desktopReachable || desktopCanSteer) ? ["gui_app", "draft"] : desktop ? ["draft"] : [];
+    const desktopAgent = desktop !== null ? await computerAgentCapabilities(deps.computerAgentCall) : null;
+    const strategy = codexComposerStrategy(desktopAgent);
+    const desktopReachable = strategy !== null;
+    const desktopCanSteer = strategy === "bound" || strategy === "send";
+    const alternatives: SessionInputAlternative[] = desktopReachable ? ["gui_app", "draft"] : desktop ? ["draft"] : [];
     const host = places.ok ? places.host : null;
     const channel = places.ok ? places.channel : null;
     // A T3 Code thread takes a message as its next turn: no composer, and a busy turn queues it.
@@ -160,9 +161,8 @@ export async function inspectSessionInputRoute(
         });
     }
     if (desktop) {
-      const reachable = desktopCanSteer || desktopReachable;
-      return route({ kind: "gui_app", via: reachable ? "scout-computer" : "codex-app" }, reachable ? "Reply in Codex" : "Draft in Codex",
-        reachable ? "The desktop app holds this thread. Scout Computer can check the composer before sending."
+      return route({ kind: "gui_app", via: desktopReachable ? "scout-computer" : "codex-app" }, desktopReachable ? "Reply in Codex" : "Draft in Codex",
+        desktopReachable ? "The desktop app holds this thread. Scout Computer can check the composer before sending."
           : "The desktop app holds this thread, but guarded submission is unavailable.", {
           location: desktop.location, activity: desktop.activity, canSteerWhileBusy: desktopCanSteer, alternatives: ["draft"],
         });
@@ -175,7 +175,7 @@ export async function inspectSessionInputRoute(
 
     const entry = findHarnessEntry(harness);
     const resume = entry?.resume ? entry : null;
-    if (harness === "codex" && await computerAgentCan(COMPOSER_METHODS, deps.computerAgentCall)) {
+    if (harness === "codex" && codexComposerStrategy(await computerAgentCapabilities(deps.computerAgentCall))) {
       const activity = await (deps.codexActivity ?? codexActivity)(target.sessionId).catch(() => "unknown" as const);
       return route({ kind: "gui_app", via: "scout-computer" }, "Open and reply in Codex",
         "The stopped thread can be opened by ID. Sending requires a fresh idle and composer check.", {

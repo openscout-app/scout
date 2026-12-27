@@ -260,6 +260,10 @@ function readCodexTitleIndex(path: string): Map<string, string | null> {
   }
 }
 
+export function codexThreadTitle(home: string, sessionId: string): string | undefined {
+  return readCodexTitleIndex(join(home, "session_index.jsonl")).get(sessionId) ?? undefined;
+}
+
 /** Titles from every store; a later store's entry for the same thread wins. */
 function readCodexTitles(): { get(sessionId: string): string | null | undefined } {
   const indexes = codexSessionRoots()
