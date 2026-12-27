@@ -1,6 +1,6 @@
 {
   "name": "@openscout/pairing",
-  "version": "0.12.0",
+  "version": "0.12.1",
   "type": "module",
   "engines": {
     "bun": ">=1.5.0"
