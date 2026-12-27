@@ -34,6 +34,7 @@ import {
   type RoomsView,
 } from "./control-plane-store.ts";
 import { agentLabel, firstText, plainText, surfaceOf, unmarked, type Surface } from "./control-plane-view.ts";
+import { coin, type CoinMark } from "./coin.ts";
 import { harnessKey, harnessName, scoutMark } from "./ui-kit.ts";
 import { workLink } from "./work-link.ts";
 
@@ -46,6 +47,9 @@ type Item = {
   /** Set on a row that opens something under or beside itself. */
   open?: boolean;
   tone?: Tone;
+  /** When set, draws a real 16px `<HarnessCoin>` instead of `.c-dot`. */
+  coinHarness?: string | null;
+  coinMark?: CoinMark;
   title: string;
   meta?: Part[];
   /** The first part of `meta` is what to read first. */
@@ -110,11 +114,15 @@ const cap = () => (surface === "inline" ? ROW_CAP : PANE_CAP);
 
 function item(row: Item): string {
   const meta = (row.meta ?? []).filter(Boolean).map((part, i) => (row.lead && !i ? `<b>${esc(part)}</b>` : esc(part)));
-  const inner = `<span class="c-dot ${row.tone ?? ""}"></span><span class="cp-main"><span class="cp-t">${esc(row.title)}</span>`
+  const useCoin = row.coinMark !== undefined;
+  const leadMark = useCoin
+    ? coin({ harness: row.coinHarness ?? null, name: row.title, mark: row.coinMark! })
+    : `<span class="c-dot ${row.tone ?? ""}"></span>`;
+  const inner = `${leadMark}<span class="cp-main"><span class="cp-t">${esc(row.title)}</span>`
     + (meta.length ? `<span class="cp-m">${meta.join(" · ")}</span>` : "")
     + (row.detail ? `<span class="cp-d">${esc(row.detail)}</span>` : "")
     + `</span>${row.unread ? `<span class="cp-new" aria-label="${row.unread} unread">${row.unread}</span>` : `<span class="cp-age">${esc(row.age)}</span>`}`;
-  const kind = `cp-row${row.kind ? ` cp-${row.kind}` : ""}`;
+  const kind = `cp-row${useCoin ? ` cp-coined m-${row.coinMark}` : ""}${row.kind ? ` cp-${row.kind}` : ""}`;
   if (!row.go) return `<div class="${kind}">${inner}</div>`;
   const expands = row.open === undefined ? "" : ` aria-expanded="${row.open}"`;
   return `<button type="button" class="${kind}" data-go="${esc(row.go)}"${expands}>${inner}</button>`
@@ -178,9 +186,12 @@ function tile(go: string, count: number | null | undefined, label: string, urgen
 function ask(f: ControlPlaneFlight): Item {
   const agent = agentLabel(f.targetAgentId);
   const active = !f.terminal;
+  const coinMark: CoinMark = f.phase === "waiting" ? "waiting" : f.phase === "failed" ? "failed" : active ? "working" : "done";
   return {
     go: linkTo(f),
     tone: f.phase === "waiting" ? "need" : f.phase === "failed" ? "bad" : active ? "work" : "done",
+    coinHarness: f.harness ?? null,
+    coinMark,
     title: firstText(f.title, f.prompt) ?? "Ask",
     meta: [f.phase !== "completed" && f.phase, agent, harness(f.harness), f.host && !agent?.endsWith(f.host) && f.host],
     age: age(f.completedAt ?? f.startedAt),
@@ -275,10 +286,14 @@ function sessionItem(s: RadarSessionItem, d: RadarSnapshotPayload): Item {
   const state = s.activity?.state;
   const by = harness(s.identity?.harness);
   const waits = needsYou(s) ? plainText(s.approval) ?? plainText(s.blockers?.[0]) : null;
+  const waiting = needsYou(s);
+  const coinMark: CoinMark = waiting ? "waiting" : state === "working" ? "working" : state === "errored" ? "failed" : "idle";
   return {
     go: ref ? `peek:${ref}|${on}` : undefined,
     open,
-    tone: needsYou(s) ? "need" : state === "working" ? "work" : state === "errored" ? "bad" : "idle",
+    tone: waiting ? "need" : state === "working" ? "work" : state === "errored" ? "bad" : "idle",
+    coinHarness: s.identity?.harness ?? null,
+    coinMark,
     title: firstText(s.title, s.headline, s.goal) ?? `${by ?? "Agent"} session`,
     meta: [by, repoAt(s.repoName, s.branch, s.cwd), on],
     // An open brief says what the session waits for, so the row above it need not.

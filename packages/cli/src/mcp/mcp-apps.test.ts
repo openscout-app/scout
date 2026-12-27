@@ -1046,15 +1046,16 @@ describe("Scout MCP Apps (previews, task lifecycle, persistent panel)", () => {
   test("the pages stay small and readable for MCP Apps directory review", async () => {
     // Claude's directory review allows 2,048 KB per page and 2 MB for all
     // pages, and rejects scrambled code. Plugin review holds files over
-    // 256 KiB and minified code. Single-view cards stay under 48 KiB; the
-    // five-view Control Plane (`artifacts.html`) stays under 72 KiB, and
-    // all nine pages combined stay under 360 KiB.
+    // 256 KiB and minified code. Single-view cards stay under 48 KiB;
+    // multi-view coin pages — the five-view Control Plane (`artifacts.html`)
+    // and the three-view Radar/Session/Hosts page (`radar.html`) — stay under
+    // 72 KiB, and all nine pages combined stay under 360 KiB.
     let total = 0;
     for (const fileName of SCOUT_MCP_APP_HTML_FILES) {
       const html = await readScoutMcpAppHtml(fileName);
       const bytes = Buffer.byteLength(html, "utf8");
       total += bytes;
-      const limit = fileName === "artifacts.html" ? 72 * 1024 : 48 * 1024;
+      const limit = ["artifacts.html", "radar.html"].includes(fileName) ? 72 * 1024 : 48 * 1024;
       expect({ fileName, overBudget: bytes > limit }).toEqual({ fileName, overBudget: false });
       const longestLine = Math.max(...html.split("\n").map((line) => line.length));
       expect({ fileName, longLine: longestLine > 2_500 }).toEqual({ fileName, longLine: false });

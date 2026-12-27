@@ -9,41 +9,60 @@
 --sans:var(--font-sans,"Geist",-apple-system,BlinkMacSystemFont,"Inter",system-ui,sans-serif);
 --mono:var(--font-mono,"Geist Mono",ui-monospace,"SF Mono",Menlo,monospace);
 --c-hover:color-mix(in srgb,var(--c-ink) 5%,transparent);
---fs:13px;--rh:34px;--bh:30px;--br:var(--border-radius-md,8px)}
+--fs:13px;--rh:30px;--bh:26px;--br:var(--border-radius-md,6px)}
 :root[data-theme="dark"]{--c-bg:var(--color-background-primary, oklch(0.235 0.0039 286.1));--c-ink:var(--color-text-primary, oklch(0.96 0.0013 286.4));--c-muted:var(--color-text-secondary, oklch(0.79 0.0129 286.1));--c-faint:var(--color-text-tertiary, color-mix(in srgb, oklch(0.79 0.0129 286.1) 55%, oklch(0.14 0.0021 286.1)));--c-line:var(--color-border-tertiary, color-mix(in srgb, oklch(0.43 0.0119 285.8) 55%, transparent));--c-line2:var(--color-border-secondary, color-mix(in srgb, oklch(0.43 0.0119 285.8) 90%, transparent));--c-inset:var(--color-background-secondary, color-mix(in srgb, oklch(0.96 0.0013 286.4) 5%, oklch(0.235 0.0039 286.1)));--c-ok:var(--color-text-success, oklch(0.76 0.115 155));--c-warn:var(--color-text-warning, oklch(0.82 0.15 85));--c-bad:var(--color-text-danger, oklch(0.72 0.18 25));color-scheme:dark}
 *,*::before,*::after{box-sizing:border-box}
 html,body{margin:0;padding:0;background:transparent}
 html{scrollbar-width:none}
 html::-webkit-scrollbar{display:none}
-body{font:var(--fs)/1.45 var(--sans);font-feature-settings:"ss01","cv11";color:var(--c-ink);-webkit-font-smoothing:antialiased}
+body{font:var(--fs)/1.45 var(--sans);font-feature-settings:"ss01","cv11";font-variant-numeric:tabular-nums;color:var(--c-ink);-webkit-font-smoothing:antialiased}
 [hidden]{display:none!important}
-.card{padding:2px 4px 6px;min-width:0}
-.c-hd{display:flex;align-items:center;gap:7px;min-height:24px;min-width:0}
-.scout-mark{width:14px;height:14px;flex:none;color:var(--c-ink)}
-.c-name{font-weight:500;white-space:nowrap}
-.c-scope{color:var(--c-muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
-.c-fresh{margin-left:auto;padding-left:8px;font:11px var(--mono);color:var(--c-faint);white-space:nowrap}
-.c-ft{display:flex;align-items:center;gap:8px;margin-top:12px;flex-wrap:wrap}
-.c-note{font-size:11px;color:var(--c-faint);margin-right:auto;display:flex;gap:8px;align-items:center;flex-wrap:wrap;min-width:0}
-.c-acts{display:flex;gap:8px;margin-left:auto}
-.c-build{font:10.5px var(--mono);border:1px solid var(--c-line2);border-radius:4px;padding:0 4px;line-height:16px}
-.c-build.stale{border-color:var(--c-warn);color:var(--c-warn)}
-.c-btn{font:inherit;font-size:calc(var(--fs) - .5px);min-height:var(--bh);padding:0 12px;border-radius:var(--br);border:1px solid var(--c-line2);background:transparent;color:var(--c-ink);cursor:pointer;white-space:nowrap}
+.card{padding:2px 4px 6px;min-width:0;max-width:960px}
+.c-hd{display:flex;align-items:center;gap:10px;height:30px;padding:0 2px;border-bottom:1px solid var(--c-line);min-width:0}
+.scout-mark{width:16px;height:16px;flex:none;color:var(--c-ink);opacity:.9}
+.c-name{font-size:13px;font-weight:500;white-space:nowrap}
+.c-scope{font-size:12px;color:var(--c-muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
+.c-fresh{margin-left:auto;padding-left:8px;font-size:12px;color:var(--c-muted);white-space:nowrap}
+.c-ft{display:flex;align-items:center;gap:8px;margin-top:8px;padding-top:6px;border-top:1px solid var(--c-line);flex-wrap:wrap}
+.c-note{font-size:12px;color:var(--c-muted);margin-right:auto;display:flex;gap:8px;align-items:center;flex-wrap:wrap;min-width:0}
+.c-acts{display:flex;gap:6px;margin-left:auto}
+.c-build{font:11px var(--mono);color:var(--c-muted)}
+.c-build.stale{color:var(--c-warn)}
+.c-btn{font:inherit;font-size:12px;font-weight:500;min-height:var(--bh);padding:0 10px;border-radius:var(--br);border:1px solid var(--c-line2);background:transparent;color:var(--c-ink);cursor:pointer;white-space:nowrap}
 .c-btn:hover:not([disabled]){background:var(--c-hover)}
 .c-btn.pri{background:var(--c-ink);color:var(--c-bg);border-color:transparent}
 .c-btn.pri:hover:not([disabled]){opacity:.88;background:var(--c-ink)}
 .c-btn[disabled]{opacity:.45;cursor:default}
 .c-btn:focus-visible {outline:2px solid var(--c-muted);outline-offset:1px}
-.c-empty{color:var(--c-muted);padding:12px 0 4px;border-top:1px solid var(--c-line);margin-top:10px;overflow-wrap:anywhere}
-.c-empty b{color:var(--c-ink);font-weight:500;display:block;margin-bottom:2px}
-.c-cmd{font:calc(var(--fs) - 1px) var(--mono);background:var(--c-inset);border-radius:var(--br);padding:7px 10px;margin:8px 0 0;overflow-wrap:anywhere}
+.c-empty{font-size:12px;color:var(--c-muted);padding:8px 2px 2px;overflow-wrap:anywhere}
+.c-empty b{font-size:13px;color:var(--c-ink);font-weight:500;display:block;margin-bottom:2px}
+.c-cmd{font:12px var(--mono);background:var(--c-inset);border-radius:var(--br);padding:7px 10px;margin:8px 0 0;overflow-wrap:anywhere}
 .c-sel{user-select:all;-webkit-user-select:all}
-.c-link-fallback{font-size:12px;color:var(--c-muted);margin-top:8px;overflow-wrap:anywhere}
+.c-link-fallback{font-size:12px;color:var(--c-muted);margin-top:6px;overflow-wrap:anywhere}
 .c-link-fallback .c-sel{font:11px var(--mono);color:var(--c-ink)}
 @media (prefers-reduced-motion:no-preference){@keyframes c-pulse{50%{opacity:.3}}}
-@media (pointer:coarse){:root{--rh:44px;--bh:44px}}
+@media (pointer:coarse){:root{--rh:44px;--bh:40px}}
 
 @property --sweep{syntax:"<angle>";inherits:false;initial-value:0deg}
+.l-coin{position:relative;display:block;width:16px;height:16px;color:var(--tint,var(--c-ink))}
+.l-coin>span{display:grid;place-items:center;height:100%;border-radius:30%;background:color-mix(in srgb,var(--c-ink) 6%,var(--c-bg));box-shadow:0 0 0 1px var(--c-line2)}
+.l-coin>span svg{display:block;width:9px;height:9px}
+.l-coin>span svg:not(.scout-mark){fill:currentColor}
+.l-coin b{font:600 9px/1 var(--mono)}
+.l-coin::before,.l-coin::after{content:"";position:absolute;inset:-2.5px;border:1px solid transparent;border-radius:7px;pointer-events:none}
+:is(.m-working,.m-part) .l-coin::before{border-color:color-mix(in srgb,currentColor 40%,transparent)}
+:is(.m-working,.m-part) .l-coin::after{inset:-3px;border:0;padding:1.5px;border-radius:7.5px;background:conic-gradient(from var(--sweep),transparent 0 240deg,currentColor 345deg,transparent);mask:linear-gradient(#000 0 0) content-box exclude,linear-gradient(#000 0 0);animation:l-orbit 2.4s linear var(--l-phase,0ms) infinite}
+.m-waiting .l-coin::before{border:1.5px solid var(--c-warn)}
+.m-failed .l-coin::before{border:1.5px solid var(--c-bad)}
+.m-cancelled .l-coin>span{opacity:.5}
+.l-notch,.l-stop,.l-tick,.l-block{position:absolute;right:-4px;bottom:-4px;border:1.5px solid var(--c-bg);border-radius:50%}
+.l-notch,.l-stop{width:9px;height:9px;background:var(--c-muted)}
+.l-notch{background:var(--c-warn)}
+.l-tick,.l-block{width:11px;height:11px;fill:none;stroke:var(--c-bg);stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round;background:var(--c-ok)}
+.l-block{background:linear-gradient(transparent 3px,var(--c-bg) 0 5px,transparent 0) center/5px 8px no-repeat,var(--c-bad)}
+@keyframes l-orbit{to{--sweep:360deg}}
+@media (prefers-reduced-motion:reduce){.l-coin::after{animation:none}}
+
 .card{padding-bottom:4px}
 .card:empty{display:none}
 .ledger{--l-pad:6px;container:ledger/inline-size;max-width:960px;margin:0 -4px;line-height:20px;font-variant-numeric:tabular-nums}
@@ -86,23 +105,6 @@ body{font:var(--fs)/1.45 var(--sans);font-feature-settings:"ss01","cv11";color:v
 .l-jump .l-go{width:8px;height:8px}
 .l-row:hover+.l-jump,.l-jump:is(:hover,:focus-visible){opacity:1}
 .l-item:has(.l-row:hover,.l-jump:is(:hover,:focus-visible))>.l-row:has(+.l-jump) time{opacity:0}
-.l-coin{position:relative;display:block;width:16px;height:16px;color:var(--tint,var(--c-ink))}
-.l-coin>span{display:grid;place-items:center;height:100%;border-radius:30%;background:color-mix(in srgb,var(--c-ink) 6%,var(--c-bg));box-shadow:0 0 0 1px var(--c-line2)}
-.l-coin>span svg{display:block;width:9px;height:9px}
-.l-coin>span svg:not(.scout-mark){fill:currentColor}
-.l-coin b{font:600 9px/1 var(--mono)}
-.l-coin::before,.l-coin::after{content:"";position:absolute;inset:-2.5px;border:1px solid transparent;border-radius:7px;pointer-events:none}
-:is(.m-working,.m-part) .l-coin::before{border-color:color-mix(in srgb,currentColor 40%,transparent)}
-:is(.m-working,.m-part) .l-coin::after{inset:-3px;border:0;padding:1.5px;border-radius:7.5px;background:conic-gradient(from var(--sweep),transparent 0 240deg,currentColor 345deg,transparent);mask:linear-gradient(#000 0 0) content-box exclude,linear-gradient(#000 0 0);animation:l-orbit 2.4s linear var(--l-phase,0ms) infinite}
-.m-waiting .l-coin::before{border:1.5px solid var(--c-warn)}
-.m-failed .l-coin::before{border:1.5px solid var(--c-bad)}
-.m-cancelled .l-coin>span{opacity:.5}
-.l-notch,.l-stop,.l-tick,.l-block{position:absolute;right:-4px;bottom:-4px;border:1.5px solid var(--c-bg);border-radius:50%}
-.l-notch,.l-stop{width:9px;height:9px;background:var(--c-muted)}
-.l-notch{background:var(--c-warn)}
-.l-tick,.l-block{width:11px;height:11px;fill:none;stroke:var(--c-bg);stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round;background:var(--c-ok)}
-.l-block{background:linear-gradient(transparent 3px,var(--c-bg) 0 5px,transparent 0) center/5px 8px no-repeat,var(--c-bad)}
-@keyframes l-orbit{to{--sweep:360deg}}
 .l-detail{display:grid;gap:8px;padding:6px var(--l-pad) 12px 32px;font-size:12px;line-height:18px;overflow-wrap:anywhere}
 .l-q{font-size:13px;max-width:68ch}
 .l-said{max-width:68ch;white-space:pre-wrap;display:-webkit-box;-webkit-line-clamp:6;-webkit-box-orient:vertical;overflow:hidden}
@@ -119,7 +121,7 @@ body{font:var(--fs)/1.45 var(--sans);font-feature-settings:"ss01","cv11";color:v
 @container ledger (min-width:420px){.l-t small{display:block}.l-name{display:none}}
 @container ledger (max-width:480px){.l-row{grid-template-columns:16px minmax(0,1fr) minmax(30px,auto) 12px}:is(.m-waiting,.m-part,.m-failed,.m-blocked)>.l-row{grid-template-columns:16px minmax(0,1fr) fit-content(46%) minmax(30px,auto) 12px}:is(.m-working,.m-starting,.m-done,.m-cancelled) .l-now,.l-lead{display:none}}
 @media (hover:none){.l-jump{display:none}.l-row{height:40px}}
-@media (prefers-reduced-motion:reduce){.l-item .l-coin::after{animation:none}.l-row,.l-chev{transition:none}}
+@media (prefers-reduced-motion:reduce){.l-row,.l-chev{transition:none}}
 </style>
 </head>
 <body>
@@ -643,14 +645,17 @@ class Card {
 		const shown = actions.filter((action) => Boolean(action)).slice(0, ACTION_CAP);
 		for (const action of shown)
 			this.actions.set(action.id, action);
-		const buildLabelText = this.build ? this.build.stale && this.build.diskVersion ? `${this.build.channel} · ${this.build.version} → ${this.build.diskVersion}` : `${this.build.channel} · ${this.build.version}` : "";
+		const showBuild = Boolean(this.build && (this.build.stale || this.build.channel === "dev"));
+		const buildLabelText = showBuild && this.build ? this.build.stale && this.build.diskVersion ? `${this.build.version} → ${this.build.diskVersion}` : `dev · ${this.build.version}` : "";
 		const buildTitle = this.build?.stale && this.build.diskVersion ? `Scout MCP server is on ${this.build.version}; ${this.build.diskVersion} is installed on disk` : "Scout build";
-		const label = this.build ? `<span class="c-build${this.build.stale ? " stale" : ""}" title="${esc(buildTitle)}">${esc(buildLabelText)}</span>` : "";
+		const label = buildLabelText ? `<span class="c-build${this.build?.stale ? " stale" : ""}" title="${esc(buildTitle)}">${esc(buildLabelText)}</span>` : "";
 		const buttons = shown.map((action) => {
 			const off = action.disabled || action.needsSelection && !this.selected;
 			return `<button type="button" class="c-btn${action.primary ? " pri" : ""}" data-act="${esc(action.id)}"${off ? " disabled" : ""}>${esc(action.label)}</button>`;
 		}).join("");
 		const fallback = this.linkFallback ? `<div class="c-link-fallback">Open this link in a browser: <span class="c-sel">${esc(this.linkFallback)}</span></div>` : "";
+		if (!note && !label && !buttons)
+			return fallback;
 		return `<footer class="c-ft"><span class="c-note">${note ? `<span>${esc(note)}</span>` : ""}${label}</span>${buttons ? `<span class="c-acts">${buttons}</span>` : ""}</footer>${fallback}`;
 	}
 	page(path) {
@@ -767,17 +772,11 @@ var HARNESS_MARKS = {
 	amp: { tint: "#f2543a", svg: "<svg viewBox='0.6 1.4 8.8 8.8'><path d='m2.38 9.23l1.97-1.99 .71 2.72 1.05-.29-1.04-3.95-3.89-1.05-.28 1.06 2.68 .73-1.96 1.99 .76 .78z'/><path d='m8.06 6.92l1.04-.29-1.04-3.95-3.89-1.05-.27 1.06 3.28 .9 .88 3.33z'/><path d='m6.56 8.44l1.04-.29-1.03-3.95-3.89-1.05-.28 1.06 3.28 .89 .88 3.34z'/></svg>" }
 };
 
-// packages/cli/src/mcp/apps/ledger-view.ts
+// packages/cli/src/mcp/apps/coin.ts
 var ARROW = `<svg class="l-go" viewBox="0 0 8 8" aria-hidden="true"><path d="M1 7 7.4.6M2.4.6h5v5"/></svg>`;
 var CHEV = `<i class="l-chev" aria-hidden="true"></i>`;
 var ctrl = (key, label, cls, body, attrs = "") => `<div class="${cls}" data-key="${esc(key)}" role="${/^(?:open:|scout|answer)/.test(key) ? "link" : "button"}" tabindex="0" aria-label="${esc(label)}"${attrs}>${body}</div>`;
-var hLabel = (r) => r.harness === "scout" ? "Operator" : r.harness === "channel" ? "Channel" : harnessName(harnessKey(r.harness) ?? "") || r.harness;
-var actorOf = (r) => {
-	const t = r.actor === undefined ? r.name : r.actor;
-	return t && t !== r.title ? t : r.project !== r.title ? r.project ?? null : null;
-};
-var openVerb = (r) => r.workUrl ? "Open work" : /\/sessions\//.test(r.followUrl ?? "") ? "Open session" : "Open conversation";
-var openWork = (r, cls, body) => r.workUrl || r.followUrl ? ctrl(`open:${r.key}`, `${openVerb(r)}: ${r.title}`, cls, body) : "";
+var noteHtml = (text, action = "") => `<section class="ledger l-note"><span>${esc(text)}</span>${action}</section>`;
 function coin(r) {
 	const sp = r.harness === "scout" ? scoutMark() : r.harness === "channel" ? "<b>#</b>" : null;
 	const g = sp ? undefined : HARNESS_MARKS[harnessKey(r.harness) ?? ""];
@@ -785,6 +784,15 @@ function coin(r) {
 	const init = (r.harness ?? r.actor ?? (r.name ?? "").replace(/^scout-(?:platform-)?|^project-/i, "")).trim().slice(0, 1).toUpperCase() || "S";
 	return `<span class="l-coin"${g?.tint ? ` style="--tint:${g.tint}"` : ""}><span>${sp ?? g?.svg ?? `<b>${esc(init)}</b>`}</span>${badge}</span>`;
 }
+
+// packages/cli/src/mcp/apps/ledger-view.ts
+var hLabel = (r) => r.harness === "scout" ? "Operator" : r.harness === "channel" ? "Channel" : harnessName(harnessKey(r.harness) ?? "") || r.harness;
+var actorOf = (r) => {
+	const t = r.actor === undefined ? r.name : r.actor;
+	return t && t !== r.title ? t : r.project !== r.title ? r.project ?? null : null;
+};
+var openVerb = (r) => r.workUrl ? "Open work" : /\/sessions\//.test(r.followUrl ?? "") ? "Open session" : "Open conversation";
+var openWork = (r, cls, body) => r.workUrl || r.followUrl ? ctrl(`open:${r.key}`, `${openVerb(r)}: ${r.title}`, cls, body) : "";
 function status(r) {
 	if (r.mark !== "waiting" && r.mark !== "part")
 		return `<span class="l-quiet" title="${esc(r.status)}">${esc(r.status)}</span>`;
@@ -810,7 +818,6 @@ function ledgerHtml(v) {
 	const foot = v.more > 0 ? v.canCall ? ctrl("more", `Show ${v.more} more`, "l-more", `Show ${v.more} more ${CHEV}`) : v.web ? ctrl("scout", `${v.more} more`, "l-more", `${v.more} more ${ARROW}`) : `<p class="l-more">${v.more} more</p>` : v.expanded && v.rows.length > 5 && v.canCall ? ctrl("less", "Show fewer", "l-more l-less", `Show fewer ${CHEV}`) : "";
 	return `<section class="ledger" aria-label="Scout work">${head}<ul class="l-rows">${v.rows.map((r) => line(r, v, now)).join("")}</ul>${foot}</section>`;
 }
-var noteHtml = (text, action = "") => `<section class="ledger l-note"><span>${esc(text)}</span>${action}</section>`;
 var stubHtml = () => noteHtml("Moved to the newer Work card", ctrl("show", "Show this task here", "l-link", "Show"));
 
 // packages/cli/src/mcp/apps/flight-tail-client.ts

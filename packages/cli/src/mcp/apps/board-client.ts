@@ -131,7 +131,7 @@ function draw(): string {
     + body
     + card.footer(done ? `${done} done this week` : null, [
       filter === "ready" && list.length && card.can("message")
-        ? { id: "claim", label: "Claim", needsSelection: true, run: claim }
+        ? { id: "claim", label: "Claim", primary: true, needsSelection: true, run: claim }
         : null,
       openBoard(),
     ]);
@@ -144,7 +144,7 @@ async function claim(): Promise<void> {
 
 function openBoard() {
   const url = card.page("/work/board");
-  return card.linkable(url) ? { id: "open", label: "Open board", primary: true, run: () => card.open(url) } : null;
+  return card.linkable(url) ? { id: "open", label: "Open board", run: () => card.open(url) } : null;
 }
 
 document.addEventListener("click", (event) => {

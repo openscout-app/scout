@@ -1,6 +1,8 @@
-import { HARNESS_MARKS } from "./harness-marks.ts";
+import { ARROW, CHEV, coin, ctrl, noteHtml, type CoinMark } from "./coin.ts";
 import { isEnded, span, timeOf, type LedgerRow } from "./ledger-row.ts";
 import { esc, harnessKey, harnessName, scoutMark } from "./ui-kit.ts";
+
+export { ARROW, CHEV, coin, ctrl, noteHtml, type CoinMark };
 
 export type LedgerView = {
   rows: LedgerRow[];
@@ -16,25 +18,10 @@ export type LedgerView = {
   now?: number;
 };
 
-export const ARROW = `<svg class="l-go" viewBox="0 0 8 8" aria-hidden="true"><path d="M1 7 7.4.6M2.4.6h5v5"/></svg>`;
-export const CHEV = `<i class="l-chev" aria-hidden="true"></i>`;
-export const ctrl = (key: string, label: string, cls: string, body: string, attrs = "") =>
-  `<div class="${cls}" data-key="${esc(key)}" role="${/^(?:open:|scout|answer)/.test(key) ? "link" : "button"}" tabindex="0" aria-label="${esc(label)}"${attrs}>${body}</div>`;
 const hLabel = (r: LedgerRow) => r.harness === "scout" ? "Operator" : r.harness === "channel" ? "Channel" : harnessName(harnessKey(r.harness) ?? "") || r.harness;
 const actorOf = (r: LedgerRow) => { const t = r.actor === undefined ? r.name : r.actor; return t && t !== r.title ? t : r.project !== r.title ? r.project ?? null : null; };
 const openVerb = (r: LedgerRow) => (r.workUrl ? "Open work" : /\/sessions\//.test(r.followUrl ?? "") ? "Open session" : "Open conversation");
 const openWork = (r: LedgerRow, cls: string, body: string) => (r.workUrl || r.followUrl ? ctrl(`open:${r.key}`, `${openVerb(r)}: ${r.title}`, cls, body) : "");
-
-export function coin(r: Pick<LedgerRow, "harness" | "name" | "actor" | "mark">): string {
-  const sp = r.harness === "scout" ? scoutMark() : r.harness === "channel" ? "<b>#</b>" : null;
-  const g = sp ? undefined : HARNESS_MARKS[harnessKey(r.harness) ?? ""];
-  const badge = r.mark === "part" ? `<i class="l-notch"></i>`
-    : r.mark === "done" ? `<svg class="l-tick" viewBox="0 0 10 10"><path d="M2.4 5.3 4.3 7.1 7.7 3.2"/></svg>`
-    : r.mark === "blocked" ? `<i class="l-block"></i>`
-    : r.mark === "cancelled" ? `<i class="l-stop"></i>` : "";
-  const init = (r.harness ?? r.actor ?? (r.name ?? "").replace(/^scout-(?:platform-)?|^project-/i, "")).trim().slice(0, 1).toUpperCase() || "S";
-  return `<span class="l-coin"${g?.tint ? ` style="--tint:${g.tint}"` : ""}><span>${sp ?? g?.svg ?? `<b>${esc(init)}</b>`}</span>${badge}</span>`;
-}
 
 function status(r: LedgerRow): string {
   if (r.mark !== "waiting" && r.mark !== "part") return `<span class="l-quiet" title="${esc(r.status)}">${esc(r.status)}</span>`;
@@ -73,5 +60,4 @@ export function ledgerHtml(v: LedgerView): string {
   return `<section class="ledger" aria-label="Scout work">${head}<ul class="l-rows">${v.rows.map((r) => line(r, v, now)).join("")}</ul>${foot}</section>`;
 }
 
-export const noteHtml = (text: string, action = "") => `<section class="ledger l-note"><span>${esc(text)}</span>${action}</section>`;
 export const stubHtml = () => noteHtml("Moved to the newer Work card", ctrl("show", "Show this task here", "l-link", "Show"));

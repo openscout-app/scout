@@ -1107,10 +1107,6 @@ export function registerScoutMcpApps(
       prefersBorder: false,
       csp: { frameDomains },
     },
-  };
-
-  const flightTailResourceMeta = {
-    ...resourceMeta,
     "com.google.antigravity/ui": {
       scrollable: false,
     },
@@ -1124,7 +1120,7 @@ export function registerScoutMcpApps(
       title: "Scout Flight Tail",
       description: "Live inline Scout task lifecycle and harness tail card.",
       mimeType: SCOUT_MCP_APP_MIME_TYPE,
-      _meta: flightTailResourceMeta,
+      _meta: resourceMeta,
     },
     async () => ({
       contents: [

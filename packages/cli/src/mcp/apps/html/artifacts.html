@@ -9,62 +9,83 @@
 --sans:var(--font-sans,"Geist",-apple-system,BlinkMacSystemFont,"Inter",system-ui,sans-serif);
 --mono:var(--font-mono,"Geist Mono",ui-monospace,"SF Mono",Menlo,monospace);
 --c-hover:color-mix(in srgb,var(--c-ink) 5%,transparent);
---fs:13px;--rh:34px;--bh:30px;--br:var(--border-radius-md,8px)}
+--fs:13px;--rh:30px;--bh:26px;--br:var(--border-radius-md,6px)}
 :root[data-theme="dark"]{--c-bg:var(--color-background-primary, oklch(0.235 0.0039 286.1));--c-ink:var(--color-text-primary, oklch(0.96 0.0013 286.4));--c-muted:var(--color-text-secondary, oklch(0.79 0.0129 286.1));--c-faint:var(--color-text-tertiary, color-mix(in srgb, oklch(0.79 0.0129 286.1) 55%, oklch(0.14 0.0021 286.1)));--c-line:var(--color-border-tertiary, color-mix(in srgb, oklch(0.43 0.0119 285.8) 55%, transparent));--c-line2:var(--color-border-secondary, color-mix(in srgb, oklch(0.43 0.0119 285.8) 90%, transparent));--c-inset:var(--color-background-secondary, color-mix(in srgb, oklch(0.96 0.0013 286.4) 5%, oklch(0.235 0.0039 286.1)));--c-ok:var(--color-text-success, oklch(0.76 0.115 155));--c-warn:var(--color-text-warning, oklch(0.82 0.15 85));--c-bad:var(--color-text-danger, oklch(0.72 0.18 25));color-scheme:dark}
 *,*::before,*::after{box-sizing:border-box}
 html,body{margin:0;padding:0;background:transparent}
 html{scrollbar-width:none}
 html::-webkit-scrollbar{display:none}
-body{font:var(--fs)/1.45 var(--sans);font-feature-settings:"ss01","cv11";color:var(--c-ink);-webkit-font-smoothing:antialiased}
+body{font:var(--fs)/1.45 var(--sans);font-feature-settings:"ss01","cv11";font-variant-numeric:tabular-nums;color:var(--c-ink);-webkit-font-smoothing:antialiased}
 [hidden]{display:none!important}
-.card{padding:2px 4px 6px;min-width:0}
-.scout-mark{width:14px;height:14px;flex:none;color:var(--c-ink)}
-.c-grp{font-size:11px;color:var(--c-muted);margin:10px 0 0;display:flex;gap:6px}
-.c-grp span{color:var(--c-faint)}
-.c-dot{width:7px;height:7px;border-radius:50%;justify-self:center;background:var(--c-faint)}
-.c-dot.need{background:var(--c-warn)}
-.c-dot.work{background:var(--c-ok)}
-.c-dot.bad{background:var(--c-bad)}
-.c-dot.done{background:var(--c-muted)}
-.c-dot.off{background:transparent;box-shadow:inset 0 0 0 1.5px var(--c-faint)}
+.card{padding:2px 4px 6px;min-width:0;max-width:960px}
+.scout-mark{width:16px;height:16px;flex:none;color:var(--c-ink);opacity:.9}
+.c-grp{font-size:11px;font-weight:500;color:var(--c-muted);margin:10px 0 2px;display:flex;gap:6px}
+.c-grp span{font-weight:400;color:var(--c-faint)}
+.c-dot{width:7px;height:7px;border-radius:50%;justify-self:center;background:transparent;box-shadow:inset 0 0 0 1.25px var(--c-line2)}
+.c-dot.need{background:var(--c-warn);box-shadow:none}
+.c-dot.work{background:transparent;box-shadow:inset 0 0 0 1.6px var(--c-ink)}
+.c-dot.bad{background:var(--c-bad);box-shadow:none}
+.c-dot.done{background:transparent;box-shadow:inset 0 0 0 1.25px var(--c-muted)}
+.c-dot.off{background:transparent;box-shadow:inset 0 0 0 1.25px var(--c-line2)}
 .c-t{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.c-m{color:var(--c-muted);font-size:calc(var(--fs) - 1px);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.c-more{font-size:12px;color:var(--c-muted);border-top:1px solid var(--c-line);padding-top:8px;margin-top:2px}
-.c-ft{display:flex;align-items:center;gap:8px;margin-top:12px;flex-wrap:wrap}
-.c-note{font-size:11px;color:var(--c-faint);margin-right:auto;display:flex;gap:8px;align-items:center;flex-wrap:wrap;min-width:0}
-.c-acts{display:flex;gap:8px;margin-left:auto}
-.c-build{font:10.5px var(--mono);border:1px solid var(--c-line2);border-radius:4px;padding:0 4px;line-height:16px}
-.c-build.stale{border-color:var(--c-warn);color:var(--c-warn)}
-.c-btn{font:inherit;font-size:calc(var(--fs) - .5px);min-height:var(--bh);padding:0 12px;border-radius:var(--br);border:1px solid var(--c-line2);background:transparent;color:var(--c-ink);cursor:pointer;white-space:nowrap}
+.c-m{color:var(--c-muted);font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.c-more{font-size:12px;color:var(--c-muted);border-top:1px solid var(--c-line);padding:6px 2px 0;margin-top:2px}
+.c-ft{display:flex;align-items:center;gap:8px;margin-top:8px;padding-top:6px;border-top:1px solid var(--c-line);flex-wrap:wrap}
+.c-note{font-size:12px;color:var(--c-muted);margin-right:auto;display:flex;gap:8px;align-items:center;flex-wrap:wrap;min-width:0}
+.c-acts{display:flex;gap:6px;margin-left:auto}
+.c-build{font:11px var(--mono);color:var(--c-muted)}
+.c-build.stale{color:var(--c-warn)}
+.c-btn{font:inherit;font-size:12px;font-weight:500;min-height:var(--bh);padding:0 10px;border-radius:var(--br);border:1px solid var(--c-line2);background:transparent;color:var(--c-ink);cursor:pointer;white-space:nowrap}
 .c-btn:hover:not([disabled]){background:var(--c-hover)}
 .c-btn.pri{background:var(--c-ink);color:var(--c-bg);border-color:transparent}
 .c-btn.pri:hover:not([disabled]){opacity:.88;background:var(--c-ink)}
 .c-btn[disabled]{opacity:.45;cursor:default}
 .c-btn:focus-visible, .c-tab:focus-visible {outline:2px solid var(--c-muted);outline-offset:1px}
-.c-kv{display:grid;grid-template-columns:72px minmax(0,1fr);gap:4px 10px;margin:8px 0 0;font-size:calc(var(--fs) - .5px)}
+.c-kv{display:grid;grid-template-columns:72px minmax(0,1fr);gap:4px 10px;margin:8px 0 0;font-size:12px}
 .c-kv dt{color:var(--c-muted)}
 .c-kv dd{margin:0;min-width:0;overflow-wrap:anywhere}
-.c-tabs{display:flex;flex-wrap:wrap;gap:2px;margin:10px 0 2px;background:var(--c-inset);border-radius:var(--br);padding:2px;width:max-content;max-width:100%}
-.c-tab{font:inherit;font-size:12px;border:0;background:transparent;color:var(--c-muted);padding:3px 9px;border-radius:6px;cursor:pointer;white-space:nowrap}
-.c-tab[aria-pressed="true"]{background:var(--c-bg);color:var(--c-ink);box-shadow:0 0 0 1px var(--c-line2)}
-.c-tab b{font-weight:500;font-family:var(--mono);font-size:11px;margin-left:4px}
-.c-opts{margin:8px 0 0;padding-left:20px;color:var(--c-muted);font-size:calc(var(--fs) - .5px)}
+.c-tabs{display:flex;flex-wrap:wrap;gap:2px;margin:8px 0 4px;background:var(--c-inset);border-radius:var(--br);padding:2px;width:max-content;max-width:100%}
+.c-tab{font:inherit;font-size:12px;border:0;background:transparent;color:var(--c-muted);padding:3px 9px;border-radius:5px;cursor:pointer;white-space:nowrap}
+.c-tab[aria-pressed="true"]{background:var(--c-bg);color:var(--c-ink);font-weight:500;box-shadow:0 0 0 1px var(--c-line2)}
+.c-tab b{font-weight:500;font-size:11px;color:var(--c-muted);margin-left:4px}
+.c-opts{margin:8px 0 0;padding-left:20px;color:var(--c-muted);font-size:12px}
 .c-opts li{margin:3px 0;overflow-wrap:anywhere}
 .c-opts b{color:var(--c-ink);font-weight:500}
-.c-empty{color:var(--c-muted);padding:12px 0 4px;border-top:1px solid var(--c-line);margin-top:10px;overflow-wrap:anywhere}
-.c-empty b{color:var(--c-ink);font-weight:500;display:block;margin-bottom:2px}
-.c-cmd{font:calc(var(--fs) - 1px) var(--mono);background:var(--c-inset);border-radius:var(--br);padding:7px 10px;margin:8px 0 0;overflow-wrap:anywhere}
+.c-empty{font-size:12px;color:var(--c-muted);padding:8px 2px 2px;overflow-wrap:anywhere}
+.c-empty b{font-size:13px;color:var(--c-ink);font-weight:500;display:block;margin-bottom:2px}
+.c-cmd{font:12px var(--mono);background:var(--c-inset);border-radius:var(--br);padding:7px 10px;margin:8px 0 0;overflow-wrap:anywhere}
 .c-sel{user-select:all;-webkit-user-select:all}
-.c-link-fallback{font-size:12px;color:var(--c-muted);margin-top:8px;overflow-wrap:anywhere}
+.c-link-fallback{font-size:12px;color:var(--c-muted);margin-top:6px;overflow-wrap:anywhere}
 .c-link-fallback .c-sel{font:11px var(--mono);color:var(--c-ink)}
-.c-skel{margin-top:6px}
+.c-skel{margin-top:4px}
 .c-skrow{display:grid;grid-template-columns:12px minmax(0,1fr) 36px;gap:9px;align-items:center;min-height:var(--rh);border-top:1px solid var(--c-line)}
+.c-skrow:first-child{border-top-color:transparent}
 .c-sk{height:10px;border-radius:5px;background:var(--c-line2);opacity:.6}
 .c-sk.s{width:40%}.c-sk.m{width:68%}.c-sk.l{width:86%}
 .c-skdot{width:7px;height:7px;border-radius:50%}
 .c-skage{width:28px}
 @media (prefers-reduced-motion:no-preference){.c-sk{animation:c-pulse 1.6s ease-in-out infinite}@keyframes c-pulse{50%{opacity:.3}}}
-@media (pointer:coarse){:root{--rh:44px;--bh:44px}}
+@media (pointer:coarse){:root{--rh:44px;--bh:40px}}
+
+@property --sweep{syntax:"<angle>";inherits:false;initial-value:0deg}
+.l-coin{position:relative;display:block;width:16px;height:16px;color:var(--tint,var(--c-ink))}
+.l-coin>span{display:grid;place-items:center;height:100%;border-radius:30%;background:color-mix(in srgb,var(--c-ink) 6%,var(--c-bg));box-shadow:0 0 0 1px var(--c-line2)}
+.l-coin>span svg{display:block;width:9px;height:9px}
+.l-coin>span svg:not(.scout-mark){fill:currentColor}
+.l-coin b{font:600 9px/1 var(--mono)}
+.l-coin::before,.l-coin::after{content:"";position:absolute;inset:-2.5px;border:1px solid transparent;border-radius:7px;pointer-events:none}
+:is(.m-working,.m-part) .l-coin::before{border-color:color-mix(in srgb,currentColor 40%,transparent)}
+:is(.m-working,.m-part) .l-coin::after{inset:-3px;border:0;padding:1.5px;border-radius:7.5px;background:conic-gradient(from var(--sweep),transparent 0 240deg,currentColor 345deg,transparent);mask:linear-gradient(#000 0 0) content-box exclude,linear-gradient(#000 0 0);animation:l-orbit 2.4s linear var(--l-phase,0ms) infinite}
+.m-waiting .l-coin::before{border:1.5px solid var(--c-warn)}
+.m-failed .l-coin::before{border:1.5px solid var(--c-bad)}
+.m-cancelled .l-coin>span{opacity:.5}
+.l-notch,.l-stop,.l-tick,.l-block{position:absolute;right:-4px;bottom:-4px;border:1.5px solid var(--c-bg);border-radius:50%}
+.l-notch,.l-stop{width:9px;height:9px;background:var(--c-muted)}
+.l-notch{background:var(--c-warn)}
+.l-tick,.l-block{width:11px;height:11px;fill:none;stroke:var(--c-bg);stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round;background:var(--c-ok)}
+.l-block{background:linear-gradient(transparent 3px,var(--c-bg) 0 5px,transparent 0) center/5px 8px no-repeat,var(--c-bad)}
+@keyframes l-orbit{to{--sweep:360deg}}
+@media (prefers-reduced-motion:reduce){.l-coin::after{animation:none}}
 
 .cp{display:flex;flex-direction:column;min-width:0;--bh:28px}
 .cp button,.cp select{font:inherit;color:inherit}
@@ -96,9 +117,11 @@ body{font:var(--fs)/1.45 var(--sans);font-feature-settings:"ss01","cv11";color:v
 .cp-tile i{margin-left:6px;font-style:normal;color:var(--c-warn)}
 .cp .c-grp{margin:12px 0 2px;font-weight:500}
 .cp .c-grp span{font-weight:400;color:var(--c-muted)}
-.cp-row{display:grid;grid-template-columns:7px minmax(0,1fr) auto;gap:0 9px;align-items:start;width:100%;padding:6px 0;border:0;border-top:1px solid var(--c-line);background:none;text-align:left}
+.cp-row{display:grid;grid-template-columns:10px minmax(0,1fr) auto;gap:0 9px;align-items:start;width:100%;padding:6px 0;border:0;border-top:1px solid var(--c-line);background:none;text-align:left}
+.cp-row.cp-coined{grid-template-columns:16px minmax(0,1fr) auto;gap:0 10px}
+.cp-row .l-coin{margin-top:2px}
 .c-grp+.cp-row{border-top-color:transparent}
-button.cp-row:hover{background:var(--c-hover);box-shadow:-6px 0 0 var(--c-hover),6px 0 0 var(--c-hover)}
+button.cp-row:hover{background:var(--c-hover);box-shadow:-6px 0 0 var(--c-hover),6px 0 0 var(--c-hover);border-radius:4px}
 .cp-row .c-dot{margin-top:6px}
 .cp-main{display:flex;flex-direction:column;min-width:0}
 .cp-t{overflow:hidden;font-size:13px;line-height:18px;text-overflow:ellipsis;white-space:nowrap}
@@ -106,7 +129,7 @@ button.cp-row:hover{background:var(--c-hover);box-shadow:-6px 0 0 var(--c-hover)
 .cp-m b{font-weight:400;color:var(--c-ink)}
 .cp-msg .cp-m b{font-weight:500}
 .cp-d{margin-top:2px;white-space:pre-line;font-size:12px;line-height:16px;overflow-wrap:anywhere}
-.cp-age{font:11px/18px var(--mono);color:var(--c-muted)}
+.cp-age{font-size:12px;line-height:18px;font-variant-numeric:tabular-nums;color:var(--c-muted)}
 .cp-new{min-width:18px;padding:0 5px;border-radius:9px;background:var(--c-warn);font:600 11px/18px var(--mono);text-align:center;color:var(--c-bg)}
 .cp-msg .cp-m{order:-1}
 .cp-msg .cp-t,.cp-ask .cp-t{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;white-space:normal;overflow-wrap:anywhere}
@@ -737,14 +760,17 @@ class Card {
 		const shown = actions.filter((action) => Boolean(action)).slice(0, ACTION_CAP);
 		for (const action of shown)
 			this.actions.set(action.id, action);
-		const buildLabelText = this.build ? this.build.stale && this.build.diskVersion ? `${this.build.channel} · ${this.build.version} → ${this.build.diskVersion}` : `${this.build.channel} · ${this.build.version}` : "";
+		const showBuild = Boolean(this.build && (this.build.stale || this.build.channel === "dev"));
+		const buildLabelText = showBuild && this.build ? this.build.stale && this.build.diskVersion ? `${this.build.version} → ${this.build.diskVersion}` : `dev · ${this.build.version}` : "";
 		const buildTitle = this.build?.stale && this.build.diskVersion ? `Scout MCP server is on ${this.build.version}; ${this.build.diskVersion} is installed on disk` : "Scout build";
-		const label = this.build ? `<span class="c-build${this.build.stale ? " stale" : ""}" title="${esc(buildTitle)}">${esc(buildLabelText)}</span>` : "";
+		const label = buildLabelText ? `<span class="c-build${this.build?.stale ? " stale" : ""}" title="${esc(buildTitle)}">${esc(buildLabelText)}</span>` : "";
 		const buttons = shown.map((action) => {
 			const off = action.disabled || action.needsSelection && !this.selected;
 			return `<button type="button" class="c-btn${action.primary ? " pri" : ""}" data-act="${esc(action.id)}"${off ? " disabled" : ""}>${esc(action.label)}</button>`;
 		}).join("");
 		const fallback = this.linkFallback ? `<div class="c-link-fallback">Open this link in a browser: <span class="c-sel">${esc(this.linkFallback)}</span></div>` : "";
+		if (!note && !label && !buttons)
+			return fallback;
 		return `<footer class="c-ft"><span class="c-note">${note ? `<span>${esc(note)}</span>` : ""}${label}</span>${buttons ? `<span class="c-acts">${buttons}</span>` : ""}</footer>${fallback}`;
 	}
 	page(path) {
@@ -1113,6 +1139,29 @@ function agentLabel(id) {
 	return plainText(id)?.replace(/^session-\w+-\w+\.?/, "") || null;
 }
 
+// packages/cli/src/mcp/apps/harness-marks.ts
+var HARNESS_MARKS = {
+	claude: { tint: "#d97757", svg: "<svg viewBox='0 0 24 24'><path d='m4.7 16l4.7-2.7 .1-.2-.1-.1h-.2l-.8-.1-2.7-.1-2.3-.1-2.3-.1-.6-.1-.5-.7 .1-.4 .4-.3 .7 .1 1.5 .1 2.3 .1 1.7 .1 2.4 .3h.4l.1-.2-.2-.1-.1-.1-2.3-1.6-2.6-1.7-1.3-.9-.7-.5-.4-.5-.2-1 .7-.7 .9 .1h.2l.9 .7 1.9 1.5 2.5 1.8 .4 .3 .1-.1v-.1l-.1-.2-1.4-2.5-1.4-2.5-.7-1-.2-.6c0-.3-.1-.5-.1-.8l.8-1 .4-.1 1 .1 .4 .4 .6 1.4 1 2.2 1.6 3.1 .4 .9 .3 .8 .1 .3h.1v-.2l.2-1.7 .2-2.1 .2-2.7 .1-.7 .4-1 .7-.4 .6 .2 .5 .7-.1 .5-.3 1.8-.5 2.9-.4 2h.2l.3-.3 1-1.3 1.6-2.1 .7-.8 .9-.9 .5-.4h1.1l.7 1.1-.3 1.2-1.1 1.3-.9 1.2-1.2 1.7-.8 1.3 .1 .1h.2l2.8-.6 1.5-.3 1.9-.3 .8 .4 .1 .4-.3 .8-2 .5-2.3 .5-3.4 .8h-.1l.1 .1 1.5 .1h.7 1.6l3 .3 .8 .5 .5 .6-.1 .5-1.2 .6-1.6-.4-3.9-.9-1.3-.3h-.2v.1l1.1 1.1 2 1.8 2.5 2.3 .2 .6-.4 .5-.3-.1-2.2-1.6-.8-.8-2-1.6h-.1v.2l.4 .6 2.4 3.5 .1 1.1-.2 .4-.6 .2-.6-.1-1.4-2-1.4-2.1-1.2-2-.1 .1-.7 7.3-.3 .3-.7 .3-.6-.5-.3-.7 .3-1.5 .4-1.9 .3-1.5 .3-1.9 .1-.7h-.1l-1.5 2-2.1 2.9-1.8 1.9-.4 .1-.7-.3 .1-.7 .4-.6 2.4-3 1.4-1.9 .9-1.1v-.2l-6.4 4.2-1.1 .1-.5-.4 .1-.8 .2-.2 1.9-1.4z'/></svg>" },
+	codex: { tint: "#4c6ef5", svg: "<svg viewBox='0 0 24 24'><path fill-rule='evenodd' d='m8.1 .5a6.1 6.1 0 0 1 3-.5c1.4 .2 2.6 .8 3.6 1.7a.1 .1 0 0 0 .1 .1c1.4-.4 2.8-.3 4.1 .3v.1h.2c1.3 .7 2.3 1.8 2.9 3.2 .3 .7 .4 1.4 .4 2.2a5.7 5.7 0 0 1-.2 1.6 .2 .2 0 0 0 .1 .2 6 6 0 0 1 1.6 2.8c.3 1.9-.1 3.7-1.2 5.2l-.2 .2a6.1 6.1 0 0 1-2.9 1.9 .2 .2 0 0 0-.1 .1c-.3 .7-.6 1.3-1 1.9-1.2 1.6-3 2.5-5 2.5-1.6 0-3-.6-4.2-1.7a.1 .1 0 0 0-.1-.1c-.6 .2-1.1 .2-1.6 .2a5.9 5.9 0 0 1-2.6-.6 6.1 6.1 0 0 1-2.2-1.8c-.2-.3-.4-.5-.5-.8a7.7 7.7 0 0 1-.5-1.3 6.1 6.1 0 0 1 0-3.1 .2 .2 0 0 0 0 0 .1 .1 0 0 0-.1-.1 6 6 0 0 1-1.4-2.2 5.2 5.2 0 0 1-.3-1.6 6.9 6.9 0 0 1 .2-2.1c.5-1.5 1.3-2.7 2.6-3.5 .3-.2 .5-.3 .8-.4 .3-.2 .6-.3 .8-.4a.1 .1 0 0 0 .1 0 6 6 0 0 1 1.1-2.2c.7-.8 1.5-1.5 2.5-1.8zm-.8 7.8a.8 .8 0 0 0-1.5 .8l1.7 3-1.7 2.9a.8 .8 0 0 0 1.5 .8l1.9-3.2a.8 .8 0 0 0 0-.9l-1.9-3.4zm5.4 6.2a.8 .8 0 0 0 0 1.7h4.9a.8 .8 0 0 0 0-1.7h-4.9z'/></svg>" },
+	cursor: { svg: "<svg viewBox='0 0 24 24'><path d='m11.5 .1l-9.6 5.6a.8 .8 0 0 0-.4 .7v11.2c0 .3 .1 .6 .4 .7l9.6 5.6a1 1 0 0 0 1 0l9.6-5.6a.8 .8 0 0 0 .4-.7v-11.2a.8 .8 0 0 0-.4-.7l-9.6-5.6a1 1 0 0 0-1 0m-8.8 6.2h18.5c.3 0 .4 .3 .3 .6l-9.3 16c0 .1-.2 .1-.2 0v-10.6a.6 .6 0 0 0-.3-.5l-9.1-5.2c-.1-.1-.1-.3 .1-.3'/></svg>" },
+	grok: { svg: "<svg viewBox='0 0 34 33'><path d='m13.2 21l11.1-8.1c.6-.5 1.3-.3 1.6 .3 1.4 3.3 .8 7.3-2 10-2.7 2.7-6.4 3.3-9.9 1.9l-3.8 1.8c5.4 3.7 12 2.8 16.1-1.3 3.3-3.3 4.3-7.7 3.3-11.7-1.3-5.9 .4-8.3 3.8-13.1 .1-.1 .2-.2 .3-.3l-4.6 4.6-15.9 15.9'/><path d='m11 23c-3.9-3.7-3.3-9.4 0-12.7 2.5-2.5 6.5-3.5 10-2l3.8-1.7c-.7-.5-1.6-1.1-2.6-1.4-4.5-1.9-9.9-1-13.5 2.7-3.5 3.5-4.7 8.9-2.8 13.6 1.5 3.4-.9 5.9-3.2 8.3-.8 .9-1.7 1.8-2.3 2.7l10.5-9.5'/></svg>" },
+	pi: { svg: "<svg viewBox='165 165 470 470'><path fill-rule='evenodd' d='m165 165h352v235h-117v117h-117v118h-118zm118 118v117h117v-117z'/><path d='m517 400h118v235h-118z'/></svg>" },
+	antigravity: { tint: "#4285f4", svg: "<svg viewBox='0 0 180 180'><path d='m144 149c8 6 19 2 9-8-31-30-25-113-63-113-39 0-32 83-63 113-11 11 1 14 8 8 30-20 28-54 55-54 27 0 25 34 54 54z'/></svg>" },
+	gemini: { tint: "#4285f4", svg: "<svg viewBox='0 0 24 24'><path d='m11 19.3q1 2.2 1 4.7 0-2.5 .9-4.7 1-2.2 2.6-3.8t3.8-2.5q2.2-1 4.7-1-2.5 0-4.7-.9a12.3 12.3 0 0 1-3.8-2.6 12.3 12.3 0 0 1-2.6-3.8q-.9-2.2-.9-4.7 0 2.5-1 4.7-.9 2.2-2.5 3.8a12.3 12.3 0 0 1-3.8 2.6q-2.2 .9-4.7 .9 2.5 0 4.7 1 2.2 .9 3.8 2.5t2.5 3.8'/></svg>" },
+	kimi: { tint: "#2f80ed", svg: "<svg viewBox='0 0 24 24'><g><path d='m4.5 3h3.4v7.4l6.8-7.4h4.5l-7.9 8.5 8.5 9.5h-4.6l-7.3-8.2v8.2h-3.4z'/><circle cx='20.2' cy='3.8' r='1.8'/></g></svg>" },
+	opencode: { tint: "#ea8c3b", svg: "<svg viewBox='0 0 24 24'><g transform='translate(-7.2 -7.2) scale(0.075)'><path d='m320 224v128h-128v-128h128z' opacity='0.4'/><path fill-rule='evenodd' d='m384 416h-256v-320h256v320zm-64-256h-128v192h128v-192z'/></g></svg>" },
+	amp: { tint: "#f2543a", svg: "<svg viewBox='0.6 1.4 8.8 8.8'><path d='m2.38 9.23l1.97-1.99 .71 2.72 1.05-.29-1.04-3.95-3.89-1.05-.28 1.06 2.68 .73-1.96 1.99 .76 .78z'/><path d='m8.06 6.92l1.04-.29-1.04-3.95-3.89-1.05-.27 1.06 3.28 .9 .88 3.33z'/><path d='m6.56 8.44l1.04-.29-1.03-3.95-3.89-1.05-.28 1.06 3.28 .89 .88 3.34z'/></svg>" }
+};
+
+// packages/cli/src/mcp/apps/coin.ts
+function coin(r) {
+	const sp = r.harness === "scout" ? scoutMark() : r.harness === "channel" ? "<b>#</b>" : null;
+	const g = sp ? undefined : HARNESS_MARKS[harnessKey(r.harness) ?? ""];
+	const badge = r.mark === "part" ? `<i class="l-notch"></i>` : r.mark === "done" ? `<svg class="l-tick" viewBox="0 0 10 10"><path d="M2.4 5.3 4.3 7.1 7.7 3.2"/></svg>` : r.mark === "blocked" ? `<i class="l-block"></i>` : r.mark === "cancelled" ? `<i class="l-stop"></i>` : "";
+	const init = (r.harness ?? r.actor ?? (r.name ?? "").replace(/^scout-(?:platform-)?|^project-/i, "")).trim().slice(0, 1).toUpperCase() || "S";
+	return `<span class="l-coin"${g?.tint ? ` style="--tint:${g.tint}"` : ""}><span>${sp ?? g?.svg ?? `<b>${esc(init)}</b>`}</span>${badge}</span>`;
+}
+
 // packages/cli/src/mcp/apps/artifacts-client.ts
 var PANE_CAP = 15;
 var surface = "inline";
@@ -1158,8 +1207,10 @@ var store = new ControlPlaneStore({
 var cap = () => surface === "inline" ? ROW_CAP : PANE_CAP;
 function item(row) {
 	const meta = (row.meta ?? []).filter(Boolean).map((part, i) => row.lead && !i ? `<b>${esc(part)}</b>` : esc(part));
-	const inner = `<span class="c-dot ${row.tone ?? ""}"></span><span class="cp-main"><span class="cp-t">${esc(row.title)}</span>` + (meta.length ? `<span class="cp-m">${meta.join(" · ")}</span>` : "") + (row.detail ? `<span class="cp-d">${esc(row.detail)}</span>` : "") + `</span>${row.unread ? `<span class="cp-new" aria-label="${row.unread} unread">${row.unread}</span>` : `<span class="cp-age">${esc(row.age)}</span>`}`;
-	const kind = `cp-row${row.kind ? ` cp-${row.kind}` : ""}`;
+	const useCoin = row.coinMark !== undefined;
+	const leadMark = useCoin ? coin({ harness: row.coinHarness ?? null, name: row.title, mark: row.coinMark }) : `<span class="c-dot ${row.tone ?? ""}"></span>`;
+	const inner = `${leadMark}<span class="cp-main"><span class="cp-t">${esc(row.title)}</span>` + (meta.length ? `<span class="cp-m">${meta.join(" · ")}</span>` : "") + (row.detail ? `<span class="cp-d">${esc(row.detail)}</span>` : "") + `</span>${row.unread ? `<span class="cp-new" aria-label="${row.unread} unread">${row.unread}</span>` : `<span class="cp-age">${esc(row.age)}</span>`}`;
+	const kind = `cp-row${useCoin ? ` cp-coined m-${row.coinMark}` : ""}${row.kind ? ` cp-${row.kind}` : ""}`;
 	if (!row.go)
 		return `<div class="${kind}">${inner}</div>`;
 	const expands = row.open === undefined ? "" : ` aria-expanded="${row.open}"`;
@@ -1210,9 +1261,12 @@ function tile(go, count, label, urgent = false, aside = "") {
 function ask(f) {
 	const agent = agentLabel(f.targetAgentId);
 	const active = !f.terminal;
+	const coinMark = f.phase === "waiting" ? "waiting" : f.phase === "failed" ? "failed" : active ? "working" : "done";
 	return {
 		go: linkTo(f),
 		tone: f.phase === "waiting" ? "need" : f.phase === "failed" ? "bad" : active ? "work" : "done",
+		coinHarness: f.harness ?? null,
+		coinMark,
 		title: firstText(f.title, f.prompt) ?? "Ask",
 		meta: [f.phase !== "completed" && f.phase, agent, harness(f.harness), f.host && !agent?.endsWith(f.host) && f.host],
 		age: age(f.completedAt ?? f.startedAt)
@@ -1283,10 +1337,14 @@ function sessionItem(s, d) {
 	const state = s.activity?.state;
 	const by = harness(s.identity?.harness);
 	const waits = needsYou(s) ? plainText(s.approval) ?? plainText(s.blockers?.[0]) : null;
+	const waiting = needsYou(s);
+	const coinMark = waiting ? "waiting" : state === "working" ? "working" : state === "errored" ? "failed" : "idle";
 	return {
 		go: ref ? `peek:${ref}|${on}` : undefined,
 		open,
-		tone: needsYou(s) ? "need" : state === "working" ? "work" : state === "errored" ? "bad" : "idle",
+		tone: waiting ? "need" : state === "working" ? "work" : state === "errored" ? "bad" : "idle",
+		coinHarness: s.identity?.harness ?? null,
+		coinMark,
 		title: firstText(s.title, s.headline, s.goal) ?? `${by ?? "Agent"} session`,
 		meta: [by, repoAt(s.repoName, s.branch, s.cwd), on],
 		detail: !open || surface === "wide" ? waits : null,

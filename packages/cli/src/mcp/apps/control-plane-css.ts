@@ -44,9 +44,11 @@ export function controlPlaneCss(): string {
 .cp-tile i{margin-left:6px;font-style:normal;color:var(--c-warn)}
 .cp .c-grp{margin:12px 0 2px;font-weight:500}
 .cp .c-grp span{font-weight:400;color:var(--c-muted)}
-.cp-row{display:grid;grid-template-columns:7px minmax(0,1fr) auto;gap:0 9px;align-items:start;width:100%;padding:6px 0;border:0;border-top:1px solid var(--c-line);background:none;text-align:left}
+.cp-row{display:grid;grid-template-columns:10px minmax(0,1fr) auto;gap:0 9px;align-items:start;width:100%;padding:6px 0;border:0;border-top:1px solid var(--c-line);background:none;text-align:left}
+.cp-row.cp-coined{grid-template-columns:16px minmax(0,1fr) auto;gap:0 10px}
+.cp-row .l-coin{margin-top:2px}
 .c-grp+.cp-row{border-top-color:transparent}
-button.cp-row:hover{background:var(--c-hover);box-shadow:-6px 0 0 var(--c-hover),6px 0 0 var(--c-hover)}
+button.cp-row:hover{background:var(--c-hover);box-shadow:-6px 0 0 var(--c-hover),6px 0 0 var(--c-hover);border-radius:4px}
 .cp-row .c-dot{margin-top:6px}
 .cp-main{display:flex;flex-direction:column;min-width:0}
 .cp-t{overflow:hidden;font-size:13px;line-height:18px;text-overflow:ellipsis;white-space:nowrap}
@@ -54,7 +56,7 @@ button.cp-row:hover{background:var(--c-hover);box-shadow:-6px 0 0 var(--c-hover)
 .cp-m b{font-weight:400;color:var(--c-ink)}
 .cp-msg .cp-m b{font-weight:500}
 .cp-d{margin-top:2px;white-space:pre-line;font-size:12px;line-height:16px;overflow-wrap:anywhere}
-.cp-age{font:11px/18px var(--mono);color:var(--c-muted)}
+.cp-age{font-size:12px;line-height:18px;font-variant-numeric:tabular-nums;color:var(--c-muted)}
 .cp-new{min-width:18px;padding:0 5px;border-radius:9px;background:var(--c-warn);font:600 11px/18px var(--mono);text-align:center;color:var(--c-bg)}
 .cp-msg .cp-m{order:-1}
 .cp-msg .cp-t,.cp-ask .cp-t{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;white-space:normal;overflow-wrap:anywhere}
