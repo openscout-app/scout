@@ -893,6 +893,8 @@ describe("Phase 1: Codex managed daemon and mid-turn desktop steering", () => {
   describe("Codex desktop app", () => {
     const OTHER = "01999999-0000-7000-8000-000000000002";
     const METHODS = "ping,composer.inspect,composer.focus,composer.submit";
+    const V2 = "ping,composer.inspect,composer.send,composer.interrupt";
+    const MIXED = METHODS + ",composer.send";
 
     /** The app as Scout meets it: one thread showing, a draft per thread, and a prompt link that replaces a draft. */
     async function codexApp(setup: {
@@ -900,31 +902,56 @@ describe("Phase 1: Codex managed daemon and mid-turn desktop steering", () => {
       inspect?: Record<string, string>; refuseInspect?: string; followsLinks?: boolean;
       config?: { followUpQueueMode?: "steer" | "queue"; composerEnterBehavior?: "enter" | "cmdAlways" | "cmdIfMultiline" };
       onDraft?: () => void;
+      skipRecord?: boolean;
+      sendError?: string;
+      version?: string | null;
+      limit?: string;
+      activityOnOpen?: "busy" | "unknown";
+      threadTitle?: string | null;
+      firstTitleAfterOpen?: string;
     } = {}) {
       const folder = await mkdtemp(join(tmpdir(), "codex-app-"));
       const transcript = join(folder, "rollout.jsonl");
       await writeFile(transcript, "");
       const app = {
+        sendParams: undefined as Record<string, string> | undefined,
         showing: setup.showing ?? OTHER, drafts: { ...setup.drafts } as Record<string, string>,
         activity: setup.activity ?? "busy", sent: [] as Array<{ thread: string; text: string }>, calls: [] as string[],
       };
       const follow = (id: string) => { if (setup.followsLinks !== false) app.showing = id; };
       const deps = noHosts({
         codexAppSettleMs: 0,
+        codexConfirmMs: 0,
+        codexThreadTitle: () => setup.threadTitle === null ? undefined : setup.threadTitle ?? "Target",
         codexAppState: newCodexAppState(),
         codexHeldByApp: async () => true,
         codexActivity: async () => app.activity,
         findCodexTranscript: async () => transcript,
         codexDesktopConfig: async () => ({ followUpQueueMode: "unknown", composerEnterBehavior: "unknown", ...setup.config }),
-        openCodexThread: async (id) => { app.calls.push("open"); follow(id); },
+        openCodexThread: async (id) => { app.calls.push("open"); follow(id); if (setup.activityOnOpen) app.activity = setup.activityOnOpen; },
         draftCodexApp: async (id, body) => { app.calls.push("draft"); follow(id); if (setup.followsLinks !== false) app.drafts[id] = body; setup.onDraft?.(); },
         computerAgentCall: async (method, params) => {
           app.calls.push(method);
           const text = app.drafts[app.showing] ?? "";
-          if (method === "ping") return { ok: true, result: { methods: setup.methods ?? METHODS } };
+          if (method === "ping") return { ok: true, result: {
+            methods: setup.methods ?? METHODS,
+            ...(setup.version !== null ? { composerSendVersion: setup.version ?? "2" } : {}),
+            ...(setup.limit ? { composerSendMaxLength: setup.limit } : {}),
+          } };
           if (method === "composer.inspect") return setup.refuseInspect
             ? { ok: false, error: setup.refuseInspect }
-            : { ok: true, result: { empty: String(!text), draftLength: String(text.length), composerCount: "1", modalBlocked: "false", windowCount: "1", ...setup.inspect } };
+            : { ok: true, result: { empty: String(!text), draftLength: String(text.length), composerCount: "1", modalBlocked: "false", windowCount: "1",
+              activeWindowTitle: (app.calls.at(-2) === "open" ? setup.firstTitleAfterOpen : undefined)
+                ?? (app.showing === SESSION ? "Target" : "Other Thread"),
+              ...setup.inspect } };
+          if (method === "composer.send") {
+            app.sendParams = params;
+            if (setup.sendError) return { ok: false, error: setup.sendError };
+            const message = params?.text ?? "";
+            app.sent.push({ thread: app.showing, text: message });
+            if (!setup.skipRecord) await recorded(message);
+            return { ok: true, result: { submitMethod: "button", mode: params?.mode ?? "" } };
+          }
           if (text !== params?.text) return { ok: false, error: "The composer changed or lost focus; nothing was submitted." };
           if (method === "composer.focus") return { ok: true, result: { pid: "77" } };
           if (method !== "composer.submit") throw new Error(`unexpected ${method}`);
@@ -938,6 +965,166 @@ describe("Phase 1: Codex managed daemon and mid-turn desktop steering", () => {
       const send = (mode: "steer" | "submit" = "steer", body = "steer now", sessionId = SESSION) => deliverInPlace({ sessionId, harness: "codex", body, mode }, deps);
       return { app, deps, send, recorded, [Symbol.asyncDispose]: () => rm(folder, { recursive: true, force: true }) };
     }
+
+    test.each([
+      ["submit", "idle", "cmdAlways", V2],
+      ["steer", "busy", "cmdIfMultiline", METHODS + ",composer.send,composer.interrupt"],
+    ] as const)("%s uses guarded send with the host's %s activity", async (mode, activity, composerEnterBehavior, methods) => {
+      const body = "first\nsecond";
+      await using codex = await codexApp({ activity, methods, inspect: { activeWindowTitle: "TARGET — Codex" }, config: { composerEnterBehavior } });
+      expect(await codex.send(mode, body)).toMatchObject({ ok: true, via: "scout-computer" });
+      expect(codex.app.calls).toEqual(["ping", "composer.inspect", "open", "composer.inspect", "composer.send"]);
+      expect(codex.app.sendParams).toEqual({
+        bundleId: "com.openai.codex", text: body, mode, allowBusy: String(mode === "steer"),
+        enterBehavior: composerEnterBehavior, expectedThreadTitle: "Target",
+      });
+      expect(codex.app.sent).toEqual([{ thread: SESSION, text: body }]);
+    });
+
+    test.each(["Codex", "ChatGPT", "", "Other Thread"])("a failed switch to the target refuses window '%s'", async activeWindowTitle => {
+      await using codex = await codexApp({ methods: MIXED, followsLinks: false, inspect: { activeWindowTitle } });
+      expect(await codex.send()).toMatchObject({ ok: false, nothingSent: true, detail: expect.stringContaining("wrong_window") });
+      expect(codex.app.calls).not.toContain("composer.send");
+      expect(codex.app.calls).not.toContain("draft");
+    });
+
+    test("a delayed title update is rechecked without reopening or dropping the send guard", async () => {
+      await using codex = await codexApp({ methods: V2, firstTitleAfterOpen: "ChatGPT" });
+      expect(await codex.send()).toMatchObject({ ok: true });
+      expect(codex.app.calls).toEqual(["ping", "composer.inspect", "open", "composer.inspect", "composer.inspect", "composer.send"]);
+      expect(codex.app.sendParams?.expectedThreadTitle).toBe("Target");
+    });
+
+    test("an untitled idle thread uses the exact-text bound path with plain Return", async () => {
+      await using codex = await codexApp({ methods: MIXED, threadTitle: null, activity: "idle", config: { composerEnterBehavior: "enter" } });
+      expect(await codex.send("submit")).toMatchObject({ ok: true });
+      expect(codex.app.calls.slice(-3)).toEqual(["draft", "composer.focus", "composer.submit"]);
+      expect(codex.app.calls).not.toContain("composer.send");
+      expect(codex.app.sent).toEqual([{ thread: SESSION, text: "steer now" }]);
+    });
+
+    test.each([
+      ["steer", "busy", MIXED, "enter", null],
+      ["submit", "idle", V2, "enter", ""],
+      ["submit", "idle", MIXED, "cmdAlways", "  "],
+      ["submit", "idle", MIXED, "cmdIfMultiline", null],
+    ] as const)("untitled %s with %s activity, %s and %s refuses before navigation", async (mode, activity, methods, composerEnterBehavior, threadTitle) => {
+      await using codex = await codexApp({ methods, threadTitle, activity, followsLinks: false, config: { composerEnterBehavior } });
+      expect(await codex.send(mode, "first\nsecond")).toMatchObject({
+        ok: false, nothingSent: true, detail: expect.stringContaining("no title"),
+      });
+      expect(codex.app.calls).toEqual(["ping"]);
+    });
+
+    test.each([null, "1", "2beta"])("send version %s uses bound submission, never unguarded send", async version => {
+      await using codex = await codexApp({ methods: MIXED, version });
+      expect(await codex.send()).toMatchObject({ ok: true });
+      expect(codex.app.calls.slice(-3)).toEqual(["draft", "composer.focus", "composer.submit"]);
+      expect(codex.app.calls).not.toContain("composer.send");
+    });
+
+    test.each(["x".repeat(4001), "x" + "\t".repeat(1000)])("oversized idle text uses bound submission", async body => {
+      await using codex = await codexApp({ methods: MIXED, activity: "idle" });
+      expect(await codex.send("submit", body)).toMatchObject({ ok: true });
+      expect(codex.app.calls.slice(-3)).toEqual(["draft", "composer.focus", "composer.submit"]);
+      expect(codex.app.sent).toEqual([{ thread: SESSION, text: body }]);
+    });
+
+    test.each(["cmdAlways", "cmdIfMultiline"] as const)("oversized idle text reports the length limit with %s", async composerEnterBehavior => {
+      await using codex = await codexApp({ methods: MIXED, activity: "idle", limit: "5", config: { composerEnterBehavior } });
+      const result = await codex.send("submit", "one\ntwo");
+      expect(result).toMatchObject({ ok: false, nothingSent: true, detail: expect.stringContaining("5 characters") });
+      expect(codex.app.calls).toEqual(["ping"]);
+    });
+
+    test.each([
+      ["busy", MIXED, "x".repeat(4001), "4000", "4000"],
+      ["idle", V2, "x" + "\t".repeat(1000), undefined, "4000"],
+      ["busy", MIXED, "x\ty", "5", "5"],
+      ["idle", MIXED, "\x1b[31mred", undefined, "control"],
+      ["idle", MIXED, "stop\x03", undefined, "control"],
+      ["busy", MIXED, "delete\x7f", undefined, "control"],
+    ] as const)("invalid %s input is refused before navigation", async (activity, methods, body, limit, reason) => {
+      await using codex = await codexApp({ methods, activity, limit });
+      expect(await codex.send(activity === "busy" ? "steer" : "submit", body)).toMatchObject({
+        ok: false, code: "in_place_failed", nothingSent: true, detail: expect.stringContaining(reason),
+      });
+      expect(codex.app.calls).toEqual(["ping"]);
+    });
+
+    test("the advertised limit counts Swift characters after tab and newline normalization", async () => {
+      await using codex = await codexApp({ methods: V2, version: "3", limit: "6" });
+      expect(await codex.send("steer", "😀\t\r\n")).toMatchObject({ ok: true });
+      expect(codex.app.calls.at(-1)).toBe("composer.send");
+    });
+
+    test.each([["busy", "busy"], ["unknown", "activity_unknown"]] as const)(
+      "thread becoming %s during navigation is a clean refusal", async (activityOnOpen, code) => {
+        await using codex = await codexApp({ methods: V2, activity: "idle", activityOnOpen });
+        expect(await codex.send("submit")).toMatchObject({ ok: false, code, nothingSent: true });
+        expect(codex.app.calls).not.toContain("composer.send");
+      },
+    );
+
+    test("a send acknowledgement and an older matching transcript entry are not proof", async () => {
+      await using codex = await codexApp({ methods: V2, skipRecord: true });
+      await codex.recorded("steer now");
+      const result = await codex.send();
+      expect(result).toMatchObject({ ok: false, detail: expect.stringContaining("not recorded") });
+      expect(result).toMatchObject({ nothingSent: false });
+      expect(codex.app.sent).toHaveLength(1);
+    });
+
+    test.each([
+      ["draft", { drafts: { [SESSION]: "human draft" } }, "busy"],
+      ["modal", { inspect: { modalBlocked: "true" } }, "session_blocked"],
+      ["queued follow-ups", { config: { followUpQueueMode: "queue" } }, "in_place_failed"],
+    ] as const)("%s blocks guarded send without touching the composer", async (_, setup, code) => {
+      await using codex = await codexApp({ ...setup, methods: V2 });
+      const drafts = { ...codex.app.drafts };
+      expect(await codex.send()).toMatchObject({ ok: false, code, nothingSent: true });
+      expect(codex.app.drafts).toEqual(drafts);
+      expect(codex.app.calls).not.toContain("draft");
+      expect(codex.app.calls).not.toContain("composer.send");
+    });
+
+    test.each([METHODS, "ping,composer.focus,composer.submit"])("legacy %s refuses multiline Cmd+Return before opening", async methods => {
+      await using codex = await codexApp({ methods, activity: "idle", config: { composerEnterBehavior: "cmdIfMultiline" } });
+      expect(await codex.send("submit", "first\nsecond")).toMatchObject({ ok: false, nothingSent: true, detail: expect.stringContaining("Cmd+Return") });
+      expect(codex.app.calls).toEqual(["ping"]);
+    });
+
+    test.each([
+      ["[wrong_thread] Window changed; refusing to submit.", "in_place_failed"],
+      ["[user_draft_present] Refusing to overwrite draft.", "busy"],
+      ["[session_blocked] A dialog appeared.", "session_blocked"],
+      ["[invalid_params] Text is too long.", "in_place_failed"],
+      ["[composer_focus_failed] Cannot focus.", "in_place_failed"],
+    ] as const)("a last-moment refusal never falls back to a prompt link: %s", async (sendError, code) => {
+      await using codex = await codexApp({ methods: MIXED, sendError });
+      expect(await codex.send()).toMatchObject({ ok: false, code, nothingSent: true, detail: sendError });
+      expect(codex.app.calls.at(-1)).toBe("composer.send");
+      expect(codex.app.sent).toEqual([]);
+    });
+
+    test.each([
+      "[composer_draft_uncertain] A modal appeared after typing; draft may remain.",
+      "[composer_focus_lost] Nothing was sent.",
+      "[composer_text_mismatch] Draft left unsubmitted.",
+      "[session_blocked] Late dialog; draft may remain.",
+      "[wrong_thread] Window changed after typing.",
+      "[ambiguous_window] Typing has started.",
+      "App exited between chunks. Nothing was sent.",
+      "Timed out on composer.send.",
+    ])(
+      "an uncertain send does not claim an untouched composer: %s", async sendError => {
+        await using codex = await codexApp({ methods: MIXED, sendError });
+        const result = await codex.send();
+        expect(result).toMatchObject({ ok: false, detail: expect.stringContaining(sendError) });
+        expect(result).toMatchObject({ nothingSent: false });
+        expect(codex.app.calls.at(-1)).toBe("composer.send");
+      },
+    );
 
     test.each([["steer", "busy"], ["submit", "idle"]] as const)("%s reaches the exact thread while another one is showing", async (mode, activity) => {
       await using codex = await codexApp({ activity });
@@ -974,15 +1161,17 @@ describe("Phase 1: Codex managed daemon and mid-turn desktop steering", () => {
       expect(codex.app.sent).toEqual([]);
     });
 
-    test("text Scout left when the thread got busy is submitted once, when it is idle again", async () => {
-      let first = true;
-      await using codex = await codexApp({ activity: "idle", onDraft: () => { if (first) codex.app.activity = "busy"; first = false; } });
-      expect(await codex.send("submit")).toMatchObject({ ok: false, code: "busy", detail: expect.stringContaining("still in the thread's composer") });
-      expect(codex.app.drafts[SESSION]).toBe("steer now");
-      codex.app.activity = "idle";
-      expect(await codex.send("submit")).toMatchObject({ ok: true });
-      expect(codex.app.sent).toEqual([{ thread: SESSION, text: "steer now" }]);
-    });
+    test.each([["busy", "busy"], ["unknown", "activity_unknown"]] as const)(
+      "a draft left when activity becomes %s is not marked untouched and submits once when idle", async (activity, code) => {
+        let first = true;
+        await using codex = await codexApp({ activity: "idle", onDraft: () => { if (first) codex.app.activity = activity; first = false; } });
+        expect(await codex.send("submit")).toMatchObject({ ok: false, code, nothingSent: false, detail: expect.stringContaining("still in the thread's composer") });
+        expect(codex.app.drafts[SESSION]).toBe("steer now");
+        codex.app.activity = "idle";
+        expect(await codex.send("submit")).toMatchObject({ ok: true });
+        expect(codex.app.sent).toEqual([{ thread: SESSION, text: "steer now" }]);
+      },
+    );
 
     test("text Scout left that a person sent is not sent again", async () => {
       await using codex = await codexApp({ activity: "idle", onDraft: () => { codex.app.activity = "busy"; } });

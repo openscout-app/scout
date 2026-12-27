@@ -396,6 +396,21 @@ describe("invokeSessionInPlace", () => {
     expect(refused.message).toContain("may have reached the composer");
   });
 
+  test("an uncertain Codex draft is neither retried nor handed off", async () => {
+    const app = { via: "scout-computer", location: "Codex" } as const;
+    const session = harness({
+      probes: [{ live: true, ...app, activity: "idle" }],
+      deliveries: [
+        { ok: false, code: "in_place_failed", ...app, nothingSent: false, detail: "[composer_draft_uncertain] Late modal; draft may remain." },
+        typedOk,
+      ],
+      input: { harness: "codex" },
+    });
+    expect(await refusal(session.run)).toMatchObject({ stage: "in_place_failed", message: expect.stringContaining("draft may remain") });
+    expect(session.probeCount()).toBe(1);
+    expect(session.typed).toEqual([]);
+  });
+
   test("a Codex thread in an app that cannot be typed into right now goes back to the caller", async () => {
     const app = { via: "scout-app", location: "the ChatGPT app’s Codex" } as const;
     for (const delivery of [
