@@ -1,3 +1,4 @@
+import { DispatchStalledError } from "./dispatch-stalled.js";
 import { describe, expect, test } from "bun:test";
 import { chmodSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -146,6 +147,17 @@ describe("Seam 2: v2-invocation-bridge (zero-LLM real-stdio subprocess mocks)", 
       );
       expect(fallbackCalled).toBe(1);
       expect(rTmux.output).toBe("from-legacy-tmux");
+
+      // Keep the broker's submission-unknown signal intact across the bridge.
+      const stalled = new DispatchStalledError({ sessionName: "live", paneTail: "", retries: 0 });
+      let attempts = 0;
+      await expect(invokeLocalEndpointViaV2(
+        makeEndpoint({ cwd: dir, transport: "tmux" }),
+        makeInvocation({ task: "delayed paste" }),
+        {},
+        { runtime, fallbackInvoke: async () => { attempts++; throw stalled; } },
+      )).rejects.toBe(stalled);
+      expect(attempts).toBe(1);
     } finally {
       await runtime.shutdown();
       rmSync(dir, { recursive: true, force: true });

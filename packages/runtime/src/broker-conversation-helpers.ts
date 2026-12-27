@@ -364,6 +364,10 @@ export function completedFlightFromBrokerReply(
 ): FlightRecord {
   const replySource = metadataStringValue(reply.metadata, "source");
   const { waitingOn: _waitingOn, ...metadata } = flight.metadata ?? {};
+  const outcome = metadata.dispatchOutcome as { status?: string; reason?: string } | undefined;
+  if (outcome?.status === "submission_unknown" && outcome.reason === "dispatch_stalled") {
+    metadata.dispatchOutcome = { ...outcome, status: "submitted", reason: "broker_reply", checkedAt: reply.createdAt };
+  }
   const { waitingOn: _projected, ...record } = flight;
   return {
     ...record,

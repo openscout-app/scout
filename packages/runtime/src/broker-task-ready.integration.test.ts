@@ -36,6 +36,13 @@ test("a task marked notify becomes Ready for the operator; Hold keeps it; Contin
     metadata: { cardless: true, sessionBacked: true, pendingExternalSession: true },
   });
   const pastes = () => readFileSync(log, "utf8").split("\n").filter(line => line.startsWith("paste-buffer")).length;
+  // The simulated worker can only answer after the paste is submitted.
+  const waitForSubmit = async (expected: number) => {
+    const submits = await broker.waitFor(async () => readFileSync(log, "utf8").split("\n")
+      .filter(line => /^send-keys .* Enter$/.test(line)).length, count => count >= expected);
+    expect(submits).toBe(expected);
+    expect(pastes()).toBe(expected);
+  };
   const flightOf = (invocationId: string) => broker.getJson<{ flight: FlightRecord }>(url, `/v1/invocations/${invocationId}`).then(value => value.flight);
   const work = async (id: string) => (await broker.readSnapshot<{ collaborationRecords: Record<string, CollaborationRecord> }>(url)).collaborationRecords[id];
   const ask = (requestId: string, body: string, notify: boolean) => broker.postJson<Receipt>(url, "/v1/deliver", {
@@ -49,7 +56,7 @@ test("a task marked notify becomes Ready for the operator; Hold keeps it; Contin
 
   // An unmarked task behaves as before: done, no Ready.
   const plain = await ask("plain-ask", "Count the files.", false);
-  await broker.waitFor(async () => pastes(), count => count === 1);
+  await waitForSubmit(1);
   await answer("plain-answer", plain.flight!.invocationId, "There are 12 files.");
   const plainDone = await broker.waitFor(() => flightOf(plain.flight!.invocationId), flight => flight.state === "completed");
   expect(plainDone.metadata?.ready).toBeUndefined();
@@ -58,7 +65,7 @@ test("a task marked notify becomes Ready for the operator; Hold keeps it; Contin
 
   // A marked task: Ready on the flight, next move on the operator, work item in review.
   const marked = await ask("marked-ask", "Fix the flaky test.", true);
-  await broker.waitFor(async () => pastes(), count => count === 2);
+  await waitForSubmit(2);
   await answer("marked-answer", marked.flight!.invocationId, "## Done\n\nFixed the flaky test in `a.test.ts`.\n\nDetails follow.");
   const ready = await broker.waitFor(() => flightOf(marked.flight!.invocationId), flight => Boolean(flight.metadata?.ready));
   expect(ready.state).toBe("completed");
@@ -80,7 +87,7 @@ test("a task marked notify becomes Ready for the operator; Hold keeps it; Contin
   const continued = await broker.postJson<TaskReadyDecideResponse>(url, "/v1/tasks/ready/decide", { ref: marked.flight!.invocationId, decision: "continue" });
   expect(continued.ready.state).toBe("continued");
   expect(continued.continuation?.invocationId).toBeDefined();
-  await broker.waitFor(async () => pastes(), count => count === 3);
+  await waitForSubmit(3);
   const after = await flightOf(marked.flight!.invocationId);
   expect(after.metadata).toMatchObject({ nextMoveOwnerId: "ready-worker", ready: { state: "continued" } });
   expect(await work(workId)).toMatchObject({ state: "working", acceptanceState: "none", nextMoveOwnerId: "ready-worker" });
@@ -108,7 +115,7 @@ test("a task marked notify becomes Ready for the operator; Hold keeps it; Contin
 
   // An open task waiting on review: Done completes it.
   const review = await ask("review-ask", "Open the pull request.", true);
-  await broker.waitFor(async () => pastes(), count => count === 4);
+  await waitForSubmit(4);
   await broker.postJson(url, "/v1/messages/reply", { requestId: "review-wait", senderId: "ready-worker", ref: review.flight!.invocationId,
     body: "The pull request is open.", waitingOn: { kind: "review", summary: "The pull request is open." } });
   const waiting = await broker.waitFor(() => flightOf(review.flight!.invocationId), flight => Boolean(flight.metadata?.ready));

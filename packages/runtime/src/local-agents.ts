@@ -1,3 +1,4 @@
+import { tmuxPasteMatcher } from "./harness-adapter/tmux-paste.js";
 import type { LaunchScopes } from "./memory/session-bootstrap.js";
 import { canResumeOneOffTmuxWorker } from "./broker-cardless-session-reaper.js";
 import { existingCodexNativeSession } from "@openscout/agent-sessions/local";
@@ -272,6 +273,7 @@ import {
   waitForReadyComposer,
   handleManagedTmuxPermission,
   tmuxPaneTailContainsPromptFragment,
+  tmuxPaneTailComposerState,
   tmuxPaneTailShowsClaudePromptAccepted,
   stripTerminalControlSequences,
   findActiveTmuxComposerAnchor,
@@ -3100,6 +3102,29 @@ export async function sendTmuxPrompt(
   };
   await guardLivePermissionDialog();
   const effectiveStrategy = strategy ?? buildTmuxDispatchStrategy("claude", prompt);
+  const matchPaste = tmuxPasteMatcher(effectiveStrategy.harness);
+  // Preserve styles to distinguish idle suggestions from actual input.
+  const captureStyledFrame = async () => (await run(
+    ["capture-pane", "-pe", "-t", sessionName, "-S", "-80"],
+    { timeoutMs: 2_000, maxStdoutBytes: 256 * 1024 },
+  )).stdout;
+  if (matchPaste && tmuxPaneTailComposerState(await captureStyledFrame()) !== null) {
+    throw new DeliveryBlockedError({
+      stage: "in_place_unverified",
+      summary: "Waiting for an empty composer.",
+      message: "Scout could not confirm an empty input before pasting.",
+    });
+  }
+  // Once pasted, a missing or unsafe frame leaves delivery uncertain.
+  // Never turn a failed capture into a retry of the entire prompt.
+  const stalled = () => new DispatchStalledError({ sessionName, paneTail: "", retries: 0 });
+  const guardedPasteFrame = async () => {
+    const frame = await captureStyledFrame().catch(() => "");
+    if (classifyTmuxDispatchGuard(stripTerminalControlSequences(frame), effectiveStrategy.harness) !== "clear") {
+      throw stalled();
+    }
+    return frame;
+  };
   const bufferName = `openscout-prompt-${randomUUID()}`;
   let bufferOwned = true;
   try {
@@ -3116,12 +3141,22 @@ export async function sendTmuxPrompt(
     // paste-buffer -d deletes the buffer after consumption; no manual cleanup needed.
     bufferOwned = false;
 
-    // Let the target PTY drain the bracketed paste before the submit chord lands —
-    // without this gap, the submit keys can race the paste tail and get swallowed.
+    let pasted: string | null = null;
     await tmuxDispatchSleep(TMUX_PASTE_DRAIN_MS);
-    // Re-check immediately before sending submit keys so a dialog that opened
-    // during paste/drain can never receive an accidental Enter.
-    await guardLivePermissionDialog();
+    if (matchPaste) {
+      // tmux acknowledges the write, not consumption by Claude. Under load
+      // the first paint can lag both of the old, timer-based Enter attempts.
+      const deadline = Date.now() + 30_000;
+      for (;;) {
+        const frame = await guardedPasteFrame();
+        pasted = matchPaste(frame, prompt);
+        if (pasted) break;
+        if (Date.now() >= deadline) throw stalled();
+        await tmuxDispatchSleep(TMUX_VERIFY_POLL_MS);
+      }
+    } else {
+      await guardLivePermissionDialog();
+    }
     await run(["send-keys", "-t", sessionName, ...effectiveStrategy.submit], { timeoutMs: 2_000 });
 
     // Sample twice: a fast probe at ~250ms catches the common-case clear; a
@@ -3136,7 +3171,13 @@ export async function sendTmuxPrompt(
 
     // Never send a blind retry Enter into a live permission dialog — doing so
     // could accept the highlighted option without an operator decision.
-    if (await guardLivePermissionDialog()) {
+    if (matchPaste) {
+      const frame = await guardedPasteFrame();
+      if (tmuxPaneTailComposerState(frame) === null) return { submitted: true, retries: 0 };
+      if (matchPaste(frame, prompt) !== pasted) {
+        throw stalled();
+      }
+    } else if (await guardLivePermissionDialog()) {
       return { submitted: true, retries: 0 };
     }
 
@@ -3186,6 +3227,7 @@ async function dispatchVerifiedAfter(
   await tmuxDispatchSleep(delayMs);
   const paneTail = await captureTmuxPaneTail(sessionName, TMUX_CAPTURE_TAIL_LINES, socketPath);
   if (!paneTail) {
+    if (tmuxPasteMatcher(strategy.harness)) return false;
     // Capture failed (session gone, tmux unavailable). Treat as verified to avoid
     // throwing a spurious stall — the broker's normal error paths will surface any
     // real session loss.
