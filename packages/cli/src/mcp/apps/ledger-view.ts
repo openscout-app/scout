@@ -16,15 +16,16 @@ export type LedgerView = {
   now?: number;
 };
 
-const ARROW = `<svg class="l-go" viewBox="0 0 8 8" aria-hidden="true"><path d="M1 7 7.4.6M2.4.6h5v5"/></svg>`;
-const CHEV = `<i class="l-chev" aria-hidden="true"></i>`;
-const ctrl = (key: string, label: string, cls: string, body: string, attrs = "") =>
+export const ARROW = `<svg class="l-go" viewBox="0 0 8 8" aria-hidden="true"><path d="M1 7 7.4.6M2.4.6h5v5"/></svg>`;
+export const CHEV = `<i class="l-chev" aria-hidden="true"></i>`;
+export const ctrl = (key: string, label: string, cls: string, body: string, attrs = "") =>
   `<div class="${cls}" data-key="${esc(key)}" role="${/^(?:open:|scout|answer)/.test(key) ? "link" : "button"}" tabindex="0" aria-label="${esc(label)}"${attrs}>${body}</div>`;
 const hLabel = (r: LedgerRow) => r.harness === "scout" ? "Operator" : r.harness === "channel" ? "Channel" : harnessName(harnessKey(r.harness) ?? "") || r.harness;
 const actorOf = (r: LedgerRow) => { const t = r.actor === undefined ? r.name : r.actor; return t && t !== r.title ? t : r.project !== r.title ? r.project ?? null : null; };
-const openWork = (r: LedgerRow, cls: string, body: string) => (r.workUrl || r.followUrl ? ctrl(`open:${r.key}`, `Open work: ${r.title}`, cls, body) : "");
+const openVerb = (r: LedgerRow) => (r.workUrl ? "Open work" : /\/sessions\//.test(r.followUrl ?? "") ? "Open session" : "Open conversation");
+const openWork = (r: LedgerRow, cls: string, body: string) => (r.workUrl || r.followUrl ? ctrl(`open:${r.key}`, `${openVerb(r)}: ${r.title}`, cls, body) : "");
 
-function coin(r: LedgerRow): string {
+export function coin(r: Pick<LedgerRow, "harness" | "name" | "actor" | "mark">): string {
   const sp = r.harness === "scout" ? scoutMark() : r.harness === "channel" ? "<b>#</b>" : null;
   const g = sp ? undefined : HARNESS_MARKS[harnessKey(r.harness) ?? ""];
   const badge = r.mark === "part" ? `<i class="l-notch"></i>`
@@ -54,7 +55,7 @@ function detail(r: LedgerRow, v: LedgerView, now: number): string {
     + (v.notice ? `<p class="l-dim" role="status">${esc(v.notice)}</p>` : "")
     + `<footer><span class="l-who">${r.name ? `<span${r.name !== tag ? "" : ' class="l-name"'}>${esc(r.name)} · </span>` : ""}${esc(who)}</span>`
     + (r.canCancel && r.flightId && v.canCall ? ctrl(`cancel:${r.flightId}`, `Cancel ${r.title}`, "l-link", v.cancelling ? "Cancelling…" : "Cancel") : "")
-    + openWork(r, "l-link l-main", `${r.workUrl ? "Open work" : "Open in Scout"} ${ARROW}`) + "</footer></div>";
+    + openWork(r, "l-link l-main", `${openVerb(r)} ${ARROW}`) + "</footer></div>";
 }
 
 function line(r: LedgerRow, v: LedgerView, now: number): string {

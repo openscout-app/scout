@@ -171,7 +171,7 @@ test("hydrates flightless FYI card rows from _meta and folds superseded FYI card
   expect(card.calls[0].arguments).toEqual({ flightId: "note:m-1", card: { at: 100 } });
   expect(html).toContain("UI Layout Review");
   expect(html).toContain("FYI · Main is green.");
-  expect(await card.click("row:note:m-1")).toContain("Open in Scout");
+  expect(await card.click("row:note:m-1")).toContain("Open session");
   await card.settle(170);
   expect(card.heights.at(-1)).toBe(0);
 });
