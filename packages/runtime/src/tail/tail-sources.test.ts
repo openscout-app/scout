@@ -841,7 +841,21 @@ describe("tail transcript sources", () => {
     expect(event?.summary).toBe("res: alpha beta (2 lines)");
   });
 
-  test("discovers and parses Grok event logs without process discovery", () => {
+  test("Grok discovery lets a queued probe run before reaching the last directory", async () => {
+    const root = process.env.OPENSCOUT_TAIL_GROK_SESSIONS_ROOT!;
+    const deep = join(root, "d/".repeat(96), "session");
+    mkdirSync(deep, { recursive: true });
+    const path = join(deep, "events.jsonl");
+    const probe = new Promise<void>((resolve) => setImmediate(() => {
+      writeFileSync(path, "{}\n");
+      resolve();
+    }));
+    const transcripts = await GrokSource.discoverTranscripts([]);
+    await probe;
+    expect(transcripts.map((item) => item.transcriptPath)).toEqual([path]);
+  });
+
+  test("discovers and parses Grok event logs without process discovery", async () => {
     const projectDir = join(
       process.env.OPENSCOUT_TAIL_GROK_SESSIONS_ROOT!,
       encodeURIComponent("/Users/you/dev/openscout"),
@@ -880,7 +894,7 @@ describe("tail transcript sources", () => {
       "utf8",
     );
 
-    const transcripts = GrokSource.discoverTranscripts([]);
+    const transcripts = await GrokSource.discoverTranscripts([]);
     expect(transcripts).toHaveLength(1);
     expect(transcripts[0]?.source).toBe("grok");
     expect(transcripts[0]?.cwd).toBe("/Users/you/dev/openscout");
@@ -913,7 +927,7 @@ describe("tail transcript sources", () => {
     expect(phaseEvent?.summary).toBe("phase · tool_execution");
   });
 
-  test("emits a reply-only Grok turn's prompt and reply from updates.jsonl", () => {
+  test("emits a reply-only Grok turn's prompt and reply from updates.jsonl", async () => {
     const sessionId = "019edd6b-reply-only";
     const sessionDir = join(
       process.env.OPENSCOUT_TAIL_GROK_SESSIONS_ROOT!,
@@ -952,7 +966,7 @@ describe("tail transcript sources", () => {
     ].map((line) => JSON.stringify(line));
     writeFileSync(join(sessionDir, "events.jsonl"), lines.join("\n") + "\n", "utf8");
 
-    const transcript = GrokSource.discoverTranscripts([]).find((entry) => entry.sessionId === sessionId);
+    const transcript = (await GrokSource.discoverTranscripts([])).find((entry) => entry.sessionId === sessionId);
     expect(transcript).toBeDefined();
     const ctx = makeContext("grok", transcript!);
     const events = lines.flatMap((line, lineOffset) => parsedEventsToArray(GrokSource.parseLine(line, { ...ctx, lineOffset })));
@@ -1016,7 +1030,7 @@ describe("tail transcript sources", () => {
     expect(events[1]!.ts).toBe(Date.parse("2026-04-27T15:00:02.000Z"));
   });
 
-  test("enriches Grok shell tool events with commands from updates.jsonl", () => {
+  test("enriches Grok shell tool events with commands from updates.jsonl", async () => {
     const projectDir = join(
       process.env.OPENSCOUT_TAIL_GROK_SESSIONS_ROOT!,
       encodeURIComponent("/Users/you/dev/openscout"),
@@ -1072,7 +1086,7 @@ describe("tail transcript sources", () => {
       "utf8",
     );
 
-    const transcripts = GrokSource.discoverTranscripts([]);
+    const transcripts = await GrokSource.discoverTranscripts([]);
     const transcript = transcripts.find((entry) => entry.sessionId === "019edd6b-shell-enrich");
     expect(transcript).toBeDefined();
 
@@ -1101,7 +1115,7 @@ describe("tail transcript sources", () => {
     expect(completed?.summary).toBe(`Shell · ${shellCommand} · success`);
   });
 
-  test("enriches Grok StrReplace tool events with old/new edit previews", () => {
+  test("enriches Grok StrReplace tool events with old/new edit previews", async () => {
     const projectDir = join(
       process.env.OPENSCOUT_TAIL_GROK_SESSIONS_ROOT!,
       encodeURIComponent("/Users/you/dev/openscout"),
@@ -1161,7 +1175,7 @@ describe("tail transcript sources", () => {
       "utf8",
     );
 
-    const transcripts = GrokSource.discoverTranscripts([]);
+    const transcripts = await GrokSource.discoverTranscripts([]);
     const transcript = transcripts.find((entry) => entry.sessionId === "019edd6b-strreplace-enrich");
     expect(transcript).toBeDefined();
 

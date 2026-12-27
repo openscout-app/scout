@@ -145,12 +145,14 @@ function appendRollingTail(
  * Streams newline-delimited bytes from a file using fixed reusable scratch buffers
  * (zero per-line Buffer allocations). Lines up to `maxLineBytes` are delivered whole;
  * lines exceeding `maxLineBytes` are never fully materialized in memory.
+ * Yields after each processed chunk. Drain or close the iterator to release
+ * the file descriptor and scratch buffers.
  */
-export function streamJsonlLines(
+export function* streamJsonlLineSteps(
   path: string,
   handlers: StreamJsonlHandlers,
   options: StreamJsonlOptions = {},
-): boolean {
+): Generator<void, boolean> {
   const chunkBytes = Math.max(4096, options.chunkBytes ?? DEFAULT_JSONL_CHUNK_BYTES);
   const maxLineBytes = Math.max(4096, options.maxLineBytes ?? DEFAULT_MAX_JSONL_LINE_BYTES);
   const prefixCap = Math.min(maxLineBytes, Math.max(256, options.oversizedPrefixBytes ?? DEFAULT_OVERSIZED_PREFIX_BYTES));
@@ -291,6 +293,7 @@ export function streamJsonlLines(
           return true;
         }
       }
+      yield;
     }
 
     if (oversized || pendingBytes > 0) {
@@ -303,6 +306,36 @@ export function streamJsonlLines(
       closeSync(fd);
     } catch {
       /* ignore close errors */
+    }
+  }
+}
+
+export function streamJsonlLines(
+  path: string,
+  handlers: StreamJsonlHandlers,
+  options: StreamJsonlOptions = {},
+): boolean {
+  return runScan(streamJsonlLineSteps(path, handlers, options));
+}
+
+/** Drain the same discovery and JSONL checkpoints for synchronous consumers. */
+export function runScan<T>(steps: Generator<void, T>): T {
+  for (;;) {
+    const step = steps.next();
+    if (step.done) return step.value;
+  }
+}
+
+/** Let the broker handle sockets even during a single very large transcript. */
+export async function runScanAsync<T>(steps: Generator<void, T>): Promise<T> {
+  const budgetMs = 4;
+  let deadline = performance.now() + budgetMs;
+  for (;;) {
+    const step = steps.next();
+    if (step.done) return step.value;
+    if (performance.now() >= deadline) {
+      await new Promise<void>(resolve => setImmediate(resolve));
+      deadline = performance.now() + budgetMs;
     }
   }
 }
