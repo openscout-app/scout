@@ -725,6 +725,10 @@ function normalizeLocalAgentTransport(value: string | undefined, harness: AgentH
     return "tmux";
   }
 
+  if (harness === "claude" && process.env.OPENSCOUT_CLAUDE_TRANSPORT?.trim() === "claude_stream_json") {
+    return "claude_stream_json";
+  }
+
   return "tmux";
 }
 
@@ -4528,6 +4532,51 @@ export async function startLocalAgent(input: StartLocalAgentInput): Promise<Scou
   return localAgentStatusFromRecord(targetAgentId, record, localAgentStatusSource(targetAgentId, finalOverrides));
 }
 
+async function stopOrInterruptTransport(
+  agentId: string,
+  normalizedRecord: ReturnType<typeof normalizeLocalAgentRecord>,
+  sessionName: string,
+  mode: "stop" | "interrupt",
+): Promise<void> {
+  if (normalizedRecord.transport === "codex_app_server") {
+    if (mode === "interrupt") {
+      await interruptCodexAppServerAgent({
+        ...codexAgentLocation(agentId, normalizedRecord),
+        sessionId: sessionName,
+      });
+    } else {
+      await shutdownCodexAppServerAgent({
+        ...codexAgentLocation(agentId, normalizedRecord),
+        sessionId: sessionName,
+      }, {
+        resetThread: true,
+      });
+    }
+  } else if (normalizedRecord.transport === "claude_stream_json") {
+    await shutdownClaudeStreamJsonAgent({
+      ...buildClaudeAgentSessionOptions(agentId, normalizedRecord),
+      sessionId: sessionName,
+    }, {
+      resetSession: mode === "stop",
+    });
+  } else if (normalizedRecord.transport === "pi_rpc") {
+    await shutdownPiRpcAgent({
+      ...buildPiAgentSessionOptions(agentId, normalizedRecord),
+      sessionId: sessionName,
+    });
+  } else if (isLazyAcpTransport(normalizedRecord.transport)) {
+    await shutdownAcpAgentSession({
+      adapterType: acpAdapterByTransport[normalizedRecord.transport],
+      sessionId: sessionName,
+      poolKey: localAgentAcpPoolKey(agentId, normalizedRecord),
+    });
+  } else if (mode === "interrupt") {
+    await execSystemFile("tmux", ["send-keys", "-t", sessionName, "C-c"], { timeoutMs: 2_000 });
+  } else {
+    await killAgentSession(sessionName);
+  }
+}
+
 export async function stopLocalAgent(agentId: string): Promise<ScoutLocalAgentStatus | null> {
   const [registry, overrides] = await Promise.all([
     readLocalAgentRegistry(),
@@ -4540,44 +4589,8 @@ export async function stopLocalAgent(agentId: string): Promise<ScoutLocalAgentSt
 
   const normalizedRecord = normalizeLocalAgentRecord(agentId, record);
   const sessionsToStop = new Set<string>([normalizedRecord.tmuxSession]);
-
-  if (normalizedRecord.transport === "codex_app_server") {
-    for (const sessionName of sessionsToStop) {
-      await shutdownCodexAppServerAgent({
-        ...codexAgentLocation(agentId, normalizedRecord),
-        sessionId: sessionName,
-      }, {
-        resetThread: true,
-      });
-    }
-  } else if (normalizedRecord.transport === "claude_stream_json") {
-    for (const sessionName of sessionsToStop) {
-      await shutdownClaudeStreamJsonAgent({
-        ...buildClaudeAgentSessionOptions(agentId, normalizedRecord),
-        sessionId: sessionName,
-      }, {
-        resetSession: true,
-      });
-    }
-  } else if (normalizedRecord.transport === "pi_rpc") {
-    for (const sessionName of sessionsToStop) {
-      await shutdownPiRpcAgent({
-        ...buildPiAgentSessionOptions(agentId, normalizedRecord),
-        sessionId: sessionName,
-      });
-    }
-  } else if (isLazyAcpTransport(normalizedRecord.transport)) {
-    for (const sessionName of sessionsToStop) {
-      await shutdownAcpAgentSession({
-        adapterType: acpAdapterByTransport[normalizedRecord.transport],
-        sessionId: sessionName,
-        poolKey: localAgentAcpPoolKey(agentId, normalizedRecord),
-      });
-    }
-  } else {
-    for (const sessionName of sessionsToStop) {
-      await killAgentSession(sessionName);
-    }
+  for (const sessionName of sessionsToStop) {
+    await stopOrInterruptTransport(agentId, normalizedRecord, sessionName, "stop");
   }
 
   return {
@@ -4598,7 +4611,7 @@ export async function interruptLocalAgent(agentId: string, expectedSessionId?: s
   if (expectedSessionId && sessionName !== expectedSessionId) return { ok: false, agentId };
 
   try {
-    await execSystemFile("tmux", ["send-keys", "-t", sessionName, "C-c"], { timeoutMs: 2_000 });
+    await stopOrInterruptTransport(agentId, normalizedRecord, sessionName, "interrupt");
     return { ok: true, agentId };
   } catch {
     return { ok: false, agentId };
