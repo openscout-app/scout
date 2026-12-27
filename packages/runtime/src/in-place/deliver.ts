@@ -101,7 +101,7 @@ export const IN_PLACE_HOSTS: readonly InPlaceHost[] = ["herdr", "orca", "rex", "
 
 export type InPlaceDelivery =
   | { ok: true; via: InPlaceVia; location: string; delivered?: "draft"; recordedAfter?: number }
-  | { ok: false; code: "busy" | "activity_unknown"; via: InPlaceVia; location: string; detail: string; nothingSent?: true }
+  | { ok: false; code: "busy" | "activity_unknown"; via: InPlaceVia; location: string; detail: string; nothingSent?: boolean }
   | { ok: false; code: "draft_unsupported"; detail: string }
   /** The session is live but can't take words right now (e.g. a permission prompt is up). */
   | { ok: false; code: "session_blocked"; via: InPlaceVia; location: string; detail?: string; nothingSent?: true }
@@ -934,12 +934,12 @@ export async function deliverInPlace(
     }
     const agent = await computerAgentCapabilities(deps.computerAgentCall);
     if (isSteer && activity !== "busy") return { ok: false, code: "in_place_failed", via, location, nothingSent: true, reason: "no_active_turn", detail: "The Codex thread has no active turn to steer. Nothing was sent." };
-    const plan = preflightCodexComposer(agent, body, isSteer);
-    if (plan.refusal) return { ok: false, code: "in_place_failed", via, location, nothingSent: true, detail: plan.refusal };
-    const { strategy } = plan;
     const config = await (deps.codexDesktopConfig ?? readCodexDesktopConfig)();
     const enterBehavior = config.composerEnterBehavior;
     const needsCommand = enterBehavior === "cmdAlways" || (enterBehavior === "cmdIfMultiline" && body.includes("\n"));
+    const plan = preflightCodexComposer(agent, body, { steer: isSteer, needsCommand });
+    if (plan.refusal) return { ok: false, code: "in_place_failed", via, location, nothingSent: true, detail: plan.refusal };
+    const { strategy } = plan;
     if (strategy && strategy !== "send" && needsCommand) {
       return {
         ok: false, code: "in_place_failed", via, location, nothingSent: true,
@@ -1468,15 +1468,19 @@ async function submitInCodexApp(
   const settle = () => new Promise((resolve) => setTimeout(resolve, deps.codexAppSettleMs ?? CODEX_APP_OPEN_SETTLE_MS));
   const heldByApp = () => (deps.codexHeldByApp ?? codexThreadHeldByChatGPTApp)(sessionId);
 
+  let expectedThreadTitle: string | undefined;
   // Null when the composer is free. Matching text is Scout's own only when it
   // was left in this thread and nowhere else; otherwise it is a person's draft.
-  const occupied = async (expectedThreadTitle?: string): Promise<InPlaceDelivery | null> => {
+  const occupied = async (): Promise<InPlaceDelivery | null> => {
     const seen = await inspectComputerAgentComposer({ bundleId: CODEX_APP_BUNDLE_ID, sessionId }, deps.computerAgentCall);
     if (!seen.ok) return refuse(`Cannot read the Codex composer, so unsent text could be lost. Nothing was sent. ${seen.error ?? ""}`.trim());
     if (seen.modalBlocked) return { ok: false, code: "session_blocked", ...place, nothingSent: true };
     if (seen.windowCount !== 1) return refuse(`${seen.windowCount ? "Multiple Codex windows are open" : "No Codex window is showing"} (ambiguous_window). Nothing was sent.`);
     if (!seen.composerCount) return refuse("No Codex composer is showing (composer_not_found). Nothing was sent.");
-    if (expectedThreadTitle && seen.activeWindowTitle && !seen.activeWindowTitle.toLowerCase().includes(expectedThreadTitle.toLowerCase())) {
+    // Some single-window builds expose the app name, not a thread title.
+    const title = seen.activeWindowTitle?.trim();
+    if (title && /^(?:Codex|ChatGPT)$/iu.test(title)) expectedThreadTitle = undefined;
+    if (expectedThreadTitle && title && !title.toLowerCase().includes(expectedThreadTitle.toLowerCase())) {
       return refuse("The active Codex window does not match the target thread (wrong_window). Nothing was sent.");
     }
     if (seen.empty) return null;
@@ -1513,7 +1517,6 @@ async function submitInCodexApp(
   state.refused.delete(sessionId);
 
   let offset: number;
-  let expectedThreadTitle: string | undefined;
   try {
     if (opening) {
       if ((await (deps.codexThreadPids ?? codexThreadHolderPids)(sessionId)).length > 0) return refuse("The thread acquired another writer. Nothing was opened.");
@@ -1531,7 +1534,7 @@ async function submitInCodexApp(
         ? deps.codexThreadTitle(sessionId)
         : (await import("../tail/codex-source.js")).codexThreadTitle(codexHome(), sessionId);
     }
-    const refusal = await occupied(expectedThreadTitle);
+    const refusal = await occupied();
     if (refusal) {
       const until = Date.now() + CODEX_APP_REOPEN_COOLDOWN_MS;
       const wait = `Scout will not open this thread again before ${new Date(until).toLocaleTimeString()}.`;
@@ -1576,10 +1579,12 @@ async function submitInCodexApp(
     }, deps.computerAgentCall);
     return { offset };
   } catch (error) {
-    const refusal = stopped as InPlaceDelivery | null;
+    let refusal = stopped as InPlaceDelivery | null;
     const kept = state.unsent.get(sessionId);
-    if (kept && !steer && refusal && !refusal.ok && (refusal.code === "busy" || refusal.code === "activity_unknown")) {
-      kept.retryUntil = Date.now() + CODEX_APP_RETRY_MS;
+    if (refusal && !refusal.ok && (refusal.code === "busy" || refusal.code === "activity_unknown")) {
+      if (kept && !steer) kept.retryUntil = Date.now() + CODEX_APP_RETRY_MS;
+      // The prompt link already wrote the draft. The ledger must not reclaim it as untouched.
+      refusal = { ...refusal, nothingSent: false };
     }
     if (refusal && "detail" in refusal) return { ...refusal, detail: `${refusal.detail} The text is still in the thread's composer.` };
     return { ok: false, code: "in_place_failed", ...place, detail: errorText(error) };

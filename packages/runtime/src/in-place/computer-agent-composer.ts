@@ -42,14 +42,18 @@ function exceedsComposerLimit(text: string, limit: number): boolean {
   return false;
 }
 
-export function preflightCodexComposer(agent: ComputerAgentCapabilities | null, text: string, steer: boolean) {
+export function preflightCodexComposer(
+  agent: ComputerAgentCapabilities | null,
+  text: string,
+  { steer, needsCommand }: { steer: boolean; needsCommand: boolean },
+) {
   const strategy = codexComposerStrategy(agent);
   if (/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/u.test(text)) {
     return { refusal: "Codex desktop input cannot contain control characters other than tabs and newlines. Nothing was sent." };
   }
   if (strategy === "send" && agent && exceedsComposerLimit(text, agent.composerSendMaxLength)) {
-    // Only an idle send may use the exact-text prompt link for an oversized message.
-    if (!steer && COMPOSER_BOUND_METHODS.every(m => agent.methods.has(m))) return { strategy: "bound" as const };
+    // The bound fallback can only press plain Return on an idle thread.
+    if (!steer && !needsCommand && COMPOSER_BOUND_METHODS.every(m => agent.methods.has(m))) return { strategy: "bound" as const };
     return { refusal: `Scout Computer accepts at most ${agent.composerSendMaxLength} characters after tab expansion. Nothing was sent.` };
   }
   return { strategy };
