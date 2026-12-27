@@ -753,7 +753,7 @@ export class SpineBrokerStore {
       }
     }
 
-    // Legacy aux projections (activity_items, budget evidence) while aux SQLite is active.
+    // Budget projections into aux SQLite while core entities live exclusively in Spine.
     if (this.options.aux) {
       const aux = this.options.aux;
       // Invocations and endpoints live only in Spine. Project their budget
@@ -766,14 +766,7 @@ export class SpineBrokerStore {
         catch { console.warn("[openscout-runtime] flight budget parent lookup failed"); }
       }
       for (const entry of spineEntries) {
-        if (entry.kind === "conversation.upsert") {
-          try { aux.upsertConversation(entry.conversation); }
-          catch (error) { console.warn("[openscout-runtime] conversation aux projection failed:", error); }
-        } else if (entry.kind === "message.record") {
-          // Spine keeps the acceptance envelope; no aux reader uses it.
-          try { aux.recordMessage(withoutAcceptanceEnvelope(entry.message)); }
-          catch (error) { console.warn("[openscout-runtime] message aux projection failed:", error); }
-        } else if (entry.kind === "agent.endpoint.upsert") {
+        if (entry.kind === "agent.endpoint.upsert") {
           try { aux.recordEndpointBudgetObservations(entry.endpoint); }
           catch { console.warn("[openscout-runtime] endpoint budget projection failed"); }
         } else if (entry.kind === "flight.record") {
@@ -1735,7 +1728,25 @@ export class SpineBrokerStore {
     if (auxEvents.length === 0) return spineEvents;
     const byId = new Map<string, ThreadEventEnvelope>();
     for (const event of auxEvents) {
-      if (event.seq < firstSpineSeq) byId.set(event.id, event);
+      if (event.seq >= firstSpineSeq) continue;
+      // Hydrate legacy aux thread_events against Spine so messages corrected or
+      // flights settled after the Seam 7 double-write cut never replay stale rows.
+      if (event.kind === "message.posted") {
+        const msgId = (event.payload as { message?: { id?: string } })?.message?.id;
+        const spineMsg = msgId ? this.getMessage(msgId) : undefined;
+        if (spineMsg) {
+          byId.set(event.id, { ...event, payload: { message: spineMsg } as ThreadEventEnvelope["payload"] });
+          continue;
+        }
+      } else if (event.kind === "flight.updated") {
+        const fltId = (event.payload as { flight?: { id?: string } })?.flight?.id;
+        const spineFlt = fltId ? this.getFlight(fltId) : undefined;
+        if (spineFlt) {
+          byId.set(event.id, { ...event, payload: { flight: spineFlt } as ThreadEventEnvelope["payload"] });
+          continue;
+        }
+      }
+      byId.set(event.id, event);
     }
     for (const event of spineEvents) {
       byId.set(event.id, event);
