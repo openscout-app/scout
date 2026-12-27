@@ -4,7 +4,7 @@
  * Lifted from db-queries.ts as part of SCO-031 Phase C.
  */
 
-import { db } from "./internal/db.ts";
+import { db, spineDb } from "./internal/db.ts";
 import { compact } from "./internal/paths.ts";
 import {
   EPOCH_MS_ARMS,
@@ -171,6 +171,20 @@ export const HEARTRATE_BUCKETS_SQL = EPOCH_MS_ARMS.map((arm) => `SELECT
        AND ${sqlEpochArmCompare("ts", arm, "<=")}
      GROUP BY bucket`).join("\n     UNION ALL\n     ");
 
+export const SPINE_HEARTRATE_BUCKETS_SQL = `SELECT
+       CAST((created_at - ?) / ? AS INTEGER) AS bucket,
+       COUNT(*) AS n
+     FROM message
+     WHERE created_at >= ? AND created_at <= ?
+     GROUP BY bucket
+     UNION ALL
+     SELECT
+       CAST((updated_at - ?) / ? AS INTEGER) AS bucket,
+       COUNT(*) AS n
+     FROM flight
+     WHERE updated_at >= ? AND updated_at <= ?
+     GROUP BY bucket`;
+
 export function queryHeartrate(
   numBuckets = DEFAULT_HEARTRATE_BUCKETS,
   nowMs = Date.now(),
@@ -179,9 +193,14 @@ export function queryHeartrate(
   const currentBucketStart = Math.floor(nowMs / bucketMs) * bucketMs;
   const alignedStart = currentBucketStart - (numBuckets - 1) * bucketMs;
   const heartrateArmParams = [alignedStart, bucketMs, alignedStart, nowMs];
-  const rows = db()
-    .prepare(HEARTRATE_BUCKETS_SQL)
-    .all(...heartrateArmParams, ...heartrateArmParams) as Array<{ bucket: number; n: number }>;
+  const spine = spineDb();
+  const rows = spine
+    ? (spine
+        .prepare(SPINE_HEARTRATE_BUCKETS_SQL)
+        .all(...heartrateArmParams, ...heartrateArmParams) as Array<{ bucket: number; n: number }>)
+    : (db()
+        .prepare(HEARTRATE_BUCKETS_SQL)
+        .all(...heartrateArmParams, ...heartrateArmParams) as Array<{ bucket: number; n: number }>);
 
   const counts = new Array<number>(numBuckets).fill(0);
   for (const row of rows) {

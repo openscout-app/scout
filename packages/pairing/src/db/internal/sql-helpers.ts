@@ -11,7 +11,7 @@ import type { Database, Statement } from "bun:sqlite";
 import type { AgentSummaryState } from "../../shared/api/common.ts";
 import type { WebActivityItem } from "../../shared/api/web.ts";
 
-import { db } from "./db.ts";
+import { db, spineDb } from "./db.ts";
 import {
   EPOCH_MILLISECONDS_FLOOR,
   normalizeTimestampMs,
@@ -292,14 +292,22 @@ export function agentFlightPhaseFromFlightState(state: string | null): AgentFlig
  * single such record otherwise pins an agent to "In turn" for as long as it
  * survives in the table.
  */
-export function queryAgentFlightPhases(database = db()): Map<string, AgentFlightPhase> {
+export function queryAgentFlightPhases(database?: Database): Map<string, AgentFlightPhase> {
   const phases = new Map<string, AgentFlightPhase>();
-  const rows = database.prepare(
-    `SELECT target_agent_id, state FROM invocations
-     WHERE state IN (${sqlPlaceholders(ACTIVE_FLIGHT_STATES.length)})
-       AND COALESCE(json_extract(flight_metadata_json, '$.requesterTimedOut'), 0) != 1
-       AND COALESCE(json_extract(flight_metadata_json, '$.timeoutScope'), '') != 'requester_wait'`,
-  ).all(...ACTIVE_FLIGHT_STATES) as Array<{ target_agent_id: string; state: string }>;
+  const spine = database ? null : spineDb();
+  const rows = spine
+    ? (spine.prepare(
+        `SELECT target_actor_id AS target_agent_id, state FROM flight
+         WHERE state IN (${sqlPlaceholders(ACTIVE_FLIGHT_STATES.length)})
+           AND COALESCE(json_extract(data_json, '$.metadata.requesterTimedOut'), 0) != 1
+           AND COALESCE(json_extract(data_json, '$.metadata.timeoutScope'), '') != 'requester_wait'`,
+      ).all(...ACTIVE_FLIGHT_STATES) as Array<{ target_agent_id: string; state: string }>)
+    : ((database ?? db()).prepare(
+        `SELECT target_agent_id, state FROM invocations
+         WHERE state IN (${sqlPlaceholders(ACTIVE_FLIGHT_STATES.length)})
+           AND COALESCE(json_extract(flight_metadata_json, '$.requesterTimedOut'), 0) != 1
+           AND COALESCE(json_extract(flight_metadata_json, '$.timeoutScope'), '') != 'requester_wait'`,
+      ).all(...ACTIVE_FLIGHT_STATES) as Array<{ target_agent_id: string; state: string }>);
 
   for (const row of rows) {
     const phase = agentFlightPhaseFromFlightState(row.state);
