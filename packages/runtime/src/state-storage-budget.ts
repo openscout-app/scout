@@ -10,7 +10,7 @@ import { trimStatuslineHistory } from "./statusline-history.js";
 import { CODEX_BACKGROUND_HOMES } from "./support-paths.js";
 import { assertNoSymlinkPath, assertSafeSpineStoragePaths } from "./spine/path-safety.js";
 import { preflightSpineSchemaVersion } from "./spine/schema.js";
-import { openControlPlaneSqliteDatabase } from "./sqlite-adapter.js";
+import { openControlPlaneSqliteDatabase, type ControlPlaneSqliteTransactionalDatabase } from "./sqlite-adapter.js";
 
 export type HistoricalPartitionPruneReport = {
   beforeBytes: number;
@@ -1358,6 +1358,11 @@ export type ControlPlaneCompactReport = {
   migratedBriefingsConfirmed: boolean;
   migratedBriefingsCount: number;
   deletedMigratedBriefings: number;
+  supersededCoreConfirmed?: boolean;
+  supersededCoreRows?: number;
+  backfilledThreadEvents?: number;
+  backfilledReactions?: number;
+  deletedSupersededCoreRows?: number;
   vacuumNeeded: boolean;
   vacuumed: boolean;
   freeDiskBytes: number;
@@ -1500,6 +1505,216 @@ async function compactAuxiliarySqlite(options: {
  *   `control-plane.sqlite` and `history/catalog.sqlite` so ongoing incremental
  *   vacuum returns freed pages to the OS.
  */
+/**
+ * Aux tables whose live readers and writers have been fully migrated to Spine
+ * (Seams 1–7). Rows in these tables can be safely cleared during compaction
+ * once Spine authority is confirmed and legacy `thread_events` +
+ * `message_reactions` are backfilled into Spine. Tables still joined by
+ * pairing (`actors`, `agents`, `agent_endpoints`, `invocations`,
+ * `activity_items`) or active aux features (`collaboration_records`,
+ * `collaboration_events`, `budget_usage_events`, `bindings`,
+ * `scout_dispatches`, `durable_actions`, `message_attachments`) are untouched.
+ */
+export const SUPERSEDED_AUX_CORE_TABLES = [
+  "thread_events",
+  "thread_cursors",
+  "conversation_read_cursors",
+  "message_reactions",
+  "message_mentions",
+  "messages",
+  "flights",
+  "conversations",
+  "conversation_members",
+  "delivery_attempts",
+  "deliveries",
+  "invocation_dispatch_jobs",
+  "conversation_projection_message_facts",
+  "conversation_projection_items",
+  "broker_history_anchors",
+  "runtime_session_aliases",
+  "runtime_sessions",
+] as const;
+
+function normalizeEpochMs(value: number): number {
+  if (!Number.isFinite(value)) return Date.now();
+  return value > 0 && value < 1_000_000_000_000 ? Math.trunc(value * 1000) : Math.trunc(value);
+}
+
+/**
+ * Losslessly backfill pre-Seam-6 aux `thread_events` and `message_reactions`
+ * into Spine (`thread_event` and `message_reaction`) before superseded aux core
+ * tables are reclaimed. Any `$ref` payload whose target exists only in aux
+ * (and was already aged out of Spine) is materialized inline before insertion
+ * so deleting aux `messages`/`flights` never orphans historical thread events.
+ */
+function backfillAuxThreadEventsAndReactionsToSpine(
+  auxDb: ReturnType<typeof openControlPlaneSqliteDatabase>,
+  spineDb: ReturnType<typeof openControlPlaneSqliteDatabase>,
+): {
+  totalAuxThreadEvents: number;
+  totalAuxReactions: number;
+  backfilledThreadEvents: number;
+  backfilledReactions: number;
+} {
+  let backfilledReactions = 0;
+  let backfilledThreadEvents = 0;
+
+  const hasAuxReactions = hasSqliteTable(auxDb, "message_reactions");
+  const hasAuxThreadEvents = hasSqliteTable(auxDb, "thread_events");
+  const hasAuxMessages = hasSqliteTable(auxDb, "messages");
+  const hasSpineMessages = hasSqliteTable(spineDb, "message");
+  const hasSpineFlights = hasSqliteTable(spineDb, "flight");
+
+  const reactionRows = hasAuxReactions
+    ? auxDb.query<{
+        message_id: string;
+        actor_id: string;
+        emoji: string;
+        created_at: number;
+      }>("SELECT message_id, actor_id, emoji, created_at FROM message_reactions").all()
+    : [];
+  const threadRows = hasAuxThreadEvents
+    ? auxDb.query<{
+        id: string;
+        conversation_id: string;
+        authority_node_id: string;
+        seq: number;
+        kind: string;
+        actor_id: string | null;
+        ts: number;
+        payload_json: string;
+        notification_json: string | null;
+      }>("SELECT id, conversation_id, authority_node_id, seq, kind, actor_id, ts, payload_json, notification_json FROM thread_events ORDER BY conversation_id ASC, seq ASC").all()
+    : [];
+
+  const spineHasMessage = hasSpineMessages
+    ? spineDb.query<{ ok: number }>("SELECT 1 AS ok FROM message WHERE id = ?1 LIMIT 1")
+    : null;
+  const spineHasFlight = hasSpineFlights
+    ? spineDb.query<{ ok: number }>("SELECT 1 AS ok FROM flight WHERE id = ?1 LIMIT 1")
+    : null;
+  const auxReadMessage = hasAuxMessages
+    ? auxDb.query<{
+        id: string;
+        conversation_id: string;
+        actor_id: string;
+        origin_node_id: string;
+        class: string;
+        body: string;
+        reply_to_message_id: string | null;
+        thread_conversation_id: string | null;
+        visibility: string;
+        policy: string;
+        created_at: number;
+      }>(
+        "SELECT id, conversation_id, actor_id, origin_node_id, class, body, reply_to_message_id, thread_conversation_id, visibility, policy, created_at FROM messages WHERE id = ?1 LIMIT 1",
+      )
+    : null;
+
+  const normalizePayloadForSpine = (payloadJson: string): string => {
+    let parsed: Record<string, unknown>;
+    try {
+      parsed = JSON.parse(payloadJson) as Record<string, unknown>;
+    } catch {
+      return payloadJson;
+    }
+    if (parsed.$ref === "message") {
+      const msg = parsed.message as { id?: string } | undefined;
+      const id = typeof msg?.id === "string" ? msg.id : "";
+      if (id && spineHasMessage?.get(id)) return payloadJson;
+      const auxMsg = id ? auxReadMessage?.get(id) : null;
+      if (auxMsg) {
+        return JSON.stringify({
+          message: {
+            id: auxMsg.id,
+            conversationId: auxMsg.conversation_id,
+            actorId: auxMsg.actor_id,
+            originNodeId: auxMsg.origin_node_id,
+            class: auxMsg.class,
+            body: auxMsg.body,
+            ...(auxMsg.reply_to_message_id ? { replyToMessageId: auxMsg.reply_to_message_id } : {}),
+            ...(auxMsg.thread_conversation_id ? { threadConversationId: auxMsg.thread_conversation_id } : {}),
+            visibility: auxMsg.visibility,
+            policy: auxMsg.policy,
+            createdAt: auxMsg.created_at,
+          },
+        });
+      }
+      const { $ref: _ignored, ...rest } = parsed;
+      return JSON.stringify(rest);
+    }
+    if (parsed.$ref === "flight") {
+      const flt = parsed.flight as { id?: string } | undefined;
+      const id = typeof flt?.id === "string" ? flt.id : "";
+      if (id && spineHasFlight?.get(id)) return payloadJson;
+      const { $ref: _ignored, ...rest } = parsed;
+      return JSON.stringify(rest);
+    }
+    return payloadJson;
+  };
+
+  const insertReaction = spineDb.query(
+    "INSERT OR IGNORE INTO message_reaction (message_id, actor_id, emoji, created_at) VALUES (?1, ?2, ?3, ?4)",
+  );
+  const insertThreadEvent = spineDb.query(
+    `INSERT OR IGNORE INTO thread_event (
+       id, conversation_id, authority_node_id, seq, kind, actor_id, ts, payload_json, notification_json
+     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)`,
+  );
+
+  (spineDb as ControlPlaneSqliteTransactionalDatabase).transaction(() => {
+    for (const row of reactionRows) {
+      const res = insertReaction.run(
+        row.message_id,
+        row.actor_id,
+        row.emoji,
+        normalizeEpochMs(row.created_at),
+      ) as { changes?: number } | undefined;
+      backfilledReactions += Number(res?.changes ?? 0);
+    }
+    for (const row of threadRows) {
+      const res = insertThreadEvent.run(
+        row.id,
+        row.conversation_id,
+        row.authority_node_id,
+        row.seq,
+        row.kind,
+        row.actor_id ?? null,
+        normalizeEpochMs(row.ts),
+        normalizePayloadForSpine(row.payload_json),
+        row.notification_json ?? null,
+      ) as { changes?: number } | undefined;
+      backfilledThreadEvents += Number(res?.changes ?? 0);
+    }
+  })();
+
+  return {
+    totalAuxThreadEvents: threadRows.length,
+    totalAuxReactions: reactionRows.length,
+    backfilledThreadEvents,
+    backfilledReactions,
+  };
+}
+
+function isSpineCoreAuthoritative(spinePath: string): boolean {
+  if (!existsSync(spinePath)) return false;
+  let spineDb: ReturnType<typeof openControlPlaneSqliteDatabase> | null = null;
+  try {
+    spineDb = openControlPlaneSqliteDatabase(spinePath, { readonly: true, create: false });
+    return (
+      hasSqliteTable(spineDb, "conversation")
+      && hasSqliteTable(spineDb, "message")
+      && hasSqliteTable(spineDb, "flight")
+      && hasSqliteTable(spineDb, "thread_event")
+      && hasSqliteTable(spineDb, "message_reaction")
+    );
+  } catch {
+    return false;
+  } finally {
+    spineDb?.close?.();
+  }
+}
+
 export async function compactControlPlaneSqlite(options: {
   dbPath: string;
   webStateDbPath?: string;
@@ -1507,6 +1722,7 @@ export async function compactControlPlaneSqlite(options: {
   dryRun?: boolean;
   dropLegacyEvents?: boolean;
   dropMigratedBriefings?: boolean;
+  reclaimSupersededCore?: boolean;
   freeDiskBytes?: number;
   now?: number;
 }): Promise<ControlPlaneCompactReport> {
@@ -1514,6 +1730,7 @@ export async function compactControlPlaneSqlite(options: {
   const dryRun = options.dryRun === true;
   const dropLegacyEvents = options.dropLegacyEvents !== false;
   const dropMigratedBriefings = options.dropMigratedBriefings !== false;
+  const reclaimSupersededCore = options.reclaimSupersededCore !== false;
   const dbPath = options.dbPath;
   const webStateDbPath = options.webStateDbPath ?? join(dirname(dbPath), "web-state.sqlite");
   const catalogDbPath = options.catalogDbPath ?? join(dirname(dbPath), "history", "catalog.sqlite");
@@ -1564,6 +1781,7 @@ export async function compactControlPlaneSqlite(options: {
   }
   const requiredFreeDiskBytes = beforeBytes * 2;
   const migratedBriefingsConfirmed = isWebStateBriefingsImportComplete(webStateDbPath);
+  const supersededCoreConfirmed = isSpineCoreAuthoritative(spinePath);
 
   const db = openControlPlaneSqliteDatabase(dbPath, dryRun ? { readonly: true, create: false } : { create: false });
   try {
@@ -1584,11 +1802,20 @@ export async function compactControlPlaneSqlite(options: {
     const migratedBriefingsCount = migratedBriefingsConfirmed && hasSqliteTable(db, "briefings")
       ? Number(db.query<{ n: number }>("SELECT COUNT(*) AS n FROM briefings").get()?.n ?? 0)
       : 0;
+    let supersededCoreRows = 0;
+    if (supersededCoreConfirmed) {
+      for (const table of SUPERSEDED_AUX_CORE_TABLES) {
+        if (hasSqliteTable(db, table)) {
+          supersededCoreRows += Number(db.query<{ n: number }>(`SELECT COUNT(*) AS n FROM ${table}`).get()?.n ?? 0);
+        }
+      }
+    }
 
     const vacuumNeeded = autoVacuumBefore !== 2
       || freelistBytesBefore > 0
       || (dropLegacyEvents && legacyEventsCount > 0)
-      || (dropMigratedBriefings && migratedBriefingsCount > 0);
+      || (dropMigratedBriefings && migratedBriefingsCount > 0)
+      || (reclaimSupersededCore && supersededCoreConfirmed && supersededCoreRows > 0);
 
     const blockedReason = vacuumNeeded && freeDiskBytes < requiredFreeDiskBytes
       ? `VACUUM needs at least ${formatStorageBytes(requiredFreeDiskBytes)} free disk (only ${formatStorageBytes(freeDiskBytes)} available)`
@@ -1618,6 +1845,11 @@ export async function compactControlPlaneSqlite(options: {
         migratedBriefingsConfirmed,
         migratedBriefingsCount,
         deletedMigratedBriefings: 0,
+        supersededCoreConfirmed,
+        supersededCoreRows,
+        backfilledThreadEvents: 0,
+        backfilledReactions: 0,
+        deletedSupersededCoreRows: 0,
         vacuumNeeded,
         vacuumed: false,
         freeDiskBytes,
@@ -1637,6 +1869,27 @@ export async function compactControlPlaneSqlite(options: {
     if (dropMigratedBriefings && migratedBriefingsConfirmed && migratedBriefingsCount > 0) {
       const res = db.query("DELETE FROM briefings").run();
       deletedMigratedBriefings = Number((res as { changes?: number } | undefined)?.changes ?? migratedBriefingsCount);
+    }
+
+    let backfilledThreadEvents = 0;
+    let backfilledReactions = 0;
+    let deletedSupersededCoreRows = 0;
+    if (reclaimSupersededCore && supersededCoreConfirmed && supersededCoreRows > 0) {
+      const spineWriter = openControlPlaneSqliteDatabase(spinePath, { create: false });
+      try {
+        const backfill = backfillAuxThreadEventsAndReactionsToSpine(db, spineWriter);
+        backfilledThreadEvents = backfill.backfilledThreadEvents;
+        backfilledReactions = backfill.backfilledReactions;
+        spineWriter.exec("PRAGMA wal_checkpoint(TRUNCATE);");
+      } finally {
+        spineWriter.close?.();
+      }
+      db.exec("PRAGMA foreign_keys = OFF;");
+      for (const table of SUPERSEDED_AUX_CORE_TABLES) {
+        if (!hasSqliteTable(db, table)) continue;
+        const res = db.query(`DELETE FROM ${table}`).run();
+        deletedSupersededCoreRows += Number((res as { changes?: number } | undefined)?.changes ?? 0);
+      }
     }
 
     db.exec("PRAGMA wal_checkpoint(TRUNCATE);");
@@ -1675,6 +1928,11 @@ export async function compactControlPlaneSqlite(options: {
       migratedBriefingsConfirmed,
       migratedBriefingsCount,
       deletedMigratedBriefings,
+      supersededCoreConfirmed,
+      supersededCoreRows,
+      backfilledThreadEvents,
+      backfilledReactions,
+      deletedSupersededCoreRows,
       vacuumNeeded,
       vacuumed: true,
       freeDiskBytes,

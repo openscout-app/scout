@@ -2750,8 +2750,10 @@ const storageMaintenance = new BrokerStorageMaintenance({
         if (legacyPruned.length > 0) {
           console.log(`[openscout-runtime] pruned legacy aux rows: ${legacyPruned.join(", ")}`);
         }
-        // Payloads this store duplicates: no row goes, only the second copy.
+        // Payloads this store duplicates: skip thread_events compaction now that
+        // Seam 6/7/8 backfill and reclaim aux thread_events into Spine.
         for (const target of AUX_PAYLOAD_TARGETS) {
+          if (target === "thread_events") continue;
           await slice();
           const run = await runBudgetedStorageSlices({
             total: 5_000, chunk: AUX_PAYLOAD_MAX_BATCH, ...retentionPacing(`${target}.payload`), slice,
