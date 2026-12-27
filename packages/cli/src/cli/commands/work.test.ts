@@ -1,6 +1,6 @@
 import { testRunContract } from "../../test-run-contract.ts";
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -596,6 +596,46 @@ describe("scout work --swarm / start / list / status / wait / cancel CLI", () =>
       expect(cancelRun.stdout.join("")).toContain("Cancelled work-run-abc123 (2 active flights cancelled)");
     } finally {
       globalThis.fetch = originalFetch;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("previews a plan's watcher, lays the flags over the spec's, and refuses a runtime that would drop it", async () => {
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), "scout-work-watch-")));
+    const specPath = join(dir, "plan.json");
+    writeFileSync(specPath, JSON.stringify({ brief: "Ship the inbox", watch: { setup: "design", every: "4h", anchors: ["STORY.md"] } }));
+    const bodies: any[] = [];
+    let capabilities: string[] = [];
+    const server = Bun.serve({
+      port: 0, hostname: "127.0.0.1",
+      fetch: async (request) => {
+        if (new URL(request.url).pathname === "/v1/node") return Response.json({ id: "node", capabilities });
+        const body = await request.json() as any;
+        bodies.push(body);
+        return Response.json({
+          dryRun: true, workId: "work-run-1", runId: "run-1", mode: "panel", title: "t", brief: body.brief, projectPath: dir, state: "planned",
+          followUrl: "http://127.0.0.1/work/work-run-1", topology: { kind: "swarm", isSwarm: true, members: [] }, workers: [], synthesizer: null,
+          watch: { ...body.watch, seat: "watcher", everyMs: 1, paths: body.watch.paths ?? [], session: "fresh", projectRoot: dir, executionMode: "work", runtime: "claude/opus", assignmentId: null },
+        });
+      },
+    });
+    try {
+      const run = async (...args: string[]) => {
+        const { context, stdout } = captureContext(dir, dir, "plain");
+        context.env.OPENSCOUT_BROKER_URL = `http://127.0.0.1:${server.port}`;
+        await runWorkCommand(context, args);
+        return stdout.join("");
+      };
+      await expect(run("--spec", specPath, "--dry-run")).rejects.toThrow("scout.watch-setups/v1");
+      expect(bodies).toEqual([]);
+      capabilities = ["scout.watch-setups/v1"];
+      expect(await run("--spec", specPath, "--dry-run", "--watch-every", "1h", "--watch-path", join(dir, "src")))
+        .toContain("watcher   design · every 1h · claude/opus · fresh session · work · paths src · anchors STORY.md");
+      expect(bodies[0].watch).toEqual({ setup: "design", every: "1h", anchors: ["STORY.md"], paths: ["src"] });
+      await run("--swarm", "--watch", "watcher", "--watch-anchor", "STORY.md", "--dry-run", "Ship the inbox");
+      expect(bodies[1]).toMatchObject({ dryRun: true, watch: { setup: "watcher", anchors: ["STORY.md"] } });
+    } finally {
+      server.stop(true);
       rmSync(dir, { recursive: true, force: true });
     }
   });

@@ -25,7 +25,7 @@ describe("crew protocol contracts", () => {
     expect(Object.keys(empty.presets ?? {})).toHaveLength(0);
   });
 
-  test("built-in slot profiles cover the six timeless postures with zero hardcoded vendor or model names", () => {
+  test("built-in slot profiles cover the seven timeless postures with zero hardcoded vendor or model names", () => {
     expect([...BUILTIN_CREW_SLOT_IDS]).toEqual([
       "architect",
       "lane",
@@ -33,9 +33,10 @@ describe("crew protocol contracts", () => {
       "systems",
       "stylist",
       "advisor",
+      "watcher",
     ]);
     const profiles = listBuiltinCrewSlotProfiles();
-    expect(profiles).toHaveLength(6);
+    expect(profiles).toHaveLength(7);
 
     const forbiddenVendorOrHype = /\b(claude|codex|openai|anthropic|gemini|gpt|opus|sonnet|haiku|grok|kimi|deepseek|glm|qwen|minimax|antigravity|swarm|mega-agent|agentic os)\b/i;
     for (const profile of profiles) {
@@ -190,5 +191,34 @@ describe("crew protocol contracts", () => {
         code: "invalid_role_binding",
       }),
     ]);
+  });
+
+  test("watcher setups layer field by field, and only a project may declare watchers", () => {
+    const global = sanitizeCrewConfig({
+      version: 1,
+      roles: {},
+      setups: {
+        "design-watcher": { seat: "stylist", every: "1h", anchors: ["STORY.md"], instructions: "Hold the spacing." },
+        typo: { path: ["src"] },
+      },
+      watchers: ["design-watcher"],
+    }, { source: "global", path: "/global/crew.json" });
+    expect(Object.keys(global.config.setups ?? {})).toEqual(["design-watcher"]);
+    expect(global.issues.map((issue) => [issue.code, issue.setup])).toEqual([["invalid_setup", "typo"], ["invalid_watcher", undefined]]);
+
+    const project = sanitizeCrewLayer({
+      version: 1,
+      setups: { "design-watcher": { every: "4h", paths: ["src/ui/"] } },
+      watchers: ["design-watcher", { setup: "watcher", every: "1d" }, "missing", { setup: "watcher", every: "soon" }],
+    }, { source: "project", path: "/repo/.openscout/crew.json", allowPartialRoles: true });
+    const merged = mergeCrewLayers({ global: global.config, project: project.layer, projectPath: "/repo/.openscout/crew.json" });
+
+    expect(merged.setups["design-watcher"]).toEqual({
+      seat: "stylist", every: "4h", anchors: ["STORY.md"], instructions: "Hold the spacing.", paths: ["src/ui"],
+    });
+    expect(merged.watchers).toEqual([{ setup: "design-watcher" }, { setup: "watcher", every: "1d" }]);
+    expect([...project.issues, ...merged.issues].filter((issue) => issue.code === "invalid_watcher")).toHaveLength(2);
+    // Without the project's list, a global setup is only a template.
+    expect(mergeCrewLayers({ global: global.config, project: null }).watchers).toEqual([]);
   });
 });

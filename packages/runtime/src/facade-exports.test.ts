@@ -56,6 +56,10 @@ const namedSources: Record<string, () => Promise<Record<string, unknown>>> = {
     const { detectRexBlockHarness } = await import("./rex-terminal.js");
     return { detectRexBlockHarness };
   },
+  setup: async () => {
+    const { bindWatch } = await import("./watch-setup.js");
+    return { bindWatch };
+  },
   storage: async () => {
     const { queryToolUseIndex, summarizeToolUseIndex } = await import("./tool-use-index/store.js");
     return { queryToolUseIndex, summarizeToolUseIndex };

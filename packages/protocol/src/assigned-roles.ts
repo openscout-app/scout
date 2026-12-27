@@ -75,9 +75,13 @@ export interface ScoutRoleLifecycleBinding {
 
 export const SCOUT_ORCHESTRATOR_ROLE_ID = "orchestrator" as const;
 export const SCOUT_PM_ROLE_ID = "pm" as const;
+export const SCOUT_WATCHER_ROLE_ID = "watcher" as const;
 
 /** Built-in role ids. Future roles append here and stay closed in the catalog. */
-export type ScoutBuiltinRoleId = typeof SCOUT_ORCHESTRATOR_ROLE_ID | typeof SCOUT_PM_ROLE_ID;
+export type ScoutBuiltinRoleId =
+  | typeof SCOUT_ORCHESTRATOR_ROLE_ID
+  | typeof SCOUT_PM_ROLE_ID
+  | typeof SCOUT_WATCHER_ROLE_ID;
 
 /** Role id on definitions/assignments; catalog rows use built-ins. */
 export type ScoutRoleId = ScoutBuiltinRoleId | (string & {});
@@ -99,16 +103,24 @@ export interface ScoutRoleDefinition {
    * "project". The runtime refuses a second holder unless the assigner opts out.
    */
   singleHolder?: readonly ScoutRoleAssignmentScope["kind"][];
-  /**
-   * The role runs a pass when work changes: one ask to the holder, coalesced.
-   * A work change marks the assignment dirty; after `quietMs` without another
-   * change, or `maxWaitMs` after the first, one pass starts. Changes made by
-   * the holder itself never mark it.
-   */
+  /** The role runs passes: one ask at a time, started by the runtime. */
   pass?: ScoutRolePassPolicy;
 }
 
-export interface ScoutRolePassPolicy {
+/**
+ * When a role's pass starts.
+ *
+ * `work.changed`: a work change marks the assignment dirty; after `quietMs`
+ * without another change, or `maxWaitMs` after the first, one pass starts.
+ * Changes made by the holder itself never mark it.
+ *
+ * `cadence`: the runtime looks on the interval kept on the assignment, and
+ * starts a pass only when what the assignment covers has changed.
+ */
+export type ScoutRolePassPolicy = ScoutRoleWorkPassPolicy | { trigger: "cadence" };
+
+export interface ScoutRoleWorkPassPolicy {
+  trigger?: "work.changed";
   quietMs: number;
   maxWaitMs: number;
 }
@@ -177,10 +189,26 @@ export const SCOUT_PM_ROLE: ScoutRoleDefinition = {
   pass: { quietMs: 20_000, maxWaitMs: 120_000 },
 };
 
+/**
+ * Watcher: looks in on a mission or a project with a clean context and says
+ * at most a few cited points. It writes its slot and nothing else: it claims
+ * no work and dispatches none.
+ */
+export const SCOUT_WATCHER_ROLE: ScoutRoleDefinition = {
+  id: SCOUT_WATCHER_ROLE_ID,
+  label: "Watcher",
+  summary: "Compares landed work and side-steers with the goal on an interval, and says at most a few cited points.",
+  hooks: [],
+  actions: [SCOUT_SLOT_WRITE],
+  singleHolder: ["mission", "project"],
+  pass: { trigger: "cadence" },
+};
+
 /** Built-in catalog. Future roles (qa, sre, reviewer) append here. */
 export const SCOUT_ROLE_CATALOG: readonly ScoutRoleDefinition[] = [
   SCOUT_ORCHESTRATOR_ROLE,
   SCOUT_PM_ROLE,
+  SCOUT_WATCHER_ROLE,
 ] as const;
 
 /* ── Role slot: one short, cited summary per assignment ── */

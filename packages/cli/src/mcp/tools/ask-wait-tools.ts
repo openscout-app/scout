@@ -1,6 +1,6 @@
 import { formatWorkCoverage } from "../../lib/work-coverage.ts";
 import { parseRunContractInput, type ObservedSessionRadarRow } from "@openscout/protocol";
-import { requireRunContracts, requireWorkCoverage } from "../../lib/core/broker/contract-capability.ts";
+import { requireRunContracts, requireWatchSetups, requireWorkCoverage } from "../../lib/core/broker/contract-capability.ts";
 import {
   REPLY_MODE_VALUES,
   LOCAL_AGENT_HARNESS_VALUES,
@@ -96,6 +96,7 @@ const runContractField = z.record(z.string(), z.unknown()).optional()
 
 const buildStartSuggestionForTarget = lazyCall(() => import("../agent-directory.ts"), "buildStartSuggestionForTarget");
 const diagnosePreciseTargetLabel = lazyCall(() => import("../agent-directory.ts"), "diagnosePreciseTargetLabel");
+const formatWatch = lazyCall(() => import("../../lib/watch-flags.ts"), "formatWatch");
 const reportFallbackRun = lazyCall(() => import("../../lib/core/broker/transport.ts"), "reportFallbackRun");
 const resolveCliCrewRoleForAsk = lazyCall(() => import("../../lib/core/crew.ts"), "resolveCliCrewRoleForAsk");
 const waitInlineForAskReceipt = lazyCall(() => import("../../lib/core/broker/ask-inline.ts"), "waitInlineForAskReceipt");
@@ -1718,6 +1719,8 @@ export function registerAskAndWaitTools(ctx: McpServerContext): void {
         channel: z.string().min(1).optional(),
         role: z.string().min(1).optional(),
         lead: z.string().min(1).optional(),
+        watch: z.union([z.string().min(1), z.record(z.string(), z.unknown())]).optional()
+          .describe("Watcher for this work: a setup name from crew.json (\"watcher\" is built in), or {setup?, every?, anchors?, paths?, session?, instructions?}. It stops with the work."),
         requestId: z.string().min(1).max(256).optional().describe("Idempotency key."),
         dryRun: z.boolean().optional().describe("Preview plan without dispatching."),
         currentDirectory: z.string().optional(),
@@ -1754,6 +1757,8 @@ export function registerAskAndWaitTools(ctx: McpServerContext): void {
         ...(input.channel ? { channel: input.channel } : {}),
         ...(input.role ? { role: input.role } : {}),
         ...(input.lead ? { lead: input.lead } : {}),
+        // The runtime checks the setup, so every client gets the same answer.
+        ...(input.watch !== undefined ? { watch: input.watch as WorkPlanSpec["watch"] } : {}),
         ...(input.requestId ? { requestId: input.requestId } : {}),
         ...(input.dryRun ? { dryRun: true } : {}),
         requesterId: await resolveMcpSenderId(ctx.deps, undefined, resolvedCurrentDirectory, ctx.call().env),
@@ -1765,6 +1770,7 @@ export function registerAskAndWaitTools(ctx: McpServerContext): void {
       if (!ctx.deps.startWorkPlan && (spec.minCompleted !== undefined || spec.optionalIndices !== undefined)) {
         await requireWorkCoverage(brokerUrl);
       }
+      if (!ctx.deps.startWorkPlan && spec.watch !== undefined) await requireWatchSetups(brokerUrl);
       const result = ctx.deps.startWorkPlan
         ? await ctx.deps.startWorkPlan(brokerUrl, spec)
         : await requestScoutBrokerJson<WorkStartResponse>(brokerUrl, "/v1/work/start", {
@@ -1788,7 +1794,9 @@ export function registerAskAndWaitTools(ctx: McpServerContext): void {
         `${result.dryRun ? "Dry-run plan" : "Started"} ${result.workId} (${result.mode} · ${result.topology.kind} · ${result.state})`,
         `Follow: ${result.followUrl}`,
         ...(result.coverage ? [formatWorkCoverage(result)] : []),
+        ...(result.watch ? [await formatWatch(result.watch)] : []),
         ...workerLines,
+        ...(result.warnings ?? []).map((warning) => `Warning: ${warning}`),
       ].join("\n");
       return {
         content: [{ type: "text" as const, text }],

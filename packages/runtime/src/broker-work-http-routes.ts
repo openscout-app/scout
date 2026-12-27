@@ -1,5 +1,5 @@
 /** Work lifecycles, runs, sweeps, boards, derived records, roles and missions. */
-import { BOARD_FILTERS } from "@openscout/protocol";
+import { BOARD_FILTERS, SCOUT_WATCHER_ROLE_ID } from "@openscout/protocol";
 import type {
   DerivedWriteRequest,
   WorkClaimRequest,
@@ -14,6 +14,7 @@ import type {
 } from "@openscout/protocol";
 import { RoleSlotError } from "./role-slots-store.js";
 import { RolePassError } from "./role-pass-scheduler.js";
+import { WatchSetupError } from "./watch-setup.js";
 import {
   brokerAppendMissionLog,
   brokerAssignRole,
@@ -672,7 +673,32 @@ export async function handleRoleRoute(ctx: BrokerRouteContext): Promise<boolean>
         enforceSingleHolder?: boolean;
         enforceSingleOrchestrator?: boolean;
         metadata?: Record<string, unknown>;
+        /** Watcher role: a setup name from crew.json, or a setup with overrides. */
+        watch?: unknown;
+        /** Watcher role on a mission: the project to watch, when the runtime does not know it. */
+        projectRoot?: string;
+        /** Watcher role: the project's crew.json declares it. */
+        source?: string;
       }>(request);
+      if (body.roleId?.trim() === SCOUT_WATCHER_ROLE_ID) {
+        if (!deps.watchers) {
+          json(response, 503, { error: "watchers_unavailable", detail: "watchers are not running" });
+          return true;
+        }
+        json(response, 201, {
+          assignment: await deps.watchers.attach({
+            watch: body.watch,
+            scope: parseRoleScope(body.scope ?? {}),
+            projectRoot: body.projectRoot?.trim() || undefined,
+            agentId: body.agentId,
+            assignedById: attributedActorId(body.assignedById),
+            enforceSingleHolder: body.enforceSingleHolder,
+            ...(body.source === "crew" ? { source: "crew" as const } : {}),
+          }),
+        });
+        return true;
+      }
+      if (body.watch !== undefined) throw new Error("watch belongs to the watcher role");
       if (!body.roleId?.trim() || !body.agentId?.trim()) {
         throw new Error("roleId and agentId are required");
       }
@@ -687,7 +713,8 @@ export async function handleRoleRoute(ctx: BrokerRouteContext): Promise<boolean>
         metadata: body.metadata,
       }));
     } catch (error) {
-      badRequest(response, error);
+      if (error instanceof WatchSetupError) json(response, error.status, { error: error.message, code: error.code });
+      else badRequest(response, error);
     }
     return true;
   }
@@ -730,7 +757,8 @@ export async function handleRoleSlotRoute(ctx: BrokerRouteContext): Promise<bool
       }
       const roleId = url.searchParams.get("roleId")?.trim();
       if (!roleId) throw new Error("roleId is required");
-      json(response, 200, brokerReadRoleSlots(db, roleId, roleSlotBoardCards(deps.workLifecycles), deps.runningRolePass));
+      json(response, 200, brokerReadRoleSlots(db, roleId, roleSlotBoardCards(deps.workLifecycles), deps.runningRolePass,
+        (assignments) => deps.watchers?.statuses(assignments) ?? new Map()));
     } catch (error) {
       badRequest(response, error);
     }
@@ -746,7 +774,9 @@ export async function handleRoleSlotRoute(ctx: BrokerRouteContext): Promise<bool
         json(response, 503, { error: "role_pass_unavailable", detail: "role passes are not running" });
         return true;
       }
-      const result = await deps.ensureRolePass(decodeURIComponent(rolePassMatch[1] ?? ""));
+      const body = await readRequestBody<{ trigger?: string; ifChanged?: boolean }>(request).catch(() => null);
+      const run = body?.trigger !== "manual" ? undefined : body.ifChanged === true ? "if_changed" : "always";
+      const result = await deps.ensureRolePass(decodeURIComponent(rolePassMatch[1] ?? ""), run);
       json(response, 200, result);
     } catch (error) {
       if (error instanceof RolePassError) json(response, error.status, { error: error.message });

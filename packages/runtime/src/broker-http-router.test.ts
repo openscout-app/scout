@@ -58,6 +58,8 @@ import {
   type BrokerHttpRouterDeps,
 } from "./broker-http-router.js";
 import { createHostAgentComputer } from "./broker-host-agent-computer.js";
+import { assignRole } from "./assigned-roles-store.js";
+import { WatchSetupError } from "./watch-setup.js";
 import { RolePassError } from "./role-pass-scheduler.js";
 import { migrateControlPlaneDatabaseSchema } from "./control-plane-migrations.js";
 import { SessionNameService, SessionNameStore } from "./session-names.js";
@@ -1820,6 +1822,53 @@ describe("createBrokerHttpRouter", () => {
     }
   });
 
+  test("a watcher is attached by the watch service, reports its looks, and runs only when asked", async () => {
+    const db = new Database(":memory:");
+    try {
+      migrateControlPlaneDatabaseSchema(db);
+      const body = { roleId: "watcher", scope: { kind: "project", projectRoot: "/repo" }, assignedById: "agent-lead", watch: { setup: "design", every: "4h" } };
+      expect((await requestRouter(createHarness({ openRolesDb: () => db }), "POST", "/v1/roles/assignments", { body })).response.status).toBe(503);
+
+      const attached: unknown[] = [];
+      const runs: unknown[] = [];
+      const harness = createHarness({
+        openRolesDb: () => db,
+        ensureRolePass: async (id, run) => { runs.push([id, run]); return { flightId: null, started: false, behind: false }; },
+        watchers: {
+          attach: async (input) => {
+            attached.push(input);
+            if (input.watch === "missing") throw new WatchSetupError("no watcher setup \"missing\" in crew.json", 404);
+            return assignRole(db as never, { roleId: "watcher", agentId: "watcher:design", scope: input.scope, assignedById: input.assignedById });
+          },
+          statuses: (assignments) => new Map(assignments.map(({ id }) => [id, {
+            assignmentId: id, lastCheckedAt: 5, nextCheckAt: 10, lastPassAt: null, lastOutcome: "unchanged" as const, quietChecks: 3, openPoints: [], clues: [],
+          }])),
+        },
+      });
+      const created = await requestRouter(harness, "POST", "/v1/roles/assignments", { body });
+      expect(created.response.status).toBe(201);
+      const { id } = (created.body as { assignment: { id: string } }).assignment;
+      expect(attached[0]).toMatchObject({ watch: body.watch, scope: body.scope });
+
+      const refused = await requestRouter(harness, "POST", "/v1/roles/assignments", { body: { ...body, watch: "missing" } });
+      expect(refused.response.status).toBe(404);
+      expect(refused.body).toMatchObject({ code: "invalid_watch", error: expect.stringContaining("missing") });
+      const misplaced = await requestRouter(harness, "POST", "/v1/roles/assignments", { body: { ...body, roleId: "pm", agentId: "a" } });
+      expect(misplaced.response.status).toBe(400);
+
+      const slots = await requestRouter(harness, "GET", "/v1/roles/slots?roleId=watcher");
+      expect(slots.body).toMatchObject({ slots: [{ assignment: { id }, slot: null, behind: null, watch: { quietChecks: 3, nextCheckAt: 10 } }] });
+
+      const pass = `/v1/roles/slots/${encodeURIComponent(id)}/pass`;
+      await requestRouter(harness, "POST", pass);
+      await requestRouter(harness, "POST", pass, { body: { trigger: "manual" } });
+      await requestRouter(harness, "POST", pass, { body: { trigger: "manual", ifChanged: true } });
+      expect(runs).toEqual([[id, undefined], [id, "always"], [id, "if_changed"]]);
+    } finally {
+      db.close();
+    }
+  });
+
   test("routes assigned-role and mission-log writes through the broker database", async () => {
     const unavailable = createHarness();
     const unavailableResult = await requestRouter(
@@ -1837,7 +1886,7 @@ describe("createBrokerHttpRouter", () => {
       const catalog = await requestRouter(harness, "GET", "/v1/roles/catalog");
       expect(catalog.response.status).toBe(200);
       expect(catalog.body).toMatchObject({
-        roles: [expect.objectContaining({ id: "orchestrator" }), expect.objectContaining({ id: "pm", actions: ["slot.write"] })],
+        roles: [expect.objectContaining({ id: "orchestrator" }), expect.objectContaining({ id: "pm", actions: ["slot.write"] }), expect.objectContaining({ id: "watcher", actions: ["slot.write"] })],
       });
 
       const assigned = await requestRouter(harness, "POST", "/v1/roles/assignments", {

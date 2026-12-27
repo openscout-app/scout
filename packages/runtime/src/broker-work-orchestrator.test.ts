@@ -235,6 +235,57 @@ describe("BrokerWorkOrchestrator & /v1/work/* routes", () => {
     expect(runs.listRuns().length).toBe(0);
   });
 
+  test("a plan previews its watcher without attaching it, then attaches it before the first worker starts", async () => {
+    const runs = new WorkRunStore(createTestDb());
+    const order: string[] = [];
+    const binding = {
+      setup: "watcher", seat: "watcher", every: "1h", everyMs: 3_600_000, session: "fresh" as const, paths: ["src"], anchors: ["STORY.md"],
+      projectRoot: "/tmp/project", executionMode: "work" as const, runtime: "claude/opus",
+    };
+    let refuse = false;
+    const orchestrator = new BrokerWorkOrchestrator({
+      nodeId: "node-local", operatorActorId: "operator", runs, defaultProjectPath: () => "/tmp/project",
+      upsertWorkItem: async (record) => { order.push(`root:${record.state}`); },
+      acceptDelivery: async () => {
+        order.push("worker");
+        return { kind: "delivery", accepted: true, flight: { id: `flt-${order.length}`, invocationId: "inv", state: "queued" } } as ScoutDeliverResponse;
+      },
+      watch: {
+        bind: async ({ watch }) => {
+          if (watch === "missing") throw new Error("no watcher setup \"missing\" in crew.json");
+          return binding;
+        },
+        attachBound: ({ scope }) => {
+          if (refuse) throw new Error("the store is closed");
+          order.push(`watch:${scope.kind === "mission" ? scope.missionId : scope.kind}`);
+          return { id: "role-watch-1" } as never;
+        },
+      },
+    });
+    const spec = { brief: "Ship the inbox", mode: "panel" as const, workers: ["codex"], synthesize: false as const, watch: "watcher" };
+
+    const dry = await orchestrator.start({ ...spec, dryRun: true });
+    expect(dry.watch).toEqual({ ...binding, assignmentId: null });
+    expect(order).toEqual([]);
+    expect(runs.listRuns()).toEqual([]);
+    await expect(orchestrator.start({ ...spec, watch: "missing" })).rejects.toMatchObject({ status: 400, code: "invalid_watch" });
+    expect(order).toEqual([]);
+
+    const started = await orchestrator.start({ ...spec, requestId: "plan-1" });
+    expect(order).toEqual(["root:working", `watch:${started.workId}`, "worker"]);
+    expect(started.watch).toEqual({ ...binding, assignmentId: "role-watch-1" });
+    expect(orchestrator.detail(started.workId)!.watch!.assignmentId).toBe("role-watch-1");
+    // A retry neither attaches again nor accepts a different watcher.
+    expect((await orchestrator.start({ ...spec, requestId: "plan-1" })).watch!.assignmentId).toBe("role-watch-1");
+    expect(order.filter((step) => step.startsWith("watch:"))).toHaveLength(1);
+    await expect(orchestrator.start({ ...spec, watch: { every: "2h" }, requestId: "plan-1" })).rejects.toMatchObject({ status: 409 });
+
+    // The work goes on when the watcher cannot be attached, and says so.
+    refuse = true;
+    const unwatched = await orchestrator.start(spec);
+    expect(unwatched).toMatchObject({ state: "active", watch: { assignmentId: null }, warnings: [expect.stringContaining("the store is closed")] });
+  });
+
   test("responses name the model a profile or alias resolves to, and dispatch still sends the profile", async () => {
     const runs = new WorkRunStore(createTestDb());
     const deliveries: ScoutDeliverRequest[] = [];

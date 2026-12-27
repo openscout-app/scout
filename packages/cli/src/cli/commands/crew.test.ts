@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -89,7 +89,7 @@ describe("scout crew CLI", () => {
     expect(payload.roles).toEqual([]);
     expect(payload.presets).toEqual([]);
     expect(payload.profiles.map((p: { id: string }) => p.id)).toEqual([
-      "architect", "lane", "worker", "systems", "stylist", "advisor",
+      "architect", "lane", "worker", "systems", "stylist", "advisor", "watcher",
     ]);
   });
 
@@ -171,5 +171,68 @@ describe("scout crew CLI", () => {
     expect(payload.issues).toEqual([
       expect.objectContaining({ source: "project", code: "symlink_rejected" }),
     ]);
+  });
+
+  test("lists and checks watchers, keeps them when a role is set, and arms only what the project declares", async () => {
+    const root = realpathSync(makeTempDir("scout-crew-cli-watch-"));
+    const home = join(root, "openscout-home");
+    const repo = join(root, "repo");
+    mkdirSync(home, { recursive: true });
+    mkdirSync(join(repo, ".git"), { recursive: true });
+    mkdirSync(join(repo, ".openscout"), { recursive: true });
+    writeFileSync(join(home, "crew.json"), JSON.stringify({ version: 1, roles: {}, setups: { "design-watcher": { every: "4h", paths: ["src/ui"] } } }));
+    const projectCrew = join(repo, ".openscout", "crew.json");
+    const declare = (watchers: unknown[]) => writeFileSync(projectCrew, JSON.stringify({ version: 1, watchers }));
+    declare(["design-watcher"]);
+
+    const requests: Array<{ path: string; body?: any }> = [];
+    let assigned: Array<Record<string, unknown>> = [];
+    const server = Bun.serve({
+      port: 0, hostname: "127.0.0.1",
+      fetch: async (request) => {
+        const url = new URL(request.url);
+        const body = request.method === "POST" ? await request.json() : undefined;
+        requests.push({ path: url.pathname, body });
+        if (url.pathname === "/v1/node") return Response.json({ id: "node", capabilities: ["scout.watch-setups/v1"] });
+        if (request.method === "GET") return Response.json({ assignments: assigned });
+        if (url.pathname.endsWith("/revoke")) return Response.json({ assignment: {} });
+        const assignment = { id: `role-${body.watch.setup}`, agentId: `watcher:${body.watch.setup}`, scope: body.scope, metadata: { source: body.source } };
+        assigned = [...assigned, assignment];
+        return Response.json({ assignment }, { status: 201 });
+      },
+    });
+    try {
+      const env = { OPENSCOUT_HOME: home, OPENSCOUT_BROKER_URL: `http://127.0.0.1:${server.port}` };
+      const run = async (args: string[], json = true) => {
+        const { context, lines } = createTestContext({ cwd: repo, env, json });
+        await runCrewCommand(context, args, { checker: mockChecker(["claude"]) });
+        return json ? JSON.parse(lines.join("\n")) : lines.join("\n");
+      };
+      const unseated = await run(["check"]);
+      expect(unseated).toMatchObject({ ok: false, watchers: [{ setup: "design-watcher", ok: false, detail: expect.stringContaining("scout crew set watcher") }] });
+      await run(["set", "watcher", "claude/opus"]);
+      expect(await run(["check"])).toMatchObject({ ok: true, watchers: [{ ok: true, detail: expect.stringContaining("every 4h · claude/opus · fresh session · workload") }] });
+      expect(await run(["list"])).toMatchObject({ setups: { "design-watcher": { every: "4h", paths: ["src/ui"] } }, watchers: [{ setup: "design-watcher" }] });
+      expect(await run(["list"], false)).toContain("start with: scout crew arm");
+      // Reading and checking start nothing.
+      expect(requests).toEqual([]);
+
+      expect((await run(["arm"])).armed).toHaveLength(1);
+      expect(requests.find((entry) => entry.path === "/v1/roles/assignments" && entry.body)!.body).toMatchObject({
+        roleId: "watcher", watch: { setup: "design-watcher" }, scope: { kind: "project", projectRoot: repo }, source: "crew",
+      });
+
+      // A mistake in the list stops the command. It does not stop the watcher.
+      declare([{ setup: "design-watcher", evry: "1h" }]);
+      await expect(run(["arm"])).rejects.toThrow("evry");
+      expect(requests.some((entry) => entry.path.endsWith("/revoke"))).toBe(false);
+
+      // Only watchers that came from crew.json go away with it.
+      assigned.push({ id: "role-by-hand", agentId: "watcher:watcher", scope: { kind: "project", projectRoot: repo }, metadata: {} });
+      declare([]);
+      expect((await run(["arm"])).stopped.map((entry: { id: string }) => entry.id)).toEqual(["role-design-watcher"]);
+    } finally {
+      server.stop(true);
+    }
   });
 });

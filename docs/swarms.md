@@ -107,6 +107,7 @@ guarantee parallel execution.
   baseSha?: string;
   role?: string;
   lead?: string;
+  watch?: string | { setup?: string; every?: string; anchors?: string[]; paths?: string[]; /* any setup field */ };
   runId?: string;
   requestId?: string;
   requesterId?: string;
@@ -124,6 +125,13 @@ optional `currentDirectory` (it does not accept `promptFile`, `baseSha`,
 `connectionId`, `runId`, or `requesterId`; pass `--prompt-file` on CLI,
 `baseSha` / `connectionId` / `runId` via `--spec` or `POST /v1/work/start`, or
 `promptFile` on individual MCP `ask` / `reply` calls).
+
+Pass `watch` (`--watch <setup>`, `--watch-every`, `--watch-anchor`,
+`--watch-path`) to attach a [watcher](./crew.md#watcher-setups) to the mission.
+A dry run resolves it and returns it as `watch` with `assignmentId: null`. A
+setup that cannot run refuses the plan before anything starts. The watcher is
+attached before the first worker starts, and it stops when the mission is done
+or cancelled.
 
 ### Worker Selector Grammar
 

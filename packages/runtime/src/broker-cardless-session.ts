@@ -119,6 +119,8 @@ export interface CardlessSessionInput {
   placement?: SessionPlacement;
   launchArgs?: string[];
   crewRole?: string;
+  /** Permission fields the harness launch reads from the endpoint. */
+  permissions?: Record<string, unknown>;
   /** Provenance only: the preset/card a cardless session was stamped with, if any. */
   viaCard?: string;
   /**
@@ -295,6 +297,7 @@ export function buildCardlessSessionEndpoint(input: CardlessSessionInput): Agent
       ...(launchArgs && launchArgs.length > 0 ? { launchArgs } : {}),
       ...(input.workspaceOwnership?.sessionId === input.sessionId ? { workspaceOwnership: { ...input.workspaceOwnership } } : {}),
       ...(input.crewRole?.trim() ? { crewRole: input.crewRole.trim() } : {}),
+      ...input.permissions,
       ...(input.viaCard ? { viaCard: input.viaCard } : {}),
       startedAt: String(startedAt),
     },
