@@ -185,7 +185,7 @@ export class Card {
   displayMode: DisplayMode = "inline";
   private readonly root: HTMLElement;
   private readonly actions = new Map<string, Action>();
-  private linkFallback: string | null = null;
+  linkFallback: string | null = null;
   private hostTheme = false;
   onSelect: ((key: string | null) => void) | null = null;
 

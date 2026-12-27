@@ -17,6 +17,7 @@ import {
   type WorkRunSummary,
   deriveWorkTopology,
   normalizeWorkTopologyPhase,
+  supersedingFlightId,
   type WorkTopologyMember,
 } from "@openscout/protocol";
 import { isLoopbackProofOrigin, requestScoutBrokerJson } from "@openscout/runtime/client";
@@ -194,8 +195,17 @@ export function registerScoutMcpAppSurfaces(
     allowedPreviewRoots: resolveAllowedPreviewRoots,
     getFlight: async (flightId) => {
       const brokerUrl = ctx.deps.resolveBrokerUrl();
-      const flight = await ctx.deps.getFlight(brokerUrl, flightId);
+      let flight = await ctx.deps.getFlight(brokerUrl, flightId);
       if (!flight) return null;
+      const seen = new Set<string>([flight.id]);
+      for (let hop = 0; hop < 5; hop += 1) {
+        const nextId = supersedingFlightId(flight);
+        if (!nextId || seen.has(nextId)) break;
+        seen.add(nextId);
+        const next = await ctx.deps.getFlight(brokerUrl, nextId).catch(() => null);
+        if (!next) break;
+        flight = next;
+      }
       return toAppFlightSummary(brokerUrl, flight);
     },
     // The stack names other tasks of the chat and the operator's open questions, so a guest never reads it.
