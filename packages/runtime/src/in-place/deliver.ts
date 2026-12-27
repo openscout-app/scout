@@ -21,7 +21,6 @@ import {
   typeIntoTtyWithComputerAgent,
   type CodexDesktopConfig,
 } from "./computer-agent-composer.js";
-import { codexThreadTitle } from "../tail/codex-source.js";
 import { waitForBlindUserMessage } from "./session-input-port.js";
 import { CLAUDE_APP_LOCATION, ClaudeDesktopDeliveryError, claudeDesktopRouteAvailable, claudeDesktopSessionId, deliverToClaudeDesktop, type ClaudeDesktopDeps } from "./claude-desktop.js";
 import { callComputerAgent, type ComputerAgentCall } from "../computer-use/index.js";
@@ -1523,7 +1522,10 @@ async function submitInCodexApp(
     await settle();
     while (opening && Date.now() < deadline && !await heldByApp()) await new Promise((resolve) => setTimeout(resolve, 250));
     if (input.strategy === "send") {
-      expectedThreadTitle = deps.codexThreadTitle ? deps.codexThreadTitle(sessionId) : codexThreadTitle(codexHome(), sessionId);
+      // Keep the transcript source off the local-agent startup path.
+      expectedThreadTitle = deps.codexThreadTitle
+        ? deps.codexThreadTitle(sessionId)
+        : (await import("../tail/codex-source.js")).codexThreadTitle(codexHome(), sessionId);
     }
     const refusal = await occupied(expectedThreadTitle);
     if (refusal) {
