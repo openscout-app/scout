@@ -141,26 +141,72 @@ export function queryMobileAgents(
     return directByNaturalKey.get(naturalKey) ?? recentConvByActor.get(agentId) ?? null;
   };
 
-  const rows = db().prepare(
-    `SELECT
-       a.id,
-       ac.display_name,
-       a.default_selector,
-       a.metadata_json,
-       a.wake_policy,
-       ep.harness,
-       ep.transport,
-       ep.state,
-       ep.project_root,
-       ep.session_id,
-       ${endpointUpdatedAtExpression} AS updated_at
-     FROM agents a
-     JOIN actors ac ON ac.id = a.id
-     ${LATEST_AGENT_ENDPOINT_JOIN}
-     WHERE ${whereClauses.join(" AND ")}
-     ORDER BY COALESCE(${endpointUpdatedAtExpression}, 0) DESC, ac.display_name ASC
-     LIMIT ?`,
-  ).all(...params) as Array<{
+  const spineActiveAgentPredicate = `a.kind = 'agent'
+    AND COALESCE(json_extract(a.data_json, '$.metadata.retiredFromFleet'), 0) != 1
+    AND COALESCE(json_extract(a.data_json, '$.metadata.staleLocalRegistration'), 0) != 1`;
+
+  const rows = (spine
+    ? (() => {
+        const spineWhere = [spineActiveAgentPredicate];
+        const spineParams: Array<string | number> = [];
+        if (query) {
+          spineWhere.push(`(
+            lower(a.display_name) LIKE ?
+            OR lower(a.id) LIKE ?
+            OR lower(COALESCE(json_extract(a.data_json, '$.defaultSelector'), '')) LIKE ?
+            OR lower(COALESCE(json_extract(a.data_json, '$.selector'), '')) LIKE ?
+            OR lower(COALESCE(json_extract(ep.data_json, '$.projectRoot'), '')) LIKE ?
+          )`);
+          const pattern = `%${query}%`;
+          spineParams.push(pattern, pattern, pattern, pattern, pattern);
+        }
+        spineParams.push(limit);
+        return spine.prepare(
+          `SELECT
+             a.id,
+             a.display_name,
+             json_extract(a.data_json, '$.defaultSelector') AS default_selector,
+             json_extract(a.data_json, '$.metadata') AS metadata_json,
+             json_extract(a.data_json, '$.wakePolicy') AS wake_policy,
+             json_extract(ep.data_json, '$.harness') AS harness,
+             ep.transport,
+             ep.state,
+             json_extract(ep.data_json, '$.projectRoot') AS project_root,
+             json_extract(ep.data_json, '$.sessionId') AS session_id,
+             ep.updated_at AS updated_at
+           FROM actor a
+           LEFT JOIN endpoint ep ON ep.id = (
+             SELECT ep2.id FROM endpoint ep2
+             WHERE ep2.actor_id = a.id
+             ORDER BY ep2.updated_at DESC, ep2.id DESC
+             LIMIT 1
+           )
+           WHERE ${spineWhere.join(" AND ")}
+           ORDER BY COALESCE(ep.updated_at, 0) DESC, a.display_name ASC
+           LIMIT ?`,
+        ).all(...spineParams);
+      })()
+    : db().prepare(
+        `SELECT
+           a.id,
+           ac.display_name,
+           a.default_selector,
+           a.metadata_json,
+           a.wake_policy,
+           ep.harness,
+           ep.transport,
+           ep.state,
+           ep.project_root,
+           ep.session_id,
+           ${endpointUpdatedAtExpression} AS updated_at
+         FROM agents a
+         JOIN actors ac ON ac.id = a.id
+         ${LATEST_AGENT_ENDPOINT_JOIN}
+         WHERE ${whereClauses.join(" AND ")}
+         ORDER BY COALESCE(${endpointUpdatedAtExpression}, 0) DESC, ac.display_name ASC
+         LIMIT ?`,
+      ).all(...params)
+  ) as Array<{
     id: string;
     display_name: string;
     default_selector: string | null;
@@ -202,28 +248,58 @@ export function queryMobileAgents(
 /* ── Agent detail (single agent, richer data) ── */
 
 export function queryMobileAgentDetail(agentId: string): MobileAgentDetail | null {
+  const spine = spineDb();
   const endpointUpdatedAtExpression = sqlTimestampMsExpression("ep.updated_at");
-  const row = db().prepare(
-    `SELECT
-       a.id,
-       ac.display_name,
-       a.default_selector,
-       a.wake_policy,
-       a.capabilities_json,
-       a.metadata_json,
-       ep.harness,
-       ep.transport,
-       ep.state,
-       ep.project_root,
-       ep.cwd,
-       ep.session_id,
-       ${endpointUpdatedAtExpression} AS updated_at
-     FROM agents a
-     JOIN actors ac ON ac.id = a.id
-     ${LATEST_AGENT_ENDPOINT_JOIN}
-     WHERE a.id = ?
-       AND ${activeAgentMetadataPredicate("a")}`,
-  ).get(agentId) as {
+  const row = (spine
+    ? spine.prepare(
+        `SELECT
+           a.id,
+           a.display_name,
+           json_extract(a.data_json, '$.defaultSelector') AS default_selector,
+           json_extract(a.data_json, '$.wakePolicy') AS wake_policy,
+           json_extract(a.data_json, '$.capabilities') AS capabilities_json,
+           json_extract(a.data_json, '$.metadata') AS metadata_json,
+           json_extract(ep.data_json, '$.harness') AS harness,
+           ep.transport,
+           ep.state,
+           json_extract(ep.data_json, '$.projectRoot') AS project_root,
+           json_extract(ep.data_json, '$.cwd') AS cwd,
+           json_extract(ep.data_json, '$.sessionId') AS session_id,
+           ep.updated_at AS updated_at
+         FROM actor a
+         LEFT JOIN endpoint ep ON ep.id = (
+           SELECT ep2.id FROM endpoint ep2
+           WHERE ep2.actor_id = a.id
+           ORDER BY ep2.updated_at DESC, ep2.id DESC
+           LIMIT 1
+         )
+         WHERE a.id = ?
+           AND a.kind = 'agent'
+           AND COALESCE(json_extract(a.data_json, '$.metadata.retiredFromFleet'), 0) != 1
+           AND COALESCE(json_extract(a.data_json, '$.metadata.staleLocalRegistration'), 0) != 1`,
+      ).get(agentId)
+    : db().prepare(
+        `SELECT
+           a.id,
+           ac.display_name,
+           a.default_selector,
+           a.wake_policy,
+           a.capabilities_json,
+           a.metadata_json,
+           ep.harness,
+           ep.transport,
+           ep.state,
+           ep.project_root,
+           ep.cwd,
+           ep.session_id,
+           ${endpointUpdatedAtExpression} AS updated_at
+         FROM agents a
+         JOIN actors ac ON ac.id = a.id
+         ${LATEST_AGENT_ENDPOINT_JOIN}
+         WHERE a.id = ?
+           AND ${activeAgentMetadataPredicate("a")}`,
+      ).get(agentId)
+  ) as {
     id: string;
     display_name: string;
     default_selector: string | null;
@@ -247,7 +323,6 @@ export function queryMobileAgentDetail(agentId: string): MobileAgentDetail | nul
   let capabilities: string[] = [];
   try { capabilities = row.capabilities_json ? JSON.parse(row.capabilities_json) : []; } catch {}
 
-  const spine = spineDb();
   const flightPhases = queryAgentFlightPhases();
   const flightStartedAtExpression = sqlTimestampMsExpression("started_at");
 
@@ -277,25 +352,52 @@ export function queryMobileAgentDetail(agentId: string): MobileAgentDetail | nul
   }));
 
   const activityTsExpression = sqlTimestampMsExpression("ai.ts");
-  const recentActivity = (db().prepare(
-    `SELECT ai.id, ai.kind, ${activityTsExpression} AS ts, ai.title, ai.summary
-     FROM activity_items ai
-     WHERE ai.actor_id = ?
-     ORDER BY ${activityTsExpression} DESC
-     LIMIT 20`,
-  ).all(agentId) as Array<{
-    id: string;
-    kind: string;
-    ts: number;
-    title: string | null;
-    summary: string | null;
-  }>).map((a) => ({
-    id: a.id,
-    kind: a.kind,
-    ts: a.ts,
-    title: a.title,
-    summary: a.summary,
-  }));
+  const recentActivity = (() => {
+    const auxItems = (() => {
+      try {
+        return (db().prepare(
+          `SELECT ai.id, ai.kind, ${activityTsExpression} AS ts, ai.title, ai.summary
+           FROM activity_items ai
+           WHERE ai.actor_id = ?
+           ORDER BY ${activityTsExpression} DESC
+           LIMIT 20`,
+        ).all(agentId) as Array<{
+          id: string;
+          kind: string;
+          ts: number;
+          title: string | null;
+          summary: string | null;
+        }>).map((a) => ({
+          id: a.id,
+          kind: a.kind,
+          ts: a.ts,
+          title: a.title,
+          summary: a.summary,
+        }));
+      } catch {
+        return [];
+      }
+    })();
+    if (!spine) return auxItems;
+    const msgItems = (spine.prepare(
+      `SELECT id, created_at AS ts, substr(COALESCE(NULLIF(body, ''), json_extract(data_json, '$.body'), ''), 1, 160) AS summary
+       FROM message
+       WHERE actor_id = ?
+       ORDER BY created_at DESC, id DESC
+       LIMIT 20`,
+    ).all(agentId) as Array<{ id: string; ts: number; summary: string }>).map((m) => ({
+      id: `activity:message:${m.id}`,
+      kind: "message_posted",
+      ts: m.ts,
+      title: m.summary.split(/\r?\n/u)[0]?.slice(0, 80) || "Message",
+      summary: m.summary || null,
+    }));
+    const merged = new Map<string, { id: string; kind: string; ts: number; title: string | null; summary: string | null }>();
+    for (const item of [...auxItems, ...msgItems]) {
+      if (!merged.has(item.id)) merged.set(item.id, item);
+    }
+    return [...merged.values()].sort((a, b) => b.ts - a.ts).slice(0, 20);
+  })();
 
   const conversationId = resolveAgentConversationId(agentId);
   const msgRow = conversationId

@@ -1507,13 +1507,12 @@ async function compactAuxiliarySqlite(options: {
  */
 /**
  * Aux tables whose live readers and writers have been fully migrated to Spine
- * (Seams 1–7). Rows in these tables can be safely cleared during compaction
+ * (Seams 1–9). Rows in these tables can be safely cleared during compaction
  * once Spine authority is confirmed and legacy `thread_events` +
- * `message_reactions` are backfilled into Spine. Tables still joined by
- * pairing (`actors`, `agents`, `agent_endpoints`, `invocations`,
- * `activity_items`) or active aux features (`collaboration_records`,
- * `collaboration_events`, `budget_usage_events`, `bindings`,
- * `scout_dispatches`, `durable_actions`, `message_attachments`) are untouched.
+ * `message_reactions` are backfilled into Spine. Active aux tables
+ * (`collaboration_records`, `collaboration_events`, `budget_usage_events`,
+ * `bindings`, `scout_dispatches`, `durable_actions`, `message_attachments`,
+ * and `collaboration_event` rows in `activity_items`) are preserved.
  */
 export const SUPERSEDED_AUX_CORE_TABLES = [
   "thread_events",
@@ -1523,11 +1522,15 @@ export const SUPERSEDED_AUX_CORE_TABLES = [
   "message_mentions",
   "messages",
   "flights",
+  "invocations",
   "conversations",
   "conversation_members",
   "delivery_attempts",
   "deliveries",
   "invocation_dispatch_jobs",
+  "agent_endpoints",
+  "agents",
+  "actors",
   "conversation_projection_message_facts",
   "conversation_projection_items",
   "broker_history_anchors",
@@ -1702,8 +1705,11 @@ function isSpineCoreAuthoritative(spinePath: string): boolean {
   try {
     spineDb = openControlPlaneSqliteDatabase(spinePath, { readonly: true, create: false });
     return (
-      hasSqliteTable(spineDb, "conversation")
+      hasSqliteTable(spineDb, "actor")
+      && hasSqliteTable(spineDb, "endpoint")
+      && hasSqliteTable(spineDb, "conversation")
       && hasSqliteTable(spineDb, "message")
+      && hasSqliteTable(spineDb, "invocation")
       && hasSqliteTable(spineDb, "flight")
       && hasSqliteTable(spineDb, "thread_event")
       && hasSqliteTable(spineDb, "message_reaction")
@@ -1809,6 +1815,11 @@ export async function compactControlPlaneSqlite(options: {
           supersededCoreRows += Number(db.query<{ n: number }>(`SELECT COUNT(*) AS n FROM ${table}`).get()?.n ?? 0);
         }
       }
+      if (hasSqliteTable(db, "activity_items")) {
+        supersededCoreRows += Number(
+          db.query<{ n: number }>("SELECT COUNT(*) AS n FROM activity_items WHERE kind != 'collaboration_event'").get()?.n ?? 0,
+        );
+      }
     }
 
     const vacuumNeeded = autoVacuumBefore !== 2
@@ -1888,6 +1899,10 @@ export async function compactControlPlaneSqlite(options: {
       for (const table of SUPERSEDED_AUX_CORE_TABLES) {
         if (!hasSqliteTable(db, table)) continue;
         const res = db.query(`DELETE FROM ${table}`).run();
+        deletedSupersededCoreRows += Number((res as { changes?: number } | undefined)?.changes ?? 0);
+      }
+      if (hasSqliteTable(db, "activity_items")) {
+        const res = db.query("DELETE FROM activity_items WHERE kind != 'collaboration_event'").run();
         deletedSupersededCoreRows += Number((res as { changes?: number } | undefined)?.changes ?? 0);
       }
     }
