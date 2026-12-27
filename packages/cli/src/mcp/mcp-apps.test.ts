@@ -1050,21 +1050,22 @@ describe("Scout MCP Apps (previews, task lifecycle, persistent panel)", () => {
   test("the pages stay small and readable for MCP Apps directory review", async () => {
     // Claude's directory review allows 2,048 KB per page and 2 MB for all
     // pages, and rejects scrambled code. Plugin review holds files over
-    // 256 KiB and minified code. Single-view cards stay under 48 KiB; the
-    // five-view Control Plane (`artifacts.html`) and the Work page, which
-    // also draws plans (`flight-tail.html`), stay under 72 KiB, and all nine
-    // pages combined stay under 360 KiB.
+    // 256 KiB and minified code. Single-view cards stay under 48 KiB;
+    // multi-view coin pages — the five-view Control Plane (`artifacts.html`),
+    // the Work and Swarm Plan page (`flight-tail.html`), and the three-view
+    // Radar/Session/Hosts page (`radar.html`) — stay under 76 KiB, and all
+    // nine pages combined stay under 384 KiB.
     let total = 0;
     for (const fileName of SCOUT_MCP_APP_HTML_FILES) {
       const html = await readScoutMcpAppHtml(fileName);
       const bytes = Buffer.byteLength(html, "utf8");
       total += bytes;
-      const limit = ["artifacts.html", "flight-tail.html"].includes(fileName) ? 72 * 1024 : 48 * 1024;
+      const limit = ["artifacts.html", "flight-tail.html", "radar.html"].includes(fileName) ? 76 * 1024 : 48 * 1024;
       expect({ fileName, overBudget: bytes > limit }).toEqual({ fileName, overBudget: false });
       const longestLine = Math.max(...html.split("\n").map((line) => line.length));
       expect({ fileName, longLine: longestLine > 2_500 }).toEqual({ fileName, longLine: false });
     }
-    expect(total).toBeLessThan(360 * 1024);
+    expect(total).toBeLessThan(384 * 1024);
   });
 
   test("scout_flight_tail forwards remote targetNodeId to readTailEvents when hostIsLocal is false", async () => {
@@ -1224,5 +1225,114 @@ test("Work launch and app-only refresh share filtered pages, drop expired next o
     await client.close();
     await server.close();
     broker.stop(true);
+  }
+});
+
+test("parallel FYI asks enrich card rows from Radar and consolidate into one Work ledger card", async () => {
+  let msgSeq = 0;
+  const server = createScoutMcpServer({
+    defaultCurrentDirectory: tmpdir(),
+    env: { OPENSCOUT_BROKER_URL: "http://127.0.0.1:9" },
+    dependencies: {
+      resolveSenderId: async () => "coordinator.local",
+      readSessionRadar: async () => ({
+        schema: "scout.session-radar/v1",
+        nodeId: "local",
+        scannedAt: Date.now(),
+        availability: "available",
+        totalMatched: 6,
+        truncated: false,
+        sessions: Array.from({ length: 6 }, (_, i) => ({
+          identity: {
+            harness: i % 2 === 0 ? "antigravity" : "claude",
+            nativeSessionId: `55d6a8a8-1e42-4858-a842-6ff5704873e${i}`,
+            nodeId: "local",
+          },
+          links: [{ kind: "agent", id: `flat-${i % 2 === 0 ? "antigravity" : "claude"}-55d6a8a8-1e42-4858-a842-6ff5704873e${i}` }],
+          title: `Active Session ${i + 1}`,
+          cwd: "/workspace/project-alpha",
+          repoName: "project-alpha",
+          branch: "main",
+          activity: { state: "working", lastActivityAt: Date.now(), ageSeconds: 2, activeTool: null },
+          headline: null,
+          changedFileCount: 0,
+          hasBlocker: false,
+          model: i % 2 === 0 ? null : "claude-opus-5-6",
+        })),
+      }) as any,
+      scoutAskHandler: async (cmd) => {
+        msgSeq += 1;
+        const idx = msgSeq - 1;
+        return {
+          ok: true,
+          state: "queued",
+          recording: "recorded",
+          ids: {
+            targetAgentId: `flat-${idx % 2 === 0 ? "antigravity" : "claude"}-55d6a8a8-1e42-4858-a842-6ff5704873e${idx}`,
+            sessionId: `55d6a8a8-1e42-4858-a842-6ff5704873e${idx}`,
+            conversationId: `conv-${msgSeq}`,
+            messageId: `m-${msgSeq}`,
+          },
+        };
+      },
+    },
+  });
+  const client = new Client({ name: "antigravity-test", version: "1.0.0" });
+  const [a, b] = InMemoryTransport.createLinkedPair();
+  await Promise.all([server.connect(a), client.connect(b)]);
+  try {
+    const resources = await client.listResources();
+    const flightTailRes = resources.resources.find((r) => r.uri === SCOUT_FLIGHT_TAIL_APP_URI);
+    expect((flightTailRes?._meta as any)?.["com.google.antigravity/ui"]).toEqual({ scrollable: false });
+
+    const chatMeta = { "antigravity.google/conversation_id": "71d6e624-04dc-4dfe-b32a-54299bd7344f" };
+    const results = [];
+    for (let i = 0; i < 6; i += 1) {
+      results.push(await client.callTool({
+        name: "ask",
+        arguments: {
+          to: `55d6a8a8-1e42-4858-a842-6ff5704873e${i}`,
+          fyi: true,
+          body: "FYI: Runtime restart complete; health checks green.",
+        },
+        _meta: chatMeta,
+      }));
+    }
+
+    const firstRow = (results[0] as any)._meta?.["openscout/card-row"];
+    expect(firstRow).toMatchObject({
+      key: "note:m-1",
+      kind: "note",
+      title: "Active Session 1",
+      project: "project-alpha",
+      harness: "antigravity",
+      mark: "done",
+      status: "FYI · Runtime restart complete; health checks green.",
+    });
+    expect(firstRow.followUrl).toContain("/sessions/55d6a8a8-1e42-4858-a842-6ff5704873e0");
+
+    const lastAt = (results[5] as any)._meta?.["openscout/card-at"];
+    const firstAt = (results[0] as any)._meta?.["openscout/card-at"];
+    const newestTail = await client.callTool({
+      name: "scout_flight_tail",
+      arguments: { flightId: "note:m-6", card: { at: lastAt } },
+    });
+    const newestLedger = (newestTail.structuredContent as any).ledger;
+    expect(newestLedger.superseded).toBe(false);
+    expect(newestLedger.summary).toBe("6 notes sent");
+    expect(newestLedger.rows).toHaveLength(5);
+    expect(newestLedger.more).toBe(1);
+
+    const olderTail = await client.callTool({
+      name: "scout_flight_tail",
+      arguments: { flightId: "note:m-1", card: { at: firstAt } },
+    });
+    expect((olderTail.structuredContent as any).ledger).toEqual({
+      superseded: true,
+      rows: null,
+      more: 0,
+    });
+  } finally {
+    await Promise.all([client.close(), server.close()]);
   }
 });

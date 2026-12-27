@@ -58,8 +58,8 @@ const readObservedSessionBrief = lazyCall(runtimeRead, "readObservedSessionBrief
 const readObservedSessionFleetRadar = lazyCall(runtimeRead, "readObservedSessionFleetRadar");
 const readObservedSessionRadar = lazyCall(runtimeRead, "readObservedSessionRadar");
 
-/** One registry per process: a host may reconnect while its cards stay on screen. */
-const ledgerCards = new LedgerCards();
+/** Fallback registry when a standalone test context omits `ctx.ledgerCards`. */
+const fallbackLedgerCards = new LedgerCards();
 
 /** Prompts and target nodes are fixed per invocation, not per connection. */
 export function createInvocationContextReader(load: McpServerContext["deps"]["getInvocationContext"]) {
@@ -214,17 +214,18 @@ export function registerScoutMcpAppSurfaces(
     // The stack names other tasks of the chat and the operator's open questions, so a guest never reads it.
     readLedger: ctx.remotePrincipal ? undefined : async (request) => {
       const brokerUrl = ctx.deps.resolveBrokerUrl();
+      const cards = ctx.ledgerCards ?? fallbackLedgerCards;
       const reads = ctx.deps.ledgerReads?.(brokerUrl);
-      if (!reads) return null;
+      if (!reads && !request.flightId.startsWith("note:")) return null;
       return readWorkLedger({
-        invocation: (id) => reads.invocation(id),
-        asksFrom: (requesterId, limit) => reads.asksFrom(requesterId, limit),
-        latestFlight: (invocationId) => reads.latestFlight(invocationId),
-        workTitle: (workId, conversationId) => reads.workTitle(workId, conversationId),
-        openQuestions: () => reads.openQuestions(),
-        run: (rootWorkId) => reads.run(rootWorkId),
-        nativeSession: (endpointId) => reads.nativeSession(endpointId),
-        steps: (input) => reads.steps(input),
+        invocation: async (id) => await reads?.invocation(id) ?? null,
+        asksFrom: async (requesterId, limit) => await reads?.asksFrom(requesterId, limit) ?? [],
+        latestFlight: async (invocationId) => await reads?.latestFlight(invocationId) ?? null,
+        workTitle: async (workId, conversationId) => await reads?.workTitle(workId, conversationId) ?? null,
+        openQuestions: async () => await reads?.openQuestions() ?? [],
+        run: async (rootWorkId) => await reads?.run(rootWorkId) ?? null,
+        nativeSession: async (endpointId) => await reads?.nativeSession(endpointId) ?? null,
+        steps: async (input) => await reads?.steps(input) ?? [],
         flight: (flightId) => ctx.deps.getFlight(brokerUrl, flightId),
         links: ({ flight, workId, conversationId }) => {
           const { links, followUrl } = buildScoutFollowArtifacts({
@@ -232,7 +233,7 @@ export function registerScoutMcpAppSurfaces(
           }, ctx.call().env);
           return { workUrl: links.work ?? null, followUrl: followUrl ?? links.follow ?? null };
         },
-      }, ledgerCards, request);
+      }, cards, request);
     },
     cancelFlight: (flightId) => cancelScoutFlight(ctx.deps.resolveBrokerUrl(), flightId),
     readFlightTail: async ({ sessionId, flightId, nodeId, limit }) => {

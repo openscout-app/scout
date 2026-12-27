@@ -1109,6 +1109,9 @@ export function registerScoutMcpApps(
       prefersBorder: false,
       csp: { frameDomains },
     },
+    "com.google.antigravity/ui": {
+      scrollable: false,
+    },
   };
 
   // 1. Register ui:// resources (SEP-1865 MCP Apps)

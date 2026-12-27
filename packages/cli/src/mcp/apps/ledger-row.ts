@@ -7,11 +7,15 @@ export type LedgerRow = {
   /** Stays the same while the row's flight changes, as a run hands on from worker to worker. */
   key: string;
   flightId: string | null;
+  /** Distinguishes flightless messages (FYIs, steers, notifications) from tracked tasks. */
+  kind?: "task" | "note";
   title: string;
   /** The agent's short name. Null when the title already is that name. */
   name: string | null;
   /** Concise human-facing actor label shown inline (e.g. Opus, Astra, builder), omitting numbered relay slugs. */
   actor?: string | null;
+  /** Optional repository or workspace name shown in row metadata when helpful. */
+  project?: string | null;
   harness: string | null;
   host: string | null;
   mark: LedgerMark;

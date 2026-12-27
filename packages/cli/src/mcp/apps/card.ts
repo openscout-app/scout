@@ -245,20 +245,21 @@ export class Card {
     return Boolean(caps?.message);
   }
 
-  /** The footer: note and build label on the left, at most two actions on the right. */
+  /** The footer: note and stale/dev build label on the left, at most two actions on the right. */
   footer(note: string | null, actions: Array<Action | null | false | undefined>): string {
     const shown = actions.filter((action): action is Action => Boolean(action)).slice(0, ACTION_CAP);
     for (const action of shown) this.actions.set(action.id, action);
-    const buildLabelText = this.build
+    const showBuild = Boolean(this.build && (this.build.stale || this.build.channel === "dev"));
+    const buildLabelText = showBuild && this.build
       ? this.build.stale && this.build.diskVersion
-        ? `${this.build.channel} · ${this.build.version} → ${this.build.diskVersion}`
-        : `${this.build.channel} · ${this.build.version}`
+        ? `${this.build.version} → ${this.build.diskVersion}`
+        : `dev · ${this.build.version}`
       : "";
     const buildTitle = this.build?.stale && this.build.diskVersion
       ? `Scout MCP server is on ${this.build.version}; ${this.build.diskVersion} is installed on disk`
       : "Scout build";
-    const label = this.build
-      ? `<span class="c-build${this.build.stale ? " stale" : ""}" title="${esc(buildTitle)}">${esc(buildLabelText)}</span>`
+    const label = buildLabelText
+      ? `<span class="c-build${this.build?.stale ? " stale" : ""}" title="${esc(buildTitle)}">${esc(buildLabelText)}</span>`
       : "";
     const buttons = shown
       .map((action) => {
@@ -269,6 +270,7 @@ export class Card {
     const fallback = this.linkFallback
       ? `<div class="c-link-fallback">Open this link in a browser: <span class="c-sel">${esc(this.linkFallback)}</span></div>`
       : "";
+    if (!note && !label && !buttons) return fallback;
     return `<footer class="c-ft"><span class="c-note">${note ? `<span>${esc(note)}</span>` : ""}${label}</span>${buttons ? `<span class="c-acts">${buttons}</span>` : ""}</footer>${fallback}`;
   }
 

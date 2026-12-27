@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { countWords, timeOf } from "./ledger-row.ts";
-import { cleanTitle, compactActor, compactTarget, isUsageEvent, latestStep, ledgerTitle, summarySentence, toLedgerRow, type LedgerTask } from "./ledger.ts";
+import { cleanTitle, compactActor, compactTarget, inferTargetHarness, isUsageEvent, latestStep, ledgerTitle, shortSessionRef, summarySentence, toLedgerRow, type LedgerTask } from "./ledger.ts";
 import { ledgerHtml } from "./ledger-view.ts";
 
 const NOW = 1_800_000_000_000;
@@ -28,8 +28,16 @@ describe("title", () => {
   test("drops the markup an ask's first line carries, and never shows a session id as a name", () => {
     expect(cleanTitle("\n## Task: `Fix` the build\nMore detail")).toBe("Fix the build");
     expect(compactTarget("session-abc123-def456.build-host", "reviewer.build-host")).toBe("reviewer");
+    expect(compactTarget("flat-antigravity-55d6a8a8-1e42-4858-a842-6ff5704873e8", "Update v1.2 layout")).toBe("Update v1.2 layout");
+    expect(compactTarget("flat-codex-019b1234-5678-7000-8000-000000000001")).toBeNull();
+    expect(compactTarget("channel:shared")).toBe("#shared");
     expect(compactTarget("session-abc123-def456", "session-abc123-def456")).toBeNull();
     expect(compactTarget("operator")).toBe("you");
+    expect(inferTargetHarness("flat-antigravity-55d6a8a8-1e42-4858-a842-6ff5704873e8")).toBe("antigravity");
+    expect(inferTargetHarness("flat-codex-native-1.build-host")).toBe("codex");
+    expect(inferTargetHarness("builder.build-host")).toBeNull();
+    expect(shortSessionRef("session-my65etr3-5s39im")).toBe("5s39im");
+    expect(shortSessionRef("flat-antigravity-55d6a8a8-1e42-4858-a842-6ff5704873e8")).toBe("55d6a8");
   });
 });
 
@@ -111,6 +119,15 @@ describe("status", () => {
       { mark: "blocked", onYou: false, actor: "Opus", name: null },
       { mark: "done", onYou: false, actor: "Astra", name: null },
     ])).toBe("1 blocked — 1 done");
+    expect(summarySentence([
+      { mark: "done", onYou: false, actor: null, name: null, kind: "note" },
+      { mark: "done", onYou: false, actor: null, name: null, kind: "note" },
+    ], 4)).toBe("6 notes sent");
+    expect(summarySentence([
+      { mark: "working", onYou: false, actor: "Opus", name: null, kind: "task" },
+      { mark: "done", onYou: false, actor: null, name: null, kind: "note" },
+      { mark: "done", onYou: false, actor: null, name: null, kind: "note" },
+    ])).toBe("Opus is working — 2 notes sent");
   });
 
   test("counts say waiting on you only when every waiting task is the operator's", () => {

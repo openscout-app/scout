@@ -138,7 +138,7 @@ function draw(): string {
 function openAction() {
   const url = card.page(openPath());
   const label = kind === "inbox" ? "Open inbox" : kind === "feed" ? "Open activity" : "Open conversation";
-  return card.linkable(url) ? { id: "open", label, primary: true, run: () => card.open(url) } : null;
+  return card.linkable(url) ? { id: "open", label, run: () => card.open(url) } : null;
 }
 
 card.start({ result: hydrate });

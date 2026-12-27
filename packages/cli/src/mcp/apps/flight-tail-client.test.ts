@@ -142,6 +142,43 @@ test("a failed refresh keeps the rows, and a runtime that is down says how to st
   expect(await card.result({ isError: true, content: [{ type: "text", text: "ECONNREFUSED" }], _meta: { "openscout/runtime": "unavailable" } })).toContain("Scout isn't running");
 });
 
+test("hydrates flightless FYI card rows from _meta and folds superseded FYI cards", async () => {
+  const noteRow: LedgerRow = {
+    key: "note:m-1",
+    flightId: null,
+    kind: "note",
+    title: "UI Layout Review",
+    name: null,
+    project: "workspace",
+    harness: "antigravity",
+    host: null,
+    mark: "done",
+    status: "FYI · Main is green.",
+    lead: null,
+    onYou: false,
+    since: 100,
+    canCancel: false,
+    wait: null,
+    said: "FYI: Main is green.",
+    parts: [],
+    questions: [],
+    latest: [],
+    workUrl: null,
+    followUrl: "http://127.0.0.1:1/sessions/55d6a8",
+  };
+  const card = await workCard([withSummary([noteRow], 0, "1 note sent"), folded]);
+  const html = await card.result({
+    structuredContent: { ok: true, state: "queued", ids: { messageId: "m-1", targetAgentId: "flat-antigravity-55d6a8a8" } },
+    _meta: { "openscout/card-at": 100, "openscout/web": "http://127.0.0.1:1", "openscout/card-row": noteRow },
+  });
+  expect(card.calls[0].arguments).toEqual({ flightId: "note:m-1", card: { at: 100 } });
+  expect(html).toContain("UI Layout Review");
+  expect(html).toContain("FYI · Main is green.");
+  expect(await card.click("row:note:m-1")).toContain("Open session");
+  await card.settle(170);
+  expect(card.heights.at(-1)).toBe(0);
+});
+
 /* ── plans ── */
 
 const words = (html: string) => html.replace(/<svg[\s\S]*?<\/svg>|<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
