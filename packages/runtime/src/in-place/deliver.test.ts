@@ -893,6 +893,7 @@ describe("Phase 1: Codex managed daemon and mid-turn desktop steering", () => {
   describe("Codex desktop app", () => {
     const OTHER = "01999999-0000-7000-8000-000000000002";
     const METHODS = "ping,composer.inspect,composer.focus,composer.submit";
+    const V2 = "ping,composer.inspect,composer.send,composer.interrupt";
 
     /** The app as Scout meets it: one thread showing, a draft per thread, and a prompt link that replaces a draft. */
     async function codexApp(setup: {
@@ -900,17 +901,22 @@ describe("Phase 1: Codex managed daemon and mid-turn desktop steering", () => {
       inspect?: Record<string, string>; refuseInspect?: string; followsLinks?: boolean;
       config?: { followUpQueueMode?: "steer" | "queue"; composerEnterBehavior?: "enter" | "cmdAlways" | "cmdIfMultiline" };
       onDraft?: () => void;
+      skipRecord?: boolean;
+      refuseSend?: boolean;
     } = {}) {
       const folder = await mkdtemp(join(tmpdir(), "codex-app-"));
       const transcript = join(folder, "rollout.jsonl");
       await writeFile(transcript, "");
       const app = {
+        sendParams: undefined as Record<string, string> | undefined,
         showing: setup.showing ?? OTHER, drafts: { ...setup.drafts } as Record<string, string>,
         activity: setup.activity ?? "busy", sent: [] as Array<{ thread: string; text: string }>, calls: [] as string[],
       };
       const follow = (id: string) => { if (setup.followsLinks !== false) app.showing = id; };
       const deps = noHosts({
         codexAppSettleMs: 0,
+        codexConfirmMs: 0,
+        codexThreadTitle: () => "Target",
         codexAppState: newCodexAppState(),
         codexHeldByApp: async () => true,
         codexActivity: async () => app.activity,
@@ -925,6 +931,14 @@ describe("Phase 1: Codex managed daemon and mid-turn desktop steering", () => {
           if (method === "composer.inspect") return setup.refuseInspect
             ? { ok: false, error: setup.refuseInspect }
             : { ok: true, result: { empty: String(!text), draftLength: String(text.length), composerCount: "1", modalBlocked: "false", windowCount: "1", ...setup.inspect } };
+          if (method === "composer.send") {
+            app.sendParams = params;
+            if (setup.refuseSend) return { ok: false, error: "Window changed", result: { code: "wrong_window", nothingSent: "true" } };
+            const message = params?.text ?? "";
+            app.sent.push({ thread: app.showing, text: message });
+            if (!setup.skipRecord) await recorded(message);
+            return { ok: true, result: { submitMethod: "button", mode: params?.mode ?? "" } };
+          }
           if (text !== params?.text) return { ok: false, error: "The composer changed or lost focus; nothing was submitted." };
           if (method === "composer.focus") return { ok: true, result: { pid: "77" } };
           if (method !== "composer.submit") throw new Error(`unexpected ${method}`);
@@ -938,6 +952,57 @@ describe("Phase 1: Codex managed daemon and mid-turn desktop steering", () => {
       const send = (mode: "steer" | "submit" = "steer", body = "steer now", sessionId = SESSION) => deliverInPlace({ sessionId, harness: "codex", body, mode }, deps);
       return { app, deps, send, recorded, [Symbol.asyncDispose]: () => rm(folder, { recursive: true, force: true }) };
     }
+
+    test.each([
+      ["submit", "idle", "cmdAlways", V2],
+      ["steer", "busy", "cmdIfMultiline", METHODS + ",composer.send,composer.interrupt"],
+    ] as const)("%s uses guarded send with the host's %s activity", async (mode, activity, composerEnterBehavior, methods) => {
+      const body = "first\nsecond";
+      await using codex = await codexApp({ activity, methods, config: { composerEnterBehavior } });
+      expect(await codex.send(mode, body)).toMatchObject({ ok: true, via: "scout-computer" });
+      expect(codex.app.calls).toEqual(["ping", "composer.inspect", "open", "composer.inspect", "composer.send"]);
+      expect(codex.app.sendParams).toEqual({
+        bundleId: "com.openai.codex", text: body, mode, allowBusy: String(mode === "steer"),
+        enterBehavior: composerEnterBehavior, expectedThreadTitle: "Target",
+      });
+      expect(codex.app.sent).toEqual([{ thread: SESSION, text: body }]);
+    });
+
+    test("a send acknowledgement and an older matching transcript entry are not proof", async () => {
+      await using codex = await codexApp({ methods: V2, skipRecord: true });
+      await codex.recorded("steer now");
+      const result = await codex.send();
+      expect(result).toMatchObject({ ok: false, detail: expect.stringContaining("not recorded") });
+      expect(result).not.toHaveProperty("nothingSent");
+      expect(codex.app.sent).toHaveLength(1);
+    });
+
+    test.each([
+      ["draft", { drafts: { [SESSION]: "human draft" } }, "busy"],
+      ["modal", { inspect: { modalBlocked: "true" } }, "session_blocked"],
+      ["wrong window", { inspect: { activeWindowTitle: "Other" } }, "in_place_failed"],
+      ["queued follow-ups", { config: { followUpQueueMode: "queue" } }, "in_place_failed"],
+    ] as const)("%s blocks guarded send without touching the composer", async (_, setup, code) => {
+      await using codex = await codexApp({ ...setup, methods: V2 });
+      const drafts = { ...codex.app.drafts };
+      expect(await codex.send()).toMatchObject({ ok: false, code, nothingSent: true });
+      expect(codex.app.drafts).toEqual(drafts);
+      expect(codex.app.calls).not.toContain("draft");
+      expect(codex.app.calls).not.toContain("composer.send");
+    });
+
+    test.each([METHODS, "ping,composer.focus,composer.submit"])("legacy %s refuses multiline Cmd+Return before opening", async methods => {
+      await using codex = await codexApp({ methods, activity: "idle", config: { composerEnterBehavior: "cmdIfMultiline" } });
+      expect(await codex.send("submit", "first\nsecond")).toMatchObject({ ok: false, nothingSent: true, detail: expect.stringContaining("Cmd+Return") });
+      expect(codex.app.calls).toEqual(["ping"]);
+    });
+
+    test("a last-moment send refusal never falls back to a prompt link", async () => {
+      await using codex = await codexApp({ methods: METHODS + ",composer.send", refuseSend: true });
+      expect(await codex.send()).toMatchObject({ ok: false, nothingSent: true, detail: expect.stringContaining("wrong_window") });
+      expect(codex.app.calls.at(-1)).toBe("composer.send");
+      expect(codex.app.sent).toEqual([]);
+    });
 
     test.each([["steer", "busy"], ["submit", "idle"]] as const)("%s reaches the exact thread while another one is showing", async (mode, activity) => {
       await using codex = await codexApp({ activity });

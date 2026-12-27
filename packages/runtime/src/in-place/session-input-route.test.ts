@@ -130,6 +130,7 @@ test("a plain terminal tab is not a live host when Scout Computer can't type int
 
 test.each([
   [true, true, "scout-computer", "observed", ["draft"]],
+  [true, "send", "scout-computer", "observed", ["draft"]],
   [true, false, "codex-app", "observed", ["draft"]],
   [false, true, "scout-computer", "inferred", ["resume"]],
 ] as const)("desktop routing only pings the Scout Computer agent (held: %s, can submit: %s)", async (held, reachable, via, provenance, alternatives) => {
@@ -140,7 +141,7 @@ test.each([
       findCodexTranscript: async () => "/tmp/rollout.jsonl",
       computerAgentCall: async method => {
         calls.push(method);
-        return { ok: true, result: { methods: reachable ? "ping,composer.focus,composer.submit" : "ping,status" } };
+        return { ok: true, result: { methods: reachable === "send" ? "ping,composer.inspect,composer.send,composer.interrupt" : reachable ? "ping,composer.focus,composer.submit" : "ping,status" } };
       },
     }),
     draftCodexApp: async () => { calls.push("open"); },
@@ -148,7 +149,7 @@ test.each([
   };
   const route = await inspectSessionInputRoute(codex, options);
   expect(route).toMatchObject({ kind: "gui_app", via, provenance, activity: "idle", alternatives,
-    canSteerWhileBusy: false, canQueue: false });
+    canSteerWhileBusy: reachable === "send", canQueue: false });
   expect(calls).toEqual(["ping"]);
 });
 

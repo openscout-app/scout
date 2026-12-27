@@ -13,7 +13,16 @@ export const CODEX_APP_BUNDLE_ID = "com.openai.codex";
 export const COMPOSER_METHODS = ["composer.focus", "composer.submit"] as const;
 /** What a thread-bound Codex delivery needs: read the composer, then submit exact text. */
 export const COMPOSER_BOUND_METHODS = ["composer.inspect", ...COMPOSER_METHODS] as const;
-export const COMPOSER_V2_METHODS = ["composer.inspect", "composer.send", "composer.interrupt"] as const;
+const SEND_METHODS = ["composer.inspect", "composer.send"] as const;
+export const COMPOSER_V2_METHODS = [...SEND_METHODS, "composer.interrupt"] as const;
+
+/** Interrupt is independent of sending. Never downgrade a partial send implementation to a prompt link. */
+export function codexComposerStrategy(methods: ReadonlySet<string> | null) {
+  if (!methods) return null;
+  if (methods.has("composer.send")) return SEND_METHODS.every(m => methods.has(m)) ? "send" : null;
+  if (COMPOSER_BOUND_METHODS.every(m => methods.has(m))) return "bound";
+  return COMPOSER_METHODS.every(m => methods.has(m)) ? "legacy" : null;
+}
 export const TERMINAL_METHODS = ["terminal.typeText"] as const;
 
 export interface CodexDesktopConfig {
@@ -167,6 +176,47 @@ export async function inspectComputerAgentComposer(
     ...(result.activeWindowTitle ? { activeWindowTitle: result.activeWindowTitle } : {}),
     ...(result.pid ? { pid: result.pid } : {}),
   };
+}
+
+export async function sendComputerAgentComposer(
+  params: {
+    bundleId: string;
+    text: string;
+    steer: boolean;
+    enterBehavior: CodexDesktopConfig["composerEnterBehavior"];
+    expectedThreadTitle?: string;
+  },
+  call?: ComputerAgentCall,
+): Promise<
+  | { ok: true; submitMethod?: string; mode: string }
+  | { ok: false; code: string; detail: string; nothingSent: boolean }
+> {
+  const mode = params.steer ? "steer" : "submit";
+  let invoked = false;
+  try {
+    const reply = await withLeasedComposerCall({
+      bundleId: params.bundleId, tiers: "read,act", task: `Send in ${params.bundleId}`, call,
+    }, (invoke) => {
+      invoked = true;
+      return invoke("composer.send", {
+        bundleId: params.bundleId, text: params.text, allowBusy: String(params.steer),
+        mode, enterBehavior: params.enterBehavior,
+        ...(params.expectedThreadTitle ? { expectedThreadTitle: params.expectedThreadTitle } : {}),
+      }, { timeoutMs: 15_000 });
+    });
+    const result = reply.result;
+    if (!reply.ok || result?.nothingSent === "true") {
+      return {
+        ok: false, code: result?.code ?? "composer_send_failed",
+        detail: result?.detail ?? reply.error ?? "Scout Computer did not confirm submission.",
+        nothingSent: result?.nothingSent === "true",
+      };
+    }
+    return { ok: true, submitMethod: result?.submitMethod, mode: result?.mode ?? mode };
+  } catch (error) {
+    // Consent failure is definitive; a lost socket after dispatch is not.
+    return { ok: false, code: "composer_send_failed", detail: error instanceof Error ? error.message : String(error), nothingSent: !invoked };
+  }
 }
 
 export async function interruptComputerAgentComposer(

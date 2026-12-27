@@ -10,8 +10,8 @@ import { findClaudeBackground } from "./claude-attach.js";
 import { resolveSessionDeliveryLadder } from "./ladder.js";
 import {
   CODEX_APP_BUNDLE_ID,
-  COMPOSER_BOUND_METHODS,
-  COMPOSER_METHODS,
+  codexComposerStrategy,
+  sendComputerAgentComposer,
   TERMINAL_METHODS,
   computerAgentCan,
   computerAgentMethods,
@@ -21,6 +21,7 @@ import {
   typeIntoTtyWithComputerAgent,
   type CodexDesktopConfig,
 } from "./computer-agent-composer.js";
+import { codexThreadTitle } from "../tail/codex-source.js";
 import { waitForBlindUserMessage } from "./session-input-port.js";
 import { CLAUDE_APP_LOCATION, ClaudeDesktopDeliveryError, claudeDesktopRouteAvailable, claudeDesktopSessionId, deliverToClaudeDesktop, type ClaudeDesktopDeps } from "./claude-desktop.js";
 import { callComputerAgent, type ComputerAgentCall } from "../computer-use/index.js";
@@ -54,12 +55,8 @@ import { callComputerAgent, type ComputerAgentCall } from "../computer-use/index
 //              job without a channel can lend a temporary terminal to an
 //              exact, idle session (claude-attach.ts).
 // A Codex thread held by the ChatGPT app's Codex (its app-server is stdio-only,
-// so no process can join it) gets the words through the app's own thread link
-// (`codex://threads/<id>?prompt=`). Scout.app's combined focus + Return has no
-// activity guard at the actuator, so that submission path is refused. Instead,
-// the Scout Computer agent focuses the one composer holding the reply, the
-// runtime rechecks activity, and the agent checks the composer again before it
-// presses Return; the thread's transcript confirms it.
+// so no process can join it) uses Scout Computer. Prefer a guarded send after
+// opening the thread by ID. Only older agents need a prompt link and Return.
 //
 // Hosts are exact, so a session normally matches one. The order decides only
 // between two that both hold it — a Herdr pane inside a tmux session.
@@ -105,10 +102,10 @@ export const IN_PLACE_HOSTS: readonly InPlaceHost[] = ["herdr", "orca", "rex", "
 
 export type InPlaceDelivery =
   | { ok: true; via: InPlaceVia; location: string; delivered?: "draft"; recordedAfter?: number }
-  | { ok: false; code: "busy" | "activity_unknown"; via: InPlaceVia; location: string; detail: string }
+  | { ok: false; code: "busy" | "activity_unknown"; via: InPlaceVia; location: string; detail: string; nothingSent?: true }
   | { ok: false; code: "draft_unsupported"; detail: string }
   /** The session is live but can't take words right now (e.g. a permission prompt is up). */
-  | { ok: false; code: "session_blocked"; via: InPlaceVia; location: string }
+  | { ok: false; code: "session_blocked"; via: InPlaceVia; location: string; nothingSent?: true }
   /**
    * The session is live in a place Scout found but couldn't type into.
    * `nothingSent` is set only when Scout refused before touching the place;
@@ -175,10 +172,12 @@ export type DeliverInPlaceDeps = {
   draftCodexApp?: (sessionId: string, body: string) => Promise<void>;
   /** Brings the exact thread to the front without touching its composer. */
   openCodexThread?: (sessionId: string) => Promise<void>;
+  codexThreadTitle?: (sessionId: string) => string | undefined;
   /** The operator's Codex app composer settings. */
   codexDesktopConfig?: () => Promise<CodexDesktopConfig>;
   /** How long the Codex app gets to follow a thread link; tests shorten it. */
   codexAppSettleMs?: number;
+  codexConfirmMs?: number;
   /** What Scout knows about the one Codex app window; defaults to this process's. */
   codexAppState?: CodexAppState;
   findCodexTranscript?: (sessionId: string) => Promise<string | null>;
@@ -934,12 +933,25 @@ export async function deliverInPlace(
     if (!isSteer && activity !== "idle") {
       return { ok: false, code: "busy", via, location, detail: "Nothing submitted. Open the thread to reply manually, or queue with ask." };
     }
-    const agentMethods = await computerAgentMethods(deps.computerAgentCall);
-    const hasComposerBound = agentMethods !== null && COMPOSER_BOUND_METHODS.every((m) => agentMethods.has(m));
-    const hasComposerLegacy = agentMethods !== null && COMPOSER_METHODS.every((m) => agentMethods.has(m));
+    const strategy = codexComposerStrategy(await computerAgentMethods(deps.computerAgentCall));
     if (isSteer && activity !== "busy") return { ok: false, code: "in_place_failed", via, location, nothingSent: true, reason: "no_active_turn", detail: "The Codex thread has no active turn to steer. Nothing was sent." };
-    if (hasComposerBound && !deps.typeIntoCodexApp) {
-      return deliverToCodexApp({ sessionId, body, steer: isSteer, opening: !held }, { via, location }, deps, before);
+    const config = await (deps.codexDesktopConfig ?? readCodexDesktopConfig)();
+    const enterBehavior = config.composerEnterBehavior;
+    const needsCommand = enterBehavior === "cmdAlways" || (enterBehavior === "cmdIfMultiline" && body.includes("\n"));
+    if (strategy && strategy !== "send" && needsCommand) {
+      return {
+        ok: false, code: "in_place_failed", via, location, nothingSent: true,
+        detail: "The Codex app is set to send with Cmd+Return, which this build cannot press. Update Scout Computer or send manually. Nothing was sent.",
+      };
+    }
+    if (strategy === "send" || (strategy === "bound" && !deps.typeIntoCodexApp)) {
+      if (isSteer && config.followUpQueueMode === "queue") {
+        return {
+          ok: false, code: "in_place_failed", via, location, nothingSent: true,
+          detail: "The Codex app is set to queue follow-ups, so this would wait for the turn to end. Nothing was sent. Queue it with ask, or set follow-ups to steer in Codex settings.",
+        };
+      }
+      return deliverToCodexApp({ sessionId, body, strategy, enterBehavior, steer: isSteer, opening: !held }, { via, location }, deps, before);
     }
     if (isSteer) {
       if (deps.typeIntoCodexApp) {
@@ -951,10 +963,10 @@ export async function deliverInPlace(
         via,
         location,
         nothingSent: true,
-        detail: "Mid-turn Codex desktop steering requires a Scout Computer with composer.inspect, composer.focus and composer.submit. Nothing was sent.",
+        detail: "Mid-turn Codex desktop steering requires a Scout Computer with guarded composer support. Update Scout Computer. Nothing was sent.",
       };
     }
-    if (hasComposerLegacy) return typeAt({ via, location }, before, () =>
+    if (strategy) return typeAt({ via, location }, before, () =>
       (deps.typeIntoCodexApp ?? ((id, words) => typeIntoCodexAppWithComputerAgent(id, words, deps, !held)))(sessionId, body));
     return { ok: false, code: "in_place_failed", via, location, nothingSent: true, detail: "Scout Computer isn't running, or this build can't submit a Codex composer. Nothing opened or submitted. Use draft mode, or send manually." };
   }
@@ -1402,25 +1414,18 @@ export type CodexAppState = {
 export const newCodexAppState = (): CodexAppState => ({ turn: Promise.resolve(), unsent: new Map(), refused: new Map() });
 const sharedCodexAppState = newCodexAppState();
 
-/**
- * Puts `body` into one Codex app thread, mid-turn (`steer`) or between turns.
- *
- * The app shows one thread at a time, and a composer read doesn't say which
- * one, so nothing here types into "the" composer. A thread link with a prompt
- * does reach the exact thread, but it replaces a draft there. So the order is:
- *
- * 1. Read the composer that is showing. Unsent text means someone is typing,
- *    and moving the app to another thread would misdirect their keystrokes.
- * 2. Open the exact thread with no prompt, and read its composer.
- * 3. Only then open the link with the prompt. Focus and Return each require a
- *    composer that holds exactly `body`.
- * 4. The thread's own transcript confirms it.
- *
- * Deliveries take turns: one that moved the app between another's read and its
- * prompt link would make that read about the wrong thread.
- */
+type CodexAppSubmission = {
+  sessionId: string;
+  body: string;
+  steer: boolean;
+  opening: boolean;
+  strategy: "send" | "bound";
+  enterBehavior: CodexDesktopConfig["composerEnterBehavior"];
+};
+
+/** Serialize composer checks, navigation and submission, but not transcript confirmation. */
 async function deliverToCodexApp(
-  input: { sessionId: string; body: string; steer: boolean; opening: boolean },
+  input: CodexAppSubmission,
   place: { via: "scout-computer"; location: string },
   deps: DeliverInPlaceDeps,
   before: BeforeKeystroke | undefined,
@@ -1429,13 +1434,6 @@ async function deliverToCodexApp(
   const state = deps.codexAppState ?? sharedCodexAppState;
   const refuse = (detail: string): InPlaceDelivery => ({ ok: false, code: "in_place_failed", ...place, nothingSent: true, detail });
 
-  const config = await (deps.codexDesktopConfig ?? readCodexDesktopConfig)();
-  if (steer && config.followUpQueueMode === "queue") {
-    return refuse("The Codex app is set to queue follow-ups, so this would wait for the turn to end. Nothing was sent. Queue it with ask, or set follow-ups to steer in Codex settings.");
-  }
-  if (config.composerEnterBehavior === "cmdAlways" || (config.composerEnterBehavior === "cmdIfMultiline" && body.includes("\n"))) {
-    return refuse("The Codex app is set to send with Cmd+Return, which Scout Computer cannot press here. Nothing was sent.");
-  }
   const transcript = await (deps.findCodexTranscript ?? findCodexTranscript)(sessionId).catch(() => null);
   if (!transcript) return refuse("Cannot find the thread's transcript, so a delivery could not be confirmed. Nothing was sent.");
 
@@ -1445,24 +1443,23 @@ async function deliverToCodexApp(
   if (!("offset" in submitted)) return submitted;
 
   if (!await waitForBlindUserMessage({
-    transcriptPath: transcript, afterByteOffset: submitted.offset, expectedBody: body, adapterType: "codex", timeoutMs: TRANSCRIPT_CONFIRM_MS,
+    transcriptPath: transcript, afterByteOffset: submitted.offset, expectedBody: body, adapterType: "codex", timeoutMs: deps.codexConfirmMs ?? TRANSCRIPT_CONFIRM_MS,
   })) return {
     ok: false, code: "in_place_failed", ...place,
-    detail: steer
-      ? "Return was pressed, but the thread has not recorded the message yet. Codex may record a steer only when its current step ends. Check the thread before sending it again."
-      : "Return was pressed, but the thread did not record the message. Check the thread before retrying.",
+    detail: submitted.warning ?? (steer
+      ? "The thread has not recorded the message yet. Codex may record a steer only when its current step ends. Check the thread before sending it again."
+      : "The thread did not record the message. Check the thread before retrying."),
   };
   return { ok: true, ...place };
 }
 
-/** Steps 1 to 3, for the one delivery whose turn it is. Resolves with the transcript offset once Return was pressed. */
 async function submitInCodexApp(
-  input: { sessionId: string; body: string; steer: boolean; opening: boolean; transcript: string },
+  input: CodexAppSubmission & { transcript: string },
   place: { via: "scout-computer"; location: string },
   deps: DeliverInPlaceDeps,
   state: CodexAppState,
   before: BeforeKeystroke | undefined,
-): Promise<InPlaceDelivery | { offset: number }> {
+): Promise<InPlaceDelivery | { offset: number; warning?: string }> {
   const { sessionId, body, steer, opening } = input;
   const refuse = (detail: string): InPlaceDelivery => ({ ok: false, code: "in_place_failed", ...place, nothingSent: true, detail });
   const settle = () => new Promise((resolve) => setTimeout(resolve, deps.codexAppSettleMs ?? CODEX_APP_OPEN_SETTLE_MS));
@@ -1470,17 +1467,20 @@ async function submitInCodexApp(
 
   // Null when the composer is free. Matching text is Scout's own only when it
   // was left in this thread and nowhere else; otherwise it is a person's draft.
-  const occupied = async (): Promise<InPlaceDelivery | null> => {
+  const occupied = async (expectedThreadTitle?: string): Promise<InPlaceDelivery | null> => {
     const seen = await inspectComputerAgentComposer({ bundleId: CODEX_APP_BUNDLE_ID, sessionId }, deps.computerAgentCall);
     if (!seen.ok) return refuse(`Cannot read the Codex composer, so unsent text could be lost. Nothing was sent. ${seen.error ?? ""}`.trim());
-    if (seen.modalBlocked) return { ok: false, code: "session_blocked", ...place };
+    if (seen.modalBlocked) return { ok: false, code: "session_blocked", ...place, nothingSent: true };
     if (seen.windowCount !== 1) return refuse(`${seen.windowCount ? "Multiple Codex windows are open" : "No Codex window is showing"} (ambiguous_window). Nothing was sent.`);
     if (!seen.composerCount) return refuse("No Codex composer is showing (composer_not_found). Nothing was sent.");
+    if (expectedThreadTitle && seen.activeWindowTitle && !seen.activeWindowTitle.includes(expectedThreadTitle)) {
+      return refuse("The active Codex window does not match the target thread (wrong_window). Nothing was sent.");
+    }
     if (seen.empty) return null;
     const left = state.unsent.get(sessionId);
-    const ours = left && [...state.unsent.values()].filter((other) => other.body === left.body).length === 1
+    const ours = input.strategy === "bound" && left && [...state.unsent.values()].filter((other) => other.body === left.body).length === 1
       && (await (deps.computerAgentCall ?? callComputerAgent)("composer.focus", { bundleId: CODEX_APP_BUNDLE_ID, text: left.body }, { timeoutMs: 15_000 }).catch(() => null))?.ok;
-    return ours ? null : { ok: false, code: "busy", ...place, detail: "The Codex composer holds unsent text (user_draft_present). Nothing was sent." };
+    return ours ? null : { ok: false, code: "busy", ...place, nothingSent: true, detail: "The Codex composer holds unsent text (user_draft_present). Nothing was sent." };
   };
   // Null while this thread is still the app's and in the state asked for.
   const moved = async (): Promise<InPlaceDelivery | null> => {
@@ -1510,8 +1510,8 @@ async function submitInCodexApp(
   state.refused.delete(sessionId);
 
   let offset: number;
+  let expectedThreadTitle: string | undefined;
   try {
-    offset = (await stat(input.transcript)).size;
     if (opening) {
       if ((await (deps.codexThreadPids ?? codexThreadHolderPids)(sessionId)).length > 0) return refuse("The thread acquired another writer. Nothing was opened.");
     } else {
@@ -1522,18 +1522,32 @@ async function submitInCodexApp(
     const deadline = Date.now() + CODEX_APP_OPEN_TIMEOUT_MS;
     await settle();
     while (opening && Date.now() < deadline && !await heldByApp()) await new Promise((resolve) => setTimeout(resolve, 250));
-    const refusal = await occupied();
+    if (input.strategy === "send") {
+      expectedThreadTitle = deps.codexThreadTitle ? deps.codexThreadTitle(sessionId) : codexThreadTitle(codexHome(), sessionId);
+    }
+    const refusal = await occupied(expectedThreadTitle);
     if (refusal) {
       const until = Date.now() + CODEX_APP_REOPEN_COOLDOWN_MS;
       const wait = `Scout will not open this thread again before ${new Date(until).toLocaleTimeString()}.`;
       state.refused.set(sessionId, { until, refusal: "detail" in refusal ? { ...refusal, detail: `${refusal.detail} ${wait}` } : refusal });
       return refusal;
     }
+    offset = (await stat(input.transcript)).size;
     const changed = await moved();
     if (changed) return changed;
     await before?.(place);
   } catch (error) {
     return refuse(errorText(error));
+  }
+
+  if (input.strategy === "send") {
+    const sent = await sendComputerAgentComposer({
+      bundleId: CODEX_APP_BUNDLE_ID, text: body, steer, enterBehavior: input.enterBehavior, expectedThreadTitle,
+    }, deps.computerAgentCall);
+    if (sent.ok) return { offset };
+    if (sent.nothingSent) return refuse(`${sent.code}: ${sent.detail}`);
+    // A lost response may hide a successful send. Never fall back or retry it.
+    return { offset, warning: `${sent.detail} Check the thread before retrying.` };
   }
 
   let stopped: InPlaceDelivery | null = null;
