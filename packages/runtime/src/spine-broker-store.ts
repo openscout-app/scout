@@ -1,3 +1,4 @@
+import { setTimeout as pause } from "node:timers/promises";
 import { registryCountsSql, retiredActorPage, type RegistryCounts } from "./spine/schema.js";
 import { pinRegistry } from "./broker-cold-registry.js";
 import { ColdRegistry, matchingConversations, conversationDirectory } from "./registry.js";
@@ -1398,6 +1399,15 @@ export class SpineBrokerStore {
       : 100;
     const items: ActivityItem[] = [];
 
+    // These streams are independent reads. Do not hold the broker's HTTP loop
+    // through every cold conversation, flight and invocation page in one turn.
+    // Yield only between completed transactions, never with a cursor open.
+    let lastTurn = performance.now();
+    const yieldTurn = async () => {
+      await pause(1);
+      lastTurn = performance.now();
+    };
+
     // Messages (always indexed: by conversationId, by actorId, or across the most recent conversations)
     const msgRows: SpineRecordObject[] = [];
     if (options.conversationId || options.actorId || options.agentId) {
@@ -1412,6 +1422,7 @@ export class SpineBrokerStore {
       for (const conv of recentConvs) {
         const convId = typeof conv.id === "string" ? conv.id : "";
         if (!convId) continue;
+        if (performance.now() - lastTurn >= 8) await yieldTurn();
         msgRows.push(...this.collectionPages("message", { conversationId: convId }, perConvLimit));
       }
     }
@@ -1434,6 +1445,7 @@ export class SpineBrokerStore {
     }
 
     // Flights
+    await yieldTurn();
     const flightFilter: Record<string, unknown> = {};
     if (options.agentId) flightFilter.targetActorId = options.agentId;
     for (const row of this.collectionPages("flight", flightFilter, limit)) {
@@ -1463,6 +1475,7 @@ export class SpineBrokerStore {
     }
 
     // Invocations
+    await yieldTurn();
     const invFilter: Record<string, unknown> = {};
     if (options.conversationId) invFilter.conversationId = options.conversationId;
     else if (options.agentId) invFilter.targetActorId = options.agentId;

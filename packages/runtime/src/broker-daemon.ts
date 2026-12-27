@@ -5767,7 +5767,10 @@ const brokerService = createBrokerCoreService({
 const brokerRepoTailService = new BrokerRepoTailService({
   readBrokerSnapshot: async () => runtime.peek(),
   getRepoWatchSnapshot,
-  repoWatchHintsFromBrokerSnapshot,
+  repoWatchHintsFromBrokerSnapshot: ({ agents, endpoints }) => repoWatchHintsFromBrokerSnapshot({
+    agents: agentDirectory(agents),
+    endpoints: endpointDirectory(endpoints),
+  }),
   repoWatchHintsFromTailDiscovery,
   getTailDiscovery,
   readRecentLiveEvents,

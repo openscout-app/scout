@@ -448,6 +448,7 @@ function agentIndex(agent: RuntimeAgentDefinition) {
       staleLocalRegistration: m?.staleLocalRegistration === true, retiredFromFleet: m?.retiredFromFleet === true,
       managedByScout: m?.managedByScout === true,
       definitionId: scalar(m?.definitionId), projectRoot: scalar(m?.projectRoot),
+      cwd: scalar(m?.cwd), workspaceRoot: scalar(m?.workspaceRoot),
       handle: scalar(m?.handle), selector: scalar(m?.selector), defaultSelector: scalar(m?.defaultSelector),
       source: scalar(m?.source), externalSource: scalar(m?.externalSource), model: scalar(m?.model),
       cardLifecycle: lifecycle ? { kind: scalar(lifecycle.kind) } : undefined,
@@ -462,6 +463,7 @@ function routingIndex(e: AgentEndpoint) {
   return { id, state, agentId, nodeId, sessionId, transport, harness, cwd: e.cwd, projectRoot: e.projectRoot,
     metadata: {
       ...activityIndex(e.metadata, ENDPOINT_ACTIVITY_KEYS),
+      projectRoot: scalar(e.metadata?.projectRoot),
       model: scalar(e.metadata?.model), managedByScout: e.metadata?.managedByScout === true,
       ownerId: scalar(e.metadata?.ownerId), source: scalar(e.metadata?.source),
       tmuxSession: scalar(e.metadata?.tmuxSession),
