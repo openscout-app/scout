@@ -1462,3 +1462,86 @@ export async function waitForManagedAgentsTurn(
     });
   }
 }
+
+export type AttachManagedAgentsSessionResult =
+  | {
+      ok: true;
+      sessionId: string;
+      sessionRef: string;
+      status: string;
+      appended: number;
+      origin: "scout" | "external";
+      alreadyAttached: boolean;
+    }
+  | {
+      ok: false;
+      code: string;
+      error: string;
+      httpStatus: number;
+    };
+
+const MANAGED_AGENTS_ATTACH_ID_PATTERN = /^sesn_[A-Za-z0-9_-]{8,120}$/u;
+
+export function normalizeManagedAgentsRefInput(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed || /\s/u.test(trimmed)) return null;
+  const candidate = trimmed
+    .replace(/^session:managed-agents:/iu, "")
+    .replace(/^managed-agents:/iu, "")
+    .trim();
+  if (!MANAGED_AGENTS_ATTACH_ID_PATTERN.test(candidate)) return null;
+  return isValidManagedAgentsSessionId(candidate) ? candidate : null;
+}
+
+/**
+ * Attach an Anthropic Claude Managed Agents session ID (`sesn_...`) on demand
+ * by immediately pulling its live metadata and event stream into the local Hub mirror.
+ */
+export async function attachManagedAgentsSession(
+  rawRef: string,
+  options: ManagedAgentsActuatorOptions = {},
+): Promise<AttachManagedAgentsSessionResult> {
+  const cleanId = normalizeManagedAgentsRefInput(rawRef);
+  if (!cleanId) {
+    return {
+      ok: false,
+      code: "invalid_session",
+      error: "Enter a valid Claude Managed Agents session ID (sesn_...).",
+      httpStatus: 400,
+    };
+  }
+  const existing = findManagedAgentsMirrorFiles(cleanId, options.mirrorRoot);
+  const refreshed = await refreshManagedAgentsSession(cleanId, options);
+  if (!refreshed.ok) {
+    if (existing) {
+      const meta = readManagedAgentsSessionMeta(existing.metaPath);
+      return {
+        ok: true,
+        sessionId: cleanId,
+        sessionRef: `session:managed-agents:${cleanId}`,
+        status: meta?.status || "unknown",
+        appended: 0,
+        origin: meta?.origin === "scout" ? "scout" : "external",
+        alreadyAttached: true,
+      };
+    }
+    const errText = refreshed.error ?? "Could not fetch Claude Managed Agents session.";
+    const httpStatus = /\b404\b|not found/iu.test(errText)
+      ? 404
+      : /\b(401|403)\b|unauthorized|forbidden/iu.test(errText)
+        ? 401
+        : 502;
+    return { ok: false, code: "attach_failed", error: errText, httpStatus };
+  }
+  const mirror = findManagedAgentsMirrorFiles(cleanId, options.mirrorRoot);
+  const meta = mirror ? readManagedAgentsSessionMeta(mirror.metaPath) : null;
+  return {
+    ok: true,
+    sessionId: cleanId,
+    sessionRef: `session:managed-agents:${cleanId}`,
+    status: refreshed.status || meta?.status || "idle",
+    appended: refreshed.appended,
+    origin: meta?.origin === "scout" ? "scout" : "external",
+    alreadyAttached: Boolean(existing),
+  };
+}

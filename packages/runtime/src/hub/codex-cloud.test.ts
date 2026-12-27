@@ -5,6 +5,7 @@ import { join } from "node:path";
 
 import { CodexCloudSource } from "../tail/codex-cloud-source.js";
 import {
+  attachCodexCloudSession,
   checkCodexCloudAuth,
   CodexCloudPuller,
   findCodexCloudMirrorFiles,
@@ -376,5 +377,103 @@ describe("Codex Cloud connector", () => {
     });
     expect(recovered).toMatchObject({ ok: true, taskId: "thread_cloud_4", reply: "STARTED-4" });
     expect(launchInvocations).toBe(4);
+  });
+
+  test("returnOnThreadStarted resolves immediately on thread.started and mirrors Turn 1 completion without duplicating prompt", async () => {
+    const root = makeTempDir("codex-cloud-stream-");
+    const home = join(root, "home-stream");
+    const mirrorRoot = join(root, "mirror-stream");
+    let finishTurn!: () => void;
+    const turnGate = new Promise<void>((resolve) => { finishTurn = resolve; });
+
+    const execCommand: CodexCloudExecFn = async (_bin, args, opts) => {
+      if (args[0] === "--version") return { stdout: "codex-cli 0.180.0\n", stderr: "", exitCode: 0 };
+      const startedLine = JSON.stringify({ type: "thread.started", thread_id: "7c4094b7-6cd9-83e9-89ab-c57191a880f4" });
+      opts?.onStdoutLine?.(startedLine);
+      await turnGate;
+      return {
+        stdout: [
+          startedLine,
+          JSON.stringify({ type: "item.completed", item: { id: "item_1", type: "agent_message", text: "STREAMED-REPLY-OK" } }),
+          JSON.stringify({ type: "turn.completed" }),
+        ].join("\n") + "\n",
+        stderr: "",
+        exitCode: 0,
+      };
+    };
+
+    const created = await startCodexCloudTask({
+      prompt: "Run fast redirect test",
+      model: "gpt-5.3-codex",
+      home,
+      mirrorRoot,
+      execCommand,
+      returnOnThreadStarted: true,
+    });
+    expect(created.ok).toBe(true);
+    if (!created.ok) return;
+    expect(created.taskId).toBe("7c4094b7-6cd9-83e9-89ab-c57191a880f4");
+
+    const mirrorEarly = findCodexCloudMirrorFiles(created.taskId, { mirrorRoot });
+    expect(mirrorEarly).not.toBeNull();
+    const metaEarly = readCodexCloudSessionMeta(mirrorEarly!.metaPath);
+    expect(metaEarly?.status).toBe("running");
+    expect(metaEarly?.origin).toBe("scout");
+    expect(metaEarly?.model).toBe("gpt-5.3-codex");
+
+    finishTurn();
+    await new Promise((resolve) => setTimeout(resolve, 25));
+
+    const metaFinal = readCodexCloudSessionMeta(mirrorEarly!.metaPath);
+    expect(metaFinal?.status).toBe("idle");
+    expect(metaFinal?.summary).toBe("STREAMED-REPLY-OK");
+    const lines = readFileSync(mirrorEarly!.eventsPath, "utf8").trim().split("\n").map((line) => JSON.parse(line) as { type?: string });
+    expect(lines.filter((line) => line.type === "user.message")).toHaveLength(1);
+    expect(lines.some((line) => line.type === "item.completed")).toBe(true);
+  });
+
+  test("attachCodexCloudSession mirrors external UUID/URL as external and preserves scout origin if already mirrored", async () => {
+    const root = makeTempDir("codex-cloud-attach-");
+    const home = join(root, "home-attach");
+    const mirrorRoot = join(root, "mirror-attach");
+
+    const attached = attachCodexCloudSession("https://chatgpt.com/codex/tasks/8d5105c8-7de0-83e9-89ab-c57191a880a5", {
+      home,
+      mirrorRoot,
+    });
+    expect(attached.ok).toBe(true);
+    if (attached.ok) {
+      expect(attached.sessionId).toBe("8d5105c8-7de0-83e9-89ab-c57191a880a5");
+      expect(attached.sessionRef).toBe("session:codex-cloud:8d5105c8-7de0-83e9-89ab-c57191a880a5");
+      expect(attached.origin).toBe("external");
+      expect(attached.alreadyAttached).toBe(false);
+    }
+    const mirror = findCodexCloudMirrorFiles("8d5105c8-7de0-83e9-89ab-c57191a880a5", { mirrorRoot });
+    expect(mirror).not.toBeNull();
+    expect(readCodexCloudSessionMeta(mirror!.metaPath)?.origin).toBe("external");
+
+    const repeat = attachCodexCloudSession("session:codex-cloud:8d5105c8-7de0-83e9-89ab-c57191a880a5", {
+      home,
+      mirrorRoot,
+    });
+    expect(repeat.ok).toBe(true);
+    if (repeat.ok) expect(repeat.alreadyAttached).toBe(true);
+
+    const invalid = attachCodexCloudSession("not a valid id!!", { home, mirrorRoot });
+    expect(invalid.ok).toBe(false);
+
+    for (const bad of ["hello", "sesn_123", "session:managed-agents:sesn_bad", "session:claude:abc"]) {
+      const rejected = attachCodexCloudSession(bad, { home, mirrorRoot });
+      expect(rejected.ok).toBe(false);
+      if (!rejected.ok) expect(rejected.httpStatus).toBe(400);
+    }
+
+    const badLabel = attachCodexCloudSession("9e6216d9-8ef1-83e9-89ab-c57191a880b6", {
+      home,
+      mirrorRoot,
+      label: "../escape",
+    });
+    expect(badLabel.ok).toBe(false);
+    expect(findCodexCloudMirrorFiles("9e6216d9-8ef1-83e9-89ab-c57191a880b6", { mirrorRoot })).toBeNull();
   });
 });
