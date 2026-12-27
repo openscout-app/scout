@@ -114,6 +114,26 @@ describe("Spine changes in wire form", () => {
     expect(second.lastSeq).toBe(2);
   });
 
+  test("byte-capped lists stop reading rows at the first overflow plus one lookahead", () => {
+    const { kernel, dbPath, commit } = setup();
+    for (let i = 0; i < 40; i++) commit("node.put", node("n" + i, "x".repeat(1024)));
+    const db = new Database(dbPath, { readonly: true });
+    cleanups.unshift(() => db.close());
+    const reader = new SpineReaderPool({ dbPath: ":memory:", blobs: kernel.blobs, sharedMemoryDb: db as never });
+    // Two head rows, one result, one rejected row, and the terminal-row lookahead.
+    const first = assertAction(db, () => reader.list("node", {}, { limit: 500, maxBytes: 2000 }),
+      { statements: 5, rows: 5, bytes: 6000 }, ["unbounded"]);
+    expect(first.items).toHaveLength(1);
+    expect(first.hasMore).toBe(true);
+    expect(first.nextCursor).toBeTruthy();
+    expect(() => reader.list("node", {}, { maxBytes: 512 })).toThrow("Single record");
+    // Both early exit and exception must release the statement for reuse.
+    const rest = reader.list("node", {}, { before: first.nextCursor, limit: 500 });
+    expect(rest.items).toHaveLength(39);
+    expect(rest.hasMore).toBe(false);
+    expect(rest.nextCursor).toBeNull();
+  });
+
   test("a second subscriber costs a head read, not another join", () => {
     const { kernel, dbPath, commit } = setup();
     commit("conversation.put", { id: "c", kind: "direct", title: "C", visibility: "private", shareMode: "local", authorityNodeId: "local" });
