@@ -6,7 +6,7 @@
  * Discuss takes it to the chat, and Open inbox goes to where Scout records it.
  */
 import type { CallToolResult } from "./host-bridge.ts";
-import { Card, age, empty, esc, header, resultText, runtimeUnavailable, skeleton } from "./card.ts";
+import { Card, age, empty, esc, header, noRuntime, resultText, runtimeUnavailable, skeleton } from "./card.ts";
 
 type Option = { key?: string; label?: string; result?: string };
 type View = {
@@ -64,7 +64,7 @@ function answerText(v: View): string | null {
 
 function draw(): string {
   if (failure) {
-    if (failure.down) return card.noRuntime("Decisions");
+    if (failure.down) return noRuntime(card, "Decisions");
     return header("Decision") + empty("Scout could not read decisions.", failure.text) + card.footer(null, [openInbox()]);
   }
   if (!views) return header("Decision", null, "reading…") + skeleton(2);

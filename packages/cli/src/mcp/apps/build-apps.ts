@@ -32,7 +32,10 @@ async function bundleScript(entry: string): Promise<string> {
     throw new Error(`Failed to bundle ${entry}:\n${messages}`);
   }
   const code = await result.outputs[0].text();
-  return code.replaceAll("</script>", "<\\/script>");
+  // One tab per level instead of two spaces: as readable, and about 5% smaller.
+  return code
+    .replace(/^(?: {2})+/gm, (indent) => "\t".repeat(indent.length / 2))
+    .replaceAll("</script>", "<\\/script>");
 }
 
 /** A card page: the card stylesheet, pruned to what the client uses, and one bundled client. */

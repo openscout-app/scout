@@ -7,7 +7,7 @@
  * `task_claim` and reports the holder and expiry, or the conflict.
  */
 import type { CallToolResult } from "./host-bridge.ts";
-import { Card, ROW_CAP, age, empty, esc, header, more, resultText, rows, runtimeUnavailable, skeleton, type Row, type Tone } from "./card.ts";
+import { Card, ROW_CAP, age, empty, esc, header, noRuntime, more, resultText, rows, runtimeUnavailable, skeleton, type Row, type Tone } from "./card.ts";
 
 type Filter = "ready" | "blocked" | "claimed";
 type BoardCard = {
@@ -104,7 +104,7 @@ async function show(next: Filter): Promise<void> {
 
 function draw(): string {
   if (failure) {
-    if (failure.down) return card.noRuntime("The board");
+    if (failure.down) return noRuntime(card, "The board");
     return header("Board") + empty("Scout could not read the board.", failure.text) + card.footer(null, [openBoard()]);
   }
   if (!snap) return header("Board", null, "reading…") + skeleton(3);

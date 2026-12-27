@@ -128,7 +128,7 @@ export function clock(ms = Date.now()): string {
 }
 
 export function plural(count: number, one: string, many = `${one}s`): string {
-  return `${count} ${count === 1 ? one : many}`;
+  return `${count.toLocaleString()} ${count === 1 ? one : many}`;
 }
 
 /** First text block of a tool result, trimmed and bounded. */
@@ -169,7 +169,7 @@ export function runtimeUnavailable(result: CallToolResult | null | undefined): b
   return (result?._meta as Record<string, unknown> | undefined)?.[RUNTIME_META_KEY] === "unavailable";
 }
 
-const INSTALL_COMMANDS = "bun add -g @openscout/scout && scout setup";
+export const INSTALL_COMMANDS = "bun add -g @openscout/scout && scout setup";
 
 /**
  * One card mounted in `#app`. Pages pass a draw function that returns the
@@ -190,7 +190,7 @@ export class Card {
   onSelect: ((key: string | null) => void) | null = null;
 
   constructor(
-    private readonly name: string,
+    readonly name: string,
     private readonly draw: (card: Card) => string,
   ) {
     this.app = new App({ name: `Scout ${name}`, version: "1.0.0" }, {});
@@ -270,17 +270,6 @@ export class Card {
       ? `<div class="c-link-fallback">Open this link in a browser: <span class="c-sel">${esc(this.linkFallback)}</span></div>`
       : "";
     return `<footer class="c-ft"><span class="c-note">${note ? `<span>${esc(note)}</span>` : ""}${label}</span>${buttons ? `<span class="c-acts">${buttons}</span>` : ""}</footer>${fallback}`;
-  }
-
-  /** The state every card shows when the Scout runtime does not answer. */
-  noRuntime(what: string): string {
-    return header(this.name, "this machine")
-      + `<div class="c-empty"><b>Scout isn't running on this machine.</b>${esc(what)} needs the Scout runtime. Install it once, then start it:</div>`
-      + `<div class="c-cmd c-sel">${esc(INSTALL_COMMANDS)}</div>`
-      + this.footer(null, [
-        { id: "copy-install", label: "Copy commands", run: () => this.copy(INSTALL_COMMANDS) },
-        { id: "setup", label: "Set up Scout", primary: true, run: () => this.say("Help me set up Scout on this machine.") },
-      ]);
   }
 
   /** A Scout web page on this server's instance, or null when links are off. */
@@ -366,4 +355,15 @@ export class Card {
     this.select(row.dataset.key === this.selected ? null : row.dataset.key ?? null);
     this.root.querySelector<HTMLElement>(`[data-key="${CSS.escape(row.dataset.key ?? "")}"]`)?.focus();
   }
+}
+
+/** The state a card shows when the Scout runtime does not answer. */
+export function noRuntime(card: Card, what: string): string {
+  return header(card.name, "this machine")
+    + `<div class="c-empty"><b>Scout isn't running on this machine.</b>${esc(what)} needs the Scout runtime. Install it once, then start it:</div>`
+    + `<div class="c-cmd c-sel">${esc(INSTALL_COMMANDS)}</div>`
+    + card.footer(null, [
+      { id: "copy-install", label: "Copy commands", run: () => card.copy(INSTALL_COMMANDS) },
+      { id: "setup", label: "Set up Scout", primary: true, run: () => card.say("Help me set up Scout on this machine.") },
+    ]);
 }

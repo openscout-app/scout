@@ -554,8 +554,13 @@ describe("Scout MCP Apps (previews, task lifecycle, persistent panel)", () => {
       expect(tailHtml).toContain("Open work");
 
       const artifactsHtml = await page(SCOUT_ARTIFACTS_APP_URI);
-      expect(artifactsHtml).toContain("<title>Scout Overview</title>");
+      expect(artifactsHtml).toContain("<title>Scout</title>");
       expect(artifactsHtml).toContain("Needs you");
+      // Every view reads its own app-only tool; moving between them never asks the model.
+      for (const tool of ["artifact_view", "scout_board_snapshot", "scout_radar_snapshot", "scout_session_peek", "scout_decisions_snapshot", "scout_rooms_snapshot"]) {
+        expect(artifactsHtml).toContain(`"${tool}"`);
+      }
+      expect(artifactsHtml).not.toContain("Show my Scout radar");
       expect(artifactsHtml).not.toContain("Syncing…");
 
       const showHtml = await page(SCOUT_SHOW_PREVIEW_APP_URI);
