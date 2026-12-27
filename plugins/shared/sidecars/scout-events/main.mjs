@@ -22,7 +22,7 @@ import {
 const BROKER_URL = (process.env.OPENSCOUT_BROKER_URL || "http://127.0.0.1:43110").replace(/\/+$/, "");
 const DATA_DIR =
   process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR
-  || join(homedir(), ".gemini", "antigravity", "sidecar_data", "scout-antigravity", "scout-events", "data");
+  || join(homedir(), ".gemini", "antigravity", "sidecar_data", "scout", "scout-events", "data");
 const DRY_RUN = process.env.SCOUT_EVENTS_DRY_RUN === "1";
 
 const INITIAL_BACKOFF_MS = 1000;

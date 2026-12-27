@@ -157,7 +157,7 @@ export const SETUP_HOST_SPECS: Record<SetupHostId, SetupHostSpec> = {
     skillTargetIds: ["codex"],
     hookTarget: "antigravity",
     hasStatusline: false,
-    agentGuideUrl: "https://openscout.app/agy",
+    agentGuideUrl: "https://openscout.app/agy/agents.md",
     plugin: {
       pluginName: "scout",
       repositoryUrl: "https://github.com/openscout-app/antigravity-scout",

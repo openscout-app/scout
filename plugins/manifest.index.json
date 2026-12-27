@@ -1,6 +1,6 @@
 {
   "generatedBy": "scripts/build-plugins.ts",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "hostedChatUrl": "https://chat.openscout.app/mcp",
   "profiles": {
     "ui": "default,chat,routing,operator,apps,tasks",
@@ -19,18 +19,21 @@
   "targets": [
     {
       "id": "antigravity",
+      "pluginName": "scout",
       "displayName": "Antigravity",
       "path": "plugins/antigravity",
       "profileKind": "ui",
-      "profile": "default,chat,routing,operator,apps,tasks",
+      "profile": "default",
       "mcpApps": "native",
       "configFormat": "plugin.json + mcp_config.json + hooks.json + sidecars/scout-events",
-      "defaultUserConfig": "~/.gemini/config/plugins/scout-antigravity",
-      "installCommand": "bun run deploy:plugins --host antigravity",
-      "mcpInstallHost": "antigravity"
+      "defaultUserConfig": "~/.gemini/config/plugins/scout",
+      "installCommand": "scout setup antigravity --plugin",
+      "mcpInstallHost": "antigravity",
+      "docUrl": "https://openscout.app/agy/agents.md"
     },
     {
       "id": "claude-code",
+      "pluginName": "scout@openscout",
       "displayName": "Claude Code",
       "path": "plugins/claude-code",
       "profileKind": "ui",
@@ -39,10 +42,12 @@
       "configFormat": ".claude-plugin/plugin.json + .mcp.json + hooks/hooks.json",
       "defaultUserConfig": "~/.claude.json",
       "installCommand": "claude plugin install ./plugins/claude-code",
-      "mcpInstallHost": "claude"
+      "mcpInstallHost": "claude",
+      "docUrl": "https://openscout.app/claude/agents.md"
     },
     {
       "id": "claude-desktop",
+      "pluginName": "openscout",
       "displayName": "Claude Desktop",
       "path": "plugins/claude-desktop",
       "profileKind": "ui",
@@ -51,10 +56,12 @@
       "configFormat": "manifest.json (.mcpb v0.3) + claude_desktop_config.json",
       "defaultUserConfig": "~/Library/Application Support/Claude/claude_desktop_config.json",
       "installCommand": "scout mcp install --host claude-desktop",
-      "mcpInstallHost": "claude-desktop"
+      "mcpInstallHost": "claude-desktop",
+      "docUrl": "https://openscout.app/claude-desktop/agents.md"
     },
     {
       "id": "t3-code",
+      "pluginName": "scout",
       "displayName": "T3 Code",
       "path": "plugins/t3-code",
       "profileKind": "ui",
@@ -63,10 +70,12 @@
       "configFormat": "settings.json (mcpServers) + AGENTS.md + skills/",
       "defaultUserConfig": "~/.t3/userdata/settings.json",
       "installCommand": "scout mcp install --host t3",
-      "mcpInstallHost": "t3"
+      "mcpInstallHost": "t3",
+      "docUrl": "https://openscout.app/t3/agents.md"
     },
     {
       "id": "cursor",
+      "pluginName": "openscout",
       "displayName": "Cursor",
       "path": "plugins/cursor",
       "profileKind": "ui",
@@ -75,10 +84,12 @@
       "configFormat": ".cursor-plugin/plugin.json + mcp.json + .cursor/rules/scout.mdc",
       "defaultUserConfig": "~/.cursor/mcp.json",
       "installCommand": "scout mcp install --host cursor",
-      "mcpInstallHost": "cursor"
+      "mcpInstallHost": "cursor",
+      "docUrl": "https://openscout.app/cursor/agents.md"
     },
     {
       "id": "codex",
+      "pluginName": "scout@openscout",
       "displayName": "Codex",
       "path": "plugins/codex",
       "profileKind": "cli",
@@ -87,10 +98,12 @@
       "configFormat": ".codex-plugin/plugin.json + .mcp.json + config.toml + AGENTS.md + skills/",
       "defaultUserConfig": "~/.codex/config.toml",
       "installCommand": "scout mcp install --host codex",
-      "mcpInstallHost": "codex"
+      "mcpInstallHost": "codex",
+      "docUrl": "https://openscout.app/codex/agents.md"
     },
     {
       "id": "opencode",
+      "pluginName": "scout",
       "displayName": "OpenCode",
       "path": "plugins/opencode",
       "profileKind": "cli",
@@ -99,10 +112,12 @@
       "configFormat": "opencode.json + AGENTS.md + .opencode/skills/",
       "defaultUserConfig": "~/.config/opencode/opencode.json",
       "installCommand": "scout mcp install --host opencode",
-      "mcpInstallHost": "opencode"
+      "mcpInstallHost": "opencode",
+      "docUrl": "https://openscout.app/opencode/agents.md"
     },
     {
       "id": "hermes",
+      "pluginName": "hermes-scout",
       "displayName": "Hermes",
       "path": "plugins/hermes",
       "profileKind": "cli",
@@ -111,7 +126,8 @@
       "configFormat": "config.yaml (mcp_servers) + AGENTS.md + skills/",
       "defaultUserConfig": "~/.hermes/config.yaml",
       "installCommand": "scout mcp install --host hermes",
-      "mcpInstallHost": "hermes"
+      "mcpInstallHost": "hermes",
+      "docUrl": "https://openscout.app/hermes/agents.md"
     }
   ]
 }

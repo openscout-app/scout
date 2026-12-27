@@ -1,5 +1,11 @@
 {
   "mcpServers": {
+    "scout": {
+      "command": "scout",
+      "args": [
+        "mcp"
+      ]
+    },
     "scout-chat-hosted": {
       "url": "https://chat.openscout.app/mcp"
     }

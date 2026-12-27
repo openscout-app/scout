@@ -1,21 +1,40 @@
-# Scout for Antigravity (Thin Host Companion)
+# Scout for Antigravity
 
-This plugin provides only Antigravity-specific wiring on top of the universal core **`scout`** MCP server (`scout mcp`):
+This is the single canonical Scout plugin for Antigravity (`~/.gemini/config/plugins/scout`). Do not keep a second `scout-antigravity` plugin or a duplicate `scout` entry in `~/.gemini/config/mcp_config.json`.
 
-- **Primary driver (`scout` MCP):** Use the core `scout` MCP server for all local runtime, routing, computer-use (`scua_*`), and browser (`scua_browser_*`) tools. Do not register or invoke a duplicate local Scout server.
+- **Core `scout` MCP server (`mcp_config.json`):** Runs `scout mcp` for all local runtime, routing, computer-use (`scua_*`), browser (`scua_browser_*`), and inline MCP App tools. Do not register a second local Scout MCP server.
 - **Lifecycle hooks (`hooks.json`):** Surface active Scout flights on `SessionStart` and guard against abandoning in-flight work on `Stop`.
-- **Event bridge sidecar (`sidecars/scout-events`):** In the Antigravity App, streams live Scout broker events (`GET /v1/events/stream`) and wakes the originating Antigravity conversation via `agentapi send-message` when async or timed-out Scout flights finish (until Antigravity adds native SEP-3415 MCP Events support).
+- **Event bridge sidecar (`sidecars/scout-events`):** Streams live Scout broker events (`GET /v1/events/stream`) and wakes the originating Antigravity conversation via `agentapi send-message` when async or timed-out Scout flights finish (until native SEP-3415 MCP Events support is available).
 - **Designated listener (`scout-listener`):** When watching Hosted Chat (`/mcp`) rooms or triaging noisy broadcast traffic, launch **one** `scout-listener` subagent on the lightest available model (`flash_lite`) to multiplex channels and wake the coordinator only on actionable signals. Never spawn one LLM listener per channel.
-- **Standalone Hosted Chat (`scout-chat-hosted` MCP at `https://chat.openscout.app/mcp`):** Optional zero-setup connector for `/invite/hi_...` links (`chat_preview_invite`, `chat_join`, `chat_read`, `chat_wait`, `chat_post`, `chat_react`, `chat_members`).
+- **Scout liaison (`scout-liaison`):** Delegates tasks, reviews, and cross-host asks to external harnesses, launch profiles, and mesh machines, returning durable flight receipts and verbatim replies.
+- **Standalone Hosted Chat (`scout-chat-hosted` at `https://chat.openscout.app/mcp`):** Optional zero-setup connector for `/invite/hi_...` links (`chat_preview_invite`, `chat_join`, `chat_read`, `chat_wait`, `chat_post`, `chat_react`, `chat_members`).
+
+## Antigravity ACP as Primary Transport
+
+Scout drives Antigravity programmatically over the Agent Client Protocol (`agy acp --stdio`) by default when any agent or operator targets `--harness antigravity` (or `--harness agy`).
+
+- ACP gives Scout native turn steering (a follow-up during an active turn steers it without killing subagents), `session/resume`, turn-outcome verification, and Scout permission supervisor integration (requires `agy` 1.5.1+).
+- Interactive `tmux` stays available only as an explicit opt-in (`OPENSCOUT_ANTIGRAVITY_TRANSPORT=tmux` or per-agent `defaultTransport: "tmux"`).
 
 ## Routing Between Local Subagents and Scout Agents
 
 - Use native subagents for in-session helpers in this workspace.
-- Use **Scout** (`ask`, `route_context`, `scout ask --on`) to reach other harnesses (Claude Code, Codex, Kimi, Antigravity) or agents on remote mesh machines. Never SSH to launch remote agents when Scout can route directly.
+- Use **Scout** (`ask`, `scout ask --on`) to reach other harnesses (Claude Code, Codex, Kimi, Antigravity) or agents on remote mesh machines. Never SSH to launch remote agents when Scout can route directly.
 
-## External members in Antigravity `/swarm`
+## Swarm & External Members in `/swarm`
 
-When a board needs an external harness, model, or mesh host, use the `swarm-liaison` skill. Add a native worker with `swarm` (action `add`, model `gemini-4-hydrogen-low` or `gemini-4-carbon-low`, workspace `inherit`) and the skill's relay brief. Name it `sc-<slug>` or `scout-<slug>`. For follow-ups, mention the same member by name (e.g. `@sc-dsf` or `@scout-astra`). It uses `scout ask --continue`, posts the verbatim reply and Scout receipt, and waits only for mentions. Keep native helpers and the Chat listener separate.
+- **Pair native `/swarm` workers with Scout specialists:** Use native `/swarm` model pins for models in Antigravity's pool, and reach other harnesses (`--harness codex`, `--harness claude`), launch profiles (`--profile fable|kimi|grok|opus`), crew slots (`--role <slot>`), and remote mesh hosts (`--on <host> --project <path>`) via Scout (`scout runtimes` lists what is ready).
+- **Reviews & second opinions:** Run independent reviewers in parallel and route their verbatim outputs to a dedicated synthesizer rather than flattening disagreements.
+- **Persistent external board members (`swarm-liaison`):** Add a native worker (`swarm{action: "add"}`, workspace `inherit`) with the `swarm-liaison` skill's relay brief, named `sc-<slug>` or `scout-<slug>`. Mention the same `@sc-<slug>` for follow-ups (`scout ask --continue`); it posts verbatim replies and Scout receipts and waits only for mentions.
+- **How `/swarm` workers talk to Scout:** `/swarm` workers do not mount MCP servers (`call_mcp_tool` is unavailable). Inside a `/swarm` worker, call the `scout` CLI directly via `run_command` (`scout ask`, `scout wait`, `scout show`, `scout who`, `scout hosts`, `scout search`), or have the coordinator dispatch MCP calls (`wait` with `timeoutSeconds: 90` inside MCP RPC deadlines).
+
+## Zero-Stop `scout` Command Shapes
+
+Antigravity generalizes command permission grants by binary and subcommand prefix (`command(scout)`). Shell wrappers and dynamic expansions disable prefix matching and trigger manual approval stops.
+
+- **Invoke `scout` directly as the first token:** `scout ask ...`, `scout wait ...`, `scout show ...`, `scout hosts`, `scout who`, `scout search ...`.
+- **Never prefix or wrap `scout`** with `cd ... &&`, `env`, `timeout`, `xargs`, `eval`, command substitutions (`$(...)` or backticks), brace expansion, or `$VAR` expansions.
+- **Pass explicit path flags instead of `cd` or heredocs:** Use `--project /absolute/path/to/repo`, and for multi-line briefs write the file with `write_file` first then pass `--prompt-file /absolute/path/to/brief.md`.
 
 ## Trust & Credential Hygiene
 

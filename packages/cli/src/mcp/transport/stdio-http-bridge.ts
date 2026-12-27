@@ -211,6 +211,19 @@ function isSafeToReplayOnTransportError(message: JsonRpcMessage): boolean {
   return typeof message.method === "string" && SAFE_REPLAY_METHODS.has(message.method);
 }
 
+function isServerNotInitializedResponse(status: number, bodyText: string): boolean {
+  if (status !== 400) return false;
+  if (/server not initialized/i.test(bodyText)) return true;
+  try {
+    const parsed = JSON.parse(bodyText) as { error?: { code?: unknown; message?: unknown } };
+    return parsed?.error?.code === -32000
+      && typeof parsed?.error?.message === "string"
+      && /not initialized/i.test(parsed.error.message);
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Forward MCP stdio JSON-RPC frames to a local Streamable HTTP Scout MCP daemon
  * and transparently recover across daemon restarts.
@@ -287,7 +300,18 @@ export async function runStdioToSharedHttpBridge(
           },
           signal: controller.signal,
         });
-        if (!response.ok || !response.body) return;
+        if (!response.ok || !response.body) {
+          if (
+            response.status === 404
+            && !controller.signal.aborted
+            && !closed
+            && sessionId === activeSessionId
+            && cachedInitialize
+          ) {
+            void reconnectSession();
+          }
+          return;
+        }
         const reader = response.body.getReader();
         const decoder = new TextDecoder();
         let buffer = "";
@@ -491,14 +515,50 @@ export async function runStdioToSharedHttpBridge(
     });
 
     try {
+      // Wait for any in-flight reconnect and lazily re-establish a dropped session
+      // before sending so we never emit a headerless POST that triggers HTTP 400
+      // (-32000 Bad Request: Server not initialized) and wedges the bridge.
+      if (!isInit && cachedInitialize) {
+        if (reconnectPromise) {
+          await reconnectPromise;
+        }
+        if (!sessionId) {
+          const recovered = await reconnectSession();
+          if (!recovered) {
+            if (message.id !== undefined) {
+              writeFrame({
+                jsonrpc: "2.0",
+                id: message.id,
+                error: {
+                  code: -32001,
+                  message: "Scout MCP server is temporarily unavailable; retry once it restarts.",
+                },
+              });
+            }
+            return;
+          }
+          if (message.method === "notifications/initialized") {
+            return;
+          }
+        }
+      }
+
       let response = await sendOnce();
 
-      if (response.status === 404 && !isInit && cachedInitialize) {
+      if (!isInit && cachedInitialize && response.status === 404) {
         // The shared daemon restarted and forgot the previous Mcp-Session-Id
         // before running any handler. Re-initialize and replay this request once.
         const recovered = await reconnectSession();
         if (recovered) {
           response = await sendOnce();
+        }
+      } else if (!isInit && cachedInitialize && response.status === 400) {
+        const bodyText = (await response.clone().text().catch(() => "")).trim();
+        if (isServerNotInitializedResponse(response.status, bodyText)) {
+          const recovered = await reconnectSession();
+          if (recovered) {
+            response = await sendOnce();
+          }
         }
       }
 
