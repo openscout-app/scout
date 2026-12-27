@@ -8,6 +8,7 @@
  * ledger event and its newest flights. Nothing here writes.
  */
 import {
+  ACTIVE_SESSION_LIFECYCLE_MS,
   DEFAULT_BOARD_ID,
   computeWorkCardSwarmView,
   flightSessionTrace,
@@ -34,7 +35,7 @@ import {
 } from "@openscout/protocol";
 
 import { swarmBackEdgesFor } from "./broker-board-swarm.js";
-import { invocationWorkId } from "./broker-failed-work.js";
+import { invocationWorkId, isFailedWork } from "./broker-failed-work.js";
 import type { WorkBoard } from "./broker-work-lifecycles.js";
 
 type NamedActor = { displayName?: string };
@@ -95,15 +96,34 @@ export class BrokerBoardService {
       if (registry.collaborationRecords[record.id]?.kind !== "work_item") return false;
       const filters: BoardFilter[] = [];
       if (!isWorkItemTerminalState(record.state)) {
+        // Legacy failed asks stored in `waiting` belong to history/retry logs,
+        // never to an active board or its `blocked` count.
+        if (isFailedWork(record)) return false;
+
         const node = workSwarmNodeOf(record);
         const { readiness, unmetNeeds } = workCardReadiness(record, registry.collaborationRecords, now,
           node ? getBackEdges(node.rootWorkId) : undefined);
-        const flight = activeFlight(flights.get(record.id) ?? []);
+        const flight = activeFlight(flights.get(record.id) ?? [], now);
         const placement = workPlacementOf(record);
         const review = placement?.station === station && placement.reviewPending;
         const held = workClaimStatus(workClaimOf(record), now) === "active";
+        const activeSwarmWait = unmetNeeds.length > 0
+          && hasActiveSwarmPrerequisite(unmetNeeds, registry.collaborationRecords, flights, now);
+
+        // An inactive session (>24h with no active flight, lease, or live swarm
+        // prerequisite) has aged into history: it cannot be blocked or stay on
+        // active `doing`/`waiting` board stations.
+        const isActiveWait = flight?.state === "waiting"
+          || (held && (record.state === "waiting" || Boolean(record.waitingOn)))
+          || activeSwarmWait;
+        const inactiveStaleWork = !flight && !held && !activeSwarmWait
+          && (station === "waiting" || station === "doing")
+          && record.updatedAt > 0
+          && now - record.updatedAt > ACTIVE_SESSION_LIFECYCLE_MS;
+        if (inactiveStaleWork) return false;
+
         if (held) filters.push("claimed");
-        if (record.state === "waiting" || record.waitingOn || unmetNeeds.length || flight?.state === "waiting") {
+        if (isActiveWait) {
           filters.push("blocked");
         } else if (station === "ready" && record.state === "open" && readiness === "ready"
           && !held && !flight && !review && !workSwarmRootOf(record)) {
@@ -187,7 +207,7 @@ export function joinBoard(
       lastMeaningfulAt: meaningful.at,
       lastMeaningfulSummary: meaningful.summary,
       source: cardSource(record),
-      activeFlight: activeFlight(workFlights),
+      activeFlight: activeFlight(workFlights, now),
       claim: cardClaim(record, name, harness, now),
       ...(swarm ? { swarm } : {}),
     }];
@@ -230,11 +250,51 @@ function newestFlight(flights: FlightRecord[]): FlightRecord | undefined {
   return newest;
 }
 
-/** The newest flight that has not ended, by start time. */
-function activeFlight(flights: FlightRecord[]): BoardCardFlight | null {
+function flightLastActivityAt(flight: FlightRecord): number {
+  const trace = flightSessionTrace(flight).at(-1);
+  const metaLast = typeof flight.metadata?.lastActivityAt === "number" && Number.isFinite(flight.metadata.lastActivityAt)
+    ? flight.metadata.lastActivityAt
+    : 0;
+  return Math.max(
+    metaLast,
+    trace?.lastAcknowledgedAt ?? 0,
+    trace?.startedAt ?? 0,
+    flight.startedAt ?? 0,
+    flight.completedAt ?? 0,
+  );
+}
+
+/** True when at least one unmet prerequisite (transitively) still has active work within the 24h lifecycle. */
+function hasActiveSwarmPrerequisite(
+  unmetNeeds: readonly string[],
+  records: Readonly<Record<string, CollaborationRecord>>,
+  flightsByWorkId: ReadonlyMap<string, FlightRecord[]>,
+  now: number,
+  visited = new Set<string>(),
+): boolean {
+  for (const depId of unmetNeeds) {
+    if (visited.has(depId)) continue;
+    visited.add(depId);
+    const dep = records[depId];
+    if (!dep || dep.kind !== "work_item" || isWorkItemTerminalState(dep.state) || isFailedWork(dep)) continue;
+    if (activeFlight(flightsByWorkId.get(dep.id) ?? [], now)) return true;
+    if (workClaimStatus(workClaimOf(dep), now) === "active") return true;
+    if (dep.updatedAt > 0 && now - dep.updatedAt <= ACTIVE_SESSION_LIFECYCLE_MS) return true;
+    const depNode = workSwarmNodeOf(dep);
+    if (depNode?.needs?.length && hasActiveSwarmPrerequisite(depNode.needs, records, flightsByWorkId, now, visited)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** The newest flight that has not ended and has acted within the 24h active lifecycle window. */
+function activeFlight(flights: FlightRecord[], now: number): BoardCardFlight | null {
   let active: FlightRecord | undefined;
   for (const flight of flights) {
     if (ENDED_FLIGHT_STATES.has(flight.state)) continue;
+    const lastAt = flightLastActivityAt(flight);
+    if (lastAt > 0 && now - lastAt > ACTIVE_SESSION_LIFECYCLE_MS) continue;
     if (!active || (flight.startedAt ?? 0) > (active.startedAt ?? 0)) active = flight;
   }
   if (!active) return null;

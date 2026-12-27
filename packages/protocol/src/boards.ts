@@ -21,6 +21,14 @@ import type { WorkStationId } from "./work-lifecycle.js";
 /** The `:id` that names the runtime's default lifecycle. */
 export const DEFAULT_BOARD_ID = "default" as const;
 
+/**
+ * Active session / execution lifecycle horizon (24 hours).
+ * A flight or session with no activity for longer than this has aged into
+ * history and traces: it is no longer an active participant on boards or in
+ * active planning, and cannot hold a card in the `blocked` state.
+ */
+export const ACTIVE_SESSION_LIFECYCLE_MS = 24 * 60 * 60 * 1000;
+
 /** One board in `GET /v1/boards`. */
 export interface BoardSummary {
   /** The lifecycle id. */
