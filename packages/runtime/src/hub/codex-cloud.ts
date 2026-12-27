@@ -15,7 +15,7 @@
  *   codex-cloud/<label>/<id>.diff          cached unified diff when available
  */
 
-import { execFile } from "node:child_process";
+import { spawn } from "node:child_process";
 import {
   appendFileSync,
   chmodSync,
@@ -30,15 +30,12 @@ import {
 } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
-import { promisify } from "node:util";
 
 import {
   resolveCodexCloudMirrorRoot,
   resolveHubHome,
   type CodexCloudSessionMeta,
 } from "./state.js";
-
-const execFileAsync = promisify(execFile);
 
 const CONFIG_FILE = "codex-cloud.json";
 const STATE_FILE = "codex-cloud.state.json";
@@ -201,21 +198,41 @@ function defaultExecCommand(
   const execEnv = binDir
     ? { ...baseEnv, PATH: `${binDir}:${baseEnv.PATH ?? "/usr/local/bin:/usr/bin:/bin"}` }
     : baseEnv;
-  return execFileAsync(bin, args, {
-    cwd: options.cwd,
-    env: execEnv,
-    timeout: options.timeoutMs ?? CLI_TIMEOUT_MS,
-    maxBuffer: 16 * 1024 * 1024,
-  })
-    .then(({ stdout, stderr }) => ({ stdout: String(stdout ?? ""), stderr: String(stderr ?? ""), exitCode: 0 }))
-    .catch((error: unknown) => {
-      const err = error as NodeJS.ErrnoException & { stdout?: string; stderr?: string; code?: number | string };
-      return {
-        stdout: String(err.stdout ?? ""),
-        stderr: String(err.stderr ?? err.message ?? ""),
-        exitCode: typeof err.code === "number" ? err.code : 1,
-      };
+  const cwd = options.cwd ?? (baseEnv.HOME?.trim() || homedir());
+  const timeoutMs = options.timeoutMs ?? CLI_TIMEOUT_MS;
+  const maxBytes = 16 * 1024 * 1024;
+  return new Promise((resolve) => {
+    const child = spawn(bin, args, {
+      cwd,
+      env: execEnv,
+      stdio: ["ignore", "pipe", "pipe"],
     });
+    let stdout = "";
+    let stderr = "";
+    let settled = false;
+    const finish = (exitCode: number, extraErr?: string) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve({
+        stdout,
+        stderr: extraErr ? (stderr ? `${stderr}\n${extraErr}` : extraErr) : stderr,
+        exitCode,
+      });
+    };
+    const timer = setTimeout(() => {
+      try { child.kill("SIGKILL"); } catch { /* ignore */ }
+      finish(124, `Command timed out after ${timeoutMs}ms`);
+    }, timeoutMs);
+    child.stdout?.on("data", (chunk: Buffer | string) => {
+      if (stdout.length < maxBytes) stdout += String(chunk);
+    });
+    child.stderr?.on("data", (chunk: Buffer | string) => {
+      if (stderr.length < maxBytes) stderr += String(chunk);
+    });
+    child.on("error", (err) => finish(1, err.message));
+    child.on("close", (code) => finish(typeof code === "number" ? code : 1));
+  });
 }
 
 function parseSemverTuple(text: string): [number, number, number] | null {
