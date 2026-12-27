@@ -1,6 +1,6 @@
 // Must stay the first import: materializes OPENSCOUT_INSTANCE before any module reads paths/ports.
 import { openScoutCheckoutInstanceDefault, openScoutInstanceBootstrap } from "./instance-checkout-bootstrap.js";
-import { actorDirectory, agentDirectory, registryValues } from "./registry.js";
+import { actorDirectory, agentDirectory, endpointCandidates, endpointDirectory, registryValues } from "./registry.js";
 import type { ScoutAttribution } from "@openscout/protocol";
 import { createSteerRecorder, forwardedSteerReceipt, SqliteSteerIdempotencyStore, type SteerOptions, type SteerReceipt, type SteerResult } from "./broker-steer.js";
 import { LineageProjectionService } from "./lineage/index.js";
@@ -271,7 +271,7 @@ import { BrokerRendezvousService } from "./broker-rendezvous-service.js";
 import { BrokerOperatorAttentionService } from "./broker-operator-attention-service.js";
 import { BrokerLocalAgentSyncService } from "./broker-local-agent-sync-service.js";
 import { createRelayAgentRegistrySignatureReader } from "./relay-agent-registry-signature.js";
-import { relayEndpointsTakingObservation } from "./relay-endpoint-session-observation.js";
+import { relayEndpointsTakingObservation, relayObservationCandidates } from "./relay-endpoint-session-observation.js";
 import {
   DEFAULT_CARDLESS_SESSION_IDLE_TTL_MS,
   canResumeOneOffTmuxWorker,
@@ -1964,7 +1964,7 @@ function samplePresenceSafely(): void {
     const now = Date.now();
     hostKeepAwake.update(countWorkingLocalAgents(
       presenceService.snapshot(now).beats,
-      runtime.peek().endpoints,
+      endpointDirectory(runtime.peek().endpoints),
       nodeId,
       now,
     ));
@@ -2449,7 +2449,7 @@ function isInvocationDispatchActive(invocationId: string, includeQueuedLaunch = 
 async function mirrorObservedTmuxSessionToRelayEndpoints(endpoint: AgentEndpoint): Promise<void> {
   if (endpoint.nodeId !== nodeId) return;
   try {
-    for (const target of relayEndpointsTakingObservation(endpoint, Object.values(runtime.peek().endpoints))) {
+    for (const target of relayEndpointsTakingObservation(endpoint, relayObservationCandidates(runtime.peek().endpoints, endpoint))) {
       await upsertEndpointRecordDurably(target);
     }
   } catch (error) {
@@ -3154,7 +3154,7 @@ const externalSessionService = new BrokerExternalSessionService({
   warn: (message) => console.warn(message),
   connections: () => externalSessionConnections(process.env),
   transport: (connection) => devinSessionTransport(connection),
-  endpoints: () => Object.values(runtime.peek().endpoints),
+  endpoints: selector => endpointCandidates(runtime.peek().endpoints, selector),
   agent: (id) => runtime.agent(id),
   actor: (id) => runtime.actor(id),
   persistActor: upsertActorDurably,

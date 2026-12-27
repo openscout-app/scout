@@ -1,3 +1,4 @@
+import type { EndpointSelector } from "./registry.js";
 import { createHash, randomBytes } from "node:crypto";
 import type { ActorIdentity, AgentDefinition, AgentEndpoint, DeliveryIntent, FlightRecord, InvocationRequest, MessageRecord } from "@openscout/protocol";
 import { taskMessageId } from "./broker-tasks.js";
@@ -13,7 +14,7 @@ export interface ExternalSessionServiceOptions {
   nodeId: string;
   connections: () => ExternalSessionConnection[];
   transport: (connection: ExternalSessionConnection) => ExternalSessionTransport;
-  endpoints: () => AgentEndpoint[];
+  endpoints: (selector?: EndpointSelector) => AgentEndpoint[];
   agent: (id: string) => AgentDefinition | undefined;
   actor: (id: string) => ActorIdentity | undefined;
   persistActor: (actor: ActorIdentity) => Promise<void>;
@@ -60,7 +61,7 @@ export class BrokerExternalSessionService {
     const alias = `${connection.id}:${connection.organizationId}:${observed.nativeSessionId}`;
     const id = `external-${digest(`${this.deps.nodeId}:${alias}`).slice(0, 24)}`;
     return this.serial(id, async () => {
-      const existing = this.deps.endpoints().find((e) => e.id === id);
+      const existing = this.deps.endpoints({ id }).find((e) => e.id === id);
       const endpoint: AgentEndpoint = {
         id, agentId: connection.agentId, nodeId: this.deps.nodeId, harness: "devin", transport: connection.deliveryMode === "cloud_cli" ? "devin_cloud_cli" : "http",
         state: "idle", sessionId: alias,
@@ -77,8 +78,8 @@ export class BrokerExternalSessionService {
       input.authorize?.();
       const alias = `mcp:${digest(JSON.stringify([input.ownerId, input.nativeSessionId.trim()]))}`;
       const id = `external-${digest(`${this.deps.nodeId}:${alias}`).slice(0, 24)}`;
-      const existing = this.deps.endpoints().find((e) => e.id === id);
-      if (!existing && this.deps.endpoints().filter((e) => e.metadata?.ownerId === input.ownerId && e.state !== "stopped").length >= 64) throw new Error("external_session_attachment_limit");
+      const existing = this.deps.endpoints({ id }).find((e) => e.id === id);
+      if (!existing && this.deps.endpoints({ ownerId: input.ownerId }).filter((e) => e.metadata?.ownerId === input.ownerId && e.state !== "stopped").length >= 64) throw new Error("external_session_attachment_limit");
       if (!this.deps.actor(input.ownerId)) await this.deps.persistActor({ id: input.ownerId, kind: "agent", displayName: input.ownerId, metadata: { source: "external-mcp-integration" } });
       const endpoint: AgentEndpoint = {
         id, agentId: input.ownerId, nodeId: this.deps.nodeId, harness: "bridge", transport: "mcp_poll", state: "registered", sessionId: alias,
@@ -101,7 +102,7 @@ export class BrokerExternalSessionService {
     return this.receipt(endpoint);
   }
   private ownedEndpoint(ownerId: string, sessionId: string) {
-    const endpoint = this.deps.endpoints().find((e) => isExternalSessionEndpoint(e) && endpointMatchesTargetSession(e, sessionId) && e.metadata?.ownerId === ownerId);
+    const endpoint = this.deps.endpoints({ ownerId }).find((e) => isExternalSessionEndpoint(e) && endpointMatchesTargetSession(e, sessionId) && e.metadata?.ownerId === ownerId);
     if (!endpoint) {
       // These tools serve only sessions a caller attached. A Scout-managed
       // session (a Grok worker the broker started, say) is live, not missing:
@@ -124,7 +125,7 @@ export class BrokerExternalSessionService {
   endpointFor(invocation: InvocationRequest): AgentEndpoint | undefined {
     const sessionId = invocationTargetSessionId(invocation);
     if (!sessionId) return undefined; // Never choose a cloud session by recency or silently create one.
-    return this.deps.endpoints().find((e) => isExternalSessionEndpoint(e) && e.nodeId === this.deps.nodeId
+    return this.deps.endpoints({ agentId: invocation.targetAgentId }).find((e) => isExternalSessionEndpoint(e) && e.nodeId === this.deps.nodeId
       && e.agentId === invocation.targetAgentId && endpointMatchesTargetSession(e, sessionId));
   }
   async dispatch(invocation: InvocationRequest, endpoint: AgentEndpoint): Promise<void> {
@@ -230,7 +231,13 @@ export class BrokerExternalSessionService {
   }
   async recover(invocations: Iterable<InvocationRequest>): Promise<string[]> {
     const failed: string[] = [];
+    let sliceStart = performance.now();
     for (const invocation of invocations) {
+      // An already-resolved delivery promise only yields to microtasks.
+      if (performance.now() - sliceStart >= 4) {
+        await new Promise<void>(resolve => setImmediate(resolve));
+        sliceStart = performance.now();
+      }
       try {
         const flight = this.deps.flight(invocation.id);
         if (!flight) continue;
@@ -297,7 +304,7 @@ export class BrokerExternalSessionService {
     if (!address || typeof address !== "object" || Array.isArray(address)) return;
     const sessionId = (address as Record<string, unknown>).sessionId;
     if (typeof sessionId !== "string") return;
-    const endpoint = this.deps.endpoints().find((e) => isExternalSessionEndpoint(e)
+    const endpoint = this.deps.endpoints({ ownerId: invocation.requesterId }).find((e) => isExternalSessionEndpoint(e)
       && e.nodeId === this.deps.nodeId && endpointMatchesTargetSession(e, sessionId)
       && e.metadata?.ownerId === invocation.requesterId);
     if (!endpoint) return;

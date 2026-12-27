@@ -17,6 +17,7 @@ import { BrokerRouteAliasService } from "./broker-route-alias-service.js";
 import { BrokerRouteAliasStore } from "./broker-route-alias-store.js";
 import { configureControlPlaneDatabase, migrateControlPlaneDatabaseSchema } from "./control-plane-migrations.js";
 import { openControlPlaneSqliteDatabase, type ControlPlaneSqliteTransactionalDatabase } from "./sqlite-adapter.js";
+import { ColdRegistry } from "./registry.js";
 import type { RuntimeSnapshot } from "./scout-dispatcher.js";
 
 const NODE = "node-local";
@@ -91,6 +92,31 @@ function numbers(service: AgentRosterService): Record<string, string> {
 }
 
 describe("AgentRosterService assignment", () => {
+  test("reconciles cold newcomers and holders without reading full registry rows", () => {
+    const { registry, service } = setup();
+    const unexpectedRead = (): never => { throw new Error("roster faulted a cold payload"); };
+    const cold = new ColdRegistry({
+      actors: unexpectedRead, agents: unexpectedRead, endpoints: unexpectedRead, conversations: unexpectedRead,
+    });
+    registry.actors = cold.actors.view;
+    registry.agents = cold.agents.view;
+    registry.endpoints = cold.endpoints.view;
+    cold.actors.add({ id: "z", kind: "agent", displayName: "Z", createdAt: START - 30 * DAY }, false);
+    cold.agents.add(agent("z", "z", "Scout", { staleLocalRegistration: true, staleMeshRegistration: true }), false);
+    cold.endpoints.add(endpoint("e", "z", {
+      lastResumedAt: new Date(START).toISOString(), lastSeenAt: START + DAY,
+    }), false);
+    cold.agents.add(agent("a", "a", null, { registeredAt: String(START / 1000) }), false);
+    cold.agents.add(agent("b", "b", null, { updatedAt: START, staleLocalRegistration: true }), false);
+
+    expect(service.reconcile().assigned).toEqual([{ agentId: "z", number: 1 }, { agentId: "a", number: 2 }]);
+    expect(service.entry("z")?.project).toBe("Scout");
+    registry.agents.a = agent("a", "a", null, { retiredFromFleet: true });
+    expect(service.reconcile().assigned).toEqual([]);
+    expect(service.entry("a")?.goneAt).toBe(START);
+    expect(service.entry("z")?.goneAt).toBeUndefined();
+  });
+
   test("numbers agents in the order the runtime first saw them, one roster across projects", () => {
     const { service, add } = setup();
     add("agent.c", "c", "openscout", START + 3);

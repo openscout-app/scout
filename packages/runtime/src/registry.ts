@@ -398,6 +398,39 @@ export async function queryRuntimeRegistrySnapshotAsync(snapshot:RuntimeRegistry
  return finishRegistryQuery(snapshot,query,cutoff,conversationScoped,messages,messageConversationIds,messageActorIds);
 }
 
+export const AGENT_ACTIVITY_KEYS = [
+  "lastSeenAt",
+  "lastActivityAt",
+  "updatedAt",
+  "registeredAt",
+  "startedAt",
+  "lastCompletedAt",
+] as const;
+
+export const ENDPOINT_ACTIVITY_KEYS = [
+  "lastSeenAt",
+  "lastEnsuredAt",
+  "lastStartedAt",
+  "lastCompletedAt",
+  "lastFailedAt",
+  "lastResumedAt",
+  "lastInterruptedAt",
+  "startedAt",
+  "updatedAt",
+  "registeredAt",
+] as const;
+
+// Keep individual timestamps: reconcile rejects future skew relative to its
+// own clock, so a single precomputed maximum could hide valid activity.
+function activityIndex(metadata: Record<string, unknown> | undefined, keys: readonly string[]) {
+  const fields: Record<string, number | string> = {};
+  for (const key of keys) {
+    const value = metadata?.[key];
+    if (typeof value === "number" || typeof value === "string") fields[key] = value;
+  }
+  return fields;
+}
+
 // Deliberately whitelist scalars. In particular never keep a reference to the
 // enclosing metadata, which can carry profiles, transcripts and prompts.
 function identityIndex({ id, kind, displayName, handle, createdAt, metadata }: RuntimeActorIdentity) {
@@ -410,6 +443,8 @@ function agentIndex(agent: RuntimeAgentDefinition) {
   const lifecycle = m?.cardLifecycle as { kind?: unknown } | undefined;
   return { id, handle, displayName, createdAt, definitionId, homeNodeId, authorityNodeId, ownerId,
     selector, defaultSelector, workspaceQualifier, nodeQualifier, metadata: {
+      ...activityIndex(m, AGENT_ACTIVITY_KEYS),
+      project: scalar(m?.project), staleMeshRegistration: m?.staleMeshRegistration === true,
       staleLocalRegistration: m?.staleLocalRegistration === true, retiredFromFleet: m?.retiredFromFleet === true,
       managedByScout: m?.managedByScout === true,
       definitionId: scalar(m?.definitionId), projectRoot: scalar(m?.projectRoot),
@@ -423,8 +458,15 @@ function scalar(value: unknown) { return typeof value === "string" ? value : und
 
 function routingIndex(e: AgentEndpoint) {
   const { id, state, agentId, nodeId, sessionId, transport, harness } = e;
+  const surface = e.metadata?.terminalSurface as { sessionName?: unknown } | undefined;
   return { id, state, agentId, nodeId, sessionId, transport, harness, cwd: e.cwd, projectRoot: e.projectRoot,
-    metadata: { model: scalar(e.metadata?.model), managedByScout: e.metadata?.managedByScout === true } };
+    metadata: {
+      ...activityIndex(e.metadata, ENDPOINT_ACTIVITY_KEYS),
+      model: scalar(e.metadata?.model), managedByScout: e.metadata?.managedByScout === true,
+      ownerId: scalar(e.metadata?.ownerId), source: scalar(e.metadata?.source),
+      tmuxSession: scalar(e.metadata?.tmuxSession),
+      terminalSurface: surface ? { sessionName: scalar(surface.sessionName) } : undefined,
+    } };
 }
 
 function conversationIndex(c: ConversationDefinition) {
@@ -446,6 +488,7 @@ class IndexedRecords<T extends Row, I extends Row> {
   readonly index: Record<string, I> = Object.create(null);
   readonly hot = new Map<string, T>();
   byNaturalKey?: Map<string, string[]>;
+  endpointGroups?: { ownerId: Map<string, string[]>; agentId: Map<string, string[]> };
   readonly view: Record<string, T>;
   constructor(private project: (row: T) => I, private read: Batch<T>) {
     this.view = new Proxy(this.index, {
@@ -458,6 +501,7 @@ class IndexedRecords<T extends Row, I extends Row> {
       },
       deleteProperty: (target, key) => {
         this.byNaturalKey = undefined;
+        this.endpointGroups = undefined;
         this.hot.delete(String(key));
         return Reflect.deleteProperty(target, key);
       },
@@ -467,6 +511,7 @@ class IndexedRecords<T extends Row, I extends Row> {
 
   add(row: T, pin: boolean) {
     this.byNaturalKey = undefined;
+    this.endpointGroups = undefined;
     this.index[row.id] = this.project(row);
     if (pin) this.hot.set(row.id, row);
   }
@@ -499,12 +544,47 @@ export function agentDirectory(view: Record<string, RuntimeAgentDefinition>) {
   return (collections.get(view)?.index ?? view) as Record<string, ReturnType<typeof agentIndex> | RuntimeAgentDefinition>;
 }
 
-export function actorDirectory(view: Record<string, RuntimeActorIdentity>) {
-  return (collections.get(view)?.index ?? view) as Record<string, ReturnType<typeof identityIndex> | RuntimeActorIdentity>;
+type ActorTimes = Record<string, Pick<RuntimeActorIdentity, "createdAt">>;
+
+export function actorDirectory(view: Record<string, RuntimeActorIdentity>): Record<string, ReturnType<typeof identityIndex> | RuntimeActorIdentity>;
+export function actorDirectory(view: ActorTimes): ActorTimes;
+export function actorDirectory(view: ActorTimes) {
+  return (collections.get(view)?.index ?? view) as ActorTimes;
 }
 
 export function endpointDirectory(view: Record<string, AgentEndpoint>) {
   return (collections.get(view)?.index ?? view) as Record<string, ReturnType<typeof routingIndex> | AgentEndpoint>;
+}
+
+export type EndpointSelector = { id: string } | { ownerId: string } | { agentId: string };
+
+// Select from scalar keys before touching any cold payload. The caller still
+// checks aliases, transport and ownership on the complete endpoint.
+export function endpointCandidates(view: Record<string, AgentEndpoint>, selector?: EndpointSelector): AgentEndpoint[] {
+  if (!selector) return [...registryValues(view)];
+  if ("id" in selector) return [...registryValues(view, [selector.id])];
+  const collection = collections.get(view);
+  if (!collection) return Object.values(view).filter(e =>
+    "agentId" in selector ? e.agentId === selector.agentId : e.metadata?.ownerId === selector.ownerId);
+  // Recovery can check thousands of results against the same directory. Group
+  // the scalar index once per version, preserving endpoint iteration order.
+  if (!collection.endpointGroups) {
+    const ownerId = new Map<string, string[]>();
+    const agentId = new Map<string, string[]>();
+    function add(groups: Map<string, string[]>, key: string, id: string) {
+      const group = groups.get(key);
+      if (group) group.push(id);
+      else groups.set(key, [id]);
+    }
+    for (const e of Object.values(endpointDirectory(view))) {
+      add(agentId, e.agentId, e.id);
+      if (typeof e.metadata?.ownerId === "string") add(ownerId, e.metadata.ownerId, e.id);
+    }
+    collection.endpointGroups = { ownerId, agentId };
+  }
+  const groups = collection.endpointGroups;
+  const ids = "agentId" in selector ? groups.agentId.get(selector.agentId) : groups.ownerId.get(selector.ownerId);
+  return [...registryValues(view, ids ?? [])];
 }
 
 export function conversationDirectory(view: Record<string, ConversationDefinition>) {
