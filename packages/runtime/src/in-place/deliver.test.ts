@@ -902,7 +902,7 @@ describe("Phase 1: Codex managed daemon and mid-turn desktop steering", () => {
       config?: { followUpQueueMode?: "steer" | "queue"; composerEnterBehavior?: "enter" | "cmdAlways" | "cmdIfMultiline" };
       onDraft?: () => void;
       skipRecord?: boolean;
-      refuseSend?: boolean;
+      sendError?: string;
     } = {}) {
       const folder = await mkdtemp(join(tmpdir(), "codex-app-"));
       const transcript = join(folder, "rollout.jsonl");
@@ -933,7 +933,7 @@ describe("Phase 1: Codex managed daemon and mid-turn desktop steering", () => {
             : { ok: true, result: { empty: String(!text), draftLength: String(text.length), composerCount: "1", modalBlocked: "false", windowCount: "1", ...setup.inspect } };
           if (method === "composer.send") {
             app.sendParams = params;
-            if (setup.refuseSend) return { ok: false, error: "Window changed", result: { code: "wrong_window", nothingSent: "true" } };
+            if (setup.sendError) return { ok: false, error: setup.sendError };
             const message = params?.text ?? "";
             app.sent.push({ thread: app.showing, text: message });
             if (!setup.skipRecord) await recorded(message);
@@ -997,12 +997,27 @@ describe("Phase 1: Codex managed daemon and mid-turn desktop steering", () => {
       expect(codex.app.calls).toEqual(["ping"]);
     });
 
-    test("a last-moment send refusal never falls back to a prompt link", async () => {
-      await using codex = await codexApp({ methods: METHODS + ",composer.send", refuseSend: true });
-      expect(await codex.send()).toMatchObject({ ok: false, nothingSent: true, detail: expect.stringContaining("wrong_window") });
+    test.each([
+      ["[wrong_thread] Window changed; refusing to submit.", "in_place_failed"],
+      ["[user_draft_present] Refusing to overwrite draft.", "busy"],
+      ["[session_blocked] A dialog appeared.", "session_blocked"],
+      ["The target closed. Nothing was sent.", "in_place_failed"],
+    ] as const)("a last-moment refusal never falls back to a prompt link: %s", async (sendError, code) => {
+      await using codex = await codexApp({ methods: METHODS + ",composer.send", sendError });
+      expect(await codex.send()).toMatchObject({ ok: false, code, nothingSent: true });
       expect(codex.app.calls.at(-1)).toBe("composer.send");
       expect(codex.app.sent).toEqual([]);
     });
+
+    test.each(["[composer_text_mismatch] Draft left unsubmitted.", "Timed out on composer.send."])(
+      "an uncertain send does not claim an untouched composer: %s", async sendError => {
+        await using codex = await codexApp({ methods: METHODS + ",composer.send", sendError });
+        const result = await codex.send();
+        expect(result).toMatchObject({ ok: false, detail: expect.stringContaining(sendError) });
+        expect(result).not.toHaveProperty("nothingSent");
+        expect(codex.app.calls.at(-1)).toBe("composer.send");
+      },
+    );
 
     test.each([["steer", "busy"], ["submit", "idle"]] as const)("%s reaches the exact thread while another one is showing", async (mode, activity) => {
       await using codex = await codexApp({ activity });

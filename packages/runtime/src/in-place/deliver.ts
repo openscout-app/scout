@@ -1547,7 +1547,13 @@ async function submitInCodexApp(
       bundleId: CODEX_APP_BUNDLE_ID, text: body, steer, enterBehavior: input.enterBehavior, expectedThreadTitle,
     }, deps.computerAgentCall);
     if (sent.ok) return { offset };
-    if (sent.nothingSent) return refuse(`${sent.code}: ${sent.detail}`);
+    if (sent.nothingSent) {
+      if (sent.code === "user_draft_present" || sent.code === "composer_busy") {
+        return { ok: false, code: "busy", ...place, nothingSent: true, detail: sent.detail };
+      }
+      if (sent.code === "session_blocked") return { ok: false, code: "session_blocked", ...place, nothingSent: true };
+      return refuse(sent.detail);
+    }
     // A lost response may hide a successful send. Never fall back or retry it.
     return { offset, warning: `${sent.detail} Check the thread before retrying.` };
   }

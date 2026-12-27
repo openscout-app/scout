@@ -178,6 +178,14 @@ export async function inspectComputerAgentComposer(
   };
 }
 
+// The agent sends "[code] message" on the wire. Only recognize known guards;
+// focus loss and text mismatch can leave a partial draft, and a timeout can
+// follow submission. Never infer a safe retry from a generic failure.
+const COMPOSER_REFUSALS = new Set([
+  "user_draft_present", "composer_busy", "composer_not_found", "session_blocked",
+  "wrong_thread", "wrong_window", "ambiguous_window", "ambiguous_composer",
+]);
+
 export async function sendComputerAgentComposer(
   params: {
     bundleId: string;
@@ -205,11 +213,12 @@ export async function sendComputerAgentComposer(
       }, { timeoutMs: 15_000 });
     });
     const result = reply.result;
-    if (!reply.ok || result?.nothingSent === "true") {
+    if (!reply.ok) {
+      const detail = reply.error?.trim() || "Scout Computer did not confirm submission.";
+      const code = /^\[([a-z_]+)\]/u.exec(detail)?.[1] ?? "composer_send_failed";
       return {
-        ok: false, code: result?.code ?? "composer_send_failed",
-        detail: result?.detail ?? reply.error ?? "Scout Computer did not confirm submission.",
-        nothingSent: result?.nothingSent === "true",
+        ok: false, code, detail,
+        nothingSent: COMPOSER_REFUSALS.has(code) || /\bnothing was sent\b/iu.test(detail),
       };
     }
     return { ok: true, submitMethod: result?.submitMethod, mode: result?.mode ?? mode };
