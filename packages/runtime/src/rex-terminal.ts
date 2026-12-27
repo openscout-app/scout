@@ -13,7 +13,7 @@ import { OPENSCOUT_USER_SPAWN_STRIPPED_ENV_KEYS, userSpawnPaneAssignments } from
 import type { LiveTerminalSession } from "./live-terminal-session.js";
 import type { RuntimeEnv } from "./portable-types.js";
 import { execSystemFile, ProbeCommandError } from "./system-probes/exec.js";
-import { INHERITED_CLAUDE_SESSION_ENV_KEYS } from "./terminal-environment.js";
+import { INHERITED_HARNESS_SESSION_ENV_KEYS, INHERITED_INSTANCE_ENV_KEYS } from "./terminal-environment.js";
 import { resolveExecutableFromSearch } from "./tool-resolution.js";
 
 export type RexSurface = { backend: "rex"; sessionId: string; windowId: string; blockId: string };
@@ -190,7 +190,7 @@ export async function startRexAgent<T>(
   }
   const executable = resolveExecutableFromSearch({ names: [input.harness], extraDirectories: [join(homedir(), ".local/bin")] });
   if (!executable) throw new Error(`${input.harness} is unavailable on the runtime host.`);
-  const unsets = [...OPENSCOUT_USER_SPAWN_STRIPPED_ENV_KEYS, ...INHERITED_CLAUDE_SESSION_ENV_KEYS, "CODEX_THREAD_ID", "OPENSCOUT_SESSION_ID", "OPENSCOUT_HARNESS"];
+  const unsets = [...INHERITED_INSTANCE_ENV_KEYS, ...INHERITED_HARNESS_SESSION_ENV_KEYS];
   const nativeSessionId = input.harness === "claude" ? randomUUID() : undefined;
   const harnessArgs = nativeSessionId ? ["--session-id", nativeSessionId, "--name", name] : ["-c", "check_for_update_on_startup=false"];
   const command = ["/usr/bin/env", ...unsets.flatMap(key => ["-u", key]),
