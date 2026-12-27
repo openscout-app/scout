@@ -20,6 +20,11 @@ function optionalConfig(path: string) {
 }
 
 function pluginLauncher(host: ScoutMcpInstallHost, command: unknown, args: unknown) {
+  if (host === "antigravity") {
+    return typeof command === "string"
+      && /(?:^|\/)scripts\/run-scout-mcp\.sh$/.test(command)
+      && (!args || (Array.isArray(args) && args.length === 0));
+  }
   if (!Array.isArray(args)) return false;
   if (host === "claude") {
     return command === "node" && args.length === 1

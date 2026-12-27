@@ -1,6 +1,6 @@
 {
   "name": "openscout",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Unified OpenScout plugin: coordinate Scout Swarms and Scout Boards across harnesses and mesh hosts, with live SEP-1865 MCP Apps for Work & Swarms, Scout Board, Session Radar & Mesh, Rooms & Inbox, Computer Viewport, Operator Decisions, Show Previews, and the Scout Control Plane.",
   "author": {
     "name": "OpenScout",

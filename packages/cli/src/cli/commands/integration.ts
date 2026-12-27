@@ -6,8 +6,10 @@ import { ScoutCliError } from "../errors.ts";
 import { requestBrokerJson } from "../../lib/core/broker/request.ts";
 import { resolveScoutBrokerUrl } from "../../lib/core/broker/url.ts";
 import { VERCEL_BOARD_HELP, runVercelBoardCommand } from "./vercel-board.ts";
+import { runIntegrationsStatusCommand } from "./integrations-status.ts";
 
 export const INTEGRATION_HELP = [
+  "scout integrations status [--category ade|bridge] [--id <slug>] [--json]",
   "scout integration rex start --harness claude|codex [--project <path>] [--name <title>] [--session <rex-session-id>]",
   "scout integration rex status [--session <rex-session-id>] [--block <rex-block-id>]",
   "Inside Rex, --session defaults to REX_SESSION. Start returns a Scout agent ID and exact Rex window and block IDs.",
@@ -115,6 +117,10 @@ export function parseIntegrationCommand(args: string[], cwd: string, env = proce
 export const VERCEL_BOARD_VERBS = new Set(["connect", "follow", "status", "claim", "promote", "plan", "lead", "role", "messages", "handoffs", "dispatcher"]);
 
 export async function runIntegrationCommand(context: ScoutCommandContext, args: string[]): Promise<void> {
+  if (args[0] === "list" || (args[0] === "status" && (!args[1] || args[1].startsWith("--")))) {
+    await runIntegrationsStatusCommand(context, args.slice(1));
+    return;
+  }
   if (args[0] === "vercel-board") { context.output.writeText(VERCEL_BOARD_HELP); return; }
   if (args[1] === "vercel-board" && VERCEL_BOARD_VERBS.has(args[0] ?? "")) {
     await runVercelBoardCommand(context, [args[0]!, ...args.slice(2)]);
