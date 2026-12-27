@@ -68,6 +68,11 @@ export interface BrokerBoardServiceOptions {
 
 const ENDED_FLIGHT_STATES = new Set(["completed", "failed", "cancelled"]);
 
+/** Plain boolean wrapper so calling `isFailedWork` on a `WorkItemRecord` does not narrow the else-branch to `never`. */
+function isFailedWorkItem(record: WorkItemRecord): boolean {
+  return isFailedWork(record);
+}
+
 export class BrokerBoardService {
   constructor(private readonly options: BrokerBoardServiceOptions) {}
 
@@ -98,7 +103,7 @@ export class BrokerBoardService {
       if (!isWorkItemTerminalState(record.state)) {
         // Legacy failed asks stored in `waiting` belong to history/retry logs,
         // never to an active board or its `blocked` count.
-        if (isFailedWork(record)) return false;
+        if (isFailedWorkItem(record)) return false;
 
         const node = workSwarmNodeOf(record);
         const { readiness, unmetNeeds } = workCardReadiness(record, registry.collaborationRecords, now,
@@ -276,7 +281,7 @@ function hasActiveSwarmPrerequisite(
     if (visited.has(depId)) continue;
     visited.add(depId);
     const dep = records[depId];
-    if (!dep || dep.kind !== "work_item" || isWorkItemTerminalState(dep.state) || isFailedWork(dep)) continue;
+    if (!dep || dep.kind !== "work_item" || isWorkItemTerminalState(dep.state) || isFailedWorkItem(dep)) continue;
     if (activeFlight(flightsByWorkId.get(dep.id) ?? [], now)) return true;
     if (workClaimStatus(workClaimOf(dep), now) === "active") return true;
     if (dep.updatedAt > 0 && now - dep.updatedAt <= ACTIVE_SESSION_LIFECYCLE_MS) return true;
