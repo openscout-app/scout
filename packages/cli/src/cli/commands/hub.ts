@@ -2,18 +2,26 @@ import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 
 import {
+  checkCodexCloudAuth,
+  CodexCloudPuller,
   connectClaudeCode,
   connectManagedAgents,
   disconnectClaudeCode,
   HubCollectorService,
   HubRecipient,
   HubInboxClient,
+  isValidCodexCloudLabel,
   isValidManagedAgentsLabel,
+  loadCodexCloudConfig,
   loadManagedAgentsConfig,
   ManagedAgentsPuller,
+  readCodexCloudStatus,
   readManagedAgentsStatus,
+  removeCodexCloudConfig,
   removeManagedAgentsConfig,
+  resolveCodexCloudMirrorRoot,
   resolveManagedAgentsMirrorRoot,
+  saveCodexCloudConfig,
   loadHubConfig,
   loadHubIdentity,
   loadOrCreateHubIdentity,
@@ -63,6 +71,7 @@ type HubOptions = {
   apiKeyEnv?: string;
   baseUrl?: string;
   sinceDays?: string;
+  envId?: string;
   shadowRefs: boolean;
   accept: boolean;
   dryRun: boolean;
@@ -83,8 +92,10 @@ export function renderHubCommandHelp(): string {
     "  scout hub init --inbox <url> [--read-token <t> --write-token <t>]",
     "  scout hub connect claude-code [<repo>] [--label <name>]",
     "  scout hub connect managed-agents [--label <name>] [--api-key-env <VAR>] [--since-days <n>]",
+    "  scout hub connect codex-cloud [--env <ENV_ID>] [--label <name>]",
     "  scout hub disconnect claude-code [<repo>]",
     "  scout hub disconnect managed-agents",
+    "  scout hub disconnect codex-cloud",
     "  scout hub collect",
     "",
     "Session Hub (join / status / leave / runner / hooks install):",
@@ -134,6 +145,7 @@ export function parseHubCommandOptions(args: string[]): HubOptions {
     "--api-key-env": "apiKeyEnv",
     "--base-url": "baseUrl",
     "--since-days": "sinceDays",
+    "--env": "envId",
   };
   for (let index = 0; index < args.length; index += 1) {
     const arg = args[index]!;
@@ -180,8 +192,8 @@ export function parseHubCommandOptions(args: string[]): HubOptions {
     result.subcommand = subcommand;
   } else if (command === "connect" || command === "disconnect") {
     const target = positional.shift();
-    if (target !== "claude-code" && target !== "managed-agents") {
-      throw new ScoutCliError(`scout hub ${command} needs a platform: claude-code or managed-agents`);
+    if (target !== "claude-code" && target !== "managed-agents" && target !== "codex-cloud") {
+      throw new ScoutCliError(`scout hub ${command} needs a platform: claude-code, managed-agents, or codex-cloud`);
     }
     result.target = target;
     if (target === "claude-code") result.path = positional.shift();
@@ -568,6 +580,35 @@ async function runConnectManagedAgents(options: HubOptions): Promise<{ value: Re
   return { value: { label, lookbackDays, status: result.status, ...summary }, text };
 }
 
+async function runConnectCodexCloud(options: HubOptions): Promise<{ value: Record<string, unknown>; text: string }> {
+  const label = options.label?.trim() || "openai";
+  if (!isValidCodexCloudLabel(label)) {
+    throw new ScoutCliError(`Invalid label "${label}" — use letters, numbers, dots, hyphens, or underscores.`);
+  }
+  const auth = await checkCodexCloudAuth();
+  if (!auth.loggedIn) {
+    throw new ScoutCliError(auth.error || "Codex CLI is not logged in. Run `codex login` first.");
+  }
+  const defaultEnvId = options.envId?.trim() || null;
+  saveCodexCloudConfig({
+    v: 1,
+    label,
+    defaultEnvId,
+    createdAt: new Date().toISOString(),
+  });
+  const pull = await new CodexCloudPuller().pullOnce();
+  if (pull.error) {
+    throw new ScoutCliError(`Connected Codex Cloud, but the initial task pull failed: ${pull.error}`);
+  }
+  const text = [
+    `Connected Codex Cloud as "${label}" (${auth.authSummary ?? "ChatGPT login"}).`,
+    defaultEnvId ? `Default environment: ${defaultEnvId}.` : "No default --env set yet; pass --env <ENV_ID> when launching or re-run with --env.",
+    `Found ${pull.listed} cloud task${pull.listed === 1 ? "" : "s"}; mirrored ${pull.appended} event${pull.appended === 1 ? "" : "s"}.`,
+    "The runtime keeps pulling every 15 seconds via `codex cloud list --json`.",
+  ].join("\n");
+  return { value: { label, defaultEnvId, authSummary: auth.authSummary, ...pull }, text };
+}
+
 type MirrorSession = { label: string; sessionId: string; bytes: number; updatedAt: string };
 
 function mirroredSessions(): MirrorSession[] {
@@ -593,9 +634,10 @@ async function runStatus(env: Record<string, string | undefined>): Promise<{ val
   const config = loadHubConfig();
   if (!config) {
     const managed = managedAgentsStatusLines();
+    const codexCloud = codexCloudStatusLines();
     return {
-      value: { configured: false, sessionHub, managedAgents: managedAgentsStatusValue() },
-      text: [...sessionHubLines, "Claude Code cloud: not set up. Run `scout hub init --inbox <url>`.", ...managed].join("\n"),
+      value: { configured: false, sessionHub, managedAgents: managedAgentsStatusValue(), codexCloud: codexCloudStatusValue() },
+      text: [...sessionHubLines, "Claude Code cloud: not set up. Run `scout hub init --inbox <url>`.", ...managed, ...codexCloud].join("\n"),
     };
   }
   let inbox: Record<string, unknown>;
@@ -627,8 +669,8 @@ async function runStatus(env: Record<string, string | undefined>): Promise<{ val
       ? sessions.slice(0, 20).map((s) => `  ${s.label}/${s.sessionId}  ${s.bytes} bytes  ${s.updatedAt}`)
       : ["  no cloud sessions yet"]),
   ];
-  lines.push(...managedAgentsStatusLines());
-  return { value: { configured: true, sessionHub, inbox: { url: config.inbox, ...inbox }, lastCollect, sessions, managedAgents: managedAgentsStatusValue() }, text: lines.join("\n") };
+  lines.push(...managedAgentsStatusLines(), ...codexCloudStatusLines());
+  return { value: { configured: true, sessionHub, inbox: { url: config.inbox, ...inbox }, lastCollect, sessions, managedAgents: managedAgentsStatusValue(), codexCloud: codexCloudStatusValue() }, text: lines.join("\n") };
 }
 
 function managedAgentsStatusValue(): Record<string, unknown> {
@@ -651,22 +693,63 @@ function managedAgentsStatusLines(): string[] {
   ];
 }
 
+function codexCloudStatusValue(): Record<string, unknown> {
+  let config;
+  try { config = loadCodexCloudConfig(); } catch (error) { return { configured: false, error: error instanceof Error ? error.message : String(error) }; }
+  if (!config) return { configured: false };
+  return { configured: true, label: config.label, defaultEnvId: config.defaultEnvId, mirror: resolveCodexCloudMirrorRoot(), lastPull: readCodexCloudStatus() };
+}
+
+function codexCloudStatusLines(): string[] {
+  const value = codexCloudStatusValue();
+  if (!value.configured) return [value.error ? `Codex Cloud: ${value.error}` : "Codex Cloud: not connected. Run `scout hub connect codex-cloud`."];
+  const last = value.lastPull as ReturnType<typeof readCodexCloudStatus>;
+  return [
+    `Codex Cloud: "${value.label}"${value.defaultEnvId ? ` (env ${value.defaultEnvId})` : ""}`,
+    last
+      ? `  Last pull: ${last.at}, ${last.listed} listed, ${last.changed} changed, ${last.appended} events mirrored${last.error ? `, error: ${last.error}` : ""}`
+      : "  Last pull: never",
+    `  Mirror: ${value.mirror}`,
+  ];
+}
+
 async function runCollect(): Promise<{ value: Record<string, unknown>; text: string }> {
   const managed = loadManagedAgentsConfig();
+  const codexCloud = loadCodexCloudConfig();
   if (!loadHubConfig()) {
-    if (!managed) requireConfig();
-    const pulled = await new ManagedAgentsPuller().pullOnce();
-    if (pulled.error) throw new ScoutCliError(`Managed Agents pull failed: ${pulled.error}`);
-    return { value: { managedAgents: pulled }, text: managedAgentsPullText(pulled) };
+    if (!managed && !codexCloud) requireConfig();
+    const parts: string[] = [];
+    const value: Record<string, unknown> = {};
+    if (managed) {
+      const pulled = await new ManagedAgentsPuller().pullOnce();
+      if (pulled.error) throw new ScoutCliError(`Managed Agents pull failed: ${pulled.error}`);
+      value.managedAgents = pulled;
+      parts.push(managedAgentsPullText(pulled));
+    }
+    if (codexCloud) {
+      const pulled = await new CodexCloudPuller().pullOnce();
+      if (pulled.error) throw new ScoutCliError(`Codex Cloud pull failed: ${pulled.error}`);
+      value.codexCloud = pulled;
+      parts.push(`Codex Cloud: ${pulled.listed} listed, ${pulled.changed} changed, ${pulled.appended} events mirrored.`);
+    }
+    return { value, text: parts.join("\n") };
   }
   const pulled = managed ? await new ManagedAgentsPuller().pullOnce() : null;
+  const pulledCodex = codexCloud ? await new CodexCloudPuller().pullOnce() : null;
   const summary = await new HubCollectorService().collectOnce();
   if (summary.error) throw new ScoutCliError(`Collect failed: ${summary.error}`);
   const text = summary.notes.includes("another collector is running")
     ? "The runtime is collecting right now; try again in a moment."
     : `Fetched ${summary.fetched}: ${summary.appended} appended, ${summary.duplicate} already had, ${summary.waiting} waiting for earlier bytes, ${summary.rejected} rejected.`
       + (summary.sessions.length ? `\nUpdated: ${summary.sessions.join(", ")}` : "");
-  return { value: { ...summary, ...(pulled ? { managedAgents: pulled } : {}) }, text: pulled ? `${text}\n${managedAgentsPullText(pulled)}` : text };
+  const extra = [
+    ...(pulled ? [managedAgentsPullText(pulled)] : []),
+    ...(pulledCodex ? [`Codex Cloud: ${pulledCodex.listed} listed, ${pulledCodex.changed} changed, ${pulledCodex.appended} events mirrored.`] : []),
+  ];
+  return {
+    value: { ...summary, ...(pulled ? { managedAgents: pulled } : {}), ...(pulledCodex ? { codexCloud: pulledCodex } : {}) },
+    text: extra.length ? `${text}\n${extra.join("\n")}` : text,
+  };
 }
 
 function managedAgentsPullText(summary: Awaited<ReturnType<ManagedAgentsPuller["pullOnce"]>>): string {
@@ -699,7 +782,11 @@ export async function runHubCommand(context: ScoutCommandContext, args: string[]
     case "hooks": result = runHooksInstall(options, context.cwd, context.env); break;
     case "init": result = runInit(options); break;
     case "connect":
-      result = options.target === "managed-agents" ? await runConnectManagedAgents(options) : runConnect(options, context.cwd);
+      result = options.target === "managed-agents"
+        ? await runConnectManagedAgents(options)
+        : options.target === "codex-cloud"
+          ? await runConnectCodexCloud(options)
+          : runConnect(options, context.cwd);
       break;
     case "disconnect": {
       if (options.target === "managed-agents") {
@@ -707,6 +794,14 @@ export async function runHubCommand(context: ScoutCommandContext, args: string[]
         result = {
           value: { removed },
           text: removed ? "Forgot the Managed Agents API key. Sessions already mirrored stay; delete the mirror folder to drop them." : "Managed Agents was not connected.",
+        };
+        break;
+      }
+      if (options.target === "codex-cloud") {
+        const removed = removeCodexCloudConfig();
+        result = {
+          value: { removed },
+          text: removed ? "Disconnected Codex Cloud. Mirrored tasks remain on disk until deleted." : "Codex Cloud was not connected.",
         };
         break;
       }

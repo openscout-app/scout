@@ -32,6 +32,7 @@ import { createBoardObserverAdapter, createObserverConfigReader, ObserverSupervi
 import { RoomConveneService } from "./room-convene-service.js";
 import { BrokerFallbackRunService } from "./broker-fallback-run-service.js";
 import { HubCollectorService } from "./hub/collector.js";
+import { CodexCloudPuller } from "./hub/codex-cloud.js";
 import {
   findManagedAgentsMirrorFiles,
   ManagedAgentsPuller,
@@ -3305,6 +3306,11 @@ const hubCollector = process.env.OPENSCOUT_HUB_COLLECTOR === "0"
 const managedAgentsPuller = process.env.OPENSCOUT_HUB_MANAGED_AGENTS === "0"
   ? null
   : new ManagedAgentsPuller({ log: (message) => console.warn(message) });
+// OpenAI Codex Cloud: pull cloud tasks via `codex cloud list --json`. Idle until
+// `scout hub connect codex-cloud`.
+const codexCloudPuller = process.env.OPENSCOUT_HUB_CODEX_CLOUD === "0"
+  ? null
+  : new CodexCloudPuller({ log: (message) => console.warn(message) });
 const vercelBoardService = routeAliasDatabase ? new BrokerVercelBoardService({
   nodeId,
   operatorId: operatorActorId,
@@ -9240,6 +9246,7 @@ function startBrokerCoordination(): void {
   fallbackRunService.start();
   hubCollector?.start();
   managedAgentsPuller?.start();
+  codexCloudPuller?.start();
   if (routeAliasService) {
     routeAliasSweepTimer = setInterval(() => {
       routeAliasService.sweepExpired();
@@ -9288,6 +9295,7 @@ async function shutdownBroker(exitCode = 0, detail = "broker shutdown"): Promise
   fallbackRunService.stop();
   await hubCollector?.stop();
   await managedAgentsPuller?.stop();
+  await codexCloudPuller?.stop();
   await otlpReceiver?.close().catch(() => {
     console.warn("[openscout-runtime] OTLP receiver shutdown failed");
   });

@@ -1,0 +1,194 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import { CodexCloudSource } from "../tail/codex-cloud-source.js";
+import {
+  checkCodexCloudAuth,
+  CodexCloudPuller,
+  findCodexCloudMirrorFiles,
+  parseCodexCloudExecOutput,
+  parseCodexCloudListOutput,
+  readCodexCloudDiff,
+  readCodexCloudSessionMeta,
+  saveCodexCloudConfig,
+  startCodexCloudTask,
+  type CodexCloudExecFn,
+} from "./codex-cloud.js";
+
+const tempDirs: string[] = [];
+
+function makeTempDir(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(() => {
+  delete process.env.OPENSCOUT_HUB_CODEX_CLOUD_MIRROR_ROOT;
+  while (tempDirs.length > 0) {
+    rmSync(tempDirs.pop()!, { recursive: true, force: true });
+  }
+});
+
+describe("Codex Cloud connector", () => {
+  test("parses task list JSON and exec output URLs cleanly", () => {
+    const tasks = parseCodexCloudListOutput(JSON.stringify({
+      tasks: [
+        {
+          id: "task_abc123",
+          title: "Fix cloud parser",
+          status: "ready",
+          url: "https://chatgpt.com/codex/tasks/task_abc123",
+          environment_id: "asenvcfg_123",
+          environment_label: "openscout-app",
+          branch: "main",
+          summary: "Fixed parser edge case.",
+          files_changed: 2,
+          lines_added: 14,
+          lines_removed: 3,
+          updated_at: "2026-12-26T20:00:00.000Z",
+        },
+      ],
+      cursor: null,
+    }));
+    expect(tasks).toHaveLength(1);
+    expect(tasks[0]).toMatchObject({
+      id: "task_abc123",
+      title: "Fix cloud parser",
+      status: "ready",
+      environmentId: "asenvcfg_123",
+      environmentLabel: "openscout-app",
+      filesChanged: 2,
+    });
+    expect(parseCodexCloudExecOutput("Created https://chatgpt.com/codex/tasks/task_xyz789\n", "")).toEqual({
+      taskId: "task_xyz789",
+      url: "https://chatgpt.com/codex/tasks/task_xyz789",
+    });
+  });
+
+  test("pulls tasks, caches ready diff, and exposes transcript via CodexCloudSource", async () => {
+    const home = makeTempDir("scout-codex-cloud-home-");
+    const mirrorRoot = join(home, "codex-cloud");
+    process.env.OPENSCOUT_HUB_CODEX_CLOUD_MIRROR_ROOT = mirrorRoot;
+
+    saveCodexCloudConfig({ v: 1, label: "openai", defaultEnvId: "asenvcfg_demo", createdAt: new Date().toISOString() }, home);
+
+    const updatedAt = new Date().toISOString();
+    const execCommand: CodexCloudExecFn = async (_bin, args) => {
+      if (args[0] === "login") return { stdout: "Logged in using ChatGPT\n", stderr: "", exitCode: 0 };
+      if (args[1] === "list") {
+        return {
+          stdout: JSON.stringify({
+            tasks: [{
+              id: "task_ready01",
+              title: "Add health check",
+              status: "ready",
+              url: "https://chatgpt.com/codex/tasks/task_ready01",
+              environment_id: "asenvcfg_demo",
+              environment_label: "scout-platform",
+              branch: "main",
+              summary: "Added /healthz endpoint.",
+              files_changed: 1,
+              lines_added: 8,
+              lines_removed: 0,
+              updated_at: updatedAt,
+            }],
+            cursor: null,
+          }),
+          stderr: "",
+          exitCode: 0,
+        };
+      }
+      if (args[1] === "diff") {
+        return {
+          stdout: "diff --git a/health.ts b/health.ts\n--- a/health.ts\n+++ b/health.ts\n@@ -1 +1,2 @@\n+export const ok = true;\n",
+          stderr: "",
+          exitCode: 0,
+        };
+      }
+      return { stdout: "", stderr: "unexpected command", exitCode: 1 };
+    };
+
+    const auth = await checkCodexCloudAuth({ home, execCommand });
+    expect(auth.loggedIn).toBe(true);
+
+    const puller = new CodexCloudPuller({ home, mirrorRoot, execCommand });
+    const summary = await puller.pullOnce();
+    expect(summary.error).toBeUndefined();
+    expect(summary.listed).toBe(1);
+    expect(summary.changed).toBe(1);
+    expect(summary.appended).toBe(3);
+
+    // Second pull with identical task produces zero duplicate events.
+    const second = await puller.pullOnce();
+    expect(second.changed).toBe(0);
+    expect(second.appended).toBe(0);
+
+    const files = findCodexCloudMirrorFiles("task_ready01", { mirrorRoot });
+    expect(files).not.toBeNull();
+    const meta = readCodexCloudSessionMeta(files!.metaPath);
+    expect(meta?.title).toBe("Add health check");
+    expect(meta?.environmentLabel).toBe("scout-platform");
+
+    const diff = await readCodexCloudDiff("task_ready01", { home, mirrorRoot, execCommand });
+    expect(diff.ok).toBe(true);
+    if (diff.ok) {
+      expect(diff.cached).toBe(true);
+      expect(diff.diff).toContain("export const ok = true;");
+    }
+
+    const discovered = await CodexCloudSource.discoverTranscripts([], "shallow");
+    expect(discovered).toHaveLength(1);
+    expect(discovered[0]).toMatchObject({
+      source: "codex-cloud",
+      sessionId: "task_ready01",
+      project: "scout-platform",
+      title: "Add health check",
+      status: "idle",
+    });
+
+    const lines = readFileSync(files!.eventsPath, "utf8").trim().split("\n");
+    const parsed = lines
+      .map((line) => CodexCloudSource.parseLine(line, {
+        process: { pid: -1, ppid: 0, command: "codex-cloud transcript", etime: "0", cwd: null, harness: "unattributed", parentChain: [], source: "codex-cloud" },
+        transcript: discovered[0]!,
+      }))
+      .filter(Boolean);
+    expect(parsed.map((event) => event!.kind)).toEqual(["prompt", "assistant", "tool_result"]);
+  });
+
+  test("starts a Codex Cloud task via codex cloud exec and immediately mirrors initial prompt", async () => {
+    const home = makeTempDir("scout-codex-cloud-start-");
+    const mirrorRoot = join(home, "codex-cloud");
+    saveCodexCloudConfig({ v: 1, label: "openai", defaultEnvId: "asenvcfg_main", createdAt: new Date().toISOString() }, home);
+
+    const seenArgs: string[][] = [];
+    const execCommand: CodexCloudExecFn = async (_bin, args) => {
+      seenArgs.push(args);
+      return {
+        stdout: "Submitted task https://chatgpt.com/codex/tasks/task_live99\n",
+        stderr: "",
+        exitCode: 0,
+      };
+    };
+
+    const result = await startCodexCloudTask({
+      prompt: "Audit rate limiting middleware",
+      branch: "feat/audit",
+      home,
+      mirrorRoot,
+      execCommand,
+    });
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(result.taskId).toBe("task_live99");
+      expect(result.envId).toBe("asenvcfg_main");
+    }
+    expect(seenArgs[0]).toEqual(["cloud", "exec", "--env", "asenvcfg_main", "--branch", "feat/audit", "Audit rate limiting middleware"]);
+    const mirror = findCodexCloudMirrorFiles("task_live99", { mirrorRoot });
+    expect(mirror).not.toBeNull();
+    expect(readCodexCloudSessionMeta(mirror!.metaPath)?.status).toBe("in_progress");
+  });
+});

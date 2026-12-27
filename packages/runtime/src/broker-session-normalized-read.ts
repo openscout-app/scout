@@ -398,7 +398,7 @@ export type NormalizedSessionReadDeps = SessionBriefReadDeps & {
 
 // Only audited, in-memory parsers. OpenCode traverses sidecars or SQLite;
 // Grok reads an unbounded updates index and mutates the live tail matcher.
-const JSONL_SOURCES = new Set(["claude", "codex", "pi", "antigravity", "kimi", "cursor", "managed-agents"]);
+const JSONL_SOURCES = new Set(["claude", "codex", "pi", "antigravity", "kimi", "cursor", "managed-agents", "codex-cloud"]);
 
 async function resolveSession(deps: NormalizedSessionReadDeps, url: URL) {
   const harness = url.searchParams.get("harness");
