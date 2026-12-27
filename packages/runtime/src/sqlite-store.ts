@@ -12,7 +12,7 @@ import {
   type AuxRegistryStepOptions,
 } from "./aux-registry-retention.js";
 import type { SpineReaderPool } from "./spine/reader.js";
-import { decodeWorkEvent, decodeWorkRead, readWorkRow } from "./spine/work-codec.js";
+import { decodeWorkEvent, decodeWorkRead, readWorkRow, readWorkRows } from "./spine/work-codec.js";
 import { projectFlightRecord } from "@openscout/protocol";
 import { canonicalMessageRecord } from "./message-record-canonical.js";
 import type { BrokerInvocationDispatchJob } from "./broker-dispatch-job.js";
@@ -57,6 +57,7 @@ import type {
   CollaborationProgress,
   ExternalWorkContext,
   RunContract,
+  WorkItemRecord,
   WorkItemState,
   QuestionState,
   ControlEvent,
@@ -1802,6 +1803,15 @@ export function workMigrationPhase(db: ControlPlaneSqliteDatabase): string | nul
 export function spineWorkRecord(db: ControlPlaneSqliteDatabase, id: string) {
   const work = readWorkRow(db, id);
   return work ? decodeWorkRead(work).record : undefined;
+}
+
+/** A page of Spine work records in two statements (rows, then edges), in the page's order. */
+export function spineWorkRecords(db: ControlPlaneSqliteDatabase, ids: readonly string[]): WorkItemRecord[] {
+  const rows = readWorkRows(db, ids);
+  return ids.flatMap(id => {
+    const row = rows.get(id);
+    return row ? [decodeWorkRead(row).record as WorkItemRecord] : [];
+  });
 }
 
 const DISPATCH_JOB_TERMINAL = "status IN ('completed', 'failed', 'cancelled', 'abandoned')";
@@ -5005,6 +5015,17 @@ export class SQLiteControlPlaneStore {
       recordId,
     );
     return row ? buildCollaborationRecord(row) : undefined;
+  }
+
+  /** These records in one statement. */
+  getCollaborationRecords(recordIds: readonly string[]): CollaborationRecord[] {
+    return queryAll<CollaborationRecordRow, [string]>(
+      this.readDb,
+      `SELECT id, kind, state, acceptance_state, title, summary, created_by_id, owner_id, next_move_owner_id, conversation_id,
+              parent_id, priority, labels_json, relations_json, detail_json, created_at, updated_at
+       FROM collaboration_records WHERE id IN (SELECT value FROM json_each(?1))`,
+      JSON.stringify(recordIds),
+    ).map(buildCollaborationRecord);
   }
 
   latestCollaborationEvents(recordIds: readonly string[]): Map<string, CollaborationEvent> {

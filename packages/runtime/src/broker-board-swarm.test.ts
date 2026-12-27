@@ -4,6 +4,7 @@ import {
   scoutBrokerPaths,
   type WorkItemRecord,
   type WorkSwarmPlanRequest,
+  type WorkSwarmStatusResponse,
 } from "@openscout/protocol";
 
 import { createInMemoryControlRuntime } from "./broker.js";
@@ -43,9 +44,9 @@ function setup() {
   const route = createBrokerHttpRouter({
     host: "localhost", port: 1, runtime, brokerService: {}, workLifecycles: work,
   } as never);
-  async function post(url: string, payload: unknown) {
-    const request = Object.assign(Readable.from([Buffer.from(JSON.stringify(payload))]), {
-      method: "POST", url, headers: { host: "localhost" }, transportContext: { transport: "loopback", operator: true } as const,
+  async function call(method: "GET" | "POST", url: string, payload?: unknown) {
+    const request = Object.assign(Readable.from(payload === undefined ? [] : [Buffer.from(JSON.stringify(payload))]), {
+      method, url, headers: { host: "localhost" }, transportContext: { transport: "loopback", operator: true } as const,
     });
     let status = 0;
     let body = "";
@@ -57,11 +58,13 @@ function setup() {
     });
     return { status, body: JSON.parse(body) };
   }
+  const post = (url: string, payload: unknown) => call("POST", url, payload);
+  const status = async (rootWorkId: string) => (await call("GET", `${paths.workPlan}?workId=${rootWorkId}`)).body as WorkSwarmStatusResponse;
   async function claim(workId: string, actorId = "agent") {
     const { claim } = await work.claim({ workId, actorId });
     return { workId, actorId, leaseGeneration: claim!.leaseGeneration };
   }
-  return { work, card, batches, post, claim, clock, journal };
+  return { work, card, batches, call, post, status, claim, clock, journal };
 }
 
 describe("native board swarm", () => {
@@ -173,6 +176,34 @@ describe("native board swarm", () => {
     expect(card(coder)).toMatchObject({ state: "open", swarm: { readiness: "ready" } });
     expect((await claim(coder)).leaseGeneration).toBe(2);
     expect(card(coder).swarm!.attempts.map(a => a.outcome)).toEqual(["completed", "active"]);
+  });
+
+  test("GET reads one plan's tasks in order, as claims and checkpoints move them", async () => {
+    const { work, call, status, claim } = setup();
+    const other = await work.planSwarm({ ...plan, requestId: "other" });
+    const { rootWorkId, tasks: [coder, critic] } = await work.planSwarm({
+      ...plan, tasks: [plan.tasks[0], { ...plan.tasks[1], needs: ["code", other.tasks[0].workId], feedsBackTo: ["code"] }],
+    });
+    const now = async () => (await status(rootWorkId)).tasks.map(task => task.readiness);
+    expect(await status(rootWorkId)).toMatchObject({ rootWorkId, title: plan.title, tasks: [
+      { key: "code", workId: coder.workId, readiness: "ready", unmetNeeds: [], summary: null },
+      // A need outside the plan holds the task too.
+      { key: "review", workId: critic.workId, readiness: "waiting", unmetNeeds: [coder.workId, other.tasks[0].workId] },
+    ] });
+    await work.checkpoint({ ...await claim(other.tasks[0].workId), status: "done", summary: "Other" });
+    const lease = await claim(coder.workId);
+    expect(await now()).toEqual(["claimed", "waiting"]);
+    await work.checkpoint({ ...lease, status: "done", summary: "Pass one" });
+    expect((await status(rootWorkId)).tasks[0]).toMatchObject({ readiness: "completed", summary: "Pass one" });
+    expect(await now()).toEqual(["completed", "ready"]);
+    await work.checkpoint({ ...await claim(critic.workId), status: "review", summary: "Fix it", reopenFeedbackTargets: true });
+    expect(await now()).toEqual(["ready", "review"]);
+    await work.checkpoint({ ...await claim(coder.workId), status: "failed", summary: "Stuck" });
+    expect(await now()).toEqual(["failed", "review"]);
+    // A task is not a plan.
+    for (const workId of ["missing", "", coder.workId]) {
+      expect(await call("GET", `${paths.workPlan}?workId=${workId}`)).toMatchObject({ status: 404 });
+    }
   });
 
   test("an expired epoch cannot publish before or after the same actor reclaims", async () => {

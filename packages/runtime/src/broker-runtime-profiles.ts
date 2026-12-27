@@ -2,8 +2,10 @@ import {
   normalizeAgentSelectorSegment,
   normalizeReservedRuntimeProfileId,
   normalizeRuntimeProfileReasoningEffort,
+  normalizeScoutRuntimeModel,
   parseScoutRuntimeSpec,
   type InvocationExecutionPreference,
+  type ScoutOwnedRuntimeCatalog,
 } from "@openscout/protocol";
 
 import {
@@ -81,4 +83,20 @@ export function executionForBrokerRuntimeProfile(input: {
     ...profile.execution,
     ...(reasoningEffort ? { reasoningEffort } : {}),
   };
+}
+
+/**
+ * What a launch target runs, resolved as delivery resolves it: the profile's
+ * harness and model, then the catalog's id for an alias. For display only.
+ */
+export function resolveLaunchRuntime(
+  target: { profile?: string | null; harness?: string | null; model?: string | null },
+  catalog?: ScoutOwnedRuntimeCatalog,
+): { harness: string | null; model: string | null } {
+  const execution = target.profile ? resolveBrokerRuntimeProfile(target.profile)?.execution : undefined;
+  const harness = execution?.harness ?? target.harness ?? null;
+  const model = target.model ?? execution?.model ?? null;
+  if (!harness || !model) return { harness, model };
+  const normalized = normalizeScoutRuntimeModel(harness, model, catalog);
+  return { harness, model: normalized.ok ? normalized.resolved : model };
 }

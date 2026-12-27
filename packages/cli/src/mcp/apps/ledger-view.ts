@@ -16,15 +16,16 @@ export type LedgerView = {
   now?: number;
 };
 
-const ARROW = `<svg class="l-go" viewBox="0 0 8 8" aria-hidden="true"><path d="M1 7 7.4.6M2.4.6h5v5"/></svg>`;
-const CHEV = `<i class="l-chev" aria-hidden="true"></i>`;
-const ctrl = (key: string, label: string, cls: string, body: string, attrs = "") =>
+export const ARROW = `<svg class="l-go" viewBox="0 0 8 8" aria-hidden="true"><path d="M1 7 7.4.6M2.4.6h5v5"/></svg>`;
+export const CHEV = `<i class="l-chev" aria-hidden="true"></i>`;
+export const ctrl = (key: string, label: string, cls: string, body: string, attrs = "") =>
   `<div class="${cls}" data-key="${esc(key)}" role="${/^(?:open:|scout|answer)/.test(key) ? "link" : "button"}" tabindex="0" aria-label="${esc(label)}"${attrs}>${body}</div>`;
 const hLabel = (r: LedgerRow) => { const k = harnessKey(r.harness); return k ? harnessName(k) : r.harness; };
 const actorOf = (r: LedgerRow) => (r.actor === undefined ? r.name : r.actor);
 const openWork = (r: LedgerRow, cls: string, body: string) => (r.workUrl || r.followUrl ? ctrl(`open:${r.key}`, `Open work: ${r.title}`, cls, body) : "");
 
-function coin(r: LedgerRow): string {
+/** Who runs it. The badge says how it stands; the ring comes from the `m-*` class on the row. */
+export function coin(r: Pick<LedgerRow, "harness" | "name" | "actor" | "mark">): string {
   const g = HARNESS_MARKS[harnessKey(r.harness) ?? ""];
   const badge = r.mark === "part" ? `<i class="l-notch"></i>`
     : r.mark === "done" ? `<svg class="l-tick" viewBox="0 0 10 10"><path d="M2.4 5.3 4.3 7.1 7.7 3.2"/></svg>`

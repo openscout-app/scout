@@ -218,6 +218,24 @@ export interface WorkSwarmPlanResponse {
   idempotentReplay?: boolean;
 }
 
+/** One task of a published plan as it stands now. */
+export interface WorkSwarmTaskStatus {
+  key: string;
+  workId: string;
+  readiness: BoardCardReadiness;
+  unmetNeeds: string[];
+  /** The summary of its latest checkpoint. */
+  summary: string | null;
+  updatedAt: number;
+}
+
+/** GET /v1/work/plan?workId=<root>: every task of one plan, in plan order. */
+export interface WorkSwarmStatusResponse {
+  rootWorkId: string;
+  title: string;
+  tasks: WorkSwarmTaskStatus[];
+}
+
 export interface WorkTaskCheckpointRequest {
   workId: string;
   actorId?: string;

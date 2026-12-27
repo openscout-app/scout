@@ -46,6 +46,7 @@ import type {
   moveScoutWorkItem,
   claimScoutWorkItem,
   planScoutWorkSwarm,
+  readScoutWorkSwarm,
   checkpointScoutWorkItem,
   readScoutBoard,
   retryScoutWorkItem,
@@ -549,6 +550,7 @@ export type ScoutMcpDependencies = {
   readBoard?: typeof readScoutBoard;
   claimWorkItem?: typeof claimScoutWorkItem;
   planWorkSwarm?: typeof planScoutWorkSwarm;
+  readWorkSwarm?: typeof readScoutWorkSwarm;
   checkpointWorkItem?: typeof checkpointScoutWorkItem;
   retryWorkItem?: typeof retryScoutWorkItem;
   planBoardTasks?: typeof planScoutBoardTasks;

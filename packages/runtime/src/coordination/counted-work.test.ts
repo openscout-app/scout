@@ -208,6 +208,17 @@ describe.each(["aux", "spine"] as const)("coordination reads with work in %s", (
     }, { statements: 3 });
   }, 120_000);
 
+  test("a batch of work items by id costs the same at 40 and at 400", () => {
+    compare(`work items (${phase})`, n => {
+      const { kernel, store: aux } = at(n);
+      const store = new SpineBrokerStore({ kernel, aux });
+      const ids = Array.from({ length: LIMIT }, (_, i) => (i % 2 ? "w" : "done") + i);
+      const sample = sampled(() => expect(store.getWorkItems([...ids, "missing"]).map(item => item.id).sort()).toEqual([...ids].sort()));
+      expect(planRefusals(sample, allowed)).toEqual([]);
+      return sample;
+    }, { statements: 3 });
+  }, 120_000);
+
   test.each(COORDINATION)("%s costs the same at 40 and at 400", (name, path, statements) => {
     compare(`${name} (${phase})`, (n) => {
       const ctx = at(n);

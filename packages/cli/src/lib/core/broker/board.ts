@@ -32,6 +32,7 @@ import {
   type WorkReviewResponse,
   type WorkSwarmPlanRequest,
   type WorkSwarmPlanResponse,
+  type WorkSwarmStatusResponse,
   type WorkTaskCheckpointRequest,
   type WorkTaskCheckpointResponse,
   type WorkUpdateConflict,
@@ -211,6 +212,11 @@ export function planScoutWorkSwarm(
   options?: { signal?: AbortSignal },
 ): Promise<WorkSwarmPlanResponse> {
   return brokerPostJson<WorkSwarmPlanResponse>(brokerUrl, scoutBrokerPaths.v1.workPlan, request, options);
+}
+
+/** Where each task of one published plan stands now. */
+export function readScoutWorkSwarm(brokerUrl: string, rootWorkId: string): Promise<WorkSwarmStatusResponse> {
+  return brokerReadJson<WorkSwarmStatusResponse>(brokerUrl, `${scoutBrokerPaths.v1.workPlan}?workId=${encodeURIComponent(rootWorkId)}`);
 }
 
 export async function checkpointScoutWorkItem(

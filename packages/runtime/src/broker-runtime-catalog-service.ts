@@ -112,6 +112,11 @@ export class BrokerRuntimeCatalogService {
 
   constructor(private readonly options: BrokerRuntimeCatalogServiceOptions = {}) {}
 
+  /** The catalog routing uses now, or undefined before the first load. */
+  current(): BrokerRuntimeCatalogSnapshot["catalog"] | undefined {
+    return this.snapshot?.catalog;
+  }
+
   async read(options: { force?: boolean } = {}): Promise<BrokerRuntimeCatalogSnapshot> {
     // Routing uses the last validated catalog while maintenance refreshes it.
     // Only an explicit refresh (or the initial load) joins network I/O.

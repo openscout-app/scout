@@ -1534,6 +1534,7 @@ const workLifecycles = new BrokerWorkLifecycleService({
   childrenOf: recordId => Object.values(runtime.peek().collaborationRecords).filter(record => record.parentId === recordId),
   listWorkItems: () => Object.values(runtime.peek().collaborationRecords).filter((record): record is WorkItemRecord => record.kind === "work_item"),
   durableWorkItem: workId => journal.getCollaborationRecord(workId),
+  durableWorkItems: workIds => journal.getWorkItems(workIds),
   latestFlightForWork: workId => journal.newestFlightForWork(workId),
   requestReceipts: () => requestReceipts,
   createId: createRuntimeId,
@@ -8043,6 +8044,7 @@ workOrchestrator = routeAliasDatabase
       prepareWorkerWorktree: createGitBakeoffWorktreePreparer(),
       upsertWorkItem: async (record) => { await recordCollaborationDurably(record, { planRoot: true }); },
       getWorkItem: (workId) => runtime.collaborationRecord(workId),
+      runtimeCatalog: () => runtimeCatalogService.current(),
       getFlight: (flightId) => {
         const found = journal.getFlight(flightId) ?? runtime.flight(flightId);
         if (!found) return undefined;
