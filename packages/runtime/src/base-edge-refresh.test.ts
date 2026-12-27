@@ -183,8 +183,18 @@ test("all base host paths are explicit fresh-on-miss; no sync or stale-only fall
   expect(declaration("edgeStartRefresh")).toContain(
     "!shuttingDown && !caddyProcess",
   );
-  expect(source).toContain("await spawnBroker()");
-  expect(source).toContain("await startLocalEdge()");
+});
+
+test("base awaits the broker then starts web polling before nonblocking edge startup", () => {
+  const startup = tree.statements
+    .filter(ts.isExpressionStatement)
+    .map((statement) => statement.expression.getText(tree))
+    .filter((text) => /\b(spawnBroker|startWebWhenBrokerIsReady|startLocalEdge)\(/.test(text));
+  expect(startup).toEqual([
+    "await spawnBroker()",
+    "void startWebWhenBrokerIsReady()",
+    "void startLocalEdge()",
+  ]);
 });
 
 for (const action of ["none", "shutdown", "stop", "successor"] as const)
