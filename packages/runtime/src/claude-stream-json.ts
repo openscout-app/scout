@@ -83,6 +83,7 @@ function stripResumeArgs(args: readonly string[]): string[] {
 type InvocationOptions = SessionRequestOptions & {
   prompt: string;
   timeoutMs?: number;
+  onNativeSession?: (sessionId: string) => void | Promise<void>;
 };
 
 type InterruptOptions = SessionRequestOptions;
@@ -92,6 +93,7 @@ type ActiveTurn = {
   telemetry: Pick<ClaudeResult, "usage">;
   id: string;
   output: string[];
+  onNativeSession?: (sessionId: string) => void | Promise<void>;
   resolve: (output: string) => void;
   reject: (error: Error) => void;
 };
@@ -955,21 +957,26 @@ class ClaudeStreamJsonSession {
     };
   }
 
-  async invoke(prompt: string, timeoutMs?: number): Promise<ClaudeResult> {
-    return this.invokeWithRetry(prompt, timeoutMs, true);
+  async invoke(
+    prompt: string,
+    timeoutMs?: number,
+    onNativeSession?: (sessionId: string) => void | Promise<void>,
+  ): Promise<ClaudeResult> {
+    return this.invokeWithRetry(prompt, timeoutMs, true, onNativeSession);
   }
 
   private async invokeWithRetry(
     prompt: string,
     timeoutMs: number | undefined,
     allowStaleResumeRetry: boolean,
+    onNativeSession?: (sessionId: string) => void | Promise<void>,
   ): Promise<ClaudeResult> {
     this.queuedOperations++;
     const queuedTurn = this.turnQueue
       .catch(() => undefined)
       .then(async () => {
         await this.ensureReadyForTurn();
-        return this.startTurn(prompt);
+        return this.startTurn(prompt, onNativeSession);
       });
     this.turnQueue = queuedTurn.then(
       (turn) => turn.outputPromise.then(() => undefined, () => undefined),
@@ -987,7 +994,7 @@ class ClaudeStreamJsonSession {
           `[openscout] Claude resume id ${this.resumedSessionId} was stale for ${this.options.agentName}; resetting and retrying once.\n`,
         ).catch(() => undefined);
         await this.shutdown({ resetSession: true });
-        return this.invokeWithRetry(prompt, timeoutMs, false);
+        return this.invokeWithRetry(prompt, timeoutMs, false, onNativeSession);
       }
       throw error;
     }
@@ -999,7 +1006,10 @@ class ClaudeStreamJsonSession {
     };
   }
 
-  private startTurn(prompt: string): { outputPromise: Promise<string>; telemetry: Pick<ClaudeResult, "usage"> } {
+  private startTurn(
+    prompt: string,
+    onNativeSession?: (sessionId: string) => void | Promise<void>,
+  ): { outputPromise: Promise<string>; telemetry: Pick<ClaudeResult, "usage"> } {
     if (!this.isAlive() || !this.process?.stdin) {
       throw new Error(`Claude stream-json session for ${this.options.agentName} is not running.`);
     }
@@ -1013,6 +1023,7 @@ class ClaudeStreamJsonSession {
         telemetry,
         id: randomUUID(),
         output: [],
+        onNativeSession,
         resolve,
         reject,
       };
@@ -1233,20 +1244,25 @@ class ClaudeStreamJsonSession {
     if (event.type === "system" && event.subtype === "init") {
       this.apiKeySource = event.apiKeySource;
       const nextSessionId = event.session_id ?? event.sessionId ?? null;
-      if (nextSessionId && nextSessionId !== this.claudeSessionId) {
-        this.claudeSessionId = nextSessionId;
-        const cwd = this.options.cwd;
-        const agentName = this.options.agentName;
-        const stderrLogPath = this.stderrLogPath;
-        void updateSessionCatalog(
-          this.catalogDirectory,
-          (catalog) => catalogRecordSession(catalog, nextSessionId, cwd),
-          async (error) => {
-            const message = `[openscout] failed to record Claude session ${nextSessionId} in catalog for ${agentName}: ${errorMessage(error)}`;
-            console.error(`[openscout-runtime] ${message}`);
-            await appendBoundedLog(stderrLogPath, `${message}\n`).catch(() => undefined);
-          },
-        );
+      if (nextSessionId) {
+        if (this.activeTurn?.onNativeSession) {
+          void Promise.resolve(this.activeTurn.onNativeSession(nextSessionId)).catch(() => undefined);
+        }
+        if (nextSessionId !== this.claudeSessionId) {
+          this.claudeSessionId = nextSessionId;
+          const cwd = this.options.cwd;
+          const agentName = this.options.agentName;
+          const stderrLogPath = this.stderrLogPath;
+          void updateSessionCatalog(
+            this.catalogDirectory,
+            (catalog) => catalogRecordSession(catalog, nextSessionId, cwd),
+            async (error) => {
+              const message = `[openscout] failed to record Claude session ${nextSessionId} in catalog for ${agentName}: ${errorMessage(error)}`;
+              console.error(`[openscout-runtime] ${message}`);
+              await appendBoundedLog(stderrLogPath, `${message}\n`).catch(() => undefined);
+            },
+          );
+        }
       }
       return;
     }
@@ -1332,7 +1348,7 @@ export async function ensureClaudeStreamJsonAgentOnline(options: SessionRequestO
 export async function invokeClaudeStreamJsonAgent(options: InvocationOptions): Promise<ClaudeResult> {
   const session = getOrCreateSession(options);
   session.update(options);
-  return session.invoke(options.prompt, options.timeoutMs);
+  return session.invoke(options.prompt, options.timeoutMs, options.onNativeSession);
 }
 
 export async function interruptClaudeStreamJsonAgent(options: InterruptOptions): Promise<void> {

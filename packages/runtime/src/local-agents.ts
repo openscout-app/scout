@@ -5398,6 +5398,7 @@ export async function invokeLocalAgentEndpoint(
     const result = await invokeClaudeStreamJsonAgent({
       ...buildClaudeEndpointSessionOptions(launchEndpoint),
       ...(crewRole ? { crewRole } : {}),
+      ...(acpNativeSession ? { onNativeSession: acpNativeSession } : {}),
       prompt,
     });
 
@@ -5656,6 +5657,7 @@ export async function invokeLocalAgentEndpoint(
           { transport: "claude_stream_json" },
         ),
       ),
+      ...(acpNativeSession ? { onNativeSession: acpNativeSession } : {}),
       prompt,
     });
 

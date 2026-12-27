@@ -1198,6 +1198,19 @@ export class BrokerLocalInvocationService {
                 if (!turnId) throw new Error("Flight closed before Codex submission.");
                 return;
               }
+              if (
+                turnId
+                && threadId
+                && (
+                  liveEndpoint.metadata?.pendingExternalSession === true
+                  || localEndpointProviderSessionId(liveEndpoint) !== threadId
+                )
+              ) {
+                liveEndpoint = promoteLocalEndpointProviderSession(liveEndpoint, {
+                  externalSessionId: threadId,
+                });
+                await this.options.persistEndpoint(liveEndpoint);
+              }
               codexDispatch = {
                 sessionId: threadId,
                 ...(dispatchAck.sessionId && dispatchAck.sessionId !== threadId
@@ -1207,7 +1220,17 @@ export class BrokerLocalInvocationService {
               };
               const flight = await this.options.transitionInvocation(invocation.id, {
                 metadata: {
-                  dispatchAck: { ...dispatchAck, ...codexDispatch },
+                  dispatchAck: {
+                    ...dispatchAck,
+                    ...codexDispatch,
+                    ...(turnId ? {
+                      executionResolution: executionResolutionWithObservedEndpoint(
+                        invocation.executionResolution,
+                        liveEndpoint,
+                        this.now(),
+                      ),
+                    } : {}),
+                  },
                   dispatchOutcome: {
                     status: turnId ? "submitted" : "submission_unknown",
                     reason: turnId ? "codex_rpc_acknowledged" : "codex_send_boundary",
