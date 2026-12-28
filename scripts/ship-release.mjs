@@ -44,8 +44,7 @@ const DOCS_VERSION_SOURCE = "docs.json";
 // The MCP Registry entry names one exact npm version of the Scout package.
 const REGISTRY_SERVER_SOURCE = "packages/cli/server.json";
 const LOCKFILE_SOURCE = "bun.lock";
-const APP_VERSION_PATTERN =
-  /export const SCOUT_APP_VERSION = (?:process\.env\.SCOUT_APP_VERSION\?\.trim\(\) \|\| )?"([^"]+)";/;
+const HARDCODED_VERSION_PATTERN = /\b(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)\b/;
 
 function usage() {
   return [
@@ -248,11 +247,9 @@ function fetchAndVerifyRemoteMain(expectedHead) {
   }
 }
 
-function readAppVersion(source = null) {
+function readHardcodedProductVersion(source = null) {
   const contents = readSource(APP_VERSION_SOURCE, source);
-  const match = APP_VERSION_PATTERN.exec(contents);
-  if (!match) throw new Error("Could not read SCOUT_APP_VERSION from " + APP_VERSION_SOURCE);
-  return match[1];
+  return HARDCODED_VERSION_PATTERN.exec(contents)?.[1] ?? null;
 }
 
 function readRegistryServerVersions(source = null) {
@@ -279,8 +276,8 @@ function verifyReleaseVersion(version, source = null) {
     const found = packageVersion(relativeDir, source);
     if (found !== version) drift.push(relativeDir + "=" + found);
   }
-  const appVersion = readAppVersion(source);
-  if (appVersion !== version) drift.push(APP_VERSION_SOURCE + "=" + appVersion);
+  const hardcodedProduct = readHardcodedProductVersion(source);
+  if (hardcodedProduct !== null) drift.push(APP_VERSION_SOURCE + "=hardcoded(" + hardcodedProduct + ")");
   const docsVersion = readJson(DOCS_VERSION_SOURCE, source).version;
   if (docsVersion !== version) drift.push(DOCS_VERSION_SOURCE + "=" + docsVersion);
   const registryVersions = readRegistryServerVersions(source);
@@ -312,7 +309,7 @@ function printVersionTable(version, source = null) {
     const label = relativeDir === "." ? "root package.json" : relativeDir + "/package.json";
     console.log("  " + label + ": " + packageVersion(relativeDir, source));
   }
-  console.log("  " + APP_VERSION_SOURCE + ": " + readAppVersion(source));
+  console.log("  " + APP_VERSION_SOURCE + ": derived (" + packageVersion("packages/cli", source) + ")");
   console.log("  " + DOCS_VERSION_SOURCE + ": " + readJson(DOCS_VERSION_SOURCE, source).version);
   console.log("  " + REGISTRY_SERVER_SOURCE + ": " + readRegistryServerVersions(source).server);
   console.log(`  ${LOCKFILE_SOURCE}: all workspace versions ${version}`);

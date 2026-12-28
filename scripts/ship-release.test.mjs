@@ -58,7 +58,7 @@ test("public release plan is reviewed-source-only and complete-state idempotent"
   assert.equal(result.status, 0, result.stderr);
   assert.ok(result.stdout.includes(`@openscout/protocol@${currentVersion}`));
   assert.ok(result.stdout.includes(`@openscout/scout@${currentVersion}`));
-  assert.ok(result.stdout.includes(`packages/cli/src/lib/shared/product.ts: ${currentVersion}`));
+  assert.ok(result.stdout.includes(`packages/cli/src/lib/shared/product.ts: derived (${currentVersion})`));
   assert.ok(result.stdout.includes(`docs.json: ${currentVersion}`));
   assert.ok(result.stdout.includes(`packages/cli/server.json: ${currentVersion}`));
   assert.match(result.stdout, /git fetch --no-tags origin refs\/heads\/main/);
@@ -281,7 +281,7 @@ test("SCOUT_APP_VERSION and the MCP Registry server version participate in relea
       encoding: "utf8",
     });
     assert.notEqual(result.status, 0);
-    assert.match(result.stderr, /product\.ts=0\.2\.87/);
+    assert.match(result.stderr, /product\.ts=hardcoded\(0\.2\.87\)/);
     assert.match(result.stderr, /server\.json=0\.2\.98/);
   } finally {
     rmSync(fixture, { recursive: true, force: true });
@@ -1605,7 +1605,7 @@ function createLocalReleaseFixture({ corruptReceipt = false, initialRelease = "f
   }
   writeFileSync(join(fixture, "bun.lock"), '{\n"workspaces": {\n' + manifests.filter(p => p !== ".").map(p => `    "${p}": {\n      "version": "${version}",\n    },`).join("\n") + '\n}\n}');
   mkdirSync(join(fixture, "packages/cli/src/lib/shared"), { recursive: true });
-  writeFileSync(join(fixture, "packages/cli/src/lib/shared/product.ts"), `export const SCOUT_APP_VERSION = process.env.SCOUT_APP_VERSION?.trim() || "${version}";`);
+  copyFileSync(new URL("../packages/cli/src/lib/shared/product.ts", import.meta.url), join(fixture, "packages/cli/src/lib/shared/product.ts"));
   writeFileSync(join(fixture, "docs.json"), JSON.stringify({ version }));
   writeFileSync(join(fixture, "packages/cli/server.json"), JSON.stringify({ version, packages: [{ identifier: "@openscout/scout", version }] }));
   const receipt = readFileSync(join(fixture, "release-state/receipt.json"));

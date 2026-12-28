@@ -28,12 +28,8 @@ const RELEASE_MANIFESTS = [
   "packages/pairing",
 ];
 
-const RELEASE_VERSION_SOURCES = [
-  {
-    path: "packages/cli/src/lib/shared/product.ts",
-    pattern: /(export const SCOUT_APP_VERSION = (?:process\.env\.SCOUT_APP_VERSION\?\.trim\(\) \|\| )?")([^"]+)(";)/,
-  },
-];
+const PRODUCT_VERSION_FILE = "packages/cli/src/lib/shared/product.ts";
+const HARDCODED_VERSION_PATTERN = /\b\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?\b/;
 
 const RELEASE_JSON_VERSION_FILES = ["docs.json"];
 // The MCP Registry entry names one exact npm version of the Scout package, both
@@ -149,16 +145,12 @@ async function main() {
       );
     }
   }
-  for (const source of RELEASE_VERSION_SOURCES) {
-    const contents = await fs.readFile(path.join(REPO_ROOT, source.path), "utf8");
-    const match = source.pattern.exec(contents);
-    if (!match) throw new Error(`Could not find release version in ${source.path}`);
-    if (match[2] !== currentVersion) {
-      throw new Error(
-        `Release sources are not lockstep before bump: ${source.path}=${match[2]}, `
-          + `expected ${currentVersion}.`,
-      );
-    }
+  const productContents = await fs.readFile(path.join(REPO_ROOT, PRODUCT_VERSION_FILE), "utf8");
+  const hardcodedMatch = HARDCODED_VERSION_PATTERN.exec(productContents);
+  if (hardcodedMatch) {
+    throw new Error(
+      `${PRODUCT_VERSION_FILE} must derive SCOUT_APP_VERSION from package.json, found hardcoded ${hardcodedMatch[0]}.`,
+    );
   }
   for (const relativePath of RELEASE_JSON_VERSION_FILES) {
     const contents = JSON.parse(await fs.readFile(path.join(REPO_ROOT, relativePath), "utf8"));
@@ -241,22 +233,6 @@ async function main() {
         console.log(`  ${rel}: cleared stale ${BACKUP_FILENAME}`);
       }
     }
-  }
-
-  for (const source of RELEASE_VERSION_SOURCES) {
-    const file = path.join(REPO_ROOT, source.path);
-    const contents = await fs.readFile(file, "utf8");
-    const match = source.pattern.exec(contents);
-    if (!match) {
-      throw new Error(`Could not find release version in ${source.path}`);
-    }
-    if (match[2] === nextVersion) continue;
-
-    if (!dryRun) {
-      await fs.writeFile(file, contents.replace(source.pattern, `$1${nextVersion}$3`));
-    }
-    touched += 1;
-    console.log(`  ${source.path}: ${match[2]} -> ${nextVersion}${dryRun ? " (dry)" : ""}`);
   }
 
   for (const relativePath of RELEASE_JSON_VERSION_FILES) {

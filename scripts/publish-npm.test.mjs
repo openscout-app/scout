@@ -29,8 +29,10 @@ function makeLockstepFiles(version, overrides = {}) {
     const name = dir === "." ? "openscout" : (pkgByDir.get(dir) ?? `@openscout/${path.basename(dir)}`);
     files[manifestPath] = JSON.stringify({ name, version }, null, 2);
   }
-  files["packages/cli/src/lib/shared/product.ts"] =
-    `export const SCOUT_APP_VERSION = process.env.SCOUT_APP_VERSION?.trim() || "${version}";\n`;
+  files["packages/cli/src/lib/shared/product.ts"] = readFileSync(
+    path.join(repoRoot, "packages/cli/src/lib/shared/product.ts"),
+    "utf8",
+  );
   files["docs.json"] = JSON.stringify({ version }, null, 2);
   files["packages/cli/server.json"] = JSON.stringify(
     {
