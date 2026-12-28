@@ -115,7 +115,7 @@ export type BrokerFlightLifecycleServiceOptions = {
    */
   localNodeId?: () => string | null | undefined;
   /** Newest transcript activity per harness session id, as liveness evidence. */
-  sessionActivity?: () => ReadonlyMap<string, number>;
+  sessionActivity?: () => ReadonlyMap<string, number> | Promise<ReadonlyMap<string, number>>;
   deadlines?: Partial<SupervisorDeadlines>;
   /** Optional dynamic deadline resolver (e.g. host `lifecycle.inactivityHours`). */
   resolveDeadlines?: () => Partial<SupervisorDeadlines>;
@@ -319,11 +319,28 @@ function normalizeRecordedFlight(
     },
   };
 }
-function flightSessionId(flight: FlightRecord): string | null {
-  const ack = flight.metadata?.dispatchAck;
-  if (!ack || typeof ack !== "object" || Array.isArray(ack)) return flight.sessionId ?? null;
-  const sessionId = (ack as Record<string, unknown>).sessionId;
-  return typeof sessionId === "string" && sessionId ? sessionId : flight.sessionId ?? null;
+/**
+ * Every id the flight's session goes by. A tmux session has Scout's id on the
+ * dispatch receipt and the harness's own id, which names its transcript, on
+ * the execution resolution.
+ */
+function flightSessionIds(flight: FlightRecord): string[] {
+  const record = (value: unknown) => value && typeof value === "object" && !Array.isArray(value)
+    ? value as Record<string, unknown> : {};
+  const ack = record(flight.metadata?.dispatchAck);
+  const ids = [ack.sessionId, record(ack.executionResolution).sessionId, flight.sessionId];
+  return [...new Set(ids.filter((id): id is string => typeof id === "string" && id !== ""))];
+}
+
+/** When each session last wrote to its transcript. */
+export function transcriptActivity(
+  transcripts: readonly { sessionId: string | null; mtimeMs: number }[],
+): Map<string, number> {
+  const latest = new Map<string, number>();
+  for (const { sessionId, mtimeMs } of transcripts) {
+    if (sessionId) latest.set(sessionId, Math.max(latest.get(sessionId) ?? 0, mtimeMs));
+  }
+  return latest;
 }
 
 // A cancelled placeholder points *to* the worker. Copying its terminal
@@ -700,9 +717,8 @@ export class BrokerFlightLifecycleService {
         continue;
       }
 
-      activity ??= this.options.sessionActivity?.() ?? new Map();
-      const sessionId = flightSessionId(flight);
-      const observedAt = sessionId ? activity.get(sessionId) ?? 0 : 0;
+      const seen: ReadonlyMap<string, number> = activity ??= await this.options.sessionActivity?.() ?? new Map();
+      const observedAt = Math.max(0, ...flightSessionIds(flight).map((id) => seen.get(id) ?? 0));
       const lastEvidenceAt = Math.max(flightLastEvidenceAt(flight), observedAt);
       if (deadlines.deadAfterMs !== null && lastEvidenceAt > 0 && now - lastEvidenceAt >= deadlines.deadAfterMs
         && !this.options.isInvocationActive(flight.invocationId)) {

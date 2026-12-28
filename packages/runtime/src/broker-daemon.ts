@@ -275,7 +275,7 @@ import { manualReviewOccurrenceOf } from "@openscout/protocol";
 import { ManualReviewBoardTickets } from "./manual-review-board-ticket.js";
 import { ManualReviewBoardService } from "./manual-review-board.js";
 import { ManualReviewBoardRoutineStore } from "./manual-review-board-routines.js";
-import { BrokerFlightLifecycleService } from "./broker-flight-lifecycle-service.js";
+import { BrokerFlightLifecycleService, transcriptActivity } from "./broker-flight-lifecycle-service.js";
 import { bootstrapSecretRedaction } from "./secret-redaction-bootstrap.js";
 import { applyRoleLifecycleForTerminalFlight } from "./role-lifecycle.js";
 import { RolePassService } from "./role-pass-service.js";
@@ -2364,7 +2364,7 @@ const flightLifecycleService = new BrokerFlightLifecycleService({
   maybeForwardFlightToAuthority: (flight) => meshForwardingService.maybeForwardFlightToAuthority(flight),
   bootedAt: brokerBootedAt,
   localNodeId: () => nodeId,
-  sessionActivity: () => new Map(),
+  sessionActivity: async () => transcriptActivity((await getTailDiscovery(false)).transcripts),
   isInvocationActive: (invocationId) => flightCompletion(runtime.flightForInvocation(invocationId))?.awaitingFinal === true
     || replyCompletionRecovery.isPending(invocationId)
     || localInvocationService.hasActiveInvocation(invocationId) || externalSessionService.hasPendingInvocation(invocationId),
