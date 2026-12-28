@@ -315,7 +315,8 @@ import {
 } from "./scout-dispatcher.js";
 import { assertNoReservedStoredAgentNames } from "./reserved-agent-audit.js";
 import { buildCollaborationInvocation } from "./collaboration-invocations.js";
-import { resolveOperatorName } from "./user-config.js";
+import { lifecycleInactivityMs, resolveRuntimeLifecycleConfig } from "./runtime-lifecycle.js";
+import { loadUserConfig, resolveOperatorName } from "./user-config.js";
 import {
   resolveIrohMeshEntrypointFromEnv,
   startIrohBridgeServeFromEnv,
@@ -494,7 +495,7 @@ import { createMeshPeerLinks } from "./mesh-peer-link.js";
 import { assertSafeJournalPath } from "./spine/path-safety.js";
 import { BrokerRequestReceipts, ProvenRequestFailure, RetryablePreEffectFailure } from "./broker-request-receipts.js";
 import { resolveSessionWorkspace } from "./agent-workspace.js";
-import { WorktreeRetirementService } from "./agent-workspace-retirement.js";
+import { resolveWorktreeRetirementSettings, WorktreeRetirementService } from "./agent-workspace-retirement.js";
 import { BrokerMachineService } from "./broker-machine-service.js";
 import {
   closeServer,
@@ -1012,6 +1013,8 @@ const agentRosterService = routeAliasDatabase
   ? new AgentRosterService({
       store: new AgentRosterStore(routeAliasDatabase),
       registry: () => runtime.peek(),
+      resolveActiveWindowMs: () => lifecycleInactivityMs(resolveRuntimeLifecycleConfig()),
+      resolveIdleFreeMs: () => lifecycleInactivityMs(resolveRuntimeLifecycleConfig()),
       log: (message) => console.log(message),
     })
   : undefined;
@@ -1950,7 +1953,11 @@ const rolePasses = sqliteDisabled ? null : new RolePassService({
 let readRadarForWatchers: ReturnType<typeof createSessionRadarRead> | undefined;
 async function readWatchSessions(scope: { sessionIds: string[] }) {
   if (!scope.sessionIds.length) return [];
-  readRadarForWatchers ??= createSessionRadarRead({ nodeId, readEndpoints: () => runtime.peek().endpoints });
+  readRadarForWatchers ??= createSessionRadarRead({
+    nodeId,
+    readEndpoints: () => runtime.peek().endpoints,
+    defaultMaxAgeSeconds: () => Math.round(resolveRuntimeLifecycleConfig().inactivityHours * 3_600),
+  });
   const reply = await readRadarForWatchers(new URL("http://local/v1/observed-sessions/radar?limit=100"));
   if (reply.status !== 200) return [];
   const ids = new Set(scope.sessionIds);
@@ -6313,6 +6320,7 @@ const trackerRunner = new TrackerRunner({
 const worktreeRetirement = new WorktreeRetirementService({
   nodeId,
   snapshot: () => runtime.peek(),
+  settings: () => resolveWorktreeRetirementSettings(loadUserConfig(), resolveRuntimeLifecycleConfig().inactivityHours),
   isEndpointAlive: isLocalAgentEndpointAliveAsync,
   ready: () => startupTrafficGate.snapshot().mutationsAdmitted,
   intervalMs: Number.parseInt(process.env.OPENSCOUT_WORKTREE_RETIRE_INTERVAL_MS ?? "3600000", 10) || 3_600_000,
@@ -8439,6 +8447,7 @@ const routeRequest = createBrokerHttpRouter({
   desk: { store: deskStore, onChanged: notifyDeskChanged },
   workspaceSuggestions: { service: workspaceSuggestionService },
   worktreeRetirement: { service: worktreeRetirement },
+  defaultRadarMaxAgeSeconds: () => Math.round(resolveRuntimeLifecycleConfig().inactivityHours * 3_600),
   feedWork: sqliteDisabled ? {} : { read: readFeedWork },
   attachments: {
     service: attachmentService, nodeId,

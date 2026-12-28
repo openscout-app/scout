@@ -118,6 +118,7 @@ export function createBrokerRouteServices(deps: BrokerHttpRouterDeps) {
     readEndpoints: runtime.peek ? () => runtime.peek!().endpoints : undefined,
     nameSessions: sessionNameService ? (inventory) => sessionNameService.applyToObservedInventory(inventory) : undefined,
     readWorkspaceFootprint: deps.readObservedSessionWorkspaceFootprint,
+    defaultMaxAgeSeconds: deps.defaultRadarMaxAgeSeconds,
     attributionStore,
   };
   const readSessionBrief = createSessionBriefRead(sessionBriefDeps);
