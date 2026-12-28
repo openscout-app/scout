@@ -1,4 +1,4 @@
-import { agentDirectory, endpointDirectory } from "./registry.js";
+import { agentDirectory, endpointDirectory, isAgentOnActiveField } from "./registry.js";
 import { basename, resolve } from "node:path";
 
 import {
@@ -53,6 +53,8 @@ export interface SearchBrokerAgentsInput {
   query?: string;
   currentDirectory?: string;
   limit?: number;
+  /** Include dormant/inactive agents outside the runtime's active field. Defaults to false. */
+  includeInactive?: boolean;
 }
 
 function normalizedStringOrNull(value: unknown): string | null {
@@ -225,6 +227,7 @@ export function searchBrokerAgents(input: SearchBrokerAgentsInput): BrokerAgentS
   for (const agent of Object.values(agentDirectory(input.agents))) {
     if (agent.id === "operator") continue;
     if (isBuiltInDirectoryAgent(agent)) continue;
+    if (!input.includeInactive && !isAgentOnActiveField(agent)) continue;
 
     const preferredEndpoint = choosePreferredEndpoint(endpointsByAgent.get(agent.id) ?? []);
     const state = normalizeSearchableState(preferredEndpoint?.state);

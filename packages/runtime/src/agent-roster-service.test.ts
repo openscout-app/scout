@@ -65,7 +65,7 @@ afterEach(() => {
   for (const database of databases.splice(0)) database.close?.();
 });
 
-function setup() {
+function setup(overrides: Partial<Pick<ConstructorParameters<typeof AgentRosterService>[0], "resolveActiveWindowMs" | "resolveIdleFreeMs">> = {}) {
   const database = openControlPlaneSqliteDatabase(":memory:", { create: true }) as ControlPlaneSqliteTransactionalDatabase;
   configureControlPlaneDatabase(database);
   migrateControlPlaneDatabaseSchema(database);
@@ -78,6 +78,7 @@ function setup() {
     registry: () => registry as AgentRosterRegistryView,
     now: () => clock.now,
     log: (message) => logs.push(message),
+    ...overrides,
   });
   const add = (id: string, handle: string, project: string | null, createdAt = clock.now, metadata: Record<string, unknown> = {}) => {
     registry.agents[id] = agent(id, handle, project, metadata);
@@ -868,5 +869,31 @@ describe("BrokerDeliveryRouter roster codes", () => {
     registry.endpoints["ep.box"] = endpoint("ep.box", "agent.box");
     expect(await router.resolveWithImplicitProjectAgent({ target: { kind: "agent_label", label: "box100" } }, options))
       .toMatchObject({ kind: "resolved", agent: { id: "agent.box" } });
+  });
+
+  test("dormant inactiveAt agents release roster slots after gone grace and respect dynamic inactivity windows", () => {
+    const { registry, clock, service, add } = setup({
+      resolveActiveWindowMs: () => DAY,
+      resolveIdleFreeMs: () => DAY,
+    });
+    add("agent.a", "alpha", "openscout", START);
+    add("agent.b", "beta", "openscout", START);
+    service.reconcile();
+    expect(service.entry("agent.a")?.code).toBe("OS-001");
+    expect(service.entry("agent.b")?.code).toBe("OS-002");
+
+    // Marking agent.a dormant (inactiveAt) immediately puts it into gone grace and frees its number.
+    registry.agents["agent.a"] = {
+      ...registry.agents["agent.a"]!,
+      metadata: { ...registry.agents["agent.a"]!.metadata, inactiveAt: clock.now },
+    };
+    service.reconcile();
+    expect(service.entry("agent.a")?.goneAt).toBe(clock.now);
+    clock.now += 10 * 60_000;
+    expect(service.reconcile().freed).toEqual([{ agentId: "agent.a", number: 1, reason: "gone" }]);
+
+    // Dynamic 24h idleFreeMs also frees quiet agent.b after 24h without activity.
+    clock.now = START + DAY;
+    expect(service.reconcile().freed).toEqual([{ agentId: "agent.b", number: 2, reason: "idle" }]);
   });
 });

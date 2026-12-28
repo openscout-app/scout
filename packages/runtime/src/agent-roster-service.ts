@@ -27,6 +27,7 @@ import {
 } from "@openscout/protocol";
 
 import type { AgentRosterStore, RosterAgentRow, RosterProjectRow } from "./agent-roster-store.js";
+import { isAgentOnActiveField } from "./registry.js";
 import {
   AGENT_ACTIVITY_KEYS,
   ENDPOINT_ACTIVITY_KEYS,
@@ -109,6 +110,9 @@ export type AgentRosterServiceOptions = {
   goneGraceMs?: number;
   activeWindowMs?: number;
   idleFreeMs?: number;
+  /** Optional dynamic resolvers (e.g. from host `lifecycle.inactivityHours`). */
+  resolveActiveWindowMs?: () => number;
+  resolveIdleFreeMs?: () => number;
   log?: (message: string) => void;
 };
 
@@ -202,8 +206,14 @@ export function rosterProjectNameForAgent(agent: RosterAgent | undefined): strin
 export function isRosterRetiredAgent(agent: RosterAgent | undefined): boolean {
   if (!agent) return true;
   const metadata = agent.metadata ?? {};
-  if (metadata["retiredFromFleet"] === true) return true;
-  return metadata["staleLocalRegistration"] === true && metadata["staleMeshRegistration"] !== true;
+  // A remote mesh agent whose peer went quiet keeps its number until idle,
+  // unless retired, dormant (`inactiveAt`), or archived.
+  if (metadata["staleLocalRegistration"] === true && metadata["staleMeshRegistration"] === true) {
+    return metadata["retiredFromFleet"] === true
+      || typeof metadata["inactiveAt"] === "number"
+      || typeof metadata["archivedAt"] === "number";
+  }
+  return !isAgentOnActiveField(agent);
 }
 
 /**
@@ -255,6 +265,8 @@ export class AgentRosterService {
   private readonly goneGraceMs: number;
   private readonly activeWindowMs: number;
   private readonly idleFreeMs: number;
+  private readonly resolveActiveWindowMs?: () => number;
+  private readonly resolveIdleFreeMs?: () => number;
   /** The latest activity reconcile has seen per agent, which can be ahead of the store by less than ROSTER_ACTIVITY_WRITE_STEP_MS. */
   private readonly seenActivity = new Map<string, number>();
   private fullWarned = false;
@@ -264,12 +276,30 @@ export class AgentRosterService {
     this.goneGraceMs = options.goneGraceMs ?? ROSTER_GONE_GRACE_MS;
     this.activeWindowMs = options.activeWindowMs ?? ROSTER_ACTIVE_WINDOW_MS;
     this.idleFreeMs = options.idleFreeMs ?? ROSTER_IDLE_FREE_MS;
+    this.resolveActiveWindowMs = options.resolveActiveWindowMs;
+    this.resolveIdleFreeMs = options.resolveIdleFreeMs;
+  }
+
+  private currentActiveWindowMs(): number {
+    const dynamic = this.resolveActiveWindowMs?.();
+    return typeof dynamic === "number" && Number.isFinite(dynamic) && dynamic > 0
+      ? dynamic
+      : this.activeWindowMs;
+  }
+
+  private currentIdleFreeMs(): number {
+    const dynamic = this.resolveIdleFreeMs?.();
+    return typeof dynamic === "number" && Number.isFinite(dynamic) && dynamic > 0
+      ? dynamic
+      : this.idleFreeMs;
   }
 
   /** Number newly active agents, mark deleted and retired ones, and free numbers past their grace or idle too long. */
   reconcile(): AgentRosterReconcileResult {
     const registry = rosterDirectory(this.options.registry());
     const now = this.now();
+    const activeWindowMs = this.currentActiveWindowMs();
+    const idleFreeMs = this.currentIdleFreeMs();
     const endpointActivity = endpointActivityByAgent(registry, now);
     return this.options.store.transaction(() => {
       const state = this.load();
@@ -282,14 +312,14 @@ export class AgentRosterService {
         if (agent && !isRosterRetiredAgent(agent)) {
           const seenAt = agentActivityAt(registry, row.agentId, agent, endpointActivity, now).activeAt;
           const activeAt = this.latestActivity(row, seenAt);
-          if (now - Math.max(activeAt, row.assignedAt) >= this.idleFreeMs) {
+          if (now - Math.max(activeAt, row.assignedAt) >= idleFreeMs) {
             this.removeAgent(state, row.agentId);
             this.seenActivity.delete(row.agentId);
             result.freed.push({ agentId: row.agentId, number: row.number, reason: "idle" });
             continue;
           }
           this.seenActivity.set(row.agentId, activeAt);
-          if (row.source === "auto" && now - Math.max(activeAt, row.assignedAt) >= this.activeWindowMs) {
+          if (row.source === "auto" && now - Math.max(activeAt, row.assignedAt) >= activeWindowMs) {
             reclaimable.push({ agentId: row.agentId, number: row.number, activeAt, stale: agent.metadata?.["staleLocalRegistration"] === true });
           }
           const project = rosterProjectNameForAgent(agent);
@@ -750,7 +780,7 @@ export class AgentRosterService {
     now: number,
     endpointActivity: ReadonlyMap<string, number>,
   ): Array<{ agentId: string; agent: RosterAgent; firstSeenAt: number; activeAt: number }> {
-    const cutoff = now - this.activeWindowMs;
+    const cutoff = now - this.currentActiveWindowMs();
     const newcomers: Array<{ agentId: string; agent: RosterAgent; firstSeenAt: number; activeAt: number }> = [];
     for (const [agentId, agent] of Object.entries(registry.agents)) {
       if (state.agents.has(agentId) || isRosterRetiredAgent(agent)) continue;

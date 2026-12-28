@@ -103,6 +103,7 @@ export async function handleWorkRoute(ctx: BrokerRouteContext): Promise<boolean>
         ...(url.searchParams.has("perColumn") && { perColumn: Number(url.searchParams.get("perColumn")) }),
         ...(url.searchParams.has("column") && { column: url.searchParams.get("column")! }),
         ...(url.searchParams.has("cursor") && { cursor: url.searchParams.get("cursor")! }),
+        ...((url.searchParams.get("includeDormant") === "1" || url.searchParams.get("includeDormant") === "true") && { includeDormant: true }),
         limit: parseLimit(url),
       }));
     } catch (error) {

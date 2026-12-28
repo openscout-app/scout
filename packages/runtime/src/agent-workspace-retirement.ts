@@ -57,13 +57,17 @@ export type WorktreeRetirementSettings = {
 
 export function resolveWorktreeRetirementSettings(
   config: OpenScoutUserConfig = loadUserConfig(),
+  fallbackIdleHours = DEFAULT_WORKTREE_RETIRE_IDLE_HOURS,
 ): WorktreeRetirementSettings {
-  const hours = Number(config.worktreeRetireIdleHours);
+  const explicitHours = Number(config.worktreeRetireIdleHours);
+  const fallback = Number.isFinite(fallbackIdleHours) && fallbackIdleHours > 0
+    ? fallbackIdleHours
+    : DEFAULT_WORKTREE_RETIRE_IDLE_HOURS;
   return {
     enabled: config.worktreeRetire !== "off",
-    idleHours: Number.isFinite(hours) && hours > 0
-      ? Math.max(MIN_WORKTREE_RETIRE_IDLE_HOURS, hours)
-      : DEFAULT_WORKTREE_RETIRE_IDLE_HOURS,
+    idleHours: Number.isFinite(explicitHours) && explicitHours > 0
+      ? Math.max(MIN_WORKTREE_RETIRE_IDLE_HOURS, explicitHours)
+      : Math.max(MIN_WORKTREE_RETIRE_IDLE_HOURS, fallback),
   };
 }
 
