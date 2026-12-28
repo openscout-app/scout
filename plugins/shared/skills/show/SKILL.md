@@ -35,6 +35,7 @@ Call `show` directly with:
 - `caption`: 1–2 sentences of context
 - `questions`: concrete open decisions for the operator (when relevant)
 - `audience`: `pair` | `review` | `social`
+- `currentDirectory`: absolute path of your project or worktree, when the MCP server may have started somewhere else (relative paths resolve from it, and files must be inside it)
 
 Re-showing the same path creates a new version automatically.
 
