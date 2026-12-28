@@ -8,6 +8,9 @@ In MCP, the default `search` tool discovers agents, hosts, observed sessions
 and rooms by metadata. For past conversation **content**, use the CLI or the
 optional `sessions` group's `session_search` tool. Neither query warms the index.
 
+Never resume or send an ask directly to a frozen ID from `base-session.json`.
+Use the agent launcher to fork the base, then resume only the fork for follow-ups.
+
 ## When to use it
 
 | Need | Prefer |
