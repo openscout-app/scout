@@ -4407,6 +4407,8 @@ describe("web db query fleet", () => {
       expect(live).toMatchObject({
         task: acknowledgedAsk!.task, harness: acknowledgedAsk!.harness,
         startedAt: acknowledgedAsk!.startedAt, status: "working",
+        // A phone that tracks this run or its conversation matches on these.
+        flightId: "flight-ack", conversationId: "c.conv-1",
       });
       expect(acknowledgedAsk).toMatchObject({
         invocationId: "inv-ack",

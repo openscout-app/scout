@@ -17,8 +17,8 @@ import type { SQLQueryBindings } from "bun:sqlite";
 import { resolveOperatorName } from "@openscout/runtime/config";
 
 import { db, spineDb } from "./internal/db.ts";
-import { jsonBoolean, normalizeTimestampMs } from "./internal/parse.ts";
-import { compact } from "./internal/paths.ts";
+import { jsonBoolean, normalizeTimestampMs, parseJson } from "./internal/parse.ts";
+import { compact, resolveHarnessSessionId } from "./internal/paths.ts";
 import {
   agentFlightPhaseFromFlightState,
   isStaleActiveFlight,
@@ -956,9 +956,54 @@ export function queryOperatorAttentionRows(limit = 48): Array<{
 // to a connection and changes on other connections' commits (ours is read-only).
 const emptyLivePage = new WeakMap<ReturnType<typeof db>, { version: number; requester: string }>();
 
+type LiveFleetRow = FlightStatusRow
+  & Pick<FleetAskRow, "invocation_id" | "target_agent_id" | "conversation_id" | "task" | "status_ts" | "harness">
+  & {
+    workspace_root: string | null;
+    endpoint_transport: string | null;
+    endpoint_session_id: string | null;
+    endpoint_metadata_json: string | null;
+  };
+
+export type LiveFleetRun = Pick<
+  WebFleetAsk,
+  "invocationId" | "flightId" | "agentId" | "conversationId" | "task" | "harness" | "startedAt" | "updatedAt"
+> & {
+  /** "queued" is a flight that was accepted but hasn't started. */
+  status: "queued" | "working";
+  workspaceRoot: string | null;
+  /** The harness's own id for the session the run is in, when it is known. */
+  sessionId: string | null;
+};
+
+function projectLiveFleetRuns(rows: LiveFleetRow[]): LiveFleetRun[] {
+  const runs: LiveFleetRun[] = [];
+  let active = 0;
+  for (const row of rows) {
+    const { status } = flightStatus(row);
+    if (status !== "queued" && status !== "working") continue;
+    if (++active > 100) break;
+    // An invocation without a flight reads as queued for good: not live work.
+    if (!row.flight_id) continue;
+    runs.push({
+      status, invocationId: row.invocation_id, flightId: row.flight_id, agentId: row.target_agent_id,
+      conversationId: row.conversation_id,
+      sessionId: resolveHarnessSessionId(
+        row.endpoint_transport,
+        row.endpoint_session_id,
+        parseJson<Record<string, unknown>>(row.endpoint_metadata_json, {}),
+      ),
+      task: row.task, harness: row.harness, workspaceRoot: row.workspace_root,
+      startedAt: normalizeTimestampMs(row.started_at ?? row.created_at),
+      updatedAt: normalizeTimestampMs(row.status_ts ?? row.started_at ?? row.created_at) ?? Date.now(),
+    });
+  }
+  return runs;
+}
+
 /** Same candidate window, ordering and flight semantics as the phone, without
  * fetching the completed list, attention cards or message activity feed. */
-export function liveFleetRuns() {
+export function liveFleetRuns(): LiveFleetRun[] {
   const ids = fleetRequesterIds();
   const spine = spineDb();
   if (spine) {
@@ -969,6 +1014,7 @@ export function liveFleetRuns() {
       `SELECT
          inv.id AS invocation_id,
          f.target_actor_id AS target_agent_id,
+         inv.conversation_id,
          COALESCE(json_extract(inv.data_json, '$.task'), '') AS task,
          inv.created_at,
          f.id AS flight_id,
@@ -980,7 +1026,10 @@ export function liveFleetRuns() {
          NULL AS status_kind,
          f.updated_at AS status_ts,
          json_extract(ep.data_json, '$.harness') AS harness,
-         COALESCE(json_extract(ep.data_json, '$.projectRoot'), json_extract(ep.data_json, '$.cwd')) AS workspace_root
+         COALESCE(json_extract(ep.data_json, '$.projectRoot'), json_extract(ep.data_json, '$.cwd')) AS workspace_root,
+         json_extract(ep.data_json, '$.transport') AS endpoint_transport,
+         json_extract(ep.data_json, '$.sessionId') AS endpoint_session_id,
+         json_extract(ep.data_json, '$.metadata') AS endpoint_metadata_json
        FROM flight f
        JOIN invocation inv ON inv.id = f.invocation_id
        LEFT JOIN endpoint ep ON ep.id = (
@@ -993,25 +1042,9 @@ export function liveFleetRuns() {
          AND inv.requester_id IN (${sqlPlaceholders(ids.length)})
        ORDER BY COALESCE(f.started_at, inv.created_at) DESC
        LIMIT 300`,
-    ).all(...ids) as Array<
-      FlightStatusRow & Pick<FleetAskRow, "invocation_id" | "target_agent_id" | "task" | "status_ts" | "harness">
-      & { workspace_root: string | null }
-    >;
+    ).all(...ids) as LiveFleetRow[];
     if (!rows.length) emptyLivePage.set(spine, { version, requester: ids[0]! });
-    const runs = [];
-    let active = 0;
-    for (const row of rows) {
-      const { status } = flightStatus(row);
-      if (status !== "queued" && status !== "working") continue;
-      if (++active > 100) break;
-      if (status === "working") runs.push({
-        status: "working" as const, invocationId: row.invocation_id, agentId: row.target_agent_id,
-        task: row.task, harness: row.harness, workspaceRoot: row.workspace_root,
-        startedAt: normalizeTimestampMs(row.started_at ?? row.created_at),
-        updatedAt: normalizeTimestampMs(row.status_ts ?? row.started_at ?? row.created_at) ?? Date.now(),
-      });
-    }
-    return runs;
+    return projectLiveFleetRuns(rows);
   }
 
   const connection = db();
@@ -1019,36 +1052,22 @@ export function liveFleetRuns() {
   const empty = emptyLivePage.get(connection);
   if (empty?.version === version && empty.requester === ids[0]) return [];
   const rows = connection.prepare(`${recentAskPage(ids)}
-     SELECT inv.id AS invocation_id, inv.target_agent_id, inv.task, inv.created_at,
+     SELECT inv.id AS invocation_id, inv.target_agent_id, inv.conversation_id, inv.task, inv.created_at,
        inv.flight_id, inv.state AS flight_state, inv.started_at,
        json_extract(inv.flight_metadata_json, '$.dispatchOutcome.status') AS dispatch_outcome_status,
        json_extract(inv.flight_metadata_json, '$.requesterTimedOut') AS requester_timed_out,
        json_extract(inv.flight_metadata_json, '$.timeoutScope') AS timeout_scope,
        latest_ai.kind AS status_kind, latest_ai.ts AS status_ts,
-       ep.harness, COALESCE(ep.project_root, ep.cwd) AS workspace_root
+       ep.harness, COALESCE(ep.project_root, ep.cwd) AS workspace_root,
+       ep.transport AS endpoint_transport, ep.session_id AS endpoint_session_id,
+       ep.metadata_json AS endpoint_metadata_json
      FROM recent_invocations recent
      JOIN invocations inv ON inv.id = recent.id
      ${askStatusAndEndpoint(true)}
      WHERE inv.state IN ('queued','waking','running','waiting') OR inv.state IS NULL
-     ORDER BY recent.activity_at DESC LIMIT 300`).all(...ids, 300) as Array<
-       FlightStatusRow & Pick<FleetAskRow, "invocation_id" | "target_agent_id" | "task" | "status_ts" | "harness">
-       & { workspace_root: string | null }
-     >;
+     ORDER BY recent.activity_at DESC LIMIT 300`).all(...ids, 300) as LiveFleetRow[];
   if (!rows.length) emptyLivePage.set(connection, { version, requester: ids[0]! });
-  const runs = [];
-  let active = 0;
-  for (const row of rows) {
-    const { status } = flightStatus(row);
-    if (status !== "queued" && status !== "working") continue;
-    if (++active > 100) break;
-    if (status === "working") runs.push({
-      status: "working" as const, invocationId: row.invocation_id, agentId: row.target_agent_id,
-      task: row.task, harness: row.harness, workspaceRoot: row.workspace_root,
-      startedAt: normalizeTimestampMs(row.started_at ?? row.created_at),
-      updatedAt: normalizeTimestampMs(row.status_ts ?? row.started_at ?? row.created_at) ?? Date.now(),
-    });
-  }
-  return runs;
+  return projectLiveFleetRuns(rows);
 }
 
 export function queryFleet(opts?: {

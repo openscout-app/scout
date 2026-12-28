@@ -43,12 +43,31 @@ Relative to `packages/pairing/src/core`:
 - `pairing/runtime/runtime.ts` dynamically imports only the selected adapter
   from 12 factories, including `devin-acp` (#1007).
 - `pairing/runtime/bridge/live-activity.ts` skips reads without tokens,
-  coalesces event bursts and suppresses unchanged content (#1006).
+  coalesces event bursts and suppresses unchanged content (#1006). One read
+  serves every phone; `live-activity-read.ts` opens at most 8 tracked harness
+  sessions that no run or ask accounts for, and holds each answer for 15 s.
 - `mobile/service.ts` reuses the relay ranking index when hydrating the
   selected agent page (#1010).
 - `pairing/runtime/bridge/socket-pressure.ts` sets a 4 MiB WebSocket limit.
   Pace producers at the 2 MiB high watermark and resume at or below 1 MiB.
   Never resend a frame Bun already queued (#1023).
+
+## Live Activity scope
+
+A Live Activity shows the work its phone tracks, not everything on the host.
+
+- `mobile.liveActivitySync` takes `tracked`: up to 32 items, each with any of
+  `flightId`, `conversationId`, `sessionId` and `harness`. The host counts and
+  pushes only matching runs and asks. An empty list matches nothing.
+- An app that sends no list keeps the whole-host summary on an activity it
+  already shows. The host never starts one for it: a push-to-start token is
+  used only when it carries tracked items.
+- When tracked work is done, the last push shows it as finished and ends the
+  activity after 5 minutes. With `shared: true` another host pushes to the same
+  activity, so this host updates it and never ends it.
+- `mobile.liveActivityState` returns the same summary for an open app, and
+  which tracked items are live. `complete: false` means a session could not be
+  read; do not treat it as finished.
 
 ## Consent and ingress
 
