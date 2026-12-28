@@ -150,6 +150,28 @@ node scripts/release-notes.mjs <version>
 `scripts/release-notes.test.mjs` fails when a section from 0.5.1 on has no
 headline bullet.
 
+## 0.12.2 crew watchers, mobile roster projection, and Codex voice history
+
+Scout 0.12.2 adds change-gated crew watcher setups for projects and missions,
+projects paired mobile agent rosters in bounded pages with opt-in relay timing
+traces, replays Codex realtime voice transcripts and promoted Markdown in
+session history, adds an opt-in Cursor cloud sandbox adapter with idempotent
+cloud-start and Session Hub command retry deduplication, introduces host
+lifecycle dormancy, two-tier endpoint pruning, sleep reconciliation, and idle
+Claude `tmux` worker retirement, batches cold Home reads, retries missed Codex
+bundle probes, and surfaces classifier review holds and stale permission hooks.
+Install with `bun add -g @openscout/scout`.
+
+### What's changed
+
+* Add crew watchers, mobile roster projection, and Codex voice history
+* Wake crew watcher setups only when repository or mission facts change
+* Project paired mobile agent rosters in bounded pages and trace reads
+* Replay Codex voice transcripts and promoted Markdown in session history
+* Add an opt-in Cursor cloud sandbox adapter and deduplicate slow starts
+* Reconcile sleeping endpoints, relay-agent dormancy, and idle reapers
+* Batch cold Home reads, retry Codex bundle probes, and preview hook drift
+
 ## 0.12.1 unified Antigravity setup, inline MCP App cards, and cloud sessions
 
 Scout 0.12.1 unifies the Antigravity plugin and disk-projected session
