@@ -151,7 +151,7 @@ function entrypointFromServeOutput(output: IrohBridgeServeOutput): IrohMeshEntry
       channel: "iroh",
       peer: "the local openscout-iroh-bridge binary",
       reason: "it did not advertise post-quantum QUIC enforcement (postQuantum: true)",
-      upgrade: "rebuild or reinstall openscout-iroh-bridge from Scout 0.7.2 or newer",
+      upgrade: "rebuild or reinstall openscout-iroh-bridge from a current Scout checkout",
     });
   }
   if (!output.endpointId?.trim()) {

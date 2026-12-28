@@ -501,7 +501,7 @@ describe("Scout 0.7.2 node-card policy", () => {
     expect(verifySignedNodeCard(card)).toBe(false);
     expect(verifySignedNodeCard(card, Date.now(), { requirePostQuantum: false })).toBe(true);
     expect(nodeCardPostQuantumRefusal(card)?.message)
-      .toBe("peer_not_post_quantum: Scout 0.7.0 on Mac (n) is not post-quantum (its node card has no ML-DSA-65 key); it must upgrade to Scout 0.7.2 or newer: run `scout update` on that machine.");
+      .toBe("peer_not_post_quantum: Scout 0.7.0 on Mac (n) is not post-quantum (its node card has no ML-DSA-65 key); it must upgrade to a post-quantum Scout release: run `scout update` on that machine.");
     const previous = process.env.OPENSCOUT_ALLOW_CLASSICAL_CRYPTO;
     process.env.OPENSCOUT_ALLOW_CLASSICAL_CRYPTO = "1";
     try {

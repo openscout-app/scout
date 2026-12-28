@@ -3,7 +3,7 @@
  * mesh TLS, mesh request and node-card signatures, phone pairing (Noise),
  * sealed push content and Scout Hub chunks.
  *
- * From Scout 0.7.2 every channel is post-quantum by default. A peer, phone or
+ * Every channel is post-quantum by default. A peer, phone or
  * reporter that can only do classical cryptography is refused with the code
  * `peer_not_post_quantum` and a message that names what to upgrade. Refusals
  * are kept in memory so `scout hosts`, `scout mesh doctor` and the runtime's
@@ -15,9 +15,6 @@
  */
 
 export const PEER_NOT_POST_QUANTUM = "peer_not_post_quantum" as const;
-
-/** The first Scout release that refuses classical-only peers. */
-export const POST_QUANTUM_MIN_SCOUT_VERSION = "0.7.2";
 
 /** The emergency switch that re-enables classical fallbacks. */
 export const ALLOW_CLASSICAL_CRYPTO_ENV = "OPENSCOUT_ALLOW_CLASSICAL_CRYPTO";
@@ -36,7 +33,7 @@ export const MESH_TLS_POST_QUANTUM_GROUP = "X25519MLKEM768";
 /** Groups offered only when the emergency switch is on. */
 const MESH_TLS_CLASSICAL_FALLBACK_GROUPS = "X25519MLKEM768:X25519:P-256:P-384";
 
-/** How a pre-0.7.2 Scout is brought up to date on its own machine. */
+/** How an older classical-only Scout is brought up to date on its own machine. */
 export const POST_QUANTUM_UPGRADE_COMMAND = "scout update";
 
 export type PostQuantumChannel =
@@ -81,8 +78,7 @@ export function allowClassical(
     warnedChannels.add(channel);
     warn(
       `[openscout-runtime] WARNING: ${ALLOW_CLASSICAL_CRYPTO_ENV}=1 — ${channel} accepts classical (non-post-quantum) peers. `
-      + "Use this only in an emergency, and unset it once every peer runs Scout "
-      + `${POST_QUANTUM_MIN_SCOUT_VERSION} or newer.`,
+      + "Use this only in an emergency, and unset it once every peer runs a post-quantum Scout release.",
     );
   }
   return true;
@@ -112,31 +108,16 @@ export type PeerNotPostQuantumDetail = {
   reason: string;
   /** The command that fixes it, and where it is run. */
   upgrade?: string;
-  /** What it must become; defaults to "Scout 0.7.2 or newer". */
+  /** What it must become; defaults to "a post-quantum Scout release". */
   requirement?: string;
 };
-
-function versionAtLeast(version: string, minimum: string): boolean {
-  const parse = (value: string) => value.replace(/^v/, "").split(/[.-]/).slice(0, 3).map((part) => Number.parseInt(part, 10) || 0);
-  const [a, b] = [parse(version), parse(minimum)];
-  for (let index = 0; index < 3; index += 1) {
-    if (a[index]! !== b[index]!) return a[index]! > b[index]!;
-  }
-  return true;
-}
 
 /** One sentence the operator can act on. Always starts with the code. */
 export function peerNotPostQuantumMessage(detail: PeerNotPostQuantumDetail): string {
   const who = detail.peerVersion ? `Scout ${detail.peerVersion} on ${detail.peer}` : detail.peer;
-  // A peer already on a post-quantum release that still has no key is running
-  // an identity minted before 0.7.2; restarting its runtime attaches one.
-  if (!detail.upgrade && detail.peerVersion && versionAtLeast(detail.peerVersion, POST_QUANTUM_MIN_SCOUT_VERSION)) {
-    return `${PEER_NOT_POST_QUANTUM}: ${who} has not published a post-quantum key yet (${detail.reason}); `
-      + "run `scout restart` on that machine so its runtime attaches one, then retry.";
-  }
   const upgrade = detail.upgrade
     ?? `run \`${POST_QUANTUM_UPGRADE_COMMAND}\` on that machine`;
-  const requirement = detail.requirement ?? `Scout ${POST_QUANTUM_MIN_SCOUT_VERSION} or newer`;
+  const requirement = detail.requirement ?? "a post-quantum Scout release";
   return `${PEER_NOT_POST_QUANTUM}: ${who} is not post-quantum (${detail.reason}); `
     + `it must upgrade to ${requirement}: ${upgrade}.`;
 }
@@ -233,7 +214,6 @@ export type PostQuantumPrimitivePosture = {
 export type PostQuantumStatus = {
   /** True unless the emergency switch is on. */
   strict: boolean;
-  minimumPeerVersion: string;
   meshTlsGroups: string;
   /** Exact cryptographic primitives enforced on every channel. */
   primitives: PostQuantumPrimitivePosture;
@@ -278,7 +258,6 @@ export function postQuantumStatus(env: Env = process.env, now: number = Date.now
   const strict = !classical;
   return {
     strict,
-    minimumPeerVersion: POST_QUANTUM_MIN_SCOUT_VERSION,
     meshTlsGroups: classical ? MESH_TLS_CLASSICAL_FALLBACK_GROUPS : MESH_TLS_POST_QUANTUM_GROUP,
     primitives: postQuantumPrimitives(strict),
     ...(permanent

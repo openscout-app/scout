@@ -307,20 +307,20 @@ export function doctorPostQuantumCheck(
   const name = "post-quantum" as const;
   if (!listing) return { name, state: "inconclusive", detail: brief(`Trusted peers unavailable${error ? `: ${error}` : ""}.`), next: "scout mesh doctor" };
   const pq = listing.postQuantum;
-  if (!pq) return { name, state: "inconclusive", detail: "The runtime does not report a post-quantum posture; it predates Scout 0.7.2.", next: "scout update" };
+  if (!pq) return { name, state: "inconclusive", detail: "The runtime does not report a post-quantum posture.", next: "scout update" };
   const missing = postQuantumWarnings({
     ...pq,
     peersWithoutPqKey: listing.peers.filter((peer) => !peer.revokedAt && peer.postQuantum === false).map((peer) => peer.label),
   });
   if (!pq.strict) {
-    return { name, state: "impaired", detail: brief(missing[0]!), next: `unset ${pq.classicalAllowedBy?.split("=")[0] ?? "OPENSCOUT_ALLOW_CLASSICAL_CRYPTO"} and restart Scout once every peer runs ${pq.minimumPeerVersion}+` };
+    return { name, state: "impaired", detail: brief(missing[0]!), next: `unset ${pq.classicalAllowedBy?.split("=")[0] ?? "OPENSCOUT_ALLOW_CLASSICAL_CRYPTO"} and restart Scout once every peer runs a post-quantum Scout release` };
   }
   if (pq.refusals.length > 0) {
     return { name, state: "impaired", detail: brief(pq.refusals[0]!.message + (pq.refusals.length > 1 ? ` (+${pq.refusals.length - 1} more)` : "")), next: "scout mesh doctor" };
   }
   return {
     name, state: "working",
-    detail: brief(`Post-quantum only: mesh TLS ${pq.meshTlsGroups ?? "X25519MLKEM768"}, hybrid ML-DSA-65 signatures, pairing, push and hub; peers older than Scout ${pq.minimumPeerVersion} are refused.${missing.length ? " " + missing.join(" ") : ""}`),
+    detail: brief(`Post-quantum only: mesh TLS ${pq.meshTlsGroups ?? "X25519MLKEM768"}, hybrid ML-DSA-65 signatures, pairing, push and hub; classical-only peers are refused.${missing.length ? " " + missing.join(" ") : ""}`),
   };
 }
 

@@ -254,7 +254,7 @@ describe("peer request signing", () => {
       expect(result.ok).toBe(false);
       if (!result.ok) {
         expect(result.reason).toStartWith("peer_not_post_quantum: old-mac (");
-        expect(result.reason).toContain("Scout 0.7.2 or newer: run `scout update` on that machine");
+        expect(result.reason).toContain("a post-quantum Scout release: run `scout update` on that machine");
       }
     });
 
