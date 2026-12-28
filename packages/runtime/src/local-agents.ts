@@ -4965,9 +4965,104 @@ export async function listRelayAgentTmuxSessionOwners(): Promise<Map<string, str
   return owners;
 }
 
+export async function markRelayAgentOverridesInactive(
+  agentIds: Iterable<string>,
+  inactiveAt = Date.now(),
+): Promise<number> {
+  const targets = new Set(agentIds);
+  if (targets.size === 0) return 0;
+  const overrides = await readRelayAgentOverrides();
+  let updated = 0;
+  for (const agentId of targets) {
+    const existing = overrides[agentId];
+    if (!existing || typeof existing.inactiveAt === "number") continue;
+    overrides[agentId] = { ...existing, inactiveAt };
+    updated += 1;
+  }
+  if (updated > 0) {
+    await writeRelayAgentOverrides(overrides);
+  }
+  return updated;
+}
+
+export async function clearRelayAgentOverrideInactive(agentId: string): Promise<boolean> {
+  const cleanId = agentId.trim();
+  if (!cleanId) return false;
+  const overrides = await readRelayAgentOverrides();
+  const existing = overrides[cleanId];
+  if (!existing || typeof existing.inactiveAt !== "number") return false;
+  const next = { ...existing };
+  delete next.inactiveAt;
+  overrides[cleanId] = next;
+  await writeRelayAgentOverrides(overrides);
+  return true;
+}
+
+function isProtectedRelayAgentOverride(
+  agentId: string,
+  override: RelayAgentOverride,
+  coreAgentIds: ReadonlySet<string>,
+): boolean {
+  if (override.source === "manifest") return true;
+  if (coreAgentIds.has(agentId) || (override.definitionId && coreAgentIds.has(override.definitionId))) return true;
+  if (typeof override.systemPrompt === "string" && override.systemPrompt.trim().length > 0) return true;
+  if (typeof override.projectConfigPath === "string" && override.projectConfigPath.trim().length > 0) return true;
+  if (override.threading !== undefined) return true;
+  return false;
+}
+
+/**
+ * Two-tier pruning for dormant `relay-agents.json` entries:
+ * 1. Immediate prune for dormant uncustomized non-manifest entries whose cwd
+ *    no longer exists on disk (respawn into a deleted directory cannot succeed).
+ * 2. Retention prune for dormant uncustomized manual entries past
+ *    `retentionDays` after `inactiveAt`.
+ * Manifest agents, core agents, and operator-customized entries stay dormant
+ * indefinitely so they remain respawnable on demand.
+ */
+export async function pruneDormantRelayAgentOverrides(input: {
+  now?: number;
+  retentionDays: number;
+  coreAgentIds?: ReadonlySet<string>;
+  excludeAgentIds?: ReadonlySet<string>;
+  exists?: (path: string) => boolean;
+}): Promise<{ prunedMissingCwd: string[]; prunedRetention: string[] }> {
+  const now = input.now ?? Date.now();
+  const coreAgentIds = input.coreAgentIds ?? new Set<string>();
+  const excluded = input.excludeAgentIds ?? new Set<string>();
+  const pathExists = input.exists ?? existsSync;
+  const retentionMs = input.retentionDays > 0 ? input.retentionDays * 24 * 60 * 60_000 : null;
+  const overrides = await readRelayAgentOverrides();
+  const prunedMissingCwd: string[] = [];
+  const prunedRetention: string[] = [];
+
+  for (const [agentId, override] of Object.entries(overrides)) {
+    if (excluded.has(agentId)) continue;
+    if (typeof override.inactiveAt !== "number") continue;
+    if (isProtectedRelayAgentOverride(agentId, override, coreAgentIds)) continue;
+
+    const cwd = (override.runtime?.cwd || override.projectRoot || "").trim();
+    if (cwd && !pathExists(cwd)) {
+      delete overrides[agentId];
+      prunedMissingCwd.push(agentId);
+      continue;
+    }
+
+    if (retentionMs !== null && override.source === "manual" && now - override.inactiveAt >= retentionMs) {
+      delete overrides[agentId];
+      prunedRetention.push(agentId);
+    }
+  }
+
+  if (prunedMissingCwd.length > 0 || prunedRetention.length > 0) {
+    await writeRelayAgentOverrides(overrides);
+  }
+  return { prunedMissingCwd, prunedRetention };
+}
+
 export async function loadRegisteredLocalAgentBindings(
   nodeId: string,
-  options: { ensureOnline?: boolean; agentIds?: string[]; harness?: AgentHarness; includeArchived?: boolean } = {},
+  options: { ensureOnline?: boolean; agentIds?: string[]; harness?: AgentHarness; includeArchived?: boolean; includeInactive?: boolean } = {},
 ): Promise<LocalAgentBinding[]> {
   const [registry, overrides] = await Promise.all([
     readLocalAgentRegistry(),
@@ -4977,6 +5072,7 @@ export async function loadRegisteredLocalAgentBindings(
   const selectedEntries = Object.entries(registry).filter(([agentId]) => {
     if (requestedAgentIds.size > 0) return requestedAgentIds.has(agentId);
     if (!options.includeArchived && typeof overrides[agentId]?.archivedAt === "number") return false;
+    if (!options.includeInactive && typeof overrides[agentId]?.inactiveAt === "number") return false;
     return true;
   });
 
@@ -5051,9 +5147,11 @@ export async function ensureLocalAgentBindingOnline(
   const registeredBinding = (await loadRegisteredLocalAgentBindings(nodeId, {
     agentIds: [agentId],
     ensureOnline: true,
+    includeInactive: true,
     harness: options.harness,
   }))[0];
   if (registeredBinding) {
+    await clearRelayAgentOverrideInactive(agentId).catch(() => false);
     return registeredBinding;
   }
 
@@ -5097,6 +5195,9 @@ export async function ensureLocalAgentBindingOnline(
     agentId,
     recordForHarness(localAgentRecordFromRelayAgentOverride(agentId, override), options.harness),
   );
+  if (typeof override.inactiveAt === "number") {
+    await clearRelayAgentOverrideInactive(agentId).catch(() => false);
+  }
 
   return buildLocalAgentBinding(
     agentId,

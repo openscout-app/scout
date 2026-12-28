@@ -1,6 +1,15 @@
 // Must stay the first import: materializes OPENSCOUT_INSTANCE before any module reads paths/ports.
 import { openScoutCheckoutInstanceDefault, openScoutInstanceBootstrap } from "./instance-checkout-bootstrap.js";
-import { actorDirectory, agentDirectory, endpointCandidates, endpointDirectory, registryValues } from "./registry.js";
+import {
+  actorDirectory,
+  agentDirectory,
+  endpointCandidates,
+  endpointDirectory,
+  isAgentOnActiveField,
+  isEndpointOnActiveField,
+  registryValues,
+  trueMetadataActivityAt,
+} from "./registry.js";
 import type { ScoutAttribution } from "@openscout/protocol";
 import { createSteerRecorder, forwardedSteerReceipt, SqliteSteerIdempotencyStore, type SteerOptions, type SteerReceipt, type SteerResult } from "./broker-steer.js";
 import { LineageProjectionService } from "./lineage/index.js";
@@ -277,9 +286,15 @@ import { BrokerLocalAgentSyncService } from "./broker-local-agent-sync-service.j
 import { createRelayAgentRegistrySignatureReader } from "./relay-agent-registry-signature.js";
 import { relayEndpointsTakingObservation, relayObservationCandidates } from "./relay-endpoint-session-observation.js";
 import {
+  DEFAULT_FIELD_INACTIVITY_SWEEP_INTERVAL_MS,
+  FieldInactivityReaper,
+} from "./broker-field-inactivity-reaper.js";
+import {
+  activeFlightForAgent,
   DEFAULT_CARDLESS_SESSION_IDLE_TTL_MS,
   canResumeOneOffTmuxWorker,
   isOneOffReaperEndpoint,
+  lastAgentFlightActivity,
 } from "./broker-cardless-session-reaper.js";
 import { DEFAULT_MAX_IDLE_WORKERS, idleStdioWorkers } from "./broker-stdio-session-reaper.js";
 import {
@@ -321,6 +336,9 @@ import {
   listScoutLaunchedTmuxActivity,
   observeLocalAgentEndpointSession,
   loadRegisteredLocalAgentBindings,
+  markRelayAgentOverridesInactive,
+  pruneDormantRelayAgentOverrides,
+  pruneOneTimeLocalAgentCards,
   reattachTmuxPermission,
   shutdownLocalSessionEndpoint,
   shouldDisableGeneratedCodexEndpoint,
@@ -3078,6 +3096,139 @@ const relayAgentReaper = new RelayAgentSessionReaper({
   reconcileLeases: ({ liveSessionNames, owners }) => {
     reconcileRelayAgentProcessLeases({ liveSessionNames, owners });
   },
+  log: (message) => console.log(message),
+  warn: (message) => console.warn(message),
+});
+
+const fieldInactivitySweepIntervalMs = Number.parseInt(
+  process.env.OPENSCOUT_FIELD_INACTIVITY_SWEEP_INTERVAL_MS ?? String(DEFAULT_FIELD_INACTIVITY_SWEEP_INTERVAL_MS),
+  10,
+);
+const fieldInactivityReaper = new FieldInactivityReaper({
+  nodeId,
+  snapshot: () => runtime.peek(),
+  exemptAgentIds: () => new Set([
+    ...nodeLocalProductAgentIds,
+    ...configuredCoreAgentIds,
+    operatorActorId,
+    systemActor.id,
+  ]),
+  attachedTmuxSessions: async () => {
+    const probe = await tmuxSessionsProbe.for({}).fresh({ maxAgeMs: 15_000 }).catch(() => null);
+    if (!probe || probe.error || !probe.value) return new Set<string>();
+    return new Set(probe.value.filter((session) => session.attached > 0).map((session) => session.name));
+  },
+  actorCreatedAtById: () => {
+    try {
+      return sharedControlPlaneStore?.actorCreatedAtById();
+    } catch {
+      return undefined;
+    }
+  },
+  isEndpointLive: (endpoint) =>
+    endpoint.state !== "offline"
+    && endpoint.state !== "stopped"
+    && (endpoint.metadata?.placement === "attached" || endpoint.metadata?.placement === "foreground")
+    && isLocalAgentEndpointAlive(endpoint),
+  markAgentDormant: async (agentId, inactiveAt, cutoff) => {
+    const current = runtime.peek();
+    const agent = current.agents[agentId];
+    if (!agent || !isAgentOnActiveField(agent)) return false;
+    if (Object.values(current.flights).some((flight) => activeFlightForAgent(flight, agentId))) return false;
+    const endpoints = Object.values(current.endpoints).filter((ep) => ep.agentId === agentId && ep.nodeId === nodeId);
+    const latest = Math.max(
+      trueMetadataActivityAt(agent.metadata, { now: inactiveAt }),
+      lastAgentFlightActivity(current, agentId),
+      ...endpoints.map((ep) => trueMetadataActivityAt(ep.metadata, { now: inactiveAt })),
+    );
+    if (latest > cutoff) return false;
+    for (const endpoint of endpoints) {
+      if (endpoint.state !== "offline" && endpoint.state !== "stopped") {
+        await shutdownLocalSessionEndpoint(endpoint).catch(() => {});
+      }
+      await persistEndpoint({
+        ...endpoint,
+        state: "offline",
+        metadata: {
+          ...(endpoint.metadata ?? {}),
+          inactiveAt,
+        },
+      });
+    }
+    await upsertAgentDurably({
+      ...agent,
+      metadata: {
+        ...(agent.metadata ?? {}),
+        inactiveAt,
+      },
+    });
+    return true;
+  },
+  retireOneTimeAgent: async (agentId, retiredAt, cutoff) => {
+    const current = runtime.peek();
+    const agent = current.agents[agentId];
+    if (!agent || !isAgentOnActiveField(agent)) return false;
+    if (Object.values(current.flights).some((flight) => activeFlightForAgent(flight, agentId))) return false;
+    const endpoints = Object.values(current.endpoints).filter((ep) => ep.agentId === agentId && ep.nodeId === nodeId);
+    const latest = Math.max(
+      trueMetadataActivityAt(agent.metadata, { now: retiredAt }),
+      lastAgentFlightActivity(current, agentId),
+      ...endpoints.map((ep) => trueMetadataActivityAt(ep.metadata, { now: retiredAt })),
+    );
+    if (latest > cutoff) return false;
+    for (const endpoint of endpoints) {
+      if (endpoint.state !== "offline" && endpoint.state !== "stopped") {
+        await shutdownLocalSessionEndpoint(endpoint).catch(() => {});
+      }
+      await persistEndpoint({
+        ...endpoint,
+        state: "stopped",
+        metadata: {
+          ...(endpoint.metadata ?? {}),
+          retiredFromFleet: true,
+          retiredAt,
+        },
+      });
+    }
+    await upsertAgentDurably({
+      ...agent,
+      metadata: {
+        ...(agent.metadata ?? {}),
+        retiredFromFleet: true,
+        retiredAt,
+      },
+    });
+    return true;
+  },
+  stopCardlessEndpoint: async (endpointId, inactiveAt, cutoff) => {
+    const current = runtime.peek();
+    const endpoint = current.endpoints[endpointId];
+    if (!endpoint || !isEndpointOnActiveField(endpoint)) return false;
+    if (Object.values(current.flights).some((flight) => activeFlightForAgent(flight, endpoint.agentId))) return false;
+    const latest = Math.max(
+      trueMetadataActivityAt(endpoint.metadata, { now: inactiveAt }),
+      lastAgentFlightActivity(current, endpoint.agentId),
+    );
+    if (latest > cutoff) return false;
+    if (endpoint.state !== "offline" && endpoint.state !== "stopped") {
+      await shutdownLocalSessionEndpoint(endpoint).catch(() => {});
+    }
+    await persistEndpoint({
+      ...endpoint,
+      state: "stopped",
+      metadata: {
+        ...(endpoint.metadata ?? {}),
+        inactiveAt,
+      },
+    });
+    return true;
+  },
+  markRelayOverridesInactive: (agentIds, inactiveAt) => markRelayAgentOverridesInactive(agentIds, inactiveAt),
+  pruneOneTimeCards: async ({ now, maxAgeMs, excludeAgentIds }) => {
+    await pruneOneTimeLocalAgentCards({ now, maxAgeMs, excludeAgentIds: [...excludeAgentIds] });
+  },
+  pruneDormantOverrides: (input) => pruneDormantRelayAgentOverrides(input),
+  onMutated: () => scheduleAgentRosterReconcile(),
   log: (message) => console.log(message),
   warn: (message) => console.warn(message),
 });
@@ -9193,9 +9344,16 @@ function recoverStartupWork(): void {
       }
     });
   sweepAndCompactMeshNodes();
-  relayAgentReaper.sweep("startup").catch((error) => {
-    console.error("[openscout-runtime] startup relay-agent sweep failed:", error);
-  });
+  relayAgentReaper.sweep("startup")
+    .catch((error) => {
+      console.error("[openscout-runtime] startup relay-agent sweep failed:", error);
+    })
+    .then(() => {
+      if (shuttingDown) return;
+      return fieldInactivityReaper.sweep("startup").catch((error) => {
+        console.error("[openscout-runtime] startup field inactivity sweep failed:", error);
+      });
+    });
   routeAliasService?.sweepExpired();
   reconcileAgentRoster("startup");
 }
@@ -9277,6 +9435,15 @@ function startBrokerCoordination(): void {
         console.error("[openscout-runtime] periodic relay-agent sweep failed:", error);
       });
     }, Math.max(60_000, relayAgentSweepIntervalMs)).unref();
+  }
+
+  if (Number.isFinite(fieldInactivitySweepIntervalMs) && fieldInactivitySweepIntervalMs > 0) {
+    setInterval(() => {
+      if (shuttingDown) return;
+      fieldInactivityReaper.sweep("periodic").catch((error) => {
+        console.error("[openscout-runtime] periodic field inactivity sweep failed:", error);
+      });
+    }, Math.max(60_000, fieldInactivitySweepIntervalMs)).unref();
   }
 
   // Share macOS pressure evidence with launch admission. Under critical

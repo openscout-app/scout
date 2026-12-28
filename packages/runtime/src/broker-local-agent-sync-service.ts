@@ -323,6 +323,12 @@ export class BrokerLocalAgentSyncService {
 
   async archiveStaleRegisteredLocalAgents(bindings: LocalAgentBinding[]): Promise<void> {
     const activeAgentIds = new Set(bindings.map((binding) => binding.agent.id));
+    const overrides = await this.options.readRelayAgentOverrides().catch(() => ({} as RelayAgentOverrides));
+    const dormantAgentIds = new Set(
+      Object.entries(overrides)
+        .filter(([, override]) => typeof override?.inactiveAt === "number")
+        .map(([agentId]) => agentId),
+    );
     const activeAgentIdsByDefinition = bindings.reduce((map, binding) => {
       const definitionId = binding.agent.definitionId?.trim();
       if (!definitionId) {
@@ -347,6 +353,23 @@ export class BrokerLocalAgentSyncService {
 
       const agent = agents.get(endpoint.agentId);
       if (agent?.authorityNodeId && agent.authorityNodeId !== this.options.nodeId) {
+        continue;
+      }
+      // Dormant agents remain in relay-agents.json with `inactiveAt` so they
+      // can respawn on demand. Never stamp them `staleLocalRegistration`.
+      if (dormantAgentIds.has(endpoint.agentId) || typeof agent?.metadata?.inactiveAt === "number") {
+        const inactiveAt = overrides[endpoint.agentId]?.inactiveAt
+          ?? (typeof agent?.metadata?.inactiveAt === "number" ? agent.metadata.inactiveAt : staleAt);
+        if (endpoint.state !== "offline" && endpoint.state !== "stopped") {
+          await this.options.persistEndpoint({
+            ...endpoint,
+            state: "offline",
+            metadata: {
+              ...(endpoint.metadata ?? {}),
+              inactiveAt,
+            },
+          });
+        }
         continue;
       }
       // Archived registrations are durable history, not candidates for
