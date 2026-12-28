@@ -1,8 +1,11 @@
 import { basename } from "node:path";
 import {
   hasLiveActivityPushTokens,
+  liveActivityPushTargets,
   sameLiveActivityContent,
   sendLiveActivityPush,
+  type LiveActivityPushToken,
+  type LiveActivityTrackedItem,
   type MobilePushBroadcastResult,
   type ScoutWorkActivityState,
 } from "@openscout/runtime/mobile-push";
@@ -17,62 +20,171 @@ function isDecision(item: Pick<MobileInboxItem, "kind">): boolean {
   return item.kind === "permission" || item.kind === "approval";
 }
 
+export type LiveActivityRun =
+  & Pick<WebFleetAsk, "status" | "agentId" | "task" | "harness" | "startedAt" | "updatedAt">
+  & Partial<Pick<WebFleetAsk, "flightId" | "conversationId">>
+  & { sessionId?: string | null };
+
+/** A tracked harness session no run or ask accounts for, as the runtime reads it. */
+export type LiveActivitySession = {
+  sessionId: string;
+  harness: string | null;
+  title: string | null;
+  project: string | null;
+  /** "unknown" is a read that failed: it says nothing about the session. */
+  state: "working" | "waiting" | "idle" | "unknown";
+  /** What a waiting session is waiting for. */
+  waitingFor: string | null;
+  lastActivityAt: number | null;
+};
+
 export type LiveActivitySummaryInput = {
-  /** Fleet asks; only those still working count. */
-  runs: readonly Pick<WebFleetAsk, "status" | "agentId" | "task" | "harness" | "startedAt" | "updatedAt">[];
+  /** Fleet asks; only those still working count, plus queued ones the phone tracks. */
+  runs: readonly LiveActivityRun[];
   /** Open inbox items; only asks count. */
   inbox: readonly MobileInboxItem[];
+  /** Tracked harness sessions Scout holds no run for. */
+  sessions?: readonly LiveActivitySession[];
+  /** What the phone tracks. Null or omitted is the whole host. */
+  tracked?: readonly LiveActivityTrackedItem[] | null;
   hostName: string;
   /** Project name for an agent, as the phone shows it. */
   projectForAgent?: (agentId: string) => string | null | undefined;
   readAt: number;
 };
 
-/**
- * The same read the phone derives for its Live Activity: working runs and
- * open asks, with the top ask (decisions first, then newest) or else the
- * newest run as the headline. Null when there is nothing to show.
- */
-export function computeLiveActivityState(input: LiveActivitySummaryInput): ScoutWorkActivityState | null {
-  const runs = input.runs
-    .filter((run) => run.status === "working")
-    .sort((left, right) => (right.startedAt ?? right.updatedAt) - (left.startedAt ?? left.updatedAt));
-  const asks = input.inbox
-    .filter((item) => ASK_KINDS.has(item.kind))
-    .sort((left, right) => {
-      const decision = Number(isDecision(right)) - Number(isDecision(left));
-      return decision !== 0 ? decision : right.createdAt - left.createdAt;
-    });
-  if (runs.length === 0 && asks.length === 0) return null;
+function trackedThreadIds(item: LiveActivityTrackedItem): string[] {
+  return [item.conversationId, item.sessionId].filter((id): id is string => Boolean(id));
+}
 
-  const since = runs.length > 0
-    ? Math.min(...runs.map((run) => run.startedAt ?? run.updatedAt))
-    : null;
+function tracksRun(item: LiveActivityTrackedItem, run: LiveActivityRun): boolean {
+  if (item.flightId && item.flightId === run.flightId) return true;
+  return trackedThreadIds(item).some((id) => id === run.conversationId || id === run.sessionId);
+}
+
+/** A declared ask carries its conversation as `sessionId`, so either id may match. */
+export function tracksAsk(
+  item: LiveActivityTrackedItem,
+  ask: Pick<MobileInboxItem, "sessionId" | "conversationId">,
+): boolean {
+  return trackedThreadIds(item).some((id) => id === ask.conversationId || id === ask.sessionId);
+}
+
+function selectLiveWork(input: LiveActivitySummaryInput) {
+  const tracked = input.tracked ?? null;
+  const asks = input.inbox.filter((item) =>
+    ASK_KINDS.has(item.kind) && (!tracked || tracked.some((entry) => tracksAsk(entry, item))));
+  if (!tracked) return { runs: input.runs.filter((run) => run.status === "working"), asks, sessions: [] };
+  return {
+    // The operator just sent a queued run from the phone: it is already work.
+    runs: input.runs.filter((run) =>
+      (run.status === "working" || run.status === "queued") && tracked.some((entry) => tracksRun(entry, run))),
+    asks,
+    sessions: (input.sessions ?? []).filter((session) => tracked.some((entry) => entry.sessionId === session.sessionId)),
+  };
+}
+
+/** For each tracked item, whether something is running or asking for it now. */
+export function trackedItemActivity(input: LiveActivitySummaryInput): boolean[] {
+  const { runs, asks, sessions } = selectLiveWork(input);
+  return (input.tracked ?? []).map((item) =>
+    runs.some((run) => tracksRun(item, run))
+    || asks.some((ask) => tracksAsk(item, ask))
+    // An unread session keeps its item: the phone drops items that settled.
+    || sessions.some((session) => session.sessionId === item.sessionId && session.state !== "idle"));
+}
+
+/** Tracked harness sessions that no run or ask on this host accounts for. */
+export function unaccountedSessions(
+  tracked: readonly LiveActivityTrackedItem[],
+  runs: readonly LiveActivityRun[],
+  inbox: readonly MobileInboxItem[],
+): Array<{ sessionId: string; harness: string | null }> {
+  const found = new Map<string, string | null>();
+  for (const item of tracked) {
+    if (!item.sessionId || found.has(item.sessionId)) continue;
+    const { runs: ownRuns, asks } = selectLiveWork({ runs, inbox, tracked: [item], hostName: "", readAt: 0 });
+    if (!ownRuns.length && !asks.length) found.set(item.sessionId, item.harness ?? null);
+  }
+  return [...found].map(([sessionId, harness]) => ({ sessionId, harness }));
+}
+
+export type LiveActivityView = {
+  /** Null when nothing is working or asking. */
+  state: ScoutWorkActivityState | null;
+  /** What to show once this work is done; null when there is no work. */
+  settled: ScoutWorkActivityState | null;
+  /** A tracked session could not be read, so a null state is not "done". */
+  unknown: boolean;
+};
+
+/**
+ * What the phone's Live Activity shows for one phone: the runs and asks it
+ * tracks, or all of this host's for an app that sent no list. The top ask is
+ * the headline (decisions first, then newest), or else the newest run.
+ */
+export function computeLiveActivityView(input: LiveActivitySummaryInput): LiveActivityView {
+  const selected = selectLiveWork(input);
+  const working = [
+    ...selected.runs.map((run) => ({
+      task: run.task,
+      project: input.projectForAgent?.(run.agentId),
+      harness: run.harness,
+      since: run.startedAt ?? run.updatedAt,
+      at: run.startedAt ?? run.updatedAt,
+    })),
+    ...selected.sessions.filter((session) => session.state === "working").map((session) => ({
+      task: session.title ?? "Session",
+      project: session.project,
+      harness: session.harness,
+      // The runtime knows when the session last moved, not when the turn began.
+      since: null,
+      at: session.lastActivityAt ?? 0,
+    })),
+  ].sort((left, right) => right.at - left.at);
+  const asks = [
+    ...selected.asks.map((item) => ({
+      decision: isDecision(item),
+      at: item.createdAt,
+      headline: item.title.trim() ? item.title : item.description,
+      source: item.sessionName,
+      harness: item.adapterType.trim() ? item.adapterType : null,
+    })),
+    ...selected.sessions.filter((session) => session.state === "waiting").map((session) => ({
+      decision: true,
+      at: session.lastActivityAt ?? 0,
+      headline: session.waitingFor ?? "Waiting for approval",
+      source: session.title ?? session.project ?? "",
+      harness: session.harness,
+    })),
+  ].sort((left, right) => Number(right.decision) - Number(left.decision) || right.at - left.at);
+  const unknown = selected.sessions.some((session) => session.state === "unknown");
+  if (working.length === 0 && asks.length === 0) return { state: null, settled: null, unknown };
+
   const detail = (parts: Array<string | null | undefined>) =>
     parts.map((part) => part?.trim() ?? "").filter(Boolean).join(" · ");
-
+  const starts = working.flatMap((run) => run.since ?? []);
+  const run = working[0];
   const ask = asks[0];
-  if (ask) {
-    return {
-      working: runs.length,
-      asking: asks.length,
-      headline: ask.title.trim() ? ask.title : ask.description,
-      detail: detail([ask.sessionName, input.hostName]),
-      harness: ask.adapterType.trim() ? ask.adapterType : null,
-      since,
-      readAt: input.readAt,
-    };
-  }
-  const run = runs[0]!;
+  const runLine = run && { headline: run.task, detail: detail([run.project, input.hostName]), harness: run.harness };
+  const askLine = ask && { headline: ask.headline, detail: detail([ask.source, input.hostName]), harness: ask.harness };
   return {
-    working: runs.length,
-    asking: 0,
-    headline: run.task,
-    detail: detail([input.projectForAgent?.(run.agentId), input.hostName]),
-    harness: run.harness,
-    since,
-    readAt: input.readAt,
+    state: {
+      working: working.length,
+      asking: asks.length,
+      ...(askLine ?? runLine)!,
+      since: starts.length > 0 ? Math.min(...starts) : null,
+      readAt: input.readAt,
+    },
+    // An answered ask is not what finished; the run is, when there is one.
+    settled: { working: 0, asking: 0, ...(runLine ?? askLine)!, since: null, readAt: input.readAt },
+    unknown,
   };
+}
+
+/** The state alone; null when there is nothing to show. */
+export function computeLiveActivityState(input: LiveActivitySummaryInput): ScoutWorkActivityState | null {
+  return computeLiveActivityView(input).state;
 }
 
 export function projectNameFromWorkspaceRoot(root: string | null | undefined): string | null {
@@ -93,23 +205,32 @@ export function onLiveActivityTokenRegistered(listener: () => void): () => void 
 }
 
 export type LiveActivityWatcherOptions = {
-  /** Reads the current summary; null when nothing is working or asking. */
-  read: () => Promise<ScoutWorkActivityState | null>;
-  send?: (state: ScoutWorkActivityState | null, priority: 5 | 10) => Promise<MobilePushBroadcastResult>;
-  /** Registered Live Activity tokens; with none, nothing is read or sent. */
-  targetCount?: () => number;
+  /**
+   * Reads the host once for every token in `targets`, then answers for each
+   * phone from what it tracks.
+   */
+  read: (
+    targets: readonly LiveActivityPushToken[],
+  ) => Promise<(tracked: LiveActivityPushToken["tracked"]) => LiveActivityView>;
+  send?: (
+    state: ScoutWorkActivityState | null,
+    options: { priority: 5 | 10; token: LiveActivityPushToken },
+  ) => Promise<MobilePushBroadcastResult>;
+  /** One registered Live Activity token per phone; with none, nothing is read or sent. */
+  targets?: () => LiveActivityPushToken[];
   /** Coalesces bursts of events into one read at most this often. */
   debounceMs?: number;
-  /** Catches changes no event announced (a run finishing, an ask answered elsewhere). */
   /**
    * Listens for changes that may move the summary and calls `poke` on each;
    * returns the unsubscribe. Held only while a device has a token, so a host
    * nobody watches from a Live Activity keeps no subscription.
    */
   subscribe?: (poke: () => void) => () => void;
+  /** Catches changes no event announced (a run finishing, an ask answered elsewhere). */
   pollMs?: number;
   onResult?: (result: MobilePushBroadcastResult, state: ScoutWorkActivityState | null) => void;
   onError?: (error: unknown) => void;
+  now?: () => number;
 };
 
 export type LiveActivityWatcher = {
@@ -121,26 +242,37 @@ export type LiveActivityWatcher = {
 };
 
 /**
- * Pushes the host's Live Activity summary to the paired phones whenever what
- * it shows changes. A rise in asks goes at high priority so the phone shows
- * it at once; everything else goes at the routine priority APNs budgets for.
+ * How long a phone's new registration waits for its work to show up. A prompt
+ * sent into a terminal session takes a moment to read as working, and ending
+ * the activity in between would drop it for good.
+ */
+const REGISTRATION_GRACE_MS = 2 * 60_000;
+
+type SentLiveActivity = {
+  pushToken: string;
+  registeredAt: number;
+  state: ScoutWorkActivityState | null;
+  settled: ScoutWorkActivityState | null;
+};
+
+/**
+ * Pushes each phone its Live Activity summary whenever what it shows changes.
+ * A rise in asks goes at high priority so the phone shows it at once;
+ * everything else goes at the routine priority APNs budgets for. When a
+ * phone's tracked work is done, its last push says so and ends the activity.
  */
 export function createLiveActivityWatcher(options: LiveActivityWatcherOptions): LiveActivityWatcher {
-  const send = options.send ?? ((state, priority) => sendLiveActivityPush(state, { priority }));
-  const targetCount = options.targetCount ?? (() => Number(hasLiveActivityPushTokens()));
+  const send = options.send ?? ((state, { priority, token }) => sendLiveActivityPush(state, { priority, tokens: [token] }));
+  const targets = options.targets ?? (() => (hasLiveActivityPushTokens() ? liveActivityPushTargets() : []));
   const debounceMs = options.debounceMs ?? 1_500;
   const pollMs = options.pollMs ?? 60_000;
+  const now = options.now ?? Date.now;
 
-  // `undefined` = nothing sent yet, so the first read always goes out.
-  let lastSent: ScoutWorkActivityState | null | undefined;
-  let lastTokenCount = 0;
+  // By token id. A phone that is not here has been sent nothing yet, so its
+  // first read always goes out.
+  const lastSent = new Map<string, SentLiveActivity>();
   let debounce: ReturnType<typeof setTimeout> | null = null;
-  let registration = 0;
-  let sentRegistration = 0;
-  const unsubscribe = onLiveActivityTokenRegistered(() => {
-    registration++;
-    void flush();
-  });
+  const unsubscribe = onLiveActivityTokenRegistered(() => void flush());
   let running: Promise<void> | null = null;
   let again = false;
   let stopped = false;
@@ -157,34 +289,39 @@ export function createLiveActivityWatcher(options: LiveActivityWatcherOptions): 
   }
 
   async function runOnce(): Promise<void> {
-    const tokenCount = listTokenCount();
-    holdSubscription(tokenCount > 0);
-    if (tokenCount === 0) {
-      lastSent = undefined;
-      lastTokenCount = 0;
-      return;
+    const tokens = listTargets();
+    holdSubscription(tokens.length > 0);
+    const ids = new Set(tokens.map((token) => token.id));
+    for (const id of lastSent.keys()) if (!ids.has(id)) lastSent.delete(id);
+    if (tokens.length === 0) return;
+    const viewFor = await options.read(tokens);
+    for (const token of tokens) {
+      if (stopped) return;
+      const view = viewFor(token.tracked);
+      // A failed read is not finished work: never end an activity on it.
+      if (!view.state && view.unknown) continue;
+      const previous = lastSent.get(token.id);
+      const sent = previous?.pushToken === token.pushToken ? previous : undefined;
+      const current = sent?.registeredAt === token.updatedAt;
+      if (!view.state && token.tracked && !current && now() - token.updatedAt < REGISTRATION_GRACE_MS) continue;
+      const settled = view.settled ?? sent?.settled ?? null;
+      // An app that predates tracking can't draw the settled state.
+      const next = view.state ?? (token.tracked ? settled : null);
+      // A phone that registers again may be showing something else by now.
+      if (sent && current && sameLiveActivityContent(sent.state, next)) continue;
+      const urgent = next !== null && next.asking > (sent?.state?.asking ?? 0);
+      const result = await send(next, { priority: urgent ? 10 : 5, token });
+      options.onResult?.(result, next);
+      if (result.rateLimited) return;
+      lastSent.set(token.id, { pushToken: token.pushToken, registeredAt: token.updatedAt, state: next, settled });
     }
-    // A newly registered activity has not seen the summary yet.
-    const generation = registration;
-    const newTarget = generation !== sentRegistration || tokenCount > lastTokenCount;
-    const state = await options.read();
-    if (stopped) return;
-    if (!newTarget && lastSent !== undefined && sameLiveActivityContent(lastSent, state)) return;
-    const urgent = state !== null && state.asking > (lastSent?.asking ?? 0);
-    const result = await send(state, urgent ? 10 : 5);
-    if (!result.rateLimited) {
-      lastSent = state;
-      lastTokenCount = tokenCount;
-      sentRegistration = generation;
-    }
-    options.onResult?.(result, state);
   }
 
-  function listTokenCount(): number {
+  function listTargets(): LiveActivityPushToken[] {
     try {
-      return targetCount();
+      return targets();
     } catch {
-      return 0;
+      return [];
     }
   }
 

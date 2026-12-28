@@ -76,6 +76,16 @@ describe("parseAskCommandOptions", () => {
       session: "new",
       message: "review",
     });
+    expect(
+      parseAskCommandOptions(["--on", "cloud", "--harness", "codex", "review in cloud"], "/tmp/work"),
+    ).toMatchObject({
+      onHost: "cloud",
+      projectPath: "cloud",
+      harness: "codex",
+      session: "new",
+      message: "review in cloud",
+    });
+    expect(() => parseAskCommandOptions(["--on", "cloud", "--to", "@talkie", "go"], "/tmp")).toThrow("drop --to/--ref");
   });
 
   test("round-trips orchestration advisor routes through supported ask flags", () => {

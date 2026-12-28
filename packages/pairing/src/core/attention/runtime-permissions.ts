@@ -284,8 +284,12 @@ function actionablePermission(record: CollaborationRecord): OpenPermission | nul
 
 /** The runtime materializes declared needs as open operator questions.
  * A failed poll is not an empty inbox: never end an activity on transport error.
- * Only the winning headline needs an actor label. */
-export async function liveActivityQuestions(baseUrl = resolveScoutBrokerUrl()): Promise<MobileInboxItem[]> {
+ * Only a winning headline needs an actor label, and each phone may track
+ * different work: `audiences` picks out the items each one can show. */
+export async function liveActivityQuestions(
+  baseUrl = resolveScoutBrokerUrl(),
+  audiences: ReadonlyArray<(item: MobileInboxItem) => boolean> = [() => true],
+): Promise<MobileInboxItem[]> {
   const signal = AbortSignal.timeout(READ_TIMEOUT_MS);
   const page = await readOpenPermissionRecords(baseUrl, signal);
   if (!page) throw new Error("Live Activity questions unavailable");
@@ -305,15 +309,15 @@ export async function liveActivityQuestions(baseUrl = resolveScoutBrokerUrl()): 
   }
   items.sort((a, b) => Number(b.kind === "permission") - Number(a.kind === "permission")
     || b.createdAt - a.createdAt || a.id.localeCompare(b.id));
-  const first = items[0];
-  if (first) {
-    const id = page.records.find(record => record.id === first.id)!.createdById;
+  const leads = new Set(audiences.flatMap((shows) => items.find(shows) ?? []));
+  await Promise.all([...leads].map(async (lead) => {
+    const id = page.records.find(record => record.id === lead.id)!.createdById;
     const actor = await requestScoutBrokerJson<{ record?: { displayName?: string } }>(
       baseUrl, "/v1/actor/" + encodeURIComponent(id), { signal },
     ).catch(() => null);
-    first.sessionName = nativeActorName(id) ?? (actor?.record?.displayName?.trim() || first.sessionName);
-    if (first.kind === "ask") first.title = `${first.sessionName} is asking`;
-  }
+    lead.sessionName = nativeActorName(id) ?? (actor?.record?.displayName?.trim() || lead.sessionName);
+    if (lead.kind === "ask") lead.title = `${lead.sessionName} is asking`;
+  }));
   return items;
 }
 

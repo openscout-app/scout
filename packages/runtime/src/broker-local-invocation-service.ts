@@ -20,6 +20,7 @@ import {
   inferExecutionMode,
   isExecutionMode,
   runtimeDimensionResolution,
+  sessionTaskHeadline,
   validateWorkloadSlug,
   type ActorIdentity,
   type AgentDefinition,
@@ -44,6 +45,8 @@ import {
   isA2AHttpEndpoint,
   type A2AHttpInvocationResult,
 } from "./a2a-http-endpoint.js";
+import { invokeCloudAgentEndpoint } from "./cloud-agent-invocation.js";
+import { isCloudAgentEndpoint } from "./harness-adapter/runtime-descriptors.js";
 import { latestEndpointForAgent } from "./broker-endpoint-selection.js";
 import {
   localEndpointProviderSessionId,
@@ -985,7 +988,8 @@ export class BrokerLocalInvocationService {
       if (actor && endpoint) {
         // Resolution can precede another turn on this lane. Use its latest
         // provider metadata, but never follow an endpoint into another session.
-        const latest = this.options.runtime.snapshot().endpoints[endpoint.id];
+        const snapshot = this.options.runtime.snapshot();
+        const latest = snapshot.endpoints[endpoint.id];
         if (latest) {
           if (latest.nodeId !== endpoint.nodeId || latest.harness !== endpoint.harness
             || latest.agentId !== endpoint.agentId || latest.sessionId !== endpoint.sessionId) {
@@ -999,6 +1003,16 @@ export class BrokerLocalInvocationService {
         }
         assertLocalPlacement(invocation.execution?.permissionProfile, actor.metadata?.permissionProfile, endpoint.metadata?.permissionProfile);
         this.assertLaunchAllowed(invocation);
+        // Preparation can start the native thread before the prompt is built.
+        // Keep its original name on the endpoint across promotion and follow-ups.
+        if (endpoint.metadata?.placement === "foreground"
+          && !endpoint.metadata.initialTaskTitle && !localEndpointProviderSessionId(endpoint)) {
+          const workId = invocationWorkId(invocation);
+          const work = workId ? snapshot.collaborationRecords[workId] : undefined;
+          const name = (work?.kind === "work_item" && sessionTaskHeadline(work.title, 160))
+            || sessionTaskHeadline(invocation.task, 160);
+          if (name) endpoint = { ...endpoint, metadata: { ...endpoint.metadata, initialTaskTitle: name } };
+        }
         endpoint = await this.options.endpointResolver.prepareLocalEndpointForInvocation(endpoint);
       }
     } catch (error) {
@@ -1045,6 +1059,7 @@ export class BrokerLocalInvocationService {
     if (
       endpoint.transport !== "pairing_bridge"
       && !isA2AHttpEndpoint(endpoint)
+      && !isCloudAgentEndpoint(endpoint)
       && !isBrokerRunnableLocalAgentTransport(endpoint.transport)
     ) {
       const failedFlight = await this.options.transitionInvocation(invocation.id, {
@@ -1484,6 +1499,9 @@ export class BrokerLocalInvocationService {
     }
     if (isA2AHttpEndpoint(endpoint)) {
       return (this.options.invokeA2AHttpEndpoint ?? invokeA2AHttpEndpoint)(endpoint, invocation);
+    }
+    if (isCloudAgentEndpoint(endpoint)) {
+      return invokeCloudAgentEndpoint(endpoint, invocation, hooks);
     }
     return this.options.invokeLocalAgentEndpoint(endpoint, invocation, hooks);
   }

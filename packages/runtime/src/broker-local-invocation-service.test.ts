@@ -20,8 +20,10 @@ import {
   type FlightRecord,
   type InvocationRequest,
   type MessageRecord,
+  type WorkItemRecord,
 } from "@openscout/protocol";
 
+import { buildCodexEndpointSessionOptions } from "./local-agents.js";
 import { createInMemoryControlRuntime } from "./broker.js";
 import {
   BrokerLocalEndpointResolver,
@@ -193,6 +195,7 @@ function createHarness(input: {
       saveInPlaceCheckpoint?: (checkpoint: never) => Promise<void> | void;
     },
   ) => Promise<{ output: string; externalSessionId?: string; metadata?: Record<string, unknown> }>;
+  work?: WorkItemRecord;
   ensureResult?: { externalSessionId?: string | null; metadata?: Record<string, unknown> };
   ensureEndpoint?: (endpoint: AgentEndpoint) => Promise<{ externalSessionId?: string | null; metadata?: Record<string, unknown> }>;
   previousEndpoint?: AgentEndpoint;
@@ -289,7 +292,7 @@ function createHarness(input: {
         readCursors: {},
         invocations: {},
         flights,
-        collaborationRecords: {},
+        collaborationRecords: input.work ? { [input.work.id]: input.work } : {},
       }),
     },
     endpointResolver: {
@@ -1357,6 +1360,40 @@ describe("BrokerLocalInvocationService", () => {
     // The session record carries the same observation.
     expect(harness.persistedEndpoints.at(-1)?.metadata?.observedRuntime)
       .toEqual({ harness: "claude", model: "claude-opus-5-5", reasoningEffort: "high" });
+  });
+
+  test("foreground Codex gets the task title before startup and releases its writer when idle", async () => {
+    const work: WorkItemRecord = {
+      id: "work-1", kind: "work_item", title: "Style the session viewer", state: "working",
+      acceptanceState: "none", createdById: "operator", createdAt: 1, updatedAt: 1,
+    };
+    for (const [placement, workId, threadId, expectedName] of [
+      ["foreground", work.id, undefined, work.title],
+      ["foreground", undefined, undefined, "Review the viewer"],
+      ["foreground", work.id, "existing", undefined],
+      ["background", work.id, undefined, undefined],
+      ["attached", work.id, undefined, undefined],
+    ] as const) {
+      const observed: Array<string | undefined> = [];
+      const harness = createHarness({
+        work,
+        endpoint: testEndpoint({ transport: "codex_app_server", cwd: "/tmp/viewer",
+          metadata: { placement, sessionBacked: true, pendingExternalSession: !threadId, threadId } }),
+        async ensureEndpoint(endpoint) {
+          const options = buildCodexEndpointSessionOptions(endpoint);
+          observed.push(options.threadName);
+          expect(options.idleParkMs).toBe(placement === "foreground" ? 1_000 : 0);
+          return { externalSessionId: threadId ?? "new-thread" };
+        },
+        async invokeEndpoint(endpoint) {
+          observed.push(buildCodexEndpointSessionOptions(endpoint).threadName);
+          return { output: "done" };
+        },
+      });
+      harness.seedFlight(testFlight());
+      await harness.service.execute(testInvocation({ collaborationRecordId: workId, task: "## Review the viewer\nDetails" }));
+      expect(observed).toEqual([expectedName, expectedName]);
+    }
   });
 
   test("records which Codex app-server served an attached session in the dispatch trace", async () => {

@@ -254,4 +254,39 @@ describe("buildScoutAskReceipt", () => {
       host: "peer-box",
     });
   });
+
+  test("buildScoutAskRoute allows host: 'cloud' without requiring a local projectPath", () => {
+    expect(buildScoutAskRoute({
+      to: "",
+      host: "cloud",
+      currentDirectory: "/tmp/local-checkout",
+    })).toEqual({
+      kind: "project_path",
+      projectPath: "cloud",
+      host: "cloud",
+    });
+
+    expect(buildScoutAskRoute({
+      to: "",
+      host: "CLOUD",
+      projectPath: "my-cloud-env",
+      currentDirectory: "/tmp/local-checkout",
+    })).toEqual({
+      kind: "project_path",
+      projectPath: "my-cloud-env",
+      host: "CLOUD",
+    });
+
+    expect(buildScoutAskRoute({
+      to: "",
+      runtimeProfile: "opus",
+      host: "cloud",
+      currentDirectory: "/tmp/local-checkout",
+    })).toEqual({
+      kind: "runtime_profile",
+      profile: "opus",
+      projectPath: "cloud",
+      host: "cloud",
+    });
+  });
 });

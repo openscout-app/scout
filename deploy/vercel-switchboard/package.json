@@ -10,7 +10,7 @@
   },
   "scripts": {
     "dev": "vercel dev",
-    "check": "tsc --noEmit",
+    "check": "bun ../../scripts/typecheck.mjs",
     "test": "bun test"
   },
   "dependencies": {

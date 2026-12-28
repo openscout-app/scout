@@ -41,13 +41,27 @@ import { createBoardObserverAdapter, createObserverConfigReader, ObserverSupervi
 import { RoomConveneService } from "./room-convene-service.js";
 import { BrokerFallbackRunService } from "./broker-fallback-run-service.js";
 import { HubCollectorService } from "./hub/collector.js";
-import { CodexCloudPuller } from "./hub/codex-cloud.js";
+import {
+  checkCodexCloudAuth,
+  CodexCloudPuller,
+  findCodexCloudMirrorFiles,
+  readCodexCloudSessionMeta,
+  resolveCodexCloudBin,
+  steerCodexCloudSession,
+} from "./hub/codex-cloud.js";
 import {
   findManagedAgentsMirrorFiles,
   ManagedAgentsPuller,
+  readManagedAgentsSessionMeta,
   resolveManagedAgentsApiConfig,
   steerManagedAgentsSession,
 } from "./hub/managed-agents.js";
+import {
+  cloudProviderAcceptsHarness,
+  isCloudHost,
+  makeCodexCloudSessionEndpoint,
+  resolveCloudProviderForHarness,
+} from "./harness-adapter/runtime-descriptors.js";
 import { BrokerShowStore } from "./broker-show-store.js";
 import { BrokerPostStore } from "./broker-post-store.js";
 import { BrokerDeskStore } from "./broker-desk-store.js";
@@ -275,7 +289,7 @@ import { manualReviewOccurrenceOf } from "@openscout/protocol";
 import { ManualReviewBoardTickets } from "./manual-review-board-ticket.js";
 import { ManualReviewBoardService } from "./manual-review-board.js";
 import { ManualReviewBoardRoutineStore } from "./manual-review-board-routines.js";
-import { BrokerFlightLifecycleService } from "./broker-flight-lifecycle-service.js";
+import { BrokerFlightLifecycleService, transcriptActivity } from "./broker-flight-lifecycle-service.js";
 import { bootstrapSecretRedaction } from "./secret-redaction-bootstrap.js";
 import { applyRoleLifecycleForTerminalFlight } from "./role-lifecycle.js";
 import { RolePassService } from "./role-pass-service.js";
@@ -1702,6 +1716,68 @@ const deliveryRouter = new BrokerDeliveryRouter({
     if (wake.reason !== "session_unknown" || input.forkKey) {
       return wake;
     }
+    // Cloud sessions mirrored locally under ~/.openscout/hub/sessions/{codex-cloud,managed-agents}/
+    // can be addressed directly by session:codex-cloud:<id>, session:managed-agents:<id>,
+    // or their raw provider session id without needing a local transcript on disk.
+    const rawSelector = input.nativeSessionId.trim();
+    const codexCloudRaw = rawSelector.startsWith("codex-cloud:")
+      ? rawSelector.slice("codex-cloud:".length).trim()
+      : rawSelector;
+    const codexCloudMirror = codexCloudRaw ? findCodexCloudMirrorFiles(codexCloudRaw) : null;
+    if (codexCloudMirror && cloudProviderAcceptsHarness("codex-cloud", input.harness)) {
+      const meta = readCodexCloudSessionMeta(codexCloudMirror.metaPath);
+      const origin = meta?.origin === "scout" ? "scout" : "external";
+      const endpoint = makeCodexCloudSessionEndpoint({
+        sessionId: codexCloudRaw,
+        nodeId,
+        origin,
+        model: meta?.model,
+        envId: meta?.environmentId,
+      });
+      await upsertActorDurably({
+        id: endpoint.agentId,
+        kind: "agent",
+        displayName: meta?.title?.trim() || `Codex Cloud (${codexCloudRaw.slice(0, 8)})`,
+        handle: endpoint.agentId,
+        labels: ["cloud", "codex-cloud", origin],
+        metadata: {
+          source: "codex-cloud",
+          cloudProvider: "codex-cloud",
+          origin,
+          cardless: true,
+        },
+      });
+      await persistEndpoint(endpoint);
+      return { ok: true };
+    }
+    const managedRaw = rawSelector.startsWith("managed-agents:")
+      ? rawSelector.slice("managed-agents:".length).trim()
+      : rawSelector;
+    const managedMirror = managedRaw ? findManagedAgentsMirrorFiles(managedRaw) : null;
+    if (managedMirror && cloudProviderAcceptsHarness("managed-agents", input.harness)) {
+      const meta = readManagedAgentsSessionMeta(managedMirror.metaPath);
+      const origin = meta?.origin === "scout" ? "scout" : "external";
+      const endpoint = makeManagedAgentsSessionEndpoint({
+        sessionId: managedRaw,
+        nodeId,
+        origin,
+      });
+      await upsertActorDurably({
+        id: endpoint.agentId,
+        kind: "agent",
+        displayName: meta?.title?.trim() || `Claude Managed Agents (${managedRaw.slice(0, 8)})`,
+        handle: endpoint.agentId,
+        labels: ["cloud", "managed-agents", origin],
+        metadata: {
+          source: "managed-agents",
+          cloudProvider: "managed-agents",
+          origin,
+          cardless: true,
+        },
+      });
+      await persistEndpoint(endpoint);
+      return { ok: true };
+    }
     // T4: this machine's harness store misses — ask trusted reachable peers to
     // wake the session in theirs and adopt the winning peer-owned endpoint.
     const peerWake = await wakeSessionOnPeers({
@@ -2364,7 +2440,7 @@ const flightLifecycleService = new BrokerFlightLifecycleService({
   maybeForwardFlightToAuthority: (flight) => meshForwardingService.maybeForwardFlightToAuthority(flight),
   bootedAt: brokerBootedAt,
   localNodeId: () => nodeId,
-  sessionActivity: () => new Map(),
+  sessionActivity: async () => transcriptActivity((await getTailDiscovery(false)).transcripts),
   isInvocationActive: (invocationId) => flightCompletion(runtime.flightForInvocation(invocationId))?.awaitingFinal === true
     || replyCompletionRecovery.isPending(invocationId)
     || localInvocationService.hasActiveInvocation(invocationId) || externalSessionService.hasPendingInvocation(invocationId),
@@ -4363,6 +4439,73 @@ async function createProjectSessionForDelivery(
   input: Parameters<typeof createCardlessProjectSessionForDelivery>[0] & { host?: string; profile?: string },
 ) {
   const { host, profile, ...localInput } = input;
+  if (isCloudHost(host)) {
+    const requestedHarness = input.execution?.harness;
+    const claudeAvailable = cloudProviderAcceptsHarness("managed-agents", requestedHarness)
+      && resolveManagedAgentsApiConfig() !== null;
+    const codexAvailable = cloudProviderAcceptsHarness("codex-cloud", requestedHarness)
+      && (await resolveCodexCloudBin()).supportsExecCloud
+      && (await checkCodexCloudAuth()).loggedIn;
+    const resolvedCloud = resolveCloudProviderForHarness(requestedHarness, {
+      claude: claudeAvailable,
+      codex: codexAvailable,
+    });
+    if (!resolvedCloud.ok) {
+      throw new RetryablePreEffectFailure(resolvedCloud.error);
+    }
+    const sessionId = createRuntimeId("cloud");
+    const actorId = sessionId;
+    const endpointId = `endpoint.${actorId}.${nodeId}.${resolvedCloud.transport}`;
+    const displayName = resolvedCloud.provider === "codex-cloud" ? "Codex Cloud" : "Claude Managed Agents";
+    const requestedProject = input.projectPath?.trim();
+    const contextRepo = requestedProject && requestedProject.toLowerCase() !== "cloud" ? requestedProject : undefined;
+    const actor: Parameters<typeof upsertActorDurably>[0] = {
+      id: actorId,
+      kind: "agent",
+      displayName,
+      handle: actorId,
+      labels: ["cloud", resolvedCloud.provider],
+      metadata: {
+        cardless: true,
+        cloud: true,
+        cloudProvider: resolvedCloud.provider,
+        origin: "scout",
+        nodeId,
+        ...(contextRepo ? { repo: contextRepo } : {}),
+        ...(input.execution?.model?.trim() ? { model: input.execution.model.trim() } : {}),
+      },
+    };
+    const endpoint: AgentEndpoint = {
+      id: endpointId,
+      agentId: actorId,
+      nodeId,
+      harness: resolvedCloud.harness as AgentEndpoint["harness"],
+      transport: resolvedCloud.transport as AgentEndpoint["transport"],
+      state: "idle",
+      sessionId,
+      metadata: {
+        cardless: true,
+        cloud: true,
+        cloudProvider: resolvedCloud.provider,
+        origin: "scout",
+        ...(contextRepo ? { repo: contextRepo } : {}),
+        ...(input.execution?.model?.trim() ? { model: input.execution.model.trim() } : {}),
+        ...(input.execution?.reasoningEffort?.trim() ? { reasoningEffort: input.execution.reasoningEffort.trim() } : {}),
+      },
+    };
+    await upsertActorDurably(actor);
+    await persistEndpoint(endpoint);
+    return {
+      kind: "resolved_session" as const,
+      session: {
+        sessionId,
+        actorId,
+        endpoint,
+        label: displayName,
+        nodeId,
+      },
+    };
+  }
   let onlyPeer: NodeDefinition | undefined;
   if (host?.trim()) {
     const snapshot = runtime.peek();
@@ -5860,6 +6003,7 @@ const deliveryAcceptanceService: BrokerDeliveryAcceptanceService = new BrokerDel
     const snapshot = runtime.peek();
     const target = payload.target;
     const host = target?.kind === "project_path" ? target.host : target?.kind === "session_id" ? target.host : undefined;
+    if (isCloudHost(host)) return;
     const actorId = target?.kind === "agent_id" ? target.agentId : target?.kind === "agent_label"
       ? Object.values(agentDirectory(snapshot.agents)).find(agent => [agent.id, agent.handle, agent.displayName].includes(target.label))?.id : undefined;
     const endpoint = actorId ? homeEndpointForAgent(snapshot, actorId) : undefined;
@@ -7216,14 +7360,37 @@ async function resolveObservedSessionActuationTarget(
     ? selector.slice("session:managed-agents:".length).trim()
     : null;
   const managedId = managedPrefix || selector;
+  const managedMirror = findManagedAgentsMirrorFiles(managedId);
   if (
-    findManagedAgentsMirrorFiles(managedId)
+    managedMirror
     || (managedPrefix && resolveManagedAgentsApiConfig() !== null)
   ) {
+    const meta = managedMirror ? readManagedAgentsSessionMeta(managedMirror.metaPath) : null;
+    const origin = meta?.origin === "scout" ? "scout" : "external";
     return {
       kind: "local",
-      endpoint: makeManagedAgentsSessionEndpoint({ sessionId: managedId, nodeId }),
-      observedExternal: true,
+      endpoint: makeManagedAgentsSessionEndpoint({ sessionId: managedId, nodeId, origin }),
+      observedExternal: origin !== "scout",
+    };
+  }
+  const codexCloudPrefix = selector.startsWith("session:codex-cloud:")
+    ? selector.slice("session:codex-cloud:".length).trim()
+    : null;
+  const codexCloudId = codexCloudPrefix || selector;
+  const codexCloudMirror = findCodexCloudMirrorFiles(codexCloudId);
+  if (codexCloudMirror || codexCloudPrefix) {
+    const meta = codexCloudMirror ? readCodexCloudSessionMeta(codexCloudMirror.metaPath) : null;
+    const origin = meta?.origin === "scout" ? "scout" : "external";
+    return {
+      kind: "local",
+      endpoint: makeCodexCloudSessionEndpoint({
+        sessionId: codexCloudId,
+        nodeId,
+        origin,
+        model: meta?.model,
+        envId: meta?.environmentId,
+      }),
+      observedExternal: origin !== "scout",
     };
   }
   return direct;
@@ -7303,6 +7470,28 @@ async function drainSessionControlQueue(sessionId: string): Promise<boolean> {
           method: null,
           transport: "managed_agents",
           detail: res.detail,
+        });
+        return false;
+      }
+      if (target.kind === "local" && target.endpoint.transport === ("codex_cloud" as AgentEndpoint["transport"])) {
+        const cloudSessionId = typeof target.endpoint.metadata?.externalSessionId === "string"
+          ? target.endpoint.metadata.externalSessionId
+          : (target.endpoint.sessionId ?? key);
+        const res = await steerCodexCloudSession(cloudSessionId, body);
+        if (res.ok) {
+          sessionControlLedger.settle(record.id, leaseId, {
+            status: "accepted",
+            method: "protocol:codex_cloud_steer",
+            transport: "codex_cloud",
+            detail: res.reply?.trim() || "Codex Cloud follow-up turn delivered.",
+          });
+          return true;
+        }
+        sessionControlLedger.settle(record.id, leaseId, {
+          status: "refused_nothing_sent",
+          method: null,
+          transport: "codex_cloud",
+          detail: res.error,
         });
         return false;
       }

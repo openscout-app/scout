@@ -410,13 +410,14 @@ export function buildScoutAskRoute(input: {
   aliasScope?: import("@openscout/protocol").RouteAliasScope;
   host?: string;
 }): ScoutRouteTarget | null {
+  const host = input.host?.trim();
+  const isCloudHost = host?.toLowerCase() === "cloud";
   if (input.runtimeProfile) {
-    const host = input.host?.trim();
     const target = {
       kind: "runtime_profile" as const,
       profile: input.runtimeProfile,
       projectPath: host
-        ? (input.projectPath?.trim() || input.currentDirectory)
+        ? (input.projectPath?.trim() || (isCloudHost ? "cloud" : input.currentDirectory))
         : resolve(input.currentDirectory, input.projectPath?.trim() || "."),
       ...(input.reasoningEffort ? { reasoningEffort: input.reasoningEffort } : {}),
       ...(host ? { host } : {}),
@@ -433,13 +434,19 @@ export function buildScoutAskRoute(input: {
     return target;
   }
   if (input.projectPath) {
-    const host = input.host?.trim();
     const target = {
       kind: "project_path" as const,
       projectPath: input.projectPath,
       ...(host ? { host } : {}),
     };
     return target;
+  }
+  if (!input.to && isCloudHost && host) {
+    return {
+      kind: "project_path" as const,
+      projectPath: "cloud",
+      host,
+    };
   }
   if (!input.to) {
     return null;
@@ -496,6 +503,7 @@ const submitAsk: ScoutAskHandler = async (command) => {
     }
   }
   const host = command.host?.trim() || undefined;
+  const isCloudHostTarget = host?.toLowerCase() === "cloud";
   const rawTo = command.to?.trim() || "";
   const rawRuntimeProfile = command.runtimeProfile?.trim() || "";
   const promotedProfile =
@@ -507,7 +515,7 @@ const submitAsk: ScoutAskHandler = async (command) => {
       : null;
   const requestedTo = promotedProfile ? "" : rawTo;
   const requestedRuntimeProfile = rawRuntimeProfile || promotedProfile || "";
-  if (host && !command.projectPath?.trim() && !requestedRuntimeProfile && !command.task?.continue) {
+  if (host && !isCloudHostTarget && !command.projectPath?.trim() && !requestedRuntimeProfile && !command.task?.continue) {
     return {
       ok: false,
       state: "failed",
@@ -525,13 +533,17 @@ const submitAsk: ScoutAskHandler = async (command) => {
       ids: {},
       error: {
         code: "invalid_request",
-        message: `--on ${host} starts a fresh session from --project; it does not combine with --to or a handle.`,
+        message: isCloudHostTarget
+          ? "--on cloud starts a fresh cloud session; it does not combine with --to or a handle."
+          : `--on ${host} starts a fresh session from --project; it does not combine with --to or a handle.`,
       },
     };
   }
   // A path on another machine is that machine's to resolve: `~` and relative
   // segments mean nothing here, so it travels exactly as typed.
-  const commandProjectPath = host
+  const commandProjectPath = isCloudHostTarget
+    ? (command.projectPath?.trim() || "cloud")
+    : host
     ? (command.projectPath?.trim() || (requestedRuntimeProfile ? currentDirectory : undefined))
     : resolveAskProjectPath(
       command.projectPath,

@@ -6,8 +6,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import {
+  LIVE_ACTIVITY_MAX_TRACKED_ITEMS,
   closeMobilePushDb,
   liveActivityContentState,
+  liveActivityPushTargets,
   listLiveActivityPushTokens,
   hasLiveActivityPushTokens,
   liveActivityTargetCounts,
@@ -15,6 +17,7 @@ import {
   sameLiveActivityContent,
   sendLiveActivityPush,
   syncLiveActivityPushToken,
+  type LiveActivityTrackedItem,
   type ScoutWorkActivityState,
 } from "./mobile-push.ts";
 
@@ -69,9 +72,14 @@ function state(overrides: Partial<ScoutWorkActivityState> = {}): ScoutWorkActivi
   };
 }
 
-function registerToken(kind: "update" | "start", pushToken: string, deviceId = "phone-1") {
+function registerToken(
+  kind: "update" | "start",
+  pushToken: string,
+  options: { deviceId?: string; tracked?: LiveActivityTrackedItem[]; shared?: boolean } = {},
+) {
   return syncLiveActivityPushToken({
-    deviceId,
+    deviceId: "phone-1",
+    ...options,
     kind,
     appBundleId: "app.openscout.scout",
     apnsEnvironment: "development",
@@ -138,6 +146,57 @@ describe("Live Activity push tokens", () => {
     expect(registerToken("update", "").removed).toBe(true);
     expect(listLiveActivityPushTokens().map((token) => token.kind)).toEqual(["start"]);
   });
+
+  test("keeps what the phone tracks, and null for an app that sends no list", () => {
+    registerToken("update", UPDATE_TOKEN);
+    expect(listLiveActivityPushTokens()[0]).toMatchObject({ tracked: null, shared: false });
+
+    registerToken("update", UPDATE_TOKEN, {
+      tracked: [{ flightId: " flight-1 ", harness: "claude" }, { harness: "codex" }, { sessionId: "" }],
+      shared: true,
+    });
+    expect(listLiveActivityPushTokens()[0]).toMatchObject({
+      tracked: [{ flightId: "flight-1", harness: "claude" }],
+      shared: true,
+    });
+
+    registerToken("update", UPDATE_TOKEN, {
+      tracked: Array.from({ length: 50 }, (_, index) => ({ flightId: `flight-${index}` })),
+    });
+    expect(listLiveActivityPushTokens()[0]?.tracked).toHaveLength(LIVE_ACTIVITY_MAX_TRACKED_ITEMS);
+  });
+
+  test("an unreadable list tracks nothing rather than everything", () => {
+    registerToken("update", UPDATE_TOKEN, { tracked: [{ flightId: "flight-1" }] });
+    const db = new Database(join(root, "control-plane.sqlite"));
+    db.run("UPDATE live_activity_push_tokens SET tracked_json = '{'");
+    db.close();
+    expect(listLiveActivityPushTokens()[0]?.tracked).toEqual([]);
+  });
+
+  test("a token table from before the filter gains it and keeps its rows", () => {
+    const db = new Database(join(root, "control-plane.sqlite"), { create: true });
+    db.exec(`CREATE TABLE live_activity_push_tokens (
+      id TEXT PRIMARY KEY, device_id TEXT NOT NULL, kind TEXT NOT NULL, activity_id TEXT,
+      app_bundle_id TEXT NOT NULL, apns_environment TEXT NOT NULL, push_token TEXT NOT NULL, updated_at INTEGER NOT NULL);
+      INSERT INTO live_activity_push_tokens VALUES
+        ('la-old', 'phone-1', 'update', 'activity-1', 'app.openscout.scout', 'development', '${UPDATE_TOKEN}', 1);`);
+    db.close();
+    expect(listLiveActivityPushTokens()).toMatchObject([{ id: "la-old", tracked: null, shared: false }]);
+    registerToken("update", UPDATE_TOKEN, { tracked: [{ flightId: "flight-1" }] });
+    expect(listLiveActivityPushTokens()).toMatchObject([{ id: "la-old", tracked: [{ flightId: "flight-1" }] }]);
+  });
+
+  test("pushes go to the running activity, and to a start token only when it tracks something", () => {
+    registerToken("start", START_TOKEN);
+    expect(liveActivityPushTargets()).toEqual([]);
+    registerToken("start", START_TOKEN, { tracked: [] });
+    expect(liveActivityPushTargets()).toEqual([]);
+    registerToken("start", START_TOKEN, { tracked: [{ sessionId: "session-1" }] });
+    expect(liveActivityPushTargets().map((token) => token.kind)).toEqual(["start"]);
+    registerToken("update", UPDATE_TOKEN, { tracked: [{ sessionId: "session-1" }] });
+    expect(liveActivityPushTargets().map((token) => token.kind)).toEqual(["update"]);
+  });
 });
 
 describe("Live Activity pushes through the relay", () => {
@@ -173,8 +232,45 @@ describe("Live Activity pushes through the relay", () => {
     expect(hasLiveActivityPushTokens()).toBe(false);
   });
 
-  test("starts an activity once with an alert where the phone has only a start token", async () => {
+  test("a settled state ends the activity but stays up for a few minutes", async () => {
+    registerToken("update", UPDATE_TOKEN, { tracked: [{ flightId: "flight-1" }] });
+    const relay = captureRelay();
+    const now = Date.UTC(2026, 0, 1, 12, 5, 0);
+    const settled = state({ working: 0, asking: 0, headline: "Refactor the router", since: null });
+
+    await sendLiveActivityPush(settled, { now });
+
+    expect(relay.bodies[0]).toMatchObject({
+      event: "end",
+      contentState: liveActivityContentState(settled),
+      dismissalDate: now / 1000 + 5 * 60,
+    });
+    expect(listLiveActivityPushTokens()).toEqual([]);
+  });
+
+  test("a host that shares the activity never ends it", async () => {
+    registerToken("update", UPDATE_TOKEN, { tracked: [{ flightId: "flight-1" }], shared: true });
+    const relay = captureRelay();
+
+    await sendLiveActivityPush(null);
+    expect(relay.bodies).toEqual([]);
+
+    await sendLiveActivityPush(state({ working: 0, asking: 0 }));
+    expect(relay.bodies.map((body) => body.event)).toEqual(["update"]);
+    expect(listLiveActivityPushTokens()).toHaveLength(1);
+  });
+
+  test("never starts an activity for a phone that says nothing about what it tracks", async () => {
     registerToken("start", START_TOKEN);
+    const relay = captureRelay();
+
+    expect((await sendLiveActivityPush(state(), { priority: 10 })).attemptedCount).toBe(0);
+    expect((await sendLiveActivityPush(state(), { tokens: listLiveActivityPushTokens() })).attemptedCount).toBe(0);
+    expect(relay.bodies).toEqual([]);
+  });
+
+  test("starts an activity once with an alert where the phone has only a start token", async () => {
+    registerToken("start", START_TOKEN, { tracked: [{ sessionId: "session-1" }] });
     const relay = captureRelay();
 
     await sendLiveActivityPush(state());
@@ -190,7 +286,7 @@ describe("Live Activity pushes through the relay", () => {
   });
 
   test("never starts an activity just to end it", async () => {
-    registerToken("start", START_TOKEN);
+    registerToken("start", START_TOKEN, { tracked: [{ sessionId: "session-1" }] });
     const relay = captureRelay();
 
     const result = await sendLiveActivityPush(null);
