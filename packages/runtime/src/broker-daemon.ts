@@ -161,7 +161,7 @@ import { PermissionClassifier } from "./continuation/permission-classifier.js";
 import { FirstSeenPermissionTracker } from "./continuation/first-seen.js";
 import { NO_PERMISSION_VERDICT, readContinuationAudit } from "./continuation/permission-log.js";
 import { PermissionSignals, signalCallFor } from "./continuation/signals.js";
-import { configureAcpPermissionSignals } from "./acp-agent-invocation.js";
+import { configureAcpPermissionSignals, hasLiveAcpWorker } from "./acp-agent-invocation.js";
 import { permissionWaitPatch } from "./broker-blocked-reply.js";
 import { consultLiveDeputy, deputyLedgerEntryForPermission, withSwarmDeputy } from "./broker-permission-deputy.js";
 import { DeputyEvaluator } from "./deputy-evaluator.js";
@@ -3009,6 +3009,22 @@ const tmuxNameForReaper = (endpoint: AgentEndpoint) => endpoint.metadata?.tmuxSe
 const turnReaderForTmuxSession = (name: string) => workerTurnReader(Object.values(runtime.peek().endpoints)
   .find((endpoint) => endpoint.nodeId === nodeId && endpoint.transport === "tmux"
     && tmuxNameForReaper(endpoint) === name && workerTurnReader(endpoint.harness))?.harness);
+const markEndpointsSleptOffline = async (endpoints: AgentEndpoint[], sleepReason = "idle_worker"): Promise<void> => {
+  const sleptAt = Date.now();
+  for (const endpoint of endpoints) {
+    const latest = runtime.peek().endpoints[endpoint.id] ?? endpoint;
+    if (latest.nodeId !== nodeId || latest.state === "offline" || latest.state === "stopped") continue;
+    await persistEndpoint({
+      ...latest,
+      state: "offline",
+      metadata: {
+        ...(latest.metadata ?? {}),
+        sleepReason,
+        sleptAt,
+      },
+    });
+  }
+};
 const relayAgentReaper = new RelayAgentSessionReaper({
   maxIdleWorkers,
   ttlForSession: (name) => localOneOffTmuxEndpoints().some((endpoint) => tmuxNameForReaper(endpoint) === name)
@@ -3016,6 +3032,7 @@ const relayAgentReaper = new RelayAgentSessionReaper({
   listStdioWorkers: () => idleStdioWorkers({
     snapshot: () => runtime.peek(), nodeId, now: Date.now(),
     oneOffTtlMs: oneOffWorkerTtlMs, relayTtlMs: namedWorkerTtlMs, owner: idleLocalStdioWorker,
+    onSlept: (endpoints) => markEndpointsSleptOffline(endpoints, "idle_worker"),
   }),
   snapshot: () => runtime.peek(),
   listTmuxSessions: async () => {
@@ -3049,7 +3066,15 @@ const relayAgentReaper = new RelayAgentSessionReaper({
     }
     return owners;
   },
-  killSession: (sessionName) => sleepLocalAgentSession(sessionName),
+  killSession: async (sessionName) => {
+    await sleepLocalAgentSession(sessionName);
+    const matching = Object.values(runtime.peek().endpoints).filter((endpoint) =>
+      endpoint.nodeId === nodeId
+      && endpoint.transport === "tmux"
+      && tmuxNameForReaper(endpoint) === sessionName,
+    );
+    await markEndpointsSleptOffline(matching, "idle_worker");
+  },
   reconcileLeases: ({ liveSessionNames, owners }) => {
     reconcileRelayAgentProcessLeases({ liveSessionNames, owners });
   },
@@ -3941,6 +3966,7 @@ const localAgentSyncService = new BrokerLocalAgentSyncService({
   isLocalAgentEndpointAliveAsync,
   isLocalAgentSessionAlive,
   isLocalAgentSessionAliveAsync,
+  isAcpEndpointAlive: (endpoint) => hasLiveAcpWorker(endpoint.id),
   shouldDisableGeneratedCodexEndpoint,
   upsertActor: upsertActorDurably,
   upsertAgent: upsertAgentDurably,

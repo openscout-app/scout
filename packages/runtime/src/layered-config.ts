@@ -130,6 +130,16 @@ export const LAYERED_CONFIG_SCHEMA: readonly LayeredConfigKeySpec[] = [
     sensitive: true,
     description: "Host-local credential references.",
   },
+  {
+    key: "lifecycle",
+    scope: "host",
+    defaultValue: {
+      inactivityHours: 24,
+      reviewStaleDays: 7,
+      retentionDays: 7,
+    },
+    description: "Host runtime active-field lifecycle and retention thresholds.",
+  },
 
   // Project-safe keys: permitted in global, project, project-local, env, and flag layers.
   {
@@ -1194,6 +1204,67 @@ export function loadLayeredConfig(options: LoadLayeredConfigOptions = {}): Layer
       }
       break;
     }
+  }
+
+  // Host lifecycle leaf env overrides merge into `effective.lifecycle` so
+  // setting one knob never wipes sibling fields configured in settings.json.
+  const lifecycleEnvSpecs: ReadonlyArray<{
+    field: "inactivityHours" | "reviewStaleDays" | "retentionDays";
+    envVar: string;
+    parse: (raw: string) => { ok: true; value: number } | { ok: false; error: string };
+  }> = [
+    {
+      field: "inactivityHours",
+      envVar: "OPENSCOUT_INACTIVITY_HOURS",
+      parse: (raw) => {
+        const n = Number(raw);
+        if (!Number.isFinite(n) || n < 1 || n > 720) {
+          return { ok: false, error: `expected number between 1 and 720, got ${JSON.stringify(raw)}` };
+        }
+        return { ok: true, value: n };
+      },
+    },
+    {
+      field: "reviewStaleDays",
+      envVar: "OPENSCOUT_REVIEW_STALE_DAYS",
+      parse: (raw) => {
+        if (!/^\d+$/.test(raw)) return { ok: false, error: `expected whole number 0-365, got ${JSON.stringify(raw)}` };
+        const n = Number.parseInt(raw, 10);
+        if (n < 0 || n > 365) return { ok: false, error: `expected whole number 0-365, got ${JSON.stringify(raw)}` };
+        return { ok: true, value: n };
+      },
+    },
+    {
+      field: "retentionDays",
+      envVar: "OPENSCOUT_RETENTION_DAYS",
+      parse: (raw) => {
+        if (!/^\d+$/.test(raw)) return { ok: false, error: `expected whole number 0-365, got ${JSON.stringify(raw)}` };
+        const n = Number.parseInt(raw, 10);
+        if (n < 0 || n > 365) return { ok: false, error: `expected whole number 0-365, got ${JSON.stringify(raw)}` };
+        return { ok: true, value: n };
+      },
+    },
+  ];
+  for (const lifecycleEnv of lifecycleEnvSpecs) {
+    const raw = env[lifecycleEnv.envVar]?.trim();
+    if (!raw) continue;
+    const parsed = lifecycleEnv.parse(raw);
+    if (!parsed.ok) {
+      issues.push({
+        code: "config.invalid",
+        severity: "error",
+        layer: "env",
+        file: null,
+        key: `lifecycle.${lifecycleEnv.field}`,
+        message: `Invalid value in environment variable ${lifecycleEnv.envVar} for "lifecycle.${lifecycleEnv.field}": ${parsed.error}`,
+      });
+      continue;
+    }
+    mergeKeyIntoEffective(effective, provenance, "lifecycle", { [lifecycleEnv.field]: parsed.value }, {
+      layer: "env",
+      file: null,
+      envVar: lifecycleEnv.envVar,
+    });
   }
 
   // Layer 1 (highest): CLI flags

@@ -4853,7 +4853,7 @@ function buildLocalAgentBinding(
       nodeId,
       harness: normalizeLocalAgentHarness(normalizedRecord.harness),
       transport: normalizedRecord.transport,
-      state: alive ? "idle" : "waiting",
+      state: alive ? "idle" : "offline",
       cwd: normalizedRecord.cwd,
       projectRoot,
       sessionId: normalizedRecord.tmuxSession,
@@ -4967,16 +4967,18 @@ export async function listRelayAgentTmuxSessionOwners(): Promise<Map<string, str
 
 export async function loadRegisteredLocalAgentBindings(
   nodeId: string,
-  options: { ensureOnline?: boolean; agentIds?: string[]; harness?: AgentHarness } = {},
+  options: { ensureOnline?: boolean; agentIds?: string[]; harness?: AgentHarness; includeArchived?: boolean } = {},
 ): Promise<LocalAgentBinding[]> {
   const [registry, overrides] = await Promise.all([
     readLocalAgentRegistry(),
     readRelayAgentOverrides(),
   ]);
   const requestedAgentIds = new Set((options.agentIds ?? []).filter(Boolean));
-  const selectedEntries = Object.entries(registry).filter(([agentId]) => (
-    requestedAgentIds.size === 0 || requestedAgentIds.has(agentId)
-  ));
+  const selectedEntries = Object.entries(registry).filter(([agentId]) => {
+    if (requestedAgentIds.size > 0) return requestedAgentIds.has(agentId);
+    if (!options.includeArchived && typeof overrides[agentId]?.archivedAt === "number") return false;
+    return true;
+  });
 
   const results = await Promise.all(selectedEntries.map(async ([agentId, record]) => {
     const baseRecord = overrides[agentId]?.projectRoot

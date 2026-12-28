@@ -42,6 +42,8 @@ export async function idleStdioWorkers(input: {
   owner: (endpoint: AgentEndpoint) => Promise<Pick<IdleWorker, "key"> & {
     sleep: (stillCurrent: () => boolean) => Promise<boolean>;
   } | undefined>;
+  /** Called right after the process is parked so bound endpoints transition to offline. */
+  onSlept?: (endpoints: AgentEndpoint[]) => Promise<void> | void;
 }): Promise<IdleWorker[]> {
   const snapshot = input.snapshot();
   const workers = new Map<string, IdleWorker>();
@@ -59,15 +61,25 @@ export async function idleStdioWorkers(input: {
       key: owner.key,
       idleMs: Math.max(0, input.now - lastActivity),
       ttlMs: isOneOffReaperEndpoint(endpoint) ? input.oneOffTtlMs : input.relayTtlMs,
-      sleep: () => owner.sleep(() => {
-        const current = input.snapshot();
-        return records.every((record) => {
-          const latest = current.endpoints[record.id];
-          return latest && stdioReaperEndpoint(latest, input.nodeId)
-            && lastSessionActivity(current, latest) <= lastActivity
-            && !Object.values(current.flights).some((flight) => activeFlightForAgent(flight, latest.agentId));
+      sleep: async () => {
+        const slept = await owner.sleep(() => {
+          const current = input.snapshot();
+          return records.every((record) => {
+            const latest = current.endpoints[record.id];
+            return latest && stdioReaperEndpoint(latest, input.nodeId)
+              && lastSessionActivity(current, latest) <= lastActivity
+              && !Object.values(current.flights).some((flight) => activeFlightForAgent(flight, latest.agentId));
+          });
         });
-      }),
+        if (slept && input.onSlept) {
+          const current = input.snapshot();
+          const currentRecords = records
+            .map((record) => current.endpoints[record.id])
+            .filter((record): record is AgentEndpoint => Boolean(record));
+          if (currentRecords.length > 0) await input.onSlept(currentRecords);
+        }
+        return slept;
+      },
     };
     // Multiple endpoint records may name the same process. Use its latest activity.
     const previous = workers.get(worker.key);

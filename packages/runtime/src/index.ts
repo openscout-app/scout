@@ -86,6 +86,31 @@ export * from "./harness-model-preferences.js";
 export * from "./runtime-list-preferences.js";
 export * from "./local-config.js";
 export * from "./layered-config.js";
+export {
+  clearRuntimeLifecycleConfigCache,
+  DEFAULT_LIFECYCLE_INACTIVITY_HOURS,
+  DEFAULT_LIFECYCLE_RETENTION_DAYS,
+  DEFAULT_LIFECYCLE_REVIEW_STALE_DAYS,
+  LIFECYCLE_ENV_VARS,
+  lifecycleInactivityMs,
+  lifecycleReviewStaleMs,
+  MAX_LIFECYCLE_INACTIVITY_HOURS,
+  MAX_LIFECYCLE_RETENTION_DAYS,
+  MAX_LIFECYCLE_REVIEW_STALE_DAYS,
+  MIN_LIFECYCLE_INACTIVITY_HOURS,
+  MIN_LIFECYCLE_RETENTION_DAYS,
+  MIN_LIFECYCLE_REVIEW_STALE_DAYS,
+  normalizeRuntimeLifecycleConfig,
+  parseLifecycleInactivityHours,
+  parseLifecycleRetentionDays,
+  parseLifecycleReviewStaleDays,
+  readStoredRuntimeLifecycleSettings,
+  resolveRuntimeLifecycleConfig,
+  writeStoredRuntimeLifecycleSettings,
+  type RuntimeLifecycleConfig,
+  type RuntimeLifecycleSettingsPatch,
+  type StoredRuntimeLifecycleSettings,
+} from "./runtime-lifecycle.js";
 export * from "./open-scout-network.js";
 export * from "./thread-events.js";
 export * from "./mobile-push.js";

@@ -4,6 +4,7 @@ import type {
   ActorIdentity,
   AgentDefinition,
   AgentEndpoint,
+  FlightRecord,
 } from "@openscout/protocol";
 
 import {
@@ -82,6 +83,7 @@ function binding(input: {
 function snapshot(input: {
   agents?: Record<string, AgentDefinition>;
   endpoints?: Record<string, AgentEndpoint>;
+  flights?: Record<string, FlightRecord>;
 } = {}): RuntimeSnapshot {
   return {
     nodes: {},
@@ -93,7 +95,7 @@ function snapshot(input: {
     messages: {},
     readCursors: {},
     invocations: {},
-    flights: {},
+    flights: input.flights ?? {},
     collaborationRecords: {},
   };
 }
@@ -818,5 +820,97 @@ describe("BrokerLocalAgentSyncService", () => {
 
     expect(harness.upsertedAgents).toHaveLength(bindings.length);
     expect(immediateFiredDuringSync).toBe(true);
+  });
+
+  test("reconciles dead stdio, ACP, and heartbeat endpoints offline without touching active flights", async () => {
+    const deadClaude = endpoint({
+      id: "ep.dead-claude",
+      agentId: "dead-claude",
+      transport: "claude_stream_json",
+      harness: "claude",
+      state: "idle",
+      metadata: { startedAt: 1_000 },
+    });
+    const deadAcp = endpoint({
+      id: "ep.dead-acp",
+      agentId: "dead-acp",
+      transport: "grok_acp",
+      harness: "grok",
+      state: "idle",
+      metadata: { startedAt: 1_000 },
+    });
+    const deadChannel = endpoint({
+      id: "ep.dead-channel",
+      agentId: "dead-channel",
+      transport: "claude_channel",
+      harness: "claude",
+      state: "registered",
+      metadata: { lastSeenAt: 1_000 },
+    });
+    const busyAcp = endpoint({
+      id: "ep.busy-acp",
+      agentId: "busy-acp",
+      transport: "grok_acp",
+      harness: "grok",
+      state: "active",
+      metadata: { startedAt: 1_000 },
+    });
+    const snap = snapshot({
+      endpoints: {
+        [deadClaude.id]: deadClaude,
+        [deadAcp.id]: deadAcp,
+        [deadChannel.id]: deadChannel,
+        [busyAcp.id]: busyAcp,
+      },
+      flights: {
+        "flt-busy": {
+          id: "flt-busy",
+          invocationId: "inv-busy",
+          requesterId: "operator",
+          targetAgentId: "busy-acp",
+          state: "running",
+          startedAt: 2_000,
+        },
+      },
+    });
+    const persisted: AgentEndpoint[] = [];
+    const service = new BrokerLocalAgentSyncService({
+      nodeId: "node-1",
+      configuredCoreAgentIds: [],
+      runtime: { snapshot: () => snap, peek: () => snap },
+      registrySignature: async () => "sig-reconcile",
+      migrateRelayAgentKeys: async () => {},
+      readRelayAgentOverrides: async () => ({}),
+      loadRegisteredLocalAgentBindings: async () => [],
+      clearGitBranchCache: () => {},
+      isGeneratedLocalAgentMetadata: () => false,
+      isLocalAgentEndpointAlive: () => false,
+      isLocalAgentSessionAlive: () => false,
+      isAcpEndpointAlive: async () => false,
+      shouldDisableGeneratedCodexEndpoint: () => false,
+      upsertActor: async () => {},
+      upsertAgent: async () => {},
+      persistEndpoint: async (ep) => { persisted.push(ep); },
+      retireLegacyPairingSessionAgents: async () => {},
+      reconcileManagedPairingEndpoints: async () => {},
+      reconcileStaleWorkingFlights: async () => {},
+      reconcileStaleLocalDeliveries: async () => {},
+      now: () => 50_000,
+    });
+
+    await service.sync();
+
+    const byId = new Map(persisted.map((ep) => [ep.id, ep]));
+    expect(byId.get(deadClaude.id)?.state).toBe("offline");
+    expect(byId.get(deadClaude.id)?.metadata?.sleepReason).toBe("process_not_running");
+    expect(byId.get(deadClaude.id)?.metadata?.lastFailedAt).toBeUndefined();
+
+    expect(byId.get(deadAcp.id)?.state).toBe("offline");
+    expect(byId.get(deadAcp.id)?.metadata?.sleepReason).toBe("process_not_running");
+
+    expect(byId.get(deadChannel.id)?.state).toBe("offline");
+    expect(byId.get(deadChannel.id)?.metadata?.sleepReason).toBe("heartbeat_expired");
+
+    expect(byId.has(busyAcp.id)).toBe(false);
   });
 });

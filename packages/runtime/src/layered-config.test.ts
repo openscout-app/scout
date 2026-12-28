@@ -233,6 +233,7 @@ describe("layered-config", () => {
       extensions: { evil: true },
       tokens: { bridge: "not-a-secret-format" },
       credentials: { primary: "ref" },
+      lifecycle: { inactivityHours: 720 },
       unknownKey: "should-be-dropped",
     });
 
@@ -263,6 +264,11 @@ describe("layered-config", () => {
     expect(result.effective.extensions).toBeUndefined();
     expect(result.effective.tokens).toBeUndefined();
     expect(result.effective.credentials).toBeUndefined();
+    expect(result.effective.lifecycle).toEqual({
+      inactivityHours: 24,
+      reviewStaleDays: 7,
+      retentionDays: 7,
+    });
     expect(result.effective.unknownKey).toBeUndefined();
 
     const disallowed = result.issues.filter((issue) => issue.code === "config.project-disallowed-key");

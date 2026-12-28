@@ -74,3 +74,29 @@ test("expired one-offs free cap space when an older named worker has a longer TT
   ]);
   expect(planIdleWorkerSleeps(await collect(), 1).map(worker => worker.key)).toEqual(["expired"]);
 });
+
+test("onSlept receives bound endpoints right after a worker sleeps", async () => {
+  const sleptEndpoints: string[] = [];
+  const known = createRuntimeRegistrySnapshot({
+    endpoints: {
+      ep1: endpoint("ep1", 20 * 60_000),
+    },
+  });
+  const workers = await idleStdioWorkers({
+    snapshot: () => known,
+    nodeId: "local",
+    now,
+    oneOffTtlMs: DEFAULT_CARDLESS_SESSION_IDLE_TTL_MS,
+    relayTtlMs: 30 * 60_000,
+    owner: async (record) => ({
+      key: record.id,
+      sleep: async (stillCurrent) => stillCurrent(),
+    }),
+    onSlept: (endpoints) => {
+      sleptEndpoints.push(...endpoints.map((ep) => ep.id));
+    },
+  });
+  expect(workers).toHaveLength(1);
+  expect(await workers[0]!.sleep()).toBe(true);
+  expect(sleptEndpoints).toEqual(["ep1"]);
+});
