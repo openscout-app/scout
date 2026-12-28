@@ -150,6 +150,26 @@ node scripts/release-notes.mjs <version>
 `scripts/release-notes.test.mjs` fails when a section from 0.5.1 on has no
 headline bullet.
 
+## 0.12.1 unified Antigravity setup, inline MCP App cards, and cloud sessions
+
+Scout 0.12.1 unifies the Antigravity plugin and disk-projected session
+discovery across Desktop, CLI, and IDE stores, upgrades the inline MCP App
+suite with a five-view Control Plane, live Swarm Plan preview, and shared
+ledger cards, adds Codex Cloud and Claude Managed Agents session support,
+scopes browser-paired device keys away from terminal and remote-desktop RPCs,
+and keeps the runtime responsive during cold registry and transcript scans.
+Install with `bun add -g @openscout/scout`.
+
+### What's changed
+
+* Unify Antigravity setup, inline MCP App cards, and cloud sessions
+* Project Antigravity Desktop, CLI, and IDE sessions from disk and locks
+* Deliver open Antigravity Desktop turns over a local sidecar socket
+* Add the five-view Control Plane, inline Swarm Plan, and ledger cards
+* Support Codex Cloud live threads and Claude Managed Agents sessions
+* Restrict browser-paired device keys from terminal and desktop RPCs
+* Keep runtime requests responsive during cold registry and tail scans
+
 ## 0.11.0 canonical search, operator notify, and OTLP telemetry
 
 Scout 0.11.0 adds the canonical `search` MCP verb with narrow observed-session
