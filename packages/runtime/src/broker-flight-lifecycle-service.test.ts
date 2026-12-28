@@ -17,6 +17,7 @@ import {
   STALE_LOCAL_DELIVERY_GRACE_MS,
   shouldIgnoreFlightUpdate,
   staleLocalDeliveryReason,
+  transcriptActivity,
 } from "./broker-flight-lifecycle-service.js";
 import type { RuntimeSnapshot } from "./scout-dispatcher.js";
 
@@ -1056,6 +1057,30 @@ describe("flight supervisor", () => {
     expect(stalled.snapshot.flights[running.id].metadata?.liveness).toBe("stalled");
     // Silence alone never ends it.
     expect(stalled.snapshot.flights[running.id].state).toBe("running");
+  });
+
+  test("a tmux session that keeps writing under the harness's own id is active, even after it was marked stalled", async () => {
+    const minute = 60_000;
+    const running = testFlight({
+      state: "running", startedAt: 1_000,
+      metadata: {
+        liveness: "stalled", lastEvidenceAt: 1_000,
+        dispatchAck: { ...ack, sessionId: "session-scout", acknowledgedAt: 1_000, executionResolution: { sessionId: "claude-native" } },
+      },
+    });
+    const now = 40 * minute;
+    const h = createHarness({
+      snapshot: testSnapshot({ flights: { [running.id]: running } }),
+      localNodeId: "node-1", activeInvocationIds: ["invocation-1"], now, deadAfterMs: 30 * minute,
+      sessionActivity: transcriptActivity([
+        { sessionId: "claude-native", mtimeMs: now - 5 * minute },
+        { sessionId: "claude-native", mtimeMs: now - minute },
+        { sessionId: null, mtimeMs: now },
+      ]),
+    });
+    await h.service.superviseFlights();
+    expect(h.snapshot.flights[running.id].state).toBe("running");
+    expect(h.snapshot.flights[running.id].metadata).toMatchObject({ liveness: "active", lastEvidenceAt: now - minute });
   });
 
   test("silence ends a flight only when deadAfter is configured", async () => {
