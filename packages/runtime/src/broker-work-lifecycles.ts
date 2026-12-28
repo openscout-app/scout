@@ -65,6 +65,7 @@ import {
 } from "@openscout/protocol";
 
 import type { BrokerJournalEntry } from "./broker-mutations.js";
+import { isCollaborationDormant } from "./registry.js";
 import { RetryablePreEffectFailure, type BrokerRequestReceipts } from "./broker-request-receipts.js";
 import { planNativeWorkSwarm, planWorkTaskCheckpoint, swarmBackEdgesFor } from "./broker-board-swarm.js";
 import { WorkClaimConflictError, applyWorkClaim, dropClaimWhenTerminal, planWorkClaim } from "./broker-work-claims.js";
@@ -603,6 +604,7 @@ export class BrokerWorkLifecycleService {
     const stationOf = (record: WorkItemRecord) => currentWorkStation(machine, { ...record, placement: workPlacementOf(record) });
     const records = this.options.listWorkItems()
       .filter(record => this.options.registry.forRecord(record).id === lifecycleId)
+      .filter(record => query.includeDormant === true || !isCollaborationDormant(record))
       .filter(record => !isWorkItemTerminalState(record.state) || record.updatedAt >= closedSince)
       .filter(record => !matches || matches(record, stationOf(record)))
       .sort((a, b) => b.updatedAt - a.updatedAt || (paged ? compareBoardId(a.id, b.id) : 0));
