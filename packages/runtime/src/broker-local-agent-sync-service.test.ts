@@ -913,4 +913,43 @@ describe("BrokerLocalAgentSyncService", () => {
 
     expect(byId.has(busyAcp.id)).toBe(false);
   });
+
+  test("preserves dormant relay agents with inactiveAt instead of marking them staleLocalRegistration", async () => {
+    const dormantAgent = agent({
+      id: "dormant.ws.node",
+      definitionId: "dormant",
+      metadata: { source: "relay-agent-registry", inactiveAt: 10_000 },
+    });
+    const dormantEndpoint = endpoint({
+      id: "ep.dormant",
+      agentId: dormantAgent.id,
+      transport: "claude_stream_json",
+      harness: "claude",
+      state: "idle",
+      metadata: { generatedLocalAgent: true, source: "relay-agent-registry" },
+    });
+    const harness = createHarness({
+      snapshot: snapshot({
+        agents: { [dormantAgent.id]: dormantAgent },
+        endpoints: { [dormantEndpoint.id]: dormantEndpoint },
+      }),
+      overrides: {
+        [dormantAgent.id]: {
+          agentId: dormantAgent.id,
+          projectRoot: "/tmp/repo",
+          source: "manual",
+          inactiveAt: 10_000,
+        },
+      },
+      bindings: [],
+    });
+
+    await harness.service.sync();
+
+    expect(harness.upsertedAgents.some((a) => a.id === dormantAgent.id && a.metadata?.staleLocalRegistration === true)).toBe(false);
+    const updated = harness.persistedEndpoints.find((ep) => ep.id === dormantEndpoint.id);
+    expect(updated?.state).toBe("offline");
+    expect(updated?.metadata?.inactiveAt).toBe(10_000);
+    expect(updated?.metadata?.staleLocalRegistration).toBeUndefined();
+  });
 });

@@ -269,6 +269,10 @@ export type RelayAgentOverride = {
   // persisted override so it survives config edits (the override converter
   // spreads existing fields) and the local→broker sync.
   archivedAt?: number;
+  // Set when the runtime moves a quiet agent off the active field after
+  // `lifecycle.inactivityHours`. Unlike `archivedAt` or retirement, a dormant
+  // agent stays searchable in trace history and respawns on demand.
+  inactiveAt?: number;
   // How top-level messages to this agent are handled: "fork" opens a thread
   // with its own forked session. Absent means "off". Like archivedAt, it
   // lives on the persisted override and survives config edits.

@@ -1,4 +1,4 @@
-import { agentDirectory, registryValues } from "./registry.js";
+import { agentDirectory, isAgentDormant, registryValues } from "./registry.js";
 import { receiveTransportLiveness } from "./local-endpoint-liveness.js";
 import { isExternalSessionEndpoint } from "./external-session-transport.js";
 import type {
@@ -502,7 +502,8 @@ export function evaluateBrokerAvailability(input: {
   }
   if (input.launchRoute?.projectRoot.trim() && input.launchRoute.harness) {
     return {
-      ...result, state: "can_start", reason: "verified_launcher",
+      ...result, state: "can_start",
+      reason: isAgentDormant(agent) ? "dormant_agent_wakeable" : "verified_launcher",
       supportedActions: ["start"], selectedRoute: { kind: "launch", ...input.launchRoute },
     };
   }
