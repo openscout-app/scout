@@ -117,6 +117,8 @@ export type BrokerFlightLifecycleServiceOptions = {
   /** Newest transcript activity per harness session id, as liveness evidence. */
   sessionActivity?: () => ReadonlyMap<string, number>;
   deadlines?: Partial<SupervisorDeadlines>;
+  /** Optional dynamic deadline resolver (e.g. host `lifecycle.inactivityHours`). */
+  resolveDeadlines?: () => Partial<SupervisorDeadlines>;
   /** Runs inside the writer; the report intent commits with terminal truth. */
   prepareTerminalReport?: (flight: FlightRecord, invocation: InvocationRequest | undefined) => FlightRecord;
   deliverTerminalReport?: (flightId: string) => Promise<unknown>;
@@ -654,7 +656,11 @@ export class BrokerFlightLifecycleService {
   }
 
   private deadlines(): SupervisorDeadlines {
-    return { ...DEFAULT_SUPERVISOR_DEADLINES, ...(this.options.deadlines ?? {}) };
+    return {
+      ...DEFAULT_SUPERVISOR_DEADLINES,
+      ...(this.options.deadlines ?? {}),
+      ...(this.options.resolveDeadlines?.() ?? {}),
+    };
   }
 
   private async superviseOnce(): Promise<void> {
@@ -693,7 +699,6 @@ export class BrokerFlightLifecycleService {
         await this.declareDead(flight, failure, now);
         continue;
       }
-      if (flight.state !== "running") continue;
 
       activity ??= this.options.sessionActivity?.() ?? new Map();
       const sessionId = flightSessionId(flight);
@@ -707,6 +712,7 @@ export class BrokerFlightLifecycleService {
         }, now);
         continue;
       }
+      if (flight.state !== "running") continue;
       const liveness = flightLiveness({ lastEvidenceAt, now, deadlines });
       if (liveness === recordedFlightLiveness(flight)) continue;
       // Only a change of level is written, so a quiet flight costs one write

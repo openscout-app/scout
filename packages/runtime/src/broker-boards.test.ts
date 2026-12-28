@@ -209,7 +209,7 @@ describe("boards", () => {
     expect(boards.read("default", { filter: "ready", limit: 1 }).cards).toHaveLength(1);
   });
 
-  test("enforces the 24h active session lifecycle: inactive sessions and failed asks are never blocked", async () => {
+  test("reflects runtime state without observer-side age filters, hides dormant reviews by default, and surfaces them with includeDormant", async () => {
     const DAY = 24 * 60 * 60 * 1000;
     const NOW = 100 * DAY;
     const runtime = createInMemoryControlRuntime({}, { localNodeId: "node-1" });
@@ -229,15 +229,18 @@ describe("boards", () => {
         createdAt: NOW - 60 * DAY,
         updatedAt: NOW - 60 * DAY,
       }),
-      // 2. Old `doing` item whose waiting flight has been silent for >24h (aged into history)
+      // 2. Dormant human review aged by runtime lifecycle (hidden by default, shown with includeDormant)
       workItem({
-        id: "stale-flight-work",
-        title: "Stale waiting flight from 5 days ago",
-        state: "working",
-        createdAt: NOW - 5 * DAY,
-        updatedAt: NOW - 5 * DAY,
+        id: "dormant-review",
+        title: "Untouched review from 10 days ago",
+        state: "review",
+        acceptanceState: "pending",
+        requestedById: "operator",
+        createdAt: NOW - 10 * DAY,
+        updatedAt: NOW - 10 * DAY,
+        metadata: { dormantAt: NOW - DAY },
       }),
-      // 3. Live `doing` item with a waiting flight active 10m ago (MUST be blocked)
+      // 3. Live `doing` item with a waiting flight (MUST be blocked)
       workItem({
         id: "live-flight-work",
         title: "Active waiting flight",
@@ -245,16 +248,7 @@ describe("boards", () => {
         createdAt: NOW - 20 * 60_000,
         updatedAt: NOW - 10 * 60_000,
       }),
-      // 4. Unclaimed `waiting` item with no active session (must NOT be blocked)
-      workItem({
-        id: "unclaimed-waiting",
-        title: "Unclaimed waiting task",
-        state: "waiting",
-        waitingOn: { kind: "condition", label: "Something vague" },
-        createdAt: NOW - 2 * DAY,
-        updatedAt: NOW - 2 * DAY,
-      }),
-      // 5. Active swarm chain: step 2 waits on live step 1 (MUST be blocked)
+      // 4. Active swarm chain: step 2 waits on live step 1 (MUST be blocked)
       workItem({
         id: "swarm-step-2",
         title: "Downstream task on live chain",
@@ -264,25 +258,6 @@ describe("boards", () => {
         updatedAt: NOW - 5 * 60_000,
         metadata: {
           [WORK_SWARM_NODE_METADATA_KEY]: { rootWorkId: "swarm-root", key: "step-2", needs: ["live-flight-work"] },
-        },
-      }),
-      // 6. Dead swarm chain: waits on a 9-day-old dead prerequisite (must NOT be blocked)
-      workItem({
-        id: "dead-swarm-step-1",
-        title: "Abandoned upstream task",
-        state: "working",
-        createdAt: NOW - 9 * DAY,
-        updatedAt: NOW - 9 * DAY,
-      }),
-      workItem({
-        id: "dead-swarm-step-2",
-        title: "Abandoned downstream task",
-        state: "waiting",
-        waitingOn: { kind: "condition", label: "Waiting on prerequisite tasks" },
-        createdAt: NOW - 9 * DAY,
-        updatedAt: NOW - 9 * DAY,
-        metadata: {
-          [WORK_SWARM_NODE_METADATA_KEY]: { rootWorkId: "dead-root", key: "dead-2", needs: ["dead-swarm-step-1"] },
         },
       }),
     ];
@@ -301,11 +276,9 @@ describe("boards", () => {
       now: () => NOW,
     });
     const invocations: Record<string, InvocationRequest> = {
-      "inv-stale": invocation("inv-stale", "stale-flight-work"),
       "inv-live": invocation("inv-live", "live-flight-work"),
     };
     const flights: Record<string, FlightRecord> = {
-      "flt-stale": { id: "flt-stale", invocationId: "inv-stale", requesterId: "operator", targetAgentId: "agent-1", state: "waiting", startedAt: NOW - 5 * DAY },
       "flt-live": { id: "flt-live", invocationId: "inv-live", requesterId: "operator", targetAgentId: "agent-1", state: "waiting", startedAt: NOW - 10 * 60_000 },
     };
     const boards = new BrokerBoardService({
@@ -329,6 +302,9 @@ describe("boards", () => {
 
     const overview = boards.read("default");
     expect(overview.cards.map((c) => c.workId).sort()).toEqual(["live-flight-work", "swarm-step-2"]);
+
+    const withDormant = boards.read("default", { includeDormant: true });
+    expect(withDormant.cards.map((c) => c.workId).sort()).toEqual(["dormant-review", "live-flight-work", "swarm-step-2"]);
   });
 
   test("an unknown board is a 404", async () => {

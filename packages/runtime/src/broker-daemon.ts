@@ -315,7 +315,7 @@ import {
 } from "./scout-dispatcher.js";
 import { assertNoReservedStoredAgentNames } from "./reserved-agent-audit.js";
 import { buildCollaborationInvocation } from "./collaboration-invocations.js";
-import { lifecycleInactivityMs, resolveRuntimeLifecycleConfig } from "./runtime-lifecycle.js";
+import { lifecycleInactivityMs, lifecycleReviewStaleMs, resolveRuntimeLifecycleConfig } from "./runtime-lifecycle.js";
 import { loadUserConfig, resolveOperatorName } from "./user-config.js";
 import {
   resolveIrohMeshEntrypointFromEnv,
@@ -1619,6 +1619,60 @@ async function reconcileExistingFailedWork(): Promise<void> {
     await new Promise<void>(resolve => setImmediate(resolve));
   }
 }
+async function reconcileInactiveCollaborationWork(reason: "startup" | "periodic"): Promise<void> {
+  const now = Date.now();
+  const config = resolveRuntimeLifecycleConfig({ now });
+  const inactivityMs = lifecycleInactivityMs(config);
+  const reviewStaleMs = lifecycleReviewStaleMs(config);
+  const totals = { cancelledExecution: 0, landedCompleted: 0, dormantHuman: 0 };
+  const activeFlightWorkIds = new Set<string>();
+  const snap = runtime.peek();
+  for (const flight of Object.values(snap.flights)) {
+    if (isTerminalFlightState(flight.state)) continue;
+    const inv = knownInvocations.get(flight.invocationId) ?? snap.invocations[flight.invocationId];
+    const workId = inv && workItemStore.workIdForInvocation(inv);
+    if (workId) activeFlightWorkIds.add(workId);
+  }
+  const hasActiveFlight = (workId: string) => activeFlightWorkIds.has(workId);
+  const buckets: ReadonlyArray<{ kind: "work_item" | "question"; state: string }> = [
+    { kind: "work_item", state: "working" },
+    { kind: "work_item", state: "waiting" },
+    { kind: "work_item", state: "review" },
+    { kind: "question", state: "open" },
+  ];
+  for (const bucket of buckets) {
+    let cursor: { afterCreatedAt: number; afterId: string } | undefined;
+    for (;;) {
+      const page = journal.listCollaborationRecords({
+        kind: bucket.kind,
+        state: bucket.state,
+        orderByCreatedAt: true,
+        ...cursor,
+        limit: 100,
+      });
+      if (!page.length) break;
+      const pageResult = await workItemStore.reconcileInactiveCollaborationRecords(page, {
+        now,
+        inactivityMs,
+        reviewStaleMs,
+        hasActiveFlight,
+      });
+      totals.cancelledExecution += pageResult.cancelledExecution;
+      totals.landedCompleted += pageResult.landedCompleted;
+      totals.dormantHuman += pageResult.dormantHuman;
+      const last = page.at(-1)!;
+      cursor = { afterCreatedAt: last.createdAt, afterId: last.id };
+      await new Promise<void>(resolve => setImmediate(resolve));
+    }
+  }
+  if (totals.cancelledExecution + totals.landedCompleted + totals.dormantHuman > 0) {
+    console.log(
+      `[openscout-runtime] collaboration lifecycle (${reason}, >${config.inactivityHours}h / ${config.reviewStaleDays}d): `
+      + `${totals.cancelledExecution} abandoned closed, ${totals.landedCompleted} completed landed, `
+      + `${totals.dormantHuman} untouched human review/question(s) aged to dormant`,
+    );
+  }
+}
 const wakeLocalSessionForBroker = (input: ExactSessionWakeInput): Promise<LocalSessionWakeResult> =>
   wakeLocalHarnessSession({
     nodeId,
@@ -2270,6 +2324,9 @@ const flightLifecycleService = new BrokerFlightLifecycleService({
   runtime,
   journal,
   durableStore,
+  resolveDeadlines: () => ({
+    deadAfterMs: lifecycleInactivityMs(resolveRuntimeLifecycleConfig()),
+  }),
   invocationFor: (invocationId) => knownInvocations.get(invocationId),
   updateDeliveryStatus: updateDeliveryStatusDurably,
   updateDeliveryStatusIf: deliveryStore.updateDeliveryStatusIf,
@@ -9313,7 +9370,14 @@ function recoverStartupWork(): void {
   recoverTerminalReports();
   recoverTerminalWorkPromotions();
   void workOrchestrator?.reconcileActiveRuns().catch(error => console.warn("[openscout-runtime] work orchestrator reconciliation incomplete:", error));
-  void reconcileExistingFailedWork().catch(error => console.warn("[openscout-runtime] failed-work reconciliation incomplete:", error));
+  void reconcileExistingFailedWork()
+    .catch(error => console.warn("[openscout-runtime] failed-work reconciliation incomplete:", error))
+    .then(() => {
+      if (shuttingDown) return;
+      return reconcileInactiveCollaborationWork("startup").catch(error =>
+        console.warn("[openscout-runtime] collaboration lifecycle reconciliation incomplete:", error),
+      );
+    });
   // Pending derivations are computed from records, so one pass finds what a restart left.
   derivedRecords.kick();
   // Reconcile persisted external attempts without repeating a provider send.
@@ -9451,6 +9515,9 @@ function startBrokerCoordination(): void {
       if (shuttingDown) return;
       fieldInactivityReaper.sweep("periodic").catch((error) => {
         console.error("[openscout-runtime] periodic field inactivity sweep failed:", error);
+      });
+      reconcileInactiveCollaborationWork("periodic").catch((error) => {
+        console.warn("[openscout-runtime] periodic collaboration lifecycle sweep failed:", error);
       });
     }, Math.max(60_000, fieldInactivitySweepIntervalMs)).unref();
   }
