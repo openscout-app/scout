@@ -1,7 +1,7 @@
 /** Commands, deliveries to agents, skills, invocations and flights. */
 import { checkRunDeadline, deliveryRunContract } from "./delivery-run-contract.js";
 import { homedir } from "node:os";
-import { flightFriction, projectFlightRecord } from "@openscout/protocol";
+import { SCOUT_INCLUDE_HEADER, flightFriction, projectFlightRecord } from "@openscout/protocol";
 import type {
   ControlCommand,
   FlightState,
@@ -307,7 +307,7 @@ export async function handleDeliverAndInvokeRoute(ctx: BrokerRouteContext): Prom
       // Only this machine's own callers are told how busy a host is: not a guest
       // or a peer. The work is already accepted, so a failed reading is dropped.
       const withMachine = async (delivery: ScoutDeliverAcceptedResponse) => {
-        if (!delivery.flight || !mayUseControlRoute(false)) return delivery;
+        if (request.headers[SCOUT_INCLUDE_HEADER] !== "machine" || !delivery.flight || !mayUseControlRoute(false)) return delivery;
         try {
           const landedOn = deps.nodeForAcceptedDelivery?.(delivery);
           const machine = landedOn ? await deps.hostMachineDispatch?.forNode(landedOn) : null;

@@ -3,6 +3,7 @@ import {
   CHANNEL_ID_PREFIX,
   EMPTY_SESSION_TASK_LINK,
   REPLY_POINTS_CAPABILITY,
+  SCOUT_INCLUDE_HEADER,
   SCOUT_TASKS_CAPABILITY,
   agentRosterTag,
   resolveSessionTaskLink,
@@ -468,12 +469,13 @@ function isScoutDeliverResponse(value: unknown): value is ScoutDeliverResponse {
 async function brokerPostDeliver(
   baseUrl: string,
   body: unknown,
+  headers?: Record<string, string>,
 ): Promise<ScoutDeliverResponse> {
   return brokerPostJson<ScoutDeliverResponse>(
     baseUrl,
     scoutBrokerPaths.v1.deliver,
     body,
-    { acceptErrorJson: isScoutDeliverResponse },
+    { acceptErrorJson: isScoutDeliverResponse, headers },
   );
 }
 
@@ -2840,7 +2842,7 @@ export async function deliverScoutAsk(input: {
     ...(labels ? { labels } : {}),
     messageMetadata: deliveryMetadata,
     invocationMetadata: deliveryMetadata,
-  });
+  }, { [SCOUT_INCLUDE_HEADER]: "machine" });
   if (delivery.kind !== "delivery") {
     return {
       usedBroker: true,

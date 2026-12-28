@@ -124,7 +124,7 @@ describe("broker daemon local agent routing", () => {
         execution: { harness: "claude", session: "new", placement: "background" },
         invocationMetadata: isolate ? { askWorkspace: "new_worktree" } : {},
         intent: "consult", ensureAwake: false, body: isolate ? "Edit the fixture." : "Read the fixture.",
-      },
+      }, { "x-scout-include": "machine" },
     );
     const shared = await ask("read-workspace", false);
     expect(shared.accepted).toBe(true);
@@ -292,13 +292,7 @@ describe("broker daemon local agent routing", () => {
       ensureAwake: false,
       workItem: { id: "work-page-unavailable", title: "Check this project" },
     };
-    // `machine` is how the host is at each answer; everything else is the record.
-    const recorded = async () => {
-      const { machine, ...rest } = await broker.postJson<{ machine?: unknown }>(harness.baseUrl, "/v1/deliver", ask);
-      expect(machine).toMatchObject({ nodeId: harness.nodeId });
-      return rest;
-    };
-    const response = await recorded();
+    const response = await broker.postJson(harness.baseUrl, "/v1/deliver", ask);
     const records = await broker.getJson<Array<{ id: string; kind: string }>>(
       harness.baseUrl, "/v1/collaboration/records",
     );
@@ -310,7 +304,7 @@ describe("broker daemon local agent routing", () => {
       workItem: { id: ask.workItem.id },
       workPageUnavailable: true,
     });
-    expect(await recorded()).toEqual(response);
+    expect(await broker.postJson(harness.baseUrl, "/v1/deliver", ask)).toEqual(response);
   }, 15_000);
 
   test("applies a broker runtime profile to a fresh current-project session", async () => {

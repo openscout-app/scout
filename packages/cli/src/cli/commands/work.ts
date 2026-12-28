@@ -10,6 +10,7 @@ import { join, resolve } from "node:path";
 
 import {
   parseRunContractInput,
+  SCOUT_INCLUDE_HEADER,
   WORK_PLAN_MODES,
   compileWorkLifecycle,
   hashWorkLifecycle,
@@ -1264,6 +1265,7 @@ export async function runWorkCommand(context: ScoutCommandContext, args: string[
     if (spec.watch !== undefined) await requireWatchSetups(brokerUrl, socketPath);
     const result = await requestScoutBrokerJson<WorkStartResponse>(brokerUrl, "/v1/work/start", {
       method: "POST",
+      headers: { [SCOUT_INCLUDE_HEADER]: "machine" },
       body: spec,
       socketPath,
       signal: AbortSignal.timeout(30_000),

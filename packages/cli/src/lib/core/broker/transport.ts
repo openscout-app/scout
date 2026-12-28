@@ -187,6 +187,7 @@ export type ScoutRuntimeCatalogSnapshot = {
 export type BrokerPostJsonOptions<T> = {
   acceptErrorJson?: (value: unknown) => value is T;
   signal?: AbortSignal;
+  headers?: Record<string, string>;
 };
 
 function scoutBrokerReadErrorDetail(error: unknown): string {
@@ -232,6 +233,7 @@ export async function brokerPostJson<T>(
   return requestScoutBrokerJson<T>(baseUrl, path, {
     method: "POST",
     body,
+    ...(options.headers ? { headers: options.headers } : {}),
     acceptErrorJson: options.acceptErrorJson,
     signal: options.signal,
     socketPath: resolveBrokerSocketPathForBaseUrl(baseUrl),

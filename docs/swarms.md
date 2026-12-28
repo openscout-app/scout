@@ -197,6 +197,8 @@ machine is already carrying, so a lead can move, stagger or narrow the work:
   of members placed on it. The JSON field is `machines`.
 - An ask receipt names the machine when it is short of CPU, memory or disk. The
   field is `machine`. A machine with room to spare adds nothing.
+- Over HTTP, send the header `x-scout-include: machine` to `POST /v1/deliver` or
+  `POST /v1/work/start`. Without it, the answer is the recorded receipt alone.
 
 ```text
 build-host (4 members): load 28.0 on 10 cores · memory normal now, critical 2 min ago · 16 GB disk free · running xcodebuild 5.2 cores (web-app)

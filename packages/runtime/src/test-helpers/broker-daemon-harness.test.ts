@@ -712,10 +712,11 @@ export function createBrokerDaemonTestHarness() {
     throw new Error("waitFor did not receive a value");
   }
 
-  async function postJson<T>(baseUrl: string, path: string, body: unknown): Promise<T> {
+  async function postJson<T>(baseUrl: string, path: string, body: unknown, headers: Record<string, string> = {}): Promise<T> {
     const response = await fetch(`${baseUrl}${path}`, {
       method: "POST",
       headers: {
+        ...headers,
         ...await adminHeaders(baseUrl, "POST", path, JSON.stringify(body)),
         "content-type": "application/json",
         accept: "application/json",

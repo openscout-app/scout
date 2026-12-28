@@ -1,6 +1,6 @@
 import { formatWorkCoverage } from "../../lib/work-coverage.ts";
 import { formatPlanMachines } from "../../lib/machine-context.ts";
-import { parseRunContractInput, type ObservedSessionRadarRow } from "@openscout/protocol";
+import { SCOUT_INCLUDE_HEADER, parseRunContractInput, type ObservedSessionRadarRow } from "@openscout/protocol";
 import { requireRunContracts, requireWatchSetups, requireWorkCoverage } from "../../lib/core/broker/contract-capability.ts";
 import {
   REPLY_MODE_VALUES,
@@ -1776,6 +1776,7 @@ export function registerAskAndWaitTools(ctx: McpServerContext): void {
         ? await ctx.deps.startWorkPlan(brokerUrl, spec)
         : await requestScoutBrokerJson<WorkStartResponse>(brokerUrl, "/v1/work/start", {
             method: "POST",
+            headers: { [SCOUT_INCLUDE_HEADER]: "machine" },
             body: spec,
             signal: AbortSignal.timeout(30_000),
           });

@@ -98,6 +98,14 @@ export type ScoutDeliverRejectReason =
   | "invalid_target"
   | "missing_target";
 
+/**
+ * Request header that asks a dispatch for more than its recorded answer.
+ * `machine` adds how the machines it lands on are right now. It is a header, not
+ * a body field, so a retry with the same `requestId` stays the same request, and
+ * a caller that does not ask gets the recorded receipt back unchanged.
+ */
+export const SCOUT_INCLUDE_HEADER = "x-scout-include";
+
 /** Advertised by /v1/node before clients may request live session input. */
 export const SCOUT_SESSION_INPUT_RECEIPTS_CAPABILITY = "session-input-receipts/1";
 
@@ -233,7 +241,7 @@ export interface ScoutDeliverAcceptedResponse {
   workItem?: WorkItemRecord;
   /** Work was recorded, but the broker’s work-page projection is unavailable. */
   workPageUnavailable?: true;
-  /** The machine this work landed on, read as it was accepted. Never recorded with the delivery. */
+  /** The machine this work landed on, as it is now. Only with `x-scout-include: machine`, and never recorded. */
   machine?: HostMachineReading;
 }
 

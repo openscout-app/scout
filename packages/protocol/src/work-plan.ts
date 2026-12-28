@@ -232,7 +232,7 @@ export interface WorkStartResponse {
   worktrees?: boolean;
   watch?: WorkWatchSummary;
   warnings?: string[];
-  /** The machines this plan runs on, read as the plan was made. Never recorded with the run. */
+  /** The machines this plan runs on, as they are now. Only with `x-scout-include: machine`, and never recorded. */
   machines?: WorkPlanMachine[];
   sweep?: Record<string, unknown> | null;
 }

@@ -1097,6 +1097,7 @@ describe("scoutAskHandler", () => {
       const request = new Request(input, init);
       if (new URL(request.url).pathname === "/v1/node") return jsonResponse({ id: "node-1", capabilities: ["ask-reply/1"] });
       expect(new URL(request.url).pathname).toBe("/v1/deliver");
+      expect(request.headers.get("x-scout-include")).toBe("machine");
       deliveries.push(await request.json());
       return jsonResponse({ kind: "delivery", accepted: true, conversation: { id: "dm.test" }, message: { id: "msg-fyi" } });
     }) as typeof fetch;

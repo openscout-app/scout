@@ -673,7 +673,7 @@ describe("createBrokerHttpRouter", () => {
     }
   });
 
-  test("work started by a local caller says how the machine is, and the stored receipt does not", async () => {
+  test("a local caller can ask how the machine is, and the recorded receipt stays the same", async () => {
     const dir = mkdtempSync(join(tmpdir(), "router-machine-"));
     let load = 1;
     const h = createHarness({
@@ -686,18 +686,20 @@ describe("createBrokerHttpRouter", () => {
       brokerService: { ...createHarness().deps.brokerService, deliver: async payload => ({ kind: "delivery", accepted: true,
         receipt: { requestId: payload.requestId }, ...(payload.intent === "consult" ? { flight: { id: "flt-1" } } : {}) }) as never },
     });
-    const send = async (transportContext: { transport: "loopback" | "remote"; guest?: boolean }, body: object = {}) =>
-      (await requestRouter(h, "POST", "/v1/deliver", { transportContext, body: { requestId: "ask-1", requesterId: "lead", intent: "consult", body: "Build it.",
+    const send = async (transportContext: { transport: "loopback" | "remote"; guest?: boolean }, body: object = {}, headers = { "x-scout-include": "machine" }) =>
+      (await requestRouter(h, "POST", "/v1/deliver", { transportContext, headers, body: { requestId: "ask-1", requesterId: "lead", intent: "consult", body: "Build it.",
         target: { kind: "agent_label", label: "builder" }, ...body } })).body as { machine?: { state: { observedAt: number } } };
     try {
       expect((await send({ transport: "loopback" })).machine?.state.observedAt).toBe(1);
-      // A replayed receipt gets the machine as it is now, so the reading was never stored with it.
+      // A retry reads the machine again, and one that does not ask gets the record alone.
       expect((await send({ transport: "loopback" })).machine?.state.observedAt).toBe(2);
+      const recorded = { kind: "delivery", accepted: true, receipt: { requestId: "ask-1" }, flight: { id: "flt-1" } };
+      expect(await send({ transport: "loopback" }, {}, {} as never)).toEqual(recorded);
       expect(await send({ transport: "loopback" }, { requestId: "note-1", intent: "tell" })).not.toHaveProperty("machine");
       expect(await send({ transport: "loopback", guest: true }, { requestId: "guest-1" })).not.toHaveProperty("machine");
       // The work is already accepted, so a failed reading must not turn it into an error.
       h.deps.nodeForAcceptedDelivery = () => { throw new Error("no snapshot"); };
-      expect(await send({ transport: "loopback" })).toEqual({ kind: "delivery", accepted: true, receipt: { requestId: "ask-1" }, flight: { id: "flt-1" } });
+      expect(await send({ transport: "loopback" })).toEqual(recorded);
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
