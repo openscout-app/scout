@@ -6,7 +6,7 @@ import { PassThrough } from "node:stream";
 import { EventEmitter } from "node:events";
 import { BrokerDeliveryAcceptanceService, validateTaskDelivery } from "./broker-delivery-acceptance-service.js";
 import { createBrokerHttpRouter } from "./broker-http-router.js";
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -249,6 +249,59 @@ test("old remote task homes fail locally with a capability diagnostic before for
   const { ask, answer } = await taskFixture("running", { taskHomeNodeId: "old-peer" });
   await expect(ask()).rejects.toThrow("ask-reply/1");
   await expect(answer()).rejects.toThrow("ask-reply/1");
+});
+
+describe("a reply to a task whose home is another node", () => {
+  /** This node ran the work; "home" recorded the reply and returns its message. */
+  async function remote(kind: "final" | "blocked" | "progress", extra: Record<string, unknown> = {}, fail = false) {
+    const forwarded: unknown[] = [];
+    const message = { ...reply(0, "final", "home-reply"), createdAt: 999_999, metadata: {
+      completionReply: { invocationId: "parent", flightId: "home-flight", revision: 0, kind, ...extra } } };
+    const f = await taskFixture("running", { taskHomeNodeId: "home" }, undefined, {}, h => ({
+      snapshot: () => ({ ...h.runtime.snapshot(), nodes: { home: { id: "home", capabilities: ["ask-reply/1"] } } }) as any,
+      forward: async (...args: unknown[]) => {
+        forwarded.push(args);
+        if (fail) throw new Error("home unreachable");
+        return { ok: true, message };
+      },
+    }));
+    return { ...f, forwarded, current: () => f.h.journal.getCurrentFlightForInvocation("parent")! };
+  }
+
+  test("a final reply closes the local flight too, so nothing keeps its worker open", async () => {
+    const f = await remote("final");
+    expect(await f.answer()).toMatchObject({ ok: true });
+    expect(f.forwarded).toHaveLength(1);
+    expect(f.current()).toMatchObject({ state: "completed", output: "result", completedAt: 100,
+      metadata: { completedByBrokerReply: true, replyMessageId: "home-reply" } });
+    // The home owns the conversation: no second copy of the reply here.
+    expect(Object.values(f.h.runtime.peek().messages).filter(m => m.replyToMessageId === "ask-parent")).toHaveLength(0);
+  });
+
+  test("a failed reply fails it, a blocked one leaves it waiting, progress leaves it running", async () => {
+    const failed = await remote("final", { outcome: "failed" });
+    await failed.answer({ failed: true });
+    expect(failed.current().state).toBe("failed");
+    const blocked = await remote("blocked", { waitingOn: { kind: "question", summary: "Which one?" } });
+    await blocked.answer();
+    expect(blocked.current()).toMatchObject({ state: "waiting", metadata: { waitingOn: { kind: "question" } } });
+    const progress = await remote("progress");
+    await progress.answer({ progress: true });
+    expect(progress.current().state).toBe("running");
+  });
+
+  test("a reply the home never took leaves the local flight running", async () => {
+    const f = await remote("final", {}, true);
+    await expect(f.answer()).rejects.toThrow("home unreachable");
+    expect(f.current().state).toBe("running");
+  });
+
+  test("a late reply corrects a flight the supervisor gave up on", async () => {
+    const f = await remote("final");
+    await f.h.lifecycle.recordFlight({ ...f.current(), state: "failed", completedAt: 50, metadata: { outcome: "dead", deathCause: "no_progress" } });
+    await f.answer();
+    expect(f.current()).toMatchObject({ state: "completed", metadata: { correctedFrom: "dead" } });
+  });
 });
 
 test("cancel by a superseded placeholder's flight id closes only that placeholder", async () => {

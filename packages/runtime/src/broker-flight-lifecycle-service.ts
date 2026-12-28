@@ -35,9 +35,13 @@ import {
   endpointLifecycleAt,
   endpointStartedAt,
 } from "./broker-endpoint-selection.js";
+import { isResumableInPlaceFlight } from "./in-place/checkpoint.js";
+import { matchesReaperAgentId } from "./broker-cardless-session-reaper.js";
 import {
+  AWAITING_FINAL_REPLY_IDLE_MS,
   closedAsSupersededTwin,
   deadFlightCorrectionMetadata,
+  flightDispatchedAt,
   isSupersededTwinCopy,
   interruptedCodexFlight,
   isTerminalFlightState,
@@ -746,10 +750,33 @@ export class BrokerFlightLifecycleService {
     return false;
   }
 
+  /**
+   * The harness itself reports that the session ended its turn at `idleSince`.
+   * A running flight dispatched before then, with no reply for the idle window,
+   * will not get one from this turn. A late reply still corrects it.
+   */
+  readonly closeSilentTurns = async (input: { agentId: string; idleSince: number }): Promise<void> => {
+    const now = this.now();
+    const idleMs = now - input.idleSince;
+    if (idleMs < AWAITING_FINAL_REPLY_IDLE_MS) return;
+    for (const flight of Object.values(this.live().flights)) {
+      if (flight.state !== "running" || !matchesReaperAgentId(flight.targetAgentId, input.agentId)) continue;
+      if (this.isMirroredFlight(flight) || isResumableInPlaceFlight(flight)) continue;
+      const dispatchedAt = flightDispatchedAt(flight);
+      if (dispatchedAt <= 0 || dispatchedAt >= input.idleSince || this.options.isInvocationActive(flight.invocationId)) continue;
+      await this.declareDead(flight, {
+        cause: "no_progress",
+        why: "turn_ended_silent",
+        detail: `the session ended its turn without a task reply and stayed idle for ${Math.floor(idleMs / 60_000)} min`,
+      }, now, true);
+    }
+  };
+
   private async declareDead(
     flight: FlightRecord,
     failure: StaleWorkingFlightFailure,
     now: number,
+    circumstantial = failure.cause === "session_moved_on",
   ): Promise<void> {
     const agent = this.live().agents[flight.targetAgentId] as AgentDefinition | undefined;
     const unrepliedOutput = flight.metadata?.awaitingFinalOutput;
@@ -778,7 +805,7 @@ export class BrokerFlightLifecycleService {
         reconciledAt: now,
       },
     };
-    const recorded = await this.recordFlight(deadFlight, failure.cause !== "session_moved_on" ? undefined : () => {
+    const recorded = await this.recordFlight(deadFlight, !circumstantial ? undefined : () => {
       const current = this.options.journal.getFlight?.(flight.id) ?? this.live().flights[flight.id];
       if (this.options.isInvocationActive(flight.invocationId) || !isDeepStrictEqual(current, flight)) return false;
       return !this.hasTurnEvidence(flight, failure);

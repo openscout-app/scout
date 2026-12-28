@@ -4900,21 +4900,29 @@ function buildLocalAgentBinding(
 export const SCOUT_LAUNCHED_TMUX_OPTION = "@openscout-launched";
 
 export async function listScoutLaunchedTmuxSessions(): Promise<Set<string>> {
+  return new Set((await listScoutLaunchedTmuxActivity()).keys());
+}
+
+/**
+ * Scout's tmux sessions with the last output time of each one's window. A
+ * detached session's own `session_activity` never moves past its creation.
+ */
+export async function listScoutLaunchedTmuxActivity(): Promise<Map<string, number | null>> {
   try {
     const { stdout } = await execSystemFile(
       "tmux",
-      ["list-sessions", "-F", `#{session_name}|#{${SCOUT_LAUNCHED_TMUX_OPTION}}`],
+      ["list-sessions", "-F", `#{session_name}|#{window_activity}|#{${SCOUT_LAUNCHED_TMUX_OPTION}}`],
       { timeoutMs: 2_000, maxStdoutBytes: 512 * 1024 },
     );
-    const launched = new Set<string>();
+    const launched = new Map<string, number | null>();
     for (const line of stdout.split("\n")) {
-      const cut = line.lastIndexOf("|");
-      if (cut > 0 && line.slice(cut + 1).trim() === "1") launched.add(line.slice(0, cut));
+      const [, name, activity, tag] = /^(.+)\|(\d*)\|(.*)$/u.exec(line) ?? [];
+      if (name && tag?.trim() === "1") launched.set(name, activity ? Number(activity) * 1_000 : null);
     }
     return launched;
   } catch {
     // No tmux server, or tmux missing: nothing is provably Scout's.
-    return new Set();
+    return new Map();
   }
 }
 

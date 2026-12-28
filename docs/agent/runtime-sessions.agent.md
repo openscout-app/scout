@@ -116,9 +116,23 @@ eligible workers remain. On macOS, critical memory pressure triggers a sweep
 with a cap of zero. The broker keeps the registrations. The next ask
 wakes the worker and resumes its session when supported.
 
-A nonterminal flight or an attached tmux client protects a worker. A work
-item or question that awaits an operator does not. The broker leaves
+A nonterminal flight, an attached tmux client, or an unanswered question that
+the worker asked protects it. An open work item does not. The broker leaves
 operator-owned processes and workers without a safe resume path alone.
+
+For Claude in tmux, idle time comes from Claude's own session record, matched
+to the exact process in the pane. `busy` and `waiting` protect the worker.
+`shell` (a background command still runs) protects it for four hours. A record
+that is missing or does not match also protects it. The tmux clocks are not
+used: `session_activity` does not move for a detached session, and
+`window_activity` moves when an idle Claude redraws. Other harnesses use the
+later of the two.
+
+A task reply sent to another node's task home also closes the local flight. If
+a Claude turn ended before a running flight got a reply and Claude stayed idle
+for 30 minutes, the sweep marks that flight dead (`no_progress`,
+`turn_ended_silent`). A late reply corrects it.
+
 On POSIX, managed stdio workers run in private process groups so the broker
 can stop their child MCP servers too.
 

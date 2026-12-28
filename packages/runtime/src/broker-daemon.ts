@@ -87,6 +87,7 @@ import {
   makeObservedSessionEndpoint,
 } from "./broker-turn-actuator.js";
 import { findLiveClaudeSession } from "./claude-session-records.js";
+import { workerTurnReader } from "./harness-adapter/worker-turn.js";
 import {
   SessionControlLedger,
   type SessionControlIntent,
@@ -314,7 +315,7 @@ import {
   invokeLocalAgentEndpoint,
   idleLocalStdioWorker,
   listRelayAgentTmuxSessionOwners,
-  listScoutLaunchedTmuxSessions,
+  listScoutLaunchedTmuxActivity,
   observeLocalAgentEndpointSession,
   loadRegisteredLocalAgentBindings,
   reattachTmuxPermission,
@@ -2969,6 +2970,9 @@ const localOneOffTmuxEndpoints = () => Object.values(runtime.peek().endpoints)
   .filter((endpoint) => endpoint.nodeId === nodeId && endpoint.transport === "tmux"
     && isOneOffReaperEndpoint(endpoint));
 const tmuxNameForReaper = (endpoint: AgentEndpoint) => endpoint.metadata?.tmuxSession ?? endpoint.sessionId;
+const turnReaderForTmuxSession = (name: string) => workerTurnReader(Object.values(runtime.peek().endpoints)
+  .find((endpoint) => endpoint.nodeId === nodeId && endpoint.transport === "tmux"
+    && tmuxNameForReaper(endpoint) === name && workerTurnReader(endpoint.harness))?.harness);
 const relayAgentReaper = new RelayAgentSessionReaper({
   maxIdleWorkers,
   ttlForSession: (name) => localOneOffTmuxEndpoints().some((endpoint) => tmuxNameForReaper(endpoint) === name)
@@ -2981,17 +2985,22 @@ const relayAgentReaper = new RelayAgentSessionReaper({
   listTmuxSessions: async () => {
     const [probe, launched] = await Promise.all([
       tmuxSessionsProbe.for({}).fresh({ maxAgeMs: 0 }),
-      listScoutLaunchedTmuxSessions(),
+      listScoutLaunchedTmuxActivity(),
     ]);
     if (probe.status !== "fresh" || probe.error) throw new Error("tmux activity is not fresh");
     return (probe.value ?? []).map((session) => ({
       name: session.name,
       attached: session.attached,
       createdAtMs: session.createdAt ? session.createdAt * 1_000 : null,
-      activityAtMs: session.activityAt ? session.activityAt * 1_000 : null,
+      // A harness that reports its own turn answers through `readTurn`. Its
+      // window clock moves with idle redraws, so it says nothing.
+      activityAtMs: Math.max(session.activityAt ? session.activityAt * 1_000 : 0,
+        turnReaderForTmuxSession(session.name) ? 0 : launched.get(session.name) ?? 0) || null,
       launchedByScout: launched.has(session.name),
     }));
   },
+  readTurn: async (name) => await turnReaderForTmuxSession(name)?.(name) ?? null,
+  closeSilentTurns: (input) => flightLifecycleService.closeSilentTurns(input),
   listSessionOwners: async () => {
     const owners = await listRelayAgentTmuxSessionOwners();
     for (const endpoint of localOneOffTmuxEndpoints()) {
