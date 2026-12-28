@@ -3,8 +3,8 @@
  * Canonical writer path — web proxies here; does not create schema (migrations own DDL).
  */
 
-import { SCOUT_ROLE_CATALOG, roleSlotBehind } from "@openscout/protocol";
-import type { ScoutMissionLogAppendInput, ScoutRoleSlotWriteInput } from "@openscout/protocol";
+import { SCOUT_ROLE_CATALOG, SCOUT_WATCHER_ROLE_ID, roleSlotBehind } from "@openscout/protocol";
+import type { ScoutMissionLogAppendInput, ScoutRoleAssignment, ScoutRoleSlotWriteInput, WatchStatus } from "@openscout/protocol";
 
 import {
   appendMissionLogEntry,
@@ -98,15 +98,22 @@ export function brokerReadRoleSlots(
   roleId: string,
   boardCards: ReadonlyArray<Pick<RoleSlotBoardCard, "workId" | "revision" | "open">> | null,
   runningPass?: (assignmentId: string) => { flightId: string } | null,
+  watchStatuses?: (assignments: readonly ScoutRoleAssignment[]) => Map<string, WatchStatus>,
 ) {
+  const assignments = listRoleAssignments(db, { roleId, activeOnly: true });
+  // A watcher follows code as well as cards, so the board cannot say it is behind.
+  const watcher = roleId === SCOUT_WATCHER_ROLE_ID;
+  const statuses = watcher ? watchStatuses?.(assignments) : undefined;
   return {
-    slots: listRoleAssignments(db, { roleId, activeOnly: true }).map((assignment) => {
+    slots: assignments.map((assignment) => {
       const slot = readRoleSlot(db, assignment.id);
+      const watch = statuses?.get(assignment.id);
       return {
         assignment,
         slot,
-        behind: boardCards ? roleSlotBehind(slot?.stamp, boardCards) : null,
+        behind: boardCards && !watcher ? roleSlotBehind(slot?.stamp, boardCards) : null,
         pass: runningPass?.(assignment.id) ?? null,
+        ...(watch ? { watch } : {}),
       };
     }),
   };

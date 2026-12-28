@@ -76,6 +76,7 @@ import {
 import { sessionActorAlias } from "./session-alias.js";
 import { endpointMatchesTargetSessionAddress, runtimeSessionAddressForSessionId } from "./runtime-session-address.js";
 import { RetryablePreEffectFailure, type BrokerRequestReceipts } from "./broker-request-receipts.js";
+import { isWatchPassRequest } from "./watch-pass.js";
 
 /**
  * A task without its own work item title is named by its first line. A
@@ -200,6 +201,8 @@ export type BrokerDeliveryAcceptanceServiceOptions = SessionInputDeliveryOptions
     /** `new_worktree` gives the new session a fresh git worktree as its cwd. */
     workspace?: "new_worktree";
     crewRole?: string;
+    /** The session gets no way to write or to call Scout. */
+    readOnly?: boolean;
     requesterId: string;
     createdAt: number;
   }) => Promise<Extract<InvocationResolution, { kind: "resolved_session" }>>;
@@ -1336,6 +1339,7 @@ export class BrokerDeliveryAcceptanceService {
             projectAgent: payload.projectAgent,
             ...(askWorkspaceFromPayload(payload) === "new_worktree" ? { workspace: "new_worktree" as const } : {}),
             ...(crewRoleFromPayload(payload) ? { crewRole: crewRoleFromPayload(payload) } : {}),
+            ...(isWatchPassRequest(payload) ? { readOnly: true } : {}),
             requesterId,
             createdAt,
           })

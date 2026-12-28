@@ -28,6 +28,7 @@ import {
   CONTROL_PLANE_TERMINAL_SESSION_SQLITE_SCHEMA,
   CONTROL_PLANE_TERMINAL_WORKSPACE_SQLITE_SCHEMA,
   CONTROL_PLANE_ROLE_SLOTS_SQLITE_SCHEMA,
+  CONTROL_PLANE_WATCH_STATES_SQLITE_SCHEMA,
   WORK_RUNS_AND_EVIDENCE_SQLITE_SCHEMA,
   WORK_STEPS_SQLITE_SCHEMA,
 } from "./schema-sql.js";
@@ -253,6 +254,14 @@ export const CONTROL_PLANE_SCHEMA_MIGRATIONS: ControlPlaneSchemaMigration[] = [
     description: "Creates role_slots: one cited summary per role assignment, written through slot.write.",
     apply(database) {
       database.exec(CONTROL_PLANE_ROLE_SLOTS_SQLITE_SCHEMA);
+    },
+  },
+  {
+    // Additive, like role-slots.
+    id: "watch-states",
+    description: "Creates watch_states: what each watcher last saw, its open points and its clues.",
+    apply(database) {
+      database.exec(CONTROL_PLANE_WATCH_STATES_SQLITE_SCHEMA);
     },
   },
   {

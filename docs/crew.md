@@ -8,7 +8,7 @@ Scout core ships with **zero hardcoded vendor model names or fallback chains**. 
 
 ## Built-in Slot Profiles
 
-Scout documents six timeless slot profiles and accepts any custom role name you want to add:
+Scout documents seven timeless slot profiles and accepts any custom role name you want to add:
 
 | Slot | Economic & capability profile | Behavioral posture |
 | --- | --- | --- |
@@ -18,6 +18,7 @@ Scout documents six timeless slot profiles and accepts any custom role name you 
 | `systems` | High-depth systems & verification · targeted bursts | Called in for complex runtime mechanics, process lifecycles, concurrency, package boundaries, and adversarial review. |
 | `stylist` | High visual & editorial taste · targeted passes | Elevates visual hierarchy, typography, layout rhythm, and copy within the existing frame rather than spending turns on plumbing. |
 | `advisor` | Second-opinion reasoning · targeted consults | Provides independent design critique, risk checks, and trade-off analysis without taking ownership of implementation. |
+| `watcher` | Fresh context · short, spaced looks · one per mission or project | Compares landed work, and what people typed, with the goal and its anchors. Names what bends, with evidence. Owns no code and dispatches nothing. |
 
 Custom slots (for example `qa`, `docs`, or `migrations`) work identically; they simply have no built-in posture description unless you add a `note`.
 
@@ -72,6 +73,64 @@ Project overrides deep-merge per role on top of the global record:
 
 Each `runtime` and `fallback` entry uses Scout's `RuntimeSpec` grammar (`<harness>[/<model>[/<effort>]]`).
 
+## Watcher Setups
+
+A **watcher** looks in on a mission or a project at an interval. It compares what landed with the goal and says so when something bends. Between looks, code checks whether anything changed. When nothing did, no model is called and no message is sent.
+
+A **setup** is a named way to watch. Setups live next to roles in `crew.json`:
+
+```json
+{
+  "version": 1,
+  "roles": { "watcher": { "runtime": "<harness>/<model>" } },
+  "setups": {
+    "design-watcher": {
+      "seat": "watcher",
+      "every": "4h",
+      "paths": ["src/ui"],
+      "anchors": ["STORY.md"],
+      "instructions": "Hold the row spacing and the one-thing-at-a-time rule."
+    }
+  }
+}
+```
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `seat` (or `role`) | `watcher` | The crew role that looks. It must resolve to a local Codex or Claude runtime, because Scout can start only those read-only. |
+| `every` | `1h` | The interval, from `5m` to `30d`. |
+| `session` | `fresh` | `fresh` starts a new session for each look. `warm` resumes the last one, and starts fresh when it is gone. |
+| `paths` | everything | Paths or globs in the project. A commit outside them does not wake the watcher. |
+| `anchors` (or `read`) | none | What to compare against: files in the project, or `https:`, `studio:` and `show:` refs. A file is read and hashed. Scout does not fetch a ref, so change the ref when the thing it names changes. |
+| `instructions` | none | Text, `{"file": "<path in the project>"}` or `{"skill": "<name>"}`. |
+| `executionMode` | by scope | `work` for a mission, `workload` for a project. |
+| `note` | none | A note for people. |
+
+The setup named `watcher` is built in and uses the defaults, so `crew.json` needs only the role. A project setup overrides the global one field by field. An unknown or invalid field refuses the whole setup, so a typing mistake never widens what a watcher reads.
+
+**A setup never runs by itself.** Attach it in one of three ways:
+
+```bash
+# To a project
+scout role assign --role watcher --setup design-watcher --project .
+
+# To a mission that is already running
+scout role assign --role watcher --mission work-run-1234abcd --every 1h --anchor STORY.md
+
+# With the work, from the start
+scout work --swarm --watch design-watcher "Ship the new inbox"
+```
+
+A project can also declare its watchers in `<project>/.openscout/crew.json`:
+
+```json
+{ "version": 1, "watchers": ["design-watcher", { "setup": "watcher", "every": "1d" }] }
+```
+
+Declaring them starts nothing. `scout crew check` validates the list, and `scout crew arm` starts what it declares and stops the declared watchers that are no longer in it. A `watchers` list in the global file is reported and ignored. An attached watcher keeps the settings it was attached with; assign or arm it again to change them.
+
+See [The Watcher Role](./agents-and-collaboration.md#the-watcher-role) for what a look reads and who hears about it.
+
 ## Co-Authoring `crew.json` with `scout-inventory`
 
 Rather than guessing which harnesses are installed or where your active subscription quota sits, inspect your machine first:
@@ -104,9 +163,13 @@ scout crew preset save sprint --note "High-throughput implementation pass"
 scout crew preset list
 scout crew preset use sprint
 
-# Check every configured role and fallback rung against live local harnesses and reachable mesh hosts
+# Check every configured role and fallback rung against live local harnesses and reachable mesh hosts,
+# and every watcher the project declares
 scout crew check
 scout crew check --json
+
+# Start the watchers the project declares
+scout crew arm
 ```
 
 ## Asking by Role (`scout ask --role` and MCP `ask`)

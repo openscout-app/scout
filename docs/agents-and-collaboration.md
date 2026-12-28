@@ -187,6 +187,9 @@ The command surface is `scout role`:
 | `scout role catalog` | List role definitions. |
 | `scout role list [--agent <id>] [--mission <id>] [--role <id>] [--all]` | List assignments; by default only active ones. |
 | `scout role assign --role orchestrator --agent <id> --mission <workId>` | Grant the normal mission-scoped orchestrator duty. |
+| `scout role assign --role watcher --setup <name> --mission <workId>` or `--project <root>` | Attach a [watcher](#the-watcher-role). |
+| `scout role slots --role <id>` | Show what each holder last wrote, and when a watcher looks next. |
+| `scout role run <assignmentId> [--if-changed]` | Start a pass now. |
 | `scout role revoke <assignmentId>` | Revoke an assignment. |
 | `scout role log <missionId> [--limit N]` | Read the ordered mission log. |
 | `scout role log-append <missionId> --actor <id> --kind <kind> --intent "..." --status "..."` | Append a permitted short situation entry. |
@@ -273,6 +276,54 @@ longest wait.
   completes, the runtime writes the slot as the holder, with the version and
   stamp from the pass's own invocation, never from the answer. A cite outside
   that stamp, or a newer slot, leaves the slot alone and logs why.
+
+### The Watcher Role
+
+The third built-in role is **watcher**. It looks in on a mission or a project
+at an interval, compares what landed with the goal, and keeps the points that
+are still open in its slot. It owns no work and dispatches nothing. One watcher
+holds a mission or a project unless the operator passes `--allow-multiple`.
+[Watcher setups](./crew.md#watcher-setups) describe how to configure one.
+
+- **The gate.** At each interval, code compares the scope with the stamp of the
+  last look. No model is called for this. A pass starts only when one of these
+  changed:
+  - commits in the project's checkout and its worktrees, limited to the setup's
+    `paths`. For a mission, the worktrees its agents work in. Work that is not
+    committed does not count.
+  - the state, owner, next move, checkpoint or text of a card in scope.
+    Heartbeats and percentages do not count.
+  - a published show.
+  - the content of an anchor file, or the text of an anchor ref.
+  - words a person typed in a Claude or Codex session in scope. An ask Scout
+    delivered to that session does not count.
+- **The first look** records a baseline and starts nothing.
+- **A look** is a fresh background session that can only read. Codex runs in
+  its read-only sandbox with no MCP servers. Claude gets the `Read`, `Grep` and
+  `Glob` tools and no MCP servers. The brief carries the changes, a bounded
+  patch, session summaries, the open points, and the clues the last look left.
+- **The answer** is one JSON block: `outcome` (`quiet`, `note` or `finding`), at
+  most three `points`, the open points it `resolved`, and `clues` for the next
+  look. A point must cite facts from its own brief.
+- **Who hears it.** `quiet` and `note` send nothing. A `bend` goes to the owner
+  of the card, then the owner of the mission, then the operator. A `steer`, a
+  conflict between what a person typed and an anchor, goes only to the operator,
+  at most one for each look. No agent is told to undo what a person typed, and
+  no anchor is edited. Every message is an FYI.
+- **No repeats.** A point is told once until an anchor changes or the point is
+  resolved. The next look reads the code, not the replies.
+- **Failure.** The stamp moves only when a pass gives a usable answer. After
+  three failures on the same change the watcher waits for a new change or for
+  `scout role run`.
+- **The end.** The watcher stops when its mission is done or cancelled. The
+  stamp, the open points and the clues are in the runtime's database, so a
+  restart keeps them.
+
+`GET /v1/roles/slots?roleId=watcher` adds `watch` to each slot: the last and
+next look, the outcome, the count of quiet checks, the open points and the
+clues. `POST /v1/roles/slots/:assignmentId/pass` with
+`{"trigger": "manual", "ifChanged": true}` looks now. Without that body it only
+returns a running pass, so opening a page never starts a watcher.
 
 ### Broker Lifecycle Floor
 

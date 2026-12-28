@@ -101,7 +101,7 @@ import {
 } from "./runtime-session-address.js";
 import {
   REPLY_POINTS_CAPABILITY,
-  RUN_CONTRACT_SCHEMA, WORK_COVERAGE_CAPABILITY,
+  RUN_CONTRACT_SCHEMA, WATCH_SETUPS_CAPABILITY, WORK_COVERAGE_CAPABILITY,
   SCOUT_TASKS_CAPABILITY,
   SCOUT_COORDINATION_CAPABILITY,
   VERCEL_BOARD_ADAPTER_ID,
@@ -144,6 +144,9 @@ import { deliverSessionInputViaV2 } from "./v2-session-input-bridge.js";
 import { deliverInPlace, findCodexTranscript, probeInPlace, probeInPlaceConfirmed } from "./in-place/deliver.js";
 import { NativePermissionRequests } from "./native-permission.js";
 import { isolatedCodexPermissionMetadata } from "./permission-policy.js";
+import { readOnlySessionLaunch } from "./harness-adapter/read-only-session.js";
+import { createSessionRadarRead } from "./broker-session-brief-read.js";
+import type { ObservedSessionRadar } from "@openscout/protocol";
 import {
   decideNativeToolSupervisor,
   decidePermissionSupervisor,
@@ -1904,8 +1907,41 @@ const rolePasses = sqliteDisabled ? null : new RolePassService({
   invocations: () => Object.values(runtime.peek().invocations),
   deliver: (request) => deliveryAcceptanceService.accept(request),
   publish: publishEphemeralRuntimeEvent,
+  watch: {
+    operatorActorId: "operator",
+    sources: {
+      records: () => Object.values(runtime.peek().collaborationRecords),
+      record: (id) => runtime.collaborationRecord(id),
+      invocations: () => Object.values(runtime.peek().invocations),
+      endpoints: () => Object.values(runtime.peek().endpoints),
+      shows: (since) => showStore.listAll(since),
+      transcripts: async () => (await getTailDiscovery(false)).transcripts,
+    },
+    sessions: readWatchSessions,
+    missionProject: (missionId) => {
+      const record = runtime.collaborationRecord(missionId);
+      const root = record?.metadata?.projectRoot ?? record?.metadata?.cwd;
+      return workOrchestrator?.detail(missionId)?.projectPath ?? (typeof root === "string" && root.trim() ? root.trim() : undefined);
+    },
+  },
   warn: (message, error) => console.warn(message, error ?? ""),
 });
+
+/** The sessions a watcher's scope covers, as `scout radar` shows them. */
+let readRadarForWatchers: ReturnType<typeof createSessionRadarRead> | undefined;
+async function readWatchSessions(scope: { sessionIds: string[] }) {
+  if (!scope.sessionIds.length) return [];
+  readRadarForWatchers ??= createSessionRadarRead({ nodeId, readEndpoints: () => runtime.peek().endpoints });
+  const reply = await readRadarForWatchers(new URL("http://local/v1/observed-sessions/radar?limit=100"));
+  if (reply.status !== 200) return [];
+  const ids = new Set(scope.sessionIds);
+  return (reply.body as ObservedSessionRadar).sessions
+    .filter((row) => ids.has(row.identity.nativeSessionId))
+    .map((row) => ({
+      session: row.identity.nativeSessionId.slice(0, 8), harness: row.identity.harness, where: row.repoName, branch: row.branch,
+      state: row.activity.state, headline: row.headline, blockers: row.blockers ?? [],
+    }));
+}
 
 function publishEphemeralRuntimeEvent(event: ControlEvent): void {
   controlStreams.streamEphemeralEvent(event);
@@ -2015,7 +2051,7 @@ const localNode: NodeDefinition = {
   webHost: localWebHost,
   ...(localIrohEntrypoint ? { meshEntrypoints: [localIrohEntrypoint] } : {}),
   tailnetName,
-  capabilities: [...(routeAliasDatabase ? [SCOUT_COORDINATION_CAPABILITY] : []), RUN_CONTRACT_SCHEMA, WORK_COVERAGE_CAPABILITY, SCOUT_TASKS_CAPABILITY, SCOUT_COMPLETION_CAPABILITY, REPLY_POINTS_CAPABILITY, "broker", "mesh", "local_runtime", SCOUT_SESSION_INPUT_RECEIPTS_CAPABILITY, SCOUT_SESSION_SEARCH_CAPABILITY, SCOUT_NODE_STATE_CALLER_TIER_CAPABILITY],
+  capabilities: [...(routeAliasDatabase ? [SCOUT_COORDINATION_CAPABILITY] : []), RUN_CONTRACT_SCHEMA, WORK_COVERAGE_CAPABILITY, ...(sqliteDisabled ? [] : [WATCH_SETUPS_CAPABILITY]), SCOUT_TASKS_CAPABILITY, SCOUT_COMPLETION_CAPABILITY, REPLY_POINTS_CAPABILITY, "broker", "mesh", "local_runtime", SCOUT_SESSION_INPUT_RECEIPTS_CAPABILITY, SCOUT_SESSION_SEARCH_CAPABILITY, SCOUT_NODE_STATE_CALLER_TIER_CAPABILITY],
   registeredAt: Date.now(),
   lastSeenAt: Date.now(),
 };
@@ -3930,6 +3966,8 @@ async function createCardlessProjectSessionForDelivery(input: {
   projectAgent?: { handle?: string };
   workspace?: "new_worktree";
   crewRole?: string;
+  /** Start the session with no way to write or to call Scout. */
+  readOnly?: boolean;
   requesterId: string;
   createdAt: number;
 }) {
@@ -3938,10 +3976,11 @@ async function createCardlessProjectSessionForDelivery(input: {
   const projectRoot = resolve(expandHomePath(input.projectPath));
   const requestedHarness = input.execution?.harness;
   const { harness, transport } = resolveCardlessSessionSpawnTarget(requestedHarness, {
-    claudeTransport: process.env.OPENSCOUT_CLAUDE_CARDLESS_TRANSPORT,
+    claudeTransport: input.readOnly ? "claude_stream_json" : process.env.OPENSCOUT_CLAUDE_CARDLESS_TRANSPORT,
     antigravityTransport: process.env.OPENSCOUT_ANTIGRAVITY_TRANSPORT,
     cwd: projectRoot,
   });
+  const readOnly = input.readOnly ? readOnlySessionLaunch(harness, transport) : null;
   const reasoningEffort = input.execution?.reasoningEffort?.trim();
   // Grok carries effort over ACP on `session/set_model`; Kimi exposes no
   // equivalent, so it stays a hard rejection there.
@@ -3950,7 +3989,7 @@ async function createCardlessProjectSessionForDelivery(input: {
       "kimi runtime profile does not support reasoning effort through its ACP transport",
     );
   }
-  const launchArgs = launchArgsForCardlessSession(harness, input.execution);
+  const launchArgs = [...launchArgsForCardlessSession(harness, input.execution), ...(readOnly?.launchArgs ?? [])];
   const sessionId = createRuntimeId("session");
   const projectName = basename(projectRoot) || projectRoot;
   const snapshot = runtime.peek();
@@ -4005,6 +4044,7 @@ async function createCardlessProjectSessionForDelivery(input: {
     ...(input.execution?.placement ? { placement: input.execution.placement } : {}),
     ...(launchArgs.length > 0 ? { launchArgs } : {}),
     ...(input.crewRole?.trim() ? { crewRole: input.crewRole.trim() } : {}),
+    ...(readOnly ? { permissions: readOnly.permissions } : {}),
   });
   const endpoint = runtime.peek().endpoints[registered.endpointId];
   if (!endpoint) {
@@ -8043,6 +8083,7 @@ workOrchestrator = routeAliasDatabase
       cancelFlight: cancelWorkPlanFlight,
       prepareWorkerWorktree: createGitBakeoffWorktreePreparer(),
       upsertWorkItem: async (record) => { await recordCollaborationDurably(record, { planRoot: true }); },
+      ...(rolePasses?.watch ? { watch: rolePasses.watch } : {}),
       getWorkItem: (workId) => runtime.collaborationRecord(workId),
       runtimeCatalog: () => runtimeCatalogService.current(),
       getFlight: (flightId) => {
@@ -8638,7 +8679,8 @@ const routeRequest = createBrokerHttpRouter({
   publishEphemeralEvent: publishEphemeralRuntimeEvent,
   terminalSessions: () => sharedControlPlaneStore?.get() ?? null,
   runningRolePass: (assignmentId) => rolePasses?.runningPass(assignmentId) ?? null,
-  ...(rolePasses ? { ensureRolePass: (assignmentId: string) => rolePasses.ensure(assignmentId) } : {}),
+  ...(rolePasses ? { ensureRolePass: (assignmentId: string, run?: "always" | "if_changed") => rolePasses.ensure(assignmentId, run) } : {}),
+  ...(rolePasses?.watch ? { watchers: rolePasses.watch } : {}),
 });
 
 function openRolesControlPlaneDb() {
@@ -8950,6 +8992,7 @@ try {
   }
   await bootstrapIdentityWrite;
   startupTrafficGate.admitMutations();
+  rolePasses?.start();
   availabilityLog.transition("broker", "available", "ready", {
     pid: process.pid,
     detail: `broker listening on 127.0.0.1:${port} (scope: ${advertiseScope})`,
@@ -9263,6 +9306,7 @@ function startBrokerCoordination(): void {
 
 async function shutdownBroker(exitCode = 0, detail = "broker shutdown"): Promise<void> {
   derivedRecords.stop();
+  rolePasses?.stop();
   if (shuttingDown) {
     return;
   }

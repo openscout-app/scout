@@ -2665,6 +2665,7 @@ export function buildCodexEndpointSessionOptions(endpoint: AgentEndpoint): Codex
     launchArgs: attachedCodexEndpointLaunchArgs(endpoint),
     idleParkMs: 0,
     minimalBackgroundMcp: endpoint.metadata?.placement === "background",
+    ...(endpoint.metadata?.noMcp === true ? { noMcp: true } : {}),
     ...(crewRole ? { crewRole } : {}),
     ...(isScoutbot ? { profiledScoutMcp: scoutbotMcpConfig() } : {}),
     approvalPolicy: attachedCodexApprovalPolicy(endpoint),

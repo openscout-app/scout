@@ -1,0 +1,36 @@
+import { isAbsolute, relative } from "node:path";
+import { isWatchRemoteRef, type WatchAttachment, type WatchBinding } from "@openscout/protocol";
+
+/** Watcher settings given as flags. Each one replaces the same setting of the named setup. */
+export interface WatchFlags {
+  setup?: string;
+  every?: string;
+  session?: string;
+  executionMode?: string;
+  anchors: string[];
+  paths: string[];
+}
+
+/** The runtime checks the values, so every client gets the same answer. */
+export function watchRequestFromFlags(flags: WatchFlags, projectRoot: string | undefined): WatchAttachment {
+  // A setup names files relative to the project. An absolute path is what a shell completes to.
+  const inProject = (value: string) => projectRoot && isAbsolute(value) ? relative(projectRoot, value) || "." : value;
+  return {
+    ...(flags.setup ? { setup: flags.setup } : {}),
+    ...(flags.every ? { every: flags.every } : {}),
+    ...(flags.session ? { session: flags.session } : {}),
+    ...(flags.executionMode ? { executionMode: flags.executionMode } : {}),
+    ...(flags.anchors.length ? { anchors: flags.anchors.map((ref) => isWatchRemoteRef(ref) ? ref : inProject(ref)) } : {}),
+    ...(flags.paths.length ? { paths: flags.paths.map(inProject) } : {}),
+  } as WatchAttachment;
+}
+
+/** One line on what a watcher reads and when. */
+export function formatWatch(watch: WatchBinding & { assignmentId?: string | null }): string {
+  return [
+    `watcher   ${watch.setup} · every ${watch.every} · ${watch.runtime} · ${watch.session} session · ${watch.executionMode}`,
+    ...(watch.paths.length ? [`paths ${watch.paths.join(", ")}`] : []),
+    ...(watch.anchors.length ? [`anchors ${watch.anchors.join(", ")}`] : []),
+    ...(watch.assignmentId ? [watch.assignmentId] : []),
+  ].join(" · ");
+}

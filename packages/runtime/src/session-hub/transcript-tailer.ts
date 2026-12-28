@@ -26,6 +26,8 @@ export interface TranscriptTailResult {
   candidatePaths: string[];
   bytesRead: number;
   nextOffset: number;
+  /** Offset after the last whole line read. A reader that starts again from an offset resumes here. */
+  completeOffset?: number;
 }
 
 interface CodexUserPairEntry {
@@ -533,6 +535,7 @@ export class TranscriptTailer {
       candidatePaths: [...candidatePaths],
       bytesRead,
       nextOffset: state.offset,
+      completeOffset: startOffset + buffer.subarray(0, bytesRead).lastIndexOf(0x0a) + 1,
     };
   }
 }
