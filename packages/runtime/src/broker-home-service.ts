@@ -1,5 +1,5 @@
 import { selectMessageRecordsAsync } from "./broker-message-records.js";
-import type { RuntimeRegistrySnapshot } from "./registry.js";
+import { agentDirectory, endpointDirectory, registryValues, type RuntimeRegistrySnapshot } from "./registry.js";
 import type { ActivityItem } from "./sqlite-store.js";
 import {
   brokerConversationChannel,
@@ -169,9 +169,12 @@ export function projectHomeAgents(
       .filter((flight) => isWorkingFlightState(flight.state))
       .map((flight) => flight.targetAgentId),
   );
-  const endpointByAgentId = indexHomeEndpoints(snapshot);
-  return Object.values(snapshot.agents)
-    .filter((agent) => !isInactiveLocalAgent(agent))
+  // Enumerating the full registry proxies faults one SQLite record per cold key.
+  // Filter on resident routing fields, then batch only the payloads Home uses.
+  const active = Object.entries(agentDirectory(snapshot.agents))
+    .filter(([, agent]) => !isInactiveLocalAgent(agent));
+  const endpointByAgentId = indexHomeEndpoints(snapshot, new Set(active.map(([, agent]) => agent.id)));
+  return [...registryValues(snapshot.agents, active.map(([id]) => id))]
     .map((agent) => {
       const endpoint = endpointByAgentId.get(agent.id) ?? null;
       const status = summarizeHomeAgent(endpoint, workingAgentIds.has(agent.id));
@@ -197,12 +200,16 @@ export function projectHomeAgents(
 
 function indexHomeEndpoints(
   snapshot: RuntimeRegistrySnapshot,
+  active: ReadonlySet<string>,
 ): Map<string, RuntimeRegistrySnapshot["endpoints"][string]> {
   const endpointByAgentId = new Map<
     string,
     RuntimeRegistrySnapshot["endpoints"][string]
   >();
-  for (const endpoint of Object.values(snapshot.endpoints)) {
+  const ids = Object.entries(endpointDirectory(snapshot.endpoints))
+    .filter(([, endpoint]) => active.has(endpoint.agentId))
+    .map(([id]) => id);
+  for (const endpoint of registryValues(snapshot.endpoints, ids)) {
     if (isStaleLocalEndpoint(snapshot, endpoint)) continue;
     const current = endpointByAgentId.get(endpoint.agentId);
     if (!current || compareHomeEndpointPreference(endpoint, current) < 0) {
