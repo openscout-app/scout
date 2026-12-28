@@ -1,4 +1,5 @@
 import { formatWorkCoverage } from "../../lib/work-coverage.ts";
+import { formatPlanMachines } from "../../lib/machine-context.ts";
 import { parseRunContractInput, type ObservedSessionRadarRow } from "@openscout/protocol";
 import { requireRunContracts, requireWatchSetups, requireWorkCoverage } from "../../lib/core/broker/contract-capability.ts";
 import {
@@ -1796,6 +1797,7 @@ export function registerAskAndWaitTools(ctx: McpServerContext): void {
         ...(result.coverage ? [formatWorkCoverage(result)] : []),
         ...(result.watch ? [await formatWatch(result.watch)] : []),
         ...workerLines,
+        ...formatPlanMachines(result.machines).map((line) => `Machine: ${line}`),
         ...(result.warnings ?? []).map((warning) => `Warning: ${warning}`),
       ].join("\n");
       return {

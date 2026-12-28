@@ -345,6 +345,8 @@ export type ScoutAskResult = {
   executionResolution?: import("@openscout/protocol").ScoutExecutionResolution;
   workItem?: ScoutTrackedWorkItem;
   workPageUnavailable?: true;
+  /** The machine the work landed on, as it was accepted. */
+  machine?: import("@openscout/protocol").HostMachineReading;
   unresolvedTarget?: string;
   targetDiagnostic?: ScoutAskTargetDiagnostic;
   preflightFailure?: {
@@ -2876,6 +2878,7 @@ export async function deliverScoutAsk(input: {
     executionResolution: delivery.receipt?.executionResolution,
     workItem,
     ...(delivery.workPageUnavailable ? { workPageUnavailable: true } : {}),
+    ...(delivery.machine ? { machine: delivery.machine } : {}),
   };
 }
 

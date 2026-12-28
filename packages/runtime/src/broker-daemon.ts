@@ -562,6 +562,8 @@ import {
   isInactiveLocalAgent,
 } from "./broker-endpoint-selection.js";
 import { readMeshNodeState } from "./mesh-node-state.js";
+import { HostMachineReader, hostProjectRoots } from "./host-machine-state.js";
+import { createHostMachineDispatch } from "./host-machine-dispatch.js";
 import { searchLocalSessionKnowledge } from "./knowledge/session-search.js";
 import { BrokerHomeService } from "./broker-home-service.js";
 import { isDirectLocalAgentTransport } from "./local-agent-transports.js";
@@ -667,6 +669,10 @@ const port = Number.parseInt(
   10,
 );
 const supportDirectory = resolveOpenScoutSupportPaths().supportDirectory;
+const hostMachine = new HostMachineReader({
+  runtimeDirectory: resolveOpenScoutSupportPaths().runtimeDirectory,
+  projectRoots: () => hostProjectRoots(runtime.peek(), nodeId),
+});
 const stateStorageBudget = new StateStorageBudgetController(
   {
     supportDirectory,
@@ -1225,6 +1231,23 @@ const daemonMeshPeerFetch = createMeshPeerFetch({
   onVerifiedPeerCard: (card) => learnPeerPqKeyFromCard(card),
   localNodeCard: () => currentSignedNodeCard(),
 });
+
+/** The machine a caller names, counting only peers whose trust stands now. */
+function resolveTrustedMeshHost(host: string): ReturnType<typeof resolveMeshHost> {
+  const snapshot = runtime.peek();
+  const trustedNodeIds = new Set(
+    (trustedPeerStore?.listTrustedPeers() ?? [])
+      .filter((peer) => !peer.revokedAt && (!peer.expiresAt || peer.expiresAt > Date.now()))
+      .flatMap((peer) => peer.nodeId ? [peer.nodeId] : []),
+  );
+  return resolveMeshHost({
+    host,
+    localNode: snapshot.nodes[nodeId],
+    nodes: Object.values(snapshot.nodes).filter((node) => node.meshId === meshId),
+    trustedNodeIds,
+    isReachable: isReachableMeshNode,
+  });
+}
 
 // Scout 0.7.2: a peer enrolled before 0.7.2 has no ML-DSA-65 key on file;
 // learn it from its verified hybrid card (bound by the enrolled Ed25519 key).
@@ -5987,13 +6010,18 @@ const brokerService = createBrokerCoreService({
   readConversation: readDurableConversation,
   // Observe-tier twin of the home feed: bounded, scoped to agents homed here,
   // and readable by a signed peer where /v1/home never is (mesh trust cone §4).
-  readMeshNodeState: (query) => readMeshNodeState({
-    snapshot: () => runtime.peek(),
-    nodeId,
-    meshId,
-    actorDisplayName: brokerActorDisplayName,
-    sessionNamer: sessionNameService ? () => sessionNameService.endpointNamer() : undefined,
-  }, query),
+  readMeshNodeState: async (query) => {
+    const report = readMeshNodeState({
+      snapshot: () => runtime.peek(),
+      nodeId,
+      meshId,
+      actorDisplayName: brokerActorDisplayName,
+      sessionNamer: sessionNameService ? () => sessionNameService.endpointNamer() : undefined,
+    }, query);
+    // A read scoped to one repo or agent asks about that, not about the host.
+    if (query?.projectRoot || query?.agentId) return report;
+    return { ...report, machine: await hostMachine.read() };
+  },
   readCapabilities: readBrokerCapabilityMatrixSnapshot,
   readRuntimeCatalog: readBrokerRuntimeCatalogSnapshot,
   executeCommand: handleCommand,
@@ -8477,6 +8505,25 @@ const routeRequest = createBrokerHttpRouter({
   workLifecycles,
   workSweeps,
   workOrchestrator,
+  hostMachineDispatch: createHostMachineDispatch({
+    nodeId,
+    node: (id) => runtime.node(id),
+    readLocal: (options) => hostMachine.read(options),
+    peerFetch: daemonMeshPeerFetch,
+    resolveHost: resolveTrustedMeshHost,
+    nodeForAgent: (target) => {
+      const label = target.replace(/^@/u, "");
+      const snapshot = runtime.peek();
+      const agent = Object.values(agentDirectory(snapshot.agents))
+        .find((candidate) => [candidate.id, candidate.handle, candidate.displayName].includes(label));
+      return homeEndpointForAgent(snapshot, agent?.id ?? label)?.nodeId;
+    },
+  }),
+  nodeForAcceptedDelivery: (delivery) => {
+    const snapshot = runtime.peek();
+    const agentId = delivery.flight?.targetAgentId ?? delivery.targetAgentId;
+    return agentId ? homeEndpointForAgent(snapshot, agentId)?.nodeId ?? null : null;
+  },
   cancelFlight: cancelBrokerFlight,
   steerFlight: steerBrokerFlight,
   interruptSession: interruptBrokerSession,
@@ -8905,21 +8952,7 @@ const routeRequest = createBrokerHttpRouter({
   },
   forwardHostWebRequest: forwardAttachmentHostRead,
   hostComputerProxy: {
-    resolveHost: (hostName) => {
-      const snapshot = runtime.peek();
-      const trustedNodeIds = new Set(
-        (trustedPeerStore?.listTrustedPeers() ?? [])
-          .filter((peer) => !peer.revokedAt && (!peer.expiresAt || peer.expiresAt > Date.now()))
-          .flatMap((peer) => peer.nodeId ? [peer.nodeId] : []),
-      );
-      return resolveMeshHost({
-        host: hostName,
-        localNode: snapshot.nodes[nodeId],
-        nodes: Object.values(snapshot.nodes).filter((node) => node.meshId === meshId),
-        trustedNodeIds,
-        isReachable: isReachableMeshNode,
-      });
-    },
+    resolveHost: resolveTrustedMeshHost,
     forwardPeerRpc: (brokerBaseUrl, payload, { timeoutMs }) =>
       postMeshPeerJson<{ status: number; body: unknown }>(
         brokerBaseUrl,

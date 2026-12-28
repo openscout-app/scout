@@ -6,6 +6,7 @@ import type {
   CollaborationPriority,
   WorkItemRecord,
 } from "./collaboration.js";
+import type { HostMachineReading } from "./host-machine.js";
 import type { FlightRecord, InvocationExecutionPreference } from "./invocations.js";
 import type { MessageAttachment, MessageRecord } from "./messages.js";
 import type {
@@ -232,6 +233,8 @@ export interface ScoutDeliverAcceptedResponse {
   workItem?: WorkItemRecord;
   /** Work was recorded, but the broker’s work-page projection is unavailable. */
   workPageUnavailable?: true;
+  /** The machine this work landed on, read as it was accepted. Never recorded with the delivery. */
+  machine?: HostMachineReading;
 }
 
 /**

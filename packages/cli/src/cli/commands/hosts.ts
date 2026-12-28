@@ -1,6 +1,7 @@
 import type { ScoutCommandContext } from "../context.ts";
 import { ScoutCliError } from "../errors.ts";
 import { stripTerminalControls } from "../../lib/ui/terminal/plain.ts";
+import { describeHostMachine, describeHostMachineWork } from "@openscout/protocol";
 import type { ScoutMeshOverview } from "../../lib/core/mesh/overview.ts";
 
 type MeshOverviewModule = typeof import("../../lib/core/mesh/overview.ts");
@@ -13,6 +14,10 @@ export function renderHostsCommandHelp(): string {
     "it holds, and the ask that starts work there. A machine that does not answer is",
     "shown with the reason and the command to check it, never as idle. A machine that",
     "answers but would refuse an ask says why, and where to run the fix.",
+    "",
+    "Each machine also reports its load, memory, free disk and the heavy commands that",
+    "agents are running there. Check these before you start several agents at once.",
+    "Memory names the worst pressure of the last 30 minutes, not only the current level.",
     "",
     "Start work on another machine (never ssh in to launch an agent):",
     "  scout ask --on archie --project ~/renders/arsenal-x --harness codex \"brief\"",
@@ -40,6 +45,11 @@ function renderHosts(
     const a = machine.activity;
     const activeWork = Math.max(a.working, a.runningWork);
     lines.push(`  ${activeWork} working · ${a.liveSessions} live sessions · ${a.agents} agents`);
+    if (!machine.machine) lines.push("  machine: unknown (that machine runs an older Scout)");
+    else {
+      lines.push(`  machine: ${describeHostMachine(machine.machine)}`);
+      if (machine.machine.work) lines.push(`  heavy agent work: ${describeHostMachineWork(machine.machine, 8) ?? "none"}`);
+    }
     if (!machine.projects) lines.push("  projects: unknown (that machine runs an older Scout)");
     else for (const project of machine.projects.items) {
       lines.push(`  ${project.root}${project.liveSessions ? ` · ${project.liveSessions} live` : ""}`);

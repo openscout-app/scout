@@ -1,4 +1,5 @@
 import { formatWorkCoverage } from "../../lib/work-coverage.ts";
+import { formatPlanMachines } from "../../lib/machine-context.ts";
 import { formatWorkUsage } from "../../lib/work-usage.ts";
 import { readRunContract } from "../run-contract.ts";
 import { requireRunContracts, requireWatchSetups, requireWorkCoverage } from "../../lib/core/broker/contract-capability.ts";
@@ -1060,6 +1061,8 @@ function formatWorkStartReceipt(result: WorkStartResponse): string {
   if (result.warnings?.length) {
     lines.push("", ...result.warnings.map((warning) => `warning: ${warning}`));
   }
+  const machines = formatPlanMachines(result.machines);
+  if (machines.length > 0) lines.push("", "machines", ...machines.map((line) => `  ${line}`));
   if (!result.dryRun) {
     lines.push("", `next: scout work status ${result.workId} | scout wait ${result.workId}`);
   }

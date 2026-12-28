@@ -673,6 +673,34 @@ describe("createBrokerHttpRouter", () => {
     }
   });
 
+  test("work started by a local caller says how the machine is, and the stored receipt does not", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "router-machine-"));
+    let load = 1;
+    const h = createHarness({
+      requestReceipts: new BrokerRequestReceipts(join(dir, "receipts")),
+      nodeForAcceptedDelivery: () => "node-1",
+      hostMachineDispatch: {
+        forPlan: async () => [],
+        forNode: async (nodeId) => ({ host: "desk", nodeId, local: true, state: { observedAt: load++ } as never }),
+      },
+      brokerService: { ...createHarness().deps.brokerService, deliver: async payload => ({ kind: "delivery", accepted: true,
+        receipt: { requestId: payload.requestId }, ...(payload.intent === "consult" ? { flight: { id: "flt-1" } } : {}) }) as never },
+    });
+    const send = async (transportContext: { transport: "loopback" | "remote"; guest?: boolean }, body: object = {}) =>
+      (await requestRouter(h, "POST", "/v1/deliver", { transportContext, body: { requestId: "ask-1", requesterId: "lead", intent: "consult", body: "Build it.",
+        target: { kind: "agent_label", label: "builder" }, ...body } })).body as { machine?: { state: { observedAt: number } } };
+    try {
+      expect((await send({ transport: "loopback" })).machine?.state.observedAt).toBe(1);
+      // A replayed receipt gets the machine as it is now, so the reading was never stored with it.
+      expect((await send({ transport: "loopback" })).machine?.state.observedAt).toBe(2);
+      expect(await send({ transport: "loopback" }, { requestId: "note-1", intent: "tell" })).not.toHaveProperty("machine");
+      expect(await send({ transport: "loopback", guest: true }, { requestId: "guest-1" })).not.toHaveProperty("machine");
+      // The work is already accepted, so a failed reading must not turn it into an error.
+      h.deps.nodeForAcceptedDelivery = () => { throw new Error("no snapshot"); };
+      expect(await send({ transport: "loopback" })).toEqual({ kind: "delivery", accepted: true, receipt: { requestId: "ask-1" }, flight: { id: "flt-1" } });
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
   test("contracted delivery binds the caller before receipt reservation and refuses changed retries", async () => {
     const directory = mkdtempSync(join(tmpdir(), "broker-contract-"));
     try {

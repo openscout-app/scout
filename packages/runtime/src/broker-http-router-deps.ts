@@ -202,6 +202,9 @@ export type BrokerHttpRouterDeps = {
   workSweeps?: BrokerWorkSweepService;
   /** Unified multi-agent work orchestrator (`/v1/work/start`, `/v1/work/runs*`, `/v1/work/:id/{cancel,pause,resume,workers*}`). */
   workOrchestrator?: BrokerWorkOrchestrator;
+  /** The machines a dispatch lands on, read for its answer (`machines` on a plan, `machine` on an ask). */
+  hostMachineDispatch?: import("./host-machine-dispatch.js").HostMachineDispatch;
+  nodeForAcceptedDelivery?: (delivery: import("@openscout/protocol").ScoutDeliverAcceptedResponse) => string | null;
   /** Boards: a lifecycle's columns and its cards with their content. */
   boards?: BrokerBoardService;
   workRetry?: import("./broker-work-retry.js").BrokerWorkRetryService;

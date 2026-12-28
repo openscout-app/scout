@@ -19,6 +19,7 @@ export { isScoutReplyContext, parseScoutReplyContextFromEnv } from "../lib/core/
 import { resolve } from "node:path";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { flightSettlesAsk, supersedingFlightId } from "@openscout/protocol";
+import { formatAskMachineNote } from "../lib/machine-context.ts";
 import { resolveHost, resolveWebPort } from "@openscout/runtime/config";
 import * as z from "zod/v4";
 import type { ScoutAgentBrokerFeed, ScoutFlightRecord } from "../lib/core/broker/transport.ts";
@@ -338,7 +339,8 @@ export function renderMcpAskPrimitiveSummary(receipt: ScoutAskReceipt): string {
           ? ` MCP notification was not scheduled; use wait with flightId=${receipt.ids.flightId}.`
           : " MCP notification was not scheduled.";
     }
-    return `Ask ${receipt.state}${target}${flight}${work}.${workPage}${delivery}`;
+    const machine = receipt.machine ? ` ${formatAskMachineNote(receipt.machine)}` : "";
+    return `Ask ${receipt.state}${target}${flight}${work}.${workPage}${delivery}${machine}`;
   }
   if (receipt.state === "ambiguous" && receipt.candidates && receipt.candidates.length > 0) {
     const selectors = receipt.candidates.slice(0, 3).map((candidate) => candidate.selector);

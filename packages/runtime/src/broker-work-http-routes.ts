@@ -121,7 +121,8 @@ export async function handleWorkRoute(ctx: BrokerRouteContext): Promise<boolean>
         const attribution = brokerAttributionFor({ claimedActorId: body.requesterId, context: request.transportContext,
           personActorIds: brokerPersonActorIds(currentAttributionSnapshot()) });
         const result = await orchestrator.start({ ...body, requesterId: attribution.actorId });
-        json(response, 200, result);
+        const machines = await deps.hostMachineDispatch?.forPlan(result).catch(() => []);
+        json(response, 200, machines?.length ? { ...result, machines } : result);
       } catch (error) {
         if (senderUnverified(response, error)) return true;
         const status = (error as { status?: number } | null)?.status;

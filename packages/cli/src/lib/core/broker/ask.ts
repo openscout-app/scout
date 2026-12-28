@@ -1,4 +1,5 @@
 import { validateTaskAsk } from "@openscout/protocol";
+import { askMachineNote } from "../../machine-context.ts";
 import { basename, resolve } from "node:path";
 
 import {
@@ -130,6 +131,7 @@ type ScoutAskDeliveryResult = {
   executionResolution?: ScoutAskReceipt["executionResolution"];
   workItem?: ScoutAskResult["workItem"];
   workPageUnavailable?: true;
+  machine?: ScoutAskResult["machine"];
   targetDiagnostic?: ScoutAskResult["targetDiagnostic"];
   preflightFailure?: ScoutAskResult["preflightFailure"];
 };
@@ -275,6 +277,7 @@ export function buildScoutAskReceipt(input: {
     ? buildAmbiguousReceiptCandidates(input.result.targetDiagnostic)
     : [];
 
+  const machine = askMachineNote(input.result.machine);
   const completion = flightCompletion(input.result.flight);
   const parent = input.result.flight?.metadata?.parentCompletion as { flightId?: unknown; revision?: unknown } | undefined;
   const parentCompletion = parent && typeof parent.flightId === "string"
@@ -285,6 +288,7 @@ export function buildScoutAskReceipt(input: {
     state,
     ...(input.result.accepted ? { recording: "recorded" as const } : {}),
     ...(input.result.workPageUnavailable ? { workPageUnavailable: true } : {}),
+    ...(machine ? { machine } : {}),
     ...(typeof input.result.deliveryMessage?.metadata?.workerInterrupted === "boolean" ? { workerInterrupted: input.result.deliveryMessage.metadata.workerInterrupted } : {}),
     ...(input.result.deliveryMessage?.metadata?.notificationPolicy ? { notificationStatus:
       (input.result.deliveryMessage.metadata.notificationPolicy as { requested?: boolean }).requested ? "requested_unconfirmed" as const : "not_requested" as const } : {}),

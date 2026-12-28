@@ -19,7 +19,7 @@
  * render it as such rather than as an idle machine with zero agents.
  */
 
-import type { AgentEndpoint, FlightRecord } from "@openscout/protocol";
+import type { AgentEndpoint, FlightRecord, HostMachineState } from "@openscout/protocol";
 import type { RuntimeRegistrySnapshot } from "./registry.js";
 import { projectHomeAgents } from "./broker-home-service.js";
 import { isWorkingFlightState } from "./broker-local-invocation-helpers.js";
@@ -146,6 +146,13 @@ export type MeshNodeStateReport = {
     truncated: boolean;
     items: MeshNodeStateProject[];
   };
+  /**
+   * Load, memory, disk and heavy agent work on this host. Heavy work names a
+   * tool and a declared repo, never arguments or a working directory.
+   * Absent on scoped reads and from peers older than this field, which means
+   * "unknown", never "idle".
+   */
+  machine?: HostMachineState;
 };
 
 export type MeshNodeStateDeps = {

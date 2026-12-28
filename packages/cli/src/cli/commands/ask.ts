@@ -1,5 +1,6 @@
 import { renderAskCommandHelp } from "./ask-help.ts";
 export { renderAskCommandHelp };
+import { formatAskMachineNote } from "../../lib/machine-context.ts";
 import { remoteReceipt, renderRemoteReceipt, saveRemoteTask } from "../../lib/core/a2a/receipts.ts";
 import { claimedSessionHarness, claimedSessionId } from "../../lib/core/broker/sender.js";
 import { resolveExplicitSessionId } from "../../lib/session-env.ts";
@@ -88,6 +89,7 @@ export function renderScoutAskReceipt(value: {
     delivery,
     value.replyMode === "notify" && !terminal ? "Scout will surface the completion when it arrives." : null,
     value.receipt.workPageUnavailable ? "Work was recorded, but its page is unavailable on this broker." : null,
+    value.receipt.machine ? formatAskMachineNote(value.receipt.machine) : null,
     (value.followUrl || value.links?.work) ? `Follow the task: ${value.followUrl || value.links?.work}` : null,
     waitRef ? `Follow: scout wait ${quoteWaitReference(waitRef)} --timeout 600` : "No wait reference returned; inspect the ask receipt.",
   ].filter((line): line is string => Boolean(line)).join("\n");
