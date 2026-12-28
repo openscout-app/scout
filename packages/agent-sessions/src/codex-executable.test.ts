@@ -87,10 +87,23 @@ describe("Codex executable inventory", () => {
     const nested = join(home, "Applications", "ChatGPT.app", "Contents", "Resources", "codex-cli", "bin");
     mkdirSync(nested, { recursive: true });
     const bundled = fakeCodex(nested, "999.0.0");
-    fakeCodex(home, "0.162.1");
+    const pathBin = fakeCodex(home, "998.0.0");
     const env = { HOME: home, PATH: home };
     expect(resolveCodexExecutableInventory(env).selectedPath).toBe(bundled);
     expect(await resolveCodexExecutableAsync(env)).toBe(bundled);
+
+    // A transient failure reading the bundle must not silently downgrade a launch.
+    writeFileSync(bundled, `#!/bin/sh
+if [ ! -f "$HOME/probed" ]; then
+  : > "$HOME/probed"
+  exit 1
+fi
+printf 'codex-cli 999.0.0-alpha.10'
+`);
+    fakeCodex(home, "999.0.0-alpha.9");
+    expect(await resolveCodexExecutableAsync(env)).toBe(bundled);
+    writeFileSync(bundled, "#!/bin/sh\nexit 1\n");
+    expect(await resolveCodexExecutableAsync(env)).toBe(pathBin);
   });
 
   test("prefers an explicit executable even when PATH has a newer one", () => {

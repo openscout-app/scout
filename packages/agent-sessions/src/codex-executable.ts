@@ -174,7 +174,7 @@ function compareVersions(left: string | null, right: string | null): number {
   if (lhs.prerelease === rhs.prerelease) return 0;
   if (!lhs.prerelease) return 1;
   if (!rhs.prerelease) return -1;
-  return lhs.prerelease.localeCompare(rhs.prerelease);
+  return lhs.prerelease.localeCompare(rhs.prerelease, "en", { numeric: true });
 }
 
 function sourceRank(source: CodexExecutableSource): number {
@@ -297,14 +297,24 @@ export async function resolveCodexExecutableAsync(
   if (explicit) return explicit.path;
   const candidates = await Promise.all(inputs.map(async (candidate): Promise<CodexExecutableCandidate> => {
     const executable = isExecutable(candidate.path);
-    const version = executable ? await new Promise<{ version: string | null; versionRaw: string | null }>((resolve) => {
-      execFile(candidate.path, ["--version"], { env, signal, timeout: options.timeoutMs ?? 3_000, killSignal: "SIGKILL", maxBuffer: 4_096, encoding: "utf8" }, (error, stdout) => {
-        if (error) { resolve({ version: null, versionRaw: null }); return; }
-        const raw = stdout.trim();
-        resolve({ version: raw.match(/\b(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)\b/)?.[1] ?? null, versionRaw: raw || null });
+    const probe = (timeout: number) => new Promise<string | null>((resolve) => {
+      execFile(candidate.path, ["--version"], { env, signal, timeout, killSignal: "SIGKILL", maxBuffer: 4_096, encoding: "utf8" }, (error, stdout) => {
+        resolve(error ? null : stdout.trim());
       });
-    }) : { version: null, versionRaw: null };
-    return { ...candidate, executable, ...version };
+    });
+    const timeout = options.timeoutMs ?? 3_000;
+    const deadline = performance.now() + timeout;
+    const versionPattern = /\b(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)\b/;
+    let raw = executable ? await probe(timeout) : null;
+    // A single failed bundle probe can send a session to an older PATH CLI
+    // with a different model list. Retry once within the original deadline.
+    if (executable && candidate.source === "codex_app_bundle" && !versionPattern.test(raw ?? "")) {
+      signal?.throwIfAborted();
+      const remaining = Math.floor(deadline - performance.now());
+      if (remaining > 0) raw = await probe(remaining);
+    }
+    const version = raw?.match(versionPattern)?.[1] ?? null;
+    return { ...candidate, executable, version, versionRaw: raw || null };
   }));
   signal?.throwIfAborted();
   return selectCodexCandidate(candidates)?.path ?? "codex";
