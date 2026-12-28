@@ -11,7 +11,9 @@
  * output, endpoint addresses, panes and working directories. Enough to see
  * what a machine is doing; not enough to mirror its registry or read its
  * traffic. Summaries are truncated, and every list is capped with the true
- * total reported alongside.
+ * total reported alongside. The host's own load, memory, disk and heavy agent
+ * work are added at the route, under the same rule: a tool name and a project,
+ * never a command line.
  *
  * A peer that predates this route refuses it — 404 where the route is simply
  * absent, 403 where a deny-by-default route matrix rejects a name it does not

@@ -5,8 +5,8 @@ import type { RawProcess } from "./tail/discover.js";
 
 const NOW = 1_800_000_000_000;
 
-function row(pid: number, ppid: number, command: string, cpuPct = 0, rssKb = 1_000): RawProcess {
-  return { pid, ppid, etime: "04:03", cpuPct, rssKb, command };
+function row(pid: number, ppid: number, command: string, cpuPct = 0, rssKb = 1_000, etime = "04:03"): RawProcess {
+  return { pid, ppid, etime, cpuPct, rssKb, command };
 }
 
 describe("heavy agent work", () => {
@@ -37,10 +37,26 @@ describe("heavy agent work", () => {
     ]);
   });
 
+  test("names the busy end of a pipeline, and skips a command that only just started", async () => {
+    const work = await readHostMachineWork({
+      projectRoots: [], cwd: async () => null,
+      processes: async () => [
+        row(100, 1, "claude"),
+        row(110, 100, "/bin/zsh -c check | head"),
+        row(111, 110, "head -20"),
+        row(112, 110, "/bin/zsh -c check | head"),
+        row(113, 112, "bun test ./src", 180),
+        row(120, 100, "/bin/zsh -c scout hosts", 90, 1_000, "00:01"),
+      ],
+    });
+    expect(work.map((item) => item.tool)).toEqual(["bun test"]);
+  });
+
   test("a tool name never carries arguments or paths", () => {
     expect(hostToolName("node /private/tmp/x/node_modules/.bin/vite build --config a.ts")).toBe("vite");
     expect(hostToolName("/usr/local/bin/bun test ./src/a.test.ts")).toBe("bun test");
     expect(hostToolName("bun run web:check --token abc")).toBe("bun run web:check");
+    expect(hostToolName("node /opt/tool/dist/cli.js serve")).toBe("node");
     expect(hostToolName("bun -e import {secret} from './x'")).toBe("bun");
     expect(hostToolName("python3 -c 'print(1)'")).toBe("python3");
     expect(hostToolName("swift /Users/someone/run.swift")).toBe("swift");

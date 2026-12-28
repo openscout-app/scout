@@ -12,6 +12,7 @@ import { availableParallelism, homedir, loadavg, totalmem } from "node:os";
 import { join } from "node:path";
 import type { HostMachineState, HostMachineWork, HostMemoryPressure } from "@openscout/protocol";
 import type { RuntimeRegistrySnapshot } from "./registry.js";
+import { BUILT_IN_HARNESS_CATALOG } from "./harness-adapter/catalog-descriptors.js";
 import { readMacHostPressure } from "./host-launch-admission.js";
 import { commandBasename, listProcesses, parseEtimeSeconds, readCwd, type RawProcess } from "./tail/discover.js";
 
@@ -25,12 +26,14 @@ const WORK_MAX_AGE_MS = 60_000;
 const WORK_WAIT_MS = 1_200;
 const HEAVY_CORES = 0.5;
 const HEAVY_BYTES = 1024 ** 3;
+/** A younger command may be over before a reader acts on it, and is often the read itself. */
+const HEAVY_MIN_SECONDS = 10;
 const WORK_LIMIT = 8;
 const MB = 1024 ** 2;
 
-const HARNESS_COMMANDS = new Set([
-  "agy", "claude", "codex", "cursor-agent", "devin", "grok", "kimi", "omp", "opencode", "pi",
-]);
+const HARNESS_COMMANDS: ReadonlySet<string> = new Set(
+  BUILT_IN_HARNESS_CATALOG.flatMap((entry) => entry.install?.binary ?? []),
+);
 const SHELLS = new Set(["bash", "dash", "env", "fish", "nice", "nohup", "sh", "sudo", "time", "timeout", "zsh"]);
 const INTERPRETERS = /^(?:bun|deno|node|python[\d.]*|ruby)$/u;
 /** Runners whose subcommand says what runs: `bun test`, `cargo build`. */
@@ -48,7 +51,8 @@ export function hostToolName(command: string): string {
   }
   if (INTERPRETERS.test(base) && first && !first.startsWith("-")) {
     const script = commandBasename(first).replace(/\.[cm]?[jt]s$|\.py$|\.rb$/u, "");
-    if (/^[\w.-]{1,40}$/u.test(script)) return script;
+    // `node dist/cli.js` says more as `node` than as `cli`.
+    if (/^[\w.-]{1,40}$/u.test(script) && !/^(?:cli|index|main|run|server)$/u.test(script)) return script;
   }
   return /^[\w.+-]{1,40}$/u.test(base) ? base : "command";
 }
@@ -79,13 +83,19 @@ function agentCommands(processes: readonly RawProcess[]): AgentCommand[] {
   return [...commands.values()];
 }
 
-/** The first thing the command runs that is not a shell around it. */
+/** What the command runs inside its shells, following the busiest branch of a pipeline. */
 function commandTool(command: AgentCommand): string {
+  const weigh = (process: RawProcess, hop = 0): { cpu: number; rss: number } => command.members
+    .filter((member) => hop < 16 && member.ppid === process.pid)
+    .map((child) => weigh(child, hop + 1))
+    .reduce((sum, child) => ({ cpu: sum.cpu + child.cpu, rss: sum.rss + child.rss }), { cpu: process.cpuPct ?? 0, rss: process.rssKb ?? 0 });
   let current = command.root;
   for (let hop = 0; hop < 8 && SHELLS.has(commandBasename(current.command).replace(/^-/u, "")); hop += 1) {
-    const children = command.members.filter((member) => member.ppid === current.pid);
-    if (children.length === 0) break;
-    current = children.reduce((a, b) => (b.cpuPct ?? 0) > (a.cpuPct ?? 0) ? b : a);
+    const [busiest] = command.members.filter((member) => member.ppid === current.pid)
+      .map((process) => ({ process, ...weigh(process) }))
+      .sort((a, b) => b.cpu - a.cpu || b.rss - a.rss);
+    if (!busiest) break;
+    current = busiest.process;
   }
   return hostToolName(current.command);
 }
@@ -106,6 +116,7 @@ export async function readHostMachineWork(deps: {
   // The list always holds this process, so an empty one is a failed read, not a quiet host.
   if (processes.length === 0) throw new Error("process list unavailable");
   const heavy = agentCommands(processes)
+    .filter((command) => (parseEtimeSeconds(command.root.etime) ?? HEAVY_MIN_SECONDS) >= HEAVY_MIN_SECONDS)
     .map((command) => ({
       command,
       cores: command.members.reduce((sum, member) => sum + (member.cpuPct ?? 0), 0) / 100,

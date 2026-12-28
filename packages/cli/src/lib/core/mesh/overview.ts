@@ -1,4 +1,5 @@
-import { SCOUT_NODE_STATE_CALLER_TIER_CAPABILITY, describeHostMachine, describeHostMachineWork, scoutSessionHostForNode, type HostMachineState, type NodeDefinition, type TrustedPeerRecord } from "@openscout/protocol";
+import { SCOUT_NODE_STATE_CALLER_TIER_CAPABILITY, scoutSessionHostForNode, type HostMachineState, type NodeDefinition, type TrustedPeerRecord } from "@openscout/protocol";
+import { describeHostMachine, describeHostMachineWork } from "../../machine-context.ts";
 import type { MeshNodeStateProject } from "@openscout/runtime/mesh";
 import { meshKeyRef, type MeshPeerFetch } from "@openscout/runtime/mesh-peer-client";
 import { checkAskAccess, createAskCheckFetch, diagnosePostQuantumRefusal, diagnoseRefusal, type ScoutMeshAskAccess } from "./access.ts";

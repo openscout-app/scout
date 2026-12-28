@@ -125,7 +125,7 @@ export * from "./normalized-session.js";
 export * from "./session-names.js";
 
 export * from "./host-attention.js";
-export * from "./host-machine.js";
+export type * from "./host-machine.js";
 export * from "./tasks.js";
 export * from "./reply-points.js";
 export * from "./decision-cards.js";

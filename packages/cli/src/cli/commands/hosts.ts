@@ -1,7 +1,7 @@
 import type { ScoutCommandContext } from "../context.ts";
 import { ScoutCliError } from "../errors.ts";
 import { stripTerminalControls } from "../../lib/ui/terminal/plain.ts";
-import { describeHostMachine, describeHostMachineWork } from "@openscout/protocol";
+import { describeHostMachine, describeHostMachineWork } from "../../lib/machine-context.ts";
 import type { ScoutMeshOverview } from "../../lib/core/mesh/overview.ts";
 
 type MeshOverviewModule = typeof import("../../lib/core/mesh/overview.ts");

@@ -1232,6 +1232,12 @@ const daemonMeshPeerFetch = createMeshPeerFetch({
   localNodeCard: () => currentSignedNodeCard(),
 });
 
+/** Where an agent runs. One just created for an ask has a home node before it has an endpoint. */
+function nodeRunningAgent(agentId: string): string | undefined {
+  const snapshot = runtime.peek();
+  return homeEndpointForAgent(snapshot, agentId)?.nodeId ?? snapshot.agents[agentId]?.homeNodeId;
+}
+
 /** The machine a caller names, counting only peers whose trust stands now. */
 function resolveTrustedMeshHost(host: string): ReturnType<typeof resolveMeshHost> {
   const snapshot = runtime.peek();
@@ -8516,13 +8522,12 @@ const routeRequest = createBrokerHttpRouter({
       const snapshot = runtime.peek();
       const agent = Object.values(agentDirectory(snapshot.agents))
         .find((candidate) => [candidate.id, candidate.handle, candidate.displayName].includes(label));
-      return homeEndpointForAgent(snapshot, agent?.id ?? label)?.nodeId;
+      return nodeRunningAgent(agent?.id ?? label);
     },
   }),
   nodeForAcceptedDelivery: (delivery) => {
-    const snapshot = runtime.peek();
     const agentId = delivery.flight?.targetAgentId ?? delivery.targetAgentId;
-    return agentId ? homeEndpointForAgent(snapshot, agentId)?.nodeId ?? null : null;
+    return agentId ? nodeRunningAgent(agentId) ?? null : null;
   },
   cancelFlight: cancelBrokerFlight,
   steerFlight: steerBrokerFlight,
