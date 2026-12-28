@@ -33,6 +33,7 @@ export interface CloudLaunch extends CloudPrompt {
   repos?: { url: string; startingRef?: string }[];
   workOnCurrentBranch?: boolean;
   autoCreatePR?: boolean;
+  idempotencyKey?: string;
 }
 export interface CloudAgent { id: string; status: string; name?: string; url?: string; latestRunId?: string }
 export interface CloudRun { id: string; agentId: string; status: string; result?: string }

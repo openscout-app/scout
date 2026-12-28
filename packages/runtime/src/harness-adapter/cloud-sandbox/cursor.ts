@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
 import { z } from "zod";
 import {
@@ -40,6 +41,34 @@ function prompt({ text, model, mode }: CloudPrompt) {
     throw new CloudSandboxError("invalid_cursor_prompt");
   }
   return { prompt: { text }, model: model === undefined ? undefined : { id: model }, mode };
+}
+
+const MAX_IDEMPOTENT_LAUNCHES = 256;
+
+function checkIdempotencyKey(key: string) {
+  if (!/^[!-~]{1,256}$/.test(key)) throw new CloudSandboxError("invalid_idempotency_key");
+}
+
+function deterministicAgentId(connectionId: string, key: string) {
+  const bytes = Uint8Array.from(
+    createHash("sha256").update(`cursor:launch:${connectionId}:${key}`).digest().subarray(0, 16),
+  );
+  bytes[6] = (bytes[6]! & 0x0f) | 0x50;
+  bytes[8] = (bytes[8]! & 0x3f) | 0x80;
+  const hex = Buffer.from(bytes).toString("hex");
+  return `bc-${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
+}
+
+function launchFingerprint(input: CloudLaunch) {
+  return JSON.stringify({
+    text: input.text,
+    model: input.model ?? null,
+    mode: input.mode ?? null,
+    name: input.name ?? null,
+    repos: input.repos ?? null,
+    workOnCurrentBranch: input.workOnCurrentBranch ?? null,
+    autoCreatePR: input.autoCreatePR ?? null,
+  });
 }
 
 async function readJson(response: Response, limit = 4 * 1024 * 1024) {
@@ -98,9 +127,16 @@ export function cursorCloudSandbox(
     return response;
   }
 
-  async function json<T>(suffix: string, schema: z.ZodType<T>, id?: string, body?: object, signal?: AbortSignal) {
+  async function json<T>(
+    suffix: string,
+    schema: z.ZodType<T>,
+    id?: string,
+    body?: object,
+    signal?: AbortSignal,
+    headers?: Record<string, string>,
+  ) {
     const timeout = AbortSignal.timeout(30_000);
-    const response = await request(suffix, signal ? AbortSignal.any([signal, timeout]) : timeout, id, body);
+    const response = await request(suffix, signal ? AbortSignal.any([signal, timeout]) : timeout, id, body, headers);
     try {
       return schema.parse(await readJson(response));
     } catch { throw new CloudSandboxError("cursor_invalid_response", body !== undefined, id); }
@@ -179,14 +215,96 @@ export function cursorCloudSandbox(
     }
   }
 
+  type LaunchResult = { agent: z.infer<typeof agent>; run: z.infer<typeof run> };
+  type LaunchRecord = {
+    fingerprint: string;
+    agentId: string;
+    inFlight?: Promise<LaunchResult>;
+    settled?: LaunchResult;
+    uncertain?: boolean;
+  };
+  const launches = new Map<string, LaunchRecord>();
+
+  function rememberLaunch(key: string, record: LaunchRecord) {
+    if (launches.has(key)) launches.delete(key);
+    launches.set(key, record);
+    while (launches.size > MAX_IDEMPOTENT_LAUNCHES) {
+      const oldest = launches.keys().next().value;
+      if (oldest === undefined) break;
+      launches.delete(oldest);
+    }
+  }
+
   return {
     async launch(input: CloudLaunch) {
-      const id = "bc-" + crypto.randomUUID();
-      const { name, repos, workOnCurrentBranch, autoCreatePR } = input;
+      const { name, repos, workOnCurrentBranch, autoCreatePR, idempotencyKey } = input;
+      if (idempotencyKey !== undefined) checkIdempotencyKey(idempotencyKey);
+      const wirePrompt = prompt(input);
       if (name !== undefined && (!name.trim() || name.length > 100)) throw new CloudSandboxError("invalid_cursor_name");
-      return json("", z.object({ agent: agent.refine(item => item.id === id), run: runFor(id) }), id, {
-        ...prompt(input), agentId: id, name, repos, workOnCurrentBranch, autoCreatePR,
-      });
+
+      if (idempotencyKey === undefined) {
+        const id = "bc-" + crypto.randomUUID();
+        return json("", z.object({ agent: agent.refine(item => item.id === id), run: runFor(id) }), id, {
+          ...wirePrompt, agentId: id, name, repos, workOnCurrentBranch, autoCreatePR,
+        });
+      }
+
+      const fingerprint = launchFingerprint(input);
+      const existing = launches.get(idempotencyKey);
+      if (existing && existing.fingerprint !== fingerprint) {
+        throw new CloudSandboxError("idempotency_key_conflict");
+      }
+      if (existing?.settled) return existing.settled;
+      if (existing?.inFlight) return existing.inFlight;
+
+      const id = existing?.agentId ?? deterministicAgentId(connection.id, idempotencyKey);
+      const launchSchema = z.object({ agent: agent.refine(item => item.id === id), run: runFor(id) });
+      const launchBody = { ...wirePrompt, agentId: id, name, repos, workOnCurrentBranch, autoCreatePR };
+
+      const recoverExisting = async (): Promise<LaunchResult | null> => {
+        let foundAgent: z.infer<typeof agent>;
+        try {
+          foundAgent = await json(path(id), agent.refine(item => item.id === id), id);
+        } catch (error) {
+          if (error instanceof CloudSandboxError && error.status === 404) return null;
+          throw error;
+        }
+        const foundRun = foundAgent.latestRunId
+          ? await getRun(id, foundAgent.latestRunId)
+          : (await list(path(id) + "/runs", runFor(id), { limit: 1 })).items[0];
+        if (!foundRun) throw new CloudSandboxError("cursor_invalid_response", true, id);
+        return { agent: foundAgent, run: foundRun };
+      };
+
+      const attempt = (async (): Promise<LaunchResult> => {
+        if (existing?.uncertain) {
+          const recovered = await recoverExisting();
+          if (recovered) return recovered;
+        }
+        try {
+          return await json("", launchSchema, id, launchBody, undefined, { "idempotency-key": idempotencyKey });
+        } catch (error) {
+          if (error instanceof CloudSandboxError && error.code === "agent_id_conflict") {
+            const recovered = await recoverExisting();
+            if (recovered) return recovered;
+          }
+          throw error;
+        }
+      })();
+
+      rememberLaunch(idempotencyKey, { fingerprint, agentId: id, inFlight: attempt });
+      try {
+        const launched = await attempt;
+        rememberLaunch(idempotencyKey, { fingerprint, agentId: id, settled: launched });
+        return launched;
+      } catch (error) {
+        if (error instanceof CloudSandboxError && error.uncertain) {
+          rememberLaunch(idempotencyKey, { fingerprint, agentId: id, uncertain: true });
+        } else if (launches.get(idempotencyKey)?.inFlight === attempt) {
+          launches.delete(idempotencyKey);
+        }
+        throw error;
+      }
     },
     listAgents: (options: PageOptions & { includeArchived?: boolean } = {}) => list("", agent, options, options.includeArchived),
     async getAgent(id: string) { return json(path(id), agent.refine(item => item.id === id), id); },

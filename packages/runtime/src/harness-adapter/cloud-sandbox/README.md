@@ -21,10 +21,16 @@ list fails with `cloud_sandbox_config_invalid`.
   agent and run inventory, observation and cancellation. Lists default to
   one page of 20. Check `truncated` and pass `nextCursor` as `cursor` to
   continue, or set `maxPages` (1–100).
-- No mutation is retried. For a `CloudSandboxError` with `uncertain`, check
-  `getAgent(error.agentId)` after launch, inspect run history after a
-  follow-up, or read the run after cancellation. A busy agent rejected
-  the follow-up. On HTTP 429, respect `retryAfterSeconds` before trying again.
+- No mutation is retried automatically. Passing `idempotencyKey` on
+  `CloudLaunch` pins a deterministic `agentId`, sends `Idempotency-Key`, shares
+  an in-flight or settled launch within the client, and checks `getAgent`
+  before reposting when a caller retries after an `uncertain` failure or
+  `agent_id_conflict` (reusing a key with different parameters fails with
+  `idempotency_key_conflict`). For an unkeyed `CloudSandboxError` with
+  `uncertain`, check `getAgent(error.agentId)` after launch, inspect run
+  history after a follow-up, or read the run after cancellation. A busy agent
+  rejected the follow-up. On HTTP 429, respect `retryAfterSeconds` before
+  trying again.
 - Pass an abort signal to `streamRun`. After a disconnect it attempts one
   resume if an event id is available. HTTP 410, 5xx or a lost stream
   without further resume attempts switches to run snapshots every three

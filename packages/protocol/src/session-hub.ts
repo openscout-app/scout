@@ -7,6 +7,9 @@ export const HUB_MAX_REVISION_BYTES = 25 * 1024 * 1024;
 /** Maximum size of a compact git diff patch artifact (256 KiB). */
 export const HUB_MAX_DIFF_PATCH_BYTES = 256 * 1024;
 
+/** Maximum length of a command or cloud-start idempotency key (printable ASCII). */
+export const HUB_MAX_IDEMPOTENCY_KEY_LENGTH = 256;
+
 export const HUB_EVENT_KINDS = [
   "session.upsert",
   "session.status",
@@ -123,6 +126,11 @@ export interface HubCommandRecord {
   sessionId?: string;
   kind: HubCommandKind;
   payload: Record<string, unknown>;
+  /**
+   * Optional caller-supplied idempotency key so a slow command retried under a
+   * new `cmdId` deduplicates against an in-flight or already-settled execution.
+   */
+  idempotencyKey?: string;
   createdAt: number;
   issuedBy?: string;
   status?: "pending" | "dispatched" | "acked" | "failed";
@@ -229,6 +237,7 @@ export interface HubViewerCmdSubmitFrame {
   type: "cmd.submit";
   kind: HubCommandKind;
   payload: Record<string, unknown>;
+  idempotencyKey?: string;
 }
 
 export type HubViewerOutboundFrame =
@@ -325,4 +334,32 @@ export function isHubArtifactFormat(value: unknown): value is HubArtifactFormat 
 
 export function isHubCommandKind(value: unknown): value is HubCommandKind {
   return typeof value === "string" && HUB_COMMAND_KIND_SET.has(value);
+}
+
+const HUB_IDEMPOTENCY_KEY_RE = /^[!-~]{1,256}$/;
+
+export function isHubIdempotencyKey(value: unknown): value is string {
+  return (
+    typeof value === "string"
+    && value.length <= HUB_MAX_IDEMPOTENCY_KEY_LENGTH
+    && HUB_IDEMPOTENCY_KEY_RE.test(value)
+  );
+}
+
+export function extractHubCommandIdempotencyKey(
+  command: Pick<HubCommandRecord, "idempotencyKey" | "payload">,
+): { valid: true; key?: string } | { valid: false } {
+  const top = command.idempotencyKey;
+  const nested =
+    command.payload && typeof command.payload === "object" && !Array.isArray(command.payload)
+      ? command.payload.idempotencyKey
+      : undefined;
+
+  const hasTop = top !== undefined && top !== null;
+  const hasNested = nested !== undefined && nested !== null;
+  if (!hasTop && !hasNested) return { valid: true };
+  if (hasTop && !isHubIdempotencyKey(top)) return { valid: false };
+  if (hasNested && !isHubIdempotencyKey(nested)) return { valid: false };
+  if (hasTop && hasNested && top !== nested) return { valid: false };
+  return { valid: true, key: hasTop ? top : (nested as string) };
 }

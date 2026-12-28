@@ -89,6 +89,8 @@ test("bad identifiers and header injection never reach fetch", async () => {
   await expect(client.followUp(id + "/..", input)).rejects.toThrow("invalid_cursor_agent_id");
   await expect(client.cancel(id, rid + "?")).rejects.toThrow("invalid_cursor_run_id");
   await expect(client.streamRun(id, rid, { lastEventId: "a\nb" }).next()).rejects.toThrow("invalid_last_event_id");
+  await expect(client.launch({ ...input, idempotencyKey: "bad\nkey" })).rejects.toThrow("invalid_idempotency_key");
+  await expect(client.launch({ ...input, idempotencyKey: "" })).rejects.toThrow("invalid_idempotency_key");
   expect(calls).toHaveLength(0);
 });
 
@@ -157,4 +159,129 @@ test("oversize frames fail closed and abort cancels a stalled reader without pol
   await expect(pending).rejects.toThrow("cloud_sandbox_aborted");
   expect(cancelled).toBe(true);
   expect(calls).toHaveLength(2);
+});
+
+test("launch idempotencyKey deduplicates slow in-flight and settled retries while allowing distinct launches", async () => {
+  let releaseFirstFetch!: () => void;
+  const slowGate = new Promise<void>(resolve => { releaseFirstFetch = resolve; });
+  const seen: Request[] = [];
+  const client = cursorCloudSandbox(connection, env, async (url, init) => {
+    const request = new Request(url, init);
+    seen.push(request);
+    if (seen.length === 1) await slowGate;
+    const { agentId } = await request.clone().json();
+    const runIdForCall = "run-" + crypto.randomUUID();
+    return Response.json(
+      { agent: { ...agent, id: agentId, latestRunId: runIdForCall }, run: { ...run, id: runIdForCall, agentId } },
+      { status: 201 },
+    );
+  });
+
+  const first = client.launch({ ...input, name: "demo", idempotencyKey: "launch-key-1" });
+  await Bun.sleep(5);
+  const inFlightRetry = client.launch({ ...input, name: "demo", idempotencyKey: "launch-key-1" });
+  await expect(
+    client.launch({ ...input, name: "different", idempotencyKey: "launch-key-1" }),
+  ).rejects.toMatchObject({ code: "idempotency_key_conflict", uncertain: false });
+
+  releaseFirstFetch();
+  const [firstResult, retryResult] = await Promise.all([first, inFlightRetry]);
+  expect(retryResult).toEqual(firstResult);
+  expect(seen).toHaveLength(1);
+  expect(seen[0]!.headers.get("idempotency-key")).toBe("launch-key-1");
+
+  // Post-completion retry returns cached launch without another POST
+  const settledRetry = await client.launch({ ...input, name: "demo", idempotencyKey: "launch-key-1" });
+  expect(settledRetry).toEqual(firstResult);
+  expect(seen).toHaveLength(1);
+  await expect(
+    client.launch({ ...input, name: "different", idempotencyKey: "launch-key-1" }),
+  ).rejects.toMatchObject({ code: "idempotency_key_conflict", uncertain: false });
+
+  // Distinct idempotency key launches a distinct cloud agent normally
+  const distinct = await client.launch({ ...input, name: "demo", idempotencyKey: "launch-key-2" });
+  expect(seen).toHaveLength(2);
+  expect(distinct.agent.id).not.toBe(firstResult.agent.id);
+});
+
+test("launch idempotencyKey reconciles uncertain retries and cross-client agent_id_conflict without duplicate sandboxes", async () => {
+  // 1) Uncertain 503 on first POST where upstream actually created the agent -> retry recovers via GET
+  let pinnedId = "";
+  const callsA: { method: string; url: string }[] = [];
+  const clientA = cursorCloudSandbox(connection, env, async (url, init) => {
+    const method = init.method ?? "GET";
+    callsA.push({ method, url });
+    if (callsA.length === 1) {
+      pinnedId = JSON.parse(String(init.body)).agentId;
+      return new Response("upstream timeout", { status: 503 });
+    }
+    if (method === "GET" && url === base + "/" + pinnedId) {
+      return Response.json({ ...agent, id: pinnedId, latestRunId: rid });
+    }
+    if (method === "GET" && url === base + "/" + pinnedId + "/runs/" + rid) {
+      return Response.json({ ...run, id: rid, agentId: pinnedId });
+    }
+    throw new Error(`unexpected ${method} ${url}`);
+  });
+
+  await expect(
+    clientA.launch({ ...input, idempotencyKey: "uncertain-created" }),
+  ).rejects.toMatchObject({ code: "cursor_http_503", uncertain: true });
+  const recovered = await clientA.launch({ ...input, idempotencyKey: "uncertain-created" });
+  expect(recovered.agent.id).toBe(pinnedId);
+  expect(recovered.run.id).toBe(rid);
+  expect(callsA.map(c => c.method)).toEqual(["POST", "GET", "GET"]);
+
+  // 2) Fresh client instance retrying the same idempotencyKey hits 409 agent_id_conflict and recovers existing agent
+  const callsB: { method: string; url: string }[] = [];
+  const clientB = cursorCloudSandbox(connection, env, async (url, init) => {
+    const method = init.method ?? "GET";
+    callsB.push({ method, url });
+    if (method === "POST") {
+      expect(JSON.parse(String(init.body)).agentId).toBe(pinnedId);
+      return Response.json({ error: { code: "agent_id_conflict" } }, { status: 409 });
+    }
+    if (method === "GET" && url === base + "/" + pinnedId) {
+      return Response.json({ ...agent, id: pinnedId });
+    }
+    if (method === "GET" && url === base + "/" + pinnedId + "/runs?limit=1") {
+      return Response.json({ items: [{ ...run, id: rid, agentId: pinnedId }] });
+    }
+    throw new Error(`unexpected ${method} ${url}`);
+  });
+
+  const conflictRecovered = await clientB.launch({ ...input, idempotencyKey: "uncertain-created" });
+  expect(conflictRecovered).toEqual({
+    agent: { ...agent, id: pinnedId },
+    run: { ...run, id: rid, agentId: pinnedId },
+  });
+  expect(callsB.map(c => c.method)).toEqual(["POST", "GET", "GET"]);
+
+  // 3) Uncertain network drop where upstream never received the POST (GET 404) -> retry creates once with same agentId
+  let unreachedId = "";
+  const callsC: { method: string; url: string }[] = [];
+  const clientC = cursorCloudSandbox(connection, env, async (url, init) => {
+    const method = init.method ?? "GET";
+    callsC.push({ method, url });
+    if (callsC.length === 1) {
+      unreachedId = JSON.parse(String(init.body)).agentId;
+      throw new Error("socket reset");
+    }
+    if (callsC.length === 2 && method === "GET") {
+      return new Response("not found", { status: 404 });
+    }
+    if (callsC.length === 3 && method === "POST") {
+      const body = JSON.parse(String(init.body));
+      expect(body.agentId).toBe(unreachedId);
+      return Response.json({ agent: { ...agent, id: unreachedId }, run: { ...run, agentId: unreachedId } }, { status: 201 });
+    }
+    throw new Error(`unexpected ${method} ${url}`);
+  });
+
+  await expect(
+    clientC.launch({ ...input, idempotencyKey: "uncertain-missing" }),
+  ).rejects.toMatchObject({ code: "cursor_transport_unconfirmed", uncertain: true });
+  const createdOnRetry = await clientC.launch({ ...input, idempotencyKey: "uncertain-missing" });
+  expect(createdOnRetry.agent.id).toBe(unreachedId);
+  expect(callsC.map(c => c.method)).toEqual(["POST", "GET", "POST"]);
 });
