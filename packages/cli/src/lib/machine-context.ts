@@ -82,8 +82,8 @@ export function askMachineNote(reading: HostMachineReading | undefined): AskMach
 }
 
 export function formatAskMachineNote(note: AskMachineNote): string {
-  return `${note.host} is busy: ${note.concerns.join(", ")}.${note.running ? ` Running ${note.running}.` : ""}`
-    + ` See \`scout hosts ${note.host}\` before you start more there.`;
+  return `Before you start more on ${note.host}: ${note.concerns.join(", ")}.${note.running ? ` Running ${note.running}.` : ""}`
+    + ` Details: \`scout hosts ${note.host}\`.`;
 }
 
 /** One line per machine a plan uses, whether or not it is busy: this is where placement is decided. */

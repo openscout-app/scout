@@ -20,9 +20,9 @@ function receipt(machine?: HostMachineReading) {
 }
 
 describe("machine context for dispatch", () => {
-  test("an ask that lands on a busy machine says so in the receipt, the CLI and MCP", () => {
+  test("an ask that lands on a strained machine says so in the receipt, the CLI and MCP", () => {
     const busy = receipt({ host: "desk", nodeId: "n", local: true, state: state(20) });
-    const line = "desk is busy: load 20.0 on 8 cores. Running vite 2.0 cores. See `scout hosts desk` before you start more there.";
+    const line = "Before you start more on desk: load 20.0 on 8 cores. Running vite 2.0 cores. Details: `scout hosts desk`.";
     expect(busy.machine).toEqual({ host: "desk", concerns: ["load 20.0 on 8 cores"], running: "vite 2.0 cores" });
     expect(askReceiptSchema.parse(busy).machine).toEqual(busy.machine);
     expect(renderScoutAskReceipt({ receipt: busy, replyMode: "none" })).toContain(line);
