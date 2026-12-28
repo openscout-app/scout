@@ -143,7 +143,7 @@ bun test scripts/linux/notification-policy.test.ts scripts/linux/scout-notificat
 ```
 
 From a clean source checkout, `bun install`, `bun run protocol:build`, then
-`bunx tsc -p scripts/linux/tsconfig.json` checks the observer, installer, tests
+`bun scripts/typecheck.mjs -p scripts/linux/tsconfig.json` checks the observer, installer, tests
 and standalone usage example. QML parsing requires Qt's `qmlformat`; a source
 parse does not establish that every Omarchy version can render the cards.
 

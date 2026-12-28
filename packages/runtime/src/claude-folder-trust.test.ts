@@ -45,6 +45,24 @@ describe("isClaudeFolderTrusted", () => {
     expect(isClaudeFolderTrusted(real, { configPath: trusted })).toBe(true);
   });
 
+  test("asks per repository: trust above a repository does not cover it, and a worktree follows its main checkout", () => {
+    const { root: made } = fixture({});
+    const root = realpathSync(made);
+    const main = join(root, "repo");
+    const tree = join(root, "repo-worktree");
+    mkdirSync(join(main, ".git", "worktrees", "repo-worktree"), { recursive: true });
+    mkdirSync(join(main, "src"));
+    mkdirSync(tree);
+    writeFileSync(join(main, ".git", "worktrees", "repo-worktree", "commondir"), "../..\n");
+    writeFileSync(join(tree, ".git"), `gitdir: ${join(main, ".git", "worktrees", "repo-worktree")}\n`);
+    const above = fixture({ [root]: { hasTrustDialogAccepted: true } }).configPath;
+    expect(isClaudeFolderTrusted(main, { configPath: above })).toBe(false);
+    expect(isClaudeFolderTrusted(tree, { configPath: above })).toBe(false);
+    const repository = fixture({ [main]: { hasTrustDialogAccepted: true } }).configPath;
+    expect(isClaudeFolderTrusted(join(main, "src"), { configPath: repository })).toBe(true);
+    expect(isClaudeFolderTrusted(tree, { configPath: repository })).toBe(true);
+  });
+
   test("honors CLAUDE_CONFIG_DIR", () => {
     expect(claudeConfigFilePath({ CLAUDE_CONFIG_DIR: "/cfg" })).toBe("/cfg/.claude.json");
   });
