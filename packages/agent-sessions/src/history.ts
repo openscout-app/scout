@@ -7,6 +7,7 @@ import {
   readCodexRolloutUsageObservation,
   type CodexQuotaWindowObservation,
 } from "./adapters/codex/usage.js";
+import { CodexRealtime, decodeRealtimeItem } from "./adapters/codex/realtime.js";
 import { codexTaskCompleteError } from "./adapters/codex/turn-error.js";
 import { codexContextWindowTokens } from "./adapters/codex/context-window.js";
 import { projectCodexAssistantText, type CodexHostMetadata } from "./adapters/codex/host-metadata.js";
@@ -1822,6 +1823,9 @@ class PiHistoryParser {
 }
 
 class CodexHistoryParser {
+  private readonly voice = new CodexRealtime();
+  private speechTurn = false;
+  private nativeTurnId?: string;
   private readonly events: HistorySessionEvent[] = [];
   private currentTurn: Turn | null = null;
   private turnCounter = 0;
@@ -1899,6 +1903,7 @@ class CodexHistoryParser {
       }
     }
 
+    if (this.speechTurn) this.endTurn("completed", lastCapturedAt);
     if (this.persistUsageMetadata()) {
       this.emitSessionUpdate(lastCapturedAt);
     }
@@ -1918,6 +1923,32 @@ class CodexHistoryParser {
     }
 
     switch (type) {
+      case "realtime_item": {
+        const item = isRecord(record.payload) && decodeRealtimeItem(record.payload);
+        if (!item) return false;
+        const speech = this.voice.observe(item, this.nativeTurnId);
+        if (item.kind === "close" && this.speechTurn) this.endTurn("completed", capturedAt);
+        if (!speech) return true;
+        if (!this.currentTurn) {
+          this.startTurn(capturedAt, "voice:" + speech.id);
+          this.speechTurn = true;
+        }
+        const turn = this.currentTurn!;
+        if (speech.role === "user") {
+          this.emitEvent(capturedAt, {
+            event: "user:message", sessionId: this.session.id,
+            message: boundUserMessage({
+              id: speech.id, sessionId: this.session.id, turnId: turn.id, text: speech.text,
+              at: capturedAt, index: this.blockIndex,
+              placement: this.turnHasOpener || this.blockIndex ? "mid_turn" : "opens_turn",
+            }),
+          });
+          this.turnHasOpener = true;
+        } else {
+          this.appendCompletedText(capturedAt, speech.text);
+        }
+        return true;
+      }
       case "session_meta":
         this.handleSessionMeta(record, capturedAt);
         return true;
@@ -2017,6 +2048,7 @@ class CodexHistoryParser {
       case "task_started": {
         const startedAt = normalizeTimestamp(payload.started_at) ?? capturedAt;
         this.startTurn(startedAt, maybeString(payload.turn_id));
+        this.nativeTurnId = maybeString(payload.turn_id);
         break;
       }
       case "user_message": {
@@ -2038,7 +2070,16 @@ class CodexHistoryParser {
       case "agent_message": {
         const message = maybeString(payload.message);
         if (message) {
-          this.appendCodexAssistantText(capturedAt, message);
+          this.appendCodexAssistantText(capturedAt, message, maybeString(payload.id), maybeString(payload.turn_id));
+        }
+        break;
+      }
+      case "item_completed": {
+        const item = isRecord(payload.item) ? payload.item : {};
+        if (item.type === "AgentMessage" || item.type === "agent_message" || item.type === "agentMessage") {
+          const text = renderContentPartsText(item.content ?? item.text).trim();
+          const id = maybeString(item.id);
+          this.appendCodexAssistantText(capturedAt, text, id, maybeString(payload.turn_id), true);
         }
         break;
       }
@@ -2061,6 +2102,7 @@ class CodexHistoryParser {
         const error = codexTaskCompleteError(payload);
         if (error) this.reportTurnError(completedAt, error);
         this.endTurn(error ? "failed" : "completed", completedAt);
+        this.voice.boundary();
         break;
       }
       case "context_compacted":
@@ -2147,7 +2189,7 @@ class CodexHistoryParser {
       return;
     }
 
-    this.appendCodexAssistantText(capturedAt, text);
+    this.appendCodexAssistantText(capturedAt, text, maybeString(payload.id), maybeString(payload.turn_id));
   }
 
   private emitCodexUserMessage(
@@ -2159,7 +2201,7 @@ class CodexHistoryParser {
     source: "response_item" | "event_msg",
   ): void {
     const classified = classifyHarnessPrompt("codex", rawText);
-    const text = extractOperatorText(classified, rawText);
+    const text = this.voice.user(rawText.trim(), nativeId ?? undefined, this.nativeTurnId) ?? extractOperatorText(classified, rawText);
     if (!text) {
       return;
     }
@@ -2237,13 +2279,7 @@ class CodexHistoryParser {
       return;
     }
 
-    const turn = this.ensureTurn(capturedAt);
-    const block = this.startBlock<Extract<Block, { type: "reasoning" }>>(turn, capturedAt, {
-      type: "reasoning",
-      text,
-      status: "completed",
-    });
-    this.emitBlockEnd(capturedAt, turn, block, "completed");
+    this.appendCompletedText(capturedAt, text, "reasoning");
   }
 
   private handleToolCall(payload: Record<string, unknown>, capturedAt: number): void {
@@ -2480,7 +2516,7 @@ class CodexHistoryParser {
 
   private startTurn(capturedAt: number, turnId?: string): Turn {
     if (this.currentTurn) {
-      this.endTurn("stopped", capturedAt);
+      this.endTurn(this.speechTurn ? "completed" : "stopped", capturedAt);
     }
 
     this.turnCounter += 1;
@@ -2533,6 +2569,8 @@ class CodexHistoryParser {
     });
 
     this.currentTurn = null;
+    this.speechTurn = false;
+    this.nativeTurnId = undefined;
     this.turnHasOpener = false;
     this.seenCodexNativeUserIds.clear();
     this.pendingCodexUserPairs = [];
@@ -2544,18 +2582,18 @@ class CodexHistoryParser {
     this.emitSessionUpdate(capturedAt);
   }
 
-  private appendCompletedText(capturedAt: number, text: string): void {
+  private appendCompletedText(capturedAt: number, text: string, type: TextualBlock["type"] = "text"): void {
     const turn = this.ensureTurn(capturedAt);
-    const block = this.startBlock<Extract<Block, { type: "text" }>>(turn, capturedAt, {
-      type: "text",
-      text,
-      status: "completed",
-    });
+    const block = this.startBlock<TextualBlock>(turn, capturedAt, { type, text, status: "completed" });
     this.emitBlockEnd(capturedAt, turn, block, "completed");
   }
 
-  private appendCodexAssistantText(capturedAt: number, rawText: string): void {
-    const projected = projectCodexAssistantText(rawText);
+  private appendCodexAssistantText(
+    capturedAt: number, rawText: string, id?: string, turnId?: string, promotedOnly = false,
+  ): void {
+    const voice = this.voice.assistant(rawText, id, turnId ?? this.nativeTurnId);
+    if (promotedOnly && !voice) return;
+    const projected = projectCodexAssistantText(voice?.text ?? rawText);
     const changed = this.recordCodexHostMetadata(projected.hostMetadata);
     const text = projected.text.trim();
     if (!text) {
@@ -2564,7 +2602,8 @@ class CodexHistoryParser {
       }
       return;
     }
-    if (this.assistantMessageTextThisTurn.has(text)) {
+    const key = voice ? voice.kind + "\0" + text : text;
+    if (this.assistantMessageTextThisTurn.has(key)) {
       if (changed) {
         this.emitSessionUpdate(capturedAt);
       }
@@ -2574,8 +2613,8 @@ class CodexHistoryParser {
     if (changed) {
       this.emitSessionUpdate(capturedAt);
     }
-    this.appendCompletedText(capturedAt, text);
-    this.assistantMessageTextThisTurn.add(text);
+    this.appendCompletedText(capturedAt, text, voice?.kind === "activity" ? "reasoning" : "text");
+    this.assistantMessageTextThisTurn.add(key);
   }
 
   private recordCodexHostMetadata(entries: CodexHostMetadata[]): boolean {
