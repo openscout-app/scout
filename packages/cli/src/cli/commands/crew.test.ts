@@ -222,9 +222,13 @@ describe("scout crew CLI", () => {
         roleId: "watcher", watch: { setup: "design-watcher" }, scope: { kind: "project", projectRoot: repo }, source: "crew",
       });
 
-      // A mistake in the list stops the command. It does not stop the watcher.
+      // A mistake in the list or malformed JSON stops the command. It does not stop the watcher.
       declare([{ setup: "design-watcher", evry: "1h" }]);
       await expect(run(["arm"])).rejects.toThrow("evry");
+      expect(requests.some((entry) => entry.path.endsWith("/revoke"))).toBe(false);
+
+      writeFileSync(projectCrew, '{"version":1,"watchers":[');
+      await expect(run(["arm"])).rejects.toThrow("malformed JSON");
       expect(requests.some((entry) => entry.path.endsWith("/revoke"))).toBe(false);
 
       // Only watchers that came from crew.json go away with it.

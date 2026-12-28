@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
-import { appendFileSync, cpSync, mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, cpSync, mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 
@@ -17,6 +17,7 @@ import { assertAction } from "./sql-gate.js";
 import type { ControlPlaneSqliteDatabase } from "./sqlite-adapter.js";
 import { execSystemFile } from "./system-probes/exec.js";
 import type { DiscoveredTranscript } from "./tail/types.js";
+import { WATCH_FACT_LIMITS, observeWatch } from "./watch-facts.js";
 import { emptyWatchState, readWatchState, readWatchStates, writeWatchState } from "./watch-state-store.js";
 
 const HOUR = 3_600_000;
@@ -507,9 +508,120 @@ describe("watcher assignments", () => {
     await expect(h.attach({ seat: "stylist" })).rejects.toThrow("scout crew set stylist");
     await expect(h.attach({ every: "1m" })).rejects.toThrow("every");
     await expect(h.attach({ instructions: { file: "brief.md" } })).rejects.toThrow("brief.md was not found");
+    writeFileSync(join(h.home, "crew.json"), JSON.stringify({
+      version: 1,
+      roles: { watcher: { runtime: "claude/opus" } },
+      setups: { watcher: { path: ["src"], every: "5m" } },
+    }));
+    await expect(h.attach("watcher")).rejects.toThrow('unknown field "path"');
     writeFileSync(join(h.home, "crew.json"), JSON.stringify({ version: 1, roles: { watcher: { runtime: "kimi" } } }));
     await expect(h.attach()).rejects.toThrow("read-only");
     expect(listRoleAssignments(h.db, { roleId: "watcher" })).toEqual([]);
+  });
+
+  test("a mission finishing while the pass brief is prepared launches zero passes", async () => {
+    let releaseSessions!: () => void;
+    let enteredSessions!: () => void;
+    const gate = new Promise<void>((resolve) => { releaseSessions = resolve; });
+    const entered = new Promise<void>((resolve) => { enteredSessions = resolve; });
+    const h = await setup();
+    (h.service.watch as unknown as { deps: { sessions: () => Promise<unknown[]> } }).deps.sessions = async () => {
+      enteredSessions();
+      await gate;
+      return [];
+    };
+    h.world.records.set("mission-race", workItem("mission-race"));
+    const watcher = await h.attach({}, { kind: "mission", missionId: "mission-race" });
+    await h.commit("src/ui/inbox.ts", "export const items = 2;\n");
+
+    const tick = h.tick();
+    await entered;
+    const done = workItem("mission-race", { state: "done" } as never);
+    h.world.records.set("mission-race", done);
+    h.service.noteEvent({ id: "end", kind: "collaboration.upserted", ts: h.world.now, actorId: "operator", payload: { record: done } } as ControlEvent);
+    expect(listRoleAssignments(h.db, { roleId: "watcher", activeOnly: true })).toEqual([]);
+
+    releaseSessions();
+    await tick;
+    expect(h.passes()).toHaveLength(0);
+    expect(readWatchState(h.db, watcher.id).pending).toBeNull();
+  });
+});
+
+describe("watcher bounds and edge cases", () => {
+  test("heartbeats above cardsMax stay quiet, overflow transcripts defer cleanly, bracket routes match literally, and large anchors hash content", async () => {
+    const h = await setup();
+    const totalCards = WATCH_FACT_LIMITS.cardsMax + 5;
+    for (let index = 0; index < totalCards; index += 1) {
+      h.world.records.set(`card-${index}`, workItem(`card-${index}`, {
+        updatedAt: totalCards - index,
+        metadata: { projectRoot: h.root },
+      }));
+    }
+    const sources = {
+      records: () => h.world.records.values(),
+      record: (id: string) => h.world.records.get(id),
+      invocations: () => h.world.invocations.values(),
+      endpoints: () => h.world.endpoints,
+      shows: async () => [],
+      transcripts: async () => h.world.transcripts,
+    };
+    const binding = { projectRoot: h.root, paths: [] as string[], anchors: [] as string[] };
+    const scope = { kind: "project" as const, projectRoot: h.root };
+
+    const baseCards = await observeWatch({ binding, scope, prior: null, priorDigest: "", sources, now: 1_000 });
+    expect(baseCards.changed).toBe(false);
+    const tailId = `card-${totalCards - 1}`;
+    h.world.records.set(tailId, workItem(tailId, { updatedAt: 9_000, progress: { percent: 35 }, metadata: { projectRoot: h.root } } as never));
+    const afterHeartbeat = await observeWatch({ binding, scope, prior: baseCards.stamp, priorDigest: baseCards.digest, sources, now: 2_000 });
+    expect(afterHeartbeat.changed).toBe(false);
+    expect(afterHeartbeat.cards).toEqual([]);
+
+    // 41 new transcripts: 40 read on look 1, the 41st deferred and read on look 2.
+    const t0 = Date.now() - 60_000;
+    const baseTurns = await observeWatch({ binding, scope, prior: null, priorDigest: "", sources, now: t0 });
+    const totalTranscripts = WATCH_FACT_LIMITS.transcriptsMax + 1;
+    for (let index = 0; index < totalTranscripts; index += 1) {
+      const path = join(h.home, `t-${index}.jsonl`);
+      const sessionId = `session-${index}`;
+      writeFileSync(path, `${JSON.stringify({ type: "user", timestamp: new Date(t0 + 1_000 + index).toISOString(), sessionId, message: { role: "user", content: `Direction ${index}` } })}\n`);
+      utimesSync(path, (t0 + 2_000 + index) / 1_000, (t0 + 2_000 + index) / 1_000);
+      const st = statSync(path);
+      h.world.transcripts.push({ source: "claude", transcriptPath: path, sessionId, cwd: h.root, project: "repo", harness: "unattributed", mtimeMs: st.mtimeMs, size: st.size });
+    }
+    const firstTurns = await observeWatch({ binding, scope, prior: baseTurns.stamp, priorDigest: baseTurns.digest, sources, now: t0 + 5_000 });
+    expect(firstTurns.turns).toHaveLength(WATCH_FACT_LIMITS.transcriptsMax);
+    expect(firstTurns.unread).toHaveLength(1);
+    const secondTurns = await observeWatch({ binding, scope, prior: firstTurns.stamp, priorDigest: firstTurns.digest, sources, now: t0 + 6_000 });
+    expect(secondTurns.turns).toHaveLength(1);
+    expect(secondTurns.unread).toEqual([]);
+    const thirdTurns = await observeWatch({ binding, scope, prior: secondTurns.stamp, priorDigest: secondTurns.digest, sources, now: t0 + 7_000 });
+    expect(thirdTurns.changed).toBe(false);
+
+    // Bracket route paths (`app/[id]`) match literally rather than as character class `[id]`.
+    await h.commit("app/[id]/page.tsx", "export const page = 1;\n");
+    await h.commit("app/i/page.tsx", "export const i = 1;\n");
+    const bracketBinding = { projectRoot: h.root, paths: ["app/[id]"], anchors: ["BIG.bin"] };
+    const bigPath = join(h.root, "BIG.bin");
+    writeFileSync(bigPath, Buffer.alloc(WATCH_FACT_LIMITS.anchorBytesMax + 64, 1));
+    const baseBracket = await observeWatch({ binding: bracketBinding, scope, prior: null, priorDigest: "", sources, now: t0 + 8_000 });
+    await h.commit("app/i/page.tsx", "export const i = 2;\n");
+    const bigStat = statSync(bigPath);
+    utimesSync(bigPath, bigStat.atime, new Date(bigStat.mtimeMs + 60_000));
+    const quietBracket = await observeWatch({ binding: bracketBinding, scope, prior: baseBracket.stamp, priorDigest: baseBracket.digest, sources, now: t0 + 9_000 });
+    expect(quietBracket.changed).toBe(false);
+
+    const keepStat = statSync(bigPath);
+    writeFileSync(bigPath, Buffer.alloc(WATCH_FACT_LIMITS.anchorBytesMax + 64, 2));
+    utimesSync(bigPath, keepStat.atime, keepStat.mtime);
+    const changedLargeAnchor = await observeWatch({ binding: bracketBinding, scope, prior: quietBracket.stamp, priorDigest: quietBracket.digest, sources, now: t0 + 10_000 });
+    expect(changedLargeAnchor.changed).toBe(true);
+    expect(changedLargeAnchor.anchors[0]!.changed).toBe(true);
+
+    await h.commit("app/[id]/page.tsx", "export const page = 2;\n");
+    const changedBracket = await observeWatch({ binding: bracketBinding, scope, prior: changedLargeAnchor.stamp, priorDigest: changedLargeAnchor.digest, sources, now: t0 + 11_000 });
+    expect(changedBracket.changed).toBe(true);
+    expect(changedBracket.lanes.flatMap((lane) => lane.files.map((file) => file.path))).toEqual(["app/[id]/page.tsx"]);
   });
 });
 

@@ -272,17 +272,30 @@ export class WatchService {
         sessions: await this.deps.sessions(observation.scope).catch(() => []),
         patches: await this.patches(binding, observation),
       });
+      if (this.stopped || !getRoleAssignment(db, assignment.id)?.active) {
+        return { flightId: null, started: false, behind: false };
+      }
+      if (assignment.scope.kind === "mission" && this.missionEnded(assignment.scope.missionId)) {
+        this.end(db, assignment);
+        return { flightId: null, started: false, behind: false };
+      }
       // Saved before the ask is sent: whatever happens next, the answer can be matched to what it was shown.
       writeWatchState(db, assignment.id, {
         ...prepared,
         pending: { passId, startedAt: now, stamp: observation.stamp, digest: observation.digest, baseline: observation.baseline, facts },
       }, now);
       const flight = await this.send(assignment, binding, state, { passId, brief, reason });
-      const latest = readWatchState(db, assignment.id);
-      if (flight.targetSessionId) writeWatchState(db, assignment.id, { ...latest, sessionId: flight.targetSessionId }, this.deps.now());
+      if (flight.targetSessionId && getRoleAssignment(db, assignment.id)?.active) {
+        const latest = readWatchState(db, assignment.id);
+        if (latest.pending?.passId === passId) {
+          writeWatchState(db, assignment.id, { ...latest, sessionId: flight.targetSessionId }, this.deps.now());
+        }
+      }
       return { flightId: flight.id, started: true, behind: true };
     } catch (error) {
-      writeWatchState(db, assignment.id, failed({ ...readWatchState(db, assignment.id), ...prepared }, observation.digest), this.deps.now());
+      if (getRoleAssignment(db, assignment.id)?.active) {
+        writeWatchState(db, assignment.id, failed({ ...readWatchState(db, assignment.id), ...prepared }, observation.digest), this.deps.now());
+      }
       throw error;
     }
   }

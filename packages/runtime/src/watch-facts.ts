@@ -5,6 +5,7 @@
  */
 
 import { createHash } from "node:crypto";
+import { createReadStream } from "node:fs";
 import { readFile, stat } from "node:fs/promises";
 import { basename, join } from "node:path";
 
@@ -32,9 +33,11 @@ export interface WatchStamp {
   lanes: Record<string, string>;
   /** Card id to a digest of what a reader would notice. A leading `-` marks a closed card. */
   cards: Record<ScoutId, string>;
+  cardsAt?: number;
   showsAt: number;
   anchors: Record<string, string>;
   turns: Record<string, TranscriptPosition>;
+  turnsAt?: number;
 }
 
 export interface WatchLaneChange {
@@ -95,7 +98,7 @@ export interface WatchSources {
 
 /** Bounds on one look. What is over a bound waits for the next look. */
 export const WATCH_FACT_LIMITS = {
-  laneDiffsMax: 40, commitsMax: 20, filesMax: 60, cardsMax: 400, transcriptsMax: 40, positionsMax: 200, textMax: 280, anchorBytesMax: 4 * 1024 * 1024,
+  laneDiffsMax: 40, commitsMax: 20, filesMax: 60, cardsMax: 400, transcriptsMax: 40, positionsMax: 1_000, textMax: 280, anchorBytesMax: 4 * 1024 * 1024,
 } as const;
 
 const SHA = /^[0-9a-f]{40,64}$/;
@@ -145,7 +148,7 @@ export async function readWatchLanes(projectRoot: string): Promise<{ lanes: Watc
 /** Pathspecs for the watched paths, from the top of a checkout. A plain path also covers everything under it. */
 export function watchPathspecs(paths: readonly string[], prefix: string): string[] {
   if (!paths.length || paths.includes(".")) return prefix ? [`:(top,literal)${prefix.replace(/\/$/, "")}`] : [];
-  return paths.flatMap((path) => /[*?[]/.test(path)
+  return paths.flatMap((path) => /[*?]/.test(path)
     ? [`:(top,glob)${prefix}${path}`, `:(top,glob)${prefix}${path}/**`]
     : [`:(top,literal)${prefix}${path}`]);
 }
@@ -231,6 +234,14 @@ function cardView(record: WorkItemRecord): WatchCard {
   };
 }
 
+async function hashFileStream(path: string): Promise<string> {
+  const hash = createHash("sha256");
+  for await (const chunk of createReadStream(path)) {
+    hash.update(chunk as Buffer);
+  }
+  return hash.digest("hex").slice(0, 16);
+}
+
 async function anchorDigest(projectRoot: string, ref: string): Promise<string> {
   // A URL or a Studio ref names its own revision. Nothing is fetched.
   if (isWatchRemoteRef(ref)) return sha(ref).slice(0, 16);
@@ -239,7 +250,7 @@ async function anchorDigest(projectRoot: string, ref: string): Promise<string> {
   try {
     const file = await stat(path);
     if (!file.isFile()) return "not a file";
-    return file.size > WATCH_FACT_LIMITS.anchorBytesMax ? `${file.size}-${file.mtimeMs}` : sha(await readFile(path)).slice(0, 16);
+    return file.size > WATCH_FACT_LIMITS.anchorBytesMax ? await hashFileStream(path) : sha(await readFile(path)).slice(0, 16);
   } catch {
     return "missing";
   }
@@ -343,6 +354,7 @@ export async function observeWatch(input: {
     return Boolean(agent && byAgent.get(agent)?.some((endpoint) => inLanes(endpointPath(endpoint))));
   };
   const seenCards = prior?.cards ?? {};
+  const priorCardsAt = prior ? (prior.cardsAt ?? prior.at) : null;
   const scoped = records.filter(inScope);
   const present = new Set(scoped.map((record) => record.id));
   for (const [id, was] of Object.entries(seenCards)) {
@@ -353,15 +365,40 @@ export async function observeWatch(input: {
   }
   const nextCards: Record<ScoutId, string> = {};
   const cards: WatchObservation["cards"] = [];
+  let closedRemembered = 0;
+  let deferredCardsAt: number | null = null;
+  let cardsOverflowed = false;
   scoped.sort((a, b) => b.updatedAt - a.updatedAt);
-  for (const record of scoped.slice(0, WATCH_FACT_LIMITS.cardsMax)) {
+  for (const record of scoped) {
     const was = seenCards[record.id];
-    const mark = `${isClosed(record) ? "-" : ""}${cardDigest(record)}`;
-    if (!was && isClosed(record) && (!prior || record.updatedAt <= prior.at)) continue;
-    nextCards[record.id] = mark;
-    if (prior && was !== mark) cards.push({ ...cardView(record), was: was ? "changed" : "new" });
+    const closed = isClosed(record);
+    const mark = `${closed ? "-" : ""}${cardDigest(record)}`;
+    if (!was && closed && (!prior || record.updatedAt <= priorCardsAt!)) continue;
+    const cardChanged = Boolean(prior && was !== mark);
+    if (cardChanged) {
+      if (cards.length < WATCH_FACT_LIMITS.cardsMax) {
+        cards.push({ ...cardView(record), was: was ? "changed" : "new" });
+        if (!closed || closedRemembered < WATCH_FACT_LIMITS.cardsMax) {
+          nextCards[record.id] = mark;
+          if (closed) closedRemembered += 1;
+        }
+      } else {
+        cardsOverflowed = true;
+        if (was) nextCards[record.id] = was;
+        else if (closed) deferredCardsAt = Math.min(deferredCardsAt ?? Infinity, Math.floor(record.updatedAt) - 1);
+      }
+      continue;
+    }
+    if (!closed) {
+      nextCards[record.id] = mark;
+    } else if (closedRemembered < WATCH_FACT_LIMITS.cardsMax) {
+      nextCards[record.id] = mark;
+      closedRemembered += 1;
+    }
   }
-  const openCards = scoped.filter((record) => !isClosed(record)).map(cardView);
+  if (cardsOverflowed) unread.push("cards");
+  const cardsAt = deferredCardsAt !== null && priorCardsAt !== null ? Math.max(priorCardsAt, deferredCardsAt) : now;
+  const openCards = scoped.filter((record) => !isClosed(record)).slice(0, WATCH_FACT_LIMITS.cardsMax).map(cardView);
 
   // Shows.
   let showsAt = prior?.showsAt ?? now;
@@ -385,6 +422,8 @@ export async function observeWatch(input: {
   }));
 
   // What people typed.
+  const priorTurnsAt = prior ? (prior.turnsAt ?? prior.at) : null;
+  let turnsAt = now;
   const readTurns: Record<string, TranscriptPosition> = {};
   const turns: WatchTurn[] = [];
   const nativeIds = new Set(missionEndpoints.flatMap((endpoint) => [
@@ -392,26 +431,39 @@ export async function observeWatch(input: {
   ].filter((id): id is string => Boolean(id))));
   const sessionIds = new Set<string>(mission ? nativeIds : []);
   try {
-    const transcripts = (await sources.transcripts()).filter((transcript) => transcript.sessionId
+    const scopedTranscripts = (await sources.transcripts()).filter((transcript) => transcript.sessionId
       && !transcript.subagentId && !transcript.parentSessionId
-      && (mission ? nativeIds.has(transcript.sessionId) : inLanes(transcript.cwd)))
-      .sort((a, b) => b.mtimeMs - a.mtimeMs);
+      && (mission ? nativeIds.has(transcript.sessionId) : inLanes(transcript.cwd)));
     const delivered = deliveredTasks(invocations);
-    let reads = 0;
-    for (const transcript of transcripts) {
+    const candidates: DiscoveredTranscript[] = [];
+    for (const transcript of scopedTranscripts) {
       if (!isPersonTurnHarness(transcript.source)) continue;
       const sessionId = transcript.sessionId!;
       sessionIds.add(sessionId);
       const from = prior?.turns[sessionId];
       if (from && from.offset === transcript.size) continue;
-      if (prior && !from && transcript.mtimeMs <= prior.at) continue;
+      if (prior && !from && transcript.mtimeMs <= priorTurnsAt!) continue;
+      candidates.push(transcript);
+    }
+    candidates.sort((a, b) => prior ? a.mtimeMs - b.mtimeMs : b.mtimeMs - a.mtimeMs);
+    let reads = 0;
+    let deferredUnpositioned = false;
+    let deferredTurnsAt: number | null = null;
+    for (const transcript of candidates) {
+      if (!isPersonTurnHarness(transcript.source)) continue;
+      const sessionId = transcript.sessionId!;
+      const from = prior?.turns[sessionId];
       if (prior && reads++ >= WATCH_FACT_LIMITS.transcriptsMax) {
         unread.push(`session ${sessionId.slice(0, 8)}`);
+        if (!from) {
+          deferredUnpositioned = true;
+          deferredTurnsAt = Math.min(deferredTurnsAt ?? Infinity, Math.floor(transcript.mtimeMs) - 1);
+        }
         continue;
       }
       try {
         const read = await readHumanTurns({
-          path: transcript.transcriptPath, sessionId, harness: transcript.source, from, since: prior?.at ?? null, delivered,
+          path: transcript.transcriptPath, sessionId, harness: transcript.source, from, since: priorTurnsAt, delivered,
         });
         readTurns[sessionId] = read.position;
         turns.push(...read.turns.map((turn) => ({
@@ -421,19 +473,32 @@ export async function observeWatch(input: {
         unread.push(`session ${sessionId.slice(0, 8)}`);
       }
     }
+    if (deferredUnpositioned && priorTurnsAt !== null) {
+      const trackedCount = new Set([...Object.keys(prior?.turns ?? {}), ...Object.keys(readTurns)]).size;
+      turnsAt = trackedCount < WATCH_FACT_LIMITS.positionsMax || deferredTurnsAt === null
+        ? priorTurnsAt
+        : Math.max(priorTurnsAt, deferredTurnsAt);
+    }
   } catch {
     unread.push("sessions");
+    if (priorTurnsAt !== null) turnsAt = priorTurnsAt;
   }
   turns.sort((a, b) => a.at - b.at);
 
+  const mergedTurnEntries = [
+    ...Object.entries(readTurns),
+    ...Object.entries(prior?.turns ?? {}).filter(([id]) => !(id in readTurns)),
+  ].slice(0, WATCH_FACT_LIMITS.positionsMax);
   const stamp: WatchStamp = {
     at: now,
     lanes: nextLanes,
     cards: nextCards,
+    cardsAt,
     showsAt,
     anchors: Object.fromEntries(anchors.map((anchor) => [anchor.ref, anchor.sha])),
-    // Newest first, so the sessions over the bound are the ones longest at rest.
-    turns: Object.fromEntries(Object.entries({ ...readTurns, ...prior?.turns, ...readTurns }).slice(0, WATCH_FACT_LIMITS.positionsMax)),
+    // Newly read sessions stay first, so the sessions over the bound are the ones longest at rest.
+    turns: Object.fromEntries(mergedTurnEntries),
+    turnsAt,
   };
   const facts = [
     ...lanes.map((lane) => ["lane", lane.path, lane.to]),

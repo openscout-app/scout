@@ -1,13 +1,21 @@
 /** Comparing the checkouts, cards and sessions a watcher covers by their real paths. */
 
 import { realpathSync } from "node:fs";
-import { isAbsolute, relative, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
-export function canonicalPath(path: string): string {
-  try {
-    return realpathSync(path);
-  } catch {
-    return resolve(path);
+export function canonicalPath(inputPath: string): string {
+  let current = resolve(inputPath);
+  const tail: string[] = [];
+  while (true) {
+    try {
+      const real = realpathSync(current);
+      return tail.length ? join(real, ...tail.reverse()) : real;
+    } catch {
+      const parent = dirname(current);
+      if (parent === current) return resolve(inputPath);
+      tail.push(basename(current));
+      current = parent;
+    }
   }
 }
 

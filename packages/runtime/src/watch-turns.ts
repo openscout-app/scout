@@ -7,18 +7,22 @@ import type { InvocationRequest } from "@openscout/protocol";
 import { createHash } from "node:crypto";
 import { stat } from "node:fs/promises";
 
-import type { PersonTurnHarness } from "./harness-adapter/transcript-descriptors.js";
+import {
+  usesCodexTranscriptFormat,
+  type PersonTurnHarness,
+} from "./harness-adapter/transcript-descriptors.js";
 import { isPlainOperatorTurn } from "./local-agents/prompts.js";
 import { redactHookText } from "./session-hub/hook-normalizer.js";
 import { TranscriptTailer } from "./session-hub/transcript-tailer.js";
 
 const READ_BYTES_MAX = 4 * 1024 * 1024;
+const CODEX_SPLIT_PAIR_WINDOW_MS = 2_000;
 const TASK_MARKER = /\n\s*Scout task (\S+)\s*$/;
 /** The lines Scout puts around a delivered ask. See local-agents/prompts.ts. */
 const DELIVERED_MARKERS = [
   /^⌖ .+ → .+ · /,
   /^Scout from (?:unverified sender )?\S+ \([^)\n]+\)\. /,
-  /\((?:From|For your information, from) \S+ through Scout[.,]/,
+  /\((?:From \S+ through Scout\.|For your information, from \S+ through Scout\. No reply needed\.)\)\s*$/,
   /^delivery: \S.* · session: \S/m,
 ];
 const MATCH_CHARS = 1_000;
@@ -59,8 +63,9 @@ export interface TranscriptPosition {
   dev: number;
   ino: number;
   offset: number;
-  /** The last turn read, so a harness that writes a turn twice is not quoted twice. */
+  /** Pending Codex split-write user turn (`event_msg` vs `response_item`) when EOF fell between the two lines. */
   last?: string;
+  lastAt?: number;
 }
 
 export interface HumanTurn {
@@ -87,7 +92,13 @@ export async function readHumanTurns(input: {
   const file = await stat(input.path);
   const known = input.from && input.from.dev === file.dev && input.from.ino === file.ino && input.from.offset <= file.size
     ? input.from : undefined;
-  const end = { dev: file.dev, ino: file.ino, offset: file.size, ...(known?.last ? { last: known.last } : {}) };
+  const end: TranscriptPosition = {
+    dev: file.dev,
+    ino: file.ino,
+    offset: file.size,
+    ...(known?.last ? { last: known.last } : {}),
+    ...(known?.lastAt !== undefined ? { lastAt: known.lastAt } : {}),
+  };
   if (known ? known.offset === file.size : input.since === null || file.mtimeMs <= input.since) return { position: end, turns: [] };
 
   const start = known ? known.offset : Math.max(0, file.size - READ_BYTES_MAX);
@@ -103,18 +114,41 @@ export async function readHumanTurns(input: {
     ...end,
     offset: complete > start || read.bytesRead < READ_BYTES_MAX ? Math.max(complete, start) : read.nextOffset,
   };
+  const codexPair = usesCodexTranscriptFormat(input.harness);
+  if (!codexPair) {
+    delete position.last;
+    delete position.lastAt;
+  }
   const turns: HumanTurn[] = [];
   for (const event of read.events) {
-    if (event.kind !== "turn.user") continue;
+    if (event.kind !== "turn.user") {
+      delete position.last;
+      delete position.lastAt;
+      continue;
+    }
     const at = event.at ?? 0;
     if (!known && input.since !== null && at <= input.since) continue;
     const text = typeof event.payload?.text === "string" ? event.payload.text : "";
     const words = humanTypedWords(text, input.delivered);
     if (!words) continue;
     const mark = digest(words);
-    if (turns.length === 0 && position.last === mark && known) continue;
+    if (
+      codexPair
+      && turns.length === 0
+      && known
+      && position.last === mark
+      && position.lastAt !== undefined
+      && Math.abs(at - position.lastAt) <= CODEX_SPLIT_PAIR_WINDOW_MS
+    ) {
+      delete position.last;
+      delete position.lastAt;
+      continue;
+    }
     turns.push({ id: `turn:${input.sessionId.slice(0, 8)}-${digest(`${at}\n${words}`).slice(0, 8)}`, at, text: words });
-    position.last = mark;
+    if (codexPair) {
+      position.last = mark;
+      position.lastAt = at;
+    }
   }
   return { position, turns };
 }

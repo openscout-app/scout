@@ -661,9 +661,30 @@ export async function runCrewCommand(
   if (options.command === "arm") {
     const state = loadCrewState({ currentDirectory: options.currentDirectory, env: context.env });
     if (!state.projectRoot) throw new ScoutCliError("scout crew arm needs a project. Run it inside a repository.");
-    const invalid = state.issues.filter((issue) => issue.source === "project" && (issue.code === "invalid_watcher" || issue.code === "invalid_setup"));
-    // A watcher that no longer parses is a mistake to fix, not a request to stop it.
-    if (invalid.length) throw new ScoutCliError(`Fix ${state.projectPath} first:\n${invalid.map((issue) => `  - ${issue.message}`).join("\n")}`);
+    const armBlockingCodes = new Set<CrewConfigIssue["code"]>([
+      "symlink_rejected",
+      "invalid_json",
+      "invalid_schema",
+      "read_error",
+      "invalid_setup",
+      "invalid_watcher",
+    ]);
+    const fileBlockingCodes = new Set<CrewConfigIssue["code"]>([
+      "symlink_rejected",
+      "invalid_json",
+      "invalid_schema",
+      "read_error",
+    ]);
+    const wantedSetups = new Set(state.watchers.map((watcher) => watcher.setup));
+    const invalid = state.issues.filter((issue) =>
+      (issue.source === "project" && armBlockingCodes.has(issue.code))
+      || (issue.source === "global" && (fileBlockingCodes.has(issue.code) || (issue.code === "invalid_setup" && Boolean(issue.setup && wantedSetups.has(issue.setup))))),
+    );
+    // A watcher config that no longer parses is a mistake to fix, not a request to stop running watchers.
+    if (invalid.length) {
+      const paths = [...new Set(invalid.map((issue) => issue.path || state.projectPath).filter(Boolean))].join(" and ");
+      throw new ScoutCliError(`Fix ${paths} first:\n${invalid.map((issue) => `  - ${issue.message}`).join("\n")}`);
+    }
     const armed: WatcherAssignment[] = [];
     for (const watch of state.watchers) {
       armed.push(await assignWatcher(context, {

@@ -29,6 +29,40 @@ test("an unmarked ask is matched by its text; the same words typed elsewhere in 
   const delivered = deliveredTasks([ask()]);
   expect(humanTypedWords("Tighten  the row\nspacing", delivered)).toBeNull();
   expect(humanTypedWords("Tighten the row spacing on phones too", delivered)).toBe("Tighten the row spacing on phones too");
+  expect(humanTypedWords("Tighten the row spacing. (From lead through Scout.)", deliveredTasks([]))).toBeNull();
+  expect(humanTypedWords("FYI build passed. (For your information, from lead through Scout. No reply needed.)", deliveredTasks([]))).toBeNull();
+  expect(humanTypedWords("The spec changed. See the note (From design through Scout.) and show every row.", deliveredTasks([])))
+    .toBe("The spec changed. See the note (From design through Scout.) and show every row.");
+});
+
+test("distinct repeated human instructions are kept while split Codex user pairs are deduplicated", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "scout-watch-repeat-"));
+  dirs.push(dir);
+  const claudePath = join(dir, "claude.jsonl");
+  writeFileSync(claudePath, "");
+  const claudeLine = (role: "user" | "assistant", atMs: number, content: string) =>
+    `${JSON.stringify({ uuid: `msg-${atMs}`, type: role, timestamp: new Date(atMs).toISOString(), sessionId: "session-repeat", message: { role, content } })}\n`;
+  const baseClaude = await readHumanTurns({ path: claudePath, sessionId: "session-repeat", harness: "claude", from: undefined, since: null, delivered: deliveredTasks([]) });
+  appendFileSync(claudePath, claudeLine("user", 10_000, "Continue"));
+  const firstClaude = await readHumanTurns({ path: claudePath, sessionId: "session-repeat", harness: "claude", from: baseClaude.position, since: 0, delivered: deliveredTasks([]) });
+  expect(firstClaude.turns.map((turn) => turn.text)).toEqual(["Continue"]);
+  appendFileSync(claudePath, claudeLine("assistant", 11_000, "Finished step one.") + claudeLine("user", 20_000, "Continue"));
+  const secondClaude = await readHumanTurns({ path: claudePath, sessionId: "session-repeat", harness: "claude", from: firstClaude.position, since: 10_000, delivered: deliveredTasks([]) });
+  expect(secondClaude.turns.map((turn) => turn.text)).toEqual(["Continue"]);
+
+  const codexPath = join(dir, "codex.jsonl");
+  writeFileSync(codexPath, "");
+  const baseCodex = await readHumanTurns({ path: codexPath, sessionId: "session-codex", harness: "codex", from: undefined, since: null, delivered: deliveredTasks([]) });
+  appendFileSync(codexPath, `${JSON.stringify({ timestamp: new Date(10_000).toISOString(), type: "event_msg", payload: { type: "user_message", message: "Continue" } })}\n`);
+  const splitFirst = await readHumanTurns({ path: codexPath, sessionId: "session-codex", harness: "codex", from: baseCodex.position, since: 0, delivered: deliveredTasks([]) });
+  expect(splitFirst.turns.map((turn) => turn.text)).toEqual(["Continue"]);
+  appendFileSync(codexPath, `${JSON.stringify({ timestamp: new Date(10_005).toISOString(), type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: "Continue" }] } })}\n`);
+  const splitSecond = await readHumanTurns({ path: codexPath, sessionId: "session-codex", harness: "codex", from: splitFirst.position, since: 10_000, delivered: deliveredTasks([]) });
+  expect(splitSecond.turns).toEqual([]);
+  appendFileSync(codexPath, `${JSON.stringify({ timestamp: new Date(11_000).toISOString(), type: "response_item", payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: "Done." }] } })}\n`);
+  appendFileSync(codexPath, `${JSON.stringify({ timestamp: new Date(20_000).toISOString(), type: "event_msg", payload: { type: "user_message", message: "Continue" } })}\n`);
+  const repeatedCodex = await readHumanTurns({ path: codexPath, sessionId: "session-codex", harness: "codex", from: splitSecond.position, since: 10_005, delivered: deliveredTasks([]) });
+  expect(repeatedCodex.turns.map((turn) => turn.text)).toEqual(["Continue"]);
 });
 
 test("reads only what was appended, once, from Claude and Codex transcripts", async () => {
