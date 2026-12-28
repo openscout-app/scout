@@ -19,6 +19,7 @@ import type { Bridge } from "./bridge.ts";
 import { noteBridgeActivity, trackRelayRoom } from "./diagnostics.ts";
 import { handleRPC } from "./server.ts";
 import { bridgeRouter } from "./router.ts";
+import { markRpcIngress, startReadTrace, type RpcIngress } from "./rpc-trace.ts";
 import { callTRPCProcedure, getErrorShape, getTRPCErrorFromUnknown, isTrackedEnvelope, TRPCError, type TrackedEnvelope } from "@trpc/server";
 import { isObservable, observableToAsyncIterable } from "@trpc/server/observable";
 import { log } from "./log.ts";
@@ -105,6 +106,8 @@ interface RelayPeerState {
   publicKey?: string;
   admitted?: boolean;
   awaitingAdmission?: AbortController;
+  /** Set only during the synchronous receive callback, never across frames. */
+  ingress?: RpcIngress;
 }
 
 // ---------------------------------------------------------------------------
@@ -387,7 +390,17 @@ export function connectToRelay(
       sendRelayClose(clientId, 4002, "Transport reset");
       return;
     }
-    peer?.transport.receive(payload);
+    if (!peer) return;
+    const stamp = markRpcIngress(payload);
+    if (!stamp) return peer.transport.receive(payload);
+    // A handshake, ignored frame or admission message may produce no RPC.
+    // The async dispatch receives the stamp by value before receive returns.
+    peer.ingress = stamp;
+    try {
+      peer.transport.receive(payload);
+    } finally {
+      peer.ingress = undefined;
+    }
   }
 
   function createSecurePeer(clientId: string, pattern?: HandshakePattern): RelayPeerState | undefined {
@@ -448,7 +461,7 @@ export function connectToRelay(
 
         onMessage: (message) => {
           if (kind === "account" && securePeers.get(clientId) === peer && handleAccountAdmissionMessage(peer, message)) return;
-          if (peer.admitted && securePeers.get(clientId) === peer) handleIncomingRPC(peer, message);
+          if (peer.admitted && securePeers.get(clientId) === peer) handleIncomingRPC(peer, message, peer.ingress);
         },
 
         onError: (err) => {
@@ -676,6 +689,7 @@ export function connectToRelay(
     send: (json: string) => void,
     context: { credentialBinding?: object; deviceId?: string; secureTransport?: boolean; trustedPeer?: boolean; peerScope?: TrustedPeerScope; reconnectRoom?: string; relayUrls?: string[] } = {},
     subscriptions?: Map<string | number, AbortController>,
+    ingress?: RpcIngress,
   ): Promise<void> {
     const { id, method, params } = req;
 
@@ -726,6 +740,7 @@ export function connectToRelay(
       return;
     }
 
+    const traced = ingress && startReadTrace(ingress, id, type, path);
     try {
       const ctx = { bridge, cwd: process.cwd(), ...context };
       const result = await callTRPCProcedure({
@@ -737,11 +752,17 @@ export function connectToRelay(
         signal: AbortSignal.timeout(30_000),
         batchIndex: 0,
       });
-      send(JSON.stringify({ id, jsonrpc: "2.0", result: { type: "data", data: result } }));
+      traced?.handlerDone();
+      const json = JSON.stringify({ id, jsonrpc: "2.0", result: { type: "data", data: result } });
+      traced?.encoded();
+      send(json);
+      traced?.sent(true, json);
     } catch (cause) {
+      traced?.handlerDone();
       const errMsg = cause instanceof Error ? cause.message : String(cause);
       log.error("rpc:err", `✗ ${path} — ${errMsg}`);
       sendError(cause instanceof TRPCError ? cause : new TRPCError({ code: "INTERNAL_SERVER_ERROR", cause }));
+      traced?.sent(false);
     }
   }
 
@@ -829,7 +850,7 @@ export function connectToRelay(
     }
   }
 
-  function handleIncomingRPC(peer: RelayPeerState, message: string): void {
+  function handleIncomingRPC(peer: RelayPeerState, message: string, ingress?: RpcIngress): void {
     let req;
     try {
       req = JSON.parse(message);
@@ -857,7 +878,7 @@ export function connectToRelay(
         peerScope: peer.peerScope,
         reconnectRoom: options.reconnectRoom,
         relayUrls: [qrPayload.relay, ...(qrPayload.fallbackRelays ?? [])],
-      }, peer.subscriptions));
+      }, peer.subscriptions, ingress));
     } else {
       trackRequest(handleRPC(bridge, req, {
         deviceId: peer.deviceId,

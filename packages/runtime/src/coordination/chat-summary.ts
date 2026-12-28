@@ -19,7 +19,8 @@ const MAX_ENDPOINTS = 4_000;
 const TOP = 2 ** 53;
 /** `epochMs()` reads a smaller value as seconds. */
 const SECONDS_BELOW = 1_000_000_000_000;
-const ENDPOINT_FACTS = ["retiredFromFleet", "staleLocalRegistration", "lastSeenAt", "lastEnsuredAt", "lastStartedAt",
+/** Endpoint metadata that says whether a registration counts and how fresh it is. */
+export const ENDPOINT_FACTS = ["retiredFromFleet", "staleLocalRegistration", "lastSeenAt", "lastEnsuredAt", "lastStartedAt",
   "lastCompletedAt", "lastFailedAt", "startedAt"];
 
 const MESSAGE_COLUMNS = "id, conversation_id, seq, actor_id, created_at, json_extract(data_json,'$.metadata') AS metadata";
