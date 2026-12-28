@@ -22,7 +22,7 @@ afterEach(async () => {
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 /**
- * A stdio Codex that logs each app-server launch and resume, and holds "slow"
+ * A stdio Codex that logs each app-server launch, resume and rename, and holds "slow"
  * turns open. Like Codex, it writes the thread's rollout on the first turn;
  * `writesRollout: false` models a thread Codex never wrote.
  */
@@ -48,6 +48,7 @@ for await (const line of rl) {
     say({ id, result: { thread } });
     continue;
   }
+  if (method === "thread/name/set") appendFileSync(log, "name " + params.threadId + " " + params.name + "\\n");
   if (method === "turn/start") {
     const threadId = params.threadId;
     const text = params.input?.[0]?.text ?? "";
@@ -138,6 +139,25 @@ test("broker parking keeps the session routable and the next send resumes the sa
   expect(launches(log)).toHaveLength(2);
   expect(resumes(log)).toEqual([`resume ${threadId}`]);
 });
+
+test("a named thread frees its writer after one idle second and keeps later renames", async () => {
+  const { options, log } = session(1_000);
+  options.threadName = "Style the session viewer";
+  const client = getOrCreateCodexAppServerClient(options);
+  await client.send("hello");
+  const threadId = client.threadId;
+  const pid = client.identity?.pid ?? 0;
+  expect(pid).toBeGreaterThan(0);
+  expect(processExists(pid)).toBe(true);
+  // The process holds the writer lock, so its exit is what lets a phone open the thread.
+  await eventually(() => settledParked(client) && !processExists(pid), 5_000);
+
+  // Resuming must not name the thread again: the operator may have renamed it meanwhile.
+  expect((await client.send("again")).threadId).toBe(threadId!);
+  expect(resumes(log)).toEqual([`resume ${threadId}`]);
+  const names = readFileSync(log, "utf8").split("\n").filter((line) => line.startsWith("name "));
+  expect(names).toEqual([`name ${threadId} Style the session viewer`]);
+}, 15_000);
 
 test("each interaction restarts the window", async () => {
   const { options } = session(400);

@@ -2663,7 +2663,11 @@ export function buildCodexEndpointSessionOptions(endpoint: AgentEndpoint): Codex
       } : {}),
     },
     launchArgs: attachedCodexEndpointLaunchArgs(endpoint),
-    idleParkMs: 0,
+    // Release the operator's writer lock between turns. The adapter parks
+    // only durable, idle, Scout-owned threads and resumes the same id.
+    idleParkMs: endpoint.metadata?.placement === "foreground" ? 1_000 : 0,
+    threadName: endpoint.metadata?.placement === "foreground"
+      ? endpointMetadataString(endpoint, "initialTaskTitle") : undefined,
     minimalBackgroundMcp: endpoint.metadata?.placement === "background",
     ...(endpoint.metadata?.noMcp === true ? { noMcp: true } : {}),
     ...(crewRole ? { crewRole } : {}),
