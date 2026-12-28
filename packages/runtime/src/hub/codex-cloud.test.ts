@@ -12,6 +12,7 @@ import {
   parseCodexCloudListOutput,
   readCodexCloudDiff,
   readCodexCloudSessionMeta,
+  resetCodexCloudStartIdempotencyCache,
   saveCodexCloudConfig,
   startCodexCloudTask,
   steerCodexCloudSession,
@@ -28,6 +29,7 @@ function makeTempDir(prefix: string): string {
 
 afterEach(() => {
   delete process.env.OPENSCOUT_HUB_CODEX_CLOUD_MIRROR_ROOT;
+  resetCodexCloudStartIdempotencyCache();
   while (tempDirs.length > 0) {
     rmSync(tempDirs.pop()!, { recursive: true, force: true });
   }
@@ -249,5 +251,127 @@ describe("Codex Cloud connector", () => {
     expect(steered.ok).toBe(true);
     if (steered.ok) expect(steered.reply).toBe("CODEX-CLOUD-FOLLOWUP-OK");
     expect(seenArgs[1]).toEqual(["exec", "resume", "--cloud", "6b3083a6-5bc8-83e9-89ab-c57191a880e3", "--skip-git-repo-check", "--json", "Follow up now"]);
+  });
+
+  test("deduplicates slow in-flight and post-completion cloud start retries by idempotencyKey without duplicate launches", async () => {
+    const home = makeTempDir("scout-codex-cloud-idem-");
+    const mirrorRoot = join(home, "codex-cloud");
+    let launchInvocations = 0;
+    let releaseFirstStart!: () => void;
+    const slowStartGate = new Promise<void>((resolve) => {
+      releaseFirstStart = resolve;
+    });
+    let failLaunch = false;
+
+    const execCommand: CodexCloudExecFn = async (_bin, args) => {
+      if (args[0] === "--version") return { stdout: "codex-cli 0.180.0\n", stderr: "", exitCode: 0 };
+      if (args[0] === "exec" && args[1] === "--cloud") {
+        launchInvocations += 1;
+        const callNumber = launchInvocations;
+        if (callNumber === 1) {
+          await slowStartGate;
+        }
+        if (failLaunch) {
+          return { stdout: "", stderr: "temporary network failure", exitCode: 1 };
+        }
+        return {
+          stdout: [
+            JSON.stringify({ type: "thread.started", thread_id: `thread_cloud_${callNumber}` }),
+            JSON.stringify({ type: "item.completed", item: { id: "item_0", type: "agent_message", text: `STARTED-${callNumber}` } }),
+            JSON.stringify({ type: "turn.completed" }),
+          ].join("\n") + "\n",
+          stderr: "",
+          exitCode: 0,
+        };
+      }
+      return { stdout: "", stderr: "unexpected", exitCode: 1 };
+    };
+
+    // 1) Slow in-flight retry with matching idempotencyKey / requestId shares the single cloud start
+    const first = startCodexCloudTask({
+      prompt: "Investigate flaky stream test",
+      idempotencyKey: "cloud_start_1",
+      home,
+      mirrorRoot,
+      execCommand,
+    });
+    await Bun.sleep(5);
+    const inFlightRetry = startCodexCloudTask({
+      prompt: "Investigate flaky stream test",
+      requestId: "cloud_start_1",
+      home,
+      mirrorRoot,
+      execCommand,
+    });
+    const inFlightConflict = await startCodexCloudTask({
+      prompt: "Different prompt reusing key",
+      idempotencyKey: "cloud_start_1",
+      home,
+      mirrorRoot,
+      execCommand,
+    });
+    expect(inFlightConflict).toMatchObject({ ok: false, code: "idempotency_key_conflict", httpStatus: 409 });
+
+    releaseFirstStart();
+    const [firstRes, retryRes] = await Promise.all([first, inFlightRetry]);
+    expect(firstRes).toMatchObject({ ok: true, taskId: "thread_cloud_1", reply: "STARTED-1" });
+    expect(retryRes).toEqual(firstRes);
+    expect(launchInvocations).toBe(1);
+
+    // 2) Post-completion retry returns existing cloud session without spawning a second CLI run
+    const postRetry = await startCodexCloudTask({
+      prompt: "Investigate flaky stream test",
+      idempotencyKey: "cloud_start_1",
+      home,
+      mirrorRoot,
+      execCommand,
+    });
+    expect(postRetry).toEqual(firstRes);
+    expect(launchInvocations).toBe(1);
+
+    // 3) Invalid idempotency key fails closed without spawning
+    const badKey = await startCodexCloudTask({
+      prompt: "Investigate flaky stream test",
+      idempotencyKey: "invalid key\nnewline",
+      home,
+      mirrorRoot,
+      execCommand,
+    });
+    expect(badKey).toMatchObject({ ok: false, code: "invalid_idempotency_key", httpStatus: 400 });
+    expect(launchInvocations).toBe(1);
+
+    // 4) Distinct idempotencyKey launches a new cloud session normally
+    const distinct = await startCodexCloudTask({
+      prompt: "Run second independent cloud task",
+      idempotencyKey: "cloud_start_2",
+      home,
+      mirrorRoot,
+      execCommand,
+    });
+    expect(distinct).toMatchObject({ ok: true, taskId: "thread_cloud_2", reply: "STARTED-2" });
+    expect(launchInvocations).toBe(2);
+
+    // 5) Failed start is not cached permanently, allowing retry with the same key to recover
+    failLaunch = true;
+    const failed = await startCodexCloudTask({
+      prompt: "Recoverable cloud task",
+      idempotencyKey: "cloud_start_3",
+      home,
+      mirrorRoot,
+      execCommand,
+    });
+    expect(failed).toMatchObject({ ok: false, code: "exec_failed", httpStatus: 502 });
+    expect(launchInvocations).toBe(3);
+
+    failLaunch = false;
+    const recovered = await startCodexCloudTask({
+      prompt: "Recoverable cloud task",
+      idempotencyKey: "cloud_start_3",
+      home,
+      mirrorRoot,
+      execCommand,
+    });
+    expect(recovered).toMatchObject({ ok: true, taskId: "thread_cloud_4", reply: "STARTED-4" });
+    expect(launchInvocations).toBe(4);
   });
 });

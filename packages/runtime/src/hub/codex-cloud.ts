@@ -36,6 +36,11 @@ import {
   resolveHubHome,
   type CodexCloudSessionMeta,
 } from "./state.js";
+import {
+  canonicalCloudStartFingerprint,
+  createCloudStartIdempotencyGuard,
+  parseCloudStartIdempotencyKey,
+} from "./cloud-start-idempotency.js";
 import { CODEX_CLI_BINARY_NAME } from "../harness-adapter/runtime-descriptors.js";
 
 const CONFIG_FILE = "codex-cloud.json";
@@ -679,6 +684,14 @@ export async function listCodexCloudTasks(options: {
   }
 }
 
+const codexCloudStartGuard = createCloudStartIdempotencyGuard<StartCodexCloudTaskResult>({
+  shouldCache: (result) => result.ok,
+});
+
+export function resetCodexCloudStartIdempotencyCache(): void {
+  codexCloudStartGuard.clear();
+}
+
 export async function startCodexCloudTask(input: {
   prompt: string;
   envId?: string | null;
@@ -686,6 +699,8 @@ export async function startCodexCloudTask(input: {
   effort?: string | null;
   branch?: string | null;
   attempts?: number;
+  idempotencyKey?: string | null;
+  requestId?: string | null;
   label?: string;
   home?: string;
   mirrorRoot?: string;
@@ -696,128 +711,174 @@ export async function startCodexCloudTask(input: {
   if (!prompt) {
     return { ok: false, code: "empty_prompt", error: "A prompt is required to start a Codex Cloud session.", httpStatus: 400 };
   }
+  const parsedKey = parseCloudStartIdempotencyKey({
+    idempotencyKey: input.idempotencyKey,
+    requestId: input.requestId,
+  });
+  if (!parsedKey.valid) {
+    return {
+      ok: false,
+      code: "invalid_idempotency_key",
+      error: "Invalid cloud start idempotency key.",
+      httpStatus: 400,
+    };
+  }
   const env = input.env ?? process.env;
   const home = input.home ?? resolveHubHome(env);
   const config = loadCodexCloudConfig(home);
   const envId = input.envId?.trim() || config?.defaultEnvId?.trim() || env.OPENSCOUT_CODEX_CLOUD_ENV_ID?.trim() || null;
   const label = input.label?.trim() || config?.label || "openai";
-  const execFn = input.execCommand ?? defaultExecCommand;
-  const resolved = await resolveCodexCloudBin({ config, env, execCommand: execFn });
   const mirrorRoot = input.mirrorRoot?.trim() || resolveCodexCloudMirrorRoot(env);
-
-  // Preferred path: Codex CLI 0.180+ `codex exec --cloud --skip-git-repo-check --json`
-  if (resolved.supportsExecCloud) {
-    const args = ["exec", "--cloud", "--skip-git-repo-check", "--json"];
-    if (envId) args.push("--env", envId);
-    if (input.model?.trim()) args.push("-m", input.model.trim());
-    if (input.effort?.trim()) args.push("--effort", input.effort.trim());
-    args.push(prompt);
-
-    const res = await execFn(resolved.bin, args, { env, timeoutMs: CLI_TIMEOUT_MS });
-    if (res.exitCode !== 0) {
-      const detail = res.stderr.trim() || res.stdout.trim() || `codex exec --cloud exited with ${res.exitCode}`;
-      const authFail = /not logged in|unauthorized|authentication|login/iu.test(detail);
-      return { ok: false, code: authFail ? "auth_failed" : "exec_failed", error: detail, httpStatus: authFail ? 401 : 502 };
-    }
-    const parsed = parseCodexCloudJsonlStream(res.stdout);
-    if (!parsed.threadId) {
-      return {
-        ok: false,
-        code: "missing_thread_id",
-        error: `Codex Cloud exec finished without a thread_id: ${(res.stdout || res.stderr).trim().slice(0, 200)}`,
-        httpStatus: 502,
-      };
-    }
-    const now = new Date().toISOString();
-    const title = prompt.replace(/\s+/gu, " ").trim().slice(0, 72);
-    mirrorTaskToDisk(
-      mirrorRoot,
-      label,
-      {
-        id: parsed.threadId,
-        title,
-        status: "idle",
-        url: null,
-        environmentId: envId,
-        environmentLabel: envId || "Codex Cloud",
-        branch: input.branch?.trim() || null,
-        summary: parsed.reply,
-        filesChanged: null,
-        linesAdded: null,
-        linesRemoved: null,
-        createdAt: now,
-        updatedAt: now,
-      },
-      { initialPrompt: prompt, rawEvents: parsed.events },
-    );
-    return { ok: true, taskId: parsed.threadId, title, envId, branch: input.branch?.trim() || null, url: null, label, reply: parsed.reply };
-  }
-
-  // Legacy path: Codex CLI 0.162 `codex cloud exec --env <envId>`
-  if (!envId) {
-    return {
-      ok: false,
-      code: "missing_env_id",
-      error: "A Codex Cloud environment ID is required on Codex CLI < 0.180 (upgrade `@openai/codex` or pass --env).",
-      httpStatus: 400,
-    };
-  }
-  const args = ["cloud", "exec", "--env", envId];
+  const model = input.model?.trim() || null;
+  const effort = input.effort?.trim() || null;
   const branch = input.branch?.trim() || null;
-  if (branch) args.push("--branch", branch);
-  if (typeof input.attempts === "number" && input.attempts >= 1 && input.attempts <= 4) {
-    args.push("--attempts", String(Math.floor(input.attempts)));
-  }
-  args.push(prompt);
+  const attempts =
+    typeof input.attempts === "number" && input.attempts >= 1 && input.attempts <= 4
+      ? Math.floor(input.attempts)
+      : null;
 
-  const res = await execFn(resolved.bin, args, { env, timeoutMs: 45_000 });
-  if (res.exitCode !== 0) {
-    const detail = res.stderr.trim() || res.stdout.trim() || `codex cloud exec exited with ${res.exitCode}`;
-    const authFail = /not logged in|unauthorized|authentication|login/iu.test(detail);
-    return { ok: false, code: authFail ? "auth_failed" : "exec_failed", error: detail, httpStatus: authFail ? 401 : 502 };
-  }
+  const fingerprint = canonicalCloudStartFingerprint({
+    prompt,
+    envId,
+    model,
+    effort,
+    branch,
+    attempts,
+    label,
+  });
 
-  let { taskId, url } = parseCodexCloudExecOutput(res.stdout, res.stderr);
-  if (!taskId) {
-    const listed = await listCodexCloudTasks({ envId, limit: 5, home, env, execCommand: execFn });
-    if (listed.ok && listed.tasks.length > 0) {
-      taskId = listed.tasks[0]!.id;
-      url = url ?? listed.tasks[0]!.url;
-    }
-  }
-  if (!taskId) {
+  const guarded = await codexCloudStartGuard.run({
+    scope: `${home}\0${mirrorRoot}`,
+    key: parsedKey.key,
+    fingerprint,
+    execute: async (): Promise<StartCodexCloudTaskResult> => {
+      const execFn = input.execCommand ?? defaultExecCommand;
+      const resolved = await resolveCodexCloudBin({ config, env, execCommand: execFn });
+
+      // Preferred path: Codex CLI 0.180+ `codex exec --cloud --skip-git-repo-check --json`
+      if (resolved.supportsExecCloud) {
+        const args = ["exec", "--cloud", "--skip-git-repo-check", "--json"];
+        if (envId) args.push("--env", envId);
+        if (model) args.push("-m", model);
+        if (effort) args.push("--effort", effort);
+        args.push(prompt);
+
+        const res = await execFn(resolved.bin, args, { env, timeoutMs: CLI_TIMEOUT_MS });
+        if (res.exitCode !== 0) {
+          const detail = res.stderr.trim() || res.stdout.trim() || `codex exec --cloud exited with ${res.exitCode}`;
+          const authFail = /not logged in|unauthorized|authentication|login/iu.test(detail);
+          return { ok: false, code: authFail ? "auth_failed" : "exec_failed", error: detail, httpStatus: authFail ? 401 : 502 };
+        }
+        const parsed = parseCodexCloudJsonlStream(res.stdout);
+        if (!parsed.threadId) {
+          return {
+            ok: false,
+            code: "missing_thread_id",
+            error: `Codex Cloud exec finished without a thread_id: ${(res.stdout || res.stderr).trim().slice(0, 200)}`,
+            httpStatus: 502,
+          };
+        }
+        const now = new Date().toISOString();
+        const title = prompt.replace(/\s+/gu, " ").trim().slice(0, 72);
+        mirrorTaskToDisk(
+          mirrorRoot,
+          label,
+          {
+            id: parsed.threadId,
+            title,
+            status: "idle",
+            url: null,
+            environmentId: envId,
+            environmentLabel: envId || "Codex Cloud",
+            branch,
+            summary: parsed.reply,
+            filesChanged: null,
+            linesAdded: null,
+            linesRemoved: null,
+            createdAt: now,
+            updatedAt: now,
+          },
+          { initialPrompt: prompt, rawEvents: parsed.events },
+        );
+        return { ok: true, taskId: parsed.threadId, title, envId, branch, url: null, label, reply: parsed.reply };
+      }
+
+      // Legacy path: Codex CLI 0.162 `codex cloud exec --env <envId>`
+      if (!envId) {
+        return {
+          ok: false,
+          code: "missing_env_id",
+          error: "A Codex Cloud environment ID is required on Codex CLI < 0.180 (upgrade `@openai/codex` or pass --env).",
+          httpStatus: 400,
+        };
+      }
+      const args = ["cloud", "exec", "--env", envId];
+      if (branch) args.push("--branch", branch);
+      if (attempts !== null) {
+        args.push("--attempts", String(attempts));
+      }
+      args.push(prompt);
+
+      const res = await execFn(resolved.bin, args, { env, timeoutMs: 45_000 });
+      if (res.exitCode !== 0) {
+        const detail = res.stderr.trim() || res.stdout.trim() || `codex cloud exec exited with ${res.exitCode}`;
+        const authFail = /not logged in|unauthorized|authentication|login/iu.test(detail);
+        return { ok: false, code: authFail ? "auth_failed" : "exec_failed", error: detail, httpStatus: authFail ? 401 : 502 };
+      }
+
+      let { taskId, url } = parseCodexCloudExecOutput(res.stdout, res.stderr);
+      if (!taskId) {
+        const listed = await listCodexCloudTasks({ envId, limit: 5, home, env, execCommand: execFn });
+        if (listed.ok && listed.tasks.length > 0) {
+          taskId = listed.tasks[0]!.id;
+          url = url ?? listed.tasks[0]!.url;
+        }
+      }
+      if (!taskId) {
+        return {
+          ok: false,
+          code: "missing_task_id",
+          error: `Codex Cloud task submitted, but no task ID was found in CLI output: ${(res.stdout || res.stderr).trim().slice(0, 200)}`,
+          httpStatus: 502,
+        };
+      }
+
+      const now = new Date().toISOString();
+      const title = prompt.replace(/\s+/gu, " ").trim().slice(0, 72);
+      mirrorTaskToDisk(
+        mirrorRoot,
+        label,
+        {
+          id: taskId,
+          title,
+          status: "in_progress",
+          url,
+          environmentId: envId,
+          environmentLabel: null,
+          branch,
+          summary: null,
+          filesChanged: null,
+          linesAdded: null,
+          linesRemoved: null,
+          createdAt: now,
+          updatedAt: now,
+        },
+        { initialPrompt: prompt },
+      );
+
+      return { ok: true, taskId, title, envId, branch, url, label, reply: null };
+    },
+  });
+
+  if (guarded.status === "conflict") {
     return {
       ok: false,
-      code: "missing_task_id",
-      error: `Codex Cloud task submitted, but no task ID was found in CLI output: ${(res.stdout || res.stderr).trim().slice(0, 200)}`,
-      httpStatus: 502,
+      code: "idempotency_key_conflict",
+      error: "Idempotency key was already used for a different cloud start request.",
+      httpStatus: 409,
     };
   }
-
-  const now = new Date().toISOString();
-  const title = prompt.replace(/\s+/gu, " ").trim().slice(0, 72);
-  mirrorTaskToDisk(
-    mirrorRoot,
-    label,
-    {
-      id: taskId,
-      title,
-      status: "in_progress",
-      url,
-      environmentId: envId,
-      environmentLabel: null,
-      branch,
-      summary: null,
-      filesChanged: null,
-      linesAdded: null,
-      linesRemoved: null,
-      createdAt: now,
-      updatedAt: now,
-    },
-    { initialPrompt: prompt },
-  );
-
-  return { ok: true, taskId, title, envId, branch, url, label, reply: null };
+  return guarded.result;
 }
 
 /**

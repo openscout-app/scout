@@ -13,8 +13,12 @@ import type {
 import { pruneStateStorageBudget } from "../state-storage-budget.js";
 import {
   deliverHookToLocalRunner,
+  HUB_COMMAND_IDEMPOTENCY_CONFLICT_ERROR,
+  HUB_COMMAND_IDEMPOTENCY_KEY_INVALID_ERROR,
+  HUB_RUNNER_READ_ONLY_ERROR,
   isLocalHubIngestSocketReady,
   SessionHubRunner,
+  type SessionHubRunnerOptions,
 } from "./hub-runner.js";
 
 const tempDirs: string[] = [];
@@ -383,6 +387,227 @@ describe("SessionHubRunner end-to-end", () => {
 
     await runner.waitUntilDrained("sess_e2e");
     expect(runner.getSessionSnapshot("sess_e2e")?.lastSeq).toBe(4);
+  });
+
+  function commandRunner(mock: MockHubServer, token: string, options: Partial<SessionHubRunnerOptions>) {
+    const runner = new SessionHubRunner({
+      hubUrl: mock.hubUrl,
+      token,
+      hostId: "host_cmd",
+      hostLabel: "workstation",
+      ownerId: "owner_1",
+      spaceId: "space_main",
+      supportDirectory: makeTempDir("scout-hub-cmd-"),
+      flushIntervalMs: 10,
+      heartbeatIntervalMs: 0,
+      initialReconnectMs: 20,
+      reconnectJitterRatio: 0,
+      spoolPollIntervalMs: 0,
+      httpFallback: false,
+      ...options,
+    });
+    cleanups.push(() => runner.stop());
+    return runner;
+  }
+  const permission = (cmdId: string): HubCommandRecord => ({
+    cmdId, kind: "permission.decide", payload: { requestId: "req_1", decision: "allow" }, createdAt: 1,
+  });
+
+  test("without an executor it declares no commands, refuses with a reason, and repeats the refusal on redelivery", async () => {
+    const token = "osbr_read_only_token";
+    const mock = startMockSessionHub(token);
+    const runner = commandRunner(mock, token, {});
+    runner.enqueueEvents("sess_ro", [{ eventId: "ev_1", kind: "session.status", payload: { status: "running" }, at: 1 }]);
+    await runner.waitUntilDrained("sess_ro");
+    expect(mock.hellos[0]?.frame.commands).toEqual([]);
+
+    const refusal = { sessionId: "sess_ro", cmdId: "cmd_1", ok: false, error: HUB_RUNNER_READ_ONLY_ERROR };
+    mock.dispatchCommand("sess_ro", permission("cmd_1"));
+    await waitFor(() => mock.cmdAcks.length === 1, 3_000, "first refusal");
+    // The Hub redelivers when an ack is lost. The answer must not turn into a success.
+    mock.dispatchCommand("sess_ro", permission("cmd_1"));
+    await waitFor(() => mock.cmdAcks.length === 2, 3_000, "repeated refusal");
+    expect(mock.cmdAcks).toEqual([refusal, refusal]);
+  });
+
+  test("declares only the command kinds its executor handles and refuses the rest", async () => {
+    const token = "osbr_partial_token";
+    const mock = startMockSessionHub(token);
+    const executed: string[] = [];
+    const runner = commandRunner(mock, token, {
+      commandKinds: ["turn.send"],
+      onCommand: (_sessionId, command) => { executed.push(command.kind); return { ok: true }; },
+    });
+    runner.enqueueEvents("sess_partial", [{ eventId: "ev_1", kind: "session.status", payload: { status: "running" }, at: 1 }]);
+    await runner.waitUntilDrained("sess_partial");
+    expect(mock.hellos[0]?.frame.commands).toEqual(["turn.send"]);
+
+    mock.dispatchCommand("sess_partial", permission("cmd_1"));
+    mock.dispatchCommand("sess_partial", { cmdId: "cmd_2", kind: "turn.send", payload: { text: "go" }, createdAt: 2 });
+    await waitFor(() => mock.cmdAcks.length === 2, 3_000, "acks");
+    expect(mock.cmdAcks[0]).toMatchObject({ cmdId: "cmd_1", ok: false, error: "This runner does not support permission.decide." });
+    expect(mock.cmdAcks[1]).toEqual({ sessionId: "sess_partial", cmdId: "cmd_2", ok: true });
+    expect(executed).toEqual(["turn.send"]);
+  });
+
+  test("deduplicates slow in-flight and post-completion command retries by cmdId and idempotencyKey while allowing distinct requests", async () => {
+    const token = "osbr_idem_token";
+    const mock = startMockSessionHub(token);
+    const executedCmdIds: string[] = [];
+    let releaseFirstTurn!: () => void;
+    const firstTurnGate = new Promise<void>((resolve) => {
+      releaseFirstTurn = resolve;
+    });
+    let shouldFailAttempt = false;
+
+    const runner = commandRunner(mock, token, {
+      commandKinds: ["turn.send"],
+      onCommand: async (_sessionId, command) => {
+        executedCmdIds.push(command.cmdId);
+        if (command.cmdId === "cmd_slow_1") {
+          await firstTurnGate;
+        }
+        if (shouldFailAttempt) {
+          return { ok: false, error: "transient upstream error" };
+        }
+        return { ok: true };
+      },
+    });
+    runner.enqueueEvents("sess_idem", [{ eventId: "ev_1", kind: "session.status", payload: { status: "running" }, at: 1 }]);
+    await runner.waitUntilDrained("sess_idem");
+
+    // 1) Slow command in flight: duplicate cmdId redelivery + slow retry with new cmdId (via payload.idempotencyKey)
+    //    + conflicting payload with same idempotencyKey.
+    mock.dispatchCommand("sess_idem", {
+      cmdId: "cmd_slow_1",
+      kind: "turn.send",
+      idempotencyKey: "start_req_1",
+      payload: { text: "start cloud build" },
+      createdAt: 10,
+    });
+    await waitFor(() => executedCmdIds.length === 1, 3_000, "first execution started");
+
+    // Redelivery of the exact same cmdId while still in flight
+    mock.dispatchCommand("sess_idem", {
+      cmdId: "cmd_slow_1",
+      kind: "turn.send",
+      idempotencyKey: "start_req_1",
+      payload: { text: "start cloud build" },
+      createdAt: 10,
+    });
+    // Retry under a new cmdId carrying the same idempotencyKey in payload
+    mock.dispatchCommand("sess_idem", {
+      cmdId: "cmd_slow_2",
+      kind: "turn.send",
+      payload: { text: "start cloud build", idempotencyKey: "start_req_1" },
+      createdAt: 11,
+    });
+    // Conflicting payload reusing the in-flight idempotencyKey fails closed immediately
+    mock.dispatchCommand("sess_idem", {
+      cmdId: "cmd_conflict_inflight",
+      kind: "turn.send",
+      idempotencyKey: "start_req_1",
+      payload: { text: "different prompt" },
+      createdAt: 12,
+    });
+
+    await waitFor(
+      () => mock.cmdAcks.some((ack) => ack.cmdId === "cmd_conflict_inflight"),
+      3_000,
+      "in-flight conflict ack",
+    );
+    expect(executedCmdIds).toEqual(["cmd_slow_1"]);
+
+    releaseFirstTurn();
+    await waitFor(() => mock.cmdAcks.length === 4, 3_000, "all in-flight acks settled");
+    expect(executedCmdIds).toEqual(["cmd_slow_1"]);
+    expect(mock.cmdAcks).toContainEqual({ sessionId: "sess_idem", cmdId: "cmd_slow_1", ok: true });
+    expect(mock.cmdAcks).toContainEqual({ sessionId: "sess_idem", cmdId: "cmd_slow_2", ok: true });
+    expect(mock.cmdAcks).toContainEqual({
+      sessionId: "sess_idem",
+      cmdId: "cmd_conflict_inflight",
+      ok: false,
+      error: HUB_COMMAND_IDEMPOTENCY_CONFLICT_ERROR,
+    });
+
+    // 2) Post-completion retry with same idempotencyKey under a third cmdId does not re-run executor
+    mock.dispatchCommand("sess_idem", {
+      cmdId: "cmd_post_retry",
+      kind: "turn.send",
+      idempotencyKey: "start_req_1",
+      payload: { text: "start cloud build" },
+      createdAt: 13,
+    });
+    // Post-completion conflict with different payload fails closed
+    mock.dispatchCommand("sess_idem", {
+      cmdId: "cmd_conflict_settled",
+      kind: "turn.send",
+      idempotencyKey: "start_req_1",
+      payload: { text: "mutated prompt" },
+      createdAt: 14,
+    });
+    // Malformed idempotencyKey fails closed without executing
+    mock.dispatchCommand("sess_idem", {
+      cmdId: "cmd_bad_key",
+      kind: "turn.send",
+      idempotencyKey: "bad key\nwith newline",
+      payload: { text: "start cloud build" },
+      createdAt: 15,
+    });
+    // Distinct idempotencyKey executes normally
+    mock.dispatchCommand("sess_idem", {
+      cmdId: "cmd_distinct",
+      kind: "turn.send",
+      idempotencyKey: "start_req_2",
+      payload: { text: "start second build" },
+      createdAt: 16,
+    });
+
+    await waitFor(() => mock.cmdAcks.length === 8, 3_000, "post-completion acks");
+    expect(executedCmdIds).toEqual(["cmd_slow_1", "cmd_distinct"]);
+    expect(mock.cmdAcks).toContainEqual({ sessionId: "sess_idem", cmdId: "cmd_post_retry", ok: true });
+    expect(mock.cmdAcks).toContainEqual({
+      sessionId: "sess_idem",
+      cmdId: "cmd_conflict_settled",
+      ok: false,
+      error: HUB_COMMAND_IDEMPOTENCY_CONFLICT_ERROR,
+    });
+    expect(mock.cmdAcks).toContainEqual({
+      sessionId: "sess_idem",
+      cmdId: "cmd_bad_key",
+      ok: false,
+      error: HUB_COMMAND_IDEMPOTENCY_KEY_INVALID_ERROR,
+    });
+    expect(mock.cmdAcks).toContainEqual({ sessionId: "sess_idem", cmdId: "cmd_distinct", ok: true });
+
+    // 3) Failed attempt is not permanently cached by idempotencyKey, so a later retry with a new cmdId can succeed
+    shouldFailAttempt = true;
+    mock.dispatchCommand("sess_idem", {
+      cmdId: "cmd_fail_once",
+      kind: "turn.send",
+      idempotencyKey: "start_req_3",
+      payload: { text: "recoverable start" },
+      createdAt: 17,
+    });
+    await waitFor(() => mock.cmdAcks.length === 9, 3_000, "failed attempt ack");
+    expect(mock.cmdAcks[8]).toEqual({
+      sessionId: "sess_idem",
+      cmdId: "cmd_fail_once",
+      ok: false,
+      error: "transient upstream error",
+    });
+
+    shouldFailAttempt = false;
+    mock.dispatchCommand("sess_idem", {
+      cmdId: "cmd_recover_retry",
+      kind: "turn.send",
+      idempotencyKey: "start_req_3",
+      payload: { text: "recoverable start" },
+      createdAt: 18,
+    });
+    await waitFor(() => mock.cmdAcks.length === 10, 3_000, "recovered retry ack");
+    expect(mock.cmdAcks[9]).toEqual({ sessionId: "sess_idem", cmdId: "cmd_recover_retry", ok: true });
+    expect(executedCmdIds).toEqual(["cmd_slow_1", "cmd_distinct", "cmd_fail_once", "cmd_recover_retry"]);
   });
 
   test("spools hooks when runner is offline and drains them on startup + supports HTTP fallback", async () => {

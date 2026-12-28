@@ -104,6 +104,7 @@ export function renderHubCommandHelp(): string {
     "",
     "  join          Enroll this host with a Session Hub URL (requires --accept).",
     "  runner        Stream hook events in the foreground; --once drains queued hooks and exits.",
+    "                Read-only: it refuses turns, approvals and cancels sent from the Hub.",
     "  leave         Disable and remove local Session Hub enrollment.",
     "  hooks install Non-destructively install `scout hook ingest` hooks into",
     "                Claude Code settings.json and/or Codex hooks.json.",
@@ -312,6 +313,9 @@ async function runRunner(context: ScoutCommandContext, options: HubOptions): Pro
   const { token } = credential;
   const { hubUrl, hostId, hostLabel, spaceId, shadowRefs } = config;
   const socketPath = resolveSessionHubSocketPath({ env });
+  // No `onCommand`: this process only sees one-way hook events. It holds no channel
+  // into the session it reports, so it cannot send a turn, answer a permission
+  // prompt, or cancel. The runner declares that to the Hub instead of accepting work.
   const runner = new SessionHubRunner({
     hubUrl,
     token,
@@ -336,9 +340,12 @@ async function runRunner(context: ScoutCommandContext, options: HubOptions): Pro
   try {
     await runner.start({ once: options.once });
     const output = options.json ? createScoutOutput("json", context.stdout) : context.output;
-    output.writeValue({ hubUrl, spaceId, hostLabel, socketPath, once: options.once }, () =>
+    output.writeValue({ hubUrl, spaceId, hostLabel, socketPath, once: options.once, commands: [...runner.commandKinds] }, () => [
       `Session Hub runner listening on ${socketPath} for ${hubUrl} (space "${spaceId}", host "${hostLabel}").`,
-    );
+      ...(runner.commandKinds.length === 0
+        ? ["Read-only: it reports sessions. Turns, approvals and cancels sent from the Hub are refused."]
+        : []),
+    ].join("\n"));
     if (options.once) await runner.drainSpool({ waitForDelivery: true });
     else await stopped;
   } catch (error) {
