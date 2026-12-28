@@ -55,7 +55,8 @@ import {
 
 import { getTailFanout } from "./tail-fanout.ts";
 import { bridgeDiagnostics } from "./diagnostics.ts";
-import { liveActivityTokenRegistered } from "./live-activity.ts";
+import { liveActivityTokenRegistered, trackedItemActivity } from "./live-activity.ts";
+import { readLiveActivityWork } from "./live-activity-read.ts";
 import type { TailEvent } from "@openscout/runtime/harnesses";
 
 import { log } from "./log.ts";
@@ -104,7 +105,6 @@ import { collectHerdrHostAttention } from "../../../attention/herdr-host-attenti
 import { answerHerdrPermission } from "../../../attention/herdr-permission-answer.ts";
 import {
   decideMobilePermission,
-  liveActivityQuestions,
   queryPermissionInboxItems,
 } from "../../../attention/runtime-permissions.ts";
 import {
@@ -127,7 +127,12 @@ import {
 } from "./mobile-remote.ts";
 import { requireCredentialIdentity } from "./credential-binding.ts";
 import { InvalidMobileTerminalSessionError } from "./mobile-terminal-session.ts";
-import { syncLiveActivityPushToken, syncMobilePushRegistrationWithRelay } from "@openscout/runtime/mobile-push";
+import {
+  LIVE_ACTIVITY_MAX_TRACKED_ITEMS,
+  normalizeLiveActivityTrackedItems,
+  syncLiveActivityPushToken,
+  syncMobilePushRegistrationWithRelay,
+} from "@openscout/runtime/mobile-push";
 import {
   connectCodexDeckThread,
   getCodexDeckThreadSnapshot,
@@ -1034,16 +1039,7 @@ async function queryHerdrInboxItems(): Promise<MobileInboxItem[]> {
   }));
 }
 
-/**
- * The open asks the phone's Live Activity counts: declared needs, runtime
- * permission requests, and session approvals and questions. Herdr terminal
- * prompts are left out, as the phone leaves them out of its count.
- */
-export async function queryLiveActivityInboxItems(bridge: Bridge): Promise<MobileInboxItem[]> {
-  return [...await liveActivityQuestions(), ...queryMobileInboxItems(bridge)];
-}
-
-function queryMobileInboxItems(bridge: Bridge): MobileInboxItem[] {
+export function queryMobileInboxItems(bridge: Bridge): MobileInboxItem[] {
   const items: MobileInboxItem[] = [];
 
   for (const session of bridge.getSessionSummaries()) {
@@ -1187,6 +1183,13 @@ const mobileAskSessionProcedure = procedure
       });
     });
 
+const liveActivityTrackedInput = z.array(z.object({
+  flightId: z.string().max(200).optional(),
+  conversationId: z.string().max(300).optional(),
+  sessionId: z.string().max(300).optional(),
+  harness: z.string().max(64).optional(),
+})).max(LIVE_ACTIVITY_MAX_TRACKED_ITEMS);
+
 const mobileRouter = t.router({
   runtimeCapabilities: procedure
     .input(z.object({ projectRoot: z.string().optional() }).optional())
@@ -1226,9 +1229,31 @@ const mobileRouter = t.router({
       };
     }),
 
+  // What this host has going for the sessions and runs a phone tracks, and
+  // which of them are live. The phone starts, updates and ends its Live
+  // Activity from this while it is open. A host without this route can't
+  // scope its pushes either, so the phone hands that host no token.
+  liveActivityState: procedure
+    .input(z.object({ tracked: liveActivityTrackedInput }))
+    .query(async ({ input, ctx }) => {
+      const tracked = normalizeLiveActivityTrackedItems(input.tracked);
+      const work = await readLiveActivityWork(queryMobileInboxItems(ctx.bridge), [tracked]);
+      const view = work.viewFor(tracked);
+      const active = trackedItemActivity(work.inputFor(tracked));
+      return {
+        state: view.state,
+        // False when a tracked session could not be read just now: "nothing
+        // live" then means "not known", and the phone keeps what it shows.
+        complete: !view.unknown,
+        items: tracked.map((item, index) => ({ ...item, active: active[index] === true })),
+      };
+    }),
+
   // A Live Activity's ActivityKit push token ("update") or the app's
   // push-to-start token ("start"). The host then pushes its summary there
-  // while the app is suspended. A null token removes it.
+  // while the app is suspended, for the `tracked` items only. An older app
+  // sends no list and gets the whole-host summary. `shared` says another host
+  // pushes to the same activity. A null token removes it.
   liveActivitySync: procedure
     .input(z.object({
       kind: z.enum(["update", "start"]),
@@ -1236,6 +1261,8 @@ const mobileRouter = t.router({
       activityId: z.string().max(200).nullable().optional(),
       appBundleId: z.string().min(1).max(200),
       apnsEnvironment: z.enum(["development", "production"]),
+      tracked: liveActivityTrackedInput.nullable().optional(),
+      shared: z.boolean().optional(),
     }))
     .mutation(({ input, ctx }) => {
       if (!ctx.deviceId) {
@@ -1251,6 +1278,8 @@ const mobileRouter = t.router({
         apnsEnvironment: input.apnsEnvironment,
         pushToken: input.pushToken,
         activityId: input.activityId ?? null,
+        tracked: input.tracked ?? null,
+        shared: input.shared ?? false,
       });
       if (result.registered) liveActivityTokenRegistered();
       return result;

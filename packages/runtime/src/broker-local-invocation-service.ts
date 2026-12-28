@@ -20,6 +20,7 @@ import {
   inferExecutionMode,
   isExecutionMode,
   runtimeDimensionResolution,
+  sessionTaskHeadline,
   validateWorkloadSlug,
   type ActorIdentity,
   type AgentDefinition,
@@ -987,7 +988,8 @@ export class BrokerLocalInvocationService {
       if (actor && endpoint) {
         // Resolution can precede another turn on this lane. Use its latest
         // provider metadata, but never follow an endpoint into another session.
-        const latest = this.options.runtime.snapshot().endpoints[endpoint.id];
+        const snapshot = this.options.runtime.snapshot();
+        const latest = snapshot.endpoints[endpoint.id];
         if (latest) {
           if (latest.nodeId !== endpoint.nodeId || latest.harness !== endpoint.harness
             || latest.agentId !== endpoint.agentId || latest.sessionId !== endpoint.sessionId) {
@@ -1001,6 +1003,16 @@ export class BrokerLocalInvocationService {
         }
         assertLocalPlacement(invocation.execution?.permissionProfile, actor.metadata?.permissionProfile, endpoint.metadata?.permissionProfile);
         this.assertLaunchAllowed(invocation);
+        // Preparation can start the native thread before the prompt is built.
+        // Keep its original name on the endpoint across promotion and follow-ups.
+        if (endpoint.metadata?.placement === "foreground"
+          && !endpoint.metadata.initialTaskTitle && !localEndpointProviderSessionId(endpoint)) {
+          const workId = invocationWorkId(invocation);
+          const work = workId ? snapshot.collaborationRecords[workId] : undefined;
+          const name = (work?.kind === "work_item" && sessionTaskHeadline(work.title, 160))
+            || sessionTaskHeadline(invocation.task, 160);
+          if (name) endpoint = { ...endpoint, metadata: { ...endpoint.metadata, initialTaskTitle: name } };
+        }
         endpoint = await this.options.endpointResolver.prepareLocalEndpointForInvocation(endpoint);
       }
     } catch (error) {
